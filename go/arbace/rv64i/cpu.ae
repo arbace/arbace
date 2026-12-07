@@ -406,6 +406,12 @@
         (aset (.-X c) 10 enosys)
         (return))
 
+      ;; the guest's /tmp confined to RV64I_TMPDIR (emu.MapTmp): the call's path names mapped for the call alone
+      (when (!= tmpDir "")
+        (when [idx (aget emu/TmpPathArgs (.-Name s))] (> (len idx) 0)
+          (when [restore (.mapTmp c (addr args) idx)] (!= restore nil)
+            (defer (restore)))))
+
       (switch (.-Name s)
         (case ["rt_sigaction"]
           (aset (.-X c) 10 (conv uint64 (.sigaction c (aget args 0) (aget args 1) (aget args 2) (aget args 3))))
@@ -452,6 +458,40 @@
 
 
 (go/const ^{:val 14} eFAULT 14)
+
+(go/var ^{:tag string :doc "tmpDir, from RV64I_TMPDIR (a host directory, the run's own), confines the guest's /tmp to it (emu.MapTmp; RV7's torture\ntriage): a program's temporary files never reach the host's /tmp\n"} tmpDir (os/Getenv "RV64I_TMPDIR"))
+
+(go/method mapTmp "mapTmp puts the host name emu.MapTmp gives each path argument at the indexes idx (a NULL one left) in the guest's memory below\nthe stack pointer (8 KiB below it, 16-aligned, statGeneric's 4 KiB clear), the bytes there kept, and points the argument at it; the\nfunction it returns puts those bytes back (nil: nothing mapped). A name that cannot be placed so becomes NULL (EFAULT), never the\nhost's /tmp.\n" ^{:tag (func [])} [^{:tag (* CPU)} c ^{:tag (* (array 6 uint64))} args ^{:tag (slice int)} idx]
+  (let [at (bit-and-not (- (aget (.-X c) 2) 8192) 15)
+      ^{:tag (slice (func []))} undo nil]
+    (range [_ i idx]
+      (let [a (aget args i)]
+        (when (== a 0)
+          (continue))
+
+        (let [(values p ok) (emu/MapTmp tmpDir (.CString (.-M (.-AS c)) a))]
+          (when (not ok)
+            (continue))
+
+          (let [b (append (conv (slice byte) p) 0)
+              dst (bit-and-not (- at (conv uint64 (len b))) 15)
+              sl (.Slab (.-M (.-AS c)) dst)]
+            (when (or (== sl nil) (.-RO sl) (< (.End sl) (+ dst (conv uint64 (len b)))))
+              (aset args i 0)
+              (continue))
+
+            (let [(values keep _) (.ReadBytes (.-AS c) dst (len b))]
+              (.WriteBytes (.-AS c) dst b)
+              (aset args i dst)
+              (set! at dst)
+              (set! undo (append undo (fn [] (.WriteBytes (.-AS c) dst keep)))))))))
+
+    (when (== (len undo) 0)
+      (return nil))
+
+    (fn []
+      (range [_ u undo]
+        (u)))))
 
 
 

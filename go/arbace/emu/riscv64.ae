@@ -1,6 +1,8 @@
 (in-ns 'go.arbace.emu) (go/file "riscv64.go" :imports [
 
-    [crt "arbace/crt"]])
+    [crt "arbace/crt"]
+    [path "path"]
+    [strings "strings"]])
 
 ;; riscv64's part of the frame (doc/asm/RISCV64-SURVEY.md §6.2, RVS11 (a); "As built: RV7, the Linux layer"): Linux's riscv64
 ;; process as rv64i runs it. No riscv64 Linux exists here and the kernel's source is not read (GPL): every fact below cites a
@@ -190,3 +192,35 @@ writable EFAULT. 0, or -errno. The order and the error numbers are a choice (the
 (rv64i fetches through the address space's own bytes, as a64i's Fetch does; a choice for every flags value).
 " ^int64 [^uint64 start ^uint64 end ^uint64 flags]
   0)
+
+
+;; The guest's /tmp confined (RV7's torture triage; the coordinator's must-fix after the Mac's review 615): musl's P_tmpdir is "/tmp"
+;; (tmpnam, tmpfile, mkstemp's callers) and crt passes the file system calls through to the host, so a program's temporary files
+;; landed in the host's /tmp. With RV64I_TMPDIR set (bin/rv64i-torture, bin/rv64i's runners: a directory of the run's work
+;; directory) every path argument of the generic table's path-taking calls (TmpPathArgs) that is /tmp or under it, after
+;; path.Clean, names that directory instead; a relative name is the cwd's or its descriptor's, as before (a chdir("/tmp") is the
+;; directory's own). rv64i's sysCall puts the mapped name in the guest's memory below the stack pointer for the call alone.
+
+(go/func MapTmp "MapTmp is the host path of the guest's absolute path p under the confinement of /tmp to dir: dir for /tmp, dir/X for /tmp/X
+(p cleaned lexically first: /tmp/../etc is /etc, not mapped; a trailing slash kept); p and false when dir is empty or p is not
+under /tmp.
+" [^string dir ^string p] :results [string bool]
+  (when (or (== dir "") (== p "") (!= (aget p 0) \/))
+    (return p false))
+
+  (let [cl (path/Clean p)]
+    (when (and (!= cl "/tmp") (not (strings/HasPrefix cl "/tmp/")))
+      (return p false))
+
+    (let [r (+ dir (subslice cl 4))]
+      (when (and (strings/HasSuffix p "/") (not (strings/HasSuffix r "/")))
+        (set! r (+ r "/")))
+
+      (return r true))))
+
+(go/var ^{:doc "TmpPathArgs are the argument indexes of the path names of the generic table's calls that take one (MapTmp's): a symlink's target too,
+so a link the program makes to /tmp/X is followed to the confined X.
+"} TmpPathArgs (lit (map string (slice int)) ["openat" (lit (slice int) 1)] ["mkdirat" (lit (slice int) 1)] ["unlinkat" (lit (slice int) 1)]
+    ["symlinkat" (lit (slice int) 0 2)] ["linkat" (lit (slice int) 1 3)] ["renameat2" (lit (slice int) 1 3)] ["faccessat" (lit (slice int) 1)]
+    ["chdir" (lit (slice int) 0)] ["fchmodat" (lit (slice int) 1)] ["fchmodat2" (lit (slice int) 1)] ["fchownat" (lit (slice int) 1)]
+    ["readlinkat" (lit (slice int) 1)] ["newfstatat" (lit (slice int) 1)] ["utimensat" (lit (slice int) 1)] ["execve" (lit (slice int) 0)]))

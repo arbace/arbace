@@ -36562,3 +36562,32 @@ gcc's torture programs as riscv64 assembly for rv64i (doc/asm/RISCV64-SURVEY.md,
   -O2, -O3, -Os (the C crop's pair kept).
 - Keys: `bin/lib/rv64i-torture/*` in `arbace_crop_paths` (RVS20 (a)); `bin/lib/version.bash` itself is edited once. Nothing run
   under the gate; peak memory under 2 GiB.
+
+## 2026-12-07: RV7, the torture triage (branch rv7-triage)
+
+The 95 failing runs of RV7's torture packs triaged (doc/asm/RISCV64-SURVEY.md, "As built: RV7, the torture triage"), from
+`mac/asm-rv-1207` 9870988ea with `mac/rv7-torture` 54c480693 merged (its JOURNAL and survey conflicts both sides kept, version.bash as
+the RISC-V line resolved it).
+- **The fault** was Arbace's riscv64 object assembler, not rv64i: a fixup through a weak alias (`.weak a; a = b`) was resolved to b, so
+  musl 1.2.6's `src/malloc/lite_malloc.c` (`weak_alias(__simple_malloc, __libc_malloc_impl)`) kept its bump allocator beside mallocng's
+  `free`, which crashed in `get_meta` (the packs' reproducer `malloc(24); free(p)`, exit 139). Found with `RV64I_STRACE`, the ELF's symbols
+  and the object's relocations. Fixed by llvm-mc's rule (llvm-project 23.1.5, `llvm/lib/MC/MCExpr.cpp`, `canExpand`: a variable whose value
+  is in a section is kept outside a set), `arbace.asm.riscv64.obj/keep-var?`, also the eval's; probes byte for byte llvm-mc 23.1.7's.
+  Regression program `test/asm/rv64i/weak-alias.s`. 26 runs fixed: 6,209 of 6,278 exit 0 (6,183 before). The amd64 and arm64 object
+  assemblers have the same fault (RVS82, not changed).
+- **The rest** (69): classed by reason in `test/asm/rv64i/torture-run-triage.edn` and seven new `:by-design` classes (dg-options not applied,
+  .x flags not applied, GCC-only behaviour, gcc 9.1's expectations, musl's vsprintf over the test's vsnprintf, a producer's use of undefined
+  behaviour, the exec stack of nested functions, frame pointers); none is rv64i's. Evidence: `bin/rv64i-torture native --record`
+  (`test/asm/rv64i/torture-native-results.edn`: the same programs by the host's clang 23.1.7 and gcc 15.2.0 for x86-64, static musl 1.2.6,
+  52 of 63 failing natively with rv64i's status; the 11 others read in their assembly). The one timeout is a real hang (clang -O2's
+  930529-1 without -fwrapv), natively too. A call trace for such work: `RV64I_CALLTRACE`.
+- **Review 611's lows** (queue `reports/611-review-rv64i-fp.md`): the eval route now lowers code as data (`(.word W)`, `(.half H)`) by
+  decoding it, as AOT runs it (the coordinator's first option); `fp-rm-static-legal.s` and controls c22-c24 (a new kind, `eval-verdict`)
+  show the reserved rounding mode's SIGILL on both routes; fpexec.ae's wording; the moves' vectors noted.
+- **Alternatives considered**: marking `.word` programs AOT-only (the coordinator's second option: it would leave the eval blind to code
+  as data); fixing the alias rule in the shared `arbace.asm.obj` for every ELF arch (left to the asm crop's owner, RVS82); applying the
+  tests' dg-options in the packs now (a re-make of the packs: RVS84); an exec stack (RVS83); a computed `:native-same` class (RVS85).
+- Checks: `bin/rv64i check` 38 of 38 with 24 controls, `synth --run`, `fp-check`, `go-check`, the riscv64 object verdict (15,739 of 15,762
+  applicable, unchanged) and lld-check (951 of 951), the packs' `check --record` and `run --record`. Light lane, no gate. A mistake of
+  mine: `bin/rv64i-torture` was edited while its 35-minute `check --record` ran; bash read the grown file after the run's last command and
+  stopped on a syntax error, after the record was written (the run level then found every recorded ELF's digest, 6,278 of 6,278).

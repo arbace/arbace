@@ -4,11 +4,12 @@
   [ID :pass] or [ID :fail CLASS REASON] (CLASS by the symptom: :abort, :segv, :timeout, :exit-nonzero, :emulator-refused).
   The torture programs' own verdict is the judge (gcc.c-torture/execute.exp: exit 0 passes, `abort` fails; test/c/selfref.ae's
   rule for the C crop): this namespace's `judge` refines a failure's class by what the C crop's reference knows (a program that
-  fails when gcc 15.2 compiles it for x86-64 too is :ref-fails), checks every failure is in a class of the divergences file
+  fails when gcc 15.2 compiles it for x86-64 too is :ref-fails; a program the triage file names with its exit status is put in
+  the triage's class), checks every failure is in a class of the divergences file
   (test/goi/divergences.edn's format), holds the run to the record, and sums the producers against each other: a program that fails
   with both compilers' builds is told apart from one that fails with one (a compiler's own code or an undefined behaviour of the
   program), which is where an rv64i fault is most likely.
-    judge ROWS CLASSES RECORD REF MODE   MODE whole (the record held to every row), part (to the rows run), record (written), none"
+    judge ROWS CLASSES RECORD REF MODE [TRIAGE]   MODE whole (the record held to every row), part (to the rows run), record (written), none"
   (:require [arbace.string :as str])
   (:import (java.io File)))
 
@@ -24,11 +25,23 @@
 
 (defn- split-id [id] (let [[pk & more] (str/split id #"/")] [pk (str/join "/" more)]))
 
-(defn judge [rows classes record ref whole?]
+(defn- triage-of
+  "The triage (test/asm/rv64i/torture-run-triage.edn, RV7's torture triage): {[ID EXIT] [CLASS WHY]}, a program's failure
+  with that exit status put in CLASS; another status falls back to the symptom's class."
+  [^String path]
+  (if (and path (.exists (File. path)))
+    (into {} (for [[id ex c why] (read-all path)] [[id (long ex)] [c why]]))
+    {}))
+
+(defn judge [rows classes record ref whole? & [triage]]
   (let [ids (set (map :id classes))
         rf (ref-fails ref)
+        tr (or triage {})
+        status (fn [m] (when-let [[_ n] (re-find #"^exit (\d+)" (str m))] (Long/parseLong n)))
         rows (for [[id r c m :as row] rows]
-               (if (and (= r :fail) (rf (second (split-id id)))) [id :fail :ref-fails (str "the C crop's gcc 15.2 reference does not exit 0 either; " m)] row))
+               (cond (and (= r :fail) (rf (second (split-id id)))) [id :fail :ref-fails (str "the C crop's gcc 15.2 reference does not exit 0 either; " m)]
+                     (and (= r :fail) (get tr [id (status m)])) (let [[tc why] (get tr [id (status m)])] [id :fail tc (str "exit " (status m) "; " why)])
+                     :else row))
         bad (atom [])
         _ (doseq [[id r c] rows :when (and (= r :fail) (not (ids c)))] (swap! bad conj (str "unclassed failure: " id " " c)))
         mine (vec (sort-by first (map (fn [[id r c m]] (if (= r :pass) [id :pass] [id :fail c m])) rows)))
@@ -55,11 +68,11 @@
                 @bad)]
     {:text lines :bad @bad :record mine}))
 
-(defn judge-command [rows-file classes-file record-file ref-file mode]
+(defn judge-command [rows-file classes-file record-file ref-file mode & [triage-file]]
   (let [rows (read-all rows-file)
         classes (read-string (slurp classes-file))
         record (when (and (not= mode "record") (not= mode "none") (.exists (File. ^String record-file))) (read-all record-file))
-        r (judge rows classes record ref-file (= mode "whole"))]
+        r (judge rows classes record ref-file (= mode "whole") (triage-of triage-file))]
     (doseq [l (:text r)] (println l))
     (when (= mode "record")
       (when (seq (:bad r)) (println "not recorded: the run has failures out of every class") (System/exit 1))
@@ -68,7 +81,7 @@
                              (str/join "\n" (map pr-str (:record r))) "\n")))
     (when (seq (:bad r)) (System/exit 1))))
 
-(defn -main [verb rows classes record ref mode]
-  (case verb "judge" (judge-command rows classes record ref mode))
+(defn -main [verb rows classes record ref mode & [triage]]
+  (case verb "judge" (judge-command rows classes record ref mode triage))
   (flush)
   (shutdown-agents))

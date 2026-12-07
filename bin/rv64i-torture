@@ -20,11 +20,16 @@
 #                                            test/asm/rv64i/torture-divergences.edn, the negative controls of
 #                                            test/asm/rv64i/controls-torture.txt failing as they must
 #   bin/rv64i-torture controls               the negative controls alone
+#   bin/rv64i-torture native [--record]      the oracle tier's, by hand (the host's clang-23 and gcc, musl): the run record's failures
+#                                            built for x86-64 with the packs' flags and run natively, [ID STATUS] a program, held to
+#                                            test/asm/rv64i/torture-native-results.edn (--record writes it): the triage's evidence
+#                                            (bin/lib/rv64i-torture/native; RV7's torture triage)
 #   bin/rv64i-torture run [--rv64i EXE] [--producer P] [--level L] [--only LIST] [--timeout S] [--record]
 #                                            the packs' ELFs (check's, each held to the AOT record's SHA-256) run on rv64i (bin/rv64i light;
 #                                            RV64I_EXE), the torture's own verdict, exit 0 passes (abort is 134), a row a program, held to
 #                                            test/asm/rv64i/torture-run-results.edn, every failure in a class of
-#                                            test/asm/rv64i/torture-run-divergences.edn; the producers' failures set against each other
+#                                            test/asm/rv64i/torture-run-divergences.edn (a failure test/asm/rv64i/torture-run-triage.edn
+#                                            names with its exit status in the triage's class); the producers' failures set against each other
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -386,10 +391,14 @@ cmd_controls() {
   if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r1.rows" "$recdir/torture-run-divergences.edn" "$t/r1.rec" "$root/test/c/ref-gcc15.edn" part >/dev/null 2>&1; then echo "control run-regression: NOT failing" >&2; bad=1; else echo "control run-regression: failed as it must"; fi
   echo '["clang23-torture-O2/x" :fail :bogus "exit 3"]' > "$t/r2.rows"
   if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r2.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none >/dev/null 2>&1; then echo "control run-unclassed: NOT failing" >&2; bad=1; else echo "control run-unclassed: failed as it must"; fi
+  # the triage (RV7's torture triage): a triage row naming a class out of the classes file leaves its failure unclassed
+  echo '["clang23-torture-O2/x" :fail :abort "exit 134"]' > "$t/r3.rows"
+  echo '["clang23-torture-O2/x" 134 :bogus "a class no file names"]' > "$t/r3.triage"
+  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r3.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none "$t/r3.triage" >/dev/null 2>&1; then echo "control triage-unclassed: NOT failing" >&2; bad=1; else echo "control triage-unclassed: failed as it must"; fi
   [ $bad = 0 ] || return 1
   # every control the file names is one of these
   for name in $(grep -v '^#' "$recdir/controls-torture.txt" | awk 'NF {print $1}'); do
-    case $name in digest|manifest|garbage-asm|no-libc|unclassed|foreign-record|run-regression|run-unclassed) ;; *) echo "controls-torture.txt: $name has no implementation" >&2; return 1 ;; esac
+    case $name in digest|manifest|garbage-asm|no-libc|unclassed|foreign-record|run-regression|run-unclassed|triage-unclassed) ;; *) echo "controls-torture.txt: $name has no implementation" >&2; return 1 ;; esac
   done
   echo "rv64i-torture: controls: every one failed as it must"
 }
@@ -421,9 +430,11 @@ cmd_run() {
   # the lines that are rows already (no ELF, stale) go to the rows, the others are run
   grep '^\[' "$rd/todo.tsv" > "$rows" || true
   grep -v '^\[' "$rd/todo.tsv" > "$rd/jobs.tsv" || true
-  export exe tmo
-  xargs -P "$jobs" -d '\n' -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r id f <<< "{}"; \
-      out=$(timeout "$tmo" "$exe" run "$f" 2>&1 < /dev/null); rc=$?; \
+  # each program's /tmp a directory of the run's own (RV64I_TMPDIR, emu.MapTmp): tmpnam's and tmpfile's files never in the host's /tmp
+  rm -rf "$rd/tmp"; mkdir -p "$rd/tmp"
+  export exe tmo rd
+  xargs -P "$jobs" -d '\n' -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r id f <<< "{}"; t="$rd/tmp/$id"; mkdir -p "$t"; \
+      out=$(RV64I_TMPDIR="$t" timeout "$tmo" "$exe" run "$f" 2>&1 < /dev/null); rc=$?; \
       if [ $rc = 0 ]; then printf "[\"%s\" :pass]\n" "$id"; else \
         c=exit-nonzero; case $rc in 134) c=abort ;; 139) c=segv ;; 124) c=timeout ;; esac; \
         printf "%s" "$out" | grep -qiE "unimplemented|unsupported|illegal|not implemented" && c=emulator-refused; \
@@ -432,7 +443,7 @@ cmd_run() {
   local mode=part
   [ -z "$only" ] && [ ${#producers[@]} -eq 2 ] && [ ${#lvls[@]} -eq 2 ] && mode=whole
   [ -n "$record" ] && { [ $mode = whole ] || die "--record needs a whole run"; mode=record; }
-  arbace_tool -m arbace.asm.riscv64.torture-run judge "$rows" "$recdir/torture-run-divergences.edn" "$recdir/torture-run-results.edn" "$root/test/c/ref-gcc15.edn" $mode
+  arbace_tool -m arbace.asm.riscv64.torture-run judge "$rows" "$recdir/torture-run-divergences.edn" "$recdir/torture-run-results.edn" "$root/test/c/ref-gcc15.edn" $mode "$recdir/torture-run-triage.edn"
 }
 
 case ${1:-} in
@@ -441,5 +452,6 @@ case ${1:-} in
   check) shift; cmd_check "$@" ;;
   run) shift; cmd_run "$@" ;;
   controls) cmd_controls ;;
+  native) shift; exec bash "$root/bin/lib/rv64i-torture/native" "$root" "$work" "$(torture_dir)" "$@" ;;
   *) sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

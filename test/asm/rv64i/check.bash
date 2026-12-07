@@ -31,10 +31,22 @@ grep -h -v 'recur arg\|Auto-boxing' "$work/build-aot.log" "$work/build-eval.log"
 [ $s1 = 0 ] && [ $s2 = 0 ] || { echo "FAIL: rv64i check: the builds failed (AOT $s1, eval $s2)"; exit 1; }
 "$root/bin/rv64i" claimed > "$work/claimed.txt"
 exe=${RV64I_EXE:-$root/.tmp/rv64i/rv64i}
+# every run's /tmp is a directory of its own, WORK/tmp/NAME.TAG (RV64I_TMPDIR, emu.MapTmp: RV7's torture triage), unless the run's
+# environment names another
 run() { # run NAME TAG [ENV...] -- ARGS...: WORK/NAME.TAG.{out,err,status}
   local n=$1 tag=$2 st=0; shift 2
-  (cd "$work" && env "$@" > "$n.$tag.out" 2> "$n.$tag.err") || st=$?
+  mkdir -p "$work/tmp/$n.$tag"
+  (cd "$work" && env RV64I_TMPDIR="$work/tmp/$n.$tag" "$@" > "$n.$tag.out" 2> "$n.$tag.err") || st=$?
   echo "$st" > "$work/$n.$tag.status"
+}
+# linux-tmp's confinement (RV7's torture triage): its file in the run's own directory and none in the host's /tmp, else status 99
+tmp_confined() { # NAME TAG
+  local n=$1 tag=$2
+  [ -f "$work/$n.$tag.status" ] || return 0
+  if [ -e /tmp/rv64i-tmp-probe ] || [ "$(cat "$work/tmp/$n.$tag/rv64i-tmp-probe" 2>/dev/null)" != ok ]; then
+    echo "rv64i check: $n ($tag): /tmp not confined (the host's /tmp/rv64i-tmp-probe, or no file in $work/tmp/$n.$tag)" >&2
+    echo 99 > "$work/$n.$tag.status"
+  fi
 }
 while IFS=$'\t' read -r n c _; do
   [ "$c" = built ] || continue
@@ -43,10 +55,11 @@ while IFS=$'\t' read -r n c _; do
     run "$n" eval GOMAXPROCS=1 timeout 60 "$exe" run --forms "$n.forms" "./$n.eval"
     "$exe" forms-check "$work/$n" "$work/$n.forms" > "$work/$n.fc" || true
   fi
+  if [ "$n" = linux-tmp ]; then tmp_confined "$n" aot; tmp_confined "$n" eval; fi
 done < "$work/build.tsv"
 # the controls (ID KIND SUBJECT REF): inject (SUBJECT's AOT run under RV64I_INJECT=REF), eval-inject (its eval run under it,
 # held to its AOT run), forms (SUBJECT's forms against REF's executable), verdict (SUBJECT's run, REF's verdict),
-# eval-verdict (SUBJECT's eval run, REF's verdict)
+# eval-verdict (SUBJECT's eval run, REF's verdict), tmp-missing (SUBJECT's AOT run with its /tmp the missing directory WORK/tmp/REF)
 while read -r id kind subj ref; do
   case $id in ''|'#'*) continue ;; esac
   [ -f "$work/$subj" ] || continue
@@ -55,6 +68,7 @@ while read -r id kind subj ref; do
     eval-inject) run "$subj" "inject-$id" RV64I_INJECT=$ref GOMAXPROCS=1 timeout 60 "$exe" run --forms "$subj.forms" "./$subj.eval" ;;
     forms) [ -f "$work/$ref" ] && { "$exe" forms-check "$work/$ref" "$work/$subj.forms" > "$work/$subj.forms-$id" || true; } ;;
     verdict|eval-verdict) ;;
+    tmp-missing) run "$subj" "inject-$id" RV64I_TMPDIR="$work/tmp/$ref" GOMAXPROCS=1 timeout 60 "$exe" run "./$subj" ;;
     *) echo "FAIL: rv64i check: control $id: no kind $kind"; exit 1 ;;
   esac
 done < "$d/controls.txt"

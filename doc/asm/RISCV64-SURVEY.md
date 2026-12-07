@@ -2287,3 +2287,108 @@ and `-fPIC` builds; the `.x` flags; a gate check that `make` reproduces the pack
 key once, as every such list's edit did), `doc/JOURNAL.md`, this file. New: `bin/rv64i-torture`, `bin/lib/rv64i-torture/cc-wrap`,
 `arbace/asm/riscv64/{torture,torture_run}.ae`, `test/asm/rv64i/{packs/,torture-*.edn,controls-torture.txt}`. No gate step and no row (RV9,
 RVS2 (a)).
+
+## As built: RV7, the torture triage (2026-12-07; branch rv7-triage, from mac/asm-rv-1207 9870988ea with mac/rv7-torture 54c480693 merged)
+
+The 95 failing runs of the torture packs ("As built: RV7, the torture packs") triaged: **one fault, in Arbace's assembler, not in
+rv64i**, fixed; the other 69 failures are the producers' or the tests', each classed with its reason and, for 52 of them, with a native
+x86-64 build of the same program by the same producer failing with the same status.
+
+**The fault: a relocation against a weak alias.** musl's `src/malloc/lite_malloc.c` makes `__libc_malloc_impl` a weak alias of its
+static `__simple_malloc` (`weak_alias(__simple_malloc, __libc_malloc_impl)`: `.weak __libc_malloc_impl; __libc_malloc_impl =
+__simple_malloc`), and calls it (`tail __libc_malloc_impl`); mallocng's `malloc.c` defines it strongly. `arbace.asm.riscv64.obj` evaluated
+the call's fixup through the alias to `__simple_malloc` (`arbace.asm.obj/value` follows a variable symbol unless the arch's `*keep-var*`
+says not), so the object's relocation named `__simple_malloc` (a local, in its own section) and the link could not take mallocng's
+definition: `malloc` was the bump allocator and `free`'s `get_meta` read a zero `meta` (`ld a4, 16(a0)`, fault at 0x10, after
+`a_crash`'s checks passed). Bisected from the reproducer of the packs' section (`malloc(24); free(p)`) with `RV64I_STRACE` (only two `brk`
+calls, no mmap: lite_malloc's pattern), the ELF's symbols (`__libc_malloc` jumps to `__simple_malloc`) and the object's relocations.
+llvm-mc's rule (MCExpr::evaluateAsRelocatableImpl's `canExpand`: outside a set a variable whose value is in a section is not expanded; the
+ELF writer then keeps a global or weak one and resolves or relocates a local one as a label) is now `arbace.asm.riscv64.obj/keep-var?`,
+used by the object assembler and by the eval (`arbace.asm.riscv64.eval`, whose operands are now evaluated as fixups, `*in-set*` false).
+Four probes (weak, global, local, undefined and `f+2` aliases; calls, `lla`, `.quad`; `+c` and `+c,+relax`) assemble byte for byte as
+llvm-mc 23.1.7 writes them (before: the weak and global aliases' relocations missing or against the target). The regression program is
+`test/asm/rv64i/weak-alias.s` with `lib/strong-alias.s` (a weak alias against a strong definition elsewhere, its call, address and data
+word; exit 1 with the old rule, checked by reverting the rule for one run), run by `bin/rv64i check` on both routes. **The same fault is in
+the amd64 and arm64 object assemblers** (the shared `arbace.asm.obj` with no `*keep-var*` for their ELF writers: on a probe `call wk` /
+`bl wk` is relocated against `.text.impl`, llvm-mc's against `wk`): not changed here (RVS82).
+
+**The packs again** (`bin/rv64i-torture check --record`: the same 9,524 units and 6,278 of 6,332 programs linked, 3,443 ELFs' digests
+changed, those that link lite_malloc's object; then `run --record`):
+
+| pack | exit 0 before | exit 0 after | fixed by the alias rule |
+|---|---:|---:|---|
+| clang23, -O0 | 1,514 of 1,530 | 1,521 | fprintf-2, ipa-sra-2, pr42614, pr84339, pr84478, printf-2, user-printf |
+| clang23, -O2 | 1,505 of 1,540 | 1,511 | fprintf-2, ipa-sra-2, pr84339, pr84478, printf-2, user-printf |
+| gcc16, -O0 | 1,586 of 1,599 | 1,593 | the same seven as clang's -O0 |
+| gcc16, -O2 | 1,578 of 1,609 | 1,584 | the same six as clang's -O2 |
+| **all** | **6,183 of 6,278** | **6,209** | 26 |
+
+**The 69 left, by class** (`test/asm/rv64i/torture-run-triage.edn`, `[ID EXIT CLASS WHY]` a program; the run's judge puts a failure with
+that exit status in the class, any other status falls back to the symptom's class and the record shows it; the classes in
+`torture-run-divergences.edn`, all `:by-design`):
+
+| class | runs | what |
+|---|---:|---|
+| `:ref-fails` | 6 | as before: gcc 15.2 on x86-64 fails 20031003-1 and eeprof-1 too |
+| `:dg-options` | 15 | the test's own `dg-options` (`-fwrapv`, `-fno-strict-overflow`) not applied by the packs: 20040409-{1,2,3}w, 920612-1, 930529-1, pr22493-1, pr23047 (both producers at -O2), pr57124 (gcc) |
+| `:gcc-only` | 22 | a GCC behaviour clang lacks: bit-fields wider than int (bitfld-3, bitfld-5, pr32244-1, pr34971 at both levels), the builtins tests' folding (strchr, strncat, strrchr, memops-asm, strstr-asm), `__attribute__((optimize))` (alias-1, pr79043), label values (990208-1), the `__*printf_chk` folding (four tests) |
+| `:exec-stack` | 8 | gcc's nested functions (nestfunc-3, -5, -6, 20000822-1, both levels): the trampoline on the stack, PT_GNU_STACK RW (the link is lld's), a fetch fault as on Linux (RVS83) |
+| `:gcc-version` | 6 | gcc 9.1's expectations the later gccs do not meet: the -chk tests' counts (memcpy, memmove, memset, strcpy, strncpy) and frame-address |
+| `:libc-interposition` | 5 | lib/chk.c's vsnprintf over vsprintf, which musl implements by vsnprintf: an endless recursion to the stack's end (pr23484-chk, snprintf-chk, sprintf-chk, vsnprintf-chk, vsprintf-chk) |
+| `:x-flags` | 4 | builtins/abs-1: abs-1.x's `-fno-builtin-abs` not applied (all four builds; the brief's guess that it was the malloc fault was wrong) |
+| `:producer-ub` | 2 | clang -O2: 950704-1 (a signed overflow folded away), pr79286 (an out-of-bounds index: clang emits `main` as no instruction, the run falls into the next function) |
+| `:frame-pointer` | 1 | clang -O2 20010122-1: `__builtin_return_address (1)` through s0 without frame pointers (the test's dg-skip-if) |
+
+**The timeout** (clang -O2 930529-1) is a real hang, not rv64i's speed: without `-fwrapv` clang makes the loop endless, and the native
+x86-64 build times out too. gcc 16 makes the same overflow `__builtin_trap` (an `ebreak`, status 133).
+
+**The evidence** is `bin/rv64i-torture native [--record]` (`bin/lib/rv64i-torture/native`; Makefile `rv64i-torture-native`; the oracle
+tier's, by hand, the host's compilers): each failure of the run record but `:ref-fails` built for x86-64 by the host's clang 23.1.7 (the
+packs' clang) or gcc 15.2.0 (for gcc 16.2: no gcc 16 for x86-64 here) with the packs' flags but the target's, linked statically with the
+host's musl 1.2.6 and run, `[ID STATUS]` held to `test/asm/rv64i/torture-native-results.edn`: 52 of the 63 fail natively with rv64i's
+status; the 11 that pass natively are the 8 `:exec-stack` runs (the host's GNU ld honours `.note.GNU-stack "x"`), 20010122-1 and pr79286
+(the frame chain and the fall-through differ by target) and gcc's 930529-1 (gcc 15 on x86-64 does not trap), each read in its assembly.
+Its control: the record with one status altered must differ. rv64i was also bisected the other way: a call trace (`RV64I_CALLTRACE`: the
+last 32 call sites, printed by the light driver after a signal, `rv64i.CallTrace`) named the caller of every `abort` and the recursion of
+the -chk tests.
+
+**Review 611's lows** (the Mac's review of rv64i's F and D, `queue:reports/611-review-rv64i-fp.md`):
+1. *The eval route SIGILLed any `.word`.* Fixed by decoding: the eval names the code as data of an executable section, every non-zero
+   halfword no form covers, `(.word 0x...)` or `(.half 0x...)` (`arbace.asm.riscv64.eval/code-as-data`, over the linked ELF's
+   SHF_EXECINSTR sections; an alignment's nops too), and rv64i's `FromForm` decodes it with `Decode`, the instruction AOT's route runs; a
+   zero halfword keeps no form (the defined illegal instruction on both routes). The forms check counts such a form both routes refuse
+   alike as equal. `fp-rm-static-illegal.s` now SIGILLs on eval because its word decodes to a reserved rounding mode
+   (`:illegal`, not `:code-as-data`), and its twin `fp-rm-static-legal.s` (the same `fadd.d` with rm 000) exits 1 on both routes;
+   controls c22 (`verdict`, AOT) and c23 (the new kind `eval-verdict`) hold the twin to the illegal one's verdict and fail, as they must.
+2. *fpexec.ae's docstring said the ISA requires SIGILL for a reserved rounding mode*: reworded (the manual makes it reserved; rv64i
+   raises SIGILL, as the earlier manual required).
+3. *fp-check's 1,832 vectors of the four moves exercise the driver's own copies* (`test/asm/rv64i-fp/go/arbace/rv64ifp/main.ae:118-122`),
+   not fpexec.ae's: noted here, not changed; the real moves are covered by the programs (fp-box.s, fp-move.s, fp-cmp.s).
+
+**Checks run** (all light, under 2 GiB): `bin/rv64i check` 38 of 38 programs on both routes, 24 controls failing (21 before, c22-c24
+new; `known.edn` re-recorded: fp-rm-static-illegal's forms 8 of 8, the two new programs); `synth --run` 40 runs, 0 failing, its controls;
+`fp-check` 122,016 vectors, 0 differ, its controls, the programs on both routes; `go-check` ok (10 programs, controls go-1..go-4);
+`bin/repr-asm --arch riscv64 object-verdict` 15,739 of 15,762 applicable CHECK lines met (unchanged; its 5 controls) and `lld-check`
+951 of 951 (the record holds); `bin/rv64i-torture check --record` (controls: nine, `triage-unclassed` new) and `run --record`, then
+`run` against the records and `native`.
+
+**Proposals.**
+- **RVS82 The alias rule for the other ELF assemblers.** (a) as built: riscv64's hook only; amd64's and arm64's object assemblers keep
+  resolving a weak or global alias's relocation to its target (shown on a probe; x86i's and a64i's musl programs would meet lite_malloc's
+  fault the same way); (b) the rule made the shared `arbace.asm.obj`'s default for ELF (Mach-O and COFF keep theirs), with the amd64 and
+  arm64 object checks and runs re-recorded by the asm crop's owner. *Recommended: (b)*, in the asm crop's next window.
+- **RVS83 Nested functions' trampolines.** (a) as built: `:exec-stack` by design, the link lld's (PT_GNU_STACK RW whatever the
+  objects' `.note.GNU-stack`); (b) GNU ld's rule for riscv64 (an object's `.note.GNU-stack "x"` makes PT_GNU_STACK RWX) and emu's stack
+  mapped executable under PF_X as Linux maps it: the 8 runs would then test the trampolines and `fence.i`. *Recommended: (a)*; nested
+  functions are GNU C's alone and lld is the model.
+- **RVS84 The tests' own options.** (a) as built: `make` gives the corpus's common flags only, 19 runs classed `:dg-options`/`:x-flags`;
+  (b) `make` applies each test's `dg-options`, `dg-additional-options` and `.x` `additional_flags` (the packs re-made and re-pinned), as
+  gcc's harness does. *Recommended: (b)*: 19 runs become real verdicts at the next `make`.
+- **RVS85 The triage's form.** (a) as built: a hand classification (`torture-run-triage.edn`, as the divergences files are) backed by a
+  scripted native record (`torture-native-results.edn`); (b) the class computed: a failure whose native status is the same is `:native-same`
+  without a row. *Recommended: (a)*: the reasons are the triage's value, and (b) would also pass a fault shared by both targets' libc.
+
+**Shared files touched**: `arbace/asm/riscv64/obj.ae` (`keep-var?`), `arbace/asm/riscv64/eval.ae` (fixup evaluation, code as data),
+`go/arbace/rv64i/{forms,cpu,fpexec}.ae`, the light driver, `Makefile` (one target). New: `bin/lib/rv64i-torture/native` (in
+`arbace_crop_paths` already), `test/asm/rv64i/{weak-alias.s,lib/strong-alias.s,fp-rm-static-legal.s,torture-run-triage.edn,
+torture-native-results.edn}`. No key moves (every path a crop path, RVS20 (a)); no gate step (RV9).
