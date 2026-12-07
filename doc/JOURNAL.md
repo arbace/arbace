@@ -36476,3 +36476,31 @@ Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RV8, the preparation"; a64i'
 - Left: the gate steps (RVS69), the budget (RVS67), the oracle-tier riscv64 confirmation (RVS66 (b), RV12). Open proposals RVS66-RVS69
   in the survey. Scratch: `.tmp/rv64i/` of the worktree (built programs 1.5 GB: delete with `rm -rf .tmp/rv64i/goroot/built`, rebuilt in
   23 s by `bin/rv64i goroot-check --build-only`).
+
+## 2026-12-07: RV9's IFUNC in riscv64's static link (branch rv9-ifunc, from mac/asm-rv-1207 1e502c98c; RISC-V burst, RVS74-RVS75)
+
+The user's decision of 2026-12-07 took RVS71 (a): STT_GNU_IFUNC in the static link before RV9. Built from llvm-project 23.1.5's
+lld/ELF (the corpus tarball `.tmp/llvm/llvm-project-23.1.5.src.tar.xz`, pinned by `test/asm/corpora.edn`; Relocations.cpp's
+handleNonPreemptibleIfunc and its scan, SyntheticSections.cpp's IpltSection/IgotPltSection/RelocationSection, Writer.cpp's
+addRelIpltSymbols, LinkerScript.cpp's assignOffsets, Arch/RISCV.cpp's writePlt and relaxCall; Apache-2.0 WITH LLVM-exception, no code
+copied). Survey: doc/asm/RISCV64-SURVEY.md, "As built: RV9's IFUNC".
+
+- `arbace/asm/link.ae` (behind `riscv?`, inert without an IFUNC): each referenced IFUNC an IPLT entry, a `.got.plt` slot and an
+  R_RISCV_IRELATIVE in `.rela.dyn` (lld 23's choice in a static executable, getIRelativeSection; not `.rela.iplt`), `__rela_iplt_start`
+  and `_end`; calls through the entry, a directly referenced IFUNC canonical (STT_FUNC at its entry, its GOT entry the entry's address),
+  the others' GOT relocations on the slot. `.relro_padding` no longer advances the location counter on riscv64 (lld's
+  expandOutputSection; amd64 and arm64 left: RVS74). `arbace/asm/riscv64/link.ae`: `write-iplt!`, the call's `:plt-pc`, the
+  relaxation's target through `:iplt-va`, the refusal gone. `arbace/asm/riscv64/eval.ae`: the instructions' references named to the
+  linker, an IFUNC's call rendered at its entry, the IPLT's forms. `linkview`: a symbol-less RELA row's addend column.
+- Checks: `bin/repr-asm --arch riscv64 lld-check --record`: 951 of 951 applicable lines met (riscv-relax-call2's 11 `:ld-ifunc` lines
+  and the new own/ifunc-static.s's 58; every other row unchanged), the five controls failing (`_control/no-relax-ifunc` new).
+  `bin/rv64i check --record`: `ifunc` passes both ways (exit 42), every other row unchanged, controls c20, c21 new and failing. amd64's
+  and arm64's `run-check` and `bin/a64i check --essential` unchanged.
+- own/ifunc-static.s's CHECK lines were taken by hand from the host's ld.lld 23.1.7 (llvm-mc 23.1.6, the oracle tier's) and pass under
+  the host's FileCheck against ld.lld's own output; the check itself runs no LLVM tool.
+- rv64i unchanged: the brief expected its loader to apply IRELATIVE as musl's static startup does, but musl 1.2.6 has no IFUNC support
+  (read in its tarball, `.tmp/c1/musl/musl-1.2.6.tar.gz`: nothing in `ldso/`, `src/env/`, `arch/riscv64/`) and Linux applies no
+  relocation; glibc's csu/libc-start.c (`apply_irel`) is where a static program's IRELATIVEs are applied, so `test/asm/rv64i/ifunc.s`
+  walks `__rela_iplt_start..__rela_iplt_end` itself. Considered: an rv64i loader option (rejected: no kernel does it).
+- Open: RVS74 (the `.relro_padding` rule for amd64 and arm64; recommended (a)), RVS75 (IFUNC on amd64 and arm64; recommended (b), a
+  refusal there). Nothing refused.

@@ -1999,3 +1999,74 @@ riscv64 executable equal to the one the amd64-hosted linker wrote, and then run 
   --verify`: about 2 minutes, no rv64i, the wants and the pins held to fresh builds), `rv64i-go-essential` (the programs and the tools'
   small runs on rv64i) and a weekly `rv64i-goroot` (the whole corpus in `:parts` of slices) with the record's judgment light; (b) only
   the weekly step; (c) the corpus in `--full`. Recommended: (a), the weekly step `:subsumes` the essential ones, as the cover rule does.
+
+## As built: RV9's IFUNC (2026-12-07; branch `rv9-ifunc`, from `mac/asm-rv-1207` `1e502c98c`)
+
+RVS71 (a), the user's decision of 2026-12-07: STT_GNU_IFUNC in the static link, before RV9. Written again from llvm-project 23.1.5's
+lld/ELF (the corpus tarball's, `.tmp/llvm/llvm-project-23.1.5.src.tar.xz`, pinned by `test/asm/corpora.edn`): Relocations.cpp
+(RelocScan::process, processR_PC, processR_PLT_PC, handleNonPreemptibleIfunc, addPltEntry, postScanRelocations, getIRelativeSection),
+RelocScan.h, SyntheticSections.cpp (IpltSection, IgotPltSection, RelocationSection::writeTo and finalizeContents, createSyntheticSections'
+order), Symbols.cpp (getPltVA, getGotVA, getGotPltOffset), Writer.cpp (addRelIpltSymbols, updateRelIpltSymbols, fixSectionAlignments),
+LinkerScript.cpp (assignOffsets' .relro_padding), Arch/RISCV.cpp (writePlt, writeIgotPlt, ipltEntrySize 16, scanSectionImpl's
+expressions, relaxCall's getPltVA, initSymbolAnchors' irelativeSyms), Driver.cpp (writeAddends). No code copied.
+
+**What the link does** (`arbace/asm/link.ae`, every addition behind `riscv?` or inert without an IFUNC; `arbace/asm/riscv64/link.ae`):
+- The scan classes each reference of an allocated section to a defined STT_GNU_IFUNC (global or local; never preemptible here) by its
+  original type (a relaxed call is still a call): GOT_HI20 and GOT32_PCREL NEEDS_GOT, CALL, CALL_PLT and PLT32 NEEDS_PLT, any other
+  HAS_DIRECT_RELOC. Each referenced IFUNC gets an IPLT entry in postScanRelocations' order (the globals in the symbol table's order,
+  then each file's locals); an unreferenced one none.
+- Three synthetic sections, created in lld's order: `.rela.dyn` (SHT_RELA, SHF_ALLOC, entsize 24, link and info 0: no `.dynsym`),
+  `.got.plt` (IgotPltSection, 8 bytes an entry, no header) and `.iplt` (16 bytes an entry, alignment 16). **lld 23 writes the
+  IRELATIVEs into `.rela.dyn` in a static executable too** (getIRelativeSection: `.rela.plt` only with Android's packed relocations),
+  not `.rela.iplt` as older linkers and the brief named; `__rela_iplt_start` and `__rela_iplt_end` (hidden, defined only when
+  referenced) mark it, else the ELF header's address.
+- The entry (RISCV::writePlt, which writeIplt is): `auipc t3, %pcrel_hi(slot); ld t3, %pcrel_lo(slot)(t3); jalr t1, t3; nop`; the
+  slot 0 (writeAddends is off for RELA); the IRELATIVE's offset the slot, its addend the resolver's address after relaxation (the
+  resolver's symbol keeps its anchor in its section, as lld's irelativeSyms clone does).
+- A call reaches the entry (`target-value`'s `:plt-pc`, the relaxation's `va` through the layout's `:iplt-va`: relaxCall's getPltVA, so
+  `tail ifunc@plt` relaxes to `jal`/`c.j` toward `.iplt`). An IFUNC with a direct reference is canonical: its address is its entry's
+  everywhere (`sym-va`), its symbol written STT_FUNC, size 0, in `.iplt`, and its GOT relocations take a `.got` entry holding that
+  address; the others' GOT relocations take the `.got.plt` slot itself (gotInIgot).
+- Found on the way, fixed behind `riscv?`: `.relro_padding` grows its section to the page but leaves the location counter
+  (LinkerScript::assignOffsets' expandOutputSection), so the next PT_LOAD starts at dot's page offset (`.got.plt` at 0x132d0, not
+  0x13000). amd64 and arm64 keep the old rule: RVS74. linkview's `llvm-readelf -r` prints a symbol-less RELA row's addend at the name's
+  column, as llvm-readelf does.
+- riscv64's eval (`arbace/asm/riscv64/eval.ae`): its objects keep no fixups, so it names its instructions' references to the linker
+  (`:ifunc-refs`, a call's or tail's `:plt`, else `:direct`), renders an IFUNC's call at its entry, and writes the linker's IPLT entries
+  as forms (`:iplt-entries`).
+
+**The checks** (stage 0, every run under 2 GiB):
+
+| check | result |
+|---|---|
+| `bin/repr-asm --arch riscv64 lld-check --record` | 1,585 CHECK lines = **951 met** + 634 n/a, 951 of 951 applicable met (882 + riscv-relax-call2's 11 `:ld-ifunc` lines + own/ifunc-static.s's 58); every other test's row unchanged (the record's diff is those two rows); the five controls fail as they must, `_control/no-relax-ifunc` new |
+| `bin/rv64i check --record` | 36 programs pass both ways, `ifunc` new (forms 43/43, exit 42), every other row unchanged; the 21 controls fail, c20 (`inject ifunc ldst:x`) and c21 (`eval-inject ifunc ldst:x`) new |
+| `bin/repr-asm run-check` (amd64), `--arch arm64 run-check`, `bin/a64i check --essential` | unchanged: 19 of 19, 17 of 17 and a64i's essential set meet their verdicts, their controls failing (the shared linker's changes are inert without riscv64) |
+
+`test/asm/lld-riscv64/ifunc-static.s` is lld's riscv-ifunc-nonpreemptible.s without -pie (its own runs are all PIE, `:ld-shared`), with
+a call and `__rela_iplt_start/_end` and an unreferenced local IFUNC: its CHECK lines (`.rela.dyn`'s four IRELATIVEs, the zero slots,
+the sections' addresses, the symbols, the code and the IPLT) were taken by hand from ld.lld 23.1.7 (the host's, the oracle tier's) and
+pass under the host's FileCheck against ld.lld's own output; Arbace's views of Arbace's link equal ld.lld's but `.comment` (the linker's
+line). `:ld-ifunc` stays in the classes for the development record (by hand, not re-recorded), with no line of the check.
+
+**rv64i needed no change.** The brief expected rv64i's loader to apply IRELATIVE as musl's static startup does; musl 1.2.6 has no
+IFUNC support (no IRELATIVE, `__rela_iplt` or ifunc anywhere in `ldso/`, `src/env/` or `arch/riscv64/`; `__libc_start_main` only calls
+`__init_libc`), and Linux applies no relocation: a static libc that supports IFUNC (glibc's csu/libc-start.c, `apply_irel`) walks
+`__rela_iplt_start..__rela_iplt_end` in the program. So `test/asm/rv64i/ifunc.s` does that itself in `_start`, then calls `pick`
+through its entry and through its canonical address; its resolver picks `impl_b` from `choice` at run time; the exit status 42 is the
+verdict, on both routes (AOT and eval).
+
+Left: IFUNC on amd64 and arm64 (RVS75); PIE's IFUNC (`.rela.dyn` beside RELATIVE, `-z ifunc-noplt`) is `:ld-shared`.
+
+### Proposed (RV9's IFUNC)
+
+- **RVS74 `.relro_padding` and the next segment on amd64 and arm64.** arbace.asm.link advances the location counter past
+  `.relro_padding`; lld does not (expandOutputSection), so a section after it starts at dot's page offset: for an amd64 object with a
+  GOT reference and `.data`, ld.lld 23.1.7 puts `.data` at 0x2031d0 (offset 0x1d0), Arbace at 0x203000 (offset 0x1000), checked by hand
+  today. (a) the rule for every architecture, amd64's and arm64's linker checks rerun (their records may move where a test states such
+  an address); (b) riscv64 only, as built. *Recommended: (a)*: it is lld's layout, and the riscv64 fix moved no other line.
+- **RVS75 IFUNC on amd64 and arm64.** (a) the same machinery for R_X86_64_IRELATIVE (`.iplt`'s x86-64 entry, `jmp *slot(%rip)` with
+  its padding) and R_AARCH64_IRELATIVE (adrp/ldr/add/br), behind each architecture, with their linker checks; (b) refused there
+  (`{:unsupported :ifunc}`, as riscv64's linker refused before today) until a corpus line or a program needs it; (c) left as it is: an
+  IFUNC links there as a plain function, its references the resolver's address, silently wrong. *Recommended: (b)*: no amd64 or arm64
+  test of the crops states an IFUNC today (`gnu_indirect_function` appears only in riscv64's files), and a refusal is never wrong.
