@@ -1715,14 +1715,68 @@
   crate printed it, reprinted as the program prints another crate's (def_path_str: the crate's name, the visible path,
   `std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL`, rustc's MIR text), when it is a static
   nested in the body's own item (thread_local!'s `__RUST_STD_INTERNAL_VAL`), its def path the body's DEF with the rest of the
-  path; else Y as it is"
+  path; queue 600j (the host's review batch H, 5): a static not nested in it (local_pointer!'s `thread::current::CURRENT`,
+  `thread::current::id::ID`, `sys::thread_local::destructors::list::DTORS`), its def path the export's crate's
+  (*export-crate*) with PATH, as lib-unit's tls-sym takes it, printed so when the printer gives that def path itself (tls-body
+  mangles the text then: a private static has no visible path); else Y as it is (the body differs from rustc's text, and the
+  record's is taken)"
   [y def nm]
   (let [p (nth y 2 nil)]
-    (if (and (= 3 (count y)) (string? p) (string? def) (string? nm) (str/starts-with? p (str nm "::")))
+    (cond
+      (and (= 3 (count y)) (string? p) (string? def) (string? nm) (str/starts-with? p (str nm "::")))
       (if-let [t (try (binding [c/*in-value* true] (c/print-def-path (str def (subs p (count nm))) [])) (catch Throwable _ nil))]
         (list 'tlsref (second y) t)
         y)
-      y)))
+      (and (= 3 (count y)) (string? p) (string? *export-crate*))
+      (let [q (str *export-crate* "::" p)
+            t (try (binding [c/*in-value* true] (c/print-def-path q [])) (catch Throwable _ nil))]
+        (if (= t q) (list 'tlsref (second y) t) y))
+      :else y)))
+
+(defn tls-body
+  "RF16, queue 542, queue 600j (the host's review batch H, 5 and 6; lifted from native-run): each thread-local static a module's
+  body B names (`(tlsref MUT PATH)`) given its symbol, `(tlsref MUT PATH SYM)`. B's def path DID is its :def-id's: a record
+  body's DefId of another crate (`DefId(1:N ~ std[..]::..)`), or a native library body's mono core-facts header (`native core
+  DEF`). Then
+  - a static nested in B's own item (PATH under B's :def, thread_local!'s `__RUST_STD_INTERNAL_VAL`): STD-SYM of DID with the
+    rest of PATH (RandomState::new's KEYS, current_thread_id's DUMMY);
+  - in a native library body, a static of its crate not nested in its item (PATH the def path tlsref-at printed:
+    `std::thread::current::CURRENT`): STD-SYM of PATH;
+  - in the program's own body (no DID): LOCAL-SYM of PATH, then TLS-INIT's value of PATH ({:bytes ..}, else {:why ..}) after
+    the symbol (thread_local!'s `NOISY::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL`).
+  FACT ([k ok why-fn], native-run's fact!) is told each. A tlsref given no symbol stays as it is, and codegen refuses it"
+  [b {:keys [std-sym local-sym tls-init fact]}]
+  (let [[did native?] (if-let [[_ k p] (re-find #"^DefId\((\d+):\d+ ~ (.*)\)$" (str (:def-id b)))]
+                        [(when (not= "0" k) (str/replace p #"\[[0-9a-f]+\]" "")) false]
+                        (when-let [d (second (re-find #"^native core ([a-z0-9_]+::.+)$" (str (:def-id b))))] [d true]))
+        sym-of (fn [f p] (try (f p) (catch Throwable _ nil)))
+        nm (str (:def b))]
+    (update b :blocks
+            (fn [bs]
+              (walk (fn [x]
+                      (if-not (and (seq? x) (= 'tlsref (first x)) (= 3 (count x)))
+                        x
+                        (let [p (str (nth x 2))]
+                          (cond
+                            (and did (str/starts-with? p (str nm "::")))
+                            (let [q (str did (subs p (count nm))) sym (sym-of std-sym q)]
+                              (fact :tlsrefs (some? sym) #(str "no symbol for " q))
+                              (if sym (concat x [sym]) x))
+                            (and did native? (str/starts-with? p (str (first (str/split did #"::")) "::")))
+                            (let [sym (sym-of std-sym p)]
+                              (fact :tlsrefs (some? sym) #(str "no symbol for " p))
+                              (if sym (concat x [sym]) x))
+                            (nil? did)
+                            (let [sym (sym-of local-sym p)
+                                  ti (when sym (tls-init p))
+                                  init (when (:bytes ti) ti)]
+                              (fact :tlsrefs (some? sym) #(str "no local static " p))
+                              (fact :tls-inits (some? init) #(str "the initializer of " p ": " (:why ti)))
+                              (if sym (concat x [sym] (when init [init])) x))
+                            :else
+                            (do (fact :tlsrefs false #(str p ": not nested in " nm (when-not native? ", a record body's")))
+                                x)))))
+                    bs)))))
 
 (declare inline-fn-item)
 (def ^:dynamic *inline-const-wanted*
@@ -5185,37 +5239,9 @@
                                             {:why (str "a value with pointers " (pr-str (:relocs r)))}))
                                         {:why "no built body"})
                                       (catch Throwable e {:why (str (.getMessage e))}))))
-                        tls (fn [b]
-                              (let [did (or (when-let [[_ k p] (re-find #"^DefId\((\d+):\d+ ~ (.*)\)$" (str (:def-id b)))]
-                                              (when (not= "0" k) (str/replace p #"\[[0-9a-f]+\]" "")))
-                                            ;; queue 600j (s32, threads): a native library body (mono's core-facts header,
-                                            ;; `native core DEF`), its def path DEF: thread_local!'s closure (std's
-                                            ;; current_thread_id::DUMMY::{constant#0}::{closure#1}), whose tlsref tlsref-at printed
-                                            ;; as the program prints it (its :def's text before the static's name), takes std's
-                                            ;; static's symbol as the record's body does, not the program-own branch's (no symbol:
-                                            ;; codegen refused the module)
-                                            (second (re-find #"^native core ([a-z0-9_]+::.+)$" (str (:def-id b)))))]
-                                (update b :blocks
-                                        (fn [bs]
-                                          (walk (fn [x]
-                                                  (cond
-                                                    (and (seq? x) (= 'tlsref (first x)) (= 3 (count x)) did
-                                                         (str/starts-with? (str (nth x 2)) (str (:def b) "::")))
-                                                    (let [p (str did (subs (str (nth x 2)) (count (str (:def b)))))
-                                                          sym (try (mono/std-static-symbol n p) (catch Throwable _ nil))]
-                                                      (fact! :tlsrefs (some? sym))
-                                                      (if sym (concat x [sym]) x))
-                                                    ;; queue 542: a thread-local static of the program's own (thread_local!'s
-                                                    ;; `NOISY::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL`), its local def's symbol
-                                                    (and (seq? x) (= 'tlsref (first x)) (= 3 (count x)) (nil? did))
-                                                    (let [sym (try (mono/local-static-symbol n (str (nth x 2))) (catch Throwable _ nil))
-                                                          ti (when sym (tls-init (str (nth x 2))))
-                                                          init (when (:bytes ti) ti)]
-                                                      (fact! :tlsrefs (some? sym))
-                                                      (fact! :tls-inits (some? init) #(str "the initializer of " (nth x 2) ": " (:why ti)))
-                                                      (if sym (concat x [sym] (when init [init])) x))
-                                                    :else x))
-                                                bs)))))]
+                        ;; (queue 600j, the host's review batch H, 6: tls-body)
+                        tls (fn [b] (tls-body b {:std-sym #(mono/std-static-symbol n %) :local-sym #(mono/local-static-symbol n %)
+                                                 :tls-init tls-init :fact fact!}))]
                     (doall (for [f new-forms] (cond (= 'mir/layouts (first f)) (list 'mir/layouts (vec table))
                                                     (= 'mir/body (first f)) (list 'mir/body (tls (fix (second f))))
                                                     :else f))))))))))]
