@@ -11,7 +11,8 @@
 # their digests, built.sha256 there; with --record (whole corpus) the manifest is written to test/asm/rv64i-goroot/built.sha256, with
 # --verify the builds' digests are held to it (Go's toolchain is deterministic: the builds must be byte for byte the pinned ones, from a
 # cold build cache and from any checkout; GOROOT is /root/tamago-go's path in them). No riscv64 CPU is needed or used: the reference is the test's own standard (the golden .out,
-# status 0), else gc's amd64 run on this host (one.bash).
+# status 0), else gc's amd64 run on this host (one.bash): on a host that is not amd64 (queue 610: the arm64 VM) none, such a run's row
+# `differs` ("no amd64 reference"), and a whole run's --record is refused there (--build-only --record is any host's).
 # The harness's own test (no rv64i): RV64I_GOROOT_TARGET=amd64 builds the programs for amd64 and RV64I=a plain runner (test/asm/rv64i-goroot/
 # plain.bash: `plain.bash run --stats EXE ARG...` runs EXE), in a checkout copy (RV64I_GOROOT_W a scratch work directory): every row
 # then passes or is gc's own (class :gc-amd64), the plumbing run end to end; never recorded into the checkout.
@@ -32,6 +33,9 @@ while [ $# -gt 0 ]; do
     *) echo "rv64i goroot-check: unknown argument $1" >&2; exit 2 ;;
   esac
 done
+if [ -n "$rec" ] && [ -z "$bonly" ]; then
+  case $(uname -m) in x86_64|amd64) ;; *) echo "rv64i goroot-check: --record needs an amd64 host (gc's amd64 run is the reference; this is $(uname -m))" >&2; exit 2 ;; esac
+fi
 export GOROOT=${ARBACE_GOROOT:?TamaGo go1.27.1 (ARBACE_GOROOT)} RV64I=$rv64i
 export W=${RV64I_GOROOT_W:-$root/.tmp/rv64i/goroot} GOCACHE=${RV64I_GOCACHE:-$root/.tmp/rv64i/gocache}
 mkdir -p "$W" "$GOCACHE"
