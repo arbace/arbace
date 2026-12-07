@@ -541,3 +541,131 @@ Each with options and a recommendation; the decisions are the user's.
   doc/go/JAVA-BASE.md, doc/go/JRT-NOTES.md, doc/go/J2G-SPEC.md (§4.1, §8.5, §9.1, §10.6, §12),
   doc/classes/JAVA-CONFORMANCE-SURVEY.md (JC7).
 - The Ghidra demo's G5 build report (`.tmp/night/g5-1206/report-build2.edn`, 2026-12-06): its `:missing` java.base classes.
+
+## As built: JB5 (2026-12-07, VM, queue 621)
+
+JB5's members of the classes already in Go (§5.6; §5.5's structured concurrency and FFM's data are not in it: StructuredTaskScope
+waits for JB1's proposal, `FunctionDescriptor` and `SymbolLookup` are classes not in Go). The list: the program record's 178
+absent and partial members of classes in Go (`doc/go/java-base-coverage-program.edn` at JB0, `:in-go` classes, statuses
+`:absent` and `:partial`); the 20 outside type are JB4's (`VarHandle`) and JB3's (`ServiceLoader.load(ModuleLayer, ...)`).
+
+**Where each member went.** Three places, by what the member names:
+
+- *jrt's Go*, when the member names only jrt's types: the port of jdk26u's method, its doc string naming the source. The
+  locks keep the threads blocked on them and on their conditions (`queued`, `waiters`: jrt's locks over Go's sync primitives
+  kept none, the cause §5.6 gives), from which `getOwner`, `getQueueLength`, `hasQueuedThread(s)`, `hasWaiters`,
+  `getWaitQueueLength` answer as AQS's do (the same exceptions in the same order: `NullPointerException`, "not owner",
+  "Not owner", `IllegalMonitorStateException`); `ReentrantReadWriteLock`'s conditions are its write lock's
+  (`newCondition`, `await*`, `awaitUntil`, `signal*`), `isFair` the constructor's flag (the policy stays non-fair: a
+  divergence only `isFair` would show, and it answers as the JDK does). The pool and its tasks (JBS6 (c)): the counters jrt's
+  pool has (`getPoolSize`, `getActiveThreadCount`, `getRunningThreadCount`; `getQueuedTaskCount`,
+  `getQueuedSubmissionCount`, `hasQueuedSubmissions`, `pollSubmission`, `drainTasksTo` 0, null or false: a task goes to a
+  worker at once, none waits in a queue), `awaitQuiescence`, `setParallelism`, `isTerminating`, `lazySubmit`,
+  `externalSubmit`, `quietlyJoin(long, TimeUnit)`, `reinitialize`, `adaptInterruptible` (jdk26u's `InterruptibleTask`),
+  the static polls (null outside a pool's worker, as jdk26u's). Reflection: `AccessibleObject()` and its annotation members
+  (jdk26u's `AssertionError("All subclasses should override this method")`, reached only by a program's own subclass:
+  `Method`, `Constructor` and `Field` have theirs), `AccessibleObject_I` an `AnnotatedElement` so that a call through an
+  `AccessibleObject` reaches theirs; `Executable`'s abstract members in `Executable_I`; `Member.PUBLIC`, `DECLARED`;
+  `Class.isNestmateOf`, `getNestMembers` (the host first, then the registry's classes of the nest by name: jdk26u gives
+  the `NestMembers` attribute's order, which the forms do not keep), `getSigners` (a copy); `ClassLoader`'s constructor
+  with a name, `findClass(String, String)`, `findLibrary` (null, the JDK's default), `getClassLoadingLock` (the loader, or
+  one object per name for a parallel capable one), `setSigners`; `Package.isCompatibleWith`; `System.load`,
+  `Runtime.load` (no library loads: jdk26u's `load0` errors), `System.mapLibraryName` (Linux's `libL.so`, jdk26u's
+  "name too long" past 240), `Runtime.runFinalization`, `Enum.finalize` (no-ops, as the JDK's with finalization disabled);
+  `Thread.checkAccess`, the builders' setters on both builders, `ThreadGroup.list` (to `StdoutPrint`, which j2g's support
+  routes through `System.out`); `Date`'s deprecated setters (the date's fields in the default zone, one replaced,
+  normalized as `Date(y, m, d, h, mi, s)`); `String`'s fold-case comparison (`FoldCaseCompare`: jdk26u's
+  `StringLatin1.compareToFC`, `compareToFC_UTF16`, `StringUTF16.compareToFC`, over `CaseFolding.fold`, ß's "ss" kept).
+- *j2g's support functions*, when the member names a translated class (jrt cannot name one): `m/jb5-support-calls` in
+  `arbace/j2g/model.ae` (owner, member, function, the classes it needs, its roots) and `jb5-support-forms` in `out.ae`;
+  written when the owner is hand-written and its needs are translated, a call of the member becomes `J2g_F(receiver,
+  args)`, its roots reached only when the program makes the call, the owner's REPL table gets the member's entry. The
+  members: the locks' and `Semaphore`'s `getQueuedThreads`, `getQueuedReaderThreads`, `getQueuedWriterThreads`,
+  `getWaitingThreads` (an `ArrayList`, as AQS's); `Thread.join(Duration)`, `sleep(Duration)`
+  (`TimeUnit.NANOSECONDS.convert`'s saturation, then jrt's `JoinNanos`, `SleepNanos`); `String.compareToFoldCase`,
+  `equalsFoldCase`, `splitWithDelimiters` (`Pattern.splitWithDelimiters`); `Date.toLocaleString`
+  (`DateFormat.getDateTimeInstance().format`); `Member.accessFlags`; `Enum.describeConstable`; `Package.isSealed(URL)`;
+  `ForkJoinTask.invokeAll(Collection)`; `ForkJoinPool.drainTasksTo`; `ClassLoader.defineClass(String, ByteBuffer,
+  ProtectionDomain)`, `findResource(String, String)`, `findResources`; REPL entries for `ClassLoader`'s resource
+  helpers. A member a subclass may override (`Date.toLocaleString`, `Member.accessFlags`, `ClassLoader.findResource*`)
+  calls the receiver's own override first.
+- *the manifest's rules* (`test/jrt/manifest.ae`), for members Go already had that the manifest did not count: an
+  interface's methods include its embedded interfaces' (`Annotation`'s `equals`, `hashCode`, `toString`, `Object_I`'s), and
+  an abstract class's member its class interface declares is provided (`Record.toString`, `Executable`'s, `ForkJoinTask`'s
+  abstract `exec`, `getRawResult`, `setRawResult`); `Object.finalize` counted (j2g's `J2g_Finalize` since JMS1 (a); the
+  coverage's list had left it out since V8).
+
+**By design** (JBS2 (a), `test/jrt/java-base-by-design.edn`, the coverage's status `:by-design`, counted apart whatever Go has
+for the member): the native libraries (`System.load`, `loadLibrary`, `Runtime.load`, `loadLibrary`: named, jdk26u's
+`UnsatisfiedLinkError`) and `Proxy`'s protected constructor and field `h` (a proxy class is made over j2g's Dyn, with no
+Proxy struct to extend: not named). §5.7's other classes: defining classes from bytes is no gap since JD3 (the defineClass
+family defines interpreted classes); finalization none since JMS1 (a); FFM's linker and new module layers are members of
+classes not in Go (JB1, JB3 add them); Lookup's hidden classes JB4's.
+
+**Measured** (the program record, `bin/j2g --program` over the jrt world as JB0 ran it, then `bin/jrt-coverage --api`):
+of the 178, 116 provided, 4 by design, 58 left (48 absent, 10 partial);
+java.base 16,744 to 16,858 of 17,546 members provided (96.1%), the 1,556 classes in Go 16,858 of 16,932 (99.6%), 6 by design
+(`System.loadLibrary` and `Runtime.loadLibrary`, provided before, now by design: named, they fail as the JDK does for a
+library found nowhere); the cross-check's mismatches 0. By package, the 116: `java.util.concurrent` 33 (`ForkJoinPool` 15,
+`ForkJoinTask` 17, `Semaphore` 1), `java.util.concurrent.locks` 19 (`ReentrantLock` 6, `ReentrantReadWriteLock` 10 and its
+locks' constructors 2, `Condition` 1), `java.lang` 36 (`ClassLoader` 13, `Thread` 3 and its builders 6, `Class` 3, `String` 3,
+`Package` 2, `ThreadGroup`, `System`, `Runtime`, `Object`, `Enum`, `Record` 1 each), `java.lang.reflect` 17
+(`AccessibleObject` 7, `Executable` 7, `Member` 3), `java.util` 7 (`Date`), `java.lang.annotation` 3 (`Annotation`),
+`java.lang.ref` 1 (`Reference.clone`). Of the brief's two first groups: the concurrency classes' 58 (§5.6: the pool 23, its tasks 17,
+the locks 18), 50 provided and the pool's 8 left (below), and the `ReadLock` and `WriteLock` constructors besides; reflection's annotations' 24, 20 provided, `Proxy`'s 2 by design,
+`RecordComponent.getAnnotatedType` and `InvocationHandler.invokeDefault` left.
+
+**Left open** (58: 36 other milestones', 22 JB5's own, each with a proposal):
+
+| members | left to | why, and the proposal |
+|---|---|---|
+| `Module` 11, `Class.forName(Module, String)`, `ResourceBundle.getBundle(String, Module)`, `getBundle(String, Locale, Module)` | JB3 | the module system's API (§5.3) |
+| `MethodHandles`' 8 combinators, `classData`, `classDataAt` | JB4 | queue 620 |
+| the 10 partial (`RandomAccessFile` 3, `List.ofLazy`, `Map.ofLazy`, `CharBuffer.chars`, `DynamicConstantDesc.resolveConstantDesc`, `ForkJoinWorkerThread` 3) | JB1, JBS6 | JFR's events and the closure's Java-26 helpers (§5.6); the worker thread with the pool's follow-up |
+| `Enum.describeConstable` | JB1 | its support function is written once `Enum$EnumDesc` is in the closure (JB1's list): nothing more to do here |
+| `System.getLogger(String, ResourceBundle)` | JB1 | `LoggerFinder` (JB1's list) |
+| `ForkJoinPool`'s factory family (2 constructors, `defaultForkJoinWorkerThreadFactory`, `getFactory`) | JB1, JBS55 | `ForkJoinWorkerThreadFactory` is not in the world |
+| `ForkJoinPool.newTaskFor` 2, `submitWithTimeout`, `invokeAllUninterruptibly` | JBS55 | over translated types (`RunnableFuture`, `Consumer`, `List`): support functions over jrt's `InterruptibleTask`, which jrt has (its `NewTaskFor_*` and `SubmitWithTimeout`) |
+| `Class.getPermittedSubclasses` | JBS54 | the forms' `permits` are not in `ClassInfo` |
+| `InvocationHandler.invokeDefault` | JBS52 | a non-virtual call of a default method: JB4's `findSpecial` needs the same |
+| `RecordComponent.getAnnotatedType` | JBS58 | `TypeAnnotationSupport` has no entry for a record component |
+| `String.UNICODE_CASEFOLD_ORDER` | JBS51 | a `Comparator` (translated): jrt's overlay Java, converted on the host |
+| `URLClassLoader`'s `definePackage`, `findClass`, `getPermissions`; `ResourceBundle`'s `clearCache` 2, `getBundle` with a `Control` 3, `Control`'s `needsReload`, `newBundle` | JBS57 | jrt's own Java (overlay): `bin/jrt-convert update` on the host |
+
+
+**Proof.** On the VM (arm64): jrt's Go tests (jrt printed alone, TamaGo's go1.27.1) 169 of 182 pass and one skips, the others the 11 that read the frozen JVM's testdata and `TestRuntimeErrorMessages`, failing at the base too; the 11 `TestJB5*` pass; `bin/j2g-unit` 408 pass, its 2 failures and 2 skips the families that need the platform's class files; the arm64 build (`bin/arbace-go --build`, `ARBACE_AOT=0`) builds, 20 of JB5's 21 support functions written by j2g over the whole program and compiled (not `Enum.describeConstable`'s); `bin/java-check --essential` on it 428 of 428 pass, no regression. On the host, at the merge: the five programs' JDK runs (`bin/java-check --record-ref --only`) and their levels, the shipped build's record (`doc/go/java-base-coverage.edn`, from an amd64 gate build), and the manifest generated by `bin/jrt manifest` on the frozen JVM, which should equal the committed one.
+
+**Proposals (JBS50-JBS58)**, each with its recommendation; the report (reports/621) carries them as DECISION blocks:
+
+- **JBS50 What `:by-design` counts.** (a) A member the file lists is `:by-design` whatever Go has for it (a name that fails
+  as the JDK documents, or none), its status in Go kept beside in `members.edn` (as built: `System.loadLibrary` and
+  `Runtime.loadLibrary` leave "provided"); (b) only members not provided (a named one stays `:hand-written`). *Recommended:
+  (a)*: "provided" then means the member works.
+- **JBS51 `String.UNICODE_CASEFOLD_ORDER`.** (a) jrt's own Java, `jdk.internal.jrt.FoldCaseComparator` in `overlay/jdk`
+  beside `CaseInsensitiveComparator` (its `compare` `a.compareToFoldCase(b)`, JB5's support function), converted by
+  `bin/jrt-convert update` on the host, the field set by j2g's support as `CASE_INSENSITIVE_ORDER` is; (b) jdk26u's
+  `String$FoldCaseComparator`, a variant of `String` translated (`String` is hand-written: no). *Recommended: (a)*, on the
+  host (the VM has no javac on Arbace to convert with).
+- **JBS52 `InvocationHandler.invokeDefault`.** (a) a non-virtual invoker in `MethodInfo` (`Special`: the declaring
+  interface's default body, not the receiver's override), written by j2g for default methods, shared with JB4's
+  `Lookup.findSpecial`/`unreflectSpecial`; (b) by design (`UnsupportedOperationException`). *Recommended: (a) with JB4.*
+- **JBS53 `Proxy`'s constructor and `h`.** (a) by design, as recorded; (b) a jrt struct `Proxy` (`Object` and `h`) that a
+  program's own subclass embeds and Dyn's proxy classes set. *Recommended: (a)* until a program needs (b).
+- **JBS54 `Class.getPermittedSubclasses` and `isSealed`.** (a) j2g writes the analysis's `permits` (the forms have them)
+  into `ClassInfo` (`Permits`), `getPermittedSubclasses` the classes of the world among them; (b) by design. *Recommended:
+  (a)*, a change of j2g's `ClassInfo` writer, in the JB3+JB5 window.
+- **JBS55 The pool's 8.** (a) now: `newTaskFor` 2, `submitWithTimeout`, `invokeAllUninterruptibly` as support functions over
+  jrt's `InterruptibleTask` (jrt has `NewTaskFor_*`, `SubmitWithTimeout`); the factory family (2 constructors,
+  `defaultForkJoinWorkerThreadFactory`, `getFactory`) once JB1 brings `ForkJoinWorkerThreadFactory`; (b) all with JBS6's
+  measured follow-up (jdk26u's pool translated). *Recommended: (a)*, (b) still measured as JBS6 (c) says.
+- **JBS56 `bin/jrt manifest --api`.** (a) the manifest's and tables' generator on the tools' host from `classfiles.py`'s
+  data, as `bin/jrt-coverage --api` measures (the VM's port does it: the committed files at the base but for the new
+  rule's lines); (b) the frozen JVM only, as now. *Recommended: (a)*: the VM and any host without the frozen JVM can
+  regenerate them.
+- **JBS57 `URLClassLoader`'s 3 and `ResourceBundle`'s 7.** (a) in jrt's overlay Java (`definePackage`, `getPermissions`
+  translate; `findClass` of a class the world lacks `ClassNotFoundException`; the `Control` overloads over the bundle
+  cache), `bin/jrt-convert update` on the host; (b) wait for JB3's module overloads and do them together. *Recommended:
+  (b)*: the same files, one conversion.
+- **JBS58 `RecordComponent.getAnnotatedType`.** (a) `TypeAnnotationSupport`'s `buildAnnotatedType` over the component's
+  generic type with its type annotations from the forms (none kept today: an `AnnotatedType` without annotations, as the
+  JDK gives for an unannotated component); (b) left absent. *Recommended: (a)*, small, with JB1.
