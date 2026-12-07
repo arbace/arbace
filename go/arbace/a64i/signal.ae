@@ -9,8 +9,12 @@
 ;; starts with x0 the signal, x1 and x2 siginfo and the ucontext (with SA_SIGINFO), x29 the frame record, x30 the restorer
 ;; (SA_RESTORER) or a64i's trampoline page (Linux's is the vdso's, which a64i has none of), the mask with sa_mask and the signal
 ;; (unless SA_NODEFER) added. rt_sigreturn restores the registers, the FP/SIMD record, the mask and the alternate stack.
-;; Not modelled: a pending signal interrupting a blocking system call (a64i's futex, nanosleep and epoll waits run to their end
-;; first: a delay, which Linux allows), the real-time signals' queue (one pending each), SVE, SME and the extra context records.
+;; RV7 (review 612 F2): a signal sent to a thread blocked in a wait (futex, nanosleep, clock_nanosleep, epoll_pwait, a read of a pipe,
+;; a blocking eventfd read) interrupts it (crt's Interrupt): nanosleep, clock_nanosleep, a timed futex wait and epoll_pwait fail with
+;; EINTR whatever SA_RESTART says, an untimed futex wait, a read and an eventfd read are restarted after a handler with SA_RESTART (pc
+;; back at the svc, x0 its first argument), else EINTR, and restarted at once when no handler runs. (Before, the comment here called
+;; the wait to its end "a delay, which Linux allows": wrong for a wait with no timeout, which never ends: review 612 F2.)
+;; Not modelled: the real-time signals' queue (one pending each), SVE, SME and the extra context records.
 (in-ns 'go.arbace.a64i) (go/file "signal.go" :imports [
     [fmt "fmt"]
     [bits "math/bits"]
@@ -24,6 +28,7 @@
   [^{:tag uint64 :val 67108864} saRestorer 0x04000000]
   [^{:tag uint64 :val 1073741824} saNodefer 0x40000000]
   [^{:tag uint64 :val 2147483648} saResethand 0x80000000]
+  [^{:tag uint64 :val 268435456} saRestart 0x10000000]
   [^{:tag uint64 :val 4688} frameSize 4688] ; sizeof(struct rt_sigframe): siginfo 128, ucontext 4,560
   [^{:tag uint64 :val 128} ucOff 128]
   [^{:tag uint64 :val 304} mcOff 304] ; uc_mcontext: fault_address, then regs[31], sp, pc, pstate
@@ -126,6 +131,15 @@
 
 
 (go/method deliverPending "deliverPending delivers the thread's pending signals it does not block, each in its turn (Linux's do_signal at the return\nto user space: the synchronous ones first, then the lowest), the last delivered's handler the first to run.\n" [^{:tag (* CPU)} c]
+  ;; RV7 (review 612 F2): the thread's signals are being delivered: its interruption's mark is spent
+  (when (!= (.-task c) nil)
+    (.ClearInterrupt (.-Sys (.-K c)) (.-task c)))
+
+  (defer ((fn []
+            ;; an interrupted call whose signals were all ignored, or ended the process: restarted, as Linux restarts it
+            (when (and (.-restart c) (not (.-Done c)))
+              (.restartCall c (.-restartX0 c))))))
+
   (while (and (not (.-Done c)) (!= (bit-and-not (.-Pending c) (.-SigMask c)) 0))
     (let [d (bit-and-not (.-Pending c) (.-SigMask c))
           ^int sig 0]
@@ -153,10 +167,20 @@
 
 (go/method deliver "deliver builds the signal's frame and starts its handler (Linux's setup_rt_frame and setup_return on arm64); a frame that\ncannot be written ends the process with SIGSEGV (Linux's force_sigsegv).\n" [^{:tag (* CPU)} c ^int sig ^sigInfo info ^uint64 addr ^uint64 fa ^uint64 esr ^uint64 btype]
   (let [act (.handler c sig)
-        flags (aget act 1)
-        sp (aget (.-X c) 31)]
+        flags (aget act 1)]
+    ;; RV7 (review 612 F2): the system call the signal interrupted, restarted after the handler (SA_RESTART) or -EINTR
+    (when (.-restart c)
+      (if (!= (bit-and flags saRestart) 0)
+        (.restartCall c (.-restartX0 c))
+        (do
+          (set! (.-restart c) false)
+          (aset (.-X c) 0 eintr))))
+
+    (let [sp (aget (.-X c) 31)
+          onAlt false]
     (when (and (!= (bit-and flags saOnstack) 0) (!= (.-AltSize c) 0) (not (.onAltStack c sp)))
-      (set! sp (+ (.-AltSP c) (.-AltSize c))))
+      (set! sp (+ (.-AltSP c) (.-AltSize c)))
+      (set! onAlt true))
 
     (let [rec (bit-and-not (- sp 16) 15)
           frame (- rec frameSize)
@@ -247,8 +271,13 @@
         (set! (.-SigMask c) bit-or (sigBit sig)))
 
       (set! (.-SigMask c) bit-and-not (bit-or (sigBit sigKILL) (sigBit sigSTOP)))
+      ;; L1 (review 612): SS_AUTODISARM, the alternate stack disabled while the handler runs on it (Linux's __save_altstack), the
+      ;; frame's uc_stack restoring it at rt_sigreturn
+      (when (and onAlt (!= (bit-and (.-AltFlags c) ssAutodisarm) 0))
+        (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable)))
+
       (when (!= (bit-and flags saResethand) 0)
-        (aset (aget (.-actions (.-P c)) sig) 0 0)))))
+        (aset (aget (.-actions (.-P c)) sig) 0 0))))))
 
 
 (go/method trampoline "trampoline is the address of a64i's sigreturn trampoline (mov x8, #139; svc #0), a page mapped at its first use: the\nhandler's return when the disposition has no restorer (Linux's is the vdso's __kernel_rt_sigreturn).\n" ^uint64 [^{:tag (* CPU)} c]
@@ -341,11 +370,12 @@
               ssize (r (+ ucOff 32) 8)]
           (when (not (.onAltStack c frame))
             ;; restore_altstack: sigaltstack(uc_stack) (its errors ignored)
-            (cond
-              (== sflags ssDisable)
-              (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable))
-              (and (== sflags 0) (>= ssize minSigStk))
-              (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values ssp ssize 0)))))
+            (let [mode (bit-and-not sflags ssAutodisarm)]
+              (cond
+                (== mode ssDisable)
+                (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable))
+                (and ^:go/paren (or (== mode 0) (== mode ssOnstack)) (>= ssize minSigStk))
+                (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values ssp ssize (bit-and sflags ssAutodisarm)))))))
 
         (set! (.-X c) x)
         (set! (.-Q c) q)

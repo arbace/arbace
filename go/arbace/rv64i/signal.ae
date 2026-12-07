@@ -17,7 +17,11 @@
 ;;     BUS_ADRALN 1, ILL_ILLOPC 1, TRAP_BRKPT 1 (Go's defs_linux_riscv64.go:79-88 names the SEGV and BUS codes);
 ;;   - a signal sent by kill, tkill or tgkill is delivered at the end of the instruction where it is pending and not blocked (the
 ;;     ecall's, for a signal a thread sends itself), si_code SI_USER 0 or SI_TKILL -6, si_pid and si_uid at 16 and 20.
-;; Not modelled, as on a64i: a pending signal interrupting a blocking system call, the real-time signals' queue, V's state.
+;;   - a signal sent to a thread blocked in a wait (futex, nanosleep, clock_nanosleep, epoll_pwait, a read of a pipe, a blocking
+;;     eventfd read) interrupts it (RV7, review 612 F2: crt's Interrupt): nanosleep, clock_nanosleep, a timed futex wait and
+;;     epoll_pwait fail with EINTR whatever SA_RESTART says, an untimed futex wait, a read and an eventfd read are restarted after a
+;;     handler with SA_RESTART (pc back at the ecall, a0 its first argument), else EINTR, and restarted at once when no handler runs.
+;; Not modelled, as on a64i: the real-time signals' queue, V's state.
 (in-ns 'go.arbace.rv64i) (go/file "signal.go" :imports [
     [fmt "fmt"]
     [bits "math/bits"]
@@ -33,6 +37,7 @@ the ucontext's offsets (musl's bits/signal.h:9-36, 59-72 and alltypes.h.in:76; G
   [^{:tag uint64 :val 134217728} saOnstack 0x08000000]
   [^{:tag uint64 :val 1073741824} saNodefer 0x40000000]
   [^{:tag uint64 :val 2147483648} saResethand 0x80000000]
+  [^{:tag uint64 :val 268435456} saRestart 0x10000000]
   [^{:tag uint64 :val 128} siSize 128]
   [^{:tag uint64 :val 128} ucOff 128] ; the ucontext after siginfo
   [^{:tag uint64 :val 16} ucStackOff 16] ; uc_stack: ss_sp, ss_flags at +8, ss_size at +16
@@ -105,7 +110,8 @@ the thread does not block it; else the fault stays the process's end.
 
 (go/var ^{:tag string :doc "injLinux, from RV64I_LINUX_INJECT, is the Linux layer's injected fault (the negative controls of go-check and of the
 linux programs): nodeliver keeps every sent signal pending, never delivered (Go's preemption and os/signal then never happen);
-notls makes clone ignore CLONE_SETTLS (the new thread's tp the parent's).
+notls makes clone ignore CLONE_SETTLS (the new thread's tp the parent's); RV7's fixes of review 612: syncio makes crt's host reads and
+writes hold the scheduler's baton again (F1), nointr makes a sent signal interrupt no wait (F2), nof3 makes the calls F3 added ENOSYS.
 "} injLinux (os/Getenv "RV64I_LINUX_INJECT"))
 
 
@@ -114,6 +120,15 @@ then the lowest), the last delivered's handler the first to run.
 " [^{:tag (* CPU)} c]
   (when (== injLinux "nodeliver")
     (return))
+
+  ;; RV7 (review 612 F2): the thread's signals are being delivered: its interruption's mark is spent
+  (when (!= (.-task c) nil)
+    (.ClearInterrupt (.-Sys (.-K c)) (.-task c)))
+
+  (defer ((fn []
+            ;; an interrupted call whose signals were all ignored, or ended the process: restarted, as Linux restarts it
+            (when (and (.-restart c) (not (.-Done c)))
+              (.restartCall c (.-restartA0 c))))))
 
   (while (and (not (.-Done c)) (!= (bit-and-not (.-Pending c) (.-SigMask c)) 0))
     (let [d (bit-and-not (.-Pending c) (.-SigMask c))
@@ -142,10 +157,20 @@ then the lowest), the last delivered's handler the first to run.
 
 (go/method deliver "deliver builds the signal's frame and starts its handler; a frame that cannot be written ends the process with SIGSEGV.\n" [^{:tag (* CPU)} c ^int sig ^sigInfo info ^uint64 addr]
   (let [act (.handler c sig)
-        flags (aget act 1)
-        sp (aget (.-X c) 2)]
+        flags (aget act 1)]
+    ;; RV7 (review 612 F2): the system call the signal interrupted, restarted after the handler (SA_RESTART) or -EINTR
+    (when (.-restart c)
+      (if (!= (bit-and flags saRestart) 0)
+        (.restartCall c (.-restartA0 c))
+        (do
+          (set! (.-restart c) false)
+          (aset (.-X c) 10 eintr))))
+
+    (let [sp (aget (.-X c) 2)
+          onAlt false]
     (when (and (!= (bit-and flags saOnstack) 0) (!= (.-AltSize c) 0) (not (.onAltStack c sp)))
-      (set! sp (+ (.-AltSP c) (.-AltSize c))))
+      (set! sp (+ (.-AltSP c) (.-AltSize c)))
+      (set! onAlt true))
 
     (let [frame (bit-and-not (- sp frameSize) 15)
           ok true
@@ -196,8 +221,13 @@ then the lowest), the last delivered's handler the first to run.
         (set! (.-SigMask c) bit-or (sigBit sig)))
 
       (set! (.-SigMask c) bit-and-not (bit-or (sigBit sigKILL) (sigBit sigSTOP)))
+      ;; L1 (review 612): SS_AUTODISARM, the alternate stack disabled while the handler runs on it (Linux's __save_altstack), the
+      ;; frame's uc_stack restoring it at rt_sigreturn
+      (when (and onAlt (!= (bit-and (.-AltFlags c) ssAutodisarm) 0))
+        (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable)))
+
       (when (!= (bit-and flags saResethand) 0)
-        (aset (aget (.-actions (.-P c)) sig) 0 0)))))
+        (aset (aget (.-actions (.-P c)) sig) 0 0))))))
 
 
 (go/method trampoline "trampoline is the address of rv64i's sigreturn trampoline, a page mapped at its first use, holding musl's __restore_rt
@@ -258,11 +288,12 @@ sp is not on it); a frame that cannot be read ends the process with SIGSEGV.
             ssize (r (+ ucOff ucStackOff 16) 8)]
         (when (not (.onAltStack c frame))
           ;; restore_altstack: sigaltstack(uc_stack) (its errors ignored)
-          (cond
-            (== sflags ssDisable)
-            (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable))
-            (and (== sflags 0) (>= ssize minSigStk))
-            (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values ssp ssize 0))))
+          (let [mode (bit-and-not sflags ssAutodisarm)]
+            (cond
+              (== mode ssDisable)
+              (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable))
+              (and ^:go/paren (or (== mode 0) (== mode ssOnstack)) (>= ssize minSigStk))
+              (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values ssp ssize (bit-and sflags ssAutodisarm))))))
 
         (set! (.-X c) x)
         (set! (.-F c) f)

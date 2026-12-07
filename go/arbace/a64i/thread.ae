@@ -12,7 +12,8 @@
     [syscall "syscall"]
     [time "time"]
 
-    [crt "arbace/crt"]])
+    [crt "arbace/crt"]
+    [emu "arbace/emu"]])
 
 
 (go/type proc "proc is the process's part the threads share: the signals' dispositions (each Linux's struct sigaction on arm64:\nhandler, flags, restorer, mask) and the scheduler's tasks by thread id.\n" (struct
@@ -21,7 +22,11 @@
     ^{:tag (map int (* CPU)) :doc "the threads' CPUs by thread id (AR20: a signal's target)\n"} cpus
     ^{:tag uint64 :doc "the sigreturn trampoline's page, once mapped (AR20)\n"} tramp
     ^{:tag (map int (* pollObj)) :doc "the poller's descriptors (epoll, eventfd), from pollFd\n"} polls
-    ^int nextFd))
+    ^int nextFd
+    ^{:tag (* emu/Timers) :doc "timers is the process's itimers and POSIX timers (RV7, review 612 F3; made at their first call), doneSteps the
+instructions of its threads that ended (the process's CPU clock counts them).
+"} timers
+    ^uint64 doneSteps))
 
 
 (go/type threadEnd "threadEnd is the end of the process raised in the main thread when another thread ended it with a fatal signal.\n" (struct
@@ -41,6 +46,8 @@
   [^{:val 19} sigSTOP 19]
   [^{:val 2} ssDisable 2]
   [^{:val 1} ssOnstack 1]
+  [^{:tag uint64 :val 2147483648} ssAutodisarm 0x80000000] ; SS_AUTODISARM: musl's include/signal.h:260 (SS_FLAG_BITS)
+  [^{:val 4} eINTR 4]
   [^{:val 5120} minSigStk 5120] ; MINSIGSTKSZ on arm64
   [^{:tag uint64 :val 65792} cloneThreadFlags 0x10100] ; CLONE_VM | CLONE_THREAD
   [^{:tag uint64 :val 2048} cloneSighand 0x800]
@@ -144,6 +151,10 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
         (.onAltStack c (aget (.-X c) 31))
         (set! flags ssOnstack))
 
+      ;; L1 (review 612): the flag bits kept (SS_AUTODISARM) reported beside the state, as Linux's do_sigaltstack
+      (when (!= (.-AltSize c) 0)
+        (set! flags bit-or (bit-and (.-AltFlags c) ssAutodisarm)))
+
       (when (not (and (.Write (.-AS c) old 8 (.-AltSP c)) (.Write (.-AS c) (+ old 8) 8 flags) (.Write (.-AS c) (+ old 16) 8 (.-AltSize c))))
         (return (- eFAULT)))))
 
@@ -154,19 +165,21 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
       (when (not (and ok1 ok2 ok3))
         (return (- eFAULT)))
 
-      (when (!= (bit-and-not flags ssDisable) 0)
-        (return (- eINVAL)))
+      ;; L1 (review 612): ss_flags' mode SS_DISABLE, 0 or SS_ONSTACK (taken as 0, as Linux does), with SS_AUTODISARM
+      (let [mode (bit-and-not flags ssAutodisarm)]
+        (when (and (!= mode 0) (!= mode ssDisable) (!= mode ssOnstack))
+          (return (- eINVAL)))
 
-      (when (and (.onAltStack c (aget (.-X c) 31)) (!= (.-AltSize c) 0))
-        (return (- ePERM)))
+        (when (and (.onAltStack c (aget (.-X c) 31)) (!= (.-AltSize c) 0))
+          (return (- ePERM)))
 
-      (if (!= flags 0)
-        (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable))
-        (do
-          (when (< size minSigStk)
-            (return (- eNOMEM)))
+        (if (== mode ssDisable)
+          (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable))
+          (do
+            (when (< size minSigStk)
+              (return (- eNOMEM)))
 
-          (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values sp size 0))))))
+            (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values sp size (bit-and flags ssAutodisarm))))))))
 
   0)
 
@@ -220,12 +233,81 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
             (when [o (aget (.-cpus (.-P c)) target)] (!= o nil)
               (set! x o))))
 
-        (set! (.-Pending x) bit-or (sigBit sig))
-        (aset (.-pendInfo x) sig (lit sigInfo code (conv int32 (.-Pid c)) (conv uint32 (os/Getuid))))
-        (when strace
-          (fmt/Fprintf os/Stderr "a64i: [%d] signal %d pending in thread %d\n" (.tid c) sig (.tid x)))
-
+        (.pend c x sig (lit sigInfo code (conv int32 (.-Pid c)) (conv uint32 (os/Getuid))))
         0))))
+
+
+(go/method pend "pend makes sig pending in thread x (sent by c, the running thread) with its siginfo; when x is another thread that does not
+block it, its wait is interrupted (RV7, review 612 F2: crt's Interrupt, as Linux's signal_wake_up), the signal delivered when x runs
+again.
+" [^{:tag (* CPU)} c ^{:tag (* CPU)} x ^int sig ^sigInfo info]
+  (set! (.-Pending x) bit-or (sigBit sig))
+  (aset (.-pendInfo x) sig info)
+  (when strace
+    (fmt/Fprintf os/Stderr "a64i: [%d] signal %d pending in thread %d\n" (.tid c) sig (.tid x)))
+
+  (when (and (!= x c) (== (bit-and (.-SigMask x) (sigBit sig)) 0) (!= (.-task x) nil) (!= injFlag "i"))
+    (.Interrupt (.-Sys (.-K c)) (.-task x))))
+
+
+(go/method timers "timers is the process's timers (emu's Timers), made at their first use: the CPU clocks count instructions (Steps, a
+nanosecond each: emu's choice), the process's those of its live threads and of the ended ones, the wall clocks crt's.
+" ^{:tag (* emu/Timers)} [^{:tag (* CPU)} c]
+  (let [p (.p c)]
+    (when (== (.-timers p) nil)
+      (let [first c
+            k (.-K c)
+            cpuOf (fn [^int tid] :results [(* CPU)]
+                    (when (== (len (.-cpus p)) 0)
+                      (when (== tid (.tid first))
+                        (return first))
+
+                      (return nil))
+
+                    (return (aget (.-cpus p) tid)))]
+        (set! (.-timers p) (addr (lit emu/Timers
+          :Now (fn [^int clock ^int owner] :results [int64 bool]
+                 (switch clock
+                   (case [2]
+                     (let [n (.-doneSteps p)]
+                       (if (== (len (.-cpus p)) 0)
+                         (set! n + (.-Steps first))
+                         (range [_ o (.-cpus p)]
+                           (set! n + (.-Steps o))))
+
+                       (return (conv int64 n) true)))
+                   (case [3]
+                     (when [o (cpuOf owner)] (and (!= o nil) (not (.-Done o)))
+                       (return (conv int64 (.-Steps o)) true))
+
+                     (return 0 false)))
+
+                 (return (emu/WallNow k clock)))
+          :IsThread (fn [^int tid] :results [bool]
+                      (return (!= (cpuOf tid) nil))))))))
+
+    (.-timers p)))
+
+
+(go/method timerTick "timerTick sends the signals of the timers that expired (emu's Due), at the running thread's quantum: a thread's
+(SIGEV_THREAD_ID) to it, the process's to the running thread unless it blocks the signal, else to the lowest thread that does not
+(kill's rule).
+" [^{:tag (* CPU)} c]
+  (range [_ f (.Due (.-timers (.-P c)) (.tid c))]
+    (let [x c
+          bit (sigBit (.-Sig f))]
+      (cond
+        (!= (.-Tid f) 0)
+        (when (!= (.-Tid f) (.tid c))
+          (set! x (aget (.-cpus (.-P c)) (.-Tid f))))
+        (!= (bit-and (.-SigMask c) bit) 0)
+        (let [^int best 0]
+          (range [tid o (.-cpus (.-P c))]
+            (when (and (== (bit-and (.-SigMask o) bit) 0) (not (.-Done o)) ^:go/paren (or (== best 0) (< tid best)))
+              (set! (values best x) (values tid o))))))
+
+      (when (!= x nil)
+        (.pend c x (.-Sig f) (lit sigInfo :code (.-Code f)))))))
 
 
 (go/method clone "clone is clone(flags, stack, parent_tid, tls, child_tid) of a thread (CLONE_VM, CLONE_THREAD and CLONE_SIGHAND): a copy of\nthe calling CPU, x0 0, its stack and (CLONE_SETTLS) TPIDR_EL0 the given ones, made runnable last; CLONE_PARENT_SETTID and\nCLONE_CHILD_SETTID store its id, CLONE_CHILD_CLEARTID's word is cleared and woken at its end. The new thread's id, or\n-ENOSYS for a process (fork, vfork: one process).\n" ^int64 [^{:tag (* CPU)} c ^uint64 flags ^uint64 stack ^uint64 ptid ^uint64 tls ^uint64 ctid]
@@ -234,6 +316,9 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
 
   (let [sys (.-Sys (.-K c))
         p (.p c)]
+    (when (== injFlag "y")
+      (set! (.-SyncIO sys) true))
+
     (when (== (.-Sched sys) nil)
       (let [m (.-Main (.Threads sys))]
         (aset (.-tasks p) (.-Tid m) m)
@@ -286,6 +371,7 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
   (let [sys (.-Sys (.-K c))]
     (.Start sys (.-task c))
     (.run c)
+    (set! (.-doneSteps (.-P c)) + (.-Steps c))
     (delete (.-tasks (.-P c)) (.-Tid c))
     (delete (.-cpus (.-P c)) (.-Tid c))
     (cond
@@ -299,9 +385,17 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
 
 (go/method run "run executes the thread until it ends, giving the other threads their turns every quantum of instructions. The quantum's\nend is the timer interrupt's exception: its return clears the exclusive monitor (queue 308), so that a store-exclusive whose\nload-exclusive came before another thread ran fails and its loop retries, as on the CPU, where the other thread's store to\nthe granule and the context switch's exception return clear it.\n" [^{:tag (* CPU)} c]
   (while (.Step c)
-    (when (and (.-threaded c) (== (bit-and (.-Steps c) quantumMask) 0))
-      (.clearMonitor c)
-      (.Yield (.-Sys (.-K c))))))
+    (when (== (bit-and (.-Steps c) quantumMask) 0)
+      ;; RV7 (review 612 F3): the timers looked at every quantum
+      (when (and (!= (.-P c) nil) (!= (.-timers (.-P c)) nil))
+        (.timerTick c))
+
+      (when (.-threaded c)
+        (.clearMonitor c)
+        (.Yield (.-Sys (.-K c)))
+        ;; a signal sent while it waited its turn: delivered before its next instruction, as at the return from the interrupt
+        (when (and (!= (bit-and-not (.-Pending c) (.-SigMask c)) 0) (not (.-Done c)))
+          (.deliverPending c))))))
 
 
 (go/method ended "ended is the main thread's end raised by another thread (crt's Sched.Over, raised where the main thread waited): its\nexit_group's code or its fatal signal.\n" [^{:tag (* CPU)} c ^any r]
@@ -326,6 +420,7 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
   [^{:val 900} pollFd 900]
   [^{:tag uint64 :val 1} epollIn 1]
   [^{:tag uint64 :val 2048} efdNonblock 0x800]
+  [^{:tag uint64 :val 1} efdSemaphore 1]
   [^{:val 11} eAGAIN 11]
   [^{:val 9} eBADF 9]
   [^{:val 17} eEXIST 17]
@@ -411,14 +506,29 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
             (when (or (.-epoll o) (< (aget args 2) 8))
               (return (- eINVAL) true))
 
-            (when (== (.-count o) 0)
-              (return (- eAGAIN) true))
+            ;; L3 (review 612): a zero counter waits without EFD_NONBLOCK (as epollWait waits; a signal restarts the read,
+            ;; ERESTARTSYS), EAGAIN with it; EFD_SEMAPHORE reads 1 and takes 1, else the whole counter, zeroed
+            (while (== (.-count o) 0)
+              (when (!= (bit-and (.-flags o) efdNonblock) 0)
+                (return (- eAGAIN) true))
 
-            (when (not (.Write (.-AS c) (aget args 1) 8 (.-count o)))
-              (return (- eFAULT) true))
+              (when (.interrupted c)
+                (return (- crt/ERestartSys) true))
 
-            (set! (.-count o) 0)
-            (return 8 true))
+              (when (.-threaded c)
+                (.Yield (.-Sys (.-K c))))
+
+              (time/Sleep (* 100 time/Microsecond)))
+
+            (let [v (.-count o)]
+              (when (!= (bit-and (.-flags o) efdSemaphore) 0)
+                (set! v 1))
+
+              (when (not (.Write (.-AS c) (aget args 1) 8 v))
+                (return (- eFAULT) true))
+
+              (set! (.-count o) - v)
+              (return 8 true)))
           (default
             (when (or (.-epoll o) (< (aget args 2) 8))
               (return (- eINVAL) true))
@@ -426,6 +536,10 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
             (let [(values v ok) (.Read (.-AS c) (aget args 1) 8)]
               (when (not ok)
                 (return (- eFAULT) true))
+
+              ;; L3 (review 612): the value 2^64-1 EINVAL, as Linux's eventfd_write
+              (when (== v (bit-not (conv uint64 0)))
+                (return (- eINVAL) true))
 
               (set! (.-count o) + v)
               (return 8 true)))))))
@@ -460,6 +574,10 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
         (when (or (> k 0) (== ms 0) (and (> ms 0) (not (.Before (time/Now) deadline))))
           (return (conv int64 k))))
 
+      ;; RV7 (review 612 F2): a signal the thread does not block, sent while it waits, interrupts the wait (EINTR whatever SA_RESTART)
+      (when (and (.interrupted c) (!= injFlag "i"))
+        (return (- eINTR)))
+
       ;; nothing ready: the other threads run, then a short real wait
       (when (.-threaded c)
         (.Yield (.-Sys (.-K c))))
@@ -471,3 +589,7 @@ ignores (inheritedIgnored), as execve keeps an ignored signal ignored.\n" ^{:tag
         (time/Sleep d)))
 
     0))
+
+
+(go/method interrupted "interrupted is whether a signal the thread does not block is pending (a wait of the poller's then ends, RV7 review 612\nF2).\n" ^bool [^{:tag (* CPU)} c]
+  (!= (bit-and-not (.-Pending c) (.-SigMask c)) 0))
