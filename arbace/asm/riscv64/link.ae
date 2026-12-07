@@ -459,11 +459,27 @@
 
 (declare link* link-relocatable merge-attributes)
 
+(defn binary-object
+  "A raw input file as lld's BinaryFile::parse makes it (-b binary): a section .data (SHF_ALLOC|SHF_WRITE, alignment 8) of the
+  file's bytes and the symbols _binary_NAME_start, _end and _size (absolute), NAME the path as given with each character not a
+  letter or digit made `_`; in arbace.asm.elf/read-object's shape."
+  [^String path ^bytes b]
+  (let [n (str/replace path #"[^A-Za-z0-9]" "_") size (alength b)
+        sym (fn [i nm sh v] {:index i :name nm :name-off 0 :bind elf/STB_GLOBAL :type 1 :other 0 :shndx sh :value v :size 0})]
+    {:header {:class 2 :data 1 :osabi 0 :type 1 :machine 243 :flags 0 :shstrndx 0 :shoff 0}
+     :sections [{:index 0 :name "" :name-off 0 :type 0 :flags 0 :offset 0 :size 0 :link 0 :info 0 :align 0 :entsize 0 :data (byte-array 0)}
+                {:index 1 :name ".data" :name-off 0 :type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :offset 0
+                 :size size :link 0 :info 0 :align 8 :entsize 0 :data b}]
+     :symbols [{:index 0 :name "" :name-off 0 :bind 0 :type 0 :other 0 :shndx 0 :value 0 :size 0}
+               (sym 1 (str "_binary_" n "_start") 1 0) (sym 2 (str "_binary_" n "_end") 1 size) (sym 3 (str "_binary_" n "_size") 0xfff1 size)]
+     :relocs []}))
+
 (defn link
   "The static executable of the objects `inputs` ([PATH BYTES]...) for riscv64, relaxed unless :no-relax: arbace.asm.link's
   result ({:bytes} or {:error} or {:unsupported})."
   [inputs & [opts]]
-  (try (let [_ (when (some (fn [[_ b]] (let [o (if (map? b) b (try (elf/read-object b) (catch Exception _ nil)))]
+  (try (let [inputs (if-let [bs (:binary-inputs opts)] (mapv (fn [[p b]] (if (and (contains? bs p) (bytes? b)) [p (binary-object p b)] [p b])) inputs) inputs)
+             _ (when (some (fn [[_ b]] (let [o (if (map? b) b (try (elf/read-object b) (catch Exception _ nil)))]
                                         (some #(= 0x40000014 (long (:type %))) (:sections o))))
                          inputs)
                 (throw (ex-info "CREL relocations (SHT_CREL) not read" {:link/unsupported :crel})))
@@ -475,6 +491,92 @@
            (cond (:link/unsupported d) {:unsupported (:link/unsupported d) :what (.getMessage ex)}
                  (:link/error d) {:error (:link/error d)}
                  :else (throw ex))))))
+
+(def ^:private zicfi-bits
+  "GNU_PROPERTY_RISCV_FEATURE_1_AND's bits (llvm/BinaryFormat/ELF.h)."
+  {:unlabeled 1 :ss 2 :func-sig 4})
+
+(def ^:private zicfi-names
+  {1 "GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_UNLABELED" 2 "GNU_PROPERTY_RISCV_FEATURE_1_CFI_SS" 4 "GNU_PROPERTY_RISCV_FEATURE_1_CFI_LP_FUNC_SIG"})
+
+(defn- note-features
+  "The GNU_PROPERTY_RISCV_FEATURE_1_AND value of an object's .note.gnu.property (0 when it has none): its notes walked
+  (NT_GNU_PROPERTY_TYPE_0 of the owner GNU), their properties (readGnuPropertyNote), descriptors aligned to the word."
+  [o]
+  (let [w (if (= 1 (long (get-in o [:header :class]))) 4 8)]
+    (reduce bit-or 0
+            (for [s (:sections o) :when (= ".note.gnu.property" (:name s))
+                  :let [^bytes b (:data s) n (alength b)
+                        u (fn [^long at] (if (<= (+ at 4) n) (bit-or (bit-and (long (aget b at)) 0xff) (bit-shift-left (bit-and (long (aget b (+ at 1))) 0xff) 8)
+                                                                     (bit-shift-left (bit-and (long (aget b (+ at 2))) 0xff) 16) (bit-shift-left (bit-and (long (aget b (+ at 3))) 0xff) 24))
+                                         0))]
+                  v (loop [at 0 acc []]
+                      (if (> (+ at 12) n)
+                        acc
+                        (let [namesz (u at) descsz (u (+ at 4)) type (u (+ at 8))
+                              d0 (align-up (+ at 12 namesz) 4) dend (+ d0 descsz)
+                              own (String. b (int (+ at 12)) (int (max 0 (min (dec namesz) (- n at 12)))) "ISO-8859-1")
+                              props (when (and (= 5 type) (= "GNU" own))
+                                      (loop [p d0 acc []]
+                                        (if (> (+ p 8) dend)
+                                          acc
+                                          (let [pt (u p) sz (u (+ p 4))]
+                                            (recur (+ p 8 (align-up sz w)) (if (and (= pt 0xc0000000) (>= sz 4)) (conj acc (u (+ p 8))) acc))))))]
+                          (recur (align-up dend w) (into acc props)))))]
+              v))))
+
+(defn- property-note
+  "The output's .note.gnu.property (GnuPropertySection::writeTo, RISC-V's GNU_PROPERTY_RISCV_FEATURE_1_AND) as an input object."
+  [features]
+  (let [b (byte-array 32)
+        put (fn [at v] (dotimes [k 4] (aset-byte b (+ at k) (unchecked-byte (bit-and (bit-shift-right (long v) (* 8 k)) 0xff)))))]
+    (put 0 4) (put 4 16) (put 8 5) (put 12 0x554e47) (put 16 0xc0000000) (put 20 4) (put 24 features)
+    {:header {:class 2 :data 1 :osabi 0 :type 1 :machine 243 :flags 0 :shstrndx 0 :shoff 0}
+     :sections [{:index 0 :name "" :name-off 0 :type 0 :flags 0 :offset 0 :size 0 :link 0 :info 0 :align 0 :entsize 0 :data (byte-array 0)}
+                {:index 1 :name ".note.gnu.property" :name-off 0 :type 7 :flags elf/SHF_ALLOC :offset 0 :size 32 :link 0 :info 0
+                 :align 8 :entsize 0 :data b}]
+     :symbols [{:index 0 :name "" :name-off 0 :bind 0 :type 0 :other 0 :shndx 0 :value 0 :size 0}]
+     :relocs []}))
+
+(defn- gnu-properties
+  "lld's readSecurityNotes for RISC-V: each object's features (a file with both landing-pad kinds an error), -z's reports (none,
+  warning, error) of a file without a feature, -z zicfilp='s conflicts warned, the AND of every file's, then -z zicfilp= and
+  zicfiss= applied; the inputs' notes dropped (SHF_EXCLUDE) and, when a feature is left, the output's note added last:
+  [[OBJS PATHS]] (an error thrown as the link's)."
+  [objs paths opts]
+  (let [zs (:zicfi opts)
+        errs (java.util.ArrayList.)
+        pol (fn [k ok]
+              (reduce (fn [r [n v]] (if (= n k) (if (contains? ok v) v (do (.add errs (str "unknown -z " k "= value: " v)) r)) r)) nil zs))
+        lp (pol "zicfilp" #{"unlabeled" "func-sig" "never"})
+        ss (pol "zicfiss" #{"always" "never"})
+        reports (vec (for [[k bit] [["zicfilp-unlabeled-report" 1] ["zicfilp-func-sig-report" 4] ["zicfiss-report" 2]]]
+                  [k bit (pol k #{"none" "warning" "error"})]))
+        _ (when (seq errs) (throw (ex-info (str/join "\n" errs) {:link/error (str/join "\n" errs)})))
+        any? (some (fn [o] (some #(= ".note.gnu.property" (:name %)) (:sections o))) objs)]
+    (if (and (not any?) (nil? lp) (nil? ss) (every? #(nil? (nth % 2)) reports))
+      [[objs paths]]
+      (let [fs (mapv note-features objs)
+            _ (doseq [[p f] (map vector paths fs) :when (= 5 (bit-and (long f) 5))]
+                (.add errs (str p ": file has conflicting properties: " (zicfi-names 1) " and " (zicfi-names 4))))
+            _ (doseq [[p f] (map vector paths fs)]
+                (doseq [[k bit r] reports :when (and r (not= r "none") (zero? (bit-and (long f) (long bit))))]
+                  (let [m (str p ": -z " k ": file does not have " (zicfi-names bit) " property")]
+                    (if (= r "error") (.add errs m) (warn! m))))
+                (when (and (= lp "unlabeled") (pos? (bit-and (long f) 4)))
+                  (warn! (str p ": -z zicfilp=unlabeled: file has conflicting property: " (zicfi-names 4))))
+                (when (and (= lp "func-sig") (pos? (bit-and (long f) 1)))
+                  (warn! (str p ": -z zicfilp=func-sig: file has conflicting property: " (zicfi-names 1)))))
+            _ (when (seq errs) (throw (ex-info (str/join "\n" errs) {:link/error (str/join "\n" errs)})))
+            and* (long (reduce bit-and -1 fs))
+            and* (case lp "unlabeled" (bit-and (bit-or and* 1) (bit-not 4)) "func-sig" (bit-and (bit-or and* 4) (bit-not 1))
+                       "never" (bit-and and* (bit-not 5)) and*)
+            and* (case ss "always" (bit-or and* 2) "never" (bit-and and* (bit-not 2)) and*)
+            and* (bit-and and* 0xffffffff)
+            objs (mapv (fn [o] (update o :sections (fn [ss] (mapv #(if (= ".note.gnu.property" (:name %)) (update % :flags bit-or 0x80000000) %) ss)))) objs)]
+        (if (zero? and*)
+          [[objs paths]]
+          [[(conj objs (property-note and*)) (conj paths "<internal>")]])))))
 
 (defn- link*
   [inputs opts]
@@ -493,9 +595,9 @@
         (link/link inputs opts)
         (let [paths (mapv first inputs)
               ;; an object compiled for split stacks (a .note.GNU-split-stack section): the target has none (Target.cpp)
-              ;; GNU properties (.note.gnu.property: Zicfilp, Zicfiss) are not merged yet
-              _ (when (some (fn [o] (some #(= ".note.gnu.property" (:name %)) (:sections o))) objs)
-                  (throw (ex-info ".note.gnu.property (Zicfilp/Zicfiss) not merged" {:link/unsupported :gnu-property})))
+              ;; GNU properties (.note.gnu.property: Zicfilp, Zicfiss): the inputs' notes read, AND-ed, reported and forced by
+              ;; -z's policies, dropped, and the output's own note (GnuPropertySection) added as an input of its own
+              [objs paths] (let [[note-objs] (gnu-properties objs paths opts)] note-objs)
               ;; an IFUNC (STT_GNU_IFUNC: the IPLT and IRELATIVE) is not built
               _ (when (some (fn [o] (some #(= 10 (long (:type %))) (:symbols o))) objs)
                   (throw (ex-info "STT_GNU_IFUNC (the IPLT) not built" {:link/unsupported :ifunc})))
@@ -693,13 +795,21 @@
               (and (= a "-z") (= b "now")) (two m)
               (and (= a "-z") (= b "separate-code")) (two (assoc-in m [:opts :separate-code] true))
               (and (= a "-z") (re-matches #"max-page-size=.*" (str b))) (two (assoc-in m [:opts :max-page] (Long/decode (subs b 14))))
-              (= a "-z") (uns (if (re-matches #"zicf.*" (str b)) :z-zicfi (keyword (str "z-" (first (str/split (str b) #"=")))))) 
-              (= a "-b") (uns :binary)
+              ;; Zicfilp's and Zicfiss's policies and reports (Driver.cpp's getZZicfilp, getZZicfiss and the report loop): kept
+              ;; as given, their values checked when the link starts
+              (and (= a "-z") (re-matches #"(zicfilp|zicfiss|zicfilp-unlabeled-report|zicfilp-func-sig-report|zicfiss-report)=.*" (str b)))
+              (two (update-in m [:opts :zicfi] (fnil conj []) (str/split (str b) #"=" 2)))
+              (= a "-z") (uns (keyword (str "z-" (first (str/split (str b) #"="))))) 
+              ;; -b binary (--format): the inputs after it are raw files, lld's BinaryFile; -b elf/default back to objects
+              (and (#{"-b" "--format" "-format"} a) (#{"binary" "elf" "default"} b)) (two (assoc m :format b))
+              (re-matches #"--?format=(binary|elf|default)" a) (one (assoc m :format (second (str/split a #"=" 2))))
+              (#{"-b" "--format" "-format"} a) (uns :binary)
               (str/starts-with? a "--apply-dynamic-relocs") (uns :shared)
               (= a "--export-dynamic") (uns :shared)
               (str/starts-with? a "-") (uns :option)
               (re-find #"\.so$" a) (uns :shared)
-              :else (one (update m :inputs conj a)))]
+              :else (one (cond-> (update m :inputs conj a)
+                           (= "binary" (:format m)) (update-in [:opts :binary-inputs] (fnil conj #{}) a))))]
         (if (map? step) step (recur (first step) (second step)))))))
 
 (defn link-command

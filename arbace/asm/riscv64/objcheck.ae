@@ -205,6 +205,7 @@
      :imm-hex (not (has #"--no-print-imm-hex"))
      :raw (not (has #"--no-show-raw-insn"))
      :addr (not (has #"--no-leading-addr|--no-addresses"))
+     :symbolize (has #"--symbolize-operands")
      :mattr (vec (mapcat #(str/split (second %) #",") (re-seq #"-?-mattr[= ]+(\S+)" cmd)))
      :cpu (second (re-find #"-?-mcpu[= ]+(\S+)" cmd))
      :sections (set (concat (map second (re-seq #"--section[= ](\S+)" cmd)) (map second (re-seq #"(?:^|\s)-j\s*(\S+)" cmd))))}))
@@ -250,6 +251,26 @@
                   (emit! (str (when (:addr opts) (format (if is64 "%016x " "%08x ") start)) "<" (:name display) ">:")))
                 (if (= 8 (long (:type s)))
                   (emit! "...")
+                  (let [;; --symbolize-operands (collectLocalBranchTargets): the targets of the region's branches that lie in it,
+                        ;; named L0, L1, ... in address order; each printed as a label line before its instruction and in place
+                        ;; of the address its branch prints
+                        lbls (when (and (:symbolize opts) text? (not as-data))
+                               (let [ts (loop [idx start gpr {} acc (sorted-set)]
+                                          (if (>= idx end)
+                                            acc
+                                            (let [m (map-at idx) kind (when m (first (second m)))]
+                                              (if (= kind \d)
+                                                (recur (+ idx (cond (<= (+ idx 4) end) 4 (<= (+ idx 2) end) 2 :else 1)) {} acc)
+                                                (let [isa (when (= kind \x) (let [n (second m)] (when (> (count n) 1) (subs n 1))))
+                                                      e (try (d/decode t (feats isa) (vec (java.util.Arrays/copyOfRange bs (int idx) (int end))) 0)
+                                                             (catch Throwable _ {:fail true :size 0}))
+                                                      z (long (:size e 0))
+                                                      sz (max 1 (if (or (:fail e) (zero? z)) (min (- end idx) 2) (min z (- end idx))))
+                                                      tg (when-not (:fail e) (branch-target t e idx gpr))
+                                                      tg (when tg (if is64 tg (bit-and (long tg) 0xffffffff)))]
+                                                  (recur (+ idx sz) (if (:fail e) {} (update-gpr t e idx gpr))
+                                                         (if (and tg (<= start (long tg)) (< (long tg) end)) (conj acc tg) acc)))))))]
+                                 (into {} (map-indexed (fn [k a] [a (str "L" k)]) ts))))]
                   (loop [idx start gpr {}]
                     (when (< idx end)
                       (let [m (map-at idx)
@@ -286,15 +307,22 @@
                                         tgt (when-not (:fail e) (branch-target t e idx gpr))
                                         sym (when tgt (last (filter #(<= (long (:addr %)) (long tgt)) labels)))
                                         ann (when sym (let [disp (- (long tgt) (long (:addr sym)))]
-                                                        (str " <" (:name sym) (when-not (zero? disp) (str "+0x" (Long/toHexString disp))) ">")))]
+                                                        (str " <" (:name sym) (when-not (zero? disp) (str "+0x" (Long/toHexString disp))) ">")))
+                                        ;; (symbolized: the address the branch prints left out, the label or the symbol after it)
+                                        [txt ann] (if (and lbls tgt)
+                                                    (let [h (str "0x" (Long/toHexString (if is64 (long tgt) (bit-and (long tgt) 0xffffffff))))
+                                                          bare (str/trimr (if (str/ends-with? txt h) (subs txt 0 (- (count txt) (count h))) txt))]
+                                                      [bare (if-let [l (get lbls tgt)] (str " <" l ">") ann)])
+                                                    [txt ann])]
                                     [sz (str (pad-to head stop) txt ann) (if (:fail e) {} (update-gpr t e idx gpr))]))]
+                            (when-let [l (get lbls idx)] (emit! (str "<" l ">:")))
                             (emit! text)
                             (when (:relocs opts)
                               (doseq [[k r] (map-indexed vector rels-all)
                                       :when (and (>= (long (:offset r)) idx) (< (long (:offset r)) (+ idx (long sz))))]
                                 (emit! (str (if is64 "\t\t" "\t\t\t") (when (:addr opts) (format (if is64 "%016x:  " "%08x:  ") (:offset r)))
                                             (reloc-name o rels-all k) "\t" (value-text o r)))))
-                            (recur (+ idx (long sz)) gpr))))))))
+                            (recur (+ idx (long sz)) gpr)))))))))
               (recur (rest gs)))))))
     (vec out)))
 
@@ -474,12 +502,47 @@
   (let [rs (:relocs o)]
     (assoc o :relocs (vec (map-indexed (fn [i r] (let [n (reloc-name o rs i)] (if (= n (get ro/reloc-names (:type r))) r (assoc r :vname n)))) rs)))))
 
+(def ^:private riscv-cfa-names
+  "CallFrameString for RISC-V (Dwarf.def's DW_CFA_* without another architecture's own)."
+  {0x00 "nop" 0x40 "advance_loc" 0x80 "offset" 0xc0 "restore" 0x01 "set_loc" 0x02 "advance_loc1" 0x03 "advance_loc2"
+   0x04 "advance_loc4" 0x05 "offset_extended" 0x06 "restore_extended" 0x07 "undefined" 0x08 "same_value" 0x09 "register"
+   0x0a "remember_state" 0x0b "restore_state" 0x0c "def_cfa" 0x0d "def_cfa_register" 0x0e "def_cfa_offset"
+   0x0f "def_cfa_expression" 0x10 "expression" 0x11 "offset_extended_sf" 0x12 "def_cfa_sf" 0x13 "def_cfa_offset_sf"
+   0x14 "val_offset" 0x15 "val_offset_sf" 0x16 "val_expression" 0x30 "LLVM_def_aspace_cfa" 0x31 "LLVM_def_aspace_cfa_sf"})
+
+(defn- frame-relocs
+  "The relocations of section `i` as DWARFContext applies them to a DWARF section (RelocationResolver's resolveRISCV for the types
+  an FDE's fields take: R_RISCV_32, R_RISCV_64, R_RISCV_32_PCREL; another left out, the data as it is): offset -> value."
+  [o ^long i]
+  (into {} (for [r (:relocs o) :when (= i (long (:target r)))
+                 :let [y (when (pos? (long (:sym r))) (nth (:symbols o) (:sym r) nil))
+                       sa (unchecked-add (long (if y (:value y) 0)) (long (:addend r))) p (long (:offset r))
+                       v (case (long (:type r)) 1 (bit-and sa 0xffffffff) 2 sa 57 (bit-and (unchecked-subtract sa p) 0xffffffff) nil)]
+                 :when v]
+             [p v])))
+
+(defn view-dwarfdump-frames
+  "llvm-dwarfdump --debug-frame (-eh-frame) of a RISC-V object: arm64's call frame view (arbace.asm.arm64.objcheck's
+  dwarf-frames-lines) with RISC-V's CallFrameString and its integer registers' names (X0-X31, the MCRegisterInfo names
+  llvm-dwarfdump prints; another register regN), the relocations resolved as resolveRISCV does. :view-llvm-dwarfdump when the
+  frames hold what the view does not print."
+  [o ^String viewer]
+  (if-not (re-find #"(^|\s)--?(debug-frame|eh-frame)\b" viewer)
+    :view-llvm-dwarfdump
+    (binding [a/*frame-target* {:reg-name (fn [r] (if (< (long r) 32) (str "X" r) (str "reg" r))) :cfa-names riscv-cfa-names}]
+      (if-let [ls (a/dwarf-frames-lines (for [s (:sections o) :when (not= elf/SHT_NOBITS (long (:type s)))]
+                                          {:name (:name s) :data (:data s) :rel (frame-relocs o (:index s)) :addr 0
+                                           :compressed (pos? (bit-and (long (:flags s)) 0x800))}))]
+        (vec (concat [(str "-:\tfile format " (if (c32? o) "elf32-littleriscv" "elf64-littleriscv"))] ls))
+        :view-llvm-dwarfdump))))
+
 (defn view-of
   "The run's viewer's text of the object bytes `raw`, or a keyword: the view not built."
   [^bytes raw ^String viewer]
   (let [o (vendor-named (elf/read-object raw)) tool (first (words viewer))]
     (case tool
       "llvm-objdump" (view-objdump o viewer)
+      "llvm-dwarfdump" (view-dwarfdump-frames o viewer)
       "llvm-readobj" (view-readobj* o raw viewer)
       "llvm-readelf" (view-readelf o raw viewer)
       (keyword (str "view-" tool)))))
@@ -571,8 +634,13 @@
                           (catch Throwable e (binding [*out* *err*] (println (str "repr-asm object-verdict: " path ": " e)))
                             (mapv (fn [[l]] [l :view-crash]) (a/check-lines src (:prefixes %)))))
                     rs)
+        ;; the user, 2026-12-02 (RVS4 (a)): a vendor extension's object cases are not recorded (read and print only): its unmet
+        ;; lines, :vendor, left out of the row (:unrecorded counts them for the run's sum, never written)
+        vendor (count (filter #(= :vendor (second %)) res))
+        res (remove #(= :vendor (second %)) res)
         f (frequencies (map second res))]
-    {:stated (count res) :met (get f :pass 0) :by (into (sorted-map) (dissoc f :pass))}))
+    (cond-> {:stated (count res) :met (get f :pass 0) :by (into (sorted-map) (dissoc f :pass))}
+      (pos? vendor) (assoc :unrecorded vendor))))
 
 (defn lines
   "Each unmet CHECK line of the test at PATH with its class and text (a look at one test)."
@@ -607,13 +675,15 @@
   [lst corpus work]
   (let [items (vec (for [l (str/split-lines (slurp lst)) :when (seq l) :let [[n p] (str/split l #"\t")]] [n p]))
         rows (vec (pmap (fn [[n p]] [(str corpus "/" n) (file-row p)]) items))
+        unrecorded (reduce + 0 (keep (comp :unrecorded second) rows))
+        rows (mapv (fn [[n r]] [n (dissoc r :unrecorded)]) rows)
         tot (fn [k] (reduce + 0 (map (comp k second) rows)))
         by (apply merge-with + {} (map (comp :by second) rows))
         whole (count (filter #(let [r (second %)] (and (pos? (long (:stated r))) (= (:stated r) (:met r)))) rows))]
     (.mkdirs (java.io.File. ^String work))
     (spit (str work "/objverdict.edn") (pr-str rows))
     (println (str "repr-asm object-verdict: " (count rows) " files (" whole " met whole), " (tot :stated) " CHECK lines of their object runs, "
-                  (tot :met) " met; " (pr-str (into (sorted-map) by))))
+                  (tot :met) " met; " (pr-str (into (sorted-map) by)) "; " unrecorded " vendor extensions' lines not recorded (RVS4 (a))"))
     rows))
 
 (def header
@@ -632,12 +702,21 @@
   (let [run (read-string (slurp (str work "/objverdict.edn")))
         old (if (.exists (java.io.File. ^String results)) (read-string (slurp results)) [])
         oldm (into {} old)
-        classes (set (map :id (read-string (slurp classes-path))))
+        cls (read-string (slurp classes-path))
+        classes (set (map :id cls))
+        kind (into {} (map (juxt :id :kind) cls))
         problems (atom [])]
+    ;; the numbers: every recorded line met, or in a class of kind :na (outside both denominators), :by-design or :deferred
+    (let [tot (fn [f] (reduce + 0 (for [[_ r] run [c k] (:by r) :when (f c)] k)))
+          stated (reduce + 0 (map (comp :stated second) run)) met (reduce + 0 (map (comp :met second) run))
+          na (tot #(= :na (kind %))) design (tot #(#{:design :by-design} (kind %))) deferred (tot #(= :deferred (kind %)))]
+      (println (str "repr-asm object-verdict: " stated " CHECK lines = " met " met + " na " n/a + " design " by design + " deferred " deferred"
+                    (when (not= stated (+ met na design deferred)) " (they do not add up)")
+                    "; " met " of " (- stated na) " applicable met")))
     (doseq [[i r] run [c n] (:by r)]
       (cond (failing c) (swap! problems conj (str "failing: " i " " n " " (name c)))
             (not (classes c)) (swap! problems conj (str "unclassed: " i " " n " " (name c)))))
-    (if (and (seq record) (empty? @problems))
+    (if (and (= record "1") (empty? @problems))
       (do (spit results (str header "[\n" (apply str (map (fn [[i r]] (str (pr-str [i (into (sorted-map) (update r :by #(into (sorted-map) %)))]) "\n"))
                                                           (sort-by first run))) "]\n"))
           (println (str "repr-asm: recorded " (count run) " rows into " results)))
@@ -645,7 +724,9 @@
             (cond (nil? o) (swap! problems conj (str "not recorded: " i))
                   (not= (:stated r) (:stated o)) (swap! problems conj (str i ": " (:stated r) " stated, recorded " (:stated o)))
                   (< (long (:met r)) (long (:met o))) (swap! problems conj (str i ": " (:met r) " met, recorded " (:met o)))))
-          (doseq [[i] old :when (not (some #(= i (first %)) run))] (swap! problems conj (str "recorded, not run: " i)))))
+          ;; (a partial run, --only's: judged on what it ran)
+          (when-not (= record "--partial")
+            (doseq [[i] old :when (not (some #(= i (first %)) run))] (swap! problems conj (str "recorded, not run: " i))))))
     (doseq [p @problems] (println (str "FAIL: " p)))
     (when (empty? @problems) (println "repr-asm object-verdict: ok"))
     @problems))
@@ -685,23 +766,36 @@
 ;; llvm-mc gives when it writes the object), each judged here: the file assembled into an object under its first error run's
 ;; llvm-mc options, an error of the object assembler at the row's line whose message holds the row's
 
+(defn rv3-object-rows-of
+  "RV3's object-level rows ([ID LEVEL REASON]) as the object assembler's judgment takes them: [[ID LINE MESSAGE]]."
+  [non-pass]
+  (vec (for [[id _ why] non-pass
+             :let [[_ l] (re-find #":(\d+)$" id) [_ msg] (re-find #"^object: [a-z-]+: (.*?) \| " (str why))]
+             :when l]
+         [id (Long/parseLong l) msg])))
+
 (defn rv3-object-rows
   "The :object-level rows of RV3's record RESULTS: [[ID LINE MESSAGE]] (ID `mc-riscv/NAME:LINE`)."
   [^String results]
   (let [rec (read-string (slurp results))
         cls (read-string (slurp (str (.getParent (java.io.File. results)) "/divergences-encode-riscv64.edn")))
         c (first (filter #(= :object-level (:id %)) cls))]
-    (vec (for [[id _ why] (:non-pass rec)
-               :when (or (some #(re-find % (str why)) (:match c)) (some #(re-find % (str id)) (:id-match c)))
-               :let [[_ l] (re-find #":(\d+)$" id) [_ msg] (re-find #"^object: [a-z-]+: (.*?) \| " (str why))]
-               :when l]
-           [id (Long/parseLong l) msg]))))
+    (rv3-object-rows-of (for [[id _ why :as r] (:non-pass rec)
+                              :when (or (some #(re-find % (str why)) (:match c)) (some #(re-find % (str id)) (:id-match c)))]
+                          r))))
+
+(declare rv3-object-judge)
 
 (defn rv3-object-check
   "Each of RV3's object-level rows judged by the object assembler (DIR the MC/RISCV directory): [[ID :pass|:fail DETAIL]]."
   [^String results ^String dir]
-  (let [rows (rv3-object-rows results)
-        by-file (group-by #(second (re-find #"^mc-riscv/(.*):\d+$" (first %))) rows)]
+  (rv3-object-judge (rv3-object-rows results) dir))
+
+(defn rv3-object-judge
+  "Each row [ID LINE MESSAGE] judged by the object assembler (DIR the MC/RISCV directory): [[ID :pass|:fail DETAIL]]; since
+  RV5's closing (2026-12-07) the encode check's own judgment of its :object-level rows."
+  [rows ^String dir]
+  (let [by-file (group-by #(second (re-find #"^mc-riscv/(.*):\d+$" (first %))) rows)]
     (vec (mapcat (fn [[nm rs]]
                    (let [;; (a split-file part's rows, `NAME.PART`: the part's text under its error run)
                          [nm part] (let [[_ a b] (re-matches #"(.*)\.([A-Za-z0-9_-]+)" nm)] (if a [a b] [nm nil]))

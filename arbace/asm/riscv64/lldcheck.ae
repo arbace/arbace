@@ -358,12 +358,21 @@
   RECORD rewrites RESULTS. Exit status 1 on a problem."
   [results work classes-path record]
   (let [run (read-string (slurp (str work "/lld.edn")))
-        classes (set (map :id (read-string (slurp classes-path))))
+        cls (read-string (slurp classes-path))
+        classes (set (map :id cls))
+        kind (into {} (map (juxt :id :kind) cls))
         old (if (.exists (java.io.File. ^String results)) (into {} (read-string (slurp results))) {})
         problems (atom [])]
     (doseq [[n r] run [c k] (:by r)]
       (cond (#{:fail :crash :view-crash} c) (swap! problems conj (str n ": " k " line(s) " (name c)))
             (not (contains? classes c)) (swap! problems conj (str n ": class " c " not in " classes-path))))
+    ;; the numbers: every stated line met, or in a class of kind :na (outside both denominators), :design or :deferred
+    (let [tot (fn [f] (reduce + 0 (for [[_ r] run [c k] (:by r) :when (f c)] k)))
+          stated (reduce + 0 (map (comp :stated second) run)) met (reduce + 0 (map (comp :met second) run))
+          na (tot #(= :na (kind %))) design (tot #(#{:design :by-design} (kind %))) deferred (tot #(= :deferred (kind %)))]
+      (println (str "repr-asm lld-check: " stated " CHECK lines = " met " met + " na " n/a + " design " by design + " deferred " deferred"
+                    (when (not= stated (+ met na design deferred)) " (they do not add up)")
+                    "; " met " of " (- stated na) " applicable met")))
     (if record
       (if (seq @problems)
         (do (doseq [p @problems] (println "  " p)) (println "repr-asm lld-check: not recorded (problems above)") 1)

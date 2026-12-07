@@ -460,6 +460,39 @@
        ["}"]))
     []))
 
+(defn- readelf-n
+  "llvm-readelf -n (GNUELFDumper::printNotes, by section): each allocated SHT_NOTE section's notes, NT_GNU_PROPERTY_TYPE_0's
+  properties as getGNUPropertyList prints RISC-V's (its feature bits in DumpBit's order); nothing when there is no note."
+  [o]
+  (vec (for [s (:sections o) :when (and (= 7 (long (:type s))) (pos? (bit-and (long (:flags s)) 2)))
+             :let [^bytes b (:data s) n (alength b) w (if (:c32 o) 4 8)
+                   g (fn [^long at] (if (<= (+ at 4) n) (u b at 4) 0))]
+             l (concat
+                ["" (str "Displaying notes found in: " (:name s)) "  Owner                Data size \tDescription"]
+                (loop [at 0 out []]
+                  (if (> (+ at 12) n)
+                    out
+                    (let [namesz (g at) descsz (g (+ at 4)) type (g (+ at 8))
+                          own (String. b (int (+ at 12)) (int (max 0 (dec namesz))) "ISO-8859-1")
+                          d0 (+ at 12 (* 4 (quot (+ namesz 3) 4))) dend (+ d0 descsz)
+                          props (when (and (= own "GNU") (= type 5))
+                                  (loop [p d0 acc []]
+                                    (if (> (+ p 8) dend)
+                                      acc
+                                      (let [pt (g p) sz (g (+ p 4)) v (g (+ p 8))]
+                                        (recur (+ p 8 (* w (quot (+ sz (dec w)) w)))
+                                               (conj acc (if (= pt 0xc0000000)
+                                                           (str "RISC-V feature: "
+                                                                (str/join ", " (for [[bit nm] [[1 "ZICFILP-unlabeled"] [2 "ZICFISS"] [4 "ZICFILP-func-sig"]]
+                                                                                     :when (pos? (bit-and v bit))] nm))
+                                                                (let [r (bit-and v (bit-not 7))] (when (pos? r) (str ", <unknown flags: 0x" (hex r) ">"))))
+                                                           (str "<application-specific type 0x" (hex pt) ">"))))))))
+                          lines (concat [(str "  " (pad-right own 20) " " (format "0x%08x" descsz) "\t"
+                                              (if (= type 5) "NT_GNU_PROPERTY_TYPE_0 (property note)" (str "Unknown note type: (0x" (format "%08x" type) ")")))]
+                                        (map-indexed (fn [i x] (str (if (zero? i) "    Properties:    " "        ") x)) props))]
+                      (recur (* w (quot (+ dend (dec w)) w)) (into out lines))))))]
+         l)))
+
 (defn view-readelf
   "llvm-readelf's lines: -h, -S, -l, -r, -s, -x NAME, --arch-specific, in the tool's order."
   [^String nm ^bytes b args]
@@ -469,7 +502,7 @@
         hex-names (concat (map second (re-seq #"(?:^|\s)-x\s+(\S+)" (str/join " " args))) (map second (re-seq #"--hex-dump=(\S+)" (str/join " " args))))
         miss (remove (fn [n] (some #(= n (:name %)) (:sections o))) hex-names)
         known #{"-h" "-S" "-l" "-r" "-s" "-x" "-A" "--file-header" "--section-headers" "--sections" "--headers" "--program-headers"
-                "--segments" "--relocs" "--relocations" "--symbols" "--syms" "--arch-specific"}
+                "--segments" "--relocs" "--relocations" "--symbols" "--syms" "--arch-specific" "-n" "--notes"}
         values (set hex-names)]
     (if-let [bad (first (remove #(or (known %) (values %) (= % nm) (str/starts-with? % "--hex-dump=")) flags))]
       (keyword (str "view-readelf" (str/replace bad #"^-+" "-")))
@@ -480,20 +513,49 @@
           (when (has "-l" "--program-headers" "--segments" "--headers") (concat (when (has "-S" "--section-headers" "--sections") [""]) (readelf-l o)))
           (when (has "-r" "--relocs" "--relocations") (readelf-r o))
           (when (has "-s" "--symbols" "--syms") (readelf-s o))
+          (when (has "-n" "--notes") (readelf-n o))
           (mapcat #(readelf-x o %) (remove (set miss) hex-names))
           (when (has "-A" "--arch-specific") (attributes-view o)))))))
 
+(defn- readobj-h
+  "llvm-readobj -h (ELFDumper's LLVMELFDumper::printFileHeaders) of any ELF file: the header's fields as written."
+  [o]
+  (let [^bytes b (:bytes o) c32 (:c32 o)
+        f (fn [o32 o64 n32 n64] (if c32 (u b o32 n32) (u b o64 n64)))
+        hx (fn [v] (str "0x" (str/upper-case (hex v))))
+        ty (u b 16 2) fl (f 36 48 4 4)]
+    (vec (concat
+          ["ElfHeader {" "  Ident {" "    Magic: (7F 45 4C 46)"
+           (str "    Class: " (if c32 "32-bit (0x1)" "64-bit (0x2)")) "    DataEncoding: LittleEndian (0x1)" "    FileVersion: 1"
+           "    OS/ABI: SystemV (0x0)" "    ABIVersion: 0" "    Unused: (00 00 00 00 00 00 00)" "  }"
+           (str "  Type: " (case (long ty) 1 "Relocatable" 2 "Executable" 3 "SharedObject" 4 "Core" "None") " (" (hx ty) ")")
+           "  Machine: EM_RISCV (0xF3)" "  Version: 1" (str "  Entry: " (hx (f 24 24 4 8)))
+           (str "  ProgramHeaderOffset: " (hx (f 28 32 4 8))) (str "  SectionHeaderOffset: " (hx (f 32 40 4 8)))
+           (str "  Flags [ (" (hx fl) ")")]
+          (for [[n v m] [["EF_RISCV_FLOAT_ABI_DOUBLE" 4 6] ["EF_RISCV_FLOAT_ABI_QUAD" 6 6] ["EF_RISCV_FLOAT_ABI_SINGLE" 2 6]
+                         ["EF_RISCV_RVC" 1 1] ["EF_RISCV_RVE" 8 8] ["EF_RISCV_TSO" 0x10 0x10]]
+                :when (= (long v) (bit-and (long fl) (long m)))]
+            (str "    " n " (" (hx v) ")"))
+          ["  ]" (str "  HeaderSize: " (f 40 52 2 2)) (str "  ProgramHeaderEntrySize: " (f 42 54 2 2))
+           (str "  ProgramHeaderCount: " (f 44 56 2 2)) (str "  SectionHeaderEntrySize: " (f 46 58 2 2))
+           (str "  SectionHeaderCount: " (f 48 60 2 2)) (str "  StringTableSectionIndex: " (f 50 62 2 2)) "}"]))))
+
 (defn view-readobj
-  "llvm-readobj's lines: the file summary, -r, --arch-specific (-A)."
+  "llvm-readobj's lines: the file summary, -h, -r, -x NAME (ObjDumper's printSectionsAsHex, the same lines as llvm-readelf's, after the
+  relocations as llvm-readobj.cpp's dumpObject orders them), --arch-specific (-A)."
   [^String nm ^bytes b args]
   (let [o (read-elf b)
         flags (set args)
-        has (fn [& ks] (some flags ks))]
-    (if (some #(and (str/starts-with? % "-") (not (#{"-r" "--relocs" "--relocations" "-A" "--arch-specific"} %))) args)
+        has (fn [& ks] (some flags ks))
+        hex-names (concat (map second (re-seq #"(?:^|\s)-x\s+(\S+)" (str/join " " args))) (map second (re-seq #"--hex-dump=(\S+)" (str/join " " args))))
+        miss (remove (fn [n] (some #(= n (:name %)) (:sections o))) hex-names)]
+    (if (some #(and (str/starts-with? % "-") (not (#{"-h" "--file-headers" "-r" "--relocs" "--relocations" "-A" "--arch-specific" "-x"} %))
+                    (not (str/starts-with? % "--hex-dump="))) args)
       :view-readobj-option
       (vec (concat
             ["" (str "File: " nm) (str "Format: " (if (:c32 o) "elf32-littleriscv" "elf64-littleriscv")) (str "Arch: " (if (:c32 o) "riscv32" "riscv64"))
              (str "AddressSize: " (if (:c32 o) "32" "64") "bit") "LoadName: <Not found>"]
+            (when (has "-h" "--file-headers") (readobj-h o))
             (when (has "-r" "--relocs" "--relocations")
               (concat ["Relocations ["]
                       (mapcat (fn [rs]
@@ -505,6 +567,8 @@
                                           ["  }"])))
                               (filter #(#{4 9} (long (:type %))) (:sections o)))
                       ["]"]))
+            (for [n miss] (str "llvm-readobj: warning: '" nm "': could not find section '" n "'"))
+            (mapcat #(readelf-x o %) (remove (set miss) hex-names))
             (when (has "-A" "--arch-specific") (attributes-view o)))))))
 
 (defn view-nm
