@@ -699,22 +699,31 @@
   "RV9: how many times RISCVAsmParser's `.option TEXT` (or `.attribute arch`, \"arch, rv\") calls MCTargetAsmParser::copySTI, each
   a new fragment, from the state BEFORE and AFTER: pop once; rvc, relax, norelax, exact, noexact once when the features changed;
   norvc once for each of C and Zca it clears; arch's +EXT and -EXT once for each extension that toggles, a whole ISA string
-  (resetToArch) once for each extension feature cleared and each set."
+  (resetToArch) replayed (613's L1): over the extension features in their keys' order (getAllProcessorFeatures), once for each one
+  still set when its turn comes (ToggleFeature clearing it and what implies it), then once for each of the string's not yet set
+  (ToggleFeature setting it and what it implies, updateCZceFeatureImplications after), and once more when 64bit changes; exact
+  and noexact once for each of exact-asm and relax that changes."
   ^long [before after ^String text]
   (let [fb (:features before) fa (:features after)
         word (second (re-find #"^\s*([A-Za-z_]+)" text))
-        ext? (set (keys (:extensions @enc/table)))]
+        exts (:extensions @enc/table)
+        ext? (set (keys exts))]
     (case word
       "pop" 1
       "norvc" (count (filter fb ["FeatureStdExtC" "FeatureStdExtZca"]))
-      ("rvc" "relax" "norelax" "exact" "noexact") (if (= fb fa) 0 1)
+      ("rvc" "relax" "norelax") (if (= fb fa) 0 1)
+      ("exact" "noexact") (count (filter #(not= (contains? fb %) (contains? fa %)) ["FeatureExactAssembly" "FeatureRelax"]))
       "arch" (if (re-find #"^\s*arch\s*,\s*[+-]" text)
                ;; (each +EXT or -EXT names one feature; its implications toggle with it, one copySTI)
                (count (for [[_ sign nm] (re-seq #"([+-])\s*([A-Za-z0-9_]+)" text)
                             :let [f (@enc/ext-by-name (str/lower-case nm))]
                             :when (and f (if (= sign "+") (and (not (fb f)) (fa f)) (and (fb f) (not (fa f)))))]
                         f))
-               (+ (count (filter ext? fb)) (count (filter ext? fa))))
+               (let [order (sort (fn [a b] (compare (str (:name (exts a))) (str (:name (exts b))))) (filter #(seq (str (:name (exts %)))) ext?))
+                     [n fs] (reduce (fn [[^long n fs] f] (if (contains? fs f) [(inc n) (enc/disable fs f)] [n fs])) [0 fb] order)
+                     [n _] (reduce (fn [[^long n fs] f] (if (and (contains? fa f) (not (contains? fs f))) [(inc n) (enc/cz-update (enc/enable fs f))] [n fs]))
+                                   [n fs] order)]
+                 (+ (long n) (if (= (contains? fb "Feature64Bit") (contains? fa "Feature64Bit")) 0 1))))
       0)))
 
 (defn- directive [ctx h args]
