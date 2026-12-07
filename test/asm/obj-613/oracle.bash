@@ -22,6 +22,7 @@ for f in dl4 dl5; do for m in +relax,+c -relax; do probe "$here/$f.s" riscv64 "$
 for f in z8 z9; do probe "$here/$f.s" riscv32 +relax; done
 probe "$here/z8.s" riscv64 +relax
 probe "$here/cfa1.s" riscv64 +relax,+c,+zbb
+for f in sti-imac sti-exact sti-attr; do probe "$here/$f.s" riscv64 +relax,+c; done
 # F4: the objects' and the executables' EI_OSABI
 for f in "$here/osr.s" "$co/test/asm/lld-riscv64/ifunc-static.s"; do
   probe "$f" riscv64 +relax
