@@ -54,8 +54,10 @@ ln -s "$root/go/arbace/crt.ae" "$root/go/arbace/crt" "$root/go/arbace/emu.ae" "$
 "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" > "$work/print.log" 2>&1 ||
   { tail -5 "$work/print.log" >&2; echo "rv64i fp-check: the driver's print failed" >&2; exit 1; }
 (cd "$out/mod" && "$goroot/bin/go" build -p 2 -trimpath -o "$work/rv64ifp" ./rv64ifp/)
+met=0
 if "$work/rv64ifp" < "$work/vectors.txt" > "$work/check.txt"; then
   echo "rv64i fp-check: $(tail -1 "$work/check.txt")"
+  met=$(tail -1 "$work/check.txt" | awk '/^[0-9]+ vectors over [0-9]+ operations, [0-9]+ differ$/ {print $1 - $6}')
 else
   head -25 "$work/check.txt"; echo "rv64i fp-check: FAILED: $(tail -1 "$work/check.txt")"; fail=1
 fi
@@ -116,8 +118,9 @@ fi
 # the record
 {
   echo ";; rv64i's floating point, its self-check's record (bin/rv64i fp-check --record): test/asm/rv64i-fp/ref's vectors"
-  echo ";; at the seed, their digest and count by operation; the check holds a run to them (a change to the reference is seen)"
-  echo "{:seed $seed :n $count :vectors $total"
+  echo ";; at the seed, their digest and count by operation; the check holds a run to them (a change to the reference is seen);"
+  echo ";; :met the vectors go/arbace/rv64i's functions met (RV9: bin/reap reads it, test/reap/main.ae's :rv64i-fp)"
+  echo "{:seed $seed :n $count :vectors $total :met ${met:-0}"
   echo " :sha256 \"$digest\""
   echo " :ops {$(echo "$counts" | awk '{printf "%s\"%s\" %s", (NR>1 ? "\n        " : ""), $1, $2}')}}"
 } > "$work/results.edn"

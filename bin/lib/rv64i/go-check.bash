@@ -22,8 +22,8 @@
 # runs; under --native-only on the native's).
 set -uo pipefail
 . "$(dirname "$0")/env.bash"
-tools= rec= nonly= names=()
-for a in "$@"; do case $a in --tools) tools=1 ;; --record) rec=1 ;; --native-only) nonly=1 ;; --*) echo "rv64i go-check: unknown option $a" >&2; exit 2 ;; *) names+=("$a") ;; esac; done
+tools= rec= nonly= rres= names=()
+for a in "$@"; do case $a in --tools) tools=1 ;; --record) rec=1 ;; --native-only) nonly=1 ;; --record-results) rres=1 ;; --*) echo "rv64i go-check: unknown option $a" >&2; exit 2 ;; *) names+=("$a") ;; esac; done
 [ -n "$nonly" ] || rv64i_ensure || exit 1
 gw=$root/.tmp/rv64i/go gocache=${RV64I_GOCACHE:-$root/.tmp/rv64i/gocache} td=$root/test/asm/rv64i-go
 mkdir -p "$gw" "$gocache"
@@ -40,6 +40,9 @@ goenv() { local arch=$1 x=(); shift; [ "$arch" = amd64 ] && x=(GOAMD64=v1)
 archof() { case $1 in rv64i) echo riscv64 ;; *) echo amd64 ;; esac; }
 
 bad=0 n_ok=0 ran=" "
+# the rows of rv64i's runs (RV9, the REAP cells): go/NAME a program, tools/NAME/RUN a tool's run, pass or fail
+: > "$gw/rows.txt"
+row() { [ -n "$nonly" ] || printf '%s\t%s\n' "$1" "$2" >> "$gw/rows.txt"; }
 
 # go_tool NAME: one tool directory (test/asm/rv64i-go/NAME/{tool,inputs,runs[,vet,build,ref]}, want/)
 go_tool() {
@@ -175,11 +178,11 @@ go_tool() {
     for side in "${sides[@]}"; do
       for x in out err status files; do
         cmp -s "$g/$side/.out/$id.$x" "$d/want/$id.$x" \
-          || { echo "FAIL: rv64i go-check: $n/$id: $side's $x differs from want/$id.$x: $(diff "$d/want/$id.$x" "$g/$side/.out/$id.$x" 2>&1 | head -5 | tr '\n' ' ' | head -c 400)"; bad=1; continue 3; }
+          || { echo "FAIL: rv64i go-check: $n/$id: $side's $x differs from want/$id.$x: $(diff "$d/want/$id.$x" "$g/$side/.out/$id.$x" 2>&1 | head -5 | tr '\n' ' ' | head -c 400)"; bad=1; row "tools/$n/$id" fail; continue 3; }
       done
     done
     if [ -n "$nonly" ]; then x="native only"; else x="${ins:-?} instructions on rv64i"; fi
-    echo "rv64i go-check: $n/$id: as wanted (status $(cat "$g/native/.out/$id.status"); $x)"
+    echo "rv64i go-check: $n/$id: as wanted (status $(cat "$g/native/.out/$id.status"); $x)"; row "tools/$n/$id" pass
   done < "$d/runs"
   echo "control g8-t: $n: fails as it must (the pinned tool digests with one changed differ from the builds)"
   echo "rv64i go-check: $n: $nrun runs, $tot instructions on rv64i, $((SECONDS - t0)) s"
@@ -208,9 +211,10 @@ go_prog() {
     if [ $side = rv64i ]; then (cd "$g" && timeout 120 "$rv64i_exe" run --stats "./$n.rv64i" > rv64i.out 2> rv64i.err) || st=$?
     else (cd "$g" && timeout 60 "./$n.native" > native.out 2> native.err) || st=$?; fi
     if [ $st != 0 ] || ! cmp -s "$g/$side.out" "$d/want.txt"; then
-      echo "FAIL: rv64i go-check: $n: $side: status $st: $(head -c 300 "$g/$side.out") $(tail -2 "$g/$side.err")"; return 1
+      echo "FAIL: rv64i go-check: $n: $side: status $st: $(head -c 300 "$g/$side.out") $(tail -2 "$g/$side.err")"; row "go/$n" fail; return 1
     fi
   done
+  row "go/$n" pass
   echo "rv64i go-check: $n: to its end, its output as wanted ($(for side in "${sides[@]}"; do [ -f "$g/$side.out" ] && printf '%s ' $side; done)$([ -f "$g/rv64i.err" ] && tail -1 "$g/rv64i.err" | sed 's/^rv64i: /; /'))"
 }
 
@@ -257,5 +261,26 @@ for cf in "$root/test/asm/controls-rv64i-go-tools.txt" "$root/test/asm/controls-
     else echo "control $id: fails as it must ($subj's $csi run${inj:+ under $inj} judged by $ref's output)"; fi
   done < "$cf"
 done
+# --record-results (RV9): test/asm/rv64i-go-results-riscv64.edn, the rows of this run's programs or tools in place of their earlier
+# rows (the programs and the tools are recorded by two runs), from a run on rv64i with no fault
+if [ -n "$rres" ]; then
+  res=$root/test/asm/rv64i-go-results-riscv64.edn
+  if [ $bad != 0 ] || [ -n "$nonly" ]; then echo "FAIL: rv64i go-check: --record-results needs a run on rv64i with no fault"; bad=1
+  else
+    { [ -f "$res" ] && sed -n 's/^\["\([^"]*\)" :\([a-z-]*\) .*$/\1\t\2/p' "$res" | while IFS=$'\t' read -r id r; do
+        x=${id#*/}; x=${x%%/*}; case $ran in *" $x "*) ;; *) printf '%s\t%s\n' "$id" "$r" ;; esac; done
+      cat "$gw/rows.txt"; } | LC_ALL=C sort -u > "$gw/rows.all"
+    { echo ";; rv64i's Go programs and Go's tools (bin/rv64i go-check --record-results, go-check --tools --record-results;"
+      echo ";; bin/lib/rv64i/go-check.bash; doc/asm/RISCV64-SURVEY.md, \"As built: RV7, the Linux layer\", \"As built: RV8, the preparation\","
+      echo ";; \"As built: RV9\"): each program of test/asm/rv64i-go/ built for linux/riscv64 by TamaGo's go and run on rv64i to its end,"
+      echo ";; judged by its own output (go/NAME: NAME/want.txt, status 0), and each run of Go's tools built for linux/riscv64 on rv64i"
+      echo ";; (tools/TOOL/RUN: its output, errors, status and files' digests byte for byte NAME/want/'s, the amd64 builds' native runs):"
+      echo ";; :pass, else a class of test/asm/divergences-rv64i.edn. Written by the check, never by hand. Read with the Clojure reader."
+      echo "["
+      awk -F'\t' '{printf "[\"%s\" :%s \"\"]\n", $1, $2}' "$gw/rows.all"
+      echo "]"; } > "$res"
+    echo "rv64i go-check: recorded test/asm/rv64i-go-results-riscv64.edn ($(wc -l < "$gw/rows.txt" | tr -d ' ') rows of this run)"
+  fi
+fi
 [ $bad = 0 ] || { echo "FAIL: rv64i go-check"; exit 1; }
 echo "rv64i go-check: ok"

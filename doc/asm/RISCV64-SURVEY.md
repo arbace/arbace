@@ -1999,3 +1999,36 @@ riscv64 executable equal to the one the amd64-hosted linker wrote, and then run 
   --verify`: about 2 minutes, no rv64i, the wants and the pins held to fresh builds), `rv64i-go-essential` (the programs and the tools'
   small runs on rv64i) and a weekly `rv64i-goroot` (the whole corpus in `:parts` of slices) with the record's judgment light; (b) only
   the weekly step; (c) the corpus in `--full`. Recommended: (a), the weekly step `:subsumes` the essential ones, as the cover rule does.
+
+## Decided 2026-12-07: RVS46-RVS73 as recommended
+
+The user's decision of 2026-12-07: every proposal raised that day by RV7's, RV8's and RV5/RV6's agents is taken as its
+recommendation says. One line a proposal, the option taken (the proposal's text is in its section above):
+
+- **RVS46** (a): the eval's forms are the machine instructions RV3's assembler chose; rv64i expands and compresses nothing itself.
+- **RVS47** (a): cycle and instret the instructions retired, time at 10 MHz, all readable from user mode.
+- **RVS48** (b) at RV9: the relaxed link for AOT beside the unrelaxed one, the eval taking the relaxed instructions from RV6's pass.
+- **RVS49** (a): `bin/rv64i check` essential; `decode-check` and `gen-check` in the full tier.
+- **RVS50** (a): `bin/rv64i fp-check --no-programs` in `rv64i-essential`, the whole `fp-check` in `rv64i-check`.
+- **RVS51** (a): fpref, Arbace's own exact reference, the only reference of the FP vectors.
+- **RVS52** (a): math/big for every FP operation.
+- **RVS53** (a): the generated FP programs committed, `fp-check` holding them to what fpref writes.
+- **RVS54** (a) now, (b) with a64i's next go-check run: renameat2 riscv64's alone.
+- **RVS55** (a): the auxiliary vector as built (`AT_PLATFORM` "riscv64", a choice written as one).
+- **RVS56** (a): `bin/rv64i linux-check` and `go-check` in `rv64i-essential`, the controls' timeout cut to 5 s there.
+- **RVS57** (a): the Go programs' wanted output their own linux/amd64 output.
+- **RVS58** (a): the 19 synthetic programs, both routes, in the crop's essential tier with their digests and controls.
+- **RVS59** (a): a failed SC's rd 1, an SC to another page fails.
+- **RVS60** (a) now, (b) with RV12: the FP model's judges as built.
+- **RVS61** (a): the relaxation differential: each synthetic program also assembled with `+relax`, linked with and without
+  relaxation, the verdicts equal.
+- **RVS62-RVS65**: the torture packs' block (agent `rv7-torture`); not written in this survey at RV9's base, taken as recommended by
+  the same decision when they land.
+- **RVS66** (a) now, (b) at RV12: the test's own standard, then gc's amd64 run.
+- **RVS67** (a): a64i's budget, 120 s of CPU a program, the 11 over or near it `:speed`.
+- **RVS68** (a): the built Go programs pinned by digest, out of git.
+- **RVS69** (a): essential `rv64i-go-native` and `rv64i-go-essential`, a weekly `rv64i-goroot` that `:subsumes` them.
+- **RVS70** (b): lld-check and go-std-check move to a full-tier step `asm-riscv64-link`.
+- **RVS71** (a): IFUNC in a static link built (agent `rv9-ifunc`).
+- **RVS72** (a): big-endian RISC-V (riscv32be, riscv64be) `:na`.
+- **RVS73** (a): `:cfi-relax`, `:subsection` and `.prefalign` built in the shared object assembler (agent `rv9-mech`).

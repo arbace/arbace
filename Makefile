@@ -725,6 +725,43 @@ a64i-go-compile: ## cmd/compile, cmd/asm, cmd/pack and cmd/link (test/asm/a64i-g
 	bin/a64i go-check --tools compile
 a64i-goroot-check: ## goi's GOROOT/test corpus (its linux record's run, rundir, buildrundir and runindir programs) built for linux/arm64 and run on this arm64 CPU and on a64i, a64i's run equal to the CPU's and the CPU's the golden .out (bin/a64i goroot-check; AR24)
 	bin/a64i goroot-check
+.PHONY: asm-riscv64-essential rv64i-light rv64i-run rv64i-check rv64i-record rv64i-decode-check rv64i-gen rv64i-gen-check rv64i-linux-check rv64i-synth rv64i-synth-record rv64i-fp-check rv64i-fp-record rv64i-go-check rv64i-go-tools rv64i-go-record rv64i-goroot-check rv64i-goroot-record
+asm-riscv64-essential: ## the riscv64 assembly crop's essential gate steps by hand (RV9; test/gate/crops/asm.edn): the round trip, encode check, relax check, Go's testdata, the essential object verdict, then rv64i's check, its FP vectors, its Linux layer, the synthetic programs and the Go programs
+	bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 roundtrip && bin/repr-asm --arch riscv64 encode-check && bin/repr-asm --arch riscv64 relax-check && bin/repr-asm --arch riscv64 go-encode-check && bin/repr-asm --arch riscv64 object-verdict --only test/asm/essential-objverdict-riscv64.txt && bin/rv64i check && bin/rv64i fp-check --no-programs && bin/rv64i linux-check && bin/rv64i synth .tmp/rv64i/synth --run && bin/rv64i go-check && bin/rv64i go-check --tools gofmt
+rv64i-light: ## rv64i, RISC-V's machine (RV7): its light driver built alone by TamaGo's go into .tmp/rv64i/rv64i (bin/rv64i light)
+	bin/rv64i light
+rv64i-run: ## a static riscv64 executable run on rv64i, its bytes decoded; FORMS=... runs an eval build's forms (bin/rv64i run [--forms FORMS] EXE [ARG...]; EXE=..., ARGS=...)
+	bin/rv64i run $(if $(FORMS),--forms $(FORMS)) $(EXE) $(ARGS)
+rv64i-check: ## test/asm/rv64i/'s programs on rv64i from their forms (eval) and bytes (AOT), each by its stated verdict, the forms against the decoded words, the controls, against test/asm/rv64i/known.edn and test/asm/rv64i-results-riscv64.edn (bin/rv64i check)
+	bin/rv64i check
+rv64i-record: ## rv64i's check recorded into test/asm/rv64i/known.edn and test/asm/rv64i-results-riscv64.edn (bin/rv64i check --record)
+	bin/rv64i check --record
+rv64i-decode-check: ## rv64i's generated decoder held to RV4's over every 16-bit word, RV64GC's records' words and seeded random words, with its control (bin/rv64i decode-check)
+	bin/rv64i decode-check
+rv64i-gen: ## rv64i's decode table go/arbace/rv64i/dectab.ae made from asm/riscv64/table.edn (bin/rv64i gen)
+	bin/rv64i gen
+rv64i-gen-check: ## rv64i's decode table made again and compared with the committed file (bin/rv64i gen-check)
+	bin/rv64i gen-check
+rv64i-linux-check: ## rv64i's Linux layer's numbers recomputed from musl 1.2.6's and Go's pinned sources, then its two Linux programs, with the controls (bin/rv64i linux-check)
+	bin/rv64i linux-check
+rv64i-synth: ## the 19 synthetic programs written into .tmp/rv64i/synth, proved, run on rv64i on both routes and relaxed and unrelaxed, against test/asm/rv64i-synth-results-riscv64.edn (bin/rv64i synth DIR --run)
+	bin/rv64i synth .tmp/rv64i/synth --run
+rv64i-synth-record: ## the synthetic programs' digests and runs recorded (bin/rv64i synth DIR --run --record)
+	bin/rv64i synth .tmp/rv64i/synth --run --record
+rv64i-fp-check: ## rv64i's F and D arithmetic over fpref's exact vectors, the generated FP programs current and run on both routes, with the controls (bin/rv64i fp-check; NOPROGRAMS=1: --no-programs)
+	bin/rv64i fp-check $(if $(NOPROGRAMS),--no-programs)
+rv64i-fp-record: ## rv64i's FP vectors' record test/asm/rv64i-fp/results.edn (bin/rv64i fp-check --record)
+	bin/rv64i fp-check --record
+rv64i-go-check: ## real Go programs (test/asm/rv64i-go/) built for linux/riscv64 by TamaGo's go and run on rv64i, judged by their own output (bin/rv64i go-check)
+	bin/rv64i go-check
+rv64i-go-tools: ## Go's tools built for linux/riscv64 and run on rv64i, each run byte for byte the amd64 builds' native run (bin/rv64i go-check --tools [TOOL...]; TOOLS=gofmt|vet|compile)
+	bin/rv64i go-check --tools $(TOOLS)
+rv64i-go-record: ## rv64i's Go programs' and tools' runs recorded into test/asm/rv64i-go-results-riscv64.edn (bin/rv64i go-check --record-results, go-check --tools --record-results)
+	bin/rv64i go-check --record-results && bin/rv64i go-check --tools --record-results
+rv64i-goroot-check: ## goi's $GOROOT/test corpus built for linux/riscv64 and run on rv64i, by each test's own standard, against test/asm/rv64i-goroot-results-riscv64.edn (bin/rv64i goroot-check; JOBS=...)
+	bin/rv64i goroot-check --jobs $(or $(JOBS),4)
+rv64i-goroot-record: ## rv64i's $GOROOT/test check recorded (bin/rv64i goroot-check --record)
+	bin/rv64i goroot-check --record --jobs $(or $(JOBS),4)
 a64i-arbace-check: ## Arbace's own linux/arm64 executable (stage 0) on a64i: -e '(+ 1 2)', a REPL session and a namespace load, each equal to this arm64 CPU's run byte for byte, its lockstep equal to the first thread (bin/a64i arbace-check; AR25)
 	bin/a64i arbace-check
 x86i-light: ## x86i, the x86-64 integer machine (AX5.2): its light driver built alone by TamaGo's go into .tmp/x86i/x86i (bin/repr-asm x86i light)

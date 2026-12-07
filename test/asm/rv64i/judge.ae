@@ -37,6 +37,32 @@
           (nil? fc) [:fail (str "forms check: " (last (str/split-lines (or (slurp? (str work "/" n ".fc")) "none"))))]
           :else [:pass fc])))
 
+(defn routes
+  "A program's rows by route, [[ID RESULT REASON]...] (RV9, the REAP cells: test/asm/rv64i-results-riscv64.edn): eval/NAME its
+  forms' run by its stated verdict, aot/NAME its bytes' run by it, forms/NAME its forms check whole and the two runs equal."
+  [work src n]
+  (let [v (link/verdict (slurp src))
+        [ca da] (get (tsv (str work "/build.tsv")) n)
+        [ce de] (get (tsv (str work "/build-eval.tsv")) n)
+        aot (run-of work n "aot") ev (run-of work n "eval")
+        fcs (slurp? (str work "/" n ".fc"))
+        fc (forms-ok fcs)
+        r (fn [ok why] (if ok [:pass ""] [:fail why]))
+        st (fn [[s o]] (str "status " s ", stdout " (pr-str o) "; stated " (:exit v) ", " (pr-str (:stdout v))))]
+    [(into [(str "eval/" n)] (r (and (= ce "built") (meets? ev v)) (if (= ce "built") (st ev) (str "not built: " ce " " de))))
+     (into [(str "aot/" n)] (r (and (= ca "built") (meets? aot v)) (if (= ca "built") (st aot) (str "not built: " ca " " da))))
+     (into [(str "forms/" n)] (r (and fc (= aot ev)) (if fc "eval and AOT differ" (str "forms check: " (last (str/split-lines (or fcs "none")))))))]))
+
+(def results-path "test/asm/rv64i-results-riscv64.edn")
+
+(defn results-text [rows]
+  (str ";; rv64i's check by route (bin/rv64i check --record; test/asm/rv64i/judge.ae; doc/asm/RISCV64-SURVEY.md, \"As built: RV9\"): each\n"
+       ";; program of test/asm/rv64i/ run on rv64i from its forms (eval/NAME: laid out by Arbace's assembler and linker, never encoded,\n"
+       ";; each form lowered by rv64i) and from its linked bytes (aot/NAME: decoded by rv64i), each by its header's stated verdict, and its\n"
+       ";; forms against its decoded words with the two runs equal (forms/NAME): :pass, else a class of test/asm/divergences-rv64i.edn.\n"
+       ";; Written with test/asm/rv64i/known.edn by the check, never by hand; read by bin/reap. Read with the Clojure reader.\n[\n"
+       (apply str (map #(str (pr-str %) "\n") (sort-by first rows))) "]\n"))
+
 (defn control
   "A control's outcome: `differs` (it fails, as it must), `same` (it passed: the check is blind), `left` (it did not run)."
   [work d [id kind subj ref]]
@@ -75,6 +101,10 @@
     (let [un (remove claimed executed)]
       (when (seq un) (fail! "executed, not claimed: " (str/join " " un))))
     (println (str "rv64i check: coverage: " (count executed) " of " (count claimed) " claimed instructions executed"))
+    (let [rr (vec (mapcat (fn [[n src]] (routes work src n)) names))
+          rp (str (.getParent (.getParentFile (.getParentFile (java.io.File. ^String d)))) "/" results-path)]
+      (cond (seq record) (when (zero? @fails) (spit rp (results-text rr)) (println "rv64i check: recorded" results-path))
+            (empty? partial) (when (not= (slurp? rp) (results-text rr)) (fail! results-path " differs from this run's rows (--record)"))))
     (if (seq record)
       (do (spit known-path
                 (str ";; rv64i's check's record (bin/rv64i check --record; test/asm/rv64i/judge.ae): each program's result, the controls'\n"
