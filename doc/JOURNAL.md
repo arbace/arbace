@@ -36657,3 +36657,108 @@ ELFObjectWriter.cpp, RISCVELFStreamer.cpp, RISCVAsmParser.cpp, RISCVMCTargetDesc
   last byte (MC's TODO puts it at subsection 0's end; probe dl4/dl5 confirm MC's); applying the C rules once at the end (the old XLEN
   matters: probe z8 on riscv64). Proposals RVS94 (the streamer order for arm64), RVS95 (L3-L6), RVS96 (RISCVISAInfo's strings),
   RVS97 (own MC-form tests so a non-oracle check sees these fixes).
+## 2026-12-07: RV7, the torture packs (RVS12 (a); branch rv7-torture)
+
+gcc's torture programs as riscv64 assembly for rv64i (doc/asm/RISCV64-SURVEY.md, "As built: RV7, the torture packs"), from
+`mac/asm-rv-1207` df0101ed3, with `mac/rv7-core` 2acfed5e0 merged for the run level.
+- **Sources** (pinned, nothing fetched): the C crop's `:torture-execute` (gcc 9.1.0's gcc.c-torture/execute, ieee/ and builtins/ from
+  modernc.org/ccorpus2 v1.6.0 in TamaGo's go's module cache, ziphash against `test/c/corpora.edn`), musl 1.2.6's tarball (`:musl-1.2.6`),
+  llvm-project 23.1.5's `compiler-rt/lib/builtins` (`test/asm/corpora.edn`'s `:llvmorg-23.1.5`, from the main checkout's
+  `.tmp/llvm/`). Compilers (the host's, by hand, the oracle tier's): clang 23.1.7 (`/usr/bin/clang-23`, `--target=riscv64-linux-musl`) and
+  riscv-none-elf-gcc 16.2.0 (`-march=rv64gc -mabi=lp64d`), both against musl's riscv64 headers (a riscv64 sysroot in `bin/rv64i-torture`: the
+  tarball's include/, arch/generic/bits, arch/riscv64/bits and the three generated headers by musl's Makefile rules).
+- **Built**: `bin/rv64i-torture make` (musl by its own Makefile through a wrapper compiler that writes assembly, so its file choices and flags
+  are musl's; the torture programs at -O0 and -O2; compiler-rt's list for riscv64), eight deterministic tar.xz packs with pins and manifests
+  (2.3 MB and 1.1 MB), `check` (assemble every unit by RV5, link every program with the objects it needs from musl and compiler-rt by RV6's
+  linker, an archive's rule done on symbols since the linker takes no `.a`), `run` (each ELF on rv64i, exit 0 the verdict), `controls`
+  (eight), judges in `arbace.asm.riscv64.torture{,-run}`. Results: 9,524 of 9,524 units assembled, 6,278 of 6,332 programs linked (the 54 are
+  undefined symbols of the corpus or the producer, none a gap), 6,183 of those 6,278 exit 0 on rv64i; the 95 others classed by symptom.
+- **Gaps found in Arbace's assembler and closed** (`arbace/asm/riscv64/obj.ae`): the FP registers' ABI names in `.cfi_offset` (clang),
+  gcc 16's `.base64` directive. **Left**: clang's `.addrsig` (the clang packs are made with `-fno-addrsig`; RVS63). One reproducer for rv64i's
+  owners: `malloc(24); free(p)` faults on musl's mallocng (exit 139).
+- **Decisions of mine, as proposals RVS62-RVS65** (not decided): the packs' shape, the producers' flags, the two shared-file changes with
+  compiler-rt for the support library, the check's 33 minutes and the licenses (an entry in LICENSE.md; the torture-derived assembly is GPL
+  as the IR in test/llvm/ir/tx.tar.xz already is).
+- **Alternatives considered**: one archive per producer; committing the `.s` files (about 40 MB); libgcc's soft-fp from the gcc tarball for
+  the binary128 routines (GPL, a fourth pack) against compiler-rt's (Apache-2.0, the same names); compiling with Arbace's `.S` preprocessing
+  against the compiler's `-E` (the object assembler reads no macros); clang default flags against `-fno-addrsig`; every producer at -O0, -O1,
+  -O2, -O3, -Os (the C crop's pair kept).
+- Keys: `bin/lib/rv64i-torture/*` in `arbace_crop_paths` (RVS20 (a)); `bin/lib/version.bash` itself is edited once. Nothing run
+  under the gate; peak memory under 2 GiB.
+
+## 2026-12-07: rv64i's eval route over relaxed links (queue 614, VM; branch 614-rv64i-eval-relaxed, from mac/asm-rv-1207 9870988ea; RVS48 (b), RVS80 (a), proposals RVS82-RVS84)
+
+Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RVS80, the eval route over relaxed links"), the user's RVS48 (b) of 2026-12-07:
+the eval route (rv7-core's `arbace/asm/riscv64/eval.ae`) linked only unrelaxed; now its layout follows RV6's relaxation pass, the
+same deletions and the same final addresses, so eval and AOT agree on relaxed links.
+- The narrowest interface, chosen over a second relaxation in the eval: `arbace.asm.riscv64.link/link` hands its pass's result to the
+  layout (`:relax`: each relaxed section's relocations, cumulative deletions and new types) and takes relaxCall's link register from
+  the caller (`:call-rd`, the jalr's rd, which the eval's zero placeholder does not hold). The eval's object under `+relax` keeps
+  RV5's instruction fixups as relocations on its placeholders (no bits made, AR5's rule), so the pass sees AOT's relocations; its
+  layout places each instruction and local symbol by the deletions before it (lld's anchors) and rewrites what the pass rewrote (a
+  call's jal or c.j, the removed lui and jalr dropped, a %lo rebased on x0 or gp). Considered: relaxing the eval's placeholder layout
+  itself (rv9-row's estimate, a second relaxCall/relaxHi20Lo12 to keep in step), and reading the relaxed AOT executable back (the
+  eval would then depend on AOT's bytes).
+- Sources: RV6's own `relax-pass` (lld 23.1.5's `lld/ELF/Arch/RISCV.cpp` as ported: relax, relaxCall, relaxHi20Lo12,
+  initSymbolAnchors), RV5's emit-one! (MCObjectStreamer::emitInstToData's newFragment after a linker-relaxable instruction). ld.lld
+  23.1.7 and llvm-objdump 23 run by hand once, for F1 below.
+- Checks: `bin/rv64i check --relax` 36 of 36 on both routes, forms whole (8,771), controls.txt's 21 and controls-relax.txt's r1-r3
+  failing (r1, r2: the eval laid out blind to the relaxation against the relaxed executable; r3: its run against AOT's); `--no-relax`
+  36 of 36 (8,775 forms); the default route unchanged (its forms byte for byte the base's). `bin/rv64i synth DIR --run`: rv9-row's
+  relaxation differential taken (`synth_check.ae`'s `build-relaxed` as is) with the eval of both links, 120 runs on six routes, none
+  failing, every eval's forms whole, the new control `relax-blind` failing. `bin/rv64i-torture eval` (main/rv7-torture 54c480693
+  merged for its packs; survey and journal conflicts kept both sides, `bin/lib/version.bash` both lines): the committed sample of
+  126 programs, both links, the forms whole but crt1's gp pair (F1), the eval's runs the AOT's, relaxed and unrelaxed AOT exits alike,
+  the control `relax-blind` failing; by hand a disjoint sample of 618 (every 10th passing program from the 6th), the same.
+- Found: F1, RV6's `undef-weak?` resolves a PC-relative reference to a weak undefined symbol the linker defines (crt1's
+  `__global_pointer$`) to 0 where ld.lld defines it (.sdata + 0x800; RVS83); F2, the torture packs' AOT path assembles without
+  `+relax`, so its relaxed link relaxes nothing (RVS82). Open: RVS82-RVS84; the merge of rv7-triage (its `code-as-data` goes in
+  `build-one`; `known-relax.edn` and `known-no-relax.edn` recorded again with its new programs).
+## 2026-12-07: RV7, the torture triage (branch rv7-triage)
+
+The 95 failing runs of RV7's torture packs triaged (doc/asm/RISCV64-SURVEY.md, "As built: RV7, the torture triage"), from
+`mac/asm-rv-1207` 9870988ea with `mac/rv7-torture` 54c480693 merged (its JOURNAL and survey conflicts both sides kept, version.bash as
+the RISC-V line resolved it).
+- **The fault** was Arbace's riscv64 object assembler, not rv64i: a fixup through a weak alias (`.weak a; a = b`) was resolved to b, so
+  musl 1.2.6's `src/malloc/lite_malloc.c` (`weak_alias(__simple_malloc, __libc_malloc_impl)`) kept its bump allocator beside mallocng's
+  `free`, which crashed in `get_meta` (the packs' reproducer `malloc(24); free(p)`, exit 139). Found with `RV64I_STRACE`, the ELF's symbols
+  and the object's relocations. Fixed by llvm-mc's rule (llvm-project 23.1.5, `llvm/lib/MC/MCExpr.cpp`, `canExpand`: a variable whose value
+  is in a section is kept outside a set), `arbace.asm.riscv64.obj/keep-var?`, also the eval's; probes byte for byte llvm-mc 23.1.7's.
+  Regression program `test/asm/rv64i/weak-alias.s`. 26 runs fixed: 6,209 of 6,278 exit 0 (6,183 before). The amd64 and arm64 object
+  assemblers have the same fault (RVS98, not changed).
+- **The rest** (69): classed by reason in `test/asm/rv64i/torture-run-triage.edn` and seven new `:by-design` classes (dg-options not applied,
+  .x flags not applied, GCC-only behaviour, gcc 9.1's expectations, musl's vsprintf over the test's vsnprintf, a producer's use of undefined
+  behaviour, the exec stack of nested functions, frame pointers); none is rv64i's. Evidence: `bin/rv64i-torture native --record`
+  (`test/asm/rv64i/torture-native-results.edn`: the same programs by the host's clang 23.1.7 and gcc 15.2.0 for x86-64, static musl 1.2.6,
+  52 of 63 failing natively with rv64i's status; the 11 others read in their assembly). The one timeout is a real hang (clang -O2's
+  930529-1 without -fwrapv), natively too. A call trace for such work: `RV64I_CALLTRACE`.
+- **Review 611's lows** (queue `reports/611-review-rv64i-fp.md`): the eval route now lowers code as data (`(.word W)`, `(.half H)`) by
+  decoding it, as AOT runs it (the coordinator's first option); `fp-rm-static-legal.s` and controls c22-c24 (a new kind, `eval-verdict`)
+  show the reserved rounding mode's SIGILL on both routes; fpexec.ae's wording; the moves' vectors noted.
+- **Alternatives considered**: marking `.word` programs AOT-only (the coordinator's second option: it would leave the eval blind to code
+  as data); fixing the alias rule in the shared `arbace.asm.obj` for every ELF arch (left to the asm crop's owner, RVS98); applying the
+  tests' dg-options in the packs now (a re-make of the packs: RVS100); an exec stack (RVS99); a computed `:native-same` class (RVS101).
+- Checks: `bin/rv64i check` 38 of 38 with 24 controls, `synth --run`, `fp-check`, `go-check`, the riscv64 object verdict (15,739 of 15,762
+  applicable, unchanged) and lld-check (951 of 951), the packs' `check --record` and `run --record`. Light lane, no gate. A mistake of
+  mine: `bin/rv64i-torture` was edited while its 35-minute `check --record` ran; bash read the grown file after the run's last command and
+  stopped on a syntax error, after the record was written (the run level then found every recorded ELF's digest, 6,278 of 6,278).
+
+## 2026-12-07: RV7, the torture triage, second part (branch rv7-triage)
+
+After the entry above, by the coordinator's messages (the user's "fix both" for the last two):
+- **The guest's /tmp confined** (the Mac's review 615: the torture runs' tmpnam and tmpfile files were in the host's /tmp, which the
+  coordinator emptied of them): `RV64I_TMPDIR` and `emu.MapTmp` (go/arbace/emu/riscv64.ae), rv64i's `mapTmp` putting a mapped name below
+  the stack pointer for the call alone; set by bin/rv64i, check.bash (a directory a run) and bin/rv64i-torture run (a directory a
+  program); `test/asm/rv64i/linux-tmp.s` with its confinement check and control c25. Kept in emu and rv64i: crt untouched (the rv7-crt
+  line changes crt's read and write paths). Alternative considered: a hook in crt's `resolve` (smaller, but crt is in gate_key).
+- **`mac/614-rv64i-eval-relaxed` 28530bbfa merged** (the eval route over relaxed links), code as data put in its `build-one`.
+- **Report 614's F1 (the Mac's RVS83 (a))**: `arbace.asm.riscv64.link`'s `undef-weak?` false for a linker-defined name, so crt1's gp is
+  `.sdata + 0x800` (ld.lld's), not 0; `test/asm/rv64i/gp-init.s`. The torture eval sample is whole without its gp exception.
+- **Report 614's F2 (the Mac's RVS82 (a))**: the packs assembled with `+relax`. It exposed one linker gap: a mergeable section with
+  relocations (clang -O2's pr70460, label differences in `.rodata.cst8`), linked now as a regular section for riscv64 as lld does
+  (llvm-project 23.1.5, `lld/ELF/InputFiles.cpp`, initializeSections: "We simply handle mergeable sections with relocations as
+  non-mergeable"); `test/asm/rv64i/merge-relocs.s`. After both, the AOT record re-recorded (every ELF's digest new) and the run record
+  held unchanged: 6,209 of 6,278, the same 69 failures. A relaxed/--no-relax sample (298 programs): the same statuses, every relaxed ELF
+  smaller, `test/asm/rv64i/torture-relax-sample.edn`.
+- My proposals renumbered RVS98-RVS101 (the Mac's report 614 took RVS82-RVS84); RVS98 now also covers the mergeable-section rule for
+  amd64 and arm64.

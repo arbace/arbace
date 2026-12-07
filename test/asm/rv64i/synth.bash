@@ -18,7 +18,10 @@
 #    exit status is the verdict, 0 a pass, else the failing case's number, reported with the case's line (# N: ...); a
 #    panic or an exit over 250 is not a verdict; and (RVS61 (a), the relaxation differential, RV9) each program with its cases'
 #    `jal ra, check` written as `call check`, assembled with +relax and linked relaxed (NAME.relax) and with --no-relax
-#    (NAME.norelax), both run from their bytes to the same verdict. --only NAME,... runs those programs alone (and the control).
+#    (NAME.norelax), both run from their bytes to the same verdict; and (RVS48 (b), RVS80) the same program laid out for eval
+#    relaxed and --no-relax (eval-relax/, eval-norelax/: the placeholders where RV6's relaxation put them, as it left them), each
+#    one's forms checked whole against NAME.relax's and NAME.norelax's words at their addresses and run from its forms to the same
+#    verdict. --only NAME,... runs those programs alone (and the control).
 #    The rows [ROUTE/NAME RESULT ""] of a whole run are held to test/asm/rv64i-synth-results-riscv64.edn (--record writes them
 #    from a run with no fault; bin/reap reads them).
 # No libc, no host toolchain, no emulator; light (under 2 GiB, about 2 minutes).
@@ -68,14 +71,41 @@ if [ -n "$run" ]; then
   ev=$dir/eval; rm -rf "$ev"; mkdir -p "$ev"
   cat "$dir/synth.list" "$dir/control.list" | while read -r n; do [ -z "$only" ] || [[ ",$only," == *",$n,"* ]] || [ "$n" = control-expect ] || continue; printf '%s\t%s\n' "$n" "$dir/$n.s"; done > "$ev/run.list"
   "$rv" eval-build "$ev/run.list" "$ev" 2>&1 | grep -v 'recur arg for primitive local\|Auto-boxing loop arg' || true
+  # the relaxed link's eval (RVS48 (b)): the `call check` programs laid out relaxed and --no-relax, each one's forms held whole to
+  # the relaxed and the unrelaxed AOT executables' words; then the control's layout, blind to the relaxation, which must not hold
+  for m in relax norelax; do
+    rm -rf "$dir/eval-$m"; mkdir -p "$dir/eval-$m"
+    while IFS=$'\t' read -r n _; do printf '%s\t%s\n' "$n" "$dir/$n.relax.s"; done < "$ev/run.list" > "$dir/eval-$m/run.list"
+    tool -m arbace.asm.riscv64.eval build "$dir/eval-$m/run.list" "$dir/eval-$m" "$([ $m = relax ] && echo relax || echo no-relax)" || bad=1
+    while IFS=$'\t' read -r n _; do
+      if [ -f "$dir/eval-$m/$n.forms" ] && [ -f "$dir/$n.$m" ]; then
+        "$rv" forms-check "$dir/$n.$m" "$dir/eval-$m/$n.forms" > "$dir/eval-$m/$n.fc" 2>&1 || true
+        if grep -qE '^forms-check: ([0-9]+) of \1 equal, 0 differ, 0 not lowered, 0 not decoded$' "$dir/eval-$m/$n.fc"
+        then echo "rv64i synth: $n (eval-$m): $(tail -1 "$dir/eval-$m/$n.fc")"
+        else echo "FAIL: rv64i synth: $n (eval-$m): $(tail -1 "$dir/eval-$m/$n.fc")"; bad=1; fi
+      fi
+    done < "$ev/run.list"
+  done
+  subj=$(carg relax-blind 1); rm -rf "$dir/eval-blind"; mkdir -p "$dir/eval-blind"
+  printf '%s\t%s\n' "$subj" "$dir/$subj.relax.s" > "$dir/eval-blind/run.list"
+  tool -m arbace.asm.riscv64.eval build "$dir/eval-blind/run.list" "$dir/eval-blind" relax-blind || bad=1
+  "$rv" forms-check "$dir/$subj.relax" "$dir/eval-blind/$subj.forms" > "$dir/eval-blind/$subj.fc" 2>&1 || true
+  if [ -f "$dir/eval-blind/$subj.forms" ] && ! grep -qE '^forms-check: ([0-9]+) of \1 equal, 0 differ, 0 not lowered, 0 not decoded$' "$dir/eval-blind/$subj.fc"
+  then echo "rv64i synth control: $subj laid out blind to the relaxation differs from its relaxed build, as it must ($(tail -1 "$dir/eval-blind/$subj.fc"))"
+  else echo "FAIL: rv64i synth control: $subj laid out blind to the relaxation: $(tail -1 "$dir/eval-blind/$subj.fc")"; bad=1; fi
   runs=0 fails=0; : > "$dir/rows.txt"
   while IFS=$'\t' read -r n _; do
-    for route in aot eval relax norelax; do
+    for route in aot eval relax norelax eval-relax eval-norelax; do
       st=0
       # AOT: this script's executable (its bytes decoded by rv64i); eval: the forms (bin/rv64i run --forms); relax, norelax
-      # (RVS61 (a), the relaxation differential): the program assembled with +relax and linked relaxed and with --no-relax
+      # (RVS61 (a), the relaxation differential): the program assembled with +relax and linked relaxed and with --no-relax;
+      # eval-relax, eval-norelax (RVS48 (b)): that program laid out for eval, relaxed and --no-relax, run from its forms
       if [ $route = aot ]; then timeout 900 "$rv" run "$dir/$n" > "$dir/$n.$route.out" 2>&1 || st=$?
       elif [ $route = relax ] || [ $route = norelax ]; then timeout 900 "$rv" run "$dir/$n.$route" > "$dir/$n.$route.out" 2>&1 || st=$?
+      elif [ $route = eval-relax ] || [ $route = eval-norelax ]; then
+        e=$dir/eval-${route#eval-}
+        if [ -f "$e/$n.forms" ]; then timeout 900 "$rv" run --forms "$e/$n.forms" "$e/$n.eval" > "$dir/$n.$route.out" 2>&1 || st=$?
+        else echo "not laid out for eval" > "$dir/$n.$route.out"; st=255; fi
       elif [ -f "$ev/$n.forms" ]; then timeout 900 "$rv" run --forms "$ev/$n.forms" "$ev/$n.eval" > "$dir/$n.$route.out" 2>&1 || st=$?
       else echo "not laid out for eval" > "$dir/$n.$route.out"; st=255; fi
       runs=$((runs + 1))
@@ -100,7 +130,8 @@ if [ -n "$run" ]; then
     echo ";; \"As built: RV7, the synthetic programs\", \"As built: RV9\"): test/asm/rv64i/gen.ae's 19 programs (their digests"
     echo ";; test/asm/rv64i/synth-digests.edn) run on rv64i, the exit status the verdict: eval/NAME from the forms, aot/NAME from the"
     echo ";; proven executable's bytes, relax/NAME and norelax/NAME (RVS61 (a), the relaxation differential) from the program assembled"
-    echo ";; with +relax and linked relaxed and with --no-relax: :pass, else a class of test/asm/divergences-rv64i.edn. Written by the"
+    echo ";; with +relax and linked relaxed and with --no-relax, eval-relax/NAME and eval-norelax/NAME (RVS48 (b)) that program laid out"
+    echo ";; for eval relaxed and --no-relax, run from its forms: :pass, else a class of test/asm/divergences-rv64i.edn. Written by the"
     echo ";; check, never by hand. Read with the Clojure reader."
     echo "["
     LC_ALL=C sort "$dir/rows.txt" | awk -F'\t' '{printf "[\"%s\" :%s \"\"]\n", $1, $2}'

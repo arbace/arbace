@@ -12,7 +12,8 @@
 #                                            failed with its reason); scratch in .tmp/rv64i-torture/work
 #   bin/rv64i-torture verify                 each pack's SHA-256 against its pin and its members against the manifest's digests (no tool)
 #   bin/rv64i-torture check [--producer P] [--level L] [--only LIST] [--no-relax] [--record]
-#                                            the AOT path: every unit of the packs assembled by Arbace's assembler (arbace.asm.riscv64.obj)
+#                                            the AOT path: every unit of the packs assembled by Arbace's assembler (arbace.asm.riscv64.obj,
+#                                            RV64GC with +relax, as the producers assume: report 614's F2)
 #                                            and each program linked with the members of musl's objects it needs (arbace.asm.riscv64.link
 #                                            with relaxation, --no-relax without) into a static ELF, under .tmp/rv64i-torture/aot/; one row a
 #                                            program, [ID RESULT CLASS REASON], held to test/asm/rv64i/torture-aot-results.edn
@@ -20,11 +21,25 @@
 #                                            test/asm/rv64i/torture-divergences.edn, the negative controls of
 #                                            test/asm/rv64i/controls-torture.txt failing as they must
 #   bin/rv64i-torture controls               the negative controls alone
+#   bin/rv64i-torture native [--record]      the oracle tier's, by hand (the host's clang-23 and gcc, musl): the run record's failures
+#                                            built for x86-64 with the packs' flags and run natively, [ID STATUS] a program, held to
+#                                            test/asm/rv64i/torture-native-results.edn (--record writes it): the triage's evidence
+#                                            (bin/lib/rv64i-torture/native; RV7's torture triage)
 #   bin/rv64i-torture run [--rv64i EXE] [--producer P] [--level L] [--only LIST] [--timeout S] [--record]
 #                                            the packs' ELFs (check's, each held to the AOT record's SHA-256) run on rv64i (bin/rv64i light;
 #                                            RV64I_EXE), the torture's own verdict, exit 0 passes (abort is 134), a row a program, held to
 #                                            test/asm/rv64i/torture-run-results.edn, every failure in a class of
-#                                            test/asm/rv64i/torture-run-divergences.edn; the producers' failures set against each other
+#                                            test/asm/rv64i/torture-run-divergences.edn (a failure test/asm/rv64i/torture-run-triage.edn
+#                                            names with its exit status in the triage's class); the producers' failures set against each other
+#   bin/rv64i-torture eval [--producer P] [--level L] [--only SAMPLE] [--rv64i EXE] [--timeout S]
+#                                            RVS48 (b), RVS80: the eval route over relaxed links, on a sample (SAMPLE: PACK/ID a line,
+#                                            default test/asm/rv64i/torture-eval-sample.txt): its units, musl's and compiler-rt's
+#                                            assembled with +relax (.tmp/rv64i-torture/eval/), each program linked by
+#                                            arbace.asm.riscv64.link relaxed and --no-relax (AOT) and laid out for eval from the same
+#                                            sources in the same order both ways (arbace.asm.riscv64.torture-eval: the placeholders
+#                                            where the relaxation put them); each eval's forms checked whole against its AOT
+#                                            executable's words and run on rv64i, its status and output its AOT run's, the relaxed
+#                                            and --no-relax AOT runs' statuses equal; the control relax-blind (controls-torture.txt)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -58,6 +73,8 @@ producer_setup() {
   esac
   [ -x "$PRODUCER_BIN" ] || die "$PRODUCER_BIN is not here"
   PRODUCER_VERSION=$($PRODUCER_BIN --version | sed -n 1p)
+  # the work directory's and the corpus's paths out of the assembly (.file, line markers, .string): the packs are the same wherever made
+  PRODUCER_MAP="-ffile-prefix-map=$work=WORK"
 }
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -136,6 +153,9 @@ member_rows() { # DIR: [PATH SHA-256 BYTES] a file, sorted by path (the manifest
 
 make_pack_files() { # NAME DIR COMPILE-LOG-TSV EXTRA: pack NAME from DIR, its manifest
   local name=$1 dir=$2 log=$3 extra=$4 out; out=$packs/$name
+  # the only change to the compilers' text: the work directory's and the corpus's names out of what -ffile-prefix-map leaves (gcc's
+  # line markers around an inline asm), so the packs are the same wherever they are made
+  find "$dir" -name '*.s' -type f | xargs -r grep -l -e "$work" ${tdir:+-e "$tdir"} 2>/dev/null | xargs -r sed -i "s|$work|WORK|g${tdir:+; s|$tdir|CORPUS|g}" || true
   mkdir -p "$packs"; det_tar "$dir" "$out.tar.xz"
   (cd "$packs" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
   {
@@ -159,9 +179,9 @@ make_musl() { # the producer's musl: musl's own Makefile, its compiler wrapped t
   local m cfg=$work/$PRODUCER/musl-cfg out=$work/$PRODUCER/musl-pack f
   m=$(musl_tree)
   rm -rf "$cfg" "$out"; mkdir -p "$cfg" "$out"
-  (cd "$cfg" && CC="$PRODUCER_BIN $PRODUCER_FLAGS" "$m/configure" --target=riscv64 --disable-shared > configure.log 2>&1) || die "musl configure failed ($cfg/configure.log)"
+  (cd "$cfg" && CC="$PRODUCER_BIN $PRODUCER_FLAGS $PRODUCER_MAP" "$m/configure" --target=riscv64 --disable-shared > configure.log 2>&1) || die "musl configure failed ($cfg/configure.log)"
   grep -q '^ARCH = riscv64' "$cfg/config.mak" && ! grep -q '^AOBJS' "$cfg/config.mak" || die "musl configured for something else ($cfg/config.mak)"
-  (cd "$cfg" && RV64I_CC="$PRODUCER_BIN $PRODUCER_FLAGS" make -j"$jobs" -k CC="$root/bin/lib/rv64i-torture/cc-wrap" AR=true RANLIB=true \
+  (cd "$cfg" && RV64I_CC="$PRODUCER_BIN $PRODUCER_FLAGS $PRODUCER_MAP" make -j"$jobs" -k CC="$root/bin/lib/rv64i-torture/cc-wrap" AR=true RANLIB=true \
       lib/libc.a lib/crt1.o > make.log 2>&1) || { grep -E 'error:|\*\*\*' "$cfg/make.log" | head >&2; die "musl make failed ($cfg/make.log)"; }
   (cd "$cfg/obj" && find src crt -name '*.s' | LC_ALL=C sort | while read -r f; do mkdir -p "$out/$(dirname "$f")"; cp "$f" "$out/$f"; done)
   # the musl sources of its own riscv64 assembly, by digest: a .s as it is, a .S through the preprocessor only
@@ -195,7 +215,7 @@ riscv/muldi3.S
 riscv/save.S
 riscv/restore.S"
   list=$(printf '%s\n' "$list" | grep -v '^muldi3\.c$' | LC_ALL=C sort -u)
-  cf="-std=c11 -O2 -fno-builtin -fomit-frame-pointer -fvisibility=hidden -w -nostdinc -isystem $PRODUCER_INC -isystem $sys/usr/include -I $b"
+  cf="$PRODUCER_MAP -std=c11 -O2 -fno-builtin -fomit-frame-pointer -fvisibility=hidden -w -nostdinc -isystem $PRODUCER_INC -isystem $sys/usr/include -I $b"
   n=0
   for u in $list; do
     mkdir -p "$out/$(dirname "$u")"
@@ -208,7 +228,7 @@ riscv/restore.S"
              { printf '%s\t%s\n' "${u%.S}" "$(head -1 "$work/$PRODUCER/rtlib.err" | cut -c1-200)" >> "$fail"; rm -f "$out/${u%.S}.s"; } ;;
     esac
   done
-  make_pack_files "$PRODUCER-rtlib" "$out" "$fail" ":rt {:pin :llvmorg-23.1.5 :path \"compiler-rt/lib/builtins\" :target \"riscv64\" :flags $(edn_str "$cf")}"
+  make_pack_files "$PRODUCER-rtlib" "$out" "$fail" ":rt {:pin :llvmorg-23.1.5 :path \"compiler-rt/lib/builtins\" :target \"riscv64\" :flags $(edn_str "${cf//$work/WORK}")}"
 }
 
 # one unit: SRC OUT.s LEVEL (O0|O2); OUT.s written, else OUT.err
@@ -218,7 +238,7 @@ compile_unit() {
   case $src in builtins/*) [ "$PRODUCER" = gcc16 ] && extra="$extra -fno-tree-loop-distribute-patterns -fno-tracer" ;; esac
   mkdir -p "$(dirname "$out")"
   # shellcheck disable=SC2086
-  if "$PRODUCER_BIN" $flags -std=gnu17 -w -nostdinc -isystem "$inc" -isystem "$sys/usr/include" -I "$(dirname "$tdir/$src")" \
+  if "$PRODUCER_BIN" $flags $PRODUCER_MAP -ffile-prefix-map="$tdir"=CORPUS -std=gnu17 -w -nostdinc -isystem "$inc" -isystem "$sys/usr/include" -I "$(dirname "$tdir/$src")" \
        -$lvl $extra -S -o "$out" "$tdir/$src" 2> "$out.err"; then rm -f "$out.err"; else rm -f "$out"; fi
 }
 
@@ -227,7 +247,7 @@ make_torture() { # LEVEL
   tdir=$(torture_dir); sys=$(sysroot)
   rm -rf "$out"; mkdir -p "$out"
   program_list "$tdir" > "$list"
-  export -f compile_unit; export PRODUCER PRODUCER_BIN PRODUCER_OLD tdir
+  export -f compile_unit; export PRODUCER PRODUCER_BIN PRODUCER_OLD PRODUCER_MAP tdir
   # every distinct unit once (builtins/lib/main.c is shared); the files of the pack are the units, named as the sources
   tr '\t ' '\n\n' < "$list" | awk 'NR > 0 && /\.c$/ && !seen[$0]++' | LC_ALL=C sort |
     xargs -P "$jobs" -I{} bash -c 'u={}; compile_unit "$u" "'"$out"'/${u%.c}.s" "'"$lvl"'" "'"$PRODUCER_FLAGS"'" "'"$PRODUCER_INC"'" "'"$sys"'"'
@@ -290,7 +310,7 @@ unpack() { # NAME -> DIR
 cmd_check() {
   local producers=() lvls=() only= norelax= record= no_relax_flag=
   while [ $# -gt 0 ]; do case $1 in
-    --producer) producers+=("$2"); shift 2 ;; --level) lvls+=("$2"); shift 2 ;; --only) only=$2; shift 2 ;;
+    --producer) producers+=("$2"); shift 2 ;; --level) lvls+=("$2"); shift 2 ;; --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
     --no-relax) norelax=1; shift ;; --record) record=1; shift ;; *) die "check: unknown $1" ;; esac; done
   [ ${#producers[@]} -gt 0 ] || producers=(clang23 gcc16); [ ${#lvls[@]} -gt 0 ] || lvls=("${levels[@]}")
   export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$main/target/seed/amd64/arbace}
@@ -301,13 +321,13 @@ cmd_check() {
   for p in "${producers[@]}"; do
     mu=$(unpack "$p-musl")
     # musl's objects, once per producer
-    { echo "{:out \"$aot/$p/musl\" :mattr [\"+m\" \"+a\" \"+f\" \"+d\" \"+c\" \"+zicsr\" \"+zifencei\"] :jobs 4 :files ["
+    { echo "{:out \"$aot/$p/musl\" :mattr [\"+m\" \"+a\" \"+f\" \"+d\" \"+c\" \"+zicsr\" \"+zifencei\" \"+relax\"] :jobs 4 :files ["
       (cd "$mu" && find src crt -name '*.s' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "${f%.s}" "$mu/$f"; done)
       echo "]}"; } > "$aot/$p-musl.job"
     arbace_tool -m arbace.asm.riscv64.torture assemble "$aot/$p-musl.job" > "$aot/$p-musl.rows" 2> "$aot/$p-musl.err" || { cat "$aot/$p-musl.err" >&2; die "assembling musl failed"; }
     sed "s|^\[\"|[\"$p-musl/|" "$aot/$p-musl.rows" >> "$rows"
     rtd=$(unpack "$p-rtlib")
-    { echo "{:out \"$aot/$p/rt\" :mattr [\"+m\" \"+a\" \"+f\" \"+d\" \"+c\" \"+zicsr\" \"+zifencei\"] :jobs 4 :files ["
+    { echo "{:out \"$aot/$p/rt\" :mattr [\"+m\" \"+a\" \"+f\" \"+d\" \"+c\" \"+zicsr\" \"+zifencei\" \"+relax\"] :jobs 4 :files ["
       (cd "$rtd" && find . -name '*.s' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "${f%.s}" "$rtd/$f"; done)
       echo "]}"; } > "$aot/$p-rtlib.job"
     arbace_tool -m arbace.asm.riscv64.torture assemble "$aot/$p-rtlib.job" > "$aot/$p-rtlib.rows" 2> "$aot/$p-rtlib.err" || { cat "$aot/$p-rtlib.err" >&2; die "assembling rtlib failed"; }
@@ -315,7 +335,7 @@ cmd_check() {
     for l in "${lvls[@]}"; do
       m=$(unpack "$p-torture-$l")
       local pn=$p-torture-$l
-      { echo "{:out \"$aot/$pn/obj\" :mattr [\"+m\" \"+a\" \"+f\" \"+d\" \"+c\" \"+zicsr\" \"+zifencei\"] :jobs 4 :files ["
+      { echo "{:out \"$aot/$pn/obj\" :mattr [\"+m\" \"+a\" \"+f\" \"+d\" \"+c\" \"+zicsr\" \"+zifencei\" \"+relax\"] :jobs 4 :files ["
         (cd "$m" && find . -name '*.s' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do
            if [ -z "$only" ] || grep -qxF "${f%.s}" "$only" 2>/dev/null; then printf '["%s" "%s"]\n' "${f%.s}" "$m/$f"; fi; done)
         echo "]}"; } > "$aot/$pn.job"
@@ -326,7 +346,7 @@ cmd_check() {
         (cd "$aot/$p/musl" && find src -name '*.o' | LC_ALL=C sort | while read -r f; do printf '"%s"\n' "$aot/$p/musl/$f"; done)
         (cd "$aot/$p/rt" && find . -name '*.o' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '"%s"\n' "$aot/$p/rt/$f"; done)
         echo "] :programs ["
-        awk -v obj="$aot/$pn/obj" -v failed="$(sed -n 's/^  \["\([^"]*\)" ".*"\]$/\1/p' "$packs/$pn.manifest.edn" | tr '\n' ' ')" 'BEGIN { n = split(failed, f, " "); for (i = 1; i <= n; i++) skip[f[i]] = 1 } /^  \["[^"]*" \[/ { id = $1; sub(/^\["/, "", id); sub(/"$/, "", id); if (id in skip) next; line = $0; sub(/^  \["[^"]*" \[/, "", line); sub(/\]\]$/, "", line);
+        awk -v obj="$aot/$pn/obj" -v onlyf="$only" -v failed="$(sed -n 's/^  \["\([^"]*\)" ".*"\]$/\1/p' "$packs/$pn.manifest.edn" | tr '\n' ' ')" 'BEGIN { n = split(failed, f, " "); for (i = 1; i <= n; i++) skip[f[i]] = 1; if (onlyf != "") { while ((getline l < onlyf) > 0) keep[l] = 1; hasonly = 1 } } /^  \["[^"]*" \[/ { id = $1; sub(/^\["/, "", id); sub(/"$/, "", id); if (id in skip) next; if (hasonly && !(id in keep)) next; line = $0; sub(/^  \["[^"]*" \[/, "", line); sub(/\]\]$/, "", line);
              n = split(line, u, " "); s = ""; for (i = 1; i <= n; i++) { gsub(/"/, "", u[i]); sub(/\.s$/, "", u[i]); s = s " \"" obj "/" u[i] ".o\"" }
              printf "[\"%s\" [%s]]\n", id, s }' "$packs/$pn.manifest.edn"
         echo "]}"; } > "$aot/$pn.link"
@@ -375,10 +395,20 @@ cmd_controls() {
   echo '["clang23-torture-O2/x" :linked 100 "aaaa" 3]' > "$t/j2.rows"
   echo '{:programs [["clang23-torture-O2/x" :pass 100 "bbbb" 3]] :units {}}' > "$t/j2.rec"
   if arbace_tool -m arbace.asm.riscv64.torture judge "$t/j2.rows" "$recdir/torture-divergences.edn" "$t/j2.rec" part >/dev/null 2>&1; then echo "control foreign-record: NOT failing" >&2; bad=1; else echo "control foreign-record: failed as it must"; fi
+  # the run level's judge: a program that passed in the record failing now, and a failure out of every class
+  echo '["clang23-torture-O2/x" :fail :abort "exit 134"]' > "$t/r1.rows"
+  echo '["clang23-torture-O2/x" :pass]' > "$t/r1.rec"
+  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r1.rows" "$recdir/torture-run-divergences.edn" "$t/r1.rec" "$root/test/c/ref-gcc15.edn" part >/dev/null 2>&1; then echo "control run-regression: NOT failing" >&2; bad=1; else echo "control run-regression: failed as it must"; fi
+  echo '["clang23-torture-O2/x" :fail :bogus "exit 3"]' > "$t/r2.rows"
+  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r2.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none >/dev/null 2>&1; then echo "control run-unclassed: NOT failing" >&2; bad=1; else echo "control run-unclassed: failed as it must"; fi
+  # the triage (RV7's torture triage): a triage row naming a class out of the classes file leaves its failure unclassed
+  echo '["clang23-torture-O2/x" :fail :abort "exit 134"]' > "$t/r3.rows"
+  echo '["clang23-torture-O2/x" 134 :bogus "a class no file names"]' > "$t/r3.triage"
+  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r3.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none "$t/r3.triage" >/dev/null 2>&1; then echo "control triage-unclassed: NOT failing" >&2; bad=1; else echo "control triage-unclassed: failed as it must"; fi
   [ $bad = 0 ] || return 1
   # every control the file names is one of these
   for name in $(grep -v '^#' "$recdir/controls-torture.txt" | awk 'NF {print $1}'); do
-    case $name in digest|manifest|garbage-asm|no-libc|unclassed|foreign-record) ;; *) echo "controls-torture.txt: $name has no implementation" >&2; return 1 ;; esac
+    case $name in digest|manifest|garbage-asm|no-libc|unclassed|foreign-record|run-regression|run-unclassed|triage-unclassed|relax-blind) ;; *) echo "controls-torture.txt: $name has no implementation" >&2; return 1 ;; esac
   done
   echo "rv64i-torture: controls: every one failed as it must"
 }
@@ -410,9 +440,11 @@ cmd_run() {
   # the lines that are rows already (no ELF, stale) go to the rows, the others are run
   grep '^\[' "$rd/todo.tsv" > "$rows" || true
   grep -v '^\[' "$rd/todo.tsv" > "$rd/jobs.tsv" || true
-  export exe tmo
-  xargs -P "$jobs" -d '\n' -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r id f <<< "{}"; \
-      out=$(timeout "$tmo" "$exe" run "$f" 2>&1 < /dev/null); rc=$?; \
+  # each program's /tmp a directory of the run's own (RV64I_TMPDIR, emu.MapTmp): tmpnam's and tmpfile's files never in the host's /tmp
+  rm -rf "$rd/tmp"; mkdir -p "$rd/tmp"
+  export exe tmo rd
+  xargs -P "$jobs" -d '\n' -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r id f <<< "{}"; t="$rd/tmp/$id"; mkdir -p "$t"; \
+      out=$(RV64I_TMPDIR="$t" timeout "$tmo" "$exe" run "$f" 2>&1 < /dev/null); rc=$?; \
       if [ $rc = 0 ]; then printf "[\"%s\" :pass]\n" "$id"; else \
         c=exit-nonzero; case $rc in 134) c=abort ;; 139) c=segv ;; 124) c=timeout ;; esac; \
         printf "%s" "$out" | grep -qiE "unimplemented|unsupported|illegal|not implemented" && c=emulator-refused; \
@@ -421,7 +453,123 @@ cmd_run() {
   local mode=part
   [ -z "$only" ] && [ ${#producers[@]} -eq 2 ] && [ ${#lvls[@]} -eq 2 ] && mode=whole
   [ -n "$record" ] && { [ $mode = whole ] || die "--record needs a whole run"; mode=record; }
-  arbace_tool -m arbace.asm.riscv64.torture-run judge "$rows" "$recdir/torture-run-divergences.edn" "$recdir/torture-run-results.edn" "$root/test/c/ref-gcc15.edn" $mode
+  arbace_tool -m arbace.asm.riscv64.torture-run judge "$rows" "$recdir/torture-run-divergences.edn" "$recdir/torture-run-results.edn" "$root/test/c/ref-gcc15.edn" $mode "$recdir/torture-run-triage.edn"
+}
+
+# eval (RVS48 (b), RVS80): a sample's programs on rv64i's eval route over relaxed links and --no-relax ones, held to the AOT route
+cmd_eval() {
+  local producers=() lvls=() only=$recdir/torture-eval-sample.txt exe=${RV64I_EXE:-$root/.tmp/rv64i/rv64i} tmo=20 p l
+  while [ $# -gt 0 ]; do case $1 in
+    --producer) producers+=("$2"); shift 2 ;; --level) lvls+=("$2"); shift 2 ;; --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+    --rv64i) exe=$2; shift 2 ;; --timeout) tmo=$2; shift 2 ;; *) die "eval: unknown $1" ;; esac; done
+  [ -x "$exe" ] || die "no rv64i at $exe (bin/rv64i light, RV64I_EXE)"
+  [ -f "$only" ] || die "eval: no sample $only"
+  [ ${#producers[@]} -gt 0 ] || producers=(clang23 gcc16); [ ${#lvls[@]} -gt 0 ] || lvls=("${levels[@]}")
+  export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$main/target/seed/amd64/arbace}
+  export REPR_ASM_RISCV64_TABLE=$root/asm/riscv64/table.edn REPR_ASM_TABLE=$root/asm/riscv64/table.edn
+  local ew=$work/eval rows=$work/eval/rows.tsv mattr='["+m" "+a" "+f" "+d" "+c" "+zicsr" "+zifencei" "+relax"]'
+  local mu rtd m pn have ctl= bad=0
+  mkdir -p "$ew"; : > "$rows"
+  for p in "${producers[@]}"; do
+    mu=$(unpack "$p-musl"); rtd=$(unpack "$p-rtlib")
+    # musl's and compiler-rt's objects with +relax, once per pack digest (the AOT path's, and the closure's index)
+    have=$(cat "$packs/$p-musl.tar.xz.sha256" "$packs/$p-rtlib.tar.xz.sha256" | sha256sum | cut -c1-16)
+    if [ ! -f "$ew/$p/.ok-$have" ]; then
+      rm -rf "$ew/$p"; mkdir -p "$ew/$p"
+      { echo "{:out \"$ew/$p/musl\" :mattr $mattr :jobs 2 :files ["
+        (cd "$mu" && find src crt -name '*.s' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "${f%.s}" "$mu/$f"; done)
+        echo "]}"; } > "$ew/$p-musl.job"
+      arbace_tool -m arbace.asm.riscv64.torture assemble "$ew/$p-musl.job" > "$ew/$p-musl.rows" 2> "$ew/$p-musl.err" || { cat "$ew/$p-musl.err" >&2; die "assembling musl failed"; }
+      { echo "{:out \"$ew/$p/rt\" :mattr $mattr :jobs 2 :files ["
+        (cd "$rtd" && find . -name '*.s' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "${f%.s}" "$rtd/$f"; done)
+        echo "]}"; } > "$ew/$p-rtlib.job"
+      arbace_tool -m arbace.asm.riscv64.torture assemble "$ew/$p-rtlib.job" > "$ew/$p-rtlib.rows" 2> "$ew/$p-rtlib.err" || { cat "$ew/$p-rtlib.err" >&2; die "assembling rtlib failed"; }
+      : > "$ew/$p/.ok-$have"
+    fi
+    for l in "${lvls[@]}"; do
+      pn=$p-torture-$l
+      grep -q "^$pn/" "$only" || continue
+      m=$(unpack "$pn")
+      # the sample's programs of this pack with their units (the manifest's), and the units with +relax
+      awk -v pn="$pn" -v onlyf="$only" 'BEGIN { while ((getline x < onlyf) > 0) if (index(x, pn "/") == 1) keep[substr(x, length(pn) + 2)] = 1 }
+           /^  \["[^"]*" \[/ { id = $1; sub(/^\["/, "", id); sub(/"$/, "", id); if (!(id in keep)) next; line = $0; sub(/^  \["[^"]*" \[/, "", line); sub(/\]\]$/, "", line);
+             gsub(/"/, "", line); print id "\t" line }' "$packs/$pn.manifest.edn" > "$ew/$pn.programs"
+      { echo "{:out \"$ew/$pn/obj\" :mattr $mattr :jobs 2 :files ["
+        cut -f2 "$ew/$pn.programs" | tr ' ' '\n' | LC_ALL=C sort -u | while read -r u; do [ -n "$u" ] && printf '["%s" "%s"]\n' "${u%.s}" "$m/$u"; done
+        echo "]}"; } > "$ew/$pn.job"
+      arbace_tool -m arbace.asm.riscv64.torture assemble "$ew/$pn.job" > "$ew/$pn.rows" 2> "$ew/$pn.err" || { cat "$ew/$pn.err" >&2; die "assembling $pn failed"; }
+      # the libc's objects in check's order, each with its source
+      { (cd "$ew/$p/musl" && find src -name '*.o' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "$ew/$p/musl/$f" "$mu/${f%.o}.s"; done)
+        (cd "$ew/$p/rt" && find . -name '*.o' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "$ew/$p/rt/$f" "$rtd/${f%.o}.s"; done); } > "$ew/$p.libs"
+      # AOT: torture's link of the +relax objects, relaxed and --no-relax; eval: the same inputs laid out (arbace.asm.riscv64.torture-eval)
+      local mode
+      for mode in relax no-relax relax-blind; do
+        local progs=$ew/$pn.programs
+        if [ $mode = relax-blind ]; then
+          # the control: the sample's first program of the first pack, laid out blind to the relaxation
+          [ -z "$ctl" ] || continue; ctl=$pn/$(head -1 "$progs" | cut -f1); head -1 "$progs" > "$ew/$pn.control"; progs=$ew/$pn.control
+        fi
+        if [ $mode != relax-blind ]; then
+          { echo "{:out \"$ew/$pn/aot-$mode\" :crt \"$ew/$p/musl/crt/crt1.o\" :no-relax $([ $mode = no-relax ] && echo true || echo false) :libs ["
+            cut -d' ' -f1 "$ew/$p.libs" | sed 's/^\[//'
+            echo "] :programs ["
+            while IFS=$'\t' read -r id us; do printf '["%s" [' "$id"; for u in $us; do printf ' "%s"' "$ew/$pn/obj/${u%.s}.o"; done; echo "]]"; done < "$progs"
+            echo "]}"; } > "$ew/$pn.aot-$mode.job"
+          arbace_tool -m arbace.asm.riscv64.torture link "$ew/$pn.aot-$mode.job" > "$ew/$pn.aot-$mode.rows" 2> "$ew/$pn.aot-$mode.err" || { cat "$ew/$pn.aot-$mode.err" >&2; die "linking $pn failed"; }
+        fi
+        { echo "{:out \"$ew/$pn/eval-$mode\" :mode \"$mode\" :crt [\"$ew/$p/musl/crt/crt1.o\" \"$mu/crt/crt1.s\"] :libs ["
+          cat "$ew/$p.libs"
+          echo "] :programs ["
+          while IFS=$'\t' read -r id us; do printf '["%s" [' "$id"; for u in $us; do printf ' ["%s" "%s"]' "$ew/$pn/obj/${u%.s}.o" "$m/$u"; done; echo "]]"; done < "$progs"
+          echo "]}"; } > "$ew/$pn.eval-$mode.job"
+        arbace_tool -m arbace.asm.riscv64.torture-eval eval "$ew/$pn.eval-$mode.job" > "$ew/$pn.eval-$mode.rows" 2> "$ew/$pn.eval-$mode.err" || { cat "$ew/$pn.eval-$mode.err" >&2; die "laying $pn out for eval failed"; }
+      done
+      # each program: the eval's forms against its AOT executable's words, and the four runs (eval against AOT, relaxed against
+      # --no-relax): a row PACK/ID MODE FORMS-CHECK GP-DIFFS OTHER-DIFFS STATUS-AOT STATUS-EVAL OUTPUT. GP-DIFFS: the words of
+      # crt1's `lla gp, __global_pointer$` (auipc and addi on x3), where the eval's layout has the linker's reserved value
+      # (.sdata + 0x800, ld.lld's) and AOT's relocation 0 (arbace.asm.riscv64.link's undef-weak? before the reserved symbols: the
+      # divergence of report 614's F1), held apart; every other word must be equal
+      local id us e a fc sa se gp all
+      while IFS=$'\t' read -r id us; do
+        for mode in relax no-relax; do
+          a=$ew/$pn/aot-$mode/$id.elf e=$ew/$pn/eval-$mode/$id
+          if [ ! -f "$a" ] || [ ! -f "$e.forms" ]; then
+            printf '%s\t%s\tnot-built\t%s\t%s\n' "$pn/$id" "$mode" "$(grep -F "[\"$id\" :fail" "$ew/$pn.aot-$mode.rows" | head -1 | cut -c1-100)" "$(grep -F "[\"$id\" :fail" "$ew/$pn.eval-$mode.rows" | head -1 | cut -c1-100)" >> "$rows"; continue
+          fi
+          "$exe" forms-check "$a" "$e.forms" > "$e.fc" 2>&1 || true
+          fc=$(tail -1 "$e.fc")
+          gp=$(grep -cE '^DIFF [0-9a-f]+ [0-9a-f]+ \((auipc \(reg x 3\) \(pct pcrel_hi|addi \(reg x 3\) \(reg x 3\) \(pct pcrel_lo)' "$e.fc" || true)
+          all=$(grep -c '^DIFF' "$e.fc" || true)
+          sa=$(timeout "$tmo" "$exe" run "$a" > "$e.aot.out" 2>&1 < /dev/null; echo $?)
+          se=$(timeout "$tmo" "$exe" run --forms "$e.forms" "$e.eval" > "$e.eval.out" 2>&1 < /dev/null; echo $?)
+          printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pn/$id" "$mode" "$fc" "$gp" "$((all - gp))" "$sa" "$se" "$(cmp -s "$e.aot.out" "$e.eval.out" && echo same || echo differ)" >> "$rows"
+        done
+      done < "$ew/$pn.programs"
+    done
+  done
+  # the judgment: every program built both ways, its forms whole but the gp pair, its eval's status and output its AOT's, the
+  # relaxed and --no-relax AOT statuses equal; the control's blind forms not whole
+  local n w g
+  n=$(awk -F'\t' '$2 == "relax"' "$rows" | wc -l)
+  for mode in relax no-relax; do
+    w=$(awk -F'\t' -v m=$mode '$2 == m && $3 ~ / 0 not lowered, 0 not decoded$/ && $5 == 0 && $6 == $7 && $8 == "same" { split($3, a, " "); if (a[2] + a[6] == a[4]) k++ } END { print k + 0 }' "$rows")
+    g=$(awk -F'\t' -v m=$mode '$2 == m && $4 > 0' "$rows" | wc -l)
+    echo "rv64i-torture: eval ($mode): $w of $n programs' forms whole (crt1's gp pair apart: $g programs, report 614's F1) and their runs the AOT's"
+    echo "rv64i-torture: eval ($mode): $(awk -F'\t' -v m=$mode '$2 == m { split($3, a, " "); f += a[4]; e += a[2] } END { print e + 0 " of " f + 0 }' "$rows") forms equal to the AOT words in all"
+    [ "$w" = "$n" ] || { bad=1; awk -F'\t' -v m=$mode '$2 == m && !($3 ~ / 0 not lowered, 0 not decoded$/ && $5 == 0 && $6 == $7 && $8 == "same")' "$rows" | head -10 | sed 's/^/  /'; }
+  done
+  w=$(awk -F'\t' '$2 == "relax" { s[$1] = $6 } $2 == "no-relax" { if ($1 in s && s[$1] == $6) k++ } END { print k + 0 }' "$rows")
+  echo "rv64i-torture: eval: $w of $n programs exit alike relaxed and --no-relax (AOT); $(awk -F'\t' '$2 == "relax" && $6 == 0' "$rows" | wc -l) exit 0"
+  [ "$w" = "$n" ] || bad=1
+  if [ -n "$ctl" ]; then
+    local cp=${ctl%%/*} cid=${ctl#*/}
+    fc=$({ "$exe" forms-check "$ew/$cp/aot-relax/$cid.elf" "$ew/$cp/eval-relax-blind/$cid.forms" 2>&1 || true; } | tail -1)
+    if [ -f "$ew/$cp/eval-relax-blind/$cid.forms" ] && ! [[ $fc =~ ^forms-check:\ ([0-9]+)\ of\ ([0-9]+)\ equal,\ 0\ differ,\ 0\ not\ lowered,\ 0\ not\ decoded$ && ${BASH_REMATCH[1]} = "${BASH_REMATCH[2]}" ]]
+    then echo "rv64i-torture: control relax-blind: $ctl laid out blind to the relaxation differs from its relaxed build, as it must ($fc)"
+    else echo "rv64i-torture: control relax-blind: NOT failing ($ctl: $fc)" >&2; bad=1; fi
+  fi
+  [ $bad = 0 ] || { echo "rv64i-torture: eval: FAIL (rows in $rows)"; return 1; }
+  echo "rv64i-torture: eval: ok (rows in $rows)"
 }
 
 case ${1:-} in
@@ -430,5 +578,7 @@ case ${1:-} in
   check) shift; cmd_check "$@" ;;
   run) shift; cmd_run "$@" ;;
   controls) cmd_controls ;;
+  native) shift; exec bash "$root/bin/lib/rv64i-torture/native" "$root" "$work" "$(torture_dir)" "$@" ;;
+  eval) shift; cmd_eval "$@" ;;
   *) sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac

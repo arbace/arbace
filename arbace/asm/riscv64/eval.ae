@@ -11,7 +11,10 @@
   tail (PseudoCALL, PseudoTAIL) is its two instructions, auipc and jalr, and a relaxed long branch (PseudoLongB*) its inverted
   branch over a jal, as RISCVMCCodeEmitter expands them. The result: the executable with zero bytes for its instructions (its
   data AOT's) and NAME.forms, an instruction a line (ADDR<tab>FORM), which rv64i runs (`rv64i run --forms`) by lowering each
-  form (go/arbace/rv64i's forms.go): no encoder and no decoder."
+  form (go/arbace/rv64i's forms.go): no encoder and no decoder. Over a relaxed link (RVS48 (b), RVS80; \"As built: RVS80, the
+  eval route over relaxed links\"): the object assembled with +relax keeps RV5's instruction fixups as relocations on its
+  placeholders, arbace.asm.riscv64.link relaxes it as AOT's and hands its pass's result to the layout (:relax), and each
+  instruction is placed and written as the pass left it (forms-text, relaxed-insns); `build-one`'s modes."
   (:require [arbace.repr.asm :as asm]
             [arbace.repr.asm.riscv64.enc :as enc]
             [arbace.asm.obj :as o]
@@ -19,6 +22,7 @@
             [arbace.asm.riscv64.dgen :as dgen]
             [arbace.asm.riscv64.decode :as d]
             [arbace.asm.link :as link]
+            [arbace.asm.riscv64.link :as rlink]
             [arbace.asm.elf :as elf]
             [arbace.string :as str]))
 
@@ -42,7 +46,8 @@
   [ctx vals x]
   (let [spec (:spec x)
         e (#'rv/strip-spec (:e x))
-        v (o/value ctx e 0)
+        ;; (a fixup's evaluation, not a set's: an alias in a section stays its own symbol, rv/keep-var?)
+        v (binding [o/*in-set* false] (o/value ctx e 0))
         k (count @vals)]
     (doseq [sym [(:add v) (:sub v)] :when sym] (o/register! ctx (:name @sym)))
     (when (and spec (not (#{"hi" "lo" "pcrel_hi" "pcrel_lo"} spec)))
@@ -112,19 +117,43 @@
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the eval's emission: arbace.asm.riscv64.obj's, each instruction a placeholder
 
+(def ^:dynamic *relax*
+  "Whether the eval object is assembled with +relax (RVS48 (b)): its instructions' fixups kept, as relocations on their
+  placeholders (AOT's object's relocations, the bits never made), for the linker's relaxation."
+  false)
+
+(defn- lr? [fxs] (some #(second (nth % 3)) fxs))
+
 (defn- emit-one!
   "One emitted instruction `e`: a relaxable one in a relax chunk as AOT's (its size the relaxation's), recorded as the chunk;
-  any other its size in zero bytes, no fixup, recorded as [CHUNK OFFSET MCINST]."
+  any other its size in zero bytes, recorded as [CHUNK OFFSET MCINST]. Without +relax no fixup; with it (*relax*) RV5's fixups
+  of its MCInst (arbace.asm.riscv64.obj/insn-fixups: getImmOpValue's kinds, read off the operands, nothing encoded), the
+  chunk marked linker-relaxable and a new fragment after it as arbace.asm.riscv64.obj's emit-one! does, so that the layout,
+  the alignments' R_RISCV_ALIGN and the relocations are AOT's."
   [ctx recs e]
   (let [mc (:mc e)]
     (when-not mc (o/unsupported :eval-insn (str ".insn in eval (" (:insn e) ")")))
     (if (#'rv/may-relax? e)
       (let [sec (o/cur-sec ctx)
-            c (o/add-chunk! sec (o/new-chunk :relax {:e e :enc (#'rv/enc-of ctx e) :pos @(:pos ctx) :ctx ctx}))]
+            en (#'rv/enc-of ctx e)
+            c (o/add-chunk! sec (o/new-chunk :relax {:e e :enc en :pos @(:pos ctx) :ctx ctx}))]
+        (when (and *relax* (lr? (:fixups en)))
+          (swap! c assoc :lr true)
+          (when-not (:first-lr @sec) (swap! sec assoc :first-lr (:lorder @c))))
         (vswap! recs conj [:relax c]))
-      (let [ch (o/cur-data! ctx) ^java.util.ArrayList b (:bytes @ch) base (.size b)]
+      (let [fxs (when *relax* (rv/insn-fixups e))
+            ch (o/cur-data! ctx) ^java.util.ArrayList b (:bytes @ch) base (.size b)]
         (dotimes [_ (long (:size e))] (.add b 0))
-        (vswap! recs conj [:data ch base mc])))))
+        (doseq [[off size x k p a :as f] fxs]
+          (.add ^java.util.ArrayList (:fixups @ch)
+                (vary-meta (o/with-pos ctx [(+ base (long off)) size (o/resolve-expr ctx x) k p a]) merge
+                           (when-let [d (:diag (meta f))] {:diag (#'rv/local-diag ctx d)}))))
+        (vswap! recs conj [:data ch base mc])
+        (when (lr? fxs)
+          (let [sec (o/cur-sec ctx)]
+            (swap! ch assoc :lr true)
+            (when-not (:first-lr @sec) (swap! sec assoc :first-lr (:lorder @ch)))
+            (o/new-fragment! sec 1)))))))
 
 (defn- emit-insn! [recs ctx f]
   (let [f (o/resolve-expr ctx f)
@@ -147,10 +176,15 @@
 (defn- arch
   "arbace.asm.riscv64.obj's part with the eval's instructions; after the layout, `out` holds [SECTION OFFSET FORM VALS], each
   MCValue's symbols as [:local SECTION OFFSET], [:abs V] or [:global NAME], and the relax chunks' bytes are zeros and their
-  fixups none."
+  fixups none (with +relax, kept: their relocations AOT's). With +relax a resolved instruction fixup writes nothing: the
+  placeholder's bits stay zero, its data's fixups written as AOT's."
   [recs out]
   (assoc rv/arch
          :emit-insn! (fn [ctx f] (emit-insn! recs ctx f))
+         :put-fixup! (let [put (:put-fixup! rv/arch) insn-kind? @#'rv/kind-info]
+                       (fn [bs off size kind x reloc? spec]
+                         (when-not (and *relax* kind (insn-kind? (first kind)))
+                           (put bs off size kind x reloc? spec))))
          :after-layout (fn [ctx]
                          (let [t @enc/table
                                ref (fn [s]
@@ -172,7 +206,7 @@
                                                    (case (first r)
                                                      :data (let [[_ ch base mc] r] (insn (:sec @ch) (+ (long (:offset @ch)) (long base)) mc))
                                                      :relax (let [c (second r) m @c n (count (:bytes (:enc m)))]
-                                                              (swap! c assoc :enc {:bytes (vec (repeat n 0)) :fixups []})
+                                                              (swap! c assoc :enc {:bytes (vec (repeat n 0)) :fixups (if *relax* (:fixups (:enc m)) [])})
                                                               (insn (:sec m) (:offset m) (:mc (:e m))))))
                                                  @recs)))))))
 
@@ -180,8 +214,9 @@
 
 (defn assemble-file
   "The eval object of the file at `path`: {:bytes BYTES :insns [[SECTION OFFSET FORM VALS]...]}, or {:unsupported ...} or
-  {:error ...} as arbace.asm.riscv64.obj/assemble gives them."
-  [^String path]
+  {:error ...} as arbace.asm.riscv64.obj/assemble gives them. With `relax`, assembled with +relax (llvm-mc's -mattr=+relax: R_RISCV_RELAX
+  and R_RISCV_ALIGN, the relocations on the placeholders)."
+  [^String path & [relax]]
   (let [src (asm/latin1 path)
         items (try (asm/read-items src {:arch :riscv64 :syntax :gnu})
                    (catch arbace.lang.ExceptionInfo e
@@ -190,8 +225,9 @@
       items
       (let [recs (volatile! []) out (volatile! nil)
             r (binding [enc/*pcrel-counter* (atom -1)
-                        o/*keep-var* (fn [_ctx s] (= 10 (long (:type @s))))
-                        rv/*rv* (atom (rv/run-state {:mattr rv64gc :src src}))
+                        *relax* (boolean relax)
+                        o/*keep-var* rv/keep-var?
+                        rv/*rv* (atom (rv/run-state {:mattr (if relax (conj rv64gc "+relax") rv64gc) :src src}))
                         o/*arch* (assoc (arch recs out) :elf-class 64)]
                 (o/assemble items {}))]
         (if (:bytes r)
@@ -220,10 +256,91 @@
         (seq? f) (apply list (map #(render % vs a hi) f))
         :else f))
 
+(defn- deleted-before
+  "The bytes the relaxation deleted before the offset `off` of a relaxed section (`r`: its :relax entry): the cumulative deletion
+  of its relocations at offsets below `off`. lld moves a symbol at `off` so (initSymbolAnchors, relax: an anchor at or before a
+  relocation's offset takes the deletions before that relocation), and an instruction at `off` moves with its label."
+  ^long [r ^long off]
+  (if-not r
+    0
+    (let [os (:offsets r)]
+      ;; the first relocation at or after `off`: the deletions before it are the last one's below `off`
+      (loop [lo 0 hi (count os)]
+        (if (< lo hi)
+          (let [mid (quot (+ lo hi) 2)]
+            (if (< (long (nth os mid)) off) (recur (inc mid) hi) (recur lo mid)))
+          (if (zero? lo) 0 (long (nth (:deltas r) (dec lo)))))))))
+
+(defn- relax-index
+  "The layout's :relax with each section's relocations by offset: :at {OFFSET [{:orig TYPE :type NEW :remove BYTES}...]}."
+  [rx]
+  (into {} (for [[k {:keys [offsets orig deltas types] :as r}] rx]
+             [k (assoc r :at (reduce (fn [m i]
+                                       (let [d (long (nth deltas i)) p (if (pos? (long i)) (long (nth deltas (dec (long i)))) 0)]
+                                         (update m (long (nth offsets i)) (fnil conj [])
+                                                 {:orig (long (nth orig i)) :type (get types i) :remove (- d p)})))
+                                     {} (range (count offsets))))])))
+
+(defn- rebase
+  "relaxHi20Lo12's rewrite of a %lo instruction's form: its base register (rs1, a memory operand's base) `base` and its immediate
+  `imm`."
+  [f base imm]
+  (let [v (vec f)
+        mi (first (keep-indexed (fn [i x] (when (= 'mem (head x)) i)) v))]
+    (apply list (if mi
+                  (assoc v mi (list 'mem (assoc (second (nth v mi)) :base base :disp imm)))
+                  (assoc v 2 base 3 imm)))))
+
+(defn- lo-operand [f] (let [v (vec f)] (or (some #(when (= 'mem (head %)) (:disp (second %))) v) (nth v 3))))
+
+(defn- relaxed-insns
+  "The instructions [SECTION OFFSET FORM VALS] of the object `fi` as the linker's relaxation left them (`rx`, relax-index's):
+  an instruction relaxCall, relaxHi20Lo12 or relaxTlsLe removed dropped (R_RISCV_RELAX's new type: a lui of %hi; a call's jalr
+  when its auipc became a jal or c.j), a call's auipc its jal (R_RISCV_JAL, the link register its jalr's) or c.j
+  (R_RISCV_RVC_JUMP), a %lo instruction rebased on x0 (X0REL_*) or gp (GPREL_*, its immediate the value less gp: a value
+  appended to VALS, its :sub [:abs GP]); the offsets are the object's, the layout's places come after (`deleted-before`). A
+  deletion of any other relocation but an alignment's is :eval-relax."
+  [fi rx insns gp]
+  (let [by (into {} (for [[sec off f] insns] [[sec (long off)] f]))
+        call? (fn [x] (and (#{18 19} (:orig x)) (#{17 45} (:type x))))]
+    (doseq [[[f] r] rx :when (= f fi) [off xs] (:at r) x xs
+            :when (and (pos? (long (:remove x))) (not (#{43} (:orig x))) (not (call? x)) (not (and (= 26 (:orig x)) (= 51 (:type x)))))]
+      (o/unsupported :eval-relax (str "a deletion of " (rlink/reloc-name (:orig x)) " at " off " the eval does not follow")))
+    (vec (keep (fn [[sec off f vals :as insn]]
+                 (if-let [r (get rx [fi sec])]
+                   (let [off (long off)
+                         here (get (:at r) off)
+                         call (some #(when (call? %) %) here)
+                         lo (some #(when (#{rlink/GPREL_I rlink/GPREL_S rlink/X0REL_I rlink/X0REL_S} (:type %)) %) here)]
+                     (cond
+                       (some #(= 51 (:type %)) here) nil
+                       (some call? (get (:at r) (- off 4))) nil
+                       call (let [jalr (or (get by [sec (+ off 4)]) (o/unsupported :eval-relax (str "a relaxed call at " off " without its jalr")))
+                                  k (second (nth (nth f 2) 2))]
+                              [sec off (if (= 45 (:type call))
+                                         (list 'c.j (list 'val k))
+                                         (list 'jal (second jalr) (list 'val k)))
+                               vals])
+                       lo (let [x (lo-operand f)]
+                            (if (#{rlink/X0REL_I rlink/X0REL_S} (:type lo))
+                              [sec off (rebase f (list 'reg 'x 0) x) vals]
+                              (let [k (second (nth x 2))]
+                                [sec off (rebase f (list 'reg 'x 3) (list 'pct 'lo (list 'val (count vals))))
+                                 (conj vals (assoc (nth vals k) :sub [:abs (force gp)]))])))
+                       :else insn))
+                   insn))
+               insns))))
+
 (defn forms-text
-  "The forms of the linked objects (`objs`: their eval results in link order) at the linker's `layout`: ADDR<tab>FORM lines."
-  [objs layout]
-  (let [local (:local layout) global (:global layout) iplt-va (or (:iplt-va layout) (constantly nil))
+  "The forms of the linked objects (`objs`: their eval results in link order) at the linker's `layout`: ADDR<tab>FORM lines.
+  With the layout's :relax (a relaxed link, RVS48 (b)), each instruction where the relaxation put it, as it left it
+  (`relaxed-insns`), and each local symbol moved by the deletions before it; `blind` ignores :relax (a control's layout: the
+  placeholders where the assembler left them)."
+  [objs layout & [blind]]
+  (let [rx (when-not blind (relax-index (:relax layout)))
+        local0 (:local layout) global (:global layout) iplt-va (or (:iplt-va layout) (constantly nil))
+        local (if (seq rx) (fn [fi sec off] (local0 fi sec (- (long off) (deleted-before (get rx [fi sec]) off)))) local0)
+        gp (delay (global "__global_pointer$"))
         va (fn [fi r & [call]]
              (when r
                         (case (first r)
@@ -233,7 +350,8 @@
                           :global (or (when call (iplt-va r)) (global (second r)))
                           :local (or (local fi (second r) (nth r 2))
                                      (o/unsupported :layout (str "a symbol in a discarded section: " (second r)))))))
-        placed (vec (for [[fi obj] (map-indexed vector objs) [sec off f vals] (:insns obj)
+        placed (vec (for [[fi obj] (map-indexed vector objs)
+                          [sec off f vals] (if (seq rx) (relaxed-insns fi rx (:insns obj) gp) (:insns obj))
                           :let [a (local fi sec off)] :when a]
                       [a f (mapv (fn [{:keys [add sub c call]}] (- (+ (long (or (va fi add call) 0)) (long c)) (long (or (va fi sub) 0)))) vals)]))
         ;; the linker's IPLT entries (RV9's IFUNC): RISCV::writePlt's four instructions as forms
@@ -250,54 +368,111 @@
     (apply str (for [[a f vs] (sort-by first placed)]
                  (str (Long/toHexString (long a)) "\t" (pr-str (render f vs a hi)) "\n")))))
 
+(defn code-as-data
+  "The forms of the executable `b`'s code as data, with the eval's `forms` (ADDR<tab>FORM lines) merged in address order: in
+  each SHF_EXECINSTR section, every halfword no form covers that is not zero (a `.word` or `.half` in .text, an alignment's
+  nops: bytes with no MCInst, AOT's in both executables) named by its bits, `(.word 0x...)` (a 32-bit encoding's low bits 11)
+  or `(.half 0x...)`, which rv64i's FromForm decodes as AOT's route does (RV7's torture triage, the Mac's review 611). A
+  zero halfword stays without a form (the defined illegal instruction, SIGILL on both routes)."
+  [^bytes b ^String forms]
+  (let [u (fn [^long at ^long n] (reduce (fn [v k] (bit-or (bit-shift-left (long v) 8) (bit-and (long (aget b (+ at (- n 1 k)))) 0xff))) 0 (range n)))
+        lines (vec (for [l (str/split-lines forms) :when (seq l)]
+                     (let [[a f] (str/split l #"\t" 2)] [(Long/parseLong a 16) l f])))
+        covered (java.util.HashSet.)
+        _ (doseq [[a _ f] lines] (dotimes [k (if (str/starts-with? f "(c.") 2 4)] (.add covered (+ (long a) k))))
+        shoff (u 0x28 8) shent (u 0x3a 2) shnum (u 0x3c 2)
+        extra (vec (for [i (range shnum)
+                         :let [h (+ shoff (* i shent)) typ (u (+ h 4) 4) flags (u (+ h 8) 8)]
+                         :when (and (pos? (bit-and flags 4)) (not= typ 8))
+                         :let [addr (u (+ h 16) 8) off (u (+ h 24) 8) size (u (+ h 32) 8)]
+                         x (loop [k 0 out []]
+                             (if (>= (+ k 2) (inc size))
+                               out
+                               (let [a (+ addr k) hw (u (+ off k) 2)]
+                                 (cond (.contains covered a) (recur (+ k 2) out)
+                                       (zero? hw) (recur (+ k 2) out)
+                                       (and (= 3 (bit-and hw 3)) (<= (+ k 4) size) (not (.contains covered (+ a 2))))
+                                       (recur (+ k 4) (conj out [a (str (Long/toHexString a) "\t(.word 0x" (format "%08x" (u (+ off k) 4)) ")")]))
+                                       :else (recur (+ k 2) (conj out [a (str (Long/toHexString a) "\t(.half 0x" (format "%04x" hw) ")")]))))))]
+                     x))]
+    (if (empty? extra)
+      forms
+      (apply str (for [[_ l] (sort-by first (concat (map (fn [[a l]] [a l]) lines) extra))] (str l "\n"))))))
+
 (defn- write-bytes [^String path ^bytes b]
   (java.nio.file.Files/write (.toPath (java.io.File. path)) b ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)))
 
+(defn- call-rds
+  "The link register of each call the objects lay out (a PseudoCALL's or PseudoTAIL's jalr, its MCInst's rd), by its auipc's
+  place [FILE SECTION OFFSET]: arbace.asm.riscv64.link's :call-rd, relaxCall's rd, which a zero placeholder does not hold."
+  [objs]
+  (into {} (for [[fi r] (map-indexed vector objs) [sec off f] (:insns r)
+                 :when (and (= 'jalr (head f))
+                            (let [d (some-> (some #(when (= 'mem (head %)) %) f) second :disp)]
+                              (and (= 'pct (head d)) (= (list 'auipc-at -4) (nth d 2 nil)))))]
+             [[fi sec (- (long off) 4)] (nth (second f) 2)])))
+
+(defn build-one
+  "The eval build of the sources `srcs` (paths in link order) in the link mode `mode`: nil, assembled without +relax and linked
+  by arbace.asm.link (no relaxation: rv7-core's route); :relax, assembled with +relax and linked by arbace.asm.riscv64.link,
+  relaxed (RVS48 (b)); :no-relax, those objects linked with --no-relax (the alignments still shrunk); :relax-blind, :relax's
+  link with its forms blind to the relaxation (a control's). {:class :built :bytes EXE :forms TEXT}, else {:class CLASS :what
+  TEXT}. Options: :assemble (fn [PATH RELAX]: the eval object, default assemble-file), :link-error (the verdict's)."
+  [srcs mode & [{:keys [assemble link-error]}]]
+  (let [assemble (or assemble assemble-file)
+        relax (#{:relax :no-relax :relax-blind} mode)
+        objs (reduce (fn [acc s]
+                       (if (map? acc) acc
+                           (let [r (try (assemble s (boolean relax)) (catch Throwable e {:unsupported :crash :what (str e)}))]
+                             (cond (:bytes r) (conj acc [s r])
+                                   (:error r) {:class :assemble-error :what (str s ": " (:error r) " " (pr-str (:errors r)))}
+                                   :else {:class (keyword (str "eval-" (name (:unsupported r)))) :what (str s ": " (:what r))}))))
+                     [] srcs)
+        ;; the instructions' references to global symbols, which the linker's scan cannot see (no fixups): a call's
+        ;; R_RISCV_CALL_PLT, else a direct one, for its IFUNCs (RV9)
+        irefs (when-not (map? objs)
+                (distinct (for [[_ r] objs [_ _ _ vs] (:insns r) v vs :let [a (:add v)] :when (= :global (first a))]
+                            [a (if (:call v) :plt :direct)])))]
+    (if (map? objs)
+      objs
+      (let [in (mapv (fn [[s r]] [s (:bytes r)]) objs)
+            l (try (if relax
+                     (let [crd (call-rds (mapv second objs))]
+                       (rlink/link in {:layout true :ifunc-refs irefs :no-relax (= mode :no-relax) :call-rd (fn [fi i off] (get crd [fi i off]))}))
+                     (binding [link/*arch* link/riscv64] (link/link in {:layout true :ifunc-refs irefs})))
+                   (catch Throwable e {:unsupported :crash :what (str e)}))]
+        (cond (and link-error (:error l)) {:class :refused :what (:error l)}
+              (:bytes l) (let [t (try (forms-text (mapv second objs) (:layout l) (= mode :relax-blind))
+                                      (catch arbace.lang.ExceptionInfo e
+                                        (let [d (ex-data e)]
+                                          (cond (:obj/unsupported d) {:class (keyword (str "eval-" (name (:obj/unsupported d)))) :what (.getMessage e)}
+                                                (:link/error d) {:class :link-error :what (:link/error d)}
+                                                :else (throw e)))))]
+                           (if (map? t) t {:class :built :bytes (:bytes l) :forms (code-as-data (:bytes l) t)}))
+              (:error l) {:class :link-error :what (:error l)}
+              :else {:class (keyword (str "link-" (name (:unsupported l)))) :what (:what l)})))))
+
 (defn build-tests
-  "Each NAME<tab>PATH of LIST, as arbace.asm.link/build-tests builds it for AOT, built for eval: WORK/NAME.eval (the
-  executable, its instructions zero bytes) and WORK/NAME.forms; WORK/build-eval.tsv: NAME RESULT DETAIL (built, else the
-  class of what failed)."
-  [lst work]
-  (let [rows (for [l (str/split-lines (slurp lst)) :when (seq l)] (str/split l #"\t"))
+  "Each NAME<tab>PATH of LIST, as arbace.asm.link/build-tests builds it for AOT, built for eval in the link mode `mode` (nil,
+  \"relax\", \"no-relax\" or \"relax-blind\": build-one's): WORK/NAME.eval (the executable, its instructions zero bytes) and
+  WORK/NAME.forms; WORK/build-eval.tsv: NAME RESULT DETAIL (built, else the class of what failed)."
+  [lst work & [mode]]
+  (let [mode (when (seq mode) (keyword mode))
+        rows (for [l (str/split-lines (slurp lst)) :when (seq l)] (str/split l #"\t"))
         res (vec (for [[n p] rows]
                    (let [v (link/verdict (slurp p))
                          dir (.getParent (java.io.File. ^String p))
                          src (fn [w] (str dir "/" w))
                          srcs (concat (map src (:before v)) [p] (map src (:with v)))
-                         objs (reduce (fn [acc s]
-                                        (if (map? acc) acc
-                                            (let [r (try (assemble-file s) (catch Throwable e {:unsupported :crash :what (str e)}))]
-                                              (cond (:bytes r) (conj acc [s r])
-                                                    (:error r) {:class :assemble-error :what (str s ": " (:error r) " " (pr-str (:errors r)))}
-                                                    :else {:class (keyword (str "eval-" (name (:unsupported r)))) :what (str s ": " (:what r))}))))
-                                      [] srcs)
-                         ;; the instructions' references to global symbols, which the linker's scan cannot see (no fixups): a call's
-                         ;; R_RISCV_CALL_PLT, else a direct one, for its IFUNCs (RV9)
-                         irefs (when-not (map? objs)
-                                 (distinct (for [[_ r] objs [_ _ _ vs] (:insns r) v vs :let [a (:add v)] :when (= :global (first a))]
-                                             [a (if (:call v) :plt :direct)])))
-                         r (if (map? objs) objs
-                               (let [l (binding [link/*arch* link/riscv64]
-                                         (try (link/link (mapv (fn [[s r]] [s (:bytes r)]) objs) {:layout true :ifunc-refs irefs})
-                                              (catch Throwable e {:unsupported :crash :what (str e)})))]
-                                 (cond (and (:link-error v) (:error l)) {:class :refused :what (:error l)}
-                                       (:bytes l) (let [t (try (forms-text (mapv second objs) (:layout l))
-                                                               (catch arbace.lang.ExceptionInfo e
-                                                                 (let [d (ex-data e)]
-                                                                   (cond (:obj/unsupported d) {:class (keyword (str "eval-" (name (:obj/unsupported d)))) :what (.getMessage e)}
-                                                                         (:link/error d) {:class :link-error :what (:link/error d)}
-                                                                         :else (throw e)))))]
-                                                    (if (map? t)
-                                                      t
-                                                      (do (write-bytes (str work "/" n ".eval") (:bytes l))
-                                                          (spit (str work "/" n ".forms") t)
-                                                          {:class :built :what ""})))
-                                       (:error l) {:class :link-error :what (:error l)}
-                                       :else {:class (keyword (str "link-" (name (:unsupported l)))) :what (:what l)})))]
-                     [n (:class r) (:what r)])))]
+                         r (build-one srcs mode {:link-error (:link-error v)})]
+                     (when (= :built (:class r))
+                       (write-bytes (str work "/" n ".eval") (:bytes r))
+                       (spit (str work "/" n ".forms") (:forms r)))
+                     [n (:class r) (if (= :built (:class r)) "" (:what r))])))]
     (spit (str work "/build-eval.tsv") (apply str (for [[n c d] res] (str n "\t" (name c) "\t" (str/replace (str d) #"[\t\n]" " ") "\n"))))
-    (println (str "rv64i: " (count (filter #(= :built (second %)) res)) " of " (count res) " programs laid out for eval"))))
+    (println (str "rv64i: " (count (filter #(= :built (second %)) res)) " of " (count res) " programs laid out for eval"
+                  (when mode (str " (" (name mode) ")"))))))
 
 (defn -main [verb & args]
   (case verb
-    "build" (let [[lst work] args] (build-tests lst work))))
+    "build" (let [[lst work mode] args] (build-tests lst work mode))))

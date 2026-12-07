@@ -1,0 +1,53 @@
+#!/bin/bash
+# bin/rv64i-torture native [--record] (RV7's torture triage; the oracle tier's, by hand: the host's compilers): each program the run
+# record holds as a failure (test/asm/rv64i/torture-run-results.edn, but :ref-fails) compiled for x86-64 by the host's producer
+# of its pack (clang23: clang-23, the packs' clang; gcc16: the host's gcc, 15.2, there being no gcc 16 for x86-64 here) with the
+# packs' flags but the target's (-std=gnu17 -w, the -Wno-error list for old C, -fno-builtin on a -lib.c, gcc's builtins flags),
+# linked statically with the host's musl and run natively: [ID STATUS] a program, the triage's evidence that a failure is the
+# producer's or the test's and not riscv64's (test/asm/rv64i/torture-run-triage.edn). --record writes
+# test/asm/rv64i/torture-native-results.edn; without it the rows are compared with that record.
+# Called by bin/rv64i-torture with: ROOT WORK TORTURE-DIR [--record].
+set -euo pipefail
+root=$1 work=$2 tdir=$3; shift 3
+record=; [ "${1:-}" = --record ] && record=1
+rec=$root/test/asm/rv64i/torture-native-results.edn
+w=$work/native; rm -rf "$w"; mkdir -p "$w"
+musl=$(/lib/ld-musl-x86_64.so.1 2>&1 | sed -n 's/^Version //p' || true)
+[ -n "$musl" ] || { echo "rv64i-torture native: no host musl" >&2; exit 1; }
+old_clang="-Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=deprecated-non-prototype -Wno-error=strict-prototypes"
+old_gcc="-Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=return-mismatch -Wno-error=declaration-missing-parameter-type"
+one() { # PACK-ID: its row
+  local id=$1 pk=${1%%/*} n=${1#*/} cc old lvl units u o objs= extra d
+  case $pk in clang23-*) cc=clang-23 old=$old_clang ;; gcc16-*) cc=gcc old=$old_gcc ;; esac
+  lvl=${pk##*-}; d=$w/$pk/$n; mkdir -p "$d"
+  units="$n.c"; [ -f "$tdir/$n-lib.c" ] && units="$units $n-lib.c"; case $n in builtins/*) units="$units builtins/lib/main.c" ;; esac
+  for u in $units; do
+    extra=$old; case $u in *-lib.c) extra="-fno-builtin" ;; esac
+    case $u in builtins/*) [ "$cc" = gcc ] && extra="$extra -fno-tree-loop-distribute-patterns -fno-tracer" ;; esac
+    o=$d/$(echo "$u" | tr / _).o
+    # shellcheck disable=SC2086
+    "$cc" -std=gnu17 -w -fno-pie -"$lvl" $extra -I "$(dirname "$tdir/$u")" -c "$tdir/$u" -o "$o" 2> "$d/cc.err" || { printf '["%s" :no-build]\n' "$id"; return; }
+    objs="$objs $o"
+  done
+  # shellcheck disable=SC2086
+  "$cc" -static -no-pie $objs -o "$d/a.out" -lm 2> "$d/ld.err" || { printf '["%s" :no-link]\n' "$id"; return; }
+  local st=0; (cd "$d" && timeout 20 ./a.out > out.txt 2>&1 < /dev/null) || st=$?
+  printf '["%s" %s]\n' "$id" "$st"
+}
+export -f one; export w tdir old_clang old_gcc
+sed -n 's/^\["\([^"]*\)" :fail :[a-z-]* .*/\1/p' "$root/test/asm/rv64i/torture-run-results.edn" | while read -r id; do
+  grep -qF "[\"$id\" :fail :ref-fails" "$root/test/asm/rv64i/torture-run-results.edn" || echo "$id"; done |
+  xargs -P 4 -I{} bash -c 'one {} 2> /dev/null' | LC_ALL=C sort > "$w/rows.edn"
+head="$(printf ';; RV7%ss torture triage: the run record%ss failures (but :ref-fails) built for x86-64 and run natively (bin/rv64i-torture native\n;; --record, the oracle tier%ss, by hand): [ID STATUS], STATUS the exit status (:no-build, :no-link). Producers: %s; %s (for gcc16);\n;; musl %s (static). Read with the Clojure reader.' "'" "'" "'" "$(clang-23 --version | sed -n 1p)" "$(gcc --version | sed -n 1p)" "$musl")"
+if [ -n "$record" ]; then
+  { echo "$head"; cat "$w/rows.edn"; } > "$rec"
+  echo "rv64i-torture native: $(wc -l < "$w/rows.edn") programs recorded in $rec"
+else
+  [ -f "$rec" ] || { echo "rv64i-torture native: no record $rec (--record)" >&2; exit 1; }
+  if grep -v '^;;' "$rec" | cmp -s - "$w/rows.edn"; then echo "rv64i-torture native: $(wc -l < "$w/rows.edn") programs, as recorded"
+  else diff <(grep -v '^;;' "$rec") "$w/rows.edn" >&2 || true; echo "rv64i-torture native: differs from the record" >&2; exit 1; fi
+  # the control: the record with its first row's status altered must differ from the run
+  grep -v '^;;' "$rec" | sed '1s/ \([0-9]*\)\]$/ 1\1]/' > "$w/control.edn"
+  if cmp -s "$w/control.edn" "$w/rows.edn"; then echo "rv64i-torture native: control altered-status NOT failing" >&2; exit 1; fi
+  echo "rv64i-torture native: control altered-status: differs, as it must"
+fi

@@ -928,6 +928,19 @@
     {:st s :st0 s :arch (isa-string s) :abi abi :src src :uleb128-reloc uleb128-reloc :align-rvc align-rvc :relax-all relax-all
      :attrs (when build-attributes [[5 (isa-string s)]])}))
 
+(defn keep-var?
+  "Whether a relocation keeps the variable symbol s (`s = EXPR`, `.set s, EXPR`) as its own symbol rather than its value
+  (MCExpr::evaluateAsRelocatableImpl's canExpand: `!Sym.isInSection()` outside a set): an alias typed gnu_indirect_function
+  always; outside a set (a fixup's evaluation), an alias whose value is in a section, so `.weak a; a = b`'s relocations stay
+  against a and a strong definition elsewhere wins at the link (musl's lite_malloc.c, `weak_alias(__simple_malloc,
+  __libc_malloc_impl)`: RV7's torture triage), and a local one is resolved or relocated as a label is. An absolute alias or one
+  of an undefined symbol is its value."
+  [ctx s]
+  (let [m @s]
+    (or (= 10 (long (or (:type m) 0)))
+        (and (not o/*in-set*)
+             (let [so (o/sym-offset ctx s 0)] (boolean (and so (not= :abs (first so)))))))))
+
 (defn assemble
   "The ELF object of the forms `items` ([FORM START END] as arbace.repr.asm/read-items gives them) under llvm-mc's options
   `opts` (the namespace's doc): {:bytes BYTES}, or {:unsupported CLASS :what TEXT}, or {:error MESSAGE :errors [...]}."
@@ -935,7 +948,7 @@
   ([items opts]
    (binding [enc/*pcrel-counter* (atom -1)
              ;; an alias typed gnu_indirect_function stays its own symbol in a relocation (MCExpr's canExpand)
-             o/*keep-var* (fn [_ctx s] (= 10 (long (:type @s))))
+             o/*keep-var* keep-var?
              *rv* (atom (run-state opts))
              ;; (RV9: the CIE's data alignment factor -CalleeSaveStackSlotSize, RISCVMCAsmInfo's 8 on RV64 and 4 on RV32)
              o/*arch* (cond-> (assoc arch :elf-class (if (false? (:rv64 opts)) 32 64))

@@ -77,10 +77,19 @@
         h (:header o)]
     (when-not (= 1 (:type h)) (if (= 3 (:type h)) (unsupported :shared (str path ": a shared object")) (fail (str path ": not a relocatable object"))))
     (when-not (= (:machine *arch*) (:machine h)) (fail (str path ": not an " (:name *arch*) " object")))
+    (let [rels (group-by :target (:relocs o))
+          ;; a mergeable section with relocations is linked as a regular one (lld's toRegularSection: InputFiles.cpp's
+          ;; initializeSections, "We simply handle mergeable sections with relocations as non-mergeable"; RV7's torture triage:
+          ;; clang's +relax label differences in .rodata.cst8, ADD32/SUB32 pairs); riscv64's alone for now, amd64's and arm64's
+          ;; links keep their :link-merge-relocs refusal and records (RVS98's report)
+          o (if (not= 243 (long (:machine *arch*))) o (update o :sections (fn [ss] (vec (map-indexed (fn [i s] (if (and (not (zero? (bit-and (long (or (:flags s) 0)) SHF_MERGE))) (seq (get rels i)))
+                                                                         (update s :flags #(bit-and-not (long %) (bit-or SHF_MERGE SHF_STRINGS)))
+                                                                         s))
+                                                           ss)))))]
     {:idx fi :path path :o o
-     :relocs (group-by :target (:relocs o))
+     :relocs rels
      ;; (--emit-relocs: the relocations an output keeps, when they are not the applied ones; RV6)
-     :emit (when (:emit-relocs o) (group-by :target (:emit-relocs o)))}))
+     :emit (when (:emit-relocs o) (group-by :target (:emit-relocs o)))})))
 
 (defn- groups
   "The object's groups: [SIGNATURE COMDAT? [MEMBER-INDEX...]]."
@@ -1073,6 +1082,9 @@
                     :sec-va (fn [fi i] (sec-va fi i 0 false))
                     :sym (fn [fi si] (nth (:symbols (:o (nth files fi))) si))
                     :symref symref :gsym gsym :path (fn [fi] (:path (nth files fi)))
+                    ;; a name the linker defines (lld's addOptionalRegular: __global_pointer$, __init_array_start, ...), weak
+                    ;; undefined in the objects, is that definition's to a PC-relative reference too (report 614's F1)
+                    :made? (fn [n] (.containsKey made n))
                     :sec-name (fn [fi i] (:name (sec-of files fi i)))
                     :live? live? :tls? (some? tls-start)
                     :symbols-of (fn [fi] (:symbols (:o (nth files fi))))
@@ -1397,16 +1409,21 @@
 
 (defn build-tests
   "Each NAME<tab>PATH of LIST: its sources assembled and linked into WORK/NAME; WORK/build.tsv: NAME RESULT DETAIL (built,
-  else the class of what failed), WORK/want.tsv: NAME EXIT STDOUT-HEX."
-  [lst work musl & [arch]]
-  (let [assemble (case arch
+  else the class of what failed), WORK/want.tsv: NAME EXIT STDOUT-HEX. riscv64's `mode` \"relax\" or \"no-relax\": assembled with
+  +relax and linked by arbace.asm.riscv64.link relaxed or with --no-relax (RVS48 (b))."
+  [lst work musl & [arch mode]]
+  (let [;; (RVS48 (b): riscv64's link mode, "relax" or "no-relax": assembled with +relax, linked by arbace.asm.riscv64.link with
+        ;; its relaxation, or --no-relax)
+        relax (when (and (= arch "riscv64") (#{"relax" "no-relax"} mode)) mode)
+        assemble (case arch
                    "arm64" (requiring-resolve 'arbace.asm.arm64.obj/assemble-file)
                    ;; RV7: riscv64's programs as RV64GC (rv64i's, arbace.asm.riscv64.dgen/mattr), linker relaxation off (llvm-mc's
                    ;; default without +relax)
                    "riscv64" (let [f (requiring-resolve 'arbace.asm.riscv64.obj/assemble-file)
                                    mattr @(requiring-resolve 'arbace.asm.riscv64.dgen/mattr)]
-                               (fn [s] (f s {:mattr mattr})))
+                               (fn [s] (f s {:mattr (if relax (conj mattr "+relax") mattr)})))
                    (requiring-resolve 'arbace.asm.amd64.obj/assemble-file))
+        link (if relax (fn [objs] ((rv-fn "link") objs {:no-relax (= relax "no-relax")})) link)
         rows (for [l (str/split-lines (slurp lst)) :when (seq l)] (str/split l #"\t"))
         res (vec (for [[n p] rows]
                    (let [v (verdict (slurp p))
@@ -1527,7 +1544,7 @@
                          (str n "\t" (str/join " " objs) "\n")))))))
 
 (defn -main
-  "link OUT OBJ...: the executable written (exit 1 with the class); build LIST WORK MUSL; verdicts WORK; control WORK SUBJECT
+  "link OUT OBJ...: the executable written (exit 1 with the class); build LIST WORK MUSL [ARCH [MODE]]; verdicts WORK; control WORK SUBJECT
   REFERENCE."
   [verb & args]
   (case verb
@@ -1538,7 +1555,7 @@
                (write-bytes out bs)
                (do (binding [*out* *err*] (println (str "repr-asm link: " (if (:error r) (str "error: " (:error r)) (str (name (:unsupported r)) ": " (:what r))))))
                    (System/exit 1))))
-    "build" (let [[lst work musl arch] args] (binding [*arch* (case arch "arm64" aarch64 "riscv64" riscv64 *arch*)] (build-tests lst work musl arch)))
+    "build" (let [[lst work musl arch mode] args] (binding [*arch* (case arch "arm64" aarch64 "riscv64" riscv64 *arch*)] (build-tests lst work musl arch mode)))
     "verdicts" (apply verdicts args)
     "control" (println (apply control args))
     "compare" (apply compare-exes args)

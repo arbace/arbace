@@ -815,6 +815,19 @@ repr-asm-lld-record-riscv64: ## RV6's check recorded into test/asm/lld-results-r
 	bin/repr-asm --arch riscv64 lld-check --record
 repr-asm-lld-objects-riscv64: ## the oracle tier's, by hand: llvm-mc's objects and ld.lld's outputs of lld's riscv tests' RUN lines in DIR (bin/repr-asm --arch riscv64 lld-objects DIR; DIR=...)
 	bin/repr-asm --arch riscv64 lld-objects $(DIR)
+.PHONY: rv64i-torture-verify rv64i-torture-check rv64i-torture-run rv64i-torture-eval rv64i-torture-make rv64i-torture-native
+rv64i-torture-verify: ## RV7: the torture packs' SHA-256 pins and manifests (bin/rv64i-torture verify)
+	bin/rv64i-torture verify
+rv64i-torture-check: ## RV7: the torture packs assembled and linked by Arbace's own tools into static ELFs, against test/asm/rv64i/torture-aot-results.edn, its classes and controls (bin/rv64i-torture check; 40 minutes)
+	bin/rv64i-torture check
+rv64i-torture-run: ## RV7: the packs' ELFs run on rv64i, exit 0 the verdict, against test/asm/rv64i/torture-run-results.edn (bin/rv64i-torture run; 2 minutes)
+	bin/rv64i-torture run
+rv64i-torture-native: ## the oracle tier's, by hand: the run record's failures built for x86-64 by the host's clang 23 and gcc and run natively, against test/asm/rv64i/torture-native-results.edn: the triage's evidence (bin/rv64i-torture native)
+	bin/rv64i-torture native
+rv64i-torture-eval: ## RVS48 (b): a sample of the packs (test/asm/rv64i/torture-eval-sample.txt) on rv64i's eval route over relaxed and --no-relax links, held to the AOT route (bin/rv64i-torture eval)
+	bin/rv64i-torture eval
+rv64i-torture-make: ## the oracle tier's, by hand: clang 23 and gcc 16.2 compile gcc's torture programs, musl and compiler-rt's builtins to the packs (bin/rv64i-torture make)
+	bin/rv64i-torture make
 repr-asm-table-oracle-riscv64: ## the oracle tier's, by hand: the riscv64 table's instructions, pseudo-instructions, aliases, compress patterns, extensions, ... against the host's llvm-tblgen (bin/repr-asm --arch riscv64 table oracle)
 	bin/repr-asm --arch riscv64 table oracle
 .PHONY: repr-asm-decode-riscv64 repr-asm-decode-record-riscv64 repr-asm-decode-cross-riscv64
