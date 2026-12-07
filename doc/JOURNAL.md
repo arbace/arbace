@@ -36819,3 +36819,25 @@ riscv64 tools' digests the pinned ones. Three faults of the harness, none of rv6
   and the record's `:gc-amd64` rows are amd64's).
 Checks on the branch (arm64): `go-check` 10 of 10, `--tools` 3 of 3 (42 runs), `goroot-check` ok with the same numbers; three tests in
 the queue report (each fails at 45646a0d9 and passes on the branch). Survey: doc/asm/RISCV64-SURVEY.md, "On the arm64 host".
+
+## 2026-12-07: the RISC-V line takes rv7-triage, 615-asm-addrsig and 610-rv64i-arm64 (branch asm-rv-1207, from c385fce52)
+
+Merged in that order: `mac/rv7-triage` 5e64e31fe (fcf7ac540), `mac/615-asm-addrsig` 6b49cf19c (49b62ca61), `mac/610-rv64i-arm64`
+df70b92df (0ed0f48d2). Code conflicts resolved by both sides: emu.ae keeps timers.go with TmpPathArgs in the init order; rv64i's
+cpu.ae runs the nof3 control before the /tmp mapping; synth.bash keeps the line's rows record and the triage's eval-relax and
+eval-norelax routes; obj.ae's context holds 613's :gnu-abi and 615's :addrsig; version.bash and audit.ae the line's (both name
+bin/lib/rv64i-torture/); go-check.bash the line's --record-results with 610's amd64-only native side; one.bash one -buildvcs=false (the
+line's, RV9), built.sha256's six runindir digests already those report 610 lists. One fault the merge made, fixed (2238ec8e1):
+test/asm/rv64i/judge.ae held --relax's and --no-relax's runs to the default mode's routes record and would have written them over
+it; the record is now the default mode's alone. Docs: each parent's lines kept in order, but 615's own merge (b24bccd12) had put
+rv7-torture's survey section and journal entry before RV8's where the line has them after RV9's: that block keeps the line's place,
+615's own text (6b49cf19c's) appended. Records re-recorded by their checks, none by hand: test/asm/rv64i-results-riscv64.edn (the
+triage's five programs, 41), test/asm/rv64i-synth-results-riscv64.edn (120 runs, the two eval routes), the torture AOT record
+(6,278 of 6,332 linked; gcc16's rows the triage's, clang23's from 615's packs), test/reap/matrix.edn and test/crops/scores.edn; the
+torture run record held unchanged (6,209 of 6,278, the 69 others in the triage's classes). Checks, controls failing as they must:
+repr-asm riscv64 encode-check, relax-check, object-verdict 15,739 of 15,754, lld-check 951 of 951; amd64's object-verdict and
+object-check musl and synthetic, arm64's object-check, mc-aarch64-obj and object-verdict, their records unmoved; bin/rv64i check
+(plain, --relax, --no-relax), synth --run, fp-check, linux-check, go-check and --tools, goroot-check --build-only --verify (1,174
+digests) and --jobs 8 (1,144 of 1,179); bin/rv64i-torture verify, check, run, controls; bin/a64i check --essential; reap, crops-score
+--judge --strict, records-check, the crops and gate-key tests, check-makefile. asm-riscv64: completeness 98.68% to 98.71% (meant
+99.43% to 99.50%), maturity and independence 100%. A host restart at 15:32 UTC cut the first synth run; it was run again.

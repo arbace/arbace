@@ -2989,3 +2989,13 @@ object counts unchanged), and those moved with the merge, not with `.addrsig`: a
 -8 where it was -4 (RV9's mechanisms: `rv9-mech`'s CalleeSaveStackSlotSize); the merge with the old packs and this branch with the new
 link all 3,070 clang23 programs to the same bytes. gcc16's 3,208 are unchanged (its packs have no CFI). `run --record`: 6,183 of 6,278
 exit 0, the 95 others in their classes, the record unchanged.
+
+## As built: the line with the torture triage, 615 and 610 (2026-12-07; branch `asm-rv-1207`, from `c385fce52`)
+
+`mac/rv7-triage`, `mac/615-asm-addrsig` and `mac/610-rv64i-arm64` merged into the line (doc/JOURNAL.md, the entry of this date). What
+changed beyond the three branches: `bin/rv64i check`'s routes record (test/asm/rv64i-results-riscv64.edn) is the default mode's alone,
+`--relax` and `--no-relax` held to known-relax.edn and known-no-relax.edn (the line's RV9 record and the triage's modes met here);
+`bin/rv64i synth --run`'s record holds six routes a program (aot, eval, relax, norelax, eval-relax, eval-norelax; reap's cells read
+the first four). The torture AOT cell: 6,278 of 6,332 linked with 615's clang23 packs (`-faddrsig`) and the triage's linker; the run:
+6,209 of 6,278, the 69 others `:by-design` in torture-run-triage.edn's classes. The crop's scores: completeness 98.71% (99.50% of
+what is meant to pass), maturity 100%, independence 100%.
