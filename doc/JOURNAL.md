@@ -36008,3 +36008,41 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
 - **Tests:** `bin/j2g-unit`'s `test-clinit-chain` (fixture test/j2g/unit/clinit; 11 checks, 3 failing on 5838bac15's reach);
   `bin/j2g-unit` 474 passed, 0 failed. J2G-SPEC: "A root initializer is its class's initialization". Keys: the gate key
   fdede70d... -> 3ac2e4a6..., `arbace_javac_key` 86878f5f... -> c4b4ce0a..., `arbace_runtime_key` unchanged.
+
+## 2026-12-07: JB0, java.base's API and natives measured; the survey and plan to complete java.base
+
+- **The user's decisions (2026-12-07):** the plan to complete java.base in jrt targets API complete first (JB1-JB5: every
+  public member of java.base's 58 exported packages provided or in a recorded by-design class), then behaviourally complete
+  (JB6-JB7: every java.base-area jtreg test the JDK passes passes on Arbace or is classed). Only JB0 starts now; JB1 onward waits
+  until the current goal and RISC-V's RV9 land. Recorded at the top of doc/go/JAVA-BASE-SURVEY.md.
+- **What was done** (branch `jb0-1207` from `mac/n3-1206` `0968371e5`; no code under `arbace/`, `go/`, `overlay/`, `jdk/`
+  changed): the API read from jdk26u's class files without a JVM (`test/jrt/jb0/classfiles.py`: the build tree's exploded
+  java.base at the platform's pin `baf63fbe42b8`, the exports of `src/java.base/share/classes/module-info.java`): 1,636 API
+  classes (1,392 top-level), the same set `test/jrt/jrt_coverage.ae` reflects; a whole-java.base program
+  (`test/jrt/jb0/program.py`: entry `jb0.Main`, a native-image `reflect-config.json` rooting every API class's public members and,
+  by name, its protected ones) translated by `bin/j2g --program` over the jrt world (without the base's compiled namespaces, which
+  reach java.base only through the public members every `--program` roots anyway): 8,832 classes analyzed, 74,175 methods reached,
+  104 with missing parts, no analysis failure, 8 minutes, 8.1 GiB peak, under `bin/heavy-lock` (`HEAVY_MEM_GIB=10`, after an hour
+  in the queue at 16); `bin/jrt-coverage` on the frozen JVM twice, on the gate's build at n3's key
+  (`.tmp/gate-exe/5a068f151ea39a525a78/amd64/j2g`) and on the program's output; the 696 natives classified
+  (`test/jrt/jb0/natives.py`); `test/jrt/jb0/gaps.py` lists the gaps of a coverage run. The program's Go was not built: the disk
+  was at 93% with a gate and four other heavy jobs running (JBS4 makes the build JB8's weekly step).
+- **Numbers:** 1,556 classes in Go, 80 not (12 cut names, 68 absent); members provided 16,724 of 17,546 (95.3%) in the shipped
+  build, 16,744 (95.4%) in the program (the 20 protected stubs translated), 98.9% of the classes in Go; 802 not provided (614 of
+  classes not in Go, 168 absent, 20 outside type, 10 partial), about 45 by design. The October record (55.9%) is superseded:
+  `doc/go/java-base-coverage.edn` regenerated on the same terms (the shipped build), `doc/go/java-base-coverage-program.edn` added;
+  doc/go/JAVA-BASE.md points to them. Natives: 49 jrt's, 92 given Java bodies, 191 in hand-written classes, 192 replaced with
+  their class (jrt's `Host*` bridges), 12 cut by variants, 4 unreachable (CDS's dump side), 156 of absent classes (31
+  `VarHandle`'s); every API native of a class in Go provided but `System.mapLibraryName`. Tests: about 4,800 java.base-area jtreg
+  tests (java/{io,lang,math,net,nio,security,text,time,util}, javax/{crypto,net,security}); 1,607 in the check today, 1,591 pass
+  interpreted and 1,594 compiled; about 2,450 wait for TestNG, JUnit and `/test/lib` (JB6).
+- **The plan** (the main session's draft refined): JB1 closed-world trivia 1.5-2 days, JB2 the calendars 1-2, JB3 the module
+  system's API 3-5, JB4 VarHandle and the rest of java.lang.invoke 4-6, JB5 members and natives 4-7 (13.5-22 to API complete);
+  JB6 the frameworks 3-5, JB7 the remaining tests 10-20, JB8 gate and records 1. Proposals JBS1-JBS12 with recommendations
+  (the exported API alone; six by-design classes as data; VarHandle over jrt's Go atomics with j2g translating access modes; the
+  boot layer as data from the platform's descriptors; three runtime merges and one re-seed).
+- **Alternatives considered:** the whole program through `bin/arbace-go --build-program` (a gate build's 20 GiB and the same jrt:
+  rejected for the measurement, JBS4); roots by Java source calling every member (overload casts, protected access from
+  subclasses: the metadata roots do it as data); natives by reflection on the JVM (the class files say the same without one).
+- **Naming:** the milestones JB0-JB8 are the new plan's; the amendments "JB1"-"JB5" of 2026-10-10 (doc/go/JAVA-BASE.md, "java.util
+  completed") are an older series, named with their date where meant.
