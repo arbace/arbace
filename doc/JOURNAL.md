@@ -28630,3 +28630,19 @@ Fixes (branch 600c-s31b on 600-s31-b c9b4bc291; run-side, no re-export; pack-com
 Alternatives considered: a final whole std probe at 600-s31-b with mixed exports (6 h): left to 600g's std measure on kit s31b
 (s31b's exports, 600i's interface rebuilt at c9b4bc291), the coordinator's choice. For the static: giving the global our
 allocation's bytes (a second definition of core's symbol); rustc declares it.
+
+## 2026-12-07 — Rust C2: threads' ten "no export holds the def" keys for slice 32 (queue 600c, VM)
+
+At the coordinator's request, f1a31720e on 600c-core-alloc (after 15e05a932) adds the keys of the ten defs 600j's threads
+baseline (N 236) finds in no export: std +6 (mpmc's Context::with, counter's Sender::release and Receiver::release, mpsc's
+SendError Debug::fmt, PoisonError's Debug::fmt, lazy's `<() as DestroyedState>::register_dtor`), alloc +3 (Box<[I]>'s
+from_iter, in_place_collect's from_iter, IntoIter's fold), core +1 (`<usize as Sum<&usize>>::sum::{closure#0}`, accum's
+{impl#50}). Made by `bin/rust-front lib-unit keys --from-census .tmp/q600j/p2/base/c2-census.tsv` against this branch's
+lists: 12 rows of the class, all mapped by their def through the interface, none ambiguous; the other two already keyed on
+this branch (fa6111ad6's boxed-{impl#25}-fmt, bf571d463's iter-range-{impl#15}-fold). Each def checked in rust-src 1.99.1's
+library. The accum closure is the only key under an existing key's prefix (its parent iter-traits-accum-{impl#50}-sum);
+no export was run for it, because its macro siblings' closures ({impl#28}, {impl#48}, {impl#132}) are already keyed and
+exported as items of their own (s56/lu-p's native-core-items.edn).
+
+Alternative considered: a targeted core export of the closure alone (about 17 minutes, one heavy process). It was not run:
+the siblings' exports already show that this kind of key exports.
