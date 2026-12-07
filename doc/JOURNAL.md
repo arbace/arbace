@@ -29302,3 +29302,49 @@ reads, and deps-key adds its bytes ("(none)" without one); core-arch-native read
 the key with no file and with LIB_CORE_CACHE naming a directory without the file is the old one (508949c4..), 600i's x86 pass
 (4e50d868..) and its ops2 pass (9c24bc0f..) each another. Alternatives considered: keying on the facts as read (the filtered map
 printed), which depends on the map's print order; the file's bytes are a stricter and simpler key.
+
+## 2026-12-07 — Rust C2: an instance-judged callee's refusal named against its own instance's body (std's driftsort_main; queue 600h, VM)
+
+Commit 36d141084, branch 600h-s32 on origin/600-s31-b 620e8ad6f: a slice 32 item from 600c's std measure (record configuration
+at b8fd2cab1, N 313; .tmp/q600c/s56/pw-std-e76rec). Its class "driftsort_main kept", 48 bodies, had two parts: "the char instance
+judged against the String one", and `use against use-noretag`.
+
+std's record has two instances of core::slice::sort::stable::driftsort_main: char's, reached from `v.sort()` on a Vec<char> with
+`<char as PartialOrd>::lt`, and String's, reached from `words.sort_by(..)` with main's closure. native-core-plan judges an
+instance-judged callee (alloc's, std's, core's under --native-lib) against rec-by-path, every record body of its def. It takes
+the first body that pack-compare finds equal. On a refusal it reported the difference from the first body listed, String's. So
+the char instance's refusal read `local 1: (ty "&mut [char]" ..) against (ty "&mut [std::string::String]" ..)` (build-run.log
+lines 1833 and 34692). The same instance compared with its own body would have read `use against use-noretag`, the two-phase
+class c132ebe02 fixed. That is the class's second part: the other lines of the same def, a root judged against its own instance
+by symbol (33708, 35998), and String's callee (2674, 39622).
+
+So it was a report problem in the judge, not a pairing problem and not a real difference in the built body. Acceptance was
+already right: a body equal to any of its def's record instances is taken, and ours at char is never equal to String's body,
+whose local types differ. The fix:
+- build_run.ae: judge-at-instance, factored out of the plan, tries the record's bodies at the callee's own instance first. Those
+  are the bodies whose locals 0 to their :args (the return's and the arguments' types) print as ours, by the `(ty TEXT ..)` text
+  that pack-compare itself compares. A refusal then names its own instance's difference. Every body is still tried, so which
+  body is taken does not change, and a callee with no body at its signature reports the first body's difference, as before.
+- Run side only: no export, interface or record changes.
+
+Alternatives considered:
+- Judging a callee only against the bodies at its own signature. That is cheaper, but it changes acceptance wherever the texts
+  differ only by printing (a path printed another way would make every body "another instance"), so it was left out.
+- Ranking by the reason's shape (a `local N:` difference last). That would pick the wrong body when the own instance's real
+  difference is itself a local type.
+
+Checks:
+- pack-compare-test, 5 new cases, 278 ok: ours equal to the record's second body is taken; a refusal against its own body,
+  listed second and then first, names the call's difference, not local 0's type; the controls are no body at the signature (the
+  first body's difference) and no body equal (not taken).
+- One targeted std probe: rsi-probe std, roots `\[T\]>::sort(_by)?$|::driftsort_main$`, plan only, on 36d141084 with slice 31b's
+  kit installed in the record configuration (600g's README: LIB_UNIT_DIR, RF_NATIVE_IFACE=1, RF_NATIVE_NAMES, RF_EXTRA_IFACE,
+  core-attrs current at ac2b4f91), RF11_GOMEMLIMIT=4500MiB, GOGC 200, 1 h 53 min under the 4-core pin. The regex matched 2 of 2218
+  roots, `<[char]>::sort` and `<[String]>::sort_by` (driftsort_main is no root, only a callee). Both are native, equal-o0, with
+  3575 and 2893 bodies below them. Both driftsort_main instances are equal-o0 callees, so is stable_partition (12 lines), and none
+  of the 3785 callee lines differs. The crossed controls differ, as they must.
+
+The 48 bodies are driftsort_main and the 47 reached only through it. Slice 31b's exports re-export core's 71 slice-sort-* keys
+with the two-phase marks (600l's core-drop-keys.txt). With those exports, both sort chains are native at 620e8ad6f with this
+commit, which itself changes only the refusal's message. So the class should be 0 in slice 32's whole-std measure, which this line
+did not run.
