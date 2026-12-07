@@ -29700,3 +29700,56 @@ RawTableInner::reserve_rehash_inner, equal-o0: reserve_rehash is no root of the 
 (17 min 27 s, peak 5.2 GB): the three roots equal-o0, with 1078, 1454 and 1208 callees built natively, among them
 `hashbrown::raw::{impl#8}::reserve_rehash` and its `{closure#0}`, each instance equal-o0; no record-kept line, the controls
 differ. At these roots vectors has no difference left. RandomState::new::KEYS's closure waits for the whole measure.
+
+## 2026-12-07 — Rust C2: the exports without the Clojure reader's positions of the front end's own literals (queue 600l, VM)
+
+On 600-s32 61f2d5560 (branch 600l-meta, slice 33). The exported bodies (`native-CRATE-items.edn`, lib-unit's exports, printed
+with `*print-meta*` true by core_check.ae for core and alloc_check.ae for every other crate) carried `^{:line N, :column M}`
+before some forms: the Clojure reader's position, which it attaches to every list read from source, kept by a quoted literal
+of the front end and printed with the body. They pointed into arbace/rust/front, never into a Rust source, and any edit above
+such a literal moved nearly every exported body.
+
+Every site, from slice 32's exports (.tmp/shared/s32-lib-unit-exports, the 14 crates' files): a scan
+(.tmp/q600l/meta/sites.py) resolved each `^{:line N, :column M} (HEAD` to the line of the source the export was made at
+(788d6f282, or 710d668d2 for the crates 31b exported) whose text at that column opens `(HEAD`: 69,454 spans, every one
+resolved, none ambiguous, at 17 positions of 15 literals, all in build.ae and passes.ae:
+- build.ae: arg-form's `'(lt)` (80:24, 12,449), ty-form's `'(fnptr)` (123:19, 333) and `'(dyn)` (127:17, 980), place-form's
+  `'(deref)` (1156:22, 15,812), unit-const's `'(zst)` (1199:55, 4,463), fn-const's `'(zst)` (1523:32, 18,160),
+  build-drop-tree-mir!'s `'(terminate "cleanup")` (1615:109, 3), as-rvalue's `'(tuple)` (2090:36, 1,602);
+- passes.ae: promote-temps' `'(continue)` (672:114, 556), remove-noop-landing-pads' `'(continue)` (786:67, 13,232),
+  abort-unwinding-calls' `'(unreachable)` (950:88, 474) and `'(terminate "abi")` (952:78, 129), elaborate-box-derefs'
+  `'(other "adt")` (985:195, 57), drop-fn-operand's `'(zst)` (1643:111 at 788d6f282, 1640:111 at 710d668d2: 4 and 1),
+  into-action's `'(terminate "cleanup")` (1645:47 at 788d6f282, 1642:47 at 710d668d2: 785 and 414).
+Bodies carrying one: core 2,124, std 1,001, alloc 548, gimli 326, hashbrown 148, object 105, addr2line 87, rustc_demangle 84,
+miniz_oxide 61, memchr 47, adler2 7, panic_unwind 5, libc 2, panic_abort 2. In every one the metadata map held exactly
+:line and :column, nothing else.
+
+Nothing reads them: no code of arbace/rust (nor the lib-unit and rust-front scripts) looks up :line or :column of a form; a
+body's places are :call-span (core_check's call-span to :call-loc), :call-loc and :assert-span (build_run), separate keys;
+the metadata the readers of an export use is :tc, :nc, :two-phase and :mono-const, and the wholesale uses of a form's
+metadata copy it (`(with-meta y (meta x))`). No measured fact depends on them: the locs facts never see them.
+
+The fix, in the writers: core_check.ae's strip-reader-meta takes :line and :column out of every metadata map within an
+entry (the map dropped when nothing else is left; a structure that holds none returned itself, so a map's entries keep their
+order), and export-line, `(core/body E)` printed with the rest of the metadata, is both writers' printer (alloc_check.ae's
+writer calls it). Alternatives: each literal built with `list` (155 quoted lists in the front end's sources, 79 in build.ae and passes.ae, 15 of them in the
+exports today, and the next quoted literal would leak again), or the metadata stripped where the literals are made (the
+same: a convention to keep). The writer's strip holds whatever literal a later change adds. The guard,
+pack-compare-test's 600l cases: a control (build/arg-form's `'(lt)` holds its position, which a plain print writes),
+export-line writes no `:line ` or `:column `, keeps the other metadata (`^{:scope 0} (nop)`) and reads back equal, a body
+without positions comes back itself and an array map's entries keep their order. pack-compare-test passed, 308 ok.
+
+The check that bodies are otherwise equal: alloc and hashbrown exported at 61f2d5560 without the fix (the patch reversed in
+the worktree) and with it, one export process at a time (LIB_UNIT_GOMEMLIMIT=4500MiB, LIB_CORE_NATIVE slice 32's, each started
+at MemAvailable >= 12 GB, then >= 20 GB after the coordinator's memory note), the before text less `^{:line N, :column M} `
+against the after text (.tmp/q600l/meta/cmp.py): alloc 573 bodies, 7,533 spans in 548 of them, the stripped before equal to
+the after byte for byte, the after holding no `:line ` or `:column `; hashbrown 158 bodies, 1,829 spans in 148 of them, equal likewise (std's deps pass rerun on each side, its key
+moved: 20 minutes each). (Against slice 32's alloc,
+exported at 788d6f282 beside s31b's core file, the base's alloc differs beyond these spans in 98 bodies, by anon region
+numbers only: the base's own commits, not this change.)
+
+Which exports change: every crate's, in these spans only, at its next export. The keys that move: std's deps cache
+(deps-key covers core_check.ae and alloc_check.ae: one miss, the deps pass reruns) and core-attrs' (core_attrs_key covers
+core_check.ae; its content does not depend on the writer: re-keyed, 4a2b0c3d (the base's, kit s32-3's) to 55abe4f9, the
+attributes kept, `bin/rust-front core-attrs` current). The CORE_RAW debug dump (core_check.ae, by hand only)
+still prints the raw bodies with their metadata.
