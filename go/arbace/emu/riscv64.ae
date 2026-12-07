@@ -1,0 +1,192 @@
+(in-ns 'go.arbace.emu) (go/file "riscv64.go" :imports [
+
+    [crt "arbace/crt"]])
+
+;; riscv64's part of the frame (doc/asm/RISCV64-SURVEY.md §6.2, RVS11 (a); "As built: RV7, the Linux layer"): Linux's riscv64
+;; process as rv64i runs it. No riscv64 Linux exists here and the kernel's source is not read (GPL): every fact below cites a
+;; pinned permissive source, musl 1.2.6's arch/riscv64 (test/asm/corpora.edn's :musl-1.2.6) or TamaGo's go1.27.1 GOROOT
+;; (/root/tamago-go), and what no source states is written as Arbace's choice.
+;;   - The system calls are the generic table's, arm64's (musl's arch/riscv64/bits/syscall.h.in against arch/aarch64's: the same
+;;     numbers, less renameat 38, plus riscv_hwprobe 258 and riscv_flush_icache 259, lines 328-330): emu's table by name serves
+;;     both (SyscallRV64), with riscv64's own beside it (rv64Only).
+;;   - The open flags are asm-generic's (musl's arch/generic/bits/fcntl.h, which riscv64 and x86-64 both take: neither has a
+;;     bits/fcntl.h of its own), so crt's x86-64 flags need no mapping (arm64's moveOpenFlags is not wanted).
+;;   - The address space: Sv48's 47-bit user space with ASLR off, a choice (RVS11 (a)); Go's runtime reads the layout off its
+;;     stack's address (malloc.go:588-593: "the bottom half of virtual memory is user space. This should result in 39, 48 or 57").
+
+
+(go/const ^{:val 243 :doc "EM_RISCV is RISC-V's e_machine (Go's debug/elf/elf.go:384).\n"} EM_RISCV 243)
+
+
+(go/const "riscv64's layout with ASLR off (RVS11 (a): Arbace's choice, no source): Sv48's user space below 1<<47, the stack's top
+there (Go's malloc.go:593 then counts a vmaSize of 48), 8 MiB of stack, mmap's area from 128 MiB below the top (the stack's
+gap, as arm64's layout read on the Mac). No vdso and no vvar are mapped (no AT_SYSINFO_EHDR: Go's vdso_linux_riscv64.go:20-21
+falls back to the system call, as does musl's syscall_arch.h:73-75 VDSO_CGT_SYM when the vector has no vdso).
+"
+  [^{:val 140737488355328} RV64StackTop (<< 1 47)]
+  [^{:val 8388608} RV64StackSize (<< 8 20)]
+  [^{:val 140737354137600} RV64MmapTop (- RV64StackTop (<< 128 20))]
+  [^{:val 2048} RV64MinSigStk 2048] ; MINSIGSTKSZ: musl's arch/riscv64/bits/signal.h:5
+  [^{:val 4397} RV64Hwcap 4397]) ; AT_HWCAP: I M A F D C, each bit ('x' - 'a') (x/sys/cpu's cpu_linux_riscv64.go:89, hwcap_RISCV_ISA_C = 1 << ('C' - 'A')): 1<<8 | 1<<12 | 1<<0 | 1<<5 | 1<<3 | 1<<2
+
+
+(go/const "The letters of AT_HWCAP (RV64Hwcap is their bits; the data check recomputes it).\n"
+  [^{:val "imafdc"} RV64HwcapLetters "imafdc"]
+  [^{:val "riscv64"} RV64Platform "riscv64"]) ; AT_PLATFORM's string: a choice (no source states riscv64's)
+
+
+(go/func NewKernelRV64 "NewKernelRV64 is the kernel of a riscv64 program in a: its break from img, mmap's area from RV64MmapTop down (no vdso),
+uname's machine riscv64.
+" ^{:tag (* Kernel)} [^{:tag (* AS)} a ^{:tag (* Image)} img ^{:tag (* crt/Sys)} sys]
+  (set! (.-Machine sys) "riscv64")
+  (addr (lit Kernel :AS a :Sys sys :BrkBase (.-BrkBase img) :Brk (.-BrkBase img) :MmapNext RV64MmapTop :StackLow (- RV64StackTop RV64StackSize))))
+
+
+(go/func RV64Aux "RV64Aux is the auxiliary vector of a riscv64 process (StackRV64's), its pairs in order: Linux's generic entries in the order
+arm64's Linux 6.18 gives them (read on the Mac, StackA64), with riscv64's AT_HWCAP and no AT_HWCAP2, AT_HWCAP3 or
+AT_MINSIGSTKSZ (no source states them for riscv64: a choice) and no AT_SYSINFO_EHDR (no vdso). phdr, phent, phnum and entry are
+the image's, rnd the 16 random bytes' address, execfn and platform their strings'.
+" ^{:tag (slice (array 2 uint64))} [^{:tag (* Image)} img ^uint64 rnd ^uint64 execfn ^uint64 platform]
+  (lit (slice (array 2 uint64)) (lit _ 16 RV64Hwcap) (lit _ 6 pageSize) (lit _ 17 100) (lit _ 3 (.-Phdr img)) (lit _ 4 (.-Phent img)) (lit _ 5 (.-Phnum img)) (lit _ 7 0) (lit _ 8 0) (lit _ 9 (.-Entry img)) (lit _ 11 0) (lit _ 12 0) (lit _ 13 0) (lit _ 14 0) (lit _ 23 0) (lit _ 25 rnd) (lit _ 31 execfn) (lit _ 15 platform) (lit _ 27 28) (lit _ 28 32) (lit _ 0 0)))
+
+
+(go/func StackRV64 "StackRV64 builds the initial stack of a new riscv64 process, StackA64's layout (from the top: eight zero bytes, the
+executable's name, the environment's and the arguments' strings, the platform string, the 16 random bytes, the auxiliary vector
+RV64Aux, envp, argv and argc), sp 16-aligned at argc (musl's crt_arch.h:13-17 passes sp to _start_c and aligns it again).
+" ^uint64 [^{:tag (* AS)} a ^{:tag (* Image)} img ^{:tag (slice string)} argv ^{:tag (slice string)} envp ^{:tag (array 16 byte)} random]
+  (.Map a (- RV64StackTop RV64StackSize) RV64StackSize (bit-or PermR PermW) "stack")
+  (let [p (conv uint64 (- RV64StackTop 8))
+        put (fn ^uint64 [^string s]
+              (set! p - (conv uint64 (+ (len s) 1)))
+              (.WriteBytes a p (append (conv (slice byte) s) 0))
+              p)
+        execfn (put (aget argv 0))
+        envAddr (make (slice uint64) (len envp))]
+    (for [i (- (len envp) 1)] (>= i 0) (dec! i)
+      (aset envAddr i (put (aget envp i))))
+
+    (let [argAddr (make (slice uint64) (len argv))]
+      (for [i (- (len argv) 1)] (>= i 0) (dec! i)
+        (aset argAddr i (put (aget argv i))))
+
+      (set! p bit-and-not 15)
+      (let [platform (put RV64Platform)]
+        (set! p - 16)
+        (let [rnd p]
+          (.WriteBytes a rnd (subslice random))
+          (let [aux (RV64Aux img rnd execfn platform)
+                words (+ 1 (len argv) 1 (len envp) 1 (* 2 (len aux)))
+                sp (bit-and-not (- p (conv uint64 (* 8 words))) 15)
+                w sp
+                put8 (fn [^uint64 v]
+                       (let [^{:tag (array 8 byte)} b (zero (array 8 byte))]
+                         (for [k 0] (< k 8) (inc! k)
+                           (aset b k (conv byte (>> v (* 8 k)))))
+
+                         (.WriteBytes a w (subslice b))
+                         (set! w + 8)))]
+            (put8 (conv uint64 (len argv)))
+            (range [_ x argAddr]
+              (put8 x))
+
+            (put8 0)
+            (range [_ x envAddr]
+              (put8 x))
+
+            (put8 0)
+            (range [_ kv aux]
+              (put8 (aget kv 0))
+              (put8 (aget kv 1)))
+
+            sp))))))
+
+
+(go/const "riscv64's own system calls (musl's arch/riscv64/bits/syscall.h.in:328-330: __NR_sysriscv = __NR_arch_specific_syscall,
+244; riscv_hwprobe + 14, riscv_flush_icache + 15) and the generic call arm64's table lacks that riscv64's Go needs (renameat2,
+276: riscv64 has no renameat, Go's syscall_linux_riscv64.go:42-43 renames by renameat2; x86-64's 316, crt's).
+"
+  [^{:val 258} SysRiscvHwprobe 258]
+  [^{:val 259} SysRiscvFlushIcache 259]
+  [^{:val 38} sysRenameat 38])
+
+
+(go/func SyscallRV64 "SyscallRV64 is riscv64's call n by name: riscv64's own (rv64Only: riscv_hwprobe, riscv_flush_icache, which the
+machine answers itself, and renameat2), else arm64's table (the generic one) but renameat, which riscv64 lacks; false when
+neither has it.
+" [^int n] :results [Syscall bool]
+  (range [_ s (rv64Only)]
+    (when (== (.-Arm64 s) n)
+      (return s true)))
+
+  (when (== n sysRenameat)
+    (return (lit Syscall) false))
+
+  (SyscallA64 n))
+
+
+(go/func rv64Only "rv64Only is riscv64's calls beyond arm64's table, numbered in its Arm64 column (the generic table's): riscv_hwprobe and
+riscv_flush_icache (no x86-64 number: the machine answers them, RV64HWProbe, RV64FlushIcache) and renameat2 (crt's 316).
+" ^{:tag (slice Syscall)} []
+  (lit (slice Syscall) (lit _ "riscv_hwprobe" 258 -1) (lit _ "riscv_flush_icache" 259 -1) (lit _ "renameat2" 276 316)))
+
+
+(go/const "riscv_hwprobe's keys and values (x/sys/unix's ztypes_linux_riscv64.go:742-793, in GOROOT's src/cmd/vendor; the keys Go's
+internal/cpu asks, cpu_riscv64_linux.go:51-67).
+"
+  [^{:val 3} hwprobeKeyBaseBehavior 3]
+  [^{:val 1} hwprobeBaseBehaviorIMA 1]
+  [^{:val 4} hwprobeKeyIMAExt0 4]
+  [^{:val 3} hwprobeIMAExt0 3] ; RISCV_HWPROBE_IMA_FD 1 | RISCV_HWPROBE_IMA_C 2: RVA20U64's F, D and C; no V, Zb*, Zk*, Zv*, Zfh, Zfa, Zicond, Zihintpause
+  [^{:val 5} hwprobeKeyCPUPerf0 5]
+  [^{:val 0} hwprobeMisalignedUnknown 0]
+  [^{:tag uint64 :val 1} hwprobeWhichCPUs 1])
+
+
+(go/func RV64HWProbeValue "RV64HWProbeValue is riscv_hwprobe's answer for key as the stated RVA20U64 machine gives it (RVS3 (a)): mvendorid,
+marchid and mimpid 0 (no vendor: a choice), base behaviour IMA, IMA_EXT_0 F, D and C, CPUPERF_0 misaligned access unknown (a
+choice: the stated machine claims no speed, and Go then takes no misaligned fast path, cpu_riscv64_linux.go:110-113); any other
+key unknown (false: the key becomes -1 and the value 0, cpu_riscv64_linux.go:83 \"If the kernel does not recognise a key it will
+set the key field to -1 and the value field to 0\").
+" [^int64 key] :results [uint64 bool]
+  (switch key
+    (case [0 1 2]
+      (return 0 true))
+    (case [hwprobeKeyBaseBehavior]
+      (return hwprobeBaseBehaviorIMA true))
+    (case [hwprobeKeyIMAExt0]
+      (return hwprobeIMAExt0 true))
+    (case [hwprobeKeyCPUPerf0]
+      (return hwprobeMisalignedUnknown true)))
+
+  (return 0 false))
+
+
+(go/method RV64HWProbe "RV64HWProbe is riscv_hwprobe(pairs, pair_count, cpusetsize, cpus, flags) (258; Go's os_linux_riscv64.go:24-35 and x/sys's
+call it with no CPU set): each of the pair_count 16-byte pairs {key int64, value uint64} at pairs answered (RV64HWProbeValue), the
+one hart being every CPU (a cpusetsize of 0 with cpus nil, or any set: the answer is the same). Flags beyond
+RISCV_HWPROBE_WHICH_CPUS, or WHICH_CPUS itself (its other meaning, not modelled), are EINVAL; a pair not readable or not
+writable EFAULT. 0, or -errno. The order and the error numbers are a choice (the kernel's source is not read).
+" ^int64 [^{:tag (* Kernel)} k ^uint64 pairs ^uint64 count ^uint64 cpusetsize ^uint64 cpus ^uint64 flags]
+  (when (!= flags 0)
+    (return (- eINVAL)))
+
+  (for [i (conv uint64 0)] (< i count) (inc! i)
+    (let [at (+ pairs (* 16 i))
+          (values key ok) (.Read (.-AS k) at 8)]
+      (when (not ok)
+        (return (- eFAULT)))
+
+      (let [(values v known) (RV64HWProbeValue (conv int64 key))]
+        (when (not known)
+          (set! key (bit-not (conv uint64 0))))
+
+        (when (not (and (.Write (.-AS k) at 8 key) (.Write (.-AS k) (+ at 8) 8 v)))
+          (return (- eFAULT))))))
+
+  0)
+
+
+(go/func RV64FlushIcache "RV64FlushIcache is riscv_flush_icache(start, end, flags) (259): 0, the machine having no instruction cache to keep coherent
+(rv64i fetches through the address space's own bytes, as a64i's Fetch does; a choice for every flags value).
+" ^int64 [^uint64 start ^uint64 end ^uint64 flags]
+  0)
