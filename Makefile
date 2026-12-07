@@ -781,9 +781,9 @@ repr-asm-lld-objects-riscv64: ## the oracle tier's, by hand: llvm-mc's objects a
 .PHONY: rv64i-torture-verify rv64i-torture-check rv64i-torture-run rv64i-torture-make
 rv64i-torture-verify: ## RV7: the torture packs' SHA-256 pins and manifests (bin/rv64i-torture verify)
 	bin/rv64i-torture verify
-rv64i-torture-check: ## RV7: the torture packs assembled and linked by Arbace's own tools into static ELFs, against test/asm/rv64i/torture-aot-results.edn, its classes and controls (bin/rv64i-torture check; 30 minutes)
+rv64i-torture-check: ## RV7: the torture packs assembled and linked by Arbace's own tools into static ELFs, against test/asm/rv64i/torture-aot-results.edn, its classes and controls (bin/rv64i-torture check; 40 minutes)
 	bin/rv64i-torture check
-rv64i-torture-run: ## RV7: the packs' ELFs run on rv64i, exit 0 the verdict, against test/asm/rv64i/torture-run-results.edn (bin/rv64i-torture run; 3 minutes)
+rv64i-torture-run: ## RV7: the packs' ELFs run on rv64i, exit 0 the verdict, against test/asm/rv64i/torture-run-results.edn (bin/rv64i-torture run; 2 minutes)
 	bin/rv64i-torture run
 rv64i-torture-make: ## the oracle tier's, by hand: clang 23 and gcc 16.2 compile gcc's torture programs, musl and compiler-rt's builtins to the packs (bin/rv64i-torture make)
 	bin/rv64i-torture make

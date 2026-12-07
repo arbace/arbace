@@ -36413,7 +36413,7 @@ gcc's torture programs as riscv64 assembly for rv64i (doc/asm/RISCV64-SURVEY.md,
   are musl's; the torture programs at -O0 and -O2; compiler-rt's list for riscv64), eight deterministic tar.xz packs with pins and manifests
   (2.3 MB and 1.1 MB), `check` (assemble every unit by RV5, link every program with the objects it needs from musl and compiler-rt by RV6's
   linker, an archive's rule done on symbols since the linker takes no `.a`), `run` (each ELF on rv64i, exit 0 the verdict), `controls`
-  (six), judges in `arbace.asm.riscv64.torture{,-run}`. Results: 9,524 of 9,524 units assembled, 6,278 of 6,332 programs linked (the 54 are
+  (eight), judges in `arbace.asm.riscv64.torture{,-run}`. Results: 9,524 of 9,524 units assembled, 6,278 of 6,332 programs linked (the 54 are
   undefined symbols of the corpus or the producer, none a gap), 6,183 of those 6,278 exit 0 on rv64i; the 95 others classed by symptom.
 - **Gaps found in Arbace's assembler and closed** (`arbace/asm/riscv64/obj.ae`): the FP registers' ABI names in `.cfi_offset` (clang),
   gcc 16's `.base64` directive. **Left**: clang's `.addrsig` (the clang packs are made with `-fno-addrsig`; RVS63). One reproducer for rv64i's

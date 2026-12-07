@@ -1722,7 +1722,7 @@ applied (46 files, the epiphany/spu/arm xfails and 3 `-fno-trapping-math`).
 **The packs** (RVS62; `test/asm/rv64i/packs/`, 2.3 MB of tar.xz and 1.1 MB of manifests): for each producer, `clang23` (clang 23.1.7,
 `--target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -fno-pic -fno-pie -fno-addrsig`) and `gcc16` (riscv-none-elf-gcc 16.2.0,
 `-march=rv64gc -mabi=lp64d -fno-pic -fno-pie -D__linux__=1 -D__unix__=1`), four packs, each a deterministic tar.xz (sorted, owner 0, mtime 0,
-`xz -9e -T1`; the same `make` made the same SHA-256 twice) with `.tar.xz.sha256` and a `.manifest.edn` (the compiler's version line, the flags,
+`xz -9e -T1`; all eight made again by `make` in another work directory have the same SHA-256, which needed `-ffile-prefix-map` and, for gcc's line markers around an inline `asm`, one `sed` of the work directory's name in the text: the only change made to a compiler's output) with `.tar.xz.sha256` and a `.manifest.edn` (the compiler's version line, the flags,
 the pins, every member's SHA-256 and size, every program's units, every compile that failed with the compiler's first error):
 - `PRODUCER-torture-O0` and `-O2` (the C crop's reference levels): `-std=gnu17 -w -nostdinc -isystem COMPILER-HEADERS -isystem
   MUSL-HEADERS -O0|-O2 -S`, plus the `-Wno-error=` list of the manifest's `:old-c` (gcc 14 and clang 16 turned implicit declarations,
@@ -1743,7 +1743,7 @@ The sysroot is `bin/rv64i-torture`'s `sysroot` (the riscv64 variant of `bin/lib/
 `arch/riscv64/bits` and the three generated headers by musl's Makefile rules, no host install); each compiler reads its own builtin headers.
 `bin/rv64i-torture make` is the oracle tier's, by hand (about 3 minutes a producer); nothing at check time runs a compiler.
 
-**The AOT path** (`bin/rv64i-torture check`, 33 minutes whole, mostly the linker, under 1.5 GiB): each unit assembled by
+**The AOT path** (`bin/rv64i-torture check`, 40 minutes whole, mostly the linker, under 1.5 GiB): each unit assembled by
 `arbace.asm.riscv64.obj` (`+m,+a,+f,+d,+c,+zicsr,+zifencei`), each program linked with `crt1.o`, its units and the members of musl's and
 compiler-rt's objects it needs (ld's archive rule done on the objects' symbols, there being no `.a`: an object is taken when it defines a
 symbol still undefined) by `arbace.asm.riscv64.link` with relaxation. **9,524 of 9,524 units assembled** and **6,278 of 6,332 programs
@@ -1765,12 +1765,12 @@ assembler (RV5's `arbace/asm/riscv64/obj.ae`, shared file, RVS64): `.cfi_offset 
 `SHT_LLVM_ADDRSIG` for it, lld uses it only for ICF; **not closed**: the clang packs are made with `-fno-addrsig`, RVS63).
 The record is `test/asm/rv64i/torture-aot-results.edn` (`bin/rv64i-torture check --record`; each program `[ID :pass BYTES SHA-256 OBJECTS]` or
 `[ID :fail CLASS REASON]`, the units by pack), held by `check`: a failure out of every class, a row different from the record's, a program
-recorded and not run, each fails the run. **Six negative controls** (`test/asm/rv64i/controls-torture.txt`, run by `bin/rv64i-torture controls`
+recorded and not run, each fails the run. **Eight negative controls** (six of the AOT path, two of the run level) (`test/asm/rv64i/controls-torture.txt`, run by `bin/rv64i-torture controls`
 and by every whole `check`): a pack with one byte flipped against its pin; a manifest naming one unit by another digest; an assembly file with an
 instruction that does not exist (a good file beside it assembles); a compiled program linked with no libc (undefined, as it must); a failure in no
 class; a run whose ELF digest is not the record's. Each fails as it must.
 
-**The run level** (`bin/rv64i-torture run`, 2.5 minutes, 4 jobs; rv7-core's `bin/rv64i light` driver, each ELF checked against the AOT
+**The run level** (`bin/rv64i-torture run`, 1.5 to 2.5 minutes, 4 jobs; rv7-core's `bin/rv64i light` driver, each ELF checked against the AOT
 record's SHA-256 first, 20 s a program): **6,183 of 6,278 linked programs exit 0** (the torture's own verdict); 95 do not, none refused by the
 machine as unimplemented:
 
@@ -1794,10 +1794,11 @@ triages the rest, the classes are `:abort`, `:segv`, `:timeout`, `:exit-nonzero`
 **What differs from the plan.** §7.3 said "committed as pinned packs ... the pack's shape is RVS12's to settle": settled as above, with two
 producers' four packs each, and a third kind (compiler-rt) §7.3 did not name. The `-O0`/`-O2` pair is the C crop's reference pair (`ref-gcc15.edn`'s
 `-O0` judge and `:o2` witness); the unoptimized builds are where the compiler's own code is most ordinary, and `-O2` where the optimizer's is not.
-The check is 33 minutes whole, over the §11.5 budget: it needs a rotation or a parallel link (RVS65). Not done: the relaxed link against the
-unrelaxed one for every program (§5.3's differential; `--no-relax` is accepted by `check` and judged by the classes alone); `-Os`, `-O3`, `-flto`
-and `-fPIC` builds; the `.x` flags; a `make` check that the packs are reproduced byte for byte (it was, once, by hand: both producers' packs
-made again into another directory had the same SHA-256, below); the run on rv64i's eval route (forms) beside the AOT one.
+The check is 40 minutes whole, over the §11.5 budget: it needs a rotation or a parallel link (RVS65). The relaxed link against the unrelaxed one (§5.3's
+differential) is a sample: every 20th clang -O2 program (77, `check --no-relax --only LIST`) linked with `--no-relax` and run on rv64i beside
+its relaxed ELF, 73 of them with both ELFs linked: the same exit status in all 73 (the relaxed ones are not smaller as files, the segments' 4 KiB
+pages hiding the shrinkage); every program is not done. Not done: `-Os`, `-O3`, `-flto`
+and `-fPIC` builds; the `.x` flags; a gate check that `make` reproduces the packs (it did, by hand, into a second work directory: oracle tier's by nature); the run on rv64i's eval route (forms) beside the AOT one.
 
 **Proposals.**
 - **RVS62 The packs' shape and place.** (a) as built: `test/asm/rv64i/packs/PRODUCER-{musl,rtlib,torture-O0,torture-O2}.tar.xz`, each with a
@@ -1817,12 +1818,12 @@ made again into another directory had the same SHA-256, below); the run on rv64i
   a runtime exception, not vendored, so `__clrsbdi2` and a few libgcc-only routines stay undefined: 2 programs); (b) revert the two
   changes and class what needs them `:asm-*` (every gcc 16 program that prints, through musl's `vfprintf`, and 19 clang ones), the packs then showing the gaps only (little of the gcc 16 packs could be run); (c) also
   compile libgcc's soft-fp and `__clrsb` from the gcc 15.2.0 tarball (GPL, pinned) into a fourth pack. *Recommended: (a).*
-- **RVS65 The check's budget, and the packs' licenses.** The AOT check is 33 minutes whole (the linker's 6,278 runs; one process, no
-  parallelism, `GOMEMLIMIT` 2 GiB) and the run level 2.5: (a) a gate step `rv64i-torture` in the full tier rotated a seventh a night over
+- **RVS65 The check's budget, and the packs' licenses.** The AOT check is 40 minutes whole (the linker's 6,278 runs; one process, no
+  parallelism, `GOMEMLIMIT` 2 GiB) and the run level 1.5: (a) a gate step `rv64i-torture` in the full tier rotated a seventh a night over
   the programs (`:rotate`, the lists `test/asm/rv64i/torture-subsets.txt` made by `bin/gate-subsets`' rule) and an essential subset of
   about 100 programs (clang and gcc, both levels, every class of the corpus) under 2 minutes; (b) the check made parallel (the link jobs
   split into `GOMAXPROCS` processes, about 8 minutes whole) and run whole in `--full`; (c) the AOT check by hand only, the gate holding
-  `verify` and `run` (3 minutes). Licenses: the packs are derived from GPL-3.0-or-later programs (as `test/llvm/ir/tx.tar.xz` already
+  `verify` and `run` (2 minutes). Licenses: the packs are derived from GPL-3.0-or-later programs (as `test/llvm/ir/tx.tar.xz` already
   is), MIT musl and Apache-2.0 compiler-rt; `LICENSE.md` has an entry (the GPL text is in the section of the IR). *Recommended: (b) then
   (a)'s essential subset*; the user's to confirm that committing the torture-derived assembly is as acceptable as the IR was (it is the same
   kind of file).

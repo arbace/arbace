@@ -295,7 +295,7 @@ unpack() { # NAME -> DIR
 cmd_check() {
   local producers=() lvls=() only= norelax= record= no_relax_flag=
   while [ $# -gt 0 ]; do case $1 in
-    --producer) producers+=("$2"); shift 2 ;; --level) lvls+=("$2"); shift 2 ;; --only) only=$2; shift 2 ;;
+    --producer) producers+=("$2"); shift 2 ;; --level) lvls+=("$2"); shift 2 ;; --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
     --no-relax) norelax=1; shift ;; --record) record=1; shift ;; *) die "check: unknown $1" ;; esac; done
   [ ${#producers[@]} -gt 0 ] || producers=(clang23 gcc16); [ ${#lvls[@]} -gt 0 ] || lvls=("${levels[@]}")
   export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$main/target/seed/amd64/arbace}
@@ -331,7 +331,7 @@ cmd_check() {
         (cd "$aot/$p/musl" && find src -name '*.o' | LC_ALL=C sort | while read -r f; do printf '"%s"\n' "$aot/$p/musl/$f"; done)
         (cd "$aot/$p/rt" && find . -name '*.o' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '"%s"\n' "$aot/$p/rt/$f"; done)
         echo "] :programs ["
-        awk -v obj="$aot/$pn/obj" -v failed="$(sed -n 's/^  \["\([^"]*\)" ".*"\]$/\1/p' "$packs/$pn.manifest.edn" | tr '\n' ' ')" 'BEGIN { n = split(failed, f, " "); for (i = 1; i <= n; i++) skip[f[i]] = 1 } /^  \["[^"]*" \[/ { id = $1; sub(/^\["/, "", id); sub(/"$/, "", id); if (id in skip) next; line = $0; sub(/^  \["[^"]*" \[/, "", line); sub(/\]\]$/, "", line);
+        awk -v obj="$aot/$pn/obj" -v onlyf="$only" -v failed="$(sed -n 's/^  \["\([^"]*\)" ".*"\]$/\1/p' "$packs/$pn.manifest.edn" | tr '\n' ' ')" 'BEGIN { n = split(failed, f, " "); for (i = 1; i <= n; i++) skip[f[i]] = 1; if (onlyf != "") { while ((getline l < onlyf) > 0) keep[l] = 1; hasonly = 1 } } /^  \["[^"]*" \[/ { id = $1; sub(/^\["/, "", id); sub(/"$/, "", id); if (id in skip) next; if (hasonly && !(id in keep)) next; line = $0; sub(/^  \["[^"]*" \[/, "", line); sub(/\]\]$/, "", line);
              n = split(line, u, " "); s = ""; for (i = 1; i <= n; i++) { gsub(/"/, "", u[i]); sub(/\.s$/, "", u[i]); s = s " \"" obj "/" u[i] ".o\"" }
              printf "[\"%s\" [%s]]\n", id, s }' "$packs/$pn.manifest.edn"
         echo "]}"; } > "$aot/$pn.link"
@@ -380,10 +380,16 @@ cmd_controls() {
   echo '["clang23-torture-O2/x" :linked 100 "aaaa" 3]' > "$t/j2.rows"
   echo '{:programs [["clang23-torture-O2/x" :pass 100 "bbbb" 3]] :units {}}' > "$t/j2.rec"
   if arbace_tool -m arbace.asm.riscv64.torture judge "$t/j2.rows" "$recdir/torture-divergences.edn" "$t/j2.rec" part >/dev/null 2>&1; then echo "control foreign-record: NOT failing" >&2; bad=1; else echo "control foreign-record: failed as it must"; fi
+  # the run level's judge: a program that passed in the record failing now, and a failure out of every class
+  echo '["clang23-torture-O2/x" :fail :abort "exit 134"]' > "$t/r1.rows"
+  echo '["clang23-torture-O2/x" :pass]' > "$t/r1.rec"
+  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r1.rows" "$recdir/torture-run-divergences.edn" "$t/r1.rec" "$root/test/c/ref-gcc15.edn" part >/dev/null 2>&1; then echo "control run-regression: NOT failing" >&2; bad=1; else echo "control run-regression: failed as it must"; fi
+  echo '["clang23-torture-O2/x" :fail :bogus "exit 3"]' > "$t/r2.rows"
+  if arbace_tool -m arbace.asm.riscv64.torture-run judge "$t/r2.rows" "$recdir/torture-run-divergences.edn" /nonexistent "$root/test/c/ref-gcc15.edn" none >/dev/null 2>&1; then echo "control run-unclassed: NOT failing" >&2; bad=1; else echo "control run-unclassed: failed as it must"; fi
   [ $bad = 0 ] || return 1
   # every control the file names is one of these
   for name in $(grep -v '^#' "$recdir/controls-torture.txt" | awk 'NF {print $1}'); do
-    case $name in digest|manifest|garbage-asm|no-libc|unclassed|foreign-record) ;; *) echo "controls-torture.txt: $name has no implementation" >&2; return 1 ;; esac
+    case $name in digest|manifest|garbage-asm|no-libc|unclassed|foreign-record|run-regression|run-unclassed) ;; *) echo "controls-torture.txt: $name has no implementation" >&2; return 1 ;; esac
   done
   echo "rv64i-torture: controls: every one failed as it must"
 }
