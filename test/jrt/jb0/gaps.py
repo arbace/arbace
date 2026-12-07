@@ -4,7 +4,8 @@
 Reads bin/jrt-coverage's members file ($JRT_COVERAGE_WORK/members.edn: every API class and member
 with its status) and prints, as JSON: the classes not in Go (absent or cut) by package, top-level
 or member class; and the members not provided (stub, outside-type, cut, absent; partial apart) of
-the classes in Go, by class.
+the classes in Go, by class; the members recorded by design (:by-design, JB5: test/jrt/java-base-by-design.edn, a
+member's line [:kind "name" "desc" :by-design :its-status-in-Go]) apart, under 'by-design'.
 
 Usage: gaps.py MEMBERS.edn [OUT.json]
 """
@@ -18,11 +19,12 @@ PROVIDED = {'translated', 'partial', 'hand-written'}
 
 def parse(path):
     t = open(path).read()
-    # ["pkg" [ classes ]] ... ; a class ["name" :status [members]]; a member [:kind "name" "desc" :status]
+    # ["pkg" [ classes ]] ... ; a class ["name" :status [members]]; a member [:kind "name" "desc" :status], a by-design
+    # one's status followed by its status in Go (JB5)
     classes = []
-    for m in re.finditer(r'\["([\w.$]+)"\s+:([\w-]+)\s+\[((?:\s*\[:[a-z]+\s+"[^"]*"\s+"[^"]*"\s+:[\w-]+\])*)\s*\]\]', t):
+    for m in re.finditer(r'\["([\w.$]+)"\s+:([\w-]+)\s+\[((?:\s*\[:[a-z]+\s+"[^"]*"\s+"[^"]*"\s+:[\w-]+(?:\s+:[\w-]+)?\])*)\s*\]\]', t):
         name, st, body = m.groups()
-        mem = re.findall(r'\[:([a-z]+)\s+"([^"]*)"\s+"([^"]*)"\s+:([\w-]+)\]', body)
+        mem = re.findall(r'\[:([a-z]+)\s+"([^"]*)"\s+"([^"]*)"\s+:([\w-]+)(?:\s+:[\w-]+)?\]', body)
         classes.append((name, st, mem))
     return classes
 
@@ -40,9 +42,12 @@ def main():
         if st in ('absent', 'cut'):
             notgo[pkg].append({'class': name, 'status': st, 'top': '$' not in name, 'members': len(mem)})
         else:
-            g = [[k, n, d, s] for k, n, d, s in mem if s not in PROVIDED or s == 'partial']
+            g = [[k, n, d, s] for k, n, d, s in mem if (s not in PROVIDED or s == 'partial') and s != 'by-design']
             if g:
                 gaps[name] = {'status': st, 'members': len(mem), 'gaps': g}
+            bd = [[k, n, d] for k, n, d, s in mem if s == 'by-design']
+            if bd:
+                out.setdefault('by-design', {})[name] = bd
     out['members-by-status'] = dict(by_status)
     out['not-in-go'] = dict(sorted(notgo.items()))
     out['not-in-go-count'] = {'classes': sum(len(v) for v in notgo.values()),
