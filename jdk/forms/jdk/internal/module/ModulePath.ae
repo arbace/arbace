@@ -1,0 +1,453 @@
+;; Converted from overlay/jdk/java.base/jdk/internal/module/ModulePath.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.module)
+
+(import '(java.io BufferedInputStream
+                  BufferedReader
+                  File
+                  IOException
+                  InputStreamReader
+                  UncheckedIOException)
+        '(java.lang.module FindException
+                           InvalidModuleDescriptorException
+                           ModuleDescriptor
+                           ModuleDescriptor$Builder
+                           ModuleDescriptor$Version
+                           ModuleFinder
+                           ModuleReference)
+        '(java.net URI)
+        '(java.nio.file CopyOption DirectoryStream Files LinkOption NoSuchFileException Path)
+        '(java.nio.file.attribute BasicFileAttributes FileAttribute)
+        '(java.util ArrayList HashMap List Map Map$Entry Objects Optional Set)
+        '(java.util.function BiPredicate Function Predicate Supplier)
+        '(java.util.jar Attributes Attributes$Name JarEntry JarFile)
+        '(java.util.regex Pattern)
+        '(java.util.stream Collectors Stream)
+        '(java.util.zip ZipException ZipFile)
+        '(jdk.internal.jmod JmodFile JmodFile$Entry JmodFile$Section)
+        '(sun.nio.cs UTF_8))
+
+(defclass ^:public ModulePath
+  :implements [ModuleFinder]
+
+  (field ^:private ^:static ^:final ^String MODULE_INFO "module-info.class")
+
+  (field ^:private ^:final ^Runtime$Version releaseVersion)
+
+  (field ^:private ^:final ^boolean isLinkPhase)
+
+  (field ^:private ^:final ^ModulePatcher patcher)
+
+  (field ^:private ^:final ^Path/1 entries)
+
+  (field ^:private ^int next)
+
+  (field ^:private ^:final ^{:tag (Map String ModuleReference)} cachedModules (^:diamond HashMap.))
+
+  (constructor ^:private [this ^Runtime$Version version ^boolean isLinkPhase ^ModulePatcher patcher
+                          & ^Path/1 entries]
+    (set! (.-releaseVersion this) version)
+    (set! (.-isLinkPhase this) isLinkPhase)
+    (set! (.-patcher this) patcher)
+    (set! (.-entries this) (.clone entries))
+    (for-each [^Path entry (.-entries this)] (Objects/requireNonNull entry)))
+
+  (method ^:public ^:static of ^ModuleFinder [^ModulePatcher patcher & ^Path/1 entries]
+    (ModulePath. (JarFile/runtimeVersion) false patcher entries))
+
+  (method ^:public ^:static of ^ModuleFinder [& ^Path/1 entries]
+    (ModulePath/of (cast ModulePatcher nil) entries))
+
+  (method ^:public ^:static of ^ModuleFinder [^Runtime$Version version ^boolean isLinkPhase &
+                                              ^Path/1 entries]
+    (ModulePath. version isLinkPhase nil entries))
+
+  (method ^:public find ^{:tag (Optional ModuleReference)} [this ^String name]
+    (Objects/requireNonNull name)
+    (let [^:mutable m (cast ModuleReference (.get cachedModules name))]
+      (if (some? m)
+          (Optional/of m)
+          (do
+            (while (.hasNextEntry this)
+              (.scanNextEntry this)
+              (set! m (cast ModuleReference (.get cachedModules name)))
+              (when (some? m) (return (Optional/of m))))
+            (Optional/empty)))))
+
+  (method ^:public findAll ^{:tag (Set ModuleReference)} [this]
+    (while (.hasNextEntry this) (.scanNextEntry this))
+    (cast Set (.collect (.stream (.values cachedModules)) (Collectors/toSet))))
+
+  (method ^:private hasNextEntry ^boolean [this]
+    (< next (alength entries)))
+
+  (method ^:private scanNextEntry ^void [this]
+    (when (.hasNextEntry this)
+      (let [entry (aget entries next)
+            ^{:tag (Map String ModuleReference)} modules (.scan this entry)]
+        (set! next (unchecked-inc-int next))
+        (for-each [^{:tag (Map$Entry String ModuleReference)} e (.entrySet modules)]
+          (.putIfAbsent cachedModules
+                        (cast String (.getKey e))
+                        (cast ModuleReference (.getValue e)))))))
+
+  (method ^:private scan ^{:tag (Map String ModuleReference)} [this ^Path entry]
+    (let [^:mutable ^BasicFileAttributes attrs nil]
+      (try
+        (set! attrs (Files/readAttributes entry BasicFileAttributes (new LinkOption/1 [])))
+        (catch NoSuchFileException e (return (Map/of)))
+        (catch IOException ioe (throw (FindException. ioe))))
+      (try
+        (when (.isDirectory attrs)
+          (let [mi (.resolve entry MODULE_INFO)]
+            (when-not (Files/exists mi) (return (.scanDirectory this entry)))))
+        (let [mref (.readModule this entry attrs)]
+          (if (some? mref)
+              (let [name (.name (.descriptor mref))] (Map/of name mref))
+              (let [^String msg (if (and (not isLinkPhase) (.endsWith (.toString entry) ".jmod"))
+                                    "JMOD format not supported at execution time"
+                                    "Module format not recognized")]
+                (throw (FindException. (java-str msg ": " entry))))))
+        (catch IOException ioe (throw (FindException. ioe))))))
+
+  (method ^:private scanDirectory :throws [IOException] ^{:tag (Map String ModuleReference)} [this
+                                                                                              ^Path dir]
+    (let [^{:tag (Map String ModuleReference)} nameToReference (^:diamond HashMap.)]
+      (with-resources [^:final ^{:tag (DirectoryStream Path)} stream (Files/newDirectoryStream dir)]
+        (for-each [^Path entry stream]
+          (let [^:mutable ^BasicFileAttributes attrs nil]
+            (try
+              (set! attrs (Files/readAttributes entry BasicFileAttributes (new LinkOption/1 [])))
+              (catch NoSuchFileException ignore (continue)))
+            (let [mref (.readModule this entry attrs)]
+              (when (some? mref)
+                (let [name (.name (.descriptor mref))
+                      previous (cast ModuleReference (.put nameToReference name mref))]
+                  (when (some? previous)
+                    (let [fn1 (.fileName this mref)
+                          fn2 (.fileName this previous)]
+                      (throw (FindException.
+                               (java-str "Two versions of module "
+                                         name
+                                         " found in "
+                                         dir
+                                         " ("
+                                         fn1
+                                         " and "
+                                         fn2
+                                         ")")))))))))))
+      nameToReference))
+
+  (method ^:private readModule :throws [IOException] ^ModuleReference [this ^Path entry
+                                                                       ^BasicFileAttributes attrs]
+    (try
+      (if (.isDirectory attrs)
+          (.readExplodedModule this entry)
+          (do
+            (when (.isRegularFile attrs)
+              (let [fn (.toString (.getFileName entry))
+                    isDefaultFileSystem (.isDefaultFileSystem this entry)]
+                (when (.endsWith fn ".jar")
+                  (if isDefaultFileSystem
+                      (return (.readJar this entry))
+                      (let [tmpdir (Files/createTempDirectory "mlib" (new FileAttribute/1 []))
+                            target (Files/copy entry (.resolve tmpdir fn) (new CopyOption/1 []))]
+                        (return (.readJar this target)))))
+                (when (and (and isDefaultFileSystem isLinkPhase) (.endsWith fn ".jmod"))
+                  (return (.readJMod this entry)))))
+            nil))
+      (catch InvalidModuleDescriptorException e
+        (throw (FindException. (java-str "Error reading module: " entry) e)))))
+
+  (method ^:private fileName ^String [this ^ModuleReference mref]
+    (let [uri (cast URI (.orElse (.location mref) nil))]
+      (if (some? uri)
+          (if (.equalsIgnoreCase (.getScheme uri) "file")
+              (let [file (Path/of uri)] (.toString (.getFileName file)))
+              (.toString uri))
+          "<unknown>")))
+
+  (method ^:private jmodPackages ^{:tag (Set String)} [this ^JmodFile jf]
+    (cast Set
+          (.collect (.flatMap (.map (.map (.filter
+                                            (.stream jf)
+                                            (lambda Predicate ^boolean [^JmodFile$Entry e]
+                                              (identical? (.section e) JmodFile$Section/CLASSES)))
+                                          (method-ref
+                                            Function
+                                            ^String [JmodFile$Entry]
+                                            JmodFile$Entry/.name))
+                                    (method-ref Function
+                                                ^Optional [String]
+                                                this
+                                                ModulePath/.toPackageName))
+                              (method-ref Function ^Stream [Optional] Optional/.stream))
+                    (Collectors/toSet))))
+
+  (method ^:private readJMod :throws [IOException] ^ModuleReference [this ^Path file]
+    (with-resources [^:final jf (JmodFile. file)]
+      (let [^:mutable ^ModuleInfo$Attributes attrs nil]
+        (with-resources [^:final in (.getInputStream jf JmodFile$Section/CLASSES MODULE_INFO)]
+          (set! attrs (ModuleInfo/read in (lambda Supplier ^Set [] (.jmodPackages this jf)))))
+        (ModuleReferences/newJModModule attrs file))))
+
+  (field ^:private ^:static ^:final ^String SERVICES_PREFIX "META-INF/services/")
+
+  (field ^:private ^:static ^:final ^Attributes$Name AUTOMATIC_MODULE_NAME
+    (Attributes$Name. "Automatic-Module-Name"))
+
+  (method ^:private toServiceName ^{:tag (Optional String)} [this ^String cf]
+    (java-assert (.startsWith cf SERVICES_PREFIX))
+    (let [index (unchecked-add-int (.lastIndexOf cf "/") 1)]
+      (when (< index (.length cf))
+        (let [prefix (.substring cf 0 index)]
+          (when (.equals prefix SERVICES_PREFIX)
+            (let [sn (.substring cf index)]
+              (when (Checks/isClassName sn) (return (Optional/of sn)))))))
+      (Optional/empty)))
+
+  (method ^:private nextLine :throws [IOException] ^String [this ^BufferedReader reader]
+    (let [^:mutable ln (.readLine reader)]
+      (when (some? ln)
+        (let [ci (.indexOf ln \#)]
+          (when (>= ci 0) (set! ln (.substring ln 0 ci)))
+          (set! ln (.trim ln))))
+      ln))
+
+  (method ^:private deriveModuleDescriptor :throws [IOException] ^ModuleDescriptor [this ^JarFile jf]
+    (let [man (.getManifest jf)
+          ^:mutable ^Attributes attrs nil
+          ^:mutable ^String moduleName nil]
+      (when (some? man)
+        (set! attrs (.getMainAttributes man))
+        (when (some? attrs) (set! moduleName (.getValue attrs AUTOMATIC_MODULE_NAME))))
+      (let [^:mutable fn (.getName jf)
+            i (.lastIndexOf fn File/separator)]
+        (when-not (== i -1) (set! fn (.substring fn (unchecked-add-int i 1))))
+        (let [^:mutable name (.substring fn 0 (unchecked-subtract-int (.length fn) 4))
+              ^:mutable ^String vs nil
+              matcher (.matcher Patterns/DASH_VERSION name)]
+          (when (.find matcher)
+            (let [start (.start matcher)]
+              (try
+                (let [tail (.substring name (unchecked-add-int start 1))]
+                  (ModuleDescriptor$Version/parse tail)
+                  (set! vs tail))
+                (catch IllegalArgumentException ignore))
+              (set! name (.substring name 0 start))))
+          (let [^:mutable ^ModuleDescriptor$Builder builder nil]
+            (if (some? moduleName)
+                (try
+                  (set! builder (ModuleDescriptor/newAutomaticModule moduleName))
+                  (catch IllegalArgumentException e
+                    (throw (FindException. (java-str AUTOMATIC_MODULE_NAME ": " (.getMessage e))))))
+                (set! builder
+                      (ModuleDescriptor/newAutomaticModule (ModulePath/cleanModuleName name))))
+            (when (some? vs) (.version builder vs))
+            (let [^{:tag (Map Boolean (Set String))} map (cast
+                                                           Map
+                                                           (.collect
+                                                             (.filter
+                                                               (.map
+                                                                 (.filter
+                                                                   (.versionedStream jf)
+                                                                   (lambda Predicate ^boolean [^JarEntry e]
+                                                                     (not (.isDirectory e))))
+                                                                 (method-ref
+                                                                   Function
+                                                                   ^String [JarEntry]
+                                                                   JarEntry/.getName))
+                                                               (lambda Predicate ^boolean [^String e]
+                                                                 ^:eager (not
+                                                                           (=
+                                                                             (.endsWith e ".class")
+                                                                             (.startsWith
+                                                                               e
+                                                                               SERVICES_PREFIX)))))
+                                                             (Collectors/partitioningBy
+                                                               (lambda Predicate ^boolean [^String e]
+                                                                 (.startsWith e SERVICES_PREFIX))
+                                                               (Collectors/toSet))))
+                  ^{:tag (Set String)} classFiles (cast Set (.get map Boolean/FALSE))
+                  ^{:tag (Set String)} configFiles (cast Set (.get map Boolean/TRUE))
+                  ^{:tag (Set String)} packages (cast
+                                                  Set
+                                                  (.collect
+                                                    (.flatMap
+                                                      (.map
+                                                        (.stream classFiles)
+                                                        (method-ref
+                                                          Function
+                                                          ^Optional [String]
+                                                          this
+                                                          ModulePath/.toPackageName))
+                                                      (method-ref
+                                                        Function
+                                                        ^Stream [Optional]
+                                                        Optional/.stream))
+                                                    (Collectors/toSet)))]
+              (.packages builder packages)
+              (let [^{:tag (Set String)} serviceNames (cast
+                                                        Set
+                                                        (.collect
+                                                          (.flatMap
+                                                            (.map
+                                                              (.stream configFiles)
+                                                              (method-ref
+                                                                Function
+                                                                ^Optional [String]
+                                                                this
+                                                                ModulePath/.toServiceName))
+                                                            (method-ref
+                                                              Function
+                                                              ^Stream [Optional]
+                                                              Optional/.stream))
+                                                          (Collectors/toSet)))]
+                (for-each [^String sn serviceNames]
+                  (let [entry (.getJarEntry jf (java-str SERVICES_PREFIX sn))
+                        ^{:tag (List String)} providerClasses (^:diamond ArrayList.)]
+                    (with-resources [^:final in (.getInputStream jf entry)]
+                      (let [reader (BufferedReader. (InputStreamReader. in UTF_8/INSTANCE))
+                            ^:mutable ^String cn nil]
+                        (while (some? (set! cn (.nextLine this reader)))
+                          (when-not (.isEmpty cn)
+                            (let [pn (ModulePath/packageName cn)]
+                              (when-not (.contains packages pn)
+                                (let [msg (java-str "Provider class " cn " not in JAR file " fn)]
+                                  (throw (InvalidModuleDescriptorException. msg))))
+                              (.add providerClasses cn))))))
+                    (when-not (.isEmpty providerClasses) (.provides builder sn providerClasses))))
+                (when (some? attrs)
+                  (let [^:mutable mainClass (.getValue attrs Attributes$Name/MAIN_CLASS)]
+                    (when (some? mainClass)
+                      (set! mainClass (.replace mainClass \/ \.))
+                      (when (Checks/isClassName mainClass)
+                        (let [pn (ModulePath/packageName mainClass)]
+                          (when (.contains packages pn) (.mainClass builder mainClass)))))))
+                (.build builder))))))))
+
+  (defclass ^:private ^:static Patterns
+    (field ^:static ^:final ^Pattern DASH_VERSION (Pattern/compile "-(\\d+(\\.|$))"))
+
+    (field ^:static ^:final ^Pattern NON_ALPHANUM (Pattern/compile "[^A-Za-z0-9]"))
+
+    (field ^:static ^:final ^Pattern REPEATING_DOTS (Pattern/compile "(\\.)(\\1)+"))
+
+    (field ^:static ^:final ^Pattern LEADING_DOTS (Pattern/compile "^\\."))
+
+    (field ^:static ^:final ^Pattern TRAILING_DOTS (Pattern/compile "\\.$")))
+
+  (method ^:private ^:static cleanModuleName ^String [^:mutable ^String mn]
+    (set! mn (.replaceAll (.matcher Patterns/NON_ALPHANUM mn) "."))
+    (set! mn (.replaceAll (.matcher Patterns/REPEATING_DOTS mn) "."))
+    (when (and (not (.isEmpty mn)) (== (.charAt mn 0) \.))
+      (set! mn (.replaceAll (.matcher Patterns/LEADING_DOTS mn) "")))
+    (let [len (.length mn)]
+      (when (and (> len 0) (== (.charAt mn (unchecked-subtract-int len 1)) \.))
+        (set! mn (.replaceAll (.matcher Patterns/TRAILING_DOTS mn) "")))
+      mn))
+
+  (method ^:private jarPackages ^{:tag (Set String)} [this ^JarFile jf]
+    (cast Set
+          (.collect (.flatMap (.map (.map
+                                      (.filter (.versionedStream jf)
+                                               (lambda Predicate ^boolean [^JarEntry e]
+                                                 (not (.isDirectory e))))
+                                      (method-ref Function ^String [JarEntry] JarEntry/.getName))
+                                    (method-ref Function
+                                                ^Optional [String]
+                                                this
+                                                ModulePath/.toPackageName))
+                              (method-ref Function ^Stream [Optional] Optional/.stream))
+                    (Collectors/toSet))))
+
+  (method ^:private readJar :throws [IOException] ^ModuleReference [this ^Path file]
+    (try
+      (with-resources [^:final jf (JarFile. (.toFile file) true ZipFile/OPEN_READ releaseVersion)]
+        (let [^:mutable ^ModuleInfo$Attributes attrs nil
+              entry (.getJarEntry jf MODULE_INFO)]
+          (if (nil? entry)
+              (try
+                (let [md (.deriveModuleDescriptor this jf)]
+                  (set! attrs (ModuleInfo$Attributes. md nil nil nil)))
+                (catch RuntimeException e
+                  (throw (FindException.
+                           (java-str "Unable to derive module descriptor for " (.getName jf))
+                           e))))
+              (set! attrs
+                    (ModuleInfo/read (.getInputStream jf entry)
+                                     (lambda Supplier ^Set [] (.jarPackages this jf)))))
+          (ModuleReferences/newJarModule attrs patcher file)))
+      (catch ZipException e (throw (FindException. (java-str "Error reading " file) e)))))
+
+  (method ^:private explodedPackages ^{:tag (Set String)} [this ^Path dir]
+    (let [separator (.getSeparator (.getFileSystem dir))]
+      (try
+        (with-resources [^:final ^{:tag (Stream Path)} stream (Files/find
+                                                                dir
+                                                                Integer/MAX_VALUE
+                                                                (lambda BiPredicate ^boolean [^Path path
+                                                                                              ^BasicFileAttributes attrs]
+                                                                  (and
+                                                                    (.isRegularFile attrs)
+                                                                    (not (.isHidden this path)))))]
+          (cast Set
+                (.collect (.flatMap (.map (.map stream
+                                                (method-ref
+                                                  Function
+                                                  ^Path [Path]
+                                                  dir
+                                                  Path/.relativize))
+                                          (lambda Function ^Optional [^Path path]
+                                            (.toPackageName this path separator)))
+                                    (method-ref Function ^Stream [Optional] Optional/.stream))
+                          (Collectors/toSet))))
+        (catch IOException x (throw (UncheckedIOException. x))))))
+
+  (method ^:private readExplodedModule :throws [IOException] ^ModuleReference [this ^Path dir]
+    (let [mi (.resolve dir MODULE_INFO)
+          ^:mutable ^ModuleInfo$Attributes attrs nil]
+      (try
+        (with-resources [^:final in (Files/newInputStream mi)]
+          (set! attrs
+                (ModuleInfo/read (BufferedInputStream. in)
+                                 (lambda Supplier ^Set [] (.explodedPackages this dir)))))
+        (catch NoSuchFileException e (return nil)))
+      (ModuleReferences/newExplodedModule attrs patcher dir)))
+
+  (method ^:private ^:static packageName ^String [^String cn]
+    (let [index (.lastIndexOf cn \.)] (if (== index -1) "" (.substring cn 0 index))))
+
+  (method ^:private toPackageName ^{:tag (Optional String)} [this ^String name]
+    (java-assert (not (.endsWith name "/")))
+    (let [index (.lastIndexOf name "/")]
+      (if (== index -1)
+          (do
+            (when (and (.endsWith name ".class") (not (.equals name MODULE_INFO)))
+              (let [msg (java-str
+                          name
+                          " found in top-level directory (unnamed package not allowed in module)")]
+                (throw (InvalidModuleDescriptorException. msg))))
+            (Optional/empty))
+          (let [pn (.replace (.substring name 0 index) \/ \.)]
+            (if (Checks/isPackageName pn) (Optional/of pn) (Optional/empty))))))
+
+  (method ^:private toPackageName ^{:tag (Optional String)} [this ^Path file ^String separator]
+    (java-assert (nil? (.getRoot file)))
+    (let [parent (.getParent file)]
+      (if (nil? parent)
+          (let [name (.toString file)]
+            (when (and (.endsWith name ".class") (not (.equals name MODULE_INFO)))
+              (let [msg (java-str
+                          name
+                          " found in top-level directory (unnamed package not allowed in module)")]
+                (throw (InvalidModuleDescriptorException. msg))))
+            (Optional/empty))
+          (let [pn (.replace (.toString parent) separator ".")]
+            (if (Checks/isPackageName pn) (Optional/of pn) (Optional/empty))))))
+
+  (method ^:private isHidden ^boolean [this ^Path file]
+    (try (Files/isHidden file) (catch IOException ioe false)))
+
+  (method ^:private isDefaultFileSystem ^boolean [this ^Path path]
+    (.equalsIgnoreCase (.getScheme (.provider (.getFileSystem path))) "file")))
