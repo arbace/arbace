@@ -1,0 +1,480 @@
+(in-ns 'go.arbace.rv64i) (go/file "exec.go" :imports [
+
+
+    ^{:line 4} [fmt "fmt"]
+    ^{:line 5} [bits "math/bits"]])
+
+
+
+
+^{:go/end 214} (go/method exec "exec executes one instruction: the semantics of the RISC-V Instruction Set Manual, Volume I (20250508): RV64I, M, A,\nZicsr and Zifencei here, F and D's in fpexec.go. The PC advances by the instruction's size unless it jumps.\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [pc (.-PC c)
+      ^{:line 12} next (+ pc (conv uint64 (.-Size in)))
+      (values x1 x2) (values (aget (.-X c) (.-Rs1 in)) (aget (.-X c) (.-Rs2 in)))
+      ^{:line 14} imm (conv uint64 (.-Imm in))]
+    (switch (.-Op in)
+      ;; RV64I: register-immediate
+      (case [OpADDI]
+        (.setX c (.-Rd in) (+ x1 imm)))
+      (case [OpSLTI]
+        (.setX c (.-Rd in) (b2u (< (conv int64 x1) (.-Imm in)))))
+      (case [OpSLTIU]
+        (.setX c (.-Rd in) (b2u (< x1 imm))))
+      (case [OpANDI]
+        (.setX c (.-Rd in) (bit-and x1 imm)))
+      (case [OpORI]
+        (.setX c (.-Rd in) (bit-or x1 imm)))
+      (case [OpXORI]
+        (.setX c (.-Rd in) (bit-xor x1 imm)))
+      (case [OpSLLI]
+        (.setX c (.-Rd in) (<< x1 (bit-and imm 63))))
+      (case [OpSRLI]
+        (.setX c (.-Rd in) (>> x1 (bit-and imm 63))))
+      (case [OpSRAI]
+        (.setX c (.-Rd in) (conv uint64 (>> (conv int64 x1) (bit-and imm 63)))))
+      (case [OpADDIW]
+        (.setX c (.-Rd in) (sx32 (+ x1 imm))))
+      (case [OpSLLIW]
+        (.setX c (.-Rd in) (sx32 (<< x1 (bit-and imm 31)))))
+      (case [OpSRLIW]
+        (.setX c (.-Rd in) (sx32 (conv uint64 (>> (conv uint32 x1) (bit-and imm 31))))))
+      (case [OpSRAIW]
+        (.setX c (.-Rd in) (conv uint64 (conv int64 (>> (conv int32 x1) (bit-and imm 31))))))
+      (case [OpLUI]
+        (.setX c (.-Rd in) (conv uint64 (conv int64 (conv int32 (<< (conv uint32 imm) 12))))))
+      (case [OpAUIPC]
+        (.setX c (.-Rd in) (+ pc (conv uint64 (conv int64 (conv int32 (<< (conv uint32 imm) 12)))))))
+      ;; register-register
+      (case [OpADD]
+        (.setX c (.-Rd in) (+ x1 x2)))
+      (case [OpSUB]
+        (.setX c (.-Rd in) (- x1 x2)))
+      (case [OpSLL]
+        (.setX c (.-Rd in) (<< x1 (bit-and x2 63))))
+      (case [OpSLT]
+        (.setX c (.-Rd in) (b2u (< (conv int64 x1) (conv int64 x2)))))
+      (case [OpSLTU]
+        (.setX c (.-Rd in) (b2u (< x1 x2))))
+      (case [OpXOR]
+        (.setX c (.-Rd in) (bit-xor x1 x2)))
+      (case [OpSRL]
+        (.setX c (.-Rd in) (>> x1 (bit-and x2 63))))
+      (case [OpSRA]
+        (.setX c (.-Rd in) (conv uint64 (>> (conv int64 x1) (bit-and x2 63)))))
+      (case [OpOR]
+        (.setX c (.-Rd in) (bit-or x1 x2)))
+      (case [OpAND]
+        (.setX c (.-Rd in) (bit-and x1 x2)))
+      (case [OpADDW]
+        (.setX c (.-Rd in) (sx32 (+ x1 x2))))
+      (case [OpSUBW]
+        (.setX c (.-Rd in) (sx32 (- x1 x2))))
+      (case [OpSLLW]
+        (.setX c (.-Rd in) (sx32 (<< x1 (bit-and x2 31)))))
+      (case [OpSRLW]
+        (.setX c (.-Rd in) (sx32 (conv uint64 (>> (conv uint32 x1) (bit-and x2 31))))))
+      (case [OpSRAW]
+        (.setX c (.-Rd in) (conv uint64 (conv int64 (>> (conv int32 x1) (bit-and x2 31))))))
+      ;; control transfer
+      (case [OpJAL]
+        (.setX c (.-Rd in) next)
+        (set! next (+ pc imm)))
+      (case [OpJALR]
+        (let [t (bit-and-not (+ x1 imm) 1)]
+          (.setX c (.-Rd in) next)
+          (set! next t)))
+      (case [OpBEQ OpBNE OpBLT OpBGE OpBLTU OpBGEU]
+        (when (branch (.-Op in) x1 x2)
+          (set! next (+ pc imm))))
+
+      ;; loads and stores
+      (case [OpLB OpLH OpLW OpLD OpLBU OpLHU OpLWU]
+        (let [(values n signed) (loadSize (.-Op in))
+            (values v ok) (.load c (+ x1 imm) n)]
+          (when (not ok)
+            (return))
+
+          (when (and signed (< n 8))
+            (set! v (conv uint64 (sext v (* 8 n)))))
+
+          (.setX c (.-Rd in) v)))
+      (case [OpSB OpSH OpSW OpSD]
+        (when (not (.store c (+ x1 imm) (storeSize (.-Op in)) x2))
+          (return)))
+
+      ;; M
+      (case [OpMUL]
+        (.setX c (.-Rd in) (* x1 x2)))
+      (case [OpMULH]
+        (let [(values hi _) (mulS (conv int64 x1) (conv int64 x2))]
+          (.setX c (.-Rd in) hi)))
+      (case [OpMULHU]
+        (let [(values hi _) (bits/Mul64 x1 x2)]
+          (.setX c (.-Rd in) hi)))
+      (case [OpMULHSU]
+        (let [(values hi lo) (bits/Mul64 x1 x2)]
+          (set! _ lo)
+          (when (< (conv int64 x1) 0)
+            (set! hi - x2))
+
+          (.setX c (.-Rd in) hi)))
+      (case [OpMULW]
+        (.setX c (.-Rd in) (sx32 (* x1 x2))))
+      (case [OpDIV]
+        (.setX c (.-Rd in) (conv uint64 (divS (conv int64 x1) (conv int64 x2)))))
+      (case [OpDIVU]
+        (.setX c (.-Rd in) (divU x1 x2)))
+      (case [OpREM]
+        (.setX c (.-Rd in) (conv uint64 (remS (conv int64 x1) (conv int64 x2)))))
+      (case [OpREMU]
+        (.setX c (.-Rd in) (remU x1 x2)))
+      (case [OpDIVW]
+        (.setX c (.-Rd in) (conv uint64 (conv int64 (conv int32 (divS (conv int64 (conv int32 x1)) (conv int64 (conv int32 x2))))))))
+      (case [OpDIVUW]
+        (.setX c (.-Rd in) (sx32 (divU (conv uint64 (conv uint32 x1)) (conv uint64 (conv uint32 x2))))))
+      (case [OpREMW]
+        (.setX c (.-Rd in) (conv uint64 (conv int64 (conv int32 (remS (conv int64 (conv int32 x1)) (conv int64 (conv int32 x2))))))))
+      (case [OpREMUW]
+        (.setX c (.-Rd in) (sx32 (remU (conv uint64 (conv uint32 x1)) (conv uint64 (conv uint32 x2))))))
+      ;; A
+      (case [OpLR_W OpLR_D]
+        (let [n (conv uint64 4)]
+          (when (== (.-Op in) OpLR_D)
+            (set! n 8))
+
+          (when (not (.aligned c x1 n))
+            (return))
+
+          (let [(values v ok) (.load c x1 (conv int n))]
+            (when (not ok)
+              (return))
+
+            (when (== n 4)
+              (set! v (sx32 v)))
+
+            (set! (values (.-resValid c) (.-resAddr c) (.-resSize c)) (values true x1 n))
+            (.setX c (.-Rd in) v))))
+      (case [OpSC_W OpSC_D]
+        (let [n (conv uint64 4)]
+          (when (== (.-Op in) OpSC_D)
+            (set! n 8))
+
+          (when (not (.aligned c x1 n))
+            (return))
+
+          (let [ok (and (.-resValid c) (== (.-resAddr c) x1) (== (.-resSize c) n) (!= injFlag "r"))]
+            (set! (.-resValid c) false)
+            (if ok (do
+                (when (not (.store c x1 (conv int n) x2))
+                  (return))
+
+                (.setX c (.-Rd in) 0))
+              (do
+                ;; an SC that fails still needs a store's permission: a fault is the access's
+                (when (not (.Probe (.-AS c) x1 (conv int n)))
+                  (.segvW c x1)
+                  (return))
+
+                (.setX c (.-Rd in) 1))))))
+
+      (case [OpAMOSWAP_W OpAMOADD_W OpAMOXOR_W OpAMOAND_W OpAMOOR_W OpAMOMIN_W OpAMOMAX_W OpAMOMINU_W OpAMOMAXU_W
+          ^{:line 181} OpAMOSWAP_D OpAMOADD_D OpAMOXOR_D OpAMOAND_D OpAMOOR_D OpAMOMIN_D OpAMOMAX_D OpAMOMINU_D OpAMOMAXU_D]
+        (.amo c in x1 x2))
+      ;; Zicsr
+      (case [OpCSRRW OpCSRRS OpCSRRC OpCSRRWI OpCSRRSI OpCSRRCI]
+        (when (not (.csr c in x1))
+          (return)))
+
+      ;; fences: one hart at a time, no cache model, and the fetch checks every word against the bytes (fence.i needs nothing)
+      (case [OpFENCE OpFENCE_TSO OpFENCE_I OpPREFETCH_I OpPREFETCH_R OpPREFETCH_W])
+      (case [OpECALL]
+        (set! (.-PC c) next)
+        (.ecall c)
+        (return))
+      (case [OpEBREAK]
+        (set! (.-FaultAddr c) pc)
+        (.raise c SIGTRAP ":ebreak")
+        (return))
+      (case [OpUNIMP OpMRET OpSRET OpDRET OpWFI OpSFENCE_VMA]
+        (set! (.-FaultAddr c) pc)
+        (.raise c SIGILL (fmt/Sprintf ":illegal %s (not a user-mode instruction)" (.-Op in)))
+        (return))
+      (default
+        (when (isFP (.-Op in))
+          (when (not (.execFP c in))
+            (return))
+
+          (break))
+
+        (set! (.-FaultAddr c) pc)
+        (.raise c SIGILL (fmt/Sprintf ":unimplemented %s" (.-Op in)))
+        (return)))
+
+    (set! (.-PC c) next)))
+
+
+^{:go/breaks [[4 220]] :go/end 221} (go/func b2u ^uint64 [^bool b]
+  (when b
+    (return 1))
+
+  0)
+
+
+
+^{:go/end 226} (go/func sx32 "sx32 is the low 32 bits of v sign-extended (an RV64 W operation's result).\n" ^uint64 [^uint64 v]
+  (conv uint64 (conv int64 (conv int32 v))))
+
+
+^{:go/end 242} (go/func branch ^bool [^Op op ^uint64 a ^uint64 b]
+  (switch op
+    (case [OpBEQ]
+      (return (== a b)))
+    (case [OpBNE]
+      (return (!= a b)))
+    (case [OpBLT]
+      (return (< (conv int64 a) (conv int64 b))))
+    (case [OpBGE]
+      (return (>= (conv int64 a) (conv int64 b))))
+    (case [OpBLTU]
+      (return (< a b))))
+
+  (>= a b))
+
+
+^{:go/end 260} (go/func loadSize [^Op op] :results [int bool]
+  (switch op
+    (case [OpLB]
+      (return 1 true))
+    (case [OpLH]
+      (return 2 true))
+    (case [OpLW]
+      (return 4 true))
+    (case [OpLD]
+      (return 8 true))
+    (case [OpLBU]
+      (return 1 false))
+    (case [OpLHU]
+      (return 2 false)))
+
+  (return 4 false))
+
+
+^{:go/breaks [[4 271]] :go/end 272} (go/func storeSize ^int [^Op op]
+  (switch op
+    (case [OpSB]
+      (return 1))
+    (case [OpSH]
+      (return 2))
+    (case [OpSW]
+      (return 4)))
+
+  8)
+
+
+
+^{:go/breaks [[6 289]] :go/end 290} (go/func writesX "writesX reports an operation whose rd is an x register (the injected fault x's).\n" ^bool [^Op op]
+  (switch op
+    (case [OpBEQ OpBNE OpBLT OpBGE OpBLTU OpBGEU OpSB OpSH OpSW OpSD OpFENCE OpFENCE_I OpFENCE_TSO OpECALL OpEBREAK
+        ^{:line 278} OpFSW OpFSD OpFLW OpFLD OpPREFETCH_I OpPREFETCH_R OpPREFETCH_W]
+      (return false)))
+
+  (when (isFP op)
+    (switch op
+      (case [OpFMV_X_W OpFMV_X_D OpFCLASS_S OpFCLASS_D OpFEQ_S OpFEQ_D OpFLT_S OpFLT_D OpFLE_S OpFLE_D
+          ^{:line 284} OpFCVT_W_S OpFCVT_WU_S OpFCVT_L_S OpFCVT_LU_S OpFCVT_W_D OpFCVT_WU_D OpFCVT_L_D OpFCVT_LU_D]
+        (return true)))
+
+    (return false))
+
+  true)
+
+
+
+^{:go/end 302} (go/func mulS "mulS is the 128-bit product of two signed 64-bit values: its high and low halves.\n" [^int64 a ^int64 b] :results [uint64 uint64]
+  (let [(values hi lo) (bits/Mul64 (conv uint64 a) (conv uint64 b))]
+    (when (< a 0)
+      (set! hi - (conv uint64 b)))
+
+    (when (< b 0)
+      (set! hi - (conv uint64 a)))
+
+    (return hi lo)))
+
+
+
+
+^{:go/end 314} (go/func divS "The divisions as the ISA defines them (§13.2): by zero the quotient has all bits set and the remainder is the dividend;\nthe most negative value by -1 overflows to itself with remainder 0. No exception.\n" ^int64 [^int64 a ^int64 b]
+  (when (== b 0)
+    (return -1))
+
+  (when (== b -1)
+    (return (- a))) ; the most negative value negated is itself
+
+  (/ a b))
+
+
+^{:go/end 324} (go/func remS ^int64 [^int64 a ^int64 b]
+  (when (== b 0)
+    (return a))
+
+  (when (== b -1)
+    (return 0))
+
+  (% a b))
+
+
+^{:go/end 331} (go/func divU ^uint64 [^uint64 a ^uint64 b]
+  (when (== b 0)
+    (return (bit-not (conv uint64 0))))
+
+  (/ a b))
+
+
+^{:go/end 338} (go/func remU ^uint64 [^uint64 a ^uint64 b]
+  (when (== b 0)
+    (return a))
+
+  (% a b))
+
+
+
+
+
+^{:go/end 409} (go/method amo "amo is an AMO: the old value read, the operation's result written, rd the old value (a W's sign-extended); the\naddress naturally aligned (else SIGBUS) and writable (else SIGSEGV, the store's fault). aq and rl order nothing here: one\nhart runs at a time, its accesses in program order.\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^uint64 addr ^uint64 src]
+  (let [w (and (<= (.-Op in) OpAMOXOR_W) (== (% (- (.-Op in) OpAMOADD_D) 2) 1))
+      ^{:line 345} n (conv uint64 8)]
+    (when w
+      (set! n 4))
+
+    (when (not (.aligned c addr n))
+      (return))
+
+    (when (not (.Probe (.-AS c) addr (conv int n)))
+      (.segvW c addr)
+      (return))
+
+    (let [(values old ok) (.load c addr (conv int n))]
+      (when (not ok)
+        (return))
+
+      (let [(values a b) (values old src)]
+        (when w
+          (set! (values a b) (values (sx32 old) (sx32 src))))
+
+        (let [^uint64 r (zero uint64)]
+          (switch (.-Op in)
+            (case [OpAMOSWAP_W OpAMOSWAP_D]
+              (set! r b))
+            (case [OpAMOADD_W OpAMOADD_D]
+              (set! r (+ a b)))
+            (case [OpAMOXOR_W OpAMOXOR_D]
+              (set! r (bit-xor a b)))
+            (case [OpAMOAND_W OpAMOAND_D]
+              (set! r (bit-and a b)))
+            (case [OpAMOOR_W OpAMOOR_D]
+              (set! r (bit-or a b)))
+            (case [OpAMOMIN_W OpAMOMIN_D]
+              (set! r a)
+              (when (< (conv int64 b) (conv int64 a))
+                (set! r b)))
+
+            (case [OpAMOMAX_W OpAMOMAX_D]
+              (set! r a)
+              (when (> (conv int64 b) (conv int64 a))
+                (set! r b)))
+
+            (case [OpAMOMINU_W OpAMOMINU_D]
+              (set! r a)
+              (cond w
+                (when (< (conv uint32 b) (conv uint32 a))
+                  (set! r b))
+
+                (< b a)
+                (set! r b)))
+
+            (case [OpAMOMAXU_W OpAMOMAXU_D]
+              (set! r a)
+              (cond w
+                (when (> (conv uint32 b) (conv uint32 a))
+                  (set! r b))
+
+                (> b a)
+                (set! r b))))
+
+
+          (when (not (.store c addr (conv int n) r))
+            (return))
+
+          (.setX c (.-Rd in) a))))))
+
+
+
+
+(go/const "The user CSRs (Zicsr; the privileged spec's numbers): fflags, frm, fcsr; cycle, time, instret (read-only: cycle and\ninstret the instructions executed before this one, time TimebaseHz's counter).\n"
+  ^{:line 414} [^{:val 1} csrFflags 0x001]
+  ^{:line 415} [^{:val 2} csrFrm 0x002]
+  ^{:line 416} [^{:val 3} csrFcsr 0x003]
+  ^{:line 417} [^{:val 3072} csrCycle 0xc00]
+  ^{:line 418} [^{:val 3073} csrTime 0xc01]
+  ^{:line 419} [^{:val 3074} csrInstret 0xc02])
+
+
+
+
+^{:go/end 481} (go/method csr "csr is CSRRW, CSRRS, CSRRC and their immediate forms: the CSR read (unless CSRRW's rd is x0), written (unless CSRRS's or\nCSRRC's source is x0 or a zero immediate), an unknown CSR or a write to a read-only one SIGILL.\n" ^bool [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^uint64 x1]
+  (let [num (bit-and (conv uint64 (.-Imm in)) 0xfff)
+      ^{:line 426} src x1
+      ^{:line 427} imm (or (== (.-Op in) OpCSRRWI) (== (.-Op in) OpCSRRSI) (== (.-Op in) OpCSRRCI))]
+    (when imm
+      (set! src (conv uint64 (.-Imm2 in))))
+
+    (let [write true]
+      (switch (.-Op in)
+        (case [OpCSRRS OpCSRRC]
+          (set! write (!= (.-Rs1 in) 0)))
+        (case [OpCSRRSI OpCSRRCI]
+          (set! write (!= src 0))))
+
+      ^{:go/breaks [[6 480]]} (let [^uint64 old (zero uint64)]
+        (switch num
+          (case [csrFflags]
+            (set! old (conv uint64 (bit-and (.-FCSR c) 31))))
+          (case [csrFrm]
+            (set! old (conv uint64 (bit-and (>> (.-FCSR c) 5) 7))))
+          (case [csrFcsr]
+            (set! old (conv uint64 (bit-and (.-FCSR c) 255))))
+          (case [csrCycle csrInstret]
+            (set! old (- (.-Steps c) 1)))
+          (case [csrTime]
+            (set! old (.Time c)))
+          (default
+            (set! (.-FaultAddr c) (.-PC c))
+            (.raise c SIGILL (fmt/Sprintf ":illegal csr %#x" num))
+            (return false)))
+
+        (when (and write (>= num 0xc00))
+          (set! (.-FaultAddr c) (.-PC c))
+          (.raise c SIGILL (fmt/Sprintf ":illegal csr %#x written" num))
+          (return false))
+
+        (when write
+          (let [v src]
+            (switch (.-Op in)
+              (case [OpCSRRS OpCSRRSI]
+                (set! v (bit-or old src)))
+              (case [OpCSRRC OpCSRRCI]
+                (set! v (bit-and-not old src))))
+
+            (switch num
+              (case [csrFflags]
+                (set! (.-FCSR c) (bit-or (bit-and-not (.-FCSR c) 31) (conv uint32 (bit-and v 31)))))
+              (case [csrFrm]
+                (set! (.-FCSR c) (bit-or (bit-and-not (.-FCSR c) (<< 7 5)) (<< (conv uint32 (bit-and v 7)) 5))))
+              (case [csrFcsr]
+                (set! (.-FCSR c) (conv uint32 (bit-and v 255)))))))
+
+
+        (when (or (not (or (== (.-Op in) OpCSRRW) (== (.-Op in) OpCSRRWI))) (!= (.-Rd in) 0))
+          (.setX c (.-Rd in) old))
+
+        true))))

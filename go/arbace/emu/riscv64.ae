@@ -1,0 +1,89 @@
+(in-ns 'go.arbace.emu) (go/file "riscv64.go" :imports [
+
+    ^{:line 3} [crt "arbace/crt"]])
+
+;; riscv64's part of the frame (doc/asm/RISCV64-SURVEY.md §6.2, RV7): the layer rv64i's process runs on. This file is
+;; rv7-emu's (the riscv64 Linux layer); the skeleton (rv7-core) gives the hooks rv64i calls, with the arm64 layer's values
+;; as placeholders until rv7-emu writes riscv64's own, each from musl's arch/riscv64 and Go's *_linux_riscv64.go (RVS11 (a)):
+;;
+;;	EM_RISCV                  the ELF machine LoadELF takes (243)
+;;	NewKernelRV64(a, img, sys) the kernel of a riscv64 program: its break, mmap's area, uname's machine "riscv64"
+;;	StackRV64(a, img, argv, envp, random) the initial stack (auxv with AT_HWCAP's letter bits), the stack pointer
+;;	SyscallRV64(n)            riscv64's call n by name (the generic table's numbers, arm64's, plus riscv64's own)
+
+
+(go/const ^{:val 243 :doc "EM_RISCV is RISC-V's e_machine.\n"} EM_RISCV 243)
+
+
+(go/const "Linux's riscv64 layout (placeholders: arm64's, until rv7-emu states Sv48's or Sv39's as a choice, RVS11 (a)).\n"
+  ^{:line 19} [^{:val 140737488355328} RVStackTop (<< 1 47)]
+  ^{:line 20} [^{:val 8388608} RVStackSize (<< 8 20)]
+  ^{:line 21} [^{:val 140737354137600} RVMmapTop (- RVStackTop (<< 128 20))]
+  ^{:line 22} [^{:val 2048} rvMinSigStk 2048]
+
+  ^{:line 24} [^{:val 4397 :doc "AT_HWCAP: the ISA letters I, M, A, F, D, C as bit 'x'-'a' (placeholder until rv7-emu verifies it)\n"} rvHwcap (bit-or (<< 1 (- \i \a)) (<< 1 (- \m \a)) (<< 1 (- \a \a)) (<< 1 (- \f \a)) (<< 1 (- \d \a)) (<< 1 (- \c \a)))])
+
+
+
+
+^{:go/end 32} (go/func NewKernelRV64 "NewKernelRV64 is the kernel of a riscv64 program in a: its break from img, mmap's area below the stack's gap, uname's\nmachine riscv64.\n" ^{:tag (* Kernel)} [^{:tag (* AS)} a ^{:tag (* Image)} img ^{:tag (* crt/Sys)} sys]
+  (set! (.-Machine sys) "riscv64")
+  (addr (lit Kernel :AS a :Sys sys :BrkBase (.-BrkBase img) :Brk (.-BrkBase img) :MmapNext RVMmapTop :StackLow (- RVStackTop RVStackSize))))
+
+
+
+
+
+^{:go/end 84} (go/func StackRV64 "StackRV64 builds the initial stack of a new riscv64 process (the generic layout: from the top, eight zero bytes, the\nexecutable's name, the environment's and the arguments' strings, the 16 random bytes, the auxiliary vector, envp, argv\nand argc; SP 16-aligned at argc). No AT_SYSINFO_EHDR: no vdso.\n" ^uint64 [^{:tag (* AS)} a ^{:tag (* Image)} img ^{:tag (slice string)} argv ^{:tag (slice string)} envp ^{:tag (array 16 byte)} random]
+  (.Map a (- RVStackTop RVStackSize) RVStackSize (bit-or PermR PermW) "stack")
+  (let [p (conv uint64 (- RVStackTop 8))
+      ^{:line 40} put ^{:go/end 44} (fn ^uint64 [^string s]
+        (set! p - (conv uint64 (+ (len s) 1)))
+        (.WriteBytes a p (append (conv (slice byte) s) 0))
+        ^{:line 43} p)
+
+      ^{:line 45} execfn (put (aget argv 0))
+      ^{:line 46} envAddr (make (slice uint64) (len envp))]
+    (for [i (- (len envp) 1)] (>= i 0) (dec! i)
+      (aset envAddr i (put (aget envp i))))
+
+    (let [argAddr (make (slice uint64) (len argv))]
+      (for [i (- (len argv) 1)] (>= i 0) (dec! i)
+        (aset argAddr i (put (aget argv i))))
+
+      (set! p bit-and-not 15)
+      (set! p - 16)
+      (let [rnd p]
+        (.WriteBytes a rnd (subslice random))
+        (let [aux (lit (slice (array 2 uint64)) (lit _ 51 rvMinSigStk) (lit _ 16 rvHwcap) (lit _ 6 pageSize) (lit _ 17 100) (lit _ 3 (.-Phdr img)) (lit _ 4 (.-Phent img)) (lit _ 5 (.-Phnum img)) (lit _ 7 0) (lit _ 8 0) (lit _ 9 (.-Entry img)) (lit _ 11 0) (lit _ 12 0) (lit _ 13 0) (lit _ 14 0) (lit _ 23 0) (lit _ 25 rnd) (lit _ 31 execfn) (lit _ 0 0))
+            ^{:line 59} words (+ 1 (len argv) 1 (len envp) 1 (* 2 (len aux)))
+            ^{:line 60} sp (bit-and-not (- p (conv uint64 (* 8 words))) 15)
+            ^{:line 61} w sp
+            ^{:line 62} put8 ^{:go/end 69} (fn [^uint64 v]
+              (let [^{:tag (array 8 byte)} b (zero (array 8 byte))]
+                (for [k 0] (< k 8) (inc! k)
+                  (aset b k (conv byte (>> v (* 8 k)))))
+
+                (.WriteBytes a w (subslice b))
+                (set! w + 8)))]
+
+          (put8 (conv uint64 (len argv)))
+          (range [_ x argAddr]
+            (put8 x))
+
+          (put8 0)
+          (range [_ x envAddr]
+            (put8 x))
+
+          (put8 0)
+          (range [_ kv aux]
+            (put8 (aget kv 0))
+            (put8 (aget kv 1)))
+
+          ^{:line 83} sp)))))
+
+
+
+
+^{:go/end 90} (go/func SyscallRV64 "SyscallRV64 is riscv64's call n by name: the generic table's numbers are arm64's (asm-generic/unistd.h), so the frame's\ntable serves both; false when the table lacks it (rv7-emu adds riscv64's own, riscv_hwprobe and riscv_flush_icache).\n" [^int n] :results [Syscall bool]
+  (SyscallA64 n))
