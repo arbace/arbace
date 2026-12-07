@@ -34190,3 +34190,43 @@ cap); round 6's table of G1's job 4 was reused (its inputs unchanged). Declare a
 - **Proposed, not built:** an `arbace-rust` tool executable (the crop's namespaces compiled by c2j, as arbace-javac's repr/java;
   3-5x on the evaluated phases expected); its reload rule must reload a type-defining namespace's dependents (the
   ClassCastException on `arbace.repr.c.lex.Tok` under main's newer seed shows why). Write-up: the host's `.tmp/rust-speed-1206.md`.
+
+## 2026-12-06: j2g: a root initializer reaches its superclasses' (G4's 17 extension points "not of interest")
+
+- **The finding** (the Ghidra demo's G4 judged run, n2-1205): 6 of 6 exports and 6 of 6 reopened exports equal to the JDK's, only
+  the meta differing: 17 extension points the JDK loads were "not of interest" on Go: 7 analyzers below
+  `ghidra.app.analyzers.AbstractBinaryFormatAnalyzer` (ElfAnalyzer, CoffAnalyzer, MachoAnalyzer, ...) and 10 loaders below
+  `ghidra.app.util.opinion.AbstractProgramWrapperLoader` (8) or the package-private `AbstractPeDebugLoader` (PeLoader,
+  DbgLoader). j2g had emitted those superclasses' `C_clinit` as `J2g_NotTranslated` stubs after their superclass's `Init`;
+  each subclass's `C_clinit` calls its superclass's `Init`, so the initialization threw, and Ghidra's ClassSearcher, whose
+  `Class.forName(name, true, loader)` drops every `LinkageError` (`processClassLoadError`), left the class out.
+- **The cause** (`arbace/j2g/reach.ae`): a root spec's keys (`main/root-keys`) include its class's `[C "<clinit>" "()V"]`, as
+  do A28's `--roots-by` roots (`CLASS#<init>()V` and the initializer), main's reflective lists and the stand-ins' roots; `run`
+  reached that key directly (`reach*`), bypassing `init-st`, which initializes the superclass chain and the superinterfaces with a
+  default method first (JLS 12.4.2) and which `new`, a static call and a static field's access use. So a rooted class's own
+  initializer was reached and its superclasses' were not.
+- **The fix:** `reach-st` reaches a `<clinit>` key of a class not yet initialized through `init-st` (which then reaches the key
+  itself): every path that reaches an initializer now initializes as the JVM does; nothing else changes (an interface still
+  does not initialize its superinterfaces; one without a default method is not initialized with its implementor, JLS 12.4.1).
+  The alternative of patching the root loop alone was rejected: main's other root lists and the conditional roots reach
+  initializers the same way.
+- **G4's 67 stubbed initializers** (`.tmp/g4-notranslated-clinit.txt` of the branch's worktree, read against the translated
+  program `target/arbace-go/programs/analyzeg4/j2g/prog/go/arbace/` of n2-1205, each stub's `C_Init` callers listed): 13 are
+  called by a translated subclass's `C_clinit` and are fixed: AbstractBinaryFormatAnalyzer (7 callers), AbstractProgramWrapperLoader
+  (8), AbstractPeDebugLoader (2), Exporter, ProgramExporter, AbstractCodeBrowserPlugin, AbstractPythonScriptProvider,
+  AbstractOffsetFieldFactory, OperandFieldHelper, AbstractReferenceBytesTableColumn, AbstractReferencePreviewTableColumn,
+  ProgramBasedDynamicTableColumnExtensionPoint and, through it, AbstractProgramBasedDynamicTableColumn. The other 54 have no
+  translated caller of their `Init` but the class registry's hook (`j2g_classes.ae`'s `(.-Init i)`, `Class.forName(name, true,
+  ...)`), allocators whose constructors are stubs or trivial, an enum's always-emitted `values`/`valueOf`, or other stubs (the
+  three `*OpenCloseField` subclasses of the stubbed AbstractOpenCloseField among them): kept as types, initialized by no
+  reached code and no root, correct stubs.
+- **A second finding, not fixed (a decision):** the class-literal rule of 452714830 (java-design-1122, queue 517's finding 1: a
+  class literal reaches its class's initializer and a concrete class's constructors) is in `scan-node!` alone; `run` scans
+  every node through `plan-node`, whose `:class-lit` plan only uses the classes, so the rule never runs. G4's Go RTTI types
+  (GoArrayType, GoStructType and the rest, class literals in GoType's and GoRttiMapper's initializers, instantiated by
+  reflection) are kept with stubbed constructors and initializers for that reason: a Go binary's analysis would throw. Turning
+  the rule on (the plan doing what `scan-node!` does) changes every program's reach, so it waits for the user, after G4's
+  rebuild.
+- **Tests:** `bin/j2g-unit`'s `test-clinit-chain` (fixture test/j2g/unit/clinit; 11 checks, 3 failing on 5838bac15's reach);
+  `bin/j2g-unit` 474 passed, 0 failed. J2G-SPEC: "A root initializer is its class's initialization". Keys: the gate key
+  fdede70d... -> 3ac2e4a6..., `arbace_javac_key` 86878f5f... -> c4b4ce0a..., `arbace_runtime_key` unchanged.

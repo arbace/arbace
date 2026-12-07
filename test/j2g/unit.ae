@@ -2978,6 +2978,81 @@
            (and (seq (:T rn)) (not (some #{"ni/RemoteIf"} (:T rn))))
            (pr-str (:threw rn) (sort (filter #(str/starts-with? % "ni/") (:T rn)))))))
 
+(defn test-clinit-chain
+  "A reached class initializer reaches the initializers its class's initialization runs first (JLS 12.4.2): its superclass
+  chain's and its superinterfaces' that declare a default method (J2G-SPEC §4.1, \"Roots from a program's metadata\"; the
+  Ghidra demo's G4, 2026-12-06: ElfAnalyzer, rooted by A28's rule, had its initializer reached as a root, and
+  AbstractBinaryFormatAnalyzer's, which ElfAnalyzer's runs, was a stub: ElfAnalyzer's initialization threw, and Ghidra's
+  ClassSearcher dropped the class). The fixture test/j2g/unit/clinit: a --roots-by rule roots ElfThing (below the abstract
+  AbstractFormat, no static initializer, below Base, one), DeepThing (below two abstract levels) and IfaceThing (WithDefault, an
+  interface with a default method, and NoDefault, one without, both with a static field that is no constant); Main loads them
+  by Class.forName(name, true, loader). Each superclass's initializer is reached and its Go C_clinit is code, not
+  J2g_NotTranslated; WithDefault's is reached, NoDefault's not (JLS 12.4.1). Controls: OnlyType, kept only as a field's type,
+  stays a stub; without the rule's roots AbstractFormat's is unreached, a stub (on 5838bac15 it was with them too)."
+  []
+  (let [dir "test/j2g/unit/clinit"
+        e (edge/read-edge "jdk/edge.edn")
+        _ (try (#'jm/advance-ids!) (catch Exception _ nil))
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root dir :tree true}
+                               {:files (for [c ["io/Serializable" "lang/constant/Constable" "lang/invoke/TypeDescriptor" "lang/reflect/AnnotatedElement"
+                                                "lang/reflect/GenericDeclaration" "lang/reflect/Type"]]
+                                         (str "test/j2g/unit/forname/java/" c ".ae"))}]
+                              :variant-files []))
+        rule {:subtype-of "ci.ExtensionPoint" :name-suffixes "data/ExtensionPoint.manifest"}
+        mr (w/with-world world
+             (binding [m/*run* true env/*declared* (:classes e)]
+               (#'jm/meta-roots {:roots-by [rule] :program-meta {:rule-suffixes [["Thing"]]}})))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        main-k ["ci/Main" "main" "([Ljava/lang/String;)V"]
+        reach (fn [roots]
+                (w/with-world world
+                  (binding [m/*w* {:jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+                            env/*declared* (:classes e) edge/*edge* e]
+                    (try (dissoc (r/run {:roots roots}) :state)
+                         (catch Throwable t (.printStackTrace t) {:threw (str t)})))))
+        rw (reach (vec (cons main-k (w/with-world world (doall (mapcat #'jm/root-keys (:roots mr)))))))
+        ;; no rule, no root: Main alone
+        old (reach [main-k])
+        init-of (fn [res n & [reached]]
+                  (w/with-world world
+                    (binding [m/*w* (let [mw {:T (:T res) :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+                                      (assoc mw :subclass-index (m/make-subclass-index mw)))
+                              env/*declared* (:classes e) edge/*edge* e
+                              code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                              decls/*reached* (or reached (:reached res))]
+                      (try (doall (decls/init-forms (m/pkg n) n)) (catch Throwable t [(str "threw: " t)])))))
+        stub? (fn [fs] (boolean (some #(and (string? %) (str/ends-with? % ".<clinit>"))
+                                      (tree-seq coll? seq (filter #(str/includes? (pr-str %) "J2g_NotTranslated") fs)))))
+        reached? (fn [res n] (contains? (:reached res) [n "<clinit>" "()V"]))
+        supers ["ci/Base" "ci/AbstractFormat" "ci/AbstractMid1" "ci/AbstractMid2"]]
+    (check "clinit chain: the fixture analyzes" (and (seq @(:compile-set world)) (empty? (:failed world))) (pr-str (:failed world)))
+    (check "clinit chain: the rule roots the three concrete extension points by their no-argument constructors"
+           (= (set (:roots mr)) #{"ci.ElfThing#<init>()V" "ci.DeepThing#<init>()V" "ci.IfaceThing#<init>()V"}) (pr-str (:roots mr)))
+    (check "clinit chain: reach runs" (and (seq (:T rw)) (nil? (:threw rw))) (pr-str (:threw rw)))
+    (check "clinit chain: the rooted classes' initializers are reached"
+           (every? #(reached? rw %) ["ci/ElfThing" "ci/DeepThing" "ci/IfaceThing"]))
+    (check "clinit chain: an abstract superclass with no static initializer (AbstractFormat), both abstract levels (AbstractMid1, AbstractMid2) and Base: their initializers reached"
+           (every? #(reached? rw %) supers) (pr-str (remove #(reached? rw %) supers)))
+    (check "clinit chain: their Go C_clinit is code, not J2g_NotTranslated (AbstractFormat's: Base's Init alone)"
+           (every? #(let [fs (init-of rw %)] (and (seq fs) (not (stub? fs)))) supers)
+           (pr-str (for [n supers :let [fs (init-of rw n)] :when (or (empty? fs) (stub? fs))] [n fs])))
+    (check "clinit chain: and AbstractFormat's C_clinit runs Base's Init"
+           (str/includes? (pr-str (init-of rw "ci/AbstractFormat")) "J_ci_Base_J_Init"))
+    (check "clinit chain: a superinterface with a default method (WithDefault) is initialized with its implementor: its initializer reached, code"
+           (and (reached? rw "ci/WithDefault") (not (stub? (init-of rw "ci/WithDefault")))) (pr-str (init-of rw "ci/WithDefault")))
+    (check "clinit chain: one without (NoDefault) is not (JLS 12.4.1): its initializer unreached, IfaceThing's C_clinit does not run its Init"
+           (and (not (reached? rw "ci/NoDefault")) (not (str/includes? (pr-str (init-of rw "ci/IfaceThing")) "NoDefault_J_Init")))
+           (pr-str (init-of rw "ci/IfaceThing")))
+    (check "clinit chain: control: OnlyType, kept only as a field's type, is never initialized: its initializer unreached, a stub"
+           (and (some #{"ci/OnlyType"} (:T rw)) (not (reached? rw "ci/OnlyType")) (stub? (init-of rw "ci/OnlyType")))
+           (pr-str (reached? rw "ci/OnlyType") (init-of rw "ci/OnlyType")))
+    (check "clinit chain: control: without the rule's roots neither ElfThing's nor AbstractFormat's initializer is reached, and its C_clinit, translated unreached, is the stub the checks above look for"
+           (and (nil? (:threw old)) (not (reached? old "ci/ElfThing")) (not (reached? old "ci/AbstractFormat"))
+                (stub? (init-of rw "ci/AbstractFormat" (:reached old))))
+           (pr-str (:threw old) (reached? old "ci/AbstractFormat")))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -3041,6 +3116,7 @@
   (test-outside-completion)
   (test-prune)
   (test-names-in)
+  (test-clinit-chain)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)
   (System/exit (if (zero? @failures) 0 1)))
