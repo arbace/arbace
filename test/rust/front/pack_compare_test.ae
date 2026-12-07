@@ -1665,5 +1665,25 @@
              (ev 8) {:bytes [1 0 0 0 0 0 0 0]})
       (check "600e (600e-85) negative: sizes that differ refuse it"
              (string? (ev 16)) true))
+    ;; queue 600l (slice 33): an export's line carries no reader position. The front end's quoted literals (build/arg-form's
+    ;; '(lt) here; '(zst), '(deref), passes' '(continue) ..) hold the Clojure reader's :line and :column of their own source, which
+    ;; the exports printed as `^{:line N, :column M}` spans (69,454 in slice 32's); cc/export-line, both export writers' printer,
+    ;; takes them out and keeps the other metadata
+    (let [lt (build/arg-form [:re-erased])
+          stmt (with-meta (list 'nop) {:scope 0 :line 3 :column 4})
+          e {:key "k" :args [lt] :stmts [stmt] :body (glue-body ptr-dyn "g")}
+          txt (cc/export-line e)
+          pos #":line |:column "]
+      (check "600l (slice 33) control: a front-end literal holds its source position, which a plain print writes"
+             [(some? (:line (meta lt))) (boolean (re-find pos (binding [*print-meta* true] (pr-str e))))] [true true])
+      (check "600l (slice 33): the export's line holds no :line or :column" (boolean (re-find pos txt)) false)
+      (check "600l (slice 33): the other metadata kept, the line read back equal"
+             [(boolean (re-find #"\^\{:scope 0\} \(nop\)" txt)) (= (list 'core/body e) (read-string txt))] [true true])
+      (let [e2 {:key "k" :stmts [(with-meta (list 'nop) {:scope 0}) (with-meta [1 2] {:tc 'u8})]}
+            e3 (array-map :z 1 :a lt :b [lt])
+            s3 (cc/strip-reader-meta e3)]
+        (check "600l (slice 33): a body without the reader's positions comes back itself; a map's entries keep their order"
+               [(identical? e2 (cc/strip-reader-meta e2)) (keys s3) (meta (:a s3)) (meta (first (:b s3))) (= e3 s3)]
+               [true [:z :a :b] nil nil true])))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))
