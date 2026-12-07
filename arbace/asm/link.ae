@@ -334,7 +334,7 @@
 (defn link
   "The static executable of the objects `inputs` ([PATH BYTES]...): {:bytes BYTES} (and :layout with the option :layout), or {:error MESSAGE}, or
   {:unsupported CLASS :what TEXT}."
-  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code script emit-relocs wrap gc-sections] :or {entry "_start"}}]]
+  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code script emit-relocs wrap gc-sections ifunc-refs] :or {entry "_start"}}]]
   (try
     (let [image-base (:image-base *arch*) max-page (:max-page *arch*) common-page (:common-page *arch*)
           aarch64? (= 183 (:machine *arch*))
@@ -476,11 +476,30 @@
                                      (and (= :defined (:state g)) (= (:shndx (:sym g)) elf/SHN_ABS))
                                      (= (:type (:sym g)) elf/STT_TLS)))))
           _ (when-let [g (gsym "_GLOBAL_OFFSET_TABLE_")] (when (= :undef (:state g)) (vswap! flags conj (if riscv? :got :gotplt))))
+          ;; RISC-V's IFUNC (RV9, RVS71 (a); Relocations.cpp's RelocScan::process, processR_PC, processR_PLT_PC and
+          ;; handleNonPreemptibleIfunc): a defined STT_GNU_IFUNC symbol (never preemptible in a static executable) referenced by a
+          ;; GOT relocation (NEEDS_GOT), a call (NEEDS_PLT) or any other relocation of an allocated section (HAS_DIRECT_RELOC)
+          ifunc? (fn [[k a b]]
+                   (and riscv?
+                        (if (= k :local)
+                          (let [s (nth (:symbols (:o (nth files a))) b) sh (long (:shndx s))]
+                            (and (= 10 (long (:type s))) (< 0 sh 0xff00) (live? a sh)))
+                          (let [g (gsym a)]
+                            (and g (= :defined (:state g)) (not (:defsym g)) (not (:script g)) (= 10 (long (:type (:sym g)))))))))
+          ifn-got (java.util.HashSet.) ifn-plt (java.util.HashSet.) ifn-direct (java.util.HashSet.)
           _ (doseq [f files [i rs] (:relocs f) :when (and (live? (:idx f) i) (not= ".eh_frame" (:name (sec-of files (:idx f) i))))
                     [ri r] (map-indexed vector rs)]
               (let [t (long (:type r)) fi (:idx f) ref (symref fi (:sym r))
                     ^bytes d (:data (sec-of files fi i)) off (long (:offset r))]
                 (cond
+                  ;; an IFUNC's reference (RISC-V): its flags; its GOT entry, if any, decided once every reference is seen
+                  (and riscv? (pos? (long (:sym r))) (pos? (bit-and (long (:flags (sec-of files fi i))) elf/SHF_ALLOC)) (ifunc? ref))
+                  ;; (a relaxed relocation by its original type: a call relaxed to JAL is still a call)
+                  (case (long (or (:orig r) t))
+                    (0 32 43 51) nil
+                    (20 41) (.add ifn-got ref)
+                    (18 19 59) (.add ifn-plt ref)
+                    (.add ifn-direct ref))
                   ;; RISC-V (RISCV::scanSectionImpl, a static executable): a GOT entry for GOT_HI20 and GOT32_PCREL, and for initial
                   ;; exec's TLS_GOT_HI20 (the offset from tp); TLSDESC relaxed to local exec (no entry); GD not yet
                   riscv?
@@ -515,6 +534,21 @@
                   (25 26 29 31) (vswap! flags conj :gotplt)
                   (19 20 34 35 36) (unsupported :tls-gd-ld (str "R_X86_64_" (get elf/reloc-names t t) " (TLS GD/LD/TLSDESC to LE)"))
                   nil))))
+          ;; (riscv64's eval, whose objects keep no fixups, names its instructions' references: [REF :plt|:direct])
+          _ (doseq [[ref k] ifunc-refs :when (ifunc? ref)] (.add ^java.util.HashSet (if (= k :plt) ifn-plt ifn-direct) ref))
+          ;; the IFUNCs' IPLT entries (handleNonPreemptibleIfunc, in postScanRelocations' order: the globals in the table's order, then
+          ;; each file's locals): each referenced IFUNC an entry, its .got.plt slot (IgotPltSection) and an R_RISCV_IRELATIVE in
+          ;; .rela.dyn whose addend is the resolver's address; one with a direct reference is canonical (its address the entry's, the
+          ;; symbol made STT_FUNC of size 0 in .iplt), and its GOT relocations take a .got entry holding that address; the others'
+          ;; GOT relocations take the .got.plt slot itself (gotInIgot)
+          iplt (let [m (java.util.LinkedHashMap.)
+                     gpos (into {} (map-indexed (fn [i n] [n i]) (keys table)))
+                     refs (sort-by (fn [[k a b]] (if (= k :global) [0 (long (get gpos a 0)) 0] [1 (long a) (long b)]))
+                                   (distinct (concat ifn-got ifn-plt ifn-direct)))]
+                 (doseq [r refs] (.put m r (.size m)))
+                 m)
+          canon? (fn [ref] (and (.containsKey iplt ref) (.contains ifn-direct ref)))
+          _ (doseq [[ref] iplt :when (and (canon? ref) (.contains ifn-got ref) (not (.containsKey got ref)))] (.put got ref (.size got)))
           ;; RISC-V's GOT in postScanRelocations' order: the global symbols' entries in the table's order, then each file's locals,
           ;; a symbol's GOT entry before its TLS GD pair
           _ (when riscv?
@@ -532,6 +566,16 @@
               (add-item! (osec! (or (script-target ".got") ".got") elf/SHT_PROGBITS 0) {:kind :got :sname ".got"} {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0}))
           _ (when (contains? @flags :gotplt)
               (add-item! (osec! ".got.plt" elf/SHT_PROGBITS 0) {:kind :gotplt} {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0}))
+          ;; the IFUNCs' synthetic sections (RISC-V): .rela.dyn (the IRELATIVEs; lld 23 puts them there in a static executable too,
+          ;; getIRelativeSection), .got.plt (IgotPltSection) and .iplt (IpltSection, 16 bytes an entry)
+          _ (when (pos? (.size iplt))
+              (let [n (.size iplt)]
+                (add-item! (osec! (or (script-target ".rela.dyn") ".rela.dyn") elf/SHT_RELA 0) {:kind :reladyn :sname ".rela.dyn" :size (* 24 n)}
+                           {:type elf/SHT_RELA :flags elf/SHF_ALLOC :align 8 :entsize 24})
+                (add-item! (osec! (or (script-target ".got.plt") ".got.plt") elf/SHT_PROGBITS 0) {:kind :igotplt :sname ".got.plt" :size (* 8 n)}
+                           {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0})
+                (add-item! (osec! (or (script-target ".iplt") ".iplt") elf/SHT_PROGBITS 0) {:kind :iplt :sname ".iplt" :size (* 16 n)}
+                           {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_EXECINSTR) :align 16 :entsize 0})))
           ;; .eh_frame: CIEs deduplicated by contents and personality, the FDEs of dead functions dropped
           eh (when (pos? (.size eh-inputs))
                (let [cies (java.util.LinkedHashMap.) out-of (java.util.HashMap.)]
@@ -609,6 +653,7 @@
           commons (java.util.HashMap.)
           contents (java.util.HashMap.) ;; osec name -> {:size :parts [[off bytes]]}
           got-off (volatile! nil) gotplt-off (volatile! nil) eh-off (volatile! nil)
+          reladyn-off (volatile! nil) igot-off (volatile! nil) iplt-off (volatile! nil)
           order (vec (for [o order]
                        (let [n (:name o) exec (not (zero? (bit-and (long (:flags o)) elf/SHF_EXECINSTR)))
                              merges (java.util.LinkedHashMap.)
@@ -663,6 +708,9 @@
                                                (.put rela-place (:key it) [n at (:target it)]) (+ at (* 24 k)))
                                        :got (let [p (align-up at 8)] (vreset! got-off [n p]) (+ p (* 8 (+ got-header (.size got)))))
                                        :gotplt (let [p (align-up at 8)] (vreset! gotplt-off [n p]) (+ p 24))
+                                       :reladyn (let [p (align-up at 8)] (vreset! reladyn-off [n p]) (+ p (long (:size it))))
+                                       :igotplt (let [p (align-up at 8)] (vreset! igot-off [n p]) (+ p (long (:size it))))
+                                       :iplt (let [p (align-up at 16)] (vreset! iplt-off [n p]) (+ p (long (:size it))))
                                        :relro-pad at))
                                    0 items)]
                          (.put contents n {:parts (vec parts) :exec exec})
@@ -736,7 +784,9 @@
                     (doseq [it (:items o) :when (= :assign (:kind it))]
                       (let [[_ at e] (.get script-vals [:off (:name it)])]
                         (.put script-vals (:name it) (eval-expr e (+ a (long at)) early-va))))
-                    (recur (rest os) (if (tbss? o) dot (+ a size)))))))
+                    ;; (RISC-V, RV9: .relro_padding grows its section to the page but leaves the location counter where it was,
+                    ;; LinkerScript::assignOffsets' expandOutputSection, so the next PT_LOAD starts at dot's page offset)
+                    (recur (rest os) (if (or (tbss? o) (and riscv? (= ".relro_padding" (:name o)))) dot (+ a size)))))))
           ;; a script's assignments outside SECTIONS
           _ (doseq [[nm e osn] script-assigns :when (nil? osn)] (.put script-vals nm (eval-expr e 0 early-va)))
           order (vec (for [o order] (if (= ".relro_padding" (:name o)) (assoc o :size (- (align-up (long (.get addr ".relro_padding")) common-page) (long (.get addr ".relro_padding")))) o)))
@@ -795,6 +845,10 @@
                        (and @got-off riscv?) (assoc "_GLOBAL_OFFSET_TABLE_" (+ (long (.get addr (first @got-off))) (long (second @got-off))))
                        ;; RISC-V's gp (Writer's addOptionalRegular): .sdata's address + 0x800, else the ELF header's
                        riscv? (assoc "__global_pointer$" (+ (if (by-name ".sdata") (long (.get addr ".sdata")) image-base) 0x800))
+                       ;; RISC-V's __rela_iplt_start/_end (addRelIpltSymbols, updateRelIpltSymbols: a position-dependent executable's; the
+                       ;; IRELATIVEs' .rela.dyn when it is needed, else the ELF header's address)
+                       riscv? (assoc "__rela_iplt_start" (if @reladyn-off (+ (long (.get addr (first @reladyn-off))) (long (second @reladyn-off))) image-base)
+                                     "__rela_iplt_end" (if @reladyn-off (+ (long (.get addr (first @reladyn-off))) (long (second @reladyn-off)) (* 24 (.size iplt))) image-base))
                        true (into (for [o order :when (re-matches #"[A-Za-z_][A-Za-z0-9_]*" (:name o)) :when (alloc? o)
                                         [k v] [[(str "__start_" (:name o)) (long (.get addr (:name o)))]
                                                [(str "__stop_" (:name o)) (+ (long (.get addr (:name o))) (long (:size o)))]]]
@@ -809,7 +863,10 @@
           made (java.util.HashMap.)
           _ (doseq [[n g] table :when (and (= :undef (:state g)) (contains? reserved n))]
               (.put made n (reserved n)))
-          sym-va (fn sym-va [ref addend]
+          ;; an IPLT entry's address and its .got.plt slot's (RISC-V's IFUNCs)
+          iplt-va (fn [ref] (when-let [k (.get iplt ref)] (+ (long (.get addr (first @iplt-off))) (long (second @iplt-off)) (* 16 (long k)))))
+          igot-va (fn [ref] (when-let [k (.get iplt ref)] (+ (long (.get addr (first @igot-off))) (long (second @igot-off)) (* 8 (long k)))))
+          sym-va0 (fn sym-va [ref addend]
                    (let [[k a b] ref]
                      (if (= k :local)
                        (let [s (nth (:symbols (:o (nth files a))) b) shndx (long (:shndx s))]
@@ -835,6 +892,8 @@
                            :undef (cond (.containsKey made a) (long (.get made a))
                                         (:weak g) 0
                                         :else (fail (str "undefined symbol: " a))))))))
+          ;; a canonical IFUNC's address is its IPLT entry's (handleNonPreemptibleIfunc's redirection)
+          sym-va (fn [ref addend] (if (canon? ref) (iplt-va ref) (sym-va0 ref addend)))
           ;; the section addend folded for a section symbol (getSymVA: a merge section's offset includes the addend)
           target-va (fn [ref ^long addend]
                       (let [[k a b] ref
@@ -843,7 +902,9 @@
                                                            (instance? java.util.TreeMap (second (.get place [a (:shndx s)]))))))]
                         (if sect? (sym-va ref addend) (+ (long (sym-va ref 0)) addend))))
           sym-size (fn [ref] (let [[k a b] ref] (if (= k :local) (long (:size (nth (:symbols (:o (nth files a))) b))) (long (or (:size (gsym a)) 0)))))
-          got-va (fn [ref] (+ (long (.get addr (first @got-off))) (long (second @got-off)) (* 8 (+ got-header (long (.get got ref))))))
+          got-va (fn [ref] (if (and (.containsKey iplt ref) (not (canon? ref)))
+                             (igot-va ref)
+                             (+ (long (.get addr (first @got-off))) (long (second @got-off)) (* 8 (+ got-header (long (.get got ref)))))))
           gotplt-va (fn [] (+ (long (.get addr (first @gotplt-off))) (long (second @gotplt-off))))
           ;; getTlsTpOffset for x86-64 (variant II): the offset in the segment, less its size and the alignment's padding
           tp-off (cond
@@ -868,6 +929,14 @@
                             (and (vector? ref) (= :gd2 (first ref))) (- (long (sym-va (second ref) 0)) 0x800)
                             (.contains tls-got ref) (tp-off (sym-va ref 0))
                             :else (sym-va ref 0)) 8)))
+          ;; the IFUNCs' entries (RISC-V): each IPLT entry (RISCV::writePlt through writeIplt), its .got.plt slot left 0 (writeAddends
+          ;; is off for RELA: the IRELATIVE's addend says it), and the IRELATIVE (RelocationSection::writeTo: offset, info, addend)
+          _ (when @iplt-off
+              (doseq [[ref k] iplt]
+                (let [e (long (iplt-va ref)) slot (long (igot-va ref))]
+                  ((rv-fn "write-iplt!") (bufs (first @iplt-off)) (+ (long (second @iplt-off)) (* 16 (long k))) e slot)
+                  (let [^bytes b (bufs (first @reladyn-off)) h (+ (long (second @reladyn-off)) (* 24 (long k)))]
+                    (put! b h slot 8) (put! b (+ h 8) 58 8) (put! b (+ h 16) (long (sym-va0 ref 0)) 8)))))
           ;; the relocations applied (X86_64::relocate)
           apply! (fn [^bytes b ^long at ^long p r ref decision]
                    (let [t (long (:type r)) a (long (:addend r)) tname (get elf/reloc-names t t)
@@ -990,6 +1059,7 @@
           rv-errors (java.util.ArrayList.)
           rv-ctx (when riscv?
                    {:target-va target-va :sym-va sym-va :got-va got-va :tp-off tp-off :errors rv-errors
+                    :plt-va iplt-va
                     :relocs (fn [fi i] (get (:relocs (nth files fi)) i))
                     :sec-va (fn [fi i] (sec-va fi i 0 false))
                     :sym (fn [fi si] (nth (:symbols (:o (nth files fi))) si))
@@ -1035,9 +1105,10 @@
                                                                                  (some? (.get place [fi sh]))))
                                    :when (not (and (.startsWith ^String (:name s) ".L") (< 0 sh 0xff00)
                                                    (not (zero? (bit-and (long (:flags (sec-of files fi sh))) SHF_MERGE)))))]
-                               {:file fi :ref [:local fi i] :name (:name s) :bind elf/STB_LOCAL :type (:type s) :other (:other s)
-                                :shndx (cond (= sh elf/SHN_ABS) elf/SHN_ABS (zero? sh) 0 :else (out-shndx fi sh))
-                                :value (cond (= sh elf/SHN_ABS) (:value s) (zero? sh) 0 :else (sym-va [:local fi i] 0)) :size (:size s)}))
+                               (let [cn (canon? [:local fi i])]
+                                 {:file fi :ref [:local fi i] :name (:name s) :bind elf/STB_LOCAL :type (if cn elf/STT_FUNC (:type s)) :other (:other s)
+                                  :shndx (cond cn (long (shidx (first @iplt-off))) (= sh elf/SHN_ABS) elf/SHN_ABS (zero? sh) 0 :else (out-shndx fi sh))
+                                  :value (cond (= sh elf/SHN_ABS) (:value s) (zero? sh) 0 :else (sym-va [:local fi i] 0)) :size (if cn 0 (:size s))})))
           internal (count files)
           global-entries (vec (for [[n g] table
                                     :let [st (:state g) s (:sym g) v (long (:vis g))
@@ -1045,7 +1116,8 @@
                                     :when (or (not= :undef st) true)]
                                 (let [hidden (or (= v STV_HIDDEN) (= v STV_INTERNAL) (some? madev))
                                       [shndx value file]
-                                      (cond (some? madev) [(or (some (fn [o] (when (and (alloc? o) (<= (long (.get addr (:name o))) (long madev))
+                                      (cond (some? madev) [(or (when (and @reladyn-off (#{"__rela_iplt_start" "__rela_iplt_end"} n)) (long (shidx (first @reladyn-off))))
+                                                               (some (fn [o] (when (and (alloc? o) (<= (long (.get addr (:name o))) (long madev))
                                                                                       (<= (long madev) (+ (long (.get addr (:name o))) (long (:size o)))))
                                                                              (long (shidx (:name o)))))
                                                                   (reverse order))
@@ -1058,6 +1130,7 @@
                                                   bg (when base (gsym base))
                                                   bsh (when (and bg (= :defined (:state bg)) (not (:defsym bg))) (long (:shndx (:sym bg))))]
                                               [(if (and bsh (< 0 (long bsh) 0xff00)) (out-shndx (:file bg) bsh) elf/SHN_ABS) (sym-va [:global n] 0) (:file g)])
+                                            (canon? [:global n]) [(long (shidx (first @iplt-off))) (sym-va [:global n] 0) (:file g)]
                                             (= st :defined) (let [sh (long (:shndx s))]
                                                               (if (= sh elf/SHN_ABS) [elf/SHN_ABS (:value s) (:file g)]
                                                                   [(out-shndx (:file g) sh) (sym-va [:global n] 0) (:file g)]))
@@ -1065,9 +1138,9 @@
                                             :else [0 0 (:file g)])]
                                   {:file file :name n :ref [:global n]
                                    :bind (cond hidden elf/STB_LOCAL (and (= st :undef) (some? madev)) elf/STB_GLOBAL (:weak g) elf/STB_WEAK :else elf/STB_GLOBAL)
-                                   :type (if (some? madev) elf/STT_NOTYPE (if (= st :common) elf/STT_OBJECT (:type s)))
+                                   :type (cond (some? madev) elf/STT_NOTYPE (= st :common) elf/STT_OBJECT (canon? [:global n]) elf/STT_FUNC :else (:type s))
                                    :other (if (some? madev) STV_HIDDEN v)
-                                   :shndx shndx :value value :size (if (some? madev) 0 (or (:size g) 0))})))
+                                   :shndx shndx :value value :size (if (or (some? madev) (canon? [:global n])) 0 (or (:size g) 0))})))
           ;; --emit-relocs: a section symbol for each output section an input section fills (addSectionSymbols), with that input's file
           sec-entries (when emit-relocs
                         (vec (for [o order
@@ -1180,7 +1253,8 @@
             k (count order)]
         (doseq [[i o] (map-indexed vector order)]
           (shdr! (inc (long i)) (.get shstr-off (:name o)) (:type o) (:flags o) (.get addr (:name o)) (.get offset (:name o)) (:size o)
-                 (if (= elf/SHT_RELA (:type o)) (+ k 1) 0) (if (= elf/SHT_RELA (:type o)) (long (shidx (subs (:name o) 5))) 0) (:align o) (:entsize o)))
+                 ;; (--emit-relocs' .rela sections; an allocated one, RISC-V's IRELATIVEs' .rela.dyn, links nothing: no .dynsym)
+                 (if (and (= elf/SHT_RELA (:type o)) (not (alloc? o))) (+ k 1) 0) (if (and (= elf/SHT_RELA (:type o)) (not (alloc? o))) (long (shidx (subs (:name o) 5))) 0) (:align o) (:entsize o)))
         (shdr! (+ k 1) (.get shstr-off ".symtab") elf/SHT_SYMTAB 0 0 symtab-off (alength symtab-bytes) (+ k 3) (inc (count locals)) 8 24)
         (shdr! (+ k 2) (.get shstr-off ".shstrtab") elf/SHT_STRTAB 0 0 shstr-off* (alength shstr-bytes) 0 0 1 0)
         (shdr! (+ k 3) (.get shstr-off ".strtab") elf/SHT_STRTAB 0 0 strtab-off (alength strtab-bytes) 0 0 1 0))
@@ -1190,6 +1264,9 @@
         layout (assoc :layout {:local (fn [fi sh off] (when (.get place [fi sh]) (sec-va fi sh off false)))
                                ;; (RV6's relaxation: the resolved global by name, and its address by the link's own rules)
                                :gsym gsym :sym-va sym-va
+                               ;; (RV9: an IFUNC's IPLT entry, the target of its calls and of its canonical references)
+                               :iplt-va iplt-va
+                               :iplt-entries (vec (for [[ref] iplt] [(iplt-va ref) (igot-va ref)]))
                                :tp (fn [va] (tp-off (- (long va) (long tls-start))))
                                :got (fn [nm] (when (.get got [:global nm]) (got-va [:global nm])))
                                ;; a local symbol's entry by its place in its object: the GOT keys a local by its symbol
