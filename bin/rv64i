@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# rv64i, RISC-V's machine (doc/asm/RISCV64-SURVEY.md §6, RV7; RVS18 (a)): RV64GC on the emulator frame (go/arbace/emu,
+# go/arbace/rv64i), its light driver built alone by TamaGo's go, as bin/a64i's.
+#
+#   bin/rv64i light                                  the light driver into .tmp/rv64i/rv64i (RV64I_EXE: another build of it)
+#   bin/rv64i run [--stats] [--forms FORMS] EXE [ARG...]
+#                                                    the static riscv64 executable run on rv64i, its bytes decoded (AOT); with
+#                                                    --forms its instructions from their forms (eval: EXE an eval build)
+#   bin/rv64i decode-text EXE                        its code sections as rv64i decodes them, an instruction a line
+#   bin/rv64i decode-hex WORD...                     words (hex) as rv64i decodes them
+#   bin/rv64i decode-list FILE                      FILE's words (hex, one a line) as rv64i decodes them
+#   bin/rv64i decode-check                           rv64i's decoder held to RV4's (arbace.asm.riscv64.decode with the printer's
+#                                                    uncompressor): every 16-bit word, RV64GC's records' 32-bit words at eight
+#                                                    fillings and 30,000 seeded random words, each the same instruction or both
+#                                                    refused (a compressed HINT counted apart), with its control
+#                                                    (test/asm/rv64i/decode_check.ae)
+#   bin/rv64i forms-check EXE FORMS                  each form lowered at its address against EXE's word there decoded
+#   bin/rv64i eval-build LIST WORK                   LIST's programs (NAME<tab>PATH) laid out for eval (arbace.asm.riscv64.eval:
+#                                                    WORK/NAME.eval, WORK/NAME.forms) and linked for AOT (arbace.asm.link build:
+#                                                    WORK/NAME), both by Arbace's riscv64 assembler and linker, RV64GC
+#   bin/rv64i claimed                                the instructions rv64i claims (every decodable word's name and family)
+#   bin/rv64i gen | gen-check                        go/arbace/rv64i/dectab.ae made from asm/riscv64/table.edn
+#                                                    (arbace.asm.riscv64.dgen), or made again and compared
+#   bin/rv64i check [--record] [--only NAME,...]     test/asm/rv64i/'s programs built both ways, run on rv64i both ways (eval and
+#                                                    AOT equal, each by its stated verdict), the forms check over them, the
+#                                                    controls (test/asm/rv64i/controls.txt, each must fail); judged by
+#                                                    test/asm/rv64i/judge.ae against test/asm/rv64i/known.edn
+#   bin/rv64i linux-check                            the Linux layer's numbers (go/arbace/emu/riscv64.ae, rv64i's signal.ae and
+#                                                    thread.ae) recomputed from musl 1.2.6's arch/riscv64 (the pinned tarball,
+#                                                    no fetch) and TamaGo's GOROOT (test/asm/rv64i/linux_check.ae), with the
+#                                                    controls test/asm/controls-rv64i-linux.txt; then test/asm/rv64i/linux-*.s
+#                                                    built by Arbace's assembler and linker and run on rv64i, each by its stated
+#                                                    status, with their controls (test/asm/rv64i/linux_programs.bash)
+#   bin/rv64i go-check [--record] [NAME...]          test/asm/rv64i-go/NAME/main.go built for linux/riscv64 by TamaGo's go and run
+#                                                    on rv64i, judged by NAME/want.txt (--record: from its linux/amd64 run), with
+#                                                    the controls test/asm/controls-rv64i-go.txt (test/asm/rv64i-go/check.bash)
+#   bin/rv64i fp-check [--record]                    the floating point's self-check (RV7, rv7-fp): go/arbace/rv64i/fp.ae's
+#                                                    functions over test/asm/rv64i-fp/ref's exact vectors (held to
+#                                                    test/asm/rv64i-fp/results.edn), its two controls failing, the generated
+#                                                    test/asm/rv64i/fp-*.s current (test/asm/rv64i-fp/check.bash)
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+dir=$root/.tmp/rv64i
+exe=${RV64I_EXE:-$dir/rv64i}
+export REPR_ASM_RISCV64_TABLE=$root/asm/riscv64/table.edn
+
+# the light driver: go/arbace/{crt,emu,rv64i} and test/asm/rv64i-driver printed by repr/go and built alone by TamaGo's go,
+# kept by the digest of its sources, repr/go's printer, bin/build-go and Go's VERSION (bin/repr-asm's light drivers' rule)
+srcs=("$root/go/arbace/crt.ae" "$root/go/arbace/crt" "$root/go/arbace/emu.ae" "$root/go/arbace/emu" "$root/go/arbace/rv64i.ae"
+      "$root/go/arbace/rv64i" "$root/test/asm/rv64i-driver/go/arbace")
+digest() {
+  { cat "$goroot/VERSION" "$root/bin/build-go"
+    { find "${srcs[@]}" "$root/arbace/repr/go.ae" "$root/arbace/repr/go" -name '*.ae' -type f; find "$root/bin/lib/build-go" -type f; } |
+      LC_ALL=C sort | xargs sha256sum; } | sha256sum | cut -c1-64
+}
+light() {
+  local out=$dir/print src=$dir/print-root
+  rm -rf "$out" "$src"; mkdir -p "$src/go/arbace"
+  ln -s "${srcs[@]:0:6}" "$root/test/asm/rv64i-driver/go/arbace/rv64idriver.ae" "$root/test/asm/rv64i-driver/go/arbace/rv64idriver" "$src/go/arbace/"
+  "$root/bin/build-go" --print-only --module arbace --work "$out" "$src" >&2
+  (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
+     GOCACHE="${RV64I_GOCACHE:-$dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
+     "$goroot/bin/go" build -p 2 -trimpath -o "$exe" ./rv64idriver/)
+}
+ensure() {
+  [ -z "${RV64I_EXE:-}" ] || return 0
+  local key; key=$(digest)
+  [ -x "$exe" ] && [ -d "$dir/print/mod" ] && [ "$(cat "$dir/rv64i.key" 2>&1)" = "$key" ] && return 0
+  mkdir -p "$dir"
+  (
+    flock 9
+    [ -x "$exe" ] && [ -d "$dir/print/mod" ] && [ "$(cat "$dir/rv64i.key" 2>&1)" = "$key" ] && exit 0
+    rm -f "$dir/rv64i.key"
+    light && echo "$key" > "$dir/rv64i.key"
+  ) 9> "$dir/rv64i.lock"
+}
+
+case ${1:-} in
+  light) mkdir -p "$dir"; light ;;
+  run|decode-text|decode-hex|decode-list|forms-check|claimed) v=$1; shift; ensure; exec "$exe" "$v" "$@" ;;
+  gen) arbace_tool -m arbace.asm.riscv64.dgen gen "$root/go/arbace/rv64i/dectab.ae" ;;
+  gen-check) arbace_tool -m arbace.asm.riscv64.dgen check "$root/go/arbace/rv64i/dectab.ae" ;;
+  eval-build) shift; [ $# = 2 ] || { echo "bin/rv64i eval-build LIST WORK" >&2; exit 2; }
+    mkdir -p "$2"
+    arbace_tool -m arbace.asm.link build "$1" "$2" - riscv64
+    arbace_tool -m arbace.asm.riscv64.eval build "$1" "$2" ;;
+  decode-check) ensure; w=$dir/decode-check; rm -rf "$w"; mkdir -p "$w"
+    j=(-e "(do (load-file \"$root/test/asm/rv64i/decode_check.ae\") nil)")
+    arbace_tool "${j[@]}" -e "(asm.rv64i-decode-check/main \"$w\" \"words\")"
+    "$exe" decode-list "$w/words" > "$w/rv64i.txt"
+    arbace_tool "${j[@]}" -e "(asm.rv64i-decode-check/main \"$w\" \"judge\")" ;;
+  check) shift; exec bash "$root/test/asm/rv64i/check.bash" "$root" "$@" ;;
+  linux-check)
+    # musl 1.2.6's tree from the tarball C's sysroot pins (test/c/corpora.edn's :musl-1.2.6), never fetched here
+    sum=$(sed -n '/:musl-1.2.6/,/:top/s/^ *:sha256 "\(.*\)"/\1/p' "$root/test/c/corpora.edn")
+    cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
+    tb=${CI_MUSL_TARBALL:-$root/.tmp/ci-musl/musl-1.2.6.tar.gz}; [ -f "$tb" ] || tb=$cmain/.tmp/c1/musl/musl-1.2.6.tar.gz
+    [ -f "$tb" ] || { echo "bin/rv64i linux-check: no musl-1.2.6.tar.gz (CI_MUSL_TARBALL)" >&2; exit 1; }
+    m=$dir/musl
+    if [ "$(cat "$m/.pinned" 2>/dev/null)" != "$sum" ]; then
+      echo "$sum  $tb" | sha256sum -c --quiet >&2 || { echo "bin/rv64i linux-check: $tb does not match its pin" >&2; exit 1; }
+      rm -rf "$m"; mkdir -p "$m"; tar -xzf "$tb" -C "$m" musl-1.2.6/arch musl-1.2.6/include musl-1.2.6/src/internal musl-1.2.6/src/signal musl-1.2.6/src/thread
+      echo "$sum" > "$m/.pinned"
+    fi
+    . "$root/bin/lib/host.bash"; st=0
+    "$(arbace_host_exe)" "$root/test/asm/rv64i/linux_check.ae" "$root" "$goroot" "$m/musl-1.2.6" --controls || st=1
+    ensure; bash "$root/test/asm/rv64i/linux_programs.bash" "$root" "$exe" || st=1
+    exit $st ;;
+  go-check) shift; ensure; exec bash "$root/test/asm/rv64i-go/check.bash" "$root" "$exe" "$@" ;;
+  fp-check) shift; exec bash "$root/test/asm/rv64i-fp/check.bash" "$root" "$@" ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d' >&2; exit 2 ;;
+esac

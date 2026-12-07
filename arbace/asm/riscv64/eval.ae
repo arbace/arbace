@@ -1,0 +1,286 @@
+(ns arbace.asm.riscv64.eval
+  "riscv64's eval (doc/asm/RISCV64-SURVEY.md §6.3, \"As built: RV7, the core\"): a program's forms laid out, never encoded,
+  arm64's AR5 rule (arbace.asm.arm64.eval) for RISC-V. RV5's object assembler (arbace.asm.obj with arbace.asm.riscv64.obj's
+  part) lays the sources out as for AOT: RV3's match, its pseudo-instructions' expansion, the compression and the branch
+  relaxation decide each machine instruction and its size, as they do for AOT; but each instruction is a placeholder of its
+  size in zero bytes with no fixup, and its MCInst is kept with its place. The linker (arbace.asm.link, :layout) places the
+  sections and the symbols; each instruction is then written as a form of its record (its assembly string's mnemonic and
+  operands, RV1's vocabulary: `(c.addi (reg x 10) 1)`, `(lw (reg x 12) (mem {:base (reg x 2), :disp 8}))`, `(fadd.d (reg f
+  10) (reg f 11) (reg f 12) rtz)`), its symbolic operands their values at that layout: `(addr V)`, `(pct hi (addr V))`, `(pct
+  lo (addr V))`, `(pct pcrel_hi (addr V))`, `(pct pcrel_lo (addr V) (addr L))` (V the target of the %pcrel_hi at L). A call or
+  tail (PseudoCALL, PseudoTAIL) is its two instructions, auipc and jalr, and a relaxed long branch (PseudoLongB*) its inverted
+  branch over a jal, as RISCVMCCodeEmitter expands them. The result: the executable with zero bytes for its instructions (its
+  data AOT's) and NAME.forms, an instruction a line (ADDR<tab>FORM), which rv64i runs (`rv64i run --forms`) by lowering each
+  form (go/arbace/rv64i's forms.go): no encoder and no decoder."
+  (:require [arbace.repr.asm :as asm]
+            [arbace.repr.asm.riscv64.enc :as enc]
+            [arbace.asm.obj :as o]
+            [arbace.asm.riscv64.obj :as rv]
+            [arbace.asm.riscv64.dgen :as dgen]
+            [arbace.asm.riscv64.decode :as d]
+            [arbace.asm.link :as link]
+            [arbace.asm.elf :as elf]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- head [x] (when (seq? x) (first x)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; an MCInst as a form template: its record's mnemonic and operands in its assembly string's order, an expression operand a
+;; placeholder (val K) with its MCValue kept in `vals`
+
+(def ^:private frm-names {0 'rne 1 'rtz 2 'rdn 3 'rup 4 'rmm 7 'dyn})
+
+(defn- fence-set [^long v]
+  (if (zero? v) 0 (symbol (str (when (pos? (bit-and v 8)) "i") (when (pos? (bit-and v 4)) "o") (when (pos? (bit-and v 2)) "r") (when (pos? (bit-and v 1)) "w")))))
+
+(defn- reg-form [[k n]] (list 'reg (symbol (name k)) n))
+
+(defn- expr-form
+  "An expression operand's placeholder: (val K), its specifier around it; the MCValue appended to `vals`."
+  [ctx vals x]
+  (let [spec (:spec x)
+        e (#'rv/strip-spec (:e x))
+        v (o/value ctx e 0)
+        k (count @vals)]
+    (doseq [sym [(:add v) (:sub v)] :when sym] (o/register! ctx (:name @sym)))
+    (when (and spec (not (#{"hi" "lo" "pcrel_hi" "pcrel_lo"} spec)))
+      (o/unsupported :eval-specifier (str "%" spec " in eval (" (pr-str (:e x)) ")")))
+    (vswap! vals conj v)
+    (if spec (list 'pct (symbol spec) (list 'val k)) (list 'val k))))
+
+(defn- operand-form [t ctx vals insn nm]
+  (let [mc-v (:v insn)
+        x (get mc-v nm)
+        ty (some (fn [[n ty]] (when (= n nm) ty)) (concat (:outs (get (:insns t) (:op insn))) (:ins (get (:insns t) (:op insn)))))]
+    (cond (nil? x) (if-let [c (get d/const-operands ty)] (reg-form [:x (Long/parseLong (subs (:reg c) 1))])
+                           (o/unsupported :eval-operand (str (:op insn) " has no operand " nm)))
+          (:reg x) (reg-form (:reg x))
+          (:expr x) (expr-form ctx vals (:expr x))
+          (contains? #{"frmarg" "frmarglegacy"} ty) (get frm-names (long (:imm x)) (:imm x))
+          (= ty "fencearg") (fence-set (long (:imm x)))
+          :else (:imm x))))
+
+(defn- asm-operands [^String asm-text] (#'dgen/asm-operands asm-text))
+
+(defn- template
+  "An MCInst's form template."
+  [t ctx vals mc]
+  (let [i (get (:insns t) (:op mc))
+        mn (symbol (first (str/split (:asm i) #"\t")))]
+    (apply list mn
+           (for [[k a b] (asm-operands (:asm i))]
+             (case k
+               :op (operand-form t ctx vals mc a)
+               :mem (list 'mem (cond-> {:base (operand-form t ctx vals mc a)}
+                                 b (assoc :disp (operand-form t ctx vals mc b)))))))))
+
+(def ^:private inverted {"PseudoLongBEQ" "BNE" "PseudoLongBNE" "BEQ" "PseudoLongBLT" "BGE" "PseudoLongBGE" "BLT"
+                         "PseudoLongBLTU" "BGEU" "PseudoLongBGEU" "BLTU"})
+
+(defn- templates
+  "An emitted instruction's form templates: [[BYTE-OFFSET FORM] ...] (one, or two for an expansion)."
+  [t ctx vals mc]
+  (case (:op mc)
+    ("PseudoCALL" "PseudoTAIL")
+    (let [x (some (fn [[_ y]] (:expr y)) (:v mc))
+          v (expr-form ctx vals (dissoc x :spec))
+          r (if (= "PseudoCALL" (:op mc)) [:x 1] [:x 6])
+          rd (if (= "PseudoCALL" (:op mc)) [:x 1] [:x 0])]
+      [[0 (list 'auipc (reg-form r) (list 'pct 'pcrel_hi v))]
+       [4 (list 'jalr (reg-form rd) (list 'mem {:base (reg-form r) :disp (list 'pct 'pcrel_lo (list 'auipc-at -4))}))]])
+    ("PseudoLongBEQ" "PseudoLongBNE" "PseudoLongBLT" "PseudoLongBGE" "PseudoLongBLTU" "PseudoLongBGEU")
+    ;; expandLongCondBr (arbace.repr.asm.riscv64.relax's encode-long): a beq/bne with x0 and a register of x8-x15 inverted as
+    ;; c.bnez/c.beqz over the jal (6 bytes) when Zca is on, else the inverted 32-bit branch (8)
+    (let [v (:v mc)
+          x (some (fn [[_ y]] (:expr y)) v)
+          r1 (:reg (v "rs1")) r2 (:reg (v "rs2"))
+          eq? (#{"PseudoLongBEQ" "PseudoLongBNE"} (:op mc))
+          zca (enc/has? (#'rv/st) "FeatureStdExtZca")
+          cr (cond (and eq? zca (<= 8 (long (second r1)) 15) (= r2 [:x 0])) r1
+                   (and eq? zca (<= 8 (long (second r2)) 15) (= r1 [:x 0])) r2)]
+      (if cr
+        [[0 (template t ctx vals {:op (if (= (:op mc) "PseudoLongBNE") "C_BEQZ" "C_BNEZ") :v {"rs1" {:reg cr} "imm" {:imm 6}}})]
+         [2 (list 'jal (reg-form [:x 0]) (expr-form ctx vals x))]]
+        [[0 (template t ctx vals (assoc mc :op (inverted (:op mc)) :v (assoc v "imm12" {:imm 8})))]
+         [4 (list 'jal (reg-form [:x 0]) (expr-form ctx vals x))]]))
+    (if (str/starts-with? (:op mc) "Pseudo")
+      (o/unsupported :eval-pseudo (str (:op mc) " in eval"))
+      [[0 (template t ctx vals mc)]])))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the eval's emission: arbace.asm.riscv64.obj's, each instruction a placeholder
+
+(defn- emit-one!
+  "One emitted instruction `e`: a relaxable one in a relax chunk as AOT's (its size the relaxation's), recorded as the chunk;
+  any other its size in zero bytes, no fixup, recorded as [CHUNK OFFSET MCINST]."
+  [ctx recs e]
+  (let [mc (:mc e)]
+    (when-not mc (o/unsupported :eval-insn (str ".insn in eval (" (:insn e) ")")))
+    (if (#'rv/may-relax? e)
+      (let [sec (o/cur-sec ctx)
+            c (o/add-chunk! sec (o/new-chunk :relax {:e e :enc (#'rv/enc-of ctx e) :pos @(:pos ctx) :ctx ctx}))]
+        (vswap! recs conj [:relax c]))
+      (let [ch (o/cur-data! ctx) ^java.util.ArrayList b (:bytes @ch) base (.size b)]
+        (dotimes [_ (long (:size e))] (.add b 0))
+        (vswap! recs conj [:data ch base mc])))))
+
+(defn- emit-insn! [recs ctx f]
+  (let [f (o/resolve-expr ctx f)
+        es (binding [enc/*symbols* @(:syms ctx) enc/*texts* (#'rv/operand-texts ctx)]
+             (try (enc/assemble (#'rv/st) f)
+                  (catch arbace.lang.ExceptionInfo ex
+                    (if (:asm/refused (ex-data ex)) (o/fail (.getMessage ex)) (throw ex)))))]
+    (loop [es (seq es)]
+      (when-let [e (first es)]
+        (when-let [l (and (next es) (#'rv/pcrel-label (second es)))] (o/label! ctx l))
+        (o/line-entry! ctx)
+        (swap! (o/cur-sec ctx) assoc :has-insns true)
+        (#'rv/mapping! ctx :code)
+        (doseq [[_ y] (sort-by key (:v (:mc e)))]
+          (when-let [x (:expr y)]
+            (o/visit-syms! ctx (#'rv/strip-spec (:e x)))))
+        (emit-one! ctx recs e)
+        (recur (next es))))))
+
+(defn- arch
+  "arbace.asm.riscv64.obj's part with the eval's instructions; after the layout, `out` holds [SECTION OFFSET FORM VALS], each
+  MCValue's symbols as [:local SECTION OFFSET], [:abs V] or [:global NAME], and the relax chunks' bytes are zeros and their
+  fixups none."
+  [recs out]
+  (assoc rv/arch
+         :emit-insn! (fn [ctx f] (emit-insn! recs ctx f))
+         :after-layout (fn [ctx]
+                         (let [t @enc/table
+                               ref (fn [s]
+                                     (when s
+                                       (let [o (o/sym-offset ctx s 0)]
+                                         (cond (nil? o) [:global (:name @s)]
+                                               (= :abs (first o)) [:abs (second o)]
+                                               (not= elf/STB_LOCAL (o/binding-of ctx s)) [:global (:name @s)]
+                                               :else [:local (first o) (second o)]))))
+                               insn (fn [sec off mc]
+                                      (let [vals (volatile! [])
+                                            ts (templates t ctx vals mc)
+                                            vs (mapv (fn [v] {:add (ref (:add v)) :sub (ref (:sub v)) :c (:c v)}) @vals)]
+                                        (for [[d f] ts] [sec (+ (long off) (long d)) f vs])))]
+                           (vreset! out
+                                    (vec (mapcat (fn [r]
+                                                   (case (first r)
+                                                     :data (let [[_ ch base mc] r] (insn (:sec @ch) (+ (long (:offset @ch)) (long base)) mc))
+                                                     :relax (let [c (second r) m @c n (count (:bytes (:enc m)))]
+                                                              (swap! c assoc :enc {:bytes (vec (repeat n 0)) :fixups []})
+                                                              (insn (:sec m) (:offset m) (:mc (:e m))))))
+                                                 @recs)))))))
+
+(def rv64gc dgen/mattr)
+
+(defn assemble-file
+  "The eval object of the file at `path`: {:bytes BYTES :insns [[SECTION OFFSET FORM VALS]...]}, or {:unsupported ...} or
+  {:error ...} as arbace.asm.riscv64.obj/assemble gives them."
+  [^String path]
+  (let [src (asm/latin1 path)
+        items (try (asm/read-items src {:arch :riscv64 :syntax :gnu})
+                   (catch arbace.lang.ExceptionInfo e
+                     (if (= :syntax (:asm/refused (ex-data e))) {:unsupported :syntax :what (.getMessage e)} (throw e))))]
+    (if (map? items)
+      items
+      (let [recs (volatile! []) out (volatile! nil)
+            r (binding [enc/*pcrel-counter* (atom -1)
+                        o/*keep-var* (fn [_ctx s] (= 10 (long (:type @s))))
+                        rv/*rv* (atom (rv/run-state {:mattr rv64gc :src src}))
+                        o/*arch* (assoc (arch recs out) :elf-class 64)]
+                (o/assemble items {}))]
+        (if (:bytes r)
+          (let [^bytes b (:bytes r)
+                u (fn [^long at ^long n] (reduce (fn [v k] (bit-or (bit-shift-left (long v) 8) (bit-and (long (aget b (+ at (- n 1 k)))) 0xff))) 0 (range n)))
+                shoff (u 0x28 8) shnum (u 0x3c 2)
+                ords (vec (for [i (range 1 shnum) :let [t (u (+ shoff (* 64 i) 4) 4)] :when (not (#{0 2 3 4 17} t))] i))
+                ord (fn [k] (nth ords k))
+                fix (fn [v] (if (= :local (first v)) [:local (ord (second v)) (nth v 2)] v))]
+            (assoc r :insns (vec (for [[sec off f vals] @out]
+                                   [(ord sec) off f (mapv (fn [m] (-> m (update :add #(when % (fix %))) (update :sub #(when % (fix %))))) vals)]))))
+          r)))))
+
+(defn- render
+  "The form at address `a` with each placeholder its value: (val K) (addr V); (pct pcrel_lo X) with X the %pcrel_hi's place L
+  (a (val K), or (auipc-at D): the instruction D bytes before) as (pct pcrel_lo (addr V) (addr L)), V the target of the
+  %pcrel_hi at L (`hi`, by address)."
+  [f vs a hi]
+  (cond (and (seq? f) (= 'val (first f))) (list 'addr (nth vs (second f)))
+        (and (seq? f) (= 'pct (first f)) (= 'pcrel_lo (second f)))
+        (let [x (nth f 2)
+              l (if (= 'auipc-at (head x)) (+ (long a) (long (second x))) (nth vs (second x)))
+              v (or (hi l) (o/unsupported :eval-pcrel (str "%pcrel_lo with no %pcrel_hi at " (Long/toHexString (long l)))))]
+          (list 'pct 'pcrel_lo (list 'addr v) (list 'addr l)))
+        (map? f) (into {} (for [[k v] f] [k (render v vs a hi)]))
+        (seq? f) (apply list (map #(render % vs a hi) f))
+        :else f))
+
+(defn forms-text
+  "The forms of the linked objects (`objs`: their eval results in link order) at the linker's `layout`: ADDR<tab>FORM lines."
+  [objs layout]
+  (let [local (:local layout) global (:global layout)
+        va (fn [fi r] (when r
+                        (case (first r)
+                          :abs (second r)
+                          :global (global (second r))
+                          :local (or (local fi (second r) (nth r 2))
+                                     (o/unsupported :layout (str "a symbol in a discarded section: " (second r)))))))
+        placed (vec (for [[fi obj] (map-indexed vector objs) [sec off f vals] (:insns obj)
+                          :let [a (local fi sec off)] :when a]
+                      [a f (mapv (fn [{:keys [add sub c]}] (- (+ (long (or (va fi add) 0)) (long c)) (long (or (va fi sub) 0)))) vals)]))
+        ;; the %pcrel_hi targets by the auipc's address
+        hi (into {} (for [[a f vs] placed :when (= 'auipc (first f))
+                          :let [x (nth f 2)] :when (and (= 'pct (head x)) (= 'pcrel_hi (second x)))]
+                      [a (nth vs (second (nth x 2)))]))]
+    (apply str (for [[a f vs] (sort-by first placed)]
+                 (str (Long/toHexString (long a)) "\t" (pr-str (render f vs a hi)) "\n")))))
+
+(defn- write-bytes [^String path ^bytes b]
+  (java.nio.file.Files/write (.toPath (java.io.File. path)) b ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)))
+
+(defn build-tests
+  "Each NAME<tab>PATH of LIST, as arbace.asm.link/build-tests builds it for AOT, built for eval: WORK/NAME.eval (the
+  executable, its instructions zero bytes) and WORK/NAME.forms; WORK/build-eval.tsv: NAME RESULT DETAIL (built, else the
+  class of what failed)."
+  [lst work]
+  (let [rows (for [l (str/split-lines (slurp lst)) :when (seq l)] (str/split l #"\t"))
+        res (vec (for [[n p] rows]
+                   (let [v (link/verdict (slurp p))
+                         dir (.getParent (java.io.File. ^String p))
+                         src (fn [w] (str dir "/" w))
+                         srcs (concat (map src (:before v)) [p] (map src (:with v)))
+                         objs (reduce (fn [acc s]
+                                        (if (map? acc) acc
+                                            (let [r (try (assemble-file s) (catch Throwable e {:unsupported :crash :what (str e)}))]
+                                              (cond (:bytes r) (conj acc [s r])
+                                                    (:error r) {:class :assemble-error :what (str s ": " (:error r) " " (pr-str (:errors r)))}
+                                                    :else {:class (keyword (str "eval-" (name (:unsupported r)))) :what (str s ": " (:what r))}))))
+                                      [] srcs)
+                         r (if (map? objs) objs
+                               (let [l (binding [link/*arch* link/riscv64]
+                                         (try (link/link (mapv (fn [[s r]] [s (:bytes r)]) objs) {:layout true})
+                                              (catch Throwable e {:unsupported :crash :what (str e)})))]
+                                 (cond (and (:link-error v) (:error l)) {:class :refused :what (:error l)}
+                                       (:bytes l) (let [t (try (forms-text (mapv second objs) (:layout l))
+                                                               (catch arbace.lang.ExceptionInfo e
+                                                                 (let [d (ex-data e)]
+                                                                   (cond (:obj/unsupported d) {:class (keyword (str "eval-" (name (:obj/unsupported d)))) :what (.getMessage e)}
+                                                                         (:link/error d) {:class :link-error :what (:link/error d)}
+                                                                         :else (throw e)))))]
+                                                    (if (map? t)
+                                                      t
+                                                      (do (write-bytes (str work "/" n ".eval") (:bytes l))
+                                                          (spit (str work "/" n ".forms") t)
+                                                          {:class :built :what ""})))
+                                       (:error l) {:class :link-error :what (:error l)}
+                                       :else {:class (keyword (str "link-" (name (:unsupported l)))) :what (:what l)})))]
+                     [n (:class r) (:what r)])))]
+    (spit (str work "/build-eval.tsv") (apply str (for [[n c d] res] (str n "\t" (name c) "\t" (str/replace (str d) #"[\t\n]" " ") "\n"))))
+    (println (str "rv64i: " (count (filter #(= :built (second %)) res)) " of " (count res) " programs laid out for eval"))))
+
+(defn -main [verb & args]
+  (case verb
+    "build" (let [[lst work] args] (build-tests lst work))))

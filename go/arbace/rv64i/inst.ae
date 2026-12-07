@@ -1,0 +1,438 @@
+;; Package rv64i is RISC-V's machine on Arbace's emulator frame (doc/asm/RISCV64-SURVEY.md §6, RV7; the frame go/arbace/emu):
+;; RV64GC (RV64 I, M, A, F, D, C, Zicsr and Zifencei; RVS3 (a)) run at user level, Linux's system calls by name. Two inputs,
+;; one machine, as a64i's AR5 rule: an instruction comes from the decoder (Decode: the linked bytes, AOT) or from its form
+;; (FromForm: the forms laid out by Arbace's assembler and linker, eval), both giving an Inst, the one execution's input. A
+;; compressed instruction is its 32-bit equivalent (the CompressPats of asm/riscv64/table.edn), so execution knows only the
+;; 32-bit set. The decoder's tables are generated from the table (dectab.go, arbace.asm.riscv64.dgen); the semantics are
+;; written from the RISC-V Instruction Set Manual, Volume I (20250508), by Arbace; no code copied.
+;;
+;; The files: inst.go (the operations, Inst), dectab.go (generated), decode.go (Decode), forms.go (FromForm), cpu.go (the
+;; thread's state, the fetch, the step, the system call), exec.go (I, M, A, Zicsr, Zifencei and F/D's moves, loads and
+;; stores), fpexec.go (F/D's dispatch to fp.go), claim.go (Claimed); rv7-fp's fp.go (IEEE F and D: the interface at its top);
+;; rv7-emu's signal.go and thread.go (signal frames, clone, tp: the hooks at their tops) and emu's riscv64.go.
+(in-ns 'go.arbace.rv64i) (go/file "inst.go" :doc "Package rv64i is RISC-V's machine on Arbace's emulator frame (doc/asm/RISCV64-SURVEY.md §6, RV7; the frame go/arbace/emu):\nRV64GC (RV64 I, M, A, F, D, C, Zicsr and Zifencei; RVS3 (a)) run at user level, Linux's system calls by name. Two inputs,\none machine, as a64i's AR5 rule: an instruction comes from the decoder (Decode: the linked bytes, AOT) or from its form\n(FromForm: the forms laid out by Arbace's assembler and linker, eval), both giving an Inst, the one execution's input. A\ncompressed instruction is its 32-bit equivalent (the CompressPats of asm/riscv64/table.edn), so execution knows only the\n32-bit set. The decoder's tables are generated from the table (dectab.go, arbace.asm.riscv64.dgen); the semantics are\nwritten from the RISC-V Instruction Set Manual, Volume I (20250508), by Arbace; no code copied.\n\nThe files: inst.go (the operations, Inst), dectab.go (generated), decode.go (Decode), forms.go (FromForm), cpu.go (the\nthread's state, the fetch, the step, the system call), exec.go (I, M, A, Zicsr, Zifencei and F/D's moves, loads and\nstores), fpexec.go (F/D's dispatch to fp.go), claim.go (Claimed); rv7-fp's fp.go (IEEE F and D: the interface at its top);\nrv7-emu's signal.go and thread.go (signal frames, clone, tp: the hooks at their tops) and emu's riscv64.go.\n" :imports [
+
+    ^{:line 15} [fmt "fmt"]])
+
+
+
+(go/type Op "Op is an operation: a 32-bit RV64GC instruction of the table, the aq/rl variants of an atomic one together (Inst's Aq and\nRl) and a compressed one as its expansion.\n" uint8)
+
+(go/const
+  ^{:line 22} [^{:tag Op :val 0} OpInvalid iota]
+  ^{:line 23} [^{:val 1} OpADD]
+  ^{:line 24} [^{:val 2} OpADDI]
+  ^{:line 25} [^{:val 3} OpADDIW]
+  ^{:line 26} [^{:val 4} OpADDW]
+  ^{:line 27} [^{:val 5} OpAMOADD_D]
+  ^{:line 28} [^{:val 6} OpAMOADD_W]
+  ^{:line 29} [^{:val 7} OpAMOAND_D]
+  ^{:line 30} [^{:val 8} OpAMOAND_W]
+  ^{:line 31} [^{:val 9} OpAMOMAXU_D]
+  ^{:line 32} [^{:val 10} OpAMOMAXU_W]
+  ^{:line 33} [^{:val 11} OpAMOMAX_D]
+  ^{:line 34} [^{:val 12} OpAMOMAX_W]
+  ^{:line 35} [^{:val 13} OpAMOMINU_D]
+  ^{:line 36} [^{:val 14} OpAMOMINU_W]
+  ^{:line 37} [^{:val 15} OpAMOMIN_D]
+  ^{:line 38} [^{:val 16} OpAMOMIN_W]
+  ^{:line 39} [^{:val 17} OpAMOOR_D]
+  ^{:line 40} [^{:val 18} OpAMOOR_W]
+  ^{:line 41} [^{:val 19} OpAMOSWAP_D]
+  ^{:line 42} [^{:val 20} OpAMOSWAP_W]
+  ^{:line 43} [^{:val 21} OpAMOXOR_D]
+  ^{:line 44} [^{:val 22} OpAMOXOR_W]
+  ^{:line 45} [^{:val 23} OpAND]
+  ^{:line 46} [^{:val 24} OpANDI]
+  ^{:line 47} [^{:val 25} OpAUIPC]
+  ^{:line 48} [^{:val 26} OpBEQ]
+  ^{:line 49} [^{:val 27} OpBGE]
+  ^{:line 50} [^{:val 28} OpBGEU]
+  ^{:line 51} [^{:val 29} OpBLT]
+  ^{:line 52} [^{:val 30} OpBLTU]
+  ^{:line 53} [^{:val 31} OpBNE]
+  ^{:line 54} [^{:val 32} OpCSRRC]
+  ^{:line 55} [^{:val 33} OpCSRRCI]
+  ^{:line 56} [^{:val 34} OpCSRRS]
+  ^{:line 57} [^{:val 35} OpCSRRSI]
+  ^{:line 58} [^{:val 36} OpCSRRW]
+  ^{:line 59} [^{:val 37} OpCSRRWI]
+  ^{:line 60} [^{:val 38} OpDIV]
+  ^{:line 61} [^{:val 39} OpDIVU]
+  ^{:line 62} [^{:val 40} OpDIVUW]
+  ^{:line 63} [^{:val 41} OpDIVW]
+  ^{:line 64} [^{:val 42} OpDRET]
+  ^{:line 65} [^{:val 43} OpEBREAK]
+  ^{:line 66} [^{:val 44} OpECALL]
+  ^{:line 67} [^{:val 45} OpFADD_D]
+  ^{:line 68} [^{:val 46} OpFADD_S]
+  ^{:line 69} [^{:val 47} OpFCLASS_D]
+  ^{:line 70} [^{:val 48} OpFCLASS_S]
+  ^{:line 71} [^{:val 49} OpFCVT_D_L]
+  ^{:line 72} [^{:val 50} OpFCVT_D_LU]
+  ^{:line 73} [^{:val 51} OpFCVT_D_S]
+  ^{:line 74} [^{:val 52} OpFCVT_D_W]
+  ^{:line 75} [^{:val 53} OpFCVT_D_WU]
+  ^{:line 76} [^{:val 54} OpFCVT_LU_D]
+  ^{:line 77} [^{:val 55} OpFCVT_LU_S]
+  ^{:line 78} [^{:val 56} OpFCVT_L_D]
+  ^{:line 79} [^{:val 57} OpFCVT_L_S]
+  ^{:line 80} [^{:val 58} OpFCVT_S_D]
+  ^{:line 81} [^{:val 59} OpFCVT_S_L]
+  ^{:line 82} [^{:val 60} OpFCVT_S_LU]
+  ^{:line 83} [^{:val 61} OpFCVT_S_W]
+  ^{:line 84} [^{:val 62} OpFCVT_S_WU]
+  ^{:line 85} [^{:val 63} OpFCVT_WU_D]
+  ^{:line 86} [^{:val 64} OpFCVT_WU_S]
+  ^{:line 87} [^{:val 65} OpFCVT_W_D]
+  ^{:line 88} [^{:val 66} OpFCVT_W_S]
+  ^{:line 89} [^{:val 67} OpFDIV_D]
+  ^{:line 90} [^{:val 68} OpFDIV_S]
+  ^{:line 91} [^{:val 69} OpFENCE]
+  ^{:line 92} [^{:val 70} OpFENCE_I]
+  ^{:line 93} [^{:val 71} OpFENCE_TSO]
+  ^{:line 94} [^{:val 72} OpFEQ_D]
+  ^{:line 95} [^{:val 73} OpFEQ_S]
+  ^{:line 96} [^{:val 74} OpFLD]
+  ^{:line 97} [^{:val 75} OpFLE_D]
+  ^{:line 98} [^{:val 76} OpFLE_S]
+  ^{:line 99} [^{:val 77} OpFLT_D]
+  ^{:line 100} [^{:val 78} OpFLT_S]
+  ^{:line 101} [^{:val 79} OpFLW]
+  ^{:line 102} [^{:val 80} OpFMADD_D]
+  ^{:line 103} [^{:val 81} OpFMADD_S]
+  ^{:line 104} [^{:val 82} OpFMAX_D]
+  ^{:line 105} [^{:val 83} OpFMAX_S]
+  ^{:line 106} [^{:val 84} OpFMIN_D]
+  ^{:line 107} [^{:val 85} OpFMIN_S]
+  ^{:line 108} [^{:val 86} OpFMSUB_D]
+  ^{:line 109} [^{:val 87} OpFMSUB_S]
+  ^{:line 110} [^{:val 88} OpFMUL_D]
+  ^{:line 111} [^{:val 89} OpFMUL_S]
+  ^{:line 112} [^{:val 90} OpFMV_D_X]
+  ^{:line 113} [^{:val 91} OpFMV_W_X]
+  ^{:line 114} [^{:val 92} OpFMV_X_D]
+  ^{:line 115} [^{:val 93} OpFMV_X_W]
+  ^{:line 116} [^{:val 94} OpFNMADD_D]
+  ^{:line 117} [^{:val 95} OpFNMADD_S]
+  ^{:line 118} [^{:val 96} OpFNMSUB_D]
+  ^{:line 119} [^{:val 97} OpFNMSUB_S]
+  ^{:line 120} [^{:val 98} OpFSD]
+  ^{:line 121} [^{:val 99} OpFSGNJN_D]
+  ^{:line 122} [^{:val 100} OpFSGNJN_S]
+  ^{:line 123} [^{:val 101} OpFSGNJX_D]
+  ^{:line 124} [^{:val 102} OpFSGNJX_S]
+  ^{:line 125} [^{:val 103} OpFSGNJ_D]
+  ^{:line 126} [^{:val 104} OpFSGNJ_S]
+  ^{:line 127} [^{:val 105} OpFSQRT_D]
+  ^{:line 128} [^{:val 106} OpFSQRT_S]
+  ^{:line 129} [^{:val 107} OpFSUB_D]
+  ^{:line 130} [^{:val 108} OpFSUB_S]
+  ^{:line 131} [^{:val 109} OpFSW]
+  ^{:line 132} [^{:val 110} OpJAL]
+  ^{:line 133} [^{:val 111} OpJALR]
+  ^{:line 134} [^{:val 112} OpLB]
+  ^{:line 135} [^{:val 113} OpLBU]
+  ^{:line 136} [^{:val 114} OpLD]
+  ^{:line 137} [^{:val 115} OpLH]
+  ^{:line 138} [^{:val 116} OpLHU]
+  ^{:line 139} [^{:val 117} OpLR_D]
+  ^{:line 140} [^{:val 118} OpLR_W]
+  ^{:line 141} [^{:val 119} OpLUI]
+  ^{:line 142} [^{:val 120} OpLW]
+  ^{:line 143} [^{:val 121} OpLWU]
+  ^{:line 144} [^{:val 122} OpMRET]
+  ^{:line 145} [^{:val 123} OpMUL]
+  ^{:line 146} [^{:val 124} OpMULH]
+  ^{:line 147} [^{:val 125} OpMULHSU]
+  ^{:line 148} [^{:val 126} OpMULHU]
+  ^{:line 149} [^{:val 127} OpMULW]
+  ^{:line 150} [^{:val 128} OpOR]
+  ^{:line 151} [^{:val 129} OpORI]
+  ^{:line 152} [^{:val 130} OpPREFETCH_I]
+  ^{:line 153} [^{:val 131} OpPREFETCH_R]
+  ^{:line 154} [^{:val 132} OpPREFETCH_W]
+  ^{:line 155} [^{:val 133} OpREM]
+  ^{:line 156} [^{:val 134} OpREMU]
+  ^{:line 157} [^{:val 135} OpREMUW]
+  ^{:line 158} [^{:val 136} OpREMW]
+  ^{:line 159} [^{:val 137} OpSB]
+  ^{:line 160} [^{:val 138} OpSC_D]
+  ^{:line 161} [^{:val 139} OpSC_W]
+  ^{:line 162} [^{:val 140} OpSD]
+  ^{:line 163} [^{:val 141} OpSFENCE_VMA]
+  ^{:line 164} [^{:val 142} OpSH]
+  ^{:line 165} [^{:val 143} OpSLL]
+  ^{:line 166} [^{:val 144} OpSLLI]
+  ^{:line 167} [^{:val 145} OpSLLIW]
+  ^{:line 168} [^{:val 146} OpSLLW]
+  ^{:line 169} [^{:val 147} OpSLT]
+  ^{:line 170} [^{:val 148} OpSLTI]
+  ^{:line 171} [^{:val 149} OpSLTIU]
+  ^{:line 172} [^{:val 150} OpSLTU]
+  ^{:line 173} [^{:val 151} OpSRA]
+  ^{:line 174} [^{:val 152} OpSRAI]
+  ^{:line 175} [^{:val 153} OpSRAIW]
+  ^{:line 176} [^{:val 154} OpSRAW]
+  ^{:line 177} [^{:val 155} OpSRET]
+  ^{:line 178} [^{:val 156} OpSRL]
+  ^{:line 179} [^{:val 157} OpSRLI]
+  ^{:line 180} [^{:val 158} OpSRLIW]
+  ^{:line 181} [^{:val 159} OpSRLW]
+  ^{:line 182} [^{:val 160} OpSUB]
+  ^{:line 183} [^{:val 161} OpSUBW]
+  ^{:line 184} [^{:val 162} OpSW]
+  ^{:line 185} [^{:val 163} OpUNIMP]
+  ^{:line 186} [^{:val 164} OpWFI]
+  ^{:line 187} [^{:val 165} OpXOR]
+  ^{:line 188} [^{:val 166} OpXORI]
+  ^{:line 189} [^{:val 167} opEnd])
+
+
+
+(go/var ^{:doc "opNames are the operations' names, the table's records' (the aq/rl suffixes dropped), by Op.\n"} opNames ^{:go/breaks [3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168]} (lit (array ... string) "invalid"
+    "ADD"
+    "ADDI"
+    "ADDIW"
+    "ADDW"
+    "AMOADD_D"
+    "AMOADD_W"
+    "AMOAND_D"
+    "AMOAND_W"
+    "AMOMAXU_D"
+    "AMOMAXU_W"
+    "AMOMAX_D"
+    "AMOMAX_W"
+    "AMOMINU_D"
+    "AMOMINU_W"
+    "AMOMIN_D"
+    "AMOMIN_W"
+    "AMOOR_D"
+    "AMOOR_W"
+    "AMOSWAP_D"
+    "AMOSWAP_W"
+    "AMOXOR_D"
+    "AMOXOR_W"
+    "AND"
+    "ANDI"
+    "AUIPC"
+    "BEQ"
+    "BGE"
+    "BGEU"
+    "BLT"
+    "BLTU"
+    "BNE"
+    "CSRRC"
+    "CSRRCI"
+    "CSRRS"
+    "CSRRSI"
+    "CSRRW"
+    "CSRRWI"
+    "DIV"
+    "DIVU"
+    "DIVUW"
+    "DIVW"
+    "DRET"
+    "EBREAK"
+    "ECALL"
+    "FADD_D"
+    "FADD_S"
+    "FCLASS_D"
+    "FCLASS_S"
+    "FCVT_D_L"
+    "FCVT_D_LU"
+    "FCVT_D_S"
+    "FCVT_D_W"
+    "FCVT_D_WU"
+    "FCVT_LU_D"
+    "FCVT_LU_S"
+    "FCVT_L_D"
+    "FCVT_L_S"
+    "FCVT_S_D"
+    "FCVT_S_L"
+    "FCVT_S_LU"
+    "FCVT_S_W"
+    "FCVT_S_WU"
+    "FCVT_WU_D"
+    "FCVT_WU_S"
+    "FCVT_W_D"
+    "FCVT_W_S"
+    "FDIV_D"
+    "FDIV_S"
+    "FENCE"
+    "FENCE_I"
+    "FENCE_TSO"
+    "FEQ_D"
+    "FEQ_S"
+    "FLD"
+    "FLE_D"
+    "FLE_S"
+    "FLT_D"
+    "FLT_S"
+    "FLW"
+    "FMADD_D"
+    "FMADD_S"
+    "FMAX_D"
+    "FMAX_S"
+    "FMIN_D"
+    "FMIN_S"
+    "FMSUB_D"
+    "FMSUB_S"
+    "FMUL_D"
+    "FMUL_S"
+    "FMV_D_X"
+    "FMV_W_X"
+    "FMV_X_D"
+    "FMV_X_W"
+    "FNMADD_D"
+    "FNMADD_S"
+    "FNMSUB_D"
+    "FNMSUB_S"
+    "FSD"
+    "FSGNJN_D"
+    "FSGNJN_S"
+    "FSGNJX_D"
+    "FSGNJX_S"
+    "FSGNJ_D"
+    "FSGNJ_S"
+    "FSQRT_D"
+    "FSQRT_S"
+    "FSUB_D"
+    "FSUB_S"
+    "FSW"
+    "JAL"
+    "JALR"
+    "LB"
+    "LBU"
+    "LD"
+    "LH"
+    "LHU"
+    "LR_D"
+    "LR_W"
+    "LUI"
+    "LW"
+    "LWU"
+    "MRET"
+    "MUL"
+    "MULH"
+    "MULHSU"
+    "MULHU"
+    "MULW"
+    "OR"
+    "ORI"
+    "PREFETCH_I"
+    "PREFETCH_R"
+    "PREFETCH_W"
+    "REM"
+    "REMU"
+    "REMUW"
+    "REMW"
+    "SB"
+    "SC_D"
+    "SC_W"
+    "SD"
+    "SFENCE_VMA"
+    "SH"
+    "SLL"
+    "SLLI"
+    "SLLIW"
+    "SLLW"
+    "SLT"
+    "SLTI"
+    "SLTIU"
+    "SLTU"
+    "SRA"
+    "SRAI"
+    "SRAIW"
+    "SRAW"
+    "SRET"
+    "SRL"
+    "SRLI"
+    "SRLIW"
+    "SRLW"
+    "SUB"
+    "SUBW"
+    "SW"
+    "UNIMP"
+    "WFI"
+    "XOR"
+    "XORI"))
+
+
+
+(go/var ^{:doc "opByName is the operation of a table name (dectab's rows name their operation), made by decode.go's init.\n"} opByName (lit (map string Op)))
+
+^{:go/end 370} (go/method String ^string [^Op o]
+  (when (< (conv int o) (len opNames))
+    (return (aget opNames o)))
+
+  (fmt/Sprintf "Op(%d)" (conv int o)))
+
+
+
+
+
+
+
+
+(go/type Inst "Inst is a decoded or lowered instruction: its operation and slots, as the 32-bit instruction's operands name them (Rd,\nRs1, Rs2, Rs3: register numbers, x or f by the operation; Imm the immediate as the operation uses it: a branch's or\njump's byte offset, LUI's and AUIPC's 20 bits, a load's or store's displacement, a shift amount, a CSR's number; Imm2 a\nCSR*I's 5-bit immediate; Rm the rounding mode field, 7 DYN; Pred and Succ a fence's sets), Aq and Rl an atomic's ordering\nbits, Size its length in bytes (2 for a compressed instruction) and Rec the table's record it came from (the compressed\none's, for the coverage).\n" (struct
+    ^{:line 379 :tag Op} Op
+    ^{:line 380 :tag uint8} Rd ^uint8 Rs1 ^uint8 Rs2
+    ^{:line 381 :tag uint8} Rs3 ^uint8 Rm
+    ^{:line 382 :tag uint8} Pred ^uint8 Succ
+    ^{:line 383 :tag bool} Aq ^bool Rl
+    ^{:line 384 :tag uint8} Size
+    ^{:line 385 :tag int64} Imm ^int64 Imm2
+    ^{:line 386 :tag uint16} Rec))
+
+
+
+
+^{:go/end 393} (go/method Key "Key is the instruction as forms-check compares a form's lowering with a word's decoding: every slot (the record too: a\nform names the record its word decodes to).\n" ^string [^{:tag (* Inst)} in]
+  (fmt/Sprintf "%v rec=%s rd=%d rs1=%d rs2=%d rs3=%d rm=%d pred=%d succ=%d aq=%v rl=%v size=%d imm=%d imm2=%d" (.-Op in) (recName (.-Rec in)) (.-Rd in) (.-Rs1 in) (.-Rs2 in) (.-Rs3 in) (.-Rm in) (.-Pred in) (.-Succ in) (.-Aq in) (.-Rl in) (.-Size in) (.-Imm in) (.-Imm2 in)))
+
+
+
+^{:go/end 398} (go/method Name "Name is the instruction's name for the coverage: its record's assembly mnemonic (c.addi, amoadd.w.aqrl, fadd.d).\n" ^string [^{:tag (* Inst)} in]
+  (recMnemonic (.-Rec in)))
+
+
+
+(go/var ^{:doc "Families are the families' names, in order.\n"} Families (lit (slice string) "alu" "mul" "branch" "ldst" "atomic" "csr" "fence" "system" "fp" "fpldst" "fpcvt" "fpmove"))
+
+
+^{:go/breaks [[8 432]] :go/end 433} (go/method Family "Family is the instruction's family (the coverage's, the injected faults' and the reports').\n" ^string [^{:tag (* Inst)} in]
+  (switch (.-Op in)
+    (case [OpMUL OpMULH OpMULHSU OpMULHU OpMULW OpDIV OpDIVU OpDIVUW OpDIVW OpREM OpREMU OpREMUW OpREMW]
+      (return "mul"))
+    (case [OpBEQ OpBNE OpBLT OpBGE OpBLTU OpBGEU OpJAL OpJALR]
+      (return "branch"))
+    (case [OpLB OpLBU OpLH OpLHU OpLW OpLWU OpLD OpSB OpSH OpSW OpSD]
+      (return "ldst"))
+    (case [OpCSRRW OpCSRRS OpCSRRC OpCSRRWI OpCSRRSI OpCSRRCI]
+      (return "csr"))
+    (case [OpFENCE OpFENCE_I OpFENCE_TSO OpPREFETCH_I OpPREFETCH_R OpPREFETCH_W]
+      (return "fence"))
+    (case [OpECALL OpEBREAK OpUNIMP OpMRET OpSRET OpDRET OpWFI OpSFENCE_VMA]
+      (return "system"))
+    (case [OpFLW OpFLD OpFSW OpFSD]
+      (return "fpldst"))
+    (case [OpFMV_X_W OpFMV_W_X OpFMV_X_D OpFMV_D_X OpFSGNJ_S OpFSGNJN_S OpFSGNJX_S OpFSGNJ_D OpFSGNJN_D OpFSGNJX_D OpFCLASS_S OpFCLASS_D]
+      (return "fpmove")))
+
+  (when (or (and (>= (.-Op in) OpAMOADD_D) (<= (.-Op in) OpAMOXOR_W)) (== (.-Op in) OpLR_D) (== (.-Op in) OpLR_W) (== (.-Op in) OpSC_D) (== (.-Op in) OpSC_W))
+    (return "atomic"))
+
+  (when (and (>= (.-Op in) OpFCVT_D_L) (<= (.-Op in) OpFCVT_W_S))
+    (return "fpcvt"))
+
+  (when (isFP (.-Op in))
+    (return "fp"))
+
+  "alu")
+
+
+
+^{:go/end 439} (go/func isFP "isFP reports an F or D operation (the names F...).\n" ^bool [^Op o]
+  (let [n (aget opNames o)]
+    (and (> (len n) 1) (== (aget n 0) \F) (!= o OpFENCE) (!= o OpFENCE_I) (!= o OpFENCE_TSO))))
