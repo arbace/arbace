@@ -164,7 +164,7 @@ fn ns_name(k: DefKind) -> &'static str {
 }
 
 /// RF7: a type as data, for std's defaults, aliases and supertraits: `(param I "N")`, `(prim "u8")`, `(adt "PATH" [ARGS])`,
-/// `(tuple [..])`, `(ref "'a" MUT T)`, `(ptr MUT T)`, `(slice T)`, `(array T "LEN")`, `(projection "PATH" [ARGS])`, `(never)`,
+/// `(tuple [..])`, `(ref "'a" MUT T)`, `(ptr MUT T)`, `(slice T)`, `(array T "LEN")` (`(array T "LEN" "TEXT")` when LEN is an unevaluated constant's value), `(projection "PATH" [ARGS])`, `(never)`,
 /// else `(text "...")`; arguments as types, `(lt "'a")` or `(const "TEXT")`
 fn sty<'tcx>(tcx: TyCtxt<'tcx>, t: rustc_middle::ty::Ty<'tcx>) -> String {
     use rustc_middle::ty;
@@ -191,7 +191,12 @@ fn sty<'tcx>(tcx: TyCtxt<'tcx>, t: rustc_middle::ty::Ty<'tcx>) -> String {
                     .try_normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), ty::Unnormalized::new_wip(n))
                     .ok()
                     .and_then(|c| c.try_to_target_usize(tcx));
-                format!("(array {} {})", sty(tcx, e), q(&v.map(|v| v.to_string()).unwrap_or_else(|| n.to_string())))
+                match (v, n.kind()) {
+                    // queue 600g (const-len-text): an unevaluated constant (1.99.1: ConstKind::Alias, the former Unevaluated) that evaluates keeps its text too, `(array T "VALUE" "TEXT")`
+                    // (rustc prints a FnDef's signature with it: `[u8; core::::num::{impl#8}::to_ne_bytes::{constant#0}]`)
+                    (Some(v), ty::ConstKind::Alias(..)) => format!("(array {} {} {})", sty(tcx, e), q(&v.to_string()), q(&n.to_string())),
+                    _ => format!("(array {} {})", sty(tcx, e), q(&v.map(|v| v.to_string()).unwrap_or_else(|| n.to_string()))),
+                }
             }
         },
         ty::Alias(_, ty::AliasTy { kind: ty::Projection { def_id }, args: aa, .. }) => format!("(projection {} [{}])", q(&def_path(tcx, def_id)), args(aa)),

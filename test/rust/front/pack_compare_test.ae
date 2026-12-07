@@ -8,7 +8,7 @@
   (:require [arbace.rust.front.build-run :as br] [arbace.rust.front.passes :as passes] [arbace.rust.front.mono :as mono]
             [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.resolve :as resolve]
             [arbace.rust.back.codegen :as cg] [arbace.rust.back.check :as chk] [arbace.rust.front.lib-unit :as lu]
-            [arbace.rust.front.core-check :as cc]))
+            [arbace.rust.front.core-check :as cc] [arbace.rust.front.build :as build]))
 
 ;; C1's drop glue (doc/rust/FRONTEND-SURVEY.md, "C1's drop glue"): codegen's drop terminators as rustc writes them, each body's
 ;; LLVM forms against std's IR's (the pinned build, test/rust/runtime/ir.sha256), after RF3's normalizer
@@ -79,6 +79,14 @@
              (br/pack-compare (st "/rustc/0123abcd/library/alloc/src/x.rs:1:2: 1:5" '(scalar 1 1)) (st "alloc/src/x.rs:1:2: 1:5" '(scalar 1 1))) [:equal])
       (check "negative: the closure's span at another column"
              (br/pack-compare (st "library/alloc/src/x.rs:1:2: 1:6" '(scalar 1 1)) (st "alloc/src/x.rs:1:2: 1:5" '(scalar 1 1))) :differs)
+      (check "a vendored crate's closure span under library/vendor/ against Cargo's ./vendor/ (600i: hashbrown's)"
+             (br/pack-compare (st "library/vendor/hashbrown-0.17.1/src/raw.rs:1:2: 1:5" '(scalar 1 1)) (st "./vendor/hashbrown-0.17.1/src/raw.rs:1:2: 1:5" '(scalar 1 1))) [:equal])
+      (check "negative: a vendored crate's closure span under another tree's library/ (the host's review)"
+             (br/pack-compare (st "/home/u/proj/library/vendor/hashbrown-0.17.1/src/raw.rs:1:2: 1:5" '(scalar 1 1)) (st "./vendor/hashbrown-0.17.1/src/raw.rs:1:2: 1:5" '(scalar 1 1))) :differs)
+      (check "a vendored crate's closure span under the remap's /rustc/COMMIT/library/"
+             (br/pack-compare (st "/rustc/0123abcd/library/vendor/hashbrown-0.17.1/src/raw.rs:1:2: 1:5" '(scalar 1 1)) (st "./vendor/hashbrown-0.17.1/src/raw.rs:1:2: 1:5" '(scalar 1 1))) [:equal])
+      (check "negative: a vendored crate's closure span in another package"
+             (br/pack-compare (st "library/vendor/libc-0.2.0/src/raw.rs:1:2: 1:5" '(scalar 1 1)) (st "./vendor/hashbrown-0.17.1/src/raw.rs:1:2: 1:5" '(scalar 1 1))) :differs)
       (check "negative: the closure's span in another crate's tree"
              (br/pack-compare (st "library/core/src/x.rs:1:2: 1:5" '(scalar 1 1)) (st "alloc/src/x.rs:1:2: 1:5" '(scalar 1 1))) :differs)
       (check "negative: the marked scalar of another value"
@@ -180,7 +188,14 @@
     (check "generic-zst?: PhantomData<T>" (#'br/generic-zst? [:adt "core::marker::PhantomData" [[:param 0 "T"]]]) true)
     (check "generic-zst?: a tuple of PhantomData<T>" (#'br/generic-zst? [:tuple [[:adt "core::marker::PhantomData" [[:param 0 "T"]]]]]) true)
     (check "negative: generic-zst? of another ADT of T" (#'br/generic-zst? [:adt "core::mem::manually_drop::ManuallyDrop" [[:param 0 "T"]]]) false)
-    (check "negative: generic-zst? of [T; 0] (its alignment T's)" (#'br/generic-zst? [:array [:param 0 "T"] [:cval "0"]]) false)
+    ;; queue 600c (slice 38c): `[T; 0]` is a ZST in the generic body: RemoveZsts' trivially_zst (remove_zsts.rs) answers Some(true)
+    ;; for an array of length 0 before layout_of, whatever T's alignment (AlignedStorage::new's `_1 = []`, the record's `const <zst>`)
+    (check "generic-zst? of [T; 0] (remove_zsts.rs' trivially_zst, before layout_of)" (#'br/generic-zst? [:array [:param 0 "T"] [:cval "0"]]) true)
+    (check "negative: generic-zst? of [T; 1]" (#'br/generic-zst? [:array [:param 0 "T"] [:cval "1"]]) false)
+    (check "negative: generic-zst? of [T; N]" (#'br/generic-zst? [:array [:param 0 "T"] [:cparam 1 "N"]]) false)
+    ;; a library closure without upvars: layout_of its upvars' empty tuple, size 0 at any arguments
+    (check "generic-zst?: a library closure without upvars" (#'br/generic-zst? [:closure "core::x::f::{closure#0}" [:fnsig [] [:tuple []]] [[:param 0 "T"]] [:upvars] :fn]) true)
+    (check "negative: generic-zst? of a library closure capturing a T" (#'br/generic-zst? [:closure "core::x::f::{closure#0}" [:fnsig [] [:tuple []]] [[:param 0 "T"]] [:upvars [:param 0 "T"]] :fn]) false)
     ;; queue 493: a fn pointer type's elided lifetimes its own binder's (Argument's `formatter: unsafe fn(NonNull<()>, &mut
     ;; Formatter<'_>)`, the record's `for<'a, 'b> unsafe fn(..)`), kept by the body's erasure
     (let [r {:kind :ref :lifetime nil :mt {:mutbl true :ty {:kind :tup :elts []}}}
@@ -244,7 +259,24 @@
       ;; (`result |= ..` assigned in a loop, then `_0 = copy result`) keeps its local, as std's IR allocates it
       (let [o2 (update-in o [:blocks 1 :stmts] #(into ['(assign (place 1) (binop "BitOr" (copy (place 1)) (const "const 1_i8" (ty "i8" (int "i8")) (scalar 1 1))))] %))]
         (check "rust-c6c: the return rule leaves a local assigned twice" (contains? (second (#'br/o0-normalize o2)) :nrvo) false)
-        (check "rust-c6c control: an SSA local (the call's destination alone) is renamed" (contains? (second (#'br/o0-normalize o)) :nrvo) true)))
+        (check "rust-c6c control: an SSA local (the call's destination alone) is renamed" (contains? (second (#'br/o0-normalize o)) :nrvo) true))
+      ;; queue 600i: compute_copy_classes renames a source a shared borrow of a Freeze type leaves SSA (hashbrown's
+      ;; insert_tagged_at_index: its Bucket borrowed for write's &self, then returned)
+      (let [ri '(ty "&i8" (ref (ty "i8" (int "i8")) false))
+            callg (list 'const "g" '(ty "fn(&i8) {g}" (fndef "g" [])) '(zst))
+            rb {:args 0 :locals [{:ty i8} {:ty ri} {:ty unit}] :debug []
+                :blocks [{:cleanup false :stmts [] :term (list 'call callr [] '(place 0) 1 '(continue))}
+                         {:cleanup false :stmts ['(assign (place 1) (ref :shared (place 0)))] :term (list 'call callg '[(move (place 1))] '(place 2) 2 '(continue))}
+                         {:cleanup false :stmts [] :term '(return)}]}
+            ob {:args 0 :locals [{:ty i8} {:ty i8} {:ty ri} {:ty unit}] :debug []
+                :blocks [{:cleanup false :stmts [] :term (list 'call callr [] '(place 1) 1 '(continue))}
+                         {:cleanup false :stmts ['(assign (place 2) (ref :shared (place 1)))] :term (list 'call callg '[(move (place 2))] '(place 3) 2 '(continue))}
+                         {:cleanup false :stmts ['(assign (place 0) (use (copy (place 1))))] :term '(return)}]}]
+        (check "600i: the source shared-borrowed, of a Freeze type, renamed _0" (binding [br/*freeze-ty?* (constantly true)] (br/pack-compare ob rb)) [:equal-o0 "locals,nrvo"])
+        (check "600i negative: not Freeze, the shared borrow makes it not SSA" (binding [br/*freeze-ty?* (constantly false)] (br/pack-compare ob rb)) :differs)
+        (check "600i negative: the source mutably borrowed"
+               (binding [br/*freeze-ty?* (constantly true)]
+                 (br/pack-compare (assoc-in ob [:blocks 1 :stmts 0] '(assign (place 2) (ref :mut (place 1)))) (assoc-in rb [:blocks 1 :stmts 0] '(assign (place 1) (ref :mut (place 0)))))) :differs)))
     ;; queue 448: SizedTypeProperties' constants evaluated at the instance (sized-const-eval, a stub layout), the record's LAYOUT
     ;; allocation compared by its bytes
     (let [usz '(ty "usize" (uint "usize"))
@@ -266,6 +298,20 @@
             ours-l (assoc-in (ev (body (uc "LAYOUT" lay))) [:locals 0 :ty] lay)]
         (check "SizedTypeProperties::LAYOUT at String: its bytes (align, then size) against the record's allocation" (br/pack-compare ours-l rec-l) [:equal])
         (check "negative: another type's LAYOUT" (br/pack-compare ours-l (assoc-in rec-l [:alloc-data 0 1 :bytes] "08000000000000002000000000000000")) :differs))
+      ;; queue 600c (board 600c-4): a record's allocation none of whose bytes is initialized (`const { MaybeUninit::<u8>::uninit() }`,
+      ;; the pack writing its byte 00) is ours `(undef)`; one whose byte is initialized stays its bytes
+      (let [rec-u (fn [init] (assoc (body (list 'const "const core::slice::sort::stable::AlignedStorage::<i32, 4096>::new::{constant#0}" usz '(indirect alloc9 0)))
+                                    :alloc-data [["alloc9" {:kind :memory :align 1 :mutable false :bytes "00" :init init :relocs []}]]))
+            ours-u (body (list 'const "const core::slice::sort::stable::AlignedStorage::<i32, 4096>::new::{constant#0}" usz '(undef)))]
+        (check "an uninitialized allocation of the record against ours (undef)" (br/pack-compare ours-u (rec-u "0")) [:equal])
+        (check "negative: an initialized zero byte is not (undef)" (br/pack-compare ours-u (rec-u "1")) :differs))
+      ;; queue 600c (board 600c-5): a static's constant by its text, the crate's number, index and hash aside, its value the static's
+      ;; pointer (ours `(static-ptr N)`, the record's `(ptr allocN 0 8)`)
+      (let [st (fn [def v] (body (list 'const (str "const <static(" def "::unicode::unicode_data::white_space::WHITESPACE_MAP))>") usz v)))]
+        (check "a static's constant: ours (static-ptr) against the record's pointer to its allocation"
+               (br/pack-compare (st "DefId(0:? ~ core[????]" '(static-ptr 28)) (st "DefId(2:56765 ~ core[f4c9]" '(ptr alloc244 0 8))) [:equal])
+        (check "negative: another crate's static of that path"
+               (br/pack-compare (st "DefId(0:? ~ alloc[????]" '(static-ptr 28)) (st "DefId(2:56765 ~ core[f4c9]" '(ptr alloc244 0 8))) :differs))
       (let [isz '(ty "isize" (int "isize"))
             lc (fn [p id] (list 'const (str "const " p) isz (with-meta (list 'unevaluated id [] nil) {:nc [p []]})))
             rec-u (body (list 'const "const core::cell::UNUSED" isz '(scalar 0 8)))]
@@ -466,7 +512,174 @@
                     (br/pack-compare (dropb '(place 1 (deref)) nil) (dropb '(place 1 (deref)) glue))) 2 nil)
              :drop)
       (check "negative: a body that differs otherwise keeps its own reason"
-             (binding [br/*drop-glue-at-run?* no-run] (br/pack-compare (assoc-in o [:locals 1 :ty] unit) r)) :differs))
+             (binding [br/*drop-glue-at-run?* no-run] (br/pack-compare (assoc-in o [:locals 1 :ty] unit) r)) :differs)
+      ;; queue 600e (board 600e-17): the default *drop-glue-at-run?* asks runtime-body's place type (drop-place-ty) of our drop of
+      ;; the same place: Adapter::write_str's `self.error = Err(e)`, the drop of `(*_1).1` (a field whose projection carries its
+      ;; type), equal; the record's place form its ADT by DefId, ours by path, matched by their shape
+      (let [rt '(ty "&mut S" (ref (ty "S" (adt "S" "S" [])) true))
+            ;; (queue 600e: an unknown type form for the control: form->ty now reads a field's type form without :tc)
+            ours (fn [tc?] (-> (dropb (list 'place 1 '(deref) (list 'field 1 (if tc? (with-meta st {:tc [:adt "alloc::string::String" []]}) '(ty "?" (other ":err"))))) nil)
+                               (assoc-in [:locals 1 :ty] (with-meta rt {:tc [:ref [:re-erased] true [:adt "S" []]]}))))
+            rec (fn [tc?] (-> (dropb (list 'place 1 '(deref) (list 'field 1 (if tc? st '(ty "?" (other ":err"))))) glue) (assoc-in [:locals 1 :ty] rt)))]
+        (check "600e-17: a projected field place's drop whose type runtime-body derives: its glue at the run, equal"
+               (first (br/pack-compare (ours true) (rec true))) :equal)
+        (check "600e-17 control: the field's type not known: refused, waiting on the glue"
+               (nth (br/pack-compare (ours false) (rec false)) 2 nil) :drop)))
+    ;; queue 600e (census vectors): a named library constant whose whole value has a pointer (io::Error::WRITE_ALL_EOF in
+    ;; io::Write::write_all), ours left unevaluated and marked :whole by the plan, the record's its pointer: equal by its text
+    (let [et '(ty "std::io::Error" (adt "std::io::Error" "core::io::error::Error" []))
+          body (fn [v] {:args 1 :locals [{:ty et} {:ty et}] :debug []
+                        :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const "const std::io::Error::WRITE_ALL_EOF" et v)))]
+                                  :term '(return)}]})
+          ;; (queue 600e, the host's review batch C, 1: compared by value, the plan's evaluation (the mark's value, whole-tree's)
+          ;; against the record's allocation graph: alloc101 the SimpleMessage {message: &str, kind: WriteZero (23)}, its padding
+          ;; uninit, its pointer to alloc98's bytes)
+          msg (vec (.getBytes "failed to write whole buffer" "UTF-8"))
+          sm (fn [kind] (vec (concat [0 0 0 0 0 0 0 0] [28 0 0 0 0 0 0 0] [kind 0 0 0 0 0 0 0])))
+          ours-v (fn [kind text] (br/whole-tree {:bytes [0 0 0 0 0 0 0 0] :relocs [[0 "allocW1"]]}
+                                               {"allocW1" {:bytes (sm kind) :relocs [[0 "allocW2"]] :init (vec (concat (repeat 17 1) (repeat 7 0)))}
+                                                "allocW2" {:bytes (vec (.getBytes text "UTF-8")) :relocs []}}))
+          uv (fn [whole] (cond-> (with-meta '(unevaluated "core::io::error::{impl#1}::WRITE_ALL_EOF" [] nil)
+                                   {:nc ["core::io::error::{impl#1}::WRITE_ALL_EOF" []]})
+                           whole (vary-meta assoc :whole whole)))
+          rec (assoc (body '(ptr alloc101 0 8))
+                     :alloc-data [["alloc101" {:kind :memory :align 8 :mutable false :bytes "00000000000000001c000000000000001700000000000000"
+                                               :init "111111111111111110000000" :relocs [[0 "alloc98"]]}]
+                                  ["alloc98" {:kind :memory :align 1 :mutable false :bytes "6661696c656420746f2077726974652077686f6c6520627566666572"
+                                              :init "1111111111111111111111111111" :relocs []}]])]
+      (check "600e (vectors): a constant the run evaluates whole, its value the record's (bytes, init, the relocation's target): equal"
+             (first (br/pack-compare (body (uv (ours-v 23 "failed to write whole buffer"))) rec)) :equal)
+      (check "600e (vectors) negative (the host's counterexample): another kind byte (3) in the SimpleMessage: differs"
+             (br/pack-compare (body (uv (ours-v 3 "failed to write whole buffer"))) rec) :differs)
+      (check "600e (vectors) negative (the host's counterexample): the relocation's target another message: differs"
+             (br/pack-compare (body (uv (ours-v 23 "failed to write whole bufxer"))) rec) :differs)
+      (check "600e (vectors) negative: marked without a value kept (the old mark): differs"
+             (br/pack-compare (body (uv true)) rec) :differs)
+      (check "600e (vectors) negative: the record's pointer against a record-less allocation graph: differs"
+             (br/pack-compare (body (uv (ours-v 23 "failed to write whole buffer"))) (dissoc rec :alloc-data)) :differs)
+      (check "600e (vectors) control: the same constant not marked (the plan could not evaluate it): differs"
+             (br/pack-compare (body (uv nil)) rec) :differs))
+    ;; queue 600k: a memory constant the record reads in place, `(indirect allocN 0)`, against ours marked :whole by the plan, by
+    ;; value: hashbrown's RawTableInner::NEW (32 bytes, ctrl at 0 pointing to Group::static_empty's sixteen 0xff tags) and the
+    ;; generic `RawTable::<T, A>::TABLE_LAYOUT` at `(u32, ())` ({size 4, ctrl_align 16}, no pointer)
+    (let [ity '(ty "hashbrown::raw::RawTableInner" (adt "hashbrown::raw::RawTableInner" "hashbrown::raw::RawTableInner" []))
+          lty '(ty "hashbrown::raw::TableLayout" (adt "hashbrown::raw::TableLayout" "hashbrown::raw::TableLayout" []))
+          body (fn [text t v] {:args 0 :locals [{:ty t}] :debug []
+                               :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const text t v)))] :term '(return)}]})
+          nw "const hashbrown::raw::RawTableInner::NEW"
+          tl "const hashbrown::raw::RawTable::<(u32, ())>::TABLE_LAYOUT"
+          new-v (fn [off tag] (br/whole-tree {:bytes (vec (repeat 32 0)) :init (vec (repeat 32 1)) :relocs [[off "allocW1"]]}
+                                             {"allocW1" {:bytes (vec (repeat 16 tag)) :init (vec (repeat 16 1)) :relocs []}}))
+          tl-v (fn [align] (br/whole-tree {:bytes (vec (concat [4 0 0 0 0 0 0 0] [align 0 0 0 0 0 0 0])) :init (vec (repeat 16 1)) :relocs []} {}))
+          uv (fn [id nc whole] (cond-> (with-meta (list 'unevaluated id [] nil) {:nc nc}) whole (vary-meta assoc :whole whole)))
+          new-uv (partial uv "135" ["hashbrown::raw::{impl#11}::NEW" []])
+          tl-uv (partial uv "68" ["hashbrown::raw::{impl#8}::TABLE_LAYOUT" [[:tuple [[:uint "u32"] [:tuple []]]] [:adt "alloc::alloc::Global" []]]])
+          new-rec (assoc (body nw ity '(indirect alloc117 0))
+                         :alloc-data [["alloc117" {:kind :memory :align 8 :mutable false :bytes (apply str (repeat 64 "0")) :init (apply str (repeat 32 "1"))
+                                                   :relocs [[0 "alloc128"]]}]
+                                      ["alloc128" {:kind :memory :align 16 :mutable false :bytes (apply str (repeat 32 "f")) :init (apply str (repeat 16 "1")) :relocs []}]])
+          tl-rec (assoc (body tl lty '(indirect alloc324 0))
+                        :alloc-data [["alloc324" {:kind :memory :align 8 :mutable false :bytes "04000000000000001000000000000000" :init "1111111111111111" :relocs []}]])]
+      (check "600k (vectors): RawTableInner::NEW read in place, our whole value the record's allocation (bytes, init, its pointer's target): equal"
+             (first (br/pack-compare (body nw ity (new-uv (new-v 0 255))) new-rec)) :equal)
+      (check "600k (vectors) negative: the pointer's target other tags (0x80, DELETED): differs"
+             (br/pack-compare (body nw ity (new-uv (new-v 0 128))) new-rec) :differs)
+      (check "600k (vectors) negative: the pointer at another offset (8): differs"
+             (br/pack-compare (body nw ity (new-uv (new-v 8 255))) new-rec) :differs)
+      (check "600k (vectors) control: NEW not marked (the plan could not evaluate it): differs"
+             (br/pack-compare (body nw ity (new-uv nil)) new-rec) :differs)
+      (check "600k (vectors): RawTable::<(u32, ())>::TABLE_LAYOUT at the instance's arguments, its value the record's: equal"
+             (first (br/pack-compare (body tl lty (tl-uv (tl-v 16))) tl-rec)) :equal)
+      (check "600k (vectors) negative: ctrl_align 8 (Group::WIDTH not taken): differs"
+             (br/pack-compare (body tl lty (tl-uv (tl-v 8))) tl-rec) :differs)
+      (check "600k (vectors) negative: our value against the record's constant of another text (TABLE_LAYOUT at (String, usize)): differs"
+             (br/pack-compare (body tl lty (tl-uv (tl-v 16))) (assoc tl-rec :blocks (:blocks (body "const hashbrown::raw::RawTable::<(std::string::String, usize)>::TABLE_LAYOUT" lty '(indirect alloc324 0))))) :differs)
+      (check "600k (vectors) control: TABLE_LAYOUT not marked: differs"
+             (br/pack-compare (body tl lty (tl-uv nil)) tl-rec) :differs))
+    ;; queue 600k (vectors): eval-promoted's borrow of a field through a pointer (`_2 = &((*_1).1)`, hashbrown's sse2 static_empty's
+    ;; `&ALIGNED_TAGS.tags` through its promoted `&ALIGNED_TAGS`): the pointer at the field's offset in the pointee's layout, its
+    ;; allocation kept; the field at 0 keeps the offset 0; without the pointee's layout, refused
+    (let [st '(ty "S" (adt "S" "S" []))
+          pst (list 'ty "&S" (list 'ref st false))
+          fty '(ty "[u8; 16]" (array (ty "u8" (uint "u8")) "16"))
+          pf (list 'ty "&[u8; 16]" (list 'ref fty false))
+          body (fn [fi] {:args 1 :locals [{:ty pf} {:ty pst} {:ty pf}]
+                         :blocks [{:cleanup false
+                                   :stmts [(list 'assign '(place 2) (list 'ref :shared (list 'place 1 '(deref) (list 'field fi fty))))
+                                           '(assign (place 0) (use (copy (place 2))))]
+                                   :term '(return)}]})
+          lay (fn [t] (if (= st t) {:size 32 :align 16 :fields [0 16]} (throw (ex-info "no layout" {}))))
+          ev (fn [fi lay] (binding [br/*arg-values* [{:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 "alloc7"]]}]]
+                            (try (select-keys (br/eval-promoted (body fi) nil nil nil nil nil lay nil true) [:bytes :relocs])
+                                 (catch Exception e (.getMessage e)))))]
+      (check "600k (vectors): &(*p).1 through a pointer: the pointer at the field's offset, 16, its allocation kept"
+             (ev 1 lay) {:bytes [16 0 0 0 0 0 0 0] :relocs [[0 "alloc7"]]})
+      (check "600k (vectors): &(*p).0, the pointer at 0"
+             (ev 0 lay) {:bytes [0 0 0 0 0 0 0 0] :relocs [[0 "alloc7"]]})
+      (check "600k (vectors) negative: the pointee's layout unknown: refused"
+             (ev 1 (fn [_] (throw (ex-info "no layout" {})))) "promoted: a borrowed field without its pointee's layout"))
+    ;; queue 600e (threads' census): a closure's unique capture of `_1` (ours `&uniq`, MutBorrowKind::ClosureCapture) against
+    ;; the record's `mut`, the helper's writing of every mutable borrow kind: equal; a shared borrow stays a difference (a plain
+    ;; local borrowed: InstSimplify's simplify_ref_deref leaves it)
+    (let [rt '(ty "&mut i32" (ref (ty "i32" (int "i32")) true))
+          body (fn [k] {:args 1 :locals [{:ty rt} {:ty '(ty "i32" (int "i32"))}] :debug []
+                        :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'ref k '(place 1)))] :term '(return)}]})]
+      (check "600e (threads): a unique capture's borrow against the record's mut: equal"
+             (first (br/pack-compare (body :unique) (body :mut))) :equal)
+      (check "600e (threads) control: a shared borrow against the record's mut: differs"
+             (br/pack-compare (body :shared) (body :mut)) :differs))
+    ;; queue 600e (threads' census): a reference to a static (count_is_zero's `&GLOBAL_PANIC_COUNT`), ours our allocation 10 whose
+    ;; text names the static, the record's alloc348 whose :alloc-data names it by DefId: the same static, equal; another static
+    ;; of the same type in the record differs
+    (let [rt '(ty "&std::sync::atomic::Atomic<usize>" (ref (ty "std::sync::atomic::Atomic<usize>" (adt "std::sync::atomic::Atomic" [(ty "usize" (uint "usize"))])) false))
+          body (fn [text v] {:args 0 :locals [{:ty rt}] :debug []
+                             :blocks [{:cleanup false :stmts [(list 'assign '(place 0) (list 'use (list 'const text rt v)))] :term '(return)}]})
+          ours (assoc (body "const {alloc10: &std::sync::atomic::Atomic<usize>}" '(static-ptr 10))
+                      :alloc-texts {10 "\nalloc10 (static: panicking::panic_count::GLOBAL_PANIC_COUNT, size: 8, align: 8) {\n    00 00 00 00 00 00 00 00 │ ........\n}\n"})
+          rec (fn [path] (assoc (body "const {alloc348: &std::sync::atomic::Atomic<usize>}" '(ptr alloc348 0 8))
+                                :alloc-data [["alloc348" {:kind :static :symbol "_R" :def (str "DefId(1:7185 ~ std[9a0b]::" path ")")}]]))]
+      (check "600e (threads): a static's reference by its allocation, ours and the record's numbers apart: equal"
+             (first (br/pack-compare ours (rec "panicking::panic_count::GLOBAL_PANIC_COUNT"))) :equal)
+      (check "600e (threads) control: the record's reference to another static of the type: differs"
+             (br/pack-compare ours (rec "panicking::panic_count::LOCAL_PANIC_COUNT")) :differs)
+      ;; (queue 600e, the host's review batch C, 2: in a run, by symbol: ours mangled from the body's crate and the path, the
+      ;; record's allocation's :symbol; another crate's static of the same module path, or a disambiguated twin, differs)
+      (let [sym (fn [cr p] (get {["std" "panicking::panic_count::GLOBAL_PANIC_COUNT"] "_RNvNtNtCsSTD_3std9panicking11panic_count17GLOBAL_PANIC_COUNT"
+                                 ["core" "panicking::panic_count::GLOBAL_PANIC_COUNT"] "_RNvNtNtCsCORE_4core9panicking11panic_count17GLOBAL_PANIC_COUNT"} [cr p]))
+            recs (fn [symbol] (assoc (body "const {alloc348: &std::sync::atomic::Atomic<usize>}" '(ptr alloc348 0 8))
+                                     :alloc-data [["alloc348" {:kind :static :symbol symbol :def "DefId(1:7185 ~ std[9a0b]::panicking::panic_count::GLOBAL_PANIC_COUNT)"}]]))]
+        (check "600e (C2): by symbol, ours std's static mangled from the crate and path, the record's of that symbol: equal"
+               (first (binding [br/*static-symbol* sym] (br/pack-compare (assoc ours :crate "std") (recs "_RNvNtNtCsSTD_3std9panicking11panic_count17GLOBAL_PANIC_COUNT")))) :equal)
+        (check "600e (C2) negative: the same path in another crate (ours core's): differs"
+               (binding [br/*static-symbol* sym] (br/pack-compare (assoc ours :crate "core") (recs "_RNvNtNtCsSTD_3std9panicking11panic_count17GLOBAL_PANIC_COUNT"))) :differs)
+        (check "600e (C2) negative: the record's static of the same path with another symbol (a disambiguated twin): differs"
+               (binding [br/*static-symbol* sym] (br/pack-compare (assoc ours :crate "std") (recs "_RNvNtNtCsSTD_3std9panicking11panic_counts0_17GLOBAL_PANIC_COUNT"))) :differs)
+        (check "600e (C2) negative: a static the run cannot mangle: differs"
+               (binding [br/*static-symbol* (fn [_ _] nil)] (br/pack-compare (assoc ours :crate "std") (recs "_RNvNtNtCsSTD_3std9panicking11panic_count17GLOBAL_PANIC_COUNT"))) :differs)))
+    ;; queue 600c (std's char::is_whitespace): a native library body's pointer to another crate's static the program's statics
+    ;; lack (core's WHITESPACE_MAP in white_space::lookup), declared from the record's allocation of it, found by the path the
+    ;; body's crate prints (record-lib-statics, lib-static); the program's own static is not among them
+    (let [ws {:kind :static :symbol "_RNvNtNtNtCsl10jNU3mE6R_4core7unicode12unicode_data11white_space14WHITESPACE_MAP"
+              :def "DefId(2:56765 ~ core[f4c9]::unicode::unicode_data::white_space::WHITESPACE_MAP)"}
+          own {:kind :static :symbol "_RNvCs69PB9vw0pp4_3std5COUNT" :def "DefId(0:12 ~ std[2b1a]::COUNT)"}
+          facts {:lib-statics (#'br/record-lib-statics [{:alloc-data [["alloc244" ws]]}
+                                                         {:alloc-data [["alloc7" own] ["alloc8" {:kind :memory}]]}])}
+          ls (fn [cr nm] (let [d (#'br/lib-static facts cr nm)] (if (= d ws) [:equal] [:differs d])))]
+      (check "600c: another crate's static by the path its crate's body prints"
+             (ls "core" "unicode::unicode_data::white_space::WHITESPACE_MAP") [:equal])
+      (check "600c: another crate's static by its crate-qualified path"
+             (ls "std" "core::unicode::unicode_data::white_space::WHITESPACE_MAP") [:equal])
+      (check "600c control: the program's own static is left to its statics"
+             (let [d (#'br/lib-static facts "std" "COUNT")] (if d [:equal] [:differs d])) :differs)
+      (check "600c control: a static no record body points at"
+             (ls "core" "unicode::unicode_data::white_space::OTHER") :differs)
+      (let [a {:kind :static :symbol "A" :def "DefId(3:1 ~ alloc[1111]::x::S)"}
+            c {:kind :static :symbol "C" :def "DefId(2:1 ~ core[2222]::x::S)"}
+            f {:lib-statics (#'br/record-lib-statics [{:alloc-data [["alloc1" c] ["alloc2" a]]}])}]
+        (check "600c: of two crates' statics of one path, the body's crate's"
+               (if (= a (#'br/lib-static f "alloc" "x::S")) [:equal] [:differs]) [:equal])
+        (check "600c control: core's body takes core's"
+               (if (= a (#'br/lib-static f "core" "x::S")) [:equal] [:differs]) :differs)))
     ;; queue 498: SimplifyConstCondition's arms at the instance (prune-const-arms): slice::iter's `if T::IS_ZST` takes one arm, the
     ;; dead arm's call (zst_shrink!'s unchecked_sub) neither closed nor emitted
     (let [bt '(ty "bool" (bool))
@@ -649,8 +862,16 @@
              (let [t (pt "core::hint::black_box" v)] (if (= t "const core::hint::black_box::promoted[0]") [:equal] [:differs t])) [:equal])
       (check "512 control: an inline const (no promoted index) is not renamed"
              (let [t (pt "core::hint::black_box" '(unevaluated "mem::needs_drop::<T>::{constant#0}" [] nil))] (if t [:equal] [:differs t])) :differs)
-      (check "512 control: a closure's body keeps its text (its MIR name is its owner's)"
-             (let [t (pt "core::hint::black_box::{closure#0}" v)] (if t [:equal] [:differs t])) :differs))
+      ;; (queue 600c, std's sort_by::{closure#0}: a library closure's body, the closure's path as def_path_str_with_args prints
+      ;; it, its enclosing function's at the arguments and its segments after: `slice::<impl [String]>::sort_by::<{closure@..}>
+      ;; ::{closure#0}::promoted[0]`)
+      (check "600c: a closure's body: its enclosing function's path, then its segment"
+             (let [t (pt "core::hint::black_box::{closure#0}" v)] (if (= t "const core::hint::black_box::{closure#0}::promoted[0]") [:equal] [:differs t])) [:equal])
+      (check "600c: a closure within a closure: both segments after the function's path"
+             (let [t (pt "core::hint::black_box::{closure#0}::{closure#1}" v)]
+               (if (= t "const core::hint::black_box::{closure#0}::{closure#1}::promoted[0]") [:equal] [:differs t])) [:equal])
+      (check "600c control: a closure's promoted is not its owner's (the segment kept)"
+             (let [t (pt "core::hint::black_box::{closure#0}" v)] (if (= t "const core::hint::black_box::promoted[0]") [:equal] [:differs t])) :differs))
     ;; C6-4 after 512-1: a call whose cleanup is a no-op landing pad (a bare resume, kept by the runtime pipeline since 512-1) is
     ;; codegen'd as rustc's MIR after RemoveNoopLandingPads gives it: no personality, no block for the pad, the return merged
     ;; (vectors' VacantEntry::insert after std's export was made again); the control, a pad that calls a drop first, keeps both
@@ -913,5 +1134,113 @@
       (check "600-14 (d): an unsafe extern \"C\" fn pointer's sty read and written back" (rt x) x)
       (check "600-14 (d) control: a safe Rust-ABI fn pointer, no map" (rt p) p)
       (check "600-14 (d): the unsafe pointer's type printed as rustc's MIR does" (try (c/print-ty (c/sty->ty u)) (catch Throwable e (.getMessage e))) "unsafe fn(*mut u8)"))
+    ;; queue 600e (the host's review batch B, 1): prepare_vtable_segments' TraitVPtr by has_vtable_entries, the trait or any
+    ;; transitive supertrait with own entries. The host's vt1.rs: `trait A { fn a }`, `trait B: A {}`, `trait C { fn c }`,
+    ;; `trait D: C + B {}`: rustc's `S as D` vtable has 7 entries, drop, size, align, c, a, A's vptr, B's vptr, and the upcast to
+    ;; `dyn B` loads slot 6
+    (let [supers {"D" ["C" "B"] "B" ["A"] "A" [] "C" []}
+          own {"A" ["A::a"] "B" [] "C" ["C::c"] "D" []}
+          es (mono/vtable-segments "D" supers identity own supers)]
+      (check "600e (vt1): `S as D`'s vtable, B's vptr though B has no method of its own"
+             es [[:drop] [:size] [:align] [:method "C::c" "C"] [:method "A::a" "A"] [:vptr "A"] [:vptr "B"]])
+      (check "600e (vt1): the upcast `&dyn D` to `&dyn B` takes slot 6" (.indexOf ^java.util.List es [:vptr "B"]) 6)
+      (check "600e (vt1) control: a supertrait without entries anywhere below it gets no vptr (`trait E {}` after C)"
+             (mono/vtable-segments "F" {"F" ["C" "E"] "E" [] "C" []} identity {"C" ["C::c"] "E" [] "F" []} {"F" ["C" "E"] "E" [] "C" []})
+             [[:drop] [:size] [:align] [:method "C::c" "C"]]))
+    ;; queue 600e (the host's review of 600e-75): the types a native body reaches drop glue at, the drops' and drop_glue's calls'
+    ;; (array::IntoIter's drop_in_place), a projection normalized as codegen names the glue (glue-drop-tys)
+    (let [st [:adt "alloc::string::String" []]
+          pj [:adt "core::option::Option" [[:proj "core::iter::traits::iterator::Iterator::Item" [[:adt "alloc::vec::into_iter::IntoIter" [st [:adt "alloc::alloc::Global" []]]]]]]]
+          nj [:adt "core::option::Option" [st]]
+          norm (fn [t] (if (= t pj) nj (throw (ex-info "not normalized" {}))))
+          ty (fn [t] (with-meta (list 'ty "?" '(other "t")) {:tc t}))
+          glue (fn [t] (list 'call (list 'const "drop_glue" (ty [:fndef "core::ptr::drop_glue" [t]]) '(zst)) '[(move (place 3))] '(place 4) 2 '(continue)))
+          body (fn [t blocks] {:locals [{:ty (ty [:tuple []])} {:ty (ty t)} {:ty (ty t)}] :blocks blocks})
+          drop1 {:stmts [] :term '(drop (place 1) 1 (continue) false nil)}
+          ret {:stmts [] :term '(return)}
+          gd (fn [b n] (vec (br/glue-drop-tys b n)))]
+      (check "600e: a drop's type" (gd (body st [drop1 ret]) norm) [st])
+      (check "600e: a drop's type at a projection, normalized" (gd (body pj [drop1 ret]) norm) [nj])
+      (check "600e: drop_glue's call (drop_in_place's), its argument" (gd (body st [{:stmts [] :term (glue st)} ret]) norm) [st])
+      (check "600e: drop_glue's call at a projection, normalized" (gd (body st [{:stmts [] :term (glue pj)} ret]) norm) [nj])
+      (check "600e control: a projection the normalizer leaves stays as it is" (gd (body pj [drop1 ret]) (fn [_] (throw (ex-info "no" {})))) [pj])
+      (check "600e negative: another call is no glue" (gd (body st [{:stmts [] :term (list 'call (list 'const "f" (ty [:fndef "core::mem::drop" [st]]) '(zst)) '[] '(place 0) 1 '(continue))} ret]) norm) []))
+    ;; queue 600e (the host's review of 600g-c21): native-core-plan's closure follows a closure unsized to a Fn-family trait object
+    ;; to the vtable method rustc's collector visits, whatever the pointer (a reference, a raw pointer, a Box), the operand (a local,
+    ;; a promoted constant) and the principal (Fn, FnMut, FnOnce: thread::spawn's `*mut closure as *mut (dyn FnOnce() + Send)`)
+    (let [cl [:closure "std::thread::lifecycle::spawn_unchecked::{closure#1}" [:fnsig [] [:tuple []]] [] [:upvars [:int "i32"]] :fn-once]
+          unit [:tuple []]
+          dyn (fn [tr] [:dyn {:principal [tr [unit]] :projections [] :autos []} [:re-erased]])
+          box (fn [t] [:adt "alloc::boxed::Box" [t [:adt "alloc::alloc::Global" []]]])
+          ty (fn [t] (with-meta (list 'ty "?" '(other "t")) {:tc t}))
+          cast (fn [op tt] (list 'assign '(place 2) (list 'cast "PointerCoercion(Unsize, Implicit)" op (ty tt))))
+          locals (fn [t] [{:ty (ty unit)} {:ty (ty t)} {:ty (ty unit)}])
+          uc (fn [t st] (br/unsized-closure-call (locals t) st))]
+      (check "600e: `&closure` as `&dyn Fn()` (600g-c21's case): Fn::call at the closure"
+             (uc [:ref [:re-erased] false cl] (cast '(copy (place 1)) [:ref [:re-erased] false (dyn "core::ops::function::Fn")]))
+             [:fndef "core::ops::function::Fn::call" [cl unit]])
+      (check "600e: a promoted `&closure` (a constant operand) as `&dyn Fn()`"
+             (uc unit (cast (list 'const "promoted[0]" (ty [:ref [:re-erased] false cl]) '(zst)) [:ref [:re-erased] false (dyn "core::ops::function::Fn")]))
+             [:fndef "core::ops::function::Fn::call" [cl unit]])
+      (check "600e: `Box<closure>` as `Box<dyn FnMut()>`: FnMut::call_mut"
+             (uc (box cl) (cast '(move (place 1)) (box (dyn "core::ops::function::FnMut"))))
+             [:fndef "core::ops::function::FnMut::call_mut" [cl unit]])
+      (check "600e: thread::spawn's `*mut closure` as `*mut dyn FnOnce()`: FnOnce::call_once (the closure's body for a FnOnce closure)"
+             (uc [:ptr true cl] (cast '(copy (place 1)) [:ptr true (dyn "core::ops::function::FnOnce")]))
+             [:fndef "core::ops::function::FnOnce::call_once" [cl unit]])
+      (check "600e negative: `&u8` as `&dyn Debug` reaches no closure"
+             (uc [:ref [:re-erased] false [:uint "u8"]] (cast '(copy (place 1)) [:ref [:re-erased] false (dyn "core::fmt::Debug")]))
+             nil)
+      (check "600e negative: a closure unsized to a non-Fn trait object (`&dyn Any`)"
+             (uc [:ref [:re-erased] false cl] (cast '(copy (place 1)) [:ref [:re-erased] false (dyn "core::any::Any")]))
+             nil)
+      (check "600e negative: a projected operand (a field of a local) is not read"
+             (uc [:ref [:re-erased] false cl] (cast (list 'copy (list 'place 1 (list 'field 0 (ty cl)))) [:ref [:re-erased] false (dyn "core::ops::function::Fn")]))
+             nil))
+    ;; queue 600e (the host's review batch F, 1): the drop shim's InstSimplify step simplify_duplicate_switch_targets, as make_shim
+    ;; runs it: `enum E { P(String), Q(u32), R(Vec<u8>, String), S }`'s ladder `[0: bb3, 2: bb6, otherwise: bb1]`, not `1: bb1` too
+    (let [sw (fn [arms] {:blocks [{:stmts [] :term (list 'switch '(copy (place 2)) arms 1)} {:stmts [] :term '(return)}]})]
+      (check "600e (F1): a switch's target equal to its otherwise dropped"
+             (:term (first (:blocks (passes/dedup-switch-targets (sw [[0 3] [1 1] [2 6]])))))
+             (list 'switch '(copy (place 2)) [[0 3] [2 6]] 1))
+      (check "600e (F1) control: a switch without such a target unchanged"
+             (:term (first (:blocks (passes/dedup-switch-targets (sw [[0 3] [2 6]])))))
+             (list 'switch '(copy (place 2)) [[0 3] [2 6]] 1)))
+;; queue 600e (the host's review batch F, 7): a local closure absent from *closure-tys* (another body's, revealed through an
+    ;; opaque) needs drop and is no Copy, recorded in *needs-drop-unknown* as an unknown std ADT is; a known one by its upvars
+    (let [cl [:closure "{closure@src/main.rs:3:13: 3:20}" {:inputs [] :output [:tuple []]}]
+          copy? @#'build/copy?]
+      (check "600e (F7): a closure of unknown upvars needs drop, recorded"
+             (binding [build/*closure-tys* {} build/*needs-drop-unknown* (atom [])]
+               [(build/needs-drop? cl) (copy? cl) @build/*needs-drop-unknown*])
+             [true false [[:closure "{closure@src/main.rs:3:13: 3:20}"]]])
+      (check "600e (F7) control: a closure known to capture nothing is Copy, no drop"
+             (binding [build/*closure-tys* {"{closure@src/main.rs:3:13: 3:20}" []}] [(build/needs-drop? cl) (copy? cl)])
+             [false true])
+      (check "600e (F7) control: a closure known to capture an i32 is Copy, no drop"
+             (binding [build/*closure-tys* {"{closure@src/main.rs:3:13: 3:20}" [[:int "i32"]]}] [(build/needs-drop? cl) (copy? cl)])
+             [false true])
+      (check "600e (F7) control: a library closure by its data's upvars"
+             (binding [build/*closure-tys* {}]
+               (build/needs-drop? [:closure "std::thread::lifecycle::spawn_unchecked::{closure#1}" [:fnsig [] [:tuple []]] [] [:upvars [:int "i32"]] :fn-once]))
+             false))
+;; queue 600e (600e-83): the constants a body names, as rustc's collect_const_value reaches through their values: RandomState::new's
+    ;; promoted `&KEYS` names the thread_local!'s constant, whose body names its inline const, whose body reifies the closure (the
+    ;; ClosureOnceShim of `KEYS::{constant#0}::{closure#1}`, the record's); a generic constant, a function item and a constant the
+    ;; lookup lacks give none, a constant named twice one body
+    (let [keys "std::hash::random::{impl#0}::new::KEYS" inl (str keys "::{constant#0}")
+          cnst (fn [m] (list 'const "?" '(ty "?" (other "t")) (with-meta '(unevaluated "?") m)))
+          blk (fn [& ops] {:stmts (vec (for [o ops] (list 'assign '(place 1) (list 'use o)))) :term '(return)})
+          body-k {:name keys :blocks [(blk (cnst {:inline-def inl}))]}
+          body-c {:name inl :blocks [(blk (cnst {:nc [keys []]}))]}
+          lookup {keys body-k inl body-c}
+          new-fn {:name "RandomState::new" :blocks [(blk (cnst {:nc ["core::f" [[:int "i32"]]]}))]
+                  :promoted-bodies {0 {:blocks [(blk (cnst {:nc [keys []]}) (cnst {:nc [keys []]}) (cnst {:nc ["absent" []]}))]}}}]
+      (check "600e (600e-83): a promoted's constant, then its inline const, each once"
+             (mapv :name (br/const-operand-bodies [new-fn] lookup)) [keys inl])
+      (check "600e (600e-83) control: a generic constant and an absent one name no body"
+             (mapv :name (br/const-operand-bodies [{:blocks [(blk (cnst {:nc ["core::f" [[:int "i32"]]]}) (cnst {:nc ["absent" []]}))]}] lookup)) [])
+      (check "600e (600e-83) control: a lookup that throws is no body"
+             (br/const-operand-bodies [new-fn] (fn [_] (throw (ex-info "no" {})))) []))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))

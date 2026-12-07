@@ -2,7 +2,11 @@
   "RIND5's unit cases (doc/rust/FRONTEND-SURVEY.md, \"As built: RIND5's swizzle\"): collect's constant evaluation of `[..].len()`
   (lower-const-arg), then the pipeline over test/rust/front/swizzle1.rs (simd_swizzle!: a macro 2.0 block's items and `use
   $crate::..` in scope of main's body, the impl's trait argument evaluated, `Impl::concat_swizzle` resolved, main built), and
-  a negative case (the same expression with a call that is not `len`, unevaluated). `bin/rust-front rind-test`."
+  a negative case (the same expression with a call that is not `len`, unevaluated); queue 600k: over
+  test/rust/front/assoc_len1.rs, an inherent impl's constant named by its type as an array length (hashbrown's sse2
+  `[Tag; Group::WIDTH]`, `WIDTH = mem::size_of::<Self>()` of a newtype), evaluated from the struct's fields and another crate's
+  through the interface's, and its negative cases (another crate's struct beside a field, an enum: unevaluated). `bin/rust-front
+  rind-test`."
   (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.collect :as c] [arbace.string :as str]))
 
 (defn -main [front-dir]
@@ -25,5 +29,23 @@
           (let [tys (map #(second (:ty %)) (:locals (first (get by "main"))))]
             (check "the GAT normalized with its own argument: a Simd<i32, 4> from f.cast::<i32>(), no local of a parameter's"
                    (and (some #(= "std::simd::Simd<i32, 4>" %) tys) (not-any? #(re-find #"Simd<T," (str %)) tys)))))))
+    ;; queue 600k: `Type::CONST` of an inherent impl as an array length, `size_of::<Self>()` of a struct
+    (bc/build-program front-dir "assoc_len1"
+      (fn [_]
+        (let [fn-id (fn [nm] (some #(when (and (#{"Fn" "AssocFn"} (:kind %)) (= [:value nm] (:data %))) (:id %)) (c/defs)))
+              out (fn [id] (:output (c/fn-sig id)))
+              adt (fn [nm] (some #(when (= [:type nm] (:data %)) (:id %)) (c/defs)))
+              in-impl-of (fn [nm adt] (some #(when (and (= [:value nm] (:data %)) (= adt (second (c/self-of (:parent %))))) (:id %)) (c/defs)))
+              tags (some #(when (and (= "Field" (:kind %)) (= [:value "tags"] (:data %))) (:id %)) (c/defs))]
+          (check "Group::WIDTH in static_empty's signature: &'static [u8; 16] (Group(M), M([i64; 2]))"
+                 (= [:ref [:re-static] false [:array [:uint "u8"] [:cval "16"]]] (out (fn-id "static_empty"))))
+          (check "Group::WIDTH in a body's struct's field (AlignedTags' tags): [u8; 16]"
+                 (= [:array [:uint "u8"] [:cval "16"]] (c/type-of tags)))
+          (check "another crate's struct as the only field (Lanes(Wrapping<[i64; 2]>)): [u8; 16]"
+                 (= [:array [:uint "u8"] [:cval "16"]] (out (in-impl-of "zeros" (adt "Lanes")))))
+          (check "negative: another crate's struct beside a field (Mixed(Wrapping<[i64; 2]>, u32)) stays unevaluated"
+                 (= [:array [:uint "u8"] [:cexpr "Mixed::W"]] (out (in-impl-of "zeros" (adt "Mixed")))))
+          (check "negative: an enum's size stays unevaluated"
+                 (= [:array [:uint "u8"] [:cexpr "E::S"]] (out (fn-id "ones")))))))
     (println (str "rind-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))

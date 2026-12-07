@@ -1128,7 +1128,25 @@
                              (if (= :scalar (:kind l))
                                (rd 0 (:scalar l))
                                (let [[sa sb boff] (:pair l)] {:pair [(rd 0 sa) (rd boff sb)]})))
-                           :memory {:ref {:ptr (alloc-sym! id) :align (:align a) :ly l}}
+                           ;; queue 600g (board item 8's class): a SIMD vector's constant (BackendRepr::SimdVector, its element a
+                           ;; number) whose bytes are all initialized and hold no pointer is an immediate, as rustc's IR writes it:
+                           ;; zeroinitializer when every element is zero, `splat (T V)` when all are one value, else `<T a, T b, ..>`
+                           ;; (memchr's `_mm_movemask_epi8` compares with `zeroinitializer` where ours loaded i8x16::ZERO's global)
+                           :memory (or (when-let [vt (vec-ty l)]
+                                         (let [el (:elem (:vector l)) n (long (:n (:vector l))) w (quot (long (:bits el)) 8)]
+                                           (when (and (empty? relocs) (string? bs) (not (some #(= \0 %) (:init a))) (not (:bool el))
+                                                      (#{:int :float} (:prim el)) (pos? w) (>= (count bs) (* 2 n w)))
+                                             (let [t (symbol (:imm el))
+                                                   raw (fn [i] (reduce (fn [acc j] (let [p (* 2 (+ (* i w) (- w 1 j)))]
+                                                                                     (.add (.shiftLeft acc 8) (java.math.BigInteger/valueOf (Integer/parseInt (subs bs p (+ p 2)) 16)))))
+                                                                       java.math.BigInteger/ZERO (range w)))
+                                                   es (mapv (fn [i] (let [v (raw i)] (if (= :float (:prim el)) (fp-form (:bits el) v) (as-num (sext-const (:bits el) v)))))
+                                                            (range n))]
+                                               {:vec vt
+                                                :v (cond (every? #(zero? (.signum ^java.math.BigInteger (raw %))) (range n)) 'zeroinitializer
+                                                         (apply = es) (list 'splat [t (first es)])
+                                                         :else (apply list 'vector (map (fn [e] [t e]) es)))}))))
+                                       {:ref {:ptr (alloc-sym! id) :align (:align a) :ly l}})
                            (unsupported (str "indirect constant of this layout (" (pr-str (:kind l)) ")")))))
         st (volatile! {:n 0 :skip #{} :bbs {} :bb-order [] :vals {} :allocas {} :start []})
         fresh! (fn [] (let [n (:n @st)] (vswap! st assoc :n (inc n)) (symbol (str "%t" n))))
@@ -1508,7 +1526,9 @@
                         (let [tag (:tag vr) tf (:tag-field vr)]
                           (when (:uninhabited (nth (:vs vr) v)) (unsupported "uninhabited variant"))
                           (case (:kind (:enc vr))
-                            :direct [tf {:ty (:imm tag) :v (let [d (nth (:discrs dly) v)] (if (:bool tag) (if (zero? d) 'false 'true) (as-num (sext-const (:bits tag) d))))}]
+                            ;; (queue 600 H6: a coroutine's layout lists no discriminants: its variant's index is its discriminant,
+                            ;; CoroutineArgs::discriminant_for_variant: UNRESUMED 0, RETURNED 1, POISONED 2, Suspend<i> 3 + i)
+                            :direct [tf {:ty (:imm tag) :v (let [d (if-let [ds (:discrs dly)] (nth ds v) v)] (if (:bool tag) (if (zero? d) 'false 'true) (as-num (sext-const (:bits tag) d))))}]
                             :niche (let [{:keys [untagged start niche-start]} (:enc vr)]
                                      (when-not (= v untagged)
                                        (let [mask (.subtract (.pow (java.math.BigInteger/valueOf 2) (:bits tag)) java.math.BigInteger/ONE)
@@ -1559,10 +1579,11 @@
                              off (nth (:offsets (:ly pl)) tf)
                              tl {:kind :scalar :scalar tag :size (:size tag) :align (:size tag)}]
                          (store-val! bb {:ptr (gep! bb (:ptr pl) off) :align (restrict-align (:align pl) off) :ly tl} imm))))
-        aggregate-into! (fn [bb pl ops variant]
+        aggregate-into! (fn [bb pl ops variant & [prefix?]]
                           (let [ly (:ly pl)
                                 vr (:variants ly)
-                                offs (if (= :multiple (:kind vr)) (:offsets (nth (:vs vr) variant)) (:offsets ly))]
+                                ;; (queue 600 H6: a coroutine's upvars are its layout's prefix fields, not its variant's)
+                                offs (if (and (= :multiple (:kind vr)) (not prefix?)) (:offsets (nth (:vs vr) variant)) (:offsets ly))]
                             (if (:array ly)
                               (let [el (layout lt (second (ty-struct (:ty ly))))]
                                 (doseq [[i o] (map-indexed vector ops)]
@@ -1725,6 +1746,21 @@
                                    (when-not (get-in @gl [:decls sy]) (declare! gl sy 'void []))
                                    {:ty "ptr" :v sy})
                                  (unsupported "reified function without a symbol"))
+                               ;; queue 600 H6: trait upcasting (unsized_info between trait objects of different principals): the
+                               ;; front's supertrait_vtable_slot, :same the old metadata, else the target's vtable loaded from that
+                               ;; slot of the source's (VirtualIndex::get_usize's load at slot x 8)
+                               (and (.startsWith ^String kind "PointerCoercion(Unsize") (some #{:upcast} r))
+                               (let [v (operand! bb o)
+                                     slot (second (drop-while #(not= :upcast %) r))
+                                     [dp vp] (or (:pair v) (unsupported "an upcast of an operand that is not a pair"))]
+                                 (if (= :same slot)
+                                   v
+                                   (let [g (fresh!) nv (fresh!)]
+                                     (if (zero? (long slot))
+                                       (emit! bb (list '= nv (list 'load 'ptr ['ptr (:v vp)] :align 8)))
+                                       (do (emit! bb (list '= g (list 'getelementptr :inbounds 'i8 ['ptr (:v vp)] ['i64 (* 8 (long slot))])))
+                                           (emit! bb (list '= nv (list 'load 'ptr ['ptr g] :align 8)))))
+                                     {:pair [dp {:ty "ptr" :v nv}]})))
                                ;; RF13: a trait object to the same trait object (a coercion of its lifetime: rustc's unsize_ptr
                                ;; keeps the old metadata when the principal is the same); RIND5: also when only auto traits are
                                ;; dropped (`&dyn Any + Send` to `&dyn Any`: the principal's vtable serves both)
@@ -1746,7 +1782,8 @@
                                (and (.startsWith ^String kind "PointerCoercion(Unsize") (unsize-array-len (ty-of o) t))
                                (let [v (operand! bb o) n (unsize-array-len (ty-of o) t)]
                                  {:pair [v {:ty "i64" :v n}]})
-                               (= kind "PtrToPtr")
+                               ;; (queue 600g: FnPtrToPtr as PtrToPtr, codegen_rvalue_operand's pointer casts: a scalar `ptr` kept)
+                               (#{"PtrToPtr" "FnPtrToPtr"} kind)
                                (let [fl (layout lt (ty-of o)) tl (layout lt t) v (operand! bb o)]
                                  (cond (and (= :scalar (:kind fl)) (= :scalar (:kind tl))) v
                                        (and (= :pair (:kind fl)) (= :pair (:kind tl))) v
@@ -1929,7 +1966,7 @@
                                         (when-not (zst? dly)
                                           (let [pl (place-of! bb p)]
                                             (when-not (const-aggregate! bb pl kind ops variant)
-                                              (aggregate-into! bb pl ops variant))
+                                              (aggregate-into! bb pl ops variant (= "coroutine" (name (first kind)))))
                                             ;; queue 600e (slice 17e): in memory, a variant a Variants::Single layout lacks (its
                                             ;; fields uninhabited: ControlFlow::Break of Result<Infallible, !>, Result<T, !>::branch's
                                             ;; Err arm into its sret): codegen_set_discr's UninhabitedVariantError after the fields,
@@ -2209,6 +2246,8 @@
                                                         "misaligned" "panic_misaligned_pointer_dereference"
                                                         "null-deref" "panic_null_pointer_dereference"
                                                         "null-ref" "panic_null_reference_constructed"
+                                                        ;; queue 600 coroutines: ResumedAfterPanic and ResumedAfterReturn of a coroutine
+                                                        "resumed" (if (= "panic" (nth msg 1)) "panic_const_coroutine_resumed_panic" "panic_const_coroutine_resumed")
                                                         (unsupported (str "assert message " mk)))
                                            callee (symbol "g" (or (get-in @gl [:langs panic-name])
                                                                   (case mk "bounds-check" "panicking.panic_bounds_check" "misaligned" "panicking.panic_misaligned_pointer_dereference" (str "panicking.panic_const." panic-name))))
@@ -2984,7 +3023,12 @@
     ;; after it (PassMode::Cast's store_cast), then the return place's, then the other locals' (allocate_local)
     (let [alloca? (fn [l] (and (contains? mem l)
                                ;; an argument passed by pointer and an sret return live in the caller's memory
-                               (not (and (indirect? (nth lay l)) (or (= l 0) (<= 1 l (:args body))) (not= l spread)))))]
+                               ;; (queue 600c, slice 32c: a scalar pair larger than two registers is indirect as the return
+                               ;; alone; as an argument it arrives as its two halves, stored into its alloca: Option<u128>'s
+                               ;; unwrap_unchecked, `self` spilled)
+                               (not (and (indirect? (nth lay l))
+                                         (or (= l 0) (and (<= 1 l (:args body)) (not= :pair (:kind (nth lay l)))))
+                                         (not= l spread)))))]
     (when (indirect? (first lay)) (vswap! st assoc-in [:allocas 0] (symbol "%_0")))
     ;; arguments: parameters; memory ones stored into their alloca
     (let [params (vec (mapcat

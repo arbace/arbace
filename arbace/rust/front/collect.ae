@@ -186,6 +186,13 @@
 
 (def ^:private anon-ids (atom 0))   ; each elided lifetime of a signature its own anonymous region
 
+(def ^:dynamic *sig-const-text*
+  "queue 600g (board item 15, const-len-text): within a function item type's printed signature, an array length the helper's
+  interface writes both evaluated and as rustc's unevaluated constant, `(array T \"4\" \"core::::num::{impl#8}::to_ne_bytes::{constant#0}\")`,
+  is that constant's text: rustc's fn_sig keeps a signature's anonymous constant unevaluated (`fn(u32) -> [u8;
+  core::::num::{impl#8}::to_ne_bytes::{constant#0}] {core::num::<impl u32>::to_ne_bytes}`), where every other type holds its value"
+  false)
+
 (defn sty->ty
   "The helper's structural types (std's defaults, aliases and supertraits) as types"
   [s]
@@ -205,7 +212,9 @@
           [:ref r (nth s 2) inner])
     ptr [:ptr (nth s 1) (sty->ty (nth s 2))]
     slice [:slice (sty->ty (second s))]
-    array [:array (sty->ty (nth s 1)) (let [n (nth s 2)] (if (seq? n) [:cparam (nth n 1) (nth n 2)] [:cval n]))]
+    array [:array (sty->ty (nth s 1)) (let [n (nth s 2)] (cond (seq? n) [:cparam (nth n 1) (nth n 2)]
+                                                                (and *sig-const-text* (string? (nth s 3 nil))) [:cval (nth s 3)]
+                                                                :else [:cval n]))]
     projection [:proj (loc (nth s 1)) (mapv sty->ty (nth s 2))]
     lt (let [n (second s)]
          (cond (= n "'static") [:re-static]
@@ -563,6 +572,13 @@
 
 (defn all-params [g] (concat (when-let [p (:parent g)] (all-params (generics-of p))) (:params g)))
 
+(defn- si-trait-item-kind
+  "queue 600g: the kind (\"AssocTy\", \"AssocFn\", ..) of P, an item of a trait std's interface carries in :traits (a
+  private trait's, which std's names lack: core's StepByImpl::Item), else nil"
+  [p]
+  (when-let [t (get (:traits *si*) (path-parent p))]
+    (some (fn [it] (when (and (vector? it) (= p (nth it 2 nil))) (second it))) (:items t))))
+
 (defn- ext-generics
   "Another crate's definition's generics (std's data): {:parent-count 0 :params [{:name :kind :index :default}]}; a
   trait's associated item's parent generics are the trait's"
@@ -582,11 +598,13 @@
      :params (vec (map-indexed (fn [i [k nm dflt]] (cond-> {:name nm :kind (keyword (name k)) :index (+ (long (or (:parent-count m) 0)) i) :ext-default dflt}
                                                      (and (zero? i) (:has-self m) (= "Self" nm)) (assoc :self true)))
                                (:generics m)))}
-  (if (and (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (ext-kind p)) (= "Trait" (ext-kind (path-parent p))))
-    (let [pc (count (get (:generics *std*) (path-parent p)))
+  (if (or (and (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (ext-kind p)) (= "Trait" (ext-kind (path-parent p))))
+          ;; (queue 600g: a private trait's item, its trait's generics from the interface's :traits)
+          (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (si-trait-item-kind p)))
+    (let [pc (count (or (get (:generics *std*) (path-parent p)) (:generics (get (:traits *si*) (path-parent p)))))
           ;; round 52: a generic associated type's own parameters (`Pattern::Searcher<'a>`), read off its bounds in std's
           ;; interface: the item's projection over the trait's identity arguments, then its own
-          own (when (= "AssocTy" (ext-kind p))
+          own (when (= "AssocTy" (or (ext-kind p) (si-trait-item-kind p)))
                 (let [bs (some (fn [it] (when (and (vector? it) (= p (nth it 2 nil))) (nth it 3 nil))) (:items (get (:traits *si*) (path-parent p))))
                       pr (when (sequential? bs)
                            (first (filter (fn [x] (and (seq? x) (= 'projection (first x)) (= p (second x))))
@@ -596,13 +614,22 @@
        :params (vec (map-indexed (fn [i a] {:name (if (= 'lt (first a)) (second a) (nth a 2))
                                              :kind (case (first a) lt :lifetime cparam :const :type) :index (+ pc i)})
                                  own))})
-  (let [ps (or (get (:generics *std*) p)
+  ;; queue 600c (board 600c-2): an inherent impl's associated constant (stdarch's `Simd<T, N>`'s `ZERO`, named through the
+  ;; alias `i8x16::ZERO`): its parent the impl, whose generics are its parent arguments (generics_of), so that the constant
+  ;; prints at its arguments (`Simd::<i8, 16>::ZERO`), not at the impl's identity (`Simd::<T, N>::ZERO`)
+  (if-let [im (let [pp (path-parent p)] (when (re-find #"\{impl#\d+\}$" (str pp)) (get (:impls *si*) pp)))]
+    {:parent-count (count (:generics im)) :params [] :has-parent true}
+  (let [;; (queue 600g: a private trait std's names lack, by the interface's :traits)
+        si-trait (when-not (get (:generics *std*) p) (get (:traits *si*) p))
+        trait? (or (= "Trait" (ext-kind p)) (some? si-trait))
+        ps (or (get (:generics *std*) p)
                ;; RF10: a lang item ADT no public module reaches (std's names lack it): its interface's generics
-               (:generics (get (:adts *si*) p)))]
-    {:parent-count 0 :has-self (= "Trait" (ext-kind p))
+               (:generics (get (:adts *si*) p))
+               (:generics si-trait))]
+    {:parent-count 0 :has-self trait?
      :params (vec (map-indexed (fn [i [k nm dflt]] (cond-> {:name nm :kind (keyword (name k)) :index i :ext-default dflt}
-                                                       (and (zero? i) (= "Self" nm) (= "Trait" (ext-kind p))) (assoc :self true)))
-                               ps))})))))
+                                                       (and (zero? i) (= "Self" nm) trait?) (assoc :self true)))
+                               ps))}))))))
 
 (defn generics-any [def] (if (number? def) (generics-of def) (ext-generics def)))
 
@@ -927,6 +954,54 @@
                   (some-> (:expr (:node (def-of (second r)))) byte-str-len)))))
     nil))
 
+(declare scope-of self-of module-of type-of)
+
+(defn- const-layout
+  "queue 600k: a lowered type's [SIZE ALIGN EXACT] on x86_64, for a constant's `size_of::<T>()` (hashbrown's sse2 Group, `WIDTH
+  = mem::size_of::<Self>()` of `struct Group(x86::__m128i)`), from the definitions' fields and the interface's (core::arch's from
+  core's whole pass since 97061bd7f: __m128i's one field `[i64; 2]`): primitives, thin pointers, arrays of an evaluated length,
+  tuples and structs as layout_of's univariant lays them out (repr(Rust) orders the fields by alignment, each size a multiple of
+  its alignment, so the size is their sum rounded up to the largest alignment; repr(C) in their order, each field at its
+  alignment); nil when not known here (an enum, a union, a parameter, a local repr(packed), repr(align) or repr(simd)). EXACT is
+  false for another crate's struct, whose repr the interface does not carry (repr(align) and repr(simd) raise the alignment:
+  __m128i's is 16, its field's 8), so such a struct is sized alone or as a struct's only field, never beside another field"
+  ([t] (const-layout t 0))
+  ([t depth]
+   (let [rec (fn [u] (when (< (long depth) 32) (const-layout u (inc (long depth)))))
+         univ (fn [ls c?]
+                (when (every? some? ls)
+                  (cond (empty? ls) [0 1 true]
+                        (and (= 1 (count ls)) (not (nth (first ls) 2))) (first ls)
+                        (not-every? #(nth % 2) ls) nil
+                        :else (let [al (long (apply max (map second ls)))
+                                    up (fn [n a] (* (long a) (quot (+ (long n) (dec (long a))) (long a))))
+                                    sz (if c? (reduce (fn [off [s a]] (+ (long (up off a)) (long s))) 0 ls) (reduce + (map first ls)))]
+                                [(up sz al) al true]))))]
+     (case (first t)
+       :bool [1 1 true]
+       :char [4 4 true]
+       (:int :uint :float) (when-let [n (get {"8" 1 "16" 2 "32" 4 "64" 8 "128" 16 "size" 8} (subs (str (second t)) 1))] [n n true])
+       :fnptr [8 8 true]
+       ;; a thin pointer: its pointee sized (known here)
+       (:ref :ptr) (when (rec (if (= :ref (first t)) (nth t 3) (nth t 2))) [8 8 true])
+       :array (let [[_ el n] t k (when (= :cval (first n)) (parse-long (str (second n))))]
+                (when-let [[s a e] (when k (rec el))] [(* (long k) (long s)) a e]))
+       :tuple (univ (mapv rec (second t)) false)
+       :adt (let [[_ id args] t]
+              (if (number? id)
+                (let [d (def-of id)
+                      reprs (set (filter #(str/starts-with? % "Repr") (mapcat (fn [a] (filter string? (:toks a))) (:attrs (:node d)))))]
+                  (when (and (= "Struct" (:kind d)) (every? #{"Repr" "ReprC" "ReprRust" "ReprTransparent"} reprs))
+                    (univ (vec (for [f @*defs* :when (and (= "Field" (:kind f)) (= id (:parent f)))]
+                                 (some-> (type-of (:id f)) (subst args) rec)))
+                          (contains? reprs "ReprC"))))
+                (let [a (get (:adts *si*) id)]
+                  (when (and (= "Struct" (str (:kind a))) (= 1 (count (:variants a))))
+                    ;; (a dependency's native interface writes `:repr "C"`, core_check's: in its fields' order)
+                    (when-let [[s al] (univ (vec (for [[_ st] (:fields (first (:variants a)))] (rec (subst (sty->ty st) args)))) (= "C" (:repr a)))]
+                      [s al false])))))
+       nil))))
+
 (defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
@@ -961,7 +1036,9 @@
                   (some-> (cond (and (= :tup (:kind t)) (empty? (:elts t))) 0
                                 (prim-of t) (prim-of t)
                                 (and (#{:ptr :ref} (:kind t)) (thin? (:ty (:mt t)))) 8
-                                :else nil)
+                                ;; queue 600k: a struct's (`Self` in its inherent impl: hashbrown's sse2 Group, 16), by its lowered
+                                ;; type's const-layout
+                                :else (some-> (try (lower-ty t) (catch Throwable _ nil)) const-layout first))
                           bigint)))))
     :binary (let [a (eval-int* (:lhs x)) b (eval-int* (:rhs x))]
               (when (and a b)
@@ -1040,6 +1117,26 @@
                                      :when (and im (nil? (:trait im)) (prim? (:self im)))]
                                  (bigint (:value c)))]
                         (when (and (seq vs) (apply = vs)) (first vs))))))))
+          ;; queue 600k: `Group::WIDTH` (hashbrown's sse2 `static_empty() -> &'static [Tag; Group::WIDTH]`, the length type_of
+          ;; writes evaluated, 16): the constant of the one inherent impl of the crate's struct, enum or union the first segment
+          ;; names, evaluated in that impl (Self its self type: `WIDTH = mem::size_of::<Self>()`); the resolver leaves the
+          ;; type-relative path unresolved, so the type alone is resolved
+          (let [segs (:segs (:path x))]
+            (when (and (= 2 (count segs)) (< (long *const-depth*) 16) (nil? (:args (second segs))))
+              (let [r (try (res-def (assoc (:path x) :segs [(first segs)] :res nil)) (catch Throwable _ nil))]
+                (when (and (= :local (first r)) (#{"Struct" "Enum" "Union"} (str (nth r 2))))
+                  (let [nm (str (:ident (second segs)))
+                        cands (for [d @*defs*
+                                    :when (and (= [:value nm] (:data d)) (str/starts-with? (str (:kind d)) "AssocConst"))
+                                    :let [pd (some-> (:parent d) def-of)]
+                                    :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (nil? (:of-trait (:node pd)))
+                                               (= (second r) (second (try (self-of (:id pd)) (catch Throwable _ nil)))))]
+                                d)]
+                    (when (= 1 (count cands))
+                      (let [d (first cands)]
+                        (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of (:id d)) *self-ty* (self-of (:id d))
+                                  *module* (module-of (:id d)) *body* nil]
+                          (some-> (:expr (:node d)) eval-int*)))))))))
           (when (< (long *const-depth*) 16)
             (when-let [r (try (res-def (:path x)) (catch Throwable _ nil))]
               (cond (and (= :local (first r)) (re-matches #"Const( \{.*\})?" (str (nth r 2))))
@@ -1073,6 +1170,21 @@
       (:paren :group) (array-literal-len (:expr x))
       nil)))
 
+(declare res-def)
+
+(defn- unit-variant-const-arg
+  "queue 600e (slice 46e): a const argument that names an enum's unit variant (core::sync::atomic's wrappers'
+  `intrinsics::atomic_load::<T, { AO::SeqCst }>`, the const AtomicOrdering argument) as `[:cpath VARIANT]`, the variant's def (a
+  local id, made a path by the export, or another crate's path), as rustc's MIR writes the valtree: its path,
+  `std::intrinsics::AtomicOrdering::SeqCst`; nil for anything else (left the `:cexpr` text)"
+  [path]
+  (when (> (count (:segs path)) 1)
+    (let [r (try (res-def path) (catch Throwable _ nil))]
+      (when (and (vector? r) (#{:local :ext} (first r)) (= "Ctor(Variant, Const)" (str (nth r 2 nil))))
+        (if (= :local (first r))
+          (when-let [v (:parent (def-of (second r)))] [:cpath v])
+          [:cpath (str/replace (str (second r)) #"::\{constructor#\d+\}$" "")])))))
+
 (defn lower-const-arg [x]
   ;; a const argument: a literal's value, a const parameter, else an unevaluated anonymous constant, printed by its
   ;; expression's source text (pretty_print_const's span_to_snippet)
@@ -1098,11 +1210,25 @@
     (and (map? x) (= :path (:kind x))) (let [nm (:ident (peek (:segs (:path x))))]
                                          (if-let [p (and (= 1 (count (:segs (:path x)))) (scope-param nm))]
                                            [:cparam (:index p) nm]
-                                           [:cexpr (or (snippet (:span x)) (str/join "::" (map :ident (:segs (:path x)))))]))
+                                           (or (unit-variant-const-arg (:path x))
+                                               [:cexpr (or (snippet (:span x)) (str/join "::" (map :ident (:segs (:path x)))))])))
     (and (map? x) (= :block (:kind x)) (nil? (seq (:stmts (:block x))))) (lower-const-arg (:expr (:block x)))
     :else [:cexpr (or (snippet (:span x)) (str "{const " (:kind x) "}"))]))
 
 (declare res-def)
+
+(defn- anon-const-len?
+  "queue 600c (const-len-text): whether rustc lowers the length X (HIR) as an anonymous constant (ConstKind::Alias in 1.99.1):
+  not a literal, a negated literal, nor a const parameter's path (try_lower_anon_const_lit, lower_anon_const_to_const_arg),
+  each also as a block's lone expression; a macro's `$n:expr` that is a literal a literal (core's `array_impl_default!{32, ..}`),
+  its `($n - 1)` an anonymous constant"
+  [x]
+  (cond (not (map? x)) false
+        (= :lit (:kind x)) false
+        (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x)))) false
+        (and (= :path (:kind x)) (= 1 (count (:segs (:path x)))) (scope-param (:ident (first (:segs (:path x)))))) false
+        (and (= :block (:kind x)) (nil? (seq (:stmts (:block x)))) (:expr (:block x))) (anon-const-len? (:expr (:block x)))
+        :else true))
 
 (defn- const-path-arg?
   "queue 600 (C6): a generic argument written as a type path that names a constant (`Lru<(usize, Mapping), MAPPINGS_CACHE_SIZE>`
@@ -1345,9 +1471,16 @@
                                                     (some->> (eval-int-expr (:len t)) str (vector :cval)))
                                                   (lower-const-arg (:len t)))]
                                         ;; an unevaluated length in another file: its text there
-                                        (if (and (= :cexpr (first c)) (str/starts-with? (str (second c)) "{const") (:len-span t))
-                                          [:cexpr (or (snippet (:len-span t)) (second c))]
-                                          c))]
+                                        (cond (and (= :cexpr (first c)) (str/starts-with? (str (second c)) "{const") (:len-span t))
+                                              [:cexpr (or (snippet (:len-span t)) (second c))]
+                                              ;; queue 600c (const-len-text): an evaluated length rustc keeps as an anonymous constant (its
+                                              ;; ConstKind::Alias: neither a literal nor a const parameter) names that constant in metadata,
+                                              ;; its parent (the definition being lowered, *scope*'s innermost) and `{constant#N}` path
+                                              ;; (lower's :anon), for the native interface's `(array T "VALUE" "TEXT")` (core_check's
+                                              ;; ty->sty); metadata, so the type's equality is the value's
+                                              (and (= :cval (first c)) (seq (:anon t)) (:def (first *scope*)) (anon-const-len? (:len t)))
+                                              (vary-meta c assoc :anon-of (:def (first *scope*)) :anon-path (vec (:anon t)))
+                                              :else c))]
     :tup [:tuple (mapv lower-ty (:elts t))]
     :never [:never]
     :infer [:err "_"]
@@ -1628,7 +1761,9 @@
 (defn- assoc-of-trait? [def]
   (if (number? def)
     (let [d (def-of def)] (and (:parent d) (= "Trait" (:kind (def-of (:parent d)))) (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (:kind d))))
-    (and (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (ext-kind def)) (= "Trait" (ext-kind (path-parent def))))))
+    (or (and (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (ext-kind def)) (= "Trait" (ext-kind (path-parent def))))
+        ;; (queue 600g: a private trait's item, which std's names lack and its interface's :traits carries)
+        (boolean (#{"AssocTy" "AssocFn" "AssocConst { is_type_const: false }"} (si-trait-item-kind def))))))
 
 (defn lib-closure?
   "queue 464: T a library closure type's data (core-check's export: `[:closure DEF-PATH [:fnsig ..] ARGS [:upvars ..] KIND]`)"
@@ -1658,8 +1793,14 @@
     (let [p (second t) parent (subs p 0 (.lastIndexOf ^String p "::"))
           args (vec (nth t 3))
           targs (remove region? args)
-          old (str pp (when (seq targs) (str "<" (str/join ", " (map print-ty targs)) ">")))]
-      [(or (try (binding [*in-value* false] (print-def-path parent args)) (catch Throwable _ nil)) old)
+          old (str pp (when (seq targs) (str "<" (str/join ", " (map print-ty targs)) ">")))
+          ;; (queue 600e (threads' census): a closure within a closure, std's spawn_unchecked's `{closure#0}::{closure#0}`: the
+          ;; arguments are the enclosing function's, printed at its segment and the outer closures' segments after it, as
+          ;; print_def_path prints a closure's parents (a closure has no generics of its own), `{closure@std::thread::lifecycle::
+          ;; spawn_unchecked<'_, {closure@..}, ()>::{closure#0}::{closure#0}}`)
+          [anc tail] (loop [a parent tail ""]
+                       (if-let [[_ a2 s] (re-matches #"(.*)(::\{closure#\d+\})$" a)] (recur a2 (str s tail)) [a tail]))]
+      [(or (try (binding [*in-value* false] (str (print-def-path anc args) tail)) (catch Throwable _ nil)) old)
        (or (try (binding [*in-value* true] (print-def-path parent [])) (catch Throwable _ nil)) pp)
        seg])))
 
@@ -1724,6 +1865,8 @@
 
 (defn- fn-trait-kind [d] (cond (= d (lang "fn")) 0 (= d (lang "fn_mut")) 1 (= d (lang "fn_once")) 2 :else nil))
 
+(declare region-names)
+
 (defn- print-opaque
   "pretty_print_opaque_impl_type: the item bounds, Fn traits resugared with their Output, the others by name with
   their own arguments and associated item constraints, Sized when nothing else is printed"
@@ -1753,25 +1896,64 @@
         [fns trs has-sized _ lts] (reduce step [{} [] false false []] clauses)
         fns (sort-by (comp :order val) fns)
         paren (or (> (count fns) 1) (seq trs) (not has-sized))
+        ;; (queue 600k: each bound printed in its own binder, as rustc's wrap_binder does: its bound regions, the unnamed late
+        ;; ones the bound itself binds (the interface's `'^#N` in a clause, a Fn sugar's elided `&mut Self`), named 'a, 'b, ..
+        ;; past the names the opaque type's bounds use, from 'a again for each bound: hashbrown's prepare_resize's `impl for<'b>
+        ;; FnMut(&'b mut RawTableInner) + 'a`, where `impl FnMut(&mut RawTableInner)` was printed)
+        used (region-names clauses)
+        bind (fn [x]
+               (let [vars (let [acc (java.util.LinkedHashSet.)]
+                            (letfn [(walk [y] (cond (and (vector? y) (= :re-bound (first y)) (nil? (second y)) (>= (count y) 3) (not= :anon (nth y 2))) (.add acc y)
+                                                    (and (vector? y) (#{:dyn :fnptr :closure} (first y))) nil
+                                                    (vector? y) (doseq [z y] (walk z))
+                                                    (map? y) (doseq [z (vals y)] (walk z))
+                                                    :else nil))]
+                              (walk x))
+                            (vec acc))]
+                 (if (empty? vars)
+                   ["" x]
+                   (let [u (atom used)
+                         fresh (fn [] (let [n (first (remove @u (map #(str "'" (char (+ 97 %))) (range 26))))] (swap! u conj n) n))
+                         names (into {} (for [v vars] [v (fresh)]))
+                         ren (fn ren [y] (cond (and (vector? y) (contains? names y)) [:re-bound (names y) :late]
+                                               (and (vector? y) (keyword? (first y))) (into [(first y)] (map ren (rest y)))
+                                               (vector? y) (mapv ren y)
+                                               (map? y) (into {} (for [[k v] y] [k (ren v)]))
+                                               :else y))]
+                     [(str "for<" (str/join ", " (map names vars)) "> ") (ren x)]))))
         fparts (for [[[ins _] e] fns]
                  (if (contains? e :ret)
-                   (str (when paren "(") (get fn-names (:kind e)) "(" (str/join ", " (map print-ty ins)) ")"
-                        (when-not (= unit (:ret e)) (str " -> " (print-ty (:ret e)))) (when paren ")"))
+                   (let [[pre [ins ret]] (bind [ins (:ret e)])]
+                     (str (when paren "(") pre (get fn-names (:kind e)) "(" (str/join ", " (map print-ty ins)) ")"
+                          (when-not (= unit ret) (str " -> " (print-ty ret))) (when paren ")")))
                    nil))
         tparts (for [[[d args] items] trs]
-                 (let [own (own-args-no-defaults d (generics-any d) args)
+                 (let [[pre [args items]] (bind [args items])
+                       own (own-args-no-defaults d (generics-any d) args)
                        xs (concat (map print-arg own) (for [[ad term] items] (str (if (number? ad) (data-sym (def-of ad)) (path-name ad)) " = " (print-arg term))))]
-                   (str (print-def-path d []) (when (seq xs) (str "<" (str/join ", " xs) ">")))))
+                   (str pre (print-def-path d []) (when (seq xs) (str "<" (str/join ", " xs) ">")))))
         parts (concat (remove nil? fparts) tparts)
         parts (if (and has-sized (empty? parts)) ["Sized"] parts)]
     (str "impl " (str/join " + " parts) (apply str (for [r lts] (str " + " (print-region r)))))))
+
+(def ^:dynamic *fn-attrs*
+  "queue 600c (board 600c-5): within a run, a function's attribute names by its def path (the exports' :callee-attrs, mono's
+  *native-attrs*), else nil"
+  nil)
 
 (defn print-ty [t]
   (case (first t)
     :bool "bool" :char "char" :str "str" :never "!"
     (:int :uint :float) (second t)
     :param (nth t 2)
-    :adt (print-def-path (second t) (nth t 2))
+    :adt (let [[_ d args] t]
+           (if (and (string? d) (seq args) (not (re-find #"\{(impl|constructor)#\d+\}$" d))
+                    (empty? (:params (try (generics-any d) (catch Throwable _ nil)))))
+             ;; queue 600g (board item 10): an ADT std's interface lacks, a struct a library body declares
+             ;; (`Swizzle::concat_swizzle::{constant#0}::SimdShuffleIdx<const LEN: usize>`, the shuffle's index vector): an ADT
+             ;; has no parent generics, so every argument the instance gives it is its own, printed as rustc's path does
+             (str (print-def-path d []) (when *in-value* "::") (generic-delimiters (fn [] (str/join ", " (map print-arg args)))))
+             (print-def-path d args)))
     :ref (let [[_ r m e] t] (str "&" (when (print-optional-region? r) (str (print-region r) " ")) (when m "mut ") (print-ty e)))
     :ptr (str "*" (if (second t) "mut" "const") " " (print-ty (nth t 2)))
     :pat (str "(" (print-ty (second t)) ") is " (nth t 2))
@@ -1782,9 +1964,32 @@
     :fnptr (let [[pre sig] (name-binder (second t))] (str pre (print-sig sig)))
     :dyn (print-dyn (second t) (nth t 2))
     :opaque (print-opaque (second t))
+    ;; queue 600c (slice 38c): another module's or crate's opaque type (`[:ext-opaque PATH ARGS]`) by its item bounds, the
+    ;; interface's :opaques at PATH instantiated with ARGS, as rustc prints it unrevealed (Iterator::find::check's `impl
+    ;; FnMut((), &str) -> ControlFlow<&str>` in its fn type's output)
+    ;; (queue 600k: and its outlives bounds, `+ 'a`, a bound's named region the opaque's argument of that name where there is
+    ;; one: the captured late-bound 'a of the function whose signature holds it, printed as the signature's binder names it)
+    :ext-opaque (if-let [ss (get (:opaques *si*) (second t))]
+                  (let [named (into {} (for [a (nth t 2) :when (and (vector? a) (= :re-bound (first a)) (string? (second a)))] [(second a) a]))
+                        by-name (fn by-name [x] (cond (and (vector? x) (= :re-bound (first x)) (= 2 (count x)) (contains? named (second x))) (get named (second x))
+                                                      (and (vector? x) (keyword? (first x))) (into [(first x)] (map by-name (rest x)))
+                                                      (vector? x) (mapv by-name x)
+                                                      (map? x) (into {} (for [[k v] x] [k (by-name v)]))
+                                                      :else x))]
+                    (print-opaque (vec (for [b ss
+                                             :let [cl (case (head b)
+                                                        trait [:trait [(nth b 1) (mapv sty->ty (nth b 2))]]
+                                                        proj [:proj (nth b 1) (mapv sty->ty (nth b 2)) (sty->ty (nth b 3))]
+                                                        type-outlives [:type-outlives (sty->ty (nth b 1)) (sty->ty (list 'lt (nth b 2)))]
+                                                        nil)]
+                                             :when cl]
+                                         (by-name (subst cl (vec (nth t 2))))))))
+                  (str "{?" t "}"))
     ;; RF9's: a function item's type (its signature, then its value path), an inference variable
     :fndef (let [[_ d args] t
-                 sig (fndef-sig d)
+                 ;; (queue 600g, board item 15: a std function's signature with its anonymous constants unevaluated, as rustc's
+                 ;; fn_sig prints them; *sig-const-text*)
+                 sig (binding [*sig-const-text* true] (fndef-sig d))
                  ;; the signature's binder: its late-bound regions (named or anonymous) printed for<...>
                  late (fn late [x] (cond (and (number? d) (vector? x) (= :re-bound (first x)) (= 2 (count x))) [:re-bound (second x) :late]
                                          (and (number? d) (vector? x) (= :re-bound (first x)) (= :anon (nth x 2 nil))) [:re-bound nil :late (nth x 3)]
@@ -1792,10 +1997,29 @@
                                          (vector? x) (if (keyword? (first x)) (into [(first x)] (map late (rest x))) (mapv late x))
                                          (map? x) (into {} (for [[k v] x] [k (late v)]))
                                          :else x))
-                 [pre sig] (name-binder (late (subst* sig (vec args))))]
+                 ;; (queue 600k: another crate's function's late-bound regions as one binder: the interface writes a named one by
+                 ;; name (`'^'a`) and an anonymous one by its bound variable's index past the named ones (`'^#N`), but an opaque
+                 ;; output's captured lifetimes by index alone (core_check's opaque arguments), so `'^#K` with K below the named
+                 ;; ones' count is the K-th named one (the order of the inputs, where every late-bound named region appears):
+                 ;; hashbrown's prepare_resize `for<'b, 'a> fn(&'b RawTableInner, &'a Global, ..) -> Result<ScopeGuard<..,
+                 ;; impl for<'b> FnMut(&'b mut RawTableInner) + 'a>, ..>`, printed `for<'b, 'a, 'c>` with its 'a counted twice)
+                 by-index (fn [s]
+                            (let [named (vec (distinct (filter #(and (vector? %) (= :re-bound (first %)) (string? (second %)) (= :late (nth % 2 nil)))
+                                                               (tree-seq coll? seq (:inputs s)))))
+                                  f (fn f [x] (cond (and (vector? x) (= :re-bound (first x)) (nil? (second x)) (= :late (nth x 2 nil)) (integer? (nth x 3 nil))
+                                                         (neg? (long (nth x 3))) (< (- -1 (long (nth x 3))) (count named)))
+                                                    (nth named (- -1 (long (nth x 3))))
+                                                    (vector? x) (if (keyword? (first x)) (into [(first x)] (map f (rest x))) (mapv f x))
+                                                    (map? x) (into {} (for [[k v] x] [k (f v)]))
+                                                    :else x))]
+                              (if (and (string? d) (seq named)) (f s) s)))
+                 [pre sig] (name-binder (late (by-index (subst* sig (vec args)))))]
              ;; queue 474: the signature's own 'static kept (rustc's fn_sig instantiated at erased arguments:
              ;; `for<'a> fn(&'a (dyn Any + 'static)) -> bool {<(dyn Any + 'static)>::is::<u32>}`)
-             (str pre (binding [*sig-static* true] (print-sig sig)) " {" (binding [*in-value* true *sig-static* false] (print-def-path d args)) "}"))
+             ;; (queue 600c, board 600c-5: a safe function with #[target_feature] (codegen_fn_attrs' safe_target_features)
+             ;; printed `#[target_feature(..)] ` first, as pretty_print_type's FnDef: stdarch's `_mm_undefined_si128`)
+             (str (when (and *fn-attrs* (not= :unsafe (:safety sig)) (some #{"target_feature"} (*fn-attrs* d))) "#[target_feature(..)] ")
+                  pre (binding [*sig-static* true] (print-sig sig)) " {" (binding [*in-value* true *sig-static* false] (print-def-path d args)) "}"))
     :infer (case (second t) :int "{integer}" :float "{float}" "_")
     :closure (if-let [[tp _ seg] (lib-closure-print t)]
                ;; queue 464: a library closure (the export's data) as rustc prints another crate's closure: its path at its
