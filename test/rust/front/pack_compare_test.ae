@@ -801,6 +801,65 @@
         (check "negative: the old text (`+ '_`, 600g's s31b vectors census) is not rustc's"
                (= (pr mh) "for<'a> fn(&'a s::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + '_ {h::map::make_hasher::<u32, (), s::hash::RandomState>}")
                false)))
+    ;; queue 600l (slice 33b, the host's review batch H): Fn sugar's binders as rustc 1.100.1's MIR text prints them (pa1.rs,
+    ;; pa2.rs, RUSTC_BOOTSTRAP's -Zdump-mir=built): a trait object's output its projection's term outside the principal's binder
+    ;; (an anonymous bound region elided, a named one by its name); an opaque type's Fn bound its inputs in the bound's binder,
+    ;; its output in one of its own; a local's opaque type keeping the bound's binder through typeck's erasure; an enclosing
+    ;; signature's binder leaving the bound's regions to it; an erased print's binder names past the printed names alone
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {}}
+          pr (fn [t] (binding [c/*si* {} c/*std* sd c/*in-value* false c/*erased-regions* true] (c/print-ty t)))
+          u8t [:uint "u8"] F "core::ops::function::Fn"
+          dyn-fn (fn [ins out] [:dyn {:principal [F [[:tuple ins]]] :projections [["core::ops::function::FnOnce::Output" [[:tuple ins]] out]] :autos []} [:re-erased]])
+          opq (fn [ins out] [:opaque [[:trait ["core::marker::Sized" [[:param -2 "impl"]]]]
+                                      [:trait [F [[:param -2 "impl"] [:tuple ins]]]]
+                                      [:proj "core::ops::function::FnOnce::Output" [[:param -2 "impl"] [:tuple ins]] out]
+                                      [:type-outlives [:param -2 "impl"] [:re-erased]]] 7 []])
+          ra [:re-bound nil 1]]
+      (check "batch H (b): `&dyn Fn(&u8) -> &u8`, the output's anonymous region elided (rustc's first/use_first)"
+             [(pr [:ref [:re-erased] false (dyn-fn [[:ref ra false u8t]] [:ref ra false u8t])])
+              (pr [:ref [:re-erased] false (dyn-fn [[:ref [:re-bound nil :inner 0] false u8t]] [:ref [:re-bound nil :inner 0] false u8t])])]
+             [(str "&dyn for<'a> " F "(&'a u8) -> &u8") (str "&dyn for<'a> " F "(&'a u8) -> &u8")])
+      (check "batch H (b): an ADT's argument `'_`, a named one by its name, a written 'a with an anonymous input"
+             [(pr (dyn-fn [[:ref ra false [:slice u8t]]] [:adt "core::slice::iter::Iter" [ra u8t]]))
+              (pr (dyn-fn [[:ref [:re-bound "'q" :inner] false u8t]] [:ref [:re-bound "'q" :inner] false u8t]))
+              (pr (dyn-fn [[:ref [:re-bound "'a" :for] false u8t] [:ref ra false [:uint "u16"]]] [:tuple [[:ref [:re-bound "'a" :for] false u8t] u8t]]))]
+             [(str "dyn for<'a> " F "(&'a [u8]) -> core::slice::iter::Iter<'_, u8>") (str "dyn for<'q> " F "(&'q u8) -> &'q u8")
+              (str "dyn for<'a, 'b> " F "(&'a u8, &'b u16) -> (&'a u8, u8)")])
+      (check "batch H (a): an opaque type's Fn bound in its binder, the output in its own"
+             [(pr (opq [[:ref ra false [:param 0 "K"]]] [:bool])) (pr (opq [[:ref ra false u8t]] [:ref ra false u8t]))]
+             ["impl for<'a> Fn(&'a K) -> bool + '_" "impl for<'a> Fn(&'a u8) -> for<'a> &'a u8 + '_"])
+      (check "batch H (a): typeck's erasure keeps an opaque type's Fn binder (fn-sugar-binder's :inner), the local printed rustc's"
+             (let [e (#'tc/erase (opq [[:ref ra false [:param 0 "K"]]] [:bool]))]
+               [(get-in e [1 1 1 1 1 1 0 1]) (pr e)])
+             [[:re-bound nil :inner 0] "impl for<'a> Fn(&'a K) -> bool + '_"])
+      (check "negative: the bound's region erased (typeck before) prints no binder; a trait object's output named was printed"
+             [(pr (opq [[:ref [:re-erased] false [:param 0 "K"]]] [:bool]))
+              (= (pr (dyn-fn [[:ref ra false u8t]] [:ref ra false u8t])) (str "dyn for<'a> " F "(&'a u8) -> &'a u8"))]
+             ["impl Fn(&K) -> bool + '_" false])
+      (check "batch H (a): a bound's written `for<'y>` by its name, in the output's binder too (pa1's ek2), collect's and erased"
+             (let [y [:re-bound "'y" :for] t (opq [[:ref y false u8t] [:ref ra false u8t]] [:ref y false u8t])]
+               [(pr t) (pr (#'tc/erase t))])
+             ["impl for<'y, 'a> Fn(&'y u8, &'a u8) -> for<'y> &'y u8 + '_" "impl for<'y, 'a> Fn(&'y u8, &'a u8) -> for<'y> &'y u8 + '_"])
+      (check "batch H (a): a signature's binder leaves an opaque type's bound its own regions (prepare_resize's `for<'b, 'a, 'c>`)"
+             (first (#'c/name-binder [[:ref [:re-bound nil :late 0] false u8t] (opq [[:ref ra false u8t]] [:bool])])) "for<'a> "))
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {}}
+          si {:fns {"h::raw::prep" {:generics '[(type "A")] :parent-count 0 :has-self false :predicates []
+                                    :inputs '[(ref "'^#1" false (adt "h::raw::Inner" [])) (ref "'^'a" false (param 0 "A"))]
+                                    :output '(opaque "h::raw::prep::{opaque#0}" [(param 0 "A") (lt "'^#0")])
+                                    :variadic false :safety "Safe" :abi "\"Rust\""}}
+              :opaques {"h::raw::prep::{opaque#0}"
+                        '[(trait "core::marker::Sized" [(param -2 "impl")])
+                          (trait "core::ops::function::FnMut" [(param -2 "impl") (tuple [(ref "'^#0" true (adt "h::raw::Inner" []))])])
+                          (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [(ref "'^#0" true (adt "h::raw::Inner" []))])] (tuple []))
+                          (type-outlives (param -2 "impl") "'a")]}
+              :adts {"h::raw::Inner" {:generics []} "h::alloc::Global" {:generics []}}}
+          pe (fn [t] (binding [c/*si* si c/*std* sd c/*in-value* false c/*erased-regions* true] (c/print-ty t)))]
+      (check "batch H (a): a local of another module's opaque type (an export's :tc reprinted): its bound's binder 'a, the erased `+ 'a` no name in use"
+             (pe [:ext-opaque "h::raw::prep::{opaque#0}" [[:param 0 "A"]]]) "impl for<'a> FnMut(&'a mut h::raw::Inner) + '_"))
     ;; queue 600k (s32): a closure's signature deduced from a trait object of the crate's own (its Fn sugar's elided region the
     ;; local `[:re-bound nil 1]`) keeps the object's binder as its late-bound region, which erasure keeps: hashbrown's
     ;; reserve_rehash `&|table, index| ..` for raw.rs' `&dyn Fn(&mut Self, usize) -> u64`, the record's `for<'a> extern

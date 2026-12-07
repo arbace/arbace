@@ -29769,3 +29769,64 @@ that hold `:line N, :column M` and fails (status 1, the count on the standard er
 core-export's two writes and lib-unit's `export core` (bin/rust-front); for `export core --add` the added bodies' file before
 it is appended (the export's earlier bodies may predate export-line: an export from before b0ad0afeb holds them, slice 32's
 alloc 548 lines). No export text changes.
+
+## 2026-12-07 — Rust C2: Fn sugar's binders printed by rustc's rules: a trait object's output, an opaque type's bound, a local's opaque type (queue 600l, VM)
+
+On 600l-meta b8dd509a7 (slice 33b), the host's review batch H's two older print differences ("noted in passing"), both
+fail-closed through the judge: (a) a local of an opaque type printed without its Fn bound's binder (rvh1: rustc's `let _3: impl
+for<'a> Fn(&'a K) -> bool + '_;`, ours `impl Fn(&K) -> bool + '_` until PostAnalysisNormalize reveals the type); (b) a trait
+object's Fn sugar output printed with the principal's names (rvh5's first and use_first: rustc's `&dyn for<'a>
+core::ops::Fn(&'a u8) -> &u8`, ours `-> &'a u8`).
+
+rustc's rules, from pretty.rs and from the MIR text of two probe programs (.tmp/q600l/printer/src/pa1.rs, pa2.rs) compiled by the
+host's rustc 1.100.1 with RUSTC_BOOTSTRAP=1 -Zdump-mir=built (the pinned 1.99.1 helper is not on the VM; these printing rules
+are unchanged between the two):
+- pretty_print_dyn_existential prints the Fn sugar's output as `proj.skip_binder().term`, outside the principal's binder: its
+  bound regions are not renamed, an anonymous one prints elided (`-> &u8`, `-> Iter<'_, u8>`), a named one by its name
+  (`&dyn for<'q> Fn(&'q u8) -> &'q u8`; `for<'a> Fn(&'a u8, &u16) -> (&'a u8, u8)` prints `for<'a, 'b> .. -> (&'a u8, u8)`).
+- pretty_print_opaque_impl_type prints an Fn bound's inputs in the trait ref's binder and its output `return_ty`, a Binder of its
+  own, whose names start from 'a again: `impl for<'a> Fn(&'a u8) -> for<'a> &'a u8 + '_` (pa2's ek3), `impl for<'y, 'a> Fn(&'y u8,
+  &'a u8) -> for<'y> &'y u8 + '_` (pa1's ek2); with no region in the output no second binder (`-> bool`).
+- erase_regions keeps bound regions: a local's opaque type keeps its bounds' binders (pa1's user1 `let _3: impl for<'a> Fn(&'a u8)
+  -> bool + '_;`), and the names a binder takes are past the named regions the erased value shows (none of its free ones).
+
+The changes:
+- collect.ae, print-dyn: the Fn sugar's output printed from the object's own projection term (fn-sugar-output: a named bound
+  region `:late` so that an erased print keeps its name, an anonymous one as it is, printed elided), not from name-binder's
+  renamed one.
+- collect.ae, print-opaque: an Fn bound's inputs bound by one binder, its output by another (bind each).
+- collect.ae, binder-regions: an opaque type's bounds bind their own regions; an enclosing signature's binder does not take them
+  (a local fn's item type: hashbrown's prepare_resize `for<'b, 'a, 'c> fn(..) -> ..impl FnMut(&'c mut RawTableInner) + 'a`, rustc's
+  `for<'b, 'a> fn(..) -> ..impl for<'b> FnMut(&'b mut RawTableInner) + 'a`; core's clone_try_fold `for<'a> fn(F) -> impl FnMut(B,
+  &'a T) -> R`, rustc's `fn(F) -> impl for<'a> FnMut(B, &'a T) -> R`). The signature's late-bound regions appear in its inputs,
+  outside the opaque type, so none is lost.
+- collect.ae, print-opaque's names in use: in an erased print the names the printed value shows (printed-region-names), not its
+  free named regions, which print `'_`: a local of another module's opaque type (an export's :tc reprinted at an instance) printed
+  `impl for<'b> FnMut(&'b mut ..) + '_`, past the bounds' `+ 'a`; rustc's `for<'a>`.
+- typeck.ae, erase: an opaque type's Fn bounds keep their binder, fn-sugar-binder's `[:re-bound nil :inner N-1]`, as the defining
+  body's raw-bounds already did and as dyn-binder keeps a trait object's (a `for<'y>` the bound writes, collect's `[:re-bound "'y"
+  :for]`, kept `:inner` by its name, not collapsed to a bare `'y`); calls through the bound read the clauses as the trait
+  object's are read (unify takes any region), so `f(&v)` is typed as before, the local's type printed rustc's.
+- collect.ae, print-opaque's binder: a `for<'y>` the bound writes (`:for`, erased `:inner`) bound by its name with the anonymous
+  ones (pa1's ek2), a signature's own named regions (`:late`, bare) not.
+
+Checks: pack-compare-test's batch H cases (each printed text above as rustc 1.100.1 printed it, typeck's erase keeping the
+binder, the signature's binder leaving the bound's regions, another module's opaque type at an instance, a bound's `for<'y>`;
+negatives: the erased bound's text without a binder, the object's output named), pack-compare-test passed, 317 ok; auto-test
+and rind-test (12/12) passed.
+
+Which export texts change (slice 32's exports scanned for every printed type with an opaque type's Fn bound or a trait object's
+Fn output holding a region): no trait object's output holds a bound region in any export, nor an opaque type's Fn output; the
+fn item types of local functions whose opaque output's Fn bound takes a reference change (the signature's binder no longer takes
+the bound's region): core's five call texts in cloned's and copied's try_fold and try_rfold, flatten's try_fold and skip_while's
+next (`for<'a> fn(F) -> impl FnMut(B, &'a T) -> R {clone_try_fold..}` to `fn(F) -> impl for<'a> FnMut(B, &'a T) -> R {..}`; the five
+bodies `:equal false` at the export, judged at the instance, where the text is reprinted from the externalized :tc) and
+hashbrown's five (make_hasher's and equivalent_key's in HashMap::reserve, get and insert, prepare_resize's in resize_inner),
+and hashbrown's resize_inner's local of prepare_resize's opaque type (`impl FnMut(&mut raw::RawTableInner) + '_` to `impl for<'a>
+FnMut(&'a mut raw::RawTableInner) + '_`); the `impl FnMut(&T) -> bool` texts in core and hashbrown are argument-position impl
+Trait parameters' names, unchanged. Neither class is among threads' remaining rows (0041e5bdb's journal entry; 600j's s32p dumps
+hold no such text); the core and hashbrown bodies are judged at the program's instance, where their texts are reprinted from the
+externalized types, which the interface printer already printed with the bound's binder.
+Alternatives: printing a local opaque type from its item bounds by its id (as :ext-opaque prints from the interface) instead of
+keeping the binder through erasure: it would bypass the fn item printer's renaming (by-index, late) and differs from the type's
+own value; keeping erasure as is and naming `[:re-erased]` in the bound: an erased region cannot be told from the bound's.
