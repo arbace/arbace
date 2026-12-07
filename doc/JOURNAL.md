@@ -36504,3 +36504,32 @@ copied). Survey: doc/asm/RISCV64-SURVEY.md, "As built: RV9's IFUNC".
   walks `__rela_iplt_start..__rela_iplt_end` itself. Considered: an rv64i loader option (rejected: no kernel does it).
 - Open: RVS74 (the `.relro_padding` rule for amd64 and arm64; recommended (a)), RVS75 (IFUNC on amd64 and arm64; recommended (b), a
   refusal there). Nothing refused.
+
+## 2026-12-07: RV9's CFA relaxation, subsections and .prefalign (branch rv9-mech, from mac/asm-rv-1207 1e502c98c; RVS73 (a), proposals RVS76-RVS77)
+
+Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RV9's CFA relaxation, subsections and .prefalign"), the user's RVS73 (a) of
+2026-12-07: the 33 lines RV5's closing classed `:cfi-relax`, `:subsection` and `:unsupported-directive` (.prefalign) are met.
+- Sources: llvm-project 23.1.5 (the pinned tarball `.tmp/llvm/llvm-project-23.1.5.src.tar.xz`): llvm/lib/MC/MCObjectStreamer.cpp,
+  MCAssembler.cpp, MCStreamer.cpp, MCExpr.cpp, MCParser/{ELFAsmParser,AsmParser,MCTargetAsmParser}.cpp, include/llvm/MC/MCSection.h,
+  lib/Target/RISCV/MCTargetDesc/RISCVAsmBackend.cpp, lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp; lld/ELF/Arch/RISCV.cpp. Written
+  again in Arbace (Apache-2.0 WITH LLVM-exception, LICENSE.md's existing entry for llvm-project).
+- `arbace/asm/obj.ae` (shared): numbered subsections behind the arch's `:subsections` (lists by number, joined at the layout;
+  `.text/.data/.bss N`, `.subsection`, `.pushsection NAME, N`, `.previous`/`.popsection` by pair); MC's fragment layout order per
+  chunk (`:lorder`: variable tails one order, special fragments two, newFragment counted) for RISCVAsmBackend::relaxAlign's
+  comparison across subsections; `.prefalign` (relaxPrefAlign); relaxDwarfCFA's relocated advances and the FDE range as a fixup
+  behind `:cfi-relax`; the last FDE's padding by `:code-ptr-size`. `arbace/asm/riscv64/obj.ae`: the hooks, copySTI's new fragments
+  per `.option`/`.attribute arch`, the CIE data alignment -8 on RV64 and the RV32 padding 4 (both RISCVMCAsmInfo's, found by the
+  comparison below). `arbace/asm/riscv64/link.ae` untouched (it relocates SET/SUB already; rv9-ifunc works there).
+- How MC numbers fragments was measured with the host's llvm-mc 23.1.7 by hand (the oracle tier's tool; no check runs it): reading
+  the code alone gave a model that missed MCTargetAsmParser::copySTI's newFragment on `.option norelax`, which align-after-relax's
+  run without LATE depends on. Then differential probes by hand: 77 subsection files, 90 frame objects (RV64 +relax/-relax, RV32
+  +c,+relax) and 12 `.prefalign` files byte for byte against llvm-mc but 7 (a `.uleb128` forward reference's symbol order, RVS77).
+- Checks (each with its controls failing as they must): riscv64 object-verdict whole 15,739 of 15,856 met (15,706 before; only
+  align-after-relax, cfi-advance, prefalign moved, each whole), recorded; encode-check 5,103 and 3,716 of 3,735, lld-check 882 of
+  1,527, relax-check whole: records unchanged under `--record`. amd64 object-check musl/synthetic/mc-x86-obj and object-verdict,
+  arm64 object-check, mc-aarch64-obj and object-verdict rerun with `--record`: records unchanged. The classes `:subsection` and
+  `:cfi-relax` removed with their marks in arbace.asm.riscv64.objcheck.
+- Alternatives considered: the chunk order as the layout order (RV5's; fails the run without LATE); subsections for every arch
+  (moves amd64's and arm64's results: RVS76); exact copySTI counts for a whole ISA string (approximated by the features cleared and
+  set). Open: RVS76 (subsections for amd64 and arm64), RVS77 (the `.uleb128` symbol order and the static link's .eh_frame
+  terminator found by the probes). Scratch in the worktree's `.tmp/` (`pr*`, `probe`, `lk`, `llvmsrc`: small).

@@ -296,12 +296,23 @@
           (and (:chunk m) (not (:var m))) [(:chunk m) (:off m)]
           :else nil)))
 
-(defn- chunks-of ^java.util.ArrayList [ctx c] (:chunks @(.get ^java.util.ArrayList (:sections ctx) (int (:sec @c)))))
+(defn- chunks-of
+  "The list the chunk c is in: its section's, or before the layout joins them its subsection's (RV9)."
+  ^java.util.ArrayList [ctx c]
+  (let [s @(.get ^java.util.ArrayList (:sections ctx) (int (:sec @c)))]
+    (if-let [^java.util.TreeMap subs (:subs s)] (.get subs (long (:sub @c 0))) (:chunks s))))
+
+(defn- same-list?
+  "Whether two chunks are in one list (RV9: before the layout, chunks of two subsections are not: attemptToFoldSymbolOffsetDifference's
+  walk never meets the other's fragment, no fold)."
+  [ca cb]
+  (and (= (:sec @ca) (:sec @cb)) (= (long (:sub @ca 0)) (long (:sub @cb 0)))))
 
 (defn- foldable?
   "Whether A at [CA OA] less B at [CB OB], one section's places, folds: no linker-relaxable chunk with B before its end and A
   after it, and only chunks of known size between."
   [ctx [ca ^long oa] [cb ^long ob]]
+  (and (same-list? ca cb)
   (let [ia (long (:order @ca)) ib (long (:order @cb))
         rev (if (= ia ib) (< oa ob) (< ia ib))
         [fb sbo fa sao] (if rev [ca oa cb ob] [cb ob ca oa])
@@ -315,7 +326,7 @@
               ;; (an LEB fragment is none of the kinds the slow path sizes: no fold across it)
               (or (#{:data :align :nops} (:kind fm)) (and (= :relax (:kind fm)) (not (:leb fm)))
                   (and (= :fill (:kind fm)) (not (:reported fm)))) (recur (inc i) bb aa)
-              :else false)))))
+              :else false))))))
 
 (def ^:private ^:dynamic *no-fold* false)
 
@@ -330,7 +341,7 @@
       (and (nil? (:add v)) (nil? (:sub v))) (:c v)
       (and (:add v) (:sub v))
       (let [pa (place ctx (:add v)) pb (place ctx (:sub v))]
-        (when (and pa pb (= (:sec @(first pa)) (:sec @(first pb))))
+        (when (and pa pb (same-list? (first pa) (first pb)))
           (let [[ca ^long oa] pa [cb ^long ob] pb
                 ia (long (:order @ca)) ib (long (:order @cb))
                 rev (if (= ia ib) (< oa ob) (< ia ib))
@@ -532,10 +543,25 @@
                   (o/fail "unsupported relocation type")))))
 
 (defn- sub-types [kind ^long size]
+  (if (= :cfa (first kind))
+    ;; RV9: a frame's advance across linker relaxation, its pair the kind's (relaxDwarfCFA's SET/SUB)
+    [(nth kind 2) (nth kind 3)]
+  (do
   ;; a LEB's pair (RISCVAsmBackend::relaxLEB128's FK_Data_leb128; a signed one is not absolute)
   (when (and (= :leb (first kind)) (not= :uleb (nth kind 2))) (o/fail ".sleb128 expression is not absolute"))
   (when (and kind (not= :leb (first kind))) (o/fail "expected relocatable expression"))
-  (if (= :leb (first kind)) [60 61] (case size 1 [33 37] 2 [34 38] 4 [35 39] 8 [36 40] (o/fail "unsupported fixup size"))))
+  (if (= :leb (first kind)) [60 61] (case size 1 [33 37] 2 [34 38] 4 [35 39] 8 [36 40] (o/fail "unsupported fixup size"))))))
+
+(defn- cfa-advance
+  "RV9: RISCVAsmBackend::relaxDwarfCFA's encoding of an advance of D bytes whose difference does not fold: [OPCODE FIELD-SIZE KIND],
+  DW_CFA_advance_loc with R_RISCV_SET6/SUB6 in its low six bits, else advance_loc1, 2 or 4 with SET8/SUB8, SET16/SUB16, SET32/SUB32
+  over the field after it."
+  [^long d]
+  (cond (< d 64) [0x40 0 [:cfa false 53 52]]
+        (< d 256) [0x02 1 [:cfa false 54 37]]
+        (< d 65536) [0x03 2 [:cfa false 55 38]]
+        (< d 4294967296) [0x04 4 [:cfa false 56 39]]
+        :else (o/fail "unsupported CFA encoding")))
 
 ;; writeNopData: an odd byte zero, a c.nop for 2 bytes (with or without C), then `addi x0, x0, 0`
 (defn- nops ^java.util.List [^long n _mode]
@@ -586,7 +612,8 @@
             en (:enc @c)]
         (when (lr? (:fixups en))
           (swap! c assoc :lr true)
-          (when-not (:first-lr @sec) (swap! sec assoc :first-lr (:order @c)))))
+          ;; (RV9: the fragment's layout order within its subsection, MCSection::setFirstLinkerRelaxable)
+          (when-not (:first-lr @sec) (swap! sec assoc :first-lr (:lorder @c)))))
       (let [fxs (if mc (insn-fixups e)
                     (if (= -1 (long (:known e))) [] (o/unsupported :insn-fixup (str ".insn with a symbolic operand (" (:insn e) ")"))))
             ch (o/cur-data! ctx) ^java.util.ArrayList b (:bytes @ch) base (.size b)]
@@ -598,9 +625,9 @@
         (when (lr? fxs)
           (let [sec (o/cur-sec ctx)]
             (swap! ch assoc :lr true)
-            (when-not (:first-lr @sec) (swap! sec assoc :first-lr (:order @ch)))
-            ;; MCObjectStreamer::emitInstToData: no data after a linker-relaxable instruction in its fragment
-            (o/add-chunk! sec (o/data-chunk))))))))
+            (when-not (:first-lr @sec) (swap! sec assoc :first-lr (:lorder @ch)))
+            ;; MCObjectStreamer::emitInstToData: no data after a linker-relaxable instruction in its fragment (newFragment)
+            (o/new-fragment! sec 1)))))))
 
 (defn- pcrel-label
   "The temporary label RV3's auipc-pair names for its second instruction (`.Lpcrel_hiN`), or nil."
@@ -648,19 +675,48 @@
 
 (def ^:private ^:dynamic *in-align* false)
 
+(defn- copy-sti-count
+  "RV9: how many times RISCVAsmParser's `.option TEXT` (or `.attribute arch`, \"arch, rv\") calls MCTargetAsmParser::copySTI, each
+  a new fragment, from the state BEFORE and AFTER: pop once; rvc, relax, norelax, exact, noexact once when the features changed;
+  norvc once for each of C and Zca it clears; arch's +EXT and -EXT once for each extension that toggles, a whole ISA string
+  (resetToArch) once for each extension feature cleared and each set."
+  ^long [before after ^String text]
+  (let [fb (:features before) fa (:features after)
+        word (second (re-find #"^\s*([A-Za-z_]+)" text))
+        ext? (set (keys (:extensions @enc/table)))]
+    (case word
+      "pop" 1
+      "norvc" (count (filter fb ["FeatureStdExtC" "FeatureStdExtZca"]))
+      ("rvc" "relax" "norelax" "exact" "noexact") (if (= fb fa) 0 1)
+      "arch" (if (re-find #"^\s*arch\s*,\s*[+-]" text)
+               ;; (each +EXT or -EXT names one feature; its implications toggle with it, one copySTI)
+               (count (for [[_ sign nm] (re-seq #"([+-])\s*([A-Za-z0-9_]+)" text)
+                            :let [f (@enc/ext-by-name (str/lower-case nm))]
+                            :when (and f (if (= sign "+") (and (not (fb f)) (fa f)) (and (fb f) (not (fa f)))))]
+                        f))
+               (+ (count (filter ext? fb)) (count (filter ext? fa))))
+      0)))
+
 (defn- directive [ctx h args]
   (let [form (cons (symbol "asm" h) args)
         cv (fn [e] (let [e (o/resolve-expr ctx e)] (or (o/const-value e @(:syms ctx)) (o/unsupported :expression (str "." h " " (pr-str e))))))
         rv! (fn [g] (try (swap! *rv* update :st g)
                          (catch arbace.lang.ExceptionInfo ex (if (:asm/refused (ex-data ex)) (o/fail (.getMessage ex)) (throw ex)))))]
     (case h
-      "option" (let [t (str/trim (str (first args)))]
+      "option" (let [t (str/trim (str (first args)))
+                     before (st)]
                  (rv! #(enc/option % t))
+                 ;; RV9: MCTargetAsmParser::copySTI's new fragment for each change of the subtarget (setFeatureBits and
+                 ;; clearFeatureBits when the feature toggles, popFeatureBits always)
+                 (o/new-fragment! (o/cur-sec ctx) (copy-sti-count before (st) t))
                  (when (re-find #"^(arch|rvc|norvc|pop)\b" t) (set-arch!))
                  nil)
       "attribute" (let [[tag v] args
+                        before (st)
                         _ (rv! #(enc/attribute % form))
                         n (if (symbol? tag) (enc/attribute-tags (str/replace (str tag) #"^Tag_RISCV_" "")) (enc/ev tag))
+                        ;; (RV9: `.attribute arch`'s resetToArch, copySTI's new fragments)
+                        _ (when (= 5 (long n)) (o/new-fragment! (o/cur-sec ctx) (copy-sti-count before (st) "arch, rv")))
                         v (if (= 5 (long n)) (isa-string (st)) (attr-value n v))]
                     (when (= 5 (long n)) (set-arch!))
                     (swap! *rv* update :attrs (fn [as] (if (some #(= n (first %)) as) (mapv #(if (= n (first %)) [n v] %) as) (conj (vec as) [n v]))))
@@ -742,9 +798,12 @@
   (doseq [sec (:sections ctx) :let [fl (:first-lr @sec)] :when fl
           c (vec (:chunks @sec)) :let [m @c]
           :let [minnop (if (or (:align-rvc @*rv*) (:zca m)) 2 4)]
-          :when (and (= :align (:kind m)) (:nops m) (> (long (:order m)) (long fl)) (> (long (:align m)) minnop))]
+          ;; (RV9: relaxAlign's `F.getLayoutOrder() <= Sec->firstLinkerRelaxable()`, the alignment's order in the joined
+          ;; section against the first linker-relaxable fragment's within its subsection: an alignment of a lower-numbered
+          ;; subsection may be taken as after it, MC's conservative reading)
+          :when (and (= :align (:kind m)) (:nops m) (> (long (:lorder m)) (long fl)) (> (long (:align m)) minnop))]
     (let [size (- (long (:align m)) minnop)]
-      (reset! c {:kind :data :offset 0 :order (:order m) :sec (:sec m) :lr true
+      (reset! c {:kind :data :offset 0 :order (:order m) :sec (:sec m) :lorder (:lorder m) :lr true
                  :bytes (java.util.ArrayList. ^java.util.Collection (vec (nops size 0)))
                  :fixups (doto (java.util.ArrayList.) (.add [0 0 size [:align false] false 0]))}))))
 
@@ -776,6 +835,9 @@
   {:machine EM_RISCV
    :llvm-temp-names true
    :fde-pcrel true
+   ;; RV9: numbered subsections (MCSection's Subsections) and a frame's advances under linker relaxation (relaxDwarfCFA)
+   :subsections true
+   :cfi-relax cfa-advance
    ;; .reloc's relocations merged with a section's own by offset, as x86-64's and AArch64's (llvm-mc 23.1.5: a directive at
    ;; offset 0 before a .uleb128's pair at 1, lld's riscv-reloc-leb128)
    :reloc-directives-merged true
@@ -823,7 +885,11 @@
              ;; an alias typed gnu_indirect_function stays its own symbol in a relocation (MCExpr's canExpand)
              o/*keep-var* (fn [_ctx s] (= 10 (long (:type @s))))
              *rv* (atom (run-state opts))
-             o/*arch* (assoc arch :elf-class (if (false? (:rv64 opts)) 32 64))]
+             ;; (RV9: the CIE's data alignment factor -CalleeSaveStackSlotSize, RISCVMCAsmInfo's 8 on RV64 and 4 on RV32)
+             o/*arch* (cond-> (assoc arch :elf-class (if (false? (:rv64 opts)) 32 64))
+                        (not (false? (:rv64 opts))) (assoc-in [:cie :data-align] -8)
+                        ;; (and the last FDE's padding, the code pointer's size)
+                        (false? (:rv64 opts)) (assoc :code-ptr-size 4))]
      (o/assemble items {:defsym (:defsym opts)}))))
 
 (defn assemble-file
