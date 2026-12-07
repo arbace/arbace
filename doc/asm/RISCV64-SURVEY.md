@@ -1398,10 +1398,11 @@ The user's decisions after RV6 (doc/JOURNAL.md, "RISC-V parked at RV6"), each as
 When the line resumes, apply the `:na` marks in the records. Estimate to 100/100/100: RV7 (5-9 working days), RV8 (4-7), RV9
 (2-3), RV5's and RV6's remaining gaps (about 1). That is 2-4 calendar days of agents.
 
-## As built: RV7, Go on rv64i's preparation, RV8 (2026-12-07; branch `rv8-go`, from `mac/asm-rv-1207` `df0101ed3`, `mac/rv7-emu` `c8465fa25` merged)
+## As built: RV8, the preparation (2026-12-07; branch `rv8-go`, from `mac/asm-rv-1207` `df0101ed3`; `mac/rv7-emu` `129fd6b42` and `mac/rv7-core` `5cb572bfd` merged)
 
-RV8 (§7.3's third and fourth bullets, §14) needs rv64i, which RV7's other agents were building when this was written
-(`mac/rv7-core` was a skeleton; `mac/rv7-emu` had the Linux layer). Everything up to the run was built and checked here: the corpus
+RV8 (§7.3's third and fourth bullets, §14) needs rv64i, which RV7's other agents were building when this was written. Everything
+up to the run was built and checked first (below); rv64i then ran Go within the hour, on `mac/rv7-core` + `mac/rv7-emu` + `rv7-fp` merged
+into this branch, and the first runs are in "The first runs on rv64i" at the end of this section. Built first: the corpus
 built for linux/riscv64 and pinned, the references, Go's tools built with their wants recorded from native runs, the runners, their
 negative controls and a test of the runners' own plumbing. a64i's `goroot-check` and `go-check --tools` (AR19-AR24) are the model;
 the one difference that shapes everything is that **this host is amd64 and has no riscv64 CPU**, where a64i took its reference from
@@ -1409,12 +1410,11 @@ the M2's own run of the arm64 binary.
 
 **The files.**
 - `bin/lib/rv64i/goroot-check.bash`, `go-check.bash`, `env.bash` (path `bin/lib/rv64i/*` added to `arbace_crop_paths`,
-  `test/gate/audit.ae`'s `crop-rules` and `test/gate/gate-key-crops-test.bash`: RVS20 (a), no key moves) and
-  `bin/lib/rv64i/dispatch.patch`: the dispatch hunk for `bin/rv64i`, which `rv7-core` owns (two `case` words, `go-check|goroot-check`,
-  and their usage lines; `patch -p1` against `mac/rv7-core`'s `e0c7d2d57` checks clean). Until it is applied the scripts run alone:
-  `bin/lib/rv64i/goroot-check.bash ...` and `go-check.bash ...`. The driver is `RV64I_EXE`, else `.tmp/rv64i/rv64i` (what `bin/rv64i
-  light` builds), run as `rv64i run --stats EXE ARG...` with the statistics line `rv64i: N instructions in ...` last on stderr, as
-  a64i's (rv7-core's `bin/rv64i` has this interface).
+  `test/gate/audit.ae`'s `crop-rules` and `test/gate/gate-key-crops-test.bash`: RVS20 (a), no key moves) and the dispatch hunk in
+  `bin/rv64i` (rv7-core's: one `case` line, `go-check|goroot-check`, and their usage text; rv7-emu's own `go-check` line, which ran
+  `test/asm/rv64i-go/check.bash`, is replaced by it, bin/rv64i merged by union with rv7-emu's `fp-check`). The scripts also run alone.
+  The driver is `RV64I_EXE`, else `.tmp/rv64i/rv64i` (what `bin/rv64i light` builds), run as `rv64i run --stats EXE ARG...` with the
+  statistics line `rv64i: N instructions in ...` last on stderr, as a64i's.
 - `test/asm/rv64i-goroot/{check.bash,one.bash,judge.ae,controls.txt,known.edn,plain.bash,built.sha256}`,
   `test/asm/rv64i-goroot-results-riscv64.edn` (empty until a whole run), `test/asm/divergences-rv64i-goroot.edn`.
 - `test/asm/rv64i-go/{compile,gofmt,vet,maps,nilderef,osroot,selectpanic,smc}/` and `test/asm/controls-rv64i-go-tools.txt`
@@ -1458,7 +1458,7 @@ whole and as a slice (`--from 100 --count 40`) against it: ok. Its controls: `go
 against 235.go's, 235.go's output against helloworld's golden, helloworld's against issue19028's), `goroot-4` (rv64i's budget is CPU
 time: a shim that sleeps 3 s passes under a 2 s budget, one that spins times out), `goroot-5` (the pin); with the fault
 `PLAIN_FAULT=status` (status 7 for every run) on four programs the check fails with `failing-differs` for each and "recorded :pass"
-for each, exit 1. The 1,172 passes agree with goi's record on the same programs and the same standard.
+for each, exit 1.
 
 **3. Go's tools for riscv64** (`go-check --tools`, `test/asm/rv64i-go/NAME/{tool,inputs,runs,want}`, a64i's formats and its AR21-AR23
 inputs with arm64 replaced by riscv64): `gofmt`, `go vet` (`cmd/vet`, with the configurations `go vet -a -work` makes in a cross
@@ -1474,7 +1474,7 @@ the linked program's run and its run with an argument, the linker's version); th
 `file(1)` says. Where a run names the executable cmd/link made (`./out/m`), the native side cannot run a riscv64 binary and runs its
 amd64 build of the same package (`compile/ref`; p has an `add_amd64.s` beside `add_riscv64.s`), whose output is the same. `gofmt` 9 runs,
 `vet` 16. Recorded from the native runs (`--record`, no riscv64 CPU needed) and held on a second whole run (the Go builds rerun, the
-inputs rebuilt): all as wanted. rv64i's side, when it runs, must equal them byte for byte: the strong claim of §7.3.
+inputs rebuilt): all as wanted. rv64i's side must equal them byte for byte: the strong claim of §7.3 (met: below).
 
 **The programs** (`go-check`, a64i's AR19-AR20): maps, nilderef, osroot, selectpanic (copied from a64i's with a64i/arm64 replaced) and
 `smc`, written anew for riscv64: code written at run time and run (`jalr` through t0), rewritten, self-modifying (auipc, lw, lui, add, sw,
@@ -1483,12 +1483,35 @@ code's own `ecall` (mmap, a7 = 222). Go's assembler has no mnemonic for `fence.i
 decoded by Arbace's own decoder (`bin/repr-asm --arch riscv64 decode`) and read back as intended. Each program built for riscv64
 and amd64, the amd64 run native against `want.txt` (all pass; smc is riscv64-only and not run natively: the build is its check
 here). Controls `go-1` to `go-15` (`controls-rv64i-go-tools.txt`): a program's or tool's run judged by another's want must fail; judged on
-rv64i's runs, under `--native-only` on the native's (all fail as they must: 15 of 15).
+rv64i's runs, under `--native-only` on the native's (13 of them judged there, smc's on rv64i's run only); `go-check` also reads rv7-emu's
+`controls-rv64i-go.txt` (with its `RV64I_LINUX_INJECT` column) and `--record` writes a program's `want.txt` from its native run.
 
-**Not done, for the run**: nothing has run on rv64i. The first slice (`goroot-check --count 100`), the classes of `known.edn`
-(`:speed` with the first timeouts, `:one-process`, the arch-dependent and rv64i's faults) and the whole record wait for rv64i to run Go;
-`go-check` (programs and `--tools`) wait for the same. Merging `rv7-core` with `rv7-emu` conflicts on `go/arbace/emu/{elf,riscv64}.ae`
-and `go/arbace/rv64i/thread.ae` (both wrote them); that is theirs to settle.
+### The first runs on rv64i (the same day, `mac/rv7-core` `5cb572bfd` + `mac/rv7-emu` `129fd6b42` merged)
+
+`bin/rv64i light` built the driver; hello, world ran in 274,667 instructions (24 M/s). **`goroot-check`, the whole corpus, 12 jobs: 1,144 of 1,179
+pass, `:not-riscv64` 5, `:one-process` 19, `:speed` 11, none failing; recorded** (`test/asm/rv64i-goroot-results-riscv64.edn`), then
+re-run whole against the record (under the load of six other long runs): ok, the same numbers. About 10 G guest instructions, 750 s
+of CPU, 2 to 4 minutes of wall time; the slowest passing programs about 3 G instructions. The classes, by reason:
+- **`:one-process` 19**: const7, bug369, issue11771, issue14636, issue16037_run, issue19658, issue21317, issue21576, issue22660,
+  issue22662b, issue33555, issue52127, issue54542, issue9355, issue9862_run, linkmain_run, linkobj, linkx_run, nosplit: the same 19
+  programs a64i has, all importing `os/exec` and failing with `fork/exec /root/tamago-go/bin/go: function not implemented`: rv64i is
+  one process (fork, vfork, execve, CLONE_VFORK clone are ENOSYS). By design/deferred as on arm64.
+- **`:speed` 11**: abi/uglyfib, finprofiled, issue13169, issue78081, issue79186 ran over 120 s of CPU time; abi/fibish, fibish_closure,
+  divmod, issue39541, issue80188, heapsampling are within a third of it (90 to 135 s) and flipped between runs (a64i's queue 308 case:
+  known, so not run). Measured once with a 900 s budget, alone on the machine: the six near ones pass (fibish 127 s of CPU,
+  fibish_closure 136, heapsampling 130, divmod 100, issue39541 90, issue80188 90), the other five: see the tail of this section.
+- **`:not-riscv64` 5**: issue15002, issue15277, issue37513, issue74648, linknameasm (`//go:build amd64`).
+- **arch-dependent 0, rv64i faults 0**: no program in the corpus passes on amd64 and fails on rv64i, so no row needed
+  `:arch-fma`, `:arch-goarch`, `:arch-layout` or `:rv64i-fault` (the classes stay declared, empty). Every pass is the program meeting its
+  own `.out` standard on rv64i; no row is `:gc-amd64` (every program meets the standard).
+`go-check`: the programs (hello, goroutines, maps, nilderef, osroot, ossignal, preempt, selectpanic, smc, timers) **10 of 10 as wanted**,
+smc included (code written at run time, fence.i, a file mapped over the running page), preempt's signal preemption and ossignal's
+delivery included; rv7-emu's `go-3` (preempt under `nodeliver`) fails as it must. **`--tools`: 42 of 42 runs byte for byte as the amd64
+builds' native runs** (stdout, stderr, status, the files' SHA-256): gofmt 9 runs (38 M instructions), vet 16 (893 M), compile 17 (1.68 G:
+cmd/compile, cmd/asm, cmd/link and cmd/pack: p and r compiled, the listing, the assembler's object, the packed archive, **the linked
+riscv64 executable equal to the one the amd64-hosted linker wrote, and then run on rv64i**), all the controls failing as they must.
+
+**Faults of rv64i found: none by this check.** Observations for rv7: the `--stats` line counts instructions, no memory; nothing was refused.
 
 ### Proposed (RV8)
 
