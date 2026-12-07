@@ -1429,5 +1429,57 @@
       (check "600i control: outside a crate (no definitions): unknown as before"
              (binding [build/*closure-tys* {}] [(build/closure-upvar-tys [:closure txt sig at-use]) (build/needs-drop? [:closure txt sig at-use])])
              [nil true]))
+;; queue 600e (600e-85, slice 33): spawn_unchecked::{closure#1}'s glue, "blocks 5 against 7": its MaybeDangling<C> field needs no drop
+    ;; by build's copy?, MaybeDangling's derived `impl<P: Copy> Copy` held by typeck's builtin Copy of every closure; now a closure's
+    ;; Copy, where build asks, by its upvars (tc/*closure-copy*)
+    (let [txt "{closure@test/rust/eval/threads.rs:38:27: 38:34}"
+          cl [:closure txt {:inputs [] :output [:tuple []]}]
+          md [:adt "core::mem::maybe_dangling::MaybeDangling" [cl]]
+          ;; (MaybeDangling's derived Copy impl, its clause `P: Copy`, as the solver's impl search proves it: holds? on P)
+          cty (fn [t] (case (first t) :adt (tc/holds? ["core::marker::Copy" [(first (nth t 2))]]) :int true :ref (not (nth t 2)) false))
+          ;; (the lang items holds? names before its builtin arms)
+          langs {:lang {"sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized" "pointee_sized" "core::marker::PointeeSized"
+                        "destruct" "core::marker::Destruct" "tuple_trait" "core::marker::Tuple" "freeze" "core::marker::Freeze"
+                        "coroutine" "core::ops::Coroutine" "copy" "core::marker::Copy" "clone" "core::clone::Clone"}}
+          cp (fn [ups] (with-redefs [tc/copy-type? cty] (binding [c/*std* langs build/*closure-tys* {txt ups}] (#'build/copy? md))))]
+      (check "600e (600e-85): MaybeDangling<C> of a closure owning a `&mut i32` is no Copy (its glue drops the field)"
+             (cp [[:ref [:re-erased] true [:int "i32"]]]) false)
+      (check "600e (600e-85) control: MaybeDangling<C> of a closure capturing an i32 is Copy"
+             (cp [[:int "i32"]]) true)
+      (check "600e (600e-85) control: typeck's own solver (no *closure-copy*) holds a closure Copy, and Clone under the hook too"
+             (binding [c/*std* langs] [(tc/holds? ["core::marker::Copy" [cl]]) (binding [tc/*closure-copy* (constantly false)] (tc/holds? ["core::clone::Clone" [cl]]))])
+             [true true]))
+    ;; queue 600e (600e-85, slice 33): in_place_collect's from_iter, `let fun: fn(I) -> Vec<T> = const { .. }`: a generic inline const
+    ;; of function pointer type used as a value keeps its def and the instance's arguments (:inline-args) for the whole evaluation;
+    ;; as a call's callee (quicksort's partition) it stays inline-fn-item's
+    (let [usz [:uint "usize"]
+          fty (build/ty-form [:fnptr {:inputs [usz] :output usz}])
+          seen (atom [])
+          uv (fn [] (with-meta '(unevaluated "p::f::{constant#0}" [] nil) {:nc [nil []]}))
+          rp (fn [x] (with-redefs [br/inline-const (fn [tyf v args] (swap! seen conj br/*reprint-callee*) ["const p::f::<usize>::{constant#0}" nil "::{constant#0}"])
+                                   br/param-free-inline-const? (constantly false)]
+                       (binding [br/*instance-def* "p::f"] (#'br/reprint x [usz]))))
+          as (rp (list 'assign '(place 2) (list 'use (list 'const "x" fty (uv)))))
+          cl (rp (list 'call (list 'const "x" fty (uv)) [] '(place 0) 1 '(continue)))
+          mv (fn [c] (select-keys (meta (nth c 3)) [:inline-def :inline-args]))]
+      (check "600e (600e-85): a value's fn-pointer inline const carries its def and arguments"
+             (mv (second (nth as 2))) {:inline-def "p::f::{constant#0}" :inline-args [usz]})
+      (check "600e (600e-85) control: as a call's callee it carries neither, and inline-const saw the callee"
+             [(mv (second cl)) @seen] [{} [false true]]))
+    ;; queue 600e (600e-85): CTFE's `intrinsics::transmute_unchecked(n)`, NonZero::new's: the bytes at the destination's type
+    (let [usz '(ty "usize" (uint "usize"))
+          opt '(ty "Option<NonZero<usize>>" (adt "core::option::Option" []))
+          f (list 'const "core::intrinsics::transmute_unchecked::<usize, Option<NonZero<usize>>>"
+                  (with-meta '(ty "f" (fndef)) {:tc [:fndef "core::intrinsics::transmute_unchecked" [[:uint "usize"] [:adt "core::option::Option" []]]]}) '(zst))
+          body {:args 1 :locals [{:ty opt} {:ty usz}]
+                :blocks [{:cleanup false :stmts [] :term (list 'call f '[(copy (place 1))] '(place 0) 1 '(continue))}
+                         {:cleanup false :stmts [] :term '(return)}]}
+          ev (fn [sz] (binding [br/*arg-values* [{:bytes [1 0 0 0 0 0 0 0] :align 8}]]
+                        (try (select-keys (br/eval-promoted body nil nil nil nil nil (fn [t] (if (= opt t) {:size sz :align 8} {:size 8 :align 8})) nil true) [:bytes])
+                             (catch Exception e (.getMessage e)))))]
+      (check "600e (600e-85): transmute_unchecked of 1usize into Option<NonZero<usize>>: its bytes"
+             (ev 8) {:bytes [1 0 0 0 0 0 0 0]})
+      (check "600e (600e-85) negative: sizes that differ refuse it"
+             (string? (ev 16)) true))
     (println (str "pack-compare-test: " (if (zero? @bad) "passed" (str @bad " failed"))))
     (System/exit (if (zero? @bad) 0 1))))
