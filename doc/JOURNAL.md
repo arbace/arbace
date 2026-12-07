@@ -36533,3 +36533,32 @@ Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RV9's CFA relaxation, subsec
   (moves amd64's and arm64's results: RVS76); exact copySTI counts for a whole ISA string (approximated by the features cleared and
   set). Open: RVS76 (subsections for amd64 and arm64), RVS77 (the `.uleb128` symbol order and the static link's .eh_frame
   terminator found by the probes). Scratch in the worktree's `.tmp/` (`pr*`, `probe`, `lk`, `llvmsrc`: small).
+
+## 2026-12-07: RV7, the torture packs (RVS12 (a); branch rv7-torture)
+
+gcc's torture programs as riscv64 assembly for rv64i (doc/asm/RISCV64-SURVEY.md, "As built: RV7, the torture packs"), from
+`mac/asm-rv-1207` df0101ed3, with `mac/rv7-core` 2acfed5e0 merged for the run level.
+- **Sources** (pinned, nothing fetched): the C crop's `:torture-execute` (gcc 9.1.0's gcc.c-torture/execute, ieee/ and builtins/ from
+  modernc.org/ccorpus2 v1.6.0 in TamaGo's go's module cache, ziphash against `test/c/corpora.edn`), musl 1.2.6's tarball (`:musl-1.2.6`),
+  llvm-project 23.1.5's `compiler-rt/lib/builtins` (`test/asm/corpora.edn`'s `:llvmorg-23.1.5`, from the main checkout's
+  `.tmp/llvm/`). Compilers (the host's, by hand, the oracle tier's): clang 23.1.7 (`/usr/bin/clang-23`, `--target=riscv64-linux-musl`) and
+  riscv-none-elf-gcc 16.2.0 (`-march=rv64gc -mabi=lp64d`), both against musl's riscv64 headers (a riscv64 sysroot in `bin/rv64i-torture`: the
+  tarball's include/, arch/generic/bits, arch/riscv64/bits and the three generated headers by musl's Makefile rules).
+- **Built**: `bin/rv64i-torture make` (musl by its own Makefile through a wrapper compiler that writes assembly, so its file choices and flags
+  are musl's; the torture programs at -O0 and -O2; compiler-rt's list for riscv64), eight deterministic tar.xz packs with pins and manifests
+  (2.3 MB and 1.1 MB), `check` (assemble every unit by RV5, link every program with the objects it needs from musl and compiler-rt by RV6's
+  linker, an archive's rule done on symbols since the linker takes no `.a`), `run` (each ELF on rv64i, exit 0 the verdict), `controls`
+  (eight), judges in `arbace.asm.riscv64.torture{,-run}`. Results: 9,524 of 9,524 units assembled, 6,278 of 6,332 programs linked (the 54 are
+  undefined symbols of the corpus or the producer, none a gap), 6,183 of those 6,278 exit 0 on rv64i; the 95 others classed by symptom.
+- **Gaps found in Arbace's assembler and closed** (`arbace/asm/riscv64/obj.ae`): the FP registers' ABI names in `.cfi_offset` (clang),
+  gcc 16's `.base64` directive. **Left**: clang's `.addrsig` (the clang packs are made with `-fno-addrsig`; RVS63). One reproducer for rv64i's
+  owners: `malloc(24); free(p)` faults on musl's mallocng (exit 139).
+- **Decisions of mine, as proposals RVS62-RVS65** (not decided): the packs' shape, the producers' flags, the two shared-file changes with
+  compiler-rt for the support library, the check's 33 minutes and the licenses (an entry in LICENSE.md; the torture-derived assembly is GPL
+  as the IR in test/llvm/ir/tx.tar.xz already is).
+- **Alternatives considered**: one archive per producer; committing the `.s` files (about 40 MB); libgcc's soft-fp from the gcc tarball for
+  the binary128 routines (GPL, a fourth pack) against compiler-rt's (Apache-2.0, the same names); compiling with Arbace's `.S` preprocessing
+  against the compiler's `-E` (the object assembler reads no macros); clang default flags against `-fno-addrsig`; every producer at -O0, -O1,
+  -O2, -O3, -Os (the C crop's pair kept).
+- Keys: `bin/lib/rv64i-torture/*` in `arbace_crop_paths` (RVS20 (a)); `bin/lib/version.bash` itself is edited once. Nothing run
+  under the gate; peak memory under 2 GiB.

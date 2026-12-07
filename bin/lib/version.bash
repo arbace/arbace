@@ -77,7 +77,7 @@ arbace_crop_paths=(
   # the crops' scripts' libraries
   'bin/lib/oi/*' 'bin/lib/repr-cpp/*' 'bin/lib/cppi/*' 'bin/lib/rsi/*' 'bin/lib/hsi/*' 'bin/lib/si/*' 'bin/lib/pyi/*'
   'bin/lib/repr-haskell/*' 'bin/lib/repr-rust/*' 'bin/lib/repr-ocaml/*' 'bin/lib/repr-scheme/*' 'bin/lib/repr-python/*'
-  'bin/lib/repr-llvm/*' 'bin/lib/crops/*' 'bin/lib/repr-wasm/*' 'bin/lib/wai/*'
+  'bin/lib/repr-llvm/*' 'bin/lib/crops/*' 'bin/lib/repr-wasm/*' 'bin/lib/wai/*' 'bin/lib/rv64i-torture/*'
   # RV8 (RVS20 (a)): the riscv64 machine's script helpers (Go on rv64i: goroot-check, go-check)
   'bin/lib/rv64i/*'
 )

@@ -2156,3 +2156,133 @@ files; no recorded line shows it); and ld.lld keeps a ZERO terminator after a st
   object assembler, RISC-V's directive), the static link's .eh_frame terminator as ld.lld writes it (`arbace/asm/link.ae`, after
   rv9-ifunc merges); (b) leave them until a test's line shows them. *Recommended: (a)*: both are small and the probes give their
   references.
+
+## As built: RV7, the torture packs (2026-12-07; branch rv7-torture, from mac/asm-rv-1207 df0101ed3; mac/rv7-core 2acfed5e0 merged for the run level)
+
+RVS12 (a)'s packs: gcc's torture programs as riscv64 assembly made by two independent compilers, musl 1.2.6 and compiler-rt's builtins
+made the same way, every program assembled and linked into a static ELF by Arbace's own assembler (RV5) and linker (RV6), and every
+ELF run on rv64i (rv7-core's machine). Light lane: stage 0 (`ARBACE_HOST_EXE`), under 2 GiB, no lock, nothing fetched (the pinned tarballs
+and Go's module cache were on the host already). Written by `bin/rv64i-torture` (`make`, `verify`, `check`, `controls`, `run`; Makefile
+`rv64i-torture-*`), `arbace.asm.riscv64.torture` (assemble, link, judge) and `arbace.asm.riscv64.torture-run` (the run's judge),
+`bin/lib/rv64i-torture/cc-wrap`; the data in `test/asm/rv64i/`.
+
+**The corpus** is the C crop's: `test/c/corpora.edn`'s `:torture-execute` (gcc 9.1.0's `gcc.c-torture/execute` with `ieee/` and
+`builtins/`, modernc.org/ccorpus2 v1.6.0 in TamaGo's go's module cache, its ziphash checked against the pin), the 1,618 programs that
+are not `-lib.c` support files; a `builtins/` program is linked with its `NAME-lib.c` and `builtins/lib/main.c`, as `builtins.exp` does.
+The verdict is the C crop's (`test/c/selfref.ae`: `execute.exp`'s, exit 0 passes, a failure calls `abort`). The `.x` files' flags are not
+applied (46 files, the epiphany/spu/arm xfails and 3 `-fno-trapping-math`).
+
+**The packs** (RVS62; `test/asm/rv64i/packs/`, 2.3 MB of tar.xz and 1.1 MB of manifests): for each producer, `clang23` (clang 23.1.7,
+`--target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -fno-pic -fno-pie -fno-addrsig`) and `gcc16` (riscv-none-elf-gcc 16.2.0,
+`-march=rv64gc -mabi=lp64d -fno-pic -fno-pie -D__linux__=1 -D__unix__=1`), four packs, each a deterministic tar.xz (sorted, owner 0, mtime 0,
+`xz -9e -T1`; all eight made again by `make` in another work directory have the same SHA-256, which needed `-ffile-prefix-map` and, for gcc's line markers around an inline `asm`, one `sed` of the work directory's name in the text: the only change made to a compiler's output) with `.tar.xz.sha256` and a `.manifest.edn` (the compiler's version line, the flags,
+the pins, every member's SHA-256 and size, every program's units, every compile that failed with the compiler's first error):
+- `PRODUCER-torture-O0` and `-O2` (the C crop's reference levels): `-std=gnu17 -w -nostdinc -isystem COMPILER-HEADERS -isystem
+  MUSL-HEADERS -O0|-O2 -S`, plus the `-Wno-error=` list of the manifest's `:old-c` (gcc 14 and clang 16 turned implicit declarations,
+  implicit int and pointer mismatches into errors, and these programs are 1990s C), `-fno-builtin` on a `-lib.c`, and gcc's own
+  `-fno-tree-loop-distribute-patterns -fno-tracer` on `builtins/` (`builtins.exp`'s). Members `ID.s`, directories as the corpus's;
+  1,552 programs for clang (66 did not compile: 29 GNU nested functions, 18 `__builtin_setjmp`/`longjmp` clang's riscv64 does not have,
+  `fields must have a constant size` and `array element size not a multiple of its alignment`, `-Wreturn-mismatch`, a vector assignment, an
+  `asm` constraint, a 4G-element array ...: clang's refusals, each in `:failed`), 1,614 for gcc (4: x87's `st(1)` in an `asm`, two array
+  alignments, a decimal float type).
+- `PRODUCER-musl`: musl 1.2.6 (tarball by the pin of `test/c/corpora.edn`, `./configure --target=riscv64` run with each producer as its
+  `CC` for its flags, `make` run with the compiler wrapped by `cc-wrap` to write assembly, so musl's own Makefile chooses the files, the
+  riscv64 replacements (`src/*/riscv64/`) and each file's flags): 1,351 units, the 12 riscv64 assembly files taken as they are (a `.s`
+  copied; the three `.S` run through the compiler's preprocessor only, the object assembler reading no `#define`) and `crt/crt1.s`.
+- `PRODUCER-rtlib`: compiler-rt's builtins from llvm-project 23.1.5 (the pin of `test/asm/corpora.edn`; 149 units, GENERIC_SOURCES,
+  GENERIC_TF_SOURCES and `riscv/{fp_mode.c,muldi3.S,save.S,restore.S}` as its CMake lists them for riscv64), the binary128 and 128-bit
+  routines (`__addtf3`, `__multi3`, ...) the compilers call; gcc's own libgcc is GPL with the runtime exception and not vendored (RVS64).
+The sysroot is `bin/rv64i-torture`'s `sysroot` (the riscv64 variant of `bin/lib/repr-c/sysroot.bash`: musl's `include/`, `arch/generic/bits`,
+`arch/riscv64/bits` and the three generated headers by musl's Makefile rules, no host install); each compiler reads its own builtin headers.
+`bin/rv64i-torture make` is the oracle tier's, by hand (about 3 minutes a producer); nothing at check time runs a compiler.
+
+**The AOT path** (`bin/rv64i-torture check`, 40 minutes whole, mostly the linker, under 1.5 GiB): each unit assembled by
+`arbace.asm.riscv64.obj` (`+m,+a,+f,+d,+c,+zicsr,+zifencei`), each program linked with `crt1.o`, its units and the members of musl's and
+compiler-rt's objects it needs (ld's archive rule done on the objects' symbols, there being no `.a`: an object is taken when it defines a
+symbol still undefined) by `arbace.asm.riscv64.link` with relaxation. **9,524 of 9,524 units assembled** and **6,278 of 6,332 programs
+linked** into static ELFs (the ELFs byte for byte the same on two runs; the record holds each one's SHA-256):
+
+| pack | programs | linked | not linked (class) |
+|---|---:|---:|---|
+| clang23, -O0 | 1,552 | 1,530 | undefined-support 12, undefined-link-error 3, undefined-builtin 7 |
+| clang23, -O2 | 1,552 | 1,540 | undefined-support 3, undefined-link-error 2, undefined-builtin 7 |
+| gcc16, -O0 | 1,614 | 1,599 | undefined-support 12, undefined-link-error 2, undefined-libgcc 1 |
+| gcc16, -O2 | 1,614 | 1,609 | undefined-support 3, undefined-link-error 1, undefined-libgcc 1 |
+
+Every one of the 54 is a program the producer or the corpus leaves with an undefined symbol (`test/asm/rv64i/torture-divergences.edn`:
+a function the test does not define, the `link_error` family that only an optimizing build removes, a `__builtin_` the compiler left as a
+call, `__clrsbdi2` of libgcc): **none is an assembler or linker gap**. The gaps the first runs found, now closed, were three, all in the
+assembler (RV5's `arbace/asm/riscv64/obj.ae`, shared file, RVS64): `.cfi_offset fs0` (the FP registers' ABI names `ft0-ft11`, `fs0-fs11`,
+`fa0-fa7` were not in the DWARF register table: 19 clang programs), gcc 16's `.base64 "..."` directive for long string literals (gas 2.46's;
+34 musl units, 31 torture units: decoded in place, the table the RFC 4648 alphabet) and clang's `.addrsig` (every clang unit; llvm-mc writes
+`SHT_LLVM_ADDRSIG` for it, lld uses it only for ICF; **not closed**: the clang packs are made with `-fno-addrsig`, RVS63).
+The record is `test/asm/rv64i/torture-aot-results.edn` (`bin/rv64i-torture check --record`; each program `[ID :pass BYTES SHA-256 OBJECTS]` or
+`[ID :fail CLASS REASON]`, the units by pack), held by `check`: a failure out of every class, a row different from the record's, a program
+recorded and not run, each fails the run. **Eight negative controls** (six of the AOT path, two of the run level) (`test/asm/rv64i/controls-torture.txt`, run by `bin/rv64i-torture controls`
+and by every whole `check`): a pack with one byte flipped against its pin; a manifest naming one unit by another digest; an assembly file with an
+instruction that does not exist (a good file beside it assembles); a compiled program linked with no libc (undefined, as it must); a failure in no
+class; a run whose ELF digest is not the record's. Each fails as it must.
+
+**The run level** (`bin/rv64i-torture run`, 1.5 to 2.5 minutes, 4 jobs; rv7-core's `bin/rv64i light` driver, each ELF checked against the AOT
+record's SHA-256 first, 20 s a program): **6,183 of 6,278 linked programs exit 0** (the torture's own verdict); 95 do not, none refused by the
+machine as unimplemented:
+
+| pack | exit 0 | abort | fault (139) | timeout | other status | gcc 15.2 x86-64 does not pass it either |
+|---|---:|---:|---:|---:|---:|---:|
+| clang23, -O0 | 1,514 of 1,530 | 7 | 7 | 0 | 0 | 2 |
+| clang23, -O2 | 1,505 of 1,540 | 24 | 7 | 1 | 1 | 2 |
+| gcc16, -O0 | 1,586 of 1,599 | 1 | 11 | 0 | 0 | 1 |
+| gcc16, -O2 | 1,578 of 1,609 | 14 | 15 | 0 | 1 | 1 |
+
+(the last column is a class of its own, `:ref-fails`: 20031003-1 and eeprof-1, which `test/c/ref-gcc15.edn` records failing with gcc on x86-64.)
+Of the failing programs, 9 at -O0 and 15 at -O2 fail with both producers, 7 and 20 with clang alone, 4 and 16 with gcc alone: the ones failing
+in all four builds are the least likely to be a producer's code, `builtins/abs-1`, `fprintf-2`, `printf-2`, `user-printf`, `ipa-sra-2`,
+`pr84339`, `pr84478` (and eeprof-1). **A reproducer**: `int main(){ void *p = malloc(24); free(p); return 0; }` (clang -O0, musl's mallocng) exits
+139 on rv64i, `malloc(24)` alone exits 0: musl's `free` of a small block faults, which would explain `ipa-sra-2` (calloc, free), `pr84339`
+(malloc, free) and the family; the cause (rv64i's Linux layer, an instruction, mallocng's `madvise`/`munmap`) is not found: nothing here
+triages the rest, the classes are `:abort`, `:segv`, `:timeout`, `:exit-nonzero` (`:deferred`, `test/asm/rv64i/torture-run-divergences.edn`), and
+`bin/rv64i-torture run` prints the producers' failures set against each other as the triage's input. The record is
+`test/asm/rv64i/torture-run-results.edn`; `run` holds the run to it (a passing program that fails, a failure's class that changes).
+
+**What differs from the plan.** §7.3 said "committed as pinned packs ... the pack's shape is RVS12's to settle": settled as above, with two
+producers' four packs each, and a third kind (compiler-rt) §7.3 did not name. The `-O0`/`-O2` pair is the C crop's reference pair (`ref-gcc15.edn`'s
+`-O0` judge and `:o2` witness); the unoptimized builds are where the compiler's own code is most ordinary, and `-O2` where the optimizer's is not.
+The check is 40 minutes whole, over the §11.5 budget: it needs a rotation or a parallel link (RVS65). The relaxed link against the unrelaxed one (§5.3's
+differential) is a sample: every 20th clang -O2 program (77, `check --no-relax --only LIST`) linked with `--no-relax` and run on rv64i beside
+its relaxed ELF, 73 of them with both ELFs linked: the same exit status in all 73 (the relaxed ones are not smaller as files, the segments' 4 KiB
+pages hiding the shrinkage); every program is not done. Not done: `-Os`, `-O3`, `-flto`
+and `-fPIC` builds; the `.x` flags; a gate check that `make` reproduces the packs (it did, by hand, into a second work directory: oracle tier's by nature); the run on rv64i's eval route (forms) beside the AOT one.
+
+**Proposals.**
+- **RVS62 The packs' shape and place.** (a) as built: `test/asm/rv64i/packs/PRODUCER-{musl,rtlib,torture-O0,torture-O2}.tar.xz`, each with a
+  pin and a manifest, 2.3 MB of archives and 1.1 MB of manifests (the manifests list every unit's SHA-256: they could be dropped to the
+  archive's pin alone, 0.2 MB, by loss of the member-level check `verify` makes); (b) one archive per producer with the four packs inside (the
+  same size, one pin, less to look at, an all-or-nothing update); (c) the `.s` files themselves committed (about 40 MB raw, 8,000 files,
+  readable in review, no archive). *Recommended: (a)*; the size is well under the ~30 MB line.
+- **RVS63 The producers' flags and clang's `.addrsig`.** (a) as built: clang with `-fno-addrsig` (its default output does not assemble: `.addrsig`
+  and `.addrsig_sym`), gcc with `-D__linux__=1 -D__unix__=1` (its ELF target lacks the Linux macros the headers and some programs test), both
+  with the `-Wno-error=` list for old C; (b) the assembler takes `.addrsig` and `.addrsig_sym` (writing `.llvm_addrsig` as llvm-mc does, or
+  ignoring them) and the clang packs are made again with clang's default flags: the pack then holds what clang writes by default; (c) as (a)
+  and also one pack with clang's defaults, kept as a negative case. *Recommended: (b)* when the assembler's owner next touches `obj.ae` (a
+  small change: `SHT_LLVM_ADDRSIG` 0x6fff4c03 with the symbols' indexes, which the linker drops); the flags stay as (a) until then.
+- **RVS64 Two changes to shared files, and the support library.** (a) as built: `arbace/asm/riscv64/obj.ae` (RV5's) takes `.base64` and the FP
+  registers' ABI names in `.cfi_*` (a dozen lines each, `arbace.asm.riscv64.obj`'s own directive hook and register table, nothing else of the
+  shared assembler), and the builtins are compiler-rt's for both producers (Apache-2.0 with the LLVM exception; libgcc's soft-fp is GPL with
+  a runtime exception, not vendored, so `__clrsbdi2` and a few libgcc-only routines stay undefined: 2 programs); (b) revert the two
+  changes and class what needs them `:asm-*` (every gcc 16 program that prints, through musl's `vfprintf`, and 19 clang ones), the packs then showing the gaps only (little of the gcc 16 packs could be run); (c) also
+  compile libgcc's soft-fp and `__clrsb` from the gcc 15.2.0 tarball (GPL, pinned) into a fourth pack. *Recommended: (a).*
+- **RVS65 The check's budget, and the packs' licenses.** The AOT check is 40 minutes whole (the linker's 6,278 runs; one process, no
+  parallelism, `GOMEMLIMIT` 2 GiB) and the run level 1.5: (a) a gate step `rv64i-torture` in the full tier rotated a seventh a night over
+  the programs (`:rotate`, the lists `test/asm/rv64i/torture-subsets.txt` made by `bin/gate-subsets`' rule) and an essential subset of
+  about 100 programs (clang and gcc, both levels, every class of the corpus) under 2 minutes; (b) the check made parallel (the link jobs
+  split into `GOMAXPROCS` processes, about 8 minutes whole) and run whole in `--full`; (c) the AOT check by hand only, the gate holding
+  `verify` and `run` (2 minutes). Licenses: the packs are derived from GPL-3.0-or-later programs (as `test/llvm/ir/tx.tar.xz` already
+  is), MIT musl and Apache-2.0 compiler-rt; `LICENSE.md` has an entry (the GPL text is in the section of the IR). *Recommended: (b) then
+  (a)'s essential subset*; the user's to confirm that committing the torture-derived assembly is as acceptable as the IR was (it is the same
+  kind of file).
+
+**Shared files touched.** `arbace/asm/riscv64/obj.ae` (`.base64`, the FP ABI names in `dwarf-regs`), `Makefile` (four targets),
+`LICENSE.md` (an entry), `bin/lib/version.bash` (`'bin/lib/rv64i-torture/*'` in `arbace_crop_paths`, RVS20 (a); this one edit moves the gate
+key once, as every such list's edit did), `doc/JOURNAL.md`, this file. New: `bin/rv64i-torture`, `bin/lib/rv64i-torture/cc-wrap`,
+`arbace/asm/riscv64/{torture,torture_run}.ae`, `test/asm/rv64i/{packs/,torture-*.edn,controls-torture.txt}`. No gate step and no row (RV9,
+RVS2 (a)).
