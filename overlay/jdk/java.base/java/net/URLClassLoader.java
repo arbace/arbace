@@ -13,7 +13,10 @@
  * are transcribed from jdk26u at baf63fb (that file, Copyright (c) 1997, 2025, Oracle and/or its
  * affiliates, under the GNU General Public License version 2 with the Classpath Exception,
  * LICENSE.md), the manifest's attributes read by Manifest.getAttributes where jdk26u asks
- * JavaUtilJarAccess.getTrustedAttributes (the same entries; its copy is not needed here). The rest
+ * JavaUtilJarAccess.getTrustedAttributes (the same entries; its copy is not needed here), and
+ * ClassLoader's defineClass and 8-argument definePackage called as super's (jrt's ClassLoader is
+ * hand-written and its class interface does not declare them; defineClass is final, so only a
+ * subclass's own override of that definePackage, which jdk26u would call, is not called). The rest
  * is Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package java.net;
@@ -169,7 +172,7 @@ public class URLClassLoader extends ClassLoader implements Closeable {
             // Check if package already loaded.
             if (getAndVerifyPackage(pkgname, null, res) == null) {
                 try {
-                    definePackage(pkgname, null, null, null, null, null, null, null);
+                    super.definePackage(pkgname, null, null, null, null, null, null, null);
                 } catch (IllegalArgumentException iae) {
                     // parallel-capable class loaders: re-verify in case of a
                     // race condition
@@ -185,7 +188,7 @@ public class URLClassLoader extends ClassLoader implements Closeable {
         try (InputStream in = res.openStream()) {
             b = in.readAllBytes();
         }
-        return defineClass(name, b, 0, b.length);
+        return super.defineClass(name, b, 0, b.length);
     }
 
     /**
@@ -237,7 +240,7 @@ public class URLClassLoader extends ClassLoader implements Closeable {
         if ("true".equalsIgnoreCase(sealed)) {
             sealBase = url;
         }
-        return definePackage(name, specTitle, specVersion, specVendor,
+        return super.definePackage(name, specTitle, specVersion, specVendor,
                              implTitle, implVersion, implVendor, sealBase);
     }
 
