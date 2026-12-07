@@ -36,7 +36,9 @@
   reloc? spec]: a resolved fixup written, or a relocated one's field left); :force-reloc? (fn [kind]: relocated even when
   resolved, AArch64's ADRP); :resolve-spec? (fn [spec]: a constant with this specifier resolved, AArch64's MOVW groups);
   :reloc-type (fn [kind size spec pcrel]); :keep-symbol? (fn [spec]: the relocation names the symbol, never its section's);
-  :tls-specs; :after-layout (fn [ctx]: after the layout, before the fixups); :directive (fn [ctx h args]: :unhandled when it is not the arch's); :cfi (fn [h args]: an arch's CFI
+  :tls-specs; :subsections (RV9: numbered subsections, `.text 1`, `.subsection N`; MCSection's Subsections); :cfi-relax (fn [D]:
+  RV9, a frame's advance of D bytes across a linker-relaxable instruction as [OPCODE FIELD-SIZE FIXUP-KIND], relaxDwarfCFA's;
+  the FDE's range a fixup too); :after-layout (fn [ctx]: after the layout, before the fixups); :directive (fn [ctx h args]: :unhandled when it is not the arch's); :cfi (fn [h args]: an arch's CFI
   instruction, or nil); :nops (fn [n mode]: the code alignment's padding) and :nops-max (fn [mode]); :min-inst-align (a code
   section's least alignment); :dwarf-regs; :cie {:ra :data-align :init :cfa}; :eh-frame-type; :on-data (fn [ctx]: before data
   is emitted, AArch64's $d); :finish (fn [ctx]: before the layout)."
@@ -77,6 +79,7 @@
    :order (java.util.ArrayList.)          ; registration order (names)
    :registered (java.util.HashSet.)
    :cur (volatile! nil) :prev (volatile! nil) :stack (volatile! [])
+   :prev-sub (volatile! 0)                ; RV9: the previous section's subsection (MCStreamer's SectionStack pairs, :subsections)
    :locals (java.util.HashMap.)           ; local label N -> instances defined
    :tmp (volatile! 0)
    :ltmp (volatile! -1)                   ; RV5: MCContext's "tmp" temporary symbols' numbers (:llvm-temp-names)
@@ -155,11 +158,34 @@
 (defn new-chunk [kind m] (atom (assoc m :kind kind :offset 0)))
 (defn data-chunk [] (new-chunk :data {:bytes (java.util.ArrayList.) :fixups (java.util.ArrayList.)}))
 
-(defn add-chunk! [sec c]
-  (let [^java.util.ArrayList cs (:chunks @sec)]
-    (swap! c assoc :order (.size cs) :sec (:index @sec))
+(defn add-chunk!
+  "The chunk c appended to the section's (current subsection's) list: :order its place in the list (the section's once the
+  subsections are joined, join-subsections!), :sub its subsection; :lorder (RV9) the layout order of MC's fragment it is part
+  of (MCFragment::getLayoutOrder, MCStreamer::addFragment's count: a data chunk the current fragment's fixed part, a variable
+  tail (an alignment, a relaxable instruction or LEB, a preferred alignment) ending the current fragment, a special fragment
+  (fill, org, nops, boundary alignment: MCObjectStreamer::addSpecialFragment) one of its own followed by a fresh one), the
+  section's :frag the current fragment's order."
+  [sec c]
+  (let [^java.util.ArrayList cs (:chunks @sec)
+        f (long (:frag @sec 0))
+        [lo f2] (case (:kind @c)
+                  :data [f f]
+                  (:fill :org :nops :boundary) [(inc f) (+ f 2)]
+                  [f (inc f)])]
+    (swap! c assoc :order (.size cs) :sec (:index @sec) :sub (long (:cur-sub @sec 0)) :lorder lo)
+    (swap! sec assoc :frag f2)
     (.add cs c)
     c))
+
+(defn new-fragment!
+  "RV9: MCObjectStreamer::newFragment, N times (an arch's: RISC-V's after a linker-relaxable instruction, MCTargetAsmParser::copySTI
+  for each change of the subtarget; a section entered again, changeSection's addFragment): the section's fragment order past them,
+  the data after them in a chunk of their own."
+  [sec ^long n]
+  (when (pos? n)
+    (swap! sec update :frag #(+ (long (or % 0)) n))
+    (let [^java.util.ArrayList cs (:chunks @sec) k (.size cs)]
+      (when (and (pos? k) (= :data (:kind @(.get cs (dec k))))) (add-chunk! sec (data-chunk))))))
 
 (defn cur-sec [ctx] @(:cur ctx))
 
@@ -169,11 +195,53 @@
 
 (defn ensure-align! [sec ^long a] (swap! sec update :align #(max (long %) a)))
 
-(defn switch! [ctx sec]
-  ;; a .loc does not bleed into another section (MCStreamer::switchSection, AX11; MC/X86's line-table-sections)
-  (when-not (identical? sec (cur-sec ctx)) (vreset! (:loc-seen ctx) false))
-  (vreset! (:prev ctx) (cur-sec ctx))
-  (vreset! (:cur ctx) sec))
+(defn cur-sub
+  "The subsection the section is in (RV9: 0 but with the arch's :subsections)."
+  ^long [sec]
+  (if sec (long (:cur-sub @sec 0)) 0))
+
+(defn enter-sub!
+  "RV9 (MCObjectStreamer::changeSection's subsections, the arch's :subsections): the section's chunks the list of its subsection
+  N, made with an empty data chunk when new (MCSection's Subsections, sorted by number; joined at the layout,
+  join-subsections!)."
+  [sec ^long n]
+  (let [m @sec cur (long (:cur-sub m 0))]
+    (when-not (= n cur)
+      (let [^java.util.TreeMap subs (or (:subs m) (let [t (java.util.TreeMap.)] (.put t cur (:chunks m)) (swap! sec assoc :subs t) t))
+            ;; (each list's current fragment order kept, :frags)
+            ^java.util.HashMap frs (or (:frags m) (let [h (java.util.HashMap.)] (swap! sec assoc :frags h) h))]
+        (.put frs cur (long (:frag m 0)))
+        (swap! sec assoc :cur-sub n :frag (long (or (.get frs n) 0)))
+        (if-let [l (.get subs n)]
+          (do (swap! sec assoc :chunks l) false)
+          (let [l (java.util.ArrayList.)]
+            (.put subs n l)
+            (swap! sec assoc :chunks l)
+            (add-chunk! sec (data-chunk))
+            true))))))
+
+(defn switch!
+  "MCStreamer::switchSection: the section SEC (and its subsection SUB, RV9's :subsections) current, the one before it the
+  previous."
+  [ctx sec & [sub]]
+  (let [sub (long (or sub 0)) cur (cur-sec ctx)
+        same (and (identical? sec cur) (= sub (cur-sub cur)))]
+    ;; a .loc does not bleed into another section (MCStreamer::switchSection, AX11; MC/X86's line-table-sections), nor another
+    ;; subsection (changeSection's clearDwarfLocSeen)
+    (when-not same (vreset! (:loc-seen ctx) false))
+    (vreset! (:prev ctx) cur)
+    (vreset! (:prev-sub ctx) (cur-sub cur))
+    (vreset! (:cur ctx) sec)
+    (when (:subsections *arch*)
+      ;; (a list entered again, a new fragment: changeSection's addFragment; a new section or subsection starts at its own)
+      (let [fresh (or (:fresh @sec) (enter-sub! sec sub))]
+        (swap! sec dissoc :fresh)
+        (when-not (or same fresh) (new-fragment! sec 1))))))
+
+(def ^:dynamic *subsection*
+  "RV9: the subsection `section!` switches to (ELFAsmParser's parseSectionSwitch, `.pushsection NAME, N`; the arch's
+  :subsections)."
+  0)
 
 (defn section! [ctx ^String nm type flags entsize group comdat & [unique]]
   ;; (UNIQUE: a section of the same name kept apart, COFF's unique sections: Win64's .xdata and .pdata of a text section but
@@ -200,11 +268,12 @@
                     (swap! (symbol! ctx key) assoc :section-sym (:index @s) :temp false :bind elf/STB_LOCAL :type elf/STT_SECTION
                            :chunk nil))
                   (add-chunk! s (data-chunk))
+                  (swap! s assoc :fresh true)
                   s))]
     ;; a code section is aligned to the arch's least instruction alignment (MCAsmInfo's MinInstAlignment: AArch64's 4)
     (when (and (:min-inst-align *arch*) (pos? (bit-and (long (:flags @sec)) elf/SHF_EXECINSTR)))
       (ensure-align! sec (:min-inst-align *arch*)))
-    (switch! ctx sec)
+    (switch! ctx sec *subsection*)
     sec))
 
 (defn sec-sym-name [^long i] (str "\u0000section:" (inc i)))
@@ -523,6 +592,11 @@
                            (.add ^java.util.ArrayList (:fixups @ch) [(.size b) size e nil (boolean (and pc? (:fde-pcrel *arch*))) 0])
                            (out! (repeat size 0))))
             off-of (fn [n] (second (sym-offset ctx (symbol! ctx n) 0)))
+            ;; RV9: with the arch's :cfi-relax, whether label A less label B does not fold as a fixup's difference (RISC-V's: a
+            ;; linker-relaxable instruction or alignment between them, attemptToFoldSymbolOffsetDifference's slow path)
+            relaxed? (fn [a b] (and (:cfi-relax *arch*)
+                                    (let [v (binding [*in-set* false] (value ctx (list '- (symbol a) (symbol b)) 0))]
+                                      (boolean (or (:add v) (:sub v))))))
             key (fn [fr] (let [m @fr] [(or (:personality m) "") (long (or (:pers-enc m) 0)) (long (or (:lsda-enc m) -1)) (boolean (:signal m))
                                        (boolean (:simple m)) (long (:ra m))]))
             sorted (sort-by key (fn [a b] (compare a b)) frames)
@@ -578,17 +652,33 @@
                   fde-start (.size b)
                   _ (u32! (- fde-start cie-start))
                   _ (sym-value! (:begin m) fde-enc)
-                  _ (let [r (- (long (off-of (:end m))) (long (off-of (:begin m))))] (out! (for [i (range (enc-size fde-enc))] (bit-shift-right r (* 8 i)))))
+                  ;; (RV9, :cfi-relax: the range end less begin as a fixup, makeEndMinusStartExpr's emitAbsValue, resolved when it
+                  ;; folds, else the arch's pair of relocations, RISC-V's ADD32/SUB32)
+                  _ (if (:cfi-relax *arch*)
+                      (let [size (enc-size fde-enc)]
+                        (.add ^java.util.ArrayList (:fixups @ch) [(.size b) size (list '- (symbol (:end m)) (symbol (:begin m))) nil false 0])
+                        (out! (repeat size 0)))
+                      (let [r (- (long (off-of (:end m))) (long (off-of (:begin m))))] (out! (for [i (range (enc-size fde-enc))] (bit-shift-right r (* 8 i))))))
                   _ (out! (uleb (if (:lsda m) (enc-size (:lsda-enc m)) 0)))
                   _ (when (:lsda m) (sym-value! (:lsda m) (:lsda-enc m)))
                   _ (vreset! cfa init-cfa)
                   _ (loop [is (:insns m) base (:begin m)]
                       (when (seq is)
                         (let [i (first is) d (- (long (off-of (:label i))) (long (off-of base)))]
-                          (out! (advance d))
+                          (if (and (not (zero? d)) (relaxed? (:label i) base))
+                            ;; RV9: RISCVAsmBackend::relaxDwarfCFA, an advance across linker relaxation: the opcode for the
+                            ;; value at this layout, its field zero and a fixup of the difference the arch's pair relocates
+                            ;; (SET6/SUB6 in the opcode's low bits, SET8/SUB8, SET16/SUB16, SET32/SUB32 after it)
+                            (let [[op size kind] ((:cfi-relax *arch*) d)
+                                  at (if (zero? (long size)) (.size b) (inc (.size b)))]
+                              (out! [op]) (out! (repeat size 0))
+                              (.add ^java.util.ArrayList (:fixups @ch) [at size (list '- (symbol (:label i)) (symbol base)) kind false 0]))
+                            (out! (advance d)))
                           (out! (insn-bytes i))
                           (recur (rest is) (:label i)))))
-                  _ (pad! (if (= (inc k) n) 8 (enc-size fde-enc)))]
+                  ;; (the last FDE padded to the code pointer's size, MCAsmInfo::getCodePointerSize: 8, or the arch's
+                  ;; :code-ptr-size, RV9: RISC-V's 4 on RV32)
+                  _ (pad! (if (= (inc k) n) (long (or (:code-ptr-size *arch*) 8)) (enc-size fde-enc)))]
               (set32! len-at (- (.size b) fde-start))
               (recur (rest frs) kk cie-start (inc k)))))))))
 
@@ -783,16 +873,30 @@
         ;; the format's directives first (DarwinAsmParser's, COFFAsmParser's; x86-objs: COFF's .reloc names), then the arch's,
         ;; then the generic ones
         own (if-let [d (:directive *fmt*)] (d ctx h args) :unhandled)
-        own (if (= own :unhandled) (if-let [d (:directive *arch*)] (d ctx h args) :unhandled) own)]
+        own (if (= own :unhandled) (if-let [d (:directive *arch*)] (d ctx h args) :unhandled) own)
+        ;; RV9: a subsection's number (MCStreamer::switchSection's evaluateAsAbsolute and its range), with the arch's :subsections
+        subn (fn [e] (let [e (resolve-expr ctx e) v (const-value e @(:syms ctx))]
+                       (when-not v (fail "cannot evaluate subsection number" e))
+                       (when-not (<= 0 (long v) 2147483647) (fail (str "subsection number " v " is not within [0,2147483647]") e))
+                       (long v)))
+        sub-of (fn [as] (if (and (:subsections *arch*) (seq as)) (subn (first as)) 0))]
     (case (if (= own :unhandled) h "\u0000handled")
       "\u0000handled" own
-      "text" (section! ctx ".text" elf/SHT_PROGBITS (bit-or elf/SHF_ALLOC elf/SHF_EXECINSTR) 0 nil false)
-      "data" (section! ctx ".data" elf/SHT_PROGBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 0 nil false)
-      "bss" (section! ctx ".bss" elf/SHT_NOBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 0 nil false)
+      "text" (binding [*subsection* (sub-of args)] (section! ctx ".text" elf/SHT_PROGBITS (bit-or elf/SHF_ALLOC elf/SHF_EXECINSTR) 0 nil false))
+      "data" (binding [*subsection* (sub-of args)] (section! ctx ".data" elf/SHT_PROGBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 0 nil false))
+      "bss" (binding [*subsection* (sub-of args)] (section! ctx ".bss" elf/SHT_NOBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 0 nil false))
+      ;; RV9: ELFAsmParser's parseDirectiveSubsection, the current section's subsection N (0 when none is given)
+      "subsection" (if (:subsections *arch*)
+                     (switch! ctx (cur-sec ctx) (if (seq args) (subn (first args)) 0))
+                     (unsupported :directive ".subsection"))
       ("section" "pushsection")
-      (let [[nm fl ty & more] args
+      (let [;; RV9: `.pushsection NAME, N`'s subsection (parseSectionArguments' IsPush: an expression, not a string, after the name)
+            [psub args] (if (and (= h "pushsection") (:subsections *arch*) (> (count args) 1) (not (string? (second args))))
+                          [(subn (second args)) (cons (first args) (nnext args))]
+                          [0 args])
+            [nm fl ty & more] args
             nm (expr-text nm)
-            _ (when (= h "pushsection") (vswap! (:stack ctx) conj [(cur-sec ctx) @(:prev ctx)]))
+            _ (when (= h "pushsection") (vswap! (:stack ctx) conj [(cur-sec ctx) @(:prev ctx) (cur-sub (cur-sec ctx)) @(:prev-sub ctx)]))
             extra (when (string? fl)
                     (reduce (fn [a c] (bit-or (long a) (long (case c \a elf/SHF_ALLOC \x elf/SHF_EXECINSTR \w elf/SHF_WRITE
                                                                    \M elf/SHF_MERGE \S elf/SHF_STRINGS \T elf/SHF_TLS \G elf/SHF_GROUP
@@ -811,17 +915,20 @@
             [link-sym more] (if (pos? (bit-and flags 0x80)) [(sym-name (first more)) (rest more)] [nil more])
             [group comdat] (if group? [(sym-name (first more)) (= 'comdat (second more))] [nil false])]
         (when (some #{'unique} (map #(when (symbol? %) %) more)) (unsupported :section-unique (pr-str f)))
-        (let [sec (section! ctx nm type flags entsize group comdat)]
+        (let [sec (binding [*subsection* psub] (section! ctx nm type flags entsize group comdat))]
           (when link-sym (swap! sec assoc :link-sym link-sym))
           sec))
-      "previous" (when-let [p @(:prev ctx)] (switch! ctx p))
+      "previous" (when-let [p @(:prev ctx)] (switch! ctx p @(:prev-sub ctx)))
       "popsection" (let [st @(:stack ctx)]
                      (when (empty? st) (fail ".popsection without corresponding .pushsection"))
-                     (let [[s p] (peek st)]
+                     (let [[s p sub psub] (peek st) sub (long (or sub 0))]
                        (vswap! (:stack ctx) pop)
-                       ;; MCStreamer::popSection changes the section when it differs: a .loc seen is cleared (AX12)
-                       (when-not (identical? s (cur-sec ctx)) (vreset! (:loc-seen ctx) false))
-                       (vreset! (:cur ctx) s) (vreset! (:prev ctx) p)))
+                       ;; MCStreamer::popSection changes the section when it differs: a .loc seen is cleared (AX12); RV9: the
+                       ;; pair, a subsection's too
+                       (when-not (and (identical? s (cur-sec ctx)) (= sub (cur-sub (cur-sec ctx)))) (vreset! (:loc-seen ctx) false))
+                       (when (and s (:subsections *arch*) (not (and (identical? s (cur-sec ctx)) (= sub (cur-sub s)))))
+                         (enter-sub! s sub) (new-fragment! s 1))
+                       (vreset! (:cur ctx) s) (vreset! (:prev ctx) p) (vreset! (:prev-sub ctx) (long (or psub 0)))))
       ("globl" "global") (doseq [s args] (bind! ctx (sym-name s) elf/STB_GLOBAL))
       "weak" (doseq [s args] (bind! ctx (sym-name s) elf/STB_WEAK))
       "local" (doseq [s args] (bind! ctx (sym-name s) elf/STB_LOCAL))
@@ -856,12 +963,14 @@
         (when-not (:bind @sym) (swap! sym assoc :bind elf/STB_GLOBAL))
         (swap! sym assoc :type elf/STT_OBJECT :size-expr size)
         (if (= elf/STB_LOCAL (:bind @sym))
-          (let [cur (cur-sec ctx) prev @(:prev ctx)]
+          (let [cur (cur-sec ctx) prev @(:prev ctx) psub @(:prev-sub ctx)]
             (section! ctx ".bss" elf/SHT_NOBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 0 nil false)
             (align! ctx al 0 1 nil false)
             (label! ctx n)
             (fill! ctx size 1 0)
-            (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev))
+            (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev) (vreset! (:prev-sub ctx) psub)
+            ;; (RV9: popSection's changeSection back, a new fragment)
+            (when (and cur (:subsections *arch*)) (new-fragment! cur 1)))
           (swap! sym assoc :common [size al])))
       ("set" "equ" "=")
       (let [[s e] args n (sym-name s) e (resolve-expr ctx e) sym (symbol! ctx n)]
@@ -877,13 +986,30 @@
                         (<= 2 (count (first args)) 3))
                    (dwarf-file! ctx (first args))
                    :else (unsupported :debug-line (str ".file " (pr-str args))))
-      "ident" (let [cur (cur-sec ctx) prev @(:prev ctx)
+      "ident" (let [cur (cur-sec ctx) prev @(:prev ctx) psub @(:prev-sub ctx)
                     sec (section! ctx ".comment" elf/SHT_PROGBITS (bit-or elf/SHF_MERGE elf/SHF_STRINGS) 1 nil false)]
                 (data! ctx)
                 (when-not (:seen-ident @sec) (bytes! ctx [0]) (swap! sec assoc :seen-ident true))
                 (bytes! ctx (concat (string-bytes (first args)) [0]))
-                (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev))
+                (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev) (vreset! (:prev-sub ctx) psub)
+                (when (and cur (:subsections *arch*)) (new-fragment! cur 1)))
       "even" (if (code-section? (cur-sec ctx)) (align! ctx 2 0 1 nil true) (align! ctx 2 0 1 nil false))
+      ;; RV9: AsmParser::parseDirectivePrefAlign (LLVM 23's preferred alignment of a body: `.prefalign LOG2, END, FILL|nop`), a
+      ;; prefalign chunk (MCObjectStreamer::emitPrefAlign's FT_PrefAlign), its padding relaxPrefAlign's at the layout
+      "prefalign" (let [[a end fl] args
+                        a (long (cv a))
+                        _ (when-not (<= 0 a 63) (fail "log2 alignment must be in the range [0, 63]" (first args)))
+                        n (sym-name end)
+                        nops? (= 'nop fl)
+                        fv (if nops? 0 (long (cv fl)))
+                        sec (cur-sec ctx)]
+                    (when-not (<= 0 fv 255) (fail "fill value must be in range [0, 255]" fl))
+                    (when (and (or nops? (pos? fv)) (= elf/SHT_NOBITS (:type @sec)))
+                      (fail (str "non-zero fill in BSS section '" (:name @sec) "'")))
+                    ;; (getOrCreateSymbol: the end symbol made, not registered)
+                    (symbol! ctx n)
+                    (add-chunk! sec (new-chunk :prefalign {:pref (bit-shift-left 1 a) :end n :nops nops? :fill fv :computed 1 :size 0
+                                                           :mode @(:mode ctx)})))
       "loc" (loc! ctx (let [a (first args)] (if (vector? a) a (vec args))))
       "cfi_sections" (when-not (= ['.eh_frame] (vec args)) (unsupported :cfi (str ".cfi_sections " (pr-str args))))
       (if (.startsWith h "cfi_")
@@ -898,7 +1024,7 @@
     (case (:kind m)
       :data (.size ^java.util.ArrayList (:bytes m))
       :relax (count (:bytes (:enc m)))
-      (:align :fill :nops :org :boundary) (long (:size m 0)))))
+      (:align :fill :nops :org :boundary :prefalign) (long (:size m 0)))))
 
 (defn relax-align! [c ^long offset]
   (let [m @c a (long (:align m)) pad (mod (- a (mod offset a)) a)]
@@ -916,6 +1042,26 @@
             end (+ off size)
             pad? (or (not= (quot off a) (quot (dec end) a)) (zero? (mod end a)))]
         (swap! c assoc :size (if pad? (mod (- a (mod off a)) a) 0))))))
+
+(defn- bit-ceil ^long [^long n] (if (<= n 1) 1 (* 2 (Long/highestOneBit (dec n)))))
+
+(defn relax-prefalign!
+  "RV9: MCAssembler::relaxPrefAlign: the body from the chunk to its end symbol summed (the chunks between, the symbol's offset in
+  its own), its alignment the body's size rounded up to a power of two, at most the preferred one and never less than before
+  (the cycle broken by a monotone value), the padding to it from OFFSET, the section's alignment at least it; an end symbol
+  outside the section an error (with no place, LLVM's SMLoc()); one at or before the chunk leaves it as it is."
+  [ctx ^java.util.ArrayList cs c ^long offset]
+  (let [m @c sm @(symbol! ctx (:end m)) ch (:chunk sm)]
+    (if (or (nil? ch) (:var sm) (not= (:sec @ch) (:sec m)))
+      (do (when-not (:reported m)
+            (report! ctx [:unknown] (str ".prefalign end symbol '" (:end m) "' must be in the current section") nil)
+            (swap! c assoc :reported true))
+          (swap! c assoc :size 0))
+      (when (> (long (:order @ch)) (long (:order m)))
+        (let [body (+ (long (:off sm)) (reduce + 0 (map #(chunk-size (.get cs (int %))) (range (inc (long (:order m))) (long (:order @ch))))))
+              a (max (min (bit-ceil body) (long (:pref m))) (long (:computed m)))]
+          (swap! c assoc :computed a :size (mod (- a (mod offset a)) a))
+          (ensure-align! (.get ^java.util.ArrayList (:sections ctx) (int (:sec m))) a))))))
 
 (declare defined?)
 ;; MCSymbolELF::getBinding: the binding set, else LOCAL when defined (a label, a section, a variable whose value is), else GLOBAL
@@ -1008,6 +1154,7 @@
                 :align (relax-align! c o)
                 :relax (when ((:needs-relax? *arch*) ctx c stretch) ((:relax! *arch*) c))
                 :boundary (relax-boundary! cs c)
+                :prefalign (relax-prefalign! ctx cs c o)
                 :fill (relax-fill! ctx c)
                 :org (relax-org! ctx c o)
                 nil)
@@ -1015,6 +1162,19 @@
         (if (and @changed (< iters (+ 2 (.size cs))))
           (recur (inc iters) true)
           [(or any @changed) (inc iters)])))))
+
+(defn join-subsections!
+  "RV9: MCAssembler::layout's first step, each section's subsections' chunks chained in their numbers' order into one list, its
+  chunks' orders renumbered (an arch's :first-lr, taken within a subsection, kept: RISCVAsmBackend::relaxAlign compares the two)."
+  [ctx]
+  (doseq [sec (:sections ctx) :let [m @sec ^java.util.TreeMap subs (:subs m)] :when subs]
+    (let [all (java.util.ArrayList.) ^java.util.HashMap frs (:frags m)
+          ;; (the fragments renumbered across the lists: a list's last fragment order is its :frag)
+          base (reduce (fn [^long base [k ^java.util.ArrayList l]]
+                         (doseq [c l] (swap! c assoc :order (.size all) :sub 0 :lorder (+ base (long (:lorder @c)))) (.add all c))
+                         (+ base 1 (long (if (= (long k) (long (:cur-sub m 0))) (:frag m 0) (or (.get frs k) 0)))))
+                       0 (seq subs))]
+      (swap! sec assoc :chunks all :subs nil :frags nil :cur-sub 0 :frag (dec (long base))))))
 
 (defn layout! [ctx]
   ;; layoutSection, then relaxOnce until no section moves (MCAssembler::layout): a pass over the sections before FirstStable,
@@ -1183,6 +1343,11 @@
         :org (let [n (long (:size m))]
                (when (> n 0x4000000) (unsupported :large-fill (str n)))
                (dotimes [_ n] (.write o (int (bit-and (long (:value m)) 0xff)))))
+        ;; RV9: a preferred alignment's padding (writeFragment's FT_PrefAlign): NOPs, zeros or the fill byte
+        :prefalign (let [n (long (:size m 0))]
+                     (if (:nops m)
+                       (doseq [b ((:nops *arch*) n (:mode m))] (.write o (int b)))
+                       (dotimes [_ n] (.write o (int (:fill m))))))
         ;; a boundary alignment's padding: NOPs (MCAssembler's FT_BoundaryAlign, writeNopData)
         :boundary (doseq [b ((:nops *arch*) (long (:size m 0)) (:mode m))] (.write o (int b)))
         :align (let [n (long (:size m 0))]
@@ -1502,6 +1667,7 @@
         (vreset! (:parsed ctx) true)
         (when (seq @(:conds ctx)) (report! ctx nil "unmatched .ifs or .elses" nil))
         (when (errors? ctx) (throw (ex-info "errors" {:obj/errors true})))
+        (join-subsections! ctx)
         (when-let [f (:finish *arch*)] (f ctx))
         ;; the format's streamer's finishImpl (COFF's Win64 unwind tables; x86-objs)
         (when-let [f (:finish! *fmt*)] (f ctx))
