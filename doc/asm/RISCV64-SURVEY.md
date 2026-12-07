@@ -3296,3 +3296,40 @@ generation, lld-check 951 of 951, object-verdict 15,739 of 15,739 applicable (11
 `bin/crops-score --record` and `--judge --strict` with no problem, crops-score's, reap's and records-check's self-tests passing.
 asm-riscv64: completeness 98.71% to 98.91% (meant 99.50% to 99.63%); read 17,908 / 0 / 0 (4 `:na`), print 11,093 / 233 / 0 (1
 `:na`; the 233 RVS107's), AOT's design 136 to 121 (`:mc-dump` 15 `:na`); maturity and independence 100%.
+
+## As built: RVS122, the error tests' text lines (2026-12-07; branch rv100-readprint, from mac/asm-rv-1207 bc5f795f3)
+
+RVS122 (a) and RVS123 (a), the user's decisions of 2026-12-07. Every CHECK line of a prefix only `not llvm-mc` runs check is judged
+now, not only those that state `error:`: 718 lines (rvv/invalid.s 335, the aliases tests 126, zvvfmm 49, zvlsseg 46, 34 other
+files), the notes, the warnings, the echoed statements, the carets and the fatal `LLVM ERROR:` lines; the encode check's reject level
+3,740 to 4,458 of 4,462, the four others `:unchecked-prefix` (`:na`, R1). All 718 pass; none is classed.
+
+**The stream** (arbace.repr.asm.riscv64.encheck's `stream`, `chain`): what llvm-mc writes to FileCheck for the run: first the
+-target-abi lines (enc/target-abi-messages: RISCVAsmParser's hard-float checks and RISCVABI::computeTargetABI, llvm-project 23.1.5,
+lib/Target/RISCV/MCTargetDesc/RISCVBaseInfo.cpp; with no ABI kept, RISCVFeatures::parseFeatureBits's dependency check, E erasing I
+as updateImplication does), a fatal one (`LLVM ERROR: ILP32E cannot be used with the D ISA extension`, `'zcmt' is incompatible with
+rv64y base`) ending it; then each diagnostic in source order, error, its notes and the directives' warnings, `<stdin>:L:1: KIND:
+MSG`, the statement echoed and a caret. The run's lines are read in file order as FileCheck reads them: a plain line found after
+the previous match, `-NEXT` on the next line, `-SAME` on its line, `-EMPTY` an empty next line, `{{^}}` and `{{$}}` a line's ends
+(multiline), a line naming its line (`[[@LINE+N]]`, `<stdin>:L:`) searched with its number and its column taken as any (the encoder
+gives no columns), found or not setting the position at its diagnostic. An error line found passes as before; a text line passes
+only when found.
+
+**What the lines found in the encoder:** `.option` with an unknown name warns (parseDirectiveOption's last case: `enc/*warnings*`,
+collected by the check, no change for other callers); `v0.t` where Zvvfmm wants `v0.scale` is "expected '.scale' suffix"
+(parseVScaleReg); the near misses' notes in the matcher table's order, the operand classes ordered by their records' names
+(ClassInfo::operator<'s ValueName, `anonymous_NNN`) and not their Name: `li`'s ADDI alias (SImm12LO) before PseudoLI (ImmXLenLI),
+as LLVM's table has them; the matcher order moved for `li` alone (3,209 mnemonics compared before and after), the encodings,
+decodings, relaxation, links and runs unchanged.
+
+**Controls** (test/asm/controls-encode-riscv64.txt; a control may now give a text line another's text): `text-note-order`
+(rv32i-aliases-invalid's second note given the first's, which its match already passed), `text-echo-order` (zvvfmm-invalid's echo
+given an earlier statement's), `text-fatal` (target-abi-invalid's `LLVM ERROR:` line given rvy-invalid-attributes'); all fail as
+they must, with the 13 before.
+
+RVS123 (a): rv32p-valid:376, `:no-text`'s one case, `:na` under R1, its class's `:decided` naming the decision.
+
+**Checks and scores.** encode-check re-recorded (`--record`), its controls failing; decode-check (dis 8,258 of 8,258, enc 10,286 of
+10,520), relax-check, lld-check 951 of 951 and rv64i check unchanged, object-verdict holding its record; `bin/reap --record`,
+`bin/crops-score --record`, `--judge --strict` with no problem. asm-riscv64: read 18,626 / 0 / 0 (4 `:na`); completeness 98.91%
+(meant 99.63%), maturity and independence 100%: the read cell had no deferred left, so the new passes move the count, not the score.
