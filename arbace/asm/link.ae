@@ -344,6 +344,11 @@
           riscv? (= 243 (:machine *arch*))
           starts (into {} (or section-start {}))
           files (vec (map-indexed (fn [i [p b]] (read-input i p b)) inputs))
+          ;; an IFUNC (STT_GNU_IFUNC) on x86-64 and AArch64: their IPLT entries and IRELATIVEs are not built, so it is refused rather
+          ;; than linked as a plain function (RVS75 (b), until a test needs it; RISC-V's are built, RV9)
+          _ (when-not riscv?
+              (doseq [f files s (:symbols (:o f)) :when (and (= 10 (long (:type s))) (not= 0 (long (:shndx s))))]
+                (unsupported :ifunc (str "STT_GNU_IFUNC is not supported for this target (no IPLT or IRELATIVE): " (:name s) " in " (:path f)))))
           ;; COMDAT: the first group of a signature kept, the members of a later one discarded
           seen (java.util.HashSet.)
           discarded (java.util.HashSet.)
@@ -609,6 +614,9 @@
                            (put! b 4 (- (+ p 4) cie-off) 4)
                            (.put offs [fi i at] p)
                            (.write o b 0 (alength b))))))
+                   ;; the ZERO terminator after the last record, every architecture (RVS77 (a): EhFrameSection::finalizeContents
+                   ;; adds one unconditionally, glibc's classify_object_over_fdes expecting it; an input's own is dropped by split)
+                   (.write o (byte-array 4) 0 4)
                    {:bytes (.toByteArray o) :offs offs
                     :align (reduce max 1 (map (fn [[fi i]] (long (:align (sec-of files fi i)))) eh-inputs))})))
           _ (when eh (add-item! (osec! ".eh_frame" elf/SHT_PROGBITS 0) {:kind :eh}
@@ -784,9 +792,10 @@
                     (doseq [it (:items o) :when (= :assign (:kind it))]
                       (let [[_ at e] (.get script-vals [:off (:name it)])]
                         (.put script-vals (:name it) (eval-expr e (+ a (long at)) early-va))))
-                    ;; (RISC-V, RV9: .relro_padding grows its section to the page but leaves the location counter where it was,
-                    ;; LinkerScript::assignOffsets' expandOutputSection, so the next PT_LOAD starts at dot's page offset)
-                    (recur (rest os) (if (or (tbss? o) (and riscv? (= ".relro_padding" (:name o)))) dot (+ a size)))))))
+                    ;; (.relro_padding grows its section to the page but leaves the location counter where it was,
+                    ;; LinkerScript::assignOffsets' expandOutputSection, so the next PT_LOAD starts at dot's page offset: RV9 for
+                    ;; RISC-V, every architecture since RVS74 (a))
+                    (recur (rest os) (if (or (tbss? o) (= ".relro_padding" (:name o))) dot (+ a size)))))))
           ;; a script's assignments outside SECTIONS
           _ (doseq [[nm e osn] script-assigns :when (nil? osn)] (.put script-vals nm (eval-expr e 0 early-va)))
           order (vec (for [o order] (if (= ".relro_padding" (:name o)) (assoc o :size (- (align-up (long (.get addr ".relro_padding")) common-page) (long (.get addr ".relro_padding")))) o)))
