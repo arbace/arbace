@@ -450,6 +450,10 @@ checked exception wrapped in a RuntimeException.\n"
 (go/method Is_Runnable [^{:tag (* ForkJoinTask_AdaptedCallable)} t])
 (go/method Is_Runnable [^{:tag (* ForkJoinTask_AdaptedRunnable)} t])
 (go/method Is_Runnable [^{:tag (* ForkJoinTask_AdaptedRunnableAction)} t])
+;; jdk26u's three are RunnableFutures (ForkJoinPool.newTaskFor's task in a worker; JBS55 (a))
+(go/method Is_RunnableFuture [^{:tag (* ForkJoinTask_AdaptedCallable)} t])
+(go/method Is_RunnableFuture [^{:tag (* ForkJoinTask_AdaptedRunnable)} t])
+(go/method Is_RunnableFuture [^{:tag (* ForkJoinTask_AdaptedRunnableAction)} t])
 
 ;; the dispatch methods of the three (J2G-SPEC §5.4: forwarders to ForkJoinTask's Impl_)
 (go/method Fork__ForkJoinTask ^ForkJoinTask_I [^{:tag (* ForkJoinTask_AdaptedCallable)} t] (.Impl_Fork__ForkJoinTask (addr (.-ForkJoinTask t)) t))
@@ -964,8 +968,9 @@ RunnableFuture (out/jb5-support-forms).\n"
 
 (go/method SubmitWithTimeout
   "SubmitWithTimeout is submitWithTimeout(callable, timeout, unit, timeoutAction) (JDK 25) for j2g's support method, the
-action a Go function (nil: none): the callable as a CallableWithTimeout, a delayed task of the pool that, at the time, applies
-the action to the task, or cancels it (interrupting) without one; the task cancels its timeout once it ran.\n"
+action a Go function (nil: none): the callable as a CallableWithTimeout, a delayed task of the pool that, at the time, if the
+task is not done, cancels it (interrupting) without an action, else applies the action to it and interrupts its runner if
+it runs (jdk26u's TimeoutAction: accept, then interruptIfRunning(true)); the task cancels its timeout once it ran.\n"
   ^ForkJoinTask_I [^{:tag (* ForkJoinPool)} p ^Callable c ^int64 timeout ^{:tag (* TimeUnit)} unit ^{:tag (func [ForkJoinTask_I])} action]
   (when (or (== c nil) (== unit nil))
     (panic (NPE)))
@@ -974,10 +979,36 @@ the action to the task, or cancels it (interrupting) without one; the task cance
                                 (when (not (.IsDone__Z t))
                                   (if (== action nil)
                                     (.Cancel_Z__Z t true)
-                                    (action t)))))]
+                                    (do
+                                      (action t)
+                                      (let [r (.Load (.-runner t))]
+                                        (when (!= r nil)
+                                          (.Impl_Interrupt__V r r))))))))]
     (set! (.-timeout t) (.scheduleTask p onTimeout nil timeout 0 unit))
     (.Execute_ForkJoinTask__V p t)
     t))
+
+;; JBS55 (a): invokeAllUninterruptibly's tasks, the collection's elements given
+(go/method InvokeAllUninterruptibly
+  "InvokeAllUninterruptibly is invokeAllUninterruptibly(tasks) (JDK 22) for j2g's support function, which gives the
+collection's elements (toArray) and returns the tasks as an ArrayList: each Callable adapted (ForkJoinTask.adapt, not
+interruptible) and submitted, then each joined quietly, the last first, as jdk26u's; a null element (NullPointerException),
+one not a Callable (ClassCastException) or a refused submission (RejectedExecutionException) cancels the tasks submitted
+(interrupting, as jdk26u's cancel(true)) and is rethrown.\n"
+  ^{:tag (slice ForkJoinTask_I)} [^{:tag (* ForkJoinPool)} p ^{:tag (slice any)} tasks]
+  (let [fs (make (slice ForkJoinTask_I) 0 (len tasks))
+        exc (runCatching (fn []
+                           (range [_ x tasks]
+                             (let [f (ForkJoinTask_Adapt_Callable__ForkJoinTask (Callable_Cast x))]
+                               (set! fs (append fs f))
+                               (.Execute_ForkJoinTask__V p f)))
+                           (for [i (- (len fs) 1)] (>= i 0) (dec! i)
+                             (.QuietlyJoin__V (aget fs i)))))]
+    (when (!= exc nil)
+      (range [_ f fs]
+        (.Cancel_Z__Z f true))
+      (panic exc))
+    fs))
 
 ;; ---- termination and the ExecutorService API (JC7)
 

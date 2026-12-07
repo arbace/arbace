@@ -805,13 +805,15 @@ covers what.
   `arrangeTimeout` of `overlay/jdk/variants/CompletableFuture.ae`, `doInvokeAny` of
   `overlay/jdk/java.base/jdk/internal/jrt/ForkJoinPools.java`, and the default methods of
   `Future` in `go/arbace/jrt/executor.ae` (`Future_ResultNow__O`, `Future_ExceptionNow__Throwable`,
-  `Future_State__Future_State`) follow the code of https://github.com/openjdk/jdk26u at `baf63fb`
+  `Future_State__Future_State`), and `ForkJoinPool`'s `InvokeAllUninterruptibly` and `SubmitWithTimeout`'s timeout
+  action in `go/arbace/jrt/forkjoin.ae` (JBS55 (a), doc/go/JAVA-BASE-SURVEY.md, "As built: JB5") follow the code of
+  https://github.com/openjdk/jdk26u at `baf63fb`
   (`src/java.base/share/classes/java/util/concurrent/ThreadPerTaskExecutor.java`,
-  `Executors.java`, `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java`):
+  `Executors.java`, `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java`, `ForkJoinPool.java`):
   Copyright (c) Oracle and/or
   its affiliates, under the GNU General Public License version 2 with the Classpath Exception
   (text below); recorded as ports to be safe, by the rule of B7. `Executors.java`,
-  `CompletableFuture.java`, `AbstractExecutorService.java` and `Future.java` also carry the notice
+  `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java` and `ForkJoinPool.java` also carry the notice
   of their original version: "Written by Doug Lea with assistance from members of JCP JSR-166
   Expert Group and released to the public domain, as explained at
   http://creativecommons.org/publicdomain/zero/1.0/". The rest of the concurrency

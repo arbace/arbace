@@ -8,7 +8,7 @@
 (in-ns 'go.arbace.jrt)
 
 (go/file "jb5_test.go"
-  :imports [[strings "strings"] [testing "testing"] [time "time"]])
+  :imports [[strings "strings"] [atomic "sync/atomic"] [testing "testing"] [time "time"]])
 
 (go/func jb5Fold
   "jb5Fold stands for CaseFolding.fold in the tests: A-Z and À-Þ (not ×) their lower case, Ā ā, µ μ, ß \"ss\" (two units,
@@ -269,3 +269,72 @@ threads, the owner.\n"
       (.Errorf t "the semaphore's queued thread"))
     (.Release__V s)
     (.Join__V th)))
+
+(go/func jb5Sleeper
+  "jb5Sleeper is a Callable that sleeps up to 5 s, records in hit whether an interrupt woke it, and returns v.\n"
+  ^Callable [^{:tag (* atomic/Bool)} hit ^any v]
+  (callableOf (fn ^any []
+                (let [exc (runCatching (fn [] (Thread_Sleep_J__V 5000)))]
+                  (when (InterruptedException_InstanceOf exc)
+                    (.Store hit true)))
+                v)))
+
+(go/func TestJB5PoolTasks
+  "TestJB5PoolTasks: ForkJoinPool's newTaskFor outside a worker (jdk26u's interruptible adapters) and in one (the plain
+ones); submitWithTimeout without an action (the task cancelled, its runner interrupted) and with one (the action applied,
+then the runner interrupted); invokeAllUninterruptibly's tasks joined, in order, and a null element's
+NullPointerException (JBS55 (a)).\n"
+  [^{:tag (* testing/T)} t]
+  (let [p (ForkJoinPool_New_I 2)]
+    (let [c (.NewTaskFor_Callable p (callableOf (fn ^any [] (Str "c"))))
+          r (.NewTaskFor_Runnable_O p (RunnableOf (fn [])) (Str "v"))]
+      (when (or (!= (.GetClass__Class c) ForkJoinTask_AdaptedInterruptibleCallable_class)
+                (!= (.GetClass__Class r) ForkJoinTask_AdaptedInterruptibleRunnable_class))
+        (.Errorf t "newTaskFor outside a worker: %v %v" (.GetClass__Class c) (.GetClass__Class r)))
+      (.Run__V (assert Runnable c))
+      (.Run__V (assert Runnable r))
+      (when (or (!= (.String (assert (* String) (.Get__O c))) "c") (!= (.String (assert (* String) (.Get__O r))) "v"))
+        (.Error t "newTaskFor's tasks run")))
+    (let [k (.Invoke_ForkJoinTask__O p (ForkJoinTask_Adapt_Callable__ForkJoinTask
+                                         (callableOf (fn ^any [] (.NewTaskFor_Callable p (callableOf (fn ^any [] nil)))))))]
+      (when (!= (.GetClass__Class (assert ForkJoinTask_I k)) ForkJoinTask_AdaptedCallable_class)
+        (.Errorf t "newTaskFor in a worker: %v" (.GetClass__Class (assert ForkJoinTask_I k)))))
+    (when (!= (res (fn ^string [] (.NewTaskFor_Callable p nil) "x")) "!java.lang.NullPointerException")
+      (.Error t "newTaskFor(null)"))
+    ;; submitWithTimeout without an action: cancelled, the runner interrupted
+    (let [^atomic/Bool hit (zero atomic/Bool)
+          f (.SubmitWithTimeout p (jb5Sleeper (addr hit) (Str "slept")) 10 TimeUnit_MILLISECONDS nil)]
+      (when (not (jb5Until (fn ^bool [] (.Load hit))))
+        (.Fatal t "submitWithTimeout: the runner not interrupted"))
+      (when (or (not (.IsCancelled__Z f)) (!= (res (fn ^string [] (.Get__O f) "x")) "!java.util.concurrent.CancellationException"))
+        (.Error t "submitWithTimeout: not cancelled")))
+    ;; with an action: applied to the task, then the runner interrupted
+    (let [^atomic/Bool hit (zero atomic/Bool)
+          ^atomic/Bool applied (zero atomic/Bool)
+          f (.SubmitWithTimeout p (jb5Sleeper (addr hit) (Str "late")) 10 TimeUnit_MILLISECONDS
+                                (fn [^ForkJoinTask_I x]
+                                  (.Store applied true)
+                                  (.Complete_O__V x (Str "late"))))]
+      (when (not (jb5Until (fn ^bool [] (.Load hit))))
+        (.Fatal t "submitWithTimeout's action: the runner not interrupted"))
+      (when (or (not (.Load applied)) (.IsCancelled__Z f) (!= (.String (assert (* String) (.Get__O f))) "late"))
+        (.Error t "submitWithTimeout's action")))
+    ;; a task done in time: its timeout cancelled, no action
+    (let [^atomic/Bool applied (zero atomic/Bool)
+          f (.SubmitWithTimeout p (callableOf (fn ^any [] (Str "quick"))) 5 TimeUnit_SECONDS
+                                (fn [^ForkJoinTask_I x] (.Store applied true)))]
+      (when (or (!= (.String (assert (* String) (.Get__O f))) "quick") (.Load applied))
+        (.Error t "submitWithTimeout in time")))
+    (let [fs (.InvokeAllUninterruptibly p (lit (slice any) (callableOf (fn ^any [] (Str "a"))) (callableOf (fn ^any [] (Str "b")))))]
+      (when (or (!= (len fs) 2) (not (.IsDone__Z (aget fs 0))) (not (.IsDone__Z (aget fs 1)))
+                (!= (.String (assert (* String) (.Join__O (aget fs 0)))) "a")
+                (!= (.String (assert (* String) (.Join__O (aget fs 1)))) "b"))
+        (.Error t "invokeAllUninterruptibly")))
+    (when (!= (res (fn ^string [] (.InvokeAllUninterruptibly p (lit (slice any) (callableOf (fn ^any [] (Str "a"))) nil)) "x"))
+              "!java.lang.NullPointerException")
+      (.Error t "invokeAllUninterruptibly with a null task"))
+    (when (!= (res (fn ^string [] (.InvokeAllUninterruptibly p (lit (slice any) (Str "not a callable"))) "x"))
+              (+ "!java.lang.ClassCastException: class java.lang.String cannot be cast to class java.util.concurrent.Callable"
+                 " (java.lang.String and java.util.concurrent.Callable are in module java.base of loader 'bootstrap')"))
+      (.Errorf t "invokeAllUninterruptibly with a String: %s" (res (fn ^string [] (.InvokeAllUninterruptibly p (lit (slice any) (Str "not a callable"))) "x"))))
+    (.Close__V p)))
