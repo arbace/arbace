@@ -1650,6 +1650,32 @@
             (.put memo k r)
             r))))))
 
+(def ^:dynamic *rec-instance?*
+  "queue 600h (slice 33): within a run, whether the record holds the instance [DEF ARGS] (true or false), nil when its symbol cannot
+  be made; nil outside a run"
+  nil)
+
+(defn- rec-instance-fn
+  "*rec-instance?* for the run of N: whether REC-SYMS, the record's bodies' symbols, has the symbol the program's crate gives the
+  generic instance [DEF ARGS] it codegens: v0 with the program's crate as the instantiating crate (mono's v0-mangle within mono's
+  bindings of the program's crate, as upstream-of-fn's; not mono/instance-symbol, which names an upstream-exported instance by the
+  upstream crate's symbol); nil when that symbol cannot be made. The record's own bodies, not the facts' items: the collector's
+  :rec-items miss some the record has (threads' drop_slow at Arc<ScopeData>, Arc<mpmc::context::Inner>, Arc<Packet<'_, ()>>)"
+  [n rec-syms]
+  (let [with-solver (requiring-resolve 'arbace.rust.front.typeck/with-solver) memo (java.util.HashMap.)]
+    (fn [d args]
+      (let [k [d args]]
+        (if (.containsKey memo k)
+          (.get memo k)
+          (let [r (when (string? d)
+                    (try (binding [mono/*local* (mono/local-crate n) mono/*layouts* (atom {}) mono/*def-order* (atom nil)]
+                           (with-solver (#'mono/solver-def)
+                             (fn [] (when-let [y (mono/v0-mangle d (vec args) true)]
+                                      (contains? rec-syms y)))))
+                         (catch Throwable _ nil)))]
+            (.put memo k r)
+            r))))))
+
 (def ^:dynamic *resolve-call*
   "queue n-rust-dyn: within a run, a native body's trait-method call [DEF ARGS] resolved to the impl's method by mono
   (mono/resolve-call), else nil; nil outside a run"
@@ -3971,10 +3997,16 @@
   the program: mir-available?'s attributes rule misses core's MIR cost rule); a native one whose kind mono does not know.
   Extended (the coordinator's, 2026-12-04): UPSTREAM, the upstream crate's symbol of the callee's instance when an upstream
   crate exports it (*upstream-of*: rustc's upstream_monomorphization of an `#[inline(never)]` generic instance), makes it an
-  external call to that symbol, native body or not, unless the record has an instance of CD (then rustc codegened it here)"
-  [cd native? rec-has? & [upstream]]
+  external call to that symbol, native body or not, unless the record has an instance of CD (then rustc codegened it here).
+  (Queue 600h, slice 33: REC-INST, when given, is that answer at the callee's own arguments, *rec-instance?*'s: the record's
+  bodies hold the symbol the program's crate would give the instance; without it, the record's bodies of CD's def at any arguments,
+  as before. Per def, an upstream instance of
+  a def the program also instantiates was entered: threads' `Arc<thread::Inner, System>::drop_slow` and
+  `Arc<SpawnHook>::drop_slow`, std's exported instances (drop_slow is `#[inline(never)]`), beside the record's own drop_slow at
+  Packet<..>, Mutex<..> and the rest, were entered and refused against those)"
+  [cd native? rec-has? & [upstream rec-inst]]
   (cond
-    (and upstream (not (rec-has? cd))) false
+    (and upstream (not (if (nil? rec-inst) (rec-has? cd) rec-inst))) false
     (not native?)
     (boolean (mono/mir-available? cd))
     :else
@@ -4172,7 +4204,8 @@
                                                 (not (and (= cd cd0) (mono/virtual-call? cd cargs)))
                                                 (let [native? (some? (get nc cd))
                                                       up (when *upstream-of* (*upstream-of* cd (vec cargs)))
-                                                      enter? (closure-callee? cd native? rec-has? up)]
+                                                      enter? (closure-callee? cd native? rec-has? up
+                                                                              (when (and up *rec-instance?*) (*rec-instance?* cd (vec cargs))))]
                                                   (when (and (not enter?) (or native? up))
                                                     (.put upstream-calls (if up (str cd " " (pr-str (vec cargs))) cd) up))
                                                   enter?))]
@@ -4531,6 +4564,9 @@
                                          *resolve-call* (fn [d args] (mono/resolve-call n d args))
                                          ;; queue 600-14 (C), extended: an instance an upstream crate exports stays its symbol
                                          *upstream-of* (when-not (= "0" (System/getenv "RF_UPSTREAM_CALLS")) (upstream-of-fn n))
+                                         ;; queue 600h (slice 33): whether the record holds a callee's own instance (closure-callee?'s
+                                         ;; upstream rule at its arguments, not by def)
+                                         *rec-instance?* (rec-instance-fn n (set (keep :symbol rec-bodies)))
                                          *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))
                                          ;; queue 600c (board item 7): the program's own constants a library constant resolves to
                                          *program-consts* (into {} (for [[_ b _] bodies :when (and b (= :const (:kind b)) (number? (:id (:def b))))]

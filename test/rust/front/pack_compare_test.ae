@@ -1183,15 +1183,17 @@
                  "core::fmt::{impl#12}::debug_list" #{}
                  "core::str::pattern::{impl#0}::utf8_size" #{}
                  "core::panicking::assert_failed" #{"inline(never)" "cold" "track_caller"}
-                 "core::slice::sort::stable::driftsort_main" #{"inline(never)"}}
-          generic #{"alloc::vec::{impl#1}::push" "core::panicking::assert_failed" "core::slice::sort::stable::driftsort_main"}
+                 "core::slice::sort::stable::driftsort_main" #{"inline(never)"}
+                 "alloc::sync::{impl#25}::drop_slow" #{"inline(never)"}}
+          generic #{"alloc::vec::{impl#1}::push" "core::panicking::assert_failed" "core::slice::sort::stable::driftsort_main"
+                    "alloc::sync::{impl#25}::drop_slow"}
           kinds (fn [d] (cond (= d "std::thread::{closure#0}") "Closure" (contains? attrs d) (if (re-find #"\{impl#" d) "AssocFn" "Fn") :else ""))
-          enter (fn [d native? recorded & [up]]
+          enter (fn [d native? recorded & [up rec-inst]]
                   (with-redefs [mono/attrs-of (fn [d] {:names (get attrs d #{}) :known (contains? attrs d)})
                                 mono/def-kind kinds
                                 mono/generic-def? (fn [d] (contains? generic d))
                                 mono/foreign-link-name (fn [_] nil)]
-                    (br/closure-callee? d native? (fn [cd] (contains? recorded cd)) up)))
+                    (br/closure-callee? d native? (fn [cd] (contains? recorded cd)) up rec-inst)))
           ;; core's instance of assert_failed::<Option<usize>, Option<usize>>, as std's IR exports it (threads' ExactSizeIterator::len)
           af-sym "_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedINtNtB4_6option6OptionjEBM_EB4_"]
       (check "600-14 (C): panic_fmt (non-generic, inline(never)) with a native body: not entered, an external call"
@@ -1217,7 +1219,21 @@
       (check "600-14 (C') control: a generic inline(never) callee no upstream crate exports at its arguments: entered"
              [(enter "core::panicking::assert_failed" true #{} nil) (enter "core::slice::sort::stable::driftsort_main" true #{} nil)] [true true])
       (check "600-14 (C') control: an exported instance whose def the record has an instance of (codegened in the program): entered"
-             (enter "core::slice::sort::stable::driftsort_main" true #{"core::slice::sort::stable::driftsort_main"} "_RINv..._4test") true))
+             (enter "core::slice::sort::stable::driftsort_main" true #{"core::slice::sort::stable::driftsort_main"} "_RINv..._4test") true)
+      ;; queue 600h (slice 33): the rule at the callee's own arguments (REC-INST, *rec-instance?*'s): threads'
+      ;; Arc<thread::Inner, System>::drop_slow, std's exported instance (`#[inline(never)]`), whose def the record instantiates at
+      ;; Packet<..>, Mutex<..> and the rest, was entered per def and refused against Packet<Option<String>>'s body
+      (let [ds "alloc::sync::{impl#25}::drop_slow" ds-sym "_RNvMsn_NtCs7CppTae75M1_5alloc4syncINtB5_3ArcNtNtNtCsddYV2PBJW9h_3std6thread6thread5InnerNtNtBM_5alloc6SystemE9drop_slowBM_"]
+        (check "600h (slice 33): drop_slow at Arc<Inner, System>, std's exported instance, its def recorded at other arguments: not entered"
+               (enter ds true #{ds} ds-sym false) false)
+        (check "600h (slice 33): the same without a native body: external"
+               (enter ds false #{ds} ds-sym false) false)
+        (check "600h control: the record's own instance of an exported one (codegened in the program): entered"
+               (enter ds true #{ds} ds-sym true) true)
+        (check "600h control: no answer at its arguments (*rec-instance?* nil, its symbol not made): per def, as before"
+               (enter ds true #{ds} ds-sym nil) true)
+        (check "600h control: drop_slow at a program's type (Packet<..>), no upstream export: entered, whatever the record has"
+               [(enter ds true #{ds} nil false) (enter ds true #{ds} nil true)] [true true])))
     ;; queue 600-14 (C''): native-core-plan's closure follows the blocks rustc's collector reaches at the instance
     ;; (traversal::mono_reachable): slice::Iter::next's `if T::IS_ZST` for a sized T, its ZST arm's usize::unchecked_sub (and
     ;; that one's precondition_check) never collected, rustc's IR of the arm `unreachable` with no predecessors
