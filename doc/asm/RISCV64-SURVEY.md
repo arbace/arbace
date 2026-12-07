@@ -2999,3 +2999,231 @@ changed beyond the three branches: `bin/rv64i check`'s routes record (test/asm/r
 the first four). The torture AOT cell: 6,278 of 6,332 linked with 615's clang23 packs (`-faddrsig`) and the triage's linker; the run:
 6,209 of 6,278, the 69 others `:by-design` in torture-run-triage.edn's classes. The crop's scores: completeness 98.71% (99.50% of
 what is meant to pass), maturity 100%, independence 100%.
+
+## Plan to 100% completeness (2026-12-07)
+
+The user's goal of 2026-12-07: `asm-riscv64` at 100% completeness in `bin/crops-score`. A plan, read-only at `mac/asm-rv-1207`
+`daefce80e`; nothing built. Three agents start the same day on the deferred items, and this plan does not repeat their work:
+**read/print** (the reader's 12, `:assembler` 42, `:option-state` 21), **torture** (RVS100 (b)'s flags, `:undefined-libgcc` 2) and
+**processes** (`:one-process` 19, `:speed` 11).
+
+### How the score counts
+
+`test/crops/score.ae`: a cell is pass / (pass + design + deferred + pending), and the crop is the mean of its four cells.
+**`:budget` is in no denominator of the score.** `cases` leaves it out, although `bin/reap` prints it "in the denominator" of the
+matrix. Check: the four cells today are 99.659, 98.132, 99.531 and 97.502, a mean of 98.706. With eval's 11 `:budget` counted, the
+crop would be 98.498. WebAssembly's eval cell (3 `:budget`) also scores 100 because of this rule. `:na` is outside both
+denominators. So the score needs every `:design`, `:deferred` and `:pending` case to become a pass or a reasoned `:na`. `:speed`
+does not move the score, though it stays a real gap in the matrix.
+
+### Precedent
+
+- **arm64's goroot check is not a source of arm64's eval cell.** `test/reap/cells.edn`'s `[:asm-arm64 :eval]` reads only
+  `test/asm/a64i-results-arm64.edn`: `bin/a64i check`'s 140 programs on four routes, plus the loader and the forms beside them.
+  AR24 recorded `bin/a64i goroot-check` (`test/asm/a64i-goroot-results-arm64.edn`: 1,141 of 1,178; 5 `:not-arm64`, 19
+  `:one-process`, 13 `:speed`, the same classes as rv64i's), and ARS94 (a) made it a `--full` step. No row ever named it as a
+  source, and a64i's go-check has no record at all. RV9 put rv64i's go-check, go-check `--tools` and goroot-check in RISC-V's eval
+  cell. **The two rows are therefore inconsistent:** arm64's 100 does not include the same 24 non-passes. ARS95 (a) kept a64i
+  "one process by design". The two rows differ in other places too:
+  - arm64's reject level is `:role :beside` (848 non-passes), and RISC-V's is counted;
+  - amd64's object verdict is beside, and arm64's and RISC-V's are counted;
+  - arm64's and amd64's print cells count the encode check's print level (the CHECK text read, then printed from its forms), and
+    RISC-V's print cell counts the decoder's output of the stated bytes, which amd64 keeps beside (`decode-check rt`).
+- **`:na` precedent** (doc/CROPS-SCORE.md, the decisions of 2026-11-22 and OC222 (a)). Every precedent is a rule over a verdict
+  that a record holds, never a copied list:
+  - C's `:dg-unsupported`: a dg selector that is false on the target means "not a test here" (CS195 (a), CP260 (a)).
+  - OCaml's `:config-skipped`: ocamltest's own skips, `arch_riscv` and `arch_arm64` among them, checked by `crops.edn`'s
+    `:na-rules`.
+  - C's run check leaves out the programs that `test/c/ref-gcc15.edn` records `:no-build` (`bin/lib/ci/check`'s
+    `no-build.txt`). This is the same torture corpus.
+  - C's `:ub-na` and `selfref-out.edn`: no outcome follows from the source. `20031003-1` is already listed there.
+  - C++'s `:gcc-dialect`, `:gxx-only-rules` and `:musl-libc`: a GCC behaviour, or a libc assumption, that the target lacks.
+  - x86-64's six cross-syntax classes: "nothing defines a round trip llvm-mc's own Intel syntax cannot make".
+  - Python's `:fork` and Haskell's `:process` are `:na` for **fork**, the copy of a process image. Spawning by exec is built
+    and counted in both (pyi's PY6e, hsi's HE5). The 19 `:one-process` programs use os/exec, which is a vfork followed by an
+    execve: a spawn.
+  - C's `synth-c23`: a case with no verdict is left out.
+- **`:by-design` precedent.** No other crop keeps a by-design case: every other cell in `test/reap/matrix.edn` has design 0 and
+  deferred 0. a64i's `:gc-arm64` and rv64i's `:gc-amd64` classes (a reference that fails too) are by design, with 0 rows. C's
+  `:speed` keeps its timeouts by design. CS216 (a) gives measured programs a longer budget, `test/c/check-budget.edn`.
+
+### A finding: two `:undefined-support` rows are an assembler fault
+
+`930702-1` (clang -O0 and gcc -O0, "undefined symbol: s0") defines a function named `fp`. Both producers write `call fp` and
+`%hi(fp)`/`%lo(fp)`. Arbace reads `fp` as the register s0 and so links against `s0`. gcc 15.2 builds and passes the program
+(`ref-gcc15.edn`: status 0), and llvm-mc takes a bare symbol in these operands. These 2 rows are `:pending`, not by design. RVS109
+fixes them. They are also the control for RVS105: their reference builds the program, so the rule must refuse them.
+
+### The classes
+
+Count: rows today. Rec.: (a) build, (b) `:na`, (c) by design stays. Agent-days are one agent's working days. "Agent" means the
+row is in the scope of one of the three agents above.
+
+| cell | class | count | rec. | approach (rule for `:na`) | precedent | estimate |
+|---|---|---:|---|---|---|---|
+| read | `:assembler` | 42 | (a) | Run `llvm-mc -assemble \| llvm-objdump -d` as Arbace's object assembler (RV5) followed by the object verdict's objdump view, which the object verdict already uses. 28 lines are generic or mapping symbols. 14 are vendor (`branch-targets-xqci` 9, `-xcv` 5): built where no vendor relocation is needed, else `:vendor` `:na` under RVS4 (a) (RVS111) | arm64 and amd64 dis levels, all passing | agent (read/print): 0.5-1 |
+| read | `:reader-syntax`, `:rvv-constraints`, `:rvy-base`, `:spell-suggestion` | 12 | (a) | LLVM's token message; the RVVConstraint flags in the table; RISCVISAInfo's Y base; RISCVMnemonicSpellCheck's edit distance | arm64's reject level is beside, so there is no counted precedent | agent (read/print): 1.5 |
+| read | `:unanchored-fuzz` | 3 | (a) | Judge these CHECK lines as FileCheck does: each error found in order after the previous match, not tied to its own line | the test's own verdict (2026-11-07) | 0.25 |
+| read | `:unchecked-prefix` | 4 | (b) R1 | The test states no verdict: no RUN line's FileCheck reads the prefix | C's synth-c23 with no verdict; arm64's 59 (beside) | rule |
+| eval | `:one-process` | 19 | (a) | See "processes" below | Python and Haskell spawn counted | agent (processes): 3-5 |
+| eval | `:not-riscv64` | 5 | (b) R2 | The program's `//go:build` excludes linux/riscv64 by Go's driver's own `shouldTest`, which the judge already evaluates | C's `:dg-unsupported`, OCaml's `arch_*` skips; a64i's `:not-arm64` | rule |
+| eval | `:speed` | 11 (`:budget`) | (a) | rv64i decoded-instruction pages (a64i's queue 303: 2.15x on the same corpus). For any program still measured over the limit, a per-program budget list in the weekly step (CS216 (a)), which revisits RVS67. The score does not count these 11 | C's CS216 (a); WebAssembly's 3 | agent (processes): 1-2 |
+| AOT | `:undefined-libgcc` | 2 | (a) | `__clrsbdi2` (and `si2`, `ti2`) as Arbace's own clean-room unit, `clz(x ^ (x >> 63)) - 1`, in a support pack beside compiler-rt (RVS64 kept libgcc out). The 2 programs then link and run | compiler-rt as the packs' library | agent (torture): 0.25-0.5 |
+| AOT run | `:dg-options`, `:x-flags`, and `:ref-fails`' 4 `eeprof-1` runs | 15 + 4 + 4 | (a) | RVS100 (b): `make` applies `dg-options`, `dg-additional-options` and `.x` flags. `eeprof-1`'s `-finstrument-functions` makes it pass by its own verdict, as C's derived note says. The packs are made again and pinned again by hand | gcc's harness | agent (torture): 1 |
+| AOT | `:undefined-support` (930702-1) | 2 | (a) | The `fp` fault above (RVS109) | none needed: a fault | 0.25 |
+| AOT run | `:exec-stack` | 8 | (a) | RVS99 (b) (RVS108): for EM_RISCV, an object's `.note.GNU-stack "x"` makes PT_GNU_STACK RWX, as GNU ld (gcc16's own linker) does. emu then maps the stack executable under PF_X. `riscv_flush_icache` (259) and `fence.i` must make the decode cache see the trampoline | GNU ld for GNU's output; a64i's SMC control | 0.5-1 |
+| AOT | `:undefined-support` (28), `:undefined-link-error` (8), `:undefined-builtin` (14) | 50 | (b) R3 | The producer, or the reference, does not make a linkable program on any target: `ref-gcc15.edn`'s `:no-build`, or the same producer's native link failing on the same symbols (`bin/rv64i-torture native` extended to link rows). This is the C crop's own exclusion on the same corpus. clang's other refusals are already out of the pack | C's `no-build.txt`; C++'s `:gcc-dialect` | 0.5 (rule, native record) |
+| AOT run | `:gcc-only` (22), `:gcc-version` (6), `:libc-interposition` (5), `:producer-ub` 950704-1 (1) | 34 | (b) R4 | The producer's own program fails the test's standard natively, with the same status (`torture-native-results.edn`), and the triage's reviewed reason names a GCC-only behaviour, another gcc version's expectation, or a glibc assumption. Both conditions are required | C++'s `:gcc-dialect`, `:gxx-only-rules`, `:musl-libc`; x86-64's cross classes | rule |
+| AOT run | `:ref-fails` 20031003-1 (2), `:producer-ub` pr79286 (1) | 3 | (b) R5 | Undefined behaviour: no outcome follows from the source. Each case is entered in `selfref-out.edn`'s format with its clause (20031003-1 is already there: C23 6.3.1.4) | C's `:ub-na`, `selfref-out.edn` | rule |
+| AOT run | `:frame-pointer` | 1 | (b) R2 | The test's own `dg-skip-if` for `-fomit-frame-pointer` holds for clang -O2 (the manifest's flags) | C's `:dg-unsupported` | rule |
+| AOT | `:mc-dump` | 15 | (b) R2 | `# REQUIRES: asserts`: lit marks the test UNSUPPORTED on the pinned release llvm-mc 23.1.5. Its text is MCAssembler's internal debug dump, not an object | C's `:dg-unsupported`; the brief's example | rule |
+| print | `:option-state` | 21 | (a) | `.option arch/rvc/norvc/exact/push/pop` state in the decode check | none needed | agent (read/print): 0.5-1 |
+| print | `:same-bits` | 24 | (a) | Pair the bytes with the test's own disassembly-run text (`rvzicbop-valid`'s CHECK-OBJ states `prefetch.i`) where the file states one; else as `:fixup` below | LLVM's decoder tables | 0.25 |
+| print | `:fixup` (111), `:insn` (107), `:reloc-text` (15) | 233 | (a) | RVS107: build the encode check's print level (the CHECK line read, then printed from its forms; `.insn` printed back as llvm-mc's Insn* does), as arm64's AR2 does. A decode row in these classes passes when the print level passes the same line (C's CR1 (a) `:own-elsewhere`, with per-line ids in the decode record) | arm64's and amd64's print levels; C's CR1 (a) | 1.5-2.5 |
+| print | `:no-text` | 5 | (b) R1 | No run states a text for the encoding: there is no verdict | as `:unchecked-prefix` | rule |
+
+**Processes (`:one-process`)**: os/exec's child is `clone(CLONE_VFORK|CLONE_VM)` followed by `execve`. No copy of the image is
+needed. The plan:
+- In `emu.Kernel`, which rv64i, a64i and x86i share, run the vforked child as a thread on the parent's address space with its own
+  descriptor table, the parent suspended, until `execve`.
+- `execve` then loads the named ELF into a new address space in a new emulated process, a goroutine with its own pid, and the
+  parent resumes.
+- `exit_group` makes the status that `wait4` and `waitid` return, with SIGCHLD. Pipes are shared across processes. `pidfd_open`
+  stays ENOSYS, so Go falls back to wait4.
+- The programs run `go`, `go tool compile` and `go tool link`. A riscv64 build of the go command joins go-check `--tools`' pinned
+  builds, and the emulated GOROOT's `bin` maps to them, so the whole tree runs on rv64i (ARS95 (c)). Handing the child to the host
+  instead (ARS95 (b)) would run an amd64 process at check time.
+- Risk: a nested build on rv64i takes tens of seconds, so some of the 19 may become `:speed` (`:budget`). The score does not count
+  those, but the matrix does.
+- Built in `emu`, the same work closes a64i's 19 (RVS102).
+
+### Totals
+
+| | read | eval | AOT | print | crop |
+|---|---:|---:|---:|---:|---:|
+| today | 99.659 | 98.132 | 99.531 | 97.502 | **98.71** (99.50 without by design) |
+| the three agents' builds alone | 99.961 | 99.611 | 99.616 | 97.687 | 99.22 |
+| every build in the table (a) | 99.978 | 99.611 | 99.650 | 99.956 | **99.80** |
+| builds and the `:na` rules R1-R5 | 100 | 100 | 100 | 100 | **100.00** |
+
+The builds row assumes that every row a build reaches passes. The cases are: the 4 newly linked programs (`930702-1`,
+`builtin-bitops-1`) linked and run, RVS100's 23 runs exiting 0, the 42 `:assembler` lines including the vendor 14, and the print
+level meeting all 233. The figures without by design are 100 in both of the last two rows. Variants:
+- R4 and R5 left by design (37): 99.97.
+- RVS107 not taken: 99.49.
+- `:exec-stack` not built: 99.99.
+
+Estimate beyond the three agents: about 4.5 to 6.5 agent-days. This covers RVS107 (1.5-2.5), RVS108 (0.5-1), RVS109 (0.75) and the
+`:na` rules with their record keys and controls (1-1.5, including R3's native link rows). The `:na` rules mark 50 + 34 + 3 + 21 + 9
+= 117 cases, whose rows and reasons are kept.
+
+### Why the `:na` rules do not hide a gap
+
+Each rule is keyed on a verdict that a record or the test itself holds:
+- R1: the RUN lines and the stated texts;
+- R2: the `//go:build` line, `dg-skip-if` against the pack's manifest, `REQUIRES:` against the pinned build;
+- R3: `ref-gcc15.edn`'s `:no-build`, or the native link record;
+- R4: the native run record, plus the triage's reason;
+- R5: an entry in `selfref-out.edn`.
+
+`crops.edn` gains `:na-rules :asm-riscv64`, as OCaml's OC222 (a) did. `crops.score` checks every `:na` class of the row against its
+key. Its negative controls must fail:
+- `930702-1` classed R3 (its reference builds it);
+- an `:exec-stack` run classed R4 (it passes natively);
+- a test without `REQUIRES: asserts` classed `:mc-dump`.
+
+A row that its record passes is never `:na`. The finding above is the demonstration: an honest key turned up a fault that a class
+had hidden.
+
+### Proposals (RVS102-RVS111)
+
+- **RVS102 The goroot source, and arm64's row.**
+  - (a) Count it in both rows: arm64's eval cell gains `bin/a64i goroot-check`'s record in the commit that lands the process work
+    for both machines, with R2 applied to `:not-arm64` too. arm64 holds 100 then; if the source were added earlier, arm64 would
+    be 99.65.
+  - (b) Make RISC-V's goroot-check `:role :beside`, as arm64's is by omission: eval reaches 100 at once, and the 19 and 11 stay
+    visible but uncounted.
+  - (c) Leave both as they are.
+  *Recommended: (a).* Consistency means one rule for both rows. (b) would remove a real gap from the count. a64i's records need
+  the Mac (its reference is the M2's CPU).
+- **RVS103 R1, no stated verdict (`:na`)**: `:unchecked-prefix` 4 and `:no-text` 5, plus arm64's `:unchecked-prefix` (beside) for
+  consistency. (a) `:na`; (b) by design. *Recommended: (a).*
+- **RVS104 R2, the test's own exclusion (`:na`)**: `:not-riscv64` 5 (and a64i's `:not-arm64` 5), `:frame-pointer` 1 and
+  `:mc-dump` 15. (a) `:na`, keyed as above; (b) by design; (c) build `:mc-dump`, which means porting MCFragment's debug dump,
+  1-2 days of matching an internal format. *Recommended: (a).*
+- **RVS105 R3, a program its producer or reference does not build (`:na`)**: 50 torture links. (a) `:na`, keyed on
+  `ref-gcc15.edn`'s `:no-build` or the native link record; (b) take them out of the AOT path's program list, as `bin/lib/ci/check`
+  does for C (the same effect, less visible); (c) by design. *Recommended: (a).*
+- **RVS106 R4 and R5, the producer's program fails natively, or has undefined behaviour (`:na`)**: 34 + 3 runs.
+  - (a) `:na` with both keys (native same status and the triage's reason; `selfref-out.edn` for UB);
+  - (b) pass by the native verdict (RVS101 (b)'s form), not recommended: it would pass a fault that both targets' libc share;
+  - (c) by design, which leaves the crop at 99.97.
+  *Recommended: (a).* These are the producers' programs, and no assembler or machine could pass them.
+- **RVS107 The print cell's text that bytes cannot carry**: 233.
+  - (a) Build the encode check's print level beside, and let a decode row pass by the print level's verdict on the same line (C's
+    CR1 (a)).
+  - (b) Make the print level a counted source and mark the decode classes `:na`.
+  - (c) Move `decode-check enc` beside, as amd64's `rt` is, and count the print level.
+  *Recommended: (a).* It keeps the decoder's 10,237 counted and judges each of the 233 lines.
+- **RVS108 Nested functions' trampolines (RVS99 again)**: (a) build RVS99 (b) (GNU ld's PT_GNU_STACK rule under EM_RISCV, an
+  executable stack under PF_X, `riscv_flush_icache`); (b) keep RVS99 (a): 8 by design, 99.99. *Recommended: (a).* The producer's
+  own linker honours the note, and the runs then test `fence.i` against the decode cache.
+- **RVS109 The small by-design builds**: the `fp` symbol fault (2 rows reclassed `:pending`, then fixed), `:unanchored-fuzz` by
+  FileCheck's order rule (3), and `:same-bits` paired with the test's disassembly text (24). (a) Build all three, 0.75 day, one
+  small task. *Recommended: (a).*
+- **RVS110 `:speed` and the budget.** The score ignores `:budget` (see "How the score counts"). (a) Build the decode cache
+  (processes agent), then a per-program budget list in the weekly `rv64i-goroot` for the programs still over the limit (CS216
+  (a)'s form). This revisits RVS67 for those programs only. (b) Also make `crops.score` count `:budget`, a question for every
+  crop (WebAssembly's eval would be 99.995). *Recommended: (a)* now, with (b) as a separate question.
+- **RVS111 The 14 vendor lines of `:assembler`.** (a) Build them with the 28 where the assembler resolves the branches without a
+  vendor relocation; (b) `:vendor` `:na` under RVS4 (a) (vendor objects not recorded), as the object verdict does. *Recommended:
+  (a), with (b)* for any line that needs Xqci's relocations or relaxation.
+
+Order: the three agents' work and RVS109 first. Then RVS107 and RVS108 (new tasks). Then the `:na` rules with their controls,
+in one commit after the user's decisions, with `bin/reap --record` and `bin/crops-score --record` re-run.
+
+### Decided 2026-12-07: RVS102-RVS111 as recommended
+
+The user's decisions of 2026-12-07 (doc/JOURNAL.md, "the plan to 100%"):
+
+- **RVS102** (a), the user, 2026-12-07: count the goroot check in both rows. arm64's eval cell gains `bin/a64i goroot-check`'s
+  record in the commit that lands process emulation for both machines, with R2 applied to `:not-arm64`.
+- **RVS103** (a), the user, 2026-12-07: R1 (no stated verdict) is `:na`: `:unchecked-prefix` 4, `:no-text` 5, and arm64's
+  `:unchecked-prefix`.
+- **RVS104** (a), the user, 2026-12-07: R2 (the test's own exclusion) is `:na`: `:not-riscv64` 5 and `:not-arm64` 5,
+  `:frame-pointer` 1, `:mc-dump` 15.
+- **RVS105** (a), the user, 2026-12-07: R3 (a program its producer or reference does not build) is `:na`: 50 torture links, keyed on
+  `ref-gcc15.edn`'s `:no-build` or the native link record.
+- **RVS106** (a), the user, 2026-12-07: R4 (the producer's program fails natively with the same status, plus the triage's reason)
+  and R5 (undefined behaviour, `selfref-out.edn`) are `:na`: 34 + 3 runs.
+- **RVS107** (a), the user, 2026-12-07: the encode check's print level is built beside, and a decode row in `:fixup`, `:insn` or
+  `:reloc-text` passes by its verdict on the same line (C's CR1 (a)).
+- **RVS108** (a), the user, 2026-12-07: nested functions' trampolines are built (RVS99 (b): GNU ld's PT_GNU_STACK rule under
+  EM_RISCV, an executable stack under PF_X, `riscv_flush_icache`).
+- **RVS109** (a), the user, 2026-12-07: the `fp` symbol fault (2 rows reclassed `:pending`, then fixed), `:unanchored-fuzz` by
+  FileCheck's order rule, and `:same-bits` paired with the test's disassembly text are built.
+- **RVS110** (a), the user, 2026-12-07: the decode cache, then a per-program budget list in the weekly `rv64i-goroot` for the
+  programs still over the limit (RVS67 revisited for those alone). `crops.score` keeps `:budget` out of completeness. Built on this
+  branch: bin/reap's wording (`test/reap/main.ae`'s docstring and its cell text, "over budget, outside completeness's denominator")
+  and doc/CROPS-SCORE.md's definition now say what `crops.score` computes. `bin/reap`: 60 of 60 cells, 0 problems, the matrix
+  record unchanged. `bin/crops-score --judge --strict`: 0 problems, riscv64 assembly 98.7 / 99.5 / 100.0 / 100.0 and WebAssembly
+  100.0, unchanged. Earlier dated records that quote the old words (this survey's RV9 section, doc/wasm/WASM-SURVEY.md,
+  doc/go/GOI-DESIGN-REVIEW.md) stay as written.
+- **RVS111** (a), the user, 2026-12-07: the 14 vendor `:assembler` lines are built with the 28 where no vendor relocation is needed,
+  else `:vendor` `:na` under RVS4 (a).
+
+**Who builds what:**
+- the torture agent: R3-R5, `:frame-pointer`, `:exec-stack` (RVS108) and the `fp` fault, plus its own RVS100 (b) and
+  `:undefined-libgcc`;
+- the read/print agent: R1, `:mc-dump`, `:same-bits`, `:unanchored-fuzz` and the vendor lines (RVS111), plus its own reader's 12,
+  `:assembler` and `:option-state`;
+- the exec agent: `:one-process`, `:speed`, `:not-riscv64` and arm64's goroot source (RVS102);
+- a new agent: the print level (RVS107).
+
+**Open, not decided:** the other mismatches between the assembly rows found above. None is part of these decisions.
+- arm64's encode check reject level is `:role :beside` (848 non-passes), while RISC-V's is counted. amd64 has no reject level in
+  its row.
+- amd64's object verdict is beside (19 non-passes), while arm64's and RISC-V's are counted.
+- The print cells' sources differ. arm64's and amd64's count the encode check's print level (the CHECK text read, then printed
+  from its forms). RISC-V's counts the decoder's output of the stated bytes, which amd64 keeps beside (`decode-check rt`, AOT).
+  RVS107 adds the forms' print level to RISC-V beside, not counted.
