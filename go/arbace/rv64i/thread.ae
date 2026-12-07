@@ -1,0 +1,689 @@
+;; rv64i's threads, its system calls and its signals' bookkeeping (RV7, the Linux layer; doc/asm/RISCV64-SURVEY.md §6.2, "As built:
+;; RV7, the Linux layer"), as a64i's (go/arbace/a64i/thread.ae and cpu.ae's svcCall): what Go's runtime and musl ask of Linux on
+;; riscv64. ecall: a7 the number, a0-a5 the arguments, a0 the result (musl's arch/riscv64/syscall_arch.h:4-71). The numbers are the
+;; generic table's by name (emu.SyscallRV64: arm64's table less renameat, with riscv_hwprobe, riscv_flush_icache and renameat2);
+;; the open flags asm-generic's, x86-64's (crt's), so no mapping; struct stat the generic 128-byte one, arm64's (musl's
+;; arch/riscv64/kstat.h is arch/aarch64's, byte for byte), so statRV64 is a64i's statA64. A thread is a CPU of its own over the
+;; process's address space and kernel, run on a goroutine by crt's scheduler: one thread at a time, the baton passing where a thread
+;; waits (futex, nanosleep, sched_yield, its exit) and every quantum of instructions. clone(flags, stack, ptid, tls, ctid) is
+;; riscv64's order (musl's src/thread/riscv64/clone.s:4-5), CLONE_SETTLS setting tp (x4, the thread pointer: musl's
+;; __set_thread_area.s:4 and pthread_arch.h:1-6). sigaction is riscv64's struct (handler, flags, mask: no sa_restorer, musl's
+;; ksigaction.h:6-16; Go's defs_linux_riscv64.go:116-123 keeps a restorer word after the mask, which the kernel does not read).
+(in-ns 'go.arbace.rv64i) (go/file "thread.go" :imports [
+    [fmt "fmt"]
+    [os "os"]
+    [signal "os/signal"]
+    [syscall "syscall"]
+    [time "time"]
+
+    [crt "arbace/crt"]
+    [emu "arbace/emu"]])
+
+
+(go/type Linux "Linux is a thread's state in the Linux layer (embedded in CPU): its ids, the process's shared part, its signals' mask,
+alternate stack and pending signals, its task in crt's scheduler, and the system call's hooks.
+" (struct
+    ^{:tag int :doc "Pid is the process's id; Tid the thread's (the main thread's 0: Pid)\n"} Pid ^int Tid
+    ^{:tag (* proc) :doc "P is the process's part its threads share, nil until a disposition or a thread\n"} P
+    ^uint64 SigMask
+    ^uint64 AltSP ^uint64 AltSize
+    ^{:tag uint64 :doc "AltFlags is the alternate stack's flags as sigaltstack was given them (0, or SS_DISABLE)\n"} AltFlags
+    ^uint64 Pending
+    ^{:tag (array 65 sigInfo)} pendInfo
+    ^{:tag (slice Delivery) :doc "Delivered are the signals delivered to handlers, in order\n"} Delivered
+    ^{:tag (slice int) :doc "Ignored are the signals dropped as ignored, in order\n"} Ignored
+    ^{:tag (* crt/Task)} task
+    ^bool threaded
+    ^bool exited
+    ^{:tag (func [^uint64 n ^{:tag (array 6 uint64)} args] [int64 bool]) :doc "SysHook, when set, answers a system call first: its result and true, or false to perform it\n"} SysHook
+    ^{:tag uint64 :doc "LastSys is the last system call's number, SysX0 its result before any signal delivered at its end\n"} LastSys
+    ^uint64 SysX0
+    ^{:tag bool :doc "SysDone is set by each system call (RunToSys)\n"} SysDone))
+
+
+(go/type proc "proc is the process's part the threads share: the signals' dispositions (riscv64's struct sigaction: handler, flags,
+mask), the scheduler's tasks and the threads' CPUs by id, the trampoline's page, the poller's descriptors.
+" (struct
+    ^{:tag (array 65 (array 3 uint64))} actions
+    ^{:tag (map int (* crt/Task))} tasks
+    ^{:tag (map int (* CPU))} cpus
+    ^uint64 tramp
+    ^{:tag (map int (* pollObj))} polls
+    ^int nextFd))
+
+
+(go/type threadEnd "threadEnd is the end of the process raised in the main thread when another thread ended it with a fatal signal.\n" (struct
+    ^int sig
+    ^string reason
+    ^uint64 pc))
+
+
+(go/const "Linux's numbers the threads' and signals' calls use.\n"
+  [^{:val 14} eFAULT 14]
+  [^{:val 22} eINVAL 22]
+  [^{:val 12} eNOMEM 12]
+  [^{:val 3} eSRCH 3]
+  [^{:val 1} ePERM 1]
+  [^{:val 38} eNOSYS 38]
+  [^{:val 9} sigKILL 9]
+  [^{:val 19} sigSTOP 19]
+  [^{:val 2} ssDisable 2]
+  [^{:val 1} ssOnstack 1]
+  [^{:val 2048} minSigStk 2048] ; MINSIGSTKSZ: musl's arch/riscv64/bits/signal.h:5
+  [^{:tag uint64 :val 65792} cloneThreadFlags 0x10100] ; CLONE_VM | CLONE_THREAD
+  [^{:tag uint64 :val 2048} cloneSighand 0x800]
+  [^{:tag uint64 :val 4095} quantumMask 4095]) ; a thread runs 4,096 instructions before the next runnable one
+
+
+(go/var ^{:tag bool :doc "strace, from RV64I_STRACE (set, not empty), prints each system call to stderr\n"} strace (!= (os/Getenv "RV64I_STRACE") ""))
+
+
+(go/method tid "tid is the thread's id: Tid, else (the main thread) Pid\n" ^int [^{:tag (* CPU)} c]
+  (when (!= (.-Tid c) 0)
+    (return (.-Tid c)))
+
+  (.-Pid c))
+
+
+(go/method p "p is the process's shared part, made at its first use: the dispositions SIG_DFL but those rv64i's own process ignores
+(inheritedIgnored), as execve keeps an ignored signal ignored.
+" ^{:tag (* proc)} [^{:tag (* CPU)} c]
+  (when (== (.-P c) nil)
+    (set! (.-P c) (addr (lit proc :tasks (lit (map int (* crt/Task))) :cpus (lit (map int (* CPU))))))
+    (for [sig 1] (<= sig 64) (inc! sig)
+      (when (inheritedIgnored sig)
+        (aset (aget (.-actions (.-P c)) sig) 0 1))))
+
+  (.-P c))
+
+
+(go/func inheritedIgnored "inheritedIgnored reports a signal rv64i's process ignores: the guest starts with it ignored, as a program execve'd from
+this process would.
+" ^bool [^int sig]
+  (signal/Ignored (conv syscall/Signal sig)))
+
+
+(go/const ^{:val 18446744073709551578N :doc "enosys is -ENOSYS as a0 holds it.\n"} enosys (bit-not (conv uint64 37)))
+
+
+(go/method Ecall "Ecall is the system call (ecall), traced when strace is set: a7 the number, a0-a5 the arguments, a0 the result. The pc is
+the next instruction's already (rt_sigreturn and a signal's delivery set it). The reservation of lr is cleared, as an exception's
+return clears it.
+" [^{:tag (* CPU)} c]
+  (.clearReservation c)
+  (if (not strace)
+    (do
+      (.linuxCall c)
+      (set! (.-SysX0 c) (aget (.-X c) 10)))
+    (let [n (aget (.-X c) 17)
+          args (lit (array 6 uint64) (aget (.-X c) 10) (aget (.-X c) 11) (aget (.-X c) 12) (aget (.-X c) 13) (aget (.-X c) 14) (aget (.-X c) 15))
+          (values s _) (emu/SyscallRV64 (conv int n))
+          pc (.-PC c)]
+      (.linuxCall c)
+      (set! (.-SysX0 c) (aget (.-X c) 10))
+      (let [r (fmt/Sprintf "%#x" (aget (.-X c) 10))]
+        (when (.-Done c)
+          (set! r (fmt/Sprintf "(the end: status %d)" (.Status c))))
+
+        (fmt/Fprintf os/Stderr "rv64i: [%d] %s(%d) %#x %#x %#x %#x %#x %#x = %s at %#x\n" (.tid c) (.-Name s) n (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4) (aget args 5) r pc)))))
+
+
+(go/method linuxCall "linuxCall is the system call by its name (emu.SyscallRV64): the layer's own (signals, threads, the poller, riscv_hwprobe,
+struct stat), the kernel's (emu's), else ENOSYS.
+" [^{:tag (* CPU)} c]
+  (let [n (aget (.-X c) 17)
+        args (lit (array 6 uint64) (aget (.-X c) 10) (aget (.-X c) 11) (aget (.-X c) 12) (aget (.-X c) 13) (aget (.-X c) 14) (aget (.-X c) 15))]
+    (set! (.-LastSys c) n)
+    (set! (.-SysDone c) true)
+    (when (!= (.-SysHook c) nil)
+      (when [(values r ok) ((.-SysHook c) n args)] ok
+        (aset (.-X c) 10 (conv uint64 r))
+        (return)))
+
+    (when [(values r ok) (.poll c n args)] ok
+      (aset (.-X c) 10 (conv uint64 r))
+      (return))
+
+    (let [(values s ok) (emu/SyscallRV64 (conv int n))]
+      (when (not ok)
+        (aset (.-X c) 10 enosys)
+        (return))
+
+      (switch (.-Name s)
+        (case ["rt_sigaction"]
+          (aset (.-X c) 10 (conv uint64 (.sigaction c (aget args 0) (aget args 1) (aget args 2) (aget args 3))))
+          (return))
+        (case ["rt_sigprocmask"]
+          (aset (.-X c) 10 (conv uint64 (.sigprocmask c (aget args 0) (aget args 1) (aget args 2) (aget args 3))))
+          (return))
+        (case ["sigaltstack"]
+          (aset (.-X c) 10 (conv uint64 (.sigaltstack c (aget args 0) (aget args 1))))
+          (return))
+        (case ["clone"]
+          (aset (.-X c) 10 (conv uint64 (.clone c (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4))))
+          (return))
+        (case ["rt_sigreturn"]
+          ;; the frame restored (signal.go); a0 is the frame's
+          (.sigreturn c)
+          (return))
+        (case ["clone3" "execve" "rseq" "set_robust_list"]
+          (aset (.-X c) 10 enosys)
+          (return))
+        (case ["exit"]
+          (when (.threadExit c (conv int (bit-and (aget args 0) 255)))
+            (return)))
+        (case ["kill" "tkill" "tgkill"]
+          (aset (.-X c) 10 (conv uint64 (.kill c (.-Name s) args)))
+          (return))
+        (case ["getpid"]
+          (aset (.-X c) 10 (conv uint64 (.-Pid c)))
+          (return))
+        (case ["gettid"]
+          (aset (.-X c) 10 (conv uint64 (.tid c)))
+          (return))
+        (case ["newfstatat" "fstat"]
+          (aset (.-X c) 10 (conv uint64 (.statRV64 c (.-Name s) args)))
+          (return))
+        (case ["riscv_hwprobe"]
+          (aset (.-X c) 10 (conv uint64 (.RV64HWProbe (.-K c) (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4))))
+          (return))
+        (case ["riscv_flush_icache"]
+          (aset (.-X c) 10 (conv uint64 (emu/RV64FlushIcache (aget args 0) (aget args 1) (aget args 2))))
+          (return)))
+
+      (let [(values r exit) (.SyscallByName (.-K c) s (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4) (aget args 5))]
+        (when (!= exit nil)
+          (set! (values (.-Done c) (.-Code c)) (values true (.-Code exit)))
+          (return))
+
+        (aset (.-X c) 10 (conv uint64 r))))))
+
+
+(go/method statRV64 "statRV64 is newfstatat and fstat with riscv64's 128-byte struct stat (the generic one: musl's arch/riscv64/kstat.h, arm64's),
+as a64i's statA64: crt's x86-64 call (newfstatat 262, fstat 5) fills its 144-byte layout in one mapping at the buffer, else 16 bytes
+before it, else below the stack pointer, those bytes kept and put back; the fields then move to the generic places at the buffer.
+" ^int64 [^{:tag (* CPU)} c ^string name ^{:tag (array 6 uint64)} args]
+  (let [^int i 2
+        ^int64 n 262]
+    (when (== name "fstat")
+      (set! (values i n) (values 1 5)))
+
+    (let [buf (aget args i)
+          ^uint64 lo 0
+          ok false]
+      (range [_ at (lit (slice uint64) buf (- buf 16) (bit-and-not (- (aget (.-X c) 2) 4096) 15))]
+        (when [sl (.Slab (.-M (.-AS c)) at)] (and (!= sl nil) (not (.-RO sl)) (>= (.End sl) (+ at 144)))
+          (set! (values lo ok) (values at true))
+          (break)))
+
+      (when (not ok)
+        (return (- eFAULT)))
+
+      (let [(values keep _) (.ReadBytes (.-AS c) lo 144)
+            writable (.Probe (.-AS c) buf 128)]
+        (aset args i lo)
+        (let [r (.Syscall (.-Sys (.-K c)) n (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4) (aget args 5))
+              (values x _) (.ReadBytes (.-AS c) lo 144)]
+          (.WriteBytes (.-AS c) lo keep)
+          (when (< r 0)
+            (return r))
+
+          (when (not writable)
+            (return (- eFAULT)))
+
+          (let [y (make (slice byte) 128)]
+            (copy (subslice y 0 16) (subslice x 0 16)) ; st_dev, st_ino
+            (copy (subslice y 16 20) (subslice x 24 28)) ; st_mode
+            (copy (subslice y 20 24) (subslice x 16 20)) ; st_nlink
+            (copy (subslice y 24 32) (subslice x 28 36)) ; st_uid, st_gid
+            (copy (subslice y 32 40) (subslice x 40 48)) ; st_rdev
+            (copy (subslice y 48 60) (subslice x 48 60)) ; st_size, st_blksize
+            (copy (subslice y 64 120) (subslice x 64 120)) ; st_blocks, st_atim, st_mtim, st_ctim
+            (.WriteBytes (.-AS c) buf y)
+            r))))))
+
+
+(go/method sigaction "sigaction is rt_sigaction(sig, act, oact, sigsetsize): riscv64's struct (handler, flags, mask), the old disposition
+written, the new one kept.
+" ^int64 [^{:tag (* CPU)} c ^uint64 sig ^uint64 act ^uint64 oact ^uint64 setsize]
+  (when (or (< sig 1) (> sig 64) (!= setsize 8))
+    (return (- eINVAL)))
+
+  (when (and (!= act 0) ^:go/paren (or (== sig sigKILL) (== sig sigSTOP)))
+    (return (- eINVAL)))
+
+  (let [p (.p c)
+        ^{:tag (array 3 uint64)} nw (zero (array 3 uint64))]
+    (when (!= act 0)
+      (for [i 0] (< i 3) (inc! i)
+        (let [(values v ok) (.Read (.-AS c) (+ act (conv uint64 (* 8 i))) 8)]
+          (when (not ok)
+            (return (- eFAULT)))
+
+          (aset nw i v))))
+
+    (when (!= oact 0)
+      (for [i 0] (< i 3) (inc! i)
+        (when (not (.Write (.-AS c) (+ oact (conv uint64 (* 8 i))) 8 (aget (aget (.-actions p) sig) i)))
+          (return (- eFAULT)))))
+
+    (when (!= act 0)
+      (aset nw 2 (bit-and-not (aget nw 2) (bit-or (<< 1 (- sigKILL 1)) (<< 1 (- sigSTOP 1)))))
+      (aset (.-actions p) sig nw)
+      ;; a disposition that ignores the signal discards it where it is pending, in every thread (a64i's queue 311)
+      (when (or (== (aget nw 0) 1) ^:go/paren (and (== (aget nw 0) 0) (kernelIgnored (conv int sig))))
+        (set! (.-Pending c) bit-and-not (sigBit (conv int sig)))
+        (range [_ o (.-cpus p)]
+          (set! (.-Pending o) bit-and-not (sigBit (conv int sig))))))
+
+    0))
+
+
+(go/func kernelIgnored "kernelIgnored reports a signal whose default action is to ignore it (SIGCONT, SIGCHLD, SIGWINCH, SIGURG).\n" ^bool [^int sig]
+  (or (== sig 17) (== sig 18) (== sig 23) (== sig 28)))
+
+
+(go/method sigprocmask "sigprocmask is rt_sigprocmask(how, set, oset, sigsetsize): the thread's mask (SIG_BLOCK 0, SIG_UNBLOCK 1, SIG_SETMASK 2),
+SIGKILL and SIGSTOP never in it.
+" ^int64 [^{:tag (* CPU)} c ^uint64 how ^uint64 set ^uint64 oset ^uint64 setsize]
+  (when (!= setsize 8)
+    (return (- eINVAL)))
+
+  (let [^uint64 v 0]
+    (when (!= set 0)
+      (when (> how 2)
+        (return (- eINVAL)))
+
+      (let [(values w ok) (.Read (.-AS c) set 8)]
+        (when (not ok)
+          (return (- eFAULT)))
+
+        (set! v w)))
+
+    (when (!= oset 0)
+      (when (not (.Write (.-AS c) oset 8 (.-SigMask c)))
+        (return (- eFAULT))))
+
+    (when (!= set 0)
+      (switch how
+        (case [0]
+          (set! (.-SigMask c) bit-or v))
+        (case [1]
+          (set! (.-SigMask c) bit-and-not v))
+        (case [2]
+          (set! (.-SigMask c) v)))
+
+      (set! (.-SigMask c) bit-and-not (bit-or (<< 1 (- sigKILL 1)) (<< 1 (- sigSTOP 1)))))
+
+    0))
+
+
+(go/method sigaltstack "sigaltstack is sigaltstack(ss, old_ss) for the thread (stack_t: ss_sp, ss_flags, ss_size; musl's bits/signal.h:59-63):
+SS_ONSTACK reported while the thread runs on it, and no change made then (EPERM).
+" ^int64 [^{:tag (* CPU)} c ^uint64 ss ^uint64 old]
+  (when (!= old 0)
+    (let [^uint64 flags 0]
+      (cond
+        (== (.-AltSize c) 0)
+        (set! flags ssDisable)
+        (.onAltStack c (aget (.-X c) 2))
+        (set! flags ssOnstack))
+
+      (when (not (and (.Write (.-AS c) old 8 (.-AltSP c)) (.Write (.-AS c) (+ old 8) 8 flags) (.Write (.-AS c) (+ old 16) 8 (.-AltSize c))))
+        (return (- eFAULT)))))
+
+  (when (!= ss 0)
+    (let [(values sp ok1) (.Read (.-AS c) ss 8)
+          (values flags ok2) (.Read (.-AS c) (+ ss 8) 4)
+          (values size ok3) (.Read (.-AS c) (+ ss 16) 8)]
+      (when (not (and ok1 ok2 ok3))
+        (return (- eFAULT)))
+
+      (when (!= (bit-and-not flags ssDisable) 0)
+        (return (- eINVAL)))
+
+      (when (and (.onAltStack c (aget (.-X c) 2)) (!= (.-AltSize c) 0))
+        (return (- ePERM)))
+
+      (if (!= flags 0)
+        (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values 0 0 ssDisable))
+        (do
+          (when (< size minSigStk)
+            (return (- eNOMEM)))
+
+          (set! (values (.-AltSP c) (.-AltSize c) (.-AltFlags c)) (values sp size 0))))))
+
+  0)
+
+
+(go/method kill "kill is kill(pid, sig), tkill(tid, sig) and tgkill(tgid, tid, sig) within the process (a64i's rule): a signal ignored and not
+blocked is dropped, SIGKILL and a kill of a default-fatal one not blocked end the process, the others pending in their target.
+Any other process: ESRCH.
+" ^int64 [^{:tag (* CPU)} c ^string name ^{:tag (array 6 uint64)} args]
+  (let [(values target sig) (values (conv int (conv int32 (aget args 0))) (conv int (aget args 1)))]
+    (when (== name "tgkill")
+      (when (!= target (.-Pid c))
+        (return (- eSRCH)))
+
+      (set! (values target sig) (values (conv int (conv int32 (aget args 1))) (conv int (aget args 2)))))
+
+    (if (== name "kill")
+      (when (and (!= target (.-Pid c)) (!= target 0))
+        (return (- eSRCH)))
+      (when (and (!= target (.-Pid c)) ^:go/paren (or (== (.-P c) nil) (== (aget (.-tasks (.-P c)) target) nil)))
+        (return (- eSRCH))))
+
+    (when (or (< sig 0) (> sig 64))
+      (return (- eINVAL)))
+
+    (when (== sig 0)
+      (return 0))
+
+    (let [h (aget (.handler c sig) 0)
+          blocked (fn [^{:tag (* CPU)} x] :results [bool] (return (!= (bit-and (.-SigMask x) (sigBit sig)) 0)))]
+      (when (or (== sig sigKILL) ^:go/paren (and (== h 0) (not (defaultIgnored sig)) (not (blocked c)) (== target (.-Pid c)) (== name "kill")))
+        (.raise c sig (fmt/Sprintf ":signal %d" sig))
+        (return 0))
+
+      (when (and (not (blocked c)) ^:go/paren (or (== h 1) (and (== h 0) (defaultIgnored sig))))
+        (when strace
+          (fmt/Fprintf os/Stderr "rv64i: [%d] signal %d ignored (disposition %#x)\n" (.tid c) sig h))
+
+        (set! (.-Ignored c) (append (.-Ignored c) sig))
+        (return 0))
+
+      (let [x c
+            ^int32 code -6]
+        (if (== name "kill")
+          (do
+            (set! code 0)
+            (when (and (blocked c) (!= (.-P c) nil))
+              (let [^int best 0]
+                (range [tid o (.-cpus (.-P c))]
+                  (when (and (not (blocked o)) (not (.-Done o)) ^:go/paren (or (== best 0) (< tid best)))
+                    (set! (values best x) (values tid o)))))))
+          (when (and (!= target (.tid c)) (!= (.-P c) nil))
+            (when [o (aget (.-cpus (.-P c)) target)] (!= o nil)
+              (set! x o))))
+
+        (set! (.-Pending x) bit-or (sigBit sig))
+        (aset (.-pendInfo x) sig (lit sigInfo code (conv int32 (.-Pid c)) (conv uint32 (os/Getuid))))
+        (when strace
+          (fmt/Fprintf os/Stderr "rv64i: [%d] signal %d pending in thread %d\n" (.tid c) sig (.tid x)))
+
+        0))))
+
+
+(go/method clone "clone is clone(flags, stack, parent_tid, tls, child_tid) of a thread (CLONE_VM, CLONE_THREAD and CLONE_SIGHAND): a copy of
+the calling CPU, a0 0, its sp and (CLONE_SETTLS) tp the given ones, made runnable last; CLONE_PARENT_SETTID and CLONE_CHILD_SETTID
+store its id, CLONE_CHILD_CLEARTID's word is cleared and woken at its end. The new thread's id, or -ENOSYS for a process.
+" ^int64 [^{:tag (* CPU)} c ^uint64 flags ^uint64 stack ^uint64 ptid ^uint64 tls ^uint64 ctid]
+  (when (or (!= (bit-and flags cloneThreadFlags) cloneThreadFlags) (== (bit-and flags cloneSighand) 0))
+    (return (- eNOSYS)))
+
+  (let [sys (.-Sys (.-K c))
+        p (.p c)]
+    (when (== (.-Sched sys) nil)
+      (let [m (.-Main (.Threads sys))]
+        (aset (.-tasks p) (.-Tid m) m)
+        (aset (.-cpus p) (.tid c) c)))
+
+    (let [task (.NewTask sys)
+          n (new CPU)]
+      (set! (deref n) (deref c))
+      (set! (values (.-Tid n) (.-task n) (.-Steps n) (.-AltSP n) (.-AltSize n) (.-SysHook n)) (values (.-Tid task) task 0 0 0 nil))
+      ;; a new thread's alternate stack is disabled, nothing pending (Linux's sas_ss_reset)
+      (set! (values (.-AltFlags n) (.-Pending n) (.-Delivered n) (.-Ignored n)) (values ssDisable 0 nil nil))
+      (aset (.-X n) 10 0)
+      (when (!= stack 0)
+        (aset (.-X n) 2 stack))
+
+      (when (!= (bit-and flags crt/CloneSettls) 0)
+        (aset (.-X n) 4 tls))
+
+      (when (!= (bit-and flags crt/CloneParentSettid) 0)
+        (.Write (.-AS c) ptid 4 (conv uint64 (.-Tid task))))
+
+      (when (!= (bit-and flags crt/CloneChildSettid) 0)
+        (.Write (.-AS c) ctid 4 (conv uint64 (.-Tid task))))
+
+      (when (!= (bit-and flags crt/CloneChildCleartid) 0)
+        (set! (.-ClearTid task) ctid))
+
+      (when (== (.-task c) nil)
+        (set! (.-task c) (.-Main (.-Sched sys))))
+
+      (set! (.-threaded c) true)
+      (set! (.-threaded n) true)
+      (aset (.-tasks p) (.-Tid task) task)
+      (aset (.-cpus p) (.-Tid task) n)
+      (.Ready sys task)
+      (go (.thread n))
+      (conv int64 (.-Tid task)))))
+
+
+(go/method threadExit "threadExit is exit(2) in a thread other than the main one while others live: the thread ends (true); else false, and exit
+ends the process.
+" ^bool [^{:tag (* CPU)} c ^int code]
+  (let [q (.-Sched (.-Sys (.-K c)))]
+    (when (or (not (.-threaded c)) (== q nil) (== (.-task c) (.-Main q)))
+      (return false))
+
+    (set! (values (.-Done c) (.-Code c) (.-exited c)) (values true code true))
+    true))
+
+
+(go/method thread "thread runs a thread other than the main one on its goroutine: it waits for its turn, runs, and at its end gives the baton on
+(its exit) or ends the process in the main thread (exit_group, a fatal signal).
+" [^{:tag (* CPU)} c]
+  (let [sys (.-Sys (.-K c))]
+    (.Start sys (.-task c))
+    (.run c)
+    (delete (.-tasks (.-P c)) (.-Tid c))
+    (delete (.-cpus (.-P c)) (.-Tid c))
+    (cond
+      (.-exited c)
+      (.ExitTask sys (.-Code c))
+      (!= (.-Signal c) 0)
+      (.EndProgram sys (addr (lit threadEnd (.-Signal c) (fmt/Sprintf "%s (thread %d)" (.-Reason c) (.-Tid c)) (.-PC c))))
+      :else
+      (.EndProgram sys (addr (lit crt/Exit :Code (.-Code c)))))))
+
+
+(go/method run "run executes the thread until it ends, giving the other threads their turns every quantum of instructions; the quantum's end is
+the timer interrupt's trap, whose return clears lr's reservation (so an sc whose lr came before another thread ran fails and its
+loop retries).
+" [^{:tag (* CPU)} c]
+  (while (.Step c)
+    (when (and (.-threaded c) (== (bit-and (.-Steps c) quantumMask) 0))
+      (.clearReservation c)
+      (.Yield (.-Sys (.-K c))))))
+
+
+(go/method Run "Run executes until the process ends: its threads in turn, another thread's end of the process raised where the main thread
+waits taken here, then the kernel's End (the shared file mappings written back).
+" [^{:tag (* CPU)} c]
+  (defer (.End (.-K c)))
+  (defer ((fn []
+      (when [r (recover)] (!= r nil)
+        (.ended c r)))))
+
+  (.run c))
+
+
+(go/method RunToSys "RunToSys executes until a system call has been made (true) or the process ended (false).\n" ^bool [^{:tag (* CPU)} c]
+  (set! (.-SysDone c) false)
+  (while (not (.-SysDone c))
+    (when (not (.Step c))
+      (return false)))
+
+  true)
+
+
+(go/method ended "ended is the main thread's end raised by another thread (crt's Sched.Over): its exit_group's code or its fatal signal.\n" [^{:tag (* CPU)} c ^any r]
+  (type-switch [v r]
+    (case [(* crt/Exit)]
+      (set! (values (.-Done c) (.-Code c)) (values true (.-Code v))))
+    (case [(* threadEnd)]
+      (set! (values (.-Done c) (.-Signal c) (.-Reason c) (.-PC c)) (values true (.-sig v) (.-reason v) (.-pc v))))
+    (default
+      (panic r))))
+
+
+;; the poller, as a64i's: epoll and eventfd as Go's runtime uses them (its netpoll), their descriptors rv64i's own from pollFd up; an
+;; epoll_ctl of any other descriptor is EPERM, as Linux answers for a regular file, and Go then does its I/O without the poller.
+
+(go/const "The poller's numbers: the generic table's calls (riscv64's are arm64's), the first descriptor, EPOLLIN, EAGAIN.\n"
+  [^{:val 19} sysEventfd2 19]
+  [^{:val 20} sysEpollCreate1 20]
+  [^{:val 21} sysEpollCtl 21]
+  [^{:val 22} sysEpollPwait 22]
+  [^{:val 900} pollFd 900]
+  [^{:tag uint64 :val 1} epollIn 1]
+  [^{:val 11} eAGAIN 11]
+  [^{:val 9} eBADF 9]
+  [^{:val 17} eEXIST 17]
+  [^{:val 2} eNOENT 2])
+
+
+(go/type pollObj "pollObj is one of the poller's descriptors: an eventfd (its counter) or an epoll instance (its interests by descriptor).\n" (struct
+    ^bool epoll
+    ^uint64 count
+    ^uint64 flags
+    ^{:tag (map int (array 2 uint64))} interest))
+
+
+(go/method pollObjOf ^{:tag (* pollObj)} [^{:tag (* CPU)} c ^uint64 fd]
+  (when (or (== (.-P c) nil) (== (.-polls (.-P c)) nil))
+    (return nil))
+
+  (aget (.-polls (.-P c)) (conv int (conv int32 fd))))
+
+
+(go/method newPollObj ^int64 [^{:tag (* CPU)} c ^{:tag (* pollObj)} o]
+  (let [p (.p c)]
+    (when (== (.-polls p) nil)
+      (set! (values (.-polls p) (.-nextFd p)) (values (lit (map int (* pollObj))) pollFd)))
+
+    (let [fd (.-nextFd p)]
+      (inc! (.-nextFd p))
+      (aset (.-polls p) fd o)
+      (conv int64 fd))))
+
+
+(go/method poll "poll answers the poller's calls (true), or false for a call or descriptor that is not its own.\n" [^{:tag (* CPU)} c ^uint64 n ^{:tag (array 6 uint64)} args] :results [int64 bool]
+  (switch n
+    (case [sysEventfd2]
+      (return (.newPollObj c (addr (lit pollObj :count (bit-and (aget args 0) 0xffffffff) :flags (aget args 1)))) true))
+    (case [sysEpollCreate1]
+      (return (.newPollObj c (addr (lit pollObj :epoll true :interest (lit (map int (array 2 uint64)))))) true))
+    (case [sysEpollCtl]
+      (let [o (.pollObjOf c (aget args 0))
+            fd (conv int (conv int32 (aget args 2)))]
+        (when (or (== o nil) (not (.-epoll o)))
+          (return (- eBADF) true))
+
+        (when (== (.pollObjOf c (aget args 2)) nil)
+          (return (- ePERM) true))
+
+        (let [(values _ had) (aget (.-interest o) fd)]
+          (switch (aget args 1)
+            (case [1 3]
+              (when (and (== (aget args 1) 1) had)
+                (return (- eEXIST) true))
+
+              (when (and (== (aget args 1) 3) (not had))
+                (return (- eNOENT) true))
+
+              (let [(values ev ok1) (.Read (.-AS c) (aget args 3) 4)
+                    (values data ok2) (.Read (.-AS c) (+ (aget args 3) 8) 8)]
+                (when (not (and ok1 ok2))
+                  (return (- eFAULT) true))
+
+                (aset (.-interest o) fd (lit (array 2 uint64) ev data))
+                (return 0 true)))
+            (case [2]
+              (when (not had)
+                (return (- eNOENT) true))
+
+              (delete (.-interest o) fd)
+              (return 0 true)))
+
+          (return (- eINVAL) true))))
+    (case [sysEpollPwait]
+      (return (.epollWait c args) true))
+    (case [63 64 57]
+      (let [o (.pollObjOf c (aget args 0))]
+        (when (== o nil)
+          (return 0 false))
+
+        (switch n
+          (case [57]
+            (delete (.-polls (.-P c)) (conv int (conv int32 (aget args 0))))
+            (return 0 true))
+          (case [63]
+            (when (or (.-epoll o) (< (aget args 2) 8))
+              (return (- eINVAL) true))
+
+            (when (== (.-count o) 0)
+              (return (- eAGAIN) true))
+
+            (when (not (.Write (.-AS c) (aget args 1) 8 (.-count o)))
+              (return (- eFAULT) true))
+
+            (set! (.-count o) 0)
+            (return 8 true))
+          (default
+            (when (or (.-epoll o) (< (aget args 2) 8))
+              (return (- eINVAL) true))
+
+            (let [(values v ok) (.Read (.-AS c) (aget args 1) 8)]
+              (when (not ok)
+                (return (- eFAULT) true))
+
+              (set! (.-count o) + v)
+              (return 8 true)))))))
+
+  (return 0 false))
+
+
+(go/method epollWait "epollWait is epoll_pwait(epfd, events, maxevents, timeout, sigmask): the ready interests, else the wait until one is or the
+timeout (milliseconds; -1: none), the other threads running meanwhile. struct epoll_event is 16 bytes on riscv64 (the generic layout,
+not x86-64's packed 12).
+" ^int64 [^{:tag (* CPU)} c ^{:tag (array 6 uint64)} args]
+  (let [o (.pollObjOf c (aget args 0))
+        max (conv int (conv int32 (aget args 2)))
+        ms (conv int64 (conv int32 (aget args 3)))
+        deadline (.Add (time/Now) (* (conv time/Duration ms) time/Millisecond))]
+    (when (or (== o nil) (not (.-epoll o)))
+      (return (- eBADF)))
+
+    (when (<= max 0)
+      (return (- eINVAL)))
+
+    (while true
+      (let [k 0]
+        (range [fd in (.-interest o)]
+          (when (>= k max)
+            (break))
+
+          (when [e (.pollObjOf c (conv uint64 fd))] (and (!= e nil) (not (.-epoll e)) (!= (.-count e) 0) (!= (bit-and (aget in 0) epollIn) 0))
+            (let [a (+ (aget args 1) (conv uint64 (* 16 k)))]
+              (when (not (and (.Write (.-AS c) a 4 epollIn) (.Write (.-AS c) (+ a 8) 8 (aget in 1))))
+                (return (- eFAULT)))
+
+              (inc! k))))
+
+        (when (or (> k 0) (== ms 0) (and (> ms 0) (not (.Before (time/Now) deadline))))
+          (return (conv int64 k))))
+
+      (when (.-threaded c)
+        (.Yield (.-Sys (.-K c))))
+
+      (let [d (* 100 time/Microsecond)]
+        (when [r (time/Until deadline)] (and (> ms 0) (< r d))
+          (set! d r))
+
+        (time/Sleep d)))
+
+    0))

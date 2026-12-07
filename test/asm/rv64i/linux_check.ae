@@ -1,0 +1,301 @@
+;; rv64i's Linux layer, its data check (RV7, doc/asm/RISCV64-SURVEY.md, "As built: RV7, the Linux layer"; RVS11 (a)): the layer's
+;; numbers (go/arbace/emu/riscv64.ae, go/arbace/rv64i/signal.ae and thread.ae, their go/const forms read as data) recomputed from
+;; the pinned permissive sources they cite, no riscv64 Linux anywhere:
+;;   - the signal frame: the ucontext's offsets computed from Go's runtime/defs_linux_riscv64.go (its Go structs laid out by Go's
+;;     rules) and again from musl 1.2.6's arch/riscv64/bits/signal.h with include/alltypes.h.in's sigset_t (its C structs laid out by
+;;     the psABI's rules, the q-state's __aligned__(16) kept); the two must agree, and the layer's constants must be theirs; siginfo's
+;;     size Go's os_linux.go _si_max_size; the sa_flags musl's and Go's;
+;;   - the system calls: every name of emu's table (the Arm64 column) and riscv64's own (rv64Only) numbered as musl's
+;;     arch/riscv64/bits/syscall.h.in numbers it, and as Go's syscall/zsysnum_linux_riscv64.go where Go names it; a name musl's
+;;     riscv64 lacks (renameat) refused by SyscallRV64 (emu's rule, read off riscv64.ae's form);
+;;   - the open flags: every O_ constant of Go's syscall/zerrors_linux_riscv64.go equal to zerrors_linux_amd64.go's (crt's flags:
+;;     no mapping, unlike arm64's);
+;;   - AT_HWCAP: RV64Hwcap the letters' bits ('x' - 'a'), C's bit x/sys/cpu's hwcap_RISCV_ISA_C; riscv_hwprobe's keys and bits
+;;     x/sys/unix's ztypes_linux_riscv64.go's.
+;; Run on stage 0 from the checkout:  EXE test/asm/rv64i/linux_check.ae ROOT GOROOT MUSL [--controls]
+;; ROOT the checkout, GOROOT TamaGo's (read only), MUSL the extracted musl-1.2.6 tree. --controls also runs the negative controls
+;; (test/asm/controls-rv64i-linux.txt): each mutates one fact (or takes arm64's) and the check must then fail.
+(require '[arbace.string :as str])
+
+(defn- read-forms [path]
+  (let [r (java.io.PushbackReader. (java.io.StringReader. (slurp path)))
+        eof (Object.)]
+    (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x)))))))
+
+(defn- go-consts
+  "the go/const values of the forms of path, by name: a literal number its own, else the form's :val"
+  [path]
+  (let [one (fn [sym expr] [(str sym) (if (number? expr) expr (:val (meta sym)))])]
+    (into {}
+      (for [f (read-forms path) :when (and (seq? f) (= 'go/const (first f)))
+            entry (let [xs (rest f)]
+                    (if (symbol? (first xs))
+                      [(one (first xs) (second xs))]
+                      (for [v xs :when (vector? v)] (one (first v) (second v)))))]
+        entry))))
+
+(defn- lits
+  "the (lit _ \"name\" N M) rows under form f"
+  [f]
+  (->> (tree-seq coll? seq f)
+       (filter #(and (seq? %) (= 'lit (first %)) (= '_ (second %)) (string? (nth % 2 nil)) (number? (nth % 3 nil))))
+       (map (fn [[_ _ n a b]] {:name n :generic a :amd64 b}))))
+
+;; Go's struct layout (the types defs_linux_riscv64.go's signal structs use)
+
+(defn- go-structs [text]
+  (into {}
+    (for [[_ n body] (re-seq #"(?ms)^type (\w+) struct \{\n(.*?)^\}" text)]
+      [n (vec (for [l (str/split-lines body)
+                    :let [l (str/trim (str/replace l #"//.*" ""))]
+                    :when (not= l "")
+                    :let [[fname & ty] (str/split l #"\s+")]]
+                [fname (str/join " " ty)]))])))
+
+(declare go-layout)
+
+(defn- go-type [structs t]
+  (cond
+    (#{"uint64" "int64" "uintptr"} t) {:size 8 :align 8}
+    (#{"uint32" "int32"} t) {:size 4 :align 4}
+    (#{"uint8" "int8" "byte"} t) {:size 1 :align 1}
+    (str/starts-with? t "*") {:size 8 :align 8}
+    (str/starts-with? t "[")
+    (let [[_ n et] (re-matches #"\[(\d+)\](.*)" t)
+          e (go-type structs et)]
+      {:size (* (Long/parseLong n) (:size e)) :align (:align e)})
+    (contains? structs t) (go-layout structs t)
+    :else (throw (ex-info (str "go type " t) {}))))
+
+(defn- align-up [n a] (* a (quot (+ n a -1) a)))
+
+(defn- go-layout [structs n]
+  (let [[off al fields]
+        (reduce (fn [[off al fs] [fname t]]
+                  (let [{:keys [size align] :as ty} (go-type structs t)
+                        o (align-up off align)]
+                    [(+ o size) (max al align) (assoc fs fname (assoc ty :off o :type t))]))
+                [0 1 {}] (get structs n))]
+    {:size (align-up off al) :align al :fields fields}))
+
+(defn- go-off [structs path]
+  (loop [t (first path) ps (rest path) off 0]
+    (if (empty? ps)
+      off
+      (let [f (get-in (go-layout structs t) [:fields (first ps)])]
+        (when-not f (throw (ex-info (str "no field " (first ps) " in " t) {})))
+        (recur (:type f) (rest ps) (+ off (:off f)))))))
+
+;; musl's C layout (the declarations of bits/signal.h's frame)
+
+(defn- c-decls [body]
+  (for [d (str/split body #";")
+        :let [d (str/trim (str/replace d #"\s+" " "))]
+        :when (not= d "")]
+    (let [al (when-let [[_ a] (re-find #"__attribute__\(\(__aligned__\((\d+)\)\)\)" d)] (Long/parseLong a))
+          d (str/trim (str/replace d #"__attribute__\(\(.*?\)\)\)?" ""))
+          [_ ty nm arr] (re-matches #"(.*?)\s*\**\s*(\w+)\s*(?:\[([^\]]*)\])?" d)
+          ptr (str/includes? d "*")]
+      {:type (str/trim ty) :name nm :ptr ptr :align al
+       :n (when arr (let [[_ a b] (re-matches #"(\d+)(?:/sizeof\(long\))?" arr)] (if (str/includes? arr "sizeof") (quot (Long/parseLong a) 8) (Long/parseLong a))))})))
+
+(defn- c-aggregates [text]
+  (into {}
+    (for [[_ kind n body] (re-seq #"(?ms)(struct|union) (\w+)\s*\{(.*?)\}" text)]
+      [(str kind " " n) {:kind kind :decls (vec (c-decls body))}])))
+
+(declare c-layout)
+
+(defn- c-type [aggs typedefs t]
+  (cond
+    (#{"unsigned long" "unsigned long long" "long" "size_t" "unsigned long long int"} t) {:size 8 :align 8}
+    (#{"unsigned int" "int" "unsigned"} t) {:size 4 :align 4}
+    (contains? typedefs t) (c-type aggs typedefs (typedefs t))
+    (contains? aggs t) (c-layout aggs typedefs t)
+    :else (throw (ex-info (str "c type " t) {}))))
+
+(defn- c-layout [aggs typedefs n]
+  (let [{:keys [kind decls]} (aggs n)
+        union (= kind "union")
+        [end al fs]
+        (reduce (fn [[off al fs] {:keys [type name ptr align] cnt :n}]
+                  (let [e (if ptr {:size 8 :align 8} (c-type aggs typedefs type))
+                        a (max (:align e) (or align 1))
+                        size (* (:size e) (or cnt 1))
+                        o (if union 0 (align-up off a))]
+                    [(if union (max off size) (+ o size)) (max al a) (assoc fs name (assoc e :off o :type type :size size))]))
+                [0 1 {}] decls)]
+    {:size (align-up end al) :align al :fields fs}))
+
+(defn- musl-frame [musl]
+  (let [sig (slurp (str musl "/arch/riscv64/bits/signal.h"))
+        aggs (merge (c-aggregates sig)
+                    {"struct __sigset_t" {:kind "struct" :decls [{:type "unsigned long" :name "__bits" :n 16}]}})
+        ;; the typedefs signal.h and alltypes.h.in state (bits/signal.h:9, 33-36; signal.h:44; alltypes.h.in:76)
+        _ (when-not (re-find #"TYPEDEF struct __sigset_t \{ unsigned long __bits\[128/sizeof\(long\)\]; \} sigset_t;" (slurp (str musl "/include/alltypes.h.in")))
+            (throw (ex-info "alltypes.h.in: sigset_t not as cited" {})))
+        typedefs {"stack_t" "struct sigaltstack" "sigset_t" "struct __sigset_t" "mcontext_t" "struct mcontext_t"
+                  "__riscv_mc_gp_state" "struct gp"}
+        aggs (assoc aggs "struct gp" {:kind "struct" :decls [{:type "unsigned long" :name "x" :n 32}]})
+        uc (c-layout aggs typedefs "struct __ucontext")
+        mc (c-layout aggs typedefs "struct mcontext_t")
+        d (c-layout aggs typedefs "struct __riscv_mc_d_ext_state")
+        fp (c-layout aggs typedefs "union __riscv_mc_fp_state")
+        ucm (get-in uc [:fields "uc_mcontext" :off])
+        fpo (+ ucm (get-in mc [:fields "__fpregs" :off]))]
+    {:uc-stack (get-in uc [:fields "uc_stack" :off])
+     :uc-sigmask (get-in uc [:fields "uc_sigmask" :off])
+     :uc-mcontext ucm
+     :uc-fp fpo
+     :uc-fcsr (+ fpo (get-in d [:fields "__fcsr" :off]))
+     :fp-size (:size fp)
+     :uc-size (:size uc)
+     :ss-flags (get-in (c-layout aggs typedefs "struct sigaltstack") [:fields "ss_flags" :off])
+     :ss-size (get-in (c-layout aggs typedefs "struct sigaltstack") [:fields "ss_size" :off])}))
+
+(defn- go-frame [goroot drop-pad]
+  (let [text (slurp (str goroot "/src/runtime/defs_linux_riscv64.go"))
+        s (go-structs text)
+        s (if drop-pad (update s "ucontext" (fn [fs] (vec (remove #(= "uc_pad_cgo_0" (first %)) fs)))) s)
+        uc (fn [& p] (go-off s (cons "ucontext" p)))
+        os-linux (slurp (str goroot "/src/runtime/os_linux.go"))
+        [_ si] (re-find #"_si_max_size\s*=\s*(\d+)" os-linux)]
+    {:uc-stack (uc "uc_stack")
+     :uc-sigmask (uc "uc_sigmask")
+     :uc-mcontext (uc "uc_mcontext")
+     :uc-fp (uc "uc_mcontext" "sc_fpregs")
+     :uc-size (:size (go-layout s "ucontext"))
+     :fp-size (:size (go-layout s "user_fpregs_struct"))
+     :ss-flags (go-off s ["stackt" "ss_flags"])
+     :ss-size (go-off s ["stackt" "ss_size"])
+     :gregs (mapv first (get s "user_regs_struct"))
+     :si-size (Long/parseLong si)
+     :sa (into {} (for [[_ k v] (re-seq #"(_SA_\w+)\s*=\s*0x([0-9a-f]+)" text)] [k (Long/parseLong v 16)]))}))
+
+(defn- defines [text]
+  (into {} (for [[_ k v] (re-seq #"(?m)^#\s*define (\w+)[ \t]+(.+?)\s*$" text)] [k v])))
+
+(defn- musl-syscalls [musl]
+  (let [ds (into {} (for [[k v] (defines (slurp (str musl "/arch/riscv64/bits/syscall.h.in")))
+                          :when (str/starts-with? k "__NR_")] [(subs k 5) v]))
+        ev (fn ev [v] (if-let [[_ base n] (re-matches #"\(__NR_(\w+) \+ (\d+)\)" v)]
+                        (+ (ev (ds base)) (Long/parseLong n))
+                        (if-let [[_ b] (re-matches #"__NR_(\w+)" v)] (ev (ds b)) (Long/parseLong v))))]
+    (into {} (for [[k v] ds] [k (ev v)]))))
+
+(defn- go-sysnums [goroot]
+  (into {} (for [[_ k v] (re-seq #"SYS_(\w+)\s*=\s*(\d+)" (slurp (str goroot "/src/syscall/zsysnum_linux_riscv64.go")))]
+             [(str/lower-case k) (Long/parseLong v)])))
+
+(defn- o-consts [goroot arch]
+  (into {} (for [[_ k v] (re-seq #"\b(O_\w+)\s*=\s*0x([0-9a-f]+)" (slurp (str goroot "/src/syscall/zerrors_linux_" arch ".go")))]
+             [k (Long/parseLong v 16)])))
+
+(defn- letters-bits [s] (reduce + (map #(bit-shift-left 1 (- (int %) (int \a))) s)))
+
+(defn facts [root goroot musl]
+  {:emu (go-consts (str root "/go/arbace/emu/riscv64.ae"))
+   :sig (go-consts (str root "/go/arbace/rv64i/signal.ae"))
+   :thr (go-consts (str root "/go/arbace/rv64i/thread.ae"))
+   :table (lits (filter #(and (seq? %) (= 'go/var (first %))) (read-forms (str root "/go/arbace/emu/arm64.ae"))))
+   :rv-only (lits (filter #(and (seq? %) (= 'go/func (first %)) (= 'rv64Only (second %))) (read-forms (str root "/go/arbace/emu/riscv64.ae"))))
+   :go (go-frame goroot false)
+   :musl (musl-frame musl)
+   :musl-sys (musl-syscalls musl)
+   :go-sys (go-sysnums goroot)
+   :o-rv (o-consts goroot "riscv64")
+   :o-x86 (o-consts goroot "amd64")
+   :xsys-c (let [[_ c] (re-find #"hwcap_RISCV_ISA_C = 1 << \('(\w)' - 'A'\)" (slurp (str goroot "/src/vendor/golang.org/x/sys/cpu/cpu_linux_riscv64.go")))] c)
+   :xsys-hw (into {} (for [[_ k v] (re-seq #"(RISCV_HWPROBE_\w+)\s*=\s*0x([0-9a-f]+)" (slurp (str goroot "/src/cmd/vendor/golang.org/x/sys/unix/ztypes_linux_riscv64.go")))]
+                       [k (Long/parseLong v 16)]))
+   :musl-minsig (let [[_ v] (re-find #"define MINSIGSTKSZ (\d+)" (slurp (str musl "/arch/riscv64/bits/signal.h")))] (Long/parseLong v))
+   :musl-sa (into {} (for [[k v] (defines (slurp (str musl "/arch/riscv64/bits/signal.h"))) :when (str/starts-with? k "SA_")]
+                       [k (Long/decode v)]))})
+
+(defn check
+  "the failures (strings) of facts f; empty when the layer's numbers are the sources'"
+  [f]
+  (let [fails (transient [])
+        eq (fn [what want got] (when (not= want got) (conj! fails (str what ": the layer has " (pr-str got) ", the sources " (pr-str want)))))
+        {:keys [go musl sig thr emu]} f]
+    ;; the two sources agree on the ucontext
+    (doseq [k [:uc-stack :uc-sigmask :uc-mcontext :uc-fp :uc-size :fp-size :ss-flags :ss-size]]
+      (eq (str "Go's and musl's " (name k)) (get musl k) (get go k)))
+    (eq "the gregs' order (pc, then x1-x31)" (into ["pc" "ra" "sp" "gp" "tp" "t0" "t1" "t2" "s0" "s1"] (concat (map #(str "a" %) (range 8)) (map #(str "s" %) (range 2 12)) ["t3" "t4" "t5" "t6"])) (:gregs go))
+    ;; the frame's constants (signal.ae)
+    (eq "siSize" (:si-size go) (sig "siSize"))
+    (eq "ucOff (the ucontext after siginfo)" (:si-size go) (sig "ucOff"))
+    (eq "ucStackOff" (:uc-stack musl) (sig "ucStackOff"))
+    (eq "ucMaskOff" (:uc-sigmask musl) (sig "ucMaskOff"))
+    (eq "mcOff" (:uc-mcontext musl) (sig "mcOff"))
+    (eq "fpOff" (:uc-fp musl) (sig "fpOff"))
+    (eq "fcsrOff" (:uc-fcsr musl) (sig "fcsrOff"))
+    (eq "ucSize" (:uc-size musl) (sig "ucSize"))
+    (eq "frameSize" (+ (:si-size go) (:uc-size musl)) (sig "frameSize"))
+    (eq "saSiginfo" (get (:musl-sa f) "SA_SIGINFO") (sig "saSiginfo"))
+    (eq "saOnstack" (get (:musl-sa f) "SA_ONSTACK") (sig "saOnstack"))
+    (eq "saNodefer" (get (:musl-sa f) "SA_NODEFER") (sig "saNodefer"))
+    (eq "saResethand" (get (:musl-sa f) "SA_RESETHAND") (sig "saResethand"))
+    (eq "Go's _SA_ONSTACK, _SA_SIGINFO" [(get (:musl-sa f) "SA_ONSTACK") (get (:musl-sa f) "SA_SIGINFO")] [(get-in go [:sa "_SA_ONSTACK"]) (get-in go [:sa "_SA_SIGINFO"])])
+    (eq "Go's _SA_RESTORER (none on riscv64)" 0 (get-in go [:sa "_SA_RESTORER"]))
+    (eq "sysRtSigreturn" (get (:musl-sys f) "rt_sigreturn") (sig "sysRtSigreturn"))
+    (eq "minSigStk (thread.ae)" (:musl-minsig f) (thr "minSigStk"))
+    (eq "RV64MinSigStk" (:musl-minsig f) (emu "RV64MinSigStk"))
+    ;; the system calls
+    (doseq [{:keys [name generic own]} (concat (:table f) (map #(assoc % :own true) (:rv-only f)))]
+      (let [m (get (:musl-sys f) name)
+            g (get (:go-sys f) name)]
+        (cond
+          (and (= name "renameat") (not own)) (eq "renameat (riscv64 has none: SyscallRV64 refuses it)" nil m)
+          :else (do (eq (str "syscall " name " (musl)") m generic)
+                    (when g (eq (str "syscall " name " (Go)") g generic))))))
+    (eq "sysRenameat" 38 (emu "sysRenameat"))
+    (eq "SysRiscvHwprobe" (get (:musl-sys f) "riscv_hwprobe") (emu "SysRiscvHwprobe"))
+    (eq "SysRiscvFlushIcache" (get (:musl-sys f) "riscv_flush_icache") (emu "SysRiscvFlushIcache"))
+    ;; the open flags: riscv64's are x86-64's
+    (let [ks (filter (set (keys (:o-x86 f))) (keys (:o-rv f)))]
+      (eq "the O_ flags both name (riscv64 against x86-64), at least 20" true (>= (count ks) 20))
+      (eq "the O_ flags (riscv64 against x86-64)" (select-keys (:o-x86 f) ks) (select-keys (:o-rv f) ks)))
+    ;; AT_HWCAP and riscv_hwprobe
+    (eq "RV64Hwcap (the letters' bits)" (letters-bits (emu "RV64HwcapLetters")) (emu "RV64Hwcap"))
+    (eq "RV64HwcapLetters" "imafdc" (emu "RV64HwcapLetters"))
+    (eq "x/sys's C bit" (bit-shift-left 1 (- (int (first (str/lower-case (:xsys-c f)))) (int \a))) (bit-and (emu "RV64Hwcap") 4))
+    (let [h (:xsys-hw f)]
+      (eq "hwprobeKeyBaseBehavior" (h "RISCV_HWPROBE_KEY_BASE_BEHAVIOR") (emu "hwprobeKeyBaseBehavior"))
+      (eq "hwprobeBaseBehaviorIMA" (h "RISCV_HWPROBE_BASE_BEHAVIOR_IMA") (emu "hwprobeBaseBehaviorIMA"))
+      (eq "hwprobeKeyIMAExt0" (h "RISCV_HWPROBE_KEY_IMA_EXT_0") (emu "hwprobeKeyIMAExt0"))
+      (eq "hwprobeIMAExt0 (FD | C)" (bit-or (h "RISCV_HWPROBE_IMA_FD") (h "RISCV_HWPROBE_IMA_C")) (emu "hwprobeIMAExt0"))
+      (eq "hwprobeKeyCPUPerf0" (h "RISCV_HWPROBE_KEY_CPUPERF_0") (emu "hwprobeKeyCPUPerf0"))
+      (eq "hwprobeMisalignedUnknown" (h "RISCV_HWPROBE_MISALIGNED_UNKNOWN") (emu "hwprobeMisalignedUnknown"))
+      (eq "hwprobeWhichCPUs" (h "RISCV_HWPROBE_WHICH_CPUS") (emu "hwprobeWhichCPUs")))
+    (persistent! fails)))
+
+(defn mutate
+  "the facts with control kind's change (test/asm/controls-rv64i-linux.txt)"
+  [f kind root goroot]
+  (case kind
+    "arm64-frame" (assoc f :sig (go-consts (str root "/go/arbace/a64i/signal.ae")))
+    "no-pad" (assoc f :go (go-frame goroot true))
+    "renameat" (update f :rv-only conj {:name "renameat" :generic 38 :amd64 264})
+    "no-c" (update f :emu assoc "RV64HwcapLetters" "imafd")
+    "arm64-open" (assoc f :o-rv (o-consts goroot "arm64"))
+    "arm64-sys" (assoc f :musl-sys (merge (:musl-sys f) {"renameat" 38}))
+    (throw (ex-info (str "no control kind " kind) {}))))
+
+(let [[root goroot musl & more] *command-line-args*
+      f (facts root goroot musl)
+      fails (check f)
+      bad (atom 0)]
+  (println (format "rv64i linux-check: %d system calls by name, the frame (%d-byte ucontext, mcontext at %d) from Go's and musl's sources"
+                   (+ (count (:table f)) (count (:rv-only f))) (:uc-size (:musl f)) (:uc-mcontext (:musl f))))
+  (doseq [x fails] (swap! bad inc) (println "FAIL: rv64i linux-check:" x))
+  (when (empty? fails) (println "rv64i linux-check: every number the layer states is its sources'"))
+  (when (some #{"--controls"} more)
+    (doseq [l (str/split-lines (slurp (str root "/test/asm/controls-rv64i-linux.txt")))
+            :let [[id kind] (str/split (str/trim l) #"\s+")]
+            :when (and id (not= id "") (not (str/starts-with? id "#")))]
+      (let [fs (check (mutate f kind root goroot))]
+        (if (seq fs)
+          (println (format "control %s: fails as it must (%s: %s)" id kind (first fs)))
+          (do (swap! bad inc) (println (format "FAIL: control %s: %s passes" id kind)))))))
+  (when (pos? @bad) (System/exit 1)))
