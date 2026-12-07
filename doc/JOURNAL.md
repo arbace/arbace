@@ -36008,3 +36008,60 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
 - **Tests:** `bin/j2g-unit`'s `test-clinit-chain` (fixture test/j2g/unit/clinit; 11 checks, 3 failing on 5838bac15's reach);
   `bin/j2g-unit` 474 passed, 0 failed. J2G-SPEC: "A root initializer is its class's initialization". Keys: the gate key
   fdede70d... -> 3ac2e4a6..., `arbace_javac_key` 86878f5f... -> c4b4ce0a..., `arbace_runtime_key` unchanged.
+
+## 2026-12-07: JB3, java.base's module system API: java.lang.module, ModuleLayer and Module's module-system members (branch jb3-1207)
+
+The plan to complete java.base (the user, 2026-12-07: the API complete first, then the behaviour), part JB3, beside JB0
+(measuring), JB1 (closed-world trivia) and JB2 (the non-ISO calendars). Ghidra's build named ModuleLayer, ModuleDescriptor
+and ModuleFinder (`.tmp/night/g5-1206/report-build2.edn`). doc/go/JAVA-BASE.md, "As built: JB3", has the design; JBS30-JBS33.
+
+- **Translated, jdk26u's own Java** (openjdk/jdk26u at baf63fbe42b8758448fee570a9d9bb914272d259,
+  src/java.base/share/classes): `test/jrt/jrt_sources.ae`'s `module-sources`: java/lang/module's ten files (the nine public
+  types and the package-private `Resolver`), java/lang/ModuleLayer.java, LayerInstantiationException.java,
+  jdk/internal/access/JavaLangModuleAccess.java, jdk/internal/module's Checks, ClassFileConstants, ModuleHashes, ModuleInfo,
+  ModulePatcher, ModulePath, ModuleReferenceImpl, ModuleReferences, ModuleResolution, ModuleTarget and Resources,
+  jdk/internal/jmod/JmodFile.java and jdk/internal/loader/Resource.java. A first j2g analysis without ModulePatcher and
+  JmodFile refused ModuleReferenceImpl, ModuleReferences and ModulePath ("Unknown type: ModulePatcher") and with them
+  Configuration and the resolver's hash and resolution checks: both are plain Java, so they joined the closure.
+- **Derived overlays** (`test/jrt/derive.ae`'s `module-derivations`, each jdk26u's file with asserted replacements):
+  ModuleLayer (its modules defined by jrt's own `jdk.internal.jrt.ModuleSupport`, `boot()` its `bootLayer()`, the
+  controller's reads, exports and opens its, the loaders of defineModulesWithOneLoader/ManyLoaders its; the services
+  catalog and the layers by loader cut), ModuleFinder (`ofSystem()` is `ModuleSupport.systemFinder()`), ModuleInfo
+  (`VM.isSupportedModuleDescriptorVersion` transcribed: jdk.internal.misc.VM is not in the Go build), ModulePath (the two
+  PerfCounters dropped). Derived overlays rather than variants, so that javac compiles them in the conversion.
+- **`jdk.internal.jrt.ModuleSupport`** (overlay/jdk/java.base): the state the JVM's Module holds (layer, descriptor, reads,
+  exported and open packages, reflective reads and exports), by module, with jdk26u's Module.java bodies transcribed
+  (defineModules, initExportsAndOpens, canRead, implIsExportedOrOpen and the rest); the boot layer made on first use as
+  ModuleBootstrap makes it for a program on the class path (DefaultRoots' roots, resolveAndBind); the system finder over
+  the image's 68 `module-info.class` files, which `bin/jrt-convert`'s generate step now copies from the platform
+  (`bin/repr-java platform-dir`; java.base's lacks the image's ModuleHashes, the same descriptor, checked on the JDK)
+  into `jdk/data/jdk/internal/jrt/modules/`. Its two natives are jrt's Go (`go/arbace/jrt/module.ae`): `module0`, the
+  module Class.getModule answers for a name, else one made once; `newModule0`, another layer's module. The named
+  modules' loaders are now ModuleLoaderMap's (the build's generated lists), also for module_table.ae's modules.
+- **j2g**: `arbace.j2g.out/module-support-methods`: Module's getDescriptor, getLayer, canRead, isExported (2), isOpen (2)
+  written in the program's support code as calls of ModuleSupport (jrt's Module cannot name the types), their entries in
+  Module's member table for the interpreter (with getPackages and getResourceAsStream), the scan's methods and the roots;
+  getPackages of a named module is its descriptor's; `serial-accessors` gains JavaLangModuleAccess.
+- **By design (JBS31)**: no class of a layer's module is loaded (Arbace loads no bytecode: its loaders load nothing of
+  their own); a system module's reader holds its module-info.class alone; getResourceAsStream's encapsulation needs the
+  caller, which the closed world does not know; Module.addExports/addOpens/addReads stay no-ops.
+- **Checks on the way**: javac (jdk26u's image) compiles ModuleSupport and the four derived overlays patched into
+  java.base; on the JDK with ModuleSupport patched in, its system finder holds 68 modules and the default roots resolve
+  and bind to the JDK's own boot layer's 60 modules, the same set; `go test ./jrt -run TestClassLoaders` (the natives,
+  the loaders) and `go vet ./jrt` on the printed module pass (`bin/jrt test`'s print of the whole module stalled in
+  another package's composite literals for over 30 minutes and was stopped; jrt's own package was printed, then tested
+  by hand with the runtime overlay); `bin/jrt-convert update` (5,507 s; convert 4,818 s of it, under the heavy lock):
+  4,050 files converted, 0 failures, 0 javac errors, 7,966 javac classes, 31 forms added, 2 package files changed, the
+  other 4,281 forms the committed ones; `bin/j2g --analyze-only` on the new jdk/forms: 0 analysis failures, no stub in
+  the module classes. The base's repr/java reader hash (e8cbc0b5) already differed from every committed provenance file
+  (6d648163); the provenance's :host names the javac tool that read.
+- **The proof's tests, before the build**: `bin/java-check --levels read,compiled --analyze-only --only ...` on the new
+  jdk/forms: the 7 tests the JDK passes (the three jls programs, VersionTest, ModuleReferenceTest, AutomaticModulesTest,
+  LayerControllerTest) read, and j2g's analysis refuses none of their classes (0 analysis failures over 7,879 classes).
+  The JDK fails the three badclasses drivers (their .jcod classes are jtreg's to compile; :jdk :fail, not judged) and
+  skips ModulesInCustomFileSystem (a module-qualified @build).
+- **Pending at this entry (the heavy lock held by goal-critical jobs, the coordinator's request)**: the gate build at
+  this branch's key (`bin/arbace-go --gate-build` under the heavy lock, HEAVY_MEM_GIB=24, about 2 h), then `bin/j2g-edge
+  update` if its verify asks, `bin/java-check --levels interp,compiled --only 'jls/Module|java/lang/module/|java/lang/ModuleLayer/'`
+  (and `--record` of their rows: `test/java/corpora-test.bash` wants a check-interp row for each jls test), and the
+  plain java/lang tests at interp again on the new executable (the loaders of module_table.ae's modules changed).
