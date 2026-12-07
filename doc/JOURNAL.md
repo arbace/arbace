@@ -29855,3 +29855,32 @@ that would print a value that differs from the type it was typed with.
 Checks: a pack-compare-test case (instantiate-late on a signature `&'a u8 -> impl for<'a, 'y> Fn(&'a u8, &'y u8) -> bool + 'a`:
 the input's 'a and the bound's `+ 'a` the same variable, the bound's own two regions kept, printed `impl for<'a, 'y> Fn(&'a u8,
 &'y u8) -> bool + '_` after erase); pack-compare-test passed, 318 ok; auto-test (48) and rind-test (12/12) passed.
+
+## 2026-12-07 — Rust C2: writeback keeps an opaque type's bound binder (queue 600l, VM)
+
+A correction to the two entries above. The probes at 29819d525 (pa1.rs and pa2.rs, our built MIR against rustc 1.100.1's
+`-Zdump-mir=built`) show that the fn signatures' texts now match rustc's: the trait objects' outputs (first, use_first, boxed, dit,
+dmut, dnest) and the opaque types' bounds with the output's own binder (ek2, ek3, ek4). The locals of an opaque type still do
+not: user1, user1g, user2, user3 and user4 print `impl Fn(&u8) -> bool + '_` where rustc prints `impl for<'a> Fn(&'a u8) -> bool
++ '_`. The hashbrown export at 29819d525 is equal to cebaa7bb5's once the anonymous region ids are renumbered (collect's anon-ids
+counter starts where the deps pass left it: a fresh deps pass at cebaa7bb5, a cached one at 29819d525), so resize_inner's local
+did not change either.
+
+The entries above were wrong about the path. sig-of applies typeck's erase to the signature map, `{:inputs .. :output ..}`, and
+erase has no case for a map: it returns the map as it is. So a call's signature reaches the body's facts with its regions as
+instantiate-late left them. These regions are erased only at writeback, by erase-all (print-fact-ty, resolve-extra!), which
+erased every region but `:inner` ones. That was where the bound's regions were lost: as variables before 29819d525, and as
+collect's `[:re-bound nil 1]` since. The case cebaa7bb5 added to erase is right for the types erase does see, but a call's
+output is not one of them. A debug run of typeck on pa1 and pa2 (`.tmp/q600l/printer/dbg/`, through the probe gate) showed it:
+`c/fn-sig`'s output holds `[:re-bound nil 1]`, and the facts of `let f = ek1(&k)` hold `[:re-erased]`.
+
+The fix, in typeck.ae: one function, opaque-bound-binder (a bound's `for<'y>` by its name, then fn-sugar-binder), used by erase
+and by writeback's erase-all, which now keeps an opaque type's Fn bound's binder as it already kept a trait object's. 29819d525's
+instantiate-late is still needed: without it the regions reaching writeback are variables, which cannot be told from the other
+erased ones. erase-all serves only writeback (print-fact-ty, resolve-extra!), so no typing decision changes.
+Alternative: make sig-of's erase apply to the inputs and the output. Rejected: that would erase every call's regions during
+typeck, where they are variables today, and changes typing beyond printing.
+
+Checks: pack-compare-test's new case (erase-all over collect's form keeps `[:re-bound nil :inner 0]` and prints `impl for<'a>
+Fn(&'a u8) -> for<'a> &'a u8 + '_`; erase returns a signature map unchanged), and the instantiate-late case printed through
+erase-all as well; pack-compare-test passed, 319 ok; auto-test (48) and rind-test (12/12) passed.
