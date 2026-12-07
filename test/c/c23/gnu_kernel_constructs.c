@@ -1,5 +1,5 @@
 /* GNU C as Linux's gcc -E output has it (kernel-demo K1): an empty member declaration, an enum's attributes after its
-   braces, and line markers. */
+   braces, a qualified anonymous member, and line markers. */
 /* { dg-do compile } */
 /* { dg-options "-std=gnu11" } */
 
@@ -19,8 +19,18 @@ _Static_assert (sizeof (enum packed_e) == 1, "packed");
 static inline int one (void) { return 1; }
 # 21 "gnu_kernel_constructs.c" 2
 
+/* include/linux/mm.h's struct vm_fault: an anonymous member with a qualifier (C11's anonymous structures, 6.7.2.1) */
+struct qualified_anon {
+  const struct {
+    int *p;
+    unsigned long a;
+  };
+  volatile union { int i; long l; };
+  int flags;
+};
+
 int
-use (class_lock_t *t, struct only_semicolons *s)
+use (class_lock_t *t, struct only_semicolons *s, struct qualified_anon *q)
 {
-  return (t->lock != 0) + s->x + one ();
+  return (t->lock != 0) + s->x + one () + q->flags + *q->p + (int) q->a + q->i;
 }
