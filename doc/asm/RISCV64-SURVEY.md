@@ -1999,3 +1999,89 @@ riscv64 executable equal to the one the amd64-hosted linker wrote, and then run 
   --verify`: about 2 minutes, no rv64i, the wants and the pins held to fresh builds), `rv64i-go-essential` (the programs and the tools'
   small runs on rv64i) and a weekly `rv64i-goroot` (the whole corpus in `:parts` of slices) with the record's judgment light; (b) only
   the weekly step; (c) the corpus in `--full`. Recommended: (a), the weekly step `:subsumes` the essential ones, as the cover rule does.
+
+## As built: RV9's CFA relaxation, subsections and .prefalign (2026-12-07; branch `rv9-mech`, from `mac/asm-rv-1207` `1e502c98c`)
+
+RVS73 (a), decided 2026-12-07: the three object mechanisms RV5's closing left (33 lines) built where MC builds them, in the shared
+object assembler `arbace/asm/obj.ae` with RISC-V's hooks in `arbace/asm/riscv64/obj.ae`; `arbace/asm/riscv64/link.ae` unchanged
+(below). Sources read: llvm-project 23.1.5's `MCObjectStreamer.cpp` (changeSection, newFragment, addSpecialFragment,
+emitInstToData, emitPrefAlign), `MCAssembler.cpp` (layout's chaining, relaxAlign, relaxPrefAlign), `MCStreamer.cpp`
+(switchSection, addFragment), `MCSection.h`, `MCExpr.cpp` (attemptToFoldSymbolOffsetDifference), `MCParser/ELFAsmParser.cpp`
+(parseSectionSwitch, parseDirectiveSubsection, `.pushsection`'s subsection), `MCParser/AsmParser.cpp` (parseDirectivePrefAlign),
+`MCParser/MCTargetAsmParser.cpp` (copySTI), `RISCVAsmBackend.cpp` (relaxAlign, relaxDwarfCFA), `RISCVAsmParser.cpp` (the
+`.option` cases), `MCDwarf.cpp`'s FDE; lld 23.1.5's `ELF/Arch/RISCV.cpp` (SET/SUB relocate). Light lane: stage 0, every run under
+2.2 GiB.
+
+**Numbered subsections** (`:subsection`, 11 lines; the arch's `:subsections`, RISC-V's alone): a section keeps one chunk list per
+subsection (MCSection's Subsections, sorted by number), `.text N`, `.data N`, `.bss N`, `.subsection N`, `.pushsection NAME, N`
+switch to one (MCStreamer::switchSection's number check and its errors), `.previous` and `.popsection` restore the pair, and
+the lists are chained in their numbers' order before the arch's finish (MCAssembler::layout's first step). RISC-V's R_RISCV_ALIGN
+rule needed MC's fragment numbering: RISCVAsmBackend::relaxAlign compares an alignment's layout order in the chained section with
+the first linker-relaxable fragment's order within its own subsection ("alignments in a lower-numbered subsection may be
+unnecessarily treated as linker-relaxable", align-after-relax's two runs). The chunks now carry `:lorder`, MC's fragment order:
+a data chunk the current fragment's fixed part, an alignment, relaxable instruction, LEB or preferred alignment its variable
+tail (one order), a fill, org, nops or boundary alignment a special fragment with a fresh one after it (two orders), and
+MCObjectStreamer::newFragment counted where RISC-V makes one: after a linker-relaxable instruction, on entering a section or
+subsection again (addFragment), and for each MCTargetAsmParser::copySTI of RISCVAsmParser (an `.option` that toggles a feature,
+`.option pop`, `.option arch`'s each extension, `.attribute arch`; `copy-sti-count`). The chunk order alone (RV5's) parts from
+MC's there: align-after-relax's run without LATE kept its alignment unrelaxed. How MC counts was measured, not guessed, with the
+host's llvm-mc 23.1.7 by hand (the oracle tier's tool, no check runs it): the threshold of `.org`s (two orders each), `.balign`s
+and `.uleb128`s (one), and `.option norelax` (one, copySTI) before the call that made the lower subsection's alignment relaxed.
+
+**Frame advances under linker relaxation** (`:cfi-relax`, 14 lines; the arch's `:cfi-relax`): when the difference of a CFI
+instruction's label and the one before does not fold as a fixup's (a linker-relaxable instruction or R_RISCV_ALIGN between them),
+the advance is RISCVAsmBackend::relaxDwarfCFA's: DW_CFA_advance_loc with R_RISCV_SET6/SUB6 on its low six bits, else advance_loc1,
+2 or 4 (chosen by the value at the layout) with SET8/SUB8, SET16/SUB16, SET32/SUB32 over a zero field; the FDE's range is a fixup
+of end less begin (makeEndMinusStartExpr), folded when it can, else ADD32/SUB32. The temporary labels the pairs name enter the
+symbol table as `.L0 `, in their order. Two frame facts of RISCVMCAsmInfo found by the comparison and fixed in RISC-V's hooks: the
+CIE's data alignment factor is -8 on RV64 (CalleeSaveStackSlotSize; -4 before, which cfi-advance's RV32 did not show) and the
+last FDE is padded to the code pointer's size, 4 on RV32 (`:code-ptr-size`; 8 before). RV6's linker needed nothing: it relocates
+SET/SUB already (lld's relocate), and a relaxed object's frames linked by `arbace.asm.riscv64.link` give ld.lld 23.1.7's advances
+(104, 4, 4 in the probe), by hand.
+
+**`.prefalign`** (8 lines, the class `:unsupported-directive`'s): AsmParser's `.prefalign LOG2, END, FILL|nop`, a prefalign chunk
+(FT_PrefAlign), its padding relaxPrefAlign's in each relaxation pass: the body from the chunk to END summed, the alignment its size
+rounded up to a power of two, at most the preferred one, never below the last pass's (the monotone cycle break), the section
+aligned to it; an END outside the section LLVM's error with no place; written as NOPs, zeros or the fill byte. Generic (no arch
+key): no amd64 or arm64 test writes it.
+
+**Every check run, with its controls:**
+
+| check | before | after |
+|---|---:|---:|
+| object-verdict whole (`objverdict-results-riscv64.edn`, `--record`) | 15,706 of 15,856 met | **15,739** of 15,856 (94 n/a, 15 by design, 8 deferred `:big-endian`) |
+| encode-check | 5,103 encode; reject 3,716 of 3,735 | the same, record unchanged |
+| lld-check | 882 of 1,527 (882 of 893 applicable) | the same, "the record holds" |
+| relax-check | 4 runs, every stated target | the same |
+
+Only the three rows moved (align-after-relax, cfi-advance, prefalign, each whole); every control failed as it must (object-verdict's
+5, encode-check's 6, lld-check's 4, relax-check's 1). The classes `:subsection` and `:cfi-relax` and their marks in
+`arbace.asm.riscv64.objcheck` are gone (a regression there is a failure now); `:unsupported-directive` stays for a directive the
+object assembler refuses, no line. Differential probes against llvm-mc 23.1.7 by hand (scratch, not a check): 77 subsection files
+(orgs, aligns, LEBs, `.option arch`, `.data`, `.pushsection`, `.subsection`, `.previous` in three subsections) byte for byte but 7
+(below), 30 frame files under +relax and -relax on RV64 and +c,+relax on RV32 and 12 `.prefalign` files byte for byte, and
+cfi-advance, prefalign and align-after-relax themselves byte for byte.
+
+**amd64 and arm64.** What changed in `arbace/asm/obj.ae` for them: `add-chunk!` records `:sub` and `:lorder` (read by RISC-V alone),
+the section switches carry a subsection that is always 0 without `:subsections`, `.prefalign` (none of their tests), the FDE range,
+advances and last padding unchanged without `:cfi-relax` and `:code-ptr-size`. Their object checks rerun with `--record`, the
+records unchanged (git shows no difference): amd64 `object-check musl` (32 of 32 byte for byte), `synthetic` (8 of 8, obj-err 3 of
+3), `mc-x86-obj` (49 of 49) and `object-verdict` (1,224 of 1,243 lines, as recorded), every control failing; arm64 `object-check`
+(a64-musl 13 of 13 and a64-synthetic 3 of 3 by round trip), `object-check mc-aarch64-obj` (108 of 108 by their own words) and
+`object-verdict` (2,890 of 2,890 lines, 1,975 stated encodings, 2,337 texts), 28 controls failing.
+
+**Found, outside the three classes** (RVS77): `.uleb128 A-B` registers its symbols when written (`visit-syms!`), MC's
+emitULEB128Value does not, so a label referenced before it is defined takes an earlier place in the symbol table (the probes' 7
+files; no recorded line shows it); and ld.lld keeps a ZERO terminator after a static link's last FDE where RV6's linker drops it
+(with or without relaxation).
+
+### Proposed (RV9's mechanisms)
+
+- **RVS76 Subsections for amd64 and arm64.** The mechanism is the shared assembler's, enabled by RISC-V's `:subsections` alone
+  (the brief: amd64's and arm64's results kept). (a) enable it for both at their next object round, their checks rerun (MC/X86's
+  and MC/AArch64's ELF tests with `.text N` would move only toward met); (b) RISC-V's alone. *Recommended: (a)*: it is
+  MCObjectStreamer's, not RISC-V's.
+- **RVS77 The two divergences found.** (a) fix both: `.uleb128`'s symbols registered at their labels and relocations only (the
+  object assembler, RISC-V's directive), the static link's .eh_frame terminator as ld.lld writes it (`arbace/asm/link.ae`, after
+  rv9-ifunc merges); (b) leave them until a test's line shows them. *Recommended: (a)*: both are small and the probes give their
+  references.
