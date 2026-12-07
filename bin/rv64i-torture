@@ -46,7 +46,8 @@ producer_setup() {
   case $1 in
     clang23)
       PRODUCER_BIN=/usr/bin/clang-23
-      PRODUCER_FLAGS="--target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -fno-pic -fno-pie -fno-addrsig"
+      # (615, RVS63 (b): clang's default -faddrsig, its `.addrsig` and `.addrsig_sym` written as llvm-mc writes them)
+      PRODUCER_FLAGS="--target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -fno-pic -fno-pie"
       PRODUCER_INC=$($PRODUCER_BIN --target=riscv64-linux-musl -print-resource-dir)/include
       PRODUCER_OLD="-Wno-error=implicit-function-declaration -Wno-error=implicit-int -Wno-error=int-conversion -Wno-error=incompatible-pointer-types -Wno-error=incompatible-function-pointer-types -Wno-error=deprecated-non-prototype -Wno-error=strict-prototypes" ;;
     gcc16)
@@ -207,7 +208,7 @@ riscv/restore.S"
     case $u in
       *.c) # shellcheck disable=SC2086
            $PRODUCER_BIN $PRODUCER_FLAGS $cf -S -o "$out/${u%.c}.s" "$b/$u" 2> "$work/$PRODUCER/rtlib.err" ||
-             { printf '%s\t%s\n' "${u%.c}" "$(grep -m1 -E 'error|fatal' "$work/$PRODUCER/rtlib.err" | cut -c1-200 | sed "s|$b/||g")" >> "$fail"; rm -f "$out/${u%.c}.s"; } ;;
+             { printf '%s\t%s\n' "${u%.c}" "$(grep -m1 -E 'error|fatal' "$work/$PRODUCER/rtlib.err" | sed "s|$b/||g" | cut -c1-200)" >> "$fail"; rm -f "$out/${u%.c}.s"; } ;;
       *.S) # shellcheck disable=SC2086
            $PRODUCER_BIN $PRODUCER_FLAGS $cf -E -P -x assembler-with-cpp -o "$out/${u%.S}.s" "$b/$u" 2> "$work/$PRODUCER/rtlib.err" ||
              { printf '%s\t%s\n' "${u%.S}" "$(head -1 "$work/$PRODUCER/rtlib.err" | cut -c1-200)" >> "$fail"; rm -f "$out/${u%.S}.s"; } ;;
@@ -236,12 +237,13 @@ make_torture() { # LEVEL
   # every distinct unit once (builtins/lib/main.c is shared); the files of the pack are the units, named as the sources
   tr '\t ' '\n\n' < "$list" | awk 'NR > 0 && /\.c$/ && !seen[$0]++' | LC_ALL=C sort |
     xargs -P "$jobs" -I{} bash -c 'u={}; compile_unit "$u" "'"$out"'/${u%.c}.s" "'"$lvl"'" "'"$PRODUCER_FLAGS"'" "'"$PRODUCER_INC"'" "'"$sys"'"'
-  # a program fails when a unit of it did not compile
+  # a program fails when a unit of it did not compile; its reason the compiler's first error, the corpus's directory out of it
+  # before the cut (615: the reason the same wherever Go's module cache is)
   : > "$fail"
   while IFS=$'\t' read -r id units; do
     for u in $units; do
       if [ -f "$out/${u%.c}.s.err" ]; then
-        printf '%s\t%s\n' "$id" "$u: $(grep -m1 -E 'error|fatal' "$out/${u%.c}.s.err" | cut -c1-200 | sed "s|$tdir/||g")" >> "$fail"; break
+        printf '%s\t%s\n' "$id" "$u: $(grep -m1 -E 'error|fatal' "$out/${u%.c}.s.err" | sed "s|$tdir/||g" | cut -c1-200)" >> "$fail"; break
       fi
     done
   done < "$list"
