@@ -1,0 +1,121 @@
+;; Converted from overlay/jdk/java.base/java/lang/invoke/MethodHandleProxies.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.lang.invoke)
+
+(import '(java.lang.reflect InvocationHandler Method Modifier Proxy)
+        '(java.util ArrayList Objects))
+
+(defclass ^:public MethodHandleProxies
+  (constructor ^:private [this])
+
+  (defclass ^:private ^:static ^:final Handler
+    :implements [InvocationHandler]
+
+    (field ^:final ^{:tag (Class ?)} intfc)
+
+    (field ^:final ^MethodHandle target)
+
+    (field ^:final ^Method/1 methods)
+
+    (field ^:final ^MethodHandle/1 targets)
+
+    (constructor [this ^{:tag (Class ?)} intfc ^MethodHandle target ^Method/1 methods
+                  ^MethodHandle/1 targets]
+      (set! (.-intfc this) intfc)
+      (set! (.-target this) target)
+      (set! (.-methods this) methods)
+      (set! (.-targets this) targets))
+
+    (method ^:public invoke :throws [Throwable] [this proxy ^Method method ^Object/1 args]
+      (loop [^int i 0]
+        (if (< i (alength methods))
+            (if (.equals method (aget methods i))
+                (return (.invokeWithArguments (aget targets i)
+                                              ^Object/1 (if (nil? args) (new Object/1 0) args)))
+                (recur (unchecked-inc-int i)))
+            nil))
+      (when (MethodHandleProxies/isObjectMethod method)
+        (switch (.getName method)
+          "toString"
+            (return (java-str (.getName (.getClass proxy))
+                              "@"
+                              (Integer/toHexString (System/identityHashCode proxy))))
+          "hashCode" (return (System/identityHashCode proxy))
+          (return (identical? proxy (aget args 0)))))
+      (when (.isDefault method)
+        (throw (UnsupportedOperationException.
+                 (java-str "jrt: default method "
+                           (.getName method)
+                           " of a wrapper instance of "
+                           (.getName intfc)))))
+      (throw (InternalError. (java-str "bad proxy method: " method)))))
+
+  (method ^:public ^:static asInterfaceInstance :type-params [T] ^T [^:final ^{:tag (Class T)} intfc
+                                                                     ^:final ^MethodHandle target]
+    (when (or (not (.isInterface intfc)) (not (Modifier/isPublic (.getModifiers intfc))))
+      (throw (IllegalArgumentException. (java-str "not a public interface: " (.getName intfc)))))
+    (when (.isSealed intfc)
+      (throw (IllegalArgumentException. (java-str "a sealed interface: " (.getName intfc)))))
+    (when (.isHidden intfc)
+      (throw (IllegalArgumentException. (java-str "a hidden interface: " (.getName intfc)))))
+    (Objects/requireNonNull target)
+    (let [methods (MethodHandleProxies/getSingleNameMethods intfc)]
+      (when (nil? methods)
+        (throw (IllegalArgumentException.
+                 (java-str "not a single-method interface: " (.getName intfc)))))
+      (let [targets (new MethodHandle/1 (alength methods))]
+        (loop [^int i 0]
+          (when (< i (alength methods))
+            (let [sm (aget methods i)]
+              (aset targets
+                    i
+                    (.asType target
+                             (MethodType/methodType (.getReturnType sm) (.getParameterTypes sm))))
+              (recur (unchecked-inc-int i)))))
+        (let [^:mutable loader (.getClassLoader intfc)]
+          (when (nil? loader)
+            (let [cl (.getContextClassLoader (Thread/currentThread))]
+              (set! loader (if (some? cl) cl (ClassLoader/getSystemClassLoader)))))
+          (let [proxy (Proxy/newProxyInstance loader
+                                              (new Class/1 [intfc])
+                                              (Handler. intfc target methods targets))]
+            (.cast intfc proxy))))))
+
+  (method ^:private ^:static handler ^Handler [x]
+    (when-not (or (nil? x) (not (Proxy/isProxyClass (.getClass x))))
+      (let [h (Proxy/getInvocationHandler x)] (when-instance [^Handler w h] w))))
+
+  (method ^:public ^:static isWrapperInstance ^boolean [x]
+    (some? (MethodHandleProxies/handler x)))
+
+  (method ^:public ^:static wrapperInstanceTarget ^MethodHandle [x]
+    (let [h (MethodHandleProxies/handler x)]
+      (when (nil? h) (throw (IllegalArgumentException. (java-str "not a wrapper instance: " x))))
+      (.-target h)))
+
+  (method ^:public ^:static wrapperInstanceType ^{:tag (Class ?)} [x]
+    (let [h (MethodHandleProxies/handler x)]
+      (when (nil? h) (throw (IllegalArgumentException. (java-str "not a wrapper instance: " x))))
+      (.-intfc h)))
+
+  (method ^:private ^:static isObjectMethod ^boolean [^Method m]
+    (switch (.getName m)
+      "toString" (and (identical? (.getReturnType m) String) (== (.getParameterCount m) 0))
+      "hashCode" (and (identical? (.getReturnType m) Integer/TYPE) (== (.getParameterCount m) 0))
+      "equals"
+        (and (and (identical? (.getReturnType m) Boolean/TYPE) (== (.getParameterCount m) 1))
+             (identical? (aget (.getParameterTypes m) 0) Object))
+      false))
+
+  (method ^:private ^:static getSingleNameMethods ^Method/1 [^{:tag (Class ?)} intfc]
+    (let [^{:tag (ArrayList Method)} methods (^:diamond ArrayList.)
+          ^:mutable ^String uniqueName nil]
+      (for-each [^Method m (.getMethods intfc)]
+        (when-not (MethodHandleProxies/isObjectMethod m)
+          (when-not (not (Modifier/isAbstract (.getModifiers m)))
+            (let [mname (.getName m)]
+              (if (nil? uniqueName)
+                  (set! uniqueName mname)
+                  (when-not (.equals uniqueName mname) (return nil)))
+              (.add methods m)))))
+      (when (some? uniqueName) (cast Method/1 (.toArray methods (new Method/1 0)))))))
