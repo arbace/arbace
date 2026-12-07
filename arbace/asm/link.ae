@@ -687,7 +687,12 @@
                   (vec acc))
           tls-secs (vec (for [o order :when (and (alloc? o) (not (zero? (bit-and (long (:flags o)) elf/SHF_TLS))))] (:name o)))
           relro-secs (vec (for [o order :when (and (alloc? o) (not (tbss? o)) (relro? o))] (:name o)))
-          nphdr (+ (if script 0 1) (count loads) (if (seq tls-secs) 1 0) (if (seq relro-secs) 1 0) 1 (if rv-attrs 1 0))
+          ;; RISC-V's notes (RV6's closing: the output's .note.gnu.property): PT_GNU_PROPERTY before PT_GNU_STACK, a PT_NOTE a note
+          ;; after it (createPhdrs; one a section, the notes' alignments apart)
+          notes (when riscv? (vec (for [o order :when (and (alloc? o) (= SHT_NOTE (long (:type o))))] (:name o))))
+          gprop (some #{".note.gnu.property"} notes)
+          nphdr (+ (if script 0 1) (count loads) (if (seq tls-secs) 1 0) (if (seq relro-secs) 1 0) 1 (if rv-attrs 1 0)
+                   (if gprop 1 0) (count notes))
           hdr-size (+ 64 (* 56 nphdr))
           first-of (into {} (for [l loads :let [s (first (:secs l))] :when (string? s)] [s l]))
           tls-first (first tls-secs)
@@ -1146,7 +1151,9 @@
                             (seg PT_LOAD (:flags l) ss max-page))))
                       (when (seq tls-secs) [(seg PT_TLS PF_R tls-secs tls-align)])
                       (when (seq relro-secs) [(seg PT_GNU_RELRO PF_R relro-secs 1)])
+                      (when gprop [(seg 0x6474e553 PF_R [gprop] (long (:align (by-name gprop))))])
                       [[PT_GNU_STACK (bit-or PF_R PF_W) 0 0 0 0 0]]
+                      (for [n notes] (seg 4 PF_R [n] (long (:align (by-name n)))))
                       (when rv-attrs [[0x70000003 PF_R (.get offset ".riscv.attributes") 0 (alength ^bytes rv-attrs) (alength ^bytes rv-attrs) 1]])))
           entry-va (if (re-matches #"0[xX][0-9a-fA-F]+|[0-9]+" (str entry)) (Long/decode (str entry))
                      (let [g (gsym entry)]

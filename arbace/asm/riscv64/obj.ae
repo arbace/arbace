@@ -666,6 +666,21 @@
                     (swap! *rv* update :attrs (fn [as] (if (some #(= n (first %)) as) (mapv #(if (= n (first %)) [n v] %) as) (conj (vec as) [n v]))))
                     nil)
       "insn" (do (o/emit-insn! ctx form) nil)
+      ;; ELFAsmParser's section shorthands (ParseSectionDirectiveTData, TBSS, ReadOnly), RV5's closing: lld's TLS tests
+      ;; write `.tbss`
+      "tdata" (do (o/section! ctx ".tdata" elf/SHT_PROGBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE elf/SHF_TLS) 0 nil false) nil)
+      "tbss" (do (o/section! ctx ".tbss" elf/SHT_NOBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE elf/SHF_TLS) 0 nil false) nil)
+      "rodata" (do (o/section! ctx ".rodata" elf/SHT_PROGBITS elf/SHF_ALLOC 0 nil false) nil)
+      ;; a section's type by number (ELFAsmParser's ParseSectionArguments: `@0x70000003`, SHT_RISCV_ATTRIBUTES written by hand
+      ;; in lld's attribute tests): the section made as `@progbits`, then given the number
+      ("section" "pushsection")
+      (let [ty (nth (vec args) 2 nil)
+            n (cond (number? ty) ty (and (seq? ty) ('#{at pct} (first ty)) (number? (second ty))) (second ty))]
+        (if-not n
+          :unhandled
+          (let [sec (o/directive! ctx (list* (symbol "asm" h) (first args) (second args) (list 'at 'progbits) (drop 3 args)))]
+            (when (instance? arbace.lang.IAtom sec) (swap! sec assoc :type (long n)))
+            nil)))
       ("word" "long" "4byte") (doseq [e args] (o/emit-value! ctx (o/resolve-expr ctx (data-expr e)) 4))
       ("half" "short" "2byte" "hword") (doseq [e args] (o/emit-value! ctx (o/resolve-expr ctx (data-expr e)) 2))
       ("dword" "quad" "8byte") (doseq [e args] (o/emit-value! ctx (o/resolve-expr ctx (data-expr e)) 8))
@@ -761,6 +776,9 @@
   {:machine EM_RISCV
    :llvm-temp-names true
    :fde-pcrel true
+   ;; .reloc's relocations merged with a section's own by offset, as x86-64's and AArch64's (llvm-mc 23.1.5: a directive at
+   ;; offset 0 before a .uleb128's pair at 1, lld's riscv-reloc-leb128)
+   :reloc-directives-merged true
    :emit-insn! emit-insn!
    :needs-relax? needs-relax?
    :relax! relax!
@@ -791,8 +809,8 @@
 
 (defn run-state
   "The run's starting state from llvm-mc's options."
-  [{:keys [rv64 mattr cpu abi src build-attributes uleb128-reloc align-rvc relax-all] :or {rv64 true uleb128-reloc true align-rvc true}}]
-  (let [s (enc/initial-state rv64 cpu (vec mattr))]
+  [{:keys [rv64 mattr cpu abi src build-attributes uleb128-reloc align-rvc relax-all pic] :or {rv64 true uleb128-reloc true align-rvc true}}]
+  (let [s (cond-> (enc/initial-state rv64 cpu (vec mattr)) pic (assoc :pic true))]
     {:st s :st0 s :arch (isa-string s) :abi abi :src src :uleb128-reloc uleb128-reloc :align-rvc align-rvc :relax-all relax-all
      :attrs (when build-attributes [[5 (isa-string s)]])}))
 
@@ -830,7 +848,9 @@
      :build-attributes (boolean (re-find #"-riscv-add-build-attributes\b" cmd))
      :uleb128-reloc (not (re-find #"-riscv-uleb128-reloc=(0|false)\b" cmd))
      :align-rvc (not (re-find #"-riscv-align-rvc=(0|false)\b" cmd))
-     :relax-all (boolean (re-find #"(^|\s)--?mc-relax-all\b" cmd))}))
+     :relax-all (boolean (re-find #"(^|\s)--?mc-relax-all\b" cmd))
+     ;; llvm-mc's -position-independent (MCObjectFileInfo's PIC: `la` through the GOT, RISCVAsmParser's IsPicEnabled)
+     :pic (boolean (re-find #"(^|\s)--?position-independent\b" cmd))}))
 
 (defn -main
   "object IN.s OUT.o [LLVM-MC-OPTIONS...]: the object written; dump OBJ: Arbace's reader's view."
