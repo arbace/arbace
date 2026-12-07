@@ -1881,21 +1881,31 @@
   function's output; nil when it is not one of them, or elision picks none.
   queue 600j (the host's review batch H, 3): elision as rustc_resolve's resolve_fn_params (late.rs) does it, parameter by
   parameter: a parameter's candidates the distinct regions written at a reference or as a lifetime argument, `'static` among
-  them (record_lifetime_use, late.rs:2389), not a trait object's own region (its object lifetime default: `Box<dyn Fn()>`'s)
-  nor one bound inside the type (a fn pointer's, Fn sugar's); the first parameter with candidates gives the region when it has
-  one, a later one with candidates makes elision fail; a `self` receiver (the first input holding the impl's self type, or the
-  trait's Self) decides alone, by find_lifetime_for_self (late.rs:2590): the one region of its references to Self (`&self`,
-  `&mut self`), none for `self: Box<Self>` (the later parameters then decide), elision failing for two. `'static` is taken
-  whether or not the opaque type captures it"
+  them (record_lifetime_use, late.rs:2389), not one bound inside the type (a fn pointer's, Fn sugar's); the first parameter
+  with candidates gives the region when it has one, a later one with candidates makes elision fail; a `self` receiver decides
+  alone, by find_lifetime_for_self (late.rs:2590): the one region of its references to Self (`&self`, `&mut self`), none for
+  `self: Box<Self>` (the later parameters then decide), elision failing for two. `'static` is taken whether or not the opaque
+  type captures it.
+  queue 600j (the host's review batch I, 3 and 4): the receiver rule only for a function that has a `self` parameter (late.rs:2559,
+  `index == 0 && has_self`: fn_has_self_parameter), the interface's :self-param (core-check's writer makes it false for an
+  impl's associated function without one, as typeck's has-self-param? reads it; where the interface says nothing, the helper's
+  and a trait's functions, the first input holding the impl's self type or the trait's Self, as before): `fn mk(a: Foo<'_>)`
+  of `impl<'x> Foo<'x>` takes its parameter's region; a trait object's own region a candidate when written (`+ '_`, `+ 'b`:
+  a bound region not bound inside), not its default (Box's `'static`, which a written `+ 'static` cannot be told from, or an
+  erased one; a default behind a reference is the reference's region, already a candidate)"
   [path args]
   (when-let [fp (second (re-matches #"(.*)::\{opaque#\d+\}" (str path)))]
     (when-let [f (get (:fns *si*) fp)]
       (let [op (first (filter #(and (seq? %) (= 'opaque (first %)) (= path (second %))) (tree-seq coll? seq (:output f))))
             ins (mapv sty->ty (:inputs f))
-            ;; the elision candidates of a type: its regions but a trait object's own and those bound inside it, in order
+            ;; the elision candidates of a type: its regions but those bound inside it and a trait object's default, in order
             cands (fn [t]
                     (let [acc (java.util.LinkedHashSet.)]
-                      (letfn [(w [x] (cond (and (vector? x) (= :dyn (first x))) (w (second x))
+                      (letfn [(w [x] (cond (and (vector? x) (= :dyn (first x)))
+                                           (do (w (second x))
+                                               ;; (batch I, 4: its own region when written, a bound one not bound inside)
+                                               (let [r (nth x 2 nil)]
+                                                 (when (and (vector? r) (= :re-bound (first r)) (not= :inner (nth r 2 nil))) (.add acc r))))
                                            (region? x) (when-not (= :inner (nth x 2 nil)) (.add acc x))
                                            (map? x) (run! w (vals x))
                                            (coll? x) (run! w x)
@@ -1916,7 +1926,10 @@
                                        (cond (map? x) (run! w (vals x)) (coll? x) (run! w x) :else nil))]
                                (w t))
                              (vec acc)))
-            receiver? (fn [t] (and (or im (:has-self f)) (holds-self? t)))
+            ;; (batch I, 3: has_self, the function's own `self` parameter, by the interface's :self-param where it says false;
+            ;; holds-self? only where it says nothing, the helper's interface and a trait's functions)
+            has-self? (and (or im (:has-self f)) (not (false? (:self-param f))))
+            receiver? (fn [t] (and has-self? (holds-self? t)))
             elision (reduce (fn [el [i t]]
                               (let [ds (cands t)
                                     el (if (seq ds)

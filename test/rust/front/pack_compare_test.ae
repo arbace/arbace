@@ -847,6 +847,61 @@
              (el "x::k::{opaque#0}" [a b]) nil)
       (check "600j negative: the old rule took Box<Self>'s 'x (the first input's first region)"
              (= x (el "x::{impl#0}::b::{opaque#0}" [x a])) false))
+    ;; queue 600j (the host's review batch I, 3 and 4; its rvi3.rs, rvi4.rs, compiled by the pinned rustc): the receiver rule only
+    ;; for a function with a `self` parameter (late.rs:2559's has_self: the interface's :self-param, false for an impl's associated
+    ;; function without one), and a trait object's own region a candidate when written (`+ '_`, `+ 'b`), not its default
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {"x" "Mod" "x::g2" "Fn" "x::g3" "Fn" "x::g4" "Fn" "x::g5" "Fn" "x::g6" "Fn" "x::Foo" "Struct" "x::Bx" "Struct"
+                      "x::{impl#0}" "Impl" "x::{impl#0}::mk" "AssocFn" "x::{impl#0}::mk3" "AssocFn" "x::{impl#0}::mkh" "AssocFn"
+                      "x::{impl#0}::b2" "AssocFn"}}
+          u8t '(prim "u8")
+          fnb '[(trait "core::marker::Sized" [(param -2 "impl")])
+                (trait "core::ops::function::Fn" [(param -2 "impl") (tuple [])])
+                (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [])] (prim "u8"))
+                (type-outlives (param -2 "impl") "'_")]
+          fnd (fn [ins oargs] {:generics [] :parent-count 0 :has-self false :predicates [] :inputs ins :variadic false :safety "Safe" :abi "\"Rust\""
+                               :output oargs})
+          dynf (fn [r] (list 'dyn '(trait "core::ops::function::Fn" [(tuple [])]) '[(proj "core::ops::function::FnOnce::Output" [(tuple [])] (tuple []))] [] r))
+          foo '(adt "x::Foo" [(lt "'x")])
+          foo0 '(adt "x::Foo" [(lt "'^#0")])
+          imp (fn [ins oargs & [sp]] (cond-> (assoc (fnd ins oargs) :parent-count 1) (some? sp) (assoc :self-param sp)))
+          fns {"x::{impl#0}::mk" (imp [foo0] '(opaque "x::{impl#0}::mk::{opaque#0}" [(lt "'x") (lt "'^#0")]) false)
+               "x::{impl#0}::mk3" (imp [(list 'adt "x::Bx" [foo0])] '(opaque "x::{impl#0}::mk3::{opaque#0}" [(lt "'x") (lt "'^#0")]) false)
+               "x::{impl#0}::mkh" (imp [foo0] '(opaque "x::{impl#0}::mkh::{opaque#0}" [(lt "'x") (lt "'^#0")]))
+               "x::{impl#0}::b2" (imp [(list 'adt "x::Bx" [foo]) (list 'ref "'^#0" false u8t)] '(opaque "x::{impl#0}::b2::{opaque#0}" [(lt "'x") (lt "'^#0")]) false)
+               "x::g2" (fnd [(list 'adt "x::Bx" [(dynf "'^#0")])] '(opaque "x::g2::{opaque#0}" [(lt "'^#0")]))
+               "x::g3" (fnd [(list 'adt "x::Bx" [(dynf "'^b")])] '(opaque "x::g3::{opaque#0}" [(lt "'^b")]))
+               "x::g4" (fnd [(list 'adt "x::Bx" [(dynf "'^#0")]) (list 'ref "'^#1" false u8t)] '(opaque "x::g4::{opaque#0}" [(lt "'^#0") (lt "'^#1")]))
+               "x::g5" (fnd [(list 'ref "'^#0" false (dynf "'_"))] '(opaque "x::g5::{opaque#0}" [(lt "'^#0")]))
+               "x::g6" (fnd [(list 'adt "x::Bx" [(dynf "'static")]) (list 'ref "'^#0" false u8t)] '(opaque "x::g6::{opaque#0}" [(lt "'^#0")]))}
+          si {:fns fns
+              :impls {"x::{impl#0}" {:trait nil :self foo :generics '[(lifetime "'x")] :parent-count 0}}
+              :opaques (into {} (for [o (keys fns)] [(str o "::{opaque#0}") fnb]))
+              :adts {"x::Foo" {:generics '[(lifetime "'x")]} "x::Bx" {:generics '[(type "T")]}}}
+          a [:re-bound "'a" :late] b [:re-bound "'b" :late] x [:re-early 0 "'x"]
+          el (fn [o args] (binding [c/*si* si c/*std* sd] (c/ext-opaque-elided o args)))]
+      (check "600j elision (batch I, 3): `fn mk(a: Foo<'_>)` of `impl<'x> Foo<'x>`, no self parameter: its parameter's region, rustc's `+ 'a`"
+             (el "x::{impl#0}::mk::{opaque#0}" [x a]) a)
+      (check "600j elision (batch I, 3): `fn mk3(a: Box<Foo<'_>>)`, no self parameter: its parameter's region"
+             (el "x::{impl#0}::mk3::{opaque#0}" [x a]) a)
+      (check "600j elision (batch I, 3) control: mk where the interface says nothing (the helper's): the first input holding Self, a receiver as before, none"
+             (el "x::{impl#0}::mkh::{opaque#0}" [x a]) nil)
+      (check "600j elision (batch I, 3) negative: `fn b2(a: Box<Foo<'x>>, x: &u8)`, no self parameter: two parameters with regions, none (rustc's error)"
+             (el "x::{impl#0}::b2::{opaque#0}" [x a]) nil)
+      (check "600j elision (batch I, 4): `Box<dyn Fn() + '_>`, the object's written region: rustc's `+ 'a`"
+             (el "x::g2::{opaque#0}" [a]) a)
+      (check "600j elision (batch I, 4): `g3<'b>(b: Box<dyn Fn() + 'b>)`: rustc's `+ 'b`"
+             (el "x::g3::{opaque#0}" [b]) b)
+      (check "600j elision (batch I, 4): g2's fn item type, rustc's `+ 'a` (the object's trait by its path: this fake crate has no names)"
+             (binding [c/*si* si c/*std* sd c/*in-value* false c/*erased-regions* true] (c/print-ty [:fndef "x::g2" []]))
+             "for<'a> fn(x::Bx<(dyn core::ops::function::Fn() + 'a)>) -> impl Fn() -> u8 + 'a {x::g2}")
+      (check "600j elision (batch I, 4) negative: `Box<dyn Fn() + '_>, &u8`: two parameters with regions, none (rustc's error)"
+             (el "x::g4::{opaque#0}" [a b]) nil)
+      (check "600j elision (batch I, 4) control: `&dyn Fn()`, its default the reference's region: one candidate"
+             (el "x::g5::{opaque#0}" [a]) a)
+      (check "600j elision (batch I, 4) control: `Box<dyn Fn()>` (its default 'static, no candidate), &u8: the reference's"
+             (el "x::g6::{opaque#0}" [a]) a))
     ;; queue 600k (s32): a closure's signature deduced from a trait object of the crate's own (its Fn sugar's elided region the
     ;; local `[:re-bound nil 1]`) keeps the object's binder as its late-bound region, which erasure keeps: hashbrown's
     ;; reserve_rehash `&|table, index| ..` for raw.rs' `&dyn Fn(&mut Self, usize) -> u64`, the record's `for<'a> extern
@@ -958,10 +1013,14 @@
              (run {:def "std::thread::current::try_with_current" :def-id "native core std::thread::current::try_with_current"
                    :blocks (blk '(tlsref false "sys::tl::list::DTORS"))})
              [(blk '(tlsref false "sys::tl::list::DTORS")) [[:tlsrefs false]]])
-      (check "600j tls-body negative: a record body's static not nested stays without a symbol, told as a fact"
+      (check "600j tls-body (batch I, 8): a record body's static not nested in its item: its text, rustc's def_path_str (a private static's def path)"
              (run {:def "std::thread::current::try_with_current" :def-id "DefId(1:99 ~ std[1a2b]::thread::current::try_with_current)"
                    :blocks (blk '(tlsref false "std::thread::current::CURRENT"))})
-             [(blk '(tlsref false "std::thread::current::CURRENT")) [[:tlsrefs false]]])
+             [(blk '(tlsref false "std::thread::current::CURRENT" "SYM std::thread::current::CURRENT")) [[:tlsrefs true]]])
+      (check "600j tls-body negative (batch I, 8): a record body's static of another crate than its own stays without a symbol, told as a fact"
+             (run {:def "std::thread::current::try_with_current" :def-id "DefId(1:99 ~ std[1a2b]::thread::current::try_with_current)"
+                   :blocks (blk '(tlsref false "core::x::Y"))})
+             [(blk '(tlsref false "core::x::Y")) [[:tlsrefs false]]])
       (check "600j tls-body negative: a native body is not the program's own (before f22762fd6: no local static of that path)"
              (first (second (run {:def dummy :def-id (str "native core " dummy) :blocks (blk '(tlsref false "VAL"))})))
              [:tlsrefs false])

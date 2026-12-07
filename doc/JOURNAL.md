@@ -30019,3 +30019,41 @@ Which exports change: every crate's, in these spans only, at its next export. Th
 core_check.ae; its content does not depend on the writer: re-keyed, 4a2b0c3d (the base's, kit s32-3's) to 55abe4f9, the
 attributes kept, `bin/rust-front core-attrs` current). The CORE_RAW debug dump (core_check.ae, by hand only)
 still prints the raw bodies with their metadata.
+
+## 2026-12-07: queue 600j, slice 33: the host's review batch I, items 3, 4 and 8 (ext-opaque-elided's has_self and a trait object's written region, tls-body's record bodies)
+
+The host's review batch I (`.tmp/q600/batch-I.md`, slice 33 at 0041e5bdb) judged the rest of 1dc25058d's elision and
+tls-body correct and left three items, fixed on 600j-s33b from origin/600-s33 11827907b (the slice's premerge):
+
+1. Finding 3 (collect.ae, ext-opaque-elided): the receiver rule fired for every impl fn whose first input held the impl's self
+   type, where rustc applies find_lifetime_for_self only `if index == 0 && has_self` (late.rs:2559), has_self the fn's own
+   `self` parameter (fn_has_self_parameter). So `fn mk(a: Foo<'_>)` and `fn mk3(a: Box<Foo<'_>>)` of `impl<'x> Foo<'x>`
+   (`-> impl Fn() -> u8 + '_`, rustc's `+ 'a`, the host's rvi3.rs and rvi4.rs) gave none. has_self is now the interface's
+   :self-param where it says false. No new field: core-check's native writer has written `:self-param false` for an impl's
+   associated function without a `self` parameter since queue 472 (typeck's has-self-param? reads it for method lookup;
+   alloc-check's compare skips it where the helper has none), and kit s32's native interfaces carry it (std-iface-native.edn
+   4,011 times, core-whole-iface-native.edn 2,918, the lib-unit crates' native items and hashbrown's deps interface).
+   std's interface is unaffected: the helper's std-iface.edn writes none and keeps its pin. Where the interface says nothing
+   (the helper's facts, and a trait's functions, for which the native writer writes no :self-param) the old guard stays:
+   the first input holding the impl's self type or the trait's Self.
+2. Finding 4 (collect.ae, the candidates): a trait object's own region is now a candidate when written (`+ '_`, `+ 'b`: a
+   `[:re-bound ..]` not bound inside), not its default (Box's `'static`, which a written `+ 'static` cannot be told from; an
+   erased one). A default behind a reference is the reference's region (sty->ty), already a candidate. `Box<dyn Fn() + '_>`
+   gives rustc's `+ 'a`, `g3<'b>(b: Box<dyn Fn() + 'b>)` `+ 'b`.
+3. Finding 8 (build_run.ae, tls-body): the non-nested branch no longer requires a native body. A record body's text is rustc's
+   def_path_str, a private static's def path (`std::thread::current::CURRENT`), so it gets the symbol too; a static of another
+   crate than the body's stays a false :tlsrefs fact. What remains: a record body naming a re-exported static by a visible
+   path that differs from its def path would mangle that path, a symbol nothing defines (it fails at link, not as a refused
+   body). The run's interface cannot guard it: with-extra-iface merges no statics, and the helper's interface lacks private
+   ones. No measured run has met such a body.
+
+Alternatives considered: for 1, a new `:self-param true` field (the native writer's false already decides every impl fn it
+writes; true would only change the helper's and the trait functions' cases, an interface change for nothing measured), or
+writing :self-param for a trait's functions too (it would also change typeck's method lookup for them, beyond this item).
+
+Checks: pack-compare-test, 362 ok (11 new: 4 for 1, 6 for 2, 1 for 3, and 3's record-body case now expecting the symbol); with
+11827907b's collect.ae and build_run.ae, 8 fail, the fixed cases, and the controls pass (`.tmp/q600j/s33m/pct-oldcode.log`). The
+elided-opaque scan at this tree (`.tmp/q600j/s33m/elscan2.log`, the helper's std-iface first and the native interfaces and
+lib-unit items over it, as a run merges them): the 7 of 39 opaque types whose bounds hold an elided `'_` give the same region as
+kit s32's code, so no export or run text moves. collect.ae is in core-attrs' key and deps-key: both move again, and their
+content does not change (the function only replaces an elided bound's region, and every one answers the same).
