@@ -1700,5 +1700,5 @@ no key moves, RVS20 (a)). New: `arbace/asm/riscv64/{dgen,eval}.ae` (under `arbac
 - **RVS48 Linker relaxation in rv64i's builds.** (a) off in both routes now (llvm-mc's default); (b) at RV9, the relaxed link
   (`+relax`) for AOT beside, the eval taking the relaxed MCInsts from RV6's pass (finalizeRelax's short forms), the survey's §5.3
   differential ("every eval program linked with and without relaxation"). *Recommended: (a) now, (b) at RV9*.
-- **RVS49 The checks in the gate (RV9's fragment).** (a) `bin/rv64i check` (about 25 s, 0.6 GiB) an essential step of the crops
+- **RVS49 The checks in the gate (RV9's fragment).** (a) `bin/rv64i check` (about 45 s, 1.1 GiB peak: the two builds) an essential step of the crops
   tier, `decode-check` (about 1 minute, 1 GiB) and `gen-check` in the full tier; (b) all three essential. *Recommended: (a)*.
