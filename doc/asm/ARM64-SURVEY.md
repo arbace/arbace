@@ -3233,3 +3233,7 @@ deferred. Each was built; none is left classed (the beside rows of encode's `:di
   (`arbace.asm.arm64.eval`) takes the same form: its `ldr` of the entry's label laid out at the entries' AOT places.
 
 After: arm64 read 6,656 pass / 0 / 0, AOT 3,173 / 0 / 0, print 12,671 / 0 / 0 (eval unchanged, 560); the row's completeness 1.0.
+
+Since 2026-12-07 (branch `asm-follow-1207`) the shared linker lays out `.relro_padding` as lld does (RVS74 (a)), refuses an
+STT_GNU_IFUNC on this target (RVS75 (b)), keeps `.eh_frame`'s ZERO terminator (RVS77 (a)) and applies the relocations of non-allocated
+sections (review 613's F1): doc/asm/RISCV64-SURVEY.md, "As built: RVS74, RVS75, RVS77".
