@@ -1429,13 +1429,13 @@ at `e0c7d2d57` (the skeleton) and `5cb572bfd` (both routes running).
   (products and fused sums at 2^emin less and more than the unbounded and the subnormal spacings: tiny after rounding or not by the
   mode; overflow by a hair; exact cancellations; the invalid product with a quiet NaN addend; signed zeros, NaNs and infinities in
   both orders), then 400 random ones (random bits, values near 1, 2^31, 2^63, the subnormals, the largest, values of few bits for
-  ties). 122,016 vectors at the seed 20261207: 50,728 raise NX, 2,450 UF, 4,224 OF, 26 DZ, 13,929 NV.
+  ties). 122,016 vectors at the seed 20261207: 51,530 raise NX, 2,840 UF, 4,339 OF, 176 DZ, 18,387 NV.
 - **`bin/rv64i fp-check [--record] [--no-programs]`** (`test/asm/rv64i-fp/check.bash`): fpref built and run; the driver
   `test/asm/rv64i-fp/go/arbace/rv64ifp` (Go forms, printed by repr/go with `go/arbace/{crt,emu,rv64i}` and built by TamaGo's go)
   runs every vector through fp.ae's functions as fpexec.ae calls them; the vectors' digest and counts held to
   `test/asm/rv64i-fp/results.edn`; the generated programs current; the programs on both routes. **122,016 of 122,016 vectors met.**
   Controls: one vector's expected result altered and one's flags (`-control result|flag`), each failing with 1 vector differing.
-  Mutations of fp.ae tried by hand, each caught: tininess before rounding (132 vectors), RMM as RNE (71), no NaN-boxing (4,567),
+  Mutations of fp.ae tried by hand during development (on the vector sets of the time, 102,816 and 122,016), each caught: tininess before rounding (132 vectors), RMM as RNE (71), no NaN-boxing (4,567),
   -0 and +0 equal in fmin (7), feq signalling on a quiet NaN (365), an exact zero sum +0 under RDN (231), no NV for the invalid
   product with a quiet NaN addend (685), no sign extension of a 32-bit conversion (2,971), the quotient's sticky bit lost (1), a
   quotient too short (1,708). About 15 s with `--no-programs`, 40 s with them, under 1 GiB.
