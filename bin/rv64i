@@ -19,6 +19,17 @@
 #                                                    AOT equal, each by its stated verdict), the forms check over them, the
 #                                                    controls (test/asm/rv64i/controls.txt, each must fail); judged by
 #                                                    test/asm/rv64i/judge.ae against test/asm/rv64i/known.edn
+#   bin/rv64i linux-check                            the Linux layer's numbers (go/arbace/emu/riscv64.ae, rv64i's signal.ae and
+#                                                    thread.ae) recomputed from musl 1.2.6's arch/riscv64 (the pinned tarball,
+#                                                    no fetch) and TamaGo's GOROOT (test/asm/rv64i/linux_check.ae), with the
+#                                                    controls test/asm/controls-rv64i-linux.txt
+#   bin/rv64i go-check [--record] [NAME...]          test/asm/rv64i-go/NAME/main.go built for linux/riscv64 by TamaGo's go and run
+#                                                    on rv64i, judged by NAME/want.txt (--record: from its linux/amd64 run), with
+#                                                    the controls test/asm/controls-rv64i-go.txt (test/asm/rv64i-go/check.bash)
+#   bin/rv64i fp-check [--record]                    the floating point's self-check (RV7, rv7-fp): go/arbace/rv64i/fp.ae's
+#                                                    functions over test/asm/rv64i-fp/ref's exact vectors (held to
+#                                                    test/asm/rv64i-fp/results.edn), its two controls failing, the generated
+#                                                    test/asm/rv64i/fp-*.s current (test/asm/rv64i-fp/check.bash)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -69,5 +80,20 @@ case ${1:-} in
     arbace_tool -m arbace.asm.link build "$1" "$2" - riscv64
     arbace_tool -m arbace.asm.riscv64.eval build "$1" "$2" ;;
   check) shift; exec bash "$root/test/asm/rv64i/check.bash" "$root" "$@" ;;
+  linux-check)
+    # musl 1.2.6's tree from the tarball C's sysroot pins (test/c/corpora.edn's :musl-1.2.6), never fetched here
+    sum=$(sed -n '/:musl-1.2.6/,/:top/s/^ *:sha256 "\(.*\)"/\1/p' "$root/test/c/corpora.edn")
+    cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
+    tb=${CI_MUSL_TARBALL:-$root/.tmp/ci-musl/musl-1.2.6.tar.gz}; [ -f "$tb" ] || tb=$cmain/.tmp/c1/musl/musl-1.2.6.tar.gz
+    [ -f "$tb" ] || { echo "bin/rv64i linux-check: no musl-1.2.6.tar.gz (CI_MUSL_TARBALL)" >&2; exit 1; }
+    m=$dir/musl
+    if [ "$(cat "$m/.pinned" 2>/dev/null)" != "$sum" ]; then
+      echo "$sum  $tb" | sha256sum -c --quiet >&2 || { echo "bin/rv64i linux-check: $tb does not match its pin" >&2; exit 1; }
+      rm -rf "$m"; mkdir -p "$m"; tar -xzf "$tb" -C "$m" musl-1.2.6/arch musl-1.2.6/include musl-1.2.6/src/internal musl-1.2.6/src/signal musl-1.2.6/src/thread
+      echo "$sum" > "$m/.pinned"
+    fi
+    . "$root/bin/lib/host.bash"; exec "$(arbace_host_exe)" "$root/test/asm/rv64i/linux_check.ae" "$root" "$goroot" "$m/musl-1.2.6" --controls ;;
+  go-check) shift; ensure; exec bash "$root/test/asm/rv64i-go/check.bash" "$root" "$exe" "$@" ;;
+  fp-check) shift; exec bash "$root/test/asm/rv64i-fp/check.bash" "$root" "$@" ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d' >&2; exit 2 ;;
 esac
