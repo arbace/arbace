@@ -1,0 +1,256 @@
+;; Converted from overlay/jdk/java.base/java/lang/runtime/SwitchBootstraps.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.lang.runtime)
+
+(import '(java.lang.invoke CallSite ConstantCallSite MethodHandle MethodHandles$Lookup MethodType)
+        '(java.util Objects)
+        '(jdk.internal.constant ConstantUtils)
+        '(jdk.internal.jrt Invokers Invokers$Body)
+        '(sun.invoke.util Wrapper))
+
+(defclass ^:public ^:final SwitchBootstraps
+  (constructor ^:private [this])
+
+  (field ^:private ^:static ^:final ^boolean previewEnabled false)
+
+  (field ^:private ^:static ^:final ^MethodType MT_TYPE_SWITCH
+    (MethodType/methodType Integer/TYPE Object (new Class/1 [Integer/TYPE])))
+
+  (method ^:public ^:static typeSwitch ^CallSite [^MethodHandles$Lookup lookup
+                                                  ^String invocationName ^MethodType invocationType
+                                                  & ^Object/1 labels]
+    (let [^{:tag (Class ?)} selectorType (.parameterType invocationType 0)]
+      (when (or (or (not (== (.parameterCount invocationType) 2))
+                    (not (.equals (.returnType invocationType) Integer/TYPE)))
+                (not (.equals (.parameterType invocationType 1) Integer/TYPE)))
+        (throw (IllegalArgumentException. (java-str "Illegal invocation type " invocationType))))
+      (for-each [l labels] (SwitchBootstraps/verifyLabel l selectorType))
+      (let [^:mutable target (SwitchBootstraps/generateTypeSwitch
+                               selectorType
+                               ^Object/1 (.clone labels)
+                               nil)]
+        (set! target (.asType target invocationType))
+        (ConstantCallSite. target))))
+
+  (method ^:private ^:static verifyLabel ^void [label ^{:tag (Class ?)} selectorType]
+    (when (nil? label) (throw (IllegalArgumentException. "null label found")))
+    (let [^{:tag (Class ?)} labelClass (.getClass label)]
+      (when (and (and (and (not (identical? labelClass Class)) (not (identical? labelClass String)))
+                      (not (identical? labelClass Integer)))
+                 (or (or (and (and (and (not (identical? labelClass Float))
+                                        (not (identical? labelClass Long)))
+                                   (not (identical? labelClass Double)))
+                              (not (identical? labelClass Boolean)))
+                         (and (and (or (.equals selectorType Boolean/TYPE)
+                                       (.equals selectorType Boolean))
+                                   (not (identical? labelClass Boolean)))
+                              (not (identical? labelClass Class))))
+                     (not previewEnabled)))
+        (throw (IllegalArgumentException.
+                 (java-str "label with illegal type found: " (.getClass label)))))))
+
+  (method ^:public ^:static enumSwitch ^CallSite [^MethodHandles$Lookup lookup
+                                                  ^String invocationName ^MethodType invocationType
+                                                  & ^:mutable ^Object/1 labels]
+    (when (or (or (or (or (not (== (.parameterCount invocationType) 2))
+                          (not (.equals (.returnType invocationType) Integer/TYPE)))
+                      (.isPrimitive (.parameterType invocationType 0)))
+                  (not (.isEnum (.parameterType invocationType 0))))
+              (not (.equals (.parameterType invocationType 1) Integer/TYPE)))
+      (throw (IllegalArgumentException. (java-str "Illegal invocation type " invocationType))))
+    (set! labels (.clone labels))
+    (let [^{:tag (Class ?)} enumClass (.parameterType invocationType 0)
+          ^:mutable constantsOnly true
+          len (alength labels)]
+      (loop [^int i 0]
+        (when (< i len)
+          (let [label (aget labels i)]
+            (when (nil? label) (throw (IllegalArgumentException. "null label found")))
+            (let [^{:tag (Class ?)} labelClass (.getClass label)]
+              (cond
+                (identical? labelClass Class)
+                  (do
+                    (when-not (identical? label enumClass)
+                      (throw (IllegalArgumentException.
+                               (java-str "the Class label: "
+                                         label
+                                         ", expected the provided enum class: "
+                                         enumClass))))
+                    (set! constantsOnly false)
+                    (recur (unchecked-inc-int i)))
+                (identical? labelClass String)
+                  (do
+                    (ConstantUtils/validateMemberName (cast String label) true)
+                    (recur (unchecked-inc-int i)))
+                :else
+                  (throw (IllegalArgumentException.
+                           (java-str "label with illegal type found: "
+                                     labelClass
+                                     ", expected label of type either String or Class"))))))))
+      (let [^:mutable ^MethodHandle target nil]
+        (if (and (> (alength labels) 0) constantsOnly)
+            (let [general (SwitchBootstraps/generateTypeSwitch enumClass labels enumClass)
+                  ls labels]
+              (set! target
+                    (Invokers/handle MT_TYPE_SWITCH
+                                     (lambda Invokers$Body [^Object/1 a]
+                                       (let [value (aget a 0)]
+                                         (if (nil? value)
+                                             (Integer/valueOf -1)
+                                             (let [^int restart (cast Integer (aget a 1))]
+                                               (if (not (== restart 0))
+                                                   (.invokeWithArguments
+                                                     general
+                                                     (new Object/1 [value restart]))
+                                                   (let [name (.name (cast Enum value))]
+                                                     (loop [^int i 0]
+                                                       (if (< i (alength ls))
+                                                           (if (.equals (aget ls i) name)
+                                                               (return i)
+                                                               (recur (unchecked-inc-int i)))
+                                                           nil))
+                                                     (alength ls))))))))))
+            (set! target (SwitchBootstraps/generateTypeSwitch enumClass labels enumClass)))
+        (set! target (.asType target invocationType))
+        (ConstantCallSite. target))))
+
+  (method ^:private ^:static generateTypeSwitch ^MethodHandle [^{:tag (Class ?)} selectorType
+                                                               ^Object/1 labels
+                                                               ^{:tag (Class ?)} enumClass]
+    (Invokers/handle MT_TYPE_SWITCH
+                     (lambda Invokers$Body [^Object/1 a]
+                       (let [sel (aget a 0)
+                             ^int restart (cast Integer (aget a 1))]
+                         (Objects/checkIndex restart (unchecked-add-int (alength labels) 1))
+                         (if (nil? sel)
+                             (Integer/valueOf -1)
+                             (do
+                               (loop [^int idx restart]
+                                 (if (< idx (alength labels))
+                                     (if (SwitchBootstraps/matches
+                                           selectorType
+                                           (aget labels idx)
+                                           sel
+                                           enumClass)
+                                         (return idx)
+                                         (recur (unchecked-inc-int idx)))
+                                     nil))
+                               (alength labels)))))))
+
+  (method ^:private ^:static matches ^boolean [^{:tag (Class ?)} selectorType caseLabel sel
+                                               ^{:tag (Class ?)} enumClass]
+    (if-instance [^{:tag (Class ?)} classLabel caseLabel]
+      (cond
+        (SwitchBootstraps/isNotValidPair selectorType caseLabel) false
+        (SwitchBootstraps/unconditionalExactnessCheck selectorType classLabel) true
+        (.isPrimitive classLabel)
+          (cond
+            (and (not (.isPrimitive selectorType))
+                 (not (Wrapper/isWrapperNumericOrBooleanType selectorType)))
+              (.isInstance (.wrapperType (Wrapper/forBasicType classLabel)) sel)
+            (not (SwitchBootstraps/unconditionalExactnessCheck
+                   (Wrapper/asPrimitiveType selectorType)
+                   classLabel))
+              (let [^{:tag (Class ?)} from (Wrapper/asPrimitiveType selectorType)
+                    ^:mutable ^Object n nil]
+                (if-instance [^Number num sel]
+                  (cond
+                    (identical? from Long/TYPE) (set! n (.longValue num))
+                    (identical? from Float/TYPE) (set! n (.floatValue num))
+                    (identical? from Double/TYPE) (set! n (.doubleValue num))
+                    :else (set! n (.intValue num)))
+                  (if (or (or (identical? from Long/TYPE) (identical? from Float/TYPE))
+                          (identical? from Double/TYPE))
+                      (return false)
+                      (if-instance [^Character c sel] (set! n (int (.charValue c))) (return false))))
+                (SwitchBootstraps/exact from classLabel n))
+            :else true)
+        :else (.isInstance classLabel sel))
+      (if-instance [^String stringLabel caseLabel]
+        (if (some? enumClass)
+            (if-instance [^{:tag (Enum ?)} e sel]
+              (if (identical? (.getDeclaringClass e) enumClass)
+                  (.equals (.name e) stringLabel)
+                  false)
+              false)
+            (.equals stringLabel sel))
+        (if-instance [^Integer integerLabel caseLabel]
+          (let [^:mutable ^int v 0]
+            (if-instance [^Number num sel]
+              (set! v (.intValue num))
+              (if-instance [^Character c sel] (set! v (.charValue c)) (return false)))
+            (== v integerLabel))
+          (if (or (or (or (instance? Long caseLabel) (instance? Float caseLabel))
+                      (instance? Double caseLabel))
+                  (instance? Boolean caseLabel))
+              (.equals caseLabel sel)
+              (throw (InternalError. (java-str "Unsupported label type: " (.getClass caseLabel)))))))))
+
+  (method ^:private ^:static exact ^boolean [^:mutable ^{:tag (Class ?)} from ^{:tag (Class ?)} to n]
+    (when (or (or (identical? from Byte/TYPE) (identical? from Short/TYPE))
+              (identical? from Character/TYPE))
+      (set! from Integer/TYPE))
+    (cond
+      (identical? from Integer/TYPE)
+        (let [^int i (cast Integer n)]
+          (when (identical? to Byte/TYPE) (return (ExactConversionsSupport/isIntToByteExact i)))
+          (when (identical? to Short/TYPE) (return (ExactConversionsSupport/isIntToShortExact i)))
+          (when (identical? to Character/TYPE)
+            (return (ExactConversionsSupport/isIntToCharExact i)))
+          (when (identical? to Float/TYPE) (return (ExactConversionsSupport/isIntToFloatExact i))))
+      (identical? from Long/TYPE)
+        (let [^long l (cast Long n)]
+          (when (identical? to Byte/TYPE) (return (ExactConversionsSupport/isLongToByteExact l)))
+          (when (identical? to Short/TYPE) (return (ExactConversionsSupport/isLongToShortExact l)))
+          (when (identical? to Character/TYPE)
+            (return (ExactConversionsSupport/isLongToCharExact l)))
+          (when (identical? to Integer/TYPE) (return (ExactConversionsSupport/isLongToIntExact l)))
+          (when (identical? to Float/TYPE) (return (ExactConversionsSupport/isLongToFloatExact l)))
+          (when (identical? to Double/TYPE)
+            (return (ExactConversionsSupport/isLongToDoubleExact l))))
+      (identical? from Float/TYPE)
+        (let [^float f (cast Float n)]
+          (when (identical? to Byte/TYPE) (return (ExactConversionsSupport/isFloatToByteExact f)))
+          (when (identical? to Short/TYPE) (return (ExactConversionsSupport/isFloatToShortExact f)))
+          (when (identical? to Character/TYPE)
+            (return (ExactConversionsSupport/isFloatToCharExact f)))
+          (when (identical? to Integer/TYPE) (return (ExactConversionsSupport/isFloatToIntExact f)))
+          (when (identical? to Long/TYPE) (return (ExactConversionsSupport/isFloatToLongExact f))))
+      (identical? from Double/TYPE)
+        (let [^double d (cast Double n)]
+          (when (identical? to Byte/TYPE) (return (ExactConversionsSupport/isDoubleToByteExact d)))
+          (when (identical? to Short/TYPE)
+            (return (ExactConversionsSupport/isDoubleToShortExact d)))
+          (when (identical? to Character/TYPE)
+            (return (ExactConversionsSupport/isDoubleToCharExact d)))
+          (when (identical? to Integer/TYPE)
+            (return (ExactConversionsSupport/isDoubleToIntExact d)))
+          (when (identical? to Long/TYPE) (return (ExactConversionsSupport/isDoubleToLongExact d)))
+          (when (identical? to Float/TYPE)
+            (return (ExactConversionsSupport/isDoubleToFloatExact d)))))
+    (throw (InternalError. (java-str "no exactness test from " from " to " to))))
+
+  (method ^:private ^:static isNotValidPair ^boolean [^{:tag (Class ?)} selectorType caseLabel]
+    (or (and (and (identical? selectorType Boolean/TYPE) (not (identical? caseLabel Boolean/TYPE)))
+             (not (identical? caseLabel Boolean)))
+        (and (and (not (identical? selectorType Boolean/TYPE)) (.isPrimitive selectorType))
+             (or (identical? caseLabel Boolean/TYPE) (identical? caseLabel Boolean)))))
+
+  (method ^:private ^:static unconditionalExactnessCheck ^boolean [^{:tag (Class ?)} selectorType
+                                                                   ^{:tag (Class ?)} targetType]
+    (let [selectorWrapper (Wrapper/forBasicType selectorType)
+          targetWrapper (Wrapper/forBasicType targetType)]
+      (cond
+        (and (.isPrimitive selectorType) (.equals targetType (.wrapperType selectorWrapper))) true
+        (or (.equals selectorType targetType)
+            (and (and (.isPrimitive targetType) (.isPrimitive selectorType))
+                 (and (.isStrictSubRangeOf selectorWrapper targetWrapper)
+                      (not (or (or (and (.equals selectorType Byte/TYPE)
+                                        (.equals targetType Character/TYPE))
+                                   (and (.equals selectorType Integer/TYPE)
+                                        (.equals targetType Float/TYPE)))
+                               (and (.equals selectorType Long/TYPE)
+                                    (or (.equals targetType Double/TYPE)
+                                        (.equals targetType Float/TYPE))))))))
+          true
+        :else false))))
