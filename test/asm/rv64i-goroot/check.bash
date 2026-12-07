@@ -12,6 +12,9 @@
 # --verify the builds' digests are held to it (Go's toolchain is deterministic: the builds must be byte for byte the pinned ones, from a
 # cold build cache and from any checkout; GOROOT is /root/tamago-go's path in them). No riscv64 CPU is needed or used: the reference is the test's own standard (the golden .out,
 # status 0), else gc's amd64 run on this host (one.bash).
+# The harness's own test (no rv64i): RV64I_GOROOT_TARGET=amd64 builds the programs for amd64 and RV64I=a plain runner (test/asm/rv64i-goroot/
+# plain.bash: `plain.bash run --stats EXE ARG...` runs EXE), in a checkout copy (RV64I_GOROOT_W a scratch work directory): every row
+# then passes or is gc's own (class :gc-amd64), the plumbing run end to end; never recorded into the checkout.
 set -uo pipefail
 root=$1 rv64i=$2; shift 2
 rec= only= from=1 count= jobs=3 keep= resume= bonly= verify=
@@ -30,7 +33,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 export GOROOT=${ARBACE_GOROOT:?TamaGo go1.27.1 (ARBACE_GOROOT)} RV64I=$rv64i
-export W=$root/.tmp/rv64i/goroot GOCACHE=${RV64I_GOCACHE:-$root/.tmp/rv64i/gocache}
+export W=${RV64I_GOROOT_W:-$root/.tmp/rv64i/goroot} GOCACHE=${RV64I_GOCACHE:-$root/.tmp/rv64i/gocache}
 mkdir -p "$W" "$GOCACHE"
 genv=(GOROOT="$GOROOT" GOTOOLCHAIN=local GOFLAGS= GOENV=off GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 GOOS=linux GOCACHE="$GOCACHE")
 # std's export data as Go's test driver lists it (stdlibImportcfg), for linux/riscv64 (the programs) and linux/amd64 (the reference)
@@ -45,7 +48,7 @@ export TAGS
 # the built programs kept (W/built/KEY): KEY the hash of the Go tree's pin (seed/goroot.sha256, VERSION), the corpus's ($GOROOT/test's
 # pin, goi's linux record) and one.bash, which builds them; other keys' directories removed; RV64I_GOROOT_NOCACHE=1 builds them all
 if [ -z "${RV64I_GOROOT_NOCACHE:-}" ]; then
-  key=$(cat "$root/seed/goroot.sha256" "$root/seed/goroot-test.sha256" "$GOROOT/VERSION" "$root/test/goi/check-linux-amd64.edn" "$root/test/asm/rv64i-goroot/one.bash" | sha256sum | cut -c1-20)
+  key=$({ cat "$root/seed/goroot.sha256" "$root/seed/goroot-test.sha256" "$GOROOT/VERSION" "$root/test/goi/check-linux-amd64.edn" "$root/test/asm/rv64i-goroot/one.bash"; echo "${RV64I_GOROOT_TARGET:-}"; } | sha256sum | cut -c1-20)
   for o in "$W"/built/*; do [ -e "$o" ] && [ "$o" != "$W/built/$key" ] && rm -rf "$o"; done
   export RV64I_GOROOT_BUILT=$W/built/$key
 fi
@@ -118,5 +121,5 @@ if [ "$r4" = timeout ]; then echo "control goroot-4: fails as it must (rv64i spi
 else echo "FAIL: control goroot-4: rv64i spinning on the CPU under RV64I_GOROOT_TMO=2: ${r4:-no row}, not timeout"; rules=1; fi
 . "$root/bin/lib/tools.bash"
 arbace_tool -e "(do (load-file \"$root/test/asm/rv64i-goroot/judge.ae\") nil)" \
-  -e "(asm.rv64i-goroot/main \"$root\" \"$W/results.tsv\" \"${rec:-}\" \"${partial:-}\")" || exit 1
+  -e "(asm.rv64i-goroot/main \"$root\" \"$W\" \"$W/results.tsv\" \"${rec:-}\" \"${partial:-}\")" || exit 1
 [ $rules = 0 ]

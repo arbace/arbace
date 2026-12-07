@@ -46,15 +46,25 @@ go_tool() {
   local n=$1 d=$td/$1 g=$gw/$1 pkg tool dest srcp vn vdir vpat work b id files fpaths args x o side st nrun=0 t0=$SECONDS ins tot=0 exe
   local tl=() bn bdir bpkg bover kind spec file rp rpkg
   rm -rf "$g"; mkdir -p "$g/r0"
-  for side in "${sides[@]}"; do mkdir -p "$g/bin-$side"; done
+  # both builds always: the riscv64 tools are what rv64i runs (pinned by want/tools.sha256: Go's builds are deterministic), the amd64
+  # ones the native reference
+  for side in rv64i native; do mkdir -p "$g/bin-$side"; done
   while read -r pkg; do
     case $pkg in ''|'#'*) continue ;; esac
     tool=${pkg##*/}; tl+=("$tool")
-    for side in "${sides[@]}"; do
+    for side in rv64i native; do
       goenv "$(archof $side)" "$goroot/bin/go" build -trimpath -o "$g/bin-$side/$tool" "$pkg" > "$g/build.log" 2>&1 \
         || { echo "FAIL: rv64i go-check: $n: go build $pkg ($side): $(head -c 300 "$g/build.log")"; return 1; }
     done
   done < "$d/tool"
+  # the riscv64 tools' digests: recorded with the wants, held to them after
+  (cd "$g/bin-rv64i" && sha256sum -- * | sed 's/^\([0-9a-f]*\)  /\1  riscv64\//') > "$g/tools.sha256"
+  if [ -n "$rec" ]; then mkdir -p "$d/want"; cp "$g/tools.sha256" "$d/want/tools.sha256"; fi
+  if ! cmp -s "$g/tools.sha256" "$d/want/tools.sha256"; then
+    echo "FAIL: rv64i go-check: $n: the riscv64 tools built differ from want/tools.sha256: $(diff "$d/want/tools.sha256" "$g/tools.sha256" 2>&1 | head -4 | tr '\n' ' ' | head -c 300)"; return 1
+  fi
+  # the control go-t: the pinned list with one digest changed differs from the builds
+  if sed '1s/^./0/;1s/^00/01/' "$d/want/tools.sha256" | cmp -s - "$g/tools.sha256"; then echo "FAIL: control go-t: $n: a changed tool digest passes"; return 1; fi
   ln -s "$goroot" "$g/r0/goroot"
   while read -r dest srcp; do
     case $dest in ''|'#'*) continue ;; esac
@@ -114,7 +124,7 @@ go_tool() {
     done < "$d/ref"
   fi
   for side in "${sides[@]}"; do cp -a "$g/r0" "$g/$side"; mkdir -p "$g/$side/.out"; done
-  [ -n "$rec" ] && { rm -rf "$d/want"; mkdir -p "$d/want"; }
+  [ -n "$rec" ] && { cp "$d/want/tools.sha256" "$g/keep.sha256"; rm -rf "$d/want"; mkdir -p "$d/want"; cp "$g/keep.sha256" "$d/want/tools.sha256"; }
   while read -r id files args; do
     case $id in ''|'#'*) continue ;; esac
     nrun=$((nrun + 1))
@@ -171,6 +181,7 @@ go_tool() {
     if [ -n "$nonly" ]; then x="native only"; else x="${ins:-?} instructions on rv64i"; fi
     echo "rv64i go-check: $n/$id: as wanted (status $(cat "$g/native/.out/$id.status"); $x)"
   done < "$d/runs"
+  echo "control go-t: $n: fails as it must (the pinned tool digests with one changed differ from the builds)"
   echo "rv64i go-check: $n: $nrun runs, $tot instructions on rv64i, $((SECONDS - t0)) s"
   return $bad
 }

@@ -3,7 +3,7 @@
 # AR24, the model):
 #   one.bash PROGRAM
 # with RV64I (rv64i's driver: `RV64I run --stats EXE [ARG...]`, the last line of its stderr `rv64i: N instructions in ...`), GOROOT
-# (TamaGo's go1.27.1, its test/ the corpus), W (the work directory: W/importcfg and W/importcfg.amd64, std's export data for
+# (TamaGo's go1.27.1, its test/ the corpus), W (the work directory, RV64I_GOROOT_W of check.bash: W/importcfg and W/importcfg.amd64, std's export data for
 # linux/riscv64 and linux/amd64 as Go's test driver lists it), GOCACHE and RV64I_GOROOT_TMO (rv64i's budget in seconds of CPU
 # time, default 120) in the environment. PROGRAM (a run, rundir, buildrundir or runindir test) is built for linux/riscv64 as
 # cmd/internal/testdir builds it (go tool compile and link with the driver's flags; go build for a run with flags or arguments; go
@@ -61,6 +61,9 @@ done < <(awk '/^package /{exit} /^\/\/go:build /{print}' "$g")
 build() {
   local arch=$1 bt=$t/$1 icfg dir=$GOROOT/test
   mkdir -p "$bt"; bexe=$bt/a.exe brdir=$GOROOT/test
+  # RV64I_GOROOT_TARGET: the harness's own test (check.bash's header): the "riscv64" build targets another architecture (amd64) and
+  # RV64I is a plain runner of it, so the plumbing (classes, records, controls, rules) runs without rv64i
+  [ "$arch" = riscv64 ] && arch=${RV64I_GOROOT_TARGET:-riscv64}
   icfg=$W/importcfg; [ "$arch" = riscv64 ] || icfg=$W/importcfg.$arch
   local ge; ge=$(genv "$arch" "$([ "$arch" = amd64 ] && echo 1)")
   case $kind in
