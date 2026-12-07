@@ -77,7 +77,8 @@
 
     ^{:tag bool :doc "restart is a system call a signal interrupted (-ERESTARTSYS, RV7 review 612 F2) whose signal is pending: its delivery
 restarts it (the handler's SA_RESTART: pc back at the svc, x0 restartX0, the call's first argument) or makes it -EINTR\n"} restart
-    ^{:tag uint64} restartX0))
+    ^{:tag uint64} restartX0
+    ^{:tag (* vforkChild) :doc "child is the vfork child's state while this CPU is one (proc.go; RV9+), else nil\n"} child))
 
 
 (go/type cached (struct
@@ -112,7 +113,7 @@ restarts it (the handler's SA_RESTART: pc back at the svc, x0 restartX0, the cal
 
 
 
-(go/var (values ^{:tag string :doc "the injected faults (A64I_INJECT=FAMILY:FLAG, the negative controls): after each instruction of the family, the flag\n(n, z, c, v) flipped, (x) the destination register's lowest bit, (f) FPSR's IOC, (q) FPSR's QC, (r) FPCR's RMode's low bit or\n(a) after msr fpcr the written FEAT_AFP bits 0-2 kept, as before ARS71 (a), or (h, any family: simdhalf's fz16) FPCR.FZ16's input flush skipped, or (d, any family: fp's fz) FPCR.FZ's\ninput flush skipped, or (m, any family: clearMonitor) the exclusive monitor kept across an exception and a thread's quantum, or (o, any family) arm64's open\nflags passed to crt untranslated, or (k, any family) mkdirat's directory descriptor taken as AT_FDCWD, or (t, any family)\nAT_SYMLINK_NOFOLLOW dropped from fchmodat2, fchownat and utimensat and pselect6's nfds taken as 0, or (w, any family: Fetch) a\ndecoded instruction run whatever the word now at its address, or (g, any family: Fetch) the last fetched page's bytes kept across\nthe address space's flushes (ARS44: the lockstep's controls; q, a: queue 276; h: queue 280; d: queue 282; m: queue 308; o: queue 309;\nk, t: queue 314; w, g: queue 303); RV7's fixes of review 612: (y, any family) crt's host reads and writes holding the scheduler's\nbaton again (F1), (i, any family) a sent signal interrupting no wait (F2), (3, any family) the calls F3 added ENOSYS again\n"} injFamily ^string injFlag))
+(go/var (values ^{:tag string :doc "the injected faults (A64I_INJECT=FAMILY:FLAG, the negative controls): after each instruction of the family, the flag\n(n, z, c, v) flipped, (x) the destination register's lowest bit, (f) FPSR's IOC, (q) FPSR's QC, (r) FPCR's RMode's low bit or\n(a) after msr fpcr the written FEAT_AFP bits 0-2 kept, as before ARS71 (a), or (h, any family: simdhalf's fz16) FPCR.FZ16's input flush skipped, or (d, any family: fp's fz) FPCR.FZ's\ninput flush skipped, or (m, any family: clearMonitor) the exclusive monitor kept across an exception and a thread's quantum, or (o, any family) arm64's open\nflags passed to crt untranslated, or (k, any family) mkdirat's directory descriptor taken as AT_FDCWD, or (t, any family)\nAT_SYMLINK_NOFOLLOW dropped from fchmodat2, fchownat and utimensat and pselect6's nfds taken as 0, or (w, any family: Fetch) a\ndecoded instruction run whatever the word now at its address, or (g, any family: Fetch) the last fetched page's bytes kept across\nthe address space's flushes (ARS44: the lockstep's controls; q, a: queue 276; h: queue 280; d: queue 282; m: queue 308; o: queue 309;\nk, t: queue 314; w, g: queue 303); RV7's fixes of review 612: (y, any family) crt's host reads and writes holding the scheduler's\nbaton again (F1), (i, any family) a sent signal interrupting no wait (F2), (3, any family) the calls F3 added ENOSYS again; RV9+: (p, any family) a process's clone ENOSYS again\n"} injFamily ^string injFlag))
 
 
 
@@ -121,8 +122,8 @@ restarts it (the handler's SA_RESTART: pc back at the svc, x0 restartX0, the cal
 
 ^{:go/end 93} (go/func Inject "Inject sets the injected fault from \"FAMILY:FLAG\".\n" ^error [^string s]
   ^{:go/breaks [4]} (let [(values f g ok) (strings/Cut s ":")]
-    (when (or (not ok) (not (strings/Contains "nzcvxfqrahdmoktwgyi3" g)) (!= (len g) 1))
-      (return (fmt/Errorf "A64I_INJECT: FAMILY:n|z|c|v|x|f|q|r|a|h|d|m|o|k|t|w|g|y|i|3, not %q" s)))
+    (when (or (not ok) (not (strings/Contains "nzcvxfqrahdmoktwgyi3p" g)) (!= (len g) 1))
+      (return (fmt/Errorf "A64I_INJECT: FAMILY:n|z|c|v|x|f|q|r|a|h|d|m|o|k|t|w|g|y|i|3|p, not %q" s)))
 
     (set! (values injFamily injFlag) (values f g))
     (set! (values injWord injGen) (values (== g "w") (== g "g")))
@@ -417,12 +418,14 @@ restarts it (the handler's SA_RESTART: pc back at the svc, x0 restartX0, the cal
   (if (not strace)
     (let [x0 (aget (.-X c) 0)]
       (.svcCall c)
+      (.hostSignals c)
       (.restartable c x0)
       (set! (.-SysX0 c) (aget (.-X c) 0)))
     (let [n (aget (.-X c) 8)
           args (lit (array 6 uint64) (aget (.-X c) 0) (aget (.-X c) 1) (aget (.-X c) 2) (aget (.-X c) 3) (aget (.-X c) 4) (aget (.-X c) 5))
           (values s _) (emu/SyscallA64 (conv int n))]
       (.svcCall c)
+      (.hostSignals c)
       (.restartable c (aget args 0))
       (set! (.-SysX0 c) (aget (.-X c) 0))
       (let [r (fmt/Sprintf "%#x" (aget (.-X c) 0))]
@@ -457,6 +460,23 @@ restarts it (the handler's SA_RESTART: pc back at the svc, x0 restartX0, the cal
         (aset (.-X c) 0 enosys)
         (return))
 
+      ;; RV9+: /proc/self/exe is the program's executable, not the driver's (proc.go's selfExe): readlink names it, the other
+      ;; calls that take a path open it
+      (when (!= selfExe "")
+        (when (== (.-Name s) "readlinkat")
+          (when [(values r ok) (.readSelfExe c args)] ok
+            (aset (.-X c) 0 (conv uint64 r))
+            (return)))
+
+        (when [idx (aget emu/TmpPathArgs (.-Name s))] (> (len idx) 0)
+          (when [restore (.mapSelf c (addr args) idx)] (!= restore nil)
+            (defer (restore)))))
+
+      ;; RV9+: the process calls (proc.go): wait4, waitid, a child's kill, a vfork child's own
+      (when [(values r ok) (.procCall c (.-Name s) args)] ok
+        (aset (.-X c) 0 (conv uint64 r))
+        (return))
+
       (switch (.-Name s)
         (case ["rt_sigaction"]
           ;; AR19: the dispositions, signals' masks and alternate stacks (thread.go); AR20: delivered (signal.go)
@@ -469,14 +489,19 @@ restarts it (the handler's SA_RESTART: pc back at the svc, x0 restartX0, the cal
           (aset (.-X c) 0 (conv uint64 (.sigaltstack c (aget args 0) (aget args 1))))
           (return))
         (case ["clone"]
-          ;; AR19: a thread (thread.go); a process (fork) stays refused
-          (aset (.-X c) 0 (conv uint64 (.clone c (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4))))
+          ;; AR19: a thread (thread.go); RV9+: a process that shares the memory (vfork, os/exec's) a vfork child (proc.go)
+          (if (and (== (bit-and (aget args 0) procCloneThread) 0) (!= (.-Procs (.-K c)) nil))
+            (aset (.-X c) 0 (conv uint64 (.spawnChild c (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4))))
+            (aset (.-X c) 0 (conv uint64 (.clone c (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4)))))
+          (return))
+        (case ["execve"]
+          (aset (.-X c) 0 (conv uint64 (.execve c args)))
           (return))
         (case ["rt_sigreturn"]
           ;; AR20: the signal frame restored (signal.go); x0 is the frame's
           (.sigreturn c)
           (return))
-        (case ["clone3" "execve" "rseq" "set_robust_list"]
+        (case ["clone3" "rseq" "set_robust_list"]
           ;; clone3 (callers fall back on clone), exec, rseq, the robust
           ;; futex list
           (aset (.-X c) 0 enosys)

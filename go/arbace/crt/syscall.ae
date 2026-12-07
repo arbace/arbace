@@ -138,6 +138,10 @@ thread stopped): its bytes, the count done and the error, done closed at its end
     ^{:tag bool :doc "SyncIO makes every host read and write synchronous again, holding the baton (an injected fault: rv64i's control of\nRV7's fix, review 612 F1).\n"} SyncIO
     ^{:tag (map any (chan bool)) :doc "ioTail is each host object's last ioOp's done (startIO): its ops run in the order the threads asked for them.\n"} ioTail
     ^{:tag bool} inChild
+    ^{:tag (chan bool) :doc "Wake, when not nil (rv64i's and a64i's child processes, RV9+), ends a thread's wait early as Interrupt does: a host
+signal for the machine (emu's WatchSignals) sends on it, so a sleep, a timed futex wait or a host I/O wait returns interrupted and
+the machine delivers the signal at the call's end. ci never sets it.
+"} Wake
     ^{:tag (map int (* childProc))} procs
     ^{:tag int} nextFake
     ^{:line 99 :tag time/Time} start))
@@ -587,6 +591,31 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (return 0)))
       (case [72]
         (return (.fcntl s (fdArg a1) (conv int (conv int32 a2)) a3)))
+      (case [73] ; flock (RV9+: the go command's cache locks its files): the host's flock on the file; a blocking lock tried without
+        ;; blocking, the other threads running and a short wait between tries, a signal ending the wait (-ERESTARTSYS)
+        (let [of (.getIO s (fdArg a1))]
+          (when (== of nil)
+            (return (- eBADF)))
+
+          (when (== (.-f of) nil)
+            (return (- eINVAL)))
+
+          (let [how (conv int (conv int32 a2))
+                fd (conv int (.Fd (.-f of)))]
+            (while true
+              (let [err (syscall/Flock fd (bit-or how syscall/LOCK_NB))]
+                (when (== err nil)
+                  (return 0))
+
+                (when (or (!= err syscall/EWOULDBLOCK) (!= (bit-and how syscall/LOCK_NB) 0))
+                  (return (eno err)))
+
+                (when (or (.interrupted s) (.woke s))
+                  (return (- ERestartSys)))
+
+                (.Yield s)
+                (when (.nap s (* 2 time/Millisecond))
+                  (return (- ERestartSys))))))))
       (case [74 75] ; fsync, fdatasync
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
@@ -982,6 +1011,34 @@ on the same host object (ioTail), so the host sees them in the order the threads
 (go/const ^{:tag time/Duration :val 200000 :doc "ioSlice is a waiting host op's real wait between two looks, when no other thread is runnable.\n"} ioSlice (* 200 time/Microsecond))
 
 
+(go/method nap "nap is a real wait of d, ended early by Wake (RV9+): true when Wake ended it.\n" ^bool [^{:tag (* Sys)} s ^time/Duration d]
+  (when (== (.-Wake s) nil)
+    (time/Sleep d)
+    (return false))
+
+  (when (<= d 0)
+    (return false))
+
+  (let [tm (time/NewTimer d)]
+    (defer (.Stop tm))
+    (select
+      (case (<! (.-C tm))
+        (return false))
+      (case (<! (.-Wake s))
+        (return true)))))
+
+
+(go/method woke "woke is whether Wake has fired since the last look (RV9+), consumed.\n" ^bool [^{:tag (* Sys)} s]
+  (when (== (.-Wake s) nil)
+    (return false))
+
+  (select
+    (case (<! (.-Wake s))
+      (return true))
+    (default
+      (return false))))
+
+
 (go/method awaitIO "awaitIO waits for op as epollWait waits (rv64i's and a64i's poller): the other runnable threads run (Yield), else a real
 wait of ioSlice; true at op's end, false when intr and a signal interrupted the wait (Interrupt's mark consumed).
 " ^bool [^{:tag (* Sys)} s ^{:tag (* ioOp)} op ^bool intr]
@@ -993,7 +1050,7 @@ wait of ioSlice; true at op's end, false when intr and a signal interrupted the 
           (return true))
         (default))
 
-      (when (and intr (.interrupted s))
+      (when (and intr (or (.interrupted s) (.woke s)))
         (return false))
 
       (.Yield s)

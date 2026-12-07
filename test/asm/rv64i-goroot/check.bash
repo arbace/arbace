@@ -49,6 +49,9 @@ for a in riscv64 amd64; do
 done
 TAGS="$(cd "$W" && env "${genv[@]}" GOARCH=riscv64 "$GOROOT/bin/go" list -f '{{join context.ReleaseTags " "}} {{join context.ToolTags " "}}' runtime) linux riscv64 gc test_run"
 export TAGS
+# the guest's GOROOT (RV9+): the go command and its tools for linux/riscv64, which the programs that run go run on rv64i
+export RV64I_GUEST_GOROOT=${RV64I_GUEST_GOROOT:-$(GUEST_GOROOT_GOCACHE=$GOCACHE bash "$root/bin/lib/rv64i/guest-goroot.bash" "$root" riscv64)}
+mkdir -p "$W/guest-config/go/telemetry"; echo off > "$W/guest-config/go/telemetry/mode"
 # the built programs kept (W/built/KEY): KEY the hash of the Go tree's pin (seed/goroot.sha256, VERSION), the corpus's ($GOROOT/test's
 # pin, goi's linux record) and one.bash, which builds them; other keys' directories removed; RV64I_GOROOT_NOCACHE=1 builds them all
 if [ -z "${RV64I_GOROOT_NOCACHE:-}" ]; then

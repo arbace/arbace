@@ -12,6 +12,7 @@
     ^{:line 12} [strconv "strconv"]
     ^{:line 13} [strings "strings"]
     ^{:line 14} [time "time"]
+    [filepath "path/filepath"]
 
     ^{:line 16} [a64i "arbace/a64i"]
     ^{:line 17} [crt "arbace/crt"]
@@ -33,7 +34,10 @@
         (fmt/Println c)))
     (case ["run"]
       (let [args (subslice os/Args 2)
-          (values stats cover forms) (values false "" "")]
+          (values stats cover forms) (values false "" "")
+          ;; RV9+: an execve's new image (emu's Procs.Exec): --exec PATH (the executable; the arguments that follow are its whole
+          ;; argv), --sigign MASK (the signals it starts ignoring)
+          exec ""]
         (while (and (> (len args) 0) (strings/HasPrefix (aget args 0) "--"))
           (switch
             (case [(== (aget args 0) "--stats")]
@@ -42,6 +46,15 @@
               (set! (values cover args) (values (aget args 1) (subslice args 2))))
             (case [(and (== (aget args 0) "--forms") (> (len args) 1))]
               (set! (values forms args) (values (aget args 1) (subslice args 2))))
+            (case [(and (== (aget args 0) "--exec") (> (len args) 1))]
+              (set! (values exec args) (values (aget args 1) (subslice args 2))))
+            (case [(and (== (aget args 0) "--sigign") (> (len args) 1))]
+              (let [(values m err) (strconv/ParseUint (aget args 1) 0 64)]
+                (when (!= err nil)
+                  (usage))
+
+                (a64i/SetStartIgnored m))
+              (set! args (subslice args 2)))
             (default
               (usage))))
 
@@ -49,7 +62,7 @@
         (when (== (len args) 0)
           (usage))
 
-        (os/Exit (run args stats cover forms))))
+        (os/Exit (run args stats cover forms exec))))
     (case ["decode-text"]
       (decodeText (aget os/Args 2)))
     (case ["forms-check"]
@@ -96,15 +109,22 @@
       (return forms errs texts (.Err sc)))))
 
 
-^{:go/end 153} (go/func run ^int [^{:tag (slice string)} argv ^bool stats ^string cover ^string forms]
-  (let [as (emu/NewAS)]
-    (when [(values f err) (emu/ReadELF (aget argv 0))] (and (== err nil) (!= (.-Machine f) emu/EM_AARCH64))
-      (fmt/Fprintf os/Stderr "a64i: %s: not an AArch64 executable\n" (aget argv 0))
+^{:go/end 153} (go/func run ^int [^{:tag (slice string)} argv ^bool stats ^string cover ^string forms ^string exec]
+  (let [as (emu/NewAS)
+        path (aget argv 0)]
+    (when (!= exec "")
+      (set! path exec))
+
+    (when [(values f err) (emu/ReadELF path)] (and (== err nil) (!= (.-Machine f) emu/EM_AARCH64))
+      (fmt/Fprintf os/Stderr "a64i: %s: not an AArch64 executable\n" path)
       (return 127))
 
-    (let [(values img err) (emu/LoadELF as (aget argv 0))]
+    (when [(values a err) (filepath/Abs path)] (== err nil)
+      (a64i/SetSelfExe a))
+
+    (let [(values img err) (emu/LoadELF as path)]
       (when (!= err nil)
-        (fmt/Fprintf os/Stderr "a64i: %s: %v\n" (aget argv 0) err)
+        (fmt/Fprintf os/Stderr "a64i: %s: %v\n" path err)
         (return 127))
 
       (let [^{:tag (array 16 byte)} rnd (zero (array 16 byte))]
@@ -115,9 +135,19 @@
             ^{:line 112} sys (crt/NewSys (.-M as) os/Stdin os/Stdout os/Stderr)]
           (set! (.-Args sys) argv)
           (set! (.-Env sys) (os/Environ))
+          (set! (.-StdFiles sys) (lit (array 3 (* os/File)) os/Stdin os/Stdout os/Stderr))
           (let [k (emu/NewKernelA64 as img sys)
               ^{:line 116} c (a64i/New as k (.-Entry img) sp)]
             (set! (.-Pid c) 1000)
+            ;; RV9+: the process's children (emu's Procs): arm64's executables only, run by this driver again
+            (let [(values self _) (os/Executable)]
+              (set! (.-Procs k) (emu/NewProcs emu/EM_AARCH64 self (lit (slice string) "run") "")))
+
+            ;; an execve's new image: its own pid (the host process's, which its parent's wait4 names), the host signals its guest's
+            (when (!= exec "")
+              (set! (.-Pid c) (os/Getpid))
+              (set! (.-Wake sys) (make (chan bool) 1))
+              (emu/WatchSignals (.-Wake sys)))
             (when (!= forms "")
               (let [(values fm errs _ err) (readForms forms)]
                 (when (!= err nil)
@@ -151,6 +181,10 @@
 
               (when (and (!= (.-Signal c) 0) ^:go/paren (or (strings/HasPrefix (.-Reason c) ":unimplemented") (strings/HasPrefix (.-Reason c) ":unsupported") (strings/HasPrefix (.-Reason c) ":code-as-data") (!= (os/Getenv "A64I_VERBOSE") "")))
                 (fmt/Fprintf os/Stderr "a64i: signal %d at %#x: %s\n" (.-Signal c) (.-PC c) (.-Reason c)))
+
+              ;; an execve's new image ended by a signal ends its host process by it, as its parent's wait4 must see (WIFSIGNALED)
+              (when (and (!= exec "") (!= (.-Signal c) 0))
+                (crt/DieBy (.-Signal c)))
 
               (.Status c))))))))
 

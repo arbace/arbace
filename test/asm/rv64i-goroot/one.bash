@@ -32,6 +32,14 @@ row() { printf '%s\t%s\t%s\t%s\n' "$p" "$1" "$2" "${3:-}" > "$W/res/$id.tsv"; rm
 GOCACHE=${GOCACHE:?GOCACHE}
 genv() { echo GOROOT="$GOROOT" GOTOOLCHAIN=local GOFLAGS= GOENV=off GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 GOOS=linux GOARCH="$1" GOCACHE="$GOCACHE" ${2:+GOAMD64=v1}; }
 renv=(STDLIB_IMPORTCFG="$W/importcfg" GOENV=off GOFLAGS= GOROOT="$GOROOT" PATH="$GOROOT/bin:$PATH")
+# rv64i's run (RV9+): the go command a program runs is the guest's own (RV64I_GUEST_GOROOT, bin/lib/rv64i/guest-goroot.bash: go and
+# its tools built for linux/riscv64; a host executable is ENOEXEC in the guest), its cache the check's, its configuration directory the
+# check's own (W/guest-config: Go's telemetry off, so no counter file reaches the host's ~/.config and no telemetry child starts), its
+# PATH the guest's bin/ alone: no host executable can run in the guest, so none is named (the go command's -buildvcs=auto then omits the
+# VCS stamp when git is not found, as on a machine without git, rather than fail on the host's git: the guest's /tmp is in the checkout)
+xenv=(STDLIB_IMPORTCFG="$W/importcfg" GOENV=off GOFLAGS= GOROOT="${RV64I_GUEST_GOROOT:-$GOROOT}" PATH="${RV64I_GUEST_GOROOT:-$GOROOT}/bin"
+      XDG_CONFIG_HOME="$W/guest-config")
+timeout_cmd=$(command -v timeout)
 
 # the action line (cmd/internal/testdir: the first non-empty line not a build constraint, its // dropped), split as splitQuoted
 act=$(awk 'NF==0{next} /^\/\/go:build/{next} /^\/\/ \+build/{next} {sub(/^\/\/ ?/, ""); print; exit}' "$g")
@@ -149,7 +157,7 @@ if grep -qxF "$p" "${RV64I_GOROOT_SPEED:-/dev/null}"; then row speed "known over
 # rv64i's budget (RV64I_GOROOT_TMO, 120 s) is its CPU time (ulimit -t: SIGXCPU, status 152), the wall clock only a cap of three times
 # it; rv64i runs with GOMAXPROCS=1 (its guest sees one CPU whatever the host's)
 s0=$(date +%s%N); ast=0
-{ TIMEFORMAT='%3U %3S'; time (cd "$rdir" && ulimit -t "${RV64I_GOROOT_TMO:-120}" && env "${renv[@]}" PWD="$rdir" GOMAXPROCS=1 timeout -k 5 $(( ${RV64I_GOROOT_TMO:-120} * 3 )) "$RV64I" run --stats "$exe" ${args[@]+"${args[@]}"} > "$t/a.out" 2> "$t/a.raw" < /dev/null) ; } 2> "$t/a.time" || ast=$?
+{ TIMEFORMAT='%3U %3S'; time (cd "$rdir" && ulimit -t "${RV64I_GOROOT_TMO:-120}" && env "${xenv[@]}" PWD="$rdir" GOMAXPROCS=1 "$timeout_cmd" -k 5 $(( ${RV64I_GOROOT_TMO:-120} * 3 )) "$RV64I" run --stats "$exe" ${args[@]+"${args[@]}"} > "$t/a.out" 2> "$t/a.raw" < /dev/null) ; } 2> "$t/a.time" || ast=$?
 as=$(( ($(date +%s%N) - s0) / 1000000 ))
 acs=$(awk 'END{printf "%d", ($1 + $2) * 1000 + 0.5}' "$t/a.time")
 # rv64i's own line last on stderr (--stats): N instructions in ...

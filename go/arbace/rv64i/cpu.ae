@@ -87,7 +87,8 @@
 
     ^{:tag bool :doc "restart is a system call a signal interrupted (-ERESTARTSYS, RV7 review 612 F2) whose signal is pending: its delivery
 restarts it (the handler's SA_RESTART: pc back at the ecall, a0 restartA0, the call's first argument) or makes it -EINTR\n"} restart
-    ^{:tag uint64} restartA0))
+    ^{:tag uint64} restartA0
+    ^{:tag (* vforkChild) :doc "child is the vfork child's state while this CPU is one (proc.go; RV9+), else nil\n"} child))
 
 
 (go/type cached (struct
@@ -372,6 +373,7 @@ restarts it (the handler's SA_RESTART: pc back at the ecall, a0 restartA0, the c
   (when (not strace)
     (let [a0 (aget (.-X c) 10)]
       (.sysCall c)
+      (.hostSignals c)
       (.restartable c a0))
     (set! (.-SysX0 c) (aget (.-X c) 10))
     (return))
@@ -380,6 +382,7 @@ restarts it (the handler's SA_RESTART: pc back at the ecall, a0 restartA0, the c
       ^{:line 352} args (lit (array 6 uint64) (aget (.-X c) 10) (aget (.-X c) 11) (aget (.-X c) 12) (aget (.-X c) 13) (aget (.-X c) 14) (aget (.-X c) 15))
       (values s _) (emu/SyscallRV64 (conv int n))]
     (.sysCall c)
+    (.hostSignals c)
     (.restartable c (aget args 0))
     (set! (.-SysX0 c) (aget (.-X c) 10))
     (let [r (fmt/Sprintf "%#x" (aget (.-X c) 10))]
@@ -441,11 +444,22 @@ first argument again (Linux's riscv64 restart: regs->a0 = regs->orig_a0, regs->e
         (aset (.-X c) 10 enosys)
         (return))
 
+      ;; RV9+: /proc/self/exe is the program's executable, not the driver's (selfExe): readlink names it, the other calls open it
+      (when (and (== (.-Name s) "readlinkat") (!= selfExe ""))
+        (when [(values r ok) (.readSelfExe c args)] ok
+          (aset (.-X c) 10 (conv uint64 r))
+          (return)))
+
       ;; the guest's /tmp confined to RV64I_TMPDIR (emu.MapTmp): the call's path names mapped for the call alone
-      (when (!= tmpDir "")
+      (when (or (!= tmpDir "") (!= selfExe ""))
         (when [idx (aget emu/TmpPathArgs (.-Name s))] (> (len idx) 0)
           (when [restore (.mapTmp c (addr args) idx)] (!= restore nil)
             (defer (restore)))))
+
+      ;; RV9+: the process calls (proc.go): wait4, waitid, a child's kill, a vfork child's own
+      (when [(values r ok) (.procCall c (.-Name s) args)] ok
+        (aset (.-X c) 10 (conv uint64 r))
+        (return))
 
       (switch (.-Name s)
         (case ["rt_sigaction"]
@@ -458,13 +472,18 @@ first argument again (Linux's riscv64 restart: regs->a0 = regs->orig_a0, regs->e
           (aset (.-X c) 10 (conv uint64 (.sigaltstack c (aget args 0) (aget args 1))))
           (return))
         (case ["clone"]
-          ;; riscv64's clone(flags, stack, ptid, tls, ctid) (the generic order, arm64's)
-          (aset (.-X c) 10 (conv uint64 (.clone c (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4))))
+          ;; riscv64's clone(flags, stack, ptid, tls, ctid) (the generic order, arm64's); a process's (no CLONE_THREAD) proc.go's
+          (if (and (== (bit-and (aget args 0) procCloneThread) 0) (!= (.-Procs (.-K c)) nil))
+            (aset (.-X c) 10 (conv uint64 (.spawnChild c (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4))))
+            (aset (.-X c) 10 (conv uint64 (.clone c (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4)))))
+          (return))
+        (case ["execve"]
+          (aset (.-X c) 10 (conv uint64 (.execve c args)))
           (return))
         (case ["rt_sigreturn"]
           (.sigreturn c)
           (return))
-        (case ["clone3" "execve" "rseq" "set_robust_list"]
+        (case ["clone3" "rseq" "set_robust_list"]
           (aset (.-X c) 10 enosys)
           (return))
         (case ["exit"]
@@ -509,7 +528,7 @@ first argument again (Linux's riscv64 restart: regs->a0 = regs->orig_a0, regs->e
         (when (== a 0)
           (continue))
 
-        (let [(values p ok) (emu/MapTmp tmpDir (.CString (.-M (.-AS c)) a))]
+        (let [(values p ok) (hostPath (.CString (.-M (.-AS c)) a))]
           (when (not ok)
             (continue))
 

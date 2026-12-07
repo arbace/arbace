@@ -162,7 +162,9 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
       (when (< best 0)
         (return nil))
       (let [t (aget (.-blocked q) best)]
-        (time/Sleep (time/Until (.-deadline t)))
+        ;; RV9+: Wake (a host signal for the machine) ends the sleep early, the task's wait then interrupted
+        (when (.nap s (time/Until (.-deadline t)))
+          (set! (.-Intr t) true))
         (set! (.-blocked q) (append (subslice (.-blocked q) _ best) (spread (subslice (.-blocked q) (+ best 1)))))
         (set! (.-woken t) false)
         (return t)))))
@@ -276,7 +278,8 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
             (when (!= (.Load32 m a1) (conv uint32 a3))
               (return (- eAGAIN)))
             (when timed
-              (time/Sleep (time/Until deadline))
+              (when (.nap s (time/Until deadline))
+                (return (- eINTR)))
               (return (- eTIMEDOUT)))
             (return 0))
           (return (.futexWait s a1 (conv uint32 a3) timed deadline mask))))
@@ -329,7 +332,12 @@ the time that remains and true.
 " [^{:tag (* Sys)} s ^time/Duration d] :results [time/Duration bool]
   (let [q (.-Sched s)]
     (when (or (== q nil) (== (.-live q) 1))
-      (time/Sleep d)
+      (let [end (.Add (time/Now) d)]
+        (when (.nap s d)
+          (let [r (time/Until end)]
+            (when (< r 0)
+              (set! r 0))
+            (return r true))))
       (return 0 false))
     (when (.interrupted s)
       (return d true))
