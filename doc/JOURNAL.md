@@ -36953,3 +36953,11 @@ with status 0 on a64i, issue16037_run.go and nosplit.go not within 900 s (`:spee
 (crt is not a crop path). Checks: goroot-check whole 1,174 of 1,179 (5 `:na`), recorded; rv64i check, synth --run, go-check (17 of 17, tools), a64i check
 --essential, a64i go-check (16 of 16), x86i-check (46 of 46); bin/reap --record (60 cells, 0 problems), crops-score --record and
 --judge --strict (0 problems). asm-riscv64's completeness 98.91% to 99.38% (meant 100.0%); arm64 100.0% unchanged. Proposals RVS118-RVS121.
+
+## 2026-12-07: RVS118-RVS121 decided (branch rv100-exec)
+
+The user decided the proposals of "As built: RV9+, processes and speed" (doc/asm/RISCV64-SURVEY.md): RVS118 (a), the per-program
+budget rule as built (measured CPU time alone, doubled, rounded up to a minute, listed over 120 s); RVS119 (a), plain fork stays
+ENOSYS; RVS120 (a), the guest's PATH the guest GOROOT's bin/ alone; RVS121 (a), arm64's goroot record re-recorded on the M2 as a Mac
+queue task naming rv100-exec at `89f454309`, after which it joins arm64's eval cell (RVS102 (a)). Recorded in the survey's
+"Decided 2026-12-07: RVS118-RVS121".

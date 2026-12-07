@@ -3427,3 +3427,14 @@ with the safety runs; x86i on the changed frame: `bin/repr-asm x86i-check` 46 of
 - RVS121: arm64's goroot record (RVS102 (a)). (a) A Mac queue task: `bin/a64i goroot-check --record` on the M2 with this branch,
   issue16037_run.go and nosplit.go measured there into test/asm/a64i-goroot/budget.edn, then the record joins arm64's eval cell
   (recommended); (b) record arm64's reference under qemu-aarch64 here (not the CPU).
+
+### Decided 2026-12-07: RVS118-RVS121
+
+The user's decisions of 2026-12-07 (doc/JOURNAL.md, "RVS118-RVS121 decided"):
+- **RVS118** (a), the user, 2026-12-07: the budget rule as built (each program's measured CPU time alone, doubled and rounded up to
+  a minute, listed when over 120 s; measured again when rv64i's speed changes).
+- **RVS119** (a), the user, 2026-12-07: a plain fork (`clone` without `CLONE_VM`) stays ENOSYS, as built.
+- **RVS120** (a), the user, 2026-12-07: the guest's PATH is the guest GOROOT's bin/ alone, as built.
+- **RVS121** (a), the user, 2026-12-07: arm64's goroot record is re-recorded on the M2 as a Mac queue task naming this branch at
+  `89f454309` (`bin/a64i goroot-check --record`, issue16037_run.go and nosplit.go measured there into
+  test/asm/a64i-goroot/budget.edn); the record then joins arm64's eval cell (RVS102 (a)).
