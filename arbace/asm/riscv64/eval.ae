@@ -163,7 +163,9 @@
                                insn (fn [sec off mc]
                                       (let [vals (volatile! [])
                                             ts (templates t ctx vals mc)
-                                            vs (mapv (fn [v] {:add (ref (:add v)) :sub (ref (:sub v)) :c (:c v)}) @vals)]
+                                            ;; (a call's or tail's symbol, R_RISCV_CALL_PLT's: an IFUNC's goes through its IPLT entry; RV9)
+                                            call (contains? #{"PseudoCALL" "PseudoTAIL"} (:op mc))
+                                            vs (mapv (fn [v] (cond-> {:add (ref (:add v)) :sub (ref (:sub v)) :c (:c v)} call (assoc :call true))) @vals)]
                                         (for [[d f] ts] [sec (+ (long off) (long d)) f vs])))]
                            (vreset! out
                                     (vec (mapcat (fn [r]
@@ -221,16 +223,26 @@
 (defn forms-text
   "The forms of the linked objects (`objs`: their eval results in link order) at the linker's `layout`: ADDR<tab>FORM lines."
   [objs layout]
-  (let [local (:local layout) global (:global layout)
-        va (fn [fi r] (when r
+  (let [local (:local layout) global (:global layout) iplt-va (or (:iplt-va layout) (constantly nil))
+        va (fn [fi r & [call]]
+             (when r
                         (case (first r)
                           :abs (second r)
-                          :global (global (second r))
+                          ;; an IFUNC's call: its IPLT entry (R_PLT_PC); its other references the symbol's address, a canonical one's
+                          ;; the entry's (RV9)
+                          :global (or (when call (iplt-va r)) (global (second r)))
                           :local (or (local fi (second r) (nth r 2))
                                      (o/unsupported :layout (str "a symbol in a discarded section: " (second r)))))))
         placed (vec (for [[fi obj] (map-indexed vector objs) [sec off f vals] (:insns obj)
                           :let [a (local fi sec off)] :when a]
-                      [a f (mapv (fn [{:keys [add sub c]}] (- (+ (long (or (va fi add) 0)) (long c)) (long (or (va fi sub) 0)))) vals)]))
+                      [a f (mapv (fn [{:keys [add sub c call]}] (- (+ (long (or (va fi add call) 0)) (long c)) (long (or (va fi sub) 0)))) vals)]))
+        ;; the linker's IPLT entries (RV9's IFUNC): RISCV::writePlt's four instructions as forms
+        placed (into placed (for [[e slot] (:iplt-entries layout)
+                                  [d f] [[0 (list 'auipc (list 'reg 'x 28) (list 'pct 'pcrel_hi '(val 0)))]
+                                         [4 (list 'ld (list 'reg 'x 28) (list 'mem {:base (list 'reg 'x 28) :disp (list 'pct 'pcrel_lo '(auipc-at -4))}))]
+                                         [8 (list 'jalr (list 'reg 'x 6) (list 'mem {:base (list 'reg 'x 28) :disp 0}))]
+                                         [12 (list 'addi (list 'reg 'x 0) (list 'reg 'x 0) 0)]]]
+                              [(+ (long e) (long d)) f [slot]]))
         ;; the %pcrel_hi targets by the auipc's address
         hi (into {} (for [[a f vs] placed :when (= 'auipc (first f))
                           :let [x (nth f 2)] :when (and (= 'pct (head x)) (= 'pcrel_hi (second x)))]
@@ -259,9 +271,14 @@
                                                     (:error r) {:class :assemble-error :what (str s ": " (:error r) " " (pr-str (:errors r)))}
                                                     :else {:class (keyword (str "eval-" (name (:unsupported r)))) :what (str s ": " (:what r))}))))
                                       [] srcs)
+                         ;; the instructions' references to global symbols, which the linker's scan cannot see (no fixups): a call's
+                         ;; R_RISCV_CALL_PLT, else a direct one, for its IFUNCs (RV9)
+                         irefs (when-not (map? objs)
+                                 (distinct (for [[_ r] objs [_ _ _ vs] (:insns r) v vs :let [a (:add v)] :when (= :global (first a))]
+                                             [a (if (:call v) :plt :direct)])))
                          r (if (map? objs) objs
                                (let [l (binding [link/*arch* link/riscv64]
-                                         (try (link/link (mapv (fn [[s r]] [s (:bytes r)]) objs) {:layout true})
+                                         (try (link/link (mapv (fn [[s r]] [s (:bytes r)]) objs) {:layout true :ifunc-refs irefs})
                                               (catch Throwable e {:unsupported :crash :what (str e)})))]
                                  (cond (and (:link-error v) (:error l)) {:class :refused :what (:error l)}
                                        (:bytes l) (let [t (try (forms-text (mapv second objs) (:layout l))

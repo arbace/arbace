@@ -18,6 +18,10 @@
   linked for good. `--no-relax` (:no-relax) drops R_RISCV_RELAX and R_RISCV_TPREL_ADD as lld's scan does: the alignment's
   padding is still shrunk.
 
+  STT_GNU_IFUNC (RV9, RVS71 (a); Relocations.cpp's handleNonPreemptibleIfunc): arbace.asm.link gives each referenced IFUNC an
+  IPLT entry (write-iplt!), a .got.plt slot and an R_RISCV_IRELATIVE in .rela.dyn with __rela_iplt_start/_end; a call reaches the
+  entry (target-value's :plt-pc, the relaxation's :iplt-va), a directly referenced IFUNC is canonical (the entry's address).
+
   Not yet (each its class in the lld check): shared objects and PIE (PLT, dynamic relocations), TLS GD/LD and TLSDESC to
   initial exec, linker scripts beyond the subset arbace.asm.link reads, --emit-relocs, -r, RV32's ELF32 output."
   (:require [arbace.asm.elf :as elf]
@@ -127,7 +131,13 @@
     (case (expr-of t)
       :abs (long ((:target-va ctx) ref a))
       :add (long ((:target-va ctx) ref a))
-      (:pc :plt-pc) (if (undef-weak? ctx ref)
+      ;; a call to an IFUNC goes through its IPLT entry (R_PLT_PC's getPltVA)
+      :plt-pc (if-let [e (when-let [f (:plt-va ctx)] (f ref))]
+                (- (+ (long e) a) p)
+                (if (undef-weak? ctx ref)
+                  (- (+ p a) p)
+                  (- (long ((:target-va ctx) ref a)) p)))
+      :pc (if (undef-weak? ctx ref)
                       (- (+ (if (#{16 17 18 19 44 45 59} t) p 0) a) p)
                       (- (long ((:target-va ctx) ref a)) p))
       :got-pc (- (+ (long ((:got-va ctx) ref)) a) p)
@@ -258,6 +268,19 @@
           (.add ^java.util.ArrayList (:errors ctx) (str (here) "unsupported relocation " tname)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
+;; an IPLT entry (RISCV::writePlt, which writeIplt is on RISC-V; RV9)
+
+(defn write-iplt!
+  "The IPLT entry at `at` in `b` (its address `entry`) for the .got.plt slot at `slot`: auipc t3, %pcrel_hi(slot); ld t3,
+  %pcrel_lo(1b)(t3); jalr t1, t3; nop."
+  [^bytes b ^long at ^long entry ^long slot]
+  (let [off (- slot entry)]
+    (w! b at (utype 0x17 28 (hi20 off)) 4)
+    (w! b (+ at 4) (itype 0x3003 28 28 (lo12 off)) 4)
+    (w! b (+ at 8) (itype 0x67 6 28 0) 4)
+    (w! b (+ at 12) (itype 0x13 0 0 0) 4)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
 ;; e_flags (calcEFlags)
 
 (defn eflags
@@ -310,6 +333,9 @@
             rvc (pos? (bit-and (long (get-in o [:header :flags])) EF_RISCV_RVC))
             ;; a symbol's address now: its section's (the layout's) plus its value now, for a symbol in a relaxed section
             va (fn [rf ^long a]
+                 (if-let [e (when-let [f (:iplt-va L)] (f rf))]
+                   ;; an IFUNC: its IPLT entry (relaxCall's getPltVA, and a canonical one's getVA)
+                   (+ (long e) a)
                  (let [[kind x y] rf
                        [sfi ssi] (if (= kind :local) [x y]
                                      (let [g ((:gsym L) x)]
@@ -320,7 +346,7 @@
                      (+ (long ((:local L) sfi sh 0)) (aget ^longs (get vals sfi) (long ssi)) a)
                      (if (and s (= elf/STT_SECTION (:type s)))
                        (long ((:sym-va L) rf a))
-                       (+ (long ((:sym-va L) rf 0)) a)))))
+                       (+ (long ((:sym-va L) rf 0)) a))))))
             symref (fn [si] (let [s (nth (:symbols o) si)] (if (= elf/STB_LOCAL (:bind s)) [:local fi si] [:global (link/wrap-name (:wrap opts) (:name s))])))
             types (java.util.HashMap.) writes (java.util.HashMap.)
             sa (volatile! (get anchors k))
@@ -598,9 +624,8 @@
               ;; GNU properties (.note.gnu.property: Zicfilp, Zicfiss): the inputs' notes read, AND-ed, reported and forced by
               ;; -z's policies, dropped, and the output's own note (GnuPropertySection) added as an input of its own
               [objs paths] (let [[note-objs] (gnu-properties objs paths opts)] note-objs)
-              ;; an IFUNC (STT_GNU_IFUNC: the IPLT and IRELATIVE) is not built
-              _ (when (some (fn [o] (some #(= 10 (long (:type %))) (:symbols o))) objs)
-                  (throw (ex-info "STT_GNU_IFUNC (the IPLT) not built" {:link/unsupported :ifunc})))
+              ;; an IFUNC (STT_GNU_IFUNC): arbace.asm.link's IPLT, .got.plt slots and IRELATIVEs (RV9); the relaxation reaches its
+              ;; calls' targets through the layout's :iplt-va
               _ (when (some (fn [o] (some #(= ".note.GNU-split-stack" (:name %)) (:sections o))) objs)
                   (throw (ex-info "target doesn't support split stacks" {:link/error "target doesn't support split stacks"})))
               secs (into {} (for [[fi o] (map-indexed vector objs)
