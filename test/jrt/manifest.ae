@@ -2,21 +2,40 @@
   "jrt's manifest (J2G-SPEC §9.1, doc/go/JRT-NOTES.md, \"The manifest\"): for each class jrt
   hand-writes, its Java declaration as j2g needs it (flags, superclass, the interfaces jrt
   implements, the members jrt implements with their descriptors and modifiers, the promotable
-  methods). Derived, not written: every member of the JDK class (the running JDK 26, by
-  reflection) whose J2G-SPEC §4.4 Go name jrt's forms define is in the manifest; the others are
-  the coverage report's missing members. A generated test file refers to every manifest member
-  by its Go name, so that the build fails when the forms and the manifest drift apart.
+  methods). Derived, not written: every member of the JDK class whose J2G-SPEC §4.4 Go name jrt's
+  forms define is in the manifest; the others are the coverage report's missing members. A
+  generated test file refers to every manifest member by its Go name, so that the build fails when
+  the forms and the manifest drift apart.
 
-  bin/jrt manifest   writes go/arbace/jrt/manifest.edn and manifest_test.ae, and prints the
-                     coverage of the edge (.tmp/jrt/edge.edn, from bin/jrt-convert, when present)."
+  The JDK's classes come from a source (JBS56, doc/go/JAVA-BASE-SURVEY.md, \"As built: JB5\"), a map
+
+    {:class (fn [binary-name] the class's data, or nil)
+     :order (fn [binary-name] {method-name [descriptor ...]}, or nil)}
+
+  a class's data as reflection gives it:
+
+    {:modifiers n                       Class.getModifiers (a member class's InnerClasses flags, no ACC_SUPER)
+     :super \"a.b.S\" or nil              getSuperclass (nil for Object and for an interface)
+     :methods [{:name :desc :flags}]    the declared methods but constructors and initializers
+     :ctors [{:desc :flags}]            the declared constructors
+     :fields [{:name :desc :flags}]}    the declared fields, each member's flags its getModifiers
+
+  and :order the JVM's getMethods order of the overloads of the class's names (jrt.tables), when the JVM
+  fixes it. Two sources: jrt.manifest-jvm's, the running JDK by reflection on the frozen JVM (bin/jrt
+  manifest), which also records the order (test/jrt/manifest-order.edn), and jrt.manifest-api's, java.base's
+  class files in jdk/platform/java.base.decls with the recorded order, on the tools' host (bin/jrt manifest
+  --api): the same files from either.
+
+  bin/jrt manifest [--api]   writes go/arbace/jrt/manifest.edn and manifest_test.ae (write!) after the
+                             member tables (jrt.tables), and prints the coverage of the edge
+                             (.tmp/jrt/edge.edn, from bin/jrt-convert, when present)."
   (:require [arbace.repr.go.print :as p]
             [arbace.string :as str]
             [arbace.pprint :as pp])
-  (:import [java.io File]
-           [java.lang.reflect Constructor Field Method Modifier]))
+  (:import [java.io File]))
 
 ;; ---------------------------------------------------------------------------------------
-;; J2G-SPEC §4.4's names
+;; J2G-SPEC §4.4's names, from descriptors
 
 (defn go-type-name
   "The Go name of a class: its binary name after the package, $ as _, X before a first
@@ -26,38 +45,71 @@
         n (str/replace simple "$" "_")]
     (if (Character/isUpperCase (.charAt n 0)) n (str "X" n))))
 
-(defn type-code [^Class c]
+(defn binary-name "An internal name (a/b/C$D) as a binary name (a.b.C$D)." [^String internal] (str/replace internal "/" "."))
+
+(def ^:private prim-codes #{"Z" "B" "C" "S" "I" "J" "F" "D" "V"})
+
+(defn prim? "Is the field type (or V) t a primitive type's?" [^String t] (contains? prim-codes t))
+
+(defn- read-type
+  "The field type at index i of descriptor d, and the index after it."
+  [^String d i]
+  (let [j (loop [j i] (if (= \[ (.charAt d j)) (recur (inc j)) j))]
+    (if (= \L (.charAt d j))
+      (let [e (.indexOf d ";" (int j))] [(subs d i (inc e)) (inc e)])
+      [(subs d i (inc j)) (inc j)])))
+
+(defn parse-desc
+  "A method descriptor as [parameter-types return-type], each a field type (or V)."
+  [^String d]
+  (loop [i 1 ps []]
+    (if (= \) (.charAt d i))
+      [ps (first (read-type d (inc i)))]
+      (let [[t j] (read-type d i)] (recur j (conj ps t))))))
+
+(defn class-of
+  "The binary name of the class type t (La/b/C;)."
+  [^String t]
+  (binary-name (subs t 1 (dec (count t)))))
+
+(defn type-code
+  "The field type t (or V) in a Go name: Z B C S I J F D V, O for Object, a class's Go type name, an
+  array's element's code and its dimensions."
+  [^String t]
   (cond
-    (.isArray c) (loop [c c d 0] (if (.isArray c) (recur (.getComponentType c) (inc d)) (str (type-code c) d)))
-    (= c Boolean/TYPE) "Z" (= c Byte/TYPE) "B" (= c Character/TYPE) "C" (= c Short/TYPE) "S"
-    (= c Integer/TYPE) "I" (= c Long/TYPE) "J" (= c Float/TYPE) "F" (= c Double/TYPE) "D"
-    (= c Void/TYPE) "V"
-    (= c Object) "O"
-    :else (go-type-name (.getName c))))
+    (str/starts-with? t "[") (let [n (count (take-while #(= \[ %) t))] (str (type-code (subs t n)) n))
+    (prim? t) t
+    (= t "Ljava/lang/Object;") "O"
+    :else (go-type-name (class-of t))))
 
-(defn method-go-name [^String name params ^Class ret]
-  (str (str/upper-case (subs name 0 1)) (subs name 1)
-       (apply str (map #(str "_" (type-code %)) params))
-       "__" (type-code ret)))
+(defn method-go-name [^String name ^String desc]
+  (let [[params ret] (parse-desc desc)]
+    (str (str/upper-case (subs name 0 1)) (subs name 1)
+         (apply str (map #(str "_" (type-code %)) params))
+         "__" (type-code ret))))
 
-(defn ctor-suffix [params]
-  (apply str (map #(str "_" (type-code %)) params)))
+(defn ctor-suffix [^String desc]
+  (apply str (map #(str "_" (type-code %)) (first (parse-desc desc)))))
 
-(defn descriptor [params ^Class ret]
-  (letfn [(d [^Class c]
-            (cond
-              (.isArray c) (str "[" (d (.getComponentType c)))
-              (.isPrimitive c) (type-code c)
-              :else (str "L" (str/replace (.getName c) "." "/") ";")))]
-    (str "(" (apply str (map d params)) ")" (if ret (d ret) "V"))))
+(def ^:private modifier-bits
+  "java.lang.reflect.Modifier's bits the manifest names."
+  [[0x0001 :public] [0x0004 :protected] [0x0002 :private] [0x0008 :static] [0x0010 :final] [0x0400 :abstract]
+   [0x0020 :synchronized] [0x0100 :native] [0x0040 :volatile] [0x0200 :interface]])
 
 (defn flags [mods]
-  (into (sorted-set)
-        (keep (fn [[bit k]] (when (pos? (bit-and mods bit)) k))
-              [[Modifier/PUBLIC :public] [Modifier/PROTECTED :protected] [Modifier/PRIVATE :private]
-               [Modifier/STATIC :static] [Modifier/FINAL :final] [Modifier/ABSTRACT :abstract]
-               [Modifier/SYNCHRONIZED :synchronized] [Modifier/NATIVE :native]
-               [Modifier/VOLATILE :volatile] [Modifier/INTERFACE :interface]])))
+  (into (sorted-set) (keep (fn [[bit k]] (when (pos? (bit-and mods bit)) k)) modifier-bits)))
+
+(defn public? [mods] (pos? (bit-and mods 0x0001)))
+(defn protected? [mods] (pos? (bit-and mods 0x0004)))
+(defn static? [mods] (pos? (bit-and mods 0x0008)))
+(defn interface? [mods] (pos? (bit-and mods 0x0200)))
+(defn abstract? [mods] (pos? (bit-and mods 0x0400)))
+(defn synthetic? [mods] (pos? (bit-and mods 0x1000)))
+
+(defn class-data
+  "Class cname's data from source src (the namespace's docstring); an error when src lacks it."
+  [src ^String cname]
+  (or ((:class src) cname) (throw (ex-info (str "jrt.manifest: no class " cname " in the source") {:class cname}))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; What jrt's forms define
@@ -208,104 +260,106 @@
   {"java.lang.Enum" #{"name()Ljava/lang/String;" "ordinal()I" "hashCode()I" "equals(Ljava/lang/Object;)Z"}
    "java.lang.Object" #{"hashCode()I" "equals(Ljava/lang/Object;)Z"}})
 
-(defn- class-for [n] (Class/forName n false (ClassLoader/getPlatformClassLoader)))
+;; ---------------------------------------------------------------------------------------
+;; Members, the manifest and its test file
 
 (defn members
-  "Every member of the JDK class c with its manifest entry, its Go reference form and whether
-  jrt defines it: [{:entry [:method name desc flags] :sig \"name(desc)\" :ref form :ok bool}]."
-  [^String cname non-leaf? {:keys [methods values]}]
-  (let [c (class-for cname)
+  "Every member of the JDK class cname (from source src) with its manifest entry, its Go reference
+  form and whether jrt defines it: [{:entry [:method name desc flags] :sig \"name(desc)\" :ref form :ok bool
+  :kind :method|:ctor|:field :name n :desc d :flags getModifiers}]."
+  [src ^String cname non-leaf? {:keys [methods values]}]
+  (let [c (class-data src cname)
         t (go-type-name cname)
-        abstract? (Modifier/isAbstract (.getModifiers c))
+        mods (:modifiers c)
+        abstract (abstract? mods)
+        iface (interface? mods)
         prom (promotable cname #{})
-        ;; the public methods inherited from non-public superclasses below Object
-        ;; (AbstractStringBuilder's), which jrt defines on the class itself
-        iface? (.isInterface c)
+        ;; cname and its superclasses (an interface alone: its :super is nil), Object last
+        chain (take-while some? (iterate #(:super (class-data src %)) cname))
         ;; jrt's structs embed their hand-written superclass's, so its methods are promoted
-        supers (map #(go-type-name (.getName ^Class %)) (take-while some? (iterate #(.getSuperclass ^Class %) c)))
+        supers (map go-type-name chain)
         has-method (fn [g] (some #(contains? methods [% g]) supers))
         ;; JB5: a method of an abstract class that its class interface T_I declares (its own or an embedded
         ;; interface's): every instance, a concrete subclass's, has it (Executable's getName and annotations, the
         ;; abstract ForkJoinTask.exec, Record.toString)
         class-iface (str t "_I")
-        iface-has (fn [g] (and abstract? (not iface?) (contains? methods [class-iface g])))
-        own (set (map #(str (.getName ^Method %) (descriptor (.getParameterTypes ^Method %) (.getReturnType ^Method %)))
-                      (remove #(.isSynthetic ^Method %) (.getDeclaredMethods c))))
-        inherited (for [^Class s (take-while #(and % (not= % Object)) (iterate #(.getSuperclass ^Class %) (.getSuperclass c)))
-                        :when (not (Modifier/isPublic (.getModifiers s)))
-                        ^Method m (.getDeclaredMethods s)
-                        :when (and (Modifier/isPublic (.getModifiers m)) (not (Modifier/isStatic (.getModifiers m)))
-                                   (not (own (str (.getName m) (descriptor (.getParameterTypes m) (.getReturnType m))))))]
-                    m)]
+        iface-has (fn [g] (and abstract (not iface) (contains? methods [class-iface g])))
+        declared (remove #(synthetic? (:flags %)) (:methods c))
+        own (set (map #(str (:name %) (:desc %)) declared))
+        ;; the public methods inherited from non-public superclasses below Object
+        ;; (AbstractStringBuilder's), which jrt defines on the class itself
+        inherited (for [s (take-while #(not= % "java.lang.Object") (rest chain))
+                        :when (not (public? (:modifiers (class-data src s))))
+                        x (:methods (class-data src s))
+                        :when (and (public? (:flags x)) (not (static? (:flags x)))
+                                   (not (own (str (:name x) (:desc x)))))]
+                    x)]
     (concat
-      (for [^Method m (concat (.getDeclaredMethods c) inherited)
-            :when (not (.isSynthetic m))
-            :let [mods (.getModifiers m)
-                  params (.getParameterTypes m)
-                  g (method-go-name (.getName m) params (.getReturnType m))
-                  desc (descriptor params (.getReturnType m))
-                  static? (Modifier/isStatic mods)
+      (for [{:keys [name desc] :as x} (concat declared inherited)
+            :when (not (synthetic? (:flags x)))
+            :let [fl (:flags x)
+                  g (method-go-name name desc)
+                  st (static? fl)
                   fname (str t "_" g)
                   ok (cond
-                       static? (or (contains? values fname) (contains? values (str fname "_native")))
-                       (prom (str (.getName m) desc)) true
+                       st (or (contains? values fname) (contains? values (str fname "_native")))
+                       (prom (str name desc)) true
                        :else (or (has-method g) (contains? methods [t (str "Impl_" g)]) (iface-has g)))]]
-        {:entry [:method (.getName m) desc (disj (flags mods) :native)]
-         :sig (str (.getName m) desc)
+        {:entry [:method name desc (disj (flags fl) :native)]
+         :sig (str name desc)
          :ok ok
-         :member m
+         :kind :method :name name :desc desc :flags fl
          :ref (cond
-                static? (list 'go/var '_ (symbol (if (contains? values fname) fname (str fname "_native"))))
-                iface? (list 'go/var '_ (list 'method-expr (symbol t) (symbol g)))
-                (or (has-method g) (prom (str (.getName m) desc)))
+                st (list 'go/var '_ (symbol (if (contains? values fname) fname (str fname "_native"))))
+                iface (list 'go/var '_ (list 'method-expr (symbol t) (symbol g)))
+                (or (has-method g) (prom (str name desc)))
                 (list 'go/var '_ (list 'method-expr (list '* (symbol t)) (symbol g)))
                 (and (not (contains? methods [t (str "Impl_" g)])) (iface-has g))
                 (list 'go/var '_ (list 'method-expr (symbol class-iface) (symbol g)))
                 :else (list 'go/var '_ (list 'method-expr (list '* (symbol t)) (symbol (str "Impl_" g)))))})
-      (for [^Constructor k (.getDeclaredConstructors c)
-            :when (not (.isSynthetic k))
-            :let [params (.getParameterTypes k)
-                  sfx (ctor-suffix params)
+      (for [{:keys [desc] :as k} (:ctors c)
+            :when (not (synthetic? (:flags k)))
+            :let [sfx (ctor-suffix desc)
                   new-name (str t "_New" sfx)
-                  ok (if (or abstract? non-leaf?)
+                  ok (if (or abstract non-leaf?)
                        (contains? methods [t (str "Ctor" sfx)])
                        (contains? values new-name))]]
-        {:entry [:ctor (descriptor params nil) (disj (flags (.getModifiers k)) :native)]
-         :sig (str "<init>" (descriptor params nil))
+        {:entry [:ctor desc (disj (flags (:flags k)) :native)]
+         :sig (str "<init>" desc)
          :ok ok
-         :member k
-         :ref (if (or abstract? non-leaf?)
+         :kind :ctor :name "<init>" :desc desc :flags (:flags k)
+         :ref (if (or abstract non-leaf?)
                 (list 'go/var '_ (list 'method-expr (list '* (symbol t)) (symbol (str "Ctor" sfx))))
                 (list 'go/var '_ (symbol new-name)))})
-      (for [^Field f (.getDeclaredFields c)
-            :when (and (Modifier/isStatic (.getModifiers f)) (not (.isSynthetic f)))
-            :let [n (str t "_" (.getName f))]]
-        {:entry [:field (.getName f) (subs (descriptor [(.getType f)] nil) 1 (- (count (descriptor [(.getType f)] nil)) 2)) (flags (.getModifiers f))]
-         :sig (.getName f)
+      (for [{:keys [name desc] :as f} (:fields c)
+            :when (and (static? (:flags f)) (not (synthetic? (:flags f))))
+            :let [n (str t "_" name)]]
+        {:entry [:field name desc (flags (:flags f))]
+         :sig name
          :ok (contains? values n)
-         :member f
+         :kind :field :name name :desc desc :flags (:flags f)
          :ref (list 'go/var '_ (symbol n))}))))
 
-(defn manifest [defs]
+(defn manifest [src defs]
   (into (sorted-map)
         (for [[cname ifaces non-leaf?] hand-written
-              :let [c (class-for cname)
-                    ms (members cname non-leaf? defs)]]
+              :let [c (class-data src cname)
+                    ms (members src cname non-leaf? defs)]]
           [(symbol cname)
-           (cond-> {:flags (flags (.getModifiers c))
-                    :super (some-> (.getSuperclass c) .getName symbol)
+           (cond-> {:flags (flags (:modifiers c))
+                    :super (some-> (:super c) symbol)
                     :interfaces (mapv symbol ifaces)
                     :members (vec (sort-by pr-str (map :entry (filter :ok ms))))}
              (promotable cname) (assoc :promotable (promotable cname)))])))
 
-(defn check-forms [defs]
+(defn check-forms [src defs]
   (str ";; Generated by test/jrt/manifest.ae (bin/jrt manifest); do not edit.\n"
        ";; Refers to every member of manifest.edn by its Go name (J2G-SPEC §4.4), so that the build\n"
        ";; fails when jrt's forms and the manifest drift apart.\n"
        "(in-ns 'go.arbace.jrt)\n\n(go/file \"manifest_test.go\")\n\n"
        (str/join "\n"
                  (for [[cname _ non-leaf?] hand-written
-                       m (sort-by :sig (members cname non-leaf? defs))
+                       m (sort-by :sig (members src cname non-leaf? defs))
                        :when (:ok m)]
                    (pr-str (:ref m))))
        "\n"))
@@ -313,31 +367,32 @@
 (defn coverage
   "The edge's members of the hand-written classes ([class sig] pairs from edge.edn) that jrt
   does not define."
-  [defs edge-file]
+  [src defs edge-file]
   (when (.isFile (File. ^String edge-file))
     (let [edge (binding [*read-eval* false] (read-string (slurp edge-file)))
           classes (into {} (map (juxt first identity) hand-written))]
       (for [[cname info] (sort (:members edge))
             :when (classes cname)
             :let [[_ _ non-leaf?] (classes cname)
-                  ok (set (map :sig (filter :ok (members cname non-leaf? defs))))]
+                  ok (set (map :sig (filter :ok (members src cname non-leaf? defs))))]
             sig (sort (keys (:members info)))
             :when (not (ok (str/replace sig #"\)V$" ")V")))]
         [cname sig]))))
 
-(defn -main [& [edge]]
-  (let [defs (defined "go/arbace/jrt.ae")
-        m (manifest defs)]
-    (spit "go/arbace/jrt/manifest.edn"
-          (str ";; Generated by test/jrt/manifest.ae (bin/jrt manifest); do not edit. Read with the Clojure reader.\n"
-               ";; jrt's hand-written classes as j2g declares them (J2G-SPEC §9.1).\n"
-               (with-out-str (pp/pprint m))))
-    (spit "go/arbace/jrt/manifest_test.ae" (check-forms defs))
-    (doseq [[cname ifaces non-leaf?] hand-written
-            :let [ms (members cname non-leaf? defs)]]
-      (println (format "%-36s %3d of %3d JDK members" cname (count (filter :ok ms)) (count ms))))
-    (when edge
-      (let [missing (coverage defs edge)]
-        (println (str "edge members of these classes jrt does not define: " (count missing)))
-        (doseq [[c s] missing] (println "  " c s))))
-    (shutdown-agents)))
+(defn write!
+  "Writes go/arbace/jrt/manifest.edn and manifest_test.ae from source src and jrt's forms' names defs (defined),
+  prints each hand-written class's count of members and, with edge (edge.edn's path), the edge's members of these
+  classes jrt does not define."
+  [src defs edge]
+  (spit "go/arbace/jrt/manifest.edn"
+        (str ";; Generated by test/jrt/manifest.ae (bin/jrt manifest); do not edit. Read with the Clojure reader.\n"
+             ";; jrt's hand-written classes as j2g declares them (J2G-SPEC §9.1).\n"
+             (with-out-str (pp/pprint (manifest src defs)))))
+  (spit "go/arbace/jrt/manifest_test.ae" (check-forms src defs))
+  (doseq [[cname _ non-leaf?] hand-written
+          :let [ms (members src cname non-leaf? defs)]]
+    (println (format "%-36s %3d of %3d JDK members" cname (count (filter :ok ms)) (count ms))))
+  (when edge
+    (let [missing (coverage src defs edge)]
+      (println (str "edge members of these classes jrt does not define: " (count missing)))
+      (doseq [[c s] missing] (println "  " c s)))))

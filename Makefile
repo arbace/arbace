@@ -133,6 +133,9 @@ jrt-files-check: ## go/arbace/jrt.ae's file lists against go/arbace/jrt's files,
 jrt-deflate: ## jrt's Deflater against the JDK's recorded bytes, 171 pairs, with its negative control (bin/jrt deflate [EXE]; seconds)
 	bin/jrt deflate $(EXE)
 
+jrt-manifest: ## jrt's manifest, its test file and member tables from java.base's class files and the recorded order, no JVM (bin/jrt manifest --api; seconds)
+	bin/jrt manifest --api
+
 jrt-rbprops: ## jrt's ResourceBundle.getBundle with .properties bundles, 8 cases against the JDK's answers, with its negative controls (bin/jrt rbprops [EXE] [--copy]; seconds)
 	bin/jrt rbprops $(EXE) $(COPY)
 
@@ -1187,7 +1190,7 @@ repr-ocaml-check: ## O2's check: the round trip over the default corpora and ove
 	bin/repr-ocaml check
 
 ## OCaml's row of the REAP matrix and its gate steps (O8, doc/ocaml/OCAML-SURVEY.md, "As built: O8 (write-ahead)")
-.PHONY: j2g-unit
+.PHONY: j2g-unit jrt-manifest
 .PHONY: bytecode-check bytecode-record repr-jvm-unit repr-jvm-corpus-list repr-jvm-corpus-check repr-jvm-corpus-make repr-jvm-roundtrip repr-jvm-record repr-jvm-symbolic repr-jvm-classfile-check repr-jvm-checks repr-jvm-checks-corpora repr-jvm-checks-oracle
 .PHONY: program-mutant build-go-mutant-test
 .PHONY: repr-ocaml-record-results ocaml-read-essential oi-essential oi-divergences-all ocaml-essential ocaml-judges
