@@ -1390,45 +1390,100 @@
              (sum (br/judge-at-instance bad [rec-u8])) [:differs true false])
       (check "600h control: no record's body equal to ours, none at its signature: not taken"
              (second (br/judge-at-instance ours [rec-u8])) false))
-;; queue 600i (slice 32, vectors' HashMap::insert "blocks 21 against 19"): a local closure of another typeck root revealed through
-    ;; an opaque type (equivalent_key's `impl Fn(&(K, V)) -> bool`, `[:closure TEXT SIG ARGS]` with its definer's identity at the
-    ;; use) by that root's closure analysis, as rustc's post-analysis typing env reveals it to ElaborateDrops: its one upvar
-    ;; `&Q` at ARGS `&K`, no drop and Copy (600e's unknown-closure? kept its drop and flag: two blocks more); here the crate a
-    ;; fake one, its root's analysis and generics given
-    (let [txt "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:221:5: 221:13}"
-          sig {:inputs [[:ref [:re-erased] false [:tuple [[:param 0 "K"] [:param 1 "V"]]]]] :output [:bool]}
+;; queue 600i (slice 32, vectors' HashMap::insert "blocks 21 against 19"; slice 33, the host's review batch H, 1 and 2): a local
+    ;; closure of another typeck root revealed through an opaque type (equivalent_key's `impl Fn(&(K, V)) -> bool`, `[:closure TEXT
+    ;; SIG ARGS]` with its definer's identity at the use), its upvars from that root's closure analysis, as rustc's post-analysis
+    ;; typing env reveals it to ElaborateDrops. A fake crate over a real source (c/*src*, so typeck's closure-decl-span gives the
+    ;; texts), its roots' analyses and generics given. The source: a macro_rules closure invoked in two functions (one text,
+    ;; batch H's rvh4), a parenthesized closure split over lines (rvh1's ek3), equivalent_key's shape, two functions on one line
+    (let [src ["macro_rules! mk { ($k:expr) => { move |x: &D| $k == *x } }"
+               "fn eka(k: &D) -> impl Fn(&D) -> bool + '_ { mk!(*k) }"
+               "fn ekb(k: D) -> impl Fn(&D) -> bool { mk!(k) }"
+               "fn ek3<K: PartialEq>(k: &K) -> impl Fn(&K) -> bool + '_ {"
+               "    ("
+               "        move |x| *k == *x"
+               "    )"
+               "}"
+               "fn ek1<Q, K, V>(k: &Q) -> impl Fn(&(K, V)) -> bool + '_ { move |x| k.equivalent(&x.0) }"
+               "fn ek2() -> impl Fn(u8) -> u8 { |y: u8| y } fn ek4(a: u8) -> impl Fn(u8) -> u8 { move |z: u8| z + a }"]
+          fdef (fn [id nm] {:id id :data [:value nm] :kind "Fn" :parent 0 :node {}})
+          cdef (fn [id parent sp] {:id id :data [:closure] :kind "Closure" :parent parent :node {:span sp}})
           defs [{:id 0 :data [:crate] :kind "Mod" :module true}
-                {:id 1 :data [:value "equivalent_key"] :kind "Fn" :parent 0 :node {:span [219 1 222 2]}}
-                {:id 2 :data [:closure] :kind "Closure" :parent 1 :node {:span [221 5 221 13]}}]
-          ids [[:param 0 "Q"] [:param 1 "K"] [:param 2 "V"]]
-          at-use [[:param 0 "K"] [:param 0 "K"] [:param 1 "V"]]
-          run (fn [captures t]
-                (binding [c/*defs* (atom defs) build/*closure-tys* {} build/*needs-drop-unknown* (atom [])]
-                  (with-redefs [build/root-analysis (fn [_ _ & _] {:closures {[7 0] {:ty [:closure txt sig] :captures captures}}})
-                                c/generics-of (fn [_] {}) c/identity-args (fn [_] ids)]
+                (fdef 1 "eka") (cdef 2 1 [1 34 1 55]) (fdef 3 "ekb") (cdef 4 3 [1 34 1 55])
+                (fdef 5 "ek3") (cdef 6 5 [5 5 7 6]) (fdef 7 "ek1") (cdef 8 7 [9 59 9 86])
+                (fdef 9 "ek2") (cdef 10 9 [10 33 10 42]) (fdef 11 "ek4") (cdef 12 11 [10 82 10 100])]
+          srcx (resolve/source-index (str (apply str (interpose "\n" src)) "\n"))
+          text-of (fn [id] (binding [c/*src* srcx]
+                             (let [sp (#'tc/closure-decl-span (:node (nth defs id)))]
+                               (str "{closure@f.rs:" (sp 0) ":" (sp 1) ": " (sp 2) ":" (sp 3) "}"))))
+          [mtext t3 t1 t2 t4] (mapv text-of [2 6 8 10 12])
+          sig {:inputs [] :output [:bool]}
+          D [:adt "f::D" []]
+          ref-of (fn [x] [:ref [:re-erased] false x])
+          ids {7 [[:param 0 "Q"] [:param 1 "K"] [:param 2 "V"]] 5 [[:param 0 "K"]]}
+          ;; each root's closures (by its id), a root of `:throw` failing its analysis
+          run (fn [roots t & [root-file]]
+                (binding [c/*defs* (atom defs) c/*src* srcx tc/*root-file* root-file build/*closure-tys* {}
+                          build/*needs-drop-unknown* (atom [])]
+                  (with-redefs [build/root-analysis (fn [root _ & _]
+                                                      (let [r (get roots (:id root))]
+                                                        (when (= :throw r) (throw (ex-info "analysis" {})))
+                                                        {:closures (into {} (for [[k [txt caps]] (map-indexed vector r)]
+                                                                              [[(:id root) k] {:ty [:closure txt sig] :captures (mapv (fn [x] {:ty x}) caps)}]))}))
+                                c/generics-of (fn [id] id) c/identity-args (fn [id] (get ids id []))]
                     [(build/closure-upvar-tys t) (build/needs-drop? t) (@#'build/copy? t) @build/*needs-drop-unknown*])))
-          by-ref [{:ty [:ref [:re-erased] false [:param 0 "Q"]]}]]
+          unknown (fn [txt] [nil true false [[:closure txt]]])]
+      (check "600i: the texts as typeck prints them: the macro closure's one text at its body, ek3's past its parentheses"
+             [mtext t3 t1 t2 t4]
+             ["{closure@f.rs:1:34: 1:46}" "{closure@f.rs:6:9: 6:17}" "{closure@f.rs:9:59: 9:67}" "{closure@f.rs:10:33: 10:40}"
+              "{closure@f.rs:10:82: 10:94}"])
       (check "600i: another root's closure capturing `&Q`, at the use's ARGS `&K`: known, no drop, Copy"
-             (run by-ref [:closure txt sig at-use])
-             [[[:ref [:re-erased] false [:param 0 "K"]]] false true []])
+             (run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure t1 sig [[:param 0 "K"] [:param 0 "K"] [:param 1 "V"]]])
+             [[(ref-of [:param 0 "K"])] false true []])
       (check "600i: the same without ARGS (a definer with no parameters): a reference's upvar taken as it is"
-             (run by-ref [:closure txt sig])
-             [[[:ref [:re-erased] false [:param 0 "Q"]]] false true []])
+             (run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure t1 sig])
+             [[(ref-of [:param 0 "Q"])] false true []])
       (check "600i control: an upvar `Q` by value without ARGS (its drop the parameter's): unknown as before, drop kept, no Copy"
-             (run [{:ty [:param 0 "Q"]}] [:closure txt sig])
-             [nil true false [[:closure txt]]])
+             (run {7 [[t1 [[:param 0 "Q"]]]]} [:closure t1 sig]) (unknown t1))
       (check "600i control: an i32 by value without ARGS: no drop, Copy"
-             (run [{:ty [:int "i32"]}] [:closure txt sig])
-             [[[:int "i32"]] false true []])
-      (check "600i control: a closure at the line its root's analysis does not hold: unknown as before"
-             (run by-ref [:closure "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:221:9: 221:17}" sig at-use])
-             [nil true false [[:closure "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:221:9: 221:17}"]]])
-      (check "600i control: no closure definition at its line: unknown as before"
-             (run by-ref [:closure "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:230:5: 230:13}" sig at-use])
-             [nil true false [[:closure "{closure@library/vendor/hashbrown-0.17.1/src/map.rs:230:5: 230:13}"]]])
+             (run {7 [[t1 [[:int "i32"]]]]} [:closure t1 sig]) [[[:int "i32"]] false true []])
+      (check "600i control: a closure its root's analysis does not hold: unknown as before"
+             (run {7 []} [:closure t1 sig]) (unknown t1))
+      (check "600i control: no closure declared at the text's span: unknown as before"
+             (run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure "{closure@f.rs:9:60: 9:67}" sig]) (unknown "{closure@f.rs:9:60: 9:67}"))
       (check "600i control: outside a crate (no definitions): unknown as before"
-             (binding [build/*closure-tys* {}] [(build/closure-upvar-tys [:closure txt sig at-use]) (build/needs-drop? [:closure txt sig at-use])])
-             [nil true]))
+             (binding [build/*closure-tys* {}] [(build/closure-upvar-tys [:closure t1 sig]) (build/needs-drop? [:closure t1 sig])])
+             [nil true])
+      ;; batch H, 1 (fails open): the macro closure's one text held by eka's root (`&D`) and ekb's (`D`, a Drop): no answer, both
+      ;; unknown (at 0041e5bdb ekb's took eka's `&D`, the first root's, and its drop was removed)
+      (check "600i (batch H 1): a macro closure's one text in two roots, `&D` and `D`: unknown, its drop kept"
+             (run {1 [[mtext [(ref-of D)]]] 3 [[mtext [D]]]} [:closure mtext sig]) (unknown mtext))
+      (check "600i (batch H 1): the same with the roots' answers the other way round: unknown"
+             (run {1 [[mtext [D]]] 3 [[mtext [(ref-of D)]]]} [:closure mtext sig]) (unknown mtext))
+      (check "600i (batch H 1) control: the text in one root's analysis alone: that root's upvars"
+             (run {1 [[mtext [(ref-of D)]]] 3 []} [:closure mtext sig]) [[(ref-of D)] false true []])
+      (check "600i (batch H 1): two closures of the text in one root: unknown"
+             (run {1 [[mtext [(ref-of D)]] [mtext [D]]] 3 []} [:closure mtext sig]) (unknown mtext))
+      ;; batch H, 1: passes' definer-closure? over every closure of the declaration span, its parents walked to the crate's root
+      ;; (at 0041e5bdb the first closure's alone, and a nil parent's def-of threw)
+      (check "600i (batch H 1): definer-closure? of the macro closure's text: eka's and ekb's, not ek3's, no exception"
+             (binding [c/*defs* (atom defs) c/*src* srcx]
+               (mapv #(try (#'passes/definer-closure? mtext %) (catch Throwable e (str "threw " (.getName (class e))))) [1 3 5]))
+             [true true false])
+      ;; batch H, 2 (fails closed): a parenthesized closure split over lines, its node's span from the parenthesis (line 5), its
+      ;; text from its declaration (line 6): found by the declaration span
+      (check "600i (batch H 2): ek3's parenthesized closure over lines, `&K`: known, no drop, Copy"
+             (run {5 [[t3 [(ref-of [:param 0 "K"])]]]} [:closure t3 sig]) [[(ref-of [:param 0 "K"])] false true []])
+      ;; batch H, 2: each root's analysis caught apart; another closure on the text's line (ek2's, its root failing) is no
+      ;; candidate (at 0041e5bdb its exception ended the search, and the nil was cached)
+      (check "600i (batch H 2): ek4's closure, ek2's on its line with a failing analysis: ek4's root answers"
+             (run {9 :throw 11 [[t4 [[:uint "u8"]]]]} [:closure t4 sig]) [[[:uint "u8"]] false true []])
+      (check "600i (batch H 2) control: the holder's own analysis failing: unknown"
+             (run {9 [[t2 []]] 11 :throw} [:closure t4 sig]) (unknown t4))
+      (check "600i control: the text's file not the crate's root file (typeck's *root-file*): unknown; the root file's: known"
+             [(run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure t1 sig] "g.rs")
+              (first (run {7 [[t1 [(ref-of [:param 0 "Q"])]]]} [:closure t1 sig] "f.rs"))]
+             [(unknown t1) [(ref-of [:param 0 "Q"])]]))
 ;; queue 600e (600e-85, slice 33): spawn_unchecked::{closure#1}'s glue, "blocks 5 against 7": its MaybeDangling<C> field needs no drop
     ;; by build's copy?, MaybeDangling's derived `impl<P: Copy> Copy` held by typeck's builtin Copy of every closure; now a closure's
     ;; Copy, where build asks, by its upvars (tc/*closure-copy*)

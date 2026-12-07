@@ -29803,3 +29803,63 @@ Alternatives considered:
 - Bind *closure-copy* in typeck itself. During inference a closure's upvars are not known yet.
 - Evaluate from_iter's constant through inline-fn-item and write a function constant. Its local `fun` has function pointer type,
   so a fndef constant stored there is no value codegen can write.
+
+## 2026-12-07 — Rust C2: other-closure-upvars finds a closure by its declaration span and answers only from its one holder (queue 600i, VM)
+
+The host's review batch H (`.tmp/q600/batch-H.md`, at mac/600-s32 0041e5bdb) found two faults in 40571d999's
+other-closure-upvars (build.ae). This line fixes both for slice 33 on branch 600i-s33 (on 0041e5bdb), in 98494576a.
+
+1, fails open. The function knew a closure by its type's text alone. rustc prints a macro_rules closure at the macro body's span,
+so two invocations in two functions give one closure text. The function collected every root with a closure on the text's line,
+took the first root's analysis that held the text, and cached that answer by the text for every later use. In the host's
+rvh4, `macro_rules! mk { ($k:expr) => { move |x: &D| $k == *x } }` is invoked as `mk!(*k)` in eka (upvar `&D`, no drop) and
+`mk!(k)` in ekb (upvar `D`, which implements Drop). userb's `drop(_3)` of ekb's closure became `goto`: eka's upvars were taken,
+so D's Drop would never run. The definers there have no type parameters. With generic definers (rvh3), passes' definer-closure?
+also took the first closure with the declaration span, and its walk up the parents threw an NPE at the crate's root
+(`(c/def-of (:parent x))` on a nil parent): ekb and userb were refused at PostAnalysisNormalize.
+
+2, fails closed. The definition was found by the first line of its node's `:span`, while typeck's text is closure-decl-span's,
+which skips the parentheses and outer attributes the node's span may hold. rvh1's ek3, `(` then `move |x| *k == *x` then `)` over
+three lines, was never found, so user3 kept a drop rustc removes. The `try` around the whole search also let one root's exception
+(an unrelated closure on the same line included) end it, and cached the nil.
+
+The fix:
+- `closure-defs-at` (build.ae, public): the closure definitions whose closure-decl-span four numbers are the text's, as
+  definer-closure? already matched. Both functions now use it.
+- other-closure-upvars analyzes every root that holds such a definition. Each root's analysis is caught apart. A root being
+  analyzed is `:blocked`, a failing one `:failed`. It answers only when exactly one closure across all of them has the text, and
+  no root was blocked or failed. Otherwise the closure stays unknown: its drop is kept and it is not Copy, 600e's fail-closed
+  rule. When typeck's `*root-file*` is bound, a text not of that file is not answered (the export binds it per module, as
+  typeck printed the text). The cache stays keyed by the text, its value now the answer over every holder; a blocked search is
+  not cached.
+- passes' definer-closure? asks whether any of the closures with the span lies under DEF, walking the parents with
+  `(some-> (:parent x) c/def-of)`. Its result differs from before only where the old one threw.
+
+Alternatives: the host's other suggestion, identifying the closure by its definer (close-definer-closures appending the
+definer's id to the closure type beside ARGS), would have answered rvh4's userb with ekb's own upvars rather than unknown. It
+was not taken because it changes the closure type's form, which mono, the printers and the run read in many places. A macro
+closure behind an opaque type in two roots now keeps its drop, which is fail-closed (usera's extra drop, as before 788d6f282).
+
+Checks:
+- pack-compare-test, 314 ok. The 600i cases are rebuilt over a real source, so typeck's own closure-decl-span gives the texts
+  (c/*src*): a macro closure invoked in eka and ekb, ek3's parenthesized closure, equivalent_key's shape, two functions on one
+  line. New cases are the macro closure in two roots, both ways round, unknown; two closures of the text in one root, unknown;
+  definer-closure? true for both definers, false for a third, with no exception; ek3's closure known (`&K`, no drop, Copy); and
+  ek4's closure answered while ek2's closure on the same line has a failing root. The controls are one holder (known), the
+  holder's own analysis failing (unknown), and a text of another file (unknown). With 0041e5bdb's build.ae and passes.ae the same
+  test fails 7 cases, among them the fail-open one: `[[&D] false true []]` where unknown was expected.
+- Library bodies. A scan of slice 32's 14 exports (`.tmp/shared/s32-lib-unit-exports`, `.tmp/q600i/scripts/foreigncl.py`, now
+  counting projected drops too) finds four bodies that drop a local holding another root's closure: hashbrown's insert and
+  resize_inner (the ScopeGuard, a Drop), and object's section_by_name and symbols. Their closures are equivalent_key's
+  `move |x| k.equivalent(&x.0)` and SectionTable::enumerate's `.map(|(i, section)| ..)`: neither is a macro closure nor
+  parenthesized, and each is the one holder of its text. No export refuses a body (core's 6 unexported keys are trait items and
+  a constructor), so no library body reached definer-closure?'s NPE. So no library body should change against 40571d999's
+  exports. The re-exports that would confirm it (hashbrown then object at 98494576a, `.tmp/q600i/export-s33.sh` in
+  `.tmp/q600i/lu-s33`, against `hb-s32-mine.edn` and `obj-s32-mine.edn` with `scripts/hbdiff.py`) were queued through
+  `.tmp/600-probe-gate.sh`. They were withdrawn unstarted at 10:37, with MemAvailable at 15-17 GB under the gate's 20 GB and slice
+  33's premerge waiting for this branch.
+- Merging with 600e-85 (7802597f6, in slice 33's premerge): build.ae merges cleanly. Its copy? asks typeck's Copy through
+  `tc/*closure-copy*`, which is copy? itself, so it reads these upvars. pack_compare_test.ae conflicts only where both branches
+  append cases at the end: keep both.
+- Run-side: the same functions serve a run's native builds (a program's own closure revealed through an opaque type that the
+  facts do not hold), with the same rules.
