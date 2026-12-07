@@ -3,7 +3,9 @@
 (in-ns 'java.net)
 
 (import '(java.io Closeable IOException InputStream)
-        '(java.util ArrayList Collections Enumeration List)
+        '(java.security CodeSource PermissionCollection Permissions)
+        '(java.util ArrayList Collections Enumeration List Objects)
+        '(java.util.jar Attributes$Name Manifest)
         '(jdk.internal.jrt ClassPathResources))
 
 (defclass ^:public URLClassLoader
@@ -51,6 +53,101 @@
 
   (method ^:public close :throws [IOException] ^void [this]
     (locking urls (set! closed true)))
+
+  (method ^:protected findClass :throws [ClassNotFoundException] ^{:tag (Class ?)} [this
+                                                                                    ^:final ^String name]
+    (let [path (.concat (.replace name \. \/) ".class")
+          res (.findResource this path)]
+      (when (some? res)
+        (try
+          (return (.defineClass this name res))
+          (catch IOException e (throw (ClassNotFoundException. name e)))))
+      (throw (ClassNotFoundException. name))))
+
+  (method ^:private getAndVerifyPackage ^Package [this ^String pkgname ^Manifest man ^URL url]
+    (let [pkg (.getDefinedPackage this pkgname)]
+      (when (some? pkg)
+        (cond
+          (.isSealed pkg)
+            (when-not (.isSealed pkg url)
+              (throw (SecurityException.
+                       (java-str "sealing violation: package " pkgname " is sealed"))))
+          (and (some? man) (.isSealed this pkgname man))
+            (throw
+              (SecurityException.
+                (java-str "sealing violation: can't seal package " pkgname ": already loaded")))))
+      pkg))
+
+  (method ^:private defineClass :throws [IOException] ^{:tag (Class ?)} [this ^String name ^URL res]
+    (let [i (.lastIndexOf name \.)]
+      (when-not (== i -1)
+        (let [pkgname (.substring name 0 i)]
+          (when (nil? (.getAndVerifyPackage this pkgname nil res))
+            (try
+              (.definePackage this pkgname nil nil nil nil nil nil nil)
+              (catch IllegalArgumentException iae
+                (when (nil? (.getAndVerifyPackage this pkgname nil res))
+                  (throw (AssertionError. (java-str "Cannot find package " pkgname)))))))))
+      (let [^:mutable ^byte/1 b nil]
+        (with-resources [^:final in (.openStream res)] (set! b (.readAllBytes in)))
+        (.defineClass this name b 0 (alength b)))))
+
+  (method ^:protected definePackage ^Package [this ^String name ^Manifest man ^URL url]
+    (let [^:mutable ^String specTitle nil
+          ^:mutable ^String specVersion nil
+          ^:mutable ^String specVendor nil
+          ^:mutable ^String implTitle nil
+          ^:mutable ^String implVersion nil
+          ^:mutable ^String implVendor nil
+          ^:mutable ^String sealed nil
+          ^:mutable ^URL sealBase nil
+          ^:mutable attr (.getAttributes man (.concat (.replace name \. \/) "/"))]
+      (when (some? attr)
+        (set! specTitle (.getValue attr Attributes$Name/SPECIFICATION_TITLE))
+        (set! specVersion (.getValue attr Attributes$Name/SPECIFICATION_VERSION))
+        (set! specVendor (.getValue attr Attributes$Name/SPECIFICATION_VENDOR))
+        (set! implTitle (.getValue attr Attributes$Name/IMPLEMENTATION_TITLE))
+        (set! implVersion (.getValue attr Attributes$Name/IMPLEMENTATION_VERSION))
+        (set! implVendor (.getValue attr Attributes$Name/IMPLEMENTATION_VENDOR))
+        (set! sealed (.getValue attr Attributes$Name/SEALED)))
+      (set! attr (.getMainAttributes man))
+      (when (some? attr)
+        (when (nil? specTitle)
+          (set! specTitle (.getValue attr Attributes$Name/SPECIFICATION_TITLE)))
+        (when (nil? specVersion)
+          (set! specVersion (.getValue attr Attributes$Name/SPECIFICATION_VERSION)))
+        (when (nil? specVendor)
+          (set! specVendor (.getValue attr Attributes$Name/SPECIFICATION_VENDOR)))
+        (when (nil? implTitle)
+          (set! implTitle (.getValue attr Attributes$Name/IMPLEMENTATION_TITLE)))
+        (when (nil? implVersion)
+          (set! implVersion (.getValue attr Attributes$Name/IMPLEMENTATION_VERSION)))
+        (when (nil? implVendor)
+          (set! implVendor (.getValue attr Attributes$Name/IMPLEMENTATION_VENDOR)))
+        (when (nil? sealed) (set! sealed (.getValue attr Attributes$Name/SEALED))))
+      (when (.equalsIgnoreCase "true" sealed) (set! sealBase url))
+      (.definePackage this
+                      name
+                      specTitle
+                      specVersion
+                      specVendor
+                      implTitle
+                      implVersion
+                      implVendor
+                      sealBase)))
+
+  (method ^:private isSealed ^boolean [this ^String name ^Manifest man]
+    (let [^:mutable attr (.getAttributes man (.concat (.replace name \. \/) "/"))
+          ^:mutable ^String sealed nil]
+      (when (some? attr) (set! sealed (.getValue attr Attributes$Name/SEALED)))
+      (when (nil? sealed)
+        (when (some? (set! attr (.getMainAttributes man)))
+          (set! sealed (.getValue attr Attributes$Name/SEALED))))
+      (.equalsIgnoreCase "true" sealed)))
+
+  (method ^:protected getPermissions ^PermissionCollection [this ^CodeSource codesource]
+    (Objects/requireNonNull codesource)
+    (Permissions.))
 
   (method ^:public findResource ^URL [this ^String name]
     (for-each [^URL base (.getURLs this)]
