@@ -2999,3 +2999,72 @@ changed beyond the three branches: `bin/rv64i check`'s routes record (test/asm/r
 the first four). The torture AOT cell: 6,278 of 6,332 linked with 615's clang23 packs (`-faddrsig`) and the triage's linker; the run:
 6,209 of 6,278, the 69 others `:by-design` in torture-run-triage.edn's classes. The crop's scores: completeness 98.71% (99.50% of
 what is meant to pass), maturity 100%, independence 100%.
+
+## As built: RV9+, the read and print deferred (2026-12-07; branch rv100-readprint, from mac/asm-rv-1207 daefce80e)
+
+The read cell's and the print cell's deferred classes this branch could turn into passes, by the encoder, decoder and checks, each
+judged by the test's own CHECK lines (no LLVM tool at check time; llvm-mc 23.1.7 run by hand only to compare messages).
+
+**Encode check, reject level** (arbace.repr.asm.riscv64.enc, encheck): 3,716 to 3,740 of 3,744 lines (9 new: the suggestion lines of
+invalid-instruction-spellcheck are judged now that their text is LLVM's).
+- `:spell-suggestion` 1: RISCVMnemonicSpellCheck ported (AsmMatcherEmitter's emitMnemonicSpellChecker: edit distance at most 2 without
+  replacements, StringRef::edit_distance's indel form, candidates in the matcher table's order, only mnemonics whose features hold);
+  every suggestion list of the corpus equals llvm-mc's. The text-alone rule of encheck takes `did you mean: ...` as it took the
+  feature lists.
+- `:rvv-constraints` 2: validateInstruction's RVV checks ported; the table holds each instruction's VS1VS2Constraint (`:vconstraint`,
+  231) and VMConstraint (`:vm-constraint`, 474), `table gen` again (nothing else moved); the register group is the operand's LMUL or
+  a segment load's NF; Zvvfmm's `v0.scale` rule too.
+- `:rvy-base` 6: RISCVISAInfo's `y` base (rv32y/rv64y, implying i) and checkDependency's rules (Zcd, Zcmp, Zcmt, Zclsd, Zcf, xwchc,
+  the RV32-only list) on the implied set; Zvl's rule not ported (no line needs it).
+- `:reader-syntax` 3: `.insn`'s raw form and a pseudo jump's `%` specifier refused with MCAsmParser's "unknown token in expression".
+- `:unanchored-fuzz` 3 (RVS109 (a)'s order rule): rv32c-fuzzed-invalid's error lines name no line, and their texts are stale; LLVM's
+  own run passes them because FileCheck finds each unanchored line, in order, in the diagnostics with their echoed source lines.
+  encheck now builds that stream (`<stdin>:L:1: error: MSG`, the source line, the caret) and searches the run's unanchored lines in
+  file order from the previous match, as FileCheck does; Arbace's messages for the three statements are llvm-mc 23.1.7's.
+- `:unchecked-prefix` 4: `:na` (RVS103 (a), R1), the reasons kept.
+Controls (test/asm/controls-encode-riscv64.txt, five new, a control may now replace the subject's statement): a raw `.insn` given
+another's message, a suggestion list, an overlap message, a Y-base message, a fuzz line's statement replaced by a valid one.
+
+**Decode check** (arbace.asm.riscv64.decode-check). dis 8,216 to 8,258 of 8,258: `:assembler` 42 (Disassembler/RISCV's
+branch-targets, -xcv, -xqci and riscv-mapping-symbols, the 14 vendor lines of RVS111 (a) among them) are judged by the object
+verdict's own assembler and llvm-objdump view (objcheck's `runs`, `assemble-run`, `judge-run`: RV5's object, RV4's decoder and
+printer), the k-th assembling run paired with the file's k-th object run; all 42 met. enc 10,237 to 10,286 of 10,520:
+`:option-state` 21 (option-arch 11, option-rvc 8, option-exact 2) and option-exact's 4 `:no-text`: an llvm-mc run's encodings are
+decoded under the encoder's own state at their line (enc/initial-state from the run's options, enc/directive over the file's
+`.option`/`.attribute` statements above the line); `:same-bits` 24 (rvzicbop-valid, RVS109 (a)): bytes another instruction's encoding
+too are held to the text the file's own disassembly run states for them (prefetch.i over `ori zero, t0, -2048`). Left: `:no-text` 1
+(rv32p-valid:376, pm2add.h, no run states a text), `:na` by RVS103 (a), R1; `:fixup` 111, `:insn` 107, `:reloc-text` 15 are
+RVS107's print-from-forms agent's, untouched.
+The enc level's format changes (for that agent): (1) a CHECK text that echoes a directive (starts with `.` other than `.insn`, or
+matches the end of one of the file's directive lines, `.option arch, +c`) is no instruction's text and is dropped, so the encoding
+pairs with the next; (2) an llvm-objdump text that is a raw word alone (`4108`, `00052503`, the bytes column) is not a text; (3) the
+features of an llvm-mc run's case are those at its line; (4) a `:same-bits` case retried with the objdump run's text of its block.
+Rows and reasons are as before (`enc-fails.txt`'s columns unchanged).
+Controls (test/asm/controls-decode-riscv64.txt): `obj` (branch-targets' object held to branch-targets-xqci's lines) and `mut`, a
+mutant whose met count must drop: option-rvc with `.option rvc` turned `norvc` at line 37 (the state is read), rvzicbop-valid's
+CHECK-OBJ `prefetch.i` turned `prefetch.r` (the pairing is held to the stated text).
+
+**Object verdict**: `:mc-dump` 15 is `:na` by RVS104 (a), R2, keyed on the test's own `REQUIRES: asserts` (objcheck/requires-asserts?:
+the class is assigned only to a test that states it); control `mc-dump-without-asserts`: Relocations/mc-dump.s without that line,
+its 15 lines must fall into a failing class, and they do.
+
+**The :na rules.** test/crops/crops.edn's `:na-rules :asm-riscv64` names the two rules (`:no-stated-verdict`, its marks
+`^unchecked: ` and its assigned class `:no-text`; `:requires-asserts`, `:mc-dump`); a class carries `:rule`; crops.score's
+na-class-problems checks a keyed class (the rule exists, its `:match` only the rule's marks or its id among the rule's assigned, no
+list of cases, a `:decided` naming the user) and, in a crop with rules, an unkeyed `:na` class names the user's decision. Self-test
+controls: a judged run's reason under R1, a class the rule does not assign, an unknown rule, a list of cases, no decision.
+
+**Proposals.**
+- RVS122: judge the encode check's unjudged text lines. A prefix that only states errors but whose CHECK line lacks `error:` (rvv/invalid.s,
+  335 lines, aliases-invalid, rvv-zvvfmm-invalid, rv32zclsd-invalid, ...) is not judged today. Judging all of them by the chain above
+  (493 lines): 293 pass (rvv/invalid.s 206 of 206, its 124 overlap lines among them), about 200 do not, mostly echo and note lines the
+  stream does not yet carry. (a) build the notes and the echoed operand lines, then judge them (recommended, about 0.5 day); (b) leave
+  them unjudged (they are in no denominator).
+- RVS123: `:no-text`'s one case (rv32p-valid:376) is stated by no run; (a) keep it `:na` under R1 (recommended); (b) ask upstream.
+
+**Checks and scores.** encode-check (5,103 of 5,103; reject 3,740 of 3,744, the 4 `:na`) and decode-check (dis 8,258 of 8,258; enc
+10,286 of 10,520) re-recorded by their `--record`, every control failing; roundtrip 807 of 807, `table check` equal to a fresh
+generation, lld-check 951 of 951, object-verdict 15,739 of 15,739 applicable (117 `:na`), their records holding; `bin/reap --record`,
+`bin/crops-score --record` and `--judge --strict` with no problem, crops-score's, reap's and records-check's self-tests passing.
+asm-riscv64: completeness 98.71% to 98.91% (meant 99.50% to 99.63%); read 17,908 / 0 / 0 (4 `:na`), print 11,093 / 233 / 0 (1
+`:na`; the 233 RVS107's), AOT's design 136 to 121 (`:mc-dump` 15 `:na`); maturity and independence 100%.
