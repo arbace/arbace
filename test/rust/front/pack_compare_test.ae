@@ -801,6 +801,52 @@
         (check "negative: the old text (`+ '_`, 600g's s31b vectors census) is not rustc's"
                (= (pr mh) "for<'a> fn(&'a s::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + '_ {h::map::make_hasher::<u32, (), s::hash::RandomState>}")
                false)))
+    ;; queue 600j (the host's review batch H, 3): ext-opaque-elided's region by rustc_resolve's elision (late.rs'
+    ;; resolve_fn_params): a `'static` input, a trait object's own region no candidate, a `self` receiver deciding alone
+    ;; (find_lifetime_for_self), two parameters with regions failing; the host's el.rs, compiled by the pinned rustc
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {"x" "Mod" "x::h" "Fn" "x::g" "Fn" "x::k" "Fn" "x::q" "Fn" "x::Foo" "Struct" "x::Bx" "Struct" "x::{impl#0}" "Impl"
+                      "x::{impl#0}::m" "AssocFn" "x::{impl#0}::b" "AssocFn"}}
+          u8t '(prim "u8")
+          fnb '[(trait "core::marker::Sized" [(param -2 "impl")])
+                (trait "core::ops::function::Fn" [(param -2 "impl") (tuple [])])
+                (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [])] (prim "u8"))
+                (type-outlives (param -2 "impl") "'_")]
+          fnd (fn [ins oargs] {:generics [] :parent-count 0 :has-self false :predicates [] :inputs ins :variadic false :safety "Safe" :abi "\"Rust\""
+                               :output oargs})
+          dynf '(dyn (trait "core::ops::function::Fn" [(tuple [])]) [(proj "core::ops::function::FnOnce::Output" [(tuple [])] (tuple []))] [] "'static")
+          foo '(adt "x::Foo" [(lt "'x")])
+          si {:fns {"x::h" (fnd [(list 'ref "'static" false u8t)] '(opaque "x::h::{opaque#0}" []))
+                    "x::g" (fnd [(list 'adt "x::Bx" [dynf]) (list 'ref "'^#0" false u8t)] '(opaque "x::g::{opaque#0}" [(lt "'^#0")]))
+                    "x::k" (fnd [(list 'ref "'^#0" false u8t) (list 'ref "'^#1" false u8t)] '(opaque "x::k::{opaque#0}" [(lt "'^#0") (lt "'^#1")]))
+                    "x::q" (fnd [(list 'fnptr [(list 'ref "'^^#0" false u8t)] '(tuple [])) (list 'ref "'^#0" false u8t)] '(opaque "x::q::{opaque#0}" [(lt "'^#0")]))
+                    "x::{impl#0}::m" (assoc (fnd [(list 'ref "'^#0" false foo) (list 'ref "'^#1" false u8t)] '(opaque "x::{impl#0}::m::{opaque#0}" [(lt "'x") (lt "'^#0") (lt "'^#1")]))
+                                            :parent-count 1)
+                    "x::{impl#0}::b" (assoc (fnd [(list 'adt "x::Bx" [foo]) (list 'ref "'^#0" false u8t)] '(opaque "x::{impl#0}::b::{opaque#0}" [(lt "'x") (lt "'^#0")]))
+                                            :parent-count 1)}
+              :impls {"x::{impl#0}" {:trait nil :self foo :generics '[(lifetime "'x")] :parent-count 0}}
+              :opaques (into {} (for [o ["x::h" "x::g" "x::k" "x::q" "x::{impl#0}::m" "x::{impl#0}::b"]] [(str o "::{opaque#0}") fnb]))
+              :adts {"x::Foo" {:generics '[(lifetime "'x")]} "x::Bx" {:generics '[(type "T")]}}}
+          a [:re-bound "'a" :late] b [:re-bound "'b" :late] x [:re-early 0 "'x"]
+          el (fn [o args] (binding [c/*si* si c/*std* sd] (c/ext-opaque-elided o args)))]
+      (check "600j elision: a 'static input: 'static, though the opaque type has no argument for it (el.rs' h)"
+             (el "x::h::{opaque#0}" []) [:re-static])
+      (check "600j elision: h's fn item type, rustc's `+ 'static`"
+             (binding [c/*si* si c/*std* sd c/*in-value* false c/*erased-regions* true] (c/print-ty [:fndef "x::h" []]))
+             "fn(&'static u8) -> impl Fn() -> u8 + 'static {x::h}")
+      (check "600j elision: a trait object's own region is no candidate: the reference's (el.rs' g, `Box<dyn Fn()>, &u8`)"
+             (el "x::g::{opaque#0}" [a]) a)
+      (check "600j elision: a fn pointer's own region is no candidate"
+             (el "x::q::{opaque#0}" [a]) a)
+      (check "600j elision: &self decides alone, the receiver's reference (not the impl's 'x, nor the later &u8)"
+             (el "x::{impl#0}::m::{opaque#0}" [x a b]) a)
+      (check "600j elision: self: Box<Self> gives none, the later parameter decides"
+             (el "x::{impl#0}::b::{opaque#0}" [x a]) a)
+      (check "600j negative: two parameters with regions: elision fails (rustc's error), none"
+             (el "x::k::{opaque#0}" [a b]) nil)
+      (check "600j negative: the old rule took Box<Self>'s 'x (the first input's first region)"
+             (= x (el "x::{impl#0}::b::{opaque#0}" [x a])) false))
     ;; queue 600k (s32): a closure's signature deduced from a trait object of the crate's own (its Fn sugar's elided region the
     ;; local `[:re-bound nil 1]`) keeps the object's binder as its late-bound region, which erasure keeps: hashbrown's
     ;; reserve_rehash `&|table, index| ..` for raw.rs' `&dyn Fn(&mut Self, usize) -> u64`, the record's `for<'a> extern
