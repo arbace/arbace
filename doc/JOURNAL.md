@@ -29302,3 +29302,44 @@ reads, and deps-key adds its bytes ("(none)" without one); core-arch-native read
 the key with no file and with LIB_CORE_CACHE naming a directory without the file is the old one (508949c4..), 600i's x86 pass
 (4e50d868..) and its ops2 pass (9c24bc0f..) each another. Alternatives considered: keying on the facts as read (the filtered map
 printed), which depends on the map's print order; the file's bytes are a stricter and simpler key.
+
+## 2026-12-06 — Rust C6: slice 30, the thirteenth merge, std's last row, C6 own in the six samples (queue 600, VM)
+
+What was done: merged 600-s30-all a561c4caf (600e-75 1b0d3827b with 600e-63..75, 600c-n 152a39c01, 600g-c21 7cc45804b, 600g-c20
+f62859510, 600c-core-alloc d9ff913b2, rust-iface-1205 eaca612d2, 600c-iface-len 6029afec6) onto slice 29's head d4a790876
+(8164eb64a; the key lists the sorted union: core 2,109, alloc 496, std 501, memchr 46); core-attrs from
+.tmp/shared/core-attrs-s30; exported at the merged head (alloc and std whole; core --add with to_array's and driftsort_main's
+bodies dropped first, since --add never refreshes a body: 4 bodies of 10 keys, the pass cache made afresh once; the rest whole),
+the snapshot .tmp/shared/s30-lib-unit-exports for the lines; merged 600k 7f3f03fa9 at the hold (12e254059: build_run.ae's
+evaluation, the exports kept); the rounds (one in every crate, no new key), the checks, the scoped regression and the host's C6
+assembly (`bin/rsi std-assemble s30/c6 --own .. --cases samples`); the byte check against slice 29's exports (s30/bcheck.py: 24
+changed bodies, each by a merged commit; new bodies core 2, alloc 1). inline-keys --record found nothing new.
+
+Result: L2 and items all equal in every crate (std 6,511 of 6,511 and 389 of 389: rust_eh_personality_impl builds equal again,
+7f3f03fa9's scalar pair Indirect). The closures of abort.rs (9,094 defines), std.rs (9,810) and threads.rs (9,542) and all 73
+cases have no rustc row; C6: 10,290 own, 0 rustc's, each of the six samples (intrinsics, panics, std.rs, threads, unwind,
+vectors) 0 rustc's; globals 3,475 own, 15 rustc's (as in slice 29); the assembly's checks and controls pass. All six samples are
+C6 own. The tree, `s30-own-tree.tar.xz` (sha256 09484406e768369003ca6efbf4c6572c1bc2899a0a113c496e64e34177db86d7), is on
+600-c6-trees 881a05512, assembled at 12e254059; the host records `bin/rsi check --std own --record` with it.
+
+The byte check: 600e-66 (78b2e9e87, a raw pointer coerced to a trait object) changed std's spawn_unchecked and four take_box and
+both `__rust_panic_cleanup` (panic_abort's a dead temp of the `unreachable!()` tail's coercion to `+ 'static`); 6029afec6's
+array lengths with their text changed 13 bodies' from_*_bytes fn types (std 2, gimli 4, miniz_oxide 2, object 3, panic_unwind
+2); 152a39c01 to_array's splat (N, not a variable); d3fb91575 driftsort_main's zero-length-array drops; 5d329a24e three bodies
+with Box's open drop. New: bitand_assign (ed4e7125f), AssertUnwindSafe's call_once (1f4797568), alloc's stable_sort (d9ff913b2).
+c20's renumbering of 76 core bodies does not show: --add keeps core's existing bodies.
+
+Finding: 5d329a24e (600e) said "Expected export changes: none (drop shims are built at the run; no export holds one)", but a
+body that moves out of a Box drops the rest of it open (elaborate_drops' open drop of the Box's contents), so three exported
+bodies carry those forms (alloc's Box<F, A>: FnOnce call_once, std's ThreadInit init, panic_unwind's imp::cleanup): `Unique<T>`,
+`NonNull<T>` and the Drop::drop fn type now as MIR writes them, placeholders before. Each is equal to rustc's in both slices; the
+commit's expectation was too narrow, not its change. Regression: type-id-check, inline-test, pack-compare-test, core-essential
+and essential pass; std-iface --units (every fact equal, the modules' summary the known file's since 8bfb48cba) and
+alloc-iface --units (every fact equal) exit 1 only for the failures already recorded on the host's base of 2026-12-01: the pure
+cases' three (hashbrown's index), alloc's ConvertVec negative and alloc-iface's native-extras drift.
+
+Why: the coordinator's slice 30 (board items 3h-3m); 7f3f03fa9 is 600k's answer to slice 29's finding. Alternatives considered:
+exporting core whole to take c20's renumbering (not needed for C6, and a later whole export takes it); rerunning the two
+interface unit checks on the base to tell the known failures from new ones (their runs of 2026-12-01 and 12-02 in the VM's
+.tmp/q600/logs: reg-alloc-iface.log has alloc's failures line for line, reg20-std-iface.log the same three pure cases and the
+summary drift 8bfb48cba has since re-recorded; so no run was needed).

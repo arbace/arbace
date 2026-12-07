@@ -9085,6 +9085,63 @@ movemask, is_available x2). No body changed by 524ddaf6a's `'^^#N`, d89593137's 
 removed; hashbrown unchanged. inline-keys --record: core +5, std +1, memchr +2. Regression: type-id-check, inline-test,
 pack-compare-test, core-essential, essential pass.
 
+### Slice 30: the thirteenth merge, std's last row, C6 own in the six samples (queue 600)
+
+On d4a790876: 600-s30-all a561c4caf (600e-75 1b0d3827b with 600e-63..75, 600c-n 152a39c01, 600g-c21 7cc45804b, 600g-c20
+f62859510, 600c-core-alloc d9ff913b2, rust-iface-1205 eaca612d2, 600c-iface-len 6029afec6) as 8164eb64a, the key lists the sorted
+union (core 2,109, alloc 496, std 501, memchr 46); core-attrs from .tmp/shared/core-attrs-s30 (909826a4). Exports at the merged
+head: alloc and std whole, core --add (to_array's and driftsort_main's bodies dropped first, since --add never refreshes a body: 10
+keys, 4 bodies, the six keys without a body asked again; the pass cache made afresh once, 106 min), the rest whole; the snapshot
+.tmp/shared/s30-lib-unit-exports. Then 600k 7f3f03fa9 (a library constant of a scalar pair evaluates Indirect) merged at the hold
+as 12e254059, the exports kept (the change is the build's evaluation, not an export's), then the rounds: one in every crate, no
+new key.
+
+| crate | L2 equal | items equal |
+|---|---|---|
+| core | 1,180 of 1,180 | 344 of 344, equal by fold 1 |
+| alloc | 455 of 455 | 36 of 36 |
+| std | 6,511 of 6,511 | 389 of 389 (29: 1 refused) |
+| memchr | 72 of 72 (1 round; 29: 2) | 4 of 4 |
+| the backtrace crates, hashbrown, libc, panic_abort, panic_unwind | all | all |
+
+| the refreshed tree | 29 | 30 |
+|---|---|---|
+| own defines | 10,683 | 10,684 |
+| abort.rs rustc's | 1 (std) | 0 of 9,094 |
+| eval/std.rs, eval/threads.rs | 1, 1 (std) | 0 of 9,810, 0 of 9,542 |
+| the 73 cases | each std 1; none all own | all 73 own (9,094 to 9,810 defines; the 74th, the list's `missing`, no IR) |
+
+std's last row is gone: 7f3f03fa9 writes `UNWIND_DATA_REG: (i32, i32)`'s 8 bytes as `(indirect-bytes ..)`, as rustc's
+op_to_const keeps a scalar pair Indirect, so rust_eh_personality_impl builds equal again (std's items 389 of 389) and leaves
+every closure. Nothing else moved: L2 and items in every other crate as in slice 29, own defines +1 (that function).
+
+C6, `bin/rsi std-assemble s30/c6 --own .. --cases samples` (the host's verb): 10,290 own, 0 rustc's (0 differ, 0 refused, 0
+no-symbol, 0 the splice's fallback, 0 not built, 0 dangling); intrinsics 9,393, panics 9,144, std.rs 9,810, threads 9,542, unwind
+9,150 and vectors 9,439 defines, each 0 rustc's (29: 1, std's); globals 3,475 own, 15 rustc's (core 7, std 7, memchr 1, as in
+29); its checks and controls pass (57 units read back, every define's normal form the own tree's; 153 undefined symbols, none the
+whole tree defines; no dangling name; every case root defined). All six samples are C6 own. The tree is
+`s30-own-tree.tar.xz` (sha256 09484406e768...) on 600-c6-trees 881a05512, assembled at 12e254059; the host records `bin/rsi check
+--std own --record` with it.
+
+The exports against slice 29's (s30/bcheck.txt, `:line` and `:anon` stripped as before): 24 bodies changed, every one by a merged
+commit. 600e-66's raw pointer coerced to a trait object (78b2e9e87, Pointer(Unsize)): std 5 (spawn_unchecked, its commit's
+expected change, and the four take_box of panicking's panic_handler, begin_panic and resume_unwind payloads), panic_unwind's and
+panic_abort's `__rust_panic_cleanup` (panic_abort's `unreachable!()` tail: the coercion of `*mut (dyn Any + Send)` to `+ 'static`
+is now the same-principal upcast, a temp that the call leaves dead). 6029afec6's array length with its text in from_ne/be/le_bytes'
+fn types (`[u8; core::::num::{impl#N}::..::{constant#0}]`): std 2, gimli 4, miniz_oxide 2, object 3, panic_unwind 2. 5d329a24e's
+MIR type forms of Box's open drop (`core::ptr::Unique<T>`, `NonNull<T>`, the Drop::drop fn type, placeholders before): alloc's
+Box<F, A>: FnOnce call_once, std's ThreadInit init, panic_unwind's imp::cleanup; its commit expected none ("only a drop shim has
+open drops"), but a body that moves out of a Box drops the rest of it open, so three exported bodies have them, each equal to
+rustc's. core: to_array's splat at N, not an inference variable (152a39c01's OpAssign with variables), driftsort_main's drops of
+a zero-length array gone (d3fb91575). New bodies: core 2 (bitand_assign, listed since 2526e3681 and exported now that ed4e7125f's
+`use super::*` takes BitAnd; AssertUnwindSafe's call_once, 1f4797568's key), alloc 1 (stable_sort, d9ff913b2's key); nothing
+removed. c20's renumbering of 76 core bodies and EXP_MIN's `:consts` don't show: --add keeps core's existing bodies (the next
+whole core export takes them). inline-keys --record: nothing new. Regression (s30/reg): type-id-check, inline-test,
+pack-compare-test, core-essential, essential pass; std-iface --units: every fact equal and the modules' summary the known file's
+(8bfb48cba, merged here), exit 1 for the pure cases' three known failures (hashbrown's index); alloc-iface --units: every fact
+equal, exit 1 for the same three, the ConvertVec negative and the native-extras drift of its summary (alloc::alloc 2 -> 10,
+alloc::slice), the same failures as the host's base on 2026-12-01: none of this slice's.
+
 ### Slice 19e (queue 600e): std's differing L2 callees after the slice 18 merge
 
 The slice 18 merge (272e28491: 600c's 7b253c0de, 600g's 9d8daa282, 600e's 922678834) changed typeck, build, build_run,
