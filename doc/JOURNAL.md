@@ -29753,3 +29753,19 @@ Which exports change: every crate's, in these spans only, at its next export. Th
 core_check.ae; its content does not depend on the writer: re-keyed, 4a2b0c3d (the base's, kit s32-3's) to 55abe4f9, the
 attributes kept, `bin/rust-front core-attrs` current). The CORE_RAW debug dump (core_check.ae, by hand only)
 still prints the raw bodies with their metadata.
+
+## 2026-12-07 — Rust C2: strip-reader-meta through a map entry held in a seq; an export's whole-file check (queue 600l, VM)
+
+On 600l-meta b0ad0afeb (slice 33b), the host's review batch H, finding 4: strip-reader-meta returned a map entry untouched
+(`(map-entry? x) x`), so a front-end literal inside a map entry held in a seq or a vector (`(seq m)`, `(vec m)`, `(sort-by key
+m)`) kept its `^{:line N, :column M}`; a map's own entries were stripped (reduce-kv). No export holds such an entry today (the
+re-exported alloc and hashbrown had none left). The clause is gone: a map entry is a vector, and when something in it changes
+mapv gives a vector, printed alike. pack-compare-test's case (slice 33b): `(seq (array-map :a lit))`, `(sort-by key {:b [lit]
+:a 1})` and `[lit]`, each literal without metadata after the strip, export-line's text without a position, the plain print
+unchanged; pack-compare-test passed, 309 ok.
+
+The whole-file check the review suggested: bin/lib/repr-rust/core-build.bash's rf_export_positions FILE TAG counts the lines
+that hold `:line N, :column M` and fails (status 1, the count on the standard error) when one does, after lib-export's and
+core-export's two writes and lib-unit's `export core` (bin/rust-front); for `export core --add` the added bodies' file before
+it is appended (the export's earlier bodies may predate export-line: an export from before b0ad0afeb holds them, slice 32's
+alloc 548 lines). No export text changes.
