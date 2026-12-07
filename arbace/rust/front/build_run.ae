@@ -1705,6 +1705,25 @@
   "queue 479: the def path of the exported body core-instance reprints (an inline const's parent: build's *body-def*)"
   nil)
 
+(def ^:dynamic *instance-name*
+  "queue 600k (s31b): the name of the exported body core-instance reprints, its path as its own crate prints it (the export's
+  :name, `hash::random::RandomState::new::KEYS::{constant#0}::{closure#1}`), *instance-def*'s text"
+  nil)
+
+(defn tlsref-at
+  "queue 600k (s31b): a thread-local static's reference `(tlsref MUT PATH)` in another crate's exported body, its PATH as its own
+  crate printed it, reprinted as the program prints another crate's (def_path_str: the crate's name, the visible path,
+  `std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL`, rustc's MIR text), when it is a static
+  nested in the body's own item (thread_local!'s `__RUST_STD_INTERNAL_VAL`), its def path the body's DEF with the rest of the
+  path; else Y as it is"
+  [y def nm]
+  (let [p (nth y 2 nil)]
+    (if (and (= 3 (count y)) (string? p) (string? def) (string? nm) (str/starts-with? p (str nm "::")))
+      (if-let [t (try (binding [c/*in-value* true] (c/print-def-path (str def (subs p (count nm))) [])) (catch Throwable _ nil))]
+        (list 'tlsref (second y) t)
+        y)
+      y)))
+
 (declare inline-fn-item)
 (def ^:dynamic *inline-const-wanted*
   "queue 600c: within lib-unit's run, an atom of what a generic inline const's evaluation at an instance wanted that no export
@@ -1935,6 +1954,11 @@
         (and (= 'unevaluated (first y)) (:nc m)) (with-meta y (cond-> (update m :nc (fn [[d as]] [d (mapv #(c/subst % args) as)]))
                                                                 (some #(and (vector? %) (= :param (first %))) (tree-seq coll? seq (second (:nc m))))
                                                                 (assoc :nc-generic true)))
+        ;; (queue 600k (s31b): a thread-local static of the body's own item, its path the program's, tlsref-at; not in the
+        ;; crate's own unit, mono/*lib-crate*, whose MIR prints its local path as the export does, and whose unit takes the
+        ;; static's symbol from that text)
+        (and (= 'tlsref (first y)) *instance-name* (not= *export-crate* mono/*lib-crate*))
+        (let [z (tlsref-at y *instance-def* *instance-name*)] (if m (with-meta z m) z))
         ;; queue 600c: a repeat's count of a const parameter (escape's `[x; N]`) and a const parameter's value (as_chunks'
         ;; `N`, skip_search's) at the instance's arguments, as mono's instantiate* takes them for a local instance
         (and (= 'repeat (first y)) (vector? (:count m)) (seq args))
@@ -2580,7 +2604,7 @@
 (defn- core-instance
   "A native core body at the instance's ARGS, printed in the program's crate: {:def :args :body :promoted} or nil"
   [entry args]
-  (binding [*export-crate* (first (str/split (str (:def entry)) #"::")) *instance-def* (:def entry)]
+  (binding [*export-crate* (first (str/split (str (:def entry)) #"::")) *instance-def* (:def entry) *instance-name* (:name (:body entry))]
   (let [b (sized-const-eval (reprint (cond-> (:body entry) (seq args) mark-param-drops) args))
         ;; queue 479: the locals RemoveZsts takes as zero-sized: rustc's optimized_mir is the generic body's, so a local whose
         ;; type is concrete there (no parameter) and zero-sized by mono's layout (remove_zsts.rs' maybe_zst kinds but fn items

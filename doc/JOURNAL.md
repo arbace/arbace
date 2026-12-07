@@ -29489,3 +29489,62 @@ The 48 bodies are driftsort_main and the 47 reached only through it. Slice 31b's
 with the two-phase marks (600l's core-drop-keys.txt). With those exports, both sort chains are native at 620e8ad6f with this
 commit, which itself changes only the refusal's message. So the class should be 0 in slice 32's whole-std measure, which this line
 did not run.
+
+## 2026-12-07: queue 600k, two printing classes of slice 31b's vectors measure: an opaque output's elided lifetime, a thread-local static's path
+
+600g's slice 31b vectors measure (record configuration, kit s31b; .tmp/q600g/s31b-record-config/vectors.c2-census.tsv) left N 34,
+its 38 record lines cascading from 4 roots. Two of the roots are printing classes:
+
+1. hashbrown::map::HashMap::reserve, 2 instances, statement 2 (call/text): the fn item type of make_hasher printed `for<'a>
+   fn(&'a std::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + '_ {..}` where rustc prints `.. + 'a {..}`.
+   hashbrown's `make_hasher<Q, V, S>(hash_builder: &S) -> impl Fn(&(Q, V)) -> u64 + '_`: the interface (std/deps/hashbrown-iface.edn)
+   writes the opaque type's arguments `[Q V S '^#0]`, the captured elided lifetime the signature's anonymous `'^#0`, and its bounds'
+   outlives region `'_` (core_check's item bounds lower an elided region erased). collect's :ext-opaque took `'_` as an erased
+   region. rustc's region is the opaque type's own lifetime parameter, at its argument, the signature's late-bound region, named
+   'a by the signature's binder. Then the Fn bound's own binder: rustc's name_all_regions takes its names past
+   used_region_names, which prepare_region_info collects at the outermost binder alone (the signature's named regions, not the
+   names given to its anonymous ones), so the bound's region is 'a again. Once `'_` became 'a, print-opaque's names in use (the
+   clauses' region names) would have named it 'b.
+   - collect.ae: ext-opaque-elided, the region an elided `'_` of another crate's opaque type's bounds stands for: the defining
+     function's input elision (its inputs' one region, else the first input's, `&self`'s), found among the opaque type's
+     arguments in the function's output, at the printed arguments; nil when it is not one of them (`'_` as before). :ext-opaque
+     replaces the bounds' `'_` by it before substituting.
+   - collect.ae: *binder-names*, bound by :fndef to the region names of its signature before naming its binder, print-opaque's
+     names in use within it (elsewhere the clauses' names, as before). 9c32d7158's prepare_resize (`for<'b, 'a> fn(&'b
+     RawTableInner, &'a Global, ..) -> .. impl for<'b> FnMut(&'b mut RawTableInner) + 'a ..`) keeps its text: its 'a is a named
+     region of the signature.
+2. std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}, statement 0 (assign/text): thread_local!'s static printed
+   `hash::random::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL` where rustc prints
+   `std::hash::RandomState::new::KEYS::..`. build.ae writes `(tlsref MUT PATH)` with print-def-path in the crate being exported
+   (std, its local path), and the run's reprint did not touch it, while the record's text is def_path_str in the program (the
+   helper's mirdata.rs `self.path`): the crate's name and RandomState's visible path. The function constants beside it were
+   already reprinted from their :tc.
+   - build_run.ae: tlsref-at, reprint's case for a tlsref whose path is under the body's own name (the export's :name; a static
+     nested in the body's item): its def path the body's def path (*instance-def*) with the rest of the path, printed by
+     print-def-path in value form as the program prints another crate's (visible path, else the default path from the crate:
+     `std::io::stdio::OUTPUT_CAPTURE::..`); core-instance binds *instance-name*. Not in the crate's own unit (mono/*lib-crate*
+     equal to the body's crate), whose MIR prints the local path as the export does and whose tls-sym takes the static's symbol
+     from that text (`crate::` + PATH through inherent-def-path). In the program run the static's symbol already came from the
+     record's :def and :def-id (the tls fn), so the symbol does not depend on the text.
+   - Reached only where std's thread_local! closure is instantiated in the program (RandomState::new is #[inline]); the other
+     thread-locals (LOCAL_PANIC_COUNT's) are upstream instances, never compared, so no body equal before can change.
+
+Both are run side only: neither changes an export or an interface. The run reprints the exported bodies' fn constants and types
+from their :tc with the interfaces' :fns and :opaques (1) and the bodies' tlsrefs (2), so kit s32's exports serve as they are.
+collect.ae is in core-attrs' key, but the attributes do not depend on printing: the key is recomputed, the attributes not.
+
+Alternatives considered:
+- Writing the elided region at export time (core_check's item bounds resolving `'_` by elision, `'^#N`): it changes
+  hashbrown's interface, which std's deps pass makes, so std's export with it; the run can find the region from what the
+  interface holds.
+- Mapping `'_` after substitution: the instance's erased arguments would be taken for it too.
+- Writing the static's def path into the export's tlsref: it changes std's export (slice 32's are running); the run has the def
+  path from the entry.
+
+Checks: pack-compare-test, 10 new cases, 292 ok: make_hasher's fn item type at rustc's text from an interface with hashbrown's
+entries (the base's collect.ae prints the census's `+ '_`, by experiment), the elided region at the opaque type's argument,
+9c32d7158's named case unchanged, an opaque type whose arguments lack the region giving none, the old text not rustc's; KEYS'
+static at rustc's text, a module's static with the crate's default path, reprint at a program's instance, and the negatives:
+std's own unit keeps the export's text, a static not nested in the body's item stays. The run's facts used were read from kit
+s31b's files: the export's KEYS closure body (:def, :name, its tlsref), hashbrown's interface's make_hasher and its opaque's
+bounds, std's interface's `std::hash::random::{impl#0}`. No probe was run.

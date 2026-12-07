@@ -1610,6 +1610,13 @@
 
 (def ^:dynamic *sig-static* false)   ; queue 474: within a function item type's signature, 'static is the declaration's, printed
 
+(def ^:dynamic *binder-names*
+  "queue 600k (s31b): within a function item type's signature, the region names its value uses, nil elsewhere: rustc's
+  used_region_names, which prepare_region_info collects at the outermost binder alone (the named regions, not the names
+  name_all_regions gives the anonymous ones), so that a binder within (an opaque type's bound) names its own regions from 'a
+  again past them alone: hashbrown's `for<'a> fn(&'a RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + 'a`"
+  nil)
+
 (defn- print-optional-region? [r]
   (if (and *erased-regions* (not (and (= :re-bound (first r)) (#{:inner :late} (nth r 2 nil))))
            (not (and *sig-static* (= :re-static (first r)))))
@@ -1867,6 +1874,24 @@
 
 (declare region-names)
 
+(defn ext-opaque-elided
+  "queue 600k (s31b): the region an elided `'_` of another crate's opaque type PATH's bounds stands for (the interface writes
+  the item bounds' elided regions `'_`, the opaque type's own lifetime parameter for the function's elided output lifetime),
+  as ARGS give it: the defining function's input lifetime elision picks (the inputs' one region, else the first input's,
+  `&self`'s), found among the opaque type's arguments in the function's output; nil when it is not one of them"
+  [path args]
+  (when-let [fp (second (re-matches #"(.*)::\{opaque#\d+\}" (str path)))]
+    (when-let [f (get (:fns *si*) fp)]
+      (let [op (first (filter #(and (seq? %) (= 'opaque (first %)) (= path (second %))) (tree-seq coll? seq (:output f))))
+            regs (fn [x] (distinct (filter #(and (region? %) (not= :inner (nth % 2 nil))) (tree-seq coll? seq x))))
+            ins (mapv sty->ty (:inputs f))
+            rs (regs ins)
+            target (cond (= 1 (count rs)) (first rs)
+                         (seq ins) (first (regs (first ins))))
+            oargs (when (and op target) (mapv sty->ty (nth op 2)))
+            i (first (keep-indexed (fn [i a] (when (= a target) i)) oargs))]
+        (when (and i (< (long i) (count args))) (nth args i))))))
+
 (defn- print-opaque
   "pretty_print_opaque_impl_type: the item bounds, Fn traits resugared with their Output, the others by name with
   their own arguments and associated item constraints, Sized when nothing else is printed"
@@ -1900,7 +1925,8 @@
         ;; ones the bound itself binds (the interface's `'^#N` in a clause, a Fn sugar's elided `&mut Self`), named 'a, 'b, ..
         ;; past the names the opaque type's bounds use, from 'a again for each bound: hashbrown's prepare_resize's `impl for<'b>
         ;; FnMut(&'b mut RawTableInner) + 'a`, where `impl FnMut(&mut RawTableInner)` was printed)
-        used (region-names clauses)
+        ;; (queue 600k (s31b): within a function item's signature, the names its value uses, *binder-names*)
+        used (or *binder-names* (region-names clauses))
         bind (fn [x]
                (let [vars (let [acc (java.util.LinkedHashSet.)]
                             (letfn [(walk [y] (cond (and (vector? y) (= :re-bound (first y)) (nil? (second y)) (>= (count y) 3) (not= :anon (nth y 2))) (.add acc y)
@@ -1975,7 +2001,15 @@
                                                       (and (vector? x) (keyword? (first x))) (into [(first x)] (map by-name (rest x)))
                                                       (vector? x) (mapv by-name x)
                                                       (map? x) (into {} (for [[k v] x] [k (by-name v)]))
-                                                      :else x))]
+                                                      :else x))
+                        ;; (queue 600k (s31b): an elided `'_` of the bounds, which the interface writes so, the region elision
+                        ;; gives it, at its argument: hashbrown's make_hasher `impl Fn(&(Q, V)) -> u64 + '_` printed `+ 'a`)
+                        el (ext-opaque-elided (second t) (nth t 2))
+                        elide (fn elide [x] (cond (= [:re-erased] x) el
+                                                  (and (vector? x) (keyword? (first x))) (into [(first x)] (map elide (rest x)))
+                                                  (vector? x) (mapv elide x)
+                                                  (map? x) (into {} (for [[k v] x] [k (elide v)]))
+                                                  :else x))]
                     (print-opaque (vec (for [b ss
                                              :let [cl (case (head b)
                                                         trait [:trait [(nth b 1) (mapv sty->ty (nth b 2))]]
@@ -1983,7 +2017,7 @@
                                                         type-outlives [:type-outlives (sty->ty (nth b 1)) (sty->ty (list 'lt (nth b 2)))]
                                                         nil)]
                                              :when cl]
-                                         (by-name (subst cl (vec (nth t 2))))))))
+                                         (by-name (subst (if el (elide cl) cl) (vec (nth t 2))))))))
                   (str "{?" t "}"))
     ;; RF9's: a function item's type (its signature, then its value path), an inference variable
     :fndef (let [[_ d args] t
@@ -2013,13 +2047,15 @@
                                                     (map? x) (into {} (for [[k v] x] [k (f v)]))
                                                     :else x))]
                               (if (and (string? d) (seq named)) (f s) s)))
-                 [pre sig] (name-binder (late (by-index (subst* sig (vec args)))))]
+                 v (late (by-index (subst* sig (vec args))))
+                 [pre sig] (name-binder v)]
              ;; queue 474: the signature's own 'static kept (rustc's fn_sig instantiated at erased arguments:
              ;; `for<'a> fn(&'a (dyn Any + 'static)) -> bool {<(dyn Any + 'static)>::is::<u32>}`)
              ;; (queue 600c, board 600c-5: a safe function with #[target_feature] (codegen_fn_attrs' safe_target_features)
              ;; printed `#[target_feature(..)] ` first, as pretty_print_type's FnDef: stdarch's `_mm_undefined_si128`)
              (str (when (and *fn-attrs* (not= :unsafe (:safety sig)) (some #{"target_feature"} (*fn-attrs* d))) "#[target_feature(..)] ")
-                  pre (binding [*sig-static* true] (print-sig sig)) " {" (binding [*in-value* true *sig-static* false] (print-def-path d args)) "}"))
+                  pre (binding [*sig-static* true *binder-names* (region-names v)] (print-sig sig))
+                  " {" (binding [*in-value* true *sig-static* false *binder-names* nil] (print-def-path d args)) "}"))
     :infer (case (second t) :int "{integer}" :float "{float}" "_")
     :closure (if-let [[tp _ seg] (lib-closure-print t)]
                ;; queue 464: a library closure (the export's data) as rustc prints another crate's closure: its path at its

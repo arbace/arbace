@@ -755,6 +755,78 @@
         (check "negative: the parent's path with its arguments appended (464's text) is not rustc's"
                (let [[pp seg] (c/lib-closure-path (cl "alloc::raw_vec::{impl#7}::finish_grow::{closure#0}" g))] (= (str pp "<std::alloc::Global>::" seg) "alloc::raw_vec::RawVecInner::finish_grow::{closure#0}"))
                false)))
+    ;; queue 600k (s31b): another crate's opaque output's elided `'_` (its bounds' region the interface writes `'_`) printed as the
+    ;; region elision gives it, at the opaque type's argument, and a bound's own binder named past the signature's named regions
+    ;; alone (rustc's used_region_names, *binder-names*): hashbrown's make_hasher in HashMap::reserve's call
+    (let [sd {:lang {"fn" "core::ops::function::Fn" "fn_mut" "core::ops::function::FnMut" "fn_once" "core::ops::function::FnOnce"
+                     "sized" "core::marker::Sized" "meta_sized" "core::marker::MetaSized"}
+              :kinds {"h" "Mod" "h::map" "Mod" "h::map::make_hasher" "Fn" "h::raw" "Mod" "h::raw::prep" "Fn"}}
+          fnb (fn [arg] (list 'trait "core::ops::function::FnMut" (list '(param -2 "impl") (list 'tuple [arg]))))
+          si {:fns {"h::map::make_hasher" {:generics '[(type "Q") (type "V") (type "S")] :parent-count 0 :has-self false :predicates []
+                                           :inputs '[(ref "'^#0" false (param 2 "S"))]
+                                           :output '(opaque "h::map::make_hasher::{opaque#0}" [(param 0 "Q") (param 1 "V") (param 2 "S") (lt "'^#0")])
+                                           :variadic false :safety "Safe" :abi "\"Rust\""}
+                    ;; (9c32d7158's case: prepare_resize's named 'a, its `&self` anonymous)
+                    "h::raw::prep" {:generics '[(type "A")] :parent-count 0 :has-self false :predicates []
+                                    :inputs '[(ref "'^#1" false (adt "h::raw::Inner" [])) (ref "'^'a" false (param 0 "A"))]
+                                    :output '(opaque "h::raw::prep::{opaque#0}" [(param 0 "A") (lt "'^#0")])
+                                    :variadic false :safety "Safe" :abi "\"Rust\""}}
+              :opaques {"h::map::make_hasher::{opaque#0}"
+                        '[(trait "core::marker::Sized" [(param -2 "impl")])
+                          (trait "core::ops::function::Fn" [(param -2 "impl") (tuple [(ref "'^#0" false (tuple [(param 0 "Q") (param 1 "V")]))])])
+                          (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [(ref "'^#0" false (tuple [(param 0 "Q") (param 1 "V")]))])] (prim "u64"))
+                          (type-outlives (param -2 "impl") "'_")]
+                        "h::raw::prep::{opaque#0}"
+                        '[(trait "core::marker::Sized" [(param -2 "impl")])
+                          (trait "core::ops::function::FnMut" [(param -2 "impl") (tuple [(ref "'^#0" true (adt "h::raw::Inner" []))])])
+                          (proj "core::ops::function::FnOnce::Output" [(param -2 "impl") (tuple [(ref "'^#0" true (adt "h::raw::Inner" []))])] (tuple []))
+                          (type-outlives (param -2 "impl") "'a")]}
+              :adts {"s::hash::RandomState" {:generics []} "h::raw::Inner" {:generics []} "h::alloc::Global" {:generics []}}}
+          mh [:fndef "h::map::make_hasher" [[:uint "u32"] [:tuple []] [:adt "s::hash::RandomState" []]]]
+          pr (fn [t] (binding [c/*in-value* false c/*erased-regions* true] (c/print-ty t)))]
+      (binding [c/*si* si c/*std* sd]
+        (check "make_hasher's fn item type: rustc's text, `+ 'a` the signature's 'a, the Fn bound's binder 'a again"
+               (pr mh)
+               "for<'a> fn(&'a s::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + 'a {h::map::make_hasher::<u32, (), s::hash::RandomState>}")
+        (check "the elided region: the opaque type's argument the inputs' one region is"
+               (c/ext-opaque-elided "h::map::make_hasher::{opaque#0}" [[:uint "u32"] [:tuple []] [:adt "s::hash::RandomState" []] [:re-bound "'a" :late]])
+               [:re-bound "'a" :late])
+        (check "9c32d7158's named 'a unchanged: `for<'b, 'a>`, the bound's binder 'b past the signature's named 'a"
+               (pr [:fndef "h::raw::prep" [[:adt "h::alloc::Global" []]]])
+               "for<'b, 'a> fn(&'b h::raw::Inner, &'a h::alloc::Global) -> impl for<'b> FnMut(&'b mut h::raw::Inner) + 'a {h::raw::prep::<h::alloc::Global>}")
+        (check "negative: an opaque type whose arguments lack the elided region gives none (its bound printed `'_` as before)"
+               (binding [c/*si* (assoc-in si [:fns "h::map::make_hasher" :output] '(opaque "h::map::make_hasher::{opaque#0}" [(param 0 "Q") (param 1 "V") (param 2 "S")]))]
+                 (c/ext-opaque-elided "h::map::make_hasher::{opaque#0}" [[:uint "u32"] [:tuple []] [:adt "s::hash::RandomState" []]]))
+               nil)
+        (check "negative: the old text (`+ '_`, 600g's s31b vectors census) is not rustc's"
+               (= (pr mh) "for<'a> fn(&'a s::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + '_ {h::map::make_hasher::<u32, (), s::hash::RandomState>}")
+               false)))
+    ;; queue 600k (s31b): a thread-local static nested in an exported body's own item (thread_local!'s `__RUST_STD_INTERNAL_VAL`)
+    ;; named in the body's MIR as the program prints another crate's path (def_path_str: the crate's name, the visible path),
+    ;; not as the export printed it in its own crate (RandomState::new's KEYS closure, 600g's s31b vectors census)
+    (let [si {:impls {"std::hash::random::{impl#0}" {:trait nil :self '(adt "std::hash::random::RandomState" []) :generics [] :parent-count 0}}
+              :adts {"std::hash::random::RandomState" {:generics []}}}
+          sd {:vpm {"std" {"std::hash::random::RandomState" "std::hash" "std::hash" "std"}}
+              :mods {"std::hash" {:children [{:path "std::hash::random::RandomState" :name "RandomState"}]}}
+              :kinds {"std::hash::random::RandomState" "Struct" "std::hash" "Mod" "std::hash::random" "Mod"}}
+          kd "std::hash::random::{impl#0}::new::KEYS::{constant#0}::{closure#1}"
+          kn "hash::random::RandomState::new::KEYS::{constant#0}::{closure#1}"
+          ky (list 'tlsref "" (str kn "::__RUST_STD_INTERNAL_VAL"))]
+      (binding [c/*si* si c/*std* sd]
+        (check "KEYS' static: the crate's name and RandomState's visible path"
+               (br/tlsref-at ky kd kn) (list 'tlsref "" "std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL"))
+        (check "a module's static with no visible path: the crate's name and its def path"
+               (br/tlsref-at '(tlsref "" "io::stdio::OUTPUT_CAPTURE::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL")
+                             "std::io::stdio::OUTPUT_CAPTURE::{constant#0}::{closure#0}" "io::stdio::OUTPUT_CAPTURE::{constant#0}::{closure#0}")
+               '(tlsref "" "std::io::stdio::OUTPUT_CAPTURE::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL"))
+        (check "reprint at a program's instance: the program's text"
+               (binding [br/*instance-def* kd br/*instance-name* kn br/*export-crate* "std"] (#'br/reprint ky []))
+               (list 'tlsref "" "std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL"))
+        (check "negative: in std's own unit (mono/*lib-crate*) the export's text stays, its static's symbol read from it"
+               (binding [br/*instance-def* kd br/*instance-name* kn br/*export-crate* "std" mono/*lib-crate* "std"] (#'br/reprint ky []))
+               ky)
+        (check "negative: a static not nested in the body's item stays"
+               (br/tlsref-at '(tlsref "" "thread::current::CURRENT") kd kn) '(tlsref "" "thread::current::CURRENT"))))
     ;; queue 503: a library closure's aggregate as the instance writes it (closure-aggregates): the built `(closure TEXT []
     ;; NAMES SPAN)` the struct of its local's type
     (let [st '(closure "a::f::{closure#0}" [(ty "i32" (int "i32"))])
