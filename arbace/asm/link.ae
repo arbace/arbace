@@ -77,10 +77,19 @@
         h (:header o)]
     (when-not (= 1 (:type h)) (if (= 3 (:type h)) (unsupported :shared (str path ": a shared object")) (fail (str path ": not a relocatable object"))))
     (when-not (= (:machine *arch*) (:machine h)) (fail (str path ": not an " (:name *arch*) " object")))
+    (let [rels (group-by :target (:relocs o))
+          ;; a mergeable section with relocations is linked as a regular one (lld's toRegularSection: InputFiles.cpp's
+          ;; initializeSections, "We simply handle mergeable sections with relocations as non-mergeable"; RV7's torture triage:
+          ;; clang's +relax label differences in .rodata.cst8, ADD32/SUB32 pairs); riscv64's alone for now, amd64's and arm64's
+          ;; links keep their :link-merge-relocs refusal and records (RVS98's report)
+          o (if (not= 243 (long (:machine *arch*))) o (update o :sections (fn [ss] (vec (map-indexed (fn [i s] (if (and (not (zero? (bit-and (long (or (:flags s) 0)) SHF_MERGE))) (seq (get rels i)))
+                                                                         (update s :flags #(bit-and-not (long %) (bit-or SHF_MERGE SHF_STRINGS)))
+                                                                         s))
+                                                           ss)))))]
     {:idx fi :path path :o o
-     :relocs (group-by :target (:relocs o))
+     :relocs rels
      ;; (--emit-relocs: the relocations an output keeps, when they are not the applied ones; RV6)
-     :emit (when (:emit-relocs o) (group-by :target (:emit-relocs o)))}))
+     :emit (when (:emit-relocs o) (group-by :target (:emit-relocs o)))})))
 
 (defn- groups
   "The object's groups: [SIGNATURE COMDAT? [MEMBER-INDEX...]]."
