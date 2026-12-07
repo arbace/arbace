@@ -1,0 +1,223 @@
+(in-ns 'go.arbace.rv64i) (go/file "fpexec.go" :imports [
+
+    ^{:line 3} [fmt "fmt"]])
+
+
+
+
+^{:go/end 199} (go/method execFP "execFP executes an F or D instruction: the loads, stores, moves and sign injections here, the arithmetic, compares,\nclassification and conversions by fp.go's functions (rv7-fp's), the rounding mode resolved first (DYN by frm; 5, 6 or a\nDYN whose frm is 5-7 is SIGILL) and the flags they raise accrued into fcsr. False when the instruction faulted.\n" ^bool [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [f (addr (.-F c))
+      (values s1 s2 s3) (values (Unbox32 (aget f (.-Rs1 in))) (Unbox32 (aget f (.-Rs2 in))) (Unbox32 (aget f (.-Rs3 in))))
+      (values d1 d2 d3) (values (aget f (.-Rs1 in)) (aget f (.-Rs2 in)) (aget f (.-Rs3 in)))
+      ^{:line 12} x1 (aget (.-X c) (.-Rs1 in))]
+    (switch (.-Op in)
+      (case [OpFLW]
+        (let [(values v ok) (.load c (+ x1 (conv uint64 (.-Imm in))) 4)]
+          (when (not ok)
+            (return false))
+
+          (aset f (.-Rd in) (Box32 (conv uint32 v)))
+          (return true)))
+      (case [OpFLD]
+        (let [(values v ok) (.load c (+ x1 (conv uint64 (.-Imm in))) 8)]
+          (when (not ok)
+            (return false))
+
+          (aset f (.-Rd in) v)
+          (return true)))
+      (case [OpFSW]
+        ;; the register's low 32 bits, boxed or not (FSW does not check the boxing)
+        (return (.store c (+ x1 (conv uint64 (.-Imm in))) 4 (conv uint64 (conv uint32 d2)))))
+      (case [OpFSD]
+        (return (.store c (+ x1 (conv uint64 (.-Imm in))) 8 d2)))
+      (case [OpFMV_X_W]
+        (.setX c (.-Rd in) (sx32 d1))
+        (return true))
+      (case [OpFMV_W_X]
+        (aset f (.-Rd in) (Box32 (conv uint32 x1)))
+        (return true))
+      (case [OpFMV_X_D]
+        (.setX c (.-Rd in) d1)
+        (return true))
+      (case [OpFMV_D_X]
+        (aset f (.-Rd in) x1)
+        (return true))
+      (case [OpFSGNJ_S]
+        (aset f (.-Rd in) (Box32 (FSgnj32 s1 s2)))
+        (return true))
+      (case [OpFSGNJN_S]
+        (aset f (.-Rd in) (Box32 (FSgnjn32 s1 s2)))
+        (return true))
+      (case [OpFSGNJX_S]
+        (aset f (.-Rd in) (Box32 (FSgnjx32 s1 s2)))
+        (return true))
+      (case [OpFSGNJ_D]
+        (aset f (.-Rd in) (FSgnj64 d1 d2))
+        (return true))
+      (case [OpFSGNJN_D]
+        (aset f (.-Rd in) (FSgnjn64 d1 d2))
+        (return true))
+      (case [OpFSGNJX_D]
+        (aset f (.-Rd in) (FSgnjx64 d1 d2))
+        (return true))
+      (case [OpFCLASS_S]
+        (.setX c (.-Rd in) (FClass32 s1))
+        (return true))
+      (case [OpFCLASS_D]
+        (.setX c (.-Rd in) (FClass64 d1))
+        (return true)))
+
+    ^{:go/breaks [4]} (let [^uint32 fl (zero uint32)]
+      (switch (.-Op in)
+        (case [OpFMIN_S]
+          (let [(values r x) (FMin32 s1 s2)]
+            (set! (values (aget f (.-Rd in)) fl) (values (Box32 r) x))))
+        (case [OpFMAX_S]
+          (let [(values r x) (FMax32 s1 s2)]
+            (set! (values (aget f (.-Rd in)) fl) (values (Box32 r) x))))
+        (case [OpFMIN_D]
+          (set! (values (aget f (.-Rd in)) fl) (FMin64 d1 d2)))
+        (case [OpFMAX_D]
+          (set! (values (aget f (.-Rd in)) fl) (FMax64 d1 d2)))
+        (case [OpFEQ_S OpFLT_S OpFLE_S OpFEQ_D OpFLT_D OpFLE_D]
+          (let [^bool b (zero bool)]
+            (switch (.-Op in)
+              (case [OpFEQ_S]
+                (set! (values b fl) (FEq32 s1 s2)))
+              (case [OpFLT_S]
+                (set! (values b fl) (FLt32 s1 s2)))
+              (case [OpFLE_S]
+                (set! (values b fl) (FLe32 s1 s2)))
+              (case [OpFEQ_D]
+                (set! (values b fl) (FEq64 d1 d2)))
+              (case [OpFLT_D]
+                (set! (values b fl) (FLt64 d1 d2)))
+              (default
+                (set! (values b fl) (FLe64 d1 d2))))
+
+            (.setX c (.-Rd in) (b2u b))))
+        (default
+          (let [(values rm ok) (.roundingMode c in)]
+            (when (not ok)
+              (return false))
+
+            (let [^uint32 r32 (zero uint32)
+                ^{:line 105 :tag uint64} r64 (zero uint64)]
+              (switch (.-Op in)
+                (case [OpFADD_S]
+                  (set! (values r32 fl) (FAdd32 s1 s2 rm)))
+                (case [OpFSUB_S]
+                  (set! (values r32 fl) (FSub32 s1 s2 rm)))
+                (case [OpFMUL_S]
+                  (set! (values r32 fl) (FMul32 s1 s2 rm)))
+                (case [OpFDIV_S]
+                  (set! (values r32 fl) (FDiv32 s1 s2 rm)))
+                (case [OpFSQRT_S]
+                  (set! (values r32 fl) (FSqrt32 s1 rm)))
+                (case [OpFMADD_S]
+                  (set! (values r32 fl) (FMAdd32 s1 s2 s3 rm)))
+                (case [OpFMSUB_S]
+                  (set! (values r32 fl) (FMSub32 s1 s2 s3 rm)))
+                (case [OpFNMSUB_S]
+                  (set! (values r32 fl) (FNMSub32 s1 s2 s3 rm)))
+                (case [OpFNMADD_S]
+                  (set! (values r32 fl) (FNMAdd32 s1 s2 s3 rm)))
+                (case [OpFADD_D]
+                  (set! (values r64 fl) (FAdd64 d1 d2 rm)))
+                (case [OpFSUB_D]
+                  (set! (values r64 fl) (FSub64 d1 d2 rm)))
+                (case [OpFMUL_D]
+                  (set! (values r64 fl) (FMul64 d1 d2 rm)))
+                (case [OpFDIV_D]
+                  (set! (values r64 fl) (FDiv64 d1 d2 rm)))
+                (case [OpFSQRT_D]
+                  (set! (values r64 fl) (FSqrt64 d1 rm)))
+                (case [OpFMADD_D]
+                  (set! (values r64 fl) (FMAdd64 d1 d2 d3 rm)))
+                (case [OpFMSUB_D]
+                  (set! (values r64 fl) (FMSub64 d1 d2 d3 rm)))
+                (case [OpFNMSUB_D]
+                  (set! (values r64 fl) (FNMSub64 d1 d2 d3 rm)))
+                (case [OpFNMADD_D]
+                  (set! (values r64 fl) (FNMAdd64 d1 d2 d3 rm)))
+                (case [OpFCVT_S_D]
+                  (set! (values r32 fl) (FCvtSD d1 rm)))
+                (case [OpFCVT_D_S]
+                  (set! (values r64 fl) (FCvtDS s1 rm)))
+                (case [OpFCVT_S_W]
+                  (set! (values r32 fl) (FCvtSW (conv int32 x1) rm)))
+                (case [OpFCVT_S_WU]
+                  (set! (values r32 fl) (FCvtSWU (conv uint32 x1) rm)))
+                (case [OpFCVT_S_L]
+                  (set! (values r32 fl) (FCvtSL (conv int64 x1) rm)))
+                (case [OpFCVT_S_LU]
+                  (set! (values r32 fl) (FCvtSLU x1 rm)))
+                (case [OpFCVT_D_W]
+                  (set! (values r64 fl) (FCvtDW (conv int32 x1) rm)))
+                (case [OpFCVT_D_WU]
+                  (set! (values r64 fl) (FCvtDWU (conv uint32 x1) rm)))
+                (case [OpFCVT_D_L]
+                  (set! (values r64 fl) (FCvtDL (conv int64 x1) rm)))
+                (case [OpFCVT_D_LU]
+                  (set! (values r64 fl) (FCvtDLU x1 rm)))
+                (case [OpFCVT_W_S OpFCVT_WU_S OpFCVT_L_S OpFCVT_LU_S OpFCVT_W_D OpFCVT_WU_D OpFCVT_L_D OpFCVT_LU_D]
+                  (let [^uint64 v (zero uint64)]
+                    (switch (.-Op in)
+                      (case [OpFCVT_W_S]
+                        (set! (values v fl) (FCvtWS s1 rm)))
+                      (case [OpFCVT_WU_S]
+                        (set! (values v fl) (FCvtWUS s1 rm)))
+                      (case [OpFCVT_L_S]
+                        (set! (values v fl) (FCvtLS s1 rm)))
+                      (case [OpFCVT_LU_S]
+                        (set! (values v fl) (FCvtLUS s1 rm)))
+                      (case [OpFCVT_W_D]
+                        (set! (values v fl) (FCvtWD d1 rm)))
+                      (case [OpFCVT_WU_D]
+                        (set! (values v fl) (FCvtWUD d1 rm)))
+                      (case [OpFCVT_L_D]
+                        (set! (values v fl) (FCvtLD d1 rm)))
+                      (default
+                        (set! (values v fl) (FCvtLUD d1 rm))))
+
+                    (.setX c (.-Rd in) v)
+                    (set! (.-FCSR c) bit-or (bit-and fl 31))
+                    (return true)))
+                (default
+                  (set! (.-FaultAddr c) (.-PC c))
+                  (.raise c SIGILL (fmt/Sprintf ":unimplemented %s" (.-Op in)))
+                  (return false)))
+
+              (if (fpResult32 (.-Op in))
+                (aset f (.-Rd in) (Box32 r32))
+
+                (aset f (.-Rd in) r64))))))
+
+
+      (set! (.-FCSR c) bit-or (bit-and fl 31))
+      true)))
+
+
+
+^{:go/breaks [[5 208]] :go/end 209} (go/func fpResult32 "fpResult32 reports an operation whose result is single precision.\n" ^bool [^Op op]
+  (switch op
+    (case [OpFADD_S OpFSUB_S OpFMUL_S OpFDIV_S OpFSQRT_S OpFMADD_S OpFMSUB_S OpFNMSUB_S OpFNMADD_S OpFCVT_S_D
+        ^{:line 205} OpFCVT_S_W OpFCVT_S_WU OpFCVT_S_L OpFCVT_S_LU]
+      (return true)))
+
+  false)
+
+
+
+
+^{:go/end 224} (go/method roundingMode "roundingMode is the instruction's rounding mode: its rm field, DYN (7) replaced by fcsr's frm; a reserved one (5, 6, or\nfrm 5-7 under DYN) is SIGILL, as the ISA makes it (§20.2).\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in] :results [uint32 bool]
+  (let [rm (conv uint32 (.-Rm in))]
+    (when (== rm 7)
+      (set! rm (bit-and (>> (.-FCSR c) 5) 7)))
+
+    (when (> rm 4)
+      (set! (.-FaultAddr c) (.-PC c))
+      (.raise c SIGILL (fmt/Sprintf ":illegal rounding mode %d" rm))
+      (return 0 false))
+
+    (return rm true)))

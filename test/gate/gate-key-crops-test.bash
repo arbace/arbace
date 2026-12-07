@@ -44,14 +44,15 @@ go/arbace/hs.ae go/arbace/hs/machine.ae go/arbace/oicapi.ae go/arbace/oicapi/x.a
 jdk/ocaml/ocaml/rt.ae jdk/ocaml/ocaml/rt/NInt.ae
 arbace/repr/cpp/ncheck.ae arbace/repr/cpp/tcheck.ae arbace/repr/llvm/mutate.ae arbace/repr/llvm/expect.ae arbace/rust.ae arbace/rust/x.ae arbace/llvm/run.ae
 arbace/repr/ocaml.ae arbace/repr/ocaml/print.ae arbace/repr/haskell.ae arbace/repr/rust/x.ae
-go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/arbace/a64i.ae go/arbace/a64i/exec.ae go/arbace/cix86.ae go/arbace/cix86/call.ae
-arbace/repr/wasm.ae arbace/repr/wasm/x.ae arbace/wasm/x.ae go/arbace/wai.ae go/arbace/wai/x.ae bin/lib/repr-wasm/x bin/lib/wai/x bin/lib/rv64i/x
+go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/arbace/a64i.ae go/arbace/a64i/exec.ae go/arbace/rv64i.ae go/arbace/rv64i/exec.ae go/arbace/cix86.ae go/arbace/cix86/call.ae
+arbace/repr/wasm.ae arbace/repr/wasm/x.ae arbace/wasm/x.ae go/arbace/wai.ae go/arbace/wai/x.ae bin/lib/repr-wasm/x bin/lib/wai/x
+bin/lib/rv64i/x bin/lib/rv64i/go-check.bash
 arbace/repr/asm.ae arbace/repr/asm/dis.ae arbace/repr/asm/riscv64/gnu.ae arbace/repr/asm/riscv64/goasm.ae
 arbace/repr/asm/riscv64/enc.ae arbace/repr/asm/riscv64/encheck.ae arbace/repr/asm/riscv64/matint.ae arbace/repr/asm/riscv64/relax.ae
 asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm.ae
 arbace/asm/riscv64/decode.ae arbace/asm/riscv64/print.ae arbace/asm/riscv64/decode_check.ae
 arbace/asm/riscv64/link.ae arbace/asm/riscv64/linkview.ae arbace/asm/riscv64/lldcheck.ae
-arbace/asm/riscv64/obj.ae arbace/asm/riscv64/objcheck.ae
+arbace/asm/riscv64/obj.ae arbace/asm/riscv64/objcheck.ae arbace/asm/riscv64/dgen.ae
 arbace/repr/jvm.ae arbace/repr/jvm/full.ae arbace/repr/jvm/symbolic.ae arbace/repr/jvm/assemble.ae arbace/repr/jvm/checks.ae arbace/repr/jvm/mutants.ae arbace/jvm/x.ae"
 kept="go/arbace/ci.ae go/arbace/ci/expr.ae go/arbace/cinterp.ae go/arbace/cinterp/natives.ae go/arbace/crt.ae go/arbace/crt/mem.ae
 arbace/c.ae arbace/c/build.ae arbace/c/cinterp.ae arbace/repr/c.ae arbace/repr/c/lex.ae arbace/lang/CInterp.ae

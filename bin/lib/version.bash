@@ -61,6 +61,8 @@ arbace_crop_paths=(
   go/arbace/hs.ae 'go/arbace/hs/*'
   # x86i's (the x86-64 integer machine, AX5) and the frame of the machine emulators it runs on, a light driver (AXS51 (a))
   go/arbace/x86i.ae 'go/arbace/x86i/*' go/arbace/emu.ae 'go/arbace/emu/*' go/arbace/a64i.ae 'go/arbace/a64i/*'
+  # rv64i's (RISC-V's machine on the same frame, RV7; RVS20 (a))
+  go/arbace/rv64i.ae 'go/arbace/rv64i/*'
   # ci's functions of machine code on x86i (queue 522c): imported by tools/cirun and cf2g's programs, not by the executable's ci
   go/arbace/cix86.ae 'go/arbace/cix86/*'
   # wai's (the Wasm engine, a light driver; WAS6 (a), WA4)
