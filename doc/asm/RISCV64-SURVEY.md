@@ -3114,8 +3114,8 @@ level meeting all 233. The figures without by design are 100 in both of the last
 - `:exec-stack` not built: 99.99.
 
 Estimate beyond the three agents: about 4.5 to 6.5 agent-days. This covers RVS107 (1.5-2.5), RVS108 (0.5-1), RVS109 (0.75) and the
-`:na` rules with their record keys and controls (1-1.5, including R3's native link rows). The `:na` rules mark 51 + 34 + 3 + 21 + 9
-= 118 cases, whose rows and reasons are kept.
+`:na` rules with their record keys and controls (1-1.5, including R3's native link rows). The `:na` rules mark 50 + 34 + 3 + 21 + 9
+= 117 cases, whose rows and reasons are kept.
 
 ### Why the `:na` rules do not hide a gap
 
