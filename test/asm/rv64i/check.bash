@@ -45,7 +45,8 @@ while IFS=$'\t' read -r n c _; do
   fi
 done < "$work/build.tsv"
 # the controls (ID KIND SUBJECT REF): inject (SUBJECT's AOT run under RV64I_INJECT=REF), eval-inject (its eval run under it,
-# held to its AOT run), forms (SUBJECT's forms against REF's executable), verdict (SUBJECT's run, REF's verdict)
+# held to its AOT run), forms (SUBJECT's forms against REF's executable), verdict (SUBJECT's run, REF's verdict),
+# eval-verdict (SUBJECT's eval run, REF's verdict)
 while read -r id kind subj ref; do
   case $id in ''|'#'*) continue ;; esac
   [ -f "$work/$subj" ] || continue
@@ -53,7 +54,7 @@ while read -r id kind subj ref; do
     inject) run "$subj" "inject-$id" RV64I_INJECT=$ref GOMAXPROCS=1 timeout 60 "$exe" run "./$subj" ;;
     eval-inject) run "$subj" "inject-$id" RV64I_INJECT=$ref GOMAXPROCS=1 timeout 60 "$exe" run --forms "$subj.forms" "./$subj.eval" ;;
     forms) [ -f "$work/$ref" ] && { "$exe" forms-check "$work/$ref" "$work/$subj.forms" > "$work/$subj.forms-$id" || true; } ;;
-    verdict) ;;
+    verdict|eval-verdict) ;;
     *) echo "FAIL: rv64i check: control $id: no kind $kind"; exit 1 ;;
   esac
 done < "$d/controls.txt"
