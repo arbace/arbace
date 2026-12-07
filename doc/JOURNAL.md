@@ -30507,3 +30507,37 @@ paths and the closures' worktree paths; `.tmp/q600l/printer/tools/cmp.py`):
 Checks: pack-compare-test's new case (generalize keeps the bound's `[:re-bound nil 1]` and `[:re-bound "'y" :for]`, its `+ '_`
 a variable, erase-all printing `impl for<'a, 'y> Fn(&'a u8, &'y u8) -> for<'y> &'y u8 + '_`); pack-compare-test passed, 320 ok;
 auto-test (48) and rind-test (12/12) passed.
+
+## 2026-12-07 — Rust C2: InPlaceIterable's constants given their type, so in_place_collect's from_iter inline const exports (queue 600e, VM)
+
+Kit s33's alloc export (600m's, at origin/600-s33 64700aef6) refused the key 600e-85 (f6ab75bee) added,
+`vec-in_place_collect-{impl#1}-from_iter-{constant#0}`, with `the build: a path "[nil [\"I\" \"MERGE_BY\"] false :unknown]"`;
+alloc ended at 577 bodies, 1 refused. The inline const is `const { if in_place_collectible::<T, I::Src>(I::MERGE_BY,
+I::EXPAND_BY) { .. } else { .. } }` in `impl<T, I> SpecFromIter<T, I> for Vec<T> where I: Iterator<Item = T> + InPlaceCollect, ..`
+(library/alloc/src/vec/in_place_collect.rs, rust-src 1.99.1). MERGE_BY and EXPAND_BY are core's, `InPlaceIterable`'s
+(library/core/src/iter/traits/marker.rs), reached through InPlaceCollect's supertrait.
+
+The cause was not in typeck's resolution. path-ty's branch for a parameter's bounds (`T::default()` under `T: Default`) walks
+param-env, which elaborates InPlaceCollect's supertraits (trait-supers), and finds InPlaceIterable's MERGE_BY. For another crate's
+trait constant (queue 600c), that branch takes the type from the interface's :consts, or else from the trait item's fourth
+element. std's interface lists InPlaceIterable's items as `["MERGE_BY" "AssocConst { is_type_const: false }" PATH]`, with no type
+and no :consts entry. So the branch gave nil, typeck noted no :named-const, the path's type stayed :unknown, and build's
+mirror-path refused it. This is the gap queue 443's core-consts fills for SizedTypeProperties (`T::IS_ZST`): core's interface
+pass runs over the files LIB_CORE_CONSTS names, and their trait constants' types are kept in :consts.
+
+The change: lib-export's default LIB_CORE_CONSTS (bin/lib/repr-rust/core-build.bash) is `mem/mod.rs iter/traits/marker.rs`, up
+from `mem/mod.rs`, so MERGE_BY and EXPAND_BY get their type, `Option<NonZero<usize>>`. The whole exports (lib-unit export) use
+the same function, so the next alloc export takes it. typeck and build are unchanged. core's export is not needed: kit s33's core
+already holds Map's MERGE_BY and EXPAND_BY (`iter-adapters-map-{impl#11}-*`), as alloc's holds vec::IntoIter's
+(`vec-into_iter-{impl#17}-*`). The survey's lib-export section names the new default (doc/rust/FRONTEND-SURVEY.md).
+
+Proof: a targeted alloc export of the one key (`bin/rust-front lib-export --keys`), at this commit, with kit s33's core and
+alloc caches and its other crates' exports beside the output (.tmp/q600e/p87/, run.sh and export.log; LIB_UNIT_GOMEMLIMIT
+4500MiB, LIB_CORE_NATIVE 600i's x86 core pass as kit s33's). core-consts read core::mem (6 constants) and
+core::iter::traits::marker (2). alloc::vec::in_place_collect built 1 of 1 bodies, none refused: the key's body, whose operands
+are `const <I as core::iter::InPlaceIterable>::MERGE_BY` and `::EXPAND_BY`, typed `Option<NonZero<usize>>`, with NamedConst
+`["core::iter::traits::marker::InPlaceIterable::MERGE_BY" [[:param 1 "I"]]]` left unevaluated, as a generic body's. The
+copied caches' module lists first named the finisher's worktree; core-consts matches core's module files by canonical path, so
+it found neither file and the key was refused as before. With the lists rewritten to this worktree's paths, it exported. Kit
+s33's own run, at 64700aef6 with `mem/mod.rs` alone, is the control: it refused the key. Not rerun: pack-compare-test, rind-test
+and auto-test, which neither read core-build.bash nor run lib-export; no unit test covers lib_export.

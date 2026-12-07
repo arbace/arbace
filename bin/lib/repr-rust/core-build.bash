@@ -490,9 +490,11 @@ lib_export() {
   done
   rm -f "$out"
   # queue 443: core's traits' associated constants the bodies name, from core's own sources (std's interface writes none)
+  # (queue 600e, 600e-87: and iter/traits/marker.rs', InPlaceIterable's MERGE_BY and EXPAND_BY: alloc's in_place_collect from_iter's
+  # `const { .. I::MERGE_BY, I::EXPAND_BY .. }`, through InPlaceCollect's supertrait, the interface listing them without a type)
   LIB_CORE_DIR=$(core_lib) || return 1; core_modules > /dev/null || return 1
   [ -f "$work/core/index.edn" ] || { echo "lib-export: no core index ($work/core/index.edn: bin/rust-front core-attrs or core-check makes it)" >&2; return 1; }
-  export LIB_CORE_DIR LIB_CORE_CACHE=$work/core LIB_CORE_CONSTS=${LIB_CORE_CONSTS:-mem/mod.rs}
+  export LIB_CORE_DIR LIB_CORE_CACHE=$work/core LIB_CORE_CONSTS=${LIB_CORE_CONSTS:-mem/mod.rs iter/traits/marker.rs}
   local cache=$work/$c; [ "$m" = "$work/std/deps/$c-modules.edn" ] && cache=$work/std
   cd "$root" && ALLOC_IFACE_ROUNDS=${LIB_IFACE_ROUNDS:-2} GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-2000MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.alloc-check --crate "$c" --export "$libsrc" "$fd" "$cache" "$m" "$out" "$keys" 2>&1 |
     grep --line-buffered -v -E "$filt"
