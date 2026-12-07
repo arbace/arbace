@@ -76,6 +76,8 @@ arbace_crop_paths=(
   'bin/lib/oi/*' 'bin/lib/repr-cpp/*' 'bin/lib/cppi/*' 'bin/lib/rsi/*' 'bin/lib/hsi/*' 'bin/lib/si/*' 'bin/lib/pyi/*'
   'bin/lib/repr-haskell/*' 'bin/lib/repr-rust/*' 'bin/lib/repr-ocaml/*' 'bin/lib/repr-scheme/*' 'bin/lib/repr-python/*'
   'bin/lib/repr-llvm/*' 'bin/lib/crops/*' 'bin/lib/repr-wasm/*' 'bin/lib/wai/*'
+  # RV8 (RVS20 (a)): the riscv64 machine's script helpers (Go on rv64i: goroot-check, go-check)
+  'bin/lib/rv64i/*'
 )
 # W-P3 (a) (doc/W-WINDOW.md, PYS30 (a)'s reason): the embedded crops' Go forms, which c2j's compilation of the namespaces never
 # depends on (it analyzes the runtime's classes, not their Go natives), stay out of arbace_runtime_key alone
