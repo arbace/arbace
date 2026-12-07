@@ -30057,3 +30057,22 @@ elided-opaque scan at this tree (`.tmp/q600j/s33m/elscan2.log`, the helper's std
 lib-unit items over it, as a run merges them): the 7 of 39 opaque types whose bounds hold an elided `'_` give the same region as
 kit s32's code, so no export or run text moves. collect.ae is in core-attrs' key and deps-key: both move again, and their
 content does not change (the function only replaces an elided bound's region, and every one answers the same).
+
+## 2026-12-07: queue 600j, slice 33: tls-body's record-body static guarded by the upstream definitions
+
+The coordinator's follow-up to 78863f2f8's item 8: a record body naming a re-exported static by a visible path would be mangled
+into a symbol nothing defines, and the whole program would fail at link, the wrong trade for one body that failed closed.
+tls-body's non-nested branch now takes a record body's symbol only when DEFINED? holds for it, native-run's
+`mono/*upstream-defs*` (RF_UPSTREAM_DEFS, the set upstream-symbol reads); otherwise a false :tlsrefs fact, as before 78863f2f8.
+A native body's text needs no such check (tlsref-at keeps only a def path the printer gives itself).
+
+What that set holds today: rsi-build's upstream-defs.txt lists the std IR's `define`s outside internal and private linkage,
+functions alone. A static is a global (`@_RNvNtNtCs.._3std6thread7current7CURRENT = thread_local global [8 x i8] ..` in
+`.tmp/rsi/std-sgn/ir`), never a `define`, so no record body's static is in it yet: such bodies fail closed as before 78863f2f8,
+and the host's nit stays a known gap. Closing it means listing the IR's exported globals too (the `^@SYM = ` lines without
+internal or private linkage) in bin/rust-front's two derivations (rsi-build's and lib-unit's); that changes RF_UPSTREAM_DEFS's
+content, which rsi-probe's state pin hashes, so every probe state would miss once. Left for the coordinator.
+
+Checks: pack-compare-test's tls-body block: the record body's case with CURRENT's symbol defined upstream, a new negative (a
+record body's static whose symbol no upstream crate defines stays, a false fact) and a control (a native body's static needs no
+upstream definition).

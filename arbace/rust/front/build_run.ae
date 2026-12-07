@@ -1782,11 +1782,11 @@
     rest of PATH (RandomState::new's KEYS, current_thread_id's DUMMY);
   - a static of its crate not nested in its item: STD-SYM of PATH, in a native library body the def path tlsref-at printed
     (`std::thread::current::CURRENT`), in a record body rustc's def_path_str (the host's review batch I, 8: a private static's
-    is its def path);
+    is its def path) when DEFINED? holds for the symbol (an upstream crate defines it: the run's upstream-defs);
   - in the program's own body (no DID): LOCAL-SYM of PATH, then TLS-INIT's value of PATH ({:bytes ..}, else {:why ..}) after
     the symbol (thread_local!'s `NOISY::{constant#0}::{closure#0}::__RUST_STD_INTERNAL_VAL`).
   FACT ([k ok why-fn], native-run's fact!) is told each. A tlsref given no symbol stays as it is, and codegen refuses it"
-  [b {:keys [std-sym local-sym tls-init fact]}]
+  [b {:keys [std-sym local-sym tls-init fact defined?] :or {defined? (constantly false)}}]
   (let [[did native?] (if-let [[_ k p] (re-find #"^DefId\((\d+):\d+ ~ (.*)\)$" (str (:def-id b)))]
                         [(when (not= "0" k) (str/replace p #"\[[0-9a-f]+\]" "")) false]
                         (when-let [d (second (re-find #"^native core ([a-z0-9_]+::.+)$" (str (:def-id b))))] [d true]))
@@ -1803,11 +1803,14 @@
                             (let [q (str did (subs p (count nm))) sym (sym-of std-sym q)]
                               (fact :tlsrefs (some? sym) #(str "no symbol for " q))
                               (if sym (concat x [sym]) x))
-                            ;; (batch I, 8: a record body's too, its text rustc's def_path_str, a private static's its def path)
+                            ;; (batch I, 8: a record body's too, its text rustc's def_path_str, a private static's its def path,
+                            ;; its symbol taken only when an upstream crate defines it, DEFINED?: a re-exported static's visible
+                            ;; path would mangle a symbol nothing defines, and the program would fail at link)
                             (and did (str/starts-with? p (str (first (str/split did #"::")) "::")))
-                            (let [sym (sym-of std-sym p)]
-                              (fact :tlsrefs (some? sym) #(str "no symbol for " p))
-                              (if sym (concat x [sym]) x))
+                            (let [sym (sym-of std-sym p)
+                                  ok (boolean (and sym (or native? (defined? sym))))]
+                              (fact :tlsrefs ok #(if sym (str sym " (" p ", a record body's): no upstream crate defines it") (str "no symbol for " p)))
+                              (if ok (concat x [sym]) x))
                             (nil? did)
                             (let [sym (sym-of local-sym p)
                                   ti (when sym (tls-init p))
@@ -5320,7 +5323,11 @@
                                       (catch Throwable e {:why (str (.getMessage e))}))))
                         ;; (queue 600j, the host's review batch H, 6: tls-body)
                         tls (fn [b] (tls-body b {:std-sym #(mono/std-static-symbol n %) :local-sym #(mono/local-static-symbol n %)
-                                                 :tls-init tls-init :fact fact!}))]
+                                                 :tls-init tls-init :fact fact!
+                                                 ;; (batch I, 8: a record body's static only when the upstream crates define it,
+                                                 ;; mono's upstream-defs, RF_UPSTREAM_DEFS; rsi-build's lists the std IR's
+                                                 ;; `define`s alone, so no static yet: such a body fails closed as before)
+                                                 :defined? #(boolean (some-> mono/*upstream-defs* (contains? %)))}))]
                     (doall (for [f new-forms] (cond (= 'mir/layouts (first f)) (list 'mir/layouts (vec table))
                                                     (= 'mir/body (first f)) (list 'mir/body (tls (fix (second f))))
                                                     :else f))))))))))]
