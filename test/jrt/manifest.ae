@@ -62,10 +62,22 @@
 ;; ---------------------------------------------------------------------------------------
 ;; What jrt's forms define
 
+(defn- with-embedded
+  "acc with each interface type's methods those of the interfaces it embeds too, transitively (JB5: Go's method set
+  of the interface; Annotation's equals, hashCode and toString are Object_I's)."
+  [{:keys [methods embeds] :as acc}]
+  (let [own (reduce (fn [m [t g]] (update m t (fnil conj #{}) g)) {} methods)
+        set-of (fn set-of [t seen]
+                 (if (contains? seen t)
+                   #{}
+                   (reduce into (get own t #{}) (map #(set-of % (conj seen t)) (get embeds t)))))]
+    (update acc :methods into (for [t (keys embeds) g (set-of t #{})] [t g]))))
+
 (defn defined
   "The Go names jrt's forms define (test files excluded): {:types #{T}, :methods #{[T M]},
   :values #{f}} for go/type, go/method (by receiver type) and go/func, go/var, go/const; the
-  methods of an interface type count as its methods."
+  methods of an interface type count as its methods, with those of the interfaces it embeds
+  (JB5)."
   [package-file]
   (let [pkg (p/collect package-file)
         tests (set (map str (:test-files (:package pkg))))
@@ -75,23 +87,25 @@
                            (if (vector? (first xs))
                              (map first xs)
                              (let [x (first xs)] (if (and (seq? x) (= 'values (first x))) (rest x) [x])))))]
-    (reduce
+    (with-embedded
+     (reduce
       (fn [acc d]
         (case (name (first d))
           "type" (let [body (last d)
                        t (str (second d))]
                    (cond-> (update acc :types into (names-of d))
-                     ;; an interface's methods, as [T M] (interfaces jrt hand-writes)
+                     ;; an interface's methods, as [T M] (interfaces jrt hand-writes), and the interfaces it embeds
                      (and (seq? body) (= 'interface (first body)))
-                     (update :methods into (for [x (rest body) :when (seq? x)] [t (str (first x))]))))
+                     (-> (update :methods into (for [x (rest body) :when (seq? x)] [t (str (first x))]))
+                         (update :embeds assoc t (vec (for [x (rest body) :when (symbol? x)] (str x)))))))
           "method" (let [[_ m & xs] d
                          params (first (filter vector? xs))
                          recv (first params)]
                      (update acc :methods conj [(str (base-type (:tag (meta recv)))) (str m)]))
           ("func" "var" "const") (update acc :values into (map str (names-of d)))
           acc))
-      {:types #{} :methods #{} :values #{}}
-      decls)))
+      {:types #{} :methods #{} :values #{} :embeds {}}
+      decls))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; The hand-written classes
@@ -210,6 +224,11 @@
         ;; jrt's structs embed their hand-written superclass's, so its methods are promoted
         supers (map #(go-type-name (.getName ^Class %)) (take-while some? (iterate #(.getSuperclass ^Class %) c)))
         has-method (fn [g] (some #(contains? methods [% g]) supers))
+        ;; JB5: a method of an abstract class that its class interface T_I declares (its own or an embedded
+        ;; interface's): every instance, a concrete subclass's, has it (Executable's getName and annotations, the
+        ;; abstract ForkJoinTask.exec, Record.toString)
+        class-iface (str t "_I")
+        iface-has (fn [g] (and abstract? (not iface?) (contains? methods [class-iface g])))
         own (set (map #(str (.getName ^Method %) (descriptor (.getParameterTypes ^Method %) (.getReturnType ^Method %)))
                       (remove #(.isSynthetic ^Method %) (.getDeclaredMethods c))))
         inherited (for [^Class s (take-while #(and % (not= % Object)) (iterate #(.getSuperclass ^Class %) (.getSuperclass c)))
@@ -230,7 +249,7 @@
                   ok (cond
                        static? (or (contains? values fname) (contains? values (str fname "_native")))
                        (prom (str (.getName m) desc)) true
-                       :else (or (has-method g) (contains? methods [t (str "Impl_" g)])))]]
+                       :else (or (has-method g) (contains? methods [t (str "Impl_" g)]) (iface-has g)))]]
         {:entry [:method (.getName m) desc (disj (flags mods) :native)]
          :sig (str (.getName m) desc)
          :ok ok
@@ -240,6 +259,8 @@
                 iface? (list 'go/var '_ (list 'method-expr (symbol t) (symbol g)))
                 (or (has-method g) (prom (str (.getName m) desc)))
                 (list 'go/var '_ (list 'method-expr (list '* (symbol t)) (symbol g)))
+                (and (not (contains? methods [t (str "Impl_" g)])) (iface-has g))
+                (list 'go/var '_ (list 'method-expr (symbol class-iface) (symbol g)))
                 :else (list 'go/var '_ (list 'method-expr (list '* (symbol t)) (symbol (str "Impl_" g)))))})
       (for [^Constructor k (.getDeclaredConstructors c)
             :when (not (.isSynthetic k))

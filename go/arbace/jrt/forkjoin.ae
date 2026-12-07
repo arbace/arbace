@@ -36,7 +36,11 @@
     (TrySetThrown_Throwable__Z ^bool [^Throwable_I ex])
     (GetForkJoinTaskTag__S ^int16 [])
     (SetForkJoinTaskTag_S__S ^int16 [^int16 v])
-    (CompareAndSetForkJoinTaskTag_S_S__Z ^bool [^int16 e ^int16 v])))
+    (CompareAndSetForkJoinTaskTag_S_S__Z ^bool [^int16 e ^int16 v])
+    ;; JB5: the final quietlyJoin(long, TimeUnit), quietlyJoinUninterruptibly(long, TimeUnit), reinitialize()
+    (QuietlyJoin_J_TimeUnit__Z ^bool [^int64 timeout ^{:tag (* TimeUnit)} unit])
+    (QuietlyJoinUninterruptibly_J_TimeUnit__Z ^bool [^int64 timeout ^{:tag (* TimeUnit)} unit])
+    (Reinitialize__V [])))
 
 (go/type ForkJoinTask
   "ForkJoinTask is java.util.concurrent.ForkJoinTask's struct: the task's state (fjNew, then
@@ -234,6 +238,118 @@ taken back (it then runs when joined or invoked).\n"
   ^bool [^{:tag (* ForkJoinTask)} t ^ForkJoinTask_I this]
   false)
 
+;; JB5 (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"): the members jrt's task lacked. jrt's pool queues no task (a forked
+;; task runs at once in a new worker or in the forking thread, J2G-SPEC §8.4), so the queue's observers answer empty.
+
+(go/method awaitUntil
+  "awaitUntil waits until the task is done or the deadline passes (or, when interruptible, the thread is interrupted:
+InterruptedException, the status consumed): whether it is done.\n"
+  ^bool [^{:tag (* ForkJoinTask)} t ^{:tag time/Time} deadline ^bool interruptible]
+  (let [me (CurrentThread)]
+    (when (and interruptible (interruptedNow me))
+      (panic (InterruptedException_New)))
+    (when (== (.Load (.-state t)) fjDone)
+      (return true))
+    (.Lock (.-mu t))
+    (when (== (.Load (.-state t)) fjDone)
+      (.Unlock (.-mu t))
+      (return true))
+    (when (== (.-doneCh t) nil)
+      (set! (.-doneCh t) (make (chan (struct)))))
+    (let [c (.-doneCh t)]
+      (.Unlock (.-mu t))
+      (switch (block c me interruptible deadline)
+        (case [wokenInterrupted] (panic (InterruptedException_New)))
+        (case [wokenTimeout] (return (== (.Load (.-state t)) fjDone))))
+      true)))
+
+(go/method QuietlyJoin_J_TimeUnit__Z
+  "QuietlyJoin_J_TimeUnit__Z is the final quietlyJoin(timeout, unit) (JDK 19): whether the task completed (normally or
+not) within the time; InterruptedException when the thread is interrupted. jrt's forked task runs already (a worker or the
+forking thread), so the join waits; one never forked waits out the time, as the JDK's.\n"
+  ^bool [^{:tag (* ForkJoinTask)} t ^int64 timeout ^{:tag (* TimeUnit)} unit]
+  (let [nanos (.ToNanos_J__J (NN unit) timeout)]
+    (when (<= nanos 0)
+      (set! nanos 1))
+    (.awaitUntil t (deadlineOf nanos) true)))
+
+(go/method QuietlyJoinUninterruptibly_J_TimeUnit__Z
+  "QuietlyJoinUninterruptibly_J_TimeUnit__Z is the final quietlyJoinUninterruptibly(timeout, unit) (JDK 19).\n"
+  ^bool [^{:tag (* ForkJoinTask)} t ^int64 timeout ^{:tag (* TimeUnit)} unit]
+  (let [nanos (.ToNanos_J__J (NN unit) timeout)]
+    (when (<= nanos 0)
+      (set! nanos 1))
+    (.awaitUntil t (deadlineOf nanos) false)))
+
+(go/method Reinitialize__V
+  "Reinitialize__V is reinitialize(): the task new again (not done, no exception, not cancelled), so that it may be forked
+again; its raw result is the subclass's own (the JDK's keeps it too).\n"
+  [^{:tag (* ForkJoinTask)} t]
+  (.Lock (.-mu t))
+  (defer (.Unlock (.-mu t)))
+  (set! (.-exc t) nil)
+  (set! (.-cancelled t) false)
+  (set! (.-doneCh t) nil)
+  (.Store (.-state t) fjNew))
+
+(go/func ForkJoinTask_GetQueuedTaskCount__I
+  "ForkJoinTask_GetQueuedTaskCount__I is ForkJoinTask.getQueuedTaskCount(): 0, the current worker's queue being none.\n"
+  ^int32 []
+  0)
+
+(go/func ForkJoinTask_PeekNextLocalTask__ForkJoinTask
+  "ForkJoinTask_PeekNextLocalTask__ForkJoinTask is the protected static peekNextLocalTask(): null (no local queue).\n"
+  ^ForkJoinTask_I [] nil)
+(go/func ForkJoinTask_PollNextLocalTask__ForkJoinTask
+  "ForkJoinTask_PollNextLocalTask__ForkJoinTask is the protected static pollNextLocalTask(): null (no local queue).\n"
+  ^ForkJoinTask_I [] nil)
+(go/func ForkJoinTask_PollTask__ForkJoinTask
+  "ForkJoinTask_PollTask__ForkJoinTask is the protected static pollTask(): null (no queue of the pool's).\n"
+  ^ForkJoinTask_I [] nil)
+(go/func ForkJoinTask_PollSubmission__ForkJoinTask
+  "ForkJoinTask_PollSubmission__ForkJoinTask is the protected static pollSubmission(): null (no queued submission).\n"
+  ^ForkJoinTask_I [] nil)
+
+(go/func ForkJoinTask_HelpQuiesce__V
+  "ForkJoinTask_HelpQuiesce__V is ForkJoinTask.helpQuiesce(): the current worker's pool (else the common pool) awaited
+until quiescent, no worker but the caller running.\n"
+  []
+  (let [p (currentPool)]
+    (when (== p nil)
+      (set! p (ForkJoinPool_CommonPool__ForkJoinPool)))
+    (.quiesce p (lit time/Time))))
+
+(go/func ForkJoinTask_InvokeAll_ForkJoinTask1__V
+  "ForkJoinTask_InvokeAll_ForkJoinTask1__V is invokeAll(ForkJoinTask...): the tasks but the first forked (last first), the
+first invoked, the others joined; the first exception (NullPointerException for a null task) thrown once all ran, as
+jdk26u's (which also cancels the rest: jrt's forked tasks run already).\n"
+  [^{:tag (* RefArray)} tasks]
+  (let [ts (.-A (NN tasks))
+        last (- (len ts) 1)
+        ^Throwable_I exc nil]
+    (for [i last] (>= i 0) (dec! i)
+      (let [x (aget ts i)]
+        (when (== x nil)
+          (set! exc (NPE))
+          (break))
+        (let [ft (ForkJoinTask_Cast x)]
+          (if (== i 0)
+            (do
+              (.QuietlyInvoke__V ft)
+              (set! exc (.GetException__Throwable ft)))
+            (.Fork__ForkJoinTask ft)))))
+    (when (== exc nil)
+      (for [i 1] (<= i last) (inc! i)
+        (let [x (aget ts i)]
+          (when (!= x nil)
+            (let [ft (ForkJoinTask_Cast x)]
+              (.QuietlyJoin__V ft)
+              (when (!= (.GetException__Throwable ft) nil)
+                (set! exc (.GetException__Throwable ft))
+                (break)))))))
+    (when (!= exc nil)
+      (panic exc))))
+
 (go/func ForkJoinTask_InForkJoinPool__Z
   "ForkJoinTask_InForkJoinPool__Z is ForkJoinTask.inForkJoinPool(): whether the current thread
 is a pool's worker.\n"
@@ -412,6 +528,131 @@ checked exception wrapped in a RuntimeException.\n"
 (go/method Clone__O ^any [^{:tag (* ForkJoinTask_AdaptedRunnableAction)} t] (panic (CloneNotSupported t)))
 
 ;; ---------------------------------------------------------------------------------------
+;; JB5: the interruptible adapters (ForkJoinTask.adaptInterruptible, ForkJoinPool.submitWithTimeout): jdk26u's
+;; InterruptibleTask, whose cancel completes a running task at once (CancellationException) and may interrupt its runner.
+;; One Go type for the three classes, its class a field.
+
+(go/type ForkJoinTask_InterruptibleTask
+  "ForkJoinTask_InterruptibleTask is jdk26u's ForkJoinTask$InterruptibleTask: AdaptedInterruptibleCallable (callable),
+AdaptedInterruptibleRunnable (runnable, its result given), or CallableWithTimeout (callable, the scheduled timeout to
+cancel once it ran); runner is the thread running it.\n"
+  (struct ForkJoinTask
+          ^{:tag (* Class)} cls
+          ^Callable callable
+          ^Runnable runnable
+          ^any result
+          ^any given
+          ^{:tag (atomic/Pointer Thread)} runner
+          ^{:tag (* DelayScheduler_ScheduledForkJoinTask)} timeout))
+
+(go/var
+  [ForkJoinTask_AdaptedInterruptibleCallable_class
+   (Define (addr (lit ClassInfo :Name "java.util.concurrent.ForkJoinTask$AdaptedInterruptibleCallable" :Kind KindClass
+                      :Modifiers (bit-or AccStatic AccFinal) :Super ForkJoinTask_class
+                      :Interfaces (lit (slice (* Class)) Runnable_class)
+                      :Go "arbace/jrt.ForkJoinTask_InterruptibleTask")))]
+  [ForkJoinTask_AdaptedInterruptibleRunnable_class
+   (Define (addr (lit ClassInfo :Name "java.util.concurrent.ForkJoinTask$AdaptedInterruptibleRunnable" :Kind KindClass
+                      :Modifiers (bit-or AccStatic AccFinal) :Super ForkJoinTask_class
+                      :Interfaces (lit (slice (* Class)) Runnable_class)
+                      :Go "arbace/jrt.ForkJoinTask_InterruptibleTask")))]
+  [ForkJoinTask_CallableWithTimeout_class
+   (Define (addr (lit ClassInfo :Name "java.util.concurrent.ForkJoinTask$CallableWithTimeout" :Kind KindClass
+                      :Modifiers (bit-or AccStatic AccFinal) :Super ForkJoinTask_class
+                      :Interfaces (lit (slice (* Class)) Runnable_class)
+                      :Go "arbace/jrt.ForkJoinTask_InterruptibleTask")))])
+
+(go/func ForkJoinTask_AdaptInterruptible_Callable__ForkJoinTask
+  "ForkJoinTask_AdaptInterruptible_Callable__ForkJoinTask is ForkJoinTask.adaptInterruptible(Callable) (JDK 19).\n"
+  ^ForkJoinTask_I [^Callable c]
+  (addr (lit ForkJoinTask_InterruptibleTask :cls ForkJoinTask_AdaptedInterruptibleCallable_class :callable (nnIface c))))
+(go/func ForkJoinTask_AdaptInterruptible_Runnable_O__ForkJoinTask
+  "ForkJoinTask_AdaptInterruptible_Runnable_O__ForkJoinTask is ForkJoinTask.adaptInterruptible(Runnable, result).\n"
+  ^ForkJoinTask_I [^Runnable r ^any result]
+  (addr (lit ForkJoinTask_InterruptibleTask :cls ForkJoinTask_AdaptedInterruptibleRunnable_class :runnable (nnIface r) :given result)))
+(go/func ForkJoinTask_AdaptInterruptible_Runnable__ForkJoinTask
+  "ForkJoinTask_AdaptInterruptible_Runnable__ForkJoinTask is ForkJoinTask.adaptInterruptible(Runnable): its result null.\n"
+  ^ForkJoinTask_I [^Runnable r]
+  (addr (lit ForkJoinTask_InterruptibleTask :cls ForkJoinTask_AdaptedInterruptibleRunnable_class :runnable (nnIface r))))
+
+(go/method Exec__Z
+  "Exec__Z is InterruptibleTask.exec: the interrupt status cleared, the runner recorded, the action run unless the task
+was cancelled meanwhile; a CallableWithTimeout's timeout cancelled once it ran.\n"
+  ^bool [^{:tag (* ForkJoinTask_InterruptibleTask)} t]
+  (let [me (CurrentThread)]
+    (interruptedNow me)
+    (.Store (.-runner t) me)
+    (defer (.Store (.-runner t) nil))
+    (defer (.cancelTimeout t))
+    (if (!= (.-callable t) nil)
+      (set! (.-result t) (.Call__O (.-callable t)))
+      (do
+        (.Run__V (.-runnable t))
+        (set! (.-result t) (.-given t))))
+    true))
+(go/method cancelTimeout "cancelTimeout is CallableWithTimeout.postExec: its timeout task cancelled (not interrupting).\n"
+  [^{:tag (* ForkJoinTask_InterruptibleTask)} t]
+  (when (!= (.-timeout t) nil)
+    (.Cancel_Z__Z (.-timeout t) false)))
+(go/method GetRawResult__O ^any [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.-result t))
+(go/method SetRawResult_O__V [^{:tag (* ForkJoinTask_InterruptibleTask)} t ^any v] (set! (.-result t) v))
+(go/method Run__V "Run__V is InterruptibleTask.run: quietlyInvoke.\n" [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.QuietlyInvoke__V t))
+(go/method Is_Runnable [^{:tag (* ForkJoinTask_InterruptibleTask)} t])
+(go/method Is_RunnableFuture "Is_RunnableFuture: jdk26u's InterruptibleTask is a RunnableFuture (ForkJoinPool.newTaskFor).\n"
+  [^{:tag (* ForkJoinTask_InterruptibleTask)} t])
+
+(go/method Cancel_Z__Z
+  "Cancel_Z__Z is InterruptibleTask.cancel: a task not done completes with a CancellationException at once, running or
+not (its runner interrupted when may), true; a done one answers whether it was cancelled.\n"
+  ^bool [^{:tag (* ForkJoinTask_InterruptibleTask)} t ^bool may]
+  (let [ft (addr (.-ForkJoinTask t))]
+    (.CompareAndSwap (.-state ft) fjNew fjRunning)
+    (.Lock (.-mu ft))
+    (when (== (.Load (.-state ft)) fjDone)
+      (let [c (.-cancelled ft)]
+        (.Unlock (.-mu ft))
+        (return c)))
+    ;; finish's completion, the cancellation set with it under the task's mutex
+    (set! (.-cancelled ft) true)
+    (set! (.-exc ft) (CancellationException_New))
+    (.Store (.-state ft) fjDone)
+    (when (!= (.-doneCh ft) nil)
+      (close (.-doneCh ft)))
+    (.Unlock (.-mu ft))
+    (when may
+      (let [r (.Load (.-runner t))]
+        (when (!= r nil)
+          (.Impl_Interrupt__V r r))))
+    true))
+
+(go/method Fork__ForkJoinTask ^ForkJoinTask_I [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_Fork__ForkJoinTask (addr (.-ForkJoinTask t)) t))
+(go/method Join__O ^any [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_Join__O (addr (.-ForkJoinTask t)) t))
+(go/method Invoke__O ^any [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_Invoke__O (addr (.-ForkJoinTask t)) t))
+(go/method QuietlyJoin__V [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_QuietlyJoin__V (addr (.-ForkJoinTask t)) t))
+(go/method QuietlyInvoke__V [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_QuietlyInvoke__V (addr (.-ForkJoinTask t)) t))
+(go/method Get__O ^any [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_Get__O (addr (.-ForkJoinTask t)) t))
+(go/method Get_J_TimeUnit__O ^any [^{:tag (* ForkJoinTask_InterruptibleTask)} t ^int64 timeout ^{:tag (* TimeUnit)} unit] (.Impl_Get_J_TimeUnit__O (addr (.-ForkJoinTask t)) t timeout unit))
+(go/method IsCancelled__Z ^bool [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_IsCancelled__Z (addr (.-ForkJoinTask t)) t))
+(go/method IsDone__Z ^bool [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_IsDone__Z (addr (.-ForkJoinTask t)) t))
+(go/method IsCompletedNormally__Z ^bool [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_IsCompletedNormally__Z (addr (.-ForkJoinTask t)) t))
+(go/method IsCompletedAbnormally__Z ^bool [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_IsCompletedAbnormally__Z (addr (.-ForkJoinTask t)) t))
+(go/method GetException__Throwable ^Throwable_I [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_GetException__Throwable (addr (.-ForkJoinTask t)) t))
+(go/method Complete_O__V [^{:tag (* ForkJoinTask_InterruptibleTask)} t ^any v] (.Impl_Complete_O__V (addr (.-ForkJoinTask t)) t v))
+(go/method CompleteExceptionally_Throwable__V [^{:tag (* ForkJoinTask_InterruptibleTask)} t ^Throwable_I ex] (.Impl_CompleteExceptionally_Throwable__V (addr (.-ForkJoinTask t)) t ex))
+(go/method TryUnfork__Z ^bool [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_TryUnfork__Z (addr (.-ForkJoinTask t)) t))
+(go/method ResultNow__O ^any [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_ResultNow__O (addr (.-ForkJoinTask t)) t))
+(go/method ExceptionNow__Throwable ^Throwable_I [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_ExceptionNow__Throwable (addr (.-ForkJoinTask t)) t))
+(go/method State__Future_State ^{:tag (* Future_State)} [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.Impl_State__Future_State (addr (.-ForkJoinTask t)) t))
+(go/method Ref ^any [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (.-cls t))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* ForkJoinTask_InterruptibleTask)} t]
+  (let [^any a (.-runnable t)]
+    (when (!= (.-callable t) nil)
+      (set! a (.-callable t)))
+    (Concat (Object_toString t) (Str "[Wrapped task = ") (StrOfObj a) (Str "]"))))
+(go/method Clone__O ^any [^{:tag (* ForkJoinTask_InterruptibleTask)} t] (panic (CloneNotSupported t)))
+
+;; ---------------------------------------------------------------------------------------
 ;; ForkJoinPool
 
 (go/type ForkJoinPool
@@ -555,17 +796,21 @@ one, at least 1, as the JVM's common pool has it.\n"
   "spawn is a forked task's start: a new worker when a slot is free, else the forking thread
 runs it at once.\n"
   [^{:tag (* ForkJoinPool)} p ^ForkJoinTask_I task]
-  (when (== (.-slots p) nil)
+  ;; the slots as now: setParallelism (JB5) replaces them, a worker frees its slot in the channel it took it from
+  (.Lock (.-mu p))
+  (let [slots (.-slots p)]
+    (.Unlock (.-mu p))
+  (when (== slots nil)
     (.runForked (.Self_ForkJoinTask task) task)
     (return))
   (select
-    (case (>! (.-slots p) (lit (struct)))
+    (case (>! slots (lit (struct)))
       (.Add (.-steals p) 1)
-      (.startWorker p task (fn [] (<! (.-slots p)))))
+      (.startWorker p task (fn [] (<! slots))))
     (default
       ;; no worker free: the forking thread runs it now (a CountedCompleter's children are
       ;; never joined, so leaving them to a joiner could leave them unrun)
-      (.runForked (.Self_ForkJoinTask task) task))))
+      (.runForked (.Self_ForkJoinTask task) task)))))
 
 (go/method checkOpen [^{:tag (* ForkJoinPool)} p ^ForkJoinTask_I task]
   (nnIface task)
@@ -596,7 +841,10 @@ worker of the pool, the caller waiting for its result.\n"
   (.Execute_ForkJoinTask__V p task)
   task)
 
-(go/method GetParallelism__I ^int32 [^{:tag (* ForkJoinPool)} p] (.-parallelism p))
+(go/method GetParallelism__I ^int32 [^{:tag (* ForkJoinPool)} p]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (.-parallelism p))
 (go/method GetStealCount__J
   "GetStealCount__J is getStealCount: an estimate of the tasks run by a thread other than their submitter, here
 the forked tasks a new worker ran (the JDK counts its workers' steals from each other's queues; round 54).\n"
@@ -615,6 +863,121 @@ the forked tasks a new worker ran (the JDK counts its workers' steals from each 
     (.checkTerminated p)
     (.Unlock (.-mu p))))
 (go/method IsShutdown__Z ^bool [^{:tag (* ForkJoinPool)} p] (.Load (.-shutdown p)))
+
+;; ---- JB5 (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"): the monitoring and control members jrt's pool lacked. jrt's
+;; pool keeps no queue (J2G-SPEC §8.4: a task given from outside gets a worker of its own at once, a forked one a new
+;; worker or the forking thread), so the queues' observers answer empty, and its workers live as long as their task:
+;; the pool's size, its active and its running threads are its running workers. The worker factory (the two
+;; constructors that take one, defaultForkJoinWorkerThreadFactory, getFactory) waits for JBS6's jdk26u pool: its
+;; ForkJoinWorkerThread runs the pool's work queues.
+
+(go/method runningWorkers "runningWorkers is the pool's running workers.\n" ^int64 [^{:tag (* ForkJoinPool)} p]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (.-running p))
+(go/method GetPoolSize__I "GetPoolSize__I is getPoolSize(): the workers started and not yet ended.\n"
+  ^int32 [^{:tag (* ForkJoinPool)} p] (conv int32 (.runningWorkers p)))
+(go/method GetActiveThreadCount__I "GetActiveThreadCount__I is getActiveThreadCount(): the workers running a task.\n"
+  ^int32 [^{:tag (* ForkJoinPool)} p] (conv int32 (.runningWorkers p)))
+(go/method GetRunningThreadCount__I "GetRunningThreadCount__I is getRunningThreadCount(): the workers running a task.\n"
+  ^int32 [^{:tag (* ForkJoinPool)} p] (conv int32 (.runningWorkers p)))
+(go/method GetQueuedTaskCount__J "GetQueuedTaskCount__J is getQueuedTaskCount(): 0, no worker queues a task.\n"
+  ^int64 [^{:tag (* ForkJoinPool)} p] 0)
+(go/method GetQueuedSubmissionCount__I "GetQueuedSubmissionCount__I is getQueuedSubmissionCount(): 0, no submission waits.\n"
+  ^int32 [^{:tag (* ForkJoinPool)} p] 0)
+(go/method HasQueuedSubmissions__Z ^bool [^{:tag (* ForkJoinPool)} p] false)
+(go/method PollSubmission__ForkJoinTask "PollSubmission__ForkJoinTask is the protected pollSubmission(): null, none waits.\n"
+  ^ForkJoinTask_I [^{:tag (* ForkJoinPool)} p] nil)
+(go/method GetAsyncMode__Z "GetAsyncMode__Z is getAsyncMode(): false, the constructors jrt has make LIFO pools.\n"
+  ^bool [^{:tag (* ForkJoinPool)} p] false)
+(go/method GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler
+  "GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler is getUncaughtExceptionHandler(): null, the constructors jrt
+has set none (a worker's uncaught exception goes to the thread's default handler).\n"
+  ^Thread_UncaughtExceptionHandler [^{:tag (* ForkJoinPool)} p] nil)
+(go/method IsTerminating__Z "IsTerminating__Z is isTerminating(): shut down and not yet terminated.\n"
+  ^bool [^{:tag (* ForkJoinPool)} p]
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (and (.Load (.-shutdown p)) (not (.-terminated p))))
+
+(go/method SetParallelism_I__I
+  "SetParallelism_I__I is setParallelism(size) (JDK 19): the previous parallelism; IllegalArgumentException outside 1 ..
+32767. New forked tasks see the new slots; running workers free their old ones.\n"
+  ^int32 [^{:tag (* ForkJoinPool)} p ^int32 size]
+  (when (or (< size 1) (> size 0x7fff))
+    (panic (IllegalArgumentException_New)))
+  (.Lock (.-mu p))
+  (defer (.Unlock (.-mu p)))
+  (let [old (.-parallelism p)]
+    (when (!= size old)
+      (set! (.-parallelism p) size)
+      (if (> size 1)
+        (set! (.-slots p) (make (chan (struct)) (- size 1)))
+        (set! (.-slots p) nil)))
+    old))
+
+(go/method quiesce
+  "quiesce waits until no worker of the pool runs but the caller (when it is one) or the deadline (zero: none) passes:
+whether it is quiescent.\n"
+  ^bool [^{:tag (* ForkJoinPool)} p ^{:tag time/Time} deadline]
+  (let [^int64 mine 0]
+    (when (== (currentPool) p)
+      (set! mine 1))
+    (while (> (.runningWorkers p) mine)
+      (when (and (not (.IsZero deadline)) (.After (time/Now) deadline))
+        (return false))
+      (Thread_Sleep_J__V 1))
+    true))
+
+(go/method AwaitQuiescence_J_TimeUnit__Z
+  "AwaitQuiescence_J_TimeUnit__Z is awaitQuiescence(timeout, unit): true once no worker runs (but the caller, in one of
+the pool's), false when the time passes first.\n"
+  ^bool [^{:tag (* ForkJoinPool)} p ^int64 timeout ^{:tag (* TimeUnit)} unit]
+  (let [nanos (.ToNanos_J__J (NN unit) timeout)]
+    (when (<= nanos 0)
+      (set! nanos 1))
+    (.quiesce p (deadlineOf nanos))))
+
+(go/method ExternalSubmit_ForkJoinTask__ForkJoinTask
+  "ExternalSubmit_ForkJoinTask__ForkJoinTask is externalSubmit(task) (JDK 20): submit, as from outside the pool (jrt's
+submit always gives the task a worker of its own).\n"
+  ^ForkJoinTask_I [^{:tag (* ForkJoinPool)} p ^ForkJoinTask_I task]
+  (.Submit_ForkJoinTask__ForkJoinTask p task))
+(go/method LazySubmit_ForkJoinTask__ForkJoinTask
+  "LazySubmit_ForkJoinTask__ForkJoinTask is lazySubmit(task) (JDK 19): submit (jrt starts its worker at once, which the
+JDK allows).\n"
+  ^ForkJoinTask_I [^{:tag (* ForkJoinPool)} p ^ForkJoinTask_I task]
+  (.Submit_ForkJoinTask__ForkJoinTask p task))
+
+(go/method NewTaskFor_Runnable_O "NewTaskFor_Runnable_O is the protected newTaskFor(runnable, value)'s task, jdk26u's
+AdaptedInterruptibleRunnable (outside a worker; inside one, the plain adapter): j2g's support method returns it as a
+RunnableFuture (out/jb5-support-forms).\n"
+  ^ForkJoinTask_I [^{:tag (* ForkJoinPool)} p ^Runnable r ^any v]
+  (when (!= (currentPool) nil)
+    (return (ForkJoinTask_Adapt_Runnable_O__ForkJoinTask r v)))
+  (ForkJoinTask_AdaptInterruptible_Runnable_O__ForkJoinTask r v))
+(go/method NewTaskFor_Callable "NewTaskFor_Callable is the protected newTaskFor(callable)'s task (as NewTaskFor_Runnable_O).\n"
+  ^ForkJoinTask_I [^{:tag (* ForkJoinPool)} p ^Callable c]
+  (when (!= (currentPool) nil)
+    (return (ForkJoinTask_Adapt_Callable__ForkJoinTask c)))
+  (ForkJoinTask_AdaptInterruptible_Callable__ForkJoinTask c))
+
+(go/method SubmitWithTimeout
+  "SubmitWithTimeout is submitWithTimeout(callable, timeout, unit, timeoutAction) (JDK 25) for j2g's support method, the
+action a Go function (nil: none): the callable as a CallableWithTimeout, a delayed task of the pool that, at the time, applies
+the action to the task, or cancels it (interrupting) without one; the task cancels its timeout once it ran.\n"
+  ^ForkJoinTask_I [^{:tag (* ForkJoinPool)} p ^Callable c ^int64 timeout ^{:tag (* TimeUnit)} unit ^{:tag (func [ForkJoinTask_I])} action]
+  (when (or (== c nil) (== unit nil))
+    (panic (NPE)))
+  (let [t (addr (lit ForkJoinTask_InterruptibleTask :cls ForkJoinTask_CallableWithTimeout_class :callable c))
+        onTimeout (RunnableOf (fn []
+                                (when (not (.IsDone__Z t))
+                                  (if (== action nil)
+                                    (.Cancel_Z__Z t true)
+                                    (action t)))))]
+    (set! (.-timeout t) (.scheduleTask p onTimeout nil timeout 0 unit))
+    (.Execute_ForkJoinTask__V p t)
+    t))
 
 ;; ---- termination and the ExecutorService API (JC7)
 

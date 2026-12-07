@@ -1,0 +1,271 @@
+;; jrt's tests of JB5's members (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"): the members of java.base's classes in Go
+;; that jrt provides itself, each against jdk26u's answer (the comments give the JDK's computation; the differential
+;; programs test/java/jls/JB5*.java check them against the JDK's runs): String's fold-case comparison (FoldCaseCompare,
+;; with a fold of its own standing for CaseFolding's), ThreadGroup.list, Package.isCompatibleWith, ClassLoader's and
+;; Class's signers, the nest members, System.load and mapLibraryName, Date's setters, Thread.join(Duration)'s JoinNanos,
+;; the thread builders' new setters, ClassLoader(String, ClassLoader).
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(in-ns 'go.arbace.jrt)
+
+(go/file "jb5_test.go"
+  :imports [[strings "strings"] [testing "testing"] [time "time"]])
+
+(go/func jb5Fold
+  "jb5Fold stands for CaseFolding.fold in the tests: A-Z and À-Þ (not ×) their lower case, Ā ā, µ μ, ß \"ss\" (two units,
+a multi-code-point fold: bits 48 and up not 0), else the code point.\n"
+  ^int64 [^int32 cp]
+  (cond
+    (or (and (>= cp 0x41) (<= cp 0x5a)) (and (>= cp 0xc0) (<= cp 0xde) (!= cp 0xd7))) (return (conv int64 (+ cp 0x20)))
+    (== cp 0x100) (return 0x101)
+    (== cp 0xb5) (return 0x3bc)
+    (== cp 0xdf) (return (bit-or 0x73 (<< 0x73 16) (<< 2 48))))
+  (conv int64 cp))
+
+(go/func jb5Units ^{:tag (slice uint16)} [^string s] (.-value (Str s)))
+
+(go/func TestJB5FoldCase "TestJB5FoldCase: FoldCaseCompare's coders and folds as jdk26u's FoldCaseComparator.\n"
+  [^{:tag (* testing/T)} t]
+  (range [_ c (lit (slice (struct ^string a ^string b ^int32 want))
+                   ;; both LATIN1: StringLatin1.compareToFC, ß as "ss" (compareToFC0)
+                   (lit _ "Fuß" "FUSS" 0)
+                   (lit _ "FUSS" "Fuß" 0)
+                   ;; toLowerCase's difference
+                   (lit _ "a" "B" -1)
+                   ;; µ is its own lower case in LATIN1's comparison (its fold μ is not used): 0xb5 - 0x61
+                   (lit _ "µ" "a" 84)
+                   (lit _ "ab" "abc" -1)
+                   ;; both UTF16: the folds (Ā ā), then the lengths
+                   (lit _ "Āb" "ā" 1)
+                   (lit _ "aĀ" "AĀ" 0)
+                   ;; UTF16 against UTF16 by the folds: μ (0x3bc) - b (0x62)
+                   (lit _ "µĀ" "bĀ" 858)
+                   ;; LATIN1 against UTF16 (compareToFC_UTF16) and back (its negation): µ folds to μ
+                   (lit _ "µ" "μ" 0)
+                   (lit _ "μ" "µ" 0)
+                   (lit _ "a" "Ā" -160)
+                   (lit _ "Ā" "a" 160))]
+    (let [got (FoldCaseCompare (jb5Units (.-a c)) (jb5Units (.-b c)) jb5Fold)]
+      (when (!= got (.-want c))
+        (.Errorf t "FoldCaseCompare(%q, %q) = %d, want %d" (.-a c) (.-b c) got (.-want c))))))
+
+(go/func TestJB5ThreadGroupList "TestJB5ThreadGroupList: the group, then its subgroups four spaces in, to System.out.\n"
+  [^{:tag (* testing/T)} t]
+  (let [g (ThreadGroup_New_ThreadGroup_String mainThreadGroup (Str "jb5"))
+        out ""
+        saved StdoutPrint]
+    (ThreadGroup_New_ThreadGroup_String g (Str "jb5sub"))
+    (set! StdoutPrint (fn [^string s] (set! out (+ out s))))
+    (defer ((fn [] (set! StdoutPrint saved))))
+    (.List__V g)
+    (when (!= out "java.lang.ThreadGroup[name=jb5,maxpri=10]\n    java.lang.ThreadGroup[name=jb5sub,maxpri=10]\n")
+      (.Errorf t "list: %q" out))))
+
+(go/func TestJB5PackageCompatible "TestJB5PackageCompatible: Package.isCompatibleWith's numbers, as jdk26u's.\n"
+  [^{:tag (* testing/T)} t]
+  (let [p (addr (lit Package :name (Str "p") :specVersion (Str "1.2")))]
+    (range [_ c (lit (slice (struct ^string v ^string want))
+                     (lit _ "1.1" "true") (lit _ "1.2" "true") (lit _ "1.2.0" "true") (lit _ "1.2.1" "false") (lit _ "1.3" "false")
+                     (lit _ "0.9.9" "true") (lit _ "2" "false")
+                     (lit _ "1.x" "!java.lang.NumberFormatException: For input string: \"x\"")
+                     (lit _ "1..2" "!java.lang.NumberFormatException: For input string: \"\""))]
+      (let [got (res (fn ^string [] (bres (.IsCompatibleWith_String__Z p (Str (.-v c))))))]
+        (when (!= got (.-want c))
+          (.Errorf t "isCompatibleWith(%q) = %s, want %s" (.-v c) got (.-want c)))))
+    (let [q (addr (lit Package :name (Str "q")))
+          got (res (fn ^string [] (bres (.IsCompatibleWith_String__Z q (Str "1")))))]
+      (when (!= got "!java.lang.NumberFormatException: Empty version string")
+        (.Errorf t "no specification version: %s" got)))))
+
+(go/var
+  [jb5Signed_class (Define (addr (lit ClassInfo :Name "test.jb5.Signed" :Kind KindClass :Modifiers AccPublic
+                                      :Super Object_class :Go "arbace/jrt.jb5Signed")))]
+  [jb5Outer_class (Define (addr (lit ClassInfo :Name "test.jb5.Outer" :Kind KindClass :Modifiers AccPublic
+                                     :Super Object_class :Go "arbace/jrt.jb5Outer")))])
+(go/var
+  [jb5Inner_class (Define (addr (lit ClassInfo :Name "test.jb5.Outer$In" :Kind KindClass :Modifiers AccPublic
+                                     :Super Object_class :Declaring jb5Outer_class :Simple "In" :Go "arbace/jrt.jb5Inner")))]
+  [jb5Deep_class (Define (addr (lit ClassInfo :Name "test.jb5.Outer$In$Deep" :Kind KindClass :Modifiers AccPublic
+                                    :Super Object_class :Declaring jb5Inner_class :Simple "Deep" :Go "arbace/jrt.jb5Deep")))])
+
+(go/func TestJB5Signers "TestJB5Signers: ClassLoader.setSigners kept per class, Class.getSigners a copy; none for a primitive.\n"
+  [^{:tag (* testing/T)} t]
+  (let [l (addr (.-ClassLoader appLoader))]
+    (when (!= (.GetSigners__O1 jb5Signed_class) nil)
+      (.Errorf t "signers before setSigners"))
+    (let [a (RefArrayOf Object_class (Str "s1") (Str "s2"))]
+      (.SetSigners_Class_O1__V l jb5Signed_class a)
+      (let [got (.GetSigners__O1 jb5Signed_class)]
+        (when (or (== got nil) (== got a) (!= (len (.-A got)) 2) (!= (aget (.-A got) 1) (aget (.-A a) 1)))
+          (.Errorf t "getSigners: %v" got))))
+    (.SetSigners_Class_O1__V l Prim_int (RefArrayOf Object_class (Str "x")))
+    (when (!= (.GetSigners__O1 Prim_int) nil)
+      (.Errorf t "a primitive class's signers"))
+    (let [got (res (fn ^string [] (.SetSigners_Class_O1__V l nil nil) "ok"))]
+      (when (not (strings/HasPrefix got "!java.lang.NullPointerException"))
+        (.Errorf t "setSigners(null, ...): %s" got)))))
+
+(go/func TestJB5Nest "TestJB5Nest: the nest host the outermost class, its members by name after it.\n"
+  [^{:tag (* testing/T)} t]
+  (when (not (.IsNestmateOf_Class__Z jb5Deep_class jb5Outer_class))
+    (.Errorf t "Deep is a nestmate of Outer"))
+  (when (.IsNestmateOf_Class__Z jb5Deep_class jb5Signed_class)
+    (.Errorf t "Deep is no nestmate of Signed"))
+  (when (.IsNestmateOf_Class__Z Prim_int Prim_int)
+    (when false (.Errorf t "unreachable")))
+  (when (.IsNestmateOf_Class__Z Prim_int Object_class)
+    (.Errorf t "int is no nestmate of Object"))
+  (let [ms (.GetNestMembers__Class1 jb5Inner_class)
+        names ""]
+    (range [_ x (.-A ms)]
+      (set! names (+ names (.-Name (.-info (assert (* Class) x))) " ")))
+    (when (!= names "test.jb5.Outer test.jb5.Outer$In test.jb5.Outer$In$Deep ")
+      (.Errorf t "getNestMembers: %s" names)))
+  (when (!= (len (.-A (.GetNestMembers__Class1 Prim_int))) 1)
+    (.Errorf t "int's nest members")))
+
+(go/func TestJB5Libraries "TestJB5Libraries: mapLibraryName, and load's UnsatisfiedLinkError (no library loads).\n"
+  [^{:tag (* testing/T)} t]
+  (when (!= (.String (System_MapLibraryName_String__String (Str "z"))) "libz.so")
+    (.Errorf t "mapLibraryName"))
+  (let [got (res (fn ^string [] (.String (System_MapLibraryName_String__String (Str (strings/Repeat "x" 241))))))]
+    (when (!= got "!java.lang.IllegalArgumentException: name too long")
+      (.Errorf t "mapLibraryName of 241 characters: %s" got)))
+  (range [_ c (lit (slice (struct ^string f ^string want))
+                   (lit _ "rel/x.so" "!java.lang.UnsatisfiedLinkError: Expecting an absolute path of the library: rel/x.so")
+                   (lit _ "/a//b/" "!java.lang.UnsatisfiedLinkError: Can't load library: /a/b"))]
+    (let [got (res (fn ^string [] (System_Load_String__V (Str (.-f c))) "ok"))]
+      (when (!= got (.-want c))
+        (.Errorf t "load(%q): %s" (.-f c) got))))
+  (let [got (res (fn ^string [] (System_Load_String__V nil) "ok"))]
+    (when (not (strings/HasPrefix got "!java.lang.NullPointerException"))
+      (.Errorf t "load(null): %s" got))))
+
+(go/func TestJB5DateSetters "TestJB5DateSetters: the setters in GMT (no zone hooks), normalized as Date(y, m, d, h, mi, s).\n"
+  [^{:tag (* testing/T)} t]
+  (when (or (!= DateZoneOffset nil) (!= DateZoneOffsetByWall nil))
+    (.Skip t "a default zone is set"))
+  (let [d (Date_New_J 1234)]
+    (.SetYear_I__V d 100)
+    ;; 2000-01-01T00:00:01.234Z
+    (when (!= (.GetTime__J d) 946684801234)
+      (.Errorf t "setYear(100): %d" (.GetTime__J d)))
+    ;; month 13: February 2001, then day 31 of it: March 3rd, 2001
+    (.SetMonth_I__V d 13)
+    (.SetDate_I__V d 31)
+    (when (or (!= (.GetYear__I d) 101) (!= (.GetMonth__I d) 2) (!= (.GetDate__I d) 3))
+      (.Errorf t "setMonth(13), setDate(31): %d %d %d" (.GetYear__I d) (.GetMonth__I d) (.GetDate__I d)))
+    (.SetHours_I__V d 25)
+    (.SetMinutes_I__V d -1)
+    (.SetSeconds_I__V d 61)
+    ;; hours 25: March 4th 01:00, minutes -1: 00:59, seconds 61: 01:00:01
+    (when (or (!= (.GetDate__I d) 4) (!= (.GetHours__I d) 1) (!= (.GetMinutes__I d) 0) (!= (.GetSeconds__I d) 1)
+              (!= (% (.GetTime__J d) 1000) 234))
+      (.Errorf t "setHours(25), setMinutes(-1), setSeconds(61): %s" (.String (.ToString__String d))))))
+
+(go/func TestJB5JoinNanos "TestJB5JoinNanos: Thread.join(Duration)'s checks and results.\n"
+  [^{:tag (* testing/T)} t]
+  (let [release (make (chan (struct)))
+        th (Thread_New_Runnable (RunnableOf (fn [] (<! release))))
+        got (res (fn ^string [] (bres (.JoinNanos th 1))))]
+    (when (!= got "!java.lang.IllegalThreadStateException: Thread not started")
+      (.Errorf t "not started: %s" got))
+    (.Start__V th)
+    (when (.JoinNanos th 0)
+      (.Errorf t "join(Duration.ZERO) of a live thread"))
+    (when (.JoinNanos th 1000000)
+      (.Errorf t "join(1 ms) of a live thread"))
+    (close release)
+    (when (not (.JoinNanos th 9223372036854775807))
+      (.Errorf t "join of an ending thread"))
+    (when (not (.JoinNanos th -1))
+      (.Errorf t "join of an ended thread"))))
+
+(go/func TestJB5Builders "TestJB5Builders: Thread.Builder's own setters on both builders, OfVirtual's new ones.\n"
+  [^{:tag (* testing/T)} t]
+  (let [h (Thread_UncaughtExceptionHandler_Cast nil)
+        ^Thread_Builder vb (Thread_OfVirtual__Thread_Builder_OfVirtual)
+        ^Thread_Builder pb (Thread_OfPlatform__Thread_Builder_OfPlatform)]
+    (set! vb (.InheritInheritableThreadLocals_Z__Thread_Builder (.Name_String_J__Thread_Builder vb (Str "v-") 7) false))
+    (set! pb (.InheritInheritableThreadLocals_Z__Thread_Builder (.Name_String__Thread_Builder pb (Str "p")) false))
+    (let [vt (.Self_Thread (.Unstarted_Runnable__Thread vb (RunnableOf (fn []))))
+          pt (.Self_Thread (.Unstarted_Runnable__Thread pb (RunnableOf (fn []))))]
+      (when (or (!= (.String (.GetName__String vt)) "v-7") (not (.-noInherit vt)) (not (.-virtual vt)))
+        (.Errorf t "virtual builder's thread: %s" (.String (.GetName__String vt))))
+      (when (or (!= (.String (.GetName__String pt)) "p") (not (.-noInherit pt)))
+        (.Errorf t "platform builder's thread: %s" (.String (.GetName__String pt)))))
+    (let [got (res (fn ^string [] (.UncaughtExceptionHandler_Thread_UncaughtExceptionHandler__Thread_Builder vb h) "ok"))]
+      (when (not (strings/HasPrefix got "!java.lang.NullPointerException"))
+        (.Errorf t "uncaughtExceptionHandler(null): %s" got)))))
+
+(go/func TestJB5ClassLoaderName "TestJB5ClassLoaderName: ClassLoader(String, ClassLoader)'s name, an empty one refused.\n"
+  [^{:tag (* testing/T)} t]
+  (let [b (addr (lit builtinLoader :cls appLoader_class))
+        l (addr (.-ClassLoader b))]
+    (.Ctor_String_ClassLoader l b (Str "jb5") nil)
+    (when (or (!= (.String (.GetName__String l)) "jb5") (!= (.GetParent__ClassLoader l) nil))
+      (.Errorf t "name and parent"))
+    ;; the built-in loaders' class is parallel capable: one lock object per class name
+    (let [k1 (.GetClassLoadingLock_String__O l (Str "a.B"))]
+      (when (or (== k1 b) (!= k1 (.GetClassLoadingLock_String__O l (Str "a.B"))) (== k1 (.GetClassLoadingLock_String__O l (Str "a.C"))))
+        (.Errorf t "a parallel capable loader's locks")))
+    (when (!= (.FindClass_String_String__Class l (Str "m") (Str "a.B")) nil)
+      (.Errorf t "findClass(module, name)")))
+  (let [got (res (fn ^string [] (let [b (addr (lit builtinLoader :cls appLoader_class))] (.Ctor_String_ClassLoader (addr (.-ClassLoader b)) b (Str "") nil)) "ok"))]
+    (when (!= got "!java.lang.IllegalArgumentException: name must be non-empty or null")
+      (.Errorf t "empty name: %s" got))))
+
+(go/func jb5Until "jb5Until polls ok until it holds, at most 5 s.\n" ^bool [^{:tag (func [] [bool])} ok]
+  (for [i 0] (< i 5000) (inc! i)
+    (when (ok)
+      (return true))
+    (time/Sleep time/Millisecond))
+  false)
+
+(go/func TestJB5LockQueues
+  "TestJB5LockQueues: ReentrantLock's, ReentrantReadWriteLock's and Semaphore's queued threads, a condition's waiting
+threads, the owner.\n"
+  [^{:tag (* testing/T)} t]
+  (let [l (ReentrantLock_New)
+        c (.NewCondition__Condition l)]
+    (.Lock__V l)
+    (when (!= (.GetOwner__Thread l) (Thread_CurrentThread__Thread))
+      (.Errorf t "getOwner: the holder"))
+    (let [th (Go "jb5-queued" (fn [] (.Lock__V l) (.Unlock__V l)))]
+      (when (not (jb5Until (fn ^bool [] (.HasQueuedThreads__Z l))))
+        (.Fatalf t "no queued thread"))
+      (let [qs (.queuedThreads l)]
+        (when (or (!= (.GetQueueLength__I l) 1) (!= (len qs) 1) (!= (aget qs 0) th) (not (.HasQueuedThread_Thread__Z l th)))
+          (.Errorf t "queued: %d %v" (.GetQueueLength__I l) qs)))
+      (.Unlock__V l)
+      (.Join__V th))
+    (when (or (.HasQueuedThreads__Z l) (!= (.GetOwner__Thread l) nil))
+      (.Errorf t "after the unlock"))
+    ;; a waiter on the condition
+    (let [th (Go "jb5-waiter" (fn [] (.Lock__V l) (.Await__V c) (.Unlock__V l)))]
+      (when (not (jb5Until (fn ^bool [] (.Lock__V l) (defer (.Unlock__V l)) (.HasWaiters_Condition__Z l c))))
+        (.Fatalf t "no waiter"))
+      (.Lock__V l)
+      (let [ws (.waitingThreads l c)]
+        (when (or (!= (len ws) 1) (!= (aget ws 0) th))
+          (.Errorf t "waiting: %v" ws)))
+      (.Signal__V c)
+      (.Unlock__V l)
+      (.Join__V th)))
+  (let [rw (ReentrantReadWriteLock_New)]
+    (.Lock__V (.WriteLock__ReentrantReadWriteLock_WriteLock rw))
+    (let [r (Go "jb5-reader" (fn [] (.Lock__V (.ReadLock__ReentrantReadWriteLock_ReadLock rw)) (.Unlock__V (.ReadLock__ReentrantReadWriteLock_ReadLock rw))))]
+      (when (not (jb5Until (fn ^bool [] (.HasQueuedThread_Thread__Z rw r))))
+        (.Fatalf t "no queued reader"))
+      (when (or (!= (len (.queuedThreads rw false true)) 1) (!= (len (.queuedThreads rw true false)) 0)
+                (!= (.GetQueueLength__I rw) 1))
+        (.Errorf t "readers and writers queued: %v %v" (.queuedThreads rw false true) (.queuedThreads rw true false)))
+      (.Unlock__V (.WriteLock__ReentrantReadWriteLock_WriteLock rw))
+      (.Join__V r)))
+  (let [s (Semaphore_New_I 0)
+        th (Go "jb5-permit" (fn [] (.Acquire__V s)))]
+    (when (not (jb5Until (fn ^bool [] (== (len (.queuedThreads s)) 1))))
+      (.Fatalf t "no thread waiting for a permit"))
+    (when (!= (aget (.queuedThreads s) 0) th)
+      (.Errorf t "the semaphore's queued thread"))
+    (.Release__V s)
+    (.Join__V th)))
