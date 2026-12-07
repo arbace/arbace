@@ -46,10 +46,18 @@
   [^String s]
   (when-let [[c n] (get registers s)] (list 'reg c n)))
 
+(def ^:dynamic *reg-names*
+  "RISCVInstPrinter's register options for the canonical print: nil its default (the ABI names), else a map {:numeric B
+  :x8-fp B} (`-M numeric`: x10, f10; `-M emit-x8-as-fp`: fp for x8), RVS107 (a)'s print level under a run's options."
+  nil)
+
 (defn reg-name
-  "The name RISCVInstPrinter prints (its default, the ABI names: printRegName with ABIRegAltName; `-M numeric` not taken)."
+  "The name RISCVInstPrinter prints (its default, the ABI names: printRegName with ABIRegAltName; *reg-names* its options)."
   ^String [[_ c n]]
-  (case c x (nth x-abi n) f (nth f-abi n) v (str "v" n)))
+  (let [{:keys [numeric x8-fp]} *reg-names*]
+    (cond (and numeric (#{'x 'f} c)) (str c n)
+          (and x8-fp (= 'x c) (= 8 n)) "fp"
+          :else (case c x (nth x-abi n) f (nth f-abi n) v (str "v" n)))))
 
 (defn- mask-reg
   "(mask (reg v N)) when `s` is `vN.t`."
@@ -168,7 +176,12 @@
 (defn insn-text ^String [f]
   (let [[mn & ops] f]
     (if (= mn 'asm/insn)
-      (let [[fmt & ops] (if (keyword? (first ops)) ops (cons nil ops))]
+      (let [[fmt & ops] (if (keyword? (first ops)) ops (cons nil ops))
+            ;; `.insn LENGTH, VALUE`: the length as RISCVInstrInfo.td's Insn16/32/48/64 spell it in their AsmString
+            ;; (".insn 0x4, $value", the text llvm-mc prints back; RVS107 (a)'s print level)
+            ops (if (and (nil? fmt) (= 2 (count ops)) (#{2 4 6 8} (first ops)))
+                  (cons (symbol (str "0x" (first ops))) (rest ops))
+                  ops)]
         (str ".insn" (when (or fmt (seq ops)) "\t") (when fmt (name fmt)) (when (and fmt (seq ops)) " ")
              (str/join ", " (map operand-text ops))))
       (str (if (symbol? mn) (name mn) (gnu/str-text (second mn))) (when (seq ops) (str "\t" (str/join ", " (map operand-text ops))))))))
