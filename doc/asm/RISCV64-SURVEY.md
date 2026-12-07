@@ -1397,3 +1397,73 @@ The user's decisions after RV6 (doc/JOURNAL.md, "RISC-V parked at RV6"), each as
 
 When the line resumes, apply the `:na` marks in the records. Estimate to 100/100/100: RV7 (5-9 working days), RV8 (4-7), RV9
 (2-3), RV5's and RV6's remaining gaps (about 1). That is 2-4 calendar days of agents.
+
+## As built: RV7, floating point (2026-12-07; branch rv7-fp, from mac/asm-rv-1207 df0101ed3)
+
+rv64i's F and D arithmetic, on the interface rv7-core's skeleton fixed (`go/arbace/rv64i/fp.ae`'s header; `fpexec.ae` unboxes,
+resolves the rounding mode, raises SIGILL for a reserved one, boxes the results and accrues the flags). Merged with `mac/rv7-core`
+at `e0c7d2d57` (the skeleton) and `5cb572bfd` (both routes running).
+
+- **`go/arbace/rv64i/fp.ae`** (632 lines; written as Go and converted by repr/go's native reader, `--goos linux --goarch amd64`,
+  40 s, `REPR_GO_JOBS=1`; `fmtS fmtD fpHalf` added to the package header's `:init-order`): FAdd, FSub, FMul, FDiv, FSqrt, FMAdd,
+  FMSub, FNMSub, FNMAdd, FMin, FMax, FEq, FLt, FLe, FClass, the eight conversions to an integer, the eight from one, FCvtSD and
+  FCvtDS, each 32 and 64; the skeleton's Box32, Unbox32, NaN32, NaN64, the Flag constants and the sign injections kept as they were.
+  The rules, from the ISA manual's F and D chapters: every NaN result the canonical NaN (no payload); RNE, RTZ, RDN, RUP and RMM;
+  tininess after rounding (the exact value rounded to the format's precision with an unbounded exponent lies strictly between
+  -2^emin and 2^emin), UF only when tiny and inexact, no flush to zero; overflow to infinity or the largest finite by the mode; an
+  exact zero sum +0, -0 rounding down; one rounding for the fused operations, and NV for infinity times zero even when the addend
+  is a quiet NaN; fmin and fmax as minimumNumber and maximumNumber (-0 < +0, one NaN gives the other operand, NV for a signalling
+  one); feq quiet, flt and fle signalling; the conversions saturated with NV (a NaN and +inf the largest, -inf the least), NX in
+  range when inexact, a 32-bit result sign-extended (WU's too). The technique is a64i's (`go/arbace/a64i/fp.ae`): exact values as
+  math/big floats at 3,328 bits, rounded once by `big.Float`'s modes with the subnormal range by integer rounding; the quotient and
+  the root are integer division and integer square root with a sticky bit (exact, and cheaper than a 3,328-bit quotient). No host
+  floating-point arithmetic. The differences from a64i: the default NaN always, no FPCR.FZ, tininess after rounding, RMM, the
+  2019 fmin/fmax. Speed: about 1.3 µs an operation on this host (647,216 vectors in 0.83 s).
+- **The reference, `test/asm/rv64i-fp/ref/main.go`** (fpref, plain Go, built by TamaGo's go): written independently of fp.ae, every
+  value a `big.Rat`, every rounding integer arithmetic on the value scaled to an integer (floor and the rest's class: exact, below
+  a half, a half, above), the root decided by squaring the half point, never `big.Float` and never the host's floating point; the
+  special cases written again from the manual. Its vectors (`OP RM A B C RESULT FLAGS`, singles as the 64-bit registers that hold
+  them, one in sixteen not properly boxed) cover 58 operations: for each operation and mode a pool of specials and boundaries
+  (zeros, the least and largest subnormals, the least normal, the largest finite, 1 and its neighbours, quiet NaNs with and without
+  a payload, signalling NaNs, the conversions' limits 2^31, 2^32, 2^63, 2^64 and their neighbours and halves), crafted cases
+  (products and fused sums at 2^emin less and more than the unbounded and the subnormal spacings: tiny after rounding or not by the
+  mode; overflow by a hair; exact cancellations; the invalid product with a quiet NaN addend; signed zeros, NaNs and infinities in
+  both orders), then 400 random ones (random bits, values near 1, 2^31, 2^63, the subnormals, the largest, values of few bits for
+  ties). 122,016 vectors at the seed 20261207: 51,530 raise NX, 2,840 UF, 4,339 OF, 176 DZ, 18,387 NV.
+- **`bin/rv64i fp-check [--record] [--no-programs]`** (`test/asm/rv64i-fp/check.bash`): fpref built and run; the driver
+  `test/asm/rv64i-fp/go/arbace/rv64ifp` (Go forms, printed by repr/go with `go/arbace/{crt,emu,rv64i}` and built by TamaGo's go)
+  runs every vector through fp.ae's functions as fpexec.ae calls them; the vectors' digest and counts held to
+  `test/asm/rv64i-fp/results.edn`; the generated programs current; the programs on both routes. **122,016 of 122,016 vectors met.**
+  Controls: one vector's expected result altered and one's flags (`-control result|flag`), each failing with 1 vector differing.
+  Mutations of fp.ae tried by hand during development (on the vector sets of the time, 102,816 and 122,016), each caught: tininess before rounding (132 vectors), RMM as RNE (71), no NaN-boxing (4,567),
+  -0 and +0 equal in fmin (7), feq signalling on a quiet NaN (365), an exact zero sum +0 under RDN (231), no NV for the invalid
+  product with a quiet NaN addend (685), no sign extension of a 32-bit conversion (2,971), the quotient's sticky bit lost (1), a
+  quotient too short (1,708). About 15 s with `--no-programs`, 40 s with them, under 1 GiB.
+- **The programs, `test/asm/rv64i/fp-*.s`** (self-checking, the exit status the verdict, assembled and linked by Arbace's riscv64
+  assembler and linker through `bin/rv64i eval-build`): seven written by `fpref -asm GROUP` (one in twelve of the vectors and each
+  loop's last few, a loop an operation and static mode plus a DYN loop whose frm comes from the vector; fflags cleared before and
+  read after each instruction): `fp-arith-s`, `fp-arith-d`, `fp-fma-s`, `fp-fma-d`, `fp-cmp` (fmin, fmax, the compares, fclass,
+  the sign injections, the moves), `fp-cvt-int`, `fp-cvt-fp` (5,896 vectors in 238 loops, 566 KB); four by hand: `fp-csr` (fflags
+  accrued and swapped, frm, fcsr's view, fsrmi and fsflagsi, csrs and csrc on fflags, DYN against a static rm, feq quiet and flt
+  and fle signalling, fcsr's reserved bits reading zero), `fp-box` (flw and fmv.w.x boxing, fsw and fmv.x.w taking the low half,
+  an unboxed operand as the canonical NaN through fadd.s, fclass.s, fsgnjn.s, fcvt.d.s, fmin.s, feq.s, fld and fsd), and the two
+  illegal rounding modes (`fp-rm-dyn-illegal`: frm 5 written and read back, a static rm running under it, then DYN: SIGILL;
+  `fp-rm-static-illegal`: rm 101 as a `.word`: SIGILL). **All 11 by their verdicts on both routes (22 runs)**; forms-check equal
+  over them (fp-csr 153 of 153, fp-arith-d 706 of 706). Two control programs, made by fp-check from fp-cvt-int (a vector's flags
+  31) and fp-fma-s (a result's low bit flipped), fail on both routes (exits 12 and 8, their loops).
+- **Keys**: nothing outside `go/arbace/rv64i/` (a crop path since rv7-core) and `test/`; no key moves. No gate step yet (RV9).
+
+### Proposed (RV7, floating point)
+
+- **RVS50 The FP check in the gate (at RV9).** (a) `bin/rv64i fp-check --no-programs` in `rv64i-essential` (15 s; the programs run
+  by `bin/rv64i check` with the others), the whole `fp-check` in `rv64i-check`; (b) the whole `fp-check` in the essential step (40
+  s). *Recommended: (a)*: the programs are rv64i check's cases; the vectors are the cheap, broad part.
+- **RVS51 A second reference.** (a) as built: fpref, Arbace's own exact reference (rationals and integer rounding), the verdicts
+  the manual's, no outside oracle; (b) also Berkeley TestFloat's generated cases (BSD-3, `testfloat_gen` with `-tininessafter`)
+  as a pinned pack in the oracle tier. *Recommended: (a)* now, (b) only if RV8's Go programs find an FP disagreement fpref missed.
+- **RVS52 Speed.** (a) as built: math/big for every operation (about 1.3 µs); (b) a soft-float fast path on uint64 significands
+  for normal operands at RNE, math/big for the rest, the self-check over both. *Recommended: (a)* until RV8 measures Go programs
+  FP-bound on rv64i.
+- **RVS53 The generated programs.** (a) as built: committed (566 KB), fp-check requiring them equal to what fpref writes now; (b)
+  written into `.tmp/` at check time. *Recommended: (a)*: the programs are readable inputs of rv64i's check and of RV8's coverage,
+  and their equality check keeps them in step with the reference.
