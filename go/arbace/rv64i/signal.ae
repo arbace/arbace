@@ -103,15 +103,16 @@ the thread does not block it; else the fault stays the process's end.
         (.deliver c sig (lit sigInfo :code code) addr)))))
 
 
-(go/var ^{:tag bool :doc "injNoDeliver, from RV64I_LINUX_INJECT=nodeliver (the go-check's negative controls), keeps every sent signal pending,
-never delivered: Go's preemption and os/signal then never happen.
-"} injNoDeliver (== (os/Getenv "RV64I_LINUX_INJECT") "nodeliver"))
+(go/var ^{:tag string :doc "injLinux, from RV64I_LINUX_INJECT, is the Linux layer's injected fault (the negative controls of go-check and of the
+linux programs): nodeliver keeps every sent signal pending, never delivered (Go's preemption and os/signal then never happen);
+notls makes clone ignore CLONE_SETTLS (the new thread's tp the parent's).
+"} injLinux (os/Getenv "RV64I_LINUX_INJECT"))
 
 
 (go/method deliverPending "deliverPending delivers the thread's pending signals it does not block, each in its turn (the synchronous ones first,
 then the lowest), the last delivered's handler the first to run.
 " [^{:tag (* CPU)} c]
-  (when injNoDeliver
+  (when (== injLinux "nodeliver")
     (return))
 
   (while (and (not (.-Done c)) (!= (bit-and-not (.-Pending c) (.-SigMask c)) 0))
@@ -209,7 +210,13 @@ then the lowest), the last delivered's handler the first to run.
           (return 0))
 
         (set! (.-tramp p) (conv uint64 r))
-        (.WriteBytes (.-AS c) (.-tramp p) (lit (slice byte) 0x93 0x08 0xb0 0x08 0x73 0x00 0x00 0x00))))
+        (.WriteBytes (.-AS c) (.-tramp p) (lit (slice byte) 0x93 0x08 0xb0 0x08 0x73 0x00 0x00 0x00))
+        ;; eval (the instructions from their forms): the trampoline's two instructions as forms too, decoded from its words
+        (when (!= (.-Forms c) nil)
+          (range [i w (lit (slice uint32) 0x08b00893 0x00000073)]
+            (let [a (+ (.-tramp p) (conv uint64 (* 4 i)))
+                  (values in _) (Decode w a)]
+              (aset (.-Forms c) a (addr in)))))))
 
     (.-tramp p)))
 

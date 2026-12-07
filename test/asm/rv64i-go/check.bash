@@ -45,7 +45,7 @@ while read -r id subj ref inj; do
   so=$gw/$subj/rv64i.out
   if [ -n "${inj:-}" ]; then
     so=$gw/$subj/rv64i.inject.out
-    (cd "$gw/$subj" && RV64I_LINUX_INJECT=${inj#linux:} timeout "${RV64I_CONTROL_TIMEOUT:-60}" "$exe" run "./$subj" > rv64i.inject.out 2> rv64i.inject.err) || true
+    (cd "$gw/$subj" && RV64I_LINUX_INJECT=${inj#linux:} timeout "${RV64I_CONTROL_TIMEOUT:-20}" "$exe" run "./$subj" > rv64i.inject.out 2> rv64i.inject.err) || true
   fi
   if cmp -s "$so" "$root/test/asm/rv64i-go/$ref/want.txt"; then echo "FAIL: control $id: $subj's run${inj:+ under $inj} passes as $ref"; bad=1
   else echo "control $id: fails as it must ($subj's run${inj:+ under $inj} judged by $ref's output)"; fi

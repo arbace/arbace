@@ -1,10 +1,11 @@
 # rv64i's program (doc/asm/RISCV64-SURVEY.md, "As built: RV7, the Linux layer"): Linux's signals on riscv64 as rv64i's layer
 # delivers them, with no libc: rt_sigaction's riscv64 struct (handler, flags, mask), a signal sent by kill to the process run
 # at the ecall's end with a0 the signal, a1 siginfo (si_signo 0, si_code 8: SI_USER 0), a2 the ucontext (a1 + 128), sp the
-# frame (a1), the interrupted pc in uc_mcontext's __gregs[0] (ucontext + 176); a register changed in the frame (__gregs[10], a0)
+# frame (a1), the interrupted pc in uc_mcontext's __gregs[0] (ucontext + 176), a0 there the system call's result (0); a register changed in the frame (__gregs[10], a0)
 # is the one rt_sigreturn restores; a fault (a load from an unmapped address) delivered with si_addr (siginfo + 16) and si_code
-# SEGV_MAPERR (1), the handler moving uc's pc past it (2 or 4 bytes, by its low bits); SA_ONSTACK on the alternate stack sigaltstack set, sigaltstack's
-# SS_ONSTACK reported there; a blocked signal kept pending until rt_sigprocmask unblocks it. The exit status 0, or the number
+# SEGV_MAPERR (1) and uc's pc the load's, the handler moving uc's pc past it; SA_ONSTACK on the alternate stack sigaltstack set, sigaltstack's
+# SS_ONSTACK reported there; a blocked signal kept pending until rt_sigprocmask unblocks it; f0 and fcsr in the frame's D state
+# and restored. The exit status 0, or the number
 # of the failing step.
 # exit: 0
 	.text
@@ -59,7 +60,9 @@ after_kill:
 	bnez	a0, fail
 	li	t3, 0x10
 	li	s2, 5
+segv_at:
 	ld	s2, 0(t3)
+segv_next:
 	li	t0, 5
 	bne	s2, t0, fail
 	la	t0, flag
@@ -143,6 +146,37 @@ after_kill:
 	ld	t1, 0(t0)
 	li	t2, 1
 	bne	t1, t2, fail
+	# 7: f0-f31 and fcsr in the frame (the D variant: f0 at ucontext + 432, fcsr at + 688) and restored by rt_sigreturn: f0 and
+	# frm set, h4 checks the frame's, clobbers both, and they come back
+	li	s4, 7
+	la	t0, act
+	la	t1, h4
+	sd	t1, 0(t0)
+	li	t1, 4
+	sd	t1, 8(t0)
+	li	a0, 10
+	mv	a1, t0
+	li	a2, 0
+	li	a3, 8
+	li	a7, 134
+	ecall
+	bnez	a0, fail
+	li	t0, 0x400921fb54442d18
+	fmv.d.x	ft0, t0
+	fsrmi	1
+	mv	a0, s1
+	li	a1, 10
+	li	a7, 129
+	ecall
+	la	t0, bad
+	ld	t1, 0(t0)
+	bnez	t1, fail
+	fmv.x.d	t1, ft0
+	li	t0, 0x400921fb54442d18
+	bne	t1, t0, fail
+	frcsr	t1
+	li	t0, 0x20
+	bne	t1, t0, fail
 	li	a0, 0
 	li	a7, 93
 	ecall
@@ -175,7 +209,7 @@ h1:
 	beqz	t1, h1bad
 	ld	t1, 256(a2)
 	li	t2, 38
-	bne	t1, a0, h1bad
+	bnez	t1, h1bad
 	j	h1ok
 h1bad:
 	la	t0, bad
@@ -207,15 +241,16 @@ h2bad:
 	sd	t2, 0(t0)
 h2ok:
 	ld	t1, 176(a2)
-	lhu	t3, 0(t1)
-	andi	t3, t3, 3
-	li	t4, 3
-	li	t5, 2
-	bne	t3, t4, h2len
-	li	t5, 4
-h2len:
-	add	t1, t1, t5
+	la	t0, segv_at
+	li	t2, 44
+	bne	t1, t0, h2bad2
+	la	t1, segv_next
 	sd	t1, 176(a2)
+	j	h2done
+h2bad2:
+	la	t0, bad
+	sd	t2, 0(t0)
+h2done:
 	la	t0, flag
 	li	t1, 2
 	sd	t1, 0(t0)
@@ -254,6 +289,25 @@ h3ok:
 	li	t1, 3
 	sd	t1, 0(t0)
 	mv	ra, s3
+	ret
+
+# h4(sig, info, uc): f0 and fcsr in the frame, then both clobbered (rt_sigreturn restores them)
+h4:
+	ld	t1, 432(a2)
+	li	t0, 0x400921fb54442d18
+	li	t2, 71
+	bne	t1, t0, h4bad
+	lw	t1, 688(a2)
+	li	t0, 0x20
+	li	t2, 72
+	bne	t1, t0, h4bad
+	j	h4ok
+h4bad:
+	la	t0, bad
+	sd	t2, 0(t0)
+h4ok:
+	fmv.d.x	ft0, zero
+	fscsr	zero
 	ret
 
 	.data
