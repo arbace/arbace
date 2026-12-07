@@ -30076,3 +30076,84 @@ content, which rsi-probe's state pin hashes, so every probe state would miss onc
 Checks: pack-compare-test's tls-body block: the record body's case with CURRENT's symbol defined upstream, a new negative (a
 record body's static whose symbol no upstream crate defines stays, a false fact) and a control (a native body's static needs no
 upstream definition).
+
+## 2026-12-07 — Rust C2: a program's upstream crates are std's dependency closure; the upstream rule decides alone (queue 600h, VM)
+
+Commits 8c8df6f99 and a10ef015b, branch 600h-s33 after a4bd0cfba and its journal 0d10709eb (not on origin/600-s33 11827907b,
+which has 0d10709eb but not 8c8df6f99). 8c8df6f99 takes the fault 0d10709eb's entry left for mono's owner, by the coordinator's
+decision. a10ef015b follows the host's review batch I, finding 2 (.tmp/q600/batch-I.md).
+
+Under RF_NATIVE_IFACE=1, mono's *crates* is the native crates' file, rsi-build's std-crates-native.edn (cargo-meta's crates-file
+over test/rust/front/std-build-units.edn): the library build's 26 crates. mono/upstream-symbol's program branch
+(upstream_monomorphizations_provider: every upstream crate that exports the instance, the lowest StableCrateId when several do)
+took each of them as the program's upstream crate. Six are in no program's graph: test, getopts, proc_macro,
+rustc_literal_escaper, rustc_std_workspace_std and sysroot. Std's IR (rsi's std-sgn/ir) defines their instances too, so threads'
+drop_slow at Arc<ScopeData>, Arc<mpmc::context::Inner> and Arc<Packet<'_, ()>> resolved to the `test` crate's
+(`..E9drop_slowCsjpc93UbQXXZ_4test`), though the record codegens all three in the program. The default configuration's
+std-crates-rsi.edn holds core, alloc and std alone, which 1b86bc938's analysis took.
+
+The fix:
+- cargo_meta.ae: std-closure, std's library unit and the library units its :deps reach, a build script's unit neither counted
+  nor followed, by target name. crates-file writes it as `:std-closure`: addr2line, adler2, alloc, cfg_if, compiler_builtins,
+  core, gimli, hashbrown, libc, memchr, miniz_oxide, object, panic_abort, panic_unwind, rustc_demangle,
+  rustc_std_workspace_alloc, rustc_std_workspace_core, std, std_detect and unwind (20). The file's other lines are unchanged
+  (checked against the s32 kit run's).
+- mono.ae: program-upstream-crates, the crates file's :std-closure when it names one, else every crate it holds (the rsi file,
+  as before). upstream-symbol's program branch iterates those. The library branch (*lib-crate*) is untouched. Since
+  instance-symbol's first branch is upstream-symbol, codegen's names of those three instances change with it.
+
+Then a10ef015b, the review's step 2. By rustc's rule a correct upstream symbol and a recorded local instance never coexist:
+should_codegen_locally is false whenever upstream_monomorphization is Some (rustc_monomorphize, instance.rs:214-239, an
+`#[inline(never)]` item without share-generics), and a local instance's symbol takes LOCAL_CRATE (rustc_symbol_mangling lib.rs,
+symbol_name_provider: `upstream_monomorphization(tcx).unwrap_or(LOCAL_CRATE)`). So a4bd0cfba's REC-INST (*rec-instance?*: the
+record's bodies hold the symbol the program's crate gives the instance) was true only where the upstream symbol was wrong, the
+three instances above, and as a decision input it fails open: with no record, or one that lacks the instance, the call went to a
+symbol nothing links.
+- closure-callee?: any callee instance an upstream crate exports is an external call to that symbol, whatever the record holds.
+  REC-INST and the per-def guard before it ("unless the record has an instance of CD") are gone from the decision.
+- native-core-plan: the upstream calls that *rec-instance?* answers true for are collected, and upstream-callee-check prints
+  "upstream-check: N of the plan's M upstream calls are instances the record codegens itself (must be 0)", naming them.
+  probe-exit's filter prints it. It sits beside the roots' line, "upstream-check: N of the record's M instances with generic
+  arguments an upstream crate exports (must be 0)", which covers the record's own instances. In a whole run under RF_NATIVE_IFACE=1
+  that line would name the three before 8c8df6f99 (by reading). A probe narrows the roots, so t2 showed 0 of 15 there; the callees' line covers a
+  probe too. Before 8c8df6f99 it would name the three called as `test`'s. After it, by reading, 0.
+
+Run side only: no export, interface or record changes. The run's std-crates-native.edn gains its :std-closure line (rsi-build
+writes the file each run).
+
+Keys that move:
+- core-attrs' (core_attrs_key, bin/lib/repr-rust/core-build.bash, hashes mono.ae): 4a2b0c3d91ebcf9f (the s32 kit's) to
+  50b855b97882 at 8c8df6f99, and a10ef015b leaves it there (build_run.ae is not in it). The content does not change:
+  recomputed at 8c8df6f99 (`bin/rust-front core-attrs`, through the probe gate, 737 s, 10,598 functions), core-attrs.edn is
+  byte-identical to the kit's. core-check --attrs binds no *crates* and does not reach upstream-symbol.
+- the deps cache's (alloc-check's deps-key-sources lists mono.ae). Its passes are library passes, which reach only
+  upstream-symbol's library branch, so its contents should not change either; not recomputed here.
+- the probe state's (it hashes all of arbace/rust and the crates file).
+
+Alternatives considered:
+- Excluding the six by name in mono: a list that the build's units already imply.
+- Filtering *upstream-of*'s answer in build_run: too late. When `test` and a std-closure crate both export an instance, the
+  lowest StableCrateId is chosen among all of them before the filter could see it, and instance-symbol would still name it
+  by `test`.
+- Adding the program's `extern crate` declarations to the set: the one in rsi's samples and synthetic corpus,
+  sample/edition2015.rs's `extern crate core;`, names a crate already in the closure.
+
+Checks: pack-compare-test, 314 ok at each commit. 8c8df6f99 adds 5 cases. An instance only `test` exports is no upstream instance. A std-closure crate's
+export stays upstream, with `test`'s beside it ignored. Without :std-closure every crate counts, as before. program-upstream-crates
+is tested with and without the key. std-closure keeps out test, getopts and a build script's dependency. a10ef015b flips the per-def control (an
+exported instance whose def the record instantiates) to not entered. It replaces the REC-INST cases with two of
+upstream-callee-check's: none recorded, and one called as `test`'s.
+
+The a4bd0cfba probe (t2, the coordinator's): at 0d10709eb, through the probe gate, 917 s, on the s32 kit. It ran in the kit's
+record configuration, RF_NATIVE_IFACE=1, so the native crates file was in use, before 8c8df6f99: `test` counted.
+- 14 roots match Arc's Drop::drop. All 14 are native and equal-o0.
+- All 12 recorded drop_slow callees are entered and equal-o0. Three of them were entered only through REC-INST, their `up` being
+  `test`'s.
+- The two exported instances are external, called by std's symbols: drop_slow at Arc<thread::Inner, System> and at
+  Arc<SpawnHook>.
+- No callee differs: 26 alloc callees equal-o0, 85 core callees equal-o0, 28 equal-but-storage.
+- The roots' upstream-check is 0 of 15, and both controls differ as they must.
+
+a10ef015b is not probed. By reading, at a10ef015b alone the three would be external calls to `test`'s symbols, named by the
+callees' upstream-check. On 8c8df6f99 their `up` is nil, since `test` is not in std's closure, and the generic rule enters them.
+So the plan is t2's: 12 entered, 2 upstream, and the callees' line reads 0 of 2.

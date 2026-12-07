@@ -8,7 +8,7 @@
   (:require [arbace.rust.front.build-run :as br] [arbace.rust.front.passes :as passes] [arbace.rust.front.mono :as mono]
             [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.resolve :as resolve]
             [arbace.rust.back.codegen :as cg] [arbace.rust.back.check :as chk] [arbace.rust.front.lib-unit :as lu]
-            [arbace.rust.front.core-check :as cc] [arbace.rust.front.build :as build]))
+            [arbace.rust.front.core-check :as cc] [arbace.rust.front.build :as build] [arbace.rust.front.cargo-meta :as cm]))
 
 ;; C1's drop glue (doc/rust/FRONTEND-SURVEY.md, "C1's drop glue"): codegen's drop terminators as rustc writes them, each body's
 ;; LLVM forms against std's IR's (the pinned build, test/rust/runtime/ir.sha256), after RF3's normalizer
@@ -1370,12 +1370,12 @@
           generic #{"alloc::vec::{impl#1}::push" "core::panicking::assert_failed" "core::slice::sort::stable::driftsort_main"
                     "alloc::sync::{impl#25}::drop_slow"}
           kinds (fn [d] (cond (= d "std::thread::{closure#0}") "Closure" (contains? attrs d) (if (re-find #"\{impl#" d) "AssocFn" "Fn") :else ""))
-          enter (fn [d native? recorded & [up rec-inst]]
+          enter (fn [d native? recorded & [up]]
                   (with-redefs [mono/attrs-of (fn [d] {:names (get attrs d #{}) :known (contains? attrs d)})
                                 mono/def-kind kinds
                                 mono/generic-def? (fn [d] (contains? generic d))
                                 mono/foreign-link-name (fn [_] nil)]
-                    (br/closure-callee? d native? (fn [cd] (contains? recorded cd)) up rec-inst)))
+                    (br/closure-callee? d native? (fn [cd] (contains? recorded cd)) up)))
           ;; core's instance of assert_failed::<Option<usize>, Option<usize>>, as std's IR exports it (threads' ExactSizeIterator::len)
           af-sym "_RINvNtCsl10jNU3mE6R_4core9panicking13assert_failedINtNtB4_6option6OptionjEBM_EB4_"]
       (check "600-14 (C): panic_fmt (non-generic, inline(never)) with a native body: not entered, an external call"
@@ -1400,22 +1400,69 @@
              (enter "core::panicking::assert_failed" false #{} af-sym) false)
       (check "600-14 (C') control: a generic inline(never) callee no upstream crate exports at its arguments: entered"
              [(enter "core::panicking::assert_failed" true #{} nil) (enter "core::slice::sort::stable::driftsort_main" true #{} nil)] [true true])
-      (check "600-14 (C') control: an exported instance whose def the record has an instance of (codegened in the program): entered"
-             (enter "core::slice::sort::stable::driftsort_main" true #{"core::slice::sort::stable::driftsort_main"} "_RINv..._4test") true)
-      ;; queue 600h (slice 33): the rule at the callee's own arguments (REC-INST, *rec-instance?*'s): threads'
-      ;; Arc<thread::Inner, System>::drop_slow, std's exported instance (`#[inline(never)]`), whose def the record instantiates at
-      ;; Packet<..>, Mutex<..> and the rest, was entered per def and refused against Packet<Option<String>>'s body
+      ;; queue 600h (slice 33, the host's review batch I, 2): an exported instance whose def the record has an instance of was
+      ;; entered (the guard "unless the record has an instance of CD"); by rustc's rule a correct upstream symbol and a recorded
+      ;; local instance never coexist, so the record decides nothing: external, the callees' upstream-check reporting a recorded one
+      (check "600h (slice 33): an exported instance whose def the record has an instance of: not entered (before: entered, per def)"
+             (enter "core::slice::sort::stable::driftsort_main" true #{"core::slice::sort::stable::driftsort_main"} "_RINv..._4std") false)
+      ;; threads' Arc<thread::Inner, System>::drop_slow, std's exported instance (`#[inline(never)]`), whose def the record
+      ;; instantiates at Packet<..>, Mutex<..> and the rest, was entered per def and refused against Packet<Option<String>>'s body
       (let [ds "alloc::sync::{impl#25}::drop_slow" ds-sym "_RNvMsn_NtCs7CppTae75M1_5alloc4syncINtB5_3ArcNtNtNtCsddYV2PBJW9h_3std6thread6thread5InnerNtNtBM_5alloc6SystemE9drop_slowBM_"]
         (check "600h (slice 33): drop_slow at Arc<Inner, System>, std's exported instance, its def recorded at other arguments: not entered"
-               (enter ds true #{ds} ds-sym false) false)
+               (enter ds true #{ds} ds-sym) false)
         (check "600h (slice 33): the same without a native body: external"
-               (enter ds false #{ds} ds-sym false) false)
-        (check "600h control: the record's own instance of an exported one (codegened in the program): entered"
-               (enter ds true #{ds} ds-sym true) true)
-        (check "600h control: no answer at its arguments (*rec-instance?* nil, its symbol not made): per def, as before"
-               (enter ds true #{ds} ds-sym nil) true)
+               (enter ds false #{ds} ds-sym) false)
         (check "600h control: drop_slow at a program's type (Packet<..>), no upstream export: entered, whatever the record has"
-               [(enter ds true #{ds} nil false) (enter ds true #{ds} nil true)] [true true])))
+               [(enter ds true #{ds} nil) (enter ds true #{} nil)] [true true])))
+    ;; queue 600h (slice 33, the host's review batch I, 2): the upstream rule's self-check at the plan's callees: an upstream call
+    ;; whose instance the record codegens itself is a wrong upstream symbol (threads' drop_slow at Arc<ScopeData> as `test`'s,
+    ;; before the crate set was std's closure), a bug line; std's non-generic exports (nil) are not upstream instances
+    (let [calls (doto (java.util.TreeMap.)
+                  (.put "alloc::sync::{impl#25}::drop_slow [Inner System]" "_RNvMs..._3std")
+                  (.put "alloc::sync::{impl#25}::drop_slow [ScopeData Global]" "_RNvMs..._4test")
+                  (.put "core::panicking::panic_fmt" nil))
+          bad (doto (java.util.TreeMap.) (.put "alloc::sync::{impl#25}::drop_slow [ScopeData Global]" "_RNvMs..._4test"))]
+      (check "600h (slice 33): the callees' upstream-check, none recorded: 0 of the plan's 2 upstream instances"
+             (br/upstream-callee-check calls {})
+             "upstream-check: 0 of the plan's 2 upstream calls are instances the record codegens itself (must be 0)")
+      (check "600h (slice 33): the callees' upstream-check, a recorded instance called as `test`'s: a bug line naming it"
+             (br/upstream-callee-check calls bad)
+             (str "upstream-check: 1 of the plan's 2 upstream calls are instances the record codegens itself (must be 0): "
+                  "alloc::sync::{impl#25}::drop_slow [ScopeData Global] (called as _RNvMs..._4test)")))
+    ;; queue 600h (slice 33): mono/upstream-symbol's program branch over the crates of the program's graph alone
+    ;; (program-upstream-crates: the native crates' file's :std-closure); under RF_NATIVE_IFACE=1 the library build's `test` crate
+    ;; made threads' drop_slow at Arc<ScopeData> (and at mpmc::context::Inner, Packet<'_, ()>) its instance, which the record
+    ;; codegens itself; v0 and the attributes given here, the crates' identities the native file's
+    (let [cr {:crates {"core" {:stable-crate-id "f4c9f03271ecd18b"} "alloc" {:stable-crate-id "58bfcc358ad62d5f"}
+                       "std" {:stable-crate-id "9a0bbe83fa8f68b1"} "test" {:stable-crate-id "e209c5e490b0e2c5"}}
+              :std-closure ["alloc" "core" "std"]}
+          d "alloc::sync::{impl#25}::drop_slow"
+          args [[:adt "std::thread::scoped::ScopeData" []] [:adt "alloc::alloc::Global" []]]
+          sym (fn [c] (str "_R.." d "@" c))
+          up (fn [crates defs]
+               (reset! @#'mono/upstream-defs-memo {})
+               (with-redefs [mono/attrs-of (fn [_] {:names #{"inline(never)"} :known true})
+                             mono/v0-mangle (fn [_ _ _] (sym mono/*lib-crate*))]
+                 (binding [mono/*crates* crates mono/*upstream-defs* (set defs) mono/*upstream* nil
+                           mono/*local* {:name "threads" :id 1} mono/*lib-crate* nil]
+                   (mono/upstream-symbol d args))))]
+      (check "600h (slice 33): an instance only `test` exports is no upstream instance of a program (test is not in its graph)"
+             (up cr [(sym "test")]) nil)
+      (check "600h (slice 33): a std-closure crate's export stays upstream (std's), `test`'s beside it ignored"
+             [(up cr [(sym "std")]) (up cr [(sym "std") (sym "test")])] [(sym "std") (sym "std")])
+      (check "600h control: without :std-closure (std-crates-rsi.edn's form), every crate the file holds, as before"
+             (up (dissoc cr :std-closure) [(sym "test")]) (sym "test"))
+      (check "600h (slice 33): program-upstream-crates, with and without :std-closure"
+             [(sort (mono/program-upstream-crates cr)) (sort (mono/program-upstream-crates (dissoc cr :std-closure)))]
+             [["alloc" "core" "std"] ["alloc" "core" "std" "test"]])
+      (reset! @#'mono/upstream-defs-memo {}))
+    ;; queue 600h (slice 33): cargo-meta's std-closure, std's library unit and the library units its :deps reach; a build
+    ;; script's unit not followed, a crate that depends on std (test) not in it
+    (let [lib (fn [n deps] {:target-name n :mode :build :kind [:target "x"] :target-kind [:lib [:rlib]] :deps deps})
+          units [(lib "std" [1 2 3]) (lib "core" []) {:target-name "build-script-build" :mode :run-custom-build :target-kind [:custom-build []] :deps [4]}
+                 (lib "alloc" [1]) (lib "cc" []) (lib "test" [0 5]) (lib "getopts" [1])]]
+      (check "600h (slice 33): std-closure: std, alloc, core; not test, getopts, nor a build script's dependency"
+             (cm/std-closure {:units units}) ["alloc" "core" "std"]))
     ;; queue 600-14 (C''): native-core-plan's closure follows the blocks rustc's collector reaches at the instance
     ;; (traversal::mono_reachable): slice::Iter::next's `if T::IS_ZST` for a sized T, its ZST arm's usize::unchecked_sub (and
     ;; that one's precondition_check) never collected, rustc's IR of the arm `unreachable` with no predecessors
