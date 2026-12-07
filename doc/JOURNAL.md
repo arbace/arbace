@@ -36567,3 +36567,27 @@ doc/asm/AMD64-SURVEY.md "As built: AX10"):
   re-recorded (those 6 digests changed alone), the 6 run again on rv64i and passed. After merging `mac/rv7-torture`, the whole object
   verdict, `rv64i check` and `goroot-check` were run again and hold. Scores recorded (`test/crops/scores.edn`): riscv64 assembly 98.6%
   completeness (99.4% without by design), maturity 100.0%, independence 100.0%.
+
+## 2026-12-07: RVS74, RVS75, RVS77 and review 613's F1 and L2 for the three assembly crops (branch `asm-follow-1207`, from `mac/asm-rv-1207` `7dd78c2e4`; proposals RVS90-RVS91)
+
+Done (doc/asm/RISCV64-SURVEY.md, "As built: RVS74, RVS75, RVS77"; pointers at the ends of AMD64-SURVEY.md and ARM64-SURVEY.md), the
+user's decisions of 2026-12-07, in the shared `arbace/asm/link.ae` and `arbace/asm/obj.ae` and RISC-V's `arbace/asm/riscv64/obj.ae`:
+- RVS74 (a): `.relro_padding` leaves the location counter on every architecture (lld's LinkerScript::expandOutputSection); an amd64
+  object with a GOT entry and `.data` now lays out as ld.lld 23.1.7 (`.data` at 0x2031e0), by hand.
+- RVS75 (b): a defined STT_GNU_IFUNC is refused on x86-64 and AArch64 (`:ifunc`), not linked as a plain function.
+- RVS77 (a): the static link's `.eh_frame` keeps lld's ZERO terminator (EhFrameSection::finalizeContents) on all three; `.uleb128`'s
+  symbols are no longer registered when written (MCObjectStreamer::emitULEB128Value), a probe now llvm-mc's object byte for byte.
+- Review 613's F1 (a) (the Mac's report `queue:reports/613-review-rv-link-obj.md`; the user, 13:10 UTC): the relocations of
+  non-allocated sections applied as lld 23.1.5's InputSection::relocateNonAlloc (lld/ELF/InputSection.cpp), the tombstones 0, 1 and -1
+  included, per architecture by its getRelExpr; the probe `test/asm/link-nonalloc/` (the oracle tier's, by hand) 42 of 42 comparisons
+  equal to ld.lld 23.1.7 on three architectures, its control (the base's linker) differing. L2 (a): `__rela_iplt_end` alone kept,
+  the class `:rela-iplt-end-alone` with lld's line (Writer.cpp's updateRelIpltSymbols). `bin/repr-asm --arch riscv64 link` added.
+- Checks at `4615066f3`, each with its controls failing: amd64 run-check 19/19, object-check 32+8+49, object-verdict 1,224/1,243,
+  x86i-check 46/46; arm64 object-check 16+110, object-verdict 2,890/2,890, run-check 17/17, a64i check --essential 113/113; riscv64
+  lld-check 951/951 applicable, object-verdict 15,739/15,754, relax-check, rv64i check 36. No record moved (none states a linked
+  address, an .eh_frame size or a debug section's bytes); `bin/reap` and `bin/crops-score --judge --strict` unchanged.
+- Considered: refusing non-alloc relocations (F1 (b)); a new run test for the IFUNC refusal (it would be a classed non-pass, not a
+  pass); registering an LEB's symbols at the relocation alone (MC's ELF writer takes only registered symbols: an LEB-only undefined
+  symbol is registered there as the safe case). Open: RVS90 (AArch64's GOT relaxation), RVS91 (the probe as an oracle-tier step).
+  The worktree's lld corpus came from `asm-rv-1207`'s extraction (`REPR_ASM_SRC`): the main checkout's `.tmp/asm/src` lacks
+  `lld/test/ELF` though its stamp is current.

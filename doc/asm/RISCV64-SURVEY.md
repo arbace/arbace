@@ -2294,3 +2294,78 @@ run again on rv64i (pass), `--verify` holds.
   not written; llvm-tblgen, llvm-mc and ld.lld run only by hand (`table oracle`, `lld-objects`). (a) write them in
   `test/gate/crops/asm-oracle.edn` beside arm64's; (b) leave them by hand. *Recommended: (a)*: the oracle tier is where the crop's
   agreement with LLVM's own tools is seen again at each tag.
+
+## As built: RVS74, RVS75, RVS77 (2026-12-07; branch `asm-follow-1207`, from `mac/asm-rv-1207` `7dd78c2e4`)
+
+The user's decisions of 2026-12-07 on RV9's three follow-ups for the amd64 and arm64 crops (RVS74 (a), RVS75 (b), RVS77 (a)), and,
+added the same day (13:10 UTC), the Mac's review 613's F1 (a) and L2 (a). RVS76 (subsections for amd64 and arm64) waits for their next
+object round. Sources read at the pin, llvm-project 23.1.5: lld/ELF/LinkerScript.cpp (expandOutputSection), SyntheticSections.cpp
+(EhFrameSection::finalizeContents), InputSection.cpp and InputSection.h (EhInputSection::split, relocateNonAlloc, relocate,
+isDebugSection), Arch/X86_64.cpp, Arch/AArch64.cpp and Arch/RISCV.cpp (getRelExpr), Writer.cpp (updateRelIpltSymbols); llvm/lib/MC's
+MCObjectStreamer.cpp (emitULEB128Value), MCAssembler.cpp (registerSymbol) and ELFObjectWriter.cpp. No code copied.
+
+**What changed** (`arbace/asm/link.ae`, `arbace/asm/obj.ae`, `arbace/asm/riscv64/obj.ae`):
+- **RVS74 (a)**: `.relro_padding` grows its section to the page and leaves the location counter on every architecture (RV9 had it
+  behind `riscv?`), so the next PT_LOAD starts at dot's page offset. Checked by hand against ld.lld 23.1.7: an amd64 object with a GOT
+  entry and `.data` now puts `.data` at 0x2031e0 (lld's; 0x203000 before), an arm64 one at 0x230210, every section, segment and symbol
+  equal to lld's but `.comment`'s and the offsets it moves.
+- **RVS75 (b)**: on x86-64 and AArch64 a defined STT_GNU_IFUNC symbol in an input is refused, `{:link/unsupported :ifunc}`, "STT_GNU_IFUNC
+  is not supported for this target (no IPLT or IRELATIVE): NAME in FILE", where it linked silently as a plain function.
+- **RVS77 (a)**: the static link's `.eh_frame` ends with lld's 4-byte ZERO terminator on all three architectures (EhFrameSection adds
+  one unconditionally; an input's own is dropped at split, as before). RISC-V's `.uleb128 A-B` no longer registers its symbols when
+  written (emitULEB128Value makes no visitUsedExpr): a label takes its symbol-table place where it is defined, a symbol named only by an
+  LEB's relocation pair at its relocation. A probe (`.uleb128 b - a` before `c:`, `a:`, `b:`) is byte for byte llvm-mc 23.1.7's object
+  now and differed before (the order b, a, c).
+- **F1 (a), review 613**: the relocations of non-allocated sections are applied as relocateNonAlloc does, on amd64, arm64 and riscv64
+  (they were dropped, so every `.debug_*` section of a `-g` link kept the assembler's zeros): the place has no address (P its offset in
+  the output section); each type's RelExpr is the target's getRelExpr (x86-64: 8/16/32/32S/64 absolute, SIZE32/64, DTPOFF32/64, PC8-64,
+  GOTOFF64; AArch64: ABS32/64, PREL32/64, TLS_DTPREL64; RISC-V: 32/64, ADD/SUB/SET, 32_PCREL, SET_ULEB128 with SUB_ULEB128), anything
+  else lld's "unknown relocation (N) against symbol S"; a symbol that is not Defined (a discarded COMDAT's or `--gc-sections`'
+  section's, an undefined one, the null symbol) referenced by an absolute or DTP-relative type, or by a ULEB pair, in a `.debug*`
+  section gives the tombstone (1 in `.debug_loc` and `.debug_ranges`, -1 in `.debug_names`, else 0), outside them its address 0; a
+  PC-relative type is relocated as at address 0 with lld's warning ("has non-ABS relocation"), GOTPC an error.
+- **L2 (a), review 613**: `__rela_iplt_end` referenced without `__rela_iplt_start` keeps Arbace's value (the IRELATIVE block's end);
+  the class `:rela-iplt-end-alone` (`:design`, lld's line quoted) in `test/asm/divergences-lld-riscv64.edn`, no line of the corpus.
+- `bin/repr-asm --arch riscv64 link OBJ... -o OUT` links with `arbace.asm.riscv64.link` (ld.lld's command line, its options too).
+
+**The probe of F1** (`test/asm/link-nonalloc/`, the oracle tier's, by hand: `oracle.bash`): per architecture two objects, one with a line
+table, `.debug_info`, `.debug_ranges`, `.debug_loc`, `.debug_names` and a non-debug `.comment.x` referencing its code, a COMDAT function
+and an undefined weak symbol, the other the same COMDAT (discarded) referenced from its own `.debug_*` sections; each assembled by
+llvm-mc and by Arbace, each linked by ld.lld 23.1.7 and by Arbace: 42 of 42 comparisons equal (six sections and the line table's rows,
+for both objects' sources, on three architectures; riscv64 under +relax). Its control: the same objects linked by the line's
+`7dd78c2e4` differ at `.debug_info` and `.debug_line`. lld's own riscv-reloc-leb128.s input linked statically with `--gc-sections`:
+Arbace's nine ULEB128 errors are ld.lld 23.1.7's, word for word (its lines stay `:ld-shared`).
+
+**Every check run at `4615066f3`, with its controls** (stage 0, every run under 3 GiB):
+
+| check | result |
+|---|---|
+| amd64 `run-check` | 19 of 19 meet their verdicts, the record unchanged; 5 controls fail |
+| amd64 `object-check musl`, `synthetic`, `mc-x86-obj` | 32 of 32, 8 of 8, 49 of 49 byte for byte; 3 + 3 + 3 controls fail |
+| amd64 `object-verdict` | 1,224 of 1,243 lines, as recorded; 18 controls fail |
+| amd64 `x86i-check` | 46 of 46 programs meet their verdicts and equal the CPU's runs (sys and step lockstep), the record unchanged; 30 controls fail |
+| arm64 `object-check`, `mc-aarch64-obj` | 16 of 16, 110 of 110; 13 + 3 controls fail |
+| arm64 `object-verdict` | 2,890 of 2,890 lines, 1,975 stated encodings, 2,337 texts; 12 controls fail |
+| arm64 `run-check` | 17 of 17 meet their verdicts, the record unchanged; 4 controls fail |
+| `bin/a64i check --essential` | 113 of 113 programs, eval and AOT, by their own verdicts; 65 controls fail |
+| riscv64 `lld-check` | 951 of 951 applicable met (1,585 lines, 634 n/a), "the record holds"; 5 controls fail |
+| riscv64 `object-verdict` | 15,739 of 15,754 applicable met (15,856 lines), as recorded; 5 controls fail |
+| riscv64 `relax-check` | every stated target; 1 control fails |
+| `bin/rv64i check` | 36 programs pass, the record unchanged; 21 controls fail |
+
+No record moved: the run checks judge their programs' verdicts, not their addresses, and no recorded line of amd64's or arm64's checks
+states a linked address, an `.eh_frame` size, a non-allocated section's bytes or an IFUNC. `bin/reap` judges the matrix unchanged (x86-64 asm, arm64 asm and riscv64 asm rows as before) and `bin/crops-score --judge --strict` holds `test/crops/scores.edn` (0 problems): the amd64 and arm64 crops' scores did not move (100.0% completeness, maturity and independence each), nor riscv64's (98.7%).
+
+Left: review 613's F2-F5 and L1, L3-L7 (not decided here); AArch64's GOT relaxation (lld rewrites `adrp`+`ldr` of a GOT entry to `adr`
+or `adrp`+`add`, Arbace keeps the GOT load; seen in the RVS74 probe, outside these decisions).
+
+### Proposed (RVS90-RVS91)
+
+- **RVS90 AArch64's GOT relaxation.** ld.lld rewrites `adrp`+`ldr` of a GOT entry (ADR_GOT_PAGE, LD64_GOT_LO12_NC) to `adr`, or
+  `adrp`+`add` (AArch64::relaxGot), where Arbace's linker keeps the GOT load: a static arm64 link's code differs from lld's though it
+  runs the same. (a) build it, arm64's run and a64i checks rerun; (b) leave it until a test states it. *Recommended: (b)*: no recorded
+  line states it and the program's behaviour is the same.
+- **RVS91 The non-allocated sections' probe in the oracle tier.** `test/asm/link-nonalloc/oracle.bash` runs by hand. (a) make it a step
+  of the oracle tier (beside RVS81's), the host's llvm-mc and ld.lld named as hosts; (b) leave it by hand. *Recommended: (a)*, with
+  RVS81.
+
