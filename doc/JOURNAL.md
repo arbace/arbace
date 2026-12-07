@@ -36296,3 +36296,24 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
 - **Tests:** `bin/j2g-unit`'s `test-clinit-chain` (fixture test/j2g/unit/clinit; 11 checks, 3 failing on 5838bac15's reach);
   `bin/j2g-unit` 474 passed, 0 failed. J2G-SPEC: "A root initializer is its class's initialization". Keys: the gate key
   fdede70d... -> 3ac2e4a6..., `arbace_javac_key` 86878f5f... -> c4b4ce0a..., `arbace_runtime_key` unchanged.
+
+## 2026-12-07: rv64i's floating point (RV7, branch rv7-fp)
+
+RISC-V's F and D for rv64i, on rv7-core's interface (mac/rv7-core e0c7d2d57: `go/arbace/rv64i/fp.ae`'s stubs, `fpexec.ae` the
+caller). Done from `mac/asm-rv-1207` df0101ed3, merged with rv7-core at e0c7d2d57 and 5cb572bfd.
+- `go/arbace/rv64i/fp.ae`: written as Go in a scratch module and converted by repr/go's native reader. a64i's technique
+  (`go/arbace/a64i/fp.ae`: exact values in math/big, one rounding by `big.Float`'s modes, the subnormal range by integer rounding)
+  adapted to RISC-V: the canonical NaN always, tininess after rounding, no flush to zero, RMM, minimumNumber/maximumNumber for
+  fmin/fmax, the conversions' table. The quotient and root by integer division and square root with a sticky bit, in place of
+  a64i's 3,328-bit `Quo` and nudged `Sqrt`. Source: the RISC-V ISA manual, volume I (Unprivileged), the F and D chapters; no code
+  copied.
+- The reference `test/asm/rv64i-fp/ref` (fpref): written apart from fp.ae on `big.Rat` and integer rounding, never `big.Float`, never
+  host floats. 122,016 vectors over 58 operations, every one met; the vectors' digest is the record `test/asm/rv64i-fp/results.edn`.
+  Ten deliberate mutations of fp.ae were each caught (doc/asm/RISCV64-SURVEY.md, "As built: RV7, floating point"). The two controls
+  (an altered expected result, an altered flag) fail.
+- The programs `test/asm/rv64i/fp-*.s`: seven written by `fpref -asm`, four by hand (the CSRs, NaN-boxing, the two illegal rounding
+  modes). All 11 pass by their exit status on eval and AOT, and two control programs fail on both routes. `bin/rv64i fp-check` runs
+  all of it.
+- Alternatives considered: a soft-float of uint64 significands (faster, more code to get right; RVS52 leaves it for RV8's
+  measurements); Berkeley TestFloat as the reference (an outside oracle and a fetch; RVS51 (b)); generating the programs at check
+  time (RVS53 (b)). Proposals RVS50-RVS53, each with a recommendation; nothing decided here.
