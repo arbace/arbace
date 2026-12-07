@@ -20001,8 +20001,7 @@ remote-debugging 41, ordered-dict-c 31, goi-stub-table 31 (an executable rebuild
   The own passes rerun twice (2,227 and the targets): none lost; udlit-suffix-neg.C and missing-header-pr110164.C pass 300 s on
   mac/next's tree as on this one (the host's load; rows kept). `bin/reap --record`, `bin/crops-score --record`, `--judge --strict` and
   `bin/records-check`: 0 problems.
-- Noticed, not mine: mac/next's doc/JOURNAL.md holds merge conflict markers (lines 19033, 19546, 19604: `<<<<<<< HEAD`, `=======`,
-  `>>>>>>> mac/536-py-deferred`) from 9b60ce498's merge; left for the coordinator.
+- Noticed, not mine: mac/next's doc/JOURNAL.md holds merge conflict markers (lines 19033, 19546, 19604: `  `>>>>>>> mac/536-py-deferred`) from 9b60ce498's merge; left for the coordinator.
 
 ## 2026-11-23: queue 546, the user's decisions on 539b's rows; ppxlib's bootstrap on oi begins (the VM)
 
@@ -36321,3 +36320,24 @@ Merged `mac/rv7-core` (5cb572bfd) and `mac/rv7-fp` (9ded09ff8) and ran `--run`: 
 (AOT, the bytes decoded; eval, `bin/rv64i run --forms`), the control exits 5 on both; the 9 FP programs stop at rv64i's `fp.go`
 stubs (`fpTodo`), rv7-fp's arithmetic not yet in rv64i. Proposals RVS58-RVS61 (the gate, the SC's failure code and reservation
 set, a second FP judge, the relaxation differential) wait for the user.
+
+## 2026-12-07: rv64i's floating point (RV7, branch rv7-fp)
+
+RISC-V's F and D for rv64i, on rv7-core's interface (mac/rv7-core e0c7d2d57: `go/arbace/rv64i/fp.ae`'s stubs, `fpexec.ae` the
+caller). Done from `mac/asm-rv-1207` df0101ed3, merged with rv7-core at e0c7d2d57 and 5cb572bfd.
+- `go/arbace/rv64i/fp.ae`: written as Go in a scratch module and converted by repr/go's native reader. a64i's technique
+  (`go/arbace/a64i/fp.ae`: exact values in math/big, one rounding by `big.Float`'s modes, the subnormal range by integer rounding)
+  adapted to RISC-V: the canonical NaN always, tininess after rounding, no flush to zero, RMM, minimumNumber/maximumNumber for
+  fmin/fmax, the conversions' table. The quotient and root by integer division and square root with a sticky bit, in place of
+  a64i's 3,328-bit `Quo` and nudged `Sqrt`. Source: the RISC-V ISA manual, volume I (Unprivileged), the F and D chapters; no code
+  copied.
+- The reference `test/asm/rv64i-fp/ref` (fpref): written apart from fp.ae on `big.Rat` and integer rounding, never `big.Float`, never
+  host floats. 122,016 vectors over 58 operations, every one met; the vectors' digest is the record `test/asm/rv64i-fp/results.edn`.
+  Ten deliberate mutations of fp.ae were each caught (doc/asm/RISCV64-SURVEY.md, "As built: RV7, floating point"). The two controls
+  (an altered expected result, an altered flag) fail.
+- The programs `test/asm/rv64i/fp-*.s`: seven written by `fpref -asm`, four by hand (the CSRs, NaN-boxing, the two illegal rounding
+  modes). All 11 pass by their exit status on eval and AOT, and two control programs fail on both routes. `bin/rv64i fp-check` runs
+  all of it.
+- Alternatives considered: a soft-float of uint64 significands (faster, more code to get right; RVS52 leaves it for RV8's
+  measurements); Berkeley TestFloat as the reference (an outside oracle and a fetch; RVS51 (b)); generating the programs at check
+  time (RVS53 (b)). Proposals RVS50-RVS53, each with a recommendation; nothing decided here.
