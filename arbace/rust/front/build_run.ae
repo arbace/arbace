@@ -1644,8 +1644,18 @@
 
 (def ^:dynamic *rec-instance?*
   "queue 600h (slice 33): within a run, whether the record holds the instance [DEF ARGS] (true or false), nil when its symbol cannot
-  be made; nil outside a run"
+  be made; nil outside a run. Not a decision input (the host's review batch I, 2): only the callees' upstream-check asks it"
   nil)
+
+(defn upstream-callee-check
+  "queue 600h (slice 33, the host's review batch I, 2): the self-check of the upstream rule at the plan's callees, its line:
+  UPSTREAM-CALLS the plan's upstream calls ({INSTANCE SYMBOL-OR-NIL}, nil: std's non-generic export), BAD those of them whose
+  instance the record holds ({INSTANCE SYMBOL}: rustc codegened it in the program, so the upstream symbol is wrong, by rustc's
+  rule never both)"
+  [upstream-calls bad]
+  (str "upstream-check: " (count bad) " of the plan's " (count (filter some? (vals upstream-calls)))
+       " upstream calls are instances the record codegens itself (must be 0)"
+       (when (seq bad) (str ": " (str/join "; " (take 5 (for [[d up] bad] (str d " (called as " up ")"))))))))
 
 (defn- rec-instance-fn
   "*rec-instance?* for the run of N: whether REC-SYMS, the record's bodies' symbols, has the symbol the program's crate gives the
@@ -3965,16 +3975,15 @@
   the program: mir-available?'s attributes rule misses core's MIR cost rule); a native one whose kind mono does not know.
   Extended (the coordinator's, 2026-12-04): UPSTREAM, the upstream crate's symbol of the callee's instance when an upstream
   crate exports it (*upstream-of*: rustc's upstream_monomorphization of an `#[inline(never)]` generic instance), makes it an
-  external call to that symbol, native body or not, unless the record has an instance of CD (then rustc codegened it here).
-  (Queue 600h, slice 33: REC-INST, when given, is that answer at the callee's own arguments, *rec-instance?*'s: the record's
-  bodies hold the symbol the program's crate would give the instance; without it, the record's bodies of CD's def at any arguments,
-  as before. Per def, an upstream instance of
-  a def the program also instantiates was entered: threads' `Arc<thread::Inner, System>::drop_slow` and
-  `Arc<SpawnHook>::drop_slow`, std's exported instances (drop_slow is `#[inline(never)]`), beside the record's own drop_slow at
-  Packet<..>, Mutex<..> and the rest, were entered and refused against those)"
-  [cd native? rec-has? & [upstream rec-inst]]
+  external call to that symbol, native body or not. (Queue 600h, slice 33, the host's review batch I, 2: whatever the record holds
+  of CD's def, rustc's rule: should_codegen_locally is false whenever upstream_monomorphization is Some, and a local instance's
+  symbol takes LOCAL_CRATE, so a correct UPSTREAM and a recorded local instance never coexist. The guard before, `unless the
+  record has an instance of CD`, tested by def, entered threads' `Arc<thread::Inner, System>::drop_slow` and
+  `Arc<SpawnHook>::drop_slow`, std's exported instances, beside the record's own drop_slow at the program's types; where the
+  record does hold the instance, UPSTREAM is wrong, which native-core-plan's upstream-check line of the callees reports)"
+  [cd native? rec-has? & [upstream]]
   (cond
-    (and upstream (not (if (nil? rec-inst) (rec-has? cd) rec-inst))) false
+    upstream false
     (not native?)
     (boolean (mono/mir-available? cd))
     :else
@@ -4004,6 +4013,9 @@
   (let [nc (native-core-map) lines (atom []) pairs (atom [])
         rec-by-path (or rec-by-path {})
         upstream-calls (java.util.TreeMap.)
+        ;; queue 600h (slice 33): the upstream calls whose instance the record codegens itself (*rec-instance?*), the callees'
+        ;; upstream-check
+        upstream-bad (java.util.TreeMap.)
         ;; queue 600-14 (C''): the calls in blocks a constant switch rules out at the instance, not followed
         unreached (java.util.TreeMap.)
         close (fn close [def args seen]
@@ -4168,8 +4180,12 @@
                                                 (not (and (= cd cd0) (mono/virtual-call? cd cargs)))
                                                 (let [native? (some? (get nc cd))
                                                       up (when *upstream-of* (*upstream-of* cd (vec cargs)))
-                                                      enter? (closure-callee? cd native? rec-has? up
-                                                                              (when (and up *rec-instance?*) (*rec-instance?* cd (vec cargs))))]
+                                                      enter? (closure-callee? cd native? rec-has? up)
+                                                      ;; queue 600h (slice 33, the host's review batch I, 2): the self-check of
+                                                      ;; the upstream rule at a callee, a recorded local instance with an
+                                                      ;; upstream symbol (by rustc's rule never both)
+                                                      _ (when (and up *rec-instance?* (true? (*rec-instance?* cd (vec cargs))))
+                                                          (.put upstream-bad (str cd " " (pr-str (vec cargs))) up))]
                                                   (when (and (not enter?) (or native? up))
                                                     (.put upstream-calls (if up (str cd " " (pr-str (vec cargs))) cd) up))
                                                   enter?))]
@@ -4183,7 +4199,8 @@
                                                                                                              (throw e))))))
                                            (distinct more)))))))]
     ;; queue 600-14 (C), extended: the self-check of the upstream rule over the record's own instances: none of them may be one an
-    ;; upstream crate exports (rustc codegened it in the program; the rule would be wrong there, and rec-has? keeps such a def entered)
+    ;; upstream crate exports (rustc codegened it in the program; the rule would be wrong there; queue 600h, slice 33: the callees'
+    ;; own check is upstream-callee-check's line)
     (when *upstream-of*
       (let [gen (filter (fn [[_ d a]] (and (string? d) (seq a))) roots)
             bad (keep (fn [[r d a]] (when-let [u (*upstream-of* d (vec a))] (str d " " (pr-str (vec a)) " (" (:symbol r) " against " u ")"))) gen)]
@@ -4228,12 +4245,16 @@
              (cond-> (into (into @lines (for [[d n] unreached]
                                           (str "mono-unreachable " d " (" n " call" (when (> n 1) "s") " in blocks a constant switch rules out at"
                                                " the instance: rustc's collector, traversal::mono_reachable, does not reach it there)")))
-                           (for [[d up] upstream-calls]
-                                    (if up
-                                      (str "upstream-call " d " (rustc's upstream_monomorphization: an upstream crate's instance, " up
-                                           ", absent from the record: called as that symbol)")
-                                      (str "upstream-call " d " (rustc's partitioning: neither generic nor cross-crate-inlinable, absent from the"
-                                           " record: called as std's symbol, its native body lib-unit's, not the program's)"))))
+                           (concat
+                             (for [[d up] upstream-calls]
+                                      (if up
+                                        (str "upstream-call " d " (rustc's upstream_monomorphization: an upstream crate's instance, " up
+                                             ", absent from the record: called as that symbol)")
+                                        (str "upstream-call " d " (rustc's partitioning: neither generic nor cross-crate-inlinable, absent from the"
+                                             " record: called as std's symbol, its native body lib-unit's, not the program's)")))
+                             ;; queue 600h (slice 33, the host's review batch I, 2): the upstream rule's self-check at the callees: an
+                             ;; upstream call whose instance the record codegens itself (*rec-instance?*) is a wrong upstream symbol
+                             (when (and *upstream-of* *rec-instance?*) [(upstream-callee-check upstream-calls upstream-bad)])))
                c-all (conj c-all) c-inst (conj c-inst))))))
 
 ;; RFP23 (c): the run's facts from arbace.rust.front.mono (no record but core's bodies and, per fact, what mono refuses)
@@ -4526,8 +4547,8 @@
                                          *resolve-call* (fn [d args] (mono/resolve-call n d args))
                                          ;; queue 600-14 (C), extended: an instance an upstream crate exports stays its symbol
                                          *upstream-of* (when-not (= "0" (System/getenv "RF_UPSTREAM_CALLS")) (upstream-of-fn n))
-                                         ;; queue 600h (slice 33): whether the record holds a callee's own instance (closure-callee?'s
-                                         ;; upstream rule at its arguments, not by def)
+                                         ;; queue 600h (slice 33): whether the record holds a callee's own instance, by its symbol (the
+                                         ;; callees' upstream-check alone, the host's review batch I, 2; no decision input)
                                          *rec-instance?* (rec-instance-fn n (set (keep :symbol rec-bodies)))
                                          *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))
                                          ;; queue 600c (board item 7): the program's own constants a library constant resolves to
