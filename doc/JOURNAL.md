@@ -36619,3 +36619,23 @@ the RISC-V line resolved it).
   applicable, unchanged) and lld-check (951 of 951), the packs' `check --record` and `run --record`. Light lane, no gate. A mistake of
   mine: `bin/rv64i-torture` was edited while its 35-minute `check --record` ran; bash read the grown file after the run's last command and
   stopped on a syntax error, after the record was written (the run level then found every recorded ELF's digest, 6,278 of 6,278).
+
+## 2026-12-07: RV7, the torture triage, second part (branch rv7-triage)
+
+After the entry above, by the coordinator's messages (the user's "fix both" for the last two):
+- **The guest's /tmp confined** (the Mac's review 615: the torture runs' tmpnam and tmpfile files were in the host's /tmp, which the
+  coordinator emptied of them): `RV64I_TMPDIR` and `emu.MapTmp` (go/arbace/emu/riscv64.ae), rv64i's `mapTmp` putting a mapped name below
+  the stack pointer for the call alone; set by bin/rv64i, check.bash (a directory a run) and bin/rv64i-torture run (a directory a
+  program); `test/asm/rv64i/linux-tmp.s` with its confinement check and control c25. Kept in emu and rv64i: crt untouched (the rv7-crt
+  line changes crt's read and write paths). Alternative considered: a hook in crt's `resolve` (smaller, but crt is in gate_key).
+- **`mac/614-rv64i-eval-relaxed` 28530bbfa merged** (the eval route over relaxed links), code as data put in its `build-one`.
+- **Report 614's F1 (the Mac's RVS83 (a))**: `arbace.asm.riscv64.link`'s `undef-weak?` false for a linker-defined name, so crt1's gp is
+  `.sdata + 0x800` (ld.lld's), not 0; `test/asm/rv64i/gp-init.s`. The torture eval sample is whole without its gp exception.
+- **Report 614's F2 (the Mac's RVS82 (a))**: the packs assembled with `+relax`. It exposed one linker gap: a mergeable section with
+  relocations (clang -O2's pr70460, label differences in `.rodata.cst8`), linked now as a regular section for riscv64 as lld does
+  (llvm-project 23.1.5, `lld/ELF/InputFiles.cpp`, initializeSections: "We simply handle mergeable sections with relocations as
+  non-mergeable"); `test/asm/rv64i/merge-relocs.s`. After both, the AOT record re-recorded (every ELF's digest new) and the run record
+  held unchanged: 6,209 of 6,278, the same 69 failures. A relaxed/--no-relax sample (298 programs): the same statuses, every relaxed ELF
+  smaller, `test/asm/rv64i/torture-relax-sample.edn`.
+- My proposals renumbered RVS98-RVS101 (the Mac's report 614 took RVS82-RVS84); RVS98 now also covers the mergeable-section rule for
+  amd64 and arm64.
