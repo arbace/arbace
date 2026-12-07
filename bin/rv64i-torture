@@ -44,6 +44,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/rv64i-torture/test-flags"
 packs=${RV64I_TORTURE_PACKS:-$root/test/asm/rv64i/packs}
 recdir=$root/test/asm/rv64i
 work=${RV64I_TORTURE_WORK:-$root/.tmp/rv64i-torture}
@@ -232,26 +233,57 @@ riscv/restore.S"
   make_pack_files "$PRODUCER-rtlib" "$out" "$fail" ":rt {:pin :llvmorg-23.1.5 :path \"compiler-rt/lib/builtins\" :target \"riscv64\" :flags $(edn_str "${cf//$work/WORK}")}"
 }
 
-# one unit: SRC OUT.s LEVEL (O0|O2); OUT.s written, else OUT.err
+# one unit: SRC OUT.s LEVEL PRODUCER-FLAGS INC SYSROOT TEST-FLAGS; OUT.s written, else OUT.err. TEST-FLAGS: the program's own (RVS100
+# (a), bin/lib/rv64i-torture/test-flags: the harness's, the .x file's, dg-options and dg-additional-options), after the level, as
+# gcc's harness puts them
 compile_unit() {
-  local src=$1 out=$2 lvl=$3 flags=$4 inc=$5 sys=$6 extra=$PRODUCER_OLD
+  local src=$1 out=$2 lvl=$3 flags=$4 inc=$5 sys=$6 tf=$7 extra=$PRODUCER_OLD
   case $src in *-lib.c) extra="-fno-builtin" ;; esac
-  case $src in builtins/*) [ "$PRODUCER" = gcc16 ] && extra="$extra -fno-tree-loop-distribute-patterns -fno-tracer" ;; esac
   mkdir -p "$(dirname "$out")"
   # shellcheck disable=SC2086
   if "$PRODUCER_BIN" $flags $PRODUCER_MAP -ffile-prefix-map="$tdir"=CORPUS -std=gnu17 -w -nostdinc -isystem "$inc" -isystem "$sys/usr/include" -I "$(dirname "$tdir/$src")" \
-       -$lvl $extra -S -o "$out" "$tdir/$src" 2> "$out.err"; then rm -f "$out.err"; else rm -f "$out"; fi
+       -$lvl $extra $tf -S -o "$out" "$tdir/$src" 2> "$out.err"; then rm -f "$out.err"; else rm -f "$out"; fi
+}
+
+# the program's flags (RVS100 (a)): builtins.exp's for gcc, changed by its .x, then its dg-options; for clang less the gcc pass knobs
+# clang refuses (bin/lib/rv64i-torture/test-flags), the dropped ones in DROPPED
+program_flags() { # SRC
+  local h=
+  case $1 in builtins/*) [ "$PRODUCER" = gcc16 ] && h="-fno-tree-loop-distribute-patterns -fno-tracer" ;; esac
+  PFLAGS=$(torture_test_flags "$tdir" "$1" "$h"); DROPPED=
+  if [ "$PRODUCER" = clang23 ]; then DROPPED=$(torture_clang_drop "$PFLAGS" 3>&1 >/dev/null); PFLAGS=$(torture_clang_drop "$PFLAGS"); fi
+  HFLAGS=$h
 }
 
 make_torture() { # LEVEL
-  local lvl=$1 sys out list fail; out=$work/$PRODUCER/torture-$lvl; list=$work/$PRODUCER/programs.tsv; fail=$work/$PRODUCER/torture-$lvl.failed
+  local lvl=$1 sys out list fail jobsf flagsf id units u o first
+  out=$work/$PRODUCER/torture-$lvl; list=$work/$PRODUCER/programs.tsv; fail=$work/$PRODUCER/torture-$lvl.failed
+  jobsf=$work/$PRODUCER/torture-$lvl.jobs; flagsf=$work/$PRODUCER/torture-$lvl.flags; skipf=$work/$PRODUCER/torture-$lvl.skips
   tdir=$(torture_dir); sys=$(sysroot)
   rm -rf "$out"; mkdir -p "$out"
-  program_list "$tdir" > "$list"
-  export -f compile_unit; export PRODUCER PRODUCER_BIN PRODUCER_OLD PRODUCER_MAP tdir
-  # every distinct unit once (builtins/lib/main.c is shared); the files of the pack are the units, named as the sources
-  tr '\t ' '\n\n' < "$list" | awk 'NR > 0 && /\.c$/ && !seen[$0]++' | LC_ALL=C sort |
-    xargs -P "$jobs" -I{} bash -c 'u={}; compile_unit "$u" "'"$out"'/${u%.c}.s" "'"$lvl"'" "'"$PRODUCER_FLAGS"'" "'"$PRODUCER_INC"'" "'"$sys"'"'
+  # each program's units with its own flags (RVS100 (a)): a unit is compiled once a program, as its source is named; a unit two
+  # programs share (builtins/lib/main.c) once with the flags of those that have only the harness's, and again, named
+  # UNIT-DIR/UNIT.PROGRAM.s, for a program with flags of its own (builtins/abs-1's -fno-builtin-abs)
+  program_list "$tdir" > "$list.raw"
+  : > "$list"; : > "$jobsf"; : > "$flagsf"; : > "$skipf"
+  while IFS=$'\t' read -r id first; do
+    program_flags "$id.c"
+    units=
+    for u in $first; do
+      o=${u%.c}.s
+      if [ "$u" = builtins/lib/main.c ] && [ "$PFLAGS" != "$HFLAGS" ]; then o=builtins/lib/main.$(basename "$id").s; fi
+      units="$units ${o%.s}.c"
+      printf '%s\t%s\t%s\n' "$u" "$o" "$PFLAGS" >> "$jobsf"
+    done
+    printf '%s\t%s\n' "$id" "${units# }" >> "$list"
+    # the test's own exclusions, as written (RVS104 (a)'s key: crops.score reads them from the manifest, the corpus not being in the tree)
+    { grep -o 'dg-skip-if.*' "$tdir/$id.c" || true; } | sed 's/[[:space:]]*\*\/.*$//; s/\\/\\\\/g; s/"/\\"/g' | while read -r x; do printf '  {:id "%s" :text "%s"}\n' "$id" "$x"; done >> "$skipf"
+    [ "$PFLAGS" = "$HFLAGS" ] && [ -z "$DROPPED" ] || printf '  {:id "%s" :flags "%s" :dropped "%s"}\n' "$id" "$PFLAGS" "$DROPPED" >> "$flagsf"
+  done < "$list.raw"
+  export -f compile_unit; export PRODUCER PRODUCER_BIN PRODUCER_OLD PRODUCER_MAP tdir out lvl sys PRODUCER_FLAGS PRODUCER_INC
+  # every distinct output once (builtins/lib/main.s is shared)
+  LC_ALL=C sort -u -t $'\t' -k2,2 "$jobsf" |
+    xargs -P "$jobs" -d '\n' -I{} bash -c 'IFS=$'"'"'\t'"'"' read -r u o tf <<< "{}"; compile_unit "$u" "$out/$o" "$lvl" "$PRODUCER_FLAGS" "$PRODUCER_INC" "$sys" "$tf"'
   # a program fails when a unit of it did not compile; its reason the compiler's first error, the corpus's directory out of it
   # before the cut (615: the reason the same wherever Go's module cache is)
   : > "$fail"
@@ -266,6 +298,13 @@ make_torture() { # LEVEL
   find "$out" -name '*.err' -delete
   local progs; progs=$(awk -F'\t' '{printf "  [\"%s\" [", $1; n=split($2, u, " "); for (i = 1; i <= n; i++) { sub(/\.c$/, ".s", u[i]); printf "%s\"%s\"", (i > 1 ? " " : ""), u[i] } print "]]"}' "$list")
   make_pack_files "$PRODUCER-torture-$lvl" "$out" "$fail" ":level \"$lvl\" :std \"gnu17\" :old-c $(edn_str "$PRODUCER_OLD") :corpus {:pin :ccorpus2-v1.6.0 :path \"gcc-9.1.0/gcc/testsuite/gcc.c-torture/execute\" :programs $(wc -l < "$list")}
+ :test-flags-rule \"RVS100 (a): each program's own flags after -$lvl (bin/lib/rv64i-torture/test-flags: the harness's, its .x file's additional_flags, its dg-options and dg-additional-options); a map of each program whose flags are not the harness's alone, DROPPED the gcc pass knobs clang refuses\"
+ :test-flags [
+$(cat "$flagsf")
+ ]
+ :dg-skip-if [
+$(cat "$skipf")
+ ]
  :programs [
 $progs
  ]"
@@ -309,6 +348,13 @@ unpack() { # NAME -> DIR
   echo "$d"
 }
 
+# the own routines' object: OUT-DIR JOB-PREFIX (+relax, as the packs' units)
+own_src=$recdir/lib/libgcc-own.s
+own_objects() {
+  echo "{:out \"$1\" :mattr [\"+m\" \"+a\" \"+f\" \"+d\" \"+c\" \"+zicsr\" \"+zifencei\" \"+relax\"] :jobs 1 :files [[\"libgcc-own\" \"$own_src\"]]}" > "$2.job"
+  arbace_tool -m arbace.asm.riscv64.torture assemble "$2.job" > "$2.rows" 2> "$2.err" && grep -q '^\["libgcc-own" :ok' "$2.rows"
+}
+
 cmd_check() {
   local producers=() lvls=() only= norelax= record= no_relax_flag=
   while [ $# -gt 0 ]; do case $1 in
@@ -334,6 +380,8 @@ cmd_check() {
       echo "]}"; } > "$aot/$p-rtlib.job"
     arbace_tool -m arbace.asm.riscv64.torture assemble "$aot/$p-rtlib.job" > "$aot/$p-rtlib.rows" 2> "$aot/$p-rtlib.err" || { cat "$aot/$p-rtlib.err" >&2; die "assembling rtlib failed"; }
     sed "s|^\[\"|[\"$p-rtlib/|" "$aot/$p-rtlib.rows" >> "$rows"
+    # Arbace's own routines for the libgcc entry points compiler-rt lacks (test/asm/rv64i/lib/libgcc-own.s; RV9+), after both
+    own_objects "$aot/$p/own" "$aot/$p-own" || die "assembling $own_src failed ($aot/$p-own.err)"
     for l in "${lvls[@]}"; do
       m=$(unpack "$p-torture-$l")
       local pn=$p-torture-$l
@@ -347,6 +395,7 @@ cmd_check() {
       { echo "{:out \"$aot/$pn/elf\" :crt \"$aot/$p/musl/crt/crt1.o\" :no-relax ${norelax:+true}${norelax:-false} :libs ["
         (cd "$aot/$p/musl" && find src -name '*.o' | LC_ALL=C sort | while read -r f; do printf '"%s"\n' "$aot/$p/musl/$f"; done)
         (cd "$aot/$p/rt" && find . -name '*.o' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '"%s"\n' "$aot/$p/rt/$f"; done)
+        printf '"%s"\n' "$aot/$p/own/libgcc-own.o"
         echo "] :programs ["
         awk -v obj="$aot/$pn/obj" -v onlyf="$only" -v failed="$(sed -n 's/^  \["\([^"]*\)" ".*"\]$/\1/p' "$packs/$pn.manifest.edn" | tr '\n' ' ')" 'BEGIN { n = split(failed, f, " "); for (i = 1; i <= n; i++) skip[f[i]] = 1; if (onlyf != "") { while ((getline l < onlyf) > 0) keep[l] = 1; hasonly = 1 } } /^  \["[^"]*" \[/ { id = $1; sub(/^\["/, "", id); sub(/"$/, "", id); if (id in skip) next; if (hasonly && !(id in keep)) next; line = $0; sub(/^  \["[^"]*" \[/, "", line); sub(/\]\]$/, "", line);
              n = split(line, u, " "); s = ""; for (i = 1; i <= n; i++) { gsub(/"/, "", u[i]); sub(/\.s$/, "", u[i]); s = s " \"" obj "/" u[i] ".o\"" }
@@ -475,7 +524,7 @@ cmd_eval() {
   for p in "${producers[@]}"; do
     mu=$(unpack "$p-musl"); rtd=$(unpack "$p-rtlib")
     # musl's and compiler-rt's objects with +relax, once per pack digest (the AOT path's, and the closure's index)
-    have=$(cat "$packs/$p-musl.tar.xz.sha256" "$packs/$p-rtlib.tar.xz.sha256" | sha256sum | cut -c1-16)
+    have=$(cat "$packs/$p-musl.tar.xz.sha256" "$packs/$p-rtlib.tar.xz.sha256" "$own_src" | sha256sum | cut -c1-16)
     if [ ! -f "$ew/$p/.ok-$have" ]; then
       rm -rf "$ew/$p"; mkdir -p "$ew/$p"
       { echo "{:out \"$ew/$p/musl\" :mattr $mattr :jobs 2 :files ["
@@ -486,6 +535,7 @@ cmd_eval() {
         (cd "$rtd" && find . -name '*.s' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "${f%.s}" "$rtd/$f"; done)
         echo "]}"; } > "$ew/$p-rtlib.job"
       arbace_tool -m arbace.asm.riscv64.torture assemble "$ew/$p-rtlib.job" > "$ew/$p-rtlib.rows" 2> "$ew/$p-rtlib.err" || { cat "$ew/$p-rtlib.err" >&2; die "assembling rtlib failed"; }
+      own_objects "$ew/$p/own" "$ew/$p-own" || die "assembling $own_src failed"
       : > "$ew/$p/.ok-$have"
     fi
     for l in "${lvls[@]}"; do
@@ -502,7 +552,8 @@ cmd_eval() {
       arbace_tool -m arbace.asm.riscv64.torture assemble "$ew/$pn.job" > "$ew/$pn.rows" 2> "$ew/$pn.err" || { cat "$ew/$pn.err" >&2; die "assembling $pn failed"; }
       # the libc's objects in check's order, each with its source
       { (cd "$ew/$p/musl" && find src -name '*.o' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "$ew/$p/musl/$f" "$mu/${f%.o}.s"; done)
-        (cd "$ew/$p/rt" && find . -name '*.o' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "$ew/$p/rt/$f" "$rtd/${f%.o}.s"; done); } > "$ew/$p.libs"
+        (cd "$ew/$p/rt" && find . -name '*.o' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do printf '["%s" "%s"]\n' "$ew/$p/rt/$f" "$rtd/${f%.o}.s"; done)
+        printf '["%s" "%s"]\n' "$ew/$p/own/libgcc-own.o" "$own_src"; } > "$ew/$p.libs"
       # AOT: torture's link of the +relax objects, relaxed and --no-relax; eval: the same inputs laid out (arbace.asm.riscv64.torture-eval)
       local mode
       for mode in relax no-relax relax-blind; do

@@ -1,0 +1,58 @@
+# RVS100 (a), decided by the user 2026-12-07 (doc/asm/RISCV64-SURVEY.md, "As built: RV9+, the torture's flags and libgcc"): each torture
+# test's own options, as gcc's harness gives them (gcc 9.1.0's gcc/testsuite/lib/c-torture.exp and execute.exp, ieee.exp,
+# builtins.exp): the harness's flags (builtins.exp's -fno-tree-loop-distribute-patterns -fno-tracer, for gcc), changed by the test's
+# `.x` file (its top-level `set additional_flags ...` replaces them, `lappend additional_flags ...` adds; a line inside an `if {...}`
+# is another target's), then the source's `dg-options` (the last that applies) and every `dg-additional-options` that applies. A
+# directive with a `{ target SEL }` applies when SEL holds for riscv64-linux-musl, rv64gc lp64d, static: of the selectors the corpus
+# uses (i?86-*-*, x86_64-*-*, ia32, powerpc-*-eabi*, hppa*-*-hpux*, newlib_nano_io, ! signal, fpic) only `fpic` holds (Linux
+# riscv64 compiles -fpic code; signal exists, so `! signal` does not). Sourced by bin/rv64i-torture and bin/lib/rv64i-torture/native.
+#
+#   torture_test_flags TORTURE-DIR SRC HARNESS-FLAGS   the program's flags on stdout (one line)
+#   torture_clang_drop FLAGS                           FLAGS less the gcc pass knobs clang-23 refuses as unknown arguments
+#                                                      (-fno-ira-share-spill-slots, -ftree-loop-distribution, -fno-tree-coalesce-vars,
+#                                                      -fno-early-inlining, -fno-tree-bit-ccp: probed with clang 23.1.7); the
+#                                                      dropped ones on fd 3 when it is open
+torture_test_flags() {
+  local tdir=$1 src=$2 h=$3 x
+  x=$tdir/${src%.c}.x
+  if [ -f "$x" ]; then
+    h=$(awk -v h="$h" '
+      { line = $0; sub(/^[ \t]+/, "", line) }
+      line ~ /^#/ { next }
+      depth == 0 && match(line, /^(set|lappend)[ \t]+additional_flags([ \t]|$)/) {
+        verb = (line ~ /^set/) ? "set" : "lappend"; rest = substr(line, RLENGTH + 1); gsub(/"/, "", rest); gsub(/^[ \t]+|[ \t]+$/, "", rest)
+        if (verb == "set") h = rest; else h = (h == "" ? rest : h " " rest)
+      }
+      { o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); depth += o - c }
+      END { print h }' "$x")
+  fi
+  awk -v h="$h" '
+    {
+      s = $0
+      while (match(s, /dg-(additional-)?options[ \t]/)) {
+        add = (substr(s, RSTART, RLENGTH) ~ /additional/); s = substr(s, RSTART + RLENGTH)
+        if (!match(s, /"[^"]*"/)) break
+        fl = substr(s, RSTART + 1, RLENGTH - 2); s = substr(s, RSTART + RLENGTH)
+        ok = 1
+        if (match(s, /^[ \t}]*\{[ \t]*target[ \t]+/)) {
+          t = substr(s, RSTART + RLENGTH); sub(/[ \t]*\}[ \t]*\}?[ \t]*(\*\/.*)?$/, "", t)
+          ok = (t == "fpic")
+        }
+        if (!ok) continue
+        if (add) adds = (adds == "" ? fl : adds " " fl); else opts = fl
+      }
+    }
+    END { r = h; if (opts != "") r = (r == "" ? opts : r " " opts); if (adds != "") r = (r == "" ? adds : r " " adds); print r }' "$tdir/$src"
+}
+
+torture_clang_drop() {
+  local f out= dropped=
+  for f in $1; do
+    case $f in
+      -fno-ira-share-spill-slots|-ftree-loop-distribution|-fno-tree-coalesce-vars|-fno-early-inlining|-fno-tree-bit-ccp) dropped="$dropped $f" ;;
+      *) out="$out $f" ;;
+    esac
+  done
+  { [ -n "$dropped" ] && echo "${dropped# }" >&3; } 2>/dev/null || true
+  echo "${out# }"
+}
