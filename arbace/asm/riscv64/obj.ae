@@ -310,7 +310,9 @@
 
 (defn- foldable?
   "Whether A at [CA OA] less B at [CB OB], one section's places, folds: no linker-relaxable chunk with B before its end and A
-  after it, and only chunks of known size between."
+  after it, and only chunks of known size between (613's F5: before the final layout, o/*final-layout* false, the frame's and
+  the line table's decisions, only data and a fill of a constant count: the slow path sizes FT_Relaxable and FT_Align fragments
+  only once hasFinalLayout)."
   [ctx [ca ^long oa] [cb ^long ob]]
   (and (same-list? ca cb)
   (let [ia (long (:order @ca)) ib (long (:order @cb))
@@ -324,8 +326,12 @@
         (cond (and bb aa) false
               (identical? f fa) true
               ;; (an LEB fragment is none of the kinds the slow path sizes: no fold across it)
-              (or (#{:data :align :nops} (:kind fm)) (and (= :relax (:kind fm)) (not (:leb fm)))
-                  (and (= :fill (:kind fm)) (not (:reported fm)))) (recur (inc i) bb aa)
+              (if o/*final-layout*
+                (or (#{:data :align :nops} (:kind fm)) (and (= :relax (:kind fm)) (not (:leb fm)))
+                    (and (= :fill (:kind fm)) (not (:reported fm))))
+                (or (= :data (:kind fm))
+                    (and (= :fill (:kind fm)) (some? (o/const-value (:count fm) @(:syms ctx))))))
+              (recur (inc i) bb aa)
               :else false))))))
 
 (def ^:private ^:dynamic *no-fold* false)
@@ -408,7 +414,15 @@
   (let [v (try (o/value ctx (nth (first (:fixups (:enc @c))) 2) 0) (catch arbace.lang.ExceptionInfo _ nil))]
     (if (and v (nil? (:add v)) (nil? (:sub v))) (long (:c v)) 0)))
 
+(declare eval-fixup-rest)
 (defn- eval-fixup [ctx c [_ _ e kind :as fx] _stretch]
+  ;; (613's F5: a frame's advance relaxed while relaxing is relaxDwarfCFA's pair of literal relocations, SET/SUB, whatever the
+  ;; final layout folds: never resolved)
+  (if (= :cfa (first kind))
+    [0 false (binding [o/*in-set* false *no-fold* true] (o/value ctx e 0))]
+  (eval-fixup-rest ctx c fx)))
+
+(defn- eval-fixup-rest [ctx c [_ _ e kind :as fx]]
   (when (#{:pcrel-lo12-i :pcrel-lo12-s} (first kind))
     (let [v (binding [o/*in-set* false] (o/value ctx e 0))]
       (when (:sub v) (o/fail "expected relocatable expression" e))))
@@ -651,10 +665,11 @@
       (when-let [e (first es)]
         ;; emitAuipcInstPair: the temporary label at the AUIPC, then the instruction
         (when-let [l (and (next es) (pcrel-label (second es)))] (o/label! ctx l))
-        (o/line-entry! ctx)
         (swap! (o/cur-sec ctx) assoc :has-insns true)
         (mapping! ctx :code)
         (doseq [[_ y] (sort-by key (:v (:mc e)))] (when-let [x (:expr y)] (o/visit-syms! ctx (strip-spec (:e x)))))
+        ;; (:mc-line-order: the line entry's label after the mapping symbol and the operands' symbols, MC's registration order)
+        (o/line-entry! ctx)
         (emit-one! ctx e)
         (recur (next es))))))
 
@@ -861,6 +876,11 @@
    ;; RV9: numbered subsections (MCSection's Subsections) and a frame's advances under linker relaxation (relaxDwarfCFA)
    :subsections true
    :cfi-relax cfa-advance
+   ;; 613's F2: the line table's advances under linker relaxation (relaxDwarfLineAddr)
+   :line-relax true
+   ;; (and the line entry's label registered after the mapping symbol and the operands' symbols, as MC registers them)
+   :mc-line-order true
+   :fill-no-mapping true
    ;; .reloc's relocations merged with a section's own by offset, as x86-64's and AArch64's (llvm-mc 23.1.5: a directive at
    ;; offset 0 before a .uleb128's pair at 1, lld's riscv-reloc-leb128)
    :reloc-directives-merged true

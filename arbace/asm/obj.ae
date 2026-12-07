@@ -62,6 +62,12 @@
   fixup's (RV5: RISC-V's differences across a linker-relaxable instruction fold only in a set)."
   true)
 
+(def ^:dynamic *final-layout*
+  "Whether an arch's folding of a label difference sees the final layout (MCAssembler::hasFinalLayout: the fixups'), or a decision
+  made while relaxing (613's F5: the frame's and the line table's advances, relaxDwarfCFA and relaxDwarfLineAddr, decided before it,
+  when attemptToFoldSymbolOffsetDifference's slow path sizes no alignment and no relaxable instruction)."
+  true)
+
 (def ^:dynamic *keep-var*
   "nil, or (fn [ctx SYM]): a variable `value` keeps as its own symbol rather than its value (MCExpr::evaluateAsRelocatableImpl's
   rule for a relocation's symbol, the Mach-O writer's: x86-objs)."
@@ -434,13 +440,17 @@
   "Before data is emitted (emitBytes, emitValueImpl): a line entry for a .loc seen, then the arch's hook (AArch64's $d mapping
   symbol)."
   [ctx]
-  (line-entry! ctx)
-  (data-only! ctx))
+  (if (:mc-line-order *arch*)
+    (do (data-only! ctx) (line-entry! ctx))
+    (do (line-entry! ctx) (data-only! ctx))))
 
 (defn emit-value! [ctx e ^long size]
-  (data! ctx)
+  ;; (the arch's :mc-line-order, RISC-V's: RISCVELFStreamer::emitValueImpl's mapping symbol, MCStreamer::emitValueImpl's used
+  ;; symbols, then MCObjectStreamer's line entry, the symbol table's order)
+  (if (:mc-line-order *arch*) (data-only! ctx) (data! ctx))
   (let [e (resolve-expr ctx e)
         _ (visit-syms! ctx e)
+        _ (when (:mc-line-order *arch*) (line-entry! ctx))
         c (const-value e @(:syms ctx))]
     (if c
       (bytes! ctx (for [i (range size)] (bit-shift-right (long c) (* 8 i))))
@@ -456,8 +466,8 @@
     (ensure-align! sec a)))
 
 ;; emitFill: a fill fragment of its own (MCFillFragment), its count evaluated at the layout
-(defn fill! [ctx n ^long vsize v]
-  (data-only! ctx)
+(defn fill! [ctx n ^long vsize v & [no-mapping?]]
+  (when-not no-mapping? (data-only! ctx))
   (let [n (resolve-expr ctx n)]
     (visit-syms! ctx n)
     (add-chunk! (cur-sec ctx) (new-chunk :fill {:count n :vsize vsize :value (long v) :size 0 :pos @(:pos ctx)}))))
@@ -472,7 +482,9 @@
 (defn code-section? [sec] (pos? (bit-and (long (:flags @sec)) elf/SHF_EXECINSTR)))
 
 (defn emit-insn! [ctx f]
-  (line-entry! ctx)
+  ;; (with the arch's :mc-line-order its own :emit-insn! makes the line entry, after the mapping symbol and the operands'
+  ;; symbols: RISCVELFStreamer::emitInstruction, MCStreamer::emitInstruction, then MCObjectStreamer's MCDwarfLineEntry::make)
+  (when-not (:mc-line-order *arch*) (line-entry! ctx))
   ;; MCObjectStreamer::emitInstruction: the section has instructions (Mach-O's S_ATTR_SOME_INSTRUCTIONS)
   (swap! (cur-sec ctx) assoc :has-insns true)
   ((:emit-insn! *arch*) ctx f))
@@ -548,6 +560,14 @@
 
 (defn enc-size ^long [^long enc] (case (bit-and enc 0x0f) (0 8) 8 (2 10) 2 (3 11) 4 (4 12) 8 (fail "unknown encoding")))
 
+(defn relaxed-diff?
+  "RV9: whether label A less label B does not fold as a fixup's difference while relaxing (RISC-V's: a linker-relaxable
+  instruction between them, or before the final layout an alignment or a relaxable instruction, attemptToFoldSymbolOffsetDifference's
+  slow path; 613's F5): relaxDwarfCFA's and relaxDwarfLineAddr's evaluateAsAbsolute."
+  [ctx ^String a ^String b]
+  (let [v (binding [*in-set* false *final-layout* false] (value ctx (list '- (symbol a) (symbol b)) 0))]
+    (boolean (or (:add v) (:sub v)))))
+
 (defn emit-frames!
   "MCDwarfFrameEmitter::emit for .eh_frame, after the layout of the code: the frames sorted by their CIE's key, a CIE for each
   key, an FDE for each frame (FrameEmitterImpl's EmitCIE, EmitFDE, emitCFIInstruction; the advances encoded from the final
@@ -592,11 +612,7 @@
                            (.add ^java.util.ArrayList (:fixups @ch) [(.size b) size e nil (boolean (and pc? (:fde-pcrel *arch*))) 0])
                            (out! (repeat size 0))))
             off-of (fn [n] (second (sym-offset ctx (symbol! ctx n) 0)))
-            ;; RV9: with the arch's :cfi-relax, whether label A less label B does not fold as a fixup's difference (RISC-V's: a
-            ;; linker-relaxable instruction or alignment between them, attemptToFoldSymbolOffsetDifference's slow path)
-            relaxed? (fn [a b] (and (:cfi-relax *arch*)
-                                    (let [v (binding [*in-set* false] (value ctx (list '- (symbol a) (symbol b)) 0))]
-                                      (boolean (or (:add v) (:sub v))))))
+            relaxed? (fn [a b] (and (:cfi-relax *arch*) (relaxed-diff? ctx a b)))
             key (fn [fr] (let [m @fr] [(or (:personality m) "") (long (or (:pers-enc m) 0)) (long (or (:lsda-enc m) -1)) (boolean (:signal m))
                                        (boolean (:simple m)) (long (:ra m))]))
             sorted (sort-by key (fn [a b] (compare a b)) frames)
@@ -749,7 +765,9 @@
         ;; line table's minimum instruction length is 1, as llvm-mc 23.1.5 writes it; AX12)
         addr addr-delta]
     (if (= line-delta :end)
-      (vec (concat (cond (= addr max-special) [0x08] (pos? addr) (concat [0x02] (uleb addr)) :else []) [0 1 1]))
+      ;; (an address delta is unsigned, a negative one, RV9's subsections' entries out of the layout's order, advance_pc's
+      ;; ULEB128 of its 64 bits as MC's uint64_t AddrDelta)
+      (vec (concat (cond (= addr max-special) [0x08] (not (zero? addr)) (concat [0x02] (uleb addr)) :else []) [0 1 1]))
       (let [ld (long line-delta)
             temp (- ld base)
             [pre ld temp copy?] (if (or (neg? temp) (>= temp rng) (> (+ temp opbase) 255))
@@ -761,9 +779,28 @@
                        (let [temp (+ (long temp) opbase)
                              op1 (+ temp (* addr rng))
                              op2 (+ temp (* (- addr max-special) rng))]
-                         (cond (and (< addr (+ 256 max-special)) (<= op1 255)) [op1]
-                               (and (< addr (+ 256 max-special)) (>= addr max-special) (<= op2 255)) [0x08 op2]
+                         (cond (and (<= 0 addr) (< addr (+ 256 max-special)) (<= op1 255)) [op1]
+                               (and (<= 0 addr) (< addr (+ 256 max-special)) (>= addr max-special) (<= op2 255)) [0x08 op2]
                                :else (concat [0x02] (uleb addr) [(if copy? 0x01 temp)]))))))))))
+
+(defn- end-label!
+  "613's F2: MCStreamer::endSection's end symbol of the section SI for its line sequence's end, a temporary label in an empty
+  fragment of its own (switchSection's, the section entered again) at the end of subsection 0 (its TODO: subsection 0's, not the
+  section's last; join-subsections!'s :sub0-end), placed after the layout."
+  ^String [ctx ^long si]
+  (let [sec (.get ^java.util.ArrayList (:sections ctx) si)
+        ^java.util.ArrayList cs (:chunks @sec)
+        k (long (or (:sub0-end @sec) (.size cs)))
+        prev (when (pos? k) (.get cs (dec k)))
+        c (data-chunk)
+        n (tmp! ctx)]
+    (swap! c assoc :sec (:index @sec) :sub 0 :lorder -1
+           :offset (if prev (+ (long (:offset @prev)) (chunk-size prev)) 0))
+    (.add cs k c)
+    (doseq [i (range k (.size cs))] (swap! (.get cs (int i)) assoc :order i))
+    (register! ctx n)
+    (swap! (symbol! ctx n) assoc :chunk c :off 0)
+    n))
 
 (defn emit-debug-line!
   "MCDwarfLineTable::emit at DWARF 4 (MCDwarfLineTableHeader::Emit, emitOne, MCObjectStreamer's emitDwarfAdvanceLineAddr and
@@ -788,10 +825,25 @@
             base (.size b)
             out! (fn [bs] (doseq [v bs] (.add b (bit-and (long v) 0xff))))
             off-of (fn [n] (second (sym-offset ctx (symbol! ctx n) 0)))
-            ^java.util.ArrayList secs (:sections ctx)]
+            ^java.util.ArrayList secs (:sections ctx)
+            ;; (613's F2: RISCVAsmBackend::relaxDwarfLineAddr, with the arch's :line-relax: an advance whose difference does not
+            ;; fold while relaxing, relaxed-diff?, written as DW_LNS_advance_line (not for the end), DW_LNS_fixed_advance_pc over a
+            ;; two-byte fixup of the difference (the arch's ADD16/SUB16), or above 60,000 bytes DW_LNE_set_address over a code
+            ;; pointer's, then DW_LNS_copy or DW_LNE_end_sequence; else MCDwarfLineAddr::encode's bytes)
+            advance! (fn [ld ^String la ^String lb ^long d]
+                       (if (and (:line-relax *arch*) (not (zero? d)) (relaxed-diff? ctx la lb))
+                         (let [ptr (long (or (:code-ptr-size *arch*) 8))
+                               size (if (> d 60000) ptr 2)]
+                           (when-not (= ld :end) (out! (concat [0x03] (sleb ld))))
+                           (if (= size 2) (out! [0x09]) (out! [0x00 (inc ptr) 0x02]))
+                           (.add ^java.util.ArrayList (:fixups @ch) [(.size b) size (list '- (symbol la) (symbol lb)) nil false 0])
+                           (out! (repeat size 0))
+                           (out! (if (= ld :end) [0x00 1 1] [0x01])))
+                         (out! (line-addr-bytes ld d))))]
         (out! (u32 0)) (out! [4 0]) (out! (u32 (count body))) (out! body)
         (doseq [[si ^java.util.ArrayList es] (:line-secs ctx)]
-          (let [end (reduce + (map chunk-size (:chunks @(.get secs (long si)))))]
+          (let [end-label (when (:line-relax *arch*) (end-label! ctx (long si)))
+                end (if end-label (off-of end-label) (reduce + (map chunk-size (:chunks @(.get secs (long si))))))]
             (loop [es (seq es) file 1 last-line 1 col 0 flags 1 isa 0 prev nil]
               (if-let [e (first es)]
                 (do
@@ -806,7 +858,7 @@
                   (when (pos? (bit-and (long (:flags e)) 8)) (out! [0x0b]))
                   (let [ld (- (long (:line e)) last-line)]
                     (if prev
-                      (out! (line-addr-bytes ld (- (long (off-of (:label e))) (long (off-of prev)))))
+                      (advance! ld (:label e) prev (- (long (off-of (:label e))) (long (off-of prev))))
                       (do (out! [0x00 9 0x02])
                           (register! ctx (:label e))
                           (.add ^java.util.ArrayList (:fixups @ch) [(.size b) 8 (symbol (:label e)) nil false 0])
@@ -814,7 +866,7 @@
                           (out! (line-addr-bytes ld 0)))))
                   (recur (next es) (long (:file e)) (long (:line e)) (long (:col e))
                          (if (odd? (bit-xor (long (:flags e)) flags)) (long (:flags e)) flags) (long (:isa e)) (:label e)))
-                (when prev (out! (line-addr-bytes :end (- (long end) (long (off-of prev))))))))))
+                (when prev (advance! :end (or end-label "") prev (- (long end) (long (off-of prev)))))))))
         (let [len (- (.size b) base 4)]
           (dotimes [i 4] (.set b (+ base i) (bit-and (bit-shift-right len (* 8 i)) 0xff))))))))
 
@@ -947,7 +999,9 @@
       ;; ARS47 (a): parseDirectiveOrg, an org fragment (MCOrgFragment) whatever the target
       "org" (let [[t v] args] (data-only! ctx) (org! ctx t (if v (cv v) 0)))
       "fill" (let [[n sz v] args sz (if sz (long (cv sz)) 1) v (if v (cv v) 0)]
-               (when-not (neg? sz) (fill! ctx n (min 8 sz) v)))
+               ;; (the arch's :fill-no-mapping, RISC-V's: `.fill` is MCStreamer::emitFill's three-operand form, which
+               ;; RISCVELFStreamer does not override, no $d; `.zero` and `.space` its two-operand one, which it does)
+               (when-not (neg? sz) (fill! ctx n (min 8 sz) v (:fill-no-mapping *arch*))))
       ("align" "balign" "p2align" "balignw" "balignl" "p2alignw" "p2alignl")
       (let [[a fl mx] args
             a (long (cv a))
@@ -1174,7 +1228,9 @@
                          (doseq [c l] (swap! c assoc :order (.size all) :sub 0 :lorder (+ base (long (:lorder @c)))) (.add all c))
                          (+ base 1 (long (if (= (long k) (long (:cur-sub m 0))) (:frag m 0) (or (.get frs k) 0)))))
                        0 (seq subs))]
-      (swap! sec assoc :chunks all :subs nil :frags nil :cur-sub 0 :frag (dec (long base))))))
+      ;; (:sub0-end, the place after subsection 0's last chunk: MCStreamer::endSection's, 613's F2)
+      (swap! sec assoc :chunks all :subs nil :frags nil :cur-sub 0 :frag (dec (long base))
+             :sub0-end (count (or (.get subs 0) []))))))
 
 (defn layout! [ctx]
   ;; layoutSection, then relaxOnce until no section moves (MCAssembler::layout): a pass over the sections before FirstStable,
