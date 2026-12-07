@@ -1102,6 +1102,76 @@
                   (let [[n p] (.get place [fi i])
                         at (+ (long p) (long (:offset r)))]
                     (app! (bufs n) at (+ (long (.get addr n)) at) r ref (.get decisions [fi i ri]) fi i)))))
+          ;; the relocations of the sections not allocated (.debug_* and the like), as InputSection::relocateNonAlloc applies them
+          ;; (F1 of the Mac's review 613, the user's (a) of 2026-12-07): the place has no address (P is its offset in the output
+          ;; section), each type's RelExpr the target's getRelExpr for non-alloc sections (anything else lld's "unknown
+          ;; relocation"), a reference to a symbol that is not Defined (a discarded section's, an undefined one, the null
+          ;; symbol) in a .debug_* section the tombstone: 1 in .debug_loc and .debug_ranges, -1 in .debug_names, else 0, for an
+          ;; absolute or DTP-relative type alone; a PC-relative type relocated as at address 0, with lld's warning
+          _ (doseq [f files [i rs] (:relocs f) :when (and (not probe) (live? (:idx f) i))
+                    :let [fi (:idx f) s (sec-of files fi i) sname (:name s)]
+                    :when (and (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC)) (not= elf/SHT_NOBITS (:type s)) (.get place [fi i]))
+                    :let [[n p0] (.get place [fi i])
+                          ^bytes b (bufs n)
+                          debug? (.startsWith ^String sname ".debug")
+                          tombstone (when debug? (cond (#{".debug_loc" ".debug_ranges"} sname) 1 (= ".debug_names" sname) -1 :else 0))
+                          rs (vec rs)]
+                    [ri r] (map-indexed vector rs)]
+              (let [t (long (:type r)) a (long (:addend r)) si (long (:sym r))
+                    ref (when (pos? si) (symref fi si))
+                    tname (cond riscv? ((rv-fn "reloc-name") t) aarch64? (str (get @a64-reloc-names t t)) :else (str "R_X86_64_" (get elf/reloc-names t t)))
+                    ;; getRelExpr (X86_64's, AArch64's, RISCV's, for relocateNonAlloc)
+                    expr (cond riscv? (case t 0 :none (1 2) :abs (33 34 35 36 52 53 54 55 56 37 38 39 40) :add 57 :pc (60 61) :leb nil)
+                               aarch64? (case t 0 :none (0x101 0x102) :abs (0x104 0x105) :pc 0x405 :dtprel nil)
+                               :else (case t 0 :none (14 12 10 11 1) :abs (32 33) :size (21 17) :dtprel (15 13 2 24) :pc 25 :gotpltrel (26 29) :gotplt-pc nil))
+                    sym-name (fn [] (cond (nil? ref) "" (= :global (first ref)) (second ref)
+                                          :else (let [ls (nth (:symbols (:o f)) si)]
+                                                  (if (= elf/STT_SECTION (:type ls)) (:name (sec-of files fi (:shndx ls))) (:name ls)))))
+                    where (str (:path f) ":(" sname "+0x" (Long/toHexString (long (:offset r))) ")")
+                    ;; Defined (a discarded section's symbol is Undefined: InputFiles' rule; a linker-made one is Defined)
+                    ds (when ref
+                         (let [[k x y] ref]
+                           (if (= k :local)
+                             (let [sh (long (:shndx (nth (:symbols (:o f)) y)))] (or (= sh elf/SHN_ABS) (and (< 0 sh 0xff00) (live? fi sh))))
+                             (let [g (gsym x)] (or (#{:defined :common} (:state g)) (.containsKey made x))))))
+                    at (+ (long p0) (long (:offset r)))
+                    width (fn [] (cond riscv? (case t 1 4 2 8 57 4) aarch64? (case t (0x101 0x405) 8 0x102 4 0x105 4 0x104 8)
+                                       :else (case t (1 33 17 24) 8 (10 11 32 21 2) 4 (12 13) 2 (14 15) 1)))
+                    write! (fn [^long v]
+                             (when (and (not riscv?) (not aarch64?))
+                               (case t
+                                 10 (when-not (<= 0 v 0xffffffff) (fail (str where ": relocation " tname " out of range: " v " is not in [0, 4294967295]; references '" (sym-name) "'")))
+                                 (11 2) (when-not (s32? v) (fail (str where ": relocation " tname " out of range: " v " is not in [-2147483648, 2147483647]; references '" (sym-name) "'")))
+                                 nil))
+                             (put! b at v (width)))]
+                (cond
+                  (= expr :none) nil
+                  (nil? expr) (fail (str where ": unknown relocation (" t ") against symbol " (sym-name)))
+                  ;; RISC-V's SET_ULEB128 with its SUB_ULEB128 (relocateNonAlloc's own case): the tombstone for a symbol not Defined
+                  (= expr :leb)
+                  (when (= t 60)
+                    (if (and (not ds) tombstone)
+                      (let [n (loop [k 0] (if (bit-test (long (aget b (+ at k))) 7) (recur (inc k)) (inc k)))]
+                        (loop [k 0 x (long tombstone)]
+                          (when (< k n)
+                            (aset-byte b (+ at k) (unchecked-byte (bit-or (bit-and x 0x7f) (if (< k (dec n)) 0x80 0))))
+                            (recur (inc k) (unsigned-bit-shift-right x 7)))))
+                      ((rv-fn "apply!") rv-ctx b at at r ref fi i)))
+                  (and tombstone (#{:abs :dtprel} expr) (not ds))
+                  (put! b at (long tombstone) (width))
+                  (not ds) (if (#{:abs :dtprel :pc} expr)
+                             ;; an Undefined symbol's address is 0
+                             (write! (- (+ 0 a) (if (= expr :pc) at 0)))
+                             (fail (str where ": relocation " tname " against a symbol that is not defined: " (sym-name))))
+                  (= expr :add) ((rv-fn "apply!") rv-ctx b at at r ref fi i)
+                  (= expr :abs) (write! (long (target-va ref a)))
+                  (= expr :dtprel) (write! (- (long (target-va ref a)) (if riscv? 0x800 0)))
+                  (= expr :size) (write! (+ (long (sym-size ref)) a))
+                  (= expr :gotpltrel) (write! (- (long (target-va ref a)) (long (gotplt-va))))
+                  (= expr :pc)
+                  (do (binding [*out* *err*] (println (str "repr-asm link: warning: " where ": has non-ABS relocation " tname " against symbol '" (sym-name) "'")))
+                      (write! (- (long (target-va ref a)) at)))
+                  :else (fail (str where ": has non-ABS relocation " tname " against symbol '" (sym-name) "'")))))
           _ (when (pos? (.size rv-errors)) (fail (str/join "\n" rv-errors)))
           ;; the symbol table (demoteAndCopyLocalSymbols, finalizeSections, sortSymTabSymbols)
           shidx (into {} (map-indexed (fn [i o] [(:name o) (inc (long i))]) order))
