@@ -36562,3 +36562,35 @@ Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RV9's CFA relaxation, subsec
   (moves amd64's and arm64's results: RVS76); exact copySTI counts for a whole ISA string (approximated by the features cleared and
   set). Open: RVS76 (subsections for amd64 and arm64), RVS77 (the `.uleb128` symbol order and the static link's .eh_frame
   terminator found by the probes). Scratch in the worktree's `.tmp/` (`pr*`, `probe`, `lk`, `llvmsrc`: small).
+
+## 2026-12-07: RVS63 (b), clang's `.addrsig` in the assembler and the clang packs with clang's default flags (queue 615, branch 615-asm-addrsig)
+
+From `mac/asm-rv-1207` 9870988ea with `mac/rv7-torture` 54c480693 merged (b24bccd12; the survey's and the journal's RV7 torture sections
+put before RV8's and RV9's, their proposals' order, RVS62-RVS65 before RVS66; `bin/lib/version.bash`'s crop paths both sides). Survey:
+doc/asm/RISCV64-SURVEY.md, "As built: RVS63, clang's `.addrsig`". Sources: llvm-project 23.1.5 (the tarball pinned by
+`test/asm/corpora.edn`), llvm/lib/MC/MCParser/AsmParser.cpp, MCObjectStreamer.cpp, ELFObjectWriter.cpp, BinaryFormat/ELF.h, and
+lld/ELF/InputFiles.cpp; Apache-2.0 WITH LLVM-exception, no code copied.
+- **Merge fix**: rv7-torture added `'bin/lib/rv64i-torture/*'` to `arbace_crop_paths` but not to `test/gate/audit.ae`'s crop rules, so
+  `test/gate/gate-key-crops-test.bash` failed (on rv7-torture alone too); the rule added (dde89139f), the test passes.
+- **The assembler** (`arbace/asm/obj.ae`, `arbace/asm/elf.ae`): `.addrsig` and `.addrsig_sym` as MC's, for every ELF arch (MC's are
+  target-independent); `.llvm_addrsig` (SHT_LLVM_ADDRSIG, SHF_EXCLUDE) before `.symtab` in the table, after the relocations in the file, the
+  symbols' indexes as ULEB128, a `.L` symbol in a section as its section's symbol, every listed symbol in `.symtab`. Mach-O and COFF
+  (x86-objs) refuse them as before. `arbace.asm.arm64.objcheck`'s view had SHT_LLVM_ADDRSIG's number wrong (0x6fffff4c for ELF.h's
+  0x6fff4c03): fixed. The linker already drops SHF_EXCLUDE sections as lld does without `-r` (probe: the same ELF with and without
+  `.addrsig`, Arbace's and ld.lld 23.1.7's).
+- **Checks**: probes byte for byte against the VM's llvm-mc 23.1.7 (hand oracle): MC/ELF/addrsig.s for riscv64, riscv32, x86-64 and
+  AArch64 and eight riscv files (groups, two-byte indexes, duplicates, `.L` symbols, no `.addrsig`, an empty table). No corpus file has
+  `.addrsig`, so the object verdicts do not move: riscv64 15,739 of 15,762 before and after (rows identical, `--record` leaves the
+  record), amd64 1,224 of 1,243, arm64 2,890 of 2,890; amd64's object-check musl 32/32, synthetic 8/8, mc-x86-obj 49/49; arm64's
+  object-check 13 + 3 by round trip, mc-aarch64-obj 110/110.
+- **The packs**: the VM's clang-23 is the packs' Alpine clang 23.1.7; with the committed flags it made the four clang packs with the
+  committed SHA-256s, so they were made again on the VM without `-fno-addrsig` (`bin/rv64i-torture make clang23`, one job, 10.5 minutes
+  under load). The new members differ by added `.addrsig` and `.addrsig_sym` lines alone. `make`'s failure reasons now drop the corpus's
+  directory before the 200-character cut (they depended on the module cache's path). `verify` passes; `check --record` 9,524 of 9,524
+  units, 6,278 of 6,332 programs, controls failing, the AOT record's 3,070 clang23 digests rewritten (the merge's: rv9-mech's CIE data
+  alignment factor -8 for -4, shown at 54c480693 and at the merge with the old packs; the old and new packs link to the same bytes);
+  `run --record` 6,183 of 6,278, the record unchanged.
+- Alternatives considered: the directives in riscv64's own hook (MC's are target-independent; amd64's and arm64's corpora have none, so
+  sharing moves nothing); ignoring them with no table (the object would not be llvm-mc's); Mach-O's and COFF's addrsig (no test needs
+  them); leaving the packs to the host (the digests showed the VM's clang equal); gcc16's manifests made again for the reason fix (not
+  this task's producer; only their reasons' length would change).
