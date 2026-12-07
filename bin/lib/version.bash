@@ -80,6 +80,8 @@ arbace_crop_paths=(
   'bin/lib/repr-llvm/*' 'bin/lib/crops/*' 'bin/lib/repr-wasm/*' 'bin/lib/wai/*'
   # RV8 (RVS20 (a)): the riscv64 machine's script helpers (Go on rv64i: goroot-check, go-check)
   'bin/lib/rv64i/*'
+  # RV7's torture packs (RVS20 (a)): bin/rv64i-torture's compiler wrapper, the oracle tier's (by hand)
+  'bin/lib/rv64i-torture/*'
 )
 # W-P3 (a) (doc/W-WINDOW.md, PYS30 (a)'s reason): the embedded crops' Go forms, which c2j's compilation of the namespaces never
 # depends on (it analyzes the runtime's classes, not their Go natives), stay out of arbace_runtime_key alone

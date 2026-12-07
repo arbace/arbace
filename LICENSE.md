@@ -7100,3 +7100,15 @@ publicity pertaining to the work without specific, written prior permission.
 Title to copyright in this work will at all times remain with copyright holders.
 </pre>
 ```
+
+
+## RV7's torture packs (test/asm/rv64i/packs/): riscv64 assembly of gcc's torture programs, musl and compiler-rt's builtins
+
+`test/asm/rv64i/packs/PRODUCER-torture-O0.tar.xz` and `-O2.tar.xz` hold riscv64 assembly that clang 23 and riscv-none-elf-gcc 16.2.0
+made (`bin/rv64i-torture make`, by hand; doc/asm/RISCV64-SURVEY.md, "As built: RV7, the torture packs") from the programs of gcc 9.1.0's
+`gcc/testsuite/gcc.c-torture/execute/`, its `ieee/` and `builtins/` (as packaged by modernc.org/ccorpus2 v1.6.0, `test/c/corpora.edn`'s
+`:torture-execute`), distributed under the GNU General Public License version 3 or later: its text is in the section "gcc's testsuite
+(the IR of gcc.c-torture/execute ...)" above, and these packs are under it as that IR is. `PRODUCER-musl.tar.xz` holds the assembly of musl
+1.2.6's C files (and its riscv64 `.s` files and the preprocessed `.S` ones), under the MIT license (the section "musl: MIT License" above),
+and `PRODUCER-rtlib.tar.xz` that of llvm-project 23.1.5's `compiler-rt/lib/builtins` for riscv64, under the Apache License 2.0 with LLVM
+Exceptions (the section "LLVM (clang)" above; each builtin's source names it in its header). Each pack's manifest names its source pins.
