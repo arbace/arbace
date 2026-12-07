@@ -17,9 +17,9 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bubblewrap cabal \
+apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bison bubblewrap cabal \
   cargo chez-scheme chrony clang clojure cloud-init coreutils cpio cups-dev dhcpcd diffutils \
-  doas dosfstools e2fsprogs-extra fastfetch findutils fontconfig-dev gcc-cross-embedded gdb \
+  doas dosfstools e2fsprogs-extra elfutils-dev fastfetch findutils flex fontconfig-dev gcc-cross-embedded gdb \
   github-cli go grep grub-efi happy hdparm htop hyperfine joker linux-virt maven mosh mount \
   newlib nvme-cli ocaml5-compiler-libs openjdk25-src openssh openssh-server-pam perf pigz procps proot py3-pip \
   qemu-aarch64 qemu-guest-agent qemu-system-aarch64 reptyr rsync sed strace tmux tree ugrep util-linux-misc vim \
@@ -29,6 +29,11 @@ apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bubb
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
 612-1 (b): its runs capped at `JAVA_CHECK_INTERP_CPUS` processors by their CPU affinity; the level refuses to run uncapped
 without taskset), so the line above holds 68.
+
+`bison`, `elfutils-dev` and `flex` were installed on 2026-12-07 for kernel-demo's reference kernel build (Linux 7.3.8's
+Kbuild: kconfig's parser, objtool's libelf; doc/KERNEL-DEMO-SURVEY.md, KDS3), and added to this line by the user's decision of the
+same day, so the line above holds 71. (Older drift `bin/alpine-env world` shows, chibi-scheme, ffmpeg, lld23, llvm23,
+llvm23-test-utils, nodejs, wabt and wasmtime, is not settled here: the user's decision.)
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
