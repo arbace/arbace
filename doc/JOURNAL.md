@@ -29884,3 +29884,38 @@ typeck, where they are variables today, and changes typing beyond printing.
 Checks: pack-compare-test's new case (erase-all over collect's form keeps `[:re-bound nil :inner 0]` and prints `impl for<'a>
 Fn(&'a u8) -> for<'a> &'a u8 + '_`; erase returns a signature map unchanged), and the instantiate-late case printed through
 erase-all as well; pack-compare-test passed, 319 ok; auto-test (48) and rind-test (12/12) passed.
+
+## 2026-12-07 — Rust C2: generalization keeps an opaque type's bound's own regions; batch H's prints checked against rustc (queue 600l, VM)
+
+A third correction, after the probe at 0946c59dc: the locals of an opaque type still printed no binder. A traced debug run of
+typeck on pa1 and pa2 (TYPECK_TRACE; `.tmp/q600l/printer/dbg/`) showed that the call's own fact `ek1(&k)` [3 10] now holds
+`[:re-bound nil :inner 0]`, while the binding `f` [3 12] and its use [3 6] hold `[:re-erased]`. The local's type is a type
+variable bound by generalization (typeck.ae's generalize, rustc's generalize.rs, `(bind! t (generalize f))`). It made every
+region a fresh variable unless it was `:inner`, including collect's `[:re-bound nil N]` inside an opaque type's bound, and
+writeback then erased them. rustc's generalization relates an opaque type's arguments only; its bounds are not part of the type.
+The fix, in typeck.ae: generalize keeps an opaque type's bound's own regions and generalizes the rest (the `+ '_`, the
+arguments). A new predicate, opaque-own-region? (collect's Fn sugar `[:re-bound nil N]`, a written `for<'y>`'s `[:re-bound "'y"
+:for]`), is shared with instantiate-late. So all three steps were needed: instantiate-late (29819d525) and generalize leave
+the bound's regions to the bound, and writeback's erase-all (0946c59dc) gives them the bound's binder.
+
+Results (pa1.rs and pa2.rs, 27 bodies, our MIR against rustc 1.100.1's `-Zdump-mir`, the texts normalized for the dump's trimmed
+paths and the closures' worktree paths; `.tmp/q600l/printer/tools/cmp.py`):
+- built: base b8dd509a7 12 equal, 15 differing; now 26 equal. The one left is ptr, a fn pointer `fn(&u8) -> &u8`, which rustc
+  prints `for<'a> fn(&'a u8) -> &'a u8` and we print `-> &u8`. This is older than this work and a lowering difference, not a
+  printing one: collect lowers a fn pointer's output with `*elided* :erased`, where Fn sugar takes the inputs' one region
+  (resolve_fn_signature's elision). Fixing it also needs typeck's `:fnptr` call branch to instantiate the pointer's binder,
+  since `(erase output)` keeps `:inner` regions and the bound region would escape into the call's type. No fn pointer type in
+  core's, core-arch's, alloc's or hashbrown's exports, nor in 600j's s32p dumps, has an elided output region. Not fixed here.
+- ElaborateDrops (at 0946c59dc, before generalize; the opaque types are revealed there, so the locals are closures): base 17
+  equal, 10 differing; then 23 equal. The four left are ptr, and named, two and dtwo: after analysis rustc anonymizes a trait
+  object's bound regions (`for<'q> Fn(&'q u8) -> &'q u8` prints `for<'a> Fn(&'a u8) -> &u8`, and `(&'a u8, u8)` prints `(&u8,
+  u8)`), where we keep the names, as at built, where rustc keeps them too. This is older than this work: the base probe has the
+  same rows. No export holds a trait object with bound-region names other than 'a, 'b, 'c in order, nor an output with a bound
+  region. Not fixed here.
+- hashbrown exported at 0946c59dc plus generalize (158 bodies, none refused, no reader position): against cebaa7bb5's, one
+  body differs once the anonymous region ids are renumbered. In resize_inner, the local of prepare_resize's opaque type becomes
+  `impl for<'a> FnMut(&'a mut raw::RawTableInner) + '_`, and so does the ScopeGuard around it, which were the entry above
+  cebaa7bb5's prediction; its `:equal` stays nil.
+Checks: pack-compare-test's new case (generalize keeps the bound's `[:re-bound nil 1]` and `[:re-bound "'y" :for]`, its `+ '_`
+a variable, erase-all printing `impl for<'a, 'y> Fn(&'a u8, &'y u8) -> for<'y> &'y u8 + '_`); pack-compare-test passed, 320 ok;
+auto-test (48) and rind-test (12/12) passed.

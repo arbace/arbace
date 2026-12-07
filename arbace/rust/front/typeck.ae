@@ -59,11 +59,30 @@
 (def ^:private int-tys #{:int :uint})
 (def ^:private unit [:tuple []])
 
+(defn- opaque-own-region?
+  "queue 600l (slice 33b, the host's review batch H): a region an opaque type's bound binds itself, as collect writes it in the
+  bound's clauses: Fn sugar's elided `[:re-bound nil N]`, a written `for<'y>`'s `[:re-bound \"'y\" :for]` (the bound's binder,
+  not the signature's late-bound regions nor a body's)"
+  [r]
+  (and (vector? r) (= :re-bound (first r)) (or (number? (nth r 2 nil)) (= :for (nth r 2 nil)))))
+
 (defn- generalize
   "A type variable's value as generalization makes it (generalize.rs): each free region a fresh region variable, so two
   values of one written type are not the same type (the reborrows CoerceMany's LUB adds); bound regions kept"
   [t]
   (cond (and (vector? t) (#{:re-static :re-early :re-erased :re-var} (first t))) [:re-var (swap! *next-var* inc)]
+        ;; queue 600l (slice 33b, review batch H): an opaque type's bounds keep the regions they bind (opaque-own-region?), the
+        ;; others generalized: generalize.rs relates an opaque type's arguments, its bounds are no part of the type; the local
+        ;; of `let f = ek1(&k)` took the call's type with the bound's regions fresh variables, erased at writeback, `impl Fn(&u8)
+        ;; -> bool + '_`, rustc's `impl for<'a> Fn(&'a u8) -> bool + '_` (pa1's user1; the call's own fact kept the binder)
+        (and (vector? t) (= :opaque (first t)) (vector? (second t)))
+        (let [g (fn g [y] (cond (opaque-own-region? y) y
+                                (c/region? y) (generalize y)
+                                (and (vector? y) (#{:dyn :fnptr :opaque} (first y))) (generalize y)
+                                (vector? y) (mapv g y)
+                                (map? y) (into {} (for [[k v] y] [k (g v)]))
+                                :else y))]
+          (into [:opaque (g (second t))] (map #(if (vector? %) (generalize %) %) (drop 2 t))))
         ;; RF13e: a body's late-bound region (ReLateParam: the signature's `&[T]` liberated) is free too; one bound inside
         ;; the type (a fn pointer's binder) kept
         (and (vector? t) (= :re-bound (first t)) (not= :inner (nth t 2 nil))) [:re-var (swap! *next-var* inc)]
@@ -466,7 +485,7 @@
         ;; regions the bounds capture, `+ 'a`, instantiated with the rest: prepare_resize's call in resize_inner typed its
         ;; ScopeGuard's `impl FnMut(&mut RawTableInner) + '_`, its bound's region a fresh variable, rustc's `impl for<'a> FnMut(&'a
         ;; mut RawTableInner) + '_`)
-        bound? (fn [r] (and (vector? r) (= :re-bound (first r)) (or (number? (nth r 2 nil)) (= :for (nth r 2 nil)))))
+        bound? opaque-own-region?
         f (fn f [x] (cond (late? x) (or (get @m x) (let [v [:re-var (swap! *next-var* inc)]] (swap! m assoc x v) v))
                           (and (vector? x) (#{:fnptr :dyn} (first x))) x
                           (and (vector? x) (= :opaque (first x)) (vector? (second x)))
