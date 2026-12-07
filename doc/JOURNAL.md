@@ -36317,3 +36317,30 @@ caller). Done from `mac/asm-rv-1207` df0101ed3, merged with rv7-core at e0c7d2d5
 - Alternatives considered: a soft-float of uint64 significands (faster, more code to get right; RVS52 leaves it for RV8's
   measurements); Berkeley TestFloat as the reference (an outside oracle and a fetch; RVS51 (b)); generating the programs at check
   time (RVS53 (b)). Proposals RVS50-RVS53, each with a recommendation; nothing decided here.
+
+## 2026-12-07: rv64i's core (RV7, branch rv7-core)
+
+RISC-V's machine for the RV7 burst (doc/asm/RISCV64-SURVEY.md §6, §14; "As built: RV7, the core"), from `mac/asm-rv-1207`
+df0101ed3; rv7-fp's and rv7-emu's branches merged in as they pushed (mac/rv7-emu 129fd6b42, mac/rv7-fp f0c7822f0).
+- The skeleton first (e0c7d2d57, within the hour): `go/arbace/rv64i` (the CPU state, the decoder's interface, the dispatch),
+  `fp.ae`'s interface as stubs for rv7-fp (binary32 as uint32 bits, unboxed and boxed by the caller; rm resolved 0-4; the flags
+  returned), `emu/riscv64.ae`, `signal.ae` and `thread.ae` as stubs with a64i's hooks for rv7-emu. The interface did not change
+  after.
+- The decoder generated from `asm/riscv64/table.edn` (RV2) by `arbace.asm.riscv64.dgen` into `go/arbace/rv64i/dectab.ae` (Go
+  forms of two strings, x86i's dgen's way): RV64GC's 271 records, each compressed one decoded to its 32-bit expansion through
+  its CompressPat; the operand decoders RISCVDisassembler.cpp's by name, as RV4's. Held to RV4's decoder over 77,191 words
+  (`bin/rv64i decode-check`): 0 differ, 394 compressed HINTs counted apart.
+- The semantics of I, M, A, Zicsr, Zifencei and F/D's moves from the ISA manual's Volume I (20250508), no code copied (the
+  choices: the reservation broken at every exception return, as Linux's trap return; the atomics' alignment SIGBUS; cycle,
+  instret and a 10 MHz time readable from user mode, RVS47). Go written in a scratch module, converted by repr/go's native reader
+  for linux/amd64 (AXS68 (a)); the light driver `test/asm/rv64i-driver`, `bin/rv64i`.
+- eval: `arbace.asm.riscv64.eval`, the machine instructions RV3's assembler chose laid out by RV5's assembler and RV6's linker as
+  zero placeholders and written as their records' forms (RVS46); `arbace.asm.link build` takes riscv64 (RV64GC). hello, world
+  (`test/asm/rv64i/hello.s`) first on both routes, then `bin/rv64i check`: 22 hand-written self-checking programs of I, M, A
+  (with two threads), C, Zicsr, the faults, with rv7-fp's 11 FP programs and rv7-emu's linux-signal.s 34: 33 pass on both routes,
+  eval and AOT equal, the forms check whole; linux-signal.s fails its check 38 (rv7-emu's, in progress), recorded so. 19 controls
+  fail as they must.
+- Alternatives considered: the eval lowering source forms with its own pseudo expansion and compression (RVS46 (b): a second
+  port of RISCVMatInt and the CompressPats); a hand-written decoder (a64i's way; the brief and §6.1 ask for the generated one, and
+  the generated one meets RV4's on every word); linker relaxation in the builds (RVS48 (b), at RV9). Proposals RVS46-RVS49,
+  nothing decided here. Keys: `go/arbace/rv64i` in `arbace_crop_paths` (RVS20 (a)); gate-key-crops-test passes.
