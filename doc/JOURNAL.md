@@ -29628,3 +29628,75 @@ without a call location in the s31b core export, the class 600k fixed. 600l's sl
 (`.tmp/q600l/s32/lu-core/native-core-items.edn`, 2443 bodies, 04:29) carries `:call-loc` on both of them. The three refused
 facts are the outer Map's fold called by for_each and the two Map::fold instances' `self.iter.fold`, all under those two keys.
 So all 9 are 600k-loc's class, and none is a different class.
+
+## 2026-12-07: queue 600k, slice 32b: a closure's signature deduced from a trait object keeps the object's binder (vectors' reserve_rehash); vectors' roots probed at 26ca76330
+
+600i's targeted probe (.tmp/q600i/ins32.out, kit s31b's configuration with 600i's hashbrown export) refused
+`hashbrown::raw::{impl#8}::reserve_rehash` at its own instance on local 8's type, the closure `&|table, index|
+hasher(table.bucket::<T>(index).as_ref())` it passes to `reserve_rehash_inner`'s `hasher: &dyn Fn(&mut Self, usize) -> u64`:
+ours printed its ClosureArgs' signature `extern "rust-call" fn((&mut hashbrown::raw::RawTableInner, usize)) -> u64`, the record
+`for<'a> extern "rust-call" fn((&'a mut hashbrown::raw::RawTableInner, usize)) -> u64`.
+
+- Not 7f8735ee0's class (*binder-names* names an fn item type's binder at print time). The exported closure data already has the
+  region erased: `[:closure "hashbrown::raw::{impl#8}::reserve_rehash::{closure#0}" [:fnsig [[:ref [:re-erased] true [:adt
+  "hashbrown::raw::RawTableInner" []]] [:uint "usize"]] [:uint "u64"]] ..]` (.tmp/q600i/lu-s32/native-hashbrown-items.edn),
+  where make_hasher's and equivalent_key's closures, deduced from their opaque types' bounds, carry `[:re-bound nil :inner 0]`
+  and print `for<'a>` (build.ae's lib-closure-form prints the signature as a fn pointer, 600g's 51g). So typeck's signature.
+- rustc: deduce_closure_signature on a trait object (deduce_sig_from_dyn) takes the principal's Fn arguments with the object's
+  own bound variables, which the closure's signature then binds (its late-bound regions; check_closure's bound_sig).
+  typeck.ae's deduce-closure-sig, :dyn branch, took the principal's tuple as it found it. For a trait object written in the
+  crate being checked, collect lowers the Fn sugar's elided lifetime as `[:re-bound nil N]` (the :binder elision mode, 1-based),
+  which erase takes for a free region (only `[:re-bound .. :inner]` survives it) once it is out of the object; dyn-binder makes
+  it `[:re-bound nil :inner N-1]` only while it stays inside a `:dyn`.
+- typeck.ae: deduce-closure-sig reads the principal and projections of `(dyn-binder identity ex)`: the object's own regions as
+  the interface writes them (`'^^#N`, `[:re-bound nil :inner N]`; a `for<'a>`'s `[:re-bound "'a" :inner]`), its free regions
+  untouched. An object whose regions already are `:inner` (another crate's, from the interface, or one that passed through
+  erase) deduces as before.
+- pack_compare_test.ae: five cases: the local object's elided region deduced as `[:re-bound nil :inner 0]`; that closure's type
+  printed by lib-closure-form as rustc's `for<'a> extern "rust-call" fn((&'a mut h::raw::Inner, usize)) -> u64`; an object
+  already `:inner` as before; negatives: a free region of the object stays free (no binder), and the old erased signature prints
+  no binder. 304 ok.
+
+Export side: typeck runs when lib-unit exports a crate, and the closure's data is written in the export.
+- hashbrown re-exported on this branch as 600i's hbexport-s32.sh (lib-unit export hashbrown in a copy of 600i's s32 lib-unit
+  dir, `.tmp/q600k/lu-s32b`, LIB_CORE_NATIVE 600l's core-arch-x86, kit s32-2's interfaces; its dependencies' interfaces made
+  again at this code, 18 min 29 s): 158 bodies, 0 refused, md5 c33fd38eb5b74bf4fb8087c86b53595d. Against 600i's export
+  (40571d999, md5 fb91f54f), with the reader's line metadata and the anon region numbers erased (600i's hbdiff.py), two bodies
+  differ, `raw-{impl#8}-reserve_rehash` and `raw-{impl#8}-reserve_rehash-{closure#0}`: the closure's signature in its type
+  `[:fnsig [[:ref [:re-bound nil :inner 0] true [:adt "hashbrown::raw::RawTableInner" []]] [:uint "usize"]] [:uint "u64"]]`, and
+  in the closure's own body the `table` parameter's type the same (text `&mut raw::RawTableInner`), as make_hasher's and
+  equivalent_key's closure bodies already carry theirs (`&(Q, V)`, judged equal in the run). So the object reached
+  deduce-closure-sig with its Fn sugar's region still in the local form for this call; why std's like calls already had it
+  `:inner` (below) is not traced further.
+- core, alloc and std: not re-exported, unchanged by scan. The change acts only on a closure deduced from a trait object whose
+  regions are bound but not `:inner`, and such a closure's data would carry an erased region (a named one for `for<'a>`). In
+  kit s32-2's 14 exports, the closures whose signature's first input has an erased region and whose source coerces them to a
+  trait object: hashbrown's reserve_rehash alone. The sources' borrowed closures (`&|..|`, `&mut |..|`) in core, alloc and std:
+  core's sort sites pass `&mut F` (a type variable with Fn obligations, not an object); std's Once::call_once and
+  call_once_force (`self.inner.call(.., &mut |p| ..)`, `&mut dyn FnMut(&OnceState)`) and run_with_cstr's and
+  run_path_with_cstr's `&|p| ..` (getenv, File::open's) already carry `[:re-bound nil :inner 0]` in std's export; vectors.rs
+  coerces no closure to an object.
+
+The targeted probe asked for (rsi-probe vectors, plan only, at 26ca76330 = 7f8735ee0 + 600i-s32, kit s32-2 installed in a
+worktree of its own as its README, RF11_GOMEMLIMIT=4500MiB GOGC 200, MemAvailable 48 GB at the start, 17 min, peak 5.2 GB),
+roots `HashMap::<K, V, S, A>::insert$|reserve$|RawTable.*reserve_rehash|RandomState::new::KEYS`: 11 of 1457 roots matched.
+- HashMap::insert (u32, ()): equal-o0, with its 392 callees built natively. 600i's `+ '_` against `+ 'a` in its call text is gone:
+  equivalent_key's opaque type is 7f8735ee0's class (`impl Fn(&(K, V)) -> bool + '_`, the opaque type's arguments ending with the
+  signature's `'^#0`, as make_hasher's).
+- HashMap::reserve (2 instances): equal-o0. Vec::reserve, RawVec::reserve (3 instances each) and RawVecInner::reserve: equal.
+  RawTableInner::reserve_rehash_inner: equal-o0 with 893 callees.
+- RawTable::reserve_rehash, a callee of those roots (its (u32, ()) instance under HashMap::reserve and insert, its (String,
+  usize) instance under the other reserve): record-kept, local 8's type, the class above (the kit's hashbrown export is 600i's,
+  without this fix).
+- RandomState::new::KEYS: no root of the native plan matched. The record holds `std::hash::RandomState::new::KEYS::{constant#0}::
+  {closure#1}`, but the plan reaches the thread-local's accessor closure only through the LocalKey's fn pointer, not as a root or
+  as a callee of a probed root (HashMap::new, the crossed control, is equal with its 25 callees). Its text (7f8735ee0's tlsref) is
+  judged only by a whole run: 600g's vectors measure at 26ca76330.
+- The crossed controls differ, as they must; upstream-check 0 of 12.
+
+With this branch's hashbrown export in place of the kit's (the probe's worktree, the kit's file put back after), two more plan-only
+probes in the same configuration: roots `RawTable.*reserve_rehash` (8 min 49 s, the kept collection state; it matches only
+RawTableInner::reserve_rehash_inner, equal-o0: reserve_rehash is no root of the plan) and `HashMap::<K, V, S, A>::(reserve|insert)$`
+(17 min 27 s, peak 5.2 GB): the three roots equal-o0, with 1078, 1454 and 1208 callees built natively, among them
+`hashbrown::raw::{impl#8}::reserve_rehash` and its `{closure#0}`, each instance equal-o0; no record-kept line, the controls
+differ. At these roots vectors has no difference left. RandomState::new::KEYS's closure waits for the whole measure.

@@ -801,6 +801,33 @@
         (check "negative: the old text (`+ '_`, 600g's s31b vectors census) is not rustc's"
                (= (pr mh) "for<'a> fn(&'a s::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + '_ {h::map::make_hasher::<u32, (), s::hash::RandomState>}")
                false)))
+    ;; queue 600k (s32): a closure's signature deduced from a trait object of the crate's own (its Fn sugar's elided region the
+    ;; local `[:re-bound nil 1]`) keeps the object's binder as its late-bound region, which erasure keeps: hashbrown's
+    ;; reserve_rehash `&|table, index| ..` for raw.rs' `&dyn Fn(&mut Self, usize) -> u64`, the record's `for<'a> extern
+    ;; "rust-call" fn((&'a mut RawTableInner, usize)) -> u64` in its type (600i's ins32 probe, local 8)
+    (let [inner [:adt "h::raw::Inner" []]
+          obj (fn [r] [:dyn {:principal ["core::ops::function::Fn" [[:tuple [[:ref r true inner] [:uint "usize"]]]]]
+                             :projections [["core::ops::function::FnOnce::Output" [[:tuple [[:ref r true inner] [:uint "usize"]]]] [:uint "u64"]]]
+                             :autos []}
+                       [:re-erased]])
+          ded (fn [ex] (binding [tc/*vars* (atom {})] (#'tc/deduce-closure-sig ex)))
+          si {:fns {"h::raw::{impl#8}::reserve_rehash" {:generics '[(type "F")] :parent-count 2 :has-self false}}
+              :impls {"h::raw::{impl#8}" {:trait nil :self '(adt "h::raw::RawTable" [(param 0 "T") (param 1 "A")]) :generics '[(type "T") (type "A")] :parent-count 0}}
+              :adts {"h::raw::RawTable" {:generics '[(type "T") (type "A")]} "h::raw::Inner" {:generics []}}}
+          sd {:kinds {"h" "Mod" "h::raw" "Mod" "h::raw::RawTable" "Struct" "h::raw::Inner" "Struct" "h::raw::{impl#8}::reserve_rehash" "AssocFn"}}
+          cl (fn [[ins out]] [:closure "h::raw::{impl#8}::reserve_rehash::{closure#0}" [:fnsig (vec ins) out]
+                              [[:uint "u32"] [:tuple []] [:uint "u8"]] [:upvars [:ref [:re-erased] false [:uint "u8"]]] :fn])
+          sig-text (fn [t] (binding [c/*si* si c/*std* sd] (second (nth (nth (nth (build/ty-form t) 2) 2) 4))))]
+      (check "the object's elided region the closure's late-bound one (dyn-binder's :inner)"
+             (ded (obj [:re-bound nil 1])) [[[:ref [:re-bound nil :inner 0] true inner] [:uint "usize"]] [:uint "u64"]])
+      (check "its type's signature: rustc's text"
+             (sig-text (cl (ded (obj [:re-bound nil 1])))) "for<'a> extern \"rust-call\" fn((&'a mut h::raw::Inner, usize)) -> u64")
+      (check "another module's object (the interface's `'^^#0`) as before"
+             (ded (obj [:re-bound nil :inner 0])) [[[:ref [:re-bound nil :inner 0] true inner] [:uint "usize"]] [:uint "u64"]])
+      (check "negative: a free region of the object stays free (erased in MIR's text, no binder)"
+             (sig-text (cl (ded (obj [:re-early 0 "'a"])))) "extern \"rust-call\" fn((&mut h::raw::Inner, usize)) -> u64")
+      (check "negative: the old signature (the region erased, 600i's ins32 probe) has no binder"
+             (sig-text (cl [[[:ref [:re-erased] true inner] [:uint "usize"]] [:uint "u64"]])) "extern \"rust-call\" fn((&mut h::raw::Inner, usize)) -> u64"))
     ;; queue 600k (s31b): a thread-local static nested in an exported body's own item (thread_local!'s `__RUST_STD_INTERNAL_VAL`)
     ;; named in the body's MIR as the program prints another crate's path (def_path_str: the crate's name, the visible path),
     ;; not as the export printed it in its own crate (RandomState::new's KEYS closure, 600g's s31b vectors census)
