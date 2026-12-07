@@ -3181,3 +3181,49 @@ had hidden.
 
 Order: the three agents' work and RVS109 first. Then RVS107 and RVS108 (new tasks). Then the `:na` rules with their controls,
 in one commit after the user's decisions, with `bin/reap --record` and `bin/crops-score --record` re-run.
+
+### Decided 2026-12-07: RVS102-RVS111 as recommended
+
+The user's decisions of 2026-12-07 (doc/JOURNAL.md, "the plan to 100%"):
+
+- **RVS102** (a), the user, 2026-12-07: count the goroot check in both rows. arm64's eval cell gains `bin/a64i goroot-check`'s
+  record in the commit that lands process emulation for both machines, with R2 applied to `:not-arm64`.
+- **RVS103** (a), the user, 2026-12-07: R1 (no stated verdict) is `:na`: `:unchecked-prefix` 4, `:no-text` 5, and arm64's
+  `:unchecked-prefix`.
+- **RVS104** (a), the user, 2026-12-07: R2 (the test's own exclusion) is `:na`: `:not-riscv64` 5 and `:not-arm64` 5,
+  `:frame-pointer` 1, `:mc-dump` 15.
+- **RVS105** (a), the user, 2026-12-07: R3 (a program its producer or reference does not build) is `:na`: 50 torture links, keyed on
+  `ref-gcc15.edn`'s `:no-build` or the native link record.
+- **RVS106** (a), the user, 2026-12-07: R4 (the producer's program fails natively with the same status, plus the triage's reason)
+  and R5 (undefined behaviour, `selfref-out.edn`) are `:na`: 34 + 3 runs.
+- **RVS107** (a), the user, 2026-12-07: the encode check's print level is built beside, and a decode row in `:fixup`, `:insn` or
+  `:reloc-text` passes by its verdict on the same line (C's CR1 (a)).
+- **RVS108** (a), the user, 2026-12-07: nested functions' trampolines are built (RVS99 (b): GNU ld's PT_GNU_STACK rule under
+  EM_RISCV, an executable stack under PF_X, `riscv_flush_icache`).
+- **RVS109** (a), the user, 2026-12-07: the `fp` symbol fault (2 rows reclassed `:pending`, then fixed), `:unanchored-fuzz` by
+  FileCheck's order rule, and `:same-bits` paired with the test's disassembly text are built.
+- **RVS110** (a), the user, 2026-12-07: the decode cache, then a per-program budget list in the weekly `rv64i-goroot` for the
+  programs still over the limit (RVS67 revisited for those alone). `crops.score` keeps `:budget` out of completeness. Built on this
+  branch: bin/reap's wording (`test/reap/main.ae`'s docstring and its cell text, "over budget, outside completeness's denominator")
+  and doc/CROPS-SCORE.md's definition now say what `crops.score` computes. `bin/reap`: 60 of 60 cells, 0 problems, the matrix
+  record unchanged. `bin/crops-score --judge --strict`: 0 problems, riscv64 assembly 98.7 / 99.5 / 100.0 / 100.0 and WebAssembly
+  100.0, unchanged. Earlier dated records that quote the old words (this survey's RV9 section, doc/wasm/WASM-SURVEY.md,
+  doc/go/GOI-DESIGN-REVIEW.md) stay as written.
+- **RVS111** (a), the user, 2026-12-07: the 14 vendor `:assembler` lines are built with the 28 where no vendor relocation is needed,
+  else `:vendor` `:na` under RVS4 (a).
+
+**Who builds what:**
+- the torture agent: R3-R5, `:frame-pointer`, `:exec-stack` (RVS108) and the `fp` fault, plus its own RVS100 (b) and
+  `:undefined-libgcc`;
+- the read/print agent: R1, `:mc-dump`, `:same-bits`, `:unanchored-fuzz` and the vendor lines (RVS111), plus its own reader's 12,
+  `:assembler` and `:option-state`;
+- the exec agent: `:one-process`, `:speed`, `:not-riscv64` and arm64's goroot source (RVS102);
+- a new agent: the print level (RVS107).
+
+**Open, not decided:** the other mismatches between the assembly rows found above. None is part of these decisions.
+- arm64's encode check reject level is `:role :beside` (848 non-passes), while RISC-V's is counted. amd64 has no reject level in
+  its row.
+- amd64's object verdict is beside (19 non-passes), while arm64's and RISC-V's are counted.
+- The print cells' sources differ. arm64's and amd64's count the encode check's print level (the CHECK text read, then printed
+  from its forms). RISC-V's counts the decoder's output of the stated bytes, which amd64 keeps beside (`decode-check rt`, AOT).
+  RVS107 adds the forms' print level to RISC-V beside, not counted.
