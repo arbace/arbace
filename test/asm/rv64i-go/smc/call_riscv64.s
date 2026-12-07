@@ -7,7 +7,7 @@ TEXT ·call(SB), NOSPLIT, $16-32
 	MOV	addr+0(FP), X5
 	MOV	a0+8(FP), X10
 	MOV	a1+16(FP), X11
-	CALL	(X5)
+	JALR	X1, (X5)
 	MOV	X10, ret+24(FP)
 	RET
 
