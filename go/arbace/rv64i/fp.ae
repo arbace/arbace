@@ -1,121 +1,632 @@
-(in-ns 'go.arbace.rv64i) (go/file "fp.go" :imports [])
+(in-ns 'go.arbace.rv64i) (go/file "fp.go" :imports [
 
-;; fp.go is rv7-fp's: IEEE 754 binary32 and binary64 arithmetic as RISC-V's F and D define it (the ISA manual's chapters
-;; 20 and 21: the rounding modes, the accrued exception flags, the canonical NaN, minimumNumber/maximumNumber for fmin and
-;; fmax, the conversions' saturation and their flags, fclass's ten bits). The skeleton (rv7-core) fixes the interface
-;; below; fpexec.go (rv7-core's) calls it. Changing a signature means changing fpexec.go's calls with it, in the same commit.
-;;
-;; The interface:
+    ^{:line 3} [big "math/big"]])
+
+;; fp.go is rv7-fp's (doc/asm/RISCV64-SURVEY.md, "As built: RV7, floating point"): IEEE 754 binary32 and binary64 arithmetic
+;; as RISC-V's F and D define it (the ISA manual's chapters 20 and 21): functions on bit patterns, each returning its result
+;; and the fflags it raises, on the interface rv7-core's skeleton fixed for fpexec.go:
 ;;
 ;;   - A binary32 value is its uint32 bits, a binary64 value its uint64 bits. fpexec.go unboxes a single-precision operand
 ;;     before the call (Unbox32: a register whose upper 32 bits are not all ones reads as the canonical NaN) and boxes the
 ;;     result after it (Box32).
-;;   - rm is the rounding mode, already resolved by fpexec.go: 0 RNE, 1 RTZ, 2 RDN, 3 RUP, 4 RMM (never 5-7: DYN is replaced by
-;;     fcsr.frm, and an invalid one is SIGILL before any call).
+;;   - rm is the rounding mode, already resolved by fpexec.go: 0 RNE, 1 RTZ, 2 RDN, 3 RUP, 4 RMM (DYN replaced by fcsr.frm;
+;;     a reserved one is SIGILL before any call).
 ;;   - The flags returned are fflags' bits raised by the operation: NX 1, UF 2, OF 4, DZ 8, NV 16; fpexec.go ORs them into
 ;;     fcsr. The functions keep no state.
-;;   - A NaN result is the canonical NaN (0x7fc00000, 0x7ff8000000000000), as RISC-V produces (no payload propagation).
+;;   - A NaN result is the canonical NaN (0x7fc00000, 0x7ff8000000000000): no payload is propagated.
 ;;
-;; Arithmetic: FAdd, FSub, FMul, FDiv (a, b, rm), FSqrt (a, rm), the fused FMAdd (a*b+c), FMSub (a*b-c), FNMSub (-(a*b)+c),
-;; FNMAdd (-(a*b)-c) (a, b, c, rm), each 32 and 64. FMin, FMax (a, b): the result and NV (a signaling NaN). FEq (quiet: NV for
-;; a signaling NaN), FLt, FLe (signaling: NV for any NaN) (a, b): the result and the flags. FClass (a): the 10-bit mask.
-;; Conversions: to an integer, FCvtWS, FCvtWUS, FCvtLS, FCvtLUS, FCvtWD, FCvtWUD, FCvtLD, FCvtLUD (a, rm): the result as the
-;; register holds it (a 32-bit result sign-extended to 64 bits, WU's too) and the flags (NV and the saturated value for a NaN or
-;; an out-of-range input, NX for an inexact one); from an integer, FCvtSW (int32), FCvtSWU (uint32), FCvtSL (int64), FCvtSLU
-;; (uint64) and the D ones (a, rm); between the formats, FCvtSD (a uint64, rm) and FCvtDS (a uint32, rm).
-;;
-;; The NaN-boxing helpers and the sign injections are bit operations, written here by the skeleton.
+;; The rules: tininess detected after rounding (the exact value rounded to the format's precision with an unbounded exponent
+;; lies strictly between -2^emin and 2^emin), UF only when tiny and inexact, no flush to zero; an overflow infinity or the
+;; largest finite by the mode; an exact zero sum +0, or -0 rounding down; the fused operations with one rounding, the product
+;; infinity times zero NV even when the addend is a quiet NaN; fmin and fmax as minimumNumber and maximumNumber (the 2019 rule:
+;; -0 < +0, one NaN gives the other operand, a signalling NaN raises NV); feq quiet (NV for a signalling NaN), flt and fle
+;; signalling (NV for any NaN); the conversions to an integer saturated with NV (a NaN and +inf the largest, -inf the least),
+;; NX when inexact in range. The exact values are math/big's (a64i's technique, its fp.go): the quotient and the root by
+;; integer division and square root with a sticky bit, the rest exact at 3,328 bits; no host floating-point arithmetic.
+;; Written from the manual by Arbace; no code copied. Its self-check: bin/rv64i fp-check (test/asm/rv64i-fp/).
 
 
 (go/const "Canonical NaNs.\n"
-  ^{:line 31} [^{:tag uint32 :val 2143289344} NaN32 0x7fc00000]
-  ^{:line 32} [^{:tag uint64 :val 9221120237041090560} NaN64 0x7ff8000000000000])
+  ^{:line 30} [^{:tag uint32 :val 2143289344} NaN32 0x7fc00000]
+  ^{:line 31} [^{:tag uint64 :val 9221120237041090560} NaN64 0x7ff8000000000000])
 
 
 
 (go/const "fflags' bits.\n"
-  ^{:line 37} [^{:tag uint32 :val 1} FlagNX 1]
-  ^{:line 38} [^{:tag uint32 :val 2} FlagUF 2]
-  ^{:line 39} [^{:tag uint32 :val 4} FlagOF 4]
-  ^{:line 40} [^{:tag uint32 :val 8} FlagDZ 8]
-  ^{:line 41} [^{:tag uint32 :val 16} FlagNV 16])
+  ^{:line 36} [^{:tag uint32 :val 1} FlagNX 1]
+  ^{:line 37} [^{:tag uint32 :val 2} FlagUF 2]
+  ^{:line 38} [^{:tag uint32 :val 4} FlagOF 4]
+  ^{:line 39} [^{:tag uint32 :val 8} FlagDZ 8]
+  ^{:line 40} [^{:tag uint32 :val 16} FlagNV 16])
 
 
 
-^{:go/end 47} (go/func Box32 "Box32 is a single-precision value as a register holds it: NaN-boxed, the upper 32 bits ones.\n" ^uint64 [^uint32 v]
-  (bit-or 0xffffffff00000000 (conv uint64 v)))
+(go/const "the rounding modes (rm, resolved by fpexec.go)\n"
+  ^{:line 45} [^{:tag uint32 :val 0} rmRNE 0] ; to nearest, ties to even
+  ^{:line 46} [^{:tag uint32 :val 1} rmRTZ 1] ; towards zero
+  ^{:line 47} [^{:tag uint32 :val 2} rmRDN 2] ; down, towards minus infinity
+  ^{:line 48} [^{:tag uint32 :val 3} rmRUP 3] ; up, towards plus infinity
+  ^{:line 49} [^{:tag uint32 :val 4} rmRMM 4]) ; to nearest, ties away from zero
 
 
 
-^{:go/end 55} (go/func Unbox32 "Unbox32 is a register's single-precision value: its low 32 bits when it is NaN-boxed, else the canonical NaN.\n" ^uint32 [^uint64 r]
+^{:go/end 53} (go/func Box32 "Box32 is a single-precision value as a register holds it: NaN-boxed, the upper 32 bits ones.\n" ^uint64 [^uint32 v] (bit-or 0xffffffff00000000 (conv uint64 v)))
+
+
+^{:go/end 61} (go/func Unbox32 "Unbox32 is a register's single-precision value: its low 32 bits when it is NaN-boxed, else the canonical NaN.\n" ^uint32 [^uint64 r]
   (when (== (>> r 32) 0xffffffff)
     (return (conv uint32 r)))
 
-  ^{:line 54} NaN32)
+  ^{:line 60} NaN32)
 
 
 
-^{:go/end 58} (go/func FSgnj32 "FSgnj32 and the others are fsgnj, fsgnjn and fsgnjx: a's magnitude with b's sign, its negation, or the signs' xor.\n" ^uint32 [^uint32 a ^uint32 b] (bit-or (bit-and-not a (<< 1 31)) (bit-and b (<< 1 31))))
-^{:go/end 59} (go/func FSgnjn32 ^uint32 [^uint32 a ^uint32 b] (bit-or (bit-and-not a (<< 1 31)) (bit-and (bit-not b) (<< 1 31))))
-^{:go/end 60} (go/func FSgnjx32 ^uint32 [^uint32 a ^uint32 b] (bit-xor a (bit-and b (<< 1 31))))
-^{:go/end 61} (go/func FSgnj64 ^uint64 [^uint64 a ^uint64 b] (bit-or (bit-and-not a (<< 1 63)) (bit-and b (<< 1 63))))
-^{:go/end 62} (go/func FSgnjn64 ^uint64 [^uint64 a ^uint64 b] (bit-or (bit-and-not a (<< 1 63)) (bit-and (bit-not b) (<< 1 63))))
-^{:go/end 63} (go/func FSgnjx64 ^uint64 [^uint64 a ^uint64 b] (bit-xor a (bit-and b (<< 1 63))))
+^{:go/end 64} (go/func FSgnj32 "FSgnj32 and the others are fsgnj, fsgnjn and fsgnjx: a's magnitude with b's sign, its negation, or the signs' xor.\n" ^uint32 [^uint32 a ^uint32 b] (bit-or (bit-and-not a (<< 1 31)) (bit-and b (<< 1 31))))
+^{:go/end 65} (go/func FSgnjn32 ^uint32 [^uint32 a ^uint32 b] (bit-or (bit-and-not a (<< 1 31)) (bit-and (bit-not b) (<< 1 31))))
+^{:go/end 66} (go/func FSgnjx32 ^uint32 [^uint32 a ^uint32 b] (bit-xor a (bit-and b (<< 1 31))))
+^{:go/end 67} (go/func FSgnj64 ^uint64 [^uint64 a ^uint64 b] (bit-or (bit-and-not a (<< 1 63)) (bit-and b (<< 1 63))))
+^{:go/end 68} (go/func FSgnjn64 ^uint64 [^uint64 a ^uint64 b] (bit-or (bit-and-not a (<< 1 63)) (bit-and (bit-not b) (<< 1 63))))
+^{:go/end 69} (go/func FSgnjx64 ^uint64 [^uint64 a ^uint64 b] (bit-xor a (bit-and b (<< 1 63))))
 
 
-(go/type fpTodo "fpTodo is a stub's panic until rv7-fp writes it.\n" string)
+(go/type fpf "fpf is a binary interchange format\n" (struct
+    ^{:line 73 :tag uint} bits ^uint ebits ^uint fbits
+    ^{:line 74 :tag int} emin))
 
-^{:go/end 68} (go/func todo [^string name] (panic (conv fpTodo (+ "rv64i: fp: " name " is rv7-fp's, not written yet"))))
 
-^{:go/end 70} (go/func FAdd32 [^uint32 a ^uint32 b ^uint32 rm] :results [uint32 uint32] (todo "FAdd32") (return 0 0))
-^{:go/end 71} (go/func FSub32 [^uint32 a ^uint32 b ^uint32 rm] :results [uint32 uint32] (todo "FSub32") (return 0 0))
-^{:go/end 72} (go/func FMul32 [^uint32 a ^uint32 b ^uint32 rm] :results [uint32 uint32] (todo "FMul32") (return 0 0))
-^{:go/end 73} (go/func FDiv32 [^uint32 a ^uint32 b ^uint32 rm] :results [uint32 uint32] (todo "FDiv32") (return 0 0))
-^{:go/end 74} (go/func FSqrt32 [^uint32 a ^uint32 rm] :results [uint32 uint32] (todo "FSqrt32") (return 0 0))
-^{:go/end 75} (go/func FMAdd32 [^uint32 a ^uint32 b ^uint32 c ^uint32 rm] :results [uint32 uint32] (todo "FMAdd32") (return 0 0))
-^{:go/end 76} (go/func FMSub32 [^uint32 a ^uint32 b ^uint32 c ^uint32 rm] :results [uint32 uint32] (todo "FMSub32") (return 0 0))
-^{:go/end 77} (go/func FNMSub32 [^uint32 a ^uint32 b ^uint32 c ^uint32 rm] :results [uint32 uint32] (todo "FNMSub32") (return 0 0))
-^{:go/end 78} (go/func FNMAdd32 [^uint32 a ^uint32 b ^uint32 c ^uint32 rm] :results [uint32 uint32] (todo "FNMAdd32") (return 0 0))
-^{:go/end 79} (go/func FMin32 [^uint32 a ^uint32 b] :results [uint32 uint32] (todo "FMin32") (return 0 0))
-^{:go/end 80} (go/func FMax32 [^uint32 a ^uint32 b] :results [uint32 uint32] (todo "FMax32") (return 0 0))
-^{:go/end 81} (go/func FEq32 [^uint32 a ^uint32 b] :results [bool uint32] (todo "FEq32") (return false 0))
-^{:go/end 82} (go/func FLt32 [^uint32 a ^uint32 b] :results [bool uint32] (todo "FLt32") (return false 0))
-^{:go/end 83} (go/func FLe32 [^uint32 a ^uint32 b] :results [bool uint32] (todo "FLe32") (return false 0))
-^{:go/end 84} (go/func FClass32 ^uint64 [^uint32 a] (todo "FClass32") 0)
+(go/var
+  ^{:line 78} [fmtS (lit fpf 32 8 23 -126)]
+  ^{:line 79} [fmtD (lit fpf 64 11 52 -1022)])
 
-^{:go/end 86} (go/func FAdd64 [^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32] (todo "FAdd64") (return 0 0))
-^{:go/end 87} (go/func FSub64 [^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32] (todo "FSub64") (return 0 0))
-^{:go/end 88} (go/func FMul64 [^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32] (todo "FMul64") (return 0 0))
-^{:go/end 89} (go/func FDiv64 [^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32] (todo "FDiv64") (return 0 0))
-^{:go/end 90} (go/func FSqrt64 [^uint64 a ^uint32 rm] :results [uint64 uint32] (todo "FSqrt64") (return 0 0))
-^{:go/end 91} (go/func FMAdd64 [^uint64 a ^uint64 b ^uint64 c ^uint32 rm] :results [uint64 uint32] (todo "FMAdd64") (return 0 0))
-^{:go/end 92} (go/func FMSub64 [^uint64 a ^uint64 b ^uint64 c ^uint32 rm] :results [uint64 uint32] (todo "FMSub64") (return 0 0))
-^{:go/end 93} (go/func FNMSub64 [^uint64 a ^uint64 b ^uint64 c ^uint32 rm] :results [uint64 uint32] (todo "FNMSub64") (return 0 0))
-^{:go/end 94} (go/func FNMAdd64 [^uint64 a ^uint64 b ^uint64 c ^uint32 rm] :results [uint64 uint32] (todo "FNMAdd64") (return 0 0))
-^{:go/end 95} (go/func FMin64 [^uint64 a ^uint64 b] :results [uint64 uint32] (todo "FMin64") (return 0 0))
-^{:go/end 96} (go/func FMax64 [^uint64 a ^uint64 b] :results [uint64 uint32] (todo "FMax64") (return 0 0))
-^{:go/end 97} (go/func FEq64 [^uint64 a ^uint64 b] :results [bool uint32] (todo "FEq64") (return false 0))
-^{:go/end 98} (go/func FLt64 [^uint64 a ^uint64 b] :results [bool uint32] (todo "FLt64") (return false 0))
-^{:go/end 99} (go/func FLe64 [^uint64 a ^uint64 b] :results [bool uint32] (todo "FLe64") (return false 0))
-^{:go/end 100} (go/func FClass64 ^uint64 [^uint64 a] (todo "FClass64") 0)
 
-^{:go/end 102} (go/func FCvtWS [^uint32 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtWS") (return 0 0))
-^{:go/end 103} (go/func FCvtWUS [^uint32 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtWUS") (return 0 0))
-^{:go/end 104} (go/func FCvtLS [^uint32 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtLS") (return 0 0))
-^{:go/end 105} (go/func FCvtLUS [^uint32 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtLUS") (return 0 0))
-^{:go/end 106} (go/func FCvtWD [^uint64 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtWD") (return 0 0))
-^{:go/end 107} (go/func FCvtWUD [^uint64 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtWUD") (return 0 0))
-^{:go/end 108} (go/func FCvtLD [^uint64 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtLD") (return 0 0))
-^{:go/end 109} (go/func FCvtLUD [^uint64 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtLUD") (return 0 0))
+^{:go/end 82} (go/method emax ^int [^fpf t] (+ (- (.-emin t)) 1))
+^{:go/end 83} (go/method signBit ^uint64 [^fpf t] ^uint64 (<< 1 (- (.-bits t) 1)))
+^{:go/end 84} (go/method sign ^bool [^fpf t ^uint64 b] (!= (bit-and b (.signBit t)) 0))
+^{:go/end 85} (go/method exp ^uint64 [^fpf t ^uint64 b] (bit-and (>> b (.-fbits t)) (- ^uint64 (<< 1 (.-ebits t)) 1)))
+^{:go/end 86} (go/method frac ^uint64 [^fpf t ^uint64 b] (bit-and b (- ^uint64 (<< 1 (.-fbits t)) 1)))
+^{:go/end 87} (go/method isNaN ^bool [^fpf t ^uint64 b] (and (== (.exp t b) (- ^uint64 (<< 1 (.-ebits t)) 1)) (!= (.frac t b) 0)))
+^{:go/end 88} (go/method isSNaN ^bool [^fpf t ^uint64 b] (and (.isNaN t b) (== (bit-and (>> b (- (.-fbits t) 1)) 1) 0)))
+^{:go/end 89} (go/method isInf ^bool [^fpf t ^uint64 b] (and (== (.exp t b) (- ^uint64 (<< 1 (.-ebits t)) 1)) (== (.frac t b) 0)))
+^{:go/end 90} (go/method isZero ^bool [^fpf t ^uint64 b] (and (== (.exp t b) 0) (== (.frac t b) 0)))
+^{:go/end 91} (go/method isSubnormal ^bool [^fpf t ^uint64 b] (and (== (.exp t b) 0) (!= (.frac t b) 0)))
+^{:go/end 92} (go/method neg ^uint64 [^fpf t ^uint64 b] (bit-xor b (.signBit t)))
 
-^{:go/end 111} (go/func FCvtSW [^int32 a ^uint32 rm] :results [uint32 uint32] (todo "FCvtSW") (return 0 0))
-^{:go/end 112} (go/func FCvtSWU [^uint32 a ^uint32 rm] :results [uint32 uint32] (todo "FCvtSWU") (return 0 0))
-^{:go/end 113} (go/func FCvtSL [^int64 a ^uint32 rm] :results [uint32 uint32] (todo "FCvtSL") (return 0 0))
-^{:go/end 114} (go/func FCvtSLU [^uint64 a ^uint32 rm] :results [uint32 uint32] (todo "FCvtSLU") (return 0 0))
-^{:go/end 115} (go/func FCvtDW [^int32 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtDW") (return 0 0))
-^{:go/end 116} (go/func FCvtDWU [^uint32 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtDWU") (return 0 0))
-^{:go/end 117} (go/func FCvtDL [^int64 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtDL") (return 0 0))
-^{:go/end 118} (go/func FCvtDLU [^uint64 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtDLU") (return 0 0))
+^{:go/end 99} (go/method canonicalNaN ^uint64 [^fpf t]
+  (when (== (.-bits t) 32)
+    (return (conv uint64 NaN32)))
 
-^{:go/end 120} (go/func FCvtSD [^uint64 a ^uint32 rm] :results [uint32 uint32] (todo "FCvtSD") (return 0 0))
-^{:go/end 121} (go/func FCvtDS [^uint32 a ^uint32 rm] :results [uint64 uint32] (todo "FCvtDS") (return 0 0))
+  ^{:line 98} NaN64)
+
+
+^{:go/end 107} (go/method inf ^uint64 [^fpf t ^bool neg]
+  (let [b (<< (conv uint64 (- ^uint64 (<< 1 (.-ebits t)) 1)) (.-fbits t))]
+    (when neg
+      (set! b bit-or (.signBit t)))
+
+    ^{:line 106} b))
+
+
+^{:go/breaks [[4 113]] :go/end 114} (go/method zero ^uint64 [^fpf t ^bool neg]
+  (when neg
+    (return (.signBit t)))
+
+  0)
+
+
+
+^{:go/end 117} (go/method max "max is the largest finite value of the sign\n" ^uint64 [^fpf t ^bool neg] (- (.inf t neg) 1))
+
+
+
+(go/const ^{:val 3328 :doc "the exact values' precision: an FMA's addend at the largest exponent and its product at the smallest are exact at 3,200\nbits (a64i's)\n"} fpPrec 3328)
+
+^{:go/end 123} (go/func fpHP ^{:tag (* big/Float)} [] (.SetPrec (new big/Float) fpPrec))
+
+
+^{:go/end 138} (go/method exact "exact is a finite value as a big.Float, exactly (from its fields: no host arithmetic)\n" ^{:tag (* big/Float)} [^fpf t ^uint64 b]
+  (let [(values e f) (values (.exp t b) (.frac t b))
+      ^{:line 128} x (fpHP)]
+    (if (== e 0)
+      (.SetMantExp x (.SetUint64 x f) (- (.-emin t) (conv int (.-fbits t))))
+
+      (.SetMantExp x (.SetUint64 x (bit-or f ^uint64 (<< 1 (.-fbits t)))) (- (conv int e) (+ (- (.-emin t)) 1) (conv int (.-fbits t)))))
+
+    (when (.sign t b)
+      (.Neg x x))
+
+    ^{:line 137} x))
+
+
+
+^{:go/end 156} (go/method fromExact "fromExact is an exactly representable value's bits (r a value of the format, or a zero of the sign)\n" ^uint64 [^fpf t ^{:tag (* big/Float)} r ^bool neg]
+  (when (== (.Sign r) 0)
+    (return (.zero t neg)))
+
+  (let [a (.Abs (new big/Float) r)
+      ^{:line 146} mant (fpHP)
+      ^{:line 147} e (- (.MantExp a mant) 1) ; a = 2^e * m, 1 <= m < 2
+      ^{:line 148} b (.zero t neg)]
+    (when (< e (.-emin t))
+      ;; a subnormal: a multiple of 2^(emin - fbits)
+      (let [(values n _) (.Uint64 (.SetMantExp (new big/Float) a (- (conv int (.-fbits t)) (.-emin t))))]
+        (return (bit-or b n))))
+
+    (let [(values n _) (.Uint64 (.SetMantExp mant mant (+ (conv int (.-fbits t)) 1)))] ; 2^fbits <= n < 2^(fbits+1)
+      (bit-or b (<< (conv uint64 (+ e (.emax t))) (.-fbits t)) (bit-and n (- ^uint64 (<< 1 (.-fbits t)) 1))))))
+
+
+^{:go/end 170} (go/func bigMode ^big/RoundingMode [^uint32 rm]
+  (switch rm
+    (case [rmRTZ]
+      (return big/ToZero))
+    (case [rmRDN]
+      (return big/ToNegativeInf))
+    (case [rmRUP]
+      (return big/ToPositiveInf))
+    (case [rmRMM]
+      (return big/ToNearestAway)))
+
+  ^{:line 169} big/ToNearestEven)
+
+
+(go/var fpHalf (big/NewFloat 0.5))
+
+
+^{:go/end 200} (go/func fpRint "rint is v rounded to an integer by the mode, and whether it was inexact\n" [^{:tag (* big/Float)} v ^uint32 rm] :results [(* big/Int) bool]
+  (let [(values n _) (.Int v nil) ; towards zero
+      ^{:line 177} fr (.Sub (fpHP) v (.SetInt (fpHP) n))]
+    (when (== (.Sign fr) 0)
+      (return n false))
+
+    (let [neg (< (.Sign v) 0)
+        ^{:line 182} up false] ; away from zero by one
+      (switch rm
+        (case [rmRNE rmRMM]
+          (let [h (.Cmp (.Abs (fpHP) fr) fpHalf)]
+            (set! up (or (> h 0) ^:go/paren (and (== h 0) ^:go/paren (or (== rm rmRMM) (== (.Bit n 0) 1)))))))
+        (case [rmRUP]
+          (set! up (not neg)))
+        (case [rmRDN]
+          (set! up neg)))
+
+      (when up
+        (if neg
+          (.Sub n n (big/NewInt 1))
+
+          (.Add n n (big/NewInt 1))))
+
+
+      (return n true))))
+
+
+
+
+
+
+^{:go/end 235} (go/method round "round is the exact v (finite, non-zero) rounded to the format by the mode, and its flags: OF and NX when the rounded\nvalue's exponent exceeds the format's (infinity or the largest finite by the mode); UF when the result is tiny after\nrounding (v rounded to the format's precision with an unbounded exponent lies strictly between -2^emin and 2^emin) and\ninexact; NX when inexact.\n" [^fpf t ^{:tag (* big/Float)} v ^uint32 rm] :results [uint64 uint32]
+  (let [neg (.Signbit v)
+      ^{:line 208} u (.Set (.SetMode (.SetPrec (new big/Float) (+ (.-fbits t) 1)) (bigMode rm)) v)
+      ^{:line 209} ue (- (.MantExp u nil) 1)]
+    (when (> ue (.emax t))
+      (when (or (== rm rmRNE) (== rm rmRMM) ^:go/paren (and (== rm rmRUP) (not neg)) ^:go/paren (and (== rm rmRDN) neg))
+        (return (.inf t neg) (bit-or FlagOF FlagNX)))
+
+      (return (.max t neg) (bit-or FlagOF FlagNX)))
+
+    (when (>= (- (.MantExp v nil) 1) (.-emin t))
+      (let [^uint32 fl (zero uint32)]
+        (when (!= (.Acc u) big/Exact)
+          (set! fl FlagNX))
+
+        (return (.fromExact t u neg) fl)))
+
+    ;; below the normal range: a multiple of the least subnormal
+    (let [q (- (.-emin t) (conv int (.-fbits t)))
+        (values n inexact) (fpRint (.SetMantExp (fpHP) v (- q)) rm)
+        ^{:line 226} r (.SetMantExp (fpHP) (.SetInt (fpHP) n) q)
+        ^{:line 227 :tag uint32} fl (zero uint32)]
+      (when inexact
+        (set! fl FlagNX)
+        (when (< ue (.-emin t))
+          (set! fl bit-or FlagUF)))
+
+
+      (return (.fromExact t r neg) fl))))
+
+
+
+^{:go/end 243} (go/method rounded "rounded is round with an exact zero's sign: +0, or -0 when rounding down (an exact cancellation; IEEE 754 §6.3)\n" [^fpf t ^{:tag (* big/Float)} v ^uint32 rm] :results [uint64 uint32]
+  (when (== (.Sign v) 0)
+    (return (.zero t (== rm rmRDN)) 0))
+
+  (.round t v rm))
+
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; arithmetic on the format's bits
+
+
+^{:go/end 271} (go/method add "add is a + b (sub: a - b)\n" [^fpf t ^uint64 a ^uint64 b ^bool sub ^uint32 rm] :results [uint64 uint32]
+  (when (or (.isSNaN t a) (.isSNaN t b))
+    (return (.canonicalNaN t) FlagNV))
+
+  (when (or (.isNaN t a) (.isNaN t b))
+    (return (.canonicalNaN t) 0))
+
+  (when sub
+    (set! b (.neg t b)))
+
+  (let [(values ia ib sa sb) (values (.isInf t a) (.isInf t b) (.sign t a) (.sign t b))]
+    (switch
+      (case [(and ia ib (!= sa sb))]
+        (return (.canonicalNaN t) FlagNV))
+      (case [ia]
+        (return (.inf t sa) 0))
+      (case [ib]
+        (return (.inf t sb) 0))
+      (case [(and (.isZero t a) (.isZero t b) (== sa sb))]
+        (return (.zero t sa) 0)))
+
+    (.rounded t (.Add (fpHP) (.exact t a) (.exact t b)) rm)))
+
+
+
+^{:go/end 291} (go/method mul "mul is a * b\n" [^fpf t ^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32]
+  (when (or (.isSNaN t a) (.isSNaN t b))
+    (return (.canonicalNaN t) FlagNV))
+
+  (when (or (.isNaN t a) (.isNaN t b))
+    (return (.canonicalNaN t) 0))
+
+  (let [(values ia ib za zb s) (values (.isInf t a) (.isInf t b) (.isZero t a) (.isZero t b) (!= (.sign t a) (.sign t b)))]
+    (switch
+      (case [(or ^:go/paren (and ia zb) ^:go/paren (and za ib))]
+        (return (.canonicalNaN t) FlagNV))
+      (case [(or ia ib)]
+        (return (.inf t s) 0))
+      (case [(or za zb)]
+        (return (.zero t s) 0)))
+
+    (.round t (.Mul (fpHP) (.exact t a) (.exact t b)) rm)))
+
+
+
+^{:go/end 327} (go/method div "div is a / b\n" [^fpf t ^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32]
+  (when (or (.isSNaN t a) (.isSNaN t b))
+    (return (.canonicalNaN t) FlagNV))
+
+  (when (or (.isNaN t a) (.isNaN t b))
+    (return (.canonicalNaN t) 0))
+
+  (let [(values ia ib za zb s) (values (.isInf t a) (.isInf t b) (.isZero t a) (.isZero t b) (!= (.sign t a) (.sign t b)))]
+    (switch
+      (case [(or ^:go/paren (and ia ib) ^:go/paren (and za zb))]
+        (return (.canonicalNaN t) FlagNV))
+      (case [ia]
+        (return (.inf t s) 0))
+      (case [zb]
+        (return (.inf t s) FlagDZ))
+      (case [(or za ib)]
+        (return (.zero t s) 0)))
+
+    ;; the integer quotient of the significands shifted by k (more than fbits + 3 bits), with a sticky bit below it when
+    ;; the division leaves a remainder: rounding it is rounding the exact quotient
+    (let [(values ma ea) (.integral t a)
+        (values mb eb) (.integral t b)
+        ^{:line 316} k (+ (* 2 (.-fbits t)) 6)
+        (values q r) (.QuoRem (new big/Int) (.Lsh ma ma k) mb (new big/Int))]
+      (.Lsh q q 1)
+      (when (!= (.Sign r) 0)
+        (.SetBit q q 0 1))
+
+      (let [v (.SetMantExp (fpHP) (.SetInt (fpHP) q) (- ea eb (conv int k) 1))]
+        (when (!= (.sign t a) (.sign t b))
+          (.Neg v v))
+
+        (.round t v rm)))))
+
+
+
+^{:go/end 336} (go/method integral "integral is a finite non-zero value's magnitude as m * 2^e, m an integer\n" [^fpf t ^uint64 b] :results [(* big/Int) int]
+  (let [(values e f) (values (.exp t b) (.frac t b))]
+    (when (== e 0)
+      (return (.SetUint64 (new big/Int) f) (- (.-emin t) (conv int (.-fbits t)))))
+
+    (return (.SetUint64 (new big/Int) (bit-or f ^uint64 (<< 1 (.-fbits t)))) (- (conv int e) (.emax t) (conv int (.-fbits t))))))
+
+
+
+^{:go/end 370} (go/method sqrt "sqrt is the square root of a\n" [^fpf t ^uint64 a ^uint32 rm] :results [uint64 uint32]
+  (when (.isSNaN t a)
+    (return (.canonicalNaN t) FlagNV))
+
+  (when (.isNaN t a)
+    (return (.canonicalNaN t) 0))
+
+  (switch
+    (case [(.isZero t a)]
+      (return a 0))
+    (case [(.sign t a)]
+      (return (.canonicalNaN t) FlagNV))
+    (case [(.isInf t a)]
+      (return a 0)))
+
+  ;; a = m * 2^e with m an integer: the root of m * 2^(2k) for an even exponent, truncated to s, with a sticky bit
+  ;; below it when inexact (s has more than fbits + 3 bits, so the sticky bit decides only which side of s's neighbours
+  ;; the root lies on)
+  (let [(values m e) (.integral t a)]
+    (when (!= (bit-and e 1) 0)
+      (.Lsh m m 1)
+      (dec! e))
+
+    (let [^:const ^{:val 128} k 128]
+      (.Lsh m m (* 2 k))
+      (let [s (.Sqrt (new big/Int) m)]
+        (.Lsh s s 1)
+        (when (!= (.Cmp (.Mul (new big/Int) s s) (.Lsh (new big/Int) m 2)) 0)
+          (.SetBit s s 0 1))
+
+        (.round t (.SetMantExp (fpHP) (.SetInt (fpHP) s) (- (/ e 2) k 1)) rm)))))
+
+
+
+
+^{:go/end 407} (go/method fma "fma is (negProd ? -1 : 1) * a * b + (negAdd ? -1 : 1) * c, one rounding: fmadd (false, false), fmsub (false, true),\nfnmsub (true, false), fnmadd (true, true). The invalid product (infinity times zero) raises NV even when c is a quiet NaN.\n" [^fpf t ^uint64 a ^uint64 b ^uint64 c ^bool negProd ^bool negAdd ^uint32 rm] :results [uint64 uint32]
+  (let [(values ia ib za zb) (values (.isInf t a) (.isInf t b) (.isZero t a) (.isZero t b))]
+    (when (or ^:go/paren (and ia zb) ^:go/paren (and za ib))
+      (return (.canonicalNaN t) FlagNV))
+
+    (when (or (.isSNaN t a) (.isSNaN t b) (.isSNaN t c))
+      (return (.canonicalNaN t) FlagNV))
+
+    (when (or (.isNaN t a) (.isNaN t b) (.isNaN t c))
+      (return (.canonicalNaN t) 0))
+
+    (let [sp (!= (!= (.sign t a) (.sign t b)) negProd)
+        ^{:line 386} sc (!= (.sign t c) negAdd)
+        (values ic zc) (values (.isInf t c) (.isZero t c))]
+      (switch
+        (case [(and ^:go/paren (or ia ib) ic (!= sp sc))]
+          (return (.canonicalNaN t) FlagNV))
+        (case [(or ia ib)]
+          (return (.inf t sp) 0))
+        (case [ic]
+          (return (.inf t sc) 0))
+        (case [(and ^:go/paren (or za zb) zc (== sp sc))]
+          (return (.zero t sp) 0)))
+
+      (let [p (.Mul (fpHP) (.exact t a) (.exact t b))]
+        (when negProd
+          (.Neg p p))
+
+        (let [x (.exact t c)]
+          (when negAdd
+            (.Neg x x))
+
+          (.rounded t (.Add (fpHP) p x) rm))))))
+
+
+
+^{:go/end 419} (go/method less "less is a < b for values that are not NaNs, -0 below +0 (the total order on them)\n" ^bool [^fpf t ^uint64 a ^uint64 b]
+  (let [(values sa sb) (values (.sign t a) (.sign t b))]
+    (switch
+      (case [(!= sa sb)]
+        (return sa))
+      (case [sa]
+        (return (> a b))))
+
+    (< a b)))
+
+
+
+
+^{:go/end 441} (go/method minMax "minMax is fmin (minimumNumber) or fmax (maximumNumber): a NaN operand gives the other, two NaNs the canonical NaN, a\nsignalling NaN NV; -0 is below +0\n" [^fpf t ^uint64 a ^uint64 b ^bool max] :results [uint64 uint32]
+  (let [^uint32 fl (zero uint32)]
+    (when (or (.isSNaN t a) (.isSNaN t b))
+      (set! fl FlagNV))
+
+    (let [(values na nb) (values (.isNaN t a) (.isNaN t b))]
+      (switch
+        (case [(and na nb)]
+          (return (.canonicalNaN t) fl))
+        (case [na]
+          (return b fl))
+        (case [nb]
+          (return a fl)))
+
+      (when (!= (.less t a b) max)
+        (return a fl))
+
+      (return b fl))))
+
+
+
+^{:go/end 463} (go/method cmp "cmp is feq (op 0), flt (1), fle (2); feq is quiet (NV for a signalling NaN), flt and fle signal (NV for any NaN)\n" [^fpf t ^uint64 a ^uint64 b ^int op] :results [bool uint32]
+  (when (or (.isNaN t a) (.isNaN t b))
+    (when (or (!= op 0) (.isSNaN t a) (.isSNaN t b))
+      (return false FlagNV))
+
+    (return false 0))
+
+  (let [eq (or (== a b) ^:go/paren (and (.isZero t a) (.isZero t b)))
+      ^{:line 452} lt (and (not eq) (.less t a b))
+      ^{:line 453} r false]
+    (switch op
+      (case [0]
+        (set! r eq))
+      (case [1]
+        (set! r lt))
+      (default
+        (set! r (or lt eq))))
+
+    (return r 0)))
+
+
+
+
+^{:go/end 488} (go/method class "class is fclass: one bit of ten (0 -inf, 1 negative normal, 2 negative subnormal, 3 -0, 4 +0, 5 positive subnormal,\n6 positive normal, 7 +inf, 8 signalling NaN, 9 quiet NaN)\n" ^uint64 [^fpf t ^uint64 a]
+  (let [s (.sign t a)
+      ^{:line 469 :tag uint} i (zero uint)]
+    (switch
+      (case [(.isSNaN t a)]
+        (set! i 8))
+      (case [(.isNaN t a)]
+        (set! i 9))
+      (case [(.isInf t a)]
+        (set! i 7))
+      (case [(.isZero t a)]
+        (set! i 4))
+      (case [(.isSubnormal t a)]
+        (set! i 5))
+      (default
+        (set! i 6)))
+
+    (when (and s (<= i 7))
+      (set! i (- 7 i)))
+
+    ^uint64 (<< 1 i)))
+
+
+
+
+
+^{:go/end 526} (go/method toInt "toInt is fcvt.{w,wu,l,lu}: a rounded to an integer of `bits` width, signed or not, saturated with NV (a NaN and +inf\ngive the largest, -inf the least), NX when inexact; the result as the 64-bit register holds it (32-bit results\nsign-extended, wu's too)\n" [^fpf t ^uint64 a ^uint bits ^bool signed ^uint32 rm] :results [uint64 uint32]
+  (let [(values lo hi) (values (new big/Int) (new big/Int))]
+    (if signed (do
+        (.Neg lo (.Lsh lo (big/NewInt 1) (- bits 1)))
+        (.Sub hi (.Lsh hi (big/NewInt 1) (- bits 1)) (big/NewInt 1)))
+
+      (.Sub hi (.Lsh hi (big/NewInt 1) bits) (big/NewInt 1)))
+
+    (let [^{:tag (* big/Int)} n (zero (* big/Int))
+        ^{:line 502 :tag uint32} fl (zero uint32)]
+      (switch
+        (case [(or (.isNaN t a) ^:go/paren (and (.isInf t a) (not (.sign t a))))]
+          (set! (values n fl) (values hi FlagNV)))
+        (case [(.isInf t a)]
+          (set! (values n fl) (values lo FlagNV)))
+        (default
+          (let [^bool inexact (zero bool)]
+            (set! (values n inexact) (fpRint (.exact t a) rm))
+            (switch
+              (case [(< (.Cmp n lo) 0)]
+                (set! (values n fl) (values lo FlagNV)))
+              (case [(> (.Cmp n hi) 0)]
+                (set! (values n fl) (values hi FlagNV)))
+              (case [inexact]
+                (set! fl FlagNX))))))
+
+
+      (let [m (.Sub (new big/Int) (.Lsh (new big/Int) (big/NewInt 1) bits) (big/NewInt 1))
+          ^{:line 521} r (.Uint64 (.And (new big/Int) n m))]
+        (when (== bits 32)
+          (set! r (conv uint64 (conv int64 (conv int32 (conv uint32 r))))))
+
+        (return r fl)))))
+
+
+
+^{:go/end 545} (go/method fromInt "fromInt is fcvt.{s,d}.{w,wu,l,lu}: the register's low `bits` as a signed or unsigned integer, rounded to the format\n" [^fpf t ^uint64 x ^uint bits ^bool signed ^uint32 rm] :results [uint64 uint32]
+  (let [v (fpHP)]
+    (switch
+      (case [(and (== bits 32) signed)]
+        (.SetInt64 v (conv int64 (conv int32 (conv uint32 x)))))
+      (case [(== bits 32)]
+        (.SetUint64 v (conv uint64 (conv uint32 x))))
+      (case [signed]
+        (.SetInt64 v (conv int64 x)))
+      (default
+        (.SetUint64 v x)))
+
+    (when (== (.Sign v) 0)
+      (return 0 0))
+
+    (.round t v rm)))
+
+
+
+^{:go/end 560} (go/func fpConvert "convert is fcvt between the formats: a NaN the canonical NaN (NV for a signalling one), a value rounded\n" [^fpf from ^fpf to ^uint64 a ^uint32 rm] :results [uint64 uint32]
+  (switch
+    (case [(.isSNaN from a)]
+      (return (.canonicalNaN to) FlagNV))
+    (case [(.isNaN from a)]
+      (return (.canonicalNaN to) 0))
+    (case [(.isInf from a)]
+      (return (.inf to (.sign from a)) 0))
+    (case [(.isZero from a)]
+      (return (.zero to (.sign from a)) 0)))
+
+  (.round to (.exact from a) rm))
+
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the interface fpexec.go calls (rv7-core's skeleton): singles as their uint32 bits (unboxed by fpexec.go, boxed after),
+;; doubles as their uint64 bits, rm resolved (0-4), the flags raised returned
+
+^{:go/end 566} (go/func s32 [^uint64 r ^uint32 fl] :results [uint32 uint32] (return (conv uint32 r) fl))
+
+^{:go/end 568} (go/func FAdd32 [^uint32 a ^uint32 b ^uint32 rm] :results [uint32 uint32] (s32 (.add fmtS (conv uint64 a) (conv uint64 b) false rm)))
+^{:go/end 569} (go/func FSub32 [^uint32 a ^uint32 b ^uint32 rm] :results [uint32 uint32] (s32 (.add fmtS (conv uint64 a) (conv uint64 b) true rm)))
+^{:go/end 570} (go/func FMul32 [^uint32 a ^uint32 b ^uint32 rm] :results [uint32 uint32] (s32 (.mul fmtS (conv uint64 a) (conv uint64 b) rm)))
+^{:go/end 571} (go/func FDiv32 [^uint32 a ^uint32 b ^uint32 rm] :results [uint32 uint32] (s32 (.div fmtS (conv uint64 a) (conv uint64 b) rm)))
+^{:go/end 572} (go/func FSqrt32 [^uint32 a ^uint32 rm] :results [uint32 uint32] (s32 (.sqrt fmtS (conv uint64 a) rm)))
+^{:go/end 575} (go/func FMAdd32 [^uint32 a ^uint32 b ^uint32 c ^uint32 rm] :results [uint32 uint32]
+  (s32 (.fma fmtS (conv uint64 a) (conv uint64 b) (conv uint64 c) false false rm)))
+
+^{:go/end 578} (go/func FMSub32 [^uint32 a ^uint32 b ^uint32 c ^uint32 rm] :results [uint32 uint32]
+  (s32 (.fma fmtS (conv uint64 a) (conv uint64 b) (conv uint64 c) false true rm)))
+
+^{:go/end 581} (go/func FNMSub32 [^uint32 a ^uint32 b ^uint32 c ^uint32 rm] :results [uint32 uint32]
+  (s32 (.fma fmtS (conv uint64 a) (conv uint64 b) (conv uint64 c) true false rm)))
+
+^{:go/end 584} (go/func FNMAdd32 [^uint32 a ^uint32 b ^uint32 c ^uint32 rm] :results [uint32 uint32]
+  (s32 (.fma fmtS (conv uint64 a) (conv uint64 b) (conv uint64 c) true true rm)))
+
+^{:go/end 585} (go/func FMin32 [^uint32 a ^uint32 b] :results [uint32 uint32] (s32 (.minMax fmtS (conv uint64 a) (conv uint64 b) false)))
+^{:go/end 586} (go/func FMax32 [^uint32 a ^uint32 b] :results [uint32 uint32] (s32 (.minMax fmtS (conv uint64 a) (conv uint64 b) true)))
+^{:go/end 587} (go/func FEq32 [^uint32 a ^uint32 b] :results [bool uint32] (.cmp fmtS (conv uint64 a) (conv uint64 b) 0))
+^{:go/end 588} (go/func FLt32 [^uint32 a ^uint32 b] :results [bool uint32] (.cmp fmtS (conv uint64 a) (conv uint64 b) 1))
+^{:go/end 589} (go/func FLe32 [^uint32 a ^uint32 b] :results [bool uint32] (.cmp fmtS (conv uint64 a) (conv uint64 b) 2))
+^{:go/end 590} (go/func FClass32 ^uint64 [^uint32 a] (.class fmtS (conv uint64 a)))
+
+^{:go/end 592} (go/func FAdd64 [^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32] (.add fmtD a b false rm))
+^{:go/end 593} (go/func FSub64 [^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32] (.add fmtD a b true rm))
+^{:go/end 594} (go/func FMul64 [^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32] (.mul fmtD a b rm))
+^{:go/end 595} (go/func FDiv64 [^uint64 a ^uint64 b ^uint32 rm] :results [uint64 uint32] (.div fmtD a b rm))
+^{:go/end 596} (go/func FSqrt64 [^uint64 a ^uint32 rm] :results [uint64 uint32] (.sqrt fmtD a rm))
+^{:go/end 597} (go/func FMAdd64 [^uint64 a ^uint64 b ^uint64 c ^uint32 rm] :results [uint64 uint32] (.fma fmtD a b c false false rm))
+^{:go/end 598} (go/func FMSub64 [^uint64 a ^uint64 b ^uint64 c ^uint32 rm] :results [uint64 uint32] (.fma fmtD a b c false true rm))
+^{:go/end 599} (go/func FNMSub64 [^uint64 a ^uint64 b ^uint64 c ^uint32 rm] :results [uint64 uint32] (.fma fmtD a b c true false rm))
+^{:go/end 600} (go/func FNMAdd64 [^uint64 a ^uint64 b ^uint64 c ^uint32 rm] :results [uint64 uint32] (.fma fmtD a b c true true rm))
+^{:go/end 601} (go/func FMin64 [^uint64 a ^uint64 b] :results [uint64 uint32] (.minMax fmtD a b false))
+^{:go/end 602} (go/func FMax64 [^uint64 a ^uint64 b] :results [uint64 uint32] (.minMax fmtD a b true))
+^{:go/end 603} (go/func FEq64 [^uint64 a ^uint64 b] :results [bool uint32] (.cmp fmtD a b 0))
+^{:go/end 604} (go/func FLt64 [^uint64 a ^uint64 b] :results [bool uint32] (.cmp fmtD a b 1))
+^{:go/end 605} (go/func FLe64 [^uint64 a ^uint64 b] :results [bool uint32] (.cmp fmtD a b 2))
+^{:go/end 606} (go/func FClass64 ^uint64 [^uint64 a] (.class fmtD a))
+
+
+^{:go/end 609} (go/func FCvtWS "the conversions to an integer: the register's value (a 32-bit result sign-extended, WU's too) and the flags\n" [^uint32 a ^uint32 rm] :results [uint64 uint32] (.toInt fmtS (conv uint64 a) 32 true rm))
+^{:go/end 610} (go/func FCvtWUS [^uint32 a ^uint32 rm] :results [uint64 uint32] (.toInt fmtS (conv uint64 a) 32 false rm))
+^{:go/end 611} (go/func FCvtLS [^uint32 a ^uint32 rm] :results [uint64 uint32] (.toInt fmtS (conv uint64 a) 64 true rm))
+^{:go/end 612} (go/func FCvtLUS [^uint32 a ^uint32 rm] :results [uint64 uint32] (.toInt fmtS (conv uint64 a) 64 false rm))
+^{:go/end 613} (go/func FCvtWD [^uint64 a ^uint32 rm] :results [uint64 uint32] (.toInt fmtD a 32 true rm))
+^{:go/end 614} (go/func FCvtWUD [^uint64 a ^uint32 rm] :results [uint64 uint32] (.toInt fmtD a 32 false rm))
+^{:go/end 615} (go/func FCvtLD [^uint64 a ^uint32 rm] :results [uint64 uint32] (.toInt fmtD a 64 true rm))
+^{:go/end 616} (go/func FCvtLUD [^uint64 a ^uint32 rm] :results [uint64 uint32] (.toInt fmtD a 64 false rm))
+
+
+^{:go/end 619} (go/func FCvtSW "the conversions from an integer\n" [^int32 a ^uint32 rm] :results [uint32 uint32] (s32 (.fromInt fmtS (conv uint64 a) 32 true rm)))
+^{:go/end 622} (go/func FCvtSWU [^uint32 a ^uint32 rm] :results [uint32 uint32]
+  (s32 (.fromInt fmtS (conv uint64 a) 32 false rm)))
+
+^{:go/end 623} (go/func FCvtSL [^int64 a ^uint32 rm] :results [uint32 uint32] (s32 (.fromInt fmtS (conv uint64 a) 64 true rm)))
+^{:go/end 624} (go/func FCvtSLU [^uint64 a ^uint32 rm] :results [uint32 uint32] (s32 (.fromInt fmtS a 64 false rm)))
+^{:go/end 625} (go/func FCvtDW [^int32 a ^uint32 rm] :results [uint64 uint32] (.fromInt fmtD (conv uint64 a) 32 true rm))
+^{:go/end 626} (go/func FCvtDWU [^uint32 a ^uint32 rm] :results [uint64 uint32] (.fromInt fmtD (conv uint64 a) 32 false rm))
+^{:go/end 627} (go/func FCvtDL [^int64 a ^uint32 rm] :results [uint64 uint32] (.fromInt fmtD (conv uint64 a) 64 true rm))
+^{:go/end 628} (go/func FCvtDLU [^uint64 a ^uint32 rm] :results [uint64 uint32] (.fromInt fmtD a 64 false rm))
+
+
+^{:go/end 631} (go/func FCvtSD "the conversions between the formats\n" [^uint64 a ^uint32 rm] :results [uint32 uint32] (s32 (fpConvert fmtD fmtS a rm)))
+^{:go/end 632} (go/func FCvtDS [^uint32 a ^uint32 rm] :results [uint64 uint32] (fpConvert fmtS fmtD (conv uint64 a) rm))
