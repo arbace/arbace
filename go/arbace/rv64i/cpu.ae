@@ -1,0 +1,486 @@
+(in-ns 'go.arbace.rv64i) (go/file "cpu.go" :imports [
+
+
+    ^{:line 4} [fmt "fmt"]
+    ^{:line 5} [os "os"]
+    ^{:line 6} [strings "strings"]
+    ^{:line 7} [time "time"]
+
+    ^{:line 9} [crt "arbace/crt"]
+    ^{:line 10} [emu "arbace/emu"]])
+
+
+
+(go/const "Signals rv64i raises (Linux's numbers).\n"
+  ^{:line 15} [^{:val 4} SIGILL 4]
+  ^{:line 16} [^{:val 5} SIGTRAP 5]
+  ^{:line 17} [^{:val 7} SIGBUS 7]
+  ^{:line 18} [^{:val 11} SIGSEGV 11])
+
+
+
+(go/type CPU "CPU is one RISC-V hart in user mode (a thread of the process) over the frame's address space and kernel.\n" (struct
+    ^{:line 23 :tag (array 32 uint64)} X ; x0 reads 0, its writes dropped
+    ^{:line 24 :tag (array 32 uint64)} F ; f0-f31, 64 bits each: a single-precision value NaN-boxed (the upper 32 bits ones)
+    ^{:line 25 :tag uint64} PC
+
+    ^{:line 27 :tag uint32 :doc "FCSR is fcsr: fflags (bits 0-4: NX, UF, OF, DZ, NV) and frm (bits 5-7)\n"} FCSR
+    ^{:line 28 :tag time/Time} t0
+    ^{:line 29 :tag (* emu/AS)} AS
+    ^{:line 30 :tag (* emu/Kernel)} K
+
+
+
+    ^{:line 34 :tag bool :doc "the LR/SC reservation: an address and size an LR reserved, cleared by an SC, an exception's return (a system call's,\nthe quantum's) and a signal's delivery, as Linux's trap return clears it (a dangling reservation broken by its SC)\n"} resValid
+    ^{:line 35 :tag uint64} resAddr
+    ^{:line 36 :tag uint64} resSize
+
+
+    ^{:line 39 :tag (map uint64 (* Inst)) :doc "Forms, when set, are the instructions by address (eval: the forms laid out); the bytes are not decoded then\n"} Forms
+    ^{:line 40 :tag (map uint64 string)} FormErr
+
+
+    ^{:line 43 :tag (map uint64 (* codePage)) :doc "the decoded instructions by page (an entry a halfword, each checked against the bytes at every fetch: a store into\ncode, or fence.i, needs nothing more); fpage the page of the last fetch plus 1, fgen the address space's Gen then\n"} pages
+    ^{:line 44 :tag uint64} fpage
+    ^{:line 45 :tag uint64} fgen
+    ^{:line 46 :tag (slice byte)} fbytes
+    ^{:line 47 :tag (* codePage)} fents
+
+    ^{:line 49 :tag uint64 :doc "Steps is the instructions executed (instret; cycle counts the same, one an instruction)\n"} Steps
+
+
+    ^{:line 52 :tag bool :doc "the end\n"} Done
+    ^{:line 53 :tag int} Code
+    ^{:line 54 :tag int} Signal
+    ^{:line 55 :tag string} Reason
+    ^{:line 56 :tag uint64} FaultAddr
+    ^{:line 57 :tag (map string uint64)} Cover
+    ^{:line 58 :tag int} Pid
+
+    ^{:line 60 :tag int :doc "Tid is the thread's id (the main thread's is Pid)\n"} Tid
+
+
+
+    ^{:line 64 :tag (* proc) :doc "the threads' and signals' state, rv7-emu's (signal.go, thread.go): the process's shared part, the thread's mask,\nalternate stack, pending signals, the signals delivered and ignored, its task in crt's scheduler\n"} P
+    ^{:line 65 :tag uint64} SigMask
+    ^{:line 66 :tag uint64} AltSP
+    ^{:line 67 :tag uint64} AltSize
+    ^{:line 68 :tag uint64} AltFlags
+    ^{:line 69 :tag uint64} Pending
+    ^{:line 70 :tag (array 65 sigInfo)} pendInfo
+    ^{:line 71 :tag (slice Delivery)} Delivered
+    ^{:line 72 :tag (slice int)} Ignored
+    ^{:line 73 :tag (* crt/Task)} task
+    ^{:line 74 :tag bool} threaded
+    ^{:line 75 :tag bool} exited
+
+
+    ^{:line 78 :tag (func [^uint64 n ^{:tag (array 6 uint64)} args] [int64 bool]) :doc "SysHook, when set, answers a system call first: its result and true, or false to perform it\n"} SysHook
+
+    ^{:line 80 :tag uint64 :doc "LastSys is the last system call's number, SysX0 its result\n"} LastSys
+    ^{:line 81 :tag uint64} SysX0
+
+    ^{:line 83 :tag (* Inst) :doc "Last is the last instruction executed\n"} Last
+
+    ^{:line 85 :tag bool :doc "stop after a system call\n"} StopAtSys
+    ^{:line 86 :tag bool} SysDone))
+
+
+(go/type cached (struct
+    ^{:line 90 :tag uint32} w
+    ^{:line 91 :tag Inst} in
+    ^{:line 92 :tag string} r))
+
+
+
+(go/type codePage "codePage is a page's decoded instructions by the halfword's index in the page (nil: not decoded yet).\n" (struct
+    ^{:line 97 :tag (array 2048 (* cached))} ents))
+
+
+
+^{:go/end 105} (go/func New "New is a CPU at entry with the stack pointer sp.\n" ^{:tag (* CPU)} [^{:tag (* emu/AS)} as ^{:tag (* emu/Kernel)} k ^uint64 entry ^uint64 sp]
+  (let [c (addr (lit CPU :AS as :K k :PC entry :pages (lit (map uint64 (* codePage))) :t0 (time/Now)))]
+    (aset (.-X c) 2 sp)
+    ^{:line 104} c))
+
+
+
+^{:go/end 113} (go/method Status "Status is the process's exit status: its code, or 128 and the signal that ended it.\n" ^int [^{:tag (* CPU)} c]
+  (when (!= (.-Signal c) 0)
+    (return (+ 128 (.-Signal c))))
+
+  (.-Code c))
+
+
+^{:go/end 117} (go/method raise [^{:tag (* CPU)} c ^int sig ^string reason]
+  (set! (values (.-Done c) (.-Signal c) (.-Reason c)) (values true sig reason)))
+
+
+
+
+
+(go/var (values ^{:tag string :doc "the injected faults (RV64I_INJECT=FAMILY:FLAG, the negative controls): after each instruction of the family, (x) the\ndestination register's lowest bit flipped, (f) fflags' NV flipped, (r) an SC that should succeed fails (the reservation\ndropped first: any family)\n"} injFamily ^string injFlag))
+
+
+^{:go/end 132} (go/func Inject "Inject sets the injected fault from \"FAMILY:FLAG\".\n" ^error [^string s]
+  ^{:go/breaks [4]} (let [(values f g ok) (strings/Cut s ":")]
+    (when (or (not ok) (!= (len g) 1) (not (strings/Contains "xfr" g)))
+      (return (fmt/Errorf "RV64I_INJECT: FAMILY:x|f|r, not %q" s)))
+
+    (set! (values injFamily injFlag) (values f g))
+    nil))
+
+
+^{:go/end 140} (go/func init []
+  (when [s (os/Getenv "RV64I_INJECT")] (!= s "")
+    (when [err (Inject s)] (!= err nil)
+      (fmt/Fprintln os/Stderr "rv64i:" err))))
+
+
+
+
+^{:go/end 154} (go/method inject [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (!= (.Family in) injFamily)
+    (return))
+
+  (switch injFlag
+    (case ["x"]
+      (when (and (!= (.-Rd in) 0) (writesX (.-Op in)))
+        (set! (aget (.-X c) (.-Rd in)) bit-xor 1)))
+
+    (case ["f"]
+      (set! (.-FCSR c) bit-xor 16))))
+
+
+
+
+^{:go/end 159} (go/func half "half is the halfword at pc's page offset o of the page b.\n" ^uint32 [^{:tag (slice byte)} b ^uint64 o]
+  (bit-or (conv uint32 (aget b o)) (<< (conv uint32 (aget b (+ o 1))) 8)))
+
+
+
+
+^{:go/end 223} (go/method Fetch "Fetch is the instruction at pc: from the forms (eval) or decoded from the bytes (AOT), with the signal and reason when\nthere is none. A 32-bit instruction may cross into the next page.\n" [^{:tag (* CPU)} c ^uint64 pc] :results [(* Inst) int string]
+  (set! (.-FaultAddr c) pc)
+  (when (!= (bit-and pc 1) 0)
+    (return nil SIGBUS ":pc-alignment"))
+
+  (when (!= (.-Forms c) nil)
+    (when (== (bit-and (.Perm (.-AS c) pc) emu/PermX) 0)
+      (return nil SIGSEGV ":fetch"))
+
+    (let [(values in ok) (aget (.-Forms c) pc)]
+      (when (not ok)
+        (return nil SIGILL ":code-as-data no form at this address"))
+
+      (when (== (.-Op in) OpInvalid)
+        (return nil SIGILL (aget (.-FormErr c) pc)))
+
+      (return in 0 "")))
+
+  (let [pg (bit-and-not pc 4095)]
+    (when (or (!= (.-fpage c) (+ pg 1)) (!= (.-fgen c) (.-Gen (.-AS c))))
+      (let [b (.ExecPage (.-AS c) pc)]
+        (when (== b nil)
+          (set! (.-fpage c) 0)
+          (return nil SIGSEGV ":fetch"))
+
+        (let [cp (aget (.-pages c) pg)]
+          (when (== cp nil)
+            (set! cp (new codePage))
+            (aset (.-pages c) pg cp))
+
+          (set! (values (.-fpage c) (.-fgen c) (.-fbytes c) (.-fents c)) (values (+ pg 1) (.-Gen (.-AS c)) b cp)))))
+
+    (let [o (bit-and pc 4095)
+        ^{:line 196} w (half (.-fbytes c) o)]
+      (when (== (bit-and w 3) 3)
+        (if (== o 4094)
+          (let [nb (.ExecPage (.-AS c) (+ pc 2))]
+            (when (== nb nil)
+              (set! (.-FaultAddr c) (+ pc 2))
+              (return nil SIGSEGV ":fetch"))
+
+            (set! w bit-or (<< (half nb 0) 16)))
+
+          (set! w bit-or (<< (half (.-fbytes c) (+ o 2)) 16))))
+
+
+      (let [e (aget (.-ents (.-fents c)) (>> o 1))]
+        (when (and (!= e nil) (== (.-w e) w))
+          (when (!= (.-r e) "")
+            (return nil SIGILL (.-r e)))
+
+          (return (addr (.-in e)) 0 ""))
+
+        (let [(values in r) (Decode w pc)
+            ^{:line 217} ne (addr (lit cached w in r))]
+          (aset (.-ents (.-fents c)) (>> o 1) ne)
+          (when (!= r "")
+            (return nil SIGILL r))
+
+          (return (addr (.-in ne)) 0 ""))))))
+
+
+
+
+^{:go/end 255} (go/method Step "Step executes one instruction; false when the process has ended. A synchronous fault is given to signal.go's signalled\n(a handler's delivery), and the pending signals the thread does not block are delivered at the instruction's end.\n" ^bool [^{:tag (* CPU)} c]
+  (when (.-Done c)
+    (return false))
+
+  (let [pc (.-PC c)
+      (values in sig r) (.Fetch c pc)]
+    (when (== in nil)
+      (.raise c sig r)
+      (.signalled c pc true)
+      (return (not (.-Done c))))
+
+    (set! (.-Last c) in)
+    (inc! (.-Steps c))
+    (when (!= (.-Cover c) nil)
+      (inc! (aget (.-Cover c) (+ (.Name in) " " (.Family in)))))
+
+    (.exec c in)
+    (aset (.-X c) 0 0)
+    (when (.-Done c)
+      (.signalled c pc false))
+
+    (when (and (!= injFamily "") (not (.-Done c)))
+      (.inject c in))
+
+    (when (and (!= (.-Pending c) 0) (not (.-Done c)))
+      (.deliverPending c))
+
+    (not (.-Done c))))
+
+
+
+
+^{:go/end 267} (go/method Run "Run executes until the process ends (its threads in turn: thread.go's run; another thread's end of the process raised\nwhere the main thread waits taken by ended), then the kernel's End (the shared file mappings written back).\n" [^{:tag (* CPU)} c]
+  (defer (.End (.-K c)))
+  (defer (^{:go/end 265} (fn []
+        (when [r (recover)] (!= r nil)
+          (.ended c r)))))
+
+
+  (.run c))
+
+
+
+^{:go/breaks [[6 277]] :go/end 278} (go/method RunToSys "RunToSys executes until a system call has been made (true) or the process ended (false).\n" ^bool [^{:tag (* CPU)} c]
+  (set! (.-SysDone c) false)
+  (while (not (.-SysDone c))
+    (when (not (.Step c))
+      (return false)))
+
+
+  true)
+
+
+
+^{:go/end 285} (go/method setX "setX writes x[r] (x0's writes dropped).\n" [^{:tag (* CPU)} c ^uint8 r ^uint64 v]
+  (when (!= r 0)
+    (aset (.-X c) r v)))
+
+
+
+^{:go/end 290} (go/method segv [^{:tag (* CPU)} c ^uint64 addr]
+  (set! (.-FaultAddr c) addr)
+  (.raise c SIGSEGV (fmt/Sprintf ":segv %#x" addr)))
+
+
+
+^{:go/end 296} (go/method segvW "segvW is segv for a write (the store/AMO access fault's; signal.go's si_code tells them apart by Reason)\n" [^{:tag (* CPU)} c ^uint64 addr]
+  (set! (.-FaultAddr c) addr)
+  (.raise c SIGSEGV (fmt/Sprintf ":segv-w %#x" addr)))
+
+
+
+^{:go/end 305} (go/method load "load reads n bytes at addr (any alignment: Linux emulates a misaligned scalar access).\n" [^{:tag (* CPU)} c ^uint64 addr ^int n] :results [uint64 bool]
+  (let [(values v ok) (.Read (.-AS c) addr n)]
+    (when (not ok)
+      (.segv c (.-FaultAddr (.-AS c))))
+
+    (return v ok)))
+
+
+^{:go/breaks [[4 312]] :go/end 313} (go/method store ^bool [^{:tag (* CPU)} c ^uint64 addr ^int n ^uint64 v]
+  (when (not (.Write (.-AS c) addr n v))
+    (.segvW c (.-FaultAddr (.-AS c)))
+    (return false))
+
+  true)
+
+
+
+
+^{:go/breaks [[5 323]] :go/end 324} (go/method aligned "aligned is the atomics' rule: an AMO, LR or SC whose address is not a multiple of its size is SIGBUS (Linux emulates\nmisaligned scalar accesses, never an atomic's).\n" ^bool [^{:tag (* CPU)} c ^uint64 addr ^uint64 n]
+  (when (!= (bit-and addr (- n 1)) 0)
+    (set! (.-FaultAddr c) addr)
+    (.raise c SIGBUS (fmt/Sprintf ":alignment %#x" addr))
+    (return false))
+
+  true)
+
+
+
+
+^{:go/end 330} (go/method clearReservation "clearReservation is an exception's return (a system call's, the quantum's, a signal's delivery): the LR/SC reservation\ndropped, as Linux's trap return breaks it.\n" [^{:tag (* CPU)} c]
+  (set! (.-resValid c) false))
+
+
+
+(go/var ^{:tag bool :doc "strace, from RV64I_STRACE (set, not empty), prints each system call to stderr: the thread, its name and arguments, a0 after\n"} strace (!= (os/Getenv "RV64I_STRACE") ""))
+
+
+^{:go/end 341} (go/method tid "tid is the thread's id: Tid, else (the main thread) Pid\n" ^int [^{:tag (* CPU)} c]
+  (when (!= (.-Tid c) 0)
+    (return (.-Tid c)))
+
+  (.-Pid c))
+
+
+
+^{:go/end 361} (go/method ecall "the system call (ecall), traced when strace is set; the exception and its return clear the reservation\n" [^{:tag (* CPU)} c]
+  (.clearReservation c)
+  (when (not strace)
+    (.sysCall c)
+    (set! (.-SysX0 c) (aget (.-X c) 10))
+    (return))
+
+  (let [n (aget (.-X c) 17)
+      ^{:line 352} args (lit (array 6 uint64) (aget (.-X c) 10) (aget (.-X c) 11) (aget (.-X c) 12) (aget (.-X c) 13) (aget (.-X c) 14) (aget (.-X c) 15))
+      (values s _) (emu/SyscallRV64 (conv int n))]
+    (.sysCall c)
+    (set! (.-SysX0 c) (aget (.-X c) 10))
+    (let [r (fmt/Sprintf "%#x" (aget (.-X c) 10))]
+      (when (.-Done c)
+        (set! r (fmt/Sprintf "(the end: status %d)" (.Status c))))
+
+      (fmt/Fprintf os/Stderr "rv64i: [%d] %s(%d) %#x %#x %#x %#x %#x %#x = %s at %#x\n" (.tid c) (.-Name s) n (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4) (aget args 5) r (- (.-PC c) 4)))))
+
+
+
+(go/const ^{:val 18446744073709551578N :doc "enosys is -ENOSYS as a0 holds it.\n"} enosys (bit-not (conv uint64 37)))
+
+
+^{:go/end 430} (go/method sysCall "the system call: a7 the number, a0-a5 the arguments, a0 the result (Linux's riscv64 ABI: the generic table)\n" [^{:tag (* CPU)} c]
+  (let [n (aget (.-X c) 17)
+      ^{:line 369} args (lit (array 6 uint64) (aget (.-X c) 10) (aget (.-X c) 11) (aget (.-X c) 12) (aget (.-X c) 13) (aget (.-X c) 14) (aget (.-X c) 15))]
+    (set! (.-LastSys c) n)
+    (set! (.-SysDone c) true)
+    (when (!= (.-SysHook c) nil)
+      (when [(values r ok) ((.-SysHook c) n args)] ok
+        (aset (.-X c) 10 (conv uint64 r))
+        (return)))
+
+
+    (when [(values r ok) (.poll c n args)] ok
+      (aset (.-X c) 10 (conv uint64 r))
+      (return))
+
+    (let [(values s ok) (emu/SyscallRV64 (conv int n))]
+      (when (not ok)
+        (aset (.-X c) 10 enosys)
+        (return))
+
+      (switch (.-Name s)
+        (case ["rt_sigaction"]
+          (aset (.-X c) 10 (conv uint64 (.sigaction c (aget args 0) (aget args 1) (aget args 2) (aget args 3))))
+          (return))
+        (case ["rt_sigprocmask"]
+          (aset (.-X c) 10 (conv uint64 (.sigprocmask c (aget args 0) (aget args 1) (aget args 2) (aget args 3))))
+          (return))
+        (case ["sigaltstack"]
+          (aset (.-X c) 10 (conv uint64 (.sigaltstack c (aget args 0) (aget args 1))))
+          (return))
+        (case ["clone"]
+          ;; riscv64's clone(flags, stack, ptid, tls, ctid) (the generic order, arm64's)
+          (aset (.-X c) 10 (conv uint64 (.clone c (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4))))
+          (return))
+        (case ["rt_sigreturn"]
+          (.sigreturn c)
+          (return))
+        (case ["clone3" "execve" "rseq" "set_robust_list"]
+          (aset (.-X c) 10 enosys)
+          (return))
+        (case ["exit"]
+          (when (.threadExit c (conv int (bit-and (aget args 0) 255)))
+            (return)))
+
+        (case ["kill" "tkill" "tgkill"]
+          (aset (.-X c) 10 (conv uint64 (.kill c (.-Name s) args)))
+          (return))
+        (case ["getpid"]
+          (aset (.-X c) 10 (conv uint64 (.-Pid c)))
+          (return))
+        (case ["gettid"]
+          (aset (.-X c) 10 (conv uint64 (.tid c)))
+          (return))
+        (case ["newfstatat" "fstat"]
+          (aset (.-X c) 10 (conv uint64 (.statGeneric c (.-Name s) args)))
+          (return)))
+
+      (let [(values r exit) (.SyscallByName (.-K c) s (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4) (aget args 5))]
+        (when (!= exit nil)
+          (set! (values (.-Done c) (.-Code c)) (values true (.-Code exit)))
+          (return))
+
+        (aset (.-X c) 10 (conv uint64 r))))))
+
+
+(go/const ^{:val 14} eFAULT 14)
+
+
+
+
+^{:go/end 476} (go/method statGeneric "statGeneric is newfstatat and fstat with asm-generic's 128-byte struct stat (riscv64's, arm64's): crt's x86-64 call\n(newfstatat 262, fstat 5) fills its 144-byte layout in one mapping at the buffer, else 16 bytes before it, else below the\nstack pointer, those bytes kept and put back; the fields then move to the generic places at the buffer (a64i's statA64).\n" ^int64 [^{:tag (* CPU)} c ^string name ^{:tag (array 6 uint64)} args]
+  (let [(values i n) (values 2 (conv int64 262))]
+    (when (== name "fstat")
+      (set! (values i n) (values 1 5)))
+
+    (let [buf (aget args i)
+        ^{:line 443 :tag uint64} lo (zero uint64)
+        ^{:line 444} ok false]
+      (range [_ at (lit (slice uint64) buf (- buf 16) (bit-and-not (- (aget (.-X c) 2) 4096) 15))]
+        (when [sl (.Slab (.-M (.-AS c)) at)] (and (!= sl nil) (not (.-RO sl)) (>= (.End sl) (+ at 144)))
+          (set! (values lo ok) (values at true))
+          (break)))
+
+
+      (when (not ok)
+        (return (- eFAULT)))
+
+      (let [(values keep _) (.ReadBytes (.-AS c) lo 144)
+          ^{:line 455} writable (.Probe (.-AS c) buf 128)]
+        (aset args i lo)
+        (let [r (.Syscall (.-Sys (.-K c)) n (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4) (aget args 5))
+            (values x _) (.ReadBytes (.-AS c) lo 144)]
+          (.WriteBytes (.-AS c) lo keep)
+          (when (< r 0)
+            (return r))
+
+          (when (not writable)
+            (return (- eFAULT)))
+
+          (let [y (make (slice byte) 128)]
+            (copy (subslice y 0 16) (subslice x 0 16))
+            (copy (subslice y 16 20) (subslice x 24 28))
+            (copy (subslice y 20 24) (subslice x 16 20))
+            (copy (subslice y 24 32) (subslice x 28 36))
+            (copy (subslice y 32 40) (subslice x 40 48))
+            (copy (subslice y 48 60) (subslice x 48 60))
+            (copy (subslice y 64 120) (subslice x 64 120))
+            (.WriteBytes (.-AS c) buf y)
+            ^{:line 475} r))))))
+
+
+
+
+(go/const ^{:val 10000000 :doc "TimebaseHz is the time CSR's frequency: 10 MHz, a choice (a riscv64 Linux reads it from the device tree's\ntimebase-frequency; QEMU's virt board's is 10 MHz).\n"} TimebaseHz 10000000)
+
+
+
+^{:go/end 487} (go/method Time "Time is the time CSR: the time since the CPU's origin plus 1000 s (as crt's CLOCK_MONOTONIC counts) at TimebaseHz; it\nnever goes back.\n" ^uint64 [^{:tag (* CPU)} c]
+  (let [ns (conv uint64 (.Nanoseconds (+ (time/Since (.-t0 c)) (* 1000 time/Second))))]
+    (/ ns 100)))
