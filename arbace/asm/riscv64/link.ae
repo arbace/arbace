@@ -18,6 +18,12 @@
   linked for good. `--no-relax` (:no-relax) drops R_RISCV_RELAX and R_RISCV_TPREL_ADD as lld's scan does: the alignment's
   padding is still shrunk.
 
+  The relaxation's result for riscv64's eval (RVS48 (b), RVS80; arbace.asm.riscv64.eval): with the option :layout, the layout
+  also holds :relax, each relaxed input section's relocations ([FILE SECTION] {:offsets :orig :deltas :types}: their offsets and
+  types in the object, the cumulative deletions after each, the new types by index), from which the eval places its
+  placeholders and rewrites their forms; and the option :call-rd (fn [FILE SECTION OFFSET]: a call's jalr's rd, or nil) gives
+  relaxCall the link register an eval object's zero placeholder does not hold.
+
   STT_GNU_IFUNC (RV9, RVS71 (a); Relocations.cpp's handleNonPreemptibleIfunc): arbace.asm.link gives each referenced IFUNC an
   IPLT entry (write-iplt!), a .got.plt slot and an R_RISCV_IRELATIVE in .rela.dyn with __rela_iplt_start/_end; a call reaches the
   entry (target-value's :plt-pc, the relaxation's :iplt-va), a directly referenced IFUNC is canonical (the entry's address).
@@ -378,7 +384,8 @@
                     (18 19) (if-not (relaxable? rs kk)
                               0
                               (let [lim (if (< pass 4) 6 (- cur delta))
-                                    rd (bits (r32 d (+ off 4)) 11 7)
+                                    ;; (the jalr's rd: the bytes', else, for an eval object's zero placeholder, the eval's MCInst's)
+                                    rd (long (or (when-let [f (:call-rd opts)] (f fi i off)) (bits (r32 d (+ off 4)) 11 7)))
                                     disp (- (long (va (symref (:sym r)) a)) loc)]
                                 (cond (and (>= lim 6) rvc (int-n? disp 12) (= rd 0)) (do (.put types kk 45) (.put writes kk 0xa001) 6)
                                       (and (>= lim 4) (int-n? disp 21)) (do (.put types kk 17) (.put writes kk (bit-or 0x6f (bit-shift-left rd 7))) 4)
@@ -482,6 +489,15 @@
                         (:relocs o))]
            (assoc o :sections secs :relocs relocs
                   :symbols (vec (map-indexed (fn [si s] (assoc s :value (aget vs (int si)) :size (aget zs (int si)))) (:symbols o))))))))
+
+(defn- relax-result
+  "The passes' result by section, as the layout's :relax hands it to riscv64's eval: [FILE SECTION] {:offsets [OFFSET...]
+  :orig [TYPE...] (the relocations in scanSection's order, their offsets and types in the object) :deltas [CUMULATIVE...] (the
+  bytes deleted up to and with each, lld's relocDeltas) :types {INDEX TYPE} (relocTypes: R_RISCV_JAL or R_RISCV_RVC_JUMP for a
+  call, R_RISCV_RELAX for a removed instruction, GPREL_*/X0REL_* for a rebased one)}."
+  [st]
+  (into {} (for [[k {:keys [rels ^longs deltas types]}] (:secs st)]
+             [k {:offsets (mapv #(long (:offset %)) rels) :orig (mapv #(long (:type %)) rels) :deltas (vec deltas) :types @types}])))
 
 (declare link* link-relocatable merge-attributes)
 
@@ -663,7 +679,9 @@
                         (and changed (>= pass 29)) {:error "address assignment did not converge"}
                         changed (let [Lk (link/link (with (objects-now objs st false)) (assoc opts :probe true :layout true))]
                                   (if (:layout Lk) (recur (inc pass) (:layout Lk)) Lk))
-                        :else (link/link (with (objects-now objs st true)) (dissoc opts :probe))))))))))))))
+                        :else (let [r (link/link (with (objects-now objs st true)) (dissoc opts :probe))]
+                                ;; (the relaxation's result for riscv64's eval: each relaxed section's relocations, deletions and new types)
+                                (cond-> r (:layout r) (assoc-in [:layout :relax] (relax-result st))))))))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; -r: a relocatable output (lld's relocatable link: the input sections by name, their relocations copied with the symbols

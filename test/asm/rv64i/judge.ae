@@ -2,8 +2,8 @@
   "rv64i's check's judge (RV7; test/asm/rv64i/check.bash): each program's two runs (AOT: its bytes decoded; eval: its forms
   lowered) by its stated verdict (arbace.asm.link/verdict: `# exit:`, `# stdout:`), the two runs equal, its forms check whole;
   the controls, each of which must fail; the coverage (the instructions the AOT runs executed among those rv64i claims).
-  Held to test/asm/rv64i/known.edn (written by --record): every program's row as recorded, every instruction executed when
-  recorded executed still."
+  Held to test/asm/rv64i/known.edn (written by --record; --relax's known-relax.edn, --no-relax's known-no-relax.edn): every
+  program's row as recorded, every instruction executed when recorded executed still."
   (:require [arbace.asm.link :as link]
             [arbace.string :as str]))
 
@@ -44,15 +44,21 @@
     (case kind
       ("inject" "tmp-missing") (if-let [r (run-of work subj (str "inject-" id))] (if (meets? r (link/verdict (slurp src))) "same" "differs") "left")
       "eval-inject" (if-let [r (run-of work subj (str "inject-" id))] (if (= r (run-of work subj "aot")) "same" "differs") "left")
-      "forms" (if-let [fc (slurp? (str work "/" subj ".forms-" id))] (if (forms-ok fc) "same" "differs") "left")
+      ("forms" "relax-blind-forms") (if-let [fc (slurp? (str work "/" subj ".forms-" id))] (if (forms-ok fc) "same" "differs") "left")
+      ;; (--relax: the eval laid out blind to the relaxation, its run held to the relaxed AOT run)
+      "relax-blind-run" (if-let [r (run-of work subj (str "blind-" id))] (if (= r (run-of work subj "aot")) "same" "differs") "left")
       "verdict" (if-let [r (run-of work subj "aot")] (if (meets? r (link/verdict (slurp (str d "/" ref ".s")))) "same" "differs") "left")
       "eval-verdict" (if-let [r (run-of work subj "eval")] (if (meets? r (link/verdict (slurp (str d "/" ref ".s")))) "same" "differs") "left"))))
 
-(defn main [work d record partial]
+(defn main
+  "The judgment of WORK's runs (bin/rv64i check): `known-file` the record's file in `d` (known.edn; --relax's known-relax.edn,
+  --no-relax's known-no-relax.edn), `ctl-files` the controls' files (controls.txt; --relax's with controls-relax.txt)."
+  [work d record partial & [known-file ctl-files]]
   (let [names (for [l (str/split-lines (slurp (str work "/list"))) :when (seq l)] (str/split l #"\t"))
         rows (into (sorted-map) (for [[n src] names] [n (row work src n)]))
         ran (set (keys rows))
-        ctls (for [l (str/split-lines (slurp (str d "/controls.txt")))
+        ctls (for [cf (if (seq ctl-files) (str/split ctl-files #"\s+") ["controls.txt"])
+                   l (str/split-lines (slurp (str d "/" cf)))
                    :let [t (str/split (str/trim l) #"\s+")]
                    :when (and (= 4 (count t)) (not (str/starts-with? (first t) "#")))]
                t)
@@ -60,7 +66,7 @@
         couts (into (sorted-map) (for [c ctls] [(first c) (control work d c)]))
         claimed (set (map #(first (str/split % #" ")) (str/split-lines (slurp (str work "/claimed.txt")))))
         executed (into (sorted-set) (for [l (str/split-lines (or (slurp? (str work "/executed.txt")) "")) :when (seq l)] (first (str/split l #" "))))
-        known-path (str d "/known.edn")
+        known-path (str d "/" (if (seq known-file) known-file "known.edn"))
         known (when-let [s (slurp? known-path)] (read-string s))
         fails (volatile! 0)
         fail! (fn [& xs] (vswap! fails inc) (println (apply str "FAIL: rv64i check: " xs)))]
@@ -78,7 +84,8 @@
     (println (str "rv64i check: coverage: " (count executed) " of " (count claimed) " claimed instructions executed"))
     (if (seq record)
       (do (spit known-path
-                (str ";; rv64i's check's record (bin/rv64i check --record; test/asm/rv64i/judge.ae): each program's result, the controls'\n"
+                (str ";; rv64i's check's record (bin/rv64i check" (case known-file "known-relax.edn" " --relax" "known-no-relax.edn" " --no-relax" "")
+                     " --record; test/asm/rv64i/judge.ae): each program's result, the controls'\n"
                      ";; outcomes and the instructions (rv64i claimed's names) the AOT runs executed. Written by the check, never by hand.\n"
                      (pr-str {:programs rows :controls couts :executed (vec executed)}) "\n"))
           (println "rv64i check: recorded" known-path))

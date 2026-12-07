@@ -1317,16 +1317,21 @@
 
 (defn build-tests
   "Each NAME<tab>PATH of LIST: its sources assembled and linked into WORK/NAME; WORK/build.tsv: NAME RESULT DETAIL (built,
-  else the class of what failed), WORK/want.tsv: NAME EXIT STDOUT-HEX."
-  [lst work musl & [arch]]
-  (let [assemble (case arch
+  else the class of what failed), WORK/want.tsv: NAME EXIT STDOUT-HEX. riscv64's `mode` \"relax\" or \"no-relax\": assembled with
+  +relax and linked by arbace.asm.riscv64.link relaxed or with --no-relax (RVS48 (b))."
+  [lst work musl & [arch mode]]
+  (let [;; (RVS48 (b): riscv64's link mode, "relax" or "no-relax": assembled with +relax, linked by arbace.asm.riscv64.link with
+        ;; its relaxation, or --no-relax)
+        relax (when (and (= arch "riscv64") (#{"relax" "no-relax"} mode)) mode)
+        assemble (case arch
                    "arm64" (requiring-resolve 'arbace.asm.arm64.obj/assemble-file)
                    ;; RV7: riscv64's programs as RV64GC (rv64i's, arbace.asm.riscv64.dgen/mattr), linker relaxation off (llvm-mc's
                    ;; default without +relax)
                    "riscv64" (let [f (requiring-resolve 'arbace.asm.riscv64.obj/assemble-file)
                                    mattr @(requiring-resolve 'arbace.asm.riscv64.dgen/mattr)]
-                               (fn [s] (f s {:mattr mattr})))
+                               (fn [s] (f s {:mattr (if relax (conj mattr "+relax") mattr)})))
                    (requiring-resolve 'arbace.asm.amd64.obj/assemble-file))
+        link (if relax (fn [objs] ((rv-fn "link") objs {:no-relax (= relax "no-relax")})) link)
         rows (for [l (str/split-lines (slurp lst)) :when (seq l)] (str/split l #"\t"))
         res (vec (for [[n p] rows]
                    (let [v (verdict (slurp p))
@@ -1447,7 +1452,7 @@
                          (str n "\t" (str/join " " objs) "\n")))))))
 
 (defn -main
-  "link OUT OBJ...: the executable written (exit 1 with the class); build LIST WORK MUSL; verdicts WORK; control WORK SUBJECT
+  "link OUT OBJ...: the executable written (exit 1 with the class); build LIST WORK MUSL [ARCH [MODE]]; verdicts WORK; control WORK SUBJECT
   REFERENCE."
   [verb & args]
   (case verb
@@ -1458,7 +1463,7 @@
                (write-bytes out bs)
                (do (binding [*out* *err*] (println (str "repr-asm link: " (if (:error r) (str "error: " (:error r)) (str (name (:unsupported r)) ": " (:what r))))))
                    (System/exit 1))))
-    "build" (let [[lst work musl arch] args] (binding [*arch* (case arch "arm64" aarch64 "riscv64" riscv64 *arch*)] (build-tests lst work musl arch)))
+    "build" (let [[lst work musl arch mode] args] (binding [*arch* (case arch "arm64" aarch64 "riscv64" riscv64 *arch*)] (build-tests lst work musl arch mode)))
     "verdicts" (apply verdicts args)
     "control" (println (apply control args))
     "compare" (apply compare-exes args)
