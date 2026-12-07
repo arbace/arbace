@@ -2294,3 +2294,109 @@ run again on rv64i (pass), `--verify` holds.
   not written; llvm-tblgen, llvm-mc and ld.lld run only by hand (`table oracle`, `lld-objects`). (a) write them in
   `test/gate/crops/asm-oracle.edn` beside arm64's; (b) leave them by hand. *Recommended: (a)*: the oracle tier is where the crop's
   agreement with LLVM's own tools is seen again at each tag.
+
+## As built: RV7, the Linux layer's fixes (612) (2026-12-07; branch `rv7-crt`, from mac/asm-rv-1207 7dd78c2e4)
+
+The Mac's review 612 of rv64i's Linux layer (`queue:reports/612-review-rv64i-linux.md` on `/root/arbace-mac.git`, at `45646a0d9`)
+found three faults in the layer rv64i shares with a64i and x86i (`go/arbace/emu`, `go/arbace/crt`) and with C's ci (crt is ci's
+runtime). The user decided on 2026-12-07 each as 612 recommends: F1 (a), F2 (a), F3 (a), and the lows fixed where small and clearly
+right. crt is embedded in the executable, so this moves `gate_key` (accepted by the user). The review's probes were on the Mac; they
+were written again here as Go programs, each failing before the fix (the drivers of `7dd78c2e4`) and passing after, on rv64i and a64i.
+
+### What was built
+
+| file | what |
+|---|---|
+| `go/arbace/crt/syscall.ae` | F1: `doRead`/`doWrite` (read, readv, write, writev) of a description whose host call may block (`mayBlock`: a pipe, a terminal, a socket; a regular file, a directory or a stream in memory never), while the program has several threads, run on a goroutine of their own (`startIO`, `ioOp`) into or from a private buffer, the ops on one host object in the order the threads asked (`ioTail`); the thread waits as the poller's waits do (`awaitIO`: `Yield`, else a real wait of 200 µs); a read a signal interrupts returns -ERESTARTSYS, its op kept on the description (`pend`) for the restarted or the next read (`takeRead`); a write is not interrupted (a choice). F2: nanosleep, clock_nanosleep (with rem) and pselect6 interrupted: EINTR. F3: fchmod 91, fchown 93, fchdir 81, truncate 76, statfs 137, fstatfs 138 (x86-64's numbers, crt's). `Sys.SyncIO` (the injected fault of F1's controls), `ClockNs` (the wall clocks for emu's timers) |
+| `go/arbace/crt/sched.ae` | F2: `Task.Intr`, `Sys.Interrupt` (a waiting task made runnable, as Linux's `signal_wake_up`), `ClearInterrupt`; `futexWait` -EINTR when timed, -ERESTARTSYS (`ERestartSys`, 512) when not; `sleep` returns the time left and whether it was interrupted |
+| `go/arbace/crt/sys_linux.ae`, `sys_other.ae` | `hostStatfs` (the 120-byte struct statfs, x86-64's and the generic 64-bit layout alike; the descriptor through `SyscallConn`); ENOSYS on TamaGo |
+| `go/arbace/emu/arm64.ae` | the table's new rows: statfs 43, fstatfs 44, truncate 45, fchdir 50, fchmod 52, fchown 55, getitimer 102, setitimer 103, timer_create 107, timer_gettime 108, timer_getoverrun 109, timer_settime 110, timer_delete 111 (riscv64 and arm64 alike: `bin/rv64i linux-check` holds each to musl's and Go's numbers, 98 calls) |
+| `go/arbace/emu/timers.ae` | F3: `Timers`, the itimers and the POSIX timers of a machine's process (SIGEV_SIGNAL, SIGEV_NONE, SIGEV_THREAD_ID; TIMER_ABSTIME; overruns), `Due` at a thread's quantum |
+| `go/arbace/rv64i/{cpu,signal,thread}.ae` | `pend` (a signal made pending, the target's wait interrupted), `restartable`/`restartCall` (pc back at the ecall, a0 its first argument), `deliver` turning a restart into the restart or -EINTR by SA_RESTART, `deliverPending` restarting a call whose signals were all ignored; the poller's `epollWait` EINTR; a signal sent while a thread waited its turn delivered before its next instruction; `timers`, `timerTick`; L1, L2, L3; the injected faults `syncio`, `nointr`, `nof3` |
+| `go/arbace/a64i/{cpu,signal,thread}.ae` | the same for arm64 (pc back at the svc, x0); its comment calling the late signal "a delay, which Linux allows" corrected (612 F2); the injected faults `y`, `i`, `3` (`A64I_INJECT=sys:y`, ...) |
+| `test/asm/rv64i-go/{pipewait,sigwait,allthreads,fileops,cpuprof}/` | the probes, `want.txt` each from their linux/amd64 runs (`bin/rv64i go-check --native-only --record`) |
+| `test/asm/a64i-go/{pipewait,sigwait,allthreads,fileops,cpuprof}/` | the same programs and wants for a64i (on the M2, `bin/a64i go-check` also runs them natively against these wants) |
+| `test/asm/controls-rv64i-go.txt` (go-5 to go-9), `controls-a64i-go.txt` (u612-go-1 to -5) | each probe under the fault that undoes its fix, judged by its own want: must fail |
+
+### The fixes and their probes
+
+- **F1 (pipewait).** A goroutine reads an `os.Pipe` while main ticks three times, then writes; then a goroutine writes 1 MiB into a pipe
+  nobody reads yet while main ticks, then drains it. Before: no output, killed at the 40 s timeout, on rv64i and a64i (the reader's host
+  read held the baton). After: the ten lines of Linux's run. Control: under `syncio` (`sys:y`) the program hangs again. Only a run with
+  several threads takes the new path, so x86i (one thread) and every single-threaded ci program are as before.
+- **F2 (sigwait, allthreads).** sigwait: tgkill(SIGUSR1) 200 ms into a 3 s nanosleep, clock_nanosleep, timed FUTEX_WAIT and epoll_pwait
+  on a locked thread, then into an untimed FUTEX_WAIT. Before: `err=none early=false` for the sleeps, the timed futex and epoll waits ran
+  out, and the untimed wait's handler ran only after its wake. After: EINTR, early, handled, rem not zero; the untimed wait handled while
+  it waits and restarted (SA_RESTART), returning only after its wake. allthreads: `syscall.AllThreadsSyscall` (getpid, getppid) with
+  four idle locked threads: before, killed at the timeout (the caller spinning in sched_yield); after, `true true` twice. Control: under
+  `nointr` (`sys:i`) both fail again. Linux's rule, as modelled: a handler interrupting nanosleep, clock_nanosleep, a timed futex wait,
+  epoll_pwait or pselect6 gives EINTR whatever SA_RESTART says; an untimed futex wait, a pipe's read and a blocking eventfd read are
+  ERESTARTSYS, restarted after a handler with SA_RESTART, else EINTR, and restarted silently when no handler runs (an ignored signal, a
+  fatal one ends the process). rt_sigreturn's own a0 is never taken for a restart.
+- **F3 (fileops, cpuprof).** fileops: `File.Chmod`, `File.Chown`, `os.Truncate` (and of a directory, EISDIR), `syscall.Statfs`,
+  `Fstatfs`, `File.Chdir` (and of a file, ENOTDIR). Before: ENOSYS from each. cpuprof: `pprof.StartCPUProfile` over a busy 1.5 s, the
+  profile's samples counted from its protocol buffer. Before: `false`; after: `true` (8 SIGPROFs on rv64i: the CPU clock counts
+  instructions, a nanosecond each, a choice, so a busy wall second on rv64i is tens of milliseconds of CPU). Control: under `nof3`
+  (`sys:3`) both fail again.
+
+### The lows
+
+- **L1 fixed** (rv64i, a64i): sigaltstack takes SS_AUTODISARM (and SS_ONSTACK as mode 0, as Linux's do_sigaltstack), reports it back
+  in ss_flags; a delivery onto the alternate stack with it disables the stack (Linux's `__save_altstack`), and rt_sigreturn's uc_stack
+  restores it with its flag.
+- **L2 documented** (rv64i): `threadExit`'s doc states the choice a64i's states (the main thread's exit with others alive ends the process).
+- **L3 fixed** (rv64i, a64i): an eventfd read of a zero counter without EFD_NONBLOCK waits as epollWait waits (a signal: ERESTARTSYS),
+  EFD_SEMAPHORE reads 1 and takes 1; a write of 2^64-1 is EINVAL.
+- **L4 left** (proposal RVS86): a process-directed signal every thread blocks stays in the calling thread's pending set; a shared set
+  changes both machines' delivery and the kill path, and nothing Go or the checks run depends on it.
+
+### Left, and why
+
+- A blocking **write** is not interrupted (a signal waits for its end): interrupting it would need the write's bytes taken back or its
+  partial count reported, and a restart that knows the write it repeats. A thread blocked writing a full pipe keeps AllThreadsSyscall
+  waiting until the write ends (RVS87).
+- **poll and ppoll** still report every descriptor ready (crt's model): a musl program that polls a pipe then reads it now waits in the
+  read without stopping the other threads, which F1 asked; a real readiness is RVS87's other half.
+- **The CPU clocks**: emu's timers count instructions, while crt's clock_gettime(CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID)
+  answers the wall time since the start (RVS88).
+- **A wall-clock timer** (ITIMER_REAL, a CLOCK_MONOTONIC timer) is looked at every quantum of a running thread: with every thread
+  waiting its signal waits for one to run (musl's `alarm` then `pause` would not wake).
+- **musl's signal waits** (rt_sigsuspend 133, rt_sigpending 136, rt_sigtimedwait 137, rt_sigqueueinfo 138) remain ENOSYS (RVS89); musl's
+  SIGEV_THREAD timers need rt_sigtimedwait.
+- A timer's siginfo carries its si_code alone (no si_timerid, si_overrun, si_value: Go reads the code only).
+
+### The checks (no regression)
+
+On the drivers of this branch, on this host (the load at times above 100: another agent's builds and the Rust ticket's):
+- `bin/rv64i go-check`: 15 of 15 programs (the ten of before and the five probes), each also native on linux/amd64; 13 controls fail
+  as they must (go-5 to go-9 new). `--record-results` wrote the five rows into `test/asm/rv64i-go-results-riscv64.edn`; `bin/reap
+  --record` (riscv64's eval cell 1,251 to 1,256 passes) and `bin/crops-score --record` (`test/crops/scores.edn`) followed.
+- `bin/rv64i linux-check`: 98 system calls by name, every number musl's and Go's; its 6 data controls and 2 program controls fail as they must.
+- `bin/rv64i check`: ok, 21 controls; `bin/rv64i synth .tmp/synth --run`: 80 runs, 0 failing.
+- `bin/rv64i goroot-check --jobs 8` (whole): 1,144 of 1,179 pass, the rest `{:not-riscv64 5, :one-process 19, :speed 11}` as recorded,
+  its 4 controls failing; 5 min.
+- `bin/a64i go-check`: 15 of 15 programs, 13 controls (u612-go-1 to -5 new); `bin/a64i check --essential`: eval and AOT 113 of 113, 64
+  controls judged and the slice-foreign one failing; `bin/a64i table-check`: goi's checker over crt, emu and a64i in linux/arm64, no error.
+- x86i: `bin/repr-asm x86i-check` (whole, the `x86i-check` step's): 46 of 46 programs meet their verdicts and the CPU's runs, decoded,
+  lockstep-equal in the sys and step modes, loaded as Linux loads them; its controls fail as they must.
+- ci, on its light path (`tools/cirun` built from this crt; the gate's `c-check-essential` and `c-aot-essential` run on stage 0 and Go
+  alone, so no gate build was needed or made): `bin/ci check --only test/c/essential-check.txt` passed every program but
+  `compcert/fft.c`, which timed out at a load of 118 (twice, the second alone); run again alone at a load of 50 it passes (42 s), as the
+  base `7dd78c2e4`'s cirun does (a single-threaded program: no new path is taken); its controls differ as they must.
+  `bin/ci check --aot --only test/c/essential-aot.txt`: 10 of 10 pass, 4 controls.
+
+### Proposals
+
+- **RVS86 L4, the process-wide pending set.** (a) a shared pending set beside each thread's, kill's process-directed signals into it and
+  `deliverPending` taking from it (Linux's `shared_pending`), in rv64i and a64i: about half a day with a probe (a signal every thread
+  blocks, unblocked by another thread); (b) record it as a divergence. Recommended: (b) until a program needs it (Go never blocks a
+  signal in every thread; musl's sigwait, which would, waits on RVS89).
+- **RVS87 The interruptible write and poll's readiness.** (a) a pipe's write kept as a pending op like a read's (the restarted write
+  answered from it) and poll/ppoll asking a pipe's readiness of the host (a zero-timeout poll of the host descriptor); (b) leave both,
+  recorded. Recommended: (b) now, (a) with RVS89.
+- **RVS88 The CPU clocks.** (a) rv64i and a64i answer clock_gettime and clock_getres of CLOCK_PROCESS_CPUTIME_ID and
+  CLOCK_THREAD_CPUTIME_ID from the instructions (emu's timers' clock), so a program's CPU time and its timers agree; (b) keep crt's wall
+  time. Recommended: (a), small (an hour).
+- **RVS89 musl's signal waits.** (a) rt_sigsuspend, rt_sigpending, rt_sigtimedwait and rt_sigqueueinfo in rv64i and a64i over F2's model
+  (a wait crt's Interrupt ends; rt_sigsuspend's mask swapped and restored at the handler's return); (b) leave them ENOSYS. Recommended: (a)
+  when a C program on the machines needs them (the C crop's riscv64 programs, RV12).
