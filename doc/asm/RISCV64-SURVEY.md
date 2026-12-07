@@ -3065,3 +3065,5 @@ were seen to fail when a control was altered. The `:na` and `:budget` classes st
 - **RVS116.** clang's five dropped flags and the `{ target fpic }` selector. (a) As built: dropped and recorded; (b) treat any
   dropped flag as a class of its own.
 - **RVS117.** R3's key is the native link record, not ref-gcc15's `:no-build`. (a) As built; (b) both must hold.
+
+**Decided (the user, 2026-12-07):** RVS114 (a), RVS115 (a), RVS116 (a) and RVS117 (a), all as built.

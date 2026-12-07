@@ -36882,3 +36882,13 @@ doc/asm/RISCV64-SURVEY.md, "As built: RV9+, the torture's flags and libgcc".
 **Score.** asm-riscv64 completeness went from 98.71% to 98.81% (meant 99.50% to 99.51%); maturity and independence stay at 100%.
 
 **Proposals RVS114-RVS117** are open for the user's decision.
+
+## 2026-12-07: RVS114-RVS117 decided (branch rv100-torture)
+
+The user decided RVS114 (a), RVS115 (a), RVS116 (a) and RVS117 (a), all as built:
+- clang's link_error rows are n/a under R3;
+- the libc-interposition runs are n/a under R4;
+- clang's dropped flags and the `{ target fpic }` rule stay recorded in the manifests;
+- R3 is keyed on the native link record.
+
+The survey section "As built: RV9+, the torture's flags and libgcc" records the decision.
