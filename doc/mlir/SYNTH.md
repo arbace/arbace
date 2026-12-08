@@ -5,7 +5,9 @@ MLIR ops, whose expected outputs are computed from each op's definition at llvmo
 mliri (doc/mlir/MLIRI.md) as the Integration programs are, by their own CHECK lines. The corpus asks mliri what the Integration
 tests do not: every edge value of every width, every predicate, the corner cases of the lowerings mliri ports. Track S of queue
 633, built 2026-12-08 (start 14:29:49Z; the corpus generated at 15:11:16Z, the record written at 15:12:17Z, by the files' times)
-on `mlir2-S-synth` from `mlir2-1208` 94eed29a9. AOT (m2g, track N) will run the same programs against the same CHECK lines.
+on `mlir2-S-synth` from `mlir2-1208` 94eed29a9. S2 (started 15:40:50Z by the board, on `mlir2-S-synth` 489f27ad5) added the AOT
+level (each program compiled by m2g, built and run, its run equal to its eval run: "The AOT level"), four families (scf,
+arith-casts, vector-shape, memref-views), f8E8M0FNU (DECISION 633-S10) and index's cmp a program a predicate: 566 programs.
 
 ## The commands
 
@@ -15,6 +17,9 @@ on `mlir2-S-synth` from `mlir2-1208` 94eed29a9. AOT (m2g, track N) will run the 
 | `bin/repr-mlir synth gen --check` (`make mlir-synth-check`) | writes into `.tmp/mlir-synth/gen` and compares with the committed corpus byte for byte (`diff -r`) |
 | `bin/repr-mlir synth eval` (`make mlir-synth-eval`) | runs every program through mliri and judges it against `test/mlir/synth-results.edn`, the classes and the controls |
 | `bin/repr-mlir synth eval --record` (`make mlir-synth-eval-record`) | the same, writing `test/mlir/synth-results.edn` |
+| `bin/repr-mlir synth eval --only LIST` | the programs LIST names (paths under `test/mlir/synth`, one a line) alone, judged against their rows: a row not run is no difference, no broken-rule control runs |
+| `bin/repr-mlir synth eval --aot` (`make mlir-synth-aot`) | the AOT level: every program compiled by m2g and run, judged by its CHECK lines and against its eval run, against `test/mlir/synth-aot-results.edn`, `test/mlir/divergences-synth-aot.edn` and `test/mlir/controls-synth-aot.edn` (`--only LIST` as eval's) |
+| `bin/repr-mlir synth eval --aot --record` (`make mlir-synth-aot-record`) | the same, writing `test/mlir/synth-aot-results.edn` |
 
 `eval` reuses mliri's harness: `arbace.mlir.mliri`'s `prepare` reads each program with repr/mlir and writes its generic print and
 its runs (the list is `@test/mlir/synth/PATH` a line, the checkout's paths), `bin/repr-mlir eval build`'s driver
@@ -23,11 +28,12 @@ its runs (the list is `@test/mlir/synth/PATH` a line, the checkout's paths), `bi
 `--match-full-lines`). mliri's own judge is not used: its beside, semantics and floats rows need the Integration source. Work in
 `.tmp/mlir-synth/`. No edit to `arbace/mlir/mliri.ae` or mliri's Go forms.
 
-Files: the generator `arbace/mlir/synth.ae` (verbs `gen`, `list`, `broken`, `judge`) over `arbace/mlir/synth/num.ae` (the values),
-`prog.ae` (a program's text), `arith.ae`, `math.ae`, `index.ae`, `complex.ae`, `vector.ae`, `memref.ae` (the families);
-`bin/lib/repr-mlir/synth.bash`; `test/mlir/synth/`, `test/mlir/synth-results.edn`, `test/mlir/divergences-synth.edn`,
-`test/mlir/controls-synth.edn`. All under the crop's paths (`bin/lib/version.bash`'s `arbace_crop_paths`: `arbace/mlir/*`,
-`bin/lib/repr-mlir/*`; `test/mlir/` outside every key).
+Files: the generator `arbace/mlir/synth.ae` (verbs `gen`, `list`, `broken`, `judge`, `aot-controls`, `judge-aot`) over
+`arbace/mlir/synth/num.ae` (the values), `prog.ae` (a program's text), `arith.ae`, `math.ae`, `index.ae`, `complex.ae`, `vector.ae`,
+`memref.ae`, and since S2 `scf.ae`, `casts.ae`, `vshape.ae`, `mviews.ae`, `e8m0.ae` (the families); `bin/lib/repr-mlir/synth.bash`;
+`test/mlir/synth/`, `test/mlir/synth-results.edn`, `test/mlir/divergences-synth.edn`, `test/mlir/controls-synth.edn`, and the AOT
+level's `test/mlir/synth-aot-results.edn`, `test/mlir/divergences-synth-aot.edn`, `test/mlir/controls-synth-aot.edn`. All under the
+crop's paths (`bin/lib/version.bash`'s `arbace_crop_paths`: `arbace/mlir/*`, `bin/lib/repr-mlir/*`; `test/mlir/` outside every key).
 
 ## How the values are computed
 
@@ -49,7 +55,7 @@ Files: the generator `arbace/mlir/synth.ae` (verbs `gen`, `list`, `broken`, `jud
   (`Parser::parseFloatFromIntegerLiteral`), so that no literal is rounded by the reader.
 
 A generated case is a value the definition fixes. The values were never taken from mliri's output; mliri agreed on 456 of 459
-programs, and its three disagreements are its bugs (below).
+programs at S's record, its three disagreements its bugs, and on 548 of 566 at S2's, its 18 disagreements six bugs (below).
 
 ## The print formats (at the pin)
 
@@ -62,7 +68,7 @@ programs, and its three disagreements are its bugs (below).
   (APFloatWrappers.cpp:83-90: `%lg` of `convertToDouble`).
 - `vector.print str "..."`: the string without a newline (each printed value follows its label on the same line).
 - `printMemref*` (RunnerUtils.h:44-63 `printMemRefMetaData`, 143-203 `MemRefDataPrinter`, 218-240 `printMemRef`;
-  RunnerUtils.cpp:21-218 the entry points): `Unranked Memref ` (or `Memref ` for the ranked `printMemref1dF32` ...), `base@ =
+  RunnerUtils.cpp:88-220 the entry points): `Unranked Memref ` (or `Memref ` for the ranked `printMemref1dF32` ...), `base@ =
   0x...` (matched by `{{.*}}`), `rank = R offset = O sizes = [...] strides = [...] data =` and a newline, then `[` before each
   dimension, `, ` between elements, a newline after a row's `, ` when the dimension is above 1, R - dim + 1 spaces before each but
   the first, `]` after; a rank-0 memref `[x]`. Ported as `arbace.mlir.synth.memref/memref-lines`. A literal `[[` in a CHECK line
@@ -74,17 +80,24 @@ Each program is `func.func @main()` printing labelled lines; its header comments
 (file:line at llvmorg-23.1.5), its RUN lines are the pipeline MLIR's tools would run (mliri runs the program at its own level,
 MLS11 (a)). Counts at the record: programs, CHECK lines, printed values (vector lanes and scalars).
 
-| family | programs | CHECK lines | values | mliri passes |
-| --- | ---: | ---: | ---: | ---: |
-| arith-int | 166 | 3,212 | 22,156 | 166 |
-| arith-float | 71 | 654 | 12,377 | 71 |
-| arith-smallfloat | 120 | 1,150 | 19,165 | 120 |
-| math | 46 | 171 | 2,469 | 46 |
-| index | 23 | 346 | 3,560 | 22 |
-| complex | 12 | 302 | 4,000 | 10 |
-| vector | 19 | 376 | 727 | 19 |
-| memref-scf | 2 | 75 | 75 | 2 |
-| total | 459 | 6,286 | 64,529 | 456 |
+| family | programs | CHECK lines | values | eval passes | AOT passes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| arith-int | 166 | 3,212 | 22,156 | 166 | 166 |
+| arith-float | 71 | 654 | 12,377 | 71 | 71 |
+| arith-smallfloat | 126 | 1,174 | 22,184 | 122 | 122 |
+| math | 46 | 171 | 2,469 | 46 | 46 |
+| index | 32 | 346 | 3,560 | 22 | 22 |
+| complex | 12 | 302 | 4,000 | 10 | 10 |
+| vector | 19 | 376 | 727 | 19 | 19 |
+| memref-scf | 2 | 75 | 75 | 2 | 2 |
+| scf | 59 | 333 | 2,346 | 59 | 59 |
+| arith-casts | 18 | 611 | 13,693 | 18 | 18 |
+| vector-shape | 10 | 323 | 4,284 | 9 | 9 |
+| memref-views | 5 | 401 | 401 | 4 | 4 |
+| total | 566 | 7,978 | 88,272 | 548 | 548 |
+
+At S's record: 459 programs (arith-smallfloat 120, index 23, the four S2 families absent), 6,286 CHECK lines, 64,529 values,
+456 passing. Values count a CHECK line's comma-separated items when it prints a vector, else 1 (a memref's data line 1).
 
 The same after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12-08, the driver rebuilt at 15:25:12Z): `gen
 --check` byte for byte, 456 of 459 pass, the same three `:mliri-bug` rows, the 17 controls ok, the record unchanged.
@@ -108,7 +121,9 @@ The same after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12-0
   subf, mulf, divf, the min/max family, negf, cmpf, extf to f32, truncf from f32 (12 a type). A result a type cannot hold is not
   generated (an infinity or NaN of a FiniteOnly type: APFloat's `llvm_unreachable`, APFloat.cpp:4561); an overflow is a NaN in a
   NaN-only type and the largest finite value in a FiniteOnly one (APFloat.cpp:1490-1513, `handleOverflow`); a NaN-only type's negf
-  of a NaN `{{-?}}nan`.
+  of a NaN `{{-?}}nan`. Since S2 f8E8M0FNU too (`arbace.mlir.synth.e8m0`, DECISION 633-S10; 6 programs): extf to f32 of all 256
+  bit patterns, truncf from f32 (ties up, below 2^-127 and the zeros 2^-127, the overflows and +inf a NaN), mulf, divf, addf of
+  twelve values against each, cmpf's sixteen predicates.
 - **math** (MathOps.td:154-1183; MathToLLVM.cpp:119-164; MathToFuncs.cpp:157-181, 384-411): absf, copysign (a NaN's sign kept,
   set), floor, ceil, trunc, round, roundeven, sqrt (correctly rounded) on f16, bf16, f32, f64 (32); fpowi on f16, f32, f64 by i32
   powers as `__mlir_math_fpowi` computes them, the cases whose every step is exact (3); ipowi on i8, i16, i32, i64 as
@@ -116,7 +131,8 @@ The same after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12-0
   the minimum the minimum, ctlz and cttz of 0 the width) (7).
 - **index** (IndexOps.td:47-527): add, sub, mul, divs, divu, ceildivs, ceildivu, floordivs, rems, remu, maxs, maxu, mins, minu,
   shl, shrs, shru, and, or, xor at 64 bits, each edge value against each, gathered by vector.from_elements (20); cmp's ten
-  predicates (1); casts and castu to and from i1, i8, i32, i64 (2).
+  predicates (one program a predicate since S2, `index/cmp-PRED.mlir`, 10: the one program was 1,553 ops, above the AOT level's
+  bound); casts and castu to and from i1, i8, i32, i64 (2).
 - **complex** (ComplexOps.td:48-582; ComplexToStandard.cpp:31-72, 537-580, 1125-1128; DivisionConverter.cpp:280-470;
   Passes.td:370): add, sub, mul (each step rounded, no fma without the contract flag), div (Smith's range reduction, the pass's
   default 'improved' range, with its three corner cases, ported as `arbace.mlir.synth.complex/div`), each of 13 values against
@@ -131,30 +147,118 @@ The same after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12-0
   strides, step 2, rank-reducing), copy, dealloc, and printMemref unranked (i32, f32, f64, index) and ranked (0-d, 1-D i64, 2-D,
   3-D f32); scf.for (a stepped loop's iterations, iter_args: a sum, no iteration, fib's two values, 25! modulo 2^64, a float sum),
   scf.while (collatz, gcd, a body never run), scf.if (two yields, nested, without results), nested loops writing a table.
+- **scf** (SCFOps.td:154-332, 713-1220; S2, 59 programs): scf.for over i7, i8, i16, i32, i33, i64 and index, signed and
+  `unsigned` (unsignedCmp), each case LB UB Step with the trip count max(0, ceil((UB - LB) / Step)) in arbitrary precision, the
+  count, sum, xor and last value carried as iter_args (a case whose LB + n*Step the type cannot hold, undefined, not generated);
+  nested loops carrying values through both levels; scf.if nested with two results each; scf.if inside scf.for updating
+  iter_args; scf.while as gcd, popcount (x & (x - 1)), bit length (shrui), the decimal digit sum, Collatz (scf.if in its after
+  region) and in do-while form (the body in the before region); scf.index_switch; scf.parallel with scf.reduce (addi, maxsi,
+  xori, minui: associative and commutative, so the same in every order).
+- **arith-casts** (ArithOps.td:1352-1850; LangRef.md:12461-12880; S2, 18 programs): extsi, extui (and nneg), trunci (and nsw, nuw,
+  both) across every pair of i1, i7, i8, i16, i32, i33, i64; index_cast and index_castui; sitofp and uitofp from every width to f16,
+  bf16, f32, f64 at the rounding boundaries (an integer past f16's range infinity), uitofp nneg to f32 and f64; fptosi and fptoui
+  from the four floats to every width at the boundaries (the values that fit: past them poison, not generated); bitcast between
+  integers and floats of equal width (a NaN's sign and payload kept); the small floats' sitofp, uitofp, fptosi, fptoui (integral
+  inputs only: DECISION 633-S9) and bitcast, as --convert-arith-to-apfloat lowers them (ArithToAPFloat.cpp:166-297).
+- **vector-shape** (VectorOps.td:379-2854; S2, 10 programs): shape_cast between every shape of 24 elements up to rank 5 and 0-d,
+  transpose by every permutation of ranks 2, 3 and 4, extract_strided_slice and insert_strided_slice at every offset and size (1-D,
+  and a grid in 2-D and 3-D), broadcast of scalars, 0-d and n-D vectors (new leading dimensions, every unit dimension stretched),
+  shuffle by every single position and a set of masks (the same operand twice; 0-d, 2-D and 3-D operands), interleave and
+  deinterleave (0-d to 3-D) and their round trip, bitcast between element widths and between floats and integers (little-endian,
+  LangRef.md:3622-3627, 12985-13023), from_elements and to_elements (0-d to 3-D, reassembled reversed), extract and insert at
+  dynamic positions (a transpose and a row reversal by scf.for); one n-D model (row-major indices) computes them all.
+- **memref-views** (MemRefOps.td:1495-2444; S2, 5 programs, printed by printMemrefI32): subview of a 4x6 and a 2x3x4 memref
+  (offsets, sizes, steps, rank-reducing to 2-D, 1-D and 0-d, nested, copied), reinterpret_cast of a 24-element buffer (offsets,
+  sizes and strides relative to the buffer: overlapping, zero, column-major, from a view with an offset, dynamic; every element in
+  it), collapse_shape and expand_shape of a contiguous memref, of strided views and to rank 0 and back (a rank-0 source's
+  expansion: strides 1, ExpandStridedMetadata.cpp:521-525), transpose by every permutation (metadata only).
 
 ## The classes
 
-`test/mlir/divergences-synth.edn` (goi's format). At the record:
+`test/mlir/divergences-synth.edn` (goi's format). At S2's record (mliri as `mlir2-1208` 546ba85e5 has it; N7, not merged here
+yet, fixes the first two bugs):
 
-- `:mliri-bug` (3 rows), each with its evidence in `:bugs`:
-  - **index.cmp** (`index/cmp.mlir`): interp.go's `enumKeyword` takes the text between `<` and `>` of an opaque attribute, for
-    `#index<cmp_predicate eq>` the text `cmp_predicate eq`, which no case of ops_core.go's switch matches: every comparison false.
-    Expected `cmp eq 0: ( 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )`, mliri `cmp eq 0: ( 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )`; 106 of the
-    program's 110 lines differ.
+- `:mliri-bug` (18 rows, six bugs), each with its evidence in `:bugs`:
+  - **index.cmp** (`index/cmp-PRED.mlir`, 10 programs since S2; `index/cmp.mlir` at S's record): interp.go's `enumKeyword` takes the
+    text between `<` and `>` of an opaque attribute, for `#index<cmp_predicate eq>` the text `cmp_predicate eq`, which no case of
+    ops_core.go's switch matches: every comparison false. Expected `cmp eq 0: ( 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )`, mliri `cmp eq 0:
+    ( 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )`; 106 of the 110 lines differ (every line of eq, ne, sle, sge, ule and uge, 10 of the 11 of
+    slt, sgt, ult and ugt).
   - **complex.mul** (`complex/mul-f32.mlir`, `mul-f64.mlir`): ops_complex.go's `celOf` tests `strings.Contains(s, "fast")` on the
     fastmath attribute's text, and the generic print's `#arith.fastmath<none>` contains it: every complex op runs with the
     contract flag (cmul's parts as fmas) and nnan/ninf. Expected `mul (3,-4) im: ( ..., {{-?}}nan, -1.4013e-45 )` ((-4)L + 3H =
     -inf + inf at f32, L the largest f32, H = L/2), mliri `..., -inf, ...` (fma(3, H, -inf)); 4 of each program's 26 lines differ.
     The same flag skips the special-case selects of complex sqrt, rsqrt, tan, tanh (not generated here: DECISION 633-S3).
+  - **vector.print of f8E8M0FNU** (S2: `arith-smallfloat/{truncf-f32,mulf,divf,addf}-f8E8M0FNU.mlir`): apfloat.go's `toF64Bits`
+    (go/arbace/mliri/apfloat.ae:179-208, APFloat::convertToDouble's bits) shifts a NaN's significand left by 53 - precision into the
+    double's fraction; f8E8M0FNU's precision 1 (APFloat.cpp:88-97, its NaN the exponent's all-ones pattern) puts it at bit 52,
+    outside the fraction's mask, so the double is +inf. APFloat keeps a NaN a NaN (APFloat.cpp:2531-2560) and printApFloat's `%lg`
+    prints `nan` (APFloatWrappers.cpp:83-90). Expected `truncf: ( 5.87747e-39, 5.87747e-39, nan, nan, 1, 2, ... )`, mliri `...,
+    inf, inf, ...`; every NaN lane differs (truncf's 4 of 27, and the overflows and NaN operands of mulf, divf and addf), nothing
+    else: the convert to f32 is right (extf-f8E8M0FNU-f32.mlir passes).
+  - **vector.to_elements** (S2: `vector-shape/elements.mlir`): mliri has no vector.to_elements (VectorOps.td:778-827); the pin
+    lowers it (ConvertVectorToLLVM.cpp:1994-2024, an n-D one unrolled first, ConvertVectorToLLVMPass.cpp:92-93), and
+    arith-to-apfloat's scalarization makes it (ArithAndMathToAPFloat/Utils.cpp:43-52). mliri stops at the first: `exit 1: mliri:
+    unsupported operation 'vector.to_elements'`, 1 of the program's 10 lines printed.
+  - **memref.expand_shape of a rank-0 memref** (S2: `memref-views/collapse-expand.mlir`): mliri gives the expanded memref
+    `memref<1x1x1xi32>` the strides `[0, 0, 0]`; the pin's lowering gives every size and stride 1
+    (ExpandStridedMetadata.cpp:521-525, the pass -test-lower-to-llvm runs before the memref lowering, TestLowerToLLVM.cpp:68-69;
+    composed by the canonicalizer with the collapse of the 1x1 memref, ReshapeOpsUtils.h:366-420, each stride is 1 too). 1 of the
+    program's 116 lines differs.
+- `:pin-contradiction` (0 rows, by design; DECISION 633-S5 (a), the user's, 2026-12-08): the pin's lowering against its op's
+  definition, the cases not generated, each with its evidence in `:contradictions`: remf on the small floats
+  (ArithToAPFloat.cpp:528, IEEE remainder, against ArithOps.td:1337 and its folder ArithOps.cpp:1474-1483, fmod). A class that holds
+  no row, as `:unread`: the record has nothing to class, the file keeps the decision's evidence beside the classes.
 - `:unread` (0 rows): kept for the reader's regressions.
 
 ## The negative controls
 
-`test/mlir/controls-synth.edn`, 17, each `:ok` at the record: a positive a family (9: the subject passes); `:perturb` (4: a CHECK
-line's value changed, a determined NaN sign dropped, a memref's strides swapped: must fail); `:foreign` (2: addi-i8's run against
-addi-i7's CHECK lines, minnumf-f32's against minimumf-f32's: must fail); `:broken-rule` (2: the corpus generated with divsi
-rounding toward negative infinity, 13 programs differ, and with minnumf giving a NaN for a NaN operand, 11 differ, so `gen
---check` would fail; the subject's run against its broken CHECK lines must fail).
+`test/mlir/controls-synth.edn`, 25 since S2 (17 at S's record), each `:ok` at the record: a positive a family (14: the subject
+passes; S2's families and f8E8M0FNU's extf among them); `:perturb` (6: a CHECK line's value changed, a determined NaN sign
+dropped, a memref's strides swapped, extsi's sign extension made a zero extension, two lanes of a transpose swapped: must fail);
+`:foreign` (3: addi-i8's run against addi-i7's CHECK lines, minnumf-f32's against minimumf-f32's, nested-if-i8's against
+nested-if-i16's: must fail); `:broken-rule` (2: the corpus generated with divsi rounding toward negative infinity, 13 programs
+differ, and with minnumf giving a NaN for a NaN operand, 14 at S2's record (minnumf on the four floats, seven small floats, and
+the f16, f32, f64 reductions), so `gen --check` would fail; the subject's run against its broken CHECK lines must fail).
+
+## The AOT level (S2)
+
+`bin/repr-mlir synth eval --aot` runs every program as `bin/repr-mlir eval --aot` (N6, `bin/lib/repr-mlir/aot.bash`) runs the
+Integration programs, through N's functions: `synth.bash` sources `bin/lib/repr-mlir/eval.bash --aot` with `aot_library=1`
+(aot.bash's one line, N's, `[ -z "${aot_library:-}" ] || return 0`: its functions without its dispatch), builds the driver
+(`mliri_build`), checks m2g's case table (`m2g_check`), keeps the printed module in `.tmp/mliri/aot-synth/mod` (by `mliri_key`), and
+for each of mliri's prepare's runs (the program's generic print, its RUN line's options): the interpreter's run (`run --step-clock`,
+its op counts in `MLIRI_AOT_STATS`), the module's AOT program (`aot_prog`: m2g's Go file built with the driver by TamaGo's go, kept
+by the module's text in `.tmp/mliri/aot-synth/progs/`) and its run (`aot_run`). `arbace.mlir.synth/judge-aot` judges each AOT run by
+the program's CHECK lines and beside the interpreter's run with mliri's `aot-verdict`: `:pass` when its CHECK lines pass, every
+region ran compiled and its status and stdout are the interpreter's; `:fail "as eval: ..."` when both levels fail alike (classed by
+eval's class, `as-eval/CLASS`); `:fail "m2g: ..."` when they differ or the run is not compiled (the classes of
+`test/mlir/divergences-synth-aot.edn`, none at the record). Rows `[ID RESULT REASON DIGEST]`, ID the program's path under
+`test/mlir/synth`, DIGEST the first 16 hex digits of the stdout's SHA-256 (eval-aot's shape before N7), in
+`test/mlir/synth-aot-results.edn`.
+
+Bounds (the queue's 3 GiB a process): every build and run under `ulimit -v` (`SYNTH_AOT_VMEM_GIB`, 3), and no module above
+`SYNTH_AOT_MAX_OPS` ops (900: the generic print's op lines; a larger one is not built, its row `m2g`'s "not built: N ops"). Go's
+compile of one region grows faster than its size: index/cmp.mlir's 1,553 ops in one function ran 6 minutes and 7.47 GB before it was
+stopped (S2's first trial, 15:53Z), 867 ops (arith-int's scalar programs) up to 12.4 s and about 1 GB, 615 ops (complex) 12.2 s and
+0.86 GB, 482 ops 6.8 s and 0.51 GB, the small programs 2.3 to 3.8 s and 0.2 to 0.3 GB. The generator keeps every program under the
+bound (the largest 867; index's cmp split a predicate a program).
+
+At the record (2026-12-08, the first whole run 16:30:08Z to 16:55:05Z): 566 programs, 548 pass, the 18 others `as eval:`
+`:mliri-bug` rows (`as-eval/mliri-bug`), none unclassed, and every AOT run equal to its interpreter's run byte for byte (stdout and
+exit status, 566 of 566); 54,595 ops ran in compiled regions, 54,590 by their m2g case, 5 by their own exec (elements.mlir's
+vector.to_elements, which mliri lacks). Cost: 550 modules built (20 were kept from the trials), 1,314.9 s of Go builds, 2.39 s mean
+and 12.43 s the longest, 1,096 MiB the largest build's peak RSS; the run 1,496.7 s (24.9 minutes) in all, its peak RSS 1,892,124 KiB
+(1.80 GiB). Again with every module kept: the check 17:03:06Z to 17:05:09Z, 123.7 s; the record 17:06:45Z to 17:09:45Z, 180.0 s,
+every control `:ok`, its bytes those of the check's record.
+
+The negative controls, `test/mlir/controls-synth-aot.edn`, 18, each `:ok`: `:positive` (9: a family's subject passes at AOT);
+`:foreign` (3: addi-i8's AOT output against addi-i7's CHECK lines, minnumf-f32's against minimumf-f32's, nested-if-i8's against
+nested-if-i16's: must fail); m2g's, as `test/mlir/controls-eval-aot.edn`'s, the fault planted at the AOT level alone (`mliridriver
+m2g --mutate`, the interpreter untouched), the subject's run with the op compiled must fail its CHECK lines: `:m2g-mutate` (4:
+divsi's quotient made a remainder, minnumf made maxnumf, scf.for's step doubled, extsi's result masked to its input's width, a
+zero extension: arith-casts/extsi.mlir); `:m2g-uncompiled` (1: the interpreter's run judged as an AOT run must fail); `:m2g-differ`
+(1: the AOT stdout with one space added beside the interpreter's must fail).
 
 ## The host's LLVM 23.1.7, by hand (not a judge)
 
@@ -204,8 +308,10 @@ which the lowering does not give.
 `remainder` (APFloatWrappers.cpp:79: IEEE remainder, the quotient rounded to nearest), while ArithOps.td:1337 gives remf the
 dividend's sign and its folder computes `APFloat::mod` (ArithOps.cpp:1474-1483: fmod, the quotient truncated); the two differ (5
 rem 3: -1 against 2). Options: (a) not generated, the discrepancy reported (recommended; as built); (b) the .td's fmod, mliri
-classed if it follows the lowering; (c) the lowering's remainder. The question goes to the coordinator (the pin's lowering
-disagrees with its op definition).
+classed if it follows the lowering; (c) the lowering's remainder. The question went to the coordinator (the pin's lowering
+disagrees with its op definition). Decided (a) by the user, 2026-12-08 (through queue 633's coordinator): remf on the
+small floats stays out, as built; the contradiction is the by-design class `:pin-contradiction` of
+`test/mlir/divergences-synth.edn`, which holds no row (the cases are not generated) and records the evidence.
 
 **DECISION 633-S6 (a): reductions and contractions of floats only over values whose every partial sum and product is exact.**
 VectorOps.td:248-308 (ReductionOp) states no order for a float reduction (the LLVM lowering's llvm.vector.reduce.fadd is ordered,
@@ -216,14 +322,40 @@ the LLVM lowering, which a later lowering (reassoc, a tree) may change.
 f8E5M2, f8E4M3, f8E3M4, f8E4M3FN, f8E4M3FNUZ, f8E5M2FNUZ, f6E3M2FN, f6E2M3FN, f4E2M1FN, tf32. Not: f8E8M0FNU (no zero, no sign:
 its edge values and its ops' special cases are another set; deferred), f8E4M3B11FNUZ (not in mliri's table,
 go/arbace/mliri/apfloat.ae). Options: (a) as built (recommended); (b) every builtin float type, the two classed as mliri's gaps.
+(S2: f8E8M0FNU generated since, where APFloat settles it: DECISION 633-S10.)
 
 **DECISION 633-S8 (a): index is 64 bits, vector.splat is broadcast.** The data layout's default index width (64; printed unsigned
 by printU64); VectorOps.td at the pin holds no splat op (a scalar's broadcast and a splat constant are its forms).
 
+**DECISION 633-S9 (a): the small floats' fptosi and fptoui only from integral values.** ArithOps.td:1751, 1765 (LangRef.md:12676,
+12711) convert toward zero; the pin's lowering of the small floats (ArithToAPFloat.cpp:166-297) calls
+`_mlir_apfloat_convert_to_int`, which converts with `NearestTiesToEven` (APFloatWrappers.cpp:107-122, "TODO: Custom rounding modes
+are not supported yet"): 1.5 gives 2 by the lowering and 1 by the definition (2.5 gives 2 by both). Options: (a) only integral
+inputs, which both convert alike (recommended; as built); (b) the definition's toward zero, mliri classed when it follows the
+lowering; (c) the lowering's nearest even, which contradicts the op's definition. The question goes to the coordinator with
+633-S5's (the pin's lowering disagrees with its op definition). sitofp and uitofp agree (both round to nearest even).
+
+**DECISION 633-S10 (a): f8E8M0FNU is generated where APFloat settles it: non-negative values, no subtraction.** S7 deferred it. At
+the pin it is APFloat's semFloat8E8M0FNU (APFloat.cpp:88-97: precision 1, exponents -127 to 127, 8 bits, NaN-only, the NaN the
+all-ones pattern, no zero, no sign), and --convert-arith-to-apfloat takes it as the other small floats (ArithAndMathToAPFloat/
+Utils.cpp:70-85: every float of at most 64 bits). Settled, and generated (6 programs): extf to f32 of all 256 patterns (exact);
+truncf from f32 rounded to nearest (precision 1: a tie between 2^k and 2^(k+1) rounds up, the one significand bit odd), below
+2^-127 the smallest value (APFloat.cpp:1620-1630, 1678-1688), a zero of either sign the smallest value too (2579-2580: the type
+holds no zero, the normalized result its smallest), +inf and an overflow a NaN (2561-2565, 1490-1513), a NaN a NaN; mulf, divf
+and addf of positive values and the NaN (their exact results positive, rounded as truncf's); cmpf's sixteen predicates. Not
+settled, not generated: a negative value (APFloat keeps a sign in the value, drops it in bitcastToAPInt, 3451, and reaches
+llvm_unreachable for a negative largest or smallest value, 863, 3969, 4001, 4015), so no negative input, no negf, no subf (whose
+result may be negative or zero). Left for a later burst: the integer conversions (arith-casts' `-small` programs take 633-S7's
+types; for f8E8M0FNU their non-negative integral cases are settled, an integer zero's conversion not read here). Options: (a) as
+built (recommended); (b) deferred, as S7; (c) every op, negatives with a run's behaviour, which is not a definition.
+
 ## What is left
 
-- AOT: the same corpus through m2g (N6, merged at 546ba85e5: `bin/repr-mlir eval --aot` compiles each module to Go and builds
-  it with the driver, one build a module, cached by its text), its record beside eval's; the Integration list's harness, so a
-  synth entry point is the work.
-- mliri's two bugs (track N): the rows leave `:mliri-bug` when they pass (`synth eval --record`).
-- DECISION 633-S5's question; f8E8M0FNU; libm's functions from a pinned libm (633-S3 (b)).
+- mliri's bugs (track N): N7 fixes index.cmp and complex.mul (on `mlir2-N-mliri`, not merged here yet); the three S2 found
+  (f8E8M0FNU's NaN print, vector.to_elements, a rank-0 expand_shape's strides) are forwarded. Their rows leave `:mliri-bug` when
+  they pass (`synth eval --record`, then `synth eval --aot --record`).
+- After N7's merge: eval-aot's rows become `[ID RESULT REASON DIGEST OPS COUNTS]` (each op name's count, the interpreter's
+  against the AOT run's); the synthetic AOT record keeps `[ID RESULT REASON DIGEST]` until then (its interpreter's run already
+  writes `MLIRI_AOT_STATS`).
+- DECISION 633-S9's question (the pin's lowering against its op definition, as 633-S5's, decided (a): its contradiction would
+  join `:pin-contradiction`); f8E8M0FNU's integer conversions (633-S10); libm's functions from a pinned libm (633-S3 (b)).

@@ -169,6 +169,8 @@ aot_eval() {
      "$eval_controls" "$aot_controls" "$record")
 }
 
+[ -z "${aot_library:-}" ] || return 0   # sourced for its functions alone (bin/lib/repr-mlir/synth.bash, track S2)
+
 case ${1:-} in
   m2g)
     case ${2:-} in
