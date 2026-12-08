@@ -39,8 +39,8 @@ into the worktree's `.tmp/llvm-src/llvm-project-23.1.5.src/` (scratch, not commi
 | `arbace.repr.mlir.apfloat` (`apfloat.ae`, shared with the printer since L2) | `llvm/lib/Support/APFloat.cpp` (the semantics table of every builtin float type, `initFromIEEEAPInt`, `convertIEEEFloatToAPInt`, one rounding `round-rational` for `convertFromString` and `convert`, one `toString`), `APInt.cpp`'s printing; `AsmPrinter.cpp`'s `printFloatValue`; the parser's literal reading (`StringRef::getAsDouble`, then `convert`). Track E2b's and track L's ports unified by L2 (§9) |
 | `arbace.repr.mlir.bytecode-read` | `mlir/lib/Bytecode/Reader/BytecodeReader.cpp` (every section, versions 0-6, the lazy-loading structure read eagerly, its error messages), `BuiltinDialectBytecode.cpp`'s `readAffineExpr` through `arbace.repr.mlir.affine-simplify` (track K's port of `AffineExpr.cpp`'s constructors), `BuiltinAttributes.cpp`'s `DenseArrayAttr::verify` size check |
 | `arbace.repr.mlir.bytecode-dialects` | `OpDefinitionsGen.cpp`'s `genPropertiesSupportForBytecode` and the legacy segment-size index (`AttributeMetadata`'s count before `operand_segment_sizes`, the attributes alone: the native properties come after it); `mlir/test/lib/Dialect/Test/TestDialectInterfaces.cpp` (`TestBytecodeDialectInterface`), `TestOpDefs.cpp` (`TestVersionedOpA`, `TestOpWithVersionedProperties`), `TestDialect.cpp`'s `getPropertiesAsAttribute`; `BytecodeImplementation.h`'s `readSparseArray`/`writeSparseArray` |
-| `arbace.repr.mlir.bytecode-write` | `mlir/lib/Bytecode/Writer/IRNumbering.cpp` (the walk, reference counts, `groupByDialectPerByte`, isolation, dialect resources) and `BytecodeWriter.cpp` (string, dialect, attribute/type, IR, resource, properties sections, use-list orders); `OpDefinitionsGen.cpp:1646-1702`'s `populateInherentAttrs` of the segment sizes (always appended, from the storage: zeros when the forms give none; the native properties never, L3); `AsmPrinter.cpp`'s `FallbackAsmResourceMap` (`buildResources`), `Parser.cpp:2662`'s `ParsedResourceEntry::getKind` |
-| `arbace.repr.mlir.bytecode` | the verbs; lit's RUN-line semantics (`llvm/utils/lit`: pipefail, `not`, `2>&1`, `%s %S %p %t`), `MlirOptMain.cpp`'s options of the bytecode tests, `llvm-strings`' output |
+| `arbace.repr.mlir.bytecode-write` | `mlir/lib/Bytecode/Writer/IRNumbering.cpp` (the walk, reference counts, `groupByDialectPerByte`, isolation, dialect resources) and `BytecodeWriter.cpp` (string, dialect, attribute/type, IR, resource, properties sections, use-list orders), `BytecodeReader.cpp`'s `sortUseListOrder` and `AsmParser/Parser.cpp`'s order of uses (L7, §14); `OpDefinitionsGen.cpp:1646-1702`'s `populateInherentAttrs` of the segment sizes (always appended, from the storage: zeros when the forms give none; the native properties never, L3); `AsmPrinter.cpp`'s `FallbackAsmResourceMap` (`buildResources`), `Parser.cpp:2662`'s `ParsedResourceEntry::getKind` |
+| `arbace.repr.mlir.bytecode` | the verbs; lit's RUN-line semantics (`llvm/utils/lit`: pipefail, `not`, `2>&1`, `%s %S %p %t`), `MlirOptMain.cpp`'s options of the bytecode tests; `test/lib/IR/TestUseListOrders.cpp` (L7) |
 
 ## 3. The reader
 
@@ -71,10 +71,9 @@ the attribute dictionary with the inherent attributes merged below version 5; un
 Resources: the builtin dialect's blobs, the external resources (mlir-opt's FallbackAsmResourceMap: blobs, bools, strings),
 the resource offset section always (its external count), `--elide-resource-data` writing no data and the entries still.
 
-Use-list orders are written from the layer's (a file read and written back keeps them). Text input has none: the writer
-does not model the in-memory use order mlir-opt's parser leaves (uses created at op creation, forward references replaced),
-so a text with forward-referenced multi-use values would lack the orders mlir-opt writes (DECISION 633-L5; no reference
-bytes for text exist here, and builtin_fixed.mlir's own `cmp` against builtin_fixed_0.mlirbc passes).
+Use-list orders are written from the layer's (a file read and written back keeps them). Text input had none until L7 (DECISION
+633-L5); since L7 the writer models the in-memory use order mlir-opt's parser leaves and writes the orders mlir-opt writes
+(DECISION 633-L16, §14).
 
 ## 5. The checks
 
@@ -92,7 +91,9 @@ bytes for text exist here, and builtin_fixed.mlir's own `cmp` against builtin_fi
   canonical print (`asm/canonical-text` where an op printer is registered, generic otherwise; since L3 a text input's forms
   printed as read back from their bytecode, without the text's value and block names, DECISION 633-L7; since L4 named as
   AsmPrinter's SSANameState names them, DECISION 633-L9), FileCheck by
-  `arbace.filecheck` (the line's own verdict), `cmp`, `diff`, `llvm-strings`. Errors as mlir-opt prints them.
+  `arbace.filecheck` (the line's own verdict), `cmp` and `llvm-strings` (P3's ports in arbace.mlir.lit.tools since L7, §14),
+  `diff`. Errors as mlir-opt prints them. Since L7 also `-test-verify-uselistorder` and `-verify-diagnostics` over a text that
+  expects no diagnostic (§14).
 - **text**: a section's text read (`arbace.repr.mlir`), written at the version, read back: the same normal form (values
   numbered by definition, attributes and types by their writer entries, MLIRContext's uniquing; distinct ids renumbered by
   first occurrence; a registered op's properties merged with its attributes, since L3 an absent property at its storage's
@@ -162,18 +163,22 @@ changed). Each fails as it must; each paired check passes.
   attribute entry is checked (IRNumbering's numbering), refused with its mnemonic, classed (`:llvm-custom-encoding`).
   Superseded by **633-L4 (a)** (the coordinator, L2): ported through the same table reader (§9); the class is
   `:custom-encoding` (quant's types, an LLVM attribute held as text), with no row.
-- **633-L5**: text input's use-list orders are not modelled (§4).
+- **633-L5**: text input's use-list orders are not modelled (§4). Superseded by **633-L16** (L7, §14).
 - **633-L6**: the mlir-opt of the RUN lines is simulated for the bytecode options only; a pass is `unsupported:` and classed.
 - **633-L7** (L3): the runs print a text input's forms as read back from their bytecode (§10).
 - **633-L8** (L3): an absent property holds its storage's initial value, in the writer and the normal form (§10).
 - **633-L9** (L4): the runs print with the values and blocks named as AsmPrinter's SSANameState names them (§11).
 - **633-L10** (L4): uselist_orders.mlir's two RUN lines stay classed: `-test-verify-uselistorder` is a test pass (§11).
+  Superseded by **633-L16** (L7, §14): the pass simulated over the modelled use-lists; both lines pass.
 - **633-L11** (L4): a composite property's code is generated from Properties.td's templates and compared with the record's
   text, never assumed from the storage type; the test dialect's own C++ is ported by hand, keyed by op and property (§11).
 - **633-L12** (L5): a native property's values (storage, convertToAttribute, convertFromAttribute) are
   arbace.repr.mlir.props' family whenever it gives one (D4: ArrayProp, IntArrayProp, OptionalProp too), so the bytecode
   reads and writes the forms the text reader gives; the bytes stay the coding's (633-L11), the two agreeing shape for
   shape (§12).
+- **633-L13**, **633-L14**, **633-L15** (L6): the oracle's bundle v2 (§13).
+- **633-L16** (L7): a text input's use-list orders modelled from the parse and written as mlir-opt writes them (§14).
+- **633-L17** (L7): a text that uses an undefined value is `:rejected`, by mlir-opt and by our writer (§14).
 
 ## 8. What is left
 
@@ -187,9 +192,8 @@ changed). Each fails as it must; each paired check passes.
 - The canonical prints of D's engine: VersionedProperties' custom printer, the complex dense element `(a,b)`.
 - Others' rows (L5, §12): the runs' print through the asmprinter's aliases and SMT's result names and `#smt.bv` printer
   (P2's), ptr.gather's mask type in the read forms (D's).
-- The passes of the RUN lines (`-test-bytecode-roundtrip`, `-test-verify-uselistorder` (633-L10), `-canonicalize`, lazy
-  loading's pipeline).
-- Use-list orders of text input (633-L5).
+- The passes of the RUN lines (`-test-bytecode-roundtrip`, `-canonicalize`, lazy loading's pipeline;
+  `-test-verify-uselistorder` simulated since L7, 633-L16).
 
 ## 9. L2 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 1a673549a merged)
 
@@ -621,4 +625,116 @@ undefined value: our writer refuses, mlir-opt rejects the text).
 | `bin/repr-mlir oracle selftest --full` | exit 0, 1,387.82 s, peak 2,632,164 KiB; its controls as they must (doc/mlir/ORACLE.md, "Measured") |
 | `bin/repr-mlir oracle selftest` | exit 0, 258.87 s, peak 2,519,028 KiB |
 | `bin/repr-mlir bytecode check` | exit 0, 77.58 s, peak 1,993,880 KiB (after the `*stock*` change, false by default: run 66 of 84 pass, text 27 of 28 and 74 of 74, its 73 controls and checks as they must) |
+| `make check-makefile` | exit 0 |
+## 14. L7 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 89a108b3f merged)
+
+**DECISION 633-L16: a text input's use-list orders, modelled from the parse** (supersedes 633-L5 and 633-L10). The forms hold no
+use-lists, but the order mlir-opt's parser leaves in memory is a function of the parse, and the forms keep everything it depends
+on: the operations' order and nesting, each operand's place and the value it names, where each value is defined. IR/UseDefLists.h:
+IROperand::insertIntoCurrent puts a new use at its value's head; AsmParser/Parser.cpp: an operation is created (Operation::create,
+its OpOperands made operand by operand) once its regions are parsed, so after every operation nested in it (post-order); a block's
+arguments are defined at its header, an operation's results when it is created (addDefinition); a use of a value not yet defined
+is a use of its forward reference's placeholder, whose uses replaceAllUsesWith moves to the value head first, so that they end in
+their own order, the later uses in front of them. The writer's model (`bytecode-write/parse-orders`, on its own records of the IR)
+applies that rule; writeUseListOrders' rule then writes an order for a value of two uses or more whose list is not by descending
+use ID (`(ownerID << 32) | operandNumber`, the owner numbered in pre-order), the permutation from sorted position to memory
+position, as index pairs when fewer than half the uses move (`shuffled < size / 2`, integer division), as BytecodeWriter.cpp:1104-1190
+does. It is P3's rule for `-mlir-print-value-users` (asmprinter's use-lists), which IR/print-value-users.mlir checks against MLIR's
+own lines; the two agree value for value on the corpus (below). A bytecode input keeps its layer's orders (a file read and written
+back keeps what it holds); `write-forms`' `:memory-orders` gives a test its own lists. Where the parse's order differs from the
+default: a value used by an operation and inside its region (scf.for's operands and its body, the commonest), two forward uses, a
+use inside a region before one after it. Alternatives: (b) keep 633-L5, no orders for a text input: the user's record would put
+every such case in a class, by design what is a function of the forms; (c) model the order in the oracle's judge alone and write
+none: the writer would stay unlike mlir-opt and the text check blind to it; (d) take the order from the bytes of mlir-opt's record
+when it exists: the writer would depend on a record it is judged by. Limits: a custom parser that creates operations itself
+(linalg's named ops' region builder, ensureTerminator) creates them in their block's order, which the model assumes; a pass
+between the parse and the write changes the lists and is not modelled (the text check, the runs and the oracle's bytecode runs
+write straight after the parse).
+
+**The checks of the model.** (1) The text check (`bytecode check`, every corpus, versions 3 to 6): each section's parse use-lists
+(`use-orders` of the read forms) against the use-lists its bytes read back to (`file-orders`: sortUseListOrder over the file's
+orders, BytecodeReader.cpp:2259-2370, a value of no order by descending use ID); a difference is the row's failure (`use-list
+orders differ: ...`). It checks the encoding and our reader's rebuilding against the model, not the model. (2) The model against
+P3's derivation (`printer-orders`, asmprinter's use-lists, names resolved by scope on the forms, where the writer's records resolve
+them once): every section of every corpus, value for value (`use-lists differ from the printer's: ...`); P3's is checked against
+MLIR's own output by IR/print-value-users.mlir's FileCheck lines (the users printed head first, `test.outerop`'s operand after the
+use inside its region); Transforms/loop-invariant-subset-hoisting.mlir's comments state the same rule (the loop created second is
+prepended to the use-list). (3) The `.mlirbc` round trip (`bytecode roundtrip`): a file at version 3 or more has the use-lists of
+its forms' parse (the pin's files were written by mlir-opt from a text); at the pin it is vacuous: none of the 34 files has a
+value of two uses or more, and none carries an order (five are at version 3 or more). (4) `-test-verify-uselistorder`
+(test/lib/IR/TestUseListOrders.cpp), simulated in the runs' mlir-opt: every value of two uses or more has its parse use-list
+shuffled as shuffleUseList does (the use at position i to position p[i]), the module written at version 3 with those lists
+(`write-forms`' `:memory-orders`), read back, each value's list required to be the shuffled one ("found use-list order mismatch
+for value ..."); a round trip at version 3 that fails fails the pass unless the original's at version 2 fails too (then the pass
+does nothing), as runOnOperation does. The permutation is a Fisher-Yates over
+minstd_rand0 seeded by `rng-seed` (default 1), not libstdc++'s std::shuffle (the verdict does not depend on which); with
+`-verify-diagnostics` and a text that expects no diagnostic, any error fails the line. uselist_orders.mlir's two RUN lines pass
+(seeds 1 and 54). (5) MLIR's own bytes, through the oracle's bundle v2 (doc/mlir/ORACLE.md): the judge's write check names a
+use-list difference between mlir-opt's file and the model; L6's deferred class `:use-list-orders` is dropped.
+
+**The controls** (test/mlir/controls-bytecode.edn): `:uselist`, a section written with its parse's use-lists (or a seed's shuffle)
+and read back against a reference's: an order changed (the first value's list reversed), a foreign section, a foreign shuffle (seed
+1 against 54), index pairs written swapped (`bytecode-write/*broken* :use-pairs`, on a sample where three of eight uses move in a
+cycle: a swap would read back alike) and a full order written inverted (`:use-inverse`) must fail; the same cases unchanged pass.
+`:run` uselist_orders.mlir with `:use-inverse` must fail. `:row`, a section's text-check result: the model in the text's order
+(`bytecode-write/*broken* :use-order`) and P3's in the text's order (`asmprinter/*broken* :use-order`) each make a section with
+orders fail. The oracle's judge: `:foreign-order` (doc/mlir/ORACLE.md).
+
+**Samples** (test/mlir/bytecode-samples.mlir #12-#16): a value used by scf.for and inside its body and after it; two forward uses
+across blocks; an op of two results both ordered and a block argument's order (the block's orders after its arguments); six uses of
+which two move (index pairs, a swap); eight of which three move in a cycle (index pairs that are not a swap).
+
+**DECISION 633-L17: a text that uses an undefined value is rejected, by mlir-opt and by ours.** The writer refuses a use of a name
+no definition it can see names (`use of an undefined value %X`); mlir-opt rejects such a text: its parser when the name is never
+defined in the section (AsmParser/Parser.cpp's finalize: `use of undeclared SSA value name`), its verifier when a region the use
+cannot see defines it (IR/Verifier.cpp: `null operand found`, the forward reference resolved inside the region and its placeholder
+destroyed with the parser, as IR/print-unsafe-null-operand.mlir shows under --mlir-very-unsafe-disable-verifier-on-parsing, P3's
+`:unverified-ir`, 633-P8; or a use its definition does not dominate). No bytecode on either side: the text check's row is
+`:rejected` (no verdict, as the oracle's `:rejected`; the summary counts it apart: `N of M pass, K rejected by mlir-opt and by
+ours`), the reason naming which (the refusal's `:defined-elsewhere`, every name the section defines in any scope). The class
+`:undefined-value` is dropped: samples/read-samples.mlir#9 (`%a`, never defined) and core-tier IR/print-unsafe-null-operand.mlir#0
+(`%c`, defined inside scf.if's region) at every version. Controls (`:row`): both rejected; a valid section not rejected; #9 not a
+pass. Alternatives: (b) keep the `:fail` rows in a by-design class (what L6 did): a row that agrees with mlir-opt counted as a
+failure; (c) leave such sections out of the corpora as the core tier leaves out those that expect errors: the check would no longer
+show that our writer refuses what mlir-opt rejects.
+
+**cmp and llvm-strings** are P3's ports (arbace.mlir.lit.tools' tool-cmp, tool-llvm-strings) since L7; bytecode.ae's two copies are
+gone (`diff`, which P3 has not ported, stays). A file the pipeline wrote (in memory) is given to them as `-` with its bytes on stdin.
+The outputs are the same byte for byte: llvm-strings over the pin's 34 `.mlirbc` files and our writer's bytes of the 74 bytecode
+tests' sections (108 inputs, 0 differ), `cmp -s - FILE` of each against each `.mlirbc` (3,672 verdicts, 0 differ; checked once, against the former copies), and the two
+RUN lines that use them (builtin_fixed.mlir:3, bytecode_producer.mlir:1) pass.
+
+**Found by the controls.** The judge's new comparison first skipped the `bd` runs (their version is mlir-opt's default, absent
+from the mode): `:foreign-order` at `bd` passed; the default is taken as 6 since. Index pairs of a swap (six uses, two moved) read back alike
+when written swapped, and a first cycle sample of seven uses (three moved) took the full encoding (`3 < 7 / 2` is false in
+integer division), so `:use-pairs` changed nothing on either; on eight uses with three in a cycle it fails, as it must.
+
+**The self-test's stub** (L6's, `oracle-bytecode prep`) also rejects since L7 a case that writes an operation of mlir/test/lib in its
+custom form (`stock-unknown-custom`): Homebrew's mlir-opt has none and rejects the text (`custom op 'NAME' is unknown`). The first
+`--full` self-test after the merge failed 15 rows, five cases the read level reads since D5 and E1 (Dialect/Linalg/
+scalable-pack-consumer-fusion.mlir #0, #1, #2, #4, transform-tile-and-fuse-pack-unpack.mlir#2: transform.test.fuse_consumer's and
+fuse_consumer_using_slice's native properties written under the stock registry as an unregistered op's, which reads back otherwise;
+the same with and without the use-list orders, a probe): no mlir-opt writes those bytes. 10 cases are rejected so.
+
+**Measures** (2026-12-08, the worktree m2-l at mlir2-1208 89a108b3f merged; every process under the guard, `GOMEMLIMIT=2500MiB`):
+
+| check | result |
+|---|---|
+| text/core-tier | 6,618 of 6,619 pass and 1 `:rejected` (print-unsafe-null-operand#0), 0 unclassed; 302 sections with use-list orders in their bytes, 531 values ordered; every section's model equal to P3's |
+| text/bytecode-tests | 74 of 74 at 6 and 5 (71 at 0-4, classed as before); 1 section with orders (uselist_orders.mlir#3's graph region, two forward uses) |
+| text/samples | 32 of 33 and 1 `:rejected` at 6 and 5 (23 of 33 and 1 at 0-4, classed); 7 sections with orders, 9 values (the five new samples, two of read-samples') |
+| run | 68 of 84 (66 before): uselist_orders.mlir:1 and :2 pass; the 16 others `:pass-not-simulated` (passes: `-test-bytecode-roundtrip`, `-pass-pipeline`, `-canonicalize`) |
+| mlirbc | 6 of 34, as before (invalid files and three older versions, classed); 5 at version 3 or more, no value of two uses |
+
+**Proofs** (2026-12-08, the worktree m2-l at 201520b77 with L7's changes; every process under the guard, `GOMEMLIMIT=2500MiB`):
+
+| check | result |
+|---|---|
+| `bin/repr-mlir bytecode check` | exit 0, 43.65 s, peak 2,119,568 KiB (run 68 of 84, text 32 of 33 and 1 rejected, 74 of 74; 105 control and check outcomes as they must, the file's 72 with the text part's run per corpus) |
+| `bin/repr-mlir bytecode check core-tier` | exit 0, 134.42 s in seven processes, peak 2,604,288 KiB |
+| `bin/repr-mlir bytecode check --record ...` | runs, samples, bytecode-tests at 6 and at 0-5, the core tier: 403.67 s, peak 2,584,040 KiB; the record's changes: uselist_orders.mlir's two RUN lines pass, read-samples#9 at every version and print-unsafe-null-operand#0 `:rejected`, the five samples new, text-v5's Dialect/Ptr/ops.mlir#0 passes (D5's, reported stale by D) |
+| `bin/repr-mlir bytecode roundtrip` | exit 0, 6.30 s (6 of 34, as recorded; the use-list check vacuous at the pin) |
+| `bin/repr-mlir oracle selftest` | exit 0, 313.92 s, peak 2,525,760 KiB; its 14 bytecode controls and checks as they must (the three new: `:foreign-order` at `bd` and `b5`, `:same` on oracle-samples#3) |
+| `bin/repr-mlir oracle selftest --full` | exit 0, 860.38 s, peak 2,587,708 KiB (doc/mlir/ORACLE.md, "Measured"); the first run after the merge failed 15 rows, fixed in the stub (below) |
+| `bin/repr-mlir oracle pack`, twice (at f8b5de6b5) | equal bytes, unchanged by L7: v2 `f17ae3276b4ea44e0a331960be1eae40d1e8ebcfa7a4d4e144ad401e00d6cb33` (1,174,020 bytes), v1 `c1faa335ed97ba4b4a99eca90236a490deca67301bec3951573980f03c91c68a` (1,172,840 bytes); 44.15 s for both packs, peak 1,619,768 KiB |
 | `make check-makefile` | exit 0 |
