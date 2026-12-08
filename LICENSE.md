@@ -2178,7 +2178,8 @@ covers what.
   `.pdl`, `.smt`, `.wasmssa`, `.tosa`, `.omp-cli`, `.amdgpu`, `.ml-program`, `.sparse-tensor`, `.shape`, `.async`, `.spirv`,
   `.openacc`: the C++ custom syntax
   of ML7's print cell, queue 633 track P, doc/mlir/OPS-P.md), P's additions to `arbace/repr/mlir/asm.ae` (the custom op's
-  results and location: `get-num-results`, `get-result-name`, `set-location!`), `test/mlir/ops_p.ae` and
+  results and location: `get-num-results`, `get-result-name`, `set-location!`; the print of a custom op without a printer),
+  `test/mlir/ops_p.ae` and
   `test/mlir/controls-ops-p.edn`: hand ports of the custom parsers, printers, directives and name hooks of
   `mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp`, `TestOpDefs.cpp`, `TestFormatUtils.cpp`, `TestDialect.cpp` and `TestOps.td`,
   `mlir/lib/Dialect/PDL/IR/PDL.cpp`, `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp`, `mlir/lib/Dialect/SMT/IR/SMTOps.cpp`,
