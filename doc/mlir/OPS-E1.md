@@ -297,23 +297,25 @@ On `mlir2-E1-ops` after `mlir2-1208` at `6e7641191`, then `f4838db3c` (D3, L3, P
    - `gpu.func` and `gpu.launch` beyond ODS (`7cbce7be4`, `226651929`; `lib/Dialect/GPU/IR/GPUDialect.cpp`: `GPUFuncOp::verifyType`
      and `verifyBody` through `function_interface_impl::verifyTrait`, `LaunchOp::verify`, `LaunchOp::verifyRegions`). Over the
      pinned tests' sections that hold either op (220 files), judged whole: the 11 expected errors match, the 391 valid sections
-     verify; the 37 other expectations are other ops' (`gpu.dynamic_shared_memory`, `gpu.return`), ODS's attribute constraints,
+     verify (396 at the final head); the 37 other expectations are other ops' (`gpu.dynamic_shared_memory`, `gpu.return`), ODS's attribute constraints,
      HasParent, or passes' errors.
    - omp's ops beyond `omp.loop_nest` and `omp.canonical_loop` (`404bf490f`, new namespace `arbace.repr.mlir.ops.omp-verify`,
-     `ops/omp_verify.ae`): `lib/Dialect/OpenMP/IR/OpenMPDialect.cpp`'s `verify()` and `verifyRegions()` of 44 ops with their
+     `ops/omp_verify.ae`): `lib/Dialect/OpenMP/IR/OpenMPDialect.cpp`'s `verify()` and `verifyRegions()` of 47 ops with their
      clause checks (`verifyReductionVarList`, `verifyPrivateVarList`, `verifyAlignedClause`, `verifyNontemporalClause`,
      `verifyLinearModifiers`, `verifySynchronizationHint`, `verifyNumTeamsClause`, `verifyDependVarList`, `verifyMapClause`,
      `verifyMapInfoDefinedArgs`, `verifyCopyprivateVarList`, `verifyDynGroupprivateClause`, `verifyOrderedParent`,
-     `verifyAlignment`, ...), the interfaces' verifiers (`BlockArgOpenMPOpInterface`, `LoopWrapperInterface::verifyImpl`,
+     `verifyAlignment`, ...), the loop transformations' (`NewCliOp::verify`, `TileOp::verify` with `checkApplyeesNesting`,
+     `FuseOp::verify`, over `decodeCli` and `LoopTransformationInterface`'s operand roles), the interfaces' verifiers (`BlockArgOpenMPOpInterface`, `LoopWrapperInterface::verifyImpl`,
      `ComposableOpInterface::verifyImpl`), `include/mlir/Dialect/OpenACCMPCommon/Interfaces/AtomicInterfaces.td`'s
      `verifyCommon`, `verifyRegionsCommon` and `AtomicUpdateOpInterface`'s, the traits omp's ops carry (`SingleBlock`,
      `SingleBlockImplicitTerminator`, `HasParent`, `HasAncestor`, `AllTypesMatch`) and the ODS attribute and region constraints
      they use (`I64ArrayAttr`, `IntPositive`, `StrAttr`, `IntMinValue`, `SizedRegion`, `MaxSizedRegion`, omp.iterator's result),
      in the order `OpDefinitionsGen.cpp` and `IR/Verifier.cpp` run them. Over the pinned tests' sections that hold an `omp.` op
-     (190 files), judged whole by `asm/verify-failure`: 302 expected errors match, 0 other message, the 374 valid sections
-     verify (0 false positives); 56 expectations are not caught: 49 are the LLVM IR translation's
-     (`Target/LLVMIR/openmp-todo.mlir` 43, `openmp-llvm-invalid.mlir` 6, mlir-translate's, no verifier's), and 7 are the
-     Dialect tests' not ported (Left below). 75 sections that expect errors and 8 valid ones do not read (other tracks').
+     (190 files), judged whole by `asm/verify-failure` at E1d's head with `f4838db3c` merged: 317 expected errors match, 0 other
+     message, the 382 valid sections verify (0 false positives); 56 expectations are not caught: 49 are the LLVM IR
+     translation's (`Target/LLVMIR/openmp-todo.mlir` 43, `openmp-llvm-invalid.mlir` 6, mlir-translate's, no verifier's), and 7
+     are the Dialect tests' not ported (Left below). 60 sections that expect errors do not read (their errors are the
+     reader's). Before the merge (P's `omp.tile` and `omp.fuse` formats not yet in) the same scan gave 302, 0, 374, 56.
 
 The scans are scratch (`.tmp/e1/verify-scan.ae`'s `scan-sections`, `.tmp/e1/vsec-omp.ae`, `vsec-gpu.ae`, through the guard,
 about 11 s each, peak RSS below 1.3 GB); the cases they found are in `ops-test`.
@@ -323,12 +325,14 @@ callee's failure) now throws `asm/more-errors`, the second diagnostic in the err
 `:mlir/also` before, which nothing read). `ops-test`'s chained cases check both messages of `Dialect/LLVMIR/invalid.mlir#33` and
 `#35` (`llvm.call`'s trailing types), with a control.
 
-**The check.** `ops-test` (283 checks, 0 failing): the verify cases gain `:section` (the whole section's
+**The check.** `ops-test` (290 checks, 0 failing): the verify cases gain `:section` (the whole section's
 `asm/verify-failure`: the engine's order, the section's forms bound), 24 omp error cases from `Dialect/OpenMP/invalid.mlir` and
 `invalid-interface.mlir` (one per verifier family: atomic read, update, capture, compare; private and reduction lists; the loop
 wrapper; composite nesting; map types; host_eval; workdistribute; cancel; declare_reduction's regions; private's copy region;
 the iterator's step; loop_nest's parent; HasAncestor; AllTypesMatch; the block arguments; MaxSizedRegion; the critical
-symbol; IntPositive), two valid functions of `Dialect/OpenMP/ops.mlir` (`@omp_target_host_eval`, `@omp_atomic_capture`), the
+symbol; IntPositive), two valid functions of `Dialect/OpenMP/ops.mlir` (`@omp_target_host_eval`, `@omp_atomic_capture`), four
+cases of the loop transformations from `invalid-tile.mlir` and `invalid-fuse.mlir` (`new_cli`'s generator, a tile's perfect
+nest and rectangular nest, a complete fuse's generatees) with two valid functions of `cli-tile.mlir` and `cli-fuse.mlir`, the
 gpu.launch cases moved to `:section`, and the chained cases. New controls: `:verify` pairs (a valid case judged by an error
 case's message), `:verify-preorder` (the subject's section verified with each op's `:verify-regions` before its nested ops,
 which must not give MLIR's message: `Dialect/OpenMP/invalid.mlir`'s `@omp_loop_invalid_nesting2`, whose `omp.simd` is
@@ -372,8 +376,9 @@ getAsyncToken()`: the token is the optional result, null without one): ported as
 (`Dialect/OpenMP/invalid-interface.mlir#5`, "nested combined child op is part of a loop", `#6`, "doesn't unconditionally
 execute"; they need the dominance info of the region tree), `TaskloopContextOp`'s bounds defined outside it or by pure,
 regionless ops (`invalid.mlir#303`; it needs the ops' memory effects), ODS's generic operand checks (`#185`, `#285`, `#286`; not
-an op's own, M's verifier), and `#91`'s "invalid kind of type specified" (a typed parse of the format engine, D's). The LLVM IR
-translation's errors (49) are mlir-translate's.
+an op's own, M's verifier), and `#91`'s "invalid kind of type specified" (`omp.atomic.update %x : i32`: the format's
+`type($x)` parsed against the type interface `PointerLikeType`, `parseCustomTypeWithFallback`, a typed parse of the format
+engine, D's; D3's typed parses cover the builtin classes). The LLVM IR translation's errors (49) are mlir-translate's.
 
 ## 23.1.7 against the pin
 
