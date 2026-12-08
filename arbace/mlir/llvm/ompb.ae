@@ -1133,3 +1133,124 @@
         (if is-ordered? (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk)
             (orefuse "a static schedule with a chunk (applyStaticChunkedWorkshareLoop's loop metadata, O3b)"))
         :else (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Reductions (createReductions on the host, populateReductionFunction, getOMPCriticalRegionLock)
+
+(defn- internal-variable!
+  "getOrCreateInternalVariable(Ty, Name): the builder's cached global, else a new global of the module, common (internal on
+  wasm32), zero initialized, in the globals' address space (0 on AMDGPU), aligned to the larger of the type's ABI alignment and
+  the pointer's."
+  [t nm]
+  (or (get-in (state) [:internal nm])
+      (let [as (if (str/starts-with? (arch) "amdgcn") 0 (dl-as :globals-as))
+            _ (when (pos? as) (orefuse "an internal variable in another address space"))
+            v (l/add-global! {:name nm :t t :as as :linkage (if (= "wasm32" (arch)) :internal :common) :constant false
+                              :init (ir/c-zero t) :align (max (long (ir/abi-align t)) (long (ir/abi-align (ptr-of as))))})]
+        (swap-state! assoc-in [:internal nm] v)
+        v)))
+
+(defn critical-lock!
+  "getOMPCriticalRegionLock(name): the internal variable .gomp_critical_user_NAME.var of type kmp_critical_name ([8 x i32])."
+  [nm]
+  (internal-variable! '(array 8 i32) (str ".gomp_critical_user_" nm ".var")))
+
+(defn gep2-64!
+  "IRBuilder::CreateConstInBoundsGEP2_64(Ty, Ptr, i0, i1, Name) of a non-constant pointer."
+  [t p i0 i1 nm]
+  (l/emit! {:t (:t p) :name nm
+            :form (fn [w] (list 'getelementptr :inbounds t (l/tv w p) (l/tv w (ir/c-int 'i64 i0)) (l/tv w (ir/c-int 'i64 i1))))}))
+
+(defn- ptr-cast
+  "IRBuilder::CreatePointerBitCastOrAddrSpaceCast to `t`: the value when it has the type (another address space refused)."
+  [v t]
+  (if (= (:t v) t) v (orefuse "a reduction variable in another address space (an addrspacecast)")))
+
+(defn- fresh-reduction-func!
+  "getFreshReductionFunc: Function::Create(void(ptr, ptr), internal, .omp.reduction.func) appended to the module (renamed when
+  the name is taken)."
+  []
+  (when (pos? (default-target-as)) (orefuse "a reduction function in another program address space"))
+  (let [nm (unique-function-name! ".omp.reduction.func")
+        params ['ptr 'ptr]
+        nf (atom {:kind :function :name nm :ret 'void :params params :varargs false :linkage :internal
+                  :fn-attrs [] :param-attrs [[] []] :ret-attrs [] :args (vec (for [t params] {:k :local :t t :id (Object.)}))
+                  :blocks []})]
+    (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
+    nf))
+
+(defn- populate-reduction-func!
+  "populateReductionFunction (not GPU): in one block of the reduction function, each reduction's left and right elements loaded
+  through the two arrays of pointers (its arguments), combined by its generator (stored back to the left one when by value),
+  then ret void."
+  [rfn infos byref]
+  (let [entry (cfg/create-block! rfn "" nil)
+        [la ra] (:args @rfn)
+        rat (list 'array (count infos) 'ptr)]
+    (binding [l/*fn* rfn l/*insert* entry l/*insert-before* nil l/*cur-loc* nil]
+      (doseq [[i ri] (map-indexed vector infos)]
+        (let [lp (ptr-cast (load! 'ptr (gep2-64! rat la 0 i nil) nil) (:t (:var ri)))
+              lhs (load! (:et ri) lp nil)
+              rp (ptr-cast (load! 'ptr (gep2-64! rat ra 0 i nil) nil) (:t (:priv ri)))
+              rhs (load! (:et ri) rp nil)
+              reduced ((:gen ri) (cfg/ip) lhs rhs)]
+          (set! l/*cur-loc* nil)
+          (when-not (nth byref i) (store! reduced lp))))
+      (cfg/emit-ret-void!))))
+
+(defn create-reductions!
+  "createReductions on the host, at the builder's point (a location of no debug location: the builder's point only): its block
+  split there (reduce.finalize, the branch dropped), the array red.array of the private variables' pointers allocated at the
+  alloca block's terminator and filled, __kmpc_reduce{,_nowait} with the ident (ATOMIC_REDUCE when every reduction has an atomic
+  generator), the array's size, a fresh reduction function and the .reduction lock, a switch on its result to
+  reduce.switch.nonatomic (1: each reduction's values loaded and combined, stored back by value; __kmpc_end_reduce{,_nowait})
+  and reduce.switch.atomic (2: the atomic generators, when every reduction has one and none is by reference, else
+  unreachable). `infos` [{:et :var :priv :gen :atomic-gen}], the generators (fn [ip lhs rhs] value) and (fn [ip et lhs rhs]).
+  The point at the end of reduce.finalize."
+  [alloca-ip infos byref nowait?]
+  (when (:sp @l/*fn*) (orefuse "reductions in a function with debug info (the builder's debug locations in the reduction function)"))
+  (let [fnrec l/*fn*
+        [ib at] (cfg/ip)
+        _ (set! l/*cur-loc* nil)
+        cont (cfg/split-block! fnrec ib at "reduce.finalize")
+        _ (cfg/erase! ib (cfg/term-id ib))
+        n (count infos)
+        rat (list 'array n 'ptr)
+        [ab _] alloca-ip
+        _ (cfg/restore-ip! [ab (cfg/term-id ab)])
+        red-array (alloca! rat "red.array")
+        _ (when-not (= 'ptr (:t red-array)) (orefuse "the reduction array in another address space"))
+        _ (cfg/set-ip-end! ib)
+        _ (doseq [[i ri] (map-indexed vector infos)]
+            (store! (:priv ri) (gep2-64! rat red-array 0 i (str "red.array.elem." i))))
+        src (srcloc-dl! nil nil)
+        atomic? (every? :atomic-gen infos)
+        ident (ident! src (if atomic? (ident-flag "ATOMIC_REDUCE") 0) 0)
+        tid (thread-id! ident)
+        size (ir/c-int (ir/index-type (ptr-of (dl-as :globals-as))) (ir/store-size rat))
+        rfn (fresh-reduction-func!)
+        lock (critical-lock! ".reduction")
+        reduce (runtime-call! (if nowait? "__kmpc_reduce_nowait" "__kmpc_reduce")
+                              [ident tid (ir/c-int 'i32 n) size red-array (ir/c-global 'ptr (:name @rfn)) lock] "reduce")
+        nonatomic (cfg/create-block! fnrec "reduce.switch.nonatomic" nil)
+        atomic (cfg/create-block! fnrec "reduce.switch.atomic" nil)]
+    (cfg/emit-switch! reduce cont [[(ir/c-int 'i32 1) nonatomic] [(ir/c-int 'i32 2) atomic]])
+    (cfg/set-ip-end! nonatomic)
+    (doseq [[i ri] (map-indexed vector infos)]
+      (let [rv (if (nth byref i) (:var ri) (load! (:et ri) (:var ri) (str "red.value." i)))
+            pv (load! (:et ri) (:priv ri) (str "red.private.value." i))
+            reduced ((:gen ri) (cfg/ip) rv pv)]
+        (set! l/*cur-loc* nil)
+        (when-not (nth byref i) (store! reduced (:var ri)))))
+    (runtime-call! (if nowait? "__kmpc_end_reduce_nowait" "__kmpc_end_reduce") [ident tid lock] nil)
+    (cfg/emit-br! cont true)
+    (cfg/set-ip-end! atomic)
+    (if (and atomic? (not-any? true? byref))
+      (do (doseq [ri infos]
+            ((:atomic-gen ri) (cfg/ip) (:et ri) (:var ri) (:priv ri))
+            (set! l/*cur-loc* nil))
+          (cfg/emit-br! cont true))
+      (cfg/emit-unreachable!))
+    (populate-reduction-func! rfn infos byref)
+    (cfg/set-ip-end! cont)
+    (cfg/ip)))

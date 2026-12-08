@@ -280,6 +280,160 @@
   (inline-cleanup! (mapv #(region-n % 2) (:decls info)) @(:llvm info) "omp.private.dealloc" false))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; Reductions (collectReductionDecls, allocReductionVars, initReductionVars, collectReductionInfo, the generators)
+
+(defn- reduction-info
+  "The reduction clause: its block arguments (from `start`), variables, omp.declare_reduction ops (regions alloc, init, combiner,
+  atomic, cleanup, data_ptr_ptr), by-reference flags, and the private variables (privateReductionVariables), the
+  reductionVariableMap and the deferred stores as they are made."
+  [f vars start]
+  (let [args (region-entry-args (first (l/op-regions f)))
+        syms (let [a (l/resolve-alias (l/attr f :reduction_syms))] (if (sequential? a) a []))
+        byref (let [b (l/resolve-alias (l/attr f :reduction_byref))] (if (seq? b) (mapv true? (nth b 2 [])) []))
+        decls (mapv #(lookup-symbol "omp.declare_reduction" (sym-name %)) syms)]
+    (doseq [d decls] (when-not (= 6 (count (l/op-regions d))) (fail "omp.declare_reduction's regions")))
+    {:args (subvec args start (+ start (count vars)))
+     :vars vars
+     :decls decls
+     :byref (if (seq byref) byref (vec (repeat (count vars) false)))
+     :priv (atom (vec (repeat (count vars) nil)))
+     :map (atom {})
+     :deferred (atom [])}))
+
+(defn- has-region? [d k] (seq (l/region-blocks (region-n d k))))
+(defn- decl-type [d] (l/ltype (l/attr d :type)))
+(defn- note-var! [ri i v] (swap! (:map ri) (fn [m] (let [k (nth (:vars ri) i)] (if (contains? m k) m (assoc m k v))))))
+
+(defn- reduction-alloca!
+  "The private copy of a reduction: CreateAlloca of its type, then CreatePointerBitCastOrAddrSpaceCast to ptr."
+  [t]
+  (when (not= (ompb/alloca-as) 0) (ompb/orefuse "a reduction variable's addrspacecast (the alloca address space not 0)"))
+  (ompb/alloca! t nil))
+
+(defn- alloc-reduction-vars!
+  "allocReductionVars: at the alloca block's terminator, each reduction's private copy: by value an alloca of its type (the
+  block argument); by reference with an alloc region, the region inlined (omp.reduction.alloc), an alloca of the type to hold
+  what it yields (stored later: the deferred stores), the block argument what it yields; by reference without one, nothing yet."
+  [ri [ab _]]
+  (cfg/with-guard
+    (cfg/restore-ip! [ab (cfg/term-id ab)])
+    (doseq [[i d] (map-indexed vector (:decls ri))]
+      (if (nth (:byref ri) i)
+        (when (has-region? d 0)
+          (let [ys (with-isolated-values (inline-convert-regions! (region-n d 0) "omp.reduction.alloc"))
+                _ (when-not (= 1 (count ys)) (fail "expected one allocation to be yielded"))
+                _ (cfg/restore-ip! [ab (cfg/term-id ab)])
+                var (reduction-alloca! (decl-type d))
+                y (first ys)
+                _ (when-not (= 'ptr (:t y)) (ompb/orefuse "an alloc region's yield in another address space (an addrspacecast)"))]
+            (swap! (:deferred ri) conj [y var])
+            (swap! (:priv ri) assoc i var)
+            (l/map-value! (nth (:args ri) i) y)
+            (note-var! ri i y)))
+        (let [var (reduction-alloca! (decl-type d))]
+          (l/map-value! (nth (:args ri) i) var)
+          (swap! (:priv ri) assoc i var)
+          (note-var! ri i var))))))
+
+(defn- map-init-args!
+  "mapInitializationArgs: the init region's mold argument the variable (loaded as omp_orig when the mold is no pointer and the
+  variable is one), its allocation argument (when it has two) the reductionVariableMap's value."
+  [ri d i]
+  (let [args (l/mlir-block-args (first (l/region-blocks (region-n d 1))))
+        [mold mt] (first args)
+        src (l/value-of (nth (:vars ri) i))
+        orig (if (and (not (ir/ptr-type? (l/ltype mt))) (ir/ptr-type? (:t src))) (ompb/load! (l/ltype mt) src "omp_orig") src)]
+    (l/map-value! mold orig)
+    (when (> (count args) 1) (l/map-value! (first (second args)) (get @(:map ri) (nth (:vars ri) i))))))
+
+(defn- init-reduction-vars!
+  "initReductionVars: a block omp.reduction.init split off at the builder; the by-reference copies without an alloc region
+  allocated at the latest alloca block's terminator; at the init block the deferred stores, then each init region inlined
+  (omp.reduction.neutral) and what it yields stored: by value into the private copy, by reference (no alloc region) into the
+  new alloca, which becomes the private variable (the block argument the yield)."
+  [ri ab]
+  (when (seq (:vars ri))
+    (let [init-b (cfg/split-bb! l/*fn* true "omp.reduction.init")
+          _ (cfg/restore-ip! [ab (cfg/term-id ab)])
+          byref-vars (vec (for [[i d] (map-indexed vector (:decls ri))]
+                            (when (and (nth (:byref ri) i) (not (has-region? d 0))) (reduction-alloca! (decl-type d)))))]
+      (set-ip-possibly-empty! init-b)
+      (doseq [[v a] @(:deferred ri)] (ompb/store! v a))
+      (doseq [[i d] (map-indexed vector (:decls ri))]
+        (let [ys (with-isolated-values
+                   (map-init-args! ri d i)
+                   (inline-convert-regions! (region-n d 1) "omp.reduction.neutral"))]
+          (when-not (= 1 (count ys))
+            (fail "expected one value to be yielded from the reduction neutral element declaration region"))
+          (set-ip-possibly-empty!)
+          (cond
+            (and (nth (:byref ri) i) (has-region? d 0)) nil
+            (nth (:byref ri) i) (let [bv (nth byref-vars i)]
+                                  (ompb/store! (first ys) bv)
+                                  (swap! (:priv ri) assoc i bv)
+                                  (l/map-value! (nth (:args ri) i) (first ys))
+                                  (note-var! ri i (first ys)))
+            :else (ompb/store! (first ys) (nth @(:priv ri) i))))))))
+
+(defn- region-gen
+  "A generator inlining the decl's region `k` at the point (MLIR's builder restored there), its two arguments `a` and `b`; what it
+  yields."
+  [d k block-name]
+  (fn [ip a b]
+    (cfg/restore-ip! ip)
+    (with-isolated-values
+      (let [region (region-n d k)
+            [[x] [y]] (l/mlir-block-args (first (l/region-blocks region)))]
+        (l/map-value! x a)
+        (l/map-value! y b)
+        (inline-convert-regions! region block-name)))))
+
+(defn- reduction-infos
+  "collectReductionInfo: each reduction's element type (the decl's type), variable, private copy, combiner (makeReductionGen:
+  omp.reduction.nonatomic.body, its one yield) and atomic generator (makeAtomicReductionGen: omp.reduction.atomic.body, none
+  yielded; nil without an atomic region)."
+  [ri]
+  (vec (for [[i d] (map-indexed vector (:decls ri))]
+         (let [gen (region-gen d 2 "omp.reduction.nonatomic.body")
+               agen (region-gen d 3 "omp.reduction.atomic.body")]
+           {:et (decl-type d)
+            :var (l/value-of (nth (:vars ri) i))
+            :priv (nth @(:priv ri) i)
+            :gen (fn [ip a b] (let [ys (gen ip a b)]
+                                (when-not (= 1 (count ys)) (fail "expected a single element"))
+                                (first ys)))
+            :atomic-gen (when (has-region? d 3)
+                          (fn [ip _ a b] (let [ys (agen ip a b)] (when (seq ys) (fail "an atomic region's yield")))))}))))
+
+(defn- reduction-cleanup!
+  "inlineOmpRegionCleanup of the decls' cleanup regions (omp.reduction.cleanup) on the private copies, loaded."
+  [ri]
+  (inline-cleanup! (mapv #(region-n % 4) (:decls ri)) @(:priv ri) "omp.reduction.cleanup" true))
+
+(defn- check-reduction-mod!
+  "The reduction clause's task modifier: emitTaskReductionInitCall's task reduction scope (O4)."
+  [f ri]
+  (when (and (seq (:vars ri)) (= "task" (some-> (l/attr f :reduction_mod) l/enum-str)))
+    (ompb/orefuse "the task reduction modifier (__kmpc_taskred_modifier_init, O4)")))
+
+(defn- create-reductions-and-cleanup!
+  "createReductionsAndCleanup (not teams): an unreachable at the builder as createReductions' point, then the barrier of a
+  worksharing loop at its continuation (a location of no debug location), the unreachable erased, the cleanup regions inlined."
+  [ri alloca-ip nowait?]
+  (when (seq (:vars ri))
+    (let [infos (reduction-infos ri)
+          tmp (cfg/emit-unreachable!)
+          tb l/*insert*]
+      (cfg/restore-ip! [tb (:id tmp)])
+      (let [cont-ip (ompb/create-reductions! alloca-ip infos (:byref ri) nowait?)]
+        (cfg/restore-ip! cont-ip)
+        (set! l/*cur-loc* nil)
+        (let [after (ompb/create-barrier! :for false true)]
+          (cfg/erase! (cfg/block-containing l/*fn* (:id tmp)) (:id tmp))
+          (cfg/restore-ip! after)))
+      (reduction-cleanup! ri))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; The constructs
 
 (defn- check-parallel!
@@ -303,8 +457,9 @@
   [f]
   (let [s (segs f)
         _ (check-parallel! f s)
-        _ (when (seq (:reduction_vars s)) (ompb/orefuse "omp.parallel's reduction clause (O2b)"))
         info (private-vars-info f (:private_vars s) 0)
+        ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
+        _ (check-reduction-mod! f ri)
         cancellable? (construct-cancellable? f)
         region (first (l/op-regions f))
         if-cond (when-let [c (first (:if_expr s))] (l/value-of c))
@@ -315,14 +470,26 @@
                    (allocate-private-vars! info alloca-ip)
                    (let [ab (first alloca-ip)
                          alloca-ip [ab (cfg/term-id ab)]]
+                     (alloc-reduction-vars! ri alloca-ip)
                      (cfg/restore-ip! code-ip)
                      (init-private-vars! info)
                      (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
-                     (binding [*alloc-stack* (conj *alloc-stack* {:ip alloca-ip :dealloc dealloc})]
-                       (convert-omp-op-regions! region "omp.par.region" false))))
+                     (init-reduction-vars! ri ab)
+                     (let [[cont _] (binding [*alloc-stack* (conj *alloc-stack* {:ip alloca-ip :dealloc dealloc})]
+                                      (convert-omp-op-regions! region "omp.par.region" false))]
+                       ;; the reductions at the continuation's terminator, an unreachable their point
+                       (when (seq (:vars ri))
+                         (let [infos (reduction-infos ri)]
+                           (cfg/restore-ip! [cont (cfg/term-id cont)])
+                           (let [tmp (cfg/emit-unreachable!)]
+                             (cfg/restore-ip! [cont (:id tmp)])
+                             (let [after (ompb/create-reductions! alloca-ip infos (:byref ri) false)]
+                               (cfg/erase! (cfg/block-containing l/*fn* (:id tmp)) (:id tmp))
+                               (cfg/restore-ip! after))))))))
         fini (fn [code-ip]
                (let [old (cfg/ip)]
                  (cfg/restore-ip! code-ip)
+                 (reduction-cleanup! ri)
                  (cleanup-private-vars! info)
                  (when cancellable? (ompb/create-barrier! :unknown false false))
                  (cfg/restore-ip! old)))
@@ -368,7 +535,6 @@
   (let [s (segs f)
         _ (check-wsloop! f s)
         _ (when (seq (:linear_vars s)) (ompb/orefuse "omp.wsloop's linear clause (O3b)"))
-        _ (when (seq (:reduction_vars s)) (ompb/orefuse "omp.wsloop's reduction clause (O3b)"))
         _ (when (= "omp.distribute" (direct-parent)) (ompb/orefuse "omp.wsloop in omp.distribute (O4)"))
         _ (when (construct-cancellable? f) (ompb/orefuse "a cancellable worksharing loop (O4)"))
         region (first (l/op-regions f))
@@ -379,10 +545,14 @@
         kind (some-> (l/attr f :schedule_kind) l/enum-str)
         chunk (when-let [c (first (:schedule_chunk s))] (sext-or-trunc! (l/value-of c) iv-t))
         info (private-vars-info f (:private_vars s) 0)
+        ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
         [alloca-ip _] (find-alloc-insert-points!)
         _ (allocate-private-vars! info alloca-ip)
+        _ (alloc-reduction-vars! ri alloca-ip)
         _ (init-private-vars! info)
         _ (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
+        _ (init-reduction-vars! ri (first alloca-ip))
+        _ (check-reduction-mod! f ri)
         ordered? (some? (l/attr f :ordered))
         mod (some-> (l/attr f :schedule_mod) l/enum-str)
         simd? (l/flag? f :schedule_simd)
@@ -394,6 +564,7 @@
     (cfg/restore-ip! [cont (cfg/first-id cont)])
     (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic") (= mod "nonmonotonic") ordered?)
     (ompb/pop-fini!)
+    (create-reductions-and-cleanup! ri alloca-ip (l/flag? f :nowait))
     (cleanup-private-vars! info)))
 
 (defn- convert-loop-nest!
