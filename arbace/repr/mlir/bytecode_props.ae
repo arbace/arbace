@@ -31,7 +31,9 @@
   native properties in the reverse of their declared order (genPropertiesSupport's order broken on one side), :unwritten
   the writer writes none at version 5 and on (as below it), the reader still reading them; (L4) :optional-unflagged the
   writer writes an OptionalProp without its presence bool, :array-unsized an ArrayProp without its length, :nice-swapped
-  test.with_nice_properties' value before its label."
+  test.with_nice_properties' value before its label; (L5) :family-of-coding the values of an :int-array coding taken by
+  the coding's own family (IntArrayProp's DenseI64ArrayAttr) where arbace.repr.mlir.props gives another (ArrayProp<I64Prop>'s
+  ArrayAttr, D4)."
   #{})
 
 (def table
@@ -129,14 +131,11 @@
       :else fam)))
 
 (defn- to-attr
-  "convertToAttribute of the storage value `v`: the families' (arbace.repr.mlir.props), IntArrayProp's DenseIxArrayAttr,
-  OptionalProp's 0- or 1-element ArrayAttr, ArrayProp's ArrayAttr, PropertiesWithCustomPrint's DictionaryAttr."
+  "convertToAttribute of the storage value `v`: the families' (arbace.repr.mlir.props: since D4 also IntArrayProp's
+  DenseIxArrayAttr, OptionalProp's 0- or 1-element ArrayAttr, ArrayProp's ArrayAttr, an optional's storage props/nullopt or
+  (props/present v)), PropertiesWithCustomPrint's DictionaryAttr."
   [fam v]
   (case (:kind fam)
-    :int-array (list 'array (symbol (str "i" (:width fam))) (vec v))
-    ;; a present value is (::some x), nullopt nil (an optional of an optional tells them apart)
-    :optional (if (nil? v) [] [(to-attr (:inner fam) (second v))])
-    :array (mapv #(to-attr (:elem fam) %) v)
     :nice {:label (:label v) :value (list 'int (long (:value v)) 'i32)}
     (props/to-attr fam v)))
 
@@ -144,16 +143,6 @@
   "convertFromAttribute of the attribute form `a`: the storage value, or ::props/fail."
   [fam a]
   (case (:kind fam)
-    :int-array (if (and (seq? a) (= 'array (first a)) (= (symbol (str "i" (:width fam))) (second a)))
-                 (mapv long (nth a 2))
-                 ::props/fail)
-    ;; "expected optional properties to materialize as arrays", "... to become 0- or 1-element arrays"
-    :optional (cond (and (vector? a) (empty? a)) nil
-                    (and (vector? a) (= 1 (count a))) (let [x (from-attr (:inner fam) (first a))] (if (= ::props/fail x) x (list ::some x)))
-                    :else ::props/fail)
-    :array (if (vector? a)
-             (let [xs (mapv #(from-attr (:elem fam) %) a)] (if (some #(= ::props/fail %) xs) ::props/fail xs))
-             ::props/fail)
     ;; setPropertiesFromAttribute: a DictionaryAttr, its `label` a StringAttr, its `value` an IntegerAttr (getSExtValue,
     ;; then the int)
     :nice (let [lb (when (map? a) (some (fn [[k x]] (when (= "label" (name k)) x)) a))
@@ -220,7 +209,7 @@
                      "& propStorage) -> ::mlir::LogicalResult { " (subst (subst (:cfa p) "$_attr" "propAttr") "$_storage" "propStorage")
                      " }(presentAttr, presentVal); if (::mlir::failed(presentRes)) return ::mlir::failure(); "
                      "$_storage = std::move(presentVal); return ::mlir::success();"))
-     :fam {:kind :optional :inner (:fam p) :init nil}
+     :fam {:kind :optional :elem (:fam p) :init props/nullopt}
      :cd {:kind :optional :inner (:cd p)}}))
 
 (defn- arrays-of
@@ -281,7 +270,7 @@
   (let [d (norm (:default-value c)) sd (norm (:storage-default c))
         empty-array? (fn [^String t] (boolean (re-matches #"(?:::)?llvm::(?:ArrayRef|SmallVector)<[A-Za-z0-9_:<>, ]*>\{\}" t)))]
     (case (:kind fam)
-      :optional (if (or (empty? d) (= d "std::nullopt")) nil ::none)
+      :optional (if (or (empty? d) (= d "std::nullopt")) props/nullopt ::none)
       (:array :int-array) (if (and (or (empty? d) (empty-array? d)) (or (empty? sd) (empty-array? sd))) [] ::none)
       ::none)))
 
@@ -339,8 +328,33 @@
                  (= (norm (:convert-from-attribute c)) (:cfa o)))
         (select-keys o [:fam :cd])))))
 
+(defn- elem-fam
+  "An array family's element family (D4's :elem; an :int-array's integer)."
+  [fam] (or (:elem fam) (when (= :int-array (:kind fam)) {:kind :int :width (:width fam) :signed true})))
+
+(defn- agree?
+  "A coding `cd` (the bytes, matched with the record's code) and a family `fam` (the values, arbace.repr.mlir.props's or
+  the composite's) of one property agree: the same shape, element for element. ArrayProp<IntProp>'s code is IntArrayProp's
+  (the length, then each element's varint), so an :int-array coding agrees with an :array family of integers (D4's
+  ArrayProp<I64Prop>, its attribute an ArrayAttr) as with an :int-array one (its attribute a DenseI64ArrayAttr)."
+  [cd fam]
+  (case (:kind cd)
+    :bool (contains? #{:bool :unit} (:kind fam))
+    :int (= :int (:kind fam))
+    :enum (= :enum (:kind fam))
+    :string (= :string (:kind fam))
+    :int-array (or (= :int-array (:kind fam)) (and (= :array (:kind fam)) (= :int (:kind (:elem fam)))))
+    :attr true
+    :optional (and (= :optional (:kind fam)) (boolean (agree? (:inner cd) (:elem fam))))
+    :array (and (contains? #{:array :int-array} (:kind fam)) (boolean (agree? (:elem cd) (elem-fam fam))))
+    :nice (= :nice (:kind fam))
+    false))
+
 (defn specs
-  "The op's native properties: [{:name :fam :coding}], in the table's order (the ops' arguments'), each checked."
+  "The op's native properties: [{:name :fam :coding}], in the table's order (the ops' arguments'), each checked: the
+  coding L3's family code or, for a composite or the test dialect's own, L4's (633-L11: generated from the template and
+  compared with the record); the values arbace.repr.mlir.props's family (D4: ArrayProp, IntArrayProp, OptionalProp too),
+  else the composite's; the two agreeing (`agree?`)."
   [^String op e]
   (let [ps (or (get @by-op op) (refuse! (str "the native properties of " op " are not in mlir/bytecode-props.edn") {:what :native-properties :op op}))
         entries (into {} (map (juxt :name identity) (:properties e)))]
@@ -351,15 +365,17 @@
                      alt (when (or (:refuse cd0) (:refuse fam0))
                            (or (own op p entry)
                                (let [x (composite p entry)] (if (:refuse x) {:refuse-cd (:refuse cd0) :refuse-fam (:refuse fam0)} x))))
-                     [cd fam] (if (and alt (:cd alt)) [(:cd alt) (:fam alt)] [cd0 fam0])]]
+                     cd (if (and alt (:cd alt)) (:cd alt) cd0)
+                     fam (cond (and (contains? *broken* :family-of-coding) (= :int-array (:kind cd)))
+                               {:kind :int-array :width (first (int-types (:elem cd))) :init []}
+                               (not (:refuse fam0)) fam0
+                               (and alt (:fam alt)) (:fam alt)
+                               :else fam0)]]
            (do (when (:refuse cd) (refuse! (str "the native property " (:name p) " of " op ": " (:refuse cd) " is not ported")
                                            {:what :native-properties :op op}))
                (when (:refuse fam) (refuse! (str "the native property " (:name p) " of " op ": " (:refuse fam))
                                             {:what :native-properties :op op}))
-               (when-not (case (:kind cd)
-                           :bool (#{:bool :unit} (:kind fam)) :int (= :int (:kind fam)) :enum (= :enum (:kind fam))
-                           :string (= :string (:kind fam)) :int-array (= :int-array (:kind fam)) :attr true
-                           (:optional :array :nice) (some? alt))
+               (when-not (agree? cd fam)
                  (refuse! (str "the native property " (:name p) " of " op ": its coding and its family differ")
                           {:what :native-properties :op op}))
                {:name (:name p) :fam fam :coding cd})))))
@@ -374,7 +390,6 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; writing and reading
 
-(defn- elem-fam [fam] (if (= :int-array (:kind fam)) {:kind :int :width (:width fam) :signed true} (:elem fam)))
 
 (defn- write-value
   "The writer's calls for the storage value `v` of coding `cd` and family `fam` (recursive: OptionalProp writes a bool
@@ -387,8 +402,9 @@
     :string [[:str v]]
     :int-array (into [[:v (count v)]] (map #(vector :v (long %)) v))
     :attr [[:a (attr-e (to-attr fam v))]]
-    :optional (into (if (contains? *broken* :optional-unflagged) [] [[:b (if (some? v) 1 0)]])
-                    (when (some? v) (write-value (:inner cd) (:inner fam) (second v) attr-e)))
+    :optional (let [present? (not= props/nullopt v)]
+                (into (if (contains? *broken* :optional-unflagged) [] [[:b (if present? 1 0)]])
+                      (when present? (write-value (:inner cd) (:elem fam) (::props/some v) attr-e))))
     :array (into (if (contains? *broken* :array-unsized) [] [[:v (count v)]]) (mapcat #(write-value (:elem cd) (elem-fam fam) % attr-e) v))
     ;; writeOwnedString(*prop.label); writeVarInt(prop.value): the int converted to uint64_t
     :nice (cond-> [[:str (:label v)] [:v (long (:value v))]] (contains? *broken* :nice-swapped) (-> rseq vec))))
@@ -422,7 +438,7 @@
                            (vec (repeatedly n #(trunc (io/varint! r) w s))))
               :attr (let [a ((:attr f) r) x (from-attr fam a)]
                       (if (= ::props/fail x) (io/fail! (str "the native property " name " of " op ": its attribute does not convert")) x))
-              :optional (when-not (zero? (long (io/byte! r))) (list ::some (rd (:inner cd) (:inner fam))))
+              :optional (if (zero? (long (io/byte! r))) props/nullopt (props/present (rd (:inner cd) (:elem fam))))
               :array (let [n (io/varint! r)] (vec (repeatedly n #(rd (:elem cd) (elem-fam fam)))))
               ;; readString(label), readVarInt(value), `prop.value = value` (an int)
               :nice (let [lb ((:string f) r) v (io/varint! r)] {:label lb :value (trunc v 32 true)})))]

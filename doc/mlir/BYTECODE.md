@@ -170,6 +170,10 @@ changed). Each fails as it must; each paired check passes.
 - **633-L10** (L4): uselist_orders.mlir's two RUN lines stay classed: `-test-verify-uselistorder` is a test pass (§11).
 - **633-L11** (L4): a composite property's code is generated from Properties.td's templates and compared with the record's
   text, never assumed from the storage type; the test dialect's own C++ is ported by hand, keyed by op and property (§11).
+- **633-L12** (L5): a native property's values (storage, convertToAttribute, convertFromAttribute) are
+  arbace.repr.mlir.props' family whenever it gives one (D4: ArrayProp, IntArrayProp, OptionalProp too), so the bytecode
+  reads and writes the forms the text reader gives; the bytes stay the coding's (633-L11), the two agreeing shape for
+  shape (§12).
 
 ## 8. What is left
 
@@ -181,6 +185,8 @@ changed). Each fails as it must; each paired check passes.
   MLIR's own: no `.mlirbc` of the pin has a native property but the test ops' hand-written ones.
 - Another dialect's DenseElementTypeInterface type (tosa's), resources of a dialect but builtin and test.
 - The canonical prints of D's engine: VersionedProperties' custom printer, the complex dense element `(a,b)`.
+- Others' rows (L5, §12): the runs' print through the asmprinter's aliases and SMT's result names and `#smt.bv` printer
+  (P2's), ptr.gather's mask type in the read forms (D's).
 - The passes of the RUN lines (`-test-bytecode-roundtrip`, `-test-verify-uselistorder` (633-L10), `-canonicalize`, lazy
   loading's pipeline).
 - Use-list orders of text input (633-L5).
@@ -495,3 +501,43 @@ none regressed; the classes `:custom-encoding` and `:test-dialect-interfaces` ho
 | `--version 0` samples bytecode-tests | 18 of 28 and 68 of 69, the rest classed; 12.8 s, 1.71 GB peak |
 | `--version 5` samples bytecode-tests | 27 of 28 and 69 of 69; 13.0 s, 1.66 GB peak |
 | print-check (`ARBACE_LOADED_LOG`) | 134 of 184, 4 unclassified, as at the coordinator's d7173be60 (P2's to class): it loads 93 namespaces, none of the bytecode ones; 58.3 s, 1.68 GB peak |
+
+## 12. L5 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 927aa2bf5 merged)
+
+**D4's property families.** D4 (arbace.repr.mlir.props) gives ArrayProp, IntArrayProp and OptionalProp families of its own:
+an array's storage the vector of its elements', an optional's `props/nullopt` or `(props/present v)` (`{::props/some v}`),
+their attributes an ArrayAttr, a DenseIxArrayAttr, a 0- or 1-element ArrayAttr; ArrayProp<I64Prop> is now `{:kind :array}`
+(an ArrayAttr of IntegerAttrs), where L3's value-family fallback had made it an :int-array (a DenseI64ArrayAttr). At the
+merge the bytecode refused it ("its coding and its family differ": L3's coding of ArrayProp<I64Prop> is IntArrayProp's
+code, the family D4's array), so test.with_array_properties (bytecode-samples.mlir#3-#5, `_check/text-array-props`) and
+test.op_with_property_predicates (#6, IR/test-op-property-predicates.mlir#0, #1) failed. DECISION 633-L12: the values are
+D4's family whenever it gives one, so the bytecode reads and writes the forms the text reader gives; the bytes stay the
+coding's (L3's family code, or L4's generated from the template and compared with the record, 633-L11); the two must
+agree shape for shape (`bytecode-props/agree?`: an :int-array coding, a length and each element's varint, agrees with an
+:int-array family and with an :array family of integers; an optional's coding with an optional family over an agreeing
+element; an array's likewise). L4's own optional storage (`nil`, `(::some x)`) is gone: the composites' families now use
+D4's representation (`:elem`, `props/nullopt`), and the conversions of :array, :int-array and :optional are props'.
+Alternatives: (b) keep L4's families and convert at the edge (two representations of one storage); (c) take the coding's
+family over D4's (the forms read back would hold `array<i64: ...>` where the text holds `[...]`: the control below). (a)
+taken. The 91 of 93 properties stay coded (:int-array 9 codings, :array 4, :optional 18, the rest as L4).
+
+**The rows that are not the bytecode's**, classed (`test/mlir/divergences-bytecode.edn`):
+- `:read-level-type` (new): ptr.gather's mask. PtrOps.td:128's TypesMatchWith transformer
+  `::llvm::cast<ShapedType>($_self).clone(IntegerType::get($_self.getContext(), 1))` is not applied by the format engine: the
+  read forms hold the op's type with the mask typed as the result (`vector<4xf32>`) where `%mask` is `vector<4xi1>`. The
+  bytecode writes each operand by its value, as MLIR, so the forms read back differ there (probed: op 42 of
+  Target/LLVMIR/ptr.mlir#0, op 41 of Dialect/Ptr/ops.mlir#0). Not AlignmentProp: ptr.load's and ptr.gather's alignment are
+  coded and bytecode-samples.mlir#11 passes. D's (the board, 2026-12-08); the rows: Ptr/ops.mlir:1, its section at 6 and
+  5, Target/LLVMIR/ptr.mlir#0.
+- `:native-props-below-v5`: the sections D4 lets read, LLVMIR/roundtrip.mlir#0 (llvm.add's overflowFlags) and
+  Ptr/ops.mlir#0 (ptr.ptr_add's flags), at 0 to 4, their native properties lost as MLIR loses them.
+- `:run-print-aliases`: LLVMIR/roundtrip.mlir:1, which reads since D4, stops at its line 840, `#alias_scope`: canonical-text
+  prints the attribute in place; print-check passes the file through the asmprinter's aliases, which the runs take with
+  P2's opt-print (announced, not merged at 927aa2bf5).
+- `:run-print-p2` (new): SMT/bitvectors.mlir:1 at its line 5, `%c5_bv32` (BVConstantOp::getAsmResultNames) and at line 7
+  `#smt.bv<92>` (BitVectorAttr's decimal printer): P2's; its section passes at every version.
+
+**Control added**: `_control/text-array-props-coding-family` (`bytecode-props/*broken*` :family-of-coding: an :int-array
+coding's values taken by the coding's own family, IntArrayProp's DenseI64ArrayAttr, not D4's ArrayProp family): the section
+reads back to `ints = array<i64: 1, -2, 3>` where the text holds `[1, -2, 3]`, and differs; `_check/text-array-props`
+passes.
