@@ -99,8 +99,62 @@ MEASURED
 
 ## Decisions
 
-DECISIONS
+**DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
+is called; loading it changes nothing. D's canonical text prints a section generic when the hook reports a failure, so
+installing the hook on load would change the read level's records whenever a namespace that requires the verifier is loaded,
+and asm cannot require the verifier (the verifier requires asm). Alternatives considered: installing on load (a side effect of
+a require), and asm calling the verifier through a resolved var (the same cycle at run time). The caller that wants the
+canonical text to follow MLIR's verifier (D's judge, E2's printer) installs it.
+
+**DECISION 633-M2 (mlir-opt's registry from the ODS table).** The dialects mlir-opt registers are the ODS table's (`mlir/ods.edn`
+`:dialects`): `registered-dialect?` decides the unregistered dialect errors, and Parser.cpp's note for a custom op of an unknown
+dialect lists them with builtin marked `(*)` (loaded but not registered: MLIRContext loads builtin itself). The ops of a
+registered dialect are its ODS records plus the test dialect's run-time ops (`TestDialect.cpp`'s `DynamicOpDefinition`s); the
+dialects that allow unknown ops are those whose constructor calls `allowUnknownOperations()` at the pin: llvm
+(`LLVMDialect.cpp:4518`), nvvm (`NVVMDialect.cpp:6365`), rocdl (`ROCDLDialect.cpp:65`), spirv (`SPIRVDialect.cpp:139`), shape
+(`Shape.cpp:144`) and test (`test/lib/Dialect/Test/TestDialect.cpp:356`). Alternative considered: mlir-opt 23.1.7's own list (`--show-dialects`): there is no mlir-opt here.
+
+**DECISION 633-M3 (what ML6 judges).** A section of kind diagnostics is judged on the reader's error, else the verifier's
+diagnostics (none expected of a valid one). A section of kind pass-diagnostics or translation that reads and verifies with no
+diagnostic is `:left`: its expected diagnostics are its passes' (ML7); one that gives a diagnostic is judged (mlir-opt stops
+there). A custom op the reader has no port of is `:custom`, no verdict. Alternative considered: judging every section as
+diagnostics, which counts the passes' diagnostics as ML6's misses.
+
+**DECISION 633-M4 (the first error, measured).** "The reader's first error matches the expected one at its line and with its
+text" is the judge's own answer for the first emitted diagnostic: `process` matched it to an expected diagnostic of its kind at
+its line whose text it holds (a substring, or the `-re` regex), as -verify-diagnostics matches it (`:first-matched`). A section
+passes only when every expected diagnostic is produced and nothing else is: the first error can match while a note expected
+with it is missing.
+
+**DECISION 633-M5 (what the verifier does not model).** The asm result names (`OpAsmOpInterface::getAsmResultNames`): an op
+printed in a diagnostic (`block with no terminator, has OP`) numbers its results `%N` where MLIR may write `%c1_i32` (E2's
+printer, ML7's `SSANameState`); the tests quote that message's prefix. A custom region's name shadowing (`parseRegion`'s
+`enableNameShadowing`, the custom parsers of a few test ops): the forms do not record it, and no section of the tier needs it.
+The `Same*` traits and the uses compare types by their forms after the aliases and the uniquing of the default spellings
+(`unique-form`); a spelling the uniquing makes one that `unique-form` does not know would give a false type mismatch (one met
+in the valid corpus, `Dialect/MemRef/subview.mlir#0`, now known).
+
+
+**DECISION 633-M6 (when a custom op's operands resolve).** The forms do not say when a custom parser called
+`resolveOperands`; the build resolves a custom op's operands before its regions (the parsers of the tier's region ops resolve
+their operands first: `AffineForOp::parse`'s `parseBound`, `scf.for`'s, `linalg`'s `parseCommonStructuredOpParts`), a generic
+op's after its regions and its type, as `parseGenericOperation` does. The difference shows only when an operand names a value
+its own region defines: `region entry argument '%x' is already in use` (custom, `Dialect/Affine/invalid.mlir#44`) against a
+forward reference resolved by the region (generic). Alternative considered: a per-op table of the parsers' order, for a parser
+that resolves after its region (none met in the tier).
+
+**DECISION 633-M7 (the classes).** A non-pass is classed by the stage that emitted the section's first diagnostic and the
+first expected diagnostic left unproduced (the reason `STAGE: MESSAGE (at L:C) / not produced: TEXT`): `:reader-diverges` the
+reader's errors that are not MLIR's (D's, F's: reported on the board), `:ods-invariants` an ODS invariant's message left (K's
+633-K2), `:op-verifier` an op's own verifier's (`'NAME' op ...`), `:not-ported` any other verifier's (attributes', types',
+properties', the test dialect's remarks). A deferred class takes a section whose walk went past the unported check and
+reached a later structural one (`block with no terminator` after an op whose ODS check would have stopped the walk): the
+first message is ours, the cause the missing check. The sections whose expected diagnostics are all structural are counted
+apart (`v/structural-messages`), so a structural miss cannot hide in a deferred class.
 
 ## 23.1.7 against the pin
 
-PIN
+None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR tool (no `mlir-opt`), so nothing of ML6 was run
+against 23.1.7; every message and rule here is the pin's source (llvmorg-23.1.5), and the expected diagnostics are the pin's
+tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`, `lib/IR/SymbolTable.cpp` and
+`lib/AsmParser/Parser.cpp` are what the 23.1.x point releases would have to change for a case to appear.
