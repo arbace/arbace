@@ -154,8 +154,8 @@ M's to adopt) 713 pass, 20 and 0 (`:ods-invariants` 275 to 237). The 20 left: LL
 `:mlir/also`), Vector/invalid#174, #175 (verify-inherent-attrs at the op, `:mlir/attr-dict` is MLIR's place: K's), test dialect
 ops not ported (eight transform tests, invalid-custom-print-parse#0, #2), Linalg/elementwise#4, #5 and
 transform-ops-invalid#9 (their ops' parsers), Linalg/invalid#181 (a warning), invalid-builtin-attributes#69 (the split: the
-marker in the middle of line 532 ends #69 and starts #70, the expectation on 533 is #70's), and Vector/invalid#136, which the
-prefix row above takes (after that measure). The roundtrip core tier gives 8,800 pass, 0 unclassed, samples 10 of 10: the 12
+marker in the middle of line 532 ends #69 and starts #70, line 534's expectation is #70's); Vector/invalid#136 passed once the
+prefix row above was in (the last measure, b402ae39f: 714 pass, 19 `:reader-diverges`). The roundtrip core tier gives 8,800 pass, 0 unclassed, samples 10 of 10: the 12
 sections that leave `pass` (Dialect/Func/invalid#0, Tensor/invalid#50, #74, #75, Vector/invalid#0, #18, #130,
 Target/LLVMIR/llvmir-invalid#22, #24-#26, #31) expect errors and are now read errors with mlir-opt's message, which M's check
 passes. `test/mlir/read-samples.mlir#3`'s `dense<tensor<2xi32> : [1, 2]>` was invalid (IntegerType::convertFromAttribute
