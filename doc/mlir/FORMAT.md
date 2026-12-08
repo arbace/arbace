@@ -179,17 +179,81 @@ attribute or type the reader keeps opaque (its dialect's syntax not ported), or 
 before D3); (b) refuse the op (listed `custom format`), losing sections that read today; (c) assume it is not of the class (false
 errors). Recommended (a).
 
+## The engine's remaining refusals (queue 633, D4): as built
+
+D4 takes the 36 core-tier sections the engine still refused at `6d621e8ff` (P's count, 13 print-check files) and K's place for
+the inherent attributes. Each is a port at the pin; what is not ported is refused by name, as before.
+
+| MLIR | here |
+|---|---|
+| a type without a TypeDef as a buildable type: GPUDialect::printType (GPUDialect.cpp:384: AsyncTokenType `!gpu.async.token`, NamedBarrierType, the three sparse handles), LLVMTypes.h's DEFINE_TRIVIAL_LLVM_TYPE (`!llvm.void`, `!llvm.label`, `!llvm.metadata`), builtin's TokenType (`token`) | format.ae's `handwritten-types` and `builtin-type-classes` |
+| builderCalls: `getIntegerType(N, /*isSigned=*/true)` (`siN`), `LLVMStructType::getLiteral(ctx, {...})`, `RankedTensorType::get({ShapedType::kDynamic}, E)`, `pdl::RangeType::get(E)` (RangeType::print, PDLTypes.cpp: `!pdl.range<M>`), a trailing `;` | format.ae's `build-type` |
+| TypesMatchWith's transformers: `pdl::RangeType::get($_self)` (pdl_interp.extract, pdl.types' builder), SMT's `cast<ArrayType>($_self).getRangeType()` and `getDomainType()` (smt.array.broadcast, smt.array.select), `cast<SMTFuncType>($_self).getRangeType()`/`getDomainTypes()` (smt.apply_func; the function type read from its parameters or from its opaque text, SMTTypes.td's format), `PtrMetadataType::get(cast<PtrLikeTypeInterface>($_self))` (ptr.get_metadata: `!ptr.ptr_metadata<T>`, PtrDialect.td:103), Async's `::llvm::cast<ValueType>($_self).getValueType()` (async.runtime.load/store, on `!async.value<T>` as P2's attrs/async.ae structures it: P's 13:14:37Z note; until that merge the opaque text is refused), x86's `VectorType::get({shape[0]}, i1)` mask | format.ae's `apply-transformer*` |
+| inferReturnTypes: DistinctObjectsOp (MemRefOps.cpp: the operands' types), PtrAddOp (PtrDialect.cpp: the base's type, a scalar base over a shaped offset the offset's shape of the base, `the shaped containers type must match`, `shapes of base and offset must match`), BVConstantOp (SMTOps.cpp:22: the value's type), ConcatOp (SMTOps.cpp:174: `!smt.bv<W1+W2>`), LocalOp and LocalGetOp/LocalTeeOp (WasmSSAOps.cpp: `!wasmssa<local ref to T>`, its element type) | `ops/infer.ae` |
+| Properties.td's ArrayProp, IntArrayProp and OptionalProp (:458, :580, :603) | `arbace.repr.mlir.props`' families `:array`, `:int-array`, `:optional` |
+| Tosa_I32Enum<...> of TOSA's EnumAttrs (TosaOpBase.td:228): an anonymous EnumInfo no def names | `arbace/mlir/ods.ae`'s `anonymous-enums`: `mlir/ods.edn`'s `:enums` (DECISION 633-D7) |
+| OpFormatGen.cpp:1630: a declarative format's verifyInherentAttrs reports at the attribute dictionary | `arbace.mlir.verify-ods/verify-inherent-attrs` at `:mlir/attr-dict` for an op read by its format (K's file); a generic op and a linalg structured op at the op (the dictionary K gives the latter also holds what its C++ parser reads after LinalgOps.cpp:327's check: linalg.reduce's `dimensions`, Linalg/invalid#71, #72, reported by the verifier at the op) |
+| isCompatiblePtrType (LLVMTypes.cpp:750): an LLVMAddrSpaceAttrInterface memory space | K's `llvm-compatible-ptr-type?` (`arbace/mlir/preds.ae`) takes NVVM's `#nvvm.memory_space<S>` (NVVMOps.td:109) besides `#llvm.address_space`: Target/LLVMIR/ptr.mlir#0's `!ptr.ptr<#nvvm.memory_space<global>>`, read since D4, was verify-ods' one false positive |
+
+**The array and optional properties.** A wrapper is interpreted when its code is Properties.td's template instantiated with
+its element's code, text for text (`array-code`, `optional-code`: `_makePropStorage`, the element's parser, optional parser,
+printer and conversions substituted as TableGen substitutes them), so nothing is taken from the name. The element is the
+record the key names (`ArrayProp<NonNegativeI64Prop>`); an application the table does not list because only another uses it
+(`IntProp<"int8_t">`, `DefaultValuedProp<I64Prop, "0">`, `ArrayProp<I32Prop>`) is made from its own template; a def that
+does not spell its element (`def AlignmentProp : OptionalProp<I64Prop>`, PtrOps.td:25) takes the table's records of the
+element's storage type whose instantiated template is its code, when they all have one family (ConfinedProp's predicates
+change neither), else it is refused. Their semantics: ArrayProp parses `[e, ...]` with its element's parser
+(parseCommaSeparatedList Square; the optional parser OptionalSquare: nothing without `[`), prints `[e, ...]` with its
+element's printer, and its attribute is an ArrayAttr of the elements' (IntArrayProp's a DenseI64ArrayAttr/DenseI32ArrayAttr,
+ODSSupport's convertToAttribute); OptionalProp delegates to its element's optional parser when the element has one and no
+default (`none` or the element; a delegated parser that finds nothing fails with no diagnostic of its own, so the
+property's `invalid value for property X, expected optional T` stands alone), else `none` | `some<P>` (`expected 'none' or
+'some<prop>'`); its attribute is `[]` or `[a]`, its default `std::nullopt` (elided as an anchor and in prop-dict). The
+storage of a present optional is `(props/present v)`, apart from `props/nullopt`, so `some<none>` of
+`OptionalProp<OptionalProp<I64Prop>>` keeps its two levels (`nested = [[]]`). A storageTypeValueOverride is taken when it is
+the value-initialized storage `T{}` (DefaultValuedProp<ArrayProp<I64Prop>, "::llvm::ArrayRef<int64_t>{}", ...>, its default
+`[]`). Every property family of the table is now interpreted but the five with C++ of their own
+(PropertiesWithCustomPrint, MyStructProperty and MyStructProperty2, VersionedProperties, IntPropertyWithWorseBytecode) and
+TestEnumPropAttrFormAlways (stored in its custom attribute). L4 codes the same families in bytecode (board, 13:07:45Z).
+
+**DECISION 633-D7 (which anonymous enums the table records; taken by D in D4, the user may revisit).** `mlir/ods.edn`'s `:enums`
+held the EnumInfo records a def names; TOSA's EnumAttrs instantiate their EnumInfo inline (`EnumAttr<Tosa_Dialect,
+Tosa_I32Enum<"NanPropagationMode", ...>, "nan_mode">`), so a `DefaultValuedAttr<Tosa_NanPropagationModeAttr,
+"...::PROPAGATE">` had no enum and the engine could not build its default (P's stand-in, DECISION 633-P5). Options: (a) as
+built: every anonymous EnumInfo record of the files read, keyed as the field that names it (CLASS<ARGS>, an EnumParameter's
+`:enum`): TOSA's 8 and SPIR-V's 44 (SPIRV_I32Enum and SPIRV_BitEnum of its EnumAttrs), 1,573 lines; (b) TOSA's alone, by a list
+of names, which the generator does not otherwise keep; (c) leave the table and keep 633-P5's stand-in. Recommended (a): the table
+holds what TableGen makes, no dialect is singled out, and SPIR-V's enum attributes find their cases the same way; with them the
+roundtrip changes no SPIR-V section's verdict (the 33 rows D4 changes are listed below, none SPIR-V's), `bin/repr-mlir preds check`
+gives `mlir/preds.edn` byte for byte, and `ods check` the regenerated table.
+
+**Measured.** At `6d621e8ff` with D4 (`bin/repr-mlir roundtrip`, through the guard): the core tier 8,857 of 9,343 pass (8,824 at
+the base), the format engine's refusals 36 -> 3 (IR/properties.mlir#0, PropertiesWithCustomPrint; IR/enum-attr-roundtrip.mlir#0, an
+EnumPropWithAttrForm's attribute form; Vector/invalid.mlir#234, kept), 33 rows custom -> pass and no other row changed (gpu's async
+token 7, llvm.mlir.metadata_as_value 4, test.op_with_property_predicates' OptionalProp 11, the token types 7, llvm.intr.coro.suspend,
+x86's mask, memref.distinct_objects, ptr.ptr_add with ptr.load's AlignmentProp), the 1 unclassed row the base's
+(IR/test-region-branch-op-verifier.mlir#1), the samples 10 of 10. print-check (`bin/repr-mlir print-check`): 144 of 184 files
+pass (134 at the base), its format refusals 13 -> 1 (IR/properties.mlir); one file passes the read now and fails at FileCheck,
+Dialect/SMT/bitvectors.mlir:5 (smt.bv.constant's result named `%0`: BVConstantOp::getAsmResultNames, `%c5_bv32`, is not among
+`ops/names.ae`'s hooks, and BitVectorAttr's printer, which prints the value in decimal, `#smt.bv<92>` for `0x5c`, is not ported);
+the base's four unclassified rows are unchanged. verify-ods: Vector/invalid.mlir#174, #175 :wrong-line -> :match, IR/token-type.mlir#3
+:unread -> :match, nine :unread -> :refused, no false positive (Target/LLVMIR/ptr.mlir#0 was one, through K's isCompatiblePtrType
+port, above), a new control (`load-ptr-generic-space`). `bin/repr-mlir bytecode check` (L's): the run rows D4 lets read further
+end in other tracks' parts, four of them unclassed beside the base's one (SMT/integers.mlir): LLVMIR/roundtrip.mlir:840 (a
+CHECK of `#alias_scope`) and SMT/basic.mlir:10 (`%a = smt.declare_fun`), which print-check's runs of the same files pass, so the
+bytecode run's own; Ptr/ops.mlir (ptr.gather's AlignmentProp has no bytecode code yet: L4); SMT/bitvectors.mlir:5 (as in
+print-check); the text rows D4 adds pass but Ptr/ops.mlir#0's (the same AlignmentProp refusal).
+
 ## What the engine refuses (each a `custom format: OP: DETAIL` row, never a guess)
 
 - **ODS properties** (`the ODS property NAME: ...`, `the prop-dict's ...`): since D2 (below, "Properties") the engine reads and
-  prints the families of Properties.td and EnumAttr.td whose code is the family's own; it refuses the rest, each by name:
-  OptionalProp (test.op_with_property_predicates 11), ArrayProp (test.with_properties 1), a property stored in its custom attribute,
-  a property whose code is its own, a prop-dict value whose convertFromAttribute fails (test.op_with_enum_prop_attr_form's
-  `#test<enum second>`, an EnumPropWithAttrForm's attribute form, 1): 13 sections in the measure with E1b merged (the 270 of before
-  are read).
+  prints the families of Properties.td and EnumAttr.td whose code is the family's own, since D4 ArrayProp, IntArrayProp and
+  OptionalProp too; it refuses the rest, each by name: a property stored in its custom attribute, a property whose code is its own
+  (IR/properties.mlir#0's test.with_nice_properties, PropertiesWithCustomPrint, 1), a prop-dict value whose convertFromAttribute
+  fails (test.op_with_enum_prop_attr_form's `#test<enum second>`, an EnumPropWithAttrForm's attribute form, 1).
 - **C++ result inference** (`the result types (inferReturnTypes in C++)`): vector.shuffle and bufferization.dealloc are ported
-  (`ops/infer.ae`, D2); left ptr.ptr_add 1 and memref.distinct_objects 1. A port registers it with
-  `(format/register-infer-return-types! "OP" f)`.
+  (`ops/infer.ae`, D2), memref.distinct_objects, ptr.ptr_add, smt.bv.constant, smt.bv.concat and wasmssa's local, local_get and
+  local_tee since D4; none left in the core tier. A port registers it with `(format/register-infer-return-types! "OP" f)`.
 - **Defaults the engine cannot build** (`the default value of NAME`): none left in the core tier. It builds integer, float, bool,
   string, unit, dense array, array (BoolArrayAttr's too, D2), dictionary and enum defaults, an attribute without parameters
   (`#ub.poison`), `static_cast<[u]intN_t>(V)`, `std::numeric_limits<unsigned>::max()` and hexadecimal integers wrapped to the
@@ -198,8 +262,9 @@ errors). Recommended (a).
   `X::get($_builder.getContext(), $0)` with one parameter, an enum's case (llvm.inline_asm's `TailCallKind::None`,
   `#llvm.tailcallkind<none>`) or an empty ArrayRef (llvm.intr.dbg.value/declare's `locationExpr`, `#llvm.di_expression<>`), printed by
   F's printer and read again: 28 sections.
-- **Buildable types and transformers in C++** the engine does not evaluate (`the buildable type ...`, `the transformer ...`): the
-  token types (test.token.*, llvm.intr.coro.suspend), `!llvm.metadata`, x86's mask vector, a few element-type casts (about 10).
+- **Buildable types and transformers in C++** the engine does not evaluate (`the buildable type ...`, `the transformer ...`): since
+  D4 none in the core tier (the token types, `!llvm.metadata`, gpu's async token, pdl's ranges, x86's mask vector, SMT's array and
+  function parts and ptr's metadata type are built); another is refused by its text.
 - **Attribute and type classes with no parser registered** (`the attribute class C (dialect.mnemonic) has no parser registered`): an
   attribute written stripped inside an op's format whose AttrDef is not ported (F's).
 - **`custom<NAME>` directives not registered** (`custom directive`): 480 sections in the final merged measure, the OpenMP clauses
@@ -289,6 +354,22 @@ differ). With the two segment sizes' cases, 35 canonical, 16 generic, 18 errors,
 leaves out, written on one line and two, absent, with a block, printed) and a control (the empty region's forms printed with the
 bodiless text's layer must not give the braces): 69 ok.
 
+D4 added 23 canonical cases (gpu.wait async, test.token.produce and consume, llvm.mlir.metadata_as_value, pdl_interp.extract,
+smt.array.broadcast and select, smt.apply_func, ptr.get_metadata, the inferred results of smt.bv.concat and bv.constant,
+memref.distinct_objects, ptr.ptr_add twice, wasmssa.local and local_get; test.with_properties' IntArrayProp,
+test.with_optional_properties four ways (`some<none>` of a nested optional among them, a default elided), test.with_array_properties
+with its anchor elided and given), 16 generic (each new buildable type, transformer and port with its types written out, the
+properties' attribute forms), 6 errors (OptionalProp's delegated parser failing silently, Properties.td:698, and its general
+syntax, :727; an array's element; IntProp<int8_t>'s range; ptr_add's two messages, Ptr/invalid.mlir:61, :69), the list
+`:inherent-at` (vector.gather's `alignment` reported at the dictionary, Vector/invalid.mlir:1550) and the list `:class-default`
+(TOSA's two anonymous enums' defaults built from `mlir/ods.edn`), and 24 controls: each buildable type with the hand list emptied
+(must refuse), each transformer and port answered wrong (the operand's own type: must differ), a property printer wrong two ways
+(`some<...>` dropped, an array's last element dropped: must fail), two forms-vs pairs (`some<none>` against `none`, an IntArrayProp
+against an ArrayProp's text), the inherent attribute at the op (must miss MLIR's place) and an anonymous enum looked up by its
+name alone (must not build), with their `_check/` twins; the list `:transformer` (apply-transformer* on a type form: Async's
+ValueType structured and opaque) with its control (a type of another dialect with the same parameter must not answer). In all 58
+canonical, 32 generic, 24 errors, 1 inherent-at, 2 class-default, 2 transformer and 60 controls: 179 ok.
+
 ## Measured (the core tier's 9,343 sections, with the samples; `bin/repr-mlir roundtrip core-tier samples` through the guard)
 
 | tree | pass | read, a judge failing | rejected as the section expects | read errors not expected | still custom |
@@ -305,6 +386,8 @@ bodiless text's layer must not give the braces): 69 ok.
 | D2 whole with `f841552a7` merged (`8fa434475`) | 8,809 | 11 | 435 | 1 | 87 |
 | `mlir2-1208` at `1a673549a` (E2b, L, N merged), the coordinator's figure | 8,417 | | | | |
 | D2 whole with `1a673549a` merged (the setInherentAttr rule too) | 8,811 | 9 | 435 | 1 | 87 |
+| `mlir2-1208` at `6d621e8ff` (D3, Q, P, L3 merged), D4's base | 8,824 | 9 | 453 | 1 | 56 |
+| D4 on `6d621e8ff` | 8,857 | 9 | 453 | 1 | 23 (format engine 3, directives 2, C++ syntax 18) |
 
 With `1a673549a` merged, E2b's print check (`bin/repr-mlir print-check`) goes from 95 to 102 of 184 files (Bufferization/ops,
 LLVMIR's alias, dynamic-gep-index, indirectbr, opaque-ptr and tbaa-roundtrip, IR/core-ops); of the 14 rows that differ from its
@@ -336,8 +419,10 @@ bufferization.dealloc's result inference). Wall time 25 s on D's branch, 55 to 8
 
 ## Left, and where the next burst starts
 
-1. ODS properties: done in D2 but OptionalProp and ArrayProp (their parsers delegate to the element's; 12 sections) and an
-   EnumPropWithAttrForm's attribute form in a prop-dict (1).
+1. ODS properties: done in D2, ArrayProp, IntArrayProp and OptionalProp in D4; left the test dialect's properties with C++ of their
+   own (PropertiesWithCustomPrint, MyStructProperty, VersionedProperties, IntPropertyWithWorseBytecode: IR/properties.mlir#0), the
+   custom directives that take a property (`custom<UsingPropertyInCustom>($prop)`, `custom<SumProperty>`), not in the directive
+   contract, and an EnumPropWithAttrForm's attribute form in a prop-dict (IR/enum-attr-roundtrip.mlir#0).
 2. Operation::create's defaults in the generic read: done in D2 (DECISION 633-D4).
 3. The OpenMP clauses' directives (`OpenMPDialect.cpp`), transform.named_sequence and transform.sequence, gpu.warp_execute_on_lane_0.
 4. The own-verdict level (the tests that run `mlir-opt -mlir-print-op-generic` with no pass, their CHECK lines against our generic
@@ -347,8 +432,7 @@ bufferization.dealloc's result inference). Wall time 25 s on D's branch, 55 to 8
    other names: Dialect/Linalg/transform-op-peel-and-vectorize.mlir#0 and vectorization/convolution-with-patterns.mlir#14 (the two
    unclassed failures of the merged measure); the names taken from the tokens alone would agree.
 6. The reader's diagnostics after D3 (DECISION 633-D5): M's check to take the reader's options (`*allow-unregistered-dialect*`,
-   `:mlir/more`, `g/op-parsed-hook` with verify-ods' parse-time checks); E1's `chain-error!` to give `:mlir/more` (through
-   `asm/more-errors`) in place of `:mlir/also`; K's verify-inherent-attrs at `:mlir/attr-dict` for a custom op (Vector#174, #175).
-7. P's request of 11:40:11Z (1): mlir/ods.edn's `:enums` lacks TOSA's anonymous EnumParameter enums (Tosa_I32Enum's
-   NanPropagationMode, RoundingMode, ResizeMode, BlockSize, Extension, Level, Profile), so a DefaultValuedAttr of them has no
-   default (P's stand-in, DECISION 633-P5); the generator's to extend.
+   `:mlir/more`, `g/op-parsed-hook` with verify-ods' parse-time checks); E1's `chain-error!` to give `:mlir/more` (done in E1d);
+   K's verify-inherent-attrs at `:mlir/attr-dict` for a custom op: done in D4 (Vector#174, #175 at MLIR's line).
+7. P's request of 11:40:11Z (1): mlir/ods.edn's `:enums` lacked TOSA's anonymous EnumParameter enums: done in D4
+   (`anonymous-enums`, DECISION 633-D7); P's stand-in (DECISION 633-P5) can go.

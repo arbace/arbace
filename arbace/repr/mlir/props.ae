@@ -9,8 +9,10 @@
   A family is taken only when the property's code is the family's own, text for text (whitespace aside): UnitProp, BoolProp,
   IntProp (int64_t, int32_t, int8_t, uint8_t: ODSSupport's overloads), StringProp, EnumProp, EnumPropWithAttrForm (its
   IntegerAttr storage), NamedEnumProp, NamedEnumPropWithAttrForm, and DefaultValuedProp and ConfinedProp of them (which copy
-  their base's code). Any other property (ArrayProp, OptionalProp, a property with code of its own) is refused, never
-  guessed."
+  their base's code); since D4 (queue 633) ArrayProp, IntArrayProp and OptionalProp of a family's property, their code
+  checked against Properties.td's templates instantiated with their element's (`array-code`, `optional-code`). Any other
+  property (a property with code of its own) is refused, never guessed. Storage values: booleans, longs, strings, the
+  enums' longs, an array's vector of its elements', an optional's `nullopt` or `(present v)`."
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.attrs :as attrs]
             [arbace.repr.mlir.lex :as l]
@@ -64,11 +66,210 @@
 
 (defn- same-code? [c expected] (every? (fn [[k v]] (= (norm (get c k)) (norm v))) expected))
 
+;; ---------------------------------------------------------------------------------------------------------------------
+;; ArrayProp, IntArrayProp, OptionalProp (Properties.td:458, :580, :603): their code from their element's
+
+(def nullopt "An OptionalProp's absent value (std::nullopt) as storage." ::nullopt)
+
+(defn present
+  "An OptionalProp's present value as storage, {::some v}: distinct from `nullopt` when `v` is itself an absent optional's
+  (OptionalProp<OptionalProp<P>>'s `some<none>`)."
+  [v]
+  {::some v})
+
+(defn- template-app
+  "A TableGen class application's text, `C<a, b<c>, \"s\">`, as [C [args...]] (the arguments' texts, top-level commas), or nil."
+  [^String k]
+  (when-let [[_ c body] (re-matches #"(?s)(\w+)<(.*)>" (str/trim k))]
+    (let [args (loop [i 0 depth 0 q false start 0 out []]
+                 (if (= i (count body))
+                   (conj out (str/trim (subs body start)))
+                   (let [ch (.charAt ^String body i)]
+                     (cond q (recur (inc i) depth (not= ch \") start out)
+                           (= ch \") (recur (inc i) depth true start out)
+                           (= ch \<) (recur (inc i) (inc depth) q start out)
+                           (= ch \>) (recur (inc i) (dec depth) q start out)
+                           (and (= ch \,) (zero? depth)) (recur (inc i) depth q (inc i) (conj out (str/trim (subs body start i))))
+                           :else (recur (inc i) depth q start out)))))]
+      [c args])))
+
+(defn- field "A property record's code field, Property's default when the record leaves it out." ^String [c k]
+  (let [v (get c k)]
+    (if (some? v)
+      (str v)
+      (case k
+        :parser (default-parser (str (:storage-type c)))
+        :printer "$_printer << $_storage"
+        :convert-to-attribute default-to
+        :convert-from-attribute default-from
+        ""))))
+
+(defn- subst ^String [^String s ^String from ^String to] (.replace s from to))
+
+(defn- make-storage
+  "_makePropStorage<prop, name>.ret: `T name = V;`, V the storage override, else the default value, else nothing."
+  ^String [e ^String nm]
+  (let [o (norm (:storage-default e)) d (norm (:default-value e))]
+    (str (:storage-type e) " " nm (cond (seq o) (str " = " o) (seq d) (str " = " d) :else "") ";")))
+
+(defn- array-code
+  "ArrayProp<elem>'s code (IntArrayProp's conversions when `int-array`)."
+  [e int-array]
+  (let [st (str (:storage-type e))
+        begin (str "auto& storage = $_storage;\n    auto parseElemFn = [&]() -> ::mlir::ParseResult {\n      "
+                   (make-storage e "elemVal")
+                   "\n      auto elemParse = [&](" st "& propStorage) -> ::mlir::ParseResult {\n        "
+                   (subst (field e :parser) "$_storage" "propStorage")
+                   "\n        return ::mlir::success();\n       }(elemVal);\n      if (::mlir::failed(elemParse))\n        return ::mlir::failure();\n      storage.push_back(std::move(elemVal));\n      return ::mlir::success();\n    };\n    ")]
+    {:storage-type (str "::llvm::SmallVector<" st ">")
+     :parser (str begin "\n    return $_parser.parseCommaSeparatedList(\n      ::mlir::OpAsmParser::Delimiter::Square, parseElemFn);\n  ")
+     :optional-parser (str begin "\n    auto oldLoc = $_parser.getCurrentLocation();\n    auto parseResult = $_parser.parseCommaSeparatedList(\n      ::mlir::OpAsmParser::Delimiter::OptionalSquare, parseElemFn);\n    if (::mlir::failed(parseResult))\n      return ::mlir::failure();\n    auto newLoc = $_parser.getCurrentLocation();\n    if (oldLoc == newLoc)\n      return std::nullopt;\n    return ::mlir::success();\n  ")
+     :printer (str " [&](){\n    $_printer << \"[\";\n    auto elemPrinter = [&](const " st "& elemVal) {\n      "
+                   (subst (field e :printer) "$_storage" "elemVal")
+                   ";\n    };\n    ::llvm::interleaveComma($_storage, $_printer, elemPrinter);\n    $_printer << \"]\";\n  }()")
+     :convert-from-attribute
+     (if int-array
+       default-from
+       (str "auto arrayAttr = ::llvm::dyn_cast_if_present<::mlir::ArrayAttr>($_attr);\n    if (!arrayAttr)\n      return $_diag() << \"expected array attribute\";\n    for (::mlir::Attribute elemAttr : arrayAttr) {\n      "
+            (make-storage e "elemVal")
+            "\n      auto elemRes = [&](::mlir::Attribute propAttr, " st "& propStorage) -> ::mlir::LogicalResult {\n        "
+            (subst (subst (field e :convert-from-attribute) "$_storage" "propStorage") "$_attr" "propAttr")
+            "\n      }(elemAttr, elemVal);\n      if (::mlir::failed(elemRes))\n        return ::mlir::failure();\n      $_storage.push_back(std::move(elemVal));\n    }\n    return ::mlir::success();\n  "))
+     :convert-to-attribute
+     (if int-array
+       default-to
+       (str "SmallVector<::mlir::Attribute> elems;\n    for (const auto& elemVal : $_storage) {\n      auto elemAttr = [&](const " st "& propStorage) -> ::mlir::Attribute {\n        "
+            (subst (field e :convert-to-attribute) "$_storage" "propStorage")
+            "\n      }(elemVal);\n      elems.push_back(elemAttr);\n    }\n    return ::mlir::ArrayAttr::get($_ctxt, elems);\n  "))}))
+
+(defn- delegates? "OptionalProp's delegatesParsing." [e can-delegate]
+  (and can-delegate (empty? (norm (:default-value e))) (seq (norm (:optional-parser e)))))
+
+(defn- optional-code
+  "OptionalProp<p, canDelegateParsing>'s code."
+  [e can-delegate]
+  (let [st (str (:storage-type e))
+        pv (make-storage e "presentVal")
+        dbegin (str "\n    if (::mlir::succeeded($_parser.parseOptionalKeyword(\"none\"))) {\n      $_storage = std::nullopt;\n      return ::mlir::success();\n    }\n    "
+                    pv "\n    auto delegParseResult = [&](" st "& propStorage) -> ::mlir::OptionalParseResult {\n    "
+                    (subst (field e :optional-parser) "$_storage" "propStorage")
+                    "\n        return ::mlir::success();\n    }(presentVal);\n    if (!delegParseResult.has_value()) {\n  ")
+        dend "\n    }\n    if (delegParseResult.has_value() && ::mlir::failed(*delegParseResult))\n      return ::mlir::failure();\n    $_storage = std::move(presentVal);\n    return ::mlir::success();\n  "
+        gbegin "\n    ::llvm::StringRef keyword;\n    if (::mlir::failed($_parser.parseOptionalKeyword(&keyword, {\"none\", \"some\"}))) {\n  "
+        gend (str "\n    }\n    if (keyword == \"none\") {\n      $_storage = std::nullopt;\n      return ::mlir::success();\n    }\n    if (::mlir::failed($_parser.parseLess()))\n      return ::mlir::failure();\n    "
+                  pv "\n    auto presentParse = [&](" st "& propStorage) -> ::mlir::ParseResult {\n      "
+                  (subst (field e :parser) "$_storage" "propStorage")
+                  "\n      return ::mlir::success();\n    }(presentVal);\n    if (presentParse || $_parser.parseGreater())\n      return ::mlir::failure();\n    $_storage = std::move(presentVal);\n  ")
+        elem-print (subst (field e :printer) "$_storage" "(*($_storage))")
+        d (delegates? e can-delegate)]
+    {:storage-type (str "std::optional<" st ">")
+     :default-value "std::nullopt"
+     :parser (if d (str dbegin "\n    return ::mlir::failure();\n  " dend)
+                 (str gbegin "\n    return $_parser.emitError($_parser.getCurrentLocation(), \"expected 'none' or 'some<prop>'\");\n  " gend))
+     :optional-parser (if d (str dbegin "\n      return std::nullopt;\n  " dend) (str gbegin "\n    return std::nullopt;\n  " gend))
+     :printer (if d
+                (str "\n    [&]() {\n      if (!$_storage.has_value()) {\n        $_printer << \"none\";\n        return;\n      }\n      " elem-print ";\n    }()")
+                (str "\n      [&]() {\n        if (!$_storage.has_value()) {\n          $_printer << \"none\";\n          return;\n        }\n        $_printer << \"some<\";\n        " elem-print ";\n        $_printer << \">\";\n      }()"))
+     :convert-from-attribute
+     (str "\n    auto arrayAttr = ::llvm::dyn_cast<::mlir::ArrayAttr>($_attr);\n    if (!arrayAttr)\n      return $_diag() << \"expected optional properties to materialize as arrays\";\n    if (arrayAttr.size() > 1)\n      return $_diag() << \"expected optional properties to become 0- or 1-element arrays\";\n    if (arrayAttr.empty()) {\n      $_storage = std::nullopt;\n      return ::mlir::success();\n    }\n    ::mlir::Attribute presentAttr = arrayAttr[0];\n    "
+          pv "\n    auto presentRes = [&](::mlir::Attribute propAttr, " st "& propStorage) -> ::mlir::LogicalResult {\n      "
+          (subst (subst (field e :convert-from-attribute) "$_attr" "propAttr") "$_storage" "propStorage")
+          "\n    }(presentAttr, presentVal);\n    if (::mlir::failed(presentRes))\n      return ::mlir::failure();\n    $_storage = std::move(presentVal);\n    return ::mlir::success();\n  ")
+     :convert-to-attribute
+     (str "\n    if (!$_storage.has_value()) {\n      return ::mlir::ArrayAttr::get($_ctxt, {});\n    }\n    auto attr = [&]() -> ::mlir::Attribute {\n      "
+          (subst (field e :convert-to-attribute) "$_storage" "(*($_storage))")
+          "\n    }();\n    return ::mlir::ArrayAttr::get($_ctxt, {attr});\n  ")}))
+
+(declare record-family)
+
+(defn- tablegen-string
+  "A TableGen string literal's value (`\"int8_t\"`, `\"\\\"\\\"\"`), or nil."
+  [^String a]
+  (when (and a (re-matches #"(?s)\"(?:[^\"\\]|\\.)*\"" a))
+    (str/replace (subs a 1 (dec (count a))) #"\\(.)" "$1")))
+
+(defn- elem-record
+  "The record of a template argument `k`: the table's, else (an application the table does not list, used only inside
+  another) IntProp<\"T\">, DefaultValuedProp<P, \"d\"(, \"s\")> (Properties.td:216, :350) or an ArrayProp, IntArrayProp or
+  OptionalProp application, made from its own arguments' records; else nil."
+  [^String k]
+  (or (asm/constraint k)
+      (when-let [[c [a b s]] (template-app k)]
+        (case c
+          "IntProp" (when-let [st (tablegen-string a)]
+                      (when (or (nil? b) (tablegen-string b))
+                        {:key k :storage-type st :interface-type st :parser (default-parser st)
+                         :optional-parser "return $_parser.parseOptionalInteger($_storage);"
+                         :printer "$_printer.printInteger($_storage)" :convert-to-attribute default-to
+                         :convert-from-attribute default-from :classes ["Property" "IntProp"]}))
+          "DefaultValuedProp" (when-let [e (elem-record a)]
+                                (let [d (if b (tablegen-string b) "") sd (if s (tablegen-string s) "")]
+                                  (when (and d sd)
+                                    (assoc (dissoc e :base-property) :key k :default-value d :storage-default sd))))
+          (when-let [e (elem-record a)]
+            (case c
+              "ArrayProp" (assoc (array-code e false) :key k :classes ["Property" "ArrayProp"])
+              "IntArrayProp" (assoc (array-code e true) :key k :classes ["Property" "ArrayProp" "IntArrayProp"])
+              "OptionalProp" (when (contains? #{nil "1" "0"} b)
+                               (assoc (optional-code e (not= b "0")) :key k :classes ["Property" "OptionalProp"]))
+              nil))))))
+
+(defn- named-wrapper-element
+  "A def of ArrayProp, IntArrayProp or OptionalProp (`def AlignmentProp : OptionalProp<I64Prop>`, PtrOps.td:25), whose
+  key does not spell its element: [element-record canDelegateParsing], the table's property records of the element's
+  storage type whose instantiated template is the def's code, when they all have one family (ConfinedProp's predicates do
+  not change the code nor the family); else nil."
+  [r kind]
+  (let [st (str/replace (norm (:storage-type r)) #"^::" "")
+        es (case kind
+             :optional (second (re-matches #"std::optional<(.+)>" st))
+             (second (re-matches #"(?:llvm::)?SmallVector<(.+)>" st)))
+        strip #(str/replace (norm %) #"^::" "")
+        hits (when es
+               (for [c (vals (:constraint-index (asm/ods)))
+                     :when (and (= :prop (:kind c)) (= es (strip (:storage-type c))))
+                     d (if (= kind :optional) [true false] [true])
+                     :let [code (case kind :array (array-code c false) :int-array (array-code c true) :optional (optional-code c d))]
+                     :when (same-code? r (select-keys code code-keys))]
+                 [c d]))
+        fams (distinct (map (fn [[c d]] [(dissoc (record-family c) :default :init) (boolean (delegates? c d))]) hits))]
+    (when (and (seq hits) (= 1 (count fams)) (not (:refuse (ffirst fams))))
+      (first hits))))
+
+(defn- wrapper-family
+  "The family of an ArrayProp, IntArrayProp or OptionalProp record `r`: its code the template's for its element's, the
+  element's family taken; else {:refuse reason}."
+  [r cls]
+  (let [k (:key r)
+        kind (cond (contains? cls "IntArrayProp") :int-array (contains? cls "ArrayProp") :array :else :optional)
+        app (template-app (str k))
+        named (when-not app (named-wrapper-element r kind))
+        [c [a b]] (or app (when named [({:array "ArrayProp" :int-array "IntArrayProp" :optional "OptionalProp"} kind)
+                                       [nil (if (second named) "1" "0")]]))
+        e (if named (first named) (when a (elem-record a)))
+        ef (when e (record-family e))]
+    (cond
+      (or (nil? e) (not (contains? #{"ArrayProp" "IntArrayProp" "OptionalProp"} c))) {:refuse (str "the property " k " (its element)")}
+      (:refuse ef) {:refuse (str "the property " k ": " (:refuse ef))}
+      :else
+      (let [code (case kind
+                   :array (array-code e false)
+                   :int-array (array-code e true)
+                   :optional (optional-code e (not= b "0")))]
+        (cond
+          (not (same-code? r (select-keys code code-keys))) {:refuse (str "the property " k "'s own code")}
+          (and (= kind :int-array) (not (and (= :int (:kind ef)) (#{32 64} (:width ef)) (:signed ef))))
+          {:refuse (str "the property " k " (an integer array of another width)")}
+          (= kind :int-array) {:kind :int-array :width (:width ef) :elem ef}
+          (= kind :array) {:kind :array :elem ef}
+          :else {:kind :optional :elem ef :delegate (boolean (delegates? e (not= b "0")))})))))
+
 (defn- family-of-root
   "The family of a root property record, or {:refuse reason}."
   [r]
   (let [cls (set (:classes r)) st (norm (:storage-type r)) k (:key r)]
     (cond
+      (or (contains? cls "ArrayProp") (contains? cls "OptionalProp")) (wrapper-family r cls)
       (contains? cls "_cls_UnitProp")
       (if (same-code? r (select-keys (asm/constraint "UnitProp") code-keys)) {:kind :unit} {:refuse (str "the property " k "'s own code")})
       (contains? cls "_cls_BoolProp")
@@ -104,6 +305,9 @@
       (:unit :bool) (case d "true" true "false" false ::none)
       :int (if (re-matches #"-?[0-9]+" d) (Long/parseLong d) ::none)
       :string (if-let [[_ s] (re-matches #"\"([^\"\\\\]*)\"" d)] s ::none)
+      :optional (if (= d "std::nullopt") nullopt ::none)
+      ;; an empty ArrayRef (`::llvm::ArrayRef<int64_t>{}`, `{}`)
+      (:array :int-array) (if (re-matches #"(?:(?:::)?(?:llvm::)?ArrayRef<[^{}]*>)?\{\}" d) [] ::none)
       :enum (let [e (:enum fam)
                   sym (let [i (.lastIndexOf d "::")] (if (neg? i) d (subs d (+ i 2))))
                   pre (let [i (.lastIndexOf d "::")] (if (neg? i) "" (subs d 0 i)))
@@ -115,19 +319,23 @@
 
 (defonce ^:private ^ConcurrentHashMap families (ConcurrentHashMap.))
 
-(defn family
-  "The family of the property constraint `k` (a key of mlir/ods.edn): {:kind :unit|:bool|:int|:string|:enum ...
-  :default V (the default value's storage, when the property has one) :init V (the storage's initial value: the default,
-  else the value-initialized storage)}, or {:refuse reason}."
-  [k]
-  (or (.get families k)
-      (let [c (asm/constraint k)
-            r (when c (root c))
-            fam (cond
+(defn- value-initialized?
+  "The storage override `T{}`, T the storage type: the value-initialized storage, the family's own initial value."
+  [c]
+  (let [strip #(str/replace (norm %) #"^::" "")]
+    (= (strip (:storage-default c)) (str (strip (:storage-type c)) "{}"))))
+
+(defn- record-family
+  "The family of the property record `c` (see `family`)."
+  [c]
+  (let [k (:key c)
+        r (when c (root c))
+        fam (cond
                   (nil? c) {:refuse (str "the property " k " (not in the table)")}
                   (and (not (identical? c r)) (not (same-code? c (select-keys r code-keys))))
                   {:refuse (str "the property " k "'s own code")}
-                  (seq (norm (:storage-default c))) {:refuse (str "the property " k "'s storage default")}
+                  (and (seq (norm (:storage-default c))) (not (value-initialized? c)))
+                  {:refuse (str "the property " k "'s storage default")}
                   :else (family-of-root r))
             fam (if (:refuse fam)
                   fam
@@ -135,7 +343,17 @@
                     (if (seq d)
                       (let [v (default-storage fam d)]
                         (if (= ::none v) {:refuse (str "the default value " d " of the property " k)} (assoc fam :default v :init v)))
-                      (assoc fam :init (case (:kind fam) (:unit :bool) false :int 0 :string "" :enum 0)))))]
+                      (assoc fam :init (case (:kind fam) (:unit :bool) false :int 0 :string "" :enum 0 (:array :int-array) []
+                                             :optional nullopt)))))]
+    fam))
+
+(defn family
+  "The family of the property constraint `k` (a key of mlir/ods.edn): {:kind :unit|:bool|:int|:string|:enum|:array|:int-array
+  |:optional ... (:elem the element's family) :default V (the default value's storage, when the property has one) :init V
+  (the storage's initial value: the default, else the value-initialized storage)}, or {:refuse reason}."
+  [k]
+  (or (.get families k)
+      (let [fam (if-let [c (asm/constraint k)] (record-family c) {:refuse (str "the property " k " (not in the table)")})]
         (.put families k fam)
         fam)))
 
@@ -279,7 +497,27 @@
                 (let [v (parse-enum p fam false)] (asm/parse-greater p) v))
               (do (asm/parse-keyword p m) (asm/parse-less p)
                   (let [v (parse-enum p fam false)] (asm/parse-greater p) v)))
-            (parse-enum p fam optional))))
+            (parse-enum p fam optional))
+    ;; ArrayProp's parser (Square) and optional parser (OptionalSquare: nothing when no `[`), the elements by theirs
+    (:array :int-array)
+    (let [f (fn [] (parse-value p (:elem fam) false))]
+      (some-> (asm/parse-comma-separated-list p (if optional :optional-square :square) f) vec))
+    ;; OptionalProp's: `none`, else the element's optional parser (delegated), or `none` | `some<P>`
+    :optional
+    (if (:delegate fam)
+      (if (asm/parse-optional-keyword p "none")
+        nullopt
+        (let [v (parse-value p (:elem fam) true)]
+          (cond (some? v) (present v)
+                optional nil
+                ;; `return ::mlir::failure();` with no diagnostic: the generated parser's own error follows alone
+                :else (throw (ex-info "repr/mlir: a property's parser failed without a diagnostic"
+                                      {:mlir/silent true :at (asm/get-current-location p)})))))
+      (let [loc (asm/get-current-location p)
+            kw (parse-optional-keyword-in p #{"none" "some"})]
+        (cond (nil? kw) (if optional nil (asm/emit-error p loc "expected 'none' or 'some<prop>'"))
+              (= kw "none") nullopt
+              :else (do (asm/parse-less p) (let [v (parse-value p (:elem fam) false)] (asm/parse-greater p) (present v))))))))
 
 (defn print-text
   "The property's printer: the text of the storage value `v`."
@@ -289,7 +527,11 @@
     :bool (if v "true" "false")
     :int (str v)
     :string (pr/quoted v)
-    :enum (if-let [m (:mnemonic fam)] (str m "<" (enum-text fam v) ">") (enum-text fam v))))
+    :enum (if-let [m (:mnemonic fam)] (str m "<" (enum-text fam v) ">") (enum-text fam v))
+    (:array :int-array) (str "[" (str/join ", " (map #(print-text (:elem fam) %) v)) "]")
+    :optional (cond (= nullopt v) "none"
+                    (:delegate fam) (print-text (:elem fam) (::some v))
+                    :else (str "some<" (print-text (:elem fam) (::some v)) ">"))))
 
 (defn- signed-value ^long [v w] (.longValue (trunc (BigInteger/valueOf (long v)) w true)))
 
@@ -301,7 +543,11 @@
     :bool (boolean v)
     :int (list 'int (signed-value v (:width fam)) (symbol (str "i" (:width fam))))
     :string v
-    :enum (list 'int (signed-value v (:width fam)) (symbol (str "i" (:width fam))))))
+    :enum (list 'int (signed-value v (:width fam)) (symbol (str "i" (:width fam))))
+    :array (mapv #(to-attr (:elem fam) %) v)
+    ;; ODSSupport.cpp's convertToAttribute(ArrayRef<int64_t>/<int32_t>): a DenseI64ArrayAttr/DenseI32ArrayAttr
+    :int-array (list 'array (symbol (str "i" (:width fam))) (vec v))
+    :optional (if (= nullopt v) [] [(to-attr (:elem fam) (::some v))])))
 
 (defn- int-attr-value
   "An IntegerAttr form's APInt as [value width], or nil (BoolAttr: i1)."
@@ -330,6 +576,16 @@
     :string (if (string? a) a ::fail)
     :enum (if-let [[v w] (int-attr-value a)]
             (.longValue (trunc (trunc v w false) (:width fam) false))
-            ::fail)))
+            ::fail)
+    :array (if (vector? a)
+             (let [xs (mapv #(from-attr (:elem fam) %) a)] (if (some #{::fail} xs) ::fail xs))
+             ::fail)
+    :int-array (if (and (seq? a) (= 'array (first a)) (= (symbol (str "i" (:width fam))) (second a)))
+                 (mapv long (nth a 2 []))
+                 ::fail)
+    :optional (cond (not (vector? a)) ::fail
+                    (> (count a) 1) ::fail
+                    (empty? a) nullopt
+                    :else (let [x (from-attr (:elem fam) (first a))] (if (= ::fail x) x (present x))))))
 
 (defn init-attr "The attribute form of the storage's initial value (Operation::create's properties)." [fam] (to-attr fam (:init fam)))

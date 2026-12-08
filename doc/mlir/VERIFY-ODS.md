@@ -179,6 +179,16 @@ Notes:
 
 All six controls fail as they must. One run takes 75 s at 1.5 GB.
 
+**D4 (queue 633, track D, 2026-12-08).** `verify-inherent-attrs` reports at the op form's `:mlir/attr-dict` (633-K9's second
+position, given since D3) when the op was read by its declarative format; a generic op and a linalg structured op stay at the op
+(the dictionary `written-dict` gives the latter also holds what its C++ parser reads after LinalgOps.cpp:327's check, linalg.reduce's
+`dimensions`, which the verifier reports at the op: Linalg/invalid.mlir#71, #72 stay matches). Vector/invalid.mlir#174, #175 move
+from wrong-line to match. `llvm-compatible-ptr-type?` (preds.ae) takes NVVM's `#nvvm.memory_space` as an LLVMAddrSpaceAttrInterface
+memory space (NVVMOps.td:109): Target/LLVMIR/ptr.mlir#0, which D4's engine reads, was otherwise a false positive
+(`'llvm.load' op result #0 must be LLVM type with size`); its control `load-ptr-generic-space` (a `#ptr.generic_space` pointer
+loaded, which must be refused so) is the seventh. At `6d621e8ff` with D4: A 239 match, 0 wrong-line, 76 refused, 5 unread; B 0
+false positives.
+
 ## 4. Decisions
 
 - **633-K8 (taken): the matcher.** The check's own minimal matcher, cross-checked against M's on the 255 sections both

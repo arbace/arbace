@@ -277,3 +277,18 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
 - `print-arrow-type-list` writes ` -> T` with its leading space, as printArrowTypeList (OpImplementation.h:260) does (P's request,
   11:40:11Z); before D3 it wrote `-> T` and its callers the space (test.region_if's printer in ops/test.ae changed with it; P's
   ops/tosa.ae and ops/sparse_tensor.ae drop theirs at their merge).
+
+**Additions of 2026-12-08, D4 (the engine's remaining refusals; doc/mlir/FORMAT.md, "The engine's remaining refusals").**
+- `arbace.repr.mlir.props` (shared with L4's bytecode, announced on the board): three more families, each interpreted when its code
+  is Properties.td's template instantiated with its element's: `{:kind :array :elem FAM}` (ArrayProp), `{:kind :int-array :width 32|64
+  :elem FAM}` (IntArrayProp of a signed I32/I64 property) and `{:kind :optional :elem FAM :delegate BOOL}` (OptionalProp; `:delegate`
+  when its parser delegates to the element's optional parser). Their storage: an array's a vector of its elements' storage; an
+  optional's `props/nullopt` (absent) or `(props/present v)` (present, so `some<none>` of a nested optional keeps its two levels).
+  `to-attr`: an ArrayProp's attribute a vector of its elements' (ArrayAttr), an IntArrayProp's `(array i64 [...])` (DenseI64ArrayAttr,
+  i32 likewise), an OptionalProp's `[]` or `[A]`; `from-attr` takes the same shapes back (`::fail` otherwise). A delegated optional
+  parser that finds nothing throws an ex-info whose data has `:mlir/silent true` (MLIR's parser failing with no diagnostic of its
+  own): the format engine then emits only its `invalid value for property X, expected SUMMARY`.
+- `arbace.repr.mlir.ops.infer` also registers memref.distinct_objects, ptr.ptr_add, smt.bv.constant, smt.bv.concat, wasmssa.local,
+  wasmssa.local_get and wasmssa.local_tee.
+- `arbace.mlir.verify-ods/verify-inherent-attrs` (K's file, D4): a failure of an op read by its declarative format is at the op
+  form's `:mlir/attr-dict` (OpFormatGen.cpp:1630's `loc`); a generic op's and a linalg structured op's stay at the op.

@@ -3,7 +3,10 @@
   traits do not decide (queue 633, D2; doc/mlir/FORMAT.md, \"inferReturnTypes\"), at llvmorg-23.1.5, registered with
   arbace.repr.mlir.format/register-infer-return-types!: vector.shuffle (mlir/lib/Dialect/Vector/IR/VectorOps.cpp,
   ShuffleOp::inferReturnTypes) and bufferization.dealloc (mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp,
-  DeallocOp::inferReturnTypes). Loading it registers them."
+  DeallocOp::inferReturnTypes); queue 633, D4: memref.distinct_objects (MemRefOps.cpp, DistinctObjectsOp), ptr.ptr_add
+  (mlir/lib/Dialect/Ptr/IR/PtrDialect.cpp, PtrAddOp), smt.bv.constant (mlir/lib/Dialect/SMT/IR/SMTOps.cpp, BVConstantOp),
+  smt.bv.concat (ConcatOp), wasmssa.local, wasmssa.local_get and wasmssa.local_tee (mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp,
+  LocalOp, inferTeeGetResType). Loading it registers them."
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.format :as fmt]
             [arbace.repr.mlir.lex :as l]))
@@ -40,5 +43,73 @@
       (vec (repeat (long (nth sizes 2)) 'i1))
       (asm/refuse! p :format "bufferization.dealloc's operand segments"))))
 
+(defn- infer-distinct-objects
+  ;; MemRefOps.cpp: DistinctObjectsOp::inferReturnTypes: the operands' types
+  [p state]
+  (asm/state-operand-types state))
+
+(defn- resolved "A type with its aliases looked through (the section's definitions so far)." [p t]
+  (loop [t t n 0]
+    (if (and (seq? t) (= 'type-alias (first t)) (< n 16))
+      (let [v (asm/type-alias-value p (second t))] (if v (recur v (inc n)) t))
+      t)))
+
+(defn- shaped? "ShapedType: a tensor, a memref or a vector (ranked or not)." [t]
+  (and (seq? t) (contains? #{'tensor 'memref 'vector} (first t))))
+
+(defn- infer-ptr-add
+  ;; PtrDialect.cpp: PtrAddOp::inferReturnTypes: the base's type when the offset is not shaped; the offset's shape with the
+  ;; base as element (ShapedType::clone) when the base is not; else the base's, the two of the same shape and kind
+  [p state]
+  (let [[base off] (asm/state-operand-types state)
+        b (resolved p base) o (resolved p off)]
+    (cond
+      (not (shaped? o)) [base]
+      (not (shaped? b)) [(apply list (assoc (vec o) 2 base))]
+      (not= (second b) (second o)) (infer-error p "shapes of base and offset must match")
+      (not= (first b) (first o)) (infer-error p "the shaped containers type must match")
+      :else [base])))
+
+(defn- infer-bv-constant
+  ;; SMTOps.cpp: BVConstantOp::inferReturnTypes: the value attribute's type
+  [p state]
+  (let [v (asm/state-attr state "value")
+        t (when (seq? v) (case (first v) opaque-attr (nth v 3 nil) dialect-attr (nth v 4 nil) nil))]
+    (if t [t] (asm/refuse! p :format "smt.bv.constant's value without its type"))))
+
+(defn- infer-bv-concat
+  ;; SMTOps.cpp:174: ConcatOp::inferReturnTypes: BitVectorType of the two operands' widths summed
+  [p state]
+  (let [ws (map (fn [t] (let [t (resolved p t)]
+                          (when (and (seq? t) (= 'dialect-type (first t)) (= "smt" (second t)) (= "bv" (nth t 2)))
+                            (:width (nth t 3)))))
+                (take 2 (asm/state-operand-types state)))]
+    (if (and (= 2 (count ws)) (every? integer? ws))
+      [(asm/parse-type-text p (str "!smt.bv<" (+ (long (first ws)) (long (second ws))) ">"))]
+      (asm/refuse! p :format "smt.bv.concat's operands not bit-vectors of known width"))))
+
+(defn- infer-wasm-local
+  ;; WasmSSAOps.cpp: LocalOp::inferReturnTypes: LocalRefType of the type attribute (`!wasmssa<local ref to T>`)
+  [p state]
+  (let [t (asm/state-attr state "type")]
+    (if (nil? t)
+      (asm/refuse! p :format "wasmssa.local's type attribute")
+      [(asm/parse-type-text p (str "!wasmssa<local ref to " (asm/type-text t) ">"))])))
+
+(defn- infer-wasm-tee-get
+  ;; WasmSSAOps.cpp: inferTeeGetResType: the first operand's LocalRefType's element type
+  [p state]
+  (let [t (resolved p (first (asm/state-operand-types state)))]
+    (if (and (seq? t) (= 'dialect-type (first t)) (= "wasmssa" (second t)) (= "local" (nth t 2)) (contains? (nth t 3) :elementType))
+      [(:elementType (nth t 3))]
+      (asm/refuse! p :format "wasmssa's local reference type"))))
+
 (fmt/register-infer-return-types! "vector.shuffle" infer-shuffle)
 (fmt/register-infer-return-types! "bufferization.dealloc" infer-dealloc)
+(fmt/register-infer-return-types! "memref.distinct_objects" infer-distinct-objects)
+(fmt/register-infer-return-types! "ptr.ptr_add" infer-ptr-add)
+(fmt/register-infer-return-types! "smt.bv.constant" infer-bv-constant)
+(fmt/register-infer-return-types! "smt.bv.concat" infer-bv-concat)
+(fmt/register-infer-return-types! "wasmssa.local" infer-wasm-local)
+(fmt/register-infer-return-types! "wasmssa.local_get" infer-wasm-tee-get)
+(fmt/register-infer-return-types! "wasmssa.local_tee" infer-wasm-tee-get)
