@@ -543,6 +543,97 @@
   (let [a (long (ir/int-width (:t v))) b (long (ir/int-width t))]
     (cond (= a b) v (> a b) (l/cast! 'trunc v t) :else (l/cast! 'sext v t))))
 
+(defn- linear-processor!
+  "LinearClauseProcessor's registerType, createLinearVar and initLinearStep: each linear variable's type
+  (linear_var_types), its .linear_var and .linear_result allocas at the builder, its original (a private variable's own when
+  it is one: `info`'s), its step."
+  [f s info]
+  (when (seq (:linear_vars s))
+    (let [types (mapv l/ltype (let [a (l/resolve-alias (l/attr f :linear_var_types))] (if (sequential? a) a [])))
+          vars (:linear_vars s)]
+      (when-not (= (count types) (count vars)) (fail "linear_var_types"))
+      (let [xs (vec (for [[i v] (map-indexed vector vars)]
+                      (let [k (when info (first (keep-indexed #(when (= v %2) %1) (:vars info))))
+                            orig (if k (nth @(:llvm info) k) (l/value-of v))
+                            pre (ompb/alloca! (types i) ".linear_var")
+                            tmp (ompb/alloca! (types i) ".linear_result")]
+                        {:t (types i) :pre pre :tmp tmp :orig orig})))]
+        {:vars (mapv (fn [x st] (assoc x :step (l/value-of st))) xs (:linear_step_vars s))
+         :fini (atom nil)}))))
+
+(defn- init-linear-vars!
+  "initLinearVar: at the preheader's terminator each original loaded and stored to its .linear_var."
+  [lp pre]
+  (cfg/restore-ip! [pre (cfg/term-id pre)])
+  (doseq [{:keys [t pre orig]} (:vars lp)] (ompb/store! (ompb/load! t orig nil) pre)))
+
+(defn- update-linear-vars!
+  "updateLinearVar: at the body's terminator each variable's start plus the induction variable times the step (integers in its
+  type; floats: the product in the induction variable's, then sitofp and fadd) stored to its .linear_result."
+  [lp body iv]
+  (cfg/restore-ip! [body (cfg/term-id body)])
+  (doseq [{:keys [t pre tmp step]} (:vars lp)]
+    (cond
+      (ir/int-width t) (let [iv (sext-or-trunc! iv t)
+                             step (sext-or-trunc! step t)
+                             start (ompb/load! t pre nil)
+                             m (ompb/bin! 'mul iv step nil [])]
+                         (ompb/store! (ompb/bin! 'add start m nil []) tmp))
+      (ir/fp-type? t) (let [step (sext-or-trunc! step (:t iv))
+                               m (ompb/bin! 'mul iv step nil [])
+                               start (ompb/load! t pre nil)
+                               fm (l/cast! 'sitofp m t)]
+                           (ompb/store! (ompb/bin! 'fadd start fm nil []) tmp))
+      :else (fail "Linear variable must be of integer or floating-point type"))))
+
+(defn- split-linear-fini!
+  "splitLinearFiniBB: the loop's exit split at its terminator (omp_loop.linear_finalization), that block split twice
+  (omp_loop.linear_exit, then omp_loop.linear_lastiter_exit between)."
+  [lp exit]
+  (let [fnrec l/*fn*
+        fin (cfg/split-block! fnrec exit (cfg/term-id exit) "omp_loop.linear_finalization")
+        lexit (cfg/split-block! fnrec fin (cfg/term-id fin) "omp_loop.linear_exit")
+        last-exit (cfg/split-block! fnrec fin (cfg/term-id fin) "omp_loop.linear_lastiter_exit")]
+    (reset! (:fini lp) {:fin fin :exit lexit :last-exit last-exit})))
+
+(defn- finalize-linear-vars!
+  "finalizeLinearVar: at the finalization block whether p.lastiter is not 0, at the last iteration's block each
+  .linear_result stored to its original, the finalization block's branch made conditional on it, an explicit barrier at the
+  exit's terminator."
+  [lp last-iter]
+  (let [{:keys [fin exit last-exit]} @(:fini lp)]
+    (cfg/restore-ip! [fin (cfg/term-id fin)])
+    (let [last? (ompb/icmp! "ne" (ompb/load! 'i32 last-iter nil) (ir/c-int 'i32 0) nil)]
+      (cfg/restore-ip! [last-exit (cfg/term-id last-exit)])
+      (doseq [{:keys [t tmp orig]} (:vars lp)] (ompb/store! (ompb/load! t tmp nil) orig))
+      (let [old (cfg/term-id fin)]
+        (cfg/restore-ip! [fin old])
+        (cfg/emit-condbr! last? last-exit exit)
+        (cfg/erase! fin old))
+      (cfg/restore-ip! [exit (cfg/term-id exit)])
+      (ompb/create-barrier! :barrier false true))))
+
+(defn- emit-linear-stores!
+  "emitStoresForLinearVar: at the builder each .linear_result stored to its original."
+  [lp]
+  (doseq [{:keys [t tmp orig]} (:vars lp)] (ompb/store! (ompb/load! t tmp nil) orig)))
+
+(defn- rewrite-in-place!
+  "rewriteInPlace: the uses of each original in the blocks from the body to the latch (successors, not past the latch) made
+  its .linear_result's."
+  [lp body latch]
+  (let [seen (java.util.IdentityHashMap.)
+        _ (loop [work [body]]
+            (when-let [b (peek work)]
+              (let [work (pop work)]
+                (.put seen (:id b) true)
+                (recur (if (cfg/same? b latch)
+                         work
+                         (into work (remove #(.containsKey seen (:id %)) (cfg/distinct-blocks (cfg/successors b)))))))))]
+    (doseq [{:keys [orig tmp]} (:vars lp)
+            [b id] (vec (cfg/users l/*fn* orig)) :when (.containsKey seen (:id b))]
+      (cfg/replace-uses-in! b id orig tmp))))
+
 (defn- convert-wsloop!
   "convertOmpWsloop on the host: the private variables (allocatePrivateVars, initPrivateVars, copyFirstPrivateVars), the
   region converted as omp.wsloop.region (its loop nest a canonical loop), then applyWorkshareLoop with the schedule, the
@@ -550,7 +641,6 @@
   [f]
   (let [s (segs f)
         _ (check-wsloop! f s)
-        _ (when (seq (:linear_vars s)) (ompb/orefuse "omp.wsloop's linear clause (O3b)"))
         _ (when (construct-cancellable? f) (ompb/orefuse "a cancellable worksharing loop (O4)"))
         region (first (l/op-regions f))
         ;; getWrappedLoop: the loop nest inside the nested wrappers
@@ -581,11 +671,22 @@
         needs-barrier? (not (l/flag? f :nowait))
         _ (ompb/push-fini! (fn [_] nil) :for false)
         dl l/*cur-loc*
+        lp (linear-processor! f s nil)
         [cont _] (convert-omp-op-regions! region "omp.wsloop.region" false true)
         cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
+    (when lp
+      (init-linear-vars! lp (ompb/cli-preheader cli))
+      (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
+      (update-linear-vars! lp (ompb/cli-body cli) (ompb/cli-indvar cli))
+      (split-linear-fini! lp (:exit cli)))
     (cfg/restore-ip! [cont (cfg/first-id cont)])
+    (when lp (rewrite-in-place! lp (ompb/cli-body cli) (:latch cli)))
     (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic") (= mod "nonmonotonic") ordered?
                                 (if dist :distribute-for :for) has-dist? dist-chunk)
+    (when lp
+      (let [old (cfg/ip)]
+        (finalize-linear-vars! lp (or (ompb/last-iter) (fail "`lastiter` in CanonicalLoopInfo is nullptr")))
+        (cfg/restore-ip! old)))
     (ompb/pop-fini!)
     (create-reductions-and-cleanup! ri alloca-ip (l/flag? f :nowait))
     (cleanup-private-vars! info)))
@@ -1017,17 +1118,17 @@
 
 (defn- convert-simd!
   "convertOmpSimd: the private variables allocated, the reductions allocated, the private variables initialized, the reductions
-  initialized (linear refused, O4b), the region converted as omp.simd.region (its loop nest a canonical loop), applySimd
+  initialized, the linear variables (LinearClauseProcessor), the region converted as omp.simd.region (its loop nest a canonical loop), applySimd
   (simdlen, safelen, order(concurrent); aligned and if refused, O4b); each reduction combined in place into its variable
   (red.value.N, red.private.value.N), the cleanup regions."
   [f]
   (let [s (segs f)
         _ (check-reduction-modifier! f false)
-        _ (when (seq (:linear_vars s)) (ompb/orefuse "omp.simd's linear clause (O4b)"))
         info (private-vars-info f (:private_vars s) 0)
         ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
         [alloca-ip _] (find-alloc-insert-points!)
         _ (allocate-private-vars! info alloca-ip)
+        lp (linear-processor! f s info)
         _ (alloc-reduction-vars! ri alloca-ip)
         _ (init-private-vars! info)
         _ (init-reduction-vars! ri (first alloca-ip))
@@ -1037,8 +1138,13 @@
         region (first (l/op-regions f))
         [cont _] (convert-omp-op-regions! region "omp.simd.region" false true)
         cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
+    (when lp
+      (init-linear-vars! lp (ompb/cli-preheader cli))
+      (update-linear-vars! lp (ompb/cli-body cli) (ompb/cli-indvar cli)))
     (cfg/restore-ip! [cont (cfg/first-id cont)])
+    (when lp (rewrite-in-place! lp (ompb/cli-body cli) (:latch cli)))
     (ompb/apply-simd! cli (:aligned_vars s) (first (:if_expr s)) concurrent? simdlen safelen)
+    (when lp (emit-linear-stores! lp))
     (doseq [[i d] (map-indexed vector (:decls ri))]
       (let [byref? (nth (:byref ri) i)
             orig (l/value-of (nth (:vars ri) i))
