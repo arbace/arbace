@@ -443,7 +443,8 @@
                 opts (apply hash-map (rest xs))
                 cnt (second (:count opts))]
             {:t (first xs) :align (:align opts)
-             :array (boolean (and cnt (not (and (= :int (:k cnt)) (= 1 (long (:n cnt)))))))})))))
+             :array (boolean (and cnt (not (and (= :int (:k cnt)) (= 1 (long (:n cnt)))))))
+             :static (and (not= :inalloca (first (rest form))) (or (nil? cnt) (ir/constant? cnt)))})))))
 
 (defn- pointer-alignment
   "Value::getPointerAlignment of a value the outlined region takes: an alloca's alignment, an argument's align attribute, a
@@ -1012,9 +1013,13 @@
   (case (long (ir/int-width t)) 32 "4u" 64 "8u" (fail "unknown OpenMP loop iterator bitwidth")))
 
 (defn- first-non-phi-dbg-alloca
-  "BasicBlock::getFirstNonPHIOrDbgOrAlloca: the id of the block's first instruction that is no phi, debug record or alloca."
+  "BasicBlock::getFirstNonPHIOrDbgOrAlloca: the id of the block's first instruction that is no phi or debug record, nor, in the
+  function's entry block, a static alloca."
   [b]
-  (some #(when-not (or (:phi %) (:record %) (alloca-info %)) (:id %)) (:insts b)))
+  (let [entry? (cfg/same? b (first (:blocks @l/*fn*)))]
+    (some (fn [r] (when-not (or (:phi r) (:record r) (and entry? (let [a (alloca-info r)] (and a (or (:alloca r) (:static a))))))
+                    (:id r)))
+          (:insts b))))
 
 (defn- bound-allocas!
   "The allocas of the bounds the runtime's init function computes: p.lastiter (i32), p.lowerbound, p.upperbound, p.stride."
@@ -1175,7 +1180,7 @@
         params ['ptr 'ptr]
         nf (atom {:kind :function :name nm :ret 'void :params params :varargs false :linkage :internal
                   :fn-attrs [] :param-attrs [[] []] :ret-attrs [] :args (vec (for [t params] {:k :local :t t :id (Object.)}))
-                  :blocks []})]
+                  :blocks [] :branches (java.util.IdentityHashMap.)})]
     (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
     nf))
 
@@ -1254,3 +1259,174 @@
     (populate-reduction-func! rfn infos byref)
     (cfg/set-ip-end! cont)
     (cfg/ip)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Inlined regions (EmitOMPInlinedRegion: master, masked, critical, single, ordered, scope)
+
+(defn- merge-fini-bb!
+  "FinalizationInfo::mergeFiniBB(Builder, Other): without a finalization block yet, `other` becomes it and the finalization
+  callback runs at its first non-phi instruction (a block made before, by a cancellation, refused)."
+  [fi other]
+  (when @(:fini-bb fi) (orefuse "merging a cancellation's finalization block (mergeFiniBB's splice)"))
+  (reset! (:fini-bb fi) other)
+  (cfg/restore-ip! [other (cfg/first-non-phi-id other)])
+  ((:fini fi) (cfg/ip)))
+
+(defn- common-directive-entry!
+  "emitCommonDirectiveEntry: when conditional with an entry call, `icmp ne` of the call and 0, a block omp_region.body after the
+  entry block, the entry block's branch moved there and replaced by a conditional branch to it or the exit block; the builder
+  before the moved branch."
+  [entry-call exit conditional?]
+  (when (and conditional? entry-call)
+    (let [fnrec l/*fn*
+          eb l/*insert*
+          c (icmp! "ne" entry-call (ir/c-int (:t entry-call) 0) nil)
+          then (cfg/create-block! fnrec "omp_region.body" (cfg/next-block fnrec eb))
+          tbr (cfg/terminator eb)]
+      (cfg/emit-condbr! c then exit)
+      (cfg/put-inst-end! eb (cfg/take-inst! eb (:id tbr)) then)
+      (cfg/restore-ip! [then (cfg/term-id then)]))))
+
+(defn- common-directive-exit!
+  "emitCommonDirectiveExit: at the finalization point, the finalization stack's top merged with its block (HasFinalize), then
+  the exit call moved before that block's terminator; the point before the exit call (or the builder's)."
+  [[fb _ :as fin-ip] exit-call finalize?]
+  (cfg/restore-ip! fin-ip)
+  (when finalize?
+    (merge-fini-bb! (pop-fini!) fb)
+    (cfg/restore-ip! [fb (cfg/term-id fb)]))
+  (if-not exit-call
+    (cfg/ip)
+    (let [from (cfg/block-containing l/*fn* (:id exit-call))]
+      (cfg/move-inst! from (:id exit-call) fb (cfg/term-id fb))
+      [fb (:id exit-call)])))
+
+(defn emit-inlined-region!
+  "EmitOMPInlinedRegion: the finalization pushed (HasFinalize); the builder's block split at its branch (or a new unreachable,
+  SplitPos) into omp_region.end, then at its new branch into omp_region.finalize; the entry (a conditional branch around the
+  body when conditional), the body generated at the entry block's terminator, the exit (finalization, exit call) in
+  omp_region.finalize; omp_region.end merged into its predecessor when it can be, SplitPos erased (an unreachable). The point
+  at the end of SplitPos' block."
+  [{:keys [dk entry-call exit-call body-gen fini conditional? finalize? cancellable?]}]
+  (when finalize? (push-fini! fini dk cancellable?))
+  (let [fnrec l/*fn*
+        eb l/*insert*
+        t (cfg/terminator eb)
+        br? (and t (= 'br (:head (cfg/inst-info t))))
+        split-pos (if br? t (binding [l/*insert-before* nil] (cfg/emit-unreachable!)))
+        exit (cfg/split-block! fnrec eb (:id split-pos) "omp_region.end")
+        fb (cfg/split-block! fnrec eb (cfg/term-id eb) "omp_region.finalize")]
+    (cfg/restore-ip! [eb (cfg/term-id eb)])
+    (common-directive-entry! entry-call exit conditional?)
+    (body-gen nil (cfg/ip) [])
+    (common-directive-exit! [fb (cfg/first-non-phi-id fb)] exit-call finalize?)
+    (cfg/merge-into-predecessor! fnrec exit)
+    (let [ib (cfg/block-containing fnrec (:id split-pos))]
+      (when-not br? (cfg/erase! ib (:id split-pos)))
+      (cfg/set-ip-end! ib)
+      (cfg/ip))))
+
+(defn- entry-exit-calls
+  "The ident, thread id, entry and exit calls of a construct at the builder (createMaster's, createMasked's, ...)."
+  [entry entry-args exit exit-args]
+  (let [ident (ident! (srcloc!) 0 0)
+        tid (thread-id! ident)]
+    [(runtime-call! entry (into [ident tid] entry-args) nil)
+     (runtime-call! exit (into [ident tid] exit-args) nil)]))
+
+(defn create-master!
+  "createMaster: __kmpc_master and __kmpc_end_master around the body, entered when the first is not 0."
+  [body-gen fini]
+  (let [[en ex] (entry-exit-calls "__kmpc_master" [] "__kmpc_end_master" [])]
+    (emit-inlined-region! {:dk :master :entry-call en :exit-call ex :body-gen body-gen :fini fini :conditional? true :finalize? true})))
+
+(defn create-masked!
+  "createMasked: __kmpc_masked(filter) and __kmpc_end_masked around the body, entered when the first is not 0."
+  [body-gen fini filter]
+  (let [[en ex] (entry-exit-calls "__kmpc_masked" [filter] "__kmpc_end_masked" [])]
+    (emit-inlined-region! {:dk :masked :entry-call en :exit-call ex :body-gen body-gen :fini fini :conditional? true :finalize? true})))
+
+(defn create-critical!
+  "createCritical: __kmpc_critical (with a hint __kmpc_critical_with_hint) and __kmpc_end_critical on the name's lock around the
+  body."
+  [body-gen fini nm hint]
+  (let [ident (ident! (srcloc!) 0 0)
+        tid (thread-id! ident)
+        lock (critical-lock! nm)
+        en (if hint
+             (runtime-call! "__kmpc_critical_with_hint" [ident tid lock hint] nil)
+             (runtime-call! "__kmpc_critical" [ident tid lock] nil))
+        ex (runtime-call! "__kmpc_end_critical" [ident tid lock] nil)]
+    (emit-inlined-region! {:dk :critical :entry-call en :exit-call ex :body-gen body-gen :fini fini :conditional? false :finalize? true})))
+
+(defn create-ordered-threads-simd!
+  "createOrderedThreadsSimd: with threads, __kmpc_ordered and __kmpc_end_ordered around the body."
+  [body-gen fini threads?]
+  (let [[en ex] (when threads? (entry-exit-calls "__kmpc_ordered" [] "__kmpc_end_ordered" []))]
+    (emit-inlined-region! {:dk :ordered :entry-call en :exit-call ex :body-gen body-gen :fini fini :conditional? false :finalize? true})))
+
+(defn create-single!
+  "createSingle: with copyprivate variables a flag did_it (alloca at the builder, 0, set to 1 by the finalization);
+  __kmpc_single and __kmpc_end_single around the body, entered when the first is not 0; then __kmpc_copyprivate of each
+  variable (no barrier: it has one), else (not nowait) a barrier."
+  [body-gen fini nowait? cp-vars cp-fns]
+  (let [dl l/*cur-loc*
+        did-it (when (seq cp-vars)
+                 (let [d (alloca! 'i32 nil)] (store! (ir/c-int 'i32 0) d) d))
+        [en ex] (entry-exit-calls "__kmpc_single" [] "__kmpc_end_single" [])
+        fini* (fn [ip] (fini ip) (when did-it (store! (ir/c-int 'i32 1) did-it)))]
+    (emit-inlined-region! {:dk :single :entry-call en :exit-call ex :body-gen body-gen :fini fini* :conditional? true :finalize? true})
+    (set! l/*cur-loc* dl)
+    (cond
+      did-it (doseq [[v fv] (map vector cp-vars cp-fns)]
+               (let [ident (ident! (srcloc!) 0 0)
+                     tid (thread-id! ident)
+                     d (load! 'i32 did-it nil)]
+                 (runtime-call! "__kmpc_copyprivate" [ident tid (ir/c-int 'i64 0) v fv d] nil)))
+      (not nowait?) (cfg/restore-ip! (create-barrier! :unknown false false)))
+    (cfg/ip)))
+
+(defn create-scope!
+  "createScope: the body inlined (no entry or exit call, not conditional), then (not nowait) a barrier."
+  [body-gen fini nowait?]
+  (let [dl l/*cur-loc*
+        after (emit-inlined-region! {:dk :scope :body-gen body-gen :fini fini :conditional? false :finalize? true})]
+    (cfg/restore-ip! after)
+    (set! l/*cur-loc* dl)
+    (when-not nowait? (cfg/restore-ip! (create-barrier! :unknown false false)))
+    (cfg/ip)))
+
+(defn create-sections!
+  "createSections: the finalization pushed (sections, cancellable or not); a canonical loop section_loop over [0, number of
+  sections) (its trip count at the alloca point), its body a switch on the induction variable to a block
+  omp_section_loop.body.case per section (in order, each a branch to the body's rest NAME.sections.after, the section
+  generated before it), the loop's static worksharing scheme (its barrier unless nowait); the finalization merged with the
+  loop's exit. The point after the loop."
+  [alloca-ip section-gens fini cancellable? nowait?]
+  (push-fini! fini :sections cancellable?)
+  (let [dl l/*cur-loc*
+        n (count section-gens)
+        body-gen (fn [ip iv]
+                   (cfg/restore-ip! ip)
+                   (let [fnrec l/*fn*
+                         old l/*insert*
+                         cont (cfg/split-bb! fnrec false (str (or (l/value-name fnrec (:id old)) "") ".sections.after"))
+                         cases (java.util.ArrayList.)]
+                     (l/emit! {:t 'void :void? true
+                               :form (fn [w] (list 'switch (:t iv) ((:v w) iv) ((:v w) cont)
+                                                   (mapv (fn [[c b]] [(:t iv) ((:v w) c) ((:v w) b)]) (vec cases))))})
+                     (cfg/add-pred! cont old)
+                     (doseq [[i g] (map-indexed vector section-gens)]
+                       (let [cb (cfg/create-block! fnrec "omp_section_loop.body.case" cont)]
+                         (.add cases [(ir/c-int 'i32 i) cb])
+                         (cfg/add-pred! cb old)
+                         (cfg/set-ip-end! cb)
+                         (let [br (cfg/emit-br! cont true)]
+                           (g nil [cb (:id br)] []))))))
+        cli (create-canonical-loop! (cfg/ip) body-gen (ir/c-int 'i32 0) (ir/c-int 'i32 n) (ir/c-int 'i32 1) true false alloca-ip
+                                    "section_loop")
+        after (cfg/with-guard (apply-static! dl cli alloca-ip (not nowait?)))
+        loop-fini (let [ps (cfg/distinct-blocks (vec (:preds (first after))))]
+                    (if (= 1 (count ps)) (first ps) (fail "Bad structure of static workshare loop finalization")))]
+    (merge-fini-bb! (pop-fini!) loop-fini)
+    after))

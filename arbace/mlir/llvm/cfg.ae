@@ -308,3 +308,31 @@
 
 (defn emit-ret-void! "IRBuilder::CreateRetVoid at the builder's point and location." []
   (l/emit! {:t 'void :void? true :form (fn [_] '(ret void))}))
+
+(defn merge-into-predecessor!
+  "MergeBlockIntoPredecessor (without PredecessorWithTwoSuccessors): when the block's one predecessor (by one or more edges, not
+  itself) ends in a branch whose one successor is the block, and the block has a terminator and no phis: the block's other
+  instructions moved before the predecessor's terminator, that terminator erased, the block's moved to the predecessor's end,
+  the phis of its successors' incoming block the predecessor, the predecessor named the block's name when it has none, the
+  block deleted. Whether it merged."
+  [fnrec b]
+  (let [preds (distinct-blocks (vec (:preds b)))
+        p (first preds)
+        pt (when p (terminator p))
+        st (terminator b)]
+    (if-not (and (= 1 (count preds)) (not (same? p b)) pt st
+                 (= 'br (:head (inst-info pt)))
+                 (= 1 (count (distinct-blocks (successors p))))
+                 (not-any? :phi (:insts b)))
+      false
+      (do
+        (doseq [r (vec (:insts b)) :when (not (identical? (:id r) (:id st)))] (move-inst! b (:id r) p (:id pt)))
+        (erase! p (:id pt))
+        (doseq [s (distinct-blocks (successors b))] (phi-incoming-replace! s b p))
+        (move-inst! b (:id st) p nil)
+        (when-not (l/value-name fnrec (:id p))
+          (when-let [n (l/value-name fnrec (:id b))]
+            (l/set-name! fnrec (:id b) "")
+            (l/set-name! fnrec (:id p) n)))
+        (remove-block! fnrec b)
+        true))))

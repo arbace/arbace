@@ -30,7 +30,10 @@
 (def ^:private operand-names
   {"omp.parallel" [:allocate_vars :allocator_vars :if_expr :num_threads_vars :private_vars :reduction_vars]
    "omp.taskwait" [:depend_vars :depend_iterated]
-   "omp.wsloop" [:allocate_vars :allocator_vars :linear_vars :linear_step_vars :private_vars :reduction_vars :schedule_chunk]})
+   "omp.wsloop" [:allocate_vars :allocator_vars :linear_vars :linear_step_vars :private_vars :reduction_vars :schedule_chunk]
+   "omp.single" [:allocate_vars :allocator_vars :copyprivate_vars :private_vars]
+   "omp.sections" [:allocate_vars :allocator_vars :private_vars :reduction_vars]
+   "omp.scope" [:allocate_vars :allocator_vars :private_vars :reduction_vars]})
 
 (defn- segs
   "The op's operands by their ODS names (AttrSizedOperandSegments' sizes), each a vector of the MLIR values."
@@ -601,6 +604,110 @@
       (when *loop-info* (reset! *loop-info* (first @clis)))
       (cfg/restore-ip! after))))
 
+(defn- inlined-body-gen
+  "The body callback of an inlined construct: its region converted at the point (named `block-name`)."
+  [region block-name]
+  (fn [_ code-ip _]
+    (cfg/restore-ip! code-ip)
+    (convert-omp-op-regions! region block-name false)))
+
+(defn- no-fini "A finalization callback doing nothing (the constructs' TODO for variables with finalizers)." [_] nil)
+
+(defn- check-allocate! [f s] (when (or (seq (:allocate_vars s)) (seq (:allocator_vars s))) (todo! f "allocate")))
+(defn- check-private! [f s] (when (or (seq (:private_vars s)) (l/attr f :private_syms)) (todo! f "privatization")))
+(defn- check-reduction-modifier!
+  "checkReduction: a modifier other than the default (task supported on parallel, wsloop and sections, by value)."
+  [f task-ok?]
+  (when-let [m (some-> (l/attr f :reduction_mod) l/enum-str)]
+    (when (not= m "defaultmod")
+      (if (not (and task-ok? (= m "task")))
+        (todo! f "reduction with modifier")
+        (when (some true? (let [b (l/resolve-alias (l/attr f :reduction_byref))] (if (seq? b) (nth b 2 []) [])))
+          (todo! f "task reduction modifier with by-ref reduction"))))))
+
+(defn- convert-master! [f]
+  (cfg/restore-ip! (ompb/create-master! (inlined-body-gen (first (l/op-regions f)) "omp.master.region") no-fini)))
+
+(defn- convert-masked! [f]
+  (let [filter (if-let [v (first (l/op-operands f))] (l/value-of v) (ir/c-int 'i32 0))]
+    (cfg/restore-ip! (ompb/create-masked! (inlined-body-gen (first (l/op-regions f)) "omp.masked.region") no-fini filter))))
+
+(defn- convert-critical!
+  "convertOmpCritical: createCritical with the name's lock (\"\" unnamed) and, named, the hint of its omp.critical.declare."
+  [f]
+  (let [nm (when-let [a (l/attr f :name)] (sym-name a))
+        hint (when nm
+               (let [d (lookup-symbol "omp.critical.declare" nm)]
+                 (ir/c-int 'i32 (long (or (some-> (l/attr d :hint) l/int-value) 0)))))]
+    (cfg/restore-ip! (ompb/create-critical! (inlined-body-gen (first (l/op-regions f)) "omp.critical.region") no-fini
+                                            (or nm "") hint))))
+
+(defn- convert-ordered-region! [f]
+  (cfg/restore-ip! (ompb/create-ordered-threads-simd! (inlined-body-gen (first (l/op-regions f)) "omp.ordered.region") no-fini
+                                                      (not (l/flag? f :par_level_simd)))))
+
+(defn- convert-single!
+  "convertOmpSingle: createSingle with the copyprivate variables and their functions."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (check-private! f s)
+        syms (let [a (l/resolve-alias (l/attr f :copyprivate_syms))] (if (sequential? a) a []))
+        fns (mapv #(or (l/lookup-global (sym-name %)) (fail (str "the copyprivate function " (sym-name %)))) syms)]
+    (cfg/restore-ip! (ompb/create-single! (inlined-body-gen (first (l/op-regions f)) "omp.single.region") no-fini (l/flag? f :nowait)
+                                          (mapv l/value-of (:copyprivate_vars s)) fns))))
+
+(defn- convert-scope!
+  "convertOmpScope: the private variables allocated and the reductions allocated and initialized before createScope, whose body
+  initializes and copies the private variables and converts the region (omp.scope.region), the finalization their dealloc
+  regions; then createReductionsAndCleanup."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (check-reduction-modifier! f false)
+        info (private-vars-info f (:private_vars s) 0)
+        ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
+        [alloca-ip _] (find-alloc-insert-points!)
+        _ (allocate-private-vars! info alloca-ip)
+        _ (alloc-reduction-vars! ri alloca-ip)
+        _ (init-reduction-vars! ri (first alloca-ip))
+        body (fn [_ code-ip _]
+               (cfg/restore-ip! code-ip)
+               (init-private-vars! info)
+               (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
+               (convert-omp-op-regions! (first (l/op-regions f)) "omp.scope.region" false))
+        fini (fn [code-ip] (let [old (cfg/ip)] (cfg/restore-ip! code-ip) (cleanup-private-vars! info) (cfg/restore-ip! old)))]
+    (cfg/restore-ip! (ompb/create-scope! body fini (l/flag? f :nowait)))
+    (create-reductions-and-cleanup! ri alloca-ip (l/flag? f :nowait))))
+
+(defn- convert-sections!
+  "convertOmpSections: the reductions allocated and initialized, a generator per omp.section (its block arguments the
+  sections' reduction arguments, its region omp.section.region), createSections (none: nothing), createReductionsAndCleanup."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (check-private! f s)
+        _ (check-reduction-modifier! f true)
+        ri (reduction-info f (:reduction_vars s) 0)
+        [alloca-ip _] (find-alloc-insert-points!)
+        _ (alloc-reduction-vars! ri alloca-ip)
+        _ (init-reduction-vars! ri (first alloca-ip))
+        region (first (l/op-regions f))
+        outer-args (region-entry-args region)
+        secs (filter #(= "omp.section" (l/op-name %)) (l/mlir-block-ops (first (l/region-blocks region))))
+        gens (vec (for [sec secs]
+                    (fn [_ code-ip _]
+                      (cfg/restore-ip! code-ip)
+                      (let [sr (first (l/op-regions sec))]
+                        (doseq [[a b] (map vector outer-args (region-entry-args sr))] (l/map-value! b (l/value-of a)))
+                        (convert-omp-op-regions! sr "omp.section.region" false)))))]
+    (when (seq gens)
+      (check-reduction-mod! f ri)
+      (let [[aip _] (find-alloc-insert-points!)
+            after (ompb/create-sections! aip gens no-fini (construct-cancellable? f) (l/flag? f :nowait))]
+        (cfg/restore-ip! after)
+        (create-reductions-and-cleanup! ri aip (l/flag? f :nowait))))))
+
 (def ^:private no-op-ops
   "convertOperation's ops that translate to nothing: their owners use them."
   #{"omp.yield" "omp.terminator" "omp.declare_mapper" "omp.declare_mapper.info" "omp.declare_reduction" "omp.critical.declare"
@@ -632,6 +739,13 @@
                        (binding [*loop-info* (atom nil)] (convert-wsloop! f))
                        (convert-wsloop! f))
         "omp.loop_nest" (convert-loop-nest! f)
+        "omp.master" (convert-master! f)
+        "omp.masked" (convert-masked! f)
+        "omp.critical" (convert-critical! f)
+        "omp.ordered.region" (convert-ordered-region! f)
+        "omp.single" (convert-single! f)
+        "omp.scope" (convert-scope! f)
+        "omp.sections" (convert-sections! f)
         (refuse (str "the operation " nm)))))))
 
 (defn- bool-attr
