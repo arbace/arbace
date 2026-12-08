@@ -145,3 +145,64 @@
 (a/register-dynamic! "test" :type "dynamic_singleton" {:verify (arity 0 "type")})
 (a/register-dynamic! "test" :type "dynamic_pair" {:verify (arity 2 "type")})
 (a/register-dynamic! "test" :type "dynamic_custom_assembly_format" (assoc custom-dynamic :verify (arity 2 "type")))
+
+;; TestAttrDefs.td's TestParamTwo (std::string, TestTypeWithFormat's `two`): its printer `$_printer << '"' << $_self << '"'`,
+;; the string between quotes as it is; TestTypeDefs.td's TestTypeAPFloat's DefaultValuedAPFloat parser: an optional
+;; FloatAttr's value (`(float S f64)`, nil for none: the default zero, which a +0.0 is too) (queue 633, track P2)
+(a/register-dialect! "test" {:param-printers {"TestParamTwo" (fn [v] (str "\"" v "\""))}
+                             :param-parsers {"DefaultValuedAPFloat<\"APFloat::getZero(APFloat::IEEEdouble())\">"
+                                             (fn [p _]
+                                               (let [loc (a/cur p) at (a/parse-optional-attribute p)]
+                                                 (cond (nil? at) nil
+                                                       (not (and (seq? at) (= 'float (first at))))
+                                                       ;; OpImplementation.h's parseOptionalAttribute<FloatAttr>
+                                                       ;; (`<< attr`: AttrTypeElision::Never, an integer's i64 printed)
+                                                       (a/emit-error! p (str "expected attribute of type 'builtin.float', but found attribute '"
+                                                                             (a/attr-text (if (and (seq? at) (= 'int (first at)) (= 2 (count at)))
+                                                                                            (list 'int (second at) 'i64)
+                                                                                            at))
+                                                                             "'") loc)
+                                                       :else (let [t (or (nth at 2 nil) 'f64)
+                                                                   s (second at)]
+                                                               (when-not (and (string? s) (re-matches #"\+?0*\.?0*(e[+-]?\d+)?" s))
+                                                                 (list 'float s t))))))}})
+
+;; TestTypes.cpp's custom directives of TestTypeCustom, TestTypeCustomSpacing and TestTypeCustomString, and TestAttributes.cpp's
+;; TrueFalse (TestAttrDefs.td's TestOverrideBuilderAttr's sibling) (queue 633, track P2)
+(a/register-directive!
+ "test.CustomTypeA"
+ ;; parseCustomTypeA / printCustomTypeA: an int
+ {:parse (fn [p _] [(a/parse-integer p "int")])
+  :print (fn [^StringBuilder sb [v]] (.append sb (str v)))})
+
+(a/register-directive!
+ "test.CustomTypeB"
+ ;; parseCustomTypeB(ref($a), $b): nothing when a < 0, else a integers read and dropped, then b; printCustomTypeB: ` 0 1 ... b`
+ {:parse (fn [p [av _]]
+           (if (neg? (long av))
+             [nil nil]
+             (do (dotimes [_ av] (a/parse-integer p "int"))
+                 [nil (a/parse-integer p "int")])))
+  :print (fn [^StringBuilder sb [av b]]
+           (when-not (neg? (long av))
+             (.append sb " ")
+             (dotimes [i av] (.append sb (str i " ")))
+             (.append sb (str b))))})
+
+(a/register-directive!
+ "test.FooString"
+ ;; parseFooString / printFooString: a string, printed between quotes as it is
+ {:parse (fn [p _] [(a/parse-string p)])
+  :print (fn [^StringBuilder sb [v]] (.append sb (str "\"" v "\"")))})
+
+(a/register-directive!
+ "test.BarString"
+ ;; parseBarString(ref($foo)): the keyword foo; printBarString: foo
+ {:parse (fn [p [foo]] (a/parse-keyword p foo) [nil])
+  :print (fn [^StringBuilder sb [v]] (.append sb (str v)))})
+
+(a/register-directive!
+ "test.TrueFalse"
+ ;; parseTrueFalse: an integer as a bool (parseInteger<bool>); printTrueFalse: true or false
+ {:parse (fn [p _] [(if (a/parse-integer p "bool") 1 0)])
+  :print (fn [^StringBuilder sb [v]] (.append sb (if (zero? (long v)) "false" "true")))})

@@ -29,8 +29,12 @@
 (def ^:dynamic *broken*
   "The negative controls' knob (test/mlir/controls-print.edn): a set of the rules to break, each of which must make its
   files fail: :alias-hoisting (no alias: every attribute and type printed in place), :result-names (no getAsmResultNames
-  nor getAsmBlockArgumentNames), :float-print (a float printed as written), :pred-comments (no predecessor comment).
-  Empty but in the controls."
+  nor getAsmBlockArgumentNames), :float-print (a float printed as written), :pred-comments (no predecessor comment);
+  queue 633's P2: :arg-loc-alias (an argument's location by its alias), :sparse-splat (a sparse attribute as written),
+  :inherent-split (a generic op's inherent attributes left in its dictionary), :block-names (no getAsmBlockNames),
+  :unnamed-results (an op written without result names printed without them), :array-floats (a dense array's float
+  elements as bare texts, printed quoted; test/mlir/controls-bytecode.edn's :printer-broken), :bytecode-input (mlir-opt
+  reads a .mlirbc input as text). Empty but in the controls."
   #{})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -196,7 +200,8 @@
   (let [b (int-literal-value v)
         m (.shiftLeft BigInteger/ONE (int width))
         u (.mod b m)]
-    (big->num (if (and (not= signedness :unsigned) (.testBit u (int (dec width)))) (.subtract u m) u))))
+    ;; an i0's value is 0 (P2: no sign bit to test)
+    (big->num (if (and (not= signedness :unsigned) (pos? width) (.testBit u (int (dec width)))) (.subtract u m) u))))
 
 (declare norm-attr norm-type)
 
@@ -248,7 +253,10 @@
 (defn- norm-array [[_ t xs :as a]]
   (if (< (count a) 3)
     a
-    (list 'array t (mapv (fn [e] (cond (float-type? t) (if (and (seq? e) (= 'float (first e))) (norm-float-text (second e) t) e)
+    (list 'array t (mapv (fn [e] (cond (float-type? t) (if (and (seq? e) (= 'float (first e)))
+                                                         ;; the element's form kept (P2: a bare text printed as a string)
+                                                         (if (contains? *broken* :array-floats) (norm-float-text (second e) t) (list 'float (norm-float-text (second e) t)))
+                                                         e)
                                        (int-type-info t) (let [[w s] (int-type-info t)]
                                                            (if (or (integer? e) (string? e))
                                                              (let [c (canon-int e w s)] (if (= w 1) (not (zero? (long c))) c))
@@ -322,10 +330,46 @@
       dialect-type (norm-attr t)
       t)))
 
+(defn- split-inherent
+  "Operation::create's setAttrs for a registered op (every ODS op of the pin stores its inherent attributes as properties):
+  the inherent attributes of a generic op's dictionary set over its properties (setInherentAttr; a segment sizes array
+  that is not the properties' length ignored, as OpDefinitionsGen's genPropertiesSupport does), the rest discardable; the
+  custom parsers' states are split so already (asm/state->op) (queue 633, P2)."
+  [nm o]
+  (let [def (asm/op-def nm) attrs (:attrs o) props (:props o)]
+    (if (and def (map? attrs) (or (nil? props) (map? props)) (not (contains? *broken* :inherent-split)))
+      (let [inh (asm/inherent-attr-names def)
+            kn (fn [k] (if (keyword? k) (name k) (str k)))
+            n-of (fn [a] (when (and (seq? a) (= 'array (first a)) (vector? (nth a 2 nil))) (count (nth a 2))))
+            moved (filter (fn [[k]] (inh (kn k))) attrs)]
+        (if (empty? moved)
+          o
+          (let [pm (reduce (fn [pm [k v]]
+                             (let [cur (get pm k)]
+                               (if (and cur (#{"operandSegmentSizes" "resultSegmentSizes"} (kn k)) (not= (n-of v) (n-of cur)))
+                                 pm
+                                 (assoc pm k v))))
+                           (or props {}) moved)
+                am (into {} (remove (fn [[k]] (inh (kn k)))) attrs)]
+            (cond-> (assoc o :props pm) (seq am) (assoc :attrs am) (empty? am) (dissoc :attrs)))))
+      o)))
+
+(def ^:private unnamed-results (java.util.concurrent.atomic.AtomicLong.))
+
+(defn- name-results
+  "An op written without result names whose type has results (OperationParser::parseOperation binds names only when some
+  are written; the results exist all the same): one group of fresh names, which SSANameState numbers (queue 633, P2)."
+  [op o]
+  (let [outs (let [t (:type o)] (when (and (seq? t) (= 'fn (first t))) (nth t 2 nil)))
+        n (count outs)]
+    (if (and (empty? (nth op 1)) (pos? n) (not (contains? *broken* :unnamed-results)))
+      [(symbol (str "%__unnamed" (.incrementAndGet ^java.util.concurrent.atomic.AtomicLong unnamed-results) (when (> n 1) (str ":" n))))]
+      (nth op 1))))
+
 (defn- norm-op
   "The op's attributes and types as MLIR holds them, its regions' too."
   [op]
-  (let [o (op-opts op)
+  (let [o (split-inherent (op-name op) (op-opts op))
         o (cond-> o
             (contains? o :props) (update :props norm-attr)
             (contains? o :attrs) (update :attrs norm-attr)
@@ -338,7 +382,7 @@
                                                                                                                 (map norm-op ops)))
                                                                                                        (rest r))))
                                                                      rs))))]
-    (rebuild op (nth op 1) (nth op 3) o)))
+    (rebuild op (name-results op o) (nth op 3) o)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; SSANameState (AsmPrinter.cpp:1395-1862)
@@ -421,6 +465,12 @@
         groups (ArrayList. [0])
         n (num-results op)]
     (when-not (:generic? st)
+      ;; OpAsmOpInterface::getAsmBlockNames (setBlockNameFn: the name sanitized, `^` before it), before the result names;
+      ;; registered as (fn [op] -> [[block-index name] ...]) of the op's first region (queue 633, P2)
+      (when-let [f (when-not (contains? *broken* :block-names) (hook (op-name op) :asm-block-names))]
+        (let [blocks (vec (rest (first (op-regions op))))]
+          (doseq [[i nm] (f op) :when (< (long i) (count blocks))]
+            (.put ^IdentityHashMap (:block-names st) (nth blocks i) (sanitize-identifier (str nm))))))
       (when-let [f (hook (op-name op) :asm-result-names)]
         (doseq [[r nm] (f op) :when (< (long r) n)]
           (set-name! st [:r oid (long r)] nm ctr sc)
@@ -920,7 +970,8 @@
   "A `(dense LITERAL TYPE)`'s canonical text, `dense<...> : TYPE`, or nil when its element type is not ported (the form's
   own print then)."
   ([d type-text] (dense-text d type-text nil))
-  ([[_ lit t] type-text elide]
+  ([d type-text elide] (dense-text d type-text elide true))
+  ([[_ lit t] type-text elide allow-hex]
   (let [et (shaped-element-type t)
         dims (shape-of t)
         n (when dims (reduce * 1 dims))]
@@ -938,7 +989,7 @@
                        (and splat? (seq elts)) (:text (first elts))
                        (zero? (long n)) ""
                        (not= (count elts) n) nil
-                       (> (long n) 100) (bytes-hex elts et)
+                       (and allow-hex (> (long n) 100)) (bytes-hex elts et)
                        :else ((fn fmt [xs ds]
                                 (if (empty? ds)
                                   (:text (first xs))
@@ -947,6 +998,30 @@
                               elts dims))]
             (cond (= body :elided) (str "dense_resource<__elided__> : " (type-text t))
                   body (str "dense<" body "> : " (type-text t))))))))))
+
+(defn- literal-shape
+  "TensorLiteralParser::getShape: a literal's dimensions, [] for a scalar."
+  [lit]
+  (loop [l lit dims []] (if (vector? l) (recur (first l) (conj dims (count l))) dims)))
+
+(defn- sparse-text
+  "A `(sparse INDICES VALUES TYPE)`'s canonical text (AsmPrinter.cpp's printAttributeImpl for SparseElementsAttr: `sparse<`,
+  the indices by printDenseTypedElementsAttr(allowHex=false), `, `, the values by printDenseElementsAttr(allowHex=true), `>`,
+  nothing between when there is no index), its indices' and values' shapes as Parser::parseSparseElementsAttr makes them (a
+  scalar's: [1, rank] and [the indices' first dimension]); nil when an element type is not ported (queue 633, P2)."
+  [[_ idx vals t] type-text]
+  (let [dims (shape-of t) et (shaped-element-type t)]
+    (when (and dims et)
+      (if (or (nil? idx) (zero? (long (count (flatten [idx])))))
+        (str "sparse<> : " (type-text t))
+        (let [ishape (let [s (literal-shape idx)] (if (empty? s) [1 (count dims)] s))
+              vshape (let [s (literal-shape vals)] (if (empty? s) [(first ishape)] s))
+              body (fn [lit ty hex?]
+                     (when-let [s (dense-text (list 'dense lit ty) (constantly "") nil hex?)]
+                       (subs s (count "dense<") (- (count s) (count "> : ")))))
+              i (body idx (list 'tensor ishape 'i64) false)
+              v (body vals (list 'tensor vshape et) true)]
+          (when (and i v) (str "sparse<" i ", " v "> : " (type-text t))))))))
 
 (defn- elided-text
   "printAttribute(attr, AttrTypeElision::May): an i64 integer's and a non-hexadecimal f64 float's type left out."
@@ -1035,9 +1110,10 @@
         :label (str (print x) (or (when-not (contains? *broken* :pred-comments) (.get ^IdentityHashMap (.get ps :comments) x)) ""))
         :alias (when-let [a (.get aliases [(if (type-form? x) :type :attr) x])]
                  (when (or (not (:type? a)) (.contains ^HashSet (.get ps :printed-types) (:text a))) (:text a)))
-        :loc (if (= [:attr x] (.get ps :skip))
-               (do (.put ps :skip nil) (print x))
-               (if-let [a (.get aliases [:attr x])] (:text a) (print x)))
+        :loc (cond (= [:attr x] (.get ps :skip)) (do (.put ps :skip nil) (print x))
+                   ;; an argument's location: printLocation(loc, /*allowAlias=*/false), its nested ones by alias
+                   (and pr/*arg-loc* (not (contains? *broken* :arg-loc-alias))) (binding [pr/*arg-loc* false] (print x))
+                   :else (if-let [a (.get aliases [:attr x])] (:text a) (print x)))
         :type (if (= [kind x] (.get ps :skip))
                 (do (.put ps :skip nil) (print x))
                 (let [a (.get aliases [:type x])]
@@ -1061,6 +1137,8 @@
                                  lim (long (.get ps :elide))]
                              (or (and (not (splat idx)) (< lim (long (cnt idx)))) (and (not (splat vals)) (< lim (long (cnt vals)))))))
                       (str "dense_resource<__elided__> : " (pr/type-str (nth x 3)))
+                      (and (seq? x) (= 'sparse (first x)) (= 4 (count x)) (not (contains? *broken* :sparse-splat)))
+                      (or (sparse-text x pr/type-str) (print x))
                       (and (seq? x) (= 'distinct (first x)))
                       (let [^HashMap ids (.get ps :distinct) id (second x)
                             n (or (.get ids id) (let [n (.size ids)] (.put ids id n) n))]
@@ -1089,7 +1167,10 @@
                                               (and pr/*bare* (seq? x) (#{'affine-map 'affine-set} (first x))) (print x)
                                               ;; an op's or a block argument's location (printed with -mlir-print-debuginfo)
                                               ;; can be deferred; one inside an attribute is that attribute's child
-                                              (= kind :loc) (do (visit! as :attr x true) (binding [*nested* true] (print x)))
+                                              ;; a block's or region's argument's location cannot be deferred
+                                              ;; (AliasInitializer's `initializer.visit(arg.getLoc(), false)`)
+                                              (= kind :loc) (do (visit! as :attr x (not pr/*arg-loc*))
+                                                                (binding [*nested* true pr/*arg-loc* false] (print x)))
                                               (= kind :alias) (do (visit! as (if (type-form? x) :type :attr) x false) "#_")
                                               :else (do (visit! as kind x false) (binding [*nested* true] (print x)))))
                       af/*built-print* built-expr-printer
@@ -1157,6 +1238,42 @@
           (let [top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
             {:out (str (print-top top opts) "\n")}))))))
 
+(defn print-forms
+  "A section's forms as read (the text reader's or the bytecode reader's) printed as print-section prints its text's,
+  without locations: the aliases resolved, the implicit module made, print-top with `opts`, a file-metadata's resources
+  (queue 633, P2: L's simulated mlir-opt, arbace.repr.mlir.bytecode/opt-print, and print-check's .mlirbc inputs)."
+  ^String [forms opts]
+  (let [forms (resolve-aliases forms)
+        opts (if-let [md (first (filter #(and (seq? %) (= 'file-metadata (first %))) forms))] (assoc opts :file-metadata md) opts)
+        top (module-of forms (not (:no-implicit-module? opts)))]
+    (when (nil? top) (throw (ex-info "source must contain a single top-level operation, found: more" {})))
+    (str (print-top (norm-op (if (:debuginfo? opts) top (strip-locs top))) opts) "\n")))
+
+(defn- bc-write-opts
+  "The bytecode writer's options from mlir-opt's (BytecodeWriterConfig: -emit-bytecode-version, -emit-bytecode-producer,
+  -elide-resource-data-from-bytecode)."
+  [opts]
+  (cond-> {}
+    (:bc-version opts) (assoc :version (:bc-version opts))
+    (:bc-producer opts) (assoc :producer (:bc-producer opts))
+    (:elide-resource-data opts) (assoc :elide-resource-data true)))
+
+(defn- write-section
+  "One buffer written as bytecode (-emit-bytecode, MlirOptMain.cpp's writeBytecodeToFile; P2, queue 633): the section read as
+  print-section reads it, written by L's writer at -emit-bytecode-version (default the current, 6) with
+  -emit-bytecode-producer and -elide-resource-data-from-bytecode: {:bytes B} or {:error {:line :col :msg}}."
+  [^String text opts]
+  (let [rd (try {:forms (first (g/parse-section text))}
+                (catch arbace.lang.ExceptionInfo e
+                  (let [d (ex-data e)]
+                    (cond (:mlir/custom d) {:error {:line (:line (:mlir/custom d)) :col 1 :msg (str "custom syntax not read: " (pr-str (:mlir/custom d)))}}
+                          (:mlir/error d) {:error {:line (:line d) :col (:col d) :msg (:mlir/error d)}}
+                          :else (throw e)))))]
+    (if (:error rd)
+      rd
+      (let [w ((requiring-resolve 'arbace.repr.mlir.bytecode/write-bc) (:forms rd) nil (bc-write-opts opts))]
+        (if (:bytes w) {:bytes (:bytes w)} {:error {:line 0 :col 0 :msg (:error w)}})))))
+
 (def ^:private accepted-flags
   {"-split-input-file" :split "--split-input-file" :split
    "-allow-unregistered-dialect" :allow "--allow-unregistered-dialect" :allow
@@ -1169,7 +1286,12 @@
    ;; the pass manager's: with no pass named, nothing to verify after
    "-verify-each" :verify-each "--verify-each" :verify-each
    "-mlir-print-skip-regions" :skip-regions? "--mlir-print-skip-regions" :skip-regions?
-   "-mlir-pretty-debuginfo" :pretty-debuginfo? "--mlir-pretty-debuginfo" :pretty-debuginfo?})
+   "-mlir-pretty-debuginfo" :pretty-debuginfo? "--mlir-pretty-debuginfo" :pretty-debuginfo?
+   ;; P2 (queue 633): the bytecode writer's (L's arbace.repr.mlir.bytecode/write-bc)
+   "-emit-bytecode" :emit-bytecode "--emit-bytecode" :emit-bytecode
+   "-elide-resource-data-from-bytecode" :elide-resource-data "--elide-resource-data-from-bytecode" :elide-resource-data})
+
+(defn- unquote-arg ^String [^String v] (if (and (> (count v) 1) (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v))
 
 (defn parse-args
   "mlir-opt's command line, the options the parse-and-print RUN lines use: {:opts :input :output} or {:refused OPTION}."
@@ -1184,6 +1306,10 @@
                                                      (recur (next as) (assoc opts :split true :marker (if (and (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v)) input output))
           (re-matches #"--?mlir-elide-resource-strings-if-larger=[0-9]+" a)
           (recur (next as) (assoc opts :resource-limit (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
+          (re-matches #"--?emit-bytecode-version=[0-9]+" a)
+          (recur (next as) (assoc opts :bc-version (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
+          (re-matches #"--?emit-bytecode-producer=.*" a)
+          (recur (next as) (assoc opts :bc-producer (unquote-arg (subs a (inc (.indexOf a "="))))) input output)
           (re-matches #"--?mlir-elide-elementsattrs-if-larger=[0-9]+" a)
           (recur (next as) (assoc opts :elide-elements (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
           (= a "-o") (recur (nnext as) opts input (second as))
@@ -1205,24 +1331,43 @@
     (let [^bytes in (if (= input "-") (or (:stdin ctx) (byte-array 0)) (read-file (abs (:cwd ctx) input)))
           text (latin1 in)
           name (if (= input "-") "<stdin>" input)
-          marker (when (:split opts) (or (:marker opts) "// -----"))
+          ;; P2 (queue 633): a bytecode input (BytecodeReader's isBytecode: the magic ML\xEFR) read by L's reader
+          ;; (arbace.repr.mlir.bytecode), its whole buffer one part (no text marker in it); a read failure is mlir-opt's
+          ;; FILE:0:0 diagnostic
+          ;; (the magic tested here: the bytecode namespaces load only for a bytecode input or -emit-bytecode)
+          bc? (and (not (contains? *broken* :bytecode-input))
+                   (>= (alength in) 4) (= 0x4d (aget in 0)) (= 0x4c (aget in 1)) (= -17 (aget in 2)) (= 0x52 (aget in 3)))
+          marker (when (and (:split opts) (not bc?)) (or (:marker opts) "// -----"))
           parts (if marker (mapv (fn [[s e]] [s (subs text s e)]) (:sections (m/split text marker))) [[0 text]])
-          out (StringBuilder.) err (StringBuilder.)
+          out (StringBuilder.) err (StringBuilder.) bout (java.io.ByteArrayOutputStream.)
           failed (atom false)]
+      (if bc?
+        (let [r ((requiring-resolve 'arbace.repr.mlir.bytecode/read-bc) in {:allow-unregistered (boolean (:allow opts))})]
+          (if (:error r)
+            (do (reset! failed true) (.append err ^String ((requiring-resolve 'arbace.repr.mlir.bytecode/diag-text) name r)))
+            (let [o (try (if (:emit-bytecode opts)
+                           ;; bytecode in, bytecode out: the forms read written again (no layer kept: the writer's options')
+                           (let [w ((requiring-resolve 'arbace.repr.mlir.bytecode/write-bc) (:forms r) nil (bc-write-opts opts))]
+                             (if (:bytes w) w {:error (:error w)}))
+                           {:out (print-forms (:forms r) opts)})
+                         (catch Throwable e {:error (str "arbace's printer failed: " (or (ex-message e) (str e)))}))]
+              (cond (:bytes o) (.write bout ^bytes (:bytes o) 0 (alength ^bytes (:bytes o)))
+                    (:out o) (.append out ^String (:out o))
+                    :else (do (reset! failed true) (.append err (str name ":1:1: error: " (:error o) "\n")))))))
       (doseq [[i [start part]] (map-indexed vector parts)]
         (when (pos? i) (.append out "// -----\n"))
         (let [buffer (if marker
                        ;; splitAndProcessBuffer's chunk: "within split at NAME:LINE offset " (ToolUtilities.cpp)
                        (str "within split at " name ":" (inc (count (filter #(= \newline %) (subs text 0 start)))) " offset ")
                        name)
-              r (try (print-section part (assoc opts :buffer buffer))
+              r (try (if (:emit-bytecode opts) (write-section part opts) (print-section part (assoc opts :buffer buffer)))
                      (catch Throwable e {:error {:line 1 :col 1 :msg (str "arbace's printer failed: " (or (ex-message e) (str e)))}}))]
           (if-let [e (:error r)]
             (let [line0 (count (filter #(= \newline %) (subs text 0 start)))]
               (reset! failed true)
               (.append err (str name ":" (+ line0 (long (or (:line e) 1))) ":" (or (:col e) 1) ": error: " (:msg e) "\n")))
-            (.append out ^String (:out r)))))
-      (let [o (->latin1 (.toString out))]
+            (if (:bytes r) (.write bout ^bytes (:bytes r) 0 (alength ^bytes (:bytes r))) (.append out ^String (:out r)))))))
+      (let [o (if (:emit-bytecode opts) (.toByteArray bout) (->latin1 (.toString out)))]
         (if (and output (not= output "-"))
           (do (write-file (abs (:cwd ctx) output) o false)
               {:exit (if @failed 1 0) :stdout (byte-array 0) :stderr (->latin1 (.toString err))})

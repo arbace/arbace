@@ -494,9 +494,86 @@
                          "\"")))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; test.with_versioned_properties (P2): TestOps.td's assemblyFormat `prop-dict attr-dict` over the op's own parseProperties
+;; and printProperties (extraClassDefinition), TestDialect.cpp's customParseProperties and customPrintProperties; the
+;; property `prop` as getPropertiesAsAttribute gives it, {value1 = V1 : i32, value2 = V2 : i32}
+
+(defn- versioned-properties-parse
+  ;; OpFormatGen's prop-dict parser: parseProperties(parser, result); then the attr-dict
+  [p state]
+  ;; customParseProperties: parseInteger(prop.value1), parseVerticalBar, parseInteger(prop.value2)
+  (let [v1 (a/parse-integer p)
+        _ (a/parse-vertical-bar p)
+        v2 (a/parse-integer p)]
+    (a/set-property! state "prop" {:value1 (list 'int v1 'i32) :value2 (list 'int v2 'i32)}))
+  (b/add-attrs! state (a/parse-optional-attr-dict p)))
+
+(defn- versioned-properties-print
+  ;; OpFormatGen's genPropDictPrinter: ` ` then printProperties, here customPrintProperties: `value1 | value2`; then
+  ;; printOptionalAttrDict
+  [q op]
+  (let [pv (get (a/op-props op) :prop)
+        iv (fn [k] (let [v (get pv k)] (if (seq? v) (second v) v)))]
+    (a/print-string q (str " " (iv :value1) " | " (iv :value2)))
+    ;; the property is no attribute (op-attrs merges the properties dictionary)
+    (a/print-optional-attr-dict q (a/op-attrs op) ["prop"])))
+
+;; test.with_nice_properties (P2): TestOps.td's TestOpWithNiceProperties, `prop-dict attr-dict` over its own
+;; parseProperties/printProperties (TestDialect.cpp:99-113: customPrintProperties, customParseProperties of
+;; PropertiesWithCustomPrint {label, int value}); getPropertiesAsAttribute's {label = StringAttr, value = I32 IntegerAttr}
+;; (TestDialect.cpp:86) the property's form
+
+(defn- nice-properties-parse
+  [p state]
+  ;; customParseProperties: parseKeywordOrString(&label), parseKeyword("is"), parseInteger(prop.value) (an int: the range
+  ;; AsmParser::parseInteger<int> checks)
+  (let [label (a/parse-keyword-or-string p)
+        _ (a/parse-keyword p "is")
+        loc (l/tstart p)
+        v (a/parse-integer p)]
+    (when-not (<= -2147483648 v 2147483647) (a/emit-error p loc "integer value too large"))
+    (a/set-property! state "prop" {:label label :value (list 'int v 'i32)}))
+  (b/add-attrs! state (a/parse-optional-attr-dict p)))
+
+(defn- nice-properties-print
+  ;; genPropDictPrinter's ` `, then customPrintProperties: printKeywordOrString(label), ` is `, the value; then
+  ;; printOptionalAttrDict
+  [q op]
+  (let [pv (get (a/op-props op) :prop)
+        lb (:label pv) v (:value pv)]
+    (a/print-string q (str " " (pr/keyword-or-string (if (seq? lb) (second lb) lb)) " is " (if (seq? v) (second v) v)))
+    (a/print-optional-attr-dict q (a/op-attrs op) ["prop"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; transform.test_transform_op (P2): TestTransformDialectExtension.cpp's TestTransformOp, an op defined in C++ alone (no
+;; ODS record), injected into the Transform dialect by the test extension
+
+(defn- test-transform-op-parse
+  ;; mlir/test/lib/Dialect/Transform/TestTransformDialectExtension.cpp: TestTransformOp::parse
+  [p state]
+  ;; parseOptionalAttribute(StringAttr): nothing when no attribute starts here, else a string attribute
+  (let [loc (l/tstart p)
+        m (a/parse-optional-attribute p)]
+    (when (some? m)
+      (when-not (or (string? m) (and (seq? m) (= 'str (first m))))
+        (a/emit-error p loc "invalid kind of attribute specified"))
+      (a/add-attribute! state "message" m))))
+
+(defn- test-transform-op-print
+  ;; mlir/test/lib/Dialect/Transform/TestTransformDialectExtension.cpp: TestTransformOp::print; the message is a discardable
+  ;; attribute the generic printer would show too, but the custom form prints it alone (getAttributeNames is empty)
+  [q op]
+  (when-let [m (get (a/op-discardable-attrs op) :message)]
+    (a/print-string q " ")
+    (a/print-attribute q m)))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the registry
 
 (a/register-op! "test.affine_scope" {:parse affine-scope-parse :print affine-scope-print})
+(a/register-op! "test.with_versioned_properties" {:parse versioned-properties-parse :print versioned-properties-print})
+(a/register-op! "test.with_nice_properties" {:parse nice-properties-parse :print nice-properties-print})
+(a/register-op! "transform.test_transform_op" {:parse test-transform-op-parse :print test-transform-op-print})
 (a/register-op! "test.isolated_region" {:parse isolated-region-parse :print isolated-region-print
                                         :shadow-region-args isolated-region-shadow})
 (a/register-op! "test.string_attr_pretty_name" {:parse string-attr-pretty-name-parse :print string-attr-pretty-name-print

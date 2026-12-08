@@ -2,7 +2,9 @@
 # evaluator (llvm-tblgen's records, field for field), on the tools' host. Sourced by bin/repr-mlir with the arguments after
 # `ods` (it needs bin/repr-mlir's root, main, mlir_dir and bin/lib/tools.bash):
 #
-#   ods gen                     mlir/ods.edn made afresh: every .td of mlir/include and of mlir/test/lib/Dialect/Test read
+#   ods gen                     mlir/ods.edn made afresh: every .td of mlir/include and of mlir/test/lib/Dialect/Test, and
+#                               mlir/test/lib/Dialect/Transform/TestTransformDialectExtension.td (P2) and
+#                               mlir/test/lib/Interfaces/TilingInterface/TestTilingInterfaceTransformOps.td (D5), read
 #                               alone (4 processes), each file's dialects, ops, attribute and type definitions, interfaces,
 #                               enums and constraints, merged; Linalg's generated LinalgNamedStructuredOps.yamlgen.td
 #                               (ods linalg-yaml) on the include path
@@ -30,6 +32,8 @@ ods_record=${ODS_RECORD:-$root/test/mlir/ods-oracle-results.edn}
 ods_controls=$root/test/mlir/controls-ods.edn
 ods_inc=$mlir_dir/include
 ods_testd=$mlir_dir/test/lib/Dialect/Test
+ods_testt=$mlir_dir/test/lib/Dialect/Transform
+ods_testti=$mlir_dir/test/lib/Interfaces/TilingInterface
 ods_gen=$ods_work/gen
 ods_jobs=${ODS_JOBS:-4}
 ods_tool() { arbace_tool -m arbace.mlir.ods "$@"; }
@@ -55,6 +59,14 @@ ods_prepare() {
                                               print "include/" $0 "\t" $0 "\t" d ":" d "/" own ":" g }'
     (cd "$ods_testd" && ls *.td | LC_ALL=C sort) |
       awk -v d="$ods_testd:$ods_inc:$ods_gen" '{ print "test/lib/Dialect/Test/" $0 "\t" $0 "\t" d }'
+    # the test dialect's transform extension (queue 633, P2): the transform.test_* ops, attributes and types mlir-opt
+    # registers (TestTransformDialectExtension.cpp), its own directory first
+    printf 'test/lib/Dialect/Transform/TestTransformDialectExtension.td\tTestTransformDialectExtension.td\t%s\n' \
+      "$ods_testt:$ods_inc:$ods_gen"
+    # the TilingInterface's transform test ops (queue 633, D5): transform.test.fuse_consumer and the rest mlir-opt registers
+    # (TestTilingInterfaceTransformOps.cpp), its own directory first
+    printf 'test/lib/Interfaces/TilingInterface/TestTilingInterfaceTransformOps.td\tTestTilingInterfaceTransformOps.td\t%s\n' \
+      "$ods_testti:$ods_inc:$ods_gen"
   } > "$ods_work/files.tsv"
   local i
   for i in $(seq 0 $((ods_jobs - 1))); do
@@ -75,7 +87,7 @@ ods_run_shards() {
   return $st
 }
 
-ods_header="mlir/ods.edn: MLIR's ODS as data (doc/mlir/ODS.md), made by bin/repr-mlir ods gen (arbace.mlir.ods) from llvm-project 23.1.5's mlir/include and mlir/test/lib/Dialect/Test; do not edit"
+ods_header="mlir/ods.edn: MLIR's ODS as data (doc/mlir/ODS.md), made by bin/repr-mlir ods gen (arbace.mlir.ods) from llvm-project 23.1.5's mlir/include, mlir/test/lib/Dialect/Test, mlir/test/lib/Dialect/Transform/TestTransformDialectExtension.td and mlir/test/lib/Interfaces/TilingInterface/TestTilingInterfaceTransformOps.td; do not edit"
 
 # ods_make OUT: the table into OUT
 ods_make() {
