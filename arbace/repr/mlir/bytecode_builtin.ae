@@ -135,13 +135,14 @@
     (nest (if splat [(first strs)] (vec strs)) (io/shape t) (and splat (seq strs)))))
 
 (defn array-elements
-  "printDenseArrayAttr's elements of a DenseArrayAttr of element type `t` from its raw data."
-  [^bytes raw t]
+  "printDenseArrayAttr's elements of a DenseArrayAttr of element type `t` from its raw data, `size` of them (its own
+  parameter: an i0 array's raw data is empty)."
+  [^bytes raw t size]
   (let [w (if (= 'i1 t) 8 (long (elt-bits t))) bs (quot w 8)]
     (mapv (fn [i]
             (let [v (if (pos? bs) (le-big raw (* i bs) bs) ZERO)]
               (if (fp/float-type? t) (float-element v t) (int-element v t))))
-          (range (if (pos? bs) (quot (alength raw) bs) 0)))))
+          (range (long size)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; elements from the forms (the writer's way back)
@@ -200,57 +201,7 @@
     (.toByteArray out)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; affine expressions: MLIR's AffineExpr as data [:dim n] [:sym n] [:const v] [:add a b] [:mul a b] [:mod a b]
-;; [:floordiv a b] [:ceildiv a b]
-
-(declare print-affine)
-
-(defn- strong [^StringBuilder sb tight f] (when tight (.append sb "(")) (f) (when tight (.append sb ")")))
-
-(defn- print-affine-into
-  "printAffineExprInternal: `tight` the enclosing binding strength (Strong true)."
-  [^StringBuilder sb e tight]
-  (case (first e)
-    :sym (.append sb (str "s" (second e)))
-    :dim (.append sb (str "d" (second e)))
-    :const (.append sb (str (second e)))
-    (let [[k l r] e]
-      (if (not= k :add)
-        (strong sb tight
-                #(if (and (= k :mul) (= :const (first r)) (= -1 (second r)))
-                   (do (.append sb "-") (print-affine-into sb l true))
-                   (do (print-affine-into sb l true)
-                       (.append sb (case k :mul " * " :floordiv " floordiv " :ceildiv " ceildiv " :mod " mod "))
-                       (print-affine-into sb r true))))
-        (strong sb tight
-                #(cond
-                   (and (= :mul (first r)) (= :const (first (nth r 2))) (= -1 (second (nth r 2))))
-                   (do (print-affine-into sb l false) (.append sb " - ")
-                       (print-affine-into sb (second r) (= :add (first (second r)))))
-                   (and (= :mul (first r)) (= :const (first (nth r 2))) (< (long (second (nth r 2))) -1))
-                   (do (print-affine-into sb l false) (.append sb " - ")
-                       (print-affine-into sb (second r) true)
-                       (.append sb (str " * " (- (long (second (nth r 2)))))))
-                   (and (= :const (first r)) (neg? (long (second r))))
-                   (do (print-affine-into sb l false) (.append sb (str " - " (- (long (second r))))))
-                   :else
-                   (do (print-affine-into sb l false) (.append sb " + ") (print-affine-into sb r false))))))))
-
-(defn print-affine ^String [e] (let [sb (StringBuilder.)] (print-affine-into sb e false) (.toString sb)))
-
-(defn affine-map-text
-  "printAffineMap inside `affine_map<...>`."
-  ^String [nd ns results]
-  (str "affine_map<(" (str/join ", " (map #(str "d" %) (range nd))) ")"
-       (when (pos? (long ns)) (str "[" (str/join ", " (map #(str "s" %) (range ns))) "]"))
-       " -> (" (str/join ", " (map print-affine results)) ")>"))
-
-(defn integer-set-text
-  "printIntegerSet inside `affine_set<...>`."
-  ^String [nd ns constraints eqs]
-  (str "affine_set<(" (str/join ", " (map #(str "d" %) (range nd))) ")"
-       (when (pos? (long ns)) (str "[" (str/join ", " (map #(str "s" %) (range ns))) "]"))
-       " : (" (str/join ", " (map (fn [c eq] (str (print-affine c) (if eq " == 0" " >= 0"))) constraints eqs)) ")>"))
+;; an attribute from its text
 
 (defn parse-attr-text
   "An attribute's form from its text, as the text reader reads it."
@@ -258,55 +209,6 @@
   (let [st (l/state s) a (b/parse-attr st)]
     (when-not (= :eof (l/kind st)) (throw (ex-info (str "repr/mlir bytecode: trailing text after " s) {})))
     a))
-
-;; from the forms back: AffineParser's sugar and the constant folding of AffineExpr's operators
-
-(defn- c? [e] (= :const (first e)))
-
-(defn- floor-div ^long [^long a ^long b] (Math/floorDiv a b))
-(defn- ceil-div ^long [^long a ^long b] (- (Math/floorDiv (- a) b)))
-
-(defn affine-bin
-  "getAffineBinaryOpExpr with AffineExpr.cpp's constant folding and its constant moved to the right (the rest of its
-  simplification is not ported)."
-  [k a b]
-  (cond
-    (and (c? a) (c? b) (or (#{:add :mul} k) (not (zero? (long (second b))))))
-    [:const (let [x (long (second a)) y (long (second b))]
-              (case k :add (+ x y) :mul (* x y) :mod (Math/floorMod x y) :floordiv (floor-div x y) :ceildiv (ceil-div x y)))]
-    (and (#{:add :mul} k) (c? a) (not (c? b))) (affine-bin k b a)
-    (and (= k :add) (c? b) (zero? (long (second b)))) a
-    (and (= k :mul) (c? b) (= 1 (second b))) a
-    (and (= k :mul) (c? b) (= :mul (first a)) (c? (nth a 2)))
-    [:mul (second a) [:const (* (long (second (nth a 2))) (long (second b)))]]
-    :else [k a b]))
-
-(defn- negate [e] (affine-bin :mul e [:const -1]))
-
-(defn affine-of-form
-  "An affine expression form (as the text reader reads it) as MLIR's AffineExpr."
-  [x]
-  (cond
-    (number? x) [:const (long x)]
-    (symbol? x) (let [n (name x)] [(if (= \d (.charAt n 0)) :dim :sym) (Long/parseLong (subs n 1))])
-    :else (case (first x)
-            neg (negate (affine-of-form (second x)))
-            + (affine-bin :add (affine-of-form (second x)) (affine-of-form (nth x 2)))
-            - (affine-bin :add (affine-of-form (second x)) (negate (affine-of-form (nth x 2))))
-            * (affine-bin :mul (affine-of-form (second x)) (affine-of-form (nth x 2)))
-            mod (affine-bin :mod (affine-of-form (second x)) (affine-of-form (nth x 2)))
-            floordiv (affine-bin :floordiv (affine-of-form (second x)) (affine-of-form (nth x 2)))
-            ceildiv (affine-bin :ceildiv (affine-of-form (second x)) (affine-of-form (nth x 2))))))
-
-(defn constraint-of-form
-  "An integer set's constraint form `(>= a b)`/`(<= a b)`/`(== a b)` as [AffineExpr eq?] (AffineParser:
-  a >= b is a - b >= 0, a <= b is b - a >= 0)."
-  [[op a b]]
-  (let [a (affine-of-form a) b (affine-of-form b)]
-    (case op
-      >= [(affine-bin :add a (negate b)) false]
-      <= [(affine-bin :add b (negate a)) false]
-      == [(affine-bin :add a (negate b)) true])))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; FileLineColRange

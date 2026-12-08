@@ -602,10 +602,13 @@
        ";; Read with the Clojure reader.\n"))
 
 (defn write-results
-  "The record with the run's rows in place of its rows of the same kinds (`kinds` ID prefixes), sorted by ID."
+  "The record with the run's rows in place of its rows of the same kinds (`kinds` ID prefixes; a set: those IDs alone, a
+  partial run's), sorted by ID."
   [^String path rows kinds]
   (let [old (or (read-edn path) [])
-        keep-old (remove (fn [[id]] (some #(.startsWith ^String id ^String %) kinds)) old)
+        keep-old (if (set? kinds)
+                   (remove (fn [[id]] (contains? kinds id)) old)
+                   (remove (fn [[id]] (some #(.startsWith ^String id ^String %) kinds)) old))
         all (sort-by first (concat keep-old rows))]
     (m/spit-latin1 path (str results-header "[\n" (apply str (map #(str (pr-str %) "\n") all)) "]\n"))))
 
@@ -635,7 +638,7 @@
 (defn control-result
   "A control's or check's outcome: :same or :differs. Kinds: :bytes (the subject `.mlirbc` read and written, against the
   reference file's bytes), :print (the subject's generic print read back, against the reference's forms), :text (the
-  subject section's text written and read back, against the reference section's normal form), :filecheck (the reference
+  subject section's text written (at :version, default 6) and read back, against the reference section's normal form), :filecheck (the reference
   input through `not? mlir-opt FILE 2>&1 | FileCheck CHECK-FILE --check-prefix=P`: :same when it passes), :version (the
   writer at :version: :same when it writes)."
   [^String root c]
@@ -652,9 +655,9 @@
                                         (second (nth (file-sections r f) (Long/parseLong i)))))
                 rs (m/read-section (sec (:subject c)))
                 rr (m/read-section (sec (:reference c)))
-                w (write-bc (:forms rs) nil {})
+                w (write-bc (:forms rs) nil {:version (or (:version c) 6)})
                 back (read-bc (:bytes w) {:allow-unregistered true})]
-            (if (= (normal-form (first (filter op? (:forms back))) true)
+            (if (= (binding [bw/*ranges* (set (:ranges (:layer back)))] (normal-form (first (filter op? (:forms back))) true))
                    (normal-form (bw/root-form (bw/resolve-aliases (:forms rr))) true))
               :same :differs))
     :filecheck (let [cmd (str (when (:not c) "not ") "mlir-opt %S/" (.getName (java.io.File. ^String (:input c)))
@@ -770,11 +773,15 @@
                                                    :let [[id path a b] (str/split line #"\t")
                                                          s (m/slurp-latin1 path)]]
                                                [(str "core-tier/" id) (subs s (Long/parseLong a) (Long/parseLong b))]))))
+                   ;; --only REGEX: the sections whose ID (CORPUS/FILE#N) it finds (a part of a corpus; its rows alone recorded)
+                   secs (if-let [o (arg-val more "--only")] (filterv (fn [[id]] (re-find (re-pattern o) id)) secs) secs)
                    rows (vec (keep identity (pmap-rows (fn [[id t]] (text-row (str pre id) t v)) secs threads)))]
                (doseq [[id r why] rows] (println (str id "\t" (name r) (when (seq why) (str "\t" why)))))
                (println (str "sections " (count secs) ", read and judged " (count rows)))
                (finish! rows {:record (flags "--record") :results results :classes classes
-                              :kinds [(str pre corpus "/")]
+                              :kinds (if (arg-val more "--only")
+                                       (set (map (fn [[id]] (str pre id)) secs))
+                                       [(str pre corpus "/")])
                               :root test-root
                               :controls (filter #(= :text (:kind %)) (read-edn controls-path))}))
       (do (binding [*out* *err*] (println (str "repr/mlir bytecode: unknown verb " verb))) (System/exit 2)))))

@@ -108,7 +108,8 @@
                  (if ms
                    (btype "UnrankedMemRefTypeWithMemSpace" [[:a (attr-e ms)] [:t (type-e elt)]])
                    (btype "UnrankedMemRefType" [[:t (type-e elt)]]))
-                 (let [lay (or lay (identity-map (count dims)))]
+                 ;; a layout the read form elides as the print does (an identity map, with symbols too) kept in its meta
+                 (let [lay (or lay (:bc/layout (meta t)) (identity-map (count dims)))]
                    (if ms
                      (btype "MemRefTypeWithMemSpace" [[:a (attr-e ms)]] (shape-items dims) [[:t (type-e elt)] [:a (attr-e lay)]])
                      (btype "MemRefType" (shape-items dims) [[:t (type-e elt)] [:a (attr-e lay)]])))))
@@ -273,18 +274,23 @@
               (battr "DenseArrayAttr" [[:t (type-e t)] [:v (count xs)] [:blob (bb/hex-string (bb/array-raw xs t))]]))
       sparse (let [[_ ind vals t] a
                    rank (count (io/shape t)) et (io/element-type t)]
-               (if (nil? ind)
+               (cond
+                 (:bc/parts (meta a))
+                 (let [[i v] (:bc/parts (meta a))] (battr "SparseElementsAttr" [[:t (type-e t)] [:a (attr-e i)] [:a (attr-e v)]]))
+                 (nil? ind)
                  (battr "SparseElementsAttr" [[:t (type-e t)]
                                               [:a (dense-e nil (list 'tensor [0 rank] 'i64))]
                                               [:a (dense-e nil (list 'tensor [0] et))]])
+                 :else
                  (let [ish (lit-shape ind) it (list 'tensor (if (empty? ish) [1 rank] ish) 'i64)
                        vsh (if (string? vals) [] (lit-shape vals))
                        vt (list 'tensor (if (empty? vsh) [(first (second it))] vsh) et)]
                    (battr "SparseElementsAttr" [[:t (type-e t)] [:a (dense-e ind it)] [:a (dense-e vals vt)]]))))
       distinct (let [[_ n x] a] (assoc (battr "DistinctAttr" [[:a (attr-e (if (> (count a) 2) x 'unit))]]) :id n))
       ;; the expressions as AffineParser builds them (arbace.repr.mlir.affine-simplify: AffineExpr.cpp's constructors)
-      affine-map (let [[_ nd ns xs] (as/build-map a)] (battr "AffineMapAttr" (affine-map-items nd ns (mapv mlir-expr xs))))
-      affine-set (let [[_ nd ns cs] (as/build-set a)]
+      ;; a read form's own map (its meta: the C++ reader's, rebuilt through the constructors) as it is
+      affine-map (let [[_ nd ns xs] (or (:bc/mlir (meta a)) (as/build-map a))] (battr "AffineMapAttr" (affine-map-items nd ns (mapv mlir-expr xs))))
+      affine-set (let [[_ nd ns cs] (or (:bc/mlir (meta a)) (as/build-set a))]
                    (battr "IntegerSetAttr" [[:v nd] [:v ns] [:v (count cs)]] (mapcat (comp affine-expr-items mlir-expr second) cs)
                           (map #(vector :b (if (= '== (first %)) 1 0)) cs)))
       dense-typed (let [[_ t elems] a]
@@ -348,12 +354,22 @@
               (cond
                 (and (seq? x) (= 'attr-alias (first x))) (res [:attr (second x)] seen)
                 (and (seq? x) (= 'type-alias (first x))) (res [:type (second x)] seen)
-                (seq? x) (apply list (map #(walk % seen) x))
-                (vector? x) (mapv #(walk % seen) x)
+                ;; the read forms' meta kept (a map's own tree, an elided layout)
+                (seq? x) (with-meta (apply list (map #(walk % seen) x)) (meta x))
+                (vector? x) (with-meta (mapv #(walk % seen) x) (meta x))
                 (map? x) (into (empty x) (map (fn [[k v]] [k (walk v seen)]) x))
                 :else x))]
       (vec (keep (fn [x] (when-not (and (seq? x) (contains? '#{attr-alias-def type-alias-def} (first x))) (walk x #{})))
                  forms)))))
+
+(defn- inherent-names
+  "A registered operation's inherent attributes' keys (its ODS attributes, and its segment sizes: setInherentAttr and
+  populateInherentAttrs take operandSegmentSizes and resultSegmentSizes, OpDefinitionsGen.cpp:1646-1702)."
+  [^String nm]
+  (let [e (bd/ods-op nm) tr (set (map :def (:traits e)))]
+    (cond-> (set (map (comp b/key-form :name) (:attributes e)))
+      (tr "AttrSizedOperandSegments") (conj (b/key-form "operandSegmentSizes"))
+      (tr "AttrSizedResultSegments") (conj (b/key-form "resultSegmentSizes")))))
 
 (defn root-form
   "The section's root operation as mlir-opt makes it (parseSourceFile's constructContainerOpForParserIfNecessary): its one
@@ -418,7 +434,7 @@
                     registered (bd/registered? nm)
                     props-if (and registered (has-props-interface? nm))
                     ;; Operation::create's setAttrs: a registered operation's inherent attributes are its properties
-                    inh (when props-if (set (map (comp b/key-form :name) (:attributes (bd/ods-op nm)))))
+                    inh (when props-if (inherent-names nm))
                     attrs (or (:attrs o) {})
                     props (if (and props-if (seq inh) (some #(contains? attrs %) inh))
                             (merge (or (:props o) {}) (select-keys attrs inh))
@@ -543,6 +559,7 @@
     (if-let [^longs n (.get m e)]
       (aset n 0 (inc (aget n 0)))
       (let [n (long-array [1 0 0])]
+        (check-entry! e)
         (.put m e n)
         (.add ordered e)
         (dialect! st (:d e))
@@ -566,8 +583,7 @@
   [^java.util.HashMap op ^long version]
   (let [attrs (.get op :attrs)]
     (if (and (< version io/k-native-properties-encoding) (.get op :registered) (.get op :props-storage) (map? (.get op :props)))
-      (let [inh (set (map (comp b/key-form :name) (:attributes (bd/ods-op (.get op :name)))))]
-        (merge attrs (select-keys (.get op :props) inh)))
+      (merge attrs (select-keys (.get op :props) (inherent-names (.get op :name))))
       attrs)))
 
 (declare props-items)
@@ -576,13 +592,13 @@
   (number-opname! st (.get op :name))
   (doseq [^objects v (.get op :results)]
     (.put ^java.util.IdentityHashMap (:values st) v (next-value! st))
-    (number-entry! st (check-entry! (type-e (aget v 0)))))
+    (number-entry! st (type-e (aget v 0))))
   (let [d (attr-dict op (:version cfg))]
     (when (seq d) (number-entry! st (attr-e d))))
   (when (and (>= (long (:version cfg)) io/k-native-properties-encoding) (.get op :props-storage))
     (if (.get op :registered)
       (number-items! st (props-items cfg op))
-      (when-let [p (.get op :props)] (number-entry! st (check-entry! (attr-e p))))))
+      (when-let [p (.get op :props)] (number-entry! st (attr-e p)))))
   (number-entry! st (loc-e (.get op :loc))))
 
 (defn- number-region! [st cfg ^java.util.HashMap region]
@@ -593,7 +609,7 @@
           (doseq [^objects a (:args blk)]
             (.put ^java.util.IdentityHashMap (:values st) a (next-value! st))
             (number-entry! st (loc-e (aget a 3)))
-            (number-entry! st (check-entry! (type-e (aget a 0)))))
+            (number-entry! st (type-e (aget a 0))))
           (doseq [o (:ops blk)] (number-op! st cfg o)))
         (.put ^java.util.HashMap (:region-counts st) (.get region :rid)
               [(count blocks) (- (aget ^longs (:next-value st) 0) first-v)])))))

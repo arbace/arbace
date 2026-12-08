@@ -10,11 +10,14 @@
 #   bin/repr-mlir bytecode roundtrip [--record] [FILE...]   each .mlirbc of the pin's mlir/test (default all 34) read, written back
 #                                               byte for byte, its generic print read again to the same forms and that text written
 #                                               to the same bytes; the controls of kinds bytes, print and version
-#   bin/repr-mlir bytecode check [--record] [runs] [samples] [bytecode-tests] [core-tier]   (default runs samples bytecode-tests)
+#   bin/repr-mlir bytecode check [--record] [--version N] [--only REGEX] [runs] [samples] [bytecode-tests] [core-tier]
+#                                               (default runs samples bytecode-tests; --only: the text corpora's sections whose
+#                                               ID it finds, those rows alone recorded)
 #                                               runs: the RUN lines of test/Bytecode and test/Dialect/Builtin/Bytecode as lit runs
 #                                               them (mlir-opt simulated, FileCheck by arbace.filecheck); the others: each section's
 #                                               text written to bytecode and read back to the same normal form and written again to
-#                                               the same bytes (core-tier: test/mlir/corpus-tier.tsv's sections; --version N: at N)
+#                                               the same bytes (core-tier: test/mlir/corpus-tier.tsv's sections with no
+#                                               expected diagnostic; --version N: at N)
 #
 # Rows against test/mlir/bytecode-results.edn (--record rewrites the run's kinds of rows), every non-pass in a class of
 # test/mlir/divergences-bytecode.edn, the negative controls of test/mlir/controls-bytecode.edn failing and their checks passing.
@@ -34,6 +37,7 @@ case $bc_verb in
       case $1 in
         --record|--trace) bc_flags+=("$1"); shift ;;
         --version) bc_version=(--version "$2"); shift 2 ;;
+        --only) bc_flags+=(--only "$2"); shift 2 ;;
         runs|samples|bytecode-tests|core-tier) bc_parts+=("$1"); shift ;;
         *) echo "repr-mlir bytecode check: unknown argument $1" >&2; exit 2 ;;
       esac
@@ -46,7 +50,9 @@ case $bc_verb in
         runs) bc_tool runs "${bc_flags[@]}" || bc_fails=$((bc_fails + 1)) ;;
         core-tier)
           mkdir -p "$root/.tmp/repr-mlir/bytecode"
-          awk -F'\t' -v t="$mlir_dir/test" 'NR > 1 { printf "%s#%s\t%s/%s\t%s\t%s\n", $1, $2, t, $1, $4, $5 }' \
+          # the sections mlir-opt takes as input: those with no expected-* directive (an expected diagnostic's input is invalid
+          # IR, or the pass's own error: the read level judges those)
+          awk -F'\t' -v t="$mlir_dir/test" 'NR > 1 && $8 == 0 { printf "%s#%s\t%s/%s\t%s\t%s\n", $1, $2, t, $1, $4, $5 }' \
             "$root/test/mlir/corpus-tier.tsv" > "$root/.tmp/repr-mlir/bytecode/core-tier.tsv"
           bc_tool text core-tier --list "$root/.tmp/repr-mlir/bytecode/core-tier.tsv" "${bc_version[@]}" "${bc_flags[@]}" || bc_fails=$((bc_fails + 1)) ;;
         *) bc_tool text "$bc_part" "${bc_version[@]}" "${bc_flags[@]}" || bc_fails=$((bc_fails + 1)) ;;

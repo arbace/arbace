@@ -10,7 +10,8 @@
   printFloatValue, the dense literals, `distinct[N]` numbered in print order), so the forms are what the print reads
   to. The layer keeps what the forms cannot say and the writer needs: the version and producer, the dialects' version
   entries, the operations' registered flags (version 5 on), the use-list orders (raw), a location range's stored values."
-  (:require [arbace.repr.mlir.apfloat :as fp]
+  (:require [arbace.repr.mlir.affine-simplify :as as]
+            [arbace.repr.mlir.apfloat :as fp]
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-dialects :as bd]
@@ -304,7 +305,10 @@
                     (.and v (io/mask w))
                     (recur (inc i) (.or v (.shiftLeft (.and (io/->big (io/signed-varint! r)) (io/mask 64)) (int (* 64 i))))))))))
 
-(defn- read-affine-expr [r]
+(defn- read-affine-expr
+  "readAffineExpr (BuiltinDialectBytecode.cpp:162): each binary node made by getAffineBinaryOpExpr, the operator's
+  simplification (arbace.repr.mlir.affine-simplify's port of AffineExpr.cpp), as the C++ reader makes it."
+  [r]
   (let [work (java.util.ArrayDeque.) ops (java.util.ArrayList.)]
     (.push work [:read])
     (while (not (.isEmpty work))
@@ -313,13 +317,13 @@
         (if (= :combine (first item))
           (do (when (< (.size ops) 2) (io/fail! "malformed AffineExpr: operand underflow"))
               (let [rhs (.remove ops (dec (.size ops))) lhs (.remove ops (dec (.size ops)))]
-                (.add ops (bb/affine-bin (second item) lhs rhs))))
+                (.add ops (as/binary (second item) lhs rhs))))
           (let [k (io/varint! r)]
             (case (long k)
-              0 (.add ops [:dim (io/varint! r)])
-              1 (.add ops [:sym (io/varint! r)])
-              2 (.add ops [:const (io/signed-varint! r)])
-              (3 4 5 6 7) (do (.push work [:combine (case (long k) 3 :add 4 :mul 5 :mod 6 :floordiv 7 :ceildiv)])
+              0 (.add ops (as/dim-expr (io/varint! r)))
+              1 (.add ops (as/sym-expr (io/varint! r)))
+              2 (.add ops (long (io/signed-varint! r)))
+              (3 4 5 6 7) (do (.push work [:combine (case (long k) 3 '+ 4 '* 5 'mod 6 'floordiv 7 'ceildiv)])
                               (.push work [:read]) (.push work [:read]))
               (io/fail! (str "unknown AffineExpr kind: " k)))))))
     (when-not (= 1 (.size ops)) (io/fail! "malformed AffineExpr: expected single result"))
@@ -328,9 +332,9 @@
 (defn- read-affine-map [r]
   (let [h (io/varint! r) kind (bit-and h 3) nd (unsigned-bit-shift-right h 2)]
     (case (long kind)
-      0 {:nd nd :ns 0 :results (mapv (fn [i] [:dim i]) (range nd))}
-      1 {:nd nd :ns 0 :results (mapv (fn [_] [:dim (io/varint! r)]) (range nd))}
-      2 (let [n (io/varint! r)] {:nd nd :ns 0 :results (mapv (fn [_] [:dim (io/varint! r)]) (range n))})
+      0 {:nd nd :ns 0 :results (mapv (fn [i] (as/dim-expr i)) (range nd))}
+      1 {:nd nd :ns 0 :results (mapv (fn [_] (as/dim-expr (io/varint! r))) (range nd))}
+      2 (let [n (io/varint! r)] {:nd nd :ns 0 :results (mapv (fn [_] (as/dim-expr (io/varint! r))) (range n))})
       3 (let [ns (io/varint! r) n (io/varint! r)] {:nd nd :ns ns :results (mapv (fn [_] (read-affine-expr r)) (range n))}))))
 
 (defn- blob! [r]
@@ -425,7 +429,11 @@
       "DenseArrayAttr" (let [t (v "elementType") ^bytes raw (v "rawData")]
                          (when-not (or (io/int-type? t) (fp/float-type? t))
                            (io/fail! (str "expected integer or float type, got: " (print-type t))))
-                         (list 'array t (bb/array-elements raw t)))
+                         ;; DenseArrayAttr::verify's size check (BuiltinAttributes.cpp:673)
+                         (let [es (bb/storage-bytes t) n (long (v "size"))]
+                           (when-not (= (* n es) (alength raw))
+                             (io/fail! (str "expected data size (" n " elements, " es " bytes each) does not match: " (alength raw) " bytes"))))
+                         (list 'array t (bb/array-elements raw t (v "size"))))
       ;; DenseIntOrFPElementsAttrStorage::getKey: all elements equal is a splat (an unpacked i1 0x00 of 8 elements too)
       "DenseTypedElementsAttr" (let [t (v "type") raw (bb/canonical-raw (v "rawData") t)]
                                  (with-meta (list 'dense (bb/dense-literal raw t true) t)
@@ -433,9 +441,13 @@
       "DenseStringElementsAttr" (let [t (v "type")] (list 'dense (bb/string-literal (v "rawStringData") t) t))
       "SparseElementsAttr" (let [t (v "type") ind (v "indices") vals (v "values")
                                  iraw (:bc/raw (meta ind))]
-                             (if (zero? (io/num-elements (nth ind 2)))
-                               (list 'sparse nil nil t)
-                               (list 'sparse (bb/dense-literal iraw (nth ind 2) false) (second vals) t)))
+                             ;; the indices' and values' own attributes kept in the meta: their types are the print's to lose
+                             ;; (sparse<0, ...>'s indices of tensor<1xi64> print as a splat, read back as tensor<1x1xi64>)
+                             (with-meta
+                               (if (zero? (io/num-elements (nth ind 2)))
+                                 (list 'sparse nil nil t)
+                                 (list 'sparse (bb/dense-literal iraw (nth ind 2) false) (second vals) t))
+                               {:bc/parts [ind vals]}))
       "DistinctAttr" (let [a (v "referencedAttr")] (list 'distinct* idx (when-not (= 'unit a) a)))
       "FileLineColRange" (let [f (v "filename") vals (v "rawLocData")
                                x (bb/range-loc f vals)]
@@ -444,9 +456,12 @@
                            (when (and (= 4 (count x)) (not= 2 (count vals)))
                              (.put ^java.util.Map (cg c :ranges) x true))
                            (list 'loc x))
-      "AffineMapAttr" (let [{:keys [nd ns results]} (v "value")]
-                        (bb/parse-attr-text (bb/affine-map-text nd ns results)))
-      "IntegerSetAttr" (bb/parse-attr-text (bb/integer-set-text (v "numDims") (v "numSymbols") (v "constraints") (v "eqFlags")))
+      ;; the form of MLIR's map or set as the text reader reads its print (AsmPrinter's, affine-simplify's port)
+      "AffineMapAttr" (let [{:keys [nd ns results]} (v "value") mlir (list 'affine-map nd ns results)]
+                        (with-meta (bb/parse-attr-text (str "affine_map<" (as/print-map-or-set mlir) ">")) {:bc/mlir mlir}))
+      "IntegerSetAttr" (let [mlir (list 'affine-set (v "numDims") (v "numSymbols")
+                                        (mapv (fn [c eq] (list (if eq '== '>=) c 0)) (v "constraints") (v "eqFlags")))]
+                         (with-meta (bb/parse-attr-text (str "affine_set<" (as/print-map-or-set mlir) ">")) {:bc/mlir mlir}))
       "StridedLayoutAttr" (let [o (long (v "offset")) d #(if (= Long/MIN_VALUE %) '? %)]
                             (if (zero? o) (list 'strided (mapv d (v "strides"))) (list 'strided (mapv d (v "strides")) (d o))))
       ;; types
@@ -462,10 +477,15 @@
       ("MemRefType" "MemRefTypeWithMemSpace")
       (let [dims (mapv #(if (= Long/MIN_VALUE %) '? %) (v "shape"))
             lay (v "layout") ms (v "memorySpace")
-            identity? (and (seq? lay) (= 'affine-map (first lay))
-                           (= (vec (map #(symbol (str "d" %)) (range (second lay)))) (vec (nth lay 3))))]
-        (apply list 'memref dims (v "elementType")
-               (concat (when-not identity? [(io/elide lay)]) (when ms [(io/elide ms)]))))
+            ;; AffineMap::isIdentity (symbols not counted), elided by the print; a map other than the parser's own default
+            ;; (getMultiDimIdentityMap of the rank) kept in the form's meta for the writer
+            identity? (and (seq? lay) (= 'affine-map (first lay)) (= (count (nth lay 3)) (second lay))
+                           (= (vec (map #(symbol (str "d" %)) (range (second lay)))) (vec (nth lay 3))))
+            t (apply list 'memref dims (v "elementType")
+                     (concat (when-not identity? [(io/elide lay)]) (when ms [(io/elide ms)])))]
+        (if (and identity? (not (and (= (second lay) (count dims)) (zero? (long (nth lay 2))))))
+          (with-meta t {:bc/layout lay})
+          t))
       "NoneType" 'none
       ("RankedTensorType" "RankedTensorTypeWithEncoding")
       (let [dims (mapv #(if (= Long/MIN_VALUE %) '? %) (v "shape"))]
