@@ -2382,6 +2382,11 @@ covers what.
   follow `mlir/lib/Dialect/SparseTensor/Utils/Merger.cpp`'s lattices and `mlir/lib/ExecutionEngine/CRunnerUtils.cpp`'s
   rtsrand, rtrand and shuffle; no code copied. Under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)"
   below).
+- m2g, mliri's AOT level (queue 633, N6, ML10; doc/mlir/MLIRI.md §9): `go/arbace/mliri/m2g.ae`,
+  `test/mlir/mliri-driver/go/arbace/mliridriver/m2gcases.ae`, `bin/lib/repr-mlir/aot.bash`, `test/mlir/mliri-own/branches.mlir`
+  and `test/mlir/{controls-eval-aot.edn,controls-m2g.tsv,divergences-eval-aot.edn,eval-aot-essential.txt}` are Arbace's own;
+  `go/arbace/mliri/m2gcases.ae` is generated from mliri's sources (each op's case as `go/arbace/mliri/` registers it, under that
+  file's terms above), and `test/mlir/eval-aot-results.edn` names files of `mlir/test` (data).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
