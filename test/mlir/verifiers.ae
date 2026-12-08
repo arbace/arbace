@@ -56,6 +56,19 @@
     (doseq [r rows] (println (str "   " (pr-str r))))
     (println "  ]}")))
 
+(def controls-file "test/mlir/controls-verifiers.edn")
+(defn- controls [k] (get (binding [*read-eval* false] (read-string (slurp controls-file))) k))
+
+(defn- census-controls
+  "Each :census control: the census with the op's port taken away must differ from `recorded`; the failures' lines."
+  [recorded]
+  (vec (for [{:keys [id op]} (controls :census)
+             :let [^java.util.Map reg asm/op-registry orig (.get reg op)
+                   txt (try (.put reg op (dissoc orig :verify-cpp :verify-by)) (census-text (census-rows))
+                            (finally (.put reg op orig)))]
+             :when (= txt recorded)]
+         (str "control " id ": the census without " op "'s port is the record's: the check cannot see it"))))
+
 (defn census-main [record?]
   (let [rows (census-rows) txt (census-text rows) f "test/mlir/verifier-census.edn"
         {:keys [total ported by per-dialect]} (census-counts rows)]
@@ -63,10 +76,14 @@
     (doseq [[d [p n]] per-dialect] (println (str "  " d ": " p " of " n)))
     (if record?
       (do (spit f txt) (println (str "verifier-census: wrote " f)))
-      (let [old (try (slurp f) (catch Exception _ nil))]
+      (let [old (try (slurp f) (catch Exception _ nil))
+            bad (census-controls txt)]
+        (doseq [b bad] (println (str "verifier-census: FAIL " b)))
+        (println (str "verifier-census: " (count (controls :census)) " controls, " (count bad) " passing (each must fail)"))
         (if (= old txt)
           (println "verifier-census: as recorded")
-          (do (println "verifier-census: differs from" f "(--record to keep)") (System/exit 1)))))))
+          (do (println "verifier-census: differs from" f "(--record to keep)") (System/exit 1)))
+        (when (seq bad) (System/exit 1))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the scan
@@ -111,11 +128,14 @@
 (defn- line-dialect "The dialect of the first op named on the line (custom or generic)." [^String l]
   (when-let [[_ n] (re-find #"(?:^|=\s*|\s|\")([a-z_][a-z0-9_]*\.[a-z0-9_.]+)" (str/trim l))] (dialect-of n)))
 
+(def ^:private ^:dynamic *wrong-text* false)
+
 (defn judge-section
   "{:verdict V :v MSG :dialects #{...}} of the section text `s` of the file text `txt`."
   [^String txt ^String s]
   (let [r (try (m/read-section s) (catch Throwable e {:error (str e)}))
-        exps (let [e (expectations s)]
+        exps (let [e (expectations s)
+                   e (if *wrong-text* (mapv (fn [[l _]] [l "control: a message no verifier gives"]) e) e)]
                ;; a section that expects its error through FileCheck (`not mlir-opt ...`): its CHECK lines' texts
                (if (seq e) e (vec (for [[_ t] (re-seq #"(?m)//\s*CHECK(?:-NEXT)?:\s*(.*\S)" s)] ["" t]))))
         expects (m/expects-errors? txt s)]
@@ -129,6 +149,22 @@
          :expected (mapv second exps)})
       {:verdict (if expects :unread :unread-valid) :dialects #{}
        :dialect (some (fn [[l _]] (line-dialect l)) exps)})))
+
+(defn- scan-control
+  "The verdict of a :scan control (controls-verifiers.edn) on its section of `lines` (core-tier.tsv's)."
+  [{:keys [section mode]} lines]
+  (let [[_ f a b] (str/split (first (filter #(.startsWith ^String % (str section "\t")) lines)) #"\t")
+        txt (m/slurp-latin1 f) s (subs txt (Long/parseLong a) (Long/parseLong b))
+        judge #(:verdict (judge-section txt s))]
+    (case mode
+      :none (judge)
+      :wrong-text (binding [*wrong-text* true] (judge))
+      :always-fail (let [h @asm/verify-hook]
+                     (try (reset! asm/verify-hook (fn [forms] "'control.op' op a control's failure")) (judge)
+                          (finally (reset! asm/verify-hook h))))
+      :no-verifiers (let [^java.util.Map reg asm/op-registry saved (java.util.HashMap. reg)]
+                      (try (doseq [[k v] saved] (.put reg k (dissoc v :verify :verify-regions :verify-symbol-uses))) (judge)
+                           (finally (.clear reg) (.putAll reg saved)))))))
 
 (defn scan-main [args]
   (let [loads (keep (fn [[a b]] (when (= "--load" a) b)) (partition 2 1 (concat args [nil])))
@@ -158,10 +194,15 @@
             :when (or (empty? dias) (dias d))]
       (println (str "  " d ": " (get m :match 0) " match, " (get m :other 0) " other, " (get m :none 0) " none, "
                     (get m :false 0) " false, " (get m :valid-ok 0) " valid-ok, " (get m :unread 0) " unread")))
-    (let [tot (fn [k] (reduce + (map #(get % k 0) (vals stats))))]
+    (let [tot (fn [k] (reduce + (map #(get % k 0) (vals stats))))
+          bad (vec (for [c (controls :scan) :let [v (scan-control c lines)] :when (not= v (:expect c))]
+                     (str "control " (:id c) ": " (pr-str v) ", not " (pr-str (:expect c)))))]
+      (doseq [b bad] (println (str "verifier-scan: FAIL " b)))
+      (println (str "verifier-scan: " (count (controls :scan)) " controls, " (- (count (controls :scan)) (count bad))
+                    " as they must be"))
       (println (str "verifier-scan: " (tot :match) " match, " (tot :other) " other, " (tot :none) " none, " (tot :false)
                     " false"))
-      (when (pos? (tot :false)) (System/exit 1)))))
+      (when (or (pos? (tot :false)) (seq bad)) (System/exit 1)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the ported verifiers' cases (test/mlir/ops-e1e/GROUP.edn), run by bin/repr-mlir ops-test

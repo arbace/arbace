@@ -596,11 +596,17 @@ mlir-format-test: ## the declarative op format engine's unit cases: canonical pr
 .PHONY: mlir-ops-test
 mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
 	bin/repr-mlir ops-test
-.PHONY: mlir-verifier-census mlir-verifier-scan
+.PHONY: mlir-verifier-census mlir-verifier-scan mlir-verifier-cases mlir-linalg-maps mlir-linalg-maps-check
 mlir-verifier-census: ## ML6: the core tier's ops with a hand C++ verifier and the ports, against test/mlir/verifier-census.edn (bin/repr-mlir verifier-census)
 	bin/repr-mlir verifier-census
 mlir-verifier-scan: ## ML6: the core tier's sections judged by the ported verifiers against their expected errors, per dialect; a false positive fails (bin/repr-mlir verifier-scan)
 	bin/repr-mlir verifier-scan
+mlir-verifier-cases: ## ML6: the ported verifiers' cases and negative controls, test/mlir/ops-e1e/*.edn (bin/repr-mlir verifier-cases)
+	bin/repr-mlir verifier-cases test/mlir/ops-e1e/*.edn
+mlir-linalg-maps: ## the YAML named ops' indexing maps table mlir/linalg-named-maps.edn for the linalg verifiers (bin/repr-mlir linalg-named gen-maps)
+	bin/repr-mlir linalg-named gen-maps
+mlir-linalg-maps-check: ## the maps table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check-maps)
+	bin/repr-mlir linalg-named check-maps
 .PHONY: mlir-ops-test-e2 mlir-linalg-named mlir-linalg-named-check
 mlir-ops-test-e2: ## track E2's ported ops (scf, affine, linalg): sections read and judged, the built regions, the parsers' messages, the negative controls (bin/repr-mlir ops-test-e2)
 	bin/repr-mlir ops-test-e2
