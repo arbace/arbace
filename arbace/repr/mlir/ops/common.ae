@@ -391,3 +391,55 @@
   give such characters, Token::getStringValue), any other its UTF-8 length (a surrogate pair's four bytes)."
   ^long [^String s]
   (reduce (fn [^long n ch] (let [c (long (int ch))] (+ n (cond (< c 0x100) 1 (< c 0x800) 2 (<= 0xD800 c 0xDFFF) 2 :else 3)))) 0 s))
+
+(defn- size-count-error
+  ;; mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp: addSizeCountTrait's traits, their verifyTrait in mlir/lib/IR/Operation.cpp
+  ;; (verifyZeroOperands ... verifyAtLeastNSuccessors)
+  [op ^String kind entries ^long n]
+  (let [total (count entries)
+        variadic (count (filter #(contains? #{:variadic :optional :variadic-of-variadic} (:kind %)) entries))
+        fixed (- total variadic)]
+    (if (pos? variadic)
+      (when (< n fixed)
+        (op-error op (case kind
+                       "Operand" (str "expected " fixed " or more operands, but found " n)
+                       "Region" (str "expected " fixed " or more regions")
+                       "Result" (str "expected " fixed " or more results")
+                       "Successor" (str "requires at least " fixed " successors but found " n))))
+      (when (not= n total)
+        (op-error op (case [kind (min total 2)]
+                       ["Operand" 0] "requires zero operands"
+                       ["Operand" 1] "requires a single operand"
+                       ["Operand" 2] (str "expected " total " operands, but found " n)
+                       ["Region" 0] "requires zero regions"
+                       ["Region" 1] "requires one region"
+                       ["Region" 2] (str "expected " total " regions")
+                       ["Result" 0] "requires zero results"
+                       ["Result" 1] "requires one result"
+                       ["Result" 2] (str "expected " total " results")
+                       ["Successor" 0] (str "requires 0 successors but found " n)
+                       ["Successor" 1] (str "requires 1 successor but found " n)
+                       ["Successor" 2] (str "requires " total " successors but found " n)))))))
+
+(defn verify-ods
+  "The part of an op's verification ODS generates that the printers rely on, in its order: the size traits of
+  OpEmitter::genTraits (regions, results, successors, operands; mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp), then
+  OpInvariants' required attributes (`requires attribute 'NAME'`: not optional, no default value). nil when they hold
+  (or the op has no ODS definition), else the message. The constraints on types and attribute kinds are not ported."
+  [op]
+  (when-let [def (asm/op-def (asm/op-name op))]
+    (or (size-count-error op "Region" (:regions def) (count (asm/op-regions op)))
+        (size-count-error op "Result" (:results def) (count (asm/op-result-types op)))
+        (size-count-error op "Successor" (:successors def) (count (asm/op-successors op)))
+        (size-count-error op "Operand" (:operands def) (count (asm/op-operands op)))
+        (some (fn [{:keys [name constraint kind]}]
+                (when (and (not= :optional kind)
+                           (not (.startsWith ^String constraint "DefaultValued"))
+                           (nil? (get-attr op name)))
+                  (op-error op (str "requires attribute '" name "'"))))
+              (:attributes def)))))
+
+(defn with-ods-verify
+  "A registration's :verify: verify-ods, then the op's own verify() port `f` (nil: none ported)."
+  [f]
+  (fn [op] (or (verify-ods op) (when f (f op)))))
