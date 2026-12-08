@@ -154,9 +154,9 @@ than being ignored, so that a file whose output depends on it is never judged on
   `asmprinter/*broken*`: `:alias-hoisting`, `:result-names`, `:float-print`; must fail). 10 controls, 10 hold. A row edited
   in the record makes the run fail (checked by hand at 88b3c314d).
 
-## The measure (mlir2-E2-ops at 96ffae1d4: mlir2-1208 f841552a7 with D, E1b, F, I, K merged)
+## The measure (mlir2-E2-ops at HEAD: mlir2-1208 f841552a7 with D, E1b, F, I, K merged)
 
-**91 of 184 files pass** (of them `test/IR`: 15 of 32), 70 fail, 23 refused; 10 controls hold; 22.5 s for the 184. The
+**95 of 184 files pass** (of them `test/IR`: 19 of 32), 69 fail, 20 refused; 10 controls hold; 22.5 s for the 184. The
 non-passes by class:
 
 | class | files | what |
@@ -165,18 +165,19 @@ non-passes by class:
 | `:format-refusal` | 17 | the format engine refuses: ODS properties (llvm's overflowFlags, noWrapFlags), inferReturnTypes, defaults: D2's |
 | `:bytecode` | 15 | `-emit-bytecode` or a `.mlirbc` input: ML7's bytecode, track L |
 | `:custom-directive` | 15 | a `custom<...>` directive not ported (acc's Var, gpu's AsyncDependencies, test's OptionalLoc ...): P's |
-| `:options` | 8 | an mlir-opt option the printer does not map (above) |
 | `:dialect-attr-type` | 7 | quant's types, sparse_tensor's encoding, xegpu's tensor_desc read opaque and printed as written; async's value type, a test type format not ported: F's |
+| `:options` | 5 | an mlir-opt option the printer does not map (above) |
 | `:op-unknown` | 3 | a test extension's transform op not in the ODS table |
 | `:printed-generic` | 2 | written generic, its custom printer not ported (test.polyfor) or refused (llvm.getelementptr's property) |
 | `:name-hooks-uses` | 2 | omp.new_cli's and omp.canonical_loop's name hooks walk the values' uses |
 | `:other-tools` | 2 | mlir-rewrite, mlir-transform-opt |
 | `:defaults` | 1 | `IR/core-ops.mlir`: the generic read does not populate ODS defaults (arith's fastmath): D's follow-up |
-| `:resources` | 1 | `{-# dialect_resources ... #-}` not printed |
 
-The printer's own failures are the last six classes (7 files); the rest stop before the printer, in the reader, the
-bytecode or an option. The measure moved from 56 (the first full run) through 61, 81 (E2b's locations, aliases, ports of
-the reader blockers) to 91 with E1b's ports merged.
+The printer's own failures are `:printed-generic`, `:name-hooks-uses` and `:defaults` (5 files, each waiting on another
+part) and one option of `:options` (`-mlir-print-value-users`); the rest stop before the printer, in the reader, the
+bytecode, a dialect's syntax or a tool. The measure moved from 56 (the first full run) through 61, 81 (E2b's locations,
+aliases, ports of the reader blockers), 91 (E1b's ports merged) to 95 (the file metadata, the skip-regions, pretty
+debug-info and resource-limit options).
 
 ## What is left
 
