@@ -2173,6 +2173,26 @@ covers what.
   `parseNamedValueList(WithVariadicity)` and `parseAttributesOp` with their printers; `mlir/test/lit.cfg.py`'s configuration as
   data; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+- `arbace/repr/mlir/ops/test_syntax.ae`, `pdl.ae`, `smt.ae`, `wasmssa.ae`, `tosa.ae`, `omp_cli.ae`, `amdgpu.ae`,
+  `ml_program.ae`, `sparse_tensor.ae`, `shape.ae`, `async.ae` and `spirv.ae` (`arbace.repr.mlir.ops.test-syntax`, `.pdl`, `.smt`,
+  `.wasmssa`, `.tosa`, `.omp-cli`, `.amdgpu`, `.ml-program`, `.sparse-tensor`, `.shape`, `.async`, `.spirv`: the C++ custom syntax
+  of ML7's print cell, queue 633 track P, doc/mlir/OPS-P.md), P's additions to `arbace/repr/mlir/asm.ae` (the custom op's
+  results and location: `get-num-results`, `get-result-name`, `set-location!`), `test/mlir/ops_p.ae` and
+  `test/mlir/controls-ops-p.edn`: hand ports of the custom parsers, printers, directives and name hooks of
+  `mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp`, `TestOpDefs.cpp`, `TestFormatUtils.cpp`, `TestDialect.cpp` and `TestOps.td`,
+  `mlir/lib/Dialect/PDL/IR/PDL.cpp`, `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp`, `mlir/lib/Dialect/SMT/IR/SMTOps.cpp`,
+  `mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp`, `mlir/lib/Dialect/Tosa/IR/TosaOps.cpp`,
+  `mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp` (`parseLoopTransformClis`), `mlir/lib/Dialect/AMDGPU/IR/AMDGPUOps.cpp`
+  (`parseMNKDimensionList`), `mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp` (`parseTypedInitialValue`, `parseTokenOrdering`),
+  `mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp` (`parseLevelRange`, the iterate and coiterate loops),
+  `mlir/lib/Dialect/Shape/IR/Shape.cpp` (`AssumingOp`, `ConstShapeOp`, `ReduceOp`), `mlir/lib/Dialect/Async/IR/Async.cpp`
+  (`ExecuteOp`, `FuncOp`, `parseAwaitResultType`), `mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp`, `ArmGraphOps.cpp`,
+  `SPIRVTosaOps.cpp`, `SPIRVParsingUtils.{h,cpp}` and `SPIRVTypes.cpp` (`CompositeType`), with `mlir/lib/AsmParser/Parser.cpp`'s
+  `parseOptionalInteger`, `mlir/lib/AsmParser/AsmParserImpl.h`'s `parseBase64Bytes` and `llvm/lib/Support/StringRef.cpp`'s
+  `consumeInteger` (the APInt widths) and `APInt.cpp`'s signed print; the enums' cases are the pinned `.td` files' (cited where
+  used); the test texts are Arbace's own and the pinned tests' (each cites its file); all from `llvm-project-23.1.5.src.tar.xz`
+  (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM
+  (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/bytecode.ae`, `bytecode_io.ae`, `bytecode_td.ae`, `bytecode_builtin.ae`, `bytecode_read.ae`,
   `bytecode_write.ae`, `bytecode_dialects.ae` and `bytecode_apfloat.ae` (`arbace.repr.mlir.bytecode` and its parts: MLIR's bytecode,
   ML7, queue 633 track L, doc/mlir/BYTECODE.md), `bin/lib/repr-mlir/bytecode.bash`, `test/mlir/controls-bytecode.edn`,
