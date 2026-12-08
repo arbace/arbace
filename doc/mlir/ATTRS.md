@@ -124,15 +124,21 @@ printed; the print read again. Verdicts (`arbace.repr.mlir.attrs.check`):
 a plain run compares (`the run equals the record`) and fails on any failure verdict or any changed count, then runs the
 negative controls, `test/mlir/controls-attrs.edn`:
 
-- 34 cases, each a text with its verdict and MLIR's message where it is an error (`#llvm.linkage<intrenal>`,
+- 36 cases, each a text with its verdict and MLIR's message where it is an error (`#llvm.linkage<intrenal>`,
   `#nvvm.shape<m = 16, n = 8>`, `#nvvm.shape<m = 16, m = 8, k = 16>`, `!llvm.struct<"a">`, `!llvm.struct<opaque>`,
-  `!x86.amx.tile<?x16xbf16>`, `#dlti.target_device_spec<>`, `#test<"x" -> "y">`, `!test.dynamic_pair<f64>`, `!test.nosuch`, `#llvm.target_features<["sme"]>`, `!llvm.byte<8388608>`, ...);
+  `!x86.amx.tile<?x16xbf16>`, `#dlti.target_device_spec<>`, `#test<"x" -> "y">`, `!test.dynamic_pair<f64>`, `!test.nosuch`, `#llvm.target_features<["sme"]>`, `!llvm.byte<8388608>`, ...;
+  `#llvm.di_expression<>` canonical and `#llvm.di_expression<[]>` MLIR's error: `LLVM_DIExpressionAttr`'s format
+  ``` `<` ( `[` $operations^ `]` ) : (``)? `>` ``` (`LLVMAttrDefs.td`) prints the group only for a non-empty list, and after
+  `[` the `ArrayRef`'s `FieldParser` (`DialectImplementation.h`) calls `parseCommaSeparatedList(Delimiter::None)`
+  (`Parser.cpp`), which parses a first element unconditionally: `DIExpressionElemAttr`'s opcode, `parseKeyword`'s
+  `expected valid keyword` (`OpImplementation.h`) at the `]`);
 - 3 swaps: a symbol's parameter changed in the text (`linkage` to `private`, `nvvm.shape`'s `k` to 32, `!llvm.ptr`'s
   address space to 3), whose form must differ from the original's;
 - the record itself: one count changed must fail the comparison, the record unchanged must pass.
 
 Work files in `.tmp/repr-mlir/attrs/` (`run.tsv`: ID, offset, symbol, verdict, form key, detail; `run.summary.tsv`).
-`REPR_MLIR_ODS` names another table (F's runs used its own until H regenerates `mlir/ods.edn` with `:print-quoted`).
+`REPR_MLIR_ODS` names another table (F's runs used their own until the coordinator regenerated `mlir/ods.edn` with
+`:print-quoted`, add330457).
 
 ## Measured (2026-12-08, `.tmp/f/measure/` of the track's worktree)
 
@@ -197,7 +203,7 @@ The rest, by symbol:
   `dynamic_custom_assembly_format<f32 : f64>` as `<f32:f64>`.
 
 On the integration's `mlir/ods.edn` (no `:print-quoted` yet): 45 `:error`, the debug info flags written quoted
-(`di_subprogram` 40, `di_derived_type` 3, `di_composite_type` 2): that table must carry the key before F's record holds.
+(`di_subprogram` 40, `di_derived_type` 3, `di_composite_type` 2): that table must carry the key before F's record holds. It does since add330457.
 
 ### The other levels with F's ports registered
 
@@ -235,7 +241,6 @@ On the integration's `mlir/ods.edn` (no `:print-quoted` yet): 45 `:error`, the d
   `Complex_NumberAttr` and `TestTypeAPFloat` (APFloat parses), the test dialect's elements attributes (resource handles) and
   `TestSubElementsAccessAttr`; the other dialects' C++ syntax the core tier does not write (amdgpu, nvgpu, emitc's opaque
   types, ...). `TestIntegerType::verify` fails past 8 bits without a message of MLIR's; F's message is its own.
-- H's regeneration of `mlir/ods.edn` with `:print-quoted`.
 - The defs' C++ verifiers beyond the three ported (`ModuleFlagAttr::verify`'s `verifyModuleFlagValue`, the ODS parameter
   constraints' `genVerifyInvariants` of `test.type_pred_trait_combined`, ...), with a table key for genVerifyDecl (H's).
 - DECISION 633-F1's sample edit (the coordinator's) and the re-record of `test/mlir/read-results.edn`.
