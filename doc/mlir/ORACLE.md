@@ -168,7 +168,8 @@ difference is shown by the record and the cause is confirmed in the 23.1.5 sourc
 
 - The user's run (`./run.sh` on the Mac), then `bin/repr-mlir oracle ingest`, `judge --record`, the classes of the real divergences.
 - The decision on where the results live.
-- Canonical mode's use: ML4's custom printer will be judged against the `c.out` files (not judged here).
+- Canonical mode's use: since queue 633's P3 `bin/repr-mlir oracle judge --canonical` judges ML7's canonical print against the
+  `c.out` files, byte for byte (doc/mlir/OPS-P.md, "P3", DECISION 633-P7; its rows `test/mlir/oracle-canonical-results.edn`).
 - The 1,836 sections that need `mlir/test/lib`: a pinned build with the test library, a later DECISION as the census says.
 - A gate step is not added (the record is the user's, by hand); `oracle judge` exits 3 until a record is ingested. When one exists
   the step is `bin/repr-mlir oracle judge` (seconds on the tools' host), its inputs the record, the pin, the classes and the controls.

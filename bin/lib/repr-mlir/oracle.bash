@@ -13,6 +13,8 @@
 #   oracle judge [--record] [--self-test]   the record alone (no mlir-opt): each section our reader reads, its generic print against
 #                                mlir-opt's, modulo SSA names and the implicit module; rows against test/mlir/oracle-results.edn,
 #                                classes test/mlir/divergences-oracle.edn, controls test/mlir/controls-oracle.edn
+#   oracle judge --canonical [--record] [--self-test]   (P3, bin/lib/repr-mlir/oracle-canonical.bash) the canonical prints, mode c:
+#                                ML7's print of each case against mlir-opt's, byte for byte; test/mlir/oracle-canonical-results.edn
 #   oracle selftest [--full]     the whole chain without a Mac: run.sh under busybox sh with a stub mlir-opt (--limit 200, or all
 #                                with --full), then synthetic results of our own print (renamed), ingested and judged, controls.
 #                                LABELLED a self-test everywhere: it is not an oracle record
@@ -27,6 +29,7 @@ oracle_bundle=$oracle_work/mlir-oracle-bundle.tar.xz
 oracle_bundle_v2=$oracle_work/mlir-oracle-bundle-v2.tar.xz
 oracle_tool() { arbace_tool -m arbace.mlir.oracle "$@"; }
 oracle_sha() { sha256sum "$1" | cut -d' ' -f1; }
+. "$root/bin/lib/repr-mlir/oracle-canonical.bash" # P3: judge --canonical, the self-test's mode c
 
 oracle_usage() { sed -n '2,/^oracle_work/p' "$root/bin/lib/repr-mlir/oracle.bash" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
@@ -163,6 +166,7 @@ STUB
   . "$root/bin/lib/repr-mlir/oracle-bytecode.bash"; oracle_selftest_bytecode ${full:+--full} || return 1
   # 2. synthetic results from our own print, ingested and judged
   mkdir -p "$st/synpack/mlir-oracle-results"; oracle_tool selftest "$oracle_stage" "$st/synpack/mlir-oracle-results" 2>&1 || return 1
+  oracle_canonical_selftest_outputs "$st/synpack/mlir-oracle-results" 2>&1 || return 1 # P3: mode c, our canonical print
   ms=$(oracle_sha "$oracle_stage/manifest.tsv")
   n=$(($(wc -l < "$oracle_stage/manifest.tsv") - 1))
   { echo "kind: selftest"; echo "mlir-opt-version: SELFTEST (synthetic, not an mlir-opt)"; echo "bundle-manifest-sha256: $ms"
@@ -170,14 +174,16 @@ STUB
   ( cd "$st/synpack/mlir-oracle-results" && ls | grep -v '^SHA256SUMS$' | LC_ALL=C sort | xargs -n 500 sha256sum > SHA256SUMS )
   ( cd "$st/synpack" && tar -cJf "$st/synthetic-results.tar.xz" mlir-oracle-results )
   oracle_ingest --self-test "$st/synthetic-results.tar.xz" || return 1
-  oracle_judge --self-test --record
+  local jrc=0; oracle_judge --self-test --record || jrc=1
+  oracle_judge_canonical --self-test --record || jrc=1 # P3
+  return $jrc
 }
 
 verb=${1:-}; [ $# -gt 0 ] && shift
 case $verb in
   pack) oracle_pack "$@" ;;
   ingest) oracle_ingest "$@" ;;
-  judge) oracle_judge "$@" ;;
+  judge) case " $* " in *" --canonical "*) oracle_judge_canonical "$@" ;; *) oracle_judge "$@" ;; esac ;;
   selftest) oracle_selftest "$@" ;;
   *) oracle_usage ;;
 esac

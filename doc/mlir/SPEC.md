@@ -137,6 +137,8 @@ Each section of a corpus is a case `FILE#N` (test/mlir/corpus-tier.tsv's file an
 `samples/read-samples.mlir#N`). Every non-pass is in a class of test/mlir/divergences-read.edn (goi's format: `:ids`, else the
 first `:match` on the reason); the judge is test/mlir/read_judge.ae (wasm's shape: a recorded `:pass` must pass, every case
 recorded, `--record` rewrites the run's corpora's rows).
+Since queue 633's D5 the core conversions' inputs are a corpus of the read level's default too, `Conversion/FILE#N`
+(test/mlir/corpus-conversion.tsv's; DECISION 633-D8 in doc/mlir/FORMAT.md).
 
 ### 7.1 The read level (`bin/repr-mlir roundtrip`)
 

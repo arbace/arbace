@@ -292,3 +292,17 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
   wasmssa.local_get and wasmssa.local_tee.
 - `arbace.mlir.verify-ods/verify-inherent-attrs` (K's file, D4): a failure of an op read by its declarative format is at the op
   form's `:mlir/attr-dict` (OpFormatGen.cpp:1630's `loc`); a generic op's and a linalg structured op's stay at the op.
+
+**Additions of 2026-12-08, D5 (the core tier's last refusals; doc/mlir/FORMAT.md, "D5").**
+- `register-directive!`: a `custom<NAME>(...)` parameter that is a property (`$prop`, `ref($prop)`) is passed to the parser as the
+  property's storage (`arbace.repr.mlir.props`' value: a long, a vector of longs, ...; the value bound so far, else the storage's
+  initial value), and the value the parser returns for it is bound as the property (OpFormatGen.cpp:1030, the storage by
+  reference; a `ref` parameter's returned value is ignored, as for the other kinds); the printer gets the storage
+  (convertFromStorage, OpFormatGen.cpp:2200). Before D5 the engine refused such a directive (`custom<NAME>'s property parameter`).
+- `arbace.repr.mlir.props`: an EnumPropWithAttrForm's family carries `:attr-form {:dialect :mnemonic :param :storage-type}` (its
+  `attrForm`, an EnumAttr def) and `:store-custom true` when storeInCustomAttribute; `from-attr` takes the attribute form
+  (`(dialect-attr D M {PARAM "case"})`, a bit enum's `{PARAM ["a" "b"]}`) besides the IntegerAttr, and `to-attr` gives it when
+  `:store-custom`; every enum family's convertFromAttribute and convertToAttribute are now checked text for text too.
+- New ports (loaded by `arbace.repr.mlir.dialects`): `ops/test_dynamic.ae` (test.dynamic_custom_parser_printer, a registration
+  without ODS: :parse, :print, :verify), `ops/test_props.ae` (the directives test.UsingPropertyInCustom, test.IntProperty,
+  test.SumProperty), `ops/test_tiling.ae` (transform.test.fuse_consumer's :verify alone, its syntax the format engine's).

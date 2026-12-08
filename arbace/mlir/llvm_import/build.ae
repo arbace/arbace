@@ -1,0 +1,256 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/include/mlir/Target/LLVMIR/ModuleImport.h and
+;; mlir/lib/IR/Builders.cpp (OpBuilder's insertion points), by hand; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.build
+  "The import's state and its builder (queue 633, track R; doc/mlir/IMPORT.md): ModuleImport's mappings (valueMapping,
+  noResultOpMapping, blockMapping, the constant and global insertion points), an OpBuilder over mutable ops (an op an atom
+  of {:name :results :rtypes :operands :succ :props :attrs :regions}, a block an atom of {:label :args :ops}), the
+  diagnostics emitted, and the ops' forms (arbace.repr.mlir's `(op ...)`) with ODS's defaults populated as
+  Operation::create does."
+  (:require [arbace.mlir.llvm-import.ir :as ir]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.format :as fmt])
+  (:import (java.util ArrayList HashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *st* "The import's state (new-state)." nil)
+
+(def ^:dynamic *loc*
+  "The location of the ops created now (the instruction's translateLoc; nil: UnknownLoc)."
+  nil)
+
+(def ^:dynamic *broken*
+  "The rules broken on purpose (test/mlir/controls-import.edn's :broken controls): a set of keywords."
+  #{})
+
+(defn new-state
+  "ModuleImport's members for one module."
+  [opts]
+  {:opts opts
+   :counter (atom 0)
+   :blocks (atom 0)
+   :vtypes (HashMap.)
+   :defs (HashMap.)
+   :module (atom {:label nil :args [] :ops (ArrayList.)})
+   :global-insertion (atom nil)
+   :ip (atom nil)
+   :value-map (HashMap.)
+   :no-result (HashMap.)
+   :block-map (HashMap.)
+   :const-block (atom nil)
+   :const-op (atom nil)
+   :diags (ArrayList.)
+   :nameless (HashMap.)
+   :nameless-id (atom 0)
+   :comdat-op (atom nil)
+   :comdat-map (HashMap.)
+   :debug-records (ArrayList.)
+   ;; DistinctAttr::create's counter; the metadata mappings (tbaaMapping, aliasScopeMapping, accessGroupMapping,
+   ;; loopMetadataMapping) by node identity
+   :distinct (atom 0)
+   :tbaa (HashMap.)
+   :alias-scopes (HashMap.)
+   :access-groups (HashMap.)
+   :loops (HashMap.)})
+
+(defn distinct-attr
+  "DistinctAttr::create: a fresh id for `attr` (nil: the unit attribute)."
+  [attr]
+  (let [n (dec (long (swap! (:distinct *st*) inc)))] (if (nil? attr) (list 'distinct n) (list 'distinct n attr))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; diagnostics (emitError, emitWarning: SourceMgrDiagnosticHandler prints them)
+
+(defn diag!
+  "A diagnostic: severity :error, :warning or :remark, its location (nil: UnknownLoc) and its message."
+  [sev loc msg]
+  (.add ^ArrayList (:diags *st*) {:severity sev :loc loc :msg (str msg)}))
+
+(defn warn! [loc msg] (diag! :warning loc msg))
+
+(defn error!
+  "emitError: the diagnostic, then the conversion fails (an exception carrying it)."
+  [loc msg]
+  (diag! :error loc msg)
+  (throw (ex-info (str "error: " msg) {:mlir/import-failed true})))
+
+(defn module-loc [] (:module-loc *st*))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; enums
+
+(defn enum-int
+  "An ODS enum's case `s` (its string, or its symbol) as the IntegerAttr EnumAttrInfo stores: (int V iW)."
+  [enum s]
+  (let [e (or (a/enum-by-name enum "::mlir::LLVM") (a/enum-by-def enum) (throw (ex-info (str "no enum " enum) {})))
+        c (first (filter #(or (= s (:string %)) (= s (:symbol %))) (:cases e)))]
+    (when-not c (throw (ex-info (str "no case " s " of " enum) {})))
+    (list 'int (:value c) (symbol (str "i" (or (:bitwidth e) 64))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; values and types
+
+(defn fresh-value
+  "A new SSA value of MLIR type `t`."
+  [t]
+  (let [v (symbol (str "%" (swap! (:counter *st*) inc)))]
+    (.put ^HashMap (:vtypes *st*) v t)
+    v))
+
+(defn type-of [v] (or (.get ^HashMap (:vtypes *st*) v) (throw (ex-info (str "no type for " v) {}))))
+
+(defn lookup-value [k] (.get ^HashMap (:value-map *st*) k))
+(defn map-value! [k v] (.put ^HashMap (:value-map *st*) k v) v)
+(defn map-no-result! [k op] (.put ^HashMap (:no-result *st*) k op))
+(defn lookup-operation
+  "ModuleImport::lookupOperation: the op defining the instruction's value, else its no-result op."
+  [k]
+  (let [v (lookup-value k)]
+    (if v (.get ^HashMap (:defs *st*) v) (.get ^HashMap (:no-result *st*) k))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; blocks and insertion points (OpBuilder)
+
+(defn new-block
+  "A block (not yet in a region)."
+  []
+  (atom {:label (symbol (str "bb" (swap! (:blocks *st*) inc))) :args [] :ops (ArrayList.)}))
+
+(defn block-ops ^ArrayList [b] (:ops @b))
+
+(defn add-argument!
+  "Block::addArgument: a new value of type `t` appended to the block's arguments, at location `loc` (nil: UnknownLoc)."
+  ([b t] (add-argument! b t nil))
+  ([b t loc] (let [v (fresh-value t)] (swap! b update :args conj (if loc [v t loc] [v t])) v)))
+
+(defn- index-of ^long [^ArrayList l x]
+  (loop [i 0] (cond (>= i (.size l)) -1 (identical? (.get l i) x) i :else (recur (inc i)))))
+
+(defn ip-start!
+  "OpBuilder::setInsertionPointToStart: before the block's first op (its end when it has none)."
+  [b]
+  (reset! (:ip *st*) {:block b :before (first (block-ops b))}))
+
+(defn ip-end! [b] (reset! (:ip *st*) {:block b :before nil}))
+
+(defn ip-after!
+  "OpBuilder::setInsertionPointAfter: before the op after `op` in `b`."
+  [b op]
+  (let [l (block-ops b) i (index-of l op)]
+    (reset! (:ip *st*) {:block b :before (when (< (inc i) (.size l)) (.get l (inc i)))})))
+
+(defmacro with-ip
+  "OpBuilder::InsertionGuard: the insertion point restored after `body`."
+  [& body]
+  `(let [saved# @(:ip *st*)]
+     (try ~@body (finally (reset! (:ip *st*) saved#)))))
+
+(defn insert!
+  "OpBuilder::insert at the insertion point."
+  [op]
+  (let [{:keys [block before]} @(:ip *st*)
+        l (block-ops block)]
+    (if before
+      (let [i (index-of l before)] (if (neg? i) (.add l op) (.add l (int i) op)))
+      (.add l op))
+    (swap! op assoc :block block)
+    op))
+
+(defn create!
+  "OpBuilder::create: an op `name` (a string) with operands, result types and options (:props :attrs :regions :succ),
+  inserted at the insertion point; the op's atom (its results in :results)."
+  [name operands rtypes & {:as o}]
+  (let [rs (mapv fresh-value rtypes)
+        op (atom (merge {:name name :results rs :rtypes (vec rtypes) :operands (vec operands) :succ [] :props {} :attrs {}
+                         :regions [] :loc *loc*}
+                        o))]
+    (doseq [r rs] (.put ^HashMap (:defs *st*) r op))
+    (insert! op)))
+
+(defn result [op] (first (:results @op)))
+(defn defining-op [v] (.get ^HashMap (:defs *st*) v))
+
+(defn set-prop! [op k v] (swap! op assoc-in [:props k] v) op)
+(defn set-attr! [op k v] (swap! op assoc-in [:attrs k] v) op)
+
+(defn new-region [] (atom []))
+(defn add-block!
+  "Region::push_back, or the block inserted before `before` (Builder::createBlock(Block *insertBefore))."
+  ([r b] (swap! r conj b) b)
+  ([r b before] (swap! r (fn [bs] (let [i (.indexOf ^java.util.List bs before)] (vec (concat (take i bs) [b] (drop i bs)))))) b))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; forms
+
+(declare op-form)
+
+(defn- debuginfo? [] (boolean (:debuginfo (:opts *st*))))
+
+(defn- block-form [b]
+  (let [{:keys [label args ops]} @b]
+    ;; a block argument's location, printed with -mlir-print-debuginfo: the entry block's the function's, a phi's its
+    ;; translateLoc (nil: UnknownLoc)
+    (apply list 'block label (if (debuginfo?) (mapv (fn [[v t l]] [v t (or l 'unknown-loc)]) args) (mapv #(subvec % 0 2) args))
+           (map op-form ops))))
+
+(defn- region-form [r]
+  (if-let [bs (seq @r)]
+    (apply list 'region (map-indexed (fn [i b] (if (zero? (long i)) (let [f (block-form b)] (apply list 'block nil (drop 2 f))) (block-form b))) bs))
+    (list 'region)))
+
+(defn- segments
+  "The flat operands of an op with successors (their operands in the op's operand list, as ODS orders them) and the
+  segment properties."
+  [{:keys [name operands succ props]}]
+  (let [sargs (mapv (fn [[_ args]] (vec args)) succ)
+        i32s (fn [xs] (list 'array 'i32 (mapv long xs)))]
+    (case name
+      "llvm.cond_br" [(vec (concat operands (first sargs) (second sargs)))
+                      (assoc props :operandSegmentSizes (i32s [1 (count (first sargs)) (count (second sargs))]))]
+      "llvm.switch" [(vec (concat operands (apply concat sargs)))
+                     (assoc props
+                            :operandSegmentSizes (i32s [1 (count (first sargs)) (reduce + 0 (map count (rest sargs)))])
+                            :case_operand_segments (i32s (map count (rest sargs))))]
+      "llvm.invoke" (let [nb (:bundle-count props 0)
+                          callee-n (- (count operands) nb)]
+                      [(vec (concat (take callee-n operands) (first sargs) (second sargs) (drop callee-n operands)))
+                       (assoc (dissoc props :bundle-count)
+                              :operandSegmentSizes (i32s [callee-n (count (first sargs)) (count (second sargs)) nb]))])
+      "llvm.indirectbr" [(vec (concat operands (apply concat sargs)))
+                         (assoc props :indbr_operand_segments (i32s (map count sargs)))]
+      [(vec (concat operands (apply concat sargs))) props])))
+
+(defn- populate
+  "Operation::create's defaults (arbace.repr.mlir.format/populate-defaults) of the op `name`."
+  [name props]
+  (if-let [d (asm/op-def name)]
+    (let [[pm missing] (fmt/populate-defaults d props)]
+      (when missing (ir/refuse (str "the default of " name "'s " missing)))
+      pm)
+    (ir/refuse (str "the op " name " (no ODS entry)"))))
+
+(defn op-form
+  "The op's form."
+  [op]
+  (let [o @op
+        [operands props] (segments o)
+        props (populate (:name o) props)
+        types (mapv type-of operands)]
+    (cond-> (list 'op (vec (:results o)) (symbol (:name o)) operands)
+      (seq (:succ o)) (concat [:succ (mapv (fn [[b _]] (:label @b)) (:succ o))])
+      (seq props) (concat [:props props])
+      (seq (:attrs o)) (concat [:attrs (:attrs o)])
+      (seq (:regions o)) (concat [:regions (mapv region-form (:regions o))])
+      true (concat [:type (list 'fn types (vec (:rtypes o)))])
+      (debuginfo?) (concat [:loc (or (:loc o) 'unknown-loc)])
+      true (->> (apply list)))))
+
+(defn module-form
+  "The builtin.module of the module's ops, with its attributes."
+  [attrs]
+  (cond-> (list 'op [] 'builtin.module []
+                :regions [(apply list 'region [(apply list 'block nil [] (map op-form (block-ops (:module *st*))))])]
+                :attrs attrs
+                :type '(fn [] []))
+    (debuginfo?) (->> (#(concat % [:loc (module-loc)])) (apply list))))

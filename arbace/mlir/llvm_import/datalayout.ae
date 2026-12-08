@@ -1,0 +1,93 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/Target/LLVMIR/DataLayoutImporter.cpp, by hand;
+;; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.datalayout
+  "The module's data layout string as a DLTI data layout spec (queue 633, track R; doc/mlir/IMPORT.md): DataLayoutImporter.cpp's
+  dataLayoutSpecFromDataLayoutStr, the string with kDefaultDataLayout appended, each token's entry the first one of its key,
+  the type entries before the key entries, each in their order of insertion (llvm::MapVector)."
+  (:require [arbace.mlir.llvm-import.types :as ty]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def default-data-layout
+  ;; DataLayoutImporter.cpp: kDefaultDataLayout
+  "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:32:64-f16:16:16-f64:64:64-f128:128:128")
+
+(defn- entry [k v] (list 'dialect-attr "dlti" "dl_entry" {:key k :value v}))
+
+(defn- parse-int
+  "DataLayoutImporter::tryToParseInt (StringRef::consumeInteger, radix 10): [value rest] or nil."
+  [^String s]
+  (when-let [[_ d] (re-find #"^([0-9]+)" s)] [(Long/parseLong d) (subs s (count d))]))
+
+(defn- int-list
+  "tryToParseIntListImpl: a leading ':' dropped, the rest split at ':', each an integer (nil on a bad one)."
+  [^String s]
+  (let [s (if (str/starts-with? s ":") (subs s 1) s)
+        parts (str/split s #":" -1)]
+    (when (every? #(re-matches #"[0-9]+" %) parts) (mapv #(Long/parseLong %) parts))))
+
+(defn- float-type [w] (case (long w) 16 'f16 32 'f32 64 'f64 80 'f80 128 'f128 nil))
+
+(defn data-layout-spec
+  "DataLayoutImporter's spec of the layout string: {:spec ATTR :unhandled [TOKEN...]} or {:error LAST-TOKEN}."
+  [^String dl]
+  (let [s (str (if (seq dl) (str dl "-") "") default-data-layout)
+        tokens (str/split s #"-" -1)
+        type-entries (java.util.LinkedHashMap.)
+        key-entries (java.util.LinkedHashMap.)
+        unhandled (java.util.ArrayList.)
+        align2 (fn [^String tok] (let [xs (int-list tok)]
+                                   (when (and xs (<= 1 (count xs) 2))
+                                     (list 'dense [(first xs) (if (= 1 (count xs)) (first xs) (second xs))] '(vector [2] i64)))))
+        put-type! (fn [t v] (when-not (.containsKey type-entries t) (.put type-entries t (entry t v))) true)
+        put-key! (fn [k v] (when-not (.containsKey key-entries k) (.put key-entries k (entry k v))) true)]
+    (loop [ts tokens]
+      (if-let [^String tok (first ts)]
+        (let [prefix (re-find #"^[A-Za-z]*" tok)
+              rest-tok (subs tok (count prefix))
+              ok (cond
+                   (= "" prefix) false
+                   (= "e" prefix) (or (.containsKey key-entries "dlti.endianness") (and (= "" rest-tok) (put-key! "dlti.endianness" "little")))
+                   (= "E" prefix) (or (.containsKey key-entries "dlti.endianness") (and (= "" rest-tok) (put-key! "dlti.endianness" "big")))
+                   (#{"P" "G" "A"} prefix)
+                   (let [k (case prefix "P" "dlti.program_memory_space" "G" "dlti.global_memory_space" "A" "dlti.alloca_memory_space")]
+                     (or (.containsKey key-entries k)
+                         (when-let [[n] (parse-int rest-tok)]
+                           (if (zero? (long n)) true (put-key! k (list 'int n 'ui64))))))
+                   (= "m" prefix) (or (.containsKey key-entries "dlti.mangling_mode")
+                                      (let [v (if (str/starts-with? rest-tok ":") (subs rest-tok 1) rest-tok)]
+                                        (and (seq v) (put-key! "dlti.mangling_mode" v))))
+                   (= "S" prefix) (or (.containsKey key-entries "dlti.stack_alignment")
+                                      (when-let [[n] (parse-int rest-tok)]
+                                        (and (pos? (long n)) (put-key! "dlti.stack_alignment" (list 'int n 'i64)))))
+                   (= "i" prefix) (when-let [[w r] (parse-int rest-tok)]
+                                    (let [t (symbol (str "i" w))]
+                                      (or (.containsKey type-entries t) (when-let [v (align2 r)] (put-type! t v)))))
+                   (= "f" prefix) (when-let [[w r] (parse-int rest-tok)]
+                                    (let [t (float-type w)]
+                                      (or (and t (.containsKey type-entries t)) (when-let [v (align2 r)] (put-type! t v)))))
+                   (= "p" prefix) (when-let [[as r] (if (str/starts-with? rest-tok ":") [0 rest-tok] (parse-int rest-tok))]
+                                    (let [t (ty/ptr-in (long as))]
+                                      (or (.containsKey type-entries t)
+                                          (let [xs (int-list r)]
+                                            (when (and xs (<= 2 (count xs) 4))
+                                              (let [[sz mn] xs
+                                                    pf (if (< (count xs) 3) mn (nth xs 2))
+                                                    ix (if (< (count xs) 4) sz (nth xs 3))]
+                                                (put-type! t (list 'dense [sz mn pf ix] '(vector [4] i64)))))))))
+                   (= "n" prefix) (or (.containsKey key-entries "dlti.legal_int_widths")
+                                      (let [xs (int-list rest-tok)]
+                                        (and (seq xs) (put-key! "dlti.legal_int_widths" (list 'array 'i32 xs)))))
+                   (str/starts-with? prefix "F")
+                   (or (.containsKey key-entries "dlti.function_pointer_alignment")
+                       (let [kind (subs prefix 1)]
+                         (when (#{"n" "i"} kind)
+                           (when-let [[n] (parse-int rest-tok)]
+                             (put-key! "dlti.function_pointer_alignment"
+                                       (list 'dialect-attr "dlti" "function_pointer_alignment"
+                                             {:alignment n :function_dependent (= kind "n")}))))))
+                   :else (do (.add unhandled tok) true))]
+          (if ok (recur (rest ts)) {:error tok}))
+        {:spec (list 'dialect-attr "dlti" "dl_spec" {:entries (vec (concat (vals type-entries) (vals key-entries)))})
+         :unhandled (vec unhandled)}))))
