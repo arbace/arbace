@@ -462,7 +462,15 @@
             (cond
               (nil? r) 1
               (alloca-info r) (long (:align (alloca-info r)))
-              (= 'call (:head (cfg/inst-info r))) (orefuse "the alignment of a call's result captured by an OpenMP region")
+              ;; CallBase::getRetAlign: the call's return alignment, else its callee's, else 1
+              (= 'call (:head (cfg/inst-info r)))
+              (let [form ((:form r) {:v identity :group (fn [_] 0) :md (fn [_] '!0) :mdop (fn [_] nil)})
+                    opts (drop 4 form)
+                    ret-attrs (second (drop-while #(not= :ret-attrs %) opts))
+                    align-of (fn [as] (some #(when (and (seq? %) (= "align" (name (first %)))) (long (second %))) as))
+                    callee (last (:operands (cfg/inst-info r)))
+                    fr (when (= :global (:k callee)) (first (filter #(= (:name callee) (:name @%)) (:functions @l/*m*))))]
+                (or (align-of ret-attrs) (when fr (align-of (:ret-attrs @fr))) 1))
               (= 'load (:head (cfg/inst-info r))) (if (some #(= "!align" (first %)) (:md r)) (orefuse "a load's !align") 1)
               :else 1))))
 
@@ -1774,3 +1782,196 @@
                   :form (fn [w] (list 'atomicrmw (symbol (name new-op)) (l/tv w x) (l/tv w e) ao :align (ir/store-size (:t e))))})))
     (flush-after-atomic! dl ao :compare)
     (cfg/ip)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Tasks (createTask, createTaskgroup, emitTaskDependencies; IRBuilder's CreateMalloc and CreateFree)
+
+(defn- or!
+  "IRBuilder::CreateOr: an all-ones right operand is the result, a zero one the left operand; two constants folded."
+  [a b]
+  (cond (and (= :int (:k b)) (= -1 (long (:n b)))) b
+        (and (= :int (:k b)) (zero? (.signum (biginteger (:n b))))) a
+        :else (bin! 'or a b nil [])))
+
+(defn- tail-call!
+  "IRBuilder::CreateCall(getOrInsertFunction(fname, ret(params)), args, Name) marked tail; `ret-attrs` added to the declaration
+  (Function::setReturnDoesNotAlias)."
+  [fname ret params args nm ret-attrs]
+  (let [callee (l/get-or-insert-function! fname ret params)]
+    (when (seq ret-attrs)
+      (when-let [f (first (filter #(= fname (:name @%)) (:functions @l/*m*)))]
+        (swap! f update :ret-attrs #(ir/attr-sort (vec (distinct (concat % ret-attrs)))))))
+    (l/emit! (cond-> {:t ret :void? (= ret 'void) :call true :fn-attrs [] :md []
+                      :form (fn [w] (apply list 'call ret ((:v w) callee) (mapv (fn [a] [(:t a) ((:v w) a)]) args) [:tail :tail]))}
+               nm (assoc :name nm)))))
+
+(defn size-of
+  "ConstantExpr::getSizeOf(T): ptrtoint (getelementptr T, ptr null, i32 1) to i64."
+  [t]
+  {:k :expr :t 'i64 :op 'ptrtoint :to 'i64 :flags []
+   :args [{:k :expr :t 'ptr :op 'getelementptr :src t :args [(ir/c-null 'ptr) (ir/c-int 'i32 1)] :flags []}]})
+
+(defn create-malloc!
+  "IRBuilder::CreateMalloc(IntPtrTy, AllocTy, AllocSize, nullptr, nullptr, Name): tail call ptr @malloc(size), malloc's
+  declaration noalias."
+  [size nm]
+  (tail-call! "malloc" 'ptr [(:t size)] [size] nm [:noalias]))
+
+(defn create-free! "IRBuilder::CreateFree: tail call void @free(ptr)." [p]
+  (tail-call! "free" 'void ['ptr] [p] nil []))
+
+(defn- dep-info-type [] (rt-type [:struct "struct.kmp_dep_info"]))
+
+(defn- emit-task-dependency!
+  "emitTaskDependency: the entry's base address (ptrtoint), length (the store size of the value's type) and flags (the kind)."
+  [entry {:keys [kind t v]}]
+  (let [di (dep-info-type)
+        sgep (fn [k] (l/emit! {:t 'ptr :form (fn [w] (list 'getelementptr :inbounds :nuw di (l/tv w entry) (l/tv w (ir/c-int 'i32 0)) (l/tv w (ir/c-int 'i32 k))))}))
+        a (sgep 0)]
+    (store! (l/cast! 'ptrtoint v 'i64) a)
+    (let [s (sgep 1)] (store! (ir/c-int 'i64 (ir/store-size t)) s))
+    (let [f (sgep 2)] (store! (ir/c-int 'i8 kind) f))))
+
+(defn- emit-task-dependencies!
+  "emitTaskDependencies: an alloca .dep.arr.addr of [N x kmp_dep_info] before the function entry's terminator, then each
+  dependence's entry filled at the builder."
+  [deps]
+  (when (seq deps)
+    (let [di (dep-info-type)
+          at (list 'array (count deps) di)
+          old (cfg/ip)
+          entry (first (:blocks @l/*fn*))
+          _ (cfg/restore-ip! [entry (cfg/term-id entry)])
+          arr (alloca! at ".dep.arr.addr")]
+      (cfg/restore-ip! old)
+      (doseq [[i d] (map-indexed vector deps)]
+        (emit-task-dependency! (gep2-64! at arr 0 i nil) d))
+      arr)))
+
+(defn- if-then-else!
+  "SplitBlockAndInsertIfThenElse(Cond, SplitBefore): the block split before the instruction (the tail unnamed), two unnamed
+  blocks before the tail branching to it, the block's branch made a conditional one to them. [then-terminator else-terminator]
+  as insertion points."
+  [fnrec cond [b before]]
+  (let [loc (cfg/dbg-loc (cfg/record-of b before))
+        tail (cfg/split-block! fnrec b before "")
+        mk (fn [] (let [nb (cfg/create-block! fnrec "" tail)]
+                    (binding [l/*cur-loc* loc l/*insert* nb l/*insert-before* nil] (cfg/emit-br! tail true))
+                    nb))
+        then-b (mk)
+        else-b (mk)]
+    (binding [l/*cur-loc* (cfg/dbg-loc (cfg/terminator b))]
+      (cfg/erase! b (cfg/term-id b))
+      (binding [l/*insert* b l/*insert-before* nil] (cfg/emit-condbr! cond then-b else-b)))
+    [[then-b (cfg/term-id then-b)] [else-b (cfg/term-id else-b)]]))
+
+(defn- task-post-outline!
+  "createTask's post-outline callback: before the extractor's call, the thread id, the flags (tied, final, mergeable or a false
+  if, detach, priority), __kmpc_omp_task_alloc, the detach event, the shareds copied, the priority stored, the dependences, the
+  if's blocks (__kmpc_omp_wait_deps, begin_if0, the outlined function called, complete_if0), __kmpc_omp_task(_with_deps); the
+  call erased, the shareds loaded in the task's entry, the modeling instructions erased."
+  [{:keys [outer-fn ident tied? final if-cond deps mergeable? event priority task-alloca to-be-deleted]} nf {:keys [call call-block]}]
+  (let [call-args (vec (butlast (:operands (cfg/inst-info (cfg/record-of call-block (:id call))))))
+        shareds? (> (count call-args) 1)]
+  (binding [l/*fn* outer-fn]
+    (let [_ (cfg/restore-ip! [call-block (:id call)])
+          tid (thread-id! ident)
+          const-if (when (and if-cond (= :int (:k if-cond))) if-cond)
+          merged-if0? (and const-if (zero? (.signum (biginteger (:n const-if)))))
+          flags (ir/c-int 'i32 (if tied? 1 0))
+          flags (if final (or! (select! final (ir/c-int 'i32 2) (ir/c-int 'i32 0) nil) flags) flags)
+          flags (if (or mergeable? merged-if0?) (or! (ir/c-int 'i32 4) flags) flags)
+          flags (if event (or! (ir/c-int 'i32 64) flags) flags)
+          flags (if priority (or! (ir/c-int 'i32 32) flags) flags)
+          task-t (rt-type [:struct "struct.kmp_task_ompbuilder_t"])
+          task-size (ir/c-int 'i64 (quot (+ (long (ir/size-in-bits task-t)) 7) 8))
+          sarg (when shareds? (second call-args))
+          sarg-rec (when sarg (cfg/record-of (cfg/block-containing outer-fn (:id sarg)) (:id sarg)))
+          shareds-size (ir/c-int 'i64 (if sarg (ir/alloc-size (:t (:alloca sarg-rec))) 0))
+          fname (:name @nf)
+          td (runtime-call! "__kmpc_omp_task_alloc" [ident tid flags task-size shareds-size (ir/c-global 'ptr fname)] nil)]
+      (when event
+        (let [ev (runtime-call! "__kmpc_task_allow_completion_event" [ident tid td] nil)
+              _ (when-not (= 'ptr (:t event)) (orefuse "a detach event handle in another address space (an addrspacecast)"))
+              iv (l/cast! 'ptrtoint ev 'i64)]
+          (store! iv event)))
+      (when shareds?
+        (let [ts (load! 'ptr td nil)]
+          (l/call-intrinsic! "memcpy" 'void [ts sarg shareds-size (ir/c-int 'i1 0)]
+                             :arg-attrs [[(list :align 1)] [(list :align 1)]])))
+      (when priority
+        (let [i32 #(ir/c-int 'i32 %)
+              igep (fn [st p a b] (l/emit! {:t 'ptr :form (fn [w] (list 'getelementptr :inbounds st (l/tv w p) (l/tv w (i32 a)) (l/tv w (i32 b))))}))
+              g1 (igep '(struct ptr) td 0 0)
+              g2 (igep '(struct ptr ptr i32 ptr ptr) g1 0 4)
+              g3 (igep '(struct ptr ptr) g2 0 0)]
+          (store! priority g3)))
+      (let [dep-arr (emit-task-dependencies! deps)
+            n-deps (ir/c-int 'i32 (count deps))]
+        (when (and if-cond (not merged-if0?))
+          (cfg/split-bb! outer-fn true "if.end")
+          (let [[then-ip else-ip] (if-then-else! outer-fn if-cond (cfg/ip))]
+            (cfg/restore-ip! else-ip)
+            (when dep-arr
+              (runtime-call! "__kmpc_omp_wait_deps" [ident tid n-deps dep-arr (ir/c-int 'i32 0) (ir/c-null 'ptr)] nil))
+            (runtime-call! "__kmpc_omp_task_begin_if0" [ident tid td] nil)
+            (binding [l/*cur-loc* nil]
+              (l/call-value! (ir/c-global 'ptr fname) (list 'fn 'void (:params @nf)) (if shareds? [tid td] [tid]) {}))
+            (runtime-call! "__kmpc_omp_task_complete_if0" [ident tid td] nil)
+            (cfg/restore-ip! then-ip)))
+        (if dep-arr
+          (runtime-call! "__kmpc_omp_task_with_deps" [ident tid td n-deps dep-arr (ir/c-int 'i32 0) (ir/c-null 'ptr)] nil)
+          (runtime-call! "__kmpc_omp_task" [ident tid td] nil)))
+      (cfg/erase! (cfg/block-containing outer-fn (:id call)) (:id call))))
+  ;; the shareds loaded at the start of the task's entry, the struct argument's uses made the load's
+  (when shareds?
+    (binding [l/*fn* nf l/*cur-loc* nil]
+      (let [arg (second (:args @nf))
+            uses (vec (region-uses (:blocks @nf) arg))
+            ld (cfg/with-ip [task-alloca (cfg/first-id task-alloca)] (load! 'ptr arg nil))]
+        (replace-uses! uses arg ld))))
+  (doseq [v (reverse to-be-deleted)]
+    (let [[fr b] (or (some (fn [fr] (some (fn [b] (when (cfg/index-of b (:id v)) [fr b])) (:blocks @fr))) [outer-fn nf])
+                     (fail "an OpenMP modeling instruction not found"))]
+      (l/set-name! fr (:id v) "")
+      (cfg/erase! b (:id v))))))
+
+(defn create-task!
+  "createTask: the ident, the block split into task.alloca, task.body and task.exit (the builder's block branching through
+  them), the body by `body-gen` (alloca point, code point, the exit block), the thread id's modeling value global.tid (an alloca
+  and its load at the alloca point, its use in task.alloca) excluded from the shareds, the region registered for finalize()
+  with the post-outline callback. The point at task.exit's start."
+  [{:keys [alloca-ip body-gen tied? final if-cond deps mergeable? event priority]}]
+  (when (target-device?) (orefuse "createTask on the target device"))
+  (let [outer-fn l/*fn*
+        ident (ident! (srcloc!) 0 0)
+        exit (cfg/split-bb! outer-fn true "task.exit")
+        body (cfg/split-bb! outer-fn true "task.body")
+        talloca (cfg/split-bb! outer-fn true "task.alloca")
+        talloca-ip [talloca (cfg/first-id talloca)]
+        _ (body-gen talloca-ip [body (cfg/first-id body)] [exit])
+        ;; createFakeIntVal(Builder, AllocaIP, ToBeDeleted, TaskAllocaIP, "global.tid", false)
+        _ (cfg/restore-ip! alloca-ip)
+        addr (alloca! 'i32 "global.tid.addr")
+        val (load! 'i32 addr "global.tid.val")
+        _ (cfg/restore-ip! talloca-ip)
+        use (bin! 'add val (ir/c-int 'i32 10) nil [])
+        oi {:outer-fn outer-fn :outer-alloc-bb (first alloca-ip) :entry talloca :exit exit :exclude [val]
+            :ident ident :tied? tied? :final final :if-cond if-cond :deps deps :mergeable? mergeable? :event event
+            :priority priority :task-alloca talloca :to-be-deleted [addr val use]}]
+    (add-outline! (assoc oi :post-outline (fn [nf x] (task-post-outline! oi nf x))))
+    (cfg/restore-ip! [exit (cfg/first-id exit)])
+    (cfg/ip)))
+
+(defn create-taskgroup!
+  "createTaskgroup: __kmpc_taskgroup(ident, thread id), the block split (taskgroup.exit), the body by `body-gen` (alloca point,
+  code point), __kmpc_end_taskgroup at taskgroup.exit's end."
+  [alloca-ip dealloc body-gen]
+  (let [ident (ident! (srcloc!) 0 0)
+        tid (thread-id! ident)]
+    (runtime-call! "__kmpc_taskgroup" [ident tid] nil)
+    (let [exit (cfg/split-bb! l/*fn* true "taskgroup.exit")]
+      (body-gen alloca-ip (cfg/ip) dealloc)
+      (cfg/set-ip-end! exit)
+      (runtime-call! "__kmpc_end_taskgroup" [ident tid] nil)
+      (cfg/ip))))
