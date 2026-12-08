@@ -63,6 +63,12 @@
 
 (defn- tv [h t] (b/type-value (:p h) t))
 
+(defn- full-mode?
+  "Whether the printer prints mode :full (the original text with its layer): asm's nested-written? is nil canonically and a
+  boolean in :full (doc/mlir/ASM-API.md)."
+  [q]
+  (some? (a/nested-written? q)))
+
 (defn- fail
   "emitError() << MSG (with emitError: the region builder's error at the op's location, parseNamedStructuredOpRegion's
   `parser.emitError(loc)`), or llvm_unreachable(MSG) without: refused alike (see the namespace's doc)."
@@ -577,8 +583,11 @@
     (when (some (fn [[k]] (not (some #{k} elided))) attrs)
       (a/print-string q " attrs = ")
       (a/print-optional-attr-dict q attrs elided))
+    ;; `if (!getRegion().empty())`: canonically an empty region is left out (MLIR's own print, which does not read back:
+    ;; GenericOp::parse requires the region; only invalid IR has none, which MLIR prints generic); in mode :full the region
+    ;; was written (`{ }`, the parser requires it) and is printed back (DECISION E2-7)
     (let [r (first (a/op-regions op))]
-      (when-not (b/region-empty? r)
+      (when (or (not (b/region-empty? r)) (full-mode? q))
         (a/print-string q " ")
         (a/print-region q r)))
     (when (seq (a/op-result-types op)) (a/print-optional-arrow-type-list q (a/op-result-types op)))))
@@ -714,24 +723,30 @@
   (a/print-string q ") ")
   (a/print-region q region false))
 
+;; An empty region (MapOp::parse and ReduceOp::parse drop the short form's payload when there are no operands: `if
+;; (!result.operands.empty()) addBodyWithPayloadOp(...) else result.addRegion()`): C++'s printer dereferences it (getBody()
+;; of no block, undefined); E2 prints no body, neither form (DECISION E2-8). MLIR prints such an op generic, as it fails
+;; verification ("expected 1 or more operands").
 (defn- map-print [q op]
   (let [region (first (a/op-regions op))
-        short? (and (can-use-short-form? region false false) (built-body? region))
+        empty-body? (b/region-empty? region)
+        short? (and (not empty-body?) (can-use-short-form? region false false) (built-body? region))
         operands (vec (a/op-operands op)) types (vec (a/op-operand-types op)) n (max 0 (dec (count operands)))]
     (when short? (print-short-form q (first (b/block-ops (b/entry-block region)))))
     (print-common-structured-op-parts q (subvec operands 0 n) (subvec types 0 n) (subvec operands n) (subvec types n))
     (a/print-optional-attr-dict q (a/op-attrs op))
-    (when-not short? (print-long-region q region))))
+    (when-not (or short? empty-body?) (print-long-region q region))))
 
 (defn- reduce-print [q op]
   (let [region (first (a/op-regions op))
-        short? (and (can-use-short-form? region true true) (built-body? region))
+        empty-body? (b/region-empty? region)
+        short? (and (not empty-body?) (can-use-short-form? region true true) (built-body? region))
         operands (vec (a/op-operands op)) types (vec (a/op-operand-types op)) n (quot (count operands) 2)]
     (when short? (print-short-form q (first (b/block-ops (b/entry-block region)))))
     (print-common-structured-op-parts q (subvec operands 0 n) (subvec types 0 n) (subvec operands n) (subvec types n))
     (print-dense-i64-array-attr q "dimensions" (a/op-attr op "dimensions"))
     (a/print-optional-attr-dict q (a/op-attrs op) ["dimensions"])
-    (when-not short? (print-long-region q region))))
+    (when-not (or short? empty-body?) (print-long-region q region))))
 
 (defn- build-identity-region
   ";; LinalgOps.cpp: buildIdentityRegion (buildGenericRegion): an argument per operand, linalg.yield of the first."
