@@ -220,7 +220,9 @@ refusals, 0 unread; N 7 agree, 64 clean, 1 unread; C 6 matched, 1,904 none, 40 n
 before), 450 unread; 0 false positives; the seven controls fail. The merged reader reads IR/enum-attr-roundtrip.mlir#0's
 test.op_with_enum_prop_attr_form_always, whose property is written in its enum's attribute form (`#test<enum first>`): the
 property check takes it (EnumPropWithAttrForm's conversion, EnumAttr.td:631-644), which a first run on the merge refused
-(`:property`).
+(`:property`). The same tree without M3 (the coordinator's record at mlir2-1208 01a2c9a45): A 240 match, 76 refused, 4 unread;
+B 4,548 clean, 946 clean with refusals (that `:property` one among them); B2 716 clean, 332 with refusals; C 502 none with
+refusals; 0 false positives.
 
 ## 4. Decisions
 

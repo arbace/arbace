@@ -323,6 +323,18 @@ K's check (re-recorded; plain run byte for byte): A 309 match, 6 refused, 5 unre
 controls fail (doc/mlir/VERIFY-ODS.md §3, M3). `preds cases` and `preds test` re-recorded (PREDS.md §8: 626 leaves, 617 with
 both values).
 
+**On mlir2-1208 89a108b3f merged** (53c87e7d9, D5's reads, then the coordinator's OK'd head with L6; `mlir2-M-verify`
+after `62aa38d95`). Recorded (652 s, 2.43 GiB): expects 1,821 pass, 245 fail, 3 refused, 0 custom, 654 left; valid 4,707
+pass, 0 fail, 0 custom (19 pass with an op the ODS half refused); the plain run ok, the 9 controls failing (602 s, 2.47 GiB); the classes 654 left-to-passes, 195 not-ported, 42
+op-verifier, 3 reader-diverges, 3 ods-refused, 3 ods-invariants, 2 verifier-self-test. Against M3 on e3bde2a86 the moves are
+the merged reader's: the 6 `:custom-not-ported` sections read now, 5 pass (Linalg/transform-ops-invalid.mlir#14,
+transform-tile-and-fuse-pack-unpack.mlir#2, Vector/invalid.mlir#234, IR/enum-attr-roundtrip.mlir#0, IR/properties.mlir#0) and
+1 is `:left` (Linalg/scalable-pack-consumer-fusion.mlir#3); valid's 3 custom pass. Vector/invalid.mlir#234 passes by 633-M17
+(before it, a first record on the merge gave the use's type mismatch first, `:ods-invariants`); IR/enum-attr-roundtrip.mlir#0
+passes without a refusal by EnumPropWithAttrForm's attribute form (VERIFY-ODS.md §3). The unit cases 79 of 79 (`format-types-before-operands` added);
+roundtrip ok on the merge of 53c87e7d9 (core 8,886, conversion 782 of 785, samples 10; 239 s, 2.32 GiB; L6 changes only the
+bytecode's files and the oracle's).
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
