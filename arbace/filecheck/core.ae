@@ -902,18 +902,50 @@
               (emplace! diags {:k :note :note msg :range range})
               (print-message (first range) :note msg [range]))))))))
 
-(defn- match-distance ^long [p ^R buf]
-  (let [^String ex (if (and (:fixed p) (not (r-empty? (:fixed p)))) (r-str (:fixed p)) (:regex p))
-        pre (r-sub buf 0 (.length ex))
-        nl (r-find pre "\n")
-        pre (if (== nl NPOS) pre (r-take pre nl))]
-    (sm/edit-distance (r-str pre) ex true 0)))
-
-(defn- print-fuzzy-match [p ^R buf diags]
+(defn- print-fuzzy-match
+  "printFuzzyMatch. Each candidate's distance is computeMatchDistance's (the edit distance of ex, the fixed string or else
+  the regex text, from the candidate's prefix: up to ex's length, cut at a newline), but a candidate is measured only
+  when it could win: a candidate replaces the best only when its quality is lower, and the bag distance of its prefix
+  (the characters ex lacks or has in excess, counted as the prefix slides) is a lower bound of its edit distance, so one
+  whose bound already reaches the best quality is passed over. The same best, the same quality."
+  [p ^R buf diags]
   (let [flen (if (:fixed p) (r-len (:fixed p)) 0) rlen (if (:regex p) (.length ^String (:regex p)) 0)
         lim (min 4096 (r-len buf))]
     (when-not (< (* 4096 2048) (* lim (max flen rlen)))
-      (let [[best quality]
+      (let [^String ex (if (and (:fixed p) (not (r-empty? (:fixed p)))) (r-str (:fixed p)) (:regex p))
+            n (.length ex)
+            ^String s (.-s buf) b (long (.-b buf)) e (long (.-e buf))
+            ex-bytes (loop [k 0] (cond (== k n) true (> (int (.charAt ex k)) 255) false :else (recur (inc k))))
+            ;; diff[c]: the window's count of c less ex's; st: 0 L, 1 R (the window [L, R), the last prefix), 2 pos and
+            ;; 3 neg (the sums of the positive and negative diffs), 4 the next newline at or after L (or e), 5 a char
+            ;; above 255 met (no bound then)
+            diff (long-array 256)
+            st (long-array [b b 0 n -1 (if ex-bytes 0 1)])
+            _ (when ex-bytes (dotimes [k n] (let [c (int (.charAt ex k))] (aset diff c (dec (aget diff c))))))
+            prefix-end (fn ^long [^long a]
+                         (when (< (aget st 4) a)
+                           (let [j (long (.indexOf s (int 10) (int a) (int e)))] (aset st 4 (if (neg? j) e j))))
+                         (min (+ a n) e (aget st 4)))
+            bound (fn ^long [^long a ^long r]                ;; slide the window to [a, r), its bag distance
+                    (loop [l (aget st 0)]
+                      (when (< l (min a (aget st 1)))
+                        (let [c (int (.charAt s (int l))) d (aget diff c)]
+                          (if (pos? d) (aset st 2 (dec (aget st 2))) (aset st 3 (inc (aget st 3))))
+                          (aset diff c (dec d))
+                          (recur (inc l)))))
+                    (aset st 0 a)
+                    (loop [k (max a (aget st 1))]
+                      (if (< k r)
+                        (let [c (int (.charAt s (int k)))]
+                          (if (> c 255)
+                            (do (aset st 5 1) (aset st 1 r))
+                            (let [d (aget diff c)]
+                              (if (neg? d) (aset st 3 (dec (aget st 3))) (aset st 2 (inc (aget st 2))))
+                              (aset diff c (inc d))
+                              (recur (inc k)))))
+                        (aset st 1 r)))
+                    (max (aget st 2) (aget st 3)))
+            [best quality]
             (loop [i 0 nlines 0 best NPOS bq 0.0]
               (if (== i lim)
                 [best bq]
@@ -921,10 +953,17 @@
                       nlines (if (== c 10) (inc nlines) nlines)]
                   (if (or (== c 32) (== c 9))
                     (recur (inc i) nlines best bq)
-                    (let [q (+ (double (match-distance p (r-drop buf i))) (/ nlines 100.0))]
-                      (if (or (< q bq) (== best NPOS))
-                        (recur (inc i) nlines i q)
-                        (recur (inc i) nlines best bq)))))))]
+                    (let [a (+ b i)
+                          r (prefix-end a)
+                          lb (if (zero? (aget st 5)) (bound a r) 0)]
+                      (if (and (not= best NPOS) (zero? (aget st 5)) (>= (+ (double lb) (/ nlines 100.0)) bq))
+                        (recur (inc i) nlines best bq)
+                        (let [pre (.substring s (int a) (int r))
+                              q (+ (double (if (zero? (aget st 5)) (sm/edit-distance-bytes pre ex) (sm/edit-distance pre ex true 0)))
+                                   (/ nlines 100.0))]
+                          (if (or (< q bq) (== best NPOS))
+                            (recur (inc i) nlines i q)
+                            (recur (inc i) nlines best bq)))))))))]
         (when (and (not (zero? (long best))) (not= best NPOS) (< (double quality) 50.0))
           (let [loc (+ (r-ptr buf) (long best))]
             (when diags (emplace! diags {:k :fuzzy :range [loc loc]}))
