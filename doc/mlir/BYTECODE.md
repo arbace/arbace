@@ -160,7 +160,16 @@ changed). Each fails as it must; each paired check passes.
 
 - Quant's custom encodings (QuantDialectBytecode.td: no row of the corpora has one).
 - LLVM's encodings checked against MLIR's own bytes: no `.mlirbc` of the pin carries one and the VM has no mlir-opt (§9).
-- Native properties' bytecode encodings (`writeToMlirBytecode` of ODS's Property classes).
+- Native properties' bytecode encodings (`writeToMlirBytecode` of ODS's Property classes; 3 core-tier rows:
+  llvm.getelementptr's GEPNoWrapFlagsProp, test.with_properties, test.using_int_property_with_worse_bytecode). Not started
+  by L2. What it needs: the properties' code is not in `mlir/ods.edn` (its `:properties` hold a name and a constraint), so a
+  table like `mlir/bytecode-llvm.edn` from the op records (`arbace.asm.tablegen`: each property's `writeToMlirBytecode`,
+  `readFromMlirBytecode`, `convertToAttribute`, `defaultValue`, the storage type); OpDefinitionsGen.cpp's order
+  (`genPropertiesSupport`: the attributes by name, then the properties as declared, then the segment sizes; the legacy
+  segment index as now); each snippet kind interpreted (IntProp's varint, StringProp's owned string, BoolProp and UnitProp's
+  bool, ArrayProp's list, EnumProp's varint, `writeMlirBytecodeWithConvertToAttribute`'s attribute) between the property's
+  attribute form (what the generic syntax and the forms hold) and its storage; and the normal form filling an absent
+  property with its default, as MLIR's storage does (a GEP read from text has noWrapFlags = none).
 - The test dialect's DenseElementTypeInterface type, resources and custom location.
 - The canonical prints of D's engine: VersionedProperties' custom printer, the complex dense element `(a,b)`.
 - The passes of the RUN lines (`-test-bytecode-roundtrip`, `-test-verify-uselistorder`, `-canonicalize`, lazy loading's pipeline).
