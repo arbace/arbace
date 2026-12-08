@@ -2173,6 +2173,23 @@ covers what.
   `parseNamedValueList(WithVariadicity)` and `parseAttributesOp` with their printers; `mlir/test/lit.cfg.py`'s configuration as
   data; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+- `arbace/repr/mlir/bytecode.ae`, `bytecode_io.ae`, `bytecode_td.ae`, `bytecode_builtin.ae`, `bytecode_read.ae`,
+  `bytecode_write.ae`, `bytecode_dialects.ae` and `bytecode_apfloat.ae` (`arbace.repr.mlir.bytecode` and its parts: MLIR's bytecode,
+  ML7, queue 633 track L, doc/mlir/BYTECODE.md), `bin/lib/repr-mlir/bytecode.bash`, `test/mlir/controls-bytecode.edn`,
+  `test/mlir/divergences-bytecode.edn` and `test/mlir/bytecode-results.edn`: ports of `mlir/include/mlir/Bytecode/Encoding.h`
+  and `BytecodeImplementation.h` (`readSparseArray`, `writeSparseArray`), `mlir/lib/Bytecode/Reader/BytecodeReader.cpp` (with
+  its error messages), `mlir/lib/Bytecode/Writer/BytecodeWriter.cpp` and `IRNumbering.cpp`, `mlir/lib/IR/BuiltinDialectBytecode.cpp`,
+  `mlir/lib/IR/AttributeDetail.h` (`getKey`), `BuiltinAttributes.cpp` (`DenseArrayAttr::verify`), `MLIRContext.cpp`
+  (`UnregisteredOpModel::populateInherentAttrs`), `mlir/lib/IR/AsmPrinter.cpp` (`printDenseElementsAttrImpl`,
+  `printDenseIntElement`, `printDenseArrayAttr`, `printFloatValue`, `FallbackAsmResourceMap`), `mlir/lib/AsmParser/Parser.cpp`
+  (`ParsedResourceEntry::getKind`), `mlir/tools/mlir-tblgen/BytecodeDialectGen.cpp` (its reading of the records) and
+  `OpDefinitionsGen.cpp` (`genPropertiesSupportForBytecode`, `populateInherentAttrs`' segment sizes),
+  `mlir/test/lib/Dialect/Test/TestDialectInterfaces.cpp`, `TestOpDefs.cpp` and `TestDialect.cpp` (the test dialect's bytecode
+  interface and versioned properties), `llvm/lib/Support/APFloat.cpp` and `APInt.cpp` (the float semantics, bit patterns,
+  `toString`, rounding) and of lit's RUN-line semantics (`llvm/utils/lit`); `mlir/bytecode-builtin.edn` is generated from the
+  pinned `mlir/include/mlir/IR/BuiltinDialectBytecode.td` (its C++ snippets are the LLVM Project's text); all from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the
+  LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
   MLIR's `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), its 22 format templates copied verbatim, with the parts of the LLVM Project it
@@ -2265,6 +2282,21 @@ covers what.
   values of `llvm/include/llvm/BinaryFormat/Dwarf.def` and `llvm/lib/BinaryFormat/Dwarf.cpp`, extracted from the same tarball.
   These, `test/mlir/controls-attrs.edn` and `test/mlir/attrs-results.edn` (texts and symbol names from `mlir/test`) are under the
   Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `bin/lib/repr-mlir/attrs.bash` is Arbace's own.
+- `go/arbace/mliri.ae` and `go/arbace/mliri/` (mliri, MLIR's interpreter at the program's own level, doc/mlir/MLIRI.md; ML8,
+  queue 633, track N): written after the LLVM Project's `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`):
+  `runtime.go`'s runtime utilities port `mlir/lib/ExecutionEngine/CRunnerUtils.cpp`, `RunnerUtils.cpp` and their headers
+  `mlir/include/mlir/ExecutionEngine/CRunnerUtils.h` and `RunnerUtils.h` (printMemref's layout, MemRefDataPrinter, verifyMemRef,
+  the print functions) and `mlir/lib/ExecutionEngine/Float16bits.cpp`'s printing of f16 and bf16; `ops_vector.go`'s vector.print
+  follows `mlir/lib/Conversion/VectorToSCF/VectorToSCF.cpp` (DecomposePrintOpConversion) and
+  `mlir/lib/Conversion/VectorToLLVM/ConvertVectorToLLVM.cpp` (VectorPrintOpConversion); `ops_math.go`'s complex.pow ports
+  `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`'s powOpConversionImpl; `ops_linalg.go` restates the indexing maps
+  and index attributes of `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`'s mmt4d and convolutions and follows
+  `LinalgRelayoutOps.td`'s pack and unpack; `interp.go`'s entry and its result's print
+  follow `mlir/lib/ExecutionEngine/JitRunner.cpp`; `parse.go` and `print.go` follow repr/mlir's generic print
+  (`arbace/repr/mlir/print.ae`, Arbace's own after `mlir/lib/IR/AsmPrinter.cpp`); no code copied. These are under the Apache License
+  2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `test/mlir/mliri-driver/`, `arbace/mlir/mliri.ae`,
+  `bin/lib/repr-mlir/eval.bash` and `test/mlir/{mliri-files.txt,divergences-eval.edn,controls-eval.edn}` are Arbace's own, and
+  `test/mlir/eval-results.edn` and `eval-beside.edn` name files of `mlir/test` (data).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
