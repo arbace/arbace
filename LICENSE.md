@@ -2364,6 +2364,15 @@ covers what.
   pin (setArmVectorLength's length check and message), and `arbace/repr/mlir/apfloat.ae`'s `convert-nan` (N3) follows
   `llvm/lib/Support/APFloat.cpp`'s IEEEFloat::convert, makeQuiet and isSignaling; no code copied. Under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below).
+- `go/arbace/mliri/ops_complex.ae` (queue 633, N4) ports, at the same pin, `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`
+  (every complex op's pattern: computeAbs, the trigonometric building blocks, exp, expm1 with cephes' cosm1 coefficients, log,
+  log1p, mul, sqrt, rsqrt, sign, tan and tanh, atan2, pow and powi) and `mlir/lib/Conversion/ComplexCommon/DivisionConverter.cpp`
+  (the algebraic division and Smith's range reduction); `go/arbace/mliri/ops_sve.ae` (N4) follows
+  `mlir/include/mlir/Dialect/ArmSVE/IR/ArmSVE.td`'s masked arithmetic and `mlir/include/mlir/Dialect/Vector/IR/VectorOps.td`'s
+  vector.scalable.extract and insert; `go/arbace/mliri/ops_tosa.ae` (N4) follows `mlir/lib/Conversion/TosaToLinalg/TosaToLinalgNamed.cpp`'s
+  MaxPool2dConverter, and `go/arbace/mliri/ops_async.ae` (N4) `mlir/lib/Dialect/Async/Transforms/AsyncToAsyncRuntime.cpp` and
+  `mlir/lib/ExecutionEngine/AsyncRuntime.cpp`'s semantics; no code copied. Under the Apache License 2.0 with the LLVM Exceptions
+  (section "LLVM (clang)" below); `test/mlir/mliri-own/complex.mlir` is Arbace's own.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
