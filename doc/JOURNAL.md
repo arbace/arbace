@@ -38728,3 +38728,116 @@ copied caches' module lists first named the finisher's worktree; core-consts mat
 it found neither file and the key was refused as before. With the lists rewritten to this worktree's paths, it exported. Kit
 s33's own run, at 64700aef6 with `mem/mod.rs` alone, is the control: it refused the key. Not rerun: pack-compare-test, rind-test
 and auto-test, which neither read core-build.bash nor run lib-export; no unit test covers lib_export.
+
+## 2026-12-08: Rust at 100/100/100: std's, vectors' and threads' records (branches rust-record-vectors-1207, rust-record-threads-1208, rust-records-1208)
+
+The goal's Rust half ("100% for rust independence", the user 2026-12-03) closed with the last two samples' C1-C7 rows own.
+- **The fronts.** The Mac's 632 measured the threads front with `RF11_GOMEMLIMIT` at about 80% of the cgroup's cap (40960MiB,
+  8 procs): 1h53m00s against 6h34m on 12-07, user CPU 18,065 s, peak 40.76 GB; the front is GC-bound and interpreted (RF14a
+  compiles it, after the milestone). Its N 13 were one cause: `mono.ae`'s `vtable-instance` returned a FnOnce closure's body for
+  its `dyn FnOnce` vtable entry, where rustc's `resolve_for_vtable` makes a VTableShim, so the 13 `spawn_unchecked::{closure#1}`
+  `call_once` shims were never collected natively (fix `mac/rust-threads-callonce` c084e662a; the front `600-front-threads-s33-4`
+  3b4f92440 at N 0, 2h11m33s; its kit `600-c6-trees-s33-4` 42c31769b). Vectors' front (the host's s33-2) was already at N 0.
+- **The records** (`.tmp/runs/rust-c6-record.sh TREE KIT BASE --only NAME`, FRONT_DIR, RUN_MODE=pairs: `bin/rsi check` eval
+  and `--aot`, each with pinned std and own std): vectors cd676f57b (4 of 4 runs pass, C1-C7 own; independence 0.9332 to
+  0.9668); threads 78cde903d in a worktree at c084e662a (pinned eval 12:45:50-13:00:00, own eval to 13:01:27, pinned AOT
+  13:02:00-13:25:35, own AOT to 13:26:27; its own-std record files new at that base, which predates std's record 000523844).
+- **The union** rust-records-1208 bcbab4609: threads' line merged with vectors', the ten test/rust record conflicts resolved by
+  row union (each file's rows sorted by ID, threads' rows taken from ours, the rest theirs), `test/crops/scores.edn` recorded
+  again: Rust independence 1.0000, eval and AOT 1.0000; `bin/crops-score --judge --strict` 0 problems, `bin/records-check` 9
+  pairs, 0 problems.
+
+## 2026-12-08: the milestone line's final merges, its gate build at be3d7933 and the essential light checks (branch jb5-host-1208)
+
+- **A pre-gate stopped.** With two lock slots free (the user: "start something valuable"), an essential gate ran on `next` at
+  fe751bc2e from 12:18 to bank passes. 622's host agent then re-recorded `jdk/edge.edn` (`bin/j2g-edge update --jvm`, 1a912ce2c:
+  its own recorder stopped on ResourceBundle clearCache's `:method-order`, the tool's documented remedy; the own record is then
+  equal). That moved `gate_key` from 321c57ec to be3d7933: **jdk/edge.edn is in gate_key**; my reading that it was excluded was
+  wrong (bin/lib/version.bash's exclusions at lines 121 and 193 are the runtime key's). The pre-gate was stopped by explicit PIDs
+  (its passes kept in the store).
+- **The user's decision** (2026-12-08 ~15:40 UTC): queue 622 (JB5) stays in the milestone, against my recommendation to ship
+  without it, with its compiled rows, JB5Own's golden review and the sources fix before the gate.
+- **The merges:** 82f7be0a4 (mac/629-d625-prepared, which carries the RISC-V line's head 3d39283b4 and D625's five commits),
+  1a0bda631 (mac/rust-records-1208); doc/JOURNAL.md, append-only, kept both sides each time (no line of either side lost).
+  `next` fast-forwarded to 1a0bda631; `bin/arbace-go --gate-build` there at be3d7933 from 15:15: 13,179 s (the test build
+  4,696 s of it; j2g's runs 1,420 s and the tests' third pass), into `.tmp/gate-exe/be3d7933e0b62a1d2e18`.
+- **622's light items** (agent, b017cc31c, bf918df05, c0ac0c4b7; no build input touched):
+  - JB5Own's golden file `test/java/jls/JB5Own.out` (3,854 bytes, the reference JDK's run, digest equal to t08762's recorded
+    `:out`) and its JCV2 review in `test/java/jls/golden.edn`, one row a line, each against the program and jdk26u's javadoc
+    and code: 23 `:api`, 25 `:api :jdk`, 18 `:jls :api`, 2 `:jls :api :jdk`; t08762's verdict `:stdout` to `:golden`. Line 49
+    (getBundle's `newBundle` calls) follows the JDK's `findBundle`, which loads each candidate's parents first (root first),
+    not the order of getBundle's javadoc table: jrt follows the JDK, the row says so.
+  - `bin/java-check`'s `record_sources` read only `WrappedJavaFileObject[PATH]`; since queue 549 (e4eb18900, 2026-11-23) javac
+    on Arbace's file manager is a trusted BaseFileManager and `-verbose` prints `[parsing started PATH]`, so every test came
+    out "not made". It reads both forms now (a bare line only when it names a `.java` file); t08323's row re-made equal, a
+    negative control of made-up lines makes none; t08762's own row recorded. Java's independence back to 1.00 from 0.70.
+- **Two essential steps failed on the line before the gate** (found by running the light steps by hand): `claude-md` (the RISC-V
+  line's rv64i script libraries, Go form and weekly steps rv64i-goroot and rv64i-torture unnamed in CLAUDE.md) and `caches-table`
+  (`.tmp/rv64i`, `.tmp/rv64i-torture`, `.tmp/guest-goroot` without a row). Fixed in 7f16cd02c (CLAUDE.md: fifteen REAP rows and
+  crops; the build's measured time in place of "about 8 minutes"; the controls of test/docs/claude-md-test.bash moved to the
+  fifteen-crop text) and a8f5ac75c. markers, check-makefile, records-check and provenance-check pass.
+- **Disk:** the build left 24 GB free; `bin/gate --prune --cheap` (the caches' table, Go's build cache least recently used, no
+  Go build running) removed 11.2 GiB.
+
+## 2026-12-08: the user's foundation concepts, the core survey and the crops to come
+
+- **The concepts** (the user, 2026-12-08, to be refined step by step, "nothing to do in hurry"): the crops become read and print
+  modules, preferably attached dynamically to the single REPL runtime; eval and AOT work on the definitive Arbace language, crop
+  agnostic as far as possible, one data structure for a program from possibly mixed sources. The many crops are for a deep
+  understanding of paradigms. The readers are the main takeaway; the printers matter for funding (transpilation). Sequence: the
+  crops completed, the kernel-demo, a "great-great milestone", then the refocus: the common representation, speed and space,
+  the bridges between the core and the crops' native formats.
+- **The survey:** doc/CORE-SURVEY.md (branch core-survey-1208 8f207b660, merged f0075d89b), published to the user as a page:
+  24 proposals CRS1-CRS24, stages CR0-CR12. Today Java forms are special forms, Go's and C's forms macros (goi, ci), and no two
+  foreign crops are mixed in one program (test/programs/mixed links three trees).
+- **Decided** (the user, 2026-12-08 ~17:10-17:30 UTC; doc/CORE-SURVEY.md, "Decided"): CRS1 (c), a multi-level core; CRS2 (b), its
+  kernel in MLIR's generic op/region shape as Clojure data, borrowed, probably not identical to MLIR, so MLIR's forms stay
+  MLIR's. MLIR, JavaScript and JVM class files all count as crops. The tag of this milestone is pushed and the journal reset
+  without waiting for the user when the gate passes.
+- **The nine modules** of jdk26slim (= alliin's corpus: java.base, java.compiler, jdk.compiler, jdk.internal.opt, jdk.jartool,
+  jdk.jdeps, jdk.jlink, jdk.unsupported, jdk.zipfs) are to be supported well on Arbace, except parts that make no sense (the
+  user, 2026-12-08), each such part a by-design class by the user's decision. Measured today: all nine read as Java forms;
+  java.base 2,471 of its 3,181 sources on the runtime, 96.1% of its API's members (JB5); jdk.compiler and java.compiler as javac
+  on Arbace; jdk.zipfs 12 of 14 in the runtime's world; jar, javap, jdeps, jlink, jmod and jdk.unsupported read only.
+
+## 2026-12-08: MLIR's queue 633 (VM): the user's rulings, the oracle run and its pack
+
+Branches on mac, not merged (the row lands after this milestone): `mlir2-1208` (integration), `mlir2-row` (ML11, the REAP row,
+write-ahead, doc/mlir/ROW.md). The user's rulings: **633-S5 (a)** `arith.remf` on the small floats not generated (the pin
+contradicts itself: ArithToAPFloat.cpp:528 lowers it to IEEE `remainder`, ArithOps.td:1337 and the folder use fmod); **633-D11
+(a)** read's `:expects-errors` (455) and `:left-to-passes` (677) n/a; **633-D13 (a)** print's `:other-tools`, `:pass-pipeline`,
+`:tool-cli` and the runner's `:asserts` n/a. The user ran the oracle bundle v2 (sha256 f17ae327…cb33) on macOS with Homebrew
+LLVM 23.1.7's mlir-opt: 7,523 cases in 200 s, results `mlir-oracle-results.tar.xz` (sha256 13995614…803e), pinned on
+mlir2-1208 a734cb112; before classing, canonical 5,739 pass / 152 fail, generic 3,433 / 2,456 (judge gaps first), bytecode
+687 / 4,697 (location bytes first). **633-G1** (where the results live), decided by me on the oracle tier's precedent: a pack
+`mlir-oracle-results-llvm-23.1.7` on `oracle-packs` f3601fb77 (`bin/oracle-records`), the pin in test/mlir/records/.
+
+## 2026-12-08: alliin harvested (JV5's capture half; branch alliin-harvest-1208, merged b3472322c)
+
+The user (2026-12-08): the class files crop's read is decompilation, with prior art in /root/alliin, "a pathfinder for arbace";
+only the decompiler is ported (the recompiler is javac, Cloiure Clojure); "the value is to be preserved in arbace": the user
+keeps a private backup and retires /root/alliin and /root/jdk26slim, which nothing here touches. A read-only review
+(.tmp/alliin-review/REPORT.md) found: the distinctive code is the decompiler (1,564 commits; the stripped Vineflower baseline
+8a6f8dad, 273 files, 64,034 lines, to 281 files, 119,477 lines, with the `.clj` emitter's 23,949); jdk26slim was a reference,
+not a base (alliin always ran on jdk26u's image; jdk26slim gave the recompiler's sources on 2026-08-31, 8bc1e6ba, and the
+nine-module corpus list); the recompiler's code generation is javac's (equiv 12,829 of 12,829) with one language relaxation
+(53657fbe: unreported checked exceptions accepted, for Clojure's proxies) and features removed (a78576d1); Cloiure is Clojure
+2cea6925 renamed and trimmed, its classes numbered per sibling (ae5014cc) and gensym per form (c8013af6).
+
+The capture, at alliin's main `6b82f937bb728f197f90b6e16c66774d126f4c80` (2026-09-21), read-only (git archive, ls-tree,
+cat-file, log, show; cp of .git/filter-repo):
+- `jvm/alliin/alliin-decompiler-6b82f937.tar.xz` (527,344 bytes, sha256 8b9fa07a…, the seed's tar conventions) holds
+  `src/alliin.decompiler`'s 281 files: 281 of 281 equal to the pin by blob id (checked again by the main session).
+- `doc/jvm/alliin/`: alliin's docs, CLAUDE.md, README and LICENSE unchanged (158 files), its filter-repo maps (the docs cite
+  pre-rewrite hashes), the harness and build text as `alliin-harness-6b82f937.tar.xz` (107 files).
+- `test/jvm/alliin/`: the ambiguity probes as data (32 at the pin; 29 with 2026-08-31's verdicts, 19/1/9), the repros, the
+  corpora's definitions and baselines, the recorded results with their lines (alliin's build one commit behind its sources;
+  cljround's 117/117 a claim, not a record).
+- `jvm/alliin/provenance.edn` accounts for all 1,247 paths of alliin's tree; LICENSE.md gains the decompiler's Apache-2.0 section
+  with alliin's LICENSE:207-230 verbatim.
+- Vineflower's revision of the baseline, recorded nowhere: inferred 1.12.0 (b8273988, 2026-04-29) by Sourcegraph's public search
+  (the 72 options equal, 1.13.0's additions absent), range 2dc69b7f..7aef7f86 exclusive.
+- Not vendored: the recompiler, Cloiure, the launcher, the build and corpus jars (regenerable from named sources). The forms
+  probe: repr/java `read --full` on 6 files (the two largest among them) printed back byte for byte; the 281 as forms are JV5
+  proper, about 12-14 MB. No key moves (jvm/, doc/ and test/jvm/ are under no key's roots). The earlier entries saying jdk26u
+  stays on the host "for /root/alliin" are superseded: it stays for Arbace's own reasons.
