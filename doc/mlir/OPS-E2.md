@@ -64,18 +64,24 @@ generic text mlir-opt prints for them does.
 
 ### The measure
 
-With D's engine merged (mlir2-D-asm at fedea3648, E1's ports at mlir2-E1-ops), `bin/repr-mlir roundtrip --only LIST
-core-tier` over the core tier's sections in five parts (rows in the worktree's `.tmp/e2/measure/`):
+With D's engine merged (mlir2-D-asm at 8fc06947a; E1's ports as merged at 73b77dffd), `bin/repr-mlir roundtrip --only LIST
+core-tier` over the core tier's 9,343 sections in five parts (`.tmp/e2/measure.sh PART` under the memory guard; rows in the
+worktree's `.tmp/e2/measure/`), 2026-12-08T09:36Z-09:39Z, each part under 1.4 GB peak and 22 s:
 
 | part | sections | pass | the rest |
 |---|---|---|---|
-| Dialect/SCF | 591 | 482 | 61 custom-cpp (transform.named_sequence), 35 format-engine (arith.constant's attribute type, arith.addi), 5 expects-errors, 2 canonical-invalid, 6 unclassed (D's assignment list) |
-| Dialect/Affine | 790 | 626 | 125 format-engine (affine.delinearize_index, linearize_index: the engine's `$_self[0]`), 19 expects-errors, 15 custom-cpp, 3 canonical-invalid, 2 custom-directive |
-| Dialect/Linalg | 1,934 | 1,180 | 669 custom-cpp (transform.named_sequence), 42 custom-directive, 28 expects-errors, 11 format-engine, 2 canonical-invalid, 1 custom-syntax, 1 unclassed (E1's vector.outerproduct through a type alias) |
-| the rest of the tier | 6,028 | 3,568 | other tracks' (F's LLVM types, the engine, E1's vector.mask) |
+| Dialect/SCF | 591 | 510 | 61 custom-cpp (transform.named_sequence), 12 format-engine, 6 expects-errors, 2 canonical-invalid |
+| Dialect/Affine | 790 | 669 | 82 format-engine (affine.delinearize_index, linearize_index), 19 expects-errors, 15 custom-cpp, 3 canonical-invalid, 2 custom-directive |
+| Dialect/Linalg | 1,934 | 1,180 | 675 custom-cpp (transform.named_sequence and transform.sequence), 42 custom-directive, 28 expects-errors, 4 format-engine, 3 canonical-invalid, 1 custom-syntax, 1 unclassed (E1's vector.outerproduct through a type alias) |
+| the rest of the tier | 6,028 | 3,646 | other tracks' (F's LLVM types, the engine, E1's vector.mask, the builtin reader's integer range) |
+| the tier | 9,343 | 6,005 | |
+
+With track F's branch merged on trial (mlir2-F-attrs, not kept): SCF 522, Affine 670, Linalg 1,181, Dialect/Linalg/elementwise/
+invalid.mlir#0's message then F's enum parser's, as expected.
 
 Every expected-error of these sections that an E2 parser raises is raised at its line with its message (by hand,
-`.tmp/e2/diagcmp.py`, before track M's judge).
+`.tmp/e2/diagcmp.py`, before track M's judge), in the three directories and in the rest of the tier (Dialect/Func/invalid.mlir's
+affine.for and affine.if).
 
 ## Decisions
 
@@ -122,9 +128,11 @@ canonical-invalid.
 
 ## What is left
 
-- D: `parse-optional-assignment-list` with an empty list (Dialect/SCF/canonicalize.mlir#47, #48, #50-#53); asm's
-  `resolve-operands`' count message (E2's own copy uses 23.1.5's); the generic reader's defaults (the generic text without
-  `fastmath` reads to other forms than the custom text); the canonical print of invalid IR (MLIR prints it generic).
+- D: asm's `resolve-operands`' count message (E2's own copy uses 23.1.5's); the generic reader's defaults (the generic text
+  without `fastmath` reads to other forms than the custom text); the builtin reader's integer range (`buildAttributeAPInt`:
+  `affine.for %i = 1 to 9223372036854775810`, Dialect/Func/invalid.mlir#10, expects `integer constant out of range for
+  attribute`; E2's bound fails on the long instead).
+- Verifiers (track M, asm's `:verify`): the canonical-invalid sections print generic once the ops' verify() is ported.
 - E1: vector.outerproduct through type aliases (Dialect/Linalg/standard.mlir#1).
 - The other RUN lines of these dialects' tests (the CHECK prefixes on the custom print) need mlir-opt's whole printer
   (aliases, the module, the passes): track G's oracle and the passes, not ML4.
