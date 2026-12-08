@@ -59,7 +59,7 @@ case ${1:-} in
       -e "(mlir.runner-check/main \"judge\" \"$mlir_dir/test\" \"$runner_work\" \"$rc_only\" \"$rc_controls\" \"$rc_record\")"
     ;;
   ""|-h|--help)
-    sed -n '4,18p' "$root/bin/lib/repr-mlir/runner.bash" | sed 's/^# \{0,1\}//'
+    sed -n '4,13p' "$root/bin/lib/repr-mlir/runner.bash" | sed 's/^# \{0,1\}//'
     ;;
   *)
     file=$1; shift

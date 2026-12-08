@@ -51,9 +51,10 @@ Run the pipeline's output: no pass is ported. (c) Class the twelve: they run.
 
 ### DECISION 633-R9: the JIT's own options refused by name
 
-`-dump-object-file`, `-object-filename`, `-march`, `-mcpu`, `-mattr`, `--debug-only`, `-link-nested-modules` and
-`-host-supports-jit` are the JIT's (its object code, its target machine, its debug output): a run that gives one is refused
-with the option's name. `-O0`..`-O3` (the same output), `-shared-libs` (the runner utilities are always linked, and every run
+`-dump-object-file`, `-object-filename`, `-march`, `-mcpu`, `-mattr`, `--debug-only` and `-host-supports-jit` are the
+JIT's (its object code, its target machine, its debug output, whether the host can JIT): a run that gives one is refused with
+the option's name, as `-link-nested-modules` (`tools/mlir-runner/mlir-runner.cpp`'s: nested modules linked into the top one
+first; no program here gives it). `-O0`..`-O3` (the same output), `-shared-libs` (the runner utilities are always linked, and every run
 that calls them names them), `-argext-abi-check` (s390x's, under `%if target={{s390x-.*}}`) change nothing an interpreter
 prints and are taken. simple.mlir's two `-dump-object-file` runs are class `:object-file`, by design.
 
@@ -150,3 +151,18 @@ The curve (runs passing of 35, files of 18):
 | 16:01:51Z | | | by hand: global-constructors.mlir prints 1 2 3 (393.77 s, 2,675,444 KB: ci's first musl read, its forms then shared by key) |
 | 16:05:50Z | 27 | 12 | the first check (62.94 s, 1,556,320 KB): 9 unclassed, controls 10 of 11 (int32_main and int64_main both print 42) |
 | 16:07:48Z | 27 | 12 | recorded (54.41 s, 1,510,380 KB): 0 unclassed, controls 11 of 11 |
+
+The proofs after merging mlir2-1208 89a108b3f (D5, P3, Q3, S, track R and L6; no conflict, merge bcaa88aaa):
+
+| Command | At (date -u) | Exit | Wall | Peak RSS |
+|---|---|---|---|---|
+| `bin/repr-mlir runner check` (27 of 35 runs, 12 of 18 files as recorded; 0 unclassed; controls 11 of 11) | 16:52:04Z | 0 | 47.14 s | 1,514,472 KB |
+| `bin/repr-mlir import check` (373 of 375, 66 of 67, controls 21 of 21) | 16:52:54Z | 0 | 37.49 s | 1,796,900 KB |
+| `bin/repr-mlir translate check` (track Q's, as its record: 359 of 707, 119 of 285, controls 35 of 35) | 16:53:32Z | 0 | 1 m 3.17 s | 1,665,776 KB |
+| `make check-makefile` | 16:54:38Z | 0 | 0.05 s | 4,352 KB |
+| `bin/markers-check` | 16:54:38Z | 0 | 1.15 s | 78,816 KB |
+| `bash test/gate/gate-key-crops-test.bash` | 16:54:40Z | 0 (PASS) | 22.67 s | 6,416 KB |
+
+A run's cost: ci builds each llvmi run's three units against musl's forms, shared by key (`.tmp/shared/ci-musl-forms/`, read
+once a host: the by-hand run that read them took 393.77 s and 2,675,444 KB); with them, the eleven llvmi runs and the mliri
+driver's fifteen take under a minute together, the largest process under 1.6 GB.

@@ -200,6 +200,24 @@ The progress curve (sections passing, from `date -u` at each run or the commit's
 | 15:06:58Z | 371 | 64 | DebugImporter, first run of the whole corpus |
 | 15:13:06Z | 372 | 65 | recorded, fourth part (commit 475c21055, 15:14:36Z): a loop's start and end locations; controls 21 of 21 |
 
+## Measured (R2: 633-R4; mlir2-1208 89a108b3f merged)
+
+The same host and guard; the record on 633-R4's commit (61dff2f52), the proofs after merging mlir2-1208 89a108b3f (D5, P3,
+Q3, S, this track's R and L6; no conflict, merge bcaa88aaa):
+
+| Command | At (date -u) | Exit | Wall | Peak RSS |
+|---|---|---|---|---|
+| `bin/repr-mlir import check` (before the record: the two rows of import-failure.ll differ, now passing) | 16:11:59Z | 1 | 41.83 s | 1,670,816 KB |
+| `bin/repr-mlir import check --record` | 16:12:48Z | 0 | 33.08 s | 1,686,820 KB |
+| `bin/repr-mlir import check` (merged) | 16:52:54Z | 0 | 37.49 s | 1,796,900 KB |
+| `bin/repr-mlir translate check` (merged; track Q's, as its record: 359 of 707 sections, 119 of 285 files, 35 controls) | 16:53:32Z | 0 | 1 m 3.17 s | 1,665,776 KB |
+| `make check-makefile` (merged) | 16:54:38Z | 0 | 0.05 s | 4,352 KB |
+| `bin/markers-check` (merged) | 16:54:38Z | 0 | 1.15 s | 78,816 KB |
+| `bash test/gate/gate-key-crops-test.bash` (merged) | 16:54:40Z | 0 (PASS) | 22.67 s | 6,416 KB |
+
+The record: sections 375: 373 pass, 1 fail (`:cross-section-checks`), 1 unchecked (`:no-checks`); files 67: 66 pass, 1
+unsupported (`:asserts`); 0 unclassed; controls 21 of 21. The curve's next point: 16:12:48Z, 373 sections, 66 files (633-R4).
+
 ## LLVM 23.1.7 against the pin
 
 The host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`, by hand, never a judge) has no `mlir-translate`; only the LLVM side was compared.
