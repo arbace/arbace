@@ -1,0 +1,70 @@
+;; A census by hand (queue 631's addendum, 2026-12-08): the core tier's sections an mlir-opt without MLIR's test library
+;; (mlir/test/lib: the test dialect and the -test-* passes; Homebrew's LLVM 23.1.7 build, the by-hand oracle on macOS) cannot
+;; judge. A section is `lib` when a RUN line of its file passes an mlir tool a pass or option registered under mlir/test/lib
+;; (test/mlir/corpus-passes.edn's sources; -pass-pipeline's elements too), else `dialect` when its text (comments dropped) has a
+;; custom-form `test.` op or a `!test.`/`#test.` symbol, else `generic` when its only test ops are generic ("test.x"), which parse
+;; with --allow-unregistered-dialect (the fifth column says whether a RUN line passes it). A heuristic over the text, an estimate
+;; for planning, not a check. From the checkout's root, SRC the extraction (MAIN/.tmp/mlir/src):
+;;   arbace_tool -e '(do (load-file "test/mlir/testlib_census.ae") (mlir.testlib-census/-main "SRC" "test/mlir/testlib-sections.tsv"))'
+(ns mlir.testlib-census
+  (:require [arbace.mlir.corpus :as c] [arbace.mlir.corpus.runs :as runs]
+            [arbace.string :as str]))
+(defn -main [src out]
+(let [root (System/getProperty "user.dir")
+      cfg (c/load-edn (str root "/test/mlir/corpora.edn"))
+      scan (c/load-edn (str root "/test/mlir/corpus-passes.edn"))
+      tables (c/pass-tables scan)
+      test? (fn [m] (set (keep (fn [[k v]] (when (.startsWith ^String v "mlir/test/lib") k)) m)))
+      tnames (into (test? (:passes scan)) (test? (:cl-options scan)))
+      pp @#'c/pipeline-passes
+      core (c/corpus-def cfg :core-tier)
+      base (str src "/" (get-in cfg [:pins :llvmorg-23.1.5 :top]) (:under core))
+      rels (c/corpus-paths cfg src core)
+      custom-re (re-pattern "(?<![\\w.%#!^@$\"-])test\\.[A-Za-z_]")
+      generic-re (re-pattern "\"test\\.[A-Za-z_]")
+      sym-re (re-pattern "[!#]test\\.[A-Za-z_]")
+      strip (fn [^String s] (str/join "\n" (map #(let [i (.indexOf ^String % "//")] (if (neg? i) % (subs % 0 i))) (str/split-lines s))))
+      rows (for [rel rels]
+             (let [text (c/read-text (str base "/" rel))
+                   rec (c/analyze-file tables rel text)
+                   rl (runs/run-lines (:script (runs/script text)))
+                   names (for [r rl, st (runs/commands (:text r))
+                               :let [{:keys [tool args]} (runs/unwrap (:words st))]
+                               :when (contains? c/mlir-tools tool)
+                               o (runs/options args) :when (:name o)
+                               n (if (#{"pass-pipeline" "p"} (:name o)) (pp (or (:value o) "")) [(:name o)])]
+                           n)
+                   used (vec (distinct (filter tnames names)))
+                   allow (boolean (some #{"allow-unregistered-dialect"} names))
+                   plugin (boolean (some #(.startsWith ^String % "load-") names))]
+               (for [s (:sections rec)]
+                 (let [t (strip (subs text (:start s) (:end s)))
+                       cust (or (re-find custom-re t) (re-find sym-re t))
+                       gen (re-find generic-re t)]
+                   {:rel rel :i (:index s) :lib (seq used) :used used :dialect (boolean cust)
+                    :generic-only (boolean (and gen (not cust))) :allow allow :plugin plugin}))))
+      secs (vec (apply concat rows))
+      n (count secs)
+      lib (filter :lib secs)
+      dia (filter #(and (not (:lib %)) (:dialect %)) secs)
+      gen (filter #(and (not (:lib %)) (not (:dialect %)) (:generic-only %)) secs)
+      gen-allow (filter :allow gen)
+      plug (filter :plugin secs)
+      files (fn [xs] (count (distinct (map :rel xs))))]
+  (println "core tier:" n "sections in" (count rels) "files")
+  (println "needs the test library (a pass or option of mlir/test/lib):" (count lib) "sections," (files lib) "files")
+  (println "  else the test dialect (custom-form ops or !test./#test. symbols):" (count dia) "sections," (files dia) "files")
+  (println "  else only generic \"test.\" ops:" (count gen) "sections (" (count gen-allow) "of them run with --allow-unregistered-dialect)," (files gen) "files")
+  (println "needs neither:" (- n (count lib) (count dia) (count gen)) "sections")
+  (println "a plugin option (--load-*):" (count plug) "sections")
+  (println "test-library names used, by files:")
+  (doseq [[k v] (take 25 (sort-by (comp - val) (frequencies (mapcat (fn [r] (:used (first r))) (filter seq rows)))))] (println " " v k))
+  (println "by directory (lib / dialect / generic-only / sections):")
+  (doseq [[d xs] (sort (group-by #(c/dir-key cfg core (:rel %)) secs))]
+    (println " " d (count (filter :lib xs)) (count (filter #(and (not (:lib %)) (:dialect %)) xs))
+             (count (filter #(and (not (:lib %)) (not (:dialect %)) (:generic-only %)) xs)) (count xs)))
+  (spit out
+        (str "# file\tsection\tclass\ttest-library names\tallow-unregistered-dialect (test/mlir/testlib_census.ae; the sections needing neither omitted)\n"
+             (str/join "" (keep #(let [k (if (:lib %) "lib" (if (:dialect %) "dialect" (if (:generic-only %) "generic" nil)))]
+                                   (when k (str (:rel %) "\t" (:i %) "\t" k "\t" (str/join "," (:used %)) "\t" (if (:allow %) "y" "n") "\n")))
+                               secs))))))
