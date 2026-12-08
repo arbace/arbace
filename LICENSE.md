@@ -2240,6 +2240,18 @@ covers what.
   restates `mlir/unittests/IR/AffineExprTest.cpp`'s assertions, and `test/mlir/controls-affine.edn` and
   `test/mlir/affine-results.edn` quote the MLIR tests' CHECK lines and maps: these three are under the Apache License 2.0 with the
   LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/affine_check.ae` is Arbace's own.
+- `arbace/mlir/verify_ods.ae` (`arbace.mlir.verify-ods`, MLIR's crop, doc/mlir/VERIFY-ODS.md; queue 633, track K2): ports of
+  the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), the generated code as the
+  generators write it, each citing its file and line: `mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp` (`genVerifier`,
+  `genPropertyVerifier`, `genAttributeVerifier`, `computeAttrMetadata`, `genOperandResultVerifier`, `genRegionVerifier`,
+  `genSuccessorVerifier`, `verifyInherentAttrs`, `setPropertiesFromAttr`'s conversion), `mlir/lib/TableGen/CodeGenHelpers.cpp`
+  (the uniqued constraints' messages), `mlir/tools/mlir-tblgen/OpFormatGen.cpp` (the attr-dict's `verifyInherentAttrs`, the
+  type resolution's checks), `mlir/lib/AsmParser/Parser.cpp` (where the parse runs them), `mlir/lib/IR/OperationSupport.cpp`
+  and `Operation.cpp` (`setInherentAttr`'s storage), `mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp`
+  (`parseCommonStructuredOpParts`) and `mlir/lib/IR/AsmPrinter.cpp` (`printFloatValue`'s spelling); no code copied.
+  `test/mlir/verify-ods-results.edn` and `test/mlir/controls-verify-ods.edn` quote the MLIR tests' expected diagnostics and
+  ODS's summaries: these two are under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
+  `test/mlir/verify_ods_check.ae` is Arbace's own.
 - `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
   `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:
