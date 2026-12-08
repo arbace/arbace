@@ -21,6 +21,7 @@
             [arbace.repr.mlir.bytecode-dialects :as bd]
             [arbace.repr.mlir.bytecode-io :as io]
             [arbace.repr.mlir.bytecode-llvm :as bl]
+            [arbace.repr.mlir.bytecode-props :as bp]
             [arbace.repr.mlir.print :as p]
             [arbace.repr.mlir.affine-simplify :as as]
             [arbace.string :as str]))
@@ -610,13 +611,39 @@
 
 (defn- next-value! ^long [st] (let [^longs a (:next-value st) v (aget a 0)] (aset a 0 (inc v)) v))
 
+(defn filled-props
+  "A registered operation `nm`'s properties as its storage holds them (Operation::create's, L3): the forms' `props` with
+  an absent native property at its storage's initial value (arbace.repr.mlir.bytecode-props) and an absent segment sizes
+  array all zeros (the value-initialized std::array<int32_t, N> of OpDefinitionsGen.cpp's segment property, which the
+  verifier allows only to an op with no operand in those groups; populateInherentAttrs and getPropertiesAsAttr give it).
+  `props` itself for an op whose properties are not ODS's (none in mlir/ods.edn, a custom encoding, the test ops' own) and
+  for a native property the bytecode does not port."
+  [^String nm props]
+  (let [e (when (or (nil? props) (map? props)) (bd/ods-op nm))]
+    (if (or (nil? e) (#{"test.versionedA" "test.with_versioned_properties"} nm)
+            (some #{:use-custom-properties-encoding} (:flags e)))
+      props
+      (let [tr (set (map :def (:traits e)))
+            p0 (or props {})
+            p (if (seq (:properties e))
+                (try (merge (into {} (map (fn [[k v]] [(b/key-form k) v]) (bp/init-forms nm e))) p0)
+                     (catch arbace.lang.ExceptionInfo _ p0))
+                p0)
+            seg (fn [p k n] (if (contains? p (b/key-form k)) p (assoc p (b/key-form k) (list 'array 'i32 (vec (repeat n 0))))))
+            p (cond-> p
+                (tr "AttrSizedOperandSegments") (seg "operandSegmentSizes" (count (:operands e)))
+                (tr "AttrSizedResultSegments") (seg "resultSegmentSizes" (count (:results e))))]
+        (if (and (nil? props) (empty? p)) nil p)))))
+
 (defn- attr-dict
   "The operation's attribute dictionary as the writer's version writes it: below version 5 (or with no properties
-  storage) getAttrDictionary, the inherent attributes merged in; else the discardable ones."
+  storage) getAttrDictionary, the inherent attributes merged in (populateInherentAttrs: the attributes and the segment
+  sizes, not the native properties); else the discardable ones."
   [^java.util.HashMap op ^long version]
   (let [attrs (.get op :attrs)]
-    (if (and (< version io/k-native-properties-encoding) (.get op :registered) (.get op :props-storage) (map? (.get op :props)))
-      (merge attrs (select-keys (.get op :props) (inherent-names (.get op :name))))
+    (if (and (< version io/k-native-properties-encoding) (.get op :registered) (.get op :props-storage))
+      (let [p (filled-props (.get op :name) (.get op :props))]
+        (if (map? p) (merge attrs (select-keys p (inherent-names (.get op :name)))) attrs))
       attrs)))
 
 (declare props-items)
@@ -780,7 +807,7 @@
 (defn- props-items
   "The properties writer's calls (BytecodeOpInterface::writeProperties): ODS's generated writer, or the test ops' own."
   [cfg ^java.util.HashMap op]
-  (let [nm (.get op :name) p (or (.get op :props) {}) version (long (:version cfg))
+  (let [nm (.get op :name) p (or (filled-props nm (.get op :props)) {}) version (long (:version cfg))
         pv (fn [k] (get p (b/key-form k)))
         test-major (first (get (:dialect-versions cfg) "test" bd/test-current-version))]
     (case nm
@@ -792,14 +819,16 @@
       (let [e (bd/ods-op nm)
             _ (when (some #{:use-custom-properties-encoding} (:flags e))
                 (refuse! (str "the custom properties encoding of " nm " is not ported") {:what :custom-properties :op nm}))
-            _ (when (seq (:properties e))
-                (refuse! (str "the native properties of " nm " are not ported") {:what :native-properties :op nm}))
             attrs (bd/inherent-attrs e)
             seg? (fn [t] (some #(= t (:def %)) (:traits e)))
             all-names (map :name (concat (:attributes e) (:derived-attributes e)))
             legacy-o (count (filter #(neg? (compare % "operand_segment_sizes")) all-names))
             legacy-r (count (filter #(neg? (compare % "result_segment_sizes")) all-names))
-            items (cond-> (mapv (fn [[n req]] [:attr n req]) attrs)
+            ;; genPropertiesSupport's attrOrProperties: the attributes, the native properties, the segment sizes
+            items (cond-> (into (mapv (fn [[n req]] [:attr n req]) attrs)
+                                (map (fn [sp] [:prop sp])
+                                     (when (and (seq (:properties e)) (not (contains? bp/*broken* :unwritten)))
+                                       (cond-> (bp/specs nm e) (contains? bp/*broken* :reversed) reverse))))
                     (seg? "AttrSizedOperandSegments") (conj [:seg "operandSegmentSizes"])
                     (seg? "AttrSizedResultSegments") (conj [:seg "resultSegmentSizes"]))
             seg-vals (fn [n] (let [x (pv n)] (if (and (seq? x) (= 'array (first x))) (mapv long (nth x 2))
@@ -815,6 +844,7 @@
                                   (if req
                                     [[:a (attr-e (if (nil? v) (refuse! (str nm " lacks its required attribute " n) {:what :required-attr :op nm}) v))]]
                                     [[:oa (when (some? v) (attr-e v))]]))
+                          :prop (bp/write-prop nm n (pv (:name n)) attr-e)
                           :seg (when (>= version io/k-native-properties-ods-segment-size)
                                  (mapv #(vector :v %) (bd/write-sparse-array (seg-vals n)))))))
                      (range) items))))))
