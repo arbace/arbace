@@ -922,3 +922,14 @@ On the web: the URLs in §3, read on 2026-12-08. Pages that did not load (each c
 MANAGED.md (404), the Canonical ABI page (no text), webassembly.org's feature table, openjdk.org's JEP 444, JEP 401, Valhalla and
 Loom pages (403), the PLDI 2011 paper's body, the Nanopass ICFP 2013 paper, Racket CS's pages (403), GHC's wiki (bot
 protection), the STG paper and Leroy's memory-model paper (unreadable PDFs), the MPS help page (404).
+
+## Decided (the user, 2026-12-08)
+
+- **CRS1 (c) and CRS2 (b):** the core is multi-level, and its kernel takes MLIR's generic shape (operations with regions) written as
+  Clojure data. The kernel borrows that shape; it is probably not identical to MLIR (the user: "i'd count mlir as crop as we do not
+  know now if the core will be identical to it, probably not"). So MLIR's forms stay faithful to MLIR as `doc/mlir/SPEC.md` defines
+  them, and the core's design (and the kernel-demo's c2r) borrows the shape without bending MLIR's forms toward the core.
+- **The crops:** MLIR, JavaScript and JVM class files all count as crops, even though MLIR's concepts serve the core as a first
+  approximation. MLIR keeps its REAP row and its crops-score entry.
+- CRS3-CRS24 stay open, recommendations only. The refocus on the core comes after the crops and the kernel-demo, at the "great
+  milestone" (the user's sequence, §1).
