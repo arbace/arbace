@@ -8,6 +8,7 @@
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.attrs :as attrs]
             [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.print :as pr]
             [arbace.repr.mlir.props :as props])
@@ -1665,3 +1666,30 @@
 (asm/set-format-engine! {:parse parse-with-format :print print-with-format :has-format? (fn [def] (some? (:assembly-format def)))
                          :can-print? can-print?})
 (reset! asm/default-populator populate-defaults)
+
+(defn- populate-generic
+  ";; IR/Operation.cpp: Operation::create for an op read in the generic form (queue 633, D2; DECISION 633-D4): populateDefaultAttrs
+  (each ODS attribute with a default value, not optional, that neither the properties nor the attribute dictionary wrote)
+  and initProperties (each property the text left out at its storage's initial value), as populate-defaults gives the
+  custom read; a default the engine cannot build, or a property family it refuses, is left out (the generic read never
+  refuses). [props populated-keys]."
+  [nm props attrs]
+  (if-let [def (asm/op-def (str nm))]
+    (let [has? (fn [m ^String n] (and m (or (contains? m (b/key-form n)) (contains? m n))))
+          absent? (fn [n] (not (or (has? props n) (has? attrs n))))
+          adds (concat
+                 (for [a (:attributes def)
+                       :let [c (attr-constraint a)]
+                       :when (and (:default-value c) (not (attr-optional? a)) (absent? (:name a)))
+                       :let [d (default-of c)]
+                       :when (and d (some? (first d)))]
+                   [(b/key-form (:name a)) (first d)])
+                 (for [pe (:properties def)
+                       :when (absent? (:name pe))
+                       :let [f (props/entry-family pe)]
+                       :when (not (:refuse f))]
+                   [(b/key-form (:name pe)) (props/init-attr f)]))]
+      (if (seq adds) [(into (or props {}) adds) (mapv first adds)] [props nil]))
+    [props nil]))
+
+(reset! g/populate-hook populate-generic)
