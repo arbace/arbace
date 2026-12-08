@@ -1,0 +1,97 @@
+(ns arbace.mlir.def-invariants
+  "The generated verifyInvariantsImpl of an attribute or type def (queue 633, E1f; ML6), as
+  mlir/tools/mlir-tblgen/AttrOrTypeDefGen.cpp:367-415 writes it at llvmorg-23.1.5, which getChecked runs before the def's
+  own verify: each parameter whose type is a constraint (`AnyTypeOf<[I16, I32]>:$param`) checked by its predicate,
+  `failed to verify 'NAME': SUMMARY`, then each PredTrait (PredTypeTrait, PredAttrTrait) by its CPred over the parameters,
+  `failed to verify that SUMMARY`. The predicates are track K's table (arbace.mlir.verify-ods/use-expr over
+  mlir/preds.edn) and its C++ translator (arbace.mlir.preds/translate); one they refuse, or that throws on the value, is
+  not judged. arbace.repr.mlir.attrs' generated parse (parse-def) calls `verify-invariants` through requiring-resolve,
+  only for a def that has such parameters or traits (the reader does not load the table otherwise)."
+  (:require [arbace.mlir.preds :as pr]
+            [arbace.mlir.verify-ods :as vo]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- judged
+  "The Arbace predicate `e` ({:arbace F} or a refusal) on `env`: true, false, or nil when it is not judged."
+  [e env]
+  (when-let [f (:arbace e)]
+    (try (let [r (pr/eval-expr f env)] (when (boolean? r) r))
+         (catch Exception _ nil))))
+
+(defn- param-ok?
+  "The parameter's constraint (`prm`'s :constraint, an ODS constraint key) on the value `v`: true, false or nil. Its
+  predicate composed from K's table; a leaf the table does not hold (a constraint only a def uses: the table holds the
+  ops') translated from the constraint's whole condition by K's translator."
+  [d prm v]
+  (when-let [c (asm/constraint (:constraint prm))]
+    (when (:predicate c)
+      (let [e (try (vo/use-expr d :parameter (:name prm) c) (catch Exception _ nil))
+            e (if (and (= :not-in-table (:refused e)) (:condition c))
+                (try (pr/translate @@#'vo/ods-ctx (pr/use-env c {:role :parameter :dialect (:dialect d)} d asm/constraint)
+                                   (:condition c))
+                     (catch Exception _ nil))
+                e)]
+        (judged e {'self v})))))
+
+(def ^:private cpp-types
+  "A parameter's C++ type as the translator types it (arbace.mlir.preds' static types)."
+  {"unsigned" "int64_t" "int" "int64_t" "int64_t" "int64_t" "uint64_t" "int64_t" "uint32_t" "int64_t" "int32_t" "int64_t"
+   "bool" "bool" "::llvm::ArrayRef<int64_t>" "ArrayRef<int64_t>" "::mlir::Type" "mlir::Type" "::mlir::Attribute" "mlir::Attribute"})
+
+(defn- unescape [^String s] (str/replace s "\\\"" "\""))
+
+(defn- pred-trait
+  "A def's trait string `PredTypeTrait<\"SUMMARY\", CPred<\"C++\">>` (or PredAttrTrait's): [SUMMARY C++], else nil."
+  [^String t]
+  (when-let [[_ summary cpp] (re-matches #"(?s)Pred(?:Type|Attr)Trait<\"((?:[^\"\\]|\\.)*)\",\s*CPred<\"((?:[^\"\\]|\\.)*)\">>" t)]
+    [(unescape summary) (unescape cpp)]))
+
+(defn- trait-ok?
+  "A PredTrait's CPred `cpp` over the parameters' values `m` (tgfmt's `$NAME` substitution, AttrOrTypeDefGen.cpp:395-400):
+  true, false or nil."
+  [d m ^String cpp]
+  (let [params (:parameters d)
+        env (into {} (for [prm params :let [ty (cpp-types (:cpp-type prm))] :when ty]
+                       [(str "$" (:name prm)) {:sym (symbol (:name prm)) :ty ty}]))
+        vals (into {} (for [prm params :let [k (keyword (:name prm))] :when (contains? m k)]
+                        [(symbol (:name prm)) (get m k)]))]
+    (when (every? (fn [[_ n]] (contains? vals (symbol n))) (re-seq #"\$(\w+)" cpp))
+      (judged (try (pr/translate @@#'vo/ods-ctx env cpp) (catch Exception _ nil)) vals))))
+
+(defn- resolved
+  "The value `x` with every alias use replaced by its value (the section's aliases read so far, the reader's state `st`), or
+  ::unresolved when one is not known: MLIR checks the aliased attribute or type, which the form does not hold."
+  [st x]
+  (letfn [(walk [x n]
+            (cond (> n 64) (throw (ex-info "alias depth" {::unresolved true}))
+                  (and (seq? x) (#{'attr-alias 'type-alias} (first x)) (string? (second x)))
+                  (let [v (.get ^java.util.Map (if (= 'attr-alias (first x)) (l/attr-alias-values st) (l/type-alias-values st))
+                                (second x))]
+                    (if (some? v) (walk v (inc n)) (throw (ex-info "unresolved alias" {::unresolved true}))))
+                  (seq? x) (with-meta (apply list (map #(walk % n) x)) (meta x))
+                  (vector? x) (mapv #(walk % n) x)
+                  (map? x) (into (empty x) (map (fn [[k v]] [k (walk v n)]) x))
+                  :else x))]
+    (try (walk x 0)
+         (catch arbace.lang.ExceptionInfo e (if (::unresolved (ex-data e)) ::unresolved (throw e))))))
+
+(defn verify-invariants
+  "The def `d`'s (mlir/ods.edn's entry) verifyInvariantsImpl on its parameters' values `m` (the generated parse's map, an
+  absent optional parameter missing), the reader's state `st` resolving alias uses (a parameter whose value uses an alias the
+  section has not defined is not judged): nil, or the first failure's message."
+  [st d m]
+  (let [m (into {} (map (fn [[k v]] [k (resolved st v)])) m)]
+  (or (some (fn [prm]
+              (let [k (keyword (:name prm))]
+                (when (and (:constraint prm) (contains? m k) (not= ::unresolved (get m k)) (false? (param-ok? d prm (get m k))))
+                  (str "failed to verify '" (:name prm) "': " (or (:summary prm) (:summary (asm/constraint (:constraint prm))))))))
+            (:parameters d))
+      (some (fn [t]
+              (when-let [[summary cpp] (pred-trait (str t))]
+                (when (and (not-any? #(= ::unresolved %) (vals m)) (false? (trait-ok? d m cpp)))
+                  (str "failed to verify that " summary))))
+            (:traits d)))))
