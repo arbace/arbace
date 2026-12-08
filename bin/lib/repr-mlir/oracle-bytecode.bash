@@ -34,7 +34,7 @@ oracle_judge_bytecode() {
     grep -q "\"$(cat "$dir/.pin-sha")\"" "$root/test/mlir/oracle-pin.edn" || { echo "repr-mlir oracle judge --bytecode: the unpacked results are not the pinned ones" >&2; return 1; }
   fi
   [ -f "$oracle_stage/manifest.tsv" ] || { echo "repr-mlir oracle judge --bytecode: no staged bundle (oracle pack first)" >&2; return 1; }
-  work=$oracle_work/judge-bytecode$([ -n "$self" ] && echo -selftest)
+  work=$oracle_work/judge-bytecode${self:+-selftest}
   rm -rf "${work:?}"; mkdir -p "$work"
   # a process a thousand cases of the record or so (its `cases:`, the manifest's first), at most ORACLE_BC_SHARDS
   local n; n=$(sed -n 's/^cases: //p' "$dir/env.txt" | head -1); n=$(( (n + 999) / 1000 )); [ "$n" -gt "$oracle_bc_shards" ] && n=$oracle_bc_shards

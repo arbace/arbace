@@ -182,14 +182,28 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Values
 
+(defn local-name
+  "A local value's name in its function: the function's names table (:vnames, an IdentityHashMap of :id to name: the values the
+  OpenMP translation names, arbace.mlir.llvm's set-name!), else a block's own :name; nil for an unnamed value."
+  [f x]
+  (or (when-let [^java.util.IdentityHashMap vn (:vnames f)] (.get vn (:id x))) (when (= 'label (:t x)) (:name x))))
+
 (defn- value-form
-  "A value's form: a constant's, or %N for a numbered local."
-  [^java.util.IdentityHashMap slots v]
-  (if (= :local (:k v))
-    (let [n (.get slots (:id v))]
-      (when (nil? n) (throw (ex-info "an unnumbered local" {:v (dissoc v :inst)})))
-      (symbol (str "%" n)))
-    (ir/const-form v)))
+  "A value's form: a constant's, %name for a named local, or %N for a numbered local."
+  ([slots v] (value-form slots nil v))
+  ([^java.util.IdentityHashMap slots f v]
+   (if (= :local (:k v))
+     (if-let [nm (and f (local-name f v))]
+       (list '% nm)
+       (let [n (.get slots (:id v))]
+         (when (nil? n) (throw (ex-info "an unnumbered local" {:v (dissoc v :inst)})))
+         (symbol (str "%" n))))
+     (ir/const-form v))))
+
+(defn replaced
+  "An operand as an instruction's replacements (:repl, {:id value}: its uses set to other values, Use::set) leave it."
+  [repl v]
+  (if (and repl (map? v)) (loop [v v n 0] (if-let [r (get repl (:id v))] (if (< n 64) (recur r (inc n)) v) v)) v))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; The module
@@ -222,8 +236,9 @@
 
 (defn- param-list [f numbered? ^java.util.IdentityHashMap slots]
   (vec (concat (map-indexed (fn [i t]
-                              (let [as (map #(attr-form % false) (nth (:param-attrs f) i []))]
-                                (into (into [t] as) (when numbered? [(symbol (str "%" (.get slots (:id (nth (:args f) i)))))]))))
+                              (let [as (map #(attr-form % false) (nth (:param-attrs f) i []))
+                                    a (nth (:args f) i)]
+                                (into (into [t] as) (when numbered? [(if-let [nm (local-name f a)] (list '% nm) (symbol (str "%" (.get slots (:id a)))))]))))
                             (:params f))
                (when (:varargs f) ['&]))))
 
@@ -264,11 +279,11 @@
           ;; instructions), numbered before the print: a blockaddress names a block of any function by its slot
           fn-slots (into {} (for [f fns]
                               (let [slots (java.util.IdentityHashMap.) n (atom 0)]
-                                (doseq [a (:args f)] (.put slots (:id a) (dec (swap! n inc))))
+                                ;; a named value has no slot (add-function!'s entry, the values the OpenMP translation names)
+                                (doseq [a (:args f)] (when-not (local-name f a) (.put slots (:id a) (dec (swap! n inc)))))
                                 (doseq [b (:blocks f)]
-                                  ;; a named block has no slot (add-function!'s entry)
-                                  (when-not (:name b) (.put slots (:id b) (dec (swap! n inc))))
-                                  (doseq [i (:insts b)] (when-not (:void? i) (.put slots (:id i) (dec (swap! n inc))))))
+                                  (when-not (local-name f b) (.put slots (:id b) (dec (swap! n inc))))
+                                  (doseq [i (:insts b)] (when-not (or (:void? i) (local-name f i)) (.put slots (:id i) (dec (swap! n inc))))))
                                 [(:name f) slots])))]
       (doseq [[[fname tag] bid] (:block-tags m)]
         (.put ^java.util.HashMap ir/*block-labels* [fname tag] (symbol (str "%" (.get ^java.util.IdentityHashMap (get fn-slots fname) bid)))))
@@ -325,7 +340,7 @@
       ;; the functions
       (doseq [f fns]
         (let [^java.util.IdentityHashMap slots (get fn-slots (:name f))
-              vf (fn [v] (value-form slots v))
+              vf (fn [v] (value-form slots f v))
               blocks (:blocks f)
               define? (seq blocks)]
           ;; processFunction: the slots (numbered beforehand), the calls' attribute sets
@@ -347,15 +362,18 @@
                 params (param-list f define? slots)
                 body (when define?
                        (vec (for [[bi b] (map-indexed vector blocks)]
-                              (apply list 'block (cond (:name b) (symbol (str "%" (:name b)))
+                              (apply list 'block (cond (local-name f b) (list '% (local-name f b))
                                                        (pos? bi) (symbol (str "%" (.get slots (:id b)))))
                                      (for [i (:insts b)]
-                                       (let [core ((:form i) w)
+                                       (let [w (if-let [r (:repl i)] (assoc w :v (fn [v] (vf (replaced r v)))) w)
+                                             core ((:form i) w)
                                              core (if (and (seq (:md i)) (not (:record i)))
                                                     (concat core [:md (vec (mapcat (fn [[k node]] [(symbol k) (md-ref mdslots node)]) (sorted-attachments (:md i))))])
                                                     core)
                                              core (apply list core)]
-                                         (if (:void? i) core (list '= (symbol (str "%" (.get slots (:id i)))) core))))))))
+                                         (cond (:void? i) core
+                                               (local-name f i) (list '= (list '% (local-name f i)) core)
+                                               :else (list '= (symbol (str "%" (.get slots (:id i)))) core))))))))
                 form (apply list (if define? 'llvm/define 'llvm/declare) (ir/global-name-form (:name f)) (:ret f) params
                             (concat head
                                     (when (seq (:md f)) [:md (vec (mapcat (fn [[k node]] [(symbol k) (md-ref mdslots node)]) (sorted-attachments (:md f))))])
@@ -369,16 +387,16 @@
                          (doseq [[bi b] (map-indexed vector blocks)]
                            (cond
                              ;; printBasicBlock: a named entry block's label, without the predecessors' comment
-                             (and (zero? bi) (:name b)) (do (text! s "\n") (item! s) (text! s "\n"))
+                             (and (zero? bi) (local-name f b)) (do (text! s "\n") (item! s) (text! s "\n"))
                              (zero? bi) (text! s "\n")
                              :else
-                             (let [label (str (or (:name b) (.get slots (:id b))) ":")
+                             (let [label (str (or (local-name f b) (.get slots (:id b))) ":")
                                    preds (:preds b)]
                                (text! s "\n")
                                (item! s)
                                (text! s (str (pad-to-50 label) ";"
                                              (if (empty? preds) " No predecessors!"
-                                                 (str " preds = " (str/join ", " (map #(str "%" (.get slots (:id %))) preds))))
+                                                 (str " preds = " (str/join ", " (map #(str "%" (or (local-name f %) (.get slots (:id %)))) preds))))
                                              "\n"))))
                            (doseq [i (:insts b)]
                              ;; printDbgRecordLine's deeper indentation
