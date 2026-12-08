@@ -652,9 +652,13 @@
   specified\" (only checked for a dialect class: the builtin ones' kinds are the verifier's)."
   [p fld v loc]
   (when-let [df (:def fld)]
-    (when (and (:mnemonic df) (not= "builtin" (:dialect df))
-               (dialect-form? v) (not (and (= (second v) (:dialect df)) (= (nth v 2) (:mnemonic df)))))
-      (emit-error! p (if (= :attr (:kind df)) "invalid kind of attribute specified" "invalid kind of type specified") loc)))
+    ;; an alias's use is its value (the aliases defined so far, as MLIR's parser resolves them)
+    (let [w (if (and (seq? v) (#{'attr-alias 'type-alias} (first v)))
+              (if (= 'attr-alias (first v)) (asm/attr-alias-value p (second v)) (asm/type-alias-value p (second v)))
+              v)]
+      (when (and (:mnemonic df) (not= "builtin" (:dialect df))
+                 (dialect-form? w) (not (and (= (second w) (:dialect df)) (= (nth w 2) (:mnemonic df)))))
+        (emit-error! p (if (= :attr (:kind df)) "invalid kind of attribute specified" "invalid kind of type specified") loc))))
   v)
 
 (defn parse-stripped
@@ -967,8 +971,15 @@
 
 (defn parse-elements [p d res els] (doseq [el els] (parse-element! p d res el)))
 
+(defn register-verify!
+  "A def's C++ verify (genVerifyDecl): (f PARAMS) -> nil or its message, PARAMS the form's map (an optional parameter at its
+  default absent). The generated parse's getChecked reports the message at odsLoc, the body's start."
+  [dialect kind mnemonic f]
+  (.put dialects dialect (assoc-in (or (.get dialects dialect) {}) [:verify [kind mnemonic]] f)) mnemonic)
+
 (defn parse-def
-  "The def's generated parse(parser[, type]) from its format: its parameters as the form's map (and the self type)."
+  "The def's generated parse(parser[, type]) from its format: its parameters as the form's map (and the self type), then
+  getChecked: the def's registered C++ verify (register-verify!)."
   [p d type]
   (let [res (atom {})
         loc (cur p)
@@ -984,6 +995,8 @@
                           m
                           (assoc m (keyword (:name prm)) v))))
                     {} (:parameters d))]
+      (when-let [v (get-in (.get dialects (:dialect d)) [:verify [(:kind d) (:mnemonic d)]])]
+        (when-let [msg (v m)] (emit-error! p msg loc)))
       (if (and self type)
         (list (if (= :attr (:kind d)) 'dialect-attr 'dialect-type) (:dialect d) (:mnemonic d) m type)
         (list (if (= :attr (:kind d)) 'dialect-attr 'dialect-type) (:dialect d) (:mnemonic d) m)))))
