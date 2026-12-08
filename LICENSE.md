@@ -2149,6 +2149,18 @@ covers what.
   `test/mlir/preds-results.edn` and `test/mlir/controls-preds.edn` hold the predicates' C++ text from `mlir/ods.edn`: these five
   are under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/preds-values.mlir` is
   Arbace's own.
+- `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
+  `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
+  track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:
+  `mlir/tools/mlir-tblgen/AttrOrTypeFormatGen.cpp`, `AttrOrTypeDefGen.cpp`, `FormatGen.cpp` and `EnumsGen.cpp` (the generated
+  parsers and printers, interpreted from `mlir/ods.edn`), `mlir/include/mlir/IR/EnumAttr.td`, `DialectImplementation.h`
+  (FieldParser) and `OpImplementation.h` (printStrippedAttrOrType, KeywordSwitch); `mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp`,
+  `LLVMTypes.cpp`, `LLVMAttrs.cpp` and `mlir/include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td`; `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`;
+  `mlir/lib/Dialect/X86/IR/X86Dialect.cpp`; `mlir/lib/Dialect/DLTI/DLTI.cpp`; `mlir/lib/Dialect/Transform/IR/TransformDialect.cpp`;
+  `mlir/test/lib/Dialect/Test/TestTypes.cpp` and `TestAttributes.cpp`; no code copied. `attrs/dwarf.ae` holds the DWARF names and
+  values of `llvm/include/llvm/BinaryFormat/Dwarf.def` and `llvm/lib/BinaryFormat/Dwarf.cpp`, extracted from the same tarball.
+  These, `test/mlir/controls-attrs.edn` and `test/mlir/attrs-results.edn` (texts and symbol names from `mlir/test`) are under the
+  Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `bin/lib/repr-mlir/attrs.bash` is Arbace's own.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
