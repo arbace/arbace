@@ -47,7 +47,7 @@
 (defn- state [] (:ompb @l/*m*))
 (defn- swap-state! [f & args] (swap! l/*m* (fn [m] (apply update m :ompb f args))))
 
-(declare finalize! create-offload-entries-and-info-metadata!)
+(declare finalize! create-offload-entries-and-info-metadata! raise-constant-allocas!)
 
 (defn ensure!
   "ModuleTranslation::getOpenMPBuilder: the builder made once per module (its configuration: no target device, the default
@@ -717,6 +717,8 @@
           (merge-artificial-entry! nf (:entry oi))
           (when-let [cb (:post-outline oi)] (cb nf x))
           (when (:fixup-allocas oi) (hoist-non-entry-allocas! nf))))))
+  ;; ConstantAllocaRaiseCandidates: the device's kernels
+  (doseq [f (:alloca-raise (state))] (raise-constant-allocas! f))
   (when (or (seq (:offload-entries (state))) (seq (:offload-globals (state))))
     (create-offload-entries-and-info-metadata!)))
 
@@ -3080,14 +3082,140 @@
           (when (neg? i) (fail "a debug record moved into a block without instructions"))
           (.add is (int i) rec))))))
 
+(defn- add-fn-attr!
+  "Function::addFnAttr: an enum attribute (a keyword) or a string one ([key value]) replacing the one of its key."
+  [fnrec a]
+  (swap! fnrec update :fn-attrs (fn [as] (ir/attr-sort (conj (vec (remove #(= (attr-key %) (attr-key a)) as)) a)))))
+
+(defn- fn-attr-int
+  "Function::getFnAttributeAsParsedInteger: a string attribute's value (StringRef::getAsInteger, radix 0) as an int32, 0
+  when it is absent."
+  ^long [fnrec k]
+  (if-let [a (some #(when (and (vector? %) (= k (first %))) %) (:fn-attrs @fnrec))]
+    (let [^String s (str (second a))
+          n (cond (re-matches #"0[xX][0-9a-fA-F]+" s) (Long/parseUnsignedLong (subs s 2) 16)
+                  (re-matches #"[0-9]+" s) (Long/parseUnsignedLong s)
+                  :else (orefuse (str "cannot parse integer attribute " k)))]
+      (long (unchecked-int n)))
+    0))
+
+(defn- utostr ^String [x] (Long/toUnsignedString (long x)))
+(defn- t-amdgpu? [] (boolean (#{"amdgcn" "r600"} (arch))))
+(defn- t-amdgcn? [] (= "amdgcn" (arch)))
+(defn- t-nvptx? [] (boolean (#{"nvptx" "nvptx64"} (arch))))
+(defn gpu? "OpenMPIRBuilderConfig::isGPU (omp.is_gpu)." [] (boolean (get-in @l/*m* [:omp :is-gpu])))
+
+(defn- update-nvptx-attr!
+  "updateNVPTXAttr: the attribute set to the value, the smaller (Min) or larger of it and the one already there."
+  [fnrec nm value min?]
+  (let [v (if (some #(and (vector? %) (= nm (first %))) (:fn-attrs @fnrec))
+            (let [old (fn-attr-int fnrec nm)] (if min? (min old (long value)) (max old (long value))))
+            value)]
+    (add-fn-attr! fnrec [nm (utostr v)])))
+
+(defn- write-thread-bounds!
+  "writeThreadBoundsForKernel: omp_target_thread_limit, then amdgpu-flat-work-group-size \"LB,UB\" on AMDGPU, else nvvm.maxntid
+  (updateNVPTXAttr, the smaller)."
+  [fnrec lb ub]
+  (add-fn-attr! fnrec ["omp_target_thread_limit" (str ub)])
+  (if (t-amdgpu?)
+    (add-fn-attr! fnrec ["amdgpu-flat-work-group-size" (str (utostr lb) "," (utostr ub))])
+    (update-nvptx-attr! fnrec "nvvm.maxntid" ub true)))
+
+(defn- write-teams!
+  "writeTeamsForKernel: for an upper bound above 0 nvvm.maxclusterrank on NVPTX, amdgpu-max-num-workgroups \"UB,1,1\" on AMDGPU;
+  then omp_target_num_teams, the lower bound."
+  [fnrec lb ub]
+  (when (pos? (long ub))
+    (when (t-nvptx?) (add-fn-attr! fnrec ["nvvm.maxclusterrank" (utostr ub)]))
+    (when (t-amdgpu?) (add-fn-attr! fnrec ["amdgpu-max-num-workgroups" (str (utostr ub) ",1,1")])))
+  (add-fn-attr! fnrec ["omp_target_num_teams" (str lb)]))
+
+(defn- default-wg-size
+  "getGridValue's GV_Default_WG_Size (hasGridValue: AMDGPU, NVPTX, SPIR-V): 256 on AMDGPU (wave 32 or 64), 128 on NVPTX;
+  nil for another triple."
+  []
+  (cond (t-amdgpu?) 256 (t-nvptx?) 128 :else nil))
+
+(defn- emit-used!
+  "emitUsed(Name, List): a new appending global of the list's pointers (named NAME, renamed when taken), section llvm.metadata."
+  [nm vals]
+  (when (seq vals)
+    (let [at (list 'array (count vals) 'ptr)]
+      (add-named-global! nm {:t at :linkage :appending :constant false :section "llvm.metadata" :init (ir/c-array at vals)}))))
+
+(defn- create-target-init!
+  "createTargetInit at the builder (the kernel's entry): the ident of the location, the kernel's teams and threads attributes
+  (writeTeamsForKernel for a lower bound above 1 or an upper one above 0; the max threads, when unset, the grid's default
+  work-group size or else the min threads, then writeThreadBoundsForKernel when above 0), __kmpc_target_init declared, the
+  globals KERNEL_dynamic_environment (weak_odr protected, zero) and KERNEL_kernel_environment (weak_odr protected constant:
+  the configuration (generic state machine unless SPMD, nested parallelism, the exec mode, min and max threads, min and max
+  teams, the reduction data size), the ident, the dynamic environment), the call with the dyn_ptr argument, exec_user_code
+  (`icmp eq -1`), a branch to user_code.entry (after the entry) or worker.exit (at the end, a return). The builder at
+  user_code.entry's end."
+  [nf {:keys [exec-flags min-teams max-teams min-threads max-threads reduction-data-size]}]
+  (let [ident (ident! (srcloc!) 0 0)
+        mode (long exec-flags)
+        i8 #(ir/c-int 'i8 %) i32 #(ir/c-int 'i32 %)
+        max-teams0 (long (first max-teams))
+        _ (when (or (> (long min-teams) 1) (pos? max-teams0)) (write-teams! nf min-teams max-teams0))
+        mt (long (first max-threads))
+        mt (if (neg? mt) (if-let [wg (default-wg-size)] (max (long wg) (long min-threads)) (long min-threads)) mt)
+        _ (when (pos? mt) (write-thread-bounds! nf min-threads mt))
+        _ (runtime-function! "__kmpc_target_init")
+        kname (:name @nf)
+        _ (when-not (= (dl-as :globals-as) (default-target-as))
+            (orefuse "a kernel environment in another address space than the runtime's pointers (an addrspacecast)"))
+        denv-t (rt-type [:struct "struct.DynamicEnvironmentTy"])
+        denv (add-named-global! (str kname "_dynamic_environment")
+                                {:t denv-t :linkage :weak_odr :visibility :protected :constant false
+                                 :init (ir/c-struct denv-t [(ir/c-int 'i16 0)]) :as (dl-as :globals-as)})
+        conf-t (rt-type [:struct "struct.ConfigurationEnvironmentTy"])
+        kenv-t (rt-type [:struct "struct.KernelEnvironmentTy"])
+        conf (ir/c-struct conf-t [(i8 (if (#{2 6} mode) 0 1)) (i8 1) (i8 mode) (i32 min-threads) (i32 mt) (i32 min-teams)
+                                  (i32 max-teams0) (i32 reduction-data-size)])
+        kenv (add-named-global! (str kname "_kernel_environment")
+                                {:t kenv-t :linkage :weak_odr :visibility :protected :constant true
+                                 :init (ir/c-struct kenv-t [conf ident denv]) :as (dl-as :globals-as)})
+        entry l/*insert*
+        call (runtime-call! "__kmpc_target_init" [kenv (peek (:args @nf))] nil)
+        c (icmp! "eq" call (ir/c-int 'i32 -1) "exec_user_code")
+        uce (cfg/create-block! nf "user_code.entry" (cfg/next-block nf entry))
+        we (cfg/create-block! nf "worker.exit" nil)]
+    (cfg/set-ip-end! we)
+    (cfg/emit-ret-void!)
+    (cfg/set-ip-end! entry)
+    (cfg/emit-condbr! c uce we)
+    (cfg/set-ip-end! uce)))
+
+(defn- create-target-deinit!
+  "createTargetDeinit (no teams reduction data): __kmpc_target_deinit()."
+  []
+  (runtime-call! "__kmpc_target_deinit" [] nil))
+
+(defn- emit-kernel-execution-mode!
+  "emitKernelExecutionMode: KERNEL_exec_mode, a weak protected constant i8 of the mode."
+  [kname mode]
+  (add-named-global! (str kname "_exec_mode") {:t 'i8 :linkage :weak :visibility :protected :constant true
+                                               :init (ir/c-int 'i8 mode)}))
+
+(defn- first-non-phi-or-dbg-id
+  "BasicBlock::getFirstNonPHIOrDbg: the id of the block's first instruction neither a phi nor a debug record."
+  [b]
+  (some #(when-not (or (:phi %) (:record %)) (:id %)) (:insts b)))
+
 (defn- create-outlined-target-fn!
-  "createOutlinedFunction on the host: an internal void function of the inputs' types and the implicit dyn_ptr, the parent's
-  target-cpu and target-features, its blocks entry, outlined.body and target.exit (branches), the body by `body-cb` (the alloca
-  point at entry's branch, the code point at outlined.body's start, the exit block), a return at target.exit; each input's
-  uses in it replaced by its argument (a constant's left, a global's refused)."
-  [fname inputs body-cb]
+  "createOutlinedFunction: an internal void function of the inputs' types (on the device a non-pointer passed as i64) and the
+  implicit dyn_ptr, the parent's target-cpu and target-features; on the device the kernel's exec mode global, in
+  llvm.compiler.used, and createTargetInit in its entry; then the blocks outlined.body and target.exit (branches), the body by
+  `body-cb` (the alloca point before the branch, the code point at outlined.body's start, the exit block), at target.exit (on
+  the device __kmpc_target_deinit) a return; each argument's accessor (`arg-accessor`, the device's: [the input's copy, the
+  code point after it]; the host's the argument) at the entry's first instruction and the user code's, and each input's uses
+  in the function replaced by its copy (a constant's left, the globals last); the debug records fixed up."
+  [fname inputs body-cb default-attrs arg-accessor]
   (let [parent l/*fn*
-        params (conj (mapv :t inputs) 'ptr)
+        device? (target-device?)
+        params (conj (mapv #(if (or (not device?) (ir/ptr-type? (:t %))) (:t %) 'i64) inputs) 'ptr)
         nm (unique-function-name! fname)
         args (vec (for [t params] {:k :local :t t :id (Object.)}))
         nf (atom {:kind :function :name nm :ret 'void :params params :varargs false :linkage :internal
@@ -3095,28 +3223,56 @@
                   :param-attrs (vec (repeat (count params) [])) :ret-attrs [] :args args :blocks []
                   :branches (java.util.IdentityHashMap.)})]
     (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
+    (when device?
+      (emit-used! "llvm.compiler.used" [(emit-kernel-execution-mode! nm (:exec-flags default-attrs))]))
     (let [entry (cfg/create-block! nf "entry" nil)]
       (binding [l/*fn* nf l/*insert* entry l/*insert-before* nil l/*cur-loc* nil]
-        (let [exit (cfg/split-bb! nf true "target.exit")
+        (when device?
+          (create-target-init! nf default-attrs)
+          (swap-state! update :alloca-raise (fnil conj []) nf))
+        (let [uce l/*insert*
+              exit (cfg/split-bb! nf true "target.exit")
               body (cfg/split-bb! nf true "outlined.body")
               alloca-ip (cfg/ip)]
           (cfg/with-guard (body-cb alloca-ip [body (cfg/first-id body)] exit))
           (cfg/set-ip-end! exit)
           (set! l/*cur-loc* nil)
+          (when device? (create-target-deinit!))
           (cfg/emit-ret-void!)
-          (let [pairs (map vector inputs (butlast args))
-                global? (fn [v] (or (= :global (:k v)) (and (= :expr (:k v)) (= 'addrspacecast (:op v)))))]
-            (doseq [[v a] pairs :when (not (global? v))]
-              (cond
-                (= :expr (:k v)) (replace-constant-uses! nf v a)
-                (#{:array :struct :vector} (:k v)) (orefuse "a constant aggregate mapped into a target region")
-                (ir/constant? v) nil
-                :else (doseq [[b id] (vec (cfg/users nf v))] (cfg/replace-uses-in! b id v a))))
+          (let [a-ip [entry (cfg/first-non-phi-id entry)]
+                _ (cfg/restore-ip! [uce (first-non-phi-or-dbg-id uce)])
+                global? (fn [v] (or (= :global (:k v)) (and (= :expr (:k v)) (= 'addrspacecast (:op v)))))
+                replace! (fn [v a]
+                           (cond
+                             (= :expr (:k v)) (replace-constant-uses! nf v a)
+                             (#{:array :struct :vector} (:k v)) (orefuse "a constant aggregate mapped into a target region")
+                             (ir/constant? v) nil
+                             :else (doseq [[b id] (vec (cfg/users nf v))] (cfg/replace-uses-in! b id v a))))
+                copies (vec (for [[v a] (map vector inputs (butlast args))]
+                              (let [c (if arg-accessor
+                                        (let [[c ip] (arg-accessor a v a-ip (cfg/ip) [exit (cfg/first-id exit)])]
+                                          (cfg/restore-ip! ip)
+                                          c)
+                                        a)]
+                                (when-not (global? v) (replace! v c))
+                                c)))
+                pairs (map vector inputs copies)]
             ;; DeferredReplacement: the globals last
-            (doseq [[v a] pairs :when (global? v)]
-              (replace-constant-uses! nf v a))
-            (fixup-debug-info! nf (into {} (map-indexed (fn [i [v _]] [(w/repl-key v) [(nth args i) i]]) pairs)))))))
+            (doseq [[v c] pairs :when (global? v)]
+              (replace-constant-uses! nf v c))
+            (fixup-debug-info! nf (into {} (map-indexed (fn [i [v c]] [(w/repl-key v) [c i]]) pairs)))))))
     nf))
+
+(defn- raise-constant-allocas!
+  "raiseUserConstantDataAllocasToEntryBlock: the allocas of a constant count in the blocks after the entry, in order, moved
+  before the entry's first non-phi instruction."
+  [fnrec]
+  (let [blocks (:blocks @fnrec)
+        entry (first blocks)
+        at (cfg/first-non-phi-id entry)]
+    (when-not at (fail "a kernel's entry block without instructions"))
+    (doseq [b (rest blocks), r (vec (:insts b)) :let [ai (alloca-info r)] :when (and ai (or (:alloca r) (:static ai)))]
+      (cfg/move-inst! b (:id r) entry at))))
 
 (def ^:private kernel-arg-version 5)
 
@@ -3161,19 +3317,38 @@
     (emit-branch! cont-b)
     (emit-block! cont-b "omp_offload.cont" true)))
 
-(declare emit-target-task!)
+(declare emit-target-task! create-host-target!)
 
 (defn create-target!
   "createTarget on the host: the region outlined (emitTargetRegionFunction: named by the entry, with an offload entry its
   .region_id global, weak constant i8 0, registered), then emitTargetCall: without an ID the host fallback (the outlined
   function called with the inputs and a null dyn_ptr); else the kernel launch (the offloading arrays of `gen-map-info`, the
   teams and threads, the trip count), under the if clause's then arm with the fallback in its else arm. Nowait and depend
-  refused (emitTargetTask). The point after it."
+  refused (emitTargetTask). The point after it. On the target device the kernel alone (the region outlined with `arg-accessor`,
+  registered with itself as its ID: setOutlinedTargetRegionFunctionAttributes' weak_odr, protected and the triple's kernel
+  calling convention), no call."
+  [{:keys [offload-entry? alloca-ip entry-info default-attrs runtime-attrs if-cond inputs gen-map-info body-cb custom-mapper
+           nowait? dyn-mem fallback deps arg-accessor]}]
+  (if (target-device?)
+    (let [ip (cfg/ip)
+          nf (create-outlined-target-fn! (target-entry-fn-name entry-info) inputs body-cb default-attrs arg-accessor)]
+      (when offload-entry?
+        (swap! nf assoc :linkage :weak_odr :visibility :protected)
+        (cond (t-amdgcn?) (swap! nf assoc :cconv "amdgpu_kernel")
+              (t-nvptx?) (swap! nf assoc :cconv "ptx_kernel"))
+        (register-target-region! entry-info (:name @nf) (:name @nf) 0))
+      ip)
+    (create-host-target! {:offload-entry? offload-entry? :alloca-ip alloca-ip :entry-info entry-info :default-attrs default-attrs
+                          :runtime-attrs runtime-attrs :if-cond if-cond :inputs inputs :gen-map-info gen-map-info
+                          :body-cb body-cb :custom-mapper custom-mapper :nowait? nowait? :dyn-mem dyn-mem :fallback fallback
+                          :deps deps})))
+
+(defn- create-host-target!
+  "createTarget on the host (create-target!'s)."
   [{:keys [offload-entry? alloca-ip entry-info default-attrs runtime-attrs if-cond inputs gen-map-info body-cb custom-mapper
            nowait? dyn-mem fallback deps]}]
-  (when (target-device?) (orefuse "createTarget on the target device"))
   (let [fname (target-entry-fn-name entry-info)
-        nf (create-outlined-target-fn! fname inputs body-cb)
+        nf (create-outlined-target-fn! fname inputs body-cb default-attrs nil)
         id (when offload-entry?
              (let [g (add-named-global! (platform-name [fname "region_id"])
                                         {:t 'i8 :linkage :weak :constant true :init (ir/c-int 'i8 0)})]
@@ -3280,7 +3455,13 @@
         (l/named-md-add! "omp_offload.info" (l/md-tuple [(i32 1) (l/md-string nm) (i32 (:flags e)) (i32 (:order e))]))))
     (doseq [e (sort-by :order (concat es (vals gs)))]
       (if (= :target-region (:kind e))
-        (emit-offloading-entry! (ir/c-global 'ptr (:id e)) (:addr e) 0 (:flags e) 0)
+        (if (gpu?)
+          ;; createOffloadEntry on a GPU: the kernel's attributes, no entry
+          (let [f (or (some #(when (= (:addr e) (:name @%)) %) (:functions @l/*m*)) (fail (str "the kernel " (:addr e))))]
+            (add-fn-attr! f ["kernel" ""])
+            (when (t-amdgcn?) (add-fn-attr! f ["uniform-work-group-size" ""]))
+            (add-fn-attr! f :mustprogress))
+          (emit-offloading-entry! (ir/c-global 'ptr (:id e)) (:addr e) 0 (:flags e) 0))
         (let [flags (long (:flags e))
               a (:addr e)]
           (when-not a (orefuse "a declare target variable without an address (EMIT_MD_DECLARE_TARGET_ERROR)"))
@@ -3289,7 +3470,7 @@
               (when-not (or (#{:internal :private} (:linkage g)) (= :hidden (:visibility g)))
                 (emit-offloading-entry! a (:name a) (:size e) flags 0)))))))
     (let [rf (requires-flags)]
-      (when (pos? (long rf))
+      (when (and (pos? (long rf)) (not (target-device?)))
         (emit-offloading-entry! (ir/c-null 'ptr) ".requires" 0 0x10 rf)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
