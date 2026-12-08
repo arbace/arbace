@@ -126,6 +126,8 @@ divergences M classed `:reader-diverges` and `:structural-in-reader` (board, 10:
 | Parser::emitWrongTokenError, Parser.cpp:254, findCommentStart :204 | `lex/wrong-token!` (blank lines and line comments backed over) |
 | Diagnostic::attachNote; parseFloatFromIntegerLiteral's note, Parser.cpp:432 | `:mlir/notes [[AT MSG] ...]` in the error's ex-data |
 | a caller's error after a callee's failure (AttrOrTypeFormatGen.cpp:193 `failed to parse X parameter 'Y' which is to be a `T``, :535 `expected a parameter name in struct`) | `:mlir/more [[AT MSG] ...]` (`lex/more-errors`), attrs.ae's parse-var! and struct keys |
+| OpFormatGen.cpp:547 propertyParserCode's `invalid value for property X, expected SUMMARY` at the property's start; AffineParser.cpp:277 `missing operand of negation`; LinalgOps.cpp:4964 `expected operation 'kind' attribute` | `:mlir/more` through `asm/more-errors` (the `custom op` prefix as CustomOpAsmParser::emitError gives it), affine.ae, ops/linalg.ae |
+| parseExtendedAttr/Type's resetToken(curLexerPos) after the dialect's parse, failed or not (DialectSymbolParser.cpp:279) | builtin.ae's parse-extended: the lexer after the symbol when its dialect's parser fails, so the caller's error is at the next token |
 | parseGenericOperationAfterOpName's `successors in non-terminator`, Parser.cpp:1441 (mightHaveTrait<IsTerminator>) | generic.ae at the `[`; `asm/might-be-terminator?` |
 | OpaqueAttr::verify, OpaqueType::verify (BuiltinAttributes.cpp:432, BuiltinTypes.cpp:314) through getChecked | builtin.ae's opaque symbols under `*allow-unregistered-dialect*` false |
 | parseDenseElementsAttrTyped, AttributeParser.cpp:965 (shaped, static, convertFromAttribute of the builtin element types) | builtin.ae's type-first `dense<...>` |
@@ -138,7 +140,7 @@ The kind checks decide only where the forms tell: a builtin form against a built
 class and any dialect form against a builtin one, a dialect symbol against its dialect's class by its mnemonic; an unported
 symbol against its own dialect's class, or an interface a dialect type may implement, is not checked (DECISION 633-D6).
 
-The unit cases (asm-test, test/mlir/asm_unit.ae): 19 errors (the message, line, column, notes and chained errors of each), 5 reads
+The unit cases (asm-test, test/mlir/asm_unit.ae): 22 errors (the message, line, column, notes and chained errors of each), 5 reads
 (a terminator's successors, the opaque symbol with the option, the custom name with and without a prefix, the generic tail), 4
 metadata cases (633-K9), and 4 controls: case 0's error against case 3's expectation, case 4 read with the option, case 6 without
 its notes, the attr-dict's place against the op's (each must fail).

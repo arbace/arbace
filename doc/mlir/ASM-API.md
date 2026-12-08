@@ -265,5 +265,12 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
   (`l/fail!`'s fourth argument), `:mlir/more [[AT MSG] ...]` the errors emitted after it as the failure unwinds (`l/more-errors st e
   pos msg`: AttrOrTypeFormatGen's `failed to parse X parameter 'Y' which is to be a `T``, the struct's `expected a parameter name in
   struct`); AT a section offset.
+- `(asm/more-errors p e loc msg)`: `l/more-errors` with CustomOpAsmParser::emitError's `custom op 'NAME' ` prefix inside a custom
+  op (a generated or hand-written op parser's error after a callee's failure: OpFormatGen's `invalid value for property X,
+  expected Y`, linalg.elementwise's `expected operation 'kind' attribute`); `(l/error-pos st)`: Parser::emitError(message)'s place.
+  `arbace.repr.mlir.ops.common/chain-error!` (E1's) keeps its second error in `:mlir/also` [{:mlir/error :at :line :col}]; the
+  contract's shape is `:mlir/more` (E1 may move to `asm/more-errors`; until then a check reads both).
+- A dialect symbol's failed parse leaves the lexer after the symbol (resetToken(curLexerPos)), so a caller's chained error is at the
+  next token, as MLIR's.
 - `parse-float`'s errors are the Parser's (no `custom op` prefix), the decimal literal's with its note `add a trailing dot to make
   the literal a float`.
