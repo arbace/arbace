@@ -90,6 +90,14 @@ deferrable ones) printed after the op. A type alias is used only after it has be
 definition). `printAlias` (`(h :alias x nil)`) lets a dialect printer print an alias of its parameter
 (`printStrippedAttrOrType`, `printConditionalAlias`).
 
+### The file metadata (`{-# ... #-}`)
+
+`printFileMetadataDictionary` and `printResourceFileMetadata`: the dialect resources the print reaches (builtin's
+`dense_resource<KEY>`, the test dialect's `e1di64_elements`; recorded by the print hook in the order first printed) that
+have data in the section's `dialect_resources`, as `"0x..."` in upper-case hex, then every `external_resources` entry the
+section holds (FallbackAsmResourceMap: a blob, a bool, an escaped string), with the C++'s commas and the limit of
+`--mlir-elide-resource-strings-if-larger`.
+
 ### Locations (`-mlir-print-debuginfo`)
 
 The parser's locations: an op written without `loc(...)` at its first token (its first result, else its name:
@@ -116,11 +124,12 @@ Additive, no behaviour change when unbound:
 Mapped: `-split-input-file[=MARKER]`, `-allow-unregistered-dialect`, `-mlir-print-op-generic`, `-verify-roundtrip`
 (accepted: the round trip itself is the read level's judge), `-mlir-print-local-scope`, `-mlir-print-unique-ssa-ids`,
 `-no-implicit-module`, `-mlir-print-debuginfo`, `-mlir-elide-elementsattrs-if-larger=N` (`dense_resource<__elided__>`
-for a non-splat elements attribute over N, a sparse one by its indices or values), `-verify-each` (a pass manager option:
-with no pass named, nothing to verify after), `-o FILE`. DECISION 633-E2b-3: any other option refuses (no verdict) rather
+for a non-splat elements attribute over N, a sparse one by its indices or values), `--mlir-elide-resource-strings-if-larger=N`
+(a resource entry whose text is longer than N left out, 0: every entry), `--mlir-print-skip-regions` (a region printed
+`{...}`, `print/*skip-regions*`), `-mlir-pretty-debuginfo` (printLocationInternal's pretty form, `print/*pretty-debuginfo*`
+and `print/loc-suffix`), `-verify-each` (a pass manager option: with no pass named, nothing to verify after), `-o FILE`. DECISION 633-E2b-3: any other option refuses (no verdict) rather
 than being ignored, so that a file whose output depends on it is never judged on a print that leaves it out. Refused today:
-`-emit-bytecode` (13 files), `-mlir-print-value-users`, `-mlir-pretty-debuginfo`, `--mlir-print-skip-regions`,
-`--mlir-elide-resource-strings-if-larger`, `--mlir-very-unsafe-disable-verifier-on-parsing`, `--irdl-file`,
+`-emit-bytecode` (13 files), `-mlir-print-value-users`, `--mlir-very-unsafe-disable-verifier-on-parsing`, `--irdl-file`,
 `--run-reproducer`, `--show-dialects`. lit's `test` (`test -f %t`) is a tool of the suite (`print_check.ae`'s
 `test-tool`).
 
@@ -171,8 +180,7 @@ the reader blockers) to 91 with E1b's ports merged.
 
 ## What is left
 
-- The printer: `printResources` (the file metadata block), `-mlir-print-value-users` and the omp name hooks (both need the
-  values' uses: a use table in `rename`), `--mlir-print-skip-regions` (a region printed `{...}`: D's `print-region`),
-  `-mlir-pretty-debuginfo`, `--mlir-elide-resource-strings-if-larger`.
+- The printer: `-mlir-print-value-users` and the omp name hooks (both need the values' uses: a use table in `rename`, and
+  the op ids SSANameState gives ops without results under that flag).
 - The reader blockers (`:custom-cpp`, `:custom-directive`): track P, measured by this check.
 - `:format-refusal`, `:defaults`: D2. `:bytecode`: L. `:dialect-attr-type`: F's follow-up.
