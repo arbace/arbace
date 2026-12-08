@@ -710,6 +710,15 @@ mlir-ods-oracle: ## by hand: every .td read alone by llvm-tblgen --dump-json and
 	bin/repr-mlir ods oracle $(if $(RECORD),--record)
 mlir-ods-directive: ## OpenMP's and OpenACC's common .td (mlir-tblgen --gen-directive-decl, arbace.mlir.directive) against test/mlir/directive-gen.sha256, with its negative controls (bin/repr-mlir ods directive --check [--record])
 	bin/repr-mlir ods directive $(if $(RECORD),--record,--check)
+.PHONY: mlir-preds-gen mlir-preds-check mlir-preds-cases mlir-preds-test
+mlir-preds-gen: ## MLS7's predicate table mlir/preds.edn made afresh from mlir/ods.edn and the hand table mlir/preds-hand.edn (bin/repr-mlir preds gen)
+	bin/repr-mlir preds gen
+mlir-preds-check: ## mlir/preds.edn regenerated, byte for byte, and its table controls (bin/repr-mlir preds check)
+	bin/repr-mlir preds check
+mlir-preds-cases: ## each mapped predicate's positive and negative value found among the reader's forms, against test/mlir/preds-cases.edn (bin/repr-mlir preds cases [--record]; RECORD=1)
+	bin/repr-mlir preds cases $(if $(RECORD),--record)
+mlir-preds-test: ## the cases judged on the table, each swapped as its negative control, and the controls, against test/mlir/preds-results.edn (bin/repr-mlir preds test [--record]; RECORD=1)
+	bin/repr-mlir preds test $(if $(RECORD),--record)
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)
