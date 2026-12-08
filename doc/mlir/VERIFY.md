@@ -282,6 +282,59 @@ The negative controls (`test/mlir/controls-diag.edn`, each subject passing first
 - `bin/repr-mlir diag test`'s `verify control-swap` (one case's diagnostics as another's) and diag's own.
 
 
+### At M3 (queue 633): the ODS half beyond the core tier, on `mlir2-1208` e3bde2a86
+
+M3 takes K's refusals (633-M16): the predicate table maps gpu, nvvm, rocdl, xevm, transform and test (doc/mlir/PREDS.md §8),
+the ODS half converts every property by its interface type, a predicate helper's own errors come before its trait's (633-M14,
+Bufferization/invalid.mlir#18-#23), and `run-port` takes E1f's result maps (633-M15). Recorded on `mlir2-M-verify` over
+e3bde2a86 (762 s, 2.45 GiB, the host shared with other tracks; the plain run on it ok, the 9 controls failing, 899 s, 2.47
+GiB); before: the record at e3bde2a86 (M2's final):
+
+| | before (e3bde2a86's record) | M3 |
+|---|---|---|
+| expects: pass / fail / refused / custom / left | 1,743 / 150 / 144 / 9 / 677 | 1,819 / 245 / 3 / 3 / 653 |
+| valid: pass / fail / custom (pass with a refusal) | 4,703 / 0 / 4 | 4,704 / 0 / 3 (19) |
+| classes | 677 left-to-passes, 144 ods-refused, 132 not-ported, 13 custom-not-ported, 9 ods-invariants, 4 op-verifier, 3 reader-diverges, 2 verifier-self-test | 653 left-to-passes, 195 not-ported, 42 op-verifier, 6 custom-not-ported, 3 ods-refused, 3 ods-invariants, 3 reader-diverges, 2 verifier-self-test |
+
+The moves, section by section:
+- the 144 `:ods-refused`: 41 pass (Dialect/LLVMIR/invalid.mlir#143, #220, #243, rocdl-cache-policy-invalid.mlir#0-#2, the
+  nvvm, gpu, xevm and transform tests' ODS messages), 62 `:not-ported` and 38 `:op-verifier` (the op's ODS check passes and
+  its C++ verifier, not ported, is what the test expects: NVVM's `is not supported on sm_NN` target checks, wmma's and
+  tcgen05's verifiers, the transform match ops', ConvertF32x4ToF8x4's rounding checks; six nvvm.shfl.sync sections reach the
+  later `block with no terminator`, the deferral of 633-M7, as MLIR checks a block's terminator on exit, Verifier.cpp:252-266),
+  3 left (IR/test-successor-verifier.mlir#2, #3: test.fallthrough_br's successor predicates, refused `:parse`;
+  Target/LLVMIR/arm-sme-invalid.mlir#2: arm_sme outside the table);
+- 28 `:left` sections pass: translation and pass tests whose expected errors are the verifier's (Target/LLVMIR/nvvm's
+  `*_invalid.mlir`, Dialect/MemRef/transform-ops.mlir#4); one goes to `:not-ported` (Target/LLVMIR/nvvm/convert_fp8x2_invalid.mlir#0,
+  ConvertBF16x2ToF8x2Op::verify's rounding check);
+- the 6 `:ods-invariants` of Bufferization/invalid.mlir#18-#23 pass (633-M14); the 3 left are the test dialect's types'
+  generated verifiers (IR/test-verifiers-type.mlir#6, #9, #12, F's);
+- 8 moves are the tree's, not M3's: e3bde2a86 reads the transform test ops (Linalg/transform-op-match.mlir#0-#2, #4,
+  transform-op-tile.mlir#2 to `:left`, match-ops-invalid.mlir#2 to `:not-ported`, transform-tile-and-fuse.mlir#1 passes) and
+  P2's printer gives IR/invalid-custom-print-parse.mlir#5 MLIR's message (passes).
+None passes less, and valid has no failure: 0 false positives over 4,707 sections. Func/invalid.mlir#25 and #26 give
+FuncOp::verifyRegions's message at the func instead of the terminator (the test dialect's terminator passes its ODS check
+now): E1f's ports giving `:at` (633-M15) place them. The unit cases (`bin/repr-mlir diag test`, 78 of 78) add
+`ods-helper-errors`, `ods-property-optional` (an OptionalProp's `-1` sign-extended fails `>= 0`, as MLIR's),
+`ods-property-enum-attr-form` (an EnumPropWithAttrForm property in its attribute form, no refusal; it fails, as it must,
+with the enums left out of the conversion) and `port-result-map`; `ods-after-refusal` takes an arm_neon op for its out-of-tier refusal (its rocdl op gives MLIR's error now).
+
+K's check (re-recorded; plain run byte for byte): A 309 match, 6 refused, 5 unread; B and B2 0 false positives; the seven
+controls fail (doc/mlir/VERIFY-ODS.md §3, M3). `preds cases` and `preds test` re-recorded (PREDS.md §8: 626 leaves, 617 with
+both values).
+
+**On mlir2-1208 89a108b3f merged** (53c87e7d9, D5's reads, then the coordinator's OK'd head with L6; `mlir2-M-verify`
+after `62aa38d95`). Recorded (652 s, 2.43 GiB): expects 1,821 pass, 245 fail, 3 refused, 0 custom, 654 left; valid 4,707
+pass, 0 fail, 0 custom (19 pass with an op the ODS half refused); the plain run ok, the 9 controls failing (602 s, 2.47 GiB); the classes 654 left-to-passes, 195 not-ported, 42
+op-verifier, 3 reader-diverges, 3 ods-refused, 3 ods-invariants, 2 verifier-self-test. Against M3 on e3bde2a86 the moves are
+the merged reader's: the 6 `:custom-not-ported` sections read now, 5 pass (Linalg/transform-ops-invalid.mlir#14,
+transform-tile-and-fuse-pack-unpack.mlir#2, Vector/invalid.mlir#234, IR/enum-attr-roundtrip.mlir#0, IR/properties.mlir#0) and
+1 is `:left` (Linalg/scalable-pack-consumer-fusion.mlir#3); valid's 3 custom pass. Vector/invalid.mlir#234 passes by 633-M17
+(before it, a first record on the merge gave the use's type mismatch first, `:ods-invariants`); IR/enum-attr-roundtrip.mlir#0
+passes without a refusal by EnumPropWithAttrForm's attribute form (VERIFY-ODS.md §3). The unit cases 79 of 79 (`format-types-before-operands` added);
+roundtrip ok on the merge of 53c87e7d9 (core 8,886, conversion 782 of 785, samples 10; 239 s, 2.32 GiB; L6 changes only the
+bytecode's files and the oracle's).
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
@@ -400,6 +453,48 @@ reached a later structural one (`block with no terminator` after an op whose ODS
 first message is ours, the cause the missing check. The sections whose expected diagnostics are all structural are counted
 apart (`v/structural-messages`), so a structural miss cannot hide in a deferred class.
 
+**DECISION 633-M14 (a predicate helper's own errors, before its trait's).** typesMatchAfterBufferization, the helper of
+bufferization.to_buffer's and to_tensor's PredOpTrait, emits verifyCompatibleBufferType's errors through the op before it
+returns false (BufferizableOpInterface.cpp:1085-1092, BufferizationDialect.cpp:42-60: `shapes do not match`, `element types do
+not match`), so MLIR reports them before the trait's `failed to verify that specified tensor and buffer types match`. The
+predicate table's runtime collects a helper's messages in `arbace.mlir.preds/*emitted*`, which the ODS half binds while it
+evaluates a PredOpTrait; the trait's failure carries them as `:before`, and `op-invariants!` emits each at the op ahead of the
+failure's message (Dialect/Bufferization/invalid.mlir#18-#23; the unit case `ods-helper-errors`). Alternatives considered: a
+hand entry per helper message in the diag check's classes (it would excuse, not produce, MLIR's diagnostics), and the helper
+returning a diagnostic instead of a boolean (the table's expressions are booleans, as the C++ predicates are).
+
+**DECISION 633-M15 (a port's result: the check side of E1f's shape).** Agreed with E1 on the board (2026-12-08T15:12:15Z,
+15:16:42Z): a registration's `:verify`, `:verify-regions` and `:verify-symbol-uses` return nil (success), a message (an error at
+the op, as before), or a map `{:message MSG :at FORM :notes [[FORM-or-nil MSG] ...] :more [MSG ...]}`: the error at the op whose
+form is identical to `:at` (absent or not found: at the op itself), each note at its form or, nil, at the error's place, and
+each `:more` message an error at the op after them. That is `emitOpError` on another op (FuncOp::verifyRegions's
+`returnOp->emitOpError`, FuncOps.cpp:304), `attachNote`, and a verifier that emits more than once. The verifier sets D's
+`asm/port-results-at` when the var exists and calls `asm/attr-symbol-uses` (SymbolUserAttrInterface's uses, E1f's registry)
+right after an op's `:verify-symbol-uses`, both through `ns-resolve`, so M3 and E1f merge in either order: before E1f the
+vars are absent and nothing changes. The unit case `port-result-map` registers a port for itself and checks the three places.
+Alternatives considered: a vector of diagnostics with their positions (the ports have forms, not positions, and the verifier
+owns the positions), and a second registration key for the map shape (two shapes of one thing).
+
+**DECISION 633-M16 (the predicate table beyond the core tier: six dialects).** M3 maps the predicates of gpu, nvvm, rocdl,
+xevm, transform and test (K's 633-K10, option (b): by the dialects the diag check's refused sections name), with the
+translator's additions of doc/mlir/PREDS.md §8 and no new hand entry (one less: DenseArrayStrictlySorted's adjacent_find is
+the translator's now). arm_sme stays out (its one diag section's op brings 38 leaves, 15 refused); omp, shard and the rest
+are left to the readers' reach. A property's value is its interface value by the interface type (ODSSupport.cpp's sign
+extension; OptionalProp, ArrayProp), not the attribute's integer zero-extended as before: with the six dialects' properties
+(the test dialect's `int64_t` ones) a zero extension would have passed `-1 >= 0`. Alternatives considered: all 48 dialects at
+once (K10's option (a): 1,409 leaves, 383 of them refused by K's translator: refusals moved, not removed), and per-section hand classes for the
+refusing ops (no check at all).
+
+**DECISION 633-M17 (a declarative format's parse-time checks before its operands resolve).** A generated parser checks the
+inherent attributes as it reads its attr-dict and the types it resolves through a transformer (genParserTypeResolution,
+OpFormatGen.cpp:1700) before it resolves its operands at its end (OpFormatGen.cpp:1416-1431); the resolve stage now runs
+`verify-inherent-attrs` and `verify-format-types` for an op read by its declarative format after its regions and before its
+late operands, and `verify-properties-conversion` once the op is made, as before; a generic op and a hand-written parser
+keep all three after the operands. Dialect/Vector/invalid.mlir#234 (D5 reads it: `vector.from_elements %a, %b :
+vector<[2]xf32>` with `%b: i32`) gives MLIR's `'dest' must be fixed-length vector ...`, not `use of value '%b' expects
+different type than prior uses` (the unit case `format-types-before-operands`). Alternative considered: the checks after the
+operands for every op, as at M2 (the first error is then the resolution's, which MLIR never reaches).
+
 ## 23.1.7 against the pin
 
 None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR tool (no `mlir-opt`), so nothing of ML6 was run
@@ -409,14 +504,17 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
 
 ## What is left
 
-- K's refusals (144 sections of `:ods-refused`): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
-  transform, gpu, xevm, rocdl), K's to extend (633-K10); the predicates' helpers that emit their own errors
-  (`Dialect/Bufferization/invalid.mlir#18`-`#23`: `verifyCompatibleBufferType`'s `shapes do not match`, BufferizationDialect.cpp:42-60).
+- The ODS half's last refusals (3 `:ods-refused`): test.fallthrough_br's successor predicates (the op's block among its
+  region's, IR/test-successor-verifier.mlir#2, #3) and arm_sme (Target/LLVMIR/arm-sme-invalid.mlir#2); the dialects still
+  outside the table (omp, shard, arm_neon, acc and the rest: doc/mlir/VERIFY-ODS.md §3, M3). Until M3: 144 sections, the
+  six dialects' predicates and Bufferization's helper errors (633-M14, 633-M16).
+- The six dialects' C++ verifiers the ODS half now reaches (62 `:not-ported`, 38 `:op-verifier` at M3: NVVM's, the
+  transform match ops'), the dialects' tracks' to port.
 - The builtin attributes' and types' verifiers and a type's generated verifier (most of the 132 `:not-ported`:
   `IR/invalid-builtin-attributes.mlir`, `IR/invalid-builtin-types.mlir`, `Dialect/LLVMIR/types-invalid.mlir`;
   `IR/test-verifiers-type.mlir#6`, `#9`, `#12`; F's).
-- The ports' messages emitted at another op (E1e's API returns the message alone: `Dialect/Func/invalid.mlir#2`,
-  `IR/diagnostic-handler-verify-regex.mlir#2`), InferTypeOpInterface's `failed to infer returned types`
+- The ports' messages emitted at another op (E1e's API returns the message alone: `Dialect/Func/invalid.mlir#2`, `#3`, `#25`,
+  `#26`, `IR/diagnostic-handler-verify-regex.mlir#2`; the check side takes E1f's maps since M3, 633-M15), InferTypeOpInterface's `failed to infer returned types`
   (`Dialect/Vector/invalid.mlir#24`, `#25`), SymbolUserAttrInterface's symbol uses.
 - 633-M12 against D4's `verify-inherent-attrs` (board, 13:08:38Z: "take :at from the result as it is"): the two agree on a
   declarative op's dictionary and on a structured op's attribute read after its dictionary; for an attribute written in a

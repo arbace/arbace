@@ -2307,8 +2307,15 @@ covers what.
   (`typesMatchAfterBufferization`, the builtin tensors' `verifyCompatibleBufferType`), `mlir/tools/mlir-tblgen/EnumsGen.cpp`'s
   enum attributes' `classof`, `OpDefinitionsGen.cpp`'s substitutions (`populateSubstitutions`, `getOperand`),
   `mlir/lib/TableGen/Operator.cpp`'s `getGetterName` with `llvm/lib/Support/StringExtras.cpp`'s
-  `convertToCamelFromSnakeCase`, and `llvm/include/llvm/ADT/STLExtras.h`'s `hasNItems`, `hasNItemsOrLess`, `is_sorted`; no code
-  copied. `mlir/preds-hand.edn` maps ten predicates by hand, quoting the LLVM Project's C++ (the `:pred` texts) and citing
+  `convertToCamelFromSnakeCase`, and `llvm/include/llvm/ADT/STLExtras.h`'s `hasNItems`, `hasNItemsOrLess`, `is_sorted`; since
+  queue 633's M3 (the table beyond the core tier, doc/mlir/PREDS.md §8) also `mlir/lib/TableGen/AttrOrTypeDef.cpp`'s
+  `getAccessorName`, `mlir/include/mlir/IR/Attributes.h`'s `hasPromiseOrImplementsInterface` with the `declarePromisedInterface`
+  calls of `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp`, `ROCDLDialect.cpp`, `XeVMDialect.cpp` and
+  `mlir/lib/Dialect/SPIRV/IR/SPIRVDialect.cpp`, `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp` (the C++ types' keywords,
+  `MMAMatrixType::getElementType`), `mlir/include/mlir/IR/Properties.td`, `EnumAttr.td` and `mlir/lib/IR/ODSSupport.cpp` (the
+  properties' predicates and their conversion from attributes), `TypeUtilities.cpp`'s `getFlattenedTypes`, `TupleType::getTypes`,
+  and `mlir/include/mlir/Support/LLVM.h`'s using-declarations; no code copied. `mlir/preds-hand.edn` maps nine predicates by hand
+  (ten until M3), quoting the LLVM Project's C++ (the `:pred` texts) and citing
   `mlir/include/mlir/Dialect/Vector/IR/VectorOps.td`, `VectorAttributes.td`, `mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td`,
   `mlir/include/mlir/IR/CommonAttrConstraints.td` and `BuiltinTypes.h`; `mlir/preds.edn`, `test/mlir/preds-cases.edn`,
   `test/mlir/preds-results.edn` and `test/mlir/controls-preds.edn` hold the predicates' C++ text from `mlir/ods.edn`: these five
