@@ -3277,6 +3277,12 @@
     ;; object's arguments (resolve_for_vtable), whose body is core's shim (the record's)
     (cond
       (= shim "closure-once-shim") {:def d :args (erase-regions a) :shim :vtable}
+      ;; queue 632b: and a FnOnce closure's, which resolves to the closure's own body: resolve_for_vtable makes every method with
+      ;; a by-value Self (FnOnce::call_once) VTableShim(method) at the object's arguments before it resolves anything, whatever the
+      ;; closure's kind, the shim's call then the body (spawn_unchecked's `*mut {closure#1} as *mut dyn FnOnce() + Send`, a
+      ;; library closure: its vtable named the body, and threads.rs's 13 VTableShims stayed the record's)
+      (and (nil? shim) (= :fn-once (get fn-trait-kind mt)) (vector? c) (= :closure (first c)))
+      {:def m :args (erase-regions args) :shim :vtable}
       ;; queue 571 (C6 L1): a function item or pointer as an Fn object (`&imp::canonicalize as &dyn Fn(&CStr) -> ..`,
       ;; sys::fs's with_native_path): FnOnce::call_once by value is its VTableShim, call_mut and call by reference its
       ;; FnPtrShims, each the trait's method at the object's arguments instantiated here (resolve_for_vtable)
@@ -3739,9 +3745,15 @@
                                                      :when (empty? (filter #(#{:type :const} (:kind %)) (c/all-params (c/generics-of m))))]
                                                  m)
                                                ;; RF14: a vtable's entries resolved to a local function at no type argument
+                                               ;; (queue 632b: a VTableShim's (core's shim) by the item its call resolves to, a
+                                               ;; FnOnce closure's own body, as the collector walks the shim)
                                                (for [[_ _ c tr targs] (when b (dyn-casts b))
                                                      [k m sa] (try (entries-at tr targs) (catch Throwable _ nil)) :when (= :method k)
-                                                     :let [i (try (vtable-instance c tr targs m sa) (catch Throwable _ nil))]
+                                                     :let [i (try (vtable-instance c tr targs m sa) (catch Throwable _ nil))
+                                                           i (if (and i (= :vtable (:shim i)))
+                                                               (let [r (try (resolve-instance (:def i) (:args i)) (catch Throwable _ nil))]
+                                                                 (when (and r (nil? (nth r 2 nil))) {:def (first r) :args (second r)}))
+                                                               i)]
                                                      :when i :let [k (local-key (:def i) (:args i))] :when k]
                                                  k))]
                         ;; queue 600 (rust-host-1203b): a foreign function the body calls or reifies (an `extern "sysv64" { .. }`
