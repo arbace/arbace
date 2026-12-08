@@ -1005,8 +1005,13 @@ without trailing significand bits the significand 1, its integer bit, its NaN (0
 53 - 1 = 52 (APFloat.cpp:2522-2524) and keeps the category NaN, unquieted (`is_signaling` false: NanOnly); and
 convertIEEEFloatToAPInt (APFloat.cpp:3443 on) clears the integer bit, leaving the exponent all ones over a zero fraction: +inf's
 bits, which printf prints `inf` (read in the pin's llvm/lib/Support/APFloat.cpp). The op's definition makes a NaN and the pin's
-runtime prints inf: the pin's contradiction (S's class, 633-S5 (a)), mliri's print unchanged (its toF64Bits says so since N2).
-Rejected: printing `nan` (S2's expectation from the definition): not what the pin's runner prints.
+runtime prints inf: mliri's print unchanged (its toF64Bits says so since N2), the four rows out of S's `:mliri-bug` into a class of
+their own in test/mlir/divergences-synth.edn, `:pin-print` (kind `:by-design`, the evidence above, S2's report kept as
+`:reported`; next: S's generator expects the pin's `inf` in those lanes, or leaves them out as 633-S5 (a) does), so `:mliri-bug`
+holds no row (the coordinator gave track N S's files for that edit; proposed on the board 18:11:28Z and 18:44Z). Rejected: printing
+`nan` (S2's expectation from the definition): not what the pin's runner prints; the class `:pin-contradiction` (its rows are
+cases the generator does not write, none recorded). synth's AOT entry point (`bin/lib/repr-mlir/synth.bash`, S2's) prunes the
+shared cache with `aot_prune` (owner `aot-synth`) in place of its loop over its own `progs/`, which the shared cache left empty.
 
 **No host path in a record** (DECISION 633-N8 (h); the coordinator's landing blocker, D's find on the row, 2026-12-08T18:19:20Z).
 The AOT record's DIGEST hashed the run's stdout, and the runtime verification's programs print each failing op's location,
@@ -1061,3 +1066,12 @@ in this worktree (the pin's SHA-256 and SHA-512 checked, 59 paths, 106 MB); eval
 the shared tree's (`cmp`), the control's subject printing the private path and digesting none. Then on the shared tree
 `--essential` (86 files, 161 runs: elements.mlir added as a control's subject) 18:29:35Z to 18:30:19Z, exit 0, 158 pass, 3 as
 eval, 93 controls; plain eval --aot 18:30:19Z to 18:31:32Z, exit 0.
+
+S2's synthetic corpus on mlir2-1208 d59b4c229 merged (8c610acd1): `bin/repr-mlir synth eval` 18:45:32Z to 18:47:11Z, 566
+programs, **562 pass** (S2's record 560: vector-shape/elements.mlir and memref-views/collapse-expand.mlir now pass), the 4 others
+f8E8M0FNU's NaN lanes; `synth eval --record` 18:47:49Z to 18:49:11Z with them in `:pin-print`, `:mliri-bug` empty, 25 controls
+ok; `synth eval --aot --record` 18:49:16Z to 19:07:22Z, cold (mliri changed since S2's record): 570 programs built into the shared
+cache (owner `aot-synth`), 959.9 s in all, mean 1.68 s, at most 9.80 s, peak RSS 1,049 MiB; 562 of 566 pass, the 4 others
+`as-eval/pin-print`, ops in compiled regions 54,595, **none running its own exec** (vector.to_elements' 5 compiled), 18 controls
+ok; the rows that changed: elements.mlir and collapse-expand.mlir, both levels. Neither synth record holds a host path. The shared
+cache after both entry points' whole runs: 867 programs (297 eval's, 570 synth's), 5.2 GB.
