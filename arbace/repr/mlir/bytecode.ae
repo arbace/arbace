@@ -144,12 +144,16 @@
 
 (defn opt-print
   "mlir-opt's print of a section's forms: the root operation (the implicit module made), its locations dropped, each op
-  with a custom printer in its custom form (asm/canonical-text); generic where the custom print fails."
-  ^String [forms]
-  (let [md (filter #(and (seq? %) (= 'file-metadata (first %))) forms)
-        fs (strip-locs (into [(bw/root-form (bw/resolve-aliases forms))] md))]
-    (try (asm/canonical-text fs (printer-flags fs))
-         (catch Throwable _ (asm/canonical-text fs "")))))
+  with a custom printer in its custom form (asm/canonical-text); generic where the custom print fails, and every op with
+  `generic` (-mlir-print-op-generic, L3)."
+  (^String [forms] (opt-print forms false))
+  (^String [forms generic]
+   (let [md (filter #(and (seq? %) (= 'file-metadata (first %))) forms)
+         fs (strip-locs (into [(bw/root-form (bw/resolve-aliases forms))] md))]
+     (if generic
+       (asm/canonical-text fs "")
+       (try (asm/canonical-text fs (printer-flags fs))
+            (catch Throwable _ (asm/canonical-text fs "")))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; MLIR's identity of the IR: the normal form two sections are compared in
@@ -347,7 +351,7 @@
 
 (def ^:private known-opts
   #{"allow-unregistered-dialect" "emit-bytecode" "emit-bytecode-version" "emit-bytecode-producer" "mlir-print-local-scope"
-    "o" "split-input-file" "elide-resource-data-from-bytecode" "verify-roundtrip"})
+    "o" "split-input-file" "elide-resource-data-from-bytecode" "verify-roundtrip" "mlir-print-op-generic"})
 
 (defn- read-input
   "mlir-opt's input: the bytes (a file of the pin, or one the pipeline wrote) or stdin."
@@ -411,7 +415,8 @@
                               ;; mlir-opt prints the IR it holds, which keeps no value or block name of a text input
                               ;; (the printer numbers them): a text section's forms printed as read back from their
                               ;; bytecode, which carries none (L3)
-                              :else {:text (opt-print (if (bytecode? bs) (:forms sec) (unnamed (:forms sec))))})))
+                              :else {:text (opt-print (if (bytecode? bs) (:forms sec) (unnamed (:forms sec)))
+                                                      (has-flag? args "mlir-print-op-generic"))})))
                           sections)
             err (apply str (keep :diag results))
             out (if emit
@@ -551,9 +556,15 @@
   ["Dialect/LLVMIR/alias.mlir" "Dialect/LLVMIR/bytecode.mlir" "Dialect/LLVMIR/debuginfo.mlir" "Dialect/LLVMIR/ifunc.mlir"
    "Dialect/LLVMIR/indirectbr.mlir" "Dialect/LLVMIR/mmra.mlir" "Dialect/LLVMIR/ptr.mlir" "Dialect/LLVMIR/roundtrip.mlir"])
 
+(def other-run-files
+  "The pin's other tests whose RUN lines run the bytecode (`-emit-bytecode` or `--verify-roundtrip`; L3): the native
+  properties' own (IR/properties-bytecode-roundtrip.mlir, the ptr dialect's ops), quant's encodings, math's and SMT's."
+  ["Dialect/Math/ops.mlir" "Dialect/Ptr/ops.mlir" "Dialect/Quant/Bytecode/types.mlir" "Dialect/SMT/array.mlir"
+   "Dialect/SMT/basic.mlir" "Dialect/SMT/bitvectors.mlir" "Dialect/SMT/integers.mlir" "IR/properties-bytecode-roundtrip.mlir"])
+
 (defn run-test-files
-  "The test files whose RUN lines the check runs: every `.mlir` under test/Bytecode and test/Dialect/Builtin/Bytecode, and
-  the LLVM dialect's of `llvm-run-files`."
+  "The test files whose RUN lines the check runs: every `.mlir` under test/Bytecode and test/Dialect/Builtin/Bytecode, the
+  LLVM dialect's of `llvm-run-files` and (L3) the others of `other-run-files`."
   [^String root]
   (let [out (java.util.ArrayList.)]
     (doseq [d ["Bytecode" "Dialect/Builtin/Bytecode"]]
@@ -562,7 +573,7 @@
                   (doseq [c (.listFiles f)] (walk c))
                   (when (.endsWith (.getName f) ".mlir") (.add out (rel root (.getPath f))))))]
         (walk (java.io.File. (str root "/" d)))))
-    (into (vec (sort out)) llvm-run-files)))
+    (-> (vec (sort out)) (into llvm-run-files) (into other-run-files))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; text written to bytecode and read back
@@ -635,7 +646,8 @@
   (str ";; repr/mlir's bytecode level (bin/repr-mlir bytecode; doc/mlir/BYTECODE.md; ML7): one row a check, [ID RESULT REASON].\n"
        ";; mlirbc/FILE: the `.mlirbc` read, written back byte for byte, its generic print read again to the same forms and that\n"
        ";; text written to the same bytes (bin/repr-mlir bytecode roundtrip). run/FILE:LINE: a RUN line of test/Bytecode,\n"
-       ";; test/Dialect/Builtin/Bytecode or the LLVM dialect's --verify-roundtrip tests (arbace.repr.mlir.bytecode/llvm-run-files)\n"
+       ";; test/Dialect/Builtin/Bytecode, the LLVM dialect's --verify-roundtrip tests (arbace.repr.mlir.bytecode/llvm-run-files) or\n"
+       ";; the pin's other bytecode tests (other-run-files)\n"
        ";; run as lit runs it, mlir-opt simulated by the reader, the writer and the canonical print,\n"
        ";; FileCheck by arbace.filecheck (the line's own verdict). text/CORPUS/FILE#N (text-vN/... at version N): the section's text\n"
        ";; written to bytecode and read back to the same normal form, and written again to the same bytes (bin/repr-mlir bytecode\n"

@@ -14,7 +14,7 @@ doc/mlir/MLIR-SURVEY.md, ML7 and MLS16 (a).
 | `read FILE.mlirbc [-o OUT.ae]` | the file's forms as `.ae` text, its layer in the last line; a read error as mlir-opt prints it (`FILE:0:0: error: ...` and the producer's note), exit 1 |
 | `write IN.ae\|IN.mlir [-o OUT] [--version N] [--producer P] [--elide-resource-data]` | forms written as bytecode, as `mlir-opt -emit-bytecode` writes them (an `.ae` from `read` with its layer: the file's own version, producer and use-list orders unless given) |
 | `roundtrip [--record] [FILE...]` | each `.mlirbc` of the pin's `mlir/test` (all 34 by default) read, written back byte for byte, its generic print read again to the same forms and that text written to the same bytes |
-| `check [--record] [--version N] [--only RE] [runs] [samples] [bytecode-tests] [core-tier]` | `runs`: the RUN lines of `test/Bytecode`, `test/Dialect/Builtin/Bytecode` and the LLVM dialect's eight `--verify-roundtrip` tests (since L2) run as lit runs them; the others: each section's text written to bytecode (at version N, default 6), read back to the same normal form and written again to the same bytes |
+| `check [--record] [--version N] [--only RE] [runs] [samples] [bytecode-tests] [core-tier]` | `runs`: the RUN lines of `test/Bytecode`, `test/Dialect/Builtin/Bytecode`, the LLVM dialect's eight `--verify-roundtrip` tests (since L2) and the pin's other eight bytecode tests (since L3) run as lit runs them; the others: each section's text written to bytecode (at version N, default 6), read back to the same normal form and written again to the same bytes |
 | `td [--record]` | `mlir/bytecode-builtin.edn` and (since L2) `mlir/bytecode-llvm.edn` regenerated from the pin's `BuiltinDialectBytecode.td` and `LLVMDialectBytecode.td`, and (since L3) `mlir/bytecode-props.edn` from the op records of the dialects whose ops have native properties, compared byte for byte, each with its negative control |
 
 Rows against `test/mlir/bytecode-results.edn`, every non-pass in a class of `test/mlir/divergences-bytecode.edn` (goi's
@@ -81,10 +81,12 @@ bytes for text exist here, and builtin_fixed.mlir's own `cmp` against builtin_fi
   print again, equal forms (asm/normalize, else the normal forms' entries); that text written, the same bytes.
 - **runs**: each RUN line of `test/Bytecode/**`, `test/Dialect/Builtin/Bytecode/*` and (L2) the LLVM dialect's
   `--verify-roundtrip` tests (`Dialect/LLVMIR/{alias,bytecode,debuginfo,ifunc,indirectbr,mmra,ptr,roundtrip}.mlir`,
-  `arbace.repr.mlir.bytecode/llvm-run-files`) as lit runs it: pipefail, `not`, `2>&1`,
+  `arbace.repr.mlir.bytecode/llvm-run-files`) and (L3) the pin's other tests with a bytecode RUN line (`other-run-files`:
+  `Dialect/Math/ops.mlir`, `Dialect/Ptr/ops.mlir`, `Dialect/Quant/Bytecode/types.mlir`, `Dialect/SMT/{array,basic,bitvectors,integers}.mlir`,
+  `IR/properties-bytecode-roundtrip.mlir`) as lit runs it: pipefail, `not`, `2>&1`,
   `%t` shared across a test's lines, mlir-opt simulated for `-allow-unregistered-dialect`, `-emit-bytecode`,
   `-emit-bytecode-version`, `-emit-bytecode-producer`, `-mlir-print-local-scope`, `-o`, `-split-input-file`,
-  `-elide-resource-data-from-bytecode`, `-verify-roundtrip` (its bytecode half, then the output as without it, as
+  `-elide-resource-data-from-bytecode`, `-mlir-print-op-generic` (L3), `-verify-roundtrip` (its bytecode half, then the output as without it, as
   MlirOptMain.cpp's performActions: before L2 it printed nothing; anything else, a pass, `unsupported:`, classed), its output the
   canonical print (`asm/canonical-text` where an op printer is registered, generic otherwise; since L3 a text input's forms
   printed as read back from their bytecode, without the text's value and block names, DECISION 633-L7), FileCheck by
@@ -315,7 +317,15 @@ with `_check/text-native-props`, `_check/text-llvm-add-props`, `_check/run-llvm-
 control for the properties table (one name changed). A `:text` control whose write or read back fails now counts as
 differing (before, it errored).
 
-**The record** (`test/mlir/bytecode-results.edn`, re-recorded at 68cc4f69d merged): 7,222 rows (6,836 before). Every changed
+**The pin's other bytecode tests.** The runs take the eight tests outside test/Bytecode, Builtin and LLVMIR whose RUN lines
+run the bytecode (`-emit-bytecode` or `--verify-roundtrip`), with `-mlir-print-op-generic` simulated (math's second RUN
+line): IR/properties-bytecode-roundtrip.mlir (`mlir-opt -emit-bytecode %s | mlir-opt | FileCheck`, its CHECK `value = 3`:
+the attribute-coded native property end to end) and Dialect/Math/ops.mlir's two lines pass; Ptr's and SMT's four stop at
+the text read (`:run-input-not-read`), quant's at its custom encoding (`:custom-encoding`). Their sections that read join
+the bytecode-tests corpus (Math#0 and properties-bytecode-roundtrip#0 pass; quant's #0 is refused, `:custom-encoding`;
+properties-bytecode-roundtrip#0 at versions 0-4 loses its property as MLIR does, new class `:native-props-below-v5`).
+
+**The record** (`test/mlir/bytecode-results.edn`, re-recorded at 68cc4f69d merged): 7,252 rows (6,836 before). Every changed
 row:
 
 | row | before | now | kind |
@@ -328,17 +338,21 @@ row:
 | text/core-tier/IR/invalid-properties.mlir#6 | refused: test.with_properties' | pass | improvement |
 | text/core-tier/IR/properties-bytecode-roundtrip.mlir#0 | refused: test.using_int_property_with_worse_bytecode's | pass | improvement |
 
-New rows, all pass: 365 core-tier sections (the read level reads them since the merge; among them openmp-llvm.mlir#5, #6,
-#7 and #23, whose generic `omp.wsloop`/`omp.simd` give no segment sizes, 633-L8), the bytecode-tests
-`Dialect/LLVMIR/{alias.mlir#2,debuginfo.mlir#0,indirectbr.mlir#0}` at version 6 and at each of 0-5 (18). No row is gone.
+New rows, 416: 398 pass (365 core-tier sections the read level reads since the merge, among them openmp-llvm.mlir#5, #6, #7
+and #23, whose generic `omp.wsloop`/`omp.simd` give no segment sizes, 633-L8; the bytecode-tests
+`Dialect/LLVMIR/{alias.mlir#2,debuginfo.mlir#0,indirectbr.mlir#0}`, `Dialect/Math/ops.mlir#0` and
+`IR/properties-bytecode-roundtrip.mlir#0` at version 6 and at 0-5 where they pass; the runs Math/ops.mlir:1, :2 and
+IR/properties-bytecode-roundtrip.mlir:1), 18 classed: the runs Ptr/ops.mlir:1 and SMT's four (`:run-input-not-read`),
+Quant/Bytecode/types.mlir:1 and its section #0 at 6 and 0-5 (`:custom-encoding`, 8), properties-bytecode-roundtrip.mlir#0 at
+0-4 (`:native-props-below-v5`, new class, 5). No row is gone.
 
 | check | result |
 |---|---|
 | mlirbc (roundtrip) | 6 of 34, as before; 6.5 s, 1.21 GB peak |
-| run | 52 of 75 (50 before: alias, indirectbr); 23 non-passes classed |
-| text/samples, bytecode-tests | 15 of 16; 63 of 63; at versions 0-5 14 of 16 (0-4) and 15 of 16 (5) for the samples, 63 of 63 each for the tests (17-21 s, 1.53-1.67 GB peak each) |
+| run | 55 of 84 (50 of 75 before: alias, indirectbr, math's two, properties-bytecode-roundtrip); 29 non-passes classed |
+| text/samples, bytecode-tests | 15 of 16; 65 of 66; at versions 0-4 14 of 16 for the samples and 64 of 66 for the tests, at 5 15 of 16 and 65 of 66 (9-21 s, 1.53-1.73 GB peak each) |
 | text/core-tier | 6,553 of 6,560 (6,185 of 6,195 before): 6 test dialect interfaces, 1 undefined value |
-| check (runs, samples, bytecode-tests) | 24-31 s, 1.60-1.65 GB peak |
+| check (runs, samples, bytecode-tests) | 37 s, 1.62 GB peak |
 | check core-tier | 2 min 55 s in seven processes, 2.22 GB peak |
 | td (three tables) | 16.1 s, 0.89 GB peak |
 
