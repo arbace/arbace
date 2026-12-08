@@ -1,0 +1,335 @@
+(ns arbace.repr.mlir.props
+  "repr/mlir's ODS properties (queue 633, D2; doc/mlir/FORMAT.md, \"Properties\"): the property families of
+  mlir/include/mlir/IR/Properties.td and EnumAttr.td at llvmorg-23.1.5 interpreted from mlir/ods.edn's records (their code
+  and TableGen classes, arbace.mlir.ods), as OpFormatGen's generated parser and printer run them: a property's parser and
+  optional parser (genPropertyParser), its printer, its convertToAttribute (getPropertiesAsAttr: the forms keep a property
+  as its attribute, the op's `:props` entry) and convertFromAttribute (the printer and prop-dict read the forms back), its
+  default value and its storage's initial value (Operation::create: a property the text leaves out keeps it).
+
+  A family is taken only when the property's code is the family's own, text for text (whitespace aside): UnitProp, BoolProp,
+  IntProp (int64_t, int32_t, int8_t, uint8_t: ODSSupport's overloads), StringProp, EnumProp, EnumPropWithAttrForm (its
+  IntegerAttr storage), NamedEnumProp, NamedEnumPropWithAttrForm, and DefaultValuedProp and ConfinedProp of them (which copy
+  their base's code). Any other property (ArrayProp, OptionalProp, a property with code of its own) is refused, never
+  guessed."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as attrs]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as pr]
+            [arbace.string :as str])
+  (:import [java.math BigInteger]
+           [java.util.concurrent ConcurrentHashMap]))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the families
+
+(defn- norm "The code without its layout: whitespace runs as one space, trimmed." ^String [s]
+  (str/trim (str/replace (str (or s "")) #"\s+" " ")))
+
+(defn- root
+  "Property::getBaseProperty: the record its `baseProperty` chain ends at."
+  [c]
+  (loop [c c n 0]
+    (let [b (:base-property c) bc (when (string? b) (asm/constraint b))]
+      (if (and bc (< n 16)) (recur bc (inc n)) c))))
+
+(def ^:private code-keys [:parser :optional-parser :printer :convert-to-attribute :convert-from-attribute])
+
+(defn- default-parser ^String [^String st]
+  (str "auto value = ::mlir::FieldParser<" st ">::parse($_parser); if (::mlir::failed(value)) return ::mlir::failure(); "
+       "$_storage = std::move(*value);"))
+
+(def ^:private default-to "return convertToAttribute($_ctxt, $_storage);")
+(def ^:private default-from "return convertFromAttribute($_storage, $_attr, $_diag);")
+
+(def ^:private int-storage
+  ;; ODSSupport.h's convertToAttribute overloads: the storage type's width and signedness
+  {"int64_t" [64 true] "int32_t" [32 true] "int8_t" [8 true] "uint8_t" [8 false]})
+
+(defn- enum-codes
+  "EnumAttr.td's EnumProp code (with NamedEnumProp's parser, optional parser and printer when `mnemonic`)."
+  [^String ct ^String ut w mnemonic]
+  (let [named-parse (fn [opt]
+                      (str (if opt
+                             (str "if ($_parser.parseOptionalKeyword(\"" mnemonic "\")) { return std::nullopt; } if ($_parser.parseLess()) { return ::mlir::failure(); }")
+                             (str "if ($_parser.parseKeyword(\"" mnemonic "\") || $_parser.parseLess()) { return ::mlir::failure(); }"))
+                           " auto parseRes = ::mlir::FieldParser<" ct ">::parse($_parser); if (::mlir::failed(parseRes) || "
+                           "::mlir::failed($_parser.parseGreater())) { return ::mlir::failure(); } $_storage = *parseRes;"))]
+    {:parser (if mnemonic (named-parse false) (default-parser ct))
+     :optional-parser (if mnemonic
+                        (named-parse true)
+                        (str "auto value = ::mlir::FieldParser<std::optional<" ct ">>::parse($_parser); if (::mlir::failed(value)) "
+                             "return ::mlir::failure(); if (!(value->has_value())) return std::nullopt; $_storage = std::move(**value);"))
+     :printer (if mnemonic (str "$_printer << \"" mnemonic "<\" << $_storage << \">\";") "$_printer << $_storage")
+     :convert-to-attribute (str "return ::mlir::IntegerAttr::get(::mlir::IntegerType::get($_ctxt, " w "), static_cast<" ut ">($_storage));")}))
+
+(defn- same-code? [c expected] (every? (fn [[k v]] (= (norm (get c k)) (norm v))) expected))
+
+(defn- family-of-root
+  "The family of a root property record, or {:refuse reason}."
+  [r]
+  (let [cls (set (:classes r)) st (norm (:storage-type r)) k (:key r)]
+    (cond
+      (contains? cls "_cls_UnitProp")
+      (if (same-code? r (select-keys (asm/constraint "UnitProp") code-keys)) {:kind :unit} {:refuse (str "the property " k "'s own code")})
+      (contains? cls "_cls_BoolProp")
+      (if (same-code? r (select-keys (asm/constraint "BoolProp") code-keys)) {:kind :bool} {:refuse (str "the property " k "'s own code")})
+      (contains? cls "_cls_StringProp")
+      (if (same-code? r (select-keys (asm/constraint "StringProp") code-keys)) {:kind :string} {:refuse (str "the property " k "'s own code")})
+      (contains? cls "IntProp")
+      (if-let [[w signed] (int-storage st)]
+        (if (same-code? r {:parser (default-parser st) :optional-parser "return $_parser.parseOptionalInteger($_storage);"
+                           :printer "$_printer.printInteger($_storage)" :convert-to-attribute default-to
+                           :convert-from-attribute default-from})
+          {:kind :int :width w :signed signed}
+          {:refuse (str "the property " k "'s own code")})
+        {:refuse (str "the integer property " k " of storage " st)})
+      (contains? cls "EnumProp")
+      (let [e (attrs/enum-by-def (:enum r))
+            named (or (contains? cls "NamedEnumProp") (contains? cls "NamedEnumPropWithAttrForm"))
+            w (:bitwidth e) ut (:underlying-type e)]
+        (cond
+          (nil? e) {:refuse (str "the enum property " k " (no enum " (:enum r) ")")}
+          (:store-in-custom-attribute r) {:refuse (str "the enum property " k " stored in its custom attribute")}
+          (not (and w (seq ut) (.endsWith st (str "::" (:class-name e))))) {:refuse (str "the enum property " k)}
+          (not (same-code? r (enum-codes st ut w (when named (:mnemonic r))))) {:refuse (str "the property " k "'s own code")}
+          :else {:kind :enum :enum e :width w :mnemonic (when named (:mnemonic r))
+                 :new-style (and (= :bit (:kind e)) (not (:print-quoted e)))}))
+      :else {:refuse (str "the property " k " (" (or (last (:classes r)) "Property") ")")})))
+
+(defn- default-storage
+  "The storage value of the C++ default value text `d` (`false`, `-1`, `\"\"`, `::ns::Enum::sym`), or ::none."
+  [fam ^String d]
+  (let [d (norm d)]
+    (case (:kind fam)
+      (:unit :bool) (case d "true" true "false" false ::none)
+      :int (if (re-matches #"-?[0-9]+" d) (Long/parseLong d) ::none)
+      :string (if-let [[_ s] (re-matches #"\"([^\"\\\\]*)\"" d)] s ::none)
+      :enum (let [e (:enum fam)
+                  sym (let [i (.lastIndexOf d "::")] (if (neg? i) d (subs d (+ i 2))))
+                  pre (let [i (.lastIndexOf d "::")] (if (neg? i) "" (subs d 0 i)))
+                  c (first (filter #(= sym (:symbol %)) (:cases e)))]
+              (if (and c (or (= pre "") (= pre (:class-name e)) (.endsWith pre (str "::" (:class-name e)))))
+                (long (or (:value c) 0))
+                ::none))
+      ::none)))
+
+(defonce ^:private ^ConcurrentHashMap families (ConcurrentHashMap.))
+
+(defn family
+  "The family of the property constraint `k` (a key of mlir/ods.edn): {:kind :unit|:bool|:int|:string|:enum ...
+  :default V (the default value's storage, when the property has one) :init V (the storage's initial value: the default,
+  else the value-initialized storage)}, or {:refuse reason}."
+  [k]
+  (or (.get families k)
+      (let [c (asm/constraint k)
+            r (when c (root c))
+            fam (cond
+                  (nil? c) {:refuse (str "the property " k " (not in the table)")}
+                  (and (not (identical? c r)) (not (same-code? c (select-keys r code-keys))))
+                  {:refuse (str "the property " k "'s own code")}
+                  (seq (norm (:storage-default c))) {:refuse (str "the property " k "'s storage default")}
+                  :else (family-of-root r))
+            fam (if (:refuse fam)
+                  fam
+                  (let [d (norm (:default-value c))]
+                    (if (seq d)
+                      (let [v (default-storage fam d)]
+                        (if (= ::none v) {:refuse (str "the default value " d " of the property " k)} (assoc fam :default v :init v)))
+                      (assoc fam :init (case (:kind fam) (:unit :bool) false :int 0 :string "" :enum 0)))))]
+        (.put families k fam)
+        fam)))
+
+(defn entry-family "The family of an op's property entry ({:name :constraint})." [entry] (family (:constraint entry)))
+
+(defn unit? "OpFormatGen's isUnit for a property: its base property is UnitProp (or UnitProperty)." [entry]
+  (let [c (asm/constraint (:constraint entry)) r (when c (root c))]
+    (boolean (and r (contains? #{"UnitProp" "UnitProperty"} (:key r))))))
+
+(defn has-default? "Property::hasDefaultValue." [entry] (seq (norm (:default-value (asm/constraint (:constraint entry))))))
+(defn optionally-parsed? "hasDefaultValue and hasOptionalParser (an optional group's anchor, a group's first element)." [entry]
+  (let [c (asm/constraint (:constraint entry))] (boolean (and (seq (norm (:default-value c))) (seq (norm (:optional-parser c)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; integers: AsmParser::parseOptionalIntegerAndCheck
+
+(defn- token-apint
+  "Parser::parseOptionalInteger(APInt&)'s APInt for the integer spelling `sp` (negated when `neg`): [value width], the width
+  StringRef::getAsInteger gives (4 bits a digit after the leading zeros, 64 for zero), one more when the top bit is set."
+  [^String sp neg]
+  (let [hex (and (> (.length sp) 1) (= \x (.charAt sp 1)))
+        digits (let [d (if hex (subs sp 2) sp)] (str/replace d #"^0+" ""))
+        v (if (empty? digits) BigInteger/ZERO (BigInteger. ^String digits (int (if hex 16 10))))
+        w (if (empty? digits) 64 (* 4 (count digits)))
+        w (if (.testBit v (dec w)) (inc w) w)]
+    [(if neg (.negate v) v) w]))
+
+(defn- trunc ^BigInteger [^BigInteger v w signed]
+  (let [m (.shiftLeft BigInteger/ONE (int w)) r (.mod v m)]
+    (if (and signed (.testBit r (dec (int w)))) (.subtract r m) r)))
+
+(defn- check-int
+  "The storage value of the APInt [v w] for an integer of `width` bits (`signed`), or nil when parseOptionalIntegerAndCheck
+  fails it (`integer value too large`): the value cast (sextOrTrunc, getLimitedValue, the C++ conversion) must give the same
+  APInt back at the token's width."
+  [[^BigInteger v w] width signed]
+  (let [r (trunc v width signed)                       ; (IntT)sextOrTrunc(N).getLimitedValue()
+        r64 (trunc r 64 true)                          ; as the uint64_t the APInt constructor takes
+        back (if (<= (long w) 64)
+               (trunc r64 w true)
+               (if signed (trunc r64 w true) (trunc (.mod r64 (.shiftLeft BigInteger/ONE 64)) w true)))]
+    (when (= back (trunc v w true)) (.longValue r))))
+
+(defn parse-optional-int
+  "AsmParser::parseOptionalInteger(IntT&) for an integer of `width` bits: `true`/`false` (1, 0), `-`? an integer token; the
+  storage value, nil when absent; `integer value too large` at the start when it does not fit."
+  [p width signed]
+  (let [loc (asm/get-current-location p)]
+    (cond
+      (l/consume-kw-if! p "true") (check-int [BigInteger/ONE 1] width signed)
+      (l/consume-kw-if! p "false") 0
+      (or (l/is? p :int) (l/is? p :minus))
+      (let [neg (l/consume-if! p :minus)
+            _ (when-not (l/is? p :int) (asm/emit-error p "expected integer value"))
+            ap (token-apint (l/spelling p) neg)]
+        (l/consume! p)
+        (let [v (check-int ap width signed)]
+          (when (nil? v) (asm/emit-error p loc "integer value too large"))
+          v))
+      :else nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; enums: EnumsGen's FieldParser<E> and FieldParser<std::optional<E>>, operator<<
+
+(defn- cases-list ^String [e]
+  (str "[" (str/join ", " (map #(let [s (:string %)] (if (attrs/keyword-string? s) s (str "\"" s "\"" s))) (:cases e))) "]"))
+
+(defn- enum-symbolize "symbolizeEnum: the value of the string `s`, or nil." [e ^String s]
+  (if (= :bit (:kind e)) (attrs/symbolize-bits e s) (some-> (attrs/symbolize-int e s) :value long)))
+
+(defn- parse-optional-keyword-in "AsmParser::parseOptionalKeyword(StringRef*, ArrayRef<StringRef>)." [p allowed]
+  (when (and (l/keyword-like? p) (contains? allowed (l/spelling p))) (let [s (l/spelling p)] (l/consume! p) s)))
+
+(defn- parse-enum
+  "EnumsGen's FieldParser<E> (`optional`: FieldParser<std::optional<E>>, nil when absent): the enum's value."
+  [p fam optional]
+  (let [e (:enum fam) what (:summary e) allowed (set (map :string (:cases e)))]
+    (if (:new-style fam)
+      (let [sep (str/trim (or (:separator e) "|"))]
+        (loop [acc 0 first-iter true]
+          (let [loc (asm/get-current-location p)
+                kw (if optional (parse-optional-keyword-in p allowed) (asm/parse-optional-keyword p))]
+            (if (nil? kw)
+              (cond (and optional first-iter) nil
+                    optional (asm/emit-error p loc (str "expected keyword for " what " after '" (:separator e) "'"))
+                    :else (asm/emit-error p loc (str "expected keyword for " what)))
+              (let [v (enum-symbolize e kw)]
+                (when (nil? v) (asm/emit-error p loc (str "expected one of " (cases-list e) " for " what ", got: " kw)))
+                (let [acc (bit-or (long acc) (long v))]
+                  (if (if (= sep ",") (asm/parse-optional-comma p) (asm/parse-optional-vertical-bar p))
+                    (recur acc false)
+                    acc)))))))
+      (let [loc (asm/get-current-location p)
+            kw (if optional
+                 (or (parse-optional-keyword-in p allowed)
+                     (when (and (l/is? p :string) (contains? allowed (l/string-value (l/text p) (l/tstart p) (l/tend p))))
+                       (asm/parse-optional-string p)))
+                 (asm/parse-optional-keyword-or-string p))]
+        (cond
+          (and (nil? kw) optional) nil
+          (nil? kw) (asm/emit-error p loc (str "expected keyword for " what))
+          :else (let [v (enum-symbolize e kw)]
+                  (when (nil? v) (asm/emit-error p loc (str "expected one of " (cases-list e) " for " what ", got: " kw)))
+                  v))))))
+
+(defn- enum-text "EnumsGen's operator<<." ^String [fam ^long v]
+  (let [e (:enum fam)]
+    (if (= :bit (:kind e))
+      (attrs/enum-operator-text e (attrs/stringify-bits e v))
+      (let [c (first (filter #(= v (long (or (:value %) 0))) (:cases e)))]
+        (attrs/enum-operator-text e (str (:string c)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; parse, print, the attribute forms
+
+(defn parse-value
+  "The property's parser (`optional` false) or optional parser (true): its storage value; nil when the optional parser finds
+  nothing (std::nullopt). Errors as MLIR's, through the op's parser."
+  [p fam optional]
+  (case (:kind fam)
+    :unit (let [loc (asm/get-current-location p) kw (parse-optional-keyword-in p #{"unit" "unit_absent"})]
+            (cond kw (= kw "unit")
+                  optional nil
+                  :else (asm/emit-error p loc "expected 'unit' or 'unit_absent'")))
+    :bool (let [loc (asm/get-current-location p) v (parse-optional-int p 8 false)]
+            (cond (some? v) (if (<= 0 (long v) 1) (= 1 (long v)) (asm/emit-error p loc "integer value too large"))
+                  optional nil
+                  :else (asm/emit-error p loc "expected integer value")))
+    :int (let [loc (asm/get-current-location p) v (parse-optional-int p (:width fam) (:signed fam))]
+           (cond (some? v) v
+                 optional nil
+                 :else (asm/emit-error p loc "expected integer value")))
+    :string (let [loc (asm/get-current-location p) s (asm/parse-optional-string p)]
+              (cond (some? s) s
+                    optional nil
+                    :else (asm/emit-error p loc "expected string")))
+    :enum (if-let [m (:mnemonic fam)]
+            (if optional
+              (when (asm/parse-optional-keyword p m)
+                (asm/parse-less p)
+                (let [v (parse-enum p fam false)] (asm/parse-greater p) v))
+              (do (asm/parse-keyword p m) (asm/parse-less p)
+                  (let [v (parse-enum p fam false)] (asm/parse-greater p) v)))
+            (parse-enum p fam optional))))
+
+(defn print-text
+  "The property's printer: the text of the storage value `v`."
+  ^String [fam v]
+  (case (:kind fam)
+    :unit (if v "unit" "unit_absent")
+    :bool (if v "true" "false")
+    :int (str v)
+    :string (pr/quoted v)
+    :enum (if-let [m (:mnemonic fam)] (str m "<" (enum-text fam v) ">") (enum-text fam v))))
+
+(defn- signed-value ^long [v w] (.longValue (trunc (BigInteger/valueOf (long v)) w true)))
+
+(defn to-attr
+  "convertToAttribute: the attribute form of the storage value `v` (getPropertiesAsAttr's entry)."
+  [fam v]
+  (case (:kind fam)
+    :unit (if v 'unit false)
+    :bool (boolean v)
+    :int (list 'int (signed-value v (:width fam)) (symbol (str "i" (:width fam))))
+    :string v
+    :enum (list 'int (signed-value v (:width fam)) (symbol (str "i" (:width fam))))))
+
+(defn- int-attr-value
+  "An IntegerAttr form's APInt as [value width], or nil (BoolAttr: i1)."
+  [a]
+  (cond
+    (true? a) [BigInteger/ONE 1]
+    (false? a) [BigInteger/ZERO 1]
+    (and (seq? a) (= 'int (first a)) (integer? (second a)))
+    (let [t (nth a 2 'i64)
+          w (cond (= 'index t) 64
+                  (symbol? t) (when-let [[_ n] (re-matches #"(?:i|si|ui)([0-9]+)" (name t))] (Long/parseLong n)))]
+      (when w [(BigInteger/valueOf (long (second a))) w]))))
+
+(defn from-attr
+  "convertFromAttribute: the storage value of the attribute form `a`, or ::fail."
+  [fam a]
+  (case (:kind fam)
+    :unit (cond (= 'unit a) true (boolean? a) a :else ::fail)
+    :bool (cond (boolean? a) a
+                (and (seq? a) (= 'int (first a)) (= 'i1 (nth a 2 nil)) (integer? (second a))) (not (zero? (long (second a))))
+                :else ::fail)
+    :int (if-let [[v w] (int-attr-value a)]
+           ;; getSExtValue (getZExtValue for uint8_t) and the C++ conversion to the storage type
+           (let [sv (trunc v w (:signed fam true))] (.longValue (trunc sv (:width fam) (:signed fam))))
+           ::fail)
+    :string (if (string? a) a ::fail)
+    :enum (if-let [[v w] (int-attr-value a)]
+            (.longValue (trunc (trunc v w false) (:width fam) false))
+            ::fail)))
+
+(defn init-attr "The attribute form of the storage's initial value (Operation::create's properties)." [fam] (to-attr fam (:init fam)))
