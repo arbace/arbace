@@ -22,7 +22,9 @@ wrote it, with no lowering pipeline. This page is the as-built record of its fou
   cite the pinned sources; the build prints them in the lines layout (the same code; the comments are the forms' record).
 - **The :beside check.** The driver's parser is held to Arbace's reader: for every module it reads, `mliridriver print` prints its
   structures back in repr/mlir's generic print, and repr/mlir reads that print again; the row passes when the forms are equal
-  (`asm/normalize`) and the text is the same bytes (`test/mlir/eval-beside.edn`).
+  (`asm/normalize`) and the text is the same bytes (`test/mlir/eval-beside.edn`), and since N2 when its walk of the ops
+  (`mliridriver walk`: each op's index in pre-order and its name) is Arbace's (`arbace.mlir.mliri/walk-text`), the keys of the
+  runtime verification's side tables (§4).
 - **The runs.** For each RUN line of the file with an `mlir-runner` stage (lit's reader, `arbace.mlir.corpus.runs`: the script,
   the substitutions, the shell's commands), the runner's `-e` (default `main`) and `-entry-point-result` (default `f32`,
   JitRunner.cpp's) name the entry and how its result prints; the `mlir-opt` stage before it is skipped (MLS11 (a)), but for the
@@ -102,41 +104,137 @@ A RUN line's mlir-opt passes are skipped; where a pass gives the program a seman
 |---|---|
 | `-test-cf-assert` | the driver's `--assert-no-abort`: `cf.assert` prints its message (as `puts`) and goes on; without it a failed assert prints and aborts (exit 134) |
 | runner `-matrix-default-layout=row-major` | the driver's `--matrix-row-major` |
-| `-generate-runtime-verification` | not yet: the class `:runtime-verification` |
+| `-generate-runtime-verification` | the driver's `--runtime-verification TABLE` (below) |
 | `-test-arith-emulate-wide-int` | nothing to do (the emulation keeps the values), but a CHECK prefix that checks the emulated representation is `:pipeline-representation` (by design) |
 
-## 5. Results (2026-12-08, the integration head f841552a7 merged)
+### The runtime verification (N2)
 
-`bin/repr-mlir eval` (`make mlir-eval`; 15 s, 1.19 GiB peak, one guarded process; the driver's light build 1.4 s warm): the 118
-files of `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU,
-Linalg/CPU, Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU), 115 read by repr/mlir, 159 runs, **124 pass**, 35
-fail, every non-pass in a class; the :beside check 115 of 115. By family (runs passing / runs; files unread):
+`-generate-runtime-verification` (mlir/lib/Transforms/GenerateRuntimeVerification.cpp at the pin) walks the module, and before
+each op that implements `RuntimeVerifiableOpInterface` (mlir/include/mlir/Interfaces/RuntimeVerifiableOpInterface.td) inserts its
+external model's checks, each a `cf.assert` whose message `DefaultErrMsgGenerator` writes: `ERROR: Runtime op verification
+failed`, the op printed (verbose level 1, the default: `Operation::print` with `elideLargeElementsAttrs(16)`, `skipRegions`,
+`useLocalScope`; level 0 leaves it out), `^ ` and the check's message, `Location: ` and the op's location. mliri runs the same
+checks before the op, in the same order:
+
+- the checks are Go, ports of the three external models: mlir/lib/Dialect/MemRef/Transforms/RuntimeOpVerification.cpp
+  (assume_alignment, atomic_rmw, cast with its rank, sizes, offset and strides, copy, dim, expand_shape, generic_atomic_rmw,
+  load, store, subview with its offsets and last positions), mlir/lib/Dialect/Tensor/Transforms/RuntimeOpVerification.cpp
+  (cast, dim, extract, extract_slice, insert) and mlir/lib/Dialect/Linalg/Transforms/RuntimeOpVerification.cpp (every structured
+  op: the loop ranges from the operands' shapes, then each operand's indexing map at the first and last iteration, never
+  negative, its largest value plus one equal to the dimension, at most it for a map result that is not a lone dimension);
+  `go/arbace/mliri/rv.ae`;
+- the op's text and location are Arbace's, not the driver's: `arbace.mlir.mliri/rv-table` prints each such op with repr/mlir's
+  canonical printer (`arbace.repr.mlir.asmprinter/print-top` with `:local-scope?`, `:skip-regions?` and `:elide-elements 16`,
+  the module's names as `AsmState` numbers them, `rename`) and its location as the parser gives it (`add-locs`:
+  `loc("PATH":LINE:COL)`, PATH the test file as lit names it), into the side table `gen/NAME.rv.tsv` (`INDEX`, `NAME`, the text,
+  the location; `\\`, `\t` and `\n` escaped), INDEX the op's place in the module's pre-order walk of the generic print; the
+  driver's `--runtime-verification TABLE` (`--rv-verbose N` for the pass's `verbose-level`) attaches each row's checks to the
+  op at that index and refuses a table whose names are not the module's; the :beside check holds the walk (§1), so the indices
+  are Arbace's;
+- a failed check is a failed `cf.assert` (`-test-cf-assert`: the message by `puts`, then on), and the op runs after it as the
+  lowered program would, undefined: mliri lets it run and, where its access faults (exit 1), gives its results zeros (the
+  tests print nothing of them);
+- two driver changes the tests needed: `builtin.unrealized_conversion_cast` of an LLVM memref descriptor to a memref (the
+  aligned pointer's buffer, found by its address when it was made of an integer: the buffers are registered by address), and
+  slots for results an op has but its text does not bind (`memref.load %m[%i] : memref<1xf32>` with no `%x =`).
+
+All 27 runs pass (MemRef 20 of 20, Tensor 8 of 8, Linalg's runtime-verification.mlir); the class `:runtime-verification` is gone.
+Its controls: `:no-rv` (the run without the checks must fail: load's and Linalg's), `:rv-mutate` (the side table with one text
+changed must fail: subview's sizes, tensor.cast's name), a `:swap-check` (load's output against store's CHECK lines) and
+`:walk-mutate` (the driver's walk with one op's name changed must differ from Arbace's).
+
+### The floats (N2)
+
+Every builtin float type runs: the driver's table `Semantics` (`go/arbace/mliri/apfloat.ae`) is APFloat's `fltSemantics`
+(llvm/lib/Support/APFloat.cpp:71-118 at the pin, extracted from the pinned tarball): the exponent range, the precision, the
+width, the non-finite behaviour (IEEE, NaN only, finite only), the NaN encoding (IEEE, all ones, negative zero), and whether
+the type has a zero, a sign, denormals, an explicit integer bit. A value is a float64 (exact for every type but f80 and
+f128, which are not run); its bits decode as `initFromIEEEAPInt` does, and a value converts to a type as
+`IEEEFloat::convert` with `rmNearestTiesToEven` does (`normalize`'s rounding, `handleOverflow`: an infinity, a NaN where the
+type has none, the largest finite value where it has neither; the all-ones NaN pattern an overflow, but at a precision of one,
+`isSignificandAllOnes`; zeros canonicalized, `makeSmallestNormalized` where there is no zero; a NaN's payload kept, a
+signaling one made quiet, the negative-zero encoding's NaN converted to a positive one). An operation on a type narrower than
+f64 runs in float64 and rounds once: for +, -, *, /, sqrt and the remainder that is the correctly rounded result (53 bits are
+at least 2p+2 for every such type); `math.fma` is computed exactly (a rational) and rounded once, as `fusedMultiplyAdd`;
+`arith.sitofp`/`uitofp` round the integer once (`convertFromAPInt`). `vector.print` of a type other than f16, bf16, f32 and f64
+is `printApFloat` (mlir/lib/ExecutionEngine/APFloatWrappers.cpp:83: the value as a double, `%lg`), as VectorToLLVM's
+`emitScalarPrint` lowers it. `arith.flush_denormals` and `math.isnormal` ask the table (`isDenormal`). A float literal is read
+as MLIR's parser reads it (`parseFloatFromLiteral`: the text as a double, then converted to the type), for f32 too (before N2
+f32 was read correctly rounded from the decimal: the same values on the corpus).
+
+The :beside check holds the table to Arbace's: `mliridriver semantics` prints it, and each type's row (`semantics:TYPE`)
+passes when its fields are `arbace.repr.mlir.bytecode-apfloat/semantics`' (every builtin type) and, for the IEEE types,
+`arbace.repr.mlir.apfloat/semantics`' (E2b's printer's): 18 of 18. Beside it the values: for each type of at most 8 bits
+(11 types) `mliridriver floats TYPE` prints every bit pattern as a double and a set of probes (each value, its neighbours,
+the midpoints and theirs, zeros, the far ranges, infinities and NaNs where the type has them) converted to the type, and
+`floats:TYPE` passes when each line is bytecode-apfloat's `convert`'s, a NaN against a NaN: 11 of 11. The NaNs' own bits
+are rows of their own (`floats-nan:TYPE`): 4 pass, 7 are the class `:arbace-apfloat-nan` (Arbace's `convert` makes every NaN
+the canonical quiet one with the source's sign, where APFloat keeps the payload and makes the FNUZ NaN positive: the driver
+follows APFloat; L2's unification to take it). Two bugs of the driver's first table the check found: the all-ones overflow
+rule applied at a precision of one (f8E8M0FNU's 2^127 made a NaN), and the finite-only types' NaN and infinity probes
+(APFloat's `llvm_unreachable`: taken out of the probes).
+
+The six runs pass: Arith's and Math's `test-apfloat-emulation*.mlir` (`--convert-arith-to-apfloat`,
+`--convert-math-to-apfloat`: the pipeline skipped, the ops run with APFloat's semantics at the program's own level) and
+`test-arith-expand-truncf-extf.mlir` (f4E2M1FN's truncf and extf; `--arith-expand="include-f4e2m1=true"`'s lowering
+gives APFloat's conversion on its cases).
+
+### Linalg's YAML ops (N2)
+
+A named op's body is its region in the generic print (repr/mlir builds it from mlir/linalg-named-ops.edn's assignments, as
+the generated regionBuilder does); what the print does not hold is a YAML op's indexing maps and index attributes. Before N2
+the driver restated the maps of mmt4d and six convolutions in Go; since N2 none is restated: `arbace.mlir.mliri/linalg-yaml-table`
+reads the pinned LinalgNamedStructuredOps.yaml through `arbace.mlir.linalg-yaml/read-configs` (the reader that made
+mlir/linalg-named-ops.edn, whose sha256 of the YAML it requires, and whose ops it requires to name each op) and writes
+`WORK/linalg-yaml.tsv`, a line per op whose maps are not rank-polymorphic (57 of the YAML's 81: every convolution,
+depthwise convolution, pooling, quantized and mmt4d op, matvec, vecmat, dot, fill_rng_2d...; the elementwise ones'
+`affine_map<() -> ()>` stay the driver's, built for the operands' rank): its static indexing maps as the YAML writes them and
+each index attribute's symbols (its index_attr_map) and default_indices. Every run gets it (`--linalg-yaml`); the driver runs
+any op the table names as a structured op. The :beside check's `linalg-yaml` row holds it: `mliridriver linalg-yaml TABLE`
+prints the table as the driver parsed it (its maps by its own printer), byte for byte Arbace's. The YAML ops beyond the
+Integration tests' top level (their tests are in Linalg/CPU/ArmSVE and SparseTensor/CPU) are run by mliri's own test,
+`test/mlir/mliri-own/yaml-ops.mlir` (listed in test/mlir/mliri-files.txt as `@` and its path in the checkout):
+pooling_nhwc_max, pooling_nhwc_sum with strides, depthwise_conv_1d_nwc_wc and quantized_matmul against values computed by
+hand. Controls: `:no-yaml` (a convolution's run without the table must fail), `:yaml-mutate` (the depthwise map shifted must
+fail), `:break` on pooling_nhwc_max and quantized_matmul, `:yaml-echo-mutate` (mmt4d's map in the driver's print changed must
+differ).
+
+## 5. Results (2026-12-08, N2: the runtime verification, the floats and the YAML ops, on mlir2-1208 at c70058c23, D2 merged)
+
+`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 119 files of
+`test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU, Linalg/CPU,
+Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; mliri's own yaml-ops.mlir), 118 read by repr/mlir, 162
+runs, **160 pass**, 2 fail, every non-pass in a class; the :beside check 118 of 118 (its walks too); beside it 34 of 41: the
+Linalg YAML table 1 of 1, the float semantics 18 of 18, values 11 of 11, NaN bits 4 of 11 (the other 7 in
+`:arbace-apfloat-nan`). By family (runs passing / runs; files unread):
 
 | family | runs | unread files |
 |---|---|---|
-| Arith/CPU | 26 / 31 | 0 |
+| Arith/CPU | 30 / 31 | 0 |
 | Complex/CPU | 1 / 1 | 0 |
 | ControlFlow | 1 / 1 | 0 |
 | LLVMIR/CPU | 3 / 3 | 0 |
-| Linalg/CPU | 28 / 30 | 0 |
-| Math/CPU | 3 / 5 | 0 |
-| MemRef | 2 / 20 | 0 |
+| Linalg/CPU | 29 / 30 | 0 |
+| Math/CPU | 5 / 5 | 0 |
+| MemRef | 20 / 20 | 0 |
 | Standard/CPU | 3 / 3 | 0 |
-| Tensor | 0 / 8 | 0 |
+| Tensor | 8 / 8 | 0 |
 | Tosa/CPU | 0 / 0 | 1 |
-| Vector/CPU | 57 / 57 | 2 |
+| Vector/CPU | 59 / 59 | 0 |
+| mliri-own | 1 / 1 | 0 |
 
-Every Vector/CPU run read passes; MemRef's and Tensor's non-passes are all the runtime verification's tests. At this branch's base
-(7d6e45986) 98 files were read and 100 of 134 runs passed: the merge's readers (E1b's transform ops, E1's alias fix, E2's linalg
-regions) read 17 more files, whose transform scripts (tiling, packing, vectorization) mliri skips as it skips the pipeline: 24 more
-runs pass once the convolutions, mmt4d, pack and unpack run.
+History: at the foundation's base (7d6e45986) 98 files were read and 100 of 134 runs passed; with the integration head f841552a7
+merged (E1b's transform ops, E1's alias fix, E2's linalg regions: 17 more files read) and the convolutions, mmt4d, pack and unpack,
+124 of 159 (track N); with the runtime verification (§4), 151 of 159; with the floats (§4), 157 of 159; with the YAML ops'
+table (§4) the same, and mliri's own test of them, 158 of 160; with D2's merge (vector.shuffle's inferReturnTypes: shuffle.mlir
+and 0-d-vectors.mlir read) and the 0-d masks (`vector.constant_mask [0]` and `vector.create_mask` of 0 on `vector<i1>`: the
+element is the one size's, 0 or 1; mliri gave 1), 160 of 162 (N2).
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
 | class | kind | rows |
 |---|---|---|
-| `:runtime-verification` | deferred | 27 runs |
-| `:apfloat` | deferred | 6 runs |
+| `:arbace-apfloat-nan` | deferred (Arbace's side) | 7 floats-nan rows of the :beside check |
 | `:unread-custom` | deferred | 3 files |
 | `:pipeline-representation` | by design | 1 run |
 | `:transform-not-preserving` | by design | 1 run |
@@ -152,7 +250,11 @@ another test's CHECK lines must fail), `:break` (the run again with one op's sem
 made wrong, a tensor's first element too; for an op without results its first operand, or when that is a memref the first element
 of its last memref operand after it ran; arith.addi, arith.mulf, vector.contract, vector.print, vector.reduction,
 vector.transfer_read, scf.for, linalg.conv_2d_nhwc_hwcf, linalg.mmt4d, linalg.pack, linalg.matmul on tensors: each must fail its
-program), `:beside-mutate` (the driver's print with one token changed must read to other forms). 20 controls, all as they must be.
+program), `:beside-mutate` (the driver's print with one token changed must read to other forms); since N2 the runtime verification's
+`:no-rv`, `:rv-mutate` and `:walk-mutate` (§4), and the floats' `:semantics-mutate` (the driver's table with one field of a
+type changed must differ from Arbace's: f8E4M3FN's maximum exponent, f8E5M2FNUZ's NaN encoding, f4E2M1FN's non-finite
+behaviour) and `:floats-mutate` (a decoded pattern changed must differ), and the YAML ops' (§4). 36 controls, all as they must
+be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -165,11 +267,15 @@ operand is a memref): the rule for such ops above came from it.
   `llvm.fmuladd` on a host with FMA).
 - The f32 math functions without an f32 port in libm are computed in f64 and rounded once.
 - `base@` addresses are mliri's own.
+- `arith.fptosi`/`fptoui` of any float type truncate toward zero (the op's semantics); `--convert-arith-to-apfloat`'s
+  runtime (`_mlir_apfloat_convert_to_int`) rounds to nearest, ties to even: a program whose output depends on the difference
+  has another output after that pass (none in the corpus).
+- A NaN or an infinity converted to a finite-only type (f4E2M1FN, f6E2M3FN, f6E3M2FN) is APFloat's `llvm_unreachable`:
+  mliri gives zero for a NaN and the largest finite value for an infinity.
 
 ## 8. Next
 
-The next burst starts from: the runtime verification (`-generate-runtime-verification`'s inserted checks as a driver option,
-their messages in the ops' generic print: 27 runs); the minifloats and the APFloat runtime (6 runs); vector.shuffle's and tosa's
-readers (ML4: 3 files); ComplexToStandard's formulas for the other complex ops; the rest of the YAML's named ops (pooling,
-depthwise and quantized convolutions) as data generated from the YAML; the Integration subdirectories (Vector/CPU/ArmSVE, AMX,
-X86: scalable vectors and target intrinsics), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.
+The next burst starts from: tosa's
+reader (ML4: Tosa/CPU's test-maxpool-dynamic.mlir at tosa.max_pool2d, P's; vector.shuffle's landed with D2); ComplexToStandard's formulas for the other complex ops; the
+Integration subdirectories (Linalg/CPU/ArmSVE and Vector/CPU/ArmSVE, AMX, X86: scalable vectors and target intrinsics, their
+runner `%mcr_aarch64_cmd`), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.
