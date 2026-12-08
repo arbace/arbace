@@ -709,6 +709,13 @@ from the mode): `:foreign-order` at `bd` passed; the default is taken as 6 since
 when written swapped, and a first cycle sample of seven uses (three moved) took the full encoding (`3 < 7 / 2` is false in
 integer division), so `:use-pairs` changed nothing on either; on eight uses with three in a cycle it fails, as it must.
 
+**The self-test's stub** (L6's, `oracle-bytecode prep`) also rejects since L7 a case that writes an operation of mlir/test/lib in its
+custom form (`stock-unknown-custom`): Homebrew's mlir-opt has none and rejects the text (`custom op 'NAME' is unknown`). The first
+`--full` self-test after the merge failed 15 rows, five cases the read level reads since D5 and E1 (Dialect/Linalg/
+scalable-pack-consumer-fusion.mlir #0, #1, #2, #4, transform-tile-and-fuse-pack-unpack.mlir#2: transform.test.fuse_consumer's and
+fuse_consumer_using_slice's native properties written under the stock registry as an unregistered op's, which reads back otherwise;
+the same with and without the use-list orders, a probe): no mlir-opt writes those bytes. 10 cases are rejected so.
+
 **Measures** (2026-12-08, the worktree m2-l at mlir2-1208 89a108b3f merged; every process under the guard, `GOMEMLIMIT=2500MiB`):
 
 | check | result |
@@ -727,5 +734,7 @@ integer division), so `:use-pairs` changed nothing on either; on eight uses with
 | `bin/repr-mlir bytecode check core-tier` | exit 0, 134.42 s in seven processes, peak 2,604,288 KiB |
 | `bin/repr-mlir bytecode check --record ...` | runs, samples, bytecode-tests at 6 and at 0-5, the core tier: 403.67 s, peak 2,584,040 KiB; the record's changes: uselist_orders.mlir's two RUN lines pass, read-samples#9 at every version and print-unsafe-null-operand#0 `:rejected`, the five samples new, text-v5's Dialect/Ptr/ops.mlir#0 passes (D5's, reported stale by D) |
 | `bin/repr-mlir bytecode roundtrip` | exit 0, 6.30 s (6 of 34, as recorded; the use-list check vacuous at the pin) |
-| `bin/repr-mlir oracle selftest` | exit 0, 410.78 s, peak 2,594,980 KiB; its 14 bytecode controls and checks as they must (the three new `:foreign-order` and `:same` on oracle-samples#3) |
+| `bin/repr-mlir oracle selftest` | exit 0, 313.92 s, peak 2,525,760 KiB; its 14 bytecode controls and checks as they must (the three new: `:foreign-order` at `bd` and `b5`, `:same` on oracle-samples#3) |
+| `bin/repr-mlir oracle selftest --full` | exit 0, 860.38 s, peak 2,587,708 KiB (doc/mlir/ORACLE.md, "Measured"); the first run after the merge failed 15 rows, fixed in the stub (below) |
+| `bin/repr-mlir oracle pack`, twice (at f8b5de6b5) | equal bytes, unchanged by L7: v2 `f17ae3276b4ea44e0a331960be1eae40d1e8ebcfa7a4d4e144ad401e00d6cb33` (1,174,020 bytes), v1 `c1faa335ed97ba4b4a99eca90236a490deca67301bec3951573980f03c91c68a` (1,172,840 bytes); 44.15 s for both packs, peak 1,619,768 KiB |
 | `make check-makefile` | exit 0 |

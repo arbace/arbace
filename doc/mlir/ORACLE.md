@@ -202,6 +202,15 @@ c`); `--cases FILE` (a manifest id a line) runs those cases alone (the self-test
 others' results). The resume, the time limit (`timeout`), the version check (23.1.x only, else `--force`) and the packing are
 v1's.
 
+**As packed** (L7, 2026-12-08, from `mlir2-L-bytecode` f8b5de6b5, mlir2-1208 89a108b3f merged; `bin/repr-mlir oracle pack` run
+twice, each bundle the same bytes both times): v2 `mlir-oracle-bundle-v2.tar.xz`, 1,174,020 bytes, SHA-256
+`f17ae3276b4ea44e0a331960be1eae40d1e8ebcfa7a4d4e144ad401e00d6cb33`; v1 `mlir-oracle-bundle.tar.xz`, 1,172,840 bytes, SHA-256
+`c1faa335ed97ba4b4a99eca90236a490deca67301bec3951573980f03c91c68a`; manifest SHA-256
+`04b7ca89b0fa27ecbd6ed972e3a4a83b9386f9b05dcc9d3eac4970c60617cf5b`, 7,523 cases. The same as L6's (e3bde2a86) and as the main
+session's from mlir2-1208 89a108b3f: L7 changed our writer, the bytecode check and the judge, none of the bundle's inputs (run.sh
+v1 and v2, the READMEs, the stage: the core tier's sections, read-samples.mlir and oracle-samples.mlir). A record of either
+bundle is judged by the judge of the tree that reads it.
+
 **The added runs.** 6 a parsed case. mlir-opt parses about 5,100 to 7,100 of the 7,523 cases, an estimate: 5,087 expect no error,
 and our reader reads and locates 7,100 (the `--full` self-test's stub data); the real count is the record's. So 30,500 to 42,600
 runs beside v1's 15,046, 45,600 to 57,700 in all, about three and a half times v1's. The README v2's estimate: 10 minutes to an
@@ -258,35 +267,41 @@ errors (the manifest's `expects-errors`) the stub rejects, exit 1, as mlir-opt r
 text reader does not verify, so it reads invalid IR that mlir-opt never writes (the second `--full` self-test, which accepted
 them, failed 27 such cases at two or three versions each: a value's uses of different types, a hex float out of range, a symbol
 with results, `transform.test_produce_param`'s custom form that Homebrew's mlir-opt cannot parse, ...); the expects-errors cases
-whose errors are a pass's, which mlir-opt parses, are judged by the user's record alone. Then, under busybox sh: run.sh v2 refuses
+whose errors are a pass's, which mlir-opt parses, are judged by the user's record alone. Since L7 the stub also rejects a case that writes an
+operation of mlir/test/lib in its custom form (`stock-unknown-custom`: Homebrew's mlir-opt has none of them and rejects the text,
+`custom op 'NAME' is unknown`): the first `--full` self-test after mlir2-1208 89a108b3f, whose read level reads five more cases,
+failed them (Dialect/Linalg/scalable-pack-consumer-fusion.mlir #0, #1, #2, #4 and transform-tile-and-fuse-pack-unpack.mlir#2:
+transform.test.fuse_consumer's and fuse_consumer_using_slice's native properties, written under the stock registry as an
+unregistered op's, as no mlir-opt writes them; with or without the use-list orders). Then, under busybox sh: run.sh v2 refuses
 a 23.0.4 stub; one `b5` run sleeping past a 2 s limit is recorded `timeout` and its read-back `skipped`; the resume (three cases'
 version-0 runs removed, run.sh again: the same `SHA256SUMS` but `env.txt`'s); `--text-only` (20 cases, 40 runs, `runs: g c`);
 ingest; `judge --bytecode --self-test --record` with its 14 controls and checks (11 at L6); and one byte (offset 40) of an unpacked `.bd.out` changed:
 its row must fail (`write: bytes differ at 40`).
 
-**Measured** (2026-12-08, the self-test on HOST's arm64, every process under `GOMEMLIMIT=2500MiB`; SELF-TEST figures, Arbace's own
-text and bytes in mlir-opt's place, not an oracle record):
+**Measured** (2026-12-08, L7: the worktree m2-l at f8b5de6b5 with the stub's custom-form rule, mlir2-1208 89a108b3f merged; the
+self-test on HOST's arm64, every process under `GOMEMLIMIT=2500MiB`; SELF-TEST figures, Arbace's own text and bytes in mlir-opt's
+place, not an oracle record; L6's at e3bde2a86 in git):
 
 | | default (216 cases) | `--full` (7,523 cases) |
 |---|---|---|
-| `oracle selftest`, every part | 258.87 s, peak 2,519,028 KiB | 1,387.82 s, peak 2,632,164 KiB |
-| run.sh v2 under busybox sh, `-j 4` | 11.42 s, peak 78,068 KiB | 6 min 46.69 s, peak 972,808 KiB |
-| cases our reader reads; of them rejected by the stub (they expect errors); written | 216; 10; 206 | 7,100; 2,018; 5,082 |
-| the results unpacked | 14,496 KiB in 5,186 files | 514,472 KiB in 180,554 files |
-| the results packed (`mlir-oracle-results.tar.xz`) | 160,972 bytes | 8,490,708 bytes |
-| the bytecode among them | 310,088 bytes in 614 files | 10,927,285 bytes in 15,239 files |
-| the `bd` runs' exit statuses | 0=205, 1=1, skipped=10 | 0=5,080, 1=2, skipped=2,441 |
-| `bc-default` | 206 pass, 10 rejected | 5,082 pass, 2,019 rejected, 422 not read |
-| `bc-v5` | 205 pass, 1 fail (`:oracle-timeout`), 10 rejected | 5,081 pass, 1 fail (`:oracle-timeout`), 2,019 rejected, 422 not read |
-| `bc-v0` | 203 pass, 3 fail (`:props-below-v5`), 10 rejected | 5,010 pass, 72 fail (`:props-below-v5`), 2,019 rejected, 422 not read |
-| MLIR's own round trip, the `rd`, `r5`, `r0` prints equal to `g`'s | 205, 204, 205 | 5,080, 5,079, 5,080 |
-| controls and checks | the 8 controls fail, the 3 checks pass, as they must | the same |
+| `oracle selftest`, every part (P3's canonical part among them) | 313.92 s, peak 2,525,760 KiB | 860.38 s, peak 2,587,708 KiB |
+| run.sh v2 under busybox sh, `-j 4` | 3.94 s, peak 78,264 KiB | 1 min 8.67 s, peak 973,872 KiB |
+| cases our reader reads; of them rejected by the stub (they expect errors; a test op's custom form); written | 216; 10, 0; 206 | 7,109; 2,022, 10; 5,077 |
+| the results unpacked | 14,504 KiB in 5,186 files | 514,544 KiB in 180,554 files |
+| the results packed (`mlir-oracle-results.tar.xz`) | 160,208 bytes | 8,370,112 bytes |
+| the bytecode among them | 310,398 bytes in 614 files | 10,917,205 bytes in 15,224 files |
+| the `bd` runs' exit statuses | 0=205, 1=1, skipped=10 | 0=5,075, 1=2, skipped=2,446 |
+| `bc-default` | 206 pass, 10 rejected | 5,077 pass, 2,033 rejected, 413 not read |
+| `bc-v5` | 205 pass, 1 fail (`:oracle-timeout`), 10 rejected | 5,076 pass, 1 fail (`:oracle-timeout`), 2,033 rejected, 413 not read |
+| `bc-v0` | 203 pass, 3 fail (`:props-below-v5`), 10 rejected | 5,005 pass, 72 fail (`:props-below-v5`), 2,033 rejected, 413 not read |
+| MLIR's own round trip, the `rd`, `r5`, `r0` prints equal to `g`'s | 205, 204, 205 | 5,075, 5,074, 5,075 |
+| controls and checks | the 10 controls fail, the 4 checks pass, as they must | the same |
 | one byte changed (40 of oracle-samples#1's `.bd.out`) | `write: bytes differ at 40 ..., in section AttrTypeOffset (3)` | the same |
 
 A `bd` run that exits 1 is a case our writer refuses too (`both refuse`, a pass: `samples/read-samples.mlir#9`'s undefined value
-among them); the 2,019 rejected are the 2,018 cases that expect errors and `IR/invalid-locations.mlir#14`, whose undefined
-location alias our writer refuses when it locates the forms. The bundle v2's results from the user's machine should be of the same
-order: about 10 MB packed, 500 MB unpacked while run.sh runs.
+among them); the 2,033 rejected are the 2,022 cases that expect errors, the 10 that write a test op in its custom form and
+`IR/invalid-locations.mlir#14`, whose undefined location alias our writer refuses when it locates the forms. The bundle v2's
+results from the user's machine should be of the same order: about 10 MB packed, 500 MB unpacked while run.sh runs.
 
 **What is left (bytecode).** The user's run of the bundle v2 (or v1, the main session's choice), then `ingest`, `judge --bytecode
 --record`, and the classes of what the record shows (23.1.7's own differences by the 23.1.5 -> 23.1.7 diff of mlir/lib/Bytecode;

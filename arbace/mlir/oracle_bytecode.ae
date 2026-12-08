@@ -376,6 +376,24 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the self-test's stub data (never an oracle record)
 
+(defn stock-unknown-custom
+  "The first operation of `forms` that mlir-opt's stock registry lacks (an ODS operation of mlir/test/lib's .td files,
+  bytecode-dialects/*stock*) and that the case's `text` writes in its custom form (its name unquoted, comments aside):
+  Homebrew's mlir-opt rejects such a text (AsmParser: `custom op 'NAME' is unknown`); nil when there is none."
+  [forms ^String text]
+  (let [names (java.util.LinkedHashSet.)
+        code (str/replace text #"//[^\n]*" "")]
+    (letfn [(walk [x] (cond (and (seq? x) (= 'op (first x))) (do (.add names (str (nth x 2))) (doseq [y (drop 3 x)] (walk y)))
+                            (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                            (map? x) (doseq [y (vals x)] (walk y))
+                            :else nil))]
+      (doseq [f forms] (walk f)))
+    (first (filter (fn [^String n]
+                     (and (bd/registered? n)
+                          (not (binding [bd/*stock* true] (bd/registered? n)))
+                          (re-find (re-pattern (str "(^|[^\"\\w.$-])" (java.util.regex.Pattern/quote n) "(?![\\w.$\"-])")) code)))
+                   names))))
+
 (defn prep-main
   "prep BUNDLE STUBDATA PRODUCER [--limit N] [--cases FILE] [--shard K/N] [--threads T]: for each case (the first N; those FILE
   lists, a manifest id a line, as run.sh's --cases), the stub's data: our
@@ -385,7 +403,10 @@
   that expects errors (the manifest's expects-errors) is rejected, exit 1, as mlir-opt rejects those its parser or
   verifier reports: our text reader does not verify, so it reads invalid IR mlir-opt never writes (the first --full
   self-test: 27 such cases, the types of a value's uses that differ, a hex float out of range, a test op's custom form,
-  ...); the expects-errors cases whose errors are a pass's are judged by the user's record alone."
+  ...); the expects-errors cases whose errors are a pass's are judged by the user's record alone. Since L7 also a case that
+  writes an operation of mlir/test/lib in its custom form (stock-unknown-custom): Homebrew's mlir-opt has no such op and
+  rejects the text (the second --full self-test after mlir2-1208 89a108b3f: five cases newly read, transform.test.fuse_consumer
+  and fuse_consumer_using_slice, their native properties written under the stock registry as no mlir-opt writes them)."
   [[bundle stub producer & more]]
   (let [opt (fn [k] (second (drop-while #(not= k %) more)))
         limit (Long/parseLong (or (opt "--limit") "0"))
@@ -410,6 +431,9 @@
                     (cond
                       (and ours (:expects c))
                       (do (none base "the stub rejects a case that expects errors, as mlir-opt rejects those its parser or verifier reports") 1)
+                      (and ours (stock-unknown-custom (:forms rd) text))
+                      (do (none base (str "the stub rejects a case with " (stock-unknown-custom (:forms rd) text)
+                                          "'s custom form, which the stock registry lacks (custom op is unknown)")) 3)
                       ours
                       (let [s (o/wrap-module ours (o/synthetic-rename ours))]
                         (doseq [md ["g" "c"]] (r/spit-latin1 (str base "." md ".out") s) (r/spit-latin1 (str base "." md ".err") "") (r/spit-latin1 (str base "." md ".rc") "0\n"))
@@ -426,7 +450,8 @@
                                        :else "this section does not read yet")))))
                 cs threads)]
     (println (str "oracle selftest --bytecode (SELF-TEST stub data): shard " k "/" n ": " (count cs) " cases, " (count (filter pos? counts)) " read, "
-                  (count (filter #{1} counts)) " of them rejected (they expect errors), " (count (filter #{2} counts)) " with our writer's bytes at "
+                  (count (filter #{1} counts)) " of them rejected (they expect errors), " (count (filter #{3} counts))
+                  " rejected (a test op's custom form, which the stock registry lacks), " (count (filter #{2} counts)) " with our writer's bytes at "
                   (str/join ", " (map #(or (some->> (:version %) (str "version ")) "the default") modes))))))
 
 (defn -main [& args]
