@@ -4433,6 +4433,30 @@
   (flush)
   (when-not (System/getenv "RF_PROBE_CODEGEN") (System/exit 0)))
 
+(defn- probe-rounds-exit!
+  "queue 632b: rsi-probe with RF_PROBE_ROUNDS=1 ends after the rounds (the shims, glue and plans past the first, which take the
+  bodies the plan's reach by reference: a vtable's VTableShim), before the judge: the plan's and the rounds' lines (LINES), then
+  each library body of the record whose def, name or instance RF_PROBE finds, by its symbol in NATIVE (the run's native-syms:
+  the core instances, glue and shims built) or else `record` (with `collector` when the collector reached it, EXT): the run's
+  `record ..` lines of those bodies before run time's fallback, and their count, the probe's N"
+  [n lines rec-bodies native ext]
+  (doseq [l lines
+          :when (re-find #"^(pack-compare|native |record |record-kept|native-control|upstream-call |upstream-check|rounds-capped)" (str l))]
+    (println (str "rsi-probe: " n ": " l)))
+  (let [re (re-pattern (System/getenv "RF_PROBE"))
+        hits (for [b rec-bodies
+                   :when (and (not (str/starts-with? (str (:def-id b)) "DefId(0:"))
+                              (or (re-find re (str (:def b))) (re-find re (str (:name b))) (re-find re (str (:instance b)))))]
+               [(if (contains? native (:symbol b)) "native" "record") b])]
+    (doseq [[k b] hits]
+      (println (str "rsi-probe: " n ": rounds-fate " k (when (and (= k "record") (contains? ext (:symbol b))) " (collector)")
+                    " " (:name b) " " (:instance b) " " (:symbol b))))
+    (println (str "rsi-probe: " n ": rounds: " (count hits) " library bodies of the record match " (pr-str (str re)) ", "
+                  (count (filter #(= "native" (first %)) hits)) " native, " (count (filter #(= "record" (first %)) hits))
+                  " the record's (the probe's N)")))
+  (flush)
+  (System/exit 0))
+
 (defn- probe-state
   "queue 600g (board item 5): program N's kept probe state, the facts of the program's collection the plan needs (its roots,
   the closures' upvars and kinds), in RF_PROBE_STATE_DIR as N.KEY.edn, KEY the run's (DIR/N.want, rsi-build's key over the
@@ -4720,7 +4744,8 @@
                                                     ;; bodies) is no root: its shims are glue-shims' (below), none has a native body
                                                     (probe-roots roots))))
                     ;; queue 600g (55g): rsi-probe stops after the plan, its pack-compare lines (and the control's) printed
-                    _ (when (and (System/getenv "RF_PROBE") core-plan) (probe-exit! n core-plan))
+                    ;; (queue 632b: RF_PROBE_ROUNDS=1, on through the rounds, probe-rounds-exit! below)
+                    _ (when (and (System/getenv "RF_PROBE") core-plan (not (System/getenv "RF_PROBE_ROUNDS"))) (probe-exit! n core-plan))
                     core-insts (when core-plan
                                  (vals (into {} (for [i (concat (vals (:taken core-plan)) (:extra core-plan))] [[(:def i) (:args i)] i]))))
                     ;; RF12-P6: drop glue's shims the program's types need, built natively when the glue is the type's Drop::drop alone
@@ -4960,6 +4985,8 @@
                         (doseq [x (:ext-items facts)] (swap! lines conj (str "debug ext " (pr-str (dissoc x :args)) " " (pr-str (:args x)))))
                         (doseq [r rec-bodies] (swap! lines conj (str "debug record " (:name r) " " (:symbol r)))))
                     _ (doseq [l (concat (:lines core-plan) (:lines rounds))] (swap! lines conj l))
+                    _ (when (and (System/getenv "RF_PROBE") (System/getenv "RF_PROBE_ROUNDS") core-plan)
+                        (probe-rounds-exit! n @lines rec-bodies native-syms (set (map :symbol (:ext-items facts)))))
                     facts (cond-> facts core-f (-> (update :callees merge (:callees core-f)) (update :fsyms merge (:fsyms core-f))
                                                    (assoc :native-core-syms native-syms)))
                     _ (reset! judged (vec (for [[rn rforms] judge] [rn (mc/judge n bodies facts (mc/record-entries rforms) rforms)])))
