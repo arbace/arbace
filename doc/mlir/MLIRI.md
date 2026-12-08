@@ -350,9 +350,9 @@ VectorToArmSME.cpp's VectorPrintToArmSMELowering: the FileCheck failures "is on 
 or Intel SDE), no mlir-runner, and LLVMIR/CPU/X86's two are `llvm.inline_asm` of x86 assembly. None is small: 38 rows (28 runs
 and the 10 files without a run), §5.
 
-## 5. Results (2026-12-08, N4: scalable vectors, ComplexToStandard, Async/CPU, the target families, on mlir2-1208 at c561349be)
+## 5. Results (2026-12-08, N4: scalable vectors, ComplexToStandard, Async/CPU and async, the target families, tosa.max_pool2d; on mlir2-1208 at f4838db3c)
 
-`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 180 files of
+`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 185 files of
 `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU, Linalg/CPU,
 Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; Linalg/CPU/ArmSVE: 8; since N4 Vector/CPU/ArmSVE: 9,
 Async/CPU: 4, the target families: 38, mlir-runner's async files: 5; mliri's own yaml-ops.mlir, fma.mlir and complex.mlir), 182
