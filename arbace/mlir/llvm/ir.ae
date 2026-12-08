@@ -1,0 +1,600 @@
+(ns arbace.mlir.llvm.ir
+  "LLVM IR's values as the translation builds them (queue 633, track Q; doc/mlir/TRANSLATE.md): the types of repr/llvm's forms
+  (doc/llvm/SPEC.md §3), the default DataLayout's sizes and alignments (llvm/lib/IR/DataLayout.cpp at llvmorg-23.1.5), the
+  constants as LLVM uniques them (llvm/lib/IR/Constants.cpp: ConstantArray/Struct/Vector::get's zero, undef and data cases),
+  the constant folding of IRBuilder's TargetFolder for what the translation meets (integer arithmetic, casts and comparisons of
+  ConstantInts, GEPs of constants canonicalized to `i8` by llvm/lib/Analysis/ConstantFolding.cpp), the attribute order of
+  llvm/lib/IR/Attributes.cpp (AttributeImpl::cmp over the enum of llvm/include/llvm/IR/Attributes.td), and the AsmWriter's
+  spelling of a constant (llvm/lib/IR/AsmWriter.cpp's writeConstantInternal, writeAPFloatInternal, and APFloat::toString of
+  llvm/lib/Support/APFloat.cpp) as repr/llvm's value forms.
+
+  A value is a map {:k KIND :t TYPE ...}: constants (:int :fp :null :undef :poison :zero :none :global :array :struct
+  :vector :expr :blockaddress :dso-equiv :no-cfi), and the function-local values (:local, an argument, an instruction or a
+  block, its :id an object the writer numbers)."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn fail
+  "A translation error: MLIR's message at the op (the forms' :mlir/at), as emitError gives it."
+  ([msg] (throw (ex-info msg {:mlir/translate msg})))
+  ([msg data] (throw (ex-info msg (assoc data :mlir/translate msg)))))
+
+(defn refuse
+  "A construct the port does not take yet: the section is refused, never guessed."
+  [what] (throw (ex-info (str "not ported: " what) {:mlir/translate-refused what})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Types (repr/llvm's forms)
+
+(defn int-width
+  "iN's N, nil for another type."
+  [t] (when (symbol? t) (let [n (name t)] (when (and (nil? (namespace t)) (re-matches #"i[0-9]+" n)) (Long/parseLong (subs n 1))))))
+
+(def fp-bits '{half 16 bfloat 16 float 32 double 64 x86_fp80 80 fp128 128 ppc_fp128 128})
+(defn fp-type? [t] (contains? fp-bits t))
+(defn ptr-type? [t] (or (= t 'ptr) (and (seq? t) (= 'ptr (first t)))))
+(defn ptr-as [t] (if (seq? t) (second t) 0))
+(defn vec-type? [t] (and (seq? t) (#{'vector 'vscale} (first t))))
+(defn array-type? [t] (and (seq? t) (= 'array (first t))))
+(defn literal-struct? [t] (and (seq? t) (#{'struct 'packed} (first t))))
+(defn named-type? [t] (and (symbol? t) (nil? (namespace t)) (str/starts-with? (name t) "%")))
+(defn fn-type? [t] (and (seq? t) (= 'fn (first t))))
+(defn scalar-type [t] (if (vec-type? t) (nth t 2) t))
+(defn elem-type [t] (nth t 2))
+(defn elem-count ^long [t] (long (nth t 1)))
+(defn int-or-int-vec? [t] (boolean (int-width (scalar-type t))))
+(defn fp-or-fp-vec? [t] (fp-type? (scalar-type t)))
+(defn with-scalar [t s] (if (vec-type? t) (list (first t) (nth t 1) s) s))
+
+(def ^:dynamic *named-types*
+  "The module's identified struct types: an atom of {%name {:body [T ...] :packed bool} or {:opaque true}}."
+  nil)
+
+(defn struct-body
+  "A struct type's elements and packedness: [[T ...] packed?] (an identified one through *named-types*)."
+  [t]
+  (if (named-type? t)
+    (let [d (get @*named-types* t)] [(:body d) (boolean (:packed d))])
+    [(vec (rest t)) (= 'packed (first t))]))
+
+(defn struct-type? [t] (or (literal-struct? t) (named-type? t)))
+
+(defn first-class-aggregate? [t] (or (array-type? t) (struct-type? t)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The DataLayout (llvm/lib/IR/DataLayout.cpp): the default one, `e` with pointers of 64 bits
+
+(def ^:dynamic *dl*
+  "The module's DataLayout: {:int-specs [[bits abi pref] ...] :float-specs ... :ptr {AS [bits abi pref]} :vector-specs [...]}."
+  {:int-specs [[8 1 1] [16 2 2] [32 4 4] [64 4 8]]
+   :float-specs [[16 2 2] [32 4 4] [64 8 8] [128 16 16]]
+   :vector-specs []
+   :ptr {0 [64 8 8]}
+   :struct-abi 1
+   :struct-pref 8})
+
+(defn- ptr-spec [as] (or (get (:ptr *dl*) as) (get (:ptr *dl*) 0)))
+
+(defn- pow2-ceil ^long [^long n] (if (<= n 1) 1 (Long/highestOneBit (dec (* 2 n)))))
+(defn- align-to ^long [^long n ^long a] (* a (quot (+ n (dec a)) a)))
+
+(declare abi-align alloc-size)
+
+(defn int-align ^long [^long bits abi?]
+  (let [specs (:int-specs *dl*)
+        s (or (first (filter #(>= (long (first %)) bits) specs)) (peek specs))]
+    (long (if abi? (nth s 1) (nth s 2)))))
+
+(defn size-in-bits
+  "getTypeSizeInBits (the known minimum for a scalable vector)."
+  ^long [t]
+  (cond
+    (int-width t) (int-width t)
+    (fp-type? t) (long (fp-bits t))
+    (ptr-type? t) (long (first (ptr-spec (ptr-as t))))
+    (array-type? t) (* (elem-count t) 8 (alloc-size (elem-type t)))
+    (struct-type? t) (* 8 (alloc-size t))
+    (vec-type? t) (* (elem-count t) (size-in-bits (elem-type t)))
+    :else (refuse (str "the size of " (pr-str t)))))
+
+(defn store-size ^long [t] (quot (+ (size-in-bits t) 7) 8))
+
+(defn- struct-layout
+  "StructLayout: [offsets size align]."
+  [t]
+  (let [[elems packed?] (struct-body t)]
+    (loop [es elems off 0 al 1 offs []]
+      (if-let [e (first es)]
+        (let [a (if packed? 1 (abi-align e))
+              off (align-to off a)]
+          (recur (rest es) (+ off (alloc-size e)) (max al a) (conj offs off)))
+        (let [size (if packed? off (align-to off al))]
+          [offs size al])))))
+
+(defn struct-offsets [t] (first (struct-layout t)))
+
+(defn abi-align
+  "DataLayout::getABITypeAlign."
+  ^long [t]
+  (cond
+    (int-width t) (int-align (int-width t) true)
+    (ptr-type? t) (long (nth (ptr-spec (ptr-as t)) 1))
+    (= t 'label) (long (nth (ptr-spec 0) 1))
+    (array-type? t) (abi-align (elem-type t))
+    (struct-type? t) (let [[_ packed?] (struct-body t)]
+                       (if packed? 1 (max (long (:struct-abi *dl*)) (long (nth (struct-layout t) 2)))))
+    (fp-type? t) (let [b (size-in-bits t)
+                       s (first (filter #(= (long (first %)) b) (:float-specs *dl*)))]
+                   (if s (long (nth s 1)) (pow2-ceil (quot b 8))))
+    (vec-type? t) (let [b (size-in-bits t)
+                        s (first (filter #(= (long (first %)) b) (:vector-specs *dl*)))]
+                    (if s (long (nth s 1)) (pow2-ceil (store-size t))))
+    :else (refuse (str "the alignment of " (pr-str t)))))
+
+(defn pref-align
+  "DataLayout::getPrefTypeAlign."
+  ^long [t]
+  (cond
+    (int-width t) (int-align (int-width t) false)
+    (ptr-type? t) (long (nth (ptr-spec (ptr-as t)) 2))
+    (array-type? t) (pref-align (elem-type t))
+    (struct-type? t) (max (long (:struct-pref *dl* 8)) (long (nth (struct-layout t) 2)))
+    (fp-type? t) (let [b (size-in-bits t)
+                       s (first (filter #(= (long (first %)) b) (:float-specs *dl*)))]
+                   (if s (long (nth s 2)) (pow2-ceil (quot b 8))))
+    (vec-type? t) (let [b (size-in-bits t)
+                        s (first (filter #(= (long (first %)) b) (:vector-specs *dl*)))]
+                    (if s (long (nth s 2)) (pow2-ceil (store-size t))))
+    :else (abi-align t)))
+
+(defn parse-datalayout
+  "A DataLayout string's specifications over the defaults (DataLayout::parseLayoutString, the parts sizes and alignments
+  read: i, f, v, p, a; the rest kept as text only)."
+  [^String s]
+  (reduce
+   (fn [dl ^String tok]
+     (let [bits (fn [^String x] (Long/parseLong x))
+           spec (fn [parts] (let [[b a p] (map bits parts)] [b (quot a 8) (quot (or p a) 8)]))
+           put (fn [specs [b :as sp]] (vec (sort-by first (conj (vec (remove #(= (first %) b) specs)) sp))))]
+       (cond
+         (re-matches #"i[0-9]+:[0-9]+(:[0-9]+)?" tok) (update dl :int-specs put (spec (str/split (subs tok 1) #":")))
+         (re-matches #"f[0-9]+:[0-9]+(:[0-9]+)?" tok) (update dl :float-specs put (spec (str/split (subs tok 1) #":")))
+         (re-matches #"v[0-9]+:[0-9]+(:[0-9]+)?" tok) (update dl :vector-specs put (spec (str/split (subs tok 1) #":")))
+         (re-matches #"p[0-9]*:[0-9]+:[0-9]+(:[0-9]+)*" tok)
+         (let [[as-s & ps] (str/split (subs tok 1) #":")
+               as (if (= "" as-s) 0 (bits as-s))
+               [sz a p] (map bits ps)]
+           (assoc-in dl [:ptr as] [sz (quot a 8) (quot (or p a) 8)]))
+         (re-matches #"a[0-9]*:[0-9]+(:[0-9]+)?" tok)
+         (let [[_ a p] (str/split tok #":")] (assoc dl :struct-abi (max 1 (quot (bits a) 8)) :struct-pref (quot (bits (or p a)) 8)))
+         :else dl)))
+   *dl* (remove #(= "" %) (str/split s #"-"))))
+
+(defn alloc-size
+  "getTypeAllocSize in bytes."
+  ^long [t]
+  (cond
+    (array-type? t) (* (elem-count t) (alloc-size (elem-type t)))
+    (struct-type? t) (let [[_ size al] (struct-layout t) [_ packed?] (struct-body t)]
+                       (if packed? size (align-to size (max (long (:struct-abi *dl*)) (long al)))))
+    (int-width t) (align-to (quot (+ (int-width t) 7) 8) (int-align (int-width t) true))
+    (ptr-type? t) (align-to (quot (long (first (ptr-spec (ptr-as t)))) 8) (long (nth (ptr-spec (ptr-as t)) 1)))
+    :else (align-to (store-size t) (abi-align t))))
+
+(defn index-type
+  "The index type of a pointer's address space (the pointer's width)."
+  [pt] (symbol (str "i" (first (ptr-spec (ptr-as pt))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Integers
+
+(defn- big ^java.math.BigInteger [x] (if (instance? java.math.BigInteger x) x (biginteger x)))
+
+(defn wrap-signed
+  "x as a signed integer of `bits` bits (two's complement)."
+  [x ^long bits]
+  (let [b (big x)
+        m (.shiftLeft java.math.BigInteger/ONE (int bits))
+        u (.mod b m)]
+    (if (.testBit u (int (dec bits))) (.subtract u m) u)))
+
+(defn unsigned-of ^java.math.BigInteger [x ^long bits] (.mod (big x) (.shiftLeft java.math.BigInteger/ONE (int bits))))
+
+(defn num-form
+  "An integer as repr/llvm writes it: a long when it fits, else the BigInteger."
+  [x]
+  (let [b (big x)] (if (< (.bitLength b) 64) (long b) b)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Constants
+
+(defn c-int [t n] {:k :int :t t :n (wrap-signed n (int-width (scalar-type t)))})
+(defn c-fp [t bits] {:k :fp :t t :bits (big bits)})
+(defn c-null [t] {:k :null :t t})
+(defn c-undef [t] {:k :undef :t t})
+(defn c-poison [t] {:k :poison :t t})
+(defn c-zero [t] {:k :zero :t t})
+(defn c-global [t nm] {:k :global :t t :name nm})
+
+(defn constant? [v] (not= :local (:k v)))
+
+(defn null-value?
+  "Constant::isNullValue."
+  [c]
+  (case (:k c)
+    :int (zero? (.signum (big (:n c))))
+    :fp (zero? (.signum (big (:bits c))))
+    (:null :zero) true
+    false))
+
+(defn zero-of
+  "Constant::getNullValue."
+  [t]
+  (cond
+    (int-width (scalar-type t)) (if (vec-type? t) (c-zero t) (c-int t 0))
+    (fp-type? (scalar-type t)) (if (vec-type? t) (c-zero t) (c-fp t 0))
+    (ptr-type? t) (c-null t)
+    (= t 'token) {:k :none :t t}
+    :else (c-zero t)))
+
+(defn- all-same? [xs k] (and (seq xs) (every? #(= k (:k %)) xs)))
+
+(defn c-array
+  "ConstantArray::get: all zero is zeroinitializer, all undef undef, all poison poison."
+  [t elts]
+  (let [elts (vec elts)]
+    (cond
+      (and (seq elts) (every? null-value? elts)) (c-zero t)
+      (all-same? elts :poison) (c-poison t)
+      (all-same? elts :undef) (c-undef t)
+      :else {:k :array :t t :elts elts})))
+
+(defn c-struct
+  "ConstantStruct::get."
+  [t elts]
+  (let [elts (vec elts)]
+    (cond
+      (and (seq elts) (every? null-value? elts)) (c-zero t)
+      (all-same? elts :poison) (c-poison t)
+      (all-same? elts :undef) (c-undef t)
+      (empty? elts) (c-zero t)
+      :else {:k :struct :t t :elts elts})))
+
+(defn c-vector
+  "ConstantVector::get."
+  [t elts]
+  (let [elts (vec elts)]
+    (cond
+      (and (seq elts) (every? null-value? elts)) (c-zero t)
+      (all-same? elts :poison) (c-poison t)
+      (all-same? elts :undef) (c-undef t)
+      :else {:k :vector :t t :elts elts})))
+
+(defn c-splat
+  "ConstantVector::getSplat: an int or float splat is the scalar's kind with the vector type (ConstantInt/FP of vector type
+  when the element is simple, as UseConstant*ForFixedLengthSplat prints alike)."
+  [t c]
+  (cond
+    (null-value? c) (if (#{:int :fp} (:k c)) (c-zero t) (c-zero t))
+    (= :undef (:k c)) (c-undef t)
+    (= :poison (:k c)) (c-poison t)
+    :else {:k :vector :t t :elts (vec (repeat (elem-count t) c))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Floats: AsmWriter's writeAPFloatInternal
+
+(def ^:private fp-sem
+  "precision (with the integer bit), exponent bits, bits."
+  '{half [11 5 16] bfloat [8 8 16] float [24 8 32] double [53 11 64] fp128 [113 15 128] x86_fp80 [64 15 80]})
+
+(defn- decompose
+  "A finite non-zero IEEE value's [negative? significand exp] with value = significand * 2^exp."
+  [t ^java.math.BigInteger bits]
+  (let [[prec ebits width] (fp-sem t)
+        prec (long prec) ebits (long ebits) width (long width)
+        neg (.testBit bits (int (dec width)))
+        expf (.longValue (.and (.shiftRight bits (int (if (= t 'x86_fp80) 64 (dec prec)))) (big (dec (bit-shift-left 1 ebits)))))
+        bias (dec (bit-shift-left 1 (dec ebits)))]
+    (if (= t 'x86_fp80)
+      (let [m (.and bits (.subtract (.shiftLeft java.math.BigInteger/ONE 64) java.math.BigInteger/ONE))]
+        [neg m (- (if (zero? expf) (- 1 bias) (- expf bias)) 63)])
+      (let [frac (.and bits (.subtract (.shiftLeft java.math.BigInteger/ONE (int (dec prec))) java.math.BigInteger/ONE))]
+        (if (zero? expf)
+          [neg frac (- (- 1 bias) (dec prec))]
+          [neg (.setBit frac (int (dec prec))) (- (- expf bias) (dec prec))])))))
+
+(defn- fp-class [t ^java.math.BigInteger bits]
+  (let [[prec ebits width] (fp-sem t)
+        mantbits (if (= t 'x86_fp80) 64 (dec (long prec)))
+        expf (.longValue (.and (.shiftRight bits (int mantbits)) (big (dec (bit-shift-left 1 (long ebits))))))
+        mant (.and bits (.subtract (.shiftLeft java.math.BigInteger/ONE (int mantbits)) java.math.BigInteger/ONE))
+        mant (if (= t 'x86_fp80) (.clearBit mant 63) mant)]
+    (cond
+      (= expf (dec (bit-shift-left 1 (long ebits)))) (if (zero? (.signum mant)) :inf :nan)
+      (and (zero? expf) (zero? (.signum (if (= t 'x86_fp80) (.and bits (.subtract (.shiftLeft java.math.BigInteger/ONE 64) java.math.BigInteger/ONE)) mant)))) :zero
+      :else :normal)))
+
+(defn- adjust-int
+  "AdjustToPrecision(APInt&): [significand exp]."
+  [^java.math.BigInteger sig ^long exp ^long fprec]
+  (let [bits (.bitLength sig)
+        req (quot (+ (* fprec 196) 58) 59)]
+    (if (<= bits req)
+      [sig exp]
+      (let [tens (quot (* (- bits req) 59) 196)]
+        (if (zero? tens) [sig exp] [(.divide sig (.pow java.math.BigInteger/TEN (int tens))) (+ exp tens)])))))
+
+(defn- adjust-buf
+  "AdjustToPrecision(buffer): digits least significant first, as a vector of chars; [buf exp]."
+  [buf ^long exp ^long fprec]
+  (let [n (count buf)]
+    (if (<= n fprec)
+      [buf exp]
+      (let [first-sig (- n fprec)]
+        (if (< (int (nth buf (dec first-sig))) (int \5))
+          (let [fs (loop [fs first-sig] (if (and (< fs n) (= \0 (nth buf fs))) (recur (inc fs)) fs))]
+            [(subvec buf fs) (+ exp fs)])
+          (let [[b fs] (loop [b buf i first-sig fs first-sig]
+                         (cond
+                           (= i n) [b fs]
+                           (= \9 (nth b i)) (recur b (inc i) (inc fs))
+                           :else [(assoc b i (char (inc (int (nth b i))))) fs]))]
+            (if (= fs n)
+              [[\1] (+ exp fs)]
+              [(subvec b fs) (+ exp fs)])))))))
+
+(defn fp-to-string
+  "APFloat::toString(Str, 6, 0, false) of a finite value (IEEEFloat::toString with FormatMaxPadding 0: scientific)."
+  ^String [t bits]
+  (let [bits (big bits)]
+    (case (fp-class t bits)
+      :zero (str (when (.testBit bits (int (dec (long (nth (fp-sem t) 2))))) "-") "0.000000e+00")
+      (let [[neg sig exp] (decompose t bits)
+            fprec 6
+            ^java.math.BigInteger sig sig
+            tz (.getLowestSetBit sig)
+            sig (.shiftRight sig tz)
+            exp (+ (long exp) tz)
+            [sig exp] (if (>= exp 0) [(.shiftLeft sig (int exp)) 0] [(.multiply sig (.pow (big 5) (int (- exp)))) exp])
+            [sig exp] (adjust-int sig exp fprec)
+            ;; the digits, least significant first, trailing zeros dropped into exp
+            [buf exp] (loop [^java.math.BigInteger s sig b [] e (long exp) in-trail true]
+                        (if (zero? (.signum s))
+                          [b e]
+                          (let [qr (.divideAndRemainder s java.math.BigInteger/TEN)
+                                d (.intValue ^java.math.BigInteger (aget qr 1))]
+                            (if (and in-trail (zero? d))
+                              (recur (aget qr 0) b (inc e) true)
+                              (recur (aget qr 0) (conj b (char (+ 48 d))) e false)))))
+            [buf exp] (adjust-buf buf exp fprec)
+            nd (count buf)
+            exp (+ (long exp) (dec nd))
+            sb (StringBuilder.)]
+        (when neg (.append sb "-"))
+        (.append sb (nth buf (dec nd)))
+        (.append sb ".")
+        (doseq [i (range 1 nd)] (.append sb (nth buf (- nd 1 i))))
+        (when (> fprec (dec nd)) (dotimes [_ (- fprec nd -1)] (.append sb "0")))
+        (.append sb "e")
+        (.append sb (if (>= exp 0) "+" "-"))
+        (let [a (Math/abs (long exp))] (.append sb (if (< a 10) (str "0" a) (str a))))
+        (str sb)))))
+
+(defn- decimal-rounds-to?
+  "Whether the decimal string, rounded to nearest-even in t's semantics, is the value of `bits` (APFloat(sem, Str) == APF)."
+  [t ^String s ^java.math.BigInteger bits]
+  (case t
+    double (= (Double/doubleToRawLongBits (Double/parseDouble s)) (.longValue bits))
+    float (= (Float/floatToRawIntBits (Float/parseFloat s)) (.intValue bits))
+    ;; others: the exact decimal against the value and its neighbours' midpoints
+    (let [[neg sig exp] (decompose t bits)
+          d (java.math.BigDecimal. s)
+          v (let [m (java.math.BigDecimal. (big sig))]
+              (if (neg? (long exp)) (.divide m (java.math.BigDecimal. (.shiftLeft java.math.BigInteger/ONE (int (- (long exp))))))
+                  (.multiply m (java.math.BigDecimal. (.shiftLeft java.math.BigInteger/ONE (int exp))))))
+          v (if neg (.negate v) v)
+          ulp (let [u (if (neg? (long exp)) (.divide java.math.BigDecimal/ONE (java.math.BigDecimal. (.shiftLeft java.math.BigInteger/ONE (int (- (long exp))))))
+                          (java.math.BigDecimal. (.shiftLeft java.math.BigInteger/ONE (int exp))))]
+                u)
+          half (.divide ^java.math.BigDecimal ulp (java.math.BigDecimal. 2))
+          diff (.abs (.subtract d v))]
+      (or (neg? (.compareTo diff half))
+          (and (zero? (.compareTo diff half)) (not (.testBit ^java.math.BigInteger sig 0)))))))
+
+(defn- hex-digits ^String [^java.math.BigInteger b ^long width]
+  (let [s (str/upper-case (.toString b 16))
+        n (max 1 (quot (+ width 3) 4))]
+    (str (apply str (repeat (- n (count s)) "0")) s)))
+
+(defn fp-text
+  "writeAPFloatInternal: ±inf, the NaNs, the decimal when it reads back to the same value, else f0x and the bits."
+  ^String [t bits]
+  (let [bits (big bits)
+        width (long (nth (fp-sem t) 2))
+        cls (fp-class t bits)
+        neg (.testBit bits (int (dec width)))]
+    (case cls
+      :inf (str (if neg "-" "+") "inf")
+      :nan (let [[prec] (fp-sem t)
+                 mantbits (if (= t 'x86_fp80) 63 (dec (long prec)))
+                 payload (.and bits (.subtract (.shiftLeft java.math.BigInteger/ONE (int mantbits)) java.math.BigInteger/ONE))
+                 quiet (.testBit bits (int (dec mantbits)))
+                 rest-pl (.clearBit payload (int (dec mantbits)))]
+             (if (and quiet (zero? (.signum rest-pl)))
+               (str (if neg "-" "+") "qnan")
+               (str (if neg "-" "+") (when-not quiet "s") "nan(0x" (hex-digits rest-pl (.bitLength rest-pl)) ")")))
+      (let [s (fp-to-string t bits)]
+        (if (decimal-rounds-to? t s bits)
+          s
+          (str "f0x" (hex-digits bits width)))))))
+
+(defn double-bits ^java.math.BigInteger [^double d] (big (Double/doubleToRawLongBits d)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Constants as repr/llvm's value forms (writeConstantInternal)
+
+(declare const-form)
+
+(def ^:dynamic *block-labels*
+  "The writer's [function-name tag] -> the tagged block's label form (%N), for blockaddress constants."
+  {})
+
+(defn global-name-form
+  "@name as repr/llvm's form (g \"name\")."
+  [^String nm] (list 'g nm))
+
+(defn- typed [c] [(:t c) (const-form c)])
+
+(defn- data-elt?
+  "ConstantDataSequential::isElementTypeCompatible's elements: simple ints and floats."
+  [c] (and (#{:int :fp} (:k c)) (or (#{8 16 32 64} (int-width (:t c))) (fp-type? (:t c)))))
+
+(defn const-form
+  "A constant's value form (its type apart)."
+  [c]
+  (case (:k c)
+    :int (if (vec-type? (:t c))
+           (list 'splat [(scalar-type (:t c)) (const-form (assoc c :t (scalar-type (:t c))))])
+           (if (= 1 (int-width (:t c))) (if (zero? (.signum (big (:n c)))) 'false 'true) (num-form (:n c))))
+    :fp (list 'fp (fp-text (:t c) (:bits c)))
+    :null 'null
+    :undef 'undef
+    :poison 'poison
+    :zero 'zeroinitializer
+    :none 'none
+    :global (global-name-form (:name c))
+    :array (let [es (:elts c)]
+             (if (and (= 'i8 (elem-type (:t c))) (every? #(= :int (:k %)) es))
+               (list 'c-string (apply str (map #(char (.intValue (unsigned-of (:n %) 8))) es)))
+               (apply list 'array (map typed es))))
+    :struct (apply list (if (= 'packed (first (if (named-type? (:t c)) (if (second (struct-body (:t c))) '(packed) '(struct)) (:t c)))) 'packed 'struct)
+                   (map typed (:elts c)))
+    :vector (let [es (:elts c)]
+              (if (and (seq es) (apply = es) (#{:int :fp} (:k (first es))))
+                (list 'splat (typed (first es)))
+                (apply list 'vector (map typed es))))
+    :expr (let [{:keys [op flags args to src]} c]
+            (case op
+              getelementptr (apply list 'getelementptr (concat flags [src] (map typed args)))
+              (trunc zext sext ptrtoint inttoptr bitcast addrspacecast) (list* op (concat flags [(:t (first args)) (const-form (first args)) to]))
+              (add sub xor mul) (list* op (concat flags [(:t (first args)) (const-form (first args)) (const-form (second args))]))
+              (refuse (str "the constant expression " op))))
+    :asm (apply list 'asm (:asm c) (:constraints c) (:flags c))
+    :blockaddress (list 'blockaddress (global-name-form (:fn c))
+                        (or (get *block-labels* [(:fn c) (:tag c)]) (fail (str "no block tag " (:tag c) " in @" (:fn c)))))
+    :dso-equiv (list 'dso_local_equivalent (global-name-form (:name c)))
+    :no-cfi (list 'no_cfi (global-name-form (:name c)))
+    :local (:id c)
+    (refuse (str "the constant " (:k c)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Folding (TargetFolder over ConstantFold.cpp and ConstantFolding.cpp, for ConstantInts)
+
+(defn- ci ^java.math.BigInteger [c] (big (:n c)))
+
+(defn fold-binop
+  "ConstantFoldBinaryInstruction of two constants, or nil when LLVM keeps the instruction (TargetFolder folds only when
+  both are constants; what it would make a ConstantExpr of is refused)."
+  [op a b flags]
+  (let [t (:t a)]
+    (cond
+      (or (= :poison (:k a)) (= :poison (:k b))) (c-poison t)
+      (and (= :int (:k a)) (= :int (:k b)) (not (vec-type? t)))
+      (let [w (long (int-width t))
+            x (ci a) y (ci b)
+            ux (unsigned-of x w) uy (unsigned-of y w)]
+        (case op
+          add (c-int t (.add x y))
+          sub (c-int t (.subtract x y))
+          mul (c-int t (.multiply x y))
+          and (c-int t (.and x y))
+          or (c-int t (.or x y))
+          xor (c-int t (.xor x y))
+          shl (if (>= (.longValue uy) w) (c-poison t) (c-int t (.shiftLeft x (int (.longValue uy)))))
+          lshr (if (>= (.longValue uy) w) (c-poison t) (c-int t (.shiftRight ux (int (.longValue uy)))))
+          ashr (if (>= (.longValue uy) w) (c-poison t) (c-int t (.shiftRight x (int (.longValue uy)))))
+          udiv (if (zero? (.signum uy)) (c-poison t) (c-int t (.divide ux uy)))
+          urem (if (zero? (.signum uy)) (c-poison t) (c-int t (.remainder ux uy)))
+          sdiv (if (zero? (.signum y)) (c-poison t) (c-int t (.divide x y)))
+          srem (if (zero? (.signum y)) (c-poison t) (c-int t (.remainder x y)))
+          (refuse (str "folding " op))))
+      :else (refuse (str "folding " op " of the constants " (:k a) " and " (:k b))))))
+
+(defn fold-cast
+  "A cast of a constant: an integer's trunc, zext and sext computed; a pointer's ptrtoint, inttoptr, bitcast and
+  addrspacecast kept as the constant expression (ConstantExpr::getCast); bitcast to the same type the value."
+  [op c to]
+  (cond
+    (= :poison (:k c)) (c-poison to)
+    (and (= op 'bitcast) (= (:t c) to)) c
+    (and (= :int (:k c)) (not (vec-type? to)) (#{'trunc 'zext 'sext} op))
+    (case op
+      trunc (c-int to (ci c))
+      zext (c-int to (unsigned-of (ci c) (int-width (:t c))))
+      sext (c-int to (ci c)))
+    (and (= op 'inttoptr) (= :int (:k c)) (zero? (.signum (ci c)))) (c-null to)
+    (and (= op 'ptrtoint) (= :null (:k c))) (c-int to 0)
+    (#{'ptrtoint 'inttoptr 'bitcast 'addrspacecast} op)
+    (cond
+      (and (= op 'addrspacecast) (= :null (:k c))) (refuse "addrspacecast of null")
+      :else {:k :expr :t to :op op :args [c] :to to :flags []})
+    (and (= op 'trunc) (= :expr (:k c))) {:k :expr :t to :op op :args [c] :to to :flags []}
+    :else (refuse (str "folding the cast " op " of " (:k c)))))
+
+(defn fold-icmp
+  "ICmp of two integer constants."
+  [pred a b]
+  (if (and (= :int (:k a)) (= :int (:k b)) (not (vec-type? (:t a))))
+    (let [w (long (int-width (:t a)))
+          x (ci a) y (ci b) ux (unsigned-of x w) uy (unsigned-of y w)
+          r (case pred
+              "eq" (= x y) "ne" (not= x y)
+              "slt" (neg? (.compareTo x y)) "sle" (<= (.compareTo x y) 0) "sgt" (pos? (.compareTo x y)) "sge" (>= (.compareTo x y) 0)
+              "ult" (neg? (.compareTo ux uy)) "ule" (<= (.compareTo ux uy) 0) "ugt" (pos? (.compareTo ux uy)) "uge" (>= (.compareTo ux uy) 0))]
+      (c-int 'i1 (if r 1 0)))
+    (refuse (str "folding icmp of " (:k a) " and " (:k b)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Attributes: the enum order of llvm/include/llvm/IR/Attributes.td (Basic/Attributes.cpp's emitter: EnumAttr, TypeAttr,
+;; IntAttr, ConstantRangeAttr, ConstantRangeListAttr, each by record name), then string attributes by key
+
+(def attr-kinds
+  "Generated from llvm/include/llvm/IR/Attributes.td at llvmorg-23.1.5 (the enum order Attribute::operator< sorts by)."
+  (str/split
+   (str "allocalign allocptr alwaysinline builtin cold convergent coro_only_destroy_when_complete coro_elide_safe dead_on_unwind "
+        "disable_sanitizer_instrumentation flatten fn_ret_thunk_extern hot hybrid_patchable immarg inreg inlinehint jumptable "
+        "minsize mustprogress naked nest noalias nobuiltin nocallback nocf_check nocreateundeforpoison nodivergencesource "
+        "noduplicate noext nofree noipa noimplicitfloat noinline nomerge nooutline noprofile norecurse noredzone noreturn "
+        "nosanitize_bounds nosanitize_coverage nosync noundef nounwind nonlazybind nonnull null_pointer_is_valid optforfuzzing "
+        "optdebug optsize optnone presplitcoroutine readnone readonly returned returns_twice signext safestack sanitize_address "
+        "sanitize_alloc_token sanitize_hwaddress sanitize_memtag sanitize_memory sanitize_numerical_stability sanitize_realtime "
+        "sanitize_realtime_blocking sanitize_thread sanitize_type shadowcallstack skipprofile speculatable "
+        "speculative_load_hardening ssp sspreq sspstrong strictfp swiftasync swifterror swiftself willreturn writable writeonly "
+        "zeroext byref byval elementtype inalloca preallocated sret align allockind allocsize captures dead_on_return "
+        "denormal_fpenv dereferenceable dereferenceable_or_null memory nofpclass alignstack uwtable vscale_range range initializes")
+   #" "))
+
+(def ^:private attr-rank (into {} (map-indexed (fn [i k] [k i]) attr-kinds)))
+
+(defn attr-key
+  "An attribute form's kind: a keyword's name, (:word v)'s word, [\"k\" ...]'s key."
+  [a]
+  (cond (keyword? a) (name a)
+        (seq? a) (let [n (name (first a))] (if (str/ends-with? n "=") (subs n 0 (dec (count n))) n))
+        (vector? a) (first a)))
+
+(defn attr-sort
+  "An attribute set in AttributeSetNode's order: enum kinds by rank (an int attribute by its value), then strings by key."
+  [attrs]
+  (let [enum? (fn [a] (not (vector? a)))]
+    (vec (sort (fn [a b]
+                 (cond
+                   (and (enum? a) (enum? b))
+                   (let [ra (attr-rank (attr-key a)) rb (attr-rank (attr-key b))]
+                     (when-not (and ra rb) (refuse (str "the attribute " (attr-key (if ra b a)))))
+                     (compare ra rb))
+                   (enum? a) -1
+                   (enum? b) 1
+                   :else (compare (first a) (first b))))
+               (distinct attrs)))))
