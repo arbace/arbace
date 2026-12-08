@@ -2,12 +2,14 @@
 # (root, main, mlir_dir) and the arguments after `oracle`. Homebrew's mlir-opt 23.1.7 on the user's Mac is the oracle; nothing
 # here runs an mlir-opt except the self-test's stub.
 #
-#   oracle pack                  the bundle .tmp/mlir-oracle/mlir-oracle-bundle.tar.xz (deterministic: sorted names, mtime 0, owner 0;
-#                                its SHA-256 printed): 7,507 cases (the core tier's sections less test/mlir/testlib-sections.tsv's
-#                                1,836; the count is checked), manifest.tsv, run.sh for macOS, README.txt
+#   oracle pack                  the bundles .tmp/mlir-oracle/mlir-oracle-bundle.tar.xz (v1: text runs) and (L6) mlir-oracle-bundle-v2.tar.xz
+#                                (v2: v1's runs, then bytecode at the default version, 5 and 0, each read back), deterministic (sorted
+#                                names, mtime 0, owner 0; their SHA-256 printed): 7,507 cases (the core tier's sections less
+#                                test/mlir/testlib-sections.tsv's 1,836; the count is checked), manifest.tsv, run.sh for macOS, README.txt
 #   oracle ingest FILE [--self-test]   FILE (mlir-oracle-results.tar.xz|.tar.gz) checked against the bundle's manifest and its own
-#                                SHA256SUMS, unpacked into .tmp/mlir-oracle/results/ and pinned (sha256, version) in
-#                                test/mlir/oracle-pin.edn; --self-test: into .tmp/mlir-oracle/selftest/, pin beside it, never the oracle's
+#                                SHA256SUMS (every run its env.txt's `runs:` names, v1's g c when none), unpacked into
+#                                .tmp/mlir-oracle/results/ and pinned (sha256, version) in test/mlir/oracle-pin.edn; --self-test: into
+#                                .tmp/mlir-oracle/selftest/ (oracle_selftest_root), pin beside it, never the oracle's
 #   oracle judge [--record] [--self-test]   the record alone (no mlir-opt): each section our reader reads, its generic print against
 #                                mlir-opt's, modulo SSA names and the implicit module; rows against test/mlir/oracle-results.edn,
 #                                classes test/mlir/divergences-oracle.edn, controls test/mlir/controls-oracle.edn
@@ -16,9 +18,15 @@
 #   oracle selftest [--full]     the whole chain without a Mac: run.sh under busybox sh with a stub mlir-opt (--limit 200, or all
 #                                with --full), then synthetic results of our own print (renamed), ingested and judged, controls.
 #                                LABELLED a self-test everywhere: it is not an oracle record
+#   oracle judge --bytecode [--record] [--self-test]   (L6, bin/lib/repr-mlir/oracle-bytecode.bash) the bundle v2's bytecode runs:
+#                                our writer's bytes against mlir-opt's, our reader of mlir-opt's bytes to the text's forms; rows
+#                                test/mlir/oracle-bytecode-results.edn, classes divergences-oracle-bytecode.edn, controls
+#                                controls-oracle-bytecode.edn; selftest's bytecode part (L6, after its run.sh part): the bundle v2's
+#                                run.sh with a stub that emits our own writer's bytes, ingested, judged --bytecode with its controls
 oracle_work=$root/.tmp/mlir-oracle
 oracle_stage=$oracle_work/bundle/mlir-oracle
 oracle_bundle=$oracle_work/mlir-oracle-bundle.tar.xz
+oracle_bundle_v2=$oracle_work/mlir-oracle-bundle-v2.tar.xz
 oracle_tool() { arbace_tool -m arbace.mlir.oracle "$@"; }
 oracle_sha() { sha256sum "$1" | cut -d' ' -f1; }
 . "$root/bin/lib/repr-mlir/oracle-canonical.bash" # P3: judge --canonical, the self-test's mode c
@@ -36,6 +44,16 @@ oracle_pack() {
   ( cd "$oracle_work/bundle" && LC_ALL=C tar --sort=name --format=gnu --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - mlir-oracle | xz -9e -T1 > "$oracle_bundle" )
   echo "repr-mlir oracle pack: $oracle_bundle ($(stat -c %s "$oracle_bundle") bytes), $(($(wc -l < "$oracle_stage/manifest.tsv") - 1)) cases, manifest SHA-256 $ms"
   echo "SHA-256 $(oracle_sha "$oracle_bundle")"
+  # the bundle v2 (L6): the same cases and manifest, v2's run.sh and README, VERSION naming it
+  local st2=$oracle_work/bundle-v2/mlir-oracle
+  rm -rf "${oracle_work:?}/bundle-v2"; mkdir -p "$st2"
+  cp -al "$oracle_stage/cases" "$st2/cases"; cp "$oracle_stage/manifest.tsv" "$st2/manifest.tsv"
+  cp "$root/bin/lib/repr-mlir/oracle-run-v2.sh" "$st2/run.sh"; chmod 755 "$st2/run.sh"
+  cp "$root/bin/lib/repr-mlir/oracle-README-v2.txt" "$st2/README.txt"
+  { cat "$oracle_stage/VERSION"; echo "bundle: v2 (v1's text runs, then --emit-bytecode at the default version, 5 and 0, each read back)"; } > "$st2/VERSION"
+  ( cd "$oracle_work/bundle-v2" && LC_ALL=C tar --sort=name --format=gnu --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - mlir-oracle | xz -9e -T1 > "$oracle_bundle_v2" )
+  echo "repr-mlir oracle pack: $oracle_bundle_v2 ($(stat -c %s "$oracle_bundle_v2") bytes), the bundle v2: the same cases and manifest"
+  echo "SHA-256 $(oracle_sha "$oracle_bundle_v2")"
 }
 
 oracle_unpack_check() { # FILE DIR: unpack and check
@@ -56,11 +74,11 @@ oracle_ingest() {
   while [ $# -gt 0 ]; do case $1 in --self-test) self=1 ;; -*) oracle_usage ;; *) file=$1 ;; esac; shift; done
   [ -f "$file" ] || { echo "repr-mlir oracle ingest: no results file '$file'" >&2; return 1; }
   [ -f "$oracle_stage/manifest.tsv" ] || { echo "repr-mlir oracle ingest: no staged bundle (bin/repr-mlir oracle pack first)" >&2; return 1; }
-  if [ -n "$self" ]; then dir=$oracle_work/selftest/results; pin=$oracle_work/selftest/pin.edn; else dir=$oracle_work/results; pin=$root/test/mlir/oracle-pin.edn; fi
+  if [ -n "$self" ]; then dir=${oracle_selftest_root:-$oracle_work/selftest}/results; pin=${oracle_selftest_root:-$oracle_work/selftest}/pin.edn; else dir=$oracle_work/results; pin=$root/test/mlir/oracle-pin.edn; fi
   mkdir -p "$(dirname "$dir")"
   local final=$dir; dir=$dir.new
   oracle_unpack_check "$file" "$dir" || return 1
-  local env=$dir/env.txt kind ver ms want n nok cases
+  local env=$dir/env.txt kind ver ms want n nok cases runs m
   kind=$(sed -n 's/^kind: //p' "$env" | head -1); ver=$(sed -n 's/^mlir-opt-version: //p' "$env" | head -1)
   ms=$(sed -n 's/^bundle-manifest-sha256: //p' "$env" | head -1); want=$(oracle_sha "$oracle_stage/manifest.tsv")
   [ "$ms" = "$want" ] || { echo "repr-mlir oracle ingest: the results are of another bundle (manifest $ms, ours $want)" >&2; return 1; }
@@ -71,15 +89,19 @@ oracle_ingest() {
   fi
   n=$(($(wc -l < "$oracle_stage/manifest.tsv") - 1))
   cases=$(sed -n 's/^cases: //p' "$env" | head -1)
-  nok=$(ls "$dir" | grep -c '\.rc$' || true)
-  [ "$nok" = $((cases * 2)) ] || { echo "repr-mlir oracle ingest: $nok .rc files, $cases cases declared (2 each)" >&2; return 1; }
+  # every run env.txt names (v1's g c when it names none; the bundle v2's eight, L6), one .rc a case each
+  runs=$(sed -n 's/^runs: //p' "$env" | head -1); [ -n "$runs" ] || runs="g c"
+  for m in $runs; do
+    nok=$(ls "$dir" | grep -c "\.$m\.rc\$" || true)
+    [ "$nok" = "$cases" ] || { echo "repr-mlir oracle ingest: $nok .$m.rc files, $cases cases declared" >&2; return 1; }
+  done
   for f in $(ls "$dir" | grep '\.rc$' | sed 's/\.rc$//'); do
     [ -f "$dir/$f.out" ] && [ -f "$dir/$f.err" ] || { echo "repr-mlir oracle ingest: $f lacks its .out or .err" >&2; return 1; }
   done
   [ "$cases" = "$n" ] || echo "repr-mlir oracle ingest: NOTE a partial run: $cases of $n cases"
   local sha size rcs; sha=$(oracle_sha "$file"); size=$(stat -c %s "$file")
   # only a results set that passed every check replaces the unpacked one
-  rm -rf "${final:?}"; mv "$dir" "$final"; dir=$final
+  rm -rf "${final:?}"; mv "$dir" "$final"; dir=$final; env=$dir/env.txt
   printf '%s\n' "$sha" > "$dir/.pin-sha"
   rcs=$(find "$dir" -name "*.g.rc" -print0 | xargs -0 cat | sort | uniq -c | awk '{printf "%s%s=%s", (NR>1?", ":""), $2, $1}')
   {
@@ -92,6 +114,8 @@ oracle_ingest() {
     echo " :run-sh-sha256 \"$(sed -n 's/^run-sh-sha256: //p' "$env" | head -1)\""
     echo " :host \"$(sed -n 's/^host: //p' "$env" | head -1)\""
     echo " :started \"$(sed -n 's/^started-utc: //p' "$env" | head -1)\" :elapsed-seconds \"$(sed -n 's/^elapsed-seconds: //p' "$env" | head -1)\""
+    echo " :bundle \"$(sed -n 's/^bundle: //p' "$env" | head -1)\" :runs \"$runs\""
+    echo " :bytecode-exit-codes \"$(find "$dir" -name "*.bd.rc" -print0 | xargs -0 -r cat | sort | uniq -c | awk '{printf "%s%s=%s", (NR>1?", ":""), $2, $1}')\""
     echo " :generic-exit-codes \"$rcs\"}"
   } > "$pin"
   echo "repr-mlir oracle ingest$([ -n "$self" ] && echo ' (SELF-TEST, not an oracle record)'): $file ($size bytes, SHA-256 $sha), $cases cases, $ver; exit codes of the generic runs: $rcs"
@@ -99,6 +123,7 @@ oracle_ingest() {
 }
 
 oracle_judge() {
+  case " $* " in *" --bytecode "*) . "$root/bin/lib/repr-mlir/oracle-bytecode.bash"; oracle_judge_bytecode "$@"; return ;; esac
   local self= rec= a dir out
   for a in "$@"; do case $a in --self-test) self=1 ;; --record) rec=1 ;; *) oracle_usage ;; esac; done
   if [ -n "$self" ]; then dir=$oracle_work/selftest/results; out=$oracle_work/selftest/oracle-results.edn; else dir=$oracle_work/results; out=$root/test/mlir/oracle-results.edn; fi
@@ -137,6 +162,8 @@ STUB
   grep -E 'Elapsed|Maximum resident' "$st/stub-time.txt" | sed 's/^[ \t]*/  harness: /'
   echo "  (case c00007 sleeps 5 s under a 2 s limit: its rc must be 'timeout'): $(cat "$st/stubrun/mlir-oracle-results/c00007.g.rc")"
   oracle_ingest --self-test "$st/stubrun/mlir-oracle-results.tar.xz" || return 1
+  # (L6) the bytecode part: the bundle v2's run.sh with a stub that emits our own writer's bytes, ingested, judged --bytecode
+  . "$root/bin/lib/repr-mlir/oracle-bytecode.bash"; oracle_selftest_bytecode ${full:+--full} || return 1
   # 2. synthetic results from our own print, ingested and judged
   mkdir -p "$st/synpack/mlir-oracle-results"; oracle_tool selftest "$oracle_stage" "$st/synpack/mlir-oracle-results" 2>&1 || return 1
   oracle_canonical_selftest_outputs "$st/synpack/mlir-oracle-results" 2>&1 || return 1 # P3: mode c, our canonical print

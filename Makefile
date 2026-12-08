@@ -1661,6 +1661,9 @@ wasm-shim-check: ## the shim's gojs imports against Go's, wasm_exec.js's and wai
 .PHONY: mlir-oracle-pack mlir-oracle-ingest mlir-oracle-judge mlir-oracle-selftest
 mlir-oracle-pack: ## the oracle's bundle .tmp/mlir-oracle/mlir-oracle-bundle.tar.xz (7,507 cases and Arbace's samples, run.sh for macOS), deterministic, its SHA-256 printed (bin/repr-mlir oracle pack)
 	bin/repr-mlir oracle pack
+.PHONY: mlir-oracle-judge-bytecode
+mlir-oracle-judge-bytecode: ## the bundle v2's bytecode runs (pack writes mlir-oracle-bundle-v2.tar.xz beside v1): our writer's bytes against mlir-opt's at the default version, 5 and 0, our reader of mlir-opt's bytes to the text's forms, classes and controls (bin/repr-mlir oracle judge --bytecode [--record]; exit 3 while no record with bytecode runs is ingested; queue 633 L6)
+	bin/repr-mlir oracle judge --bytecode $(if $(RECORD),--record)
 mlir-oracle-ingest: ## the Mac's results FILE=mlir-oracle-results.tar.xz checked against the bundle's manifest, unpacked and pinned in test/mlir/oracle-pin.edn (bin/repr-mlir oracle ingest FILE)
 	bin/repr-mlir oracle ingest $(FILE)
 mlir-oracle-judge: ## the record alone, no mlir-opt: our generic print against mlir-opt's modulo SSA names and the implicit module, classes and controls (bin/repr-mlir oracle judge [--record]; exit 3 while no record is ingested)
