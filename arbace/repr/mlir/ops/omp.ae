@@ -1,6 +1,7 @@
 (ns arbace.repr.mlir.ops.omp
   "omp's custom syntax (doc/mlir/OPS-E1.md, E1b): hand ports of mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp at
-  llvmorg-23.1.5: LoopNestOp's and CanonicalLoopOp's parse, print and verify, and the custom directives of the OpenMP
+  llvmorg-23.1.5: LoopNestOp's and CanonicalLoopOp's parse, print and verify, UnrollHeuristicOp's and UnrollPartialOp's
+  parse and print, and the custom directives of the OpenMP
   clauses' declarative formats (the allocate, linear, aligned, schedule, order, grainsize, num_tasks, heap allocation,
   dyn_groupprivate, copyprivate, depend, affinity, hint and map clauses, the clause attributes, the block argument clauses
   of the regions (parseBlockArgRegion's family) and omp.iterator's header), each with its printer.
@@ -847,9 +848,36 @@
           :else nil)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; omp.unroll_heuristic, omp.unroll_partial
+
+(defn- parse-unroll
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: UnrollHeuristicOp::parse (`heuristic`: its optional `-> ()`, the output
+  ;; loop full unrolling has none) and UnrollPartialOp::parse
+  [heuristic p state]
+  (let [cli-type (c/parse-type-text p "!omp.cli")]
+    (asm/parse-lparen p)
+    (asm/resolve-operand p (asm/parse-operand p) cli-type state)
+    (asm/parse-rparen p)
+    (when (and heuristic (asm/parse-optional-arrow p))
+      (asm/parse-lparen p)
+      (asm/parse-rparen p))
+    ;; Parse the optional attribute list.
+    (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))))
+
+(defn- print-unroll
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: UnrollHeuristicOp::print, UnrollPartialOp::print
+  [q op]
+  (asm/print-string q "(")
+  (asm/print-operand q (first (asm/op-operands op)))
+  (asm/print-string q ")")
+  (asm/print-optional-attr-dict q (c/get-attrs op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the registrations (omp's directives, looked up as omp.Name first)
 
 (asm/register-op! "omp.loop_nest" {:parse parse-loop-nest :print print-loop-nest :verify (c/with-ods-verify verify-loop-nest)})
+(asm/register-op! "omp.unroll_heuristic" {:parse (partial parse-unroll true) :print print-unroll :verify (c/with-ods-verify nil)})
+(asm/register-op! "omp.unroll_partial" {:parse (partial parse-unroll false) :print print-unroll :verify (c/with-ods-verify nil)})
 (asm/register-op! "omp.canonical_loop" {:parse parse-canonical-loop :print print-canonical-loop
                                         :verify (c/with-ods-verify verify-canonical-loop)})
 
