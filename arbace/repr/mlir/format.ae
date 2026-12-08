@@ -274,7 +274,15 @@
     (loop [i 0]
       (if (>= i n)
         (vec out)
-        (if (= \" (.charAt nm i))
+        (cond
+          ;; a code block `[{...}]` (a TypesMatchWith's transformer, ptr's four ops): its lines trimmed and joined (P2, queue 633;
+          ;; it was skipped, the resolver left without its transformer)
+          (and (= \[ (.charAt nm i)) (< (inc i) n) (= \{ (.charAt nm (inc i))))
+          (let [e (.indexOf nm "}]" (int (+ i 2)))
+                e (if (neg? e) n e)]
+            (.add out (apply str (map #(.trim ^String %) (.split (subs nm (+ i 2) e) "\n"))))
+            (recur (+ e 2)))
+          (= \" (.charAt nm i))
           (let [sb (StringBuilder.)
                 j (long (loop [j (inc i)]
                     (let [c (.charAt nm j)]
@@ -282,7 +290,7 @@
                             (= c \") j
                             :else (do (.append sb c) (recur (inc j)))))))]
             (.add out (.toString sb)) (recur (inc j)))
-          (recur (inc i)))))))
+          :else (recur (inc i)))))))
 
 (defn- trait-def ^String [t] (str (:def t)))
 (defn- has-trait-name? [def ^String nm] (some #(= nm (:name %)) (:traits def)))
@@ -714,6 +722,15 @@
           ::unknown)
         (= s "cast<SMTFuncType>($_self).getRangeType()") (if-let [[_ r] (smt-func-parts self)] r ::unknown)
         (= s "cast<SMTFuncType>($_self).getDomainTypes()") (if-let [[d] (smt-func-parts self)] d ::unknown)
+        ;; GPUOps.td's gpu.subgroup_mma_constant_matrix (and its kin): MMAMatrixType's element type, on the form of attrs/gpu.ae
+        ;; (dialect-type "gpu" "mma_matrix" {:shape :elementType :operand}) (P2)
+        (= s "cast<gpu::MMAMatrixType>($_self).getElementType()")
+        (if (and (seq? self) (= 'dialect-type (first self)) (= "gpu" (second self)) (= "mma_matrix" (nth self 2)) (map? (nth self 3 nil)))
+          (or (:elementType (nth self 3)) ::unknown)
+          ::unknown)
+        ;; PtrOps.td's masks (gather, scatter, masked_load, masked_store): ShapedType::clone with i1 elements (P2)
+        (= s "cast<ShapedType>($_self).clone(IntegerType::get($_self.getContext(), 1))")
+        (if (shaped-elt self) (with-elt self 'i1) ::unknown)
         (= s "VectorType::get({cast<VectorType>($_self).getShape()[0]}, IntegerType::get($_self.getContext(), 1))")
         (let [d (when (and (seq? self) (= 'vector (first self))) (first (second self)))]
           (if (integer? d) (list 'vector [d] 'i1) ::unknown))
