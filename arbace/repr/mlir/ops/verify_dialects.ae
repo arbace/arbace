@@ -1,0 +1,57 @@
+(ns arbace.repr.mlir.ops.verify-dialects
+  "The dialects' verifyOperationAttribute (queue 633, track M4; doc/mlir/VERIFY.md, M4): mlir/lib/IR/Verifier.cpp's
+  OperationVerifier::verifyOnEntrance(Operation&) asks, for each attribute of an op's discardable dictionary (in its order,
+  by name) whose name's prefix names a loaded dialect (NamedAttribute::getNameDialect), that dialect's
+  Dialect::verifyOperationAttribute, before the op's own invariants. The registry (register!, by dialect name) and the
+  ports at llvmorg-23.1.5 of mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp's NVVMDialect::verifyOperationAttribute and
+  ROCDLDialect.cpp's ROCDLDialect::verifyOperationAttribute. arbace.mlir.verify calls verify-op (track M's verifier);
+  E1e's llvm.func port keeps its own copy of NVVM's checks for asm/verify-failure."
+  (:require [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+(defonce ^:private hooks (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register!
+  "A dialect's verifyOperationAttribute: (f op attr-name value) -> nil, a message (an error at the op) or a port's result map."
+  [^String dialect f]
+  (.put ^java.util.Map hooks dialect f))
+
+(defn verify-op
+  "The first failure of the op's discardable attributes' dialect hooks (nil when none): each attribute by name, its dialect
+  the name's prefix before the first `.`, asked when `loaded?` holds for that dialect and a hook is registered."
+  [op loaded?]
+  (let [a (c/op-discardable op)]
+    (when (and (map? a) (not (.isEmpty ^java.util.Map hooks)))
+      (some (fn [[^String nm v]]
+              (let [i (.indexOf nm ".")]
+                (when (pos? i)
+                  (let [d (subs nm 0 i)]
+                    (when-let [f (.get ^java.util.Map hooks d)]
+                      (when (loaded? d) (f op nm v)))))))
+            (c/sorted-pairs a)))))
+
+(defn- int-attr? [v] (and (seq? v) (= 'int (first v))))
+
+(register!
+ "nvvm"
+ ;; NVVMDialect::verifyOperationAttribute: op->emitError (no name); getKernelFuncAttrName() a StringRef (unquoted), the
+ ;; others the attribute's name, a StringAttr (quoted)
+ (fn [op ^String nm v]
+   (cond
+     (and (= "nvvm.kernel" nm) (not= "llvm.func" (str (nth op 2))))
+     "'nvvm.kernel' attribute attached to unexpected op"
+     (and (contains? #{"nvvm.maxntid" "nvvm.reqntid" "nvvm.cluster_dim"} nm)
+          (not (and (seq? v) (= 'array (first v)) (= 'i32 (second v)) (<= 1 (count (nth v 2)) 3))))
+     (str "'\"" nm "\"' attribute must be integer array with maximum 3 index")
+     (and (contains? #{"nvvm.minctasm" "nvvm.maxnreg" "nvvm.cluster_max_blocks"} nm) (not (int-attr? v)))
+     (str "'\"" nm "\"' attribute must be integer constant")
+     (and (= "nvvm.blocksareclusters" nm) (not (and (c/has-attr? op "nvvm.reqntid") (c/has-attr? op "nvvm.cluster_dim"))))
+     "'\"nvvm.blocksareclusters\"' attribute must be used along with 'nvvm.reqntid' and 'nvvm.cluster_dim'")))
+
+(register!
+ "rocdl"
+ ;; ROCDLDialect::verifyOperationAttribute: the kernel attribute's helper name, a StringAttr (quoted)
+ (fn [op ^String nm _]
+   (when (and (= "rocdl.kernel" nm) (not= "llvm.func" (str (nth op 2))))
+     "'\"rocdl.kernel\"' attribute attached to unexpected op")))

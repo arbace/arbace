@@ -1182,17 +1182,22 @@
   "A port's verify (f form) -> nil, a message (an error at the op), or E1f's map {:message MSG :at FORM :notes [[FORM-or-nil
   MSG] ...] :more [MSG ...]} (the board, 2026-12-08T15:12:15Z): the error at the op whose form is :at (identical?; absent or
   not an op of the IR: the op itself, e.g. FuncOp::verifyRegions' returnOp->emitOpError), its notes at their ops' places (nil:
-  the error's), then :more's errors at the op. A port's exception counts as no message (counted)."
+  the error's), then :more's errors at the op. E1g's :remarks [[FORM-or-nil MSG] ...] (the board, 2026-12-08T17:24:43Z) come
+  first, emitRemark at their ops' places (nil: the op's); a map with remarks and no :message is a success. A port's exception
+  counts as no message (counted)."
   [V o f]
   (let [ir (:ir V) c (:c V)
         r (try (f (:form (op ir o)))
                (catch Exception e (.add ^ArrayList (:port-errors V) [(op-name* ir o) (.getMessage e)]) nil))
         loc-of (fn [form dflt] (if-let [o2 (when form (form-op ir form))] (op-loc c ir o2) dflt))]
     (cond (nil? r) true
-          (map? r) (do (apply emit! c (loc-of (:at r) (op-loc c ir o)) (:message r)
-                              (for [[nf nm] (:notes r)] [(loc-of nf nil) nm]))
-                       (doseq [m (:more r)] (emit! c (op-loc c ir o) m))
-                       false)
+          (map? r) (do (doseq [[rf rm] (:remarks r)] (.add ^ArrayList (:diags c) (diag c :remark (loc-of rf (op-loc c ir o)) rm)))
+                       (if (nil? (:message r))
+                         true
+                         (do (apply emit! c (loc-of (:at r) (op-loc c ir o)) (:message r)
+                                    (for [[nf nm] (:notes r)] [(loc-of nf nil) nm]))
+                             (doseq [m (:more r)] (emit! c (op-loc c ir o) m))
+                             false)))
           :else (emit! c (op-loc c ir o) r))))
 
 (defn- verify-dynamic
@@ -1344,9 +1349,18 @@
                                        (map-indexed vector (:args (blk ir (first bs))))))))
                  (:regions (op ir o))))))
 
+(def ^:private op-attribute-hooks
+  "arbace.repr.mlir.ops.verify-dialects/verify-op when loaded (track M4): the dialects' verifyOperationAttribute."
+  (delay (some-> (find-ns 'arbace.repr.mlir.ops.verify-dialects) (ns-resolve 'verify-op))))
+
 (defn- on-entrance-op! [V o]
   (let [ir (:ir V) x (op ir o)]
-    (and (if (registered? ir o) (verify-invariants! V o) true)
+    (and ;; Verifier.cpp's verifyOnEntrance: each discardable attribute's dialect, verifyOperationAttribute, before the
+         ;; op's invariants (queue 633, M4)
+         (if-let [f (and (not (:tmp x)) @op-attribute-hooks)]
+           (run-port V o (fn [form] (f form registered-dialect?)))
+           true)
+         (if (registered? ir o) (verify-invariants! V o) true)
          (verify-token-values! V o)
          (every? (fn [r]
                    (let [bs (region-blocks ir r)]
