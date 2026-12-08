@@ -651,12 +651,14 @@
                 (let [t (block-back blk)]
                   (when-let [ots (when (has-trait? t "::mlir::RegionBranchTerminatorOpInterface::Trait")
                                    (terminator-operand-types t :op))]
+                    ;; both emitted at returnOp (E1f: the result map's :at, asm/port-result)
                     (if (not= (count ots) (count rts))
-                      (c/op-error t (str "has " (count ots) " operands, but enclosing function (@" nm ") returns " (count rts)))
+                      {:at t :message (c/op-error t (str "has " (count ots) " operands, but enclosing function (@" nm ") returns " (count rts)))}
                       (some (fn [[i a b]]
                               (when-not (same-type? a b)
-                                (str "type of return operand " i " (" (vu/quoted a) ") doesn't match function result type ("
-                                     (vu/quoted b) ") in function @" nm)))
+                                {:at t
+                                 :message (str "type of return operand " i " (" (vu/quoted a) ") doesn't match function result type ("
+                                               (vu/quoted b) ") in function @" nm)}))
                             (map vector (range) ots rts))))))
               (rest r))))))
 
@@ -698,7 +700,7 @@
 (defn- flat-symbol? [a] (and (seq? a) (= 'sym (first a)) (= 2 (count a)) (string? (second a))))
 
 (defn- call-verify-symbol-uses
-  ;; FuncOps.cpp: CallOp::verifySymbolUses (the notes left out)
+  ;; FuncOps.cpp: CallOp::verifySymbolUses (the result mismatch's two notes in the result map, E1f)
   [op]
   (when (vu/known?)
     (let [callee (c/get-attr op "callee")]
@@ -715,8 +717,12 @@
                                                             ", but provided " (vu/quoted b) " for operand number " i))))
                         (map vector (range) ins ots))
                   (when (not= (count outs) (count rts)) (c/op-error op "incorrect number of results for callee"))
-                  (some (fn [[i a b]] (when-not (same-type? a b) (c/op-error op (str "result type mismatch at index " i))))
-                        (map vector (range) rts outs)))))
+                  (let [types (fn [ts] (apply str (interpose ", " (map vu/quoted ts))))]
+                    (some (fn [[i a b]] (when-not (same-type? a b)
+                                          {:message (c/op-error op (str "result type mismatch at index " i))
+                                           :notes [[nil (str "      op result types: " (types rts))]
+                                                   [nil (str "function result types: " (types outs))]]}))
+                          (map vector (range) rts outs))))))
           (c/op-error op (str "'" (second callee) "' does not reference a valid function")))))))
 
 (defn- constant-verify-symbol-uses
@@ -823,6 +829,9 @@
                        :cpp ["mlir/lib/Dialect/Func/IR/FuncOps.cpp: FuncOp::verifyRegions"
                              "mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp: BufferizationDialect::verifyRegionArgAttribute"]})
 (vu/port! "func.return" {:verify (with-traits nil) :by "E1e" :cpp ["mlir/include/mlir/IR/OpDefinition.h: HasParent<FuncOp>"]})
+;; E1f: the test dialect's terminator Func/invalid#27 puts in a func.func (verified before the func's verifyRegions)
+(vu/port! "test.crashing_return" {:verify (fn [op] (when-not (c/get-attr op "valid") (c/op-error op "requires 'valid' unit attribute")))
+                                  :by "E1f" :cpp ["mlir/test/lib/Dialect/Test/TestOpDefs.cpp: TestCrashingReturnOp::verify"]})
 (vu/port! "func.call" {:verify-symbol-uses call-verify-symbol-uses :by "E1e"
                        :cpp ["mlir/lib/Dialect/Func/IR/FuncOps.cpp: CallOp::verifySymbolUses"]})
 (vu/port! "func.constant" {:verify-symbol-uses constant-verify-symbol-uses :by "E1e"
