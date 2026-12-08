@@ -71,10 +71,9 @@ the attribute dictionary with the inherent attributes merged below version 5; un
 Resources: the builtin dialect's blobs, the external resources (mlir-opt's FallbackAsmResourceMap: blobs, bools, strings),
 the resource offset section always (its external count), `--elide-resource-data` writing no data and the entries still.
 
-Use-list orders are written from the layer's (a file read and written back keeps them). Text input has none: the writer
-does not model the in-memory use order mlir-opt's parser leaves (uses created at op creation, forward references replaced),
-so a text with forward-referenced multi-use values would lack the orders mlir-opt writes (DECISION 633-L5; no reference
-bytes for text exist here, and builtin_fixed.mlir's own `cmp` against builtin_fixed_0.mlirbc passes).
+Use-list orders are written from the layer's (a file read and written back keeps them). Text input had none until L7 (DECISION
+633-L5); since L7 the writer models the in-memory use order mlir-opt's parser leaves and writes the orders mlir-opt writes
+(DECISION 633-L16, §14).
 
 ## 5. The checks
 
@@ -162,12 +161,13 @@ changed). Each fails as it must; each paired check passes.
   attribute entry is checked (IRNumbering's numbering), refused with its mnemonic, classed (`:llvm-custom-encoding`).
   Superseded by **633-L4 (a)** (the coordinator, L2): ported through the same table reader (§9); the class is
   `:custom-encoding` (quant's types, an LLVM attribute held as text), with no row.
-- **633-L5**: text input's use-list orders are not modelled (§4).
+- **633-L5**: text input's use-list orders are not modelled (§4). Superseded by **633-L16** (L7, §14).
 - **633-L6**: the mlir-opt of the RUN lines is simulated for the bytecode options only; a pass is `unsupported:` and classed.
 - **633-L7** (L3): the runs print a text input's forms as read back from their bytecode (§10).
 - **633-L8** (L3): an absent property holds its storage's initial value, in the writer and the normal form (§10).
 - **633-L9** (L4): the runs print with the values and blocks named as AsmPrinter's SSANameState names them (§11).
 - **633-L10** (L4): uselist_orders.mlir's two RUN lines stay classed: `-test-verify-uselistorder` is a test pass (§11).
+  Superseded by **633-L16** (L7, §14): the pass simulated over the modelled use-lists; both lines pass.
 - **633-L11** (L4): a composite property's code is generated from Properties.td's templates and compared with the record's
   text, never assumed from the storage type; the test dialect's own C++ is ported by hand, keyed by op and property (§11).
 - **633-L12** (L5): a native property's values (storage, convertToAttribute, convertFromAttribute) are
@@ -187,9 +187,8 @@ changed). Each fails as it must; each paired check passes.
 - The canonical prints of D's engine: VersionedProperties' custom printer, the complex dense element `(a,b)`.
 - Others' rows (L5, §12): the runs' print through the asmprinter's aliases and SMT's result names and `#smt.bv` printer
   (P2's), ptr.gather's mask type in the read forms (D's).
-- The passes of the RUN lines (`-test-bytecode-roundtrip`, `-test-verify-uselistorder` (633-L10), `-canonicalize`, lazy
-  loading's pipeline).
-- Use-list orders of text input (633-L5).
+- The passes of the RUN lines (`-test-bytecode-roundtrip`, `-canonicalize`, lazy loading's pipeline;
+  `-test-verify-uselistorder` simulated since L7, 633-L16).
 
 ## 9. L2 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 1a673549a merged)
 

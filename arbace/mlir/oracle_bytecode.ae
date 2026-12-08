@@ -135,9 +135,18 @@
               (= b (read-normal (:bytes ov) unreg))
               (= a (read-normal (:bytes o5) unreg))))))
 
+(defn- uselists-difference
+  "When mlir-opt's bytes (read back as `back`) hold other use-list orders than our writer's model of its parse (DECISION
+  633-L16): the in-memory use-lists its file gives (sortUseListOrder over its orders) against the parse's (from the
+  located forms), as bytecode/orders-difference reports them; nil when they agree or cannot be compared."
+  [loc back version]
+  (when (and version (>= (long version) io/k-use-list-ordering) (:forms back) (not (:error back)) (not (:refuse back)))
+    (try (bc/orders-difference (bc/use-orders loc nil) (bc/use-orders (:forms back) (:layer back)))
+         (catch Throwable _ nil))))
+
 (defn judge-bytes
   "The three checks of mlir-opt's bytes `theirs` against the located forms: {:write :read :again}, each nil when it holds,
-  else its reason; :uselists the count of use-list orders mlir-opt wrote."
+  else its reason; :uselists, when the bytes differ, where mlir-opt's use-list orders differ from our model's (633-L16)."
   [loc unreg ^bytes theirs version ^String producer]
   (let [w (write-ours loc version producer)
         write (or (:error w) (compare-bytes (:bytes w) theirs))
@@ -158,14 +167,14 @@
                   (cond (:refuse w2) (str "refused: " (:error w2))
                         (:error w2) (str "our writer fails: " (:error w2))
                         :else (compare-bytes (:bytes w2) theirs))))]
-    {:write write :read read :again again :uselists (count (:uselists (:layer back)))}))
+    {:write write :read read :again again :uselists (when write (uselists-difference loc back version))}))
 
 (defn verdict
   "[RESULT REASON] of the three checks."
   [{:keys [write read again uselists]}]
   (if (and (nil? write) (nil? read) (nil? again))
     [:pass ""]
-    [:fail (str/join "; " (concat (when write [(str "write: " write (when (pos? (long uselists)) (str " (theirs has " uselists " use-list orders)")))])
+    [:fail (str/join "; " (concat (when write [(str "write: " write (when uselists (str " (use-list orders differ: " uselists ")")))])
                                   (when read [(str "read: " read)])
                                   (when again [(str "again: " again)])))]))
 
@@ -280,7 +289,9 @@
   or [:left REASON]. Kinds: :flip-byte (the subject's mlir-opt bytes of :mode with byte :at (default the middle) changed: the
   three checks must not pass), :foreign-write (the subject's located forms written by ours against :reference's mlir-opt
   bytes, of :mode or :reference-mode: must differ), :foreign-read (our reader of :reference's mlir-opt bytes against the
-  subject's located forms: must differ), :same (the subject against its own bytes: must pass)."
+  subject's located forms: must differ), :same (the subject against its own bytes: must pass), :foreign-order (633-L16: in
+  place of mlir-opt's bytes, our writer's of the subject with its first value of two uses or more's use-list reversed: the
+  write check must fail and name the use-list orders)."
   [bundle resdir producer mtext {:keys [kind subject reference mode reference-mode at]}]
   (let [cs (mtext subject) cr (mtext (or reference subject))
         {:keys [version]} (first (filter #(= mode (:mode %)) modes))]
@@ -295,16 +306,27 @@
           :else
           (binding [bd/*stock* true]
             (let [theirs (bc/slurp-bytes (:out-path rb))
-                  theirs (if (= kind :flip-byte)
+                  theirs (case kind
+                           :flip-byte
                            (let [b (aclone theirs) i (long (cond (nil? at) (quot (alength theirs) 2) (neg? (long at)) (+ (alength theirs) (long at)) :else at))]
                              (aset b i (unchecked-byte (bit-xor (long (aget b i)) 1))) b)
-                           theirs)
-                  j (judge-bytes (:loc fs) unreg theirs version producer)
-                  pass? (= :pass (first (verdict j)))]
+                           :foreign-order
+                           (let [o (bc/use-orders (:loc fs) nil)
+                                 [k l] (first o)]
+                             (when k
+                               (:bytes (bc/write-bc (:loc fs) nil (cond-> {:producer producer :memory-orders (assoc o k (vec (reverse l)))}
+                                                                    version (assoc :version version))))))
+                           theirs)]
+              (if (nil? theirs)
+                [:left "the subject has no value of two uses or more"]
+              (let [
+                    j (judge-bytes (:loc fs) unreg theirs version producer)
+                    pass? (= :pass (first (verdict j)))]
               (case kind
                 :same (if pass? :holds :breaks)
                 (:flip-byte :foreign-write) (if (or (:write j) (and (= kind :flip-byte) (or (:read j) (:again j)))) :holds :breaks)
-                :foreign-read (if (:read j) :holds :breaks)))))))))
+                :foreign-read (if (:read j) :holds :breaks)
+                :foreign-order (if (and (:write j) (:uselists j)) :holds :breaks))))))))))
 
 (defn judge-main
   "judge BUNDLE RESULTS CLASSES CONTROLS OUT ROWS... [--self-test] [--record]"
