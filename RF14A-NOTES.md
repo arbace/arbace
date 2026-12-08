@@ -54,10 +54,35 @@ Notes:
 
 ## c2j's refusals (phase 1)
 
-(see below: the survey on stage 0)
+The survey (light, no heavy lock): the program directory's 58 `.ae` files prepared by stage 0 (the main checkout's
+`target/seed/amd64/arbace`) as build_program's compile step does (`ARBACE_COMPILE=1 ARBACE_PATH_FIRST=1`, every `ns` file required),
+then `arbace.c2j.main/run` over the units whose source is the program's: 56 units (the two `rt/*.c.ae` C forms files are not loaded),
+**55 compiled, 11,898 classes (69 MB of Java forms), 1 refused**: 5 m 10 s wall, 470 s CPU, peak RSS 8.1 GiB (GOMEMLIMIT 8GiB, GOGC 400).
+
+- `arbace/rust/front/build.ae`: `recur arg for primitive local: m is not matching primitive`: `capture-mutability`'s
+  `(loop [m m ...] ... (recur true ...))` where `m` was `(boolean ...)`, a primitive boolean local, recurred with the literal `true`
+  (boxed): the evaluator lets it pass, c2j (as Clojure's compiler) refuses. Fixed by `m (if (...) true false)`, a boxed Boolean of
+  the same value (semantics unchanged). Again with build.ae alone: 1 compiled, 735 classes, 0 failed (2 m 48 s, 3.0 GiB).
+- The evaluator's "recur arg for primitive local ... Auto-boxing loop arg" warnings (lex.ae:500, typeck.ae, lower.ae, ...) are
+  not refusals: c2j compiled those files (the analyzer boxes the local).
+- `image: ... not recorded` lines: the prepare image cannot hold the units; irrelevant (build_program also sets ARBACE_NO_IMAGE).
+
+The fix changes arbace/rust (the keys over arbace/rust: rsi-build's probe-state pin, core_pass_cache's key; not core_attrs' or
+alloc-check's deps key, which do not hash build.ae): evaluated and compiled are compared on this branch's code, both with the fix.
 
 ## State / next / commands
 
 See "Log" at the end, newest last.
 
 ## Log
+
+- 2026-12-08 (after the 08:10 reboot): worktree made; design chosen (--build-program); compiled.bash and the RF_EXE hook written;
+  `RF_EXE=compiled` without a build refuses with the command; `RF_EXE=bogus` refused; `RF_EXE=/root/arbace/target/seed/amd64/arbace
+  bin/rust-front pack-compare-test` passes (7 m 43 s): the wrapper runs. `test/gate/gate-key-crops-test.bash`: PASS (the paths
+  changed, bin/rust-front, bin/lib/repr-rust/, arbace/rust/, are arbace_crop_paths': out of gate_key, the runtime and javac keys).
+  c2j survey: 1 refusal, fixed (above). The kit copied (read only from rust-threads-1207's .tmp): .tmp/rust-front, .tmp/c2kit,
+  .tmp/rsi/std.
+- Next: phase 2, the build under the heavy lock:
+  `cd /root/arbace/.tmp/worktrees/rf14a-compiled-front && export TMPDIR=$PWD/.tmp/tmp ARBACE_HOST_EXE=/root/arbace/target/seed/amd64/arbace ARBACE_GOCACHE_TRIM_DRY=1 HEAVY_MEM_GIB=26 && setsid nohup /usr/bin/time -v /root/arbace/bin/heavy-lock bin/rust-front exe-build > .tmp/exe-build.out 2> .tmp/exe-build.time &`
+  (no base at the checkout's aot key: a --build for amd64 first, then the program; logs: target/arbace-go/*.log,
+  target/arbace-go/programs/rust-front/*.log, the main checkout's .tmp/rust-front-exe/KEY24.build.log)
