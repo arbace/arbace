@@ -1,0 +1,385 @@
+(ns arbace.repr.mlir.attrs.sparse-tensor
+  "The SparseTensor dialect's C++ attribute syntax (doc/mlir/ATTRS.md; queue 633, track P2), ports at llvmorg-23.1.5 of
+  mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp's SparseTensorEncodingAttr::parse/print/verify (:581-920),
+  inferLvlToDim, isBlockSparsity and inverseBlockSparsity (:1064-1192), SparseTensorDimSliceAttr::parse/print/verify
+  (:255-320) and the types' custom<LevelRange> (parseLevelRange/printLevelRange, :2120-2160), with
+  lib/Dialect/SparseTensor/IR/Detail/DimLvlMapParser.cpp (the `map = ...` part: symbols `[s0]`, level declarations
+  `{l0, l1}`, the dimension specifiers `(d0 = EXPR : SLICE, ...)`, the level specifiers `(EXPR : LVLTYPE, ...)`),
+  LvlTypeParser.cpp and include/mlir/Dialect/SparseTensor/IR/Enums.h's LevelType (its bits and toMLIRString).
+
+  The form: `(dialect-attr \"sparse_tensor\" \"encoding\" {:lvlTypes [TEXT ...] :dimToLvl (affine-map ND NS [EXPRS])
+  :lvlToDim (affine-map ...) :posWidth N :crdWidth N :explicitVal A :implicitVal A :dimSlices [SLICE ...]})`, a level type
+  as LevelType::toMLIRString prints it (`dense`, `compressed(nonunique, nonordered)`, `structured[2, 4]`; lvl-type-bits and
+  lvl-type-text convert it to and from LevelType's bits), the maps' expressions as the reader's trees (doc/mlir/SPEC.md
+  §4.6, the names by position), lvlToDim as written or as inferLvlToDim infers it (absent when it cannot), the keys at
+  their defaults (0, null, no slice) absent; a slice `(dialect-attr \"sparse_tensor\" \"slice\" {:offset :size :stride})`,
+  `?` the dynamic value (kDynamic)."
+  (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.affine :as affine]
+            [arbace.repr.mlir.affine-simplify :as as]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LevelType (Enums.h): | 8-bit n | 8-bit m | 16-bit LevelFormat | 16-bit LevelProperty |
+
+(def ^:private lvl-formats
+  [["undef" 0] ["dense" 0x10000] ["batch" 0x20000] ["compressed" 0x40000] ["singleton" 0x80000] ["loose_compressed" 0x100000]
+   ["structured" 0x200000]])
+
+(def ^:private lvl-props [["nonunique" 1] ["nonordered" 2] ["soa" 4]])
+
+(defn- fmt-bits ^long [^String s] (or (some (fn [[n v]] (when (= n s) v)) lvl-formats) -1))
+(defn lvl-fmt "LevelType::getLvlFmt's name." ^String [^long bits]
+  (let [f (bit-and bits 0xffff0000)] (or (some (fn [[n v]] (when (= v f) n)) lvl-formats) "")))
+(defn lvl-n ^long [^long bits] (bit-and (bit-shift-right bits 32) 0xff))
+(defn lvl-m ^long [^long bits] (bit-and (bit-shift-right bits 40) 0xff))
+(defn lvl-prop? "LevelType::isa<LevelPropNonDefault>: `prop` \"nonunique\", \"nonordered\" or \"soa\"." [^long bits ^String prop]
+  (pos? (bit-and bits (long (some (fn [[n v]] (when (= n prop) v)) lvl-props)))))
+
+(defn lvl-type-text
+  "LevelType::toMLIRString."
+  ^String [^long bits]
+  (let [base (lvl-fmt bits)
+        base (if (= base "structured") (str base "[" (lvl-n bits) ", " (lvl-m bits) "]") base)
+        ps (keep (fn [[n v]] (when (pos? (bit-and bits (long v))) n)) lvl-props)]
+    (str base (when (seq ps) (str "(" (str/join ", " ps) ")")))))
+
+(defn lvl-type-bits
+  "The LevelType bits of a level type's text (lvl-type-text's inverse), nil for a text that is not one."
+  [^String s]
+  (when-let [[_ base n m props] (re-matches #"([a-z_]+)(?:\[(\d+), (\d+)\])?(?:\((.*)\))?" s)]
+    (let [f (fmt-bits base)]
+      (when-not (neg? f)
+        (reduce (fn [^long b p] (bit-or b (long (or (some (fn [[nm v]] (when (= nm p) v)) lvl-props) 0))))
+                (cond-> f n (bit-or (bit-shift-left (Long/parseLong n) 32) (bit-shift-left (Long/parseLong m) 40)))
+                (when props (str/split props #", ")))))))
+
+(defn- valid-lt?
+  "LevelType::isValidLvlBits: undef, dense, batch and n_out_of_m unique and ordered; else one of the sparse formats."
+  [^long bits]
+  (let [f (bit-and bits 0xffff0000) props (bit-and bits 0xffff)]
+    (if (#{0 0x10000 0x20000 0x200000} f) (zero? props) (contains? #{0x40000 0x80000 0x100000} f))))
+
+(defn- parse-lvl-type
+  "LvlTypeParser::parseLvlType: the level type's bits."
+  [p]
+  (let [loc (a/cur p)
+        base (or (a/parse-optional-keyword p)
+                 (a/emit-error! p "expected valid level format (e.g. dense, compressed or singleton)" loc))
+        structured (when (= base "structured")
+                     (let [xs (a/parse-comma-separated-list
+                               p :optional-square
+                               (fn [] (let [l2 (a/cur p) v (a/parse-optional-integer p "int")]
+                                        (cond (nil? v) (a/emit-error! p "expected valid integer for structured size" l2)
+                                              (neg? (long v)) (a/emit-error! p "expected structured size to be >= 0" l2)
+                                              :else v))))]
+                       (when-not (= 2 (count xs)) (a/emit-error! p "expected exactly 2 structured sizes" loc))
+                       (when (> (long (first xs)) (long (second xs))) (a/emit-error! p "expected n <= m in n_out_of_m" loc))
+                       xs))
+        props (or (a/parse-comma-separated-list
+                   p :optional-paren
+                   (fn [] (let [l2 (a/cur p)
+                                s (or (a/parse-optional-keyword p)
+                                      (a/emit-error! p "expected valid level property (e.g. nonordered, nonunique or high)" l2))]
+                            (or (some (fn [[n v]] (when (= n s) v)) lvl-props) (a/emit-error! p (str "unknown level property: " s) l2)))))
+                  [])
+        f (if (or (= base "undef") (neg? (fmt-bits base))) (a/emit-error! p (str "unknown level format: " base) loc) (fmt-bits base))
+        bits (cond-> (reduce bit-or (long f) props)
+               structured (bit-or (bit-shift-left (long (first structured)) 32) (bit-shift-left (long (second structured)) 40)))]
+    (when-not (valid-lt? bits) (a/emit-error! p "invalid level type: level format doesn't support the properties" loc))
+    bits))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the maps: inferLvlToDim, isBlockSparsity, inverseBlockSparsity, getBlockSize
+
+(defn- dim-pos [e] (when (as/dim? e) (as/position e)))
+
+(defn- permutation? "AffineMap::isPermutation (of the built map)." [[_ nd _ xs]]
+  (and (= nd (count xs)) (every? as/dim? xs) (= (count xs) (count (distinct xs)))))
+
+(defn- block-sparsity?
+  "isBlockSparsity (of the built map)."
+  [[_ _ _ xs]]
+  (loop [xs xs coef {} has-block false]
+    (if-let [[e & more] (seq xs)]
+      (cond
+        (and (seq? e) (#{'floordiv 'mod} (first e)))
+        (let [[k lhs rhs] e]
+          (if (or (not (as/dim? lhs)) (not (number? rhs)) (<= (long rhs) 0))
+            false
+            (let [pos (as/position lhs)]
+              (if (= k 'floordiv)
+                (if (contains? coef pos) false (recur more (assoc coef pos rhs) has-block))
+                (if (or (not (contains? coef pos)) (not= rhs (coef pos))) false (recur more coef true))))))
+        (seq? e) false
+        (as/dim? e) (let [pos (as/position e)] (if (contains? coef pos) false (recur more (assoc coef pos 0) has-block)))
+        :else false)
+      has-block)))
+
+(defn- block-size "getBlockSize (of the built map)." [[_ _ _ xs]]
+  (vec (keep (fn [e] (cond (and (seq? e) (= 'mod (first e))) (nth e 2) (seq? e) nil :else 0)) xs)))
+
+(defn- inverse-block-sparsity
+  "inverseBlockSparsity: a dimension's floordiv level times its coefficient plus its mod level (raw binary expressions,
+  getAffineBinaryOpExpr), the plain dimensions' levels first."
+  [[_ _ _ xs]]
+  (let [n (count xs)
+        [plain comps] (reduce (fn [[plain comps] [i e]]
+                                (if (seq? e)
+                                  (let [[k lhs rhs] e pos (as/position lhs)]
+                                    (if (= k 'floordiv)
+                                      [plain (assoc comps pos [(as/dim-expr i) rhs])]
+                                      [plain (update comps pos conj (as/dim-expr i))]))
+                                  [(conj plain (as/dim-expr i)) comps]))
+                              [[] (sorted-map)] (map-indexed vector xs))]
+    (list 'affine-map n 0 (into plain (map (fn [[_ [l c ll]]] (list '+ (list '* l c) ll)) comps)))))
+
+(defn infer-lvl-to-dim
+  "inferLvlToDim: the inverse of a permutation or of a block sparsity, nil otherwise (and for a map with symbols)."
+  [dim-to-lvl]
+  (when (and dim-to-lvl (zero? (long (nth dim-to-lvl 2))))
+    (let [b (as/build-map dim-to-lvl)]
+      (cond (permutation? b)
+            (let [xs (nth b 3)]
+              (list 'affine-map (count xs) 0 (vec (for [j (range (nth b 1))] (as/dim-expr (.indexOf ^java.util.List xs (as/dim-expr j)))))))
+            (block-sparsity? b) (inverse-block-sparsity b)
+            :else nil))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; verify (SparseTensorEncodingAttr::verify, SparseTensorDimSliceAttr::verify)
+
+(defn- fmt? [^long bits ^String f] (= f (lvl-fmt bits)))
+
+(defn verify-encoding
+  "SparseTensorEncodingAttr::verify of the form's map: nil, or the message."
+  [{:keys [lvlTypes dimToLvl lvlToDim posWidth crdWidth dimSlices]}]
+  (let [lts (mapv lvl-type-bits lvlTypes)
+        n (count lts)
+        accept #{0 8 16 32 64}
+        singleton? #(fmt? % "singleton")
+        built (when dimToLvl (as/build-map dimToLvl))]
+    (or
+     (when-not (accept (or posWidth 0)) (str "unexpected position bitwidth: " posWidth))
+     (when-not (accept (or crdWidth 0)) (str "unexpected coordinate bitwidth: " crdWidth))
+     ;; every COO segment
+     (loop [i 0]
+       (let [i (long (or (first (filter #(singleton? (nth lts %)) (range i n))) n))]
+         (when (< i n)
+           (if (or (zero? i) (not (or (fmt? (nth lts (dec i)) "compressed") (fmt? (nth lts (dec i)) "loose_compressed"))))
+             "expected compressed or loose_compressed level before singleton level"
+             (let [end (long (or (first (remove #(singleton? (nth lts %)) (range i n))) n))]
+               (if-not (every? #(= (lvl-prop? (nth lts i) "soa") (lvl-prop? (nth lts %) "soa")) (range i end))
+                 "expected all singleton lvlTypes stored in the same memory layout (SoA vs AoS)."
+                 (recur end)))))))
+     (let [last-batch (last (filter #(fmt? (nth lts %) "batch") (range n)))]
+       (when (and last-batch (not (every? #(fmt? (nth lts %) "batch") (range (inc (long last-batch))))))
+         "Batch lvlType can only be leading levels."))
+     (when (some #(and (lvl-prop? % "soa") (not (singleton? %))) lts) "SoA is only applicable to singleton lvlTypes.")
+     (when (some #(and (fmt? (nth lts %) "dense") (lvl-prop? (nth lts (dec (long %))) "nonunique")) (range 1 n))
+       "dense level cannot follow a non-unique level")
+     (when-let [i (first (filter #(fmt? (nth lts %) "structured") (range n)))]
+       (cond (not= i (dec n)) "expected n_out_of_m to be the last level type"
+             (not (every? #(fmt? (nth lts %) "dense") (range i))) "expected all dense lvlTypes before a n_out_of_m level"
+             (and built (not= (nth built 1) (count (nth built 3))))
+             (if-not (block-sparsity? built)
+               "expected 1xm block structure for n_out_of_m level"
+               (let [r (reduce (fn [c e] (cond (zero? (long e)) c
+                                               (and (not= e c) (not= 0 c)) (reduced :mismatch)
+                                               :else e))
+                               0 (block-size built))]
+                 (cond (= r :mismatch) "expected only one blocked level with the same coefficients"
+                       (not= r (lvl-m (nth lts i))) "expected coeffiencts of Affine expressions to be equal to m of n_out_of_m level")))))
+     (when (zero? n) "expected a non-empty array for lvlTypes")
+     (let [dim-rank (if dimToLvl (nth dimToLvl 1) n)]
+       (or (when dimToLvl
+             (let [inferred (infer-lvl-to-dim dimToLvl)]
+               (cond (not= (count (nth dimToLvl 3)) n)
+                     (str "level-rank mismatch between dimToLvl and lvlTypes: " (count (nth dimToLvl 3)) " != " n)
+                     (and (nil? inferred) (zero? (long (nth dimToLvl 2)))) "failed to infer lvlToDim from dimToLvl"
+                     (and lvlToDim (not= (when inferred (nth inferred 3)) (nth (as/build-map lvlToDim) 3)))
+                     "expected lvlToDim to be an inverse of dimToLvl"
+                     (> (long dim-rank) n) (str "unexpected dimToLvl mapping from " dim-rank " to " n))))
+           (when (seq dimSlices)
+             (cond (not= (count dimSlices) dim-rank)
+                   (str "dimension-rank mismatch between dimSlices and dimToLvl: " (count dimSlices) " != " dim-rank)
+                   (not= dim-rank n) (str "dimSlices expected dimension-rank to match level-rank: " dim-rank " != " n))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; SparseTensorDimSliceAttr: `(OFFSET, SIZE, STRIDE)`, `?` dynamic
+
+(defn- parse-static-slice
+  "parseOptionalStaticSlice: an integer (non-negative) or `?`."
+  [p]
+  (if-let [v (a/parse-optional-integer p "int64_t")]
+    (if (neg? (long v)) (a/emit-error! p "expect positive value or ? for slice offset/size/stride" (a/cur p)) v)
+    (do (a/parse-punct p :question) '?)))
+
+(defn- parse-slice [p _type]
+  (a/parse-punct p :lparen)
+  (let [o (parse-static-slice p) _ (a/parse-punct p :comma)
+        s (parse-static-slice p) _ (a/parse-punct p :comma)
+        st (parse-static-slice p)]
+    (a/parse-punct p :rparen)
+    (let [loc (a/cur p)]
+      (cond (and (not= o '?) (neg? (long o))) (a/emit-error! p "expect non-negative value or ? for slice offset" loc)
+            (and (not= s '?) (<= (long s) 0)) (a/emit-error! p "expect positive value or ? for slice size" loc)
+            (and (not= st '?) (<= (long st) 0)) (a/emit-error! p "expect positive value or ? for slice stride" loc)))
+    (list 'dialect-attr "sparse_tensor" "slice" {:offset o :size s :stride st})))
+
+(defn- slice-text [form] (let [{:keys [offset size stride]} (nth form 3)] (str "(" offset ", " size ", " stride ")")))
+
+(def ^:private default-slice (list 'dialect-attr "sparse_tensor" "slice" {:offset 0 :size '? :stride 1}))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; SparseTensorEncodingAttr
+
+(defn- slice? [x] (and (seq? x) (= 'dialect-attr (first x)) (= "sparse_tensor" (second x)) (= "slice" (nth x 2))))
+
+(defn- parse-dim-lvl-map
+  "DimLvlMapParser::parseDimLvlMap: {:lvlTypes :dimToLvl :lvlToDim :dimSlices} (the slices as parse makes them: none when
+  no dimension has one, else a default slice for the others)."
+  [p]
+  (let [env (java.util.HashMap.)                ; every name: its kind
+        dims-syms (java.util.HashMap.)          ; the names a level expression sees: dN, sN
+        lvls-syms (java.util.HashMap.)          ; the names a dimension expression sees: dN (a level), sN
+        nsym (long-array 1) nlvl-decl (long-array 1)
+        bind! (fn [kind]
+                (let [loc (a/cur p)
+                      nm (or (a/parse-optional-keyword p) (a/emit-error! p "expected bare identifier" loc))]
+                  (when (.containsKey env nm) (a/emit-error! p (str "redefinition of identifier '" nm "'") loc))
+                  (.put env nm kind)
+                  nm))
+        _ (a/parse-comma-separated-list p :optional-square
+                                        #(let [nm (bind! :sym) s (as/sym-expr (aget nsym 0))]
+                                           (aset nsym 0 (inc (aget nsym 0))) (.put dims-syms nm s) (.put lvls-syms nm s)))
+        lvl-decls (or (a/parse-comma-separated-list p :optional-brace
+                                                    #(let [nm (bind! :lvl) d (as/dim-expr (aget nlvl-decl 0))]
+                                                       (aset nlvl-decl 0 (inc (aget nlvl-decl 0))) (.put lvls-syms nm d) nm))
+                      [])
+        dim-specs (a/parse-comma-separated-list
+                   p :paren
+                   #(let [nm (bind! :dim)]
+                      (.put dims-syms nm (as/dim-expr (.size (java.util.ArrayList. ^java.util.Collection (filter #{:dim} (vals env))))))
+                      (let [e (when (a/parse-optional-punct p :equal) (affine/parse-expr p lvls-syms))
+                            s (when (a/parse-optional-punct p :colon)
+                                (let [loc (a/cur p) at (a/parse-attribute p)]
+                                  (if (slice? at) at (a/emit-error! p "expected SparseTensorDimSliceAttr" loc))))]
+                        [e s])))
+        ;; the dimensions numbered in order: dims-syms took (count of :dim names after the binding) - 1
+        _ (doseq [[k v] (vec dims-syms) :when (as/dim? v)] (.put dims-syms k (as/dim-expr (dec (as/position v)))))
+        _ (a/parse-punct p :arrow)
+        require-binding (pos? (count lvl-decls))
+        list-loc (a/cur p)
+        lvl-specs (a/parse-comma-separated-list
+                   p :paren
+                   (let [i (long-array 1)]
+                     #(do (when require-binding
+                            (let [loc (a/cur p)
+                                  nm (or (a/parse-optional-keyword p) (a/emit-error! p "expected bare identifier" loc))
+                                  idx (.indexOf ^java.util.List lvl-decls nm)]
+                              (when (neg? idx) (a/emit-error! p (str "use of undeclared identifier '" nm "'") loc))
+                              (when (not= idx (aget i 0))
+                                (let [nth* (fn [n] (case (long n) 1 "1st" 2 "2nd" (str n "th")))]
+                                  (a/emit-error! p (str "Level-variable ordering mismatch. The variable '" nm "' was forward-declared as the "
+                                                        (nth* idx) " level; but is bound by the " (nth* (aget i 0)) " specification.")
+                                                 loc)))
+                              (a/parse-punct p :equal)))
+                          (aset i 0 (inc (aget i 0)))
+                          (let [e (affine/parse-expr p dims-syms)]
+                            (a/parse-punct p :colon)
+                            [e (parse-lvl-type p)]))))
+        _ (when (and require-binding (not= (count lvl-specs) (count lvl-decls)))
+            (a/emit-error! p (str "Level-rank mismatch between forward-declarations and specifiers. Declared " (count lvl-decls)
+                                  " level-variables; but got " (count lvl-specs) " level-specifiers.")
+                           list-loc))
+        nd (count dim-specs) ns (aget nsym 0) nl (count lvl-specs)
+        dim-exprs (vec (keep first dim-specs))
+        slices (when (some second dim-specs) (mapv #(or (second %) default-slice) dim-specs))]
+    (cond-> {:lvlTypes (mapv (comp lvl-type-text second) lvl-specs)
+             :dimToLvl (list 'affine-map nd ns (mapv first lvl-specs))}
+      (seq dim-exprs) (assoc :lvlToDim (list 'affine-map nl ns dim-exprs))
+      slices (assoc :dimSlices slices))))
+
+(defn- numeric-attr?
+  "A FloatAttr, an IntegerAttr or a complex::NumberAttr."
+  [x]
+  (or (number? x)
+      (and (seq? x) (#{'float 'int} (first x)))
+      (and (seq? x) (#{'dialect-attr 'opaque-attr} (first x)) (= "complex" (second x))
+           (str/starts-with? (str (nth x 2)) "number"))))
+
+(defn- parse-encoding
+  "SparseTensorEncodingAttr::parse: `<{` the keys in any order, comma-separated, `}>`; then getChecked (verify) at the
+  location after it."
+  [p _type]
+  (let [name-loc (- (long (l/prev-end p)) (count "encoding"))
+        keys ["map" "posWidth" "crdWidth" "explicitVal" "implicitVal"]]
+    (a/parse-punct p :less)
+    (a/parse-punct p :lbrace)
+    (let [m (loop [m {}]
+              (if-let [k (a/parse-optional-keyword p)]
+                (do (when-not (some #{k} keys) (a/emit-error! p (str "unexpected key: " k) name-loc))
+                    (a/parse-punct p :equal)
+                    (let [m (case k
+                              "map" (merge (dissoc m :dimSlices) (parse-dim-lvl-map p))
+                              ("posWidth" "crdWidth")
+                              (let [v (a/parse-attribute p)
+                                    i (cond (and (seq? v) (= 'int (first v))) (second v) (integer? v) v)]
+                                (when-not i
+                                  (a/emit-error! p (if (= k "posWidth") "expected an integral position bitwidth"
+                                                       "expected an integral index bitwidth")
+                                                 name-loc))
+                                ;; getInt() as an unsigned
+                                (let [u (bit-and (long i) 0xffffffff)] (if (zero? u) (dissoc m (keyword k)) (assoc m (keyword k) u))))
+                              ("explicitVal" "implicitVal")
+                              (let [v (a/parse-attribute p)]
+                                (when-not (numeric-attr? v)
+                                  (a/emit-error! p (str "expected a numeric value for " k) name-loc))
+                                (assoc m (keyword k) v)))]
+                      (if (a/parse-optional-punct p :comma) (recur m) m)))
+                m))]
+      (a/parse-punct p :rbrace)
+      (a/parse-punct p :greater)
+      (let [m (if (and (:dimToLvl m) (not (:lvlToDim m)))
+                (if-let [inv (infer-lvl-to-dim (:dimToLvl m))] (assoc m :lvlToDim inv) m)
+                m)
+            m (cond-> m (nil? (:lvlTypes m)) (assoc :lvlTypes []))]
+        (when-let [msg (verify-encoding m)] (a/emit-error! p msg (a/cur p)))
+        (list 'dialect-attr "sparse_tensor" "encoding" m)))))
+
+(defn- encoding-text
+  "SparseTensorEncodingAttr::print: `<{ map = `, printSymbols, printDimensions (each with its slice when there are),
+  printLevels (each expression by AffineExpr::print), then the widths and values not at their defaults, ` }>`."
+  ^String [form]
+  (let [{:keys [lvlTypes dimToLvl posWidth crdWidth explicitVal implicitVal dimSlices]} (nth form 3)
+        [_ nd ns xs] (or dimToLvl (list 'affine-map (count lvlTypes) 0 (mapv as/dim-expr (range (count lvlTypes)))))]
+    (str "<{ map = "
+         (when (pos? (long ns)) (str "[" (str/join ", " (map #(str "s" %) (range ns))) "]"))
+         "("
+         (str/join ", " (for [i (range nd)] (str "d" i (when (seq dimSlices) (str " : " (a/attr-text (nth dimSlices i)))))))
+         ") -> ("
+         (str/join ", " (map (fn [e lt] (str (affine/print-expr e) " : " lt)) xs lvlTypes))
+         ")"
+         (when (and posWidth (pos? (long posWidth))) (str ", posWidth = " posWidth))
+         (when (and crdWidth (pos? (long crdWidth))) (str ", crdWidth = " crdWidth))
+         (when explicitVal (str ", explicitVal = " (a/attr-text explicitVal)))
+         (when implicitVal (str ", implicitVal = " (a/attr-text implicitVal)))
+         " }>")))
+
+(a/register-def! "sparse_tensor" :attr "encoding" {:parse parse-encoding :print encoding-text})
+(a/register-def! "sparse_tensor" :attr "slice" {:parse parse-slice :print slice-text})
+
+;; custom<LevelRange>($loLvl, $hiLvl) of IterSpaceType and IteratorType: `LO` when HI is LO + 1, else `LO to HI`
+(a/register-directive!
+ "sparse_tensor.LevelRange"
+ {:parse (fn [p _]
+           (let [loc (a/cur p)
+                 lo (a/parse-integer p "uint64_t")
+                 hi (if (a/parse-optional-keyword p "to") (a/parse-integer p "uint64_t") (inc (long lo)))]
+             (when (<= (long hi) (long lo)) (a/emit-error! p "expect larger level upper bound than lower bound" loc))
+             [lo hi]))
+  :print (fn [^StringBuilder sb [lo hi]]
+           (.append sb (if (= (inc (long lo)) (long hi)) (str lo) (str lo " to " hi))))})

@@ -2,10 +2,12 @@
   "Custom directives of other dialects that ML7's print check reads (queue 633 track E2b; doc/mlir/ASMPRINTER.md): hand ports
   at llvmorg-23.1.5 of mlir/lib/Dialect/IRDL/IR/IRDL.cpp's parseSingleBlockRegion and printSingleBlockRegion,
   parseNamedValueList, parseNamedValueListWithVariadicity (parseNamedValueListImpl, parseValueWithVariadicity) and their
-  printers, parseAttributesOp and printAttributesOp, and
-  mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp's parseSymbolVisibility and printSymbolVisibility, registered with
+  printers, parseAttributesOp and printAttributesOp,
+  mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp's parseSymbolVisibility and printSymbolVisibility, and (queue 633, P2)
+  mlir/lib/Dialect/GPU/IR/GPUDialect.cpp's parseAllReduceOperation and printAllReduceOperation, registered with
   register-directive! for the format engine (arbace.repr.mlir.format). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
   (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as at]
             [arbace.repr.mlir.ops.common :as c]))
 
 (set! *warn-on-reflection* true)
@@ -87,6 +89,26 @@
   [q _op v]
   (asm/print-string q (cond (nil? v) "public" (string? v) v (and (seq? v) (= 'str (first v))) (second v) :else (str v))))
 
+;; queue 633, P2: gpu.all_reduce's and gpu.subgroup_reduce's custom<AllReduceOperation>($op)
+
+(defn- parse-all-reduce-operation
+  ;; GPUDialect.cpp:615: parseAllReduceOperation: an optional keyword, gpu::symbolizeAllReduceOperation's case (the enum
+  ;; GPU_AllReduceOperation of mlir/ods.edn), else "invalid op kind" at the location after it; no keyword, no attribute
+  [p & _]
+  (if-let [kw (asm/parse-optional-keyword p)]
+    (if (some #(= kw (:string %)) (at/enum-cases (at/enum-by-def "GPU_AllReduceOperation")))
+      [(asm/parse-attribute-text p (str "#gpu<all_reduce_op " kw ">"))]
+      (c/emit-error! p (c/current-location p) "invalid op kind"))
+    [nil]))
+
+(defn- print-all-reduce-operation
+  ;; GPUDialect.cpp:628: printAllReduceOperation: the attribute's own print (its "$value" format: the case's string)
+  [q _op attr]
+  (when (some? attr)
+    (asm/print-string q (or (when-let [f (asm/attr-class-printer "mlir::gpu::AllReduceOperationAttr")] (f attr))
+                            (asm/attr-without-type-str attr)))))
+
+(asm/register-directive! "gpu.AllReduceOperation" {:parse parse-all-reduce-operation :print print-all-reduce-operation})
 (asm/register-directive! "irdl.SingleBlockRegion" {:parse parse-single-block-region :print print-single-block-region})
 (asm/register-directive! "irdl.NamedValueList"
                          {:parse (fn [p & _] (subvec (parse-named-value-list-impl p false) 0 2))
