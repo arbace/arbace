@@ -1,0 +1,462 @@
+(ns arbace.mlir.synth.arith
+  "The synthetic corpus's arith families (doc/mlir/SYNTH.md): arith-int (the integer ops at widths i1, i8, i16, i32, i64 and the
+  odd i7 and i33, their edge values, the overflow and exact flags where the result stays defined, cmpi, the casts) and
+  arith-float (the float ops on f16, bf16, f32, f64 and the small floats, their edge values, cmpf, the min/max family, the
+  conversions). Every expectation from arbace.mlir.synth.num; the undefined cases are not generated (SYNTH.md's DECISION 1)."
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.prog :as p]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def widths [1 8 16 32 64 7 33])
+(defn ity [w] (if (= w :index) "index" (str "i" w)))
+
+(def int-binops
+  "arith's integer binary ops and where their rules come from (mlir/include/mlir/Dialect/Arith/IR/ArithOps.td and
+  llvm/docs/LangRef.md at llvmorg-23.1.5)."
+  [[:addi "ArithOps.td:271 (addi); LangRef.md:10639 (add): the result modulo 2^n"]
+   [:subi "ArithOps.td:418 (subi); LangRef.md:10717 (sub): modulo 2^n"]
+   [:muli "ArithOps.td:463 (muli); LangRef.md:10800 (mul): the low n bits of the product"]
+   [:divsi "ArithOps.td:642 (divsi): rounds toward zero; x/0 and min/-1 undefined, not generated"]
+   [:divui "ArithOps.td:597 (divui): unsigned, rounds toward zero; x/0 undefined, not generated"]
+   [:ceildivsi "ArithOps.td:718 (ceildivsi): rounds toward positive infinity; x/0 and min/-1 undefined, not generated"]
+   [:ceildivui "ArithOps.td:686 (ceildivui): unsigned, rounds toward positive infinity; x/0 undefined, not generated"]
+   [:floordivsi "ArithOps.td:749 (floordivsi): rounds toward negative infinity; x/0 and min/-1 undefined, not generated"]
+   [:remsi "ArithOps.td:811 (remsi): the sign of the dividend; x%0 undefined; LangRef.md:11040 (srem): min%-1 undefined, not generated"]
+   [:remui "ArithOps.td:774 (remui): unsigned; x%0 undefined, not generated"]
+   [:andi "ArithOps.td:848 (andi): bitwise"]
+   [:ori "ArithOps.td:877 (ori): bitwise"]
+   [:xori "ArithOps.td:906 (xori): bitwise"]
+   [:shli "ArithOps.td:935 (shli): the amount unsigned, at least the width poison, not generated"]
+   [:shrsi "ArithOps.td:994 (shrsi): sign-filled; the amount unsigned, at least the width poison, not generated"]
+   [:shrui "ArithOps.td:965 (shrui): zero-filled; the amount unsigned, at least the width poison, not generated"]
+   [:minsi "ArithOps.td:1258 (minsi): the signed minimum"]
+   [:maxsi "ArithOps.td:1197 (maxsi): the signed maximum"]
+   [:minui "ArithOps.td:1268 (minui): the unsigned minimum"]
+   [:maxui "ArithOps.td:1207 (maxui): the unsigned maximum"]])
+
+(def print-rule-int
+  "vector.print of an integer: ConvertVectorToLLVM.cpp:1676-1703 (i1 zero-extended, narrower signless integers sign-extended,
+  printI64), VectorToSCF.cpp:727-753 (a vector's odd widths extended first), CRunnerUtils.cpp:52-53")
+
+(defn- shift? [op] (#{:shli :shrsi :shrui} op))
+(defn shift-amounts [w] (vec (distinct (filter #(< % w) [0 1 (quot w 2) (dec w)]))))
+
+(defn scst
+  "arith.constant of the integer x of width w (i1's true and false take no type: BoolAttr, BuiltinAttributes.td)."
+  [w x]
+  (if (= w 1) (str "arith.constant " (n/int-lit 1 x)) (str "arith.constant " (n/int-lit w x) " : " (ity w))))
+
+(defn- ilits [w xs] (map #(n/int-lit w %) xs))
+(defn- itexts [w xs] (map #(n/int-print w %) xs))
+
+(defn- int-binop-program [[op rule] w]
+  (let [t (ity w)
+        edges (n/int-edges w)
+        rhs-all (if (shift? op) (shift-amounts w) edges)
+        rows (for [[i a] (map-indexed vector edges)
+                   :let [bs (filterv #(some? (n/int-op op w a %)) rhs-all)]
+                   :when (seq bs)]
+               [i a bs (mapv #(n/int-op op w a %) bs)])
+        opn (name op)]
+    {:path (str "arith-int/" opn "-i" w ".mlir")
+     :text (p/program
+            {:family "arith-int" :title (str "arith." opn " on i" w ", each edge value against each, as vectors")
+             :rules [rule print-rule-int (str "edge values of i" w ": " (str/join ", " (map str edges)))]
+             :body (apply concat
+                          (for [[i a bs rs] rows
+                                :let [vt (p/vty (count bs) t)]]
+                            (concat
+                             [(str "// " opn "(" a ", rhs), rhs = [" (str/join ", " (map str bs)) "]")
+                              (str "%a" i " = arith.constant " (p/splat (n/int-lit w a)) " : " vt)
+                              (str "%b" i " = arith.constant " (p/dense (count bs) (ilits w bs)) " : " vt)
+                              (str "%r" i " = arith." opn " %a" i ", %b" i " : " vt)]
+                             (p/label-print (str opn " " a ": ") (str "%r" i) vt (p/vec-text (count bs) (itexts w rs))))))})}))
+
+(defn- scalar-pairs [w]
+  (let [mx (n/smax w) mn (n/smin w)]
+    (distinct [[mx 1] [mn -1] [mn 1] [-7 2] [7 -2] [(n/s w 5) (n/s w 3)] [-1 mx] [mx mx] [0 mn]])))
+
+(defn- int-scalar-program [w]
+  (let [t (ity w)
+        cases (for [[op rule] int-binops
+                    [a b] (if (shift? op) (for [a (take 3 (scalar-pairs w)) b (shift-amounts w)] [(n/s w (first a)) b])
+                              (map (fn [[a b]] [(n/s w a) (n/s w b)]) (scalar-pairs w)))
+                    :let [r (n/int-op op w a b)] :when (some? r)]
+                [op a b r])
+        cases (vec (distinct cases))]
+    {:path (str "arith-int/scalar-i" w ".mlir")
+     :text (p/program
+            {:family "arith-int" :title (str "every integer binary op on scalars of i" w)
+             :rules (conj (mapv second int-binops) print-rule-int)
+             :body (apply concat
+                          (for [[k [op a b r]] (map-indexed vector cases)]
+                            (concat
+                             [(str "%x" k " = " (scst w a))
+                              (str "%y" k " = " (scst w b))
+                              (str "%z" k " = arith." (name op) " %x" k ", %y" k " : " t)]
+                             (p/label-print (str (name op) " " a " " b ": ") (str "%z" k) t (n/int-print w r)))))})}))
+
+(def flag-sets
+  [[:addi [#{:nsw} #{:nuw} #{:nsw :nuw}]] [:subi [#{:nsw} #{:nuw} #{:nsw :nuw}]] [:muli [#{:nsw} #{:nuw} #{:nsw :nuw}]]
+   [:shli [#{:nsw} #{:nuw} #{:nsw :nuw}]] [:divsi [#{:exact}]] [:divui [#{:exact}]] [:shrsi [#{:exact}]] [:shrui [#{:exact}]]])
+
+(defn- flag-text [fs]
+  (cond (= fs #{:exact}) " exact"
+        :else (str " overflow<" (str/join ", " (keep #(when (fs %) (name %)) [:nsw :nuw])) ">")))
+
+(defn- int-flags-program [w]
+  (let [t (ity w)
+        edges (n/int-edges w)
+        cases (vec (for [[op fsets] flag-sets
+                         fs fsets
+                         [a b] (take 6 (for [a edges b (if (shift? op) (shift-amounts w) edges)
+                                             :when (n/flags-ok? op w fs a b)] [a b]))]
+                     [op fs a b (n/int-op op w a b)]))]
+    {:path (str "arith-int/flags-i" w ".mlir")
+     :text (p/program
+            {:family "arith-int" :title (str "the overflow flags (nsw, nuw) and exact on i" w ", where the result stays defined")
+             :rules ["ArithOps.td:935-1020 and the IntegerOverflowFlags of addi, subi, muli, shli: a wrap under the flag is poison, not generated"
+                     "LangRef.md:10639 (add), 10717 (sub), 10800 (mul), 11146 (shl): nsw/nuw; 10882, 10924 (udiv, sdiv), 11195, 11239 (lshr, ashr): exact"
+                     "a defined case's value is the op's without the flag"
+                     print-rule-int]
+             :body (apply concat
+                          (for [[k [op fs a b r]] (map-indexed vector cases)]
+                            (concat
+                             [(str "%x" k " = " (scst w a))
+                              (str "%y" k " = " (scst w b))
+                              (str "%z" k " = arith." (name op) " %x" k ", %y" k (flag-text fs) " : " t)]
+                             (p/label-print (str (name op) (str/replace (flag-text fs) #"[<>,]" "") " " a " " b ": ")
+                                            (str "%z" k) t (n/int-print w r)))))})}))
+
+(def cmpi-preds [:eq :ne :slt :sle :sgt :sge :ult :ule :ugt :uge])
+
+(defn- cmpi-program [w]
+  (let [t (ity w)
+        edges (n/int-edges w)
+        pairs (for [a edges b edges] [a b])
+        nn (count pairs)
+        vt (p/vty nn t) bt (p/vty nn "i1")]
+    {:path (str "arith-int/cmpi-i" w ".mlir")
+     :text (p/program
+            {:family "arith-int" :title (str "arith.cmpi's ten predicates on i" w ", each edge value against each")
+             :rules ["ArithOps.td:1878 (cmpi; CmpIPredicate: eq, ne, slt, sle, sgt, sge, ult, ule, ugt, uge)" print-rule-int
+                     (str "lanes: lhs " (str/join ", " (map str edges)) ", each against rhs in the same order")]
+             :body (concat
+                    [(str "%a = arith.constant " (p/dense nn (ilits w (map first pairs))) " : " vt)
+                     (str "%b = arith.constant " (p/dense nn (ilits w (map second pairs))) " : " vt)]
+                    (apply concat
+                           (for [pr cmpi-preds]
+                             (concat [(str "%" (name pr) " = arith.cmpi " (name pr) ", %a, %b : " vt)]
+                                     (p/label-print (str "cmpi " (name pr) ": ") (str "%" (name pr)) bt
+                                                    (p/vec-text nn (for [[a b] pairs] (if (n/cmpi pr w a b) "1" "0"))))))))})}))
+
+(defn- ext-program [op]
+  (let [pairs [[1 8] [1 64] [7 8] [7 33] [8 16] [8 32] [16 64] [32 64] [33 64]]]
+    {:path (str "arith-int/" (name op) ".mlir")
+     :text (p/program
+            {:family "arith-int" :title (str "arith." (name op) " between widths")
+             :rules [(if (= op :extsi) "ArithOps.td:1394 (extsi): the top bits copies of the input's top bit"
+                         "ArithOps.td:1352 (extui): the top bits zeros")
+                     "LangRef.md:12507 (zext), 12553 (sext)" print-rule-int]
+             :body (apply concat
+                          (for [[k [from to]] (map-indexed vector pairs)
+                                :let [xs (n/int-edges from) nn (count xs)
+                                      rs (for [x xs] (if (= op :extsi) (n/s to x) (n/s to (n/u from x))))]]
+                            (concat
+                             [(str "%x" k " = arith.constant " (p/dense nn (ilits from xs)) " : " (p/vty nn (ity from)))
+                              (str "%y" k " = arith." (name op) " %x" k " : " (p/vty nn (ity from)) " to " (p/vty nn (ity to)))]
+                             (p/label-print (str (name op) " i" from " to i" to ": ") (str "%y" k) (p/vty nn (ity to))
+                                            (p/vec-text nn (itexts to rs))))))})}))
+
+(defn- trunci-program []
+  (let [pairs [[64 32] [64 33] [64 1] [32 8] [16 7] [16 8] [8 1] [33 16]]]
+    {:path "arith-int/trunci.mlir"
+     :text (p/program
+            {:family "arith-int" :title "arith.trunci between widths, then with nsw and nuw where defined"
+             :rules ["ArithOps.td:1512 (trunci): the top bits discarded; nuw: a non-zero truncated bit poison; nsw: a truncated bit unlike the result's top bit poison, not generated"
+                     "LangRef.md:12461 (trunc)" print-rule-int]
+             :body (concat
+                    (apply concat
+                           (for [[k [from to]] (map-indexed vector pairs)
+                                 :let [xs (n/int-edges from) nn (count xs)]]
+                             (concat
+                              [(str "%x" k " = arith.constant " (p/dense nn (ilits from xs)) " : " (p/vty nn (ity from)))
+                               (str "%y" k " = arith.trunci %x" k " : " (p/vty nn (ity from)) " to " (p/vty nn (ity to)))]
+                              (p/label-print (str "trunci i" from " to i" to ": ") (str "%y" k) (p/vty nn (ity to))
+                                             (p/vec-text nn (itexts to (map #(n/s to %) xs)))))))
+                    (apply concat
+                           (for [[k [from to fs x]] (map-indexed vector
+                                                                 (for [[from to] [[32 8] [16 7] [64 33]]
+                                                                       fs [#{:nsw} #{:nuw} #{:nsw :nuw}]
+                                                                       x (n/int-edges from)
+                                                                       :when (every? (fn [f] (case f
+                                                                                               :nuw (n/fits-u? to (n/u from x))
+                                                                                               :nsw (n/fits-s? to x)))
+                                                                                     fs)]
+                                                                   [from to fs x]))]
+                             (concat
+                              [(str "%fx" k " = " (scst from x))
+                               (str "%fy" k " = arith.trunci %fx" k (flag-text fs) " : i" from " to i" to)]
+                              (p/label-print (str "trunci" (str/replace (flag-text fs) #"[<>,]" "") " i" from " " x ": ")
+                                             (str "%fy" k) (str "i" to) (n/int-print to (n/s to x)))))))})}))
+
+(defn- index-cast-program [op]
+  (let [pairs [[32 :index] [8 :index] [64 :index] [1 :index] [:index 32] [:index 64] [:index 8] [:index 1]]
+        ext (fn [from x] (if (= op :index_cast) x (n/u from x)))]
+    {:path (str "arith-int/" (name op) ".mlir")
+     :text (p/program
+            {:family "arith-int" :title (str "arith." (name op) " between index (64 bits) and integers")
+             :rules [(if (= op :index_cast) "ArithOps.td:1785 (index_cast): sign-extended to a wider type, truncated to a narrower"
+                         "ArithOps.td:1804 (index_castui): zero-extended to a wider type, truncated to a narrower")
+                     "index is 64 bits (the data layout's default index width); ConvertVectorToLLVM.cpp:1674: index printed by printU64"
+                     print-rule-int]
+             :body (apply concat
+                          (for [[k [from to]] (map-indexed vector pairs)
+                                :let [fw (if (= from :index) 64 from)
+                                      xs (n/int-edges fw) nn (count xs)
+                                      rs (for [x xs] (if (= to :index) (n/s 64 (ext fw x)) (n/s to x)))]]
+                            (concat
+                             [(str "%x" k " = arith.constant " (p/dense nn (if (= from :index) (map str xs) (ilits from xs)))
+                                   " : " (p/vty nn (ity from)))
+                              (str "%y" k " = arith." (name op) " %x" k " : " (p/vty nn (ity from)) " to " (p/vty nn (ity to)))]
+                             (p/label-print (str (name op) " " (ity from) " to " (ity to) ": ") (str "%y" k) (p/vty nn (ity to))
+                                            (p/vec-text nn (itexts to rs))))))})}))
+
+(defn int-programs []
+  (vec (concat
+        (for [op int-binops w widths] (int-binop-program op w))
+        (for [w widths] (int-scalar-program w))
+        (for [w widths] (int-flags-program w))
+        (for [w widths] (cmpi-program w))
+        [(ext-program :extsi) (ext-program :extui) (trunci-program)
+         (index-cast-program :index_cast) (index-cast-program :index_castui)])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; arith-float
+
+(def ftypes [:f16 :bf16 :f32 :f64])
+(def small-ftypes [:f8E5M2 :f8E4M3 :f8E3M4 :f8E4M3FN :f8E4M3FNUZ :f8E5M2FNUZ :f6E3M2FN :f6E2M3FN :f4E2M1FN :tf32])
+
+(def print-rule-float
+  "vector.print of a float: ConvertVectorToLLVM.cpp:1664-1673 (printF32, printF64; f16 and bf16 through printF16, printBF16),
+  1705-1719 (other types: printApFloat); CRunnerUtils.cpp:54-66 (%g, a NaN with its sign bit -nan), Float16bits.cpp:142-150, 199-209
+  (std::ostream's float: %g), APFloatWrappers.cpp:83 (%lg of convertToDouble)")
+
+(def nan-rule "LangRef.md:4222-4245: a NaN result's sign is not determined ({{-?}}nan); fneg, fabs, copysign act on the sign bit")
+
+(def float-binops
+  [[:addf n/add "ArithOps.td:1092 (addf); LangRef.md:10684 (fadd): IEEE 754's addition, rounded to nearest even"]
+   [:subf n/sub "ArithOps.td:1123 (subf); IEEE 754's subtraction, rounded to nearest even"]
+   [:mulf n/mul "ArithOps.td:1279 (mulf); IEEE 754's multiplication, rounded to nearest even"]
+   [:divf n/div "ArithOps.td:1311 (divf); LangRef.md:10967 (fdiv): IEEE 754's division, rounded to nearest even"]
+   [:remf n/frem "ArithOps.td:1337 (remf): the sign of the dividend; LangRef.md:11093 (frem): as fmod, exact"]
+   [:minimumf #(n/fmin-op :minimumf %2 %3) "ArithOps.td:1217 (minimumf): -0 below +0, a NaN gives a NaN"]
+   [:maximumf #(n/fmin-op :maximumf %2 %3) "ArithOps.td:1155 (maximumf): -0 below +0, a NaN gives a NaN"]
+   [:minnumf #(n/fmin-op :minnumf %2 %3) "ArithOps.td:1237 (minnumf): a NaN gives the other operand; +0 and -0 either ({{-?}}0)"]
+   [:maxnumf #(n/fmin-op :maxnumf %2 %3) "ArithOps.td:1175 (maxnumf): a NaN gives the other operand; +0 and -0 either ({{-?}}0)"]])
+
+(defn- flits [t xs] (map #(n/float-lit t %) xs))
+(defn- ftexts [xs] (map n/float-print xs))
+
+(defn- float-binop-program [[op f rule] t run]
+  (let [edges (n/float-edges t)
+        opn (name op)
+        exact (case op :addf n/add-exact :subf #(n/add-exact %1 (n/fneg %2)) :mulf n/mul-exact :divf n/div-exact :remf n/rem-exact
+                    (fn [a b] (f t a b)))
+        rows (for [a edges :let [bs (filterv #(n/defined-in? t (exact a %)) edges)] :when (seq bs)] [a bs])]
+    {:path (str (if (= run :apfloat) "arith-smallfloat/" "arith-float/") opn "-" (name t) ".mlir")
+     :text (p/program
+            {:family (if (= run :apfloat) "arith-smallfloat" "arith-float")
+             :title (str "arith." opn " on " (name t) ", each edge value against each, as vectors")
+             :run run
+             :rules (cond-> [rule nan-rule print-rule-float
+                             (str "edge values: " (str/join ", " (ftexts edges)))]
+                      (= run :apfloat) (conj "a small float's op as --convert-arith-to-apfloat lowers it (ArithToAPFloat.cpp:520-537): APFloat's, rmNearestTiesToEven, an overflow as handleOverflow makes it"))
+             :body (apply concat
+                          (for [[i [a bs]] (map-indexed vector rows)
+                                :let [nn (count bs) vt (p/vty nn t)]]
+                            (concat
+                             [(str "%a" i " = arith.constant " (p/splat (n/float-lit t a)) " : " vt)
+                              (str "%b" i " = arith.constant " (p/dense nn (flits t bs)) " : " vt)
+                              (str "%r" i " = arith." opn " %a" i ", %b" i " : " vt)]
+                             (p/label-print (str opn " " (n/float-print a) ": ") (str "%r" i) vt
+                                            (p/vec-text nn (ftexts (map #(f t a %) bs)))))))})}))
+
+(defn- negf-program [t run]
+  (let [edges (conj (n/float-edges t) (n/qnan true))
+        edges (vec (distinct (filter #(or (not (n/nan? %)) (n/has-nan? t)) edges)))
+        nn (count edges) vt (p/vty nn t)
+        neg (fn [v] (cond (and (= :zero (:k v)) (not (n/has-neg-zero? t))) v
+                          ;; the APFloat lowering's neg (APFloat::changeSign): a NaN of the negative-zero encoding has no sign
+                          (and (n/nan? v) (= run :apfloat)) n/nan
+                          :else (n/fneg v)))]
+    {:path (str (if (= run :apfloat) "arith-smallfloat/" "arith-float/") "negf-" (name t) ".mlir")
+     :text (p/program
+            {:family (if (= run :apfloat) "arith-smallfloat" "arith-float") :title (str "arith.negf on " (name t))
+             :run run
+             :rules ["ArithOps.td:1025 (negf); LangRef.md:10592 (fneg): the sign bit flipped, a NaN's too (LangRef.md:4233-4236)"
+                     print-rule-float]
+             :body (concat
+                    [(str "%a = arith.constant " (p/dense nn (flits t edges)) " : " vt)
+                     (str "%r = arith.negf %a : " vt)]
+                    (p/label-print "negf: " "%r" vt (p/vec-text nn (ftexts (map neg edges)))))})}))
+
+(def cmpf-preds [:false :oeq :ogt :oge :olt :ole :one :ord :ueq :ugt :uge :ult :ule :une :uno :true])
+
+(defn- cmpf-program [t run]
+  (let [vals (vec (distinct (filter #(n/representable? t %)
+                                    (concat (when (n/has-inf? t) [(n/inf true)]) [(n/fin -1) (n/zero true) (n/zero false) (n/smallest t) (n/fin 1)]
+                                            (when (n/has-inf? t) [(n/inf false)]) (when (n/has-nan? t) [(n/qnan false)])))))
+        pairs (for [a vals b vals] [a b])
+        nn (count pairs) vt (p/vty nn t) bt (p/vty nn "i1")]
+    {:path (str (if (= run :apfloat) "arith-smallfloat/" "arith-float/") "cmpf-" (name t) ".mlir")
+     :text (p/program
+            {:family (if (= run :apfloat) "arith-smallfloat" "arith-float")
+             :title (str "arith.cmpf's sixteen predicates on " (name t) ", each value against each") :run run
+             :rules ["ArithOps.td:1958 (cmpf; CmpFPredicate: o* ordered and the relation, u* unordered or the relation; +0 equals -0)"
+                     print-rule-int (str "lanes: lhs " (str/join ", " (ftexts vals)) ", each against rhs in the same order")]
+             :body (concat
+                    [(str "%a = arith.constant " (p/dense nn (flits t (map first pairs))) " : " vt)
+                     (str "%b = arith.constant " (p/dense nn (flits t (map second pairs))) " : " vt)]
+                    (apply concat
+                           (for [pr cmpf-preds]
+                             (concat [(str "%" (name pr) " = arith.cmpf " (name pr) ", %a, %b : " vt)]
+                                     (p/label-print (str "cmpf " (name pr) ": ") (str "%" (name pr)) bt
+                                                    (p/vec-text nn (for [[a b] pairs] (if (n/cmpf pr a b) "1" "0"))))))))})}))
+
+(defn- trunc-cases
+  "Values of type `from` that exercise truncf to `to`: ties to even, overflow, the denormals, underflow, specials."
+  [from to]
+  (let [sl (n/smallest to) mn (n/smallest-normal to) mx (n/largest to)
+        pt (long (:prec (n/sem to)))
+        ulp1 (/ 1 (n/pow2 (dec pt)))
+        cand (concat [(n/zero false) (n/zero true) (n/fin 1) (n/fin -1)
+                      ;; 1 + half an ulp (a tie: to even, 1), 1 + 3 halves (a tie: to even, up), just above a tie
+                      (n/fin (+ 1 (/ ulp1 2))) (n/fin (+ 1 (* 3 (/ ulp1 2)))) (n/fin (+ 1 (/ ulp1 2) (/ ulp1 1024)))
+                      (n/fin (- -1 (/ ulp1 2))) (n/fin 1/3) (n/fin -1/10)
+                      mx (n/fneg mx) (n/fin (* 2 (:r mx))) (n/fin (+ (:r mx) (/ (:r mx) (n/pow2 (inc pt)))))
+                      mn sl (n/fin (/ (:r sl) 2)) (n/fin (* 3 (/ (:r sl) 2))) (n/fin (/ (:r sl) 3)) (n/fin (- (/ (:r sl) 2)))
+                      (n/fin (* 3 (/ (:r sl) 4)))]
+                     (when (n/has-inf? from) [(n/inf false) (n/inf true)])
+                     [(n/qnan false)])]
+    (vec (distinct (for [v cand :when (= :fin (:k v)) :when (n/representable? from v)] v)))))
+
+(defn- conv-program
+  "extf or truncf from `from` to `to`."
+  [op from to run]
+  (let [vals (if (= op :truncf)
+               (vec (distinct (concat (trunc-cases from to) (when (n/has-inf? from) [(n/inf false) (n/inf true)])
+                                      (when (n/has-nan? from) [(n/qnan false)]))))
+               (n/float-edges from))
+        vals (filterv #(n/defined-in? to %) vals)
+        nn (count vals) ft (p/vty nn from) tt (p/vty nn to)]
+    {:path (str (if (= run :apfloat) "arith-smallfloat/" "arith-float/") (name op) "-" (name from) "-" (name to) ".mlir")
+     :text (p/program
+            {:family (if (= run :apfloat) "arith-smallfloat" "arith-float")
+             :title (str "arith." (name op) " from " (name from) " to " (name to)) :run run
+             :rules [(if (= op :extf) "ArithOps.td:1425 (extf); LangRef.md:12635 (fpext): exact"
+                         "ArithOps.td:1564 (truncf): rounding to nearest, ties to even, by default; LangRef.md:12590 (fptrunc); IEEE 754: an overflow to infinity, the denormals kept")
+                     (when (= run :apfloat) "the small floats' conversions as --convert-arith-to-apfloat lowers them: APFloat::convert, rmNearestTiesToEven (an overflow a NaN where the type has no infinity, the largest finite value where it has neither)")
+                     nan-rule print-rule-float]
+             :body (concat
+                    [(str "%a = arith.constant " (p/dense nn (flits from vals)) " : " ft)
+                     (str "%r = arith." (name op) " %a : " ft " to " tt)]
+                    [(str "// the inputs: " (str/join ", " (map #(n/float-print %) vals)))]
+                    (p/label-print (str (name op) ": ") "%r" tt (p/vec-text nn (ftexts (map #(n/convert to %) vals)))))})}))
+
+(defn- itof-program [op w]
+  (let [xs (vec (distinct (concat (n/int-edges w) [(n/s w 16777217) (n/s w 2049) (n/s w 257) (n/s w 9007199254740993) (n/s w -2049) (n/s w 16842753)])))
+        nn (count xs) it (p/vty nn (ity w))
+        vals (fn [x] (n/fin (if (= op :sitofp) x (n/u w x))))]
+    {:path (str "arith-float/" (name op) "-i" w ".mlir")
+     :text (p/program
+            {:family "arith-float" :title (str "arith." (name op) " from i" w " to f16, bf16, f32, f64")
+             :rules [(if (= op :sitofp) "ArithOps.td:1737 (sitofp): the signed value; LangRef.md:12799 (sitofp): rounded to nearest even"
+                         "ArithOps.td:1701 (uitofp): the unsigned value; LangRef.md:12748 (uitofp): rounded to nearest even")
+                     "an integer past the type's range rounds to infinity (f16's 65520 and up)"
+                     print-rule-float]
+             :body (concat
+                    [(str "%a = arith.constant " (p/dense nn (ilits w xs)) " : " it)]
+                    (apply concat
+                           (for [t ftypes]
+                             (concat
+                              [(str "%" (name t) " = arith." (name op) " %a : " it " to " (p/vty nn t))]
+                              (p/label-print (str (name op) " to " (name t) ": ") (str "%" (name t)) (p/vty nn t)
+                                             (p/vec-text nn (ftexts (map #(n/round t (vals %)) xs))))))))})}))
+
+(defn- ftoi-program [op t]
+  (let [ws [8 16 32 64]
+        signed (= op :fptosi)
+        cands (fn [w] (let [mx (if signed (n/smax w) (n/umax w)) mn (if signed (n/smin w) 0)]
+                        (vec (distinct (filter #(and (n/representable? t %) (some? (n/trunc-int signed w %)))
+                                               [(n/zero false) (n/zero true) (n/fin 1) (n/fin 3/2) (n/fin 5/2) (n/fin -1/2) (n/fin -3/2)
+                                                (n/fin -1) (n/fin 7/4) (n/fin 100) (n/fin -100) (n/fin mx) (n/fin mn) (n/fin (dec mx))
+                                                (n/round t (n/fin mx)) (n/fin (+ mx 1/2)) (n/fin (- mn 1/2)) (n/fin 123456789/1000)
+                                                (n/smallest t) (n/fneg (n/smallest t))])))))]
+    {:path (str "arith-float/" (name op) "-" (name t) ".mlir")
+     :text (p/program
+            {:family "arith-float" :title (str "arith." (name op) " from " (name t) " to i8, i16, i32, i64, values in range")
+             :rules [(if signed "ArithOps.td:1765 (fptosi); LangRef.md:12711 (fptosi): rounded toward zero; a value that does not fit (and NaN, infinities) poison, not generated"
+                         "ArithOps.td:1751 (fptoui); LangRef.md:12676 (fptoui): rounded toward zero; a value that does not fit (and NaN, infinities) poison, not generated")
+                     print-rule-int]
+             :body (apply concat
+                          (for [w ws :let [vs (cands w) nn (count vs)] :when (pos? nn)]
+                            (concat
+                             [(str "%a" w " = arith.constant " (p/dense nn (flits t vs)) " : " (p/vty nn t))
+                              (str "%r" w " = arith." (name op) " %a" w " : " (p/vty nn t) " to " (p/vty nn (ity w)))
+                              (str "// the inputs: " (str/join ", " (map n/float-print vs)))]
+                             (p/label-print (str (name op) " to i" w ": ") (str "%r" w) (p/vty nn (ity w))
+                                            (p/vec-text nn (itexts w (map #(n/trunc-int signed w %) vs)))))))})}))
+
+(defn- bitcast-program []
+  (let [pairs [[:f16 16] [:bf16 16] [:f32 32] [:f64 64]]]
+    {:path "arith-float/bitcast.mlir"
+     :text (p/program
+            {:family "arith-float" :title "arith.bitcast between floats and integers of their width, both ways"
+             :rules ["ArithOps.td:1850 (bitcast); LangRef.md's bitcast: the bits kept, a NaN's sign and payload too (LangRef.md:4229-4231)"
+                     print-rule-int print-rule-float]
+             :body (apply concat
+                          (for [[t w] pairs
+                                :let [vs (conj (n/float-edges t) (n/qnan true))
+                                      nn (count vs)
+                                      bits (map #(n/s w (n/to-bits t %)) vs)
+                                      ;; integers to floats: patterns including a NaN with a payload and a negative NaN
+                                      ints (vec (distinct (concat (n/int-edges w) [(n/s w (n/to-bits t (n/fin 1)))])))
+                                      ni (count ints)]]
+                            (concat
+                             [(str "%f" w (name t) " = arith.constant " (p/dense nn (flits t vs)) " : " (p/vty nn t))
+                              (str "%i" w (name t) " = arith.bitcast %f" w (name t) " : " (p/vty nn t) " to " (p/vty nn (ity w)))]
+                             (p/label-print (str "bitcast " (name t) " to i" w ": ") (str "%i" w (name t)) (p/vty nn (ity w))
+                                            (p/vec-text nn (itexts w bits)))
+                             [(str "%j" w (name t) " = arith.constant " (p/dense ni (ilits w ints)) " : " (p/vty ni (ity w)))
+                              (str "%g" w (name t) " = arith.bitcast %j" w (name t) " : " (p/vty ni (ity w)) " to " (p/vty ni t))]
+                             (p/label-print (str "bitcast i" w " to " (name t) ": ") (str "%g" w (name t)) (p/vty ni t)
+                                            (p/vec-text ni (for [x ints]
+                                                             (let [v (n/from-bits t (n/u w x))]
+                                                               ;; a NaN pattern's sign is its bit's: printF32's -nan
+                                                               (n/float-print v))))))))})}))
+
+(defn float-programs []
+  (vec (concat
+        (for [op float-binops t ftypes] (float-binop-program op t :llvm))
+        (for [t ftypes] (negf-program t :llvm))
+        (for [t ftypes] (cmpf-program t :llvm))
+        (for [[f t] [[:f16 :f32] [:f16 :f64] [:bf16 :f32] [:bf16 :f64] [:f32 :f64]]] (conv-program :extf f t :llvm))
+        (for [[f t] [[:f32 :f16] [:f32 :bf16] [:f64 :f32] [:f64 :f16] [:f64 :bf16]]] (conv-program :truncf f t :llvm))
+        (for [op [:sitofp :uitofp] w [8 16 32 64]] (itof-program op w))
+        (for [op [:fptosi :fptoui] t ftypes] (ftoi-program op t))
+        [(bitcast-program)])))
+
+(defn smallfloat-programs
+  "The small floats (APFloat's semantics through --convert-arith-to-apfloat): the four arithmetic ops, the min/max family,
+  negf, cmpf, extf to f32 and truncf from f32 (remf not: its APFloat lowering is IEEE's remainder, not the .td's; SYNTH.md
+  DECISION 5)."
+  []
+  (vec (concat
+        (for [t small-ftypes op (remove #(= :remf (first %)) float-binops)] (float-binop-program op t :apfloat))
+        (for [t small-ftypes] (negf-program t :apfloat))
+        (for [t small-ftypes] (cmpf-program t :apfloat))
+        (for [t small-ftypes] (conv-program :extf t :f32 :apfloat))
+        (for [t small-ftypes] (conv-program :truncf :f32 t :apfloat)))))

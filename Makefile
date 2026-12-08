@@ -793,6 +793,15 @@ mlir-eval-record: ## mliri's rows recorded into test/mlir/eval-results.edn and t
 	bin/repr-mlir eval --record
 mlir-eval-build: ## mliri's light driver built by TamaGo's go into .tmp/mliri/mliridriver, unless current (bin/repr-mlir eval build)
 	bin/repr-mlir eval build
+.PHONY: mlir-synth-gen mlir-synth-check mlir-synth-eval mlir-synth-eval-record
+mlir-synth-gen: ## ML8, MLIR's synthetic corpus: test/mlir/synth/FAMILY/*.mlir written by its generator, every CHECK line computed from the ops' definitions at llvmorg-23.1.5, not from a run (doc/mlir/SYNTH.md; bin/repr-mlir synth gen)
+	bin/repr-mlir synth gen
+mlir-synth-check: ## the synthetic corpus generated afresh into .tmp/mlir-synth/gen and compared with the committed one byte for byte (bin/repr-mlir synth gen --check)
+	bin/repr-mlir synth gen --check
+mlir-synth-eval: ## the synthetic corpus run by mliri's light driver, judged by its CHECK lines, against test/mlir/synth-results.edn, the classes of test/mlir/divergences-synth.edn and the negative controls of test/mlir/controls-synth.edn (bin/repr-mlir synth eval)
+	bin/repr-mlir synth eval
+mlir-synth-eval-record: ## the synthetic corpus's rows recorded into test/mlir/synth-results.edn (bin/repr-mlir synth eval --record)
+	bin/repr-mlir synth eval --record
 .PHONY: mlir-eval-aot mlir-eval-aot-essential mlir-eval-aot-record mlir-m2g-check mlir-m2g-gen
 mlir-eval-aot: ## ML10, m2g: the eval programs compiled to Go (each module's regions written, every other op its case from mliri's generated table) and built by TamaGo's go, each run judged by its CHECK lines and held equal to eval's, against test/mlir/eval-aot-results.edn, the classes and the controls (doc/mlir/MLIRI.md §9; bin/repr-mlir eval --aot)
 	bin/repr-mlir eval --aot
