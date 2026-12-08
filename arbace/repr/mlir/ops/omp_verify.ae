@@ -1,0 +1,1343 @@
+(ns arbace.repr.mlir.ops.omp-verify
+  "OpenMP's verifiers beyond omp.loop_nest's and omp.canonical_loop's (doc/mlir/OPS-E1.md, E1d, queue 633): hand ports of
+  mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp at llvmorg-23.1.5 (the ops' verify() and verifyRegions(), the clause checks
+  verifyReductionVarList, verifyPrivateVarList, verifyAlignedClause, verifyNontemporalClause, verifyLinearModifiers,
+  verifySynchronizationHint, verifyNumTeamsClause, verifyDependVarList, verifyMapClause, verifyMapInfoDefinedArgs,
+  verifyCopyprivateVarList, verifyDynGroupprivateClause, verifyOrderedParent, verifyAlignment, the loop transformations'
+  NewCliOp::verify, TileOp::verify with checkApplyeesNesting and FuseOp::verify over decodeCli, the interfaces'
+  BlockArgOpenMPOpInterface verify, LoopWrapperInterface::verifyImpl and ComposableOpInterface::verifyImpl), of
+  mlir/include/mlir/Dialect/OpenACCMPCommon/Interfaces/AtomicInterfaces.td's atomic verifiers (verifyCommon,
+  verifyRegionsCommon, verifyOperator) and of SingleBlockImplicitTerminator's region trait (mlir/include/mlir/IR/
+  OpDefinition.h). Each op registers :verify (ODS's checks, the attribute constraints ported here, the interfaces whose
+  verify runs before the regions, then verify()) and :verify-regions (the interfaces with verifyWithRegions and the region
+  traits in the op's trait order, then verifyRegions()), which asm/verify-failure runs after the op's regions, as
+  IR/Verifier.cpp does. What the C++ asks of the IR around the op (the parent op, an operand's defining op and users, a
+  symbol) it asks of the section's forms, which asm/verify-failure binds as asm/*verify-forms* (nil elsewhere: those checks
+  are skipped). CriticalOp's verifySymbolUses (SymbolUserOpInterface, run by the SymbolTable's verifier after the ops) runs
+  at the op, in its :verify-regions. Not ported: ComposableOpInterface's dominance checks of a combined op (the nested
+  child in a loop, not unconditionally executed), TaskloopContextOp's check that its bounds are defined outside it or by
+  pure, regionless ops, and ODS's generic operand checks (operand types, segment counts, an optional group's size), which
+  are no op's own. Loading it registers them."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c])
+  (:import [java.util HashMap IdentityHashMap ArrayList]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the section's context: parents, values (a value is [id defining-op result-index], a block argument's op nil), users,
+;; symbols
+
+(defn- op-form? [x] (and (seq? x) (= 'op (first x))))
+
+(defn- result-groups
+  "A results vector's written groups: [[base count] ...] (`%x:3` [\"%x\" 3])."
+  [results]
+  (mapv (fn [s] (let [n (name s) i (.lastIndexOf n ":")]
+                  (if (pos? i) [(subs n 0 i) (Long/parseLong (subs n (inc i)))] [n 1])))
+        results))
+
+(defn- use-key [s] (let [n (name s) i (.lastIndexOf n "#")] (if (pos? i) [(subs n 0 i) (Long/parseLong (subs n (inc i)))] [n 0])))
+
+(defn- build-context
+  "{:parents op -> parent op, :defs op -> [value or nil per operand], :args block -> [value per argument], :results op ->
+  [value per result], :users value id -> [op ...], :top the top-level ops}: an operand is the value its name has in the innermost region that defines it, as the
+  parser resolves names (identity maps keyed by the forms)."
+  [forms]
+  (let [parents (IdentityHashMap.) defs (IdentityHashMap.) args (IdentityHashMap.) results (IdentityHashMap.) users (HashMap.)
+        counter (long-array 1)
+        fresh (fn [o k] (let [n (aget counter 0)] (aset counter 0 (inc n)) [n o k]))
+        add-defs! (fn [^HashMap m o]
+                    (let [start (long-array 1) rs (ArrayList.)]
+                      (doseq [[base cnt] (result-groups (nth o 1))]
+                        (dotimes [k cnt] (let [v (fresh o (+ (aget start 0) k))] (.put m [base k] v) (.add rs v)))
+                        (aset start 0 (+ (aget start 0) (long cnt))))
+                      (.put results o (vec rs))))
+        top-defs (HashMap.)
+        tops (filterv op-form? forms)]
+    (doseq [o tops] (add-defs! top-defs o))
+    ((fn walk-all [ops scopes]
+       (doseq [op ops]
+         (let [vs (mapv (fn [v] (when (symbol? v) (some #(.get ^HashMap % (use-key v)) scopes))) (nth op 3))]
+           (.put defs op vs)
+           (doseq [v (distinct (remove nil? vs))]
+             (let [^ArrayList l (or (.get users (first v)) (let [l (ArrayList.)] (.put users (first v) l) l))] (.add l op))))
+         (doseq [r (asm/op-regions op)]
+           (let [m (HashMap.)]
+             (doseq [blk (rest r)]
+               (let [as (mapv (fn [a] (let [v (fresh nil nil)] (.put m [(name (first a)) 0] v) v)) (nth blk 2))]
+                 (.put args blk as)))
+             (doseq [blk (rest r) o (drop 3 blk)] (add-defs! m o) (.put parents o op))
+             (walk-all (for [blk (rest r) o (drop 3 blk)] o) (cons m scopes))))))
+     tops (list top-defs))
+    {:parents parents :defs defs :args args :results results :users users :top tops}))
+
+(def ^:private ^ThreadLocal context-cache (ThreadLocal.))
+
+(defn- context []
+  (when-let [forms asm/*verify-forms*]
+    (let [^objects e (.get context-cache)]
+      (if (and e (identical? forms (aget e 0)))
+        (aget e 1)
+        (let [ctx (build-context forms)] (.set context-cache (object-array [forms ctx])) ctx)))))
+
+(defn- known? "The section's forms are there: the checks that need the IR around the op can run." [] (some? (context)))
+
+(defn- parent-op "Operation::getParentOp: nil at the top or without the section's forms." [op]
+  (when-let [ctx (context)] (.get ^IdentityHashMap (:parents ctx) op)))
+
+(defn- ancestors-of [op] (take-while some? (iterate parent-op (parent-op op))))
+
+(defn- parent-of-type "Operation::getParentOfType: the nearest ancestor named `nm`." [op ^String nm]
+  (first (filter #(= nm (asm/op-name %)) (ancestors-of op))))
+
+(defn- operand-values "The op's operands as values (nil when unresolved or without the forms)." [op]
+  (when-let [ctx (context)] (.get ^IdentityHashMap (:defs ctx) op)))
+
+(defn- block-args "A block's arguments as values." [blk] (when-let [ctx (context)] (.get ^IdentityHashMap (:args ctx) blk)))
+
+(defn- users-of "Value::getUsers: the ops that use the value, once each." [v]
+  (when-let [ctx (context)] (when v (seq (.get ^HashMap (:users ctx) (first v))))))
+
+(defn- defining-op "Value::getDefiningOp: nil for a block argument or an unresolved value." [v] (when v (nth v 1)))
+
+(defn- symbol-table-ops
+  "The ops of the symbol table nearest to `op` (SymbolTable::lookupNearestSymbolFrom): the nearest ancestor with the
+  SymbolTable trait's body, the section's top-level ops when none (the implicit module)."
+  [op]
+  (let [m (first (filter #(asm/op-has-trait? (asm/op-name %) "::mlir::OpTrait::SymbolTable") (ancestors-of op)))]
+    (if m
+      (for [r (asm/op-regions m) blk (rest r) o (drop 3 blk)] o)
+      (:top (context)))))
+
+(defn- lookup-symbol "The op named `sym` (a `(sym \"n\")` form) in the nearest symbol table, nil when none." [op sym]
+  (let [n (when (and (seq? sym) (= 'sym (first sym)) (= 2 (count sym))) (second sym))]
+    (when n (some #(when (= n (c/get-attr % "sym_name")) %) (symbol-table-ops op)))))
+
+(defn- omp-op? [o] (and o (.startsWith (asm/op-name o) "omp.")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the op's ODS operands, attributes and traits
+
+(defn- operand-groups
+  "getODSOperandIndexAndLength for each ODS operand: {name [[value-symbol type value] ...]} (value nil without the forms)."
+  [op]
+  (let [decl (:operands (asm/op-def (asm/op-name op)))
+        vs (vec (nth op 3)) ts (vec (asm/op-operand-types op)) vals (vec (or (operand-values op) (repeat (count vs) nil)))
+        sizes (c/array-values (c/get-attr op "operandSegmentSizes"))
+        var? #(contains? #{:variadic :optional :variadic-of-variadic} (:kind %))
+        nvar (count (filter var? decl))
+        same? (asm/op-has-trait? (asm/op-name op) "::mlir::OpTrait::SameVariadicOperandSize")
+        sizes (or (when sizes (map long sizes))
+                  (let [rest-n (- (count vs) (- (count decl) nvar))]
+                    (map #(if (var? %) (cond (= 1 nvar) rest-n same? (quot rest-n nvar) :else 0) 1) decl)))]
+    (loop [ds decl ss sizes start 0 out {}]
+      (if-let [d (first ds)]
+        (let [n (long (or (first ss) 0)) end (min (count vs) (+ start n))]
+          (recur (rest ds) (rest ss) end
+                 (assoc out (:name d) (mapv (fn [i] [(nth vs i) (nth ts i nil) (nth vals i nil)]) (range (min start end) end)))))
+        out))))
+
+(defn- vars [op ^String nm] (mapv first (get (operand-groups op) nm)))
+(defn- var-values [op ^String nm] (mapv #(nth % 2) (get (operand-groups op) nm)))
+
+(defn- has-trait? [op ^String t] (asm/op-has-trait? (asm/op-name op) t))
+(defn- loop-wrapper? [o] (and o (asm/op-has-trait? (asm/op-name o) "::mlir::omp::LoopWrapperInterface::Trait")))
+(defn- composable? [o] (and o (asm/op-has-trait? (asm/op-name o) "::mlir::omp::ComposableOpInterface::Trait")))
+(defn- composite? [op] (c/has-attr? op "omp.composite"))
+(defn- combined? [op] (c/has-attr? op "omp.combined"))
+
+(defn- enum-case "An omp EnumAttr's case (`(dialect-attr \"omp\" M {:value \"c\"})`), nil when absent." [a]
+  (when (and (seq? a) (= 'dialect-attr (first a))) (:value (nth a 3 nil))))
+
+(defn- entry-block "The region's entry block form, nil when the region is empty." [r] (second r))
+(defn- region-at [op i] (nth (vec (asm/op-regions op)) i nil))
+
+(defn- region-ops "The ops of the op's region `i` (all its blocks)." [op i]
+  (when-let [r (region-at op i)] (for [blk (rest r) o (drop 3 blk)] o)))
+
+(defn- nested-wrapper
+  "LoopWrapperInterface::getNestedWrapper: the wrapper's single nested op when it is a loop wrapper."
+  [op]
+  (let [os (region-ops op 0)] (when (and (= 1 (count os)) (loop-wrapper? (first os))) (first os))))
+
+(defn- wrapped-loop
+  "LoopWrapperInterface::getWrappedLoop: the omp.loop_nest the wrappers' nest ends in, nil when it does not."
+  [op]
+  (if-let [n (nested-wrapper op)]
+    (wrapped-loop n)
+    (let [o (first (region-ops op 0))] (when (and o (= "omp.loop_nest" (asm/op-name o))) o))))
+
+(defn- quoted "A Type streamed into a Diagnostic: quoted (DiagnosticArgument::print)." ^String [t] (str "'" (c/type-text t) "'"))
+
+(defn- distinct-values? [vs] (= (count vs) (count (set vs))))
+
+(defn- yield-types "An omp.yield's operand types." [y] (vec (asm/op-operand-types y)))
+
+(defn- value-keys "A group's operands by value identity (their names without the section's forms)." [group]
+  (mapv (fn [[s _ v]] (if v (first v) s)) group))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the clauses' checks
+
+(defn- verify-allocate [op]
+  (when (not= (count (vars op "allocate_vars")) (count (vars op "allocator_vars")))
+    "expected equal sizes for allocate and allocator variables"))
+
+(defn- accumulator-type
+  "DeclareReductionOp::getAccumulatorType: the atomic reduction region's first argument's type, nil when the region is
+  empty."
+  [decl]
+  (when-let [blk (second (nth (vec (asm/op-regions decl)) 3 nil))] (second (first (nth blk 2)))))
+
+(defn- verify-reduction-var-list
+  ;; OpenMPDialect.cpp: verifyReductionVarList (`prefix` the clause's operand and attribute names' stem)
+  ([op] (verify-reduction-var-list op "reduction"))
+  ([op ^String prefix]
+   (let [rvars (get (operand-groups op) (str prefix "_vars"))
+         syms (c/get-attr op (str prefix "_syms"))
+         byref (c/array-values (c/get-attr op (str prefix "_byref")))]
+     (if (seq rvars)
+       (cond
+         (or (not (vector? syms)) (not= (count syms) (count rvars)))
+         (c/op-error op "expected as many reduction symbol references as reduction variables")
+         (and byref (not= (count byref) (count rvars)))
+         "expected as many reduction variable by reference attributes as reduction variables"
+         (not (distinct-values? (value-keys rvars))) (c/op-error op "accumulator variable used more than once")
+         (not (known?)) nil
+         :else
+         (some (fn [[[_ t] sym]]
+                 (let [decl (lookup-symbol op sym)]
+                   (cond
+                     (not (and decl (= "omp.declare_reduction" (asm/op-name decl))))
+                     (c/op-error op (str "expected symbol reference " (c/attribute-text sym) " to point to a reduction declaration"))
+                     :else
+                     (let [acc (accumulator-type decl)]
+                       (when (and acc (not= acc t))
+                         (c/op-error op (str "expected accumulator (" (quoted t) ") to be the same type as reduction declaration ("
+                                             (quoted acc) ")")))))))
+               (map vector rvars syms)))
+       (when (some? syms) (c/op-error op "unexpected reduction symbol references"))))))
+
+(defn- privatizer-arg-type
+  "PrivateClauseOp::getArgType: the first argument type of its regions."
+  [p]
+  (first (for [r (asm/op-regions p) blk (take 1 (rest r)) [_ t] (nth blk 2)] t)))
+
+(defn- verify-private-var-list
+  ;; OpenMPDialect.cpp: verifyPrivateVarList
+  [op]
+  (let [pvars (get (operand-groups op) "private_vars")
+        syms (c/get-attr op "private_syms")
+        nsyms (if (vector? syms) (count syms) 0)]
+    (when-not (and (empty? pvars) (zero? nsyms))
+      (if (not= (count pvars) nsyms)
+        (str "inconsistent number of private variables and privatizer op symbols, private vars: " (count pvars)
+             " vs. privatizer op symbols: " nsyms)
+        (when (known?)
+          (some (fn [[[_ t] sym]]
+                  (let [p (lookup-symbol op sym)]
+                    (if-not (and p (= "omp.private" (asm/op-name p)))
+                      (str "failed to lookup privatizer op with symbol: '" (c/attribute-text sym) "'")
+                      (let [pt (privatizer-arg-type p)]
+                        (when (and pt (not= t pt))
+                          (str "type mismatch between a "
+                               (if (= "private" (enum-case (c/get-attr p "data_sharing_type"))) "private" "firstprivate")
+                               " variable and its privatizer op, var type: " (quoted t) " vs. privatizer op type: " (quoted pt)))))))
+                (map vector pvars syms)))))))
+
+(defn- i64-array-constraint
+  ;; ODS's attribute constraint I64ArrayAttr (OpDefinitionsGen's verifyInvariantsImpl, before every trait and verify()):
+  ;; an ArrayAttr of signless 64-bit IntegerAttrs
+  [op ^String nm]
+  (let [a (c/get-attr op nm)]
+    (when (and (some? a) (not (and (vector? a) (every? #(and (seq? %) (= 'int (first %)) (contains? #{nil 'i64} (nth % 2 nil))) a))))
+      (c/op-error op (str "attribute '" nm "' failed to satisfy constraint: 64-bit integer array attribute")))))
+
+(defn- verify-aligned-clause
+  ;; OpenMPDialect.cpp: verifyAlignedClause
+  [op]
+  (let [avars (get (operand-groups op) "aligned_vars")
+        alignments (c/get-attr op "alignments")]
+    (if (seq avars)
+      (cond
+        (or (not (vector? alignments)) (not= (count alignments) (count avars)))
+        (c/op-error op "expected as many alignment values as aligned variables")
+        (not (distinct-values? (value-keys avars))) (c/op-error op "aligned variable used more than once")
+        :else (some (fn [a] (if-let [v (c/int-value a)]
+                              (when (<= (long v) 0) (c/op-error op "alignment should be greater than 0"))
+                              (c/op-error op "expected integer alignment")))
+                    alignments))
+      (when (some? alignments) (c/op-error op "unexpected alignment values attribute")))))
+
+(defn- verify-nontemporal-clause [op]
+  ;; OpenMPDialect.cpp: verifyNontemporalClause
+  (when-not (distinct-values? (value-keys (get (operand-groups op) "nontemporal_vars"))) (c/op-error op "nontemporal variable used more than once")))
+
+(defn- verify-linear-modifiers
+  ;; OpenMPDialect.cpp: verifyLinearModifiers
+  [op declare-simd?]
+  (let [mods (c/get-attr op "linear_modifiers")]
+    (when (vector? mods)
+      (if (not= (count mods) (count (vars op "linear_vars")))
+        (c/op-error op "expected as many linear modifiers as linear variables")
+        (when-not declare-simd?
+          (some (fn [m] (let [v (enum-case m)]
+                          (when (contains? #{"ref" "uval"} v)
+                            (c/op-error op (str "linear modifier '" v "' may only be specified on a declare simd directive")))))
+                mods))))))
+
+(defn- verify-linear-types [op]
+  (let [n (count (vars op "linear_vars")) ts (c/get-attr op "linear_var_types")]
+    (when (and (pos? n) (not= n (if (vector? ts) (count ts) 0)))
+      "Ill-formed type attributes for linear variables")))
+
+(defn- verify-synchronization-hint
+  ;; OpenMPDialect.cpp: verifySynchronizationHint
+  [op ^String attr]
+  (let [hint (long (or (c/int-value (c/get-attr op attr)) 0))
+        bit (fn [n] (bit-test hint n))]
+    (cond
+      (and (bit 0) (bit 1)) (c/op-error op "the hints omp_sync_hint_uncontended and omp_sync_hint_contended cannot be combined")
+      (and (bit 2) (bit 3)) (c/op-error op "the hints omp_sync_hint_nonspeculative and omp_sync_hint_speculative cannot be combined.")
+      :else nil)))
+
+(defn- verify-num-teams-clause
+  ;; OpenMPDialect.cpp: verifyNumTeamsClause
+  [op]
+  (let [lower (get (operand-groups op) "num_teams_lower") upper (get (operand-groups op) "num_teams_upper_vars")]
+    (when (seq lower)
+      (cond (not= 1 (count upper)) "expected exactly one num_teams upper bound when lower bound is specified"
+            (not= (second (first lower)) (second (first upper))) "expected num_teams upper bound and lower bound to be the same type"))))
+
+;; the clauses that need the section's forms
+
+(defn- verify-depend-var-list
+  ;; OpenMPDialect.cpp: verifyDependVarList
+  [op]
+  (let [kinds (c/get-attr op "depend_kinds") n (count (vars op "depend_vars"))
+        ikinds (c/get-attr op "depend_iterated_kinds") ni (count (vars op "depend_iterated"))
+        size (fn [a] (if (vector? a) (count a) 0))]
+    (or (if (pos? n)
+          (when (or (nil? kinds) (not= (size kinds) n)) (c/op-error op "expected as many depend values as depend variables"))
+          (when (pos? (size kinds)) (c/op-error op "unexpected depend values")))
+        (if (pos? ni)
+          (when (or (nil? ikinds) (not= (size ikinds) ni))
+            (c/op-error op "expected as many depend iterated values as depend iterated variables"))
+          (when (pos? (size ikinds)) (c/op-error op "unexpected depend iterated values"))))))
+
+(defn- map-flags "A ClauseMapFlagsAttr's set flags (`(dialect-attr \"omp\" \"clause_map_flags\" {:value [\"to\" ...]})`)." [a]
+  (let [v (enum-case a)] (set (if (string? v) [v] v))))
+
+(defn- verify-map-info-for-map-clause
+  ;; OpenMPDialect.cpp: verifyMapInfoForMapClause; `seen` an atom {:to #{} :from #{}} of the update's var_ptr values
+  [op info seen]
+  (let [flags (map-flags (c/get-attr info "map_type"))
+        to (flags "to") from (flags "from") del (flags "del") attach (flags "attach")
+        nm (asm/op-name op)
+        update-var (let [[[s _ v]] (get (operand-groups info) "var_ptr")] (if v (first v) s))]
+    (or (when (and (contains? #{"omp.target_data" "omp.target"} nm) del) "to, from, tofrom and alloc map types are permitted")
+        (when (and (= "omp.target_enter_data" nm) (or from del)) "to and alloc map types are permitted")
+        (when (and (= "omp.target_exit_data" nm) to) "from, release and delete map types are permitted")
+        (when (= "omp.target_update" nm)
+          (cond
+            del "at least one of to or from map types must be specified, other map types are not permitted"
+            (not (or to from attach))
+            "at least one of to or from or attach map types must be specified, other map types are not permitted"
+            (or (and to from) (and to (contains? (:from @seen) update-var)) (and from (contains? (:to @seen) update-var)))
+            "either to or from map types can be specified, not both"
+            (or (flags "always") (flags "close") (flags "implicit"))
+            "present, mapper and iterator map type modifiers are permitted"
+            :else (do (when (or to from) (swap! seen update (if to :to :from) conj update-var)) nil)))
+        (when (not= (boolean (seq (vars info "var_ptr_ptr"))) (c/has-attr? info "var_ptr_ptr_type"))
+          "if varPtrPtr or varPtrPtrType is specified, then both must be present"))))
+
+(defn- verify-map-clause
+  ;; OpenMPDialect.cpp: verifyMapClause
+  [op]
+  (when (known?)
+    (let [seen (atom {:to #{} :from #{}})]
+      (or (some (fn [v]
+                  (let [d (defining-op v)]
+                    (cond (nil? d) "missing map operation"
+                          (= "omp.map.info" (asm/op-name d)) (verify-map-info-for-map-clause op d seen)
+                          (not= "omp.declare_mapper.info" (asm/op-name op)) "map argument is not a map entry operation")))
+                (var-values op "map_vars"))
+          (some (fn [v]
+                  (let [d (defining-op v)]
+                    (if-not (and d (= "omp.iterator" (asm/op-name d)))
+                      (c/op-error op "'map_iterated' arguments must be defined by 'omp.iterator' ops")
+                      (let [y (last (drop 3 (entry-block (region-at d 0))))
+                            yv (first (operand-values y))
+                            info (defining-op yv)]
+                        (if-not (and info (= "omp.map.info" (asm/op-name info)))
+                          (c/op-error op "'map_iterated' iterator body must yield a value defined by 'omp.map.info'")
+                          (verify-map-info-for-map-clause op info seen))))))
+                (var-values op "map_iterated"))))))
+
+(defn- verify-map-info-defined-args
+  ;; OpenMPDialect.cpp: verifyMapInfoDefinedArgs
+  [op ^String clause ^String operand]
+  (when (known?)
+    (when (some #(not (= "omp.map.info" (some-> (defining-op %) asm/op-name))) (var-values op operand))
+      (c/op-error op (str "'" clause "' arguments must be defined by 'omp.map.info' ops")))))
+
+(defn- verify-copyprivate-var-list
+  ;; OpenMPDialect.cpp: verifyCopyprivateVarList
+  [op]
+  (let [cvars (get (operand-groups op) "copyprivate_vars") syms (c/get-attr op "copyprivate_syms")
+        nsyms (if (vector? syms) (count syms) 0)]
+    (cond
+      (not= nsyms (count cvars))
+      (c/op-error op (str "inconsistent number of copyprivate vars (= " (count cvars) ") and functions (= " nsyms "), both must be equal"))
+      (or (not (vector? syms)) (not (known?))) nil
+      :else
+      (some (fn [[[_ t] sym]]
+              (let [f (lookup-symbol op sym)
+                    f (when (and f (contains? #{"func.func" "llvm.func"} (asm/op-name f))) f)
+                    ft (when f (c/get-attr f "function_type"))
+                    params (cond (and (seq? ft) (= 'fn (first ft))) (vec (second ft))
+                                 (and (seq? ft) (= 'dialect-type (first ft))) (vec (:params (nth ft 3 nil)))
+                                 :else nil)
+                    ref (c/attribute-text sym)]
+                (cond (nil? f) (c/op-error op (str "expected symbol reference " ref " to point to a copy function"))
+                      (not= 2 (count params)) (c/op-error op (str "expected copy function " ref " to have 2 operands"))
+                      (not= (first params) (second params)) (c/op-error op (str "expected copy function " ref " arguments to have the same type"))
+                      (not= (first params) t)
+                      (c/op-error op (str "expected copy function arguments' type (" (quoted (first params))
+                                          ") to be the same as copyprivate variable's type (" (quoted t) ")")))))
+            (map vector cvars syms)))))
+
+(defn- verify-dyn-groupprivate
+  ;; OpenMPDialect.cpp: verifyDynGroupprivateClause
+  [op]
+  (when (and (empty? (vars op "dyn_groupprivate_size"))
+             (or (c/has-attr? op "dyn_groupprivate_access_group") (c/has-attr? op "dyn_groupprivate_fallback")))
+    (c/op-error op "dyn_groupprivate modifiers require a size operand")))
+
+(def ^:private block-arg-clauses
+  ;; OpenMPOpsInterfaces.td: BlockArgOpenMPOpInterface's clauses in their order
+  ["has_device_addr" "host_eval" "in_reduction" "map" "private" "reduction" "task_reduction" "use_device_addr" "use_device_ptr"])
+
+(def ^:private no-map-block-args
+  ;; OpenMPOps.td: the ops whose numMapBlockArgs() returns 0
+  #{"omp.target_data" "omp.target_enter_data" "omp.target_exit_data" "omp.target_update" "omp.declare_mapper.info"})
+
+(defn- clause-block-args
+  "BlockArgOpenMPOpInterface's num<Clause>BlockArgs for each clause: {clause [start count]} (omp.section's private and
+  reduction vars are its parent's: SectionOp::getPrivateVars, getReductionVars)."
+  [op]
+  (let [g (if (= "omp.section" (asm/op-name op))
+            (let [p (parent-op op)] (if p (select-keys (operand-groups p) ["private_vars" "reduction_vars"]) {}))
+            (operand-groups op))]
+    (loop [cs block-arg-clauses start 0 out {}]
+      (if-let [cl (first cs)]
+        (let [n (long (if (and (= "map" cl) (contains? no-map-block-args (asm/op-name op))) 0 (count (get g (str cl "_vars")))))]
+          (recur (rest cs) (+ start n) (assoc out cl [start n])))
+        [out start]))))
+
+(defn- verify-block-arg-interface
+  ;; OpenMPOpsInterfaces.td: BlockArgOpenMPOpInterface's verify
+  [op]
+  (let [[_ total] (clause-block-args op)
+        n (count (nth (entry-block (region-at op 0)) 2 []))]
+    (when (< n (long total)) (c/op-error op (str "expected at least " total " entry block argument(s)")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the interfaces' verifiers
+
+(defn- verify-loop-wrapper
+  ;; OpenMPDialect.cpp: LoopWrapperInterface::verifyImpl (verifyWithRegions)
+  [op]
+  (let [os (region-ops op 0)]
+    (cond
+      (not (and (has-trait? op "::mlir::OpTrait::NoTerminator") (has-trait? op "::mlir::OpTrait::SingleBlock")))
+      (c/op-error op "loop wrapper must also have the `NoTerminator` and `SingleBlock` traits")
+      (not= 1 (count (asm/op-regions op))) (c/op-error op "loop wrapper does not contain exactly one region")
+      (not= 1 (count os)) (c/op-error op "loop wrapper does not contain exactly one nested op")
+      (not (or (= "omp.loop_nest" (asm/op-name (first os))) (loop-wrapper? (first os))))
+      (c/op-error op "nested in loop wrapper is not another loop wrapper or `omp.loop_nest`"))))
+
+(defn- verify-composable
+  ;; OpenMPDialect.cpp: ComposableOpInterface::verifyImpl (verifyWithRegions); the combined op's dominance checks ("nested
+  ;; combined child op is part of a loop", "... doesn't unconditionally execute") are not ported
+  [op]
+  (cond
+    (not= 1 (count (asm/op-regions op))) (c/op-error op "composable ops must have a single region")
+    (and (composite? op) (not (or (loop-wrapper? op) (= "omp.parallel" (asm/op-name op)))))
+    (c/op-error op "non-loop wrapper cannot be composite")
+    (combined? op)
+    (when (> (count (filter #(or (composable? %) (loop-wrapper? %)) (region-ops op 0))) 1)
+      (c/op-error op "multiple eligible child ops found in combined op"))))
+
+(defn- implicit-terminator
+  ;; mlir/include/mlir/IR/OpDefinition.h: SingleBlockImplicitTerminator<T>::Impl::verifyRegionTrait; an empty region is fine
+  [op ^String tname]
+  (some (fn [r] (when-let [t (last (drop 3 (entry-block r)))]
+                  (when-not (= tname (asm/op-name t))
+                    (c/op-error op (str "expects regions to end with '" tname "', found '" (asm/op-name t) "'")))))
+        (asm/op-regions op)))
+
+(defn- region-traits
+  "The op's interfaces with verifyWithRegions and its region traits, in its traits' order (verifyRegionTraits)."
+  [op]
+  (some (fn [t]
+          (let [n ^String (:name t)]
+            (cond
+              (= n "::mlir::omp::ComposableOpInterface::Trait") (verify-composable op)
+              (= n "::mlir::omp::LoopWrapperInterface::Trait") (verify-loop-wrapper op)
+              (= n "::mlir::OpTrait::SingleBlockImplicitTerminator<YieldOp>::Impl") (implicit-terminator op "omp.yield")
+              (= n "::mlir::OpTrait::SingleBlockImplicitTerminator<TerminatorOp>::Impl") (implicit-terminator op "omp.terminator")
+              :else nil)))
+        (:traits (asm/op-def (asm/op-name op)))))
+
+(defn- ods-constraints
+  ;; the part of ODS's verifyInvariantsImpl (OpInvariants, mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp) c/verify-ods leaves
+  ;; out that omp's ops use: the attributes' constraints I64ArrayAttr, IntPositive and IntMinValue<N>, omp.iterator's result
+  ;; type, the regions' SizedRegion<N> and MaxSizedRegion<N>, in that order
+  [op]
+  (let [d (asm/op-def (asm/op-name op))
+        attr-error (fn [nm summary] (c/op-error op (str "attribute '" nm "' failed to satisfy constraint: " summary)))]
+    (or (some (fn [{:keys [name constraint]}]
+                (let [v (c/int-value (c/get-attr op name))]
+                  (cond
+                    (re-find #"[<\s]I64ArrayAttr" constraint) (i64-array-constraint op name)
+                    (and v (.contains ^String constraint "[IntPositive]") (<= (long v) 0))
+                    (attr-error name "64-bit signless integer attribute whose value is positive")
+                    (re-find #"^(OptionalAttr<)?StrAttr>?$" constraint)
+                    (let [a (c/get-attr op name)] (when (and (some? a) (not (string? a))) (attr-error name "string attribute")))
+                    :else
+                    (when-let [[_ n] (re-find #"\[IntMinValue<(\d+)>\]" constraint)]
+                      (when (and v (< (long v) (Long/parseLong n)))
+                        (attr-error name (str "64-bit signless integer attribute whose minimum value is " n)))))))
+              (:attributes d))
+        (when (= "omp.iterator" (asm/op-name op))
+          (let [rt (first (asm/op-result-types op))]
+            (when (and rt (not (and (seq? rt) (= 'dialect-type (first rt)) (= "omp" (second rt)) (= "iterated" (nth rt 2 nil)))))
+              (c/op-error op (str "result #0 must be OpenMP iterator-produced list handle, but got " (quoted rt))))))
+        (some (fn [[i {:keys [name constraint]}]]
+                (let [nb (count (rest (region-at op i)))
+                      fail (fn [summary] (c/op-error op (str "region #" i " ('" name "') failed to verify constraint: " summary)))]
+                  (if-let [[_ n] (re-find #"^MaxSizedRegion<(\d+)>" constraint)]
+                    (when (> nb (Long/parseLong n)) (fail (str "region with at most " n " blocks")))
+                    (when-let [[_ n] (re-find #"^SizedRegion<(\d+)>" constraint)]
+                      (when (not= nb (Long/parseLong n)) (fail (str "region with " n " blocks")))))))
+              (map-indexed vector (:regions d)))
+        ;; the PredOpTraits AllTypesMatch<[...]>: each name's types (an operand group's, a result's)
+        (let [groups (operand-groups op) rnames (mapv :name (:results d)) rtypes (vec (asm/op-result-types op))]
+          (some (fn [t]
+                  (when-let [[_ names] (re-find #"^AllTypesMatch<\[(.*)\]>$" (str (:def t)))]
+                    (let [ns (map second (re-seq #"\"([^\"]+)\"" names))
+                          types (map (fn [n] (if (contains? groups n) (mapv second (get groups n))
+                                                 (let [i (.indexOf ^java.util.List rnames n)] (when (>= i 0) [(nth rtypes i nil)]))))
+                                     ns)]
+                      (when (and (every? some? types) (not (apply = types)))
+                        (c/op-error op (str "failed to verify that " (:summary t)))))))
+                (:traits d))))))
+
+(def ^:private omp-class-names
+  (delay (into {} (for [[nm d] (:op-index (asm/ods)) :when (.startsWith ^String nm "omp.")] [(:cpp-class d) nm]))))
+
+(defn- parent-traits
+  ;; mlir/include/mlir/IR/OpDefinition.h: HasParent<...>::Impl::verifyTrait, HasAncestor<...>::Impl::verifyTrait
+  [op t]
+  (when-let [[_ kind classes] (re-find #"^::mlir::OpTrait::(HasParent|HasAncestor)<(.*)>::Impl$" (str (:name t)))]
+    (when (known?)
+      (let [names (mapv #(get @omp-class-names (.trim ^String %) %) (.split ^String classes ","))
+            ok (if (= "HasParent" kind)
+                 (contains? (set names) (some-> (parent-op op) asm/op-name))
+                 (some #(contains? (set names) (asm/op-name %)) (ancestors-of op)))]
+        (when-not ok
+          (c/op-error op (str (if (= "HasParent" kind) "expects parent op " "expects ancestor op ")
+                              (if (= 1 (count names)) "'" "to be one of '") (apply str (interpose ", " names)) "'")))))))
+
+(defn- single-block
+  ;; mlir/include/mlir/IR/OpDefinition.h: SingleBlock<T>::verifyTrait
+  [op]
+  (some (fn [[i r]]
+          (let [blks (rest r)]
+            (cond (empty? blks) nil
+                  (> (count blks) 1) (c/op-error op (str "expects region #" i " to have 0 or 1 blocks"))
+                  (and (not (has-trait? op "::mlir::OpTrait::NoTerminator")) (empty? (drop 3 (first blks))))
+                  (c/op-error op "expects a non-empty block"))))
+        (map-indexed vector (asm/op-regions op))))
+
+(defn- pre-traits
+  "ODS's constraints ported here, then the traits and interfaces whose verify runs before the regions, in the traits'
+  order (verifyTraits)."
+  [op]
+  (or (ods-constraints op)
+      (some (fn [t]
+              (case (:name t)
+                "::mlir::OpTrait::SingleBlock" (single-block op)
+                "::mlir::omp::BlockArgOpenMPOpInterface::Trait" (verify-block-arg-interface op)
+                (parent-traits op t)))
+            (:traits (asm/op-def (asm/op-name op))))))
+
+;; the atomic ops (AtomicInterfaces.td's verifyCommon, verifyRegionsCommon, verifyOperator and the ops' own)
+
+(defn- pointee
+  "PointerLikeType::getElementType: a memref's element type (OpenMPDialect.cpp's MemRefPointerLikeModel); nil for
+  !llvm.ptr (opaque) and the rest."
+  [t]
+  (when (and (seq? t) (= 'memref (first t))) (nth t 2)))
+
+(defn- pointer-like?
+  "The type implements omp's PointerLikeType: memref (MemRefPointerLikeModel) and !llvm.ptr (LLVMPointerPointerLikeModel),
+  attached in OpenMPDialect::initialize."
+  [t]
+  (or (and (seq? t) (= 'memref (first t)))
+      (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t)) (= "ptr" (nth t 2 nil)))))
+
+(defn- omp-version
+  ;; `getParentOfType<ModuleOp>()`'s omp.version (VersionAttr), 50 by default
+  [op]
+  (or (when-let [m (parent-of-type op "builtin.module")]
+        (let [a (c/get-attr m "omp.version")] (when (seq? a) (:version (nth a 3 nil)))))
+      50))
+
+(defn- region-arg-types [op] (when-let [blk (entry-block (region-at op 0))] (mapv second (nth blk 2))))
+
+(defn- verify-update-common
+  ;; AtomicUpdateOpInterface's and AtomicCompareOpInterface's verifyCommon
+  [op]
+  (let [args (region-arg-types op) elt (pointee (first (asm/op-operand-types op)))]
+    (cond (not= 1 (count args)) "the region must accept exactly one argument"
+          (and elt (not= elt (first args)))
+          "the type of the operand must be a pointer type whose element type is the same as that of the region argument")))
+
+(defn- verify-update-regions-common
+  ;; AtomicUpdateOpInterface's verifyRegionsCommon
+  [op]
+  (let [t (last (drop 3 (entry-block (region-at op 0)))) args (region-arg-types op)]
+    (when t
+      (cond (not= 1 (count (nth t 3))) "only updated value must be returned"
+            (not= (first (asm/op-operand-types t)) (first args)) "input and yielded value must have the same type"))))
+
+(defn- verify-atomic-read
+  ;; AtomicReadOpInterface's verifyCommon, AtomicReadOp::verify
+  [op]
+  (let [[x v] (value-keys (mapv vector (nth op 3) (repeat nil) (or (operand-values op) (repeat nil))))
+        mo (enum-case (c/get-attr op "memory_order"))]
+    (or (when (= x v) "read and write must not be to the same location for atomic reads")
+        (when (= "release" mo) "memory-order must not be release for atomic reads")
+        (when (and (= "acq_rel" mo) (< (long (omp-version op)) 51)) "memory-order must not be acq_rel for atomic reads")
+        (verify-synchronization-hint op "hint"))))
+
+(defn- verify-atomic-write
+  ;; AtomicWriteOpInterface's verifyCommon, AtomicWriteOp::verify
+  [op]
+  (let [[xt et] (asm/op-operand-types op) elt (pointee xt) mo (enum-case (c/get-attr op "memory_order"))]
+    (or (when (and elt (not= elt et)) "address must dereference to value type")
+        (when (= "acquire" mo) "memory-order must not be acquire for atomic writes")
+        (when (and (= "acq_rel" mo) (< (long (omp-version op)) 51)) "memory-order must not be acq_rel for atomic writes")
+        (verify-synchronization-hint op "hint"))))
+
+(defn- verify-atomic-update
+  ;; AtomicUpdateOp::verify
+  [op]
+  (let [mo (enum-case (c/get-attr op "memory_order"))]
+    (or (verify-update-common op)
+        (when (and (contains? #{"acq_rel" "acquire"} mo) (< (long (omp-version op)) 51))
+          "memory-order must not be acq_rel or acquire for atomic updates")
+        (verify-synchronization-hint op "hint"))))
+
+(defn- x-key "The op's first operand (`x`) by value identity." [o]
+  (let [v (first (operand-values o))] (if v (first v) (first (nth o 3)))))
+
+(defn- atomic-capture-regions
+  ;; AtomicCaptureOp::verifyRegions (AtomicCaptureOpInterface's verifyRegionsCommon: its errors at the region's ops)
+  [op]
+  (let [ops (vec (drop 3 (entry-block (region-at op 0))))]
+    (if (not= 3 (count ops))
+      "expected three operations in atomic.capture region (one terminator, and two atomic ops)"
+      (let [[a b] ops na (asm/op-name a) nb (asm/op-name b)
+            read? #(= "omp.atomic.read" %) update? #(= "omp.atomic.update" %) write? #(= "omp.atomic.write" %)]
+        (cond
+          (not (or (and (update? na) (read? nb)) (and (read? na) (update? nb)) (and (read? na) (write? nb))))
+          "invalid sequence of operations in the capture region"
+          (and (update? na) (read? nb) (not= (x-key a) (x-key b))) "updated variable in atomic.update must be captured in second operation"
+          (and (read? na) (not (read? nb)) (not= (x-key a) (x-key b))) "captured variable in atomic.read must be updated in second operation"
+          (or (c/has-attr? a "hint") (c/has-attr? b "hint"))
+          (c/op-error op "operations inside capture region must not have hint clause")
+          (or (c/has-attr? a "memory_order") (c/has-attr? b "memory_order"))
+          (c/op-error op "operations inside capture region must not have memory_order clause"))))))
+
+;; arith's CmpIPredicate and CmpFPredicate cases by value (stringifyCmpIPredicate, stringifyCmpFPredicate); LLVM's
+;; ICmpPredicate and FCmpPredicate number them alike
+(def ^:private cmpi-predicates ["eq" "ne" "slt" "sle" "sgt" "sge" "ult" "ule" "ugt" "uge"])
+(def ^:private cmpf-predicates ["false" "oeq" "ogt" "oge" "olt" "ole" "one" "ord" "ueq" "ugt" "uge" "ult" "ule" "une" "uno" "true"])
+
+(defn- atomic-compare-verify
+  ;; AtomicCompareOp::verify (verifyCommon; an empty region's argument count is not asked)
+  [op]
+  (or (when (entry-block (region-at op 0)) (verify-update-common op))
+      (verify-synchronization-hint op "hint")))
+
+(defn- atomic-compare-regions
+  ;; AtomicCompareOp::verifyRegions (AtomicCompareOpInterface's verifyRegionsCommon, verifyOperator)
+  [op]
+  (let [blk (entry-block (region-at op 0)) ops (drop 3 blk)]
+    (or (cond (nil? blk) "region for atomic compare must not be empty"
+              (empty? ops) "region body for atomic compare must not be empty"
+              (< (count ops) 2) "region must contain a comparison operation")
+        ;; verifyOperator: the first comparison's predicate
+        (if-let [o (first (filter #(contains? #{"arith.cmpi" "llvm.icmp" "arith.cmpf" "llvm.fcmp" "fir.cmpc"} (asm/op-name %)) ops))]
+          (let [nm (asm/op-name o) p (c/int-value (c/get-attr o "predicate"))]
+            (case nm
+              ("arith.cmpi" "llvm.icmp")
+              (when-let [pn (when p (get cmpi-predicates (int p)))]
+                (when-not (contains? #{"eq" "slt" "sgt"} pn)
+                  (str "unsupported comparison operator '" pn "' in atomic compare region, supported operators are: eq, slt, sgt")))
+              ("arith.cmpf" "llvm.fcmp")
+              (when-let [pn (when p (get cmpf-predicates (int p)))]
+                (when-not (contains? #{"oeq" "ogt" "olt"} pn)
+                  (str "unsupported comparison operator '" pn "' in atomic compare region, supported operators are: oeq, ogt, olt")))
+              (when-let [pn (when p (get cmpf-predicates (int p)))]
+                (when-not (= "oeq" pn)
+                  (str "unsupported comparison operator '" pn "' in atomic compare region for complex type, only 'oeq' is supported")))))
+          "atomic compare region must contain a comparison operation (arith.cmpi, arith.cmpf, llvm.icmp, llvm.fcmp, or fir.cmpc)")
+        (when-not (= "omp.yield" (some-> (last ops) asm/op-name)) (c/op-error op "region must be terminated with omp.yield")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the loop transformations: OpenMPDialect.cpp's decodeCli, NewCliOp::verify, TileOp::verify with checkApplyeesNesting,
+;; FuseOp::verify; OpenMPOpsInterfaces.td's LoopTransformationInterface (isApplyee, isGeneratee)
+
+(def ^:private cli-roles
+  "Each LoopTransformationInterface op's getApplyeesODSOperandIndexAndLength and getGenerateesODSOperandIndexAndLength, as
+  its ODS operands (CanonicalLoopOp: no applyees, `cli` generated; the unroll ops: `applyee`, no generatees)."
+  {"omp.canonical_loop" {:generatees "cli"}
+   "omp.unroll_heuristic" {:applyees "applyee"}
+   "omp.unroll_partial" {:applyees "applyee"}
+   "omp.tile" {:applyees "applyees" :generatees "generatees"}
+   "omp.fuse" {:applyees "applyees" :generatees "generatees"}})
+
+(defn- cli-uses
+  "Value::getUses of a CLI value, each [role owner] (role :generatee or :applyee: isGeneratee, then isApplyee, of the
+  operand), an owner that uses it twice twice."
+  [v]
+  (for [u (users-of v)
+        :let [roles (get cli-roles (asm/op-name u)) groups (operand-groups u)]
+        [role k] [[:generatee :generatees] [:applyee :applyees]]
+        :when (get roles k)
+        x (get groups (get roles k))
+        :when (= (first v) (first (nth x 2)))]
+    [role u]))
+
+(defn- decode-cli
+  "decodeCli: the CLI's generator's and consumer's owners {:gen op :cons op} (nil each when none, or the value unresolved)."
+  [v]
+  (when v
+    (let [us (cli-uses v)]
+      {:gen (some (fn [[r u]] (when (= :generatee r) u)) us)
+       :cons (some (fn [[r u]] (when (= :applyee r) u)) us)})))
+
+(defn- new-cli-verify
+  ;; NewCliOp::verify: the CLI used by at most one generator and one consumer, and a consumed CLI generated
+  [op]
+  (when (known?)
+    (let [v (first (.get ^IdentityHashMap (:results (context)) op))]
+      (when v
+        (loop [us (cli-uses v) gen nil cons nil]
+          (if-let [[r u] (first us)]
+            (case r
+              :generatee (if gen (c/op-error op "CLI must have at most one generator") (recur (rest us) u cons))
+              :applyee (if cons (c/op-error op "CLI must have at most one consumer") (recur (rest us) gen u)))
+            (when (and cons (not gen)) (c/op-error op "CLI has no generator"))))))))
+
+(defn- induction-var "CanonicalLoopOp::getInductionVar: its region's argument 0." [loop-op]
+  (first (block-args (entry-block (region-at loop-op 0)))))
+
+(defn- check-applyees-nesting
+  ;; checkApplyeesNesting(TileOp)
+  [op]
+  (when (known?)
+    (let [gens (mapv #(:gen (decode-cli %)) (var-values op "applyees"))]
+      (if (some nil? gens)
+        (c/op-error op "applyee CLI has no generator")
+        (let [loops (mapv #(when (= "omp.canonical_loop" (asm/op-name %)) %) gens)]
+          ;; FIXME: We currently can only verify non-rectangularity and perfect nest of omp.canonical_loop.
+          (when (every? some? loops)
+            (loop [i 1 parent-ivs #{}]
+              (when (< i (count loops))
+                (let [parent (nth loops (dec i)) lp (nth loops i)
+                      parent-ivs (if-let [iv (first (induction-var parent))] (conj parent-ivs iv) parent-ivs)
+                      trip (first (first (operand-values lp)))]
+                  (cond
+                    (not (identical? parent (parent-op lp)))
+                    (c/op-error op "tiled loop nest must be nested within each other")
+                    ;; the parent's body only the nested loop and omp.terminator
+                    (not (let [r (region-at parent 0)]
+                           (and (= 1 (count (rest r)))
+                                (let [ops (drop 3 (second r))]
+                                  (and (identical? lp (first ops)) (= "omp.terminator" (some-> (second ops) asm/op-name))
+                                       (= 2 (count ops)))))))
+                    (c/op-error op "tiled loop nest must be perfectly nested")
+                    (and trip (contains? parent-ivs trip))
+                    (c/op-error op "tiled loop nest must be rectangular")
+                    :else (recur (inc i) parent-ivs)))))))))))
+
+(defn- tile-verify
+  ;; TileOp::verify
+  [op]
+  (let [groups (operand-groups op)
+        na (count (get groups "applyees")) ns (count (get groups "sizes")) ng (count (get groups "generatees"))]
+    (cond
+      (zero? na) (c/op-error op "must apply to at least one loop")
+      (not= ns na) (c/op-error op "there must be one tile size for each applyee")
+      (and (pos? ng) (not= (* 2 ns) ng)) (c/op-error op "expecting two times the number of generatees than applyees")
+      :else (check-applyees-nesting op))))
+
+(defn- fuse-verify
+  ;; FuseOp::verify
+  [op]
+  (let [groups (operand-groups op)
+        na (count (get groups "applyees")) ng (count (get groups "generatees"))
+        first-v (c/int-value (c/get-attr op "first")) count-v (c/int-value (c/get-attr op "count"))]
+    (or
+     (when (< na 2) (c/op-error op "must apply to at least two loops"))
+     (if (and first-v count-v)
+       (cond
+         ;; (unsigned)(first + count - 1) > getApplyees().size()
+         (> (Long/compareUnsigned (bit-and (+ (long first-v) (long count-v) -1) 0xffffffff) na) 0)
+         (c/op-error op "the numbers of applyees must be at least first minus one plus count attributes")
+         (and (pos? ng) (not= ng (- (+ na 1) (long count-v))))
+         (c/op-error op "the number of generatees must be the number of aplyees plus one minus count")
+         :else nil)
+       (when (and (pos? ng) (not= 1 ng))
+         (c/op-error op "in a complete fuse the number of generatees must be exactly 1")))
+     (when (known?)
+       (some (fn [v]
+               (let [g (:gen (decode-cli v))]
+                 (cond (nil? g) (c/op-error op "applyee CLI has no generator")
+                       (not= "omp.canonical_loop" (asm/op-name g))
+                       (c/op-error op "currently only supports omp.canonical_loop as applyee")
+                       :else nil)))
+             (var-values op "applyees"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the ops: [verify() verifyRegions()] each
+
+(defn- wrapper-composite-regions
+  ;; WsloopOp::verifyRegions, TaskloopWrapperOp::verifyRegions
+  [op]
+  (if-let [nested (nested-wrapper op)]
+    (cond (not (composite? op)) "'omp.composite' attribute missing from composite wrapper"
+          (not= "omp.simd" (asm/op-name nested)) "only supported nested wrapper is 'omp.simd'")
+    (when (composite? op) "'omp.composite' attribute present in non-composite wrapper")))
+
+(defn- parallel-regions
+  ;; ParallelOp::verifyRegions
+  [op]
+  (let [os (region-ops op 0)
+        dists (filter #(= "omp.distribute" (asm/op-name %)) os)]
+    (cond
+      (> (count dists) 1) "multiple 'omp.distribute' nested inside of 'omp.parallel'"
+      (= 1 (count dists))
+      (if-not (composite? op)
+        "'omp.composite' attribute missing from composite operation"
+        (some (fn [o] (when (and (not (identical? o (first dists))) (omp-op? o)
+                                 (not (asm/op-has-trait? (asm/op-name o) "::mlir::OpTrait::IsTerminator")))
+                        (str "unexpected OpenMP operation inside of composite 'omp.parallel': " (asm/op-name o))))
+              os))
+      (composite? op) "'omp.composite' attribute present in non-composite operation")))
+
+(defn- teams-verify
+  ;; TeamsOp::verify
+  [op]
+  (let [parent (parent-op op)
+        parent-target (when (= "omp.target" (some-> parent asm/op-name)) parent)]
+    (or (when (and (known?) (not parent-target) (some omp-op? (ancestors-of op)))
+          "expected to be nested inside of omp.target or not nested in any OpenMP dialect operations")
+        (verify-num-teams-clause op)
+        (when (and parent-target (= "spmd_no_loop" (enum-case (c/get-attr parent-target "kernel_type")))
+                   (or (seq (vars op "num_teams_lower")) (seq (vars op "num_teams_upper_vars"))))
+          (c/op-error op "'num_teams' not allowed in SPMD-no-loop kernels"))
+        (verify-allocate op)
+        (verify-dyn-groupprivate op)
+        (verify-private-var-list op)
+        (verify-reduction-var-list op))))
+
+(defn- simd-verify
+  ;; SimdOp::verify
+  [op]
+  (let [simdlen (c/int-value (c/get-attr op "simdlen")) safelen (c/int-value (c/get-attr op "safelen"))
+        leaf (loop-wrapper? (parent-op op))]
+    (or (when (and simdlen safelen (> (long simdlen) (long safelen)))
+          (c/op-error op "simdlen clause and safelen clause are both present, but the simdlen value is not less than or equal to safelen value"))
+        (verify-aligned-clause op)
+        (verify-nontemporal-clause op)
+        (verify-linear-modifiers op false)
+        (when (and (not (composite? op)) leaf) "'omp.composite' attribute missing from composite wrapper")
+        (when (and (composite? op) (known?) (not leaf)) "'omp.composite' attribute present in non-composite wrapper")
+        (when (known?)
+          (some (fn [sym] (let [p (lookup-symbol op sym)]
+                            (cond (not (and p (= "omp.private" (asm/op-name p)))) (str "Cannot find privatizer '" (c/attribute-text sym) "'")
+                                  (= "firstprivate" (enum-case (c/get-attr p "data_sharing_type"))) "FIRSTPRIVATE cannot be used with SIMD")))
+                (let [s (c/get-attr op "private_syms")] (when (vector? s) s))))
+        (verify-private-var-list op)
+        (verify-linear-types op))))
+
+(defn- distribute-regions
+  ;; DistributeOp::verifyRegions
+  [op]
+  (if-let [nested (nested-wrapper op)]
+    (cond (not (composite? op)) "'omp.composite' attribute missing from composite wrapper"
+          (= "omp.wsloop" (asm/op-name nested))
+          (let [p (parent-op op)]
+            (when (and (known?) (not (and p (= "omp.parallel" (asm/op-name p)) (composite? p))))
+              "an 'omp.wsloop' nested wrapper is only allowed when a composite 'omp.parallel' is the direct parent"))
+          (not= "omp.simd" (asm/op-name nested)) "only supported nested wrappers are 'omp.simd' and 'omp.wsloop'")
+    (when (composite? op) "'omp.composite' attribute present in non-composite wrapper")))
+
+(defn- find-captured-op
+  ;; ComposableOpInterface::findCapturedOp
+  [op]
+  (cond
+    (loop-wrapper? op) (wrapped-loop op)
+    (not (or (combined? op) (composite? op))) op
+    :else (if-let [r (some (fn [o] (cond (loop-wrapper? o) [(wrapped-loop o)] (composable? o) [(find-captured-op o)] :else nil))
+                           (region-ops op 0))]
+            (first r)
+            op)))
+
+(defn- captured [op] (find-captured-op op))
+
+(defn- gather-wrappers
+  ;; LoopNestOp::gatherWrappers: the loop's wrappers from the innermost out
+  [loop-op]
+  (take-while loop-wrapper? (ancestors-of loop-op)))
+
+(defn- host-eval-trip-count?
+  ;; TargetOp::hasHostEvalTripCount
+  [op]
+  (let [mode (enum-case (c/get-attr op "kernel_type"))]
+    (cond
+      (contains? #{"spmd" "spmd_no_loop"} mode) true
+      (= "bare" mode) false
+      :else
+      (let [cap (captured op)]
+        (boolean
+          (when (and cap (= "omp.loop_nest" (asm/op-name cap)))
+            (let [ws (gather-wrappers cap)
+                  ws (if (= "omp.simd" (some-> (first ws) asm/op-name)) (rest ws) ws)]
+              (when (and (= 1 (count ws)) (= "omp.distribute" (asm/op-name (first ws))))
+                (let [p (parent-op (first ws))]
+                  (and p (= "omp.teams" (asm/op-name p)) (identical? op (parent-op p))))))))))))
+
+(defn- target-verify
+  ;; TargetOp::verify
+  [op]
+  (or (when (and (= "bare" (enum-case (c/get-attr op "kernel_type"))) (not (combined? op)))
+        (c/op-error op "bare kernel requires 'omp.combined'"))
+      (verify-depend-var-list op)
+      (verify-map-info-defined-args op "has_device_addr" "has_device_addr_vars")
+      (verify-map-clause op)
+      (verify-dyn-groupprivate op)
+      (verify-private-var-list op)
+      (let [pm (c/array-values (c/get-attr op "private_maps"))]
+        (when (and pm (not= (count pm) (count (vars op "private_vars"))))
+          "sizes of `private` operand range and `private_maps` attribute mismatch"))))
+
+(defn- target-regions
+  ;; TargetOp::verifyRegions
+  [op]
+  (let [mode (enum-case (c/get-attr op "kernel_type"))
+        teams (filter #(= "omp.teams" (asm/op-name %)) (region-ops op 0))]
+    (or (cond
+          (> (count teams) 1) "target containing multiple 'omp.teams' nested ops"
+          (and (empty? teams) (= "bare" mode)) (c/op-error op "bare kernel must contain a nested 'omp.teams' operation")
+          (and (empty? teams) (= "spmd_no_loop" mode)) (c/op-error op "spmd_no_loop kernel must contain a nested 'omp.teams' operation"))
+        (when (known?)
+          (let [cap (captured op)]
+            (or
+              (when (and (contains? #{"spmd" "spmd_no_loop"} mode) (not (and cap (= "omp.loop_nest" (asm/op-name cap)))))
+                (c/op-error op "SPMD kernel must capture an 'omp.loop_nest' operation"))
+              (let [device? (true? (some #(c/get-attr % "omp.is_target_device") (filter #(= "builtin.module" (asm/op-name %)) (ancestors-of op))))
+                    [m] (clause-block-args op)
+                    [start n] (get m "host_eval")
+                    hargs (vec (take n (drop start (block-args (entry-block (region-at op 0))))))
+                    trip? (host-eval-trip-count? op)
+                    hids (set (map first hargs))
+                    in? (fn [v group] (some #(= (first v) (some-> % first)) group))]
+                (or (some (fn [a]
+                            (some (fn [u]
+                                    (case (asm/op-name u)
+                                      "omp.teams" (when-not (or (in? a (var-values u "num_teams_lower")) (in? a (var-values u "num_teams_upper_vars"))
+                                                                (in? a (var-values u "thread_limit_vars")))
+                                                    (c/op-error op "host_eval argument only legal as 'num_teams' and 'thread_limit' in 'omp.teams'"))
+                                      "omp.parallel" (when-not (in? a (var-values u "num_threads_vars"))
+                                                       (c/op-error op "host_eval argument only legal as 'num_threads' in 'omp.parallel'"))
+                                      "omp.loop_nest" (when-not (and trip? (or (in? a (var-values u "loop_lower_bounds")) (in? a (var-values u "loop_upper_bounds"))
+                                                                               (in? a (var-values u "loop_steps"))))
+                                                        (c/op-error op "host_eval argument only legal as loop bounds and steps in 'omp.loop_nest' when trip count must be evaluated in the host"))
+                                      (c/op-error op (str "host_eval argument illegal use in '" (asm/op-name u) "' operation"))))
+                                  (users-of a)))
+                          hargs)
+                    (when (and trip? (not device?) cap (= "omp.loop_nest" (asm/op-name cap)))
+                      (when (some #(not (contains? hids (some-> % first)))
+                                  (concat (var-values cap "loop_lower_bounds") (var-values cap "loop_upper_bounds") (var-values cap "loop_steps")))
+                        (c/op-error op "nested 'omp.loop_nest' bounds expected to be host-evaluated")))))))))))
+
+(defn- target-data-verify
+  ;; TargetDataOp::verify
+  [op]
+  (or (when (every? #(empty? (vars op %)) ["map_vars" "map_iterated" "use_device_ptr_vars" "use_device_addr_vars"])
+        "At least one of map, use_device_ptr_vars, or use_device_addr_vars operand must be present")
+      (verify-map-info-defined-args op "use_device_ptr" "use_device_ptr_vars")
+      (verify-map-info-defined-args op "use_device_addr" "use_device_addr_vars")
+      (verify-map-clause op)))
+
+(defn- target-motion-verify
+  ;; TargetEnterDataOp::verify, TargetExitDataOp::verify, TargetUpdateOp::verify
+  [op]
+  (or (verify-depend-var-list op) (verify-map-clause op)))
+
+(defn- map-info-verify
+  ;; MapInfoOp::verify
+  [op]
+  (or (when-let [m (c/get-attr op "mapper_id")]
+        (when (and (known?) (not= "omp.declare_mapper" (some-> (lookup-symbol op m) asm/op-name)))
+          "invalid mapper id"))
+      (verify-map-info-defined-args op "members" "members")))
+
+(defn- declare-mapper-regions
+  ;; DeclareMapperOp::verifyRegions
+  [op]
+  (when-not (= "omp.declare_mapper.info" (some-> (last (drop 3 (entry-block (region-at op 0)))) asm/op-name))
+    (c/op-error op "expected terminator to be a DeclareMapperInfoOp")))
+
+(defn- yields "The omp.yield ops of a region (Region::getOps<YieldOp>)." [r]
+  (for [blk (rest r) o (drop 3 blk) :when (= "omp.yield" (asm/op-name o))] o))
+
+(defn- declare-reduction-regions
+  ;; DeclareReductionOp::verifyRegions
+  [op]
+  (let [t (c/get-attr op "type")
+        [alloc init red atomic cleanup] (mapv #(region-at op %) (range 5))
+        bad-yield? (fn [r] (some #(let [ts (yield-types %)] (or (not= 1 (count ts)) (not= t (first ts)))) (yields r)))
+        arg-types (fn [r] (mapv second (nth (entry-block r) 2)))]
+    (or (when (and (entry-block alloc) (bad-yield? alloc)) (c/op-error op "expects alloc region to yield a value of the reduction type"))
+        (when-not (entry-block init) (c/op-error op "expects non-empty initializer region"))
+        (let [n (count (arg-types init))]
+          (case n
+            1 (when (entry-block alloc) (c/op-error op "expects two arguments to the initializer region when an allocation region is used"))
+            2 (when-not (entry-block alloc) (c/op-error op "expects one argument to the initializer region when no allocation region is used"))
+            (c/op-error op "expects one or two arguments to the initializer region")))
+        (when (some #(not= t %) (arg-types init)) (c/op-error op "expects initializer region argument to match the reduction type"))
+        (when (bad-yield? init) (c/op-error op "expects initializer region to yield a value of the reduction type"))
+        (when-not (entry-block red) (c/op-error op "expects non-empty reduction region"))
+        (let [ts (arg-types red)]
+          (when (or (not= 2 (count ts)) (not= (first ts) (second ts)) (not= t (first ts)))
+            (c/op-error op "expects reduction region with two arguments of the reduction type")))
+        (when (bad-yield? red) (c/op-error op "expects reduction region to yield a value of the reduction type"))
+        (when (and atomic (entry-block atomic))
+          (let [ts (arg-types atomic)]
+            (cond (or (not= 2 (count ts)) (not= (first ts) (second ts)))
+                  (c/op-error op "expects atomic reduction region with two arguments of the same type")
+                  (let [p (first ts) elt (pointee p)]
+                    (or (not (pointer-like? p)) (and elt (not= elt t))))
+                  (c/op-error op "expects atomic reduction region arguments to be accumulators containing the reduction type"))))
+        (when (and cleanup (entry-block cleanup))
+          (let [ts (arg-types cleanup)]
+            (when (or (not= 1 (count ts)) (not= t (first ts)))
+              (c/op-error op "expects cleanup region with one argument of the reduction type")))))))
+
+(defn- private-regions
+  ;; PrivateClauseOp::verifyRegions
+  [op]
+  (let [arg-type (privatizer-arg-type op)
+        [init copy dealloc] (mapv #(region-at op %) (range 3))
+        terminator-error
+        (fn [t yields-value?]
+          (when-not (seq (asm/op-successors t))
+            (if-not (= "omp.yield" (asm/op-name t))
+              "expected exit block terminator to be an `omp.yield` op."
+              (let [ts (yield-types t)]
+                (if-not yields-value?
+                  (when (seq ts) "Did not expect any values to be yielded.")
+                  (when-not (and (= 1 (count ts)) (= arg-type (first ts)))
+                    (str "Invalid yielded value. Expected type: " (quoted arg-type) ", got: "
+                         (if (empty? ts) "None" (apply str (interpose ", " (map quoted ts)))))))))))
+        region-error
+        (fn [r n ^String rname yields-value?]
+          (let [na (count (nth (entry-block r) 2))]
+            (if (not= n na)
+              (str "`" rname "`: expected " n " region arguments, got: " na)
+              (some (fn [blk] (when-let [t (last (drop 3 blk))]
+                                (when (or (asm/op-has-trait? (asm/op-name t) "::mlir::OpTrait::IsTerminator") (nil? (asm/op-def (asm/op-name t))))
+                                  (terminator-error t yields-value?))))
+                    (rest r)))))
+        ds (enum-case (c/get-attr op "data_sharing_type"))]
+    (or (some (fn [ty] (when (not= ty arg-type) (str "Region argument type mismatch: got " (quoted ty) " expected " (quoted arg-type) ".")))
+              (for [r (asm/op-regions op) blk (take 1 (rest r)) [_ ty] (nth blk 2)] ty))
+        (when (and init (entry-block init)) (region-error init 2 "init" true))
+        (when (and (= "private" ds) copy (entry-block copy)) "`private` clauses do not require a `copy` region.")
+        (when (and (= "firstprivate" ds) (not (and copy (entry-block copy)))) "`firstprivate` clauses require at least a `copy` region.")
+        (when (= "firstprivate" ds) (region-error copy 2 "copy" true))
+        (when (and dealloc (entry-block dealloc)) (region-error dealloc 1 "dealloc" false)))))
+
+(defn- task-verify
+  ;; TaskOp::verify
+  [op]
+  (or (verify-depend-var-list op) (verify-private-var-list op) (verify-reduction-var-list op "in_reduction")))
+
+(defn- taskloop-context-verify
+  ;; TaskloopContextOp::verify
+  [op]
+  (or (verify-allocate op)
+      (verify-private-var-list op)
+      (verify-reduction-var-list op)
+      (verify-reduction-var-list op "in_reduction")
+      (when (and (seq (vars op "reduction_vars")) (c/has-attr? op "nogroup"))
+        "if a reduction clause is present on the taskloop directive, the nogroup clause must not be specified")
+      (let [in (set (value-keys (get (operand-groups op) "in_reduction_vars")))]
+        (when (some in (value-keys (get (operand-groups op) "reduction_vars")))
+          "the same list item cannot appear in both a reduction and an in_reduction clause"))
+      (when (and (seq (vars op "grainsize")) (seq (vars op "num_tasks")))
+        "the grainsize clause and num_tasks clause are mutually exclusive and may not appear on the same taskloop directive")
+      (when-not (combined? op) (c/op-error op "must always contain the 'omp.combined' attribute"))))
+
+(defn- taskloop-context-regions
+  ;; TaskloopContextOp::verifyRegions (the bounds' check not ported)
+  [op]
+  (when-not (some #(= "omp.taskloop.wrapper" (asm/op-name %)) (drop 3 (entry-block (region-at op 0))))
+    (c/op-error op "expected a TaskloopWrapperOp directly nested in the region")))
+
+(defn- ordered-parent
+  ;; OpenMPDialect.cpp: verifyOrderedParent
+  [op]
+  (when (known?)
+    (let [region? (seq (asm/op-regions op))
+          lp (parent-of-type op "omp.loop_nest")]
+      (if-not lp
+        (when-not region? (c/op-error op "must be nested inside of a loop"))
+        (let [w (parent-op lp)]
+          (case (some-> w asm/op-name)
+            "omp.wsloop" (let [o (c/get-attr w "ordered") v (c/int-value o)]
+                           (cond (nil? o) (c/op-error op "the enclosing worksharing-loop region must have an ordered clause")
+                                 (and region? (not= 0 v)) (c/op-error op "the enclosing loop's ordered clause must not have a parameter present")
+                                 (and (not region?) (= 0 v)) (c/op-error op "the enclosing loop's ordered clause must have a parameter present")))
+            "omp.simd" nil
+            (c/op-error op "must be nested inside of a worksharing, simd or worksharing simd loop")))))))
+
+(defn- ordered-verify
+  ;; OrderedOp::verify
+  [op]
+  (or (ordered-parent op)
+      (when (known?)
+        (let [w (parent-of-type op "omp.wsloop")]
+          (when (or (nil? w) (not= (c/int-value (c/get-attr w "ordered")) (c/int-value (c/get-attr op "doacross_num_loops"))))
+            (c/op-error op "number of variables in depend clause does not match number of iteration variables in the doacross loop"))))))
+
+(defn- parent-in-same-dialect [op] (first (filter omp-op? (ancestors-of op))))
+
+(defn- cancel-verify
+  ;; CancelOp::verify
+  [op]
+  (when (known?)
+    (let [cct (enum-case (c/get-attr op "cancel_directive"))
+          sp (parent-in-same-dialect op)
+          spp (some-> sp parent-op)
+          is? (fn [o nm] (= nm (some-> o asm/op-name)))]
+      (cond
+        (nil? sp) (c/op-error op "Orphaned cancel construct")
+        (and (= "parallel" cct) (not (is? sp "omp.parallel"))) (c/op-error op "cancel parallel must appear inside a parallel region")
+        (= "loop" cct) (cond (not (is? spp "omp.wsloop")) (c/op-error op "cancel loop must appear inside a worksharing-loop region")
+                             (c/has-attr? spp "nowait") "A worksharing construct that is canceled must not have a nowait clause"
+                             (c/has-attr? spp "ordered") "A worksharing construct that is canceled must not have an ordered clause")
+        (= "sections" cct) (cond (not (is? spp "omp.sections")) (c/op-error op "cancel sections must appear inside a sections region")
+                                 (c/has-attr? spp "nowait") "A sections construct that is canceled must not have a nowait clause")
+        (and (= "taskgroup" cct) (not (is? sp "omp.task")) (not (is? spp "omp.taskloop.wrapper")))
+        (c/op-error op "cancel taskgroup must appear inside a task region")))))
+
+(defn- cancellation-point-verify
+  ;; CancellationPointOp::verify
+  [op]
+  (when (known?)
+    (let [cct (enum-case (c/get-attr op "cancel_directive"))
+          sp (parent-in-same-dialect op)
+          spp (some-> sp parent-op)
+          is? (fn [o nm] (= nm (some-> o asm/op-name)))]
+      (cond
+        (nil? sp) (c/op-error op "Orphaned cancellation point")
+        (and (= "parallel" cct) (not (is? sp "omp.parallel"))) (c/op-error op "cancellation point parallel must appear inside a parallel region")
+        (and (= "loop" cct) (not (is? spp "omp.wsloop"))) (c/op-error op "cancellation point loop must appear inside a worksharing-loop region")
+        (and (= "sections" cct) (not (is? sp "omp.section"))) (c/op-error op "cancellation point sections must appear inside a sections region")
+        (and (= "taskgroup" cct) (not (is? sp "omp.task")) (not (is? spp "omp.taskloop.wrapper")))
+        (c/op-error op "cancellation point taskgroup must appear inside a task region")))))
+
+(defn- scan-verify
+  ;; ScanOp::verify
+  [op]
+  (or (when (= (boolean (seq (vars op "exclusive_vars"))) (boolean (seq (vars op "inclusive_vars"))))
+        "Exactly one of EXCLUSIVE or INCLUSIVE clause is expected")
+      (when (known?)
+        (when-not (some #(when-let [p (parent-of-type op %)] (= "inscan" (enum-case (c/get-attr p "reduction_mod")))) ["omp.wsloop" "omp.simd"])
+          "SCAN directive needs to be enclosed within a parent worksharing loop construct or SIMD construct with INSCAN reduction modifier"))))
+
+(defn- alignment-verify
+  ;; OpenMPDialect.cpp: verifyAlignment
+  [^String attr]
+  (fn [op]
+    (let [a (c/int-value (c/get-attr op attr))]
+      (when (and a (not= 0 a) (not= 1 (Long/bitCount (long a))))
+        (str "ALIGN value : " a " must be power of 2")))))
+
+(defn- workdistribute-verify
+  ;; WorkdistributeOp::verify
+  [op]
+  (let [r (region-at op 0) blks (rest r)]
+    (or (when (combined? op) (c/op-error op "cannot be a non-innermost combined construct leaf"))
+        (when-not (entry-block r) (c/op-error op "region cannot be empty"))
+        (when (empty? (drop 3 (entry-block r))) (c/op-error op "region must contain a structured block"))
+        (let [n (count (filter #(= "omp.terminator" (some-> (last (drop 3 %)) asm/op-name)) blks))]
+          (cond (> n 1) (c/op-error op "region must have exactly one terminator")
+                (zero? n) (c/op-error op "region must be terminated with omp.terminator")))
+        ;; Region::walk, post-order
+        (some (fn walk [o]
+                (or (some walk (for [rr (asm/op-regions o) blk (rest rr) x (drop 3 blk)] x))
+                    (case (asm/op-name o)
+                      "omp.barrier" (c/op-error op "explicit barriers are not allowed in workdistribute region")
+                      "omp.parallel" (c/op-error op "nested parallel constructs not allowed in workdistribute")
+                      "omp.teams" (c/op-error op "nested teams constructs not allowed in workdistribute")
+                      nil)))
+              (for [blk blks o (drop 3 blk)] o))
+        (when (and (known?) (not= "omp.teams" (some-> (parent-op op) asm/op-name)))
+          (c/op-error op "workdistribute must be nested under teams")))))
+
+(defn- declare-simd-verify
+  ;; DeclareSimdOp::verify
+  [op]
+  (or (when (and (known?) (not (some-> (parent-op op) asm/op-name (asm/op-has-trait? "::mlir::FunctionOpInterface::Trait"))))
+        (c/op-error op "must be nested inside a function"))
+      (when (and (c/has-attr? op "inbranch") (c/has-attr? op "notinbranch")) (c/op-error op "cannot have both 'inbranch' and 'notinbranch'"))
+      (verify-linear-modifiers op true)
+      (verify-aligned-clause op)))
+
+(defn- taskloop-wrapper-verify
+  ;; TaskloopWrapperOp::verify
+  [op]
+  (when (and (known?) (not= "omp.taskloop.context" (some-> (parent-op op) asm/op-name)))
+    (c/op-error op "expected to be nested in a taskloop context op")))
+
+(defn- constant-int
+  "matchPattern(v, m_Constant(&IntegerAttr)) for arith.constant and llvm.mlir.constant: the value, nil otherwise."
+  [v]
+  (let [d (defining-op v)]
+    (when (and d (contains? #{"arith.constant" "llvm.mlir.constant"} (asm/op-name d)))
+      (c/int-value (c/get-attr d "value")))))
+
+(defn- iterator-verify
+  ;; IteratorOp::verify (the constant bounds of arith.constant and llvm.mlir.constant)
+  [op]
+  (let [rt (first (asm/op-result-types op))
+        elt (when (and (seq? rt) (= 'dialect-type (first rt)) (= "omp" (second rt)) (= "iterated" (nth rt 2 nil)))
+              [(:elementType (nth rt 3 nil))])
+        y (last (drop 3 (entry-block (region-at op 0))))]
+    (or (when-not elt (c/op-error op "result must be omp.iterated<entry_ty>"))
+        (when (known?)
+          (some (fn [[lb ub st]]
+                  (let [l (constant-int lb) u (constant-int ub) s (constant-int st)]
+                    (cond (and s (zero? (long s))) (c/op-error op "loop step must not be zero")
+                          (not (and l u s)) nil
+                          (and (pos? (long s)) (> (long l) (long u)))
+                          (c/op-error op "positive loop step requires lower bound to be less than or equal to upper bound")
+                          (and (neg? (long s)) (< (long l) (long u)))
+                          (c/op-error op "negative loop step requires lower bound to be greater than or equal to upper bound"))))
+                (map vector (var-values op "loop_lower_bounds") (var-values op "loop_upper_bounds") (var-values op "loop_steps"))))
+        (when-not (= "omp.yield" (some-> y asm/op-name)) (c/op-error op "region must be terminated by omp.yield"))
+        (when (not= 1 (count (nth y 3))) (c/op-error op "omp.yield in omp.iterator region must yield exactly one value"))
+        (let [yt (first (asm/op-operand-types y))]
+          (when (not= yt (first elt))
+            (c/op-error op (str "omp.iterated element type (" (quoted (first elt)) ") does not match omp.yield operand type (" (quoted yt) ")")))))))
+
+(defn- critical-symbol-uses
+  ;; CriticalOp::verifySymbolUses (SymbolTable's verification runs it after the table's ops verify; here at the op)
+  [op]
+  (when-let [n (c/get-attr op "name")]
+    (when (and (known?) (not= "omp.critical.declare" (some-> (lookup-symbol op n) asm/op-name)))
+      (c/op-error op (str "expected symbol reference " (c/attribute-text n) " to point to a critical declaration")))))
+
+(def ^:private verifiers
+  "op -> [verify() verifyRegions()]"
+  {"omp.parallel" [(fn [op] (or (verify-allocate op) (verify-private-var-list op) (verify-reduction-var-list op))) parallel-regions]
+   "omp.teams" [teams-verify nil]
+   "omp.sections" [(fn [op] (or (when (combined? op) (c/op-error op "cannot be a non-innermost combined construct leaf"))
+                                (verify-allocate op) (verify-reduction-var-list op)))
+                   (fn [op] (when (some #(not (contains? #{"omp.section" "omp.terminator"} (asm/op-name %))) (drop 3 (entry-block (region-at op 0))))
+                              (c/op-error op "expected omp.section op or terminator op inside region")))]
+   "omp.scope" [(fn [op] (or (verify-allocate op) (verify-private-var-list op) (verify-reduction-var-list op))) nil]
+   "omp.single" [(fn [op] (or (verify-allocate op) (verify-copyprivate-var-list op))) nil]
+   "omp.workshare" [(fn [op] (when (combined? op) (c/op-error op "cannot be a non-innermost combined construct leaf"))) nil]
+   "omp.workshare.loop_wrapper" [nil (fn [op] (when (or (loop-wrapper? (parent-op op)) (nested-wrapper op))
+                                                (c/op-error op "expected to be a standalone loop wrapper")))]
+   "omp.loop" [(fn [op] (or (verify-private-var-list op) (verify-reduction-var-list op)))
+               (fn [op] (when (or (loop-wrapper? (parent-op op)) (nested-wrapper op))
+                          (c/op-error op "expected to be a standalone loop wrapper")))]
+   "omp.wsloop" [(fn [op] (or (verify-linear-modifiers op false) (verify-linear-types op) (verify-private-var-list op) (verify-reduction-var-list op)))
+                 (fn [op] (let [leaf (loop-wrapper? (parent-op op))]
+                            (if (nested-wrapper op)
+                              (wrapper-composite-regions op)
+                              (cond (and (composite? op) (known?) (not leaf)) "'omp.composite' attribute present in non-composite wrapper"
+                                    (and (not (composite? op)) leaf) "'omp.composite' attribute missing from composite wrapper"))))]
+   "omp.simd" [simd-verify (fn [op] (when (nested-wrapper op) (c/op-error op "must wrap an 'omp.loop_nest' directly")))]
+   "omp.distribute" [(fn [op] (or (when (and (seq (vars op "dist_schedule_chunk_size")) (not (c/has-attr? op "dist_schedule_static")))
+                                    (c/op-error op "chunk size set without dist_schedule_static being present"))
+                                  (verify-allocate op) (verify-private-var-list op)))
+                     distribute-regions]
+   "omp.target" [target-verify target-regions]
+   "omp.target_data" [target-data-verify nil]
+   "omp.target_enter_data" [target-motion-verify nil]
+   "omp.target_exit_data" [target-motion-verify nil]
+   "omp.target_update" [target-motion-verify nil]
+   "omp.map.info" [map-info-verify nil]
+   "omp.map.bounds" [(fn [op] (when (and (empty? (vars op "extent")) (empty? (vars op "upper_bound"))) "expected extent or upperbound.")) nil]
+   "omp.declare_mapper.info" [verify-map-clause nil]
+   "omp.declare_mapper" [nil declare-mapper-regions]
+   "omp.declare_reduction" [nil declare-reduction-regions]
+   "omp.private" [nil private-regions]
+   "omp.task" [task-verify nil]
+   "omp.taskgroup" [(fn [op] (verify-reduction-var-list op "task_reduction")) nil]
+   "omp.taskloop.context" [taskloop-context-verify taskloop-context-regions]
+   "omp.taskloop.wrapper" [taskloop-wrapper-verify wrapper-composite-regions]
+   "omp.critical.declare" [(fn [op] (verify-synchronization-hint op "hint")) nil]
+   "omp.ordered" [ordered-verify nil]
+   "omp.ordered.region" [ordered-parent nil]
+   "omp.atomic.read" [verify-atomic-read nil]
+   "omp.atomic.write" [verify-atomic-write nil]
+   "omp.atomic.update" [verify-atomic-update verify-update-regions-common]
+   "omp.atomic.capture" [(fn [op] (verify-synchronization-hint op "hint")) atomic-capture-regions]
+   "omp.atomic.compare" [atomic-compare-verify atomic-compare-regions]
+   "omp.cancel" [cancel-verify nil]
+   "omp.cancellation_point" [cancellation-point-verify nil]
+   "omp.scan" [scan-verify nil]
+   "omp.allocate_dir" [(alignment-verify "align") nil]
+   "omp.alloc_shared_mem" [(alignment-verify "mem_alignment") nil]
+   "omp.free_shared_mem" [(alignment-verify "mem_alignment") nil]
+   "omp.workdistribute" [workdistribute-verify nil]
+   "omp.declare_simd" [declare-simd-verify nil]
+   "omp.iterator" [iterator-verify nil]
+   "omp.critical" [nil critical-symbol-uses]
+   "omp.new_cli" [new-cli-verify nil]
+   "omp.tile" [tile-verify nil]
+   "omp.fuse" [fuse-verify nil]})
+
+(def ^:private own-verifiers
+  ;; registered with their own verifiers in ops/omp.ae: ODS's constraints ported here go before them
+  #{"omp.loop_nest" "omp.canonical_loop" "omp.unroll_heuristic" "omp.unroll_partial"})
+
+(doseq [nm own-verifiers]
+  (let [f (:verify (.get ^java.util.Map asm/op-registry nm))]
+    (asm/register-op! nm {:verify (fn [op] (or (c/verify-ods op) (ods-constraints op) (when f (f op))
+                                               ;; LoopNestOp::verify's last check, which needs the parent
+                                               (when (and (= "omp.loop_nest" nm) (known?) (not (loop-wrapper? (parent-op op))))
+                                                 (c/op-error op "expects parent op to be a loop wrapper"))))})))
+
+;; every other omp op: :verify (ODS's checks first, c/with-ods-verify; an op written through an alias skips the rest,
+;; DECISION 633-E1-9) and :verify-regions
+(doseq [[nm _] (:op-index (asm/ods))
+        :when (and (.startsWith ^String nm "omp.") (not (contains? own-verifiers nm)))
+        :let [[pre post] (get verifiers nm)]]
+  (asm/register-op! nm {:verify (c/with-ods-verify (fn [op] (or (pre-traits op) (when pre (pre op)))))
+                        :verify-regions (fn [op] (when-not (c/written-through-alias? op) (or (region-traits op) (when post (post op)))))}))
