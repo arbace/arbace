@@ -314,9 +314,10 @@ The moves, section by section:
   P2's printer gives IR/invalid-custom-print-parse.mlir#5 MLIR's message (passes).
 None passes less, and valid has no failure: 0 false positives over 4,707 sections. Func/invalid.mlir#25 and #26 give
 FuncOp::verifyRegions's message at the func instead of the terminator (the test dialect's terminator passes its ODS check
-now): E1f's ports giving `:at` (633-M15) place them. The unit cases (`bin/repr-mlir diag test`, 77 of 77) add
-`ods-helper-errors`, `ods-property-optional` (an OptionalProp's `-1` sign-extended fails `>= 0`, as MLIR's) and
-`port-result-map`; `ods-after-refusal` takes an arm_neon op for its out-of-tier refusal (its rocdl op gives MLIR's error now).
+now): E1f's ports giving `:at` (633-M15) place them. The unit cases (`bin/repr-mlir diag test`, 78 of 78) add
+`ods-helper-errors`, `ods-property-optional` (an OptionalProp's `-1` sign-extended fails `>= 0`, as MLIR's),
+`ods-property-enum-attr-form` (an EnumPropWithAttrForm property in its attribute form, no refusal; it fails, as it must,
+with the enums left out of the conversion) and `port-result-map`; `ods-after-refusal` takes an arm_neon op for its out-of-tier refusal (its rocdl op gives MLIR's error now).
 
 K's check (re-recorded; plain run byte for byte): A 309 match, 6 refused, 5 unread; B and B2 0 false positives; the seven
 controls fail (doc/mlir/VERIFY-ODS.md §3, M3). `preds cases` and `preds test` re-recorded (PREDS.md §8: 626 leaves, 617 with
@@ -471,6 +472,16 @@ extension; OptionalProp, ArrayProp), not the attribute's integer zero-extended a
 (the test dialect's `int64_t` ones) a zero extension would have passed `-1 >= 0`. Alternatives considered: all 48 dialects at
 once (K10's option (a): 1,409 leaves, 383 of them refused by K's translator: refusals moved, not removed), and per-section hand classes for the
 refusing ops (no check at all).
+
+**DECISION 633-M17 (a declarative format's parse-time checks before its operands resolve).** A generated parser checks the
+inherent attributes as it reads its attr-dict and the types it resolves through a transformer (genParserTypeResolution,
+OpFormatGen.cpp:1700) before it resolves its operands at its end (OpFormatGen.cpp:1416-1431); the resolve stage now runs
+`verify-inherent-attrs` and `verify-format-types` for an op read by its declarative format after its regions and before its
+late operands, and `verify-properties-conversion` once the op is made, as before; a generic op and a hand-written parser
+keep all three after the operands. Dialect/Vector/invalid.mlir#234 (D5 reads it: `vector.from_elements %a, %b :
+vector<[2]xf32>` with `%b: i32`) gives MLIR's `'dest' must be fixed-length vector ...`, not `use of value '%b' expects
+different type than prior uses` (the unit case `format-types-before-operands`). Alternative considered: the checks after the
+operands for every op, as at M2 (the first error is then the resolution's, which MLIR never reaches).
 
 ## 23.1.7 against the pin
 

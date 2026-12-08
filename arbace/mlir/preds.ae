@@ -1315,6 +1315,13 @@
       (let [en (subs n 0 i) sym (subs n (+ i 2))]
         (first (for [e (:enums ctx) :when (= en (enum-cpp-name e)) c (:cases e) :when (= sym (:symbol c))] [e c]))))))
 
+(defn enum-case-value
+  "A qualified enumerator's integer (`NS::Enum::Symbol`, an absent EnumProp's default value: Properties.td's
+  DefaultValuedProp, the storage initialized to it before the predicate runs) among `enums`, mlir/ods.edn's :enums; nil
+  when no enum has it."
+  [enums ^String n]
+  (some-> (enum-case {:enums enums} (strip-ns (str/trim n))) second :value))
+
 (defn- cpp-default
   "A parameter's C++ default value (its `defaultValue`) as a value, when the table reads it: the empty string, a boolean,
   an integer, an empty container (`T()`, `T{}`, `{}`); else ::unknown."
@@ -1931,22 +1938,28 @@
   BoolAttr (:100), a string's StringAttr (:86); OptionalProp's ArrayAttr of none or one element (mlir/include/mlir/IR/
   Properties.td:631-645: nil, or the element converted); ArrayProp's ArrayAttr, each element converted (Properties.td:
   464-480), or a DenseArrayAttr's elements (IntArrayProp's); any other type (an enum: EnumProp's, EnumAttr.td:586) an
-  IntegerAttr's getZExtValue. Another attribute: throws, as the C++ conversion fails."
-  [ty a]
-  (let [ty (strip-ns (str/trim (str ty)))]
-    (if-let [[_ inner] (re-matches #"std::optional<(.*)>" ty)]
-      (cond (and (vector? a) (empty? a)) nil
-            (and (vector? a) (= 1 (count a))) (prop-interface-value inner (first a))
-            :else (bad! "not an optional property's array" a))
-      (if-let [[_ _ inner] (re-matches #"(llvm::)?ArrayRef<(.*)>" ty)]
-        (cond (vector? a) (mapv #(prop-interface-value inner %) a)
-              (= "mlir::DenseArrayAttr" (attr-class a)) (vec (dense-array-as-array-ref a))
-              :else (bad! "not an array property's attribute" a))
-        (cond
-          (#{"int64_t" "int32_t" "int16_t" "int8_t" "int"} ty) (apint-sext (int-attr-get-value a))
-          (= "bool" ty) (bool-attr-get-value a)
-          (#{"std::string" "llvm::StringRef" "StringRef"} ty) (string-attr-get-value a)
-          :else (apint-zext (int-attr-get-value a)))))))
+  IntegerAttr's getZExtValue, or, given `enums` (mlir/ods.edn's :enums) and an enum interface type, the enum's attribute
+  form's value (EnumPropWithAttrForm, EnumAttr.td:631-644: `#test<enum first>`'s case). Another attribute: throws, as the
+  C++ conversion fails."
+  ([ty a] (prop-interface-value ty a nil))
+  ([ty a enums]
+   (let [ty (strip-ns (str/trim (str ty)))]
+     (if-let [[_ inner] (re-matches #"std::optional<(.*)>" ty)]
+       (cond (and (vector? a) (empty? a)) nil
+             (and (vector? a) (= 1 (count a))) (prop-interface-value inner (first a) enums)
+             :else (bad! "not an optional property's array" a))
+       (if-let [[_ _ inner] (re-matches #"(llvm::)?ArrayRef<(.*)>" ty)]
+         (cond (vector? a) (mapv #(prop-interface-value inner % enums) a)
+               (= "mlir::DenseArrayAttr" (attr-class a)) (vec (dense-array-as-array-ref a))
+               :else (bad! "not an array property's attribute" a))
+         (cond
+           (#{"int64_t" "int32_t" "int16_t" "int8_t" "int"} ty) (apint-sext (int-attr-get-value a))
+           (= "bool" ty) (bool-attr-get-value a)
+           (#{"std::string" "llvm::StringRef" "StringRef"} ty) (string-attr-get-value a)
+           (= "mlir::IntegerAttr" (attr-class a)) (apint-zext (int-attr-get-value a))
+           :else (if-let [e (first (filter #(= ty (enum-cpp-name %)) enums))]
+                   (enum-param-value (dialect-param a "value") (into {} (map (juxt :string :value)) (:cases e)))
+                   (apint-zext (int-attr-get-value a)))))))))
 
 (defn leaf-binding
   "How a leaf takes its value: [:op 'op] when its expression tests an op (`op`), [KIND SYMBOL TYPE] for its one free
@@ -2106,12 +2119,18 @@
 (defn corpus-sections
   "The passing sections of the read level (test/mlir/read-results.edn's :pass) as [[ID TEXT] ...]: a corpus section by its
   window in test/mlir/corpus-tier.tsv under `test-dir` (the pinned mlir/test), a sample (`samples/read-samples.mlir#N`)
-  by repr/mlir's split of `samples`."
+  by repr/mlir's split of `samples`. The rows of the read level's other corpora (a file the tier does not list: since D5,
+  core-conversion's Conversion/ files, DECISION 633-D8) are not the pool's; a tier file's section without a window is an
+  error (a stale corpus-tier.tsv)."
   [results-path tier-path test-dir samples]
-  (let [pass (set (map first (filter #(= :pass (second %)) (read-edn results-path))))
-        rows (into {} (for [line (rest (str/split-lines (slurp-text tier-path)))
+  (let [rows (into {} (for [line (rest (str/split-lines (slurp-text tier-path)))
                             :let [[f n _ a b] (str/split line #"\t")]]
                         [(str f "#" n) [f (Long/parseLong a) (Long/parseLong b)]]))
+        tier-files (set (map first (vals rows)))
+        pass (set (for [[id r] (read-edn results-path)
+                        :when (and (= :pass r)
+                                   (or (str/starts-with? id "samples/") (tier-files (str/replace id #"#[0-9]+$" ""))))]
+                    id))
         ^String stext (m/slurp-latin1 samples)
         swin (:sections (m/split stext (m/split-marker stext)))
         cache (java.util.HashMap.)

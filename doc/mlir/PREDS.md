@@ -291,7 +291,8 @@ gpu 16, xevm 12, rocdl 4, arm_sme 1 (by the first refusing op's dialect). M3 map
 the table.
 
 **The count.** 628 leaves (265 the core's): 617 by the translator, 9 by hand, 2 refused. Every operand, result and
-attribute use of the 22 dialects' ops is mapped (7,353 of 7,353). There are 9 wrappers, none refused. The first generation
+attribute use of the 22 dialects' ops is mapped (7,353 of 7,353 at e3bde2a86; 7,393 of 7,393 on mlir2-1208 53c87e7d9's
+mlir/ods.edn, D5's transform test ops using leaves the table had). There are 9 wrappers, none refused. The first generation
 with the six dialects and no other change gave 624 leaves, 78 refused (`:unknown-method` 37, `:unknown-class` 18,
 `:unbound` 10, `:parse` 8, `:unknown-function` 5).
 
@@ -338,8 +339,10 @@ methods, VectorType::Builder chains, `cloneWith`), for one section.
 IntegerAttr sign- or zero-extended by the interface type's signedness (mlir/lib/IR/ODSSupport.cpp:22-83), a bool's
 BoolAttr, a string's StringAttr; OptionalProp's ArrayAttr of none or one element (Properties.td:631-645), nil or the
 element; ArrayProp's ArrayAttr, each element converted (Properties.td:464-480), or a DenseArrayAttr's elements; any other
-interface type, an enum, EnumProp's zero-extended IntegerAttr (EnumAttr.td:586). An absent property is its default:
-OptionalProp's std::nullopt, an integer default value, an enum's flags 0; another default is a refusal. Until M3 the ODS
+interface type, an enum, EnumProp's zero-extended IntegerAttr (EnumAttr.td:586), or EnumPropWithAttrForm's attribute form
+(EnumAttr.td:631-644: `#test<enum first>`'s case; the ODS half passes mlir/ods.edn's enums, the reader reads that form since
+D5). An absent property is its default: OptionalProp's std::nullopt, an integer default value, an enum's flags 0 or its
+default case (`pr/enum-case-value`); another default is a refusal. Until M3 the ODS
 half zero-extended every property, so a negative `int64_t` property passed `$_self >= 0`.
 
 **A helper's own errors.** typesMatchAfterBufferization emits verifyCompatibleBufferType's errors through the op
@@ -361,4 +364,12 @@ answers, the 622 + 621 swapped judgments fail, and the five controls of test/mli
 control's subject is vector.scalable.extract's hand entry since the adjacent_find entry left the hand table). `cases` took
 419 s at 2.54 GiB peak (the pool, not the six dialects, makes the cost: 337 s, 2.54 GiB before the palette's additions),
 `test` 11 s at 1.2 GiB.
+
+Re-recorded on mlir2-1208 53c87e7d9 merged (the pool 102,773 values; 307 s, 2.53 GiB): the same 626 leaves and values, two
+positives now taken from sections the merged reader reads first (IR/properties.mlir#0, IR/enum-attr-roundtrip.mlir#0, the
+same texts); `preds test` unchanged.
+
+Since D5 (633-D8) test/mlir/read-results.edn also holds the core-conversion corpus's rows (Conversion/'s files, not in
+corpus-tier.tsv); the pool stays the tier's files and the samples (`corpus-sections` leaves a file the tier does not list
+out, and still fails on a tier file's section without a window).
 

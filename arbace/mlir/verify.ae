@@ -522,17 +522,28 @@
   generated parser's end), setPropertiesFromAttr on a `<{...}>` once the op is made (verify-properties-conversion,
   Parser.cpp:1604 and parseCustomOperation's); the first failure ends
   the parse at the op's name, verifyInherentAttrs' where inherent-attrs-place puts it (the dictionary a custom parser read,
-  when the attribute is written there; a generic op's name); a refusal recorded and passed."
-  [c form]
+  when the attribute is written there; a generic op's name); a refusal recorded and passed. `fs` the checks to run (all
+  three by default; a declarative format's first two run before its operands resolve: format-pre-checks)."
+  ([c form] (parse-time-ods! c form [vo/verify-inherent-attrs vo/verify-format-types vo/verify-properties-conversion]))
+  ([c form fs]
   (let [al (force (:ods-aliases c))]
-    (doseq [f [vo/verify-inherent-attrs vo/verify-format-types vo/verify-properties-conversion]]
+    (doseq [f fs]
       (let [r (f form al)]
         (cond (nil? r) nil
               (:refused r) (refused! c r :parse)
               :else (when-let [{:keys [at]} (if (identical? f vo/verify-inherent-attrs)
                                               (inherent-attrs-place (:text c) form r)
                                               {:at (:at r)})]
-                      (perror! c (pos-loc c at) (:message r))))))))
+                      (perror! c (pos-loc c at) (:message r)))))))))
+
+(defn- declarative-format?
+  "An op read by its declarative format (a custom form of an op with an assemblyFormat, no hand-written parser): its
+  generated parser checks the attr-dict's inherent attributes as it reads it and the types it resolves through a
+  transformer (genParserTypeResolution) before it resolves its operands, at its end (OpFormatGen.cpp:1416-1431, :1700)."
+  [nm form-kind]
+  (and (= :custom form-kind)
+       (let [d (asm/op-def nm)]
+         (and (:assembly-format d) (not (some #{:has-custom-assembly-format} (:flags d)))))))
 
 (def ^:private late-resolving-parsers
   "The hand-written parsers (`hasCustomAssemblyFormat`) that resolve operands after their `parseRegion`, at llvmorg-23.1.5:
@@ -628,13 +639,19 @@
             early (resolve 0 k)
             shadow (when (= :custom form-kind) (name-shadowing-parsers nm))
             rids (vec (map-indexed (fn [i r] (build-region! c st ir oid r (and shadow (shadow i)))) (:regions opts)))
+            ;; a declarative format's attr-dict and type resolution checks come before its operands resolve (queue 633 M3:
+            ;; Dialect/Vector/invalid.mlir#234, vector.from_elements' `'dest' must be fixed-length vector ...` before
+            ;; `use of value '%b' expects different type than prior uses`)
+            fmt? (and (:ods c) (declarative-format? nm form-kind))
+            _ (when fmt? (parse-time-ods! c form [vo/verify-inherent-attrs vo/verify-format-types]))
             operands (into early (resolve k (count us)))
             rvals (vec (for [[i t] (map-indexed vector outs)] (add! (:vals ir) {:result true :op oid :idx i :type t})))
             props (:props opts)]
         (updx! (:ops ir) oid assoc :succ succ :regions rids :operands operands :results rvals :props props
                :attrs (merge (when (map? props) props) (:attrs opts)))
         ;; the op made: the parse-time ODS checks (track K's), before its results are defined
-        (when (and (:ods c) (not= :implicit form-kind)) (parse-time-ods! c form))
+        (when (and (:ods c) (not= :implicit form-kind))
+          (if fmt? (parse-time-ods! c form [vo/verify-properties-conversion]) (parse-time-ods! c form)))
         ;; parseOperation: the results' definitions, at their names
         (loop [[[n k rp] & more] (result-groups (asm/op-results form)) i 0]
           (when n

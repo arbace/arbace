@@ -65,8 +65,8 @@ Each function returns nil (passes), a diagnostic `{:severity :error :at N :messa
 - `:eval`: the predicate threw;
 - `:alias`: an alias does not resolve;
 - `:property`: a property whose interface value the table does not take (`arbace.mlir.preds/prop-interface-value`: since
-  M3 every integer, bool, string, optional, array and enum property; an absent one its default when that is nullopt, an
-  integer or an enum's flags 0);
+  M3 every integer, bool, string, optional, array and enum property, an EnumPropWithAttrForm's attribute form too; an absent
+  one its default when that is nullopt, an integer, an enum's flags 0 or an enum's case);
 - `:storage`: an unknown storage class;
 - `:structural`: the op's values do not fit its ODS groups, which is M's count traits.
 
@@ -213,6 +213,14 @@ successor predicates, PREDS.md §8) and Target/LLVMIR/arm-sme-invalid.mlir#0-#3 
 an op, by its dialect: omp 339, shard 10, arm_sme 9, arm_neon 8, acc 4, test 4 (the two successor sections in A and B2), shape 2,
 spirv 2, tosa 2, x86 2, nvgpu 2, arm_sve 1, async 1, bufferization 1 (B's `:eval`), ptr 1; gpu, nvvm, rocdl, transform, vcix
 (its ops' leaves all in the table now) and xevm none. All seven controls fail as they must.
+
+On mlir2-1208 53c87e7d9 merged (D5's reads; 128 s, 1.6 GB; the plain run the record's byte for byte): A 310 match, 6 refused,
+4 unread (Vector/invalid.mlir#234 read and matched); B 5,157 clean, 337 clean with refusals, 0 unread; B2 1,043 clean, 5 with
+refusals, 0 unread; N 7 agree, 64 clean, 1 unread; C 6 matched, 1,904 none, 40 none with refusals, 1 unexpected (SCF#38, as
+before), 450 unread; 0 false positives; the seven controls fail. The merged reader reads IR/enum-attr-roundtrip.mlir#0's
+test.op_with_enum_prop_attr_form_always, whose property is written in its enum's attribute form (`#test<enum first>`): the
+property check takes it (EnumPropWithAttrForm's conversion, EnumAttr.td:631-644), which a first run on the merge refused
+(`:property`).
 
 ## 4. Decisions
 
