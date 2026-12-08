@@ -5,7 +5,7 @@
   (mlir/lib/Interfaces/ViewLikeInterface.cpp), GEPIndices, InsertExtractValueElementType, ShuffleType, LLVMLinkage, OpBundles,
   llvm.SwitchOpCases and IndirectBrOpSucessors (mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp), cf.SwitchOpCases
   (mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp) and GlobalMemrefOpTypeAndInitialValue
-  (mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp). scf's SwitchCases is track E2's. The C++-shaped DynamicIndexList ports are
+  (mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp), and since E1b DimensionList (mlir/lib/IR/AsmPrinter.cpp). scf's SwitchCases is track E2's. The C++-shaped DynamicIndexList ports are
   public for the C++ parsers that call them (scf.forall's): parse-dynamic-index-list, print-dynamic-index-list."
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.ops.common :as c]
@@ -119,6 +119,32 @@
         delim (if-let [d (first (filter #(and (string? %) (.contains ^String % "Delimiter")) lits))] (delimiter-of d) :square)
         vars (vec (remove literal? args))]
     (print-dynamic-index-list q op (nth vars 0) (nth vars 1) (get vars 2) nil delim)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<DimensionList>($dims) (E1b: shard.grid, the test dialect)
+
+(defn- parse-dimension-list-directive
+  ;; mlir/lib/IR/AsmPrinter.cpp: parseDimensionList (OpImplementation.h: `custom<DimensionList>(...)` in TableGen)
+  [p & _]
+  ;; Empty list case denoted by "[]".
+  (if (asm/parse-optional-lsquare p)
+    (do (c/or-chain-error p (c/current-location p) "Failed parsing dimension list." (asm/parse-rsquare p))
+        [(c/dense-i64-array [])])
+    ;; Non-empty list case.
+    (let [shape-arr (c/or-chain-error p (c/current-location p) "Failed parsing dimension list."
+                                      (asm/parse-dimension-list p true false))]
+      (when (empty? shape-arr)
+        (c/emit-error! p (c/current-location p)
+                       "Failed parsing dimension list. Did you mean an empty list? It must be denoted by \"[]\"."))
+      [(c/dense-i64-array (map #(if (= '? %) c/k-dynamic %) shape-arr))])))
+
+(defn- print-dimension-list-directive
+  ;; mlir/lib/IR/AsmPrinter.cpp: printDimensionList (the custom printer) over detail::printDimensionList: `?` for kDynamic
+  [q _op dimensions]
+  (let [dims (c/array-values (c/resolve-attr-alias q dimensions))]
+    (asm/print-string q (if (empty? dims)
+                          "[]"
+                          (apply str (interpose "x" (map #(if (= c/k-dynamic (long %)) "?" (str %)) dims)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; llvm's GEP, insertvalue/extractvalue, shufflevector, linkage, operand bundles, switch, indirectbr
@@ -386,6 +412,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the registrations (looked up as DIALECT.Name first, then Name: two SwitchOpCases)
 
+(asm/register-directive! "DimensionList" {:parse parse-dimension-list-directive :print print-dimension-list-directive})
 (asm/register-directive! "DynamicIndexList" {:parse parse-dynamic-index-list-directive :print print-dynamic-index-list-directive})
 (asm/register-directive! "GEPIndices" {:parse parse-gep-indices :print print-gep-indices})
 (asm/register-directive! "InsertExtractValueElementType" {:parse parse-insert-extract-value-element-type

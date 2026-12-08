@@ -2110,7 +2110,9 @@ covers what.
   `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below);
   written by hand; no code is copied.
 - `arbace/repr/mlir/ops/` (`arbace.repr.mlir.ops.common`, `.function`, `.func`, `.builtin`, `.llvm`, `.memref`, `.vector`,
-  `.bufferization`, `.arith`, `.directives`: track E1's hand ports of the core dialects' C++ custom syntax, doc/mlir/OPS-E1.md, ML4),
+  `.bufferization`, `.arith`, `.directives`: track E1's hand ports of the core dialects' C++ custom syntax, doc/mlir/OPS-E1.md, ML4;
+  since E1b `.transform`, `.gpu`, `.omp`, `.nvvm`, `.rocdl` and `.test`, the non-core dialects' C++ syntax the core tier
+  uses),
   `test/mlir/ops_e1.ae` and `test/mlir/controls-ops-e1.edn`: ports of `mlir/lib/Interfaces/FunctionImplementation.cpp`,
   `CallInterfaces.cpp`, `ViewLikeInterface.cpp` (`parseDynamicIndexList`, `printDynamicIndexList`),
   `mlir/include/mlir/Interfaces/FunctionImplementation.h` and `FunctionInterfaces.h` (`verifyTrait`),
@@ -2121,8 +2123,17 @@ covers what.
   `mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp`, `mlir/lib/Dialect/Arith/IR/ArithOps.cpp` (`SelectOp`),
   `mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp` (`parseSwitchOpCases`, `printSwitchOpCases`), `mlir/lib/IR/OpDefinition.cpp`
   (`ensureRegionTerminator`), `mlir/lib/IR/Operation.cpp`'s trait messages and `mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp`'s
-  `addSizeCountTrait`; the MLIR messages they emit are the LLVM Project's text, and the test sections are Arbace's own, written in
-  the syntax of the pinned `mlir/test`; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by
+  `addSizeCountTrait`, and since E1b `mlir/lib/Dialect/Transform/IR/TransformOps.cpp` (`NamedSequenceOp`,
+  `parseSequenceOpOperands`, `parseForeachMatchSymbols`), `mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp`
+  (`SplitOp`, `parseMultitileSizesTypes`, `parseContinuousTileSizeTypes`) and `Syntax.cpp` (`parseSemiFunctionType`),
+  `mlir/lib/Dialect/Transform/Utils/Utils.cpp` (`parsePackedOrDynamicIndexList`),
+  `mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp` (`parseTransformMatchDims`), `mlir/lib/Interfaces/TilingInterface.cpp`
+  (`parseInnerTileAlignmentArray`), `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp` (`WarpExecuteOnLane0Op`, `GPUFuncOp`, `LaunchOp` and
+  the custom directives), `mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp` (`LoopNestOp`, `CanonicalLoopOp` and the clauses' custom
+  directives), `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp` (the mma ops' parsers and printers),
+  `mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp` (`parseCachePolicy`), `mlir/test/lib/Dialect/Test/TestOpDefs.cpp`
+  (`RegionIfOp`) and `mlir/lib/IR/AsmPrinter.cpp` (`parseDimensionList`, `printDimensionList`); the MLIR messages they emit are the LLVM Project's text, and the test sections are Arbace's own, written
+  in the syntax of the pinned `mlir/test`, or taken from it (each case cites its file); all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by
   line, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
   `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
