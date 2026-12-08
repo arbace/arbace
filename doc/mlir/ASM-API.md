@@ -1,0 +1,155 @@
+# The custom-syntax API: the contract between tracks D, E1, E2 and F (queue 633, ML4)
+
+Written by the coordinator before the tracks start, so that the four can work at once. **D owns it**: D implements it
+(`arbace/repr/mlir/asm.ae`), copies it into `doc/mlir/ASM-API.md` in its first commit and keeps that file current. The
+section "As built" at the end lists what D added or settled since, each change announced on the board. D may change a name or a shape only by announcing it on
+the board (`/root/arbace-mac/.tmp/mlir2/board.md`, a dated line). E1, E2 and F code against these names from the start and merge
+D's branch `mlir2-D-asm` when the board says its API is in. Everything else (how D implements it, the forms' details, the `:full`
+items) is D's to decide.
+
+The rule for every name: **MLIR's C++ method, in kebab-case, with the same arguments in the same order**. The result is returned,
+not written to an out parameter. `parse-optional-X` returns nil when X is absent, consuming nothing. A required `parse-X` fails
+with MLIR's own message, through `arbace.repr.mlir.lex`'s `fail!`/`wrong-token!`, at the token, as generic.ae does. Each port cites
+its source as `;; FILE: Class::method` (paths under `mlir/` at the pin, llvmorg-23.1.5).
+
+## Namespaces and owners
+
+| namespace | owner | what |
+|---|---|---|
+| `arbace.repr.mlir.asm` | D | the parser and printer API below, OperationState, the registries, the dispatch (default dialects, the `builtin.` fallback) |
+| `arbace.repr.mlir.format` | D | the declarative op format engine (OpFormatGen.cpp's semantics, read from `mlir/ods.edn`): both directions |
+| `arbace.repr.mlir.dialects` | D creates it | requires every port namespace (one line each, appended by each track): loading it registers everything |
+| `arbace.repr.mlir.ops.builtin`, `.func`, `.llvm`, `.memref`, `.vector`, `.bufferization`, `.directives` | E1 | the hand ports of those dialects' C++ custom ops, `function_interface_impl` (FunctionImplementation.cpp), and the core's `custom<...>` directives |
+| `arbace.repr.mlir.ops.scf`, `.affine`, `.linalg` | E2 | the hand ports of those dialects' C++ custom ops (affine's map-of-SSA-ids syntax, linalg's named-op and generic parsers) |
+| `arbace.repr.mlir.attrs` | F | the declarative attribute and type format engine (AttrOrTypeFormatGen.cpp's semantics), the enum attributes (EnumAttr, EnumInfo, bit enums) |
+| `arbace.repr.mlir.attrs.<dialect>` | F | the hand ports of dialects' C++ attribute and type syntax (LLVMTypeSyntax.cpp, the dialects' `parseAttribute`/`parseType`) |
+
+## The parser (`p`): the reader's state
+
+`p` is the parser state of `arbace.repr.mlir.lex` (`state`), the same object generic.ae and builtin.ae take. The functions:
+
+- Punctuation, each with its `parse-optional-` twin: `parse-arrow`, `parse-colon`, `parse-comma`, `parse-equal`, `parse-less`,
+  `parse-greater`, `parse-lparen`, `parse-rparen`, `parse-lsquare`, `parse-rsquare`, `parse-lbrace`, `parse-rbrace`,
+  `parse-question`, `parse-star`, `parse-plus`, `parse-vertical-bar`; also `parse-optional-ellipsis`.
+- Keywords: `(parse-keyword p "kw")`; `(parse-optional-keyword p)` returns the keyword's string or nil; `(parse-optional-keyword p "kw")`
+  returns true or nil; `(parse-optional-keyword p ["a" "b"])` returns the one found or nil (the ArrayRef overload);
+  `parse-keyword-or-string`, `parse-optional-keyword-or-string`.
+- Lists: `(parse-comma-separated-list p delim f)`, where `delim` is one of `:none :paren :square :lt :brace :optional-paren
+  :optional-square :optional-lt :optional-brace` (AsmParser::Delimiter) and `f` is called with no arguments for each element.
+- Values: `parse-integer`, `parse-optional-integer`, `parse-decimal-integer`, `(parse-float p)`/`(parse-float p type)`, `parse-string`,
+  `parse-optional-string`, `parse-symbol-name`, `parse-optional-symbol-name` (each returns the symbol's string: a SymbolNameAttr
+  is a string attribute in the forms).
+- Attributes and types: `(parse-attribute p)`/`(parse-attribute p type)`, `parse-optional-attribute`,
+  `(parse-custom-attribute-with-fallback p type cpp-class)`, `parse-optional-attr-dict`, `parse-optional-attr-dict-with-keyword`
+  (each returns `[[name value] ...]` in written order), `parse-type`, `parse-optional-type`, `parse-colon-type`, `parse-colon-type-list`,
+  `parse-optional-colon-type-list`, `parse-type-list`, `parse-arrow-type-list`, `parse-optional-arrow-type-list`,
+  `(parse-custom-type-with-fallback p cpp-class)`, `(parse-dimension-list p allow-dynamic with-trailing-x)`, `parse-affine-map`,
+  `parse-integer-set`, `parse-optional-location-specifier`. The values are the forms of doc/mlir/SPEC.md §3-§4, as builtin.ae makes them.
+- Operands and arguments: `parse-operand` returns an UnresolvedOperand, the SSA use's form (`%x`, `%x#1`) as generic.ae's `ssa-use`;
+  `parse-optional-operand`; `(parse-operand-list p)`/`(parse-operand-list p delim)`/`(parse-operand-list p n delim)`;
+  `parse-trailing-operand-list`; `(parse-argument p allow-type allow-attrs)` and `parse-optional-argument` return
+  `{:ssa %x :type T :attrs [[name value] ...] :loc L}` (OpAsmParser::Argument; absent keys absent); `(parse-argument-list p delim
+  allow-type allow-attrs)`; `parse-optional-assignment-list` returns `[[lhs-argument rhs-operand] ...]` (scf's `iter_args(%a = %b)`).
+- Successors and regions: `parse-successor` returns the block's form, `parse-optional-successor`, `parse-successor-and-use-list` returns
+  `[block [operands] [types]]`; `(parse-region p arguments)`, `(parse-region p arguments enable-name-shadowing)` and
+  `parse-optional-region` return a region form (doc/mlir/SPEC.md §5), its entry block's arguments the `arguments` given (each an
+  Argument map, as above, with its type).
+- `(parse-generic-operation p)`: the generic form, as generic.ae reads it.
+- Resolution: `(resolve-operand p operand type state)` and `(resolve-operands p operands types state)` (the ArrayRef and the
+  single-type overloads: `types` a vector, or one type for all) add the operands and their types to `state`.
+
+## OperationState (`state`)
+
+What a custom parser fills, as mlir::OperationState: `(add-attribute! state name value)`, `(add-types! state [T ...])` (the results'
+types), `(add-region! state region)`, `(add-successors! state [block ...])`, and for properties
+`(set-property! state name value)`. Operands enter through `resolve-operand(s)`. `state-name` gives the op's full name. D turns a
+finished state into the `(op ...)` form of doc/mlir/SPEC.md §5: the same form the op's generic text gives (MLS4 (a): one
+vocabulary), the op's inherent attributes split into `:props` as the ODS record says (OpDefinitionsGen's properties), the
+`operandSegmentSizes`/`resultSegmentSizes` computed where the op has them.
+
+## The printer (`q`)
+
+`q` is an AsmPrinter over a StringBuilder (D's). The functions, MLIR's OpAsmPrinter in kebab-case: `print-operand`, `print-operands`,
+`print-type`, `print-attribute`, `print-attribute-without-type`, `(print-optional-attr-dict q attrs elided)`,
+`(print-optional-attr-dict-with-keyword q attrs elided)`, `(print-region q region print-entry-block-args print-block-terminators
+print-empty-block)`, `print-successor`, `print-successor-and-use-list`, `print-symbol-name`, `print-keyword-or-string`,
+`print-new-line`, `print-functional-type`, `print-arrow-type-list`, `print-optional-arrow-type-list`, `(print-string q s)` for raw
+text. An op's parts come from its form through `op-name`, `op-operands`, `op-results`, `op-operand-types`, `op-result-types`,
+`(op-attr o "name")` (the properties first, then the attributes), `op-attrs`, `op-regions`, `op-successors`.
+
+## The registries
+
+- `(register-op! "func.func" {:parse f :print g})`, where `(f p state)` parses the op's custom form after its name (Op::parse) and
+  `(g q op)` prints it after the name (Op::print). Optional keys: `:default-dialect "func"` (OpAsmOpInterface::getDefaultDialect,
+  used inside the op's regions), `:asm-result-names f`, `:asm-block-argument-names f` (the hooks ML7 needs; register them when cheap).
+- `(register-directive! "DynamicIndexList" {:parse f :print g})`, where `(f p & args)` is the C++ `parseDynamicIndexList(OpAsmParser&, ...)`
+  with the directive's parameters in the order the format writes them and returns their values as a vector in the same order, and
+  `(g q op & args)` is the printer. The format engine (D) calls these for `custom<Name>(...)`.
+- `(register-dialect! "llvm" {:parse-attribute f :print-attribute g :parse-type f :print-type g})`: a dialect's C++
+  `Dialect::parseAttribute`/`parseType` hooks, called for `#llvm.x<...>`/`!llvm.x<...>` and for the stripped forms in op formats.
+  `(register-attr-def! "llvm" "linkage" {...})` and `(register-type-def! "llvm" "ptr" {...})`: one definition's parser and printer
+  (an AttrDef or TypeDef's `parse`/`print`, or its declarative format's, as F's engine makes them). A symbol of an unregistered
+  dialect stays opaque, as today.
+
+Lookups go through the registries only (no namespace requires D's code on E's or F's), so every branch runs without the others:
+an op without a parser still throws `{:mlir/custom ...}`, and an attribute or type without one falls back to the generic parse.
+
+## As built (D, `arbace.repr.mlir.asm`; the board's answers of 2026-12-08)
+
+The contract above holds as written; these are its additions and the points it left open, settled.
+
+**Parser.**
+- `(get-name-loc p)`, `(get-current-location p)`: offsets in the section's text. `(emit-error p msg)`, `(emit-error p loc msg)`:
+  fails at `loc` with MLIR's message prefixed `custom op 'NAME' ` inside a custom op (CustomOpAsmParser::emitError). Required
+  `parse-X`s that MLIR fails through the AsmParser's emitError (`parse-keyword`, `parse-integer`, ...) carry the prefix; those that
+  fail through Parser::parseToken (`parse-colon`, ...) do not, as in MLIR.
+- `(parse-keyword p)`: AsmParser::parseKeyword(StringRef*), the keyword or `expected valid keyword`.
+- `parse-integer`, `parse-optional-integer`: a long (a bigint past 64 bits), hexadecimal accepted; `parse-decimal-integer`.
+- `(parse-float p)`, `(parse-float p type)`: the literal's spelling, a string (`"-1.5"`), as `(float "..")` keeps it.
+- `(parse-attribute p type)`: with a type, an integer, float, string, elements literal or dialect attribute takes it and no
+  `: TYPE` is read (Parser::parseAttribute(Type)): `5` with `i64` is `(int 5 i64)`, the form the generic `5 : i64` reads to.
+- `parse-optional-attr-dict`, `parse-optional-attr-dict-with-keyword`: `[[NAME value] ...]`, NAME a string, `[]` when absent.
+- `(attr-alias-value p "map")`, `(type-alias-value p "t")`: an alias's form (the section's aliases defined so far).
+- `(parse-attribute-text p s)`, `(parse-attribute-text p s type)`, `(parse-type-text p s)`: a string parsed in p's alias
+  context; `(attribute-text a)`, `(type-text t)`: a form's canonical text (the registered form printers included).
+- `(parse-custom-attribute-with-fallback p type cpp-class)` and `(parse-custom-type-with-fallback p cpp-class)` look the class up
+  in `(register-attr-class! "LinkageAttr" {:parse (f p type)})` / `(register-type-class! "LLVMPointerType" {:parse (f p)})`
+  (an AttrDef's or TypeDef's own `parse`, after its mnemonic), else the generic parse.
+- `(resolve-operands p operands types loc state)`: the five-argument form reports a count mismatch at `loc`.
+- `(parse-generic-operation p)`: a nested op in the generic form.
+
+**OperationState.** `state` is a mutable map. Beside the contract's: `add-type!`, `add-successor!`, `(add-attributes! state
+[[name value] ...])`, `(state-attr state "name")`, `state-operands`, `state-types`. Names are strings (keywords accepted). The
+conversion: every attribute ODS declares in the op's arguments (and `operandSegmentSizes`/`resultSegmentSizes` with
+AttrSizedOperandSegments/AttrSizedResultSegments, and ODS properties) goes into `:props`, the rest into `:attrs`, as
+Operation::setAttrs splits them (every dialect uses properties at the pin); duplicates fail `attribute 'X' occurs more than once in
+the attribute list` at the op's name; the defaults of ODS's DefaultValuedAttr are filled in (Operation::create's
+populateDefaultAttrs, the format engine's evaluator of their builder calls); the trailing `loc(...)` is read after the parser, then
+the result count checked (`operation defines N results but was provided M to bind`).
+
+**An op not written.** `(implicit-op form)` marks a form built by a parser (SingleBlockImplicitTerminator's yield). Equality is
+unchanged (metadata); mode :full records per op whether it was written custom, generic or not at all (the layer's `:ops`), so
+`print-region` with `print-block-terminators` false still prints in :full a terminator that was written, and never one that was not.
+
+**Registries.**
+- `(register-op! "builtin.module" {:default-dialect "builtin"})` without `:parse`/`:print`: the format engine reads and prints the
+  op, its regions see the default dialect. D keeps OpAsmOpInterface::getDefaultDialect's table of the ops whose default dialect is
+  C++ (`builtin.module`, `func.func`, `async.func`, emitc's, shape's, `transform.sequence`/`foreach`/`with_pdl_patterns`,
+  `pdl.pattern`/`rewrite`); a registration's `:default-dialect` wins.
+- `register-directive!`: looked up as `"DIALECT.Name"` (the op's dialect) first, then `"Name"`.
+- `(op-def "scf.yield")`: the op's mlir/ods.edn entry; `(op-has-trait? "scf.yield" "::mlir::OpTrait::IsTerminator")` (the C++
+  name or the def name).
+- Dialect values: builtin's parseExtendedAttr/parseExtendedType call the registry as MLIR calls the dialect: an attribute's
+  trailing `: T` is read first, then the lexer is reset to the symbol's data (after `#d.`/`!d.`, or inside `#d<...>`; the same text
+  and aliases) and the dialect's `:parse-attribute (f p type)` / `:parse-type (f p)` runs; with no dialect hook but defs registered
+  (`register-attr-def!`/`register-type-def!`), D reads the mnemonic and calls the def's `:parse` after it (generatedAttributeParser);
+  an unknown mnemonic or no registration stays `(opaque-attr ...)`/`(opaque-type ...)`.
+- `(register-form-printer! HEAD f)`: the printer of a form that is not builtin's, by its head; `f` of the form returns its whole
+  text (`#llvm.linkage<internal>`). The generic print and every printer use it (print.ae's `attr-str`, `type-str`).
+
+**Printer.** `q` is D's printer of a section's items. Beside the contract's: `(print-region-argument q arg attrs omit-type)`, `arg`
+`[%a T]` or `[%a T L]`; `(print-optional-location-specifier q loc)`; `(print-operand q v)`; `op-props`, `op-discardable-attrs`,
+`op-loc`, `op-name` (the full name, a string). `op-attrs` is Operation::getAttrs(): the properties and the attributes merged,
+sorted by name, `[[NAME value] ...]`, NAME a string. The framework prints the results, the name (the default dialect's prefix
+dropped, OpState::printOpName) and the trailing location; an op's printer prints what follows the name, its leading space
+included. `print-region`'s `{` ends the op's current mode :full item and its `}` starts the next.
