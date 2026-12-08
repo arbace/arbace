@@ -676,6 +676,16 @@
            :when (holds? row d2)]
        (str where ": its control " (first row) " is taken: the key refuses nothing")))))
 
+(defn keyed-record-problem
+  "Queue 625: a keyed class C of classes file FILE holds the rows of its :record to its key, so that :record must be a record whose
+  rows FILE classes: the :file of one of the crop's cell sources whose classes (the source's :classes, else its cell's) include
+  FILE, RECS {FILE #{RECORD ...}}. Else the key checks another record's rows (none, or not the counted ones), and the class's
+  counted rows leave the denominator unchecked (a :record naming the AOT record for a run class gave 0 rows and no problem)."
+  [file c recs]
+  (when (and (:record c) (not (contains? (get recs file) (:record c))))
+    (str file ": class " (:id c) " (:na by key): its :record " (pr-str (:record c)) " is no counted source's :file that this file"
+         " classes (" (if-let [r (seq (sort (get recs file)))] (str/join ", " r) "none") "): its key would check rows the matrix does not count")))
+
 (defn- na-problems
   "OC222 (a): the problems of every :na class in the crop's cells' classes, for a crop with crops.edn's :na-rules."
   [t config crop]
@@ -684,13 +694,20 @@
           files (distinct (for [l levels :let [c (get-in spec [:cells [crop l]])]
                                 x (cons (:classes c) (map :classes (:sources c)))
                                 f (if (sequential? x) x [x]) :when (string? f)]
-                            f))]
+                            f))
+          ;; (queue 625: each classes file's counted records, the :file of each source not :beside that it classes)
+          recs (reduce (fn [m [f r]] (update m f (fnil conj #{}) r)) {}
+                       (for [l levels :let [c (get-in spec [:cells [crop l]])]
+                             s (:sources c) :when (and (string? (:file s)) (not= :beside (:role s)))
+                             x [(or (:classes s) (:classes c))] f (if (sequential? x) x [x]) :when (string? f)]
+                         [f (:file s)]))]
       (doall (for [f files :when (has? t f) c (edn t f) :when (and (map? c) (= :na (or (:kind c) (:status c))))
                    ;; one dispatch, both rule checks kept beside each other: a class with an :na-key (RVS104-RVS106 (a), keyed on
                    ;; a record row by row) by na-keyed-problems, every other :na class (a :rule's, RVS103/RVS104 (a); the user's
                    ;; earlier decisions; OC222's skips) by na-class-problems
                    p (if (contains? c :na-key)
-                       (na-keyed-problems t f c (get-in config [:na-rules crop :rules]))
+                       (concat (when-let [x (keyed-record-problem f c recs)] [x])
+                               (na-keyed-problems t f c (get-in config [:na-rules crop :rules])))
                        (na-class-problems f c (when-let [cf (:config c)] (when (has? t cf) (edn t cf)))
                                           (get-in config [:na-rules crop :rules])))]
                p)))))
@@ -1301,7 +1318,13 @@
         keyed-more {"R4: the triage's exit not the run's" [:native-same-status ["p/f" :fail :gcc-only "exit 1"]]
                     "R4: the triage's class not the row's" [:native-same-status ["p/g" :fail :gcc-only "exit 1"]]
                     "R4: the triage's reason blank" [:native-same-status ["p/h" :fail :gcc-only "exit 1"]]}
-        keyed-problems (concat (for [[k [good _]] keyed :when (not (na-key-holds? k good kc kd))] (str "keyed " k ": its holding row refused"))
+        ;; (queue 625: a keyed class's :record a counted record its file classes; the control, a run class naming the AOT record)
+        kr-recs {"r.edn" #{"run.edn"} "a.edn" #{"aot.edn"}}
+        kr-good (keyed-record-problem "r.edn" {:id :gcc-only :na-key :native-same-status :record "run.edn"} kr-recs)
+        kr-ctl (keyed-record-problem "r.edn" {:id :gcc-only :na-key :native-same-status :record "aot.edn"} kr-recs)
+        keyed-problems (concat (when kr-good [(str "keyed :record: a counted record refused: " kr-good)])
+                               (when-not kr-ctl ["keyed :record control passed: a class whose :record its file does not class"])
+                               (for [[k [good _]] keyed :when (not (na-key-holds? k good kc kd))] (str "keyed " k ": its holding row refused"))
                                (for [[k [_ bad]] keyed :when (na-key-holds? k bad kc kd)] (str "keyed " k " control passed: a made-up row taken"))
                                (for [[n [k bad]] keyed-more :when (na-key-holds? k bad kc kd)] (str "keyed " k " control passed (" n "): a made-up row taken")))
         cell (fn [p d f na] {:checked true :pass p :design d :deferred f :pending 0 :na na})
