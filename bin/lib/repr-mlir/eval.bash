@@ -85,7 +85,9 @@ mliri_eval() {
 case " $* " in
   *" --aot "*|" m2g "*)
     aot_args=(); for a in "$@"; do [ "$a" = --aot ] || aot_args+=("$a"); done
-    . "$root/bin/lib/repr-mlir/aot.bash" "${aot_args[@]}"
+    # the verb's arguments without --aot (set: sourcing with no arguments would keep this file's)
+    set -- "${aot_args[@]}"
+    . "$root/bin/lib/repr-mlir/aot.bash"
     return 0 ;;
 esac
 eval_record= eval_list=$eval_files eval_keep=
