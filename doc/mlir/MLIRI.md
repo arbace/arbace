@@ -31,6 +31,9 @@ wrote it, with no lowering pipeline. This page is the as-built record of its fou
   passes whose semantics the program does not carry by itself (below); the FileCheck stage after it judges the run's stdout (and
   its stderr after it when the runner's stage merges `2>&1`) with the line's own arguments, `%s` the test file, by
   `arbace.filecheck`; the exit status as lit's pipefail and `not` want it. A row is `FILE#LINE`, LINE the RUN line's first.
+  Since N5 the runner stage's environment prefix (`env NAME=VALUE ...`, lit's `%mlir_src_dir` the source tree) goes to the
+  driver as `--env NAME=VALUE`, and `--sparse-codegen` when the stage's sparsifier options say `enable-runtime-library=false`
+  (§4, SparseTensor).
 
 ## 2. The engine
 
@@ -350,15 +353,87 @@ VectorToArmSME.cpp's VectorPrintToArmSMELowering: the FileCheck failures "is on 
 or Intel SDE), no mlir-runner, and LLVMIR/CPU/X86's two are `llvm.inline_asm` of x86 assembly. None is small: 38 rows (28 runs
 and the 10 files without a run), §5.
 
-## 5. Results (2026-12-08, N4: scalable vectors, ComplexToStandard, Async/CPU and async, the target families, tosa.max_pool2d; on mlir2-1208 at f4838db3c)
+### SparseTensor (N5)
 
-`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 185 files of
-`test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU, Linalg/CPU,
-Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; Linalg/CPU/ArmSVE: 8; since N4 Vector/CPU/ArmSVE: 9,
-Async/CPU: 4, the target families: 38, mlir-runner's async files: 5; mliri's own yaml-ops.mlir, fma.mlir and complex.mlir), 182
-read by repr/mlir, 239 runs, **208 pass**, 31 fail, every non-pass in a class (28 runs and 10 files without a run
-`:target-intrinsics`, deferred; 3 by design; 3 files unread); the :beside check 182 of 182 (its walks too); beside it 41 of 41: the Linalg YAML table 1 of 1, the
-float semantics 18 of 18, values 11 of 11, NaN bits 11 of 11. By family (runs passing / runs; files unread):
+`Integration/Dialect/SparseTensor/CPU` joins the list: 104 files, 380 runs (each RUN line a variant of one program: the runtime
+library on and off, vector lengths, `%{run_sve}`). mliri runs a program with encoded tensors at its own level, as the
+sparsifier's code computes it (`sparse.go`, `ops_sparse.go`, `sparse_io.go`, `sparse_kernel.go`), the stored set included,
+since `sparse_tensor.print`'s CHECK lines check the storage (§8, the survey).
+
+**SP1, the storage** (`sparse.go`; ExecutionEngine/SparseTensor/Storage.h, SparseTensorType.h and SparseTensorDialect.cpp at the
+pin). A value of an encoded type is its storage: each level's positions and coordinates, the values, the dimension and level
+sizes. `#sparse_tensor.encoding` is parsed from the attribute's text: `map` with its level expressions (`d`, `d floordiv k`, `d
+mod k`: the block maps, lvlToDim their inverse), the level types `dense`, `batch`, `compressed`, `loose_compressed`, `singleton`,
+`structured[n, m]` with `nonunique`, `nonordered` and `soa`, `posWidth`, `crdWidth`, `explicitVal`, `implicitVal`, and the
+dimension slices `#sparse_tensor<slice(offset, size, stride)>`. A tensor is built from its entries in level order (a stable sort,
+none for a nonordered level) by a port of SparseTensorStorage's `fromCOO` (`appendCrd`, `finalizeSegment`: a dense level's
+positions implicit, compressed's and loose_compressed's segments, singleton's coordinates, n:m's blocks of N). Batch levels keep
+one storage per batch (each batch's lengths, printed nested). Insertions (`tensor.insert`) are pending until `sparse_tensor.load`
+or a read finishes them, as the sparsifier's insertion code orders them. The ops: `convert` (dense to sparse stores the nonzeros,
+genIsNonzero's test: a float compared `une`, so a NaN is stored and -0.0 is not; a sparse source or a `sparse<...>` constant
+stores every listed entry, explicit zeros included; sparse to dense writes the entries over zeros; element types cast as genCast),
+`print` (PrintRewriter's format: `nse`, `dim`, `lvl`, each field in foreachField's order, an AoS COO segment's coordinates
+interleaved at its start level, batches nested, complex values as `( re, im )`), `load`, `number_of_entries`,
+`has_runtime_library` (true unless the pipeline's `enable-runtime-library=false`: the harness passes `--sparse-codegen`),
+`values`, `positions`, `coordinates`, `lvl`, `reinterpret_map`, `foreach` (the stored entries in level order; over a dense tensor
+every element in the order its map gives; over a `sparse<...>` constant its listed entries sorted), `concatenate` (a non-dense
+result keeps the nonzeros), `assemble` and `disassemble` (per batch; an AoS COO's coordinates deinterleaved; n:m's coordinate
+count), `sort` (SparseBufferRewriting.cpp's algorithms ported one by one: insertion sort, quick sort with its pivot choice, heap
+sort and the hybrid with its depth limit; `perm_map`, `ny`, the jointly sorted buffers; unsigned compares), `push_back` (the
+capacity doubled until it fits); and the tensor ops on encoded tensors: `tensor.dim`, `empty`, `cast`, `extract`, `insert`,
+`collapse_shape`, `expand_shape`, `reshape` (the entries' coordinates relinearized), `extract_slice` (the entries in the slice at
+the slice's coordinates), `pad` (the entries moved by the low padding; the padding value must be zero),
+`bufferization.alloc_tensor` with and without `copy`, `dealloc_tensor`.
+
+**SP2, the inputs** (`sparse_io.go`; File.cpp, File.h and MapRef at the pin). `sparse_tensor.new` reads Matrix Market's
+coordinate files (`real`, `integer`, `complex`, `pattern`; `general` and `symmetric`, whose entries are read as listed:
+the reader at the pin records the property and mirrors nothing) and
+the extended FROSTT format, with SparseTensorReader's checks (the element kind against the file's, the sizes against a static
+type) and its stable sort into level order. The file is `getTensorFilename(i)`, the environment's `TENSOR{i}`: the harness
+(`arbace.mlir.mliri`) passes the runner stage's environment prefix (`env TENSOR0="%mlir_src_dir/test/Integration/data/wide.mtx"
+...`, lit's `%mlir_src_dir` the source tree) as `--env NAME=VALUE`; a name not set is the runtime's message and exit 1.
+CRunnerUtils' `rtsrand`, `rtrand` and `shuffle`: **DECISION 633-N5 (b): `rtsrand` is std::mt19937 exactly (its standard
+seeding) and `rtrand` libstdc++'s uniform_int_distribution (Lemire's nearly divisionless method for a range below 2^32);
+`shuffle` is a Fisher-Yates shuffle on that generator, not std::shuffle's own draws:** the one test that uses them
+(sparse_generate.mlir) prints only the number of entries the shuffled coordinates make, which any permutation gives; std::shuffle's
+draws are the library's, not the C++ standard's.
+
+**SP3, the kernels** (`sparse_kernel.go`; Merger.cpp, Sparsification.cpp, CodegenEnv.cpp and SparseTensorRewriting.cpp at the
+pin). A structured op with an encoded operand or result is a sparsifier kernel. **DECISION 633-N5 (a): mliri evaluates the
+kernel at every point of its iteration space with the presence of each value, the semantics of Merger's lattices, not the
+loops the sparsifier generates:** a sparse operand's value is present where stored; a dense operand's, an invariant's and an
+index's everywhere; a conjunction (mulf, muli, andi, divisions by an invariant, shifts, a dense op) where all its operands
+are; a disjunction (addf, addi, subf, subi, ori, xori, complex.add, complex.sub) where one is, a one-sided point computing that
+side alone (subtraction's right side negated); a comparison where one is, the other read as zero; `sparse_tensor.unary`,
+`binary`, `reduce` and `select` by their regions (an empty region: absent; `left_identity`, `right_identity`). A point whose
+yield is absent, or only the output's own read, is not visited: a dense output keeps its value, a sparse output stores
+nothing. A sparse output that materializes in the kernel (`tensor.empty`, `alloc_tensor` without `copy`) reads as zero, a
+custom reduction's identity, until written; another keeps its stored set. Before it, the pre-sparsification rewrites mliri
+applies as the pass does: FoldInvariantYield (a zero yielded into a materializing sparse output stores nothing),
+GenSemiRingSelect (an `arith.select` of two block arguments on a dense or invariant condition: present where either side is,
+the other zero), GenSemiRingReduction (a sparse input's prod, and, min or max reduction feeds the implicit zeros in), and the
+scalarized custom reduction (a `sparse_tensor.reduce` of the output's read under reduction loops starts each output point at
+its identity, not the output's value). The stored set is the lattices' because each lattice point is a conjunction of
+presences the point's evaluation decides, and optimizeSet's straightforward copy is the "only the output's read" state;
+the values are the same scalar ops. What differs is the order of a reduction: mliri reduces in the iteration space's
+lexicographic order, the sparsifier in its loops' order (§7).
+
+Measured by hand after each stage (the dev driver on the 380 runs, each output checked by the oracle's FileCheck 23.1.7;
+`date -u` of each list): before N5, 4 pass; SP1's storage, convert, print and the tensor ops 72 (13:05:47Z), with concatenate,
+assemble, sort and push_back 96 (13:08:58Z), with the batch levels and foreach over constants 104 (13:11:38Z); SP2 108
+(13:14:23Z: most of `getTensorFilename`'s 49 runs go on to a kernel); SP3's kernels 352 (13:18:56Z), with the
+pre-sparsification rewrites, `tensor.pad` and the slices 380 (13:26:42Z).
+
+## 5. Results (2026-12-08, N5: SparseTensor/CPU; on mlir2-1208 at c188b9418)
+
+`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm; the record at N5 13:30:34Z to
+13:32:06Z): the 289 files of `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU,
+ControlFlow, LLVMIR/CPU, Linalg/CPU, Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; Linalg/CPU/ArmSVE: 8;
+since N4 Vector/CPU/ArmSVE: 9, Async/CPU: 4, the target families: 38, mlir-runner's async files: 5; since N5 SparseTensor/CPU:
+104; mliri's own yaml-ops.mlir, fma.mlir and complex.mlir), 286 read by repr/mlir, 619 runs, **588 pass**, 31 fail, every
+non-pass in a class (28 runs and 10 files without a run `:target-intrinsics`, deferred; 3 by design; 3 files unread); the
+:beside check 286 of 286 (its walks too); beside it 41 of 41: the Linalg YAML table 1 of 1, the float semantics 18 of 18, values
+11 of 11, NaN bits 11 of 11. By family (runs passing / runs; files unread):
 
 | family | runs | unread files |
 |---|---|---|
@@ -382,6 +457,7 @@ float semantics 18 of 18, values 11 of 11, NaN bits 11 of 11. By family (runs pa
 | Vector/CPU/X86 and X86/AMX (N4) | 0 / 0 | 3 (10 without a run) |
 | LLVMIR/CPU/X86 (N4) | 0 / 2 | 0 |
 | mlir-runner's async files (N4) | 5 / 5 | 0 |
+| SparseTensor/CPU (N5) | 380 / 380 | 0 |
 | mliri-own | 3 / 3 | 0 |
 
 History: at the foundation's base (7d6e45986) 98 files were read and 100 of 134 runs passed; with the integration head f841552a7
@@ -404,7 +480,10 @@ files without a run) and 49 in `eval-beside.edn` (the new files read), none of t
 correctness.mlir passes with the new formulas, Linalg/CPU/ArmSVE's 12 of 13 with the scaled shapes). Then, merged with
 mlir2-1208 at f4838db3c (P's reader: tosa's and async's C++ syntax): Tosa/CPU's test-maxpool-dynamic.mlir reads (its row
 `:unread` to absent, its run new and passing: tosa.max_pool2d as `-tosa-to-linalg-named` lowers it, §4), and mlir-runner's five
-async files join the list (5 rows, all pass): 208 of 239; `eval-beside.edn` 6 rows more.
+async files join the list (5 rows, all pass): 208 of 239; `eval-beside.edn` 6 rows more. N5 on c188b9418 (mlir2-1208 after N4's
+merge): SparseTensor/CPU (§4): 588 of 619. The rows that changed: 380 new rows in `eval-results.edn` (SparseTensor/CPU's runs,
+all `:pass`) and 104 in `eval-beside.edn` (its files, all `:pass`); none of the 239 earlier rows changed. A plain run after
+the record (13:32:21Z to 13:34:00Z) exits 0: every row as recorded, 65 of 65 controls ok, no non-pass outside a class.
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
@@ -440,7 +519,16 @@ as before N3, must fail: its f32 lane is 256 + 2^-14, not 256 + 2^-15) and the `
 pack-scalable-inner-tile.mlir (`break-vscale`); since N4 `scalable-unscaled` and `break-create-mask-scalable` (scalable
 vectors), `complex-naive` and `complex-range-basic` (complex.mlir) and `parallel-twice` (Async/CPU), all five `:driver-flags` or
 `:break` (§4); then `async-no-wait` (mlir-runner/async.mlir, `--async-no-wait`) and `break-max-pool2d`
-(test-maxpool-dynamic.mlir, `--break tosa.max_pool2d`). 46 controls, all as they must be.
+(test-maxpool-dynamic.mlir, `--break tosa.max_pool2d`). Since N5 SparseTensor's 19 (§4): `positive-sparse-print` and
+`positive-sparse-new`; `sparse-dense-levels` (sparse_vector_ops.mlir with `--sparse-dense-levels`, every compressed level read as
+dense: the storage printed differs) and `sparse-dense-levels-print` (sparse_print.mlir so: its entries no longer fit dense
+levels, the build refuses them); `sparse-disjunctive` (sparse_out_mult_elt.mlir with `--sparse-disjunctive`, the product's
+lattice a disjunction: each side alone stored); a `:break` per op family, `sparse_tensor.convert`, `print`, `load`, `assemble`,
+`sort`, `concatenate`, `foreach`, `new`, the kernels' `unary`, `binary`, `reduce` and `select` (a body op run by its regions has
+its present result perturbed) and the pre-sparsification rewrites' `arith.select` (GenSemiRingSelect) and `arith.minsi`
+(GenSemiRingReduction); the break perturbs a sparse tensor's first stored value. `disassemble` and `push_back` have none: the
+break perturbs the first result, which no test at the pin checks (disassemble's positions; push_back's buffer, whose values
+line in sparse_rewrite_push_back.mlir is `// CHECK (`, without the colon, no directive). 65 controls, all as they must be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -460,6 +548,10 @@ operand is a memref): the rule for such ops above came from it.
 - What runs in parallel runs in one order (DECISION 633-N4 (c)); a program whose output depends on the interleaving (a data
   race) prints that order's.
 - The f32 math functions without an f32 port in libm are computed in f64 and rounded once.
+- A sparsifier kernel's reduction runs in its iteration space's lexicographic order (DECISION 633-N5 (a)), the sparsifier's in
+  its loops' order over the levels (with `reassociate-fp-reductions` and vector lengths, other groupings): a float reduction can
+  differ in its last bits (none at the printed digits of the corpus's 380 runs).
+- `shuffle` is a Fisher-Yates shuffle on the run's mt19937, not std::shuffle's own draws (DECISION 633-N5 (b)).
 - `base@` addresses are mliri's own.
 - `arith.fptosi`/`fptoui` of any float type truncate toward zero (the op's semantics); `--convert-arith-to-apfloat`'s
   runtime (`_mlir_apfloat_convert_to_int`) rounds to nearest, ties to even: a program whose output depends on the difference
@@ -470,10 +562,14 @@ operand is a memref): the rule for such ops above came from it.
 ## 8. Next
 
 The next burst starts from: x86.avx512's format transformers (the three X86 files unread, whose runs are lli's on the
-target's intrinsics anyway); an ArmSME burst (the streaming vector length, the tiles' print, vector.mask: 26 runs); SparseTensor (below); GPU's
-CPU paths; then §7.3's later rows.
+target's intrinsics anyway); an ArmSME burst (the streaming vector length, the tiles' print, vector.mask: 26 runs); GPU's
+CPU paths; then §7.3's later rows. SparseTensor/CPU is done (N5, §4: 380 of 380); left of it: SparseTensor/GPU (CUDA's
+cuSPARSE and the sparsifier's GPU codegen, the GPU burst's) and `SparseTensor/python` (no mlir-runner run); in mliri, a
+scalarized custom reduction into a dense output of rank above 0 starts every output point at the identity, the sparsifier
+only the points its outer loops visit (over a compressed level, the stored ones): no run at the pin has one (its dense
+reduction outputs are scalars).
 
-### SparseTensor: the survey (N4) and the plan
+### SparseTensor: the survey (N4) and the plan (done in N5, §4)
 
 Measured on N4's driver: `Integration/Dialect/SparseTensor/CPU`, 104 files, all read by repr/mlir, 380 runs (each file's RUN
 lines are its variants: the runtime library on and off, vector lengths, ArmSVE's `%{run_sve}`; one program, one output); 4 pass

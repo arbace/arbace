@@ -31,17 +31,139 @@
 
 (def ^:private ods-cache (java.util.HashMap.))
 
+(defn- cached
+  "`cache`'s value of `k`, else (f) put there: under the cache's lock, as the checks' threads share it (L4: two threads'
+  puts on an unlocked HashMap raced, a get during a resize answering nil, a section's write and read back disagreeing)."
+  [^java.util.HashMap cache k f]
+  (locking cache
+    (if (.containsKey cache k)
+      (.get cache k)
+      (let [e (f)] (.put cache k e) e))))
+
 (defn ods-op
   "mlir/ods.edn's entry of the operation `name` (\"test.versionedA\"), nil when ODS does not define it."
   [^String name]
-  (if (.containsKey ^java.util.HashMap ods-cache name)
-    (.get ^java.util.HashMap ods-cache name)
-    (let [[^String s a b] @ods-text
-          i (.indexOf s (str "{:name \"" name "\"\n") (int a))
-          e (when (and (>= i 0) (< i (long b)))
-              (read (java.io.PushbackReader. (java.io.StringReader. (subs s i (min (long b) (+ i 200000)))))))]
-      (.put ^java.util.HashMap ods-cache name e)
-      e)))
+  (cached ods-cache name
+          #(let [[^String s a b] @ods-text
+                 i (.indexOf s (str "{:name \"" name "\"\n") (int a))]
+             (when (and (>= i 0) (< i (long b)))
+               (read (java.io.PushbackReader. (java.io.StringReader. (subs s i (min (long b) (+ i 200000))))))))))
+
+(def ^:dynamic *broken*
+  "The negative controls' knob (test/mlir/controls-bytecode.edn, :broken): #{} as MLIR; :dialect-location the reader takes
+  a dialect's LocationAttr for no location, :dense-element-be the test dialect's dense element written big-endian,
+  :resource-data a dialect resource's data written with its first byte inverted."
+  #{})
+
+(def ^:private def-cache (java.util.HashMap.))
+
+(defn ods-attr-type-def
+  "mlir/ods.edn's AttrDef or TypeDef `name` (\"test.custom_location\"), nil when ODS does not define it."
+  [^String name]
+  (cached def-cache name
+          #(let [[^String s _ b] @ods-text
+                 i (.indexOf s (str "\n   :name \"" name "\"\n") (int b))
+                 j (when (>= i 0) (.lastIndexOf s "{:def " i))]
+             (when (and j (>= (long j) (long b)))
+               (read (java.io.PushbackReader. (java.io.StringReader. (subs s j (min (count s) (+ (long j) 20000))))))))))
+
+(defn resource-refs
+  "The dialect resources an attribute printed as text references (IRNumbering.cpp:368-380: the fallback's print records the
+  handles printResourceHandle prints): [[dialect key] ...] for a dialect attribute (`(dialect-attr D M PARAMS)` or
+  `(opaque-attr D BODY ...)`) whose AttrDef has a ResourceHandleParameter (at the pin the test dialect's
+  #test.e1di64_elements, `<` $handle `>`: its key a keyword or a string, printKeywordOrString)."
+  [a]
+  (when (and (seq? a) (contains? '#{dialect-attr opaque-attr} (first a)) (string? (second a)))
+    (let [d (second a)
+          [mn body] (if (= 'opaque-attr (first a))
+                      (let [b (str (nth a 2 "")) i (.indexOf b "<")]
+                        (if (and (pos? i) (.endsWith b ">")) [(subs b 0 i) (subs b (inc i) (dec (count b)))] [b nil]))
+                      [(str (nth a 2 "")) nil])
+          def (when (seq mn) (ods-attr-type-def (str d "." mn)))
+          hp (first (filter #(str/starts-with? (str (:def %)) "ResourceHandleParameter<") (:parameters def)))]
+      (when hp
+        (let [fmt (str/trim (str/replace (str (:assembly-format def)) #"\s+" " "))
+              k (if (= 'dialect-attr (first a))
+                  (let [v (get (nth a 3 nil) (keyword (:name hp)))] (when (string? v) v))
+                  (when (and body (= fmt (str "`<` $" (:name hp) " `>`")))
+                    (if (str/starts-with? body "\"") (read-string body) body)))]
+          (if k
+            [[d k]]
+            (throw (ex-info (str "repr/mlir bytecode: the resource handle of #" d "." mn " is not found")
+                            {:bc/refuse {:what :resources :dialect d}}))))))))
+
+(defn location-attr?
+  "LocationAttr::classof for a dialect attribute's form `(dialect-attr D MNEMONIC ...)`: its AttrDef is a LocationAttrDef
+  (mlir/include/mlir/IR/AttrTypeBase.td: the trait NativeAttrTrait<\"IsLocation\">; at the pin the test dialect's
+  #test.custom_location alone)."
+  [a]
+  (boolean (and (seq? a) (= 'dialect-attr (first a)) (string? (second a)) (string? (nth a 2 nil))
+                (some #{"NativeAttrTrait<\"IsLocation\">"} (:traits (ods-attr-type-def (str (second a) "." (nth a 2))))))))
+
+;; DenseElementTypeInterface's element types beyond the builtin ones (mlir/include/mlir/IR/BuiltinTypeInterfaces.td): their
+;; getDenseElementBitSize, convertFromAttribute and convertToAttribute, C++ code ported by hand
+
+(defn- int-attr-width
+  "An IntegerAttr form's type's getIntOrFloatBitWidth, nil when the form is no IntegerAttr."
+  [a]
+  (when (and (seq? a) (= 'int (first a)) (integer? (second a)))
+    (let [t (nth a 2 'i64)]
+      (cond (= 'index t) nil
+            (symbol? t) (when-let [[_ n] (re-matches #"(?:i|si|ui)([0-9]+)" (name t))] (Long/parseLong n))))))
+
+(def ^:private dense-element-types
+  {;; mlir/test/lib/Dialect/Test/TestTypes.cpp:604-627 (TestDenseElementType): 32 bits; from an IntegerAttr of a 32-bit
+   ;; type its getSExtValue as an int32_t's bytes (memcpy: the host's order, little-endian); to an IntegerAttr of i32
+   ["test" "dense_element"]
+   {:bytes 4
+    :from (fn [a] (when (= 32 (int-attr-width a))
+                    (let [v (.intValue (biginteger (second a)))]
+                      (if (contains? *broken* :dense-element-be)
+                        (byte-array (map unchecked-byte [(bit-shift-right v 24) (bit-shift-right v 16) (bit-shift-right v 8) v]))
+                        (byte-array (map unchecked-byte [v (bit-shift-right v 8) (bit-shift-right v 16) (bit-shift-right v 24)]))))))
+    :to (fn [^bytes b] (list 'int (long (.getInt (.order (java.nio.ByteBuffer/wrap b) java.nio.ByteOrder/LITTLE_ENDIAN))) 'i32))}})
+
+(defn dense-element-type
+  "The port of a dialect type's DenseElementTypeInterface (`t` a `(dialect-type D MNEMONIC ...)` form), nil when none."
+  [t]
+  (when (and (seq? t) (= 'dialect-type (first t)))
+    (get dense-element-types [(second t) (nth t 2 nil)])))
+
+(defn- flat-elements [elems ^long rank]
+  (if (zero? rank) [elems] (mapcat #(flat-elements % (dec rank)) elems)))
+
+(defn dense-raw
+  "DenseElementsAttr::get(type, ArrayRef<Attribute>) for an element type of `dense-element-type`: each element's
+  convertFromAttribute, the storage one element when all are equal (DenseIntOrFPElementsAttrStorage::getKey); `elems` the
+  form's elements (one attribute: a splat), `fail` called with a message when an element does not convert."
+  ^bytes [t elems fail]
+  (let [{:keys [bytes from]} (dense-element-type (io/element-type t))
+        bytes (long bytes)
+        xs (if (vector? elems) (flat-elements elems (count (io/shape t))) [elems])
+        chunks (mapv (fn [x] (or (from x) (fail (str "incompatible attribute for element type: " (pr-str x))))) xs)
+        chunks (if (and (> (count chunks) 1) (every? #(java.util.Arrays/equals ^bytes (first chunks) ^bytes %) chunks))
+                 [(first chunks)]
+                 chunks)
+        out (java.io.ByteArrayOutputStream.)]
+    (doseq [^bytes c chunks] (.write out c 0 (int bytes)))
+    (.toByteArray out)))
+
+(defn dense-typed-form
+  "The `(dense-typed T ELEMS)` form of a DenseTypedElementsAttr of a `dense-element-type` element from its raw data (each
+  element convertToAttribute of its bytes, nested by the shape; one: a splat)."
+  [^bytes raw t]
+  (let [{:keys [bytes to]} (dense-element-type (io/element-type t))
+        bytes (long bytes) n (io/num-elements t) shape (io/shape t)
+        cnt (quot (alength raw) bytes)]
+    (when-not (and (pos? cnt) (zero? (mod (alength raw) bytes)) (or (= cnt 1) (= cnt n)))
+      (io/fail! (str "expected data size (" n " elements, " bytes " bytes each) does not match: " (alength raw) " bytes")))
+    (let [elems (mapv #(to (java.util.Arrays/copyOfRange raw (int (* (long %) bytes)) (int (* (inc (long %)) bytes)))) (range cnt))]
+      (list 'dense-typed t
+            (if (= cnt 1)
+              (first elems)
+              (letfn [(by [xs dims] (if (= 1 (count dims)) (vec xs)
+                                        (mapv #(by % (rest dims)) (partition (reduce * 1 (rest dims)) xs))))]
+                (by elems shape)))))))
 
 (defn registered?
   "Whether mlir-opt (every dialect registered) knows the operation: ODS defines it."

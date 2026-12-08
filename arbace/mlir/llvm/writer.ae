@@ -5,7 +5,8 @@
   AssemblyWriter's layout (printModule, printFunction, printBasicBlock with its `; preds =` comment at column 50, the
   `; Function Attrs:` comment). The text is repr/llvm's: the module becomes repr/llvm forms (doc/llvm/SPEC.md) and a :full layer
   whose gaps are AsmWriter's (the comments, blank lines and indentation), printed by arbace.repr.llvm.full/print-full."
-  (:require [arbace.mlir.llvm.ir :as ir]
+  (:require [arbace.mlir.llvm.debug :as dbg]
+            [arbace.mlir.llvm.ir :as ir]
             [arbace.repr.llvm.full :as full]
             [arbace.repr.llvm.print :as pr]
             [arbace.string :as str]))
@@ -50,19 +51,36 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Metadata
 
-(defn- md-node? [x] (and (map? x) (= :tuple (:md x))))
+(def ^:dynamic *di* "The debug info translation's state (arbace.mlir.llvm.debug: the distinct DI nodes)." nil)
+
+(defn- md-node?
+  "An MDNode: a tuple, a DI node, a distinct DI node's reference (a DIExpression is printed inline and has no slot)."
+  [x] (and (map? x) (#{:tuple :di :dref} (:md x))))
+
+(defn- md-key [n] (dbg/canon *di* n))
+
+(defn- md-node-operands [n]
+  (case (:md n)
+    :tuple (:ops n)
+    :di (dbg/operands n)
+    :dref (dbg/operands (dbg/node *di* n))))
 
 (def ^:dynamic *md-ids* "A distinct node's :id -> its slot (for the self references {:md :ref :id ID})." nil)
 
 (defn- create-md-slot!
   "SlotTracker::CreateMetadataSlot: the node, then its node operands, depth first."
   [^java.util.LinkedHashMap slots n]
-  (when-not (.containsKey slots n)
-    (.put slots n (.size slots))
-    (when-let [id (:id n)] (.put ^java.util.HashMap *md-ids* id (.get slots n)))
-    (doseq [o (:ops n)] (when (md-node? o) (create-md-slot! slots o)))))
+  (when (md-node? n)
+    (let [n (md-key n)]
+      (when-not (.containsKey slots n)
+        (.put slots n (.size slots))
+        (when-let [id (:id n)] (.put ^java.util.HashMap *md-ids* id (.get slots n)))
+        (doseq [o (md-node-operands n)] (create-md-slot! slots o))))))
 
-(defn- md-ref [^java.util.LinkedHashMap slots n] (symbol (str "!" (.get slots n))))
+(defn- md-ref [^java.util.LinkedHashMap slots n]
+  (let [i (.get slots (md-key n))]
+    (when (nil? i) (throw (ex-info "a metadata node without a slot" {:n n})))
+    (symbol (str "!" i))))
 
 (defn- md-operand-form
   [slots vf o]
@@ -72,7 +90,19 @@
     (= :ref (:md o)) (symbol (str "!" (.get ^java.util.HashMap *md-ids* (:id o))))
     (= :string (:md o)) (list '! (:s o))
     (= :value (:md o)) [(:t (:v o)) (vf (:v o))]
+    (= :expr (:md o)) (dbg/expr-form o)
     :else (throw (ex-info "metadata operand" {:o o}))))
+
+(defn- md-node-form
+  "A numbered node's form: a tuple's !{...}, a DI node's !DIKind(...)."
+  [slots vf n]
+  (let [opf #(md-operand-form slots vf %)]
+    (case (:md n)
+      :tuple (list '! (mapv opf (:ops n)))
+      :di (dbg/di-form n opf)
+      :dref (dbg/di-form (dbg/node *di* n) opf))))
+
+(defn- md-distinct? [n] (case (:md n) :tuple (boolean (:distinct n)) :di false :dref true))
 
 (def ^:private md-kind-order
   "LLVMContext's fixed metadata kinds in their IDs' order (llvm/include/llvm/IR/FixedMetadataKinds.def at llvmorg-23.1.5)."
@@ -104,6 +134,35 @@
          g (str p)]
      (.setLength p 0)
      (.add ^java.util.ArrayList (:cur s) (if override [g override] g)))))
+
+(defn- with-arg-comments
+  "The call's text `t` with AsmWriter's comments of its arguments (`/* TEXT */ ` before the argument, printInstruction's
+  PrintArgComment): `c` {:callee NAME :at {argument TEXT}}. The arguments are found after `@NAME(` at the list's depth 0."
+  ^String [^String t c]
+  (let [open (str "@" (:callee c) "(")
+        i0 (.indexOf t open)
+        _ (when (neg? i0) (throw (ex-info (str "the writer: no call of " (:callee c) " in " t) {})))
+        start (+ i0 (count open))
+        n (count t)
+        ;; the argument starts: after `(`, then after each `, ` at depth 0
+        starts (loop [i start depth 0 out [start]]
+                 (if (>= i n)
+                   out
+                   (let [ch (.charAt t (int i))]
+                     (cond
+                       (= ch \") (let [e (.indexOf t "\"" (int (inc i)))]
+                                   (when (neg? e) (throw (ex-info (str "the writer: an open string in " t) {})))
+                                   (recur (inc e) depth out))
+                       (#{\( \[ \{ \<} ch) (recur (inc i) (inc depth) out)
+                       (and (#{\) \] \} \>} ch) (zero? depth)) out
+                       (#{\) \] \} \>} ch) (recur (inc i) (dec depth) out)
+                       (and (= ch \,) (zero? depth)) (recur (+ i 2) depth (conj out (+ i 2)))
+                       :else (recur (inc i) depth out)))))
+        sb (StringBuilder. t)]
+    (doseq [[k txt] (rseq (into (sorted-map) (:at c)))]
+      (when (>= (long k) (count starts)) (throw (ex-info (str "the writer: no argument " k " in " t) {})))
+      (.insert sb (int (nth starts k)) (str "/* " txt " */ ")))
+    (str sb)))
 
 (defn- form!
   "A top-level form whose items are added by `f` (called with the stream)."
@@ -139,7 +198,7 @@
   "dso_local is printed when set and not implied (a local linkage, a non-default visibility)."
   [g] (and (:dso-local g) (not (#{:internal :private} (:linkage g))) (nil? (:visibility g))))
 
-(defn- global-form [g vf group-of]
+(defn- global-form [g vf group-of mdref]
   (let [linkage (:linkage g)
         init (:init g)]
     (apply list 'llvm/global (ir/global-name-form (:name g)) (:t g)
@@ -158,6 +217,7 @@
                    (when (:section g) [:section (:section g)])
                    (when (:comdat g) [:comdat (if (= (:comdat g) (:name g)) true (:comdat g))])
                    (when (:align g) [:align (:align g)])
+                   (when (seq (:md g)) [:md (vec (mapcat (fn [[k node]] [(symbol k) (mdref node)]) (sorted-attachments (:md g))))])
                    (when (seq (:attrs g)) [:attrs [(group-of (:attrs g))]])))))
 
 (defn- param-list [f numbered? ^java.util.IdentityHashMap slots]
@@ -188,6 +248,7 @@
   ^String [m]
   (binding [ir/*dl* (if-let [d (:datalayout m)] (ir/parse-datalayout d) ir/*dl*)
             *md-ids* (java.util.HashMap.)
+            *di* (:di m)
             ir/*block-labels* (java.util.HashMap.)]
     (let [s (stream)
           groups (java.util.LinkedHashMap.)
@@ -210,7 +271,8 @@
                                 [(:name f) slots])))]
       (doseq [[[fname tag] bid] (:block-tags m)]
         (.put ^java.util.HashMap ir/*block-labels* [fname tag] (symbol (str "%" (.get ^java.util.IdentityHashMap (get fn-slots fname) bid)))))
-      ;; processModule: the named metadata's nodes, the functions' attribute sets
+      ;; processModule: the global variables' attachments, the named metadata's nodes, the functions' attribute sets
+      (doseq [g (:globals m), [_ node] (sorted-attachments (:md g))] (create-md-slot! mdslots node))
       (doseq [[_ nodes] named n nodes] (create-md-slot! mdslots n))
       (doseq [g (:globals m)] (when (seq (:attrs g)) (group-of (:attrs g))))
       (doseq [f fns] (when (seq (:fn-attrs f)) (group-of (:fn-attrs f))))
@@ -236,7 +298,7 @@
             (simple-form! s (list 'llvm/comdat nm (keyword (kinds nm))) (if (= i (dec (count order))) "\n" "\n\n")))))
       (when (seq (:globals m))
         (text! s "\n")
-        (doseq [g (:globals m)] (simple-form! s (global-form g gvf group-of) "\n")))
+        (doseq [g (:globals m)] (simple-form! s (global-form g gvf group-of #(md-ref mdslots %)) "\n")))
       (when (seq (:aliases m))
         (text! s "\n")
         (doseq [a (:aliases m)]
@@ -268,11 +330,17 @@
           (doseq [b blocks, i (:insts b)]
             (when (and (:call i) (seq (:fn-attrs i))) (group-of (:fn-attrs i))))
           (doseq [[_ node] (sorted-attachments (:md f))] (create-md-slot! mdslots node))
-          (doseq [b blocks, i (:insts b), [_ node] (sorted-attachments (:md i))] (create-md-slot! mdslots node))
+          ;; processFunctionMetadata: each instruction's debug records (the variable or label, the location), then its attachments
+          (doseq [b blocks, i (:insts b)]
+            (if (:record i)
+              (doseq [node (:md-slots i)] (create-md-slot! mdslots node))
+              ;; processInstructionMetadata: an intrinsic call's metadata operands, then the attachments
+              (do (doseq [node (:md-operands i)] (when (md-node? node) (create-md-slot! mdslots node)))
+                  (doseq [[_ node] (sorted-attachments (:md i))] (create-md-slot! mdslots node)))))
           (text! s "\n")
           (let [cmt (remove vector? (:fn-attrs f))]
             (when (seq cmt) (text! s (str "; Function Attrs: " (str/join " " (map attr-comment-text cmt)) "\n"))))
-          (let [w {:v vf :group group-of :md (fn [node] (md-ref mdslots node))}
+          (let [w {:v vf :group group-of :md (fn [node] (md-ref mdslots node)) :mdop (fn [o] (md-operand-form mdslots vf o))}
                 head (fn-head-opts f group-of vf)
                 params (param-list f define? slots)
                 body (when define?
@@ -280,7 +348,7 @@
                               (apply list 'block (when (pos? bi) (symbol (str "%" (.get slots (:id b)))))
                                      (for [i (:insts b)]
                                        (let [core ((:form i) w)
-                                             core (if (seq (:md i))
+                                             core (if (and (seq (:md i)) (not (:record i)))
                                                     (concat core [:md (vec (mapcat (fn [[k node]] [(symbol k) (md-ref mdslots node)]) (sorted-attachments (:md i))))])
                                                     core)
                                              core (apply list core)]
@@ -306,9 +374,10 @@
                                              (if (empty? preds) " No predecessors!"
                                                  (str " preds = " (str/join ", " (map #(str "%" (.get slots (:id %))) preds))))
                                              "\n"))))
-                           (doseq [_ (:insts b)]
-                             (text! s "  ")
-                             (item! s)
+                           (doseq [i (:insts b)]
+                             ;; printDbgRecordLine's deeper indentation
+                             (text! s (if (:record i) "    " "  "))
+                             (item! s (when-let [c (:arg-comments i)] (fn [t] (with-arg-comments t c))))
                              (text! s "\n")))
                          (item! s)))))
             (text! s (if define? "\n" "\n")))))
@@ -325,15 +394,18 @@
       (when (pos? (.size mdslots))
         (text! s "\n")
         (doseq [[node n] mdslots]
-          (simple-form! s (apply list 'llvm/meta (symbol (str "!" n)) (list '! (mapv #(md-operand-form mdslots gvf %) (:ops node)))
-                                 (when (:distinct node) [:distinct true]))
+          (simple-form! s (apply list 'llvm/meta (symbol (str "!" n)) (md-node-form mdslots gvf node)
+                                 (when (md-distinct? node) [:distinct true]))
                         "\n")))
       (let [forms (vec (:forms s))
             layer {:items (vec (map (fn [form gaps]
                                       (let [items (pr/form-items form)]
                                         (when (not= (count items) (count gaps))
                                           (throw (ex-info "the writer's items" {:form form :items (count items) :gaps (count gaps)})))
-                                        (mapv (fn [[_ t] g] (if (vector? g) [(first g) (second g) (.hashCode ^String t)] g)) items gaps)))
+                                        (mapv (fn [[_ t] g] (if (vector? g)
+                                                                (let [o (second g)] [(first g) (if (fn? o) (o t) o) (.hashCode ^String t)])
+                                                                g))
+                                              items gaps)))
                                     forms (:gaps s)))
                    :end (str (:pending s))}]
         (full/print-full forms layer)))))

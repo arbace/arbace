@@ -14,8 +14,8 @@ doc/mlir/MLIR-SURVEY.md, ML7 and MLS16 (a).
 | `read FILE.mlirbc [-o OUT.ae]` | the file's forms as `.ae` text, its layer in the last line; a read error as mlir-opt prints it (`FILE:0:0: error: ...` and the producer's note), exit 1 |
 | `write IN.ae\|IN.mlir [-o OUT] [--version N] [--producer P] [--elide-resource-data]` | forms written as bytecode, as `mlir-opt -emit-bytecode` writes them (an `.ae` from `read` with its layer: the file's own version, producer and use-list orders unless given) |
 | `roundtrip [--record] [FILE...]` | each `.mlirbc` of the pin's `mlir/test` (all 34 by default) read, written back byte for byte, its generic print read again to the same forms and that text written to the same bytes |
-| `check [--record] [--version N] [--only RE] [runs] [samples] [bytecode-tests] [core-tier]` | `runs`: the RUN lines of `test/Bytecode`, `test/Dialect/Builtin/Bytecode`, the LLVM dialect's eight `--verify-roundtrip` tests (since L2) and the pin's other eight bytecode tests (since L3) run as lit runs them; the others: each section's text written to bytecode (at version N, default 6), read back to the same normal form and written again to the same bytes |
-| `td [--record]` | `mlir/bytecode-builtin.edn` and (since L2) `mlir/bytecode-llvm.edn` regenerated from the pin's `BuiltinDialectBytecode.td` and `LLVMDialectBytecode.td`, and (since L3) `mlir/bytecode-props.edn` from the op records of the dialects whose ops have native properties, compared byte for byte, each with its negative control |
+| `check [--record] [--version N] [--only RE] [--controls FILE] [runs] [samples] [bytecode-tests] [core-tier]` | `runs`: the RUN lines of `test/Bytecode`, `test/Dialect/Builtin/Bytecode`, the LLVM dialect's eight `--verify-roundtrip` tests (since L2) and the pin's other eight bytecode tests (since L3) run as lit runs them; the others: each section's text written to bytecode (at version N, default 6), read back to the same normal form and written again to the same bytes |
+| `td [--record]` | `mlir/bytecode-builtin.edn`, (since L2) `mlir/bytecode-llvm.edn` and (since L4) `mlir/bytecode-quant.edn` regenerated from the pin's `BuiltinDialectBytecode.td`, `LLVMDialectBytecode.td` and `QuantDialectBytecode.td`, and (since L3) `mlir/bytecode-props.edn` from the op records of the dialects whose ops have native properties, compared byte for byte, each with its negative control |
 
 Rows against `test/mlir/bytecode-results.edn`, every non-pass in a class of `test/mlir/divergences-bytecode.edn` (goi's
 format), the negative controls of `test/mlir/controls-bytecode.edn` failing and their checks passing. `REPR_MLIR_THREADS`
@@ -33,6 +33,7 @@ into the worktree's `.tmp/llvm-src/llvm-project-23.1.5.src/` (scratch, not commi
 | `arbace.repr.mlir.bytecode-td` | `mlir/tools/mlir-tblgen/BytecodeDialectGen.cpp`'s reading of `mlir/include/mlir/IR/BuiltinDialectBytecode.td` and (L2) `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td` (records by `arbace.asm.tablegen`'s evaluator): the tables `mlir/bytecode-builtin.edn` and `mlir/bytecode-llvm.edn`, data, not code |
 | `arbace.repr.mlir.bytecode-td`'s `props-table` (L3) | `mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp`'s reading of an op's properties (`Operator`'s arguments: each `Property` record's `storageType`, `writeToMlirBytecode`, `readFromMlirBytecode`, an `OpVariable`'s constraint unwrapped) over `mlir/include/mlir/Dialect/Affine/IR/AffineOps.td`, `LLVMIR/LLVMOps.td`, `Ptr/IR/PtrOps.td` and `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (the dialects of `mlir/ods.edn`'s ops with properties): the table `mlir/bytecode-props.edn`, 45 operations, 93 properties |
 | `arbace.repr.mlir.bytecode-props` (L3) | `OpDefinitionsGen.cpp`'s `genPropertiesSupport` (the order: the attributes by name, the properties as declared, the segment sizes) and `genPropertiesSupportForBytecode`; the bytecode code of `mlir/include/mlir/IR/Properties.td`'s families (`BoolProp`, `UnitProp`, `IntProp`, `StringProp`, `ArrayProp`'s list, `writeMlirBytecodeWithConvertToAttribute`) and `EnumAttr.td`'s `EnumProp`, matched text for text; `mlir/lib/IR/ODSSupport.cpp`'s `convertToAttribute`/`convertFromAttribute` (integers as `IntegerAttr`, `SmallVector<int64_t>`/`<int32_t>` as `DenseI64ArrayAttr`/`DenseI32ArrayAttr`) beside track D2's `arbace.repr.mlir.props` (the families' values, defaults and initial values) |
+| `arbace.repr.mlir.bytecode-quant` (L4) | `mlir/lib/Dialect/Quant/IR/QuantDialectBytecode.cpp` (`readDoubleAPFloat`, `readOptionalSignedVarInt`, their writers, the interface) over `mlir/bytecode-quant.edn` (QuantDialectBytecode.td's seven types, the records of the dialect BytecodeDialectGen selects); `mlir/lib/Dialect/Quant/IR/TypeParser.cpp` (the quant types' parse and print: `parseStorageType`, `parseQuantParams`, `printStorageType`, `printQuantParams`, `printDenseQuantizationParameters`) and `QuantTypes.cpp` (the storage types' default ranges, QuantStorageTypeInterface); `OpImplementation.h`'s double print (an `APFloat` through `printFloatValue`) |
 | `arbace.repr.mlir.bytecode-llvm` (L2) | `mlir/lib/Dialect/LLVMIR/IR/LLVMDialectBytecode.cpp` (`readOptionalArrayRef`/`writeOptionalArrayRef`, `readOptionalInt`/`writeOptionalInt`, `LLVMDialectBytecodeInterface`); the members of `mlir/bytecode-llvm.edn` mapped to and from the parameters of `LLVMAttrDefs.td` as track F's forms hold them (`mlir/ods.edn`, `arbace.repr.mlir.attrs`: DWARF names by `arbace.repr.mlir.attrs.dwarf`, enums by EnumsGen's stringify, AttrOrTypeFormatGen's struct printer's `!(getX() == T())` for the parameters left out) |
 | `arbace.repr.mlir.bytecode-builtin` | `mlir/lib/IR/BuiltinDialectBytecode.cpp`'s helpers (the dense i1 packing, `readPotentiallySplatString`, `FileLineColRange`'s values); `mlir/lib/IR/AttributeDetail.h`'s `getKey` (a splat when all elements are equal); `AsmPrinter.cpp`'s `printDenseElementsAttrImpl`, `printDenseIntElement`, `printDenseArrayAttr` |
 | `arbace.repr.mlir.apfloat` (`apfloat.ae`, shared with the printer since L2) | `llvm/lib/Support/APFloat.cpp` (the semantics table of every builtin float type, `initFromIEEEAPInt`, `convertIEEEFloatToAPInt`, one rounding `round-rational` for `convertFromString` and `convert`, one `toString`), `APInt.cpp`'s printing; `AsmPrinter.cpp`'s `printFloatValue`; the parser's literal reading (`StringRef::getAsDouble`, then `convert`). Track E2b's and track L's ports unified by L2 (§9) |
@@ -49,7 +50,7 @@ and types are read by interpreting the table `mlir/bytecode-builtin.edn` (Builti
 BytecodeDialectGen.cpp reads it); an attribute or type stored as its assembly text (any dialect without a custom encoding)
 is read by the text reader (`arbace.repr.mlir.builtin`, F's `dialect-attr`/`dialect-type` forms). The test dialect's
 encodings and versioned properties are ported (the corpus needs them); LLVM's are read through `mlir/bytecode-llvm.edn`
-since L2 (§9); quant's custom encodings are refused, named. Operations come out as the generic forms, named as MLIR's printer names them. The layer keeps what the forms cannot
+since L2 (§9); quant's through `mlir/bytecode-quant.edn` since L4 (§11). Operations come out as the generic forms, named as MLIR's printer names them. The layer keeps what the forms cannot
 say: version, producer, dialect versions, registered flags, use-list orders, a location range's stored values.
 
 Where MLIR's object is more than its print, the read form keeps the object in its metadata (DECISION 633-L2): an affine
@@ -89,13 +90,15 @@ bytes for text exist here, and builtin_fixed.mlir's own `cmp` against builtin_fi
   `-elide-resource-data-from-bytecode`, `-mlir-print-op-generic` (L3), `-verify-roundtrip` (its bytecode half, then the output as without it, as
   MlirOptMain.cpp's performActions: before L2 it printed nothing; anything else, a pass, `unsupported:`, classed), its output the
   canonical print (`asm/canonical-text` where an op printer is registered, generic otherwise; since L3 a text input's forms
-  printed as read back from their bytecode, without the text's value and block names, DECISION 633-L7), FileCheck by
+  printed as read back from their bytecode, without the text's value and block names, DECISION 633-L7; since L4 named as
+  AsmPrinter's SSANameState names them, DECISION 633-L9), FileCheck by
   `arbace.filecheck` (the line's own verdict), `cmp`, `diff`, `llvm-strings`. Errors as mlir-opt prints them.
 - **text**: a section's text read (`arbace.repr.mlir`), written at the version, read back: the same normal form (values
   numbered by definition, attributes and types by their writer entries, MLIRContext's uniquing; distinct ids renumbered by
   first occurrence; a registered op's properties merged with its attributes, since L3 an absent property at its storage's
-  initial value, DECISION 633-L8), then written again to the same bytes.
-  Corpora: `samples` (test/mlir/read-samples.mlir and oracle-samples.mlir), `bytecode-tests` (the RUN tests' sections),
+  initial value, DECISION 633-L8; since L4 the resources read back too, each referenced dialect resource and every
+  external one with the text's value), then written again to the same bytes.
+  Corpora: `samples` (test/mlir/read-samples.mlir, oracle-samples.mlir and, since L4, bytecode-samples.mlir), `bytecode-tests` (the RUN tests' sections),
   `core-tier` (test/mlir/corpus-tier.tsv's sections with no expected-* directive, DECISION 633-L1: an expected
   diagnostic's input is invalid IR or a pass's error, the read level's to judge; in seven processes, each about 2.2 GB at
   its peak); with `--version N` the rows are `text-vN/...`.
@@ -163,20 +166,29 @@ changed). Each fails as it must; each paired check passes.
 - **633-L6**: the mlir-opt of the RUN lines is simulated for the bytecode options only; a pass is `unsupported:` and classed.
 - **633-L7** (L3): the runs print a text input's forms as read back from their bytecode (§10).
 - **633-L8** (L3): an absent property holds its storage's initial value, in the writer and the normal form (§10).
+- **633-L9** (L4): the runs print with the values and blocks named as AsmPrinter's SSANameState names them (§11).
+- **633-L10** (L4): uselist_orders.mlir's two RUN lines stay classed: `-test-verify-uselistorder` is a test pass (§11).
+- **633-L11** (L4): a composite property's code is generated from Properties.td's templates and compared with the record's
+  text, never assumed from the storage type; the test dialect's own C++ is ported by hand, keyed by op and property (§11).
+- **633-L12** (L5): a native property's values (storage, convertToAttribute, convertFromAttribute) are
+  arbace.repr.mlir.props' family whenever it gives one (D4: ArrayProp, IntArrayProp, OptionalProp too), so the bytecode
+  reads and writes the forms the text reader gives; the bytes stay the coding's (633-L11), the two agreeing shape for
+  shape (§12).
 
 ## 8. What is left
 
-- Quant's custom encodings (QuantDialectBytecode.td: no row of the corpora has one).
-- LLVM's encodings checked against MLIR's own bytes: no `.mlirbc` of the pin carries one and the VM has no mlir-opt (§9).
-- Native properties (L3, §10): 61 of the table's 93 properties are coded; the other 32 are refused with the property named:
-  OptionalProp (the ptr dialect's `AlignmentProp`, the test dialect's optional ones: a bool, then the value; its attribute a
-  0- or 1-element ArrayAttr), ArrayProp of a property that is not an IntArrayProp (its attribute an ArrayAttr of the
-  elements'), nested arrays, a DefaultValuedProp with a storage default, a property's own C++ `writeToMlirBytecode` (the test
-  dialect's struct properties). No row of the corpora has one. Their bytes are not compared with MLIR's own: no `.mlirbc` of
-  the pin has a native property but the test ops' hand-written ones (§10's hand decode is the evidence).
-- The test dialect's DenseElementTypeInterface type, resources and custom location.
+- LLVM's and quant's encodings checked against MLIR's own bytes: no `.mlirbc` of the pin carries one and the VM has no
+  mlir-opt (§9, §11).
+- Native properties (§10, §11): 91 of the table's 93 properties are coded; two are refused with the property named:
+  `TestEnumPropAttrFormAlways` (an enum property stored in its custom attribute) and test.with_versioned_properties'
+  `VersionedProperties` beyond its hand-written op. No row of the corpora has either. Their bytes are not compared with
+  MLIR's own: no `.mlirbc` of the pin has a native property but the test ops' hand-written ones.
+- Another dialect's DenseElementTypeInterface type (tosa's), resources of a dialect but builtin and test.
 - The canonical prints of D's engine: VersionedProperties' custom printer, the complex dense element `(a,b)`.
-- The passes of the RUN lines (`-test-bytecode-roundtrip`, `-test-verify-uselistorder`, `-canonicalize`, lazy loading's pipeline).
+- Others' rows (L5, §12): the runs' print through the asmprinter's aliases and SMT's result names and `#smt.bv` printer
+  (P2's), ptr.gather's mask type in the read forms (D's).
+- The passes of the RUN lines (`-test-bytecode-roundtrip`, `-test-verify-uselistorder` (633-L10), `-canonicalize`, lazy
+  loading's pipeline).
 - Use-list orders of text input (633-L5).
 
 ## 9. L2 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 1a673549a merged)
@@ -359,3 +371,189 @@ Quant/Bytecode/types.mlir:1 and its section #0 at 6 and 0-5 (`:custom-encoding`,
 print-check is untouched: its run (`ARBACE_LOADED_LOG`) loads none of the bytecode namespaces (it loads
 `arbace.repr.mlir.props`, D2's, unchanged here); its differences from `test/mlir/print-results.edn` at this merge are the read
 level's (E1c re-records it).
+
+## 11. L4 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 6d621e8ff merged)
+
+**The two rows: SMT/integers' run** (the other, the custom location, below). Dialect/SMT/integers.mlir:1 reads since
+P's merge (smt.int.constant's C++ parser) and stopped at its FileCheck: `CHECK-NEXT: %c184467440737095516152 = smt.int.constant ...` expects the name smt.int.constant's
+getAsmResultNames gives, which 633-L7's print (the forms as read back, no names) did not give. DECISION 633-L9: the runs
+print the root with its values and blocks named as AsmPrinter's SSANameState names them (`arbace.repr.mlir.asmprinter/rename`,
+track E2b's port: `%0`, `%arg0`, `^bb1`, the ops' getAsmResultNames hooks), then the canonical text as before. integers.mlir:1
+passes; no other run moves (indirectbr.mlir:1, 633-L7's reason, still passes: SSANameState gives `^bb1(%0: i32)` as
+mlir-opt). Alternatives: (b) P2's printer (print-forms, aliases) for the whole print: P's, announced on the board, not
+merged; (c) keep 633-L7 and class the row. (a) taken; `*ssa-names*` false (the names as read) is its control. basic.mlir:1
+now stops later, at smt.apply_func's type transformer (still `:run-input-not-read`).
+
+**The test dialect's interfaces** (the 6 core-tier rows of `:test-dialect-interfaces`, all passing now):
+- `#test.custom_location` (IR/pretty-locations.mlir#0): a LocationAttrDef (its record's trait `NativeAttrTrait<"IsLocation">`,
+  mlir/ods.edn). TestBytecodeDialectInterface's writeAttribute writes only `#test.attr_params`, so MLIR writes this one as
+  its assembly text in the attribute section and the op's location refers to that entry (TestDialectInterfaces.cpp:74-83
+  writes `TestAttrParamsAttr` alone, failure otherwise); the reader's `parseAttribute(reader, opLoc)` into a `LocationAttr`
+  (BytecodeReader.cpp:2570) accepts it because it is one. The writer takes a
+  dialect attribute in a location's place when its AttrDef is a location (`bytecode-dialects/location-attr?`), the reader
+  gives it back as `(loc ATTR)`.
+- `!test.dense_element` (IR/dense-elements-type-interface.mlir#0-#2, Dialect/Tensor/fold-constant-extract-slice.mlir#3): a
+  DenseElementTypeInterface type (TestTypes.cpp:604-627: 32 bits, an IntegerAttr of a 32-bit type stored as its int32_t's
+  bytes, memcpy's little-endian; read back an IntegerAttr of i32). The builtin table's `DenseTypedElementsAttr` writes the
+  type and the raw blob (one element when all are equal, DenseIntOrFPElementsAttrStorage's getKey).
+- The test dialect's resources (IR/file-metadata-resources.mlir#0): `#test.e1di64_elements<handle>` printed as text
+  references a resource (IRNumbering.cpp:368-380: the fallback's print numbers the handles printResourceHandle prints; the
+  AttrDef's ResourceHandleParameter found in mlir/ods.edn), and TestResourceBlobManagerInterface's buildResources writes the
+  blobs, numbered data first as the builtin dialect's. The text check now compares the resources read back with the text's
+  too (`resources-difference`: each referenced dialect resource and every external one read back with the same value).
+
+**The properties left** (DECISION 633-L11). The composites are matched as the brief asked for L3's families: the code a
+template would generate for a candidate leaf (Properties.td at the pin: `OptionalProp` :603-780, `ArrayProp` :458-575,
+`IntArrayProp` :580-589, `DefaultValuedProp`, `_makePropStorage` :425-430) is built by TableGen's `!subst` on the template's
+text and compared with the record's `writeToMlirBytecode`, `readFromMlirBytecode`, `storageType`, `convertToAttribute` and
+`convertFromAttribute`, recursively (`std::optional<...>`, `::llvm::SmallVector<...>`), exactly one candidate required; the
+inner default a `_makePropStorage` initializer gives is the one part matched by shape. Coded since L4:
+- OptionalProp (ptr's `AlignmentProp`, the test dialect's): a bool, then the value; its attribute a 0- or 1-element ArrayAttr
+  (convertFromAttribute's "expected optional properties to materialize as arrays"); a nested optional held as `(::some x)`.
+- ArrayProp of any element (strings, nested arrays, optionals, units): the count, then each element's code; its attribute an
+  ArrayAttr of the elements'.
+- DefaultValuedProp with a storage default (`ArrayRef<T>{}`, `SmallVector<T>{}`: an empty array).
+- The test dialect's own C++, ported by hand and keyed by op and property, its text compared: `PropertiesWithCustomPrint`
+  (test.with_nice_properties: the label as an owned string, then the value as a varint, an int on reading; its attribute
+  `{label = "...", value = N : i32}`), `MyPropStruct` (test.with_wrapped_properties and its second: the content as an owned
+  string; its attribute a StringAttr).
+
+91 of the table's 93 properties are coded (L3: 61): bool 17, int 13, enum 22, string 6, int-array 4, attr 1, optional 18,
+array 9, nice 1. The two refused: `TestEnumPropAttrFormAlways` and `VersionedProperties` (§8). No row of the corpora has a
+composite; `test/mlir/bytecode-samples.mlir` (new, the samples corpus) holds 12 generic sections that reach every one: each
+written, read back to the same normal form and written again to the same bytes, at 6 and 5; below 5 the 8 with a
+non-initial property lose it, as MLIR (`:native-props-below-v5`).
+
+**Quant's encoding.** `mlir/bytecode-quant.edn` is generated from QuantDialectBytecode.td by `td` (BytecodeDialectGen.cpp's
+`-bytecode-dialect=Quant`: the .td includes BuiltinDialectBytecode.td, so the records are selected by their `dialect` field):
+seven types, codes 1 to 7 (AnyQuantizedType without and with its expressed type, CalibratedQuantizedType, UniformQuantizedType,
+UniformQuantizedPerAxisType, UniformQuantizedSubChannelType, QuantileQuantizedType), no attribute (the generated reader's
+"unknown attribute"). QuantDialectBytecode.cpp's helpers: `readDoubleAPFloat` (64 bits as writeAPIntWithKnownWidth writes
+them), `readOptionalSignedVarInt` (a bool, then a signed varint). The members come from the type's print parsed as
+TypeParser.cpp parses it (storage type, range, expressed type, scales and zero points, axes, block sizes, quantiles; the
+sub-channel scales a DenseElementsAttr of the expressed type, the zero points of the storage type's width), and the read
+type is the text reader's form of the type as QuantDialect::printType prints it (printStorageType, printQuantParams,
+printDenseQuantizationParameters; a double printed as OpImplementation.h's `operator<<(double)` does, an APFloat through
+printFloatValue: `-0.998`, `1.232100e+00`). Dialect/Quant/Bytecode/types.mlir's run and its section at every version pass.
+Its bytes are not compared with MLIR's own (no `.mlirbc` of the pin has a quant type).
+
+**Use-list orders** (DECISION 633-L10). The format carries them (BytecodeWriter.cpp:1104-1190's writeUseListOrders: the
+values of more than one use whose order is not the descending use IDs, `(ownerID << 32) | operandNumber`, as a full shuffle
+or index pairs) and the reader and writer keep them in the layer since ML7 (a `.mlirbc` read and written back keeps them).
+uselist_orders.mlir's two RUN lines run `-test-verify-uselistorder` (test/lib/IR/TestUseListOrders.cpp): the test pass
+shuffles each multi-use value's use-list in memory by `std::shuffle` over `std::default_random_engine` (seeds 1 and 54),
+writes at version 3, reads back, applies sortUseListOrder (BytecodeReader.cpp:2259-2370) and compares the orders. It is a
+pass over the in-memory use-lists, which the forms do not hold (633-L5); its verdict is the pass's. Kept in
+`:pass-not-simulated` (633-L6). Alternative: simulate it with the writer's encoding, the reader's sortUseListOrder and a
+permutation of our own (the verdict does not depend on which): not taken, a test pass and a use-list model the forms lack.
+
+**Fixed on the way.** `bytecode-dialects`' two caches of mlir/ods.edn's entries (`ods-op`, L3's, and `ods-attr-type-def`,
+L4's) were unlocked HashMaps shared by the check's threads: the first core-tier record gave
+Dialect/Bufferization/Transforms/lower-deallocations.mlir#5 a read-back failure ("attempting to parse a byte at the end of
+the bytecode") that no rerun gave. Both now under the map's lock.
+
+**Controls added** (`test/mlir/controls-bytecode.edn`, 26 controls and 24 checks; 17 before L4), each broken on one side
+by a knob (`bytecode-dialects/*broken*`, `bytecode-quant/*broken*`, L3's `bytecode-props/*broken*`, or the run's `:names`):
+`_control/run-smt-integers-names-read` (the runs print the names as read: integers.mlir's CHECK on
+`%c184467440737095516152` fails), `_control/text-custom-location-unwrapped` (the reader takes `#test.custom_location` for
+an attribute, not a location), `_control/text-dense-element-big-endian` (`!test.dense_element`'s elements written
+big-endian), `_control/text-resource-data-inverted` (a test dialect resource's first byte inverted: caught by the resources
+read back), `_control/text-optional-props-unflagged` (an OptionalProp written without its presence bool),
+`_control/text-array-props-unsized` (an ArrayProp without its count), `_control/text-nice-props-swapped`
+(PropertiesWithCustomPrint's value before its label), `_control/text-quant-scale-f32` and
+`_control/run-quant-types-scale-f32` (readDoubleAPFloat's double taken rounded to float: the section reads back to other
+types, types.mlir's CHECK on `9.987200e-01` fails); each with its `_check/...` passing. `td`'s quant table has its control
+(one code changed), as the others.
+
+**By hand** (no verdict): the VM's `llvm-tblgen` 23.1.7 `--print-records` of the pin's QuantDialectBytecode.td gives
+`QuantDialectTypes`' eight elements (ReservedOrDead and the seven types) and each one's members in the order of
+`mlir/bytecode-quant.edn`; no case where 23.1.7 and the pin differ.
+
+**The record** (`test/mlir/bytecode-results.edn`, re-recorded at 6d621e8ff merged; the core tier again after the caches'
+lock): 7,383 rows (7,252 before). Every changed row:
+
+| row | before | now | kind |
+|---|---|---|---|
+| run/Dialect/SMT/integers.mlir:1 | fail: the text read (smt.int.constant's C++ parser) | pass | improvement (P's read, 633-L9) |
+| run/Dialect/SMT/basic.mlir:1 | fail: the text read (smt.eq's C++ parser) | fail: the text read (smt.apply_func's type transformer) | same class `:run-input-not-read` |
+| run/Dialect/Quant/Bytecode/types.mlir:1 | fail: quant's encoding not ported | pass | improvement |
+| text/bytecode-tests/Dialect/Quant/Bytecode/types.mlir#0, and text-v0 to text-v5's (7 rows) | refused: quant's encoding | pass | improvement |
+| text/core-tier/IR/dense-elements-type-interface.mlir#0, #1, #2 | refused: a typed dense literal of `!test.dense_element` | pass | improvement |
+| text/core-tier/Dialect/Tensor/fold-constant-extract-slice.mlir#3 | refused: the same | pass | improvement |
+| text/core-tier/IR/file-metadata-resources.mlir#0 | refused: dialect 'test' resources | pass | improvement |
+| text/core-tier/IR/pretty-locations.mlir#0 | refused: not a location, `#test.custom_location` | pass | improvement |
+
+New rows, 131: 91 pass (26 core-tier sections the read level reads since the merge: Bytecode/bytecode-lazy-loading#0,
+bytecode_callback_with_spirv_and_custom_attr#0, IR/parser#0, IR/locations#0, pretty_printed_region_op#1-#3,
+Target/LLVMIR/openacc-llvm#0-#3, openmp-cli-fuse01/02, tile01-03 and others; the bytecode-tests lazy-loading#0, spirv#0 and
+Dialect/SMT/integers#0 at 6 and 0-5, 21; bytecode-samples.mlir's 12 at 6 and 5, and 4 of them at 0-4), 40 classed
+(bytecode-samples.mlir's 8 sections with a non-initial native property at 0-4, `:native-props-below-v5`). No row is gone,
+none regressed; the classes `:custom-encoding` and `:test-dialect-interfaces` hold no row now.
+
+**Proofs** at 5b2b73a92 (2026-12-08T13:39:02Z to 13:43:26Z, `.tmp/l4/proofs.sh`, each under the guard, one at a time):
+
+| check | result |
+|---|---|
+| roundtrip | 6 of 34, as before, its controls holding; 7.0 s, 1.24 GB peak |
+| td (four tables, each with its control) | byte for byte; 19.5 s, 0.90 GB peak |
+| check (runs, samples, bytecode-tests) | run 57 of 84 (55 before), text/samples 27 of 28, bytecode-tests 69 of 69, 0 unclassed, every control failing and every check passing; 28.9 s, 1.68 GB peak |
+| check core-tier | 6,585 of 6,586 (the one: print-unsafe-null-operand#0's undefined value), 0 unclassed; 2 min 4 s in seven processes, 2.34 GB peak (2.50 GB in the first record) |
+| `--version 0` samples bytecode-tests | 18 of 28 and 68 of 69, the rest classed; 12.8 s, 1.71 GB peak |
+| `--version 5` samples bytecode-tests | 27 of 28 and 69 of 69; 13.0 s, 1.66 GB peak |
+| print-check (`ARBACE_LOADED_LOG`) | 134 of 184, 4 unclassified, as at the coordinator's d7173be60 (P2's to class): it loads 93 namespaces, none of the bytecode ones; 58.3 s, 1.68 GB peak |
+
+## 12. L5 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 927aa2bf5 merged)
+
+**D4's property families.** D4 (arbace.repr.mlir.props) gives ArrayProp, IntArrayProp and OptionalProp families of its own:
+an array's storage the vector of its elements', an optional's `props/nullopt` or `(props/present v)` (`{::props/some v}`),
+their attributes an ArrayAttr, a DenseIxArrayAttr, a 0- or 1-element ArrayAttr; ArrayProp<I64Prop> is now `{:kind :array}`
+(an ArrayAttr of IntegerAttrs), where L3's value-family fallback had made it an :int-array (a DenseI64ArrayAttr). At the
+merge the bytecode refused it ("its coding and its family differ": L3's coding of ArrayProp<I64Prop> is IntArrayProp's
+code, the family D4's array), so test.with_array_properties (bytecode-samples.mlir#3-#5, `_check/text-array-props`) and
+test.op_with_property_predicates (#6, IR/test-op-property-predicates.mlir#0, #1) failed. DECISION 633-L12: the values are
+D4's family whenever it gives one, so the bytecode reads and writes the forms the text reader gives; the bytes stay the
+coding's (L3's family code, or L4's generated from the template and compared with the record, 633-L11); the two must
+agree shape for shape (`bytecode-props/agree?`: an :int-array coding, a length and each element's varint, agrees with an
+:int-array family and with an :array family of integers; an optional's coding with an optional family over an agreeing
+element; an array's likewise). L4's own optional storage (`nil`, `(::some x)`) is gone: the composites' families now use
+D4's representation (`:elem`, `props/nullopt`), and the conversions of :array, :int-array and :optional are props'.
+Alternatives: (b) keep L4's families and convert at the edge (two representations of one storage); (c) take the coding's
+family over D4's (the forms read back would hold `array<i64: ...>` where the text holds `[...]`: the control below). (a)
+taken. The 91 of 93 properties stay coded (:int-array 9 codings, :array 4, :optional 18, the rest as L4).
+
+**The rows that are not the bytecode's**, classed (`test/mlir/divergences-bytecode.edn`):
+- `:read-level-type` (new): ptr.gather's mask. PtrOps.td:128's TypesMatchWith transformer
+  `::llvm::cast<ShapedType>($_self).clone(IntegerType::get($_self.getContext(), 1))` is not applied by the format engine: the
+  read forms hold the op's type with the mask typed as the result (`vector<4xf32>`) where `%mask` is `vector<4xi1>`. The
+  bytecode writes each operand by its value, as MLIR, so the forms read back differ there (probed: op 42 of
+  Target/LLVMIR/ptr.mlir#0, op 41 of Dialect/Ptr/ops.mlir#0). Not AlignmentProp: ptr.load's and ptr.gather's alignment are
+  coded and bytecode-samples.mlir#11 passes. D's (the board, 2026-12-08); the rows: Ptr/ops.mlir:1, its section at 6 and
+  5, Target/LLVMIR/ptr.mlir#0.
+- `:native-props-below-v5`: the sections D4 lets read, LLVMIR/roundtrip.mlir#0 (llvm.add's overflowFlags) and
+  Ptr/ops.mlir#0 (ptr.ptr_add's flags), at 0 to 4, their native properties lost as MLIR loses them.
+- `:run-print-aliases`: LLVMIR/roundtrip.mlir:1, which reads since D4, stops at its line 840, `#alias_scope`: canonical-text
+  prints the attribute in place; print-check passes the file through the asmprinter's aliases, which the runs take with
+  P2's opt-print (announced, not merged at 927aa2bf5).
+- `:run-print-p2` (new): SMT/bitvectors.mlir:1 at its line 5, `%c5_bv32` (BVConstantOp::getAsmResultNames) and at line 7
+  `#smt.bv<92>` (BitVectorAttr's decimal printer): P2's; its section passes at every version.
+
+**Control added**: `_control/text-array-props-coding-family` (`bytecode-props/*broken*` :family-of-coding: an :int-array
+coding's values taken by the coding's own family, IntArrayProp's DenseI64ArrayAttr, not D4's ArrayProp family): the section
+reads back to `ints = array<i64: 1, -2, 3>` where the text holds `[1, -2, 3]`, and differs; `_check/text-array-props`
+passes.
+
+**Proofs** at d3ee9630c (2026-12-08T14:21:33Z to 14:27:19Z, `.tmp/l5/proofs.sh`, each under the guard, one at a time;
+peaks in GiB):
+
+| check | result |
+|---|---|
+| check (runs, samples, bytecode-tests) | run 59 of 84 (57 at L4), samples 27 of 28, bytecode-tests 73 of 74 (74 at the merge), 0 unclassed, every control failing and every check passing; 35.4 s, 1.92 peak |
+| check core-tier | 6,605 of 6,607 (print-unsafe-null-operand#0's undefined value; Target/LLVMIR/ptr.mlir#0, `:read-level-type`), 0 unclassed; 2 min 23 s in seven processes, 2.32 peak |
+| `--version 0` samples bytecode-tests | 18 of 28 and 71 of 74, the rest classed; 14.7 s, 1.80 peak |
+| `--version 5` samples bytecode-tests | 27 of 28 and 73 of 74; 15.3 s, 1.85 peak |
+| bytecode roundtrip | 6 of 34, as before, its controls holding; 5.8 s, 1.24 peak |
+| td (four tables, each with its control) | byte for byte; 14.0 s, 0.85 peak |
+| format-test, asm-test, roundtrip (`ARBACE_LOADED_LOG`) | ok, none loading a bytecode namespace (82, 79 and 79 namespaces); roundtrip core-tier 8,858 of 9,343 as recorded at 927aa2bf5; 4.7 s, 3.9 s, 1 min 49 s; 2.05 peak |
+
+`bytecode-results.edn` re-recorded (14:16:43Z to 14:21:07Z): 7,439 rows (7,383 at L4): 2 improved (SMT/array.mlir:1,
+SMT/basic.mlir:1), 3 changed, 43 new passing, 13 new failing, all classed.

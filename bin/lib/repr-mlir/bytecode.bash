@@ -10,13 +10,14 @@
 #   bin/repr-mlir bytecode roundtrip [--record] [FILE...]   each .mlirbc of the pin's mlir/test (default all 34) read, written back
 #                                               byte for byte, its generic print read again to the same forms and that text written
 #                                               to the same bytes; the controls of kinds bytes, print and version
-#   bin/repr-mlir bytecode td [--record]           mlir/bytecode-builtin.edn and mlir/bytecode-llvm.edn regenerated from the pin's
-#                                               BuiltinDialectBytecode.td and LLVMDialectBytecode.td, and mlir/bytecode-props.edn
+#   bin/repr-mlir bytecode td [--record]           mlir/bytecode-builtin.edn, mlir/bytecode-llvm.edn and mlir/bytecode-quant.edn
+#                                               regenerated from the pin's BuiltinDialectBytecode.td, LLVMDialectBytecode.td and
+#                                               QuantDialectBytecode.td (L4), and mlir/bytecode-props.edn
 #                                               (L3: the native properties' bytecode code) from the op records, compared byte
 #                                               for byte, each with its negative control (--record writes them)
-#   bin/repr-mlir bytecode check [--record] [--version N] [--only REGEX] [runs] [samples] [bytecode-tests] [core-tier]
+#   bin/repr-mlir bytecode check [--record] [--version N] [--only REGEX] [--controls FILE] [runs] [samples] [bytecode-tests] [core-tier]
 #                                               (default runs samples bytecode-tests; --only: the text corpora's sections whose
-#                                               ID it finds, those rows alone recorded)
+#                                               ID it finds, those rows alone recorded; --controls: another controls file)
 #                                               runs: the RUN lines of test/Bytecode, test/Dialect/Builtin/Bytecode, the LLVM
 #                                               dialect's --verify-roundtrip tests (arbace.repr.mlir.bytecode/llvm-run-files) and
 #                                               the pin's other bytecode tests (L3: other-run-files) as lit runs
@@ -35,11 +36,12 @@ bc_tool() { arbace_tool -m arbace.repr.mlir.bytecode "$@" --mlir "$mlir_dir" --t
 case $bc_verb in
   read|write) bc_tool "$bc_verb" "$@" ;;
   td)
-    # mlir/bytecode-builtin.edn and -llvm.edn regenerated from the pin's BuiltinDialectBytecode.td and LLVMDialectBytecode.td
+    # mlir/bytecode-builtin.edn, -llvm.edn and -quant.edn regenerated from the pin's BuiltinDialectBytecode.td, LLVMDialectBytecode.td
+    # and QuantDialectBytecode.td (L4)
     # and compared byte for byte (--record writes them), with their negative controls: a copy with one code changed must not
     # pass; then mlir/bytecode-props.edn (L3)
     bc_td() { arbace_tool -m arbace.repr.mlir.bytecode-td "$@"; }
-    for bc_d in builtin llvm; do
+    for bc_d in builtin llvm quant; do
       if [ "${1:-}" = --record ]; then
         bc_td table "$mlir_dir/include" "$root/mlir/bytecode-$bc_d.edn" "$bc_d"
       else
@@ -75,6 +77,7 @@ case $bc_verb in
         --record|--trace) bc_flags+=("$1"); shift ;;
         --version) bc_version=(--version "$2"); shift 2 ;;
         --only) bc_flags+=(--only "$2"); shift 2 ;;
+        --controls) bc_flags+=(--controls "$2"); shift 2 ;;
         runs|samples|bytecode-tests|core-tier) bc_parts+=("$1"); shift ;;
         *) echo "repr-mlir bytecode check: unknown argument $1" >&2; exit 2 ;;
       esac
