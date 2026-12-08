@@ -3057,6 +3057,8 @@
     (emit-branch! cont-b)
     (emit-block! cont-b "omp_offload.cont" true)))
 
+(declare emit-target-task!)
+
 (defn create-target!
   "createTarget on the host: the region outlined (emitTargetRegionFunction: named by the entry, with an offload entry its
   .region_id global, weak constant i8 0, registered), then emitTargetCall: without an ID the host fallback (the outlined
@@ -3064,7 +3066,7 @@
   teams and threads, the trip count), under the if clause's then arm with the fallback in its else arm. Nowait and depend
   refused (emitTargetTask). The point after it."
   [{:keys [offload-entry? alloca-ip entry-info default-attrs runtime-attrs if-cond inputs gen-map-info body-cb custom-mapper
-           nowait? dyn-mem fallback]}]
+           nowait? dyn-mem fallback deps]}]
   (when (target-device?) (orefuse "createTarget on the target device"))
   (let [fname (target-entry-fn-name entry-info)
         nf (create-outlined-target-fn! fname inputs body-cb)
@@ -3077,6 +3079,8 @@
                     (l/call-value! (ir/c-global 'ptr (:name @nf)) (list 'fn 'void (:params @nf))
                                    (conj (vec inputs) (ir/c-null 'ptr)) {}))
         info (new-target-data-info false true)
+        ;; RequiresOuterTargetTask
+        task? (boolean (or nowait? (seq deps)))
         then! (fn []
                 (swap! info assoc :has-nowait (boolean nowait?))
                 (let [mi (gen-map-info (cfg/ip))]
@@ -3093,14 +3097,21 @@
                                               (or nt (ir/c-int 'i32 0))))
                                           (:teams-thread-limit runtime-attrs) (:target-thread-limit runtime-attrs))
                         ident (ident! (srcloc-str! ";unknown;unknown;0;0;;") 0 0)
-                        trip (if-let [t (:trip-count runtime-attrs)] (int-cast! t 'i64 false) (ir/c-int 'i64 0))]
-                    (when nowait? (orefuse "a nowait target region (emitTargetTask)"))
-                    (emit-kernel-launch! id fallback!
-                                         {:n (:n @info) :rt rt :trip-count trip :num-teams num-teams :num-threads num-threads
-                                          :dyn-mem (or dyn-mem (ir/c-int 'i32 0)) :nowait? (:has-nowait @info)
-                                          :fallback fallback}
-                                         (:device-id runtime-attrs) ident alloca-ip))))
-        else! (fn [] (when nowait? (orefuse "a nowait target region (emitTargetTask)")) (fallback!))]
+                        trip (if-let [t (:trip-count runtime-attrs)] (int-cast! t 'i64 false) (ir/c-int 'i64 0))
+                        kargs {:n (:n @info) :rt rt :trip-count trip :num-teams num-teams :num-threads num-threads
+                               :dyn-mem (or dyn-mem (ir/c-int 'i32 0)) :nowait? (:has-nowait @info) :fallback fallback}]
+                    (if task?
+                      (emit-target-task! {:task-body (fn [dev rtloc talloca-ip]
+                                                       (if (and id dev) (emit-kernel-launch! id fallback! kargs dev rtloc talloca-ip)
+                                                           (fallback!)))
+                                          :device-id (:device-id runtime-attrs) :rtloc ident :alloca-ip alloca-ip :deps deps
+                                          :rt rt :nowait? (:has-nowait @info) :n (:n @info)})
+                      (emit-kernel-launch! id fallback! kargs (:device-id runtime-attrs) ident alloca-ip)))))
+        else! (fn []
+                (if task?
+                  (emit-target-task! {:task-body (fn [_ _ _] (fallback!)) :device-id nil :rtloc nil :alloca-ip alloca-ip
+                                      :deps deps :rt {} :nowait? nowait? :n 0})
+                  (fallback!)))]
     (cond (nil? id) (else!)
           (nil? if-cond) (then!)
           :else (emit-if-clause! if-cond then! else!))
@@ -3162,3 +3173,136 @@
     (let [rf (requires-flags)]
       (when (pos? (long rf))
         (emit-offloading-entry! (ir/c-null 'ptr) ".requires" 0 0x10 rf)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; emitTargetTask (O5): a target region with nowait or depend clauses as a task around its kernel launch
+
+(defn- new-named-struct!
+  "StructType::create(BODY, NAME): a new named struct (a taken name, which LLVMContext uniquifies with its counter, refused)."
+  [nm body]
+  (let [sym (symbol (str "%" nm))]
+    (when (contains? @ir/*named-types* sym) (orefuse (str "a second struct type named " nm " (LLVMContext's unique suffix)")))
+    (named-struct-type! nm body)))
+
+(defn- struct-gep-ib-named! [st p k nm]
+  (l/emit! {:t 'ptr :name nm
+            :form (fn [w] (list 'getelementptr :inbounds :nuw st (l/tv w p) (l/tv w (ir/c-int 'i32 0)) (l/tv w (ir/c-int 'i32 k))))}))
+
+(defn- load-shared-data!
+  "loadSharedDataFromTaskDescriptor: the task's shareds pointer (its kmp_task_ompbuilder_t's first field), loaded."
+  [twp task-t task]
+  (let [tt (struct-gep-ib! twp task 0 nil)
+        sh (if (= twp task-t) tt (struct-gep-ib! task-t tt 0 nil))]
+    (load! 'ptr sh nil)))
+
+(defn- emit-target-task-proxy-fn!
+  "emitTargetTaskProxyFunction: the internal .omp_target_task_proxy_func(i32 %thread.id, ptr %task) calling the outlined
+  function with the thread id, each privatized offloading array's copy in the task (its privates' field) and, with shareds, a
+  structArg copy of the task's shareds (memcpy); then ret void."
+  [callee callee-params privates-t twp task-t n-arrays struct-t struct-size]
+  (let [pf (internal-fn! ".omp_target_task_proxy_func" '[i32 ptr] ["thread.id" "task"] [])
+        [tid task] (:args @pf)
+        entry (first (:blocks @pf))]
+    (binding [l/*fn* pf l/*insert* entry l/*insert-before* nil l/*cur-loc* nil]
+      (let [arrays (when (pos? (long n-arrays))
+                     (let [privs (struct-gep-ib! twp task 1 nil)]
+                       (mapv #(struct-gep-ib! privates-t privs % nil) (range n-arrays))))
+            sarg (when struct-t
+                   (let [a (alloca! struct-t "structArg")
+                         ls (load-shared-data! twp task-t task)]
+                     (l/call-intrinsic! "memcpy" 'void [a ls (ir/c-int 'i64 struct-size) (ir/c-int 'i1 0)]
+                                        :arg-attrs [[(list :align (ir/pref-align struct-t))] [(list :align 1)]])
+                     a))]
+        (l/call-value! callee (list 'fn 'void callee-params) (cond-> (into [tid] arrays) sarg (conj sarg)) {})
+        (cfg/emit-ret-void!)))
+    pf))
+
+(defn- target-task-post-outline!
+  "emitTargetTask's post-outline callback: the proxy function, then at the outlined function's call the ident, the thread id,
+  __kmpc_omp_task_alloc (__kmpc_omp_target_task_alloc with the device for a nowait kernel launch) of the task with its
+  privates, the shareds and the privatized offloading arrays copied in, the dependences; without a target task
+  __kmpc_omp_wait_deps (with dependences), begin_if0, the proxy called, complete_if0; else __kmpc_omp_task(_with_deps);
+  the call and the modeling instructions erased."
+  [{:keys [outer-fn arrays array-types needs-target-task? device-id deps to-be-deleted]} nf {:keys [call call-block]}]
+  (let [call-args (vec (butlast (:operands (cfg/inst-info (cfg/record-of call-block (:id call))))))
+        n (count arrays)
+        shareds? (> (count call-args) (inc n))
+        task-t (rt-type [:struct "struct.kmp_task_ompbuilder_t"])
+        privates-t (when (pos? n) (new-named-struct! "struct.privates" array-types))
+        twp (if privates-t (new-named-struct! "struct.task_with_privates" [task-t privates-t]) task-t)
+        sarg (when shareds? (nth call-args (inc n)))
+        sarg-rec (when sarg (cfg/record-of (cfg/block-containing outer-fn (:id sarg)) (:id sarg)))
+        struct-t (when sarg (or (:t (:alloca sarg-rec)) (fail "the shareds' argument is not an alloca")))
+        struct-size (when struct-t (ir/alloc-size struct-t))
+        pf (emit-target-task-proxy-fn! (ir/c-global 'ptr (:name @nf)) (:params @nf) privates-t twp task-t n struct-t struct-size)]
+    (binding [l/*fn* outer-fn]
+      (cfg/restore-ip! [call-block (:id call)])
+      (let [ident (ident! (srcloc!) 0 0)
+            tid (thread-id! ident)
+            task-size (ir/c-int 'i64 (quot (+ (long (ir/size-in-bits twp)) 7) 8))
+            shareds-size (ir/c-int 'i64 (if struct-size struct-size 0))
+            pfv (ir/c-global 'ptr (:name @pf))
+            td (if needs-target-task?
+                 (runtime-call! "__kmpc_omp_target_task_alloc" [ident tid (ir/c-int 'i32 0) task-size shareds-size pfv device-id] nil)
+                 (runtime-call! "__kmpc_omp_task_alloc" [ident tid (ir/c-int 'i32 0) task-size shareds-size pfv] nil))]
+        (when shareds?
+          (let [ts (load-shared-data! twp task-t td)]
+            (l/call-intrinsic! "memcpy" 'void [ts sarg shareds-size (ir/c-int 'i1 0)]
+                               :arg-attrs [[(list :align 1)] [(list :align 1)]])))
+        (when (pos? n)
+          (let [privs (struct-gep-ib! twp td 1 nil)]
+            (doseq [[i v t] (map vector (range n) arrays array-types)]
+              (let [dst (struct-gep-ib! privates-t privs i nil)]
+                (l/call-intrinsic! "memcpy" 'void [dst v (ir/c-int 'i64 (quot (+ (long (ir/size-in-bits t)) 7) 8)) (ir/c-int 'i1 0)]
+                                   :arg-attrs [[(list :align 1)] [(list :align 1)]])))))
+        (let [dep-arr (emit-task-dependencies! deps)
+              n-deps (ir/c-int 'i32 (count deps))]
+          (cond
+            (not needs-target-task?)
+            (do (when dep-arr
+                  (runtime-call! "__kmpc_omp_wait_deps" [ident tid n-deps dep-arr (ir/c-int 'i32 0) (ir/c-null 'ptr)] nil))
+                (runtime-call! "__kmpc_omp_task_begin_if0" [ident tid td] nil)
+                ;; the control's broken rule :omp: the task completed before the proxy's call
+                (when (ir/*broken* :omp) (runtime-call! "__kmpc_omp_task_complete_if0" [ident tid td] nil))
+                (binding [l/*cur-loc* (cfg/dbg-loc (cfg/record-of call-block (:id call)))]
+                  (l/call-value! pfv (list 'fn 'void (:params @pf)) [tid td] {}))
+                (when-not (ir/*broken* :omp) (runtime-call! "__kmpc_omp_task_complete_if0" [ident tid td] nil)))
+            dep-arr
+            (runtime-call! "__kmpc_omp_task_with_deps" [ident tid td n-deps dep-arr (ir/c-int 'i32 0) (ir/c-null 'ptr)] nil)
+            :else (runtime-call! "__kmpc_omp_task" [ident tid td] nil)))
+        (cfg/erase! (cfg/block-containing outer-fn (:id call)) (:id call))))
+    (doseq [v (reverse to-be-deleted)]
+      (let [[fr b] (or (some (fn [fr] (some (fn [b] (when (cfg/index-of b (:id v)) [fr b])) (:blocks @fr))) [outer-fn nf])
+                       (fail "an OpenMP modeling instruction not found"))]
+        (l/set-name! fr (:id v) "")
+        (cfg/erase! b (:id v))))))
+
+(defn- emit-target-task!
+  "emitTargetTask: the builder's block split (target.task.body, then target.task.alloca), the thread id's modeling value
+  global.tid, the body by `task-body` (the device, the ident, the task's alloca point) at target.task.body, target.task.cont
+  after it; for a nowait kernel launch (a device) the offloading arrays that are not globals privatized (excluded from the
+  shareds); the region registered for finalize() with the post-outline callback. The point after it."
+  [{:keys [task-body device-id rtloc alloca-ip deps rt nowait? n]}]
+  (when l/*insert-before* (orefuse "emitTargetTask with instructions after the builder's point"))
+  (let [outer-fn l/*fn*
+        body (cfg/split-bb! outer-fn true "target.task.body")
+        talloca (cfg/split-bb! outer-fn true "target.task.alloca")
+        talloca-ip [talloca (cfg/first-id talloca)]
+        [val to-del] (fake-int-val! alloca-ip talloca-ip "global.tid" false)
+        _ (cfg/restore-ip! [body (cfg/first-id body)])
+        _ (task-body device-id rtloc talloca-ip)
+        exit (l/new-block)
+        _ (emit-block! exit "target.task.cont" true)
+        needs-target-task? (boolean (and nowait? device-id))
+        pat (list 'array n 'ptr)
+        cands (when needs-target-task?
+                [[(:base rt) pat] [(:ptrs rt) pat] [(:mappers rt) pat] [(:mapnames rt) pat] [(:maptypes rt) (list 'array n 'i64)]
+                 [(:sizes rt) (list 'array n 'i64)]])
+        privatized (vec (for [[v t] cands :when (and v (not (#{:null :global} (:k v))))]
+                          (if (= :local (:k v)) [v t] (orefuse "an offloading array to privatize that is a constant expression"))))
+        oi {:outer-fn outer-fn :outer-alloc-bb (first alloca-ip) :entry talloca :exit exit
+            :exclude (into [val] (map first privatized))
+            :arrays (mapv first privatized) :array-types (mapv second privatized) :needs-target-task? needs-target-task?
+            :device-id device-id :deps deps :to-be-deleted to-del}]
+    (add-outline! (assoc oi :post-outline (fn [nf x] (target-task-post-outline! oi nf x))))
+    (cfg/ip)))
