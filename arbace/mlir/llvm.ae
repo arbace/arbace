@@ -11,6 +11,7 @@
   or throws: {:mlir/translate MSG} for MLIR's own error, {:mlir/translate-refused WHAT} for what the port does not take yet."
   (:require [arbace.mlir.llvm.ir :as ir :refer [fail refuse]]
             [arbace.mlir.llvm.writer :as w]
+            [arbace.repr.mlir.apfloat :as apf]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -163,12 +164,14 @@
 ;; Constants (getLLVMConstant)
 
 (defn- float-bits
-  "A float attribute's bits in t's semantics: (float \"1.5\" T) or (int \"0x..\" T) hexadecimal bits."
-  [a t]
-  (let [v (second a)]
+  "A FloatAttr's APFloat bits in its own semantics (MLIR type `mt`): (float \"1.5\" T) read as the parser reads it (the spelling
+  as a double, then converted: arbace.repr.mlir.apfloat/parse-literal), (int \"0x..\" T) the hexadecimal bits."
+  [a mt]
+  (let [v (second a)
+        s (or (apf/semantics (str mt)) (refuse (str "a float literal of type " mt)))]
     (cond
       (and (= 'int (first a)) (string? v)) (biginteger (java.math.BigInteger. ^String (subs v 2) 16))
-      (= 'float (first a)) (ir/bits-of-decimal t v)
+      (= 'float (first a)) (apf/parse-literal s v)
       :else (fail (str "expected a float attribute: " (pr-str a))))))
 
 (defn- attr-type
@@ -182,7 +185,8 @@
   (let [[_ lit t] a
         t (resolve-alias t)
         [dims et] (case (first t) (vector tensor) [(vec (map #(if (vector? %) (first %) %) (second t))) (nth t 2)] (fail "dense type"))
-        flat (if (vector? lit) (vec (flatten lit)) [lit])]
+        flat-v (fn flat-v [x] (if (vector? x) (mapcat flat-v x) [x]))
+        flat (cond (nil? lit) [] (vector? lit) (vec (flat-v lit)) :else [lit])]
     [flat dims et]))
 
 (declare constant-of)
@@ -198,11 +202,16 @@
                         (ir/c-int lt (if (or (= 'i1 et) (and (symbol? et) (str/starts-with? (name et) "ui")))
                                        (ir/unsigned-of n w) n)))
     (ir/fp-type? lt) (ir/c-fp lt (cond
-                                   (and (seq? x) (= 'float (first x))) (float-bits x lt)
-                                   (and (seq? x) (= 'int (first x))) (float-bits x lt)
-                                   (integer? x) (ir/bits-of-decimal lt (str x))
-                                   (string? x) (ir/bits-of-decimal lt x)
+                                   (and (seq? x) (= 'float (first x))) (float-bits x et)
+                                   (and (seq? x) (= 'int (first x))) (float-bits x et)
+                                   (integer? x) (float-bits (list 'float (str x) et) et)
+                                   (string? x) (float-bits (list 'float x et) et)
                                    :else (fail (str "float element " (pr-str x)))))
+    (and (ir/struct-type? lt) (seq? x) (= 'cplx (first x)))
+    (let [[es] (ir/struct-body lt)
+          cet (if (and (seq? et) (= 'complex (first et))) (second et) et)]
+      (when-not (= 2 (count es)) (fail "a complex element for a struct of other than two members"))
+      (ir/c-struct lt [(elem-constant (nth x 1) (first es) cet) (elem-constant (nth x 2) (second es) cet)]))
     :else (refuse (str "a dense element of type " lt))))
 
 (defn- seq-elem-type [lt] (if (or (ir/vec-type? lt) (ir/array-type? lt)) (ir/elem-type lt) nil))
@@ -249,18 +258,22 @@
                            n))))
       (and (seq? a) (#{'float 'int} (first a)))
       (let [at (or (attr-type a) 'f64)
-            sem-t (ltype at)]
+            width (apf/width at)]
         (cond
-          (ir/fp-type? lt) (do (when (not= sem-t lt) (fail "FloatAttr does not match expected type of the constant"))
-                               (ir/c-fp lt (float-bits a lt)))
-          (= (ir/int-width lt) (ir/size-in-bits sem-t)) (ir/c-int lt (float-bits a sem-t))
+          ;; the 8-bit (and smaller) floats, and bfloat on targets without it, as integers of the float's width
+          (= (ir/int-width lt) width) (ir/c-int lt (float-bits a at))
+          (ir/fp-type? lt) (do (when (not= (ltype at) lt) (fail "FloatAttr does not match expected type of the constant"))
+                               (ir/c-fp lt (float-bits a at)))
           :else (fail "FloatAttr does not match expected type of the constant")))
       (and (seq? a) (= 'sym (first a)))
       (or (lookup-global (second a)) (fail (str "unknown symbol reference '" (second a) "' in constant")))
       (and (seq? a) (= 'dense (first a)))
       (let [[flat dims et] (dense-elements a)
             splat? (= 1 (count flat))]
-        (if splat?
+        (cond
+          ;; no element: buildSequentialConstant's empty ConstantArrays, all zero
+          (empty? flat) (ir/c-zero lt)
+          splat?
           (let [e (ir/elem-type lt)
                 child (if (or (ir/array-type? e) (ir/vec-type? e)) (constant-of e a) (elem-constant (first flat) e et))]
             (if (ir/vec-type? lt)
@@ -268,6 +281,7 @@
               (if (and (ir/null-value? child) (not (ir/fp-or-fp-vec? e)))
                 (ir/c-zero lt)
                 (data-array lt (repeat (ir/elem-count lt) child)))))
+          :else
           (let [inner (innermost lt)]
             (when (not= (count flat) (total-count lt)) (fail "dense attribute's element count does not match the type"))
             (shaped lt (mapv #(elem-constant % inner et) flat)))))
@@ -345,8 +359,8 @@
           (and (seq? v) (= 'int (first v))) (list (keyword nm) (int-value v))
           (integer? v) (list (keyword nm) v)
           (and (seq? v) (= 'dialect-attr (first v)) (= "constant_range" (nth v 2)))
-          (let [m (nth v 3) bw (:bitWidth m)]
-            (list (keyword nm) (str "i" (int-value bw) " " (int-value (:lower m)) ", " (int-value (:upper m)))))
+          (let [m (nth v 3) bw (long (int-value (or (:width m) (:bitWidth m))))]
+            (list (keyword nm) (str "i" bw " " (ir/wrap-signed (int-value (:lower m)) bw) ", " (ir/wrap-signed (int-value (:upper m)) bw))))
           :else (refuse (str "the parameter attribute " k " = " (pr-str v)))))
       (if (str/starts-with? k "llvm.")
         (refuse (str "the parameter attribute " k))
@@ -1008,6 +1022,23 @@
                                                          (emit! {:t rt :form (fn [w] (list 'shufflevector (tv w a) (tv w b)
                                                                                            [mt ((:v w) (if (every? #(= -1 %) mask) (ir/c-poison mt)
                                                                                                            (ir/c-vector mt (map #(if (= -1 %) (ir/c-poison 'i32) (ir/c-int 'i32 %)) mask))))]))}))))
+        (= nm "llvm.getelementptr")
+        (let [[base & dyn] (operand-values f)
+              raw (dense-i32 (attr f :rawConstantIndices))
+              ;; GEPIndicesAdaptor: kDynamicIndex (INT32_MIN) takes the next dynamic index, else an i32 constant
+              idxs (loop [rs raw ds dyn out []]
+                     (if-let [r (first rs)]
+                       (if (= (long r) Integer/MIN_VALUE)
+                         (recur (rest rs) (rest ds) (conj out (first ds)))
+                         (recur (rest rs) ds (conj out (ir/c-int 'i32 r))))
+                       out))
+              et (ltype (attr f :elem_type))
+              nw (long (int-value (or (attr f :noWrapFlags) 0)))
+              flags (vec (concat (cond (pos? (bit-and nw 1)) [:inbounds] (pos? (bit-and nw 2)) [:nusw]) (when (pos? (bit-and nw 4)) [:nuw])))
+              rt (result-type f)]
+          (set-result! f (if (and (ir/constant? base) (every? ir/constant? idxs))
+                           (refuse "folding getelementptr")
+                           (emit! {:t rt :form (fn [w] (apply list 'getelementptr (concat flags [et (tv w base)] (map #(tv w %) idxs))))}))))
         (= nm "llvm.va_arg") (let [[a] (operand-values f) rt (result-type f)]
                                (set-result! f (emit! {:t rt :form (fn [w] (list 'va_arg (tv w a) rt))})))
         (= nm "llvm.fence") (let [ord (orderings (long (int-value (attr f :ordering)))) ss (attr f :syncscope)]
@@ -1187,6 +1218,73 @@
   (let [cs (when (string? t) (str/split t #"-"))]
     (boolean (and (>= (count cs) 4) (re-find #"^(windows|win32)" (nth cs 2)) (.startsWith ^String (nth cs 3) "msvc")))))
 
+(defn- named-md-touch!
+  "Module::getOrInsertNamedMetadata: the named node, created last when new."
+  [nm]
+  (when-not (some #(= nm (first %)) (:named-md @*m*))
+    (swap! *m* update :named-md conj [nm []])))
+
+(defn- named-md-add!
+  "NamedMDNode::addOperand."
+  [nm node]
+  (named-md-touch! nm)
+  (swap! *m* update :named-md (fn [v] (mapv (fn [[n ns]] (if (= n nm) [n (conj ns node)] [n ns])) v))))
+
+(defn- lookup-function-global
+  "ModuleTranslation::lookupFunction's function, as a constant pointer (nil for none)."
+  [nm]
+  (when (some #(= nm (:name @%)) (:functions @*m*)) (lookup-global nm)))
+
+(defn- metadata-attr
+  "convertMetadataAttr (LLVMToLLVMIRTranslation.cpp): md_string, md_const (an integer), md_func, md_node; nil otherwise."
+  [a]
+  (let [a (resolve-alias a)]
+    (when (and (seq? a) (= 'dialect-attr (first a)) (= "llvm" (second a)))
+      (let [m (nth a 3)]
+        (case (nth a 2)
+          "md_string" (md-string (:value m))
+          "md_const" (let [v (resolve-alias (:value m))]
+                       (when (and (seq? v) (= 'int (first v)))
+                         (let [t (nth v 2)]
+                           (when (and (symbol? t) (re-matches #"[isu]i?[0-9]+" (name t)))
+                             (let [w (Long/parseLong (re-find #"[0-9]+" (name t)))]
+                               (md-const (ir/c-int (symbol (str "i" w)) (int-value v))))))))
+          "md_func" (when-let [g (lookup-function-global (second (resolve-alias (:name m))))] (md-const g))
+          "md_node" (md-tuple (map metadata-attr (resolve-alias (:operands m))))
+          nil)))))
+
+(defn- module-flag-value
+  "convertModuleFlagsOp's value: a string, an integer, CG Profile's entries, an array of strings, a profile summary."
+  [k v]
+  (let [v (resolve-alias v)
+        i64 #(md-const (ir/c-int 'i64 (int-value %)))]
+    (cond
+      (string? v) (md-string v)
+      (and (seq? v) (= 'int (first v))) (md-const (ir/c-int 'i32 (int-value v)))
+      (integer? v) (md-const (ir/c-int 'i32 v))
+      (and (vector? v) (= k "CG Profile"))
+      (md-distinct (for [e v :let [m (nth (resolve-alias e) 3)
+                                    fm (fn [s] (when s (when-let [g (lookup-function-global (second (resolve-alias s)))] (md-const g))))]]
+                     (md-tuple [(fm (:from m)) (fm (:to m)) (i64 (:count m))]))
+                   false)
+      (and (vector? v) (seq v) (every? string? (map resolve-alias v))) (md-tuple (map #(md-string (resolve-alias %)) v))
+      (and (seq? v) (= 'dialect-attr (first v)) (= "profile_summary" (nth v 2)))
+      (let [m (nth v 3)
+            pair (fn [s x] (md-tuple [(md-string s) (i64 x)]))]
+        (md-tuple (concat [(md-tuple [(md-string "ProfileFormat") (md-string (enum-str (:format m)))])
+                           (pair "TotalCount" (:total_count m)) (pair "MaxCount" (:max_count m))
+                           (pair "MaxInternalCount" (:max_internal_count m)) (pair "MaxFunctionCount" (:max_function_count m))
+                           (pair "NumCounts" (:num_counts m)) (pair "NumFunctions" (:num_functions m))]
+                          (when (some? (:is_partial_profile m)) [(pair "IsPartialProfile" (:is_partial_profile m))])
+                          (when-let [r (:partial_profile_ratio m)]
+                            [(md-tuple [(md-string "PartialProfileRatio") (md-const (ir/c-fp 'double (float-bits (resolve-alias r) 'f64)))])])
+                          [(md-tuple [(md-string "DetailedSummary")
+                                      (md-tuple (for [d (resolve-alias (:detailed_summary m)) :let [dm (nth (resolve-alias d) 3)]]
+                                                  (md-tuple [(i64 (:cut_off dm)) (i64 (:min_count dm)) (i64 (:num_counts dm))])))])])))
+      (and (seq? v) (= 'dialect-attr (first v)))
+      (refuse (str "a module flag's value of another dialect (IntrinsicIntegerAttrInterface): #" (second v) "." (nth v 2)))
+      :else (refuse "a module flag's value"))))
+
 (defn- prepare-module!
   "prepareLLVMModule: the data layout, the target triple, the module asm (from the module op's attributes)."
   [mattrs]
@@ -1194,10 +1292,39 @@
   (when-let [t (get mattrs :llvm.target_triple)] (swap! *m* assoc :triple t))
   (when-let [a (get mattrs :llvm.module_asm)] (swap! *m* assoc :asm (vec a)))
   (doseq [k (keys mattrs)]
-    (when (and (keyword? k) (#{"dlti.dl_spec" "dlti.target_system_spec" "llvm.ident" "llvm.commandline" "llvm.dependent_libraries"} (name k)))
-      (refuse (str "the module attribute " (name k))))))
+    (when (and (keyword? k) (#{"dlti.dl_spec" "dlti.target_system_spec"} (name k)))
+      (refuse (str "the module attribute " (name k)))))
+  ;; convertOperation(*module): the module's dialect attributes through their dialects' amendOperation (llvm's ignores them)
+  (doseq [k (sort-by name (filter #(and (keyword? %) (.contains (name %) ".")) (keys mattrs)))
+          :let [d (subs (name k) 0 (.indexOf (name k) "."))]]
+    (when (and (amending-dialects d) (not= d "llvm"))
+      (refuse (str "the dialect attribute " (name k)))))
+  ;; createIdentMetadata, createCommandlineMetadata, createDependentLibrariesMetadata
+  (doseq [[k nm] [[:llvm.ident "llvm.ident"] [:llvm.commandline "llvm.commandline"]]]
+    (when-let [v (get mattrs k)]
+      (when (string? v) (named-md-add! nm (md-tuple [(md-string v)])))))
+  (when-let [v (get mattrs :llvm.dependent_libraries)]
+    (named-md-touch! "llvm.dependent-libraries")
+    (doseq [l (resolve-alias v)] (named-md-add! "llvm.dependent-libraries" (md-tuple [(md-string l)])))))
+
+(defn- di-subprogram
+  "The DISubprogram a function's location carries (a fused location's metadata), or nil."
+  [f]
+  (let [walk (fn walk [l]
+               (let [l (resolve-alias l)]
+                 (when (seq? l)
+                   (case (first l)
+                     loc (walk (second l))
+                     fused-loc (let [md (resolve-alias (nth l 2 nil))]
+                                 (if (and (seq? md) (= 'dialect-attr (first md)) (= "di_subprogram" (nth md 2)))
+                                   md
+                                   (some walk (second l))))
+                     nil))))]
+    (walk (:loc (op-opts f)))))
 
 (defn- function-record [f]
+  ;; DebugTranslation::translate(func): a function with a DISubprogram gets its !dbg and its instructions' locations
+  (when (di-subprogram f) (refuse "a function's debug info (DISubprogram)"))
   (let [nm (attr f :sym_name)
         [ret params var?] (let [ft (resolve-alias (attr f :function_type)) m (nth ft 3)] [(ltype (:returnType m)) (mapv ltype (:params m)) (boolean (:varArg m))])
         aa (resolve-alias (attr f :arg_attrs))
@@ -1256,7 +1383,7 @@
                 fns (vec (for [o body :when (= "llvm.func" (op-name o))] (atom (function-record o))))]
             (doseq [o body]
               (let [n (op-name o)]
-                (when-not (#{"llvm.mlir.global" "llvm.mlir.alias" "llvm.mlir.ifunc" "llvm.func" "llvm.comdat" "llvm.module_flags"} n)
+                (when-not (#{"llvm.mlir.global" "llvm.mlir.alias" "llvm.mlir.ifunc" "llvm.func" "llvm.comdat" "llvm.module_flags" "llvm.linker_options" "llvm.named_metadata"} n)
                   (refuse (str "the top-level operation " n)))))
             (swap! *m* assoc :globals globals :aliases aliases* :ifuncs ifuncs :functions fns
                    :by-name (merge (into {} (for [g globals] [(:name g) (ir/c-global (gv-ptr (:as g)) (:name g))]))
@@ -1277,17 +1404,28 @@
                                        :else init)]
                             (assoc g :init init)))))
             (swap! *m* assoc :aliases (vec (for [a aliases*] (assoc a :aliasee (initializer-value (:region a))))))
-            ;; the module flags
-            (doseq [o body :when (= "llvm.module_flags" (op-name o))]
-              (doseq [fl (resolve-alias (attr o :flags))]
-                (let [m (nth (resolve-alias fl) 3)
-                      beh ({"error" 1 "warning" 2 "require" 3 "override" 4 "append" 5 "append_unique" 6 "max" 7 "min" 8} (enum-str (:behavior m)))
-                      v (resolve-alias (:value m))]
-                  (swap! *m* update :flags conj
-                         [beh (:key m) (cond
-                                         (string? v) (md-string v)
-                                         (and (seq? v) (= 'int (first v))) (md-const (ir/c-int 'i32 (int-value v)))
-                                         :else (refuse "a module flag's value"))]))))
+            ;; the other top-level operations, in order: the module flags, the linker options, the named metadata
+            (doseq [o body]
+              (case (op-name o)
+                "llvm.module_flags"
+                (do (named-md-touch! "llvm.module.flags")
+                    (doseq [fl (resolve-alias (attr o :flags))]
+                      (let [fl (resolve-alias fl)
+                            _ (when-not (and (seq? fl) (= 'dialect-attr (first fl)) (= "llvm" (second fl)) (= "mlir.module_flag" (nth fl 2)))
+                                (refuse (str "a module flag of another dialect (ModuleFlagAttrInterface): "
+                                             (if (and (seq? fl) (= 'dialect-attr (first fl))) (str "#" (second fl) "." (nth fl 2)) (pr-str fl)))))
+                            m (nth fl 3)
+                            beh ({"error" 1 "warning" 2 "require" 3 "override" 4 "append" 5 "append_unique" 6 "max" 7 "min" 8} (enum-str (:behavior m)))]
+                        (swap! *m* update :flags conj [beh (:key m) (module-flag-value (:key m) (:value m))]))))
+                "llvm.linker_options"
+                (named-md-add! "llvm.linker.options" (md-tuple (map #(md-string (resolve-alias %)) (resolve-alias (attr o :options)))))
+                "llvm.named_metadata"
+                (let [nm (attr o :metadata_name)]
+                  (named-md-touch! nm)
+                  (doseq [n (resolve-alias (attr o :nodes))]
+                    (let [md (metadata-attr n)]
+                      (when (and md (= :tuple (:md md))) (named-md-add! nm md)))))
+                nil))
             ;; the functions' bodies
             (doseq [fr fns]
               (when-let [p (:personality-sym @fr)]
@@ -1297,6 +1435,7 @@
                   (binding [*vals* (java.util.HashMap.)]
                     (convert-function-body! fr region)))))
             ;; addModuleFlagsIfNotPresent
+            (named-md-touch! "llvm.module.flags")
             (when-not (some #(= "Debug Info Version" (second %)) (:flags @*m*))
               (swap! *m* update :flags conj [2 "Debug Info Version" (md-const (ir/c-int 'i32 3))]))
             (when (and (msvc-triple? (:triple @*m*)) (not (some #(= "CodeView" (second %)) (:flags @*m*))))
