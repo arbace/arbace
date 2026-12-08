@@ -1975,3 +1975,80 @@
       (cfg/set-ip-end! exit)
       (runtime-call! "__kmpc_end_taskgroup" [ident tid] nil)
       (cfg/ip))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; createTeams (O4)
+
+(defn- teams-post-outline!
+  "createTeams' HostPostOutlineCB: the outlined function's arguments named global.tid.ptr, bound.tid.ptr (and data), before the
+  extractor's call __kmpc_fork_teams(ident, the number of shared arguments, the function[, the shareds]), the call and the
+  modeling instructions erased (in reverse)."
+  [{:keys [outer-fn ident to-be-deleted]} nf {:keys [call call-block]}]
+  (let [args (:args @nf)
+        call-args (vec (butlast (:operands (cfg/inst-info (cfg/record-of call-block (:id call))))))
+        shared? (= 3 (count args))]
+    (when-not (#{2 3} (count args)) (fail "createTeams: the outlined function must have two or three arguments only"))
+    (l/set-name! nf (:id (nth args 0)) "global.tid.ptr")
+    (l/set-name! nf (:id (nth args 1)) "bound.tid.ptr")
+    (when shared? (l/set-name! nf (:id (nth args 2)) "data"))
+    (binding [l/*fn* outer-fn]
+      (cfg/with-ip [(cfg/block-containing outer-fn (:id call)) (:id call)]
+        (runtime-call! "__kmpc_fork_teams"
+                       (cond-> [ident (ir/c-int 'i32 (- (count call-args) 2)) (ir/c-global 'ptr (:name @nf))]
+                         shared? (conj (nth call-args 2)))
+                       nil)))
+    (doseq [v (reverse (conj to-be-deleted call))]
+      (let [[fr b] (or (some (fn [fr] (some (fn [b] (when (cfg/index-of b (:id v)) [fr b])) (:blocks @fr))) [outer-fn nf])
+                       (fail "an OpenMP modeling instruction not found"))]
+        (l/set-name! fr (:id v) "")
+        (cfg/erase! b (:id v))))))
+
+(defn create-teams!
+  "createTeams on the host: the ident; at the function's entry block a split (teams.entry); the block split into teams.alloca,
+  teams.body and teams.exit; with a clause __kmpc_push_num_teams_51 (the bounds and the thread limit as i32, 0 when absent, the
+  lower bound the upper one; the if's selects numTeamsUpper and numTeamsLower); the body by `body-gen` (alloca point, code
+  point, the exit block); the modeling allocas gid.addr and tid.addr at the start of the function's entry block, their loads
+  gid.use and tid.use at the alloca point, excluded from the shareds; the region registered for finalize() with the
+  post-outline callback. The point at teams.exit's start."
+  [{:keys [body-gen num-teams-lower num-teams-upper thread-limit if-expr]}]
+  (when (target-device?) (orefuse "createTeams on the target device"))
+  (let [outer-fn l/*fn*
+        ident (ident! (srcloc!) 0 0)
+        entry (first (:blocks @outer-fn))]
+    (when (cfg/same? entry l/*insert*)
+      (let [body (cfg/split-bb! outer-fn true "teams.entry")]
+        (cfg/restore-ip! [body (cfg/first-id body)])))
+    (let [exit (cfg/split-bb! outer-fn true "teams.exit")
+          body (cfg/split-bb! outer-fn true "teams.body")
+          talloca (cfg/split-bb! outer-fn true "teams.alloca")]
+      (when (or num-teams-lower num-teams-upper thread-limit if-expr)
+        (let [upper (or num-teams-upper (ir/c-int 'i32 0))
+              lower (or num-teams-lower upper)
+              [upper lower] (if if-expr
+                              (do (when-not (= 'i1 (:t if-expr)) (orefuse "a teams if clause not of i1 (an icmp ne)"))
+                                  [(select! if-expr upper (ir/c-int 'i32 1) "numTeamsUpper")
+                                   (select! if-expr lower (ir/c-int 'i32 1) "numTeamsLower")])
+                              [upper lower])
+              limit (or thread-limit (ir/c-int 'i32 0))
+              lo (int-cast! lower 'i32 true)
+              up (int-cast! upper 'i32 true)
+              lim (int-cast! limit 'i32 true)
+              tid (thread-id! ident)]
+          (runtime-call! "__kmpc_push_num_teams_51" [ident tid lo up lim] nil)))
+      (let [talloca-ip [talloca (cfg/first-id talloca)]
+            _ (body-gen talloca-ip [body (cfg/first-id body)] [exit])
+            saved (cfg/ip)
+            outer-ip [entry (cfg/first-id entry)]
+            fake (fn [nm]
+                   (cfg/restore-ip! outer-ip)
+                   (let [addr (alloca! 'i32 (str nm ".addr"))]
+                     (cfg/restore-ip! talloca-ip)
+                     [addr (load! 'i32 addr (str nm ".use"))]))
+            [gid gid-use] (fake "gid")
+            [tid tid-use] (fake "tid")
+            oi {:outer-fn outer-fn :outer-alloc-bb entry :entry talloca :exit exit :exclude [gid tid]
+                :ident ident :to-be-deleted [gid gid-use tid tid-use]}]
+        (cfg/restore-ip! saved)
+        (add-outline! (assoc oi :post-outline (fn [nf x] (teams-post-outline! oi nf x))))
+        (cfg/restore-ip! [exit (cfg/first-id exit)])
+        (cfg/ip)))))
