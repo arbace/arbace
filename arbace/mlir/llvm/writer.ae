@@ -52,11 +52,14 @@
 
 (defn- md-node? [x] (and (map? x) (= :tuple (:md x))))
 
+(def ^:dynamic *md-ids* "A distinct node's :id -> its slot (for the self references {:md :ref :id ID})." nil)
+
 (defn- create-md-slot!
   "SlotTracker::CreateMetadataSlot: the node, then its node operands, depth first."
   [^java.util.LinkedHashMap slots n]
   (when-not (.containsKey slots n)
     (.put slots n (.size slots))
+    (when-let [id (:id n)] (.put ^java.util.HashMap *md-ids* id (.get slots n)))
     (doseq [o (:ops n)] (when (md-node? o) (create-md-slot! slots o)))))
 
 (defn- md-ref [^java.util.LinkedHashMap slots n] (symbol (str "!" (.get slots n))))
@@ -66,15 +69,21 @@
   (cond
     (nil? o) 'null
     (md-node? o) (md-ref slots o)
+    (= :ref (:md o)) (symbol (str "!" (.get ^java.util.HashMap *md-ids* (:id o))))
     (= :string (:md o)) (list '! (:s o))
     (= :value (:md o)) [(:t (:v o)) (vf (:v o))]
     :else (throw (ex-info "metadata operand" {:o o}))))
 
 (def ^:private md-kind-order
+  "LLVMContext's fixed metadata kinds in their IDs' order (llvm/include/llvm/IR/FixedMetadataKinds.def at llvmorg-23.1.5)."
   ["!dbg" "!tbaa" "!prof" "!fpmath" "!range" "!tbaa.struct" "!invariant.load" "!alias.scope" "!noalias" "!nontemporal"
-   "!mem.parallel_loop_access" "!nonnull" "!dereferenceable" "!dereferenceable_or_null" "!make.implicit" "!unpredictable"
-   "!invariant.group" "!align" "!llvm.loop" "!type" "!section_prefix" "!absolute_symbol" "!associated" "!callees"
-   "!irr_loop" "!llvm.access.group" "!callback" "!llvm.preserve.access.index" "!vcall_visibility" "!noundef" "!annotation"])
+   "!llvm.mem.parallel_loop_access" "!nonnull" "!dereferenceable" "!dereferenceable_or_null" "!make.implicit"
+   "!unpredictable" "!invariant.group" "!align" "!llvm.loop" "!type" "!section_prefix" "!absolute_symbol" "!associated"
+   "!callees" "!irr_loop" "!llvm.access.group" "!callback" "!llvm.preserve.access.index" "!vcall_visibility" "!noundef"
+   "!annotation" "!nosanitize" "!func_sanitize" "!exclude" "!memprof" "!callsite" "!kcfi_type" "!pcsections"
+   "!DIAssignID" "!coro.outside.frame" "!mmra" "!noalias.addrspace" "!callee_type" "!nofree" "!captures" "!alloc_token"
+   "!implicit.ref" "!nofpclass" "!call_target" "!inline_history" "!elf_section_properties" "!guid" "!mem.cache_hint"
+   "!block.uniformity.profile" "!callgraph"])
 
 (def ^:private md-kind-rank (into {} (map-indexed (fn [i k] [k i]) md-kind-order)))
 
@@ -176,7 +185,8 @@
 (defn module-text
   "The module's text, as llvm::Module::print writes it."
   ^String [m]
-  (binding [ir/*dl* (if-let [d (:datalayout m)] (ir/parse-datalayout d) ir/*dl*)]
+  (binding [ir/*dl* (if-let [d (:datalayout m)] (ir/parse-datalayout d) ir/*dl*)
+            *md-ids* (java.util.HashMap.)]
     (let [s (stream)
           groups (java.util.LinkedHashMap.)
           group-of (fn [as] (or (.get groups as) (let [n (.size groups)] (.put groups as n) n)))
@@ -299,7 +309,9 @@
       (when (pos? (.size mdslots))
         (text! s "\n")
         (doseq [[node n] mdslots]
-          (simple-form! s (list 'llvm/meta (symbol (str "!" n)) (list '! (mapv #(md-operand-form mdslots gvf %) (:ops node)))) "\n")))
+          (simple-form! s (apply list 'llvm/meta (symbol (str "!" n)) (list '! (mapv #(md-operand-form mdslots gvf %) (:ops node)))
+                                 (when (:distinct node) [:distinct true]))
+                        "\n")))
       (let [forms (vec (:forms s))
             layer {:items (vec (map (fn [form gaps]
                                       (let [items (pr/form-items form)]
