@@ -90,7 +90,15 @@
       (catch arbace.lang.ExceptionInfo e
         (let [x (ex-data e)]
           (cond (:mlir/error x)
-                {:stage :read :emitted [(d/error-at text (+ start (long (or (:at x) 0))) (:mlir/error x))]}
+                (let [p (+ start (long (or (:at x) 0)))
+                      ^String msg (:mlir/error x)]
+                  {:stage :read
+                   :emitted (-> [(d/error-at text p msg)]
+                                ;; Parser.cpp's parseCustomOperation attaches its note to the unknown dialect's error
+                                (into (when (re-find #"^Dialect `[^']*' not found for custom op " msg)
+                                        [(d/error-at text p (available-dialects-note) :note)]))
+                                ;; a reader's notes, [[AT MSG] ...] at section offsets
+                                (into (for [[at m] (:mlir/notes x)] (d/error-at text (+ start (long at)) m :note))))})
                 (:mlir/custom x)
                 (if-let [ds (custom-diags text start (:mlir/custom x))]
                   {:stage :read :emitted ds}
@@ -101,8 +109,8 @@
   "The judge output's first error message with its place, and when it is not an expected diagnostic left unproduced, the
   first one left: `MSG (at L:C)[ / not produced: TEXT]`."
   ^String [^String out]
-  (let [msgs (keep #(when-let [[_ _ ln col sev msg] (re-find #"^(.*?):(\d+):(\d+): (error|warning|note|remark): (.*)$" %)]
-                      {:line ln :col col :sev sev :msg msg})
+  (let [msgs (keep #(when-let [[_ _ ln col sev msg] (re-find #"^(.*?):(\d+):(?:(\d+):)? (error|warning|note|remark): (.*)$" %)]
+                      {:line ln :col (or col "0") :sev sev :msg msg})
                    (str/split-lines out))
         e (first (filter #(= "error" (:sev %)) msgs))
         left (some #(second (re-find #"^expected \w+ \"(.*)\" was not produced$" (:msg %))) msgs)]
