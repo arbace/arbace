@@ -224,6 +224,28 @@ property check takes it (EnumPropWithAttrForm's conversion, EnumAttr.td:631-644)
 B 4,548 clean, 946 clean with refusals (that `:property` one among them); B2 716 clean, 332 with refusals; C 502 none with
 refusals; 0 false positives.
 
+**M4 (queue 633, track M, 2026-12-08).** The table maps arm_sme, arm_neon, shard, acc and omp too (PREDS.md §9), and a
+successor's predicate sees the op's block (`:blocks-after` of the op view, from the section's forms bound as
+asm/*verify-forms*, which the check now binds; DECISION 633-M22 of doc/mlir/VERIFY.md); genSuccessorVerifier's message is
+`successor #N ('NAME') failed to verify constraint: ...` (CodeGenHelpers.cpp:246-247; the check had `('NAME)'`). Recorded on
+`mlir2-M-verify` over mlir2-1208 92848aa8b (105 s, 1.75 GB):
+
+| Set | 92848aa8b's record | M4 |
+|---|---|---|
+| A | 310 match, 6 refused, 4 unread | **316 match**, 0 refused, 4 unread |
+| B | 5,157 clean, 337 clean with refusals | 5,483 clean, 11 clean with refusals; **0 false positives** |
+| B2 | 1,043 clean, 5 clean with refusals | 1,045 clean, 3 clean with refusals; **0 false positives** |
+| C | 6 matched, 1,832 none, 40 none with refusals, 1 unexpected, 522 unread | **11 matched**, 1,866 none, 1 unexpected, 523 unread |
+
+A's six: IR/test-successor-verifier.mlir#2, #3 and Target/LLVMIR/arm-sme-invalid.mlir#0-#3 match. The sections refusing an op,
+by its dialect: omp 339, shard 10, arm_sme 9, arm_neon 8, acc 4 and test 4 to none; x86 2, tosa 2, spirv 2, shape 2, nvgpu 2,
+arm_sve 1, async 1, ptr 1 and bufferization 1 (B's `:eval`) left. C's one more unread is Dialect/LLVMIR/nvvm-target-invalid.mlir#1:
+NVVMTargetAttr's verifier (M4's `verify_nvvm.ae`, registered with the attribute parser) rejects its `#nvvm.target<O = 4>` at
+the read, MLIR's error there. C's five more matched are IR/invalid-properties.mlir#1-#5: the properties' convertFromAttribute
+(`verify-properties-conversion`, after the attributes', in declaration order; DECISION 633-M23 of doc/mlir/VERIFY.md). N
+unchanged (7 agree, 64 clean, 1 unread), other 8 none. The seven controls fail. Re-recorded at the merge of mlir2-1208
+c80d119b1 (`4a7194a5a`; 99 s, 1.69 GiB): the same counts.
+
 ## 4. Decisions
 
 - **633-K8 (taken): the matcher.** The check's own minimal matcher, cross-checked against M's on the 255 sections both

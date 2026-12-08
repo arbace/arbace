@@ -2170,15 +2170,20 @@ covers what.
   (`arbace.repr.mlir.ops.verify-nvvm`, `.verify-xevm`, `.verify-transform`, `.verify-dialects`: queue 633 track M4's hand ports,
   doc/mlir/VERIFY.md, ML6) and `test/mlir/ops-e1e/nvvm.edn`, `xevm.edn`, `transform.edn`: ports of the `verify()` of
   `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp` (with `NVVMTargetAttr::verify`, `verifyTarget` and
-  `NVVMDialect::verifyOperationAttribute`), `XeVMDialect.cpp`, `ROCDLDialect.cpp`'s `verifyOperationAttribute`,
+  `NVVMDialect::verifyOperationAttribute`), `XeVMDialect.cpp`, `ROCDLDialect.cpp`'s and
+  `mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp`'s `verifyOperationAttribute` (with
+  `mlir/lib/Interfaces/SideEffectInterfaces.cpp`'s `hasEffect`; called at `mlir/lib/IR/Verifier.cpp`'s verifyOnEntrance by M4's
+  lines in `arbace/mlir/verify.ae`, which also take `mlir/test/lib/Dialect/TestDyn/TestDynDialect.cpp`'s op verifier),
   `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`'s `GPUModuleOp::verify`, `mlir/lib/Dialect/Linalg/TransformOps/LinalgMatchOps.cpp`,
   `LinalgTransformOps.cpp` (InterchangeOp, PadOp, MultiTileSizesOp, PackGreedilyOp) and
   `mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp`, and the tables they read, `mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td`
   (the WMMA shapes, `NVVMRequiresSM`); M4's additions to `arbace/mlir/preds.ae`, `mlir/preds-hand.edn` and
   `arbace/mlir/verify_ods.ae` port the external models of `mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp` and
   `mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp`, `VectorType::scaleElementBitwidth` (`mlir/lib/IR/BuiltinTypes.cpp`),
-  `mlir/lib/TableGen/CodeGenHelpers.cpp`'s successor message and quote the predicates of
-  `mlir/include/mlir/Dialect/ArmNeon/ArmNeon.td` and `mlir/test/lib/Dialect/Test/TestOps.td`; the messages are the LLVM Project's
+  `mlir/lib/TableGen/CodeGenHelpers.cpp`'s successor message, `VectorType::allDimsScalable` (`mlir/include/mlir/IR/BuiltinTypes.td`),
+  setPropertiesFromAttr's properties (`mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp`, `mlir/lib/IR/ODSSupport.cpp`,
+  `mlir/lib/AsmParser/Parser.cpp`) and quote the predicates of `mlir/include/mlir/Dialect/ArmNeon/ArmNeon.td`,
+  `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td` and `mlir/test/lib/Dialect/Test/TestOps.td`; the messages are the LLVM Project's
   text and the cases' sections the pinned `mlir/test`'s, all from `llvm-project-23.1.5.src.tar.xz`, under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
