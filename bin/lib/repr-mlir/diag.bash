@@ -13,8 +13,8 @@
 #                                test/mlir/diag-results.edn (--record rewrites the run corpora's rows), every non-pass in a class of
 #                                test/mlir/divergences-diag.edn, the negative controls of test/mlir/controls-diag.edn (one section's
 #                                expected diagnostics judged against another's emitted ones, a terminator removed, a use moved before
-#                                its definition) failing as they must. --only LIST: the sections LIST names (ID a line), judged on
-#                                what ran, no controls. WORK .tmp/repr-mlir/diag
+#                                its definition) failing as they must, their subjects passing. --only LIST: the sections LIST names (ID a
+#                                line), judged on what ran (the controls run too). WORK .tmp/repr-mlir/diag
 diag_verb=${1:-}
 [ $# -gt 0 ] && shift
 export REPR_MLIR_SRC=$src

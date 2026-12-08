@@ -64,12 +64,34 @@
         x)
       x)))
 
+(defn- unique-form
+  "The spellings MLIR's uniquing makes one object: a StridedLayoutAttr's offset 0 written or not (AttributeParser.cpp,
+  parseStridedLayoutAttr: absent is 0); a memref's memory space 0 dropped (BuiltinTypes.cpp:634, skipDefaultMemorySpace),
+  an integer memory space's type i64 written or not (an untyped integer attribute is i64), its identity affine map layout
+  dropped (BuiltinTypes.cpp:656, MemRefType::get: no layout is the identity map)."
+  [x]
+  (cond
+    (and (= 'strided (first x)) (= 3 (count x)) (= 0 (nth x 2))) (with-meta (list 'strided (second x)) (meta x))
+    (and (= 'memref (first x)) (> (count x) 3))
+    (let [[_ dims elt & more] x
+          rank (if (vector? dims) (count dims) -1)
+          identity? (fn [a] (and (seq? a) (= 'affine-map (first a)) (= rank (second a)) (= 0 (nth a 2 nil))
+                                 (= (nth a 3 nil) (mapv #(symbol (str "d" %)) (range rank)))))
+          int0? (fn [a] (and (seq? a) (= 'int (first a)) (= 0 (second a))))
+          more (keep (fn [a] (cond (identity? a) nil
+                                   (int0? a) nil
+                                   (and (seq? a) (= 'int (first a)) (= 2 (count a))) (list 'int (second a) 'i64)
+                                   :else a))
+                     more)]
+      (with-meta (apply list 'memref dims elt more) (meta x)))
+    :else x))
+
 (defn canon
-  "A type or attribute with every alias replaced by its value, throughout (MLIR uniques types and attributes: two spellings
-  through aliases are the same object)."
+  "A type or attribute with every alias replaced by its value, throughout, and the spellings MLIR uniques to one object made
+  one (unique-form): two spellings of a type through aliases or defaults are the same object."
   [c x]
   (let [x (resolve-alias c x)]
-    (cond (seq? x) (with-meta (apply list (map #(canon c %) x)) (meta x))
+    (cond (seq? x) (unique-form (with-meta (apply list (map #(canon c %) x)) (meta x)))
           (vector? x) (mapv #(canon c %) x)
           (map? x) (into {} (map (fn [[k v]] [k (canon c v)])) x)
           :else x)))

@@ -160,7 +160,8 @@
 
 (defn- mutate
   "A control's forms (the metadata kept): :drop-terminator removes the last op of the first block, depth first, that has
-  one; :use-before-def moves the first op of a block whose operand an earlier op of that block defines to the block's front."
+  one; :use-before-def moves the first op of a block, its last (the terminator) aside, whose operand an earlier op of that
+  block defines to the block's front."
   [kind forms]
   (let [done (volatile! false)
         rebuild (fn [x xs] (with-meta (apply list xs) (meta x)))
@@ -172,7 +173,7 @@
                          j (first (keep-indexed (fn [j o]
                                                   (let [hit (some #(contains? @defined (base %)) (nth o 3))]
                                                     (doseq [r (nth o 1)] (vswap! defined conj (base r)))
-                                                    (when (and hit (pos? j)) j)))
+                                                    (when (and hit (pos? j) (< j (dec (count ops)))) j)))
                                                 ops))]
                      (if j
                        (do (vreset! done true)
@@ -194,24 +195,27 @@
     (mapv walk-op forms)))
 
 (defn- run-control
-  "A negative control: nil when its subject passes and the control fails, as it must; else why not."
+  "A negative control: [nil NOTE] when its subject passes and the control fails, as it must (NOTE the judge's first message);
+  else [WHY]."
   [{:keys [kind section other]} sections]
-  (let [{:keys [name text start end opts]} (sections section)
-        judge (fn [em] (:ok (d/judge-section name text start end em {:level (:level opts)})))
-        own (section-diags name text start end opts true)]
+  (let [{fname :name :keys [text start end opts]} (sections section)
+        judge (fn [em] (d/judge-section fname text start end em {:level (:level opts)}))
+        own (section-diags fname text start end opts true)
+        note (fn [r] [nil (reason-of (:output r))])]
     (cond
-      (not (judge (:emitted own))) (str "its subject " section " does not pass")
+      (not (:ok (judge (:emitted own)))) [(str "its subject " section " does not pass")]
       (= kind :swap)
       (let [o (sections other)
-            em (:emitted (section-diags (:name o) (:text o) (:start o) (:end o) (:opts o) true))]
-        (when (judge em) (str section " judged against " other "'s diagnostics passes")))
+            r (judge (:emitted (section-diags (:name o) (:text o) (:start o) (:end o) (:opts o) true)))]
+        (if (:ok r) [(str section " judged against " other "'s diagnostics passes")] (note r)))
       :else
       (let [s (subs ^String text (int start) (int end))
             [forms] (g/parse-section s)
             forms2 (mutate kind forms)
-            r (v/verify-forms (v/context name text start s forms2 opts) forms2)]
-        (cond (= forms forms2) (str "the mutation " (clojure.core/name kind) " changes nothing in " section)
-              (judge (:diags r)) (str section " with " (clojure.core/name kind) " passes"))))))
+            r (judge (:diags (v/verify-forms (v/context fname text start s forms2 opts) forms2)))]
+        (cond (= forms forms2) [(str "the mutation " (name kind) " changes nothing in " section)]
+              (:ok r) [(str section " with " (name kind) " passes")]
+              :else (note r))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the run
@@ -292,10 +296,10 @@
           (doseq [[i] rows :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i)))
           (doseq [[i] old-run :when (not (contains? runm i))] (swap! problems conj (str "recorded, not run: " i))))))
     ;; the controls
-    (when-not partial?
+    (do
       (doseq [ctl controls]
-        (let [why (try (run-control ctl section) (catch Throwable e (str "internal: " (.getMessage e))))]
-          (println (str "  control " (:id ctl) " (" (name (:kind ctl)) "): " (or why "fails, as it must")))
+        (let [[why note] (try (run-control ctl section) (catch Throwable e [(str "internal: " (.getMessage e))]))]
+          (println (str "  control " (:id ctl) " (" (name (:kind ctl)) "): " (or why (str "fails, as it must: " note))))
           (when why (swap! problems conj (str "control " (:id ctl) ": " why))))))
     (doseq [p (take 40 @problems)] (println (str "FAIL: " p)))
     (when (> (count @problems) 40) (println (str "FAIL: ... " (- (count @problems) 40) " more")))
