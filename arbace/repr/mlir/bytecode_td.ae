@@ -75,18 +75,25 @@
         true (assoc :builder (str/trim (sv r "cBuilder")))
         true (assoc :members (members r))))))
 
+(def tables
+  "The dialects' tables: [the .td under mlir/include, the table under the repo]."
+  {"builtin" ["mlir/IR/BuiltinDialectBytecode.td" "mlir/bytecode-builtin.edn"]
+   "llvm" ["mlir/Dialect/LLVMIR/LLVMDialectBytecode.td" "mlir/bytecode-llvm.edn"]})
+
 (defn table
-  "The table of the records of BuiltinDialectBytecode.td (read from INCLUDE, the pinned mlir/include)."
-  [^String include]
-  (let [w (tg/read-td "mlir/IR/BuiltinDialectBytecode.td" [include])
-        defs (vals (:defs w))
-        one (fn [cls] (let [xs (filter #(contains? (sups %) cls) defs)]
-                        (when-not (= 1 (count xs)) (throw (ex-info (str "expected one " cls ", found " (count xs)) {})))
-                        (first xs)))
-        attrs (one "DialectAttributes") types (one "DialectTypes")]
-    {:dialect (sv attrs "dialect")
-     :attributes (vec (map-indexed #(entry %1 %2 :attribute) (fv attrs "elems")))
-     :types (vec (map-indexed #(entry %1 %2 :type) (fv types "elems")))}))
+  "The table of the records of a dialect's bytecode .td (BuiltinDialectBytecode.td by default; read from INCLUDE, the pinned
+  mlir/include)."
+  ([^String include] (table include "builtin"))
+  ([^String include ^String dialect]
+   (let [w (tg/read-td (first (tables dialect)) [include])
+         defs (vals (:defs w))
+         one (fn [cls] (let [xs (filter #(contains? (sups %) cls) defs)]
+                         (when-not (= 1 (count xs)) (throw (ex-info (str "expected one " cls ", found " (count xs)) {})))
+                         (first xs)))
+         attrs (one "DialectAttributes") types (one "DialectTypes")]
+     {:dialect (sv attrs "dialect")
+      :attributes (vec (map-indexed #(entry %1 %2 :attribute) (fv attrs "elems")))
+      :types (vec (map-indexed #(entry %1 %2 :type) (fv types "elems")))})))
 
 (def ^:private key-order [:index :name :kind :of :def :c-type :read :known-size :predicate :getter :parser :printer :builder
                           :members :elem])
@@ -111,32 +118,33 @@
 
 (defn table-text
   "The table's text: a header comment, then the map, one entry a line group."
-  ^String [t]
-  (let [sb (StringBuilder.)]
-    (.append sb ";; mlir/bytecode-builtin.edn: the builtin dialect's bytecode encodings (doc/mlir/BYTECODE.md), made by\n")
-    (.append sb ";; bin/repr-mlir bytecode td (arbace.repr.mlir.bytecode-td) from llvm-project 23.1.5's\n")
-    (.append sb ";; mlir/include/mlir/IR/BuiltinDialectBytecode.td as BytecodeDialectGen.cpp reads it; do not edit\n")
-    (.append sb "{:dialect ") (.append sb (pr-str (:dialect t)))
-    (doseq [k [:attributes :types]]
-      (.append sb "\n ") (.append sb (pr-str k)) (.append sb "\n [")
-      (doseq [[j e] (map-indexed vector (get t k))]
-        (when (pos? j) (.append sb "\n  "))
-        (emit sb e 2))
-      (.append sb "]"))
-    (.append sb "}\n")
-    (.toString sb)))
+  (^String [t] (table-text t "builtin"))
+  (^String [t ^String dialect]
+   (let [sb (StringBuilder.) [td out] (tables dialect)]
+     (.append sb (str ";; " out ": the " dialect " dialect's bytecode encodings (doc/mlir/BYTECODE.md), made by\n"))
+     (.append sb ";; bin/repr-mlir bytecode td (arbace.repr.mlir.bytecode-td) from llvm-project 23.1.5's\n")
+     (.append sb (str ";; mlir/include/" td " as BytecodeDialectGen.cpp reads it; do not edit\n"))
+     (.append sb "{:dialect ") (.append sb (pr-str (:dialect t)))
+     (doseq [k [:attributes :types]]
+       (.append sb "\n ") (.append sb (pr-str k)) (.append sb "\n [")
+       (doseq [[j e] (map-indexed vector (get t k))]
+         (when (pos? j) (.append sb "\n  "))
+         (emit sb e 2))
+       (.append sb "]"))
+     (.append sb "}\n")
+     (.toString sb))))
 
 (defn- slurp-text ^String [^String path]
   (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
 
 (defn -main [& args]
-  (let [[verb a b] args]
+  (let [[verb a b d] args d (or d "builtin")]
     (case verb
-      "table" (let [s (table-text (table a))]
+      "table" (let [s (table-text (table a d) d)]
                 (with-open [o (java.io.FileOutputStream. ^String b)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))
                 (println "wrote" b))
-      "check" (let [s (table-text (table a)) old (slurp-text b)]
+      "check" (let [s (table-text (table a d) d) old (slurp-text b)]
                 (if (= s old)
                   (println "bytecode td: the table regenerated is" b "byte for byte")
                   (do (println "FAIL: bytecode td: the table regenerated differs from" b) (System/exit 1))))
-      (do (println "usage: table INCLUDE OUT | check INCLUDE FILE") (System/exit 2)))))
+      (do (println "usage: table INCLUDE OUT [DIALECT] | check INCLUDE FILE [DIALECT]") (System/exit 2)))))

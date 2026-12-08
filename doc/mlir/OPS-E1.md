@@ -231,6 +231,46 @@ generic print reads back to the same forms whichever track registers the attribu
 `gpu.launch` beyond ODS's (their `:verify` is ODS's alone), omp's ops' verifiers but `omp.loop_nest`'s and
 `omp.canonical_loop`'s.
 
+## E1c: three follow-ups after D2 (2026-12-08)
+
+On `mlir2-E1-ops` after `mlir2-1208` at `c70058c23` (D2 merged; the core tier 8,811 pass by D's measure).
+
+- **`vector.contract`'s trait with an alias inside** (`Dialect/Vector/ops.mlir#0`, `#contraction_trait1 = {indexing_maps = ...,
+  iterator_types = #iterator_types1}`): `ContractionOp::parse` reads the dictionary `parseAttribute` built, whose values are the
+  aliases' values; the port resolves the outer alias and now the `iterator_types` value and its strings too (DECISION
+  633-E1-1's look-through; the forms keep the alias). `ops-test`: the section and an error case (a bad iterator type inside the
+  nested alias, `unexpected iterator_type (sideways)`), both failing without the fix with the roundtrip's message, and the
+  control `mute-contract-nested-alias`.
+- **omp's name hooks** (print-check): `NewCliOp::getAsmResultNames` (its generator found by `decodeCli` over the value's uses:
+  `canonloop...` for `omp.canonical_loop`, `grid<k>`/`intratile<k>` for `omp.tile`, `fused`/`canonloop_fuse` for `omp.fuse`, else
+  `cli`) and `CanonicalLoopOp::getAsmBlockArgumentNames` (`iv...`), both through `generateLoopNestingName` (the region walk in
+  reverse post order, the components' skips, `_r`, `_d`, `_s`), ported line by line into `arbace.repr.mlir.ops.omp`. The hooks
+  see where their op is and who uses a value through two tables the canonical printer builds in `rename`
+  (`arbace.repr.mlir.asmprinter`'s `value-uses`, bound as `names/*parent-of*` and `names/*uses-of*`). `getAsmBlockNames`'s
+  `^body_entry` is not ported (the printer has no block-name hook; the entry block's label is not printed by
+  `CanonicalLoopOp::print`).
+- **`#llvm.di_derived_type`'s `flags = Zero`** (print-check, `Dialect/LLVMIR/debuginfo.mlir`): `OptionalParameter<"DIFlags",
+  "DIFlags::Zero">`'s second argument is its summary (`AttrTypeBase.td`: `class OptionalParameter<string type, string desc =
+  "">`), so its default is `DIFlags()`, the value 0, and `AttrOrTypeFormatGen.cpp`'s print guard `!(flags == DIFlags())` leaves
+  it out. F's `default-form` took a value-initialized default for absent; an enum parameter's (not a `std::optional`'s) is now
+  the enum's value 0: `Zero` for DIFlags (`di_derived_type`, `di_composite_type`, `di_local_variable`), `None` for
+  `di_compile_unit`'s `emissionKind`, `Default` for its `nameTableKind`. `bin/repr-mlir attrs`: two rows of the record change,
+  `["llvm # di_compile_unit" :canonical 21]` to 17 and `:normalized 26` to 30: four sections write `emissionKind = None`
+  (`Dialect/LLVMIR/inlining-loop-annotation.mlir#0`, `Dialect/LLVMIR/loop-metadata.mlir#1`, `Target/LLVMIR/llvmir-debug.mlir#11`,
+  `Target/LLVMIR/loop-metadata.mlir#15`), which MLIR's printer leaves out; three control cases.
+- **`vector.mask`'s masked op in mlir-opt's output** (found by the print-check once `Dialect/Vector/ops.mlir` read through):
+  `MaskOp::print` calls `printCustomOrGenericOp`, which prints no results. The port printed a copy of the op without its read
+  names, which lost the op's identity (how it was read), so the op printed generic. Now the op itself is printed, its results
+  left out (`asm/print-custom-or-generic-op`'s new `results?` argument, D's API, additive), always for mlir-opt's output
+  (`pr/*mlir-opt*`), and for the read level's canonical print unless the text named them (DECISION 633-E1-5).
+
+Records: `test/mlir/print-results.edn` re-recorded (16 rows, every one an improvement: 12 fail to pass, of them E1c's
+`Dialect/LLVMIR/debuginfo.mlir`, `Dialect/OpenMP/cli-canonical_loop.mlir`, `cli-unroll-heuristic.mlir`, `cli-unroll-partial.mlir`,
+`Dialect/Vector/ops.mlir`, and D2's; 4 fail to fail that stop later, D2's and `Dialect/OpenMP/ops.mlir` now at
+`omp.declare_simd`'s `custom<UniformClause>`), `test/mlir/attrs-results.edn` (the two rows above); the class `:name-hooks-uses`
+of `test/mlir/divergences-print.edn` removed (its files pass); the controls `:broken-result-names-omp` and `:positive-omp-cli` in
+`test/mlir/controls-print.edn`.
+
 ## 23.1.7 against the pin
 
 None found. The VM's LLVM 23.1.7 (`/usr/lib/llvm23`) has no MLIR (no `mlir-opt`, no headers, no library), so no oracle run was
