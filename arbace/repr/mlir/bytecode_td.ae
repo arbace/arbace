@@ -76,24 +76,32 @@
         true (assoc :members (members r))))))
 
 (def tables
-  "The dialects' tables: [the .td under mlir/include, the table under the repo]."
+  "The dialects' tables: [the .td under mlir/include, the table under the repo, the dialect mlir-tblgen -gen-bytecode
+  -bytecode-dialect selects (nil: the .td's only one)]."
   {"builtin" ["mlir/IR/BuiltinDialectBytecode.td" "mlir/bytecode-builtin.edn"]
-   "llvm" ["mlir/Dialect/LLVMIR/LLVMDialectBytecode.td" "mlir/bytecode-llvm.edn"]})
+   "llvm" ["mlir/Dialect/LLVMIR/LLVMDialectBytecode.td" "mlir/bytecode-llvm.edn"]
+   ;; L4: QuantDialectBytecode.td (its types; no DialectAttributes)
+   "quant" ["mlir/Dialect/Quant/IR/QuantDialectBytecode.td" "mlir/bytecode-quant.edn" "Quant"]})
 
 (defn table
   "The table of the records of a dialect's bytecode .td (BuiltinDialectBytecode.td by default; read from INCLUDE, the pinned
   mlir/include)."
   ([^String include] (table include "builtin"))
   ([^String include ^String dialect]
-   (let [w (tg/read-td (first (tables dialect)) [include])
-         defs (vals (:defs w))
+   (let [[td _ sel] (tables dialect)
+         w (tg/read-td td [include])
+         ;; BytecodeDialectGen.cpp's selectedBcDialect: the records of that dialect alone (QuantDialectBytecode.td includes
+         ;; BuiltinDialectBytecode.td)
+         defs (filter #(or (nil? sel) (= sel (sv % "dialect"))) (vals (:defs w)))
+         ;; at most one of each (BytecodeDialectGen.cpp emits an empty reader and writer for a kind the .td does not list)
          one (fn [cls] (let [xs (filter #(contains? (sups %) cls) defs)]
-                         (when-not (= 1 (count xs)) (throw (ex-info (str "expected one " cls ", found " (count xs)) {})))
+                         (when (< 1 (count xs)) (throw (ex-info (str "expected one " cls ", found " (count xs)) {})))
                          (first xs)))
          attrs (one "DialectAttributes") types (one "DialectTypes")]
-     {:dialect (sv attrs "dialect")
-      :attributes (vec (map-indexed #(entry %1 %2 :attribute) (fv attrs "elems")))
-      :types (vec (map-indexed #(entry %1 %2 :type) (fv types "elems")))})))
+     (when-not (or attrs types) (throw (ex-info "expected a DialectAttributes or a DialectTypes" {})))
+     {:dialect (sv (or attrs types) "dialect")
+      :attributes (if attrs (vec (map-indexed #(entry %1 %2 :attribute) (fv attrs "elems"))) [])
+      :types (if types (vec (map-indexed #(entry %1 %2 :type) (fv types "elems"))) [])})))
 
 (def ^:private key-order [:index :name :kind :of :def :c-type :read :known-size :predicate :getter :parser :printer :builder
                           :members :elem])

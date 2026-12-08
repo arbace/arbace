@@ -614,7 +614,7 @@ mlir-print-check-record: ## the parse-and-print files' lit verdicts recorded int
 
 ## MLIR's bytecode (ML7, doc/mlir/BYTECODE.md; bin/repr-mlir bytecode)
 .PHONY: mlir-bytecode-roundtrip mlir-bytecode-check mlir-bytecode-core mlir-bytecode-record mlir-bytecode-td
-mlir-bytecode-td: ## mlir/bytecode-builtin.edn and mlir/bytecode-llvm.edn regenerated from the pin's BuiltinDialectBytecode.td and LLVMDialectBytecode.td, and mlir/bytecode-props.edn (the native properties' bytecode code) from its op records, compared byte for byte, each with its negative control (bin/repr-mlir bytecode td)
+mlir-bytecode-td: ## mlir/bytecode-builtin.edn, mlir/bytecode-llvm.edn and mlir/bytecode-quant.edn regenerated from the pin's BuiltinDialectBytecode.td, LLVMDialectBytecode.td and QuantDialectBytecode.td, and mlir/bytecode-props.edn (the native properties' bytecode code) from its op records, compared byte for byte, each with its negative control (bin/repr-mlir bytecode td)
 	bin/repr-mlir bytecode td
 mlir-bytecode-roundtrip: ## the 34 .mlirbc of the pin read, written back byte for byte, their generic print read again to the same forms, against test/mlir/bytecode-results.edn, its classes and controls (bin/repr-mlir bytecode roundtrip)
 	bin/repr-mlir bytecode roundtrip

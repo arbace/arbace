@@ -2198,9 +2198,9 @@ covers what.
   (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM
   (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/bytecode.ae`, `bytecode_io.ae`, `bytecode_td.ae`, `bytecode_builtin.ae`, `bytecode_read.ae`,
-  `bytecode_write.ae`, `bytecode_dialects.ae`, `bytecode_llvm.ae` (L2) and `bytecode_props.ae` (L3), and `apfloat.ae` (shared with the printer's entry above since queue 633's
+  `bytecode_write.ae`, `bytecode_dialects.ae`, `bytecode_llvm.ae` (L2), `bytecode_props.ae` (L3) and `bytecode_quant.ae` (L4), and `apfloat.ae` (shared with the printer's entry above since queue 633's
   L2) (`arbace.repr.mlir.bytecode` and its parts: MLIR's bytecode, ML7, queue 633 track L, doc/mlir/BYTECODE.md),
-  `bin/lib/repr-mlir/bytecode.bash`, `test/mlir/controls-bytecode.edn`,
+  `bin/lib/repr-mlir/bytecode.bash`, `test/mlir/controls-bytecode.edn`, `test/mlir/bytecode-samples.mlir` (L4),
   `test/mlir/divergences-bytecode.edn` and `test/mlir/bytecode-results.edn`: ports of `mlir/include/mlir/Bytecode/Encoding.h`
   and `BytecodeImplementation.h` (`readSparseArray`, `writeSparseArray`), `mlir/lib/Bytecode/Reader/BytecodeReader.cpp` (with
   its error messages), `mlir/lib/Bytecode/Writer/BytecodeWriter.cpp` and `IRNumbering.cpp`, `mlir/lib/IR/BuiltinDialectBytecode.cpp`,
@@ -2210,13 +2210,22 @@ covers what.
   (`ParsedResourceEntry::getKind`), `mlir/tools/mlir-tblgen/BytecodeDialectGen.cpp` (its reading of the records) and
   `OpDefinitionsGen.cpp` (`genPropertiesSupport`'s order, `genPropertiesSupportForBytecode`, `populateInherentAttrs`' segment
   sizes), the native properties' families of `mlir/include/mlir/IR/Properties.td` and `EnumAttr.td` (`writeToMlirBytecode`,
-  `readFromMlirBytecode`) with `mlir/lib/IR/ODSSupport.cpp`'s conversions (L3),
+  `readFromMlirBytecode`) with `mlir/lib/IR/ODSSupport.cpp`'s conversions (L3), and since L4 Properties.td's composite
+  templates (`OptionalProp`, `ArrayProp`, `IntArrayProp`, `DefaultValuedProp`: their code generated as the templates generate
+  it and compared with the records' text),
   `mlir/test/lib/Dialect/Test/TestDialectInterfaces.cpp`, `TestOpDefs.cpp` and `TestDialect.cpp` (the test dialect's bytecode
-  interface and versioned properties), `mlir/lib/Dialect/LLVMIR/IR/LLVMDialectBytecode.cpp` (`readOptionalArrayRef`,
-  `writeOptionalArrayRef`, `readOptionalInt`, `writeOptionalInt`; L2), `llvm/lib/Support/APFloat.cpp` and `APInt.cpp` (the float semantics, bit patterns,
+  interface and versioned properties; since L4 `PropertiesWithCustomPrint`'s and `MyPropStruct`'s `writeToMlirBytecode`,
+  `readFromMlirBytecode` and attribute conversions), `TestTypes.cpp` (L4: `TestDenseElementType`'s
+  DenseElementTypeInterface), `TestAttrDefs.td` with `mlir/include/mlir/IR/AttrTypeBase.td` (L4: `#test.custom_location`'s
+  `IsLocation` trait, `#test.e1di64_elements`' resource handle), `mlir/lib/Dialect/LLVMIR/IR/LLVMDialectBytecode.cpp` (`readOptionalArrayRef`,
+  `writeOptionalArrayRef`, `readOptionalInt`, `writeOptionalInt`; L2), `mlir/lib/Dialect/Quant/IR/QuantDialectBytecode.cpp`
+  (`readDoubleAPFloat`, `readOptionalSignedVarInt`, their writers, `QuantDialectBytecodeInterface`; L4),
+  `mlir/lib/Dialect/Quant/IR/TypeParser.cpp` and `QuantTypes.cpp` (the quant types' print and parse, the storage types'
+  ranges; L4), `llvm/lib/Support/APFloat.cpp` and `APInt.cpp` (the float semantics, bit patterns,
   `toString`, rounding) and of lit's RUN-line semantics (`llvm/utils/lit`); `mlir/bytecode-builtin.edn` and `mlir/bytecode-llvm.edn`
   are generated from the pinned `mlir/include/mlir/IR/BuiltinDialectBytecode.td` and
-  `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td`, and `mlir/bytecode-props.edn` (L3) from the op records of
+  `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td`, `mlir/bytecode-quant.edn` (L4) from
+  `mlir/include/mlir/Dialect/Quant/IR/QuantDialectBytecode.td`, and `mlir/bytecode-props.edn` (L3) from the op records of
   `mlir/include/mlir/Dialect/Affine/IR/AffineOps.td`, `LLVMIR/LLVMOps.td`, `Ptr/IR/PtrOps.td` and
   `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (their C++ snippets are the LLVM Project's text); all from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the
