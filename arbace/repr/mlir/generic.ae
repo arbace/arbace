@@ -240,6 +240,43 @@
     :string (let [k (l/string-value (l/text st) (l/tstart st) (l/tend st))] (l/consume! st) k)
     (l/fail! st msg)))
 
+;; queue 633 E1g: the dialect resources' checks of mlir-opt's parse (AsmParser/Parser.cpp:
+;; TopLevelOperationParser::parseDialectResourceFileMetadata, Parser::parseResourceHandle, ParsedResourceEntry::parseAsBlob):
+;; the dialects with an OpAsmDialectInterface are builtin's and test's (their blob managers: declareResource takes any key,
+;; parseResource a blob) and ml_program's (declareResource's default: no key)
+(def ^:dynamic *check-resources* "Whether the read makes these checks (a negative control binds it false)." true)
+(def ^:private resource-dialects #{"builtin" "test" "ml_program"})
+(def ^:private blob-dialects #{"builtin" "test"})
+
+(defn- resource-dialect-check!
+  "parseDialectResourceFileMetadata's body before its entries: the dialect loaded (at its name), with a resource handler (at
+  the current token)."
+  [st ^String n ^long npos]
+  (cond (not (if-let [h @b/registered-dialect-hook] (h n) true)) (l/fail! st (str "dialect '" n "' is unknown") npos)
+        (not (resource-dialects n)) (l/fail! st (str "unexpected 'resource' section for dialect '" n "'"))))
+
+(defn- resource-key-check!
+  "parseResourceHandle's declareResource (at the key): ml_program declares none."
+  [st ^String n ^String key ^long kpos]
+  (when-not (blob-dialects n) (l/fail! st (str "unknown 'resource' key '" key "' for dialect '" n "'") kpos)))
+
+(defn- resource-blob-check!
+  "ParsedResourceEntry::parseAsBlob of the value token (kind and spelling, at vpos): Token::getHexStringValue (a string, its
+  spelling's `0x` and pairs of hex digits), then at least the 4 bytes of the alignment, a power of 2 or 0."
+  [st ^String key kind ^String spelling ^long vpos]
+  (let [bytes (when (= :string kind) (subs spelling 1 (dec (count spelling))))
+        hex (when (and bytes (.startsWith ^String bytes "0x")) (subs bytes 2))]
+    (cond (not (and hex (even? (count hex)) (re-matches #"[0-9a-fA-F]*" hex)))
+          (l/fail! st (str "expected hex string blob for key '" key "'") vpos)
+          (< (count hex) 8)
+          (l/fail! st (str "expected hex string blob for key '" key "' to encode alignment in first 4 bytes") vpos)
+          :else
+          (let [b (fn [i] (Long/parseLong (subs hex (* 2 i) (+ 2 (* 2 i))) 16))
+                align (+ (b 0) (bit-shift-left (b 1) 8) (bit-shift-left (b 2) 16) (bit-shift-left (b 3) 24))]
+            (when (and (pos? align) (not (zero? (bit-and align (dec align)))))
+              (l/fail! st (str "expected hex string blob for key '" key "' to encode alignment in first 4 bytes, but got "
+                               "non-power-of-2 value: " align) vpos))))))
+
 (defn- parse-file-metadata [st]
   (l/consume! st)
   (list 'file-metadata
@@ -256,18 +293,26 @@
               (l/comma-list-until
                st :rbrace
                (fn []
-                 (let [n (if (l/keyword-like? st) (let [n (l/spelling st)] (l/consume! st) n)
-                             (l/fail! st "expected identifier key for 'resource' entry"))]
+                 (let [npos (l/tstart st)
+                       n (if (l/keyword-like? st) (let [n (l/spelling st)] (l/consume! st) n)
+                             (l/fail! st "expected identifier key for 'resource' entry"))
+                       dr? (= k "dialect_resources")]
                    (l/expect! st :colon "expected ':'")
                    (l/expect! st :lbrace "expected '{'")
+                   (when (and dr? *check-resources*) (resource-dialect-check! st n npos))
                    [(b/key-form n)
                     (l/comma-list-until
                      st :rbrace
                      (fn []
-                       (let [key (keyword-or-string st (if (= k "dialect_resources") "expected identifier key for 'resource' entry"
+                       (let [kpos (l/tstart st)
+                             key (keyword-or-string st (if dr? "expected identifier key for 'resource' entry"
                                                            "expected identifier key for 'external_resources' entry"))]
+                         (when (and dr? *check-resources*) (resource-key-check! st n key kpos))
                          (l/expect! st :colon "expected ':'")
-                         [key (resource-value st)]))
+                         (let [vkind (l/kind st) vspelling (l/spelling st) vpos (l/tstart st)
+                               v (resource-value st)]
+                           (when (and dr? *check-resources*) (resource-blob-check! st key vkind vspelling vpos))
+                           [key v])))
                      true)]))
                true)]))
          true)))

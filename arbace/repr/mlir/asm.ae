@@ -118,7 +118,26 @@
 
 (defn ods "The ODS table with its indexes (:op-index, :constraint-index, :dialect-index, :enum-index, :attr-def-index)." [] @ods-table)
 
-(defn op-def "The ODS entry of the op `name` (its full name), or nil." [name] (get (:op-index (ods)) name))
+(def ^:dynamic *stock*
+  "true: the registry of mlir-opt as Homebrew builds it, the oracle's (doc/mlir/ORACLE.md; queue 633 P4, DECISION 633-P10 in
+  doc/mlir/OPS-P.md): no mlir/test/lib (mlir/tools/mlir-opt/mlir-opt.cpp registers its dialects and passes only under
+  MLIR_INCLUDE_TESTS), so an op of the test dialect or of a Test*.td file (TestOps.td, TestOpsSyntax.td,
+  TestTransformDialectExtension.td, ...) has no ODS entry and no registration: op-def, op-entry and their users take it as
+  unregistered. As bytecode-dialects/*stock* for the bytecode writer (queue 633 L6). false: the pin's mlir-opt with its test
+  library, as the RUN lines run it."
+  false)
+
+(defn- test-lib-op? [^String name e]
+  (or (.startsWith name "test.") (when-let [l (:loc e)] (re-find #"^Test[A-Za-z]*\.td:" (str l)))))
+
+(defn op-def "The ODS entry of the op `name` (its full name), or nil (*stock*: nil for an op of mlir/test/lib)." [name]
+  (let [e (get (:op-index (ods)) name)]
+    (when-not (and *stock* e (test-lib-op? name e)) e)))
+
+(defn op-entry
+  "The op `name`'s registration (register-op!'s map), or nil (*stock*: nil for an op of mlir/test/lib)."
+  [^String name]
+  (when-not (and *stock* (test-lib-op? name (get (:op-index (ods)) name))) (.get op-registry name)))
 
 (defn constraint "The ODS constraint `key`." [key] (get (:constraint-index (ods)) key))
 
@@ -138,7 +157,7 @@
    "pdl.pattern" "pdl" "pdl.rewrite" "pdl" "func.func" "func"})
 
 (defn default-dialect-of "The default dialect an op's regions see (\"\" when it has none)." ^String [name]
-  (or (:default-dialect (.get op-registry name)) (get default-dialect-table name) ""))
+  (or (:default-dialect (op-entry name)) (get default-dialect-table name) ""))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the custom operation's frame (on the parser state's op-frames stack): [name name-loc item-start depth empties], empties
@@ -841,7 +860,7 @@
   ";; AsmParser/Parser.cpp: OperationParser::parseCustomOperationName: the full name: the spelling when it names a registered
   op (an ODS op or a registration), else with no dialect prefix the default dialect's (the stack's top), else the spelling."
   ^String [p ^String spelled]
-  (if (or (.containsKey op-registry spelled) (op-def spelled))
+  (if (or (op-entry spelled) (op-def spelled))
     spelled
     (let [i (.indexOf spelled ".")]
       (if (or (neg? i) (= i (dec (.length spelled))))
@@ -864,7 +883,7 @@
   "The parser of the op `nm`: [:registry f], [:format def] or nil, with why: :no-parser (a C++ format not ported), :unknown
   (no ODS record), :no-format (an ODS op with no format)."
   [^String nm]
-  (let [entry (.get op-registry nm)
+  (let [entry (op-entry nm)
         def (op-def nm)
         eng @format-engine]
     (cond (:parse entry) [:registry (:parse entry)]
@@ -919,12 +938,14 @@
   [p ^String spelled ^String nm ^long loc]
   (let [i (.indexOf nm ".")
         d (if (neg? i) nm (subs nm 0 i))
-        tried (when (not= spelled nm) (str " (tried '" nm "' as well)"))]
+        tried (when (not= spelled nm) (str " (tried '" nm "' as well)"))
+        stock-test? (and *stock* (test-lib-op? nm (get (:op-index (ods)) nm)))] ; *stock*: mlir/test/lib's ops unknown
     (cond
-      (or (contains? #{"test.dialect_custom_printer" "test.dialect_custom_format_fallback" "test.dialect_custom_printer.with.dot"} nm)
-          (.startsWith nm "test.dynamic_") (contains? ops-outside-the-table nm) (contains? dialects-outside-the-table d))
+      (and (not stock-test?)
+           (or (contains? #{"test.dialect_custom_printer" "test.dialect_custom_format_fallback" "test.dialect_custom_printer.with.dot"} nm)
+               (.startsWith nm "test.dynamic_") (contains? ops-outside-the-table nm) (contains? dialects-outside-the-table d)))
       nil
-      (or (= d "builtin") (contains? (:dialect-index (ods)) d))
+      (and (or (= d "builtin") (contains? (:dialect-index (ods)) d)) (not (and *stock* (= d "test"))))
       (l/fail! p (str "custom op '" spelled "' is unknown" tried) loc)
       :else (l/fail! p (str "Dialect `" d "' not found for custom op '" spelled "' " tried) loc))))
 
@@ -1238,7 +1259,7 @@
        (print-string q "}")))))
 
 (defn op-printer "The printer of the op `nm`: the registry's, else the format engine's, else nil (generic)." [^String nm]
-  (let [entry (.get op-registry nm)
+  (let [entry (op-entry nm)
         eng @format-engine]
     (or (:print entry)
         (when (and (not (:parse entry)) eng)
@@ -1416,13 +1437,18 @@
 ;; "failed to infer returned types" after refineReturnTypes' message). A verifier that takes the map sets port-results-at;
 ;; until then a port gives its message alone (port-result).
 (defonce ^{:doc "true when the verifier takes a port's result map (port-result)."} port-results-at (atom false))
+(defonce ^{:doc "E1g: true when the verifier takes a result map's :remarks, a map of remarks alone a success (port-result)."}
+  port-remarks-at (atom false))
 
 (defn port-message "A port's result (nil, MSG or the map) as its message, or nil." [r] (if (map? r) (:message r) r))
 
 (defn port-result
   "A port's result as the verifier takes it: the map when port-results-at is set, else its message (a string or nil)."
   [r]
-  (if (and (map? r) (not @port-results-at)) (:message r) r))
+  (cond (and (map? r) (not @port-results-at)) (:message r)
+        ;; E1g: a success with remarks only (no :message) reaches a verifier that takes them (port-remarks-at), else nil
+        (and (map? r) (nil? (:message r)) (not @port-remarks-at)) nil
+        :else r))
 
 (defonce ^:private attr-symbol-users (java.util.concurrent.ConcurrentHashMap.))
 
@@ -1446,23 +1472,78 @@
       (some (fn [[k v]]
               (when (and (not (inherent (name-of k))) (seq? v) (= 'dialect-attr (first v)))
                 (when-let [f (.get ^java.util.Map attr-symbol-users [(str (nth v 1)) (str (nth v 2))])]
-                  (port-result (f op v)))))
+                  (let [r (port-result (f op v))] (when (some? (port-message r)) r)))))
             (sort-by #(name-of (key %)) (op-discardable-attrs op))))))
+
+;; E1g (queue 633): a port's result map may carry :remarks [[FORM-or-nil MSG] ...] (mlir::emitRemark at FORM's location, nil
+;; the op's): without :message it is a success whose remarks are emitted, with :message they come before the error
+;; (test.verifiers' verify and verifyRegions). *port-remarks*, when bound to a java.util.List, collects the remarks of the
+;; successes verify-result walks past.
+(def ^:dynamic *port-remarks* nil)
+
+(defn port-failure? "A port's result that fails (a message, or a map with one); a map of :remarks alone succeeds." [r]
+  (some? (port-message r)))
+
+(defn- failed
+  "`r`, the port's result on `op`, when it fails, else nil, its :remarks (a success's) added to *port-remarks* when bound
+  ([FORM MSG], a nil FORM as `op`)."
+  [r op]
+  (if (port-failure? r)
+    r
+    (do (when-let [^java.util.List l (and (map? r) *port-remarks*)] (doseq [[o m] (:remarks r)] (.add l [(or o op) m]))) nil)))
+
+;; E1g (queue 633): the dialects' verifyOperationAttribute (IR/Verifier.cpp:299-309, OperationVerifier::verifyOnEntrance(Operation&)
+;; before verifyInvariants, for every op, registered or not): DIALECT's (f op attr-name value) -> nil or a port's result, for
+;; each discardable attribute of the op whose name's dialect (its prefix before the first `.`, NamedAttribute::getNameDialect)
+;; registers one.
+(defonce ^:private op-attribute-verifiers (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register-op-attribute-verifier!
+  "DIALECT's verifyOperationAttribute: (f op attr-name value) -> nil or a port's result (E1g); f nil removes it."
+  [^String dialect f]
+  (if f (.put ^java.util.Map op-attribute-verifiers dialect f) (.remove ^java.util.Map op-attribute-verifiers dialect)))
+
+(defn op-attribute-verifier "The verifyOperationAttribute registered for DIALECT, nil when none." [^String dialect]
+  (.get ^java.util.Map op-attribute-verifiers dialect))
+
+(defn verify-op-attributes
+  "OperationVerifier::verifyOnEntrance's loop over Operation::getDiscardableAttrDictionary (the dictionary's attributes that
+  are not the op's inherent ones, by name): each one's dialect's verifyOperationAttribute (register-op-attribute-verifier!);
+  nil, or the first failure's port result (port-result)."
+  [op]
+  (when-not (.isEmpty ^java.util.Map op-attribute-verifiers)
+    (let [inherent (set (map #(:name (into {} %)) (:attributes (op-def (op-name op)))))]
+      (some (fn [[k v]]
+              (let [n (name-of k) i (.indexOf n ".")]
+                (when (and (pos? i) (not (inherent n)))
+                  (when-let [f (.get ^java.util.Map op-attribute-verifiers (subs n 0 i))]
+                    (failed (port-result (f op n v)) op)))))
+            (sort-by #(name-of (key %)) (op-discardable-attrs op))))))
+
+;; E1g (queue 633): the reader's warnings. *reader-warnings*, when bound to a java.util.List, receives [LOC-or-nil MSG] for each
+;; warning the read emits (reader-warning!; nil: an unknown location, as linalg's region builder's emitWarning); a check binds it
+;; around the read and emits them before the read's error.
+(def ^:dynamic *reader-warnings* nil)
+
+(defn reader-warning! "A warning of the read at LOC (nil: unknown), kept in *reader-warnings* when bound." [loc ^String msg]
+  (when-let [^java.util.List l *reader-warnings*] (.add l [loc msg])))
 
 (defn verify-result
   "verify-failure's first failure as the port gave it (asm/port-result: its map while port-results-at is set), the
-  :verify-hook's message, or nil."
+  :verify-hook's message, or nil. Each op's dialects' verifyOperationAttribute (verify-op-attributes) before its :verify
+  (E1g); a success's :remarks go to *port-remarks* when bound."
   [forms]
   (binding [*verify-forms* forms]
     (let [tops (filter #(and (seq? %) (= 'op (first %))) forms)]
       (or (some (fn walk [op]
                   (let [reg (.get op-registry (op-name op))]
-                    (or (when-let [f (:verify reg)] (f op))
+                    (or (verify-op-attributes op)
+                        (when-let [f (:verify reg)] (failed (f op) op))
                         (some walk (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))
-                        (when-let [g (:verify-regions reg)] (g op)))))
+                        (when-let [g (:verify-regions reg)] (failed (g op) op)))))
                 tops)
           (some (fn uses [op]
-                  (or (when-let [u (:verify-symbol-uses (.get op-registry (op-name op)))] (u op))
+                  (or (when-let [u (:verify-symbol-uses (.get op-registry (op-name op)))] (failed (u op) op))
                       (attr-symbol-uses op)
                       (some uses (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))))
                 tops)
