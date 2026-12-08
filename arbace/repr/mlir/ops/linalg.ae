@@ -125,8 +125,8 @@
         all-bool (and all-int (= 1 (b/int-or-float-bit-width r0)) (= 1 (b/int-or-float-bit-width r1)))
         mk (fn [n] (build! h n [a0 a1] [] t0))]
     (when-not (or all-complex all-float all-int)
-      (fail h (str "Cannot build binary Linalg operation: expects allComplex, allFloatingPoint, or allInteger, got "
-                   (a/type-text r0) " and " (a/type-text r1))))
+      (fail h (str "Cannot build binary Linalg operation: expects allComplex, allFloatingPoint, or allInteger, got '"
+                   (a/type-text r0) "' and '" (a/type-text r1) "'")))
     (case f
       "add" (mk (cond all-complex "complex.add" all-float "arith.addf" all-bool "arith.ori" :else "arith.addi"))
       "sub" (cond all-complex (mk "complex.sub") all-float (mk "arith.subf")
@@ -400,7 +400,7 @@
   [op]
   (let [operands (vec (a/op-operands op)) types (vec (a/op-operand-types op))
         seg (a/op-attr op "operandSegmentSizes")
-        n (if seg (first (b/array-values seg)) (dec (count operands)))]
+        n (min (count operands) (max 0 (if seg (first (b/array-values seg)) (dec (count operands)))))]
     [[(subvec operands 0 n) (subvec types 0 n)] [(subvec operands n) (subvec types n)]]))
 
 (defn print-named-structured-op
@@ -476,12 +476,16 @@
   [q x defaults]
   (and (vector? x) (= x defaults)))
 
-(defn- print-maps [q x]
-  (a/print-string q " indexing_maps = [")
-  (doseq [[i m] (map-indexed vector (b/printer-attr-value q x))]
-    (when (pos? i) (a/print-string q ", "))
-    (a/print-attribute q m))
-  (a/print-string q "]"))
+(defn- print-maps
+  "` indexing_maps = [m, ...]` (llvm::interleaved_array); an array written as an alias is printed as the alias (DECISION E2-1)."
+  [q x]
+  (if (vector? x)
+    (do (a/print-string q " indexing_maps = [")
+        (doseq [[i m] (map-indexed vector x)]
+          (when (pos? i) (a/print-string q ", "))
+          (a/print-attribute q m))
+        (a/print-string q "]"))
+    (do (a/print-string q " indexing_maps = ") (a/print-attribute q x))))
 
 (defn- matmul-like-print [nm]
   (fn [q op]
@@ -507,7 +511,7 @@
 (defn- elementwise-parse [p state]
   (a/parse-keyword p "kind")
   (a/parse-equal p)
-  (let [x (or (a/parse-optional-attribute p) (a/emit-error p (a/get-current-location p) "expected operation 'kind' attribute"))
+  (let [x (a/parse-attribute p)
         k (b/enum-case (b/attr-value p x) "linalg" "elementwise_kind")
         _ (when-not (and k (arity-group k)) (a/emit-error p (a/get-current-location p) "expected ElementwiseKind attribute"))
         _ (a/add-attribute! state "kind" (a/parse-attribute-text p (str "#linalg.elementwise_kind<" k ">")))
@@ -517,7 +521,7 @@
     (parse-named-structured-op p state n elementwise-region-builder)
     (let [ms (if (seq ms)
                ms
-               (let [t (b/type-value p (peek (b/state-operand-types state)))]
+               (let [t (b/type-value p (peek (b/state-operand-types state)))] ; result.operands' last
                  (when-not (b/shaped-type? t) (a/emit-error p (a/get-current-location p) "return type needs to be shaped type"))
                  (vec (repeat n (identity-map (b/shaped-rank t))))))]
       (a/add-attribute! state "indexing_maps" ms))))
@@ -527,7 +531,7 @@
         k (b/enum-case (b/printer-attr-value q kind) "linalg" "elementwise_kind")
         [arity] (arity-group k)
         [_ [outs ots]] (segments op)
-        rank (let [t (b/printer-type-value q (or (first (a/op-result-types op)) (first ots)))] (b/shaped-rank t))
+        rank (b/shaped-rank (b/printer-type-value q (first ots))) ; getResultRank: getDpsInitOperand(0)'s rank
         x (a/op-attr op "indexing_maps")]
     (a/print-string q " kind=")
     (a/print-attribute q kind)
@@ -544,7 +548,7 @@
         d (b/parse-typed-attribute p map?)
         entries (sort-by first (map (fn [[k v]] [(name k) v]) (b/attr-value p d)))
         its (b/attr-value p (some (fn [[k v]] (when (= k "iterator_types") v)) entries))]
-    (when-not (vector? its) (a/emit-error p attr-loc "expected iterator_types array attribute"))
+    (when-not (vector? its) (a/emit-error p attr-loc "expected \"iterator_types\" array attribute"))
     (let [it-attrs (mapv (fn [s]
                            (let [s (if (string? s) s (second s))]
                              (when-not (#{"parallel" "reduction"} s)
@@ -713,7 +717,7 @@
 (defn- map-print [q op]
   (let [region (first (a/op-regions op))
         short? (and (can-use-short-form? region false false) (built-body? region))
-        operands (vec (a/op-operands op)) types (vec (a/op-operand-types op)) n (dec (count operands))]
+        operands (vec (a/op-operands op)) types (vec (a/op-operand-types op)) n (max 0 (dec (count operands)))]
     (when short? (print-short-form q (first (b/block-ops (b/entry-block region)))))
     (print-common-structured-op-parts q (subvec operands 0 n) (subvec types 0 n) (subvec operands n) (subvec types n))
     (a/print-optional-attr-dict q (a/op-attrs op))
@@ -745,8 +749,9 @@
 
 (defn- transpose-broadcast-print [^String attr-name]
   (fn [q op]
-    (let [[input init] (a/op-operands op) [it nt] (a/op-operand-types op)]
-      (print-common-structured-op-parts q [input] [it] [init] [nt])
+    (let [os (vec (a/op-operands op)) ts (vec (a/op-operand-types op))]
+      ;; getDpsInputs, getDpsInits: the input and the init (an op without them, invalid, prints what it has)
+      (print-common-structured-op-parts q (vec (take 1 os)) (vec (take 1 ts)) (vec (take 1 (drop 1 os))) (vec (take 1 (drop 1 ts))))
       (print-dense-i64-array-attr q attr-name (a/op-attr op attr-name))
       (a/print-optional-attr-dict q (a/op-attrs op) [attr-name]))))
 
