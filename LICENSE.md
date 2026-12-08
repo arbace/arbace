@@ -2300,8 +2300,8 @@ covers what.
   `test/mlir/verify-ods-results.edn` and `test/mlir/controls-verify-ods.edn` quote the MLIR tests' expected diagnostics and
   ODS's summaries: these two are under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
   `test/mlir/verify_ods_check.ae` is Arbace's own.
-- `arbace/mlir/llvm.ae` and `arbace/mlir/llvm/{ir,writer,tool}.ae` (`arbace.mlir.llvm`, `.ir`, `.writer`, `.tool`, MLIR's crop, ML9,
-  doc/mlir/TRANSLATE.md; queue 633, track Q): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
+- `arbace/mlir/llvm.ae` and `arbace/mlir/llvm/{ir,writer,tool,debug}.ae` (`arbace.mlir.llvm`, `.ir`, `.writer`, `.tool`, `.debug`,
+  MLIR's crop, ML9, doc/mlir/TRANSLATE.md; queue 633, tracks Q and Q2): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/mlir/corpora.edn`), function for function: `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp` (`translateModuleToLLVMIR`,
   `prepareLLVMModule`, `getLLVMConstant`, `convertDenseElementsAttr`, `buildSequentialConstant`, the globals, aliases, ifuncs and
   comdats, `convertFunctionSignatures`, `convertOneFunction`'s attributes, `convertArgAndResultAttrs`, `convertMLIRAttributeToLLVM`,
@@ -2316,7 +2316,12 @@ covers what.
   `extractvalue`), `Constants.cpp` (`ConstantArray::get`, `ConstantStruct::get`, `ConstantVector::get`), `DataLayout.cpp`,
   `MDBuilder.cpp`, `MemoryModelRelaxationAnnotations.cpp`, `llvm/include/llvm/IR/FixedMetadataKinds.def` (the kinds' order),
   `llvm/include/llvm/Analysis/TargetFolder.h` and `llvm/include/llvm/IR/IRBuilder.h` (what the builder folds),
-  `llvm/lib/Support/ModRef.cpp` and `llvm/lib/TargetParser/Triple.cpp` (the MSVC environment); no code copied. Its records
+  `llvm/lib/Support/ModRef.cpp` and `llvm/lib/TargetParser/Triple.cpp` (the MSVC environment); for the debug info (Q2)
+  `mlir/lib/Target/LLVMIR/DebugTranslation.cpp`, `mlir/lib/Dialect/LLVMIR/Transforms/DIExpressionLegalization.cpp` and
+  `DIExpressionRewriter.cpp`, `mlir/lib/IR/Location.cpp` (`FusedLoc::get`), the `llvmBuilder`s of the debug intrinsics in
+  `LLVMIntrinsicOps.td`, `llvm/lib/IR/DebugInfoMetadata.cpp` (`DILocation::getMergedLocation`), `AsmWriter.cpp`'s `writeDI*`,
+  `DIBuilder.cpp` (the compile unit and the records), `llvm/include/llvm/IR/DebugInfoFlags.def` and
+  `llvm/include/llvm/BinaryFormat/Dwarf.def` (the flags' and encodings' values); no code copied. Its records
   `test/mlir/translate-results.edn`, `test/mlir/divergences-translate.edn` and `test/mlir/controls-translate.edn` quote the pinned
   `mlir/test/Target/LLVMIR`'s file names and FileCheck's messages over their CHECK lines: these three are under the Apache License
   2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/translate_check.ae` and

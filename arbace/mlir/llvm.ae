@@ -9,7 +9,8 @@
 
   `translate-section` takes a section's forms (arbace.repr.mlir's) and gives the text `mlir-translate -mlir-to-llvmir` prints,
   or throws: {:mlir/translate MSG} for MLIR's own error, {:mlir/translate-refused WHAT} for what the port does not take yet."
-  (:require [arbace.mlir.llvm.ir :as ir :refer [fail refuse]]
+  (:require [arbace.mlir.llvm.debug :as dbg]
+            [arbace.mlir.llvm.ir :as ir :refer [fail refuse]]
             [arbace.mlir.llvm.writer :as w]
             [arbace.repr.mlir.apfloat :as apf]
             [arbace.string :as str]))
@@ -609,6 +610,10 @@
 (def ^:dynamic *insert* "The block the builder inserts into (an LLVM block)." nil)
 (def ^:dynamic *fmf* "The builder's fast-math flags (FastMathFlagGuard): a vector of keywords." [])
 (def ^:dynamic *global-init* "True in a global's or alias's initializer region: no instruction may be made." false)
+(def ^:dynamic *cur-loc* "The builder's current debug location (SetCurrentDebugLocation): a DILocation node or nil." nil)
+(def ^:dynamic *chunk-lines*
+  "The section's line starts (a long array): an op's implicit location is the line and column of its name in the section's text."
+  nil)
 
 (defn new-block [] {:k :local :t 'label :id (Object.) :insts (java.util.ArrayList.) :preds (java.util.ArrayList.)})
 
@@ -624,9 +629,32 @@
   [inst]
   (when *global-init* (fail "unemittable constant value"))
   (let [id (Object.)
-        inst (assoc inst :id id)]
+        ;; IRBuilder::Insert's AddMetadataToInst: the current debug location
+        inst (cond-> (assoc inst :id id) *cur-loc* (update :md (fnil conj []) ["!dbg" *cur-loc*]))]
     (.add ^java.util.ArrayList (:insts *insert*) inst)
     {:k :local :t (:t inst) :id id :inst inst}))
+
+(defn- emit-record!
+  "DIBuilder's insertDbgValueIntrinsic, insertDeclare and insertLabel at the builder's end: a debug record, which the next
+  instruction inserted takes (it is printed before it); `:md-slots` the nodes SlotTracker numbers for it, in order."
+  [rec]
+  (when *global-init* (fail "unemittable constant value"))
+  (.add ^java.util.ArrayList (:insts *insert*) (assoc rec :record true :void? true :id (Object.))))
+
+(defn- implicit-loc
+  "The location the parser gives a form without `loc(...)`: its line and column in the section (FileLineColLoc)."
+  [x]
+  (if-let [at (:mlir/at (meta x))]
+    (let [^longs ls *chunk-lines*
+          i (if ls (let [r (java.util.Arrays/binarySearch ls (long at))] (if (neg? r) (- (- r) 2) r)) 0)]
+      (list 'file-loc "" (inc i) (inc (- (long at) (if ls (aget ls i) 0)))))
+    'unknown-loc))
+
+(defn op-loc "An op's location, normalized (arbace.mlir.llvm.debug/norm-loc)." [f]
+  (if-let [l (:loc (op-opts f))] (dbg/norm-loc (deep-resolve l)) (implicit-loc f)))
+
+(defn- arg-loc "A block argument's location ([name type loc?])." [a]
+  (if-let [l (nth a 2 nil)] (dbg/norm-loc (deep-resolve l)) (implicit-loc (first a))))
 
 (defn- add-pred!
   "A terminator's successor use of block b (LLVM's use list: the newest first)."
@@ -673,8 +701,13 @@
         bool-node (fn [nm v neg?] (when (some? v) (.add out (md-tuple [(md-string nm) (md-const (ir/c-int 'i1 (if (not= neg? v) 1 0)))]))))
         int-node (fn [nm o k] (when-let [v (get o k)] (i32-node nm (int-value v))))
         followup (fn [nm o k] (when-let [a (get o k)] (.add out (md-tuple [(md-string nm) (loop-annotation-md a)]))))]
-    (when (some? (get m :startLoc)) (refuse "a loop annotation's locations (debug info)"))
-    (when (some? (get m :endLoc)) (refuse "a loop annotation's locations (debug info)"))
+    ;; convertLocation: a fused location whose metadata is a local scope, translated in that scope
+    (doseq [k [:startLoc :endLoc] :let [l (get m k)] :when (some? l)]
+      (let [l (dbg/norm-loc (deep-resolve l))
+            md (when (and (seq? l) (= 'fused-loc (first l))) (nth l 2 nil))]
+        (when (dbg/local-scope-kinds (when (seq? md) (nth md 2)))
+          (when-let [scope (dbg/translate md)]
+            (.add out (dbg/translate-loc l scope))))))
     (unit-if "llvm.loop.disable_nonforced" (bool m :disableNonforced))
     (unit-if "llvm.loop.mustprogress" (bool m :mustProgress))
     (when-some [v (bool m :isVectorized)] (i32-node "llvm.loop.isvectorized" (if v 1 0)))
@@ -1037,6 +1070,26 @@
 
 (defn- gv-constant [nm] (or (lookup-global nm) (fail (str "must reference a global defined by 'llvm.mlir.global', 'llvm.mlir.alias' or 'llvm.func' or 'llvm.mlir.ifunc': " nm))))
 
+(defn- convert-dbg-op!
+  "LLVMIntrinsicOps.td's llvmBuilders of llvm.intr.dbg.value, dbg.declare and dbg.label: nothing without a current debug
+  location; else a debug record in the scope getLocalScopeFromLoc gives (the op's fused local scope, else the function's
+  subprogram), at the op's location translated in it."
+  [f]
+  (when *cur-loc*
+    (let [nm (op-name f)
+          l (op-loc f)
+          scope (or (when-let [md (dbg/find-fused-with l dbg/local-scope-kinds)] (dbg/translate md)) (:sp @*fn*))
+          dl (or (dbg/translate-loc l scope) (refuse "a debug record without a location"))
+          mdop (fn [w x] ((:mdop w) x))]
+      (if (= nm "llvm.intr.dbg.label")
+        (let [label (dbg/translate (deep-resolve (attr f :label)))]
+          (emit-record! {:md-slots [label dl] :form (fn [w] (list 'dbg_label (mdop w label) (mdop w dl)))}))
+        (let [[v] (operand-values f)
+              var (dbg/translate (deep-resolve (attr f :varInfo)))
+              ex (dbg/translate-expression (deep-resolve (attr f :locationExpr)))
+              k (if (= nm "llvm.intr.dbg.value") 'dbg_value 'dbg_declare)]
+          (emit-record! {:md-slots [var dl] :form (fn [w] (list k (tv w v) (mdop w var) (mdop w ex) (mdop w dl)))}))))))
+
 (defn- convert-op-impl!
   "convertOperationImpl's op conversion (LLVMToLLVMIRTranslation's convertOperationImpl and LLVMConversions.inc)."
   [f]
@@ -1217,6 +1270,7 @@
                                    (set-result! f (emit! {:t rt :form (fn [w] (apply list 'landingpad rt
                                                                                     (concat (when (flag? f :cleanup) [:cleanup])
                                                                                             (map (fn [c] (list (if (ir/array-type? (:t c)) 'filter 'catch) (:t c) ((:v w) c))) cls))))})))
+        (#{"llvm.intr.dbg.value" "llvm.intr.dbg.declare" "llvm.intr.dbg.label"} nm) (convert-dbg-op! f)
         :else (refuse (str "the operation " nm))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1255,7 +1309,8 @@
         (= nm "llvm.mmra") (when-let [node (mmra-md v)]
                              (doseq [i (range from (if insts (.size insts) from))]
                                (let [inst (.get insts (int i))]
-                                 (.set insts (int i) (update inst :md (fnil conj []) ["!mmra" node])))))
+                                 (when-not (:record inst)
+                                   (.set insts (int i) (update inst :md (fnil conj []) ["!mmra" node]))))))
         (= d "llvm") nil
         (amending-dialects d) (refuse (str "the dialect attribute " nm))
         :else nil))))
@@ -1329,14 +1384,16 @@
           (binding [*insert* (bmap (block-name b))]
             (when-not (= b (first blocks))
               (.put phis (block-name b)
-                    (vec (for [[a t] (block-args b)]
+                    (vec (for [[a t :as a+] (block-args b)]
                            (let [incoming (java.util.ArrayList.)
                                  lt (ltype t)
-                                 v (emit! {:t lt :phi incoming
-                                           :form (fn [w] (apply list 'phi lt (map (fn [[x blk]] [((:v w) x) ((:v w) blk)]) incoming)))})]
+                                 v (binding [*cur-loc* (dbg/translate-loc (arg-loc a+) (:sp @fnrec))]
+                                     (emit! {:t lt :phi incoming
+                                             :form (fn [w] (apply list 'phi lt (map (fn [[x blk]] [((:v w) x) ((:v w) blk)]) incoming)))}))]
                              (map-value! a v)
                              incoming)))))
-            (doseq [o (block-ops b)] (convert-op! o))))
+            (doseq [o (block-ops b)]
+              (binding [*cur-loc* (dbg/translate-loc (op-loc o) (:sp @fnrec))] (convert-op! o)))))
         ;; connectPHINodes
         (doseq [b (rest blocks)]
           (doseq [[i incoming] (map-indexed vector (.get phis (block-name b)))]
@@ -1371,8 +1428,6 @@
         str-init (when (string? v) (ir/c-array (list 'array (count v) 'i8) (map #(ir/c-int 'i8 (int %)) v)))
         gt (if str-init (:t str-init) gt)
         as (long (int-value (or (attr f :addr_space) 0)))]
-    (when (some? (attr f :dbg_exprs)) (refuse "a global's debug info"))
-
     {:kind :global :name nm :t gt :as as :linkage linkage :constant (flag? f :constant)
      :thread-local (flag? f :thread_local_) :externally-initialized (flag? f :externally_initialized)
      :unnamed-addr (unnamed-addr-of f) :visibility (visibility-of f) :dso-local (flag? f :dso_local)
@@ -1471,7 +1526,11 @@
           :let [d (subs (name k) 0 (.indexOf (name k) "."))]]
     (when (and (amending-dialects d) (not= d "llvm"))
       (refuse (str "the dialect attribute " (name k)))))
-  ;; createIdentMetadata, createCommandlineMetadata, createDependentLibrariesMetadata
+  nil)
+
+(defn- module-named-md!
+  "createIdentMetadata, createCommandlineMetadata, createDependentLibrariesMetadata (after the globals: llvm.dbg.cu comes first)."
+  [mattrs]
   (doseq [[k nm] [[:llvm.ident "llvm.ident"] [:llvm.commandline "llvm.commandline"]]]
     (when-let [v (get mattrs k)]
       (when (string? v) (named-md-add! nm (md-tuple [(md-string v)])))))
@@ -1479,24 +1538,7 @@
     (named-md-touch! "llvm.dependent-libraries")
     (doseq [l (resolve-alias v)] (named-md-add! "llvm.dependent-libraries" (md-tuple [(md-string l)])))))
 
-(defn- di-subprogram
-  "The DISubprogram a function's location carries (a fused location's metadata), or nil."
-  [f]
-  (let [walk (fn walk [l]
-               (let [l (resolve-alias l)]
-                 (when (seq? l)
-                   (case (first l)
-                     loc (walk (second l))
-                     fused-loc (let [md (resolve-alias (nth l 2 nil))]
-                                 (if (and (seq? md) (= 'dialect-attr (first md)) (= "di_subprogram" (nth md 2)))
-                                   md
-                                   (some walk (second l))))
-                     nil))))]
-    (walk (:loc (op-opts f)))))
-
 (defn- function-record [f]
-  ;; DebugTranslation::translate(func): a function with a DISubprogram gets its !dbg and its instructions' locations
-  (when (di-subprogram f) (refuse "a function's debug info (DISubprogram)"))
   (let [nm (attr f :sym_name)
         [ret params var?] (let [ft (resolve-alias (attr f :function_type)) m (nth ft 3)] [(ltype (:returnType m)) (mapv ltype (:params m)) (boolean (:varArg m))])
         aa (resolve-alias (attr f :arg_attrs))
@@ -1516,6 +1558,15 @@
      :args (vec (for [t params] {:k :local :t t :id (Object.)}))
      :op f}))
 
+(defn- debug-enabled?
+  "DebugTranslation's debugEmissionIsEnabled: some op of the module (the module itself among them) has a known location; an op
+  without `loc(...)` has its position's, and the module the parser makes around the section's ops has the file's."
+  [ops wrapped?]
+  (or (not wrapped?)
+      (letfn [(known? [o] (or (not= 'unknown-loc (op-loc o))
+                              (some (fn [r] (some (fn [b] (some known? (block-ops b))) (rest r))) (op-regions o))))]
+        (boolean (some known? ops)))))
+
 (defn translate-module
   "translateModuleToLLVMIR of a section's top-level forms: the module as data."
   [forms]
@@ -1530,7 +1581,9 @@
                             (do (when (some #(= "builtin.module" (op-name %)) ops) (refuse "nested modules"))
                                 [ops {}]))]
         (binding [*m* (atom {:globals [] :aliases [] :ifuncs [] :functions [] :by-name {} :comdats [] :named-md [] :flags []})
-                  ir/*named-types* (atom {})]
+                  ir/*named-types* (atom {})
+                  dbg/*dt* (dbg/new-state (debug-enabled? ops (= 1 (count ops))))
+                  dbg/*on-cu* (fn [cu] (named-md-add! "llvm.dbg.cu" cu))]
           (prepare-module! mattrs)
           ;; comdats
           (doseq [o body :when (= "llvm.comdat" (op-name o))]
@@ -1558,14 +1611,33 @@
                 (when-not (#{"llvm.mlir.global" "llvm.mlir.alias" "llvm.mlir.ifunc" "llvm.func" "llvm.comdat" "llvm.module_flags" "llvm.linker_options" "llvm.named_metadata"
                                  "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)
                   (refuse (str "the top-level operation " n)))))
-            (swap! *m* assoc :globals globals :aliases aliases* :ifuncs ifuncs :functions fns
+            ;; convertFunctionSignatures' DebugTranslation::translate(func): the subprogram of the function's location
+            (when (:enabled @dbg/*dt*)
+              (doseq [fr fns]
+                (when-let [sp-attr (dbg/find-fused-with (op-loc (:op @fr)) #{"di_subprogram"})]
+                  (let [sp (dbg/translate sp-attr)]
+                    (swap! fr assoc :sp sp :md (conj (vec (:md @fr)) ["!dbg" sp]))))))
+            ;; convertGlobalsAndAliases' debug info: each dbg_exprs entry a !dbg attachment, then the compile units' globals and
+            ;; the subprograms' static locals
+            (let [gves (java.util.ArrayList.)
+                  globals (vec (for [g globals]
+                                 (if-let [es (seq (resolve-alias (attr (:op g) :dbg_exprs)))]
+                                   (let [xs (mapv #(dbg/global-expression (deep-resolve %)) es)]
+                                     (.addAll gves xs)
+                                     (assoc g :md (mapv (fn [x] ["!dbg" x]) xs)))
+                                   g)))]
+              (dbg/finish-globals! (vec gves))
+              (swap! *m* assoc :globals globals))
+            (swap! *m* assoc :aliases aliases* :ifuncs ifuncs :functions fns
                    :by-name (merge (into {} (for [g globals] [(:name g) (ir/c-global (gv-ptr (:as g)) (:name g))]))
                                    (into {} (for [a aliases*] [(:name a) (ir/c-global (gv-ptr (:as a)) (:name a))]))
                                    (into {} (for [i ifuncs] [(:name i) (ir/c-global (gv-ptr (:as i)) (:name i))]))
                                    (into {} (for [f fns] [(:name @f) (ir/c-global 'ptr (:name @f))]))))
+            ;; createIdentMetadata, createCommandlineMetadata, createDependentLibrariesMetadata
+            (module-named-md! mattrs)
             ;; the globals' initializers
             (swap! *m* assoc :globals
-                   (vec (for [g globals]
+                   (vec (for [g (:globals @*m*)]
                           (let [init (cond
                                        (:str-init g) (:str-init g)
                                        (:region g) (initializer-value (:region g))
@@ -1630,12 +1702,18 @@
               (swap! *m* update :flags conj [2 "Debug Info Version" (md-const (ir/c-int 'i32 3))]))
             (when (and (msvc-triple? (:triple @*m*)) (not (some #(= "CodeView" (second %)) (:flags @*m*))))
               (swap! *m* update :flags conj [2 "CodeView" (md-const (ir/c-int 'i32 1))]))
-            (assoc @*m* :named-types @ir/*named-types*)))))))
+            (assoc @*m* :named-types @ir/*named-types* :di @dbg/*dt*)))))))
+
+(defn- line-starts
+  "The offsets where the text's lines start."
+  ^longs [^String text]
+  (long-array (cons 0 (keep-indexed (fn [i c] (when (= c \newline) (inc i))) text))))
 
 (defn translate-section
-  "A section's forms to the text mlir-translate -mlir-to-llvmir prints."
-  ^String [forms]
-  (binding [ir/*named-types* (atom {})]
+  "A section's forms to the text mlir-translate -mlir-to-llvmir prints; `text` the section's text (the ops' implicit locations)."
+  ^String [forms & [text]]
+  (binding [ir/*named-types* (atom {})
+            *chunk-lines* (when text (line-starts text))]
     (let [m (translate-module forms)]
       (binding [ir/*named-types* (atom (:named-types m))]
         (w/module-text m)))))
