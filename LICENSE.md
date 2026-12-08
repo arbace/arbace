@@ -2306,10 +2306,12 @@ covers what.
   (`OperationVerifier`: the worklist, the blocks' and terminators' checks, the unregistered operations, the dominance check and
   its note), `mlir/lib/IR/Dominance.cpp` (dominance between operations and values; the blocks' tree computed by Cooper, Harvey and
   Kennedy's published algorithm, the tree LLVM's Semi-NCA gives), `mlir/lib/IR/Operation.cpp` and `mlir/include/mlir/IR/OpDefinition.h` (the structural traits' `verifyTrait`s,
-  `verifyInvariants`), `mlir/lib/IR/SymbolTable.cpp` and `mlir/include/mlir/IR/SymbolInterfaces.td` (the symbol tables' and the
+  `verifyElementwise`, `verifyInvariants`), `mlir/lib/IR/SymbolTable.cpp` and `mlir/include/mlir/IR/SymbolInterfaces.td` (the symbol tables' and the
   symbols' verification), `mlir/lib/IR/BuiltinDialect.cpp` (`ModuleOp::verify`), `mlir/lib/IR/RegionKindInterface.cpp`,
   `mlir/lib/AsmParser/Parser.cpp` and `Parser.h` (the SSA scopes: `resolveSSAUse`, `addDefinition`, `popSSANameScope`, the
-  forward references, `finalize`, the deferred location aliases, the custom operations' dialect messages) and
+  forward references, `finalize`, the deferred location aliases, the custom operations' dialect messages; when the dialects' parsers resolve their operands and which isolate a region's
+  names, read from `mlir/lib/Dialect/SCF/IR/SCF.cpp`, `OpenMPDialect.cpp`, `VectorOps.cpp`, `OpenACCCG.cpp` and
+  `mlir/test/lib/Dialect/Test/TestOpDefs.cpp` as facts) and
   `mlir/lib/IR/AsmPrinter.cpp` (`SSANameState`'s local numbering, for the generic print in a diagnostic); no code copied; their
   messages are MLIR's. `test/mlir/diag_unit.ae` and `test/mlir/verify_unit.ae` hold small MLIR sections and MLIR's messages for
   them, and the MLIR test files the check reads (`mlir/test` of the same tarball) are read in place and not stored;
