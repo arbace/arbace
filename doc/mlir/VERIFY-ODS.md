@@ -59,11 +59,14 @@ attribute that is not a dense i32 array of the right size reads as zeros. `with-
 Each function returns nil (passes), a diagnostic `{:severity :error :at N :message M}` (`:at` the op's section offset,
 `:mlir/at`), or a refusal `{:refused CLASS :why TEXT :at N :op NAME}`. A refusal is never a silent pass. Its classes:
 
-- `:out-of-tier`: the op's dialect is outside the predicate table's 16 core dialects;
+- `:out-of-tier`: the op's dialect is outside the predicate table's dialects (`arbace.mlir.preds/table-dialects`: the 16
+  core dialects, and since queue 633's M3 gpu, nvvm, rocdl, xevm, transform and test, doc/mlir/PREDS.md §8);
 - `:not-in-table`;
 - `:eval`: the predicate threw;
 - `:alias`: an alias does not resolve;
-- `:property`: a property the table does not evaluate;
+- `:property`: a property whose interface value the table does not take (`arbace.mlir.preds/prop-interface-value`: since
+  M3 every integer, bool, string, optional, array and enum property; an absent one its default when that is nullopt, an
+  integer or an enum's flags 0);
 - `:storage`: an unknown storage class;
 - `:structural`: the op's values do not fit its ODS groups, which is M's count traits.
 
@@ -189,6 +192,28 @@ memory space (NVVMOps.td:109): Target/LLVMIR/ptr.mlir#0, which D4's engine reads
 loaded, which must be refused so) is the seventh. At `6d621e8ff` with D4: A 239 match, 0 wrong-line, 76 refused, 5 unread; B 0
 false positives.
 
+**M3 (queue 633, track M, 2026-12-08).** The predicate table maps the six dialects whose ops refused most (gpu, nvvm, rocdl,
+xevm, transform, test; doc/mlir/PREDS.md §8), the property check takes every property's interface value by its type
+(`pr/prop-interface-value`: an `int64_t` property sign-extended, OptionalProp's array of none or one, ArrayProp's elements; an
+absent property its default when that is nullopt, an integer or an enum's flags 0), and a predicate's helper may emit its own
+errors before the trait's (`pr/*emitted*`, bound while a PredOpTrait is evaluated; the failure's `:before`, which M's verifier
+emits first: Bufferization/invalid.mlir#18-#23's `shapes do not match`, `element types do not match`). Recorded on
+`mlir2-M-verify` over mlir2-1208 e3bde2a86 (127 s, 1.7 GB; the plain run on it the record's byte for byte, 109 s):
+
+| Set | e3bde2a86's tree (the record of 1c80150ff) | M3 |
+|---|---|---|
+| A | 239 match, 76 refused, 5 unread | **309 match**, 6 refused, 5 unread |
+| B | 4,548 clean, 942 clean with refusals, 3 unread | 5,154 clean, 337 clean with refusals, 3 unread; **0 false positives** |
+| B2 | 715 clean, 327 clean with refusals, 5 unread | 1,038 clean, 5 clean with refusals, 5 unread; **0 false positives** |
+| C | 6 matched, 1,443 none, 495 none with refusals, 1 unexpected, 451 unread | 6 matched, 1,903 none, 40 none with refusals, 1 unexpected, 451 unread |
+
+(e3bde2a86's own record is older than its tree by D4's reads: B unread 4, B2 6, C 456; the coordinator's re-record at
+1c80150ff gives the tree's.) The 6 refused A sections: IR/test-successor-verifier.mlir#2, #3 (`:parse`: test.fallthrough_br's
+successor predicates, PREDS.md §8) and Target/LLVMIR/arm-sme-invalid.mlir#0-#3 (`:out-of-tier`, arm_sme). The sections refusing
+an op, by its dialect: omp 339, shard 10, arm_sme 9, arm_neon 8, acc 4, test 4 (the two successor sections in A and B2), shape 2,
+spirv 2, tosa 2, x86 2, nvgpu 2, arm_sve 1, async 1, bufferization 1 (B's `:eval`), ptr 1; gpu, nvvm, rocdl, transform, vcix
+(its ops' leaves all in the table now) and xevm none. All seven controls fail as they must.
+
 ## 4. Decisions
 
 - **633-K8 (taken): the matcher.** The check's own minimal matcher, cross-checked against M's on the 255 sections both
@@ -203,7 +228,8 @@ false positives.
   on mlir2-1208 6d621e8ff's merge, the same two sections' move against the head's record).
 - **633-K9 (asked of D): two positions on the forms.** `:mlir/prop-dict`, and the attr-dict's offset. Until then the
   check reads the first from the text, and the second gives the 2 wrong-line sections.
-- **633-K10 (open): widen the predicate table beyond the core dialects.** Over all 48 dialects of `mlir/ods.edn` the
+- **633-K10 (taken in part at M3): widen the predicate table beyond the core dialects.** M3 widened it by the six
+  dialects whose ops the diag check's sections refused (doc/mlir/PREDS.md §8), option (b). Over all 48 dialects of `mlir/ods.edn` the
   table would have 1,409 leaves, and today's translator maps 1,026 of them (operand, result and attribute uses: 10,891 of
   12,065). That would turn most of the 67 refused A sections and the 1,121 valid sections with refusals into checks.
   Options:

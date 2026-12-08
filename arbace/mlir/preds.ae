@@ -36,6 +36,15 @@
   ["builtin" "func" "arith" "math" "cf" "scf" "memref" "tensor" "vector" "affine" "linalg" "index" "complex" "ub"
    "bufferization" "llvm"])
 
+(def m3-dialects
+  "The dialects queue 633's M3 adds to the table beyond the core tier: those whose ops the verifier's ODS half refused out of
+  tier in the core tier's test sections (doc/mlir/VERIFY.md: 144 sections at M2; nvvm, test, transform, gpu, xevm, rocdl)."
+  ["gpu" "nvvm" "rocdl" "xevm" "transform" "test"])
+
+(def table-dialects
+  "The dialects whose predicates mlir/preds.edn maps: the core tier and M3's."
+  (into core-dialects m3-dialects))
+
 ;; =====================================================================================================================
 ;; 1. The C++ subset: a lexer and a parser (ODS's CPred bodies, Concat's prefixes and suffixes)
 
@@ -80,13 +89,14 @@
 ;; The parser: a recursive descent over a token vector, its position in an atom. The tree:
 ;;   [:var NAME] [:num N] [:bool B] [:str S] [:name QNAME TARGS] (a qualified name, its template arguments or nil)
 ;;   [:call F ARGS] [:mcall OBJ NAME TARGS ARGS] [:index OBJ I] [:un OP X] [:bin OP A B] [:cond C A B]
-;;   [:lambda PARAMS BODY] (PARAMS [[TYPE NAME] ...], BODY one returned expression) [:init TYPE ARGS] (T{...} or T({...}))
+;;   [:lambda PARAMS BODY] (PARAMS [[TYPE NAME] ...], BODY one returned expression), [:lambda PARAMS BODY BINDS] (BINDS
+;;   [[NAME EXPR] ...], its `auto NAME = EXPR;` before the return) [:init TYPE ARGS] (T{...} or T({...})) [:deref X] (`*X`)
 ;;   [:list XS] (a braced list)
 
 (def ^:private template-names
   "The names whose `<` opens template arguments."
   #{"isa" "cast" "dyn_cast" "isa_and_nonnull" "dyn_cast_or_null" "cast_or_null" "equal_to" "ArrayRef" "SmallVector"
-    "static_cast" "hasTrait" "getType" "TypeSwitch" "function_ref" "optional"})
+    "static_cast" "hasTrait" "getType" "TypeSwitch" "function_ref" "optional" "hasPromiseOrImplementsInterface"})
 
 (defn- tok [ts ^long i] (when (< i (count ts)) (nth ts i)))
 
@@ -148,7 +158,9 @@
                      (swap! pos inc)
                      (cond
                        (or (= t [:p ","]) (= t [:p ")"]))
-                       (let [ps (conj ps [(norm-type (pop cur)) (second (peek cur))])]
+                       ;; `const T& NAME` (a storage wrapper's parameter, Properties.td's _makeStorageWrapperPred): the type T
+                       (let [ty (remove #{[:id "const"] [:p "&"]} (pop cur))
+                             ps (conj ps [(norm-type ty) (second (peek cur))])]
                          (if (= t [:p ")"]) ps (recur ps [])))
                        (nil? t) (refuse! :parse "unterminated parameters")
                        :else (recur ps (conj cur t))))))]
@@ -157,12 +169,22 @@
       (swap! pos inc)
       (loop [] (when-not (at? ts pos "{") (when-not (tok ts @pos) (refuse! :parse "no lambda body")) (swap! pos inc) (recur))))
     (expect! ts pos "{")
-    (when-not (= (tok ts @pos) [:id "return"]) (refuse! :parse "a lambda with statements before its return"))
-    (swap! pos inc)
-    (let [body (parse-expr ts pos)]
-      (expect! ts pos ";")
-      (expect! ts pos "}")
-      [:lambda params body])))
+    ;; `auto NAME = E;` before the return (a binding, queue 633 M3: xevm's DenseI32ArrayAttr predicates); any other
+    ;; statement is a refusal
+    (let [binds (loop [bs []]
+                  (if (= (tok ts @pos) [:id "auto"])
+                    (let [[k n] (tok ts (inc @pos))]
+                      (when-not (= k :id) (refuse! :parse "a declaration of no name"))
+                      (swap! pos + 2)
+                      (expect! ts pos "=")
+                      (let [x (parse-expr ts pos)] (expect! ts pos ";") (recur (conj bs [n x]))))
+                    bs))]
+      (when-not (= (tok ts @pos) [:id "return"]) (refuse! :parse "a lambda with statements before its return"))
+      (swap! pos inc)
+      (let [body (parse-expr ts pos)]
+        (expect! ts pos ";")
+        (expect! ts pos "}")
+        (if (seq binds) [:lambda params body binds] [:lambda params body])))))
 
 (defn- parse-name
   "A qualified name `::a::b<T>::c`: [:name \"a::b::c\" TARGS], the template arguments of its last component."
@@ -223,7 +245,9 @@
   (let [t (tok ts @pos)]
     (cond
       (#{[:p "!"] [:p "-"] [:p "~"]} t) (do (swap! pos inc) [:un (second t) (parse-unary ts pos)])
-      (#{[:p "&"] [:p "*"]} t) (refuse! :parse "an address or a dereference")
+      ;; `*X`: an optional's value (OptionalProp's predicate, Properties.td:671, `(*($_self))`)
+      (= [:p "*"] t) (do (swap! pos inc) [:deref (parse-unary ts pos)])
+      (= [:p "&"] t) (refuse! :parse "an address")
       :else (parse-postfix ts pos))))
 
 (def ^:private binary-levels
@@ -657,6 +681,65 @@
     (or k (bad! "not an enum attribute" a))))
 (defn static-cast-int [x] (if (integer? x) x (bad! "not an integer" x)))
 
+(defn optional-value
+  "`*X` of a std::optional (nil when empty): the value it holds; empty, C++'s assertion."
+  [x]
+  (if (nil? x) (bad! "the value of an empty optional" x) x))
+
+(defn dialect-param
+  "An attribute or type definition's parameter accessor (mlir/lib/TableGen/AttrOrTypeDef.cpp:278) on a structured form: the
+  parameter's value (doc/mlir/ATTRS.md: the ODS parameters by keyword). Left out (absent or at a default the table does not
+  read) or an opaque form: throws."
+  [x ^String n]
+  (let [ps (or (dialect-params x) (bad! "not a structured dialect symbol" x))
+        k (keyword n)]
+    (if (contains? ps k) (get ps k) (bad! (str "parameter " n " left out") x))))
+
+(defn dialect-param-or
+  "dialect-param with the parameter's default `d` (its defaultValue, or null for an optional one) when left out."
+  [x ^String n d]
+  (let [ps (or (dialect-params x) (bad! "not a structured dialect symbol" x))]
+    (get ps (keyword n) d)))
+
+(defn enum-param-value
+  "An EnumParameter's value (EnumAttr.td's EnumAttr: its one parameter, the C++ enum) as its case's integer, `cases` the
+  enum's {STRING VALUE}: an int enum's case string, a bit enum's strings OR'ed (the reader's forms, doc/mlir/ATTRS.md)."
+  [v cases]
+  (let [one (fn [s] (or (get cases s) (bad! "not a case of the enum" s)))]
+    (cond (string? v) (one v)
+          (vector? v) (reduce bit-or 0 (map one v))
+          :else (bad! "not an enum value" v))))
+
+(defn tuple-type-get
+  "TupleType::get(ctx, TypeRange) (mlir/include/mlir/IR/BuiltinTypes.td's Builtin_Tuple): `(tuple T ...)` of a type (a
+  range of one) or of a variadic group's types."
+  [x]
+  (if (vector? x) (apply list 'tuple x) (do (need-type x) (list 'tuple x))))
+
+(defn tuple-get-types
+  "TupleType::getTypes: its element types (`(tuple T ...)`)."
+  [t]
+  (if (= 'tuple (head t)) (vec (rest t)) (bad! "not a tuple type" t)))
+
+(defn tuple-flattened-types
+  "getFlattenedTypes (mlir/lib/IR/TypeUtilities.cpp:39, TupleType::getFlattenedTypes, BuiltinTypes.cpp:927): the element
+  types, a nested tuple's flattened in its place."
+  [t]
+  (vec (mapcat (fn [x] (if (= 'tuple (head x)) (tuple-flattened-types x) [x])) (tuple-get-types t))))
+
+(defn ranges-equal
+  "llvm::equal of two type ranges (a variadic group's types, a vector; a single value's type, a range of one)."
+  [a b]
+  (let [r (fn [x] (if (vector? x) x [x]))] (= (r a) (r b))))
+
+(defn gpu-mma-element-type
+  "MMAMatrixType::getElementType (mlir/lib/Dialect/GPU/IR/GPUDialect.cpp:208) on the reader's `(dialect-type \"gpu\"
+  \"mma_matrix\" {:shape :elementType :operand})` (arbace/repr/mlir/attrs/gpu.ae)."
+  [t]
+  (if (dialect-type? t "gpu" "mma_matrix")
+    (or (:elementType (dialect-params t)) (bad! "an mma_matrix type of no element type" t))
+    (bad! "not an mma_matrix type" t)))
+
 ;; enum attributes whose C++ class EnumsGen specializes (EnumAttr.td:313 IntEnumAttrBase, :422 BitEnumAttrBase; their
 ;; classof the base class's predicate, EnumsGen.cpp:618): a signless integer attribute of the width, one of the cases
 ;; (IntEnumAttrCaseBase's `getValue().eq(APInt(w, v))`) or no bit outside the cases' (`getZExtValue() & ~(...)`)
@@ -772,8 +855,20 @@
 
 ;; bufferization (mlir/lib/Dialect/Bufferization/IR/BufferizableOpInterface.cpp:1085, BufferizationDialect.cpp:42's
 ;; BuiltinTensorExternalModel::verifyCompatibleBufferType): the shapes and the element types equal
-(defn types-match-after-bufferization [_op tensor buffer]
-  (and (= (first (shaped! tensor)) (first (shaped! buffer))) (= (get-element-type tensor) (get-element-type buffer))))
+(def ^:dynamic *emitted*
+  "While the verifier's ODS half (arbace.mlir.verify-ods) evaluates an op's predicates, an atom of the errors a helper
+  emits itself through the op (`op.emitError()`, before the trait's own error, at the op); else nil (queue 633, M3)."
+  nil)
+
+(defn- emit-op-error! [^String msg] (when *emitted* (swap! *emitted* conj msg)))
+
+(defn types-match-after-bufferization
+  "typesMatchAfterBufferization: verifyCompatibleBufferType's own errors emitted through the op (`[&]() { return
+  op.emitError(); }`), \"shapes do not match\" or \"element types do not match\"."
+  [_op tensor buffer]
+  (cond (not= (first (shaped! tensor)) (first (shaped! buffer))) (do (emit-op-error! "shapes do not match") false)
+        (not= (get-element-type tensor) (get-element-type buffer)) (do (emit-op-error! "element types do not match") false)
+        :else true))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the op view: what `$_op` and an op's `$name` stand for in a PredOpTrait's predicate (OpDefinitionsGen.cpp:820's
@@ -869,7 +964,10 @@
    'types-match-after-bufferization types-match-after-bufferization
    'ods-value ods-value 'ods-attr ods-attr 'vector-set-dim vector-set-dim 'vector-set-shape vector-set-shape
    'enum-attr-keyword enum-attr-keyword 'op-operand op-operand 'op-result op-result 'op-num-operands op-num-operands
-   'op-num-results op-num-results})
+   'op-num-results op-num-results
+   'optional-value optional-value 'dialect-param dialect-param 'dialect-param-or dialect-param-or
+   'enum-param-value enum-param-value 'gpu-mma-element-type gpu-mma-element-type 'tuple-type-get tuple-type-get
+   'ranges-equal ranges-equal 'tuple-get-types tuple-get-types 'tuple-flattened-types tuple-flattened-types})
 
 (defn eval-expr
   "The value of the Arbace predicate expression `e` in `env` (a map symbol -> value). `and` and `or` short-circuit, as
@@ -951,8 +1049,34 @@
   {"mlir::LLVM::LLVMVoidType" "void" "mlir::LLVM::LLVMTokenType" "token" "mlir::LLVM::LLVMLabelType" "label"
    "mlir::LLVM::LLVMMetadataType" "metadata"})
 
+(def ^:private gpu-cpp-types
+  "The gpu dialect's types, defined in C++ (mlir/include/mlir/Dialect/GPU/IR/GPUDialect.h: AsyncTokenType, NamedBarrierType,
+  MMAMatrixType, the sparse handles), by their keywords (mlir/lib/Dialect/GPU/IR/GPUDialect.cpp:313-320, :326-378's
+  GPUDialect::parseType); the reader's forms (dialect-type \"gpu\" KEYWORD ...) (arbace/repr/mlir/attrs/gpu.ae)."
+  {"mlir::gpu::AsyncTokenType" "async.token" "mlir::gpu::NamedBarrierType" "named_barrier" "mlir::gpu::MMAMatrixType" "mma_matrix"
+   "mlir::gpu::SparseDnTensorHandleType" "sparse.dntensor_handle" "mlir::gpu::SparseSpMatHandleType" "sparse.spmat_handle"
+   "mlir::gpu::SparseSpGEMMOpHandleType" "sparse.spgemmop_handle"})
+
+(def ^:private promised-interfaces
+  "The attribute interfaces a dialect promises for its attributes (Dialect::declarePromisedInterface, the implementation
+  attached apart), for Attribute::hasPromiseOrImplementsInterface: interface -> [[dialect mnemonic] ...].
+  gpu::TargetAttrInterface: mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp:6368 (NVVMTargetAttr, `#nvvm.target`),
+  ROCDLDialect.cpp:67 (ROCDLTargetAttr, `#rocdl.target`), XeVMDialect.cpp:427-428 (XeVMTargetAttr, `#xevm.target`),
+  mlir/lib/Dialect/SPIRV/IR/SPIRVDialect.cpp:140 (TargetEnvAttr, `#spirv.target_env`)."
+  {"mlir::gpu::TargetAttrInterface" [["nvvm" "target"] ["rocdl" "target"] ["spirv" "target_env"] ["xevm" "target"]]})
+
 (defn- dialect-test [ctx at x]
   (list (if (= :type (:kind at)) 'dialect-type? 'dialect-attr?) x (:dialect at) (:mnemonic at)))
+
+(defn- canon-class
+  "A class name as C++ resolves it from namespace mlir, where the generated verifier runs: `gpu::X` is mlir::gpu::X when
+  mlir::gpu is a dialect's namespace and gpu no dialect's (queue 633, M3: GPUOps.td's `gpu::MMAMatrixType`)."
+  ^String [ctx ^String cls]
+  (let [i (.indexOf cls "::")]
+    (if (pos? i)
+      (let [top (subs cls 0 i) nss (set (vals (:dialect-ns ctx)))]
+        (if (and (not (nss top)) (nss (str "mlir::" top))) (str "mlir::" cls) cls))
+      cls)))
 
 (defn class-test
   "The Arbace test for llvm::isa<CLS>(X): [EXPR KIND], KIND :type or :attr. A builtin class (`cpp-isa?`); an interface:
@@ -960,7 +1084,8 @@
   dialect-attr?); a dialect's definition by its dialect and mnemonic; an enum attribute EnumsGen specializes; else a
   refusal (:unknown-class)."
   [ctx ^String cls x]
-  (let [b (builtin-classes cls)
+  (let [cls (canon-class ctx cls)
+        b (builtin-classes cls)
         iface ((:iface-by-name ctx) cls)
         ext (external-models cls)]
     (cond
@@ -978,8 +1103,14 @@
         [(case (count parts) 0 false 1 (first parts) (cons 'or parts)) kind])
       b [(list 'cpp-isa? x cls) (:kind b)]
       (llvm-cpp-types cls) [(list 'dialect-type? x "llvm" (llvm-cpp-types cls)) :type]
+      (gpu-cpp-types cls) [(list 'dialect-type? x "gpu" (gpu-cpp-types cls)) :type]
       :else
-      (let [ens (filter #(and (#{:int :bit} (:kind %)) (= cls (str (strip-ns (str (:cpp-namespace %))) "::" (:class-name %) "Attr"))) (:enums ctx))
+      (let [ens (filter #(and (#{:int :bit} (:kind %))
+                              (or (= cls (str (strip-ns (str (:cpp-namespace %))) "::" (:class-name %) "Attr"))
+                                  ;; an enum of the global namespace (the test dialect's SomeI32Enum, TestEnumDefs.td:24),
+                                  ;; its class named `::C` or `C` (norm-type: C++'s lookup from namespace mlir finds it)
+                                  (and (empty? (strip-ns (str (:cpp-namespace %)))) (= cls (str "mlir::" (:class-name %) "Attr")))))
+                        (:enums ctx))
             ats (filter #(and (:mnemonic %) (= cls (def-class ctx %))) (:attrs-types ctx))
             ;; a namespace below the dialect's that no enum's specialized class takes (an enum's is EnumsGen's class of
             ;; IntegerAttr, ::mlir::LLVM::comdat::ComdatAttr, not the dialect's ::mlir::LLVM::ComdatAttr of the same
@@ -1077,6 +1208,8 @@
    ["mlir::ArrayAttr" "getValue" 0] ['array-attr-get-value "ArrayRef<Attribute>"]
    ["mlir::StringAttr" "getValue" 0] ['string-attr-get-value "llvm::StringRef"]
    ["mlir::DenseArrayAttr" "asArrayRef" 0] ['dense-array-as-array-ref "ArrayRef<int64_t>"]
+   ["mlir::gpu::MMAMatrixType" "getElementType" 0] ['gpu-mma-element-type "mlir::Type"]
+   ["mlir::TupleType" "getTypes" 0] ['tuple-get-types "mlir::TypeRange"]
    ["llvm::APInt" "isNegative" 0] ['apint-is-negative "bool"] ["llvm::APInt" "isStrictlyPositive" 0] ['apint-is-strictly-positive "bool"]
    ["llvm::APInt" "isPowerOf2" 0] ['apint-is-power-of-2 "bool"] ["llvm::APInt" "isZero" 0] ['apint-is-zero "bool"]
    ["llvm::APInt" "getZExtValue" 0] ['apint-zext "int64_t"] ["llvm::APInt" "getSExtValue" 0] ['apint-sext "int64_t"]
@@ -1089,6 +1222,8 @@
   (let [llvm (fn [n f r] {(str "mlir::LLVM::" n) [f r] (str "LLVM::" n) [f r] n [f r]})]
     (merge
      {"mlir::getElementTypeOrSelf" ['element-type-or-self "mlir::Type"] "getElementTypeOrSelf" ['element-type-or-self "mlir::Type"]
+      ;; mlir/lib/IR/TypeUtilities.cpp:39 (NestedTupleOf's predicate, CommonTypeConstraints.td)
+      "mlir::getFlattenedTypes" ['tuple-flattened-types "mlir::TypeRange"] "getFlattenedTypes" ['tuple-flattened-types "mlir::TypeRange"]
       "llvm::hasNItems" ['has-n-items "bool"] "llvm::hasNItemsOrLess" ['has-n-items-or-less "bool"]
       "llvm::is_sorted" ['is-sorted "bool"]
       "mlir::bufferization::detail::typesMatchAfterBufferization" ['types-match-after-bufferization "bool"]}
@@ -1166,18 +1301,80 @@
                       (do (.append out (up (.charAt n (inc i)))) (recur (+ i 2) out))
                       (do (.append out c) (recur (inc i) out))))))))))
 
+(defn- enum-cpp-name
+  "An enum's C++ name, its namespace before it (none: the global namespace)."
+  ^String [e]
+  (let [n (strip-ns (str (:cpp-namespace e)))] (if (empty? n) (:class-name e) (str n "::" (:class-name e)))))
+
+(defn- enum-case
+  "A qualified enumerator `NS::Enum::Symbol` (EnumProp's predicate, EnumAttr.td:581-584; an EnumAttr's getValue compared
+  with a case): [ENUM CASE] of mlir/ods.edn's enums, or nil."
+  [ctx ^String n]
+  (let [i (.lastIndexOf n "::")]
+    (when (pos? i)
+      (let [en (subs n 0 i) sym (subs n (+ i 2))]
+        (first (for [e (:enums ctx) :when (= en (enum-cpp-name e)) c (:cases e) :when (= sym (:symbol c))] [e c]))))))
+
+(defn- cpp-default
+  "A parameter's C++ default value (its `defaultValue`) as a value, when the table reads it: the empty string, a boolean,
+  an integer, an empty container (`T()`, `T{}`, `{}`); else ::unknown."
+  [^String d]
+  (let [d (str/trim d)]
+    (cond (= d "\"\"") ""
+          (#{"true" "false"} d) (= d "true")
+          (re-matches #"-?[0-9]+" d) (Long/parseLong d)
+          (re-matches #"[A-Za-z0-9_:<>, ]*(\(\)|\{\})" d) []
+          :else ::unknown)))
+
+(defn- param-getter
+  "An attribute or type definition's parameter accessor on the definition of C++ class `cls` (`get` and the parameter's
+  name in camel case, mlir/lib/TableGen/AttrOrTypeDef.cpp:278's getAccessorName, as getter-name), compiled on `o`:
+  [FORM RESULT-TYPE], an EnumParameter's value its case's integer (enum-param-value, as the C++ enum compares); nil when
+  `cls` is no one definition's or `m` no parameter's accessor."
+  [ctx cls m o]
+  (let [ats (filter #(and (:mnemonic %) (= cls (def-class ctx %))) (:attrs-types ctx))]
+    (when (= 1 (count ats))
+      (when-let [p (first (filter #(= m (getter-name (:name %))) (map #(into {} %) (:parameters (first ats)))))]
+        (let [dflt (cond (contains? p :default-value) (cpp-default (:default-value p)) (:optional p) nil :else ::unknown)
+              v (if (= ::unknown dflt) (list 'dialect-param o (:name p)) (list 'dialect-param-or o (:name p) dflt))
+              e (when (:enum p) (first (filter #(= (:enum p) (:def %)) (:enums ctx))))]
+          (if e
+            [(list 'enum-param-value v (into (sorted-map) (map (fn [c] [(:string c) (:value c)]) (:cases e)))) (enum-cpp-name e)]
+            [v (strip-ns (str (:cpp-type p)))]))))))
+
+(defn- compile-lambda-body
+  "A lambda's body in `env` (its parameters bound): its `auto NAME = E;` bindings a let around the returned expression."
+  [ctx env [_ _ body binds]]
+  (loop [env env bs [] binds binds]
+    (if (empty? binds)
+      (let [[b bty] (compile-node ctx env body)] [(if (seq bs) (list 'let bs b) b) bty])
+      (let [[n x] (first binds) [xf xty] (compile-node ctx env x)]
+        (recur (assoc env n {:sym (ident-sym n) :ty xty}) (conj bs (ident-sym n) xf) (rest binds))))))
+
 (defn- compile-call [ctx env [_ f args :as node]]
   (let [nm (when (= :name (first f)) (second f))
         targs (when (= :name (first f)) (nth f 2))]
     (cond
       ;; llvm::isa<A, B>(x), and dyn_cast/cast(x): the static type changes
-      (#{"llvm::isa" "isa" "llvm::isa_and_nonnull"} nm)
+      ;; (mlir/include/mlir/Support/LLVM.h: namespace mlir's `using llvm::isa`, `using llvm::cast`, ...)
+      (#{"llvm::isa" "isa" "llvm::isa_and_nonnull" "mlir::isa"} nm)
       (let [[x] (compile-node ctx env (first args))]
         [(let [ts (map #(first (class-test ctx % x)) targs)] (if (= 1 (count ts)) (first ts) (cons 'or ts))) "bool"])
-      (#{"llvm::cast" "cast" "llvm::dyn_cast" "dyn_cast" "llvm::cast_or_null"} nm)
-      (let [[x] (compile-node ctx env (first args)) c (first targs)]
+      (#{"llvm::cast" "cast" "llvm::dyn_cast" "dyn_cast" "llvm::cast_or_null" "mlir::cast" "mlir::dyn_cast"} nm)
+      (let [[x] (compile-node ctx env (first args)) c (canon-class ctx (first targs))]
         (class-test ctx c 'x)                       ;; the class must be known
         [x c])
+      ;; TupleType::get($_ctxt, types) (TypesMatchWith's transformer, the test dialect's format_types_match_context): the
+      ;; tuple of a type, or of a range's types (TypeRange's conversion from a Type: a range of one)
+      (and (= nm "mlir::TupleType::get") (= 2 (count args)) (= [:var "$_ctxt"] (first args)))
+      [(list 'tuple-type-get (first (compile-node ctx env (second args)))) "mlir::TupleType"]
+      ;; llvm::equal(llvm::make_range(r.begin(), r.end()), types) (OpBase.td's RangedTypesMatchWith): the ranges equal
+      (and (= nm "llvm::equal") (= 2 (count args))
+           (let [[k g [a b]] (first args)]
+             (and (= :call k) (= [:name "llvm::make_range" nil] g)
+                  (= :mcall (first a)) (= "begin" (nth a 2)) (= :mcall (first b)) (= "end" (nth b 2)) (= (second a) (second b)))))
+      (let [[_ _ [a]] (first args)]
+        [(list 'ranges-equal (first (compile-node ctx env (second a))) (first (compile-node ctx env (second args)))) "bool"])
       (= nm "static_cast")
       (let [[x] (compile-node ctx env (first args))]
         (if (re-matches #"u?int(8|16|32|64)_t|unsigned|int" (first targs))
@@ -1196,21 +1393,26 @@
         [(list 'small-vector (first (compile-node ctx env (first args))) (first (compile-node ctx env (second args)))) "mlir::TypeRange"]
         (refuse! :parse "a SmallVector built otherwise than (n, x)"))
       ;; llvm::all_of(range, lambda)
+      ;; llvm::all_of(range, lambda); the lambda a Concat wrapper's child (ArrayProp's predicate, Properties.td:494:
+      ;; `::llvm::all_of($_self, ` around _makeStorageWrapperPred's lambda) or another lambda-valued expression
       (#{"llvm::all_of" "all_of"} nm)
       (let [[r rty] (compile-node ctx env (first args))
             lam (second args)
-            _ (when-not (= :lambda (first lam)) (refuse! :parse "all_of over something else than a lambda"))
-            [[pty pn]] (second lam)
-            [body] (compile-node ctx (assoc env pn {:sym (ident-sym pn) :ty pty}) (nth lam 2))
             r (if (#{"mlir::ArrayAttr"} rty) (list 'array-attr-get-value r) r)]
-        [(list 'all-of-fn r (list 'fn [(ident-sym pn)] body)) "bool"])
+        (if (= :lambda (first lam))
+          (let [[[pty pn]] (second lam)
+                [body] (compile-lambda-body ctx (assoc env pn {:sym (ident-sym pn) :ty pty}) lam)]
+            [(list 'all-of-fn r (list 'fn [(ident-sym pn)] body)) "bool"])
+          (let [[g gty] (compile-node ctx env lam)]
+            (when-not (or (= "lambda" gty) (= lam [:name hole-name nil])) (refuse! :parse "all_of over something else than a lambda"))
+            [(list 'all-of-fn r g) "bool"])))
       ;; an immediately invoked lambda: a let
       (= :lambda (first f))
-      (let [[_ params body] f
+      (let [[_ params] f
             _ (when-not (= (count params) (count args)) (refuse! :parse "a lambda called with another arity"))
             bs (map (fn [[pty pn] a] [pn pty (first (compile-node ctx env a))]) params args)
             env2 (reduce (fn [e [pn pty _]] (assoc e pn {:sym (ident-sym pn) :ty pty})) env bs)
-            [b bty] (compile-node ctx env2 body)]
+            [b bty] (compile-lambda-body ctx env2 f)]
         [(list 'let (vec (mapcat (fn [[pn _ x]] [(ident-sym pn) x]) bs)) b) bty])
       ;; a free function of the vocabulary (a dialect's static one by the leaf's dialect)
       (and nm (or (functions nm) (file-static-functions nm)))
@@ -1231,6 +1433,24 @@
       (refuse! :op-method (str nm "(): a method of the op class"))
       :else (refuse! :unknown-function (str (or nm (pr-str f)) " (" (count args) " arguments)")))))
 
+(defn- compile-bin [ctx env node]
+  (let [[_ op x y] node
+        [a aty :as ca] (compile-node ctx env x)
+        [b bty :as cb] (compile-node ctx env y)]
+    (case op
+      "&&" [(flatten-op 'and (as-bool ca) (as-bool cb)) "bool"]
+      "||" [(flatten-op 'or (as-bool ca) (as-bool cb)) "bool"]
+      "==" [(list '= a b) "bool"]
+      "!=" [(list 'not= a b) "bool"]
+      ("<" ">" "<=" ">=") [(list (symbol op) a b) "bool"]
+      "*" (if (= aty "llvm::ElementCount") [(list 'element-count-mul a b) aty] [(list '* a b) "int64_t"])
+      ("+" "-") [(list (symbol op) a b) "int64_t"]
+      "/" [(list 'quot a b) "int64_t"]
+      "%" [(list 'rem a b) "int64_t"]
+      "&" [(list 'bit-and a b) "int64_t"]
+      "|" [(list 'bit-or a b) "int64_t"]
+      "^" [(list 'bit-xor a b) "int64_t"])))
+
 (defn compile-node
   "A parsed C++ node compiled: [FORM STATIC-TYPE]."
   [ctx env node]
@@ -1248,6 +1468,7 @@
     :name (let [[_ n targs] node]
             (cond (= n hole-name) ((:hole env) env)
                   (get env n) (let [{:keys [sym ty]} (get env n)] [sym ty])
+                  (enum-case ctx n) (let [[e c] (enum-case ctx n)] [(:value c) (enum-cpp-name e)])
                   :else (refuse! :unbound (str n " is not bound here"))))
     :call (compile-call ctx env node)
     :mcall
@@ -1264,17 +1485,33 @@
                          (sort-by (juxt :dialect :cpp-class) defs))]
           (when (empty? parts) (refuse! :unknown-class (str "no definition has the trait " tr)))
           [(if (= 1 (count parts)) (first parts) (cons 'or parts)) "bool"])
+        ;; Attribute::hasPromiseOrImplementsInterface<I>() (mlir/include/mlir/IR/Attributes.h:84): the attribute's dialect
+        ;; promises I for it, or it implements I
+        (= m "hasPromiseOrImplementsInterface")
+        (let [cls (first targs)
+              _ (when-not ((:iface-by-name ctx) cls) (refuse! :unknown-class (str cls ": not an interface of the table")))
+              impl (try (first (class-test ctx cls o))
+                        (catch arbace.lang.ExceptionInfo e
+                          (if (= :unknown-class (:preds/refused (ex-data e))) nil (throw e))))
+              parts (concat (when impl [impl]) (map (fn [[d mn]] (list 'dialect-attr? o d mn)) (promised-interfaces cls)))]
+          [(case (count parts) 0 false 1 (first parts) (cons 'or parts)) "bool"])
+        ;; std::optional<T>::has_value()
+        (and (re-matches #"std::optional<.*>" (str oty)) (= m "has_value") (zero? n))
+        [(list 'some? o) "bool"]
         ;; a value's type, a range's types: the value is its type
         (and (#{"ods" "mlir::Value" "mlir::ValueRange"} oty) (#{"getType" "getTypes"} m) (zero? n))
         [o (if (= oty "mlir::ValueRange") "mlir::TypeRange" (if (= oty "ods") "ods-type" "mlir::Type"))]
-        (and (#{"ArrayRef<int64_t>" "ArrayRef<Attribute>" "mlir::TypeRange" "ods-type" "mlir::ArrayAttr" "mlir::DenseArrayAttr"} oty)
+        (and (or (#{"mlir::TypeRange" "ods-type" "mlir::ArrayAttr" "mlir::DenseArrayAttr"} oty)
+                 (re-matches #"(llvm::)?ArrayRef<.*>" (str oty)))
              (#{"size" "empty"} m) (zero? n))
         (let [o (case oty "mlir::ArrayAttr" (list 'array-attr-get-value o) o)]
           (if (= m "size") [(list 'count o) "int64_t"] [(list '= 0 (list 'count o)) "bool"]))
         :else
         (if-let [[f rty] (find-method ctx oty m n)]
           [(apply list f o cargs) rty]
-          (refuse! :unknown-method (str oty "::" m "/" n)))))
+          (if-let [[form rty] (and (zero? n) (param-getter ctx oty m o))]
+            [form rty]
+            (refuse! :unknown-method (str oty "::" m "/" n))))))
     :index (let [[o] (compile-node ctx env (second node)) [i] (compile-node ctx env (nth node 2))]
              [(list 'nth o i) "mlir::Type"])
     :un (let [[_ op x] node [a aty :as c] (compile-node ctx env x)]
@@ -1282,23 +1519,17 @@
             "!" [(list 'not (as-bool c)) "bool"]
             "-" [(list '- a) aty]
             "~" [(list 'bit-not a) aty]))
+    ;; `std::adjacent_find(std::begin(a), std::end(a)) == std::end(a)`: no two adjacent elements equal
+    ;; (mlir/include/mlir/IR/CommonAttrConstraints.td:863-872, DenseArrayStrictlySorted)
     :bin
-    (let [[_ op x y] node
-          [a aty :as ca] (compile-node ctx env x)
-          [b bty :as cb] (compile-node ctx env y)]
-      (case op
-        "&&" [(flatten-op 'and (as-bool ca) (as-bool cb)) "bool"]
-        "||" [(flatten-op 'or (as-bool ca) (as-bool cb)) "bool"]
-        "==" [(list '= a b) "bool"]
-        "!=" [(list 'not= a b) "bool"]
-        ("<" ">" "<=" ">=") [(list (symbol op) a b) "bool"]
-        "*" (if (= aty "llvm::ElementCount") [(list 'element-count-mul a b) aty] [(list '* a b) "int64_t"])
-        ("+" "-") [(list (symbol op) a b) "int64_t"]
-        "/" [(list 'quot a b) "int64_t"]
-        "%" [(list 'rem a b) "int64_t"]
-        "&" [(list 'bit-and a b) "int64_t"]
-        "|" [(list 'bit-or a b) "int64_t"]
-        "^" [(list 'bit-xor a b) "int64_t"]))
+    (if-let [r (let [[_ op x y] node]
+                 (when (and (= op "==") (= :call (first x)) (= [:name "std::adjacent_find" nil] (second x)))
+                   (let [[_ _ [b e]] x]
+                     (when (and (= [:call [:name "std::begin" nil]] (take 2 b)) (= [:call [:name "std::end" nil]] (take 2 e))
+                                (= y e) (= (nth b 2) (nth e 2)) (= 1 (count (nth b 2))))
+                       (let [[r] (compile-node ctx env (first (nth b 2)))] [(list 'no-adjacent-equal r) "bool"])))))]
+      r
+      (compile-bin ctx env node))
     :cond (let [[_ c x y] node
                 cc (compile-node ctx env c) [a aty] (compile-node ctx env x) [b] (compile-node ctx env y)]
             [(list 'if (as-bool cc) a b) aty])
@@ -1307,7 +1538,16 @@
               [[] (str "ArrayRef<" e ">")]
               (refuse! :parse (str "an initializer " (pr-str ty)))))
     :list (refuse! :parse "a braced list")
-    :lambda (refuse! :parse "a lambda not called")))
+    ;; a lambda not called: a function, for llvm::all_of (a storage wrapper's, Properties.td's _makeStorageWrapperPred)
+    :lambda (let [[_ params] node
+                  env2 (reduce (fn [e [pty pn]] (assoc e pn {:sym (ident-sym pn) :ty pty})) env params)
+                  [b] (compile-lambda-body ctx env2 node)]
+              [(list 'fn (mapv (comp ident-sym second) params) b) "lambda"])
+    ;; `*X`: the value an optional holds (C++ asserts it holds one: OptionalProp's predicate tests has_value() first)
+    :deref (let [[x ty] (compile-node ctx env (second node))]
+             (if-let [[_ inner] (re-matches #"std::optional<(.*)>" (str ty))]
+               [(list 'optional-value x) (strip-ns inner)]
+               (refuse! :parse (str "a dereference of " ty))))))
 
 (defn translate
   "A C++ predicate text in an environment ({C++-NAME {:sym SYMBOL :ty TYPE}}, :op-context true for an op's) translated:
@@ -1315,7 +1555,8 @@
   [ctx env ^String text]
   (try
     (let [[f ty] (compile-node ctx env (parse-cpp text))]
-      (when-not (#{"bool"} ty) (refuse! :types (str "not a boolean: " ty)))
+      ;; a wrapper (its hole bound) may be a lambda: _makeStorageWrapperPred's, the function all_of applies (Properties.td:437)
+      (when-not (or (= "bool" ty) (and (= "lambda" ty) (:hole env))) (refuse! :types (str "not a boolean: " ty)))
       {:arbace f})
     (catch arbace.lang.ExceptionInfo e
       (if-let [c (:preds/refused (ex-data e))]
@@ -1325,7 +1566,7 @@
 ;; =====================================================================================================================
 ;; 5. The core tier's predicates: their uses, their leaves and wrappers, the table
 
-(def core-dialect-set (set core-dialects))
+(def core-dialect-set (set table-dialects))
 
 (defn- self-type
   "The C++ type `$_self` has in a constraint of this kind (OpDefinitionsGen's verifiers: an attribute constraint tests
@@ -1577,7 +1818,7 @@
          ";; (:by :translator or :hand; arbace.mlir.preds/eval-expr's vocabulary) or its refusal by class; every Concat\n"
          ";; wrapper, `hole` its child. arbace.mlir.preds/use-expr composes a constraint's whole predicate from it.\n"
          "{:pin \"llvm-project 23.1.5\"\n"
-         " :tier " (pr-str core-dialects) "\n"
+         " :tier " (pr-str table-dialects) "\n"
          " :counts\n " (pr-str counts) "\n"
          " :wrappers\n ["
          (str/join "\n  " (for [[[pre suf vars] r] ws]
@@ -1684,14 +1925,33 @@
         :region (first (:regions o))
         :op f))))
 
-(def ^:private enum-prop-kinds
-  "The C++ types of the core's property constraints whose predicates test their interface value, an enum: EnumProp's
-  convertFromAttribute (mlir/include/mlir/IR/EnumAttr.td:586, an IntegerAttr's getValue().getZExtValue())."
-  #{"mlir::LLVM::IntegerOverflowFlags" "mlir::LLVM::GEPNoWrapFlags"})
+(defn prop-interface-value
+  "A property's interface value from the attribute that stores it (the property's convertFromAttribute), by its interface
+  type `ty`: an integer's IntegerAttr sign- or zero-extended by its signedness (mlir/lib/IR/ODSSupport.cpp:22-83), a bool's
+  BoolAttr (:100), a string's StringAttr (:86); OptionalProp's ArrayAttr of none or one element (mlir/include/mlir/IR/
+  Properties.td:631-645: nil, or the element converted); ArrayProp's ArrayAttr, each element converted (Properties.td:
+  464-480), or a DenseArrayAttr's elements (IntArrayProp's); any other type (an enum: EnumProp's, EnumAttr.td:586) an
+  IntegerAttr's getZExtValue. Another attribute: throws, as the C++ conversion fails."
+  [ty a]
+  (let [ty (strip-ns (str/trim (str ty)))]
+    (if-let [[_ inner] (re-matches #"std::optional<(.*)>" ty)]
+      (cond (and (vector? a) (empty? a)) nil
+            (and (vector? a) (= 1 (count a))) (prop-interface-value inner (first a))
+            :else (bad! "not an optional property's array" a))
+      (if-let [[_ _ inner] (re-matches #"(llvm::)?ArrayRef<(.*)>" ty)]
+        (cond (vector? a) (mapv #(prop-interface-value inner %) a)
+              (= "mlir::DenseArrayAttr" (attr-class a)) (vec (dense-array-as-array-ref a))
+              :else (bad! "not an array property's attribute" a))
+        (cond
+          (#{"int64_t" "int32_t" "int16_t" "int8_t" "int"} ty) (apint-sext (int-attr-get-value a))
+          (= "bool" ty) (bool-attr-get-value a)
+          (#{"std::string" "llvm::StringRef" "StringRef"} ty) (string-attr-get-value a)
+          :else (apint-zext (int-attr-get-value a)))))))
 
 (defn leaf-binding
-  "How a leaf takes its value: [:op 'op] when its expression tests an op (`op`), [KIND SYMBOL] for its one free variable
-  (`$_self`, a wrapper's parameter: KIND :type, :attr, :region or :prop), [:none nil] for a constant."
+  "How a leaf takes its value: [:op 'op] when its expression tests an op (`op`), [KIND SYMBOL TYPE] for its one free
+  variable (`$_self`, a wrapper's parameter: KIND :type, :attr, :region, or :prop for a property's interface value, TYPE
+  its C++ type), [:none nil] for a constant."
   [vars form]
   (cond
     (some #{'op} (tree-seq coll? seq form)) [:op 'op]
@@ -1701,19 +1961,22 @@
       [(cond (= ty "mlir::Type") :type
              (= ty "mlir::Attribute") :attr
              (= ty "mlir::Region") :region
-             (enum-prop-kinds ty) :prop
-             :else (throw (ex-info (str "arbace.mlir.preds: no values of " ty) {})))
-       (ident-sym n)])
+             ;; the IR's other objects have no values here; any other type is a property's interface type (an integer, an
+             ;; enum, an optional, an array, prop-interface-value)
+             (re-matches #"mlir::(.*::)?[A-Za-z0-9_]*(Type|Attr|Attribute|Interface|Region|Block|Value|Operation|Range)" ty)
+             (throw (ex-info (str "arbace.mlir.preds: no values of " ty) {}))
+             :else :prop)
+       (ident-sym n) ty])
     :else (throw (ex-info (str "arbace.mlir.preds: a leaf of several variables " (pr-str vars)) {}))))
 
 (defn eval-case
   "A leaf's expression on a value: true, false, or :error (the C++ would assert or not compile: a cast of another class).
-  A property's value is the attribute that stores it, converted as EnumProp converts it."
-  [form [kind sym] value ods-op]
+  A property's value is the attribute that stores it, converted to its interface value (prop-interface-value)."
+  [form [kind sym ty] value ods-op]
   (try
     (let [v (case kind
               :op (op-view value ods-op)
-              :prop (apint-zext (int-attr-get-value value))
+              :prop (prop-interface-value ty value)
               value)
           r (eval-expr form (if sym {sym v} {}))]
       (if (boolean? r) r (throw (ex-info "not a boolean" {:r r}))))
@@ -1776,7 +2039,14 @@
   {"(::llvm::isa<::mlir::Type>(::llvm::cast<::mlir::TypeAttr>($_self).getValue()))"
    "no negative: a TypeAttr holds a type (BuiltinAttributes.td's Builtin_TypeAttr, its parameter a Type), so the test is true wherever the cast holds; the constraint guards the cast by isa<TypeAttr> first"
    "($_op.getNumOperands() > 1)"
-   "no negative among the core's ops: its one user, linalg.softmax (TCopVTEtIsSameAs<0, 1>, LinalgOps.td), has two operands, input and output; ODS checks the count before the traits"})
+   "no negative among the core's ops: its one user, linalg.softmax (TCopVTEtIsSameAs<0, 1>, LinalgOps.td), has two operands, input and output; ODS checks the count before the traits"
+   ;; queue 633, M3
+   "(::llvm::isa<::mlir::Type>(::llvm::cast<::mlir::TypeAttr>(attr).getValue()))"
+   "no negative: the test above on TypeArrayAttr's elements (CommonAttrConstraints.td:660, its all_of's `attr`), true wherever the cast holds"
+   "(!$_self)"
+   "no positive: true only of a null attribute (IsNullAttr, CommonAttrConstraints.td:908; GPU_OptionalDimSizeHintAttr, GPUOps.td:338), which is no value: ODS tests an attribute's constraint only when the attribute is present"
+   "((5) == (4) && (4) == (5))"
+   "no positive: constant false, test.four_equals_five's AllMatch<[\"5\", \"4\"]> (test/lib/Dialect/Test/TestOps.td:911), a trait made to fail"})
 
 (defn find-cases
   "For every mapped leaf of the built table `tbl`, a value making it true and one making it false: the first of the pool

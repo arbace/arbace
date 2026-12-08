@@ -23,7 +23,7 @@
   Each returns nil when the check passes, else the first failure as the C++ returns it: {:severity :error :at N :message M}
   (N the op form's :mlir/at, the offset of its name in its section, where MLIR's op location is), or {:refused CLASS :why
   TEXT :at N} when a predicate cannot be evaluated: a classed refusal, never a silent pass. The classes: :out-of-tier (an
-  op of a dialect outside the table's tier, arbace.mlir.preds/core-dialects, whose leaf mlir/preds.edn lacks),
+  op of a dialect outside the table's tier, arbace.mlir.preds/table-dialects, whose leaf mlir/preds.edn lacks),
   :not-in-table and the table's own (a leaf mlir/preds.edn does not map), :eval (an expression that throws on the value: a cast of another
   class, an opaque attribute), :alias (an alias use with no definition given), :property (a property whose interface value
   the table cannot take), :structural (the groups do not fit the op's ODS: a count or structural trait, the structural
@@ -54,7 +54,7 @@
 (defonce ^:private expr-cache (java.util.concurrent.ConcurrentHashMap.))
 
 (defn- constraint [k] (asm/constraint k))
-(def ^:private core-dialect? (set pr/core-dialects))
+(def ^:private core-dialect? (set pr/table-dialects))
 
 (defn use-expr
   "The Arbace predicate of one use of a constraint (`role` :operand, :result, :attribute, :property, :region, :successor or
@@ -316,9 +316,15 @@
             (when (and (has-predicate? c) (not (condition-true? c)))
               (let [v (if (inherent-has? o nm) (inherent-get o nm) ::default)
                     iface (some-> (:interface-type c) str/trim)
+                    ;; absent: the storage's default (an enum's flags 0; OptionalProp's std::nullopt, Properties.td:617; an
+                    ;; integer default value); present: its interface value (queue 633, M3: by the interface type)
                     x (cond
-                        (= ::default v) (if (re-find #"Flags$" (str iface)) 0 ::refuse)
-                        :else (try (pr/apint-zext (pr/int-attr-get-value v)) (catch Exception _ ::refuse)))]
+                        (= ::default v) (cond (re-find #"Flags$" (str iface)) 0
+                                              (re-matches #"(::)?std::optional<.*>" (str iface)) nil
+                                              (re-matches #"-?[0-9]+" (str/trim (str (:default-value c))))
+                                              (Long/parseLong (str/trim (str (:default-value c))))
+                                              :else ::refuse)
+                        :else (try (pr/prop-interface-value iface v) (catch Exception _ ::refuse)))]
                 (if (= ::refuse x)
                   (refusal op :property (str "property " nm " (" (:key c) "): its interface value " iface))
                   (let [r (evaluate op ods-op :property nm c {'self x})]
@@ -400,12 +406,17 @@
                                          :else (recur (rest vs) (inc idx))))))]
                       (if (= :stop (first r2)) (second r2) (recur (inc i) (long (second r2))))))))))))))
 
-(defn- check-pred-traits [op ods-op view]
+(defn- check-pred-traits
+  "Each PredOpTrait's predicate on the op's view. A helper's own errors through the op (arbace.mlir.preds/*emitted*: e.g.
+  typesMatchAfterBufferization's) come before the trait's, as :before [MSG ...] at the op (queue 633, M3)."
+  [op ods-op view]
   (some (fn [tr]
           (when (= :pred (:kind tr))
-            (let [r (evaluate op ods-op :trait (:def tr) tr {'op view})]
+            (let [em (atom [])
+                  r (binding [pr/*emitted* em] (evaluate op ods-op :trait (:def tr) tr {'op view}))]
               (cond (map? r) r
-                    (false? r) (error-at op (str "failed to verify that " (:summary tr)))
+                    (false? r) (cond-> (error-at op (str "failed to verify that " (:summary tr)))
+                                 (seq @em) (assoc :before @em))
                     :else nil))))
         (:traits ods-op)))
 

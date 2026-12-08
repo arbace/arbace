@@ -17,6 +17,9 @@ entries, its tests and its controls. The verifier itself (`verifyInvariantsImpl`
 
 ## 1. The count
 
+Since queue 633's M3 the table also maps six more dialects' predicates, nvvm, test, transform, gpu, xevm and rocdl (§8).
+The counts of §1-§5 are the core tier's, as track K built it.
+
 The core tier is the 16 dialects of MLS3: builtin, func, arith, math, cf, scf, memref, tensor, vector, affine, linalg, index,
 complex, ub, bufferization and llvm. mlir/ods.edn gives them 690 ops and 153 attribute and type definitions. Their
 verifier tests 2,887 uses of a predicate:
@@ -65,7 +68,8 @@ The translator has two parts:
 - **The parser** (`lex-cpp`, `parse-cpp`) reads the C++ subset ODS predicates are written in. That covers qualified names
   with template arguments, calls, method calls, indexing, `! - ~`, the binary operators by C++ precedence, `?:`, braced
   lists, `T<..>{}` initializers, and lambdas whose body is one `return`. A comment, a statement, `&`, `*`, `->` or a data
-  member is a refusal (`:parse`).
+  member is a refusal (`:parse`). Since M3 (§8) `*X` of an optional, `auto NAME = E;` before a lambda's return and a lambda
+  parameter written `const T&` are taken.
 - **The compiler** (`compile-node`) is typed. It follows each node's static C++ type: a class, `bool`, `int64_t`,
   `llvm::APInt`, `ArrayRef<...>`, `mlir::TypeRange`, `ods` for an op's `$name`, and so on. It emits a form over a closed
   vocabulary (`vocab`), which `eval-expr` interprets. There is no `eval`.
@@ -154,7 +158,8 @@ the alias names a layout or a memory space is its definition's, which the value 
 
 ## 3. The hand table
 
-`mlir/preds-hand.edn` maps the 10 leaves the translator refuses. Each entry quotes its C++ text with white space
+`mlir/preds-hand.edn` maps the 9 leaves the translator refuses (10 until M3, which translates DenseArrayStrictlySorted's
+`std::adjacent_find`, §8). Each entry quotes its C++ text with white space
 normalized, gives its variables, its Arbace expression and its source at the pin. An op-method entry also names `:ops`,
 the ops whose class defines the methods it calls; a use by another op is refused (`:op-method`).
 
@@ -164,7 +169,8 @@ the ops whose class defines the methods it calls; a use by another op is refused
   I64Attr's getter returns its zero-extended value.
 - `llvm.intr.vector.{insert,extract}`'s `get{Src,Dst,Res}VectorBitWidth() <= 131072` (three leaves). The bit width is
   `getVectorNumElements(v).getKnownMinValue() * the element's bit width`.
-- DenseArrayStrictlySorted's `std::adjacent_find` lambda, which means no two adjacent elements are equal.
+- (Until M3) DenseArrayStrictlySorted's `std::adjacent_find` lambda, which means no two adjacent elements are equal: since
+  M3 the translator's (§8), for the i64 array and the test dialect's i16.
 - `SourceVectorEvenElementCount` (vector.deinterleave), a lambda with a statement.
 - `ResultIsDoubleSourceVectorType` and `ResultIsHalfSourceVectorType<"res1">`, which use VectorType::Builder in statement
   lambdas. They are ported with `vector-set-shape` (setShape drops the scalable flags) and `vector-set-dim` (setDim keeps
@@ -272,4 +278,87 @@ verdict. The order of the checks and their messages are ML6's.
   threw; now simplifyAffineExpr is ported (doc/mlir/AFFINE.md) and `is-strided` answers. The core tier has 2 sections
   with such a layout, and no op whose constraints call `isStrided` sees one, so no recorded verdict changed.
 - **633-K4, enum property values** (taken). They come from their attribute as EnumProp converts it. The opaque custom form
-  of EnumPropWithAttrForm (`#llvm.overflow<nsw>`) is not converted yet.
+  of EnumPropWithAttrForm (`#llvm.overflow<nsw>`) is not converted yet. Since M3 every property's interface value comes
+  from its interface type (§8, `prop-interface-value`), the enums' as before.
+
+## 8. Beyond the core tier (queue 633, M3)
+
+At M2 the verifier's ODS half refused 144 of the diag check's sections because an op outside the core tier had a
+predicate the table did not map (`:out-of-tier`, doc/mlir/VERIFY.md's `:ods-refused`): nvvm 49, test 37, transform 25,
+gpu 16, xevm 12, rocdl 4, arm_sme 1 (by the first refusing op's dialect). M3 maps those six dialects' predicates:
+`table-dialects` is the core tier and `m3-dialects` (`["gpu" "nvvm" "rocdl" "xevm" "transform" "test"]`), the census
+(`core-uses`) runs over both, the table's `:tier` lists both, and arbace.mlir.verify-ods takes an op of any of them as in
+the table.
+
+**The count.** 628 leaves (265 the core's): 617 by the translator, 9 by hand, 2 refused. Every operand, result and
+attribute use of the 22 dialects' ops is mapped (7,353 of 7,353). There are 9 wrappers, none refused. The first generation
+with the six dialects and no other change gave 624 leaves, 78 refused (`:unknown-method` 37, `:unknown-class` 18,
+`:unbound` 10, `:parse` 8, `:unknown-function` 5).
+
+**The translator's additions**, each citing its C++ at the pin:
+
+- A dialect attribute's or type's parameter accessor (`param-getter`): `get` and the parameter's name in camel case
+  (mlir/lib/TableGen/AttrOrTypeDef.cpp:278, getAccessorName, as `getter-name`), tried after `method-table`, on the one
+  definition of the static class. It compiles to `(dialect-param x "name")`, or `(dialect-param-or x "name" DEFAULT)` when
+  the parameter's default is one the table reads (`""`, a boolean, an integer, an empty container; an optional parameter
+  without one: null). An EnumParameter's value is its case's integer (`enum-param-value` over the enum's {STRING VALUE}),
+  as the C++ enum compares. This maps NVVM's `FPRoundingModeAttr::getValue() == FPRoundingMode::RN` and the like,
+  transform's `OperationType::getOperationName() == "linalg.copy"`, and `LLVMStructType::getBody()[0]`.
+- A qualified enumerator, `NS::Enum::Symbol` (`enum-case`), is its case's integer: EnumProp's predicate (EnumAttr.td:581-584)
+  and an EnumParameter's value compared with a case.
+- `Attribute::hasPromiseOrImplementsInterface<I>()` (mlir/include/mlir/IR/Attributes.h:84): the class test of I, or a
+  dialect attribute the dialect promises I for (`promised-interfaces`): gpu::TargetAttrInterface for `#nvvm.target`,
+  `#rocdl.target`, `#xevm.target` and `#spirv.target_env` (NVVMDialect.cpp:6368, ROCDLDialect.cpp:67, XeVMDialect.cpp:427,
+  SPIRVDialect.cpp:140). The test dialect's TestExternalAttrInterface and TestExternalTypeInterface (test.promised_interfaces'
+  constraints) give constant false: mlir/ods.edn lists them with no implementer, no dialect promises them, and only a unit
+  test attaches a model (mlir/unittests/IR/InterfaceAttachmentTest.cpp), none of mlir-opt's.
+- The gpu dialect's C++ types (`gpu-cpp-types`, GPUDialect.cpp:313-378's keywords): `isa<AsyncTokenType>` and the rest by
+  dialect and keyword, and `MMAMatrixType::getElementType` (GPUDialect.cpp:208, `gpu-mma-element-type`).
+- A class named from namespace mlir (`canon-class`): `gpu::MMAMatrixType` is mlir::gpu::MMAMatrixType. An enum of the
+  global namespace (the test dialect's SomeI32Enum) is found under `::C` and `C`.
+- `mlir::isa`, `mlir::cast`, `mlir::dyn_cast` (mlir/include/mlir/Support/LLVM.h's using-declarations).
+- Properties (Properties.td): `$_self.has_value()` of an optional, `*X` its value (`optional-value`, which throws on an empty
+  one, as C++ asserts), `.empty()` and `.size()` of any ArrayRef, and ArrayProp's predicate: `::llvm::all_of($_self, `
+  around _makeStorageWrapperPred's lambda (Properties.td:437, :494), the lambda compiled to a function (a wrapper may be a
+  lambda when its hole is all_of's function).
+- `auto NAME = E;` before a lambda's return, a `let` (xevm's DenseI32ArrayAttr predicates).
+- `std::adjacent_find(std::begin(a), std::end(a)) == std::end(a)`, `no-adjacent-equal` (DenseArrayStrictlySorted,
+  CommonAttrConstraints.td:863-872): the hand entry for the i64 array is gone, the table staying minimal.
+- `TupleType::get($_ctxt, T)` (`tuple-type-get`), `llvm::equal(llvm::make_range(r.begin(), r.end()), types)`
+  (RangedTypesMatchWith, `ranges-equal`), `TupleType::getTypes` and `getFlattenedTypes` (TypeUtilities.cpp:39, TupleOf and
+  NestedTupleOf's wrappers).
+
+**Refused** (2 leaves): test.fallthrough_br's successor constraints, `$_self == ($_op).getBlock()->getNextNode()` and a
+`for` statement over the following blocks (TestOps.td's successor predicates). They need the op's block among its region's
+blocks, which the ODS half's successor check does not have; IR/test-successor-verifier.mlir#2 and #3 stay refused.
+arm_sme stays outside the tier: its one section's op (arm_sme.intr.read.horiz) brings 38 leaves, 15 of them refused (op
+methods, VectorType::Builder chains, `cloneWith`), for one section.
+
+**Property values** (`prop-interface-value`, used by the cases and by the ODS half's property check): an integer's
+IntegerAttr sign- or zero-extended by the interface type's signedness (mlir/lib/IR/ODSSupport.cpp:22-83), a bool's
+BoolAttr, a string's StringAttr; OptionalProp's ArrayAttr of none or one element (Properties.td:631-645), nil or the
+element; ArrayProp's ArrayAttr, each element converted (Properties.td:464-480), or a DenseArrayAttr's elements; any other
+interface type, an enum, EnumProp's zero-extended IntegerAttr (EnumAttr.td:586). An absent property is its default:
+OptionalProp's std::nullopt, an integer default value, an enum's flags 0; another default is a refusal. Until M3 the ODS
+half zero-extended every property, so a negative `int64_t` property passed `$_self >= 0`.
+
+**A helper's own errors.** typesMatchAfterBufferization emits verifyCompatibleBufferType's errors through the op
+(BufferizableOpInterface.cpp:1085-1092, BufferizationDialect.cpp:42-60: "shapes do not match", "element types do not
+match") before the trait's. `*emitted*`, bound by the ODS half while it evaluates a PredOpTrait, collects them; the
+failure carries them as `:before`, and the verifier emits them first at the op (Bufferization/invalid.mlir#18-#23).
+
+**The cases.** The tier's read corpus holds none of the six dialects' test files, so the palette has their values:
+gpu's C++ types (mma_matrix of each element type its predicates test, named_barrier, the sparse handles), transform's and
+the test dialect's types, `tuple<i32>`, and nvvm's, gpu's, transform's, xevm's and the test dialect's attributes, spelled as
+mlir/test writes them. Three more leaves are exempt with their reasons (`case-exemptions`): `(!$_self)`, true only of a null
+attribute; test.four_equals_five's constant-false AllMatch; and TypeArrayAttr's element test, true wherever its cast holds
+(as the core's `isa<Type>(cast<TypeAttr>(..).getValue())`). Two are `:constant` false, the TestExternal interfaces above.
+
+Recorded on `mlir2-M-verify` (the head under §8's changes, 2026-12-08; the pool of values is the core tier's read corpus,
+102,436 values): 626 leaves, 617 with both values, 5 without a positive and 4 without a negative, all `:constant` or
+`:exempt`; every leaf the record had before keeps its values. `preds test`: 621 positives and 622 negatives give their
+answers, the 622 + 621 swapped judgments fail, and the five controls of test/mlir/controls-preds.edn fail (the hand-dropped
+control's subject is vector.scalable.extract's hand entry since the adjacent_find entry left the hand table). `cases` took
+419 s at 2.54 GiB peak (the pool, not the six dialects, makes the cost: 337 s, 2.54 GiB before the palette's additions),
+`test` 11 s at 1.2 GiB.
+

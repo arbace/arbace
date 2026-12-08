@@ -4,6 +4,7 @@
   users, Operation.cpp's traits and SymbolTable.cpp at llvmorg-23.1.5, at MLIR's places); a valid section verifies with none.
   The negative controls (each must fail): a case judged against another case's diagnostics."
   (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.generic :as g]
             [arbace.mlir.verify :as v]))
 
@@ -133,7 +134,9 @@
     :text "func.func @f(%a: i32) {\n  %0 = \"arith.cmpi\"(%a, %a) <{predicate = \"x\"}> : (i32, i32) -> i1\n  return\n}\n"
     :want [[:error 2 8 "invalid properties {predicate = \"x\"} for op arith.cmpi: Invalid attribute `predicate` in property conversion: \"x\""]]}
    {:name "ods-after-refusal"
-    :text "llvm.func @f(%src : !llvm.ptr<1>, %dst : !llvm.ptr<3>, %a : f64) {\n  rocdl.global.load.async.lds %src, %dst, 4, 0, gfx12<nt> : !llvm.ptr<1>, !llvm.ptr<3>\n  %1 = arith.addi %a, %a : f64\n  llvm.return\n}\n"
+    ;; an op of a dialect outside the predicate table (arm_neon; rocdl's until queue 633's M3, which gives its op MLIR's
+    ;; error now: Dialect/LLVMIR/rocdl-cache-policy-invalid.mlir#0)
+    :text "func.func @f(%v : vector<8xi8>, %a : f64) {\n  %0 = arm_neon.intr.smull %v, %v : vector<8xi8> to vector<8xi16>\n  %1 = arith.addi %a, %a : f64\n  return\n}\n"
     :want [[:error 3 8 "'arith.addi' op operand #0 must be signless-non-zero-bitwidth-integer-like, but got 'f64'" :after-refusal]]
     :want-refusals [:out-of-tier]}
    {:name "name-shadowing" :opts U :prep (partial as-custom "test.isolated_region")
@@ -197,6 +200,15 @@
    {:name "dotless-op-name-unregistered"
     :text "func.func @f() {\n  \"index\"() : () -> ()\n  return\n}\n"
     :want [[:error 2 3 "'index' op created with unregistered dialect. If this is intended, please call allowUnregisteredDialects() on the MLIRContext, or use -allow-unregistered-dialect with the MLIR opt tool used"]]}
+   ;; queue 633, M3: a predicate helper's own errors before its trait's (typesMatchAfterBufferization, BufferizationDialect.cpp:50)
+   {:name "ods-helper-errors"
+    :text "func.func @f(%t: tensor<1x2x3x4xf32>) {\n  %b = bufferization.to_buffer %t : tensor<1x2x3x4xf32> to memref<1x2x3xf32>\n  return\n}\n"
+    :want [[:error 2 8 "shapes do not match"]
+           [:error 2 8 "'bufferization.to_buffer' op failed to verify that specified tensor and buffer types match"]]}
+   ;; M3: a property's interface value by its type (OptionalProp's array of one, ODSSupport.cpp's sign extension)
+   {:name "ods-property-optional"
+    :text "test.op_with_property_predicates <{scalar = 1 : i64, optional = [-1 : i64], defaulted = 3 : i64, more_constrained = 4 : i64, array = [], non_empty_unconstrained = [5 : i64], non_empty_constrained = [6 : i64], non_empty_optional = [[7 : i64]], unconstrained = 8 : i64}>\n"
+    :want [[:error 1 1 "'test.op_with_property_predicates' op property 'optional' failed to satisfy constraint: optional non-negative int64_t"]]}
    {:name "trailing-loc"
     :text "func.func @f() {\n  %x = arith.constant 0 : i32 loc(\"t.mlir\":9:4)\n}\n"
     :want [[:error 9 4 "block with no terminator, has %0 = \"arith.constant\"() <{value = 0 : i32}> : () -> i32"]]}])
@@ -219,7 +231,20 @@
        [(str "verify " (:name c)) (if (= got want) [] [(str "got  " (pr-str got)) (str "want " (pr-str want))])]))
    ;; the negative controls: the use-before-def case's diagnostics are not the isolated case's; the name-shadowing case
    ;; without the parsers' table gives the entry argument's error
-   [["verify control-swap" (if (= (run-case (nth cases 6)) (:want (nth cases 11))) ["passed"] [])]
+   ;; M3, E1f's port result as a map (the board, 2026-12-08T15:12:15Z): the error at the op whose form is :at, its note at
+   ;; the error's place, :more's error at the op; a port registered for the case alone
+   [["verify port-result-map"
+     (let [reg ^java.util.Map asm/op-registry n "scf.execute_region" old (.get reg n)
+           port (fn [form]
+                  (let [r (first (:regions (apply hash-map (drop 4 form))))
+                        y (last (drop 3 (second r)))]
+                    {:message "probe at the yield" :at y :notes [[nil "probe's note"]] :more ["probe after"]}))
+           got (try (.put reg n (assoc (or old {}) :verify port))
+                    (run-case {:text "func.func @f() {\n  scf.execute_region {\n    scf.yield\n  }\n  return\n}\n"})
+                    (finally (if old (.put reg n old) (.remove reg n))))
+           want [[:error 3 5 "probe at the yield"] [:note 3 5 "probe's note"] [:error 2 3 "probe after"]]]
+       (if (= got want) [] [(str "got  " (pr-str got)) (str "want " (pr-str want))]))]
+    ["verify control-swap" (if (= (run-case (nth cases 6)) (:want (nth cases 11))) ["passed"] [])]
     ["verify control-shadow"
      (let [c (first (filter #(= "name-shadowing" (:name %)) cases))
            got (with-redefs [arbace.mlir.verify/name-shadowing-parsers {}] (run-case c))]
