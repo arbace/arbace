@@ -541,3 +541,19 @@ taken. The 91 of 93 properties stay coded (:int-array 9 codings, :array 4, :opti
 coding's values taken by the coding's own family, IntArrayProp's DenseI64ArrayAttr, not D4's ArrayProp family): the section
 reads back to `ints = array<i64: 1, -2, 3>` where the text holds `[1, -2, 3]`, and differs; `_check/text-array-props`
 passes.
+
+**Proofs** at d3ee9630c (2026-12-08T14:21:33Z to 14:27:19Z, `.tmp/l5/proofs.sh`, each under the guard, one at a time;
+peaks in GiB):
+
+| check | result |
+|---|---|
+| check (runs, samples, bytecode-tests) | run 59 of 84 (57 at L4), samples 27 of 28, bytecode-tests 73 of 74 (74 at the merge), 0 unclassed, every control failing and every check passing; 35.4 s, 1.92 peak |
+| check core-tier | 6,605 of 6,607 (print-unsafe-null-operand#0's undefined value; Target/LLVMIR/ptr.mlir#0, `:read-level-type`), 0 unclassed; 2 min 23 s in seven processes, 2.32 peak |
+| `--version 0` samples bytecode-tests | 18 of 28 and 71 of 74, the rest classed; 14.7 s, 1.80 peak |
+| `--version 5` samples bytecode-tests | 27 of 28 and 73 of 74; 15.3 s, 1.85 peak |
+| bytecode roundtrip | 6 of 34, as before, its controls holding; 5.8 s, 1.24 peak |
+| td (four tables, each with its control) | byte for byte; 14.0 s, 0.85 peak |
+| format-test, asm-test, roundtrip (`ARBACE_LOADED_LOG`) | ok, none loading a bytecode namespace (82, 79 and 79 namespaces); roundtrip core-tier 8,858 of 9,343 as recorded at 927aa2bf5; 4.7 s, 3.9 s, 1 min 49 s; 2.05 peak |
+
+`bytecode-results.edn` re-recorded (14:16:43Z to 14:21:07Z): 7,439 rows (7,383 at L4): 2 improved (SMT/array.mlir:1,
+SMT/basic.mlir:1), 3 changed, 43 new passing, 13 new failing, all classed.
