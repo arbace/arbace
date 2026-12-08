@@ -8,14 +8,16 @@
 #   bin/repr-mlir print [--full|--generic] FILE.ae [-o OUT]   the forms printed: --generic (the default) the generic print,
 #                                               sections joined by the marker; --full: with the layer, the original byte for byte
 #   bin/repr-mlir roundtrip [--record] [--only LIST] [CORPUS...]   the read level: each section of CORPUS (core-tier: the core tier's
-#                                               sections, test/mlir/corpus-tier.tsv; samples: test/mlir/read-samples.mlir; default both)
+#                                               sections, test/mlir/corpus-tier.tsv; core-conversion: the core conversions' inputs,
+#                                               test/mlir/corpus-conversion.tsv (queue 633, D5; DECISION 633-D8); samples:
+#                                               test/mlir/read-samples.mlir; default the three)
 #                                               read in :full, its .ae read back, printed back byte for byte, its generic print read
 #                                               again to the same forms and printed the same; rows against test/mlir/read-results.edn
 #                                               (--record rewrites the run's corpora's rows), every non-pass in a class of
 #                                               test/mlir/divergences-read.edn, the controls of test/mlir/controls-read.txt (modes full
 #                                               and attr) failing and their checks passing; --only LIST: the sections LIST names (ID a
 #                                               line), judged on what ran. WORK .tmp/repr-mlir/rt
-#   bin/repr-mlir check [--record] [--only LIST] [--census]   the lexical level: each section's tokens and trivia printed back byte
+#   bin/repr-mlir check [--record] [--only LIST] [--census] [CORPUS...]   the lexical level (default core-tier and samples): each section's tokens and trivia printed back byte
 #                                               for byte, against test/mlir/lex-results.edn, the controls of mode lex; --census: also
 #                                               the census of the custom forms the read level lists, test/mlir/custom-census.edn (after
 #                                               a roundtrip of the core tier). WORK .tmp/repr-mlir/lex
@@ -33,11 +35,18 @@ read_list() { # CORPUS: the list ID FILE START END EXPECTS into $read_lists/CORP
       [ -d "$mlir_dir/test" ] || { echo "repr-mlir: $mlir_dir/test missing (bin/repr-mlir corpus src)" >&2; return 1; }
       awk -F'\t' -v t="$mlir_dir/test" 'NR > 1 { printf "%s#%s\t%s/%s\t%s\t%s\t%s\n", $1, $2, t, $1, $4, $5, ($8 > 0 ? "y" : "n") }' \
         "$root/test/mlir/corpus-tier.tsv" > "$read_lists/core-tier.tsv" ;;
+    core-conversion)
+      # queue 633, D5: the core conversions' inputs (test/mlir/corpora.edn's :core-conversion), their sections recorded by
+      # `bin/repr-mlir corpus classify --record` as the core tier's are
+      [ -f "$root/test/mlir/corpus-conversion.tsv" ] || { echo "repr-mlir: test/mlir/corpus-conversion.tsv missing (bin/repr-mlir corpus classify --record)" >&2; return 1; }
+      [ -d "$mlir_dir/test" ] || { echo "repr-mlir: $mlir_dir/test missing (bin/repr-mlir corpus src)" >&2; return 1; }
+      awk -F'\t' -v t="$mlir_dir/test" 'NR > 1 { printf "%s#%s\t%s/%s\t%s\t%s\t%s\n", $1, $2, t, $1, $4, $5, ($8 > 0 ? "y" : "n") }' \
+        "$root/test/mlir/corpus-conversion.tsv" > "$read_lists/core-conversion.tsv" ;;
     samples)
       echo read-samples.mlir > "$read_lists/samples.files"
       arbace_tool -m arbace.repr.mlir sections "$read_lists/samples.files" "$root/test/mlir" "$read_lists/samples.raw"
       awk -F'\t' '{ printf "samples/%s\t%s\t%s\t%s\tn\n", $1, $2, $3, $4 }' "$read_lists/samples.raw" > "$read_lists/samples.tsv" ;;
-    *) echo "repr-mlir: no corpus $1 (core-tier, samples)" >&2; return 1 ;;
+    *) echo "repr-mlir: no corpus $1 (core-tier, core-conversion, samples)" >&2; return 1 ;;
   esac
 }
 
@@ -72,7 +81,11 @@ read_run() { # LEVEL RESULTS WORK MODES args...
       *) ids+=("$1"); shift ;;
     esac
   done
-  [ ${#ids[@]} -gt 0 ] || ids=(core-tier samples)
+  # the default corpora: the read level's three (DECISION 633-D8: the conversions' inputs cost about 5 s of the round trip's
+  # two minutes), the lexical level's two
+  if [ ${#ids[@]} = 0 ]; then
+    if [ "$level" = roundtrip ]; then ids=(core-tier core-conversion samples); else ids=(core-tier samples); fi
+  fi
   if [ -n "$only" ]; then
     [ -f "$only" ] || { echo "repr-mlir $read_verb: --only $only: no such file" >&2; exit 2; }
     [ -z "$record" ] || { echo "repr-mlir $read_verb: --only with --record would drop the rows it did not run" >&2; exit 2; }

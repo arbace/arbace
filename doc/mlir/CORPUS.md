@@ -15,7 +15,7 @@ corpus check` compares the two). Nothing of `mlir/test` is in the tree: it is re
 | the RUN-line reader | `arbace.mlir.corpus.runs` (`arbace/mlir/corpus/runs.ae`) |
 | the classifier, the corpora, the records, the controls | `arbace.mlir.corpus` (`arbace/mlir/corpus.ae`), its `-main` the Arbace half of the verbs |
 | the pass table | `test/mlir/corpus-passes.edn` (made by `corpus passes --record`) |
-| the records | `test/mlir/corpus-tier.tsv` (a row a section of the core tier), `corpus-files.tsv` (a row a file of every corpus), `corpus-counts.edn` |
+| the records | `test/mlir/corpus-tier.tsv` (a row a section of the core tier), `corpus-conversion.tsv` (a row a section of the core conversions' inputs, queue 633 D5), `corpus-files.tsv` (a row a file of every corpus), `corpus-counts.edn` |
 | the splitter's own-verdict cases | `test/mlir/split-cases.edn` |
 | the negative controls | `test/mlir/controls-corpus.edn` |
 | Makefile | `mlir-corpus-src`, `-verify-src`, `-check`, `-passes`, `-passes-record`, `-list`, `-classify`, `-record` |
@@ -191,7 +191,8 @@ all 9,343 rows agree with a second implementation of the splitter.
 
 `corpus classify --record` writes `corpus-tier.tsv` (file, section, line, start, end, kind, kinds, expected, filecheck, split, whole-kind: 9,343 rows), `corpus-files.tsv` (file, the corpora holding it, bytes, kind,
 sections, expected, marker, RUN lines, flags: 3,038 rows over every corpus) and `corpus-counts.edn` (per corpus: files, sections, the survey's rule's sections, split files, near misses, directives, sections and files by kind,
-sections by directory and kind, unknown options). A plain `corpus classify` runs all corpora again (12.5 s, 0.84 GB), compares row by row (a row's key: file and section) and count by count, runs the splitter's cases and the controls, and
+sections by directory and kind, unknown options), and since queue 633's D5 `corpus-conversion.tsv` (the same columns as `corpus-tier.tsv`, a row a section of
+`core-conversion`: 785 rows of 70 files; the read level's corpus `core-conversion`, doc/mlir/FORMAT.md "D5"). A plain `corpus classify` runs all corpora again (12.5 s, 0.84 GB), compares row by row (a row's key: file and section) and count by count, runs the splitter's cases and the controls, and
 exits non-zero on any difference. `bin/repr-mlir corpus classify NAME...` runs some corpora and prints counts only. A later step judges a rerun against the counts: `corpus-counts.edn`'s `:core-tier` entry is the ML1 exit figure.
 
 ### The controls (`test/mlir/controls-corpus.edn`)
