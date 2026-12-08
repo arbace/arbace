@@ -32,7 +32,7 @@ corpus_tarball() { echo "$main/$(corpus_pin :fetched-into)"; }
 corpus_check() {
   local tb s256 s512 want256 want512 cpp256
   tb=$(corpus_tarball); want256=$(corpus_pin :sha256); want512=$(corpus_pin :sha512)
-  [ -f "$tb" ] || { echo "repr-mlir corpus: $tb is not on this host (the tarball is the C++ crop's pin too: bin/repr-cpp corpus fetch)" >&2; return 1; }
+  [ -f "$tb" ] || { echo "repr-mlir corpus: $tb is not on this host (the tarball is the C++ crop's pin too, fetched into .tmp/llvm/: bin/repr-cpp pins check)" >&2; return 1; }
   s256=$(sha256sum "$tb" | cut -d' ' -f1); s512=$(sha512sum "$tb" | cut -d' ' -f1)
   [ "$s256" = "$want256" ] && [ "$s512" = "$want512" ] ||
     { echo "repr-mlir corpus: $tb's digests are not its pin's (SHA-256 $s256, pin $want256)" >&2; return 1; }
