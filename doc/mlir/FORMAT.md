@@ -114,6 +114,71 @@ setInherentAttr ignores an array of another length than the properties', so `omp
 dimensions, its element type; `expected vector type` when v1 is not a vector) and DeallocOp::inferReturnTypes (an `i1` per
 retained memref, the third operand segment); a v1 given by a type alias is refused.
 
+## The reader's diagnostics (queue 633, D3): as built
+
+Track M's `bin/repr-mlir diag check` judges the reader's error against each section's `expected-*` lines; D3 takes the reader's
+divergences M classed `:reader-diverges` and `:structural-in-reader` (board, 10:46:19Z) and K's 633-K9. Each is a port, at the pin:
+
+| MLIR | here |
+|---|---|
+| Parser::emitError(message), Parser.cpp:192: at EOF one character back | `lex/fail!`'s default place |
+| Parser::emitError(loc, message), Parser.cpp:240: abandoned when the current token is an error (the lexer reported it) | `lex/fail!`: the lexer's error stands |
+| Parser::emitWrongTokenError, Parser.cpp:254, findCommentStart :204 | `lex/wrong-token!` (blank lines and line comments backed over) |
+| Diagnostic::attachNote; parseFloatFromIntegerLiteral's note, Parser.cpp:432 | `:mlir/notes [[AT MSG] ...]` in the error's ex-data |
+| a caller's error after a callee's failure (AttrOrTypeFormatGen.cpp:193 `failed to parse X parameter 'Y' which is to be a `T``, :535 `expected a parameter name in struct`) | `:mlir/more [[AT MSG] ...]` (`lex/more-errors`), attrs.ae's parse-var! and struct keys |
+| OpFormatGen.cpp:547 propertyParserCode's `invalid value for property X, expected SUMMARY` at the property's start; AffineParser.cpp:277 `missing operand of negation`; LinalgOps.cpp:4964 `expected operation 'kind' attribute` | `:mlir/more` through `asm/more-errors` (the `custom op` prefix as CustomOpAsmParser::emitError gives it), affine.ae, ops/linalg.ae |
+| parseExtendedAttr/Type's resetToken(curLexerPos) after the dialect's parse, failed or not (DialectSymbolParser.cpp:279) | builtin.ae's parse-extended: the lexer after the symbol when its dialect's parser fails, so the caller's error is at the next token |
+| parseGenericOperationAfterOpName's `successors in non-terminator`, Parser.cpp:1441 (mightHaveTrait<IsTerminator>) | generic.ae at the `[`; `asm/might-be-terminator?` |
+| OpaqueAttr::verify, OpaqueType::verify (BuiltinAttributes.cpp:432, BuiltinTypes.cpp:314) through getChecked | builtin.ae's opaque symbols under `*allow-unregistered-dialect*` false |
+| parseDenseElementsAttrTyped, AttributeParser.cpp:965 (shaped, static, convertFromAttribute of the builtin element types) | builtin.ae's type-first `dense<...>` |
+| SparseElementsAttr::verify, BuiltinAttributes.cpp:1594 | builtin.ae's `sparse<...>` (a static builtin type, integer indices) |
+| the typed parses: parseType<T>, parseCustomTypeWithFallback<T> (OpImplementation.h:1300-1360), parseAttribute<A>, parseCustomAttributeWithFallback<A> (:1015-1135), parseOptionalAttribute<A> (:1167) | format.ae's `type-isa`, `attr-isa`, `check-type-kind!`, `check-attr-kind!`; the functional-type directive's `expected builtin.function, but found 'T'` at the type's start |
+| OpFormatGen.cpp:1630 attr-dict's `loc`, LinalgOps.cpp's attrsLoc; parseCustomOperation's setPropertiesFromAttribute after a parser set propertiesAttr (Parser.cpp:2199) | `:mlir/attr-dict AT`, `:mlir/prop-dict AT` on the op form (633-K9) |
+| CustomOpAsmParser::emitError's `custom op 'NAME' ` on what an attribute or type emits when it parses itself through the op's parser (parseCustomAttributeWithFallback, parseCustomTypeWithFallback), none through a dialect symbol's CustomDialectAsmParser | `l/*op-asm-parser*` bound by the format engine around a class parser, unbound by parse-extended; attrs.ae's emitError and chained errors |
+| OpAsmParser::parseCustomOperationName, parseGenericOperationAfterOpName (P's request) | `asm/parse-custom-operation-name`, `asm/parse-generic-operation-after-op-name` |
+
+The kind checks decide only where the forms tell: a builtin form against a builtin class, any builtin form against a dialect's
+class and any dialect form against a builtin one, a dialect symbol against its dialect's class by its mnemonic; an unported
+symbol against its own dialect's class, or an interface a dialect type may implement, is not checked (DECISION 633-D6).
+
+The unit cases (asm-test, test/mlir/asm_unit.ae): 24 errors (the message, line, column, notes and chained errors of each), 5 reads
+(a terminator's successors, the opaque symbol with the option, the custom name with and without a prefix, the generic tail), 4
+metadata cases (633-K9), and 4 controls: case 0's error against case 3's expectation, case 4 read with the option, case 6 without
+its notes, the attr-dict's place against the op's (each must fail).
+
+Measured (through the guard; the diag check on a scratch merge of this branch and `mlir2-M-verify` 45ff636c6, `bin/repr-mlir
+diag check --verify expects`, 2,723 sections): before D3 618 pass, 57 `:reader-diverges`, 3 `:structural-in-reader`; with D3's
+reader 647 pass, 44 and 2; with M's check also taking D3's options (DECISION 633-D5: `*allow-unregistered-dialect*` from the RUN
+lines, `:mlir/more` emitted after the first error, verify-ods' three parse-time checks as `g/op-parsed-hook`; a scratch patch,
+M's to adopt) 713 pass, 20 and 0 (`:ods-invariants` 275 to 237). The 20 left: LLVMIR/invalid#33, #35 (E1's chained error is
+`:mlir/also`), Vector/invalid#174, #175 (verify-inherent-attrs at the op, `:mlir/attr-dict` is MLIR's place: K's), test dialect
+ops not ported (eight transform tests, invalid-custom-print-parse#0, #2), Linalg/elementwise#4, #5 and
+transform-ops-invalid#9 (their ops' parsers), Linalg/invalid#181 (a warning), invalid-builtin-attributes#69 (the split: the
+marker in the middle of line 532 ends #69 and starts #70, line 534's expectation is #70's); Vector/invalid#136 passed once the
+prefix row above was in (the last measure, b402ae39f: 714 pass, 19 `:reader-diverges`). The roundtrip core tier gives 8,800 pass, 0 unclassed, samples 10 of 10: the 12
+sections that leave `pass` (Dialect/Func/invalid#0, Tensor/invalid#50, #74, #75, Vector/invalid#0, #18, #130,
+Target/LLVMIR/llvmir-invalid#22, #24-#26, #31) expect errors and are now read errors with mlir-opt's message, which M's check
+passes. `test/mlir/read-samples.mlir#3`'s `dense<tensor<2xi32> : [1, 2]>` was invalid (IntegerType::convertFromAttribute
+takes an IntegerAttr of its own type, an untyped literal is i64): written `[1 : i32, 2 : i32]`.
+
+**DECISION 633-D5 (the reader's options and the parse-time checks; taken by D in D3, the user may revisit).** Two of MLIR's
+parse-time diagnostics depend on what the run loads: OpaqueAttr/OpaqueType::verify on mlir-opt's -allow-unregistered-dialect,
+and the generated parsers' verifyInherentAttrs, genParserTypeResolution's constraint checks and setPropertiesFromAttribute on the
+ODS predicates (track K's verify-ods). Options: (a) as built: the reader keeps its default behaviour (`*allow-unregistered-dialect*`
+true, `g/op-parsed-hook` nil), the checks that know the run (M's diag check, which knows the RUN lines and loads verify-ods) bind
+the option and set the hook; the hook runs once the op is read (after its trailing location), so an error later in the same op's
+own text is reported first where MLIR would report the attr-dict's (no such section in the core tier's `:reader-diverges`);
+(b) the reader requires verify-ods and runs its checks at their own places in the parse (the format engine after the attr-dict):
+exact, but every read (the roundtrip, the bytecode, the printers) pays for the predicates and depends on K's table; (c) leave them
+to the verifier after the read: the sections whose reader stops later (a missing `}` after the op, an unknown op) keep reporting
+the later error. Recommended (a).
+
+**DECISION 633-D6 (the typed parses' kind checks where the forms do not tell; taken by D in D3, the user may revisit).** An
+attribute or type the reader keeps opaque (its dialect's syntax not ported), or a dialect type against an interface class
+(FloatType, ShapedType), cannot be told to be or not to be of the class. Options: (a) as built: not checked (the read goes on as
+before D3); (b) refuse the op (listed `custom format`), losing sections that read today; (c) assume it is not of the class (false
+errors). Recommended (a).
+
 ## What the engine refuses (each a `custom format: OP: DETAIL` row, never a guess)
 
 - **ODS properties** (`the ODS property NAME: ...`, `the prop-dict's ...`): since D2 (below, "Properties") the engine reads and
@@ -281,3 +346,9 @@ bufferization.dealloc's result inference). Wall time 25 s on D's branch, 55 to 8
    block's arguments are named apart from the CHECK lines' `%argN`, and the canonical print (no comments) reads them again under
    other names: Dialect/Linalg/transform-op-peel-and-vectorize.mlir#0 and vectorization/convolution-with-patterns.mlir#14 (the two
    unclassed failures of the merged measure); the names taken from the tokens alone would agree.
+6. The reader's diagnostics after D3 (DECISION 633-D5): M's check to take the reader's options (`*allow-unregistered-dialect*`,
+   `:mlir/more`, `g/op-parsed-hook` with verify-ods' parse-time checks); E1's `chain-error!` to give `:mlir/more` (through
+   `asm/more-errors`) in place of `:mlir/also`; K's verify-inherent-attrs at `:mlir/attr-dict` for a custom op (Vector#174, #175).
+7. P's request of 11:40:11Z (1): mlir/ods.edn's `:enums` lacks TOSA's anonymous EnumParameter enums (Tosa_I32Enum's
+   NanPropagationMode, RoundingMode, ResizeMode, BlockSize, Extension, Level, Profile), so a DefaultValuedAttr of them has no
+   default (P's stand-in, DECISION 633-P5); the generator's to extend.

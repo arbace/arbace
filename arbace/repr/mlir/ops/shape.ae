@@ -1,0 +1,112 @@
+(ns arbace.repr.mlir.ops.shape
+  "Shape's C++ custom syntax the parse-and-print files use (ML7's print cell, queue 633 track P; doc/mlir/OPS-P.md): hand
+  ports at llvmorg-23.1.5 of mlir/lib/Dialect/Shape/IR/Shape.cpp's AssumingOp, ConstShapeOp and ReduceOp parse and print,
+  over the custom-syntax API of arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it registers them. Apache-2.0 WITH
+  LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+(defn- types-str [ts] (apply str (interpose ", " (map a/type-text ts))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; shape.assuming
+
+(defn- implicit-assuming-yield [] '(op [] shape.assuming_yield [] :type (fn [] [])))
+
+(defn- parse-assuming
+  ;; mlir/lib/Dialect/Shape/IR/Shape.cpp: AssumingOp::parse
+  [p state]
+  (let [cond (a/parse-operand p)]
+    (a/resolve-operand p cond (a/parse-type-text p "!shape.witness") state)
+    ;; Parse optional results type list.
+    (a/add-types! state (a/parse-optional-arrow-type-list p))
+    ;; Parse the region and add a terminator if elided.
+    (a/add-region! state (b/ensure-terminator (a/parse-region p []) (implicit-assuming-yield)))
+    ;; Parse the optional attribute list.
+    (a/add-attributes! state (a/parse-optional-attr-dict p))))
+
+(defn- print-assuming
+  ;; mlir/lib/Dialect/Shape/IR/Shape.cpp: AssumingOp::print
+  [q op]
+  (let [yields-results (seq (a/op-result-types op))]
+    (a/print-string q " ")
+    (a/print-operand q (first (a/op-operands op)))
+    (when yields-results (a/print-string q (str " -> (" (types-str (a/op-result-types op)) ")")))
+    (a/print-string q " ")
+    (a/print-region q (first (a/op-regions op)) false (boolean yields-results))
+    (a/print-optional-attr-dict q (a/op-attrs op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; shape.const_shape
+
+(defn- index-tensor-attr
+  "Builder::getIndexTensorAttr(values): `dense<...> : tensor<Nxindex>` as the reader holds it (a splat when all are equal,
+  `dense<>` when there are none)."
+  [xs]
+  (let [t (list 'tensor [(count xs)] 'index)]
+    (if (empty? xs) (list 'dense nil t) (c/dense-int-elements t (mapv long xs)))))
+
+(defn- parse-const-shape
+  ;; mlir/lib/Dialect/Shape/IR/Shape.cpp: ConstShapeOp::parse ("We piggy-back on ArrayAttr parsing"); a non-array or a
+  ;; non-integer element fails with no message in C++, here `expected an array of integers`
+  [p state]
+  (a/add-attributes! state (a/parse-optional-attr-dict p))
+  (let [loc (a/get-current-location p)
+        extents-raw (a/parse-attribute p)
+        int-of (fn [x] (when (and (seq? x) (= 'int (first x))) (second x)))]
+    (when-not (and (vector? extents-raw) (every? int-of extents-raw))
+      (c/emit-error! p loc "expected an array of integers"))
+    (a/add-attribute! state "shape" (index-tensor-attr (mapv int-of extents-raw))))
+  (a/parse-colon p)
+  (a/add-type! state (a/parse-type p)))
+
+(defn- print-const-shape
+  ;; mlir/lib/Dialect/Shape/IR/Shape.cpp: ConstShapeOp::print
+  [q op]
+  (a/print-string q " ")
+  (a/print-optional-attr-dict q (a/op-attrs op) ["shape"])
+  (let [sh (a/op-attr op "shape")
+        n (first (second (last sh)))]
+    (a/print-string q (str "[" (apply str (interpose ", " (c/dense-elements-values sh n))) "] : ")))
+  (a/print-type q (first (a/op-result-types op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; shape.reduce
+
+(defn- parse-reduce
+  ;; mlir/lib/Dialect/Shape/IR/Shape.cpp: ReduceOp::parse
+  [p state]
+  ;; Parse operands.
+  (let [operands (a/parse-operand-list p :paren)
+        _ (a/parse-colon p)
+        shape-or-extent-tensor-type (a/parse-type p)]
+    (a/add-types! state (a/parse-optional-arrow-type-list p))
+    ;; Resolve operands.
+    (a/resolve-operand p (first operands) shape-or-extent-tensor-type state)
+    (a/resolve-operands p (vec (rest operands)) (vec (a/state-types state)) (a/get-name-loc p) state)
+    ;; Parse the body.
+    (a/add-region! state (a/parse-region p []))
+    ;; Parse attributes.
+    (a/add-attributes! state (a/parse-optional-attr-dict p))))
+
+(defn- print-reduce
+  ;; mlir/lib/Dialect/Shape/IR/Shape.cpp: ReduceOp::print
+  [q op]
+  (let [[sh & init-vals] (a/op-operands op)]
+    (a/print-string q "(")
+    (a/print-operand q sh)
+    (a/print-string q ", ")
+    (a/print-operands q init-vals)
+    (a/print-string q ") : ")
+    (a/print-type q (first (a/op-operand-types op)))
+    (a/print-optional-arrow-type-list q (a/op-result-types op))
+    (a/print-string q " ")
+    (a/print-region q (first (a/op-regions op)))
+    (a/print-optional-attr-dict q (a/op-attrs op))))
+
+(a/register-op! "shape.assuming" {:parse parse-assuming :print print-assuming})
+(a/register-op! "shape.const_shape" {:parse parse-const-shape :print print-const-shape})
+(a/register-op! "shape.reduce" {:parse parse-reduce :print print-reduce})

@@ -134,12 +134,77 @@
      (.append sb "}\n")
      (.toString sb))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; native properties (L3): each op's properties' bytecode code, from the op records (OpDefinitionsGen.cpp's
+;; genPropertiesSupportForBytecode emits a property's writeToMlirBytecode and readFromMlirBytecode, Properties.td's fields)
+
+(def prop-files
+  "The .td files of mlir/ods.edn's operations with native properties: [path, `:include` (under the pinned mlir/include) or
+  `:test` (mlir/test/lib/Dialect/Test)], with the include directories bin/repr-mlir ods gives them."
+  [["mlir/Dialect/Affine/IR/AffineOps.td" :include] ["mlir/Dialect/LLVMIR/LLVMOps.td" :include]
+   ["mlir/Dialect/Ptr/IR/PtrOps.td" :include] ["TestOps.td" :test] ["TestOpsSyntax.td" :test]])
+
+(defn- unwrap-var [r] (if (contains? (sups r) "OpVariable") (fv r "constraint") r))
+
+(defn- op-name ^String [r]
+  (let [dn (sv (fv r "opDialect") "name") on (sv r "opName")]
+    (if (empty? dn) on (str dn "." on))))
+
+(defn props-table
+  "The native properties of the operations of `prop-files` (INCLUDE the pinned mlir/include, TEST its mlir/test/lib/Dialect/Test):
+  {:ops [{:name OP :properties [{:name N :storage-type T :write CODE :read CODE} ...]} ...]}, the ops by name, each one's
+  properties in their arguments' order (OpDefinitionsGen's attrOrProperties: the properties as declared)."
+  [^String include ^String test]
+  (let [ops (java.util.TreeMap.)]
+    (doseq [[f where] prop-files]
+      (let [dirs (if (= :test where)
+                   [test include]
+                   [include (str include "/" (subs f 0 (.lastIndexOf ^String f "/")))])
+            w (tg/read-td f dirs)]
+        (doseq [r (vals (:defs w))
+                :when (and (contains? (sups r) "Op") (not (anon? r)))
+                :let [args (let [d (fv r "arguments")] (if (tg/dag? d) (tg/dag-args d) []))
+                      props (vec (for [[a n] args
+                                       :let [x (unwrap-var a)]
+                                       :when (and (tg/erec? x) (contains? (sups x) "Property"))]
+                                   {:name (str n) :storage-type (str/trim (or (sv x "storageType") ""))
+                                    :write (sv x "writeToMlirBytecode") :read (sv x "readFromMlirBytecode")}))]
+                :when (seq props)]
+          (.put ops (op-name r) props))))
+    {:ops (vec (for [[k v] ops] {:name k :properties v}))}))
+
+(defn props-text ^String [t]
+  (let [sb (StringBuilder.)]
+    (.append sb ";; mlir/bytecode-props.edn: the native properties' bytecode code of mlir/ods.edn's operations (doc/mlir/BYTECODE.md,\n")
+    (.append sb ";; L3), made by bin/repr-mlir bytecode td (arbace.repr.mlir.bytecode-td) from llvm-project 23.1.5's op records\n")
+    (.append sb (str ";; (" (str/join ", " (map first prop-files)) ") as OpDefinitionsGen.cpp's\n"))
+    (.append sb ";; genPropertiesSupportForBytecode reads them: each property's writeToMlirBytecode and readFromMlirBytecode; do not edit\n")
+    (.append sb "{:ops\n [")
+    (doseq [[j e] (map-indexed vector (:ops t))]
+      (when (pos? j) (.append sb "\n  "))
+      (.append sb "{:name ") (.append sb (pr-str (:name e))) (.append sb "\n   :properties [")
+      (doseq [[i p] (map-indexed vector (:properties e))]
+        (when (pos? i) (.append sb "\n                "))
+        (.append sb (str "{:name " (pr-str (:name p)) " :storage-type " (pr-str (:storage-type p))
+                         " :write " (pr-str (:write p)) " :read " (pr-str (:read p)) "}")))
+      (.append sb "]}"))
+    (.append sb "]}\n")
+    (.toString sb)))
+
 (defn- slurp-text ^String [^String path]
   (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
 
 (defn -main [& args]
   (let [[verb a b d] args d (or d "builtin")]
     (case verb
+      ;; props INCLUDE TEST OUT, props-check INCLUDE TEST FILE: mlir/bytecode-props.edn
+      "props" (let [[_ inc test out] args s (props-text (props-table inc test))]
+                (with-open [o (java.io.FileOutputStream. ^String out)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))
+                (println "wrote" out))
+      "props-check" (let [[_ inc test file] args s (props-text (props-table inc test))]
+                      (if (= s (slurp-text file))
+                        (println "bytecode td: the table regenerated is" file "byte for byte")
+                        (do (println "FAIL: bytecode td: the table regenerated differs from" file) (System/exit 1))))
       "table" (let [s (table-text (table a d) d)]
                 (with-open [o (java.io.FileOutputStream. ^String b)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))
                 (println "wrote" b))
