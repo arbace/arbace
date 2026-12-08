@@ -1,0 +1,852 @@
+(ns arbace.repr.mlir.bytecode-read
+  "MLIR bytecode read into the MLIR forms (doc/mlir/BYTECODE.md, ML7): a port of mlir/lib/Bytecode/Reader/BytecodeReader.cpp
+  at llvmorg-23.1.5 (versions 0 to 6, every section, read eagerly: the lazy-loading structure's nested IR sections read in
+  place), its errors in MLIR's words. The builtin dialect's attributes and types are read by interpreting
+  mlir/bytecode-builtin.edn (BuiltinDialectBytecode.td as data) with BuiltinDialectBytecode.cpp's helpers ported; an
+  attribute or type stored as text by the builtin text reader (arbace.repr.mlir.builtin); the test dialect's encodings
+  and properties by arbace.repr.mlir.bytecode-dialects; another dialect's custom encoding is refused, named. Operations
+  come out as SPEC.md §5's generic forms, named as MLIR's printer names them (SSANameState's default names: `%N`, `%argN`,
+  `%N:k`, `%N#i`, `bbN` by region), their attributes as the generic print writes them (AsmPrinter's elisions,
+  printFloatValue, the dense literals, `distinct[N]` numbered in print order), so the forms are what the print reads
+  to. The layer keeps what the forms cannot say and the writer needs: the version and producer, the dialects' version
+  entries, the operations' registered flags (version 5 on), the use-list orders (raw), a location range's stored values."
+  (:require [arbace.repr.mlir.apfloat :as fp]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.bytecode-builtin :as bb]
+            [arbace.repr.mlir.bytecode-dialects :as bd]
+            [arbace.repr.mlir.bytecode-io :as io]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as p]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- cg [^java.util.Map c k] (.get c k))
+(defn- cs! [^java.util.Map c k v] (.put c k v) v)
+
+(defn- refuse! [msg what]
+  (throw (ex-info (str "repr/mlir bytecode: " msg) {:bc/refuse what})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the dialects mlir-opt registers (every dialect ODS defines in mlir/ods.edn, the builtin one)
+
+(def ^:private known-dialects
+  (delay (let [s (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str (or (System/getenv "ARBACE_ROOT") ".") "/mlir/ods.edn"))))
+                          java.nio.charset.StandardCharsets/UTF_8)
+               a (.indexOf s "\n :dialects [") e (.indexOf s "\n :ops [")]
+           (into #{"builtin"} (map second (re-seq #"\n  \{:name \"([^\"]+)\"" (subs s a e)))))))
+
+(defn- dialect-known? [^String d] (contains? @known-dialects d))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; sections
+
+(defn- strings! [c [s e]]
+  (let [^bytes bs (cg c :b) r (io/reader bs s e)
+        n (io/varint! r)
+        sizes (java.util.ArrayList.)]
+    (loop [i 0 endo (long e)]
+      (if (< i n)
+        (let [sz (io/varint! r)]
+          (when (< (- endo (long s)) sz) (io/fail! "string size exceeds the available data size"))
+          (.add sizes [(- endo sz) endo])
+          (recur (inc i) (- endo sz)))
+        (when-not (= (io/pos r) endo)
+          (io/fail! "unexpected trailing data between the offsets for strings and their data"))))
+    ;; sizes were read for the strings n-1 down to 0
+    (cs! c :strings (vec (map (fn [[a z]] (io/latin1 bs a (max (long a) (dec (long z))))) (reverse sizes))))))
+
+(defn- string-at [c ^long i]
+  (let [v (cg c :strings)]
+    (when (or (neg? i) (>= i (count v))) (io/fail! (str "invalid string index: " (Long/toUnsignedString i))))
+    (nth v i)))
+
+(defn- string! [c r] (string-at c (io/varint! r)))
+
+(defn- entry-at [v ^long i what]
+  (when (or (neg? i) (>= i (count v))) (io/fail! (str "invalid " what " index: " (Long/toUnsignedString i))))
+  (nth v i))
+
+(defn- props! [c sec]
+  (when sec
+    (let [[s e] sec ^bytes bs (cg c :b)]
+      (when (> (long e) (long s))
+        (let [r (io/reader bs s e)
+              n (io/varint! r)
+              start (io/pos r)
+              offs (java.util.ArrayList.)]
+          (dotimes [_ n]
+            (.add offs (io/pos r))
+            (let [sz (io/varint! r)] (io/bytes! r sz)))
+          (when-not (io/empty-r? r) (io/fail! "Broken properties section: didn't exhaust the offsets table"))
+          (cs! c :props {:offsets (vec offs) :end e :start start}))))))
+
+(defn- dialects! [c [s e]]
+  (let [^bytes bs (cg c :b) r (io/reader bs s e) v (long (cg c :version))
+        n (io/varint! r)
+        ds (java.util.ArrayList.)]
+    (dotimes [_ n]
+      (if (< v io/k-dialect-versioning)
+        (.add ds {:name (string! c r)})
+        (let [[idx has-version] (io/varint-flag! r)
+              nm (string-at c idx)]
+          (if has-version
+            (let [[id vs ve] (io/section! r)]
+              (when-not (= id io/sec-dialect-versions) (io/fail! "expected dialect version section"))
+              (.add ds {:name nm :version [vs ve]}))
+            (.add ds {:name nm})))))
+    (cs! c :dialects (vec ds))
+    (when (>= v io/k-elide-unknown-block-arg-location) (io/varint! r))
+    (let [ops (java.util.ArrayList.)]
+      (while (not (io/empty-r? r))
+        (let [d (io/varint! r) _ (entry-at (cg c :dialects) d "dialect")
+              cnt (io/varint! r)]
+          (dotimes [_ cnt]
+            (if (< v io/k-native-properties-encoding)
+              (.add ops {:dialect d :name (string! c r)})
+              (let [[i reg] (io/varint-flag! r)] (.add ops {:dialect d :name (string-at c i) :registered reg}))))))
+      (cs! c :opnames (vec ops)))))
+
+(defn- dialect-name [c ^long d] (:name (nth (cg c :dialects) d)))
+
+(defn- load-dialect!
+  "BytecodeDialect::load: the dialect known (or unregistered dialects allowed), its version entry read."
+  [c ^long d]
+  (let [^java.util.Map loaded (cg c :loaded)]
+    (when-not (.containsKey loaded d)
+      (let [{nm :name ver :version} (nth (cg c :dialects) d)
+            known (dialect-known? nm)]
+        (when (and (not known) (not (:allow-unregistered (cg c :opts))))
+          (io/fail! (str "dialect '" nm "' is unknown. If this is intended, please call allowUnregisteredDialects() on the "
+                         "MLIRContext, or use -allow-unregistered-dialect with the MLIR tool used.")))
+        (when ver
+          (when-not known (io/fail! (str "dialect '" nm "' does not implement the bytecode interface, but found a version entry")))
+          (let [[vs ve] ver ^bytes bs (cg c :b) raw (java.util.Arrays/copyOfRange bs (int vs) (int ve))]
+            (.put ^java.util.Map (cg c :versions) nm
+                  (case nm
+                    "test" (bd/test-version raw)
+                    "builtin" (let [r (io/reader raw) x (io/varint! r)]
+                                (when (pos? x) (io/fail! "reading newer builtin dialect version than supported"))
+                                [x])
+                    (refuse! (str "the version entry of dialect '" nm "' is not ported") {:what :dialect-version :dialect nm})))))
+        (.put loaded d known)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; resources
+
+(defn- resource-value [c ^bytes bs kind s e key]
+  (let [r (io/reader bs s e)
+        v (case (long kind)
+            0 (let [al (io/varint! r) sz (io/varint! r)]
+                (io/align! r al)
+                (let [[a z] (io/bytes! r sz)
+                      d (java.util.Arrays/copyOfRange bs (int a) (int z))
+                      head (byte-array 4)]
+                  (dotimes [i 4] (aset head i (unchecked-byte (bit-shift-right al (* 8 i)))))
+                  (bb/hex-string (byte-array (concat head d)))))
+            1 (not (zero? (io/byte! r)))
+            2 (string! c r)
+            (io/fail! (str "unknown resource entry kind: " kind)))]
+    (when-not (io/empty-r? r) (io/fail! (str "unexpected trailing bytes in resource entry '" key "'")))
+    v))
+
+(defn- resource-group [c ro ^java.nio.ByteBuffer rr allow-empty on-key]
+  (let [n (io/varint! ro) ^bytes bs (cg c :b) out (java.util.ArrayList.)]
+    (dotimes [_ n]
+      (let [key (string! c ro) size (io/varint! ro) kind (io/byte! ro)
+            [s e] (io/bytes! rr size)]
+        (when on-key (on-key key))
+        (when-not (and allow-empty (= s e))
+          (.add out [key (resource-value c bs kind s e key)]))))
+    (vec out)))
+
+(defn- resources! [c res off]
+  (when (not= (some? res) (some? off))
+    (io/fail! (if off "unexpected resource offset section when resource section is not present"
+                  "expected resource offset section when resource section is present")))
+  (when res
+    (let [^bytes bs (cg c :b) [rs re] res [os oe] off
+          rr (io/reader bs rs re) ro (io/reader bs os oe)
+          handles (java.util.ArrayList.)
+          nx (io/varint! ro)
+          external (vec (for [_ (range nx)]
+                          (let [k (string! c ro)]
+                            ;; mlir-opt has no external resource parser: the group is read and ignored, with a warning
+                            [(b/key-form k) (resource-group c ro rr false nil)])))
+          dialect (loop [out []]
+                    (if (io/empty-r? ro)
+                      out
+                      (let [d (io/varint! ro)
+                            _ (entry-at (cg c :dialects) d "dialect")
+                            _ (load-dialect! c d)
+                            nm (dialect-name c d)]
+                        (when-not (dialect-known? nm) (io/fail! (str "dialect '" nm "' is unknown")))
+                        (when-not (#{"builtin" "test"} nm) (io/fail! (str "unexpected resources for dialect '" nm "'")))
+                        (recur (conj out [(b/key-form nm) (resource-group c ro rr true #(.add handles [nm %]))])))))]
+      (cs! c :handles (vec handles))
+      (cs! c :resources (cond-> []
+                          (seq dialect) (conj [:dialect_resources dialect])
+                          (seq external) (conj [:external_resources external]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes and types
+
+(defn- attr-types! [c [s e] [os oe]]
+  (let [^bytes bs (cg c :b) r (io/reader bs os oe)
+        na (io/varint! r) nt (io/varint! r)
+        cur (long-array 1)
+        entries (fn [^long n]
+                  (let [out (java.util.ArrayList.)]
+                    (while (< (.size out) n)
+                      (let [d (io/varint! r) _ (entry-at (cg c :dialects) d "dialect")
+                            cnt (io/varint! r)]
+                        (dotimes [_ cnt]
+                          (when (>= (.size out) n) (refuse! "an attribute/type dialect group runs past its entries" {:what :malformed}))
+                          (let [[sz custom] (io/varint-flag! r)]
+                            (when (> (+ (aget cur 0) sz) (- (long e) (long s)))
+                              (io/fail! "Attribute or Type entry offset points past the end of section"))
+                            (.add out {:dialect d :custom custom :s (+ (long s) (aget cur 0)) :e (+ (long s) (aget cur 0) sz)})
+                            (aset cur 0 (+ (aget cur 0) (long sz)))))))
+                    (vec out)))
+        attrs (entries na) types (entries nt)]
+    (when-not (io/empty-r? r) (io/fail! "unexpected trailing data in the Attribute/Type offset section"))
+    (cs! c :attrs attrs) (cs! c :types types)
+    (cs! c :attr-memo (object-array (count attrs))) (cs! c :type-memo (object-array (count types)))))
+
+(declare attr-at type-at read-custom)
+
+(def ^:private resolving (Object.))
+
+(defn- resolve-entry [c kind ^long i]
+  (let [v (cg c (if (= kind :attr) :attrs :types))
+        ^objects memo (cg c (if (= kind :attr) :attr-memo :type-memo))
+        what (if (= kind :attr) "Attribute" "Type")]
+    (when (or (neg? i) (>= i (count v)))
+      (io/fail! (str "invalid " what " index: " (Long/toUnsignedString i))))
+    (let [m (aget memo i)]
+      (cond
+        (identical? m resolving) (refuse! (str "a cycle through " what " " i " (a recursive type)") {:what :cycle})
+        (some? m) m
+        :else
+        (let [{:keys [dialect custom s e]} (nth v i)
+              ^bytes bs (cg c :b)
+              r (io/reader bs s e)
+              _ (aset memo i resolving)
+              x (try
+                  (if custom
+                    (read-custom c r kind dialect i)
+                    (let [txt (io/cstring! r)
+                          st (l/state txt)
+                          x (try (if (= kind :attr) (b/parse-attr st) (b/parse-type st))
+                                 (catch arbace.lang.ExceptionInfo ex
+                                   (if-let [msg (:mlir/error (ex-data ex))] (io/fail! msg) (throw ex))))]
+                      (when-not (= :eof (l/kind st))
+                        (io/fail! (str "trailing characters found after " what " assembly format: " (subs txt (l/tstart st)))))
+                      x))
+                  (catch Throwable t (aset memo i nil) (throw t)))]
+          (when-not (io/empty-r? r) (io/fail! (str "unexpected trailing bytes after " what " entry")))
+          (aset memo i x)
+          x)))))
+
+(defn attr-at [c ^long i] (resolve-entry c :attr i))
+(defn type-at [c ^long i] (resolve-entry c :type i))
+
+(defn- read-attr [c r] (attr-at c (io/varint! r)))
+(defn- read-type [c r] (type-at c (io/varint! r)))
+
+;; the kinds `dyn_cast<T>` asks of a form
+
+(defn- loc-form? [a] (and (seq? a) (= 'loc (first a))))
+(defn- dense-form? [a] (and (seq? a) (= 'dense (first a))))
+
+(defn- attr-is? [^String ct a]
+  (case ct
+    ("Attribute" "TypedAttr") true
+    "StringAttr" (or (string? a) (and (seq? a) (= 'str (first a))))
+    "FlatSymbolRefAttr" (and (seq? a) (= 'sym (first a)) (= 2 (count a)))
+    "SymbolRefAttr" (and (seq? a) (= 'sym (first a)))
+    "LocationAttr" (loc-form? a)
+    "DictionaryAttr" (map? a)
+    "ArrayAttr" (vector? a)
+    "DenseIntElementsAttr" (and (dense-form? a) (let [t (io/element-type (nth a 2))] (or (io/int-type? t) (= 'index t))))
+    "DenseElementsAttr" (dense-form? a)
+    "MemRefLayoutAttrInterface" (and (seq? a) (contains? '#{affine-map strided opaque-attr} (first a)))
+    true))
+
+(defn- type-is? [^String ct t]
+  (case ct
+    "ShapedType" (io/shaped? t)
+    true))
+
+(defn print-attr ^String [a] (p/attr-str a))
+(defn print-type ^String [t] (str "'" (p/type-str t) "'"))
+
+(defn- checked-attr [c r ^String ct]
+  (let [a (read-attr c r)]
+    (if (attr-is? ct a) a (io/fail! (str "expected mlir::" ct ", but got: " (print-attr a))))))
+
+(defn- checked-type [c r ^String ct]
+  (let [t (read-type c r)]
+    (if (type-is? ct t) t (io/fail! (str "expected mlir::" ct ", but got: " (print-type t))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the builtin table interpreted (BytecodeDialectGen.cpp's generated readers, BuiltinDialectBytecode.cpp's helpers)
+
+(defn- read-ap-int [r ^long w]
+  (cond (<= w 8) (.and (io/->big (io/byte! r)) (io/mask w))
+        (<= w 64) (.and (io/->big (io/signed-varint! r)) (io/mask w))
+        :else (let [n (io/varint! r)]
+                (loop [i 0 v java.math.BigInteger/ZERO]
+                  (if (= i n)
+                    (.and v (io/mask w))
+                    (recur (inc i) (.or v (.shiftLeft (.and (io/->big (io/signed-varint! r)) (io/mask 64)) (int (* 64 i))))))))))
+
+(defn- read-affine-expr [r]
+  (let [work (java.util.ArrayDeque.) ops (java.util.ArrayList.)]
+    (.push work [:read])
+    (while (not (.isEmpty work))
+      (when (> (.size work) 128) (io/fail! "AffineExpr work stack overflow"))
+      (let [item (.pop work)]
+        (if (= :combine (first item))
+          (do (when (< (.size ops) 2) (io/fail! "malformed AffineExpr: operand underflow"))
+              (let [rhs (.remove ops (dec (.size ops))) lhs (.remove ops (dec (.size ops)))]
+                (.add ops (bb/affine-bin (second item) lhs rhs))))
+          (let [k (io/varint! r)]
+            (case (long k)
+              0 (.add ops [:dim (io/varint! r)])
+              1 (.add ops [:sym (io/varint! r)])
+              2 (.add ops [:const (io/signed-varint! r)])
+              (3 4 5 6 7) (do (.push work [:combine (case (long k) 3 :add 4 :mul 5 :mod 6 :floordiv 7 :ceildiv)])
+                              (.push work [:read]) (.push work [:read]))
+              (io/fail! (str "unknown AffineExpr kind: " k)))))))
+    (when-not (= 1 (.size ops)) (io/fail! "malformed AffineExpr: expected single result"))
+    (.get ops 0)))
+
+(defn- read-affine-map [r]
+  (let [h (io/varint! r) kind (bit-and h 3) nd (unsigned-bit-shift-right h 2)]
+    (case (long kind)
+      0 {:nd nd :ns 0 :results (mapv (fn [i] [:dim i]) (range nd))}
+      1 {:nd nd :ns 0 :results (mapv (fn [_] [:dim (io/varint! r)]) (range nd))}
+      2 (let [n (io/varint! r)] {:nd nd :ns 0 :results (mapv (fn [_] [:dim (io/varint! r)]) (range n))})
+      3 (let [ns (io/varint! r) n (io/varint! r)] {:nd nd :ns ns :results (mapv (fn [_] (read-affine-expr r)) (range n))}))))
+
+(defn- blob! [r]
+  (let [n (io/varint! r) [s e] (io/bytes! r n)]
+    (java.util.Arrays/copyOfRange ^bytes (.array ^java.nio.ByteBuffer r) (int s) (int e))))
+
+(declare read-member)
+
+(defn- read-leaf [c r m ^java.util.Map env]
+  (let [ps (:parser m) ct (:c-type m)]
+    (case ps
+      ("succeeded($_reader.readAttribute($_var))" "succeeded($_reader.readAttribute<$_resultType>($_var))") (checked-attr c r ct)
+      "succeeded($_reader.readType($_var))" (checked-type c r ct)
+      "succeeded($_reader.readVarInt($_var))" (io/varint! r)
+      "succeeded($_reader.readSignedVarInt($_var))" (io/signed-varint! r)
+      "succeeded($_reader.readBool($_var))" (not (zero? (io/byte! r)))
+      "succeeded($_reader.readString($_var))" (string! c r)
+      "succeeded($_reader.readBlob($_var))" (blob! r)
+      "(($_var = _widthAndSignedness >> 2), true)" (unsigned-bit-shift-right (long (.get env "_widthAndSignedness")) 2)
+      "(($_var = static_cast<IntegerType::SignednessSemantics>(_widthAndSignedness & 0x3)), true)"
+      (bit-and (long (.get env "_widthAndSignedness")) 3)
+      "succeeded(readAPIntWithKnownWidth($_reader, type, $_var))"
+      (let [t (.get env "type")]
+        (if-let [w (io/int-type-width t)]
+          (read-ap-int r w)
+          (io/fail! (str "expected integer or index type for IntegerAttr, but got: " (print-type t)))))
+      "succeeded(readAPFloatWithKnownSemantics($_reader, type, $_var))"
+      (let [t (.get env "type")]
+        (if (fp/float-type? t) (read-ap-int r (fp/width t)) (io/fail! "expected a float type for FloatAttr")))
+      "succeeded(readAffineExpr($_reader, context, $_var))" (read-affine-expr r)
+      "succeeded(readAffineMap($_reader, context, $_var))" (read-affine-map r)
+      "succeeded(readDenseTypedElementsAttr($_reader, type, $_var))"
+      (let [t (.get env "type") et (io/element-type t)]
+        (when-not (bb/builtin-element? et)
+          (io/fail! (str "DenseTypedElementsAttr element type must implement DenseElementTypeInterface, but got: " (print-type et))))
+        (let [^bytes blob (blob! r)]
+          (if-not (= 'i1 et)
+            blob
+            (let [n (io/num-elements t) packed (quot (+ n 7) 8)]
+              (cond (and (= 1 (alength blob)) (= -1 (aget blob 0))) (byte-array [1])
+                    (and (= packed (alength blob)) (not= n (alength blob)))
+                    (let [out (byte-array n)]
+                      (dotimes [i n] (aset out i (byte (if (bit-test (aget blob (quot i 8)) (mod i 8)) 1 0))))
+                      out)
+                    :else blob)))))
+      "succeeded(readFileLineColRangeLocs($_reader, $_var))" (let [n (io/varint! r)] (vec (repeatedly n #(io/varint! r))))
+      "succeeded(readPotentiallySplatString($_reader, type, _isSplat, $_var))"
+      (let [n (if (zero? (long (.get env "_isSplat"))) (io/num-elements (.get env "type")) 1)]
+        (vec (repeatedly n #(string! c r))))
+      "succeeded(readResourceHandle<DenseResourceElementsHandle>($_reader, $_var))"
+      (let [[d k] (entry-at (or (cg c :handles) []) (io/varint! r) "resource handle")]
+        (when-not (= "builtin" d) (io/fail! "provided resource handle differs from the expected resource type"))
+        k)
+      (refuse! (str "the builtin table's parser " ps " is not ported") {:what :table :parser ps}))))
+
+(defn- read-member [c r m env]
+  (case (:kind m)
+    :leaf (read-leaf c r m env)
+    :composite (let [e (java.util.HashMap.)]
+                 (doseq [x (:members m)] (.put e (:name x) (read-member c r x e)))
+                 (into {} e))
+    :array (let [n (case (:read m)
+                     :list-known-size (count (.get ^java.util.Map env (first (str/split (:known-size m) #"\."))))
+                     (io/varint! r))]
+             (vec (repeatedly n #(read-member c r (:elem m) env))))))
+
+(defn- loc-of "The location a `(loc L)` attribute holds." [a] (second a))
+
+(defn- build
+  "The builder of a builtin entry (its C++ `get`): the form of the attribute or type."
+  [c ^String nm ^java.util.Map env idx]
+  (let [v #(.get env %)]
+    (case nm
+      "ArrayAttr" (mapv io/elide (v "value"))
+      "DictionaryAttr" (into {} (map (fn [na] [(b/key-form (get na "name")) (get na "value")]) (v "value")))
+      "StringAttr" (v "value")
+      "StringAttrWithType" (list 'str (v "value") (v "type"))
+      "FlatSymbolRefAttr" (list 'sym (v "rootReference"))
+      "SymbolRefAttr" (apply list 'sym (v "rootReference") (map second (v "nestedReferences")))
+      "TypeAttr" (v "value")
+      "UnitAttr" 'unit
+      "IntegerAttr" (io/int-form (v "value") (v "type"))
+      "FloatAttr" (io/float-form (v "value") (v "type"))
+      "CallSiteLoc" (list 'loc (list 'callsite-loc (loc-of (v "callee")) (loc-of (v "caller"))))
+      "FileLineColLoc" (list 'loc (list 'file-loc (v "filename") (v "start_line") (v "start_column")))
+      "FusedLoc" (list 'loc (list 'fused-loc (mapv #(loc-of (get % "value")) (v "locations"))))
+      "FusedLocWithMetadata" (list 'loc (list 'fused-loc (mapv #(loc-of (get % "value")) (v "locations")) (v "metadata")))
+      "NameLoc" (let [ch (loc-of (v "childLoc"))]
+                  (list 'loc (if (= 'unknown-loc ch) (list 'name-loc (v "name")) (list 'name-loc (v "name") ch))))
+      "UnknownLoc" (list 'loc 'unknown-loc)
+      "DenseResourceElementsAttr" (list 'dense-resource (v "rawHandle") (v "type"))
+      "DenseArrayAttr" (let [t (v "elementType") ^bytes raw (v "rawData")]
+                         (when-not (or (io/int-type? t) (fp/float-type? t))
+                           (io/fail! (str "expected integer or float type, got: " (print-type t))))
+                         (list 'array t (bb/array-elements raw t)))
+      "DenseTypedElementsAttr" (let [t (v "type") ^bytes raw (v "rawData")]
+                                 (with-meta (list 'dense (bb/dense-literal raw t true) t)
+                                   {:bc/raw raw}))
+      "DenseStringElementsAttr" (let [t (v "type")] (list 'dense (bb/string-literal (v "rawStringData") t) t))
+      "SparseElementsAttr" (let [t (v "type") ind (v "indices") vals (v "values")
+                                 iraw (:bc/raw (meta ind))]
+                             (if (zero? (io/num-elements (nth ind 2)))
+                               (list 'sparse nil nil t)
+                               (list 'sparse (bb/dense-literal iraw (nth ind 2) false) (second vals) t)))
+      "DistinctAttr" (let [a (v "referencedAttr")] (list 'distinct* idx (when-not (= 'unit a) a)))
+      "FileLineColRange" (let [f (v "filename") vals (v "rawLocData")
+                               x (bb/range-loc f vals)]
+                           (when (> (count vals) 4) (io/fail! "invalid FileLineColRange"))
+                           (when (or (= 4 (count x)) (not= vals (bb/range-vals x)))
+                             (.put ^java.util.Map (cg c :ranges) x vals))
+                           (list 'loc x))
+      "AffineMapAttr" (let [{:keys [nd ns results]} (v "value")]
+                        (bb/parse-attr-text (bb/affine-map-text nd ns results)))
+      "IntegerSetAttr" (bb/parse-attr-text (bb/integer-set-text (v "numDims") (v "numSymbols") (v "constraints") (v "eqFlags")))
+      "StridedLayoutAttr" (let [o (long (v "offset")) d #(if (= Long/MIN_VALUE %) '? %)]
+                            (if (zero? o) (list 'strided (mapv d (v "strides"))) (list 'strided (mapv d (v "strides")) (d o))))
+      ;; types
+      "IntegerType" (symbol (str (case (long (v "signedness")) 0 "i" 1 "si" 2 "ui") (v "width")))
+      "IndexType" 'index
+      "FunctionType" (list 'fn (v "inputs") (v "results"))
+      "BFloat16Type" 'bf16 "Float16Type" 'f16 "Float32Type" 'f32 "Float64Type" 'f64 "Float80Type" 'f80 "Float128Type" 'f128
+      "FloatTF32Type" 'tf32 "Float8E5M2Type" 'f8E5M2 "Float8E4M3Type" 'f8E4M3 "Float8E4M3FNType" 'f8E4M3FN
+      "Float8E5M2FNUZType" 'f8E5M2FNUZ "Float8E4M3FNUZType" 'f8E4M3FNUZ "Float8E4M3B11FNUZType" 'f8E4M3B11FNUZ
+      "Float8E3M4Type" 'f8E3M4 "Float4E2M1FNType" 'f4E2M1FN "Float6E2M3FNType" 'f6E2M3FN "Float6E3M2FNType" 'f6E3M2FN
+      "Float8E8M0FNUType" 'f8E8M0FNU
+      "ComplexType" (list 'complex (v "elementType"))
+      ("MemRefType" "MemRefTypeWithMemSpace")
+      (let [dims (mapv #(if (= Long/MIN_VALUE %) '? %) (v "shape"))
+            lay (v "layout") ms (v "memorySpace")
+            identity? (and (seq? lay) (= 'affine-map (first lay))
+                           (= (vec (map #(symbol (str "d" %)) (range (second lay)))) (vec (nth lay 3))))]
+        (apply list 'memref dims (v "elementType")
+               (concat (when-not identity? [(io/elide lay)]) (when ms [(io/elide ms)]))))
+      "NoneType" 'none
+      ("RankedTensorType" "RankedTensorTypeWithEncoding")
+      (let [dims (mapv #(if (= Long/MIN_VALUE %) '? %) (v "shape"))]
+        (if-let [enc (v "encoding")] (list 'tensor dims (v "elementType") enc) (list 'tensor dims (v "elementType"))))
+      "TupleType" (apply list 'tuple (v "types"))
+      ("UnrankedMemRefType" "UnrankedMemRefTypeWithMemSpace")
+      (let [ms (v "memorySpace")] (if ms (list 'memref '* (v "elementType") (io/elide ms)) (list 'memref '* (v "elementType"))))
+      "UnrankedTensorType" (list 'tensor '* (v "elementType"))
+      ("VectorType" "VectorTypeWithScalableDims")
+      (let [sc (v "scalableDims")]
+        (list 'vector (vec (map-indexed (fn [i d] (if (and sc (nth sc i false)) [d] d)) (v "shape"))) (v "elementType")))
+      "TokenType" 'token
+      (refuse! (str "the builtin " nm " is not read") {:what :builtin :name nm}))))
+
+(defn- read-builtin [c r kind idx]
+  (let [t @io/builtin-table
+        code (io/varint! r)
+        entries (if (= kind :attr) (:attributes t) (:types t))
+        e (when (< code (count entries)) (nth entries code))]
+    (when (or (nil? e) (= "ReservedOrDead" (:name e)))
+      (io/fail! (str "unknown builtin " (if (= kind :attr) "attribute" "type") " code: " code)))
+    (let [env (java.util.HashMap.)]
+      (doseq [m (:members e)] (.put env (:name m) (read-member c r m env)))
+      (build c (:name e) env idx))))
+
+(defn- read-custom [c r kind d idx]
+  (load-dialect! c d)
+  (let [nm (dialect-name c d)]
+    (case nm
+      "builtin" (read-builtin c r kind idx)
+      "test" (or (if (= kind :attr) (bd/read-test-attr r (get (cg c :versions) "test")) (bd/read-test-type r))
+                 (io/fail! (str "failed to read a test dialect " (if (= kind :attr) "attribute" "type"))))
+      (if (dialect-known? nm)
+        (refuse! (str "the custom bytecode encoding of dialect '" nm "' is not ported") {:what :custom-encoding :dialect nm})
+        (io/fail! (str "dialect '" nm "' does not implement the bytecode interface"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the IR section
+
+(defn- new-value ^objects [kind t] (let [a (object-array 3)] (aset a 0 kind) (aset a 2 t) a))
+(defn- target ^objects [^objects v] (loop [v v] (let [x (aget v 1)] (if (and (= :fwd (aget v 0)) x) (recur x) v))))
+
+(defn- scope-push [^java.util.ArrayList scopes ^long n]
+  (let [{:keys [^java.util.ArrayList values ^java.util.ArrayList next]} (.get scopes (dec (.size scopes)))]
+    (.add next (.size values))
+    (dotimes [_ n] (.add values nil))))
+
+(defn- scope-pop [^java.util.ArrayList scopes ^long n]
+  (let [{:keys [^java.util.ArrayList values ^java.util.ArrayList next]} (.get scopes (dec (.size scopes)))]
+    (dotimes [_ n] (.remove values (dec (.size values))))
+    (.remove next (dec (.size next)))))
+
+(defn- define-values [c scopes vs]
+  (let [{:keys [^java.util.ArrayList values ^java.util.ArrayList next]} (.get ^java.util.ArrayList scopes (dec (.size ^java.util.ArrayList scopes)))
+        id (long (.get next (dec (.size next))))
+        end (+ id (count vs))]
+    (when (> end (.size values))
+      (io/fail! (str "value index range was outside of the expected range for the parent region, got [" id ", " end
+                     "), but the maximum index was " (Long/toUnsignedString (dec (.size values))))))
+    (doseq [[i v] (map-indexed vector vs)]
+      (let [^objects old (.get values (+ id (long i)))]
+        (when old
+          (aset old 1 v)
+          (.remove ^java.util.Set (cg c :fwds) old))
+        (.set values (+ id (long i)) v)))
+    (.set next (dec (.size next)) end)))
+
+(defn- operand [c scopes r]
+  (let [{:keys [^java.util.ArrayList values]} (.get ^java.util.ArrayList scopes (dec (.size ^java.util.ArrayList scopes)))
+        i (io/varint! r)]
+    (when (>= i (.size values)) (io/fail! (str "invalid value index: " (Long/toUnsignedString i))))
+    (or (.get values i)
+        (let [f (new-value :fwd nil)] (.add ^java.util.Set (cg c :fwds) f) (.set values i f) f))))
+
+(defn- use-list-raw
+  "parseUseListOrderForRange's bytes, kept raw: [start end)."
+  [r ^long n]
+  (let [s (io/pos r)
+        cnt (if (> n 1) (io/varint! r) 1)]
+    (dotimes [_ cnt]
+      (when (> n 1) (io/varint! r))
+      (let [[k _] (io/varint-flag! r)] (dotimes [_ k] (io/varint! r))))
+    [s (io/pos r)]))
+
+(defn- hex-of [c [s e]] (bb/hex-string (java.util.Arrays/copyOfRange ^bytes (cg c :b) (int s) (int e))))
+
+(defn- op-name! [c r]
+  (let [i (io/varint! r)
+        {:keys [dialect name registered] :as on} (entry-at (cg c :opnames) i "operation name")]
+    (when-not (= "" name) (load-dialect! c dialect))
+    (assoc on :full (if (= "" name) (dialect-name c dialect) (str (dialect-name c dialect) "." name)))))
+
+(declare parse-region)
+
+(defn- props-blob [c ^long i nm]
+  (let [{:keys [offsets end]} (or (cg c :props) {:offsets []})]
+    (when (>= i (count offsets)) (io/fail! (str "Properties idx out-of-bound for " nm)))
+    (let [r (io/reader (cg c :b) (nth offsets i) end)
+          n (io/varint! r) [s e] (io/bytes! r n)]
+      (io/reader (cg c :b) s e))))
+
+(defn- opt-attr [c r] (let [[i f] (io/varint-flag! r)] (when f (attr-at c i))))
+
+(defn- has-props-interface? [nm]
+  (or (#{"test.versionedA" "test.with_versioned_properties"} nm)
+      (let [e (bd/ods-op nm)]
+        (and e (or (seq (:attributes e)) (seq (:properties e))
+                   (some #(#{"AttrSizedOperandSegments" "AttrSizedResultSegments"} (:def %)) (:traits e)))))))
+
+(defn- read-op-props [c r {:keys [full]}]
+  (let [i (io/varint! r)
+        pr (props-blob c i full)
+        registered (bd/registered? full)]
+    (cond
+      (has-props-interface? full)
+      (let [x (bd/read-props full pr {:attr #(read-attr c %) :opt-attr #(opt-attr c %) :version (cg c :version)
+                                      :dialect-version #(get (cg c :versions) %)})]
+        {:props x :native true})
+      registered (io/fail! (str "has properties but missing BytecodeOpInterface for " full))
+      :else {:props (read-attr c pr)})))
+
+(defn- ir-op [c scopes r region-blocks]
+  (let [on (op-name! c r)
+        mask (io/byte! r)
+        loc (let [a (read-attr c r)]
+              (if (loc-form? a) (loc-of a) (io/fail! (str "expected attribute of type: mlir::LocationAttr, but got: " (print-attr a)))))
+        attrs (when (pos? (bit-and mask io/mask-attrs))
+                (let [a (read-attr c r)]
+                  (if (map? a) a (io/fail! (str "expected attribute of type: mlir::DictionaryAttr, but got: " (print-attr a))))))
+        props (when (pos? (bit-and mask io/mask-properties))
+                (when (< (long (cg c :version)) io/k-native-properties-encoding)
+                  (io/fail! (str "Unexpected missing `wasRegistered` opname flag at bytecode version " (cg c :version) " with properties.")))
+                (read-op-props c r on))
+        rtypes (when (pos? (bit-and mask io/mask-results)) (vec (repeatedly (io/varint! r) #(read-type c r))))
+        opnds (when (pos? (bit-and mask io/mask-operands)) (vec (repeatedly (io/varint! r) #(operand c scopes r))))
+        succ (when (pos? (bit-and mask io/mask-successors))
+               (vec (repeatedly (io/varint! r)
+                                #(let [i (io/varint! r)]
+                                   (when (>= i (count region-blocks)) (io/fail! (str "invalid successor index: " (Long/toUnsignedString i))))
+                                   i))))
+        ul (when (and (>= (long (cg c :version)) io/k-use-list-ordering) (pos? (bit-and mask io/mask-use-lists)))
+             (hex-of c (use-list-raw r (count rtypes))))
+        [nregions isolated] (if (pos? (bit-and mask io/mask-regions)) (io/varint-flag! r) [0 false])
+        results (mapv #(new-value :res %) rtypes)
+        _ (when (and (pos? (count results)) (cg c :region-has-values)) (define-values c scopes results))
+        ;; registered operations hold their inherent attributes as properties (Operation::setAttrs before version 5)
+        [attrs props] (if (and (nil? props) attrs (bd/registered? (:full on)) (has-props-interface? (:full on)))
+                        (let [inh (set (map (comp b/key-form first) (bd/inherent-attrs (bd/ods-op (:full on)))))
+                              p (select-keys attrs inh) d (apply dissoc attrs inh)]
+                          [d (when (seq p) {:props p :native true})])
+                        [attrs props])
+        regions (when (pos? (long nregions))
+                  (let [[rr pushed] (if (and isolated (>= (long (cg c :version)) io/k-lazy-loading))
+                                      (let [[id s e] (io/section! r)]
+                                        (when-not (= id io/sec-ir) (io/fail! "expected IR section for region"))
+                                        [(io/reader (cg c :b) s e) true])
+                                      [r false])]
+                    (when isolated (.add ^java.util.ArrayList scopes {:values (java.util.ArrayList.) :next (java.util.ArrayList.)}))
+                    (let [rs (vec (repeatedly nregions #(parse-region c scopes rr)))]
+                      (when isolated (.remove ^java.util.ArrayList scopes (dec (.size ^java.util.ArrayList scopes))))
+                      rs)))]
+    {:name (:full on) :registered (:registered on) :loc loc :attrs attrs :props props
+     :results results :operands opnds :succ succ :regions regions :uselist ul}))
+
+(defn- block-header [c scopes r has-values]
+  (let [[nops has-args] (io/varint-flag! r)
+        v (long (cg c :version))
+        args (when has-args
+               (let [n (io/varint! r)]
+                 (vec (repeatedly n
+                                  #(if (>= v io/k-elide-unknown-block-arg-location)
+                                     (let [[ti has-loc] (io/varint-flag! r) t (type-at c ti)
+                                           lc (if has-loc (let [a (read-attr c r)] (if (loc-form? a) (loc-of a) (io/fail! "expected a location"))) 'unknown-loc)]
+                                       (let [^objects nv (new-value :arg t)] (aset nv 1 lc) nv))
+                                     (let [t (read-type c r) a (read-attr c r)]
+                                       (let [^objects nv (new-value :arg t)] (aset nv 1 (if (loc-form? a) (loc-of a) (io/fail! "expected a location"))) nv)))))))
+        _ (when has-args (define-values c scopes args))
+        ul (when (and (>= v io/k-use-list-ordering) has-args)
+             (let [s (io/pos r) flag (io/byte! r)]
+               (if (zero? flag)
+                 nil
+                 (let [[_ e] (use-list-raw r (count args))] (hex-of c [s e])))))]
+    {:nops nops :args (or args []) :uselist ul}))
+
+(defn- parse-region [c scopes r]
+  (let [nblocks (io/varint! r)]
+    (if (zero? nblocks)
+      {:blocks []}
+      (let [nvalues (io/varint! r)
+            blocks-n (vec (range nblocks))
+            prev (cg c :region-has-values)]
+        (scope-push scopes nvalues)
+        (cs! c :region-has-values (pos? nvalues))
+        (let [blocks (vec (for [_ blocks-n]
+                            (let [{:keys [nops args uselist]} (block-header c scopes r (pos? nvalues))
+                                  ops (vec (repeatedly nops #(ir-op c scopes r blocks-n)))]
+                              {:args args :ops ops :uselist uselist})))]
+          (scope-pop scopes nvalues)
+          (cs! c :region-has-values prev)
+          {:blocks blocks})))))
+
+(defn- ir! [c [s e]]
+  (let [r (io/reader (cg c :b) s e)
+        scopes (java.util.ArrayList.)
+        _ (.add scopes {:values (java.util.ArrayList.) :next (java.util.ArrayList.)})
+        _ (scope-push scopes 0)
+        _ (cs! c :region-has-values false)
+        {:keys [nops args uselist]} (block-header c scopes r false)
+        ops (vec (repeatedly nops #(ir-op c scopes r [0])))]
+    (when-not (.isEmpty ^java.util.Set (cg c :fwds)) (io/fail! "not all forward unresolved forward operand references"))
+    ops))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; naming (AsmPrinter.cpp's SSANameState, the default names) and the forms
+
+(defn- number-region
+  "numberValuesInRegion with the counters [next-value next-arg] the region starts from; names into `names`, block
+  names into `bnames` (identity maps)."
+  [region ctr ^java.util.Map names ^java.util.Map bnames]
+  (let [nv (long-array [(first ctr)]) na (long-array [(second ctr)])]
+    (doseq [[bi blk] (map-indexed vector (:blocks region))]
+      (.put bnames blk (symbol (str "bb" bi)))
+      (doseq [a (:args blk)]
+        (if (zero? (long bi))
+          (do (.put names a (str "%arg" (aget na 0))) (aset na 0 (inc (aget na 0))))
+          (do (.put names a (str "%" (aget nv 0))) (aset nv 0 (inc (aget nv 0))))))
+      (doseq [op (:ops blk)]
+        (let [rs (:results op)]
+          (when (seq rs)
+            (let [n (aget nv 0)]
+              (aset nv 0 (inc n))
+              (if (= 1 (count rs))
+                (.put names (first rs) (str "%" n))
+                (doseq [[i v] (map-indexed vector rs)] (.put names v (str "%" n "#" i)))))))))
+    (let [after [(aget nv 0) (aget na 0)]]
+      (doseq [blk (:blocks region) op (:ops blk) rg (:regions op)]
+        (number-region rg after names bnames)))))
+
+(declare op-form)
+
+(defn- value-name [^java.util.Map names v] (symbol (.get names (target v))))
+
+(defn- region-form [region names bnames]
+  (apply list 'region
+         (map-indexed
+          (fn [bi blk]
+            (apply list 'block
+                   (when (or (pos? (long bi)) (empty? (:ops blk)) (seq (:args blk))) (.get ^java.util.Map bnames blk))
+                   (mapv (fn [^objects a] [(value-name names a) (aget a 2) (aget a 1)]) (:args blk))
+                   (map #(op-form % names bnames (:blocks region)) (:ops blk))))
+          (:blocks region))))
+
+(defn- op-form [op ^java.util.Map names bnames blocks]
+  (let [rs (:results op)
+        res (cond (empty? rs) []
+                  (= 1 (count rs)) [(value-name names (first rs))]
+                  :else [(symbol (str (first (str/split (.get names (first rs)) #"#")) ":" (count rs)))])
+        props (:props (:props op))]
+    (apply list 'op res (g/name-form (:name op)) (mapv #(value-name names %) (:operands op))
+           (concat
+            (when (:succ op) [:succ (mapv #(.get ^java.util.Map bnames (nth blocks %)) (:succ op))])
+            (when (some? props) [:props props])
+            (when (:regions op) [:regions (mapv #(region-form % names bnames) (:regions op))])
+            (when (seq (:attrs op)) [:attrs (:attrs op)])
+            [:type (list 'fn (mapv #(aget ^objects (target %) 2) (:operands op)) (mapv #(aget ^objects % 2) rs))
+             :loc (:loc op)]))))
+
+;; distinct attributes numbered in the print's order (DistinctState::getId)
+
+(defn- number-distincts [forms]
+  (let [ids (java.util.HashMap.)
+        walk (fn walk [x]
+               (cond
+                 (map? x) (into {} (map (fn [[k v]] [k (walk v)]) (sort-by (fn [[k]] (if (keyword? k) (name k) k)) x)))
+                 (vector? x) (mapv walk x)
+                 (seq? x) (if (= 'distinct* (first x))
+                            (let [[_ k a] x
+                                  n (or (.get ids k) (let [n (.size ids)] (.put ids k n) n))]
+                              (if a (list 'distinct n (walk a)) (list 'distinct n)))
+                            (if (= 'op (first x))
+                              ;; the generic print's order: properties, regions, the attribute dictionary, the type, the location
+                              (let [head (take 4 x) o (apply hash-map (drop 4 x))
+                                    o2 (reduce (fn [m k] (if (contains? m k) (assoc m k (walk (get m k))) m))
+                                               o [:props :regions :attrs :type :loc])]
+                                (apply list (concat head (mapcat (fn [k] (when (contains? o2 k) [k (get o2 k)]))
+                                                                 [:succ :props :regions :attrs :type :loc]))))
+                              (with-meta (apply list (map walk x)) (meta x))))
+                 :else x))]
+    (mapv walk forms)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the file
+
+(defn- header! [c]
+  (let [^bytes bs (cg c :b)
+        r (io/reader bs)]
+    (when-not (and (>= (alength bs) 4) (= [0x4d 0x4c 0xef 0x52] (map #(bit-and 0xff (long %)) (take 4 bs))))
+      (io/fail! "input buffer is not an MLIR bytecode file"))
+    (io/bytes! r 4)
+    (let [v (io/varint! r)]
+      (when (> v io/k-version) (io/fail! (str "bytecode version " (Long/toUnsignedString v) " is newer than the current version " io/k-version)))
+      (cs! c :version v))
+    (cs! c :producer (io/cstring! r))
+    r))
+
+(defn read-bytes
+  "The bytecode `bs` read: {:forms [top-level forms] :layer {...}}. Throws ex-info {:bc/error MSG :bc/note NOTE} with
+  MLIR's error (and the note BytecodeReader attaches once the producer is read), or {:bc/refuse {...}} where a part is
+  not ported. `opts`: {:allow-unregistered bool}."
+  [^bytes bs opts]
+  (let [c (java.util.HashMap.)]
+    (cs! c :b bs) (cs! c :opts opts) (cs! c :loaded (java.util.HashMap.)) (cs! c :versions (java.util.TreeMap.))
+    (cs! c :fwds (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))) (cs! c :ranges (java.util.HashMap.))
+    (try
+      (let [r (header! c)
+            secs (object-array io/num-sections)]
+        (while (not (io/empty-r? r))
+          (let [[id s e] (io/section! r)]
+            (when (aget secs id) (io/fail! (str "duplicate top-level section: " (io/section-name id))))
+            (aset secs id [s e])))
+        (dotimes [i io/num-sections]
+          (when (and (nil? (aget secs i))
+                     (case (int i) (0 1 2 3 4) true (5 6 7) false 8 (>= (long (cg c :version)) io/k-native-properties-encoding)))
+            (io/fail! (str "missing data for top-level section: " (io/section-name i)))))
+        (strings! c (aget secs io/sec-string))
+        (props! c (aget secs io/sec-properties))
+        (dialects! c (aget secs io/sec-dialect))
+        (resources! c (aget secs io/sec-resource) (aget secs io/sec-resource-offset))
+        (attr-types! c (aget secs io/sec-attr-type) (aget secs io/sec-attr-type-offset))
+        (let [ops (ir! c (aget secs io/sec-ir))
+              versions (into {} (cg c :versions))
+              ;; upgradeFromVersion of the dialects with a version
+              upgraded (atom ops)
+              _ (bd/upgrade versions
+                            (fn [f]
+                              (letfn [(walk-op [op] (let [op (if (= "test.versionedA" (:name op))
+                                                               (let [x (f {:name (:name op) :props (:props (:props op))})]
+                                                                 (assoc op :props {:props (:props x) :native true}))
+                                                               op)]
+                                                      (assoc op :regions (when (:regions op) (mapv walk-region (:regions op))))))
+                                      (walk-region [rg] (assoc rg :blocks (mapv (fn [b] (assoc b :ops (mapv walk-op (:ops b)))) (:blocks rg))))]
+                                (swap! upgraded #(mapv walk-op %)))))
+              ops @upgraded
+              names (java.util.IdentityHashMap.) bnames (java.util.IdentityHashMap.)
+              top {:blocks [{:args [] :ops ops}]}
+              _ (number-region top [0 0] names bnames)
+              forms (number-distincts (mapv #(op-form % names bnames [nil]) ops))
+              res (cg c :resources)
+              forms (if (seq res) (conj forms (list 'file-metadata res)) forms)
+              uselists (let [out (java.util.ArrayList.)]
+                         (letfn [(walk-op [op] (when (:uselist op) (.add out [:op (:uselist op)]))
+                                   (doseq [rg (:regions op)] (walk-region rg)))
+                                 (walk-region [rg] (doseq [b (:blocks rg)]
+                                                     (when (:uselist b) (.add out [:block (:uselist b)]))
+                                                     (doseq [o (:ops b)] (walk-op o))))]
+                           (doseq [o ops] (walk-op o)))
+                         ;; position-keyed: the n-th operation and the n-th block of the walk
+                         (vec out))
+              ul-index (let [out (java.util.ArrayList.) n (long-array 2)]
+                         (letfn [(walk-op [op] (when (:uselist op) (.add out [:op (aget n 0) (:uselist op)]))
+                                   (aset n 0 (inc (aget n 0)))
+                                   (doseq [rg (:regions op)] (walk-region rg)))
+                                 (walk-region [rg] (doseq [b (:blocks rg)]
+                                                     (when (:uselist b) (.add out [:block (aget n 1) (:uselist b)]))
+                                                     (aset n 1 (inc (aget n 1)))
+                                                     (doseq [o (:ops b)] (walk-op o))))]
+                           (doseq [o ops] (walk-op o)))
+                         (vec out))
+              registered (into (sorted-map) (keep (fn [on] (when (some? (:registered on))
+                                                              [(str (dialect-name c (:dialect on)) (when (seq (:name on)) (str "." (:name on))))
+                                                               (:registered on)]))
+                                                   (cg c :opnames)))
+              ranges (into {} (cg c :ranges))
+              dvs (into (sorted-map) (map (fn [{:keys [name version]}]
+                                            [name (bb/hex-string (java.util.Arrays/copyOfRange bs (int (first version)) (int (second version))))])
+                                          (filter :version (cg c :dialects))))]
+          {:forms forms
+           :layer (cond-> {:version (cg c :version) :producer (cg c :producer)}
+                    (seq dvs) (assoc :dialect-versions dvs)
+                    (seq registered) (assoc :registered registered)
+                    (seq ul-index) (assoc :uselists ul-index)
+                    (seq ranges) (assoc :ranges ranges))
+           :versions versions}))
+      (catch arbace.lang.ExceptionInfo e
+        (let [d (ex-data e)]
+          (if (and (:bc/error d) (cg c :producer))
+            (throw (ex-info (.getMessage e) (assoc d :bc/note (str "in bytecode version " (cg c :version) " produced by: " (cg c :producer)))))
+            (throw e)))))))

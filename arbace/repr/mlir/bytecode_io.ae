@@ -1,0 +1,237 @@
+(ns arbace.repr.mlir.bytecode-io
+  "MLIR bytecode's encodings (doc/mlir/BYTECODE.md, ML7), shared by the reader and the writer: mlir/include/mlir/Bytecode/
+  Encoding.h (the magic, the versions, the sections, the operation mask), BytecodeReader.cpp's EncodingReader (the
+  varints, their errors) and BytecodeWriter.cpp's EncodingEmitter (emitVarInt, emitMultiByteVarInt, emitSignedVarInt,
+  sections and their alignment) at llvmorg-23.1.5; the builtin dialect's table (mlir/bytecode-builtin.edn, made from
+  BuiltinDialectBytecode.td by arbace.repr.mlir.bytecode-td); the facts of the builtin types the encodings need (an
+  integer's width, a float's semantics, a shaped type's shape and element type), and attribute forms' type elision
+  (AsmPrinter's AttrTypeElision::May)."
+  (:require [arbace.repr.mlir.apfloat :as fp]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; Encoding.h
+(def ^:const k-dialect-versioning 1)
+(def ^:const k-lazy-loading 2)
+(def ^:const k-use-list-ordering 3)
+(def ^:const k-elide-unknown-block-arg-location 4)
+(def ^:const k-native-properties-encoding 5)
+(def ^:const k-native-properties-ods-segment-size 6)
+(def ^:const k-version 6)
+(def ^:const k-min-supported-version 0)
+(def ^:const alignment-byte 0xCB)
+
+(def sec-string 0) (def sec-dialect 1) (def sec-attr-type 2) (def sec-attr-type-offset 3) (def sec-ir 4)
+(def sec-resource 5) (def sec-resource-offset 6) (def sec-dialect-versions 7) (def sec-properties 8)
+(def ^:const num-sections 9)
+
+(def mask-attrs 0x01) (def mask-results 0x02) (def mask-operands 0x04) (def mask-successors 0x08)
+(def mask-regions 0x10) (def mask-use-lists 0x20) (def mask-properties 0x40)
+
+(defn section-name
+  "BytecodeReader.cpp's toString(Section::ID)."
+  ^String [^long id]
+  (case (int id)
+    0 "String (0)" 1 "Dialect (1)" 2 "AttrType (2)" 3 "AttrTypeOffset (3)" 4 "IR (4)" 5 "Resource (5)"
+    6 "ResourceOffset (6)" 7 "DialectVersions (7)" 8 "Properties (8)" (str "Unknown (" id ")")))
+
+(defn fail!
+  "Throws the reader's error MSG (BytecodeReader's emitError at the file's location)."
+  [^String msg]
+  (throw (ex-info msg {:bc/error msg})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; EncodingReader: a ByteBuffer over the file's bytes, positioned at the data, limited at its end (the positions are the
+;; file's offsets: alignTo aligns them as MLIR aligns the buffer's addresses)
+
+(defn reader
+  "A reader of `b` from `start` to `end`."
+  (^java.nio.ByteBuffer [^bytes b] (reader b 0 (alength b)))
+  (^java.nio.ByteBuffer [^bytes b ^long start ^long end]
+   (let [bb (java.nio.ByteBuffer/wrap b)]
+     (.limit bb (int end)) (.position bb (int start))
+     bb)))
+
+(defn sub-reader "A reader of the bytes [start, end) of r's buffer." ^java.nio.ByteBuffer [^java.nio.ByteBuffer r ^long start ^long end]
+  (reader (.array r) start end))
+
+(defn pos ^long [^java.nio.ByteBuffer r] (.position r))
+(defn end ^long [^java.nio.ByteBuffer r] (.limit r))
+(defn remaining ^long [^java.nio.ByteBuffer r] (.remaining r))
+(defn empty-r? [^java.nio.ByteBuffer r] (not (.hasRemaining r)))
+
+(defn byte! "parseByte." ^long [^java.nio.ByteBuffer r]
+  (if (.hasRemaining r) (bit-and 0xff (long (.get r))) (fail! "attempting to parse a byte at the end of the bytecode")))
+
+(defn bytes!
+  "parseBytes: [start end] of the next `n` bytes, consumed."
+  [^java.nio.ByteBuffer r ^long n]
+  (when (or (neg? n) (> n (.remaining r)))
+    (fail! (str "attempting to parse " (Long/toUnsignedString n) " bytes when only " (.remaining r) " remain")))
+  (let [p (.position r)] (.position r (int (+ p n))) [p (+ p n)]))
+
+(defn le!
+  "The next `n` bytes as a little-endian unsigned value (a long: 8 bytes wrap as uint64_t does)."
+  ^long [^java.nio.ByteBuffer r ^long n]
+  (let [[s _] (bytes! r n) ^bytes b (.array r)]
+    (loop [i 0 v 0] (if (= i n) v (recur (inc i) (bit-or v (bit-shift-left (bit-and 0xff (long (aget b (+ (long s) i)))) (* 8 i))))))))
+
+(defn varint!
+  "parseVarInt: a PrefixVarInt (its low bits count the bytes after the first; a first byte 0 is eight bytes after it)."
+  ^long [^java.nio.ByteBuffer r]
+  (let [b (byte! r)]
+    (cond (odd? b) (bit-shift-right b 1)
+          (zero? b) (le! r 8)
+          :else (let [n (Long/numberOfTrailingZeros b)
+                      rest (le! r n)]
+                  (unsigned-bit-shift-right (bit-or b (bit-shift-left rest 8)) (inc n))))))
+
+(defn zigzag ^long [^long u] (bit-xor (unsigned-bit-shift-right u 1) (- (bit-and u 1))))
+
+(defn signed-varint! "parseSignedVarInt." ^long [r] (zigzag (varint! r)))
+
+(defn varint-flag! "parseVarIntWithFlag: [value flag]." [r] (let [v (varint! r)] [(unsigned-bit-shift-right v 1) (odd? v)]))
+
+(defn align! "alignTo." [^java.nio.ByteBuffer r ^long alignment]
+  (when-not (and (pos? alignment) (zero? (bit-and alignment (dec alignment))))
+    (fail! "expected alignment to be a power-of-two"))
+  (loop []
+    (when-not (zero? (bit-and (.position r) (dec alignment)))
+      (let [b (byte! r)]
+        (when-not (= b alignment-byte)
+          (fail! (str "expected alignment byte (0xCB), but got: '0x" (str/upper-case (Long/toHexString b)) "'")))
+        (recur)))))
+
+(defn cstring!
+  "parseNullTerminatedString: the string (ISO-8859-1, one char a byte)."
+  ^String [^java.nio.ByteBuffer r]
+  (let [^bytes b (.array r) s (.position r) e (.limit r)
+        z (loop [i s] (cond (>= i e) -1 (zero? (aget b i)) i :else (recur (inc i))))]
+    (when (neg? z) (fail! "malformed null-terminated string, no null character found"))
+    (.position r (int (inc z)))
+    (String. b (int s) (int (- z s)) java.nio.charset.StandardCharsets/ISO_8859_1)))
+
+(defn section!
+  "parseSection: [id start end] of the next section (aligned when it says so)."
+  [^java.nio.ByteBuffer r]
+  (let [idb (byte! r)
+        len (varint! r)
+        id (bit-and idb 0x7f)]
+    (when (>= id num-sections) (fail! (str "invalid section ID: " id)))
+    (when-not (zero? (bit-and idb 0x80))
+      (let [a (varint! r)] (align! r a)))
+    (let [[s e] (bytes! r len)] [id s e])))
+
+(defn latin1 ^String [^bytes b ^long s ^long e] (String. b (int s) (int (- e s)) java.nio.charset.StandardCharsets/ISO_8859_1))
+(defn latin1-bytes ^bytes [^String s] (.getBytes s java.nio.charset.StandardCharsets/ISO_8859_1))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; EncodingEmitter: a ByteArrayOutputStream; sections appended with their header
+
+(defn emitter ^java.io.ByteArrayOutputStream [] (java.io.ByteArrayOutputStream.))
+(defn size ^long [^java.io.ByteArrayOutputStream e] (.size e))
+(defn emit-byte! [^java.io.ByteArrayOutputStream e ^long b] (.write e (int (bit-and b 0xff))))
+(defn emit-bytes! [^java.io.ByteArrayOutputStream e ^bytes b] (.write e b 0 (alength b)))
+(defn emit-le! [e ^long v ^long n] (dotimes [i n] (emit-byte! e (unsigned-bit-shift-right v (* 8 i)))))
+
+(defn emit-varint!
+  "emitVarInt and emitMultiByteVarInt."
+  [e ^long v]
+  (if (zero? (unsigned-bit-shift-right v 7))
+    (emit-byte! e (bit-or (bit-shift-left v 1) 1))
+    (let [n (loop [n 2 it (unsigned-bit-shift-right v 14)]
+              (cond (> n 8) 0
+                    (zero? it) n
+                    :else (recur (inc n) (unsigned-bit-shift-right it 7))))]
+      (if (zero? n)
+        (do (emit-byte! e 0) (emit-le! e v 8))
+        (emit-le! e (bit-shift-left (bit-or (bit-shift-left v 1) 1) (dec n)) n)))))
+
+(defn emit-signed-varint! "emitSignedVarInt." [e ^long v] (emit-varint! e (bit-xor (bit-shift-left v 1) (bit-shift-right v 63))))
+(defn emit-varint-flag! "emitVarIntWithFlag." [e ^long v flag] (emit-varint! e (bit-or (bit-shift-left v 1) (if flag 1 0))))
+(defn emit-cstring! [e ^String s] (emit-bytes! e (latin1-bytes s)) (emit-byte! e 0))
+
+(defn emit-section!
+  "emitSection: the id (with the alignment flag when the section's alignment is above 1), the length, the alignment and
+  its padding, then the section's bytes; `align` the section's required alignment."
+  [^java.io.ByteArrayOutputStream e ^long id ^java.io.ByteArrayOutputStream sec ^long align]
+  (let [data (.toByteArray sec)]
+    (emit-byte! e (if (> align 1) (bit-or id 0x80) id))
+    (emit-varint! e (alength data))
+    (when (> align 1)
+      (emit-varint! e align)
+      (while (not (zero? (bit-and (.size e) (dec align)))) (emit-byte! e alignment-byte)))
+    (emit-bytes! e data)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the builtin dialect's table
+
+(defn- root [] (or (System/getenv "ARBACE_ROOT") "."))
+
+(def builtin-table
+  (delay (let [t (read-string (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str (root) "/mlir/bytecode-builtin.edn"))))
+                                       java.nio.charset.StandardCharsets/UTF_8))]
+           (assoc t :attr-index (into {} (map (juxt :name :index) (:attributes t)))
+                  :type-index (into {} (map (juxt :name :index) (:types t)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; facts of the builtin types (their forms, doc/mlir/SPEC.md §3)
+
+(def ^:const dynamic Long/MIN_VALUE)
+
+(defn int-type-width
+  "An integer type's width (`i32` 32, `si8` 8, `ui16` 16), `index` 64 (IndexType::kInternalStorageBitWidth), else nil."
+  [t]
+  (when (symbol? t)
+    (let [s (name t)]
+      (cond (= s "index") 64
+            (re-matches #"(i|si|ui)[0-9]+" s) (Long/parseLong (subs s (if (= \i (.charAt s 0)) 1 2)))))))
+
+(defn int-type? [t] (and (symbol? t) (re-matches #"(i|si|ui)[0-9]+" (name t))))
+(defn unsigned-type? [t] (and (symbol? t) (str/starts-with? (name t) "ui")))
+(defn i1? [t] (= 'i1 t))
+
+(defn shaped? [t] (and (seq? t) (contains? '#{tensor memref vector} (first t))))
+(defn shape
+  "A shaped type's dimensions (a scalable vector dimension its size), nil when unranked."
+  [t]
+  (let [d (second t)] (when (vector? d) (mapv #(if (vector? %) (first %) %) d))))
+(defn element-type [t] (nth t 2))
+(defn num-elements ^long [t] (reduce * 1 (map long (shape t))))
+
+(defn elide
+  "printAttribute with AttrTypeElision::May: an i64 integer and a f64 float (not printed in hexadecimal) lose their type."
+  [a]
+  (if (and (seq? a) (= 3 (count a)))
+    (let [[h v t] a]
+      (cond (and (= h 'int) (= t 'i64) (not (string? v))) (list 'int v)
+            (and (= h 'float) (= t 'f64)) (list 'float v)
+            :else a))
+    a))
+
+(defn print-int
+  "APInt::print of `v` (a BigInteger of the type's width, two's complement) signed or unsigned, as the forms hold it."
+  [^java.math.BigInteger v ^long w signed]
+  (let [v (if (and signed (pos? w) (.testBit v (int (dec w)))) (.subtract v (.shiftLeft java.math.BigInteger/ONE (int w))) v)]
+    (if (< (.bitLength v) 64) (.longValue v) (bigint v))))
+
+(defn int-form
+  "An IntegerAttr's form: a boolean for i1, else (int V T) (signed unless T is unsigned)."
+  [^java.math.BigInteger v t]
+  (if (i1? t)
+    (not (zero? (.signum v)))
+    (list 'int (print-int v (int-type-width t) (not (unsigned-type? t))) t)))
+
+(defn float-form
+  "A FloatAttr's form: (float \"1.500000e+00\" T), or (int \"0x7FC00000\" T) when printFloatValue prints hexadecimal."
+  [bits t]
+  (let [[s hex] (fp/print-value (fp/sem-of t) bits)]
+    (if hex (list 'int s t) (list 'float s t))))
+
+(defn mask ^java.math.BigInteger [^long w] (.subtract (.shiftLeft java.math.BigInteger/ONE (int w)) java.math.BigInteger/ONE))
+
+(defn ->big ^java.math.BigInteger [x]
+  (cond (instance? java.math.BigInteger x) x
+        (instance? arbace.lang.BigInt x) (.toBigInteger ^arbace.lang.BigInt x)
+        :else (java.math.BigInteger/valueOf (long x))))

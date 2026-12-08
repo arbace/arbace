@@ -1,0 +1,176 @@
+(ns arbace.repr.mlir.bytecode-dialects
+  "The dialect side of MLIR's bytecode (doc/mlir/BYTECODE.md, ML7): the operations' properties and the dialect interfaces
+  the corpus needs, ports at llvmorg-23.1.5.
+  - ODS's properties encoding (mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp, genPropertiesSupportForBytecode and
+    OpOrAdaptorHelper's legacy segment-size index): an operation's inherent attributes sorted by name (derived ones out),
+    a required one readAttribute, an optional or default-valued one readOptionalAttribute, then the segment sizes
+    (readSparseArray from version 6, a DenseI32ArrayAttr at the legacy index before), from mlir/ods.edn (read as data).
+  - The test dialect's interface (mlir/test/lib/Dialect/Test/TestDialectInterfaces.cpp, TestBytecodeDialectInterface:
+    the version major.minor, `#test.attr_params` code 0 in its old and new encodings, `!test.i32` code 99, the upgrade
+    of upgradeFromVersion), TestVersionedOpA's readProperties/writeProperties and TestOpWithVersionedProperties'
+    readFromMlirBytecode/writeToMlirBytecode (TestOpDefs.cpp), and VersionedProperties' attribute (TestDialect.cpp's
+    getPropertiesAsAttribute).
+  Anything else with a custom encoding is refused, its dialect and the reason named."
+  (:require [arbace.repr.mlir.bytecode-io :as io]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; mlir/ods.edn's operations, read one at a time (the table is large: an entry is found by its text and read alone)
+
+(defn- root [] (or (System/getenv "ARBACE_ROOT") "."))
+
+(def ^:private ods-text
+  (delay (let [s (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str (root) "/mlir/ods.edn"))))
+                          java.nio.charset.StandardCharsets/UTF_8)
+               a (.indexOf s "\n :ops [") b (.indexOf s "\n :attrs-types [")]
+           [s a b])))
+
+(def ^:private ods-cache (java.util.HashMap.))
+
+(defn ods-op
+  "mlir/ods.edn's entry of the operation `name` (\"test.versionedA\"), nil when ODS does not define it."
+  [^String name]
+  (if (.containsKey ^java.util.HashMap ods-cache name)
+    (.get ^java.util.HashMap ods-cache name)
+    (let [[^String s a b] @ods-text
+          i (.indexOf s (str "{:name \"" name "\"\n") (int a))
+          e (when (and (>= i 0) (< i (long b)))
+              (read (java.io.PushbackReader. (java.io.StringReader. (subs s i (min (long b) (+ i 200000)))))))]
+      (.put ^java.util.HashMap ods-cache name e)
+      e)))
+
+(defn registered?
+  "Whether mlir-opt (every dialect registered) knows the operation: ODS defines it."
+  [^String name]
+  (some? (ods-op name)))
+
+(defn- default-valued? [a] (str/includes? (str (:constraint a)) "DefaultValued"))
+
+(defn inherent-attrs
+  "The operation's inherent attributes (its ODS arguments that are attributes; derived ones are not among them) sorted by
+  name, each [name required?]."
+  [e]
+  (->> (:attributes e)
+       (map (fn [a] [(:name a) (not (or (= :optional (:kind a)) (default-valued? a)))]))
+       (sort-by first)
+       vec))
+
+(defn- trait? [e ^String nm] (some #(= nm (:def %)) (:traits e)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the test dialect (TestDialectInterfaces.cpp)
+
+(def test-current-version [2 0])
+
+(defn test-version
+  "TestBytecodeDialectInterface::readVersion: [major minor] of a version entry's bytes."
+  [^bytes b]
+  (let [r (io/reader b)] [(io/varint! r) (io/varint! r)]))
+
+(defn read-test-attr
+  "TestBytecodeDialectInterface::readAttribute (code 0, `#test.attr_params<v0, v1>`): the old encoding (v1 first) before
+  version 2, the new one (v0 first) at 2.0, nil (no attribute) at a later version or another code."
+  [r version]
+  (let [[mj mn] (or version test-current-version)]
+    (when (or (< (long mj) 2) (and (= 2 mj) (= 0 mn)))
+      (let [code (io/varint! r)]
+        (when (zero? code)
+          (let [a (io/varint! r) b (io/varint! r)
+                [v0 v1] (if (< (long mj) 2) [b a] [a b])]
+            (list 'opaque-attr "test" (str "attr_params<" (unchecked-int v0) ", " (unchecked-int v1) ">"))))))))
+
+(defn read-test-type
+  "TestBytecodeDialectInterface::readType: code 99 is `!test.i32`."
+  [r]
+  (when (= 99 (io/varint! r)) (list 'opaque-type "test" "i32")))
+
+(defn write-test-attr
+  "TestBytecodeDialectInterface::writeAttribute: `#test.attr_params<v0, v1>` (always the new encoding), else nil."
+  [a]
+  (when-let [[_ v0 v1] (and (seq? a) (= 'opaque-attr (first a)) (= "test" (second a)) (= 3 (count a))
+                            (re-matches #"attr_params<(-?[0-9]+), (-?[0-9]+)>" (nth a 2)))]
+    [0 (Long/parseLong v0) (Long/parseLong v1)]))
+
+(defn write-test-type [t] (when (= t '(opaque-type "test" "i32")) [99]))
+
+(defn upgrade
+  "upgradeFromVersion of the dialects with a version (BytecodeReader's parseIRSection): the test dialect's. `ops-fn`
+  maps a function over every operation (op records, :name and :props). Returns the ops transformed, or throws the error."
+  [dialect-versions walk]
+  (if-let [v (get dialect-versions "test")]
+    (let [[mj mn] v]
+      (cond (and (= 2 mj) (= 0 mn)) nil
+            (or (> (long mj) 2) (and (= 2 mj) (> (long mn) 0)))
+            (io/fail! (str "current test dialect version is 2.0, can't parse version: " mj "." mn))
+            :else (walk (fn [op] (if (= "test.versionedA" (:name op))
+                                   (assoc op :props (assoc (or (:props op) {}) :modifier false))
+                                   op)))))
+    nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; properties: reading (BytecodeOpInterface::readProperties as ODS generates it, or the test ops' own)
+
+(defn read-sparse-array
+  "DialectBytecodeReader::readSparseArray into `n` int32s: `(size<<1)|sparse`, dense: the values; sparse: the bit size of
+  an index, then (value<<bits)|index for each nonzero."
+  [r ^long n]
+  (let [[sz sparse] (io/varint-flag! r)
+        out (long-array n)]
+    (when (> sz n) (io/fail! "size mismatch for sparse array"))
+    (if-not sparse
+      (dotimes [i sz] (aset out i (io/varint! r)))
+      (let [bits (io/varint! r)]
+        (dotimes [_ sz]
+          (let [v (io/varint! r) idx (bit-and v (dec (bit-shift-left 1 bits)))]
+            (when (>= idx n) (io/fail! "invalid sparse array index"))
+            (aset out idx (unsigned-bit-shift-right v bits))))))
+    (vec out)))
+
+(defn dense-i32-array [xs] (list 'array 'i32 (vec xs)))
+
+(defn read-props
+  "The properties of a registered operation `nm` read from its blob's reader `r`, as an attribute form (a dictionary, nil
+  when empty). `f` has :attr (read an attribute index: the attribute's form), :opt-attr (readOptionalAttribute),
+  :version (the bytecode version), :dialect-version (a dialect's [major minor] or nil)."
+  [^String nm r f]
+  (let [attr (:attr f) opt-attr (:opt-attr f) version (long (:version f))
+        dv ((:dialect-version f) "test")]
+    (case nm
+      "test.versionedA"
+      (let [dims (attr r)]
+        (if (and dv (< (long (first dv)) 2))
+          {:dims dims}
+          {:dims dims :modifier (attr r)}))
+      "test.with_versioned_properties"
+      (let [v1 (io/varint! r) v2 (if (and dv (< (long (first dv)) 2)) 0 (io/varint! r))]
+        {:prop {:value1 (list 'int (unchecked-int v1) 'i32) :value2 (list 'int (unchecked-int v2) 'i32)}})
+      (let [e (or (ods-op nm) (io/fail! (str "has properties but missing BytecodeOpInterface for " nm)))
+            _ (when (some #{:use-custom-properties-encoding} (:flags e))
+                (throw (ex-info (str "repr/mlir: the custom properties encoding of " nm " is not ported")
+                                {:bc/refuse {:what :custom-properties :op nm}})))
+            _ (when (seq (:properties e))
+                (throw (ex-info (str "repr/mlir: the native properties of " nm " are not ported")
+                                {:bc/refuse {:what :native-properties :op nm}})))
+            attrs (inherent-attrs e)
+            nopnd (count (:operands e)) nres (count (:results e))
+            all-names (map :name (concat (:attributes e) (:derived-attributes e)))
+            legacy-o (count (filter #(neg? (compare % "operand_segment_sizes")) all-names))
+            legacy-r (count (filter #(neg? (compare % "result_segment_sizes")) all-names))
+            items (cond-> (mapv (fn [[n req]] [:attr n req]) attrs)
+                    (trait? e "AttrSizedOperandSegments") (conj [:seg "operandSegmentSizes" nopnd])
+                    (trait? e "AttrSizedResultSegments") (conj [:seg "resultSegmentSizes" nres]))
+            out (java.util.TreeMap.)]
+        (doseq [[i [k n x]] (map-indexed vector items)]
+          (when (and (< version io/k-native-properties-ods-segment-size) (trait? e "AttrSizedOperandSegments") (= i legacy-o))
+            (.put out "operandSegmentSizes" (attr r)))
+          (when (and (< version io/k-native-properties-ods-segment-size) (trait? e "AttrSizedResultSegments") (= i legacy-r))
+            (.put out "resultSegmentSizes" (attr r)))
+          (case k
+            :attr (let [v (if x (attr r) (opt-attr r))] (when (some? v) (.put out n v)))
+            :seg (when (>= version io/k-native-properties-ods-segment-size)
+                   (.put out n (dense-i32-array (read-sparse-array r x))))))
+        (when-not (.isEmpty out)
+          (into {} (map (fn [[k v]] [(b/key-form k) v]) out)))))))
