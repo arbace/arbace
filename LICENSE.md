@@ -2097,7 +2097,12 @@ covers what.
   (`genPopulateDefaultAttributes`); the MLIR messages they emit and the short texts of `test/mlir/format-cases.edn` (CHECK lines and
   `expected-error` lines of the pinned `mlir/test`, each cited) are the LLVM Project's text; all from `llvm-project-23.1.5.src.tar.xz`
   (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)"
-  below); written by hand; no code is copied.
+  below); written by hand; no code is copied. Since queue 633's D5 also `arbace/repr/mlir/ops/test_dynamic.ae`, `test_props.ae` and
+  `test_tiling.ae` (`arbace.repr.mlir.ops.test-dynamic`, `.test-props`, `.test-tiling`): hand ports of
+  `mlir/test/lib/Dialect/Test/TestDialect.cpp` (`getDynamicCustomParserPrinterOp`), `mlir/test/lib/Dialect/Test/TestFormatUtils.cpp`
+  (`parseUsingPropertyInCustom`, `parseIntProperty`, `parseSumProperty` and their printers),
+  `mlir/test/lib/Interfaces/TilingInterface/TestTilingInterfaceTransformOps.cpp` (`TestFuseConsumerOp::verify`) and
+  `mlir/lib/Interfaces/TilingInterface.cpp` (`verifyInnerTileAlignments`), from the same pin, under the same licence.
 - `arbace/repr/mlir.ae` and `arbace/repr/mlir/` (`arbace.repr.mlir`, `.lex`, `.affine`, `.builtin`, `.generic`, `.print`, `.full`: repr/mlir's
   reader and printer, doc/mlir/SPEC.md, ML3), `test/mlir/read_judge.ae` and `test/mlir/read-samples.mlir`: `lex.ae` follows
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and
