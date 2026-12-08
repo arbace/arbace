@@ -297,7 +297,8 @@
         b (thread-id! (ident! src 0 0))
         cancel? (and (not force-simple?) (last-fini-cancellable? :parallel))]
     (when (and cancel? check-cancel?) (orefuse "a cancellation barrier's check (emitCancelationCheckImpl)"))
-    (runtime-call! (if cancel? "__kmpc_cancel_barrier" "__kmpc_barrier") [a b] nil)
+    ;; the control's broken rule :omp: every barrier a cancellation barrier
+    (runtime-call! (if (or cancel? (ir/*broken* :omp)) "__kmpc_cancel_barrier" "__kmpc_barrier") [a b] nil)
     (cfg/ip)))
 
 (defn create-flush! "createFlush: __kmpc_flush(ident)." []
@@ -1007,6 +1008,8 @@
     (cond monotonic? (bit-or ord (long (sched :monotonic)))
           nonmonotonic? (bit-or ord (long (sched :nonmonotonic)))
           (or (= b (sched :static)) (= b (sched :static-chunked)) ordered?) ord
+          ;; the control's broken rule :omp: no nonmonotonic modifier by default
+          (ir/*broken* :omp) ord
           :else (bit-or ord (long (sched :nonmonotonic))))))
 
 (defn- width-suffix [t]
@@ -1158,7 +1161,8 @@
 (defn critical-lock!
   "getOMPCriticalRegionLock(name): the internal variable .gomp_critical_user_NAME.var of type kmp_critical_name ([8 x i32])."
   [nm]
-  (internal-variable! '(array 8 i32) (str ".gomp_critical_user_" nm ".var")))
+  ;; the control's broken rule :omp: the lock's name without its _user_
+  (internal-variable! '(array 8 i32) (str (if (ir/*broken* :omp) ".gomp_critical_" ".gomp_critical_user_") nm ".var")))
 
 (defn gep2-64!
   "IRBuilder::CreateConstInBoundsGEP2_64(Ty, Ptr, i0, i1, Name) of a non-constant pointer."
@@ -1235,7 +1239,8 @@
         size (ir/c-int (ir/index-type (ptr-of (dl-as :globals-as))) (ir/store-size rat))
         rfn (fresh-reduction-func!)
         lock (critical-lock! ".reduction")
-        reduce (runtime-call! (if nowait? "__kmpc_reduce_nowait" "__kmpc_reduce")
+        ;; the control's broken rule :omp: nowait exchanged
+        reduce (runtime-call! (if (not= (boolean nowait?) (boolean (ir/*broken* :omp))) "__kmpc_reduce_nowait" "__kmpc_reduce")
                               [ident tid (ir/c-int 'i32 n) size red-array (ir/c-global 'ptr (:name @rfn)) lock] "reduce")
         nonatomic (cfg/create-block! fnrec "reduce.switch.nonatomic" nil)
         atomic (cfg/create-block! fnrec "reduce.switch.atomic" nil)]
@@ -1621,8 +1626,10 @@
   (when (str/starts-with? (arch) "amdgcn") (orefuse "an atomic update on AMDGPU (its atomicrmw metadata)"))
   (cond
     (and (ir/int-width xt) (or (#{:add :and :nand :or :xor :xchg} op) (and (= op :sub) x-binop?)))
-    (let [r (l/emit! {:t (:t e)
-                      :form (fn [w] (list 'atomicrmw (symbol (name op)) (l/tv w x) (l/tv w e) ao :align (ir/store-size (:t e))))})]
+    ;; the control's broken rule :omp: the atomicrmw of add a sub (and sub an add)
+    (let [rop (if (ir/*broken* :omp) ({:add :sub :sub :add} op op) op)
+          r (l/emit! {:t (:t e)
+                      :form (fn [w] (list 'atomicrmw (symbol (name rop)) (l/tv w x) (l/tv w e) ao :align (ir/store-size (:t e))))})]
       [r (if (= op :xchg) r (rmw-as-instruction! r e op))])
 
     (ir/struct-type? xt)
