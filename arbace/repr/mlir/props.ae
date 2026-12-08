@@ -8,7 +8,8 @@
 
   A family is taken only when the property's code is the family's own, text for text (whitespace aside): UnitProp, BoolProp,
   IntProp (int64_t, int32_t, int8_t, uint8_t: ODSSupport's overloads), StringProp, EnumProp, EnumPropWithAttrForm (its
-  IntegerAttr storage), NamedEnumProp, NamedEnumPropWithAttrForm, and DefaultValuedProp and ConfinedProp of them (which copy
+  IntegerAttr storage, its attribute form read, and since D5 written when storeInCustomAttribute; their convertFromAttribute
+  and convertToAttribute checked too), NamedEnumProp, NamedEnumPropWithAttrForm, and DefaultValuedProp and ConfinedProp of them (which copy
   their base's code); since D4 (queue 633) ArrayProp, IntArrayProp and OptionalProp of a family's property, their code
   checked against Properties.td's templates instantiated with their element's (`array-code`, `optional-code`). Any other
   property (a property with code of its own) is refused, never guessed. Storage values: booleans, longs, strings, the
@@ -48,8 +49,10 @@
   {"int64_t" [64 true] "int32_t" [32 true] "int8_t" [8 true] "uint8_t" [8 false]})
 
 (defn- enum-codes
-  "EnumAttr.td's EnumProp code (with NamedEnumProp's parser, optional parser and printer when `mnemonic`)."
-  [^String ct ^String ut w mnemonic]
+  "EnumAttr.td's EnumProp code (with NamedEnumProp's parser, optional parser and printer when `mnemonic`); with `af`, the
+  storage type of an EnumPropWithAttrForm's attribute form, that class's convertFromAttribute, and its convertToAttribute
+  when `store-custom` (storeInCustomAttribute; queue 633, D5)."
+  [^String ct ^String ut w mnemonic af store-custom]
   (let [named-parse (fn [opt]
                       (str (if opt
                              (str "if ($_parser.parseOptionalKeyword(\"" mnemonic "\")) { return std::nullopt; } if ($_parser.parseLess()) { return ::mlir::failure(); }")
@@ -62,7 +65,25 @@
                         (str "auto value = ::mlir::FieldParser<std::optional<" ct ">>::parse($_parser); if (::mlir::failed(value)) "
                              "return ::mlir::failure(); if (!(value->has_value())) return std::nullopt; $_storage = std::move(**value);"))
      :printer (if mnemonic (str "$_printer << \"" mnemonic "<\" << $_storage << \">\";") "$_printer << $_storage")
-     :convert-to-attribute (str "return ::mlir::IntegerAttr::get(::mlir::IntegerType::get($_ctxt, " w "), static_cast<" ut ">($_storage));")}))
+     :convert-to-attribute (if store-custom
+                             (str "return " af "::get($_ctxt, $_storage);")
+                             (str "return ::mlir::IntegerAttr::get(::mlir::IntegerType::get($_ctxt, " w "), static_cast<" ut ">($_storage));"))
+     :convert-from-attribute
+     (str (when af
+            (str "auto customAttr = ::mlir::dyn_cast_if_present<" af ">($_attr); if (customAttr) { $_storage = customAttr.getValue(); "
+                 "return ::mlir::success(); } "))
+          "auto intAttr = ::mlir::dyn_cast_if_present<::mlir::IntegerAttr>($_attr); if (!intAttr) { return $_diag() << \"expected "
+          (when af (str af " or ")) "IntegerAttr storage for " ct "\"; } $_storage = static_cast<" ct
+          ">(intAttr.getValue().getZExtValue()); return ::mlir::success();")}))
+
+(defn- attr-form
+  "An EnumPropWithAttrForm's attribute form (its `attrForm`, the record's :attr-form, an EnumAttr def): {:dialect :mnemonic
+  :param (its EnumParameter's name, a keyword: the forms' key) :storage-type}, nil when the table lacks it."
+  [k]
+  (let [d (some #(when (= k (:def %)) %) (:attrs-types (attrs/ods)))
+        c (asm/constraint k)]
+    (when (and d c (:dialect d) (:mnemonic d) (= 1 (count (:parameters d))) (:storage-type c))
+      {:dialect (:dialect d) :mnemonic (:mnemonic d) :param (keyword (:name (first (:parameters d)))) :storage-type (:storage-type c)})))
 
 (defn- same-code? [c expected] (every? (fn [[k v]] (= (norm (get c k)) (norm v))) expected))
 
@@ -287,14 +308,21 @@
       (contains? cls "EnumProp")
       (let [e (attrs/enum-by-def (:enum r))
             named (or (contains? cls "NamedEnumProp") (contains? cls "NamedEnumPropWithAttrForm"))
+            af (when (:attr-form r) (attr-form (:attr-form r)))
             w (:bitwidth e) ut (:underlying-type e)]
         (cond
           (nil? e) {:refuse (str "the enum property " k " (no enum " (:enum r) ")")}
-          (:store-in-custom-attribute r) {:refuse (str "the enum property " k " stored in its custom attribute")}
+          (and (:attr-form r) (nil? af)) {:refuse (str "the enum property " k " (no attribute form " (:attr-form r) ")")}
+          ;; storeInCustomAttribute: the attribute form built from the storage, for an integer enum's cases only (a bit
+          ;; enum's attribute form, a list of cases, has no such property in the table)
+          (and (:store-in-custom-attribute r) (= :bit (:kind e))) {:refuse (str "the bit enum property " k " stored in its custom attribute")}
           (not (and w (seq ut) (.endsWith st (str "::" (:class-name e))))) {:refuse (str "the enum property " k)}
-          (not (same-code? r (enum-codes st ut w (when named (:mnemonic r))))) {:refuse (str "the property " k "'s own code")}
-          :else {:kind :enum :enum e :width w :mnemonic (when named (:mnemonic r))
-                 :new-style (and (= :bit (:kind e)) (not (:print-quoted e)))}))
+          (not (same-code? r (enum-codes st ut w (when named (:mnemonic r)) (:storage-type af) (:store-in-custom-attribute r))))
+          {:refuse (str "the property " k "'s own code")}
+          :else (cond-> {:kind :enum :enum e :width w :mnemonic (when named (:mnemonic r))
+                         :new-style (and (= :bit (:kind e)) (not (:print-quoted e)))}
+                  af (assoc :attr-form af)
+                  (:store-in-custom-attribute r) (assoc :store-custom true))))
       ;; queue 633, P2: the test dialect's MyStructProperty and MyStructProperty2 (TestOps.td:3634, :3649), ported by hand:
       ;; MyPropStruct::asAttribute (a StringAttr of its content) and MyPropStruct::setFromAttr (a StringAttr's value, else a
       ;; failure), TestDialect.cpp:119-132, the code checked text for text: a string's family for prop-dict (their
@@ -551,7 +579,11 @@
     :bool (boolean v)
     :int (list 'int (signed-value v (:width fam)) (symbol (str "i" (:width fam))))
     :string v
-    :enum (list 'int (signed-value v (:width fam)) (symbol (str "i" (:width fam))))
+    :enum (if-let [af (when (:store-custom fam) (:attr-form fam))]
+            ;; storeInCustomAttribute: AttrForm::get($_ctxt, $_storage), the case's string the form's value (queue 633, D5)
+            (list 'dialect-attr (:dialect af) (:mnemonic af)
+                  {(:param af) (str (:string (first (filter #(= (long v) (long (or (:value %) 0))) (:cases (:enum fam))))))})
+            (list 'int (signed-value v (:width fam)) (symbol (str "i" (:width fam)))))
     :array (mapv #(to-attr (:elem fam) %) v)
     ;; ODSSupport.cpp's convertToAttribute(ArrayRef<int64_t>/<int32_t>): a DenseI64ArrayAttr/DenseI32ArrayAttr
     :int-array (list 'array (symbol (str "i" (:width fam))) (vec v))
@@ -584,7 +616,16 @@
     :string (if (string? a) a ::fail)
     :enum (if-let [[v w] (int-attr-value a)]
             (.longValue (trunc (trunc v w false) (:width fam) false))
-            ::fail)
+            ;; EnumPropWithAttrForm: dyn_cast<AttrForm>'s getValue() first (queue 633, D5): the form's value a case's string
+            ;; (an integer enum) or the cases' strings (a bit enum's, OR-ed)
+            (let [af (:attr-form fam)
+                  case-value (fn [s] (some #(when (= s (:string %)) (long (or (:value %) 0))) (:cases (:enum fam))))]
+              (if (and af (seq? a) (= 'dialect-attr (first a)) (= (:dialect af) (second a)) (= (:mnemonic af) (nth a 2 nil))
+                       (map? (nth a 3 nil)))
+                (let [x (get (nth a 3) (:param af))
+                      vs (cond (string? x) [(case-value x)] (vector? x) (mapv case-value x) :else [nil])]
+                  (if (some nil? vs) ::fail (reduce bit-or 0 vs)))
+                ::fail)))
     :array (if (vector? a)
              (let [xs (mapv #(from-attr (:elem fam) %) a)] (if (some #{::fail} xs) ::fail xs))
              ::fail)
