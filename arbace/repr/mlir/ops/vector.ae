@@ -172,6 +172,115 @@
     (asm/print-string q " : ") (asm/print-type q (nth ts 0))
     (asm/print-string q ", ") (asm/print-type q (nth ts 1))))
 
+;; the verifiers (VectorOps.cpp at llvmorg-23.1.5): a permutation map written as an alias is not looked through (the op's
+;; form holds no alias definitions), its checks skipped; DataLayout's sizes those of the builtin integer, float and index
+;; types (index 64 bits, DataLayout's default), a check over another element type skipped
+
+(defn- type-size-in-bits [t] (if (c/index-type? t) 64 (c/int-or-float-bit-width t)))
+
+(defn- verify-permutation-map
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: verifyPermutationMap
+  [op m]
+  (loop [es (c/map-results m) seen #{}]
+    (when-let [e (first es)]
+      (cond
+        (number? e) (if (not= 0 e)
+                      (c/op-error op "requires a projected permutation_map (at most one dim or the zero constant can appear in each result)")
+                      (recur (rest es) seen))
+        (nil? (c/dim-position e))
+        (c/op-error op "requires a projected permutation_map (at most one dim or the zero constant can appear in each result)")
+        (seen (c/dim-position e)) (c/op-error op "requires a permutation_map that is a permutation (found one dim used more than once)")
+        :else (recur (rest es) (conj seen (c/dim-position e)))))))
+
+(declare verify-transfer-op-rest)
+
+(defn- verify-transfer-op
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: verifyTransferOp
+  [op shaped-type vector-type mask-type perm-map in-bounds]
+  (let [elt (c/element-type shaped-type)
+        bits-ok? (fn [a b] (or (nil? a) (nil? b) (zero? (long b)) (zero? (rem (long a) (long b)))))]
+    (cond
+      (c/has-attr? op "masked") (c/op-error op "masked attribute has been removed. Use in_bounds instead.")
+      (not (or (c/memref-type? shaped-type) (c/ranked-tensor-type? shaped-type)))
+      (c/op-error op "requires source to be a memref or ranked tensor type")
+      (c/vector-type? elt)
+      (let [sb (some-> (type-size-in-bits (c/element-type elt)) (* (long (peek (c/shape elt)))))
+            rb (some-> (type-size-in-bits (c/element-type vector-type)) (* (long (peek (c/shape vector-type)))))]
+        (cond
+          (not (bits-ok? rb sb))
+          (c/op-error op "requires the bitwidth of the minor 1-D vector to be an integral multiple of the bitwidth of the minor 1-D vector of the source")
+          (> (c/rank elt) (c/rank vector-type))
+          (c/op-error op "requires source vector element and vector result ranks to match.")
+          (not= (count (c/map-results perm-map)) (- (c/rank vector-type) (c/rank elt)))
+          (c/op-error op "requires a permutation_map with result dims of the same rank as the vector type")
+          mask-type (c/op-error op "does not support masks with vector element type")
+          :else (verify-transfer-op-rest op shaped-type vector-type mask-type perm-map in-bounds)))
+      :else
+      (let [minor (if (zero? (c/rank vector-type)) 1 (peek (c/shape vector-type)))
+            rb (some-> (type-size-in-bits (c/element-type vector-type)) (* (long minor)))]
+        (cond
+          (not (bits-ok? rb (type-size-in-bits elt)))
+          (c/op-error op "requires the bitwidth of the minor 1-D vector to be an integral multiple of the bitwidth of the source element type")
+          (not= (count (c/map-results perm-map)) (c/rank vector-type))
+          (c/op-error op "requires a permutation_map with result dims of the same rank as the vector type")
+          :else (verify-transfer-op-rest op shaped-type vector-type mask-type perm-map in-bounds))))))
+
+(defn- verify-transfer-op-rest
+  ;; verifyTransferOp's checks after the element type's
+  [op shaped-type vector-type mask-type perm-map in-bounds]
+  (let [inferred (when mask-type (infer-transfer-op-mask-type vector-type perm-map))]
+    (cond
+      (not= 0 (c/map-num-symbols perm-map)) (c/op-error op "requires permutation_map without symbols")
+      (not= (c/map-num-dims perm-map) (c/rank shaped-type))
+      (c/op-error op "requires a permutation_map with input dims of the same rank as the source type")
+      (and mask-type (not= mask-type inferred))
+      (c/op-error op (str "inferred mask type (" (c/type-text inferred) ") and mask operand type (" (c/type-text mask-type) ") don't match"))
+      (and (vector? in-bounds) (not= (count (c/map-results perm-map)) (count in-bounds)))
+      (c/op-error op (str "expects the in_bounds attr of same rank as permutation_map results: " (c/attribute-text perm-map)
+                          " vs inBounds of size: " (count in-bounds))))))
+
+(defn- transfer-parts
+  "[shaped-type vector-type mask-type perm-map in-bounds n-indices] of a transfer op's form, nil when its permutation map
+  is not a literal map."
+  [op read?]
+  (let [segs (segments op) ts (vec (asm/op-operand-types op))
+        n-indices (if read? (nth segs 1 0) (nth segs 2 0)) n-mask (nth segs 3 0)
+        shaped (nth ts (if read? 0 1))
+        vt (if read? (first (asm/op-result-types op)) (nth ts 0))
+        mask-type (when (= 1 n-mask) (peek ts))
+        perm (c/get-attr op "permutation_map")]
+    (when (c/affine-map? perm)
+      [shaped vt mask-type perm (c/get-attr op "in_bounds") n-indices])))
+
+(defn- verify-transfer-read
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: TransferReadOp::verify
+  [op]
+  (when-let [[shaped vt mask-type perm in-bounds n-indices] (transfer-parts op true)]
+    (when (and (c/shaped-type? shaped) (c/vector-type? vt))
+      (let [padding-type (nth (vec (asm/op-operand-types op)) (inc (long n-indices)) nil)
+            elt (c/element-type shaped)]
+        (or (when (and (c/shape shaped) (not= n-indices (c/rank shaped))) (c/op-error op (str "requires " (c/rank shaped) " indices")))
+            (verify-transfer-op op shaped vt mask-type perm in-bounds)
+            (if (c/vector-type? elt)
+              (when (not= elt padding-type) (c/op-error op "requires source element type and padding type to match."))
+              (cond
+                ;; VectorType::isValidElementType: an integer, index or float type
+                (not (or (c/index-type? padding-type) (c/int-or-float-bit-width padding-type)))
+                (c/op-error op "requires valid padding vector elemental type")
+                (not= padding-type elt) (c/op-error op "requires formal padding and source of the same elemental type")))
+            (verify-permutation-map op perm))))))
+
+(defn- verify-transfer-write
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: TransferWriteOp::verify
+  [op]
+  (when-let [[shaped vt mask-type perm in-bounds n-indices] (transfer-parts op false)]
+    (when (and (c/shaped-type? shaped) (c/vector-type? vt))
+      (or (when (and (c/shape shaped) (not= n-indices (c/rank shaped))) (c/op-error op (str "requires " (c/rank shaped) " indices")))
+          ;; hasBroadcastDim: a result that is the constant 0
+          (when (some #(= 0 %) (c/map-results perm)) (c/op-error op "should not have broadcast dimensions"))
+          (verify-transfer-op op shaped vt mask-type perm in-bounds)
+          (verify-permutation-map op perm)))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; contract
 
@@ -292,9 +401,33 @@
   [values types]
   (asm/implicit-op (list 'op [] 'vector.yield (vec values) :type (c/fn-type types []))))
 
+;; A masked op's results unnamed (MaskOp::print's short form writes none): the yield ensureTerminator builds needs them as
+;; values, so the read names them `%vector.mask.N` (N the section's count of such masks, in the text's order: the same in
+;; every print of the section), and the printer leaves those names out (doc/mlir/OPS-E1.md, DECISION 633-E1-5).
+
+(defonce ^:private ^java.util.WeakHashMap mask-counters (java.util.WeakHashMap.))
+
+(defn- next-mask-name [p ^long nres]
+  (locking mask-counters
+    (let [^longs c (or (.get mask-counters p) (let [a (long-array 1)] (.put mask-counters p a) a))
+          n (aget c 0)]
+      (aset c 0 (inc n))
+      (symbol (str "%vector.mask." n (when (> nres 1) (str ":" nres)))))))
+
+(defn- synthetic-mask-name? [r] (.startsWith (name r) "%vector.mask."))
+
+(defn- with-results [o rs] (with-meta (apply list (first o) (vec rs) (drop 2 o)) (meta o)))
+
+(defn- strip-names "The op without the result names the read gave it." [o] (if (some synthetic-mask-name? (nth o 1)) (with-results o []) o))
+
+(defn- strip-mask-names [region]
+  (with-meta (apply list 'region (map (fn [blk] (with-meta (apply list (concat (take 3 blk) (map strip-names (drop 3 blk)))) (meta blk)))
+                                      (rest region)))
+    (meta region)))
+
 (defn- ensure-terminator
   ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskOp::ensureTerminator
-  [region]
+  [p region]
   (let [blk (second region)
         ops (when blk (drop 3 blk))]
     (cond
@@ -306,8 +439,12 @@
       ;; verification failure.
       (not= 1 (count ops)) (c/ensure-region-terminator region (implicit-yield [] []))
       ;; Create a terminator that yields the results from the masked operation.
-      :else (let [masked (first ops)]
-              (apply list 'region (concat blk [(implicit-yield (c/result-values masked) (c/op-form-result-types masked))])
+      :else (let [masked (first ops)
+                  types (c/op-form-result-types masked)
+                  masked (if (and (empty? (nth masked 1)) (seq types))
+                           (with-results masked [(next-mask-name p (count types))])
+                           masked)]
+              (apply list 'region (apply list (concat (take 3 blk) [masked (implicit-yield (c/result-values masked) types)]))
                      (drop 2 region))))))
 
 (defn- parse-mask
@@ -316,7 +453,7 @@
   (let [mask (asm/parse-operand p)
         parse-passthru (boolean (asm/parse-optional-comma p))
         passthru (when parse-passthru (asm/parse-operand p))
-        mask-region (ensure-terminator (asm/parse-region p []))]
+        mask-region (ensure-terminator p (asm/parse-region p []))]
     (asm/add-region! state mask-region)
     (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
     (let [mask-type (asm/parse-colon-type p)
@@ -328,6 +465,40 @@
           (c/emit-error! p (c/name-loc p) "expects a result if passthru operand is provided"))
         (asm/resolve-operand p passthru (first result-types) state)))))
 
+(defn- verify-mask
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskOp::verify, its structural, terminator and result checks; the mask's
+  ;; expected type (getExpectedMaskType) and the passthru's checks not ported
+  [op]
+  (let [blk (second (first (asm/op-regions op)))
+        ops (vec (when blk (drop 3 blk)))
+        n (count ops)
+        terminator (peek ops)
+        nres (count (asm/op-result-types op))]
+    (cond
+      ;; Structural checks.
+      (zero? n) (c/op-error op "expects a terminator within the mask region")
+      (> n 2) (c/op-error op "expects only one operation to mask")
+      ;; Terminator checks.
+      (not= "vector.yield" (asm/op-name terminator)) (c/op-error op "expects a terminator within the mask region")
+      (not= (count (asm/op-operands terminator)) nres)
+      (c/op-error op "expects number of results to match mask region yielded values")
+      ;; Empty vector.mask. Nothing else to check.
+      (= 1 n) nil
+      :else
+      (let [masked (first ops) def (asm/op-def (asm/op-name masked))]
+        (cond
+          (not (and def (some #(.contains ^String (str (:name %)) "MaskableOpInterface") (:traits def))))
+          (c/op-error op "expects a MaskableOpInterface within the mask region")
+          ;; Result checks.
+          (not= (count (asm/op-result-types masked)) nres)
+          (c/op-error op "expects number of results to match maskable operation number of results")
+          (not= (vec (c/result-values masked)) (vec (asm/op-operands terminator)))
+          (c/op-error op "expects all the results from the MaskableOpInterface to match all the values returned by the terminator")
+          (not= (vec (asm/op-result-types masked)) (vec (asm/op-result-types op)))
+          (c/op-error op "expects result type to match maskable operation result type")
+          (> (count (filter c/vector-type? (asm/op-result-types masked))) 1)
+          (c/op-error op "multiple vector results not supported"))))))
+
 (defn- print-mask
   ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskOp::print
   [q op]
@@ -336,17 +507,20 @@
         ops (when single-block (drop 3 single-block))]
     (asm/print-string q " ") (asm/print-operand q mask)
     (when passthru (asm/print-string q ", ") (asm/print-operand q passthru))
-    ;; Print single masked operation and skip terminator.
-    (asm/print-string q " { ")
-    (when (seq ops)
-      ;; OpAsmPrinter::printCustomOrGenericOp: D's, resolved when it is in (asked on the board, 08:50:16Z)
-      (if-let [f (ns-resolve 'arbace.repr.mlir.asm 'print-custom-or-generic-op)]
-        (f q (first ops))
-        (throw (ex-info "repr/mlir print: vector.mask needs print-custom-or-generic-op" {:op "vector.mask"}))))
-    (asm/print-string q " }")
+    (if (some? (asm/nested-written? q))
+      ;; mode :full (nested-written? not nil): the region as it was written, its items (`{`, the ops, `}`) and the text
+      ;; between them the layer's, so `{ op }` and the long form on lines alike print back byte for byte
+      (do (asm/print-string q " ") (asm/print-region q (strip-mask-names (first (asm/op-regions op))) true true))
+      (do
+        ;; Print single masked operation and skip terminator.
+        (asm/print-string q " { ")
+        ;; the block's front op whenever it has one (at the pin: an empty mask prints its built `vector.yield`); a result
+        ;; named by the read (DECISION 633-E1-5) left out
+        (when (seq ops) (asm/print-custom-or-generic-op q (strip-names (first ops))))
+        (asm/print-string q " }")))
     (asm/print-optional-attr-dict q (c/get-attrs op) [])
     (asm/print-string q " : ") (asm/print-type q (first (asm/op-operand-types op)))
-    (when (seq (asm/op-results op))
+    (when (seq (asm/op-result-types op))
       (asm/print-string q " -> ")
       ;; `<< getResultTypes()`: the types interleaved with commas
       (let [ts (vec (asm/op-result-types op))]
@@ -389,12 +563,13 @@
       (and (not (c/vector-type? t-rhs)) (not= 1 (c/rank v-res))) (c/op-error op "expected 1-d vector result")
       (and (not (c/vector-type? t-rhs)) (not= (dim0 t-lhs) (dim0 v-res))) (c/op-error op "expected #1 operand dim to match result dim #1")
       (and (some? t-acc) (not= t-acc v-res)) (c/op-error op "expected operand #3 of same type as result type")
-      (nil? (c/get-attr op "kind")) (c/op-error op "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')")
+      ;; getKindAttr(): the property is null when the attribute is not a CombiningKindAttr (setInherentAttr's dyn_cast_or_null)
+      (let [k (c/get-attr op "kind")] (or (nil? k) (not (.startsWith (c/attribute-text k) "#vector.kind<")))) (c/op-error op "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')")
       (not (supported-combining-kind? (c/enum-keyword (c/get-attr op "kind")) (c/element-type v-res)))
       (c/op-error op "unsupported outerproduct type"))))
 
-(asm/register-op! "vector.transfer_read" {:parse parse-transfer-read :print print-transfer-read :verify (c/with-ods-verify nil)})
-(asm/register-op! "vector.transfer_write" {:parse parse-transfer-write :print print-transfer-write :verify (c/with-ods-verify nil)})
+(asm/register-op! "vector.transfer_read" {:parse parse-transfer-read :print print-transfer-read :verify (c/with-ods-verify verify-transfer-read)})
+(asm/register-op! "vector.transfer_write" {:parse parse-transfer-write :print print-transfer-write :verify (c/with-ods-verify verify-transfer-write)})
 (asm/register-op! "vector.contract" {:parse parse-contract :print print-contract :verify (c/with-ods-verify nil)})
 (asm/register-op! "vector.outerproduct" {:parse parse-outerproduct :print print-outerproduct :verify (c/with-ods-verify verify-outerproduct)})
-(asm/register-op! "vector.mask" {:parse parse-mask :print print-mask :verify (c/with-ods-verify nil)})
+(asm/register-op! "vector.mask" {:parse parse-mask :print print-mask :verify (c/with-ods-verify verify-mask)})

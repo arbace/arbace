@@ -12,7 +12,8 @@
             [arbace.repr.mlir.dialects]))
 
 ;; [label TEXT expected-forms-or-nil needs]: needs :engine (the declarative format engine), :llvm-types (F's LLVM forms),
-;; :inline-affine-map (D's parse-affine-map reading the bare map of AsmParser::parseAffineMap, asked 2026-12-08T08:59:10Z)
+;; :inline-affine-map (D's parse-affine-map reading the bare map of AsmParser::parseAffineMap, asked 2026-12-08T08:59:10Z),
+;; :llvm-attrs (F's LLVM attributes: the engine's default of llvm.call's fastmathFlags, #llvm.fastmath<none>)
 (def section-cases
   [["func.func external, private" "func.func private @ext(i32, f32) -> i64\n"
     '[(op [] func.func [] :props {:function_type (fn [i32 f32] [i64]) :sym_name "ext" :sym_visibility "private"}
@@ -57,13 +58,18 @@
     nil nil]
    ["vector.outerproduct" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>, %c: vector<4x8xf32>) {\n  %0 = vector.outerproduct %a, %b, %c : vector<4xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
     nil nil]
+   ["vector.mask inline" "func.func @k(%m: memref<16xf32>, %i: index, %p: f32, %k: vector<16xi1>) {\n  %0 = vector.mask %k { vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32> } : vector<16xi1> -> vector<16xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["vector.mask long form" "func.func @k(%m: memref<16xf32>, %i: index, %p: f32, %k: vector<16xi1>) {\n  %0 = vector.mask %k {\n    %1 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n    vector.yield %1 : vector<16xf32>\n  } : vector<16xi1> -> vector<16xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["vector.mask empty" "func.func @k(%k: vector<8xi1>) {\n  vector.mask %k {  } : vector<8xi1>\n  \"func.return\"() : () -> ()\n}\n" nil nil]
    ["bufferization.alloc_tensor" "func.func @b(%n: index, %t: tensor<?xf32>) {\n  %0 = bufferization.alloc_tensor(%n) : tensor<?xf32>\n  %1 = bufferization.alloc_tensor() copy(%t) : tensor<?xf32>\n  \"func.return\"() : () -> ()\n}\n"
     nil nil]
    ["llvm.func" "llvm.func @h(%a: i32) -> i32 {\n  \"llvm.return\"(%a) : (i32) -> ()\n}\n" nil nil]
    ["llvm.func external, linkage, variadic" "llvm.func internal @v(i32, ...) -> i64\n" nil nil]
    ["llvm.mlir.global string" "llvm.mlir.global internal constant @s(\"abc\")\n" nil nil]
    ["llvm.icmp" "func.func @c(%a: i32, %b: i32) {\n  %0 = llvm.icmp \"slt\" %a, %b : i32\n  \"func.return\"() : () -> ()\n}\n" nil nil]
-   ["llvm.call direct" "func.func @c(%a: i32) {\n  %0 = llvm.call @f(%a) : (i32) -> i32\n  \"func.return\"() : () -> ()\n}\n" nil nil]
+   ["llvm.call direct" "func.func @c(%a: i32) {\n  %0 = llvm.call @f(%a) : (i32) -> i32\n  \"func.return\"() : () -> ()\n}\n" nil :llvm-attrs]
    ["llvm.alloca" "func.func @c(%n: i64) {\n  %0 = llvm.alloca %n x i32 : (i64) -> !llvm.ptr\n  \"func.return\"() : () -> ()\n}\n" nil nil]])
 
 ;; [label TEXT message]: the parsers' own diagnostics, MLIR's words
@@ -102,7 +108,17 @@
    ["verify: func entry block" "func.func @f(%a: i32) {\n  \"func.return\"() : () -> ()\n}\n" "func.func" nil]
    ["verify: global string length" "llvm.mlir.global internal constant @s(\"foobar\") : !llvm.array<42 x i8>\n"
     "llvm.mlir.global" "requires an i8 array type of the length equal to that of the string attribute"]
-   ["verify: global string" "llvm.mlir.global internal constant @s(\"foo\\00\")\n" "llvm.mlir.global" nil]])
+   ["verify: global string" "llvm.mlir.global internal constant @s(\"foo\\00\")\n" "llvm.mlir.global" nil]
+   ["verify: transfer_read valid" "func.func @r(%m: memref<4x8xf32>, %i: index, %p: f32) {\n  %0 = vector.transfer_read %m[%i, %i], %p : memref<4x8xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.transfer_read" nil]
+   ["verify: transfer_read map inputs" "func.func @r(%m: memref<?x?xf32>, %i: index, %p: f32) {\n  %0 = vector.transfer_read %m[%i, %i], %p {permutation_map = affine_map<(d0)->(d0)>} : memref<?x?xf32>, vector<128xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.transfer_read" "requires a permutation_map with input dims of the same rank as the source type"]
+   ["verify: transfer_write broadcast" "func.func @w(%v: vector<8xf32>, %m: memref<4x8xf32>, %i: index) {\n  vector.transfer_write %v, %m[%i, %i] {permutation_map = affine_map<(d0, d1) -> (0)>} : vector<8xf32>, memref<4x8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.transfer_write" "should not have broadcast dimensions"]
+   ["verify: mask two ops" "func.func @k(%m: memref<16xf32>, %i: index, %p: f32, %k: vector<16xi1>) {\n  vector.mask %k {\n    %0 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n    %1 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n  } : vector<16xi1>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.mask" "expects only one operation to mask"]
+   ["verify: outerproduct kind" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>) {\n  %0 = vector.outerproduct %a, %b {kind = \"invalid\"} : vector<4xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.outerproduct" "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')"]])
 
 (defn- first-op-named [forms nm]
   (first (filter #(= nm (asm/op-name %))
@@ -119,8 +135,10 @@
 (defn- loaded? [need]
   (case need
     nil true
-    :engine (some? (ns-resolve 'arbace.repr.mlir.format 'parse-op))
+    :engine (some? @asm/format-engine)
     :llvm-types (some? (find-ns 'arbace.repr.mlir.attrs.llvm))
+    :llvm-attrs (let [v (m/check-section "func.func @c(%a: i32) {\n  %0 = llvm.call @f(%a) : (i32) -> i32\n  \"func.return\"() : () -> ()\n}\n")]
+                  (not (and (= :custom (first v)) (.contains ^String (second v) "the default value of fastmathFlags"))))
     :inline-affine-map (let [r (m/read-section "func.func @t(%m: memref<4xf32>) {\n  %0 = memref.transpose %m (d0) -> (d0) : memref<4xf32> to memref<4xf32>\n  \"func.return\"() : () -> ()\n}\n")]
                          (not (and (:error r) (.contains ^String (:msg (:error r)) "expected non-function type"))))))
 
