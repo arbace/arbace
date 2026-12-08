@@ -1,0 +1,268 @@
+(ns arbace.repr.mlir.ops.sparse-tensor
+  "SparseTensor's C++ custom syntax the parse-and-print files use (ML7's print cell, queue 633 track P; doc/mlir/OPS-P.md):
+  hand ports at llvmorg-23.1.5 of mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp's parseLevelRange and
+  printLevelRange (the op directive), parseOptionalDefinedList, printOptionalDefinedList, parseUsedCoordList,
+  parseSparseIterateLoop, parseSparseCoIterateLoop, printInitializationList, IterateOp::parse and print, CoIterateOp::parse
+  and print, over the custom-syntax API of arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it registers them.
+  Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+(defn- int-of [x] (long (if (and (seq? x) (= 'int (first x))) (second x) x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<LevelRange>($loLvl, $hiLvl) (sparse_tensor.extract_iteration_space)
+
+(defn- parse-level-range
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: parseLevelRange (AsmParser's, then OpAsmParser's: index
+  ;; IntegerAttrs)
+  [p & _]
+  (let [lo (long (a/parse-integer p))
+        hi (if (a/parse-optional-keyword p "to") (long (a/parse-integer p)) (inc lo))]
+    (when (<= hi lo)
+      (c/emit-error! p (a/get-name-loc p) "expect larger level upper bound than lower bound"))
+    [(b/index-attr lo) (b/index-attr hi)]))
+
+(defn- print-level-range
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: printLevelRange
+  [q _op lo hi]
+  (let [lo (int-of lo) hi (int-of hi)]
+    (a/print-string q (if (= (inc lo) hi) (str lo) (str lo " to " hi)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the iteration spaces' types
+
+(defn- iterator-type
+  "IterSpaceType::getIteratorType: `!sparse_tensor.iterator<...>` with the space's parameters (the two types share their
+  format, SparseTensorTypes.td): the form with its mnemonic replaced (the opaque form's text keeps the aliases it names)."
+  [p t]
+  (cond
+    (and (seq? t) (= 'opaque-type (first t)) (= "sparse_tensor" (nth t 1)) (.startsWith ^String (nth t 2) "iter_space<"))
+    (list 'opaque-type "sparse_tensor" (str "iterator<" (subs (nth t 2) (count "iter_space<"))))
+    (and (seq? t) (= 'dialect-type (first t)) (= "sparse_tensor" (nth t 1)) (= "iter_space" (nth t 2)))
+    (apply list 'dialect-type "sparse_tensor" "iterator" (drop 3 t))
+    :else (c/emit-error! p (a/get-name-loc p) "expected sparse_tensor.iter_space type for iteration space operands")))
+
+(defn- space-dim
+  "IterSpaceType::getSpaceDim: hiLvl - loLvl, from the type's `lvls = LO` or `lvls = LO to HI`."
+  ^long [t]
+  (let [[_ lo hi] (re-find #"lvls = (\d+)(?: to (\d+))?>$" (a/type-text t))
+        lo (Long/parseLong lo)]
+    (if hi (- (Long/parseLong hi) lo) 1)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the defined lists
+
+(defn- parse-optional-defined-list
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: parseOptionalDefinedList: [bitset [argument ...]]
+  ([p] (parse-optional-defined-list p Long/MAX_VALUE :paren))
+  ([p ^long max-cnt delim]
+   (let [cnt (long-array 1) bits (long-array 1) args (java.util.ArrayList.)]
+     (a/parse-comma-separated-list
+      p delim
+      (fn []
+        (when-not (a/parse-optional-keyword p "_")
+          (.add args (a/parse-argument p))
+          (aset bits 0 (bit-or (aget bits 0) (bit-shift-left 1 (aget cnt 0)))))
+        (aset cnt 0 (inc (aget cnt 0)))))
+     (when (> (aget cnt 0) max-cnt)
+       (c/emit-error! p (a/get-name-loc p) "parsed more value than expected."))
+     [(aget bits 0) (vec args)])))
+
+(defn- print-optional-defined-list
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: printOptionalDefinedList
+  [q ^long size block-args ^long defined-set]
+  (when-not (zero? defined-set)
+    (loop [i 0 args (seq block-args)]
+      (when (< i size)
+        (let [defined (bit-test defined-set i)]
+          (if defined (a/print-operand q (first args)) (a/print-string q "_"))
+          (when (not= i (dec size)) (a/print-string q ", "))
+          (recur (inc i) (if defined (rest args) args)))))))
+
+(defn- parse-used-coord-list
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: parseUsedCoordList: the coordinates (index arguments)
+  [p state]
+  ;; Parse "at(%crd0, _, ...)"
+  (let [[bits coords] (if (a/parse-optional-keyword p "at") (parse-optional-defined-list p) [0 []])]
+    ;; Set the CrdUsedLvl bitset.
+    (a/add-attribute! state "crdUsedLvls" (b/i64-attr bits))
+    ;; Always use IndexType for the coordinate.
+    (mapv #(assoc % :type 'index) coords)))
+
+(defn- parse-iter-args
+  "`iter_args` `(` %arg = %init, ... `)`: [[argument init] ...], nil without the keyword."
+  [p]
+  (when (a/parse-optional-keyword p "iter_args")
+    (or (a/parse-optional-assignment-list p) (c/emit-error! p (a/get-current-location p) "expected '('"))))
+
+(defn- resolve-iter-args
+  "parseSparse(Co)IterateLoop's last step: each iteration argument typed as its result, its init resolved."
+  [p state assignments]
+  (let [types (vec (a/state-types state))]
+    (when (not= (count assignments) (count types))
+      (c/emit-error! p (a/get-name-loc p) "mismatch in number of iteration arguments and return values"))
+    (doseq [[[_ init] tp] (map vector assignments types)]
+      (a/resolve-operand p init tp state))
+    (mapv (fn [[arg _] tp] (assoc arg :type tp)) assignments types)))
+
+(defn- print-initialization-list
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: printInitializationList
+  [q block-args initializers ^String prefix]
+  (when (seq initializers)
+    (a/print-string q (str prefix "("))
+    (doseq [[i [arg init]] (map-indexed vector (map vector block-args initializers))]
+      (when (pos? i) (a/print-string q ", "))
+      (a/print-operand q arg)
+      (a/print-string q " = ")
+      (a/print-operand q init))
+    (a/print-string q ")")))
+
+(defn- print-arrow-type-list "OpAsmPrinter::printArrowTypeList: ` -> T`." [q ts]
+  (a/print-string q " ")
+  (a/print-arrow-type-list q ts))
+
+(defn- implicit-yield [] '(op [] sparse_tensor.yield [] :type (fn [] [])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; sparse_tensor.iterate
+
+(defn- parse-iterate
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: IterateOp::parse, parseSparseIterateLoop
+  [p state]
+  ;; Parse "%iters, ... in %spaces, ..."
+  (let [iterators (a/parse-argument-list p :none)
+        _ (a/parse-keyword p "in")
+        spaces (a/parse-operand-list p)]
+    (when (not= (count iterators) (count spaces))
+      (c/emit-error! p (a/get-name-loc p) "mismatch in number of sparse iterators and sparse spaces"))
+    (let [coords (parse-used-coord-list p state)
+          ;; Parse "iter_args(%arg = %init, ...)"
+          assignments (parse-iter-args p)]
+      ;; parse ": sparse_tensor.iter_space -> ret"
+      (a/parse-colon p)
+      (let [iter-space-tps (a/parse-type-list p)]
+        (when (not= (count iter-space-tps) (count spaces))
+          (c/emit-error! p (a/get-name-loc p) "mismatch in number of iteration space operands and iteration space types"))
+        (let [iterators (mapv (fn [it tp] (assoc it :type (iterator-type p tp))) iterators iter-space-tps)]
+          (when assignments (a/add-types! state (a/parse-arrow-type-list p)))
+          ;; Resolves input operands.
+          (a/resolve-operands p spaces (vec iter-space-tps) (a/get-name-loc p) state)
+          (let [iter-args (if assignments (resolve-iter-args p state assignments) [])]
+            (when (not= 1 (count iterators))
+              (c/emit-error! p (a/get-name-loc p) "expected only one iterator/iteration space"))
+            (a/add-region! state (b/ensure-terminator (a/parse-region p (vec (concat iter-args coords iterators)))
+                                                      (implicit-yield)))
+            ;; Parse the optional attribute list.
+            (a/add-attributes! state (a/parse-optional-attr-dict p))))))))
+
+(defn- print-iterate
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: IterateOp::print
+  [q op]
+  (let [[iter-space & init-args] (a/op-operands op)
+        [space-tp & init-tps] (a/op-operand-types op)
+        r (first (a/op-regions op))
+        args (mapv first (c/entry-block-args r))
+        n-iter (count init-args)
+        used (int-of (a/op-attr op "crdUsedLvls"))
+        n-crd (Long/bitCount used)
+        crds (subvec args n-iter (+ n-iter n-crd))]
+    (a/print-string q " ")
+    (a/print-operand q (peek args))
+    (a/print-string q " in ")
+    (a/print-operand q iter-space)
+    (when-not (zero? used)
+      (a/print-string q " at(")
+      (print-optional-defined-list q (space-dim space-tp) crds used)
+      (a/print-string q ")"))
+    (print-initialization-list q (subvec args 0 n-iter) init-args " iter_args")
+    (a/print-string q " : ")
+    (a/print-type q space-tp)
+    (a/print-string q " ")
+    (when (seq init-args) (print-arrow-type-list q init-tps))
+    (a/print-string q " ")
+    (a/print-region q r false (boolean (seq init-args)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; sparse_tensor.coiterate
+
+(defn- parse-coiterate
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: CoIterateOp::parse, parseSparseCoIterateLoop
+  [p state]
+  ;; Parse "(%spaces, ...)"
+  (let [spaces (a/parse-operand-list p :paren)
+        coords (parse-used-coord-list p state)
+        ;; Parse "iter_args(%arg = %init, ...)"
+        assignments (parse-iter-args p)]
+    ;; parse ": (sparse_tensor.iter_space, ...) -> ret"
+    (a/parse-colon p)
+    (a/parse-lparen p)
+    (let [iter-space-tps (a/parse-type-list p)]
+      (a/parse-rparen p)
+      (when (not= (count iter-space-tps) (count spaces))
+        (c/emit-error! p (a/get-name-loc p) "mismatch in number of iteration space operands and iteration space types"))
+      (when assignments (a/add-types! state (a/parse-arrow-type-list p)))
+      ;; Resolves input sparse iteration spaces.
+      (a/resolve-operands p spaces (vec iter-space-tps) (a/get-name-loc p) state)
+      (let [iter-args (if assignments (resolve-iter-args p state assignments) [])
+            block-args (vec (concat iter-args coords))]
+        (a/add-attribute! state "operandSegmentSizes" (b/dense-i32-array [(count spaces) (count (a/state-types state))]))
+        (let [cases (loop [cases []]
+                      (if-not (a/parse-optional-keyword p "case")
+                        cases
+                        ;; Parse one region per case.
+                        (let [[bits defined-its] (parse-optional-defined-list p (count spaces) :none)
+                              idxs (filter #(bit-test bits %) (range 64))
+                              ;; Resolve the iterator type based on the iteration space type.
+                              defined-its (mapv (fn [it i] (assoc it :type (iterator-type p (nth iter-space-tps i))))
+                                                defined-its idxs)]
+                          (a/add-region! state (b/ensure-terminator (a/parse-region p (vec (concat block-args defined-its)))
+                                                                    (implicit-yield)))
+                          (recur (conj cases (b/i64-element bits))))))]
+          (a/add-attribute! state "cases" cases)
+          ;; Parse the optional attribute list.
+          (a/add-attributes! state (a/parse-optional-attr-dict p)))))))
+
+(defn- print-coiterate
+  ;; mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: CoIterateOp::print
+  [q op]
+  (let [nspaces (first (b/array-values (a/op-attr op "operandSegmentSizes")))
+        operands (vec (a/op-operands op))
+        types (vec (a/op-operand-types op))
+        spaces (subvec operands 0 nspaces)
+        init-args (subvec operands nspaces)
+        regions (vec (a/op-regions op))
+        used (int-of (a/op-attr op "crdUsedLvls"))
+        n-iter (count init-args)
+        n-crd (Long/bitCount used)
+        args0 (mapv first (c/entry-block-args (first regions)))
+        cases (a/op-attr op "cases")]
+    (a/print-string q " (")
+    (a/print-operands q spaces)
+    (a/print-string q ")")
+    (when-not (zero? used)
+      (a/print-string q " at(")
+      (print-optional-defined-list q (space-dim (first types)) (subvec args0 n-iter (+ n-iter n-crd)) used)
+      (a/print-string q ")"))
+    (print-initialization-list q (subvec args0 0 n-iter) init-args " iter_args")
+    (a/print-string q " : (")
+    (a/print-string q (apply str (interpose ", " (map a/type-text (subvec types 0 nspaces)))))
+    (a/print-string q ")")
+    (when (seq init-args) (print-arrow-type-list q (subvec types nspaces)))
+    (doseq [[idx r] (map-indexed vector regions)]
+      (let [args (mapv first (c/entry-block-args r))]
+        (a/print-new-line q)
+        (a/print-string q "case ")
+        (print-optional-defined-list q nspaces (drop (+ n-iter n-crd) args) (int-of (nth cases idx)))
+        (a/print-string q " ")
+        (a/print-region q r false (boolean (seq init-args)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(a/register-directive! "sparse_tensor.LevelRange" {:parse parse-level-range :print print-level-range})
+(a/register-op! "sparse_tensor.iterate" {:parse parse-iterate :print print-iterate})
+(a/register-op! "sparse_tensor.coiterate" {:parse parse-coiterate :print print-coiterate})
