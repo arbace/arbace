@@ -492,6 +492,12 @@
                          [i txt]))]
           (when (seq at) {:callee nm :at at}))))))
 
+(defn range-attr
+  "A constant_range attribute as a range attribute value (:range \"iN L, U\")."
+  [v]
+  (let [m (nth (resolve-alias v) 3) bw (long (int-value (or (:width m) (:bitWidth m))))]
+    (list :range (str "i" bw " " (ir/wrap-signed (int-value (:lower m)) bw) ", " (ir/wrap-signed (int-value (:upper m)) bw)))))
+
 (defn- param-attr
   "One MLIR parameter attribute (key, value) as an attribute value: :kw, (:kw v), [\"k\" \"v\"]."
   [k v]
@@ -1217,22 +1223,26 @@
 (defn call-intrinsic!
   "ModuleTranslation's createIntrinsicCall(builder, id, retTy, args) (IRBuilder's CreateIntrinsicWithoutFolding): the
   intrinsic of the enum `enum` declared for the call's type (an overloaded one's overload types matched from it, as
-  getOverloadedDeclaration's name gives them), the call; `ret` nil takes the intrinsic's own return type (Intrinsic::getType,
-  a non-overloaded intrinsic). Options as intrinsic-call!'s."
+  getOverloadedDeclaration's name gives them), the call; a non-overloaded intrinsic's return type is its own
+  (Intrinsic::getType), `ret` given or nil. Options as intrinsic-call!'s."
   [enum ret args & opts]
   (let [[nm e :as ie] (intr/intrinsic enum)
-        ret (or ret (if (:overloaded e) (fail (str "the overloaded intrinsic " nm " needs its return type")) (second (intr/fixed-type nm))))
+        ;; a non-overloaded intrinsic's declaration is its own type whatever the return type given (CreateIntrinsic's
+        ;; signature match only asserts)
+        ret (if (:overloaded e) (or ret (fail (str "the overloaded intrinsic " nm " needs its return type"))) (second (intr/fixed-type nm)))
         fty (list 'fn ret (mapv :t args))
         fname (if (:overloaded e)
                 (or (intr/overload-name nm fty) (refuse (str "the intrinsic " nm " called as " (pr-str fty) " (not its signature)")))
                 nm)]
     (apply intrinsic-call! ie [] ret args :fname fname opts)))
 
-(defn- convert-intrinsic-op!
+(defn convert-intrinsic-op!
   "The base llvmBuilder of LLVM_IntrOpBase (LLVMOpBase.td): createIntrinsicCall (the operand bundles, the immargs from their
   attributes, the overloaded results' and operands' types), then setAccessGroupsMetadata, setAliasScopeMetadata and
-  setTBAAMetadata, convertArgAndResultAttrs without the immargs, and the result."
-  [f e]
+  setTBAAMetadata, convertArgAndResultAttrs without the immargs, and the result. `more-ret` adds return attributes (a
+  builder's own code after the base one's, as setRangeRetAttrCode's range)."
+  ([f e] (convert-intrinsic-op! f e []))
+  ([f e more-ret]
   (let [[opds bundles] (op-bundles f (operand-values f))
         ipos (:immarg-positions e)
         imm (zipmap ipos (map #(immarg-constant (let [a (attr f (keyword %))] (if (some? a) a (fail (str "missing the immarg attribute " %))))) (:immarg-names e)))
@@ -1252,9 +1262,10 @@
                                   [(vec (for [i (range (count args))] (or (by-arg i) [])))
                                    (if (seq ra) (ir/attr-sort (param-attrs (first ra))) [])])
                                 [[] []])
+        ret-attrs (if (seq more-ret) (ir/attr-sort (into (vec ret-attrs) more-ret)) ret-attrs)
         v (intrinsic-call! (intr/intrinsic (:enum e)) tys ret args :arg-attrs arg-attrs :ret-attrs ret-attrs :bundles bundles
                            :md (when (or (:access-groups e) (:alias-analysis e)) (aa-attachments f)))]
-    (when (pos? nres) (set-result! f v))))
+    (when (pos? nres) (set-result! f v)))))
 
 (defn- convert-call-intrinsic!
   "convertCallLLVMIntrinsicOp (LLVMToLLVMIRTranslation.cpp): the intrinsic lookupIntrinsicID finds for the name, its declaration
@@ -1643,7 +1654,11 @@
         (#{"llvm.intr.dbg.value" "llvm.intr.dbg.declare" "llvm.intr.dbg.label"} nm) (convert-dbg-op! f)
         (= nm "llvm.call_intrinsic") (convert-call-intrinsic! f)
         :else (if-let [e (intr/op-entry nm)]
-                (if (= :base (:builder e)) (convert-intrinsic-op! f e) (convert-custom-intrinsic! f e))
+                (cond (= :base (:builder e)) (convert-intrinsic-op! f e)
+                      ;; a ported dialect's intrinsic op with a builder of its own: the dialect's namespace
+                      (dialect-namespaces (first (str/split nm #"\." 2)))
+                      ((requiring-resolve (symbol (name (dialect-namespaces (first (str/split nm #"\." 2)))) "convert-op!")) f)
+                      :else (convert-custom-intrinsic! f e))
                 (if-let [ns (dialect-namespaces (first (str/split nm #"\." 2)))]
                   ((requiring-resolve (symbol (name ns) "convert-op!")) f)
                   (refuse (str "the operation " nm))))))))

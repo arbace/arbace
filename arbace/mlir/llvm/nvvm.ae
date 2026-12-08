@@ -9,12 +9,18 @@
   intrinsic (arbace.mlir.llvm.intrinsics-td's builder-enum-prefixes)."
   (:require [arbace.mlir.llvm :as l]
             [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
+            [arbace.mlir.llvm.intrinsics :as intr]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; helpers
+
+(def ^:private shared-as "NVVMMemorySpace::Shared" 3)
+(def ^:private shared-cluster-as "NVVMMemorySpace::SharedCluster" 7)
+
+(defn- ptr-as ^long [v] (long (if (ir/ptr-type? (:t v)) (ir/ptr-as (:t v)) 0)))
 
 (defn- call!
   "createIntrinsicCall(builder, id, args) (ret nil: the intrinsic's own type) or (builder, id, retTy, args)."
@@ -27,6 +33,28 @@
   (if-let [a (l/attr f k)] (l/enum-str a) dflt))
 
 (defn- flag [f k] (l/flag? f k))
+
+(defn- bool-attr
+  "A DefaultValuedAttr<BoolAttr, dflt>."
+  [f k dflt]
+  (let [a (l/attr f k)] (if (nil? a) dflt (true? (l/resolve-alias a)))))
+
+(defn- scope-space
+  "The `_scope_X_space_Y` suffix of the mbarrier intrinsics: the scope attribute, the address's space (shared::cluster or
+  shared::cta)."
+  [f a]
+  (str "_scope_" (if (= "cluster" (enum f :scope "cta")) "cluster" "cta") "_space_" (if (= shared-cluster-as (ptr-as a)) "cluster" "cta")))
+
+(defn- to-shared
+  "castPtrToAddrSpace(Shared) of a generic pointer (isPtrInGenericSpace), else the pointer."
+  [a]
+  (if (= 0 (ptr-as a)) (l/cast! 'addrspacecast a (list 'ptr shared-as)) a))
+
+(defn- single-result!
+  "NVVM_SingleResultIntrinsicOp's llvmBuilder: the call, its value the result when the op has one."
+  [f enum args]
+  (let [v (call! enum (when (seq (l/op-results f)) (l/result-type f)) args)]
+    (when (seq (l/op-results f)) (l/set-result! f v))))
 
 (defn- opd
   "The operands by their names, from the op's ODS operand list `names` (an optional one nil when absent): the operands
@@ -42,9 +70,7 @@
           out))
       (zipmap names (concat vs (repeat nil))))))
 
-(defn- ptr-as ^long [v] (long (if (ir/ptr-type? (:t v)) (ir/ptr-as (:t v)) 0)))
 
-(def ^:private shared-as 3)
 
 (defn- i32 [n] (ir/c-int 'i32 n))
 (defn- i16 [n] (ir/c-int 'i16 n))
@@ -68,6 +94,69 @@
         field (zext-or-bitcast! field 'i64)
         field (l/binop! 'shl 'i64 field (i64 start) [])]
     (l/binop! 'or 'i64 result field [])))
+
+(defn- fneg!
+  "IRBuilder's CreateFNeg (no fast-math flags: NVVM's ops have none)."
+  [a]
+  (if (ir/constant? a)
+    (refuse "an NVVM op's folding fneg")
+    (l/emit! {:t (:t a) :form (fn [w] (list 'fneg (:t a) ((:v w) a)))})))
+
+(defn- scalarized-call!
+  "createScalarizedIntrinsicCall (NVVMToLLVMIRTranslation.cpp): an f32 or f64 vector's two lanes called one by one and
+  inserted into a poison vector; else the call."
+  [enum t args ret]
+  (if (and (ir/vec-type? t) (#{'float 'double} (ir/scalar-type t)))
+    (reduce (fn [acc i]
+              (let [lane (mapv #(l/emit! {:t (ir/scalar-type (:t %)) :form (fn [w] (list 'extractelement (l/tv w %) ['i32 ((:v w) (i32 i))]))}) args)
+                    r (call! enum ret lane)]
+                (l/emit! {:t (:t acc) :form (fn [w] (list 'insertelement (l/tv w acc) (l/tv w r) ['i32 ((:v w) (i32 i))]))})))
+            (ir/c-poison (list 'vector 2 (ir/scalar-type t))) [0 1])
+    (call! enum ret args)))
+
+(def ^:private rnd-index {"none" 0 "rn" 1 "rm" 2 "rp" 3 "rz" 4})
+
+(defn- arith-rnd
+  "A rounding mode RN..RZ (the verifier's), refused otherwise; `dflt` for NONE when the C++ table maps it (addf's RN)."
+  [rnd dflt what]
+  (cond (#{"rn" "rm" "rp" "rz"} rnd) rnd
+        (and dflt (= rnd "none")) dflt
+        :else (refuse (str "an NVVM " what " rounding " rnd))))
+
+(defn- lower-addf!
+  "AddFOp::lowerAddFToLLVMIR (NVVMToLLVMIRTranslation.cpp), shared by nvvm.addf and nvvm.subf."
+  [f lhs rhs]
+  (let [t (:t lhs) st (ir/scalar-type t) rnd (enum f :rnd "none") sat? (not= "none" (enum f :sat "none")) ftz (flag f :ftz)
+        add! #(scalarized-call! % t [lhs rhs] t)]
+    (l/set-result! f
+      (case st
+        half (if sat?
+               (add! (str "nvvm_add_rn" (when ftz "_ftz") "_sat_" (if (ir/vec-type? t) "v2f16" "f16")))
+               (l/binop! 'fadd t lhs rhs []))
+        bfloat (l/binop! 'fadd t lhs rhs [])
+        double (add! (str "nvvm_add_" (arith-rnd rnd "rn" "addf") "_d"))
+        float (add! (str "nvvm_add_" (arith-rnd rnd "rn" "addf") (when ftz "_ftz") (when sat? "_sat") "_f"))
+        (refuse (str "an NVVM addf of " (pr-str t)))))))
+
+(defn- lower-fma!
+  "FmaOp::lowerFmaToLLVMIR (NVVMToLLVMIRTranslation.cpp)."
+  [f]
+  (let [[a b c] (l/operand-values f) t (l/result-type f) st (ir/scalar-type t) vec? (ir/vec-type? t)
+        sat? (= "sat" (enum f :sat "none")) ftz (flag f :ftz) relu (flag f :relu) oob (flag f :oob)
+        fma! (fn [enum ret] (scalarized-call! enum t [a b c] ret))]
+    (l/set-result! f
+      (case st
+        half (if oob
+               (fma! (if relu "nvvm_fma_rn_oob_relu" "nvvm_fma_rn_oob") t)
+               (if (and sat? relu)
+                 (refuse "an NVVM fma with sat and relu")
+                 (fma! (str "nvvm_fma_rn" (when ftz "_ftz") (when sat? "_sat") (when relu "_relu") "_f16" (when vec? "x2")) t)))
+        bfloat (if oob
+                 (fma! (if relu "nvvm_fma_rn_oob_relu" "nvvm_fma_rn_oob") t)
+                 (fma! (str "nvvm_fma_rn" (when relu "_relu") "_bf16" (when vec? "x2")) t))
+        double (fma! (str "nvvm_fma_" (arith-rnd (enum f :rnd "none") nil "fma") "_d") st)
+        float (fma! (str "nvvm_fma_" (arith-rnd (enum f :rnd "none") nil "fma") (when ftz "_ftz") (when sat? "_sat") "_f") st)
+        (refuse (str "an NVVM fma of " (pr-str t)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the ops
@@ -114,4 +203,164 @@
       (call! (str "nvvm_tcgen05_dealloc_" (cg f)) (l/operand-values f))
       "nvvm.tcgen05.relinquish_alloc_permit"
       (call! (str "nvvm_tcgen05_relinq_alloc_permit_" (cg f)) [])
-      (refuse (str "the NVVM operation " nm " (its llvmBuilder not ported)")))))
+      ("nvvm.mbarrier.complete_tx" "nvvm.mbarrier.expect_tx")
+      (let [[a n] (l/operand-values f)]
+        (call! (str "nvvm_mbarrier_" (subs nm 14) "_scope_" (if (= "cluster" (enum f :scope "cta")) "cluster" "cta")
+                    "_space_" (if (= shared-cluster-as (ptr-as a)) "cluster" "cta"))
+               'void [a n]))
+      "nvvm.clusterlaunchcontrol.try.cancel"
+      (let [[sm mb] (l/operand-values f)]
+        (call! (if (flag f :multicast) "nvvm_clusterlaunchcontrol_try_cancel_async_multicast_shared"
+                   "nvvm_clusterlaunchcontrol_try_cancel_async_shared")
+               [sm mb]))
+      "nvvm.clusterlaunchcontrol.query.cancel"
+      (res! (call! (str "nvvm_clusterlaunchcontrol_query_cancel_"
+                        ({"is_canceled" "is_canceled" "get_first_cta_id_x" "get_first_ctaid_x" "get_first_cta_id_y" "get_first_ctaid_y"
+                          "get_first_cta_id_z" "get_first_ctaid_z"} (enum f :query_type nil)))
+                   (l/operand-values f)))
+      ;; NVVM_F32UnaryApproxOp's getIntrinsicIDAndArgs
+      ("nvvm.cos" "nvvm.sin" "nvvm.log2" "nvvm.ex2")
+      (let [ftz (flag f :ftz) rt (l/result-type f)]
+        (res! (call! (case nm
+                       "nvvm.cos" (if ftz "nvvm_cos_approx_ftz_f" "nvvm_cos_approx_f")
+                       "nvvm.sin" (if ftz "nvvm_sin_approx_ftz_f" "nvvm_sin_approx_f")
+                       "nvvm.log2" (if ftz "nvvm_lg2_approx_ftz_f" "nvvm_lg2_approx_f")
+                       "nvvm.ex2" (if ftz "nvvm_ex2_approx_ftz" "nvvm_ex2_approx"))
+                     rt (l/operand-values f))))
+      "nvvm.mbarrier.init"
+      (let [[a n] (l/operand-values f)]
+        (call! (if (= shared-as (ptr-as a)) "nvvm_mbarrier_init_shared" "nvvm_mbarrier_init") [a n]))
+      "nvvm.mbarrier.inval"
+      (let [[a] (l/operand-values f)]
+        (call! (if (= shared-as (ptr-as a)) "nvvm_mbarrier_inval_shared" "nvvm_mbarrier_inval") 'void [a]))
+      "nvvm.cp.async.mbarrier.arrive"
+      (let [[a] (l/operand-values f)]
+        (call! (str "nvvm_cp_async_mbarrier_arrive" (when (flag f :noinc) "_noinc") (when (= shared-as (ptr-as a)) "_shared"))
+               'void [a]))
+      "nvvm.prmt"
+      (let [vs (l/operand-values f)
+            [lo hi sel] (if (= 3 (count vs)) vs [(first vs) nil (second vs)])
+            mode (enum f :mode "default")
+            i (long ({"default" 0 "f4e" 1 "b4e" 2 "rc8" 3 "ecl" 4 "ecr" 5 "rc16" 6} mode))]
+        (res! (call! (if (zero? i) "nvvm_prmt" (str "nvvm_prmt_" mode)) (l/result-type f)
+                     (if (< i 3) [lo hi sel] [lo sel]))))
+      "nvvm.convert.float.to.tf32"
+      (let [rnd (enum f :rnd "none") sf (when (= "satfinite" (enum f :sat "none")) "_satfinite")
+            relu (when (and (flag f :relu) (not= rnd "rna")) "_relu")]
+        (when-not (#{"rn" "rz" "rna"} rnd) (refuse (str "an NVVM convert.float.to.tf32 rounding " rnd)))
+        (res! (call! (str "nvvm_f2tf32_" rnd relu sf) (l/operand-values f))))
+      "nvvm.cp.async.bulk.global.shared.cta"
+      (let [{d :dstMem sm :srcMem n :size h :l2CacheHint bm :byteMask} (opd f [:dstMem :srcMem :size :l2CacheHint :byteMask])
+            args [d sm n (or h (i64 0)) (i1 h)]]
+        (if bm
+          (call! "nvvm_cp_async_bulk_shared_cta_to_global_bytemask" (conj args bm))
+          (call! "nvvm_cp_async_bulk_shared_cta_to_global" args)))
+      "nvvm.cp.async.bulk.shared.cluster.global"
+      (let [{d :dstMem sm :srcMem mb :mbar n :size mc :multicastMask h :l2CacheHint}
+            (opd f [:dstMem :srcMem :mbar :size :multicastMask :l2CacheHint])
+            cta? (= shared-as (ptr-as d))]
+        (call! (if cta? "nvvm_cp_async_bulk_global_to_shared_cta" "nvvm_cp_async_bulk_global_to_shared_cluster")
+               (vec (concat [d mb sm n] (when-not cta? [(or mc (i16 0))]) [(or h (i64 0))] (when-not cta? [(i1 mc)]) [(i1 h)]))))
+      "nvvm.cp.async.bulk.shared.cluster.shared.cta"
+      (let [[d sm mb n] (l/operand-values f)]
+        (call! "nvvm_cp_async_bulk_shared_cta_to_cluster" [d mb sm n]))
+      "nvvm.prefetch"
+      (let [[a] (l/operand-values f)
+            args [(if (flag f :in_param_space) (l/cast! 'addrspacecast a '(ptr 101)) a)]
+            lvl (some-> (l/attr f :cacheLevel) l/enum-str)
+            ev (some-> (l/attr f :evictPriority) l/enum-str)
+            as (ptr-as a)]
+        (call! (cond
+                 (flag f :tensormap) "nvvm_prefetch_tensormap"
+                 (and (flag f :uniform) (= lvl "L1")) "nvvm_prefetchu_L1"
+                 (and ev (= lvl "L2")) (case ev "evict_last" "nvvm_prefetch_global_L2_evict_last"
+                                         "evict_normal" "nvvm_prefetch_global_L2_evict_normal"
+                                         (refuse (str "an NVVM prefetch eviction priority " ev)))
+                 :else (str "nvvm_prefetch_" (case as 0 "" 1 "global_" 5 "local_" (refuse (str "an NVVM prefetch in address space " as))) lvl))
+               'void args))
+      "nvvm.addf" (let [[x y] (l/operand-values f)] (lower-addf! f x y))
+      "nvvm.subf" (let [[x y] (l/operand-values f)] (lower-addf! f x (fneg! y)))
+      "nvvm.fma" (lower-fma! f)
+      "nvvm.barrier"
+      (let [{id :barrierId n :numberOfThreads} (opd f [:barrierId :numberOfThreads])
+            al (bool-attr f :aligned true)]
+        (call! (str "nvvm_barrier_cta_sync" (when al "_aligned") (if n "_count" "_all")) 'void (if n [(or id (i32 0)) n] [(or id (i32 0))])))
+      "nvvm.barrier.arrive"
+      (let [vs (l/operand-values f) [id n] (if (= 2 (count vs)) vs [nil (first vs)])]
+        (call! (if (bool-attr f :aligned true) "nvvm_barrier_cta_arrive_aligned_count" "nvvm_barrier_cta_arrive_count") 'void
+               [(or id (i32 0)) n]))
+      "nvvm.barrier.reduction"
+      (let [vs (l/operand-values f) [id p] (if (= 2 (count vs)) vs [nil (first vs)])
+            c (if (ir/constant? p)
+                (ir/fold-icmp "ne" p (i32 0))
+                (l/emit! {:t 'i1 :form (fn [w] (list 'icmp :ne 'i32 ((:v w) p) ((:v w) (i32 0))))}))
+            r (call! (str "nvvm_barrier_cta_red_" (enum f :reductionOp nil) (when (bool-attr f :aligned true) "_aligned") "_all")
+                     [(or id (i32 0)) c])]
+        (res! (l/cast! 'zext r 'i32)))
+      "nvvm.fence.sc.cluster" (call! "nvvm_fence_sc_cluster" [])
+      "nvvm.fence.mbarrier.init" (call! "nvvm_fence_mbarrier_init_release_cluster" [])
+      "nvvm.fence.sync_restrict"
+      (call! (if (= "acquire" (enum f :order nil)) "nvvm_fence_acquire_sync_restrict_space_cluster_scope_cluster"
+                 "nvvm_fence_release_sync_restrict_space_cta_scope_cluster") [])
+      "nvvm.fence.proxy.sync_restrict"
+      (call! (if (= "acquire" (enum f :order nil)) "nvvm_fence_proxy_async_generic_acquire_sync_restrict_space_cluster_scope_cluster"
+                 "nvvm_fence_proxy_async_generic_release_sync_restrict_space_cta_scope_cluster") [])
+      "nvvm.fence.proxy"
+      (call! (case (enum f :kind nil)
+               "alias" "nvvm_fence_proxy_alias"
+               "async" "nvvm_fence_proxy_async"
+               "async.global" "nvvm_fence_proxy_async_global"
+               "async.shared" (if (= "cta" (enum f :space nil)) "nvvm_fence_proxy_async_shared_cta" "nvvm_fence_proxy_async_shared_cluster")
+               (refuse (str "an NVVM fence.proxy kind " (enum f :kind nil))))
+             [])
+      ("nvvm.fence.proxy.acquire" "nvvm.fence.proxy.release")
+      (let [rel (= nm "nvvm.fence.proxy.release")]
+        (when-not (and (= "generic" (enum f :fromProxy "generic")) (= "tensormap" (enum f :toProxy "tensormap")))
+          (refuse "an NVVM fence.proxy between other proxies"))
+        (call! (str "nvvm_fence_proxy_tensormap_generic_" (if rel "release" "acquire") "_" (enum f :scope nil))
+               (if rel [] (vec (l/operand-values f)))))
+      ("nvvm.mbarrier.arrive.nocomplete" "nvvm.mbarrier.arrive_drop.nocomplete")
+      (let [[a n] (l/operand-values f)]
+        (res! (call! (str "nvvm_mbarrier_" (if (= nm "nvvm.mbarrier.arrive.nocomplete") "arrive" "arrive_drop") "_noComplete"
+                          (when (= shared-as (ptr-as a)) "_shared"))
+                     (l/result-type f) [a n])))
+      ("nvvm.mbarrier.arrive" "nvvm.mbarrier.arrive_drop")
+      (let [[a n] (l/operand-values f)
+            id (str "nvvm_mbarrier_" (subs nm 14) (when (bool-attr f :relaxed false) "_relaxed") (scope-space f a))
+            mb (to-shared a)]
+        (if (and (nil? n) (= id "nvvm_mbarrier_arrive_scope_cta_space_cta"))
+          (single-result! f "nvvm_mbarrier_arrive_shared" [mb])
+          (single-result! f id [mb (or n (i32 1))])))
+      ("nvvm.mbarrier.arrive.expect_tx" "nvvm.mbarrier.arrive_drop.expect_tx")
+      (let [[a n] (l/operand-values f)
+            id (str "nvvm_mbarrier_" (str/replace (subs nm 14) "." "_") (when (bool-attr f :relaxed false) "_relaxed") (scope-space f a))
+            v (call! id [(to-shared a) n])]
+        (when (seq (l/op-results f)) (l/set-result! f v)))
+      "nvvm.mbarrier.try_wait"
+      (let [[a s t] (l/operand-values f)]
+        (single-result! f (str "nvvm_mbarrier_try_wait" (when (= 'i32 (:t s)) "_parity") (when t "_tl")
+                               (when (bool-attr f :relaxed false) "_relaxed")
+                               "_scope_" (if (= "cluster" (enum f :scope "cta")) "cluster" "cta") "_space_cta")
+                        (if t [(to-shared a) s t] [(to-shared a) s])))
+      "nvvm.sqrt.approx"
+      (res! (call! (if (flag f :ftz) "nvvm_sqrt_approx_ftz_f" "nvvm_sqrt_approx_f") (l/result-type f) (l/operand-values f)))
+      ("nvvm.sqrt" "nvvm.divf")
+      (let [rt (l/result-type f) ftz (flag f :ftz) rnd (enum f :rnd "none") op (subs nm 5)
+            sfx (if (= rt 'float) (if ftz "_ftz_f" "_f") "_d")]
+        (res! (call! (cond
+                       (and (= nm "nvvm.divf") (flag f :approx)) (if ftz "nvvm_div_approx_ftz_f" "nvvm_div_approx_f")
+                       (and (= nm "nvvm.divf") (flag f :full)) (if ftz "nvvm_div_full_ftz" "nvvm_div_full")
+                       (#{"rn" "rm" "rp" "rz"} rnd) (str "nvvm_" (if (= op "divf") "div" op) "_" rnd sfx)
+                       :else (refuse (str "an NVVM " op " rounding " rnd)))
+                     rt (l/operand-values f))))
+      "nvvm.mbarrier.test.wait"
+      (let [[a s] (l/operand-values f)
+            par (= 'i32 (:t s))
+            a (to-shared a)]
+        (res! (call! (str "nvvm_mbarrier_test_wait" (when par "_parity") (when (bool-attr f :relaxed false) "_relaxed")
+                          "_scope_" (if (= "cluster" (enum f :scope "cta")) "cluster" "cta") "_space_cta")
+                     'i1 [a s])))
+      (if (and (str/starts-with? nm "nvvm.read.ptx.sreg.") (intr/op-entry nm))
+        ;; NVVM_PureSpecialRangeableRegisterOp: baseLlvmBuilder, setRangeRetAttrCode, baseLlvmBuilderCoda
+        (l/convert-intrinsic-op! f (intr/op-entry nm) (if-let [r (l/attr f :range)] [(l/range-attr r)] []))
+        (refuse (str "the NVVM operation " nm " (its llvmBuilder not ported)"))))))
