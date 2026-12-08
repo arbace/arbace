@@ -85,7 +85,7 @@ arbace_crop_paths=(
   # MLIR (doc/mlir/MLIR-SURVEY.md §12.2, MLS21 (a), queue 631): repr/mlir, the crop's namespaces (arbace.mlir.*: ODS, lit, later the
   # verifier and m2g), the shared FileCheck (arbace.filecheck, MLS8 (a): crop-only while only the crops require it), mliri's Go forms
   # (ML8) and the scripts' libraries; mlir/ and test/mlir/ are outside every key already
-  arbace/repr/mlir.ae 'arbace/repr/mlir/*' 'arbace/mlir/*' arbace/filecheck.ae go/arbace/mliri.ae 'go/arbace/mliri/*'
+  arbace/repr/mlir.ae 'arbace/repr/mlir/*' 'arbace/mlir/*' arbace/filecheck.ae 'arbace/filecheck/*' go/arbace/mliri.ae 'go/arbace/mliri/*'
   'bin/lib/repr-mlir/*' 'bin/lib/mliri/*'
 )
 # W-P3 (a) (doc/W-WINDOW.md, PYS30 (a)'s reason): the embedded crops' Go forms, which c2j's compilation of the namespaces never

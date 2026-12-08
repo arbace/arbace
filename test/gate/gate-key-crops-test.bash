@@ -55,7 +55,7 @@ arbace/asm/riscv64/decode.ae arbace/asm/riscv64/print.ae arbace/asm/riscv64/deco
 arbace/asm/riscv64/link.ae arbace/asm/riscv64/linkview.ae arbace/asm/riscv64/lldcheck.ae
 arbace/asm/riscv64/obj.ae arbace/asm/riscv64/objcheck.ae arbace/asm/riscv64/dgen.ae arbace/asm/riscv64/eval.ae
 arbace/repr/jvm.ae arbace/repr/jvm/full.ae arbace/repr/jvm/symbolic.ae arbace/repr/jvm/assemble.ae arbace/repr/jvm/checks.ae arbace/repr/jvm/mutants.ae arbace/jvm/x.ae
-arbace/repr/mlir.ae arbace/repr/mlir/lex.ae arbace/mlir/ods.ae arbace/mlir/lit.ae arbace/filecheck.ae go/arbace/mliri.ae go/arbace/mliri/x.ae
+arbace/repr/mlir.ae arbace/repr/mlir/lex.ae arbace/mlir/ods.ae arbace/mlir/lit.ae arbace/filecheck.ae arbace/filecheck/regex.ae go/arbace/mliri.ae go/arbace/mliri/x.ae
 bin/lib/repr-mlir/x bin/lib/mliri/x mlir/ods.edn test/mlir/corpora.edn"
 kept="go/arbace/ci.ae go/arbace/ci/expr.ae go/arbace/cinterp.ae go/arbace/cinterp/natives.ae go/arbace/crt.ae go/arbace/crt/mem.ae
 arbace/c.ae arbace/c/build.ae arbace/c/cinterp.ae arbace/repr/c.ae arbace/repr/c/lex.ae arbace/lang/CInterp.ae
