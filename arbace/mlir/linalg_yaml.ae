@@ -1,0 +1,972 @@
+(ns arbace.mlir.linalg-yaml
+  "A port of mlir-linalg-ods-yaml-gen (mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp at the pin
+  llvmorg-23.1.5, Apache-2.0 WITH LLVM-exception; doc/mlir/MLIR-SURVEY.md MLS17 (a), doc/mlir/LINALG-YAML.md): Linalg's
+  named structured ops, written as YAML by the Python OpDSL (mlir/include/mlir/Dialect/Linalg/IR/
+  LinalgNamedStructuredOps.yaml), turned into the ODS text the build includes (`-o-ods-decl`,
+  LinalgNamedStructuredOps.yamlgen.td) and the C++ bodies (`-o-impl`, LinalgNamedStructuredOps.yamlgen.cpp.inc), byte for
+  byte as the C++ tool writes them: its templates verbatim (`raw-templates`, held to the pinned source by
+  `check-templates`), llvm::formatv's parse of a format string (llvm/lib/Support/FormatVariadic.cpp), YAMLTraits' mapping
+  of the documents into the tool's structs (required and optional keys, `<none>`, unknown keys, the enums, int64's
+  getAsSignedInteger), over arbace.mlir.yaml's reader of the YAML subset. Affine maps are parsed and printed as MLIR's
+  AffineParser and AsmPrinter do for the expressions the file uses (dims, symbols, integer constants, +, -, *, with
+  AffineExpr's construction-time simplifications simplifyAdd and simplifyMul); floordiv, ceildiv, mod and SSA ids are
+  refused with a message. `-main` is the tool's command line and bin/repr-mlir ods linalg-yaml's verbs."
+  (:require [arbace.mlir.yaml :as yaml]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm::formatv (llvm/lib/Support/FormatVariadic.cpp: splitLiteralAndReplacement, parseReplacementItem), the
+;; arguments already strings as the tool's are (std::string, StringRef, integers; std::optional<std::string> printed
+;; by raw_ostream's operator<<: the value, or "None").
+
+(defn- parse-replacement
+  "parseReplacementItem of SPEC (the text between the braces): [index] or nil (an invalid item, dropped). The tool
+  uses no layout and no options; one would be refused."
+  [^String spec]
+  (let [rep (.trim (str/replace spec #"^[{}]+|[{}]+$" ""))
+        m (re-matches #"(?s)(\d*)\s*(.*)" rep)
+        idx (second m)
+        more (nth m 2)]
+    (when-not (= "" more)
+      (throw (ex-info (str "formatv: the replacement {" spec "} has a layout or options, which the port does not take") {})))
+    [(if (= "" idx) nil (Long/parseLong idx))]))
+
+(defn formatv
+  "llvm::formatv(FMT, ARGS...) as a string."
+  ^String [^String fmt & args]
+  (let [args (vec args) sb (StringBuilder.) auto (volatile! 0)]
+    (loop [f fmt]
+      (when-not (= "" f)
+        (if (not= \{ (.charAt f 0))
+          (let [bo (.indexOf f "{")]
+            (if (neg? bo) (.append sb f) (do (.append sb (subs f 0 bo)) (recur (subs f bo)))))
+          (let [nb (loop [i 0] (if (and (< i (.length f)) (= \{ (.charAt f i))) (recur (inc i)) i))]
+            (if (> nb 1)
+              (let [esc (quot nb 2)] (.append sb (subs f 0 esc)) (recur (subs f (* 2 esc))))
+              (let [bc (.indexOf f "}")]
+                (if (neg? bc)
+                  (.append sb "Unterminated brace sequence. Escape with {{ for a literal brace.")
+                  (let [bo2 (.indexOf f "{" 1)]
+                    (if (and (>= bo2 0) (< bo2 bc))
+                      (do (.append sb (subs f 0 bo2)) (recur (subs f bo2)))
+                      (let [spec (subs f 1 bc)
+                            [idx] (parse-replacement spec)
+                            idx (or idx (let [i @auto] (vswap! auto inc) i))]
+                        (if (< idx (count args)) (.append sb (str (nth args idx))) (.append sb spec))
+                        (recur (subs f (inc bc)))))))))))))
+    (str sb)))
+
+(defn- opt-str
+  "raw_ostream's operator<< of a std::optional<std::string>."
+  [x] (if (nil? x) "None" x))
+
+(defn- interleave-str ^String [xs ^String sep] (str/join sep xs))
+
+(defn- cpp-trim
+  "StringRef::trim(): the blanks \" \\t\\n\\v\\f\\r\" off both ends."
+  ^String [^String s]
+  (let [ws? (fn [c] (#{\space \tab \newline \u000B \formfeed \return} c))
+        n (.length s)
+        b (loop [i 0] (if (and (< i n) (ws? (.charAt s i))) (recur (inc i)) i))
+        e (loop [i n] (if (and (> i b) (ws? (.charAt s (dec i)))) (recur (dec i)) i))]
+    (subs s b e)))
+
+(defn- split-first
+  "StringRef::split(SEP): [before after], [s \"\"] when SEP is absent."
+  [^String s ^String sep]
+  (let [i (.indexOf s sep)] (if (neg? i) [s ""] [(subs s 0 i) (subs s (+ i (.length sep)))])))
+
+(def ^:private raw-templates
+  "Every raw string literal of mlir-linalg-ods-yaml-gen.cpp at the pin, in source order: [C++ name, line, text]. Copied
+  verbatim; `check-templates` compares them with the pinned source's, byte for byte."
+  [
+   ["exprFormat" 380
+"llvm::cast<AffineMapAttr>(mlir::parseAttribute(\"{0}\", {1})).getValue()"]
+   ["bannerFormat" 489
+"
+//===----------------------------------------------------------------------===//
+// {0}
+//===----------------------------------------------------------------------===//
+"]
+   ["structuredOpOdsHeaderFormat" 510
+"
+//===----------------------------------------------------------------------===//
+// Op definition for {0}
+//===----------------------------------------------------------------------===//
+
+def {0} : LinalgStructuredBase_Op<\"{1}\", !listconcat([AttrSizedOperandSegments],
+  /*extraInterfaces=*/[{2}])> {
+    {3}
+    let arguments = (ins
+      Variadic<AnyType>:$inputs,
+      Variadic<AnyShaped>:$outputs{4}
+    );
+    let results = (outs Variadic<AnyRankedTensor>:$result_tensors);
+    let regions = (region AnyRegion:$region);
+
+    let skipDefaultBuilders = 1;
+    let builders = [
+      OpBuilder<
+      (ins \"ValueRange\":$inputs, \"ValueRange\":$outputs,
+            CArg<\"ArrayRef<NamedAttribute>\", \"{{}\">:$attributes),
+      [{{
+        buildStructuredOp($_builder, $_state, std::nullopt, inputs, outputs,
+          attributes, {0}::getRegionBuilder());
+      }]>,
+      OpBuilder<
+      (ins \"TypeRange\":$resultTensorTypes, \"ValueRange\":$inputs,
+            \"ValueRange\":$outputs,
+            CArg<\"ArrayRef<NamedAttribute>\", \"{{}\">:$attributes),
+      [{{
+        buildStructuredOp($_builder, $_state, resultTensorTypes,
+          inputs, outputs, attributes, {0}::getRegionBuilder());
+      }]>,
+      OpBuilder<
+      (ins \"TypeRange\":$resultTensorTypes, \"ValueRange\":$operands,
+            CArg<\"ArrayRef<NamedAttribute>\", \"{{}\">:$attributes),
+      [{{
+        $_state.addOperands(operands);
+        $_state.addAttributes(attributes);
+        $_state.addTypes(resultTensorTypes);
+        (void)$_state.addRegion();
+      }]>
+      {5}
+    ];
+    let hasCustomAssemblyFormat = 1;
+    let hasFolder = 1;
+    {6}
+
+    let extraClassDeclaration = structuredOpsBaseDecls # [{{
+      // Auto-generated.
+      SmallVector<utils::IteratorType> getIteratorTypesArray();
+      ArrayAttr getIndexingMaps();
+      static void regionBuilder(ImplicitLocOpBuilder &b,
+                                Block &block, ArrayRef<NamedAttribute> attrs,
+                                function_ref<InFlightDiagnostic()> emitError);
+      static std::function<void(ImplicitLocOpBuilder &,
+                                Block &, ArrayRef<NamedAttribute>, function_ref<InFlightDiagnostic()> emitError)>
+      getRegionBuilder() {{
+        return regionBuilder;
+      }
+
+      ::mlir::MutableOperandRange getDpsInitsMutable() {{
+        return getOutputsMutable();
+      }
+
+      // Generic methods.
+      static unsigned getNumRegionArgs();
+      std::string getLibraryCallName();
+      {7}
+    }];
+}
+"]
+   ["structuredOpBuilderFormat" 586
+"
+  , OpBuilder<
+  (ins \"TypeRange\":$resultTensorTypes, \"ValueRange\":$inputs,
+       \"ValueRange\":$outputs, {1},
+       CArg<\"ArrayRef<NamedAttribute>\", \"{{}\">:$attributes),
+  [{{
+    {2}
+    buildStructuredOp($_builder, $_state, resultTensorTypes, inputs, outputs,
+      attributes, {0}::getRegionBuilder());
+  }]>
+"]
+   ["structuredOpIteratorTypesFormat" 602
+"
+SmallVector<utils::IteratorType> {0}::getIteratorTypesArray() {{
+  return SmallVector<utils::IteratorType>{{ {1} };
+}
+"]
+   ["rankPolyStructuredOpIteratorTypesFormat" 612
+"
+SmallVector<utils::IteratorType> {0}::getIteratorTypesArray() {{
+  int64_t rank = getRank(getDpsInitOperand(0));
+  return SmallVector<utils::IteratorType>(rank, utils::IteratorType::parallel);
+}
+"]
+   ["structuredOpIndexingMapsFormat" 623
+"
+ArrayAttr {0}::getIndexingMaps() {{
+  static const char memoizeAttr[] = \"linalg.memoized_indexing_maps\";
+  ArrayAttr cached = getOperation()->getAttrOfType<ArrayAttr>(memoizeAttr);
+  if (cached)
+    return cached;
+
+  MLIRContext *context = getContext();
+  auto symbolBindings = getSymbolBindings(*this);
+  SmallVector<AffineMap> maps;
+  {1}
+  cached = Builder(context).getAffineMapArrayAttr(maps);
+  getOperation()->setAttr(memoizeAttr, cached);
+  return cached;
+}
+"]
+   ["rankPolyStructuredOpIndexingMapsFormat" 642
+"
+ArrayAttr {0}::getIndexingMaps() {{
+  MLIRContext *context = getContext();
+  AffineMap scalarMap = AffineMap::get(getNumParallelLoops(), 0, context);
+  AffineMap tensorMap = AffineMap::getMultiDimIdentityMap(
+    getNumParallelLoops(), context);
+  SmallVector<AffineMap> indexingMaps;
+  for (OpOperand &opOperand : getOperation()->getOpOperands())
+    indexingMaps.push_back(getRank(&opOperand) == 0 ? scalarMap : tensorMap);
+  return Builder(getContext()).getAffineMapArrayAttr(indexingMaps);
+}
+"]
+   ["structuredOpFoldersFormat" 658
+"
+LogicalResult {0}::fold(FoldAdaptor,
+                        SmallVectorImpl<OpFoldResult> &) {{
+  return memref::foldMemRefCast(*this);
+}
+void {0}::getEffects(SmallVectorImpl<
+    SideEffects::EffectInstance<MemoryEffects::Effect> >&effects) {{
+      if (hasPureTensorSemantics()) return;
+      getGenericEffectsImpl(effects, cast<LinalgOp>(getOperation()));
+}
+Speculation::Speculatability {0}::getSpeculatability() {{
+  return getGenericSpeculatabilityImpl(cast<LinalgOp>(getOperation()));
+}
+"]
+   ["structuredOpParserFormat" 676
+"
+ParseResult {0}::parse(OpAsmParser &parser, OperationState &result) {{
+  return ::parseNamedStructuredOp(parser, result,
+    {0}::getNumRegionArgs(), {0}::getRegionBuilder());
+}
+void {0}::print(OpAsmPrinter &p) {{
+  SmallVector<StringRef, 3> elidedAttrs = {{\"operandSegmentSizes\",
+                                           \"linalg.memoized_indexing_maps\"};
+  ::printNamedStructuredOp(p, getOperation(), getInputs(), getOutputs(),
+                           elidedAttrs);
+}
+"]
+   ["structuredOpDocFmt" 703
+"
+  let summary = [{{{0}}];
+  let description = [{{{1}}];
+"]
+   ["attrMethods" 768
+"
+        bool hasDynamicIndexingMaps();
+        LogicalResult verifyIndexingMapRequiredAttributes();
+      "]
+   ["structuredOpSymbolBindingsFormat" 849
+"
+static SmallVector<AffineExpr> getSymbolBindings({0} self) {
+  MLIRContext *context = self.getContext();
+  SmallVector<AffineExpr> exprs;
+{1}
+  return exprs;
+}
+"]
+   ["structuredOpAccessAttrFormat" 869
+"
+int64_t cst{1} = self.get{0}().getValues<int64_t>()[{2}];
+exprs.push_back(getAffineConstantExpr(cst{1}, context));
+"]
+   ["structuredOpGetNumRegionArgsFormat" 947
+"
+unsigned {0}::getNumRegionArgs() {{ return {1}; }
+"]
+   ["structuredOpGetLibraryCallFormat" 958
+"
+std::string {0}::getLibraryCallName() {{
+  return generateLibraryCallName(getOperation());
+}
+"]
+   ["attrFmt" 978
+"
+if (auto attr = op->getAttrOfType<DenseElementsAttr>(\"{0}\")) {{
+  if (!attr.getType().getElementType().isInteger(64))
+    return op->emitError(\"incorrect element type for index attribute '{0}'\");
+  if (attr.getType().getShape() != ArrayRef<int64_t>{{ {1} })
+    return op->emitError(\"incorrect shape for index attribute '{0}'\");
+}
+"]
+   ["structuredOpVerifyIndexingMapRequiredAttributes" 993
+"
+bool {0}::hasDynamicIndexingMaps() {{ return true; }
+LogicalResult {0}::verifyIndexingMapRequiredAttributes() {{
+  Operation *op = getOperation();
+  {1}
+  return success();
+}
+"]
+   ["structuredOpRegionBuilderFormat" 1012
+"
+void {0}::regionBuilder(ImplicitLocOpBuilder &b,
+                        Block &block, ArrayRef<NamedAttribute> attrs,
+                        function_ref<InFlightDiagnostic()> emitError) {{
+  assert({1} > 0 && block.getNumArguments() == {1} &&
+         \"{0} regionBuilder expects {1} (>=0) args\");
+  RegionBuilderHelper helper(b, block);
+  SmallVector<Value> yields;
+  {2}
+  {3}
+  helper.yieldOutputs(yields);
+}
+"]
+   ["attrDef" 1038
+"
+  {0} {1}Val = {0}::{2};
+  auto {1}Iter = llvm::find_if(attrs, [&](const NamedAttribute &attr) {{
+                                return attr.getName() == \"{1}\"; });
+  if ({1}Iter != attrs.end()) {{
+    if (auto attr = llvm::dyn_cast<{0}Attr>({1}Iter->getValue()))
+      {1}Val = attr.getValue();
+  }
+"]
+   ["constantStmtFormat" 1081
+"Value {0} = helper.constant(\"{1}\");"]
+   ["buildFnStmtFormat" 1142
+"
+              Value {0} = helper.build{1}({2}, {3}, emitError);
+              if (!{0})
+                return;
+              "]
+   ])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Affine maps: mlir::parseAttribute of an `affine_map<...>` (mlir/lib/AsmParser/AffineParser.cpp), the expressions
+;; built as AffineExpr's operators build them (mlir/lib/IR/AffineExpr.cpp: simplifyAdd, simplifyMul,
+;; orderCommutativeArgs), printed as AsmPrinter::Impl::printAffineMap and printAffineExprInternal print them
+;; (mlir/lib/IR/AsmPrinter.cpp). An expression: [:dim i], [:sym i], [:const n], [:add l r], [:mul l r]; MLIR's uniquing
+;; makes equal expressions identical, Clojure's = compares them by value. floordiv, ceildiv and mod (simplifyAdd's
+;; rules that need them never fire without them) and SSA ids are refused.
+
+(defn- sym-or-const? [e]
+  (case (first e) :sym true :const true :dim false (and (sym-or-const? (nth e 1)) (sym-or-const? (nth e 2)))))
+
+(defn- const-of [e] (when (= :const (first e)) (nth e 1)))
+
+(defn- order-commutative
+  "orderCommutativeArgs: symbols by position, dims by position, a dim before a symbol, else as given."
+  [a b]
+  (let [ka (first a) kb (first b)]
+    (cond (and (= :sym ka) (= :sym kb)) (if (< (long (nth a 1)) (long (nth b 1))) [a b] [b a])
+          (and (= :dim ka) (= :dim kb)) (if (< (long (nth a 1)) (long (nth b 1))) [a b] [b a])
+          (and (= :dim ka) (= :sym kb)) [a b]
+          (and (= :sym ka) (= :dim kb)) [b a]
+          :else [a b])))
+
+(declare a-add a-mul)
+
+(defn- checked [f x y] (try (f x y) (catch ArithmeticException _ nil)))
+
+(defn- simplify-add [lhs rhs]
+  (let [lc (const-of lhs) rc (const-of rhs)]
+    (cond
+      (and lc rc) (when-let [s (checked #(Math/addExact (long %1) (long %2)) lc rc)] [:const s])
+      (or lc (and (sym-or-const? lhs) (not (sym-or-const? rhs)))) (a-add rhs lhs)
+      (and rc (zero? (long rc))) lhs
+      (and rc (= :add (first lhs)) (const-of (nth lhs 2)))
+      (a-add (nth lhs 1) [:const (+ (long (const-of (nth lhs 2))) (long rc))])
+      :else
+      (let [[l-c first-e] (if (and (= :mul (first lhs)) (const-of (nth lhs 2))) [(const-of (nth lhs 2)) (nth lhs 1)] [1 lhs])
+            [r-c second-e] (if (and (= :mul (first rhs)) (const-of (nth rhs 2))) [(const-of (nth rhs 2)) (nth rhs 1)] [1 rhs])]
+        (cond
+          (= first-e second-e) [:mul first-e [:const (+ (long l-c) (long r-c))]]
+          (and (= :add (first lhs)) (const-of (nth lhs 2))) (a-add (a-add (nth lhs 1) rhs) (nth lhs 2))
+          ;; the remaining rules rewrite `expr - q * (expr floordiv q)` and need a floordiv: none here
+          :else nil)))))
+
+(defn- a-add [l r]
+  (or (simplify-add l r) (let [[a b] (order-commutative l r)] [:add a b])))
+
+(defn- simplify-mul [lhs rhs]
+  (let [lc (const-of lhs) rc (const-of rhs)]
+    (cond
+      (and lc rc) (when-let [p (checked #(Math/multiplyExact (long %1) (long %2)) lc rc)] [:const p])
+      (and (not (sym-or-const? lhs)) (not (sym-or-const? rhs))) nil
+      (or (not (sym-or-const? rhs)) lc) (a-mul rhs lhs)
+      (and rc (= 1 rc)) lhs
+      (and rc (= 0 rc)) rhs
+      (and rc (= :mul (first lhs)) (const-of (nth lhs 2)))
+      (a-mul (nth lhs 1) [:const (* (long (const-of (nth lhs 2))) (long rc))])
+      (and (= :mul (first lhs)) (const-of (nth lhs 2))) (a-mul (a-mul (nth lhs 1) rhs) (nth lhs 2))
+      :else nil)))
+
+(defn- a-mul [l r]
+  (or (simplify-mul l r) (let [[a b] (order-commutative l r)] [:mul a b])))
+
+(defn- a-tokens
+  "MLIR's lexer over an attribute's text, the tokens an affine map takes: [kind text]."
+  [^String s]
+  (let [n (.length s)]
+    (loop [i 0 acc []]
+      (if (>= i n)
+        acc
+        (let [c (.charAt s i)]
+          (cond
+            (Character/isWhitespace c) (recur (inc i) acc)
+            (and (= c \-) (< (inc i) n) (= \> (.charAt s (inc i)))) (recur (+ i 2) (conj acc [:arrow "->"]))
+            (#{\( \) \[ \] \< \> \, \+ \- \*} c) (recur (inc i) (conj acc [:punct (str c)]))
+            (Character/isDigit c)
+            (let [e (long (loop [j i] (if (and (< j n) (Character/isDigit (.charAt s j))) (recur (inc j)) j)))]
+              (when (and (< e n) (#{\x \X} (.charAt s e))) (throw (ex-info "a hexadecimal integer in an affine map" {:affine true})))
+              (recur e (conj acc [:int (subs s i e)])))
+            (or (Character/isLetter c) (= c \_))
+            (let [e (long (loop [j i] (if (and (< j n) (let [d (.charAt s j)] (or (Character/isLetterOrDigit d) (#{\_ \$ \.} d)))) (recur (inc j)) j)))]
+              (recur e (conj acc [:id (subs s i e)])))
+            :else (throw (ex-info (str "the character " (pr-str (str c)) " in an affine map") {:affine true}))))))))
+
+(defn parse-affine-map
+  "mlir::parseAttribute(TEXT) for an AffineMapAttr: {:dims n :syms n :results [expr ...]}; throws ex-info {:affine true}
+  where MLIR's parser would fail or where the text leaves the port's subset."
+  [^String text]
+  (let [toks (a-tokens text)
+        pos (volatile! 0)
+        peek (fn [] (nth toks @pos nil))
+        bad (fn [msg] (throw (ex-info msg {:affine true})))
+        expect (fn [t] (let [[_ x] (peek)] (if (= x t) (vswap! pos inc) (bad (str "expected '" t "'")))))
+        ids (fn [open close]
+              (expect open)
+              (loop [acc []]
+                (let [[k x] (peek)]
+                  (cond (= x close) (do (vswap! pos inc) acc)
+                        (= k :id) (do (vswap! pos inc)
+                                      (let [[_ y] (peek)] (when (= y ",") (vswap! pos inc)))
+                                      (recur (conj acc x)))
+                        :else (bad "expected bare identifier")))))]
+    (let [[k x] (peek)]
+      (when-not (and (= k :id) (= x "affine_map")) (bad "not an affine_map attribute"))
+      (vswap! pos inc)
+      (expect "<")
+      (let [dims (ids "(" ")")
+            syms (if (= "[" (second (peek))) (ids "[" "]") [])
+            names (concat (map-indexed (fn [i d] [d [:dim i]]) dims) (map-indexed (fn [i s] [s [:sym i]]) syms))
+            _ (when-not (= (count (distinct (map first names))) (count names)) (bad "redefinition of identifier"))
+            env (into {} (reverse names))]
+        (letfn [(operand []
+                  (let [[k x] (peek)]
+                    (cond
+                      (= x "(") (do (vswap! pos inc) (let [e (low)] (expect ")") e))
+                      (= x "-") (do (vswap! pos inc) (a-mul (operand) [:const -1]))
+                      (= k :int) (let [v (try (Long/parseLong x) (catch NumberFormatException _ (bad "constant too large for index")))]
+                                   (vswap! pos inc) [:const v])
+                      (#{"floordiv" "ceildiv" "mod" "symbol"} x) (bad (str x " (outside the port's subset)"))
+                      (= k :id) (if-let [e (env x)] (do (vswap! pos inc) e) (bad "use of undeclared identifier"))
+                      :else (bad "missing operand"))))
+                (high []
+                  (loop [l (operand)]
+                    (let [[_ x] (peek)]
+                      (cond (= x "*") (do (vswap! pos inc)
+                                          (let [r (operand)]
+                                            (when (and (not (sym-or-const? l)) (not (sym-or-const? r)))
+                                              (bad "non-affine expression: at least one of the multiply operands has to be either a constant or symbolic"))
+                                            (recur (a-mul l r))))
+                            (#{"floordiv" "ceildiv" "mod"} x) (bad (str x " (outside the port's subset)"))
+                            :else l))))
+                (low []
+                  (loop [l (high)]
+                    (let [[_ x] (peek)]
+                      (cond (= x "+") (do (vswap! pos inc) (recur (a-add l (high))))
+                            (= x "-") (do (vswap! pos inc) (recur (a-add l (a-mul (high) [:const -1]))))
+                            :else l))))]
+          (expect "->")
+          (expect "(")
+          (let [results (if (= ")" (second (peek)))
+                          []
+                          (loop [acc [(low)]]
+                            (if (= "," (second (peek))) (do (vswap! pos inc) (recur (conj acc (low)))) acc)))]
+            (expect ")")
+            (expect ">")
+            (when (peek) (bad "found trailing characters"))
+            {:dims (count dims) :syms (count syms) :results results}))))))
+
+(defn- print-expr [^StringBuilder sb e strong?]
+  (let [[k a b] e
+        open #(when strong? (.append sb "("))
+        close #(when strong? (.append sb ")"))]
+    (case k
+      :sym (.append sb (str "s" a))
+      :dim (.append sb (str "d" a))
+      :const (.append sb (str a))
+      :mul (do (open)
+               (if (= -1 (const-of b))
+                 (do (.append sb "-") (print-expr sb a true))
+                 (do (print-expr sb a true) (.append sb " * ") (print-expr sb b true)))
+               (close))
+      :add (do (open)
+               (let [rc (when (= :mul (first b)) (const-of (nth b 2)))]
+                 (cond
+                   (and rc (= -1 rc)) (do (print-expr sb a false) (.append sb " - ")
+                                          (print-expr sb (nth b 1) (= :add (first (nth b 1)))))
+                   (and rc (< (long rc) -1)) (do (print-expr sb a false) (.append sb " - ")
+                                                 (print-expr sb (nth b 1) true) (.append sb (str " * " (- (long rc)))))
+                   (and (const-of b) (neg? (long (const-of b)))) (do (print-expr sb a false) (.append sb (str " - " (- (long (const-of b))))))
+                   :else (do (print-expr sb a false) (.append sb " + ") (print-expr sb b false))))
+               (close)))))
+
+(defn print-affine-map-attr
+  "AffineMapAttr::print: `affine_map<` AffineMap's text `>`."
+  ^String [{:keys [dims syms results]}]
+  (let [sb (StringBuilder. "affine_map<(")]
+    (.append sb (str/join ", " (map #(str "d" %) (range dims))))
+    (.append sb ")")
+    (when (pos? (long syms)) (.append sb (str "[" (str/join ", " (map #(str "s" %) (range syms))) "]")))
+    (.append sb " -> (")
+    (loop [rs results first? true]
+      (when-let [r (first rs)]
+        (when-not first? (.append sb ", "))
+        (print-expr sb r false)
+        (recur (rest rs) false)))
+    (.append sb ")>")
+    (str sb)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; YAMLTraits (llvm/lib/Support/YAMLTraits.cpp, llvm/include/llvm/Support/YAMLTraits.h): the documents mapped into the
+;; tool's structs as its MappingTraits, ScalarEnumerationTraits and ScalarTraits say, the first error stopping the read.
+;; A struct is a map with the C++ field names in kebab case; an absent std::optional field is absent.
+
+(defn- yerr [node msg]
+  (throw (ex-info (str "YAML:" (:line node) ":" (:col node) ": error: " msg)
+                  {:yaml/error true :line (:line node) :col (:col node) :msg msg})))
+
+(defn- y-scalar
+  "Input::scalarString: a scalar's value; anything else \"unexpected scalar\"."
+  [node] (if (= :scalar (:k node)) (:v node) (yerr node "unexpected scalar")))
+
+(defn- y-enum [table node]
+  (let [v (when (= :scalar (:k node)) (:v node))]
+    (if (and v (contains? table v)) (table v) (yerr node "unknown enumerated scalar"))))
+
+(defn- y-int64
+  "ScalarTraits<int64_t>::input: getAsSignedInteger(S, 0) (llvm/lib/Support/StringRef.cpp, the radix sensed)."
+  [node]
+  (let [^String s (y-scalar node)
+        neg? (.startsWith s "-")
+        ^String u (if neg? (subs s 1) s)
+        [radix ^String digits] (cond (or (.startsWith u "0x") (.startsWith u "0X")) [16 (subs u 2)]
+                                     (or (.startsWith u "0b") (.startsWith u "0B")) [2 (subs u 2)]
+                                     (.startsWith u "0o") [8 (subs u 2)]
+                                     (and (> (.length u) 1) (= \0 (.charAt u 0)) (Character/isDigit (.charAt u 1))) [8 (subs u 1)]
+                                     :else [10 u])
+        ok (and (pos? (.length digits))
+                (every? #(let [d (Character/digit (char %) (int 36))] (and (>= d 0) (< d (long radix)))) digits))
+        v (when ok (try (java.math.BigInteger. digits (int radix)) (catch NumberFormatException _ nil)))
+        v (when v (if neg? (.negate ^java.math.BigInteger v) v))]
+    (if (and v (<= -9223372036854775808 v 9223372036854775807))
+      (long v)
+      (yerr node "invalid number"))))
+
+(defn- y-affine
+  "ScalarTraits<SerializedAffineMap>::input: mlir::parseAttribute of the scalar, an AffineMapAttr, kept as
+  {:dims :syms :results :text}."
+  [node]
+  (let [s (y-scalar node)]
+    (try (assoc (parse-affine-map s) :text s)
+         (catch arbace.lang.ExceptionInfo e
+           (if (:affine (ex-data e))
+             (do (binding [*out* *err*] (println (str "<mlir-parser-buffer>: error: " (.getMessage e) " (the attribute " (pr-str s) ")")))
+                 (yerr node "could not parse as an affine map attribute"))
+             (throw e))))))
+
+(defn- y-seq
+  "SequenceTraits: a sequence's elements mapped by F; an empty node, or a scalar null, an empty sequence."
+  [f node]
+  (case (:k node)
+    :seq (mapv f (:items node))
+    :null []
+    :scalar (if (#{"null" "Null" "NULL" "~"} (:v node)) [] (yerr node "not a sequence"))
+    (yerr node "not a sequence")))
+
+(defn- y-map
+  "MappingTraits' mapping: SPECS [key field required? optional-type? f] in the mapping's order (preflightKey), then
+  endMapping's unknown keys. optional-type?: a std::optional<T> field, for which the scalar `<none>` reads absent."
+  [node specs]
+  (let [entries (when (= :map (:k node)) (into {} (map (fn [[k _ _ v]] [k v]) (:entries node))))
+        out (reduce (fn [acc [k field req? opt? f]]
+                      (cond
+                        (= :map (:k node))
+                        (if-let [v (get entries k)]
+                          (if (and opt? (= :scalar (:k v)) (not= :literal (:style v)) (= "<none>" (str/trimr (:raw v))))
+                            acc
+                            (assoc acc field (f v)))
+                          (if req? (yerr node (str "missing required key '" k "'")) acc))
+                        (and (= :null (:k node)) (not req?)) acc
+                        :else (yerr node "not a mapping")))
+                    {} specs)]
+    (when (= :map (:k node))
+      (let [known (set (map first specs))]
+        (doseq [[k l c _] (:entries node)]
+          (when-not (known k) (yerr {:line l :col c} (str "unknown key '" k "'"))))))
+    out))
+
+(def ^:private operand-kinds
+  {"input_tensor" :input-tensor "scalar" :scalar "output_tensor" :output-tensor "index_attr" :index-attr
+   "unary_fn_attr" :unary-fn-attr "binary_fn_attr" :binary-fn-attr "ternary_fn_attr" :ternary-fn-attr
+   "type_fn_attr" :type-fn-attr})
+(def ^:private iterator-kinds {"parallel" :parallel "reduction" :reduction})
+(def ^:private fn-kinds {"unary" :unary "binary" :binary "ternary" :ternary "type" :type})
+
+(declare y-scalar-expression)
+
+(defn- y-scalar-fn [node]
+  (y-map node [["kind" :kind true false (partial y-enum fn-kinds)]
+               ["fn_name" :fn-name false true y-scalar]
+               ["attr_name" :attr-name false true y-scalar]
+               ["type_var" :type-var false true y-scalar]
+               ["operands" :operands true false (partial y-seq y-scalar-expression)]]))
+
+(defn- y-scalar-expression [node]
+  (y-map node [["scalar_arg" :arg false true y-scalar]
+               ["scalar_const" :constant false true y-scalar]
+               ["scalar_index" :index false true y-int64]
+               ["scalar_fn" :scalar-fn false true y-scalar-fn]]))
+
+(defn- y-operand-def [node]
+  (y-map node [["name" :name true false y-scalar]
+               ["kind" :kind true false (partial y-enum operand-kinds)]
+               ["type_var" :type-var false true y-scalar]
+               ["shape_map" :shape-map false true y-affine]
+               ["index_attr_map" :index-attr-map false true y-affine]
+               ["default_indices" :default-indices false true (partial y-seq y-int64)]
+               ["default_fn" :default-fn false true y-scalar]]))
+
+(defn- y-structured-op [node]
+  (y-map node [["args" :args true false (partial y-seq y-operand-def)]
+               ["indexing_maps" :indexing-maps true false
+                #(y-map % [["static_indexing_maps" :static-indexing-maps false true (partial y-seq y-affine)]])]
+               ["iterator_types" :iterator-types true false (partial y-seq (partial y-enum iterator-kinds))]
+               ["assignments" :assignments true false
+                (partial y-seq #(y-map % [["arg" :arg true false y-scalar]
+                                          ["value" :value true false y-scalar-expression]]))]]))
+
+(defn- y-metadata [node]
+  (merge {:implements [] :defines []}
+         (y-map node [["name" :name true false y-scalar]
+                      ["cpp_class_name" :cpp-class-name true false y-scalar]
+                      ["doc" :doc false true y-scalar]
+                      ["implements" :implements false false (partial y-seq y-scalar)]
+                      ["defines" :defines false false (partial y-seq y-scalar)]])))
+
+(defn read-configs
+  "`yin >> opConfigs`: each non-empty document a LinalgOpConfig {:metadata :structured-op}."
+  [^String text]
+  (vec (for [d (yaml/read-stream text) :when d]
+         (y-map d [["metadata" :metadata false true y-metadata]
+                   ["structured_op" :structured-op false true y-structured-op]]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Generation: generateNamedGenericOpOds and generateNamedGenericOpDefns, line for line.
+
+(defn- tpl ^String [nm] (or (some (fn [[n _ t]] (when (= n nm) t)) raw-templates) (throw (ex-info (str "no template " nm) {}))))
+
+(defn- gen-error
+  "emitError(genContext.getLoc()): the op's NameLoc, printed by the context's default handler."
+  [op msg]
+  (throw (ex-info (str "loc(\"" (get-in op [:metadata :cpp-class-name]) "\"): error: " msg) {:gen/error true})))
+
+(defn- gen-warn
+  "An emitError the tool continues after (the diagnostic printed, the generation going on)."
+  [op msg]
+  (binding [*out* *err*] (println (str "loc(\"" (get-in op [:metadata :cpp-class-name]) "\"): error: " msg))))
+
+(defn- function-attribute? [k] (#{:unary-fn-attr :binary-fn-attr :ternary-fn-attr :type-fn-attr} k))
+(defn- attribute? [k] (or (= k :index-attr) (function-attribute? k)))
+(defn- operand-kind-enum [k]
+  (or ({:unary-fn-attr "UnaryFn" :binary-fn-attr "BinaryFn" :ternary-fn-attr "TernaryFn" :type-fn-attr "TypeFn"} k)
+      (throw (ex-info "unsupported function attribute kind" {}))))
+(defn- function-kind-enum [k] ({:unary "UnaryFn" :binary "BinaryFn" :ternary "TernaryFn" :type "TypeFn"} k))
+(defn- tensor-or-scalar? [k] (#{:input-tensor :scalar :output-tensor} k))
+
+(defn- assert! [op ok what]
+  (when-not ok (gen-error op (str "the C++ tool asserts here (" what "); the port refuses"))))
+
+(defn gen-ods
+  "generateNamedGenericOpOds: the op's ODS text."
+  ^String [op]
+  (let [md (:metadata op) so (:structured-op op) args (:args so)
+        doc (if-let [d (:doc md)]
+              (let [[summary description] (split-first (cpp-trim d) "\n\n")]
+                (formatv (tpl "structuredOpDocFmt") (cpp-trim summary) (cpp-trim description)))
+              "")
+        interface-names (interleave-str (:implements md) ", ")
+        definitions (apply str (map #(formatv "let {0} = 1;\n" %) (:defines md)))
+        [attr-list attr-methods attr-builder]
+        (if (some #(attribute? (:kind %)) args)
+          (let [rows (for [arg args
+                           :let [k (:kind arg)]
+                           row (concat
+                                 (when (function-attribute? k)
+                                   (let [enum (operand-kind-enum k)]
+                                     (assert! op (contains? arg :default-fn) "arg.defaultFn")
+                                     [[(formatv "DefaultValuedOptionalAttr<{0}, \"{1}\">:${2}"
+                                                (formatv "{0}Attr" enum) (formatv "{0}::{1}" enum (opt-str (:default-fn arg))) (:name arg))
+                                       (formatv "\"Attribute\":${0}" (:name arg))
+                                       (formatv "$_state.addAttribute(\"{0}\", {0});" (:name arg))]]))
+                                 (when (= k :index-attr)
+                                   (assert! op (:index-attr-map arg) "arg.indexAttrMap.has_value()")
+                                   (assert! op (contains? arg :default-indices) "arg.defaultIndices.has_value()")
+                                   (let [size (count (:results (:index-attr-map arg)))]
+                                     (assert! op (= size (count (:default-indices arg))) "arg.defaultIndices->size() == size")
+                                     [[(formatv "DefaultValuedOptionalAttr<{0}, \"{ {1} }\">:${2}"
+                                                (formatv "RankedI64ElementsAttr<[{0}]>" size)
+                                                (interleave-str (map #(str "static_cast<int64_t>(" % ")") (:default-indices arg)) ", ")
+                                                (:name arg))
+                                       (formatv "\"Attribute\":${0}" (:name arg))
+                                       (formatv "$_state.addAttribute(\"{0}\", {0});" (:name arg))]])))]
+                       row)]
+            [(str ",\n" (str/join ",\n" (map first rows)))
+             (if (some #(= :index-attr (:kind %)) args) (tpl "attrMethods") "")
+             (formatv (tpl "structuredOpBuilderFormat") (:cpp-class-name md)
+                      (str/join ", " (map second rows)) (str/join "\n" (map #(nth % 2) rows)))])
+          ["" "" ""])]
+    (formatv (tpl "structuredOpOdsHeaderFormat") (:cpp-class-name md) (:name md) interface-names doc attr-list
+             attr-builder definitions attr-methods)))
+
+(defn- find-type-value [op type-var args]
+  (case type-var
+    "I32" "helper.getIntegerType(32)"
+    "I64" "helper.getIntegerType(64)"
+    "F32" "helper.getFloat32Type()"
+    "F64" "helper.getFloat64Type()"
+    (some (fn [[i arg]]
+            (when (tensor-or-scalar? (:kind arg))
+              (assert! op (contains? arg :type-var) "*it.value().typeVar")
+              (when (= (:type-var arg) type-var) (formatv "block.getArgument({0}).getType()" i))))
+          (map-indexed vector args))))
+
+(defn gen-defns
+  "generateNamedGenericOpDefns: the op's C++ bodies, appended to SB (the stream keeps what was written before an
+  error, as the tool's stream does)."
+  [^StringBuilder sb op]
+  (let [md (:metadata op) so (:structured-op op) args (:args so) class-name (:cpp-class-name md)
+        num-args (count (filter #(tensor-or-scalar? (:kind %)) args))
+        rank-poly? (empty? (:iterator-types so))]
+    (.append sb (formatv (tpl "bannerFormat") (formatv "Implementation of {0}" class-name)))
+    (if-not rank-poly?
+      (.append sb (formatv (tpl "structuredOpIteratorTypesFormat") class-name
+                           (str/join ", " (map {:parallel "utils::IteratorType::parallel" :reduction "utils::IteratorType::reduction"}
+                                               (:iterator-types so)))))
+      (.append sb (formatv (tpl "rankPolyStructuredOpIteratorTypesFormat") class-name)))
+    (if-let [static-maps (get-in so [:indexing-maps :static-indexing-maps])]
+      (do
+        (when (empty? static-maps) (gen-error op "op has no indexing maps"))
+        (if-not rank-poly?
+          (let [first-map (first static-maps)
+                symbol-count (:syms first-map)
+                bindings (reduce (fn [bs arg]
+                                   (if (not= :index-attr (:kind arg))
+                                     bs
+                                     (do (assert! op (:index-attr-map arg) "arg.indexAttrMap")
+                                         (reduce (fn [bs [idx r]]
+                                                   (if (= :sym (first r))
+                                                     (let [p (nth r 1)
+                                                           ^String nm (:name arg)
+                                                           arg-name (str (Character/toUpperCase (.charAt nm 0)) (subs nm 1))]
+                                                       (assert! op (< (long p) (count bs)) "symbolBindings[symbol.getPosition()] in bounds")
+                                                       (assoc bs p (formatv (tpl "structuredOpAccessAttrFormat") arg-name p idx)))
+                                                     bs))
+                                                 bs (map-indexed vector (:results (:index-attr-map arg)))))))
+                                 (vec (for [i (range symbol-count)] (formatv "  exprs.push_back(getAffineSymbolExpr({0}, context));" i)))
+                                 args)
+                dim-count (:dims first-map)
+                stmts (mapcat (fn [m]
+                                [(formatv "maps.push_back({0});"
+                                          (formatv (tpl "exprFormat") (print-affine-map-attr m) "context"))
+                                 (formatv (str "maps.back() = "
+                                               "simplifyAffineMap(maps.back().replaceDimsAndSymbols({{}, "
+                                               "symbolBindings, {0}, 0));")
+                                          dim-count)])
+                              static-maps)]
+            (.append sb (formatv (tpl "structuredOpSymbolBindingsFormat") class-name (str/join "\n" bindings)))
+            (.append sb (formatv (tpl "structuredOpIndexingMapsFormat") class-name (str/join "\n  " stmts))))
+          (.append sb (formatv (tpl "rankPolyStructuredOpIndexingMapsFormat") class-name))))
+      (gen-error op "generating code for non static indexing maps not currently supported"))
+    (.append sb (formatv (tpl "structuredOpGetNumRegionArgsFormat") class-name num-args))
+    (.append sb (formatv (tpl "structuredOpGetLibraryCallFormat") class-name))
+    (when (some #(= :index-attr (:kind %)) args)
+      (let [verifications (for [arg args :when (= :index-attr (:kind arg))]
+                            (do (assert! op (:index-attr-map arg) "arg.indexAttrMap")
+                                (formatv (tpl "attrFmt") (:name arg) (count (:results (:index-attr-map arg))))))]
+        (.append sb (formatv (tpl "structuredOpVerifyIndexingMapRequiredAttributes") class-name (str/join "\n" verifications)))))
+    ;; regionBuilder()
+    (let [assignments (:assignments so)
+          counter (volatile! 0)
+          stmts (java.util.ArrayList.)
+          attrs (vec (for [arg args :when (function-attribute? (:kind arg))]
+                       (formatv (tpl "attrDef") (operand-kind-enum (:kind arg)) (:name arg) (opt-str (:default-fn arg)))))
+          next-ident (fn [] (formatv "value{0}" (vswap! counter inc)))
+          generated (volatile! 0)]
+      (letfn [(gen-expr [e]
+                (cond
+                  (contains? e :arg)
+                  (if-let [i (first (keep-indexed (fn [i a] (when (= (:name a) (:arg e)) i)) args))]
+                    (formatv "block.getArgument({0})" i)
+                    (gen-error op (str "scalar argument not defined on the op: " (:arg e))))
+                  (contains? e :constant)
+                  (let [id (next-ident)]
+                    (.add stmts (formatv (tpl "constantStmtFormat") id (opt-str (:constant e)))) id)
+                  (contains? e :index)
+                  (let [id (next-ident)]
+                    (.add stmts (formatv "Value {0} = helper.index({1});" id (:index e))) id)
+                  (contains? e :scalar-fn)
+                  (let [f (:scalar-fn e)
+                        enum (function-kind-enum (:kind f))
+                        _ (assert! op (or (contains? f :fn-name) (contains? f :attr-name))
+                                   "expression.scalarFn->fnName || expression.scalarFn->attrName")
+                        func-type (if (contains? f :attr-name)
+                                    (do (when-not (some #(and (function-attribute? (:kind %)) (= (:name %) (:attr-name f))) args)
+                                          (gen-warn op (str "missing function attribute " (:attr-name f))))
+                                        (formatv "{0}Val" (:attr-name f)))
+                                    (formatv "{0}::{1}" enum (:fn-name f)))
+                        type-vals (when (= :type (:kind f))
+                                    (assert! op (contains? f :type-var) "expression.scalarFn->typeVar.has_value()")
+                                    [(or (find-type-value op (:type-var f) args)
+                                         (gen-error op (str "type variable " (:type-var f)
+                                                            ", used in a type conversion, must map to a predefined or "
+                                                            "an argument type but it does not")))])
+                        operand-vals (into (vec type-vals) (map gen-expr (:operands f)))
+                        id (next-ident)]
+                    (.add stmts (formatv (tpl "buildFnStmtFormat") id enum func-type (str/join ", " operand-vals)))
+                    id)
+                  :else (gen-error op "unknown ScalarExpression type")))]
+        (doseq [arg args :when (= :output-tensor (:kind arg))]
+          (let [a (or (first (filter #(= (:arg %) (:name arg)) assignments))
+                      (gen-error op (str "no assignment found for output argument " (:name arg))))]
+            (vswap! generated inc)
+            (let [v (gen-expr (:value a))]
+              (.add stmts (formatv "yields.push_back({0});" v)))))
+        (when-not (= @generated (count assignments))
+          (gen-error op "mismatched number of assignments vs output arguments"))
+        (.append sb (formatv (tpl "structuredOpRegionBuilderFormat") class-name num-args
+                             (str/join "\n  " attrs) (str/join "\n  " stmts)))))
+    (.append sb (formatv (tpl "structuredOpParserFormat") class-name))
+    (.append sb (formatv (tpl "structuredOpFoldersFormat") class-name))
+    sb))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The tool's main, and the checks' verbs.
+
+(defn generate
+  "The tool's run over YAML text: {:ods STRING :impl STRING :error MESSAGE-or-nil}, each output what its stream holds
+  (the ops before an error included). ODS? and IMPL? say which outputs are asked; SHARED? both to one stream (`-`)."
+  [^String text ods? impl? shared?]
+  (let [ods (StringBuilder.) impl (if shared? ods (StringBuilder.))
+        result (fn [err] {:ods (str ods) :impl (str impl) :error err})]
+    (try
+      (let [configs (read-configs text)]
+        (loop [cs configs prev nil]
+          (if-let [op (first cs)]
+            (do
+              (when-not (:metadata op)
+                (throw (ex-info (str (if prev (str "loc(\"" prev "\"): ") "") "error: missing operation metadata on subsequent op")
+                                {:gen/error true})))
+              (when-not (:structured-op op) (gen-error op "unsupported operation type"))
+              (when ods? (.append ods (gen-ods op)))
+              (when impl? (gen-defns impl op))
+              (recur (rest cs) (get-in op [:metadata :cpp-class-name])))
+            (result nil))))
+      (catch arbace.lang.ExceptionInfo e
+        (let [d (ex-data e)]
+          (if (or (:yaml/error d) (:gen/error d))
+            (result (.getMessage e))
+            (throw e)))))))
+
+(defn- parse-tool-args
+  "llvm::cl's parse of the tool's options: <input file> (default -), -o-ods-decl=F, -o-impl=F (also --NAME=F and
+  -NAME F)."
+  [args]
+  (loop [as args acc {:input "-" :ods "" :impl ""}]
+    (if-let [^String a (first as)]
+      (let [m (re-matches #"--?(o-ods-decl|o-impl)(?:=(.*))?" a)]
+        (cond
+          m (let [[_ nm v] m k (if (= nm "o-impl") :impl :ods)]
+              (if (some? v) (recur (rest as) (assoc acc k v))
+                  (if (second as) (recur (nnext as) (assoc acc k (second as)))
+                      (throw (ex-info (str "mlir-linalg-ods-yaml-gen: for the -" nm " option: requires a value!") {:cl true})))))
+          (and (.startsWith a "-") (not= a "-"))
+          (throw (ex-info (str "mlir-linalg-ods-yaml-gen: Unknown command line argument '" a "'.") {:cl true}))
+          :else (recur (rest as) (assoc acc :input a))))
+      acc)))
+
+(defn- run-tool [args]
+  (let [{:keys [input ods impl]} (parse-tool-args args)
+        text (try (if (= input "-") (slurp *in*) (slurp-text input))
+                  (catch Exception _ nil))]
+    (cond
+      (nil? text) (do (binding [*out* *err*] (println (str "cannot open input file '" input "': No such file or directory"))) 1)
+      :else
+      (let [probe (generate text false false false)]
+        (cond
+          (:error probe) (do (binding [*out* *err*] (println (:error probe))) 1)
+          (and (= "" ods) (= "" impl)) (do (binding [*out* *err*] (println "error: No output files specified")) 1)
+          :else
+          (let [ods? (not= "" ods) impl? (not= "" impl)
+                shared? (and (= ods "-") (= impl "-"))
+                {o :ods i :impl err :error} (generate text ods? impl? shared?)
+                stdout (str (when (= ods "-") o) (when (and (= impl "-") (not shared?)) i))]
+            (print stdout) (flush)
+            (doseq [[f s] [[ods o] [impl i]] :when (and (not= f "") (not= f "-"))]
+              (if err (.delete (java.io.File. ^String f)) (spit-text f s)))
+            (if err (do (binding [*out* *err*] (println err)) 1) 0)))))))
+
+(defn check-templates
+  "The port's raw templates against every raw string literal of the pinned mlir-linalg-ods-yaml-gen.cpp, in order:
+  a vector of the differences (empty when all equal)."
+  [^String cpp-path]
+  (let [src (slurp-text cpp-path)
+        m (re-matcher #"(?s)R\"(\w*)\((.*?)\)\1\"" src)
+        found (loop [acc []]
+                (if (.find m)
+                  (recur (conj acc [(inc (count (filter #{\newline} (subs src 0 (.start m))))) (.group m 2)]))
+                  acc))]
+    (vec (concat
+           (when-not (= (count found) (count raw-templates))
+             [(str "the source has " (count found) " raw strings, the port " (count raw-templates))])
+           (for [[[nm line text] [l2 t2]] (map vector raw-templates found)
+                 :when (or (not= line l2) (not= text t2))]
+             (str nm " (line " line "): differs from the source's raw string at line " l2))))))
+
+(defn- apply-control
+  "A control's one-field edit of the YAML text: in the document after ANCHOR, the first FROM replaced by TO."
+  [^String text {:keys [id ^String anchor ^String from ^String to]}]
+  (let [a (.indexOf text anchor)
+        _ (when (or (neg? a) (not= a (.lastIndexOf text anchor))) (throw (ex-info (str "control " id ": the anchor is not unique") {})))
+        f (.indexOf text from (+ a (.length anchor)))]
+    (when (neg? f) (throw (ex-info (str "control " id ": no " (pr-str from) " after its anchor") {})))
+    (str (subs text 0 f) to (subs text (+ f (.length from))))))
+
+(defn -main
+  "gen [TOOL-ARGS...]: mlir-linalg-ods-yaml-gen's command line (INPUT -o-ods-decl=FILE -o-impl=FILE, `-` stdout);
+  check-templates CPP: the raw templates against the pinned source; names YAML: each op's name and C++ class, a line
+  each; controls YAML CONTROLS.edn OUTDIR: each control's edited YAML generated into OUTDIR/ID.td (OUTDIR/ID.err when
+  it does not generate)."
+  [& args]
+  (let [[verb & r] args
+        status (try
+                 (case verb
+                   "gen" (run-tool r)
+                   "check-templates" (let [d (check-templates (first r))]
+                                       (doseq [x d] (println x))
+                                       (println (str "templates: " (count raw-templates) " raw strings, " (count d) " differences"))
+                                       (if (empty? d) 0 1))
+                   "names" (do (doseq [op (read-configs (slurp-text (first r)))]
+                                 (println (str (get-in op [:metadata :name]) "\t" (get-in op [:metadata :cpp-class-name]))))
+                               0)
+                   "controls" (let [[yaml-path controls out] r
+                                    text (slurp-text yaml-path)]
+                                (doseq [c (read-string (slurp-text controls))]
+                                  (let [{o :ods err :error} (generate (apply-control text c) true false false)]
+                                    (if err
+                                      (spit-text (str out "/" (:id c) ".err") (str err "\n"))
+                                      (spit-text (str out "/" (:id c) ".td") o))))
+                                0)
+                   (do (binding [*out* *err*] (println (str "arbace.mlir.linalg-yaml: unknown verb " (pr-str verb)))) 2))
+                 (catch arbace.lang.ExceptionInfo e
+                   (if (:cl (ex-data e)) (do (binding [*out* *err*] (println (.getMessage e))) 1) (throw e))))]
+    (flush)
+    (when-not (zero? (long status)) (System/exit status))))
