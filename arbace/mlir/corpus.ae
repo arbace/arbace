@@ -513,6 +513,25 @@
            {:id (:id c) :ok (= exp act) :expected exp :actual act}))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; the RUN-line cases (test/mlir/run-cases.edn): what the lit-based reader (arbace.mlir.corpus.runs) makes of a file's RUN lines
+
+(defn run-case-result
+  "A case's result: [{:stages [[TOOL NOT]...] :kind K :split MARKER-or-nil} ...], a map a RUN line of its :text."
+  [env c]
+  (let [tables (:tables env)
+        sc (runs/script (:text c))]
+    (vec (for [r (runs/run-lines (:script sc))
+               :let [info (run-info tables r)]]
+           {:stages (vec (for [st (runs/commands (:text r))] (let [u (runs/unwrap (:words st))] [(:tool u) (:not u)])))
+            :kind (:kind info) :split (:split info)}))))
+
+(defn run-line-cases
+  "Each case of FILE: {:id :ok :expected :actual}."
+  [env ^String file]
+  (vec (for [c (load-edn file)]
+         (let [act (run-case-result env c)] {:id (:id c) :ok (= (:expect c) act) :expected (:expect c) :actual act}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the negative controls (test/mlir/controls-corpus.edn)
 
 (defn- control-differences
@@ -528,6 +547,13 @@
             exp (select-keys c [:sections :near-miss-lines])
             act (case-result env c (:marker perturb))]
         (if (= exp act) [] [[:case exp act]]))
+
+      (contains? perturb :run-case)
+      (let [cs (load-edn (str (:root env) "/test/mlir/run-cases.edn"))
+            by (fn [id] (first (filter #(= id (:id %)) cs)))
+            act (run-case-result env (by (:run-case perturb)))
+            exp (:expect (by (:against perturb)))]
+        (if (= exp act) [] [[:run-case exp act]]))
 
       (contains? perturb :marker)
       (cmp-rows (tier-rows (run-corpora env [tier-id] {:marker (:marker perturb)})))
@@ -652,11 +678,13 @@
               (show-diffs "corpus-tier.tsv" (:tier j))
               (show-diffs "corpus-files.tsv" (:files j))
               (println "corpus-counts.edn" (if (empty? (:counts j)) "equal" (str "DIFFERS in " (pr-str (:counts j)))))
-              (let [sc (run-cases env (str root "/test/mlir/split-cases.edn"))
+              (let [rc (run-line-cases env (str root "/test/mlir/run-cases.edn"))
+                    sc (run-cases env (str root "/test/mlir/split-cases.edn"))
                     cs (when-not (flag? args "--no-controls") (run-controls env run (str root "/test/mlir/controls-corpus.edn")))]
+                (doseq [c rc] (println "run-line case" (:id c) (if (:ok c) "ok" (str "FAILED expected " (pr-str (:expected c)) " actual " (pr-str (:actual c))))))
                 (doseq [c sc] (println "split case" (:id c) (if (:ok c) "ok" (str "FAILED expected " (pr-str (:expected c)) " actual " (pr-str (:actual c))))))
                 (doseq [c cs] (println "control" (:id c) (if (:ok c) "ok:" "WRONG:") (if (= :differs (:expect c)) "differs" "same") (pr-str (:differences c))))
-                (when-not (and (:ok j) (every? :ok sc) (every? :ok cs)) (System/exit 1)))))))
+                (when-not (and (:ok j) (every? :ok rc) (every? :ok sc) (every? :ok cs)) (System/exit 1)))))))
 
       (do (println "arbace.mlir.corpus: passes [--record] | list [CORPUS] [--sections] | classify [--record] [--table] [--no-controls] [CORPUS...] (with --root DIR --src DIR)")
           (System/exit 2)))))

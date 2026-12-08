@@ -254,8 +254,7 @@ reap: ## the REAP matrix: read, eval, AOT, print for Clojure, Java, Go, C, C++, 
 	bin/reap
 records-check: ## the records against their known files, judge-only: a :known row no known file lists, a stale entry, an unclassed row (bin/records-check; GD4, seconds)
 	bin/records-check
-markers-check: ## no git conflict marker ("<<<<<<< " or ">>>>>>> " at a line's start) in a tracked file, with its negative control (bin/markers-check; seconds)
-	bin/markers-check
+markers-check: ## no git conflict marker ("	bin/markers-check
 hooks: ## the opt-in pre-commit hook: bin/records-check when a commit touches a known, results or divergences file (bin/records-check --install-hook; the user's choice)
 	bin/records-check --install-hook
 crops-score: ## each crop's completeness, maturity and independence as percentages, from the recorded results (bin/crops-score [ARGS="--newest|--ref REF|--crop C|--tsv"]; doc/CROPS-SCORE.md; no runs, seconds)
@@ -580,6 +579,9 @@ mlir-asm-test: ## the custom syntax API's unit cases: a toy dialect read, judged
 .PHONY: mlir-format-test
 mlir-format-test: ## the declarative op format engine's unit cases: canonical prints against the tests' CHECK lines, custom and generic texts to the same forms, MLIR's messages, and the negative controls of test/mlir/controls-format.edn (bin/repr-mlir format-test)
 	bin/repr-mlir format-test
+.PHONY: mlir-ops-test
+mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
+	bin/repr-mlir ops-test
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)
@@ -696,13 +698,24 @@ repr-mlir-linalg-yaml-lit: ## the generator's lit test by its own CHECK lines, w
 	bin/repr-mlir ods linalg-yaml --lit
 repr-mlir-linalg-yaml-oracle: ## by hand: llvm-tblgen reads LinalgStructuredOps.td with the generated .td, judged against the OpDSL's definitions (bin/repr-mlir ods linalg-yaml --oracle)
 	bin/repr-mlir ods linalg-yaml --oracle
-.PHONY: mlir-ods-gen mlir-ods-check mlir-ods-oracle
+.PHONY: mlir-ods-gen mlir-ods-check mlir-ods-oracle mlir-ods-directive
 mlir-ods-gen: ## MLIR's ODS table mlir/ods.edn made afresh from the pinned mlir/include and the test dialect (bin/repr-mlir ods gen)
 	bin/repr-mlir ods gen
 mlir-ods-check: ## mlir/ods.edn regenerated, byte for byte, and its negative controls (bin/repr-mlir ods check)
 	bin/repr-mlir ods check
 mlir-ods-oracle: ## by hand: every .td read alone by llvm-tblgen --dump-json and by Arbace's TableGen, field for field, against test/mlir/ods-oracle-results.edn, with its control (bin/repr-mlir ods oracle [--record]; RECORD=1)
 	bin/repr-mlir ods oracle $(if $(RECORD),--record)
+mlir-ods-directive: ## OpenMP's and OpenACC's common .td (mlir-tblgen --gen-directive-decl, arbace.mlir.directive) against test/mlir/directive-gen.sha256, with its negative controls (bin/repr-mlir ods directive --check [--record])
+	bin/repr-mlir ods directive $(if $(RECORD),--record,--check)
+.PHONY: mlir-preds-gen mlir-preds-check mlir-preds-cases mlir-preds-test
+mlir-preds-gen: ## MLS7's predicate table mlir/preds.edn made afresh from mlir/ods.edn and the hand table mlir/preds-hand.edn (bin/repr-mlir preds gen)
+	bin/repr-mlir preds gen
+mlir-preds-check: ## mlir/preds.edn regenerated, byte for byte, and its table controls (bin/repr-mlir preds check)
+	bin/repr-mlir preds check
+mlir-preds-cases: ## each mapped predicate's positive and negative value found among the reader's forms, against test/mlir/preds-cases.edn (bin/repr-mlir preds cases [--record]; RECORD=1)
+	bin/repr-mlir preds cases $(if $(RECORD),--record)
+mlir-preds-test: ## the cases judged on the table, each swapped as its negative control, and the controls, against test/mlir/preds-results.edn (bin/repr-mlir preds test [--record]; RECORD=1)
+	bin/repr-mlir preds test $(if $(RECORD),--record)
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)
@@ -1546,3 +1559,14 @@ wai-js-record: ## the js/wasm corpus recorded into test/wasm/js-results.edn and 
 	bin/wai js --record
 wasm-shim-check: ## the shim's gojs imports against Go's, wasm_exec.js's and wai's, its WebGPU operation table against wai's (bin/wasm check)
 	bin/wasm check
+
+## MLIR's by-hand oracle: Homebrew's mlir-opt 23.1.7 on the user's Mac, run as a bundle (queue 633 G; doc/mlir/ORACLE.md; bin/repr-mlir oracle)
+.PHONY: mlir-oracle-pack mlir-oracle-ingest mlir-oracle-judge mlir-oracle-selftest
+mlir-oracle-pack: ## the oracle's bundle .tmp/mlir-oracle/mlir-oracle-bundle.tar.xz (7,507 cases and Arbace's samples, run.sh for macOS), deterministic, its SHA-256 printed (bin/repr-mlir oracle pack)
+	bin/repr-mlir oracle pack
+mlir-oracle-ingest: ## the Mac's results FILE=mlir-oracle-results.tar.xz checked against the bundle's manifest, unpacked and pinned in test/mlir/oracle-pin.edn (bin/repr-mlir oracle ingest FILE)
+	bin/repr-mlir oracle ingest $(FILE)
+mlir-oracle-judge: ## the record alone, no mlir-opt: our generic print against mlir-opt's modulo SSA names and the implicit module, classes and controls (bin/repr-mlir oracle judge [--record]; exit 3 while no record is ingested)
+	bin/repr-mlir oracle judge $(if $(RECORD),--record)
+mlir-oracle-selftest: ## the whole oracle chain without a Mac: run.sh under busybox sh with a stub mlir-opt, synthetic results ingested and judged, LABELLED a self-test, with the controls (bin/repr-mlir oracle selftest [--full])
+	bin/repr-mlir oracle selftest $(if $(FULL),--full)

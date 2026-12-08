@@ -100,14 +100,23 @@ expect are the first two with `----` after them. A control runs the first case w
 
 ## The RUN-line reader
 
-`arbace.mlir.corpus.runs` is minimal and temporary (agent A2 writes `arbace.mlir.lit`, MLS9, at the same time): **it should move onto lit's reader once both are merged.**
-It does what `llvm/utils/lit/lit/TestRunner.py` does to find the lines and no more: the keywords `RUN:`, `XFAIL:`, `REQUIRES:`, `UNSUPPORTED:`, `ALLOW_RETRIES:`, `END.`,
-`DEFINE:` and `REDEFINE:` found by one regex over the whole file (anywhere in a line, the first keyword of a line; `.` is `\n`-only, as in Python), `END.` with nothing after it
-ending the script, a `RUN:` line ending in a backslash continued by the next `RUN:` line (the command less the backslash plus the next line's text right-stripped,
-`CommandDirective.add_continuation`; `DEFINE:` and `REDEFINE:` the substitution's way), `%{name}` expanded in the RUN lines after a `DEFINE:` or `REDEFINE:`,
-`%if COND %{ A %} %else %{ B %}` kept as A, and a shell tokenizer (quotes, backslashes, `| || && & ;`, the redirections). It does not substitute `%s`, `%t`, `%S`, `%p`,
-`%(line)`, evaluate `REQUIRES:` or run anything. The pinned `TestRunner.py`'s `parseIntegratedTestScriptCommands`, `_parseKeywords`, `CommandDirective` and
-`IntegratedTestKeywordParser` are byte for byte the VM's lit 23.1.7dev's (compared by hand).
+`arbace.mlir.corpus.runs` is on lit's reader (queue 633, track J; before it the corpus had a reader of its own, `arbace.mlir.lit` being written at the same time).
+It is a thin layer over `arbace.mlir.lit.script` and `arbace.mlir.lit.shell` (doc/mlir/LIT.md): the keywords and their continuations are `parse-script`'s
+(`TestRunner._parseKeywords`: one regex over the whole file, `END.`, a `RUN:` ending in a backslash continued by the next `RUN:`, DEFINE: and REDEFINE:), the
+`%{name}` substitutions are `apply-substitutions`', a RUN line is split by lit's shell lexer and parser (`shell/parse`: quotes, backslashes, `| || && & ;`, the redirections,
+globs), and `env`, `not` and `!` before a tool are taken off by `shell/strip-prefix`, the function the runner itself uses. Three things a classifier asks that a run does not,
+as options of lit's functions: a trailing backslash on the last line of a script is read as it stands (`:unterminated-ok?`; lit calls the test UNRESOLVED), every
+`%if COND %{ A %} %else %{ B %}` takes A (`:first-branch`: the kind a line has when its feature holds), and no suite substitution is applied, so `%s` stays. `REQUIRES:` is not
+evaluated, nothing is run.
+
+Where the old reader and lit disagreed (measured over the 3,038 files of all corpora by a harness comparing the two layer by layer: directives, RUN lines after substitution,
+commands, the tool and `not` count of each): (1) the RUN text kept a leading space (lit trims it); (2) `UNSUPPORTED:` lines are split at commas, as lit does (2 files,
+`mlir-runner/global-constructors.mlir` and `Integration/Dialect/SparseTensor/CPU/sparse_tanh.mlir`: `target=aarch64{{.*}}, target=arm64{{.*}}` is two terms); (3)
+`Integration/Dialect/XeGPU/WG/simple_mxfp_gemm.mlir`, whose first RUN line ends in a backslash with only `RUN-DISABLED:` lines after it: lit says UNRESOLVED, the old tokenizer
+dropped the trailing backslash and lit's lexer keeps it as a last word of the command (its tool and options are the same, so the file's kind stays `pass`). No record changed: `corpus-tier.tsv`, `corpus-files.tsv`,
+`corpus-counts.edn` equal, the split cases and the controls as before, and `test/mlir/run-cases.edn`'s seven cases (continuation, define, not with a split, env and `!`,
+`%if`, `END.`, the unterminated line) are judged too, with two controls against each other's expectation. `test/mlir/testlib-sections.tsv` is also reproduced byte for byte.
+The pinned `TestRunner.py`'s keyword parsing is byte for byte the VM's lit 23.1.7dev's (compared by hand).
 
 ## The classifier
 
@@ -198,7 +207,7 @@ None found. The only tool of the VM that overlaps is lit (23.1.7dev): its keywor
 
 ## What is left
 
-- `arbace.mlir.corpus.runs` moves onto `arbace.mlir.lit`'s reader when both are merged (substitutions, `REQUIRES:` and features, `%if` by features).
+- `REQUIRES:` and `%if` are not decided by features in the classifier (lit's `evaluate` is there for it, with `test/mlir/lit-host-features.edn`).
 - The read judge (ML3) takes sections and their `expected` directives from the records; its `@below`-across-sections rule (the verifier's whole-file scan) should be tested on a file where it matters.
 - `split-file` parts (three `Target/LLVMIR/openmp-*.mlir` files) are not split.
 - `Vector/CPU` 51 against the survey's 50 is not explained.

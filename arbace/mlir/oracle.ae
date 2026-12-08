@@ -1,0 +1,397 @@
+(ns arbace.mlir.oracle
+  "The by-hand oracle of repr/mlir (queue 633, track G; doc/mlir/ORACLE.md): the cases a Homebrew mlir-opt can judge (the core
+  tier's sections less test/mlir/testlib-sections.tsv's), the bundle's files, and the judge of a recorded run: our generic
+  print against mlir-opt's `--mlir-print-op-generic`, modulo SSA value and block names (an alpha-renaming) and the implicit
+  `module {}` mlir-opt wraps its input in. `bin/repr-mlir oracle` is its driver (bin/lib/repr-mlir/oracle.bash). Nothing here
+  runs mlir-opt: the judge reads a record. -main VERB ARGS: cases, stage, selftest, judge."
+  (:require [arbace.string :as str]
+            [arbace.repr.mlir :as r]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as p]))
+
+(set! *warn-on-reflection* true)
+
+(def expected-cases
+  "The census's count (doc/mlir/MLIR-SURVEY.md §14; 631-summary §4): 9,343 sections less 1,346 (a test-library pass or option),
+  291 (the test dialect in custom form) and 199 (only generic test ops, no --allow-unregistered-dialect)."
+  7507)
+
+(def parse-flags
+  "The mlir-opt options that change what is parsed (doc/mlir/ORACLE.md, 'The parse flags')."
+  #{"allow-unregistered-dialect" "no-implicit-module" "mlir-very-unsafe-disable-verifier-on-parsing"})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the cases
+
+(defn- tsv [path]
+  (->> (str/split-lines (r/slurp-latin1 path)) rest (remove str/blank?) (mapv #(str/split % #"\t" -1))))
+
+(defn- hex ^String [^bytes bs] (apply str (map #(format "%02x" (bit-and (long %) 0xff)) bs)))
+
+(defn sha256 ^String [^String s]
+  (hex (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s java.nio.charset.StandardCharsets/ISO_8859_1))))
+
+(defn run-flags
+  "The parse-affecting flags of a file's RUN lines (the union over the commands that run an mlir tool), sorted."
+  [^String text]
+  (let [lines (str/split-lines text)
+        runs (loop [[l & more] lines cur nil out []]
+               (cond (nil? l) (if cur (conj out cur) out)
+                     :else
+                     (let [m (re-find #"RUN:(.*)$" l)
+                           body (when m (str/trim (second m)))]
+                       (cond (nil? body) (recur more nil (if cur (conj out cur) out))
+                             :else (let [cont (.endsWith ^String body "\\")
+                                         b (if cont (str/trim (subs body 0 (dec (.length ^String body)))) body)
+                                         c (if cur (str cur " " b) b)]
+                                     (if cont (recur more c out) (recur more nil (conj out c))))))))
+        flags (for [c runs, seg (str/split c #"\|") :let [ws (remove str/blank? (str/split seg #"\s+"))]
+                    :when (some #(re-find #"^%?mlir-[a-z-]+$" %) ws)
+                    w ws :when (.startsWith ^String w "-")
+                    :let [n (second (re-find #"^--?([^=]+)" w))] :when (parse-flags n)]
+                n)]
+    (vec (sort (distinct flags)))))
+
+(defn cases
+  "The oracle-able sections, in the tier's order: [{:id :file :section :start :end :flags :expects} ...]. `src` is the
+  extraction's llvm-project root; throws when the count is not `expected-cases`."
+  [^String root ^String mlir-test]
+  (let [tier (tsv (str root "/test/mlir/corpus-tier.tsv"))
+        lib (tsv (str root "/test/mlir/testlib-sections.tsv"))
+        out (into #{} (keep (fn [[f s cls _ allow]]
+                              (when (or (#{"lib" "dialect"} cls) (and (= cls "generic") (not= allow "y"))) [f s]))
+                            lib))
+        texts (java.util.HashMap.)
+        text-of (fn [f] (or (.get texts f) (let [t (r/slurp-latin1 (str mlir-test "/" f))] (.put texts f t) t)))
+        flag-of (java.util.HashMap.)
+        cs (vec (for [[f s _ a b] tier :when (not (out [f s]))
+                      :let [t ^String (text-of f)
+                            fl (or (.get flag-of f) (let [x (run-flags t)] (.put flag-of f x) x))
+                            sec (subs t (Long/parseLong a) (Long/parseLong b))]]
+                  {:id (str f "#" s) :file f :section (Long/parseLong s) :start (Long/parseLong a) :end (Long/parseLong b)
+                   :flags fl :text sec :expects (r/expects-errors? t sec)}))]
+    (when-not (= (count cs) expected-cases)
+      (throw (ex-info (str "oracle cases: " (count cs) " sections, not the census's " expected-cases " (tier " (count tier)
+                           " rows, " (count out) " excluded)") {})))
+    cs))
+
+(def supplements
+  "Arbace's own samples, run by the bundle beside the core tier (not part of its 7,507): repr/mlir's read samples and the
+  oracle's, SSA names and blocks."
+  ["test/mlir/read-samples.mlir" "test/mlir/oracle-samples.mlir"])
+
+(defn supplement-cases [^String root]
+  (vec (for [f supplements
+             :let [t ^String (r/slurp-latin1 (str root "/" f)) fl (run-flags t)
+                   {:keys [sections]} (r/split t (r/split-marker t))]
+             [i [a b]] (map-indexed vector sections)
+             :let [sec (subs t (long a) (long b))]]
+         {:id (str "samples/" (subs f (inc (.lastIndexOf ^String f "/"))) "#" i) :file f :section i :start a :end b :flags fl :text sec
+          :expects (r/expects-errors? t sec)})))
+
+(defn case-name [^long i] (format "cases/c%05d.mlir" (inc i)))
+
+(defn stage
+  "The bundle's cases and manifest into `dir` (a fresh directory): cases/cNNNNN.mlir, manifest.tsv."
+  [root mlir-test ^String dir]
+  (let [core (cases root mlir-test)
+        cs (into core (supplement-cases root))
+        rows (map-indexed (fn [i c]
+                            (r/spit-latin1 (str dir "/" (case-name i)) (:text c))
+                            (str (:id c) "\t" (case-name i) "\t" (:file c) "\t" (:section c) "\t" (sha256 (:text c)) "\t"
+                                 (if (seq (:flags c)) (str/join "," (:flags c)) "-") "\t" (if (:expects c) "y" "n")))
+                          cs)]
+    (r/spit-latin1 (str dir "/manifest.tsv")
+                   (str "id\tcase\tfile\tsection\tsha256\tflags\texpects-errors\n" (apply str (map #(str % "\n") rows))))
+    (println (str "oracle stage: " (count core) " core-tier cases + " (- (count cs) (count core)) " supplement (Arbace's samples) = " (count cs) " cases, " (count (filter :expects cs)) " expect errors, "
+                  (count (filter #(seq (:flags %)) cs)) " with parse flags"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; normalisation: the alpha-renaming
+
+(defn rename
+  "The text with SSA value names and block labels renamed by definition: a value defined (a result, a block argument) gets
+  `%vN` (N counting definitions in text order), a block `^bN` (N counting blocks of its region in text order of first
+  mention); a use takes the innermost scope's name (a region's definitions end with it; a use before any definition, as in a
+  graph region or a branch to a later block, makes its entry in the current scope and the definition finds it). `%x#2`'s `#2`
+  and everything that is not a value or block name stay. Scopes: a `{` followed by a newline opens a region, any other `{` a
+  dictionary (properties, attributes); a line's first token decides result and block-argument definitions."
+  ^String [^String s]
+  (let [ts (l/tokens s) n (count ts)
+        scopes (java.util.ArrayDeque.) ; of [vals-map blocks-map bcount]
+        braces (java.util.ArrayDeque.)
+        vc (long-array 1)
+        out (StringBuilder.)
+        new-scope (fn [] (object-array [(java.util.HashMap.) (java.util.HashMap.) (long-array 1)]))
+        _ (.push scopes (new-scope))
+        lookup (fn [^String nm]
+                 (loop [it (.iterator scopes)]
+                   (when (.hasNext it)
+                     (let [^objects sc (.next it) v (.get ^java.util.HashMap (aget sc 0) nm)]
+                       (or v (recur it))))))
+        def-val (fn [^String nm]
+                  (let [^objects sc (.peek scopes) ^java.util.HashMap m (aget sc 0)]
+                    (or (.get m nm) (let [v (str "%v" (aget vc 0))] (aset vc 0 (inc (aget vc 0))) (.put m nm v) v))))
+        use-val (fn [^String nm] (or (lookup nm) (def-val nm)))
+        blk (fn [^String nm]
+              (let [^objects sc (.peek scopes) ^java.util.HashMap m (aget sc 1) ^longs bc (aget sc 2)]
+                (or (.get m nm) (let [v (str "^b" (aget bc 0))] (aset bc 0 (inc (aget bc 0))) (.put m nm v) v))))]
+    (loop [i 0 prev 0 mode :normal]
+      (when (< i n)
+        (let [[k a b] (nth ts i)
+              gap (subs s prev a)
+              first? (or (zero? prev) (.contains gap "\n"))
+              txt (subs s a b)
+              suffix-adj? (fn [j] (and (< j n) (let [[k2 a2] (nth ts j)] (and (= k2 :hash) (= a2 b)))))
+              mode (if first?
+                     (case k :percent :results :caret :label :normal)
+                     mode)]
+          (.append out gap)
+          (case k
+            :percent (.append out ^String (if (= mode :results-or-args) (def-val txt)
+                                              (if (#{:results :args} mode) (def-val txt) (use-val txt))))
+            :caret (.append out ^String (blk txt))
+            :lbrace (let [region? (and (< b (.length s)) (= \newline (.charAt s (int b))))]
+                      (.push braces region?)
+                      (when region? (.push scopes (new-scope)))
+                      (.append out txt))
+            :rbrace (let [region? (if (.isEmpty braces) false (.pop braces))]
+                      (when (and region? (> (.size scopes) 1)) (.pop scopes))
+                      (.append out txt))
+            (.append out txt))
+          (let [mode' (case [mode k]
+                        [:results :equal] :normal
+                        [:label :lparen] :args
+                        [:args :rparen] :normal
+                        mode)
+                mode' (if (and (not first?) (= mode :normal)) :normal mode')]
+            (recur (inc i) (long b)
+                   ;; a label line's mode `:label` stays until its `(`; any other token after the first on the line keeps the mode
+                   (if (and (= mode :label) (not= k :caret) (not= k :lparen)) :normal mode'))))))
+    (.append out (subs s (if (zero? n) 0 (long (nth (nth ts (dec n)) 2)))))
+    (.toString out)))
+
+(defn- top-level-ops [^String t]
+  (vec (keep (fn [^String ln] (when (and (pos? (.length ln)) (#{\" \%} (.charAt ln 0))) ln)) (str/split-lines t))))
+
+(defn single-module? [^String ours]
+  (let [ops (top-level-ops ours)]
+    (and (= 1 (count ops)) (.startsWith ^String (first ops) "\"builtin.module\""))))
+
+(defn unwrap
+  "mlir-opt's implicit module taken off its output `theirs`, when `ours` is not one top-level builtin.module itself."
+  ^String [^String ours ^String theirs]
+  (let [ls (vec (str/split-lines theirs))
+        ls (if (and (seq ls) (str/blank? (peek ls))) (pop ls) ls)]
+    (if (and (>= (count ls) 2) (= "\"builtin.module\"() ({" (first ls)) (= "}) : () -> ()" (peek ls)) (not (single-module? ours)))
+      (let [body (subvec ls 1 (dec (count ls)))
+            body (if (= ["^bb0:"] body) [] body)] ; an empty module's empty block, its label if mlir-opt prints it (unverified)
+        (str/join "\n" (map #(if (.startsWith ^String % "  ") (subs % 2) %) body)))
+      theirs)))
+
+(defn trim-end ^String [^String s] (str/replace s #"\n+$" ""))
+
+(defn normal
+  "Our print and mlir-opt's, normalised the same way: [ours theirs]."
+  [^String ours ^String theirs]
+  [(rename (trim-end ours)) (rename (trim-end (unwrap ours theirs)))])
+
+(defn- trunc [^String s] (let [s (str/replace s #"\s+" " ")] (if (> (.length s) 110) (str (subs s 0 110) "...") s)))
+
+(defn compare-prints
+  "nil when the two prints are equal under the normalisations, else \"line N: ours `..` | theirs `..`\" at the first line
+  that differs."
+  [ours theirs]
+  (let [[a b] (normal ours theirs)]
+    (when-not (= a b)
+      (let [la (vec (str/split-lines a)) lb (vec (str/split-lines b))
+            i (or (first (filter #(not= (get la %) (get lb %)) (range (max (count la) (count lb))))) 0)]
+        (str "line " (inc i) ": ours `" (trunc (str (get la i "<end>"))) "` | theirs `" (trunc (str (get lb i "<end>"))) "`")))))
+
+(defn mutate-use
+  "`s` with the first use of a value name replaced, that once, by another value's name (a change an alpha-renaming must not
+  hide): nil when the text has no use or only one name. A definition is a value before the ` = ` of a line that starts with
+  one, or a block argument of a line that starts with `^`."
+  [^String s]
+  (let [ps (filter #(= :percent (first %)) (l/tokens s))
+        names (distinct (map (fn [[_ a b]] (subs s a b)) ps))
+        def? (fn [[_ a b]]
+               (let [ls (inc (.lastIndexOf s "\n" (int a)))
+                     le (let [j (.indexOf s "\n" (int a))] (if (neg? j) (.length s) j))
+                     line (subs s ls le) t (str/trim line)
+                     eq (.indexOf line " = ")]
+                 (cond (.startsWith t "%") (and (>= eq 0) (<= (- b ls) eq))
+                       (.startsWith t "^") true
+                       :else false)))]
+    (when (>= (count names) 2)
+      (when-let [[_ a b :as tok] (first (remove def? ps))]
+        (let [old (subs s a b) new (first (remove #{old} names))]
+          (str (subs s 0 a) new (subs s b)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(def non-failures #{:pass :not-read :expected-error})
+
+(defn- slurp-opt [path] (let [f (java.io.File. ^String path)] (when (.exists f) (r/slurp-latin1 path))))
+
+(defn first-error [^String err]
+  (or (some #(when (re-find #"error:" %) (trunc %)) (str/split-lines err)) (trunc (first (str/split-lines (str err "\n")))) ""))
+
+(defn judge-case
+  "[RESULT REASON] of one case: `c` the manifest row's map (:text, :expects), `res` {:rc :out :err} of the generic run."
+  [{:keys [text expects]} {:keys [rc out err]}]
+  (let [rd (r/read-section text)]
+    (cond
+      (:custom rd) [:not-read (str "custom: " (:op (:custom rd)))]
+      (nil? rc) [:fail "no oracle result for the case"]
+      (= rc "timeout") [:fail "mlir-opt timed out"]
+      (not= rc "0")
+      (cond (:error rd) [:pass (str "both reject: " (first-error err))]
+            expects [:expected-error (str "mlir-opt rejects as the section expects (exit " rc "): " (first-error err))]
+            :else [:fail (str "mlir-opt rejects, we read it (exit " rc "): " (first-error err))])
+      (:error rd) [:fail (str "we reject what mlir-opt reads: line " (:line (:error rd)) ":" (:col (:error rd)) ": " (:msg (:error rd)))]
+      :else (if-let [d (compare-prints (p/section-text (:forms rd)) out)] [:fail d] [:pass ""]))))
+
+(defn- read-manifest [dir]
+  (mapv (fn [[id cs file sec sha flags ex]]
+          {:id id :case cs :file file :section sec :sha sha :flags flags :expects (= ex "y")})
+        (tsv (str dir "/manifest.tsv"))))
+
+(defn- result-of [resdir ^String case-path mode]
+  (let [b (str resdir "/" (second (re-find #"cases/(c\d+)\.mlir" case-path)) "." mode)
+        rc (slurp-opt (str b ".rc"))]
+    {:rc (when rc (str/trim rc)) :out (or (slurp-opt (str b ".out")) "") :err (or (slurp-opt (str b ".err")) "")}))
+
+(defn classify [classes [id result reason]]
+  (when-not (non-failures result)
+    (or (some (fn [c] (when (some #{id} (:ids c)) (:id c))) classes)
+        (some (fn [c] (when (some #(re-find % (str reason)) (:match c)) (:id c))) classes))))
+
+(defn- q [s] (pr-str (str s)))
+
+(defn judge-all
+  "Every manifest case judged against the unpacked results: rows [id result reason]. `bundle` the staged bundle's directory."
+  [bundle resdir]
+  (let [m (read-manifest bundle)]
+    (vec (for [c m
+               :let [t (r/slurp-latin1 (str bundle "/" (:case c)))
+                     res (result-of resdir (:case c) "g")
+                     [rr why] (try (judge-case (assoc c :text t) res) (catch Throwable e [:fail (str "internal: " (.getMessage e))]))]]
+           [(:id c) rr why]))))
+
+(defn- header [self-test? version]
+  (str ";; repr/mlir's oracle level (bin/repr-mlir oracle judge; doc/mlir/ORACLE.md; queue 633 track G): each oracle-able section of the core tier\n"
+       ";; (7,507) that our reader reads, its generic print against mlir-opt's `--mlir-print-op-generic` of the same text, modulo SSA value and block\n"
+       ";; names and the implicit module: :pass; :fail with the first differing line, classed in test/mlir/divergences-oracle.edn; :not-read (our\n"
+       ";; reader has no custom syntax for it yet, or rejects it: no verdict, not a failure); :expected-error (mlir-opt rejects a section that\n"
+       ";; expects errors). Judged from a record of Homebrew's mlir-opt (the user's run, doc/mlir/ORACLE.md), pinned in test/mlir/oracle-pin.edn.\n"
+       (if self-test?
+         ";; SELF-TEST: this is NOT an oracle record. The results judged are synthetic (our own generic print, renamed), made to exercise the judge.\n"
+         (str ";; mlir-opt: " version "\n"))
+       ";; Read with the Clojure reader.\n"))
+
+(defn judge-main
+  "judge BUNDLE RESULTS CLASSES CONTROLS OUT [--self-test] [--record]"
+  [args]
+  (let [[bundle resdir classes-path controls-path out & more] args
+        self-test? (boolean (some #{"--self-test"} more))
+        record? (boolean (some #{"--record"} more))
+        env (or (slurp-opt (str resdir "/env.txt")) "")
+        version (or (second (re-find #"(?m)^mlir-opt-version: (.*)$" env)) "?")
+        kind (or (second (re-find #"(?m)^kind: (\S+)" env)) "?")
+        _ (when (and self-test? (not= kind "selftest")) (println "oracle judge: --self-test but the results' kind is" kind) (System/exit 1))
+        _ (when (and (not self-test?) (not= kind "oracle")) (println "oracle judge: the results' kind is" (str kind ", not oracle: a self-test is judged with --self-test only")) (System/exit 1))
+        classes (read-string (slurp classes-path))
+        rows (judge-all bundle resdir)
+        by (frequencies (map second rows))
+        failing (remove #(non-failures (second %)) rows)
+        unclassed (remove #(classify classes %) failing)
+        label (if self-test? "oracle judge (SELF-TEST, not an oracle record)" "oracle judge")
+        _ (println (str label ": " (count rows) " sections: " (str/join ", " (map (fn [[k v]] (str v " " (name k))) (sort-by str by)))))
+        _ (doseq [[c n] (sort-by str (frequencies (keep #(classify classes %) failing)))] (println (str "  " n " in class " (name c))))
+        ;; the controls
+        byid (into {} (map (fn [[i r w]] [i [r w]]) rows))
+        mtext (into {} (map (fn [c] [(:id c) c]) (read-manifest bundle)))
+        ctrl-fails (atom 0)
+        ctrls (read-string (slurp controls-path))
+        _ (doseq [{:keys [id kind subject reference]} ctrls]
+            (let [cs (mtext subject) cr (mtext reference)]
+              (if (or (nil? cs) (nil? cr) (= :not-read (first (byid subject))) (= :not-read (first (byid reference))))
+                (println (str "control " id ": left (not read in this run)"))
+                (let [ours (let [t (r/slurp-latin1 (str bundle "/" (:case cs)))
+                                 rd (r/read-section t)]
+                             (when (:forms rd) (p/section-text (:forms rd))))
+                      ours (if (= kind :mutate-use) (some-> ours mutate-use) ours)
+                      theirs (:out (result-of resdir (:case cr) "g"))
+                      d (when ours (compare-prints ours theirs))]
+                  (cond (nil? ours) (println (str "control " id ": left (no print / no mutation)"))
+                        (= kind :same) (if d (do (println (str "FAIL: check " id ": " d)) (swap! ctrl-fails inc)) (println (str "check " id ": the same, as it must")))
+                        d (println (str "control " id ": fails as it must"))
+                        :else (do (println (str "FAIL: control " id ": the comparison passed")) (swap! ctrl-fails inc)))))))
+        problems (atom (vec (concat (map #(str "unclassed: " (first %) " " (nth % 2)) (take 40 unclassed))
+                                    (when (pos? @ctrl-fails) [(str @ctrl-fails " controls did not behave")]))))]
+    (when record?
+      (spit out (str (header self-test? version) "[\n" (apply str (map (fn [[i r w]] (str "[" (q i) " " r " " (q w) "]\n")) (sort-by first rows))) "]\n"))
+      (println (str label ": recorded " (count rows) " rows into " out)))
+    (when-not record?
+      (when-let [old (slurp-opt out)]
+        (let [oldm (into {} (map (fn [[i r]] [i r]) (read-string (str/replace old #"(?m)^;;.*$" ""))))]
+          (doseq [[i r] oldm :when (and (= r :pass) (not= :pass (first (byid i))))] (swap! problems conj (str "was :pass, now " (first (byid i)) ": " i)))
+          (doseq [[i] rows :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i))))))
+    (doseq [p (take 40 @problems)] (println (str "FAIL: " p)))
+    (if (empty? @problems) (println (str label ": ok")) (do (println (str label ": " (count @problems) " problems")) (System/exit 1)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the self-test's synthetic results (never an oracle record)
+
+(defn- strings-apart
+  "f applied to the text outside string literals."
+  [^String s f]
+  (let [sb (StringBuilder.) n (.length s)]
+    (loop [i (long 0) start (long 0)]
+      (cond (>= i n) (.append sb ^String (f (subs s start n)))
+            (= \" (.charAt s i)) (let [j (loop [j (long (inc i))] (cond (>= j n) (long n) (= \\ (.charAt s j)) (recur (+ j 2)) (= \" (.charAt s j)) (long (inc j)) :else (recur (inc j))))]
+                                   (.append sb ^String (f (subs s start i))) (.append sb (subs s i (min j n))) (recur (long j) (long j)))
+            :else (recur (inc i) (long start))))
+    (.toString sb)))
+
+(defn synthetic-rename
+  "An independent renaming (regexps, a global first-appearance map): %name to %K and ^name to ^bbK."
+  ^String [^String s]
+  (let [vm (java.util.HashMap.) bm (java.util.HashMap.)]
+    (strings-apart s
+                   (fn [^String t]
+                     (-> t
+                         (str/replace #"%[A-Za-z0-9_$.\-]+" (fn [m] (or (.get vm m) (let [v (str "%" (.size vm))] (.put vm m v) v))))
+                         (str/replace #"\^[A-Za-z0-9_$.\-]+" (fn [m] (or (.get bm m) (let [v (str "^bb" (.size bm))] (.put bm m v) v)))))))))
+
+(defn wrap-module [^String ours ^String t]
+  (if (single-module? ours) t
+      (str "\"builtin.module\"() ({\n" (apply str (map #(str (if (str/blank? %) "" "  ") % "\n") (str/split-lines (trim-end t)))) "}) : () -> ()\n")))
+
+(defn selftest-main
+  "selftest BUNDLE OUTDIR: synthetic results in run.sh's layout for every case that reads (the others exit 1 with a note)."
+  [[bundle outdir]]
+  (let [m (read-manifest bundle) nread (atom 0)]
+    (doseq [c m
+            :let [t (r/slurp-latin1 (str bundle "/" (:case c)))
+                  base (str outdir "/" (second (re-find #"cases/(c\d+)\.mlir" (:case c))))
+                  rd (r/read-section t)]]
+      (if (:forms rd)
+        (let [ours (p/section-text (:forms rd)) s (wrap-module ours (synthetic-rename ours))]
+          (swap! nread inc)
+          (doseq [md ["g" "c"]] (r/spit-latin1 (str base "." md ".out") s) (r/spit-latin1 (str base "." md ".err") "") (r/spit-latin1 (str base "." md ".rc") "0\n")))
+        (doseq [md ["g" "c"]]
+          (r/spit-latin1 (str base "." md ".out") "") (r/spit-latin1 (str base "." md ".err") "SELFTEST: no synthetic output (this section does not read yet)\nerror: selftest\n")
+          (r/spit-latin1 (str base "." md ".rc") "1\n"))))
+    (println (str "oracle selftest: " (count m) " cases, " @nread " with a synthetic print"))))
+
+(defn -main [& args]
+  (let [[verb & more] args]
+    (case verb
+      "stage" (let [[root mlir-test dir] more] (stage root mlir-test dir))
+      "judge" (judge-main more)
+      "selftest" (selftest-main more)
+      (do (println "arbace.mlir.oracle stage ROOT MLIR_TEST DIR | judge BUNDLE RESULTS CLASSES CONTROLS OUT [--self-test] [--record] | selftest BUNDLE OUTDIR")
+          (System/exit 2)))))
