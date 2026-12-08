@@ -88,6 +88,73 @@
           (not implicit?) nil
           :else (list 'op [] 'builtin.module [] :regions [(list 'region (apply list 'block nil [] ops))] :type '(fn [] [])))))
 
+(declare norm-attr)
+
+(defn canon-loc
+  "A location as MLIR holds it (Location.cpp, LocationParser.cpp): an alias's `(loc X)` taken off in a location's place,
+  a file location of a line alone at column 0, a range of one point a FileLineColLoc, a name location's unknown child
+  dropped, FusedLoc::get's simplification (nested fused locations of the same metadata flattened, unknown ones dropped,
+  duplicates dropped, none the unknown location or `fused<M>[unknown]`, one without metadata itself)."
+  [x]
+  (cond
+    (and (seq? x) (= 'loc (first x))) (canon-loc (second x))
+    (not (seq? x)) x
+    :else
+    (case (first x)
+      file-loc (let [[_ f l c el ec] x]
+                 (cond (= 3 (count x)) (list 'file-loc f l 0)
+                       (<= (count x) 4) x
+                       :else (let [el (or el l)]
+                               (cond (and (= el l) (= ec c)) (list 'file-loc f l c)
+                                     (= el l) (list 'file-loc f l c nil ec)
+                                     :else (list 'file-loc f l c el ec)))))
+      name-loc (let [ch (when (> (count x) 2) (canon-loc (nth x 2)))]
+                 (if (or (nil? ch) (= ch 'unknown-loc)) (list 'name-loc (second x)) (list 'name-loc (second x) ch)))
+      callsite-loc (list 'callsite-loc (canon-loc (second x)) (canon-loc (nth x 2)))
+      fused-loc (let [md (when (> (count x) 2) (norm-attr (nth x 2)))
+                      items (reduce (fn [acc l]
+                                      (let [l (canon-loc l)]
+                                        (cond (and (seq? l) (= 'fused-loc (first l)) (= md (when (> (count l) 2) (nth l 2))))
+                                              (into acc (remove (set acc)) (second l))
+                                              (= l 'unknown-loc) acc
+                                              (some #{l} acc) acc
+                                              :else (conj acc l))))
+                                    [] (second x))]
+                  (cond (and (empty? items) (nil? md)) 'unknown-loc
+                        (empty? items) (list 'fused-loc ['unknown-loc] md)
+                        (and (= 1 (count items)) (nil? md)) (first items)
+                        md (list 'fused-loc items md)
+                        :else (list 'fused-loc items)))
+      x)))
+
+(defn- line-col
+  "SourceMgr::getLineAndColumn of an offset: [line column], both from 1."
+  [^String text ^long at]
+  (loop [i 0 line 1 start 0]
+    (if (>= i at)
+      [line (inc (- at start))]
+      (if (= \newline (.charAt text (int i))) (recur (inc i) (inc line) (inc i)) (recur (inc i) line start)))))
+
+(defn add-locs
+  "The parser's locations (-mlir-print-debuginfo): an op written without `loc(...)` at its first token (its first result,
+  else its name: OperationParser::parseOperation), a block argument at its name, a built op or argument at its parent's,
+  the implicit module at line 0, column 0 (parseSourceFileForTool); `buffer` the buffer's name, `text` the section's."
+  [top ^String buffer ^String text implicit?]
+  (let [pos (fn [x] (when-let [at (:mlir/at (meta x))] (let [[l c] (line-col text at)] (list 'file-loc buffer l c))))
+        walk (fn walk [op parent-loc]
+               (let [o (op-opts op)
+                     own (or (:loc o) (pos (first (nth op 1))) (pos op) parent-loc 'unknown-loc)
+                     o (assoc o :loc own)
+                     o (if-let [rs (:regions o)]
+                         (assoc o :regions (mapv (fn [r] (apply list 'region (map (fn [[h n args & ops]]
+                                                                                      (apply list h n (mapv (fn [a] (if (> (count a) 2) a (conj a (or (pos (first a)) own)))) args)
+                                                                                             (map #(walk % own) ops)))
+                                                                                    (rest r))))
+                                                 rs))
+                         o)]
+                 (rebuild op (nth op 1) (nth op 3) o)))]
+    (walk (if implicit? (rebuild top (nth top 1) (nth top 3) (assoc (op-opts top) :loc (list 'file-loc buffer 0 0))) top) nil)))
+
 (defn- strip-locs
   "The op without its locations (printed only with -mlir-print-debuginfo): its :loc and its blocks' arguments' third
   element."
@@ -133,29 +200,22 @@
 
 (declare norm-attr norm-type)
 
-(def ^:dynamic ^:private *in-dialect*
-  "True inside a dialect attribute's or type's parameters: an integer or float written without a type is a parameter's
-  value (a C++ integer or double the dialect's printer prints), not an attribute: left as it is."
-  false)
-
 (defn- norm-float-text
   "[text type]: a float literal of type `t` as printFloatValue prints its value (the original text when the type's
   semantics are not ported)."
   [text t]
   (if-let [[s _] (when (and (string? text) (float-type? t) (not (contains? *broken* :float-print))) (apf/canonical-text text (name t)))] s text))
 
-(defn- norm-int-attr [[_ v t :as a]]
-  (if (and (nil? t) *in-dialect*)
-   a
-   (let [t (if (nil? t) 'i64 (norm-type t))]
+(defn- norm-int-attr [[_ v t]]
+  (let [t (if (nil? t) 'i64 (norm-type t))]
     (cond (float-type? t) (list 'float (norm-float-text (str v) t) t)
           :else (if-let [[w s] (int-type-info t)]
                   (let [c (canon-int v w s)]
                     (if (and (= w 1) (= s :signless)) (not (zero? (long c))) (list 'int c t)))
-                  (list 'int v t))))))
+                  (list 'int v t)))))
 
-(defn- norm-float-attr [[_ s t :as a]]
-  (if (and (nil? t) *in-dialect*) a (let [t (if (nil? t) 'f64 (norm-type t))] (list 'float (norm-float-text s t) t))))
+(defn- norm-float-attr [[_ s t]]
+  (let [t (if (nil? t) 'f64 (norm-type t))] (list 'float (norm-float-text s t) t)))
 
 (defn- shaped-element-type [t] (when (seq? t) (case (first t) (tensor vector) (nth t 2) nil)))
 
@@ -217,8 +277,10 @@
                          str (if (> (count a) 2) (list 'str (second a) (norm-type (nth a 2))) a)
                          distinct (if (> (count a) 2) (list 'distinct (second a) (norm-attr (nth a 2))) a)
                          strided (let [[_ xs o] a] (if (and (> (count a) 2) (not (and (number? o) (zero? (long o))))) a (list 'strided xs)))
-                         (dialect-attr dialect-type) (binding [*in-dialect* true]
-                                                       (apply list h (second a) (nth a 2) (map norm-attr (drop 3 a))))
+                         ;; a dialect attribute's or type's parameters: its attribute forms are Attributes (a C++
+                         ;; parameter's integer or string is a plain value, which norm-attr leaves)
+                         (dialect-attr dialect-type) (apply list h (second a) (nth a 2) (map norm-attr (drop 3 a)))
+                         loc (list 'loc (canon-loc (second a)))
                          a)))
     :else a))
 
@@ -266,8 +328,12 @@
             (contains? o :props) (update :props norm-attr)
             (contains? o :attrs) (update :attrs norm-attr)
             (contains? o :type) (update :type norm-type)
+            (contains? o :loc) (update :loc canon-loc)
             (contains? o :regions) (update :regions (fn [rs] (mapv (fn [r] (apply list 'region (map (fn [[h n args & ops]]
-                                                                                                         (apply list h n (mapv (fn [a] (assoc a 1 (norm-type (nth a 1)))) args) (map norm-op ops)))
+                                                                                                         (apply list h n (mapv (fn [a] (cond-> (assoc a 1 (norm-type (nth a 1)))
+                                                                                                                                         (> (count a) 2) (assoc 2 (canon-loc (nth a 2)))))
+                                                                                                                               args)
+                                                                                                                (map norm-op ops)))
                                                                                                        (rest r))))
                                                                      rs))))]
     (rebuild op (nth op 1) (nth op 3) o)))
@@ -545,25 +611,54 @@
 ;; SparseTensorAttrDefs.td: SparseTensorEncodingAttr's getAlias, `sparse`
 (register-alias-hook! :attr :sparse-tensor
                       (fn [x] (when (= ["sparse_tensor" "encoding"] (symbol-of x)) ["sparse" false])))
+;; mlir/test/lib/Dialect/Test/TestDialectInterfaces.cpp: TestOpAsmInterface's getAlias (the test dialect's, which
+;; test/IR's alias files check)
+(def ^:private test-string-aliases
+  {"alias_test:dot_in_name" "test.alias" "alias_test:trailing_digit" "test_alias0"
+   "alias_test:trailing_digit_conflict_a" "test_alias_conflict0_1_1_1" "alias_test:trailing_digit_conflict_b" "test_alias_conflict0"
+   "alias_test:trailing_digit_conflict_c" "test_alias_conflict0" "alias_test:trailing_digit_conflict_d" "test_alias_conflict0_"
+   "alias_test:trailing_digit_conflict_e" "test_alias_conflict0_1" "alias_test:trailing_digit_conflict_f" "test_alias_conflict0_1"
+   "alias_test:trailing_digit_conflict_g" "test_alias_conflict0_1_" "alias_test:trailing_digit_conflict_h" "test_alias_conflict0_1_1"
+   "alias_test:prefixed_digit" "0_test_alias" "alias_test:prefixed_symbol" "%test" "alias_test:tensor_encoding" "test_encoding"})
+
+(register-alias-hook! :attr :test
+                      (fn [x]
+                        (cond (= ["test" "nested_alias"] (symbol-of x))
+                              (when-let [n (get {"alias_test:trailing_digit_conflict_base" "unique_base"
+                                                 "alias_test:trailing_digit_conflict_base_conflict" "unique_base"
+                                                 "alias_test:trailing_digit_conflict_base1" "unique_base1"}
+                                                (let [v (:value (nth x 3 nil))] (if (and (seq? v) (= 'str (first v))) (second v) v)))]
+                                [n true])
+                              :else (let [v (cond (string? x) x (and (seq? x) (= 'str (first x)) (= 2 (count x))) (second x))]
+                                      (when-let [n (get test-string-aliases v)] [n true])))))
+(register-alias-hook! :type :test
+                      (fn [x]
+                        (cond (and (seq? x) (= 'tuple (first x)) (seq (rest x)) (every? #(= ["test" "smpla"] (symbol-of %)) (rest x))) ["test_tuple" true]
+                              (= ["test" "int"] (symbol-of x)) (let [p (nth x 3 nil)]
+                                                                 (when (and (map? p) (= "unsigned" (str (:signedness p))) (= 8 (:width p))) ["test_ui8" true]))
+                              :else nil)))
 
 (def ^:private builtin-attr-heads
   '#{int float str dense dense-typed dense-resource sparse array affine-map affine-set strided distinct loc sym attr-alias
      opaque-attr file-loc name-loc callsite-loc fused-loc})
 
 (defn- builtin-attr? [a] (or (not (seq? a)) (contains? builtin-attr-heads (first a)) (contains? type-heads (first a))))
+(defn- location? [a] (or (= a 'unknown-loc) (and (seq? a) (contains? '#{file-loc name-loc callsite-loc fused-loc} (first a)))))
 (defn- builtin-type? [t] (or (symbol? t) (and (seq? t) (contains? type-heads (first t)))))
+(defn- type-form? [x] (or (builtin-type? x) (and (seq? x) (= 'dialect-type (first x)))))
 
 (defn- generate-alias
   "AliasInitializer::generateAlias: the alias name (sanitized, `$_-` allowed) or nil."
   [kind x]
   (let [builtin (if (= kind :attr)
+                  (if (= x 'unknown-loc) "loc"
                   (when (seq? x)
                     (case (first x)
                       affine-map "map"
                       affine-set "set"
                       distinct (when (and (> (count x) 2) (not= 'unit (nth x 2))) "distinct")
                       (file-loc name-loc callsite-loc fused-loc) "loc"
-                      nil))
+                      nil)))
                   (when (and (seq? x) (= 'tuple (first x)) (> (count (rest x)) 16)) "tuple"))
         [nm _] (reduce (fn [[nm final?] [_ f]] (if final? (reduced [nm final?]) (if-let [[n fin] (f x)] [n fin] [nm final?])))
                        [builtin false] (get @alias-hooks kind))]
@@ -594,6 +689,12 @@
                  (dense sparse dense-resource) [[:type (last x) false]]
                  dense-typed [[:type (second x) false]]
                  opaque-attr (when (> (count x) 3) [[:type (nth x 3) false]])
+                 ;; a location's sub-elements (walkImmediateSubElements): a name's child, a call site's callee and
+                 ;; caller, a fused location's locations and metadata; `(loc X)` is X
+                 loc [[:attr (second x) false]]
+                 name-loc (when (> (count x) 2) [[:attr (nth x 2) false]])
+                 callsite-loc [[:attr (second x) false] [:attr (nth x 2) false]]
+                 fused-loc (into (mapv (fn [l] [:attr l false]) (second x)) (when (> (count x) 2) [[:attr (nth x 2) false]]))
                  nil)
       :else nil)))
 
@@ -619,7 +720,9 @@
                          ;; a dialect's attribute or type: what its printer prints (Dialect::printAttribute on the dummy printer)
                          (let [found (ArrayList.)]
                            (binding [pr/*print-hook* (fn [k y print]
-                                                       (if (identical? y x) (print y) (do (.add found [k y false]) (binding [pr/*print-hook* nil] (print y)))))]
+                                                       (cond (= k :alias) (do (.add found [(if (type-form? y) :type :attr) y false]) "#_")
+                                                             (identical? y x) (print y)
+                                                             :else (do (.add found [(if (= k :loc) :attr k) y false]) (binding [pr/*print-hook* nil] (print y)))))]
                              (try (if (= kind :type) (pr/type-str x) (pr/attr-str x)) (catch Throwable _ nil)))
                            (vec (remove (fn [[k _]] (= k :label)) found))))
               res (mapv (fn [[k y _]] (visit! st k y can-defer)) children)
@@ -800,6 +903,11 @@
     (let [^HashMap aliases (.get ps :aliases)]
       (case kind
         :label (str (print x) (or (when-not (contains? *broken* :pred-comments) (.get ^IdentityHashMap (.get ps :comments) x)) ""))
+        :alias (when-let [a (.get aliases [(if (type-form? x) :type :attr) x])]
+                 (when (or (not (:type? a)) (.contains ^HashSet (.get ps :printed-types) (:text a))) (:text a)))
+        :loc (if (= [:attr x] (.get ps :skip))
+               (do (.put ps :skip nil) (print x))
+               (if-let [a (.get aliases [:attr x])] (:text a) (print x)))
         :type (if (= [kind x] (.get ps :skip))
                 (do (.put ps :skip nil) (print x))
                 (let [a (.get aliases [:type x])]
@@ -810,6 +918,7 @@
                 (do (when (= [kind x] (.get ps :skip)) (.put ps :skip nil))
                     (cond
                       (vector? x) (str "[" (str/join ", " (map elided-text x)) "]")
+                      (and (seq? x) (= 'loc (first x)) (.get aliases [:attr (second x)])) (:text (.get aliases [:attr (second x)]))
                       (and (seq? x) (#{'affine-map 'affine-set} (first x)))
                       (str (if (= 'affine-map (first x)) "affine_map<" "affine_set<") (ks/print-map-or-set x) ">")
                       (and (seq? x) (= 'dense (first x)) (= 3 (count x))) (or (dense-text x pr/type-str) (print x))
@@ -835,11 +944,17 @@
         as (alias-state)
         _ (when-not (:local-scope? opts)
             (binding [pr/*print-hook* (fn [kind x print]
-                                        (cond *nested* (print x)
+                                        (cond (and *nested* (= kind :alias)) nil
+                                              *nested* (print x)
                                               (= kind :label) (print x)
                                               (and pr/*bare* (seq? x) (#{'affine-map 'affine-set} (first x))) (print x)
+                                              ;; an op's or a block argument's location (printed with -mlir-print-debuginfo)
+                                              ;; can be deferred; one inside an attribute is that attribute's child
+                                              (= kind :loc) (do (visit! as :attr x true) (binding [*nested* true] (print x)))
+                                              (= kind :alias) (do (visit! as (if (type-form? x) :type :attr) x false) "#_")
                                               :else (do (visit! as kind x false) (binding [*nested* true] (print x)))))
-                      af/*built-print* built-expr-printer]
+                      af/*built-print* built-expr-printer
+                      pr/*mlir-opt* true]
               (asm/section-items [top] flags :canonical)))
         aliases (if (or (:local-scope? opts) (contains? *broken* :alias-hoisting)) [] (initialize-aliases as))
         ps (HashMap.)]
@@ -848,14 +963,17 @@
     (.put ps :printed-types (HashSet.))
     (.put ps :distinct (HashMap.))
     (binding [pr/*print-hook* (print-hook ps)
-              af/*built-print* built-expr-printer]
+              af/*built-print* built-expr-printer
+              pr/*mlir-opt* true]
       (let [sb (StringBuilder.)
             print-aliases (fn [deferred?]
                             (doseq [a aliases :when (= (boolean (:defer a)) deferred?)]
                               (let [[kind x] (:key a)]
                                 (.put ps :skip (:key a))
                                 (.append sb (:text a)) (.append sb " = ")
-                                (.append sb (if (= kind :type) (pr/type-str x) (pr/attr-str x)))
+                                (.append sb (cond (= kind :type) (pr/type-str x)
+                                                  (location? x) (str "loc(" (pr/loc-str x) ")")
+                                                  :else (pr/attr-str x)))
                                 (.put ps :skip nil)
                                 (when (= kind :type) (.add ^HashSet (.get ps :printed-types) (:text a)))
                                 (.append sb "\n"))))]
@@ -875,7 +993,8 @@
   "One buffer's processing (MlirOptMain.cpp's processBuffer and performActions without a pass): {:out TEXT} or {:error
   {:line :col :msg}} (the section's line and column)."
   [^String text opts]
-  (let [rd (try {:forms (first (g/parse-section text))}
+  (let [buffer (or (:buffer opts) "<stdin>")
+        rd (try {:forms (first (g/parse-section text))}
                 (catch arbace.lang.ExceptionInfo e
                   (let [d (ex-data e)]
                     (cond (:mlir/custom d) {:error {:line (:line (:mlir/custom d)) :col 1 :msg (str "custom syntax not read: " (pr-str (:mlir/custom d)))}}
@@ -884,10 +1003,11 @@
     (if (:error rd)
       rd
       (let [forms (resolve-aliases (:forms rd))
-            top (module-of forms (not (:no-implicit-module? opts)))]
+            top (module-of forms (not (:no-implicit-module? opts)))
+            implicit? (and top (not (some #(identical? top %) forms)))]
         (if (nil? top)
           {:error {:line 1 :col 1 :msg "source must contain a single top-level operation, found: more"}}
-          (let [top (norm-op (if (:debuginfo? opts) top (strip-locs top)))]
+          (let [top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
             {:out (str (print-top top opts) "\n")}))))))
 
 (def ^:private accepted-flags
@@ -897,7 +1017,8 @@
    "-verify-roundtrip" :verify-roundtrip "--verify-roundtrip" :verify-roundtrip
    "-mlir-print-local-scope" :local-scope? "--mlir-print-local-scope" :local-scope?
    "-mlir-print-unique-ssa-ids" :unique-ids? "--mlir-print-unique-ssa-ids" :unique-ids?
-   "-no-implicit-module" :no-implicit-module? "--no-implicit-module" :no-implicit-module?})
+   "-no-implicit-module" :no-implicit-module? "--no-implicit-module" :no-implicit-module?
+   "-mlir-print-debuginfo" :debuginfo? "--mlir-print-debuginfo" :debuginfo?})
 
 (defn parse-args
   "mlir-opt's command line, the options the parse-and-print RUN lines use: {:opts :input :output} or {:refused OPTION}."
@@ -935,7 +1056,11 @@
           failed (atom false)]
       (doseq [[i [start part]] (map-indexed vector parts)]
         (when (pos? i) (.append out "// -----\n"))
-        (let [r (try (print-section part opts)
+        (let [buffer (if marker
+                       ;; splitAndProcessBuffer's chunk: "within split at NAME:LINE offset " (ToolUtilities.cpp)
+                       (str "within split at " name ":" (inc (count (filter #(= \newline %) (subs text 0 start)))) " offset ")
+                       name)
+              r (try (print-section part (assoc opts :buffer buffer))
                      (catch Throwable e {:error {:line 1 :col 1 :msg (str "arbace's printer failed: " (or (ex-message e) (str e)))}}))]
           (if-let [e (:error r)]
             (let [line0 (count (filter #(= \newline %) (subs text 0 start)))]
