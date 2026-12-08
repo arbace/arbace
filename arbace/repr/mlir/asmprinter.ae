@@ -1,0 +1,1193 @@
+(ns arbace.repr.mlir.asmprinter
+  "ML7's printer: mlir-opt's canonical text of a section's forms (queue 633, track E2b; doc/mlir/ASMPRINTER.md), a port of
+  llvmorg-23.1.5's mlir/lib/IR/AsmPrinter.cpp above arbace.repr.mlir.asm's printers (D's API) and the ops' registered
+  printers: Operation::print's top level (printTopLevelOperation: the aliases, the operation, the deferred aliases),
+  SSANameState (`%0`, `%arg0`, `^bb1`, the ops' getAsmResultNames and getAsmBlockArgumentNames hooks, registered with
+  register-op!'s :asm-result-names and :asm-block-argument-names), AliasInitializer and AliasState (`#map`, `#set`,
+  `!tuple`, the dialects' getAlias hooks, the order and the uniquing of the names), the block labels' predecessor
+  comments, printAttributeImpl's elision rules, and the implicit `module { }` of parseSourceFileForTool
+  (mlir/lib/Tools/mlir-opt/MlirOptMain.cpp's performActions). Before printing, the forms are made what MLIR holds after
+  parsing (`normalize`): the aliases resolved, an integer attribute's value of its type's width, a float's value as
+  printFloatValue prints it (arbace.repr.mlir.apfloat), affine maps and sets as AffineExpr.cpp builds them
+  (arbace.repr.mlir.affine-simplify), memref's identity layout and default memory space dropped. `mlir-opt` is the
+  tool arbace.mlir.lit runs for mlir-opt's RUN lines without a pass. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.string :as str]
+            [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.print :as pr]
+            [arbace.repr.mlir.affine :as af]
+            [arbace.repr.mlir.affine-simplify :as ks]
+            [arbace.repr.mlir.apfloat :as apf]
+            [arbace.repr.mlir.ops.names :as names])
+  (:import [java.math BigInteger]
+           [java.nio.charset StandardCharsets]
+           [java.util ArrayList HashMap HashSet IdentityHashMap]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *broken*
+  "The negative controls' knob (test/mlir/controls-print.edn): a set of the rules to break, each of which must make its
+  files fail: :alias-hoisting (no alias: every attribute and type printed in place), :result-names (no getAsmResultNames
+  nor getAsmBlockArgumentNames), :float-print (a float printed as written), :pred-comments (no predecessor comment).
+  Empty but in the controls."
+  #{})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; forms
+
+(defn- op? [x] (and (seq? x) (= 'op (first x))))
+(defn op-name ^String [op] (let [n (nth op 2)] (if (symbol? n) (name n) (str n))))
+(defn- op-opts [op] (apply hash-map (drop 4 op)))
+(defn- op-regions [op] (:regions (op-opts op)))
+
+(def ^:private key-order [:succ :props :regions :attrs :type :loc])
+
+(defn- rebuild
+  "The op with its results, operands and options (a map, written in the forms' key order)."
+  [op results operands opts]
+  (with-meta (apply list 'op results (nth op 2) operands
+                    (concat (mapcat (fn [k] (when (contains? opts k) [k (get opts k)])) key-order)
+                            (mapcat identity (apply dissoc opts key-order))))
+    (meta op)))
+
+(defn- result-groups
+  "A results vector's written groups: [[base count] ...] (`%x:3` [\"%x\" 3])."
+  [results]
+  (mapv (fn [s] (let [n (name s) i (.lastIndexOf n ":")]
+                  (if (pos? i) [(subs n 0 i) (Long/parseLong (subs n (inc i)))] [n 1])))
+        results))
+
+(defn- num-results ^long [op] (reduce + 0 (map second (result-groups (nth op 1)))))
+
+(defn- count-ops ^long [op] (inc (reduce + 0 (for [r (op-regions op) blk (rest r) o (drop 3 blk)] (count-ops o)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the input as MLIR holds it after parsing
+
+(defn resolve-aliases
+  "The section's alias definitions applied (the parser's: an alias use is its value) and dropped."
+  [forms]
+  (let [defs (into {} (for [x forms :when (and (seq? x) (= 'attr-alias-def (first x)))] [(second x) (nth x 2)]))
+        tdefs (into {} (for [x forms :when (and (seq? x) (= 'type-alias-def (first x)))] [(second x) (nth x 2)]))
+        sub (fn sub [x]
+              (cond (and (seq? x) (= 'attr-alias (first x)) (contains? defs (second x))) (sub (defs (second x)))
+                    (and (seq? x) (= 'type-alias (first x)) (contains? tdefs (second x))) (sub (tdefs (second x)))
+                    (seq? x) (with-meta (apply list (map sub x)) (meta x))
+                    (vector? x) (mapv sub x)
+                    (map? x) (into {} (map (fn [[k v]] [k (sub v)])) x)
+                    :else x))]
+    (vec (for [x forms :when (not (and (seq? x) (#{'attr-alias-def 'type-alias-def} (first x))))] (sub x)))))
+
+(defn module-of
+  "parseSourceFileForTool's top level (mlir/lib/Tools/ParseUtilities.h, Parser.h constructContainerOpForParserIfNecessary):
+  the section's one builtin.module, else its ops in a new one; nil when `implicit?` is false and the section is not one op."
+  [forms implicit?]
+  (let [ops (filterv op? forms)]
+    (cond (and (= 1 (count ops)) (or (not implicit?) (= "builtin.module" (op-name (first ops))))) (first ops)
+          (not implicit?) nil
+          :else (list 'op [] 'builtin.module [] :regions [(list 'region (apply list 'block nil [] ops))] :type '(fn [] [])))))
+
+(declare norm-attr)
+
+(defn canon-loc
+  "A location as MLIR holds it (Location.cpp, LocationParser.cpp): an alias's `(loc X)` taken off in a location's place,
+  a file location of a line alone at column 0, a range of one point a FileLineColLoc, a name location's unknown child
+  dropped, FusedLoc::get's simplification (nested fused locations of the same metadata flattened, unknown ones dropped,
+  duplicates dropped, none the unknown location or `fused<M>[unknown]`, one without metadata itself)."
+  [x]
+  (cond
+    (and (seq? x) (= 'loc (first x))) (canon-loc (second x))
+    (not (seq? x)) x
+    :else
+    (case (first x)
+      file-loc (let [[_ f l c el ec] x]
+                 (cond (= 3 (count x)) (list 'file-loc f l 0)
+                       (<= (count x) 4) x
+                       :else (let [el (or el l)]
+                               (cond (and (= el l) (= ec c)) (list 'file-loc f l c)
+                                     (= el l) (list 'file-loc f l c nil ec)
+                                     :else (list 'file-loc f l c el ec)))))
+      name-loc (let [ch (when (> (count x) 2) (canon-loc (nth x 2)))]
+                 (if (or (nil? ch) (= ch 'unknown-loc)) (list 'name-loc (second x)) (list 'name-loc (second x) ch)))
+      callsite-loc (list 'callsite-loc (canon-loc (second x)) (canon-loc (nth x 2)))
+      fused-loc (let [md (when (> (count x) 2) (norm-attr (nth x 2)))
+                      items (reduce (fn [acc l]
+                                      (let [l (canon-loc l)]
+                                        (cond (and (seq? l) (= 'fused-loc (first l)) (= md (when (> (count l) 2) (nth l 2))))
+                                              (into acc (remove (set acc)) (second l))
+                                              (= l 'unknown-loc) acc
+                                              (some #{l} acc) acc
+                                              :else (conj acc l))))
+                                    [] (second x))]
+                  (cond (and (empty? items) (nil? md)) 'unknown-loc
+                        (empty? items) (list 'fused-loc ['unknown-loc] md)
+                        (and (= 1 (count items)) (nil? md)) (first items)
+                        md (list 'fused-loc items md)
+                        :else (list 'fused-loc items)))
+      x)))
+
+(defn- line-col
+  "SourceMgr::getLineAndColumn of an offset: [line column], both from 1."
+  [^String text ^long at]
+  (loop [i 0 line 1 start 0]
+    (if (>= i at)
+      [line (inc (- at start))]
+      (if (= \newline (.charAt text (int i))) (recur (inc i) (inc line) (inc i)) (recur (inc i) line start)))))
+
+(defn add-locs
+  "The parser's locations (-mlir-print-debuginfo): an op written without `loc(...)` at its first token (its first result,
+  else its name: OperationParser::parseOperation), a block argument at its name, a built op or argument at its parent's,
+  the implicit module at line 0, column 0 (parseSourceFileForTool); `buffer` the buffer's name, `text` the section's."
+  [top ^String buffer ^String text implicit?]
+  (let [pos (fn [x] (when-let [at (:mlir/at (meta x))] (let [[l c] (line-col text at)] (list 'file-loc buffer l c))))
+        walk (fn walk [op parent-loc]
+               (let [o (op-opts op)
+                     own (or (:loc o) (pos (first (nth op 1))) (pos op) parent-loc 'unknown-loc)
+                     o (assoc o :loc own)
+                     o (if-let [rs (:regions o)]
+                         (assoc o :regions (mapv (fn [r] (apply list 'region (map (fn [[h n args & ops]]
+                                                                                      (apply list h n (mapv (fn [a] (if (> (count a) 2) a (conj a (or (pos (first a)) own)))) args)
+                                                                                             (map #(walk % own) ops)))
+                                                                                    (rest r))))
+                                                 rs))
+                         o)]
+                 (rebuild op (nth op 1) (nth op 3) o)))]
+    (walk (if implicit? (rebuild top (nth top 1) (nth top 3) (assoc (op-opts top) :loc (list 'file-loc buffer 0 0))) top) nil)))
+
+(defn- strip-locs
+  "The op without its locations (printed only with -mlir-print-debuginfo): its :loc and its blocks' arguments' third
+  element."
+  [op]
+  (let [o (op-opts op)
+        o (dissoc o :loc)
+        o (if-let [rs (:regions o)]
+            (assoc o :regions (mapv (fn [r] (apply list 'region (map (fn [[h n args & ops]]
+                                                                         (apply list h n (mapv (fn [a] (subvec a 0 (min 2 (count a)))) args) (map strip-locs ops)))
+                                                                       (rest r))))
+                                    rs))
+            o)]
+    (rebuild op (nth op 1) (nth op 3) o)))
+
+;; attributes and types (Parser.cpp, AttributeParser.cpp, BuiltinTypes.cpp, BuiltinAttributes.cpp)
+
+(defn- int-type-info
+  "An integer type's [width signedness] (:signless :signed :unsigned; index [64 :index]), else nil."
+  [t]
+  (cond (= t 'index) [64 :index]
+        (symbol? t) (when-let [[_ s w] (re-matches #"(si|ui|i)([0-9]+)" (name t))]
+                      [(Long/parseLong w) (case s "si" :signed "ui" :unsigned "i" :signless)])
+        :else nil))
+
+(defn- float-type? [t] (and (symbol? t) (some? (apf/semantics (name t)))))
+
+(defn- int-literal-value ^BigInteger [v]
+  (cond (integer? v) (biginteger v)
+        (string? v) (let [^String s v neg (.startsWith s "-") s (if neg (subs s 1) s)
+                          b (if (or (.startsWith s "0x") (.startsWith s "0X")) (BigInteger. (subs s 2) 16) (BigInteger. s))]
+                      (if neg (.negate b) b))
+        :else (biginteger v)))
+
+(defn- big->num [^BigInteger b] (if (< (.bitLength b) 64) (.longValue b) (bigint b)))
+
+(defn- canon-int
+  "APInt::print(os, isSigned) of a value of `width` bits: signed but for unsigned types."
+  [v ^long width signedness]
+  (let [b (int-literal-value v)
+        m (.shiftLeft BigInteger/ONE (int width))
+        u (.mod b m)]
+    (big->num (if (and (not= signedness :unsigned) (.testBit u (int (dec width)))) (.subtract u m) u))))
+
+(declare norm-attr norm-type)
+
+(defn- norm-float-text
+  "[text type]: a float literal of type `t` as printFloatValue prints its value (the original text when the type's
+  semantics are not ported)."
+  [text t]
+  (if-let [[s _] (when (and (string? text) (float-type? t) (not (contains? *broken* :float-print))) (apf/canonical-text text (name t)))] s text))
+
+(defn- norm-int-attr [[_ v t]]
+  (let [t (if (nil? t) 'i64 (norm-type t))]
+    (cond (float-type? t) (list 'float (norm-float-text (str v) t) t)
+          :else (if-let [[w s] (int-type-info t)]
+                  (let [c (canon-int v w s)]
+                    (if (and (= w 1) (= s :signless)) (not (zero? (long c))) (list 'int c t)))
+                  (list 'int v t)))))
+
+(defn- norm-float-attr [[_ s t]]
+  (let [t (if (nil? t) 'f64 (norm-type t))] (list 'float (norm-float-text s t) t)))
+
+(defn- shaped-element-type [t] (when (seq? t) (case (first t) (tensor vector) (nth t 2) nil)))
+
+(defn- norm-element
+  "A dense literal's element of element type `et`."
+  [e et]
+  (cond (vector? e) (mapv #(norm-element % et) e)
+        (and (seq? e) (= 'float (first e))) (if (float-type? et) (list 'float (norm-float-text (second e) et)) e)
+        (and (seq? e) (= 'cplx (first e))) (let [ct (when (and (seq? et) (= 'complex (first et))) (second et))]
+                                             (list 'cplx (norm-element (second e) ct) (norm-element (nth e 2) ct)))
+        (or (integer? e) (and (string? e) (re-matches #"-?(0x[0-9a-fA-F]+|[0-9]+)" e)))
+        (if-let [[w s] (int-type-info et)]
+          (let [c (canon-int e w s)] (if (and (= w 1) (= s :signless)) (not (zero? (long c))) c))
+          (if (and (float-type? et) (string? e) (.startsWith ^String e "0x")) (list 'float (norm-float-text e et)) e))
+        :else e))
+
+(defn- elements [lit] (if (vector? lit) (mapcat elements lit) [lit]))
+
+(defn- norm-dense [[h lit t :as a]]
+  (if (not= 3 (count a))
+    a
+    (let [t (norm-type t) et (shaped-element-type t)]
+      (if (or (nil? lit) (string? lit))
+        (list h lit t)
+        (let [lit (norm-element lit et)
+              xs (elements lit)]
+          ;; DenseIntOrFPElementsAttrStorage::getKey: every element equal is a splat
+          (list h (if (and (vector? lit) (seq xs) (apply = xs)) (first xs) lit) t))))))
+
+(defn- norm-array [[_ t xs :as a]]
+  (if (< (count a) 3)
+    a
+    (list 'array t (mapv (fn [e] (cond (float-type? t) (if (and (seq? e) (= 'float (first e))) (norm-float-text (second e) t) e)
+                                       (int-type-info t) (let [[w s] (int-type-info t)]
+                                                           (if (or (integer? e) (string? e))
+                                                             (let [c (canon-int e w s)] (if (= w 1) (not (zero? (long c))) c))
+                                                             e))
+                                       :else e))
+                         xs))))
+
+(def ^:private type-heads '#{complex tuple vector tensor memref fn type-alias opaque-type})
+
+(defn norm-attr
+  "An attribute as MLIR holds it after parsing (see the namespace's doc)."
+  [a]
+  (cond
+    (vector? a) (mapv norm-attr a)
+    (map? a) (into {} (map (fn [[k v]] [k (norm-attr v)])) a)
+    (symbol? a) (norm-type a)
+    (seq? a) (let [h (first a)]
+               (cond
+                 (contains? type-heads h) (norm-type a)
+                 :else (case h
+                         int (norm-int-attr a)
+                         float (norm-float-attr a)
+                         (affine-map affine-set) (ks/build-map-or-set a)
+                         (dense sparse) (if (= h 'dense) (norm-dense a) a)
+                         array (norm-array a)
+                         str (if (> (count a) 2) (list 'str (second a) (norm-type (nth a 2))) a)
+                         distinct (if (> (count a) 2) (list 'distinct (second a) (norm-attr (nth a 2))) a)
+                         strided (let [[_ xs o] a] (if (and (> (count a) 2) (not (and (number? o) (zero? (long o))))) a (list 'strided xs)))
+                         ;; a dialect attribute's or type's parameters: its attribute forms are Attributes (a C++
+                         ;; parameter's integer or string is a plain value, which norm-attr leaves)
+                         (dialect-attr dialect-type) (apply list h (second a) (nth a 2) (map norm-attr (drop 3 a)))
+                         loc (list 'loc (canon-loc (second a)))
+                         a)))
+    :else a))
+
+(defn- zero-int? [a] (and (seq? a) (= 'int (first a)) (zero? (.signum (int-literal-value (second a))))))
+
+(defn- norm-memory-space
+  "MemRefType's memory space: 0 dropped (skipDefaultMemorySpace), an integer's i64 elided in print (AttrTypeElision::May)."
+  [s]
+  (cond (zero-int? s) nil
+        (and (seq? s) (= 'int (first s)) (or (= 2 (count s)) (= 'i64 (nth s 2)))) (list 'int (canon-int (second s) 64 :signless))
+        :else (norm-attr s)))
+
+(defn- layout-attr? [a] (and (seq? a) (contains? '#{affine-map strided} (first a))))
+
+(defn norm-type
+  "A type as MLIR holds it: memref's identity affine layout dropped (MemRefType::get), its default memory space dropped."
+  [t]
+  (if-not (seq? t)
+    t
+    (case (first t)
+      memref (let [[_ dims elt & attrs] t
+                   elt (norm-type elt)]
+               (if (= '* dims)
+                 (let [s (when (seq attrs) (norm-memory-space (first attrs)))] (apply list 'memref '* elt (when s [s])))
+                 (let [[layout space] (case (count attrs) 0 [nil nil] 1 (if (layout-attr? (first attrs)) [(first attrs) nil] [nil (first attrs)])
+                                        [(first attrs) (second attrs)])
+                       layout (when layout
+                                (if (= 'affine-map (first layout))
+                                  (let [b (ks/build-map layout)] (when-not (ks/identity-map? b) b))
+                                  (norm-attr layout)))
+                       space (when space (norm-memory-space space))]
+                   (apply list 'memref dims elt (concat (when layout [layout]) (when space [space]))))))
+      tensor (let [[_ dims elt enc] t] (if (> (count t) 3) (list 'tensor dims (norm-type elt) (norm-attr enc)) (list 'tensor dims (norm-type elt))))
+      vector (list 'vector (second t) (norm-type (nth t 2)))
+      complex (list 'complex (norm-type (second t)))
+      tuple (apply list 'tuple (map norm-type (rest t)))
+      fn (list 'fn (mapv norm-type (second t)) (mapv norm-type (nth t 2)))
+      ;; a dialect type's parameters (its attribute forms Attributes, its types Types)
+      dialect-type (norm-attr t)
+      t)))
+
+(defn- norm-op
+  "The op's attributes and types as MLIR holds them, its regions' too."
+  [op]
+  (let [o (op-opts op)
+        o (cond-> o
+            (contains? o :props) (update :props norm-attr)
+            (contains? o :attrs) (update :attrs norm-attr)
+            (contains? o :type) (update :type norm-type)
+            (contains? o :loc) (update :loc canon-loc)
+            (contains? o :regions) (update :regions (fn [rs] (mapv (fn [r] (apply list 'region (map (fn [[h n args & ops]]
+                                                                                                         (apply list h n (mapv (fn [a] (cond-> (assoc a 1 (norm-type (nth a 1)))
+                                                                                                                                         (> (count a) 2) (assoc 2 (canon-loc (nth a 2)))))
+                                                                                                                               args)
+                                                                                                                (map norm-op ops)))
+                                                                                                       (rest r))))
+                                                                     rs))))]
+    (rebuild op (nth op 1) (nth op 3) o)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; SSANameState (AsmPrinter.cpp:1395-1862)
+
+(defn sanitize-identifier
+  "sanitizeIdentifier(name, buffer, allowedPunctChars): a name that starts with a digit (or an invalid character) gets a
+  `_` before it; an invalid character becomes its hexadecimal code (a space `_`)."
+  (^String [^String nm] (sanitize-identifier nm "$._-"))
+  (^String [^String nm ^String allowed]
+   (let [valid (fn [c] (let [c (char c)] (or (and (< (int c) 128) (Character/isLetterOrDigit c)) (>= (.indexOf allowed (int c)) 0))))
+         copy (fn [^StringBuilder sb] (doseq [c nm] (cond (valid c) (.append sb c) (= c \space) (.append sb \_)
+                                                          :else (.append sb (.toUpperCase (Integer/toHexString (bit-and (int c) 255)))))) sb)
+         c0 (.charAt nm 0)]
+     (cond (or (Character/isDigit c0) (and (not (valid c0)) (not= c0 \space))) (.toString ^StringBuilder (copy (StringBuilder. "_")))
+           (every? valid nm) nm
+           :else (.toString ^StringBuilder (copy (StringBuilder.)))))))
+
+(defn- new-scope [parent] (object-array [parent (HashSet.)]))
+(defn- in-scope? [^objects sc ^String n] (loop [^objects s sc] (cond (nil? s) false (.contains ^HashSet (aget s 1) n) true :else (recur (aget s 0)))))
+
+(defn- id-of ^long [^IdentityHashMap m x] (or (.get m x) (let [i (.size m)] (.put m x (Long/valueOf i)) i)))
+
+(defn- ods-group-sizes
+  "getODSResultIndexAndLength's lengths: each ODS result's count of values in the op (AttrSizedResultSegments'
+  resultSegmentSizes, else the variadic results sharing what the fixed ones leave)."
+  [op d n]
+  (let [rs (:results d)
+        var? (fn [r] (contains? #{:variadic :optional :variadic-of-variadic} (:kind r)))
+        nvar (count (filter var? rs))]
+    (cond
+      (zero? nvar) (mapv (constantly 1) rs)
+      (asm/op-has-trait? (:name d) "::mlir::OpTrait::AttrSizedResultSegments")
+      (let [seg (asm/op-attr op "resultSegmentSizes")] (if (and (seq? seg) (= 'array (first seg))) (vec (nth seg 2)) (mapv (constantly 1) rs)))
+      :else (let [each (quot (- (long n) (- (count rs) nvar)) nvar)] (mapv #(if (var? %) each 1) rs)))))
+
+(def ^:private ods-names-cache (HashMap.))
+
+(defn ods-result-names
+  "OpDefinitionsGen.cpp's genOpAsmInterface: an op of more than one ODS result, none of them declaring OpAsmOpInterface,
+  some named, names the first value of each result group by its ODS name: the hook, or nil."
+  [^String nm]
+  (if (.containsKey ^HashMap ods-names-cache nm)
+    (.get ^HashMap ods-names-cache nm)
+    (let [d (asm/op-def nm)
+          rs (:results d)
+          f (when (and d (> (count rs) 1) (not (asm/op-has-trait? nm "::mlir::OpAsmOpInterface::Trait")) (some #(seq (:name %)) rs))
+              (fn [op]
+                (let [sizes (ods-group-sizes op d (num-results op))]
+                  (loop [i 0 start 0 out []]
+                    (if (>= i (count rs))
+                      out
+                      (let [len (long (nth sizes i 0))]
+                        (recur (inc i) (+ start len) (if (pos? len) (conj out [start (or (:name (nth rs i)) "")]) out))))))))]
+      (.put ^HashMap ods-names-cache nm f)
+      f)))
+
+(defn- hook [nm k]
+  (when-not (contains? *broken* :result-names)
+   (or (get (.get ^java.util.Map asm/op-registry nm) k)
+      (when (= k :asm-result-names) (ods-result-names nm)))))
+
+(defn- set-name!
+  "SSANameState::setValueName: \"\" the default numbering, else the name uniqued in the scope (uniqueValueName)."
+  [st key ^String nm ^longs ctr sc]
+  (let [^HashMap ids (:ids st) ^HashMap names (:names st)]
+    (if (= "" nm)
+      (do (.put ids key (Long/valueOf (aget ctr 0))) (aset ctr 0 (inc (aget ctr 0))))
+      (let [n (sanitize-identifier nm)
+            n (if-not (in-scope? sc n)
+                n
+                (loop [] (let [p (str n "_" (aget ctr 2))] (aset ctr 2 (inc (aget ctr 2))) (if (in-scope? sc p) (recur) p))))]
+        (.add ^HashSet (aget ^objects sc 1) n)
+        (.put ids key :named)
+        (.put names key n)))))
+
+(defn- number-op!
+  "SSANameState::numberValuesInOp."
+  [st op ^longs ctr sc]
+  (let [oid (id-of (:ops st) op)
+        groups (ArrayList. [0])
+        n (num-results op)]
+    (when-not (:generic? st)
+      (when-let [f (hook (op-name op) :asm-result-names)]
+        (doseq [[r nm] (f op) :when (< (long r) n)]
+          (set-name! st [:r oid (long r)] nm ctr sc)
+          (when (pos? (long r)) (.add groups (long r))))))
+    (when (pos? n)
+      (let [k [:r oid 0]]
+        (when-not (.containsKey ^HashMap (:ids st) k)
+          (.put ^HashMap (:ids st) k (Long/valueOf (aget ctr 0))) (aset ctr 0 (inc (aget ctr 0)))))
+      (when (> (.size groups) 1)
+        (.put ^IdentityHashMap (:groups st) op (vec (sort (distinct groups))))))))
+
+(defn- number-region!
+  "SSANameState::numberValuesInRegion and numberValuesInBlock."
+  [st r parent ri ^longs ctr sc]
+  (let [blocks (vec (rest r))]
+    (when (and (not (:generic? st)) (seq blocks))
+      (when-let [f (hook (op-name parent) :asm-block-argument-names)]
+        (let [bid (id-of (:blocks st) (first blocks))]
+          (doseq [[i nm] (f parent ri) :when (< (long i) (count (nth (first blocks) 2)))]
+            (set-name! st [:a bid (long i)] nm ctr sc)))))
+    (doseq [[j blk] (map-indexed vector blocks)]
+      (let [bid (id-of (:blocks st) blk)]
+        (when-not (.containsKey ^IdentityHashMap (:block-names st) blk) (.put ^IdentityHashMap (:block-names st) blk (str "bb" j)))
+        (doseq [i (range (count (nth blk 2)))]
+          (when-not (.containsKey ^HashMap (:ids st) [:a bid i])
+            (if (zero? j)
+              (let [nm (str "arg" (aget ctr 1))] (aset ctr 1 (inc (aget ctr 1))) (set-name! st [:a bid i] nm ctr sc))
+              (set-name! st [:a bid i] "" ctr sc))))
+        (doseq [o (drop 3 blk)] (number-op! st o ctr sc))))))
+
+(defn number-values
+  "SSANameState's constructor over the top op (the regions on a stack, each from the counters its parent region left)."
+  [top {:keys [generic? unique-ids?]}]
+  (let [st {:ids (HashMap.) :names (HashMap.) :groups (IdentityHashMap.) :ops (IdentityHashMap.) :blocks (IdentityHashMap.)
+            :block-names (IdentityHashMap.) :generic? generic?}
+        ctr (long-array 3)
+        top-scope (new-scope nil)
+        stack (ArrayList.)]
+    (doseq [[i r] (map-indexed vector (op-regions top))] (.add stack [r top i (aclone ctr) top-scope]))
+    (number-op! st top ctr top-scope)
+    (while (pos? (.size stack))
+      (let [[r parent ri ^longs saved psc] (.remove stack (int (dec (.size stack))))
+            ;; OpPrintingFlags::shouldPrintUniqueSSAIDs: -mlir-print-unique-ssa-ids, or the generic form
+            _ (when-not (or unique-ids? generic?) (System/arraycopy saved 0 ctr 0 3))
+            sc (new-scope psc)]
+        (number-region! st r parent ri ctr sc)
+        (doseq [blk (rest r) o (drop 3 blk) [i r2] (map-indexed vector (op-regions o))]
+          (.add stack [r2 o i (aclone ctr) sc]))))
+    st))
+
+(defn- value-name ^String [st key]
+  (let [v (.get ^HashMap (:ids st) key)]
+    (cond (nil? v) nil (= :named v) (.get ^HashMap (:names st) key) :else (str v))))
+
+(defn- result-text
+  "printValueID of the op's result `r` (getResultIDAndNumber): `%N`, `%N#k` in a group of more than one."
+  ^String [st op ^long r]
+  (let [oid (id-of (:ops st) op) n (num-results op)
+        groups (.get ^IdentityHashMap (:groups st) op)]
+    (if (= n 1)
+      (str "%" (value-name st [:r oid 0]))
+      (if (nil? groups)
+        (str "%" (value-name st [:r oid 0]) "#" r)
+        (let [start (long (last (filter #(<= (long %) r) groups)))
+              nxt (first (filter #(> (long %) r) groups))
+              size (- (long (or nxt n)) start)]
+          (str "%" (value-name st [:r oid start]) (when (not= size 1) (str "#" (- r start)))))))))
+
+(defn- result-defs
+  "OperationPrinter::printOperation's results: the groups `%a, %b:2`."
+  [st op]
+  (let [oid (id-of (:ops st) op) n (num-results op)
+        groups (or (.get ^IdentityHashMap (:groups st) op) [0])]
+    (if (zero? n)
+      []
+      (vec (for [[i g] (map-indexed vector groups)
+                 :let [g (long g) size (- (long (if (< (inc i) (count groups)) (nth groups (inc i)) n)) g)]]
+             (symbol (str "%" (value-name st [:r oid g]) (when (> size 1) (str ":" size)))))))))
+
+(defn- use-key [s] (let [n (name s) i (.lastIndexOf n "#")] (if (pos? i) [(subs n 0 i) (Long/parseLong (subs n (inc i)))] [n 0])))
+
+(declare rename-op)
+
+(defn- rename-region
+  "The region with its blocks named as SSANameState names them and every use renamed (`scopes` the enclosing regions'
+  maps from a written name to its text)."
+  [st r scopes comments]
+  (let [blocks (vec (rest r))
+        defs (HashMap.)
+        bnames (HashMap.)]
+    (doseq [[j blk] (map-indexed vector blocks)]
+      (let [bid (id-of (:blocks st) blk)]
+        (when (some? (second blk)) (.put bnames (second blk) (symbol (.get ^IdentityHashMap (:block-names st) blk))))
+        (doseq [[i a] (map-indexed vector (nth blk 2))]
+          (.put defs [(name (first a)) 0] (str "%" (value-name st [:a bid i]))))
+        (doseq [o (drop 3 blk)]
+          (let [start (atom 0)]
+            (doseq [[base cnt] (result-groups (nth o 1))]
+              (dotimes [k cnt] (.put defs [base k] (result-text st o (+ (long @start) k))))
+              (swap! start + (long cnt)))))))
+    (let [scopes (cons defs scopes)
+          new-blocks (vec (for [[j blk] (map-indexed vector blocks)
+                                :let [bid (id-of (:blocks st) blk)
+                                      [_ _ args & ops] blk
+                                      nm (when (pos? j) (symbol (.get ^IdentityHashMap (:block-names st) blk)))]]
+                            (apply list 'block nm
+                                   (vec (map-indexed (fn [i a] (assoc a 0 (symbol (str "%" (value-name st [:a bid i]))))) args))
+                                   (map #(rename-op st % scopes bnames comments) ops))))]
+      ;; the label's comment (OperationPrinter::print(Block*)): the predecessors, by the terminators' successors
+      (let [preds (HashMap.)]
+        (doseq [blk new-blocks :let [t (last (drop 3 blk))] :when (op? t) s (:succ (op-opts t))]
+          (.put preds s (conj (or (.get preds s) []) (or (second blk) 'bb0))))
+        (doseq [[j blk] (map-indexed vector new-blocks) :when (pos? j)]
+          (let [ps (or (.get preds (second blk)) [])
+                order (fn [b] (let [n (name b)] (Long/parseLong (subs n 2))))]
+            (.put ^IdentityHashMap comments blk
+                  (cond (empty? ps) "  // no predecessors"
+                        (and (= 1 (count ps))) (str "  // pred: ^" (name (first ps)))
+                        :else (str "  // " (count ps) " preds: " (str/join ", " (map #(str "^" (name %)) (sort-by order ps)))))))))
+      (apply list 'region new-blocks))))
+
+(defn- shadow-region-args!
+  "SSANameState::shadowRegionArgs, called by an op's custom printer (OpAsmPrinter::shadowRegionArgs): the entry block's
+  arguments of a region take the names of the values given (printValueID with its result number, without the `%`), after
+  the numbering (the %argN counters already spent). The op's hook: register-op!'s :shadow-region-args, (fn [op] ->
+  [[region-index [operand-as-written-or-nil ...]] ...])."
+  [st op resolve]
+  (when-let [f (when-not (or (:generic? st) (contains? *broken* :result-names) (nil? (asm/op-printer (op-name op))))
+                 (get (.get ^java.util.Map asm/op-registry (op-name op)) :shadow-region-args))]
+    (doseq [[ri vs] (f op)
+            :let [blk (second (nth (op-regions op) ri nil))]
+            :when (seq? blk)
+            [i v] (map-indexed vector vs)
+            :when (and v (< (long i) (count (nth blk 2))))]
+      (let [bid (id-of (:blocks st) blk)]
+        (.put ^HashMap (:ids st) [:a bid i] :named)
+        (.put ^HashMap (:names st) [:a bid i] (subs (name (resolve v)) 1))))))
+
+(defn- rename-op [st op scopes bnames comments]
+  (let [o (op-opts op)
+        resolve (fn [s] (let [[base k] (use-key s)]
+                          (if-let [t (some #(.get ^HashMap % [base k]) scopes)] (symbol t) s)))
+        _ (shadow-region-args! st op resolve)
+        o (cond-> o
+            (contains? o :succ) (update :succ (fn [ss] (mapv #(or (.get ^HashMap bnames %) %) ss)))
+            (contains? o :regions) (update :regions (fn [rs] (mapv #(rename-region st % scopes comments) rs))))]
+    (rebuild op (result-defs st op) (mapv resolve (nth op 3)) o)))
+
+(defn rename
+  "The top op with its values and blocks named as SSANameState names them: [op comments], `comments` the labels'
+  predecessor comments by block (an IdentityHashMap)."
+  [top opts]
+  (let [defs (HashMap.)
+        _ ((fn walk [op] (doseq [[base _] (result-groups (nth op 1))] (.put defs base op))
+             (doseq [r (op-regions op) blk (rest r) o (drop 3 blk)] (walk o)))
+           top)
+        st (binding [names/*defining-op* (fn [v] (.get defs (first (use-key v))))] (number-values top opts))
+        comments (IdentityHashMap.)]
+    [(rename-op st top () (HashMap.) comments) comments]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; AliasInitializer (AsmPrinter.cpp:612-1330)
+
+(defonce ^{:doc "The dialects' getAlias hooks (OpAsmDialectInterface::getAlias, OpAsmAttrInterface/OpAsmTypeInterface
+  ::getAlias): kind (:attr or :type) -> [[id (f form) -> nil or [name final?]] ...], consulted in order after the builtin
+  ones."}
+  alias-hooks (atom {:attr [] :type []}))
+
+(defn register-alias-hook!
+  "A dialect's getAlias for `kind` (:attr or :type), named `id` (a registration again under the same id replaces it):
+  (f form) -> nil or [name final?]."
+  [kind id f]
+  (swap! alias-hooks update kind (fn [hs] (if (some #(= id (first %)) hs) (mapv #(if (= id (first %)) [id f] %) hs) (conj hs [id f])))))
+
+(defn- symbol-of
+  "A dialect attribute's or type's [dialect mnemonic]: `(dialect-attr D M ...)`, or an opaque one's text up to its `<`."
+  [x]
+  (when (seq? x)
+    (case (first x)
+      (dialect-attr dialect-type) [(str (second x)) (str (nth x 2))]
+      (opaque-attr opaque-type) (let [^String b (nth x 2 "") i (.indexOf b "<")] [(str (second x)) (if (neg? i) b (subs b 0 i))])
+      nil)))
+
+(def ^:private mnemonic-alias-defs
+  "The definitions with genMnemonicAlias = 1 at llvmorg-23.1.5 (AttrOrTypeDefGen.cpp's emitMnemonicAliasMethod: the alias
+  is the mnemonic, overridable): mlir/include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td,
+  mlir/include/mlir/Dialect/MLProgram/IR/MLProgramAttributes.td, mlir/test/lib/Dialect/Test/TestAttrDefs.td and
+  TestTypeDefs.td; their dialects and mnemonics from the ODS table (mlir/ods.edn)."
+  ["LoopVectorizeAttr" "LoopInterleaveAttr" "LoopUnrollAttr" "LoopUnrollAndJamAttr" "LoopLICMAttr" "LoopDistributeAttr"
+   "LoopPipelineAttr" "LoopPeeledAttr" "LoopUnswitchAttr" "LoopAnnotationAttr" "LLVM_DINullTypeAttr" "LLVM_DIBasicTypeAttr"
+   "LLVM_DICompileUnitAttr" "LLVM_DICompositeTypeAttr" "LLVM_DIDerivedTypeAttr" "LLVM_DIFileAttr"
+   "LLVM_DIGlobalVariableExpressionAttr" "LLVM_DIGlobalVariable" "LLVM_DILexicalBlockAttr" "LLVM_DILexicalBlockFile"
+   "LLVM_DILocalVariableAttr" "LLVM_DISubprogramAttr" "LLVM_DIModuleAttr" "LLVM_DINamespaceAttr" "LLVM_DIImportedEntityAttr"
+   "LLVM_DICommonBlockAttr" "LLVM_DISubroutineTypeAttr" "LLVM_DILabelAttr" "LLVM_DIStringTypeAttr" "LLVM_AliasScopeDomainAttr"
+   "LLVM_AliasScopeAttr" "LLVM_AccessGroupAttr" "LLVM_TBAARootAttr" "LLVM_TBAATypeDescriptorAttr" "LLVM_TBAATagAttr"
+   "LLVM_MMRATagAttr" "MLProgram_ExternAttr" "TestTypeOpAsmTypeInterfaceTablegenDefault"
+   "TestOpAsmAttrInterfaceTablegenDefaultAttr"])
+
+(def ^:private mnemonic-aliases
+  (delay (let [idx (:attr-def-index (asm/ods))]
+           (into #{} (keep (fn [d] (when-let [r (get idx d)] [(if (= :type (:kind r)) :type :attr) (:dialect r) (:mnemonic r)])))
+                 mnemonic-alias-defs))))
+
+(register-alias-hook! :attr :mnemonic
+                      (fn [x] (when-let [[d m] (symbol-of x)] (when (contains? @mnemonic-aliases [:attr d m]) [m false]))))
+(register-alias-hook! :type :mnemonic
+                      (fn [x] (when-let [[d m] (symbol-of x)] (when (contains? @mnemonic-aliases [:type d m]) [m false]))))
+;; SparseTensorAttrDefs.td: SparseTensorEncodingAttr's getAlias, `sparse`
+(register-alias-hook! :attr :sparse-tensor
+                      (fn [x] (when (= ["sparse_tensor" "encoding"] (symbol-of x)) ["sparse" false])))
+;; mlir/test/lib/Dialect/Test/TestDialectInterfaces.cpp: TestOpAsmInterface's getAlias (the test dialect's, which
+;; test/IR's alias files check)
+(def ^:private test-string-aliases
+  {"alias_test:dot_in_name" "test.alias" "alias_test:trailing_digit" "test_alias0"
+   "alias_test:trailing_digit_conflict_a" "test_alias_conflict0_1_1_1" "alias_test:trailing_digit_conflict_b" "test_alias_conflict0"
+   "alias_test:trailing_digit_conflict_c" "test_alias_conflict0" "alias_test:trailing_digit_conflict_d" "test_alias_conflict0_"
+   "alias_test:trailing_digit_conflict_e" "test_alias_conflict0_1" "alias_test:trailing_digit_conflict_f" "test_alias_conflict0_1"
+   "alias_test:trailing_digit_conflict_g" "test_alias_conflict0_1_" "alias_test:trailing_digit_conflict_h" "test_alias_conflict0_1_1"
+   "alias_test:prefixed_digit" "0_test_alias" "alias_test:prefixed_symbol" "%test" "alias_test:tensor_encoding" "test_encoding"})
+
+(register-alias-hook! :attr :test
+                      (fn [x]
+                        (cond (= ["test" "nested_alias"] (symbol-of x))
+                              (when-let [n (get {"alias_test:trailing_digit_conflict_base" "unique_base"
+                                                 "alias_test:trailing_digit_conflict_base_conflict" "unique_base"
+                                                 "alias_test:trailing_digit_conflict_base1" "unique_base1"}
+                                                (let [v (:value (nth x 3 nil))] (if (and (seq? v) (= 'str (first v))) (second v) v)))]
+                                [n true])
+                              :else (let [v (cond (string? x) x (and (seq? x) (= 'str (first x)) (= 2 (count x))) (second x))]
+                                      (when-let [n (get test-string-aliases v)] [n true])))))
+(register-alias-hook! :type :test
+                      (fn [x]
+                        (cond (and (seq? x) (= 'tuple (first x)) (seq (rest x)) (every? #(= ["test" "smpla"] (symbol-of %)) (rest x))) ["test_tuple" true]
+                              (= ["test" "int"] (symbol-of x)) (let [p (nth x 3 nil)]
+                                                                 (when (and (map? p) (= "unsigned" (str (:signedness p))) (= 8 (:width p))) ["test_ui8" true]))
+                              :else nil)))
+
+(def ^:private builtin-attr-heads
+  '#{int float str dense dense-typed dense-resource sparse array affine-map affine-set strided distinct loc sym attr-alias
+     opaque-attr file-loc name-loc callsite-loc fused-loc})
+
+(defn- builtin-attr? [a] (or (not (seq? a)) (contains? builtin-attr-heads (first a)) (contains? type-heads (first a))))
+(defn- location? [a] (or (= a 'unknown-loc) (and (seq? a) (contains? '#{file-loc name-loc callsite-loc fused-loc} (first a)))))
+(defn- builtin-type? [t] (or (symbol? t) (and (seq? t) (contains? type-heads (first t)))))
+(defn- type-form? [x] (or (builtin-type? x) (and (seq? x) (= 'dialect-type (first x)))))
+
+(defn- generate-alias
+  "AliasInitializer::generateAlias: the alias name (sanitized, `$_-` allowed) or nil."
+  [kind x]
+  (let [builtin (if (= kind :attr)
+                  (if (= x 'unknown-loc) "loc"
+                  (when (seq? x)
+                    (case (first x)
+                      affine-map "map"
+                      affine-set "set"
+                      distinct (when (and (> (count x) 2) (not= 'unit (nth x 2))) "distinct")
+                      (file-loc name-loc callsite-loc fused-loc) "loc"
+                      nil)))
+                  (when (and (seq? x) (= 'tuple (first x)) (> (count (rest x)) 16)) "tuple"))
+        [nm _] (reduce (fn [[nm final?] [_ f]] (if final? (reduced [nm final?]) (if-let [[n fin] (f x)] [n fin] [nm final?])))
+                       [builtin false] (get @alias-hooks kind))]
+    (when nm (sanitize-identifier nm "$_-"))))
+
+(defn- nested
+  "printAndVisitNestedAliasesImpl's children of a builtin attribute or type: [[kind form elide-type?] ...]."
+  [kind x]
+  (if (= kind :type)
+    (when (seq? x)
+      (case (first x)
+        memref (let [[_ _ elt & attrs] x] (into [[:type elt false]] (map (fn [a] [:attr a false]) attrs)))
+        tensor (let [[_ _ elt enc] x] (cond-> [[:type elt false]] (> (count x) 3) (conj [:attr enc false])))
+        vector [[:type (nth x 2) false]]
+        complex [[:type (second x) false]]
+        tuple (mapv (fn [t] [:type t false]) (rest x))
+        fn (into (mapv (fn [t] [:type t false]) (second x)) (mapv (fn [t] [:type t false]) (nth x 2)))
+        nil))
+    (cond
+      (vector? x) (mapv (fn [a] [:attr a false]) x)
+      (map? x) (vec (mapcat (fn [[k v]] [[:attr (if (keyword? k) (name k) (str k)) false] [:attr v false]])
+                            (sort-by (fn [[k]] (if (keyword? k) (name k) (str k))) x)))
+      (and (builtin-type? x) (not= x 'unit)) [[:type x false]]
+      (seq? x) (case (first x)
+                 (int float array affine-map affine-set) nil
+                 distinct (when (> (count x) 2) [[:attr (nth x 2) false]])
+                 str (when (> (count x) 2) [[:type (nth x 2) false]])
+                 (dense sparse dense-resource) [[:type (last x) false]]
+                 dense-typed [[:type (second x) false]]
+                 opaque-attr (when (> (count x) 3) [[:type (nth x 3) false]])
+                 ;; a location's sub-elements (walkImmediateSubElements): a name's child, a call site's callee and
+                 ;; caller, a fused location's locations and metadata; `(loc X)` is X
+                 loc [[:attr (second x) false]]
+                 name-loc (when (> (count x) 2) [[:attr (nth x 2) false]])
+                 callsite-loc [[:attr (second x) false] [:attr (nth x 2) false]]
+                 fused-loc (into (mapv (fn [l] [:attr l false]) (second x)) (when (> (count x) 2) [[:attr (nth x 2) false]]))
+                 nil)
+      :else nil)))
+
+(def ^:dynamic ^:private *nested* false)
+
+(defn- visit!
+  "AliasInitializer::visitImpl: [depth index]."
+  [^java.util.Map st kind x can-defer]
+  (let [^HashMap index (.get st :index) ^ArrayList entries (.get st :entries) key [kind x]]
+    (if-let [i (.get index key)]
+      (let [e ^java.util.Map (.get entries (int i))]
+        (when-not can-defer
+          ((.get st :mark!) (long i)))
+        [(long (.get e :depth)) (long i)])
+      (let [i (.size entries)
+            nm (generate-alias kind x)
+            e (doto (HashMap.) (.put :key key) (.put :alias nm) (.put :type? (= kind :type)) (.put :defer can-defer)
+                (.put :depth (if nm 1 0)) (.put :children []))]
+        (.put index key (Long/valueOf i))
+        (.add entries e)
+        (let [children (if (if (= kind :type) (builtin-type? x) (builtin-attr? x))
+                         (nested kind x)
+                         ;; a dialect's attribute or type: what its printer prints (Dialect::printAttribute on the dummy printer)
+                         (let [found (ArrayList.)]
+                           (binding [pr/*print-hook* (fn [k y print]
+                                                       (cond (= k :alias) (do (.add found [(if (type-form? y) :type :attr) y false]) "#_")
+                                                             (identical? y x) (print y)
+                                                             :else (do (.add found [(if (= k :loc) :attr k) y false]) (binding [pr/*print-hook* nil] (print y)))))]
+                             (try (if (= kind :type) (pr/type-str x) (pr/attr-str x)) (catch Throwable _ nil)))
+                           (vec (remove (fn [[k _]] (= k :label)) found))))
+              res (mapv (fn [[k y _]] (visit! st k y can-defer)) children)
+              mx (reduce max 0 (map first res))]
+          (.put e :children (mapv second res))
+          (when (pos? (long mx)) (.put e :depth (inc (long mx))))
+          [(long (.get e :depth)) i])))))
+
+(defn- alias-state []
+  (let [st (HashMap.)
+        entries (ArrayList.)]
+    (.put st :index (HashMap.))
+    (.put st :entries entries)
+    (.put st :mark! (fn mark [^long i]
+                      (let [^java.util.Map e (.get entries (int i))]
+                        (when (.get e :defer)
+                          (.put e :defer false)
+                          (doseq [c (.get e :children)] (mark c))))))
+    st))
+
+(defn- unique-alias-index
+  "AliasInitializer::uniqueAliasNameIndex."
+  ^long [^String alias ^HashMap counts ^HashSet used]
+  (if-not (.contains used alias)
+    (do (.add used alias) 0)
+    (let [probe (if (Character/isDigit (.charAt alias (dec (.length alias)))) (str alias "_") alias)]
+      (when (zero? (long (or (.get counts probe) 0))) (.put counts probe 1))
+      (loop []
+        (let [i (long (.get counts probe))]
+          (.put counts probe (inc i))
+          (if (.contains used (str probe i)) (recur) (do (.add used (str probe i)) i)))))))
+
+(defn- alias-text ^String [{:keys [^String alias index type?]}]
+  (str (if type? "!" "#") alias
+       (when (pos? (long index)) (str (when (Character/isDigit (.charAt alias (dec (.length alias)))) "_") index))))
+
+(defn initialize-aliases
+  "AliasInitializer::initializeAliases: the entries with an alias, stable-sorted by depth, types first, then name, each
+  named (uniqueAliasNameIndex): [{:key :alias :index :type? :defer :text} ...] in that order."
+  [^java.util.Map st]
+  (let [es (filter #(.get ^java.util.Map % :alias) (.get st :entries))
+        sorted (sort-by (fn [^java.util.Map e] [(long (.get e :depth)) (if (.get e :type?) 0 1) (.get e :alias)]) es)
+        counts (HashMap.) used (HashSet.)]
+    (vec (for [^java.util.Map e sorted
+               :let [a {:key (.get e :key) :alias (.get e :alias) :type? (.get e :type?) :defer (.get e :defer)}
+                     a (assoc a :index (unique-alias-index (:alias a) counts used))]]
+           (assoc a :text (alias-text a))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; printing
+
+(defn- built-expr-printer
+  "printAffineExprInternal of a built expression (affine-simplify's print), the SSA-id mode's names substituted."
+  [e vname]
+  (let [sub (fn sub [x] (cond (symbol? x) (if vname (symbol (vname x)) x) (seq? x) (apply list (first x) (map sub (rest x))) :else x))]
+    (ks/print-expr (sub e))))
+
+(declare attr-text*)
+
+;; DenseIntOrFPElementsAttr's print (AsmPrinter.cpp: printDenseElementsAttr, printDenseTypedElementsAttr,
+;; printDenseElementsAttrImpl, printDenseIntElement; BuiltinAttributes.cpp's storage: each element in whole bytes, little
+;; endian, a splat when every element's bytes are equal)
+
+(defn- element-bits
+  "An element type's storage in bits (getDenseElementStorageWidth: the width aligned to bytes), nil when not ported."
+  [et]
+  (cond (int-type-info et) (* 8 (quot (+ 7 (long (first (int-type-info et)))) 8))
+        (float-type? et) (* 8 (quot (+ 7 (long (:bits (apf/semantics (name et))))) 8))
+        (and (seq? et) (= 'complex (first et))) (when-let [b (element-bits (second et))] (* 2 (long b)))
+        :else nil))
+
+(defn- int-element
+  "An integer element of `et` from its bits: {:text :bits} (printDenseIntElement: true/false for i1, signed but for
+  unsigned types)."
+  [^BigInteger bits et]
+  (let [[w sg] (int-type-info et)
+        m (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE)
+        u (.and bits m)]
+    {:bits u
+     :text (cond (and (= 1 (long w)) (not= sg :unsigned)) (if (zero? (.signum u)) "false" "true")
+                 (= sg :unsigned) (str u)
+                 :else (str (if (.testBit u (int (dec (long w)))) (.subtract u (.add m BigInteger/ONE)) u)))}))
+
+(defn- float-element [^BigInteger bits et]
+  (let [v (apf/from-bits (apf/semantics (name et)) bits)] {:bits bits :text (first (apf/print-value v))}))
+
+(defn- literal-element
+  "A literal's element (normalized) of `et`: {:text :bits}, nil when not ported."
+  [e et]
+  (cond
+    (and (seq? et) (= 'complex (first et)))
+    (when (and (seq? e) (= 'cplx (first e)))
+      (let [ct (second et) a (literal-element (second e) ct) b (literal-element (nth e 2) ct)
+            hb (element-bits ct)]
+        (when (and a b hb) {:text (str "(" (:text a) "," (:text b) ")")
+                            :bits (.or ^BigInteger (:bits a) (.shiftLeft ^BigInteger (:bits b) (int hb)))})))
+    (int-type-info et) (cond (boolean? e) (int-element (if e BigInteger/ONE BigInteger/ZERO) et)
+                             (or (integer? e) (string? e)) (int-element (int-literal-value e) et)
+                             :else nil)
+    (float-type? et) (let [t (cond (and (seq? e) (= 'float (first e))) (second e) (string? e) e (integer? e) (str e ".0") :else nil)
+                           v (when t (apf/read-literal t (name et)))]
+                       (when v (float-element (apf/to-bits v) et)))
+    :else nil))
+
+(defn- hex-elements
+  "A hexadecimal literal's elements (its little-endian bytes cut by the storage width), nil when not ported."
+  [^String hex et]
+  (when-let [eb (element-bits et)]
+    (let [nbytes (quot (long eb) 8)
+          digits (subs hex 2)
+          bytes (vec (for [i (range 0 (count digits) 2)] (Long/parseLong (subs digits i (+ i 2)) 16)))]
+      (when (and (pos? nbytes) (zero? (mod (count bytes) nbytes)))
+        (vec (for [chunk (partition nbytes bytes)]
+               (let [^BigInteger bits (reduce (fn [^BigInteger acc [i b]] (.or acc (.shiftLeft (BigInteger/valueOf (long b)) (int (* 8 (long i))))))
+                                              BigInteger/ZERO (map-indexed vector chunk))]
+                 (cond (int-type-info et) (int-element bits et)
+                       (float-type? et) (float-element bits et)
+                       :else (let [hb (quot (long eb) 2)
+                                   lo (.and bits (.subtract (.shiftLeft BigInteger/ONE (int hb)) BigInteger/ONE))
+                                   hi (.shiftRight bits (int hb))
+                                   ct (second et)
+                                   f (if (int-type-info ct) int-element float-element)]
+                               {:bits bits :text (str "(" (:text (f lo ct)) "," (:text (f hi ct)) ")")})))))))))
+
+(defn- bytes-hex
+  "printHexString of the elements' raw data: `\"0x...\"`, each element's bytes little endian, upper-case digits."
+  ^String [elts et]
+  (let [nbytes (quot (long (element-bits et)) 8) sb (StringBuilder. "\"0x")]
+    (doseq [{:keys [^BigInteger bits]} elts i (range nbytes)]
+      (let [b (.intValue (.and (.shiftRight bits (int (* 8 i))) (BigInteger/valueOf 255)))]
+        (.append sb (.toUpperCase (format "%02x" (Integer/valueOf b))))))
+    (.append sb "\"")
+    (.toString sb)))
+
+(defn- shape-of [t] (when (and (seq? t) (#{'tensor 'vector} (first t)) (vector? (second t)))
+                      (let [ds (mapv (fn [d] (if (vector? d) (first d) d)) (second t))] (when (every? integer? ds) ds))))
+
+(defn dense-text
+  "A `(dense LITERAL TYPE)`'s canonical text, `dense<...> : TYPE`, or nil when its element type is not ported (the form's
+  own print then)."
+  ([d type-text] (dense-text d type-text nil))
+  ([[_ lit t] type-text elide]
+  (let [et (shaped-element-type t)
+        dims (shape-of t)
+        n (when dims (reduce * 1 dims))]
+    (when (and dims et (element-bits et) (some? lit))
+      (let [hex? (and (string? lit) (re-matches #"0x[0-9a-fA-F]*" lit))
+            scalar? (not (or hex? (vector? lit)))
+            elts (cond hex? (hex-elements lit et)
+                       (vector? lit) (let [xs (mapv #(literal-element % et) (elements lit))] (when (every? some? xs) xs))
+                       :else (when-let [x (literal-element lit et)] [x]))]
+        (when elts
+          (let [splat? (or scalar? (= 1 (count elts)) (and (seq elts) (apply = (map :bits elts))))
+                body (cond
+                       ;; OpPrintingFlags::shouldElideElementsAttr (-mlir-elide-elementsattrs-if-larger): printElidedElementsAttr
+                       (and elide (not splat?) (< (long elide) (long n))) :elided
+                       (and splat? (seq elts)) (:text (first elts))
+                       (zero? (long n)) ""
+                       (not= (count elts) n) nil
+                       (> (long n) 100) (bytes-hex elts et)
+                       :else ((fn fmt [xs ds]
+                                (if (empty? ds)
+                                  (:text (first xs))
+                                  (let [inner (reduce * 1 (rest ds))]
+                                    (str "[" (str/join ", " (map #(fmt % (rest ds)) (partition (max 1 inner) xs))) "]"))))
+                              elts dims))]
+            (cond (= body :elided) (str "dense_resource<__elided__> : " (type-text t))
+                  body (str "dense<" body "> : " (type-text t))))))))))
+
+(defn- elided-text
+  "printAttribute(attr, AttrTypeElision::May): an i64 integer's and a non-hexadecimal f64 float's type left out."
+  ^String [x]
+  (cond (and (seq? x) (= 'int (first x)) (= 'i64 (nth x 2 nil))) (str (second x))
+        (and (seq? x) (= 'float (first x)) (= 'f64 (nth x 2 nil)) (not (.startsWith (str (second x)) "0x"))) (str (second x))
+        :else (pr/attr-str x)))
+
+(defn- resource-handle
+  "An attribute's resource handle [dialect key] (printResourceHandle's): builtin's dense_resource, the test dialect's
+  e1di64_elements (TestDialectResourceBlobHandle), written or opaque."
+  [x]
+  (when (seq? x)
+    (case (first x)
+      dense-resource ["builtin" (let [k (second x)] (if (keyword? k) (name k) (str k)))]
+      opaque-attr (when (= "test" (str (second x)))
+                    (when-let [[_ k] (re-matches #"e1di64_elements<\s*([^>\s]+)\s*>" (str (nth x 2)))] ["test" k]))
+      dialect-attr (when (and (= "test" (str (second x))) (= "e1di64_elements" (str (nth x 2))))
+                     (let [m (nth x 3 nil) v (when (map? m) (first (vals m)))] (when v ["test" (if (keyword? v) (name v) (str v))])))
+      nil)))
+
+(defn- record-resource!
+  "AsmState's dialect resources: a handle the print reaches, in the order it is first printed."
+  [^java.util.Map ps x]
+  (when-let [h (resource-handle x)]
+    (when-let [^java.util.LinkedHashSet s (.get ps :resources)] (.add s h))))
+
+(defn- blob-text
+  "A blob resource's value as ResourceBuilder::buildBlob prints it: \"0x\", its alignment and its data in upper-case hex."
+  ^String [^String v]
+  (str "\"0x" (.toUpperCase (subs v 2)) "\""))
+
+(defn- resource-value-text
+  "FallbackAsmResourceMap's entry: a blob (a hex string \"0x...\"), a bool, or a string (printEscapedString)."
+  ^String [v]
+  (cond (boolean? v) (str v)
+        (and (string? v) (re-matches #"0x[0-9a-fA-F]*" v)) (blob-text v)
+        :else (pr/quoted (str v))))
+
+(defn- file-metadata-text
+  "OperationPrinter::printFileMetadataDictionary and printResourceFileMetadata: the referenced dialect resources that have
+  data (`{-# dialect_resources: ... #-}`), then every external resource kept (FallbackAsmResourceMap), each entry dropped
+  when its text is longer than `limit` (--mlir-elide-resource-strings-if-larger; 0: none, the block still opened)."
+  ^String [metadata referenced limit]
+  (let [section (fn [k] (some (fn [[kk v]] (when (= (name kk) k) v)) (second metadata)))
+        data (into {} (for [[d entries] (section "dialect_resources")] [(name d) (into {} (map (fn [[k v]] [(str k) v])) entries)]))
+        dialect-order (distinct (map first referenced))
+        providers-d (for [d (concat (filter #{"builtin"} dialect-order) (remove #{"builtin"} dialect-order))]
+                      [d (for [[dd k] referenced :when (= dd d) :let [v (get-in data [d k])] :when v] [k (blob-text v)])])
+        providers-e (for [[nm entries] (section "external_resources")] [(name nm) (for [[k v] entries] [(str k) (resource-value-text v)])])
+        sb (StringBuilder.)
+        saw (volatile! false)
+        open! (fn [] (when-not @saw (vreset! saw true) (.append sb "\n{-#\n")))
+        emit (fn [dict-name providers need-resource-comma]
+               (let [had-resource (volatile! false) need-entry-comma (volatile! false)]
+                 (doseq [[nm entries] providers]
+                   (let [had-entry (volatile! false)]
+                     (doseq [[k text] entries]
+                       (open!)
+                       (when-not (and limit (or (zero? (long limit)) (> (count text) (long limit))))
+                         (when-not @had-resource
+                           (vreset! had-resource true)
+                           (when need-resource-comma (.append sb ",\n"))
+                           (.append sb (str "  " dict-name "_resources: {\n")))
+                         (if-not @had-entry
+                           (do (vreset! had-entry true)
+                               (when @need-entry-comma (.append sb ",\n"))
+                               (.append sb (str "    " nm ": {\n")))
+                           (.append sb ",\n"))
+                         (.append sb (str "      " (pr/keyword-or-string k) ": " text))))
+                     (when @had-entry (vreset! need-entry-comma true) (.append sb "\n    }"))))
+                 (when @had-resource (.append sb "\n  }"))
+                 @had-resource))]
+    (let [had (emit "dialect" providers-d false)]
+      (emit "external" providers-e had))
+    (when @saw (.append sb "\n#-}\n"))
+    (.toString sb)))
+
+(defn- print-hook
+  "The canonical print's hook: aliases (AliasState::getAlias), the built maps, ArrayAttr's elements printed with type
+  elision May, distinct ids renumbered in print order (DistinctState), and the labels' comments."
+  [^java.util.Map ps]
+  (fn [kind x print]
+    (let [^HashMap aliases (.get ps :aliases)]
+      (case kind
+        :label (str (print x) (or (when-not (contains? *broken* :pred-comments) (.get ^IdentityHashMap (.get ps :comments) x)) ""))
+        :alias (when-let [a (.get aliases [(if (type-form? x) :type :attr) x])]
+                 (when (or (not (:type? a)) (.contains ^HashSet (.get ps :printed-types) (:text a))) (:text a)))
+        :loc (if (= [:attr x] (.get ps :skip))
+               (do (.put ps :skip nil) (print x))
+               (if-let [a (.get aliases [:attr x])] (:text a) (print x)))
+        :type (if (= [kind x] (.get ps :skip))
+                (do (.put ps :skip nil) (print x))
+                (let [a (.get aliases [:type x])]
+                  (if (and a (.contains ^HashSet (.get ps :printed-types) (:text a))) (:text a) (print x))))
+        :attr (if-let [a (do (record-resource! ps x)
+                             (when-not (or (= [kind x] (.get ps :skip)) (and pr/*bare* (seq? x) (#{'affine-map 'affine-set} (first x))))
+                           (.get aliases [:attr x])))]
+                (:text a)
+                (do (when (= [kind x] (.get ps :skip)) (.put ps :skip nil))
+                    (cond
+                      (vector? x) (str "[" (str/join ", " (map elided-text x)) "]")
+                      (and (seq? x) (= 'loc (first x)) (.get aliases [:attr (second x)])) (:text (.get aliases [:attr (second x)]))
+                      (and (seq? x) (#{'affine-map 'affine-set} (first x)))
+                      (str (if (= 'affine-map (first x)) "affine_map<" "affine_set<") (ks/print-map-or-set x) ">")
+                      (and (seq? x) (= 'dense (first x)) (= 3 (count x))) (or (dense-text x pr/type-str (.get ps :elide)) (print x))
+                      ;; a sparse attribute elided when its indices or its values are (shouldElideElementsAttr)
+                      (and (.get ps :elide) (seq? x) (= 'sparse (first x)) (= 4 (count x))
+                           (let [[_ idx vals t] x
+                                 cnt (fn [l] (cond (vector? l) (count (flatten l)) :else 1))
+                                 splat (fn [l] (or (not (vector? l)) (apply = (flatten l))))
+                                 lim (long (.get ps :elide))]
+                             (or (and (not (splat idx)) (< lim (long (cnt idx)))) (and (not (splat vals)) (< lim (long (cnt vals)))))))
+                      (str "dense_resource<__elided__> : " (pr/type-str (nth x 3)))
+                      (and (seq? x) (= 'distinct (first x)))
+                      (let [^HashMap ids (.get ps :distinct) id (second x)
+                            n (or (.get ids id) (let [n (.size ids)] (.put ids id n) n))]
+                        (str "distinct[" n "]<" (when (and (> (count x) 2) (not= 'unit (nth x 2))) (pr/attr-str (nth x 2))) ">"))
+                      :else (print x))))))))
+
+(defn- items-text ^String [items]
+  (let [sb (StringBuilder.)]
+    (doseq [[i [d t]] (map-indexed vector items)]
+      (.append sb (pr/canonical-gap i d)) (.append sb ^String t))
+    (.toString sb)))
+
+(defn print-top
+  "Operation::print of the top op (printTopLevelOperation; with :local-scope printFullOpWithIndentAndLoc, no alias): the
+  aliases that cannot be deferred, the op, a newline, the deferred aliases. `opts` {:generic? :local-scope? :unique-ids?}."
+  ^String [top opts]
+  (let [generic? (:generic? opts)
+        [top comments] (rename top opts)
+        flags (apply str (repeat (count-ops top) (if generic? \g \i)))
+        as (alias-state)
+        _ (when-not (:local-scope? opts)
+            (binding [pr/*print-hook* (fn [kind x print]
+                                        (cond (and *nested* (= kind :alias)) nil
+                                              *nested* (print x)
+                                              (= kind :label) (print x)
+                                              (and pr/*bare* (seq? x) (#{'affine-map 'affine-set} (first x))) (print x)
+                                              ;; an op's or a block argument's location (printed with -mlir-print-debuginfo)
+                                              ;; can be deferred; one inside an attribute is that attribute's child
+                                              (= kind :loc) (do (visit! as :attr x true) (binding [*nested* true] (print x)))
+                                              (= kind :alias) (do (visit! as (if (type-form? x) :type :attr) x false) "#_")
+                                              :else (do (visit! as kind x false) (binding [*nested* true] (print x)))))
+                      af/*built-print* built-expr-printer
+                      pr/*mlir-opt* true
+                      pr/*skip-regions* (boolean (:skip-regions? opts))]
+              (asm/section-items [top] flags :canonical)))
+        aliases (if (or (:local-scope? opts) (contains? *broken* :alias-hoisting)) [] (initialize-aliases as))
+        ps (HashMap.)]
+    (.put ps :aliases (let [m (HashMap.)] (doseq [a aliases] (.put m (:key a) a)) m))
+    (.put ps :comments comments)
+    (.put ps :printed-types (HashSet.))
+    (.put ps :distinct (HashMap.))
+    (.put ps :elide (:elide-elements opts))
+    (.put ps :resources (java.util.LinkedHashSet.))
+    (binding [pr/*print-hook* (print-hook ps)
+              af/*built-print* built-expr-printer
+              pr/*mlir-opt* true
+              pr/*skip-regions* (boolean (:skip-regions? opts))
+              pr/*pretty-debuginfo* (boolean (:pretty-debuginfo? opts))]
+      (let [sb (StringBuilder.)
+            print-aliases (fn [deferred?]
+                            (doseq [a aliases :when (= (boolean (:defer a)) deferred?)]
+                              (let [[kind x] (:key a)]
+                                (.put ps :skip (:key a))
+                                (.append sb (:text a)) (.append sb " = ")
+                                (.append sb (cond (= kind :type) (pr/type-str x)
+                                                  (location? x) (str "loc(" (pr/loc-str x) ")")
+                                                  :else (pr/attr-str x)))
+                                (.put ps :skip nil)
+                                (when (= kind :type) (.add ^HashSet (.get ps :printed-types) (:text a)))
+                                (.append sb "\n"))))]
+        (print-aliases false)
+        (.append sb (items-text (asm/section-items [top] flags :canonical)))
+        (.append sb "\n")
+        (print-aliases true)
+        (when-let [md (:file-metadata opts)]
+          (.append sb (file-metadata-text md (vec (.get ps :resources)) (:resource-limit opts))))
+        (.toString sb)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; mlir-opt (MlirOptMain.cpp) for the RUN lines without a pass
+
+(defn- latin1 ^String [^bytes b] (String. b StandardCharsets/ISO_8859_1))
+(defn- ->latin1 ^bytes [^String s] (.getBytes s StandardCharsets/ISO_8859_1))
+
+(defn print-section
+  "One buffer's processing (MlirOptMain.cpp's processBuffer and performActions without a pass): {:out TEXT} or {:error
+  {:line :col :msg}} (the section's line and column)."
+  [^String text opts]
+  (let [buffer (or (:buffer opts) "<stdin>")
+        rd (try {:forms (first (g/parse-section text))}
+                (catch arbace.lang.ExceptionInfo e
+                  (let [d (ex-data e)]
+                    (cond (:mlir/custom d) {:error {:line (:line (:mlir/custom d)) :col 1 :msg (str "custom syntax not read: " (pr-str (:mlir/custom d)))}}
+                          (:mlir/error d) {:error {:line (:line d) :col (:col d) :msg (:mlir/error d)}}
+                          :else (throw e)))))]
+    (if (:error rd)
+      rd
+      (let [forms (resolve-aliases (:forms rd))
+            opts (if-let [md (first (filter #(and (seq? %) (= 'file-metadata (first %))) forms))] (assoc opts :file-metadata md) opts)
+            top (module-of forms (not (:no-implicit-module? opts)))
+            implicit? (and top (not (some #(identical? top %) forms)))]
+        (if (nil? top)
+          {:error {:line 1 :col 1 :msg "source must contain a single top-level operation, found: more"}}
+          (let [top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
+            {:out (str (print-top top opts) "\n")}))))))
+
+(def ^:private accepted-flags
+  {"-split-input-file" :split "--split-input-file" :split
+   "-allow-unregistered-dialect" :allow "--allow-unregistered-dialect" :allow
+   "-mlir-print-op-generic" :generic? "--mlir-print-op-generic" :generic?
+   "-verify-roundtrip" :verify-roundtrip "--verify-roundtrip" :verify-roundtrip
+   "-mlir-print-local-scope" :local-scope? "--mlir-print-local-scope" :local-scope?
+   "-mlir-print-unique-ssa-ids" :unique-ids? "--mlir-print-unique-ssa-ids" :unique-ids?
+   "-no-implicit-module" :no-implicit-module? "--no-implicit-module" :no-implicit-module?
+   "-mlir-print-debuginfo" :debuginfo? "--mlir-print-debuginfo" :debuginfo?
+   ;; the pass manager's: with no pass named, nothing to verify after
+   "-verify-each" :verify-each "--verify-each" :verify-each
+   "-mlir-print-skip-regions" :skip-regions? "--mlir-print-skip-regions" :skip-regions?
+   "-mlir-pretty-debuginfo" :pretty-debuginfo? "--mlir-pretty-debuginfo" :pretty-debuginfo?})
+
+(defn parse-args
+  "mlir-opt's command line, the options the parse-and-print RUN lines use: {:opts :input :output} or {:refused OPTION}."
+  [args]
+  (loop [as (seq args) opts {} input nil output nil]
+    (if-not as
+      {:opts opts :input (or input "-") :output output}
+      (let [^String a (first as)]
+        (cond
+          (contains? accepted-flags a) (recur (next as) (assoc opts (accepted-flags a) true) input output)
+          (re-matches #"--?split-input-file=.*" a) (let [v (subs a (inc (.indexOf a "=")))]
+                                                     (recur (next as) (assoc opts :split true :marker (if (and (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v)) input output))
+          (re-matches #"--?mlir-elide-resource-strings-if-larger=[0-9]+" a)
+          (recur (next as) (assoc opts :resource-limit (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
+          (re-matches #"--?mlir-elide-elementsattrs-if-larger=[0-9]+" a)
+          (recur (next as) (assoc opts :elide-elements (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
+          (= a "-o") (recur (nnext as) opts input (second as))
+          (.startsWith a "-o") (recur (next as) opts input (subs a 2))
+          (and (.startsWith a "-") (not= a "-")) {:refused a}
+          :else (recur (next as) opts a output))))))
+
+(defn mlir-opt
+  "The tool arbace.mlir.lit runs as mlir-opt (its contract: (f ctx args) -> {:exit :stdout :stderr}, ARGS with the
+  name first): the input read, split at `// -----` with -split-input-file, each part read, made a module and printed,
+  the parts' outputs joined by `// -----` lines (splitAndProcessBuffer). An option it does not map refuses (no verdict)."
+  [ctx args]
+  (let [{:keys [opts input output refused]} (parse-args (rest args))
+        refuse (requiring-resolve 'arbace.mlir.lit.shell/refuse)
+        abs (requiring-resolve 'arbace.mlir.lit.shell/abs-path)
+        read-file (requiring-resolve 'arbace.mlir.lit.shell/read-file)
+        write-file (requiring-resolve 'arbace.mlir.lit.shell/write-file!)]
+    (when refused (refuse (str "mlir-opt's option " refused)))
+    (let [^bytes in (if (= input "-") (or (:stdin ctx) (byte-array 0)) (read-file (abs (:cwd ctx) input)))
+          text (latin1 in)
+          name (if (= input "-") "<stdin>" input)
+          marker (when (:split opts) (or (:marker opts) "// -----"))
+          parts (if marker (mapv (fn [[s e]] [s (subs text s e)]) (:sections (m/split text marker))) [[0 text]])
+          out (StringBuilder.) err (StringBuilder.)
+          failed (atom false)]
+      (doseq [[i [start part]] (map-indexed vector parts)]
+        (when (pos? i) (.append out "// -----\n"))
+        (let [buffer (if marker
+                       ;; splitAndProcessBuffer's chunk: "within split at NAME:LINE offset " (ToolUtilities.cpp)
+                       (str "within split at " name ":" (inc (count (filter #(= \newline %) (subs text 0 start)))) " offset ")
+                       name)
+              r (try (print-section part (assoc opts :buffer buffer))
+                     (catch Throwable e {:error {:line 1 :col 1 :msg (str "arbace's printer failed: " (or (ex-message e) (str e)))}}))]
+          (if-let [e (:error r)]
+            (let [line0 (count (filter #(= \newline %) (subs text 0 start)))]
+              (reset! failed true)
+              (.append err (str name ":" (+ line0 (long (or (:line e) 1))) ":" (or (:col e) 1) ": error: " (:msg e) "\n")))
+            (.append out ^String (:out r)))))
+      (let [o (->latin1 (.toString out))]
+        (if (and output (not= output "-"))
+          (do (write-file (abs (:cwd ctx) output) o false)
+              {:exit (if @failed 1 0) :stdout (byte-array 0) :stderr (->latin1 (.toString err))})
+          {:exit (if @failed 1 0) :stdout o :stderr (->latin1 (.toString err))})))))

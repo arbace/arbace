@@ -12,6 +12,30 @@
 
 (declare type-str attr-str loc-str)
 
+(def ^:dynamic *skip-regions*
+  "OpPrintingFlags::skipRegions (mlir-opt's --mlir-print-skip-regions): OperationPrinter::printRegion prints `{...}` for a
+  region (asm's print-region and its generic print consult it; bound by arbace.repr.mlir.asmprinter)."
+  false)
+
+(def ^:dynamic *mlir-opt*
+  "True while arbace.repr.mlir.asmprinter prints mlir-opt's output (ML7): a printer that keeps a written form for the read
+  level's round trip (E2's DECISION E2-3, linalg.map's and linalg.reduce's short form only for a built body) prints as the
+  C++ does instead."
+  false)
+
+(def ^:dynamic *bare*
+  "True while a printer prints an affine map's or integer set's own text (raw_ostream << AffineMap, printAffineMap: no
+  alias replaces it); the canonical printer's hook (arbace.repr.mlir.asmprinter) reads it, nothing else does."
+  false)
+
+(def ^:dynamic *print-hook*
+  "ML7's canonical print (arbace.repr.mlir.asmprinter, queue 633 E2b): nil, or (f kind x print) consulted by type-str (kind
+  :type), attr-str (:attr) and label-str (:label, x the block): the text to print; `print` is the form's own printer (a
+  function of the form), for what the hook leaves as it is (loc-str consults it too, kind :loc; and a printer of
+  printStrippedAttrOrType asks (h :alias x nil) first: the alias's text, or nil). Bound only by the canonical printer; the generic print and mode
+  :full never see it."
+  nil)
+
 (defonce ^{:doc "ML4: the printers of the forms that are not builtin's (a dialect's attributes and types, arbace.repr.mlir.asm's
   register-form-printer!): the form's head -> (f form), the form's whole text (`#llvm.linkage<internal>`, `!llvm.ptr`)."}
   form-printers (java.util.concurrent.ConcurrentHashMap.))
@@ -59,7 +83,7 @@
 
 (defn- dims-str ^String [dims] (apply str (map #(str (if (vector? %) (str "[" (first %) "]") %) "x") dims)))
 
-(defn type-str ^String [t]
+(defn- type-str* ^String [t]
   (cond
     (symbol? t) (name t)
     :else
@@ -79,6 +103,8 @@
       type-alias (str "!" (second t))
       opaque-type (dialect-symbol "!" (second t) (nth t 2))
       (registered-form-str t "a type"))))
+
+(defn type-str ^String [t] (if-let [h *print-hook*] (h :type t type-str*) (type-str* t)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; attributes
@@ -104,7 +130,7 @@
 
 (def ^:private type-heads '#{complex tuple vector tensor memref fn type-alias opaque-type})
 
-(defn attr-str ^String [a]
+(defn- attr-str* ^String [a]
   (cond
     (string? a) (quoted a)
     (true? a) "true"
@@ -134,7 +160,11 @@
           opaque-attr (let [[_ d data t] a] (str (dialect-symbol "#" d data) (when (> (count a) 3) (str " : " (type-str t)))))
           (registered-form-str a "an attribute"))))))
 
-(defn loc-str ^String [x]
+(defn attr-str ^String [a] (if-let [h *print-hook*] (h :attr a attr-str*) (attr-str* a)))
+
+(declare loc-str)
+
+(defn- loc-str* ^String [x]
   (if (= x 'unknown-loc)
     "unknown"
     (case (first x)
@@ -145,6 +175,37 @@
       fused-loc (str "fused" (when (> (count x) 2) (str "<" (attr-str (nth x 2)) ">")) "[" (join ", " (map loc-str (second x))) "]")
       (attr-str x))))
 
+(defn loc-str
+  "A location's text inside `loc(...)` (the hook's kind :loc, x the location form)."
+  ^String [x] (if-let [h *print-hook*] (h :loc x loc-str*) (loc-str* x)))
+
+(def ^:dynamic *pretty-debuginfo*
+  "OpPrintingFlags::enableDebugInfo(prettyForm) (mlir-opt's -mlir-pretty-debuginfo): an op's or a block argument's location
+  printed by printLocationInternal's pretty form, without `loc(...)` (bound by arbace.repr.mlir.asmprinter)."
+  false)
+
+(defn- pretty-loc-str
+  ;; AsmPrinter.cpp: printLocationInternal(loc, /*pretty=*/true, isTopLevel): a nested location by its alias when it has one
+  ^String [x top?]
+  (let [nested (fn [y] (or (when-let [h *print-hook*] (h :alias y nil)) (pretty-loc-str y false)))]
+    (if (= x 'unknown-loc)
+      "[unknown]"
+      (case (first x)
+        file-loc (let [[_ f ln c el ec] x]
+                   (str f ":" ln (when (> (count x) 3) (str ":" c)) (when (> (count x) 4) (str " to " (when el el) ":" ec))))
+        name-loc (str (quoted (second x)) (when (> (count x) 2) (str "(" (nested (nth x 2)) ")")))
+        callsite-loc (let [callee (second x) caller (nth x 2)]
+                       (str (nested callee)
+                            (if (and (seq? callee) (= 'name-loc (first callee)) (seq? caller) (= 'file-loc (first caller)) (<= (count caller) 4))
+                              " at " "\n at ")
+                            (nested caller)))
+        fused-loc (str (when (> (count x) 2) (str "<" (attr-str (nth x 2)) ">")) "[" (join ", " (map nested (second x))) "]")
+        (attr-str x)))))
+
+(defn loc-suffix
+  "printOptionalLocationSpecifier's text after an op or a block argument: ` loc(...)`, or the pretty form."
+  ^String [x] (if *pretty-debuginfo* (str " " (pretty-loc-str x true)) (str " loc(" (loc-str x) ")")))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; operations and the top level: items [depth text]
 
@@ -154,16 +215,18 @@
 
 (defn ssa-str ^String [v] (name v))
 
-(defn label-str ^String [[_ n args]]
+(defn- label-str* ^String [[_ n args]]
   (str (block-ref n)
        (when (seq args)
-         (str "(" (join ", " (map (fn [[v t lc]] (str (ssa-str v) ": " (type-str t) (when lc (str " loc(" (loc-str lc) ")")))) args)) ")"))
+         (str "(" (join ", " (map (fn [[v t lc]] (str (ssa-str v) ": " (type-str t) (when lc (loc-suffix lc)))) args)) ")"))
        ":"))
+
+(defn label-str ^String [blk] (if-let [h *print-hook*] (h :label blk label-str*) (label-str* blk)))
 
 (defn tail-str ^String [{:keys [attrs type loc]}]
   (str (when (seq attrs) (str " " (dict-str attrs)))
        " : " (type-str type)
-       (when loc (str " loc(" (loc-str loc) ")"))))
+       (when loc (loc-suffix loc))))
 
 (defn head-str ^String [[_ results nm operands] {:keys [succ props] :as o}]
   (str (when (seq results) (str (join ", " (map ssa-str results)) " = "))
