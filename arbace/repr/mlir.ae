@@ -154,11 +154,11 @@
 
 (defn- custom-reason
   "The reason of a section left at a custom op (ML4): `custom C++: OP` a custom C++ parser not ported yet (E1's and E2's),
-  `custom format: OP` the format engine's refusal (DETAIL after the line), `custom: OP` no parser at all (no ODS record, no
-  format)."
+  `custom format: OP` the format engine's refusal (DETAIL after the line), `custom directive: OP` a `custom<NAME>`
+  directive of its format not registered (DETAIL names it), `custom: OP` no parser at all (no ODS record, no format)."
   [{:keys [op line col why detail]} ^long base]
   (let [d (let [i (.indexOf ^String op ".")] (if (neg? i) "(no dialect prefix)" (subs op 0 i)))]
-    (str (case why :custom-cpp "custom C++: " :format "custom format: " "custom: ")
+    (str (case why :custom-cpp "custom C++: " :format "custom format: " :custom-directive "custom directive: " "custom: ")
          op " (dialect " d ") at line " (+ base (dec (long line))) ":" col
          (when detail (str ": " detail)))))
 
@@ -192,11 +192,12 @@
           (not= canon (p/section-text (:forms r2))) [:fail "generic: the generic print's print differs"]
           (not= {:items []} (:layer r2)) [:fail "generic: the generic print's layer is not empty"]
           :else
-          (let [ctext (asm/canonical-text forms)
+          (let [ctext (asm/canonical-text forms (or (:ops layer) ""))
                 r3 (if (= ctext canon) r2 (read-section ctext))]
+            ;; a section that expects errors holds IR the verifier rejects, which MLIR's printers may print lossily
             (cond
-              (not (:forms r3)) [:fail (str "canonical: the canonical print does not read again: " (pr-str (or (:error r3) (:custom r3))))]
-              (not= nf (asm/normalize (:forms r3))) [:fail "canonical: the canonical print reads again to other forms"]
+              (not (:forms r3)) [:fail (str "canonical" (when expects " (the section expects errors)") ": the canonical print does not read again: " (pr-str (or (:error r3) (:custom r3))))]
+              (not= nf (asm/normalize (:forms r3))) [:fail (str "canonical" (when expects " (the section expects errors)") ": the canonical print reads again to other forms")]
               :else [:pass "" (conj (full/stats layer) (if custom? :custom :generic))]))))))))
 
 (defn lex-print
@@ -392,7 +393,7 @@
                    (if out (spit-latin1 out txt) (print txt)) (flush))))
       "print" (let [[sections lay] (read-ae (slurp-latin1 (first files)))
                     txt (if (flags "--canonical")
-                          (apply str (interpose (str "\n" (or (arg-val more "--marker") default-marker) "\n") (map asm/canonical-text sections)))
+                          (apply str (interpose (str "\n" (or (arg-val more "--marker") default-marker) "\n") (map-indexed (fn [i f] (asm/canonical-text f (or (:ops (nth (:sections lay) i nil)) ""))) sections)))
                           (print-file sections (when (and (flags "--full") (not (flags "--generic"))) lay) (arg-val more "--marker")))]
                 (if out (spit-latin1 out txt) (print txt)) (flush))
       "sections" (let [[lst root outp] files

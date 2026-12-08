@@ -153,3 +153,29 @@ unchanged (metadata); mode :full records per op whether it was written custom, g
 sorted by name, `[[NAME value] ...]`, NAME a string. The framework prints the results, the name (the default dialect's prefix
 dropped, OpState::printOpName) and the trailing location; an op's printer prints what follows the name, its leading space
 included. `print-region`'s `{` ends the op's current mode :full item and its `}` starts the next.
+
+**Additions of 2026-12-08, after the first merge (the board's 09:09:54Z line).**
+- Printer: `(attr-alias-value q "map")`, `(type-alias-value q "t")` work on a printer too (the section's alias definitions,
+  collected when the printer is made). Mode :full's flags (how each op was written) are looked up by the op itself (its pre-order
+  index in the section's forms, by identity), whatever order a printer visits the ops in or leaves out (scf.index_switch prints
+  its case regions before the default region ODS lists first; linalg's named ops never print their built region); an op a
+  printer makes itself counts as generic. `(nested-written? q)`: in :full, true when an op nested in the op
+  being printed was written (custom or generic), nil canonically (a printer whose short form leaves its body out takes it in :full
+  only when no nested op was written). `(print-custom-or-generic-op q op)`: OperationPrinter::printCustomOrGenericOp, the op inline in
+  the current item (custom when it was read custom, canonically when a printer exists; generic otherwise, without regions).
+- `(parse-comma-separated-list p delim f context-message)`: the message follows `expected ']'` as in Parser::parseCommaSeparatedList.
+- `parse-affine-map`, `parse-integer-set`: the bare inline map or set (Parser::parseAffineMapReference, parseIntegerSetReference),
+  its form the one inside `affine_map<...>`/`affine_set<...>`.
+- A string attribute with type `none` is the plain string (StringAttr::get(val, NoneType) is StringAttr::get(ctx, val)), in the
+  generic read too.
+- Dialect values: a port's `(ex-info MSG {:mlir/unported WHAT})` thrown from a dialect or def parser keeps the symbol opaque (an
+  `{:mlir/error ...}` stays an error). `register-attr-def!`/`register-type-def!` with `:cpp-class` and `:print-stripped (fn [form]
+  text)`: `(attr-class-parser C)`, `(type-class-parser C)`, `(attr-class-printer C)`, `(type-class-printer C)` find them by class (with
+  or without its namespaces); the format engine's parseCustomAttributeWithFallback and printStrippedAttrOrType use them.
+- `(refuse! p why detail)`: stops the read at the custom op being parsed, the section listed with the reason (`why` :format,
+  :custom-directive or :custom-cpp; the read level's row `custom format: OP: DETAIL`, `custom directive: OP: DETAIL`), never guessed.
+- `(arbace.repr.mlir.format/register-infer-return-types! "dialect.op" (fn [p state] types))`: a port of an op's C++
+  inferReturnTypes, for a declarative format whose results are inferred (InferTypeOpInterface) and that the traits do not decide;
+  `state-operands`, `state-operand-types`, `state-attr`, `state-attrs` read the state.
+- `(canonical-text forms flags)`: ML4's canonical print, the ops read custom printed custom, the others generic (`flags` the layer's
+  `:ops`); `(section-items forms flags mode)`, mode `:full` or `:canonical`.
