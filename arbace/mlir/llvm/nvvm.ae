@@ -196,6 +196,94 @@
         i (when cases (.indexOf ^java.util.List cases (l/enum-str r)))]
     (if (and i (>= (long i) 0)) i (refuse (str "an NVVM tensormap value " (pr-str a))))))
 
+(def ^:private small-float-names
+  "The narrow float types' names in the conversion intrinsics (TypeSwitch's cases), two packed values each."
+  {'f8E4M3FN "e4m3x2" 'f8E5M2 "e5m2x2" 'f8E8M0FNU "ue8m0x2" 'f6E2M3FN "e2m3x2" 'f6E3M2FN "e3m2x2" 'f4E2M1FN "e2m1x2"})
+
+(defn- small-float
+  "A TypeAttr's narrow float type among `allowed` (the C++ TypeSwitch's cases; another llvm_unreachable, refused)."
+  [f k allowed]
+  (let [t (l/attr f k) nm (small-float-names t)]
+    (if (and nm (contains? allowed nm)) nm (refuse (str "an NVVM " (subs (l/op-name f) 5) " of the type " (pr-str t))))))
+
+(defn- res-of [f v] (l/set-result! f v))
+
+(defn- packed-result!
+  "The f6x2, f8x2 and s2f6x2 conversions' result: the packed i16, or bitcast to <2 x i8>."
+  [f v]
+  (res-of f (if (= 'i16 (l/result-type f)) v (l/cast! 'bitcast v '(vector 2 i8)))))
+
+(def ^:private scale-one "The default scale factor, 1 for both elements (0x7f7f)." 0x7f7f)
+
+(defn- convert!
+  "The narrow conversions' builders (NVVMOps.td's convert.* ops, their getIntrinsicID and getIntrinsicIDAndArgs in
+  NVVMDialect.cpp)."
+  [f nm]
+  (let [vs (l/operand-values f)
+        relu (bool-attr f :relu false)
+        r (when relu "_relu")
+        satf (when (= "satfinite" (enum f :sat "none")) "_satfinite")
+        rnd (enum f :rnd "none")
+        scale #(or (second vs) (i16 scale-one))
+        to-i16 #(l/cast! 'bitcast % 'i16)]
+    (case nm
+      "nvvm.convert.f32x2.to.f4x2"
+      (res-of f (l/cast! 'trunc (call! (str "nvvm_ff_to_e2m1x2_rn" r "_satfinite") vs) 'i8))
+      ("nvvm.convert.f16x2.to.f4x2" "nvvm.convert.bf16x2.to.f4x2")
+      (let [t (small-float f :dstTy #{"e2m1x2"})]
+        (res-of f (l/cast! 'trunc (call! (str "nvvm_" (if (= nm "nvvm.convert.f16x2.to.f4x2") "f16x2" "bf16x2") "_to_" t "_rn" r "_satfinite")
+                                         [(first vs)]) 'i8)))
+      "nvvm.convert.f32x2.to.f6x2"
+      (packed-result! f (call! (str "nvvm_ff_to_" (small-float f :dstTy #{"e2m3x2" "e3m2x2"}) "_rn" r "_satfinite") vs))
+      ("nvvm.convert.f16x2.to.f6x2" "nvvm.convert.bf16x2.to.f6x2")
+      (packed-result! f (call! (str "nvvm_" (if (= nm "nvvm.convert.f16x2.to.f6x2") "f16x2" "bf16x2") "_to_"
+                                    (small-float f :dstTy #{"e2m3x2" "e3m2x2"}) "_rn" r "_satfinite")
+                               [(first vs)]))
+      "nvvm.convert.f32x2.to.f8x2"
+      (let [t (small-float f :dstTy #{"e4m3x2" "e5m2x2" "ue8m0x2"})]
+        (packed-result! f (call! (if (= t "ue8m0x2")
+                                   (str "nvvm_ff_to_ue8m0x2_" (case rnd "rz" "rz" "rp" "rp" (refuse (str "an NVVM convert.f32x2.to.f8x2 to ue8m0 rounding " rnd))) satf)
+                                   (str "nvvm_ff_to_" t "_rn" r))
+                                 vs)))
+      "nvvm.convert.f16x2.to.f8x2"
+      (packed-result! f (call! (str "nvvm_f16x2_to_" (small-float f :dstTy #{"e4m3x2" "e5m2x2"}) "_rn" r) [(first vs)]))
+      "nvvm.convert.bf16x2.to.f8x2"
+      (let [t (small-float f :dstTy #{"e4m3x2" "e5m2x2" "ue8m0x2"})]
+        (packed-result! f (call! (if (= t "ue8m0x2")
+                                   (str "nvvm_bf16x2_to_ue8m0x2_" (if (= rnd "rp") "rp" "rz") satf)
+                                   (str "nvvm_bf16x2_to_" t "_rn" r "_satfinite"))
+                                 [(first vs)])))
+      "nvvm.convert.f8x2.to.f16x2"
+      (res-of f (call! (str "nvvm_" (small-float f :srcType #{"e4m3x2" "e5m2x2"}) "_to_f16x2_rn" r) [(to-i16 (first vs))]))
+      "nvvm.convert.f8x2.to.bf16x2"
+      (let [t (small-float f :srcType #{"e4m3x2" "e5m2x2" "ue8m0x2"}) p (to-i16 (first vs))]
+        (res-of f (if (= t "ue8m0x2")
+                    (call! "nvvm_ue8m0x2_to_bf16x2" [p])
+                    (call! (str "nvvm_" t "_to_bf16x2_rn" r satf "_scale_n2_ue8m0") [p (scale)]))))
+      "nvvm.convert.f6x2.to.f16x2"
+      (res-of f (call! (str "nvvm_" (small-float f :srcType #{"e2m3x2" "e3m2x2"}) "_to_f16x2_rn" r) [(to-i16 (first vs))]))
+      "nvvm.convert.f6x2.to.bf16x2"
+      (res-of f (call! (str "nvvm_" (small-float f :srcType #{"e2m3x2" "e3m2x2"}) "_to_bf16x2_rn" r satf "_scale_n2_ue8m0")
+                       [(to-i16 (first vs)) (scale)]))
+      "nvvm.convert.f4x2.to.f16x2"
+      (do (small-float f :srcType #{"e2m1x2"})
+          (res-of f (call! (str "nvvm_e2m1x2_to_f16x2_rn" r) [(l/cast! 'zext (first vs) 'i16)])))
+      "nvvm.convert.f4x2.to.bf16x2"
+      (do (small-float f :srcType #{"e2m1x2"})
+          (res-of f (call! (str "nvvm_e2m1x2_to_bf16x2_rn" r satf "_scale_n2_ue8m0") [(l/cast! 'zext (first vs) 'i16) (scale)])))
+      "nvvm.convert.f32x2.to.s2f6x2"
+      (packed-result! f (call! (str "nvvm_ff_to_s2f6x2_rn" r "_satfinite_scale_n2_ue8m0")
+                               [(first vs) (second vs) (or (nth vs 2 nil) (i16 scale-one))]))
+      "nvvm.convert.bf16x2.to.s2f6x2"
+      (packed-result! f (call! (str "nvvm_bf16x2_to_s2f6x2_rn" r "_satfinite_scale_n2_ue8m0") [(first vs) (scale)]))
+      "nvvm.convert.s2f6x2.to.bf16x2"
+      (res-of f (call! (str "nvvm_s2f6x2_to_bf16x2_rn" r satf "_scale_n2_ue8m0") [(to-i16 (first vs)) (scale)]))
+      ("nvvm.convert.f32x2.to.f16x2" "nvvm.convert.f32x2.to.bf16x2")
+      (res-of f (call! (str "nvvm_ff2" (if (= nm "nvvm.convert.f32x2.to.f16x2") "f16x2" "bf16x2") "_"
+                            (case rnd ("rn" "rz" "rs") rnd (refuse (str "an NVVM " (subs nm 5) " rounding " rnd))) r satf)
+                       vs))
+      nil)))
+
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the ops
 
@@ -299,6 +387,12 @@
             cta? (= shared-as (ptr-as d))]
         (call! (if cta? "nvvm_cp_async_bulk_global_to_shared_cta" "nvvm_cp_async_bulk_global_to_shared_cluster")
                (vec (concat [d mb sm n] (when-not cta? [(or mc (i16 0))]) [(or h (i64 0))] (when-not cta? [(i1 mc)]) [(i1 h)]))))
+      ("nvvm.convert.f32x2.to.f4x2" "nvvm.convert.f16x2.to.f4x2" "nvvm.convert.bf16x2.to.f4x2" "nvvm.convert.f32x2.to.f6x2"
+       "nvvm.convert.f16x2.to.f6x2" "nvvm.convert.bf16x2.to.f6x2" "nvvm.convert.f32x2.to.f8x2" "nvvm.convert.f16x2.to.f8x2"
+       "nvvm.convert.bf16x2.to.f8x2" "nvvm.convert.f8x2.to.f16x2" "nvvm.convert.f8x2.to.bf16x2" "nvvm.convert.f6x2.to.f16x2"
+       "nvvm.convert.f6x2.to.bf16x2" "nvvm.convert.f4x2.to.f16x2" "nvvm.convert.f4x2.to.bf16x2" "nvvm.convert.f32x2.to.s2f6x2"
+       "nvvm.convert.bf16x2.to.s2f6x2" "nvvm.convert.s2f6x2.to.bf16x2" "nvvm.convert.f32x2.to.f16x2" "nvvm.convert.f32x2.to.bf16x2")
+      (convert! f nm)
       "nvvm.tensormap.replace"
       (let [[a nv] (l/operand-values f)]
         (call! (str "nvvm_tensormap_replace_" (enum f :field nil)) 'void
