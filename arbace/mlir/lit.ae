@@ -120,7 +120,7 @@
                 _ (reset! seen-runs runs)
                 tmp-dir (str exec-dir "/Output")
                 _ (.mkdirs (File. ^String tmp-dir))
-                trees (try (mapv (fn [[_ c]] (sh/parse c (:pipefail suite))) runs)
+                trees (try (mapv (fn [[_ c]] (sh/parse c (:pipefail suite))) (remove (fn [[_ c]] (str/blank? c)) runs))
                            (catch arbace.lang.ExceptionInfo e
                              (if (= :parse-error (:lit (ex-data e)))
                                (throw (ex-info (str "shell parser error: " (ex-message e)) {:lit :script-fatal}))
@@ -130,8 +130,8 @@
                 run-once (fn []
                            (let [ctx {:shenv (atom {:cwd exec-dir :env (assoc (:environment suite) "LIT_CURRENT_TESTCASE" (str (:name suite) " :: " id)) :dir-stack []})
                                       :results (atom []) :resolve resolver :suite suite}
-                                 tree (reduce (fn [l r] {:seq "&&" :lhs l :rhs r}) trees)
-                                 code (sh/execute tree ctx)]
+                                 tree (when (seq trees) (reduce (fn [l r] {:seq "&&" :lhs l :rhs r}) trees))
+                                 code (if tree (sh/execute tree ctx) 0)]
                              [code @(:results ctx)]))
                 [status code log tries]
                 (loop [i 1]
@@ -160,11 +160,14 @@
   (mapv (fn [id] (run-test suite src-root exec-root id {})) ids))
 
 (defn- norm-text [^String s src-root exec-root]
-  (-> s (str/replace (str exec-root) "@OUT@") (str/replace (str src-root) "@SRC@")))
+  (-> s (str/replace (str exec-root) "@OUT@") (str/replace (str src-root) "@SRC@")
+      (str/replace (subs (str exec-root) 1) "@OUT@") (str/replace (subs (str src-root) 1) "@SRC@")))
 
 (defn- results-file [] (str (root) "/test/mlir/filecheck-results.edn"))
 (defn- classes-file [] (str (root) "/test/mlir/divergences-filecheck.edn"))
 (defn- ref-file [] (str (root) "/test/mlir/lit-ref-filecheck.edn"))
+(defn- self-ref-file [] (str (root) "/test/mlir/lit-ref-self.edn"))
+(defn- self-root [] (str (root) "/test/mlir"))
 (defn- controls-file [] (str (root) "/test/mlir/controls-filecheck.edn"))
 
 (defn- row [r] [(:id r) (:result r) (:reason r)])
@@ -174,14 +177,14 @@
   lit status differs from this run's (:pass against :pass; an :xfail counts as the :pass it is), and the ids whose RUN lines after
   substitution differ from lit's, each with the first differing line."
   [results ref src-root exec-root]
-  (let [norm (fn [r] (case (:result r) :xfail :xfail :flaky-pass :pass (:result r)))]
+  (let [norm (fn [r] (case (:result r) :flaky-pass :flakypass (:result r)))]
     (reduce
      (fn [[sd td] r]
        (if-let [lr (get ref (:id r))]
          (let [mine (mapv (fn [[n t]] [n (norm-text t src-root exec-root)]) (:runs r))
                theirs (mapv (fn [[n t]] [n t]) (:runs lr))
                sd (if (and (not= (:result r) :refused) (not= (norm r) (:status lr))) (conj sd [(:id r) (:status lr) (:result r)]) sd)
-               td (if (and (seq (:runs r)) (not= mine theirs))
+               td (if (and (seq (:runs r)) (seq (:runs lr)) (not= mine theirs))
                     (conj td [(:id r) (or (first (remove (fn [[a b]] (= a b)) (map vector mine theirs)))
                                           [(count mine) (count theirs)])])
                     td)]
@@ -252,18 +255,29 @@
         exec-root (str work "/out")
         suite (cfg/llvm-filecheck-suite (root) {:filecheck (:filecheck o)})
         all (discover suite src-root "FileCheck")
+        self-all (discover suite (self-root) "lit-self")
         ids (if (:only o) (only-ids (:only o) all) all)
+        self-ids (if (:only o) (only-ids (:only o) self-all) self-all)
         _ (rm-rf! (File. ^String exec-root))
         _ (when host? (println "DEVELOPMENT MODE: the host's FileCheck stands in for arbace.filecheck; these verdicts prove the lit layer only"))
         t0 (System/currentTimeMillis)
-        results (run-suite suite src-root exec-root ids)
+        results-fc (run-suite suite src-root exec-root ids)
+        self-exec-root (str work "/out-self")
+        _ (rm-rf! (File. ^String self-exec-root))
+        results-self (run-suite suite (self-root) self-exec-root self-ids)
+        results (vec (concat results-fc results-self))
         secs (/ (- (System/currentTimeMillis) t0) 1000.0)
         rows (mapv row results)
         counts (frequencies (map :result results))
         ref (cfg/read-edn-file (ref-file))
-        [status-diffs text-diffs] (compare-reference results ref src-root exec-root)
+        [sd1 td1] (compare-reference results-fc ref src-root exec-root)
+        [sd2 td2] (compare-reference results-self (cfg/read-edn-file (self-ref-file)) (self-root) self-exec-root)
+        status-diffs (vec (concat sd1 sd2)) text-diffs (vec (concat td1 td2))
         classes (cfg/read-edn-file (classes-file))
-        unclassed (vec (remove #(or (= :pass (second %)) (class-of classes %)) rows))
+        ;; lit-self's non-pass rows are the point of its tests (each judged by lit's own status); only a refused one needs a class
+        unclassed (vec (remove #(or (= :pass (second %)) (class-of classes %)
+                                    (and (.startsWith ^String (first %) "lit-self/") (not= :refused (second %))))
+                               rows))
         classed (frequencies (keep #(when-not (= :pass (second %)) (:id (class-of classes %))) rows))
         recorded (when (.exists (File. ^String (results-file))) (into {} (map (juxt first identity) (cfg/read-edn-file (results-file)))))
         regressions (vec (for [[id res _] rows :let [rr (get recorded id)] :when (and rr (= :pass (second rr)) (not= :pass res))] id))
@@ -272,7 +286,7 @@
         bad-controls (vec (remove :ok? controls))]
     (doseq [r results :when (and (:verbose o) (not= :pass (:result r)))]
       (println (:id r) (:result r) (:reason r)))
-    (println (str "lit self-check, llvm/test/FileCheck at the pin, filecheck " (name (:filecheck o)) ": " (count results) " tests in " secs " s"))
+    (println (str "lit self-check, llvm/test/FileCheck at the pin (" (count results-fc) ") and test/mlir/lit-self (" (count results-self) "), filecheck " (name (:filecheck o)) ": " (count results) " tests in " secs " s"))
     (println " results:" (pr-str (into (sorted-map) counts)))
     (println " reference (lit's own, by hand):" (count status-diffs) "status differences," (count text-diffs) "RUN lines' text differences")
     (doseq [d (take 8 status-diffs)] (println "  status" (pr-str d)))

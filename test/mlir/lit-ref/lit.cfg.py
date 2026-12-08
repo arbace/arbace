@@ -17,8 +17,10 @@ config.excludes = ["Inputs", "CMakeLists.txt", "README.txt", "LICENSE.txt"]
 config.test_source_root = os.path.dirname(__file__)
 config.test_exec_root = os.path.join(os.path.dirname(__file__), "..", "out")
 config.llvm_tools_dir = "/usr/lib/llvm23/bin"
-config.host_triple = config.target_triple = ""
+config.host_triple = config.target_triple = "x86_64-unknown-linux-gnu"   # the host features of test/mlir/lit-host-features.edn
 lit.llvm.initialize(lit_config, config)
+config.available_features.add("host-byteorder-" + sys.byteorder + "-endian")
+config.available_features.add("target-byteorder-little-endian")
 llvm_config = lit.llvm.llvm_config
 llvm_config.with_environment("PATH", config.llvm_tools_dir, append_path=True)
 llvm_config.with_system_environment(["HOME", "INCLUDE", "LIB", "TMP", "TEMP"])
