@@ -180,7 +180,7 @@ S's corpus after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12
 ## The classes
 
 `test/mlir/divergences-synth.edn` (goi's format). At the record (`mlir2-N-mliri`, N8's mliri and N9's generator, on `mlir2-1208`
-@BASE@ merged):
+bd207af75 merged, the coordinator's local head at the record; 9b3c69451, posted after, to be merged):
 
 - `:mliri-bug` (0 rows). The three bugs S2 reported (`:mliri-bug`'s 6 rows at S2's record, found by S2's families and f8E8M0FNU),
   each settled:
@@ -347,9 +347,10 @@ by printU64); VectorOps.td at the pin holds no splat op (a scalar's broadcast an
 12711) convert toward zero; the pin's lowering of the small floats (ArithToAPFloat.cpp:166-297) calls
 `_mlir_apfloat_convert_to_int`, which converts with `NearestTiesToEven` (APFloatWrappers.cpp:107-122, "TODO: Custom rounding modes
 are not supported yet"): 1.5 gives 2 by the lowering and 1 by the definition (2.5 gives 2 by both). Options: (a) only integral
-inputs, which both convert alike (recommended; as built); (b) the definition's toward zero, mliri classed when it follows the
-lowering; (c) the lowering's nearest even, which contradicts the op's definition. The question goes to the coordinator with
-633-S5's (the pin's lowering disagrees with its op definition). sitofp and uitofp agree (both round to nearest even).
+inputs, which both convert alike; (b) the definition's toward zero, mliri classed when it follows the lowering; (c) the lowering's
+nearest even, which contradicts the op's definition. Decided: (a), the user's ruling, 2026-12-08 (relayed by the main session);
+as built. The same shape as 633-S5 (a): the pin's lowering disagrees with its op definition, and the cases where they differ are
+not generated. sitofp and uitofp agree (both round to nearest even).
 
 **DECISION 633-S10 (a): f8E8M0FNU is generated where APFloat settles it: non-negative values, no subtraction.** S7 deferred it. At
 the pin it is APFloat's semFloat8E8M0FNU (APFloat.cpp:88-97: precision 1, exponents -127 to 127, 8 bits, NaN-only, the NaN the
@@ -377,5 +378,4 @@ built, the coordinator's, 2026-12-08, track N, N9); (b) `nan` kept and the rows 
 
 ## What is left
 
-- DECISION 633-S9's question (the pin's lowering against its op definition, as 633-S5's, decided (a): its contradiction would
-  join `:pin-contradiction`); f8E8M0FNU's integer conversions (633-S10); libm's functions from a pinned libm (633-S3 (b)).
+- f8E8M0FNU's integer conversions (633-S10); libm's functions from a pinned libm (633-S3 (b)).

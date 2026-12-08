@@ -1108,3 +1108,11 @@ contraction.mlir #11 and #14, scalable-interleave.mlir#1 (the Async microbenchma
 to run). Decided: the default stays 128 bits, reading (1), and the question is recorded unsettled by the pin with both
 readings; `--vscale N` runs another. An AOT record's digests would change with it (the six runs' stdout), its verdicts not.
 Rejected: 512 bits as the emulator's default: a build option, not the pin's, and known only from outside it.
+
+N9's results, on `mlir2-1208` bd207af75 merged (dae8f9a28; the coordinator's local head, 9b3c69451 posted after, its additions
+lit's and FileCheck's records, none of eval's or synth's inputs): `synth gen --check` 19:40:48Z to 19:40:57Z, byte for byte, 566
+programs; `synth eval --record` 19:40:57Z to 19:42:23Z, **566 of 566**, 25 controls ok; `synth eval --aot --record` 19:42:27Z to
+19:44:12Z, **566 of 566**, every module cached (the four programs' module text unchanged: only their CHECK lines changed, their
+AOT digests the same), no op on its own exec, 18 controls ok; the rows that changed: the four f8E8M0FNU programs, both levels.
+`bin/repr-mlir eval` 19:44:19Z to 19:45:13Z, `eval --aot` 19:45:13Z to 19:46:28Z and `eval --aot --essential` 19:46:28Z to
+19:47:36Z, each exit 0 on the records (625 runs, 619 pass, at both levels; 161 essential, 158 pass, 3 as eval).
