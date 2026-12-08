@@ -580,6 +580,13 @@ mlir-asm-test: ## the custom syntax API's unit cases: a toy dialect read, judged
 .PHONY: mlir-ops-test
 mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
 	bin/repr-mlir ops-test
+.PHONY: mlir-ops-test-e2 mlir-linalg-named mlir-linalg-named-check
+mlir-ops-test-e2: ## track E2's ported ops (scf, affine, linalg): sections read and judged, the built regions, the parsers' messages, the negative controls (bin/repr-mlir ops-test-e2)
+	bin/repr-mlir ops-test-e2
+mlir-linalg-named: ## Linalg's named ops' table mlir/linalg-named-ops.edn generated from the pinned YAML (bin/repr-mlir linalg-named gen)
+	bin/repr-mlir linalg-named gen
+mlir-linalg-named-check: ## the table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check)
+	bin/repr-mlir linalg-named check
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)

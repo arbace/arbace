@@ -2093,6 +2093,22 @@ covers what.
   `mlir/lib/IR/AffineExpr.cpp`'s printer; the samples are Arbace's own; all from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below);
   written by hand; no code is copied.
+- `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
+  `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
+  `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated
+  `mlir/linalg-named-ops.edn`: hand ports of the custom parsers and printers of `mlir/lib/Dialect/SCF/IR/SCF.cpp`,
+  `mlir/lib/Dialect/Affine/IR/AffineOps.cpp` and `mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp` (with its `RegionBuilderHelper` and
+  the ODS ops' region builders), of `mlir/lib/Dialect/Arith/Utils/Utils.cpp`'s `convertScalarToDtype`,
+  `mlir/lib/Dialect/Arith/IR/ArithOps.cpp`'s `ConstantOp::getAsmResultNames`, `mlir/lib/AsmParser/AffineParser.cpp`'s SSA-id
+  mode and `mlir/lib/IR/AffineExpr.cpp`'s printer callback, `mlir/lib/AsmParser/Parser.cpp`'s `parseCustomOperationName`,
+  `mlir/lib/IR/AsmPrinter.cpp`'s `SSANameState::uniqueValueName` and `printFunctionalType`, `mlir/lib/IR/Builders.cpp`'s
+  attribute builders, `mlir/include/mlir/IR/OpDefinition.h`'s `ensureRegionTerminator`, `BuiltinAttributes.cpp`'s
+  `DenseArrayAttr` parse, and of the region builder `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` generates
+  (`structuredOpRegionBuilderFormat`, `findTypeValue`, `generateExpression`, evaluated over an op's config); the table
+  `mlir/linalg-named-ops.edn` is derived from the pinned `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`; the
+  test texts are Arbace's own and the pinned tests' (`mlir/test/Dialect/{SCF,Affine,Linalg}`); all from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM
+  Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
   MLIR's `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), its 22 format templates copied verbatim, with the parts of the LLVM Project it
