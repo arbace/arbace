@@ -6,9 +6,12 @@
   symbolize and stringify functions, and Operation::create's populateDefaultAttrs. What the engine cannot do it refuses, naming
   what (asm/refuse!): the section is then listed with the reason, never guessed."
   (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as attrs]
             [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.lex :as l]
-            [arbace.repr.mlir.print :as pr])
+            [arbace.repr.mlir.print :as pr]
+            [arbace.repr.mlir.props :as props])
   (:import [java.util HashMap ArrayList LinkedHashSet]
            [java.util.concurrent ConcurrentHashMap]))
 
@@ -85,7 +88,8 @@
 (defn- unit-var? [e]
   (case (:k e)
     :attr (= "UnitAttr" (base-attr-key (:entry e)))
-    :prop (contains? #{"UnitProp" "UnitProperty"} (:base-property (asm/constraint (:constraint (:entry e)))))
+    ;; Property::getBaseProperty's def name (queue 633, D2: UnitProp itself has no baseProperty, its own def is the base)
+    :prop (props/unit? (:entry e))
     false))
 
 (defn- index-of-name [xs ^String nm] (first (keep-indexed (fn [i x] (when (= nm (:name x)) i)) xs)))
@@ -600,6 +604,25 @@
             b (if (and (not unsigned) (pos? w) (.testBit b (int (dec w)))) (.subtract b m) b)]
         (str b)))))
 
+(defn- class-default
+  "`X::get($_builder.getContext(), $0)` of an AttrDef X with one parameter (queue 633, D2): the attribute with that
+  parameter $0, an enum's case (`TailCallKind::None`: llvm.inline_asm's tail_call_kind) or an array's `{}` (an empty
+  ArrayRef: llvm.intr.dbg.value's locationExpr), printed by its printer (F's); nil for any other."
+  [^String cb ^String dv]
+  (when-let [[_ cls] (re-matches #"([\w:]+)::get\(\$_builder\.getContext\(\), \$0\)" cb)]
+    (let [d (class-entry cls)
+          [prm & more] (:parameters d)]
+      (when (and d (= :attr (:kind d)) (:mnemonic d) prm (empty? more))
+        (let [k (keyword (:name prm))
+              ns (subs cls 0 (max 0 (.lastIndexOf ^String cls "::")))
+              v (cond
+                  (and (:array-ref prm) (= dv "{}")) []
+                  :else (when-let [e (attrs/enum-by-name (str (:cpp-type prm)) ns)]
+                          (when-let [e (get (:enums @tables) (:def e))]
+                            (enum-value-text e dv))))]
+          (when (some? v)
+            (try (pr/attr-str (list 'dialect-attr (:dialect d) (:mnemonic d) {k v})) (catch Exception _ nil))))))))
+
 (defn- default-text
   "The text of an ODS attribute's default value (its constBuilderCall with defaultValue as $0), :none when it makes no
   attribute (a null), or nil when the engine cannot evaluate it."
@@ -626,6 +649,11 @@
             (if (= "" body) (str "array<" et ">") (str "array<" et ": " body ">")))))
       (when (contains? #{"$_builder.getAffineMapArrayAttr($0)" "$_builder.getArrayAttr($0)" "$_builder.getTypeArrayAttr($0)"} cb)
         (when (= dv "{}") "[]"))
+      ;; Builder::getBoolArrayAttr (queue 633, D2: transform.structured.promote's use_full_tile_buffers)
+      (when (= cb "$_builder.getBoolArrayAttr($0)")
+        (when (and (.startsWith dv "{") (.endsWith dv "}"))
+          (let [xs (remove empty? (map #(.trim ^String %) (.split (subs dv 1 (dec (count dv))) ",")))]
+            (when (every? #{"true" "false"} xs) (str "[" (apply str (interpose ", " xs)) "]")))))
       (when (= cb "$_builder.getDictionaryAttr($0)") (when (= dv "{}") "{}"))
       (when-let [[_ w] (re-matches #"\$_builder\.getI(\d+)ArrayAttr\(\$0\)" cb)]
         (when (and (.startsWith dv "{") (.endsWith dv "}"))
@@ -644,7 +672,8 @@
                 (let [vt (build-type (str (:builder-call (asm/constraint (or (:value-type c) (:value-type (asm/constraint base)) "")))))
                       n (enum-cpp-value e dv)]
                   (when (and vt n)
-                    (str n " : " (pr/type-str vt)))))))))))
+                    (str n " : " (pr/type-str vt)))))
+              (class-default cb dv)))))))
 
 (defonce ^:private ^ConcurrentHashMap default-cache (ConcurrentHashMap.))
 
@@ -660,17 +689,30 @@
 
 (defn populate-defaults
   ";; IR/Operation.cpp: Operation::create's populateDefaultAttrs (OpDefinitionsGen's genPopulateDefaultAttributes): each ODS
-  attribute with a default value and not optional that the text left out takes it. [props missing]."
+  attribute with a default value and not optional that the text left out takes it; and (queue 633, D2) each ODS property the
+  text left out its storage's initial value (initProperties: Properties() value-initialized, its default value when it has
+  one), as getPropertiesAsAttr gives it: the forms hold every property, as MLIR's generic print does. [props missing]."
   [def pm]
-  (loop [as (:attributes def) pm pm]
-    (if-let [a (first as)]
-      (let [c (attr-constraint a) k (b/key-form (:name a))]
-        (if (and (:default-value c) (not (attr-optional? a)) (not (contains? pm k)) (not (contains? pm (:name a))))
-          (if-let [[v] (default-of c)]
-            (recur (rest as) (if (nil? v) pm (assoc pm k v)))
-            [pm (:name a)])
-          (recur (rest as) pm)))
-      [pm nil])))
+  (let [[pm missing]
+        (loop [as (:attributes def) pm pm]
+          (if-let [a (first as)]
+            (let [c (attr-constraint a) k (b/key-form (:name a))]
+              (if (and (:default-value c) (not (attr-optional? a)) (not (contains? pm k)) (not (contains? pm (:name a))))
+                (if-let [[v] (default-of c)]
+                  (recur (rest as) (if (nil? v) pm (assoc pm k v)))
+                  [pm (:name a)])
+                (recur (rest as) pm)))
+            [pm nil]))]
+    (if missing
+      [pm missing]
+      (loop [ps (:properties def) pm pm]
+        (if-let [pe (first ps)]
+          (let [k (b/key-form (:name pe))]
+            (if (or (contains? pm k) (contains? pm (:name pe)))
+              (recur (rest ps) pm)
+              (let [f (props/entry-family pe)]
+                (if (:refuse f) [pm (:name pe)] (recur (rest ps) (assoc pm k (props/init-attr f)))))))
+          [pm nil])))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; enums (EnumsGen.cpp's symbolize and stringify)
@@ -733,6 +775,13 @@
 ;; the parser: OperationFormat::genParser's code, interpreted
 
 (defn- refuse [p detail] (asm/refuse! p :format detail))
+
+(defn- prop-family
+  "The family of a property element's entry (arbace.repr.mlir.props); the op refused when the engine does not interpret it."
+  [p e]
+  (let [f (props/entry-family (:entry e))]
+    (when (:refuse f) (refuse p (str "the ODS property " (:name e) ": " (:refuse f))))
+    f))
 
 (def ^:private literal-parsers
   {"->" [asm/parse-arrow asm/parse-optional-arrow] ":" [asm/parse-colon asm/parse-optional-colon]
@@ -975,6 +1024,9 @@
         d (asm/lookup-directive (:dialect def) (:name e))
         f (:parse d)]
     (when-not f (asm/refuse! p :custom-directive (str "custom<" (:name e) ">")))
+    ;; a property parameter is passed as its storage (genCustomDirectiveParser): not in the directives' contract yet
+    (when (some #(or (= :prop (:k %)) (= :prop (:k (:arg %)))) (:args e))
+      (refuse p (str "custom<" (:name e) ">'s property parameter")))
     (doseq [a (:args e) :when (= :operand (:k a))] (env-put! env [:loc (:name a)] (l/tstart p)))
     (let [r (apply f p (map #(custom-param-value env state %) (:args e)))]
       (if (and optional (nil? r))
@@ -996,14 +1048,18 @@
           run (fn [first-el els then-group]
                 (let [ea (elided first-el)]
                   (when (and ea (= (not then-group) (boolean (:inverted e))))
-                    (when (= :prop (:k ea)) (refuse p (str "the unit property " (:name ea))))
-                    (set-attr! env (:name ea) 'unit))
+                    ;; OpFormatGen.cpp:1452: an elided unit anchor: the attribute set to UnitAttr, the property to true
+                    (if (= :prop (:k ea)) (env-put! env [:prop (:name ea)] true) (set-attr! env (:name ea) 'unit)))
                   (doseq [c els :when (not (and ea (= (:id c) (:id ea))))]
                     (parse-element-in p env state fmt c :optional))))
           present
           (case (:k first-el)
             :attr (do (parse-attr-el p env first-el true) (some? (env-get env [:attr (:name first-el)])))
-            :prop (refuse p (str "the property " (:name first-el)))
+            ;; genPropertyParser with requireParse false: the optional parser of a property with a default value
+            :prop (if (props/optionally-parsed? (:entry first-el))
+                    (let [v (props/parse-value p (prop-family p first-el) true)]
+                      (when (some? v) (env-put! env [:prop (:name first-el)] v) true))
+                    (refuse p (str "the optional group's first property " (:name first-el) " (no optional parser or default)")))
             :literal (parse-literal-el p (:v first-el) true)
             :operand (do (parse-element-in p env state fmt first-el :normal) (pos? (.size (env-list env [:operands (:name first-el)]))))
             :region (if (variadic? (:entry first-el))
@@ -1027,13 +1083,14 @@
             (asm/emit-error p (asm/get-name-loc p) (str "`" (:v lit) "` clause can appear at most once in the expansion of the oilist directive")))
           (let [uv (when (and (= 1 (count els)) (contains? #{:attr :prop} (:k (first els))) (unit-var? (first els))) (first els))]
             (if uv
-              (set-attr! env (:name uv) 'unit)
+              (if (= :prop (:k uv)) (env-put! env [:prop (:name uv)] true) (set-attr! env (:name uv) 'unit))
               (doseq [c els] (parse-element-in p env state fmt c :normal))))
           (recur))))
     :literal (parse-literal-el p (:v e) false)
     :space nil
     :attr (parse-attr-el p env e (and (= ctx :normal) (attr-optional? (:entry e))))
-    :prop (refuse p (str "the property " (:name e)))
+    ;; genPropertyParser: the property's parser
+    :prop (env-put! env [:prop (:name e)] (props/parse-value p (prop-family p e) false))
     :operand (parse-operand-el p env e)
     :region (if (variadic? (:entry e))
               (parse-region-list p fmt (env-list env [:regions (:name e)]))
@@ -1042,11 +1099,31 @@
                  (parse-successor-list p (env-list env [:succ (:name e)]))
                  (.add (env-list env [:succ (:name e)]) (asm/parse-successor p)))
     :attr-dict (asm/add-attributes! state (if (:kw e) (asm/parse-optional-attr-dict-with-keyword p) (asm/parse-optional-attr-dict p)))
+    ;; Op::parseProperties: genericParseProperties, then setPropertiesFromParsedAttr: a property or attribute the format
+    ;; does not bind, from the dictionary (a property converted from its attribute and back, as getPropertiesAsAttr gives it)
     :prop-dict (when (asm/parse-optional-less p)
-                 (let [a (asm/parse-attribute p)]
+                 (let [a (asm/parse-attribute p)
+                       def (:def fmt)
+                       nm-of (fn [k] (if (keyword? k) (name k) (str k)))
+                       entry (fn [xs nm used] (when-not (contains? used nm) (first (filter #(= nm (:name %)) xs))))]
                    (asm/parse-greater p)
                    (when-not (map? a) (refuse p "a prop-dict that is not a dictionary"))
-                   (doseq [[k v] a] (set-attr! env (if (keyword? k) (name k) (str k)) v))))
+                   ;; the properties first, then the attributes, then a key neither names (setPropertiesFromParsedAttr's order)
+                   (doseq [[k v] a :let [nm (nm-of k) pe (entry (:properties def) nm (:used-props fmt))] :when pe]
+                     (let [x (props/from-attr (prop-family p {:entry pe :name nm}) v)]
+                       (when (= ::props/fail x) (refuse p (str "the prop-dict's value of the property " nm " (convertFromAttribute fails)")))
+                       (env-put! env [:prop nm] x)))
+                   (doseq [[k v] a :let [nm (nm-of k)] :when (entry (:attributes def) nm (:used-attrs fmt))] (set-attr! env nm v))
+                   (doseq [[k v] (sort-by (comp nm-of key) a)
+                           :let [nm (nm-of k)]
+                           :when (not (or (entry (:properties def) nm (:used-props fmt)) (entry (:attributes def) nm (:used-attrs fmt))))]
+                     (if (contains? #{"operandSegmentSizes" "resultSegmentSizes"} nm)
+                       ;; the segment sizes as before D2 (not ODS properties of the table)
+                       (set-attr! env nm v)
+                       ;; OpState::parseProperties' emitError at the op's location (no custom op prefix)
+                       (l/fail! p (str "invalid properties " (pr/dict-str a) " for op " (:name def) ": unknown key '"
+                                       (pr/quoted nm) "' when parsing properties dictionary")
+                                (asm/get-name-loc p))))))
     :custom (parse-custom-el p env state fmt e false)
     :operands (do (env-put! env [:loc "allOperands"] (l/tstart p))
                   (.addAll (env-list env "allOperands") (asm/parse-operand-list p)))
@@ -1105,8 +1182,9 @@
   [p state def]
   (let [fmt (compile-format def)]
     (when (:error fmt) (refuse p (str "the format: " (:error fmt))))
-    (when (seq (:properties def))
-      (refuse p (str "the ODS properties " (apply str (interpose ", " (map :name (:properties def)))))))
+    ;; every property of the op interpreted (queue 633, D2): the format's own, and the rest that Operation::create gives
+    ;; their storage's initial value (populate-defaults)
+    (doseq [pe (:properties def)] (prop-family p {:entry pe :name (:name pe)}))
     (let [fmt (if (:implicit-term fmt)
                 (assoc fmt :implicit-term-name (or (implicit-terminator def (:implicit-term fmt))
                                                    (refuse p (str "the implicit terminator " (:implicit-term fmt)))))
@@ -1128,6 +1206,10 @@
       ;; attributes bound by the format
       (doseq [a (:attributes def)]
         (let [v (env-get env [:attr (:name a)])] (when (some? v) (asm/set-property! state (:name a) v))))
+      ;; properties bound by the format: their attribute (getPropertiesAsAttr's convertToAttribute)
+      (doseq [pe (:properties def)]
+        (let [v (env-get env [:prop (:name pe)])]
+          (when (some? v) (asm/set-property! state (:name pe) (props/to-attr (props/entry-family pe) v)))))
       ;; segment sizes
       (when-not (:all-operands fmt)
         (when (has-trait-name? def "::mlir::OpTrait::AttrSizedOperandSegments")
@@ -1267,9 +1349,22 @@
     :operands (asm/op-operand-types (:op ctx))
     :results (asm/op-result-types (:op ctx))))
 
+(defn- prop-storage
+  "A property's storage value in the op's forms: convertFromAttribute of its entry, the storage's initial value when the
+  forms lack it (an op read generically without it)."
+  [ctx e]
+  (let [fam (props/entry-family (:entry e)) a (asm/op-attr (:op ctx) (:name e))]
+    (if (nil? a)
+      (:init fam)
+      (let [v (props/from-attr fam a)]
+        (when (= ::props/fail v) (throw (ex-info (str "repr/mlir print: the property " (:name e) "'s value " (pr-str a)) {})))
+        v))))
+
 (defn- non-default? "genNonDefaultValueCheck." [ctx e]
   (let [entry (:entry e) v (asm/op-attr (:op ctx) (:name e)) c (attr-constraint entry)]
     (cond
+      ;; a property: `getX() != DEFAULT` on its storage (an anchor and an oilist's variable have a default: the format's rules)
+      (= :prop (:k e)) (let [fam (props/entry-family entry)] (if (contains? fam :default) (not= (prop-storage ctx e) (:default fam)) true))
       (and (attr-optional? entry) (:default-value c)) (and (some? v) (not= v (first (default-of c))))
       (attr-optional? entry) (some? v)
       (:default-value c) (not= v (first (default-of c)))
@@ -1293,7 +1388,7 @@
   DefaultValuedOptionalAttr equal to its default, of an op the format engine prints. The custom print of such an op leaves it
   out and the read of that print does not make it (an optional attribute is not populated), so MLIR's own op read again from
   its print lacks it too (`transform.structured.vectorize %0 vector_sizes []`): the canonical judge's equality is taken up to
-  these (doc/mlir/FORMAT.md, DECISION 633-D2)."
+  these (doc/mlir/FORMAT.md, DECISION 633-D2). Properties are compared as read (DECISION 633-D3, withdrawn)."
   [forms]
   (letfn [(op [x]
             (if-not (and (seq? x) (= 'op (first x)))
@@ -1324,7 +1419,7 @@
               (if (variadic? (:entry e)) (boolean (seq rs)) (boolean (seq (rest (first rs))))))
     :type (anchor-present? ctx (:arg e))
     :functional-type (anchor-present? ctx (:ins e))
-    :attr (boolean (non-default? ctx e))
+    (:attr :prop) (boolean (non-default? ctx e))
     :custom (boolean (some #(and (not (contains? #{:ref :string} (:k %))) (anchor-present? ctx %)) (:args e)))
     (throw (ex-info (str "repr/mlir print: an anchor " (:k e)) {}))))
 
@@ -1340,7 +1435,7 @@
 
 (defn- oilist-var-present? [ctx e]
   (case (:k e)
-    :attr (boolean (non-default? ctx e))
+    (:attr :prop) (boolean (non-default? ctx e))
     :operand (boolean (seq (get-in ctx [:parts :operands (:name e)])))
     :result (boolean (seq (get-in ctx [:parts :result-types (:name e)])))
     :region (boolean (seq (rest (first (get-in ctx [:parts :regions (:name e)])))))
@@ -1450,6 +1545,8 @@
   (let [op (:op ctx) parts (:parts ctx)]
     (case (:k e)
       :attr (print-attr-el q ctx e)
+      ;; a property's printer
+      :prop (asm/print-string q (props/print-text (props/entry-family (:entry e)) (prop-storage ctx e)))
       :operand (let [xs (get-in parts [:operands (:name e)])]
                  (if (vov? (:entry e))
                    (asm/print-string q (apply str (interpose ", " (map #(str "(" (apply str (interpose ", " (map pr/ssa-str %))) ")")
@@ -1480,7 +1577,15 @@
                  (for [a (:attributes def)
                        :let [c (attr-constraint a) v (asm/op-attr op (:name a))]
                        :when (and (:default-value c) (some? v) (= v (first (default-of c))))]
-                   (:name a))))))
+                   (:name a))
+                 ;; pure properties are not attributes (Operation::getAttrs: the inherent attributes and the discardable
+                 ;; ones); the prop-dict elides a property equal to its default (genPropDictPrinter)
+                 (if props?
+                   (for [pe (:properties def)
+                         :let [fam (props/entry-family pe)]
+                         :when (and (contains? fam :default) (= (:default fam) (prop-storage ctx {:entry pe :name (:name pe)})))]
+                     (:name pe))
+                   (map :name (:properties def)))))))
 
 (defn- sorted-attrs [m] (sort-by first (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) m)))
 
@@ -1493,7 +1598,13 @@
                      el (elided-names ctx false)]
                  (if (:kw ins) (asm/print-optional-attr-dict-with-keyword q attrs el) (asm/print-optional-attr-dict q attrs el)))
     :prop-dict (let [el (elided-names ctx true)
-                     xs (remove (fn [[k]] (el k)) (sorted-attrs (asm/op-props (:op ctx))))]
+                     ;; getPropertiesAsAttr: every property, as its attribute (the initial value of one the forms lack)
+                     ps (reduce (fn [m pe]
+                                  (let [fam (props/entry-family pe)]
+                                    (assoc m (b/key-form (:name pe)) (props/to-attr fam (prop-storage ctx {:entry pe :name (:name pe)})))))
+                                (let [m (asm/op-props (:op ctx))] (if (map? m) (apply dissoc m (map #(b/key-form (:name %)) (:properties (:def ctx)))) {}))
+                                (:properties (:def ctx)))
+                     xs (remove (fn [[k]] (el k)) (sorted-attrs ps))]
                  (asm/print-string q " ")
                  (when (seq xs) (asm/print-string q (str "<" (pr/dict-str (into {} (map (fn [[k v]] [(b/key-form k) v]) xs))) ">"))))
     :opt (let [present (anchor-present? ctx (:anchor ins))
@@ -1524,16 +1635,45 @@
           els))
 
 (defn can-print?
-  "Whether the engine prints the op's format: it compiles, has no ODS property, its implicit terminator is known."
+  "Whether the engine prints the op's format: it compiles, every ODS property is of a family the engine interprets (and none
+  a custom directive's parameter), its implicit terminator is known."
   [def]
   (and (:assembly-format def)
-       (empty? (:properties def))
+       (every? #(not (:refuse (props/entry-family %))) (:properties def))
        (let [fmt (compile-format def)]
          (and (not (:error fmt))
               ;; a custom directive the parse met has its printer (a port registers both); one it never met is never printed
-              (every? (fn [e] (not= :prop (:k e))) (elements-all (:elements fmt)))
+              (every? (fn [e] (not (and (= :custom (:k e)) (some #(or (= :prop (:k %)) (= :prop (:k (:arg %)))) (:args e)))))
+                      (elements-all (:elements fmt)))
               (or (not (:implicit-term fmt)) (some? (implicit-terminator def (:implicit-term fmt))))))))
 
 (asm/set-format-engine! {:parse parse-with-format :print print-with-format :has-format? (fn [def] (some? (:assembly-format def)))
                          :can-print? can-print?})
 (reset! asm/default-populator populate-defaults)
+
+(defn- populate-generic
+  ";; IR/Operation.cpp: Operation::create for an op read in the generic form (queue 633, D2; DECISION 633-D4): populateDefaultAttrs
+  (each ODS attribute with a default value, not optional, that neither the properties nor the attribute dictionary wrote)
+  and initProperties (each property the text left out at its storage's initial value), as populate-defaults gives the
+  custom read; a default the engine cannot build, or a property family it refuses, is left out (the generic read never
+  refuses). [props populated-keys]."
+  [nm props attrs]
+  (if-let [def (asm/op-def (str nm))]
+    (let [has? (fn [m ^String n] (and m (or (contains? m (b/key-form n)) (contains? m n))))
+          absent? (fn [n] (not (or (has? props n) (has? attrs n))))
+          adds (concat
+                 (for [a (:attributes def)
+                       :let [c (attr-constraint a)]
+                       :when (and (:default-value c) (not (attr-optional? a)) (absent? (:name a)))
+                       :let [d (default-of c)]
+                       :when (and d (some? (first d)))]
+                   [(b/key-form (:name a)) (first d)])
+                 (for [pe (:properties def)
+                       :when (absent? (:name pe))
+                       :let [f (props/entry-family pe)]
+                       :when (not (:refuse f))]
+                   [(b/key-form (:name pe)) (props/init-attr f)]))]
+      (if (seq adds) [(into (or props {}) adds) (mapv first adds)] [props nil]))
+    [props nil]))
+
+(reset! g/populate-hook populate-generic)

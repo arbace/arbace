@@ -1,0 +1,44 @@
+(ns arbace.repr.mlir.ops.infer
+  "Ports of ops' C++ inferReturnTypes for declarative formats whose results are inferred (InferTypeOpInterface) and that the
+  traits do not decide (queue 633, D2; doc/mlir/FORMAT.md, \"inferReturnTypes\"), at llvmorg-23.1.5, registered with
+  arbace.repr.mlir.format/register-infer-return-types!: vector.shuffle (mlir/lib/Dialect/Vector/IR/VectorOps.cpp,
+  ShuffleOp::inferReturnTypes) and bufferization.dealloc (mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp,
+  DeallocOp::inferReturnTypes). Loading it registers them."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.format :as fmt]
+            [arbace.repr.mlir.lex :as l]))
+
+(defn- infer-error
+  "emitOptionalError(result.location, msg): the op's location, no custom op prefix (the generated parser passes
+  result.location)."
+  [p ^String msg]
+  (l/fail! p msg (asm/get-name-loc p)))
+
+(defn- dense-array-size "A DenseI64ArrayAttr's size (`(array i64 [...])`), or nil." [a]
+  (when (and (seq? a) (= 'array (first a)) (vector? (nth a 2 nil))) (count (nth a 2))))
+
+(defn- infer-shuffle
+  ;; VectorOps.cpp: ShuffleOp::inferReturnTypes: the leading dimension the mask's length (at least 1), the trailing ones
+  ;; v1's (VectorType::get(shape, elementType): no scalable dimension), the element type v1's
+  [p state]
+  (let [v1 (first (asm/state-operand-types state))
+        n (dense-array-size (asm/state-attr state "mask"))]
+    (cond
+      (and (seq? v1) (= 'type-alias (first v1))) (asm/refuse! p :format "vector.shuffle's v1 type given by an alias")
+      (not (and (seq? v1) (= 'vector (first v1)))) (infer-error p "expected vector type")
+      (nil? n) (asm/refuse! p :format "vector.shuffle's mask")
+      :else (let [[_ dims elt] v1
+                  plain (mapv #(if (vector? %) (first %) %) (rest dims))]
+              [(list 'vector (into [(max 1 (long n))] plain) elt)]))))
+
+(defn- infer-dealloc
+  ;; BufferizationOps.cpp: DeallocOp::inferReturnTypes: an i1 per retained memref (the third operand segment)
+  [p state]
+  (let [seg (asm/state-attr state "operandSegmentSizes")
+        sizes (when (and (seq? seg) (= 'array (first seg))) (nth seg 2 nil))]
+    (if (and (vector? sizes) (= 3 (count sizes)))
+      (vec (repeat (long (nth sizes 2)) 'i1))
+      (asm/refuse! p :format "bufferization.dealloc's operand segments"))))
+
+(fmt/register-infer-return-types! "vector.shuffle" infer-shuffle)
+(fmt/register-infer-return-types! "bufferization.dealloc" infer-dealloc)
