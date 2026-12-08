@@ -438,6 +438,17 @@
 
 (def ^:dynamic *trace* "When true, each stage's words, exit, output and errors are printed (bin/repr-mlir bytecode check runs --trace)." false)
 
+;; the by-hand oracle's input: REPR_MLIR_BC_FC_KEEP=DIR keeps each FileCheck stage's input and words (DIR/NAME.K.in,
+;; NAME.K.args: the words, then this FileCheck's exit), for another FileCheck to judge by hand; never in a verdict
+(def ^:private fc-kept (atom 0))
+(defn- keep-filecheck! [args ^bytes stdin exit test-path]
+  (when-let [d (System/getenv "REPR_MLIR_BC_FC_KEEP")]
+    (let [k (swap! fc-kept inc)
+          base (str d "/" (.getName (java.io.File. (str test-path))) "." k)]
+      (.mkdirs (java.io.File. ^String d))
+      (with-open [o (java.io.FileOutputStream. (str base ".in"))] (.write o ^bytes (or stdin (byte-array 0))))
+      (spit (str base ".args") (str (str/join "\n" args) "\n" "exit " exit "\n")))))
+
 (defn- run-stage
   "One stage of a pipeline: {:exit :out :err :fs} or {:unsupported WHAT}."
   [words fs ^bytes stdin test-path]
@@ -445,6 +456,7 @@
     (case cmd
       "mlir-opt" (mlir-opt (vec args) fs stdin)
       "FileCheck" (let [r (fc/run (vec args) {:stdin (latin1 stdin)})]
+                    (keep-filecheck! args stdin (:exit r) test-path)
                     {:exit (:exit r) :out (latin1-bytes (str (:stdout r))) :err (str (:stderr r)) :fs fs})
       ("cmp" "diff") (let [[a b] (remove #(.startsWith ^String % "-") args)
                            ga (read-input a fs nil) gb (read-input b fs nil)

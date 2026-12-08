@@ -129,6 +129,12 @@ Read: 9 files (v1 4, v5 3, v6 2); versions 2, 3 and 4 occur in no file (the writ
 | check (runs, samples, bytecode-tests) | 37.7 s, 1.19 GB peak |
 | check core-tier | 2 min 1 s in seven processes, 2.24 GB peak |
 
+By hand (oracles, never in a verdict; the VM's LLVM 23.1.7): `llvm-tblgen --print-records` of the pin's
+BuiltinDialectBytecode.td gives the table's 26 attribute and 35 type codes in the same order; `REPR_MLIR_BC_FC_KEEP=DIR
+bin/repr-mlir bytecode check runs` keeps each FileCheck stage's input and words, and FileCheck 23.1.7 run on the 49 gives
+arbace.filecheck's exit on every one (44 pass; 5 fail: attrs.mlir's complex print, versioned_op_with_native_properties'
+CHECK1 and CHECK3, and the two FileCheck controls). No case where 23.1.7 and the pin differ was found.
+
 Controls (`test/mlir/controls-bytecode.edn`, 19): bytes (a file's written bytes against another file's), print, version
 (7 and -1 refused, 0 written), FileCheck (a check prefix on the wrong input), text (a section's forms against another's, and
 read-samples#7 at version 4 against itself: differs, at 5: same); `td`'s control (the table against a copy with one code
