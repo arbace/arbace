@@ -293,6 +293,73 @@
   (let [two (= "cta_2" (enum f :group "cta_1"))]
     (if (if (ir/*broken* :nvvm) (not two) two) "cg2" "cg1")))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; tcgen05.mma (NVVMDialect.cpp's Tcgen05MMA*Op::getIntrinsicIDAndArgs)
+
+(def ^:private mma-kinds "Tcgen05MMAKind's values." {"f16" 0 "tf32" 1 "f8f6f4" 2 "i8" 3 "mxf8f6f4" 4 "mxf4" 5 "mxf4nvf4" 6})
+(def ^:private collector-ops "Tcgen05MMACollectorOp's values." {"discard" 0 "lastuse" 1 "fill" 2 "use" 3})
+(def ^:private b-buffers "Tcgen05MMACollectorBBuffer's values." {"b0" 0 "b1" 1 "b2" 2 "b3" 3})
+
+(defn- enum-value [table f k dflt]
+  (let [c (enum f k dflt)]
+    (or (get table c) (refuse (str "an NVVM " (subs (l/op-name f) 5) " " (name k) " " (pr-str c))))))
+
+(defn- cta-group
+  "getNVVMCtaGroupKind of the ctaGroup attribute: 1 or 2."
+  [f]
+  (case (enum f :ctaGroup nil) "cta_1" 1 "cta_2" 2 (refuse (str "an NVVM " (subs (l/op-name f) 5) " without a CTA group"))))
+
+(defn- tcgen05-mma!
+  "Tcgen05MMAOp and Tcgen05MMASparseOp::getIntrinsicIDAndArgs: the intrinsic of the table [disable output lane][scale input D]
+  [A in tensor memory][CTA group][A shift] (its entries spelled by these parts; A shift on a shared A notIntrinsic, refused);
+  D, A, B, idesc, enable input D, the sparse metadata, the scale and lanes when given, then kind, the CTA group (without lanes)
+  and the collector op as i32."
+  [f sp?]
+  (let [o (opd f (concat [:matrixD :matrixA :matrixB :idesc :enableInputD] (when sp? [:sparseMetadata]) [:scaleInputD :disableOutputLane]))
+        a (:matrixA o)
+        tensor? (ir/ptr-type? (:t a))
+        cg (cta-group f)
+        ashift? (flag f :aShift)
+        sc (:scaleInputD o)
+        dol (:disableOutputLane o)
+        _ (when (and ashift? (not tensor?)) (refuse (str "an NVVM " (subs (l/op-name f) 5) " with A shift on a shared A (notIntrinsic)")))
+        id (str "nvvm_tcgen05_mma" (when sp? "_sp") (if tensor? "_tensor" "_shared") (when sc "_scale_d")
+                (when dol (str "_disable_output_lane_cg" cg)) (when ashift? "_ashift"))]
+    (call! id (vec (concat [(:matrixD o) a (:matrixB o) (:idesc o) (:enableInputD o)] (when sp? [(:sparseMetadata o)])
+                           (when sc [sc]) (when dol [dol])
+                           [(i32 (enum-value mma-kinds f :kind nil))]
+                           (when-not dol [(i32 cg)])
+                           [(i32 (enum-value collector-ops f :collectorOp "discard"))])))))
+
+(defn- tcgen05-mma-block-scale!
+  "Tcgen05MMABlockScaleOp and Tcgen05MMASparseBlockScaleOp::getIntrinsicIDAndArgs: the intrinsic of the kind and the block
+  scale (the other pairs llvm_unreachable, refused); D, A, B, idesc, enable input D, the sparse metadata, the scales, the CTA
+  group and the collector op."
+  [f sp?]
+  (let [o (opd f (concat [:matrixD :matrixA :matrixB :idesc :enableInputD] (when sp? [:sparseMetadata]) [:scaleA :scaleB]))
+        a (:matrixA o)
+        kind (enum f :kind nil)
+        bs (enum f :blockScale "default")
+        suffix (get {["mxf8f6f4" "default"] "" ["mxf8f6f4" "block32"] "_block32" ["mxf4" "default"] "" ["mxf4" "block32"] "_block32"
+                     ["mxf4nvf4" "block32"] "_block32" ["mxf4nvf4" "block16"] "_block16"}
+                    [kind bs])
+        _ (when-not suffix (refuse (str "an NVVM " (subs (l/op-name f) 5) " of kind " kind " and block scale " bs " (llvm_unreachable)")))
+        id (str "nvvm_tcgen05_mma" (when sp? "_sp") (if (ir/ptr-type? (:t a)) "_tensor" "_shared") "_" kind "_block_scale" suffix)]
+    (call! id (vec (concat [(:matrixD o) a (:matrixB o) (:idesc o) (:enableInputD o)] (when sp? [(:sparseMetadata o)])
+                           [(:scaleA o) (:scaleB o) (i32 (cta-group f)) (i32 (enum-value collector-ops f :collectorOp "discard"))])))))
+
+(defn- tcgen05-mma-ws!
+  "Tcgen05MMAWsOp and Tcgen05MMAWsSparseOp::getIntrinsicIDAndArgs: the zero column mask's intrinsic when it is given; D, A, B,
+  idesc, enable input D, the sparse metadata, the mask, then kind, the collector B buffer and the collector op."
+  [f sp?]
+  (let [o (opd f (concat [:matrixD :matrixA :matrixB :idesc :enableInputD] (when sp? [:sparseMetadata]) [:zeroColMask]))
+        a (:matrixA o)
+        z (:zeroColMask o)
+        id (str "nvvm_tcgen05_mma_ws" (when sp? "_sp") (if (ir/ptr-type? (:t a)) "_tensor" "_shared") (when z "_zero_col_mask"))]
+    (call! id (vec (concat [(:matrixD o) a (:matrixB o) (:idesc o) (:enableInputD o)] (when sp? [(:sparseMetadata o)]) (when z [z])
+                           [(i32 (enum-value mma-kinds f :kind nil)) (i32 (enum-value b-buffers f :collectorBBuffer "b0"))
+                            (i32 (enum-value collector-ops f :collectorOp "discard"))])))))
+
 (defn convert-op!
   "convertOperation: the op's llvmBuilder (NVVMConversions.inc)."
   [f]
@@ -391,6 +458,12 @@
             cta? (= shared-as (ptr-as d))]
         (call! (if cta? "nvvm_cp_async_bulk_global_to_shared_cta" "nvvm_cp_async_bulk_global_to_shared_cluster")
                (vec (concat [d mb sm n] (when-not cta? [(or mc (i16 0))]) [(or h (i64 0))] (when-not cta? [(i1 mc)]) [(i1 h)]))))
+      "nvvm.tcgen05.mma" (tcgen05-mma! f false)
+      "nvvm.tcgen05.mma.sp" (tcgen05-mma! f true)
+      "nvvm.tcgen05.mma.block_scale" (tcgen05-mma-block-scale! f false)
+      "nvvm.tcgen05.mma.sp.block_scale" (tcgen05-mma-block-scale! f true)
+      "nvvm.tcgen05.mma.ws" (tcgen05-mma-ws! f false)
+      "nvvm.tcgen05.mma.ws.sp" (tcgen05-mma-ws! f true)
       ;; ConvertF32x4ToF{8,6,4}x4Op::getIntrinsicID: always .rs and satfinite, relu by the attribute
       ("nvvm.convert.f32x4.to.f8x4" "nvvm.convert.f32x4.to.f6x4" "nvvm.convert.f32x4.to.f4x4")
       (let [t (l/attr f :dstTy)
