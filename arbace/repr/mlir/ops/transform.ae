@@ -1,0 +1,105 @@
+(ns arbace.repr.mlir.ops.transform
+  "The transform dialect's custom directives that ML7's print check reads (queue 633 track E2b; doc/mlir/ASMPRINTER.md): hand
+  ports of mlir/lib/Dialect/Transform/IR/TransformOps.cpp's parseSequenceOpOperands and printSequenceOpOperands at
+  llvmorg-23.1.5 (transform.sequence's `custom<SequenceOpOperands>($root, type($root), $extra_bindings,
+  type($extra_bindings))`) and mlir/lib/Dialect/Linalg/TransformOps/Syntax.cpp's parseSemiFunctionType and
+  printSemiFunctionType (both overloads: the result a type or a list), mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp's
+  parseTransformMatchDims and printTransformMatchDims, registered with register-directive! for the format
+  engine. transform.named_sequence is
+  arbace.repr.mlir.ops.funclike's. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+(defn- parse-sequence-op-operands
+  ;; TransformOps.cpp: parseSequenceOpOperands
+  "[root root-type extra-bindings extra-binding-types]: root nil (and nothing more read) when no operand is there."
+  [p & _]
+  (if-let [root (asm/parse-optional-operand p)]
+    (let [extra (if (asm/parse-optional-comma p) (vec (asm/parse-operand-list p)) [])
+          _ (asm/parse-colon p)
+          ;; the paren is truly optional
+          _ (asm/parse-optional-lparen p)
+          root-type (asm/parse-type p)
+          extra-types (if (seq extra) (do (asm/parse-comma p) (vec (asm/parse-type-list p))) [])]
+      (when (not= (count extra-types) (count extra))
+        (c/emit-error! p (c/name-loc p) "expected types to be provided for all operands"))
+      (asm/parse-optional-rparen p)
+      [root root-type extra extra-types])
+    [nil nil [] []]))
+
+(defn- print-sequence-op-operands
+  ;; TransformOps.cpp: printSequenceOpOperands
+  [q _op root root-type extra extra-types]
+  (when root
+    (asm/print-operand q root)
+    (let [extras? (seq extra)]
+      (when extras? (asm/print-string q ", ") (asm/print-operands q extra))
+      (asm/print-string q " : ")
+      (when extras? (asm/print-string q "("))
+      (asm/print-type q root-type)
+      (when extras?
+        (asm/print-string q ", ")
+        (doseq [[i t] (map-indexed vector extra-types)]
+          (when (pos? i) (asm/print-string q ", "))
+          (asm/print-type q t))
+        (asm/print-string q ")")))))
+
+(defn- parse-semi-function-type
+  ;; Syntax.cpp: parseSemiFunctionType; the overload by the result parameter: a list (type of a variadic, a vector as the
+  ;; engine passes it) or one type, then resultOptional (default true; the literal "false")
+  "[argument-type result-type(s)]."
+  [p _arg res & [optional]]
+  (if (vector? res)
+    (let [lparen (asm/parse-optional-lparen p)
+          arg (asm/parse-type p)]
+      (if-not lparen
+        [arg []]
+        (do (asm/parse-rparen p) (asm/parse-arrow p)
+            (if (asm/parse-optional-lparen p)
+              (let [ts (vec (asm/parse-type-list p))] (asm/parse-rparen p) [arg ts])
+              [arg [(asm/parse-type p)]]))))
+    (let [optional? (not= "false" optional)
+          lparen (if optional? (asm/parse-optional-lparen p) (do (asm/parse-lparen p) true))
+          arg (asm/parse-type p)]
+      (if-not lparen
+        [arg nil]
+        (do (asm/parse-rparen p) (asm/parse-arrow p) [arg (asm/parse-type p)])))))
+
+(defn- print-semi-function-type
+  ;; Syntax.cpp: printSemiFunctionType
+  [q _op arg res & _]
+  (let [rs (cond (vector? res) res (nil? res) [] :else [res])]
+    (when (seq rs) (asm/print-string q "("))
+    (asm/print-type q arg)
+    (when (seq rs)
+      (asm/print-string q ") -> ")
+      (when (> (count rs) 1) (asm/print-string q "("))
+      (doseq [[i t] (map-indexed vector rs)] (when (pos? i) (asm/print-string q ", ")) (asm/print-type q t))
+      (when (> (count rs) 1) (asm/print-string q ")")))))
+
+(defn- parse-transform-match-dims
+  ;; MatchInterfaces.cpp: parseTransformMatchDims: `all`, else `except(` LIST `)` or LIST
+  "[raw-dim-list is-inverted is-all]."
+  [p & _]
+  (if (asm/parse-optional-keyword p "all")
+    [(c/dense-i64-array []) nil 'unit]
+    (let [inverted (asm/parse-optional-keyword p "except")]
+      (when inverted (asm/parse-lparen p))
+      (let [values (asm/parse-comma-separated-list p :none #(asm/parse-integer p))]
+        (when inverted (asm/parse-rparen p))
+        [(c/dense-i64-array values) (when inverted 'unit) nil]))))
+
+(defn- print-transform-match-dims
+  ;; MatchInterfaces.cpp: printTransformMatchDims
+  [q _op raw inverted all]
+  (if all
+    (asm/print-string q "all")
+    (do (when inverted (asm/print-string q "except("))
+        (asm/print-string q (apply str (interpose ", " (c/array-values raw))))
+        (when inverted (asm/print-string q ")")))))
+
+(asm/register-directive! "TransformMatchDims" {:parse parse-transform-match-dims :print print-transform-match-dims})
+(asm/register-directive! "transform.SemiFunctionType" {:parse parse-semi-function-type :print print-semi-function-type})
+(asm/register-directive! "transform.SequenceOpOperands" {:parse parse-sequence-op-operands :print print-sequence-op-operands})
