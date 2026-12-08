@@ -1,0 +1,63 @@
+# RF14a: the Rust front run compiled (speed), opt-in
+
+Branch `rf14a-compiled-front` (from `mac/rust-threads-1207`, 1967be4e8: the code the threads record uses). Worktree
+`/root/arbace/.tmp/worktrees/rf14a-compiled-front`. The first, smallest step of doc/rust/FRONTEND-SURVEY.md's RF14 ("the front end
+compiled (ARBACE_AOT=1), lazy std data").
+
+## Why
+
+perf of `bin/rust-front rsi-build --native-lib vectors` (the main session, 2026-12-08): 81% of the mutator thread's samples under an
+evaluator frame (arbace/lang `Compiler_CodeOp*`, `Compiler_Frame`, `Compiler_EvalFn`), no `aot_arbace_rust*` code: the front's
+namespaces (arbace/rust, arbace/repr/rust{.ae,/}: 57 files, 55,050 lines) are `arbace_crop_paths`', which no executable embeds, so stage 0
+evaluates them from the checkout.
+
+## Design: a user's program of `bin/arbace-go --build-program`
+
+Two patterns were read:
+
+- `bin/arbace-go --build-java` (javac's tool: `arbace/repr/java` embedded by j2g's `--embed` and compiled by c2j on a first tool build,
+  `target/arbace-go/aot-reader`): specific to repr/java and javac's world; reusing it for Rust needs edits to `bin/arbace-go` (keyed).
+- `bin/arbace-go --build-program DIR` (REAP7, `bin/lib/program.bash`): a program directory whose `src/` namespaces are compiled by c2j on
+  the base's executable, embedded (j2g `--resources src`), translated by j2g with the shipped build's compiled namespaces, built by
+  `bin/build-go`, cached by key in `target/arbace-go/programs/NAME/`. Called, not edited: **no keyed file changes**. Chosen.
+
+What it takes (all in the crop's own paths, out of every key):
+
+- `bin/lib/repr-rust/compiled.bash` (new): `rf_exe_prog DIR` writes the program directory: `program.edn`
+  `{:main rfexe.main :name "rust-front"}`, `src/` a copy of `arbace/rust`, `arbace/repr/rust`, `arbace/repr/rust.ae`, and the dispatcher
+  `src/rfexe/main.ae`, whose `-main` is `(apply arbace.main/main args)`. The program's entry is `Main -m rfexe.main` (j2g's `--entry-arg`),
+  so `rust-front -m NS ARG...`, `-e EXPR`, a script run exactly as on the arbace executable: `arbace_tool` is unchanged.
+  `rf_exe_build` builds it (when the store has none at the key) and keeps it by the key of the front's sources (`rf_exe_srckey`: every
+  file of arbace/rust, arbace/repr/rust, arbace/repr/rust.ae and compiled.bash itself) in the main checkout's `.tmp/rust-front-exe/KEY24/`
+  (shared by the worktrees; `.tmp/rust*` is caches.edn's row for bin/rust-front). `rf_exe_path` resolves `RF_EXE`.
+- `bin/rust-front`: `exe-build` (the build; heavy) and `RF_EXE=compiled` (or an executable's absolute path): `arbace_tool` is wrapped
+  so that its host (`ARBACE_HOST_EXE`) is the compiled front, for every Arbace process the script starts (the batch processes of
+  rsi-build, core-attrs, lib-unit, ...). Unset (the default): unchanged, evaluated on stage 0. `RF_EXE=compiled` refuses an executable
+  whose source key is not the checkout's.
+
+Why the key needs only the front's sources: the executable's other namespaces are the base's (arbace.c.*, arbace.cpp.*, arbace.repr.c*,
+arbace.repr.llvm, arbace.string, arbace.walk, arbace.pprint: the only non-front namespaces the front names, all embedded in every
+executable), as stage 0's are its own; RT.load's `toolSource` reloads from the checkout, evaluated, an embedded tool namespace whose
+checkout source differs (arbace/repr/, arbace/c/, arbace/cpp/, ...: arbace/repr/rust is among them), on the compiled front as on stage 0.
+arbace/rust is not toolSource's, so a stale compiled executable would run its own arbace/rust: hence the refusal by key.
+
+Notes:
+
+- `(load "expand_format")`, `(load "parse/expr")`, ...: sub-files of a namespace (in-ns); c2j compiles them as units (usrc lists every
+  `.ae` of src/). `arbace/rust/rt/*.c.ae` are C forms data (no `ns`), read by path from the checkout, not loaded.
+- `resolve`/`requiring-resolve` of arbace.c.*, arbace.cpp.lower, arbace.rust.front.*: vars of compiled namespaces, found as before.
+- The probe-state key of rsi-build (`env | grep '^RF_'`) takes `RF_EXE` as a setting: a compiled run's kept state is not an evaluated
+  run's (conservative; left so).
+- The build: no base at the checkout's aot key (no gate build of this branch, stage 0's runtime not the checkout's), so
+  `program_base` does a `--build` for amd64 first (two Go-hosted runs: the host is stage 0 of another runtime), then the program's c2j,
+  a whole-program j2g run and Go's build. `ARBACE_GOCACHE_TRIM_DRY=1`: Go's build cache is not trimmed by this build.
+
+## c2j's refusals (phase 1)
+
+(see below: the survey on stage 0)
+
+## State / next / commands
+
+See "Log" at the end, newest last.
+
+## Log
