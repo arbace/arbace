@@ -43,7 +43,7 @@ generic text mlir-opt prints for them does.
 
 ### The checks
 
-- `bin/repr-mlir ops-test-e2` (`make mlir-ops-test-e2`; `test/mlir/ops_e2.ae`): 37 sections in the custom syntax read and
+- `bin/repr-mlir ops-test-e2` (`make mlir-ops-test-e2`; `test/mlir/ops_e2.ae`): 35 sections in the custom syntax read and
   judged by the read level's judges (`arbace.repr.mlir/check-section`: mode `:full` byte for byte, the `.ae`, the generic
   print read again, the canonical print read again); five of them (scf.for, affine.for, linalg.matmul, linalg.matvec,
   linalg.fill_rng_2d) also against the generic text mlir-opt `-mlir-print-op-generic` prints, written out (the custom read's
