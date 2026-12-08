@@ -466,7 +466,10 @@
   [form]
   (let [oid (long-array 1) bid (long-array 1) rid (long-array 1)
         pending (java.util.ArrayList.)
-        ops-by-id (java.util.ArrayList.)]
+        ops-by-id (java.util.ArrayList.)
+        ;; every name the section defines, in any scope (the refusal of a use of an undefined value says whether its name is
+        ;; defined where the use cannot see it)
+        all-names (java.util.HashSet.)]
     (letfn [(build-op [f scope parent-rid]
               (let [[_ rs nm opnds] f
                     o (opts-of f)
@@ -478,7 +481,7 @@
                     _ (aset oid 0 (inc my-id))
                     results (mapv #(new-value % parent-rid) outs)
                     names (results-names rs (count outs))
-                    _ (doseq [[n v] (map vector names results)] (when n (.put ^java.util.HashMap (:names scope) n v)))
+                    _ (doseq [[n v] (map vector names results)] (when n (.put ^java.util.HashMap (:names scope) n v) (.add all-names n)))
                     registered (bd/registered? nm)
                     props-if (and registered (has-props-interface? nm))
                     ;; Operation::create's setAttrs: a registered operation's inherent attributes are its properties
@@ -514,6 +517,7 @@
                                     avs (mapv (fn [[n t lc]]
                                                 (let [v (new-value t my-rid)]
                                                   (.put ^java.util.HashMap (:names sc) (use-name n) v)
+                                                  (.add all-names (use-name n))
                                                   (aset v 3 (or lc 'unknown-loc))
                                                   v))
                                               args)]
@@ -525,7 +529,8 @@
         ;; the operands, every name defined
         (doseq [[^java.util.HashMap op scope opnds ins] pending]
           (let [vs (mapv (fn [s] (or (lookup scope (use-name s))
-                                     (refuse! (str "use of an undefined value " s) {:what :undefined-value :name (str s)})))
+                                     (refuse! (str "use of an undefined value " s)
+                                              {:what :undefined-value :name (str s) :defined-elsewhere (.contains all-names (use-name s))})))
                          opnds)]
             (doseq [[i v] (map-indexed vector vs)] (.add ^java.util.ArrayList (aget ^objects v 2) [(.get op :oid) i]))
             (.put op :operands vs)))
@@ -864,19 +869,126 @@
                                  (mapv #(vector :v %) (bd/write-sparse-array (seg-vals n)))))))
                      (range) items))))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; use-list orders (DECISION 633-L16, doc/mlir/BYTECODE.md §14): a value's uses in memory, head first, as [owner-oid
+;; operand-index]; MLIR's use ID of one is (ownerID << 32) | operandNumber (Encoding.h's getUseID), the owner's ID the
+;; pre-order number IRNumbering gives it, which build-ir's :oid is.
+
+(defn use-id ^long [[oid i]] (bit-or (bit-shift-left (long oid) 32) (long i)))
+
+(def ^:dynamic *broken*
+  "The negative controls' switches (test/mlir/controls-bytecode.edn): :use-order (the parse's use-lists in the text's
+  order, as if a new use went to a list's tail), :use-pairs (an index pair written (sorted position, memory position)),
+  :use-inverse (a full order written as its inverse)."
+  #{})
+
+(defn parse-orders
+  "The use-lists mlir-opt's text parser leaves in memory, from the records of build-ir: {value [use ...]} (an
+  IdentityHashMap), each list head first. IR/UseDefLists.h: IROperand::insertIntoCurrent puts a new use at its value's
+  head; AsmParser/Parser.cpp: an operation is created (Operation::create, its operands' uses made operand by operand) once
+  its regions are parsed, so after every operation nested in it; a block's arguments are defined at its header, an
+  operation's results once it is created (addDefinition); a use of a value not yet defined is a use of its forward
+  reference's placeholder, whose uses replaceAllUsesWith moves to the value head first, so that they end in their own
+  order. The rule P3's -mlir-print-value-users prints by (arbace.repr.mlir.asmprinter's use-lists), on the writer's records."
+  [ir]
+  (let [mem (java.util.IdentityHashMap.) ph (java.util.IdentityHashMap.)
+        tail? (contains? *broken* :use-order)
+        define! (fn [v] (let [l (java.util.ArrayList.)]
+                          (when-let [^java.util.ArrayList p (.remove ph v)] (doseq [u p] (.add l 0 u)))
+                          (.put mem v l)))
+        use! (fn [v u] (let [^java.util.ArrayList l (or (.get mem v) (.get ph v) (let [l (java.util.ArrayList.)] (.put ph v l) l))]
+                         (if tail? (.add l u) (.add l 0 u))))]
+    ((fn walk [^java.util.HashMap op]
+       (doseq [r (.get op :regions) blk (.get ^java.util.HashMap r :blocks)]
+         (doseq [a (:args blk)] (define! a))
+         (doseq [o (:ops blk)] (walk o)))
+       (doseq [[i v] (map-indexed vector (.get op :operands))] (use! v [(.get op :oid) i]))
+       (doseq [v (.get op :results)] (define! v)))
+     (:root ir))
+    mem))
+
+(defn- value-keys
+  "Every value of the records with its key: [[key value] ...], keys [:op OID RESULT] and [:block BID ARGUMENT]."
+  [ir]
+  (let [out (java.util.ArrayList.)]
+    ((fn walk [^java.util.HashMap op]
+       (doseq [[k v] (map-indexed vector (.get op :results))] (.add out [[:op (.get op :oid) k] v]))
+       (doseq [r (.get op :regions) blk (.get ^java.util.HashMap r :blocks)]
+         (doseq [[k v] (map-indexed vector (:args blk))] (.add out [[:block (:bid blk) k] v]))
+         (doseq [o (:ops blk)] (walk o))))
+     (:root ir))
+    (vec out)))
+
+(defn- layer-perm
+  "The layer's order of a value of `n` uses ([index-pairs? indices] as the file has it) as the permutation from sorted
+  position to memory position, or nil when it is not one (BytecodeReader.cpp's sortUseListOrder fails on it)."
+  [n [pairs ixs]]
+  (let [perm (if pairs
+               (when (even? (count ixs))
+                 (let [p (long-array (range n))]
+                   (doseq [[a c] (partition 2 ixs)] (when (and (< (long a) n) (< (long c) n)) (aset p (int c) (long a))))
+                   (vec p)))
+               (vec ixs))]
+    (when (and perm (= n (count perm)) (= (set perm) (set (range n)))) perm)))
+
+(defn file-orders
+  "The use-lists MLIR's bytecode reader leaves in memory (BytecodeReader.cpp's processUseLists and sortUseListOrder) for
+  the records of build-ir and the layer's orders (`uselists`, {[:op OID]|[:block BID] {index [pairs? indices]}}): a value
+  without an order of its own has its uses by descending use ID; with one, each use at the memory position the order
+  gives its sorted position. {value [use ...]} (an IdentityHashMap); a value whose order is not a permutation of its uses
+  maps to :invalid (MLIR's reader fails)."
+  [ir uselists]
+  (let [mem (java.util.IdentityHashMap.)]
+    (doseq [[[kind id k] ^objects v] (value-keys ir)]
+      (let [uses (vec (aget v 2)) n (count uses)
+            sorted (vec (sort-by use-id > uses))
+            o (get-in uselists [[kind id] k])]
+        (.put mem v (cond (nil? o) sorted
+                          :else (if-let [perm (layer-perm n o)]
+                                  (let [a (object-array n)] (doseq [[s m] (map-indexed vector perm)] (aset a (int m) (nth sorted s))) (vec a))
+                                  :invalid)))))
+    mem))
+
+(defn order-perm
+  "writeUseListOrders' order of a value's uses in memory (head first): nil when it has fewer than two uses or its use
+  IDs descend (the order a bytecode read leaves by itself), else the memory positions by descending use ID (the
+  permutation from sorted position to memory position)."
+  [mem]
+  (when (and mem (not= :invalid mem) (> (count mem) 1))
+    (let [ids (mapv use-id mem)]
+      (when-not (every? (fn [[a b]] (> (long a) (long b))) (partition 2 1 ids))
+        (mapv first (sort-by second > (map-indexed vector ids)))))))
+
+(defn orders-by-key
+  "{key [use ...]} of the values of two uses or more in `mem` ({value [use ...]}), keys as value-keys gives them."
+  [ir ^java.util.IdentityHashMap mem]
+  (into (sorted-map-by compare)
+        (keep (fn [[k v]] (let [l (.get mem v)] (when (or (= :invalid l) (> (count l) 1)) [k (if (= :invalid l) l (vec l))]))))
+        (value-keys ir)))
+
+(defn- memory-of
+  "The use-lists the writer writes the orders of: `opts`' :memory-orders ({key [use ...]}: a test's own order, e.g. the
+  simulated -test-verify-uselistorder's shuffle) over the parse's; nil when the layer is given (a bytecode input: its
+  orders as the file holds them) and no :memory-orders."
+  [ir layer opts]
+  (cond (:memory-orders opts)
+        (let [^java.util.IdentityHashMap mem (parse-orders ir) given (:memory-orders opts)]
+          (doseq [[k v] (value-keys ir) :when (contains? given k)] (.put mem v (get given k)))
+          mem)
+        (nil? layer) (parse-orders ir)
+        :else nil))
+
 (defn- use-list-items
-  "writeUseListOrders for a range of values: the layer's orders (each [index-pairs? indices] as the file had it, read
-  into the permutation from sorted position to memory position), encoded as the writer chooses."
-  [vals orders]
+  "writeUseListOrders for a range of values: each value's permutation from sorted position to memory position (`perm-of`
+  of its index and value: the memory's order-perm, or the layer's order as the file had it), encoded as the writer
+  chooses (index pairs when fewer than half the uses move)."
+  [vals perm-of]
   (let [enc (keep (fn [[idx ^objects v]]
                     (let [n (.size ^java.util.ArrayList (aget v 2))]
-                      (when-let [[pairs ixs] (get orders idx)]
-                        (when (> n 1)
-                          (let [perm (if pairs
-                                       (let [p (long-array (range n))] (doseq [[a c] (partition 2 ixs)] (aset p (int c) (long a))) (vec p))
-                                       (vec ixs))]
-                            (when (and (= n (count perm)) (not= perm (vec (range n))))
-                              [idx perm]))))))
+                      (when (> n 1)
+                        (when-let [perm (perm-of idx v)]
+                          (when (and (= n (count perm)) (not= perm (vec (range n))))
+                            [idx perm])))))
                   (map-indexed vector vals))]
     (when (seq enc)
       (concat
@@ -887,9 +999,28 @@
                    (concat (when (not= 1 (count vals)) [[:v idx]])
                            (if pairs
                              (into [[:v (bit-or (bit-shift-left (* 2 shuffled) 1) 1)]]
-                                   (mapcat (fn [[i x]] (when (not= i x) [[:v x] [:v i]])) (map-indexed vector perm)))
-                             (into [[:v (bit-shift-left (count perm) 1)]] (map #(vector :v %) perm))))))
+                                   (mapcat (fn [[i x]] (when (not= i x) (if (contains? *broken* :use-pairs) [[:v i] [:v x]] [[:v x] [:v i]])))
+                                           (map-indexed vector perm)))
+                             (into [[:v (bit-shift-left (count perm) 1)]]
+                                   (map #(vector :v %) (if (contains? *broken* :use-inverse)
+                                                         (let [inv (long-array (count perm))] (doseq [[i x] (map-indexed vector perm)] (aset inv (int x) (long i))) (vec inv))
+                                                         perm)))))))
                enc)))))
+
+(defn- perm-fn
+  "The permutation of a range's value: from the memory's use-lists when the writer has them (cfg's :memory), else from
+  the layer's orders of the range's key."
+  [cfg k]
+  (let [orders (get (:uselists cfg) k) ^java.util.IdentityHashMap mem (:memory cfg)]
+    (fn [idx ^objects v]
+      (if mem
+        (order-perm (.get mem v))
+        (when-let [o (get orders idx)]
+          (let [n (.size ^java.util.ArrayList (aget v 2))
+                perm (if (first o)
+                       (let [p (long-array (range n))] (doseq [[a c] (partition 2 (second o))] (aset p (int c) (long a))) (vec p))
+                       (vec (second o)))]
+            perm))))))
 
 (declare write-region!)
 
@@ -930,7 +1061,7 @@
         (evar! body (count ss))
         (doseq [s ss] (evar! body s))))
     (when (>= version io/k-use-list-ordering)
-      (when-let [items (seq (use-list-items (.get op :results) (get (:uselists cfg) [:op (.get op :oid)])))]
+      (when-let [items (seq (use-list-items (.get op :results) (perm-fn cfg [:op (.get op :oid)])))]
         (setm io/mask-use-lists)
         (emit-items! body st strings items)))
     (let [regions (.get op :regions)]
@@ -956,7 +1087,7 @@
                 (when (not= 'unknown-loc lc) (evar! e (entry-num st (loc-e lc)))))
             (do (evar! e t) (evar! e (entry-num st (loc-e lc)))))))
       (when (>= version io/k-use-list-ordering)
-        (let [items (seq (use-list-items args (get (:uselists cfg) [:block (:bid blk)])))]
+        (let [items (seq (use-list-items args (perm-fn cfg [:block (:bid blk)])))]
           (ebyte! e (if items io/mask-use-lists 0))
           (when items (emit-items! e st (:strings w) items)))))
     (doseq [o (:ops blk)] (write-op! e st cfg w o region))))
@@ -1055,6 +1186,7 @@
              :external (:external (metadata-resources forms))}]
     (binding [*ranges* (set (:ranges layer))]
       (let [ir (build-ir root)
+            cfg (assoc cfg :memory (memory-of ir layer opts))
             st (number-ir ir cfg)
             strings (java.util.LinkedHashMap.)
             w {:strings strings :props (java.util.LinkedHashMap.)}
