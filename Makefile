@@ -1672,3 +1672,7 @@ mlir-import-check: ## ML9: LLVM IR imported into the llvm dialect (arbace.mlir.l
 .PHONY: mlir-import-intrinsics
 mlir-import-intrinsics: ## ML9's import: the intrinsic table mlir/llvm-import-intrinsics.edn made afresh from the pinned .td files and compared (bin/repr-mlir import intrinsics check; GEN=1: gen)
 	bin/repr-mlir import intrinsics $(if $(GEN),gen,check)
+
+.PHONY: mlir-runner-check
+mlir-runner-check: ## ML9: test/mlir-runner's programs (but eval's async five), a module in the llvm dialect on Arbace's mlir-runner (Q's translation, llvmi's lowering, ci with the runner utilities), any other on mliri, judged by their own CHECK lines against test/mlir/runner-results.edn, the classes and the controls (bin/repr-mlir runner check [--record]; RECORD=1)
+	bin/repr-mlir runner check $(if $(RECORD),--record)
