@@ -27,7 +27,7 @@
 
 // Elements: dense (nested, splat, hex, strings, complex, empty), dense_resource, sparse, the typed dense form, DenseArray.
 "test.elements"() {a = dense<[[1, 2], [3, -4]]> : tensor<2x2xi32>, b = dense<1.5> : tensor<4xf32>, c = dense<"0xDEADBEEF"> : tensor<2xi16>,
-  d = dense<["a", "b"]> : tensor<2x!test.string>, e = dense<[(1, 2), (3, 4)]> : tensor<2xcomplex<i32>>, f = dense<> : tensor<0xi32>,
+  d = dense<["a", "b"]> : tensor<2x!opq.string>, e = dense<[(1, 2), (3, 4)]> : tensor<2xcomplex<i32>>, f = dense<> : tensor<0xi32>,
   g = dense<true> : vector<4xi1>, h = dense_resource<blob1> : tensor<4xi32>, i = sparse<[[0, 0], [1, 2]], [1, 5]> : tensor<3x4xi32>,
   j = sparse<> : tensor<4xf32>, k = dense<tensor<2xi32> : [1, 2]>, l = array<i32: 1, -2, 0x3>, m = array<f32>, n = array<i1: true, false>,
   o = array<f64: 1.0, -2.5>, p = dense<0x0F> : tensor<i8>, q = dense<[1.0, -0.5]> : tensor<2xf64>} : () -> ()
@@ -69,9 +69,9 @@
 
 // Aliases of types and attributes, dialect symbols kept opaque, distinct attributes, strided layouts.
 !ty = !llvm.struct<(i32, ptr<1>)>
-!ty2 = !test<"opaque data">
+!ty2 = !opq<"opaque data">
 #a = #llvm.linkage<internal>
-#b = #test<"x" -> "y">
+#b = #opq<"x" -> "y">
 #c = #dialect.pretty
 "test.dialects"() {t = !ty, t2 = !ty2, a = #a, b = #b, c = #c, d = #dialect.x<[1, 2]> : i32, e = !llvm.ptr, f = #foo<{a = (1)}>,
   g = distinct[0]<#a>, h = distinct[1]<>, s0 = strided<[]>, s1 = strided<[1, -2, ?]>, s2 = strided<[4], offset: 0>} : () -> ()
