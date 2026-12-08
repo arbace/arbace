@@ -1,6 +1,1412 @@
 (ns arbace.repr.mlir.format
-  "repr/mlir's declarative op format engine (ML4; doc/mlir/FORMAT.md): OpFormatGen.cpp's semantics interpreted from
-  mlir/ods.edn's records, in both directions."
-  (:require [arbace.repr.mlir.asm :as asm]))
+  "repr/mlir's declarative op format engine (ML4, queue 633 track D; doc/mlir/FORMAT.md): an op's `assemblyFormat`, read from
+  mlir/ods.edn, interpreted in both directions as the code mlir-tblgen generates from it. Ports, at llvmorg-23.1.5:
+  mlir/tools/mlir-tblgen/FormatGen.cpp (the format's lexer and parser), mlir/tools/mlir-tblgen/OpFormatGen.cpp (OpFormatParser's
+  verification and type resolution, OperationFormat::genParser's and genPrinter's semantics, the spacing rules), EnumsGen.cpp's
+  symbolize and stringify functions, and Operation::create's populateDefaultAttrs. What the engine cannot do it refuses, naming
+  what (asm/refuse!): the section is then listed with the reason, never guessed."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as pr])
+  (:import [java.util HashMap ArrayList LinkedHashSet]
+           [java.util.concurrent ConcurrentHashMap]))
 
 (set! *warn-on-reflection* true)
+
+(defn- ferr [msg] (throw (ex-info (str "format: " msg) {:mlir/format-error msg})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; FormatGen.cpp: FormatLexer
+
+(def ^:private format-keywords
+  {"attr-dict" :attr-dict "attr-dict-with-keyword" :attr-dict-kw "prop-dict" :prop-dict "custom" :custom
+   "functional-type" :functional-type "oilist" :oilist "operands" :operands "params" :params "ref" :ref "regions" :regions
+   "results" :results "struct" :struct "successors" :successors "type" :type "qualified" :qualified})
+
+(def ^:private format-puncts {\^ :caret \: :colon \, :comma \= :equal \< :less \> :greater \? :question \( :lparen
+                              \) :rparen \* :star \| :pipe})
+
+(defn- ascii-alpha? [c] (let [c (int c)] (or (<= 65 c 90) (<= 97 c 122))))
+(defn- ascii-alnum? [c] (or (ascii-alpha? c) (<= 48 (int c) 57)))
+
+(defn- lex-format
+  ";; FormatGen.cpp: FormatLexer::lexToken: [kind spelling] tokens, :eof last."
+  [^String s]
+  (let [n (.length s) out (ArrayList.)]
+    (loop [i 0]
+      (if (>= i n)
+        (do (.add out [:eof ""]) (vec out))
+        (let [c (.charAt s i)]
+          (cond
+            (or (= c \space) (= c \tab) (= c \newline) (= c \return)) (recur (inc i))
+            (= c \`) (let [j (long (.indexOf s "`" (int (inc i))))]
+                       (when (neg? j) (ferr "unexpected end of file in literal"))
+                       (.add out [:literal (subs s i (inc j))]) (recur (inc j)))
+            (= c \$) (do (when-not (and (< (inc i) n) (let [d (.charAt s (inc i))] (or (ascii-alpha? d) (= d \_))))
+                           (ferr "expected variable name"))
+                         (let [j (long (loop [j (inc i)] (if (and (< j n) (let [d (.charAt s j)] (or (ascii-alnum? d) (= d \_)))) (recur (inc j)) j)))]
+                           (.add out [:variable (subs s i j)]) (recur j)))
+            (= c \") (let [j (long (loop [j (inc i) esc false]
+                               (cond (>= j n) (ferr "unexpected end of file in string")
+                                     (and (not esc) (= \" (.charAt s j))) j
+                                     :else (recur (inc j) (= \\ (.charAt s j))))))]
+                       (.add out [:string (subs s i (inc j))]) (recur (inc j)))
+            (or (ascii-alpha? c) (= c \_))
+            (let [j (long (loop [j (inc i)] (if (and (< j n) (let [d (.charAt s j)] (or (ascii-alnum? d) (= d \_) (= d \-)))) (recur (inc j)) j)))
+                  w (subs s i j)]
+              (.add out [(get format-keywords w :identifier) w]) (recur j))
+            (format-puncts c) (do (.add out [(format-puncts c) (str c)]) (recur (inc i)))
+            :else (ferr (str "unexpected character '" c "'"))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; FormatGen.cpp and OpFormatGen.cpp: FormatParser, OpFormatParser
+;;
+;; An element is a map {:k KIND :id N ...}: :literal :space (:v the text), :attr :prop :operand :result :region :successor
+;; (:name, :entry the ODS entry, :index among its kind, :qualified), :attr-dict (:kw), :prop-dict, :functional-type (:ins
+;; :outs), :operands, :results, :regions, :successors, :type (:arg, :qualified), :custom (:name :args), :ref (:arg), :string
+;; (:v), :optional (:then :else :then-start :else-start :anchor (an id) :inverted), :oilist (:clauses [[LIT [EL ...]] ...]).
+
+(defn- variable-length? [e] (some? (:kind e)))
+(defn- variadic? [e] (contains? #{:variadic :variadic-of-variadic} (:kind e)))
+(defn- optional-var? [e] (= :optional (:kind e)))
+(defn- vov? [e] (= :variadic-of-variadic (:kind e)))
+
+(defn- attr-constraint [entry] (asm/constraint (:constraint entry)))
+(defn- attr-optional? [entry] (= :optional (:kind entry)))
+(defn- attr-default? [entry] (some? (:default-value (attr-constraint entry))))
+(defn- base-attr-key ^String [entry] (let [c (attr-constraint entry)] (or (:base-attr c) (:constraint entry))))
+(defn- unit-var? [e]
+  (case (:k e)
+    :attr (= "UnitAttr" (base-attr-key (:entry e)))
+    :prop (contains? #{"UnitProp" "UnitProperty"} (:base-property (asm/constraint (:constraint (:entry e)))))
+    false))
+
+(defn- index-of-name [xs ^String nm] (first (keep-indexed (fn [i x] (when (= nm (:name x)) i)) xs)))
+
+(defn- new-fstate [def tokens]
+  (doto (HashMap.)
+    (.put :def def) (.put :toks tokens) (.put :pos (long-array 1)) (.put :ids (long-array 1))
+    (.put :seen-operand-types (java.util.HashSet.)) (.put :seen-result-types (java.util.HashSet.))
+    (.put :seen-attrs (LinkedHashSet.)) (.put :seen-props (LinkedHashSet.)) (.put :seen-operands (java.util.HashSet.))
+    (.put :seen-regions (java.util.HashSet.)) (.put :seen-successors (java.util.HashSet.))))
+
+(defn- fget [^HashMap fs k] (.get fs k))
+(defn- fset! [^HashMap fs k v] (.put fs k v))
+(defn- tok [fs] (let [^longs pos (fget fs :pos)] (nth (fget fs :toks) (aget pos 0))))
+(defn- tkind [fs] (first (tok fs)))
+(defn- advance! [fs] (let [^longs pos (fget fs :pos)] (aset pos 0 (inc (aget pos 0)))))
+(defn- expect-tok! [fs k msg] (if (= k (tkind fs)) (let [t (tok fs)] (advance! fs) t) (ferr msg)))
+(defn- new-id [fs] (let [^longs a (fget fs :ids)] (aset a 0 (inc (aget a 0))) (aget a 0)))
+(defn- el [fs m] (assoc m :id (new-id fs)))
+
+(declare parse-element)
+
+(defn- valid-keyword? [^String v]
+  (and (pos? (.length v)) (let [c (.charAt v 0)] (or (ascii-alpha? c) (= c \_)))
+       (every? (fn [c] (or (ascii-alnum? c) (= c \_) (= c \$) (= c \.))) (rest v))))
+
+(defn- parse-literal [fs ctx]
+  (let [[_ sp] (tok fs)]
+    (advance! fs)
+    (when-not (= ctx :top) (ferr "literals may only be used in the top-level section of the format"))
+    (let [v (subs sp 1 (dec (count sp)))]
+      (if (or (= v "") (= v " ") (= v "\\n"))
+        (el fs {:k :space :v v})
+        (el fs {:k :literal :v v})))))
+
+(defn- parse-string-el [fs ctx]
+  (let [[_ sp] (tok fs)]
+    (advance! fs)
+    (when-not (= ctx :custom) (ferr "strings may only be used as 'custom' directive arguments"))
+    (let [sb (StringBuilder.)]
+      (loop [cs (seq (subs sp 1 (dec (count sp))))]
+        (when cs (when-not (= \\ (first cs)) (.append sb (first cs))) (recur (next cs))))
+      (el fs {:k :string :v (.toString sb)}))))
+
+(defn- parse-variable
+  ";; OpFormatGen.cpp: OpFormatParser::parseVariableImpl."
+  [fs ctx]
+  (let [[_ sp] (tok fs) nm (subs sp 1) def (fget fs :def)]
+    (advance! fs)
+    (cond
+      (index-of-name (:attributes def) nm)
+      (do (when (= ctx :type) (ferr "attributes cannot be used as children to a `type` directive"))
+          (when-not (= ctx :ref) (.add ^LinkedHashSet (fget fs :seen-attrs) nm))
+          (el fs {:k :attr :name nm :entry (nth (:attributes def) (index-of-name (:attributes def) nm))}))
+      (index-of-name (:properties def) nm)
+      (do (when-not (= ctx :ref) (.add ^LinkedHashSet (fget fs :seen-props) nm))
+          (el fs {:k :prop :name nm :entry (nth (:properties def) (index-of-name (:properties def) nm))}))
+      (index-of-name (:operands def) nm)
+      (let [i (index-of-name (:operands def) nm)]
+        (when (contains? #{:top :custom} ctx) (.add ^java.util.HashSet (fget fs :seen-operands) nm))
+        (el fs {:k :operand :name nm :index i :entry (nth (:operands def) i)}))
+      (index-of-name (:regions def) nm)
+      (let [i (index-of-name (:regions def) nm)]
+        (when (contains? #{:top :custom} ctx) (.add ^java.util.HashSet (fget fs :seen-regions) nm))
+        (el fs {:k :region :name nm :index i :entry (nth (:regions def) i)}))
+      (index-of-name (:results def) nm)
+      (let [i (index-of-name (:results def) nm)]
+        (when-not (= ctx :type) (ferr "result variables can can only be used as a child to a 'type' directive"))
+        (el fs {:k :result :name nm :index i :entry (nth (:results def) i)}))
+      (index-of-name (:successors def) nm)
+      (let [i (index-of-name (:successors def) nm)]
+        (when (contains? #{:top :custom} ctx) (.add ^java.util.HashSet (fget fs :seen-successors) nm))
+        (el fs {:k :successor :name nm :index i :entry (nth (:successors def) i)}))
+      :else (ferr (str "expected variable to refer to an argument, region, result, or successor: " nm)))))
+
+(defn- parse-type-operand
+  ";; OpFormatParser::parseTypeDirectiveOperand: marks the types seen."
+  [fs]
+  (let [e (parse-element fs :type)]
+    (case (:k e)
+      :operand (.add ^java.util.HashSet (fget fs :seen-operand-types) (:index e))
+      :result (.add ^java.util.HashSet (fget fs :seen-result-types) (:index e))
+      :operands (fset! fs :all-operand-types true)
+      :results (fset! fs :all-result-types true)
+      (ferr "invalid argument to 'type' directive"))
+    e))
+
+(defn- parse-directive [fs ctx]
+  (let [[k] (tok fs)]
+    (advance! fs)
+    (case k
+      :custom (do (expect-tok! fs :less "expected '<' before custom directive name")
+                  (let [[_ nm] (expect-tok! fs :identifier "expected custom directive name identifier")]
+                    (expect-tok! fs :greater "expected '>' after custom directive name")
+                    (expect-tok! fs :lparen "expected '(' before custom directive parameters")
+                    (let [args (loop [args []]
+                                 (let [a (parse-element fs :custom) args (conj args a)]
+                                   (if (= :comma (tkind fs)) (do (advance! fs) (recur args)) args)))]
+                      (expect-tok! fs :rparen "expected ')' after custom directive parameters")
+                      (el fs {:k :custom :name nm :args args}))))
+      :ref (do (expect-tok! fs :lparen "expected '(' before argument list")
+               (let [a (parse-element fs :ref)]
+                 (expect-tok! fs :rparen "expected ')' after argument list")
+                 (el fs {:k :ref :arg a})))
+      :qualified (do (expect-tok! fs :lparen "expected '(' before argument list")
+                     (let [a (parse-element fs ctx)]
+                       (when-not (contains? #{:attr :type} (:k a)) (ferr "'qualified' directive expects an attribute or a `type` directive"))
+                       (expect-tok! fs :rparen "expected ')' after argument list")
+                       (assoc a :qualified true)))
+      (:attr-dict :attr-dict-kw) (do (when-not (= ctx :ref) (fset! fs :has-attr-dict true))
+                                     (el fs {:k :attr-dict :kw (= k :attr-dict-kw)}))
+      :prop-dict (do (fset! fs :has-prop-dict true) (el fs {:k :prop-dict}))
+      :functional-type (do (expect-tok! fs :lparen "expected '(' before argument list")
+                           (let [ins (parse-type-operand fs)]
+                             (expect-tok! fs :comma "expected ',' after inputs argument")
+                             (let [outs (parse-type-operand fs)]
+                               (expect-tok! fs :rparen "expected ')' after argument list")
+                               (el fs {:k :functional-type :ins ins :outs outs}))))
+      :operands (do (when (contains? #{:top :custom} ctx) (fset! fs :all-operands true)) (el fs {:k :operands}))
+      :regions (do (when (contains? #{:top :custom} ctx) (fset! fs :has-all-regions true)) (el fs {:k :regions}))
+      :results (el fs {:k :results})
+      :successors (do (when (contains? #{:top :custom} ctx) (fset! fs :has-all-successors true)) (el fs {:k :successors}))
+      :type (do (expect-tok! fs :lparen "expected '(' before argument list")
+                (let [a (parse-type-operand fs)]
+                  (expect-tok! fs :rparen "expected ')' after argument list")
+                  (el fs {:k :type :arg a})))
+      :oilist (do (expect-tok! fs :lparen "expected '(' before oilist argument list")
+                  (let [clauses (loop [cl []]
+                                  (when-not (= :literal (tkind fs)) (ferr "expected literal"))
+                                  (let [lit (parse-literal fs ctx)
+                                        els (loop [els []]
+                                              (if (contains? #{:pipe :rparen} (tkind fs)) els (recur (conj els (parse-element fs ctx)))))
+                                        cl (conj cl [lit els])]
+                                    (if (= :pipe (tkind fs)) (do (advance! fs) (recur cl)) (do (advance! fs) cl))))]
+                    (el fs {:k :oilist :clauses clauses})))
+      (ferr (str "unsupported directive " (name k))))))
+
+(defn- parse-optional-group
+  ";; FormatGen.cpp: FormatParser::parseOptionalGroup."
+  [fs ctx]
+  (advance! fs)
+  (when-not (= ctx :top) (ferr "optional groups can only be used as top-level elements"))
+  (let [anchor (atom nil)
+        children (fn []
+                   (loop [els []]
+                     (let [e (parse-element fs :top)]
+                       (when (= :caret (tkind fs))
+                         (when @anchor (ferr "only one element can be marked as the anchor of an optional group"))
+                         (reset! anchor (:id e)) (advance! fs))
+                       (let [els (conj els e)]
+                         (if (= :rparen (tkind fs)) els (recur els))))))
+        then (children)
+        _ (advance! fs)
+        inverted (nil? @anchor)
+        else (if (= :colon (tkind fs))
+               (do (advance! fs) (expect-tok! fs :lparen "expected '(' to start else branch of optional group")
+                   (let [e (children)] (advance! fs) e))
+               [])]
+    (expect-tok! fs :question "expected '?' after optional group")
+    (when-not @anchor (ferr "optional group has no anchor element"))
+    (let [start (fn [els] (count (take-while #(= :space (:k %)) els)))]
+      (el fs {:k :optional :then then :else else :then-start (start then) :else-start (start else) :anchor @anchor
+              :inverted inverted}))))
+
+(defn- parse-element [fs ctx]
+  (case (tkind fs)
+    :literal (parse-literal fs ctx)
+    :string (parse-string-el fs ctx)
+    :variable (parse-variable fs ctx)
+    (:attr-dict :attr-dict-kw :prop-dict :custom :functional-type :oilist :operands :params :ref :regions :results :struct
+     :successors :type :qualified) (parse-directive fs ctx)
+    :lparen (parse-optional-group fs ctx)
+    (ferr "expected literal, variable, directive, or optional group")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; OpFormatParser::verify: the type resolution
+
+(defn- tablegen-strings
+  "The string arguments of a VarDefInit's name as arbace.mlir.ods prints it (`TypesMatchWith<\"s\", \"lhs\", ...>`)."
+  [^String nm]
+  (let [n (.length nm) out (ArrayList.)]
+    (loop [i 0]
+      (if (>= i n)
+        (vec out)
+        (if (= \" (.charAt nm i))
+          (let [sb (StringBuilder.)
+                j (long (loop [j (inc i)]
+                    (let [c (.charAt nm j)]
+                      (cond (= c \\) (do (.append sb (.charAt nm (inc j))) (recur (+ j 2)))
+                            (= c \") j
+                            :else (do (.append sb c) (recur (inc j)))))))]
+            (.add out (.toString sb)) (recur (inc j)))
+          (recur (inc i)))))))
+
+(defn- trait-def ^String [t] (str (:def t)))
+(defn- has-trait-name? [def ^String nm] (some #(= nm (:name %)) (:traits def)))
+
+(defn- find-seen-arg
+  ";; OpFormatParser::findSeenArg: an operand or result whose type the format has, or an attribute it has."
+  [fs ^String nm]
+  (let [def (fget fs :def)]
+    (if-let [i (index-of-name (:operands def) nm)]
+      (when (.contains ^java.util.HashSet (fget fs :seen-operand-types) i)
+        {:var nm :of :operand :variadic (variadic? (nth (:operands def) i))})
+      (if-let [i (index-of-name (:results def) nm)]
+        (when (.contains ^java.util.HashSet (fget fs :seen-result-types) i)
+          {:var nm :of :result :variadic (variadic? (nth (:results def) i))})
+        (when (index-of-name (:attributes def) nm)
+          (when (.contains ^LinkedHashSet (fget fs :seen-attrs) nm) {:attr nm}))))))
+
+(defn- first-seen [^java.util.HashSet s ^long n] (first (filter #(.contains s %) (range n))))
+
+(defn- type-resolvers
+  ";; OpFormatParser::verify's trait loop: name -> resolver ({:var|:attr ... :tf TRANSFORMER})."
+  [fs]
+  (let [def (fget fs :def) m (HashMap.)
+        ops (:operands def) rs (:results def)]
+    (doseq [t (:traits def)]
+      (let [d (trait-def t)]
+        (cond
+          (.startsWith d "AllTypesMatch<")
+          (let [vs (tablegen-strings d)]
+            (doseq [[i v] (map-indexed vector vs)]
+              (when-let [arg (find-seen-arg fs v)]
+                (doseq [[j w] (map-indexed vector vs) :when (not= i j)] (.put m w arg)))))
+          (or (= d "SameTypeOperands") (= d "SameOperandsAndResultType"))
+          (let [incl (= d "SameOperandsAndResultType")
+                so (fget fs :seen-operand-types) sr (fget fs :seen-result-types)
+                oi (first-seen so (count ops))
+                ri (when (and (nil? oi) incl) (first-seen sr (count rs)))
+                res (cond oi {:var (:name (nth ops oi)) :of :operand :variadic (variadic? (nth ops oi))}
+                          ri {:var (:name (nth rs ri)) :of :result :variadic (variadic? (nth rs ri))})]
+            (when res
+              (doseq [[i o] (map-indexed vector ops) :when (not (.contains ^java.util.HashSet so i))] (.put m (:name o) res))
+              (when incl
+                (doseq [[i r] (map-indexed vector rs) :when (not (.contains ^java.util.HashSet sr i))] (.put m (:name r) res)))))
+          (or (.startsWith d "TypesMatchWith<") (.startsWith d "OptionalTypesMatchWith<") (.startsWith d "RangedTypesMatchWith<"))
+          (let [[_ lhs rhs tf] (tablegen-strings d)]
+            (when-let [arg (find-seen-arg fs lhs)] (.put m rhs (assoc arg :tf tf))))
+          (.startsWith d "ShapedTypeMatchesElementCountAndTypes<")
+          (let [[shaped elements] (tablegen-strings d)]
+            (when-let [arg (find-seen-arg fs shaped)] (.put m elements (assoc arg :tf :shaped-elements))))
+          :else nil)))
+    m))
+
+(defn- result-name ^String [def ^long i] (let [n (:name (nth (:results def) i))] (if (= "" n) (str "odsResult" i) n)))
+
+(defn- verify-format
+  "The format's analysis (OpFormatParser::verify): the operands' and results' type resolvers, whether the results are
+  inferred, the attributes used."
+  [fs elements]
+  (let [def (fget fs :def)
+        res (type-resolvers fs)
+        infer-iface (has-trait-name? def "::mlir::InferTypeOpInterface::Trait")
+        so ^java.util.HashSet (fget fs :seen-operand-types)
+        sr ^java.util.HashSet (fget fs :seen-result-types)
+        all-ot (fget fs :all-operand-types) all-rt (fget fs :all-result-types)
+        nres (count (:results def))
+        infers (and (not all-rt) (pos? nres) (.isEmpty sr) infer-iface)
+        builder (fn [entry] (let [c (asm/constraint (:constraint entry))]
+                              ;; TypeConstraint::getBuilderCall: a variable-length one's base type's
+                              (if (variable-length? entry) (:builder-call (asm/constraint (:base-type c))) (:builder-call c))))
+        result-res (vec (for [i (range nres)]
+                          (cond all-rt nil
+                                (.contains sr i) nil
+                                (.get ^HashMap res (result-name def i)) (.get ^HashMap res (result-name def i))
+                                (and (builder (nth (:results def) i)) (not (variable-length? (nth (:results def) i))))
+                                {:build (builder (nth (:results def) i))}
+                                :else {:unresolved (result-name def i)})))
+        operand-res (vec (for [[i o] (map-indexed vector (:operands def))]
+                           (cond all-ot nil
+                                 (.contains so i) nil
+                                 (.get ^HashMap res (:name o)) (.get ^HashMap res (:name o))
+                                 (builder o) {:build (builder o)}
+                                 :else {:unresolved (:name o)})))]
+    {:elements elements :def def
+     :all-operands (boolean (fget fs :all-operands)) :all-operand-types (boolean all-ot) :all-result-types (boolean all-rt)
+     :infers (boolean infers) :result-res result-res :operand-res operand-res
+     :used-attrs (set (fget fs :seen-attrs)) :used-props (set (fget fs :seen-props))
+     :inferred-attrs (set (for [o (:operands def) :when (and (vov? o) (.contains ^java.util.HashSet (fget fs :seen-operands) (:name o)))]
+                            (:segment-attr-name (asm/constraint (:constraint o)))))
+     :has-prop-dict (boolean (fget fs :has-prop-dict))
+     :implicit-term (some (fn [t] (when (.startsWith (trait-def t) "SingleBlockImplicitTerminatorImpl<") (first (tablegen-strings (trait-def t)))))
+                          (:traits def))
+     :single-block (has-trait-name? def "::mlir::OpTrait::SingleBlock")}))
+
+(defonce ^:private ^ConcurrentHashMap compiled (ConcurrentHashMap.))
+
+(defn compile-format
+  "The op's format compiled ({:elements ...}), or {:error MSG} when the engine cannot read it; cached by op name."
+  [def]
+  (let [k (:name def)]
+    (or (.get compiled k)
+        (let [r (try (let [fs (new-fstate def (lex-format (:assembly-format def)))
+                           els (loop [els []] (if (= :eof (tkind fs)) els (recur (conj els (parse-element fs :top)))))]
+                       (when-not (fget fs :has-attr-dict) (ferr "'attr-dict' directive not found in custom assembly format"))
+                       (verify-format fs els))
+                     (catch arbace.lang.ExceptionInfo e
+                       (if-let [m (:mlir/format-error (ex-data e))] {:error m} (throw e))))]
+          (.put compiled k r)
+          r))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the tables: classes, enums, implicit terminators
+
+(defn- strip-colons ^String [^String s] (if (.startsWith s "::") (subs s 2) s))
+
+(defonce ^:private tables
+  (delay
+    (let [t (asm/ods)
+          dialect-ns (into {} (for [d (:dialects t)] [(:name d) (strip-colons (str (:cpp-namespace d)))]))
+          classes (into {} (for [e (:attrs-types t) :when (:cpp-class e)]
+                             [(str (dialect-ns (:dialect e)) "::" (:cpp-class e)) e]))
+          defs (into {} (for [e (:attrs-types t)] [(:def e) e]))
+          ;; a case without :string has the empty string (EnumCase's str defaults to "")
+          enums (into {} (for [e (:enums t)] [(:def e) (update e :cases (fn [cs] (mapv #(update % :string (fn [x] (or x ""))) cs)))]))
+          ops-by-class (into {} (for [o (:ops t) :when (:cpp-class o)] [(str (strip-colons (str (:cpp-namespace o))) "::" (:cpp-class o)) (:name o)]))]
+      {:classes classes :defs defs :enums enums :ops-by-class ops-by-class})))
+
+(defn- class-entry "The AttrDef or TypeDef of the C++ class `c` (with its namespace), or nil." [^String c]
+  (get (:classes @tables) (strip-colons c)))
+
+(defn- has-asm-methods? "detect_has_parse_method: the class is an AttrDef or TypeDef with an assembly format." [entry]
+  (and entry (or (:assembly-format entry) (some #{:has-custom-assembly-format} (:flags entry)) (:has-custom-assembly-format entry))))
+
+(def ^:private dense-array-classes
+  {"::mlir::DenseBoolArrayAttr" 'i1 "::mlir::DenseI8ArrayAttr" 'i8 "::mlir::DenseI16ArrayAttr" 'i16
+   "::mlir::DenseI32ArrayAttr" 'i32 "::mlir::DenseI64ArrayAttr" 'i64 "::mlir::DenseF32ArrayAttr" 'f32
+   "::mlir::DenseF64ArrayAttr" 'f64})
+
+(defn implicit-terminator
+  "The full name of the op SingleBlockImplicitTerminator<CLASS> names, for the op `def`."
+  [def ^String cls]
+  (let [cls (strip-colons cls)
+        cls (if (.startsWith cls "mlir::") (subs cls 6) cls)
+        i (.lastIndexOf cls "::")
+        own (strip-colons (str (:cpp-namespace def)))
+        m (:ops-by-class @tables)]
+    (if (neg? i)
+      (get m (str own "::" cls))
+      (let [nsp (subs cls 0 i) c (subs cls (+ i 2))]
+        (some (fn [[k v]] (when (or (= k (str "mlir::" nsp "::" c)) (= k (str nsp "::" c))) v)) m)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; C++ snippets evaluated: type builders, transformers, default values
+
+(def ^:private builtin-type-classes
+  {"BFloat16Type" 'bf16 "Float16Type" 'f16 "Float32Type" 'f32 "Float64Type" 'f64 "Float80Type" 'f80 "Float128Type" 'f128
+   "FloatTF32Type" 'tf32 "IndexType" 'index "NoneType" 'none "Float8E5M2Type" 'f8E5M2 "Float8E4M3Type" 'f8E4M3
+   "Float8E4M3FNType" 'f8E4M3FN "Float8E5M2FNUZType" 'f8E5M2FNUZ "Float8E4M3FNUZType" 'f8E4M3FNUZ
+   "Float8E4M3B11FNUZType" 'f8E4M3B11FNUZ "Float8E3M4Type" 'f8E3M4 "Float4E2M1FNType" 'f4E2M1FN "Float6E2M3FNType" 'f6E2M3FN
+   "Float6E3M2FNType" 'f6E3M2FN "Float8E8M0FNUType" 'f8E8M0FNU})
+
+(def ^:private builder-methods
+  {"getIndexType" 'index "getI1Type" 'i1 "getI8Type" 'i8 "getI16Type" 'i16 "getI32Type" 'i32 "getI64Type" 'i64
+   "getBF16Type" 'bf16 "getF16Type" 'f16 "getTF32Type" 'tf32 "getF32Type" 'f32 "getF64Type" 'f64 "getF80Type" 'f80
+   "getF128Type" 'f128 "getNoneType" 'none})
+
+(defn- dialect-type-text "The text of a dialect type class with no parameters, `!d.mnemonic`, or nil." [^String cls]
+  (let [c (strip-colons cls) c (if (.startsWith c "mlir::") c (str "mlir::" c))
+        e (or (class-entry c) (class-entry (subs c 6)))]
+    (when (and e (= :type (:kind e)) (:mnemonic e) (empty? (:parameters e))) (str "!" (:dialect e) "." (:mnemonic e)))))
+
+(defn build-type
+  "The type a constraint's builderCall builds (OpFormatGen's buildable types), or nil when the engine cannot evaluate it."
+  [^String call]
+  (let [call (.trim call)]
+    (or
+      (when-let [[_ m] (re-matches #"\$_builder\.(\w+)\(\)" call)] (builder-methods m))
+      (when-let [[_ w u] (re-matches #"\$_builder\.getIntegerType\((\d+)(, /\*isSigned=\*/false)?\)" call)]
+        (symbol (str (if u "ui" "i") w)))
+      (when-let [[_ c] (re-matches #"\$_builder\.getType<(?:::)?(?:mlir::)?(\w+)>\(\)" call)] (builtin-type-classes c))
+      (when-let [[_ c] (re-matches #"\$_builder\.getType<([\w:]+)>\(\)" call)]
+        (when-let [t (dialect-type-text c)] (asm/parse-type-text (l/state "") t)))
+      (when-let [[_ a] (re-matches #"\$_builder\.getType<::mlir::LLVM::LLVMPointerType>\((\d+)\)" call)]
+        (asm/parse-type-text (l/state "") (if (= a "0") "!llvm.ptr" (str "!llvm.ptr<" a ">"))))
+      (when-let [[_ c] (re-matches #"([\w:]+)::get\(\$_builder\.getContext\(\)\)" call)]
+        (when-let [t (dialect-type-text c)] (asm/parse-type-text (l/state "") t)))
+      (when-let [[_ n e] (re-matches #"::mlir::VectorType::get\(\{(\d+)\} ?,(.*)\)" call)]
+        (when-let [et (build-type e)] (list 'vector [(Long/parseLong n)] et)))
+      (when-let [[_ e] (re-matches #"::mlir::ComplexType::get\((.*)\)" call)]
+        (when-let [et (build-type e)] (list 'complex et))))))
+
+(defn- shaped-elt [t] (when (and (seq? t) (contains? #{'tensor 'memref 'vector} (first t))) (nth t 2)))
+(defn- with-elt [t e] (let [v (vec t)] (apply list (assoc v 2 e))))
+
+(defn- i1-same-shape
+  ";; ArithOps.cpp: getI1SameShape: a shaped type with i1 elements (its shape, encoding, layout kept), else i1."
+  [t]
+  (if (shaped-elt t) (with-elt t 'i1) 'i1))
+
+(defn- static-count [dims] (when (and (vector? dims) (every? integer? dims)) (reduce * 1 dims)))
+
+(defn- apply-transformer
+  "A TypesMatchWith transformer applied to `self` (a type, or a list when its variable is variadic); ::unknown when the
+  engine does not know the C++."
+  [tf self]
+  (if (= tf :shaped-elements)
+    (let [n (static-count (second self))] (if n (vec (repeat n (nth self 2))) ::unknown))
+    (let [s (-> ^String tf .trim (.replace "::llvm::" "") (.replace "llvm::" "") (.replace "::mlir::" "") (.replace "mlir::" ""))]
+      (cond
+        (= s "$_self") self
+        (contains? #{"getI1SameShape($_self)" "::getI1SameShape($_self)"} s) (i1-same-shape self)
+        (= s "getMatchingBoolType($_self)") (if (and (seq? self) (= 'vector (first self)))
+                                              (if-let [n (static-count (second self))] (list 'vector [n] 'i1) ::unknown)
+                                              'i1)
+        (re-matches #"cast<(ComplexType|MemRefType|BaseMemRefType|TensorType|RankedTensorType|ShapedType|VectorType)>\(\$_self\)\.getElementType\(\)" s)
+        (cond (shaped-elt self) (shaped-elt self)
+              (and (seq? self) (= 'complex (first self))) (second self)
+              :else ::unknown)
+        (= s "getElementTypeOrSelf($_self)") (or (shaped-elt self) self)
+        (= s "cast<FunctionType>($_self).getInputs()") (if (and (seq? self) (= 'fn (first self))) (second self) ::unknown)
+        (= s "cast<FunctionType>($_self).getResults()") (if (and (seq? self) (= 'fn (first self))) (nth self 2) ::unknown)
+        (= s "make_range($_self.begin(), $_self.end())") self
+        (= s "TupleType::get($_ctxt, $_self)") (apply list 'tuple (if (vector? self) self [self]))
+        :else ::unknown))))
+
+(defn- attr-type "Attribute::getType of a typed attribute's form, or nil." [a]
+  (when (seq? a)
+    (case (first a)
+      (int float) (when (> (count a) 2) (nth a 2))
+      str (nth a 2)
+      (dense dense-resource) (nth a 2)
+      sparse (nth a 3)
+      dense-typed (second a)
+      nil)))
+
+(defn- cpp-literal ^String [^String v] (.trim v))
+
+(defn- enum-case-by-symbol [enum ^String sym] (first (filter #(= sym (:symbol %)) (:cases enum))))
+
+(defn- enum-attr-def "The EnumAttr's AttrDef of the constraint key `k` and its enum, [def enum], or nil." [^String k]
+  (when-let [d (get (:defs @tables) k)]
+    (when (= :attr (:kind d))
+      (let [p (first (:parameters d))
+            [_ en] (when p (re-matches #"EnumParameter<(\w+)>" (str (:def p))))]
+        (when-let [e (and en (get (:enums @tables) en))] [d e])))))
+
+(defn- enum-cpp-value
+  "The value of a C++ expression of the enum `e`'s cases (`::ns::Enum::sym`, `a | b`, `{}` the zero value), or nil."
+  [e ^String v]
+  (let [v (.trim v)]
+    (if (contains? #{"{}" "0"} v)
+      0
+      (let [syms (map #(let [s (.trim ^String %)] (subs s (inc (.lastIndexOf s ":")))) (.split v "\\|"))
+            cs (map #(enum-case-by-symbol e %) syms)]
+        (when (every? some? cs) (reduce bit-or 0 (map #(long (:value %)) cs)))))))
+
+(declare stringify)
+
+(defn- enum-value-text "The text of the enum value `v` (a C++ expression) of the enum `e`, as its printer prints it, or nil." [e ^String v]
+  (when-let [n (enum-cpp-value e v)] (stringify e (long n))))
+
+(defn- default-text
+  "The text of an ODS attribute's default value (its constBuilderCall with defaultValue as $0), :none when it makes no
+  attribute (a null), or nil when the engine cannot evaluate it."
+  [c]
+  (let [cb (str (:const-builder-call c)) dv (cpp-literal (str (:default-value c)))]
+    (or
+      (when-let [[_ w u] (re-matches #"\$_builder\.getIntegerAttr\(\$_builder\.getIntegerType\((\d+)(, /\*isSigned=\*/false)?\), \$0\)" cb)]
+        (if (and (= w "1") (not u))
+          (if (contains? #{"0" "false"} dv) "false" "true")
+          (str dv " : " (if u "ui" "i") w)))
+      (when (= cb "$_builder.getStringAttr($0)") (when (.startsWith dv "\"") dv))
+      (when (= cb "$_builder.getBoolAttr($0)") (if (contains? #{"false" "0"} dv) "false" "true"))
+      (when (= cb "(($0) ? $_builder.getUnitAttr() : nullptr)") (if (contains? #{"false" "0"} dv) :none "unit"))
+      (when-let [[_ t] (re-matches #"\$_builder\.getDense(I\d+|F\d+|Bool)ArrayAttr\(\$0\)" cb)]
+        (let [et ({"I8" "i8" "I16" "i16" "I32" "i32" "I64" "i64" "F32" "f32" "F64" "f64" "Bool" "i1"} t)
+              body (.trim (subs dv 1 (dec (count dv))))]
+          (when (and (.startsWith dv "{") (.endsWith dv "}"))
+            (if (= "" body) (str "array<" et ">") (str "array<" et ": " body ">")))))
+      (when (contains? #{"$_builder.getAffineMapArrayAttr($0)" "$_builder.getArrayAttr($0)" "$_builder.getTypeArrayAttr($0)"} cb)
+        (when (= dv "{}") "[]"))
+      (when (= cb "$_builder.getDictionaryAttr($0)") (when (= dv "{}") "{}"))
+      (when-let [[_ w] (re-matches #"\$_builder\.getI(\d+)ArrayAttr\(\$0\)" cb)]
+        (when (and (.startsWith dv "{") (.endsWith dv "}"))
+          (let [xs (remove empty? (map #(.trim ^String %) (.split (subs dv 1 (dec (count dv))) ",")))]
+            (str "[" (apply str (interpose ", " (map #(str % " : i" w) xs))) "]"))))
+      (when (re-matches #"[\w:]+Attr::get\(\$_builder\.getContext\(\), \$0\)" cb)
+        (let [base (or (:base-attr c) (:key c))]
+          (or (when-let [[d e] (enum-attr-def base)]
+                (when (= "`<` $value `>`" (.trim (str (:assembly-format d))))
+                  (when-let [s (enum-value-text e dv)] (str "#" (:dialect d) "." (:mnemonic d) "<" s ">"))))
+              (when-let [e (get (:enums @tables) base)]
+                (let [vt (build-type (str (:builder-call (asm/constraint (or (:value-type c) (:value-type (asm/constraint base)) "")))))
+                      n (enum-cpp-value e dv)]
+                  (when (and vt n)
+                    (str n " : " (pr/type-str vt)))))))))))
+
+(defonce ^:private ^ConcurrentHashMap default-cache (ConcurrentHashMap.))
+
+(defn- default-attr
+  "The form of an ODS attribute's default value: [form] ([nil] when it is a null), or nil when unknown."
+  [c]
+  (let [t (default-text c)]
+    (cond (nil? t) nil
+          (= t :none) [nil]
+          :else [(try (asm/parse-attribute-text (l/state "") t) (catch Exception _ ::bad))])))
+
+(defn- default-of [c] (let [d (default-attr c)] (when (and d (not= ::bad (first d))) d)))
+
+(defn populate-defaults
+  ";; IR/Operation.cpp: Operation::create's populateDefaultAttrs (OpDefinitionsGen's genPopulateDefaultAttributes): each ODS
+  attribute with a default value and not optional that the text left out takes it. [props missing]."
+  [def pm]
+  (loop [as (:attributes def) pm pm]
+    (if-let [a (first as)]
+      (let [c (attr-constraint a) k (b/key-form (:name a))]
+        (if (and (:default-value c) (not (attr-optional? a)) (not (contains? pm k)) (not (contains? pm (:name a))))
+          (if-let [[v] (default-of c)]
+            (recur (rest as) (if (nil? v) pm (assoc pm k v)))
+            [pm (:name a)])
+          (recur (rest as) pm)))
+      [pm nil])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; enums (EnumsGen.cpp's symbolize and stringify)
+
+(defn- format-enum
+  ";; OpFormatGen.cpp: canFormatEnumAttr: the enum of an attribute stored as an EnumAttrInfo (an integer), or nil."
+  [entry]
+  (let [c (attr-constraint entry) base (base-attr-key entry)
+        e (get (:enums @tables) base)]
+    ;; the base attribute's constant builder (Attribute::getConstBuilderTemplate of getBaseAttr)
+    (when (and e (= :attr (:kind (asm/constraint base))) (seq (:underlying-type e))
+               (seq (or (:const-builder-call (asm/constraint base)) (:const-builder-call c))))
+      e)))
+
+(defn- all-bits-unset [e] (first (filter #(zero? (long (:value %))) (:cases e))))
+
+(defn- symbolize
+  ";; EnumsGen.cpp: the strToSym functions: the value of the string, or nil."
+  [e ^String s]
+  (if (= :bit (:kind e))
+    (if-let [z (and (all-bits-unset e) (= s (:string (all-bits-unset e))) (all-bits-unset e))]
+      (:value z)
+      (let [^String sep0 (or (:separator e) "|")
+            sep (.trim sep0)
+            parts (.split s (java.util.regex.Pattern/quote sep) -1)]
+        (reduce (fn [acc part]
+                  (let [part (.trim ^String part)
+                        c (first (filter #(and (not (zero? (long (:value %)))) (= part (:string %))) (:cases e)))]
+                    (if (and acc c) (bit-or acc (long (:value c))) nil)))
+                0 parts)))
+    (:value (first (filter #(= s (:string %)) (:cases e))))))
+
+(defn- stringify
+  ";; EnumsGen.cpp: the symToStr functions."
+  ^String [e ^long v]
+  (if (= :bit (:kind e))
+    (if (and (zero? v) (all-bits-unset e))
+      (:string (all-bits-unset e))
+      (let [cs (:cases e)
+            groups? (:print-primary-groups e)
+            strs (if groups?
+                   (let [acc (ArrayList.) vv (long-array [v])]
+                     (doseq [c (reverse cs) :when (and (not (zero? (long (:value c)))) (= :group (:case-kind c)))]
+                       (when (= (long (:value c)) (bit-and (long (:value c)) (aget vv 0)))
+                         (.add acc (:string c)) (aset vv 0 (bit-and (aget vv 0) (bit-not (long (:value c)))))))
+                     (doseq [c cs :when (and (not (zero? (long (:value c)))) (not= :group (:case-kind c)))]
+                       (when (= (long (:value c)) (bit-and (long (:value c)) (aget vv 0)))
+                         (.add acc (:string c))))
+                     (vec acc))
+                   (vec (for [c cs :when (and (not (zero? (long (:value c)))) (= (long (:value c)) (bit-and (long (:value c)) v)))] (:string c))))]
+        (apply str (interpose (or (:separator e) "|") strs))))
+    (str (:string (first (filter #(= v (long (:value %))) (:cases e)))))))
+
+(defn- enum-int-type [entry]
+  (let [c (attr-constraint entry)
+        vt (or (:value-type c) (:value-type (asm/constraint (base-attr-key entry))))]
+    (or (when vt (build-type (str (:builder-call (asm/constraint vt))))) 'i64)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the parser: OperationFormat::genParser's code, interpreted
+
+(defn- refuse [p detail] (asm/refuse! p :format detail))
+
+(def ^:private literal-parsers
+  {"->" [asm/parse-arrow asm/parse-optional-arrow] ":" [asm/parse-colon asm/parse-optional-colon]
+   "," [asm/parse-comma asm/parse-optional-comma] "=" [asm/parse-equal asm/parse-optional-equal]
+   "<" [asm/parse-less asm/parse-optional-less] ">" [asm/parse-greater asm/parse-optional-greater]
+   "{" [asm/parse-lbrace asm/parse-optional-lbrace] "}" [asm/parse-rbrace asm/parse-optional-rbrace]
+   "(" [asm/parse-lparen asm/parse-optional-lparen] ")" [asm/parse-rparen asm/parse-optional-rparen]
+   "[" [asm/parse-lsquare asm/parse-optional-lsquare] "]" [asm/parse-rsquare asm/parse-optional-rsquare]
+   "?" [asm/parse-question asm/parse-optional-question] "+" [asm/parse-plus asm/parse-optional-plus]
+   "-" [asm/parse-minus asm/parse-optional-minus] "*" [asm/parse-star asm/parse-optional-star]
+   "..." [asm/parse-ellipsis asm/parse-optional-ellipsis]})
+
+(defn- keyword-literal? [^String v] (let [c (.charAt v 0)] (or (= c \_) (ascii-alpha? c))))
+
+(defn- parse-literal-el
+  ";; genLiteralParser: required, or with `optional` true or nil."
+  [p ^String v optional]
+  (if (keyword-literal? v)
+    (if optional (asm/parse-optional-keyword p v) (asm/parse-keyword p v))
+    (let [[req opt] (literal-parsers v)]
+      (if optional (opt p) (do (req p) true)))))
+
+;; the environment of a parse: a HashMap
+(defn- env-get [^HashMap env k] (.get env k))
+(defn- env-put! [^HashMap env k v] (.put env k v))
+(defn- env-list ^ArrayList [^HashMap env k] (or (.get env k) (let [a (ArrayList.)] (.put env k a) a)))
+
+(defn- set-attr! [env ^String nm v] (env-put! env [:attr nm] v))
+
+(defn- type-list-name ^String [e] (case (:k e) (:operand :result) (:name e) :operands "allOperand" :results "allResult"))
+(defn- type-list-kind [e] (case (:k e) (:operand :result) (let [k (:kind (:entry e))] (or k :single)) :variadic))
+
+(defn- storage-type ^String [entry] (.trim (str (:storage-type (attr-constraint entry)))))
+
+(defn- attr-type-builder "AttributeVariable::getTypeBuilder: the buildable value type's call, or nil." [entry]
+  (let [c (attr-constraint entry)
+        vt (or (:value-type c) (:value-type (asm/constraint (base-attr-key entry))))]
+    (when vt (:builder-call (asm/constraint vt)))))
+
+(defn- attr-build-type [p entry]
+  (when-let [call (attr-type-builder entry)]
+    (or (build-type call) (refuse p (str "the buildable type " call)))))
+
+(defn- parse-dense-array-stripped
+  ";; DenseArrayAttrImpl<T>::parse: `[e, ...]` without the `array<T:` prefix."
+  [p t]
+  (let [s (l/text p) start (l/tstart p)]
+    (asm/parse-lsquare p)
+    (let [depth (loop [d 1]
+                  (cond (l/is? p :eof) (l/fail! p "expected ']'")
+                        (l/is? p :lsquare) (do (l/consume! p) (recur (inc d)))
+                        (l/is? p :rsquare) (if (= d 1) d (do (l/consume! p) (recur (dec d))))
+                        :else (do (l/consume! p) (recur d))))
+          end (l/tstart p)
+          body (.trim (subs s (inc start) end))]
+      (asm/parse-rsquare p)
+      (asm/parse-attribute-text p (if (= "" body) (str "array<" t ">") (str "array<" t ": " body ">"))))))
+
+(defn- parse-custom-attr
+  ";; parseCustomAttributeWithFallback<StorageT>: the class's own parse after a non-`#` token, else the generic parse."
+  [p entry type]
+  (let [st (storage-type entry)]
+    (if (l/is? p :hash)
+      (asm/parse-attribute p type)
+      (if-let [t (dense-array-classes st)]
+        (parse-dense-array-stripped p t)
+        (let [ce (class-entry st)]
+          (if (has-asm-methods? ce)
+            (if-let [f (asm/attr-class-parser st)]
+              (f p type)
+              (refuse p (str "the attribute class " (strip-colons st) " (" (:dialect ce) "." (:mnemonic ce) ") has no parser registered")))
+            (asm/parse-attribute p type)))))))
+
+(defn- parse-optional-attr-of
+  ";; parseOptionalAttribute's overloads by storage type: ArrayAttr only at `[`, StringAttr at a string, SymbolRefAttr at `@`."
+  [p entry type]
+  (case (storage-type entry)
+    "::mlir::ArrayAttr" (when (l/is? p :lsquare) (asm/parse-attribute p type))
+    "::mlir::StringAttr" (when (l/is? p :string) (asm/parse-attribute p type))
+    "::mlir::SymbolRefAttr" (when (l/is? p :at) (asm/parse-attribute p type))
+    (asm/parse-optional-attribute p type)))
+
+(defn- parse-enum-attr
+  ";; genEnumAttrParser: a keyword among the cases' or a string, symbolized; the attribute an IntegerAttr of the value."
+  [p env e entry optional]
+  (let [en (format-enum entry)
+        nm (:name e)
+        loc (l/tstart p)
+        kws (filter valid-keyword? (map :string (:cases en)))
+        s (or (asm/parse-optional-keyword p (vec kws))
+              (when (l/is? p :string) (asm/parse-string p))
+              (when-not optional
+                (asm/emit-error p loc (str "expected string or keyword containing one of the following enum values for attribute '"
+                                           nm "' [" (apply str (interpose ", " (map :string (:cases en)))) "]"))))]
+    (when s
+      (let [v (symbolize en s)]
+        (when (nil? v) (asm/emit-error p loc (str "invalid " nm " attribute specification: \"" s "\"")))
+        (set-attr! env nm (list 'int v (enum-int-type entry)))))))
+
+(defn- parse-attr-el
+  ";; genAttrParser."
+  [p env e optional]
+  (let [entry (:entry e) nm (:name e)]
+    (cond
+      (format-enum entry) (parse-enum-attr p env e entry optional)
+      (= "SymbolNameAttr" (base-attr-key entry))
+      (if optional
+        (when-let [s (asm/parse-optional-symbol-name p)] (set-attr! env nm s))
+        (set-attr! env nm (asm/parse-symbol-name p)))
+      :else
+      (let [type (attr-build-type p entry)
+            v (if optional
+                (parse-optional-attr-of p entry type)
+                (if (or (:qualified e) (= "::mlir::Attribute" (storage-type entry)))
+                  (asm/parse-attribute p type)
+                  (parse-custom-attr p entry type)))]
+        (when (some? v) (set-attr! env nm v))))))
+
+(defn- parse-type-single
+  ";; typeParserCode / qualifiedTypeParserCode: parseCustomTypeWithFallback<CppT> unless qualified."
+  [p e]
+  (let [arg (:arg e)
+        cpp (when (contains? #{:operand :result} (:k arg)) (.trim (str (:cpp-type (asm/constraint (:constraint (:entry arg)))))))]
+    (if (or (:qualified e) (l/is? p :bang) (nil? cpp))
+      (asm/parse-type p)
+      (let [ce (class-entry cpp)]
+        (if (has-asm-methods? ce)
+          (if-let [f (asm/type-class-parser cpp)]
+            (f p)
+            (refuse p (str "the type class " (strip-colons cpp) " (" (:dialect ce) "." (:mnemonic ce) ") has no parser registered")))
+          (asm/parse-type p))))))
+
+(defn- parse-type-el [p env e]
+  (let [arg (:arg e) ln (type-list-name arg)]
+    (case (type-list-kind arg)
+      :variadic-of-variadic
+      (let [ts (env-list env [:types ln]) groups (env-list env [:type-groups ln])]
+        (loop []
+          (when (asm/parse-optional-lparen p)
+            (let [g (if (asm/parse-optional-rparen p) [] (let [g (asm/parse-type-list p)] (asm/parse-rparen p) g))]
+              (.addAll ts g) (.add groups g))
+            (when (asm/parse-optional-comma p) (recur)))))
+      :variadic (.addAll (env-list env [:types ln]) (asm/parse-type-list p))
+      :optional (when-let [t (asm/parse-optional-type p)] (.add (env-list env [:types ln]) t))
+      (.add (env-list env [:types ln]) (parse-type-single p e)))))
+
+(defn- ensure-terminator
+  ";; IR/OpDefinition.h: SingleBlockImplicitTerminator's ensureTerminator: the region's last block ends in the implicit
+  terminator, built (and marked not written) when the text leaves it out."
+  [region ^String term]
+  (let [t (asm/implicit-op (let [[pm] (populate-defaults (asm/op-def term) {})]
+                             (apply list (cond-> ['op [] (symbol term) []] (seq pm) (conj :props pm) true (conj :type (list 'fn [] []))))))
+        blocks (vec (rest region))]
+    (if (empty? blocks)
+      (list 'region (list 'block nil [] t))
+      (let [b (peek blocks) ops (drop 3 b)
+            lst (last ops)]
+        (if (and lst (asm/op-has-trait? (asm/op-name lst) "::mlir::OpTrait::IsTerminator"))
+          region
+          (apply list 'region (conj (pop blocks) (apply list (concat b [t])))))))))
+
+(defn- ensure-single-block [region] (if (empty? (rest region)) (list 'region (list 'block nil [])) region))
+
+(defn- finish-region [fmt region]
+  (cond (:implicit-term fmt) (ensure-terminator region (:implicit-term-name fmt))
+        (:single-block fmt) (ensure-single-block region)
+        :else region))
+
+(defn- parse-region-list
+  ";; regionListParserCode."
+  [p fmt ^ArrayList out]
+  (when-let [r (asm/parse-optional-region p [])]
+    (.add out (finish-region fmt r))
+    (loop [] (when (asm/parse-optional-comma p) (.add out (finish-region fmt (asm/parse-region p []))) (recur)))))
+
+(defn- parse-successor-list [p ^ArrayList out]
+  (when-let [s (asm/parse-optional-successor p)]
+    (.add out s)
+    (loop [] (when (asm/parse-optional-comma p) (.add out (asm/parse-successor p)) (recur)))))
+
+(defn- parse-operand-el [p env e]
+  (let [nm (:name e) ops (env-list env [:operands nm])]
+    (env-put! env [:loc nm] (l/tstart p))
+    (case (:kind (:entry e))
+      :variadic-of-variadic
+      (let [groups (env-list env [:groups nm])]
+        (loop []
+          (when (asm/parse-optional-lparen p)
+            (let [g (asm/parse-operand-list p)] (asm/parse-rparen p) (.addAll ops g) (.add groups (count g)))
+            (when (asm/parse-optional-comma p) (recur)))))
+      :variadic (.addAll ops (asm/parse-operand-list p))
+      :optional (when-let [o (asm/parse-optional-operand p)] (.add ops o))
+      (.add ops (asm/parse-operand p)))))
+
+(declare parse-elements)
+
+(defn- custom-param-value
+  "A custom directive's parameter as the C++ parser receives it: the value bound so far."
+  [env state e]
+  (case (:k e)
+    :attr (env-get env [:attr (:name e)])
+    :attr-dict (vec (asm/state-attrs state))
+    :prop-dict state
+    :operand (let [xs (vec (env-list env [:operands (:name e)]))]
+               (case (:kind (:entry e)) :variadic xs :variadic-of-variadic (vec (env-list env [:operand-groups (:name e)])) :optional (first xs) (first xs)))
+    :region (let [xs (vec (env-list env [:regions (:name e)]))] (if (variadic? (:entry e)) xs (first xs)))
+    :successor (let [xs (vec (env-list env [:succ (:name e)]))] (if (variadic? (:entry e)) xs (first xs)))
+    :ref (custom-param-value env state (:arg e))
+    :type (let [arg (:arg e) xs (vec (env-list env [:types (type-list-name arg)]))]
+            (case (type-list-kind arg) :variadic xs :variadic-of-variadic (vec (env-list env [:type-groups (type-list-name arg)])) (first xs)))
+    :string (:v e)
+    :operands (vec (env-list env "allOperands"))
+    nil))
+
+(defn- custom-param-set!
+  "The value a custom directive's parser returned for a parameter, bound (genCustomDirectiveParser's after-parse code)."
+  [env state e v]
+  (case (:k e)
+    :attr (when (some? v) (set-attr! env (:name e) v))
+    :attr-dict (when (sequential? v) (doseq [[k a] v] (when-not (some #(= k (first %)) (asm/state-attrs state)) (asm/add-attribute! state k a))))
+    :operand (let [ops (env-list env [:operands (:name e)])]
+               (case (:kind (:entry e))
+                 :variadic (.addAll ops (vec v))
+                 :variadic-of-variadic (doseq [g v] (.addAll ops (vec g)) (.add (env-list env [:groups (:name e)]) (count g)))
+                 (when (some? v) (.add ops v))))
+    :region (let [rs (env-list env [:regions (:name e)])] (if (variadic? (:entry e)) (.addAll rs (vec v)) (when v (.add rs v))))
+    :successor (let [ss (env-list env [:succ (:name e)])] (if (variadic? (:entry e)) (.addAll ss (vec v)) (when v (.add ss v))))
+    :type (let [arg (:arg e) ts (env-list env [:types (type-list-name arg)])]
+            (case (type-list-kind arg)
+              :variadic (.addAll ts (vec v))
+              :variadic-of-variadic (doseq [g v] (.addAll ts (vec g)))
+              (when (some? v) (.add ts v))))
+    nil))
+
+(defn- parse-custom-el
+  ";; genCustomDirectiveParser: the registered directive's parser with the parameters' values; nil when, optional, it found
+  nothing (OptionalParseResult with no value)."
+  [p env state fmt e optional]
+  (let [def (:def fmt)
+        d (asm/lookup-directive (:dialect def) (:name e))
+        f (:parse d)]
+    (when-not f (asm/refuse! p :custom-directive (str "custom<" (:name e) ">")))
+    (doseq [a (:args e) :when (= :operand (:k a))] (env-put! env [:loc (:name a)] (l/tstart p)))
+    (let [r (apply f p (map #(custom-param-value env state %) (:args e)))]
+      (if (and optional (nil? r))
+        nil
+        (do (doseq [[a v] (map vector (:args e) r)] (when-not (contains? #{:ref :string} (:k a)) (custom-param-set! env state a v)))
+            true)))))
+
+(defn- parse-element-in
+  ";; OperationFormat::genElementParser for one element (`ctx` :normal or :optional)."
+  [p env state fmt e ctx]
+  (case (:k e)
+    :optional
+    (let [then (subvec (:then e) (:then-start e))
+          first-el (first then)
+          anchor-id (:anchor e)
+          anchor (first (filter #(= anchor-id (:id %)) (concat (:then e) (:else e))))
+          elided (fn [first-el] (when (and anchor (contains? #{:attr :prop} (:k anchor)) (not= (:id anchor) (:id first-el)) (unit-var? anchor))
+                                  anchor))
+          run (fn [first-el els then-group]
+                (let [ea (elided first-el)]
+                  (when (and ea (= (not then-group) (boolean (:inverted e))))
+                    (when (= :prop (:k ea)) (refuse p (str "the unit property " (:name ea))))
+                    (set-attr! env (:name ea) 'unit))
+                  (doseq [c els :when (not (and ea (= (:id c) (:id ea))))]
+                    (parse-element-in p env state fmt c :optional))))
+          present
+          (case (:k first-el)
+            :attr (do (parse-attr-el p env first-el true) (some? (env-get env [:attr (:name first-el)])))
+            :prop (refuse p (str "the property " (:name first-el)))
+            :literal (parse-literal-el p (:v first-el) true)
+            :operand (do (parse-element-in p env state fmt first-el :normal) (pos? (.size (env-list env [:operands (:name first-el)]))))
+            :region (if (variadic? (:entry first-el))
+                      (do (parse-element-in p env state fmt first-el :normal) (pos? (.size (env-list env [:regions (:name first-el)]))))
+                      (let [r (asm/parse-optional-region p [])]
+                        (when (and r (seq (rest r)))
+                          (.add (env-list env [:regions (:name first-el)]) (finish-region fmt r)) true)))
+            :custom (parse-custom-el p env state fmt first-el true)
+            (refuse p (str "an optional group starting with " (name (:k first-el)))))]
+      (if present
+        (run first-el (rest then) true)
+        (when (seq (:else e))
+          (let [els (subvec (:else e) (:else-start e))]
+            (run (first els) els false)))))
+    :oilist
+    (let [seen (java.util.HashSet.)]
+      (loop []
+        (when-let [[lit els] (first (filter (fn [[lit]] (parse-literal-el p (:v lit) true)) (:clauses e)))]
+          (when-not (.add seen (:v lit))
+            (asm/emit-error p (asm/get-name-loc p) (str "`" (:v lit) "` clause can appear at most once in the expansion of the oilist directive")))
+          (let [uv (when (and (= 1 (count els)) (contains? #{:attr :prop} (:k (first els))) (unit-var? (first els))) (first els))]
+            (if uv
+              (set-attr! env (:name uv) 'unit)
+              (doseq [c els] (parse-element-in p env state fmt c :normal))))
+          (recur))))
+    :literal (parse-literal-el p (:v e) false)
+    :space nil
+    :attr (parse-attr-el p env e (and (= ctx :normal) (attr-optional? (:entry e))))
+    :prop (refuse p (str "the property " (:name e)))
+    :operand (parse-operand-el p env e)
+    :region (if (variadic? (:entry e))
+              (parse-region-list p fmt (env-list env [:regions (:name e)]))
+              (.add (env-list env [:regions (:name e)]) (finish-region fmt (asm/parse-region p []))))
+    :successor (if (variadic? (:entry e))
+                 (parse-successor-list p (env-list env [:succ (:name e)]))
+                 (.add (env-list env [:succ (:name e)]) (asm/parse-successor p)))
+    :attr-dict (asm/add-attributes! state (if (:kw e) (asm/parse-optional-attr-dict-with-keyword p) (asm/parse-optional-attr-dict p)))
+    :prop-dict (when (asm/parse-optional-less p)
+                 (let [a (asm/parse-attribute p)]
+                   (asm/parse-greater p)
+                   (when-not (map? a) (refuse p "a prop-dict that is not a dictionary"))
+                   (doseq [[k v] a] (set-attr! env (if (keyword? k) (name k) (str k)) v))))
+    :custom (parse-custom-el p env state fmt e false)
+    :operands (do (env-put! env [:loc "allOperands"] (l/tstart p))
+                  (.addAll (env-list env "allOperands") (asm/parse-operand-list p)))
+    :regions (parse-region-list p fmt (env-list env "fullRegions"))
+    :successors (parse-successor-list p (env-list env "fullSuccessors"))
+    :type (parse-type-el p env e)
+    :functional-type (let [t (asm/parse-type p)]
+                       (when-not (and (seq? t) (= 'fn (first t))) (asm/emit-error p (asm/get-current-location p) "invalid kind of type specified"))
+                       (.addAll (env-list env [:types (type-list-name (:ins e))]) (second t))
+                       (.addAll (env-list env [:types (type-list-name (:outs e))]) (nth t 2)))
+    (refuse p (str "the element " (name (:k e))))))
+
+(defn- resolve-type
+  "emitTypeResolver: the type (or list) a resolver gives."
+  [p env r ^String cur]
+  (cond
+    (nil? r) (vec (env-list env [:types cur]))
+    (:build r) (or (build-type (:build r)) (refuse p (str "the buildable type " (:build r))))
+    (:unresolved r) (refuse p (str "the type of " (:unresolved r) " (no resolver the engine knows)"))
+    (:attr r) (let [t (attr-type (env-get env [:attr (:attr r)]))]
+                (when-not t (refuse p (str "the type of the attribute " (:attr r))))
+                (if (:tf r)
+                  (let [x (apply-transformer (:tf r) t)] (if (= x ::unknown) (refuse p (str "the transformer " (:tf r))) x))
+                  t))
+    :else (let [ts (vec (env-list env [:types (:var r)]))
+                self (if (:variadic r) ts (first ts))]
+            (when (and (not (:variadic r)) (nil? self)) (refuse p (str "the type of " (:var r) " (absent)")))
+            (if (:tf r)
+              (let [x (apply-transformer (:tf r) self)] (if (= x ::unknown) (refuse p (str "the transformer " (:tf r))) x))
+              self))))
+
+(defn- as-types [t] (if (vector? t) t [t]))
+
+(defonce ^:private ^ConcurrentHashMap infer-fns (ConcurrentHashMap.))
+
+(defn register-infer-return-types!
+  "A port of an op's C++ inferReturnTypes, for formats whose results are inferred (InferTypeOpInterface): (f p state) ->
+  the result types, after the operands are resolved (asm/state-operands, asm/state-operand-types, asm/state-attr)."
+  [^String op-name f]
+  (.put infer-fns op-name f))
+
+(defn- infer-result-types
+  ";; inferReturnTypesParserCode: the trait-derived resolvers when they give every result (as the generated
+  inferReturnTypes), else a registered port, else refused."
+  [p env state fmt]
+  (let [def (:def fmt) nres (count (:results def))
+        res (:result-res fmt)]
+    (if-let [f (.get infer-fns (:name def))]
+      (asm/add-types! state (f p state))
+      (if (every? #(and % (not (:unresolved %))) res)
+        (doseq [[i r] (map-indexed vector res)] (asm/add-types! state (as-types (resolve-type p env r (result-name def i)))))
+        (refuse p "the result types (inferReturnTypes in C++)")))))
+
+(defn- parse-with-format
+  ";; OperationFormat::genParser: the elements parsed, then the regions, successors, segment sizes and types resolved."
+  [p state def]
+  (let [fmt (compile-format def)]
+    (when (:error fmt) (refuse p (str "the format: " (:error fmt))))
+    (when (seq (:properties def))
+      (refuse p (str "the ODS properties " (apply str (interpose ", " (map :name (:properties def)))))))
+    (let [fmt (if (:implicit-term fmt)
+                (assoc fmt :implicit-term-name (or (implicit-terminator def (:implicit-term fmt))
+                                                   (refuse p (str "the implicit terminator " (:implicit-term fmt)))))
+                fmt)
+          env (HashMap.)]
+      (doseq [e (:elements fmt)] (parse-element-in p env state fmt e :normal))
+      ;; regions
+      (if (some #(= :regions (:k %)) (:elements fmt))
+        (doseq [r (env-list env "fullRegions")] (asm/add-region! state r))
+        (doseq [r (:regions def)]
+          (let [rs (env-list env [:regions (:name r)])]
+            (if (variadic? r)
+              (doseq [x rs] (asm/add-region! state x))
+              (asm/add-region! state (or (first rs) (list 'region)))))))
+      ;; successors
+      (if (some #(= :successors (:k %)) (:elements fmt))
+        (asm/add-successors! state (vec (env-list env "fullSuccessors")))
+        (doseq [s (:successors def)] (asm/add-successors! state (vec (env-list env [:succ (:name s)])))))
+      ;; attributes bound by the format
+      (doseq [a (:attributes def)]
+        (let [v (env-get env [:attr (:name a)])] (when (some? v) (asm/set-property! state (:name a) v))))
+      ;; segment sizes
+      (when-not (:all-operands fmt)
+        (when (has-trait-name? def "::mlir::OpTrait::AttrSizedOperandSegments")
+          (asm/set-property! state "operandSegmentSizes"
+                             (list 'array 'i32 (vec (for [o (:operands def)]
+                                                      (if (variable-length? o) (.size (env-list env [:operands (:name o)])) 1))))))
+        (doseq [o (:operands def) :when (vov? o)]
+          (asm/set-property! state (:segment-attr-name (asm/constraint (:constraint o)))
+                             (list 'array 'i32 (vec (env-list env [:groups (:name o)]))))))
+      (when (and (not (:all-result-types fmt)) (has-trait-name? def "::mlir::OpTrait::AttrSizedResultSegments"))
+        (asm/set-property! state "resultSegmentSizes"
+                           (list 'array 'i32 (vec (for [[i r] (map-indexed vector (:results def))]
+                                                    (if (variable-length? r) (.size (env-list env [:types (result-name def i)])) 1))))))
+      ;; result types
+      (when-not (:infers fmt)
+        (if (:all-result-types fmt)
+          (asm/add-types! state (vec (env-list env [:types "allResult"])))
+          (doseq [[i r] (map-indexed vector (:result-res fmt))]
+            (asm/add-types! state (as-types (resolve-type p env r (result-name def i)))))))
+      ;; operand types
+      (let [ops (:operands def)]
+        (when (seq ops)
+          (cond
+            (:all-operand-types fmt)
+            (let [operands (if (:all-operands fmt) (vec (env-list env "allOperands")) (vec (mapcat #(env-list env [:operands (:name %)]) ops)))
+                  loc (if (:all-operands fmt) (env-get env [:loc "allOperands"]) (asm/get-name-loc p))]
+              (asm/resolve-operands p operands (vec (env-list env [:types "allOperand"])) loc state))
+            (:all-operands fmt)
+            (let [ts (vec (mapcat (fn [[i o]] (as-types (resolve-type p env (nth (:operand-res fmt) i) (:name o)))) (map-indexed vector ops)))]
+              (asm/resolve-operands p (vec (env-list env "allOperands")) ts (env-get env [:loc "allOperands"]) state))
+            :else
+            (doseq [[i o] (map-indexed vector ops)]
+              (let [xs (vec (env-list env [:operands (:name o)]))]
+                (when-not (and (optional-var? o) (empty? xs))
+                  (asm/resolve-operands p xs (resolve-type p env (nth (:operand-res fmt) i) (:name o))
+                                        (or (env-get env [:loc (:name o)]) (asm/get-name-loc p)) state)))))))
+      (when (:infers fmt) (infer-result-types p env state fmt))
+      nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the printer: OperationFormat::genPrinter's code, interpreted
+;;
+;; The spaces are decided as mlir-tblgen decides them, when it generates the printer: shouldEmitSpace and
+;; lastWasPunctuation walk the format once, an optional group's then-elements, then its else-elements, so the printer plan
+;; below is made once per op (gen-printer) and only run per op.
+
+(defn- should-emit-space-before
+  ";; FormatGen.cpp: shouldEmitSpaceBefore."
+  [^String v last-punct]
+  (cond (and (not= 1 (.length v)) (not= v "->")) true
+        last-punct (not (contains? #{\> \) \} \] \,} (.charAt v 0)))
+        :else (not (contains? #{\< \> \( \) \{ \} \[ \] \,} (.charAt v 0)))))
+
+(defn- find-el [els id] (first (filter #(= id (:id %)) els)))
+
+(defn- gen-printer
+  "The printer plan of a compiled format: instructions with the spaces decided."
+  [fmt]
+  (let [f (boolean-array [true false])]
+    (letfn [(lit [^String v]
+              (let [space (and (aget f 0) (should-emit-space-before v (aget f 1)))]
+                (aset f 0 (not (and (= 1 (.length v)) (contains? #{\< \( \{ \[} (.charAt v 0)))))
+                (aset f 1 (not (or (= \_ (.charAt v 0)) (ascii-alpha? (.charAt v 0)))))
+                {:i :lit :v v :space space}))
+            (gen [e]
+              (case (:k e)
+                :literal (lit (:v e))
+                :space (cond (= "\\n" (:v e)) {:i :nl}
+                             (= " " (:v e)) (do (aset f 1 false) (aset f 0 false) {:i :ws :v " "})
+                             :else (do (aset f 1 true) (aset f 0 false) {:i :ws :v ""}))
+                :optional (let [then (:then e) else (:else e)
+                                anchor (find-el (concat then else) (:anchor e))
+                                elided (when (and anchor (contains? #{:attr :prop} (:k anchor)) (not= (:id anchor) (:id (first then)))
+                                                  (or (empty? else) (not= (:id anchor) (:id (first else)))) (unit-var? anchor))
+                                         (:id anchor))
+                                ti (mapv gen (remove #(= elided (:id %)) then))
+                                ei (mapv gen (remove #(= elided (:id %)) else))]
+                            {:i :opt :e e :anchor anchor :then ti :else ei})
+                :oilist {:i :oilist
+                         :clauses (mapv (fn [[l els]]
+                                          (let [li (lit (:v l))
+                                                uv (and (= 1 (count els)) (contains? #{:attr :prop} (:k (first els))) (unit-var? (first els)))]
+                                            [els li (if uv [] (mapv gen els))]))
+                                        (:clauses e))}
+                :attr-dict (do (aset f 1 false) {:i :attr-dict :kw (:kw e)})
+                :prop-dict (do (aset f 1 false) {:i :prop-dict})
+                (let [space (or (aget f 0) (not (aget f 1)))]
+                  (aset f 1 false) (aset f 0 true)
+                  {:i :el :e e :space space})))]
+      (mapv gen (:elements fmt)))))
+
+(defonce ^:private ^ConcurrentHashMap plans (ConcurrentHashMap.))
+(defn- printer-plan [fmt def] (or (.get plans (:name def)) (let [x (gen-printer fmt)] (.put plans (:name def) x) x)))
+
+;; the op's parts by ODS group
+
+(defn- split-groups
+  "The values split by ODS's entries: by `sizes` (the segment attribute) when given, else the variable-length entries
+  sharing what the fixed ones leave (SameVariadicOperandSize's rule; one variadic takes it all)."
+  [entries values sizes]
+  (let [values (vec values)]
+    (if sizes
+      (loop [sz (seq sizes) vs values out []]
+        (if sz
+          (let [k (min (long (first sz)) (count vs))] (recur (next sz) (subvec vs k) (conj out (subvec vs 0 k))))
+          out))
+      (let [nfixed (count (remove variable-length? entries))
+            nvar (count (filter variable-length? entries))
+            per (if (pos? nvar) (quot (max 0 (- (count values) nfixed)) nvar) 0)]
+        (loop [es (seq entries) vs values out []]
+          (if es
+            (let [k (min (if (variable-length? (first es)) per 1) (count vs))]
+              (recur (next es) (subvec vs k) (conj out (subvec vs 0 k))))
+            out))))))
+
+(defn- seg [op ^String nm] (let [a (asm/op-attr op nm)] (when (and (seq? a) (= 'array (first a))) (nth a 2))))
+
+(defn- op-parts [def op]
+  (let [osz (when (has-trait-name? def "::mlir::OpTrait::AttrSizedOperandSegments") (seg op "operandSegmentSizes"))
+        rsz (when (has-trait-name? def "::mlir::OpTrait::AttrSizedResultSegments") (seg op "resultSegmentSizes"))
+        on (map :name (:operands def))
+        rn (map-indexed (fn [i _] (result-name def i)) (:results def))]
+    {:operands (zipmap on (split-groups (:operands def) (asm/op-operands op) osz))
+     :operand-types (zipmap on (split-groups (:operands def) (asm/op-operand-types op) osz))
+     :result-types (zipmap rn (split-groups (:results def) (asm/op-result-types op) rsz))
+     :regions (zipmap (map :name (:regions def)) (split-groups (:regions def) (asm/op-regions op) nil))
+     :succ (zipmap (map :name (:successors def)) (split-groups (:successors def) (asm/op-successors op) nil))}))
+
+(defn- vov-groups "A VariadicOfVariadic operand's values grouped by its segment attribute." [op o xs]
+  (let [sizes (seg op (:segment-attr-name (asm/constraint (:constraint o))))]
+    (if sizes (split-groups nil xs sizes) [xs])))
+
+(defn- var-types [ctx e]
+  (case (:k e)
+    :operand (get-in ctx [:parts :operand-types (:name e)])
+    :result (get-in ctx [:parts :result-types (:name e)])
+    :operands (asm/op-operand-types (:op ctx))
+    :results (asm/op-result-types (:op ctx))))
+
+(defn- non-default? "genNonDefaultValueCheck." [ctx e]
+  (let [entry (:entry e) v (asm/op-attr (:op ctx) (:name e)) c (attr-constraint entry)]
+    (cond
+      (and (attr-optional? entry) (:default-value c)) (and (some? v) (not= v (first (default-of c))))
+      (attr-optional? entry) (some? v)
+      (:default-value c) (not= v (first (default-of c)))
+      :else true)))
+
+(defn- anchor-present?
+  ";; genOptionalGroupPrinterAnchor."
+  [ctx e]
+  (case (:k e)
+    (:operand :result) (let [xs (if (= :operand (:k e)) (get-in ctx [:parts :operands (:name e)]) (get-in ctx [:parts :result-types (:name e)]))]
+                         (boolean (seq xs)))
+    :region (let [rs (get-in ctx [:parts :regions (:name e)])]
+              (if (variadic? (:entry e)) (boolean (seq rs)) (boolean (seq (rest (first rs))))))
+    :type (anchor-present? ctx (:arg e))
+    :functional-type (anchor-present? ctx (:ins e))
+    :attr (boolean (non-default? ctx e))
+    :custom (boolean (some #(and (not (contains? #{:ref :string} (:k %))) (anchor-present? ctx %)) (:args e)))
+    (throw (ex-info (str "repr/mlir print: an anchor " (:k e)) {}))))
+
+(defn- collect-vars [els]
+  (mapcat (fn [e] (case (:k e)
+                    (:attr :prop :operand :result :region :successor) [e]
+                    :custom (collect-vars (:args e))
+                    :optional (collect-vars (concat (:then e) (:else e)))
+                    :functional-type (collect-vars [(:ins e) (:outs e)])
+                    :oilist (collect-vars (mapcat second (:clauses e)))
+                    []))
+          els))
+
+(defn- oilist-var-present? [ctx e]
+  (case (:k e)
+    :attr (boolean (non-default? ctx e))
+    :operand (boolean (seq (get-in ctx [:parts :operands (:name e)])))
+    :result (boolean (seq (get-in ctx [:parts :result-types (:name e)])))
+    :region (boolean (seq (rest (first (get-in ctx [:parts :regions (:name e)])))))
+    false))
+
+(defn- stripped-str
+  ";; AsmPrinter::printStrippedAttrOrType: the def's text without `#dialect.mnemonic` (`!dialect.mnemonic`) when the
+  value is of the class's def, else the whole text (an alias, another kind)."
+  ^String [^String full entry ^String sigil]
+  (let [pre (str sigil (:dialect entry) "." (:mnemonic entry))]
+    (if (and (.startsWith full pre)
+             (or (= (.length full) (.length pre))
+                 (let [c (.charAt full (.length pre))] (not (or (ascii-alnum? c) (= c \_) (= c \.))))))
+      (subs full (.length pre))
+      full)))
+
+(defn- stripped-text
+  "printStrippedAttrOrType: an alias stays the alias; a value of the class's def its registered stripped printer's text (F's
+  :print-stripped), else its whole text less `#dialect.mnemonic`."
+  ^String [v ^String full entry ^String sigil f]
+  (let [s (stripped-str full entry sigil)]
+    (if (and f (not= s full)) (f v) s)))
+
+(defn- print-attr-el [q ctx e]
+  (let [entry (:entry e) v (asm/op-attr (:op ctx) (:name e))]
+    (cond
+      (format-enum entry)
+      (let [en (format-enum entry)
+            n (long (if (seq? v) (let [x (second v)] (if (string? x) (Long/decode ^String x) x)) 0))
+            s (stringify en n)
+            bit? (= :bit (:kind en))
+            non-kw (fn [c] (or (not (valid-keyword? (:string c)))
+                               (and bit? (let [x (long (:value c))] (or (<= x 0) (not= 0 (bit-and x (dec x))))))))
+            any-non-kw (some non-kw (:cases en))]
+        (if (and any-non-kw (not (some #(and (= n (long (:value %))) (not (non-kw %))) (:cases en))))
+          (asm/print-string q (str "\"" s "\""))
+          (asm/print-string q s)))
+      (= "SymbolNameAttr" (base-attr-key entry)) (asm/print-symbol-name q v)
+      (attr-type-builder entry) (asm/print-attribute-without-type q v)
+      (or (:qualified e) (= "::mlir::Attribute" (storage-type entry))) (asm/print-attribute q v)
+      :else
+      (let [st (storage-type entry) full (pr/attr-str v)]
+        (if-let [t (dense-array-classes st)]
+          (if (and (seq? v) (= 'array (first v)))
+            (asm/print-string q (str "[" (apply str (interpose ", " (map #(pr/attr-str (if (number? %) (list 'int %) %)) (nth v 2)))) "]"))
+            (asm/print-string q full))
+          (let [ce (class-entry st)]
+            (asm/print-string q (if (has-asm-methods? ce) (stripped-text v full ce "#" (asm/attr-class-printer st)) full))))))))
+
+(defn- print-type-el [q ctx e]
+  (let [arg (:arg e) ts (var-types ctx arg)]
+    (cond
+      (and (= :operand (:k arg)) (vov? (:entry arg)))
+      (asm/print-string q (apply str (interpose ", " (map #(str "(" (apply str (interpose ", " (map pr/type-str %))) ")")
+                                                          (vov-groups (:op ctx) (:entry arg) ts)))))
+      (and (contains? #{:operand :result} (:k arg)) (not (variable-length? (:entry arg))))
+      (let [t (first ts) full (pr/type-str t)]
+        (if (:qualified e)
+          (asm/print-string q full)
+          (let [cpp (.trim (str (:cpp-type (asm/constraint (:constraint (:entry arg))))))
+                ce (class-entry cpp)]
+            (asm/print-string q (if (has-asm-methods? ce) (stripped-text t full ce "!" (asm/type-class-printer cpp)) full)))))
+      :else (asm/print-string q (apply str (interpose ", " (map pr/type-str ts)))))))
+
+(defn- print-region-el [q ctx r]
+  (if (:implicit-term (:fmt ctx))
+    (let [blk (second r)
+          term (when blk (last (drop 3 blk)))
+          print-term (if term
+                       (or (seq (asm/op-props term)) (seq (asm/op-discardable-attrs term)) (seq (asm/op-operands term))
+                           (seq (asm/op-result-types term)))
+                       true)]
+      (asm/print-region q r true (boolean print-term)))
+    (asm/print-region q r)))
+
+(defn- custom-print-value [ctx e]
+  (let [op (:op ctx) parts (:parts ctx)]
+    (case (:k e)
+      :attr (asm/op-attr op (:name e))
+      :attr-dict (asm/op-attrs op)
+      :prop-dict (asm/op-props op)
+      :operand (let [xs (get-in parts [:operands (:name e)])]
+                 (case (:kind (:entry e)) :variadic xs :variadic-of-variadic (vov-groups op (:entry e) xs) (first xs)))
+      :region (let [xs (get-in parts [:regions (:name e)])] (if (variadic? (:entry e)) xs (first xs)))
+      :successor (let [xs (get-in parts [:succ (:name e)])] (if (variadic? (:entry e)) xs (first xs)))
+      :ref (custom-print-value ctx (:arg e))
+      :type (let [arg (:arg e) ts (var-types ctx arg)]
+              (case (type-list-kind arg)
+                :variadic ts
+                :variadic-of-variadic (vov-groups op (:entry arg) ts)
+                (first ts)))
+      :string (:v e)
+      :operands (asm/op-operands op)
+      nil)))
+
+(defn- print-el [q ctx e]
+  (let [op (:op ctx) parts (:parts ctx)]
+    (case (:k e)
+      :attr (print-attr-el q ctx e)
+      :operand (let [xs (get-in parts [:operands (:name e)])]
+                 (if (vov? (:entry e))
+                   (asm/print-string q (apply str (interpose ", " (map #(str "(" (apply str (interpose ", " (map pr/ssa-str %))) ")")
+                                                                       (vov-groups op (:entry e) xs)))))
+                   (asm/print-operands q xs)))
+      :region (let [rs (get-in parts [:regions (:name e)])]
+                (doseq [[i r] (map-indexed vector rs)] (when (pos? i) (asm/print-string q ", ")) (print-region-el q ctx r)))
+      :successor (let [ss (get-in parts [:succ (:name e)])]
+                   (doseq [[i s] (map-indexed vector ss)] (when (pos? i) (asm/print-string q ", ")) (asm/print-successor q s)))
+      :custom (let [d (asm/lookup-directive (:dialect (:def ctx)) (:name e))]
+                (apply (or (:print d) (throw (ex-info (str "repr/mlir print: custom<" (:name e) "> has no printer") {})))
+                       q op (map #(custom-print-value ctx %) (:args e))))
+      :operands (asm/print-operands q (asm/op-operands op))
+      :regions (doseq [[i r] (map-indexed vector (asm/op-regions op))] (when (pos? i) (asm/print-string q ", ")) (print-region-el q ctx r))
+      :successors (doseq [[i s] (map-indexed vector (asm/op-successors op))] (when (pos? i) (asm/print-string q ", ")) (asm/print-successor q s))
+      :type (print-type-el q ctx e)
+      :functional-type (asm/print-string q (pr/type-str (list 'fn (vec (var-types ctx (:ins e))) (vec (var-types ctx (:outs e))))))
+      (throw (ex-info (str "repr/mlir print: the element " (:k e)) {})))))
+
+(defn- elided-names
+  ";; genVariadicSegmentElision and the attributes the format prints or that equal their default."
+  [ctx props?]
+  (let [fmt (:fmt ctx) def (:def ctx) op (:op ctx)]
+    (set (concat (when (and (not (:all-operands fmt)) (has-trait-name? def "::mlir::OpTrait::AttrSizedOperandSegments")) ["operandSegmentSizes"])
+                 (when (and (not (:all-result-types fmt)) (has-trait-name? def "::mlir::OpTrait::AttrSizedResultSegments")) ["resultSegmentSizes"])
+                 (when-not props? (:inferred-attrs fmt))
+                 (:used-attrs fmt) (when props? (:used-props fmt))
+                 (for [a (:attributes def)
+                       :let [c (attr-constraint a) v (asm/op-attr op (:name a))]
+                       :when (and (:default-value c) (some? v) (= v (first (default-of c))))]
+                   (:name a))))))
+
+(defn- sorted-attrs [m] (sort-by first (map (fn [[k v]] [(if (keyword? k) (name k) (str k)) v]) m)))
+
+(defn- print-instr [q ctx ins]
+  (case (:i ins)
+    :lit (do (when (:space ins) (asm/print-string q " ")) (asm/print-string q (:v ins)))
+    :ws (asm/print-string q (:v ins))
+    :nl (asm/print-new-line q)
+    :attr-dict (let [attrs (if (:has-prop-dict (:fmt ctx)) (sorted-attrs (asm/op-discardable-attrs (:op ctx))) (asm/op-attrs (:op ctx)))
+                     el (elided-names ctx false)]
+                 (if (:kw ins) (asm/print-optional-attr-dict-with-keyword q attrs el) (asm/print-optional-attr-dict q attrs el)))
+    :prop-dict (let [el (elided-names ctx true)
+                     xs (remove (fn [[k]] (el k)) (sorted-attrs (asm/op-props (:op ctx))))]
+                 (asm/print-string q " ")
+                 (when (seq xs) (asm/print-string q (str "<" (pr/dict-str (into {} (map (fn [[k v]] [(b/key-form k) v]) xs))) ">"))))
+    :opt (let [present (anchor-present? ctx (:anchor ins))
+               present (if (:inverted (:e ins)) (not present) present)]
+           (doseq [i (if present (:then ins) (:else ins))] (print-instr q ctx i)))
+    :oilist (doseq [[els li is] (:clauses ins)]
+              (when (some #(oilist-var-present? ctx %) (collect-vars els))
+                (print-instr q ctx li)
+                (doseq [i is] (print-instr q ctx i))))
+    :el (do (when (:space ins) (asm/print-string q " ")) (print-el q ctx (:e ins)))))
+
+(defn- print-with-format
+  ";; OperationFormat::genPrinter's print method: the op after its name."
+  [q op def]
+  (let [fmt (compile-format def)
+        fmt (if (:implicit-term fmt) (assoc fmt :implicit-term-name (implicit-terminator def (:implicit-term fmt))) fmt)
+        ctx {:op op :def def :fmt fmt :parts (op-parts def op)}]
+    (doseq [i (printer-plan fmt def)] (print-instr q ctx i))))
+
+(defn- elements-all [els]
+  (mapcat (fn [e] (cons e (case (:k e)
+                            :optional (elements-all (concat (:then e) (:else e)))
+                            :oilist (elements-all (mapcat second (:clauses e)))
+                            :custom (elements-all (:args e))
+                            (:ref :type) (elements-all [(:arg e)])
+                            :functional-type (elements-all [(:ins e) (:outs e)])
+                            [])))
+          els))
+
+(defn can-print?
+  "Whether the engine prints the op's format: it compiles, has no ODS property, its implicit terminator is known."
+  [def]
+  (and (:assembly-format def)
+       (empty? (:properties def))
+       (let [fmt (compile-format def)]
+         (and (not (:error fmt))
+              ;; a custom directive the parse met has its printer (a port registers both); one it never met is never printed
+              (every? (fn [e] (not= :prop (:k e))) (elements-all (:elements fmt)))
+              (or (not (:implicit-term fmt)) (some? (implicit-terminator def (:implicit-term fmt))))))))
+
+(asm/set-format-engine! {:parse parse-with-format :print print-with-format :has-format? (fn [def] (some? (:assembly-format def)))
+                         :can-print? can-print?})
+(reset! asm/default-populator populate-defaults)
