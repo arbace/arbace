@@ -16,6 +16,11 @@
 #       again from the pin's mlir/include and llvm/include/llvm/IR/Intrinsics*.td and compared byte for byte, with its negative
 #       control, a copy with one intrinsic's memory effects changed (--record writes it); REPR_MLIR_LLVM_INCLUDE names another
 #       llvm/include
+#   bin/repr-mlir translate omp-runtime [--record]
+#       mlir/omp-runtime.edn (the OpenMP runtime's structs, functions with their attributes and enums, arbace.mlir.llvm.omp-kinds)
+#       made again from the pin's llvm/include/llvm/Frontend/OpenMP/OMPKinds.def and llvm/IR/Attributes.td and compared byte for
+#       byte, with its negative control, a copy with __kmpc_barrier's convergent dropped (--record writes it);
+#       REPR_MLIR_LLVM_INCLUDE names another llvm/include
 caller=$PWD
 cd "$root" || exit 1
 case ${1:-} in
@@ -39,8 +44,24 @@ case ${1:-} in
         "$root/.tmp/repr-mlir/translate/intrinsics-control.edn"
     fi
     ;;
+  omp-runtime)
+    shift
+    li=${REPR_MLIR_LLVM_INCLUDE:-$llvm_project/llvm/include}
+    def=$li/llvm/Frontend/OpenMP/OMPKinds.def
+    [ -f "$def" ] && [ -f "$li/llvm/IR/Attributes.td" ] ||
+      { echo "repr-mlir translate omp-runtime: no $def or $li/llvm/IR/Attributes.td (the pinned sources: bin/repr-mlir corpus src)" >&2; exit 2; }
+    if [ "${1:-}" = --record ]; then
+      ARBACE_ROOT=$root arbace_tool -m arbace.mlir.llvm.omp-kinds table "$def" "$li/llvm/IR/Attributes.td" "$root/mlir/omp-runtime.edn"
+    else
+      mkdir -p "$root/.tmp/repr-mlir/translate"
+      sed '0,/\["__kmpc_barrier" {:fn-attrs \[:nounwind :convergent\]/s//["__kmpc_barrier" {:fn-attrs [:nounwind]/' \
+        "$root/mlir/omp-runtime.edn" > "$root/.tmp/repr-mlir/translate/omp-runtime-control.edn"
+      ARBACE_ROOT=$root arbace_tool -m arbace.mlir.llvm.omp-kinds check "$def" "$li/llvm/IR/Attributes.td" "$root/mlir/omp-runtime.edn" \
+        "$root/.tmp/repr-mlir/translate/omp-runtime-control.edn"
+    fi
+    ;;
   ""|-h|--help)
-    sed -n '4,18p' "$root/bin/lib/repr-mlir/translate.bash" | sed 's/^# \{0,1\}//'
+    sed -n '4,23p' "$root/bin/lib/repr-mlir/translate.bash" | sed 's/^# \{0,1\}//'
     ;;
   *)
     file=$1; shift
