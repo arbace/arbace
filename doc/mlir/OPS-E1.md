@@ -745,11 +745,18 @@ attached to (the diag check judges their lines once M's verifier takes the map).
 - `bin/repr-mlir print-check`: at `e3bde2a86` with E1f (15:46Z) 174 of 184, as recorded; at `10fd34fe8` (17:02Z, 87 s, peak
   2.00 GB) 175, controls 20 of 20, the one difference `IR/properties.mlir` passing (D5's `custom<UsingPropertyInCustom>`, merged
   with `mlir2-1208` at `eb79417a8`; P3's record follows on `mlir2-1208`).
+- With M3 (`mlir2-M-verify` `796228c51`, run-port taking the map and calling `asm/attr-symbol-uses`) merged on a trial branch
+  over `99e3fa68d` (this branch after `mlir2-1208` `d651f058f`; the trial `44a4c8e3b`, not kept,
+  `test/mlir/verify-ods-results.edn` taken from M3): `diag check --only` the 31 rows (17:05Z, 19 s): 31 of 31 pass, every
+  diagnostic matched at its line; the whole check (17:05:57Z, 590 s, peak 2.59 GB): expects 1,932 pass, 134 fail, 3 refused,
+  654 left; valid 4,707 pass, 0 fail; against `10fd34fe8` no row that passed fails, the 31 rows `:fail` to `:pass`, the rest
+  of the moves M3's own (the ODS half beyond the core tier: 142 `:refused` rows judged, 43 of them pass; 29 `:left` rows
+  judged, 28 pass; `Bufferization/invalid#18`-`#23` `:fail` to `:pass`).
 
-**Left.** The 31 rows above until M's run-port takes the result map (then `asm/port-results-at` is set and they are judged by
-the map). `Linalg/invalid#181`'s warning (D's reader diagnostics have no warning; E2's region builder would emit it).
-`MemRef/invalid#16` (`memref.transpose`'s canonical type, E1e's skipped `simplifyAffineExpr`, and M's terminator check before
-the nested op's verifier). `LLVMIR/invalid#116` (`llvm.data_layout`'s descriptor, E1e's left). Of the other not-ported rows:
+**Left.** The 31 rows above until M3 is merged (they pass with it: the trial above; M3 sets `asm/port-results-at`).
+`Linalg/invalid#181`'s warning (D's reader diagnostics have no warning; E2's region builder would emit it). `MemRef/invalid#16`
+(`memref.transpose`'s canonical type, E1e's skipped `simplifyAffineExpr`, and M's terminator check before the nested op's
+verifier). `LLVMIR/invalid#116` (`llvm.data_layout`'s descriptor, E1e's left). Of the other not-ported rows:
 `IR/invalid-properties` (5, the properties' `setFromAttr` messages, D's), `IR/invalid-file-metadata` (5, the file metadata
 resources, the reader's), `IR/test-branch-types-compatible` (3, the test dialect's RegionBranchOpInterface),
 `IR/test-verification-order` (3, remarks), `IR/traits` #76, #78 (the test types' and attributes' traits), `IR/invalid-func-op`
