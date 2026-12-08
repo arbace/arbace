@@ -406,11 +406,135 @@
           defs (into {} (for [e (:attrs-types t)] [(:def e) e]))
           ;; a case without :string has the empty string (EnumCase's str defaults to "")
           enums (into {} (for [e (:enums t)] [(:def e) (update e :cases (fn [cs] (mapv #(update % :string (fn [x] (or x ""))) cs)))]))
-          ops-by-class (into {} (for [o (:ops t) :when (:cpp-class o)] [(str (strip-colons (str (:cpp-namespace o))) "::" (:cpp-class o)) (:name o)]))]
-      {:classes classes :defs defs :enums enums :ops-by-class ops-by-class})))
+          ops-by-class (into {} (for [o (:ops t) :when (:cpp-class o)] [(str (strip-colons (str (:cpp-namespace o))) "::" (:cpp-class o)) (:name o)]))
+          ;; a form's def: a dialect symbol's by its mnemonic, a builtin type's by its name (D3)
+          by-mnemonic (into {} (for [e (:attrs-types t) :when (and (:cpp-class e) (:mnemonic e))] [[(:kind e) (:dialect e) (:mnemonic e)] e]))
+          builtin-by-name (into {} (for [e (:attrs-types t) :when (and (:cpp-class e) (= "builtin" (:dialect e)))] [(:name e) e]))]
+      {:classes classes :defs defs :enums enums :ops-by-class ops-by-class :by-mnemonic by-mnemonic
+       :builtin-by-name builtin-by-name})))
 
 (defn- class-entry "The AttrDef or TypeDef of the C++ class `c` (with its namespace), or nil." [^String c]
   (get (:classes @tables) (strip-colons c)))
+
+(defn- builtin-type-name
+  "The name of a builtin type form's TypeDef (BuiltinTypes.td: `builtin.vector`, `builtin.f32`, ...), or nil."
+  [t]
+  (cond
+    (symbol? t) (let [n (name t)]
+                  (cond (re-matches #"(i|si|ui)[0-9]+" n) "builtin.integer"
+                        (contains? b/scalar-types n) (str "builtin." n)
+                        :else nil))
+    (seq? t) (case (first t)
+               vector "builtin.vector"
+               tensor (if (= '* (second t)) "builtin.unranked_tensor" "builtin.tensor")
+               memref (if (= '* (second t)) "builtin.unranked_memref" "builtin.memref")
+               fn "builtin.function" complex "builtin.complex" tuple "builtin.tuple"
+               nil)
+    :else nil))
+
+(defn- type-isa
+  "llvm::dyn_cast<CppT>(type) succeeds, as far as the forms tell (the generated parse's typed parseType and
+  parseCustomTypeWithFallback, OpImplementation.h:1300-1360): true, false, or nil when they do not (an unported dialect's
+  type against a dialect class, an interface a dialect type may implement): no check then."
+  [t ^String cpp]
+  (let [c (strip-colons cpp)
+        ce (class-entry cpp)
+        bn (builtin-type-name t)
+        dialect? (and (seq? t) (contains? '#{dialect-type opaque-type} (first t)))]
+    (cond
+      (= c "mlir::Type") true
+      (not (or bn dialect?)) nil
+      ce (cond bn (= bn (:name ce))
+               (= "builtin" (:dialect ce)) false
+               (= 'dialect-type (first t)) (when-let [fe (get (:by-mnemonic @tables) [:type (second t) (nth t 2)])] (= fe ce))
+               :else nil)
+      (= c "mlir::TensorType") (when bn (contains? #{"builtin.tensor" "builtin.unranked_tensor"} bn))
+      (= c "mlir::BaseMemRefType") (when bn (contains? #{"builtin.memref" "builtin.unranked_memref"} bn))
+      (= c "mlir::ShapedType") (when bn (contains? #{"builtin.vector" "builtin.tensor" "builtin.unranked_tensor" "builtin.memref"
+                                                    "builtin.unranked_memref"} bn))
+      (= c "mlir::FloatType") (when bn (and (symbol? t) (not (contains? #{"builtin.integer" "builtin.index" "builtin.none" "builtin.token"} bn))))
+      :else nil)))
+
+(defn- builtin-attr-class
+  "The concrete builtin C++ class of an attribute form (arbace.mlir.preds/attr-class's reading), or nil."
+  [a]
+  (cond
+    (boolean? a) "mlir::IntegerAttr"
+    (string? a) "mlir::StringAttr"
+    (vector? a) "mlir::ArrayAttr"
+    (map? a) "mlir::DictionaryAttr"
+    (= 'unit a) "mlir::UnitAttr"
+    (builtin-type-name a) "mlir::TypeAttr"
+    (and (seq? a) (contains? '#{dialect-type opaque-type} (first a))) "mlir::TypeAttr"
+    (seq? a) (case (first a)
+               int (if (and (> (count a) 2) (contains? b/scalar-types (str (nth a 2)))
+                            (not (contains? #{"index" "none" "token"} (str (nth a 2)))))
+                     "mlir::FloatAttr" "mlir::IntegerAttr")
+               float "mlir::FloatAttr"
+               str "mlir::StringAttr"
+               sym "mlir::SymbolRefAttr"
+               (dense dense-typed) "mlir::DenseElementsAttr"
+               dense-resource "mlir::DenseResourceElementsAttr"
+               sparse "mlir::SparseElementsAttr"
+               array "mlir::DenseArrayAttr"
+               affine-map "mlir::AffineMapAttr"
+               affine-set "mlir::IntegerSetAttr"
+               strided "mlir::StridedLayoutAttr"
+               distinct "mlir::DistinctAttr"
+               nil)
+    :else nil))
+
+(def ^:private dense-array-elements
+  {"mlir::DenseBoolArrayAttr" 'i1 "mlir::DenseI8ArrayAttr" 'i8 "mlir::DenseI16ArrayAttr" 'i16 "mlir::DenseI32ArrayAttr" 'i32
+   "mlir::DenseI64ArrayAttr" 'i64 "mlir::DenseF32ArrayAttr" 'f32 "mlir::DenseF64ArrayAttr" 'f64})
+
+(defn- attr-isa
+  "llvm::dyn_cast<AttrT>(attr) succeeds, as far as the forms tell (the generated parse's typed parseAttribute and
+  parseCustomAttributeWithFallback, OpImplementation.h:1015-1135): true, false, or nil (no check)."
+  [a ^String cpp]
+  (let [c (strip-colons cpp)
+        ce (class-entry cpp)
+        bc (builtin-attr-class a)
+        dialect? (and (seq? a) (contains? '#{dialect-attr opaque-attr} (first a)))]
+    (cond
+      (= c "mlir::Attribute") true
+      (not (or bc dialect?)) nil
+      (and ce (not= "builtin" (:dialect ce)))
+      (cond bc false
+            (= 'dialect-attr (first a)) (when-let [fe (get (:by-mnemonic @tables) [:attr (second a) (nth a 2)])] (= fe ce))
+            :else nil)
+      dialect? (when (or (.startsWith c "mlir::Dense") (contains? #{"mlir::IntegerAttr" "mlir::FloatAttr" "mlir::StringAttr"
+                                                                      "mlir::ArrayAttr" "mlir::DictionaryAttr" "mlir::UnitAttr"
+                                                                      "mlir::TypeAttr" "mlir::SymbolRefAttr" "mlir::FlatSymbolRefAttr"
+                                                                      "mlir::BoolAttr" "mlir::AffineMapAttr" "mlir::IntegerSetAttr"} c))
+                 false)
+      (contains? #{"mlir::IntegerAttr" "mlir::FloatAttr" "mlir::StringAttr" "mlir::ArrayAttr" "mlir::DictionaryAttr" "mlir::UnitAttr"
+                   "mlir::TypeAttr" "mlir::SymbolRefAttr" "mlir::AffineMapAttr" "mlir::IntegerSetAttr" "mlir::SparseElementsAttr"
+                   "mlir::DenseResourceElementsAttr" "mlir::StridedLayoutAttr" "mlir::DistinctAttr" "mlir::DenseArrayAttr"} c)
+      (= bc c)
+      (= c "mlir::FlatSymbolRefAttr") (and (seq? a) (= 'sym (first a)) (= 2 (count a)))
+      (= c "mlir::BoolAttr") (or (boolean? a) (and (= bc "mlir::IntegerAttr") (= 'i1 (nth a 2 nil))))
+      (contains? dense-array-elements c) (and (= bc "mlir::DenseArrayAttr") (= (dense-array-elements c) (second a)))
+      (= c "mlir::DenseElementsAttr") (= bc "mlir::DenseElementsAttr")
+      (= c "mlir::ElementsAttr") (contains? #{"mlir::DenseElementsAttr" "mlir::DenseResourceElementsAttr" "mlir::SparseElementsAttr"} bc)
+      :else nil)))
+
+(defn- check-type-kind!
+  "The typed parse's check (OpImplementation.h:1310-1318): `invalid kind of type specified`, with `: expected NAME, but
+  found 'T'` when the class has a static name (a TypeDef's), at `loc`."
+  [p t ^String cpp ^long loc]
+  (let [t2 (if (and (seq? t) (= 'type-alias (first t))) (asm/type-alias-value p (second t)) t)]
+    (when (false? (type-isa t2 cpp))
+      (let [ce (class-entry cpp)]
+        (asm/emit-error p loc (str "invalid kind of type specified"
+                                   (when (:name ce) (str ": expected " (:name ce) ", but found '" (pr/type-str t2) "'"))))))))
+
+(defn- check-attr-kind!
+  "The typed parse's check (OpImplementation.h:1015-1030): `invalid kind of attribute specified` at `loc`."
+  [p a ^String cpp ^long loc]
+  (let [a2 (if (and (seq? a) (= 'attr-alias (first a))) (asm/attr-alias-value p (second a)) a)]
+    (when (false? (attr-isa a2 cpp))
+      (asm/emit-error p loc "invalid kind of attribute specified"))))
 
 (defn- has-asm-methods? "detect_has_parse_method: the class is an AttrDef or TypeDef with an assembly format." [entry]
   (and entry (or (:assembly-format entry) (some #{:has-custom-assembly-format} (:flags entry)) (:has-custom-assembly-format entry))))
@@ -893,11 +1017,23 @@
         (set-attr! env nm (asm/parse-symbol-name p)))
       :else
       (let [type (attr-build-type p entry)
+            loc (l/tstart p)
+            stc (storage-type entry)
             v (if optional
                 (parse-optional-attr-of p entry type)
-                (if (or (:qualified e) (= "::mlir::Attribute" (storage-type entry)))
+                (if (or (:qualified e) (= "::mlir::Attribute" stc))
                   (asm/parse-attribute p type)
                   (parse-custom-attr p entry type)))]
+        ;; AsmParser's typed parses (D3): the attribute of the storage class, else an error at its start; an optional one's
+        ;; (OpImplementation.h:1167) names the class, the specific overloads (ArrayAttr, StringAttr, SymbolRefAttr) check none
+        (when (some? v)
+          (if optional
+            (when-not (contains? #{"::mlir::Attribute" "::mlir::ArrayAttr" "::mlir::StringAttr" "::mlir::SymbolRefAttr"} stc)
+              (let [ce (class-entry stc)
+                    a2 (if (and (seq? v) (= 'attr-alias (first v))) (asm/attr-alias-value p (second v)) v)]
+                (when (and (:name ce) (false? (attr-isa a2 stc)))
+                  (asm/emit-error p loc (str "expected attribute of type '" (:name ce) "', but found attribute '" (pr/attr-str a2) "'")))))
+            (check-attr-kind! p v stc loc)))
         (when (some? v) (set-attr! env nm v))))))
 
 (defn- parse-type-single
@@ -905,14 +1041,18 @@
   [p e]
   (let [arg (:arg e)
         cpp (when (contains? #{:operand :result} (:k arg)) (.trim (str (:cpp-type (asm/constraint (:constraint (:entry arg)))))))]
-    (if (or (:qualified e) (l/is? p :bang) (nil? cpp))
+    (if (or (:qualified e) (nil? cpp))
       (asm/parse-type p)
-      (let [ce (class-entry cpp)]
-        (if (has-asm-methods? ce)
-          (if-let [f (asm/type-class-parser cpp)]
-            (f p)
-            (refuse p (str "the type class " (strip-colons cpp) " (" (:dialect ce) "." (:mnemonic ce) ") has no parser registered")))
-          (asm/parse-type p))))))
+      (let [ce (class-entry cpp)
+            loc (l/tstart p)
+            t (if (and (has-asm-methods? ce) (not (l/is? p :bang)))
+                (if-let [f (asm/type-class-parser cpp)]
+                  (f p)
+                  (refuse p (str "the type class " (strip-colons cpp) " (" (:dialect ce) "." (:mnemonic ce) ") has no parser registered")))
+                (asm/parse-type p))]
+        ;; parseCustomTypeWithFallback<CppT> / parseType<CppT>: the type of the class, else an error at its start (D3)
+        (check-type-kind! p t cpp loc)
+        t))))
 
 (defn- parse-type-el [p env e]
   (let [arg (:arg e) ln (type-list-name arg)]
@@ -1098,10 +1238,13 @@
     :successor (if (variadic? (:entry e))
                  (parse-successor-list p (env-list env [:succ (:name e)]))
                  (.add (env-list env [:succ (:name e)]) (asm/parse-successor p)))
-    :attr-dict (asm/add-attributes! state (if (:kw e) (asm/parse-optional-attr-dict-with-keyword p) (asm/parse-optional-attr-dict p)))
+    :attr-dict (do (asm/note-attr-dict! state (l/tstart p))
+                   (asm/add-attributes! state (if (:kw e) (asm/parse-optional-attr-dict-with-keyword p) (asm/parse-optional-attr-dict p))))
     ;; Op::parseProperties: genericParseProperties, then setPropertiesFromParsedAttr: a property or attribute the format
     ;; does not bind, from the dictionary (a property converted from its attribute and back, as getPropertiesAsAttr gives it)
-    :prop-dict (when (asm/parse-optional-less p)
+    :prop-dict (when (l/is? p :less)
+                 (asm/note-prop-dict! state (l/tstart p))
+                 (asm/parse-optional-less p)
                  (let [a (asm/parse-attribute p)
                        def (:def fmt)
                        nm-of (fn [k] (if (keyword? k) (name k) (str k)))
@@ -1130,8 +1273,12 @@
     :regions (parse-region-list p fmt (env-list env "fullRegions"))
     :successors (parse-successor-list p (env-list env "fullSuccessors"))
     :type (parse-type-el p env e)
-    :functional-type (let [t (asm/parse-type p)]
-                       (when-not (and (seq? t) (= 'fn (first t))) (asm/emit-error p (asm/get-current-location p) "invalid kind of type specified"))
+    :functional-type (let [loc (l/tstart p)
+                           t (asm/parse-type p)
+                           t (if (and (seq? t) (= 'type-alias (first t))) (or (asm/type-alias-value p (second t)) t) t)]
+                       ;; parseType<FunctionType> (OpImplementation.h:1300): at the type's start, with FunctionType's name
+                       (when-not (and (seq? t) (= 'fn (first t)))
+                         (asm/emit-error p loc (str "invalid kind of type specified: expected builtin.function, but found '" (pr/type-str t) "'")))
                        (.addAll (env-list env [:types (type-list-name (:ins e))]) (second t))
                        (.addAll (env-list env [:types (type-list-name (:outs e))]) (nth t 2)))
     (refuse p (str "the element " (name (:k e))))))

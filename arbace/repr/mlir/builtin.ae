@@ -8,7 +8,8 @@
   says. A dialect attribute or type (`#d.x<...>`, `!d<...>`) is kept as MLIR's OpaqueAttr and OpaqueType hold an
   unregistered dialect's: its dialect and its data, the balanced body's text."
   (:require [arbace.repr.mlir.lex :as l]
-            [arbace.repr.mlir.affine :as affine]))
+            [arbace.repr.mlir.affine :as affine]
+            [arbace.repr.mlir.print :as p]))
 
 (set! *warn-on-reflection* true)
 
@@ -18,6 +19,32 @@
   lexer reset to the symbol's data, as parseExtendedAttr/parseExtendedType call Dialect::parseAttribute/parseType; returns
   the value's form, or nil when no parser is registered for the dialect (the opaque form stays)."}
   dialect-hook (atom nil))
+
+(defonce ^{:doc "Whether mlir-opt registers the dialect `d` (arbace.repr.mlir.asm sets it when it loads): (f d) -> boolean;
+  nil: every dialect counts as registered."}
+  registered-dialect-hook (atom nil))
+
+(def ^:dynamic *allow-unregistered-dialect*
+  "MLIRContext::allowsUnregisteredDialects (mlir-opt's -allow-unregistered-dialect): when false, a dialect symbol of a
+  dialect mlir-opt does not register fails OpaqueAttr::verify / OpaqueType::verify as the reader builds it. True by
+  default (the reader keeps such symbols opaque); a caller that knows the run's options binds it."
+  true)
+
+(defn- check-opaque!
+  "OpaqueAttr::verify (BuiltinAttributes.cpp:432) and OpaqueType::verify (BuiltinTypes.cpp:314) through getChecked, at
+  `loc`: an unregistered dialect's symbol when the context does not allow them."
+  [st what ^String dialect ^String data t ^long loc]
+  (when-not *allow-unregistered-dialect*
+    (when-let [h @registered-dialect-hook]
+      (when-not (h dialect)
+        (l/fail! st (if (= what :attr)
+                      (str "#\"" dialect "\"<\"" data "\"> : '" (if t (p/type-str t) "none") "'"
+                           " attribute created with unregistered dialect. If this is intended, please call"
+                           " allowUnregisteredDialects() on the MLIRContext, or use -allow-unregistered-dialect with the MLIR opt tool used")
+                      (str "`!\"" dialect "\"<\"" data "\">` type created with unregistered dialect. If this is intended, please"
+                           " call allowUnregisteredDialects() on the MLIRContext, or use -allow-unregistered-dialect with the"
+                           " MLIR opt tool used"))
+                 loc)))))
 
 (def scalar-types
   "The builtin types a keyword spells, the integer types aside."
@@ -71,6 +98,9 @@
                              v (do (l/reset-at! st data-start) (hook st what dialect data-start t))]
                          (l/reset-at! st cur) (l/set-prev-end! st pe)
                          v))]
+          (when-not custom
+            ;; parseExtendedSymbol's loc: the symbol data's start in the pretty form, else the `#`/`!` token's
+            (check-opaque! st what dialect data t (if pretty data-start start)))
           (cond custom custom
                 (= what :attr) (if t (list 'opaque-attr dialect data t) (list 'opaque-attr dialect data))
                 :else (list 'opaque-type dialect data))))))))
@@ -261,7 +291,8 @@
   (let [r (typed 'int v st type)
         t (nth r 2 nil)]
     (when (and (contains? float-types t) (not (string? v)))
-      (l/fail! st "unexpected decimal integer literal for a floating point value" pos))
+      (l/fail! st "unexpected decimal integer literal for a floating point value" pos
+               [[pos "add a trailing dot to make the literal a float"]]))
     (check-int-range! st v neg (or t 'i64) pos)
     r))
 
@@ -308,6 +339,70 @@
   (when (and (seq? t) (#{'tensor 'vector 'memref} (first t)) (vector? (second t)))
     (mapv #(if (vector? %) (first %) %) (second t))))
 
+(defn- resolve-type-alias [st t]
+  (if (and (seq? t) (= 'type-alias (first t))) (or (.get (l/type-alias-values st) (second t)) t) t))
+
+(defn- resolve-attr-alias [st a]
+  (if (and (seq? a) (= 'attr-alias (first a))) (or (.get (l/attr-alias-values st) (second a)) a) a))
+
+(defn- dense-element-ok?
+  "DenseElementTypeInterface::convertFromAttribute's test for a builtin element type `et` (BuiltinTypes.cpp:142, :166,
+  BuiltinTypeInterfaces.cpp:42, :81): an integer or index type takes an IntegerAttr of that type, a float type a FloatAttr of
+  it, a complex type a two-element array of its element's; true, false, or nil (a dialect element type: not checked)."
+  [st et a]
+  (let [a (resolve-attr-alias st a)
+        et (resolve-type-alias st et)
+        attr-type (fn [h] (cond (and (seq? a) (= h (first a))) (nth a 2 (if (= h 'int) 'i64 'f64))
+                                (and (= h 'int) (boolean? a)) 'i1
+                                :else ::none))]
+    (cond
+      (or (int-type et) (= 'index et))
+      (and (not (contains? float-types (attr-type 'int))) (= et (attr-type 'int)))
+      (contains? float-types et)
+      (or (= et (attr-type 'float)) (and (= et (attr-type 'int)) (seq? a) (string? (second a))))
+      (and (seq? et) (= 'complex (first et)))
+      (when (vector? a)
+        (and (= 2 (count a)) (let [x (dense-element-ok? st (second et) (a 0)) y (dense-element-ok? st (second et) (a 1))]
+                               (if (or (nil? x) (nil? y)) nil (and x y)))))
+      :else nil)))
+
+(defn- literal-shape
+  "TensorLiteralParser::getShape: the nesting of a literal's lists, [] for a splat."
+  [x]
+  (if (vector? x) (into [(count x)] (if (seq x) (literal-shape (first x)) [])) []))
+
+(defn- check-sparse!
+  "getChecked<SparseElementsAttr>'s SparseElementsAttr::verify (BuiltinAttributes.cpp:1594) at the `sparse` keyword, for a
+  static builtin shaped type and integer indices (else not checked): the values 1-d, the shapes of the indices and values
+  literals against the type's (AttributeParser.cpp:1215-1233 makes them), each index within the shape."
+  [st ^long loc ind vals t]
+  (let [shape (when (and (seq? t) (contains? '#{tensor vector} (first t)) (vector? (second t)) (not-any? #(= '? %) (second t)))
+                (shape-of t))
+        flat (fn flat [x] (if (vector? x) (mapcat flat x) [x]))
+        idx (flat ind)]
+    (when (and shape (every? #(instance? Long %) idx))
+      (let [rank (count shape)
+            ishape (let [s (literal-shape ind)] (if (empty? s) [1 rank] s))
+            vshape (let [s (literal-shape vals)] (if (empty? s) [(first ishape)] s))
+            dims (fn [s] (apply str (interpose ", " s)))
+            shape-error #(l/fail! st (str "expected shape ([" (dims shape) "]); inferred shape of indices literal (["
+                                          (dims ishape) "]); inferred shape of values literal ([" (dims vshape) "])") loc)]
+        (when-not (= 1 (count vshape)) (l/fail! st "expected 1-d tensor for sparse element values" loc))
+        (cond (= 2 (count ishape)) (when-not (= (ishape 1) rank) (shape-error))
+              (or (not= 1 (count ishape)) (not= 1 rank)) (shape-error))
+        (when-not (= (first ishape) (first vshape)) (shape-error))
+        (let [valid? (fn [index] (and (= rank (count index))
+                                      (every? (fn [[i d]] (and (<= 0 (long i)) (< (long i) (long d)))) (map vector index shape))))
+              bad! (fn [n index] (l/fail! st (str "sparse index #" n " is not contained within the value shape, with index=["
+                                                  (apply str (interpose ", " (map #(Long/toUnsignedString (long %)) index)))
+                                                  "], and type='" (p/type-str t) "'")
+                                          loc))]
+          (if (empty? (literal-shape ind))
+            (let [index (vec (repeat rank (first idx)))] (when-not (valid? index) (bad! 0 index)))
+            (doseq [i (range (first ishape))
+                    :let [index (vec (take rank (drop (* i rank) idx)))]]
+              (when-not (valid? index) (bad! i index)))))))))
+
 (defn- parse-dense [st type]
   (l/consume! st)
   (l/expect! st :less "expected '<' after 'dense'")
@@ -315,17 +410,30 @@
     ;; parseDenseElementsAttrTyped: dense<TYPE : ELEMENTS>, the elements attributes nested by the type's shape
     (let [tpos (l/tstart st)
           t (parse-type st)
-          shape (or (shape-of t) (l/fail! st "repr/mlir: a type-first dense literal's type is not a builtin shaped type (its shape is unknown)" tpos))]
+          rt (resolve-type-alias st t)
+          builtin-shaped (and (seq? rt) (contains? '#{tensor vector memref} (first rt)))
+          _ (when (and (not builtin-shaped) (or (symbol? rt) (and (seq? rt) (contains? '#{fn complex tuple} (first rt)))))
+              ;; a builtin type that is no ShapedType (AttributeParser.cpp:980)
+              (l/fail! st "expected a shaped type for dense elements" tpos))
+          _ (when (and builtin-shaped (or (not (vector? (second rt))) (some #(= '? %) (second rt))))
+              (l/fail! st "dense elements type must have static shape" tpos))
+          shape (or (shape-of rt) (l/fail! st "repr/mlir: a type-first dense literal's type is not a builtin shaped type (its shape is unknown)" tpos))
+          et (nth rt 2 nil)
+          element (fn []
+                    (let [a (parse-attr st)]
+                      ;; AttributeParser.cpp:1010: Parser::emitError at the token after the element
+                      (when (false? (dense-element-ok? st et a)) (l/fail! st "incompatible attribute for element type"))
+                      a))]
       (l/expect! st :colon "expected ':' after type in dense attribute")
       (let [elems (letfn [(by [dims]
                             (if (empty? dims)
-                              (parse-attr st)
+                              (element)
                               (let [xs (l/comma-list st :lsquare :rsquare "" #(by (rest dims)))]
                                 (when-not (= (count xs) (first dims))
                                   (l/fail! st (str "expected " (first dims) " elements in dimension, got " (count xs))))
                                 xs)))]
                     (if-not (l/is? st :lsquare)
-                      (parse-attr st)
+                      (element)
                       (if (empty? shape) (l/fail! st "expected single element for scalar type, got list") (by shape))))]
         (l/expect! st :greater "expected '>' to close dense attribute")
         (list 'dense-typed t elems)))
@@ -427,15 +535,18 @@
             "loc" (do (l/consume! st)
                       (l/expect! st :lparen "expected '(' in inline location")
                       (let [x (parse-location st)] (l/expect! st :rparen "expected ')' in inline location") (list 'loc x)))
-            "sparse" (do (l/consume! st)
-                         (l/expect! st :less "Expected '<' after 'sparse'")
-                         (if (l/consume-if! st :greater)
-                           (list 'sparse nil nil (elements-type st type))
-                           (let [ind (tensor-literal st false)
-                                 _ (l/expect! st :comma "expected ','")
-                                 vals (tensor-literal st true)]
-                             (l/expect! st :greater "expected '>'")
-                             (list 'sparse ind vals (elements-type st type)))))
+            "sparse" (let [loc (l/tstart st)]
+                       (l/consume! st)
+                       (l/expect! st :less "Expected '<' after 'sparse'")
+                       (if (l/consume-if! st :greater)
+                         (list 'sparse nil nil (elements-type st type))
+                         (let [ind (tensor-literal st false)
+                               _ (l/expect! st :comma "expected ','")
+                               vals (tensor-literal st true)]
+                           (l/expect! st :greater "expected '>'")
+                           (let [t (elements-type st type)]
+                             (check-sparse! st loc ind vals (resolve-type-alias st t))
+                             (list 'sparse ind vals t)))))
             "strided" (parse-strided st)
             "distinct" (do (l/consume! st)
                            (l/expect! st :lsquare "expected '[' after 'distinct'")
