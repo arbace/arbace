@@ -3,8 +3,10 @@
   mlir/test/lib/Dialect/Test/TestTypes.cpp: TestDialect::parseType/printType (the generated dispatch, then the recursive
   `test_rec<NAME, BODY>`, its body a test type without the prefix; the dynamic types are C++'s, not ported),
   TestRecursiveAliasType::parse/print (`test_rec_alias<NAME, TYPE>`) and TestAttributes.cpp's custom directives
-  ConditionalAlias, CustomStructAttr and CustomOptStructFieldAttr."
+  ConditionalAlias, CustomStructAttr, CustomOptStructFieldAttr and CustomFloatAttr (the value's spelling kept, as builtin's
+  float forms keep it), and TestTypes.cpp's TestIntegerType::parse/print (`!test.int<signed, 8>`)."
   (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.print :as pr]))
 
@@ -72,3 +74,31 @@
            (.append sb (if (and (vector? v) (= 1 (count v)) (seq? (first v)) (= 'int (ffirst v)))
                          (str (second (first v)))
                          (a/attr-text v))))})
+
+(a/register-directive!
+ "test.CustomFloatAttr"
+ ;; parseCustomFloatAttr / printCustomFloatAttr: `"float" : 2.0`, the type string float, double or fp80
+ {:parse (fn [p _]
+           (let [ts (a/parse-string p)]
+             (a/parse-punct p :colon)
+             (when-not (#{"float" "double" "fp80"} ts)
+               (a/emit-error! p "unknown float type, expected 'float', 'double' or 'fp80'" (a/cur p)))
+             [ts (list 'float (asm/parse-float p ({"float" 'f32 "double" 'f64 "fp80" 'f80} ts)))]))
+  :print (fn [^StringBuilder sb [ts v]] (.append sb (str (pr/quoted ts) " : " (second v))))})
+
+(def ^:private signedness
+  ;; parseSignedness (equals_insensitive) / printSignedness
+  {"u" "unsigned" "unsigned" "unsigned" "s" "signed" "signed" "signed" "n" "none" "none" "none"})
+
+(a/register-def!
+ "test" :type "int"
+ {:parse (fn [p _]
+           (a/parse-punct p :less)
+           (let [loc (a/cur p)
+                 s (get signedness (.toLowerCase ^String (a/parse-keyword p)))]
+             (when-not s (a/emit-error! p "expected signed, unsigned, or none" loc))
+             (a/parse-punct p :comma)
+             (let [w (a/parse-integer p "int")]
+               (a/parse-punct p :greater)
+               (list 'dialect-type "test" "int" {:signedness s :width w}))))
+  :print (fn [t] (let [m (nth t 3)] (str "<" (:signedness m) ", " (:width m) ">")))})
