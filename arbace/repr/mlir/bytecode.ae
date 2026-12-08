@@ -26,8 +26,8 @@
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-read :as br]
             [arbace.repr.mlir.bytecode-write :as bw]
-            [arbace.repr.mlir.asmprinter :as ap]
             [arbace.filecheck :as fc]
+            [arbace.mlir.lit.tools :as lt]
             [arbace.string :as str])
   (:import [java.util.concurrent Executors Callable Future TimeUnit]))
 
@@ -270,6 +270,96 @@
       (or (walk a b) "the forms"))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; use-list orders (DECISION 633-L16, doc/mlir/BYTECODE.md §14)
+
+(defn use-orders
+  "The in-memory use-lists of every value of two uses or more: {[:op OID RESULT]|[:block BID ARGUMENT] [[owner-oid
+  operand] ...]}, each head first. With no layer, as mlir-opt's text parser leaves them (forms read from text:
+  arbace.repr.mlir.bytecode-write/parse-orders); with the layer of a bytecode read, as MLIR's bytecode reader leaves them
+  (file-orders: sortUseListOrder over the file's orders); a value whose order is not a permutation maps to :invalid."
+  [forms layer]
+  (binding [bw/*ranges* (set (:ranges layer))]
+    (let [ir (bw/build-ir (bw/root-form (bw/resolve-aliases forms)))]
+      (bw/orders-by-key ir (if layer (bw/file-orders ir (:uselists layer)) (bw/parse-orders ir))))))
+
+(defn printer-orders
+  "The same use-lists as P3's -mlir-print-value-users prints them (arbace.repr.mlir.asmprinter's use-lists: the parser's rule
+  applied to the forms, names resolved by scope), keyed as use-orders keys them (ops and blocks numbered in pre-order as the
+  writer numbers them): a second derivation of the parse's order, the writer's model checked against it value for value."
+  [forms]
+  (let [root (bw/root-form (bw/resolve-aliases forms))
+        oids (java.util.IdentityHashMap.) bids (java.util.IdentityHashMap.)
+        n (long-array 2)
+        regions (fn [op] (:regions (apply hash-map (drop 4 op))))]
+    ((fn walk [op]
+       (.put oids op (aget n 0)) (aset n 0 (inc (aget n 0)))
+       (doseq [r (regions op) blk (rest r)]
+         (.put bids blk (aget n 1)) (aset n 1 (inc (aget n 1)))
+         (doseq [o (drop 3 blk)] (walk o))))
+     root)
+    (let [[^java.util.IdentityHashMap res ^java.util.IdentityHashMap args] (@#'ap/use-lists root)
+          out (fn [kind ^java.util.IdentityHashMap ids ^java.util.IdentityHashMap m]
+                (for [[obj ^java.util.HashMap h] m [idx l] h :when (> (count l) 1)]
+                  [[kind (.get ids obj) (long idx)] (mapv (fn [[u i]] [(.get oids u) (long i)]) l)]))]
+      (into (sorted-map) (concat (out :op oids res) (out :block bids args))))))
+
+(def ^:private orders-seen
+  "The text check's count of the passing sections whose bytes carry use-list orders, and of the values ordered in them."
+  [(java.util.concurrent.atomic.AtomicLong.) (java.util.concurrent.atomic.AtomicLong.)])
+
+(defn orders-difference
+  "Where two use-orders maps differ: nil, or `N of M values (first KEY: A against B)`."
+  [a b]
+  (let [ks (distinct (concat (keys a) (keys b)))
+        bad (filterv #(not= (get a %) (get b %)) ks)]
+    (when (seq bad)
+      (let [k (first bad)]
+        (str (count bad) " of " (count ks) " values (first " (pr-str k) ": " (pr-str (get a k)) " against " (pr-str (get b k)) ")")))))
+
+(defn- minstd-shuffle
+  "A permutation of (range n) by Fisher-Yates over minstd_rand0 (16807 x mod 2^31-1), state in `st` (a long-array): the
+  simulated -test-verify-uselistorder's own (its verdict does not depend on which permutation; libstdc++'s std::shuffle
+  is not ported)."
+  [^longs st ^long n]
+  (let [a (long-array (range n))]
+    (loop [i (dec n)]
+      (when (pos? i)
+        (aset st 0 (mod (* 16807 (aget st 0)) 2147483647))
+        (let [j (mod (aget st 0) (inc i)) t (aget a i)]
+          (aset a i (aget a (int j))) (aset a (int j) t))
+        (recur (dec i))))
+    (vec a)))
+
+(defn shuffled-orders
+  "The parse's use-lists of every value of two uses or more (use-orders), each shuffled as shuffleUseList does (the use
+  at position i to position p[i]) by minstd-shuffle seeded `seed`, the values in their keys' order."
+  [forms ^long seed]
+  (let [st (long-array [(let [x (mod seed 2147483647)] (if (zero? x) 1 x))])]
+    (into (sorted-map) (for [[k l] (use-orders forms nil)]
+                         (let [p (minstd-shuffle st (count l)) a (object-array (count l))]
+                           (doseq [[i x] (map-indexed vector l)] (aset a (int (nth p i)) x))
+                           [k (vec a)])))))
+
+(defn verify-uselistorder
+  "mlir-opt's -test-verify-uselistorder (test/lib/IR/TestUseListOrders.cpp) on a section's forms: every value of two uses
+  or more has its in-memory use-list (the parse's) shuffled (shuffleUseList: the use at position i to position p[i], p
+  minstd-shuffle's, seeded by rng-seed, default 1), the module written at version 3 and read back (when that round trip
+  fails, the pass fails unless the original's round trip at version 2 fails too: then it does nothing), and each value's
+  use-list read back must be the shuffled one. nil, or the pass's error."
+  [forms ^long seed]
+  (let [shuffled (shuffled-orders forms seed)
+        w (write-bc forms nil {:version 3 :memory-orders shuffled})
+        back (when (:bytes w) (read-bc (:bytes w) {:allow-unregistered true}))
+        ;; doRoundtripToBytecode at version 2 of the original module: written and read back
+        v2-ok? (fn [] (let [w2 (write-bc forms nil {:version 2})]
+                        (boolean (and (:bytes w2) (not (:error (read-bc (:bytes w2) {:allow-unregistered true})))))))]
+    (if (or (nil? back) (:error back))
+      (when (v2-ok?) (str "the round trip at version 3 fails: " (or (:error w) (:error back))))
+      (let [got (use-orders (:forms back) (:layer back))]
+        (when-let [k (first (filter #(not= (get shuffled %) (get got %)) (sort (keys shuffled))))]
+          (str "found use-list order mismatch for value " (pr-str k)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the .ae text of a bytecode file
 
 (defn ae-text
@@ -314,9 +404,18 @@
             tw (when-not print-r (write-bc (:forms back) (:layer r) {}))
             text-r (when tw (cond (:error tw) (str "text-bytes: write error: " (:error tw))
                                   (first-diff bs (:bytes tw)) (str "text-bytes: differ at " (first-diff bs (:bytes tw)))))
-            reasons (remove nil? [bytes-r print-r text-r])]
+            ;; 633-L16: the file's use-lists (sortUseListOrder over its orders) are the parse's of its forms (the pin's files
+            ;; were written by mlir-opt straight from a text)
+            v (:version (:layer r))
+            [parse-u file-u] (when (and v (>= (long v) io/k-use-list-ordering))
+                               [(use-orders (:forms r) nil) (use-orders (:forms r) (:layer r))])
+            uses-r (when-let [d (when file-u (orders-difference parse-u file-u))]
+                     (str "use-lists: the parse's differ from the file's: " d))
+            reasons (remove nil? [bytes-r print-r text-r uses-r])]
         {:row [id (if (empty? reasons) :pass :fail) (str/join "; " reasons)]
-         :read r}))))
+         :read r
+         :uses (when file-u {:values (count (distinct (concat (keys parse-u) (keys file-u))))
+                             :ordered (count (:uselists (:layer r)))})}))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; lit's RUN lines, with mlir-opt simulated
@@ -377,7 +476,9 @@
 
 (def ^:private known-opts
   #{"allow-unregistered-dialect" "emit-bytecode" "emit-bytecode-version" "emit-bytecode-producer" "mlir-print-local-scope"
-    "o" "split-input-file" "elide-resource-data-from-bytecode" "verify-roundtrip" "mlir-print-op-generic"})
+    "o" "split-input-file" "elide-resource-data-from-bytecode" "verify-roundtrip" "mlir-print-op-generic"
+    ;; L7 (633-L16): the use-list orders' test pass, and -verify-diagnostics over a text that expects none
+    "test-verify-uselistorder" "verify-diagnostics"})
 
 (defn- read-input
   "mlir-opt's input: the bytes (a file of the pin, or one the pipeline wrote) or stdin."
@@ -409,6 +510,10 @@
     (if bad
       {:unsupported (str "-" bad)}
       (let [bs (read-input input fs stdin)
+            _ (when (and (has-flag? args "verify-diagnostics") (re-find #"expected-(error|warning|note|remark)" (latin1 bs)))
+                (throw (ex-info "unsupported" {::unsupported "-verify-diagnostics (a text with expected diagnostics)"})))
+            uv (when (some #(re-find #"^--?test-verify-uselistorder" %) args)
+                 (Long/parseLong (or (second (re-find #"rng-seed=(\d+)" (or (arg-of args "test-verify-uselistorder") ""))) "1")))
             unreg (has-flag? args "allow-unregistered-dialect")
             emit (has-flag? args "emit-bytecode")
             wopts (cond-> {}
@@ -430,10 +535,12 @@
             results (mapv (fn [sec]
                             ;; MlirOptMain.cpp's performActions: the round trip verified after the parse, then the output as
                             ;; without it (L2: it printed nothing before, the RUN lines checked then not reading it)
-                            (let [v (when (and (not (:diag sec)) (has-flag? args "verify-roundtrip")) (verify-roundtrip (:forms sec)))]
+                            (let [v (when (and (not (:diag sec)) (has-flag? args "verify-roundtrip")) (verify-roundtrip (:forms sec)))
+                                  ue (when (and uv (not (:diag sec))) (verify-uselistorder (:forms sec) uv))]
                             (cond
                               (:diag sec) sec
                               (and v (not (:ok v))) {:diag (str fname ":0:0: error: " (:why v) "\n")}
+                              ue {:diag (str fname ":0:0: error: " ue "\n")}
                               ;; what mlir-opt holds in memory of a bytecode input: its use-list orders and its ranges; the
                               ;; version, the producer and the dialects' versions are the writer's config, not the input's
                               emit (let [w (write-bc (:forms sec) (when (bytecode? bs) (select-keys (:layer sec) [:uselists :ranges])) wopts)]
@@ -478,16 +585,22 @@
                 b (binding [bw/*ranges* (set (:ranges (:layer back)))] (normal-form (first (filter op? (:forms back))) true))]
             (if (= a b) {:ok true} {:ok false :why (str "bytecode roundtrip: " (first-difference a b))})))))))
 
-(defn- llvm-strings
-  "llvm-strings' default output: each run of at least 4 printable ASCII characters, a line each."
-  ^String [^bytes bs]
-  (let [sb (StringBuilder.) cur (StringBuilder.)
-        flush! (fn [] (when (>= (.length cur) 4) (.append sb (.toString cur)) (.append sb "\n")) (.setLength cur 0))]
-    (doseq [b bs]
-      (let [c (bit-and 0xff (long b))]
-        (if (or (<= 32 c 126) (= c 9)) (.append cur (char c)) (flush!))))
-    (flush!)
-    (.toString sb)))
+(defn- lit-tool
+  "A stage run by P3's port in arbace.mlir.lit.tools (cmp, llvm-strings; L7): `f` called as lit's shell calls it, a file the
+  pipeline wrote (`fs`, not on disk) given as `-` with its bytes on stdin. {:unsupported WHAT} when two such files, or one
+  and a piped stdin, are named, or the port refuses the form."
+  [f words fs ^bytes stdin test-path]
+  (let [mem (filterv #(contains? fs %) (rest words))
+        piped (pos? (alength stdin))]
+    (if (or (> (count mem) 1) (and (seq mem) piped))
+      {:unsupported (str (first words) " of " (count mem) " files the pipeline wrote" (when piped " and a piped stdin"))}
+      (try
+        (let [r (f {:stdin (if (seq mem) (get fs (first mem)) stdin)
+                    :cwd (.getParent (java.io.File. ^String test-path))}
+                   (mapv #(if (= % (first mem)) "-" %) words))]
+          {:exit (:exit r) :out (:stdout r) :err (latin1 (:stderr r)) :fs fs})
+        (catch arbace.lang.ExceptionInfo e
+          (if-let [w (:refused (ex-data e))] {:unsupported w} (throw e)))))))
 
 (def ^:dynamic *trace* "When true, each stage's words, exit, output and errors are printed (bin/repr-mlir bytecode check runs --trace)." false)
 
@@ -507,15 +620,19 @@
   [words fs ^bytes stdin test-path]
   (let [[cmd & args] words]
     (case cmd
-      "mlir-opt" (mlir-opt (vec args) fs stdin)
+      "mlir-opt" (try (mlir-opt (vec args) fs stdin)
+                      (catch arbace.lang.ExceptionInfo e
+                        (if-let [u (::unsupported (ex-data e))] {:unsupported u} (throw e))))
       "FileCheck" (let [r (fc/run (vec args) {:stdin (latin1 stdin)})]
                     (keep-filecheck! args stdin (:exit r) test-path)
                     {:exit (:exit r) :out (latin1-bytes (str (:stdout r))) :err (str (:stderr r)) :fs fs})
-      ("cmp" "diff") (let [[a b] (remove #(.startsWith ^String % "-") args)
-                           ga (read-input a fs nil) gb (read-input b fs nil)
-                           same (and ga gb (java.util.Arrays/equals ^bytes ga ^bytes gb))]
-                       {:exit (if same 0 1) :out (byte-array 0) :err (if same "" (str cmd ": " a " " b " differ\n")) :fs fs})
-      "llvm-strings" {:exit 0 :out (latin1-bytes (llvm-strings stdin)) :err "" :fs fs}
+      ;; cmp and llvm-strings: P3's ports (L7)
+      "cmp" (lit-tool lt/tool-cmp words fs stdin test-path)
+      "llvm-strings" (lit-tool lt/tool-llvm-strings words fs stdin test-path)
+      "diff" (let [[a b] (remove #(.startsWith ^String % "-") args)
+                   ga (read-input a fs nil) gb (read-input b fs nil)
+                   same (and ga gb (java.util.Arrays/equals ^bytes ga ^bytes gb))]
+               {:exit (if same 0 1) :out (byte-array 0) :err (if same "" (str cmd ": " a " " b " differ\n")) :fs fs})
       {:unsupported cmd})))
 
 (defn run-command
@@ -645,6 +762,15 @@
         (let [root (bw/root-form (bw/resolve-aliases (:forms r)))
               w (write-bc (:forms r) nil {:version v})]
           (cond
+            ;; DECISION 633-L17: a use of a value no definition it can see names is IR mlir-opt rejects (its parser's `use of
+            ;; undeclared SSA value name`, AsmParser/Parser.cpp's finalize, or, when a region the use cannot see defines the
+            ;; name, its verifier's `null operand found` or dominance error, IR/Verifier.cpp): no bytecode on either side
+            (= :undefined-value (:what (:refuse w)))
+            [id :rejected (str "mlir-opt rejects the text: " (:name (:refuse w))
+                               (if (:defined-elsewhere (:refuse w))
+                                 " is defined only where its use cannot see it (its verifier: a null operand or a use its definition does not dominate)"
+                                 " is never defined (its parser: use of undeclared SSA value name)")
+                               "; ours refuses too")]
             (:refuse w) [id :fail (str "refused: " (:error w))]
             (:error w) [id :fail (str "write error: " (:error w))]
             :else
@@ -657,9 +783,19 @@
                       w2 (write-bc (:forms back) (:layer back) {})]
                   (cond (not= a b) [id :fail (str "forms differ: " (first-difference a b))]
                         (resources-difference (:forms r) (:forms back)) [id :fail (str "resources differ: " (resources-difference (:forms r) (:forms back)))]
+                        ;; 633-L16: the use-lists the parse leaves, written and read back as MLIR's reader leaves them
+                        (and (>= (long (or v 6)) io/k-use-list-ordering)
+                             (orders-difference (use-orders (:forms r) nil) (use-orders (:forms back) (:layer back))))
+                        [id :fail (str "use-list orders differ: " (orders-difference (use-orders (:forms r) nil) (use-orders (:forms back) (:layer back))))]
+                        ;; the writer's model against P3's derivation of the same order (-mlir-print-value-users)
+                        (orders-difference (use-orders (:forms r) nil) (printer-orders (:forms r)))
+                        [id :fail (str "use-lists differ from the printer's: " (orders-difference (use-orders (:forms r) nil) (printer-orders (:forms r))))]
                         (:error w2) [id :fail (str "written again: " (:error w2))]
                         (first-diff (:bytes w) (:bytes w2)) [id :fail (str "written again: bytes differ at " (first-diff (:bytes w) (:bytes w2)))]
-                        :else [id :pass ""]))))))
+                        :else (do (when-let [u (seq (:uselists (:layer back)))]
+                                    (.incrementAndGet ^java.util.concurrent.atomic.AtomicLong (first orders-seen))
+                                    (.addAndGet ^java.util.concurrent.atomic.AtomicLong (second orders-seen) (reduce + 0 (map (comp count val) u))))
+                                  [id :pass ""])))))))
         (catch arbace.lang.ExceptionInfo e
           (let [d (ex-data e)]
             (if (:bc/refuse d)
@@ -709,7 +845,8 @@
        ";; run as lit runs it, mlir-opt simulated by the reader, the writer and the canonical print,\n"
        ";; FileCheck by arbace.filecheck (the line's own verdict). text/CORPUS/FILE#N (text-vN/... at version N): the section's text\n"
        ";; written to bytecode and read back to the same normal form, and written again to the same bytes (bin/repr-mlir bytecode\n"
-       ";; check). Classes in test/mlir/divergences-bytecode.edn. Written by `bin/repr-mlir bytecode roundtrip|check --record`.\n"
+       ";; check; since L7 also its use-lists, 633-L16; :rejected: a text mlir-opt rejects and our writer refuses alike, 633-L17).\n"
+       ";; Classes in test/mlir/divergences-bytecode.edn. Written by `bin/repr-mlir bytecode roundtrip|check --record`.\n"
        ";; Read with the Clojure reader.\n"))
 
 (defn write-results
@@ -736,14 +873,17 @@
         (cond
           (nil? r0) (.add fails (str "new row (not in the record): " (pr-str row)))
           (not= [r0 why0] [r why]) (.add fails (str "was " (pr-str [r0 why0]) ", now " (pr-str [r why]) ": " id))))
-      (when (and (not= :pass r) (nil? (classify classes row)))
+      (when (and (not (#{:pass :rejected} r)) (nil? (classify classes row)))
         (.add fails (str "unclassed: " (pr-str row)))))
     (vec fails)))
 
 (defn summary [rows]
   (let [by (group-by (fn [[id]] (first (str/split id #"/"))) rows)]
     (str/join "\n" (for [[k xs] (sort-by key by)]
-                     (str k ": " (count (filter #(= :pass (second %)) xs)) " of " (count xs) " pass")))))
+                     (let [rej (count (filter #(= :rejected (second %)) xs))]
+                       (str k ": " (count (filter #(= :pass (second %)) xs)) " of " (count xs) " pass"
+                            ;; 633-L17: sections mlir-opt rejects and our writer refuses alike
+                            (when (pos? rej) (str ", " rej " rejected by mlir-opt and by ours"))))))))
 
 ;; controls
 
@@ -783,6 +923,26 @@
                      r (run-command (str/replace cmd "%S/" (str (.getParent (java.io.File. (str root "/" (:input c)))) "/"))
                                     (str root "/" (:check-file c)))]
                  (if (and (not (:unsupported r)) (zero? (long (:exit r)))) :same :differs))
+    ;; 633-L17: the subject section's text-row has the result :result (:same) or another (:differs)
+    :row (let [[f i] (str/split (:subject c) #"#")
+               [r f] (if (.startsWith ^String f "samples/") [(str (repo-root) "/test/mlir") (subs f 8)] [root f])
+               row (text-row (:subject c) (second (nth (file-sections r f) (Long/parseLong i))) 6)]
+           (if (= (:result c) (second row)) :same :differs))
+    ;; 633-L16: the subject section written (its parse's use-lists, or with :change the first value of two uses or more
+    ;; reversed) and read back, its use-lists against the reference section's parse
+    :uselist (let [sec (fn [^String id] (let [[f i] (str/split id #"#")
+                                               [r f] (if (.startsWith ^String f "samples/") [(str (repo-root) "/test/mlir") (subs f 8)] [root f])]
+                                           (second (nth (file-sections r f) (Long/parseLong i)))))
+                   rs (m/read-section (sec (:subject c)))
+                   rr (m/read-section (sec (:reference c)))
+                   ;; written: the parse's, or :seed's shuffle; with :change the first value's reversed
+                   given (let [o (if (:seed c) (shuffled-orders (:forms rs) (:seed c)) (use-orders (:forms rs) nil))]
+                           (if-let [[k l] (when (:change c) (first o))] (assoc o k (vec (reverse l))) o))
+                   want (if (:reference-seed c) (shuffled-orders (:forms rr) (:reference-seed c)) (use-orders (:forms rr) nil))
+                   w (write-bc (:forms rs) nil {:version (or (:version c) 6) :memory-orders given})
+                   back (when (:bytes w) (read-bc (:bytes w) {:allow-unregistered true}))]
+               (if (and (:forms back) (nil? (orders-difference want (use-orders (:forms back) (:layer back)))))
+                 :same :differs))
     :version (let [r (read-bc (slurp-bytes (str root "/" (:subject c))) {:allow-unregistered true})
                    w (write-bc (:forms r) (:layer r) {:version (:version c)})]
                (if (:bytes w) :same :differs))
@@ -798,6 +958,8 @@
                                      bp/*broken* (if (:broken c) #{(:broken c)} bp/*broken*)
                                      bd/*broken* (if (:broken c) #{(:broken c)} bd/*broken*)
                                      bq/*broken* (if (:broken c) #{(:broken c)} bq/*broken*)
+                                     bw/*broken* (if (:broken c) #{(:broken c)} bw/*broken*)
+                                     ap/*broken* (if (:printer-broken c) #{(:printer-broken c)} ap/*broken*)
                                      *ssa-names* (if (= :read (:names c)) false *ssa-names*)
                                      ap/*broken* (if (:printer-broken c) #{(:printer-broken c)} ap/*broken*)]
                              (control-result root c))
@@ -821,7 +983,7 @@
     (println (summary rows))
     (when record (write-results results rows kinds) (println (str "recorded " (count rows) " rows into " results)))
     (let [fails (if record
-                  (vec (for [row rows :when (and (not= :pass (second row)) (nil? (classify (or (read-edn classes) []) row)))]
+                  (vec (for [row rows :when (and (not (#{:pass :rejected} (second row))) (nil? (classify (or (read-edn classes) []) row)))]
                          (str "unclassed: " (pr-str row))))
                   (judge rows results classes))
           cr (when controls (run-controls root controls))]
@@ -875,6 +1037,10 @@
                       (println (str (first row) "\t" (name (second row)) "\t" (when (:layer read) (str "v" (:version (:layer read)) " " (pr-str (:producer (:layer read)))))
                                     (when (seq (nth row 2)) (str "\t" (nth row 2))))))
                     (println (str "versions seen: " (pr-str (frequencies (keep #(get-in % [:read :layer :version]) rs)))))
+                    ;; 633-L16: the files at version 3 or more, their values of two uses or more, the ranges with orders
+                    (let [us (keep :uses rs)]
+                      (println (str "use-lists (version 3 or more): " (count us) " files, " (reduce + 0 (map :values us))
+                                    " values of two uses or more, " (reduce + 0 (map :ordered us)) " ranges with orders in the files")))
                     (finish! rows {:record (flags "--record") :results results :classes classes :kinds ["mlirbc/"]
                                    :root test-root
                                    :controls (filter #(#{:bytes :print :version} (:kind %)) (read-edn controls-path))}))
@@ -904,10 +1070,12 @@
                    rows (vec (keep identity (pmap-rows (fn [[id t]] (text-row (str pre id) t v)) secs threads)))]
                (doseq [[id r why] rows] (println (str id "\t" (name r) (when (seq why) (str "\t" why)))))
                (println (str "sections " (count secs) ", read and judged " (count rows)))
+               (println (str "use-list orders (633-L16): " (.get ^java.util.concurrent.atomic.AtomicLong (first orders-seen)) " sections passed with orders in their bytes, "
+                             (.get ^java.util.concurrent.atomic.AtomicLong (second orders-seen)) " values ordered"))
                (finish! rows {:record (flags "--record") :results results :classes classes
                               :kinds (if-let [o (arg-val more "--only")]
                                        {:pre pre :re (re-pattern o)}
                                        [(str pre corpus "/")])
                               :root test-root
-                              :controls (filter #(= :text (:kind %)) (read-edn controls-path))}))
+                              :controls (filter #(#{:text :uselist :row} (:kind %)) (read-edn controls-path))}))
       (do (binding [*out* *err*] (println (str "repr/mlir bytecode: unknown verb " verb))) (System/exit 2)))))
