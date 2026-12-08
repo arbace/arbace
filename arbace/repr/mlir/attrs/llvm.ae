@@ -260,6 +260,39 @@
     :print (fn [v] (str "{" (str/join ", " (map #(a/print-field (a/field-of "TBAAMemberAttr" "llvm") %) v)) "}"))}})
 
 ;; ---------------------------------------------------------------------------------------------------------------------
+;; LLVMAttrs.cpp: custom<ExpressionArg> (a DWARF operation's arguments; DW_OP_LLVM_convert's encodings by name)
+
+(def ^:private ate-names (into {} (for [[k v] dwarf/ate] [v k])))
+
+(a/register-directive!
+ "llvm.ExpressionArg"
+ ;; parseExpressionArg / printExpressionArg (custom<ExpressionArg>(ref($opcode), $arguments))
+ {:parse (fn [p [opcode _]]
+           (let [convert (= opcode "DW_OP_LLVM_convert")
+                 args (a/parse-comma-separated-list
+                       p :none
+                       (fn []
+                         (let [kw (when convert (a/parse-optional-keyword p))
+                               v (if kw
+                                   (let [e (long (get dwarf/ate kw 0))]
+                                     (when (zero? e) (a/emit-error! p (str "encountered unknown attribute encoding \"" kw "\"") (a/cur p)))
+                                     e)
+                                   (let [loc (a/cur p)]
+                                     (or (a/parse-optional-integer p "uint64_t") (a/emit-error! p "expected integer operand" loc))))]
+                           v)))]
+             [nil (vec args)]))
+  :print (fn [^StringBuilder sb [opcode args]]
+           ;; printExpressionArg's counter i counts the operands printed as integers only
+           (loop [xs (seq args) i 0 first-op true]
+             (when xs
+               (when-not first-op (.append sb ", "))
+               (let [v (first xs)
+                     kw (when (and (pos? i) (= opcode "DW_OP_LLVM_convert")) (get ate-names v))]
+                 (if kw
+                   (do (.append sb ^String kw) (recur (next xs) i false))
+                   (do (.append sb (str v)) (recur (next xs) (inc i) false)))))))})
+
+;; ---------------------------------------------------------------------------------------------------------------------
 ;; LLVMAttrs.cpp: ConstantRangeAttr
 
 (defn- sext-trunc

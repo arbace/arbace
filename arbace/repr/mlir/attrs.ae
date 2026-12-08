@@ -9,9 +9,11 @@
   type, for an attribute with a self type) or `(dialect-type \"D\" \"MNEMONIC\" PARAMS)`, PARAMS a map from the ODS
   parameters' names (keywords) to their values, an optional parameter absent or equal to its default left out (MLIR's
   value is the same). The dialects' C++ syntax (LLVM's types, ...) is in arbace.repr.mlir.attrs.<dialect>, registered
-  here with `register-dialect!` and `register-directive!`; each is also registered with arbace.repr.mlir.asm's registries
-  when that namespace is loaded."
+  here with `register-dialect!` and `register-directive!`, which register them with arbace.repr.mlir.asm's registries too:
+  builtin's parseExtendedAttr/parseExtendedType call the dialects' hooks there, and the two heads print through
+  register-form-printer!, so a dialect symbol reads and prints wherever builtin's reader and printer meet one."
   (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.print :as pr]
             [arbace.repr.mlir.affine :as affine]
@@ -20,7 +22,7 @@
 (set! *warn-on-reflection* true)
 
 (declare parse-attribute parse-type parse-optional-attribute parse-optional-type attr-text type-text print-def-body
-         print-stripped dialect-hook def-for-class enum-by-name parse-def)
+         print-stripped def-for-class enum-by-name parse-def parse-stripped parser-context dialect-symbol-text)
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; failures: MLIR's errors through lex's fail!, a part not ported as {:mlir/unported WHAT} (the symbol then stays opaque)
@@ -68,10 +70,11 @@
 (defn ix [] (or @idx (reset! idx (index))))
 
 (defn with-empty-format
-  "A def with parameters, no format and no C++ syntax had `assemblyFormat = \"\"` (the table leaves an empty format out;
-  AttrOrTypeDefGen.cpp's dispatch calls get() only for a def without parameters): the def with the empty format."
+  "A def with a mnemonic, parameters, no format and no C++ syntax had `assemblyFormat = \"\"` (the table leaves an empty
+  format out; AttrOrTypeDefGen.cpp's dispatch calls get() only for a def without parameters): the def with the empty format.
+  (The builtin defs have no mnemonic: builtin's parser reads them.)"
   [d]
-  (if (and d (nil? (:assembly-format d)) (not (:has-custom-assembly-format d)) (seq (:parameters d)))
+  (if (and d (:mnemonic d) (nil? (:assembly-format d)) (not (:has-custom-assembly-format d)) (seq (:parameters d)))
     (assoc d :assembly-format "")
     d))
 
@@ -371,14 +374,31 @@
 (defonce ^java.util.concurrent.ConcurrentHashMap dialects (java.util.concurrent.ConcurrentHashMap.))
 (defonce ^java.util.concurrent.ConcurrentHashMap directives (java.util.concurrent.ConcurrentHashMap.))
 
-(defn- asm-fn [sym] (try (requiring-resolve sym) (catch Throwable _ nil)))
+
+(defn note-unported!
+  "A symbol left opaque because a part of its syntax is not ported: `what` noted for the parse (unported-notes)."
+  [p what]
+  (let [m (parser-context p ::unported)] (.put m (long (.size m)) what)))
+
+(defn unported-notes "The parts not ported met by the parse `p`, in order." [p]
+  (let [m (parser-context p ::unported)] (vec (for [i (range (.size m))] (.get m i)))))
+
+(defn- guarded
+  "A dialect hook for asm's registry: a part not ported ({:mlir/unported WHAT}) noted and the symbol left opaque (nil)."
+  [f]
+  (fn [p & args]
+    (try (apply f p args)
+         (catch arbace.lang.ExceptionInfo e
+           (if-let [w (:mlir/unported (ex-data e))] (do (note-unported! p w) nil) (throw e))))))
 
 (defn register-dialect!
-  "A dialect's C++ parseAttribute/parseType hooks: {:parse-attribute (fn [p type]) :parse-type (fn [p])}, registered here
-  and with arbace.repr.mlir.asm when it is there."
+  "A dialect's C++ hooks: {:parse-attribute (fn [p type]) :parse-type (fn [p]) :print-attribute (fn [form]) :print-type
+  (fn [form]) :param-parsers {PARAM-DEF (fn [p prm])} :param-printers {PARAM-DEF (fn [v])} :defs {[KIND MNEMONIC] {:parse
+  :print}}}, merged into the dialect's; the parsers registered with arbace.repr.mlir.asm (a part not ported leaves the
+  symbol opaque)."
   [d m]
   (.put dialects d (merge (.get dialects d) m))
-  (when-let [f (asm-fn 'arbace.repr.mlir.asm/register-dialect!)] (f d (select-keys m [:parse-attribute :parse-type])))
+  (asm/register-dialect! d (into {} (for [[k f] (select-keys m [:parse-attribute :parse-type])] [k (guarded f)])))
   d)
 
 (defn register-directive!
@@ -387,83 +407,21 @@
   [nm m]
   (.put directives nm m) nm)
 
-(defn- dialect-symbol-parts
-  "parseExtendedSymbol's split of the current `#`/`!` token: nil for an alias's use, else [dialect data-start data-end
-  pretty] with the lexer past the symbol (its body included)."
-  [p]
-  (let [s (l/text p) start (l/tstart p) end (l/tend p)
-        ident (subs s (inc start) end)
-        dot (.indexOf ident ".")
-        d (if (neg? dot) ident (subs ident 0 dot))
-        trailing (and (< end (.length s)) (= \< (.charAt s (int end))))
-        pretty (>= dot 0)]
-    (when (or trailing pretty)
-      (let [body-end (when trailing (let [r (l/dialect-body-end s end)] (if (vector? r) (l/fail! p (r 2) (r 1)) r)))
-            [ds de] (if pretty [(+ start 2 dot) (or body-end end)] [(inc end) (dec (long body-end))])]
-        (l/reset-at! p (or body-end end))
-        [d ds de pretty]))))
-
-(defn- run-at
-  "The dialect parser `f` run with the lexer at `data-start` (CustomDialectAsmParser), the lexer put back after."
-  [p data-start f]
-  (let [back (l/tstart p) prev (l/prev-end p)]
-    (l/reset-at! p data-start)
-    (let [r (f)]
-      (l/reset-at! p back)
-      (l/set-prev-end! p prev)
-      r)))
-
-(defn parse-extended-attr
-  "Parser::parseExtendedAttr at a `#` token: an alias's use, a registered dialect's attribute, else the opaque form."
-  [p type]
-  (let [s (l/text p)]
-    (if-let [[d ds de] (dialect-symbol-parts p)]
-      (let [t (if (l/consume-if! p :colon) (parse-type p) type)]
-        (if-let [h (:parse-attribute (.get dialects d))]
-          (run-at p ds #(h p t))
-          (if t (list 'opaque-attr d (subs s ds de) t) (list 'opaque-attr d (subs s ds de)))))
-      (b/parse-extended p :attr))))
-
-(defn parse-extended-type
-  "Parser::parseExtendedType at a `!` token."
-  [p]
-  (let [s (l/text p)]
-    (if-let [[d ds de] (dialect-symbol-parts p)]
-      (if-let [h (:parse-type (.get dialects d))]
-        (run-at p ds #(h p))
-        (list 'opaque-type d (subs s ds de)))
-      (b/parse-extended p :type))))
-
-(defn parse-type
-  "Parser::parseType: builtin's, a dialect type through the registry."
-  [p]
-  (if (l/is? p :bang) (parse-extended-type p) (b/parse-type p)))
+(defn parse-type "Parser::parseType (builtin's, a dialect type through asm's registry)." [p] (b/parse-type p))
 
 (defn parse-optional-type [p] (when (or (l/is? p :bang) (b/type-start? p)) (parse-type p)))
 
 (defn parse-attribute
-  "Parser::parseAttribute: builtin's, a dialect attribute through the registry."
-  ([p] (parse-attribute p nil))
-  ([p type] (cond (l/is? p :hash) (parse-extended-attr p type)
-                  (l/is? p :bang) (parse-extended-type p)
-                  :else (b/parse-attr p))))
+  "Parser::parseAttribute (builtin's, a dialect attribute through asm's registry)."
+  ([p] (b/parse-attr p))
+  ([p type] (b/parse-attr p type)))
 
-(defn parse-optional-attribute [p]
-  (case (l/kind p)
-    :hash (parse-extended-attr p nil)
-    :bang (parse-extended-type p)
-    (b/parse-optional-attr p)))
+(defn parse-optional-attribute "Parser::parseOptionalAttribute." [p] (b/parse-optional-attr p))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; printing: a form's text (builtin's printers for builtin forms; these heads' printers for the dialects')
 
 (defn dialect-form? [x] (and (seq? x) (or (= 'dialect-attr (first x)) (= 'dialect-type (first x)))))
-
-(defn- contains-dialect-form? [x]
-  (cond (dialect-form? x) true
-        (or (seq? x) (vector? x)) (boolean (some contains-dialect-form? x))
-        (map? x) (boolean (some contains-dialect-form? (vals x)))
-        :else false))
 
 (defn dialect-symbol-text
   "AsmPrinter's printDialectSymbol of a form of these heads: `#d.sym`/`#d<sym>` (and ` : T` for an attribute's self type)."
@@ -478,38 +436,9 @@
     (str (pr/dialect-symbol (if (= h 'dialect-attr) "#" "!") d sym)
          (when (and (= h 'dialect-attr) (> (count form) 4)) (str " : " (type-text t))))))
 
-(defn type-text
-  "A type form's text."
-  ^String [t]
-  (cond (dialect-form? t) (dialect-symbol-text t)
-        (and (seq? t) (contains-dialect-form? t))
-        (case (first t)
-          complex (str "complex<" (type-text (second t)) ">")
-          tuple (str "tuple<" (str/join ", " (map type-text (rest t))) ">")
-          vector (let [[_ dims elt] t] (str (subs (pr/type-str (list 'vector dims 'i1)) 0 (- (count (pr/type-str (list 'vector dims 'i1))) 3)) (type-text elt) ">"))
-          fn (let [[_ ins outs] t]
-               (str "(" (str/join ", " (map type-text ins)) ") -> "
-                    (if (and (= 1 (count outs)) (not (and (seq? (first outs)) (= 'fn (ffirst outs)))))
-                      (type-text (first outs))
-                      (str "(" (str/join ", " (map type-text outs)) ")"))))
-          (unported! (str "a builtin type holding dialect types: " (first t))))
-        :else (pr/type-str t)))
+(defn type-text "A type form's text (builtin's printer; the dialect forms by their form printer)." ^String [t] (pr/type-str t))
 
-(defn attr-text
-  "An attribute form's text."
-  ^String [a]
-  (cond (dialect-form? a) (dialect-symbol-text a)
-        (vector? a) (if (some contains-dialect-form? a) (str "[" (str/join ", " (map attr-text a)) "]") (pr/attr-str a))
-        (and (seq? a) (contains-dialect-form? a))
-        (case (first a)
-          (complex tuple vector fn) (type-text a)
-          (unported! (str "a builtin attribute holding dialect symbols: " (first a))))
-        (map? a) (if (some contains-dialect-form? (vals a))
-                   (str "{" (str/join ", " (for [[k v] (sort-by (fn [[k]] (if (keyword? k) (name k) k)) a)]
-                                             (if (= v 'unit) (pr/keyword-or-string k) (str (pr/keyword-or-string k) " = " (attr-text v)))))
-                        "}")
-                   (pr/attr-str a))
-        :else (pr/attr-str a)))
+(defn attr-text "An attribute form's text (builtin's printer; the dialect forms by their form printer)." ^String [a] (pr/attr-str a))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; enums (EnumsGen.cpp, EnumAttr.td): a case's string, a bit enum's cases as strings, stringified as MLIR does
@@ -827,14 +756,28 @@
         (re-matches #"(?s)\s*\$_printer\.printStrippedAttrOrType\(\s*\$_self\s*\)\s*;?\s*" pt) :stripped
         :else :other))
 
+(defn- enum-from-parser-text
+  "An int enum the table does not hold (an anonymous instantiation, SPIR-V's SPIRV_I32Enum<...> inside its EnumAttr) read
+  back from its EnumAttrInfo parameterParser's text: the C++ class and the cases in the error message's order (a case's
+  string its symbol; the value is the string either way). nil for a bit enum's parser or another text."
+  [^String pt]
+  (when (and pt (str/includes? pt " to be one of: ") (not (str/includes? pt "parseOptionalVerticalBar"))
+             (not (str/includes? pt "parseOptionalComma")))
+    (let [[_ cpp] (re-find #"\"expected \" << \"([^\"]+)\" << \" to be one of: \"" pt)
+          tail (subs pt (+ (.indexOf pt " to be one of: ") 16))
+          cases (vec (for [[_ c] (re-seq #"<< \"([^\"]+)\"" tail) :when (not= c ", ")] c))]
+      (when (and cpp (seq cases))
+        {:kind :int :class-name (subs cpp (+ 2 (.lastIndexOf ^String cpp "::"))) :cpp-namespace (subs cpp 0 (.lastIndexOf ^String cpp "::"))
+         :cases (vec (map-indexed (fn [i c] {:string c :symbol c :value i}) cases))}))))
+
 (defn param-info
   "A parameter's parse and print kinds: {:field FLD :parser KIND :printer KIND :enum E}."
   [d prm]
   (let [k [(:def d) (:name prm)]]
     (or (.get param-cache k)
         (let [cpp (or (:storage-type prm) (:cpp-type prm))
-              e (when-let [ek (:enum prm)] (enum-by-def ek))
               pt (:parser prm)
+              e (or (when-let [ek (:enum prm)] (enum-by-def ek)) (when (:enum prm) (enum-from-parser-text pt)))
               parser (cond (nil? pt) :field
                            (and e (str/includes? pt "symbolize")) :enum-attr-param
                            (re-matches #"(?s)\s*::mlir::FieldParser<.*>::parse\(\$_parser\)\s*" pt) :field
@@ -1223,31 +1166,30 @@
         (when (seq m) (register-dialect! (:name d) m))))))
 
 (defn register-def!
-  "A def's hand-ported parse (fn [p type]) / print (fn [form] -> its body after the mnemonic) for a C++ custom format."
+  "A def's hand-ported parse (fn [p type]) / print (fn [form] -> its body after the mnemonic) for a C++ custom format (asm's
+  entries for the def, made by register-asm!, call it through parse-stripped and print-stripped)."
   [dialect kind mnemonic m]
-  (.put dialects dialect (assoc-in (or (.get dialects dialect) {}) [:defs [kind mnemonic]] m))
-  (let [df (def-of dialect kind mnemonic)]
-    (when-let [f (asm-fn (if (= kind :attr) 'arbace.repr.mlir.asm/register-attr-def! 'arbace.repr.mlir.asm/register-type-def!))]
-      (f dialect mnemonic (cond-> m df (assoc :cpp-class (str "::" (get (:dialect-ns (ix)) dialect) "::" (:cpp-class df))))))))
+  (.put dialects dialect (assoc-in (or (.get dialects dialect) {}) [:defs [kind mnemonic]] m)))
 
 (defn register-asm!
-  "The dialects' hooks and the forms' printer with arbace.repr.mlir.asm, when it is loaded."
+  "The two heads' printer (register-form-printer!) and every def with a mnemonic by its mnemonic and by its C++ class
+  (short when no other def has it, and qualified), for the op formats' parseCustomAttributeWithFallback and stripped print,
+  with arbace.repr.mlir.asm."
   []
-  (when-let [f (asm-fn 'arbace.repr.mlir.asm/register-form-printer!)]
-    (f 'dialect-attr dialect-symbol-text)
-    (f 'dialect-type dialect-symbol-text))
-  (when-let [f (asm-fn 'arbace.repr.mlir.asm/register-dialect!)]
-    (doseq [[d m] dialects] (f d (select-keys m [:parse-attribute :parse-type]))))
-  (when-let [f (asm-fn 'arbace.repr.mlir.asm/register-attr-def!)]
-    (doseq [df (:attrs-types (ods)) :when (and (= :attr (:kind df)) (:mnemonic df) (:assembly-format df))]
-      (f (:dialect df) (:mnemonic df) {:parse (fn [p type] (parse-def p df type))
-                                       :print-stripped (fn [form] (print-def-body df nil (nth form 3)))
-                                       :cpp-class (str "::" (get (:dialect-ns (ix)) (:dialect df)) "::" (:cpp-class df))})))
-  (when-let [f (asm-fn 'arbace.repr.mlir.asm/register-type-def!)]
-    (doseq [df (:attrs-types (ods)) :when (and (= :type (:kind df)) (:mnemonic df) (:assembly-format df))]
-      (f (:dialect df) (:mnemonic df) {:parse (fn [p _] (parse-def p df nil))
-                                       :print-stripped (fn [form] (print-def-body df nil (nth form 3)))
-                                       :cpp-class (str "::" (get (:dialect-ns (ix)) (:dialect df)) "::" (:cpp-class df))}))))
+  (asm/register-form-printer! 'dialect-attr dialect-symbol-text)
+  (asm/register-form-printer! 'dialect-type dialect-symbol-text)
+  (let [defs (filter #(and (:mnemonic %) (:cpp-class %) (:dialect %)) (:attrs-types (ods)))
+        shorts (frequencies (map :cpp-class defs))]
+    (doseq [df defs]
+      (let [attr (= :attr (:kind df))
+            ns (get (:dialect-ns (ix)) (:dialect df))
+            q (str (when (seq ns) (str ns "::")) (:cpp-class df))
+            m (if attr
+                {:parse (fn [p type] (parse-stripped p df type)) :print-stripped (fn [form] (print-stripped df form)) :cpp-class q}
+                {:parse (fn [p] (parse-stripped p df nil)) :print-stripped (fn [form] (print-stripped df form)) :cpp-class q})]
+        (if attr (asm/register-attr-def! (:dialect df) (:mnemonic df) m) (asm/register-type-def! (:dialect df) (:mnemonic df) m))
+        (doseq [c (cond-> [q (str "::" q)] (= 1 (shorts (:cpp-class df))) (conj (:cpp-class df)))]
+          (if attr (asm/register-attr-class! c m) (asm/register-type-class! c m)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the stripped forms of the op formats: an EnumAttrInfo attribute (OpFormatGen.cpp's genEnumAttrParser/Printer), a
@@ -1291,3 +1233,4 @@
 
 ;; the dialects of the table with the generated parsers, registered at load (the hand ports, loaded after, override)
 (register-defaults!)
+(register-asm!)

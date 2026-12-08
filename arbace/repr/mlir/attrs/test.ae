@@ -1,9 +1,12 @@
 (ns arbace.repr.mlir.attrs.test
   "The test dialect's C++ type syntax (doc/mlir/ATTRS.md; ML4, queue 633 track F), a port at llvmorg-23.1.5 of
   mlir/test/lib/Dialect/Test/TestTypes.cpp: TestDialect::parseType/printType (the generated dispatch, then the recursive
-  `test_rec<NAME, BODY>`, its body a test type without the prefix; the dynamic types are C++'s, not ported) and
-  TestRecursiveAliasType::parse/print (`test_rec_alias<NAME, TYPE>`)."
-  (:require [arbace.repr.mlir.attrs :as a]))
+  `test_rec<NAME, BODY>`, its body a test type without the prefix; the dynamic types are C++'s, not ported),
+  TestRecursiveAliasType::parse/print (`test_rec_alias<NAME, TYPE>`) and TestAttributes.cpp's custom directives
+  ConditionalAlias, CustomStructAttr and CustomOptStructFieldAttr."
+  (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as pr]))
 
 (set! *warn-on-reflection* true)
 
@@ -48,3 +51,24 @@
                                    (str "<" (:name m) (when (contains? m :body) (str ", " (a/type-text (:body m)))) ">")))})
 
 (a/register-dialect! "test" {:parse-type parse-test-type :print-type print-test-type})
+
+(a/register-directive!
+ "test.ConditionalAlias"
+ ;; parseConditionalAlias / printConditionalAlias: a keyword or string, else an attribute (an alias's use kept, printed so)
+ {:parse (fn [p _] [(or (a/parse-optional-keyword-or-string p) (a/parse-attribute p))])
+  :print (fn [^StringBuilder sb [v]] (.append sb (if (string? v) (pr/keyword-or-string v) (a/attr-text v))))})
+
+(a/register-directive!
+ "test.CustomStructAttr"
+ ;; `?` (ShapedType::kDynamic) or an integer
+ {:parse (fn [p _] [(if (l/consume-if! p :question) Long/MIN_VALUE (a/parse-integer p "int64_t"))])
+  :print (fn [^StringBuilder sb [v]] (.append sb (if (= v Long/MIN_VALUE) "?" (str v))))})
+
+(a/register-directive!
+ "test.CustomOptStructFieldAttr"
+ ;; an integer (an array of one i64), else an array attribute
+ {:parse (fn [p _] [(if-let [v (a/parse-optional-integer p "int64_t")] [(list 'int v 'i64)] (a/parse-attribute p))])
+  :print (fn [^StringBuilder sb [v]]
+           (.append sb (if (and (vector? v) (= 1 (count v)) (seq? (first v)) (= 'int (ffirst v)))
+                         (str (second (first v)))
+                         (a/attr-text v))))})
