@@ -76,17 +76,21 @@
       :no-format [(d/error-at text p "has no custom assembly form")]
       nil)))
 
+(def ods?
+  "Whether the verification runs track K's ODS half (arbace.mlir.verify's :ods; `bin/repr-mlir diag check --no-ods`: not)."
+  (atom true))
+
 (defn section-diags
   "A section read and verified as mlir-opt parses it: {:stage :read|:resolve|:verify|:container|nil|:custom :emitted [...]
-  :custom-why ...}."
+  :custom-why ... :refusals [...]}."
   [^String name ^String text ^long start ^long end opts verify?]
   (let [s (subs text (int start) (int end))]
     (try
       (let [[forms] (g/parse-section s)]
         (if (or (not verify?) (:no-verify opts))
           {:stage nil :emitted []}
-          (let [r (v/verify-forms (v/context name text start s forms opts) forms)]
-            {:stage (:stage r) :emitted (:diags r) :port-errors (:port-errors r)})))
+          (let [r (v/verify-forms (v/context name text start s forms (assoc opts :ods @ods?)) forms)]
+            {:stage (:stage r) :emitted (:diags r) :port-errors (:port-errors r) :refusals (:refusals r)})))
       (catch arbace.lang.ExceptionInfo e
         (let [x (ex-data e)]
           (cond (:mlir/error x)
@@ -119,12 +123,20 @@
           (str (:msg e) " (at " (:line e) ":" (:col e) ")")
           :else (str (:msg e) " (at " (:line e) ":" (:col e) ") / not produced: " left))))
 
+(defn- refusal-text
+  "The first refusal of the ODS half: `CLASS OP (STAGE)`."
+  ^String [refusals]
+  (let [{:keys [refused op stage]} (first refusals)]
+    (str (name refused) " " op " (" (name stage) ")")))
+
 (defn judge-one
-  "A section's row [RESULT REASON stats]."
+  "A section's row [RESULT REASON stats]. An expects section that fails after the ODS half refused an op (its first
+  diagnostic marked :after-refusal, or none) is :refused, not a verdict (633-K11: MLIR may have stopped at the refused op)."
   [^String fname ^String text ^long start ^long end kind opts verify?]
-  (let [{:keys [stage emitted custom port-errors]} (section-diags fname text start end opts verify?)
+  (let [{:keys [stage emitted custom port-errors refusals]} (section-diags fname text start end opts verify?)
         st {:stage stage :emitted (count emitted)}
-        st (if (seq port-errors) (assoc st :port-errors (count port-errors)) st)]
+        st (if (seq port-errors) (assoc st :port-errors (count port-errors)) st)
+        st (if (seq refusals) (assoc st :refusals (count refusals)) st)]
     (cond
       (= :custom stage)
       [:custom (str "custom: " (:op custom) " (" (name (:why custom)) ") at line " (:line custom)) st]
@@ -134,9 +146,10 @@
       (let [r (d/judge-section fname text start end emitted {:level (:level opts)})
             st (assoc st :expected (:expected r) :matched-first (:first-matched r))
             st (if (and (seq (:texts r)) (every? v/structural-message? (:texts r))) (assoc st :structural true) st)]
-        (if (:ok r)
-          [:pass "" st]
-          [:fail (str (if stage (name stage) "none") ": " (reason-of (:output r))) st])))))
+        (cond (:ok r) [:pass "" st]
+              (and (seq refusals) (not= kind :valid) (or (empty? emitted) (:after-refusal (first emitted))))
+              [:refused (str "refused: " (refusal-text refusals) " / " (if stage (name stage) "none") ": " (reason-of (:output r))) st]
+              :else [:fail (str (if stage (name stage) "none") ": " (reason-of (:output r))) st])))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; records, classes, controls
@@ -244,8 +257,9 @@
 ;; the run
 
 (defn -main
-  "LIST (ID FILE START END KIND CORPUS) OUT-ROWS ALL-LIST TESTDIR VERIFY RECORD PARTIAL"
-  [list-path out-path all-path test-dir verify record partial]
+  "LIST (ID FILE START END KIND CORPUS) OUT-ROWS ALL-LIST TESTDIR VERIFY RECORD PARTIAL [ODS]"
+  [list-path out-path all-path test-dir verify record partial & [ods]]
+  (reset! ods? (not= ods "no-ods"))
   (let [verify? (= verify "yes")
         record? (= record "yes")
         partial? (= partial "partial")
@@ -282,8 +296,10 @@
             read-errs (filter #(= :read (:stage (nth % 4))) rs)
             first-ok (count (filter #(:matched-first (nth % 4)) read-errs))
             ver (filter #(contains? #{:resolve :verify :container} (:stage (nth % 4))) rs)]
-        (println (str "repr-mlir diag check: " c ": " (count rs) " sections in " secs " s: " (get by :pass 0) " pass, "
-                      (get by :fail 0) " fail, " (get by :custom 0) " custom, " (get by :left 0) " left"))
+        (println (str "repr-mlir diag check: " c ": " (count rs) " sections in " secs " s: " (get by :pass 0) " pass ("
+                      (count (filter #(and (= :pass (second %)) (:refusals (nth % 4))) rs)) " with an op the ODS half refused), "
+                      (get by :fail 0) " fail, " (get by :refused 0) " refused, " (get by :custom 0) " custom, "
+                      (get by :left 0) " left" (when-not @ods? " (--no-ods: without the ODS half)")))
         (println (str "  the reader's error: " (count read-errs) " sections, its first error matched at its line with its text: " first-ok
                       "; the verifier's diagnostics: " (count ver) " sections (resolution " (get stages :resolve 0) ", verification "
                       (get stages :verify 0) ", container " (get stages :container 0) "), all matched: "
@@ -295,6 +311,7 @@
                           (count (filter #(= :pass (second %)) sr)) " pass, " (count (filter #(= :custom (second %)) sr)) " custom"))))
         (let [pe (reduce + 0 (keep #(:port-errors (nth % 4)) rs))]
           (when (pos? pe) (println (str "  the ports' verify threw in " pe " ops (counted as no message)"))))))
+    (when-not @ods? (println "repr-mlir diag check: --no-ods, the record not compared"))
     ;; the classes
     (doseq [r rows :when (and (not= :pass (second r)) (not (classify classes r)))]
       (swap! problems conj (str "unclassed: " (first r) " " (second r) " " (nth r 2))))
@@ -302,8 +319,9 @@
     (swap! problems into (structural-problems classes rows))
     (let [by (frequencies (keep #(classify classes %) rows))]
       (println (str "  classes: " (apply str (interpose ", " (for [[k n] (sort-by str by)] (str n " " (name k))))))))
-    ;; the record
-    (let [old (read-record results-path)
+    ;; the record (not with --no-ods: a measurement without the ODS half)
+    (when @ods?
+     (let [old (read-record results-path)
           ran (set (map #(nth % 3) rows))
           runm (into {} (map (fn [r] [(first r) (second r)])) rows)
           in-run? (fn [r] (if partial? (contains? runm (first r)) (contains? ran (nth r 3))))
@@ -319,7 +337,7 @@
           (let [better (count (filter (fn [[i r]] (and (not= r :pass) (= (runm i) :pass))) oldm))]
             (when (pos? better) (println (str "repr-mlir diag check: " better " recorded non-passes pass now (--record to keep them)"))))
           (doseq [[i] rows :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i)))
-          (doseq [[i] old-run :when (not (contains? runm i))] (swap! problems conj (str "recorded, not run: " i))))))
+          (doseq [[i] old-run :when (not (contains? runm i))] (swap! problems conj (str "recorded, not run: " i)))))))
     ;; the controls
     (do
       (doseq [ctl controls]

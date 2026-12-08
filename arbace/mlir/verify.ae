@@ -15,13 +15,16 @@
     mlir/lib/IR/Dominance.cpp's properlyDominatesImpl with a dominator tree of each multi-block region;
   - a registered op's invariants in OpDefinitionsGen's genTraits order: the size traits (OpTrait::impl::verifyZeroOperands
     and the rest, mlir/lib/IR/Operation.cpp), the structural traits (SingleBlock, HasParent, ParentOneOf, HasAncestor,
-    NoRegionArguments, AttrSizedOperandSegments, AttrSizedResultSegments; mlir/include/mlir/IR/OpDefinition.h), OpInvariants'
-    required attributes (`op-invariants-hook` for the constraints, MLS7's table), the other traits that verify (IsTerminator,
+    NoRegionArguments, AttrSizedOperandSegments, AttrSizedResultSegments; mlir/include/mlir/IR/OpDefinition.h), OpInvariants
+    (`op-invariants-hook`: track K's arbace.mlir.verify-ods/verify-op, the generated verifyInvariantsImpl; its refusals kept,
+    a diagnostic after one marked :after-refusal; without it the required attributes alone), the other traits that verify (IsTerminator,
     the Same* type traits, ResultsAreFloatLike, the Symbol interface's verify, mlir/include/mlir/IR/SymbolInterfaces.td and
     detail::verifySymbol), then the op's verify(): builtin.module's (mlir/lib/IR/BuiltinDialect.cpp) and the ports' (a
     registration's :verify, arbace.repr.mlir.asm/register-op!); at exit the region traits SingleBlockImplicitTerminator,
     IsIsolatedFromAbove and SymbolTable (detail::verifySymbolTable, mlir/lib/IR/SymbolTable.cpp);
-  - --no-implicit-module's container (mlir/include/mlir/Parser/Parser.h, constructContainerOpForParserIfNecessary).
+  - --no-implicit-module's container (mlir/include/mlir/Parser/Parser.h, constructContainerOpForParserIfNecessary);
+  - the parse-time ODS checks of each op as it is made, in parse order (track K's: setPropertiesFromAttr, verifyInherentAttrs,
+    a declarative format's type resolution), the first failure ending the parse.
 
   Each diagnostic is MLIR's message at MLIR's location: an op's the line and column of its name (getEncodedSourceLocation at
   the name token) or its trailing `loc(...)`; an op a custom parser built (implicit) its parent's; a block argument its name's.
@@ -30,7 +33,8 @@
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.print :as pr]
             [arbace.repr.mlir.lex :as l]
-            [arbace.mlir.corpus.split :as split])
+            [arbace.mlir.corpus.split :as split]
+            [arbace.mlir.verify-ods :as vo])
   (:import [java.util ArrayList HashMap HashSet IdentityHashMap LinkedHashMap List]))
 
 (set! *warn-on-reflection* true)
@@ -125,9 +129,10 @@
 (defn- emit!
   "Records an error at `loc` and its notes [[loc msg] ...] (a note's nil loc: the error's), in order; false."
   [c loc msg & notes]
-  (let [^ArrayList out (:diags c)]
-    (.add out (diag c :error loc msg))
-    (doseq [[nl nm] notes] (.add out (diag c :note (or nl loc) nm)))
+  (let [^ArrayList out (:diags c)
+        mark (fn [d] (if (some-> ^ArrayList (:refusals c) .isEmpty not) (assoc d :after-refusal true) d))]
+    (.add out (mark (diag c :error loc msg)))
+    (doseq [[nl nm] notes] (.add out (mark (diag c :note (or nl loc) nm))))
     false))
 
 (defn- fatal! [] (throw (ex-info "mlir parse error" {::fatal true})))
@@ -408,6 +413,24 @@
 
 (declare build-op! dense-i32-array)
 
+(defn- refused!
+  "A refusal of track K's ODS half recorded (never a pass: the diagnostics after it are marked :after-refusal)."
+  [c r stage]
+  (.add ^ArrayList (:refusals c) (assoc (select-keys r [:refused :why :op]) :stage stage)))
+
+(defn- parse-time-ods!
+  "The parse-time ODS checks of an op once its parser made it (track K's arbace.mlir.verify-ods, in its order):
+  setPropertiesFromAttr on a `<{...}>` (verify-properties-conversion), verifyInherentAttrs on the dictionary the parse
+  checks (verify-inherent-attrs), a declarative format's type resolution (verify-format-types); the first failure ends
+  the parse at the op's name; a refusal recorded and passed."
+  [c form]
+  (let [al (force (:ods-aliases c))]
+    (doseq [f [vo/verify-properties-conversion vo/verify-inherent-attrs vo/verify-format-types]]
+      (let [r (f form al)]
+        (cond (nil? r) nil
+              (:refused r) (refused! c r :parse)
+              :else (perror! c (pos-loc c (:at r)) (:message r)))))))
+
 (def ^:private late-resolving-parsers
   "The hand-written parsers (`hasCustomAssemblyFormat`) that resolve operands after their `parseRegion`, at llvmorg-23.1.5:
   NAME -> (fn [C PROPS N] the count of the first operands resolved before the regions). The others resolve theirs first
@@ -432,14 +455,23 @@
         (some #{:has-custom-assembly-format} (:flags (asm/op-def nm))) n
         :else 0))
 
+(def ^:private name-shadowing-parsers
+  "The custom parsers that parse a region with enableNameShadowing, at llvmorg-23.1.5 (parseRegionBody's
+  pushSSANameScope(isIsolatedNameScope), Parser.cpp:2310-2314: the region's names in an isolated scope, so an entry argument
+  may take an outer value's name): NAME -> the regions' indices. The only one in mlir/lib and test/lib is
+  test.isolated_region's (TestOpDefs.cpp:131). (A registration's :shadow-region-args, E2b's, is the printer's
+  SSANameState::shadowRegionArgs, which emitc.expression calls too though its parser does not shadow: not this.)"
+  {"test.isolated_region" #{0}})
+
 (defn- build-region!
-  "OperationParser::parseRegion: the region's blocks in a new name scope (none for `{}`); the entry block's named arguments
-  (a custom op's) defined first, with `region entry argument ... is already in use`."
-  [c st ir ^long oid region]
+  "OperationParser::parseRegion: the region's blocks in a new name scope (none for `{}`; an isolated one when the op's parser
+  enables name shadowing); the entry block's named arguments (a custom op's) defined first, with `region entry argument ...
+  is already in use`."
+  [c st ir ^long oid region isolated-names?]
   (let [rid (add! (:regions ir) {:op oid :blocks []})
         blks (rest region)]
     (when (seq blks)
-      (scope-push! st false)
+      (scope-push! st (boolean isolated-names?))
       (doseq [[j [_ bn args & ops]] (map-indexed vector blks)]
         (let [b (if (nil? bn) (add! (:blocks ir) {:name nil :args [] :ops []}) (define-block! st ir bn))
               named-entry (and (zero? j) (nil? bn))
@@ -491,12 +523,15 @@
             k (min (count us) (early-operands c nm generic? (:props opts) (count us)))
             resolve (fn [a b] (mapv (fn [u t] (resolve-use! c st ir u t)) (subvec us a b) (subvec ts a b)))
             early (resolve 0 k)
-            rids (mapv #(build-region! c st ir oid %) (:regions opts))
+            shadow (when (= :custom form-kind) (name-shadowing-parsers nm))
+            rids (vec (map-indexed (fn [i r] (build-region! c st ir oid r (and shadow (shadow i)))) (:regions opts)))
             operands (into early (resolve k (count us)))
             rvals (vec (for [[i t] (map-indexed vector outs)] (add! (:vals ir) {:result true :op oid :idx i :type t})))
             props (:props opts)]
         (updx! (:ops ir) oid assoc :succ succ :regions rids :operands operands :results rvals :props props
                :attrs (merge (when (map? props) props) (:attrs opts)))
+        ;; the op made: the parse-time ODS checks (track K's), before its results are defined
+        (when (and (:ods c) (not= :implicit form-kind)) (parse-time-ods! c form))
         ;; parseOperation: the results' definitions, at their names
         (loop [[[n k rp] & more] (result-groups (asm/op-results form)) i 0]
           (when n
@@ -765,9 +800,13 @@
 ;; the traits' verifiers
 
 (def op-invariants-hook
-  "OpInvariants' constraints (verifyInvariantsImpl: the attributes', operands' and results' constraints, MLS7): (f form) ->
-  nil or the message (`'name' op ...`), run after the required attributes. nil: not ported."
-  (atom nil))
+  "OpTrait::OpInvariants, the op's generated verifyInvariantsImpl: (f form aliases) -> nil (passes), a message or a
+  diagnostic {:message `'name' op ...`} (emitted at the op's location), or a refusal {:refused CLASS :why TEXT} (recorded;
+  the required attributes then checked by this namespace alone). By default track K's arbace.mlir.verify-ods/verify-op
+  (the properties', attributes', operands', results', PredOpTraits', regions' and successors' constraints over
+  mlir/ods.edn and mlir/preds.edn, doc/mlir/VERIFY-ODS.md); nil: the required attributes alone. A context opened with
+  {:ods false} does not call it."
+  (atom vo/verify-op))
 
 (defn- size-error
   "The size traits of OpDefinitionsGen's addSizeCountTrait, their messages (mlir/lib/IR/Operation.cpp)."
@@ -969,6 +1008,20 @@
                          (:name a)))]
     (if missing (op-error! V o (str "requires attribute '" missing "'")) true)))
 
+(defn- op-invariants!
+  "OpInvariants at its place in genTraits' order: op-invariants-hook (track K's verifyInvariantsImpl), a refusal recorded and
+  the required attributes checked alone; without the hook (or {:ods false}) the required attributes alone."
+  [V o def x]
+  (let [c (:c V) f (and def (:ods c) (not (:tmp x)) @op-invariants-hook)]
+    (if-not f
+      (required-attrs V o def)
+      (let [r (try (f (:form x) (force (:ods-aliases c)))
+                   (catch Exception e (.add ^ArrayList (:port-errors V) [(op-name* (:ir V) o) (str "verify-ods: " (.getMessage e))]) nil))]
+        (cond (nil? r) true
+              (string? r) (emit! c (op-loc c (:ir V) o) r)
+              (:refused r) (do (refused! c r :verify) (required-attrs V o def))
+              :else (emit! c (op-loc c (:ir V) o) (:message r)))))))
+
 (defn- run-port
   "A port's verify (f form) -> nil or the message; a port's exception counts as no message (counted)."
   [V o f]
@@ -999,8 +1052,7 @@
                             (size-error "Operand" (:operands def) (count (:operands x)))))]
            (op-error! V o m) true)
          (every? #(verify-native-trait V o %) (filter :structural ts))
-         (required-attrs V o def)
-         (if-let [f (and (not (:tmp x)) @op-invariants-hook)] (run-port V o f) true)
+         (op-invariants! V o def x)
          (every? (fn [t] (cond (:structural t) true
                                (= :native (:kind t)) (verify-native-trait V o t)
                                (= "::mlir::SymbolOpInterface::Trait" (:name t)) (verify-symbol V o)
@@ -1218,19 +1270,41 @@
 (defn context
   "A verification's context: `name` the file's path as mlir-opt names it, `file-text` the whole file, [start, ...) the
   section's offsets in it, `section-text` its text (the forms' :mlir/at are offsets in it), `forms` the reader's forms (for
-  the aliases), `opts` {:allow-unregistered :no-implicit-module}."
+  the aliases), `opts` {:allow-unregistered :no-implicit-module :ods} (:ods false: without track K's ODS half, the parse-time
+  checks and op-invariants-hook, the required attributes alone)."
   [name file-text start section-text forms opts]
   (let [defs (filter #(and (seq? %) (contains? '#{attr-alias-def type-alias-def} (first %))) forms)]
     (merge {:name name :nls (when file-text (split/newline-offsets file-text)) :start (long (or start 0)) :text section-text
-            :diags (ArrayList.)
+            :diags (ArrayList.) :refusals (ArrayList.) :ods true
+            :ods-aliases (delay (try (vo/section-aliases forms) (catch Exception _ nil)))
             :attr-aliases (into {} (for [[k n v] defs :when (= k 'attr-alias-def)] [n v]))
             :type-aliases (into {} (for [[k n v] defs :when (= k 'type-alias-def)] [n v]))}
            opts)))
 
+(defn- prop-dict-reader
+  "verify-ods's *prop-dict-written?* read on the section's text (the forms do not say it yet; asked of D, 633-K9): the op's
+  name, from its position, followed by `<{` (track K's reading, test/mlir/verify_ods_check.ae)."
+  [^String text]
+  (fn [form]
+    (boolean
+     (when text
+       (let [at (long (or (:mlir/at (meta form)) 0))
+             nm (str (nth form 2))
+             i (.indexOf text nm (int at))]
+         (and (>= i 0) (some? (re-find #"^\s*<\{" (subs text (+ i (count nm)))))))))))
+
+(declare verify-forms*)
+
 (defn verify-forms
   "The parse's resolution and verification of a section's forms, as mlir-opt runs them (parseSourceFile's finalize, then
   -verify-each's verification of the parse, parseSourceFile's container): the diagnostics in order, [] when it verifies.
-  Returns {:diags [...] :stage :resolve|:verify|:container|nil :port-errors [[op msg] ...]}."
+  Returns {:diags [...] :stage :resolve|:verify|:container|nil :port-errors [[op msg] ...] :refusals [{:refused :why :op
+  :stage} ...]}, a diagnostic emitted after a refusal of the ODS half marked :after-refusal."
+  [c forms]
+  (binding [vo/*prop-dict-written?* (prop-dict-reader (:text c))]
+    (verify-forms* c forms)))
+
+(defn- verify-forms*
   [c forms]
   (let [V {:c c :dom (HashMap.) :port-errors (ArrayList.)}
         stage (volatile! nil)]
@@ -1246,7 +1320,7 @@
               (vreset! stage :container)))))
       (catch arbace.lang.ExceptionInfo e
         (if (::fatal (ex-data e)) (vreset! stage :resolve) (throw e))))
-    {:diags (vec (:diags c)) :stage @stage :port-errors (vec (:port-errors V))}))
+    {:diags (vec (:diags c)) :stage @stage :port-errors (vec (:port-errors V)) :refusals (vec (:refusals c))}))
 
 (def structural-messages
   "The diagnostics this namespace gives, as patterns over an expected-* text (a test writes a part of the message): Parser.cpp's

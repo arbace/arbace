@@ -9,6 +9,22 @@
 
 (def U {:allow-unregistered true})
 
+(defn- as-custom
+  "The forms with the op `nm` as a custom parser reads it (its form :custom, its regions' entry blocks unnamed with named
+  arguments): for a custom op whose port the reader lacks (test.isolated_region's C++ parser)."
+  [nm forms]
+  (let [fix (fn fix [x]
+              (cond (and (seq? x) (= 'op (first x)) (= nm (str (nth x 2))))
+                    (let [[hd & kvs] (split-at 4 x)
+                          kv (apply hash-map (first kvs))
+                          rs (mapv (fn [r] (apply list 'region (map-indexed (fn [i [_ bn args & ops]] (apply list 'block (when (pos? i) bn) args (map fix ops))) (rest r))))
+                                   (:regions kv))]
+                      (with-meta (apply list (concat hd (mapcat identity (assoc kv :regions rs)))) (assoc (meta x) :mlir/form :custom)))
+                    (seq? x) (with-meta (apply list (map fix x)) (meta x))
+                    (vector? x) (with-meta (mapv fix x) (meta x))
+                    :else x))]
+    (mapv fix forms)))
+
 (def cases
   [{:name "valid-func" :text "func.func @f(%a: i32) -> i32 {\n  %0 = arith.addi %a, %a : i32\n  return %0 : i32\n}\n" :want []}
    {:name "valid-cfg" :opts U
@@ -103,19 +119,49 @@
    {:name "late-resolving-parser" :opts U
     :text "func.func @f(%a: index) {\n  scf.for %x = %a to %a step %a iter_args(%var = %foo) -> tensor<?xf32> {\n    %foo = \"test.inner\"() : () -> (tensor<?xf32>)\n    scf.yield %foo : tensor<?xf32>\n  }\n  return\n}\n"
     :want [[:error 2 50 "use of undeclared SSA value name"]]}
+   {:name "ods-operand"
+    :text "func.func @f(%a: f64) {\n  %0 = arith.addi %a, %a : f64\n  return\n}\n"
+    :want [[:error 2 8 "'arith.addi' op operand #0 must be signless-non-zero-bitwidth-integer-like, but got 'f64'"]]}
+   {:name "ods-off" :opts {:ods false}
+    :text "func.func @f(%a: f64) {\n  %0 = arith.addi %a, %a : f64\n  return\n}\n"
+    :want []}
+   {:name "ods-inherent-attrs"
+    :text "func.func @f(%a: i32) {\n  %0 = \"arith.cmpi\"(%a, %a) {predicate = \"x\"} : (i32, i32) -> i1\n  return\n}\n"
+    :want [[:error 2 8 "'arith.cmpi' op attribute 'predicate' failed to satisfy constraint: allowed 64-bit signless integer cases: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9"]]}
+   {:name "ods-properties-conversion"
+    :text "func.func @f(%a: i32) {\n  %0 = \"arith.cmpi\"(%a, %a) <{predicate = \"x\"}> : (i32, i32) -> i1\n  return\n}\n"
+    :want [[:error 2 8 "invalid properties {predicate = \"x\"} for op arith.cmpi: Invalid attribute `predicate` in property conversion: \"x\""]]}
+   {:name "ods-after-refusal"
+    :text "llvm.func @f(%src : !llvm.ptr<1>, %dst : !llvm.ptr<3>, %a : f64) {\n  rocdl.global.load.async.lds %src, %dst, 4, 0, gfx12<nt> : !llvm.ptr<1>, !llvm.ptr<3>\n  %1 = arith.addi %a, %a : f64\n  llvm.return\n}\n"
+    :want [[:error 3 8 "'arith.addi' op operand #0 must be signless-non-zero-bitwidth-integer-like, but got 'f64'" :after-refusal]]
+    :want-refusals [:out-of-tier]}
+   {:name "name-shadowing" :opts U :prep (partial as-custom "test.isolated_region")
+    :text "func.func @f() {\n  %0 = \"test.d\"() : () -> index\n  \"test.isolated_region\"(%0) ({\n  ^bb0(%0: index):\n    \"foo.c\"(%0) : (index) -> ()\n  }) : (index) -> ()\n  return\n}\n"
+    :want []}
    {:name "trailing-loc"
     :text "func.func @f() {\n  %x = arith.constant 0 : i32 loc(\"t.mlir\":9:4)\n}\n"
     :want [[:error 9 4 "block with no terminator, has %0 = \"arith.constant\"() <{value = 0 : i32}> : () -> i32"]]}])
 
-(defn- run-case [{:keys [text opts]}]
+(defn- run-case
+  "A case's diagnostics [severity line col message] (:after-refusal appended when marked), and its refusals' classes when
+  the case names them (:want-refusals)."
+  [{:keys [text opts want-refusals prep]}]
   (let [[forms] (g/parse-section text)
-        r (v/verify-forms (v/context "t.mlir" text 0 text forms (or opts {})) forms)]
-    (mapv (fn [d] [(:severity d) (:line d) (:col d) (:message d)]) (:diags r))))
+        forms (if prep (prep forms) forms)
+        r (v/verify-forms (v/context "t.mlir" text 0 text forms (or opts {})) forms)
+        ds (mapv (fn [d] (cond-> [(:severity d) (:line d) (:col d) (:message d)] (:after-refusal d) (conj :after-refusal))) (:diags r))]
+    (if want-refusals [ds (mapv :refused (:refusals r))] ds)))
 
 (defn results []
   (concat
    (for [c cases]
-     (let [got (try (run-case c) (catch Throwable e [[:exception (.getMessage e)]]))]
-       [(str "verify " (:name c)) (if (= got (:want c)) [] [(str "got  " (pr-str got)) (str "want " (pr-str (:want c)))])]))
-   ;; the negative control: the use-before-def case's diagnostics are not the isolated case's
-   [["verify control-swap" (if (= (run-case (nth cases 6)) (:want (nth cases 11))) ["passed"] [])]]))
+     (let [got (try (run-case c) (catch Throwable e [[:exception (.getMessage e)]]))
+           want (if (:want-refusals c) [(:want c) (:want-refusals c)] (:want c))]
+       [(str "verify " (:name c)) (if (= got want) [] [(str "got  " (pr-str got)) (str "want " (pr-str want))])]))
+   ;; the negative controls: the use-before-def case's diagnostics are not the isolated case's; the name-shadowing case
+   ;; without the parsers' table gives the entry argument's error
+   [["verify control-swap" (if (= (run-case (nth cases 6)) (:want (nth cases 11))) ["passed"] [])]
+    ["verify control-shadow"
+     (let [c (first (filter #(= "name-shadowing" (:name %)) cases))
+           got (with-redefs [arbace.mlir.verify/name-shadowing-parsers {}] (run-case c))]
+       (if (= got [[:error 4 8 "region entry argument '%0' is already in use"] [:note 2 3 "previously referenced here"]]) [] ["passed: " (pr-str got)]))]]))
