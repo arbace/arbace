@@ -1,0 +1,890 @@
+(ns arbace.filecheck.regex
+  "LLVM's regular expressions, as FileCheck uses them (doc/mlir/FILECHECK.md, \"The regex\"): a port of llvm-project
+  23.1.5's llvm/lib/Support/regcomp.c, regengine.inc, regexec.c and regerror.c (Henry Spencer's engine as 4.4BSD has it,
+  with LLVM's extensions: \\1-\\9 and \\g{N} back-references in an ERE) and of Regex.cpp's interface (Apache-2.0 WITH
+  LLVM-exception for Regex.cpp; regcomp.c and the engine are under the BSD licence LICENSE.md names). The parser makes the
+  same strip of operators as llvm_regcomp (its errors, in the same order, and its re_nsub); the matcher runs the same
+  fast/slow/dissect/backref steps over it, so the match found (leftmost, longest, the engine's own subexpression
+  assignment) is LLVM's, not java.util.regex's. Speed: the state sets of fast and slow are interned and their steps
+  memoized per (start state, stop state) pair (a lazy DFA of the very same step function), and the engine's must-string
+  prescreen runs on String.indexOf.
+
+  Strings are byte strings: one char per byte (0-255), as FileCheck reads its files. A char is unsigned (the arm64
+  build's char; on amd64 LLVM's char is signed, which only changes a bracket range whose bounds straddle 0x80)."
+  (:import [java.util BitSet ArrayList HashMap]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------
+;; regex_impl.h, regex2.h
+
+(def ^:const REG_EXTENDED 1)
+(def ^:const REG_ICASE 2)
+(def ^:const REG_NOSUB 4)
+(def ^:const REG_NEWLINE 8)
+
+(def ^:const REG_NOMATCH 1)
+(def ^:const REG_BADPAT 2)
+(def ^:const REG_ECOLLATE 3)
+(def ^:const REG_ECTYPE 4)
+(def ^:const REG_EESCAPE 5)
+(def ^:const REG_ESUBREG 6)
+(def ^:const REG_EBRACK 7)
+(def ^:const REG_EPAREN 8)
+(def ^:const REG_EBRACE 9)
+(def ^:const REG_BADBR 10)
+(def ^:const REG_ERANGE 11)
+(def ^:const REG_ESPACE 12)
+(def ^:const REG_BADRPT 13)
+(def ^:const REG_EMPTY 14)
+(def ^:const REG_ASSERT 15)
+(def ^:const REG_INVARG 16)
+
+(def ^:private rerrs
+  {REG_NOMATCH "llvm_regexec() failed to match"
+   REG_BADPAT "invalid regular expression"
+   REG_ECOLLATE "invalid collating element"
+   REG_ECTYPE "invalid character class"
+   REG_EESCAPE "trailing backslash (\\)"
+   REG_ESUBREG "invalid backreference number"
+   REG_EBRACK "brackets ([ ]) not balanced"
+   REG_EPAREN "parentheses not balanced"
+   REG_EBRACE "braces not balanced"
+   REG_BADBR "invalid repetition count(s)"
+   REG_ERANGE "invalid character range"
+   REG_ESPACE "out of memory"
+   REG_BADRPT "repetition-operator operand invalid"
+   REG_EMPTY "empty (sub)expression"
+   REG_ASSERT "\"can't happen\" -- you found a bug"
+   REG_INVARG "invalid argument to regex routine"})
+
+(defn error-string
+  "regerror's text for an error code (llvm_regerror)."
+  ^String [^long code]
+  (get rerrs code "*** unknown regexp error code ***"))
+
+(def ^:const OPSHIFT 27)
+(def ^:const OPDMASK 0x07ffffff)
+(def ^:const OEND (bit-shift-left 1 27))
+(def ^:const OCHAR (bit-shift-left 2 27))
+(def ^:const OBOL (bit-shift-left 3 27))
+(def ^:const OEOL (bit-shift-left 4 27))
+(def ^:const OANY (bit-shift-left 5 27))
+(def ^:const OANYOF (bit-shift-left 6 27))
+(def ^:const OBACK_ (bit-shift-left 7 27))
+(def ^:const O_BACK (bit-shift-left 8 27))
+(def ^:const OPLUS_ (bit-shift-left 9 27))
+(def ^:const O_PLUS (bit-shift-left 10 27))
+(def ^:const OQUEST_ (bit-shift-left 11 27))
+(def ^:const O_QUEST (bit-shift-left 12 27))
+(def ^:const OLPAREN (bit-shift-left 13 27))
+(def ^:const ORPAREN (bit-shift-left 14 27))
+(def ^:const OCH_ (bit-shift-left 15 27))
+(def ^:const OOR1 (bit-shift-left 16 27))
+(def ^:const OOR2 (bit-shift-left 17 27))
+(def ^:const O_CH (bit-shift-left 18 27))
+(def ^:const OBOW (bit-shift-left 19 27))
+(def ^:const OEOW (bit-shift-left 20 27))
+
+(defmacro ^:private OP [s] `(bit-and-not (long ~s) OPDMASK))
+(defmacro ^:private OPND [s] `(bit-and (long ~s) OPDMASK))
+
+(def ^:const NPAREN 21)
+(def ^:const DUPMAX 255)
+(def ^:const REGINFINITY 256)
+(def ^:const OUT 256)                                     ;; CHAR_MAX+1, char unsigned
+(def ^:const BOL 257)
+(def ^:const EOL 258)
+(def ^:const BOLEOL 259)
+(def ^:const NOTHING 260)
+(def ^:const BOW 261)
+(def ^:const EOW 262)
+(def ^:const MAX_RECURSION 100)
+(def ^:const USEBOL 1)
+(def ^:const USEEOL 2)
+(def ^:const REGEX_BAD 4)
+
+;; C locale ctype, on unsigned bytes
+(defn- isdigit? [^long c] (and (>= c 48) (<= c 57)))
+(defn- isupper? [^long c] (and (>= c 65) (<= c 90)))
+(defn- islower? [^long c] (and (>= c 97) (<= c 122)))
+(defn- isalpha? [^long c] (or (isupper? c) (islower? c)))
+(defn- isalnum? [^long c] (or (isalpha? c) (isdigit? c)))
+(defn- isword? [^long c] (let [c (bit-and c 0xff)] (or (isalnum? c) (== c 95))))
+
+(def ^:private cclasses
+  (let [up "ABCDEFGHIJKLMNOPQRSTUVWXYZ" lo "abcdefghijklmnopqrstuvwxyz" dg "0123456789"
+        punct "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"]
+    {"alnum" (str up lo dg) "alpha" (str up lo) "blank" " \t"
+     "cntrl" (apply str (map char (concat (range 1 32) [127])))
+     "digit" dg "graph" (str up lo dg punct) "lower" lo "print" (str up lo dg punct " ")
+     "punct" punct "space" "\t\n\u000b\f\r " "upper" up "xdigit" "0123456789ABCDEFabcdef"}))
+
+(def ^:private cnames
+  {"NUL" 0 "SOH" 1 "STX" 2 "ETX" 3 "EOT" 4 "ENQ" 5 "ACK" 6 "BEL" 7 "alert" 7 "BS" 8 "backspace" 8 "HT" 9 "tab" 9
+   "LF" 10 "newline" 10 "VT" 11 "vertical-tab" 11 "FF" 12 "form-feed" 12 "CR" 13 "carriage-return" 13 "SO" 14 "SI" 15
+   "DLE" 16 "DC1" 17 "DC2" 18 "DC3" 19 "DC4" 20 "NAK" 21 "SYN" 22 "ETB" 23 "CAN" 24 "EM" 25 "SUB" 26 "ESC" 27
+   "IS4" 28 "FS" 28 "IS3" 29 "GS" 29 "IS2" 30 "RS" 30 "IS1" 31 "US" 31 "space" 32 "exclamation-mark" 33
+   "quotation-mark" 34 "number-sign" 35 "dollar-sign" 36 "percent-sign" 37 "ampersand" 38 "apostrophe" 39
+   "left-parenthesis" 40 "right-parenthesis" 41 "asterisk" 42 "plus-sign" 43 "comma" 44 "hyphen" 45 "hyphen-minus" 45
+   "period" 46 "full-stop" 46 "slash" 47 "solidus" 47 "zero" 48 "one" 49 "two" 50 "three" 51 "four" 52 "five" 53
+   "six" 54 "seven" 55 "eight" 56 "nine" 57 "colon" 58 "semicolon" 59 "less-than-sign" 60 "equals-sign" 61
+   "greater-than-sign" 62 "question-mark" 63 "commercial-at" 64 "left-square-bracket" 91 "backslash" 92
+   "reverse-solidus" 92 "right-square-bracket" 93 "circumflex" 94 "circumflex-accent" 94 "underscore" 95
+   "low-line" 95 "grave-accent" 96 "left-brace" 123 "left-curly-bracket" 123 "vertical-line" 124 "right-brace" 125
+   "right-curly-bracket" 125 "tilde" 126 "DEL" 127})
+
+;; a cset: 256 bits in a long[4]
+(defn- ch-add [^longs cs ^long c]
+  (let [c (bit-and c 0xff) i (bit-shift-right c 6)] (aset cs i (bit-or (aget cs i) (bit-shift-left 1 (bit-and c 63))))))
+(defn- ch-sub [^longs cs ^long c]
+  (let [c (bit-and c 0xff) i (bit-shift-right c 6)] (aset cs i (bit-and-not (aget cs i) (bit-shift-left 1 (bit-and c 63))))))
+(defn- ch-in? [^longs cs ^long c]
+  (let [c (bit-and c 0xff)] (not (zero? (bit-and (aget cs (bit-shift-right c 6)) (bit-shift-left 1 (bit-and c 63)))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; regcomp.c: the parse
+
+;; r: 0 next, 1 end, 2 error, 3 slen, 4 cflags, 5 nsub, 6 nbol, 7 neol, 8 backrefs, 9 iflags
+(deftype Parse [^objects src ^longs r ^objects sb ^ArrayList sets ^longs pbegin ^longs pend])
+
+(defn- reg ^long [^Parse p ^long i] (aget ^longs (.-r p) i))
+(defn- reg! [^Parse p ^long i ^long v] (aset ^longs (.-r p) i v))
+
+(defn- strip ^longs [^Parse p] (aget ^objects (.-sb p) 0))
+(defn- here ^long [p] (reg p 3))
+(defn- there ^long [p] (dec (reg p 3)))
+(defn- more? [p] (> (- (reg p 1) (reg p 0)) 0))
+(defn- more2? [p] (> (- (reg p 1) (reg p 0)) 1))
+(defn- peek-at ^long [^Parse p ^long i]
+  (let [^String s (aget ^objects (.-src p) 0)] (if (< i (.length s)) (int (.charAt s i)) 0)))
+(defn- peek1 ^long [p] (peek-at p (reg p 0)))
+(defn- peek2 ^long [p] (peek-at p (inc (reg p 0))))
+(defn- next! [p] (reg! p 0 (inc (reg p 0))))
+(defn- next2! [p] (reg! p 0 (+ 2 (reg p 0))))
+(defn- getnext! ^long [p] (let [c (peek1 p)] (next! p) c))
+(defn- see? [p ^long c] (and (more? p) (== (peek1 p) c)))
+(defn- seetwo? [p ^long a ^long b] (and (more2? p) (== (peek1 p) a) (== (peek2 p) b)))
+(defn- eat? [p ^long c] (if (see? p c) (do (next! p) true) false))
+(defn- eattwo? [p ^long a ^long b] (if (seetwo? p a b) (do (next2! p) true) false))
+
+(defn- seterr! [^Parse p ^long e]
+  (when (zero? (reg p 2)) (reg! p 2 e))
+  (aset ^objects (.-src p) 0 "")                         ;; p->next = p->end = nuls
+  (reg! p 0 0) (reg! p 1 0)
+  false)
+(defn- require! [p ok ^long e] (when-not ok (seterr! p e)))
+(defn- musteat! [p ^long c ^long e] (require! p (and (more? p) (== (getnext! p) c)) e))
+
+(defn- ensure-cap! [^Parse p ^long n]
+  (let [^longs s (strip p)]
+    (when (> n (alength s))
+      (let [ns (long-array (max n (* 2 (alength s))))]
+        (System/arraycopy s 0 ns 0 (alength s))
+        (aset ^objects (.-sb p) 0 ns)))))
+
+(defn- emit! [p ^long op ^long opnd]
+  (when (zero? (reg p 2))
+    (let [n (here p)]
+      (ensure-cap! p (inc n))
+      (aset (strip p) n (bit-or op opnd))
+      (reg! p 3 (inc n)))))
+
+(defn- insert! [^Parse p ^long op ^long pos]                ;; INSERT(op, pos): doinsert(p, op, HERE()-pos+1, pos)
+  (when (zero? (reg p 2))
+    (let [opnd (inc (- (here p) pos)) sn (here p)]
+      (emit! p op opnd)
+      (let [^longs st (strip p) s (aget st sn) ^longs pb (.-pbegin p) ^longs pe (.-pend p)]
+        (dotimes [i (dec NPAREN)]
+          (let [i (inc i)]
+            (when (>= (aget pb i) pos) (aset pb i (inc (aget pb i))))
+            (when (>= (aget pe i) pos) (aset pe i (inc (aget pe i))))))
+        (System/arraycopy st pos st (inc pos) (- (here p) pos 1))
+        (aset st pos s)))))
+
+(defn- dofwd! [p ^long pos ^long value]
+  (when (zero? (reg p 2))
+    (let [^longs st (strip p)] (aset st pos (bit-or (OP (aget st pos)) value)))))
+(defn- ahead! [p ^long pos] (dofwd! p pos (- (here p) pos)))
+(defn- astern! [p ^long op ^long pos] (emit! p op (- (here p) pos)))
+
+(defn- dupl! ^long [p ^long start ^long finish]
+  (let [ret (here p) len (- finish start)]
+    (when (> len 0)
+      (ensure-cap! p (+ ret len))
+      (let [^longs st (strip p)] (System/arraycopy st start st ret len))
+      (reg! p 3 (+ ret len)))
+    ret))
+
+(defn- allocset ^longs [^Parse p] (let [cs (long-array 4)] (.add ^ArrayList (.-sets p) cs) cs))
+(defn- freezeset ^long [^Parse p ^longs cs]
+  (let [^ArrayList sets (.-sets p)] (.indexOf sets cs)))
+(defn- nch ^long [^longs cs] (+ (Long/bitCount (aget cs 0)) (Long/bitCount (aget cs 1)) (Long/bitCount (aget cs 2))
+                                (Long/bitCount (aget cs 3))))
+(defn- firstch ^long [^longs cs] (loop [i 0] (cond (>= i 256) 0 (ch-in? cs i) i :else (recur (inc i)))))
+
+(defn- othercase ^long [^long ch]
+  (cond (isupper? ch) (+ ch 32) (islower? ch) (- ch 32) :else ch))
+
+(declare p-ere p-bracket)
+
+(defn- with-src! [^Parse p ^String s ^long end f]       ;; bothcases' and nonnewline's kludge: parse a private buffer
+  (let [^objects src (.-src p) old (aget src 0) on (reg p 0) oe (reg p 1)]
+    (aset src 0 s) (reg! p 0 0) (reg! p 1 end)
+    (f)
+    (aset src 0 old) (reg! p 0 on) (reg! p 1 oe)))
+
+(defn- ordinary! [p ^long ch]
+  (if (and (not (zero? (bit-and (reg p 4) REG_ICASE))) (isalpha? ch) (not= (othercase ch) ch))
+    (with-src! p (str (char ch) "]") 2 #(p-bracket p))           ;; bothcases
+    (emit! p OCHAR (bit-and ch 0xff))))
+
+(defn- nonnewline! [p] (with-src! p "^\n]" 3 #(p-bracket p)))
+
+(defn- repeat! [p ^long start ^long from ^long to]
+  (let [finish (here p)
+        mp (fn ^long [^long n] (cond (<= n 1) n (== n REGINFINITY) 3 :else 2))
+        rep (+ (* 8 (long (mp from))) (long (mp to)))]
+    (when (zero? (reg p 2))
+      (case (int rep)
+        0 (reg! p 3 (- (here p) (- finish start)))         ;; REP(0,0): drop the operand
+        (1 2 3) (do (insert! p OCH_ start)                  ;; REP(0,1), REP(0,N), REP(0,INF): as x{1,n}?
+                    (repeat! p (inc start) 1 to)
+                    (astern! p OOR1 start)
+                    (ahead! p start)
+                    (emit! p OOR2 0)
+                    (ahead! p (there p))
+                    (astern! p O_CH (- (here p) 2)))
+        9 nil                                               ;; REP(1,1)
+        10 (do (insert! p OCH_ start)                       ;; REP(1,N): as x?x{1,n-1}
+               (astern! p OOR1 start)
+               (ahead! p start)
+               (emit! p OOR2 0)
+               (ahead! p (there p))
+               (astern! p O_CH (- (here p) 2))
+               (let [copy (dupl! p (inc start) (inc finish))]
+                 (repeat! p copy 1 (dec to))))
+        11 (do (insert! p OPLUS_ start) (astern! p O_PLUS start))   ;; REP(1,INF)
+        18 (let [copy (dupl! p start finish)] (repeat! p copy (dec from) (dec to)))   ;; REP(N,N)
+        19 (let [copy (dupl! p start finish)] (repeat! p copy (dec from) to))         ;; REP(N,INF)
+        (seterr! p REG_ASSERT)))))
+
+(defn- p-count ^long [p]
+  (loop [count 0 nd 0]
+    (if (and (more? p) (isdigit? (peek1 p)) (<= count DUPMAX))
+      (recur (+ (* count 10) (- (getnext! p) 48)) (inc nd))
+      (do (require! p (and (> nd 0) (<= count DUPMAX)) REG_BADBR) count))))
+
+(defn- p-b-coll-elem ^long [^Parse p ^long endc]
+  (let [sp (reg p 0)]
+    (while (and (more? p) (not (seetwo? p endc 93))) (next! p))
+    (if-not (more? p)
+      (do (seterr! p REG_EBRACK) 0)
+      (let [len (- (reg p 0) sp) ^String s (aget ^objects (.-src p) 0) name (subs s sp (+ sp len))]
+        (if-let [code (get cnames name)]
+          (long code)
+          (if (== len 1) (int (.charAt s sp)) (do (seterr! p REG_ECOLLATE) 0)))))))
+
+(defn- p-b-symbol ^long [p]
+  (require! p (more? p) REG_EBRACK)
+  (if-not (eattwo? p 91 46)
+    (getnext! p)
+    (let [v (p-b-coll-elem p 46)] (require! p (eattwo? p 46 93) REG_ECOLLATE) v)))
+
+(defn- p-b-cclass [^Parse p ^longs cs]
+  (let [sp (reg p 0)]
+    (while (and (more? p) (isalpha? (peek1 p))) (next! p))
+    (let [^String s (aget ^objects (.-src p) 0) name (subs s sp (reg p 0))]
+      (if-let [^String chars (get cclasses name)]
+        (dotimes [i (.length chars)] (ch-add cs (int (.charAt chars i))))
+        (seterr! p REG_ECTYPE)))))
+
+(defn- p-b-term [p ^longs cs]
+  (let [c0 (if (more? p) (peek1 p) 0)]
+    (if (== c0 45)
+      (seterr! p REG_ERANGE)
+      (let [c (if (== c0 91) (if (more2? p) (peek2 p) 0) 0)]
+        (case (int c)
+          58 (do (next2! p)                                  ;; [: class :]
+                 (require! p (more? p) REG_EBRACK)
+                 (let [c (peek1 p)] (require! p (and (not= c 45) (not= c 93)) REG_ECTYPE))
+                 (p-b-cclass p cs)
+                 (require! p (more? p) REG_EBRACK)
+                 (require! p (eattwo? p 58 93) REG_ECTYPE))
+          61 (do (next2! p)                                  ;; [= class =]
+                 (require! p (more? p) REG_EBRACK)
+                 (let [c (peek1 p)] (require! p (and (not= c 45) (not= c 93)) REG_ECOLLATE))
+                 (ch-add cs (p-b-coll-elem p 61))
+                 (require! p (more? p) REG_EBRACK)
+                 (require! p (eattwo? p 61 93) REG_ECOLLATE))
+          (let [start (p-b-symbol p)
+                finish (if (and (see? p 45) (more2? p) (not= (peek2 p) 93))
+                         (do (next! p) (if (eat? p 45) 45 (p-b-symbol p)))
+                         start)]
+            (require! p (<= start finish) REG_ERANGE)
+            (loop [i start] (when (<= i finish) (ch-add cs i) (recur (inc i))))))))))
+
+(defn- p-bracket [^Parse p]
+  (let [^String s (aget ^objects (.-src p) 0) nx (reg p 0)]
+    (cond
+      (and (> (- (reg p 1) nx) 5) (.startsWith s "[:<:]]" (int nx))) (do (emit! p OBOW 0) (reg! p 0 (+ nx 6)))
+      (and (> (- (reg p 1) nx) 5) (.startsWith s "[:>:]]" (int nx))) (do (emit! p OEOW 0) (reg! p 0 (+ nx 6)))
+      :else
+      (let [cs (allocset p)
+            invert (eat? p 94)]
+        (cond (eat? p 93) (ch-add cs 93)
+              (eat? p 45) (ch-add cs 45))
+        (while (and (more? p) (not= (peek1 p) 93) (not (seetwo? p 45 93))) (p-b-term p cs))
+        (when (eat? p 45) (ch-add cs 45))
+        (musteat! p 93 REG_EBRACK)
+        (when (zero? (reg p 2))
+          (when-not (zero? (bit-and (reg p 4) REG_ICASE))
+            (loop [i 255] (when (>= i 0)
+                            (when (and (ch-in? cs i) (isalpha? i))
+                              (let [ci (othercase i)] (when (not= ci i) (ch-add cs ci))))
+                            (recur (dec i)))))
+          (when invert
+            (dotimes [i 256] (if (ch-in? cs i) (ch-sub cs i) (ch-add cs i)))
+            (when-not (zero? (bit-and (reg p 4) REG_NEWLINE)) (ch-sub cs 10)))
+          (if (== (nch cs) 1)
+            (ordinary! p (firstch cs))
+            (emit! p OANYOF (freezeset p cs))))))))
+
+(defn- rep-op? [p]
+  (let [c (peek1 p)]
+    (or (== c 42) (== c 43) (== c 63) (and (== c 123) (more2? p) (isdigit? (peek2 p))))))
+
+(defn- p-ere-exp [^Parse p]
+  (let [c (getnext! p)
+        pos (here p)
+        wascaret
+        (case (int c)
+          40 (do (require! p (more? p) REG_EPAREN)          ;; (
+                 (reg! p 5 (inc (reg p 5)))
+                 (let [subno (reg p 5)]
+                   (when (< subno NPAREN) (aset ^longs (.-pbegin p) subno (here p)))
+                   (emit! p OLPAREN subno)
+                   (when-not (see? p 41) (p-ere p 41))
+                   (when (< subno NPAREN) (aset ^longs (.-pend p) subno (here p)))
+                   (emit! p ORPAREN subno)
+                   (musteat! p 41 REG_EPAREN))
+                 false)
+          41 (do (seterr! p REG_EPAREN) false)              ;; ) without (
+          94 (do (emit! p OBOL 0) (reg! p 9 (bit-or (reg p 9) USEBOL)) (reg! p 6 (inc (reg p 6))) true)
+          36 (do (emit! p OEOL 0) (reg! p 9 (bit-or (reg p 9) USEEOL)) (reg! p 7 (inc (reg p 7))) false)
+          124 (do (seterr! p REG_EMPTY) false)
+          (42 43 63) (do (seterr! p REG_BADRPT) false)
+          46 (do (if (zero? (bit-and (reg p 4) REG_NEWLINE)) (emit! p OANY 0) (nonnewline! p)) false)
+          91 (do (p-bracket p) false)
+          92 (do (require! p (more? p) REG_EESCAPE)         ;; backslash
+                 (let [c (getnext! p)]
+                   (if (or (and (>= c 49) (<= c 57)) (== c 103))
+                     (let [n (if (== c 103)
+                               (do (musteat! p 123 REG_BADRPT)
+                                   (let [n (loop [n 0] (if (and (more? p) (isdigit? (peek1 p)))
+                                                         (recur (+ (* n 10) (- (getnext! p) 48))) n))]
+                                     (musteat! p 125 REG_BADRPT)
+                                     n))
+                               (- c 48))]
+                       (cond (>= n NPAREN) (seterr! p REG_ESUBREG)
+                             (zero? (aget ^longs (.-pend p) n)) (seterr! p REG_ESUBREG)
+                             :else (do (emit! p OBACK_ n)
+                                       (dupl! p (inc (aget ^longs (.-pbegin p) n)) (aget ^longs (.-pend p) n))
+                                       (emit! p O_BACK n)
+                                       (reg! p 8 1))))
+                     (ordinary! p c)))
+                 false)
+          123 (do (require! p (or (not (more? p)) (not (isdigit? (peek1 p)))) REG_BADRPT)
+                  (ordinary! p c) false)
+          (do (ordinary! p c) false))]
+    (when (and (more? p) (rep-op? p))
+      (let [c (peek1 p)]
+        (next! p)
+        (require! p (not wascaret) REG_BADRPT)
+        (case (int c)
+          42 (do (insert! p OPLUS_ pos) (astern! p O_PLUS pos) (insert! p OQUEST_ pos) (astern! p O_QUEST pos))
+          43 (do (insert! p OPLUS_ pos) (astern! p O_PLUS pos))
+          63 (do (insert! p OCH_ pos) (astern! p OOR1 pos) (ahead! p pos) (emit! p OOR2 0) (ahead! p (there p))
+                 (astern! p O_CH (- (here p) 2)))
+          123 (let [count (p-count p)
+                    count2 (if (eat? p 44)
+                             (if (isdigit? (peek1 p))
+                               (let [c2 (p-count p)] (require! p (<= count c2) REG_BADBR) c2)
+                               REGINFINITY)
+                             count)]
+                (repeat! p pos count count2)
+                (when-not (eat? p 125)
+                  (while (and (more? p) (not= (peek1 p) 125)) (next! p))
+                  (require! p (more? p) REG_EBRACE)
+                  (seterr! p REG_BADBR))))
+        (when (and (more? p) (rep-op? p))
+          (seterr! p REG_BADRPT))))))
+
+(defn- p-ere [p ^long stop]
+  (loop [first? true prevback 0 prevfwd 0]
+    (let [conc (here p)]
+      (while (and (more? p) (let [c (peek1 p)] (and (not= c 124) (not= c stop)))) (p-ere-exp p))
+      (require! p (not= (here p) conc) REG_EMPTY)
+      (if-not (eat? p 124)
+        (when-not first? (ahead! p prevfwd) (astern! p O_CH prevback))
+        (let [prevfwd (if first? conc prevfwd) prevback (if first? conc prevback)]
+          (when first? (insert! p OCH_ conc))
+          (astern! p OOR1 prevback)
+          (let [prevback (there p)]
+            (ahead! p prevfwd)
+            (let [prevfwd (here p)]
+              (emit! p OOR2 0)
+              (recur false prevback prevfwd))))))))
+
+;; the compiled regex (re_guts) and its memoized automata
+(deftype Re [^longs strip ^long nstates ^long firststate ^long laststate ^long cflags ^long nbol ^long neol
+             ^long nsub ^boolean backrefs ^long nplus ^String must ^objects sets ^long error ^HashMap dfas])
+
+(defn- findmust [^longs st ^long slen]
+  ;; returns [must-or-nil bad?]
+  (loop [scan 1 newlen 0 newstart 0 start 0 mlen 0]
+    (let [s (aget st scan) op (OP s) scan (inc scan)]
+      (cond
+        (== op OCHAR) (recur scan (inc newlen) (if (zero? newlen) (dec scan) newstart) start mlen)
+        (or (== op OPLUS_) (== op OLPAREN) (== op ORPAREN)) (recur scan newlen newstart start mlen)
+        :else
+        (let [[bad? scan s]
+              (if (or (== op OQUEST_) (== op OCH_))
+                (loop [scan (dec scan) s s]
+                  (let [scan (+ scan (OPND s)) s (aget st scan) o (OP s)]
+                    (cond (and (not= o O_QUEST) (not= o O_CH) (not= o OOR2)) [true scan s]
+                          (or (== o O_QUEST) (== o O_CH)) [false scan s]
+                          :else (recur scan s))))
+                [false scan s])]
+          (if bad?
+            [nil true]
+            (let [[start mlen] (if (> newlen mlen) [newstart newlen] [start mlen])
+                  scan (if (or (== op OQUEST_) (== op OCH_)) (inc scan) scan)]
+              (if (== (OP s) OEND)
+                (if (zero? mlen)
+                  [nil false]
+                  [(let [sb (StringBuilder.)]
+                     (loop [i start n mlen]
+                       (when (> n 0)
+                         (let [x (aget st i)]
+                           (if (== (OP x) OCHAR) (do (.append sb (char (OPND x))) (recur (inc i) (dec n))) (recur (inc i) n)))))
+                     (.toString sb)) false])
+                (recur scan 0 newstart start mlen)))))))))
+
+(defn- pluscount [^longs st]
+  (loop [scan 1 nest 0 mx 0]
+    (let [s (aget st scan) op (OP s) scan (inc scan)]
+      (let [[nest mx] (cond (== op OPLUS_) [(inc nest) mx]
+                            (== op O_PLUS) [(dec nest) (max mx nest)]
+                            :else [nest mx])]
+        (if (== op OEND) [mx (not (zero? nest))] (recur scan nest mx))))))
+
+(defn compile-re
+  "llvm_regcomp(pattern, flags|REG_PEND): a Re; (.-error re) is 0 or the REG_ error code."
+  ^Re [^String pattern ^long cflags]
+  (let [p (Parse. (object-array [pattern]) (long-array 10) (object-array [(long-array (+ 8 (* 2 (.length pattern))))])
+                  (ArrayList.) (long-array NPAREN) (long-array NPAREN))]
+    (reg! p 1 (.length pattern))
+    (reg! p 4 cflags)
+    (emit! p OEND 0)
+    (let [firststate (there p)]
+      (p-ere p OUT)
+      (emit! p OEND 0)
+      (let [laststate (there p)
+            st (java.util.Arrays/copyOf (strip p) (int (here p)))
+            [must bad1] (if (zero? (reg p 2)) (findmust st (alength st)) [nil false])
+            [nplus bad2] (if (zero? (reg p 2)) (pluscount st) [0 false])
+            _ (when (or bad1 bad2) (seterr! p REG_ASSERT))
+            ^ArrayList sets (.-sets p)]
+        (Re. st (alength st) firststate laststate cflags (reg p 6) (reg p 7) (reg p 5) (== 1 (reg p 8)) (long nplus)
+             must (.toArray sets) (reg p 2) (HashMap.))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; regengine.inc: the matcher
+
+(defmacro ^:private fwd [dst src here n] `(when (.get ~src (int ~here)) (.set ~dst (int (+ ~here ~n)))))
+
+(defn- step!
+  "step(g, start, stop, bef, ch, aft): the states reachable after ch from bef, added into aft."
+  ^BitSet [^Re g ^long start ^long stop ^BitSet bef ^long ch ^BitSet aft]
+  (let [^longs strip (.-strip g) ^objects sets (.-sets g)]
+    (loop [pc start]
+      (if (< pc stop)
+        (let [s (aget strip pc) op (OP s) here pc]
+          (cond
+            (== op OCHAR) (do (when (== ch (OPND s)) (fwd aft bef here 1)) (recur (inc pc)))
+            (== op OBOL) (do (when (or (== ch BOL) (== ch BOLEOL)) (fwd aft bef here 1)) (recur (inc pc)))
+            (== op OEOL) (do (when (or (== ch EOL) (== ch BOLEOL)) (fwd aft bef here 1)) (recur (inc pc)))
+            (== op OBOW) (do (when (== ch BOW) (fwd aft bef here 1)) (recur (inc pc)))
+            (== op OEOW) (do (when (== ch EOW) (fwd aft bef here 1)) (recur (inc pc)))
+            (== op OANY) (do (when (<= ch 255) (fwd aft bef here 1)) (recur (inc pc)))
+            (== op OANYOF) (do (when (and (<= ch 255) (ch-in? (aget sets (OPND s)) ch)) (fwd aft bef here 1))
+                               (recur (inc pc)))
+            (or (== op OBACK_) (== op O_BACK) (== op OPLUS_) (== op O_QUEST) (== op OLPAREN) (== op ORPAREN)
+                (== op O_CH))
+            (do (fwd aft aft here 1) (recur (inc pc)))
+            (== op O_PLUS)
+            (let [n (OPND s)]
+              (fwd aft aft here 1)
+              (let [i (.get aft (int (- here n)))]
+                (when (.get aft (int here)) (.set aft (int (- here n))))
+                (if (and (not i) (.get aft (int (- here n))))
+                  (recur (- pc n))
+                  (recur (inc pc)))))
+            (or (== op OQUEST_) (== op OCH_))
+            (do (fwd aft aft here 1) (fwd aft aft here (OPND s)) (recur (inc pc)))
+            (== op OOR1)
+            (do (when (.get aft (int here))
+                  (let [look (loop [look 1] (let [x (aget strip (+ pc look))]
+                                              (if (== (OP x) O_CH) look (recur (+ look (OPND x))))))]
+                    (fwd aft aft here look)))
+                (recur (inc pc)))
+            (== op OOR2)
+            (let [n (OPND s)]
+              (fwd aft aft here 1)
+              (when (not= (OP (aget strip (+ pc n))) O_CH) (fwd aft aft here n))
+              (recur (inc pc)))
+            :else (recur (inc pc))))
+        aft))))
+
+;; A lazy DFA over step for one (startst, stopst): its interned state sets and memoized transitions.
+(deftype Dfa [^Re g ^long startst ^long stopst ^HashMap ids ^ArrayList sets ^ArrayList chf ^ArrayList chs
+              ^ArrayList flg ^long fresh ^long empty])
+
+(defn- intern-set ^long [^Dfa d ^BitSet b]
+  (let [^HashMap ids (.-ids d)]
+    (if-let [i (.get ids b)]
+      (long i)
+      (let [i (.size ^ArrayList (.-sets d))]
+        (.put ids b i)
+        (.add ^ArrayList (.-sets d) b)
+        (.add ^ArrayList (.-chf d) nil)
+        (.add ^ArrayList (.-chs d) nil)
+        (.add ^ArrayList (.-flg d) (long-array 16 -1))
+        i))))
+
+(defn- dfa ^Dfa [^Re g ^long startst ^long stopst]
+  (let [k (+ (* startst 1000003) stopst) ^HashMap dfas (.-dfas g)]
+    (or (.get dfas k)
+        (let [d0 (Dfa. g startst stopst (HashMap.) (ArrayList.) (ArrayList.) (ArrayList.) (ArrayList.) 0 0)
+              b (doto (BitSet.) (.set (int startst)))
+              b (step! g startst stopst b NOTHING b)
+              fresh (intern-set d0 b)
+              empty (intern-set d0 (BitSet.))
+              d (Dfa. g startst stopst (.-ids d0) (.-sets d0) (.-chf d0) (.-chs d0) (.-flg d0) fresh empty)]
+          (.put dfas k d)
+          d))))
+
+(defn- has? [^Dfa d ^long id ^long state] (.get ^BitSet (.get ^ArrayList (.-sets d) (int id)) (int state)))
+
+(defn- char-step
+  "tmp = st; st = (fast? fresh : empty); st = step(tmp, c, st)"
+  ^long [^Dfa d ^long id ^long c fast?]
+  (let [^ArrayList tab (if fast? (.-chf d) (.-chs d))
+        ^longs row (or (.get tab (int id)) (let [r (long-array 256 -1)] (.set tab (int id) r) r))
+        v (aget row c)]
+    (if (>= v 0)
+      v
+      (let [^ArrayList sets (.-sets d)
+            base ^BitSet (.clone ^BitSet (.get sets (int (if fast? (.-fresh d) (.-empty d)))))
+            r (intern-set d (step! (.-g d) (.-startst d) (.-stopst d) (.get sets (int id)) c base))]
+        (aset ^longs (.get tab (int id)) c r)
+        r))))
+
+;; the flag code between lastc and c: [flagch steps boweow]
+(defn- flag-code ^long [^Re g ^long lastc ^long c]
+  (let [nl (not (zero? (bit-and (.-cflags g) REG_NEWLINE)))
+        bol (or (and (== lastc 10) nl) (== lastc OUT))
+        eol (or (and (== c 10) nl) (== c OUT))
+        f0 (cond (and bol eol) 3 bol 1 eol 2 :else 0)       ;; 0 none 1 BOL 2 EOL 3 BOLEOL
+        bow (and (or (== f0 1) (and (not= lastc OUT) (not (isword? lastc)))) (and (not= c OUT) (isword? c)))
+        f1 (if bow 4 f0)
+        eow (and (and (not= lastc OUT) (isword? lastc)) (or (== f1 2) (and (not= c OUT) (not (isword? c)))))]
+    (+ (* f0 3) (cond eow 2 bow 1 :else 0))))
+
+(defn- flag-step ^long [^Dfa d ^long id ^long code]
+  (let [^longs row (.get ^ArrayList (.-flg d) (int id)) v (aget row code)]
+    (if (>= v 0)
+      v
+      (let [^Re g (.-g d) f0 (quot code 3) bw (rem code 3)
+            ch (case (int f0) 0 0 1 BOL 2 EOL 3 BOLEOL)
+            i (case (int f0) 0 0 1 (.-nbol g) 2 (.-neol g) 3 (+ (.-nbol g) (.-neol g)))
+            b ^BitSet (.clone ^BitSet (.get ^ArrayList (.-sets d) (int id)))
+            b (loop [k i b b] (if (> k 0) (recur (dec k) (step! g (.-startst d) (.-stopst d) b ch b)) b))
+            b (case (int bw) 0 b 1 (step! g (.-startst d) (.-stopst d) b BOW b) 2 (step! g (.-startst d) (.-stopst d) b EOW b))
+            r (intern-set d b)]
+        (aset ^longs (.get ^ArrayList (.-flg d) (int id)) code r)
+        r))))
+
+;; the match: s the subject, beginp/endp the REG_STARTEND range, coldp found by fast, pmatch, lastpos
+(deftype M [^Re g ^String s ^long beginp ^long endp ^longs regs ^longs pmatch ^longs lastpos])
+;; regs: 0 coldp
+
+(defn- at ^long [^M m ^long p] (if (== p (.-endp m)) OUT (int (.charAt ^String (.-s m) (int p)))))
+(defn- before ^long [^M m ^long p] (if (== p (.-beginp m)) OUT (int (.charAt ^String (.-s m) (int (dec p))))))
+
+(defn- fast ^long [^M m ^long start ^long stop ^long startst ^long stopst]
+  (let [^Re g (.-g m) d (dfa g startst stopst) fresh (.-fresh d)]
+    (loop [p start c (before m start) st fresh coldp -1]
+      (let [lastc c c (at m p)
+            coldp (if (== st fresh) p coldp)
+            st (flag-step d st (flag-code g lastc c))]
+        (if (or (has? d st stopst) (== p stop))
+          (do (aset ^longs (.-regs m) 0 coldp)
+              (if (has? d st stopst) (inc p) -1))
+          (recur (inc p) c (char-step d st c true) coldp))))))
+
+(defn- slow ^long [^M m ^long start ^long stop ^long startst ^long stopst]
+  (let [^Re g (.-g m) ^longs strip (.-strip g) ^String s (.-s m)
+        ;; quickly skip over fixed character matches at the start
+        [p startst] (loop [p start ss startst]
+                      (if (< ss stopst)
+                        (let [x (aget strip ss) op (OP x)]
+                          (cond (or (== op OLPAREN) (== op ORPAREN)) (recur p (inc ss))
+                                (== op OCHAR) (if (or (== p stop) (not= (int (.charAt s (int p))) (OPND x)))
+                                                [-1 ss]
+                                                (recur (inc p) (inc ss)))
+                                :else [p ss]))
+                        [p ss]))
+        p (long p) startst (long startst)]
+    (if (< p 0)
+      -1
+      (let [d (dfa g startst stopst) empty (.-empty d)]
+        (loop [p p c (before m p) st (.-fresh d) matchp -1]
+          (let [lastc c c (at m p)
+                st (flag-step d st (flag-code g lastc c))
+                matchp (if (has? d st stopst) p matchp)]
+            (if (or (== st empty) (== p stop))
+              matchp
+              (recur (inc p) c (char-step d st c false) matchp))))))))
+
+(defn- step-back ^long [^Re g ^String s ^long start ^long stop ^long startst ^long stopst]
+  (let [^longs strip (.-strip g) res (dec stop)
+        startst (loop [ss startst] (if (and (< ss stopst) (== (OP (aget strip ss)) ORPAREN)) (recur (inc ss)) ss))]
+    (if (or (>= startst stopst) (not= (OP (aget strip startst)) OCHAR))
+      res
+      (let [ch (OPND (aget strip startst))]
+        (loop [res res]
+          (if (== res start)
+            res
+            (if (and (== (int (.charAt s (int res))) ch)
+                     (let [nextst (inc startst) nx (inc res)]
+                       (or (>= nextst stopst) (not= (OP (aget strip nextst)) OCHAR) (>= nx stop)
+                           (== (int (.charAt s (int nx))) (OPND (aget strip nextst))))))
+              res
+              (recur (dec res)))))))))
+
+(defn- dissect ^long [^M m ^long start ^long stop ^long startst ^long stopst]
+  (let [^Re g (.-g m) ^longs strip (.-strip g) ^longs pm (.-pmatch m)]
+    (loop [ss startst sp start]
+      (if (>= ss stopst)
+        sp
+        (let [s0 (aget strip ss) op (OP s0)
+              es (inc (cond (or (== op OPLUS_) (== op OQUEST_)) (+ ss (OPND s0))
+                            (== op OCH_) (loop [es ss] (if (not= (OP (aget strip es)) O_CH) (recur (+ es (OPND (aget strip es)))) es))
+                            :else ss))]
+          (cond
+            (or (== op OCHAR) (== op OANY) (== op OANYOF)) (recur es (inc sp))
+            (or (== op OBOL) (== op OEOL) (== op OBOW) (== op OEOW)) (recur es sp)
+            (or (== op OQUEST_) (== op OPLUS_) (== op OCH_))
+            (let [rest (loop [stp stop]
+                         (let [rest (slow m sp stp ss es)
+                               tail (slow m rest stop es stopst)]
+                           (if (== tail stop)
+                             rest
+                             (recur (if (== op OCH_) (dec rest) (step-back g (.-s m) sp rest es stopst))))))]
+              (cond
+                (== op OQUEST_)
+                (let [ssub (inc ss) esub (dec es)]
+                  (when (>= (slow m sp rest ssub esub) 0) (dissect m sp rest ssub esub))
+                  (recur es rest))
+                (== op OPLUS_)
+                (let [ssub (inc ss) esub (dec es)
+                      [ssp sep] (loop [ssp sp oldssp sp]
+                                  (let [sep (slow m ssp rest ssub esub)]
+                                    (if (or (< sep 0) (== sep ssp))
+                                      (if (< sep 0) [oldssp ssp] [ssp sep])
+                                      (recur sep ssp))))]
+                  (dissect m ssp sep ssub esub)
+                  (recur es rest))
+                :else
+                (let [[ssub esub] (loop [ssub (inc ss) esub (dec (+ ss (OPND s0)))]
+                                    (if (== (slow m sp rest ssub esub) rest)
+                                      [ssub esub]
+                                      (let [esub (inc esub) ssub (inc esub) esub (+ esub (OPND (aget strip esub)))
+                                            esub (if (== (OP (aget strip esub)) OOR2) (dec esub) esub)]
+                                        (recur ssub esub))))]
+                  (dissect m sp rest ssub esub)
+                  (recur es rest))))
+            (== op OLPAREN) (do (aset pm (* 2 (OPND s0)) sp) (recur es sp))
+            (== op ORPAREN) (do (aset pm (inc (* 2 (OPND s0))) sp) (recur es sp))
+            :else (recur es sp)))))))
+
+(defn- backref ^long [^M m ^long start ^long stop ^long startst ^long stopst ^long lev ^long rec]
+  (let [^Re g (.-g m) ^longs strip (.-strip g) ^String s (.-s m) ^longs pm (.-pmatch m) ^longs lastpos (.-lastpos m)
+        nl (not (zero? (bit-and (.-cflags g) REG_NEWLINE)))
+        beginp (.-beginp m) endp (.-endp m)
+        ch (fn ^long [^long i] (int (.charAt s (int i))))
+        ;; the easy stuff: returns [ss sp] at the first hard op, [-1 sp] on failure, [-2 sp] when done
+        [ss sp] (loop [ss startst sp start]
+                  (if (>= ss stopst)
+                    [-2 sp]
+                    (let [x (aget strip ss) op (OP x)]
+                      (cond
+                        (== op OCHAR) (if (or (== sp stop) (not= (ch sp) (OPND x))) [-1 sp] (recur (inc ss) (inc sp)))
+                        (== op OANY) (if (== sp stop) [-1 sp] (recur (inc ss) (inc sp)))
+                        (== op OANYOF) (if (or (== sp stop) (not (ch-in? (aget ^objects (.-sets g) (OPND x)) (ch sp))))
+                                         [-1 sp] (recur (inc ss) (inc sp)))
+                        (== op OBOL) (if (or (== sp beginp) (and (< sp endp) (== (ch (dec sp)) 10) nl))
+                                       (recur (inc ss) sp) [-1 sp])
+                        (== op OEOL) (if (or (== sp endp) (and (< sp endp) (== (ch sp) 10) nl))
+                                       (recur (inc ss) sp) [-1 sp])
+                        (== op OBOW) (if (and (or (== sp beginp) (and (< sp endp) (== (ch (dec sp)) 10) nl)
+                                                  (and (> sp beginp) (not (isword? (ch (dec sp))))))
+                                              (and (< sp endp) (isword? (ch sp))))
+                                       (recur (inc ss) sp) [-1 sp])
+                        (== op OEOW) (if (and (or (== sp endp) (and (< sp endp) (== (ch sp) 10) nl)
+                                                  (and (< sp endp) (not (isword? (ch sp)))))
+                                              (and (> sp beginp) (isword? (ch (dec sp)))))
+                                       (recur (inc ss) sp) [-1 sp])
+                        (or (== op O_QUEST) (== op O_CH)) (recur (inc ss) sp)
+                        (== op OOR1) (let [ss (loop [ss (inc ss)]
+                                                (let [x (aget strip ss) ss (+ ss (OPND x))]
+                                                  (if (not= (OP (aget strip ss)) O_CH) (recur ss) ss)))]
+                                       (recur (inc ss) sp))
+                        :else [ss sp]))))
+        ss (long ss) sp (long sp)]
+    (cond
+      (== ss -1) -1
+      (== ss -2) (if (not= sp stop) -1 sp)
+      :else
+      (let [x (aget strip ss) op (OP x)]
+        (cond
+          (== op OBACK_)
+          (let [i (OPND x) so (aget pm (* 2 i)) eo (aget pm (inc (* 2 i)))]
+            (if (== eo -1)
+              -1
+              (let [len (- eo so)]
+                (cond (and (zero? len) (> rec MAX_RECURSION)) -1
+                      (> sp (- stop len)) -1
+                      (not (.regionMatches s (int sp) s (int so) (int len))) -1
+                      :else (let [ss (loop [ss ss] (if (not= (aget strip ss) (bit-or O_BACK i)) (recur (inc ss)) ss))]
+                              (backref m (+ sp len) stop (inc ss) stopst lev (if (zero? len) (inc rec) rec)))))))
+          (== op OQUEST_)
+          (let [dp (backref m sp stop (inc ss) stopst lev rec)]
+            (if (>= dp 0) dp (backref m sp stop (+ ss (OPND x) 1) stopst lev rec)))
+          (== op OPLUS_)
+          (do (aset lastpos (inc lev) sp)
+              (backref m sp stop (inc ss) stopst (inc lev) rec))
+          (== op O_PLUS)
+          (if (== sp (aget lastpos lev))
+            (backref m sp stop (inc ss) stopst (dec lev) rec)
+            (do (aset lastpos lev sp)
+                (let [dp (backref m sp stop (inc (- ss (OPND x))) stopst lev rec)]
+                  (if (< dp 0) (backref m sp stop (inc ss) stopst (dec lev) rec) dp))))
+          (== op OCH_)
+          (loop [ssub (inc ss) esub (dec (+ ss (OPND x)))]
+            (let [dp (backref m sp stop ssub stopst lev rec)]
+              (cond (>= dp 0) dp
+                    (== (OP (aget strip esub)) O_CH) -1
+                    :else (let [esub (inc esub) ssub (inc esub) esub (+ esub (OPND (aget strip esub)))
+                                esub (if (== (OP (aget strip esub)) OOR2) (dec esub) esub)]
+                            (recur ssub esub)))))
+          (== op OLPAREN)
+          (let [i (OPND x) k (* 2 i) save (aget pm k)]
+            (aset pm k sp)
+            (let [dp (backref m sp stop (inc ss) stopst lev rec)]
+              (if (>= dp 0) dp (do (aset pm k save) -1))))
+          (== op ORPAREN)
+          (let [i (OPND x) k (inc (* 2 i)) save (aget pm k)]
+            (aset pm k sp)
+            (let [dp (backref m sp stop (inc ss) stopst lev rec)]
+              (if (>= dp 0) dp (do (aset pm k save) -1))))
+          :else -1)))))
+
+(defn- matcher
+  "matcher(g, s, nmatch, pmatch, REG_STARTEND) on s[start, stop): nil (REG_NOMATCH) or a long[2*nmatch] of offsets
+  into s (-1 for a subexpression that did not take part)."
+  [^Re g ^String s ^long nmatch ^long start ^long stop]
+  (let [must (.-must g)]
+    (if (and must (let [i (.indexOf s ^String must (int start))] (or (< i 0) (> (+ i (.length ^String must)) stop))))
+      nil
+      (let [nsub (.-nsub g) gf (inc (.-firststate g)) gl (.-laststate g)
+            pm (long-array (* 2 (inc nsub)) -1)
+            m (M. g s start stop (long-array 1) pm (long-array (inc (.-nplus g))))
+            ^longs regs (.-regs m)]
+        (loop [start start]
+          (let [endp (fast m start stop gf gl)]
+            (if (< endp 0)
+              nil
+              (let [endp (loop [] (let [e (slow m (aget regs 0) stop gf gl)]
+                                    (if (>= e 0) e (do (aset regs 0 (inc (aget regs 0))) (recur)))))
+                    coldp (aget regs 0)]
+                (if (and (<= nmatch 1) (not (.-backrefs g)))
+                  (let [r (long-array 2)] (aset r 0 coldp) (aset r 1 endp) r)
+                  (do
+                    (java.util.Arrays/fill pm -1)
+                    (let [dp (if-not (.-backrefs g)
+                               (dissect m coldp endp gf gl)
+                               (backref m coldp endp gf gl 0 0))
+                          [dp endp] (if (>= dp 0)
+                                      [dp endp]
+                                      (loop [endp endp]
+                                        (if (<= endp coldp)
+                                          [-1 endp]
+                                          (let [e (slow m coldp (dec endp) gf gl)]
+                                            (if (< e 0)
+                                              [-1 e]
+                                              (let [dp (backref m coldp e gf gl 0 0)]
+                                                (if (>= dp 0) [dp e] (recur e))))))))
+                          dp (long dp) endp (long endp)]
+                      (cond
+                        (>= dp 0)
+                        (let [r (long-array (* 2 nmatch) -1)]
+                          (aset r 0 coldp) (aset r 1 endp)
+                          (loop [i 1] (when (and (< i nmatch) (<= i nsub))
+                                        (aset r (* 2 i) (aget pm (* 2 i))) (aset r (inc (* 2 i)) (aget pm (inc (* 2 i))))
+                                        (recur (inc i))))
+                          r)
+                        (== coldp stop) (when (>= endp 0)   ;; the engine's \"false alarm\" at the end: no defined match
+                                          (let [r (long-array (* 2 nmatch) -1)] (aset r 0 coldp) (aset r 1 endp) r))
+                        :else (recur (inc coldp))))))))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Regex.cpp
+
+(def ^:const IgnoreCase 1)
+(def ^:const Newline 2)
+(def ^:const BasicRegex 4)
+
+(defn regex
+  "llvm::Regex(regex, Flags) (IgnoreCase, Newline; always extended here: FileCheck uses no BasicRegex)."
+  ^Re [^String pattern ^long flags]
+  (compile-re pattern (bit-or REG_EXTENDED
+                              (if (zero? (bit-and flags IgnoreCase)) 0 REG_ICASE)
+                              (if (zero? (bit-and flags Newline)) 0 REG_NEWLINE))))
+
+(defn valid-error
+  "Regex::isValid: nil when valid, else regerror's message."
+  [^Re re] (let [e (.-error re)] (when-not (zero? e) (error-string e))))
+
+(defn num-matches ^long [^Re re] (.-nsub re))
+
+(defn match
+  "Regex::match(String, &Matches) on s[from, to): nil, or a long[2*(nsub+1)] of [so eo] offsets into s (-1 -1 for a group
+  that did not match)."
+  [^Re re ^String s ^long from ^long to]
+  (when (zero? (.-error re))
+    (matcher re s (inc (.-nsub re)) from to)))
+
+(def ^:private metachars "()^$|*+?.[]\\{}")
+
+(defn escape
+  "Regex::escape: a backslash before each of ()^$|*+?.[]\\{} (and NUL, as strchr finds the terminator)."
+  ^String [^String s]
+  (let [sb (StringBuilder.)]
+    (dotimes [i (.length s)]
+      (let [c (.charAt s i)]
+        (when (or (>= (.indexOf metachars (int c)) 0) (== (int c) 0)) (.append sb \\))
+        (.append sb c)))
+    (.toString sb)))
