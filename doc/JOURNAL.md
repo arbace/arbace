@@ -37181,3 +37181,17 @@ is not exercised here.) Not added to test/reap/cells.edn (the main host's).
 ## 2026-12-08: asm-rv-1207 takes 625-na-audit and 623-a64i-goroot; a64i's goroot record joins arm64's eval cell
 
 Merged mac/625-na-audit (b3f797c9c, fast-forward: goexperiment.* tags in the goroot classes, `keyed-record-problem`, self-test controls) and mac/623-a64i-goroot (29faefd1d: a64i's $GOROOT/test record re-recorded on the M2, 1,174 of 1,179 pass, 5 :not-arm64; budget.edn; 14 :speed rows removed from known.edn), no conflicts. By the user's decision (RVS102 (a), 2026-12-07) arm64 stayed at 100%, so test/reap/cells.edn's asm-arm64 :eval gained the goroot source (as riscv64's), with a control rule in test/crops/crops.edn (a64i-goroot/controls.txt). arm64 eval: 560 pass before, 1,734 pass + 5 na after. Records re-recorded (reap 60 of 60, 0 problems; crops-score self-test, judge --strict 0 problems; records-check, markers-check, gate/crops-test ok); asm-arm64 and asm-riscv64 1.0000 in all three scores, other crops unchanged.
+
+## 2026-12-08 - queue 629: D625-1 (a), R4's same producer at the nearest native release (branch 629-d625-prepared)
+
+The user's decision D625-1 (a) (2026-12-08, on queue 625's audit, reports/625-na-audit.md finding 7): R4 (RVS106 (a)) accepts the
+nearest native release of the same producer. gcc 16.2 is not packaged natively for x86-64; the native record
+(test/asm/rv64i/torture-native-results.edn, its header) names gcc (Alpine 15.2.0) 15.2.0 for the gcc16 packs. The 11 rows that
+rest on it (6 `:gcc-version`, 5 `:libc-interposition`, all gcc16-torture-O2/...) each record it in torture-run-triage.edn, a fifth
+field `{:native-producer "gcc (Alpine 15.2.0) 15.2.0"}` (the judge, arbace.asm.riscv64.torture-run, reads the first four). R4's
+key in crops.score (`native-producer-ok?`, part of `na-key-holds?`'s `:native-same-status`) requires it for a row whose pack's
+release (gcc16's 16) no version of the header starts with: a producer the header names, of the pack's family. clang23's rows need
+none (the header's 23.1.7). Self-test controls: a gcc16 row without the field, with clang's producer, with a release the header
+does not name (each refused), beside a holding gcc16 row and a clang23 row. A mutant (one row's field removed) gives 1 problem in
+`--judge`. RVS106's decided text in doc/asm/RISCV64-SURVEY.md states it. The rows stay n/a. Alternatives: (b) rebuild the 11
+natively with gcc 16.2, (c) by design until then (not taken, the user).
