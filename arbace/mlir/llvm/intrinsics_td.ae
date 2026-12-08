@@ -13,7 +13,8 @@
     :ops names, by name: its enum, whether it is overloaded, its function attributes as IntrinsicEmitter's EmitAttributes makes
     them (nounwind unless Throws ... nocreateundeforpoison, the memory effects as MemoryEffects' int value when they are not
     unknown, getEffectiveME's side effects), its argument attributes by attribute index (0 the return, i+1 the parameter i),
-    and for a variadic one (its last parameter type llvm_vararg_ty) :vararg, the number of its fixed parameters.
+    for a variadic one (its last parameter type llvm_vararg_ty) :vararg, the number of its fixed parameters, and :pretty, its
+    ArgInfo's [argument ArgName ImmArgPrinter] (Intrinsic::printImmArg, AsmWriter's comment of a constant argument).
 
   `-main`: `table MLIR-INCLUDE LLVM-INCLUDE OUT` writes the table, `check MLIR-INCLUDE LLVM-INCLUDE FILE [CONTROL]` makes it
   again and compares, a CONTROL copy with one value changed required to differ (bin/repr-mlir translate intrinsics [--record])."
@@ -128,7 +129,15 @@
       (contains? s "Align") (arg st :align (iv p "Align"))
       (contains? s "Dereferenceable") (arg st :dereferenceable (iv p "Bytes"))
       (contains? s "Range") (arg st :range (iv p "Lower") (iv p "Upper"))
-      (contains? s "ArgInfo") st
+      ;; addPrettyPrintFunction(ArgNo - 1, ArgName, FuncName): Intrinsic::printImmArg's comment of a constant argument
+      (contains? s "ArgInfo")
+      (let [props (vec (fv p "Properties"))
+            the (fn [cls fld] (some #(when (contains? (sups %) cls) (sv % fld)) props))]
+        (doseq [q props :when (not (some (sups q) ["ArgName" "ImmArgPrinter"]))]
+          (throw (ex-info (str "unknown ArgProperty " (tg/ename q)) {})))
+        (when (some #(= (dec (iv p "ArgNo")) (first %)) (:pretty st))
+          (throw (ex-info (str "ArgInfo for argument " (dec (iv p "ArgNo")) " is already defined") {})))
+        (update st :pretty (fnil conj []) [(dec (iv p "ArgNo")) (or (the "ArgName" "Name") "") (or (the "ImmArgPrinter" "FuncName") "")]))
       :else (throw (ex-info (str "unknown intrinsic property " nm) {})))))
 
 (def ^:private fn-attr-order
@@ -159,7 +168,8 @@
           ;; a last parameter llvm_vararg_ty: a variadic function type of the other parameters
           (= "llvm_vararg_ty" (some-> (fv r "ParamTypes") peek tg/ename)) (assoc :vararg (dec (count (fv r "ParamTypes"))))
           (not= me all-modref) (assoc :memory me)
-          (seq args) (assoc :args args))]))
+          (seq args) (assoc :args args)
+          (seq (:pretty st)) (assoc :pretty (:pretty st)))]))
 
 (defn llvm-intrinsics
   "The intrinsics of Intrinsics.td (read from INCLUDE, the pinned llvm/include) that are target-independent or whose enum is

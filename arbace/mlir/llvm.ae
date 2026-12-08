@@ -150,7 +150,18 @@
               "ppc_fp128" 'ppc_fp128
               "target" (apply list 'target (:extTypeName m) (concat (map ltype (:typeParams m)) (:intParams m)))
               (refuse (str "the LLVM type " (nth t 2)))))
-          (fail (str "cannot be converted to LLVM IR: " (pr-str t))))
+          ;; translate(PtrLikeTypeInterface): ptr.ptr whose memory space is an LLVMAddrSpaceAttrInterface, its getAddressSpace:
+          ;; llvm.address_space's value, NVVMMemorySpaceAttr's enum value (NVVMOps.td's NVVMMemorySpace, NVVMDialect.cpp)
+          (let [ms (when (= ["ptr" "ptr"] [(second t) (nth t 2)]) (:memorySpace (nth t 3)))
+                as (when (seq? ms)
+                     (condp = (vec (take 3 ms))
+                       ['dialect-attr "llvm" "address_space"] (long (int-value (or (:addressSpace (nth ms 3)) 0)))
+                       ['dialect-attr "nvvm" "memory_space"] ({"generic" 0 "global" 1 "shared" 3 "constant" 4 "local" 5 "tensor" 6
+                                                                "shared_cluster" 7} (:value (nth ms 3)))
+                       nil))]
+            (cond (nil? as) (fail (str "cannot be converted to LLVM IR: " (pr-str t)))
+                  (zero? (long as)) 'ptr
+                  :else (list 'ptr as))))
         (fail (str "cannot be converted to LLVM IR: " (pr-str t))))
       :else (fail (str "cannot be converted to LLVM IR: " (pr-str t))))))
 
@@ -456,6 +467,30 @@
       (if-let [[b nm] (first ns)]
         (let [b (long b)] (if (= b (bit-and m b)) (recur (rest ns) (bit-and m (bit-not b)) (conj out nm)) (recur (rest ns) m out)))
         (str/join " " out)))))
+
+(defn- arg-comments
+  "AsmWriter's comments of a call's constant arguments when it calls an intrinsic whose ArgInfo pretty-prints them
+  (Intrinsic::hasPrettyPrintedArgs): {:callee NAME :at {argument \"comment\"}} for the writer, nil when none. Each is
+  Intrinsic::printImmArg's text (IntrinsicEmitter's EmitPrettyPrintArguments): the ArgName and `=`, then the printer's;
+  printFPClassMask (llvm/lib/IR/Intrinsics.cpp) prints the FPClassTest (FloatingPointMode.cpp's operator<<)."
+  [callee args]
+  (when-let [nm (when (= :global (:k callee)) (:name callee))]
+    (when (str/starts-with? nm "llvm.")
+      (when-let [pretty (:pretty (second (intr/lookup nm)))]
+        (let [at (into (sorted-map)
+                       (for [[i an fnm] pretty
+                             :let [a (nth args i nil)]
+                             :when (and a (not (#{:local :md :asm} (:k a))))
+                             :let [txt (str (when (seq an) (str an "="))
+                                            (case fnm
+                                              "" ""
+                                              "printFPClassMask" (if (and (= :int (:k a)) (ir/int-width (:t a)))
+                                                                  (str "(" (fp-class-text (long (ir/unsigned-of (:n a) (ir/int-width (:t a))))) ")")
+                                                                  (refuse (str "printFPClassMask of " (pr-str a))))
+                                              (refuse (str "the intrinsic argument printer " fnm))))]
+                             :when (seq txt)]
+                         [i txt]))]
+          (when (seq at) {:callee nm :at at}))))))
 
 (defn- param-attr
   "One MLIR parameter attribute (key, value) as an attribute value: :kw, (:kw v), [\"k\" \"v\"]."
@@ -1055,6 +1090,7 @@
         [arg-attrs ret-attrs] (call-arg-attrs f (count args))
         fn-attrs (ir/attr-sort (call-fn-attrs f))]
     (let [v (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs fn-attrs :md (into (vec (keep identity [(branch-weights f)])) (aa-attachments f))
+                    :arg-comments (when-not indirect? (arg-comments callee args))
                     :form (fn [w] (call-form w 'call ret fty callee args arg-attrs ret-attrs fn-attrs
                                              (concat (when tail [:tail tail]) (when (seq fmf) [:fmf fmf]) (when cc [:cconv cc])
                                                      (bundles-opt w bundles))))})]
@@ -1143,6 +1179,7 @@
         fmf (if (fp-math-type? ret) *fmf* [])]
     (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs (vec fn-attrs) :md (vec md)
             :md-operands (vec (keep #(when (= :md (:k %)) (:node %)) args))
+            :arg-comments (arg-comments callee args)
             :form (fn [w] (call-form w 'call ret fty callee args (or arg-attrs []) (or ret-attrs []) (vec fn-attrs)
                                      (concat (when (seq fmf) [:fmf fmf]) (bundles-opt w bundles))))})))
 
@@ -1265,11 +1302,11 @@
                           rest-ops (subvec opds (+ 1 d))]
                       (into [(subvec opds 1 (+ 1 d))]
                             (loop [cs cases off 0 out []]
-                              (if-let [c (first cs)] (recur (rest cs) (+ off c) (conj out (subvec rest-ops off (+ off c)))) out))))
+                              (if-let [c (first cs)] (recur (rest cs) (+ off (long c)) (conj out (subvec rest-ops off (+ off (long c))))) out))))
       "llvm.invoke" (let [[a b c] seg] [(subvec opds a (+ a b)) (subvec opds (+ a b) (+ a b c))])
       "llvm.indirectbr" (let [segs (dense-i32 (attr f :indbr_operand_segments)) rest-ops (subvec opds 1)]
                           (loop [cs segs off 0 out []]
-                            (if-let [c (first cs)] (recur (rest cs) (+ off c) (conj out (subvec rest-ops off (+ off c)))) out)))
+                            (if-let [c (first cs)] (recur (rest cs) (+ off (long c)) (conj out (subvec rest-ops off (+ off (long c))))) out)))
       (fail (str "successor operands of " nm)))))
 
 (defn- branch-weights

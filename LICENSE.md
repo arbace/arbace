@@ -2334,9 +2334,11 @@ covers what.
   `llvm/include/llvm/BinaryFormat/Dwarf.def` (the flags' and encodings' values); for the intrinsics (Q2)
   `ModuleTranslation.cpp`'s `createIntrinsicCall`, `LLVMOpBase.td`'s `LLVM_IntrOpBase` and `LLVMIntrinsicOps.td`'s builders,
   `LLVMToLLVMIRTranslation.cpp`'s `convertCallLLVMIntrinsicOp` and `convertOperandBundles`, `llvm/lib/IR/Intrinsics.cpp`
-  (`getMangledTypeStr`, `getIntrinsicNameImpl`, `getOrInsertDeclaration`), `IRBuilder.cpp` (the masked intrinsics,
+  (`getMangledTypeStr`, `getIntrinsicNameImpl`, `getOrInsertDeclaration`, `printFPClassMask`), `IRBuilder.cpp` (the masked intrinsics,
   `CreateConstrainedFPCall`, `CreateNoAliasScopeDeclaration`), `llvm/include/llvm/IR/MatrixBuilder.h`, `FPEnv.cpp`,
-  `llvm/utils/TableGen/Basic/CodeGenIntrinsics.cpp` and `IntrinsicEmitter.cpp` (the properties and `getAttributes`); for the
+  `llvm/utils/TableGen/Basic/CodeGenIntrinsics.cpp` and `IntrinsicEmitter.cpp` (the properties, `getAttributes` and
+  `printImmArg`), `AsmWriter.cpp`'s argument comments; `TypeToLLVM.cpp`'s `PtrLikeTypeInterface` with `NVVMOps.td`'s memory
+  spaces; for the
   folding, the constructs and the data layout (Q2) `llvm/lib/Analysis/ConstantFolding.cpp` (`SymbolicallyEvaluateGEP`,
   `CastGEPIndices`, `SymbolicallyEvaluateBinop`, `IsConstantOffsetFromGlobal`, `ConstantFoldConstant`), `ConstantFold.cpp`
   (`ConstantFoldBinaryInstruction`, `ConstantFoldGetElementPtr`), `Constants.cpp` (`getBinOpIdentity`, `getBinOpAbsorber`,

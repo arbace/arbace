@@ -135,6 +135,35 @@
      (.setLength p 0)
      (.add ^java.util.ArrayList (:cur s) (if override [g override] g)))))
 
+(defn- with-arg-comments
+  "The call's text `t` with AsmWriter's comments of its arguments (`/* TEXT */ ` before the argument, printInstruction's
+  PrintArgComment): `c` {:callee NAME :at {argument TEXT}}. The arguments are found after `@NAME(` at the list's depth 0."
+  ^String [^String t c]
+  (let [open (str "@" (:callee c) "(")
+        i0 (.indexOf t open)
+        _ (when (neg? i0) (throw (ex-info (str "the writer: no call of " (:callee c) " in " t) {})))
+        start (+ i0 (count open))
+        n (count t)
+        ;; the argument starts: after `(`, then after each `, ` at depth 0
+        starts (loop [i start depth 0 out [start]]
+                 (if (>= i n)
+                   out
+                   (let [ch (.charAt t (int i))]
+                     (cond
+                       (= ch \") (let [e (.indexOf t "\"" (int (inc i)))]
+                                   (when (neg? e) (throw (ex-info (str "the writer: an open string in " t) {})))
+                                   (recur (inc e) depth out))
+                       (#{\( \[ \{ \<} ch) (recur (inc i) (inc depth) out)
+                       (and (#{\) \] \} \>} ch) (zero? depth)) out
+                       (#{\) \] \} \>} ch) (recur (inc i) (dec depth) out)
+                       (and (= ch \,) (zero? depth)) (recur (+ i 2) depth (conj out (+ i 2)))
+                       :else (recur (inc i) depth out)))))
+        sb (StringBuilder. t)]
+    (doseq [[k txt] (rseq (into (sorted-map) (:at c)))]
+      (when (>= (long k) (count starts)) (throw (ex-info (str "the writer: no argument " k " in " t) {})))
+      (.insert sb (int (nth starts k)) (str "/* " txt " */ ")))
+    (str sb)))
+
 (defn- form!
   "A top-level form whose items are added by `f` (called with the stream)."
   [s form f]
@@ -348,7 +377,7 @@
                            (doseq [i (:insts b)]
                              ;; printDbgRecordLine's deeper indentation
                              (text! s (if (:record i) "    " "  "))
-                             (item! s)
+                             (item! s (when-let [c (:arg-comments i)] (fn [t] (with-arg-comments t c))))
                              (text! s "\n")))
                          (item! s)))))
             (text! s (if define? "\n" "\n")))))
@@ -373,7 +402,10 @@
                                       (let [items (pr/form-items form)]
                                         (when (not= (count items) (count gaps))
                                           (throw (ex-info "the writer's items" {:form form :items (count items) :gaps (count gaps)})))
-                                        (mapv (fn [[_ t] g] (if (vector? g) [(first g) (second g) (.hashCode ^String t)] g)) items gaps)))
+                                        (mapv (fn [[_ t] g] (if (vector? g)
+                                                                (let [o (second g)] [(first g) (if (fn? o) (o t) o) (.hashCode ^String t)])
+                                                                g))
+                                              items gaps)))
                                     forms (:gaps s)))
                    :end (str (:pending s))}]
         (full/print-full forms layer)))))

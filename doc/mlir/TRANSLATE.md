@@ -109,8 +109,8 @@ When a construct is not ported, the translation refuses with no verdict. Each re
 
 | Class | Kind | Rows now |
 |---|---|---|
-| `:reader` | deferred | 10 |
-| `:other-dialects` | deferred | 682 |
+| `:reader` | deferred | 0 |
+| `:other-dialects` | deferred | 690 |
 | `:llvm-constructs` | deferred | 0 |
 | `:cross-section-checks` | design | 5 |
 | `:no-check-lines` | na | 5 |
@@ -201,7 +201,11 @@ CodeGen .td files they include.
 - `Intrinsic::getAttributes` (IntrinsicEmitter's emitted code: the default properties, nounwind unless Throws, the memory
   effects, the argument attributes);
 - `getOrInsertDeclaration`: declarations appended at the module's end, a function of an intrinsic's name given the
-  intrinsic's attributes under its own, as `Function`'s constructor does.
+  intrinsic's attributes under its own, as `Function`'s constructor does;
+- `Intrinsic::printImmArg` (IntrinsicEmitter's `EmitPrettyPrintArguments`, from the table's `:pretty`, each intrinsic's
+  `ArgInfo`): AsmWriter prints a comment before a constant argument of such a call, `/* (none) */ i32 0` for
+  `llvm.is.fpclass`'s mask (`printFPClassMask`). Only `is.fpclass` has one among the table's intrinsics; another printer is
+  refused. The writer puts the comment into the call's text as an item override.
 
 `arbace.mlir.llvm` ports `createIntrinsicCall` (the base builder, with immargs, access groups, alias analysis, argument and
 result attributes, fast-math flags and operand bundles), `llvm.call_intrinsic`, and by hand the builders of their own that the
@@ -239,6 +243,9 @@ the translation's.
 - `ensureDistinctSuccessors` (`LegalizeForExport.cpp`): a block with arguments named twice by one terminator gets a new block
   for each later use. Two such blocks in one terminator are refused, because their order is a SmallDenseMap's.
 - A call's `addrspace(N)` (`maybePrintCallAddrSpace`), and `nofpclass` printed by its names (`FPClassTest`'s print).
+- `TypeToLLVM.cpp`'s `translate(PtrLikeTypeInterface)`: `!ptr.ptr` whose memory space is an `LLVMAddrSpaceAttrInterface`,
+  `#llvm.address_space<N>` or `#nvvm.memory_space<...>` (its enum's value, NVVMOps.td), is `ptr addrspace(N)`. ptr.mlir
+  then refuses at its first ptr op, `:other-dialects`, not with the type's error.
 
 ### The data layout
 
@@ -256,23 +263,23 @@ while the module is converted, not only while it is written, so that the folds s
 A program address space other than 0 is refused: `Function::Create` would put every function there. That refusal comes after
 the dialect attributes, so openmp-target-default-as.mlir refuses on omp first.
 
-## Measured (2026-12-08, mlir2-Q-translate 53b5f2d2d, mlir2-1208 6d621e8ff merged)
+## Measured (2026-12-08, mlir2-Q-translate with mlir2-1208 927aa2bf5 merged)
 
 **Sections: 707.**
 
 | Result | Count |
 |---|---|
-| pass | 246 |
+| pass | 247 |
 | fail | 5 (openmp-llvm#81-84 and attribute-tbaa#1, `:cross-section-checks`) |
 | unchecked | 5 |
-| refused | 451 (444 by other dialects, 7 by the reader) |
+| refused | 450, all by other dialects (by the first refusal: omp 346, nvvm 68, vcix 17, gpu 10, acc 4, a module flag of another dialect 3, ptr 1, rocdl 1); none by the reader |
 
-Every section that no other dialect or the reader blocks now translates: 256 of them. 246 pass, and the other 10 are the
-judge's classes (`:cross-section-checks`, `:no-check-lines`).
+Every section that no other dialect blocks now translates: 257 of them. 247 pass, and the other 10 are the judge's classes
+(`:cross-section-checks`, `:no-check-lines`).
 
-**Files: 285.** 44 pass, 241 refused.
+**Files: 285.** 45 pass, 240 refused.
 
-**Rows changed by Q2: 141** (from the record at mlir2-1208 6d621e8ff):
+**Rows changed by Q2: 141** (from the record at mlir2-1208 6d621e8ff, before the merge of 927aa2bf5):
 
 | Change | Sections | Files |
 |---|---|---|
@@ -283,15 +290,23 @@ judge's classes (`:cross-section-checks`, `:no-check-lines`).
 The passes by feature, sections and files together: debug info 27, intrinsics 36 (with mmra.mlir's rocdl intrinsic), folding 6,
 dense_resource 2, operand bundles 1, the byte type 1, ensureDistinctSuccessors 1. The rows blocked only by the data layout: 0.
 
-**Time and memory.** `--record` with files and controls: 24.5 s wall (19.3 s inside the check), peak RSS 1.48 GB
-(1,482,772 KB), under GOMEMLIMIT=2500MiB on stage 0. `bin/repr-mlir translate intrinsics`: 23 s, peak about 1.33 GB.
+**Rows changed by the merge of mlir2-1208 927aa2bf5** (its reader reads `llvm.intr.coro.suspend`, `gpu.launch_func` and
+`ptr.ptr_add`), 10 against Q2's record:
+- llvmir-intrinsics.mlir#0 and its file: refused (the reader) → pass;
+- gpu.mlir#0, #4-#7 and its file: the reader's refusal → `the top-level operation gpu.binary`, `:other-dialects`;
+- ptr.mlir#0 and its file: the reader's refusal → `the operation ptr.ptr_add`, `:other-dialects`. At the merge's own record it
+  was an error of the ptr type (`:error`, `:fail`), which `translate(PtrLikeTypeInterface)` removes.
+
+**Time and memory.** `--record` with files and controls: 26.3 s wall (20.2 s inside the check), peak RSS 1.57 GB
+(1,568,232 KB), under GOMEMLIMIT=2500MiB on stage 0. `bin/repr-mlir translate intrinsics`: 21 s, peak 1.32 GB.
 
 **The oracle, by hand.** Host LLVM 23.1.7, /usr/lib/llvm23/bin. The pinned sources win.
-- `llvm-as` accepted all 256 outputs of the record run, and `llvm-dis` printed all 256 back byte for byte (the ModuleID apart).
-- Intrinsic declarations: in the 31 outputs that declare intrinsics, the 171 declarations equal those `llvm-as` makes itself
-  when they are removed (LLParser declares a called intrinsic with `Intrinsic::getAttributes`). Before that,
-  llvmir-intrinsics.mlir (reader-blocked by coro.suspend, rewritten in generic form) passed FileCheck's 192 checks, with 302
-  declarations equal.
+- `llvm-as` accepted all 257 outputs of the record run, and `llvm-dis` printed all 257 back byte for byte (the ModuleID apart).
+  llvmir-intrinsics.mlir's output is what found `printImmArg`'s comment, which FileCheck's lines do not check.
+- Intrinsic declarations: in the 32 outputs that declare intrinsics, the 473 declarations equal those `llvm-as` makes itself
+  when they are removed (LLParser declares a called intrinsic with `Intrinsic::getAttributes`).
+- `printImmArg`: a hand file of four `is.fpclass` calls (masks 3, 519, 1023, 144, one through `llvm.call`) printed back by
+  `llvm-dis` byte for byte.
 - Folding: `test/mlir/translate-fold.{mlir,ll}` against `opt -passes=instsimplify`, 21 of 21 lines.
 - Data layout: data-layout.mlir's sections 0 and 1 pass the host FileCheck, and its three errors are the ones it expects. The
   35 data layout strings that test/Target/LLVMIR's `dlti.dl_spec`s translate to are accepted by `llvm-as` and printed back
@@ -308,7 +323,7 @@ dense_resource 2, operand bundles 1, the byte type 1, ensureDistinctSuccessors 1
 ## What is left (where the next part starts)
 
 1. The other dialects' `LLVMTranslationDialectInterface`s: OpenMP with OpenMPIRBuilder (see the plan below), NVVM (68
-   sections), VCIX (17), GPU (5), ROCDL (4), ACC (4), and the rest of Arm*, AMX, X86, XeVM, Ptr.
+   sections by the first refusal), VCIX (17), GPU (10), ACC (4), Ptr, ROCDL, and the rest of Arm*, AMX, X86, XeVM.
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
    vectors and floats, functions in a non-zero program address space.
 3. The import direction (`--import-llvm`) is track R's.
@@ -317,10 +332,11 @@ dense_resource 2, operand bundles 1, the byte type 1, ensureDistinctSuccessors 1
 
 **What it blocks.** A section is blocked by omp alone when its ops and dialect attributes, besides llvm's and builtin's, are only
 omp's. fir's and adapt's module attributes are ignored, because no translation interface reads them. Counted over the
-record's 451 refused sections, by walking their forms:
+record's refused sections, by walking their forms:
 - **346 sections** and **164 files** are blocked by omp alone. For 4 of those files, their other non-passing sections are the
   judge's classes.
-- 98 sections are blocked by other dialects (nvvm 68, vcix 17, gpu 5, rocdl 4, acc 4); 7 by the reader.
+- 104 sections are blocked by other dialects (nvvm, vcix, gpu, acc, ptr, rocdl); none by the reader (the census again at
+  the merge of mlir2-1208 927aa2bf5: the same 346 and 164).
 
 The 346, by family:
 
