@@ -18,6 +18,7 @@
             [arbace.repr.mlir.print :as p]
             [arbace.repr.mlir.apfloat :as fp]
             [arbace.repr.mlir.bytecode-llvm :as bl]
+            [arbace.repr.mlir.bytecode-props :as bp]
             [arbace.repr.mlir.bytecode-io :as io]
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-read :as br]
@@ -176,7 +177,9 @@
                 (doseq [o (:ops b)] (num-op o))))
             (dict [m] (into (sorted-map) (map (fn [[k v]] [(knm k) (ea v)]) m)))
             (norm-op [^java.util.HashMap op parent-region]
-              (let [reg (.get op :registered) props (.get op :props) attrs (.get op :attrs)]
+              (let [reg (.get op :registered) props (.get op :props) attrs (.get op :attrs)
+                    ;; the storage's values of the properties the forms leave out (L3)
+                    props (if reg (bw/filled-props (.get op :name) props) props)]
                 [(.get op :name)
                  (count (.get op :results))
                  (mapv #(.get ids %) (.get op :operands))
@@ -359,7 +362,7 @@
     (let [{:keys [line col msg]} (:error r)]
       (str file ":" (+ base-line (long (or line 0))) ":" (or col 0) ": error: " msg "\n"))))
 
-(declare verify-roundtrip)
+(declare verify-roundtrip unnamed)
 
 (defn mlir-opt
   "mlir-opt simulated for test/Bytecode's RUN lines: the input (bytecode by its magic, else MLIR text, split with
@@ -405,7 +408,10 @@
                               ;; version, the producer and the dialects' versions are the writer's config, not the input's
                               emit (let [w (write-bc (:forms sec) (when (bytecode? bs) (select-keys (:layer sec) [:uselists :ranges])) wopts)]
                                      (if (:bytes w) {:bytes (:bytes w)} {:diag (str "<stdin>:0:0: error: " (:error w) "\n")}))
-                              :else {:text (opt-print (:forms sec))})))
+                              ;; mlir-opt prints the IR it holds, which keeps no value or block name of a text input
+                              ;; (the printer numbers them): a text section's forms printed as read back from their
+                              ;; bytecode, which carries none (L3)
+                              :else {:text (opt-print (if (bytecode? bs) (:forms sec) (unnamed (:forms sec))))})))
                           sections)
             err (apply str (keep :diag results))
             out (if emit
@@ -414,6 +420,16 @@
         (if (and o-val (empty? err))
           {:exit 0 :out (byte-array 0) :err "" :fs (assoc fs o-val out)}
           {:exit (if (seq err) 1 0) :out out :err err :fs fs})))))
+
+(defn- unnamed
+  "A text section's forms without the text's value and block names: written to bytecode and read back, its resources
+  with it (the forms themselves when the writer refuses them)."
+  [forms]
+  (let [w (try (write-bc forms nil {}) (catch Throwable _ nil))
+        back (when (:bytes w) (read-bc (:bytes w) {:allow-unregistered true}))]
+    (if (and back (not (:error back)) (:forms back))
+      (:forms back)
+      forms)))
 
 (defn verify-roundtrip
   "mlir-opt's --verify-roundtrip for the bytecode half: the section written to bytecode and read back to the same normal
@@ -683,9 +699,10 @@
                 rs (m/read-section (sec (:subject c)))
                 rr (m/read-section (sec (:reference c)))
                 w (write-bc (:forms rs) nil {:version (or (:version c) 6)})
-                back (read-bc (:bytes w) {:allow-unregistered true})]
-            (if (= (binding [bw/*ranges* (set (:ranges (:layer back)))] (normal-form (first (filter op? (:forms back))) true))
-                   (normal-form (bw/root-form (bw/resolve-aliases (:forms rr))) true))
+                back (when (:bytes w) (read-bc (:bytes w) {:allow-unregistered true}))]
+            (if (and (:forms back)
+                     (= (binding [bw/*ranges* (set (:ranges (:layer back)))] (normal-form (first (filter op? (:forms back))) true))
+                   (normal-form (bw/root-form (bw/resolve-aliases (:forms rr))) true)))
               :same :differs))
     :filecheck (let [cmd (str (when (:not c) "not ") "mlir-opt %S/" (.getName (java.io.File. ^String (:input c)))
                               (when (:args c) (str " " (:args c))) " 2>&1 | FileCheck %s --check-prefix=" (:prefix c))
@@ -704,7 +721,8 @@
   (let [fails (java.util.ArrayList.) lines (java.util.ArrayList.)]
     (doseq [c controls]
       (let [v (try (binding [fp/*rounding* (or (:rounding c) fp/*rounding*)
-                                     bl/*broken* (if (:broken c) #{(:broken c)} bl/*broken*)]
+                                     bl/*broken* (if (:broken c) #{(:broken c)} bl/*broken*)
+                                     bp/*broken* (if (:broken c) #{(:broken c)} bp/*broken*)]
                              (control-result root c))
                    (catch Throwable e (keyword (str "error: " (.getMessage e)))))
             check (.startsWith ^String (:id c) "_check/")

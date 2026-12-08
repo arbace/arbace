@@ -2174,7 +2174,7 @@ covers what.
   data; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/bytecode.ae`, `bytecode_io.ae`, `bytecode_td.ae`, `bytecode_builtin.ae`, `bytecode_read.ae`,
-  `bytecode_write.ae`, `bytecode_dialects.ae` and `bytecode_llvm.ae` (L2), and `apfloat.ae` (shared with the printer's entry above since queue 633's
+  `bytecode_write.ae`, `bytecode_dialects.ae`, `bytecode_llvm.ae` (L2) and `bytecode_props.ae` (L3), and `apfloat.ae` (shared with the printer's entry above since queue 633's
   L2) (`arbace.repr.mlir.bytecode` and its parts: MLIR's bytecode, ML7, queue 633 track L, doc/mlir/BYTECODE.md),
   `bin/lib/repr-mlir/bytecode.bash`, `test/mlir/controls-bytecode.edn`,
   `test/mlir/divergences-bytecode.edn` and `test/mlir/bytecode-results.edn`: ports of `mlir/include/mlir/Bytecode/Encoding.h`
@@ -2184,13 +2184,17 @@ covers what.
   (`UnregisteredOpModel::populateInherentAttrs`), `mlir/lib/IR/AsmPrinter.cpp` (`printDenseElementsAttrImpl`,
   `printDenseIntElement`, `printDenseArrayAttr`, `printFloatValue`, `FallbackAsmResourceMap`), `mlir/lib/AsmParser/Parser.cpp`
   (`ParsedResourceEntry::getKind`), `mlir/tools/mlir-tblgen/BytecodeDialectGen.cpp` (its reading of the records) and
-  `OpDefinitionsGen.cpp` (`genPropertiesSupportForBytecode`, `populateInherentAttrs`' segment sizes),
+  `OpDefinitionsGen.cpp` (`genPropertiesSupport`'s order, `genPropertiesSupportForBytecode`, `populateInherentAttrs`' segment
+  sizes), the native properties' families of `mlir/include/mlir/IR/Properties.td` and `EnumAttr.td` (`writeToMlirBytecode`,
+  `readFromMlirBytecode`) with `mlir/lib/IR/ODSSupport.cpp`'s conversions (L3),
   `mlir/test/lib/Dialect/Test/TestDialectInterfaces.cpp`, `TestOpDefs.cpp` and `TestDialect.cpp` (the test dialect's bytecode
   interface and versioned properties), `mlir/lib/Dialect/LLVMIR/IR/LLVMDialectBytecode.cpp` (`readOptionalArrayRef`,
   `writeOptionalArrayRef`, `readOptionalInt`, `writeOptionalInt`; L2), `llvm/lib/Support/APFloat.cpp` and `APInt.cpp` (the float semantics, bit patterns,
   `toString`, rounding) and of lit's RUN-line semantics (`llvm/utils/lit`); `mlir/bytecode-builtin.edn` and `mlir/bytecode-llvm.edn`
   are generated from the pinned `mlir/include/mlir/IR/BuiltinDialectBytecode.td` and
-  `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td` (their C++ snippets are the LLVM Project's text); all from
+  `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td`, and `mlir/bytecode-props.edn` (L3) from the op records of
+  `mlir/include/mlir/Dialect/Affine/IR/AffineOps.td`, `LLVMIR/LLVMOps.td`, `Ptr/IR/PtrOps.td` and
+  `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (their C++ snippets are the LLVM Project's text); all from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the
   LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
