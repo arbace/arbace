@@ -1386,15 +1386,25 @@
 (defonce ^{:doc "A whole-section verifier (track M's arbace.mlir.verify sets it): (f forms) -> nil, or the first failure's
   message."} verify-hook (atom nil))
 
+(def ^:dynamic *verify-forms*
+  "The section's forms while verify-failure runs (nil elsewhere): a verifier that asks of the IR around its op (the parent
+  op, an operand's defining op, a symbol: arbace.repr.mlir.ops.omp-verify) asks of them."
+  nil)
+
 (defn verify-failure
   ";; IR/AsmPrinter.cpp: verifyOpAndAdjustFlags's verify(op): the message of the first op of the section whose registered
-  :verify (register-op!'s, (f op) -> nil or the C++ message) fails, in pre-order, then verify-hook's; nil when none fails."
+  :verify (register-op!'s, (f op) -> nil or the C++ message) fails, in pre-order, then verify-hook's; nil when none fails.
+  An op's :verify-regions, when registered, runs after its regions' ops verify (IR/Verifier.cpp: verifyRegionInvariants,
+  the region traits and verifyRegions(), after the nested ops). *verify-forms* is bound to the forms meanwhile."
   [forms]
-  (or (some (fn walk [op]
-              (or (when-let [f (:verify (.get op-registry (op-name op)))] (f op))
-                  (some walk (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))))
-            (filter #(and (seq? %) (= 'op (first %))) forms))
-      (when-let [h @verify-hook] (h forms))))
+  (binding [*verify-forms* forms]
+    (or (some (fn walk [op]
+                (let [reg (.get op-registry (op-name op))]
+                  (or (when-let [f (:verify reg)] (f op))
+                      (some walk (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))
+                      (when-let [g (:verify-regions reg)] (g op)))))
+              (filter #(and (seq? %) (= 'op (first %))) forms))
+        (when-let [h @verify-hook] (h forms)))))
 
 (defn canonical-text
   "The section's canonical text (ML4's canonical print): the ops read custom printed in their canonical custom form, the
