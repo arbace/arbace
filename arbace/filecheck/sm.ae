@@ -129,8 +129,60 @@
           (w os (str "\\" (bit-and (bit-shift-right c 6) 7) (bit-and (bit-shift-right c 3) 7) (bit-and c 7)))))))
   os)
 
+(defn- levenshtein-bits
+  "The Levenshtein distance of from and to (insertions, deletions, replacements: edit_distance.h's dynamic programming with
+  AllowReplacements and no maximum), by Myers' bit-vector algorithm in Hyyro's blocks of 64 rows (Myers 1999, \"A fast
+  bit-vector algorithm for approximate string matching based on dynamic programming\"; Hyyro 2003, the global distance with
+  the boundary row D[0][j] = j): the same number, the rows of `from` 64 to a word. Chars below 256 (byte strings)."
+  ^long [^String from ^String to]
+  (let [m (.length from) n (.length to)
+        nw (quot (+ m 63) 64)
+        peq (long-array (* 256 nw))
+        vp (long-array nw) vn (long-array nw)
+        last-bit (bit-shift-left 1 (bit-and (dec m) 63))]
+    (dotimes [i m]
+      (let [k (+ (* (int (.charAt from i)) nw) (quot i 64))]
+        (aset peq k (bit-or (aget peq k) (bit-shift-left 1 (bit-and i 63))))))
+    (java.util.Arrays/fill vp -1)
+    (loop [j 0 score m]
+      (if (>= j n)
+        score
+        (let [base (* (int (.charAt to j)) nw)
+              score (loop [w 0 hin 1 score score]
+                      (if (>= w nw)
+                        score
+                        (let [pv (aget vp w) mv (aget vn w)
+                              hneg (if (== hin -1) 1 0)
+                              eq0 (aget peq (+ base w))
+                              xv (bit-or eq0 mv)
+                              eq (bit-or eq0 hneg)
+                              xh (bit-or (bit-xor (unchecked-add (bit-and eq pv) pv) pv) eq)
+                              ph (bit-or mv (bit-not (bit-or xh pv)))
+                              mh (bit-and pv xh)
+                              lastw (== w (dec nw))
+                              mask (if lastw last-bit Long/MIN_VALUE)
+                              hout (long (cond (not (zero? (bit-and ph mask))) 1 (not (zero? (bit-and mh mask))) -1 :else 0))
+                              ph (bit-or (bit-shift-left ph 1) (if (== hin 1) 1 0))
+                              mh (bit-or (bit-shift-left mh 1) hneg)]
+                          (aset vp w (bit-or mh (bit-not (bit-or xv ph))))
+                          (aset vn w (bit-and ph xv))
+                          (recur (inc w) hout (long (if lastw (+ score hout) score))))))]
+          (recur (inc j) (long score)))))))
+
+(defn- byte-string? [^String s] (loop [i 0] (cond (>= i (.length s)) true (> (int (.charAt s i)) 255) false :else (recur (inc i)))))
+
+(declare edit-distance-dp)
+
 (defn edit-distance
-  "ComputeEditDistance(FromArray, ToArray, AllowReplacements, MaxEditDistance) of llvm/ADT/edit_distance.h."
+  "ComputeEditDistance(FromArray, ToArray, AllowReplacements, MaxEditDistance) of llvm/ADT/edit_distance.h; with
+  replacements and no maximum (printFuzzyMatch's case) by the bit-vector algorithm, the same distance."
+  ^long [^String from ^String to allow-replacements ^long max-edit]
+  (cond
+    (and allow-replacements (zero? max-edit) (pos? (.length from)) (byte-string? from) (byte-string? to)) (levenshtein-bits from to)
+    :else (edit-distance-dp from to allow-replacements max-edit)))
+
+(defn- edit-distance-dp
+  "edit_distance.h's dynamic programming, row by row."
   ^long [^String from ^String to allow-replacements ^long max-edit]
   (let [m (.length from) n (.length to)
         row (long-array (inc n))]
