@@ -84,12 +84,14 @@ The compiler's main cases:
     see, are a reviewed table (`external-models`): bufferization's `TensorLikeType` and `BufferLikeType` on the builtin
     tensors and memrefs. LLVM's `PointerElementTypeInterface` has none: its only model at the pin is the test dialect's.
     An interface that nothing implements, and that is not in the reviewed table, is refused (`:unknown-class`).
-  - A dialect's attribute or type, by dialect and mnemonic: `(dialect-attr? x "llvm" "linkage")`. This includes one in a
-    nested namespace (`::mlir::LLVM::comdat::ComdatAttr`), and the llvm dialect's C++-only types (`LLVMVoidType` and the
-    rest, `llvm-cpp-types`).
+  - A dialect's attribute or type, by dialect and mnemonic: `(dialect-attr? x "llvm" "linkage")`, and the llvm dialect's
+    C++-only types (`LLVMVoidType` and the rest, `llvm-cpp-types`).
   - An enum attribute that EnumsGen specializes. Its `classof` is the base predicate (EnumsGen.cpp:618): `(int-enum-attr? x
     64 [0 1 2])` or `(bit-enum-attr? x 32 3)`. The width comes from the enum's underlying type, which EnumAttr.td:213 makes
-    `uint<width>_t` and no core definition overrides.
+    `uint<width>_t` and no core definition overrides. An enum's class is tried before a dialect's definition in a nested
+    namespace: `::mlir::LLVM::comdat::ComdatAttr` is the Comdat enum's (an IntegerAttr, `(int-enum-attr? x 64 [0 1 2 3
+    4])`), not the dialect's `::mlir::LLVM::ComdatAttr` (`#llvm<comdat any>`). Until K2 the translator took the second, and
+    llvm.comdat_selector's `comdat` failed on every valid op (K2's false positives, `bin/repr-mlir verify-ods`).
 - `x.m(args)` is looked up in `method-table` by static class, then by its bases (`class-supers`). Its 67 entries are
   methods of Type, IntegerType, FloatType, ShapedType, VectorType, FunctionType, MemRefType, the typed attributes,
   IntegerAttr, APInt, TypeAttr, ArrayAttr, DenseArrayAttr, StringAttr and Operation.
