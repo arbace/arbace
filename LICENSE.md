@@ -2093,6 +2093,21 @@ covers what.
   `mlir/lib/IR/AffineExpr.cpp`'s printer; the samples are Arbace's own; all from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below);
   written by hand; no code is copied.
+- `arbace/repr/mlir/ops/` (`arbace.repr.mlir.ops.common`, `.function`, `.func`, `.builtin`, `.llvm`, `.memref`, `.vector`,
+  `.bufferization`, `.arith`, `.directives`: track E1's hand ports of the core dialects' C++ custom syntax, doc/mlir/OPS-E1.md, ML4),
+  `test/mlir/ops_e1.ae` and `test/mlir/controls-ops-e1.edn`: ports of `mlir/lib/Interfaces/FunctionImplementation.cpp`,
+  `CallInterfaces.cpp`, `ViewLikeInterface.cpp` (`parseDynamicIndexList`, `printDynamicIndexList`),
+  `mlir/include/mlir/Interfaces/FunctionImplementation.h` and `FunctionInterfaces.h` (`verifyTrait`),
+  `mlir/lib/Dialect/Func/IR/FuncOps.cpp`, `mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp` (the C++ parsers, printers and custom
+  directives of llvm's ops, `GlobalOp::verify`), `LLVMTypes.cpp` (`isCompatibleImpl`, `isCompatiblePtrType`,
+  `isCompatibleVectorType`) and `LLVMTypeSyntax.cpp` (`dispatchParse`'s keywords), `mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp`,
+  `mlir/lib/Dialect/Vector/IR/VectorOps.cpp` (with the verifiers of the transfer ops, `OuterProductOp` and `MaskOp`),
+  `mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp`, `mlir/lib/Dialect/Arith/IR/ArithOps.cpp` (`SelectOp`),
+  `mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp` (`parseSwitchOpCases`, `printSwitchOpCases`), `mlir/lib/IR/OpDefinition.cpp`
+  (`ensureRegionTerminator`), `mlir/lib/IR/Operation.cpp`'s trait messages and `mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp`'s
+  `addSizeCountTrait`; the MLIR messages they emit are the LLVM Project's text, and the test sections are Arbace's own, written in
+  the syntax of the pinned `mlir/test`; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by
+  line, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
   MLIR's `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), its 22 format templates copied verbatim, with the parts of the LLVM Project it

@@ -1,0 +1,192 @@
+(ns mlir.ops-e1
+  "bin/repr-mlir ops-test: track E1's unit cases (queue 633, ML4; doc/mlir/OPS-E1.md): small sections in the custom syntax of
+  the ops E1 ports (func.func, builtin.module, llvm's, memref's, vector's, bufferization.alloc_tensor, arith.select), each
+  read into the forms its generic text gives and judged by the read level's judges (arbace.repr.mlir/check-section: mode :full
+  byte for byte, the .ae, the generic print read again, the canonical print read again), the expected forms where given; the
+  parsers' own diagnostics against MLIR's messages; and the negative controls of test/mlir/controls-ops-e1.edn, each of which
+  must fail. The cases are E1's own texts and the pinned sources' (mlir/test at llvmorg-23.1.5, by file); the sections whose
+  ops need another track's port (the format engine, F's LLVM types) say so and are left when it is not loaded."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.full :as full]
+            [arbace.repr.mlir.dialects]))
+
+;; [label TEXT expected-forms-or-nil needs]: needs :engine (the declarative format engine), :llvm-types (F's LLVM forms),
+;; :inline-affine-map (D's parse-affine-map reading the bare map of AsmParser::parseAffineMap, asked 2026-12-08T08:59:10Z),
+;; :llvm-attrs (F's LLVM attributes: the engine's default of llvm.call's fastmathFlags, #llvm.fastmath<none>)
+(def section-cases
+  [["func.func external, private" "func.func private @ext(i32, f32) -> i64\n"
+    '[(op [] func.func [] :props {:function_type (fn [i32 f32] [i64]) :sym_name "ext" :sym_visibility "private"}
+          :regions [(region)] :type (fn [] []))]
+    nil]
+   ["func.func with a body" "func.func @f(%a: i32) -> i32 {\n  \"func.return\"(%a) : (i32) -> ()\n}\n"
+    '[(op [] func.func [] :props {:function_type (fn [i32] [i32]) :sym_name "f"}
+          :regions [(region (block nil [[%a i32]] (op [] func.return [%a] :type (fn [i32] []))))] :type (fn [] []))]
+    nil]
+   ["func.func argument and result attributes, attributes"
+    "func.func @g(%a: i32 {x.k = 1 : i64}, %b: f32) -> (i32 {x.r}) attributes {x.f} {\n  \"func.return\"(%a) : (i32) -> ()\n}\n"
+    nil nil]
+   ["func.func external with argument attributes, several results" "func.func @e(i32 {x.k}, f32) -> (i32, f32)\n" nil nil]
+   ["func.func returning a function type" "func.func @ft() -> ((i32) -> i32)\n" nil nil]
+   ["func.func nested in a module" "module {\n  func.func @f() {\n    \"func.return\"() : () -> ()\n  }\n}\n" nil :engine]
+   ["func.func's default dialect: return" "func.func @f() {\n  return\n}\n" nil :engine]
+   ["arith.select scalar" "func.func @s(%c: i1, %a: i32, %b: i32) -> i32 {\n  %0 = arith.select %c, %a, %b : i32\n  \"func.return\"(%0) : (i32) -> ()\n}\n"
+    nil nil]
+   ["arith.select vector condition"
+    "func.func @s(%c: vector<4xi1>, %a: vector<4xi32>, %b: vector<4xi32>) {\n  %0 = arith.select %c, %a, %b : vector<4xi1>, vector<4xi32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["memref.prefetch" "func.func @p(%m: memref<4x8xf32>, %i: index) {\n  memref.prefetch %m[%i, %i], read, locality<3>, data : memref<4x8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["memref.transpose" "func.func @t(%m: memref<4x8xf32>) {\n  %0 = memref.transpose %m (d0, d1) -> (d1, d0) : memref<4x8xf32> to memref<8x4xf32, strided<[1, 8]>>\n  \"func.return\"() : () -> ()\n}\n"
+    nil :inline-affine-map]
+   ["memref.dma_start" "func.func @d(%a: memref<16xf32>, %b: memref<16xf32, 1>, %t: memref<1xi32>, %i: index) {\n  memref.dma_start %a[%i], %b[%i], %i, %t[%i] : memref<16xf32>, memref<16xf32, 1>, memref<1xi32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["memref.dma_start strided" "func.func @d(%a: memref<16xf32>, %b: memref<16xf32, 1>, %t: memref<1xi32>, %i: index) {\n  memref.dma_start %a[%i], %b[%i], %i, %t[%i], %i, %i : memref<16xf32>, memref<16xf32, 1>, memref<1xi32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["memref.dma_start spaced, commented" "// a comment\nfunc.func @d(%a: memref<16xf32>,  %b: memref<16xf32, 1>, %t: memref<1xi32>, %i: index)   {\n  memref.dma_start %a[%i],%b[ %i ], %i, %t[%i]   : memref<16xf32>, memref<16xf32, 1>, memref<1xi32>   // dma\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["memref.alloca_scope, implicit return" "func.func @a() {\n  memref.alloca_scope {\n    \"test.x\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["memref.generic_atomic_rmw" "func.func @g(%m: memref<10xf32>, %i: index) {\n  %0 = memref.generic_atomic_rmw %m[%i] : memref<10xf32> {\n  ^bb0(%v: f32):\n    \"memref.atomic_yield\"(%v) : (f32) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["vector.transfer_read minor identity" "func.func @r(%m: memref<4x8xf32>, %i: index, %p: f32) {\n  %0 = vector.transfer_read %m[%i, %i], %p : memref<4x8xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["vector.transfer_read permutation, in_bounds, mask"
+    "func.func @r(%m: memref<4x8xf32>, %i: index, %p: f32, %k: vector<8x4xi1>) {\n  %0 = vector.transfer_read %m[%i, %i], %p, %k {in_bounds = [true, false], permutation_map = affine_map<(d0, d1) -> (d1, d0)>} : memref<4x8xf32>, vector<4x8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["vector.transfer_write to a tensor" "func.func @w(%v: vector<8xf32>, %t: tensor<4x8xf32>, %i: index) {\n  %0 = vector.transfer_write %v, %t[%i, %i] : vector<8xf32>, tensor<4x8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["vector.outerproduct" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>, %c: vector<4x8xf32>) {\n  %0 = vector.outerproduct %a, %b, %c : vector<4xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["vector.mask inline" "func.func @k(%m: memref<16xf32>, %i: index, %p: f32, %k: vector<16xi1>) {\n  %0 = vector.mask %k { vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32> } : vector<16xi1> -> vector<16xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["vector.mask long form" "func.func @k(%m: memref<16xf32>, %i: index, %p: f32, %k: vector<16xi1>) {\n  %0 = vector.mask %k {\n    %1 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n    vector.yield %1 : vector<16xf32>\n  } : vector<16xi1> -> vector<16xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["vector.mask empty" "func.func @k(%k: vector<8xi1>) {\n  vector.mask %k {  } : vector<8xi1>\n  \"func.return\"() : () -> ()\n}\n" nil nil]
+   ["bufferization.alloc_tensor" "func.func @b(%n: index, %t: tensor<?xf32>) {\n  %0 = bufferization.alloc_tensor(%n) : tensor<?xf32>\n  %1 = bufferization.alloc_tensor() copy(%t) : tensor<?xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["llvm.func" "llvm.func @h(%a: i32) -> i32 {\n  \"llvm.return\"(%a) : (i32) -> ()\n}\n" nil nil]
+   ["llvm.func external, linkage, variadic" "llvm.func internal @v(i32, ...) -> i64\n" nil nil]
+   ["llvm.mlir.global string" "llvm.mlir.global internal constant @s(\"abc\")\n" nil nil]
+   ["llvm.icmp" "func.func @c(%a: i32, %b: i32) {\n  %0 = llvm.icmp \"slt\" %a, %b : i32\n  \"func.return\"() : () -> ()\n}\n" nil nil]
+   ["llvm.call direct" "func.func @c(%a: i32) {\n  %0 = llvm.call @f(%a) : (i32) -> i32\n  \"func.return\"() : () -> ()\n}\n" nil :llvm-attrs]
+   ["llvm.alloca" "func.func @c(%n: i64) {\n  %0 = llvm.alloca %n x i32 : (i64) -> !llvm.ptr\n  \"func.return\"() : () -> ()\n}\n" nil nil]])
+
+;; [label TEXT message]: the parsers' own diagnostics, MLIR's words
+(def error-cases
+  [["func.func inferred attribute" "func.func @f() attributes {sym_name = \"x\"}\n"
+    "'sym_name' is an inferred attribute and should not be specified in the explicit attribute dictionary"]
+   ["func.func empty body" "func.func @f() {\n}\n" "expected non-empty function body"]
+   ["func.func SSA name after a type" "func.func @f(i32, %a: i32)\n" "expected type instead of SSA identifier"]
+   ["func.func type after an SSA name" "func.func @f(%a: i32, i32)\n" "expected SSA identifier"]
+   ["func.func variadic" "func.func @f(i32, ...)\n" "expected non-function type"]
+   ["arith.select operand count" "%0 = arith.select %a, %b : i32\n" "expected 3 operands"]
+   ["memref.prefetch rw" "memref.prefetch %m[%i], rw, locality<3>, data : memref<4xf32>\n" "rw specifier has to be 'read' or 'write'"]
+   ["memref.dma_start strides" "memref.dma_start %a[%i], %b[%i], %i, %t[%i], %i : memref<16xf32>, memref<16xf32>, memref<1xi32>\n"
+    "expected two stride related operands"]
+   ["vector.transfer_read types" "%0 = vector.transfer_read %m[%i], %p : memref<4xf32>\n" "requires two types"]
+   ["vector.transfer_read rank" "%0 = vector.transfer_read %m[%i], %p : memref<4xf32>, vector<2x4xf32>\n"
+    "expected a custom permutation_map when rank(source) != rank(destination)"]
+   ["vector.outerproduct operands" "%0 = vector.outerproduct %a : vector<4xf32>, vector<8xf32>\n" "expected at least 2 operands"]
+   ["llvm.icmp predicate" "%0 = llvm.icmp \"foo\" %a, %b : i32\n" "'foo' is an incorrect value of the 'predicate' attribute"]])
+
+;; [label TEXT op-name message-or-nil]: a registration's :verify (the C++ verify() ported) on the section's first op of that
+;; name: nil when it verifies, else the message MLIR's -verify-diagnostics tests expect (contained)
+(def verify-cases
+  [["verify: dma_start valid" "func.func @d(%a: memref<16xf32>, %b: memref<16xf32>, %t: memref<1xi32>, %i: index) {\n  memref.dma_start %a[%i], %b[%i], %i, %t[%i] : memref<16xf32>, memref<16xf32>, memref<1xi32>\n  \"func.return\"() : () -> ()\n}\n"
+    "memref.dma_start" nil]
+   ["verify: dma_start operands" "func.func @d() {\n  \"memref.dma_start\"() : () -> ()\n  \"func.return\"() : () -> ()\n}\n"
+    "memref.dma_start" "expected at least 4 operands"]
+   ["verify: dma_start num elements" "func.func @d(%s: memref<2x2xf32>, %i: index, %d: memref<2xf32,1>, %t: memref<i32,2>, %f: f32) {\n  \"memref.dma_start\"(%s, %i, %i, %d, %i, %f, %t) : (memref<2x2xf32>, index, index, memref<2xf32,1>, index, f32, memref<i32,2>) -> ()\n  \"func.return\"() : () -> ()\n}\n"
+    "memref.dma_start" "expected num elements to be of index type"]
+   ["verify: outerproduct valid" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>) {\n  %0 = vector.outerproduct %a, %b : vector<4xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.outerproduct" nil]
+   ["verify: outerproduct result rank" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>) {\n  %1 = \"vector.outerproduct\" (%a, %b) <{kind = #vector.kind<add>}> : (vector<4xf32>, vector<8xf32>) -> (vector<8xf32>)\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.outerproduct" "expected 2-d vector result"]
+   ["verify: func arg_attrs count" "func.func private @f() attributes { arg_attrs = [{}] }\n"
+    "func.func" "expects argument attribute array to have the same number of elements as the number of function arguments, got 1, but expected 0"]
+   ["verify: func entry block" "func.func @f(%a: i32) {\n  \"func.return\"() : () -> ()\n}\n" "func.func" nil]
+   ["verify: global string length" "llvm.mlir.global internal constant @s(\"foobar\") : !llvm.array<42 x i8>\n"
+    "llvm.mlir.global" "requires an i8 array type of the length equal to that of the string attribute"]
+   ["verify: global string" "llvm.mlir.global internal constant @s(\"foo\\00\")\n" "llvm.mlir.global" nil]
+   ["verify: transfer_read valid" "func.func @r(%m: memref<4x8xf32>, %i: index, %p: f32) {\n  %0 = vector.transfer_read %m[%i, %i], %p : memref<4x8xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.transfer_read" nil]
+   ["verify: transfer_read map inputs" "func.func @r(%m: memref<?x?xf32>, %i: index, %p: f32) {\n  %0 = vector.transfer_read %m[%i, %i], %p {permutation_map = affine_map<(d0)->(d0)>} : memref<?x?xf32>, vector<128xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.transfer_read" "requires a permutation_map with input dims of the same rank as the source type"]
+   ["verify: transfer_write broadcast" "func.func @w(%v: vector<8xf32>, %m: memref<4x8xf32>, %i: index) {\n  vector.transfer_write %v, %m[%i, %i] {permutation_map = affine_map<(d0, d1) -> (0)>} : vector<8xf32>, memref<4x8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.transfer_write" "should not have broadcast dimensions"]
+   ["verify: mask two ops" "func.func @k(%m: memref<16xf32>, %i: index, %p: f32, %k: vector<16xi1>) {\n  vector.mask %k {\n    %0 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n    %1 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n  } : vector<16xi1>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.mask" "expects only one operation to mask"]
+   ["verify: outerproduct kind" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>) {\n  %0 = vector.outerproduct %a, %b {kind = \"invalid\"} : vector<4xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.outerproduct" "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')"]])
+
+(defn- first-op-named [forms nm]
+  (first (filter #(= nm (asm/op-name %))
+                 ((fn walk [xs] (mapcat (fn [x] (when (and (seq? x) (= 'op (first x)))
+                                                  (cons x (walk (for [r (asm/op-regions x) blk (rest r) o (drop 3 blk)] o)))))
+                                        xs))
+                  forms))))
+
+(defn- verify-of [text nm]
+  (let [r (m/read-section text) op (first-op-named (:forms r) nm)
+        v (:verify (.get ^java.util.Map asm/op-registry nm))]
+    (if (and op v) (v op) [:no-op-or-verifier (pr-str (or (:error r) (:custom r)))])))
+
+(defn- loaded? [need]
+  (case need
+    nil true
+    :engine (some? @asm/format-engine)
+    :llvm-types (some? (find-ns 'arbace.repr.mlir.attrs.llvm))
+    :llvm-attrs (let [v (m/check-section "func.func @c(%a: i32) {\n  %0 = llvm.call @f(%a) : (i32) -> i32\n  \"func.return\"() : () -> ()\n}\n")]
+                  (not (and (= :custom (first v)) (.contains ^String (second v) "the default value of fastmathFlags"))))
+    :inline-affine-map (let [r (m/read-section "func.func @t(%m: memref<4xf32>) {\n  %0 = memref.transpose %m (d0) -> (d0) : memref<4xf32> to memref<4xf32>\n  \"func.return\"() : () -> ()\n}\n")]
+                         (not (and (:error r) (.contains ^String (:msg (:error r)) "expected non-function type"))))))
+
+(defn- control-run
+  "A negative control (test/mlir/controls-ops-e1.edn): {:id :mode :subject :reference}, by the cases' labels. Mode :forms:
+  the subject's forms against the reference's expected forms; :full: the subject's forms printed with the reference's layer
+  against the subject's bytes; :error: the subject's error case's text judged against the reference's message. Returns
+  :differs or :same."
+  [{:keys [mode subject reference] :as c}]
+  (let [case-of (fn [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))
+                            (first (filter #(= l (first %)) verify-cases))))
+        [_ st] (case-of subject) [_ rt rmsg] (case-of reference)]
+    (case mode
+      :forms (if (= (:forms (m/read-section st)) (:forms (m/read-section rt))) :same :differs)
+      :full (let [rs (m/read-section st) rr (m/read-section rt)]
+              (if (= st (try (full/print-full (:forms rs) (:layer rr)) (catch Exception e (.getMessage e)))) :same :differs))
+      :error (let [r (m/read-section st)]
+               (if (and (:error r) (.contains ^String (:msg (:error r)) ^String rmsg)) :same :differs))
+      :verify (let [[_ st nm] (case-of subject) [_ _ _ rmsg] (case-of reference) v (verify-of st nm)]
+                (if (if rmsg (and (string? v) (.contains ^String v ^String rmsg)) (nil? v)) :same :differs))
+      :mute-printer (let [^java.util.Map reg asm/op-registry
+                          nm (:op c)
+                          orig (.get reg nm)]
+                      (try
+                        (asm/register-op! nm (assoc orig :print (fn [q op] nil)))
+                        (if (= :pass (first (try (m/check-section st) (catch Exception e [:threw])))) :same :differs)
+                        (finally (.put reg nm orig)))))))
+
+(defn main []
+  (let [fails (atom 0) left (atom 0)
+        ok (fn [label good? detail]
+             (if good? (println (str "ok   " label))
+                 (do (swap! fails inc) (println (str "FAIL " label ": " detail)))))]
+    (doseq [[label text want need] section-cases]
+      (if-not (loaded? need)
+        (do (swap! left inc) (println (str "left " label ": needs " (name need))))
+        (let [r (m/read-section text)
+              v (try (m/check-section text) (catch Exception e [:threw (.getMessage e)]))]
+          (when want (ok (str "forms: " label) (= want (:forms r)) (str "got " (pr-str (or (:forms r) r)))))
+          (ok (str "judges: " label) (= :pass (first v)) (pr-str v)))))
+    (doseq [[label text nm msg] verify-cases]
+      (let [v (try (verify-of text nm) (catch Exception e [:threw (.getMessage e)]))]
+        (ok label (if msg (and (string? v) (.contains ^String v ^String msg)) (nil? v)) (pr-str v))))
+    (doseq [[label text msg] error-cases]
+      (let [r (m/read-section text)]
+        (ok (str "error: " label) (and (:error r) (.contains ^String (:msg (:error r)) ^String msg)) (pr-str r))))
+    (doseq [c (binding [*read-eval* false] (read-string (slurp "test/mlir/controls-ops-e1.edn")))]
+      (let [v (try (control-run c) (catch Exception e (str "threw: " (.getMessage e))))]
+        (ok (str "control " (:id c) ": must differ") (= :differs v) (pr-str v))))
+    (println (str "ops-test: " @fails " failing, " @left " left (another track's port not loaded)"))
+    (when (pos? @fails) (System/exit 1))))

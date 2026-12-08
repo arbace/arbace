@@ -1,0 +1,1172 @@
+(ns arbace.repr.mlir.asm
+  "repr/mlir's custom syntax API (ML4; doc/mlir/ASM-API.md, the contract between queue 633's tracks D, E1, E2 and F;
+  doc/mlir/FORMAT.md): MLIR's AsmParser/OpAsmParser and AsmPrinter/OpAsmPrinter in kebab-case over the reader's state
+  (arbace.repr.mlir.lex's `state`), mlir::OperationState and its conversion to the `(op ...)` form the op's generic text
+  gives (doc/mlir/SPEC.md §5, MLS4 (a): one vocabulary), the registries of the hand ports (ops, custom directives,
+  dialects' attribute and type hooks, form printers), the dispatch of an operation in a custom form
+  (OperationParser::parseCustomOperation: the full name, else the default-dialect stack's top, `builtin` at the top
+  level) and the printer of a section's items with its custom operations in their custom form (the canonical print and
+  mode :full). Ports at llvmorg-23.1.5: mlir/lib/AsmParser/{Parser.cpp,AsmParserImpl.h} (CustomOpAsmParser,
+  AsmParserImpl, parseCustomOperation, parseCustomOperationName, parseRegion, parseRegionBody), mlir/lib/IR/AsmPrinter.cpp
+  (printRegion, print(Block*), printOptionalAttrDict, printNamedAttribute, printFunctionalType, printArrowTypeList,
+  printSuccessorAndUseList, printOpName), mlir/lib/IR/Operation.cpp (Operation::create's populateDefaultAttrs, setAttrs'
+  split of the inherent attributes into the properties). Each port cites its source as `;; FILE: Class::method`.
+  The read stays syntactic: an operand is resolved to nothing but its type in the state; no verifier runs."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.affine :as affine]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.print :as pr])
+  (:import [java.util ArrayList HashMap]
+           [java.util.concurrent ConcurrentHashMap]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registries (doc/mlir/ASM-API.md, "The registries")
+
+(defonce ^ConcurrentHashMap op-registry (ConcurrentHashMap.))
+(defonce ^ConcurrentHashMap directive-registry (ConcurrentHashMap.))
+(defonce ^ConcurrentHashMap dialect-registry (ConcurrentHashMap.))
+(defonce ^ConcurrentHashMap attr-def-registry (ConcurrentHashMap.))
+(defonce ^ConcurrentHashMap type-def-registry (ConcurrentHashMap.))
+(defonce ^{:doc "The declarative format engine (arbace.repr.mlir.format sets it): {:parse (f p state def) :print (g q op def)
+  :has-format? (h def)}."} format-engine (atom nil))
+
+(defn register-op!
+  "An op's hand port: {:parse (f p state) :print (g q op)}, both after the op's name (Op::parse, Op::print); optional
+  :default-dialect (OpAsmOpInterface::getDefaultDialect), :asm-result-names, :asm-block-argument-names. A registration
+  without :parse/:print leaves the op to the format engine (its :default-dialect still used)."
+  [^String name m]
+  (.put op-registry name (merge (.get op-registry name) m)))
+
+(defn register-directive!
+  "A `custom<Name>` directive's C++ functions: {:parse (f p & args) -> [values in the format's order], :print (g q op & args)}.
+  Looked up as \"DIALECT.Name\" (the op's dialect) first, then \"Name\"."
+  [^String name m]
+  (.put directive-registry name m))
+
+(defn register-dialect!
+  "A dialect's Dialect::parseAttribute/parseType and printers: {:parse-attribute (f p type) :print-attribute g :parse-type
+  (f p) :print-type g}; the parsers are called with the lexer at the symbol's data (after `#d.`/`!d.` or inside `<...>`)."
+  [^String dialect m]
+  (.put dialect-registry dialect (merge (.get dialect-registry dialect) m)))
+
+(defn strip-ns "A C++ class's name without its namespaces." ^String [^String c] (let [i (.lastIndexOf c "::")] (if (neg? i) c (subs c (+ i 2)))))
+
+(defn- class-key
+  "A class's key in the registries: its full name without the leading `::` (two dialects' classes may share a name:
+  mlir::arith::IntegerOverflowFlagsAttr, mlir::LLVM::IntegerOverflowFlagsAttr); a name given without namespace its own key."
+  ^String [^String c]
+  (let [c (.trim c) c (if (.startsWith c "::") (subs c 2) c)]
+    (if (neg? (.indexOf c "::")) (str "classbare:" c) (str "class:" c))))
+
+(defn- class-entry-of "The registration of the class `c`: by its full name, else by its bare name." [^ConcurrentHashMap reg ^String c]
+  (or (.get reg (class-key c)) (.get reg (str "classbare:" (strip-ns (.trim c))))))
+
+(defn register-attr-def!
+  "An AttrDef's parser (after its mnemonic, (f p type)) and printer; with :cpp-class also its class's (the op formats'
+  parseCustomAttributeWithFallback)."
+  [^String dialect ^String mnemonic m]
+  (.put attr-def-registry (str dialect "." mnemonic) m)
+  (when-let [c (:cpp-class m)] (.put attr-def-registry (class-key c) m)))
+
+(defn register-type-def! "A TypeDef's parser (after its mnemonic, (f p)) and printer; with :cpp-class also its class's." [^String dialect ^String mnemonic m]
+  (.put type-def-registry (str dialect "." mnemonic) m)
+  (when-let [c (:cpp-class m)] (.put type-def-registry (class-key c) m)))
+
+(defn attr-class-parser "The registered parser of the attribute class `cpp-class` (with or without namespace), or nil." [^String cpp-class]
+  (:parse (class-entry-of attr-def-registry cpp-class)))
+(defn attr-class-printer
+  "The registered printStrippedAttrOrType of the attribute class `cpp-class`: (f form) -> the text after the mnemonic, or nil."
+  [^String cpp-class]
+  (:print-stripped (class-entry-of attr-def-registry cpp-class)))
+(defn type-class-printer "The registered stripped printer of the type class `cpp-class`, or nil." [^String cpp-class]
+  (:print-stripped (class-entry-of type-def-registry cpp-class)))
+(defn type-class-parser "The registered parser of the type class `cpp-class`, or nil." [^String cpp-class]
+  (:parse (class-entry-of type-def-registry cpp-class)))
+
+(defn register-form-printer!
+  "The printer of a form that is not builtin's: its head -> (f form), the form's whole text (`#llvm.linkage<internal>`);
+  the generic print and every printer use it (arbace.repr.mlir.print's attr-str and type-str)."
+  [head f]
+  (.put ^ConcurrentHashMap pr/form-printers head f))
+
+(defn set-format-engine! [m] (reset! format-engine m))
+
+(defn lookup-directive "The directive `Name` for an op of dialect `dialect`." [^String dialect ^String name]
+  (or (.get directive-registry (str dialect "." name)) (.get directive-registry name)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the ODS table (mlir/ods.edn, read once)
+
+(defn- ods-path ^String []
+  (or (System/getenv "REPR_MLIR_ODS")
+      (let [f (java.io.File. "mlir/ods.edn")] (when (.exists f) (.getPath f)))
+      (some (fn [^String d] (let [f (java.io.File. d "mlir/ods.edn")] (when (.exists f) (.getPath f))))
+            (.split (or (System/getenv "ARBACE_PATH") "") ":"))
+      "mlir/ods.edn"))
+
+(defonce ods-table
+  (delay (let [t (binding [*read-eval* false] (read-string (slurp (ods-path))))]
+           (assoc t
+                  :op-index (into {} (map (juxt :name identity)) (:ops t))
+                  :constraint-index (into {} (map (juxt :key identity)) (:constraints t))
+                  :dialect-index (into {} (map (juxt :name identity)) (:dialects t))
+                  :enum-index (into {} (map (juxt :def identity)) (:enums t))
+                  :attr-def-index (into {} (map (juxt :def identity)) (:attrs-types t))))))
+
+(defn ods "The ODS table with its indexes (:op-index, :constraint-index, :dialect-index, :enum-index, :attr-def-index)." [] @ods-table)
+
+(defn op-def "The ODS entry of the op `name` (its full name), or nil." [name] (get (:op-index (ods)) name))
+
+(defn constraint "The ODS constraint `key`." [key] (get (:constraint-index (ods)) key))
+
+(defn op-has-trait?
+  "The op `name` has the trait `trait` (its C++ name, `::mlir::OpTrait::IsTerminator`, or its def name)."
+  [name trait]
+  (boolean (some #(or (= trait (:name %)) (= trait (:def %))) (:traits (op-def name)))))
+
+(def ^:private default-dialect-table
+  "OpAsmOpInterface::getDefaultDialect of the ops whose declarative format leaves it to C++ (extraClassDeclaration):
+  mlir/include/mlir/IR/BuiltinOps.td ModuleOp; Async/IR/AsyncOps.td FuncOp; EmitC/IR/EmitC.td ForOp, FuncOp, IfOp,
+  SwitchOp, DoOp; Shape/IR/ShapeOps.td FunctionLibraryOp, FuncOp; Transform's WithPDLPatternsOp, ForeachOp, SequenceOp;
+  lib/Dialect/PDL/IR/PDL.cpp PatternOp, RewriteOp."
+  {"builtin.module" "builtin" "async.func" "async" "emitc.for" "emitc" "emitc.func" "emitc" "emitc.if" "emitc"
+   "emitc.switch" "emitc" "emitc.do" "emitc" "shape.function_library" "shape" "shape.func" "shape"
+   "transform.with_pdl_patterns" "transform" "transform.foreach" "transform" "transform.sequence" "transform"
+   "pdl.pattern" "pdl" "pdl.rewrite" "pdl" "func.func" "func"})
+
+(defn default-dialect-of "The default dialect an op's regions see (\"\" when it has none)." ^String [name]
+  (or (:default-dialect (.get op-registry name)) (get default-dialect-table name) ""))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the custom operation's frame (on the parser state's op-frames stack): [name name-loc item-start depth]
+
+(defn- frame ^objects [p] (let [^ArrayList fs (l/op-frames p)] (when-not (.isEmpty fs) (.get fs (dec (.size fs))))))
+
+(defn get-name-loc "AsmParser::getNameLoc: the offset of the op's name." ^long [p] (long (aget (frame p) 1)))
+(defn get-current-location "AsmParser::getCurrentLocation: the offset of the current token." ^long [p] (l/tstart p))
+
+(defn emit-error
+  ";; AsmParser/AsmParserImpl.h: CustomOpAsmParser::emitError: MLIR's message at `loc` (an offset; the current token by
+  default), prefixed `custom op 'NAME' ` inside a custom operation, as CustomOpAsmParser prefixes it."
+  ([p msg] (emit-error p (l/tstart p) msg))
+  ([p loc msg]
+   (let [f (frame p)]
+     (l/fail! p (if f (str "custom op '" (aget f 0) "' " msg) msg) loc))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the parser: punctuation (AsmParserImpl.h: parseArrow ... parseOptionalVerticalBar)
+
+(defmacro ^:private defpunct [nm opt-nm k msg]
+  `(do (defn ~nm [p#] (l/expect! p# ~k ~msg) nil)
+       (defn ~opt-nm [p#] (l/consume-if! p# ~k))))
+
+(defpunct parse-arrow parse-optional-arrow :arrow "expected '->'")
+(defpunct parse-lbrace parse-optional-lbrace :lbrace "expected '{'")
+(defpunct parse-rbrace parse-optional-rbrace :rbrace "expected '}'")
+(defpunct parse-colon parse-optional-colon :colon "expected ':'")
+(defpunct parse-comma parse-optional-comma :comma "expected ','")
+(defpunct parse-ellipsis parse-optional-ellipsis :ellipsis "expected '...'")
+(defpunct parse-equal parse-optional-equal :equal "expected '='")
+(defpunct parse-less parse-optional-less :less "expected '<'")
+(defpunct parse-greater parse-optional-greater :greater "expected '>'")
+(defpunct parse-lparen parse-optional-lparen :lparen "expected '('")
+(defpunct parse-rparen parse-optional-rparen :rparen "expected ')'")
+(defpunct parse-lsquare parse-optional-lsquare :lsquare "expected '['")
+(defpunct parse-rsquare parse-optional-rsquare :rsquare "expected ']'")
+(defpunct parse-question parse-optional-question :question "expected '?'")
+(defpunct parse-slash parse-optional-slash :slash "expected '/'")
+(defpunct parse-star parse-optional-star :star "expected '*'")
+(defpunct parse-plus parse-optional-plus :plus "expected '+'")
+(defpunct parse-minus parse-optional-minus :minus "expected '-'")
+(defpunct parse-vertical-bar parse-optional-vertical-bar :bar "expected '|'")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; keywords
+
+(defn parse-optional-keyword
+  ";; AsmParser/AsmParserImpl.h: parseOptionalKeyword: (p) the keyword's string or nil; (p \"kw\") true or nil; (p [\"a\" ...])
+  the one found or nil (the ArrayRef overload). A keyword is Parser::isCurrentTokenAKeyword's: a bare identifier, a keyword
+  or an integer type."
+  ([p] (when (l/keyword-like? p) (let [k (l/spelling p)] (l/consume! p) k)))
+  ([p kw]
+   (if (string? kw)
+     (when (and (l/keyword-like? p) (= kw (l/spelling p))) (l/consume! p) true)
+     (when (l/keyword-like? p)
+       (let [k (l/spelling p)] (when (some #(= k %) kw) (l/consume! p) k))))))
+
+(defn parse-keyword
+  ";; AsmParser/AsmParserImpl.h: parseKeyword(StringRef keyword, msg): fails `expected 'kw'MSG` (through emitError); (p)
+  alone: AsmParser::parseKeyword(StringRef*), the keyword's string or `expected valid keyword`."
+  ([p] (or (parse-optional-keyword p) (emit-error p "expected valid keyword")))
+  ([p kw] (parse-keyword p kw ""))
+  ([p kw msg]
+   (let [loc (l/tstart p)]
+     (when-not (parse-optional-keyword p kw) (emit-error p loc (str "expected '" kw "'" msg)))
+     nil)))
+
+(defn parse-optional-string
+  ";; AsmParser/Parser.cpp: Parser::parseOptionalString: a string token's value, or nil."
+  [p]
+  (when (l/is? p :string)
+    (let [v (l/string-value (l/text p) (l/tstart p) (l/tend p))] (l/consume! p) v)))
+
+(defn parse-string ";; AsmParser::parseString: `expected string`." [p]
+  (let [loc (l/tstart p)] (or (parse-optional-string p) (emit-error p loc "expected string"))))
+
+(defn parse-optional-keyword-or-string
+  ";; AsmParser/Parser.cpp: Parser::parseOptionalKeywordOrString." [p]
+  (or (parse-optional-keyword p) (parse-optional-string p)))
+
+(defn parse-keyword-or-string ";; AsmParser::parseKeywordOrString: `expected valid keyword or string`." [p]
+  (let [loc (l/tstart p)] (or (parse-optional-keyword-or-string p) (emit-error p loc "expected valid keyword or string"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lists
+
+(def ^:private delims
+  {:paren [:lparen :rparen] :square [:lsquare :rsquare] :lt [:less :greater] :brace [:lbrace :rbrace]})
+
+(defn parse-comma-separated-list
+  ";; AsmParser/Parser.cpp: Parser::parseCommaSeparatedList(Delimiter, parseElementFn, contextMessage): `delim` one of :none
+  :paren :square :lt :brace and their :optional- forms; `f` called with no arguments per element; returns its values (nil
+  when an optional delimiter is absent)."
+  ([p delim f] (parse-comma-separated-list p delim f ""))
+  ([p delim f ctx]
+   (let [opt? (#{:optional-paren :optional-square :optional-lt :optional-brace} delim)
+         d (if opt? (keyword (subs (name delim) 9)) delim)
+         elems (fn [] (loop [out [(f)]] (if (l/consume-if! p :comma) (recur (conj out (f))) out)))]
+     (if (= d :none)
+       (elems)
+       (let [[open close] (delims d)]
+         (if opt?
+           (when (l/consume-if! p open)
+             (if (l/consume-if! p close) [] (let [xs (elems)] (l/expect! p close (str "expected '" (l/token-spelling close) "'" ctx)) xs)))
+           (l/comma-list p open close ctx f)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values
+
+(defn- int-token-value [^String sp neg]
+  (let [^java.math.BigInteger v (l/parse-uint sp)
+        v (if neg (.negate v) v)]
+    (if (< (.bitLength v) 64) (.longValue v) (bigint v))))
+
+(defn parse-optional-integer
+  ";; AsmParser/Parser.cpp: Parser::parseOptionalInteger: `-`? an integer token (hexadecimal too), its value (a long, a bigint
+  past 64 bits), or nil."
+  [p]
+  (let [k (l/kind p)]
+    (cond
+      (identical? k :int) (let [v (int-token-value (l/spelling p) false)] (l/consume! p) v)
+      (and (identical? k :minus) (= :int (first (l/next-token (l/text p) (l/tend p)))))
+      (do (l/consume! p) (let [v (int-token-value (l/spelling p) true)] (l/consume! p) v))
+      :else nil)))
+
+(defn parse-integer ";; AsmParser::parseInteger: `expected integer value`." [p]
+  (let [loc (l/tstart p) v (parse-optional-integer p)] (if (nil? v) (emit-error p loc "expected integer value") v)))
+
+(defn parse-optional-decimal-integer
+  ";; AsmParser/Parser.cpp: Parser::parseOptionalDecimalInteger: a decimal integer (a hexadecimal spelling's `0` alone)."
+  [p]
+  (when (or (l/is? p :int) (and (l/is? p :minus) (= :int (first (l/next-token (l/text p) (l/tend p))))))
+    (let [neg (l/consume-if! p :minus)
+          sp (l/spelling p)]
+      (if (and (> (.length sp) 1) (= \x (.charAt sp 1)))
+        (do (l/reset-at! p (inc (l/tstart p))) 0)
+        (do (l/consume! p) (int-token-value sp neg))))))
+
+(defn parse-decimal-integer [p]
+  (let [loc (l/tstart p) v (parse-optional-decimal-integer p)] (if (nil? v) (emit-error p loc "expected integer value") v)))
+
+(def ^:private float-bits
+  "APFloat::semanticsSizeInBits of the float types' semantics (parseFloat(double&) is IEEEdouble's)."
+  {'f16 16 'bf16 16 'f32 32 'f64 64 'f80 80 'f128 128 'tf32 19
+   'f8E5M2 8 'f8E4M3 8 'f8E4M3FN 8 'f8E5M2FNUZ 8 'f8E4M3FNUZ 8 'f8E4M3B11FNUZ 8 'f8E3M4 8 'f8E8M0FNU 8
+   'f6E2M3FN 6 'f6E3M2FN 6 'f4E2M1FN 4})
+
+(defn parse-float
+  ";; AsmParser/AsmParserImpl.h: parseFloat, Parser.cpp: parseFloatFromLiteral, parseFloatFromIntegerLiteral: `-`? a float
+  literal, or a hexadecimal integer literal (the float's bits; no `-`, at most the type's width), its spelling as the forms keep
+  it (a string, `(float \"..\")`'s). `type` the semantics (a float type's symbol), else IEEEdouble (parseFloat(double&))."
+  ([p] (parse-float p nil))
+  ([p type]
+   (let [neg (l/consume-if! p :minus)
+         sp (l/spelling p)]
+     (case (l/kind p)
+       :float (do (l/consume! p) (str (when neg "-") sp))
+       :int (do (when-not (and (> (.length sp) 1) (= \x (.charAt sp 1)))
+                  (emit-error p "unexpected decimal integer literal for a floating point value"))
+                (when neg (emit-error p "hexadecimal float literal should not have a leading minus"))
+                (let [bits (.bitLength (java.math.BigInteger. (subs sp 2) 16))
+                      w (get float-bits (or type 'f64))]
+                  (when (and w (> bits (long w))) (emit-error p "hexadecimal float constant out of range for type")))
+                (l/consume! p) sp)
+       (emit-error p "expected floating point literal")))))
+
+(defn parse-optional-symbol-name
+  ";; AsmParser/AsmParserImpl.h: parseOptionalSymbolName: the symbol's string (a SymbolNameAttr is a string in the forms), or nil."
+  [p]
+  (when (l/is? p :at)
+    (let [v (l/symbol-ref (l/text p) (l/tstart p) (l/tend p))] (l/consume! p) v)))
+
+(defn parse-symbol-name ";; AsmParser::parseSymbolName: `expected valid '@'-identifier for symbol name`." [p]
+  (let [loc (l/tstart p)] (or (parse-optional-symbol-name p) (emit-error p loc "expected valid '@'-identifier for symbol name"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes and types
+
+(defn parse-attribute ";; AsmParser/AsmParserImpl.h: parseAttribute(Attribute&, Type)." ([p] (b/parse-attr p nil)) ([p type] (b/parse-attr p type)))
+
+(defn parse-optional-attribute ";; AsmParserImpl::parseOptionalAttribute." ([p] (b/parse-optional-attr p nil)) ([p type] (b/parse-optional-attr p type)))
+
+(defn parse-custom-attribute-with-fallback
+  ";; AsmParser/AsmParserImpl.h: parseCustomAttributeWithFallback: a `#...` token is a full attribute; else the attribute
+  def's own parser (the C++ class `cpp-class`'s parse, from the registry by class) with `type`, else the generic parse."
+  ([p type] (parse-custom-attribute-with-fallback p type nil))
+  ([p type cpp-class]
+   (if (l/is? p :hash)
+     (b/parse-attr p type)
+     (if-let [f (when cpp-class (:parse (class-entry-of attr-def-registry cpp-class)))]
+       (f p type)
+       (b/parse-attr p type)))))
+
+(defn parse-custom-type-with-fallback
+  ";; AsmParser/AsmParserImpl.h: parseCustomTypeWithFallback: a `!...` token is a full type; else the type def's own parser
+  (registered by its C++ class), else the generic parse."
+  ([p] (parse-custom-type-with-fallback p nil))
+  ([p cpp-class]
+   (if (l/is? p :bang)
+     (b/parse-type p)
+     (if-let [f (when cpp-class (:parse (class-entry-of type-def-registry cpp-class)))]
+       (f p)
+       (b/parse-type p)))))
+
+(defn register-attr-class!
+  "The parser of an attribute def by its C++ class (for parseCustomAttributeWithFallback in op formats): (f p type). The class
+  is named with its namespaces (`::mlir::LLVM::LinkageAttr`, looked up by them) or without (`LinkageAttr`, the fallback for
+  any namespace); register-attr-def! with a :cpp-class registers it too."
+  [^String cpp-class m]
+  (.put attr-def-registry (class-key cpp-class) m))
+
+(defn register-type-class! "The parser of a type def by its C++ class: (f p)." [^String cpp-class m]
+  (.put type-def-registry (class-key cpp-class) m))
+
+(defn- named-attr-list
+  ";; AsmParser/Parser.cpp: Parser::parseAttributeDict into a NamedAttrList: [[NAME VALUE] ...] in written order, NAME a
+  string; duplicates refused as parseAttributeDict refuses them."
+  [p]
+  (let [seen (java.util.HashSet.)]
+    (l/comma-list p :lbrace :rbrace " in attribute dictionary"
+                  (fn []
+                    (let [nm (case (l/kind p)
+                               :string (l/string-value (l/text p) (l/tstart p) (l/tend p))
+                               (:bare :inttype :kw) (l/spelling p)
+                               (l/wrong-token! p "expected attribute name"))]
+                      (when (= "" nm) (l/fail! p "expected valid attribute name"))
+                      (when-not (.add seen nm) (l/fail! p (str "duplicate key '" nm "' in dictionary attribute")))
+                      (l/consume! p)
+                      [nm (if (l/consume-if! p :equal) (b/parse-attr p) 'unit)])))))
+
+(defn parse-optional-attr-dict ";; AsmParserImpl::parseOptionalAttrDict: [[name value] ...], [] when absent." [p]
+  (if (l/is? p :lbrace) (named-attr-list p) []))
+
+(defn parse-optional-attr-dict-with-keyword ";; AsmParserImpl::parseOptionalAttrDictWithKeyword." [p]
+  (if (parse-optional-keyword p "attributes") (named-attr-list p) []))
+
+(defn parse-type ";; AsmParserImpl::parseType." [p] (b/parse-type p))
+
+(defn parse-optional-type ";; Parser::parseOptionalType: a type, or nil when none starts here." [p]
+  (when (b/type-start? p) (b/parse-type p)))
+
+(defn parse-colon-type ";; AsmParserImpl::parseColonType." [p] (parse-colon p) (b/parse-type p))
+
+(defn- type-list-no-parens [p] (l/comma-list p nil nil "" #(b/parse-type p)))
+
+(defn parse-colon-type-list ";; AsmParserImpl::parseColonTypeList." [p] (parse-colon p) (type-list-no-parens p))
+
+(defn parse-optional-colon-type-list ";; AsmParserImpl::parseOptionalColonTypeList: [] when no `:`." [p]
+  (if (l/consume-if! p :colon) (type-list-no-parens p) []))
+
+(defn parse-type-list ";; AsmParser::parseTypeList: types separated by commas (Delimiter::None)." [p] (type-list-no-parens p))
+
+(defn- function-result-types
+  ";; AsmParser/TypeParser.cpp: Parser::parseFunctionResultTypes: `(T, ...)` or one non-function type."
+  [p]
+  (if (l/is? p :lparen) (b/parse-type-list-parens p) [(b/parse-non-fn-type p)]))
+
+(defn parse-arrow-type-list ";; AsmParserImpl::parseArrowTypeList." [p] (parse-arrow p) (function-result-types p))
+
+(defn parse-optional-arrow-type-list ";; AsmParserImpl::parseOptionalArrowTypeList: [] when no `->`." [p]
+  (if (l/consume-if! p :arrow) (function-result-types p) []))
+
+(defn parse-dimension-list
+  ";; AsmParser/TypeParser.cpp: Parser::parseDimensionListRanked: [d ...], `?` (allowed with `allow-dynamic`) as the symbol ?."
+  [p allow-dynamic with-trailing-x]
+  (let [x! (fn [] (if (and (l/is? p :bare) (= \x (.charAt (l/text p) (int (l/tstart p)))))
+                    (if (= 1 (- (l/tend p) (l/tstart p))) (l/consume! p) (l/reset-at! p (inc (l/tstart p))))
+                    (l/wrong-token! p "expected 'x' in dimension list")))
+        dim (fn []
+              (if (l/consume-if! p :question)
+                (if allow-dynamic '? (l/fail! p "expected static shape" (l/prev-end p)))
+                (let [sp (l/spelling p)]
+                  (if (and (> (.length sp) 1) (= \x (.charAt sp 1)))
+                    (do (l/reset-at! p (inc (l/tstart p))) 0)
+                    (let [v (l/parse-uint sp)]
+                      (when (or (nil? v) (> (.bitLength ^java.math.BigInteger v) 63)) (l/fail! p "invalid dimension"))
+                      (l/consume! p)
+                      (.longValue ^java.math.BigInteger v))))))]
+    (if with-trailing-x
+      (loop [out []] (if (or (l/is? p :int) (l/is? p :question)) (let [d (dim)] (x!) (recur (conj out d))) out))
+      (if-not (or (l/is? p :int) (l/is? p :question))
+        []
+        (loop [out [(dim)]]
+          (if (and (l/is? p :bare) (= \x (.charAt (l/text p) (int (l/tstart p)))))
+            (do (x!) (recur (conj out (dim))))
+            out))))))
+
+(defn parse-affine-map
+  ";; AsmParser/AsmParserImpl.h: AsmParserImpl::parseAffineMap, AffineParser.cpp: Parser::parseAffineMapReference: the bare
+  map `(d0)[s0] -> (...)` (parseAffineMapOrIntegerSetInline), its form as in `affine_map<...>`."
+  [p]
+  (let [pos (l/tstart p) x (affine/parse-map-or-set p)]
+    (when (= 'affine-set (first x)) (l/fail! p "expected AffineMap, but got IntegerSet" pos))
+    x))
+
+(defn parse-integer-set ";; AsmParserImpl::parseIntegerSet, Parser::parseIntegerSetReference: the bare set." [p]
+  (let [pos (l/tstart p) x (affine/parse-map-or-set p)]
+    (when (= 'affine-map (first x)) (l/fail! p "expected IntegerSet, but got AffineMap" pos))
+    x))
+
+(defn parse-optional-location-specifier
+  ";; AsmParser/Parser.cpp: CustomOpAsmParser::parseOptionalLocationSpecifier: the location after `loc(`, or nil."
+  [p]
+  (g/parse-trailing-loc p))
+
+(defn- printer? [^objects x] (= 8 (alength x)))
+
+(defn attr-alias-value
+  "The value of the attribute alias `#n` (its form), nil when undefined; on a parser the aliases defined so far, on a printer
+  the section's."
+  [pq ^String n]
+  (if (printer? pq) (get (aget ^objects pq 6) [:attr n]) (.get (l/attr-alias-values pq) n)))
+(defn type-alias-value "The value of the type alias `!n`, on a parser or a printer." [pq ^String n]
+  (if (printer? pq) (get (aget ^objects pq 6) [:type n]) (.get (l/type-alias-values pq) n)))
+
+(defn parse-attribute-text
+  "The string `s` parsed as an attribute in p's context (its aliases), as mlir::parseAttribute does in the op's context."
+  ([p s] (parse-attribute-text p s nil))
+  ([p ^String s type]
+   (let [q (l/state s)]
+     (.putAll (l/attr-alias-values q) (l/attr-alias-values p)) (.putAll (l/type-alias-values q) (l/type-alias-values p))
+     (.addAll (l/attr-aliases q) (l/attr-aliases p)) (.addAll (l/type-aliases q) (l/type-aliases p))
+     (let [a (b/parse-attr q type)]
+       (when-not (l/is? q :eof) (l/fail! q (str "found trailing characters: '" (subs s (l/tstart q)) "'")))
+       a))))
+
+(defn parse-type-text "The string `s` parsed as a type in p's context." [p ^String s]
+  (let [q (l/state s)]
+    (.putAll (l/type-alias-values q) (l/type-alias-values p)) (.addAll (l/type-aliases q) (l/type-aliases p))
+    (let [t (b/parse-type q)]
+      (when-not (l/is? q :eof) (l/fail! q (str "found trailing characters: '" (subs s (l/tstart q)) "'")))
+      t)))
+
+(defn attribute-text "A form printed as its canonical text." ^String [a] (pr/attr-str a))
+(defn type-text "A type form printed as its canonical text." ^String [t] (pr/type-str t))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; operands, arguments, successors, regions
+
+(defn parse-operand
+  ";; AsmParser/Parser.cpp: CustomOpAsmParser::parseOperand: an UnresolvedOperand, the use's symbol `%x` or `%x#1`."
+  ([p] (g/ssa-use p true))
+  ([p allow-result-number] (g/ssa-use p allow-result-number)))
+
+(defn parse-optional-operand ";; CustomOpAsmParser::parseOptionalOperand." ([p] (when (l/is? p :percent) (parse-operand p))) ([p allow] (when (l/is? p :percent) (parse-operand p allow))))
+
+(defn parse-operand-list
+  ";; AsmParser/Parser.cpp: CustomOpAsmParser::parseOperandList(result, delimiter, allowResultNumber, requiredOperandCount):
+  (p), (p delim) or (p n delim): the operands; `n` -1 for any number."
+  ([p] (parse-operand-list p -1 :none))
+  ([p delim] (parse-operand-list p -1 delim))
+  ([p n delim]
+   (let [n (long n)]
+     (if (and (= delim :none) (not (l/is? p :percent)))
+       (cond (or (= n -1) (= n 0)) []
+             (or (l/is? p :lparen) (l/is? p :lsquare)) (l/fail! p "unexpected delimiter")
+             :else (l/wrong-token! p "expected operand"))
+       (let [start (l/tstart p)
+             xs (vec (parse-comma-separated-list p delim #(parse-operand p) " in operand list"))]
+         (when (and (not= n -1) (not= (count xs) n)) (emit-error p start (str "expected " n " operands")))
+         xs)))))
+
+(defn parse-trailing-operand-list
+  ";; OpAsmParser::parseTrailingOperandList: `, operands` when a comma follows, else []."
+  ([p] (parse-trailing-operand-list p :none))
+  ([p delim] (if (l/consume-if! p :comma) (parse-operand-list p delim) [])))
+
+(defn parse-argument
+  ";; AsmParser/Parser.cpp: CustomOpAsmParser::parseArgument: {:ssa %x :type T :attrs [[name value] ...] :loc L}, absent
+  keys absent (no type unless `allow-type`, no attributes unless `allow-attrs`)."
+  ([p] (parse-argument p false false))
+  ([p allow-type allow-attrs]
+   (let [v (parse-operand p false)
+         t (when allow-type (parse-colon-type p))
+         as (when allow-attrs (parse-optional-attr-dict p))
+         lc (parse-optional-location-specifier p)]
+     (cond-> {:ssa v}
+       t (assoc :type t)
+       (seq as) (assoc :attrs as)
+       lc (assoc :loc lc)))))
+
+(defn parse-optional-argument ";; CustomOpAsmParser::parseOptionalArgument." ([p] (parse-optional-argument p false false))
+  ([p allow-type allow-attrs] (when (l/is? p :percent) (parse-argument p allow-type allow-attrs))))
+
+(defn parse-argument-list
+  ";; CustomOpAsmParser::parseArgumentList(result, delimiter, allowType, allowAttrs)."
+  ([p delim] (parse-argument-list p delim false false))
+  ([p delim allow-type allow-attrs]
+   (if (and (= delim :none) (not (l/is? p :percent)))
+     []
+     (vec (parse-comma-separated-list p delim #(parse-argument p allow-type allow-attrs) " in argument list")))))
+
+(defn parse-optional-assignment-list
+  ";; CustomOpAsmParser::parseOptionalAssignmentList: `(%x1 = %y1, ...)` as [[lhs-argument rhs-operand] ...], nil without `(`."
+  [p]
+  (when (l/consume-if! p :lparen)
+    (l/comma-list-until p :rparen
+                        (fn [] (let [a (parse-argument p)] (parse-equal p) [a (parse-operand p)]))
+                        true)))
+
+(defn parse-successor
+  ";; AsmParser/Parser.cpp: OperationParser::parseSuccessor: `^bb` as the block's form (a symbol or a string)."
+  [p]
+  (when-not (l/is? p :caret) (l/wrong-token! p "expected block name"))
+  (let [n (subs (l/spelling p) 1)] (l/consume! p) (g/block-name-form n)))
+
+(defn parse-optional-successor [p] (when (l/is? p :caret) (parse-successor p)))
+
+(defn- ssa-use-and-type-list
+  ";; AsmParser/Parser.cpp: OperationParser::parseOptionalSSAUseAndTypeList: `%a, %b : T1, T2` (or nothing)."
+  [p]
+  (if-not (l/is? p :percent)
+    [[] []]
+    (let [vs (l/comma-list p nil nil "" #(g/ssa-use p true))
+          _ (l/expect! p :colon "expected ':' in operand list")
+          ts (type-list-no-parens p)]
+      (when-not (= (count vs) (count ts))
+        (l/fail! p (str "expected " (count vs) " types to match operand list")))
+      [vs ts])))
+
+(defn parse-successor-and-use-list
+  ";; CustomOpAsmParser::parseSuccessorAndUseList: [block [operands] [types]]."
+  [p]
+  (let [blk (parse-successor p)]
+    (if (l/consume-if! p :lparen)
+      (let [[vs ts] (ssa-use-and-type-list p)] (parse-rparen p) [blk vs ts])
+      [blk [] []])))
+
+(defn- argument->block-arg [{:keys [ssa type loc]}]
+  (if loc [ssa type loc] [ssa type]))
+
+(defn parse-region
+  ";; AsmParser/Parser.cpp: OperationParser::parseRegion and parseRegionBody: a region form (doc/mlir/SPEC.md §5), its entry
+  block's arguments `arguments` (Argument maps with their types; named, so the entry block takes no label). The region's
+  `{` closes the op's current item for mode :full and its `}` starts the next."
+  ([p arguments] (parse-region p arguments false))
+  ([p arguments enable-name-shadowing]
+   (let [^objects f (frame p)
+         _ (l/expect! p :lbrace "expected '{' to begin a region")
+         _ (l/push-item! p (long (aget f 2)) (l/prev-end p))
+         named (filter :ssa arguments)
+         r (g/parse-region-body p (inc (long (aget f 3))) (when (seq named) (mapv argument->block-arg arguments)))
+         close (l/tstart p)]
+     (l/expect! p :rbrace "expected '}'")
+     (aset f 2 (Long/valueOf close))
+     r)))
+
+(defn parse-optional-region ";; CustomOpAsmParser::parseOptionalRegion: nil when no `{`." ([p arguments] (parse-optional-region p arguments false))
+  ([p arguments enable-name-shadowing] (when (l/is? p :lbrace) (parse-region p arguments enable-name-shadowing))))
+
+(defn parse-generic-operation ";; CustomOpAsmParser::parseGenericOperation: the generic form, as generic.ae reads it." [p]
+  (g/parse-operation p (inc (long (aget (frame p) 3)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; OperationState: a mutable map name -> value (mlir::OperationState)
+
+(defn new-state "An OperationState for the op `name` (its full name)." [^String name]
+  (doto (HashMap.)
+    (.put "name" name) (.put "operands" (ArrayList.)) (.put "operand-types" (ArrayList.)) (.put "types" (ArrayList.))
+    (.put "attrs" (ArrayList.)) (.put "props" (ArrayList.)) (.put "regions" (ArrayList.)) (.put "succ" (ArrayList.))))
+
+(defn state-name "OperationState::name." ^String [^HashMap state] (.get state "name"))
+(defn- st-list ^ArrayList [^HashMap state k] (.get state k))
+
+(defn add-attribute! "OperationState::addAttribute(name, value)." [state nm value]
+  (.add (st-list state "attrs") [(if (keyword? nm) (name nm) nm) value]) nil)
+
+(defn add-attributes! "OperationState::addAttributes: [[name value] ...]." [state kvs]
+  (doseq [[k v] kvs] (add-attribute! state k v)) nil)
+
+(defn set-property! "A property's value (as its attribute: OperationState::propertiesAttr's entries)." [state nm value]
+  (.add (st-list state "props") [(if (keyword? nm) (name nm) nm) value]) nil)
+
+(defn add-types! "OperationState::addTypes: the results' types." [state ts] (.addAll (st-list state "types") (vec ts)) nil)
+(defn add-type! [state t] (.add (st-list state "types") t) nil)
+(defn add-region! "OperationState::addRegion with the region's form." [state r] (.add (st-list state "regions") r) nil)
+(defn add-successors! "OperationState::addSuccessors." [state bs] (.addAll (st-list state "succ") (vec bs)) nil)
+(defn add-successor! [state b] (.add (st-list state "succ") b) nil)
+(defn state-operands "The operands resolved so far." [state] (vec (st-list state "operands")))
+(defn state-operand-types "The resolved operands' types." [state] (vec (st-list state "operand-types")))
+(defn state-attrs "The attributes added so far, [[name value] ...]." [state] (vec (st-list state "attrs")))
+(defn state-types "The results' types added so far." [state] (vec (st-list state "types")))
+(defn state-attr "The value of the attribute or property `name` set in the state, or nil." [state nm]
+  (let [n (if (keyword? nm) (name nm) nm)]
+    (some (fn [[k v]] (when (= k n) v)) (concat (st-list state "props") (st-list state "attrs")))))
+
+(defn resolve-operand
+  ";; CustomOpAsmParser::resolveOperand: the operand added to `state` with its type (syntactic: no SSA value is looked up)."
+  [p operand type state]
+  (.add (st-list state "operands") operand)
+  (.add (st-list state "operand-types") type)
+  nil)
+
+(defn resolve-operands
+  ";; OpAsmParser::resolveOperands: `types` a vector (one per operand: `N operands present, but expected M` otherwise) or one
+  type for all."
+  ([p operands types state] (resolve-operands p operands types (l/tstart p) state))
+  ([p operands types loc state]
+   (if (vector? types)
+     (do (when-not (= (count operands) (count types))
+           (emit-error p loc (str (count operands) " operands present, but expected " (count types))))
+         (doseq [[o t] (map vector operands types)] (resolve-operand p o t state)))
+     (doseq [o operands] (resolve-operand p o types state)))
+   nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the state's form (Operation::create, parseCustomOperation's properties)
+
+(defn inherent-attr-names
+  "The op's inherent attributes (ODS's arguments' attributes and properties, the segment sizes), stored as properties."
+  [def]
+  (let [ts (set (map :name (:traits def)))]
+    (cond-> (set (concat (map :name (:attributes def)) (map :name (:properties def))))
+      (ts "::mlir::OpTrait::AttrSizedOperandSegments") (conj "operandSegmentSizes")
+      (ts "::mlir::OpTrait::AttrSizedResultSegments") (conj "resultSegmentSizes"))))
+
+(defonce ^{:doc "Operation::create's populateDefaultAttrs/populateDefaultProperties (the format engine sets it): (f def props-map)
+  -> [props-map missing]: the props map with the ODS attributes' default values the text left out, `missing` the name of an
+  attribute whose default value the engine cannot make (the op is then refused, never guessed), else nil."} default-populator (atom nil))
+
+(declare custom-throw)
+
+(defn- key-of [^String n] (b/key-form n))
+
+(defn state->op
+  "The `(op ...)` form of a finished state: `results` the names written before the op, `loc` the trailing location. The
+  attributes are split as Operation::setAttrs splits them for an op with properties (every ODS op): the inherent ones
+  into :props, the others :attrs; the defaults filled in (Operation::create's populateDefaultAttrs)."
+  [p state results loc ^long name-loc]
+  (let [nm (state-name state)
+        def (op-def nm)
+        attrs (vec (st-list state "attrs"))
+        props (vec (st-list state "props"))
+        seen (java.util.HashSet.)]
+    (doseq [[k] (concat props attrs)]
+      (when-not (.add seen k)
+        (l/fail! p (str "attribute '" k "' occurs more than once in the attribute list") name-loc)))
+    (let [inh (if def (inherent-attr-names def) #{})
+          pm (into {} (map (fn [[k v]] [(key-of k) v])) (concat props (filter (fn [[k]] (inh k)) attrs)))
+          am (into {} (map (fn [[k v]] [(key-of k) v])) (remove (fn [[k]] (inh k)) attrs))
+          pm (if-let [f (and def @default-populator)]
+               (let [[pm2 missing] (f def pm)]
+                 (when missing (custom-throw p name-loc {:op nm :spelled nm :why :format :detail (str "the default value of " missing)}))
+                 pm2)
+               pm)
+          regions (vec (st-list state "regions"))
+          succ (vec (st-list state "succ"))]
+      (apply list (cond-> ['op (vec results) (g/name-form nm) (vec (st-list state "operands"))]
+                    (seq succ) (conj :succ succ)
+                    (seq pm) (conj :props pm)
+                    (seq regions) (conj :regions regions)
+                    (seq am) (conj :attrs am)
+                    true (conj :type (list 'fn (vec (st-list state "operand-types")) (vec (st-list state "types"))))
+                    loc (conj :loc loc))))))
+
+(defn implicit-op
+  "An op the text does not write (SingleBlockImplicitTerminator's yield): its form, marked so that mode :full prints it
+  never (metadata: equality unchanged)."
+  [form]
+  (vary-meta form assoc :mlir/form :implicit))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the dispatch: OperationParser::parseCustomOperation
+
+(defn resolve-op-name
+  ";; AsmParser/Parser.cpp: OperationParser::parseCustomOperationName: the full name: the spelling when it names a registered
+  op (an ODS op or a registration), else with no dialect prefix the default dialect's (the stack's top), else the spelling."
+  ^String [p ^String spelled]
+  (if (or (.containsKey op-registry spelled) (op-def spelled))
+    spelled
+    (let [i (.indexOf spelled ".")]
+      (if (or (neg? i) (= i (dec (.length spelled))))
+        (let [^ArrayList dd (l/default-dialects p)]
+          (str (.get dd (dec (.size dd))) "." (if (neg? i) spelled (subs spelled 0 i))))
+        spelled))))
+
+(defn- custom-throw [p ^long at m]
+  (let [[ln c] (l/line-col (l/text p) at)]
+    (throw (ex-info (str ln ":" c ": an operation in a custom form: " (:op m)) {:mlir/custom (assoc m :line ln :col c :at at)}))))
+
+(defn refuse!
+  "Stops the read at the custom op being parsed: its section is listed with the reason `why` (:format the format engine,
+  :custom-directive a directive not registered, :custom-cpp a C++ port missing) and `detail`, never guessed."
+  [p why detail]
+  (let [^objects f (frame p)]
+    (custom-throw p (long (aget f 1)) {:op (aget f 0) :spelled (aget f 0) :why why :detail detail})))
+
+(defn op-parser
+  "The parser of the op `nm`: [:registry f], [:format def] or nil, with why: :no-parser (a C++ format not ported), :unknown
+  (no ODS record), :no-format (an ODS op with no format)."
+  [^String nm]
+  (let [entry (.get op-registry nm)
+        def (op-def nm)
+        eng @format-engine]
+    (cond (:parse entry) [:registry (:parse entry)]
+          (and def eng ((:has-format? eng) def)) [:format (fn [p state] ((:parse eng) p state def))]
+          (nil? def) [nil :unknown]
+          (some #{:has-custom-assembly-format} (:flags def)) [nil :custom-cpp]
+          (:assembly-format def) [nil :no-engine]
+          :else [nil :no-format])))
+
+(defn parse-custom-operation
+  ";; AsmParser/Parser.cpp: OperationParser::parseCustomOperation from the op's name token: the name resolved, the default
+  dialect pushed for its regions, its parser (the registry's, else the format engine's) run on a fresh OperationState, the
+  state made into the op's form, the trailing location, the results' count checked as parseOperation checks it."
+  [p results ^long start ^long depth]
+  (let [name-loc (l/tstart p)
+        spelled (l/spelling p)
+        _ (when (= "" spelled) (l/fail! p "empty operation name is invalid"))
+        _ (l/consume! p)
+        nm (resolve-op-name p spelled)
+        [how f] (op-parser nm)]
+    (when-not how
+      (custom-throw p name-loc {:op nm :spelled spelled :why f}))
+    (let [state (new-state nm)
+          ^ArrayList frames (l/op-frames p)
+          ^ArrayList dd (l/default-dialects p)
+          fr (object-array [nm (Long/valueOf name-loc) (Long/valueOf start) (Long/valueOf depth)])]
+      (.add frames fr)
+      (.add dd (default-dialect-of nm))
+      (try (f p state)
+           (finally (.remove dd (int (dec (.size dd)))) (.remove frames (int (dec (.size frames))))))
+      (let [lc (g/parse-trailing-loc p)
+            op (state->op p state results lc name-loc)
+            nres (count (state-types state))]
+        (when (seq results)
+          (let [want (reduce + (map (fn [r] (let [x (name r) i (.indexOf x ":")] (if (neg? i) 1 (Long/parseLong (subs x (inc i)))))) results))]
+            (when (zero? nres) (l/fail! p "cannot name an operation with no results" start))
+            (when-not (= nres want) (l/fail! p (str "operation defines " nres " results but was provided " want " to bind") start))))
+        (l/push-item! p (long (aget fr 2)) (l/prev-end p))
+        (with-meta op {:mlir/form :custom :mlir/at name-loc})))))
+
+(reset! g/custom-op-hook parse-custom-operation)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the dialects' attributes and types (DialectSymbolParser.cpp: parseExtendedAttr, parseExtendedType)
+
+(defn- dialect-parse
+  "builtin's dialect-hook: Dialect::parseAttribute/parseType through the registry; the generated default
+  (generatedAttributeParser/generatedTypeParser: the mnemonic, then the def's parser) when only defs are registered; nil
+  (the opaque form) when nothing is registered for the dialect or the mnemonic."
+  [p what ^String dialect ^long data-start type]
+  (try
+    (let [d (.get dialect-registry dialect)]
+      (if-let [f (if (= what :attr) (:parse-attribute d) (:parse-type d))]
+        (if (= what :attr) (f p type) (f p))
+        (let [^ConcurrentHashMap reg (if (= what :attr) attr-def-registry type-def-registry)]
+          (when (l/keyword-like? p)
+            (when-let [e (.get reg (str dialect "." (l/spelling p)))]
+              (l/consume! p)
+              (if (= what :attr) ((:parse e) p type) ((:parse e) p)))))))
+    ;; a port's {:mlir/unported WHAT}: the part is not ported, the symbol stays opaque (an {:mlir/error ...} stays an error)
+    (catch arbace.lang.ExceptionInfo e
+      (if (contains? (ex-data e) :mlir/unported) nil (throw e)))))
+
+(reset! b/dialect-hook dialect-parse)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the printer (`q`): an AsmPrinter over the section's items [depth text]
+
+;; q: [items current-text frames(op depth index) default-dialects flags ids aliases mode]; ids the section's ops (by identity) to
+;; their pre-order index, the index of their flag
+(defn new-printer
+  "A printer of a section's items. `flags` the string of the ops' forms in pre-order, as mode :full records it (c read
+  custom, g generic, i not written); `mode` :full (each op as it was written: an op not written never, a written terminator
+  always) or :canonical (MLIR's print of the ops: custom those read custom, generic the others, terminators elided where the
+  printer elides them); `aliases` {[:attr NAME] VALUE [:type NAME] VALUE} the section's alias definitions."
+  ([flags] (new-printer flags {} :full))
+  ([flags aliases] (new-printer flags aliases :full))
+  ([flags aliases mode]
+   (let [q (object-array 8)]
+     (aset q 0 (ArrayList.)) (aset q 1 (StringBuilder.)) (aset q 2 (ArrayList.))
+     (aset q 3 (doto (ArrayList.) (.add "builtin"))) (aset q 4 (or flags "")) (aset q 5 (java.util.IdentityHashMap.)) (aset q 6 aliases)
+     (aset q 7 mode)
+     q)))
+
+(defn- q-items ^ArrayList [^objects q] (aget q 0))
+(defn- q-sb ^StringBuilder [^objects q] (aget q 1))
+(defn- q-frames ^ArrayList [^objects q] (aget q 2))
+(defn- q-dd ^ArrayList [^objects q] (aget q 3))
+(defn- q-flags ^String [^objects q] (aget q 4))
+(defn- q-full? [^objects q] (= :full (aget q 7)))
+(defn- q-frame ^objects [^objects q] (let [fs (q-frames q)] (.get fs (dec (.size fs)))))
+
+(defn- flush-item! [^objects q ^long depth]
+  (let [sb (q-sb q)] (.add (q-items q) [depth (.toString sb)]) (.setLength sb 0)))
+
+(defn print-string "(print-string q s): raw text." [q ^String s] (.append (q-sb q) s) nil)
+
+(defn print-new-line ";; AsmPrinter::printNewline: a newline and the op's indentation." [q]
+  (.append (q-sb q) "\n") (.append (q-sb q) (pr/indent (long (aget (q-frame q) 1)))) nil)
+
+(defn print-operand ";; OpAsmPrinter::printOperand." [q v] (print-string q (pr/ssa-str v)))
+(defn print-operands ";; OpAsmPrinter::printOperands: comma separated." [q vs]
+  (print-string q (apply str (interpose ", " (map pr/ssa-str vs)))))
+(defn print-type ";; AsmPrinter::printType." [q t] (print-string q (pr/type-str t)))
+(defn print-attribute ";; AsmPrinter::printAttribute." [q a] (print-string q (pr/attr-str a)))
+
+(defn attr-without-type-str
+  ";; AsmPrinter::printAttributeWithoutType: a typed attribute's value without its `: TYPE`."
+  ^String [a]
+  (if (and (seq? a) (#{'int 'float 'str 'opaque-attr 'dense 'sparse 'dense-resource} (first a)))
+    (case (first a)
+      (int float) (str (second a))
+      str (pr/quoted (second a))
+      opaque-attr (pr/attr-str (list 'opaque-attr (nth a 1) (nth a 2)))
+      dense (let [s (pr/attr-str a)] (subs s 0 (.lastIndexOf s " : ")))
+      sparse (let [s (pr/attr-str a)] (subs s 0 (.lastIndexOf s " : ")))
+      dense-resource (let [s (pr/attr-str a)] (subs s 0 (.lastIndexOf s " : "))))
+    (pr/attr-str a)))
+
+(defn print-attribute-without-type [q a] (print-string q (attr-without-type-str a)))
+
+(defn- attr-name-str ^String [k] (pr/keyword-or-string k))
+
+(defn- named-attr-str ^String [[k v]]
+  (if (= v 'unit) (attr-name-str k) (str (attr-name-str k) " = " (pr/attr-str v))))
+
+(defn- name-of ^String [k] (if (keyword? k) (name k) (str k)))
+
+(defn print-optional-attr-dict
+  ";; IR/AsmPrinter.cpp: AsmPrinter::Impl::printOptionalAttrDict: ` {a = 1, b}` (a unit attribute's value elided), the names
+  in `elided` left out, nothing when none is left. `attrs` [[name value] ...] in order (op-attrs gives them sorted)."
+  ([q attrs] (print-optional-attr-dict q attrs []))
+  ([q attrs elided]
+   (let [el (set (map name-of elided))
+         xs (remove (fn [[k]] (el (name-of k))) attrs)]
+     (when (seq xs)
+       (print-string q (str " {" (apply str (interpose ", " (map named-attr-str xs))) "}"))))))
+
+(defn print-optional-attr-dict-with-keyword ";; AsmPrinter::Impl::printOptionalAttrDict with the keyword: ` attributes {...}`."
+  ([q attrs] (print-optional-attr-dict-with-keyword q attrs []))
+  ([q attrs elided]
+   (let [el (set (map name-of elided))
+         xs (remove (fn [[k]] (el (name-of k))) attrs)]
+     (when (seq xs)
+       (print-string q (str " attributes {" (apply str (interpose ", " (map named-attr-str xs))) "}"))))))
+
+(defn print-symbol-name ";; AsmPrinter::printSymbolName: `@name`, quoted when not bare." [q ^String s]
+  (print-string q (str "@" (pr/keyword-or-string s))))
+
+(defn print-keyword-or-string ";; AsmPrinter::printKeywordOrString." [q s] (print-string q (pr/keyword-or-string s)))
+
+(defn- types-str ^String [ts] (apply str (interpose ", " (map pr/type-str ts))))
+
+(defn- results-str
+  ";; AsmPrinter's printFunctionalType/printArrowTypeList's results: one non-function type bare, else in parentheses."
+  ^String [ts]
+  (if (and (= 1 (count ts)) (not (and (seq? (first ts)) (= 'fn (ffirst ts)))))
+    (pr/type-str (first ts))
+    (str "(" (types-str ts) ")")))
+
+(defn print-arrow-type-list ";; AsmPrinter::printArrowTypeList: `-> T` or `-> (T, U)`." [q ts]
+  (print-string q (str "-> " (results-str ts))))
+
+(defn print-optional-arrow-type-list ";; AsmPrinter::printOptionalArrowTypeList: nothing when empty." [q ts]
+  (when (seq ts) (print-string q (str " -> " (results-str ts)))))
+
+(defn- op-opts [op] (apply hash-map (drop 4 op)))
+
+(defn op-name "The op's full name (a string)." ^String [op] (let [n (nth op 2)] (if (symbol? n) (name n) n)))
+(defn op-operands [op] (nth op 3))
+(defn op-results "The result names as written (`%x:2` a group)." [op] (nth op 1))
+(defn op-operand-types [op] (let [t (:type (op-opts op))] (if (and (seq? t) (= 'fn (first t))) (second t) [])))
+(defn op-result-types [op] (let [t (:type (op-opts op))] (if (and (seq? t) (= 'fn (first t))) (nth t 2) [])))
+(defn op-props [op] (or (:props (op-opts op)) {}))
+(defn op-discardable-attrs [op] (or (:attrs (op-opts op)) {}))
+(defn op-regions [op] (or (:regions (op-opts op)) []))
+(defn op-successors [op] (or (:succ (op-opts op)) []))
+(defn op-loc [op] (:loc (op-opts op)))
+
+(defn op-attr "(op-attr o \"name\"): the property, else the attribute, `name`, or nil." [op ^String n]
+  (let [k (key-of n) ps (op-props op)]
+    (if (and (map? ps) (contains? ps k)) (get ps k) (get (op-discardable-attrs op) k))))
+
+(defn op-attrs
+  "Operation::getAttrs: the properties (when a dictionary) and the attributes merged, sorted by name, [[NAME value] ...] NAME a string."
+  [op]
+  (let [ps (op-props op)]
+    (vec (sort-by first (map (fn [[k v]] [(name-of k) v]) (concat (when (map? ps) ps) (op-discardable-attrs op)))))))
+
+(defn print-functional-type
+  ";; OpAsmPrinter::printFunctionalType(Operation*): `(A, B) -> R`; (q inputs results): AsmPrinter::printFunctionalType(TypeRange,
+  TypeRange)."
+  ([q op] (print-functional-type q (op-operand-types op) (op-result-types op)))
+  ([q inputs results] (print-string q (str "(" (types-str inputs) ") -> " (results-str results)))))
+
+(defn print-successor ";; OpAsmPrinter::printSuccessor." [q b] (print-string q (pr/block-ref b)))
+
+(defn print-successor-and-use-list
+  ";; IR/AsmPrinter.cpp: OperationPrinter::printSuccessorAndUseList: `^bb(%a, %b : T, U)`, the list when there are operands."
+  [q b operands types]
+  (print-successor q b)
+  (when (seq operands)
+    (print-string q (str "(" (apply str (interpose ", " (map pr/ssa-str operands))) " : " (types-str types) ")"))))
+
+(defn print-optional-location-specifier ";; OpAsmPrinter::printOptionalLocationSpecifier: ` loc(...)`." [q loc]
+  (when loc (print-string q (str " loc(" (pr/loc-str loc) ")"))))
+
+(defn print-region-argument
+  ";; IR/AsmPrinter.cpp: OperationPrinter::printRegionArgument(arg, argAttrs, omitType): `%a: T {attrs} loc(..)`."
+  ([q arg] (print-region-argument q arg [] false))
+  ([q [v t lc] attrs omit-type]
+   (print-string q (pr/ssa-str v))
+   (when-not omit-type (print-string q (str ": " (pr/type-str t))))
+   (print-optional-attr-dict q attrs)
+   (print-optional-location-specifier q lc)))
+
+(declare print-op count-ops)
+
+(defn- terminator? [op] (and (seq? op) (= 'op (first op)) (op-has-trait? (op-name op) "::mlir::OpTrait::IsTerminator")))
+
+(defn- print-blocks
+  ";; IR/AsmPrinter.cpp: OperationPrinter::printRegion's blocks and print(Block*): the labels (an entry block's when
+  `print-entry-block-args` and it has arguments, or `print-empty-block` and it is empty; in mode :full when it was written,
+  i.e. named), the ops at depth+1, the entry block's terminator elided unless `print-block-terminators` (in :full only an
+  op not written is left out)."
+  [q r ^long depth print-entry-block-args print-block-terminators print-empty-block]
+  (let [full? (q-full? q)]
+    (doseq [[j blk] (map-indexed vector (rest r))]
+      (let [[_ n args & ops] blk]
+        ;; OperationPrinter::printRegion's shouldAlwaysPrintBlockHeader (canonically the entry block's name is not kept)
+        (when (if (pos? j) true
+                  (if full? (some? n)
+                      (or (and print-empty-block (empty? ops)) (and print-entry-block-args (seq args)))))
+          (.add (q-items q) [depth (pr/label-str (pr/entry-label-block r blk))]))
+        (let [elide (and (not full?) (zero? j) (not print-block-terminators) (seq ops) (terminator? (last ops)))
+              shown (if elide (butlast ops) ops)]
+          (doseq [o shown] (print-op q o (inc depth))))))))
+
+(defn print-region
+  ";; IR/AsmPrinter.cpp: OperationPrinter::printRegion: `{`, the blocks (the default dialect of the region's op pushed), `}`;
+  the `{` ends the op's current item and the `}` starts its next."
+  ([q r] (print-region q r true true false))
+  ([q r print-entry-block-args] (print-region q r print-entry-block-args true false))
+  ([q r print-entry-block-args print-block-terminators] (print-region q r print-entry-block-args print-block-terminators false))
+  ([q r print-entry-block-args print-block-terminators print-empty-block]
+   (let [^objects f (q-frame q) depth (long (aget f 1)) dd (q-dd q)]
+     (print-string q "{")
+     (flush-item! q depth)
+     (.add dd (default-dialect-of (op-name (aget f 0))))
+     (print-blocks q r depth print-entry-block-args print-block-terminators print-empty-block)
+     (.remove dd (int (dec (.size dd))))
+     (print-string q "}"))))
+
+(defn op-printer "The printer of the op `nm`: the registry's, else the format engine's, else nil (generic)." [^String nm]
+  (let [entry (.get op-registry nm)
+        eng @format-engine]
+    (or (:print entry)
+        (when (and (not (:parse entry)) eng)
+          (when-let [def (op-def nm)]
+            (when ((or (:can-print? eng) (:has-format? eng)) def) (fn [q op] ((:print eng) q op def))))))))
+
+(defn- op-index "The op's pre-order index in the section's forms, or -1 (an op a printer made)." ^long [q op]
+  (let [i (.get ^java.util.IdentityHashMap (aget ^objects q 5) op)] (if i (long i) -1)))
+
+(defn- flag-of
+  "How the op was written (mode :full's flags, by its pre-order index in the forms, whatever order a printer visits the ops
+  in: scf.index_switch prints its case regions before its default region, ODS's first): c, i or g; g for an op a printer made."
+  ^Character [q op]
+  (let [^String fl (q-flags q) i (op-index q op)]
+    (if (and (>= i 0) (< i (.length fl))) (.charAt fl (int i)) \g)))
+
+(defn- index-ops!
+  "The section's ops by identity to their pre-order index (op-flags' order)."
+  [q forms]
+  (let [^java.util.IdentityHashMap ids (aget ^objects q 5) n (long-array 1)
+        walk (fn walk [op]
+               (.put ids op (Long/valueOf (aget n 0))) (aset n 0 (inc (aget n 0)))
+               (doseq [r (op-regions op) blk (rest r) o (drop 3 blk)] (walk o)))]
+    (doseq [x forms :when (= 'op (first x))] (walk x))))
+
+(defn- results-prefix ^String [op] (let [rs (op-results op)] (if (seq rs) (str (apply str (interpose ", " (map pr/ssa-str rs))) " = ") "")))
+
+(defn- short-name
+  ";; IR/OpDefinition.h: OpState::printOpName: the default dialect's prefix dropped when the name has one dot."
+  ^String [^String nm ^String dd]
+  (if (and (not= "" dd) (.startsWith nm (str dd ".")) (= 1 (count (filter #(= \. %) nm)))) (subs nm (inc (.length dd))) nm))
+
+(defn- count-ops [op] (inc (reduce + 0 (for [r (op-regions op) blk (rest r) o (drop 3 blk)] (count-ops o)))))
+
+(defn- print-generic [q op ^long depth]
+  (let [o (op-opts op) rs (:regions o) dd (q-dd q)]
+    (if (nil? rs)
+      (.add (q-items q) [depth (str (pr/head-str op o) (pr/tail-str o))])
+      (do (.add (q-items q) [depth (str (pr/head-str op o) " ({")])
+          (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
+          (.add dd "")
+          (doseq [[i r] (map-indexed vector rs)]
+            (when (pos? i) (.add (q-items q) [depth "}, {"]))
+            (doseq [[j blk] (map-indexed vector (rest r))]
+              (cond (or (pos? j) (some? (second blk))) (.add (q-items q) [depth (pr/label-str blk)])
+                    (and (not (q-full? q)) (or (seq (nth blk 2)) (= 3 (count blk))))
+                    (.add (q-items q) [depth (pr/label-str (pr/entry-label-block r blk))]))
+              (doseq [x (drop 3 blk)] (print-op q x (inc depth)))))
+          (.remove dd (int (dec (.size dd))))
+          (.remove (q-frames q) (int (dec (.size (q-frames q)))))
+          (.add (q-items q) [depth (str "})" (pr/tail-str o))])))))
+
+(defn print-op
+  "An op's items at `depth`: custom when it was read custom (the flags), generic else; an op not written left out in mode
+  :full, printed custom canonically (when the region printer has not elided it)."
+  [q op ^long depth]
+  (let [full? (q-full? q)
+        nm (op-name op)
+        flag (flag-of q op)
+        flag (if (and (= flag \i) (not full?)) (if (op-printer nm) \c \g) flag)]
+    (case flag
+      \i nil
+      \c (let [printer (or (op-printer nm) (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
+               dd (q-dd q)]
+           (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
+           (print-string q (results-prefix op))
+           (print-string q (short-name nm (.get dd (dec (.size dd)))))
+           (printer q op)
+           (when-let [lc (op-loc op)] (print-string q (str " loc(" (pr/loc-str lc) ")")))
+           (flush-item! q depth)
+           (.remove (q-frames q) (int (dec (.size (q-frames q))))))
+      (print-generic q op depth))))
+
+(defn nested-written?
+  "In mode :full, whether an op nested in the op being printed was written (custom or generic); nil canonically. A printer
+  with a short form that leaves its body out takes the short form in :full only when its body was not written."
+  [q]
+  (when (q-full? q)
+    (let [^objects f (q-frame q) op (aget f 0) start (inc (long (aget f 2))) ^String fl (q-flags q)
+          n (dec (long (count-ops op)))]
+      (and (pos? start)
+           (boolean (some (fn [i] (let [i (long i)] (and (< i (.length fl)) (not= \i (.charAt fl (int i)))))) (range start (+ start n))))))))
+
+(defn print-custom-or-generic-op
+  ";; IR/AsmPrinter.cpp: OperationPrinter::printCustomOrGenericOp: an op printed inline, in the current item (vector.mask's
+  `{ op }`): custom when it was read custom (canonically: when it has a printer), else generic; an op with regions only custom.
+  In mode :full the op's items are its own, as the reader's spans are (the region's `{` ended the op's item): the current
+  item ends, the op's follow at the next depth, and what the printer prints after it starts the op's next item."
+  [q op]
+  (if (q-full? q)
+    (let [^objects f (q-frame q) depth (long (aget f 1))]
+      (flush-item! q depth)
+      (print-op q op (inc depth)))
+  (let [nm (op-name op)
+        flag (flag-of q op)
+        flag (if (and (= flag \i) (not (q-full? q))) (if (op-printer nm) \c \g) flag)
+        ^objects f (q-frame q) depth (long (aget f 1))]
+    (if (= flag \c)
+      (let [printer (or (op-printer nm) (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
+            dd (q-dd q)]
+        (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
+        (print-string q (results-prefix op))
+        (print-string q (short-name nm (.get dd (dec (.size dd)))))
+        (printer q op)
+        (when-let [lc (op-loc op)] (print-string q (str " loc(" (pr/loc-str lc) ")")))
+        (.remove (q-frames q) (int (dec (.size (q-frames q))))))
+      (let [o (op-opts op)]
+        (when (:regions o) (throw (ex-info (str "repr/mlir print: " nm " generic with regions inline") {:op nm})))
+        (print-string q (str (pr/head-str op o) (pr/tail-str o))))))))
+
+(defn- top-items [q x]
+  (if (= 'op (first x)) (print-op q x 0) (.addAll (q-items q) (pr/top-items x))))
+
+(defn- section-aliases [forms]
+  (into {} (keep (fn [x] (case (first x)
+                           attr-alias-def [[:attr (second x)] (nth x 2)]
+                           type-alias-def [[:type (second x)] (nth x 2)]
+                           nil)))
+        forms))
+
+(defn section-items
+  "A section's items [depth text] in mode :full (each op as it was written, `flags` mode :full's string; \"\" all generic),
+  or with `mode` :canonical MLIR's print of the ops as read."
+  ([forms flags] (section-items forms flags :full))
+  ([forms flags mode]
+   (let [q (new-printer flags (section-aliases forms) mode)]
+     (index-ops! q forms)
+     (doseq [x forms] (top-items q x))
+     (vec (q-items q)))))
+
+(defn op-flags
+  "Mode :full's string of a section's ops in pre-order: c read custom, i not written (implicit-op), g generic; nil when all
+  are generic."
+  [forms]
+  (let [sb (StringBuilder.)
+        walk (fn walk [op]
+               (.append sb (case (:mlir/form (meta op)) :custom \c :implicit \i \g))
+               (doseq [r (op-regions op) blk (rest r) o (drop 3 blk)] (walk o)))]
+    (doseq [x forms :when (= 'op (first x))] (walk x))
+    (let [s (.toString sb)] (when (some #(not= \g %) s) s))))
+
+(defonce ^{:doc "A whole-section verifier (track M's arbace.mlir.verify sets it): (f forms) -> nil, or the first failure's
+  message."} verify-hook (atom nil))
+
+(defn verify-failure
+  ";; IR/AsmPrinter.cpp: verifyOpAndAdjustFlags's verify(op): the message of the first op of the section whose registered
+  :verify (register-op!'s, (f op) -> nil or the C++ message) fails, in pre-order, then verify-hook's; nil when none fails."
+  [forms]
+  (or (some (fn walk [op]
+              (or (when-let [f (:verify (.get op-registry (op-name op)))] (f op))
+                  (some walk (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))))
+            (filter #(and (seq? %) (= 'op (first %))) forms))
+      (when-let [h @verify-hook] (h forms))))
+
+(defn canonical-text
+  "The section's canonical text (ML4's canonical print): the ops read custom printed in their canonical custom form, the
+  others generic, as MLIR prints them (terminators elided where its printers elide them); the whole section generic when an
+  op fails verification (AsmPrinter's verifyOpAndAdjustFlags: printGenericOpForm). `flags` the ops' written forms (mode
+  :full's :ops; by default from the forms' metadata)."
+  (^String [forms] (canonical-text forms (op-flags forms)))
+  (^String [forms flags]
+  (let [flags (if (verify-failure forms)
+                (apply str (repeat (reduce + 0 (map count-ops (filter #(and (seq? %) (= 'op (first %))) forms))) \g))
+                flags)
+        items (section-items forms flags :canonical) sb (StringBuilder.)]
+    (doseq [[i [d t]] (map-indexed vector items)]
+      (.append sb (pr/canonical-gap i d)) (.append sb ^String t))
+    (.append sb (pr/canonical-end items))
+    (.toString sb))))
+
+(defn normalize
+  "The forms with every region's entry block unnamed: re-read equality (doc/mlir/FORMAT.md, DECISION 633-D1) holds up to the
+  entry blocks' names, which nothing can reference (an entry block has no predecessors)."
+  [forms]
+  (letfn [(op [x]
+            (if-not (and (seq? x) (= 'op (first x)))
+              x
+              (let [v (vec x) i (.indexOf ^java.util.List v :regions)]
+                (if (neg? i) x
+                    (apply list (assoc v (inc i) (mapv region (nth v (inc i)))))))))
+          (region [r]
+            (apply list 'region (map-indexed (fn [j [h n args & ops]] (apply list h (if (zero? j) nil n) args (map op ops))) (rest r))))]
+    (mapv op forms)))
