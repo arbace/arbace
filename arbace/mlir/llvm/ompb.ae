@@ -2607,3 +2607,257 @@
     (add-outline! (assoc oi :post-outline (fn [nf x] (taskloop-post-outline! oi nf x))))
     (cfg/restore-ip! [exit (cfg/first-id exit)])
     (cfg/ip)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Offloading (O5): the target data mapping (MapInfosTy, TargetDataInfo, emitOffloadingArrays, emitOffloadingArraysArgument,
+;; emitIfClause, createTargetData)
+
+(def map-flags
+  "llvm/Frontend/OpenMP/OMPConstants.h's OpenMPOffloadMappingFlags."
+  {:none 0 :to 0x1 :from 0x2 :always 0x4 :delete 0x8 :ptr-and-obj 0x10 :target-param 0x20 :return-param 0x40 :private 0x80
+   :literal 0x100 :implicit 0x200 :close 0x400 :present 0x1000 :ompx-hold 0x2000 :attach 0x4000 :fb-nullify 0x8000
+   :non-contig 0x100000000000 :member-of (bit-shift-left 0xffff 48)})
+
+(defn map-flag ^long [k] (long (or (map-flags k) (fail (str "the map flag " k)))))
+
+(defn member-of-flag
+  "getMemberOfFlag(Position): the position + 1 in MEMBER_OF's 16 bits."
+  ^long [^long position]
+  (bit-shift-left (inc position) 48))
+
+(defn set-correct-member-of
+  "setCorrectMemberOfFlag: the flags with MEMBER_OF set to `member-of`, unless PTR_AND_OBJ without the placeholder 0xFFFF, or
+  ATTACH."
+  ^long [^long flags ^long member-of]
+  (let [mo (map-flag :member-of)]
+    (cond
+      (and (not (zero? (bit-and flags (map-flag :ptr-and-obj)))) (not= mo (bit-and flags mo))) flags
+      (not (zero? (bit-and flags (map-flag :attach)))) flags
+      :else (bit-or (bit-and flags (bit-not mo)) member-of))))
+
+(defn platform-name
+  "createPlatformSpecificName: the parts after the configuration's first separator and between its separators (on a GPU _ and
+  $, else . and .)."
+  [parts]
+  (let [gpu? (get-in @l/*m* [:omp :is-gpu])]
+    (apply str (first (if gpu? ["_"] ["."])) (interpose (if gpu? "$" ".") parts))))
+
+(defn unique-global-name!
+  "A new global's name in the module (GlobalVariable's): the name, else (taken) the name, a dot and the module symbol table's
+  next count."
+  [nm]
+  (unique-function-name! nm))
+
+(defn- add-named-global!
+  "new GlobalVariable(M, ...) named `nm` (renamed when taken): its pointer."
+  [nm g]
+  (l/add-global! (assoc g :name (unique-global-name! nm))))
+
+(defn- const-gep0?
+  "A pointer CreateConstInBoundsGEP2_32(Ty, P, 0, 0) folds to: a global's (its first element at offset 0)."
+  [p]
+  (= :global (:k p)))
+
+(defn- const-inbounds-gep2-32!
+  "IRBuilder::CreateConstInBoundsGEP2_32(Ty, Ptr, i0, i1): folded to the pointer for a global and the indices 0 and 0, else an
+  inbounds getelementptr with i32 indices."
+  [t p i0 i1]
+  (if (and (const-gep0? p) (zero? (long i0)) (zero? (long i1)))
+    p
+    (if (const-gep0? p)
+      (orefuse "a constant getelementptr of an offloading array at a non-zero index")
+      (inbounds-gep2! t p i0 i1 nil))))
+
+(defn- create-offload-maptypes!
+  "createOffloadMaptypes: a private unnamed_addr constant [N x i64] of the flags."
+  [flags nm]
+  (let [t (list 'array (count flags) 'i64)]
+    (add-named-global! nm {:t t :linkage :private :unnamed-addr :unnamed_addr :constant true
+                           :init (ir/c-array t (map #(ir/c-int 'i64 %) flags))})))
+
+(defn- create-offload-mapnames!
+  "createOffloadMapnames: a private constant [N x ptr] of the names' strings."
+  [names nm]
+  (let [t (list 'array (count names) 'ptr)]
+    (add-named-global! nm {:t t :linkage :private :constant true :init (ir/c-array t names)})))
+
+(defn new-target-data-info
+  "TargetDataInfo(RequiresDevicePointerInfo, SeparateBeginEndCalls): an atom."
+  [requires-dev-ptr-info? separate?]
+  (atom {:requires-dev-ptr-info requires-dev-ptr-info? :separate separate? :n 0 :rt {} :dev-ptr-info []
+         :has-mapper false :emit-debug false :has-nowait false}))
+
+(defn dev-ptr-info
+  "TargetDataInfo::DevicePtrInfoMap[bp]: the pair [bp-slot device-slot], nil when absent."
+  [info bp]
+  (some (fn [[k v]] (when (= k bp) v)) (:dev-ptr-info @info)))
+
+(defn- assoc-dev-ptr-info! [info bp pair]
+  (swap! info update :dev-ptr-info (fn [xs] (if (some #(= bp (first %)) xs)
+                                              (mapv (fn [[k v :as e]] (if (= k bp) [k pair] e)) xs)
+                                              (conj xs [bp pair])))))
+
+(defn- store-aligned! "IRBuilder::CreateAlignedStore(Val, Ptr, Align)." [v p al]
+  (l/emit! {:t 'void :void? true :form (fn [w] (list 'store (l/tv w v) (l/tv w p) :align al))}))
+
+(defn emit-offloading-arrays!
+  "emitOffloadingArrays: at the alloca point .offload_baseptrs, .offload_ptrs and .offload_mappers ([N x ptr]); the sizes a
+  private constant .offload_sizes when every size is a constant, an alloca when none is, else the constant copied into an alloca
+  (memcpy); .offload_maptypes, .offload_mapnames when the names are given (EmitDebug), a second .offload_maptypes without PRESENT
+  for the end call when the calls are separate; then per entry the base pointer, the device pointer's slot (a Pointer's an alloca
+  at the alloca point, an Address's the base pointer's slot), the pointer, a runtime size and the mapper (`custom-mapper`, called
+  with the index) stored. Non-contiguous entries refused."
+  [alloca-ip code-ip combined info custom-mapper]
+  (let [{:keys [base ptrs dev names types sizes]} combined
+        n (count base)]
+    (swap! info assoc :n n :rt {})
+    (when (pos? n)
+      (cfg/restore-ip! alloca-ip)
+      (let [pat (list 'array n 'ptr)
+            bpa (alloca! pat ".offload_baseptrs")
+            pa (alloca! pat ".offload_ptrs")
+            ma (alloca! pat ".offload_mappers")
+            const? (fn [s] (#{:int} (:k s)))
+            runtime (mapv (fn [s] (not (const? s))) sizes)
+            _ (when (some #(not (zero? (bit-and (long %) (map-flag :non-contig)))) types)
+                (orefuse "a non-contiguous map entry (emitNonContiguousDescriptor)"))
+            st (list 'array n 'i64)
+            sizes-arr (cond
+                        (every? true? runtime)
+                        (let [a (alloca! st ".offload_sizes")] (cfg/restore-ip! code-ip) a)
+                        :else
+                        (let [g (add-named-global! (platform-name ["offload_sizes"])
+                                                   {:t st :linkage :private :unnamed-addr :unnamed_addr :constant true
+                                                    :init (ir/c-array st (map (fn [s r] (if r (ir/c-int 'i64 0) s)) sizes runtime))})]
+                          (if-not (some true? runtime)
+                            (do (cfg/restore-ip! code-ip) g)
+                            (let [buf (l/emit! {:t (ptr-of (alloca-as)) :name ".offload_sizes" :alloca {:t st :align 8}
+                                                :form (fn [_] (list 'alloca st :align 8))})]
+                              (cfg/restore-ip! code-ip)
+                              (l/call-intrinsic! "memcpy" 'void [buf g (ir/c-int 'i64 (ir/alloc-size st)) (ir/c-int 'i1 0)]
+                                                 :arg-attrs [[(list :align (ir/pref-align 'ptr))] [(list :align 8)]])
+                              (cfg/restore-ip! code-ip)
+                              buf))))
+            mt-name (platform-name ["offload_maptypes"])
+            mt (create-offload-maptypes! types mt-name)
+            mn (when (seq names) (create-offload-mapnames! names (platform-name ["offload_mapnames"])))
+            present (map-flag :present)
+            mt-end (when (and (:separate @info) (some #(not (zero? (bit-and (long %) present))) types))
+                     (create-offload-maptypes! (mapv #(bit-and (long %) (bit-not present)) types) mt-name))]
+        (swap! info assoc :emit-debug (boolean (seq names))
+               :rt {:base bpa :ptrs pa :sizes sizes-arr :maptypes mt :maptypes-end mt-end
+                    :mapnames (or mn (ir/c-null 'ptr)) :mappers ma})
+        (dotimes [i n]
+          (let [bpv (nth base i)
+                bp (const-inbounds-gep2-32! pat bpa 0 i)]
+            (store-aligned! bpv bp (ir/pref-align 'ptr))
+            (when (:requires-dev-ptr-info @info)
+              (case (nth dev i)
+                :pointer (let [ip (cfg/ip)
+                               _ (cfg/restore-ip! alloca-ip)
+                               a (alloca! 'ptr nil)]
+                           (cfg/restore-ip! ip)
+                           (assoc-dev-ptr-info! info bpv [bp a]))
+                :address (assoc-dev-ptr-info! info bpv [bp bp])
+                nil))
+            (let [p (const-inbounds-gep2-32! pat pa 0 i)]
+              (store-aligned! (nth ptrs i) p (ir/pref-align 'ptr)))
+            (when (nth runtime i)
+              (let [s (const-inbounds-gep2-32! st sizes-arr 0 i)]
+                (store-aligned! (int-cast! (nth sizes i) 'i64 true) s (ir/pref-align 'ptr))))
+            (let [mf (or (custom-mapper i) (ir/c-null 'ptr))
+                  ;; the control's broken rule :omp: the mappers' element by i32 indices
+                  maddr (if (ir/*broken* :omp) (inbounds-gep2! pat ma 0 i nil) (gep2-64! pat ma 0 i nil))]
+              (store-aligned! mf maddr (ir/pref-align 'ptr)))))))))
+
+(defn emit-offloading-arrays-argument!
+  "emitOffloadingArraysArgument: the runtime call's array arguments (`for-end?`: the end call's map types): each array's first
+  element (a global itself), the names' when EmitDebug, the mappers' array when a user-defined mapper is used; all null without
+  entries."
+  [info for-end?]
+  (let [{:keys [n rt emit-debug has-mapper]} @info]
+    (if (zero? (long n))
+      {:base (ir/c-null 'ptr) :ptrs (ir/c-null 'ptr) :sizes (ir/c-null 'ptr) :maptypes (ir/c-null 'ptr) :mapnames (ir/c-null 'ptr)
+       :mappers (ir/c-null 'ptr)}
+      (let [pat (list 'array n 'ptr) st (list 'array n 'i64)]
+        {:base (const-inbounds-gep2-32! pat (:base rt) 0 0)
+         :ptrs (const-inbounds-gep2-32! pat (:ptrs rt) 0 0)
+         :sizes (const-inbounds-gep2-32! st (:sizes rt) 0 0)
+         :maptypes (const-inbounds-gep2-32! st (if (and for-end? (:maptypes-end rt)) (:maptypes-end rt) (:maptypes rt)) 0 0)
+         :mapnames (if emit-debug (const-inbounds-gep2-32! pat (:mapnames rt) 0 0) (ir/c-null 'ptr))
+         :mappers (if has-mapper (:mappers rt) (ir/c-null 'ptr))}))))
+
+(defn- emit-branch!
+  "emitBranch: a branch to `target` from the builder's block unless it has a terminator; the insertion point cleared."
+  [target]
+  (when (and l/*insert* (not (cfg/terminator l/*insert*)))
+    (cfg/emit-br! target true))
+  (set! l/*insert* nil)
+  (set! l/*insert-before* nil))
+
+(defn- emit-block!
+  "emitBlock(BB, CurFn, IsFinished): the fall-through branch to the detached block `b`, then (unless finished and unused) the
+  block named `nm` put after the builder's block (else at the end), the builder at its end."
+  [b nm finished?]
+  (let [fnrec l/*fn* cur l/*insert*]
+    (emit-branch! b)
+    (if (and finished? (empty? (:preds b)))
+      nil
+      (do (cfg/insert-block! fnrec b (when cur (cfg/next-block fnrec cur)))
+          (when (seq nm) (l/set-name! fnrec (:id b) nm))
+          (cfg/set-ip-end! b)))))
+
+(defn emit-if-clause!
+  "emitIfClause: a constant condition's arm alone; else omp_if.then, omp_if.else and omp_if.end, the arms by `then-gen` and
+  `else-gen` (no arguments)."
+  [c then-gen else-gen]
+  (if (= :int (:k c))
+    (if (zero? (long (:n c))) (else-gen) (then-gen))
+    (let [fnrec l/*fn*
+          tb (l/new-block) eb (l/new-block) cb (l/new-block)]
+      (cfg/emit-condbr! c tb eb)
+      (emit-block! tb "omp_if.then" false)
+      (then-gen)
+      (emit-branch! cb)
+      (emit-block! eb "omp_if.else" false)
+      (else-gen)
+      (emit-branch! cb)
+      (emit-block! cb "omp_if.end" true)
+      fnrec)))
+
+(defn create-target-data!
+  "createTargetData on the host: with a body (target_data) the begin call (__tgt_target_data_begin_mapper, the arrays from
+  `gen-map-info`), the device pointers' slots filled, the body's Priv generation, the else arm's DupNoPriv one, the NoPriv
+  one, then the end call (__tgt_target_data_end_mapper, the end map types); standalone (enter, exit, update) the runtime
+  function `mapper-fn` alone (nowait: refused, emitTargetTask). The `if` clause by emitIfClause. The point after it."
+  [{:keys [alloca-ip device-id if-cond info gen-map-info custom-mapper mapper-fn body-gen]}]
+  (when (target-device?) (orefuse "createTargetData on the target device"))
+  (let [src (srcloc!)
+        loc (atom nil)
+        ident (fn [] (or @loc (reset! loc (ident! src 0 0))))
+        map-info (atom nil)
+        args (fn [rt] [(ident) device-id (ir/c-int 'i32 (:n @info)) (:base rt) (:ptrs rt) (:sizes rt) (:maptypes rt)
+                       (:mapnames rt) (:mappers rt)])
+        begin-then (fn []
+                     (reset! map-info (gen-map-info (cfg/ip)))
+                     (emit-offloading-arrays! alloca-ip (cfg/ip) @map-info info custom-mapper)
+                     (let [rt (emit-offloading-arrays-argument! info false)
+                           a (args rt)]
+                       (if-not body-gen
+                         (do (when (:has-nowait @info) (orefuse "a nowait target data construct (emitTargetTask)"))
+                             (runtime-call! mapper-fn a nil))
+                         (do (runtime-call! "__tgt_target_data_begin_mapper" a nil)
+                             (doseq [[_ [bp slot]] (:dev-ptr-info @info) :when (and slot (:alloca (:inst slot)))]
+                               (store! (load! 'ptr bp nil) slot))
+                             (cfg/restore-ip! (body-gen (cfg/ip) :priv))))))
+        begin-else (fn [] (cfg/restore-ip! (body-gen (cfg/ip) :dup-no-priv)))
+        end-then (fn []
+                   (swap! info assoc :emit-debug (boolean (seq (:names @map-info))))
+                   (runtime-call! "__tgt_target_data_end_mapper" (args (emit-offloading-arrays-argument! info true)) nil))
+        end-else (fn [] nil)]
+    (if body-gen
+      (do (if if-cond (emit-if-clause! if-cond begin-then begin-else) (begin-then))
+          (cfg/restore-ip! (body-gen (cfg/ip) :no-priv))
+          (if if-cond (emit-if-clause! if-cond end-then end-else) (end-then)))
+      (if if-cond (emit-if-clause! if-cond begin-then end-else) (begin-then)))
+    (cfg/ip)))

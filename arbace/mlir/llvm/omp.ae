@@ -42,7 +42,11 @@
    "omp.simd" [:aligned_vars :if_expr :linear_vars :linear_step_vars :nontemporal_vars :private_vars :reduction_vars]
    "omp.distribute" [:allocate_vars :allocator_vars :dist_schedule_chunk_size :private_vars]
    "omp.teams" [:allocate_vars :allocator_vars :dyn_groupprivate_size :if_expr :num_teams_lower :num_teams_upper_vars
-                :private_vars :reduction_vars :thread_limit_vars]})
+                :private_vars :reduction_vars :thread_limit_vars]
+   "omp.target_data" [:device :if_expr :map_vars :map_iterated :use_device_addr_vars :use_device_ptr_vars]
+   "omp.target_enter_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
+   "omp.target_exit_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
+   "omp.target_update" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]})
 
 (defn- segs
   "The op's operands by their ODS names (AttrSizedOperandSegments' sizes), each a vector of the MLIR values."
@@ -1561,6 +1565,440 @@
           (let [d (or d (yield-d))]
             (cfg/restore-ip! (ompb/create-atomic-compare! x xt e d ao op xb? signed? (l/flag? f :weak)))))))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; Offloading (O5): the map clauses (collectMapDataFromMapOperands, genMapInfos) and convertOmpTargetData
+
+(defn- map-def
+  "The omp.map.info or omp.map.bounds op defining an MLIR value (convertOperation records them, translating to nothing)."
+  [v]
+  (let [x (.get ^java.util.HashMap l/*vals* v)]
+    (if (= :mlir-op (:k x)) (:op x) (fail (str "the value " v " is not defined by an omp.map.info or omp.map.bounds")))))
+
+(def ^:private clause-map-bits
+  "ClauseMapFlags' cases (OpenMPEnums.td)."
+  {"storage" 1 "to" 2 "from" 4 "always" 8 "del" 16 "return_param" 32 "priv" 64 "literal" 128 "implicit" 256 "close" 512
+   "present" 1024 "ompx_hold" 2048 "attach" 4096 "attach_always" 8192 "attach_never" 16384 "attach_auto" 32768
+   "ref_ptr" 65536 "ref_ptee" 131072 "is_device_ptr" 262144})
+
+(defn- enum-value [a]
+  (let [a (l/resolve-alias a)]
+    (if (and (seq? a) (= 'dialect-attr (first a))) (:value (nth a 3)) a)))
+
+(defn- map-type-bits
+  "The map.info's map_type (ClauseMapFlags)."
+  ^long [mop]
+  (let [v (enum-value (l/attr mop :map_type))
+        names (cond (string? v) (map #(.trim ^String %) (.split ^String v "\\|")) (sequential? v) v (nil? v) [] :else (fail "map_type"))]
+    (reduce (fn [^long acc n] (bit-or acc (long (cond (= "none" n) 0 (clause-map-bits n) (clause-map-bits n)
+                                                       :else (fail (str "the map flag " n))))))
+            0 names)))
+
+(defn- has-bits? [^long m ^long b] (= b (bit-and m b)))
+
+(defn- convert-clause-map-flags
+  "convertClauseMapFlags: the MLIR flags as the runtime's (is_device_ptr: TARGET_PARAM, LITERAL without another map flag)."
+  ^long [^long m]
+  (let [explicit? (not (zero? (bit-and m (bit-not 262144))))
+        r (reduce (fn [^long r [b k]] (if (has-bits? m b) (bit-or r (ompb/map-flag k)) r)) 0
+                  [[2 :to] [4 :from] [8 :always] [16 :delete] [32 :return-param] [64 :private] [128 :literal] [256 :implicit]
+                   [512 :close] [1024 :present] [2048 :ompx-hold] [4096 :attach]])]
+    (if (has-bits? m 262144)
+      (cond-> (bit-or r (ompb/map-flag :target-param)) (not explicit?) (bit-or (ompb/map-flag :literal)))
+      r)))
+
+(def ^:private map-op-operands {"omp.map.info" [:var_ptr :var_ptr_ptr :members :bounds]
+                                "omp.map.bounds" [:lower_bound :upper_bound :extent :stride :start_idx]})
+
+(defn- msegs [mop]
+  (let [names (map-op-operands (l/op-name mop))
+        opds (vec (l/op-operands mop))
+        seg (l/dense-i32 (l/attr mop :operandSegmentSizes))]
+    (when-not (= (count seg) (count names)) (fail (str (l/op-name mop) "'s operand segments")))
+    (loop [ns names ss seg i 0 out {}]
+      (if-let [n (first ns)]
+        (let [k (long (first ss))] (recur (rest ns) (rest ss) (+ i k) (assoc out n (subvec opds i (+ i k)))))
+        out))))
+
+(defn- capture-kind [mop] (enum-value (l/attr mop :map_capture_type)))
+
+(defn- global-op-of
+  "getGlobalOpFromValue on the translated value: an llvm.mlir.global's op when the value is its address (through an
+  addrspacecast)."
+  [lv]
+  (let [lv (if (and (= :expr (:k lv)) (= 'addrspacecast (:op lv))) (first (:args lv)) lv)]
+    (when (= :global (:k lv))
+      (some #(when (and (= "llvm.mlir.global" (l/op-name %)) (= (:name lv) (l/attr % :sym_name))) %) (:ops @l/*m*)))))
+
+(defn- declare-target-capture [lv]
+  (when-let [g (global-op-of lv)]
+    (when-let [a (l/resolve-alias (l/attr g :omp.declare_target))]
+      (let [ps (when (and (seq? a) (= 'dialect-attr (first a))) (nth a 3))
+            c (l/resolve-alias (:capture_clause ps))]
+        (enum-value c)))))
+
+(defn- declare-target-link? [lv] (= "link" (declare-target-capture lv)))
+(defn- declare-target-to? [lv] (#{"to" "enter"} (declare-target-capture lv)))
+
+(defn- pointer-map? "checkIfPointerMap." [mop]
+  (boolean (or (seq (:var_ptr_ptr (msegs mop))) (declare-target-link? (l/value-of (first (:var_ptr (msegs mop))))))))
+
+(defn- array-elem-bits
+  "getArrayElementSizeInBits: the innermost element's size."
+  ^long [t]
+  (let [e (nth t 2)] (if (ir/array-type? e) (array-elem-bits e) (long (ir/size-in-bits e)))))
+
+(defn- size-in-bytes!
+  "getSizeInBytes: with the map's bounds the elements' count ((ub - lb) + 1 per bound) times the element's size
+  (element_count), a pointer map's 0 made 1; else the type's size."
+  [t mop]
+  (if-let [bounds (when mop (seq (:bounds (msegs mop))))]
+    (let [i64 #(ir/c-int 'i64 %)
+          ec (reduce (fn [ec b]
+                       (let [bs (msegs (map-def b))
+                             ub (l/value-of (first (:upper_bound bs))) lb (l/value-of (first (:lower_bound bs)))]
+                         (ompb/bin! 'mul ec (ompb/bin! 'add (ompb/bin! 'sub ub lb nil []) (i64 1) nil []) nil [])))
+                     (i64 1) bounds)
+          bits (if (ir/array-type? t) (array-elem-bits t) (long (ir/size-in-bits t)))
+          sz (ompb/bin! 'mul ec (i64 (quot bits 8)) "element_count" [])]
+      (if (pointer-map? mop)
+        (ompb/select! (ompb/icmp! "eq" sz (i64 0) nil) (i64 1) sz nil)
+        sz))
+    (ir/c-int 'i64 (quot (long (ir/size-in-bits t)) 8))))
+
+(defn- mapping-information!
+  "LLVM::createMappingInformation: the source location string of the map's location (a NameLoc's name, else unknown;
+  ;NAME;FILE;LINE;COLUMN;;)."
+  [mop]
+  (let [loc (l/op-loc mop)
+        [nm loc] (if (and (seq? loc) (= 'name-loc (first loc))) [(second loc) (nth loc 2)] ["unknown" loc])]
+    (if (and (seq? loc) (= 'file-loc (first loc)))
+      (let [[_ file line col] loc] (first (ompb/srcloc-str! (str ";" nm ";" file ";" line ";" col ";;"))))
+      (ompb/orefuse (str "a map's location " (pr-str loc) " (createSourceLocStrFromLocation's printed location)")))))
+
+(defn- collect-map-data!
+  "collectMapDataFromMapOperands: an entry per map (its pointer, base pointer, declare target, base type, size, flags, name,
+  member), then the use_device_addr and use_device_ptr operands (an equal map marked RETURN_PARAM, else an entry of size 0),
+  then has_device_addr's. A vector of maps."
+  [map-vars use-dev-ptr use-dev-addr has-dev-addr]
+  (let [ops (mapv map-def map-vars)
+        member? (fn [vars mop] (boolean (some (fn [v] (some #(identical? mop (map-def %)) (:members (msegs (map-def v))))) vars)))
+        data (atom [])]
+    (doseq [mop ops]
+      (let [mt (map-type-bits mop)
+            ms (msegs mop)
+            vpp (first (:var_ptr_ptr ms)) vp (first (:var_ptr ms))
+            attach-ref? (and (or (has-bits? mt 65536) (has-bits? mt 131072)) (has-bits? mt 4096))
+            offload (if (and vpp (not attach-ref?)) vpp vp)
+            orig (l/value-of offload)
+            ptr (if attach-ref? (l/value-of vpp) orig)
+            usm? (get-in @l/*m* [:omp :requires-unified-shared-memory])
+            _ (when (or (declare-target-link? orig) (and (declare-target-to? orig) usm?))
+                (ompb/orefuse "a declare target variable's reference pointer (getRefPtrIfDeclareTarget, O5)"))
+            dt? (boolean (declare-target-to? orig))
+            vpt (l/ltype (l/attr mop :var_ptr_type))
+            vppt (when vpp (l/ltype (l/attr mop :var_ptr_ptr_type)))
+            size-t (if (or attach-ref? (not vpp)) vpt vppt)
+            _ (when (l/attr mop :mapper_id) (ompb/orefuse "a user-defined mapper (emitUserDefinedMapper, O5)"))]
+        (swap! data conj {:orig orig :ptr ptr :base orig :decl-target? dt? :clause mop :base-type (or vppt vpt)
+                          :size (size-in-bytes! size-t (when-not attach-ref? mop))
+                          :type (convert-clause-map-flags mt) :name (mapping-information! mop) :dev :none :mapper nil
+                          :mapping? true :member? (member? map-vars mop)})))
+    (let [find-map! (fn [lv dev nmembers]
+                      (let [found (atom false)]
+                        (swap! data (fn [d] (vec (for [e d]
+                                                   (if (and (not (has-bits? (:type e) (ompb/map-flag :attach))) (= (:orig e) lv)
+                                                            (:mapping? e) (= nmembers (count (:members (msegs (:clause e))))))
+                                                     (do (reset! found true)
+                                                         (assoc e :type (bit-or (long (:type e)) (ompb/map-flag :return-param)) :dev dev))
+                                                     e)))))
+                        @found))
+          add-dev-infos! (fn [vars dev]
+                           (doseq [v vars]
+                             (let [mop (map-def v) ms (msegs mop)
+                                   vpp (first (:var_ptr_ptr ms))
+                                   lv (l/value-of (or vpp (first (:var_ptr ms))))]
+                               (when-not (find-map! lv dev (count (:members ms)))
+                                 (swap! data conj {:orig lv :ptr lv :base lv :decl-target? false :clause mop
+                                                   :base-type (l/ltype (l/attr mop (if vpp :var_ptr_ptr_type :var_ptr_type)))
+                                                   :size (ir/c-int 'i64 0) :type (ompb/map-flag :return-param)
+                                                   :name (mapping-information! mop) :dev dev :mapper nil :mapping? false
+                                                   :member? (member? vars mop)})))))]
+      (add-dev-infos! use-dev-addr :address)
+      (add-dev-infos! use-dev-ptr :pointer))
+    (when (seq has-dev-addr) (ompb/orefuse "has_device_addr (O5)"))
+    @data))
+
+(defn- bounds-offset!
+  "calculateBoundsOffset: an array's GEP indices (0, then the bounds' lower bounds in reverse), else one index
+  (((c_idx * b_len) + b_idx) * a_len) + a_idx) column-major."
+  [array? bounds]
+  (if (empty? bounds)
+    []
+    (let [bs (map (comp msegs map-def) (reverse bounds))]
+      (if array?
+        (into [(ir/c-int 'i64 0)] (map #(l/value-of (first (:lower_bound %))) bs))
+        (reduce (fn [idx b]
+                  (let [lb (l/value-of (first (:lower_bound b)))]
+                    (if (empty? idx) [lb]
+                        [(ompb/bin! 'add (ompb/bin! 'mul (first idx) (l/value-of (first (:extent b))) nil []) lb nil [])])))
+                [] bs)))))
+
+(defn- inbounds-gep-named!
+  "IRBuilder::CreateInBoundsGEP(Ty, Ptr, Idx, Name): folded to the pointer for a global and zero indices."
+  [t p idx nm]
+  (if (= :global (:k p))
+    (if (every? #(and (= :int (:k %)) (zero? (.signum (biginteger (:n %))))) idx)
+      p
+      (ompb/orefuse "a constant getelementptr of a mapped global (array_offset)"))
+    (l/emit! {:t 'ptr :name nm :form (fn [w] (list* 'getelementptr :inbounds t (l/tv w p) (map #(l/tv w %) idx)))})))
+
+(defn- altered-by-capture!
+  "createAlteredByCaptureMap: each map not declare target (or an attach one): by reference the pointer (loaded for a pointer
+  map) offset by the bounds (array_offset); by copy the value loaded, a non-pointer through a .casted slot, as pointer and base."
+  [data]
+  (vec (for [e data]
+         (let [mop (:clause e)
+               attach? (has-bits? (convert-clause-map-flags (map-type-bits mop)) (ompb/map-flag :attach))]
+           (if (or (not (:decl-target? e)) attach?)
+             (let [ptr? (pointer-map? mop)]
+               (case (capture-kind mop)
+                 "ByRef" (let [idx (bounds-offset! (ir/array-type? (:base-type e)) (:bounds (msegs mop)))
+                               v (cond-> (:ptr e) ptr? (#(ompb/load! 'ptr % nil)))
+                               v (if (seq idx) (inbounds-gep-named! (:base-type e) v idx "array_offset") v)]
+                           (assoc e :ptr v))
+                 "ByCopy" (let [v (if (ir/ptr-type? (:t (:ptr e))) (ompb/load! (:base-type e) (:ptr e) nil) (:ptr e))
+                                v (if ptr? v
+                                      (let [ip (cfg/ip) loc l/*cur-loc*
+                                            [aip _] (find-alloc-insert-points!)
+                                            _ (cfg/restore-ip! aip)
+                                            slot (ompb/alloca! 'ptr ".casted")]
+                                        (cfg/restore-ip! ip)
+                                        (set! l/*cur-loc* loc)
+                                        (ompb/store! v slot)
+                                        (ompb/load! 'ptr slot nil)))]
+                            (assoc e :ptr v :base v))
+                 (fail "Unhandled capture kind")))
+             e)))))
+
+(defn- push-map-info [combined m]
+  (-> combined
+      (update :base conj (:base m)) (update :ptrs conj (:ptr m)) (update :dev conj (:dev m)) (update :mappers conj (:mapper m))
+      (update :names conj (:name m)) (update :types conj (:type m)) (update :sizes conj (:size m))))
+
+(defn- individual-map!
+  "processIndividualMap: the entry's flags (TARGET_PARAM for a target's kernel argument, LITERAL by copy, MEMBER_OF for a
+  member, PTR_AND_OBJ for a declare target pointer), its base pointer (the parent's for a member), a pointer map's size 0 for
+  a null pointer; appended to `combined` (an atom)."
+  [combined data i directive & [member-of target-param? parent]]
+  (let [member-of (long (or member-of 0))
+        target-param? (if (nil? target-param?) true target-param?)
+        e (nth data i)
+        mop (:clause e)
+        mt (map-type-bits mop)
+        ptr? (pointer-map? mop)
+        attach? (has-bits? (convert-clause-map-flags mt) (ompb/map-flag :attach))
+        flag (long (:type e))
+        flag (if (and target-param? (= directive :target) (not (:decl-target? e)) (not attach?)) (bit-or flag (ompb/map-flag :target-param)) flag)
+        flag (if (and (= "ByCopy" (capture-kind mop)) (not ptr?)) (bit-or flag (ompb/map-flag :literal)) flag)
+        flag (if (not (zero? member-of))
+               (bit-and (if (and (not ptr?) (not attach?)) (ompb/set-correct-member-of flag member-of) flag)
+                        (bit-not (ompb/map-flag :return-param)))
+               flag)
+        flag (if (and ptr? (not attach?) (:decl-target? e)) (bit-or flag (ompb/map-flag :ptr-and-obj)) flag)
+        ref-ptee? (and (not (has-bits? mt 65536)) (has-bits? mt 131072))
+        ref-ptr-ptee? (has-bits? mt (bit-or 65536 131072))
+        base (if (and parent (not (or ref-ptee? (and ref-ptr-ptee? ptr?)))) (:base (nth data parent)) (:base e))]
+    (swap! combined push-map-info
+           {:base base :ptr (:ptr e) :dev (if (zero? member-of) (:dev e) :none) :mapper (:mapper e) :name (:name e) :type flag
+            :size (if ptr? (ompb/select! (ompb/icmp! "eq" (:ptr e) (ir/c-null (:t (:ptr e))) nil) (ir/c-int 'i64 0) (:size e) nil)
+                      (:size e))})))
+
+(defn- member-index-paths
+  "The map's members_index: each member's index path (a vector of longs)."
+  [mop]
+  (mapv (fn [v] (mapv l/int-value (l/resolve-alias v))) (or (l/resolve-alias (l/attr mop :members_index)) [])))
+
+(defn- prefix? [a b] (and (< (count a) (count b)) (= a (subvec b 0 (count a)))))
+
+(defn- sort-map-indices
+  "sortMapIndices: the members' positions ordered by their index paths (ascending for `first?`, else descending; a parent before
+  its children), the children of another member (occluded) dropped."
+  [indices paths first?]
+  (let [occluded (set (filter (fn [i] (some (fn [j] (and (not= i j) (prefix? (nth paths j) (nth paths i)))) indices)) indices))
+        cmp (fn [a b]
+              (let [pa (nth paths a) pb (nth paths b)
+                    d (first (keep (fn [[x y]] (when (not= x y) (if (< (long x) (long y)) -1 1))) (map vector pa pb)))]
+                (cond d (if first? d (- (long d)))
+                      :else (compare (count pa) (count pb)))))]
+    (vec (remove occluded (sort cmp indices)))))
+
+(defn- first-or-last-member
+  "getFirstOrLastMappedMemberPtr: the member op first (or last) by its index path."
+  [mop first?]
+  (let [members (:members (msegs mop))
+        paths (member-index-paths mop)]
+    (map-def (nth members (if (= 1 (count paths)) 0 (first (sort-map-indices (vec (range (count paths))) paths first?)))))))
+
+(defn- overlapped-members
+  "getOverlappedMembers: the positions of the members no other member's path is a prefix of."
+  [mop]
+  (let [paths (member-index-paths mop) n (count (:members (msegs mop)))]
+    (cond (zero? n) [] (= 1 n) [0]
+          :else (vec (remove (fn [i] (some (fn [j] (and (not= i j) (prefix? (nth paths j) (nth paths i)))) (range (count paths))))
+                             (range (count paths)))))))
+
+(defn- data-index [data mop]
+  (or (first (keep-indexed #(when (identical? (:clause %2) mop) %1) data)) (fail "MapInfoOp for member not found in MapData")))
+
+(defn- ptr-diff!
+  "IRBuilder::CreatePtrDiff(i8, LHS, RHS): ptrtoaddr of both, subtracted."
+  [a b]
+  (ompb/bin! 'sub (l/cast! 'ptrtoaddr a 'i64) (l/cast! 'ptrtoaddr b 'i64) nil []))
+
+(defn- const-gep1!
+  "IRBuilder::CreateConstGEP1_32(Ty, Ptr, 1) (CreateGEP(Ty, Ptr, i64 1): `i64?`): a getelementptr, not inbounds."
+  [t p i64?]
+  (when (= :global (:k p)) (ompb/orefuse "a constant getelementptr past a mapped global"))
+  (l/emit! {:t 'ptr :form (fn [w] (list 'getelementptr t (l/tv w p) (l/tv w (ir/c-int (if i64? 'i64 'i32) 1))))}))
+
+(defn- map-parent-with-members!
+  "mapParentWithMembers: the parent's base entry (TARGET_PARAM for a target's kernel argument, PRESENT and RETURN_PARAM kept),
+  its size the distance from its start (a partial map's first member's) to its end (the last member's); then for a whole
+  parent its MEMBER_OF entry, whole (target update, close, one overlap) or in segments between the overlapping members."
+  [combined data i member-of directive]
+  (let [e (nth data i)
+        mop (:clause e)
+        partial? (true? (l/resolve-alias (l/attr mop :partial_map)))
+        base-flag (bit-or (if (and (= directive :target) (not (:decl-target? e))) (ompb/map-flag :target-param) 0)
+                          (bit-and (long (:type e)) (bit-or (ompb/map-flag :present) (ompb/map-flag :return-param))))
+        push! (fn [m] (swap! combined push-map-info m))
+        [low high ptr] (if-not partial?
+                         [(:ptr e) (const-gep1! (:base-type e) (:ptr e) false) (:ptr e)]
+                         (let [fi (data-index data (first-or-last-member mop true))
+                               li (data-index data (first-or-last-member mop false))
+                               lm (:clause (nth data li))
+                               lt (map-type-bits lm)
+                               cast-t (if (and (has-bits? lt 131072) (not (has-bits? lt 65536)))
+                                        (l/ltype (l/attr lm :var_ptr_type))
+                                        (:base-type (nth data li)))]
+                           [(:base (nth data fi)) (const-gep1! cast-t (:base (nth data li)) true) (:base (nth data fi))]))
+        size (ptr-diff! high low)]
+    (push! {:type base-flag :dev (:dev e) :mapper nil :name (mapping-information! mop) :base (:base e) :ptr ptr :size size})
+    (when-not partial?
+      (let [flag (long (:type e))
+            close? (has-bits? flag (ompb/map-flag :close))
+            flag (ompb/set-correct-member-of flag member-of)
+            overlap (overlapped-members mop)]
+        (if (or (= directive :target-update) close? (= 1 (count overlap)))
+          (push! {:type flag :dev (:dev e) :name (mapping-information! mop) :base (:base e) :ptr (:ptr e) :size (:size e)
+                  :mapper nil})
+          (let [overlap (sort-map-indices overlap (member-index-paths mop) true)
+                low (:ptr e)
+                high (const-gep1! (:base-type e) (:ptr e) false)
+                flag (bit-and flag (bit-not (ompb/map-flag :return-param)))
+                members (:members (msegs mop))
+                low (reduce (fn [low v]
+                              (let [oi (data-index data (map-def (nth members v)))
+                                    o (nth data oi)
+                                    ptr-map? (pointer-map? (:clause o))
+                                    calc (ptr-diff! (:orig o) low)]
+                                (push! {:type flag :dev :none :name (mapping-information! mop) :base (:base e) :mapper nil
+                                        :ptr low
+                                        :size (ompb/select! (ompb/icmp! "ne" (ir/c-int 'i64 0) calc nil) calc
+                                                            (if ptr-map? (ompb/size-of 'ptr) (:size o)) nil)})
+                                (const-gep1! (if ptr-map? 'ptr (:base-type o)) (:base o) false)))
+                            low overlap)]
+            (push! {:type flag :dev :none :name (mapping-information! mop) :base (:base e) :mapper nil :ptr low
+                    :size (ptr-diff! high low)})))))))
+
+(defn- map-with-members-of!
+  "processMapWithMembersOf: a partial map of one member as that member alone (its parent's base pointer); else the parent by
+  mapParentWithMembers, then each member by processIndividualMap, MEMBER_OF the parent's base entry."
+  [combined data i directive]
+  (let [e (nth data i)
+        mop (:clause e)
+        members (:members (msegs mop))]
+    (if (and (= 1 (count members)) (true? (l/resolve-alias (l/attr mop :partial_map))))
+      (individual-map! combined data (data-index data (map-def (first members))) directive 0 true i)
+      (let [member-of (ompb/member-of-flag (count (:types @combined)))]
+        (map-parent-with-members! combined data i member-of directive)
+        (doseq [m members]
+          (individual-map! combined data (data-index data (map-def m)) directive member-of false i))))))
+
+(defn- gen-map-infos!
+  "genMapInfos: createAlteredByCaptureMap, then each map not a member: a parent with members by processMapWithMembersOf (a
+  partial map of one member as that member alone), else processIndividualMap. The combined infos."
+  [data directive]
+  (let [data (altered-by-capture! data)
+        combined (atom {:base [] :ptrs [] :dev [] :mappers [] :names [] :types [] :sizes []})]
+    (doseq [i (range (count data)) :let [e (nth data i)] :when (not (:member? e))]
+      (if (seq (:members (msegs (:clause e))))
+        (map-with-members-of! combined data i directive)
+        (individual-map! combined data i directive)))
+    @combined))
+
+(defn- convert-target-data!
+  "convertOmpTargetData: the if (false without target triples), the device (cast to i64, else -1), the maps collected, and
+  createTargetData: target_data with its body (the use_device_addr and use_device_ptr block arguments the device pointers'
+  slots, loaded for an address, when the begin call's device pointer information is there; the region inlined as
+  omp.data.region), enter, exit and update standalone (__tgt_target_data_{begin,end,update}[_nowait]_mapper)."
+  [f]
+  (let [nm (l/op-name f)
+        s (segs f)
+        _ (when (and (not= nm "omp.target_data") (or (seq (:depend_vars s)) (l/attr f :depend_kinds))) (todo! f "depend"))
+        _ (when (seq (:map_iterated s)) (todo! f "map/motion clause with iterator modifier"))
+        if-cond (when-let [v (first (:if_expr s))] (l/value-of v))
+        device-id (if-let [d (first (:device s))] (ompb/int-cast! (l/value-of d) 'i64 true) (ir/c-int 'i64 -1))
+        nowait? (l/flag? f :nowait)
+        info (ompb/new-target-data-info true true)
+        _ (swap! info assoc :has-nowait (boolean nowait?))
+        rtl (case nm
+              "omp.target_data" nil
+              "omp.target_enter_data" (if nowait? "__tgt_target_data_begin_nowait_mapper" "__tgt_target_data_begin_mapper")
+              "omp.target_exit_data" (if nowait? "__tgt_target_data_end_nowait_mapper" "__tgt_target_data_end_mapper")
+              "omp.target_update" (if nowait? "__tgt_target_data_update_nowait_mapper" "__tgt_target_data_update_mapper"))
+        if-cond (if (seq (get-in @l/*m* [:omp :target-triples])) if-cond (ir/c-int 'i1 0))
+        directive ({"omp.target_data" :target-data "omp.target_enter_data" :target-enter-data
+                    "omp.target_exit_data" :target-exit-data "omp.target_update" :target-update} nm)
+        use-addr (or (:use_device_addr_vars s) []) use-ptr (or (:use_device_ptr_vars s) [])
+        data (collect-map-data! (:map_vars s) use-ptr use-addr [])
+        combined (atom nil)
+        gen-map-info (fn [ip] (cfg/restore-ip! ip) (reset! combined (gen-map-infos! data directive)))
+        custom-mapper (fn [i] (when (nth (:mappers @combined) i) (ompb/orefuse "a user-defined mapper (O5)")) nil)
+        region (first (l/op-regions f))
+        args (when region (region-entry-args region))
+        addr-args (take (count use-addr) args)
+        ptr-args (drop (count use-addr) args)
+        map-use-device! (fn [dev bargs vars mapper]
+                          (doseq [[arg uv] (map vector bargs vars)]
+                            (let [um (map-def uv)
+                                  base-of (fn [mop] (let [ms (msegs mop)] (or (first (:var_ptr_ptr ms)) (first (:var_ptr ms)))))]
+                              (some (fn [e]
+                                      (when (and (= (base-of (:clause e)) (base-of um)) (= dev (:dev e)))
+                                        (when-let [x (if mapper (mapper (:base e)) (:base e))]
+                                          (l/map-value! arg x)
+                                          true)))
+                                    data))))
+        body-gen (when (= nm "omp.target_data")
+                   (fn [ip kind]
+                     (cfg/restore-ip! ip)
+                     (let [dpi (seq (:dev-ptr-info @info))]
+                       (case kind
+                         :priv (when dpi
+                                 (map-use-device! :address addr-args use-addr
+                                                  (fn [bp] (when-let [[_ slot] (ompb/dev-ptr-info info bp)] (ompb/load! 'ptr slot nil))))
+                                 (map-use-device! :pointer ptr-args use-ptr (fn [bp] (second (ompb/dev-ptr-info info bp))))
+                                 (inline-convert-regions! region "omp.data.region"))
+                         :dup-no-priv (when-not dpi
+                                        (map-use-device! :address addr-args use-addr nil)
+                                        (map-use-device! :pointer ptr-args use-ptr nil))
+                         :no-priv (when-not dpi (inline-convert-regions! region "omp.data.region"))))
+                     (cfg/ip)))
+        [alloca-ip _] (find-alloc-insert-points!)]
+    (cfg/restore-ip! (ompb/create-target-data! {:alloca-ip alloca-ip :device-id device-id :if-cond if-cond :info info
+                                                :gen-map-info gen-map-info :custom-mapper custom-mapper :mapper-fn rtl
+                                                :body-gen body-gen}))))
+
 (def ^:private no-op-ops
   "convertOperation's ops that translate to nothing: their owners use them."
   #{"omp.yield" "omp.terminator" "omp.declare_mapper" "omp.declare_mapper.info" "omp.declare_reduction" "omp.critical.declare"
@@ -1573,6 +2011,8 @@
   (let [nm (l/op-name f)]
     (ompb/ensure!)
     (cond
+      ;; the map ops translate to nothing; their results are noted for their owners (map-def)
+      (#{"omp.map.info" "omp.map.bounds"} nm) (doseq [r (l/op-results f)] (l/map-value! r {:k :mlir-op :op f}))
       (no-op-ops nm) nil
       (nil? l/*insert*) (refuse (str "the top-level operation " nm))
       (ompb/target-device?) (ompb/orefuse (str "the operation " nm " on the target device (O5)"))
@@ -1617,6 +2057,7 @@
         "omp.single" (convert-single! f)
         "omp.scope" (convert-scope! f)
         "omp.sections" (convert-sections! f)
+        ("omp.target_data" "omp.target_enter_data" "omp.target_exit_data" "omp.target_update") (convert-target-data! f)
         (refuse (str "the operation " nm)))))))
 
 (defn- bool-attr
