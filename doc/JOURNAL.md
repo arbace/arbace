@@ -37414,3 +37414,78 @@ Merged mac/625-na-audit (b3f797c9c, fast-forward: goexperiment.* tags in the gor
 - **Alternatives considered:** building javac's tool at the key (hours, off the milestone's path); hand-adding the edge's
   missing order (a record is the recorder's, not a hand's); rebuilding at be3d7933 for the steps after the edge (3.7 h for a
   build whose only change is the edge's two answers).
+
+## 2026-12-08 - queue 629: D625-1 (a), R4's same producer at the nearest native release (branch 629-d625-prepared)
+
+The user's decision D625-1 (a) (2026-12-08, on queue 625's audit, reports/625-na-audit.md finding 7): R4 (RVS106 (a)) accepts the
+nearest native release of the same producer. gcc 16.2 is not packaged natively for x86-64; the native record
+(test/asm/rv64i/torture-native-results.edn, its header) names gcc (Alpine 15.2.0) 15.2.0 for the gcc16 packs. The 11 rows that
+rest on it (6 `:gcc-version`, 5 `:libc-interposition`, all gcc16-torture-O2/...) each record it in torture-run-triage.edn, a fifth
+field `{:native-producer "gcc (Alpine 15.2.0) 15.2.0"}` (the judge, arbace.asm.riscv64.torture-run, reads the first four). R4's
+key in crops.score (`native-producer-ok?`, part of `na-key-holds?`'s `:native-same-status`) requires it for a row whose pack's
+release (gcc16's 16) no version of the header starts with: a producer the header names, of the pack's family. clang23's rows need
+none (the header's 23.1.7). Self-test controls: a gcc16 row without the field, with clang's producer, with a release the header
+does not name (each refused), beside a holding gcc16 row and a clang23 row. A mutant (one row's field removed) gives 1 problem in
+`--judge`. RVS106's decided text in doc/asm/RISCV64-SURVEY.md states it. The rows stay n/a. Alternatives: (b) rebuild the 11
+natively with gcc 16.2, (c) by design until then (not taken, the user).
+
+## 2026-12-08 - queue 629: D625-2 (a), every crop's n/a and budget classes checked (branch 629-d625-prepared)
+
+The user's decision D625-2 (a) (2026-12-08, queue 625's findings 4-6). test/crops/crops.edn: an `:na-rules` entry for each of the
+12 crops that had none (`:rules {}`), so crops.score's `na-problems` checks every `:na` class of all 15 crops and, new,
+every `:budget` class (`budget-class-problems`). `decided-problems` replaces the bare `#"the user"`: a citation of the user's with
+its date, and no pending wording ("for the user", "to confirm", "awaiting", "proposed", "a proposal", "pending the user") unless a
+citation of the user's follows it (the proposal settled, its history kept: Haskell's `:process`, `:skipped`, Python's
+`:tracemalloc-driver-depth` pass so). Self-test controls for the wording and, finding 4, for `na-keyed-problems` as a whole
+(its `:decided` check, no control, a control the key takes) on the tree's `:gcc-version`. Before the fixes the widened check
+raised 24 problems over 19 classes; the stale texts were fixed by citing the decisions that settled them, each found in the
+record: x86-64's six cross classes (doc/JOURNAL.md, 2026-11-22, "the user's decisions on the burst's by-design and counting
+questions": the cross judge's 723 rows count out of the cases; the classes file's header already said so), Python's
+`:forkserver-preload` (535-1 (a), "queue 535's decisions (the user's, through the main session)", 2026-11-23), Go's AOT `:no-forms`
+and eval `:speed` (doc/go/GOI-DESIGN-REVIEW.md, "Decided (2026-11-05, the user)": Proposals 2 (b) and 3 (b); queue 625 had listed
+`:no-forms` as naming no decision: its text named only GC47, G1, GPS9, GPS43), Scheme's `:ecraven-reader-corners` (SCS31 (a)) and
+`:chibi-optional-fallback` (SCS28 (a); doc/scheme/SCHEME-SURVEY.md, "Decided (the user, 2026-11-17, round 51)"), riscv64's goroot
+`:speed` (RVS110 (a)), arm64's goroot `:speed` (RVS130, the user's 2026-12-08 "a64i's :speed kept", numbered here: the next free RVS
+number, RVS122 being taken; recorded in doc/asm/RISCV64-SURVEY.md). Left refused, not invented: Scheme's `:suite-ill-formed` (2 rows;
+SCS3 (b) was the main session's recommendation, 2026-11-08) and WebAssembly's `:go-action` (2 rows; goi's check's rule), and
+WebAssembly's `:go-speed` until D625-3 (a)'s commit. `--judge --strict`: 4 problems (those three classes), no completeness changed.
+doc/CROPS-SCORE.md, "Decided (the user, 2026-12-08): D625-2 (a)". Alternative: (b) keep the check to three crops (not taken).
+
+## 2026-12-08 - queue 629: D625-3 (a), WebAssembly's go-speed by measured programs (branch 629-d625-prepared)
+
+The user's decision D625-3 (a) (2026-12-08, queue 625's finding 8): eval's `:go-speed` (`:budget`) took every "timeout: " row, so a
+hang would have left the denominator. As RISC-V's budget list (RVS110 (a), RVS118's rule): test/wasm/go-budget.edn holds each
+program's CPU budget, its measured CPU seconds doubled and rounded up to a minute; bin/lib/wai/go-run.bash's `gorun_limit` gives a
+listed program that CPU limit (WAI_GO_SLOW, when set, overrides it); the class lists its programs (`:programs`) with their measured
+`:seconds` and names the budget file; test/wasm/judge.ae's classify and reap's `asm-class :rows` restrict a class's `:match` to its
+`:programs` when it has them; crops.score's `budget-class-problems` refuses a `:budget` class that takes timeouts without
+`:programs`, a program without measured seconds, or one missing from its budget file (self-test controls for the first two). The
+measures, on this VM (Alpine aarch64 on an M2, GOMAXPROCS=2, two at once; wai's light driver built from the checkout by `bin/wai
+go --list`, each program built for wasip1/wasm by TamaGo's go1.27.1 as gorun_build does and run as gorun_wai does, to its end,
+busybox time's user + system): finprofiled.go 147.7 s (budget 300), fixedbugs/issue78081.go 82.3 s (180), fixedbugs/issue79186.go
+111.3 s (240); each exits 0 with empty stdout and stderr (no golden .out). `bin/wai go --list` itself could not judge them here: gc's
+reference is a linux/amd64 executable (status 126 on arm64), so the three were `go-gc-skip` in that run, and the main host's next
+`bin/wai go --record` judges them at the budgets (the class empties if they pass; the host's CPU may be slower than the M2's).
+Mutant: a timeout row put on helloworld.go is unclassed (reap: a problem), where before the change it was taken as a fourth budget
+row. test/wasm/go-results.edn is not re-recorded. Alternative: (b) keep `:match "^timeout: "` (not taken, the user).
+
+## 2026-12-08 - queue 629: the three Java :classloading rows classed by their causes (branch 629-d625-prepared)
+
+The user's decision of 2026-12-08 on queue 625's three rows: "classify each honestly". test/java/divergences.edn:
+- t05627 (BadControlsTest): ResourceBundle.Control's members jrt lacked, not class loading; into `:util-classes`' `:tests` (world,
+  deferred, JCS96 (b), the user 2026-10-26). `:classloading`'s `:match` drops `ResourceBundle\$Control` and its `ClassLoader` becomes
+  `ClassLoader(?!;)` (the compiled row's refusal lists `getBundle(String, Locale, ClassLoader)` as a candidate, `Ljava/lang/ClassLoader;`;
+  no other non-pass reason of any Java record holds `ClassLoader;`). Queue 622's JB5 (622-jb5-own ab9dcb4f2, its executable b6) runs
+  it at the interp level: exit 0, stdout 541 bytes, digest 2a52490ab00ff83c, as test/java/ref-jdk26.edn's JDK run (the coordinator's
+  run, .tmp/q622/probe3/bc.run; compared here with the reference); test/java/check-interp.edn's row (load-failed) is stale and the
+  host re-records it at 622's merge, the compiled row (refused: getBundle(String, Control) absent) with the host's compiled run.
+- t05787 (ToolProviderTest): a provider registered by a services file the test writes at run time; jrt's ServiceLoader is GH4 (ii)'s
+  closed-world registry. No decision of the user's puts it out of scope (GH4 (ii) took ServiceLoader out of the by-design list), so a
+  new class `:services-at-run-time` (world, `:decided :pending`, `:proposal "D629-1"`): counted, pending the user's D629-1 ((a) build a
+  run-time read of the class path's services files; (b) n/a, outside the closed world).
+- t04681 (System/Versions): class loading from a class file through URLClassLoader; it fits `:classloading`'s letter and the user's
+  decisions (J2G-SPEC §12, 2026-10-10; n/a 2026-11-26, with the test in the class then; JT2-2 (a)'s same cause); its comment states the
+  cause and cites them in place of 513-2 (a) (the main session's).
+bin/reap (judged; the matrix not re-recorded): Java eval 3,256 / 0 / 2 (1 pending), 67 n/a; AOT 3,272 / 0 / 2 (1 pending), 51 n/a.
+crops.score over those cells (a scratch `--input` file): 99.91% each, Java 99.95%; found: crops.score's `cases` counts a pending row
+twice (reap's pending rows are among its deferred ones). doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: queue 629".

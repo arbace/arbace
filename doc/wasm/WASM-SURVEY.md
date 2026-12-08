@@ -1553,3 +1553,24 @@ Checks (each under 2 GiB): `bin/repr-wasm wast --only` the 18 scripts of proposa
 `test/wasm/essential-aot.txt` (49 scripts: 2,709 of 2,709 functions translated; testsuite 17,318, msg 2,038, all pass; 19 controls and
 checks, 1 new). `--only` does not `--record`: the records' rows of the runs' scripts replaced by the runs' rows (wast 16,535 -> 16,548
 rows, eval and AOT 2 rows each changed).
+
+## As built: D625-3 (a), `go-speed` by measured programs (2026-12-08, branch `629-d625-prepared`, queue 629)
+
+The user's D625-3 (a) (2026-12-08; queue 625's finding 8): eval's `go-speed` (`:budget`, outside completeness's denominator) took
+every row whose reason starts "timeout: ", so a hang of any program would have left the denominator. As RISC-V's goroot budget
+(test/asm/rv64i-goroot/budget.edn, RVS110 (a), RVS118's rule):
+- `test/wasm/go-budget.edn`: `"PROGRAM" SECONDS`, each program's CPU seconds on wai doubled and rounded up to a minute;
+  bin/lib/wai/go-run.bash's `gorun_limit` makes a listed program's CPU limit its budget (limited's argument a fifth of it; the wall
+  four times it), every other program WAI_GO_SLOW (default 3) times its action's limit as before; WAI_GO_SLOW, when set, overrides
+  the budget.
+- the class lists its three programs (`:programs`) with their measured `:seconds` and names the budget file (`:budget`); test/wasm/
+  judge.ae and reap's classification take a timeout only of a listed program, so another program's timeout is unclassed.
+  `crops.score`'s `budget-class-problems` refuses a `:budget` class whose `:match` takes timeouts without `:programs`, a program
+  without its measured seconds, or one missing from its budget file; self-test controls for the first two.
+- the measures (2026-12-08, on the Mac VM: Alpine aarch64 on an M2, 4 CPUs pinned, GOMAXPROCS=2, two programs at once, wai's light
+  driver built from the checkout, each program built for wasip1/wasm by TamaGo's go1.27.1 as gorun_build builds it and run as
+  gorun_wai runs it, to its end; user + system seconds): finprofiled.go 147.7 (budget 300), fixedbugs/issue79186.go 111.3 (240),
+  fixedbugs/issue78081.go 82.3 (180). Each exits 0 with empty stdout and stderr (none has a golden .out), so each passes by the driver's
+  rule. gc's reference was not run here (a linux/amd64 executable, the VM is arm64): the main host's next `bin/wai go --record` judges
+  them, at their budgets, and the class empties if they pass. The record (test/wasm/go-results.edn, 3 timeouts) is not re-recorded
+  here.

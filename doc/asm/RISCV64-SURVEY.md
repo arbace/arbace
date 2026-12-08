@@ -3196,6 +3196,13 @@ The user's decisions of 2026-12-07 (doc/JOURNAL.md, "the plan to 100%"):
   `ref-gcc15.edn`'s `:no-build` or the native link record.
 - **RVS106** (a), the user, 2026-12-07: R4 (the producer's program fails natively with the same status, plus the triage's reason)
   and R5 (undefined behaviour, `selfref-out.edn`) are `:na`: 34 + 3 runs.
+  R4's "same producer" is the same producer at the nearest native release (D625-1 (a), the user, 2026-12-08): gcc 16.2 is
+  not packaged natively for x86-64, and the gcc16 packs' 11 R4 rows (6 `:gcc-version`, 5 `:libc-interposition`, all
+  `gcc16-torture-O2/...`) were run natively from gcc 15.2.0's build (the native record's header). Each of those rows records
+  its native producer in `torture-run-triage.edn` (a fifth field `{:native-producer "gcc (Alpine 15.2.0) 15.2.0"}`), and
+  `crops.score`'s `native-producer-ok?` requires it for a pack whose release the header names for no producer: one of the
+  header's producers, of the pack's own producer (gcc), with self-test controls (no producer, clang's, a release the header
+  does not name). The rows stay `:na`.
 - **RVS107** (a), the user, 2026-12-07: the encode check's print level is built beside, and a decode row in `:fixup`, `:insn` or
   `:reloc-text` passes by its verdict on the same line (C's CR1 (a)).
 - **RVS108** (a), the user, 2026-12-07: nested functions' trampolines are built (RVS99 (b): GNU ld's PT_GNU_STACK rule under
@@ -3211,6 +3218,9 @@ The user's decisions of 2026-12-07 (doc/JOURNAL.md, "the plan to 100%"):
   doc/go/GOI-DESIGN-REVIEW.md) stay as written.
 - **RVS111** (a), the user, 2026-12-07: the 14 vendor `:assembler` lines are built with the 28 where no vendor relocation is needed,
   else `:vendor` `:na` under RVS4 (a).
+- **RVS130** (the user, 2026-12-08, with D625-1/2/3; RVS122 was taken): a64i's goroot `:speed` class (`:budget`) is kept, a
+  program over its budget in test/asm/a64i-goroot/budget.edn (RVS110 (a)'s form, RVS121); its `:decided` cites it, so D625-2
+  (a)'s check takes it.
 
 **Who builds what:**
 - the torture agent: R3-R5, `:frame-pointer`, `:exec-stack` (RVS108) and the `fp` fault, plus its own RVS100 (b) and

@@ -644,3 +644,27 @@ c-tails' questions"), built as the two sections above (branch `counting3-1122`),
 |---|---|---|---|
 | Python | eval 39,204 / 1,981 / 3,627 (3,509 n/a) | eval 39,204 / 1,972 / 2,863 (4,282 n/a) | 0.967058 -> 0.970897 (96.7 -> 97.0) |
 | C | read 5,460 / 5 / 10 | unchanged until the ppref rows are recorded | unchanged |
+
+## Decided (the user, 2026-12-08): D625-2 (a), every crop's n/a and budget classes checked
+
+Queue 625's audit (findings 4-6): only OCaml, riscv64 and arm64 assembly had `crops.edn`'s `:na-rules`, so 12 crops' `:na`
+classes and every `:budget` class were checked by nothing on the score's side, and the check of `:decided` was a bare
+`#"the user"`. The user's D625-2 (a), built on branch `629-d625-prepared` (queue 629):
+- every crop has an `:na-rules` entry (`:rules {}` for the crops without rules of their own), so `na-problems` checks every `:na`
+  class of every crop, and every `:budget` class (`budget-class-problems`), in `--judge --strict`;
+- `decided-problems`: a class's `:decided` cites a decision of the user's with its date (`the user` and a date within 40
+  characters, no `;` or `.` between: "the user, 2026-11-22", "the user 2026-12-07", "the user's decision of 2026-11-22", "the
+  user's 535-3 (a), 2026-11-23"), and holds no pending wording ("for the user", "to confirm", "awaiting", "proposed", "a
+  proposal", "pending the user") that no such citation after it settles (a proposal the user decided later stays as its history,
+  cited after it);
+- self-test controls: the texts the audit found (x86-64's "a decision for the user", Python's "the user's to confirm",
+  WebAssembly's "a proposal: WAS35"), a bare "the user's", "awaiting", a `:budget` class naming a proposal; and `na-keyed-problems`
+  as a whole on the tree's `:gcc-version` class (finding 4): no decision, no negative control, a control the key takes.
+- the stale texts cite the decisions that settled them: x86-64's six cross classes (the user, 2026-11-22: AXS34's question (b), the
+  723 rows of llvm-mc's own Intel text out of the cases), Python's `:forkserver-preload` (535-1 (a), the user 2026-11-23), Go's AOT
+  `:no-forms` and eval `:speed` (GOI-DESIGN-REVIEW.md Proposals 2 (b) and 3 (b), the user 2026-11-05), Scheme's
+  `:ecraven-reader-corners` (SCS31 (a)) and `:chibi-optional-fallback` (SCS28 (a)), both the user 2026-11-17, round 51,
+  riscv64's goroot `:speed` (RVS110 (a), the user 2026-12-07), arm64's goroot `:speed` (RVS130, the user 2026-12-08: kept).
+- not invented: Scheme's `:suite-ill-formed` (2 rows, SCS3 (b), the main session's recommendation under the own-verdict rule of
+  2026-11-07, which decides no n/a) and WebAssembly's `:go-action` (2 rows, goi's check's rule) name no decision of the user's;
+  the check refuses them until the user decides (n/a, or counted).
