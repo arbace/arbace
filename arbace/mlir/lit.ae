@@ -1,0 +1,306 @@
+(ns arbace.mlir.lit
+  "arbace.mlir.lit: lit's RUN-line subset, in Arbace (doc/mlir/LIT.md; doc/mlir/MLIR-SURVEY.md §6.2, MLS9 (a), ML5). An interpreter of
+  the part of lit the suites use: a test file's keywords and RUN lines read as lit's TestRunner does (arbace.mlir.lit.script), the
+  substitutions (lit's defaults and the suite's own, arbace.mlir.lit.config), lit's internal shell (arbace.mlir.lit.shell) over the
+  programs the suites call mapped to in-process tools (arbace.mlir.lit.tools: FileCheck on arbace.filecheck, not, count, split-file
+  and the system utilities as far as the tests use them). A test that names a program or an option outside the table is refused with
+  its name: it gets no verdict of its own (result :refused). The verdict is lit's: every RUN line's pipeline must succeed (the last
+  failing stage's status, lit's pipefail), then XFAIL, REQUIRES and UNSUPPORTED by the features of an amd64-like host without GPUs
+  (test/mlir/lit-host-features.edn).
+
+  bin/filecheck self-check: llvm/test/FileCheck's tests by their lit verdicts. Sources read at the pin llvmorg-23.1.5 (Apache-2.0 WITH
+  LLVM-exception, LICENSE.md): llvm/utils/lit/lit/{TestRunner,ShUtil,ShCommands,ShellEnvironment,InprocBuiltins,BooleanExpression,
+  Test,worker}.py, llvm/utils/lit/lit/llvm/{config,subst}.py, llvm/test/lit.cfg.py, llvm/test/FileCheck/lit.local.cfg."
+  (:require [arbace.string :as str]
+            [arbace.mlir.lit.shell :as sh]
+            [arbace.mlir.lit.script :as sc]
+            [arbace.mlir.lit.tools :as tools]
+            [arbace.mlir.lit.config :as cfg])
+  (:import (java.io File)))
+
+(defn- root [] (or (System/getenv "ARBACE_ROOT") "."))
+
+(defn- rm-rf! [^File f]
+  (when (.exists f)
+    (when (.isDirectory f) (doseq [^File c (.listFiles f)] (rm-rf! c)))
+    (.delete f)))
+
+;; ---------------------------------------------------------------------------------------------
+;; discovery (lit.discovery, for one suite directory)
+
+(defn discover
+  "The tests under DIR of a suite whose source root is SRC-ROOT: ids relative to it, `FileCheck/x.txt`, in lit's order (sorted
+  directory listings, a directory before its files as os.listdir sorted gives)."
+  [suite ^String src-root ^String dir-id]
+  (let [suffixes (set (:suffixes suite)) excludes (set (:excludes suite))
+        walk (fn walk [id]
+               (let [d (File. (str src-root "/" id))]
+                 (mapcat (fn [^String n]
+                           (let [cid (str id "/" n) f (File. (str src-root "/" cid))]
+                             (cond
+                               (.startsWith n ".") nil
+                               (contains? excludes n) nil
+                               (.isDirectory f) (walk cid)
+                               (and (.isFile f) (some #(.endsWith n ^String %) suffixes)) [cid])))
+                         (sort (.list d)))))]
+    (vec (walk dir-id))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the substitutions of TestRunner.getDefaultSubstitutions, over the suite's and its directories'
+
+(defn- dirname [^String p] (let [i (.lastIndexOf p "/")] (if (neg? i) "" (subs p 0 i))))
+(defn- basename [^String p] (let [i (.lastIndexOf p "/")] (subs p (inc i))))
+
+(defn- colon-normalize [^String p] (subs p 1))
+
+(defn substitutions-for
+  "The substitution list of a test: the suite's, each enclosing directory's lit.local.cfg's, then lit's defaults for SOURCE-PATH and
+  its exec directory."
+  [suite id source-path exec-dir]
+  (let [source-dir (dirname source-path)
+        tmp-dir (str exec-dir "/Output")
+        tmp-base (str tmp-dir "/" (basename id))
+        tmp-name (str tmp-base ".tmp")
+        tmp-base-name (basename tmp-base)
+        source-base-name (basename source-path)
+        source-stem (let [i (.lastIndexOf ^String source-base-name ".")] (if (pos? i) (subs source-base-name 0 i) source-base-name))
+        local (mapcat (fn [[d c]] (when (or (= id d) (.startsWith ^String id (str d "/"))) (:substitutions c)))
+                      (sort-by key (:local suite)))
+        lit (fn [pat to] {:pat pat :to to :lit? true})
+        regex-escape (fn [^String s] (-> s (str/replace "@" "\\@") (str/replace "&" "\\&")))]
+    (vec (concat
+          (:substitutions suite) local
+          [(lit "%{pathsep}" ":") (lit "%basename_t" tmp-base-name) (lit "%{s:basename}" source-base-name) (lit "%{s:stem}" source-stem)
+           (lit "%{t:stem}" tmp-base-name) (lit "%{fs-src-root}" "/") (lit "%{fs-tmp-root}" "/") (lit "%{fs-sep}" "/")
+           (lit "%/et" tmp-name)]
+          (mapcat (fn [[letter path]]
+                    (let [real (.getCanonicalPath (File. ^String path))]
+                      [(lit (str "%" letter) path) (lit (str "%/" letter) path) (lit (str "%{" letter ":real}") real)
+                       (lit (str "%{/" letter ":real}") real) (lit (str "%{/" letter ":regex_replacement}") (regex-escape path))
+                       (lit (str "%:" letter) (colon-normalize path))]))
+                  [["s" source-path] ["S" source-dir] ["p" source-dir] ["t" tmp-name]])))))
+
+;; ---------------------------------------------------------------------------------------------
+;; one test
+
+(defn- eval-features [features expr] (sc/evaluate expr features))
+
+(defn- result [id code reason & {:as more}] (merge {:id id :result code :reason reason} more))
+
+(defn- value-error? [e] (= :value-error (:lit (ex-data e))))
+
+(defn run-test
+  "lit's executeShTest for one test: the result {:id :result :reason :runs [[line text]...] :log [...]}. :result one of :pass :fail
+  :xfail :xpass :unsupported :unresolved :flaky-pass, or :refused (an unmapped tool or option: no verdict of its own).
+  SRC-ROOT the suite's source root, EXEC-ROOT where tests run (a test's directory under it), OPTS {:source-path P} to read the
+  script from another file than the test's own."
+  [suite ^String src-root ^String exec-root id opts]
+  (let [source-path (str src-root "/" id)
+        seen-runs (atom nil)
+        exec-dir (str exec-root "/" (dirname id))
+        features (:features suite)
+        features-set (set features)]
+    (try
+      (let [parsed (try (sc/parse-script (sh/read-file (or (:script-path opts) source-path)) {})
+                        (catch arbace.lang.ExceptionInfo e (if (value-error? e) (throw (ex-info (ex-message e) {:lit :unresolved})) (throw e))))
+            xfails (:xfails parsed)
+            expected-fail? (try (boolean (some #(or (= % "*") (eval-features features-set %)) xfails))
+                                (catch arbace.lang.ExceptionInfo e (if (value-error? e) (throw (ex-info (str "Error in XFAIL list:\n" (ex-message e)) {:lit :unresolved})) (throw e))))
+            missing (try (vec (remove #(eval-features features-set %) (:requires parsed)))
+                         (catch arbace.lang.ExceptionInfo e (if (value-error? e) (throw (ex-info (str "Error in REQUIRES list:\n" (ex-message e)) {:lit :unresolved})) (throw e))))
+            unsupported (try (vec (filter #(eval-features features-set %) (:unsupported parsed)))
+                             (catch arbace.lang.ExceptionInfo e (if (value-error? e) (throw (ex-info (str "Error in UNSUPPORTED list:\n" (ex-message e)) {:lit :unresolved})) (throw e))))]
+        (cond
+          (seq missing) (result id :unsupported (str "Test requires the following unavailable features: " (str/join ", " missing)))
+          (seq unsupported) (result id :unsupported (str "Test does not support the following features and/or targets: " (str/join ", " unsupported)))
+          :else
+          (let [substs (substitutions-for suite id (or (:s-path opts) source-path) exec-dir)
+                runs (try (sc/apply-substitutions (:script parsed) substs features-set (:recursion-limit suite))
+                          (catch arbace.lang.ExceptionInfo e (if (value-error? e) (throw (ex-info (ex-message e) {:lit :unresolved})) (throw e))))
+                _ (reset! seen-runs runs)
+                tmp-dir (str exec-dir "/Output")
+                _ (.mkdirs (File. ^String tmp-dir))
+                trees (try (mapv (fn [[_ c]] (sh/parse c (:pipefail suite))) runs)
+                           (catch arbace.lang.ExceptionInfo e
+                             (if (= :parse-error (:lit (ex-data e)))
+                               (throw (ex-info (str "shell parser error: " (ex-message e)) {:lit :script-fatal}))
+                               (throw e))))
+                attempts (inc (or (first (:allow-retries parsed)) 0))
+                resolver (tools/resolver suite)
+                run-once (fn []
+                           (let [ctx {:shenv (atom {:cwd exec-dir :env (assoc (:environment suite) "LIT_CURRENT_TESTCASE" (str (:name suite) " :: " id)) :dir-stack []})
+                                      :results (atom []) :resolve resolver :suite suite}
+                                 tree (reduce (fn [l r] {:seq "&&" :lhs l :rhs r}) trees)
+                                 code (sh/execute tree ctx)]
+                             [code @(:results ctx)]))
+                [status code log tries]
+                (loop [i 1]
+                  (let [[code log] (run-once)]
+                    (if (or (= code 0) (>= i attempts)) [(if (= code 0) :pass :fail) code log i] (recur (inc i)))))
+                status (if (and (= status :pass) (> tries 1)) :flaky-pass status)
+                status (if expected-fail? (case status :pass :xpass :fail :xfail status) status)]
+            (result id status (case status :pass "" :flaky-pass (str "passed at attempt " tries) :xfail "expected failure" :xpass "unexpected pass"
+                                    (str "exit status " code))
+                    :runs runs :log log))))
+      (catch arbace.lang.ExceptionInfo e
+        (let [d (ex-data e)]
+          (cond
+            (:refused d) (result id :refused (:refused d) :runs @seen-runs)
+            (= :unresolved (:lit d)) (result id :unresolved (ex-message e))
+            (= :script-fatal (:lit d)) (result id :unresolved (ex-message e) :runs @seen-runs)
+            (= :exception (:lit d)) (result id :unresolved (str "Exception during script execution: " (ex-message e)) :runs @seen-runs)
+            :else (result id :unresolved (str "Exception during script execution: " (ex-message e) " " (pr-str (dissoc d :command))) :runs @seen-runs)))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; running a suite directory, the reference, the rows
+
+(defn run-suite
+  "Every test of DIR-ID (or the IDS given) run in order: the results."
+  [suite src-root exec-root ids]
+  (mapv (fn [id] (run-test suite src-root exec-root id {})) ids))
+
+(defn- norm-text [^String s src-root exec-root]
+  (-> s (str/replace (str exec-root) "@OUT@") (str/replace (str src-root) "@SRC@")))
+
+(defn- results-file [] (str (root) "/test/mlir/filecheck-results.edn"))
+(defn- classes-file [] (str (root) "/test/mlir/divergences-filecheck.edn"))
+(defn- ref-file [] (str (root) "/test/mlir/lit-ref-filecheck.edn"))
+(defn- controls-file [] (str (root) "/test/mlir/controls-filecheck.edn"))
+
+(defn- row [r] [(:id r) (:result r) (:reason r)])
+
+(defn compare-reference
+  "Each result against lit's own (test/mlir/lit-ref-filecheck.edn, the VM's real lit by hand): [status-diffs text-diffs]: the ids whose
+  lit status differs from this run's (:pass against :pass; an :xfail counts as the :pass it is), and the ids whose RUN lines after
+  substitution differ from lit's, each with the first differing line."
+  [results ref src-root exec-root]
+  (let [norm (fn [r] (case (:result r) :xfail :xfail :flaky-pass :pass (:result r)))]
+    (reduce
+     (fn [[sd td] r]
+       (if-let [lr (get ref (:id r))]
+         (let [mine (mapv (fn [[n t]] [n (norm-text t src-root exec-root)]) (:runs r))
+               theirs (mapv (fn [[n t]] [n t]) (:runs lr))
+               sd (if (and (not= (:result r) :refused) (not= (norm r) (:status lr))) (conj sd [(:id r) (:status lr) (:result r)]) sd)
+               td (if (and (seq (:runs r)) (not= mine theirs))
+                    (conj td [(:id r) (or (first (remove (fn [[a b]] (= a b)) (map vector mine theirs)))
+                                          [(count mine) (count theirs)])])
+                    td)]
+           [sd td])
+         [sd td]))
+     [[] []] results)))
+
+(defn- class-of
+  "The first class of CLASSES that names a row: :ids holding its id, else a :match regexp finding \"RESULT REASON\"."
+  [classes [id result reason]]
+  (let [s (str (name result) " " reason)]
+    (first (filter (fn [c] (or (some #{id} (:ids c)) (some #(re-find % s) (:match c)))) classes))))
+
+(defn- run-controls
+  "The negative controls (test/mlir/controls-filecheck.edn): each a subject test run against something that is not its own (another
+  test's file as %s, or its text with a planted wrong expectation); every one must NOT pass. [[id result ok?]...], and the positive
+  checks (the same subject unmodified) that must pass."
+  [suite src-root work]
+  (let [controls (cfg/read-edn-file (controls-file))
+        out (str work "/controls")]
+    (rm-rf! (File. ^String out))
+    (vec (for [c controls
+               :let [subject (:subject c) src (str src-root "/" subject)
+                     ex (str out "/" (:id c))
+                     r (case (:kind c)
+                         :swap-s (run-test suite src-root ex subject {:s-path (str src-root "/" (:other c))})
+                         :mutate (let [text (slurp src)
+                                       [from to] (:replace c)]
+                                   (if-not (.contains ^String text ^String from)
+                                     {:result :invalid :reason (str "the planted text " (pr-str from) " is not in " subject)}
+                                     (let [f (File. ^String (str ex "/mutated/" (.getName (File. ^String src))))]
+                                       (.mkdirs (.getParentFile f))
+                                       (spit f (str/replace-first text from to))
+                                       (run-test suite src-root ex subject {:s-path (str f) :script-path (str f)}))))
+                         :positive (run-test suite src-root ex subject {}))]]
+           {:id (:id c) :kind (:kind c) :subject subject :result (:result r) :reason (:reason r)
+            :ok? (if (= :positive (:kind c)) (= :pass (:result r)) (not (#{:pass :invalid :xpass :flaky-pass} (:result r))))}))))
+
+(defn- parse-args [args]
+  (loop [as args o {:filecheck :arbace}]
+    (cond
+      (empty? as) o
+      (= "--record" (first as)) (recur (rest as) (assoc o :record true))
+      (= "--only" (first as)) (recur (drop 2 as) (assoc o :only (second as)))
+      (= "--filecheck" (first as)) (recur (drop 2 as) (assoc o :filecheck (keyword (second as))))
+      (= "--work" (first as)) (recur (drop 2 as) (assoc o :work (second as)))
+      (= "--verbose" (first as)) (recur (rest as) (assoc o :verbose true))
+      :else (throw (ex-info (str "self-check: unknown argument " (first as)) {})))))
+
+(defn- only-ids [^String spec all]
+  (let [f (File. spec)
+        wanted (if (.isFile f) (set (remove str/blank? (str/split-lines (slurp f)))) (set (str/split spec #",")))]
+    (vec (filter #(or (wanted %) (wanted (str/replace % #"^FileCheck/" ""))) all))))
+
+(defn self-check
+  "bin/filecheck self-check [--record] [--only LIST] [--filecheck arbace|host] [--work DIR] [--verbose]: llvm/test/FileCheck's tests
+  by their lit verdicts (this interpreter over arbace.filecheck; --filecheck host: the host's FileCheck in its place, a development
+  mode that proves this lit layer alone, never recorded). Judged: each non-pass row in a class of test/mlir/divergences-filecheck.edn,
+  each recorded pass still a pass (test/mlir/filecheck-results.edn), the RUN lines after substitution and the status equal to lit's
+  own (test/mlir/lit-ref-filecheck.edn), the negative controls failing. Exit status 0 when all hold."
+  [args]
+  (let [o (parse-args args)
+        pin (or (System/getenv "LIT_PIN_TREE") (throw (ex-info "LIT_PIN_TREE (the pinned llvm-project-23.1.5.src) is not set" {})))
+        src-root (str pin "/llvm/test")
+        host? (= :host (:filecheck o))
+        _ (when (and host? (:record o)) (throw (ex-info "--filecheck host is a development mode: its results are never recorded" {})))
+        work (or (:work o) (str (root) "/.tmp/lit-filecheck/" (name (:filecheck o))))
+        exec-root (str work "/out")
+        suite (cfg/llvm-filecheck-suite (root) {:filecheck (:filecheck o)})
+        all (discover suite src-root "FileCheck")
+        ids (if (:only o) (only-ids (:only o) all) all)
+        _ (rm-rf! (File. ^String exec-root))
+        _ (when host? (println "DEVELOPMENT MODE: the host's FileCheck stands in for arbace.filecheck; these verdicts prove the lit layer only"))
+        t0 (System/currentTimeMillis)
+        results (run-suite suite src-root exec-root ids)
+        secs (/ (- (System/currentTimeMillis) t0) 1000.0)
+        rows (mapv row results)
+        counts (frequencies (map :result results))
+        ref (cfg/read-edn-file (ref-file))
+        [status-diffs text-diffs] (compare-reference results ref src-root exec-root)
+        classes (cfg/read-edn-file (classes-file))
+        unclassed (vec (remove #(or (= :pass (second %)) (class-of classes %)) rows))
+        classed (frequencies (keep #(when-not (= :pass (second %)) (:id (class-of classes %))) rows))
+        recorded (when (.exists (File. ^String (results-file))) (into {} (map (juxt first identity) (cfg/read-edn-file (results-file)))))
+        regressions (vec (for [[id res _] rows :let [rr (get recorded id)] :when (and rr (= :pass (second rr)) (not= :pass res))] id))
+        unrecorded (vec (for [[id] rows :when (and recorded (not (contains? recorded id)))] id))
+        controls (when-not (:only o) (run-controls suite src-root work))
+        bad-controls (vec (remove :ok? controls))]
+    (doseq [r results :when (and (:verbose o) (not= :pass (:result r)))]
+      (println (:id r) (:result r) (:reason r)))
+    (println (str "lit self-check, llvm/test/FileCheck at the pin, filecheck " (name (:filecheck o)) ": " (count results) " tests in " secs " s"))
+    (println " results:" (pr-str (into (sorted-map) counts)))
+    (println " reference (lit's own, by hand):" (count status-diffs) "status differences," (count text-diffs) "RUN lines' text differences")
+    (doseq [d (take 8 status-diffs)] (println "  status" (pr-str d)))
+    (doseq [d (take 8 text-diffs)] (println "  text" (pr-str d)))
+    (println " non-pass rows classed:" (pr-str classed) "; unclassed:" (count unclassed))
+    (doseq [u (take 20 unclassed)] (println "  unclassed" (pr-str u)))
+    (when recorded (println " recorded passes now failing:" (count regressions) (pr-str (take 10 regressions)) "; tests not recorded:" (count unrecorded)))
+    (when controls
+      (println " negative controls:" (count (filter #(not= :positive (:kind %)) controls)) "of which failing as they must:"
+               (count (filter #(and (not= :positive (:kind %)) (:ok? %)) controls)) "; positive checks passing:"
+               (count (filter #(and (= :positive (:kind %)) (:ok? %)) controls)))
+      (doseq [c bad-controls] (println "  CONTROL NOT AS EXPECTED" (pr-str c))))
+    (when (:record o)
+      (let [old (if (:only o) (into {} (map (juxt first identity) (cfg/read-edn-file (results-file)))) {})
+            all-rows (vals (merge old (into {} (map (juxt first identity) rows))))]
+        (spit (results-file)
+              (str ";; arbace.mlir.lit's results on llvm/test/FileCheck at the pin llvmorg-23.1.5 (bin/filecheck self-check --record; doc/mlir/LIT.md):\n"
+                   ";; [TEST RESULT REASON], RESULT :pass, :fail, :refused (a tool or option outside lit.tools' table: no verdict of its own),\n"
+                   ";; :unresolved, :unsupported, :xfail, :xpass. Read with the Clojure reader.\n[\n"
+                   (str/join (for [r (sort-by first all-rows)] (str (pr-str (vec r)) "\n"))) "]\n"))
+        (println " recorded" (count all-rows) "rows in" (results-file))))
+    (let [fail? (or (seq unclassed) (seq regressions) (seq text-diffs) (seq bad-controls)
+                    (and host? (seq status-diffs)))]
+      (println (if fail? "self-check: FAIL" "self-check: ok"))
+      (if fail? 1 0))))
+
+(defn -main [& args]
+  (let [[verb & r] args]
+    (case verb
+      "self-check" (System/exit (self-check r))
+      (do (println "usage: arbace.mlir.lit self-check [--record] [--only LIST] [--filecheck arbace|host] [--work DIR] [--verbose]") (System/exit 2)))))

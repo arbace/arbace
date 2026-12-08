@@ -1,0 +1,72 @@
+(ns arbace.mlir.lit.config
+  "The suites' lit configurations as data (doc/mlir/LIT.md; MLS9 (a)): what lit.cfg.py and lit.local.cfg compute with Python, written
+  down for the suites the crop judges. A suite: {:name :suffixes :excludes :features (set) :tool-dirs :tools-dir :environment
+  :pipefail :recursion-limit :substitutions [{:pat :to :lit?}...] :local {DIR-ID {:substitutions [...]}} :tools {NAME FN}
+  :filecheck :host?}. The substitutions come in lit's order: the suite's config's, then each directory's lit.local.cfg's
+  (shell/script apply them before lit's own defaults, test/mlir's arbace.mlir.lit.getDefaultSubstitutions)."
+  (:require [arbace.string :as str]))
+
+(defn read-edn-file [^String path] (read-string (slurp path)))
+
+(defn host-features
+  "The features of the amd64-like host without GPUs (test/mlir/lit-host-features.edn)."
+  [root]
+  (read-edn-file (str root "/test/mlir/lit-host-features.edn")))
+
+(def tools-dir "/usr/lib/llvm23/bin")
+
+(defn- tool-subst
+  "lit.llvm.subst.ToolSubst's regular expression for a tool NAME (pre .-^/\\<, post -.) and its replacement: NAME's path in DIR."
+  [name dir]
+  {:pat (str "(?<!(\\.|\\-|\\^|/|\\\\|<))\\b" name "\\b(?!(\\-|\\.))") :to (str dir "/" name)})
+
+(defn llvm-filecheck-suite
+  "llvm/test/FileCheck as llvm/test/lit.cfg.py and its lit.local.cfg configure it (llvmorg-23.1.5): the lit shell (ShTest with
+  execute_external=False), the default substitutions (LLVMConfig.use_default_substitutions: %python, the tools FileCheck, `| count`
+  and `| not` by path, the %errc_* messages), %{reveal-ansi-escapes} (lit.cfg.py's block for non-Windows) and
+  %ProtectFileCheckOutput (FileCheck/lit.local.cfg). The tools' directory is the host's LLVM 23's, as in the reference run; the
+  programs it names are the in-process tools (arbace.mlir.lit.tools), whatever the directory holds."
+  [root opts]
+  (let [hf (host-features root)
+        esc (char 27)
+        colors [["0;30" "black"] ["0;31" "red"] ["0;32" "green"] ["0;33" "yellow"] ["0;34" "blue"] ["0;35" "magenta"] ["0;36" "cyan"] ["0;37" "white"]
+                ["0;90" "bright-black"] ["0;91" "bright-red"] ["0;92" "bright-green"] ["0;93" "bright-yellow"] ["0;94" "bright-blue"]
+                ["0;95" "bright-magenta"] ["0;96" "bright-cyan"] ["0;97" "bright-white"]
+                ["0;1;30" "bold-black"] ["0;1;31" "bold-red"] ["0;1;32" "bold-green"] ["0;1;33" "bold-yellow"] ["0;1;34" "bold-blue"]
+                ["0;1;35" "bold-magenta"] ["0;1;36" "bold-cyan"] ["0;1;37" "bold-white"]
+                ["0;1;90" "bold-bright-black"] ["0;1;91" "bold-bright-red"] ["0;1;92" "bold-bright-green"] ["0;1;93" "bold-bright-yellow"]
+                ["0;1;94" "bold-bright-blue"] ["0;1;95" "bold-bright-magenta"] ["0;1;96" "bold-bright-cyan"] ["0;1;97" "bold-bright-white"]
+                ["0;40" "bg-black"] ["0;41" "bg-red"] ["0;42" "bg-green"] ["0;43" "bg-yellow"] ["0;44" "bg-blue"] ["0;45" "bg-magenta"]
+                ["0;46" "bg-cyan"] ["0;47" "bg-white"]
+                ["0;100" "bg-bright-black"] ["0;101" "bg-bright-red"] ["0;102" "bg-bright-green"] ["0;103" "bg-bright-yellow"]
+                ["0;104" "bg-bright-blue"] ["0;105" "bg-bright-magenta"] ["0;106" "bg-bright-cyan"] ["0;107" "bg-bright-white"]
+                ["0;1;40" "bg-bold-black"] ["0;1;41" "bg-bold-red"] ["0;1;42" "bg-bold-green"] ["0;1;43" "bg-bold-yellow"] ["0;1;44" "bg-bold-blue"]
+                ["0;1;45" "bg-bold-magenta"] ["0;1;46" "bg-bold-cyan"] ["0;1;47" "bg-bold-white"]
+                ["0;1;100" "bg-bold-bright-black"] ["0;1;101" "bg-bold-bright-red"] ["0;1;102" "bg-bold-bright-green"]
+                ["0;1;103" "bg-bold-bright-yellow"] ["0;1;104" "bg-bold-bright-blue"] ["0;1;105" "bg-bold-bright-magenta"]
+                ["0;1;106" "bg-bold-bright-cyan"] ["0;1;107" "bg-bold-bright-white"]
+                ["1" "bold"] ["7" "reverse"] ["0" "reset"]]
+        reveal (str "sed "
+                    (apply str (for [[code nm] colors] (str "-e 's/" esc "\\[" code "m/<" nm ">/g' ")))
+                    "-e 's/" esc "/<esc>/g' ")]
+    {:name "LLVM"
+     :suffixes [".ll" ".c" ".test" ".txt" ".s" ".mir" ".yaml" ".spv"]
+     :excludes ["Inputs" "CMakeLists.txt" "README.txt" "LICENSE.txt"]
+     :features (:base hf)
+     :tools-dir tools-dir :tool-dirs [tools-dir]
+     :environment {"PATH" (str "/usr/local/bin:/usr/bin:/bin:" tools-dir) "HOME" "/root"}
+     :pipefail true
+     :recursion-limit nil
+     :substitutions
+     (vec (concat
+           [{:pat "%python" :to "\"/usr/bin/python3\"" :lit? true}
+            (assoc (tool-subst "FileCheck" tools-dir) :to (str tools-dir "/FileCheck"))
+            {:pat "\\| \\bcount\\b" :to (str "| " tools-dir "/count")}
+            {:pat "\\| \\bnot\\b" :to (str "| " tools-dir "/not")}
+            {:pat "%errc_ENOENT" :to "'No such file or directory'" :lit? true}
+            {:pat "%errc_EISDIR" :to "'Is a directory'" :lit? true}
+            {:pat "%errc_EINVAL" :to "'Invalid argument'" :lit? true}
+            {:pat "%errc_EACCES" :to "'Permission denied'" :lit? true}
+            {:pat "%{reveal-ansi-escapes}" :to reveal :lit? true}]))
+     :local {"FileCheck" {:substitutions [{:pat "%ProtectFileCheckOutput" :to "env -u FILECHECK_OPTS" :lit? true}]}}
+     :filecheck (:filecheck opts :arbace)}))

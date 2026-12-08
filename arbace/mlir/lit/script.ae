@@ -1,0 +1,284 @@
+(ns arbace.mlir.lit.script
+  "A lit test's script, as lit reads it (doc/mlir/LIT.md; doc/mlir/MLIR-SURVEY.md §6.2, MLS9 (a)): the keywords of
+  llvm/utils/lit/lit/TestRunner.py (RUN:, DEFINE:, REDEFINE:, XFAIL:, REQUIRES:, UNSUPPORTED:, ALLOW_RETRIES:, END.) with their
+  continuations and %(line) expansions, BooleanExpression.py's expressions, and applySubstitutions (regular-expression substitutions
+  in order, %% protected, %if FEATURE %{ ... %} %else %{ ... %}). Sources read at the pin llvmorg-23.1.5 (Apache-2.0 WITH
+  LLVM-exception, LICENSE.md): llvm/utils/lit/lit/{TestRunner,BooleanExpression}.py."
+  (:require [arbace.string :as str])
+  (:import (java.util.regex Pattern Matcher)
+           (java.nio.charset StandardCharsets)))
+
+(defn- bad [msg] (throw (ex-info msg {:lit :value-error})))
+
+;; ---------------------------------------------------------------------------------------------
+;; BooleanExpression
+
+(def ^:private token-re #"(?s)\A\s*([()]|&&|\|\||!|(?:[-+=._a-zA-Z0-9]+|\{\{.+?\}\})+)\s*(.*)\z")
+
+(defn tokenize
+  "BooleanExpression.tokenize: the tokens, then :end."
+  [^String s]
+  (loop [s s out []]
+    (let [m (re-matches token-re s)]
+      (cond
+        (nil? m) (if (= s "") (conj out :end) (bad (str "couldn't parse text: " (pr-str s))))
+        :else (recur (nth m 2) (conj out (nth m 1)))))))
+
+(defn match-expression? [t] (not (or (= t :end) (#{"&&" "||" "!" "(" ")"} t))))
+
+(defn- quote-token [t] (if (= t :end) "<end of expression>" (pr-str t)))
+
+(defn- match-token
+  "parseMATCH: TOKEN's literal parts and {{regex}} parts against every variable (a full match)."
+  [^String token variables]
+  (let [parts (loop [s token out []]
+                (if-let [m (re-find #"^(.*?)(\{\{.+?\}\})" s)]
+                  (let [[all pre br] m]
+                    (recur (subs s (count all)) (cond-> out (seq pre) (conj pre) true (conj br))))
+                  (cond-> out (seq s) (conj s))))
+        re (apply str (map (fn [^String p] (if (.startsWith p "{{") (str "(?:" (subs p 2 (- (count p) 2)) ")") (Pattern/quote p))) parts))
+        pat (Pattern/compile re)]
+    (boolean (some #(.matches (.matcher pat ^String %) ) variables))))
+
+(defn evaluate
+  "BooleanExpression.evaluate: true or false; a ValueError (ex-info {:lit :value-error}) on a syntax error. VARIABLES a set of
+  names (strings); `true` is always among them."
+  [^String string variables]
+  (try
+    (let [variables (conj (set variables) "true")
+          toks (tokenize string)
+          pos (atom 0)
+          tok (fn [] (nth toks @pos))
+          nxt (fn [] (swap! pos inc))
+          accept (fn [t] (when (= (tok) t) (nxt) true))
+          expect (fn [t] (if (= (tok) t)
+                           (when-not (= t :end) (nxt))
+                           (bad (str "expected: " (quote-token t) "\nhave: " (quote-token (tok))))))]
+      (letfn [(parse-not []
+                (cond
+                  (accept "!") (not (parse-not))
+                  (accept "(") (let [v (parse-or)] (expect ")") v)
+                  (not (match-expression? (tok))) (bad (str "expected: '!', '(', '{{', or identifier\nhave: " (quote-token (tok))))
+                  :else (let [v (match-token (tok) variables)] (nxt) v)))
+              (parse-and [] (loop [v (parse-not)] (if (accept "&&") (let [r (parse-not)] (recur (and v r))) v)))
+              (parse-or [] (loop [v (parse-and)] (if (accept "||") (let [r (parse-and)] (recur (or v r))) v)))]
+        (let [v (parse-or)] (expect :end) v)))
+    (catch arbace.lang.ExceptionInfo e
+      (if (= :value-error (:lit (ex-data e)))
+        (bad (str (ex-message e) "\nin expression: " (pr-str string)))
+        (throw e)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; the keywords (TestRunner._parseKeywords)
+
+(def keywords ["RUN:" "XFAIL:" "REQUIRES:" "UNSUPPORTED:" "ALLOW_RETRIES:" "END." "DEFINE:" "REDEFINE:"])
+
+(def ^:private keywords-re
+  (Pattern/compile (str "(" (str/join "|" (map #(Pattern/quote %) keywords)) ")(.*)\n") Pattern/UNIX_LINES))
+
+(defn script-lines
+  "parseIntegratedTestScriptCommands: [[line-number keyword text] ...] over the file's bytes (read as Latin-1 for the scan, each
+  match's text decoded as UTF-8, a trailing \\r dropped)."
+  [^"[B" data]
+  (let [s (String. data StandardCharsets/ISO_8859_1)
+        s (if (.endsWith s "\n") s (str s "\n"))
+        m (.matcher keywords-re s)]
+    (loop [out [] line 1 last-pos 0]
+      (if (.find m)
+        (let [start (.start m)
+              line (+ line (count (filter #(= % \newline) (subs s last-pos start))))
+              kw (.group m 1)
+              ln (String. (.getBytes (.group m 2) StandardCharsets/ISO_8859_1) StandardCharsets/UTF_8)
+              ln (str/replace ln #"\r+$" "")]
+          (recur (conj out [line kw ln]) line start))
+        out))))
+
+(defn- subst-line-numbers [line-number ^String line]
+  (let [line (str/replace line "%(line)" (str line-number))]
+    (str/replace line #"%\(line *([+-]) *(\d+)\)"
+                 (fn [[_ sign n]] (str (if (= sign "+") (+ line-number (Long/parseLong n)) (- line-number (Long/parseLong n))))))))
+
+(def ^:private subst-name-re #"%\{[_a-zA-Z][-_:0-9a-zA-Z]*\}")
+
+(defn- needs-continuation? [d]
+  (case (:kind d)
+    :run (= \\ (last (:command d)))
+    (= "\\" (let [b (str/trimr (:body d))] (if (empty? b) "" (subs b (dec (count b))))))))
+
+(defn- parse-subst-body [d]
+  (if (needs-continuation? d)
+    d
+    (let [body (:body d) i (.indexOf ^String body "=")]
+      (when (neg? i) (bad "Substitution's definition does not contain '='"))
+      (let [name (str/trim (subs body 0 i)) value (str/trim (subs body (inc i)))]
+        (when-not (re-matches subst-name-re name)
+          (bad (str "Substitution name '" name "' is malformed as it must start with '%{', it must end with '}', and the rest must start with a letter or underscore and contain only alphanumeric characters, hyphens, underscores, and colons")))
+        (assoc d :name name :value value)))))
+
+(defn- add-continuation
+  "The directive D continued by LINE (keyword KW) or nil when LINE is no continuation of it."
+  [d line-number kw ^String line]
+  (when (and (= kw (:keyword d)) (needs-continuation? d))
+    (case (:kind d)
+      :run (assoc d :command (str (let [c (:command d)] (subs c 0 (dec (count c)))) (str/trimr line)) :end line-number)
+      (do (when (str/blank? line) (bad "Substitution's continuation is empty"))
+          (parse-subst-body
+           (assoc d :end line-number
+                  :body (str (str/trimr (let [b (str/trimr (:body d))] (subs b 0 (dec (count b))))) " " (str/triml line))))))))
+
+(defn- new-run [line-number kw line]
+  {:kind :run :keyword kw :start line-number :end line-number :command (str/trimr line)})
+
+(defn- new-subst [line-number kw line new?]
+  (parse-subst-body {:kind :subst :keyword kw :start line-number :end line-number :new? new? :body line}))
+
+(defn- location [d] (if (= (:start d) (:end d)) (str "at line " (:start d)) (str "from line " (:start d) " to " (:end d))))
+
+(defn- directive-step
+  "One keyword line applied to the parse state ST."
+  [st [line-number kw ln]]
+  (let [script (:script st)]
+    (try
+      (case kw
+        "RUN:" (let [ln (subst-line-numbers line-number ln)
+                     cont (when (seq script) (add-continuation (peek script) line-number kw ln))]
+                 (if cont (assoc st :script (conj (pop script) cont))
+                     (update st :script conj (new-run line-number kw ln))))
+        ("DEFINE:" "REDEFINE:")
+        (let [ln (subst-line-numbers line-number ln)
+              cont (when (seq script) (add-continuation (peek script) line-number kw ln))]
+          (if cont (assoc st :script (conj (pop script) cont))
+              (update st :script conj (new-subst line-number kw ln (= kw "DEFINE:")))))
+        ("XFAIL:" "REQUIRES:" "UNSUPPORTED:")
+        (let [k (case kw "XFAIL:" :xfails "REQUIRES:" :requires "UNSUPPORTED:" :unsupported)
+              parts (vec (remove str/blank? (map str/trim (str/split ln #","))))
+              out (get st k [])
+              [out parts] (if (and (seq out) (seq parts) (= \\ (last (last out))))
+                            [(conj (pop out) (str (let [l (last out)] (subs l 0 (dec (count l)))) (first parts))) (vec (rest parts))]
+                            [out parts])
+              out (into out parts)]
+          (doseq [s out :when (not (or (= s "*") (.endsWith ^String s "\\")))] (evaluate s #{}))
+          (assoc st k out))
+        "ALLOW_RETRIES:" (let [n (try (Long/parseLong (str/trim ln))
+                                      (catch Exception _ (bad (str "INTEGER parser requires the input to be an integer (got " ln ")"))))]
+                           (update st :allow-retries (fnil conj []) n))
+        "END." (if (str/blank? ln) (assoc st :end true) st))
+      (catch arbace.lang.ExceptionInfo e
+        (if (= :value-error (:lit (ex-data e)))
+          (bad (str (ex-message e) "\nin " kw " directive on test line " line-number))
+          (throw e))))))
+
+(defn parse-script
+  "_parseKeywords over a test file's bytes: {:script [directive...] :xfails [...] :requires [...] :unsupported [...]
+  :allow-retries [n...]} or throws a ValueError (the test is UNRESOLVED). A directive: {:kind :run :command STRING :start :end
+  :keyword} or {:kind :subst :name :value :new? ...}. A script with no RUN: is an error unless :require-script? is false."
+  [^"[B" data {:keys [require-script?] :or {require-script? true}}]
+  (let [st (loop [ls (script-lines data) st {:script []}]
+             (if (empty? ls) st
+                 (let [st (directive-step st (first ls))]
+                   (if (:end st) st (recur (rest ls) st)))))
+        script (:script st)]
+    (when (and require-script? (not-any? #(= :run (:kind %)) script)) (bad "Test has no 'RUN:' line"))
+    (doseq [d script]
+      (when (needs-continuation? d)
+        (bad (str "Test has unterminated '" (:keyword d) "' directive (with '\\') " (location d)))))
+    (doseq [k [:xfails :requires :unsupported]]
+      (let [v (get st k)]
+        (when (and (seq v) (= \\ (last (last v))))
+          (bad (str "Test has unterminated '" ({:xfails "XFAIL:" :requires "REQUIRES:" :unsupported "UNSUPPORTED:"} k) "' lines (with '\\')")))))
+    (when (> (count (:allow-retries st)) 1) (bad "Test has more than one ALLOW_RETRIES lines"))
+    st))
+
+;; ---------------------------------------------------------------------------------------------
+;; substitutions (TestRunner.applySubstitutions)
+
+(defn- sub-all
+  "A regular-expression substitution of every match by the literal REPLACEMENT (lit doubles the backslashes of the replacement)."
+  ^String [^Pattern pat ^String s ^String replacement]
+  (.replaceAll (.matcher pat s) (Matcher/quoteReplacement replacement)))
+
+(defn- subst-if-else
+  "substituteIfElse: %if COND %{ A %} %else %{ B %} by the features CONDITIONS."
+  [^String ln conditions]
+  (if (neg? (.indexOf ln "%if "))
+    ln
+    (letfn [(try-if-cond [^String ln]
+              (if-not (.startsWith ln "%if ")
+                [nil ln]
+                (let [ln (subs ln 4) i (.indexOf ln "%{")]
+                  (when (neg? i) (bad "'%{' is missing for %if substitution"))
+                  [(subs ln 0 i) (subs ln (+ i 2))])))
+            (try-else [^String ln]
+              (if-let [m (re-find #"^\s*%else\s*(%\{)?" ln)]
+                (do (when-not (second m) (bad "'%{' is missing for %else substitution"))
+                    [true (subs ln (count (first m)))])
+                [false ln]))
+            (try-end [^String ln] (if (.startsWith ln "%}") [true (subs ln 2)] [false ln]))
+            (parse-text [^String ln nested?]
+              (if-let [m (re-find (if nested? #"(?s)^(.*?)(?:%if|%\})" #"(?s)^(.*?)(?:%if)") ln)]
+                (let [e (count (second m))] [(subs ln 0 e) (subs ln e)])
+                [ln ""]))
+            (parse-rec [^String ln nested?]
+              (loop [ln ln result ""]
+                (if (zero? (count ln))
+                  [result ln]
+                  (if (and nested? (first (try-end ln)))
+                    [result ln]
+                    (let [[cond ln2] (try-if-cond ln)]
+                      (if (seq cond)
+                        (let [[branch-if ln3] (parse-rec ln2 true)
+                              [found ln4] (try-end ln3)
+                              _ (when-not found (bad "'%}' is missing for %if substitution"))
+                              [found-else ln5] (try-else ln4)
+                              [branch-else ln6] (if found-else
+                                                  (let [[b l] (parse-rec ln5 true) [f l2] (try-end l)]
+                                                    (when-not f (bad "'%}' is missing for %else substitution"))
+                                                    [b l2])
+                                                  ["" ln5])]
+                          (recur ln6 (str result (if (evaluate cond conditions) branch-if branch-else))))
+                        (let [[text ln3] (parse-text ln nested?)] (recur ln3 (str result text)))))))))]
+      (first (parse-rec ln false)))))
+
+(defn- compile-subst [{:keys [pat lit?]}]
+  (Pattern/compile (if lit? (Pattern/quote pat) pat)))
+
+(defn apply-substitutions
+  "applySubstitutions over a script (the directives parse-script returns): the commands, one string a RUN line, in order, each
+  paired with its start line: [[line command]...]. SUBSTITUTIONS a vector of {:pat :to :lit?} (:pat a Java regular expression, or
+  literal text when :lit?; a DEFINE's name is literal), applied in order; DEFINE inserts at the front, REDEFINE replaces the one
+  whose pattern contains its name. CONDITIONS the features for %if. RECURSION-LIMIT nil: one pass as lit's default."
+  [script substitutions conditions recursion-limit]
+  (let [substs (atom (vec substitutions))
+        esc (fn [^String ln] (str/replace ln "%%" "#_MARKER_#"))
+        unesc (fn [^String ln] (str/replace ln "#_MARKER_#" "%"))
+        process-line (fn [^String ln]
+                       (let [ln (subst-if-else (esc ln) conditions)
+                             ln (reduce (fn [ln s] (sub-all (compile-subst s) (esc ln) (:to s))) ln @substs)]
+                         (str/trim ln)))
+        process (if (nil? recursion-limit)
+                  process-line
+                  (fn [ln]
+                    (loop [ln ln steps 0]
+                      (let [p (process-line ln)]
+                        (cond (= p ln) p
+                              (>= steps recursion-limit)
+                              (bad (str "Recursive substitution of '" ln "' did not complete in the provided recursion limit (" recursion-limit ")"))
+                              :else (recur p (inc steps)))))))]
+    (reduce
+     (fn [out d]
+       (if (= :subst (:kind d))
+         (let [existing (keep-indexed (fn [i s] (when (.contains ^String (:pat s) ^String (:name d)) i)) @substs)]
+           (if (:new? d)
+             (do (when (seq existing)
+                   (bad (str "Substitution whose pattern contains '" (:name d) "' is already defined before '" (:keyword d) "' directive " (location d))))
+                 (swap! substs #(into [{:pat (:name d) :to (:value d) :lit? true}] %)))
+             (do (when (> (count existing) 1)
+                   (bad (str "Multiple substitutions whose patterns contain '" (:name d) "' are defined before '" (:keyword d) "' directive " (location d))))
+                 (when (empty? existing)
+                   (bad (str "No substitution for '" (:name d) "' is defined before '" (:keyword d) "' directive " (location d))))
+                 (when-not (= (:pat (nth @substs (first existing))) (:name d))
+                   (bad (str "Existing substitution whose pattern contains '" (:name d) "' does not have the pattern specified by '" (:keyword d) "' directive " (location d))))
+                 (swap! substs assoc (first existing) {:pat (:name d) :to (:value d) :lit? true})))
+           out)
+         (conj out [(:start d) (unesc (process (:command d)))])))
+     [] script)))
