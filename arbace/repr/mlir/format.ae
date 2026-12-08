@@ -75,7 +75,13 @@
 (defn- attr-constraint [entry] (asm/constraint (:constraint entry)))
 (defn- attr-optional? [entry] (= :optional (:kind entry)))
 (defn- attr-default? [entry] (some? (:default-value (attr-constraint entry))))
-(defn- base-attr-key ^String [entry] (let [c (attr-constraint entry)] (or (:base-attr c) (:constraint entry))))
+(defn- root-base
+  ";; TableGen's Attribute::getBaseAttr, recursive: the constraint's innermost base attribute (OptionalAttr, DefaultValuedAttr,
+  ConfinedAttr unwrapped)."
+  ^String [^String k]
+  (loop [k k n 0]
+    (let [b (:base-attr (asm/constraint k))] (if (and b (not= b k) (< n 16)) (recur b (inc n)) k))))
+(defn- base-attr-key ^String [entry] (root-base (:constraint entry)))
 (defn- unit-var? [e]
   (case (:k e)
     :attr (= "UnitAttr" (base-attr-key (:entry e)))
@@ -473,15 +479,36 @@
 
 (defn- static-count [dims] (when (and (vector? dims) (every? integer? dims)) (reduce * 1 dims)))
 
+(declare apply-transformer*)
+
+(defn- resolve-alias "A type alias's value (the section's definitions so far), the type itself else." [p t]
+  (loop [t t n 0]
+    (if (and (seq? t) (= 'type-alias (first t)) (< n 16))
+      (let [v (asm/type-alias-value p (second t))] (if v (recur v (inc n)) t))
+      t)))
+
 (defn- apply-transformer
-  "A TypesMatchWith transformer applied to `self` (a type, or a list when its variable is variadic); ::unknown when the
-  engine does not know the C++."
+  "A TypesMatchWith transformer applied to `self` (a type, or a vector of types when its variable is variadic), the type
+  aliases looked through; ::unknown when the engine does not know the C++."
+  [p tf self]
+  (apply-transformer* tf (if (vector? self) (mapv #(resolve-alias p %) self) (resolve-alias p self))))
+
+(defn- apply-transformer*
   [tf self]
   (if (= tf :shaped-elements)
     (let [n (static-count (second self))] (if n (vec (repeat n (nth self 2))) ::unknown))
     (let [s (-> ^String tf .trim (.replace "::llvm::" "") (.replace "llvm::" "") (.replace "::mlir::" "") (.replace "mlir::" ""))]
       (cond
-        (= s "$_self") self
+        (or (= s "$_self") (= s "cast<Type>($_self)")) self
+        (= s "$_self[0]") (if (vector? self) (if (seq self) (first self) ::unknown) ::unknown)
+        (= s "SmallVector<Type, 2>(cast<RankedTensorType>($_self).getNumElements(), cast<RankedTensorType>($_self).getElementType())")
+        (if (and (seq? self) (= 'tensor (first self)))
+          (let [n (static-count (second self))] (if n (vec (repeat n (nth self 2))) ::unknown))
+          ::unknown)
+        (= s "getValAndBoolStructType($_self)")
+        (asm/parse-type-text (l/state "") (str "!llvm.struct<(" (pr/type-str self) ", i1)>"))
+        (re-matches #"IntegerType::get\(\$_self\.getContext\(\), \(cast<VectorType>\(\$_self\)\.getShape\(\)\[0\]\)\)" s)
+        (if (and (seq? self) (= 'vector (first self)) (integer? (first (second self)))) (symbol (str "i" (first (second self)))) ::unknown)
         (contains? #{"getI1SameShape($_self)" "::getI1SameShape($_self)"} s) (i1-same-shape self)
         (= s "getMatchingBoolType($_self)") (if (and (seq? self) (= 'vector (first self)))
                                               (if-let [n (static-count (second self))] (list 'vector [n] 'i1) ::unknown)
@@ -497,19 +524,35 @@
         (= s "TupleType::get($_ctxt, $_self)") (apply list 'tuple (if (vector? self) self [self]))
         :else ::unknown))))
 
-(defn- attr-type "Attribute::getType of a typed attribute's form, or nil." [a]
-  (when (seq? a)
+(defn- attr-type
+  "Attribute::getType of a typed attribute's form (an integer written without its type i64, a float f64, a bool i1, a
+  dialect attribute its trailing `: T`), or nil."
+  [a]
+  (cond
+    (boolean? a) 'i1
+    (seq? a)
     (case (first a)
-      (int float) (when (> (count a) 2) (nth a 2))
+      int (if (> (count a) 2) (nth a 2) 'i64)
+      float (if (> (count a) 2) (nth a 2) 'f64)
       str (nth a 2)
       (dense dense-resource) (nth a 2)
       sparse (nth a 3)
       dense-typed (second a)
-      nil)))
+      dialect-attr (when (> (count a) 4) (nth a 4))
+      opaque-attr (when (> (count a) 3) (nth a 3))
+      nil)
+    :else nil))
 
 (defn- cpp-literal ^String [^String v] (.trim v))
 
 (defn- enum-case-by-symbol [enum ^String sym] (first (filter #(= sym (:symbol %)) (:cases enum))))
+
+(def ^:private enum-def-formats
+  "An EnumAttr's text from its def's assembly format (AttrOrTypeFormatGen's print, the dialect symbol pretty when
+  AsmPrinter's isDialectSymbolSimpleEnoughForPrettyForm allows): the value's string S."
+  {"`<` $value `>`" (fn [d m s] (str "#" d "." m "<" s ">"))
+   "$value" (fn [d m s] (str "#" d "<" m " " s ">"))
+   "`(` $value `)`" (fn [d m s] (str "#" d "<" m "(" s ")>"))})
 
 (defn- enum-attr-def "The EnumAttr's AttrDef of the constraint key `k` and its enum, [def enum], or nil." [^String k]
   (when-let [d (get (:defs @tables) k)]
@@ -558,11 +601,15 @@
         (when (and (.startsWith dv "{") (.endsWith dv "}"))
           (let [xs (remove empty? (map #(.trim ^String %) (.split (subs dv 1 (dec (count dv))) ",")))]
             (str "[" (apply str (interpose ", " (map #(str % " : i" w) xs))) "]"))))
+      (when-let [[_ cls] (re-matches #"([\w:]+)::get\(\$_builder\.getContext\(\)\)" cb)]
+        ;; an attribute without parameters (ub.poison's #ub.poison)
+        (let [e (class-entry cls)]
+          (when (and e (= :attr (:kind e)) (:mnemonic e) (empty? (:parameters e))) (str "#" (:dialect e) "." (:mnemonic e)))))
       (when (re-matches #"[\w:]+Attr::get\(\$_builder\.getContext\(\), \$0\)" cb)
-        (let [base (or (:base-attr c) (:key c))]
+        (let [base (root-base (or (:base-attr c) (:key c)))]
           (or (when-let [[d e] (enum-attr-def base)]
-                (when (= "`<` $value `>`" (.trim (str (:assembly-format d))))
-                  (when-let [s (enum-value-text e dv)] (str "#" (:dialect d) "." (:mnemonic d) "<" s ">"))))
+                (when-let [f (enum-def-formats (.trim (str (:assembly-format d))))]
+                  (when-let [s (enum-value-text e dv)] (f (:dialect d) (:mnemonic d) s))))
               (when-let [e (get (:enums @tables) base)]
                 (let [vt (build-type (str (:builder-call (asm/constraint (or (:value-type c) (:value-type (asm/constraint base)) "")))))
                       n (enum-cpp-value e dv)]
@@ -992,13 +1039,13 @@
     (:attr r) (let [t (attr-type (env-get env [:attr (:attr r)]))]
                 (when-not t (refuse p (str "the type of the attribute " (:attr r))))
                 (if (:tf r)
-                  (let [x (apply-transformer (:tf r) t)] (if (= x ::unknown) (refuse p (str "the transformer " (:tf r))) x))
+                  (let [x (apply-transformer p (:tf r) t)] (if (= x ::unknown) (refuse p (str "the transformer " (:tf r))) x))
                   t))
     :else (let [ts (vec (env-list env [:types (:var r)]))
                 self (if (:variadic r) ts (first ts))]
             (when (and (not (:variadic r)) (nil? self)) (refuse p (str "the type of " (:var r) " (absent)")))
             (if (:tf r)
-              (let [x (apply-transformer (:tf r) self)] (if (= x ::unknown) (refuse p (str "the transformer " (:tf r))) x))
+              (let [x (apply-transformer p (:tf r) self)] (if (= x ::unknown) (refuse p (str "the transformer " (:tf r))) x))
               self))))
 
 (defn- as-types [t] (if (vector? t) t [t]))

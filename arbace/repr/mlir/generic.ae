@@ -32,14 +32,16 @@
   ([st] (ssa-use st true))
   ([st allow-result-number]
   (when-not (l/is? st :percent) (l/wrong-token! st "expected SSA operand"))
-  (let [n (l/spelling st)]
+  (let [n (l/spelling st) at {:mlir/at (l/tstart st)}]
     (l/consume! st)
-    (if (and allow-result-number (l/is? st :hash))
+    (when (and (not allow-result-number) (l/is? st :hash))
+      (l/fail! st "result number not allowed in argument list"))
+    (if (l/is? st :hash)
       (let [d (subs (l/spelling st) 1)]
         (when-not (re-matches #"[0-9]+" d) (l/fail! st "invalid SSA value result number"))
         (l/consume! st)
-        (symbol (str n "#" (Long/parseLong d))))
-      (symbol n)))))
+        (with-meta (symbol (str n "#" (Long/parseLong d))) at))
+      (with-meta (symbol n) at)))))
 
 (defn parse-trailing-loc
   "OperationParser::parseTrailingLocationSpecifier: the location after `loc(`, or nil when no `loc` follows."
@@ -101,6 +103,7 @@
   "OperationParser::parseGenericOperation and parseGenericOperationAfterOpName, from the name (a string token)."
   [st results ^long start ^long depth]
   (let [s (l/text st)
+        name-loc (l/tstart st)
         nm (l/string-value s (l/tstart st) (l/tend st))]
     (when (= "" nm) (l/fail! st "empty operation name is invalid"))
     (when (>= (.indexOf nm "\u0000") 0) (l/fail! st "null character not allowed in operation name"))
@@ -144,13 +147,15 @@
       (let [lc (parse-trailing-loc st)
             [rs close] regions]
         (if rs (l/push-item! st close (l/prev-end st)) (l/push-item! st start (l/prev-end st)))
-        (apply list (cond-> ['op (vec results) (name-form nm) operands]
-                      succ (conj :succ succ)
-                      props (conj :props props)
-                      rs (conj :regions rs)
-                      (seq attrs) (conj :attrs attrs)
-                      true (conj :type t)
-                      lc (conj :loc lc)))))))
+        (with-meta
+          (apply list (cond-> ['op (vec results) (name-form nm) operands]
+                        succ (conj :succ succ)
+                        props (conj :props props)
+                        rs (conj :regions rs)
+                        (seq attrs) (conj :attrs attrs)
+                        true (conj :type t)
+                        lc (conj :loc lc)))
+          {:mlir/at name-loc})))))
 
 (defn parse-operation
   "OperationParser::parseOperation: the result list, then a generic operation; a custom one throws {:mlir/custom ...}."
@@ -160,7 +165,7 @@
                   (let [rs (l/comma-list st nil nil ""
                                          (fn []
                                            (when-not (l/is? st :percent) (l/wrong-token! st "expected valid ssa identifier"))
-                                           (let [n (l/spelling st)]
+                                           (let [n (l/spelling st) at {:mlir/at (l/tstart st)}]
                                              (l/consume! st)
                                              (if (l/consume-if! st :colon)
                                                (do (when-not (l/is? st :int) (l/wrong-token! st "expected integer number of results"))
@@ -168,8 +173,8 @@
                                                      (when (or (nil? v) (zero? (.signum ^java.math.BigInteger v)) (> (.bitLength ^java.math.BigInteger v) 63))
                                                        (l/fail! st "expected named operation to have at least 1 result"))
                                                      (l/consume! st)
-                                                     (if (= 1 (.longValue ^java.math.BigInteger v)) (symbol n) (symbol (str n ":" v)))))
-                                               (symbol n)))))]
+                                                     (with-meta (if (= 1 (.longValue ^java.math.BigInteger v)) (symbol n) (symbol (str n ":" v))) at)))
+                                               (with-meta (symbol n) at)))))]
                     (l/expect! st :equal "expected '=' after SSA name")
                     rs))]
     (case (l/kind st)
