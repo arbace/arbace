@@ -326,12 +326,13 @@
       (spit (str work "/aot-runs.tsv")
             (apply str
                    (for [c (read-controls aot-controls-path)
-                         :when (#{:m2g-swap :m2g-mutate :m2g-uncompiled} (:kind c))
+                         :when (#{:m2g-swap :m2g-mutate :m2g-flags :m2g-uncompiled} (:kind c))
                          :let [[x r] (by-id (:subject c))]
                          :when (and x (= :read (:read x)))
                          :let [opts (case (:kind c)
                                       :m2g-swap ["--swap" (str (:op c) "=" (:other c))]
                                       :m2g-mutate ["--mutate" (:op c) (pr-str (:from c)) (pr-str (:to c))]
+                                      :m2g-flags (vec (:flags c))
                                       :m2g-uncompiled ["--interpreter"])]]
                      (str "control:" (:id c) "\t" (:name x) "\t" (count opts) "\t" (str/join "\t" opts) "\t"
                           (str/join "\t" (driver-args r (str work "/gen/" (:name x) ".rv.tsv"))) "\n"))))))
@@ -757,7 +758,7 @@
                (for [c controls
                      :when (#{:positive :swap-check :break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate} (:kind c))
                      :let [[x r] (by-id (:subject c))]]
-                 (if-not (and x (= :read (:read x)))
+                 (if-not (and x (= :read (:read x)) (or (not= :swap-check (:kind c)) (by-id (:other c))))
                    [(str "eval:" (:id c)) :left "its subject is not in this run"]
                    (case (:kind c)
                      :positive (let [[o e cd] (outs "aot" (:subject c))
@@ -777,15 +778,16 @@
                    [(:id c) :left "its subject is not in this run"]
                    (let [file (src-path src (:file x))]
                      (case (:kind c)
-                       (:m2g-swap :m2g-mutate)
+                       (:m2g-swap :m2g-mutate :m2g-flags)
                        (let [[o e cd st] (outs "aot" (str "control:" (:id c)))
                              v (first (judge-run r file o e cd))
-                             op-ok (and st (= 1 (:attached st)) (not (contains? (:own st) (:op c))))]
+                             op-ok (and st (= 1 (:attached st)) (or (nil? (:op c)) (not (contains? (:own st) (:op c)))))]
                          [(:id c) (if (and (= :fail v) op-ok) :ok :wrong)
-                          (str (if (= :m2g-swap (:kind c))
-                                 (str "a program with " (:op c) " running " (:other c) "'s case")
-                                 (str "a program with " (:op c) "'s case's " (pr-str (:from c)) " made " (pr-str (:to c))))
-                               ": " (name v) (when-not op-ok " (the op did not run compiled)"))])
+                          (str (case (:kind c)
+                                 :m2g-swap (str "a program with " (:op c) " running " (:other c) "'s case")
+                                 :m2g-mutate (str "a program with " (:op c) "'s case's " (pr-str (:from c)) " made " (pr-str (:to c)))
+                                 :m2g-flags (str "a program written with m2g's " (str/join " " (:flags c))))
+                               ": " (name v) (when-not op-ok " (not compiled)"))])
                        :m2g-uncompiled
                        (let [v (first (aot-verdict r file (outs "aot" (str "control:" (:id c))) (outs "out" (:subject c))))]
                          [(:id c) (if (= :fail v) :ok :wrong) (str "the subject run by the interpreter, judged as an AOT run: " (name v))])
