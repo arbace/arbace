@@ -1,0 +1,138 @@
+(ns arbace.repr.mlir.ops.tosa
+  "TOSA's C++ custom syntax the parse-and-print files use (ML7's print cell, queue 633 track P; doc/mlir/OPS-P.md): hand ports
+  at llvmorg-23.1.5 of mlir/lib/Dialect/Tosa/IR/TosaOps.cpp's IfOp::parse and print (printInitializationList) and
+  parseVariableOpTypeOrInitialValue and printVariableOpTypeOrInitialValue (getShapeAndElementType), over the custom-syntax API
+  of arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it registers them. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; tosa.cond_if
+
+(defn- print-initialization-list
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: printInitializationList
+  [q block-args initializers ^String prefix]
+  (when (seq initializers)
+    (a/print-string q (str prefix "("))
+    (doseq [[i [arg init]] (map-indexed vector (map vector block-args initializers))]
+      (when (pos? i) (a/print-string q ", "))
+      (a/print-operand q arg)
+      (a/print-string q " = ")
+      (a/print-operand q init))
+    (a/print-string q ")")))
+
+(defn- parse-if
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: IfOp::parse ("parse and print of IfOp refer to the implementation of SCF
+  ;; dialect"); the assignment list's left-hand sides are read and dropped (the regions are parsed with no arguments: the
+  ;; text's ^bb0 names them)
+  [p state]
+  (let [cond (a/parse-operand p)
+        ;; Parse the optional block arguments
+        assignments (a/parse-optional-assignment-list p)
+        operands (mapv second assignments)]
+    ;; Parse a colon.
+    (when-not (a/parse-optional-colon p)
+      (c/emit-error! p (a/get-current-location p) "expected type for condition operand"))
+    ;; Parse the type of the condition operand
+    (let [cond-type (a/parse-type p)]
+      ;; Resolve operand with provided type
+      (a/resolve-operand p cond cond-type state))
+    ;; Parse optional block arg types
+    (if (some? assignments)
+      (let [loc (a/get-current-location p)
+            function-type (a/parse-type p)]
+        (when-not (c/fn-type? function-type)
+          (c/emit-error! p loc "expected list of types for block arguments followed by arrow type and list of return types"))
+        (a/add-types! state (c/fn-results function-type))
+        (when (not= (count (c/fn-inputs function-type)) (count operands))
+          (c/emit-error! p (a/get-current-location p)
+                         (str "expected as many input types as operands (expected " (count operands) " got "
+                              (count (c/fn-inputs function-type)) ")")))
+        ;; Resolve input operands.
+        (a/resolve-operands p operands (vec (c/fn-inputs function-type)) (a/get-current-location p) state))
+      ;; Parse optional results type list.
+      (a/add-types! state (a/parse-optional-arrow-type-list p)))
+    ;; Parse the 'then' region.
+    (a/add-region! state (a/parse-region p []))
+    ;; If we find an 'else' keyword then parse the 'else' region.
+    (a/add-region! state (if (a/parse-optional-keyword p "else") (a/parse-region p []) c/empty-region))
+    ;; Parse the optional attribute list.
+    (a/add-attributes! state (a/parse-optional-attr-dict p))))
+
+(defn- print-if
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: IfOp::print
+  [q op]
+  (let [[cond & inputs] (a/op-operands op)
+        [cond-type & input-types] (a/op-operand-types op)
+        [then-graph else-graph] (a/op-regions op)]
+    (a/print-string q " ")
+    (a/print-operand q cond)
+    (print-initialization-list q (mapv first (c/entry-block-args then-graph)) inputs " ")
+    (a/print-string q " : ")
+    (a/print-type q cond-type)
+    (when (seq inputs)
+      (a/print-string q " (")
+      (a/print-string q (apply str (interpose ", " (map a/type-text input-types))))
+      (a/print-string q ")"))
+    ;; printArrowTypeList's ` -> ` (asm's print-arrow-type-list starts at `->`)
+    (a/print-string q " ")
+    (a/print-arrow-type-list q (a/op-result-types op))
+    (a/print-string q " ")
+    (a/print-region q then-graph)
+    ;; Print the 'else' regions if it exists and has a block.
+    (when-not (c/region-empty? else-graph)
+      (a/print-string q " else ")
+      (a/print-region q else-graph))
+    (a/print-optional-attr-dict q (a/op-attrs op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<VariableOpTypeOrInitialValue>($var_shape, $type, $initial_value) (tosa.variable)
+
+(defn- index-tensor-attr
+  "Builder::getIndexTensorAttr(values): `dense<...> : tensor<Nxindex>` as the reader holds it (a splat when all are equal,
+  `dense<>` when there are none)."
+  [xs]
+  (let [t (list 'tensor [(count xs)] 'index)]
+    (if (empty? xs) (list 'dense nil t) (c/dense-int-elements t (mapv long xs)))))
+
+(defn- shape-and-element-type
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: getShapeAndElementType (convertFromMlirShape: a dynamic dimension -1)
+  [p t]
+  (cond
+    (not (c/shaped-type? t)) (c/emit-error! p (a/get-current-location p) "expected shaped type")
+    (nil? (c/shape t)) (c/emit-error! p (a/get-current-location p) "expected ranked type")
+    :else [(index-tensor-attr (mapv #(if (= '? %) -1 %) (c/shape t))) (c/element-type t)]))
+
+(defn- parse-variable-op-type-or-initial-value
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: parseVariableOpTypeOrInitialValue
+  [p & _]
+  (if (a/parse-optional-equal p)
+    (let [initial-value (a/parse-attribute p)
+          t (try (b/typed-attr-type initial-value) (catch Exception _ nil))]
+      (when-not t (c/emit-error! p (a/get-current-location p) "expected Typed attr"))
+      (let [[var-shape elt] (shape-and-element-type p t)] [var-shape elt initial-value]))
+    (do (when-not (a/parse-optional-colon p) (c/emit-error! p (a/get-current-location p) "expected type after colon"))
+        (let [[var-shape elt] (shape-and-element-type p (a/parse-type p))] [var-shape elt nil]))))
+
+(defn- print-variable-op-type-or-initial-value
+  ;; mlir/lib/Dialect/Tosa/IR/TosaOps.cpp: printVariableOpTypeOrInitialValue (convertToMlirShape: -1 a dynamic dimension)
+  [q _op var-shape elt initial-value]
+  (let [typed (and (some? initial-value) (try (b/typed-attr-type initial-value) (catch Exception _ nil)))]
+    (when-not typed
+      (let [dims (mapv #(if (= -1 (long %)) '? %) (c/dense-elements-values var-shape (first (second (last var-shape)))))]
+        (a/print-string q ": ")
+        (a/print-type q (list 'tensor (mapv (fn [d] (if (number? d) (long d) d)) dims) elt))))
+    (when (some? initial-value)
+      (when-not typed (a/print-string q " "))
+      (a/print-string q "= ")
+      (a/print-attribute q initial-value))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(a/register-op! "tosa.cond_if" {:parse parse-if :print print-if})
+(a/register-directive! "tosa.VariableOpTypeOrInitialValue"
+                       {:parse parse-variable-op-type-or-initial-value :print print-variable-op-type-or-initial-value})
