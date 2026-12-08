@@ -228,3 +228,7 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
   (the format engine sets it) adds to a registered op's `:props` each non-optional DefaultValuedAttr and each property the text left
   out; the op form's metadata `:mlir/populated` lists the keys added (absent when none). Mode :full prints the op as written through
   the layer's item text.
+- `state->op` follows Operation::setAttrs: the duplicate check (`attribute 'X' occurs more than once in the attribute list`) is over the
+  attributes alone (Parser.cpp:1659), an inherent attribute the attribute dictionary writes overrides the property a parser set, and
+  the segment sizes' setInherentAttr ignores an array of another length than the properties' (omp.target's 14 sizes of 15,
+  Dialect/OpenMP/ops.mlir:2417), the computed sizes staying.

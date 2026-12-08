@@ -683,11 +683,26 @@
         attrs (vec (st-list state "attrs"))
         props (vec (st-list state "props"))
         seen (java.util.HashSet.)]
-    (doseq [[k] (concat props attrs)]
+    ;; Parser.cpp:1659: opState.attributes.findDuplicate(), the attributes alone: an inherent attribute the attribute
+    ;; dictionary writes beside the properties a parser set (the segment sizes) is no duplicate, its value wins
+    ;; (Operation::setAttrs' setInherentAttr; pm below)
+    (doseq [[k] attrs]
       (when-not (.add seen k)
         (l/fail! p (str "attribute '" k "' occurs more than once in the attribute list") name-loc)))
     (let [inh (if def (inherent-attr-names def) #{})
-          pm (into {} (map (fn [[k v]] [(key-of k) v])) (concat props (filter (fn [[k]] (inh k)) attrs)))
+          pm (into {} (map (fn [[k v]] [(key-of k) v])) props)
+          ;; Operation::setAttrs: an inherent attribute of the dictionary set through setInherentAttr over the properties
+          ;; the parser set; the segment sizes' setInherentAttr ignores an array that is no DenseI32ArrayAttr of the
+          ;; properties' length (OpDefinitionsGen's genPropertiesSupport), so the computed sizes stay (queue 633, D2)
+          pm (reduce (fn [pm [k v]]
+                       (let [kk (key-of k) cur (get pm kk)
+                             n-of (fn [a] (when (and (seq? a) (= 'array (first a)) (= 'i32 (second a)) (vector? (nth a 2 nil)))
+                                            (count (nth a 2))))]
+                         (if (and cur (#{"operandSegmentSizes" "resultSegmentSizes"} k)
+                                  (not (and (n-of v) (= (n-of v) (n-of cur)))))
+                           pm
+                           (assoc pm kk v))))
+                     pm (filter (fn [[k]] (inh k)) attrs))
           am (into {} (map (fn [[k v]] [(key-of k) v])) (remove (fn [[k]] (inh k)) attrs))
           pm (if-let [f (and def @default-populator)]
                (let [[pm2 missing] (f def pm)]

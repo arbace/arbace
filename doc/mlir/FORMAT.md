@@ -104,6 +104,12 @@ the same forms: `llvm.getelementptr inbounds|nuw %p[1]` holds `noWrapFlags = 7 :
 
 **The canonical judge** compares properties as read (DECISION 633-D3, withdrawn).
 
+**Operation::setAttrs.** An inherent attribute written in the attribute dictionary goes to the properties over what the parser
+set (setInherentAttr), with no duplicate error (MLIR checks the attributes alone, Parser.cpp:1659); the segment sizes'
+setInherentAttr ignores an array of another length than the properties', so `omp.target ... {operandSegmentSizes = array<i32:
+0,0,3,0,0,0,0,0,0,0,0,0,0,0>}` (14 sizes of 15, Dialect/OpenMP/ops.mlir:2417) keeps the computed sizes (cases
+`segment-sizes-other-length`, `segment-sizes-same-length`).
+
 **inferReturnTypes.** `ops/infer.ae` ports ShuffleOp::inferReturnTypes (the mask's length, at least 1, then v1's trailing
 dimensions, its element type; `expected vector type` when v1 is not a vector) and DeallocOp::inferReturnTypes (an `i1` per
 retained memref, the third operand segment); a v1 given by a type alias is refused.
@@ -214,7 +220,7 @@ controls: a property's printer forced wrong three ways (NamedEnumProp's mnemonic
 IntProp printed plus one; must fail) and itself (must hold), populateDefaultAttrs off for the properties and the three new defaults
 (must differ), a populated text's forms against the given one's, a wrong inferReturnTypes port twice (v1's type answered) and the port
 itself, the generic read's defaults off twice, the populated generic op printed as written (holds) and without its layer (must
-differ). 34 canonical, 15 generic, 18 errors, 34 controls: 101 ok. asm-test adds five cases of empty regions (`{}` an op's printer
+differ). With the two segment sizes' cases, 35 canonical, 16 generic, 18 errors, 34 controls: 103 ok. asm-test adds five cases of empty regions (`{}` an op's printer
 leaves out, written on one line and two, absent, with a block, printed) and a control (the empty region's forms printed with the
 bodiless text's layer must not give the braces): 69 ok.
 
@@ -232,6 +238,14 @@ bodiless text's layer must not give the braces): 69 ok.
 | D2 whole (also the empty regions, the AttrDef defaults, the generic read's defaults) on `235bb4fa0` | 7,410 | 9 | 426 | 2 | 1,496 |
 | `mlir2-1208` at `f841552a7` (E1b merged) | 8,415 | 11 | 422 | 0 | 495 |
 | D2 whole with `f841552a7` merged (`8fa434475`) | 8,809 | 11 | 435 | 1 | 87 |
+| `mlir2-1208` at `1a673549a` (E2b, L, N merged), the coordinator's figure | 8,417 | | | | |
+| D2 whole with `1a673549a` merged (the setInherentAttr rule too) | 8,811 | 9 | 435 | 1 | 87 |
+
+With `1a673549a` merged, E2b's print check (`bin/repr-mlir print-check`) goes from 95 to 102 of 184 files (Bufferization/ops,
+LLVMIR's alias, dynamic-gep-index, indirectbr, opaque-ptr and tbaa-roundtrip, IR/core-ops); of the 14 rows that differ from its
+record the other 7 now stop later, three of them unclassed and none D's: LLVMIR/debuginfo.mlir:63 (F's `#llvm.di_derived_type`
+prints `flags = "Zero"`, MLIR elides it), OpenMP/cli-canonical_loop.mlir:8 (omp.canonical_loop's induction variable is named
+`%iv` by its OpAsmOpInterface, the printer's), and E1's vector.contract.
 
 D2's rows: the format engine's refusals 368 -> 32 on `235bb4fa0` and 452 -> 39 with E1b. The read errors the sections expect gain
 13 (IR/enum-attr-invalid.mlir's seven, Dialect/LLVMIR/invalid.mlir's three of llvm.getelementptr, IR/invalid-custom-print-parse.mlir's
