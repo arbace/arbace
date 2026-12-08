@@ -2149,6 +2149,17 @@ covers what.
   `test/mlir/preds-results.edn` and `test/mlir/controls-preds.edn` hold the predicates' C++ text from `mlir/ods.edn`: these five
   are under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/preds-values.mlir` is
   Arbace's own.
+- `arbace/repr/mlir/affine_simplify.ae` (`arbace.repr.mlir.affine-simplify`, MLIR's crop, doc/mlir/AFFINE.md; queue 633,
+  track K's follow-up): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s
+  `:llvmorg-23.1.5`), function for function, each citing its file and line: `mlir/lib/IR/AffineExpr.cpp` (the constructors'
+  simplification, `simplifyAffineExpr`, `simplifySemiAffine`, the flat forms), `mlir/include/mlir/IR/AffineExprVisitor.h`
+  (`SimpleAffineExprFlattener`), `mlir/lib/IR/AffineMap.cpp` (`isIdentity`, `simplifyAffineMap`), `mlir/lib/IR/AsmPrinter.cpp`
+  (the print of an expression, a map and a set), `mlir/lib/IR/BuiltinAttributeInterfaces.cpp` (`getStridesAndOffset`,
+  `extractStrides`), `mlir/lib/IR/BuiltinTypes.cpp` (`makeCanonicalStridedLayoutExpr`) and `llvm/include/llvm/Support/MathExtras.h`
+  (`divideFloorSigned`, `divideCeilSigned`, `mod`, `AddOverflow`, `MulOverflow`); no code copied. `test/mlir/affine-units.edn`
+  restates `mlir/unittests/IR/AffineExprTest.cpp`'s assertions, and `test/mlir/controls-affine.edn` and
+  `test/mlir/affine-results.edn` quote the MLIR tests' CHECK lines and maps: these three are under the Apache License 2.0 with the
+  LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/affine_check.ae` is Arbace's own.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
