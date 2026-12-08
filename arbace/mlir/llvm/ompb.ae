@@ -1,0 +1,831 @@
+(ns arbace.mlir.llvm.ompb
+  "OpenMPIRBuilder for the omp dialect's translation (queue 633, track Q4; doc/mlir/TRANSLATE.md, \"Q4: OpenMP\"): ports at
+  llvmorg-23.1.5 of llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp's runtime functions (getOrCreateRuntimeFunction over
+  mlir/omp-runtime.edn, the table arbace.mlir.llvm.omp-kinds makes from OMPKinds.def; addAttributes with TargetLibraryInfo's
+  integer extensions by triple), source locations and idents (getOrCreateSrcLocStr, getOrCreateIdent: private unnamed globals,
+  numbered), getOrCreateThreadID, createBarrier, createFlush, createTaskwait, createTaskyield, createParallel with
+  hostParallelCallback, the finalization stack (FinalizationInfo::getFiniBB) and finalize(); and of
+  llvm/lib/Transforms/Utils/CodeExtractor.cpp's extractCodeRegion as finalize() calls it (aggregate arguments, one exit or none;
+  a region it would refuse to extract refused here).
+
+  The builder is arbace.mlir.llvm's: *insert*, *insert-before* and *cur-loc*, with arbace.mlir.llvm.cfg's insertion points. The
+  builder's state (the caches, the finalization stack, the regions to outline) is the module's :ompb."
+  (:require [arbace.string :as str]
+            [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
+            [arbace.mlir.llvm.cfg :as cfg]
+            [arbace.mlir.llvm.debug :as dbg]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The runtime's table
+
+(defn orefuse
+  "A refusal of the OpenMP translation's later work (its class in test/mlir/divergences-translate.edn: :openmp-stages)."
+  [msg]
+  (refuse (str "OpenMP: " msg)))
+
+(def ^:private the-table
+  (delay (let [f (java.io.File. (str (or (System/getenv "ARBACE_ROOT") ".") "/mlir/omp-runtime.edn"))]
+           (read-string (String. (java.nio.file.Files/readAllBytes (.toPath f)) java.nio.charset.StandardCharsets/UTF_8)))))
+
+(def ^:private by-name (delay (into {} (:functions @the-table))))
+(def ^:private struct-defs (delay (into {} (:structs @the-table))))
+
+(defn ident-flag "An OMP_IDENT_FLAG_* value by its name (KMPC, BARRIER_EXPL, ...)." ^long [nm]
+  (long (or (some (fn [[k v]] (when (= k nm) v)) (:ident-flags @the-table)) (fail (str "the ident flag " nm)))))
+
+(defn proc-bind-kind "omp::ProcBindKind's value by its name." ^long [nm]
+  (long (or (some (fn [[k v]] (when (= k nm) v)) (:proc-bind-kinds @the-table)) (fail (str "the proc_bind kind " nm)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The builder's state
+
+(defn- state [] (:ompb @l/*m*))
+(defn- swap-state! [f & args] (swap! l/*m* (fn [m] (apply update m :ompb f args))))
+
+(declare finalize!)
+
+(defn ensure!
+  "ModuleTranslation::getOpenMPBuilder: the builder made once per module (its configuration: no target device, the default
+  target address space the program's, the runtime calling convention C), its finalize() run after the module's functions."
+  []
+  (when-not (state)
+    (when (str/includes? (or (:triple @l/*m*) "") "spirv")
+      (orefuse "the OpenMP runtime calls of a SPIR-V module (the SPIR_FUNC calling convention)"))
+    (swap! l/*m* (fn [m] (-> m (assoc :ompb {:srclocs {} :idents {} :fini-stack [] :outlines [] :last-unique 0})
+                             (update :finalizers (fnil conj []) (fn [] (finalize!))))))))
+
+(defn target-device? [] (boolean (get-in @l/*m* [:omp :is-target-device])))
+
+(defn- dl-as ^long [k] (long (get ir/*dl* k 0)))
+(defn ptr-of "The pointer type of an address space." [as] (if (zero? (long as)) 'ptr (list 'ptr as)))
+(defn default-target-as ^long [] (dl-as :program-as))
+(defn alloca-as ^long [] (dl-as :alloca-as))
+
+(declare rt-type)
+
+(defn- named-struct!
+  "OpenMPIRBuilder::initializeTypes' struct type: StructType::getTypeByName, else created (registered when first used)."
+  [nm]
+  (let [sym (symbol (str "%" nm))]
+    (when-not (contains? @ir/*named-types* sym)
+      (let [d (or (get @struct-defs nm) (fail (str "the OpenMP struct type " nm)))
+            body (mapv rt-type (:fields d))]
+        (swap! ir/*named-types* #(-> % (assoc sym {:body body :packed (boolean (:packed d))})
+                                     (update :order (fnil conj []) sym)))))
+    sym))
+
+(defn rt-type
+  "A runtime type of the table as an LLVM type: :ptr the default target address space's pointer, :fnptr the program's, :size
+  the pointer-sized integer (DataLayout::getIntPtrType), [:array T N], [:struct NAME]."
+  [t]
+  (cond
+    (= t :ptr) (ptr-of (default-target-as))
+    (= t :fnptr) (ptr-of (dl-as :program-as))
+    (= t :size) (symbol (str "i" (ir/size-in-bits 'ptr)))
+    (vector? t) (case (first t)
+                  :array (list 'array (nth t 2) (rt-type (second t)))
+                  :struct (named-struct! (second t)))
+    :else t))
+
+;; TargetLibraryInfo::initExtensionsForTriple
+(defn- arch ^String [] (first (str/split (or (:triple @l/*m*) "") #"-")))
+
+(defn- ext-rules []
+  (let [a (arch)
+        ext? (or (#{"powerpc64" "ppc64" "powerpc64le" "ppc64le" "sparcv9" "sparc64" "s390x" "systemz"} a))
+        loong? (str/starts-with? a "loongarch")
+        mips? (str/starts-with? a "mips")
+        rv64? (= a "riscv64")]
+    {:ext-param ext? :ext-ret ext? :sext-param (or loong? mips? rv64?) :sext-ret (or loong? rv64?)}))
+
+(defn- add-attr-set
+  "addAttributes' addAttrSet: an extension attribute through getExtAttrForI32Param or Return, the rest added as they are."
+  [attrs aset param?]
+  (let [aset (if (and (= 1 (count aset)) (seq? (first aset)) (= :if-intptr-below-64 (ffirst aset)))
+               (if (< (ir/size-in-bits 'ptr) 64) (second (first aset)) [])
+               aset)
+        sext? (some #{:signext} aset)
+        zext? (some #{:zeroext} aset)]
+    (if (or sext? zext?)
+      (let [{:keys [ext-param ext-ret sext-param sext-ret]} (ext-rules)
+            [e s] (if param? [ext-param sext-param] [ext-ret sext-ret])
+            ak (cond e (if sext? :signext :zeroext) s :signext :else nil)]
+        (if ak (conj attrs ak) attrs))
+      (into attrs aset))))
+
+(defn- fn-type [e] (list 'fn (rt-type (:ret e)) (cond-> (mapv rt-type (:params e)) (:varargs e) (conj '&))))
+
+(defn runtime-function!
+  "getOrCreateRuntimeFunction: the module's function of the name, else an external declaration of the table's type (the
+  runtime calling convention, __kmpc_fork_call's and __kmpc_fork_teams' !callback, addAttributes' attributes) appended to the
+  module's functions. [callee function-type]."
+  [^String nm]
+  (ensure!)
+  (let [e (or (get @by-name nm) (fail (str "the OpenMP runtime function " nm)))
+        fty (fn-type e)]
+    (if (some #(= nm (:name @%)) (:functions @l/*m*))
+      [(or (l/lookup-global nm) (ir/c-global 'ptr nm)) fty]
+      (do
+        (when (l/lookup-global nm) (orefuse (str "the OpenMP runtime function " nm ", a global variable's name")))
+        (let [params (mapv rt-type (:params e))
+              n (count params)
+              rec {:kind :function :name nm :ret (rt-type (:ret e)) :params params :varargs (boolean (:varargs e))
+                   :linkage :external
+                   :fn-attrs (ir/attr-sort (:fn-attrs e))
+                   :ret-attrs (ir/attr-sort (add-attr-set [] (:ret-attrs e) false))
+                   :param-attrs (vec (for [i (range n)] (ir/attr-sort (add-attr-set [] (nth (:param-attrs e) i []) true))))
+                   :args (vec (for [t params] {:k :local :t t :id (Object.)}))
+                   :md (if (#{"__kmpc_fork_call" "__kmpc_fork_teams"} nm)
+                         [["!callback" (l/md-tuple [(l/md-tuple [(l/md-const (ir/c-int 'i64 2)) (l/md-const (ir/c-int 'i64 -1))
+                                                                 (l/md-const (ir/c-int 'i64 -1)) (l/md-const (ir/c-int 'i1 1))])])]]
+                         [])}
+              v (ir/c-global 'ptr nm)]
+          (swap! l/*m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name nm] v))))
+          [v fty])))))
+
+(defn runtime-call!
+  "createRuntimeFunctionCall: the call of the runtime function `nm` (its table's type) with `args`, named `vname` (nil: none),
+  in the runtime calling convention."
+  [nm args vname]
+  (let [[callee fty] (runtime-function! nm)]
+    (l/call-value! callee fty args (cond-> {} vname (assoc :name vname)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Instructions (IRBuilder's, at the builder's point)
+
+(defn alloca!
+  "IRBuilder::CreateAlloca(Ty, nullptr, Name): the alloca address space's, at the type's preferred alignment."
+  [t nm]
+  (let [as (alloca-as) al (ir/pref-align t)]
+    (l/emit! {:t (ptr-of as) :name nm :alloca {:t t :align al}
+              :form (fn [_] (apply list 'alloca t :align al (when (pos? as) [:addrspace as])))})))
+
+(defn load! "IRBuilder::CreateLoad(Ty, Ptr, Name): the type's ABI alignment." [t p nm]
+  (l/emit! {:t t :name nm :form (fn [w] (list 'load t (l/tv w p) :align (ir/abi-align t)))}))
+
+(defn store! "IRBuilder::CreateStore(Val, Ptr): the value's ABI alignment." [v p]
+  (l/emit! {:t 'void :void? true :form (fn [w] (list 'store (l/tv w v) (l/tv w p) :align (ir/abi-align (:t v))))}))
+
+(defn int-cast!
+  "IRBuilder::CreateIntCast(V, DestTy, isSigned): the value when it has the type, else trunc, sext or zext (folded for a constant)."
+  [v t signed?]
+  (let [w0 (long (ir/int-width (:t v))) w1 (long (ir/int-width t))]
+    (cond (= w0 w1) v
+          (> w0 w1) (l/cast! 'trunc v t)
+          :else (l/cast! (if signed? 'sext 'zext) v t))))
+
+(defn struct-gep!
+  "GetElementPtrInst::Create(StructTy, Ptr, {i32 0, i32 k}, Name): not inbounds."
+  [st p k nm]
+  (l/emit! {:t 'ptr :name nm
+            :form (fn [w] (list 'getelementptr st (l/tv w p) ['i32 ((:v w) (ir/c-int 'i32 0))] ['i32 ((:v w) (ir/c-int 'i32 k))]))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Source locations and idents
+
+(defn- utf8-count ^long [^String s] (alength (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))
+
+(defn- string-init
+  "ConstantDataArray::getString with the null terminator."
+  [^String s]
+  (let [bs (vec (.getBytes s java.nio.charset.StandardCharsets/UTF_8))]
+    (ir/c-array (list 'array (inc (count bs)) 'i8) (map #(ir/c-int 'i8 (long %)) (conj bs 0)))))
+
+(defn- next-unnamed!
+  "A new unnamed global's name: its slot (SlotTracker numbers the unnamed globals in their order, and only this builder makes
+  them)."
+  []
+  (when (some #(re-matches #"[0-9]+" (str %)) (keys (:by-name @l/*m*)))
+    (orefuse "a global named by a number beside the OpenMP builder's unnamed globals"))
+  (str (count (filter :unnamed (:globals @l/*m*)))))
+
+(defn- add-unnamed-global! [g]
+  (let [nm (next-unnamed!)]
+    (swap! l/*m* update :globals conj (merge {:kind :global :as (dl-as :globals-as) :unnamed true :name nm} g))
+    (ir/c-global (ptr-of (dl-as :globals-as)) nm)))
+
+(defn srcloc-str!
+  "getOrCreateSrcLocStr(LocStr): the cached constant, else a constant global of the module with that initializer, else
+  IRBuilder::CreateGlobalString's private unnamed_addr constant (align 1); [constant size]."
+  [^String s]
+  (ensure!)
+  (let [size (utf8-count s)]
+    (if-let [c (get-in (state) [:srclocs s])]
+      [c size]
+      (let [init (string-init s)
+            c (or (some (fn [g] (when (and (:constant g) (= init (:init g))) (ir/c-global (ptr-of (:as g)) (:name g))))
+                        (:globals @l/*m*))
+                  (add-unnamed-global! {:t (:t init) :linkage :private :unnamed-addr :unnamed_addr :constant true
+                                        :align (ir/pref-align 'i8) :init init}))]
+        (swap-state! assoc-in [:srclocs s] c)
+        [c size]))))
+
+(defn- di-scope-file
+  "DIScope::getFilename of a DILocation's scope."
+  [st scope]
+  (let [n (dbg/node st scope)
+        f (get-in n [:f :file])]
+    (if f (or (get-in (dbg/node st f) [:f :filename]) "") "")))
+
+(defn- di-subprogram-name
+  "DILocalScope::getSubprogram's name of a DILocation's scope."
+  [st scope]
+  (loop [s scope k 0]
+    (let [n (dbg/node st s)]
+      (cond (nil? n) ""
+            (= "DISubprogram" (:kind n)) (or (get-in n [:f :name]) "")
+            (> k 64) ""
+            :else (recur (get-in n [:f :scope]) (inc k))))))
+
+(defn srcloc!
+  "getOrCreateSrcLocStr(LocationDescription): the builder's debug location's ;file;function;line;column;; (the module's name
+  for an empty file, the function's for an empty subprogram name), else ;unknown;unknown;0;0;;."
+  []
+  (if-let [loc l/*cur-loc*]
+    (let [st @dbg/*dt*
+          f (:f loc)
+          file (let [x (di-scope-file st (:scope f))] (if (= "" x) "LLVMDialectModule" x))
+          func (let [x (di-subprogram-name st (:scope f))] (if (= "" x) (:name @l/*fn*) x))]
+      (srcloc-str! (str ";" file ";" func ";" (:line f) ";" (:column f 0) ";;")))
+    (srcloc-str! ";unknown;unknown;0;0;;")))
+
+(defn ident!
+  "getOrCreateIdent: the ident_t of the location, its flags (KMPC added) and reserve2 flags: cached, else a global of the module
+  with that initializer, else a private unnamed_addr constant (align 8)."
+  [[src size] flags reserve2]
+  (let [flags (bit-or (long flags) (ident-flag "KMPC"))
+        k [src flags reserve2]]
+    (or (get-in (state) [:idents k])
+        (let [st (rt-type [:struct "struct.ident_t"])
+              i32 #(ir/c-int 'i32 %)
+              init (ir/c-struct st [(i32 0) (i32 flags) (i32 reserve2) (i32 size) src])
+              c (or (last (keep (fn [g] (when (and (= st (:t g)) (= init (:init g))) (ir/c-global (ptr-of (:as g)) (:name g))))
+                                (:globals @l/*m*)))
+                    (add-unnamed-global! {:t st :linkage :private :unnamed-addr :unnamed_addr :constant true :align 8 :init init}))
+              c (if (= (:t c) (ptr-of (default-target-as))) c (orefuse "an ident_t global in another address space (an addrspacecast)"))]
+          (swap-state! assoc-in [:idents k] c)
+          c))))
+
+(defn thread-id!
+  "getOrCreateThreadID: __kmpc_global_thread_num(ident), named omp_global_thread_num."
+  [ident]
+  (runtime-call! "__kmpc_global_thread_num" [ident] "omp_global_thread_num"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The simple constructs
+
+(defn- last-fini-cancellable? [dk]
+  (let [s (:fini-stack (state))] (boolean (and (seq s) (:cancellable (peek s)) (= dk (:dk (peek s)))))))
+
+(defn create-barrier!
+  "createBarrier(Loc, Kind, ForceSimpleCall, CheckCancelFlag): the ident of the kind's barrier flags, the thread id, then
+  __kmpc_barrier (or, in a cancellable parallel region, __kmpc_cancel_barrier, its cancellation check refused)."
+  [kind force-simple? check-cancel?]
+  (let [flags (ident-flag (case kind :for "BARRIER_IMPL_FOR" :sections "BARRIER_IMPL_SECTIONS" :single "BARRIER_IMPL_SINGLE"
+                                :barrier "BARRIER_EXPL" "BARRIER_IMPL"))
+        src (srcloc!)
+        a (ident! src flags 0)
+        b (thread-id! (ident! src 0 0))
+        cancel? (and (not force-simple?) (last-fini-cancellable? :parallel))]
+    (when (and cancel? check-cancel?) (orefuse "a cancellation barrier's check (emitCancelationCheckImpl)"))
+    (runtime-call! (if cancel? "__kmpc_cancel_barrier" "__kmpc_barrier") [a b] nil)
+    (cfg/ip)))
+
+(defn create-flush! "createFlush: __kmpc_flush(ident)." []
+  (runtime-call! "__kmpc_flush" [(ident! (srcloc!) 0 0)] nil))
+
+(defn create-taskwait! "createTaskwait: __kmpc_omp_taskwait(ident, thread id)." []
+  (let [i (ident! (srcloc!) 0 0)]
+    (runtime-call! "__kmpc_omp_taskwait" [i (thread-id! i)] nil)))
+
+(defn create-taskyield! "createTaskyield: __kmpc_omp_taskyield(ident, thread id, i32 0)." []
+  (let [i (ident! (srcloc!) 0 0)]
+    (runtime-call! "__kmpc_omp_taskyield" [i (thread-id! i) (ir/c-int 'i32 0)] nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The finalization stack
+
+(defn push-fini! [fini dk cancellable?]
+  (swap-state! update :fini-stack conj {:fini fini :dk dk :cancellable (boolean cancellable?) :fini-bb (atom nil)}))
+
+(defn pop-fini! []
+  (let [top (peek (:fini-stack (state)))]
+    (swap-state! update :fini-stack pop)
+    top))
+
+(defn fini-bb!
+  "FinalizationInfo::getFiniBB: the finalization block, made once (\".fini\" at the end of the builder's function, FiniCB run at
+  its end under a guard)."
+  [fi]
+  (or @(:fini-bb fi)
+      (let [b (cfg/with-guard
+                (let [b (cfg/create-block! l/*fn* ".fini" nil)]
+                  (cfg/set-ip-end! b)
+                  ((:fini fi) (cfg/ip))
+                  b))]
+        (reset! (:fini-bb fi) b)
+        b)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Values: what a function's instructions use
+
+(defn- inst-index
+  "Each instruction's block in the function (by id)."
+  ^java.util.IdentityHashMap [fnrec]
+  (let [m (java.util.IdentityHashMap.)]
+    (doseq [b (:blocks @fnrec), r (:insts b)] (.put m (:id r) b))
+    m))
+
+(defn- arg? [fnrec v] (some #(identical? (:id v) (:id %)) (:args @fnrec)))
+
+(defn- block-set ^java.util.Set [blocks]
+  (let [s (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))]
+    (doseq [b blocks] (.add s (:id b)))
+    s))
+
+(defn- in-set? [^java.util.Set s b] (.contains s (:id b)))
+
+(defn- region-uses
+  "The uses of the value by the instructions of the blocks: [block id] of each user (one per instruction)."
+  [blocks v]
+  (for [b blocks, r (:insts b)
+        :when (not (:record r))
+        :when (some #(cfg/same? v %) (:operands (cfg/inst-info r)))]
+    [b (:id r)]))
+
+(defn- replace-uses! [uses old new]
+  (doseq [[b id] uses] (cfg/replace-uses-in! b id old new)))
+
+(defn- global-variable? [v]
+  (and (= :global (:k v)) (some #(= (:name v) (:name %)) (:globals @l/*m*))))
+
+(defn- ident-global? [v]
+  (and (global-variable? v)
+       (= (symbol "%struct.ident_t") (:t (first (filter #(= (:name v) (:name %)) (:globals @l/*m*)))))))
+
+(defn- find-inputs
+  "CodeExtractor::findInputsOutputs over the blocks: the values defined outside them (the function's arguments, its other
+  blocks' instructions; with `globals?` the global variables) their instructions use, in the order of use; the values defined
+  in them and used outside (the outputs) refused."
+  [fnrec blocks globals?]
+  (let [idx (inst-index fnrec)
+        bs (block-set blocks)
+        out (java.util.LinkedHashMap.)]
+    (doseq [b blocks, r (:insts b) :when (not (:record r))]
+      (doseq [v (:operands (cfg/inst-info r))]
+        (when (and (map? v)
+                   (or (and (= :local (:k v)) (not= 'label (:t v))
+                            (or (arg? fnrec v) (let [ob (.get idx (:id v))] (and ob (not (in-set? bs ob))))))
+                       (and globals? (global-variable? v))))
+          (.putIfAbsent out (if (= :local (:k v)) (:id v) [:global (:name v)]) v))))
+    ;; the outputs: a value of the blocks used by an instruction outside them
+    (let [defined (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))]
+      (doseq [b blocks, r (:insts b)] (.add defined (:id r)))
+      (doseq [b (:blocks @fnrec) :when (not (in-set? bs b)), r (:insts b) :when (not (:record r))]
+        (when (some #(and (map? %) (.contains defined (:id %))) (:operands (cfg/inst-info r)))
+          (orefuse "an OpenMP region whose values are used after it (CodeExtractor's outputs)"))))
+    (vec (.values out))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Outlining (OutlineInfo, CodeExtractor)
+
+(defn collect-blocks
+  "OutlineInfo::collectBlocks: from the entry block, a worklist (the last pushed first) over the successors, the exit block
+  excluded."
+  [entry exit]
+  (let [seen (block-set [entry exit])
+        out (java.util.ArrayList.)]
+    (loop [work [entry]]
+      (when (seq work)
+        (let [b (peek work) work (pop work)]
+          (.add out b)
+          (recur (reduce (fn [w s] (if (.contains seen (:id s)) w (do (.add seen (:id s)) (conj w s)))) work (cfg/successors b))))))
+    (vec out)))
+
+(def ^:private eh-heads '#{invoke landingpad catchswitch catchpad cleanuppad cleanupret catchret resume callbr})
+
+(defn- check-extractable!
+  "buildExtractionBlockSet's and isBlockValidForExtraction's checks the parallel regions could fail: refused rather than
+  outlined wrongly."
+  [fnrec blocks]
+  (let [bs (block-set blocks)]
+    (doseq [b blocks, r (:insts b) :when (not (:record r))]
+      (let [{:keys [head operands]} (cfg/inst-info r)]
+        (when (eh-heads head) (orefuse (str "an OpenMP region holding " head " (CodeExtractor's exception handling checks)")))
+        (when (some #(= :blockaddress (:k %)) operands) (orefuse "an OpenMP region using a blockaddress"))
+        (when (and (= 'call head)
+                   (some #{:musttail} (flatten (seq ((:form r) {:v (fn [_] 'x) :group (fn [_] 0) :md (fn [_] '!0) :mdop (fn [_] nil)})))))
+          (orefuse "an OpenMP region holding a musttail call"))))
+    (doseq [b (rest blocks), p (:preds b)]
+      (when-not (in-set? bs p) (orefuse "an OpenMP region entered other than at its first block (CodeExtractor)")))
+    (when (some (fn [[_ bid]] (some #(identical? bid (:id %)) blocks)) (:block-tags @l/*m*))
+      (orefuse "an OpenMP region whose block has its address taken"))
+    fnrec))
+
+(defn- alloca-info
+  "An alloca record's allocated type, alignment and whether it allocates an array (AllocaInst::isArrayAllocation); nil for
+  another instruction."
+  [r]
+  (or (:alloca r)
+      (let [form ((:form r) {:v identity :group (fn [_] 0) :md (fn [_] '!0) :mdop (fn [_] nil)})]
+        (when (= 'alloca (first form))
+          (let [xs (vec (rest form))
+                xs (if (= :inalloca (first xs)) (subvec xs 1) xs)
+                opts (apply hash-map (rest xs))
+                cnt (second (:count opts))]
+            {:t (first xs) :align (:align opts)
+             :array (boolean (and cnt (not (and (= :int (:k cnt)) (= 1 (long (:n cnt)))))))})))))
+
+(defn- pointer-alignment
+  "Value::getPointerAlignment of a value the outlined region takes: an alloca's alignment, an argument's align attribute, a
+  call's return alignment (the callee's), a load's !align; else 1."
+  [fnrec idx v]
+  (cond
+    (arg? fnrec v) (let [i (first (keep-indexed #(when (identical? (:id v) (:id %2)) %1) (:args @fnrec)))
+                         as (nth (:param-attrs @fnrec) i [])]
+                     (or (some #(when (and (seq? %) (= "align" (name (first %)))) (long (second %))) as)
+                         (when (some #(and (seq? %) (= "sret" (name (first %)))) as) (orefuse "an sret argument's alignment"))
+                         1))
+    :else (let [b (.get ^java.util.IdentityHashMap idx (:id v))
+                r (when b (cfg/record-of b (:id v)))]
+            (cond
+              (nil? r) 1
+              (alloca-info r) (long (:align (alloca-info r)))
+              (= 'call (:head (cfg/inst-info r))) (orefuse "the alignment of a call's result captured by an OpenMP region")
+              (= 'load (:head (cfg/inst-info r))) (if (some #(= "!align" (first %)) (:md r)) (orefuse "a load's !align") 1)
+              :else 1))))
+
+(def ^:private dropped-fn-attrs
+  "constructFunctionDeclaration's attributes not inherited."
+  #{:allocsize :builtin :convergent :jumptable :naked :nobuiltin :nomerge :noreturn :nosync :returns_twice :speculatable
+    :alignstack :willreturn :allockind :presplitcoroutine :memory :nofpclass :coro_only_destroy_when_complete :coro_elide_safe
+    :nodivergencesource :nocreateundeforpoison})
+
+(defn- attr-key [a] (cond (keyword? a) a (vector? a) [:string (first a)] :else (first a)))
+
+(defn- inherited-fn-attrs [fnrec]
+  (vec (remove (fn [a] (cond (vector? a) (= "thunk" (first a))
+                             :else (contains? dropped-fn-attrs (keyword (name (attr-key a))))))
+               (:fn-attrs @fnrec))))
+
+(defn- unique-function-name!
+  "Function::Create's name in the module: the name, else (taken) the name, a dot and the module symbol table's next count."
+  [^String nm]
+  (if-not (or (l/lookup-global nm) (some #(= nm (:name @%)) (:functions @l/*m*)))
+    nm
+    (loop []
+      (let [n (inc (long (:last-unique (state))))
+            c (str nm "." n)]
+        (swap-state! assoc :last-unique n)
+        (if (or (l/lookup-global c) (some #(= c (:name @%)) (:functions @l/*m*))) (recur) c)))))
+
+(defn- move-block!
+  "BasicBlock::removeFromParent of the block of `from`, then its insertion into `to` before `before` (nil: at the end): the
+  names of its instructions, then its own, leave from's symbol table and enter to's (renamed when taken)."
+  [from to b before]
+  (let [names (keep (fn [r] (when-let [n (l/value-name from (:id r))] [(:id r) n])) (:insts b))
+        bname (l/value-name from (:id b))]
+    (swap! from update :blocks (fn [bs] (vec (remove #(cfg/same? b %) bs))))
+    (doseq [[id _] names] (l/set-name! from id ""))
+    (when bname (l/set-name! from (:id b) ""))
+    (cfg/insert-block! to b before)
+    (doseq [[id n] names] (l/set-name! to id n))
+    (when bname (l/set-name! to (:id b) bname))))
+
+(defn- erase-block!
+  "BasicBlock::eraseFromParent: its terminator's uses of the successors dropped, the block and its names gone."
+  [fnrec b]
+  (doseq [r (vec (:insts b))] (l/set-name! fnrec (:id r) ""))
+  (when-let [t (cfg/terminator b)] (cfg/erase! b (:id t)))
+  (cfg/remove-block! fnrec b))
+
+(defn- post-dominators-of-entry
+  "The blocks properly post-dominating the function's entry (PostDominatorTree): with every block reaching a block without
+  successors, a block other than the entry that every path from the entry to such a block passes; a function with a block
+  that reaches none refused."
+  [fnrec]
+  (let [blocks (:blocks @fnrec)
+        entry (first blocks)
+        succ (into {} (map (fn [b] [(:id b) (cfg/successors b)]) blocks))
+        exits (filter #(empty? (succ (:id %))) blocks)
+        ;; reverse reachability from the exits
+        preds (reduce (fn [m b] (reduce (fn [m s] (update m (:id s) (fnil conj []) b)) m (succ (:id b)))) {} blocks)
+        reaches-exit (let [seen (block-set [])]
+                       (loop [work (vec exits)]
+                         (when (seq work)
+                           (let [b (peek work) work (pop work)]
+                             (if (.contains seen (:id b))
+                               (recur work)
+                               (do (.add seen (:id b)) (recur (into work (preds (:id b)))))))))
+                       seen)]
+    (when (some #(not (.contains reaches-exit (:id %))) blocks)
+      (orefuse "hoisting allocas in an outlined function with a block that reaches no exit (PostDominatorTree's roots)"))
+    (filter (fn [b]
+              (and (not (cfg/same? b entry))
+                   ;; without b, no exit reachable from the entry
+                   (let [seen (block-set [b])]
+                     (loop [work [entry]]
+                       (if-let [x (peek work)]
+                         (let [work (pop work)]
+                           (cond (.contains seen (:id x)) (recur work)
+                                 (empty? (succ (:id x))) false
+                                 :else (do (.add seen (:id x)) (recur (into work (succ (:id x)))))))
+                         true)))))
+            blocks)))
+
+(defn- hoist-non-entry-allocas!
+  "hoistNonEntryAllocasToEntryBlock: the non-array allocas of the blocks properly post-dominating the entry moved before the
+  entry's terminator."
+  [fnrec]
+  (let [blocks (:blocks @fnrec)
+        entry (first blocks)
+        any? (some (fn [b] (some #(alloca-info %) (:insts b))) (rest blocks))]
+    (when any?
+      (doseq [b (post-dominators-of-entry fnrec)]
+        (doseq [r (vec (:insts b)) :let [ai (alloca-info r)] :when (and ai (not (:array ai)))]
+          (cfg/move-inst! b (:id r) entry (cfg/term-id entry)))))))
+
+(defn- extract!
+  "CodeExtractor::extractCodeRegion (AggregateArgs, the allocation block `alloc-bb`, the suffix .omp_par) of the outline's
+  blocks: the new function and the replacing call. Inputs not excluded go through a struct of the allocation block; the
+  region's exits become exit stubs (one, or none and noreturn)."
+  [oi]
+  (let [old (:outer-fn oi)
+        blocks (collect-blocks (:entry oi) (:exit oi))
+        _ (check-extractable! old blocks)
+        bs (block-set blocks)
+        header (first blocks)]
+    ;; normalizeCFGForExtraction: no return in the region, no phi in the header
+    (doseq [b blocks] (when (= 'ret (:head (some-> (cfg/terminator b) cfg/inst-info))) (orefuse "an OpenMP region with a return")))
+    (when (some :phi (:insts header)) (orefuse "an OpenMP region whose entry has phis"))
+    ;; the assumes of the region erased
+    (doseq [b blocks, r (vec (:insts b)) :when (not (:record r))]
+      (when (and (= 'call (:head (cfg/inst-info r)))
+                 (= "llvm.assume" (:name (last (:operands (cfg/inst-info r))))))
+        (orefuse "an llvm.assume in an OpenMP region (CodeExtractor erases it)")))
+    (when (some (fn [b] (some (fn [r] (and (not (:record r))
+                                           (let [c (last (:operands (cfg/inst-info r)))]
+                                             (and (= 'call (:head (cfg/inst-info r))) (str/starts-with? (str (:name c)) "llvm.lifetime.")))))
+                              (:insts b)))
+                (:blocks @old))
+      (orefuse "lifetime markers around an OpenMP region (CodeExtractor's sinking)"))
+    (let [exits (cfg/distinct-blocks (for [b blocks, s (cfg/successors b) :when (not (in-set? bs s))] s))
+          _ (when (> (count exits) 1) (orefuse "an OpenMP region with more than one exit"))
+          _ (doseq [x exits] (when (some :phi (:insts x)) (orefuse "an OpenMP region whose exit has phis")))
+          inputs (find-inputs old blocks false)
+          idx (inst-index old)
+          excluded (:exclude oi)
+          excluded? (fn [v] (some #(cfg/same? v %) excluded))
+          scalars (filterv excluded? inputs)
+          structs (filterv (complement excluded?) inputs)
+          stype (when (seq structs) (apply list 'struct (map :t structs)))
+          ;; ReplIP: the first block after the header not in the region
+          repl-ip (loop [b header] (when b (if (in-set? bs b) (recur (cfg/next-block old b)) b)))
+          fname (unique-function-name! (str (:name @old) "." ".omp_par"))
+          params (cond-> (mapv :t scalars) stype (conj (ptr-of (alloca-as))))
+          args (vec (for [t params] {:k :local :t t :id (Object.)}))
+          nf (atom {:kind :function :name fname :ret 'void :params params :varargs false :linkage :internal
+                    :fn-attrs (inherited-fn-attrs old) :param-attrs (vec (repeat (count params) [])) :ret-attrs []
+                    :args args :blocks [] :personality (:personality @old)})]
+      (when (:varargs @old) (orefuse "an OpenMP region of a variadic function"))
+      (when (:sp @old) (orefuse "outlining an OpenMP region of a function with debug info (fixupDebugInfoPostExtraction)"))
+      ;; Function::Create appends the function; the arguments named after their inputs
+      (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name fname] (ir/c-global 'ptr fname)))))
+      (doseq [[a v] (map vector args scalars)]
+        (when-let [n (l/value-name old (:id v))] (l/set-name! nf (:id a) n)))
+      ;; emitFunctionBody
+      (let [root (cfg/create-block! nf "newFuncRoot" nil)
+            agg (when stype (peek args))
+            new-values (binding [l/*fn* nf l/*insert* root l/*insert-before* nil l/*cur-loc* nil]
+                         (let [k (atom -1)]
+                           (mapv (fn [v]
+                                   (if (excluded? v)
+                                     (nth args (.indexOf ^java.util.List (mapv :id scalars) (:id v)))
+                                     (let [i (swap! k inc)
+                                           nm (or (l/value-name old (:id v)) "")
+                                           g (struct-gep! stype agg i (str "gep_" nm))
+                                           ld (l/emit! {:t (:t v) :name (str "loadgep_" nm)
+                                                        :md (if (ir/ptr-type? (:t v))
+                                                              [["!align" (l/md-tuple [(l/md-const (ir/c-int 'i64 (pointer-alignment old idx v)))])]]
+                                                              [])
+                                                        :form (fn [w] (list 'load (:t v) (l/tv w g) :align (ir/abi-align (:t v))))})]
+                                       ld)))
+                                 inputs)))]
+        ;; moveCodeToFunction: the region's blocks after the root, in their order
+        (loop [bs* blocks after root]
+          (when-let [b (first bs*)]
+            (move-block! old nf b (cfg/next-block nf after))
+            (recur (rest bs*) b)))
+        ;; the inputs' uses in the region rewritten
+        (doseq [[v nv] (map vector inputs new-values)]
+          (replace-uses! (region-uses blocks v) v nv))
+        ;; the exit stubs
+        (let [stubs (into {} (for [x exits]
+                               (let [stub (cfg/create-block! nf (str (or (l/value-name old (:id x)) "") ".exitStub") nil)]
+                                 (binding [l/*fn* nf l/*insert* stub l/*insert-before* nil l/*cur-loc* nil]
+                                   (l/emit! {:t 'void :void? true :form (fn [_] '(ret void))}))
+                                 [(:id x) stub])))]
+          (doseq [b blocks :let [t (cfg/terminator b)] :when t]
+            (doseq [s (cfg/distinct-blocks (:succs (cfg/inst-info t))) :when (not (in-set? bs s))]
+              (cfg/replace-uses-in! b (:id t) s (stubs (:id s))))))
+        ;; the root's branch to the header
+        (binding [l/*fn* nf l/*cur-loc* nil] (cfg/with-ip [root nil] (cfg/emit-br! header false)))
+        (when (empty? exits)
+          (when-not (some #(#{'ret 'resume} (:head (some-> (cfg/terminator %) cfg/inst-info))) blocks)
+            (swap! nf update :fn-attrs #(ir/attr-sort (conj % :noreturn)))))
+        ;; emitReplacerCall: codeRepl before ReplIP, the struct allocated at the allocation block's first insertion point
+        (let [alloc-bb (:outer-alloc-bb oi)
+              repl (cfg/create-block! old "codeRepl" repl-ip)
+              call (binding [l/*fn* old l/*cur-loc* nil]
+                     (let [sarg (when stype
+                                  (cfg/with-ip [alloc-bb (cfg/first-non-phi-id alloc-bb)]
+                                    (binding [l/*cur-loc* nil]
+                                      (l/emit! {:t (ptr-of (alloca-as)) :name "structArg" :alloca {:t stype :align (ir/pref-align stype)}
+                                                :form (let [as (alloca-as) al (ir/pref-align stype)]
+                                                        (fn [_] (apply list 'alloca stype :align al (when (pos? as) [:addrspace as]))))}))))]
+                       (binding [l/*insert* repl l/*insert-before* nil]
+                         (doseq [[i v] (map-indexed vector structs)]
+                           (let [g (struct-gep! stype sarg i (str "gep_" (or (l/value-name old (:id v)) "")))]
+                             (store! v g)))
+                         (let [callee (ir/c-global 'ptr fname)
+                               fty (list 'fn 'void params)
+                               c (l/call-value! callee fty (cond-> (vec scalars) sarg (conj sarg)) {})]
+                           (case (count exits)
+                             0 (if (some #{:noreturn} (:fn-attrs @nf))
+                                 (cfg/emit-unreachable!)
+                                 (if (= 'void (:ret @old))
+                                   (l/emit! {:t 'void :void? true :form (fn [_] '(ret void))})
+                                   (orefuse "an OpenMP region without exits in a function returning a value")))
+                             1 (cfg/emit-br! (first exits) false))
+                           c))))]
+          ;; insertReplacerCall: the branches to the header from outside the region go to codeRepl
+          (doseq [b (:blocks @old) :let [t (cfg/terminator b)] :when t]
+            (when (some #(cfg/same? header %) (:succs (cfg/inst-info t)))
+              (cfg/replace-uses-in! b (:id t) header repl)))
+          {:fn nf :call call :call-block repl :inputs inputs})))))
+
+(defn- merge-artificial-entry!
+  "finalize()'s removal of the extractor's root: its instructions (but the branch) moved to the start of the region's entry,
+  the entry made the function's first block, the root erased."
+  [nf entry]
+  (let [root (first (:blocks @nf))]
+    (doseq [r (reverse (vec (:insts root))) :when (not (cfg/terminator? r))]
+      (cfg/move-inst! root (:id r) entry (cfg/first-non-phi-id entry)))
+    (swap! nf update :blocks (fn [bs] (into [entry] (remove #(cfg/same? entry %) bs))))
+    (erase-block! nf root)))
+
+(defn add-outline! [oi] (swap-state! update :outlines conj oi))
+
+(defn finalize!
+  "OpenMPIRBuilder::finalize(): each region to outline, in order, extracted (its function put after the outer one, the
+  extractor's root merged into the region's entry), its post-outline callback run, its non-entry allocas hoisted."
+  []
+  (when-let [ois (seq (:outlines (state)))]
+    (swap-state! assoc :outlines [])
+    (binding [l/*insert* nil l/*insert-before* nil l/*cur-loc* nil l/*fn* nil]
+      (doseq [oi ois]
+        (let [old (:outer-fn oi)
+              {nf :fn :as x} (extract! oi)]
+          ;; target-cpu and target-features are inherited already (string attributes)
+          (swap! l/*m* update :functions
+                 (fn [fs] (let [fs (vec (remove #(identical? % nf) fs))
+                                k (inc (long (.indexOf ^java.util.List fs old)))]
+                            (into (conj (subvec fs 0 k) nf) (subvec fs k)))))
+          (merge-artificial-entry! nf (:entry oi))
+          (when-let [cb (:post-outline oi)] (cb nf x))
+          (when (:fixup-allocas oi) (hoist-non-entry-allocas! nf)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; createParallel
+
+(defn- host-parallel-callback!
+  "hostParallelCallback: __kmpc_fork_call (or __kmpc_fork_call_if with the condition sign-extended or truncated to i32, a null
+  pointer for no captured value) before the outlined function's call, whose block is named omp_parallel; the outlined function's
+  noalias parameters and nounwind; the thread id stored into its local slot; the call and the modeling instructions erased."
+  [{:keys [outer-fn ident if-cond priv-tid priv-tid-addr to-be-deleted]} nf {:keys [call call-block]}]
+  (let [fname (if if-cond "__kmpc_fork_call_if" "__kmpc_fork_call")]
+    (runtime-function! fname)
+    (let [fr (first (filter #(= fname (:name @%)) (:functions @l/*m*)))]
+      (when-not (some #(= "!callback" (first %)) (:md @fr))
+        (swap! fr update :md (fnil conj [])
+               ["!callback" (l/md-tuple [(l/md-tuple [(l/md-const (ir/c-int 'i64 2)) (l/md-const (ir/c-int 'i64 -1))
+                                                      (l/md-const (ir/c-int 'i64 -1)) (l/md-const (ir/c-int 'i1 1))])])]))))
+  (swap! nf (fn [f] (-> f (update :param-attrs (fn [ps] (-> (vec ps)
+                                                            (update 0 #(ir/attr-sort (conj (vec %) :noalias)))
+                                                            (update 1 #(ir/attr-sort (conj (vec %) :noalias))))))
+                        (update :fn-attrs #(ir/attr-sort (conj (vec %) :nounwind))))))
+  (let [n-captured (- (count (:params @nf)) 2)
+        call-args (vec (drop 2 (let [info (cfg/inst-info (cfg/record-of call-block (:id call)))] (butlast (:operands info)))))]
+    (l/set-name! outer-fn (:id call-block) "omp_parallel")
+    (binding [l/*fn* outer-fn]
+      (cfg/with-ip [call-block (:id call)]
+        (let [args (cond-> [ident (ir/c-int 'i32 n-captured) (ir/c-global 'ptr (:name @nf))]
+                     if-cond (conj (let [w (long (ir/int-width (:t if-cond)))]
+                                     (cond (= w 32) if-cond (< w 32) (l/cast! 'sext if-cond 'i32) :else (l/cast! 'trunc if-cond 'i32))))
+                     true (into call-args)
+                     (and if-cond (zero? n-captured)) (conj (ir/c-null (ptr-of (default-target-as)))))]
+          (runtime-call! (if if-cond "__kmpc_fork_call_if" "__kmpc_fork_call") args nil))))
+    ;; the local thread id's slot initialized from the outlined function's first argument
+    (binding [l/*fn* nf]
+      (cfg/with-ip [(cfg/block-containing nf (:id priv-tid)) (:id priv-tid)]
+        (store! (load! 'i32 (first (:args @nf)) nil) priv-tid-addr)))
+    (cfg/erase! call-block (:id call))
+    (doseq [v to-be-deleted]
+      (let [[fr b] (or (some (fn [fr] (some (fn [b] (when (cfg/index-of b (:id v)) [fr b])) (:blocks @fr))) [outer-fn nf])
+                       (fail "an OpenMP modeling instruction not found"))]
+        (l/set-name! fr (:id v) "")
+        (cfg/erase! b (:id v))))))
+
+(defn create-parallel!
+  "createParallel(Loc, OuterAllocIP, OuterDeallocBlocks, BodyGenCB, PrivCB, FiniCB, IfCondition, NumThreads, ProcBind,
+  IsCancellable) on the host: the ident (and the thread id for num_threads or proc_bind), __kmpc_push_num_threads and
+  __kmpc_push_proc_bind, the modeling allocas tid.addr and zero.addr, the blocks omp.par.entry, omp.par.region,
+  omp.par.pre_finalize and omp.par.exit, the body by `body-gen` (alloca point, code point, exit block), the inputs privatized
+  (a non-pointer stored to a .reloaded slot and loaded back in the region; the thread id call replaced by the local one; the
+  rest through `priv`), the finalization block, the region registered for finalize(). The insertion point after the construct."
+  [{:keys [outer-alloc-ip dealloc-blocks body-gen priv fini if-cond num-threads proc-bind cancellable?]}]
+  (when (target-device?) (orefuse "createParallel on the target device (targetParallelCallback)"))
+  (let [outer-fn l/*fn*
+        src (srcloc!)
+        ident (ident! src 0 0)
+        proc-bind (or proc-bind "default")
+        tid (when (or num-threads (not= proc-bind "default")) (thread-id! ident))]
+    (when num-threads
+      (runtime-call! "__kmpc_push_num_threads" [ident tid (int-cast! num-threads 'i32 false)] nil))
+    (when (not= proc-bind "default")
+      (runtime-call! "__kmpc_push_proc_bind" [ident tid (ir/c-int 'i32 (proc-bind-kind proc-bind))] nil))
+    (let [insert-bb l/*insert*
+          outer-alloca-block (first outer-alloc-ip)
+          ;; the modeling allocas at the start of the alloca block (restoreIP, not guarded)
+          _ (cfg/restore-ip! [outer-alloca-block (cfg/first-id outer-alloca-block)])
+          tid-addr (alloca! 'i32 "tid.addr")
+          zero-addr (alloca! 'i32 "zero.addr")
+          ;; the artificial insertion point and the region's blocks
+          ui (binding [l/*insert* insert-bb l/*insert-before* nil] (cfg/emit-unreachable!))
+          entry-bb insert-bb
+          preg-entry (cfg/split-block! outer-fn entry-bb (:id ui) "omp.par.entry")
+          preg-body (cfg/split-block! outer-fn preg-entry (:id ui) "omp.par.region")
+          preg-prefini (cfg/split-block! outer-fn preg-body (:id ui) "omp.par.pre_finalize")
+          preg-exit (cfg/split-block! outer-fn preg-prefini (:id ui) "omp.par.exit")
+          fini-wrapper (fn [[b before :as ip]]
+                         (let [ip (if (nil? before)
+                                    (cfg/with-ip ip (let [br (cfg/emit-br! preg-exit true)] [l/*insert* (:id br)]))
+                                    ip)]
+                           (fini ip)))
+          _ (push-fini! fini-wrapper :parallel cancellable?)
+          ;; the privatization allocas in the outlined function's entry
+          _ (do (set! l/*insert* preg-entry) (set! l/*insert-before* (cfg/term-id preg-entry))
+                (set! l/*cur-loc* (cfg/dbg-loc (cfg/record-of preg-entry (cfg/term-id preg-entry)))))
+          inner-alloca-ip (cfg/ip)
+          priv-tid-addr (alloca! 'i32 "tid.addr.local")
+          priv-tid (load! 'i32 priv-tid-addr "tid")
+          tid-addr-use (load! 'i32 tid-addr "tid.addr.use")
+          zero-addr-use (load! 'i32 zero-addr "zero.addr.use")
+          to-be-deleted [tid-addr zero-addr tid-addr-use zero-addr-use]]
+      ;; the body
+      (body-gen inner-alloca-ip [preg-body (cfg/first-id preg-body)] preg-exit)
+      (let [oi {:outer-fn outer-fn :outer-alloc-bb outer-alloca-block :entry preg-entry :exit preg-exit
+                :fixup-allocas true :exclude [tid-addr zero-addr]
+                :ident ident :if-cond if-cond :priv-tid priv-tid :priv-tid-addr priv-tid-addr :to-be-deleted to-be-deleted}
+            blocks (collect-blocks preg-entry preg-exit)
+            _ (check-extractable! outer-fn blocks)
+            inputs (remove ident-global? (find-inputs outer-fn blocks true))
+            inner-ip (atom [(cfg/block-containing outer-fn (:id zero-addr-use)) (cfg/next-id (cfg/block-containing outer-fn (:id zero-addr-use)) (:id zero-addr-use))])
+            outer-ip [outer-alloca-block (cfg/first-non-phi-id outer-alloca-block)]]
+        (doseq [v inputs]
+          (when-not (or (cfg/same? v tid-addr) (cfg/same? v zero-addr))
+            (let [uses (region-uses blocks v)
+                  inner (if (ir/ptr-type? (:t v))
+                          v
+                          (cfg/with-guard
+                            (cfg/restore-ip! outer-ip)
+                            (let [p (alloca! (:t v) (str (or (l/value-name outer-fn (:id v)) "") ".reloaded"))]
+                              (cfg/restore-ip! [insert-bb (cfg/term-id insert-bb)])
+                              (store! v p)
+                              (cfg/restore-ip! @inner-ip)
+                              (load! (:t v) p nil))))
+                  tid-call? (when-let [b (and (= :local (:k v)) (some #(when (cfg/index-of % (:id v)) %) (:blocks @outer-fn)))]
+                              (let [info (cfg/inst-info (cfg/record-of b (:id v)))]
+                                (and (= 'call (:head info)) (= "__kmpc_global_thread_num" (:name (last (:operands info)))))))
+                  repl (if tid-call?
+                         priv-tid
+                         (let [[after r] (priv @inner-ip (cfg/ip) v inner)]
+                           (cfg/restore-ip! after)
+                           (let [b (first @inner-ip)] (reset! inner-ip [b (cfg/term-id b)]))
+                           r))]
+              (when-not (cfg/same? repl v)
+                (replace-uses! uses v repl)))))
+        ;; the finalization
+        (let [fi (pop-fini!)
+              prefini-ti (cfg/term-id preg-prefini)
+              fini-b (fini-bb! fi)]
+          (cfg/with-ip [preg-prefini prefini-ti]
+            (cfg/emit-br! fini-b true)
+            (cfg/erase! preg-prefini (cfg/term-id preg-prefini))))
+        (add-outline! (assoc oi :post-outline (fn [nf x] (host-parallel-callback! oi nf x))))
+        (let [ui-b (cfg/block-containing outer-fn (:id ui))]
+          (cfg/erase! ui-b (:id ui))
+          [ui-b nil])))))

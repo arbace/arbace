@@ -1,20 +1,191 @@
 (ns arbace.mlir.llvm.omp
-  "The OpenMP dialect's translation to LLVM IR, its stage O1 (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other
-  dialects\", \"O1\"): a port at llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp's
+  "The OpenMP dialect's translation to LLVM IR, its stages O1 (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other
+  dialects\", \"O1\") and O2 (track Q4, \"Q4: OpenMP\": convertOperation's barrier, taskyield, flush, taskwait and
+  parallel on arbace.mlir.llvm.ompb, OpenMPIRBuilder's port): a port at llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp's
   amendOperation, the configuration of OpenMPIRBuilder (ModuleTranslation::getOpenMPBuilder's defaults, then omp.is_target_device,
   omp.is_gpu, omp.requires, omp.target_triples), convertFlagsAttr (the openmp-device module flag, OpenMPIRBuilder::createGlobalFlag's
   __omp_rtl_* globals), omp.version's openmp module flag, and convertDeclareTargetAttr on functions (on the device a host
   function erased, another definition of default visibility made hidden). Every omp operation is refused (stages O2-O6), and so
   are omp.declare_target on a global (its offload entries, O5) and omp.host_ir_filepath (a file's offload metadata)."
   (:require [arbace.mlir.llvm :as l]
-            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]))
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
+            [arbace.mlir.llvm.cfg :as cfg]
+            [arbace.mlir.llvm.ompb :as ompb]))
 
 (set! *warn-on-reflection* true)
 
-(defn convert-op!
-  "OpenMPDialectLLVMIRTranslationInterface::convertOperation: not ported (O2-O6)."
+;; ---------------------------------------------------------------------------------------------------------------
+;; The translation's helpers (OpenMPToLLVMIRTranslation.cpp)
+
+(def ^:dynamic *alloc-stack*
+  "ModuleTranslation's OpenMPAllocStackFrame stack: {:ip [block before-id] :dealloc [blocks]} frames, the innermost last."
+  [])
+
+(defn- todo!
+  "checkImplementationStatus's error: an unhandled clause of the op."
+  [f clause]
+  (fail (str "not yet implemented: Unhandled clause " clause " in " (l/op-name f) " operation")))
+
+(def ^:private operand-names
+  {"omp.parallel" [:allocate_vars :allocator_vars :if_expr :num_threads_vars :private_vars :reduction_vars]
+   "omp.taskwait" [:depend_vars :depend_iterated]})
+
+(defn- segs
+  "The op's operands by their ODS names (AttrSizedOperandSegments' sizes), each a vector of the MLIR values."
   [f]
-  (refuse (str "the operation " (l/op-name f))))
+  (let [names (or (operand-names (l/op-name f)) (fail (str "the operands of " (l/op-name f))))
+        opds (vec (l/op-operands f))
+        seg (l/dense-i32 (l/attr f :operandSegmentSizes))
+        seg (if (seq seg) seg (if (= 1 (count names)) [(count opds)] (fail (str (l/op-name f) "'s operand segments"))))]
+    (when-not (= (count seg) (count names)) (fail (str (l/op-name f) "'s operand segments " (pr-str seg))))
+    (loop [ns names ss seg i 0 out {}]
+      (if-let [n (first ns)]
+        (let [k (long (first ss))] (recur (rest ns) (rest ss) (+ i k) (assoc out n (subvec opds i (+ i k)))))
+        out))))
+
+(defn- block-of-fn? [fnrec b] (some #(cfg/same? b %) (:blocks @fnrec)))
+
+(defn- find-alloc-insert-points!
+  "findAllocInsertPoints: the innermost frame's point when it is in the builder's function; else (the builder in the function's
+  entry: a block \"entry\" after it, branched to, the builder there) the function entry's first insertion point, the blocks
+  ending in a return the deallocation blocks. [alloca-ip dealloc-blocks]."
+  []
+  (let [frame (peek *alloc-stack*)]
+    (if (and frame (block-of-fn? l/*fn* (first (:ip frame))))
+      [(:ip frame) (:dealloc frame)]
+      (do
+        (when (cfg/same? l/*insert* (first (:blocks @l/*fn*)))
+          (when l/*insert-before* (fail "findAllocInsertPoints: the builder not at the end of the entry block"))
+          (let [e (cfg/create-block! l/*fn* "entry" (cfg/next-block l/*fn* l/*insert*))]
+            (cfg/emit-br! e true)
+            (cfg/set-ip-end! e)))
+        (let [dealloc (vec (filter #(= 'ret (:head (some-> (cfg/terminator %) cfg/inst-info))) (:blocks @l/*fn*)))
+              entry (first (:blocks @l/*fn*))]
+          [[entry (cfg/first-non-phi-id entry)] dealloc])))))
+
+(defn- omp-terminator? [o] (#{"omp.terminator" "omp.yield"} (l/op-name o)))
+
+(defn- convert-omp-op-regions!
+  "convertOmpOpRegions: the builder's block split at its point (\"omp.region.cont\", the continuation), the region's blocks
+  made after it (named `block-name`), its branch retargeted to the region's entry, the blocks converted, each omp.terminator
+  and omp.yield a branch to the continuation (its operands the continuation's phis' incoming values, `phis?`). [continuation
+  phis]."
+  [region block-name phis?]
+  (let [fnrec l/*fn*
+        cont (cfg/split-bb! fnrec true "omp.region.cont")
+        source l/*insert*
+        blocks (l/region-blocks region)
+        bmap (reduce (fn [m b] (assoc m (l/mlir-block-name b) (cfg/create-block! fnrec block-name (cfg/next-block fnrec source))))
+                     {} blocks)
+        source-term (cfg/term-id source)
+        yields (keep (fn [b] (let [t (last (l/mlir-block-ops b))] (when (= "omp.yield" (l/op-name t)) t))) blocks)
+        types (when (seq yields) (mapv l/ltype (l/op-operand-types (first yields))))
+        _ (when (and (seq types) (not phis?)) (fail "expected continuation block PHIs if converted regions yield values"))
+        phis (when phis?
+               (cfg/with-guard
+                 (set! l/*insert* cont) (set! l/*insert-before* (cfg/first-id cont))
+                 (set! l/*cur-loc* (cfg/loc-at cont (cfg/first-id cont)))
+                 (mapv (fn [t] (let [incoming (java.util.ArrayList.)]
+                                 [(l/emit! {:t t :phi incoming
+                                            :form (fn [w] (apply list 'phi t (map (fn [[x blk]] [((:v w) x) ((:v w) blk)]) incoming)))})
+                                  incoming]))
+                       types)))]
+    ;; the entry block first in dominance order: the source's branch to it
+    (cfg/replace-uses-in! source source-term cont (bmap (l/mlir-block-name (first blocks))))
+    (l/convert-blocks! blocks bmap
+                       (fn [b]
+                         (let [t (last (l/mlir-block-ops b))]
+                           (when (omp-terminator? t)
+                             (let [llbb l/*insert*]
+                               (cfg/emit-br! cont true)
+                               (doseq [[[_ ^java.util.ArrayList incoming] v] (map vector phis (l/operand-values t))]
+                                 (.add incoming [v llbb])))))))
+    [cont (mapv first phis)]))
+
+(defn- construct-cancellable?
+  "constructIsCancellable: an omp.cancel or omp.cancellation_point nested in the op."
+  [f]
+  (some #(and (seq? %) (= 'op (first %)) (#{"omp.cancel" "omp.cancellation_point"} (l/op-name %)))
+        (tree-seq coll? seq (l/op-regions f))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The constructs
+
+(defn- check-parallel!
+  "checkImplementationStatus of omp.parallel: allocate, a reduction modifier other than task (and task with a by-ref reduction),
+  num_threads with more than one value."
+  [f s]
+  (when (or (seq (:allocate_vars s)) (seq (:allocator_vars s))) (todo! f "allocate"))
+  (when-let [m (l/attr f :reduction_mod)]
+    (let [m (l/enum-str m)]
+      (when (not= m "defaultmod")
+        (if (not= m "task")
+          (todo! f "reduction with modifier")
+          (when (some true? (map l/resolve-alias (let [b (l/resolve-alias (l/attr f :reduction_byref))] (if (seq? b) (nth b 2 []) []))))
+            (todo! f "task reduction modifier with by-ref reduction"))))))
+  (when (> (count (:num_threads_vars s)) 1) (todo! f "num_threads with multi-dimensional values")))
+
+(defn- convert-parallel!
+  "convertOmpParallel: createParallel with the body (allocatePrivateVars' split, the region converted as omp.par.region under
+  an alloca frame), the privatization callback (the value itself), the finalization callback (a cancellation barrier when
+  cancellable)."
+  [f]
+  (let [s (segs f)
+        _ (check-parallel! f s)
+        _ (when (seq (:private_vars s)) (ompb/orefuse "omp.parallel's private clause (O2b)"))
+        _ (when (seq (:reduction_vars s)) (ompb/orefuse "omp.parallel's reduction clause (O2b)"))
+        cancellable? (construct-cancellable? f)
+        region (first (l/op-regions f))
+        if-cond (when-let [c (first (:if_expr s))] (l/value-of c))
+        num-threads (when-let [n (first (:num_threads_vars s))] (l/value-of n))
+        pb (when-let [a (l/attr f :proc_bind_kind)] (l/enum-str a))
+        [alloca-ip dealloc] (find-alloc-insert-points!)
+        body-gen (fn [alloca-ip code-ip _exit]
+                   ;; allocatePrivateVars: the alloca block split at its terminator (the builder kept)
+                   (let [[ab _] alloca-ip]
+                     (cfg/with-ip [ab (cfg/term-id ab)] (cfg/split-bb! l/*fn* true "omp.region.after_alloca")))
+                   (let [ab (first alloca-ip)
+                         alloca-ip [ab (cfg/term-id ab)]]
+                     (cfg/restore-ip! code-ip)
+                     (binding [*alloc-stack* (conj *alloc-stack* {:ip alloca-ip :dealloc dealloc})]
+                       (convert-omp-op-regions! region "omp.par.region" false))))
+        fini (fn [code-ip]
+               (let [old (cfg/ip)]
+                 (cfg/restore-ip! code-ip)
+                 (when cancellable? (ompb/create-barrier! :unknown false false))
+                 (cfg/restore-ip! old)))
+        priv (fn [_alloca-ip code-ip _v inner] [code-ip inner])
+        after (ompb/create-parallel! {:outer-alloc-ip alloca-ip :dealloc-blocks dealloc :body-gen body-gen :priv priv :fini fini
+                                      :if-cond if-cond :num-threads num-threads :proc-bind pb :cancellable? cancellable?})]
+    (cfg/restore-ip! after)))
+
+(def ^:private no-op-ops
+  "convertOperation's ops that translate to nothing: their owners use them."
+  #{"omp.yield" "omp.terminator" "omp.declare_mapper" "omp.declare_mapper.info" "omp.declare_reduction" "omp.critical.declare"
+    "omp.map.info" "omp.map.bounds" "omp.private" "omp.affinity_entry" "omp.iterator" "omp.new_cli" "omp.declare_simd"})
+
+(defn convert-op!
+  "OpenMPDialectLLVMIRTranslationInterface::convertOperation: barrier, taskyield, flush, taskwait and parallel (stage O2), the
+  ops that translate to nothing; the rest not ported (O3-O6). At the module's level (no insertion point) only the latter."
+  [f]
+  (let [nm (l/op-name f)]
+    (ompb/ensure!)
+    (cond
+      (no-op-ops nm) nil
+      (nil? l/*insert*) (refuse (str "the top-level operation " nm))
+      (ompb/target-device?) (ompb/orefuse (str "the operation " nm " on the target device (O5)"))
+      :else
+      (case nm
+        "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
+        "omp.taskyield" (ompb/create-taskyield!)
+        ;; the list is ignored (__kmpc_flush takes none)
+        "omp.flush" (ompb/create-flush!)
+        "omp.taskwait" (let [s (segs f)]
+                         (when (or (seq (:depend_vars s)) (seq (:depend_iterated s)) (l/attr f :depend_kinds)) (todo! f "depend"))
+                         (when (l/flag? f :nowait) (todo! f "nowait"))
+                         (ompb/create-taskwait!))
+        "omp.parallel" (convert-parallel! f)
+        (refuse (str "the operation " nm))))))
 
 (defn- bool-attr
   "A BoolAttr's value; another attribute is amendOperation's failure."

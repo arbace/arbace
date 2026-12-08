@@ -42,6 +42,12 @@
     (when (pos? (.size is))
       (let [i (.get is (dec (.size is)))] (when (terminator? i) i)))))
 
+(defn distinct-blocks
+  "The blocks without repeats, by identity (a block's map holds its mutable instruction and predecessor lists, cyclic through
+  a loop: never hashed)."
+  [bs]
+  (let [seen (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))] (filterv #(.add seen (:id %)) bs)))
+
 (defn successors "The block's successors (its terminator's)." [b] (if-let [t (terminator b)] (:succs (inst-info t)) []))
 
 (defn index-of
@@ -70,18 +76,42 @@
 
 (defn term-id "The id of the block's terminator." [b] (or (:id (terminator b)) (fail "a block without a terminator")))
 
+(defn dbg-loc "An instruction record's debug location (its !dbg attachment), nil when it has none." [rec]
+  (some (fn [[k v]] (when (= "!dbg" k) v)) (:md rec)))
+
+(defn loc-at
+  "The debug location IRBuilder::SetInsertPoint(BB, IP) takes: the instruction's at the point, else (the block's end) the
+  builder's own."
+  [b before]
+  (if before (dbg-loc (record-of b before)) l/*cur-loc*))
+
 (defmacro with-ip
-  "The body with the builder at the insertion point [block before-id] (IRBuilder::restoreIP under an InsertPointGuard)."
+  "The body with the builder at the insertion point [block before-id] under an InsertPointGuard (IRBuilder::restoreIP: a point
+  before an instruction takes the instruction's debug location; the guard restores the point and the location)."
   [ip & body]
-  `(let [[b# i#] ~ip] (binding [l/*insert* b# l/*insert-before* i#] ~@body)))
+  `(let [[b# i#] ~ip] (binding [l/*insert* b# l/*insert-before* i# l/*cur-loc* (loc-at b# i#)] ~@body)))
+
+(defmacro with-guard
+  "IRBuilderBase::InsertPointGuard: the builder's point and debug location restored after the body."
+  [& body]
+  `(binding [l/*insert* l/*insert* l/*insert-before* l/*insert-before* l/*cur-loc* l/*cur-loc*] ~@body))
 
 (defn ip "The builder's insertion point: [block before-id]." [] [l/*insert* l/*insert-before*])
 
 (defn restore-ip!
-  "IRBuilder::restoreIP of the builder the translation's block loop binds."
+  "IRBuilder::restoreIP of the builder the translation's block loop binds (a point before an instruction takes its debug
+  location)."
   [[b i]]
+  (let [loc (loc-at b i)]
+    (set! l/*insert* b)
+    (set! l/*insert-before* i)
+    (set! l/*cur-loc* loc)))
+
+(defn set-ip-end!
+  "IRBuilder::SetInsertPoint(BB): the block's end, the debug location kept."
+  [b]
   (set! l/*insert* b)
-  (set! l/*insert-before* i))
+  (set! l/*insert-before* nil))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Use lists
@@ -150,7 +180,7 @@
     (let [^java.util.ArrayList is (:insts to)]
       (if before (.add is (int (index-of to before)) rec) (.add is rec)))
     (when-not (same? from to)
-      (doseq [s (distinct succs)] (replace-preds! s from to)))))
+      (doseq [s (distinct-blocks succs)] (replace-preds! s from to)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Blocks
@@ -191,10 +221,12 @@
   (let [nb (create-block! fnrec nm (next-block fnrec b))
         ^java.util.ArrayList is (:insts b)
         k (index-of b at)
+        ;; the split point's debug location, the branch's
+        loc (dbg-loc (.get is (int k)))
         tail (vec (.subList is (int k) (.size is)))]
     (doseq [r tail] (move-inst! b (:id r) nb nil))
-    (with-ip [b nil] (emit-br! nb false))
-    (doseq [s (distinct (successors nb))] (phi-incoming-replace! s b nb))
+    (binding [l/*cur-loc* loc] (with-ip [b nil] (emit-br! nb true)))
+    (doseq [s (distinct-blocks (successors nb))] (phi-incoming-replace! s b nb))
     nb))
 
 (defn split-bb!
@@ -208,7 +240,10 @@
       (let [^java.util.ArrayList is (:insts old)
             tail (vec (.subList is (int (index-of old before)) (.size is)))]
         (doseq [r tail] (move-inst! old (:id r) nb nil))))
+    ;; the branch at the builder's debug location
     (when branch? (with-ip [old nil] (emit-br! nb true)))
-    (doseq [s (distinct (successors nb))] (phi-incoming-replace! s old nb))
-    (restore-ip! [old (when branch? (term-id old))])
+    (doseq [s (distinct-blocks (successors nb))] (phi-incoming-replace! s old nb))
+    ;; SetInsertPoint, the builder's debug location kept
+    (set! l/*insert* old)
+    (set! l/*insert-before* (when branch? (term-id old)))
     nb))

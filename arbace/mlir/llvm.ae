@@ -1336,8 +1336,8 @@
 
 (def ^:private top-level-dialects
   "The ported dialects whose ops translateModuleToLLVMIR's loop over the module's other operations converts (convertOperation
-  at the module's level): gpu.binary, gpu.module."
-  #{"gpu"})
+  at the module's level): gpu.binary, gpu.module; omp's declarations (omp.private, omp.declare_reduction, ...: nothing)."
+  #{"gpu" "omp"})
 
 (defn- dialect-fn
   "The function `fname` of the dialect `d`'s namespace."
@@ -1522,9 +1522,16 @@
       ["!prof" (md-tuple (into [(md-string "branch_weights")] (map #(md-const (ir/c-int 'i32 (long %))) ws)))])))
 
 (defn- record-branch!
-  "branchMapping: the terminator's LLVM block, for the phis."
-  [f]
-  (.put ^java.util.IdentityHashMap (:branches @*fn*) f *insert*))
+  "branchMapping: the terminator's LLVM instruction (its block and id), for the phis."
+  [f v]
+  (.put ^java.util.IdentityHashMap (:branches @*fn*) f [*insert* (:id v)]))
+
+(defn- branch-block
+  "connectPHINodes' terminator->getParent(): the block holding the branch now (an OpenMP construct may have split its block
+  since)."
+  [fnrec [b id]]
+  (let [has? (fn [blk] (some #(identical? id (:id %)) (:insts blk)))]
+    (if (has? b) b (or (some #(when (has? %) %) (:blocks @fnrec)) b))))
 
 (defn- switch-cases [f]
   (let [cv (resolve-alias (attr f :case_values))]
@@ -1537,8 +1544,8 @@
   (if-let [a (attr f :loop_annotation)] [["!llvm.loop" (loop-annotation-md a)]] []))
 
 (defn- convert-terminator! [f]
-  (let [nm (op-name f)]
-    (case nm
+  (let [nm (op-name f)
+        v (case nm
       "llvm.return" (let [[v] (operand-values f)]
                       (emit! {:t 'void :void? true :form (fn [w] (if v (list 'ret (:t v) ((:v w) v)) '(ret void)))}))
       "llvm.unreachable" (emit! {:t 'void :void? true :form (fn [_] '(unreachable))})
@@ -1584,8 +1591,8 @@
                                                                (concat (when cc [:cconv cc]) (bundles-opt w bundles)
                                                                        [:to ((:v w) n) :unwind ((:v w) u)])))})]
                         (set-result! f v)))
-      (refuse (str "the terminator " nm)))
-    (record-branch! f)))
+      (refuse (str "the terminator " nm)))]
+    (record-branch! f v)))
 
 (def ^:private terminators #{"llvm.return" "llvm.unreachable" "llvm.br" "llvm.cond_br" "llvm.switch" "llvm.resume" "llvm.indirectbr" "llvm.invoke"})
 
@@ -2039,7 +2046,7 @@
             (doseq [[_ t] (predecessors blocks (block-name b))]
               (.add ^java.util.ArrayList incoming
                     [(value-of (phi-source t (block-name b) i))
-                     (.get ^java.util.IdentityHashMap (:branches @fnrec) t)]))))))))
+                     (branch-block fnrec (.get ^java.util.IdentityHashMap (:branches @fnrec) t))]))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; The module (translateModuleToLLVMIR)
