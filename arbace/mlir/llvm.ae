@@ -1195,6 +1195,11 @@
   mlir/llvm-intrinsics.edn) are converted here first."
   {"nvvm" 'arbace.mlir.llvm.nvvm "vcix" 'arbace.mlir.llvm.vcix})
 
+(defn- dialect-fn
+  "The function `fname` of the dialect `d`'s namespace."
+  [d fname]
+  (requiring-resolve (symbol (name (dialect-namespaces d)) fname)))
+
 (defn cast!
   "IRBuilder<TargetFolder>'s CreateCast: a constant folded (ConstantFoldCastOperand), else the instruction."
   [op a rt]
@@ -1702,8 +1707,54 @@
                                  (when-not (:record inst)
                                    (.set insts (int i) (update inst :md (fnil conj []) ["!mmra" node]))))))
         (= d "llvm") nil
+        ;; a ported dialect's amendOperation (its namespace's amend-op!)
+        (and (amending-dialects d) (dialect-namespaces d)) ((dialect-fn d "amend-op!") f nm v)
         (amending-dialects d) (refuse (str "the dialect attribute " nm))
         :else nil))))
+
+(defn- dialect-param-attrs
+  "convertParameterAttrs' dialect attributes of a function's parameter: a ported dialect's convertParameterAttr (its
+  namespace's param-attr, nil for none); the other dialects' none (the interface's default)."
+  [d]
+  (let [d (resolve-alias d)]
+    (vec (keep (fn [[k v]]
+                 (let [nm (if (keyword? k) (subs (str k) 1) (str k)) i (.indexOf nm ".")]
+                   (when (pos? i)
+                     (let [dn (subs nm 0 i)]
+                       (when (and (not= dn "llvm") (dialect-namespaces dn))
+                         ((dialect-fn dn "param-attr") nm v))))))
+               (sort-by #(str (key %)) d)))))
+
+(defn- function-amendments
+  "convertDialectAttributes(function): each dialect attribute of the function through its dialect's amendOperation, as the
+  changes to the function's record ({:fn-attrs [...] :cconv TEXT}, the later over the earlier): a ported dialect's
+  amend-function, another amending dialect's refused, llvm's and the rest's none."
+  [f]
+  (reduce (fn [acc [k v]]
+            (let [nm (name k) d (subs nm 0 (.indexOf nm "."))]
+              (cond
+                (= d "llvm") acc
+                (and (amending-dialects d) (dialect-namespaces d))
+                (let [r ((dialect-fn d "amend-function") nm v)]
+                  (cond-> acc
+                    (:fn-attrs r) (update :fn-attrs merge-attrs (:fn-attrs r))
+                    (contains? r :cconv) (assoc :cconv (:cconv r))))
+                (amending-dialects d) (refuse (str "the dialect attribute " nm))
+                :else acc)))
+          {:fn-attrs []} (dialect-attrs f)))
+
+(defn- global-amendments!
+  "convertGlobalsAndAliases' last step: each global's dialect attributes through their dialects' amendOperation (a ported
+  dialect's amend-global!, another amending dialect's refused)."
+  [body]
+  (doseq [o body :when (= "llvm.mlir.global" (op-name o))
+          [k v] (dialect-attrs o)
+          :let [nm (name k) d (subs nm 0 (.indexOf nm "."))]]
+    (cond
+      (= d "llvm") nil
+      (and (amending-dialects d) (dialect-namespaces d)) ((dialect-fn d "amend-global!") (attr o :sym_name) nm v)
+      (amending-dialects d) (refuse (str "the dialect attribute " nm))
+      :else nil)))
 
 (defn convert-op!
   "ModuleTranslation::convertOperationImpl of one op inside a function or an initializer: the op, then its dialect attributes."
@@ -1871,7 +1922,7 @@
   (when-not (some #(= nm (first %)) (:named-md @*m*))
     (swap! *m* update :named-md conj [nm []])))
 
-(defn- named-md-add!
+(defn named-md-add!
   "NamedMDNode::addOperand."
   [nm node]
   (named-md-touch! nm)
@@ -2034,20 +2085,22 @@
   (let [nm (attr f :sym_name)
         [ret params var?] (let [ft (resolve-alias (attr f :function_type)) m (nth ft 3)] [(ltype (:returnType m)) (mapv ltype (:params m)) (boolean (:varArg m))])
         aa (resolve-alias (attr f :arg_attrs))
-        ra (resolve-alias (attr f :res_attrs))]
-    (amend-operation! f nil 0)
+        ra (resolve-alias (attr f :res_attrs))
+        am (function-amendments f)]
     ;; Function's constructor: a function named as an intrinsic, of its signature, starts with Intrinsic::getAttributes'
     ;; attributes, which convertFunctionSignatures' then add to
     (let [ia (when-let [ie (intr/lookup nm)]
                (when (intr/signature-valid? (first ie) (list 'fn ret (if var? (conj params '&) params)))
                  (intrinsic-attrs (second ie) ret params)))]
       {:kind :function :name nm :ret ret :params params :varargs var?
-       :linkage (linkage-of f) :cconv (cconv-of (attr f :CConv)) :visibility (visibility-of f)
+       :linkage (linkage-of f) :cconv (if (contains? am :cconv) (:cconv am) (cconv-of (attr f :CConv))) :visibility (visibility-of f)
        :unnamed-addr (unnamed-addr-of f) :dso-local (flag? f :dso_local)
-       :fn-attrs (ir/attr-sort (merge-attrs (:fn ia) (fn-attributes f (let [r (first (op-regions f))] (and r (> (count r) 1))))))
+       :fn-attrs (ir/attr-sort (merge-attrs (merge-attrs (:fn ia) (fn-attributes f (let [r (first (op-regions f))] (and r (> (count r) 1)))))
+                                            (:fn-attrs am)))
        :md (function-md f)
        :param-attrs (vec (for [i (range (count params))]
-                           (ir/attr-sort (merge-attrs (nth (:params ia) i []) (when (and aa (< i (count aa))) (param-attrs (nth aa i)))))))
+                           (ir/attr-sort (merge-attrs (nth (:params ia) i [])
+                                                      (when (and aa (< i (count aa))) (concat (param-attrs (nth aa i)) (dialect-param-attrs (nth aa i))))))))
        :ret-attrs (ir/attr-sort (merge-attrs (:ret ia) (when (seq ra) (param-attrs (first ra)))))
        :section (attr f :section) :gc (attr f :garbageCollector)
        :align (when-let [a (attr f :alignment)] (int-value a))
@@ -2167,6 +2220,7 @@
                        :init (if (empty? entries) (ir/c-zero at) (ir/c-array at entries))}]
                 (swap! *m* update :globals (fn [gs] (conj (vec (remove #(= gname (:name %)) gs)) g)))
                 (swap! *m* update :by-name assoc gname (ir/c-global 'ptr gname))))
+            (global-amendments! body)
             ;; the other top-level operations, in order: the module flags, the linker options, the named metadata
             (doseq [o body]
               (case (op-name o)

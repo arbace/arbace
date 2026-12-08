@@ -20,6 +20,28 @@
 (def ^:private shared-as "NVVMMemorySpace::Shared" 3)
 (def ^:private shared-cluster-as "NVVMMemorySpace::SharedCluster" 7)
 
+(defn- segs
+  "The operands by their ODS names, each a vector of its values (AttrSizedOperandSegments' sizes)."
+  [f names]
+  (let [vs (l/operand-values f)
+        seg (l/dense-i32 (l/attr f :operandSegmentSizes))]
+    (when-not (= (count seg) (count names)) (fail (str (l/op-name f) "'s operand segments " (pr-str seg))))
+    (loop [ns names ss seg i 0 out {}]
+      (if-let [n (first ns)]
+        (let [k (long (first ss))] (recur (rest ns) (rest ss) (+ i k) (assoc out n (subvec vs i (+ i k)))))
+        out))))
+
+(defn- tma-id
+  "The cp.async.bulk.tensor intrinsics' tables (mode × dimension, notIntrinsic refused): PREFIX MODE _ DIM d; tile from 1 to 5
+  dimensions, the im2col modes from 3, gather4 and scatter4 at 5 (their intrinsics' 2d)."
+  [prefix mode dim]
+  (let [dim (long dim)
+        ok (case mode "tile" (<= 1 dim 5) ("tile_gather4" "tile_scatter4") (= dim 5) (<= 3 dim 5))]
+    (when-not ok (refuse (str "an NVVM cp.async.bulk.tensor of mode " mode " in " dim " dimensions (notIntrinsic)")))
+    (if (= dim 5)
+      (if (#{"tile_gather4" "tile_scatter4"} mode) (str prefix mode "_2d") (str prefix mode "_5d"))
+      (str prefix mode "_" dim "d"))))
+
 (defn- ptr-as ^long [v] (long (if (ir/ptr-type? (:t v)) (ir/ptr-as (:t v)) 0)))
 
 (defn- call!
@@ -261,6 +283,36 @@
             cta? (= shared-as (ptr-as d))]
         (call! (if cta? "nvvm_cp_async_bulk_global_to_shared_cta" "nvvm_cp_async_bulk_global_to_shared_cluster")
                (vec (concat [d mb sm n] (when-not cta? [(or mc (i16 0))]) [(or h (i64 0))] (when-not cta? [(i1 mc)]) [(i1 h)]))))
+      "nvvm.cp.async.bulk.tensor.shared.cluster.global"
+      (let [{[d] :dstMem [tma] :tmaDescriptor cs :coordinates [mb] :mbar im :im2colOffsets [mc] :multicastMask [h] :l2CacheHint}
+            (segs f [:dstMem :tmaDescriptor :coordinates :mbar :im2colOffsets :multicastMask :l2CacheHint :predicate])
+            cta-only (bool-attr f :isCTAOnly false)
+            cg (i32 (case (enum f :group nil) nil 0 "cta_1" 1 "cta_2" 2))]
+        (call! (tma-id (if cta-only "nvvm_cp_async_bulk_tensor_g2s_cta_" "nvvm_cp_async_bulk_tensor_g2s_") (enum f :mode "tile") (count cs))
+               (vec (concat [d mb tma] cs im
+                            (if cta-only
+                              [(or h (i64 0)) (i1 h)]
+                              [(or mc (i16 0)) (or h (i64 0)) (i1 mc) (i1 h) cg])))))
+      "nvvm.cp.async.bulk.prefetch"
+      (let [[sm n h] (l/operand-values f)]
+        (call! "nvvm_cp_async_bulk_prefetch_L2" 'void [sm n (or h (i64 0)) (i1 h)]))
+      "nvvm.cp.async.bulk.tensor.prefetch"
+      (let [{[tma] :tmaDescriptor cs :coordinates im :im2colOffsets [h] :l2CacheHint}
+            (segs f [:tmaDescriptor :coordinates :im2colOffsets :l2CacheHint])]
+        (call! (tma-id "nvvm_cp_async_bulk_tensor_prefetch_" (enum f :mode "tile") (count cs)) 'void
+               (vec (concat [tma] cs im [(or h (i64 0)) (i1 h)]))))
+      "nvvm.cp.async.bulk.tensor.global.shared.cta"
+      (let [{[tma] :tmaDescriptor [sm] :srcMem cs :coordinates [h] :l2CacheHint}
+            (segs f [:tmaDescriptor :srcMem :coordinates :l2CacheHint :predicate])]
+        (call! (tma-id "nvvm_cp_async_bulk_tensor_s2g_" (enum f :mode "tile") (count cs))
+               (vec (concat [sm tma] cs [(or h (i64 0)) (i1 h)]))))
+      "nvvm.cp.async.bulk.tensor.reduce"
+      (let [{[tma] :tmaDescriptor [sm] :srcMem cs :coordinates [h] :l2CacheHint}
+            (segs f [:tmaDescriptor :srcMem :coordinates :l2CacheHint])
+            mode (enum f :mode "tile")]
+        (when-not (#{"tile" "im2col"} mode) (refuse (str "an NVVM cp.async.bulk.tensor.reduce of mode " mode)))
+        (call! (tma-id (str "nvvm_cp_async_bulk_tensor_reduce_" (enum f :redKind nil) "_") mode (count cs))
+               (vec (concat [sm tma] cs [(or h (i64 0)) (i1 h)]))))
       "nvvm.cp.async.bulk.shared.cluster.shared.cta"
       (let [[d sm mb n] (l/operand-values f)]
         (call! "nvvm_cp_async_bulk_shared_cta_to_cluster" [d mb sm n]))
@@ -364,3 +416,44 @@
         ;; NVVM_PureSpecialRangeableRegisterOp: baseLlvmBuilder, setRangeRetAttrCode, baseLlvmBuilderCoda
         (l/convert-intrinsic-op! f (intr/op-entry nm) (if-let [r (l/attr f :range)] [(l/range-attr r)] []))
         (refuse (str "the NVVM operation " nm " (its llvmBuilder not ported)"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; NVVMDialectLLVMIRTranslationInterface's amendOperation and convertParameterAttr
+
+(defn- dims
+  "formatv(\"{0:$[,]}\") of a DenseI32ArrayAttr's values."
+  [v]
+  (let [xs (l/dense-i32 v)]
+    (if (nil? xs) (refuse (str "an NVVM dimension attribute " (pr-str v))) (str/join "," xs))))
+
+(defn amend-function
+  "amendOperation of an llvm.func's NVVM attribute: the changes to its record ({:fn-attrs [...]} or {:cconv TEXT})."
+  [nm v]
+  (case nm
+    "nvvm.maxntid" {:fn-attrs [["nvvm.maxntid" (dims v)]]}
+    "nvvm.reqntid" {:fn-attrs [["nvvm.reqntid" (dims v)]]}
+    "nvvm.cluster_dim" {:fn-attrs [["nvvm.cluster_dim" (dims v)]]}
+    "nvvm.cluster_max_blocks" {:fn-attrs [["nvvm.maxclusterrank" (str (ir/unsigned-of (l/int-value v) 64))]]}
+    "nvvm.minctasm" {:fn-attrs [["nvvm.minctasm" (str (ir/unsigned-of (l/int-value v) 64))]]}
+    "nvvm.maxnreg" {:fn-attrs [["nvvm.maxnreg" (str (ir/unsigned-of (l/int-value v) 64))]]}
+    "nvvm.kernel" {:cconv "ptx_kernel"}
+    "nvvm.blocksareclusters" {:fn-attrs [["nvvm.blocksareclusters"]]}
+    {}))
+
+(defn amend-global!
+  "amendOperation of an llvm.mlir.global's NVVM attribute: nvvm.managed the nvvm.annotations entry !{ptr @g, !\"managed\", i32 1}."
+  [gname nm v]
+  (when (= nm "nvvm.managed")
+    (l/named-md-add! "nvvm.annotations"
+                     (l/md-tuple [(l/md-const (or (l/lookup-global gname) (fail (str "unknown global " gname))))
+                                  (l/md-string "managed") (l/md-const (i32 1))]))))
+
+(defn amend-op!
+  "amendOperation of another op than a function or a global: failure()."
+  [f nm v]
+  (refuse (str "an NVVM dialect attribute " nm " on " (l/op-name f) " (amendOperation's failure)")))
+
+(defn param-attr
+  "convertParameterAttr: nvvm.grid_constant the string attribute \"nvvm.grid_constant\"."
+  [nm v]
+  (when (= nm "nvvm.grid_constant") ["nvvm.grid_constant"]))
