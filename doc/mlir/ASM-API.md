@@ -208,3 +208,23 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
   integer literal not valid for unsigned integer type`; a value outside the type's width (index: 64), a positive one with the sign
   bit set for a signed or index type, or a negative one (`-0` included) whose negation does not set it: `integer constant out of
   range for attribute`, at the integer token. Dense elements are not checked yet (TensorLiteralParser's own message).
+
+**Additions of 2026-12-08, D2 (queue 633: ODS properties, inferReturnTypes, the generic read's defaults).**
+- `parse-optional-integer` and `parse-integer` take the keywords `false` and `true` as 0 and 1 (Parser::parseOptionalInteger), as
+  BoolProp's parser needs.
+- `arbace.repr.mlir.props` (D's): the ODS property families of `Properties.td` and `EnumAttr.td` interpreted from `mlir/ods.edn`'s
+  property records (doc/mlir/FORMAT.md, "Properties"). `(family constraint-key)` and `(entry-family {:name :constraint})`: the family
+  `{:kind :unit|:bool|:int|:string|:enum ...}` or `{:refuse REASON}`; `(parse-value p fam optional)` (the parser, or the optional
+  parser: nil when absent), `(print-text fam v)` (the printer), `(to-attr fam v)` (convertToAttribute: the form a property holds in
+  `:props`, as getPropertiesAsAttr gives it), `(from-attr fam a)` (convertFromAttribute; `:arbace.repr.mlir.props/fail` when it
+  fails), `(init-attr fam)` (the storage's initial value as its attribute), `unit?`, `has-default?`, `optionally-parsed?`.
+- `arbace.repr.mlir.ops.infer` (D's) registers the inferReturnTypes ports of vector.shuffle and bufferization.dealloc; a port that
+  cannot decide calls `refuse!`, one that finds the C++ error fails at the op's name (emitOptionalError(result.location, ...)).
+- Mode :full and empty regions: a region read as `{}` and kept without blocks in the op's form is part of the op's item (no `{`/`}`
+  split; parse-region notes it, parse-custom-operation joins the two spans), and `print-region` prints such a region `{}` in the
+  op's item in :full. A printer may so leave an empty region out (LLVMFuncOp's declaration) and :full still prints the text back.
+  A region a parser gives a block after `{}` (SingleBlock's ensureTerminator, gpu.module) keeps the two items.
+- The generic read holds Operation::create's defaults (DECISION 633-D4, doc/mlir/FORMAT.md): `arbace.repr.mlir.generic/populate-hook`
+  (the format engine sets it) adds to a registered op's `:props` each non-optional DefaultValuedAttr and each property the text left
+  out; the op form's metadata `:mlir/populated` lists the keys added (absent when none). Mode :full prints the op as written through
+  the layer's item text.
