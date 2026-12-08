@@ -121,17 +121,22 @@ The compiler's main cases:
 - The values are canonical: aliases resolved, as MLIR uniques types and attributes. That resolution is the verifier's part.
 - A helper given the wrong kind of value throws, as the C++ `cast` would assert. ODS guards every cast by an isa first.
 
-**The dialects' attributes and types are opaque today.** The reader keeps `!llvm.ptr<1>` as `(opaque-type "llvm"
-"ptr<1>")`. `dialect-type` reads its mnemonic as the data's leading identifier. The few helpers that look inside take the
-data's text:
+**The dialects' attributes and types are structured since track F** (ML4, doc/mlir/ATTRS.md). The reader gives
+`!llvm.ptr<1>` as `(dialect-type "llvm" "ptr" {:addressSpace 1})` and `#vector.punctuation<newline>` as `(dialect-attr
+"vector" "punctuation" {:value "newline"})`: the dialect, the mnemonic, and the ODS parameters by keyword, an absent or
+default one left out. `dialect-type` and `dialect-attr` give the [dialect mnemonic] pair, `dialect-params` the map. A
+symbol whose syntax is not ported, or of an unregistered dialect, stays opaque (`(opaque-type "d" "m<...>")`); the
+helpers read its data's text as before. The helpers that look inside:
 
-- `llvm-ptr-get-address-space` reads `ptr<N>`.
-- `llvm-is-loadable-type` reads an opaque struct and a target extension's name.
-- `enum-attr-keyword` reads `#vector.punctuation<newline>`.
-- `llvm-val-and-bool-struct-type` builds `!llvm.struct<(T, i1)>` as MLIR prints it.
-
-When track F gives these attributes and types forms of their own, `dialect-type`, `dialect-attr` and these helpers are
-the only functions to change (DECISION 633-K2).
+- `llvm-ptr-get-address-space` reads `:addressSpace` (0 when absent, its default).
+- `llvm-is-loadable-type` reads a struct's `:opaque` (an identified struct written `opaque`; a bare `{:name N}` is only a
+  recursive reference inside its own body, an initialized struct) and a target extension's `:extTypeName`.
+- `enum-attr-keyword` reads the one parameter's case string (a bit enum of one case too, `{:value ["fast"]}`).
+- `llvm-val-and-bool-struct-type` builds `(dialect-type "llvm" "struct" {:body [T i1]})`, the reader's form of
+  `!llvm.struct<(T, i1)>`.
+- isCompatiblePtrType reads `!ptr.ptr`'s `:memorySpace`, an `#llvm.address_space`.
+- `attr-type` of a dialect attribute is its AttributeSelfTypeParameter's written type (the form's fifth element), else
+  NoneType, the parameter's default.
 
 **`isStrided`.** MemRefType::isStrided means getStridesAndOffset succeeds (BuiltinTypes.cpp:867-886,
 BuiltinAttributeInterfaces.cpp:161):
@@ -255,8 +260,12 @@ verdict. The order of the checks and their messages are ML6's.
 ## 7. Decisions
 
 - **633-K1, an SSA value is its type** (taken). The predicates see only types, attributes and the op's shape.
-- **633-K2, dialect attributes and types are opaque today** (taken, pending track F). The helpers that read opaque data are
-  listed in §2.
+- **633-K2, dialect attributes and types** (settled when track F merged): the helpers read F's structured forms, and the
+  opaque forms of the symbols F does not port (§2). The palette's values are MLIR's: ten of its LLVM attribute values, which
+  the opaque reader let through, are respelled as MLIR reads them (`#llvm.di_expression<>`, not `<[]>`; the required
+  parameters of `memory_effects`, `denormal_fpenv`, `function_entry_count`, `tbaa_tag`, `di_label`, `di_local_variable`
+  and `di_global_variable`; `#llvm<comdat any>`, ComdatAttr's format `$comdat` with no `<`), and `!llvm.token`, no type
+  of MLIR 23's LLVM dialect, is gone. The cases changed only in those values' texts.
 - **633-K3, `isStrided` with floordiv, ceildiv or mod** (settled by option (a), the coordinator's follow-up): first it
   threw; now simplifyAffineExpr is ported (doc/mlir/AFFINE.md) and `is-strided` answers. The core tier has 2 sections
   with such a layout, and no op whose constraints call `isStrided` sees one, so no recorded verdict changed.

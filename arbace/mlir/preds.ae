@@ -290,7 +290,7 @@
   "Whether a form is a type form (doc/mlir/SPEC.md §3)."
   [x]
   (cond (symbol? x) (boolean (or (int-type x) (b/scalar-types (name x))))
-        (seq? x) (contains? '#{complex tuple vector tensor memref fn opaque-type} (first x))
+        (seq? x) (contains? '#{complex tuple vector tensor memref fn dialect-type opaque-type} (first x))
         :else false))
 
 (defn type-class
@@ -311,23 +311,33 @@
             nil)))
 
 (defn- dialect-symbol-parts
-  "A dialect symbol's [dialect mnemonic] from its opaque form's data: the identifier before its `<`, if any."
+  "A dialect symbol's [dialect mnemonic]: a structured form's (`(dialect-type \"llvm\" \"ptr\" {:addressSpace 1})`, ML4,
+  doc/mlir/ATTRS.md), or an opaque form's (an unregistered dialect's symbol, or a registered one whose syntax is not
+  ported: `(opaque-type \"d\" \"m<...>\")`), its mnemonic the data's leading identifier."
   [x]
-  (when (contains? '#{opaque-type opaque-attr} (head x))
-    (let [^String data (nth x 2)
-          m (re-find #"^[A-Za-z_][A-Za-z0-9_$.]*" data)]
-      [(second x) m])))
+  (case (head x)
+    (dialect-type dialect-attr) [(second x) (nth x 2)]
+    (opaque-type opaque-attr) (let [^String data (nth x 2)
+                                    m (re-find #"^[A-Za-z_][A-Za-z0-9_$.]*" data)]
+                                [(second x) m])
+    nil))
 
 (defn dialect-type
-  "A dialect type's [dialect mnemonic], or nil. Today's reader keeps a dialect type opaque, `(opaque-type \"llvm\"
-  \"ptr<1>\")` (doc/mlir/SPEC.md §1); its mnemonic is its data's leading identifier."
+  "A dialect type's [dialect mnemonic], or nil: `(dialect-type D M PARAMS)`, or `(opaque-type D DATA)` when its syntax is
+  not ported."
   [t]
-  (when (= 'opaque-type (head t)) (dialect-symbol-parts t)))
+  (when (contains? '#{dialect-type opaque-type} (head t)) (dialect-symbol-parts t)))
 
 (defn dialect-attr
   "A dialect attribute's [dialect mnemonic], or nil (as dialect-type)."
   [a]
-  (when (= 'opaque-attr (head a)) (dialect-symbol-parts a)))
+  (when (contains? '#{dialect-attr opaque-attr} (head a)) (dialect-symbol-parts a)))
+
+(defn dialect-params
+  "A structured dialect symbol's PARAMS map (the ODS parameters by keyword, an absent or default one left out), or nil
+  for an opaque form."
+  [x]
+  (when (contains? '#{dialect-type dialect-attr} (head x)) (nth x 3)))
 
 (defn dialect-type? [t d m] (= [d m] (dialect-type t)))
 (defn dialect-attr? [a d m] (= [d m] (dialect-attr a)))
@@ -354,6 +364,8 @@
             dense-resource (nth a 2)
             sparse (nth a 3)
             opaque-attr (if (> (count a) 3) (nth a 3) 'none)
+            ;; AttributeSelfTypeParameter's written type, else its default, NoneType (AttrTypeBase.td)
+            dialect-attr (if (> (count a) 4) (nth a 4) 'none)
             (bad! "not a typed attribute" a))))
 
 (defn attr-class
@@ -632,11 +644,17 @@
 
 (defn enum-attr-keyword
   "An enum attribute's case as the dialect's EnumAttr prints it, `#d.m<case>` (EnumAttr.td's default assemblyFormat
-  `<$value>`): today's opaque form's data inside its angle brackets."
+  `<$value>`): the structured form's one parameter, its case's string (`(dialect-attr \"vector\" \"punctuation\" {:value
+  \"newline\"})`, doc/mlir/ATTRS.md); an opaque form's data inside its angle brackets."
   [a]
-  (if-let [[_ k] (and (= 'opaque-attr (head a)) (re-matches #"[A-Za-z_][A-Za-z0-9_$.]*\s*<\s*([A-Za-z_][A-Za-z0-9_]*)\s*>" (nth a 2)))]
-    k
-    (bad! "not an enum attribute" a)))
+  (let [ps (dialect-params a)
+        v (when (= 1 (count ps)) (val (first ps)))
+        ;; an int enum's case, or a bit enum of one case (`#arith.fastmath<fast>`, `{:value ["fast"]}`)
+        k (cond (string? v) v
+                (and (vector? v) (= 1 (count v)) (string? (first v))) (first v)
+                (= 'opaque-attr (head a))
+                (second (re-matches #"[A-Za-z_][A-Za-z0-9_$.]*\s*<\s*([A-Za-z_][A-Za-z0-9_]*)\s*>" (nth a 2))))]
+    (or k (bad! "not an enum attribute" a))))
 (defn static-cast-int [x] (if (integer? x) x (bad! "not an integer" x)))
 
 ;; enum attributes whose C++ class EnumsGen specializes (EnumAttr.td:313 IntEnumAttrBase, :422 BitEnumAttrBase; their
@@ -661,8 +679,10 @@
   address space: of the dialects' types, the ptr dialect's `!ptr.ptr<#llvm.address_space<N>>` (PtrTypes; memrefs have an
   element type)."
   [t]
-  (boolean (when-let [[d m] (dialect-type t)]
-             (and (= ["ptr" "ptr"] [d m]) (re-matches #"ptr<\s*#llvm\.address_space(<\s*[0-9]+\s*>)?\s*>" (nth t 2))))))
+  (boolean (when (= ["ptr" "ptr"] (dialect-type t))
+             (if-let [ps (dialect-params t)]
+               (= ["llvm" "address_space"] (dialect-attr (:memorySpace ps)))
+               (re-matches #"ptr<\s*#llvm\.address_space(<\s*[0-9]+\s*>)?\s*>" (nth t 2))))))
 (defn llvm-is-compatible-outer-type
   "mlir::LLVM::isCompatibleOuterType (LLVMTypes.cpp:758)."
   [t]
@@ -702,22 +722,31 @@
   [t]
   (and (llvm-is-compatible-outer-type t)
        (not (llvm-type? t "void" "func"))
-       (not (and (llvm-type? t "struct") (re-matches #"(?s)struct<\s*\"([^\"\\]|\\.)*\"\s*(,\s*opaque\s*)?>" (nth t 2))))
+       ;; LLVM's struct syntax writes an identified struct's body or `opaque` (LLVMTypeSyntax.cpp's parseStructType): an
+       ;; uninitialized one is `{:name N :opaque true}`, a bare `{:name N}` only a recursive reference inside its own body
+       (not (and (llvm-type? t "struct")
+                 (if-let [ps (dialect-params t)]
+                   (true? (:opaque ps))
+                   (re-matches #"(?s)struct<\s*\"([^\"\\]|\\.)*\"\s*(,\s*opaque\s*)?>" (nth t 2)))))
        (not (and (llvm-type? t "target")
-                 (not (re-find #"^target<\s*\"(spirv\.|aarch64\.svcount\")" (nth t 2)))))))
+                 (not (if-let [ps (dialect-params t)]
+                        (let [^String n (:extTypeName ps)] (or (.startsWith n "spirv.") (= "aarch64.svcount" n)))
+                        (re-find #"^target<\s*\"(spirv\.|aarch64\.svcount\")" (nth t 2))))))))
 (defn llvm-ptr-get-address-space
   "LLVMPointerType::getAddressSpace (LLVMTypes.td's LLVMPointerType: `ptr` or `ptr<N>`)."
   [t]
-  (if-let [[_ n] (and (llvm-type? t "ptr") (re-matches #"ptr(?:<\s*([0-9]+)\s*>)?" (nth t 2)))]
-    (if n (Long/parseLong n) 0)
-    (bad! "not an llvm pointer type" t)))
+  (cond (not (llvm-type? t "ptr")) (bad! "not an llvm pointer type" t)
+        (dialect-params t) (long (get (dialect-params t) :addressSpace 0))
+        :else (if-let [[_ n] (re-matches #"ptr(?:<\s*([0-9]+)\s*>)?" (nth t 2))]
+                (if n (Long/parseLong n) 0)
+                (bad! "not an llvm pointer type" t))))
 (defn llvm-val-and-bool-struct-type
-  "getValAndBoolStructType (LLVMDialect.cpp:3734): the literal struct {T, i1}, as the opaque form MLIR prints it
-  (`!llvm.struct<(T, i1)>`, the element types printed as LLVM's type syntax prints them: builtin types as written, the
-  dialect's own without `!llvm.`)."
+  "getValAndBoolStructType (LLVMDialect.cpp:3734): the literal struct {T, i1} (LLVMStructType::getLiteral, not packed),
+  as the reader gives `!llvm.struct<(T, i1)>`: `(dialect-type \"llvm\" \"struct\" {:body [T i1]})`, its default
+  `:packed false` left out (doc/mlir/ATTRS.md)."
   [t]
-  (let [s (fn [x] (if-let [[d _] (dialect-type x)] (if (= "llvm" d) (nth x 2) (p/type-str x)) (p/type-str x)))]
-    (list 'opaque-type "llvm" (str "struct<(" (s t) ", i1)>"))))
+  (need-type t)
+  (list 'dialect-type "llvm" "struct" {:body [t 'i1]}))
 
 ;; arith and math (mlir/lib/Dialect/Arith/IR/ArithOps.cpp:194, mlir/lib/Dialect/Math/IR/MathOps.cpp:24, the same code)
 (defn get-i1-same-shape
