@@ -3,7 +3,9 @@
   files are made from MLIR's tests at the pin into the work directory (.tmp/filecheck-bench/ by default), so that the
   same files can be given to `bin/filecheck` or to the host's FileCheck by hand; each workload is then run in this process
   by arbace.filecheck/run (its namespaces already loaded) and its wall time, exit status and the digest of its output
-  printed. The digests are the outputs' identity: a change to the port's speed must leave them unchanged.
+  printed. The digests are the outputs' identity: a change to the port's speed must leave them unchanged. A plain run
+  compares them with test/mlir/filecheck-bench.edn (--record rewrites it) and judges the negative controls of
+  test/mlir/controls-filecheck-bench.edn, which must fail.
 
     anchored      Vector/canonicalize.mlir (4,424 lines), every line as an anchored CHECK-NEXT: {{^}}LINE{{$}} (an empty
                   one CHECK-EMPTY:)
@@ -93,6 +95,7 @@
     (subs (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d)) 0 16)))
 
 (defn- record-file ^String [] (str (root) "/test/mlir/filecheck-bench.edn"))
+(defn- controls-file ^String [] (str (root) "/test/mlir/controls-filecheck-bench.edn"))
 
 (defn -main [& args]
   (let [args (vec args)
@@ -127,15 +130,12 @@
       (let [rec (into {} (map (fn [[n e d]] [n [e d]]) (read-string (slurp-l1 (record-file)))))
             judge (fn [[n e d] ref] (= [e d] ref))
             bad (remove #(judge % (rec (first %))) results)
-            ;; negative controls: each run judged against the record of the next workload (in the table's order) whose
-            ;; record differs from its own, and against its own record with the digest's first digit changed: both must fail
-            names (vec (map first rec))
-            other (fn [n] (let [i (.indexOf ^java.util.List names n) k (count names)]
-                            (some (fn [j] (let [m (names (mod (+ i j) k))] (when (not= (rec m) (rec n)) (rec m)))) (range 1 k))))
+            ;; negative controls (test/mlir/controls-filecheck-bench.edn): a run judged against another workload's record, or
+            ;; against its own with the digest's first digit changed: each must fail
+            ran (into {} (map (juxt first identity) results))
             flip (fn [[e ^String d]] [e (str (if (= (first d) \0) "1" "0") (subs d 1))])
-            controls (vec (for [[n :as r] (distinct results) :when (rec n)
-                                ref (keep identity [(other n) (flip (rec n))])]
-                            (judge r ref)))]
+            controls (vec (for [[kind n other] (read-string (slurp-l1 (controls-file))) :let [r (ran n)] :when (and r (rec n))]
+                            (judge r (if (= kind :flip) (flip (rec n)) (rec other)))))]
         (println "outputs as recorded:" (- (count results) (count bad)) "of" (count results)
                  (if (seq bad) (str "; differing: " (pr-str (vec bad))) ""))
         (println "negative controls:" (count controls) "of which failing as they must:" (count (remove true? controls)))
