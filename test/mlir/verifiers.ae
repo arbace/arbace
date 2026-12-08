@@ -1,0 +1,195 @@
+(ns mlir.verifiers
+  "bin/repr-mlir verifier-census and verifier-scan (queue 633, E1e; doc/mlir/OPS-E1.md, E1e): ML6's hand verifiers.
+
+  verifier-census: every op of the core tier's dialects (doc/mlir/MLIR-SURVEY.md's glossary: builtin, func, arith, math, cf,
+  scf, memref, tensor, vector, affine, linalg, index, complex, ub, bufferization, llvm) whose ODS record has `hasVerifier` or
+  `hasRegionVerifier` (mlir/ods.edn's :flags :has-verifier, :has-region-verifier), each marked with the C++ its registration
+  ports (arbace.repr.mlir.ops.verify-util/port!'s :verify-cpp, :verify-by) or another track's port outside the registry
+  (by-others); test/mlir/verifier-census.edn holds it (--record writes it, a plain run compares).
+
+  verifier-scan: every section of the core tier (.tmp/repr-mlir/lists/core-tier.tsv, bin/repr-mlir corpus's) read and judged
+  whole by asm/verify-failure (the registrations' :verify and :verify-regions in MLIR's order, the section's forms bound)
+  against its `expected-error` texts: a section that expects errors :match (the first failure is one of them), :other (a
+  failure that is none of them), :none (no failure; its dialect the op on the expected error's line), :unread; a section that
+  expects none :ok or :false (a false positive). Per dialect: the sections' counts, a valid section counted under each dialect
+  whose ops it holds. Arguments: dialect names (only the sections that name one of their ops), `--load FILE` (a file loaded
+  first: a verifier being written)."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.dialects]
+            [arbace.string :as str]))
+
+(def core-dialects
+  ["builtin" "func" "arith" "math" "cf" "scf" "memref" "tensor" "vector" "affine" "linalg" "index" "complex" "ub"
+   "bufferization" "llvm"])
+
+(def by-others
+  "Hand verifiers of the core ported outside the op registry."
+  {"builtin.module" {:by "M" :cpp ["mlir/lib/IR/BuiltinDialect.cpp: ModuleOp::verify (arbace.mlir.verify, track M)"]}})
+
+(defn census-rows []
+  (let [core (set core-dialects)]
+    (vec (for [[nm d] (sort-by key (:op-index (asm/ods)))
+               :let [flags (set (:flags d)) dia (:dialect d)]
+               :when (and (core dia) (or (flags :has-verifier) (flags :has-region-verifier)))
+               :let [reg (.get ^java.util.Map asm/op-registry nm)
+                     other (by-others nm)
+                     cpp (or (seq (:verify-cpp reg)) (:cpp other))]]
+           (cond-> {:op nm :dialect dia :class (:cpp-class d) :loc (:loc d)
+                    :hand (vec (filter flags [:has-verifier :has-region-verifier]))}
+             cpp (assoc :ported (vec cpp) :by (or (:verify-by reg) (:by other))))))))
+
+(defn census-counts [rows]
+  {:total (count rows)
+   :ported (count (filter :ported rows))
+   :by (into (sorted-map) (frequencies (keep :by rows)))
+   :per-dialect (into (sorted-map) (for [[d rs] (group-by :dialect rows)] [d [(count (filter :ported rs)) (count rs)]]))})
+
+(defn census-text [rows]
+  (with-out-str
+    (println ";; bin/repr-mlir verifier-census's record (test/mlir/verifiers.ae; doc/mlir/OPS-E1.md, E1e): the core tier's ops with a")
+    (println ";; hand verify() or verifyRegions() at llvmorg-23.1.5 and the ports. Written by --record.")
+    (println "{:counts" (pr-str (census-counts rows)))
+    (println " :ops")
+    (println "  [")
+    (doseq [r rows] (println (str "   " (pr-str r))))
+    (println "  ]}")))
+
+(defn census-main [record?]
+  (let [rows (census-rows) txt (census-text rows) f "test/mlir/verifier-census.edn"
+        {:keys [total ported by per-dialect]} (census-counts rows)]
+    (println (str "verifier-census: " total " core ops with a hand verifier, " ported " ported " (pr-str by)))
+    (doseq [[d [p n]] per-dialect] (println (str "  " d ": " p " of " n)))
+    (if record?
+      (do (spit f txt) (println (str "verifier-census: wrote " f)))
+      (let [old (try (slurp f) (catch Exception _ nil))]
+        (if (= old txt)
+          (println "verifier-census: as recorded")
+          (do (println "verifier-census: differs from" f "(--record to keep)") (System/exit 1)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the scan
+
+(defn- walk-ops [xs]
+  (mapcat (fn [x] (when (and (seq? x) (= 'op (first x)))
+                    (cons x (walk-ops (for [rg (asm/op-regions x) blk (rest rg) o (drop 3 blk)] o)))))
+          xs))
+
+(defn- dialect-of [^String nm] (let [i (.indexOf nm ".")] (when (pos? i) (subs nm 0 i))))
+
+(defn- msg-dialect "The dialect of the op a diagnostic names (`'tensor.extract' op ...`), nil when none." [^String v]
+  (when v (when-let [[_ n] (re-find #"'([a-z_][a-z0-9_]*\.[A-Za-z0-9_.]+)' op" v)] (dialect-of n))))
+
+(defn- expectations
+  "The section's expected errors: [[line-index text] ...], the line the directive points to (@+N, @-N, @above, @below or its
+  own)."
+  [^String s]
+  (let [lines (vec (str/split-lines s))]
+    (vec (for [[i l] (map-indexed vector lines)
+               [_ at txt] (re-seq #"expected-error\s*(@[^\s{]*)?\s*\{\{(.*?)\}\}" l)
+               :let [t (cond (nil? at) i
+                             (= "@above" at) (dec i)
+                             (= "@below" at) (inc i)
+                             (re-matches #"@[+-][0-9]+" at) (+ i (Long/parseLong (str/replace (subs at 1) "+" "")))
+                             :else i)]]
+           [(get lines t "") txt]))))
+
+(defn- line-dialect "The dialect of the first op named on the line (custom or generic)." [^String l]
+  (when-let [[_ n] (re-find #"(?:^|=\s*|\s|\")([a-z_][a-z0-9_]*\.[a-z0-9_.]+)" (str/trim l))] (dialect-of n)))
+
+(defn judge-section
+  "{:verdict V :v MSG :dialects #{...}} of the section text `s` of the file text `txt`."
+  [^String txt ^String s]
+  (let [r (try (m/read-section s) (catch Throwable e {:error (str e)}))
+        exps (expectations s)
+        expects (m/expects-errors? txt s)]
+    (if-let [fs (:forms r)]
+      (let [v (try (asm/verify-failure fs) (catch Throwable e (str "THREW " e)))
+            dias (set (keep #(dialect-of (asm/op-name %)) (walk-ops fs)))
+            hit (and (string? v) (some (fn [[_ t]] (.contains ^String v ^String t)) exps))]
+        {:verdict (cond (and expects hit) :match (and expects v) :other expects :none v :false :else :ok)
+         :v v :dialects dias
+         :dialect (or (msg-dialect v) (some (fn [[l _]] (line-dialect l)) exps))
+         :expected (mapv second exps)})
+      {:verdict (if expects :unread :unread-valid) :dialects #{}
+       :dialect (some (fn [[l _]] (line-dialect l)) exps)})))
+
+(defn scan-main [args]
+  (let [loads (keep (fn [[a b]] (when (= "--load" a) b)) (partition 2 1 (concat args [nil])))
+        _ (doseq [f loads] (load-file f))
+        dias (set (remove (set loads) (remove #(.startsWith ^String % "--") args)))
+        lines (vec (remove str/blank? (str/split-lines (slurp ".tmp/repr-mlir/lists/core-tier.tsv"))))
+        cache (java.util.HashMap.)
+        stats (java.util.TreeMap.)
+        bump (fn [d k] (let [d (or d "?") m (or (.get stats d) {})] (.put stats d (update m k (fnil inc 0)))))
+        out (java.util.ArrayList.)]
+    (doseq [line lines]
+      (let [[id f a b] (str/split line #"\t")
+            ^String txt (or (.get cache f) (let [t (m/slurp-latin1 f)] (.put cache f t) t))
+            s (subs txt (Long/parseLong a) (Long/parseLong b))]
+        (when (or (empty? dias) (some #(.contains s (str % ".")) dias))
+          (let [{:keys [verdict v dialects dialect expected]} (judge-section txt s)]
+            (case verdict
+              :ok (doseq [d dialects] (bump d :valid-ok))
+              (:match :other :none :false :unread) (bump (if (= :false verdict) (msg-dialect v) dialect) verdict)
+              :unread-valid (bump "?" :unread-valid))
+            (when (contains? #{:other :none :false} verdict)
+              (.add out (str id "\t" (name verdict) "\t" (or (if (= :false verdict) (msg-dialect v) dialect) "?") "\t" v
+                             "\t" (pr-str (vec (take 2 expected))))))))))
+    (doseq [l out] (println l))
+    (println "verifier-scan: per dialect (match, other, none, false, valid-ok, unread)")
+    (doseq [[d m] stats
+            :when (or (empty? dias) (dias d))]
+      (println (str "  " d ": " (get m :match 0) " match, " (get m :other 0) " other, " (get m :none 0) " none, "
+                    (get m :false 0) " false, " (get m :valid-ok 0) " valid-ok, " (get m :unread 0) " unread")))
+    (let [tot (fn [k] (reduce + (map #(get % k 0) (vals stats))))]
+      (println (str "verifier-scan: " (tot :match) " match, " (tot :other) " other, " (tot :none) " none, " (tot :false)
+                    " false"))
+      (when (pos? (tot :false)) (System/exit 1)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the ported verifiers' cases (test/mlir/ops-e1e/GROUP.edn), run by bin/repr-mlir ops-test
+
+(defn- section-verify [text]
+  (let [r (m/read-section text)]
+    (if-let [fs (:forms r)] (asm/verify-failure fs) [:no-forms (pr-str (or (:error r) (:custom r)))])))
+
+(defn- expected? [v msg] (if msg (and (string? v) (.contains ^String v ^String msg)) (nil? v)))
+
+(defn run-cases
+  "A group's cases file, {:cases [[label TEXT :section MSG-or-nil] ...] :controls [{:id :mode :subject ...} ...]}: each case's
+  section judged whole by asm/verify-failure (nil when MSG is nil, else a message containing MSG); each control must differ:
+  :verify (the subject's section judged against the reference's expectation), :mute-verify (the subject judged with the op
+  :op's ported verifier taken away, its :verify ODS's checks alone and no :verify-regions: the port is what catches it).
+  `ok` is called (ok label good? detail)."
+  [file ok]
+  (let [{:keys [cases controls]} (binding [*read-eval* false] (read-string (slurp file)))
+        case-of (fn [l] (first (filter #(= l (first %)) cases)))]
+    (doseq [[label text _ msg] cases]
+      (let [v (try (section-verify text) (catch Exception e [:threw (.getMessage e)]))]
+        (ok (str "verify: " label) (expected? v msg) (pr-str v))))
+    (doseq [{:keys [id mode subject reference op]} controls]
+      (let [[_ st _ smsg] (case-of subject)
+            v (try
+                (case mode
+                  :verify (let [[_ _ _ rmsg] (case-of reference)]
+                            (if (expected? (section-verify st) rmsg) :same :differs))
+                  :mute-verify (let [^java.util.Map reg asm/op-registry orig (.get reg op)]
+                                 (try (.put reg op (-> orig (assoc :verify (arbace.repr.mlir.ops.common/with-ods-verify nil))
+                                                       (dissoc :verify-regions)))
+                                      (if (expected? (section-verify st) smsg) :same :differs)
+                                      (finally (.put reg op orig)))))
+                (catch Exception e (str "threw: " (.getMessage e))))]
+        (ok (str "control " id ": must differ") (= :differs v) (pr-str v))))))
+
+(defn cases-main
+  "Runs the cases files given (test/mlir/ops-e1e/GROUP.edn) after loading the files of `loads` (a verifier being written)."
+  [files loads]
+  (doseq [f loads] (load-file f))
+  (let [fails (atom 0) n (atom 0)
+        ok (fn [label good? detail]
+             (swap! n inc)
+             (if good? (println (str "ok   " label)) (do (swap! fails inc) (println (str "FAIL " label ": " detail)))))]
+    (doseq [f files] (run-cases f ok))
+    (println (str "verifier cases: " @n " checks, " @fails " failing"))
+    (when (pos? @fails) (System/exit 1))))
