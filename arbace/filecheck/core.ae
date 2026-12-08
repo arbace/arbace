@@ -1,0 +1,1432 @@
+(ns arbace.filecheck.core
+  "FileCheck's library: a port of llvm-project 23.1.5's llvm/lib/FileCheck/FileCheck.cpp, FileCheckImpl.h and
+  llvm/include/llvm/FileCheck/FileCheck.h (Apache-2.0 WITH LLVM-exception; doc/mlir/FILECHECK.md). The same steps in the
+  same order: the check file read into patterns (readCheckFile, FindFirstMatchingPrefix, FindCheckType, parsePattern
+  with its numeric expressions), the input checked against them (checkInput, Check, CheckDag, CheckNot, CheckNext,
+  CheckSame), each match result printed (printMatch, printNoMatch, printFuzzyMatch, printSubstitutions,
+  printVariableDefs) or recorded for the input dump (FileCheckDiagList).
+
+  A StringRef is an R: the whole buffer's text, a [b, e) slice of it and the buffer's base address, so that data() is
+  base + b and no slice copies the input. APInt arithmetic is exact (BigInteger): FileCheck widens an APInt on every
+  overflow and makes every literal and matched value signed-safe (toSigned), so its values are the mathematical ones."
+  (:require [arbace.filecheck.regex :as rx]
+            [arbace.filecheck.sm :as sm :refer [w]]
+            [arbace.string :as str])
+  (:import [java.util ArrayList HashMap HashSet TreeMap LinkedHashMap Map$Entry]
+           [java.math BigInteger]
+           [arbace.filecheck.sm OStream]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic ^OStream *errs* "errs()" nil)
+(def ^:dynamic *sm* "The SourceMgr" nil)
+
+(def ^:const NPOS Long/MAX_VALUE)
+
+;; ---------------------------------------------------------------------------------------------
+;; StringRef
+
+(deftype R [^String s ^long b ^long e ^long base]
+  Object
+  (toString [_] (.substring s (int b) (int e))))
+
+(defn r-of ^R [^arbace.filecheck.sm.Buf buf] (R. (.-text buf) 0 (.length ^String (.-text buf)) (.-base buf)))
+(defn r-str ^String [^R r] (.substring ^String (.-s r) (int (.-b r)) (int (.-e r))))
+(defn r-len ^long [^R r] (- (.-e r) (.-b r)))
+(defn r-empty? [^R r] (== (.-b r) (.-e r)))
+(defn r-ptr ^long [^R r] (+ (.-base r) (.-b r)))
+(defn r-end ^long [^R r] (+ (.-base r) (.-e r)))
+(defn r-at ^long [^R r ^long i]
+  ;; Data[i]: past the end of the slice it reads on into the buffer, which ends in a NUL
+  (let [p (+ (.-b r) i)] (if (< p (.length ^String (.-s r))) (int (.charAt ^String (.-s r) (int p))) 0)))
+(defn r-front ^long [^R r] (r-at r 0))
+(defn r-back ^long [^R r] (r-at r (dec (r-len r))))
+(defn r-range [^R r] [(r-ptr r) (r-end r)])
+
+(defn r-sub
+  "StringRef::substr(Start, N)."
+  (^R [^R r ^long start] (r-sub r start NPOS))
+  (^R [^R r ^long start ^long n]
+   (let [len (r-len r) start (min start len) n (min n (- len start))]
+     (R. (.-s r) (+ (.-b r) start) (+ (.-b r) start n) (.-base r)))))
+
+(defn r-slice ^R [^R r ^long start ^long end]
+  (let [len (r-len r) start (min start len) end (max start (min end len))]
+    (R. (.-s r) (+ (.-b r) start) (+ (.-b r) end) (.-base r))))
+(defn r-take ^R [^R r ^long n] (r-sub r 0 n))
+(defn r-drop ^R [^R r ^long n] (r-sub r n))
+(defn r-drop-back ^R [^R r ^long n] (r-sub r 0 (- (r-len r) (min n (r-len r)))))
+
+(defn r-find
+  "StringRef::find(Str, From): an offset into r, or NPOS."
+  (^long [^R r ^String needle] (r-find r needle 0))
+  (^long [^R r ^String needle ^long from]
+   (if (> from (r-len r))
+     NPOS
+     (let [i (rx/index-of (.-s r) needle (+ (.-b r) from) (.-e r))] (if (neg? i) NPOS (- i (.-b r)))))))
+
+(defn r-contains? [^R r ^String needle] (not= (r-find r needle) NPOS))
+
+(defn r-starts? [^R r ^String p]
+  (and (<= (.length p) (r-len r)) (.startsWith ^String (.-s r) p (int (.-b r)))))
+
+(defn r-consume
+  "StringRef::consume_front: the rest, or nil."
+  [^R r ^String p] (when (r-starts? r p) (r-drop r (.length p))))
+
+(defn- ascii-lower ^long [^long c] (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+
+(defn r-consume-insensitive [^R r ^String p]
+  (when (and (<= (.length p) (r-len r))
+             (loop [i 0] (or (== i (.length p))
+                             (and (== (ascii-lower (r-at r i)) (ascii-lower (int (.charAt p i)))) (recur (inc i))))))
+    (r-drop r (.length p))))
+
+(defn r-find-first-of
+  "find_first_of(Chars, From)."
+  (^long [^R r ^String chars] (r-find-first-of r chars 0))
+  (^long [^R r ^String chars ^long from]
+   (let [n (r-len r)]
+     (loop [i from] (cond (>= i n) NPOS
+                          (>= (.indexOf chars (int (r-at r i))) 0) i
+                          :else (recur (inc i)))))))
+
+(defn r-find-first-not-of ^long [^R r ^String chars]
+  (let [n (r-len r)]
+    (loop [i 0] (cond (>= i n) NPOS
+                      (neg? (.indexOf chars (int (r-at r i)))) i
+                      :else (recur (inc i))))))
+
+(def ^:const space-chars " \t")
+(def ^:const ws-chars " \t\n\u000b\f\r")
+
+(defn r-ltrim (^R [^R r] (r-ltrim r ws-chars))
+  (^R [^R r ^String chars] (r-drop r (min (r-len r) (r-find-first-not-of r chars)))))
+
+(defn r-rtrim ^R [^R r ^String chars]
+  (loop [n (r-len r)]
+    (if (and (pos? n) (>= (.indexOf chars (int (r-at r (dec n)))) 0)) (recur (dec n)) (r-take r n))))
+
+(defn r-trim ^R [^R r ^String chars] (r-rtrim (r-ltrim r chars) chars))
+
+(defn r-count-char ^long [^R r ^long c]
+  (let [^String s (.-s r)]
+    (loop [i (.-b r) n 0]
+      (let [j (.indexOf s (int c) (int i))]
+        (if (or (neg? j) (>= j (.-e r))) n (recur (inc j) (inc n)))))))
+
+(defn alpha? [^long c] (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122))))
+(defn digit? [^long c] (and (>= c 48) (<= c 57)))
+(defn alnum? [^long c] (or (alpha? c) (digit? c)))
+
+;; ---------------------------------------------------------------------------------------------
+;; StringRef's integer parsing (StringRef.cpp)
+
+(defn auto-sense-radix
+  "getAutoSenseRadix: [radix rest]."
+  [^R s]
+  (cond (r-empty? s) [10 s]
+        (r-consume-insensitive s "0x") [16 (r-consume-insensitive s "0x")]
+        (r-consume-insensitive s "0b") [2 (r-consume-insensitive s "0b")]
+        (r-consume s "0o") [8 (r-consume s "0o")]
+        (and (== (r-at s 0) 48) (> (r-len s) 1) (digit? (r-at s 1))) [8 (r-drop s 1)]
+        :else [10 s]))
+
+(defn- digit-value ^long [^long c]
+  (cond (digit? c) (- c 48)
+        (and (>= c 97) (<= c 122)) (+ (- c 97) 10)
+        (and (>= c 65) (<= c 90)) (+ (- c 65) 10)
+        :else 99))
+
+(def ^:private two64 (.shiftLeft BigInteger/ONE 64))
+
+(defn consume-unsigned
+  "consumeUnsignedInteger(Str, Radix, ULL): [BigInteger rest] or nil (nothing consumed, or above 2^64-1)."
+  [^R s ^long radix]
+  (let [[radix ^R s] (if (zero? radix) (auto-sense-radix s) [radix s])
+        radix (long radix)]
+    (when-not (r-empty? s)
+      (loop [i 0 v BigInteger/ZERO]
+        (let [d (if (< i (r-len s)) (digit-value (r-at s i)) 99)]
+          (if (< d radix)
+            (let [v (.add (.multiply v (BigInteger/valueOf radix)) (BigInteger/valueOf d))]
+              (when (neg? (.compareTo v two64)) (recur (inc i) v)))
+            (when (pos? i) [v (r-drop s i)])))))))
+
+(defn consume-uint32
+  "consumeInteger<unsigned>(Radix, Result)."
+  [^R s ^long radix]
+  (when-let [[^BigInteger v rest] (consume-unsigned s radix)]
+    (when (< (.bitLength v) 33) (when (<= (.longValue v) 0xffffffff) [(.longValue v) rest]))))
+
+(defn consume-int64
+  "consumeInteger<int64_t>(Radix, Result) (consumeSignedInteger)."
+  [^R s ^long radix]
+  (if-not (r-starts? s "-")
+    (when-let [[^BigInteger v rest] (consume-unsigned s radix)]
+      (when (< (.bitLength v) 64) [(.longValue v) rest]))
+    (when-let [[^BigInteger v rest] (consume-unsigned (r-drop s 1) radix)]
+      (when (<= (.compareTo v (.shiftLeft BigInteger/ONE 63)) 0) [(.longValue (.negate v)) rest]))))
+
+(defn get-as-uint32
+  "getAsInteger<unsigned>(Radix, Result): the whole string, or nil."
+  [^R s ^long radix]
+  (when-let [[v ^R rest] (consume-uint32 s radix)] (when (r-empty? rest) v)))
+
+(defn consume-apint
+  "StringRef::consumeInteger(Radix, APInt&): [BigInteger rest] or nil. After the radix's prefix, leading zeros go;
+  a failure is only a string of which nothing was consumed (so \"0xg\" is 0 with \"g\" left)."
+  [^R this ^long radix]
+  (let [[radix ^R s] (if (zero? radix) (auto-sense-radix this) [radix this])
+        radix (long radix)]
+    (when-not (r-empty? s)
+      (let [s (r-ltrim s "0")]
+        (if (r-empty? s)
+          [BigInteger/ZERO s]
+          (loop [i 0 v BigInteger/ZERO]
+            (let [d (if (< i (r-len s)) (digit-value (r-at s i)) 99)]
+              (if (< d radix)
+                (recur (inc i) (.add (.multiply v (BigInteger/valueOf radix)) (BigInteger/valueOf d)))
+                (let [rest (r-drop s i)]
+                  (when-not (== (r-len this) (r-len rest)) [v rest]))))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Errors
+
+(defn- diag-err
+  "ErrorDiagnostic::get(SM, Loc, Msg[, Range])."
+  ([^long loc msg] (sm/diag-error *sm* loc msg nil))
+  ([^long loc msg range] (sm/diag-error *sm* loc msg range)))
+
+(defn- diag-err-r
+  "ErrorDiagnostic::get(SM, Buffer, Msg): at the buffer's start, its range kept."
+  [^R r msg] (sm/diag-error *sm* (r-ptr r) msg (r-range r)))
+
+(defn- print-message
+  ([loc kind msg] (sm/print-message *errs* *sm* loc kind msg nil))
+  ([loc kind msg ranges] (sm/print-message *errs* *sm* loc kind msg ranges)))
+
+(defn- err? [x] (sm/err? x))
+
+(defn- fail [] (throw (ex-info "FileCheck parse error" {::fail true})))
+
+(defmacro ^:private failing
+  "Runs body; a fail inside makes it true (LLVM's `return true` on an error already printed), else false."
+  [& body]
+  `(try ~@body false
+        (catch arbace.lang.ExceptionInfo e# (if (::fail (ex-data e#)) true (throw e#)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; ExpressionFormat
+
+(defn fmt
+  ([kind] (fmt kind 0 false))
+  ([kind prec] (fmt kind prec false))
+  ([kind prec alt] {:kind kind :prec (long prec) :alt (boolean alt)}))
+
+(def no-format (fmt :none))
+(defn fmt? [f] (not= (:kind f) :none))
+(defn fmt= [a b] (and (fmt? a) (= a b)))
+
+(defn fmt-str [f]
+  (case (:kind f) :none "<none>" :unsigned "%u" :signed "%d" :hex-upper "%X" :hex-lower "%x"))
+
+(defn wildcard-regex
+  "ExpressionFormat::getWildcardRegex."
+  ^String [f]
+  (let [alt (if (:alt f) "0x" "") prec (:prec f)
+        pr (fn [s] (str alt s "{" prec "}"))]
+    (case (:kind f)
+      :unsigned (if (pos? prec) (pr "([1-9][0-9]*)?[0-9]") "[0-9]+")
+      :signed (if (pos? prec) (pr "-?([1-9][0-9]*)?[0-9]") "-?[0-9]+")
+      :hex-upper (if (pos? prec) (pr "([1-9A-F][0-9A-F]*)?[0-9A-F]") (str alt "[0-9A-F]+"))
+      :hex-lower (if (pos? prec) (pr "([1-9a-f][0-9a-f]*)?[0-9a-f]") (str alt "[0-9a-f]+")))))
+
+(defn matching-string
+  "ExpressionFormat::getMatchingString: the text, or an Err (overflow: a negative value in an unsigned format)."
+  [f ^BigInteger v]
+  (if (and (not= (:kind f) :signed) (neg? (.signum v)))
+    (sm/err {:kind :overflow})
+    (let [radix (if (#{:hex-upper :hex-lower} (:kind f)) 16 10)
+          a (.toString (.abs v) (int radix))
+          a (if (= (:kind f) :hex-upper) (.toUpperCase a) a)
+          sign (if (neg? (.signum v)) "-" "")
+          alt (if (:alt f) "0x" "")
+          prec (long (:prec f))]
+      (if (> prec (.length a))
+        (str sign alt (apply str (repeat (- prec (.length a)) \0)) a)
+        (str sign alt a)))))
+
+(declare consume-apint)
+
+(defn value-from-string-repr
+  "ExpressionFormat::valueFromStringRepr: StringRef::getAsInteger(16 or 10, APInt), whose value stands even where it
+  fails (it asserts, and a release build goes on: \"0X1F\" under --ignore-case is 0)."
+  ^BigInteger [f ^R s]
+  (let [neg (r-starts? s "-") s (if neg (r-drop s 1) s)
+        s (if (and (not= (:kind f) :signed) (:alt f)) (or (r-consume s "0x") s) s)
+        v (or (first (consume-apint s (if (#{:hex-upper :hex-lower} (:kind f)) 16 10))) BigInteger/ZERO)]
+    (if neg (.negate ^BigInteger v) v)))
+
+;; ---------------------------------------------------------------------------------------------
+;; Expressions
+
+(deftype NV [^String name fmt defline ^objects cell])   ; cell: value (BigInteger), string value (R)
+
+(defn- nv-value [^NV v] (aget ^objects (.-cell v) 0))
+(defn- nv-strval [^NV v] (aget ^objects (.-cell v) 1))
+(defn- nv-set! [^NV v val strval] (aset ^objects (.-cell v) 0 val) (aset ^objects (.-cell v) 1 strval))
+(defn- nv-clear! [^NV v] (nv-set! v nil nil))
+
+(deftype Ctx [^HashMap gvt ^HashSet dvt ^HashMap gnvt ^objects line-var ^HashMap regex-cache])
+
+(defn context ^Ctx [] (Ctx. (HashMap.) (HashSet.) (HashMap.) (object-array 1) (HashMap.)))
+
+(defn- make-nv ^NV [name f defline] (NV. (str name) f defline (object-array 2)))
+
+(defn- op-eval
+  "exprAdd, exprSub, exprMul, exprDiv, exprMax, exprMin on exact values."
+  [op ^BigInteger l ^BigInteger r]
+  (case op
+    :add (.add l r)
+    :sub (.subtract l r)
+    :mul (.multiply l r)
+    :div (if (zero? (.signum r)) (sm/err {:kind :overflow}) (.divide l r))
+    :max (if (neg? (.compareTo l r)) r l)
+    :min (if (= (if (neg? (.compareTo l r)) r l) l) r l)))
+
+(defn ast-eval
+  "ExpressionAST::eval: a BigInteger or an Err."
+  [ast]
+  (case (:t ast)
+    :lit (:val ast)
+    :var (let [v (nv-value (:nv ast))] (or v (sm/err {:kind :undef :name (:str ast)})))
+    :bin (let [l (ast-eval (:l ast)) r (ast-eval (:r ast))]
+           (if (or (err? l) (err? r))
+             (sm/join-errors (when (err? l) l) (when (err? r) r))
+             (op-eval (:op ast) l r)))))
+
+(defn- implicit-format
+  "getImplicitFormat: a format or an Err."
+  [ast]
+  (case (:t ast)
+    :lit no-format
+    :var (.-fmt ^NV (:nv ast))
+    :bin (let [lf (implicit-format (:l ast)) rf (implicit-format (:r ast))]
+           (cond
+             (or (err? lf) (err? rf)) (sm/join-errors (when (err? lf) lf) (when (err? rf) rf))
+             (and (fmt? lf) (fmt? rf) (not (fmt= lf rf)))
+             (diag-err-r (:str ast)
+                         (str "implicit format conflict between '" (:str (:l ast)) "' (" (fmt-str lf) ") and '"
+                              (:str (:r ast)) "' (" (fmt-str rf) "), need an explicit format specifier"))
+             :else (if (fmt? lf) lf rf)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Substitutions
+
+(defn- pattern-var-value
+  "FileCheckPatternContext::getPatternVarValue: an R or an Err."
+  [^Ctx ctx ^R name]
+  (or (.get ^HashMap (.-gvt ctx) (r-str name)) (sm/err {:kind :undef :name name})))
+
+(defn- subst-result-regex [^Ctx ctx sub]
+  (if (= (:t sub) :num)
+    (let [v (ast-eval (:ast (:expr sub)))] (if (err? v) v (matching-string (:fmt (:expr sub)) v)))
+    (let [v (pattern-var-value ctx (:from sub))] (if (err? v) v (rx/escape (r-str v))))))
+
+(defn- subst-result-diag [^Ctx ctx sub]
+  (if (= (:t sub) :num)
+    (let [v (subst-result-regex ctx sub)] (if (err? v) v (str "\"" v "\"")))
+    (let [v (pattern-var-value ctx (:from sub))]
+      (if (err? v)
+        v
+        (let [s (r-str v)
+              esc (some #(let [c (int %)] (or (not (sm/print-char? c)) (== c 34))) s)
+              os (sm/ostream false)]
+          (w os \")
+          (if esc (sm/write-escaped os s) (w os s))
+          (w os \")
+          (when esc (w os " (escaped value)"))
+          (sm/os-str os))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Check types
+
+(defn check-type ([kind] {:kind kind :count 1 :literal false}))
+
+(defn- modifiers-desc [ty] (if (:literal ty) "{LITERAL}" ""))
+
+(defn description
+  "FileCheckType::getDescription(Prefix)."
+  ^String [ty ^String prefix]
+  (let [wm (fn [s] (str prefix s (modifiers-desc ty)))]
+    (case (:kind ty)
+      :none "invalid" :misspelled "misspelled"
+      :plain (if (> (long (:count ty)) 1) (wm "-COUNT") (wm ""))
+      :next (wm "-NEXT") :same (wm "-SAME") :not (wm "-NOT") :dag (wm "-DAG") :label (wm "-LABEL")
+      :empty (wm "-EMPTY") :comment prefix :eof "implicit EOF" :bad-not "bad NOT" :bad-count "bad COUNT")))
+
+;; ---------------------------------------------------------------------------------------------
+;; Parsing numeric expressions
+
+(defn parse-variable
+  "Pattern::parseVariable: [{:name R :pseudo bool} rest] or an Err."
+  [^R s]
+  (if (r-empty? s)
+    (diag-err-r s "empty variable name")
+    (let [pseudo (== (r-at s 0) 64)
+          i (if (or (== (r-at s 0) 36) pseudo) 1 0)]
+      (cond
+        (== i (r-len s)) (diag-err-r (r-drop s i) (str "empty " (if pseudo "pseudo " "global ") "variable name"))
+        (not (let [c (r-at s i)] (or (== c 95) (alpha? c)))) (diag-err-r s "invalid variable name")
+        :else (let [n (loop [i (inc i)] (if (and (< i (r-len s)) (let [c (r-at s i)] (or (== c 95) (alnum? c))))
+                                          (recur (inc i)) i))]
+                [{:name (r-take s n) :pseudo pseudo} (r-drop s n)])))))
+
+(defn- parse-numeric-variable-definition
+  [^R expr ^Ctx ctx line f]
+  (let [pv (parse-variable expr)]
+    (if (err? pv)
+      pv
+      (let [[{:keys [name pseudo]} expr] pv
+            nm (r-str name)]
+        (cond
+          pseudo (diag-err-r name "definition of pseudo numeric variable unsupported")
+          (.contains ^HashSet (.-dvt ctx) nm) (diag-err-r name (str "string variable with name '" nm "' already exists"))
+          :else
+          (let [expr (r-ltrim expr space-chars)]
+            (if-not (r-empty? expr)
+              (diag-err-r expr "unexpected characters after numeric variable name")
+              (if-let [^NV v (.get ^HashMap (.-gnvt ctx) nm)]
+                (if (not (fmt= (.-fmt v) f))
+                  (diag-err-r expr "format different from previous variable definition")
+                  v)
+                (make-nv nm f line)))))))))
+
+(defn- parse-numeric-variable-use [^R name pseudo line ^Ctx ctx]
+  (let [nm (r-str name)]
+    (if (and pseudo (not= nm "@LINE"))
+      (diag-err-r name (str "invalid pseudo numeric variable '" nm "'"))
+      (let [^HashMap t (.-gnvt ctx)
+            ^NV v (or (.get t nm) (let [v (make-nv nm (fmt :unsigned) nil)] (.put t nm v) v))
+            dl (.-defline v)]
+        (if (and dl line (== (long dl) (long line)))
+          (diag-err-r name (str "numeric variable '" nm "' defined earlier in the same CHECK directive"))
+          {:t :var :str name :nv v})))))
+
+(declare parse-paren-expr parse-call-expr parse-binop)
+
+(defn- parse-numeric-operand
+  "Pattern::parseNumericOperand: [ast rest] or an Err. ao: :line-var, :legacy-literal or :any."
+  [^R expr ao maybe-invalid-constraint line ctx]
+  (if (r-starts? expr "(")
+    (if (not= ao :any)
+      (diag-err-r expr "parenthesized expression not permitted here")
+      (parse-paren-expr expr line ctx))
+    (let [pv (when (#{:line-var :any} ao) (parse-variable expr))]
+      (cond
+        (and pv (not (err? pv)))
+        (let [[{:keys [name pseudo]} expr] pv]
+          (if (r-starts? (r-ltrim expr space-chars) "(")
+            (if (not= ao :any)
+              (diag-err-r name "unexpected function call")
+              (parse-call-expr expr name line ctx))
+            (let [u (parse-numeric-variable-use name pseudo line ctx)]
+              (if (err? u) u [u expr]))))
+        (and pv (= ao :line-var)) pv
+        :else
+        (let [save expr
+              neg (r-starts? expr "-")
+              expr (if neg (r-drop expr 1) expr)]
+          (if-let [[^BigInteger v rest] (consume-apint expr (if (= ao :legacy-literal) 10 0))]
+            [{:t :lit :str (r-drop-back save (r-len rest)) :val (if neg (.negate v) v)} rest]
+            (diag-err-r save (str "invalid " (if maybe-invalid-constraint "matching constraint or " "")
+                                  "operand format"))))))))
+
+(defn- parse-paren-expr [^R expr line ctx]
+  (let [expr (r-ltrim (r-drop (r-ltrim expr space-chars) 1) space-chars)]
+    (if (r-empty? expr)
+      (diag-err-r expr "missing operand in expression")
+      (let [res (parse-numeric-operand expr :any false line ctx)]
+        (if (err? res)
+          res
+          (let [[ast expr] res
+                res (loop [ast ast expr (r-ltrim expr space-chars)]
+                      (if (and (not (r-empty? expr)) (not (r-starts? expr ")")))
+                        (let [res (parse-binop expr expr ast false line ctx)]
+                          (if (err? res) res (let [[ast rest] res] (recur ast (r-ltrim rest space-chars)))))
+                        [ast expr]))]
+            (if (err? res)
+              res
+              (let [[ast expr] res]
+                (if-let [rest (r-consume expr ")")]
+                  [ast rest]
+                  (diag-err-r expr "missing ')' at end of nested expression"))))))))))
+
+(defn- parse-binop
+  "Pattern::parseBinop(Expr, RemainingExpr, LeftOp, IsLegacyLineExpr): [ast rest] or an Err."
+  [^R outer ^R rem left legacy line ctx]
+  (let [rem (r-ltrim rem space-chars)]
+    (if (r-empty? rem)
+      [left rem]
+      (let [op-loc (r-ptr rem) c (r-front rem) rem (r-drop rem 1)
+            op (case (int c) 43 :add 45 :sub nil)]
+        (if-not op
+          (diag-err op-loc (str "unsupported operation '" (char c) "'"))
+          (let [rem (r-ltrim rem space-chars)]
+            (if (r-empty? rem)
+              (diag-err-r rem "missing operand in expression")
+              (let [res (parse-numeric-operand rem (if legacy :legacy-literal :any) false line ctx)]
+                (if (err? res)
+                  res
+                  (let [[right rem] res]
+                    [{:t :bin :str (r-drop-back outer (r-len rem)) :op op :l left :r right} rem]))))))))))
+
+(def ^:private functions {"add" :add "div" :div "max" :max "min" :min "mul" :mul "sub" :sub})
+
+(defn- parse-call-expr [^R expr ^R fname line ctx]
+  (let [expr (r-ltrim expr space-chars)
+        op (functions (r-str fname))]
+    (if-not op
+      (diag-err-r fname (str "call to undefined function '" fname "'"))
+      (let [res (loop [expr (r-ltrim (r-drop expr 1) space-chars) args []]
+                  (if (or (r-empty? expr) (r-starts? expr ")"))
+                    [args expr]
+                    (if (r-starts? expr ",")
+                      (diag-err-r expr "missing argument")
+                      (let [outer expr
+                            arg (loop [arg (parse-numeric-operand expr :any false line ctx)]
+                                  (if (err? arg)
+                                    arg
+                                    (let [[ast expr] arg]
+                                      (if (r-empty? expr)
+                                        arg
+                                        (let [expr (r-ltrim expr space-chars)]
+                                          (if (or (r-starts? expr ",") (r-starts? expr ")"))
+                                            [ast expr]
+                                            (recur (parse-binop outer expr ast false line ctx))))))))]
+                        (if (err? arg)
+                          arg
+                          (let [[ast expr] arg
+                                args (conj args ast)
+                                expr (r-ltrim expr space-chars)]
+                            (if-let [expr (r-consume expr ",")]
+                              (let [expr (r-ltrim expr space-chars)]
+                                (if (r-starts? expr ")")
+                                  (diag-err-r expr "missing argument")
+                                  (recur expr args)))
+                              [args expr])))))))]
+        (if (err? res)
+          res
+          (let [[args expr] res]
+            (if-let [expr (r-consume expr ")")]
+              (if (== (count args) 2)
+                [{:t :bin :str expr :op op :l (args 0) :r (args 1)} expr]
+                (diag-err-r fname (str "function '" fname "' takes 2 arguments but " (count args) " given")))
+              (diag-err-r expr "missing ')' at end of call expression"))))))))
+
+(defn parse-numeric-substitution-block
+  "Pattern::parseNumericSubstitutionBlock: [{:ast :fmt} defined-variable-or-nil] or an Err."
+  [^R expr legacy line ^Ctx ctx]
+  (let [fse (r-find expr ",") fs (r-find expr "(")
+        res (if (and (not= fse NPOS) (< fse fs))
+              (let [fexpr (r-trim (r-take expr fse) space-chars)
+                    expr (r-drop expr (inc fse))]
+                (if-let [fexpr (r-consume fexpr "%")]
+                  (let [alt-loc (r-ptr fexpr)
+                        alt (r-starts? fexpr "#")
+                        fexpr (if alt (r-drop fexpr 1) fexpr)
+                        pr (if (r-starts? fexpr ".")
+                             (let [fe (r-drop fexpr 1)]
+                               (if-let [[p rest] (consume-uint32 fe 10)] [p rest] (diag-err-r fe "invalid precision in format specifier")))
+                             [0 fexpr])]
+                    (if (err? pr)
+                      pr
+                      (let [[prec fexpr] pr
+                            fres (if (r-empty? fexpr)
+                                   [no-format fexpr]
+                                   (let [fmt-loc (r-ptr fexpr) c (r-front fexpr) rest (r-drop fexpr 1)]
+                                     (case (int c)
+                                       117 [(fmt :unsigned prec) rest]
+                                       100 [(fmt :signed prec) rest]
+                                       120 [(fmt :hex-lower prec alt) rest]
+                                       88 [(fmt :hex-upper prec alt) rest]
+                                       (diag-err fmt-loc "invalid format specifier in expression"))))]
+                        (if (err? fres)
+                          fres
+                          (let [[ef fexpr] fres]
+                            (cond
+                              (and alt (not (#{:hex-lower :hex-upper} (:kind ef))))
+                              (diag-err alt-loc "alternate form only supported for hex values")
+                              (not (r-empty? (r-ltrim fexpr space-chars)))
+                              (diag-err-r (r-ltrim fexpr space-chars) "invalid matching format specification in expression")
+                              :else [ef prec expr]))))))
+                  (diag-err-r fexpr "invalid matching format specification in expression")))
+              [no-format 0 expr])]
+    (if (err? res)
+      res
+      (let [[explicit prec ^R expr] res
+            def-end (r-find expr ":")
+            [def-expr expr] (if (not= def-end NPOS) [(r-take expr def-end) (r-drop expr (inc def-end))] [nil expr])
+            expr (r-ltrim expr space-chars)
+            constraint (r-starts? expr "==")
+            expr (r-ltrim (if constraint (r-drop expr 2) expr) space-chars)
+            ast (if (r-empty? expr)
+                  (if constraint (diag-err-r expr "empty numeric expression should not have a constraint") nil)
+                  (let [expr (r-rtrim expr space-chars)
+                        outer expr]
+                    (loop [res (parse-numeric-operand expr (if legacy :line-var :any) (not constraint) line ctx)]
+                      (if (err? res)
+                        res
+                        (let [[ast rest] res]
+                          (if (r-empty? rest)
+                            ast
+                            (let [res (parse-binop outer rest ast legacy line ctx)]
+                              (if (and (not (err? res)) legacy (not (r-empty? (second res))))
+                                (let [^R rest (second res)]
+                                  (diag-err-r rest (str "unexpected characters at end of expression '" rest "'")))
+                                (recur res)))))))))]
+        (if (err? ast)
+          ast
+          (let [f (cond (fmt? explicit) explicit
+                        ast (implicit-format ast)
+                        :else no-format)]
+            (if (err? f)
+              f
+              (let [f (if (fmt? f) f (fmt :unsigned prec))
+                    e {:ast ast :fmt f}]
+                (if def-expr
+                  (let [v (parse-numeric-variable-definition (r-ltrim def-expr space-chars) ctx line f)]
+                    (if (err? v) v [e v]))
+                  [e nil])))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Patterns
+
+(def ^:const backref-limit 20)
+
+(defn- find-regex-var-end
+  "Pattern::FindRegexVarEnd: the offset of the \"]]\" ending a substitution block, or NPOS; an unmatched ']' is
+  fatal (FileCheck exits 1)."
+  ^long [^R s]
+  (loop [s s off 0 depth 0]
+    (cond
+      (r-empty? s) NPOS
+      (and (r-starts? s "]]") (zero? depth)) off
+      (== (r-front s) 92) (recur (r-drop s 2) (+ off 2) depth)
+      :else (let [c (r-front s)]
+              (cond
+                (== c 91) (recur (r-drop s 1) (inc off) (inc depth))
+                (== c 93) (if (zero? depth)
+                            (do (print-message (r-ptr s) :error "missing closing \"]\" for regex variable")
+                                (throw (ex-info "exit" {::exit 1})))
+                            (recur (r-drop s 1) (inc off) (dec depth)))
+                :else (recur (r-drop s 1) (inc off) depth))))))
+
+(defn- compiled-regex [^Ctx ctx ^String re ^long flags]
+  (let [^HashMap cache (.-regex-cache ctx) k (str flags ":" re)]
+    (or (.get cache k) (let [r (rx/regex re flags)] (.put cache k r) r))))
+
+(defn parse-pattern
+  "Pattern::parsePattern: the pattern, :failed after printing its error (the pattern as far as it got: an implicit
+  pattern's failure is not checked, and it is matched as it stands)."
+  [ty ^Ctx ctx line ^R pstr ^String prefix req]
+  (let [mfl (and (:match-full-lines req) (not= (:kind ty) :not))
+        icase (boolean (:ignore-case req))
+        loc (r-ptr pstr)
+        pstr (if-not (and (:no-canon-ws req) (:match-full-lines req)) (r-rtrim pstr " \t") pstr)
+        base {:ty ty :ctx ctx :line line :icase icase :loc loc :fixed nil :regex nil :subs []
+              :vdefs (TreeMap.) :ndefs (LinkedHashMap.)}]
+    (cond
+      (and (r-empty? pstr) (not= (:kind ty) :empty))
+      (do (print-message loc :error (str "found empty check string with prefix '" prefix ":'")) (assoc base :failed true))
+      (and (not (r-empty? pstr)) (= (:kind ty) :empty))
+      (do (print-message loc :error (str "found non-empty check string for empty check with prefix '" prefix ":'"))
+          (assoc base :failed true))
+      (= (:kind ty) :empty) (assoc base :regex "(\n$)")
+      (:literal ty) (assoc base :fixed pstr)
+      (and (not mfl) (or (< (r-len pstr) 2) (and (not (r-contains? pstr "{{")) (not (r-contains? pstr "[[")))))
+      (assoc base :fixed pstr)
+      :else
+      (let [sb (StringBuilder.)
+            cur-paren (long-array [1])
+            subs (ArrayList.)
+            ^TreeMap vdefs (:vdefs base)
+            ^LinkedHashMap ndefs (:ndefs base)
+            ^arbace.filecheck.sm.SM smgr *sm*
+            add-regex (fn [^R rs]
+                        (let [re (rx/regex (r-str rs) 0)]
+                          (if-let [e (rx/valid-error re)]
+                            (do (print-message (r-ptr rs) :error (str "invalid regex: " e)) (fail))
+                            (do (.append sb (r-str rs))
+                                (aset cur-paren 0 (+ (aget cur-paren 0) (rx/num-matches re)))))))
+            perr (fn [loc msg] (print-message loc :error msg) (fail))]
+        (when mfl
+          (.append sb \^)
+          (when-not (:no-canon-ws req) (.append sb " *")))
+        (if (failing
+              (loop [pstr pstr]
+                (when-not (r-empty? pstr)
+                  (cond
+                    (r-starts? pstr "{{")
+                    (let [end (r-find pstr "}}")]
+                      (when (== end NPOS) (perr (r-ptr pstr) "found start of regex string with no end '}}'"))
+                      (let [alt (r-contains? pstr "|")]
+                        (when alt (.append sb \() (aset cur-paren 0 (inc (aget cur-paren 0))))
+                        (add-regex (r-sub pstr 2 (- end 2)))
+                        (when alt (.append sb \)))
+                        (recur (r-sub pstr (+ end 2)))))
+
+                    (and (r-starts? pstr "[[") (not (r-starts? pstr "[[[")))
+                    (let [unparsed (r-sub pstr 2)
+                          end (find-regex-var-end unparsed)
+                          match-str (r-sub unparsed 0 end)
+                          num-block (r-starts? match-str "#")
+                          match-str (if num-block (r-drop match-str 1) match-str)]
+                      (when (== end NPOS) (perr (r-ptr pstr) "Invalid substitution block, no ]] found"))
+                      (let [rest (r-sub unparsed (+ end 2))
+                            insert-idx (.length sb)
+                            st (volatile! {:def false :subst false :legacy false :num num-block :match-str match-str
+                                           :def-name nil :subst-str nil :match-regexp nil})]
+                        (when-not num-block
+                          (let [var-end (r-find match-str ":")
+                                space-pos (r-find-first-of (r-sub match-str 0 var-end) " \t")]
+                            (when (not= space-pos NPOS) (perr (+ (r-ptr match-str) space-pos) "unexpected whitespace"))
+                            (let [pv (parse-variable match-str)]
+                              (when (err? pv) (sm/log-all-unhandled-errors *errs* pv) (fail))
+                              (let [[{:keys [name pseudo]} ms] pv
+                                    is-def (not= var-end NPOS)]
+                                (vswap! st assoc :def is-def :subst (not is-def))
+                                (if is-def
+                                  (let [ms2 (when-not pseudo (r-consume ms ":"))]
+                                    (when-not ms2 (perr (r-ptr name) "invalid name in string variable definition"))
+                                    (when (.containsKey ^HashMap (.-gnvt ctx) (r-str name))
+                                      (perr (r-ptr name) (str "numeric variable with name '" name "' already exists")))
+                                    (vswap! st assoc :def-name name :match-regexp ms2))
+                                  (if pseudo
+                                    (vswap! st assoc :match-str match-str :legacy true :num true)
+                                    (do (when-not (r-empty? ms) (perr (r-ptr name) "invalid name in string variable use"))
+                                        (vswap! st assoc :subst-str name))))))))
+                        (let [expression
+                              (when (:num @st)
+                                (let [res (parse-numeric-substitution-block (:match-str @st) (:legacy @st) line ctx)]
+                                  (when (err? res) (sm/log-all-unhandled-errors *errs* res) (fail))
+                                  (let [[e ^NV dv] res
+                                        subst (some? (:ast e))]
+                                    (vswap! st assoc :subst subst :dv dv)
+                                    (when dv (vswap! st assoc :def true :def-name (.-name dv)))
+                                    (if subst
+                                      (vswap! st assoc :subst-str (:match-str @st))
+                                      (vswap! st assoc :match-regexp (wildcard-regex (:fmt e))))
+                                    e)))
+                              {:keys [def subst num def-name subst-str match-regexp dv]} @st
+                              insert-idx (if def (inc insert-idx) insert-idx)]
+                          (when def
+                            (.append sb \()
+                            (if num
+                              (do (.put ndefs (str def-name) [dv (aget cur-paren 0)])
+                                  (.put ^HashMap (.-gnvt ctx) (str def-name) dv))
+                              (do (.put vdefs (str def-name) (aget cur-paren 0))
+                                  (.add ^HashSet (.-dvt ctx) (str def-name))))
+                            (aset cur-paren 0 (inc (aget cur-paren 0))))
+                          (when (and match-regexp (pos? (if (string? match-regexp) (count match-regexp) (r-len match-regexp))))
+                            (add-regex (if (string? match-regexp)
+                                         (let [^String m match-regexp] (R. m 0 (.length m) 0))
+                                         match-regexp)))
+                          (when def (.append sb \)))
+                          (when subst
+                            (let [backref (when-not num (.get vdefs (str subst-str)))]
+                              (if backref
+                                (let [n (long backref)]
+                                  (when (or (< n 1) (> n backref-limit))
+                                    (perr (r-ptr subst-str) (str "Can't back-reference more than " backref-limit " variables")))
+                                  (.append sb (if (<= n 9) (str "\\" n) (str "\\g{" n "}"))))
+                                (.add subs (if num
+                                             {:t :num :from subst-str :idx insert-idx :expr expression}
+                                             {:t :str :from subst-str :idx insert-idx})))))
+                          (recur rest))))
+
+                    :else
+                    (let [end (min (r-find pstr "{{" 1) (r-find pstr "[[" 1))]
+                      (.append sb (rx/escape (r-str (r-sub pstr 0 end))))
+                      (recur (r-sub pstr end)))))))
+          (assoc base :regex (.toString sb) :subs (vec subs) :failed true)
+          (do (when mfl
+                (when-not (:no-canon-ws req) (.append sb " *"))
+                (.append sb \$))
+              (assoc base :regex (.toString sb) :subs (vec subs))))))))
+
+(defn- has-variable? [p] (not (and (empty? (:subs p)) (.isEmpty ^TreeMap (:vdefs p)))))
+
+(defn- find-fixed ^long [^R buf ^R fixed icase]
+  (if-not icase
+    (let [^String f (r-str fixed) i (rx/index-of (.-s buf) f (.-b buf) (.-e buf))]
+      (if (neg? i) NPOS (- i (.-b buf))))
+    (let [lower (fn ^String [^String s] (let [cs (.toCharArray s)]
+                                          (dotimes [i (alength cs)] (aset cs i (char (ascii-lower (int (aget cs i))))))
+                                          (String. cs)))
+          ^String f (lower (r-str fixed))
+          ^String hay (lower (r-str buf))
+          i (.indexOf hay f)]
+      (if (neg? i) NPOS i))))
+
+(defn pattern-match
+  "Pattern::match(Buffer, SM): {:pos :len} (and :err nil) or {:err Err}."
+  [p ^R buf]
+  (let [ty (:ty p) ^Ctx ctx (:ctx p)]
+    (cond
+      (= (:kind ty) :eof) {:pos (r-len buf) :len 0}
+      (and (:fixed p) (not (r-empty? (:fixed p))))
+      (let [pos (find-fixed buf (:fixed p) (:icase p))]
+        (if (== pos NPOS) {:err (sm/err {:kind :not-found})} {:pos pos :len (r-len (:fixed p))}))
+      :else
+      (let [^String re (or (:regex p) "")
+            subs (:subs p)
+            res (if (empty? subs)
+                  re
+                  (do
+                    (when-let [line (:line p)]
+                      (nv-set! (aget ^objects (.-line-var ctx) 0) (BigInteger/valueOf (long line)) nil))
+                    (let [sb (StringBuilder. re)]
+                      (loop [subs subs off 0 errs nil]
+                        (if (empty? subs)
+                          (if errs errs (.toString sb))
+                          (let [sub (first subs) v (subst-result-regex ctx sub)]
+                            (if (err? v)
+                              (recur (rest subs) off
+                                     (sm/join-errors errs
+                                                     (reduce sm/join-errors nil
+                                                             (for [i (sm/err-infos v)]
+                                                               (case (:kind i)
+                                                                 :overflow (diag-err-r (:from sub) "unable to substitute variable or numeric expression: overflow error")
+                                                                 :undef (diag-err-r (:name i) (sm/info-message i))
+                                                                 (sm/err i))))))
+                              (let [^String v v]
+                                (.insert sb (int (+ (long (:idx sub)) off)) v)
+                                (recur (rest subs) (+ off (.length v)) errs)))))))))]
+        (if (err? res)
+          {:err res}
+          (let [flags (bit-or rx/Newline (if (:icase p) rx/IgnoreCase 0))
+                rgx (compiled-regex ctx res flags)
+                m ^longs (rx/match rgx (.-s buf) (.-b buf) (.-e buf))]
+            (if-not m
+              {:err (sm/err {:kind :not-found})}
+              (let [grp (fn [^long i] (let [so (aget m (* 2 i)) eo (aget m (inc (* 2 i)))]
+                                        (if (neg? so) (R. (.-s buf) 0 0 0) (R. (.-s buf) so eo (.-base buf)))))
+                    skip (if (= (:kind ty) :empty) 1 0)
+                    full (grp 0)]
+                (doseq [^Map$Entry e (.entrySet ^TreeMap (:vdefs p))]
+                  (.put ^HashMap (.-gvt ctx) (.getKey e) (grp (long (.getValue e)))))
+                (doseq [^Map$Entry e (.entrySet ^LinkedHashMap (:ndefs p))]
+                  (let [[^NV v paren] (.getValue e)
+                        mv (grp (long paren))
+                        val (value-from-string-repr (.-fmt v) mv)]
+                    (when-not (.containsKey ^HashMap (.-gnvt ctx) (.getKey e)) (.put ^HashMap (.-gnvt ctx) (.getKey e) v))
+                    (nv-set! v val mv)))
+                {:pos (+ (- (.-b ^R full) (.-b buf)) skip) :len (- (r-len full) skip)}))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; The diagnostics list (FileCheckDiagList)
+
+(deftype DiagList [^ArrayList items ^longs cur])
+
+(defn diag-list ^DiagList [] (DiagList. (ArrayList.) (long-array [-1])))
+
+(defn- emplace!
+  "FileCheckDiagList::emplace: a match result becomes the current one; a note is tied to it (to none if none yet)."
+  [^DiagList dl d]
+  (let [^ArrayList items (.-items dl)]
+    (if (#{:found :none} (:k d))
+      (do (.add items d) (aset ^longs (.-cur dl) 0 (dec (.size items))))
+      (let [c (aget ^longs (.-cur dl) 0)] (.add items (assoc d :mrd (when (>= c 0) c)))))))
+
+(defn- adjust-prev! [^DiagList dl status]
+  (let [c (aget ^longs (.-cur dl) 0) ^ArrayList items (.-items dl)]
+    (.set items (int c) (assoc (.get items (int c)) :status status))))
+
+(defn diag-items [^DiagList dl] (vec (.-items dl)))
+
+;; ---------------------------------------------------------------------------------------------
+;; Printing match results
+
+(defn- print-substitutions [p ^R buf range diags]
+  (doseq [sub (:subs p)]
+    (let [v (subst-result-diag (:ctx p) sub)]
+      (when-not (err? v)
+        (let [os (sm/ostream false)]
+          (w os "with \"") (sm/write-escaped os (r-str (:from sub))) (w os "\" equal to ") (w os v)
+          (if diags
+            (emplace! diags {:k :note :note (sm/os-str os)})
+            (print-message (first range) :note (sm/os-str os))))))))
+
+(defn- print-variable-def-attempts [p ^R buf diags]
+  (let [^TreeMap vd (:vdefs p) ^LinkedHashMap nd (:ndefs p)]
+    (when-not (and (.isEmpty vd) (.isEmpty nd))
+      (let [msg (str "pattern attempts to capture variables: "
+                     (str/join ", " (map #(str "\"" % "\"") (concat (.keySet vd) (.keySet nd)))))]
+        (if diags
+          (emplace! diags {:k :note :note msg})
+          (print-message (r-ptr buf) :note msg))))))
+
+(defn- print-variable-defs [p diags]
+  (let [^TreeMap vd (:vdefs p) ^LinkedHashMap nd (:ndefs p) ^Ctx ctx (:ctx p)]
+    (when-not (and (.isEmpty vd) (.isEmpty nd))
+      (let [caps (concat
+                   (for [k (.keySet vd)]
+                     (let [^R v (or (.get ^HashMap (.-gvt ctx) k) (R. "" 0 0 0))] {:name k :range (r-range v)}))
+                   (for [^Map$Entry e (.entrySet nd)
+                         :let [[v _] (.getValue e) sv (nv-strval v)]
+                         :when sv]
+                     {:name (.getKey e) :range (r-range sv)}))
+            caps (sort-by #(first (:range %)) caps)]
+        (doseq [{:keys [name range]} caps]
+          (let [msg (str "captured var \"" name "\"")]
+            (if diags
+              (emplace! diags {:k :note :note msg :range range})
+              (print-message (first range) :note msg [range]))))))))
+
+(defn- match-distance ^long [p ^R buf]
+  (let [^String ex (if (and (:fixed p) (not (r-empty? (:fixed p)))) (r-str (:fixed p)) (:regex p))
+        pre (r-sub buf 0 (.length ex))
+        nl (r-find pre "\n")
+        pre (if (== nl NPOS) pre (r-take pre nl))]
+    (sm/edit-distance (r-str pre) ex true 0)))
+
+(defn- print-fuzzy-match [p ^R buf diags]
+  (let [flen (if (:fixed p) (r-len (:fixed p)) 0) rlen (if (:regex p) (.length ^String (:regex p)) 0)
+        lim (min 4096 (r-len buf))]
+    (when-not (< (* 4096 2048) (* lim (max flen rlen)))
+      (let [[best quality]
+            (loop [i 0 nlines 0 best NPOS bq 0.0]
+              (if (== i lim)
+                [best bq]
+                (let [c (r-at buf i)
+                      nlines (if (== c 10) (inc nlines) nlines)]
+                  (if (or (== c 32) (== c 9))
+                    (recur (inc i) nlines best bq)
+                    (let [q (+ (double (match-distance p (r-drop buf i))) (/ nlines 100.0))]
+                      (if (or (< q bq) (== best NPOS))
+                        (recur (inc i) nlines i q)
+                        (recur (inc i) nlines best bq)))))))]
+        (when (and (not (zero? (long best))) (not= best NPOS) (< (double quality) 50.0))
+          (let [loc (+ (r-ptr buf) (long best))]
+            (when diags (emplace! diags {:k :fuzzy :range [loc loc]}))
+            (print-message loc :note "possible intended match here")))))))
+
+(defn- print-match
+  "printMatch: true when it reported an error."
+  [expected ^String prefix loc p ^long matched-count ^R buf mr req diags]
+  (let [has-error (or (not expected) (some? (:err mr)))]
+    (if (and (not has-error) (or (not (:verbose req)) (and (not (:vv req)) (= (:kind (:ty p)) :eof))))
+      false
+      (let [print-diag (if has-error true (not diags))
+            status (if expected :success :excluded)
+            mstart (+ (r-ptr buf) (long (:pos mr)))
+            mrange [mstart (+ mstart (long (:len mr)))]]
+        (when diags
+          (emplace! diags {:k :found :ty (:ty p) :loc loc :status status :range mrange :search (r-range buf)})
+          (print-substitutions p buf mrange diags)
+          (print-variable-defs p diags))
+        (when print-diag
+          (let [msg (str (description (:ty p) prefix) ": " (if expected "expected" "excluded") " string found in input"
+                         (if (> (long (:count (:ty p))) 1) (str " (" matched-count " out of " (:count (:ty p)) ")") ""))]
+            (print-message loc (if expected :remark :error) msg)
+            (print-message mstart :note "found here" [mrange])
+            (print-substitutions p buf mrange nil)
+            (print-variable-defs p nil)
+            (when-let [e (:err mr)]
+              (doseq [i (sm/err-infos e)]
+                (when (= (:kind i) :diag)
+                  (sm/log-info *errs* i)
+                  (when diags (emplace! diags {:k :note :range (:range i) :note (:msg (:diag i)) :adds-error true})))))))
+        has-error))))
+
+(defn- print-no-match
+  "printNoMatch: true when it reported an error."
+  [expected ^String prefix loc p ^long matched-count ^R buf e vv diags]
+  (let [infos (when e (sm/err-infos e))
+        pattern-errs (filter #(= (:kind %) :diag) infos)
+        has-pattern-error (boolean (seq pattern-errs))
+        has-error (or expected has-pattern-error)
+        status (cond has-pattern-error :invalid-pattern expected :expected :else :success)]
+    (doseq [i pattern-errs] (sm/log-info *errs* i))
+    (if (and (not has-error) (not vv))
+      false
+      (let [print-diag (if has-error true (not diags))
+            srange (r-range buf)]
+        (when diags
+          (emplace! diags {:k :none :ty (:ty p) :loc loc :status status :search srange})
+          (doseq [i pattern-errs] (emplace! diags {:k :note :note (:msg (:diag i))}))
+          (print-substitutions p buf srange diags)
+          (print-variable-def-attempts p buf diags))
+        (when print-diag
+          (when-not has-pattern-error
+            (print-message loc (if expected :error :remark)
+                           (str (description (:ty p) prefix) ": " (if expected "expected" "excluded")
+                                " string not found in input"
+                                (if (> (long (:count (:ty p))) 1) (str " (" matched-count " out of " (:count (:ty p)) ")") "")))
+            (print-message (first srange) :note "scanning from here"))
+          (print-substitutions p buf srange nil)
+          (print-variable-def-attempts p buf nil)
+          (when expected (print-fuzzy-match p buf diags)))
+        has-error))))
+
+(defn- report-match-result [expected prefix loc p matched-count buf mr req diags]
+  (if (:pos mr)
+    (print-match expected prefix loc p matched-count buf mr req diags)
+    (print-no-match expected prefix loc p matched-count buf (:err mr) (:vv req) diags)))
+
+;; ---------------------------------------------------------------------------------------------
+;; Checking
+
+(defn- count-newlines-between
+  "CountNumNewlinesBetween: [count first-newline-pointer]; \\n\\r and \\r\\n count once."
+  [^R r]
+  (loop [r r n 0 first nil]
+    (let [r (r-sub r (r-find-first-of r "\n\r"))]
+      (if (r-empty? r)
+        [n first]
+        (let [n (inc n)
+              r (if (and (> (r-len r) 1) (let [c (r-at r 1)] (or (== c 10) (== c 13))) (not= (r-at r 0) (r-at r 1)))
+                  (r-drop r 1) r)
+              r (r-drop r 1)]
+          (recur r n (if (== n 1) (r-ptr r) first)))))))
+
+(defn- check-next [cs ^R buf]
+  (let [kind (:kind (:ty (:pat cs)))]
+    (if-not (#{:next :empty} kind)
+      false
+      (let [name (str (:prefix cs) (if (= kind :empty) "-EMPTY" "-NEXT"))
+            [n first] (count-newlines-between buf)]
+        (cond
+          (zero? (long n))
+          (do (print-message (:loc cs) :error (str name ": is on the same line as previous match"))
+              (print-message (r-end buf) :note "'next' match was here")
+              (print-message (r-ptr buf) :note "previous match ended here")
+              true)
+          (not= 1 (long n))
+          (do (print-message (:loc cs) :error (str name ": is not on the line after the previous match"))
+              (print-message (r-end buf) :note "'next' match was here")
+              (print-message (r-ptr buf) :note "previous match ended here")
+              (print-message first :note "non-matching line after previous match is here")
+              true)
+          :else false)))))
+
+(defn- check-same [cs ^R buf]
+  (if-not (= (:kind (:ty (:pat cs))) :same)
+    false
+    (let [[n _] (count-newlines-between buf)]
+      (if (zero? (long n))
+        false
+        (do (print-message (:loc cs) :error (str (:prefix cs) "-SAME: is not on the same line as the previous match"))
+            (print-message (r-end buf) :note "'next' match was here")
+            (print-message (r-ptr buf) :note "previous match ended here")
+            true)))))
+
+(defn- check-not [^R buf not-strings req diags]
+  (reduce (fn [fail [p prefix]]
+            (let [mr (pattern-match p buf)]
+              (if (report-match-result false prefix (:loc p) p 1 buf mr req diags) true fail)))
+          false not-strings))
+
+(defn- check-dag
+  "FileCheckString::CheckDag: [start-pos not-strings] or nil."
+  [cs ^R buf req diags]
+  (let [dns (:dagnots cs)]
+    (if (empty? dns)
+      [0 []]
+      (let [n (count dns)]
+        (loop [k 0 start 0 nots [] ranges []]
+          (if (== k n)
+            [start nots]
+            (let [[p prefix] (dns k)]
+              (if (= (:kind (:ty p)) :not)
+                (recur (inc k) start (conj nots [p prefix]) ranges)
+                ;; a CHECK-DAG: a match that overlaps no earlier one of its group
+                (let [res (loop [pos start mi 0]
+                            (let [mbuf (r-drop buf pos)
+                                  mr (pattern-match p mbuf)]
+                              (if (and (or (:err mr) (:vv req))
+                                       (report-match-result true prefix (:loc p) p 1 mbuf mr req diags))
+                                nil
+                                (let [mlen (long (:len mr)) mpos (+ pos (long (:pos mr)))
+                                      m [mpos (+ mpos mlen)]]
+                                  (if (:allow-deprecated-dag-overlap req)
+                                    [mpos mlen (if (empty? ranges) [m]
+                                                   (let [[bp be] (first ranges)]
+                                                     (assoc ranges 0 [(min (long bp) mpos) (max (long be) (+ mpos mlen))])))]
+                                    (let [[mi' overlap]
+                                          (loop [i mi]
+                                            (if (== i (count ranges))
+                                              [i false]
+                                              (let [[op oe] (ranges i)]
+                                                (if (< mpos (long oe))
+                                                  [i (< (long op) (+ mpos mlen))]
+                                                  (recur (inc i))))))]
+                                      (if-not overlap
+                                        [mpos mlen (into (conj (subvec ranges 0 mi') m) (subvec ranges mi'))]
+                                        (let [mi (long mi') [op oe] (ranges mi)]
+                                          (when (:vv req)
+                                            (if diags
+                                              (adjust-prev! diags :discarded)
+                                              (let [os (+ (r-ptr buf) (long op)) oe2 (+ (r-ptr buf) (long oe))]
+                                                (print-message os :note "match discarded, overlaps earlier DAG match here"
+                                                               [[os oe2]]))))
+                                          (recur (long oe) (inc mi))))))))))]
+                  (if-not res
+                    nil
+                    (let [[mpos mlen ranges] res]
+                      (when-not (:vv req)
+                        (print-match true prefix (:loc p) p 1 buf {:pos mpos :len mlen} req diags))
+                      (if (or (== (inc k) n) (= (:kind (:ty (first (dns (inc k))))) :not))
+                        (if (and (seq nots)
+                                 (check-not (r-slice buf start (first (first ranges))) nots req diags))
+                          nil
+                          (recur (inc k) (long (second (peek ranges))) [] []))
+                        (recur (inc k) start nots ranges)))))))))))))
+
+(defn- check-string
+  "FileCheckString::Check: [match-pos match-len] or nil."
+  [cs ^R buf label-scan req diags]
+  (let [dag (if label-scan [0 []] (check-dag cs buf req diags))]
+    (when dag
+      (let [[last-pos nots] dag
+            last-pos (long last-pos)
+            p (:pat cs) cnt (long (:count (:ty p)))
+            res (loop [i 1 last-end last-pos first-pos 0]
+                  (if (> i cnt)
+                    [first-pos last-end]
+                    (let [mbuf (r-drop buf last-end)
+                          mr (pattern-match p mbuf)]
+                      (if (report-match-result true (:prefix cs) (:loc cs) p i mbuf mr req diags)
+                        nil
+                        (recur (inc i) (+ last-end (long (:pos mr)) (long (:len mr)))
+                               (if (== i 1) (+ last-pos (long (:pos mr))) first-pos))))))]
+        (when res
+          (let [[first-pos last-end] res
+                mlen (- (long last-end) (long first-pos))]
+            (if label-scan
+              [first-pos mlen]
+              (let [mpos (- (long first-pos) last-pos)
+                    mbuf (r-drop buf last-pos)
+                    skipped (r-sub buf last-pos mpos)
+                    wrong (fn []
+                            (when diags
+                              (if (:verbose req)
+                                (adjust-prev! diags :wrong-line)
+                                (emplace! diags {:k :found :ty (:ty p) :loc (:loc cs) :status :wrong-line
+                                                 :range [(+ (r-ptr mbuf) mpos) (+ (r-ptr mbuf) mpos mlen)]
+                                                 :search (r-range mbuf)})))
+                            nil)]
+                (cond
+                  (check-next cs skipped) (wrong)
+                  (check-same cs skipped) (wrong)
+                  (check-not skipped nots req diags) nil
+                  :else [first-pos mlen])))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Reading the check file
+
+(defn- part-of-word? [^long c] (or (alnum? c) (== c 45) (== c 95)))
+
+(defn- find-check-type*
+  "FindCheckType: [type rest misspelled]."
+  [req ^R buf ^String prefix]
+  (if (<= (r-len buf) (.length prefix))
+    [(check-type :none) nil false]
+    (let [rest (r-drop buf (.length prefix))]
+      (if (some #(= % prefix) (:comment-prefixes req))
+        (if-let [r (r-consume rest ":")] [(check-type :comment) r false] [(check-type :none) nil false])
+        (let [consume-mods
+              (fn [ty ^R rest]
+                (if-let [r (r-consume rest ":")]
+                  [ty r]
+                  (if-let [r (r-consume rest "{")]
+                    (loop [r r ty ty]
+                      (let [r (r-ltrim r)]
+                        (if-let [r (r-consume r "LITERAL")]
+                          (let [ty (assoc ty :literal true) r (r-ltrim r)]
+                            (if-let [r (r-consume r ",")]
+                              (recur r ty)
+                              (if-let [r (r-consume r "}:")] [ty r] [(check-type :none) r])))
+                          [(check-type :none) r])))
+                    [(check-type :none) nil])))]
+          (cond
+            (r-consume rest ":") [(check-type :plain) (r-consume rest ":") false]
+            (== (r-front rest) 123) (conj (consume-mods (check-type :plain) rest) false)
+            :else
+            (let [mis (r-starts? rest "_")
+                  rest (cond mis (r-drop rest 1) (r-starts? rest "-") (r-drop rest 1) :else nil)]
+              (if-not rest
+                [(check-type :none) nil false]
+                (conj
+                  (if-let [r (r-consume rest "COUNT-")]
+                    (if-let [[cnt r] (consume-int64 r 10)]
+                      (cond
+                        (or (<= (long cnt) 0) (> (long cnt) Integer/MAX_VALUE)) [(check-type :bad-count) r]
+                        (not (#{58 123} (r-front r))) [(check-type :bad-count) r]
+                        :else (consume-mods (assoc (check-type :plain) :count cnt) r))
+                      [(check-type :bad-count) r])
+                    (cond
+                      (some #(r-starts? rest %) ["DAG-NOT:" "NOT-DAG:" "NEXT-NOT:" "NOT-NEXT:" "SAME-NOT:" "NOT-SAME:"
+                                                 "EMPTY-NOT:" "NOT-EMPTY:"])
+                      [(check-type :bad-not) rest]
+                      (r-consume rest "NEXT") (consume-mods (check-type :next) (r-consume rest "NEXT"))
+                      (r-consume rest "SAME") (consume-mods (check-type :same) (r-consume rest "SAME"))
+                      (r-consume rest "NOT") (consume-mods (check-type :not) (r-consume rest "NOT"))
+                      (r-consume rest "DAG") (consume-mods (check-type :dag) (r-consume rest "DAG"))
+                      (r-consume rest "LABEL") (consume-mods (check-type :label) (r-consume rest "LABEL"))
+                      (r-consume rest "EMPTY") (consume-mods (check-type :empty) (r-consume rest "EMPTY"))
+                      :else [(check-type :none) rest]))
+                  mis)))))))))
+
+(defn- find-check-type [req buf prefix]
+  (let [[ty rest mis] (find-check-type* req buf prefix)]
+    (if (and (not= (:kind ty) :none) mis) [(check-type :misspelled) rest] [ty rest])))
+
+(defn- prefix-matcher
+  "PrefixMatcher: the prefixes longest first, each with its next occurrence."
+  [check-prefixes comment-prefixes ^R input]
+  {:input input
+   :prefixes (object-array (map (fn [p] (object-array [p (r-find input p)]))
+                                (sort-by #(- (count %)) (concat check-prefixes comment-prefixes))))})
+
+(defn- pm-match
+  "PrefixMatcher::match: the first, longest prefix in buf as an R, or nil."
+  [pm ^R buf]
+  (let [^R input (:input pm) from (- (.-b buf) (.-b input))]
+    (loop [ps (seq (:prefixes pm)) best nil bpos NPOS]
+      (if-not ps
+        (when best (r-sub input bpos (count best)))
+        (let [^objects e (first ps) ^String p (aget e 0)
+              pos (let [pos (long (aget e 1))] (if (< pos from) (let [np (r-find input p from)] (aset e 1 (Long/valueOf np)) np) pos))]
+          (if (and (not= pos NPOS) (or (nil? best) (> bpos pos)))
+            (recur (next ps) p pos)
+            (recur (next ps) best bpos)))))))
+
+(defn- find-first-matching-prefix
+  "FindFirstMatchingPrefix: [prefix after-suffix buffer line type] or nil."
+  [req pm ^R buf ^long line]
+  (loop [buf buf line line]
+    (if (r-empty? buf)
+      nil
+      (let [prefix (pm-match pm buf)]
+        (if-not prefix
+          nil
+          (let [loc (- (.-b ^R prefix) (.-b buf))
+                skipped (r-take buf loc)
+                buf (r-drop buf loc)
+                line (+ line (r-count-char skipped 10))
+                ps (r-str prefix)]
+            (or (when (or (r-empty? skipped) (not (part-of-word? (r-back skipped))))
+                  (let [[ty after] (find-check-type req buf ps)]
+                    (when (not= (:kind ty) :none) [ps after buf line ty])))
+                (let [n (loop [l (.length ps)] (if (and (< l (r-len buf)) (part-of-word? (r-at buf l))) (recur (inc l)) l))]
+                  (recur (r-drop buf n) line)))))))))
+
+(defn- define-cmdline-variables
+  "FileCheckPatternContext::defineCmdlineVariables: nil or an Err."
+  [^Ctx ctx defines]
+  (when (seq defines)
+    (let [sb (StringBuilder.)
+          idx (vec (map-indexed
+                     (fn [i ^String d]
+                       (let [pre (str "Global define #" (inc i) ": ") eq (.indexOf d "=")]
+                         (cond
+                           (neg? eq) [(.length sb) 0]
+                           (.startsWith d "#")
+                           (do (.append sb (str pre d " (parsed as: [["))
+                               (let [s (str (subs d 0 eq) ":" (subs d (inc eq))) r [(.length sb) (count s)]]
+                                 (.append sb (str s "]])\n")) r))
+                           :else (do (.append sb pre) (let [r [(.length sb) (count d)]] (.append sb (str d "\n")) r)))))
+                     defines))
+          buf (sm/add-buffer! *sm* "Global defines" (.toString sb))
+          all (r-of buf)]
+      (reduce
+        (fn [errs [a n]]
+          (let [d (r-sub all a n)]
+            (cond
+              (r-empty? d) (sm/join-errors errs (diag-err-r d "missing equal sign in global definition"))
+              (== (r-front d) 35)
+              (let [res (parse-numeric-substitution-block (r-drop d 1) false nil ctx)]
+                (if (err? res)
+                  (sm/join-errors errs res)
+                  (let [[e ^NV dv] res v (ast-eval (:ast e))]
+                    (if (err? v)
+                      (sm/join-errors errs v)
+                      (do (nv-set! dv v nil) (.put ^HashMap (.-gnvt ctx) (.-name dv) dv) errs)))))
+              :else
+              (let [eq (r-find d "=") nm (r-take d eq) val (r-sub d (inc eq))
+                    pv (parse-variable nm)]
+                (if (err? pv)
+                  (sm/join-errors errs pv)
+                  (let [[{:keys [name pseudo]} rest] pv]
+                    (cond
+                      (or pseudo (not (r-empty? rest)))
+                      (sm/join-errors errs (diag-err-r nm (str "invalid name in string variable definition '" nm "'")))
+                      (.containsKey ^HashMap (.-gnvt ctx) (r-str name))
+                      (sm/join-errors errs (diag-err-r name (str "numeric variable with name '" name "' already exists")))
+                      :else (do (.putIfAbsent ^HashMap (.-gvt ctx) (r-str nm) val)
+                                (.add ^HashSet (.-dvt ctx) (r-str name))
+                                errs))))))))
+        nil idx))))
+
+(defn- create-line-variable! [^Ctx ctx]
+  (let [v (make-nv "@LINE" (fmt :unsigned) nil)]
+    (aset ^objects (.-line-var ctx) 0 v)
+    (.put ^HashMap (.-gnvt ctx) "@LINE" v)))
+
+(defn add-default-prefixes [req]
+  (cond-> req
+    (empty? (:check-prefixes req)) (assoc :check-prefixes ["CHECK"] :is-default-check-prefix true)
+    (empty? (:comment-prefixes req)) (assoc :comment-prefixes ["COM" "RUN"])))
+
+(defn read-check-file
+  "FileCheck::readCheckFile: {:failed bool :checks [...] :imp [first-id end-id] :req req'}."
+  [^Ctx ctx ^R buffer req]
+  (let [derr (define-cmdline-variables ctx (:global-defines req))]
+    (if derr
+      (do (sm/log-all-unhandled-errors *errs* derr) {:failed true :imp [0 0]})
+      (do
+        (create-line-variable! ctx)
+        (let [imp-ids (volatile! [0 0])
+              implicit (vec (for [^String ps (:implicit-check-not req)]
+                              (let [pre "-implicit-check-not='"
+                                    b (sm/add-buffer! *sm* "command line" (str pre ps "'"))
+                                    id (sm/find-buffer *sm* (.-base ^arbace.filecheck.sm.Buf b))
+                                    pib (r-sub (r-of b) (count pre) (count ps))]
+                                (let [[f e] @imp-ids] (vreset! imp-ids (if (== (long f) (long e)) [id (inc id)] [f (inc id)])))
+                                [(parse-pattern (check-type :not) ctx nil pib "IMPLICIT-CHECK" req) "IMPLICIT-CHECK"])))
+              req (add-default-prefixes req)
+              pm (prefix-matcher (:check-prefixes req) (:comment-prefixes req) buffer)
+              not-found (java.util.TreeSet. ^java.util.Collection (:check-prefixes req))
+              distinct (.size not-found)
+              result
+              (failing
+                (loop [buffer buffer line 1 dag-not implicit checks []]
+                  (if-let [[^String used ^R after ^R buf line ty] (find-first-matching-prefix req pm buffer line)]
+                    (do
+                      (when (not= (:kind ty) :comment) (.remove not-found used))
+                      (let [used-start (r-ptr buf)
+                            buffer after
+                            perr (fn [loc msg] (print-message loc :error msg) (fail))]
+                        (case (:kind ty)
+                          :misspelled (perr used-start (str "misspelled directive '" (r-str (r-slice buf 0 (- (.-b after) (.-b buf)))) "'"))
+                          :bad-not (perr (r-ptr buffer) (str "unsupported -NOT combo on prefix '" used "'"))
+                          :bad-count (perr (r-ptr buffer) (str "invalid count in -COUNT specification on prefix '" used "'"))
+                          nil)
+                        (let [buffer (if-not (and (:no-canon-ws req) (:match-full-lines req))
+                                       (r-sub buffer (r-find-first-not-of buffer " \t")) buffer)
+                              eol (r-find-first-of buffer "\n\r")
+                              ploc (r-ptr buffer)
+                              pbuf (r-sub buffer 0 eol)
+                              buffer (r-sub buffer eol)]
+                          (if (= (:kind ty) :comment)
+                            (recur buffer (long line) dag-not checks)
+                            (let [p (parse-pattern ty ctx line pbuf used req)]
+                              (when (:failed p) (fail))
+                              (when (and (= (:kind ty) :label) (has-variable? p))
+                                (perr used-start (str "found '" used "-LABEL:' with variable definition or use")))
+                              (when (and (#{:next :same :empty} (:kind ty)) (empty? checks))
+                                (perr used-start (str "found '" used "-" (case (:kind ty) :next "NEXT" :empty "EMPTY" "SAME")
+                                                      "' without previous '" used ": line")))
+                              (if (#{:dag :not} (:kind ty))
+                                (recur buffer (long line) (conj dag-not [p used]) checks)
+                                (recur buffer (long line) implicit
+                                       (conj checks {:pat p :prefix used :loc ploc :dagnots dag-not}))))))))
+                    (vreset! imp-ids (conj @imp-ids {:checks checks :dag-not dag-not :buffer buffer :line line})))))
+              {:keys [checks dag-not ^R buffer line]} (get @imp-ids 2)
+              imp (subvec @imp-ids 0 2)]
+          (cond
+            result {:failed true :imp imp :req req}
+            (and (or (== (.size not-found) distinct)
+                     (and (not (:allow-unused-prefixes req)) (not (.isEmpty not-found))))
+                 (or (empty? implicit) (not (:is-default-check-prefix req))))
+            (do (w *errs* (str "error: no check strings found with prefix" (if (> (.size not-found) 1) "es " " ")
+                               (str/join ", " (map #(str "'" % ":'") not-found)) "\n"))
+                {:failed true :imp imp :req req})
+            :else
+            {:failed false :imp imp :req req
+             :checks (if (seq dag-not)
+                       (conj checks {:pat {:ty (check-type :eof) :ctx ctx :line (inc (long line)) :subs [] :vdefs (TreeMap.)
+                                           :ndefs (LinkedHashMap.) :loc 0}
+                                     :prefix (first (:check-prefixes req)) :loc (r-ptr buffer) :dagnots dag-not})
+                       checks)}))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Prefix validation, canonicalisation, the check
+
+(def ^:private validator (delay (rx/regex "^[a-zA-Z0-9_-]*$" 0)))
+
+(defn- validate-prefixes [kind ^java.util.Set unique prefixes]
+  (loop [ps prefixes]
+    (if-let [^String p (first ps)]
+      (cond
+        (empty? p) (do (w *errs* (str "error: supplied " kind " prefix must not be the empty string\n")) false)
+        (nil? (rx/match @validator p 0 (count p)))
+        (do (w *errs* (str "error: supplied " kind " prefix must start with a letter and contain only alphanumeric "
+                           "characters, hyphens, and underscores: '" p "'\n")) false)
+        (not (.add unique p))
+        (do (w *errs* (str "error: supplied " kind " prefix must be unique among check and comment prefixes: '" p "'\n"))
+            false)
+        :else (recur (rest ps)))
+      true)))
+
+(defn validate-check-prefixes
+  "FileCheck::ValidateCheckPrefixes."
+  [req]
+  (let [u (HashSet.)]
+    (when (empty? (:check-prefixes req)) (.add u "CHECK"))
+    (when (empty? (:comment-prefixes req)) (.add u "COM") (.add u "RUN"))
+    (and (validate-prefixes "check" u (:check-prefixes req))
+         (validate-prefixes "comment" u (:comment-prefixes req)))))
+
+(defn canonicalize
+  "FileCheck::CanonicalizeFile: \\r\\n made \\n; unless strict whitespace, each run of spaces and tabs one space."
+  ^String [^String s req]
+  (let [n (.length s) sb (StringBuilder. n) strict (:no-canon-ws req)]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (.charAt s i)]
+          (cond
+            (and (<= i (- n 2)) (= c \return) (= (.charAt s (inc i)) \newline)) (recur (inc i))
+            (or strict (and (not= c \space) (not= c \tab))) (do (.append sb c) (recur (inc i)))
+            :else (do (.append sb \space)
+                      (recur (long (loop [j (inc i)] (if (and (< j n) (let [d (.charAt s j)] (or (= d \space) (= d \tab))))
+                                                       (recur (inc j)) j)))))))))
+    (.toString sb)))
+
+(defn- clear-local-vars! [^Ctx ctx]
+  (let [^HashMap gvt (.-gvt ctx) ^HashMap gnvt (.-gnvt ctx)]
+    (doseq [k (vec (.keySet gvt)) :when (not (.startsWith ^String k "$"))] (.remove gvt k))
+    (doseq [k (vec (.keySet gnvt)) :when (not (.startsWith ^String k "$"))]
+      (nv-clear! (.get gnvt k)) (.remove gnvt k))))
+
+(defn check-input
+  "FileCheck::checkInput: true when every check passed."
+  [^Ctx ctx checks ^R buffer req diags]
+  (let [checks (vec checks) e (count checks)]
+    (loop [i 0 j 0 buffer buffer failed false]
+      (let [step (if (== j e)
+                   [buffer buffer j]
+                   (let [cl (checks j)]
+                     (if (not= (:kind (:ty (:pat cl))) :label)
+                       :skip
+                       (if-let [[pos len] (check-string cl buffer true req diags)]
+                         [(r-sub buffer 0 (+ (long pos) (long len))) (r-sub buffer (+ (long pos) (long len))) (inc j)]
+                         :bail))))]
+        (case step
+          :skip (recur i (inc j) buffer failed)
+          :bail false
+          (let [[region buffer j] step
+                j (long j)]
+            (when (and (not= i 0) (:enable-var-scope req)) (clear-local-vars! ctx))
+            (let [[i failed] (loop [i i region region]
+                               (if (== i j)
+                                 [i failed]
+                                 (if-let [[pos len] (check-string (checks i) region false req diags)]
+                                   (recur (inc i) (r-sub region (+ (long pos) (long len))))
+                                   [j true])))]
+              (if (== j e)
+                (not failed)
+                (recur (long i) j buffer failed)))))))))

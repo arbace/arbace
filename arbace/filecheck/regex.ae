@@ -469,7 +469,7 @@
                          (let [x (aget st i)]
                            (if (== (OP x) OCHAR) (do (.append sb (char (OPND x))) (recur (inc i) (dec n))) (recur (inc i) n)))))
                      (.toString sb)) false])
-                (recur scan 0 newstart start mlen)))))))))
+                (recur (long scan) 0 newstart (long start) (long mlen))))))))))
 
 (defn- pluscount [^longs st]
   (loop [scan 1 nest 0 mx 0]
@@ -477,7 +477,7 @@
       (let [[nest mx] (cond (== op OPLUS_) [(inc nest) mx]
                             (== op O_PLUS) [(dec nest) (max mx nest)]
                             :else [nest mx])]
-        (if (== op OEND) [mx (not (zero? nest))] (recur scan nest mx))))))
+        (if (== op OEND) [mx (not (zero? nest))] (recur scan (long nest) (long mx)))))))
 
 (defn compile-re
   "llvm_regcomp(pattern, flags|REG_PEND): a Re; (.-error re) is 0 or the REG_ error code."
@@ -680,19 +680,19 @@
       (if (>= ss stopst)
         sp
         (let [s0 (aget strip ss) op (OP s0)
-              es (inc (cond (or (== op OPLUS_) (== op OQUEST_)) (+ ss (OPND s0))
-                            (== op OCH_) (loop [es ss] (if (not= (OP (aget strip es)) O_CH) (recur (+ es (OPND (aget strip es)))) es))
-                            :else ss))]
+              es (inc (long (cond (or (== op OPLUS_) (== op OQUEST_)) (+ ss (OPND s0))
+                                  (== op OCH_) (loop [es ss] (if (not= (OP (aget strip es)) O_CH) (recur (+ es (OPND (aget strip es)))) es))
+                                  :else ss)))]
           (cond
             (or (== op OCHAR) (== op OANY) (== op OANYOF)) (recur es (inc sp))
             (or (== op OBOL) (== op OEOL) (== op OBOW) (== op OEOW)) (recur es sp)
             (or (== op OQUEST_) (== op OPLUS_) (== op OCH_))
-            (let [rest (loop [stp stop]
+            (let [rest (long (loop [stp stop]
                          (let [rest (slow m sp stp ss es)
                                tail (slow m rest stop es stopst)]
                            (if (== tail stop)
                              rest
-                             (recur (if (== op OCH_) (dec rest) (step-back g (.-s m) sp rest es stopst))))))]
+                             (recur (if (== op OCH_) (dec rest) (step-back g (.-s m) sp rest es stopst)))))))]
               (cond
                 (== op OQUEST_)
                 (let [ssub (inc ss) esub (dec es)]
@@ -705,7 +705,7 @@
                                     (if (or (< sep 0) (== sep ssp))
                                       (if (< sep 0) [oldssp ssp] [ssp sep])
                                       (recur sep ssp))))]
-                  (dissect m ssp sep ssub esub)
+                  (dissect m (long ssp) (long sep) ssub esub)
                   (recur es rest))
                 :else
                 (let [[ssub esub] (loop [ssub (inc ss) esub (dec (+ ss (OPND s0)))]
@@ -714,7 +714,7 @@
                                       (let [esub (inc esub) ssub (inc esub) esub (+ esub (OPND (aget strip esub)))
                                             esub (if (== (OP (aget strip esub)) OOR2) (dec esub) esub)]
                                         (recur ssub esub))))]
-                  (dissect m sp rest ssub esub)
+                  (dissect m sp rest (long ssub) (long esub))
                   (recur es rest))))
             (== op OLPAREN) (do (aset pm (* 2 (OPND s0)) sp) (recur es sp))
             (== op ORPAREN) (do (aset pm (inc (* 2 (OPND s0))) sp) (recur es sp))
@@ -748,9 +748,9 @@
                                               (and (> sp beginp) (isword? (ch (dec sp)))))
                                        (recur (inc ss) sp) [-1 sp])
                         (or (== op O_QUEST) (== op O_CH)) (recur (inc ss) sp)
-                        (== op OOR1) (let [ss (loop [ss (inc ss)]
+                        (== op OOR1) (let [ss (long (loop [ss (inc ss)]
                                                 (let [x (aget strip ss) ss (+ ss (OPND x))]
-                                                  (if (not= (OP (aget strip ss)) O_CH) (recur ss) ss)))]
+                                                  (if (not= (OP (aget strip ss)) O_CH) (recur ss) ss))))]
                                        (recur (inc ss) sp))
                         :else [ss sp]))))
         ss (long ss) sp (long sp)]
@@ -768,7 +768,7 @@
                 (cond (and (zero? len) (> rec MAX_RECURSION)) -1
                       (> sp (- stop len)) -1
                       (not (.regionMatches s (int sp) s (int so) (int len))) -1
-                      :else (let [ss (loop [ss ss] (if (not= (aget strip ss) (bit-or O_BACK i)) (recur (inc ss)) ss))]
+                      :else (let [ss (long (loop [ss ss] (if (not= (aget strip ss) (bit-or O_BACK i)) (recur (inc ss)) ss)))]
                               (backref m (+ sp len) stop (inc ss) stopst lev (if (zero? len) (inc rec) rec)))))))
           (== op OQUEST_)
           (let [dp (backref m sp stop (inc ss) stopst lev rec)]
@@ -802,12 +802,22 @@
               (if (>= dp 0) dp (do (aset pm k save) -1))))
           :else -1)))))
 
+(defn index-of
+  "The first occurrence of needle in s[from, to), as an offset into s, or -1. A short range is searched in a copy, so
+  that a miss never scans past to (CHECK-NOT's regions are short, and the input after them long)."
+  ^long [^String s ^String needle ^long from ^long to]
+  (let [n (.length needle)]
+    (cond
+      (> (+ from n) to) -1
+      (<= (- to from) 65536) (let [i (.indexOf (.substring s (int from) (int to)) needle)] (if (neg? i) -1 (+ from i)))
+      :else (let [i (.indexOf s needle (int from))] (if (and (>= i 0) (<= (+ i n) to)) i -1)))))
+
 (defn- matcher
   "matcher(g, s, nmatch, pmatch, REG_STARTEND) on s[start, stop): nil (REG_NOMATCH) or a long[2*nmatch] of offsets
   into s (-1 for a subexpression that did not take part)."
   [^Re g ^String s ^long nmatch ^long start ^long stop]
   (let [must (.-must g)]
-    (if (and must (let [i (.indexOf s ^String must (int start))] (or (< i 0) (> (+ i (.length ^String must)) stop))))
+    (if (and must (< (index-of s must start stop) 0))
       nil
       (let [nsub (.-nsub g) gf (inc (.-firststate g)) gl (.-laststate g)
             pm (long-array (* 2 (inc nsub)) -1)
@@ -817,8 +827,8 @@
           (let [endp (fast m start stop gf gl)]
             (if (< endp 0)
               nil
-              (let [endp (loop [] (let [e (slow m (aget regs 0) stop gf gl)]
-                                    (if (>= e 0) e (do (aset regs 0 (inc (aget regs 0))) (recur)))))
+              (let [endp (long (loop [] (let [e (slow m (aget regs 0) stop gf gl)]
+                                          (if (>= e 0) e (do (aset regs 0 (inc (aget regs 0))) (recur))))))
                     coldp (aget regs 0)]
                 (if (and (<= nmatch 1) (not (.-backrefs g)))
                   (let [r (long-array 2)] (aset r 0 coldp) (aset r 1 endp) r)
@@ -885,6 +895,6 @@
   (let [sb (StringBuilder.)]
     (dotimes [i (.length s)]
       (let [c (.charAt s i)]
-        (when (or (>= (.indexOf metachars (int c)) 0) (== (int c) 0)) (.append sb \\))
+        (when (or (>= (.indexOf ^String metachars (int c)) 0) (== (int c) 0)) (.append sb \\))
         (.append sb c)))
     (.toString sb)))
