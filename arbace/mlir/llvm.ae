@@ -2048,6 +2048,17 @@
           "md_node" (md-tuple (map metadata-attr (resolve-alias (:operands m))))
           nil)))))
 
+(def ^:private intrinsic-integer-attrs
+  "The attributes with LLVM_IntrinsicIntegerAttrInterface (ROCDLAttrs.td's ROCDL_IntrinsicIntegerEnumAttr): [dialect name] -> their
+  enum's cases' values (ROCDLEnums.td)."
+  {["rocdl" "buffer_oob_mode"] {"any" 0 "relaxed" 1 "strict" 2}})
+
+(def ^:private module-flag-attrs
+  "The dialect attributes with LLVM_ModuleFlagAttrInterface besides llvm.mlir.module_flag: [dialect name] -> [behavior key the
+  value's attribute] (ROCDLDialect.cpp's getModuleFlagBehavior, getModuleFlagKey and getModuleFlagValue)."
+  {["rocdl" "buffer_oob_mode_flag"] [7 "amdgpu.buffer.oob.mode" "buffer_oob_mode"]
+   ["rocdl" "tbuffer_oob_mode_flag"] [7 "amdgpu.tbuffer.oob.mode" "buffer_oob_mode"]})
+
 (defn- module-flag-value
   "convertModuleFlagsOp's value: a string, an integer, CG Profile's entries, an array of strings, a profile summary."
   [k v]
@@ -2076,6 +2087,11 @@
                           [(md-tuple [(md-string "DetailedSummary")
                                       (md-tuple (for [d (resolve-alias (:detailed_summary m)) :let [dm (nth (resolve-alias d) 3)]]
                                                   (md-tuple [(i64 (:cut_off dm)) (i64 (:min_count dm)) (i64 (:num_counts dm))])))])])))
+      ;; IntrinsicIntegerAttrInterface's getIntegerAttr (its default: the enum's value at its storage's width), as an i32
+      (and (seq? v) (= 'dialect-attr (first v)) (intrinsic-integer-attrs [(second v) (nth v 2)]))
+      (let [cases (intrinsic-integer-attrs [(second v) (nth v 2)])
+            n (cases (enum-str (:value (nth v 3))))]
+        (if (some? n) (md-const (ir/c-int 'i32 n)) (fail (str "#" (second v) "." (nth v 2) "'s value " (pr-str (nth v 3))))))
       (and (seq? v) (= 'dialect-attr (first v)))
       (refuse (str "a module flag's value of another dialect (IntrinsicIntegerAttrInterface): #" (second v) "." (nth v 2)))
       :else (refuse "a module flag's value"))))
@@ -2327,6 +2343,12 @@
                 (do (named-md-touch! "llvm.module.flags")
                     (doseq [fl (resolve-alias (attr o :flags))]
                       (let [fl (resolve-alias fl)
+                            ;; another dialect's ModuleFlagAttrInterface: its behavior, key and value as an llvm.mlir.module_flag's
+                            fl (if-let [[beh k vn] (and (seq? fl) (= 'dialect-attr (first fl)) (module-flag-attrs [(second fl) (nth fl 2)]))]
+                                 (list 'dialect-attr "llvm" "mlir.module_flag"
+                                       {:behavior (nth ["" "error" "warning" "require" "override" "append" "append_unique" "max" "min"] beh)
+                                        :key k :value (list 'dialect-attr (second fl) vn {:value (:value (nth fl 3))})})
+                                 fl)
                             _ (when-not (and (seq? fl) (= 'dialect-attr (first fl)) (= "llvm" (second fl)) (= "mlir.module_flag" (nth fl 2)))
                                 (refuse (str "a module flag of another dialect (ModuleFlagAttrInterface): "
                                              (if (and (seq? fl) (= 'dialect-attr (first fl))) (str "#" (second fl) "." (nth fl 2)) (pr-str fl)))))
