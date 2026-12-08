@@ -167,6 +167,10 @@
 (defn- eat [p v] (when (punct? p v) (adv p) true))
 (defn- kw? [p v] (at? p :id v))
 (defn- ident [p] (second (expect p :id nil)))
+(defn- loc-of
+  "A token's location as SourceMgr::getFormattedLocationNoOffset prints it: FILE (its last component) and LINE."
+  [^P p t]
+  (let [^String f (.-file p) i (.lastIndexOf f "/")] (str (subs f (inc i)) ":" (nth t 2))))
 
 (declare parse-value parse-value-l parse-type eat-field let-mode parse-assert)
 
@@ -265,10 +269,10 @@
       (case v
         "true" (do (adv p) [:int 1])
         "false" (do (adv p) [:int 0])
-        (do (adv p)
-            (if (punct? p "<")
-              (do (adv p) (let [[pos named] (parse-args p)] [:inst v pos named]))
-              [:id v])))
+        (let [t (adv p)]
+          (if (punct? p "<")
+            (do (adv p) (let [[pos named] (parse-args p)] (if *eager-ast* [:inst v pos named (loc-of p t)] [:inst v pos named])))
+            [:id v])))
       :punct
       (case v
         "?" (do (adv p) [:unset])
@@ -328,9 +332,10 @@
   "After `:`: [[NAME POSITIONAL NAMED] ...]."
   [p]
   (loop [out []]
-    (let [n (ident p)
+    (let [t (peek-t p)
+          n (ident p)
           [pos named] (if (eat p "<") (parse-args p) [[] []])
-          out (conj out [n pos named])]
+          out (conj out (if *eager-ast* [n pos named (loc-of p t)] [n pos named]))]
       (if (eat p ",") (recur out) out))))
 
 (defn- parse-body
@@ -408,8 +413,9 @@
       "include" [[:include (second (expect p :str nil))]]
       "class" (let [n (ident p) ta (parse-targs p) su (if (eat p ":") (parse-supers p) [])]
                 [[:class n ta su (parse-body p)]])
-      "def" (let [n (when-not (name-end? p) (if *eager-ast* (parse-value-e p true) (binding [*name* true] (parse-value p)))) su (if (eat p ":") (parse-supers p) [])]
-              [[:def n su (parse-body p)]])
+      "def" (let [loc (when *eager-ast* (loc-of p (if (at? p :id nil) (peek-t p) (nth (.-toks p) (dec (aget ^longs (.-pos p) 0))))))
+                  n (when-not (name-end? p) (if *eager-ast* (parse-value-e p true) (binding [*name* true] (parse-value p)))) su (if (eat p ":") (parse-supers p) [])]
+              (if *eager-ast* [[:def n su (parse-body p) loc]] [[:def n su (parse-body p)]]))
       "defm" (let [n (when-not (punct? p ":") (if *eager-ast* (parse-value-e p true) (binding [*name* true] (parse-value p))))
                    _ (expect p :punct ":")
                    su (parse-supers p)]
@@ -1027,7 +1033,7 @@
 
 (defn- load-file* [^String f]
   (let [path (resolve-include f)
-        toks (preprocess (lex (slurp path) f) (:defines *w*))
+        toks (preprocess (lex (slurp path :encoding "UTF-8") f) (:defines *w*))
         p (P. toks (long-array 1) f)]
     (loop []
       (when (peek-t p)
@@ -1115,9 +1121,9 @@
 
 (defn- new-anon-name [] (let [^longs c (:anon *e*) n (aget c 0)] (aset c 0 (inc n)) {::k :anon :n n}))
 
-(defn- new-erec [name kind]
+(defn- new-erec [name kind & [locs]]
   (ERec. (doto (HashMap.) (.put :name name) (.put :kind kind) (.put :vals (java.util.LinkedHashMap.))
-           (.put :targs []) (.put :supers []) (.put :asserts []))))
+           (.put :targs []) (.put :supers []) (.put :asserts []) (.put :locs (vec locs)))))
 
 (defn- copy-erec [^ERec r]
   (let [n (HashMap. ^HashMap (.-st r))]
@@ -1372,7 +1378,7 @@
                     args (:args x)
                     nargs (mapv (fn [[k a :as ka]] (let [b (res a UR)] (if (identical? a b) ka [k b]))) args)]
                 (if (same-all? nargs args) x
-                    (let [nw (vardef-get (:c x) nargs)] (if (tracked-unresolved? UR) nw (instantiate nw)))))
+                    (let [nw (vardef-get (:c x) nargs (:loc x))] (if (tracked-unresolved? UR) nw (instantiate nw)))))
       :un (let [a (res (:a x) R)]
             (if (or (not (identical? a (:a x))) (and (rfinal? R) (= :cast (:op x))))
               (fold-un (assoc x :a a) (rcur R) (rfinal? R))
@@ -1630,12 +1636,13 @@
         :else x))
 
 (defn- vardef-get
-  "VarDefInit::get: the one VarDefInit of class `c` with arguments `args` ([INDEX-or-QUALIFIED-NAME VALUE] ...)."
-  [c args]
+  "VarDefInit::get: the one VarDefInit of class `c` with arguments `args` ([INDEX-or-QUALIFIED-NAME VALUE] ...), its
+  location the first one's."
+  [c args loc]
   (let [k [c (mapv (fn [[i v]] [i (ukey v)]) args)]
         ^HashMap pool (:pool *e*)]
     (or (.get pool k)
-        (let [v {::k :vardef :c c :args args :t [:rec [c]] :key k :def (object-array 1)}] (.put pool k v) v))))
+        (let [v {::k :vardef :c c :args args :t [:rec [c]] :key k :def (object-array 1) :loc loc}] (.put pool k v) v))))
 
 (declare resolve-rec! add-def!)
 
@@ -1645,7 +1652,7 @@
   (let [^objects slot (:def vd)]
     (or (aget slot 0)
         (let [c (:c vd)
-              r (new-erec (new-anon-name) :anon)
+              r (new-erec (new-anon-name) :anon [(:loc vd)])
               ^java.util.LinkedHashMap vs (evals r)
               R (map-resolver r)]
           (.putAll vs ^java.util.LinkedHashMap (evals c))
@@ -2043,8 +2050,8 @@
     :unset unset
     :nm (pv (second x) cur it true)
     :id (id-value cur (second x) nm)
-    :inst (let [[_ n pos named] x c (class-of n)]
-            (fold-vardef (vardef-get c (template-args cur c pos named))))
+    :inst (let [[_ n pos named loc] x c (class-of n)]
+            (fold-vardef (vardef-get c (template-args cur c pos named) loc)))
     :bits (pv-bits cur (second x))
     :list (pv-list cur (second x) (nth x 2 nil) it)
     :dag (let [[_ op opname args] x
@@ -2150,8 +2157,9 @@
 (declare resolve-entries!)
 
 (defn- resolve-loop!
-  "TGParser::resolve(ForeachLoop): the loop's entries for each element of its list."
-  [lp substs final ^ArrayList dest]
+  "TGParser::resolve(ForeachLoop): the loop's entries for each element of its list (`loc` appended to each record's
+  locations, a defm's)."
+  [lp substs final ^ArrayList dest & [loc]]
   (let [R (map-resolver nil)
         _ (doseq [[k v] substs] (rset! R k v))
         lst (res (:list lp) R)
@@ -2162,25 +2170,26 @@
               lst)]
     (if (vector? lst)
       (doseq [e lst]
-        (resolve-entries! (:entries lp) (if-let [iv (:iter lp)] (conj substs [(:n iv) e]) substs) final dest))
+        (resolve-entries! (:entries lp) (if-let [iv (:iter lp)] (conj substs [(:n iv) e]) substs) final dest loc))
       (if final
         (efail (str "foreach list could not be resolved: " (istr lst)))
         (let [nl {:iter (:iter lp) :list lst :entries (ArrayList.)}]
           (.add dest {:loop nl})
-          (resolve-entries! (:entries lp) substs final (:entries nl)))))))
+          (resolve-entries! (:entries lp) substs final (:entries nl) loc))))))
 
 (defn- resolve-entries!
   "TGParser::resolve(entries): each entry copied with the substitutions, into `dest` or kept (addDefOne)."
-  [src substs final ^ArrayList dest]
+  [src substs final ^ArrayList dest & [loc]]
   (doseq [e (vec src)]
     (cond
-      (:loop e) (resolve-loop! (:loop e) substs final dest)
+      (:loop e) (resolve-loop! (:loop e) substs final dest loc)
       (:assert e) (let [R (map-resolver nil)
                         _ (doseq [[k v] substs] (rset! R k v))
                         [c m] (:assert e)
                         c (res c R) m (res m R)]
                     (when dest (.add dest {:assert [c m]})))
       :else (let [r (copy-erec (:rec e))
+                  _ (when loc (est! r :locs (conj (est r :locs) loc)))
                   R (map-resolver r)]
               (doseq [[k v] substs] (rset! R k v))
               (resolve-rec! r R)
@@ -2223,10 +2232,10 @@
                           (cond (empty? refs) [mcs []]
                                 (and (seq mcs) (.get ^HashMap (:classes *e*) (first (first refs)))) [mcs refs]
                                 :else (recur (rest refs) (conj mcs (first refs)))))]
-    (doseq [[mn pos named] mcrefs]
+    (doseq [[mn pos named loc] mcrefs]
       (let [mc (mc-of mn)]
         (resolve-entries! (:entries mc) (mc-substs mc nm (template-args nil (:rec mc) pos named))
-                          (and (nil? *mc*) (zero? (.size (loops)))) news)))
+                          (and (nil? *mc*) (zero? (.size (loops)))) news loc)))
     (doseq [[cn pos named] clrefs]
       (let [c (class-of cn) args (template-args nil c pos named)]
         (doseq [e news] (entry-each! e #(add-subclass! % c args)))))
@@ -2292,9 +2301,9 @@
   (case (first st)
     :include (load-file-e (second st))
     :class (exec-class st)
-    :def (let [[_ n su body] st
+    :def (let [[_ n su body loc] st
                nm (if n (object-name n) unset)
-               r (if (= nm unset) (new-erec (new-anon-name) :anon) (new-erec nm :def))]
+               r (if (= nm unset) (new-erec (new-anon-name) :anon [loc]) (new-erec nm :def [loc]))]
            (object-body! r su body)
            (add-entry! {:rec r}))
     :defm (exec-defm st)
@@ -2327,7 +2336,7 @@
 
 (defn- load-file-e [^String f]
   (let [path (resolve-include-e f)
-        toks (preprocess (lex (slurp path) f) (:defines *e*))
+        toks (preprocess (lex (slurp path :encoding "UTF-8") f) (:defines *e*))
         p (P. toks (long-array 1) f)]
     (loop []
       (when (peek-t p)
@@ -2349,7 +2358,7 @@
     w))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
-;; llvm-tblgen --dump-json (JSONBackend.cpp), its "!locs" left out
+;; llvm-tblgen --dump-json (JSONBackend.cpp)
 
 (defn- jquote [^StringBuilder sb ^String s]
   (.append sb \")
@@ -2409,7 +2418,7 @@
       (jobj sb m))))
 
 (defn dump-json
-  "The JSON llvm-tblgen --dump-json prints for the world `w` (without each record's \"!locs\"), as a String."
+  "The JSON llvm-tblgen --dump-json prints for the world `w`, as a String."
   ^String [w]
   (let [sb (StringBuilder.)
         root (java.util.TreeMap.)
@@ -2428,6 +2437,7 @@
           (.put m "!superclasses" (fn [sb] (jarr sb sups jquote))))
         (.put m "!name" (fn [sb] (jquote sb nm)))
         (.put m "!anonymous" (fn [^StringBuilder sb] (.append sb (if (= :anon (est r :kind)) "true" "false"))))
+        (.put m "!locs" (fn [sb] (jarr sb (est r :locs) jquote)))
         (.put root nm (fn [sb] (jobj sb m)))))
     (.put root "!instanceof" (fn [sb] (let [im (java.util.TreeMap.)]
                                         (doseq [[k l] inst] (.put im k (fn [sb] (jarr sb l jquote))))

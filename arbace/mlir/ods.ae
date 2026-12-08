@@ -1,0 +1,42 @@
+(ns arbace.mlir.ods
+  "MLIR's ODS as data (doc/mlir/ODS.md; doc/mlir/MLIR-SURVEY.md ML2): the `.td` files of mlir/include read by
+  arbace.asm.tablegen's faithful evaluator (`read-td`: llvm-tblgen's records, field for field), and the table
+  mlir/ods.edn made of them: every dialect, operation, attribute and type definition, interface, enum and constraint.
+  `-main` is bin/repr-mlir ods's verbs."
+  (:require [arbace.asm.tablegen :as tg]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- one-line ^String [x] (str/replace (str x) #"\s*\n\s*" " "))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the oracle's side: each file's records as llvm-tblgen --dump-json prints them
+
+(defn json-files
+  "Each file of LIST (paths relative to the include directories) read alone, its JSON written to OUT/REL with `/` as
+  `_` and `.json` added; a line per file: REL MS ok, or REL MS fail MESSAGE."
+  [dirs ^String list ^String out]
+  (doseq [rel (str/split-lines (slurp-text list)) :when (seq rel)]
+    (let [t0 (System/currentTimeMillis)
+          r (try (spit-text (str out "/" (str/replace rel "/" "_") ".json") (tg/dump-json (tg/read-td rel dirs)))
+                 "ok"
+                 (catch Throwable e (str "fail " (one-line (.getMessage e)))))]
+      (println rel (- (System/currentTimeMillis) t0) r)
+      (flush))))
+
+(defn -main
+  "json DIRS LIST OUT: json-files (DIRS the include directories, `:` between them)."
+  [& args]
+  (let [[verb & r] args
+        status (case verb
+                 "json" (let [[dirs list out] r] (json-files (str/split dirs #":") list out) 0)
+                 (do (println "arbace.mlir.ods: unknown verb" verb) 2))]
+    (flush)
+    (System/exit status)))
