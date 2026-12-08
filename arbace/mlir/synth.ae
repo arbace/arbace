@@ -1,0 +1,203 @@
+(ns arbace.mlir.synth
+  "MLIR's synthetic corpus (doc/mlir/SYNTH.md; doc/mlir/MLIR-SURVEY.md §7.5, §10, ML8, MLS10 (a)): a committed generator per op
+  family whose programs' expected outputs are computed from each op's definition at llvmorg-23.1.5 (arbace.mlir.synth.num),
+  not from a run, judged at eval by mliri (bin/repr-mlir synth eval) as the Integration programs are, by their CHECK lines.
+
+  Verbs (the tools' host; bin/repr-mlir synth runs them):
+    gen OUT                      every family's programs written under OUT (test/mlir/synth: the corpus), OUT/files.txt their list
+    list OUT                     the programs' list alone (`@test/mlir/synth/FAMILY/NAME.mlir` a line), for the harness
+    broken RULE OUT              the corpus generated with RULE broken (a negative control's), under OUT
+    judge WORK RESULTS CLASSES CONTROLS RECORD
+                                 the runs (WORK/out/ID.{out,err,code}, prepared by arbace.mlir.mliri's prepare) judged by their
+                                 CHECK lines, the negative controls run, RESULTS compared (RECORD \"record\": written)"
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.arith :as arith]
+            [arbace.mlir.synth.math :as math]
+            [arbace.mlir.synth.index :as index]
+            [arbace.mlir.synth.complex :as cplx]
+            [arbace.mlir.synth.vector :as vec]
+            [arbace.mlir.synth.memref :as mem]
+            [arbace.mlir.mliri :as mliri]
+            [arbace.filecheck :as fc]
+            [arbace.string :as str])
+  (:import [java.io File]))
+
+(set! *warn-on-reflection* true)
+
+(def families
+  "The families in the corpus's order: [name generator]."
+  [["arith-int" arith/int-programs]
+   ["arith-float" arith/float-programs]
+   ["arith-smallfloat" arith/smallfloat-programs]
+   ["math" math/programs]
+   ["index" index/programs]
+   ["complex" cplx/programs]
+   ["vector" vec/programs]
+   ["memref-scf" mem/programs]])
+
+(defn all-programs
+  "Every program: [{:path FAMILY/NAME.mlir :text TEXT}], in the families' order."
+  []
+  (vec (for [[fam g] families p (g)]
+         (do (when-not (str/starts-with? (:path p) (str fam "/"))
+               (throw (ex-info (str "synth: " (:path p) " outside its family " fam) {})))
+             p))))
+
+(defn- mkdirs [^String d] (.mkdirs (File. d)))
+
+(defn write-corpus
+  "The programs written under OUT, each FAMILY/NAME.mlir, and OUT/files.txt their list; nothing else is removed (the caller
+  starts from an empty directory or the committed tree)."
+  [^String out ps]
+  (doseq [{:keys [path text]} ps]
+    (let [f (File. out ^String path)]
+      (mkdirs (.getParent f))
+      (spit f text)))
+  (spit (str out "/files.txt") (apply str (for [p ps] (str (:path p) "\n"))))
+  (let [fams (frequencies (map #(first (str/split (:path %) #"/")) ps))]
+    (println (str "synth gen: " (count ps) " programs in " out " ("
+                  (str/join ", " (for [[f _] families :when (fams f)] (str f " " (fams f)))) ")"))))
+
+(defn gen [out] (write-corpus out (all-programs)))
+
+(defn broken
+  "The corpus generated with RULE (a keyword's name: arbace.mlir.synth.num/*break*) broken, under OUT."
+  [rule out]
+  (binding [n/*break* #{(keyword rule)}]
+    (write-corpus out (all-programs))))
+
+(defn list-programs
+  "The harness's list: `@test/mlir/synth/PATH` a line (arbace.mlir.mliri's src-path: a path in the checkout)."
+  [^String corpus ^String out]
+  (let [files (remove str/blank? (str/split-lines (slurp (str corpus "/files.txt"))))]
+    (spit out (apply str (for [f files] (str "@test/mlir/synth/" f "\n"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; judging
+
+(def results-header
+  ";; MLIR's synthetic corpus run by mliri (bin/repr-mlir synth eval --record; doc/mlir/SYNTH.md): [ID RESULT REASON], ID the
+;; program's path under test/mlir/synth, RESULT :pass or :fail (judged by the program's own CHECK lines, computed by the generator
+;; from the ops' definitions, and the exit status), :unread (repr/mlir does not read it: REASON its stop). Read with the Clojure reader.
+")
+
+(defn- slurp-or [^String path d] (if (.exists (File. path)) (slurp path) d))
+
+(defn- row-id ^String [^String file] (str/replace file #"^@test/mlir/synth/" ""))
+
+(defn- class-of [classes [id res reason]]
+  (let [s (str (name res) " " reason)]
+    (some (fn [c] (when (or (some #(= id %) (:ids c)) (some #(re-find % id) (:id-match c)) (some #(re-find % s) (:match c))) (:id c)))
+          classes)))
+
+(defn- outs [work id]
+  (let [b (str work "/out/" (str/replace id #"[/#:]" "_"))]
+    [(slurp-or (str b ".out") "") (slurp-or (str b ".err") "")
+     (let [c (str/trim (slurp-or (str b ".code") "127"))] (if (re-matches #"-?\d+" c) (Long/parseLong c) 127))]))
+
+(defn- judge-against
+  "A run's verdict with the CHECK lines of the file CHECKFILE in place of its own."
+  [r ^String checkfile out err code]
+  (first (mliri/judge-run r checkfile out err code)))
+
+(defn- mutate-first
+  "TEXT with the first occurrence of FROM made TO, or nil when FROM is not in it."
+  [^String text ^String from ^String to]
+  (let [i (.indexOf text from)] (when-not (neg? i) (str (subs text 0 i) to (subs text (+ i (count from)))))))
+
+(defn- compare-record [^String path rows]
+  (let [old (when (.exists (File. path)) (read-string (slurp path)))
+        om (into {} (map (fn [[id r s]] [id [r s]]) old))
+        nm (into {} (map (fn [[id r s]] [id [r s]]) rows))
+        diffs (vec (concat
+                    (for [[id v] nm :when (not= v (om id))] (str "  " id ": " (pr-str (om id)) " -> " (pr-str v)))
+                    (for [[id v] om :when (not (contains? nm id))] (str "  " id ": " (pr-str v) " -> (absent)"))))]
+    (when (seq diffs)
+      (println (str "synth eval: " (count diffs) " rows differ from " path ":"))
+      (doseq [d (take 40 diffs)] (println d)))
+    (empty? diffs)))
+
+(defn judge
+  "The synthetic programs' runs judged (see the namespace's doc). Exit status 0 when every row is the record's, every non-pass in
+  a class and every control as it must be."
+  [work results classes-path controls-path record]
+  (let [plan (read-string (slurp (str work "/plan.edn")))
+        classes (read-string (slurp classes-path))
+        controls (read-string (slurp controls-path))
+        run-of (into {} (for [x plan r (:runs x)] [(row-id (:file x)) [x r]]))
+        rows (vec
+              (for [x plan
+                    row (cond
+                          (not= :read (:read x)) [[(row-id (:file x)) :unread (str (name (:read x)) ": " (:reason x))]]
+                          (not= 1 (count (:runs x))) [[(row-id (:file x)) :fail (str (count (:runs x)) " runs, not one")]]
+                          :else (let [r (first (:runs x))
+                                      [o e c] (outs work (str (:file x) "#" (:line r)))
+                                      [v why] (mliri/judge-run r (mliri/src-path "" (:file x)) o e c)]
+                                  [[(row-id (:file x)) v why]]))]
+                row))
+        unclassed (vec (for [r rows :when (not= :pass (second r)) :when (not (class-of classes r))] r))
+        ;; the controls
+        cres (vec
+              (for [c controls
+                    :let [[x r] (run-of (:subject c))
+                          sid (when x (str (:file x) "#" (:line r)))]]
+                (if-not (and x (= :read (:read x)))
+                  [(:id c) :wrong "its subject is not in this run"]
+                  (let [[o e cd] (outs work sid)
+                        src (mliri/src-path "" (:file x))]
+                    (case (:kind c)
+                      :positive (let [v (judge-against r src o e cd)]
+                                  [(:id c) (if (= :pass v) :ok :wrong) (str "the subject " (name v))])
+                      :perturb (let [t (slurp src)
+                                     mt (mutate-first t (:from c) (:to c))
+                                     f (str work "/controls/" (:id c) ".mlir")]
+                                 (if (nil? mt)
+                                   [(:id c) :wrong (str "no " (pr-str (:from c)) " in the subject")]
+                                   (do (mkdirs (str work "/controls"))
+                                       (spit f mt)
+                                       (let [v (judge-against r f o e cd)]
+                                         [(:id c) (if (= :fail v) :ok :wrong)
+                                          (str "the subject's output against its CHECK lines with " (pr-str (:from c)) " made "
+                                               (pr-str (:to c)) ": " (name v))]))))
+                      :foreign (let [[ox _] (run-of (:other c))
+                                     v (judge-against r (mliri/src-path "" (:file ox)) o e cd)]
+                                 [(:id c) (if (= :fail v) :ok :wrong)
+                                  (str "the subject's output against " (:other c) "'s CHECK lines: " (name v))])
+                      :broken-rule (let [dir (str work "/broken/" (name (:rule c)))
+                                         f (str dir "/" (:subject c))
+                                         same (= (slurp-or f nil) (slurp src))
+                                         ndiff (count (filter (fn [^String p] (not= (slurp-or (str dir "/" p) nil)
+                                                                                   (slurp-or (str "test/mlir/synth/" p) nil)))
+                                                              (remove str/blank? (str/split-lines (slurp-or (str dir "/files.txt") "")))))
+                                         v (when (and (not same) (.exists (File. f))) (judge-against r f o e cd))]
+                                     [(:id c) (if (and (not same) (pos? ndiff) (= :fail v)) :ok :wrong)
+                                      (str "the corpus generated with " (name (:rule c)) " broken: " ndiff " programs differ"
+                                           (if same "; the subject's text the same" (str "; the subject's output against its CHECK lines: "
+                                                                                       (if v (name v) "no file"))))]))))))
+        npass (count (filter #(= :pass (second %)) rows))
+        by-fam (frequencies (map #(first (str/split (first %) #"/")) rows))
+        pass-fam (frequencies (map #(first (str/split (first %) #"/")) (filter #(= :pass (second %)) rows)))]
+    (println (str "synth eval: " (count rows) " programs, " npass " pass, " (- (count rows) npass) " not"))
+    (doseq [[f _] families :when (by-fam f)]
+      (println (str "  " f ": " (get pass-fam f 0) " of " (by-fam f) " pass")))
+    (doseq [[k v] (sort-by (comp - val) (frequencies (for [r rows :when (not= :pass (second r))] (or (class-of classes r) :unclassed))))]
+      (println (str "  " (name k) ": " v)))
+    (doseq [r (take 100 unclassed)] (println (str "  UNCLASSED " (pr-str r))))
+    (doseq [[id v why] cres] (println (str "  control " id ": " (name v) " (" why ")")))
+    (let [cok (every? #(= :ok (second %)) cres)
+          same (if (= record "record")
+                 (do (spit results (str results-header "[\n" (apply str (for [r rows] (str (pr-str r) "\n"))) "]\n"))
+                     (println (str "synth eval: recorded " results))
+                     true)
+                 (compare-record results rows))]
+      (when-not cok (println "synth eval: a control is not as it must be"))
+      (when (seq unclassed) (println (str "synth eval: " (count unclassed) " non-passes in no class")))
+      (when-not (and cok same (empty? unclassed)) (System/exit 1)))))
+
+(defn -main [verb & args]
+  (case verb
+    "gen" (gen (first args))
+    "list" (apply list-programs args)
+    "broken" (apply broken args)
+    "judge" (apply judge args)
+    (do (println (str "arbace.mlir.synth: unknown verb " verb)) (System/exit 2))))

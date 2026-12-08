@@ -793,6 +793,15 @@ mlir-eval-record: ## mliri's rows recorded into test/mlir/eval-results.edn and t
 	bin/repr-mlir eval --record
 mlir-eval-build: ## mliri's light driver built by TamaGo's go into .tmp/mliri/mliridriver, unless current (bin/repr-mlir eval build)
 	bin/repr-mlir eval build
+.PHONY: mlir-synth-gen mlir-synth-check mlir-synth-eval mlir-synth-eval-record
+mlir-synth-gen: ## ML8, MLIR's synthetic corpus: test/mlir/synth/FAMILY/*.mlir written by its generator, every CHECK line computed from the ops' definitions at llvmorg-23.1.5, not from a run (doc/mlir/SYNTH.md; bin/repr-mlir synth gen)
+	bin/repr-mlir synth gen
+mlir-synth-check: ## the synthetic corpus generated afresh into .tmp/mlir-synth/gen and compared with the committed one byte for byte (bin/repr-mlir synth gen --check)
+	bin/repr-mlir synth gen --check
+mlir-synth-eval: ## the synthetic corpus run by mliri's light driver, judged by its CHECK lines, against test/mlir/synth-results.edn, the classes of test/mlir/divergences-synth.edn and the negative controls of test/mlir/controls-synth.edn (bin/repr-mlir synth eval)
+	bin/repr-mlir synth eval
+mlir-synth-eval-record: ## the synthetic corpus's rows recorded into test/mlir/synth-results.edn (bin/repr-mlir synth eval --record)
+	bin/repr-mlir synth eval --record
 .PHONY: mlir-eval-aot mlir-eval-aot-essential mlir-eval-aot-record mlir-m2g-check mlir-m2g-gen
 mlir-eval-aot: ## ML10, m2g: the eval programs compiled to Go (each module's regions written, every other op its case from mliri's generated table) and built by TamaGo's go, each run judged by its CHECK lines and held equal to eval's, against test/mlir/eval-aot-results.edn, the classes and the controls (doc/mlir/MLIRI.md §9; bin/repr-mlir eval --aot)
 	bin/repr-mlir eval --aot
@@ -1660,6 +1669,9 @@ wasm-shim-check: ## the shim's gojs imports against Go's, wasm_exec.js's and wai
 .PHONY: mlir-oracle-pack mlir-oracle-ingest mlir-oracle-judge mlir-oracle-selftest
 mlir-oracle-pack: ## the oracle's bundle .tmp/mlir-oracle/mlir-oracle-bundle.tar.xz (7,507 cases and Arbace's samples, run.sh for macOS), deterministic, its SHA-256 printed (bin/repr-mlir oracle pack)
 	bin/repr-mlir oracle pack
+.PHONY: mlir-oracle-judge-bytecode
+mlir-oracle-judge-bytecode: ## the bundle v2's bytecode runs (pack writes mlir-oracle-bundle-v2.tar.xz beside v1): our writer's bytes against mlir-opt's at the default version, 5 and 0, our reader of mlir-opt's bytes to the text's forms, classes and controls (bin/repr-mlir oracle judge --bytecode [--record]; exit 3 while no record with bytecode runs is ingested; queue 633 L6)
+	bin/repr-mlir oracle judge --bytecode $(if $(RECORD),--record)
 mlir-oracle-ingest: ## the Mac's results FILE=mlir-oracle-results.tar.xz checked against the bundle's manifest, unpacked and pinned in test/mlir/oracle-pin.edn (bin/repr-mlir oracle ingest FILE)
 	bin/repr-mlir oracle ingest $(FILE)
 mlir-oracle-judge: ## the record alone, no mlir-opt: our generic print against mlir-opt's modulo SSA names and the implicit module, classes and controls (bin/repr-mlir oracle judge [--record]; exit 3 while no record is ingested)
@@ -1672,3 +1684,11 @@ mlir-translate-check: ## ML9: the llvm dialect translated to LLVM IR (arbace.mli
 .PHONY: mlir-translate-intrinsics
 mlir-translate-intrinsics: ## ML9: mlir/llvm-intrinsics.edn (the intrinsic ops' builders, the intrinsics' attributes) made again from the pin's .td files and compared byte for byte, with its negative control (bin/repr-mlir translate intrinsics [--record]; RECORD=1)
 	bin/repr-mlir translate intrinsics $(if $(RECORD),--record)
+
+.PHONY: mlir-import-check
+mlir-import-check: ## ML9: LLVM IR imported into the llvm dialect (arbace.mlir.llvm-import), Target/LLVMIR/Import's sections judged by their own CHECK lines and its files by lit, against test/mlir/import-results.edn, the classes and the controls (bin/repr-mlir import check [--record]; RECORD=1)
+	bin/repr-mlir import check $(if $(RECORD),--record)
+
+.PHONY: mlir-import-intrinsics
+mlir-import-intrinsics: ## ML9's import: the intrinsic table mlir/llvm-import-intrinsics.edn made afresh from the pinned .td files and compared (bin/repr-mlir import intrinsics check; GEN=1: gen)
+	bin/repr-mlir import intrinsics $(if $(GEN),gen,check)

@@ -1,0 +1,259 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/tools/mlir-tblgen/LLVMIRConversionGen.cpp
+;; (emitConvertibleIntrinsics, emitIntrMLIRBuilders' record fields), llvm/utils/TableGen/Basic/CodeGenIntrinsics.cpp
+;; (CodeGenIntrinsic::CodeGenIntrinsic's name, setProperty, setDefaultProperties, CodeGenIntrinsicContext) and
+;; llvm/utils/TableGen/Basic/IntrinsicEmitter.cpp (EmitAttributes, getEffectiveME, hasFnAttributes), by hand; Apache License 2.0
+;; with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.intrinsics-gen
+  "The intrinsic table of ML9's import (queue 633, track R; doc/mlir/IMPORT.md), mlir/llvm-import-intrinsics.edn, made from
+  the pinned .td files by arbace.asm.tablegen: the intrinsics the LLVM and NVVM dialects convert (their ops' records in
+  LLVMIntrinsicOps.td and NVVMOps.td, each with what its default mlirBuilder needs, a custom builder marked), and every
+  intrinsic's attributes as Intrinsic::getAttributes gives them (CodeGenIntrinsic's properties, IntrinsicEmitter's sets),
+  in the order of arbace.repr.llvm.intr-table's lines. `-main`: gen DIR OUT (write) or check DIR OUT (compare)."
+  (:require [arbace.asm.tablegen :as tg]
+            [arbace.string :as str])
+  (:import (java.util HashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic ^HashMap *sup* nil)
+
+(defn- fv [r ^String n] (when-let [e (.get ^java.util.Map (tg/est r :vals) n)] (nth e 2)))
+(defn- sv [x] (when (tg/strinit? x) (tg/sval x)))
+(defn- sups [r] (or (.get *sup* r) (let [x (set (map tg/ename (tg/eget-supers r)))] (.put *sup* r x) x)))
+(defn- sub? [r ^String c] (and (tg/erec? r) (contains? (sups r) c)))
+(defn- bit? [x] (cond (boolean? x) x (integer? x) (not (zero? (long x))) :else false))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the dialects' convertible intrinsics (LLVMIRConversionGen.cpp)
+
+(defn- cpp-ints [^String s] (mapv #(Long/parseLong %) (re-seq #"-?[0-9]+" (or s ""))))
+(defn- cpp-names [^String s] (mapv second (re-seq #"StringLiteral\(\"([^\"]*)\"\)" (or s ""))))
+
+(defn- builder-kind
+  "The record's mlirBuilder: LLVM_IntrOpBase's own (baseMlirBuilder, the fastmath call when requiresFastmath, the arguments'
+  and results' attributes when requiresArgAndResultAttrs, the coda) as {:builder :default :fastmath :arg-res}, else
+  {:builder :custom}, or {:builder :none} when empty; LLVM_ConstrainedIntr's (LLVMIntrinsicOps.td) as {:builder :constrained
+  :num-args N :rounding BOOL}, its class's numArgs and hasRoundingMode read back from the builder's text; the NVVM special
+  registers' as {:builder :range-ret}."
+  [r]
+  (let [b (sv (fv r "mlirBuilder")) base (sv (fv r "baseMlirBuilder"))
+        ar (sv (fv r "baseMlirBuilderArgAndResultAttrs")) coda (sv (fv r "baseMlirBuilderCoda"))
+        fm "moduleImport.setFastmathFlagsAttr(inst, op);"]
+    (cond
+      (empty? b) {:builder :none}
+      (sub? r "LLVM_ConstrainedIntr")
+      (let [n (second (re-find #"llvmOperands\.take_front\(\s*(\d+)\)" b))]
+        (when-not (and n (str/includes? b "FPExceptionBehaviorAttr fpExceptionBehaviorAttr"))
+          (throw (ex-info (str "LLVM_ConstrainedIntr's mlirBuilder changed: " (fv r "NAME")) {})))
+        {:builder :constrained :num-args (Long/parseLong n) :rounding (str/includes? b "RoundingModeAttr roundingModeAttr")})
+      ;; NVVM's special registers (NVVM_SpecialRangeableRegisterOp, NVVMOps.td): the arguments as the default builder takes them,
+      ;; then the call's own `range` return attribute
+      (and (str/includes? b "getRetAttr(::llvm::Attribute::Range)") (str/includes? b "op.setRangeAttr(")
+           (re-find #"convertIntrinsicArguments\(\s*llvmOperands,\s*llvmOpBundles,\s*false,\s*\{\},\s*\{\}," b))
+      {:builder :range-ret}
+      :else (or (first (for [f [false true] a [false true]
+                             :when (= b (str base (if f fm "") (if a ar "") coda))]
+                         {:builder :default :fastmath f :arg-res a}))
+                {:builder :custom}))))
+
+(defn- op-entries
+  "emitConvertibleIntrinsics over a file's records: every LLVM_IntrOpBase def (sorted by name, as RecordKeeper gives them)."
+  [w]
+  (for [[nm r] (:defs w) :when (sub? r "LLVM_IntrOpBase")]
+    (let [dialect (sv (fv (fv r "opDialect") "name"))
+          base (sv (fv r "baseMlirBuilder"))
+          res (fv r "results")]
+      (merge {:def nm :dialect dialect :op (str dialect "." (sv (fv r "opName"))) :enum (sv (fv r "llvmEnumName"))
+              :results (if (tg/dag? res) (count (tg/dag-args res)) 0)
+              :bundles (boolean (and base (re-find #"llvmOpBundles,\s*true," base)))
+              :imm (cpp-ints (sv (fv r "immArgPositionsCpp")))
+              :imm-names (cpp-names (sv (fv r "immArgAttrNamesCpp")))}
+             (builder-kind r)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the intrinsics (CodeGenIntrinsics.cpp)
+
+(defn- intrinsic-name
+  "CodeGenIntrinsic's Name: LLVMName, else llvm. and the enum name with dots for underscores."
+  [nm r]
+  (let [n (sv (fv r "LLVMName"))]
+    (if (empty? n) (str "llvm." (str/replace (subs nm 4) "_" ".")) n)))
+
+(def ^:private loc-order [:argMem :inaccessibleMem :errnoMem :other :targetMem0 :targetMem1])
+(defn- me-all [mr] (zipmap loc-order (repeat mr)))
+(defn- me-and [a b] (merge-with bit-and a b))
+(defn- me-only [loc mr] (assoc (me-all 0) loc mr))
+(defn- mem-loc [r] (case (tg/ename r) "ArgMem" :argMem "TargetMem0" :targetMem0 "TargetMem1" :targetMem1
+                     "InaccessibleMem" :inaccessibleMem (throw (ex-info (str "unknown IRMemLocation: " (tg/ename r)) {}))))
+
+(def ^:private arg-kinds
+  ;; CodeGenIntrinsic::ArgAttrKind's order
+  ["NoCapture" "NoAlias" "NoUndef" "NonNull" "Returned" "ReadOnly" "WriteOnly" "ReadNone" "ImmArg" "Align" "Dereferenceable" "Range"])
+
+(defn- add-arg [st argno kind v v2] (update-in st [:args argno] (fnil conj []) [(.indexOf ^java.util.List arg-kinds kind) v v2]))
+
+(defn- set-property
+  "CodeGenIntrinsic::setProperty."
+  [st p]
+  (let [n (tg/ename p) argno (fn [] (long (fv p "ArgNo")))]
+    (cond
+      (= n "IntrNoMem") (assoc st :me (me-all 0))
+      (= n "IntrReadMem") (update st :me me-and (me-all 1))
+      (= n "IntrWriteMem") (update st :me me-and (me-all 2))
+      (= n "IntrArgMemOnly") (update st :me me-and (me-only :argMem 3))
+      (= n "IntrInaccessibleMemOnly") (update st :me me-and (me-only :inaccessibleMem 3))
+      (sub? p "IntrRead") (update st :me me-and (reduce (fn [m l] (assoc m (mem-loc l) 3)) (me-all 2) (fv p "MemLoc")))
+      (sub? p "IntrWrite") (update st :me me-and (reduce (fn [m l] (assoc m (mem-loc l) 3)) (me-all 1) (fv p "MemLoc")))
+      (= n "IntrInaccessibleMemOrArgMemOnly") (update st :me me-and (assoc (me-all 0) :argMem 3 :inaccessibleMem 3))
+      (= n "Commutative") st
+      (= n "Throws") (assoc st :can-throw true)
+      (= n "IntrNoDuplicate") (assoc st :noduplicate true)
+      (= n "IntrNoMerge") (assoc st :nomerge true)
+      (= n "IntrConvergent") (assoc st :convergent true)
+      (= n "IntrNoReturn") (assoc st :noreturn true)
+      (= n "IntrNoCallback") (assoc st :nocallback true)
+      (= n "IntrNoSync") (assoc st :nosync true)
+      (= n "IntrNoFree") (assoc st :nofree true)
+      (= n "IntrWillReturn") (assoc st :willreturn (not (:noreturn st)))
+      (= n "IntrCold") (assoc st :cold true)
+      (= n "IntrSpeculatable") (assoc st :speculatable true)
+      (= n "IntrHasSideEffects") (assoc st :side-effects true)
+      (= n "IntrStrictFP") (assoc st :strictfp true)
+      (= n "IntrNoCreateUndefOrPoison") (assoc st :nocreateundeforpoison true)
+      (= n "IntrTriviallyScalarizable") st
+      (sub? p "NoCapture") (add-arg st (argno) "NoCapture" 0 0)
+      (sub? p "NoAlias") (add-arg st (argno) "NoAlias" 0 0)
+      (sub? p "NoUndef") (add-arg st (argno) "NoUndef" 0 0)
+      (sub? p "NonNull") (add-arg st (argno) "NonNull" 0 0)
+      (sub? p "Returned") (add-arg st (argno) "Returned" 0 0)
+      (sub? p "ReadOnly") (add-arg st (argno) "ReadOnly" 0 0)
+      (sub? p "WriteOnly") (add-arg st (argno) "WriteOnly" 0 0)
+      (sub? p "ReadNone") (add-arg st (argno) "ReadNone" 0 0)
+      (sub? p "ImmArg") (add-arg st (argno) "ImmArg" 0 0)
+      (sub? p "Align") (add-arg st (argno) "Align" (long (fv p "Align")) 0)
+      (sub? p "Dereferenceable") (add-arg st (argno) "Dereferenceable" (long (fv p "Bytes")) 0)
+      (sub? p "Range") (add-arg st (argno) "Range" (long (fv p "Lower")) (long (fv p "Upper")))
+      (sub? p "ArgInfo") st
+      :else (throw (ex-info (str "Unknown property! " n) {})))))
+
+(defn- effective-me
+  "getEffectiveME: a readnone intrinsic with IntrHasSideEffects is unknown."
+  [st]
+  (let [me (:me st)] (if (and (every? zero? (vals me)) (:side-effects st)) (me-all 3) me)))
+
+(def ^:private modref-word ["none" "read" "write" "readwrite"])
+
+(defn- memory-text
+  "The MemoryEffects as memory(...)'s text LLParser reads: the other locations' access, then each location's."
+  [me]
+  (str/join ", " (cons (modref-word (:other me))
+                       (for [[k w] [[:argMem "argmem"] [:inaccessibleMem "inaccessiblemem"] [:errnoMem "errnomem"]
+                                    [:targetMem0 "target_mem0"] [:targetMem1 "target_mem1"]]]
+                         (str w ": " (modref-word (me k)))))))
+
+(defn- fn-attrs
+  "IntrinsicEmitter's function attribute set of the intrinsic, as repr/llvm's attribute forms; nil when it has none
+  (hasFnAttributes)."
+  [st]
+  (let [me (effective-me st)
+        xs (cond-> []
+             (not (:can-throw st)) (conj :nounwind) (:noreturn st) (conj :noreturn) (:nocallback st) (conj :nocallback)
+             (:nosync st) (conj :nosync) (:nofree st) (conj :nofree) (:willreturn st) (conj :willreturn) (:cold st) (conj :cold)
+             (:noduplicate st) (conj :noduplicate) (:nomerge st) (conj :nomerge) (:convergent st) (conj :convergent)
+             (:speculatable st) (conj :speculatable) (:strictfp st) (conj :strictfp)
+             (:nocreateundeforpoison st) (conj :nocreateundeforpoison)
+             (not= me (me-all 3)) (conj (list :memory (memory-text me))))]
+    (when (seq xs) xs)))
+
+(defn- arg-attr-form
+  "IntrinsicEmitter's argument attribute: repr/llvm's form, a range as [:range LOWER UPPER] (its width is the parameter's)."
+  [[k v v2]]
+  (case (nth arg-kinds k)
+    "NoCapture" (list :captures "none") "NoAlias" :noalias "NoUndef" :noundef "NonNull" :nonnull "Returned" :returned
+    "ReadOnly" :readonly "WriteOnly" :writeonly "ReadNone" :readnone "ImmArg" :immarg "Align" (list :align v)
+    "Dereferenceable" (list :dereferenceable (str v)) "Range" [:range v v2]))
+
+(defn- intrinsic-entry
+  "CodeGenIntrinsic of the record: its name and attributes ({:fn [...] :args {ARGNO [...]}}, ARGNO 0 the result's)."
+  [nm r defaults]
+  (let [st (reduce set-property {:me (me-all 3)} (fv r "IntrProperties"))
+        st (if (bit? (fv r "DisableDefaultAttributes")) st (reduce set-property st defaults))
+        args (into (sorted-map) (for [[a xs] (:args st)] [a (mapv arg-attr-form (sort (distinct xs)))]))]
+    {:name (intrinsic-name nm r) :enum (subs nm 4) :fn (fn-attrs st) :args args}))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the table
+
+(defn- sha256 ^String [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s java.nio.charset.StandardCharsets/UTF_8))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
+
+(defn- repr-llvm-names []
+  (require 'arbace.repr.llvm.intr-table)
+  (mapv #(first (str/split % #" ")) (str/split-lines @(resolve 'arbace.repr.llvm.intr-table/lines))))
+
+(defn table
+  "The table's text from the pinned sources: LLVM_INCLUDE (llvm/include) and MLIR_INCLUDE (mlir/include)."
+  ^String [^String llvm-include ^String mlir-include]
+  (binding [*sup* (HashMap.)]
+    (let [wi (tg/read-td "llvm/IR/Intrinsics.td" [llvm-include])
+          defaults (vec (for [[_ r] (:defs wi) :when (and (sub? r "IntrinsicProperty") (bit? (fv r "IsDefault")))] r))
+          ints (vec (for [[nm r] (:defs wi) :when (sub? r "Intrinsic")] (intrinsic-entry nm r defaults)))
+          by-enum (into {} (map (juxt :enum :name) ints))
+          sorted (vec (sort-by :name ints))
+          names (mapv :name sorted)
+          rl (repr-llvm-names)
+          _ (when-not (= names rl)
+              (throw (ex-info (str "the intrinsics of Intrinsics.td (" (count names) ") are not arbace.repr.llvm.intr-table's ("
+                                   (count rl) ")") {})))
+          fn-sets (vec (distinct (keep :fn sorted)))
+          fn-index (into {} (map-indexed (fn [i s] [s i]) fn-sets))
+          arg-sets (vec (distinct (mapcat (comp vals :args) sorted)))
+          arg-index (into {} (map-indexed (fn [i s] [s i]) arg-sets))
+          line (fn [e] (str (if-let [f (:fn e)] (fn-index f) "-")
+                            (when (seq (:args e))
+                              (str " " (str/join "," (for [[a s] (:args e)] (str a ":" (arg-index s))))))))
+          ops (fn [file] (binding [*sup* (HashMap.)] (vec (op-entries (tg/read-td file [mlir-include])))))
+          llvm-ops (ops "mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td")
+          nvvm-ops (ops "mlir/Dialect/LLVMIR/NVVMOps.td")
+          registered (into (sorted-map)
+                           (for [e (concat llvm-ops nvvm-ops)]
+                             [(or (by-enum (:enum e)) (throw (ex-info (str "no intrinsic " (:enum e) " (" (:def e) ")") {})))
+                              (dissoc e :enum)]))
+          _ (when-not (= (count registered) (+ (count llvm-ops) (count nvvm-ops)))
+              (throw (ex-info "an intrinsic converted by two dialects" {})))
+          ;; LLVMIRToNVVMTranslation.cpp's kBarrierSyncIntrinsics: nvvm.barrier by a custom conversion
+          barrier (vec (for [e ["nvvm_barrier_cta_sync_all" "nvvm_barrier_cta_sync_aligned_all" "nvvm_barrier_cta_sync_count"
+                                "nvvm_barrier_cta_sync_aligned_count"]]
+                         (or (by-enum e) (throw (ex-info (str "no intrinsic " e) {})))))
+          sb (StringBuilder.)]
+      (.append sb ";; Generated by bin/repr-mlir import intrinsics gen (arbace.mlir.llvm-import.intrinsics-gen) from llvm-project 23.1.5's\n")
+      (.append sb ";; llvm/include/llvm/IR/Intrinsics.td and mlir/include/mlir/Dialect/LLVMIR/{LLVMIntrinsicOps,NVVMOps}.td, read by\n")
+      (.append sb ";; arbace.asm.tablegen. Apache-2.0 WITH LLVM-exception (LICENSE.md). Do not edit: `bin/repr-mlir import intrinsics check`.\n")
+      (.append sb ";; :registered: the intrinsics the LLVM and NVVM dialects convert, by name, each with its op and what the default\n")
+      (.append sb ";; mlirBuilder needs (:builder :custom: the op's own); :barrier: NVVM's bar.sync intrinsics. :attrs: Intrinsic::getAttributes\n")
+      (.append sb ";; of each line of arbace.repr.llvm.intr-table (its names' SHA-256 :names-sha256), FN [ARGNO:SET,...] (ARGNO 0 the\n")
+      (.append sb ";; result's, K the K-th parameter's; - no function attributes), FN and SET indices into :fn-sets and :arg-sets.\n")
+      (.append sb "{:names-sha256 ") (.append sb (pr-str (sha256 (str/join "\n" names)))) (.append sb "\n")
+      (.append sb " :count ") (.append sb (str (count names))) (.append sb "\n")
+      (.append sb " :registered\n {")
+      (.append sb (str/join "\n  " (for [[k v] registered] (str (pr-str k) " " (pr-str (into (sorted-map) v))))))
+      (.append sb "}\n :barrier ") (.append sb (pr-str barrier)) (.append sb "\n")
+      (.append sb " :fn-sets\n [")
+      (.append sb (str/join "\n  " (map pr-str fn-sets)))
+      (.append sb "]\n :arg-sets\n [")
+      (.append sb (str/join "\n  " (map pr-str arg-sets)))
+      (.append sb "]\n :attrs\n \"")
+      (.append sb (str/join "\n" (map line sorted)))
+      (.append sb "\"}\n")
+      (.toString sb))))
+
+(defn -main
+  "gen LLVM_INCLUDE MLIR_INCLUDE OUT: write the table; check LLVM_INCLUDE MLIR_INCLUDE OUT: compare it (exit 1 when it differs)."
+  [verb llvm-include mlir-include out]
+  (let [t (table llvm-include mlir-include)]
+    (case verb
+      "gen" (do (spit out t) (println "intrinsics gen:" out (count t) "characters"))
+      "check" (if (= t (slurp out))
+                (println "intrinsics check: OK," out "is the pinned sources' table")
+                (do (println "intrinsics check: FAILED," out "differs from the pinned sources' table") (System/exit 1))))))

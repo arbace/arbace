@@ -1,0 +1,224 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/Target/LLVMIR/ModuleImport.cpp
+;; (translateLLVMIRToModule, convertDataLayout, convertTargetTriple, convertModuleLevelAsm), ConvertFromLLVMIR.cpp (the
+;; import-llvm translation and its options), mlir/lib/Tools/mlir-translate/MlirTranslateMain.cpp and Translation.cpp (the
+;; driver), mlir/lib/Support/ToolUtilities.cpp (splitAndProcessBuffer) and mlir/lib/IR/Diagnostics.cpp
+;; (SourceMgrDiagnosticHandler's and SourceMgrDiagnosticVerifierHandler's printing and matching), by hand; Apache License
+;; 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import
+  "mlir-translate -import-llvm (queue 633, track R; doc/mlir/IMPORT.md): LLVM IR's text read by repr/llvm
+  (arbace.repr.llvm.read), the module imported as ModuleImport does into ops of the llvm dialect (arbace.mlir.llvm-import.*,
+  one namespace a concern), printed by arbace.repr.mlir.asmprinter. A construct the port does not take is refused (DECISION
+  633-Q1, doc/mlir/TRANSLATE.md; 633-R1, doc/mlir/IMPORT.md): no output at all, never a partial module."
+  (:require [arbace.repr.llvm.read :as rd]
+            [arbace.mlir.llvm-import.ir :as ir]
+            [arbace.mlir.llvm-import.types :as ty]
+            [arbace.mlir.llvm-import.build :as b]
+            [arbace.mlir.llvm-import.constants :as c]
+            [arbace.mlir.llvm-import.insts :as in]
+            [arbace.mlir.llvm-import.datalayout :as dl]
+            [arbace.mlir.llvm-import.metadata :as md]
+            [arbace.mlir.llvm-import.intrinsics :as it]
+            [arbace.mlir.llvm-import.debug :as dbg]
+            [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asmprinter :as ap]
+            [arbace.repr.mlir.dialects]
+            [arbace.string :as str])
+  (:import (java.nio.charset StandardCharsets)))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; translateLLVMIRToModule
+
+(defn- module-attrs
+  "The module's attributes, in the order ModuleImport sets them (printed sorted by name)."
+  [spec]
+  (let [m ir/*m*
+        extra (md/module-attrs)]
+    (merge {:dlti.dl_spec spec}
+           extra
+           {:llvm.target_triple (:triple m)
+            :llvm.module_asm (vec (for [a (:asm m) ^String line (str/split a #"\n") :when (seq line)] line))})))
+
+(defn translate-module
+  "translateLLVMIRToModule of the forms of one buffer: {:module FORM :diags [...]} or {:failed true :diags [...]}. A
+  refusal throws (ex-info ... {:mlir/import-refused WHAT})."
+  [forms ^String buffer opts]
+  (binding [ir/*m* (ir/module-of forms)]
+    (binding [ir/*m* (it/upgrade-module ir/*m*)
+              ir/*dl* (ir/data-layout (:dl ir/*m*))
+              b/*st* (assoc (b/new-state opts) :module-loc (list 'file-loc (or (:source-filename ir/*m*) buffer) 0 0))
+              dbg/*di* (dbg/new-state (:drop-di-composite opts))
+              ty/*structs-as-literals* (boolean (:structs-as-literals opts))
+              ir/*constant-int-for-splat* (boolean (:constant-int-for-splat opts))
+              c/*process-instruction* in/convert-constant-expression!
+              in/*hooks* (merge (md/hooks opts) (it/hooks opts))]
+      (try
+        (let [loc (b/module-loc)
+              spec (dl/data-layout-spec (:dl ir/*m*))]
+          ;; LLParser parses the layout string by DataLayout::parse first, and its errors are the parser's: a string the
+          ;; importer cannot translate is refused, as DataLayout::parse's validation is not ported (doc/mlir/IMPORT.md)
+          (when (:error spec) (ir/refuse (str "a data layout string the importer cannot translate (" (:error spec) "): DataLayout::parse's errors")))
+          (doseq [t (:unhandled spec)] (b/warn! loc (str "unhandled data layout token: " t)))
+          (c/convert-comdats!)
+          (md/convert-metadata!)
+          (c/convert-globals!)
+          (doseq [f (:functions ir/*m*)] (in/process-function! f))
+          (doseq [a (:aliases ir/*m*)] (c/convert-alias! a))
+          (doseq [i (:ifuncs ir/*m*)] (c/convert-ifunc! i))
+          {:module (b/module-form (module-attrs (:spec spec))) :diags (vec (:diags b/*st*))})
+        (catch arbace.lang.ExceptionInfo e
+          (if (:mlir/import-failed (ex-data e))
+            {:failed true :diags (vec (:diags b/*st*))}
+            (throw e)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; diagnostics (SourceMgrDiagnosticHandler::emitDiagnostic)
+
+(defn- sev-name [s] (case s :error "error" :warning "warning" :remark "remark" :note "note"))
+
+(defn diag-text
+  "A diagnostic as SourceMgrDiagnosticHandler prints it when its location is no buffer's line: an unknown location
+  `<unknown>:0: SEV: MSG`, a file location `FILE:LINE:COL: SEV: MSG`; for another location the one findLocToShow finds,
+  then a note `called from` for each caller of a call site location (emitDiagnostic(Diagnostic&))."
+  ^String [{:keys [severity loc msg]}]
+  (let [one (fn [l sev m] (if (and (seq? l) (= 'file-loc (first l)))
+                            (str (nth l 1) ":" (nth l 2) ":" (nth l 3) ": " (sev-name sev) ": " m "\n")
+                            (str "<unknown>:0: " (sev-name sev) ": " m "\n")))
+        stack (dbg/location-stack loc)]
+    (if (empty? stack)
+      (one loc severity msg)
+      (apply str (one (ffirst stack) severity msg) (for [[l ctx] (rest stack)] (one l :note ctx))))))
+
+;; the expected-* directives (SourceMgrDiagnosticVerifierHandlerImpl::computeExpectedDiags), those at @unknown
+
+(def ^:private expected-re
+  (re-pattern "expected-(error|note|remark|warning)(-re)? *(@([+-][0-9]+|above|below|unknown))? *\\{\\{(.*)\\}\\}$"))
+
+(defn expected-unknown
+  "The `expected-KIND @unknown {{TEXT}}` directives of a buffer: [{:kind :text :re?} ...]; a directive with another
+  location is refused (the import's diagnostics are at unknown or module locations)."
+  [^String text]
+  (vec (for [line (str/split text #"\n") :when (.contains ^String line "expected-")
+             :let [m (re-find expected-re (str/trimr line))] :when m]
+         (let [[_ kind re? _ at body] m]
+           (when-not (= at "unknown") (ir/refuse (str "an expected-" kind " directive at " (or at "its line"))))
+           {:kind (keyword kind) :text body :re? (boolean re?)}))))
+
+(defn verify-diags
+  "SourceMgrDiagnosticVerifierHandler: each diagnostic matched against the expectations (unknown locations: the @unknown
+  ones; a module location's line 0 matches none), the unmatched ones and the expectations not produced as errors.
+  [ok? text]."
+  [diags expected]
+  (let [exp (mapv #(assoc % :matched (atom false)) expected)
+        out (StringBuilder.)
+        ok (atom true)
+        match? (fn [e msg] (if (:re? e) (ir/refuse "an expected-*-re directive") (.contains ^String msg ^String (:text e))))]
+    (doseq [{:keys [severity loc msg] :as d} diags]
+      (let [cands (if (and (seq? loc) (= 'file-loc (first loc))) [] exp)
+            hit (first (filter #(and (match? % msg) (= (:kind %) severity)) cands))
+            near (first (filter #(match? % msg) cands))]
+        (cond hit (reset! (:matched hit) true)
+              near (do (reset! ok false)
+                       (.append out (str "<unknown>:0: error: '" (sev-name severity) "' diagnostic emitted when expecting a '" (sev-name (:kind near)) "'\n")))
+              :else (do (reset! ok false)
+                        (.append out (diag-text {:severity :error :loc loc :msg (str "unexpected " (sev-name severity) ": " msg)}))))))
+    (doseq [e exp :when (not @(:matched e))]
+      (reset! ok false)
+      (.append out (str "<unknown>:0: error: expected " (sev-name (:kind e)) " \"" (:text e) "\" was not produced\n")))
+    [@ok (.toString out)]))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the tool (MlirTranslateMain.cpp, ConvertFromLLVMIR.cpp's options)
+
+(def ^:private flags
+  {"-import-llvm" [:translation :import-llvm] "--import-llvm" [:translation :import-llvm]
+   "-test-import-llvmir" [:translation :test-import-llvmir] "--test-import-llvmir" [:translation :test-import-llvmir]
+   "-split-input-file" [:split "// -----"] "--split-input-file" [:split "// -----"]
+   "-verify-diagnostics" [:verify true] "--verify-diagnostics" [:verify true]
+   "-emit-expensive-warnings" [:expensive-warnings true] "--emit-expensive-warnings" [:expensive-warnings true]
+   "-import-structs-as-literals" [:structs-as-literals true] "--import-structs-as-literals" [:structs-as-literals true]
+   "-use-constant-int-for-fixed-length-splat" [:constant-int-for-splat true]
+   "--use-constant-int-for-fixed-length-splat" [:constant-int-for-splat true]
+   "-prefer-unregistered-intrinsics" [:prefer-unregistered true] "--prefer-unregistered-intrinsics" [:prefer-unregistered true]
+   "-mlir-print-debuginfo" [:debuginfo true] "--mlir-print-debuginfo" [:debuginfo true]
+   "-drop-di-composite-type-elements" [:drop-di-composite true] "--drop-di-composite-type-elements" [:drop-di-composite true]
+   "-convert-debug-rec-to-intrinsics" [:debug-rec-to-intrinsics true] "--convert-debug-rec-to-intrinsics" [:debug-rec-to-intrinsics true]
+   "-mlir-print-op-generic" [:generic true] "--mlir-print-op-generic" [:generic true]})
+
+(defn parse-args
+  "mlir-translate's command line as the Import RUN lines write it: {:opts {...} :input :output} or {:refused OPT}."
+  [args]
+  (loop [as (seq args) o {:opts {} :input nil :output nil}]
+    (if-not as
+      (if (#{:import-llvm :test-import-llvmir} (get-in o [:opts :translation]))
+        (update o :input #(or % "-"))
+        {:refused "a translation other than -import-llvm and -test-import-llvmir"})
+      (let [^String a (first as)]
+        (cond
+          (flags a) (let [[k v] (flags a)] (recur (next as) (assoc-in o [:opts k] v)))
+          (= a "-o") (recur (nnext as) (assoc o :output (second as)))
+          (and (.startsWith a "-") (not= a "-")) {:refused a}
+          :else (recur (next as) (assoc o :input a)))))))
+
+(defn translate-chunk
+  "One buffer (BUFFER its name) through the import-llvm translation: {:out TEXT :err TEXT :ok bool}; a refusal throws."
+  [^String text ^String buffer opts]
+  (let [rd (try {:forms (rd/read-module text)}
+                (catch arbace.lang.ExceptionInfo e
+                  (if (= :llparser (:llvm/refused (ex-data e)))
+                    (ir/refuse (str "an input LLParser rejects (" (ex-message e) ")"))
+                    (ir/refuse (str "repr/llvm's reader: " (ex-message e))))))
+        r (translate-module (:forms rd) buffer opts)
+        out (when-let [mod (:module r)]
+              (let [top (#'ap/norm-op mod)]
+                (ap/print-top top {:generic? (boolean (:generic opts))})))]
+    (if (:verify opts)
+      (let [[ok text] (verify-diags (:diags r) (expected-unknown text))]
+        {:out (or out "") :err text :ok ok})
+      {:out (or out "") :err (apply str (map diag-text (:diags r))) :ok (not (:failed r))})))
+
+(defn- latin1 ^String [^bytes b] (String. b StandardCharsets/ISO_8859_1))
+(defn- ->latin1 ^bytes [^String s] (.getBytes s StandardCharsets/ISO_8859_1))
+
+(defn- line-at ^long [^String text ^long off]
+  (loop [i 0 n 1] (if (>= i off) n (recur (inc i) (if (= \newline (.charAt text (int i))) (inc n) n)))))
+
+(defn run
+  "The translation of a whole input: {:exit :stdout :stderr} (strings). NAME the input's buffer identifier."
+  [^String text ^String nm opts]
+  (let [parts (if-let [mk (:split opts)]
+                (mapv (fn [[s e]] [s (subs text s e)]) (:sections (m/split text mk)))
+                [[nil text]])
+        out (StringBuilder.) err (StringBuilder.)
+        failed (atom false)]
+    (doseq [[i [start part]] (map-indexed vector parts)]
+      (when (pos? (long i)) (.append out "\n"))
+      (let [buffer (if start (str "within split at " nm ":" (line-at text start) " offset ") nm)
+            r (translate-chunk part buffer opts)]
+        (.append err ^String (:err r))
+        (if (:ok r) (.append out ^String (:out r)) (reset! failed true))))
+    {:exit (if @failed 1 0) :stdout (.toString out) :stderr (.toString err)}))
+
+(defn mlir-translate
+  "The tool: (f ctx args) -> {:exit :stdout :stderr}, ARGS with the name first (arbace.mlir.lit's tool contract)."
+  [ctx args]
+  (let [{:keys [opts input output refused]} (parse-args (rest args))
+        refuse (requiring-resolve 'arbace.mlir.lit.shell/refuse)
+        abs (requiring-resolve 'arbace.mlir.lit.shell/abs-path)
+        read-file (requiring-resolve 'arbace.mlir.lit.shell/read-file)
+        write-file (requiring-resolve 'arbace.mlir.lit.shell/write-file!)]
+    (when refused (refuse (str "mlir-translate's option " refused)))
+    (let [^bytes in (if (= input "-") (or (:stdin ctx) (byte-array 0)) (read-file (abs (:cwd ctx) input)))
+          nm (if (= input "-") "<stdin>" input)
+          r (try (run (latin1 in) nm opts)
+                 (catch arbace.lang.ExceptionInfo e
+                   (if-let [w (:mlir/import-refused (ex-data e))]
+                     (refuse (str "mlir-translate -import-llvm: " w))
+                     (refuse (str "mlir-translate -import-llvm: an exception: " (ex-message e)))))
+                 (catch Throwable e (refuse (str "mlir-translate -import-llvm: an exception: " (or (ex-message e) (str e))))))
+          o (->latin1 (:stdout r))]
+      (if (and output (not= output "-"))
+        (do (when-not (= output "/dev/null") (write-file (abs (:cwd ctx) output) o false))
+            {:exit (:exit r) :stdout (byte-array 0) :stderr (->latin1 (:stderr r))})
+        {:exit (:exit r) :stdout o :stderr (->latin1 (:stderr r))}))))
