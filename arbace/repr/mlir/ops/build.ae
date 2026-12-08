@@ -1,0 +1,339 @@
+(ns arbace.repr.mlir.ops.build
+  "What the hand ports of scf, affine and linalg (arbace.repr.mlir.ops.scf, .affine, .linalg; ML4, queue 633 track E2) share:
+  the parts of MLIR's IR library their C++ parsers and printers call, ported from llvmorg-23.1.5 and cited each, over the
+  forms of doc/mlir/SPEC.md §3-§5 and the custom-syntax API of arbace.repr.mlir.asm (doc/mlir/ASM-API.md).
+
+  - Regions and blocks as forms: `(region BLOCK ...)`, `(block NAME [[%a T] ...] OP ...)`; a block a builder creates
+    (OpBuilder::createBlock) is named `bb0` when it is a region's entry block, so that its generic print (which labels an
+    empty or argument-taking entry block `^bb0`, printGenericOp's printEmptyBlock) reads back to the same form.
+  - SingleBlockImplicitTerminator<OpTy>::Impl::ensureTerminator (mlir/include/mlir/IR/OpDefinition.h) and
+    impl::ensureRegionTerminator (mlir/lib/IR/Operation.cpp): the terminator built by OpTy's no-argument builder,
+    marked as not written (asm's implicit-op).
+  - Attributes the builders make (mlir/lib/IR/Builders.cpp), as the forms their generic print reads to: getIndexAttr
+    `(int N index)`, getI64IntegerAttr `(int N)` (i64 is elided by the printer, AttrTypeElision), getDenseI32ArrayAttr and
+    getDenseI64ArrayAttr `(array i32 [..])`, getI64ArrayAttr `[(int N) ...]`, getI32TensorAttr (a DenseIntElementsAttr,
+    a splat when every element is equal, as DenseIntOrFPElementsAttrStorage keys it), getBoolAttr, getUnitAttr.
+  - Aliases: an attribute or type the C++ inspects (dyn_cast<AffineMapAttr>, getValue()) is looked through its alias
+    (asm's attr-alias-value, type-alias-value); the form kept is the alias, as the generic text writes it."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as pr]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; regions and blocks
+
+(defn entry-block "Region::front, nil for an empty region." [region] (second region))
+(defn block-args "A block's arguments [[%a T] ...]." [blk] (nth blk 2))
+(defn block-ops "A block's operations." [blk] (drop 3 blk))
+(defn region-empty? "Region::empty." [region] (nil? (second region)))
+
+(defn new-block
+  "OpBuilder::createBlock: a region's new entry block with the arguments [[%a T] ...] and the operations given."
+  ([args] (new-block args []))
+  ([args ops] (apply list 'block 'bb0 (vec args) ops)))
+
+(defn op-name-of "An operation form's name as a string." ^String [op] (let [n (nth op 2)] (if (symbol? n) (name n) n)))
+
+(defn terminator?
+  "Operation::hasTrait<OpTrait::IsTerminator>: the op's ODS record has the trait (an unregistered op has none)."
+  [op]
+  (boolean (a/op-has-trait? (op-name-of op) "::mlir::OpTrait::IsTerminator")))
+
+(defn ensure-terminator
+  "impl::ensureRegionTerminator (mlir/lib/IR/Operation.cpp:1412): an empty region gets a block; the last block gets the
+  terminator `term` (an op form, built by the trait's terminator's no-argument builder) unless its last operation is a
+  terminator. The terminator is marked as not written (asm's implicit-op)."
+  [region term]
+  (let [blocks (vec (rest region))
+        blocks (if (empty? blocks) [(list 'block nil [])] blocks)
+        lst (peek blocks)
+        ops (block-ops lst)]
+    (if (and (seq ops) (terminator? (last ops)))
+      (apply list 'region blocks)
+      (apply list 'region (conj (pop blocks) (concat lst [(a/implicit-op term)]))))))
+
+(defn ensure-block
+  "`if (region->empty()) OpBuilder(...).createBlock(region.get())`: an empty region gets an entry block, unnamed as an entry
+  block the text leaves unnamed reads (mode :full prints a named entry block's label: `{ }` must print back as it was)."
+  [region]
+  (if (region-empty? region) (list 'region (list 'block nil [])) region))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the state
+
+(defn state-attributes
+  "OperationState::attributes as [[name value] ...] in order (the discardable list a C++ parser hands its region builder:
+  result.attributes.getAttrs()); asm's state keeps them under \"attrs\"."
+  [state]
+  (vec (.get ^java.util.HashMap state "attrs")))
+
+(defn state-operand-types
+  "The resolved operands' types in order (OperationState::operands' getType()); asm's state keeps them under
+  \"operand-types\"."
+  [state]
+  (vec (.get ^java.util.HashMap state "operand-types")))
+
+(defn build-op!
+  "OpBuilder::create of the op `name` at an unknown location, as a form: an OperationState made into the op's form by asm's
+  state->op (the properties split and the ODS defaults populated as Operation::create populates them), marked as not
+  written. `operands` [[%v T] ...], `attrs` [[name value] ...], `results` the result names [%r ...] with `types`."
+  [p ^String name operands attrs results types]
+  (let [st (a/new-state name)]
+    (doseq [[v t] operands] (a/resolve-operand p v t st))
+    (a/add-types! st (vec types))
+    (doseq [[k v] attrs] (a/add-attribute! st k v))
+    (a/implicit-op (a/state->op p st (vec results) nil (a/get-name-loc p)))))
+
+(defn add-attrs!
+  "Each [name value] of a parsed attribute dictionary added to the state, in order (NamedAttrList::append)."
+  [state attrs]
+  (doseq [[k v] attrs] (a/add-attribute! state k v)))
+
+(defn resolve-operands-at
+  "AsmParser::resolveOperands(operands, types, loc, result) (mlir/include/mlir/IR/OpImplementation.h): the counts must
+  agree, else `number of operands and types do not match: got N operands and M types` at `loc` (OpImplementation.h:1698 at
+  llvmorg-23.1.5; `N operands present, but expected M` was an older MLIR's message)."
+  [p operands types loc state]
+  (when-not (= (count operands) (count types))
+    (a/emit-error p loc (str "number of operands and types do not match: got " (count operands) " operands and " (count types) " types")))
+  (doseq [[o t] (map vector operands types)] (a/resolve-operand p o t state)))
+
+(defn resolve-operands-one
+  "AsmParser::resolveOperands(operands, type, result): every operand of the one type."
+  [p operands t state]
+  (doseq [o operands] (a/resolve-operand p o t state)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; aliases and kinds
+
+(defn attr-value
+  "An attribute form looked through its alias (`#map` is the map it names), as the C++ sees the uniqued attribute."
+  [p x]
+  (loop [x x n 0]
+    (if (and (seq? x) (= 'attr-alias (first x)) (< n 64)) (recur (a/attr-alias-value p (second x)) (inc n)) x)))
+
+(defn type-value
+  "A type form looked through its alias."
+  [p t]
+  (loop [t t n 0]
+    (if (and (seq? t) (= 'type-alias (first t)) (< n 64)) (recur (a/type-alias-value p (second t)) (inc n)) t)))
+
+(defn affine-map? [m] (and (seq? m) (= 'affine-map (first m))))
+(defn integer-set? [m] (and (seq? m) (= 'affine-set (first m))))
+(defn int-attr? [x] (and (seq? x) (= 'int (first x))))
+(defn string-attr? [x] (or (string? x) (and (seq? x) (= 'str (first x)))))
+(defn memref-type? "isa<MemRefType>: a ranked memref." [t] (and (seq? t) (= 'memref (first t)) (vector? (second t))))
+(defn vector-type? [t] (and (seq? t) (= 'vector (first t))))
+(defn ranked-tensor-type? [t] (and (seq? t) (= 'tensor (first t)) (vector? (second t))))
+(defn function-type? [t] (and (seq? t) (= 'fn (first t))))
+(defn shaped-element-type "ShapedType::getElementType." [t] (nth t 2))
+
+(defn int-value
+  "IntegerAttr::getInt of an `(int V T)` form: its value as a long (a hexadecimal spelling read as MLIR reads it)."
+  ^long [x]
+  (let [v (second x)]
+    (if (string? v)
+      (let [s ^String v neg (.startsWith s "-") s (if neg (subs s 1) s)
+            b (if (.startsWith s "0x") (java.math.BigInteger. (subs s 2) 16) (java.math.BigInteger. s))]
+        (.longValue (if neg (.negate b) b)))
+      (long v))))
+
+(defn parse-typed-attribute
+  "AsmParser::parseAttribute<AttrType>(result, type) (OpImplementation.h:1048): any attribute, then `kind?` on it (looked
+  through its alias), else `invalid kind of attribute specified` at the attribute. Returns the form as parsed."
+  ([p kind?] (parse-typed-attribute p nil kind?))
+  ([p type kind?]
+   (let [loc (a/get-current-location p)
+         x (if type (a/parse-attribute p type) (a/parse-attribute p))]
+     (when-not (kind? (attr-value p x)) (a/emit-error p loc "invalid kind of attribute specified"))
+     x)))
+
+(defn parse-colon-typed
+  "AsmParser::parseColonType<TypeType>: `:` and a type, of the kind `kind?` (looked through its alias), else `invalid kind
+  of type specified`."
+  [p kind?]
+  (let [loc (a/get-current-location p)
+        t (a/parse-colon-type p)]
+    (when-not (kind? (type-value p t)) (a/emit-error p loc "invalid kind of type specified"))
+    t))
+
+(defn parse-typed-type
+  "AsmParser::parseType<TypeType>."
+  [p kind?]
+  (let [loc (a/get-current-location p)
+        t (a/parse-type p)]
+    (when-not (kind? (type-value p t)) (a/emit-error p loc "invalid kind of type specified"))
+    t))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; builtin types (mlir/include/mlir/IR/BuiltinTypes.td): kinds and widths, on forms looked through their aliases
+
+(def ^:private float-widths
+  "FloatType::getWidth of the builtin float types (Float4E2M1FNType ... Float128Type; TF32 is 19 bits wide)."
+  {'f16 16 'bf16 16 'f32 32 'f64 64 'f80 80 'f128 128 'tf32 19
+   'f4E2M1FN 4 'f6E2M3FN 6 'f6E3M2FN 6 'f8E5M2 8 'f8E4M3 8 'f8E4M3FN 8 'f8E5M2FNUZ 8 'f8E4M3FNUZ 8 'f8E4M3B11FNUZ 8
+   'f8E3M4 8 'f8E8M0FNU 8})
+
+(defn float-type? "isa<FloatType>." [t] (contains? float-widths t))
+
+(defn integer-width
+  "IntegerType::getWidth of `iN`, `siN`, `uiN`, nil for any other type (index is not an IntegerType)."
+  [t]
+  (when (symbol? t)
+    (when-let [[_ _ w] (re-matches #"(si|ui|i)([0-9]+)" (name t))] (Long/parseLong w))))
+
+(defn integer-type? "isa<IntegerType>." [t] (some? (integer-width t)))
+(defn complex-type? "isa<ComplexType>." [t] (and (seq? t) (= 'complex (first t))))
+(defn complex-element-type [t] (second t))
+
+(defn int-or-float-bit-width "Type::getIntOrFloatBitWidth." ^long [t]
+  (or (integer-width t) (get float-widths t) (throw (ex-info (str "not an integer or float type: " (pr-str t)) {:type t}))))
+
+(defn memref-or-ranked-tensor?
+  "isa<MemRefType, RankedTensorType>: a ranked memref or a ranked tensor."
+  [t]
+  (or (memref-type? t) (ranked-tensor-type? t)))
+
+(defn shaped-type? "isa<ShapedType>: a vector, tensor or memref, ranked or not." [t]
+  (and (seq? t) (#{'vector 'tensor 'memref} (first t))))
+
+(defn shaped-rank "ShapedType::getRank of a ranked shaped type." ^long [t] (count (second t)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the names of the values a parser builds
+
+(def ^:private names-cache (atom [nil nil]))
+
+(defn section-ssa-names
+  "Every SSA name the section's text spells (`%x` as \"x\", `%x#1` and `%x:2` as \"x\"), so that the values a parser
+  builds are named apart from every value the text defines or uses."
+  [p]
+  (let [^String t (l/text p) [k v] @names-cache]
+    (if (identical? k t)
+      v
+      (let [m (re-seq #"%([0-9]+|[A-Za-z_$.\-][A-Za-z0-9_$.\-]*)" t)
+            v (into #{} (map second) m)]
+        (reset! names-cache [t v])
+        v))))
+
+(defn namer
+  "The naming of the values built in one region, after AsmPrinter.cpp's SSANameState: a block argument a name hint's
+  (`in`, `init`) uniqued by `_N` suffixes from one conflict counter (SSANameState::uniqueValueName) or numbered `%argN`,
+  a result numbered `%N` or a hint's (arith.constant's getAsmResultNames). The counters start at 0 and skip every name the
+  section spells (MLIR continues the enclosing region's counters, which a parser of one op cannot know: the names are E2's,
+  chosen so that the built values never shadow a value of the text)."
+  [p]
+  {:used (java.util.HashSet. ^java.util.Collection (section-ssa-names p))
+   :value (long-array 1) :arg (long-array 1) :conflict (long-array 1)})
+
+(defn- take-number! [g k ^String prefix]
+  (let [^java.util.HashSet used (:used g) ^longs c (get g k)]
+    (loop []
+      (let [n (str prefix (aget c 0))]
+        (aset c 0 (inc (aget c 0)))
+        (if (.contains used n) (recur) (do (.add used n) (symbol (str "%" n))))))))
+
+(defn fresh-value! "A result's number `%N`." [g] (take-number! g :value ""))
+(defn fresh-arg! "A block argument's number `%argN`." [g] (take-number! g :arg "arg"))
+
+(defn fresh-named!
+  "SSANameState::uniqueValueName: the hint, else the hint `_K` with K from the conflict counter, probing."
+  [g ^String hint]
+  (let [^java.util.HashSet used (:used g) ^longs c (:conflict g)]
+    (if-not (.contains used hint)
+      (do (.add used hint) (symbol (str "%" hint)))
+      (loop []
+        (let [n (str hint "_" (aget c 0))]
+          (aset c 0 (inc (aget c 0)))
+          (if (.contains used n) (recur) (do (.add used n) (symbol (str "%" n)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes the builders make (mlir/lib/IR/Builders.cpp), as their generic print reads
+
+(defn unit-attr "Builder::getUnitAttr." [] 'unit)
+(defn bool-attr "Builder::getBoolAttr." [b] (boolean b))
+(defn index-attr "Builder::getIndexAttr." [^long v] (list 'int v 'index))
+(defn i64-attr
+  "Builder::getI64IntegerAttr as an attribute's or property's value: printed `N : i64` (AsmPrinter elides i64 only where
+  the type elision is May, an array's elements), read back `(int N i64)`."
+  [^long v] (list 'int v 'i64))
+(defn i64-element "An i64 IntegerAttr as an ArrayAttr's element: printed `N` (AttrTypeElision::May), read back `(int N)`."
+  [^long v] (list 'int v))
+(defn i32-attr "Builder::getI32IntegerAttr." [^long v] (list 'int v 'i32))
+(defn dense-i32-array "Builder::getDenseI32ArrayAttr." [xs] (list 'array 'i32 (vec xs)))
+(defn dense-i64-array "Builder::getDenseI64ArrayAttr." [xs] (list 'array 'i64 (vec xs)))
+(defn dense-bool-array "Builder::getDenseBoolArrayAttr." [xs] (list 'array 'i1 (vec xs)))
+(defn i64-array-attr "Builder::getI64ArrayAttr: an ArrayAttr of i64 IntegerAttrs (elements printed without their type)."
+  [xs] (mapv i64-element xs))
+(defn i32-tensor-attr
+  "Builder::getI32TensorAttr: a DenseIntElementsAttr of tensor<Nxi32>, printed as a splat when all its N > 0 elements are
+  equal (DenseIntOrFPElementsAttrStorage::getKey detects the splat), `dense<>` when empty."
+  [xs]
+  (let [t (list 'tensor [(count xs)] 'i32)]
+    (cond (empty? xs) (list 'dense nil t)
+          (apply = xs) (list 'dense (first xs) t)
+          :else (list 'dense (vec xs) t))))
+
+(defn array-values "A DenseArrayAttr form's elements." [x] (nth x 2))
+
+(defn typed-attr-type
+  "TypedAttr::getType of an attribute form: an integer's type (i64 when not written), a float's (f64), a boolean's i1, an
+  elements attribute's or a typed string's last element."
+  [x]
+  (cond (or (true? x) (false? x)) 'i1
+        (and (seq? x) (= 'int (first x))) (if (= 3 (count x)) (nth x 2) 'i64)
+        (and (seq? x) (= 'float (first x))) (if (= 3 (count x)) (nth x 2) 'f64)
+        (and (seq? x) (#{'dense 'dense-resource 'sparse 'dense-typed 'str} (first x))) (last x)
+        :else (throw (ex-info (str "not a typed attribute: " (pr-str x)) {:attr x}))))
+
+(defn enum-case
+  "An EnumAttr's case name if `x` is the dialect attribute `#DIALECT.MNEMONIC<case>` (dyn_cast<XAttr> and getValue):
+  F's form (dialect-attr \"d\" \"m\" {:value \"case\"}) or the opaque one (opaque-attr \"d\" \"m<case>\"); nil otherwise."
+  [x ^String dialect ^String mnemonic]
+  (cond
+    (and (seq? x) (= 'dialect-attr (first x)) (= dialect (nth x 1)) (= mnemonic (nth x 2)))
+    (let [v (:value (nth x 3))] (if (string? v) v (when (and (vector? v) (= 1 (count v))) (first v))))
+    (and (seq? x) (= 'opaque-attr (first x)) (= dialect (nth x 1)) (= 2 (count (rest x))))
+    (when-let [[_ c] (re-matches (re-pattern (str (java.util.regex.Pattern/quote mnemonic) "<\\s*([A-Za-z_0-9]+)\\s*>")) (nth x 2))] c)
+    :else nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; printing helpers
+
+(defn print-types
+  "`p << TypeRange`: the types, comma separated (llvm::interleaveComma)."
+  [q ts]
+  (doseq [[i t] (map-indexed vector ts)]
+    (when (pos? i) (a/print-string q ", "))
+    (a/print-type q t)))
+
+(defn print-functional-type
+  "AsmPrinter::printFunctionalType(inputs, results) (mlir/include/mlir/IR/OpImplementation.h): `(A, B) -> R`, the results
+  in parentheses unless there is one that is not a function type (printArrowTypeList's rule)."
+  [q ins outs]
+  (a/print-string q "(") (print-types q ins) (a/print-string q ") -> ")
+  (if (and (= 1 (count outs)) (not (function-type? (first outs))))
+    (a/print-type q (first outs))
+    (do (a/print-string q "(") (print-types q outs) (a/print-string q ")"))))
+
+(defn operand-text
+  "An SSA value's printed name (the forms' own name: `%x`, `%x#1`), for text the printer composes (printValueID)."
+  ^String [_q v]
+  (pr/ssa-str v))
+
+(defn print-values
+  "`p << ValueRange`: the values, comma separated."
+  [q vs]
+  (doseq [[i v] (map-indexed vector vs)]
+    (when (pos? i) (a/print-string q ", "))
+    (a/print-operand q v)))
+
+(defn printer-attr-value "An attribute form looked through its alias in the printer." [q x]
+  (loop [x x n 0]
+    (if (and (seq? x) (= 'attr-alias (first x)) (< n 64)) (recur (a/attr-alias-value q (second x)) (inc n)) x)))
+
+(defn printer-type-value "A type form looked through its alias in the printer." [q t]
+  (loop [t t n 0]
+    (if (and (seq? t) (= 'type-alias (first t)) (< n 64)) (recur (a/type-alias-value q (second t)) (inc n)) t)))
