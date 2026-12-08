@@ -1,0 +1,214 @@
+(ns arbace.mlir.llvm.cfg
+  "LLVM IR's mutations the OpenMP translation needs (queue 633, track Q4; doc/mlir/TRANSLATE.md, \"Q4: OpenMP\"), on the data of
+  arbace.mlir.llvm: a function is an atom of its record, its :blocks a vector of blocks, a block's :insts an ArrayList of
+  instruction records and its :preds the use list of the block as a successor (the newest first, as LLVM's use lists are kept).
+  Ports at llvmorg-23.1.5 of what llvm/lib/IR/BasicBlock.cpp (splitBasicBlock, replaceSuccessorsPhiUsesWith), Instruction.cpp
+  (moveBefore, eraseFromParent), User::replaceUsesOfWith and IRBuilder's insertion points do.
+
+  An instruction's operands and successors are read from its form: the form called with a writer whose :v records the values in
+  the order the form names them (a call's callee first, which LLVM's operand order puts last). A use set to another value
+  (Use::set) is the record's :repl, {:id value}, which the writer applies when it prints the instruction."
+  (:require [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
+            [arbace.mlir.llvm.writer :as w]))
+
+(set! *warn-on-reflection* true)
+
+(defn same? "Two values (blocks, instructions, arguments) the same: their :id identical." [a b] (identical? (:id a) (:id b)))
+
+(def ^:private terminator-heads '#{ret br switch indirectbr invoke resume unreachable callbr cleanupret catchret catchswitch})
+
+(defn inst-info
+  "An instruction record's head (its opcode's form symbol), operands in LLVM's operand order (values not labels; a call's callee
+  last) and successors (a terminator's labels, in its successor order)."
+  [i]
+  (let [vals (java.util.ArrayList.)
+        repl (:repl i)
+        wr {:v (fn [v] (.add vals (w/replaced repl v)) 'x) :group (fn [_] 0) :md (fn [_] '!0) :mdop (fn [_] nil)}
+        form ((:form i) wr)
+        head (first form)
+        vs (vec vals)
+        labels (filterv #(= 'label (:t %)) vs)
+        ops (filterv #(not= 'label (:t %)) vs)
+        ops (if (and (#{'call 'invoke 'callbr} head) (seq ops)) (conj (subvec ops 1) (first ops)) ops)]
+    {:head head :operands ops :succs (if (terminator-heads head) labels [])}))
+
+(defn terminator? [i] (contains? terminator-heads (:head (inst-info i))))
+
+(defn terminator
+  "The block's terminator record, nil when its last instruction is not one."
+  [b]
+  (let [^java.util.ArrayList is (:insts b)]
+    (when (pos? (.size is))
+      (let [i (.get is (dec (.size is)))] (when (terminator? i) i)))))
+
+(defn successors "The block's successors (its terminator's)." [b] (if-let [t (terminator b)] (:succs (inst-info t)) []))
+
+(defn index-of
+  "The index of the instruction of id `id` in the block, nil when it is not there."
+  [b id]
+  (let [^java.util.ArrayList is (:insts b)]
+    (loop [i 0] (cond (= i (.size is)) nil (identical? id (:id (.get is i))) i :else (recur (inc i))))))
+
+(defn record-of "The record of the instruction of id `id` in the block." [b id]
+  (if-let [i (index-of b id)] (.get ^java.util.ArrayList (:insts b) (int i)) (fail "an instruction not in its block")))
+
+(defn block-containing
+  "The block of the function holding the instruction of id `id`."
+  [fnrec id]
+  (or (some #(when (index-of % id) %) (:blocks @fnrec)) (fail "an instruction in no block of the function")))
+
+(defn next-id "The id of the instruction after the one of id `id` in the block, nil at the end." [b id]
+  (let [^java.util.ArrayList is (:insts b) i (index-of b id)]
+    (when (< (inc (long i)) (.size is)) (:id (.get is (int (inc (long i))))))))
+
+(defn first-id "The id of the block's first instruction, nil when it is empty (getFirstInsertionPt of a block without phis)." [b]
+  (let [^java.util.ArrayList is (:insts b)] (when (pos? (.size is)) (:id (.get is 0)))))
+
+(defn first-non-phi-id "getFirstNonPHIIt: the id of the block's first instruction that is not a phi, nil when there is none." [b]
+  (some #(when-not (:phi %) (:id %)) (:insts b)))
+
+(defn term-id "The id of the block's terminator." [b] (or (:id (terminator b)) (fail "a block without a terminator")))
+
+(defmacro with-ip
+  "The body with the builder at the insertion point [block before-id] (IRBuilder::restoreIP under an InsertPointGuard)."
+  [ip & body]
+  `(let [[b# i#] ~ip] (binding [l/*insert* b# l/*insert-before* i#] ~@body)))
+
+(defn ip "The builder's insertion point: [block before-id]." [] [l/*insert* l/*insert-before*])
+
+(defn restore-ip!
+  "IRBuilder::restoreIP of the builder the translation's block loop binds."
+  [[b i]]
+  (set! l/*insert* b)
+  (set! l/*insert-before* i))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Use lists
+
+(defn- remove-one! [^java.util.ArrayList preds b]
+  (let [i (loop [i 0] (cond (= i (.size preds)) nil (same? b (.get preds i)) i :else (recur (inc i))))]
+    (when i (.remove preds (int i)))))
+
+(defn add-pred! "A new use of `succ` by `b`'s terminator: at the front of the use list." [succ b]
+  (.add ^java.util.ArrayList (:preds succ) 0 b))
+
+(defn- replace-preds! [succ old new]
+  (let [^java.util.ArrayList ps (:preds succ)]
+    (dotimes [i (.size ps)] (when (same? old (.get ps i)) (.set ps i new)))))
+
+(defn- update-record! [b id f]
+  (let [^java.util.ArrayList is (:insts b) i (index-of b id)]
+    (.set is (int i) (f (.get is (int i))))))
+
+(defn replace-uses-in!
+  "User::replaceUsesOfWith for the instruction of id `id` in block `b`: its uses of `old` set to `new` (a terminator's
+  successors' use lists kept: one use of `old` removed, one of `new` added at the front, per use)."
+  [b id old new]
+  (let [rec (record-of b id)
+        info (inst-info rec)
+        n-succ (count (filter #(same? old %) (:succs info)))]
+    (update-record! b id #(update % :repl assoc (:id old) new))
+    (dotimes [_ n-succ] (remove-one! (:preds old) b) (add-pred! new b))))
+
+(defn phi-incoming-replace!
+  "PHINode's setIncomingBlock of the block's phis: incoming blocks `old` set to `new`."
+  [b old new]
+  (doseq [i (:insts b) :when (:phi i)]
+    (let [^java.util.ArrayList inc (:phi i)]
+      (dotimes [k (.size inc)]
+        (let [[v blk] (.get inc k)] (when (same? blk old) (.set inc k [v new])))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Instructions
+
+(defn emit-br!
+  "BranchInst::Create(dest) at the builder's point (IRBuilder::CreateBr when `loc?`, the builder's location; else none)."
+  [dest loc?]
+  (let [v (binding [l/*cur-loc* (when loc? l/*cur-loc*)]
+            (l/emit! {:t 'void :void? true :form (fn [w] (list 'br ((:v w) dest)))}))]
+    (add-pred! dest l/*insert*)
+    v))
+
+(defn emit-unreachable! "new UnreachableInst at the builder's point (no location)." []
+  (binding [l/*cur-loc* nil] (l/emit! {:t 'void :void? true :form (fn [_] '(unreachable))})))
+
+(defn erase!
+  "Instruction::eraseFromParent: the record removed from the block; a terminator's uses of its successors dropped."
+  [b id]
+  (let [rec (record-of b id)]
+    (doseq [s (:succs (inst-info rec))] (remove-one! (:preds s) b))
+    (.remove ^java.util.ArrayList (:insts b) (int (index-of b id)))))
+
+(defn move-inst!
+  "Instruction::moveBefore: the instruction of id `id` of block `from` moved into block `to` before the instruction of id
+  `before` (nil: at the end). A moved terminator's successors see `to` as their predecessor."
+  [from id to before]
+  (let [rec (record-of from id)
+        succs (:succs (inst-info rec))]
+    (.remove ^java.util.ArrayList (:insts from) (int (index-of from id)))
+    (let [^java.util.ArrayList is (:insts to)]
+      (if before (.add is (int (index-of to before)) rec) (.add is rec)))
+    (when-not (same? from to)
+      (doseq [s (distinct succs)] (replace-preds! s from to)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Blocks
+
+(defn- block-index [bs b] (or (first (keep-indexed #(when (same? b %2) %1) bs)) (fail "a block not in its function")))
+
+(defn create-block!
+  "BasicBlock::Create(ctx, name, F, InsertBefore): a new block of the function `fnrec`, named `nm` (\"\" none), before the block
+  `before` (nil: at the end)."
+  [fnrec nm before]
+  (let [b (l/new-block)]
+    (swap! fnrec update :blocks (fn [bs] (let [bs (vec bs)]
+                                           (if before (let [k (block-index bs before)] (into (conj (subvec bs 0 k) b) (subvec bs k)))
+                                               (conj bs b)))))
+    (when (seq nm) (l/set-name! fnrec (:id b) nm))
+    b))
+
+(defn next-block "Block::getNextNode in the function: the block after b, nil for the last." [fnrec b]
+  (let [bs (:blocks @fnrec) k (block-index bs b)] (get bs (inc (long k)))))
+
+(defn remove-block!
+  "BasicBlock::removeFromParent: the block taken out of the function's list (its name out of the function's table)."
+  [fnrec b]
+  (swap! fnrec update :blocks (fn [bs] (vec (remove #(same? b %) bs))))
+  (l/set-name! fnrec (:id b) ""))
+
+(defn insert-block!
+  "Function::insert: the block put in the function's list before `before` (nil: at the end)."
+  [fnrec b before]
+  (swap! fnrec update :blocks (fn [bs] (let [bs (vec bs)]
+                                         (if before (let [k (block-index bs before)] (into (conj (subvec bs 0 k) b) (subvec bs k)))
+                                             (conj bs b))))))
+
+(defn split-block!
+  "BasicBlock::splitBasicBlock(I, name): a new block after `b` named `nm`, the instructions of b from the one of id `at` moved into
+  it, a branch from b to it (no location), the phis of its successors' incoming b made the new block."
+  [fnrec b at nm]
+  (let [nb (create-block! fnrec nm (next-block fnrec b))
+        ^java.util.ArrayList is (:insts b)
+        k (index-of b at)
+        tail (vec (.subList is (int k) (.size is)))]
+    (doseq [r tail] (move-inst! b (:id r) nb nil))
+    (with-ip [b nil] (emit-br! nb false))
+    (doseq [s (distinct (successors nb))] (phi-incoming-replace! s b nb))
+    nb))
+
+(defn split-bb!
+  "OpenMPIRBuilder's llvm::splitBB(Builder, CreateBranch, Name): a new block after the builder's block named `nm` (the old block's
+  name when empty), the instructions from the builder's point moved into it (spliceBB), with `branch?` a branch to it (the
+  builder's location); the builder at the old block's terminator (with a branch) or end. The new block."
+  [fnrec branch? nm]
+  (let [[old before] (ip)
+        nb (create-block! fnrec (if (seq nm) nm (or (l/value-name fnrec (:id old)) "")) (next-block fnrec old))]
+    (when before
+      (let [^java.util.ArrayList is (:insts old)
+            tail (vec (.subList is (int (index-of old before)) (.size is)))]
+        (doseq [r tail] (move-inst! old (:id r) nb nil))))
+    (when branch? (with-ip [old nil] (emit-br! nb true)))
+    (doseq [s (distinct (successors nb))] (phi-incoming-replace! s old nb))
+    (restore-ip! [old (when branch? (term-id old))])
+    nb))
