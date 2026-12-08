@@ -90,13 +90,15 @@ bytes for text exist here, and builtin_fixed.mlir's own `cmp` against builtin_fi
   `-elide-resource-data-from-bytecode`, `-mlir-print-op-generic` (L3), `-verify-roundtrip` (its bytecode half, then the output as without it, as
   MlirOptMain.cpp's performActions: before L2 it printed nothing; anything else, a pass, `unsupported:`, classed), its output the
   canonical print (`asm/canonical-text` where an op printer is registered, generic otherwise; since L3 a text input's forms
-  printed as read back from their bytecode, without the text's value and block names, DECISION 633-L7), FileCheck by
+  printed as read back from their bytecode, without the text's value and block names, DECISION 633-L7; since L4 named as
+  AsmPrinter's SSANameState names them, DECISION 633-L9), FileCheck by
   `arbace.filecheck` (the line's own verdict), `cmp`, `diff`, `llvm-strings`. Errors as mlir-opt prints them.
 - **text**: a section's text read (`arbace.repr.mlir`), written at the version, read back: the same normal form (values
   numbered by definition, attributes and types by their writer entries, MLIRContext's uniquing; distinct ids renumbered by
   first occurrence; a registered op's properties merged with its attributes, since L3 an absent property at its storage's
-  initial value, DECISION 633-L8), then written again to the same bytes.
-  Corpora: `samples` (test/mlir/read-samples.mlir and oracle-samples.mlir), `bytecode-tests` (the RUN tests' sections),
+  initial value, DECISION 633-L8; since L4 the resources read back too, each referenced dialect resource and every
+  external one with the text's value), then written again to the same bytes.
+  Corpora: `samples` (test/mlir/read-samples.mlir, oracle-samples.mlir and, since L4, bytecode-samples.mlir), `bytecode-tests` (the RUN tests' sections),
   `core-tier` (test/mlir/corpus-tier.tsv's sections with no expected-* directive, DECISION 633-L1: an expected
   diagnostic's input is invalid IR or a pass's error, the read level's to judge; in seven processes, each about 2.2 GB at
   its peak); with `--version N` the rows are `text-vN/...`.
@@ -366,8 +368,8 @@ level's (E1c re-records it).
 
 ## 11. L4 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 6d621e8ff merged)
 
-**The two rows.** Dialect/SMT/integers.mlir:1 reads since P's merge (smt.int.constant's C++ parser) and stopped at its
-FileCheck: `CHECK-NEXT: %c184467440737095516152 = smt.int.constant ...` expects the name smt.int.constant's
+**The two rows: SMT/integers' run** (the other, the custom location, below). Dialect/SMT/integers.mlir:1 reads since
+P's merge (smt.int.constant's C++ parser) and stopped at its FileCheck: `CHECK-NEXT: %c184467440737095516152 = smt.int.constant ...` expects the name smt.int.constant's
 getAsmResultNames gives, which 633-L7's print (the forms as read back, no names) did not give. DECISION 633-L9: the runs
 print the root with its values and blocks named as AsmPrinter's SSANameState names them (`arbace.repr.mlir.asmprinter/rename`,
 track E2b's port: `%0`, `%arg0`, `^bb1`, the ops' getAsmResultNames hooks), then the canonical text as before. integers.mlir:1
@@ -443,3 +445,53 @@ permutation of our own (the verdict does not depend on which): not taken, a test
 L4's) were unlocked HashMaps shared by the check's threads: the first core-tier record gave
 Dialect/Bufferization/Transforms/lower-deallocations.mlir#5 a read-back failure ("attempting to parse a byte at the end of
 the bytecode") that no rerun gave. Both now under the map's lock.
+
+**Controls added** (`test/mlir/controls-bytecode.edn`, 26 controls and 24 checks; 17 before L4), each broken on one side
+by a knob (`bytecode-dialects/*broken*`, `bytecode-quant/*broken*`, L3's `bytecode-props/*broken*`, or the run's `:names`):
+`_control/run-smt-integers-names-read` (the runs print the names as read: integers.mlir's CHECK on
+`%c184467440737095516152` fails), `_control/text-custom-location-unwrapped` (the reader takes `#test.custom_location` for
+an attribute, not a location), `_control/text-dense-element-big-endian` (`!test.dense_element`'s elements written
+big-endian), `_control/text-resource-data-inverted` (a test dialect resource's first byte inverted: caught by the resources
+read back), `_control/text-optional-props-unflagged` (an OptionalProp written without its presence bool),
+`_control/text-array-props-unsized` (an ArrayProp without its count), `_control/text-nice-props-swapped`
+(PropertiesWithCustomPrint's value before its label), `_control/text-quant-scale-f32` and
+`_control/run-quant-types-scale-f32` (readDoubleAPFloat's double taken rounded to float: the section reads back to other
+types, types.mlir's CHECK on `9.987200e-01` fails); each with its `_check/...` passing. `td`'s quant table has its control
+(one code changed), as the others.
+
+**By hand** (no verdict): the VM's `llvm-tblgen` 23.1.7 `--print-records` of the pin's QuantDialectBytecode.td gives
+`QuantDialectTypes`' eight elements (ReservedOrDead and the seven types) and each one's members in the order of
+`mlir/bytecode-quant.edn`; no case where 23.1.7 and the pin differ.
+
+**The record** (`test/mlir/bytecode-results.edn`, re-recorded at 6d621e8ff merged; the core tier again after the caches'
+lock): 7,383 rows (7,252 before). Every changed row:
+
+| row | before | now | kind |
+|---|---|---|---|
+| run/Dialect/SMT/integers.mlir:1 | fail: the text read (smt.int.constant's C++ parser) | pass | improvement (P's read, 633-L9) |
+| run/Dialect/SMT/basic.mlir:1 | fail: the text read (smt.eq's C++ parser) | fail: the text read (smt.apply_func's type transformer) | same class `:run-input-not-read` |
+| run/Dialect/Quant/Bytecode/types.mlir:1 | fail: quant's encoding not ported | pass | improvement |
+| text/bytecode-tests/Dialect/Quant/Bytecode/types.mlir#0, and text-v0 to text-v5's (7 rows) | refused: quant's encoding | pass | improvement |
+| text/core-tier/IR/dense-elements-type-interface.mlir#0, #1, #2 | refused: a typed dense literal of `!test.dense_element` | pass | improvement |
+| text/core-tier/Dialect/Tensor/fold-constant-extract-slice.mlir#3 | refused: the same | pass | improvement |
+| text/core-tier/IR/file-metadata-resources.mlir#0 | refused: dialect 'test' resources | pass | improvement |
+| text/core-tier/IR/pretty-locations.mlir#0 | refused: not a location, `#test.custom_location` | pass | improvement |
+
+New rows, 131: 91 pass (26 core-tier sections the read level reads since the merge: Bytecode/bytecode-lazy-loading#0,
+bytecode_callback_with_spirv_and_custom_attr#0, IR/parser#0, IR/locations#0, pretty_printed_region_op#1-#3,
+Target/LLVMIR/openacc-llvm#0-#3, openmp-cli-fuse01/02, tile01-03 and others; the bytecode-tests lazy-loading#0, spirv#0 and
+Dialect/SMT/integers#0 at 6 and 0-5, 21; bytecode-samples.mlir's 12 at 6 and 5, and 4 of them at 0-4), 40 classed
+(bytecode-samples.mlir's 8 sections with a non-initial native property at 0-4, `:native-props-below-v5`). No row is gone,
+none regressed; the classes `:custom-encoding` and `:test-dialect-interfaces` hold no row now.
+
+**Proofs** at 5b2b73a92 (2026-12-08T13:39:02Z to 13:43:26Z, `.tmp/l4/proofs.sh`, each under the guard, one at a time):
+
+| check | result |
+|---|---|
+| roundtrip | 6 of 34, as before, its controls holding; 7.0 s, 1.24 GB peak |
+| td (four tables, each with its control) | byte for byte; 19.5 s, 0.90 GB peak |
+| check (runs, samples, bytecode-tests) | run 57 of 84 (55 before), text/samples 27 of 28, bytecode-tests 69 of 69, 0 unclassed, every control failing and every check passing; 28.9 s, 1.68 GB peak |
+| check core-tier | 6,585 of 6,586 (the one: print-unsafe-null-operand#0's undefined value), 0 unclassed; 2 min 4 s in seven processes, 2.34 GB peak (2.50 GB in the first record) |
+| `--version 0` samples bytecode-tests | 18 of 28 and 68 of 69, the rest classed; 12.8 s, 1.71 GB peak |
+| `--version 5` samples bytecode-tests | 27 of 28 and 69 of 69; 13.0 s, 1.66 GB peak |
+| print-check (`ARBACE_LOADED_LOG`) | 134 of 184, 4 unclassified, as at the coordinator's d7173be60 (P2's to class): it loads 93 namespaces, none of the bytecode ones; 58.3 s, 1.68 GB peak |
