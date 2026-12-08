@@ -1,9 +1,9 @@
 ;; The oracle's bytecode level's classes (bin/repr-mlir oracle judge --bytecode; doc/mlir/ORACLE.md, "The bundle v2: bytecode"; queue
 ;; 633 L6), goi's format (test/goi/divergences.edn): a :fail row of test/mlir/oracle-bytecode-results.edn is in the first class whose
 ;; :ids holds its id, else the first whose :match regexps find "ID REASON" (the id first, so that a class can name the version,
-;; `^bc-v0/`). No record of mlir-opt's bytes exists yet (2026-12-08): only the classes that follow from the judge's rules and from
-;; decisions already taken are here; the others are added when the first record is judged (a DECISION of the main session). Read
-;; with the Clojure reader.
+;; `^bc-v0/`). The first record (the user's, Homebrew's mlir-opt 23.1.7 on Darwin arm64, pinned in test/mlir/oracle-pin.edn) was
+;; judged at L9 (doc/mlir/BYTECODE.md §16): its causes found from the bytes, the judge's model and the writer fixed where the pin's
+;; sources say how, the rest classed here. Read with the Clojure reader.
 [
  {:id :oracle-timeout
   :title "mlir-opt timed out"
@@ -17,10 +17,44 @@
   :why "BytecodeWriter.cpp:1019-1040 at the pin: below kNativePropertiesEncoding (5) an op's attributes are its getAttrDictionary(), the inherent attributes merged, and no properties section is written, so a native property that is no attribute (an unregistered op's `<{...}>`, IntProp, ...) is lost: mlir-opt's own bytes lack it and so does what our reader reads of them (the text check's :native-props-below-v5, test/mlir/divergences-bytecode.edn). The judge says so only when it shows it: our own bytes of the case at that version read back to the same forms as mlir-opt's, and at version 5 to the case's own (the reason's `lost at version N`); any other read difference at version 0 stays unclassed. The self-test's 200 cases: Dialect/Affine/affine-expand-index-ops.mlir#4 and #5 (affine.linearize_index's `disjoint`, a UnitProp)"
   :decided "queue 633 (L6), from MLIR's writer"
   :match [#"^bc-v0/\S+ read: forms differ: [^;]*, lost at version 0 \(our own bytes read alike; kept at version 5\)$"]}
+ {:id :distinct-across-textual-entries
+  :title "a distinct attribute a textual entry shares with another entry is two attributes once read"
+  :kind :by-design
+  :why "An attribute of a dialect with no encoding of its own is written as its print (BytecodeWriter.cpp:890, `RawEmitterOstream(attrTypeEmitter) << entryValue`: Attribute::print with an AsmState of its own, its distinct attributes numbered from 0), and read by a parser of its own (mlir::parseAttribute), in which `distinct[N]<>` makes a new DistinctAttr (AttributeParser.cpp's parseDistinctAttr): one distinct attribute named by two entries is two after the read: an LLVM alias scope's domain (`id = distinct[1]<>`) in two alias scopes (Target/LLVMIR/attribute-alias-scopes.mlir#0), an access group's `distinct[0]` that is also the debug-info compile unit's id, written in LLVM's own encoding (BuiltinDialectBytecode's DistinctAttr) where the group is written as text (Dialect/LLVMIR/loop-metadata.mlir#1). mlir-opt's own read of its bytes does the same (MLIR's own round trip, rd and r5, differs on both cases: the compile unit's id printed distinct[2] where the text has distinct[0]) and our reader reads it so since L9 (bytecode-read's own-distincts): the bytes are equal (write and again hold); the forms read differ from the case's only by that identity. Both cases at every version"
+  :decided "queue 633 (L9), from MLIR's writer and parser"
+  :ids ["bc-default/Target/LLVMIR/attribute-alias-scopes.mlir#0" "bc-v5/Target/LLVMIR/attribute-alias-scopes.mlir#0" "bc-v0/Target/LLVMIR/attribute-alias-scopes.mlir#0"
+        "bc-default/Dialect/LLVMIR/loop-metadata.mlir#1" "bc-v5/Dialect/LLVMIR/loop-metadata.mlir#1" "bc-v0/Dialect/LLVMIR/loop-metadata.mlir#1"]}
+ {:id :unreadable-by-both
+  :title "bytes mlir-opt wrote and its own reader rejects: ours rejects them alike"
+  :kind :by-design
+  :why "IR/print-unsafe-null-operand.mlir#0 runs with --mlir-very-unsafe-disable-verifier-on-parsing (the manifest's flags): `%c` is used by scf.if before its region defines it, the forward reference resolved inside the region; mlir-opt writes bytes whose operand names a value the reader has not defined where it reads it, and mlir-opt's own read of them fails, `invalid value index: 0` at every version (the record's rd, r5 and r0: rc 1); our reader fails with the same message (BytecodeReader.cpp's parseOperand). The write check holds (our bytes are mlir-opt's); there is nothing to read back on either side. The text check records the same text :rejected (633-L17): its parse with the verifier"
+  :decided "queue 633 (L9), from the record's read-back runs"
+  :ids ["bc-default/IR/print-unsafe-null-operand.mlir#0" "bc-v5/IR/print-unsafe-null-operand.mlir#0" "bc-v0/IR/print-unsafe-null-operand.mlir#0"]}
+ {:id :textual-print
+  :title "the textual fallback's print of a dialect attribute or type is not mlir-opt's"
+  :kind :deferred
+  :why "An attribute or type of a dialect with no encoding of its own is written as its print (BytecodeWriter.cpp:890), the print of the attribute MLIR holds; ours prints the forms (arbace.repr.mlir.print's attr-str and type-str), which keep the text's spelling where MLIR's attribute does not: an integer parameter parsed without a type is an i64 IntegerAttr that its dialect's printer prints whole (`#llvm.loop_interleave<count = 1 : i64>`, `#gpu.select_object<1 : i64>`, a DLTI entry's `index = 64 : i64`; ours `count = 1`, `<1>`, `index = 64`); a complex.number's APFloat parts printed as APFloat prints them (`1.000000e+00`; ours `1.0`); an LLVM struct type nested in an LLVM function type printed without its `!llvm.` (`!llvm.func<struct<(...)> ()>`, LLVMTypeSyntax.cpp's printer for the nested type; ours `!llvm.struct<...>` when the struct holds a type of another dialect); a nested LLVM type that is a FloatType printed with it (LLVMTypeSyntax.cpp:25-32, dispatchPrint: an IntegerType, FloatType or VectorType by printer.printType, `!llvm.func<!llvm.ppc_fp128 ()>`; ours `ppc_fp128`). The writer's fixes of L9 (uniqued-splats, standalone-print) are the ones the writer owns; these are the printer's (track P's print.ae; the board, L9). Target/LLVMIR/loop-metadata.mlir#14, Target/LLVMIR/gpu.mlir#1, Target/LLVMIR/data-layout.mlir#0 and the three target-to-data-layout cases (DLTI's `index = N : i64`), Target/LLVMIR/llvmir-types.mlir#0 (ppc_fp128), Dialect/Complex/attribute.mlir#0, Dialect/LLVMIR/ptr.mlir#0, Target/LLVMIR/ptr.mlir#0"
+  :decided "queue 633 (L9): deferred to the printer"
+  :ids ["bc-default/Target/LLVMIR/loop-metadata.mlir#14" "bc-v5/Target/LLVMIR/loop-metadata.mlir#14" "bc-v0/Target/LLVMIR/loop-metadata.mlir#14"
+        "bc-default/Target/LLVMIR/gpu.mlir#1" "bc-v5/Target/LLVMIR/gpu.mlir#1" "bc-v0/Target/LLVMIR/gpu.mlir#1"
+        "bc-default/Target/LLVMIR/data-layout.mlir#0" "bc-v5/Target/LLVMIR/data-layout.mlir#0" "bc-v0/Target/LLVMIR/data-layout.mlir#0"
+        "bc-default/Target/LLVMIR/target-to-data-layout-and-target-features.mlir#4" "bc-v5/Target/LLVMIR/target-to-data-layout-and-target-features.mlir#4" "bc-v0/Target/LLVMIR/target-to-data-layout-and-target-features.mlir#4"
+        "bc-default/Target/LLVMIR/target-to-data-layout-invalid.mlir#0" "bc-v5/Target/LLVMIR/target-to-data-layout-invalid.mlir#0" "bc-v0/Target/LLVMIR/target-to-data-layout-invalid.mlir#0"
+        "bc-default/Target/LLVMIR/target-to-data-layout-no-init.mlir#0" "bc-v5/Target/LLVMIR/target-to-data-layout-no-init.mlir#0" "bc-v0/Target/LLVMIR/target-to-data-layout-no-init.mlir#0"
+        "bc-default/Target/LLVMIR/llvmir-types.mlir#0" "bc-v5/Target/LLVMIR/llvmir-types.mlir#0" "bc-v0/Target/LLVMIR/llvmir-types.mlir#0"
+        "bc-default/Dialect/Complex/attribute.mlir#0" "bc-v5/Dialect/Complex/attribute.mlir#0" "bc-v0/Dialect/Complex/attribute.mlir#0"
+        "bc-default/Dialect/LLVMIR/ptr.mlir#0" "bc-v5/Dialect/LLVMIR/ptr.mlir#0" "bc-v0/Dialect/LLVMIR/ptr.mlir#0"
+        "bc-default/Target/LLVMIR/ptr.mlir#0" "bc-v5/Target/LLVMIR/ptr.mlir#0" "bc-v0/Target/LLVMIR/ptr.mlir#0"]}
+ {:id :inherent-attr-of-another-kind
+  :title "an inherent attribute of another kind than its constraint's is dropped by mlir-opt, kept by the forms"
+  :kind :deferred
+  :why "Dialect/LLVMIR/inlining.mlir#2 writes `function_entry_count = 42 : i64` in llvm.func's attribute dictionary; at the pin function_entry_count is OptionalAttr<LLVM_FunctionEntryCountAttr> (LLVMOps.td:2042, a `#llvm.function_entry_count`), and Operation::setAttrs puts an inherent attribute into the properties by the ODS setInherentAttr, whose dyn_cast_or_null of an IntegerAttr to that class is null: the property is unset, the attribute gone without a diagnostic (mlir-opt's own generic print of the case, g, lacks it too). Our text reader keeps it among the properties, and the judge's model (the case as mlir-opt holds it) does not drop it: that needs each ODS constraint's storage class as data (a reader's or the model's work, not the writer's). Not a 23.1.7 difference: the 23.1.5 sources say the same"
+  :decided "queue 633 (L9): deferred"
+  :ids ["bc-default/Dialect/LLVMIR/inlining.mlir#2" "bc-v5/Dialect/LLVMIR/inlining.mlir#2" "bc-v0/Dialect/LLVMIR/inlining.mlir#2"]}
  {:id :version-23.1.7
   :title "a difference of Homebrew's 23.1.7 from the pinned 23.1.5 sources"
   :kind :version
-  :why "mlir-opt 23.1.7 writes or reads bytecode differently from the 23.1.5 sources the reader and writer are ported from (the pinned sources win). Members are listed by id once the record shows them and the 23.1.5 -> 23.1.7 diff of mlir/ confirms the cause"
-  :decided "queue 633 (L6): empty until the first record"
+  :why "mlir-opt 23.1.7 writes or reads bytecode differently from the 23.1.5 sources the reader and writer are ported from (the pinned sources win). Members are listed by id once the record shows them and the 23.1.5 -> 23.1.7 diff of mlir/ confirms the cause. The first record (L9) needs none: every cause found is in the 23.1.5 sources (the ROCDL cache policy's optional encoding, at first a suspect, is ROCDLAttrs.td:113-114's DefaultValuedAttr at the pin)"
+  :decided "queue 633 (L6); still empty at L9"
   :ids []}
 ]

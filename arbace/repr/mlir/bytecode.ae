@@ -235,16 +235,18 @@
 
 (defn renumber-distincts
   "A normal form with its distinct attributes' ids renumbered by their first occurrence (a distinct attribute's id is the
-  printer's numbering, not its identity: the text's ids are the text's)."
+  printer's numbering, not its identity: the text's ids are the text's); a textual entry's :dids too (L9)."
   [nf]
   (let [m (java.util.HashMap.)]
     (letfn [(walk [x]
               (cond
                 ;; an entry (a hash map; the attributes' sorted maps have string keys, which a keyword does not compare with)
                 (and (map? x) (not (sorted? x)) (contains? x :k))
-                (let [x (if (contains? x :w) (assoc x :w (walk (:w x))) x)]
+                (let [x (if (contains? x :w) (assoc x :w (walk (:w x))) x)
+                      renum (fn [id] (or (.get m id) (let [i (.size m)] (.put m id i) i)))
+                      x (if (contains? x :dids) (assoc x :dids (mapv renum (:dids x))) x)]
                   (if (contains? x :id)
-                    (assoc x :id (or (.get m (:id x)) (let [i (.size m)] (.put m (:id x) i) i)))
+                    (assoc x :id (renum (:id x)))
                     x))
                 (map? x) (into (empty x) (map (fn [[k v]] [k (walk v)]) x))
                 (vector? x) (mapv walk x)
@@ -289,12 +291,47 @@
     (let [ir (bw/build-ir (bw/root-form (bw/resolve-aliases forms)))]
       (bw/orders-by-key ir (if layer (bw/file-orders ir (:uselists layer)) (bw/parse-orders ir))))))
 
+(defn- region-at
+  "Where the text writes a region: its first block argument's or operation's position (bytecode-write's build-region)."
+  [r]
+  (some (fn [[_ _ args & ops]]
+          (some identity (concat (map #(:mlir/at (meta (first %))) args) (map #(:mlir/at (meta %)) ops))))
+        (rest r)))
+
+(defn- text-ordered
+  "OP with every operation's regions in the order the parser reads them, by their place in the text when the text places
+  each (L9: scf.index_switch writes its case regions before its default region, its region 0; SCFOps.td:1195-1199, the
+  user's record's bytes), each rebuilt operation and block mapped to its original in BACK: asmprinter's use-lists walks the
+  regions as the operation holds them. The rule is bytecode-write's text-order, here on the forms and not switched by the
+  writer's :region-order control, so that the control's writer disagrees with this derivation."
+  [op ^java.util.IdentityHashMap back]
+  (let [o (apply hash-map (drop 4 op))
+        o (if-let [rs (seq (:regions o))]
+            (let [rs2 (mapv (fn [r]
+                              (apply list (first r)
+                                     (map (fn [blk] (let [[h n args & ops] blk
+                                                          nb (apply list h n args (map #(text-ordered % back) ops))]
+                                                      (.put back nb blk)
+                                                      nb))
+                                          (rest r))))
+                            rs)
+                  ats (map region-at rs)]
+              (assoc o :regions (if (and (next rs) (every? some? ats)) (mapv second (sort-by first (map vector ats rs2))) rs2)))
+            o)
+        no (@#'ap/rebuild op (nth op 1) (nth op 3) o)]
+    (.put back no op)
+    no))
+
 (defn printer-orders
   "The same use-lists as P3's -mlir-print-value-users prints them (arbace.repr.mlir.asmprinter's use-lists: the parser's rule
-  applied to the forms, names resolved by scope), keyed as use-orders keys them (ops and blocks numbered in pre-order as the
-  writer numbers them): a second derivation of the parse's order, the writer's model checked against it value for value."
+  applied to the forms, names resolved by scope; the regions in the text's order, text-ordered), keyed as use-orders keys them
+  (ops and blocks numbered in pre-order as the writer numbers them): a second derivation of the parse's order, the writer's
+  model checked against it value for value."
   [forms]
   (let [root (bw/root-form (bw/resolve-aliases forms))
+        back (java.util.IdentityHashMap.)
+        parsed (text-ordered root back)
+        orig (fn [x] (or (.get back x) x))
         oids (java.util.IdentityHashMap.) bids (java.util.IdentityHashMap.)
         n (long-array 2)
         regions (fn [op] (:regions (apply hash-map (drop 4 op))))]
@@ -304,10 +341,10 @@
          (.put bids blk (aget n 1)) (aset n 1 (inc (aget n 1)))
          (doseq [o (drop 3 blk)] (walk o))))
      root)
-    (let [[^java.util.IdentityHashMap res ^java.util.IdentityHashMap args] (@#'ap/use-lists root)
+    (let [[^java.util.IdentityHashMap res ^java.util.IdentityHashMap args] (@#'ap/use-lists parsed)
           out (fn [kind ^java.util.IdentityHashMap ids ^java.util.IdentityHashMap m]
                 (for [[obj ^java.util.HashMap h] m [idx l] h :when (> (count l) 1)]
-                  [[kind (.get ids obj) (long idx)] (mapv (fn [[u i]] [(.get oids u) (long i)]) l)]))]
+                  [[kind (.get ids (orig obj)) (long idx)] (mapv (fn [[u i]] [(.get oids (orig u)) (long i)]) l)]))]
       (into (sorted-map) (concat (out :op oids res) (out :block bids args))))))
 
 (def ^:private orders-seen

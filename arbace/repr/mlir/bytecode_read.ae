@@ -222,7 +222,28 @@
 
 (declare attr-at type-at read-custom)
 
+(def ^:dynamic *broken*
+  "The negative controls' switches (test/mlir/controls-bytecode.edn; L8, 633-L18): :no-reset (a callback that falls through
+  leaves the entry's reader where it stopped, where parseCustomEntry resets it), :vector-element (VectorType's element type
+  not checked); L9: :shared-distincts (own-distincts off), :stock-props (an unregistered op's properties read by its ODS
+  layout, as if registered)."
+  #{})
+
 (def ^:private resolving (Object.))
+
+(defn- own-distincts
+  "A parsed entry's `(distinct N [A])` as the IR section's `(distinct* KEY A)`, KEY the entry's own (`entry` [kind index]) with N,
+  so that number-distincts numbers each entry's distinct attributes apart, in the print's order (*broken* :shared-distincts: the
+  text's N kept, two entries' distinct[0] one attribute)."
+  [x entry]
+  (letfn [(walk [x]
+            (cond (and (seq? x) (= 'distinct (first x)) (<= 2 (count x) 3) (integer? (second x)))
+                  (list 'distinct* [entry (second x)] (when (= 3 (count x)) (walk (nth x 2))))
+                  (seq? x) (with-meta (apply list (map walk x)) (meta x))
+                  (vector? x) (with-meta (mapv walk x) (meta x))
+                  (map? x) (with-meta (into (empty x) (map (fn [[k v]] [k (walk v)]) x)) (meta x))
+                  :else x))]
+    (if (contains? *broken* :shared-distincts) x (walk x))))
 
 (defn- resolve-entry [c kind ^long i]
   (let [v (cg c (if (= kind :attr) :attrs :types))
@@ -249,8 +270,12 @@
                                    (if-let [msg (:mlir/error (ex-data ex))] (io/fail! msg) (throw ex))))]
                       (when-not (= :eof (l/kind st))
                         (io/fail! (str "trailing characters found after " what " assembly format: " (subs txt (l/tstart st)))))
-                      ;; a dialect's LocationAttr is a location (the forms' `(loc L)` in an attribute's place; L4)
-                      (if (and (= kind :attr) (bd/location-attr? x) (not (contains? bd/*broken* :dialect-location))) (list 'loc x) x)))
+                      ;; each entry's text is parsed by a parser of its own (mlir::parseAttribute, parseType), whose
+                      ;; `distinct[N]` makes a new DistinctAttr (DistinctAttr::create in AttributeParser.cpp's
+                      ;; parseDistinctAttr, one per N in that parse): the same N in two entries is two attributes (L9)
+                      (let [x (own-distincts x [kind i])]
+                        ;; a dialect's LocationAttr is a location (the forms' `(loc L)` in an attribute's place; L4)
+                        (if (and (= kind :attr) (bd/location-attr? x) (not (contains? bd/*broken* :dialect-location))) (list 'loc x) x))))
                   (catch Throwable t (aset memo i nil) (throw t)))]
           (when-not (io/empty-r? r) (io/fail! (str "unexpected trailing bytes after " what " entry")))
           (aset memo i x)
@@ -414,12 +439,6 @@
         ;; a LocalVar (`(($_var = (T)_rawX), true)`): not in the bytecode; arbace.repr.mlir.bytecode-llvm reads it from _rawX
         (re-matches #"\(\(\$_var = \([A-Za-z:]+\)_raw[A-Za-z]+\), true\)" ps) ::local
         :else (refuse! (str "the bytecode table's parser " ps " is not ported") {:what :table :parser ps})))))
-
-(def ^:dynamic *broken*
-  "The negative controls' switches (test/mlir/controls-bytecode.edn; L8, 633-L18): :no-reset (a callback that falls through
-  leaves the entry's reader where it stopped, where parseCustomEntry resets it), :vector-element (VectorType's element type
-  not checked)."
-  #{})
 
 (defn- read-member [c r m env]
   (case (:kind m)
@@ -711,7 +730,9 @@
         pr (props-blob c i full)
         registered (bd/registered? full)]
     (cond
-      (has-props-interface? full)
+      ;; an op mlir-opt does not register (*stock*: mlir/test/lib's) stores its properties as an attribute
+      ;; (BytecodeReader.cpp:1292-1300; L9, the user's record: test.symbol_with_result's `<{sym_name = ...}>`)
+      (and (or registered (contains? *broken* :stock-props)) (has-props-interface? full))
       (let [x (bd/read-props full pr {:attr #(read-attr c %) :opt-attr #(opt-attr c %) :string #(string! c %) :version (cg c :version)
                                       :dialect-version #(get (cg c :versions) %)})]
         {:props x :native true})

@@ -19,7 +19,10 @@
             [arbace.repr.mlir.bytecode :as bc]
             [arbace.repr.mlir.bytecode-io :as io]
             [arbace.repr.mlir.bytecode-write :as bw]
+            [arbace.repr.mlir.bytecode-read :as br]
             [arbace.repr.mlir.bytecode-dialects :as bd]
+            [arbace.repr.mlir.builtin :as bi]
+            [arbace.repr.mlir.ops.verify-linalg :as vl]
             [arbace.mlir.oracle :as o])
   (:import [java.util.concurrent Executors Callable Future]))
 
@@ -80,17 +83,109 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the case as mlir-opt holds it after parsing
 
+(def ^:dynamic *broken*
+  "The negative controls' switches of the judge's model (test/mlir/controls-oracle-bytecode.edn's :broken, L9; a control binds
+  the writer's, the reader's and bytecode-dialects' with the same set): :first-result-loc (an op at its first result's token,
+  at-op-name off), :no-built-locs (linalg's built regions at their parent's location), :no-memo-maps (no memoized maps),
+  :wrap-root (the located root written in a builtin.module even under --no-implicit-module)."
+  #{})
+
+(defn- op-form? [x] (and (seq? x) (= 'op (first x))))
+
+(defn- at-op-name
+  "The op with its results' positions dropped, so that asmprinter/add-locs places it at its name's token: an operation's
+  location is its name's (OperationParser::parseGenericOperation, mlir/lib/AsmParser/Parser.cpp:1529, `srcLocation` at the
+  op name's string; parseCustomOperation, :2085 and :2181, at the custom name's token); the first result's token
+  (parseOperation's `loc`, :1263) only places its errors (L9, the user's record: with the first result's, every op with a
+  result was off by its `%x = ` in mlir-opt's FileLineColLoc)."
+  [x]
+  (cond (op-form? x) (with-meta (apply list 'op (mapv #(with-meta % nil) (nth x 1)) (map at-op-name (drop 2 x))) (meta x))
+        (seq? x) (with-meta (apply list (map at-op-name x)) (meta x))
+        (vector? x) (with-meta (mapv at-op-name x) (meta x))
+        (map? x) (with-meta (into (empty x) (map (fn [[k v]] [k (at-op-name v)]) x)) (meta x))
+        :else x))
+
+(def ^:private rebuild @#'ap/rebuild)
+(defn- opts-of [op] (apply hash-map (drop 4 op)))
+
+(def ^:private identity-region-ops
+  ;; LinalgOps.cpp: TransposeOp::parse (:2059) and BroadcastOp::parse (:2307) build their region by buildIdentityRegion
+  ;; (:2023) over result.operands: buildGenericRegion (:1116-1134) gives each argument its operand's v.getLoc() and the
+  ;; yield the op's location
+  #{"linalg.transpose" "linalg.broadcast"})
+
+(def ^:private payload-region-ops
+  ;; LinalgOps.cpp: MapOp::parse (:1582) and ReduceOp::parse (:1851) in their short form: addBodyWithPayloadOp
+  ;; (:1546-1580), the arguments at b.getUnknownLoc(), the payload op and the yield at result.location
+  #{"linalg.map" "linalg.reduce"})
+
+(def ^:private memo-key (bi/key-form "linalg.memoized_indexing_maps"))
+
+(defn- memoized-maps
+  "mlir-opt verifies the parse (mlir-opt's verifyAfterParse); a named op of LinalgNamedStructuredOps.yaml with static maps
+  answers the verifier's getIndexingMapsArray (LinalgInterfaces.cpp:1337, IndexingMapOpInterface::verifyImpl) by
+  structuredOpIndexingMapsFormat (mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp:621-636), which caches the
+  maps on the op as the discardable attribute `linalg.memoized_indexing_maps` (`getOperation()->setAttr(memoizeAttr,
+  cached)`): mlir-opt's bytes hold it. The maps are the verifier's model's (ops/verify-linalg, the symbols bound and
+  simplified); nil for another op, one that has the attribute, or maps the model cannot give."
+  [op]
+  (let [nm (str (nth op 2)) o (opts-of op)]
+    (when (and (.startsWith nm "linalg.") (not (contains? (:attrs o) memo-key)))
+      (when-let [cfg (get @#'vl/named-maps (subs nm (count "linalg.")))]
+        (when (seq (:iterators cfg))
+          (:maps (@#'vl/model op)))))))
+
+(defn- built-locs
+  "The located root with what parsers build at other places than asmprinter/add-locs' parent's location (a built op or
+  argument at its parent's): linalg's built regions, by the op that builds them (an argument written in the text has a
+  position; a built one has none): a named op's region (parseNamedStructuredOp, fillStructuredOpRegion, LinalgOps.cpp:138-165:
+  the arguments at getUnknownLoc() (:151), every op built in it by an ImplicitLocOpBuilder at getUnknownLoc() (:161)),
+  identity-region-ops' and payload-region-ops' (above); and memoized-maps' attribute."
+  [top]
+  (let [env (java.util.HashMap.)
+        value-key (fn [v] (str/replace (str v) #"[:#]\d+$" ""))
+        unknown (fn [op] (rebuild op (nth op 1) (nth op 3) (assoc (opts-of op) :loc 'unknown-loc)))]
+    (letfn [(walk [op]
+              (let [nm (str (nth op 2))
+                    o (opts-of op)
+                    operand-locs (mapv #(.get env (value-key %)) (nth op 3))
+                    o (if-let [rs (:regions o)]
+                        (assoc o :regions
+                               (mapv (fn [r]
+                                       (apply list 'region
+                                              (map (fn [[h n args & ops]]
+                                                     (let [built? (and (.startsWith nm "linalg.") (seq args) (not (contains? *broken* :no-built-locs))
+                                                                       (not-any? #(:mlir/at (meta (first %))) args))
+                                                           named? (and built? (not (identity-region-ops nm)) (not (payload-region-ops nm)))
+                                                           args (if built?
+                                                                  (vec (map-indexed (fn [i a] (assoc a 2 (if (identity-region-ops nm)
+                                                                                                         (or (get operand-locs i) 'unknown-loc)
+                                                                                                         'unknown-loc)))
+                                                                                    args))
+                                                                  args)]
+                                                       (doseq [a args] (.put env (value-key (first a)) (nth a 2 'unknown-loc)))
+                                                       (apply list h n args (mapv #(walk (if named? (unknown %) %)) ops))))
+                                                   (rest r))))
+                                     rs))
+                        o)
+                    o (if-let [maps (when-not (contains? *broken* :no-memo-maps) (memoized-maps op))] (assoc o :attrs (assoc (:attrs o) memo-key (vec maps))) o)]
+                (doseq [v (nth op 1)] (.put env (value-key v) (:loc o)))
+                (rebuild op (nth op 1) (nth op 3) o)))]
+      (walk top))))
+
 (defn located
   "The section's forms as mlir-opt holds them after parsing the case file: the root operation (the implicit module unless
   `implicit?` is false; parseSourceFileForTool) with the parser's locations in `buffer` (asmprinter/add-locs: an op at its
-  first token, a block argument at its name, the implicit module at 0:0), then the file metadata (the resources); nil when
-  the section is not one operation and the implicit module is off (mlir-opt rejects it)."
+  name's token (at-op-name), a block argument at its name, the implicit module at 0:0; built-locs: linalg's built regions),
+  the verifier's memoized maps (built-locs), then the file metadata (the resources); nil when the section is not one
+  operation and the implicit module is off (mlir-opt rejects it)."
   [forms ^String text ^String buffer implicit?]
   (let [fs (bw/resolve-aliases forms)
         top (ap/module-of fs implicit?)]
     (when top
       (let [made? (not (some #(identical? top %) fs))]
-        (into [(ap/add-locs top buffer text made?)] (filter #(and (seq? %) (= 'file-metadata (first %))) fs))))))
+        (into [(built-locs (ap/add-locs (if (contains? *broken* :first-result-loc) top (at-op-name top)) buffer text made?))]
+              (filter #(and (seq? %) (= 'file-metadata (first %))) fs))))))
 
 (defn case-forms
   "A manifest case read: {:loc FORMS} (located), {:not-read REASON}, or {:refused REASON} when the forms read cannot be located
@@ -111,7 +206,7 @@
 (defn write-ours
   "Our writer's bytes of the located forms: {:bytes} or {:error REASON}."
   [loc version ^String producer]
-  (let [w (try (bc/write-bc loc nil (cond-> {:producer producer} version (assoc :version version)))
+  (let [w (try (bc/write-bc loc nil (cond-> {:producer producer :implicit-module (contains? *broken* :wrap-root)} version (assoc :version version)))
                (catch Throwable e {:error (str "internal: " (.getMessage e))}))]
     (cond (:refuse w) {:error (str "refused: " (:error w))}
           (:error w) {:error (str "our writer fails: " (:error w))}
@@ -155,7 +250,7 @@
         read (cond (:refuse back) (str "refused: " (:error back))
                    (:error back) (str "our reader fails: " (:error back))
                    :else (try
-                           (let [a (bc/normal-form (bw/root-form loc) true)
+                           (let [a (bc/normal-form (root-op loc) true)
                                  b (binding [bw/*ranges* (set (:ranges (:layer back)))] (bc/normal-form (root-op (:forms back)) true))]
                              (cond (not= a b) (str "forms differ: " (bc/first-difference a b)
                                                    (when (version-loss? loc unreg version producer a b)
@@ -164,7 +259,7 @@
                                    :else nil))
                            (catch Throwable e (str "internal: " (.getMessage e)))))
         again (when-not (or (:error back) (:refuse back))
-                (let [w2 (try (bc/write-bc (:forms back) (:layer back) {}) (catch Throwable e {:error (str "internal: " (.getMessage e))}))]
+                (let [w2 (try (bc/write-bc (:forms back) (:layer back) {:implicit-module false}) (catch Throwable e {:error (str "internal: " (.getMessage e))}))]
                   (cond (:refuse w2) (str "refused: " (:error w2))
                         (:error w2) (str "our writer fails: " (:error w2))
                         :else (compare-bytes (:bytes w2) theirs))))]
@@ -186,6 +281,12 @@
   633-L18): the judge counts them apart."
   "an operation of mlir/test/lib's test dialects written in its custom form")
 
+(defn- case-relative
+  "An error's path of a case file as the bundle names it, `cases/cNNNNN.mlir`: v1's g runs pass the case's absolute path on the
+  user's machine, which no record holds (L9: the first record's :rejected reasons named it)."
+  ^String [^String s]
+  (str/replace s #"(?:[^\s:]*/)?(cases/c[0-9]+\.mlir)" "$1"))
+
 (defn rejected-reason
   "A :rejected row's reason: mlir-opt's exit and first error, and when the case writes an operation of mlir/test/lib in its
   custom form (stock-unknown-custom, over our reader's `forms` of the case's `text`) why: Homebrew's mlir-opt registers no
@@ -193,7 +294,7 @@
   `Dialect `D' not found for custom op 'NAME'`). The cause is claimed only when mlir-opt's errors name that operation; else
   the operation is named beside (L8, the coordinator's item 3: a reader of a user's run is told why, and not misled)."
   [forms ^String text g]
-  (let [err (str (:err g))
+  (let [err (case-relative (str (:err g)))
         op (when (seq forms) (stock-unknown-custom forms text))
         named? (and op (re-find (re-pattern (str "custom op '" (java.util.regex.Pattern/quote op) "'")) err))]
     (str "mlir-opt rejects the text (exit " (:rc g) "): " (o/first-error err)
@@ -308,6 +409,8 @@
         (swap! acc update-in [mode k] (fnil inc 0))))
     [@acc @firsts]))
 
+(declare control-outcome*)
+
 (defn control-outcome
   "A control's outcome, :holds or :breaks (a negative control holds when its comparison fails; a :same check when it passes),
   or [:left REASON]. Kinds: :flip-byte (the subject's mlir-opt bytes of :mode with byte :at (default the middle) changed: the
@@ -317,7 +420,16 @@
   place of mlir-opt's bytes, our writer's of the subject with its first value of two uses or more's use-list reversed: the
   write check must fail and name the use-list orders), :stock-reason (L8, 633-L18: the subject's :rejected reason, from its
   text run, must say why, a test op's custom form; with :reference, from the reference's text run, a rejection of another
-  cause, it must not claim that cause)."
+  cause, it must not claim that cause), :broken (L9: the subject against its own bytes with the switches of the control's
+  :broken on, the judge's model's, the writer's, the reader's: must fail; each switch undoes one of L9's findings)."
+  [bundle resdir producer mtext c]
+  (if-let [sw (seq (:broken c))]
+    (let [sw (set sw)]
+      (binding [*broken* sw bw/*broken* sw br/*broken* sw bd/*broken* sw]
+        (control-outcome* bundle resdir producer mtext c)))
+    (control-outcome* bundle resdir producer mtext c)))
+
+(defn- control-outcome*
   [bundle resdir producer mtext {:keys [kind subject reference mode reference-mode at]}]
   (let [cs (mtext subject) cr (mtext (or reference subject))
         {:keys [version]} (first (filter #(= mode (:mode %)) modes))]
@@ -350,7 +462,7 @@
                            (let [o (bc/use-orders (:loc fs) nil)
                                  [k l] (first o)]
                              (when k
-                               (:bytes (bc/write-bc (:loc fs) nil (cond-> {:producer producer :memory-orders (assoc o k (vec (reverse l)))}
+                               (:bytes (bc/write-bc (:loc fs) nil (cond-> {:producer producer :implicit-module false :memory-orders (assoc o k (vec (reverse l)))}
                                                                     version (assoc :version version))))))
                            theirs)]
               (if (nil? theirs)
@@ -359,17 +471,23 @@
                       pass? (= :pass (first (verdict j)))]
                   (case kind
                     :same (if pass? :holds :breaks)
+                    :broken (if pass? :breaks :holds)
                     (:flip-byte :foreign-write) (if (or (:write j) (and (= kind :flip-byte) (or (:read j) (:again j)))) :holds :breaks)
                     :foreign-read (if (:read j) :holds :breaks)
                     :foreign-order (if (and (:write j) (:uselists j)) :holds :breaks)))))))))))
 
 (defn judge-main
-  "judge BUNDLE RESULTS CLASSES CONTROLS OUT ROWS... [--self-test] [--record]"
+  "judge BUNDLE RESULTS CLASSES CONTROLS OUT ROWS... [--self-test] [--record] [--only RE]: with --only (the rows of the cases
+  whose id RE finds, rows-main's) the rows are held to the record's rows of those ids alone, and --record is refused (L9: the
+  self-test's run of the real record's path, bin/lib/repr-mlir/oracle-bytecode.bash)."
   [args]
-  (let [flags (set (filter #(.startsWith ^String % "--") args))
+  (let [only (second (drop-while #(not= "--only" %) args))
+        args (if only (let [[a b] (split-with #(not= "--only" %) args)] (concat a (drop 2 b))) args)
+        flags (set (filter #(.startsWith ^String % "--") args))
         [bundle resdir classes-path controls-path out & row-files] (remove #(.startsWith ^String % "--") args)
         self-test? (contains? flags "--self-test")
         record? (contains? flags "--record")
+        _ (when (and only record?) (println "oracle judge --bytecode: --record with --only would write a part of the record; refused") (System/exit 1))
         env (env-of resdir)
         label (if self-test? "oracle judge --bytecode (SELF-TEST, not an oracle record)" "oracle judge --bytecode")
         _ (when (and self-test? (not= (:kind env) "selftest")) (println label ": --self-test but the results' kind is" (:kind env)) (System/exit 1))
@@ -380,7 +498,8 @@
         failing (remove #(non-failures (second %)) rows)
         unclassed (remove #(classify classes %) failing)
         problems (atom (mapv #(str "unclassed: " (first %) " " (nth % 2)) (take 40 unclassed)))]
-    (println (str label ": " (:version env) ", producer " producer ", bundle " (or (:bundle env) "v1") ", runs " (str/join " " (sort (:runs env)))))
+    (println (str label ": " (:version env) ", producer " producer ", bundle " (or (:bundle env) "v1") ", runs " (str/join " " (sort (:runs env)))
+                  (when only (str "; the cases whose id " only " finds alone"))))
     (doseq [{:keys [row]} modes
             :let [xs (filter #(.startsWith ^String (first %) (str row "/")) rows)] :when (seq xs)]
       (println (str "  " row ": " (count xs) " rows: " (str/join ", " (map (fn [[k v]] (str v " " (name k))) (sort-by str (frequencies (map second xs))))))))
@@ -400,7 +519,10 @@
         (let [res (try (control-outcome bundle resdir producer mtext c) (catch Throwable e [:left (str "internal: " (.getMessage e))]))]
           ;; a check (`_check/`: :same, :stock-reason without a reference) holds when it passes, a control when it fails
           (let [check? (.startsWith ^String (:id c) "_check/")]
-            (cond (vector? res) (do (swap! bad inc) (println (str "FAIL: " (if check? "check " "control ") (:id c) ": left (" (second res) "): a control that cannot run")))
+            (cond (and (vector? res) self-test? (:expects (mtext (:subject c))))
+                  ;; the stub writes no bytes for a case that expects errors (prep-main): the control runs on the user's record
+                  (println (str (if check? "check " "control ") (:id c) ": skipped in the self-test (its subject expects errors: no stub bytes)"))
+                  (vector? res) (do (swap! bad inc) (println (str "FAIL: " (if check? "check " "control ") (:id c) ": left (" (second res) "): a control that cannot run")))
                   (= res :holds) (println (str (if check? "check " "control ") (:id c) (if check? ": passes, as it must" ": fails, as it must")))
                   :else (do (swap! bad inc) (println (str "FAIL: " (if check? "check " "control ") (:id c) (if check? ": does not pass" ": passes"))))))))
       (when (pos? (long @bad)) (swap! problems conj (str @bad " controls did not behave"))))
@@ -410,7 +532,8 @@
       (when-let [old (slurp-opt out)]
         (let [oldm (into {} (map (fn [[i res]] [i res]) (binding [*read-eval* false] (read-string (str/replace old #"(?m)^;;.*$" "")))))
               now (into {} (map (fn [[i res]] [i res]) rows))]
-          (doseq [[i res] (sort-by key oldm) :when (and (= res :pass) (not= :pass (now i)))] (swap! problems conj (str "was :pass, now " (now i) ": " i)))
+          (doseq [[i res] (sort-by key oldm) :when (and (= res :pass) (not= :pass (now i)) (or (nil? only) (contains? now i)))]
+            (swap! problems conj (str "was :pass, now " (now i) ": " i)))
           (doseq [[i] rows :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i))))))
     (doseq [pr (take 40 @problems)] (println (str "FAIL: " pr)))
     (if (empty? @problems) (println (str label ": ok")) (do (println (str label ": " (count @problems) " problems")) (System/exit 1)))))
