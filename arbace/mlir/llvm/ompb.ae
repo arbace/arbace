@@ -2091,3 +2091,83 @@
         ;; Builder.SetInsertPoint(ExitBB): its end
         (cfg/set-ip-end! exit)
         (cfg/ip)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; applySimd (O4): the loop's blocks (LoopInfo's natural loop), access groups and loop metadata
+
+(defn loop-blocks
+  "LoopInfo's loop of the canonical loop's header: the header and every block that reaches the latch without passing it (the
+  natural loop of the back edge)."
+  [{:keys [header latch]}]
+  (let [seen (java.util.IdentityHashMap.)
+        out (java.util.ArrayList.)]
+    (.put seen (:id header) true) (.add out header)
+    (loop [work [latch]]
+      (when-let [b (peek work)]
+        (let [work (pop work)]
+          (if (.containsKey seen (:id b))
+            (recur work)
+            (do (.put seen (:id b) true) (.add out b)
+                (recur (into work (vec (:preds b)))))))))
+    (vec out)))
+
+(defn- update-inst! [b id f]
+  (let [^java.util.ArrayList is (:insts b) i (or (cfg/index-of b id) (fail "an instruction not in its block"))]
+    (.set is (int i) (f (.get is (int i))))))
+
+(defn- memory-none? [attrs] (some #(and (seq? %) (= :memory (first %)) (= "none" (second %))) attrs))
+
+(defn- may-read-or-write-memory?
+  "Instruction::mayReadOrWriteMemory: a load, store, fence, va_arg, cmpxchg, atomicrmw, catchpad, catchret; a call, invoke or
+  callbr unless it accesses no memory (memory(none) at the call or on the callee)."
+  [r]
+  (let [{:keys [head operands]} (cfg/inst-info r)]
+    (cond
+      ('#{load store fence va_arg cmpxchg atomicrmw catchpad catchret} head) true
+      ('#{call invoke callbr} head)
+      (let [callee (last operands)
+            fr (when (= :global (:k callee)) (first (filter #(= (:name callee) (:name @%)) (:functions @l/*m*))))]
+        (when (some #{:bundles} ((:form r) {:v (fn [_] 'x) :group (fn [_] 0) :md (fn [_] '!0) :mdop (fn [_] nil)}))
+          (orefuse "a call with operand bundles in a simd loop (their memory effects)"))
+        (not (or (memory-none? (:fn-attrs r)) (and fr (memory-none? (:fn-attrs @fr))))))
+      :else false)))
+
+(defn- add-access-group!
+  "addAccessGroupMetadata: !llvm.access.group on each instruction of the block that may read or write memory."
+  [b ag]
+  (doseq [r (vec (:insts b)) :when (and (not (:record r)) (may-read-or-write-memory? r))]
+    (update-inst! b (:id r) (fn [r] (update r :md (fn [m] (conj (vec (remove #(= "!llvm.access.group" (first %)) m))
+                                                               ["!llvm.access.group" ag])))))))
+
+(defn add-loop-metadata!
+  "addLoopMetadata: the latch's terminator's !llvm.loop a new distinct self-referencing node, the old one's properties then
+  `props`."
+  [{:keys [latch]} props]
+  (when (seq props)
+    (let [t (cfg/terminator latch)
+          old (some #(when (= "!llvm.loop" (first %)) (second %)) (:md t))
+          node (l/md-distinct (concat (when old (rest (:ops old))) props) true)]
+      (update-inst! latch (:id t) (fn [r] (update r :md (fn [m] (conj (vec (remove #(= "!llvm.loop" (first %)) m))
+                                                                     ["!llvm.loop" node]))))))))
+
+(defn parallel-accesses!
+  "applyParallelAccessesMetadata: an access group on the memory instructions of the loop's blocks but the condition and the
+  header; its llvm.loop.parallel_accesses property."
+  [cli]
+  (let [ag (l/md-distinct [] false)]
+    (doseq [b (loop-blocks cli) :when (not (or (cfg/same? b (:cond cli)) (cfg/same? b (:header cli))))]
+      (add-access-group! b ag))
+    (l/md-tuple [(l/md-string "llvm.loop.parallel_accesses") ag])))
+
+(defn apply-simd!
+  "applySimd: the parallel accesses (unless a safelen without order(concurrent)), llvm.loop.vectorize.enable, the width (simdlen,
+  else safelen) on the loop's latch. Aligned variables and the if clause's versioning refused (O4b)."
+  [cli aligned if-cond concurrent? simdlen safelen]
+  (when (seq aligned) (orefuse "a simd loop's aligned variables (CreateAlignmentAssumption, O4b)"))
+  (when if-cond (orefuse "a simd loop's if clause (createIfVersion, O4b)"))
+  (let [pa (when (or (nil? safelen) concurrent?) (parallel-accesses! cli))
+        props (cond-> (if pa [pa] [])
+                true (conj (l/md-tuple [(l/md-string "llvm.loop.vectorize.enable") (l/md-const (ir/c-int 'i1 1))]))
+                (or simdlen safelen) (conj (l/md-tuple [(l/md-string "llvm.loop.vectorize.width")
+                                                        (l/md-const (ir/c-int 'i64 (or simdlen safelen)))])))]
+    (add-loop-metadata! cli props)))
