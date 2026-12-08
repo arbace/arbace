@@ -56,3 +56,30 @@
            (.append sb (a/attr-text obj)))})
 
 (a/register-dialect! "gpu" {:parse-type parse-gpu-type :print-type print-gpu-type})
+
+;; queue 633, P2: KernelTableAttr::get (GPUDialect.cpp:2735-2748), which the generated parser's getChecked reaches (the def's
+;; only builder, skipDefaultBuilders): the kernels sorted when they are not (array_pod_sort by KernelMetadataAttr's
+;; operator<, CompilationAttrs.td:66: the names' StringRef order); the parse itself the format engine's
+(defn- kernel-name ^String [k]
+  (let [n (when (and (seq? k) (map? (nth k 3 nil))) (:name (nth k 3)))]
+    (cond (string? n) n (and (seq? n) (= 'str (first n))) (str (second n)) :else "")))
+
+(defn- name-compare
+  "StringRef::compare of two kernels' names: memcmp of their bytes (unsigned), then the shorter first."
+  ^long [a b]
+  (let [^bytes x (.getBytes (kernel-name a) "UTF-8") ^bytes y (.getBytes (kernel-name b) "UTF-8")
+        n (min (alength x) (alength y))]
+    (loop [i 0]
+      (if (< i n)
+        (let [c (compare (bit-and 0xff (aget x i)) (bit-and 0xff (aget y i)))] (if (zero? c) (recur (inc i)) c))
+        (compare (alength x) (alength y))))))
+
+(a/register-def!
+ "gpu" :attr "kernel_table"
+ {:parse (fn [p type]
+           (let [v (a/parse-def p (a/with-empty-format (a/def-of "gpu" :attr "kernel_table")) type)
+                 ks (when (and (seq? v) (map? (nth v 3 nil))) (:kernel_table (nth v 3)))]
+             ;; llvm::is_sorted, else the sort (a stable one: array_pod_sort leaves equal names' order to qsort)
+             (if (and (sequential? ks) (not (every? (fn [[a b]] (not (neg? (name-compare b a)))) (partition 2 1 ks))))
+               (apply list (assoc (vec v) 3 (assoc (nth v 3) :kernel_table (vec (sort name-compare ks)))))
+               v)))})
