@@ -34,10 +34,15 @@ numbers are alliin's.
 | `INSTRUMENTS.md` | each analysis tool of alliin's harness and the ways each silently lied |
 | `DIALECT.md` | the design (2026-08-31..09-02): one form per bytecode shape, canonicalisation first, an asm tier, the "lift" measure; the ambiguity inventory. The precursor of Java forms and of the crop's two routes |
 | `CANON.md` | the canonicalisation process, its waves, its tracker and its refusals |
-| `ambiguity.py` | alliin's `test/ambiguity.py`, unchanged: the 32 source-form pairs and how they were judged. |
+| `ambiguity.py` | alliin's `test/ambiguity.py`, unchanged: the 32 source-form pairs and how they were judged. As data: `test/jvm/alliin/ambiguity.edn` |
 | `tables/` | 138 per-cause censuses of a population at a date (2026-09-06..09-14), as an agent left each |
 | `parked/` | five refused patches and a probe script (`directcmp.sh`), kept by alliin for what they showed |
 | `filter-repo/` | alliin's `.git/filter-repo/` (local, never on GitHub): `commit-map` maps the history before the rewrite of 2026-09-14 13:14 to after it (the docs cite old hashes such as `2c558dc6`, `9d524ebf`, `981c78b6`), `ref-map`, `first-changed-commits`, `changed-refs`, `already_ran`, `suboptimal-issues` |
+
+Beside it in `test/jvm/alliin/`: `ambiguity.edn` (the pairs and alliin's verdicts), `repros/` (the
+known `DomHelper.parseGraph` failures, fixtures for negative controls), `corpus/` and `corpus.edn` (the
+corpora's definitions and tracked baselines), `results.edn` (alliin's recorded numbers, each with its
+line).
 
 Not kept from alliin's tree, by the user's decision of 2026-12-08: `src/alliin.recompiler` (javac,
 GPLv2 with the Classpath Exception, its packages renamed: javac on Arbace is the same compiler) and
