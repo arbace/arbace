@@ -763,12 +763,12 @@
 (defn- convert-atomic-read! [f]
   (let [[alloca-ip _] (find-alloc-insert-points!)
         [x v] (l/operand-values f)]
-    (cfg/restore-ip! (ompb/create-atomic-read! x (l/ltype (l/attr f :element_type)) v (atomic-ordering f)))))
+    (cfg/restore-ip! (ompb/create-atomic-read! alloca-ip x (l/ltype (l/attr f :element_type)) v (atomic-ordering f)))))
 
 (defn- convert-atomic-write! [f]
-  (let [_ (find-alloc-insert-points!)
+  (let [[alloca-ip _] (find-alloc-insert-points!)
         [x e] (l/operand-values f)]
-    (cfg/restore-ip! (ompb/create-atomic-write! x (:t e) e (atomic-ordering f)))))
+    (cfg/restore-ip! (ompb/create-atomic-write! alloca-ip x (:t e) e (atomic-ordering f)))))
 
 (defn- convert-atomic-update! [f]
   (let [[op x-binop? e] (update-binop f)
@@ -792,6 +792,96 @@
         upd (if wr (fn [_] (second (l/operand-values wr))) (update-fn u))
         [alloca-ip _] (find-alloc-insert-points!)]
     (cfg/restore-ip! (ompb/create-atomic-capture! alloca-ip x xt v e (atomic-ordering f) op upd (some? u) postfix? x-binop?))))
+
+(def ^:private compare-pattern-ops #{"llvm.icmp" "llvm.fcmp" "llvm.select" "llvm.and" "llvm.or"})
+
+(defn- convert-atomic-compare!
+  "convertOmpAtomicCompare: the region's ops that are not the compare pattern's (icmp, fcmp, select, and, or) and use only mapped
+  values translated first; e from the compare (a complex's: an and of two fcmps of extractvalues of x and of e, done here by
+  allocas cmplx.e and cmplx.d, their integers' cmpxchg and the flush), d from the select's true value or the yield; then
+  createAtomicCompare (HandleFPNegZero set)."
+  [f]
+  (let [b (first (l/region-blocks (first (l/op-regions f))))
+        [arg arg-t] (first (l/mlir-block-args b))
+        xt (l/ltype arg-t)
+        x (first (l/operand-values f))
+        ao (atomic-ordering f)
+        ops (vec (l/mlir-block-ops b))
+        body (pop ops)
+        ^java.util.HashMap vals l/*vals*
+        mapped? (fn [v] (some? (.get vals v)))
+        def-of (into {} (for [o ops r (l/op-results o)] [r o]))
+        _ (doseq [o body]
+            (when (and (not (compare-pattern-ops (l/op-name o))) (every? mapped? (l/op-operands o)))
+              (l/convert-op! o)))
+        materialize (fn [v]
+                      (or (.get vals v)
+                          (when-let [o (def-of v)]
+                            (when (= "llvm.load" (l/op-name o))
+                              (let [p (.get vals (first (l/op-operands o)))]
+                                (when p (ompb/load! (l/ltype (first (l/op-result-types o))) p nil)))))))
+        agg (fn [v] (let [o (def-of v)] (when (and o (= "llvm.extractvalue" (l/op-name o))) (first (l/op-operands o)))))
+        select-d (fn [] (some (fn [o] (when (= "llvm.select" (l/op-name o)) [(materialize (nth (l/op-operands o) 1))])) ops))
+        yield-d (fn [] (let [ys (l/op-operands (peek ops))]
+                         (when (empty? ys) (fail "failed to extract desired value (d) from atomic compare region"))
+                         (materialize (first ys))))
+        complex (some (fn [o]
+                        (when (#{"llvm.and" "llvm.or"} (l/op-name o))
+                          (let [[l r] (map def-of (l/op-operands o))]
+                            (when (and l r (= "llvm.fcmp" (l/op-name l)) (= "llvm.fcmp" (l/op-name r)))
+                              (let [[a0 a1] (map agg (l/op-operands l))
+                                    x0? (= a0 arg) x1? (= a1 arg)]
+                                (when (or x0? x1?)
+                                  (when-let [ea (if x0? a1 a0)]
+                                    (when (= "llvm.or" (l/op-name o))
+                                      (fail "unsupported comparison predicate (NE) for complex atomic compare"))
+                                    {:e (materialize ea)})))))))
+                      ops)]
+    (if complex
+      (let [d (or (first (select-d)) (yield-d))
+            bits (* 8 (ir/store-size xt))
+            it (symbol (str "i" bits))
+            al (max (ir/abi-align xt) (ir/abi-align it))
+            as (ompb/alloca-as)
+            mk (fn [nm] (l/emit! {:t (ompb/ptr-of as) :name nm :alloca {:t xt :align al}
+                                  :form (fn [_] (apply list 'alloca xt :align al (when (pos? as) [:addrspace as])))}))
+            ea (mk "cmplx.e")
+            da (mk "cmplx.d")
+            st (fn [v p] (l/emit! {:t 'void :void? true :form (fn [w] (list 'store (l/tv w v) (l/tv w p) :align al))}))
+            ld (fn [p nm] (l/emit! {:t it :name nm :form (fn [w] (list 'load it (l/tv w p) :align al))}))
+            _ (st (:e complex) ea)
+            ei (ld ea "cmplx.e.int")
+            _ (st d da)
+            di (ld da "cmplx.d.int")
+            fo ({:release :monotonic :monotonic :monotonic :acq_rel :acquire :acquire :acquire :seq_cst :seq_cst} ao)
+            weak? (l/flag? f :weak)]
+        (l/emit! {:t (list 'struct it 'i1)
+                  :form (fn [w] (apply list 'cmpxchg (l/tv w x) (l/tv w ei) (l/tv w di) ao fo
+                                       (concat (when weak? [:weak true]) [:align al])))})
+        (when (#{:release :acq_rel :seq_cst} ao) (ompb/create-flush!)))
+      (let [st (volatile! {:op :eq :signed? false :xb? false :e nil :d nil})]
+        (doseq [o ops]
+          (case (l/op-name o)
+            "llvm.icmp" (let [p (l/icmp-preds (long (l/int-value (l/attr o :predicate))))
+                              cop (case p "eq" :eq ("slt" "ult") :min ("sgt" "ugt") :max
+                                    (fail "unsupported comparison predicate in atomic compare"))
+                              [o0 o1] (l/op-operands o)
+                              xb? (= o0 arg)]
+                          (vswap! st assoc :op cop :signed? (contains? #{"slt" "sgt" "sle" "sge"} p) :xb? xb?
+                                  :e (materialize (if xb? o1 o0))))
+            "llvm.fcmp" (let [p (l/fcmp-preds (long (l/int-value (l/attr o :predicate))))
+                              cop (case p ("oeq" "ueq") :eq ("olt" "ult") :min ("ogt" "ugt") :max
+                                    (fail "unsupported comparison predicate in atomic compare"))
+                              [o0 o1] (l/op-operands o)
+                              xb? (= o0 arg)]
+                          (vswap! st assoc :op cop :xb? xb? :e (materialize (if xb? o1 o0))))
+            "llvm.select" (when-not (:d @st) (vswap! st assoc :d (materialize (nth (l/op-operands o) 1))))
+            nil))
+        (let [{:keys [op signed? xb? e d]} @st
+              d (or d (first (select-d)))]
+          (when-not e (fail "failed to extract expected value (e) from atomic compare region"))
+          (let [d (or d (yield-d))]
+            (cfg/restore-ip! (ompb/create-atomic-compare! x xt e d ao op xb? signed? (l/flag? f :weak)))))))))
 
 (def ^:private no-op-ops
   "convertOperation's ops that translate to nothing: their owners use them."
@@ -833,6 +923,7 @@
         "omp.atomic.write" (convert-atomic-write! f)
         "omp.atomic.update" (convert-atomic-update! f)
         "omp.atomic.capture" (convert-atomic-capture! f)
+        "omp.atomic.compare" (convert-atomic-compare! f)
         "omp.single" (convert-single! f)
         "omp.scope" (convert-scope! f)
         "omp.sections" (convert-sections! f)

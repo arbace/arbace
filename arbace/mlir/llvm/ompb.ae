@@ -1482,8 +1482,63 @@
         (ir/fp-type? t) (symbol (str "i" (ir/size-in-bits t)))
         :else (orefuse (str "an atomic operation on " (pr-str t) " (OpenMPIRBuilder's integer of its scalar size)"))))
 
-(defn- check-atomic-type! [t what]
-  (when (ir/struct-type? t) (orefuse (str "an atomic " what " of a struct (AtomicInfo's __atomic libcalls, O4b)"))))
+(defn- erased-name!
+  "An instruction named `nm` created, then erased (eraseFromParent): its name taken from the function's table and given back
+  (the table's LastUnique counter moved as the name made it)."
+  [nm]
+  (let [o (Object.)] (l/set-name! l/*fn* o nm) (l/set-name! l/*fn* o "")))
+
+(def ^:private c-abi
+  "AtomicInfo's toCABI: the C ABI's memory order of an ordering."
+  {:monotonic 0 :unordered 0 :acquire 2 :release 3 :acq_rel 4 :seq_cst 5})
+
+(defn- size-t [n] (ir/c-int 'i64 n))
+
+(defn- libcall!
+  "getOrInsertFunction(name, ret(args' types), attrs) and its call: the declaration made with `attrs` when the module has none."
+  [nm ret args attrs]
+  (let [new? (not (some #(= nm (:name @%)) (:functions @l/*m*)))
+        params (mapv :t args)
+        r (l/call-function! nm ret params args)]
+    (when (and new? (seq attrs))
+      (when-let [f (first (filter #(= nm (:name @%)) (:functions @l/*m*)))]
+        (swap! f assoc :fn-attrs (ir/attr-sort attrs))))
+    r))
+
+(defn- atomic-load-libcall!
+  "AtomicInfo::EmitAtomicLoadLibcall: __atomic_load(size, x, temp, order) into Xatomic.temp.load (an alloca at the alloca point,
+  the preferred alignment of the integer of its size; the builder's point saved and restored, as restoreIP sets the location),
+  then the load of the temporary. [value temp]."
+  [alloca-ip x xt ao]
+  (let [n (ir/store-size xt)
+        al (ir/pref-align (symbol (str "i" (* 8 n))))
+        cur (cfg/ip)
+        _ (cfg/restore-ip! alloca-ip)
+        as (alloca-as)
+        tmp (l/emit! {:t (ptr-of as) :name (str (value-name x) "atomic.temp.load") :alloca {:t xt :align al}
+                      :form (fn [_] (apply list 'alloca xt :align al (when (pos? as) [:addrspace as])))})
+        _ (cfg/restore-ip! cur)]
+    (libcall! "__atomic_load" 'void [(size-t n) x tmp (ir/c-int 'i32 (c-abi ao))] [])
+    [(l/emit! {:t xt :form (fn [w] (list 'load xt (l/tv w tmp) :align al))}) tmp]))
+
+(defn- atomic-store-libcall!
+  "AtomicInfo::EmitAtomicStoreLibcall: the value stored into an alloca at the alloca point, __atomic_store(size, x, it, order)."
+  [alloca-ip x xt v ao]
+  (let [n (ir/store-size xt)
+        cur (cfg/ip)
+        _ (cfg/restore-ip! alloca-ip)
+        tmp (alloca! (:t v) nil)
+        _ (cfg/restore-ip! cur)]
+    (store! v tmp)
+    (libcall! "__atomic_store" 'void [(size-t n) x tmp (ir/c-int 'i32 (c-abi ao))] [])))
+
+(defn- atomic-cmpxchg-libcall!
+  "AtomicInfo::EmitAtomicCompareExchangeLibcall: __atomic_compare_exchange(size, x, expected, desired, success, failure), its
+  declaration nounwind willreturn. The i1."
+  [x xt expected desired ao fo]
+  (libcall! "__atomic_compare_exchange" 'i1
+            [(size-t (ir/store-size xt)) x expected desired (ir/c-int 'i32 (c-abi ao)) (ir/c-int 'i32 (c-abi fo))]
+            [:nounwind :willreturn]))
 
 (defn- flush-after-atomic!
   "checkAndEmitFlushAfterAtomic: a flush (emitFlush: the location's ident, at the builder) after an acquiring read, a releasing
@@ -1497,27 +1552,28 @@
 
 (defn create-atomic-read!
   "createAtomicRead: an atomic load of x (an integer type's own, else its integer of the same size, then bitcast), the flush, the
-  store into v."
-  [x xt v ao]
-  (check-atomic-type! xt "read")
+  store into v. A struct's by __atomic_load (AtomicInfo's libcall)."
+  [alloca-ip x xt v ao]
   (let [dl l/*cur-loc*
-        xr (if (ir/int-width xt)
-             (atomic-load! xt x ao "omp.atomic.read")
-             (let [ld (atomic-load! (scalar-int-type xt) x ao "omp.atomic.load")]
-               (named-cast! 'bitcast ld xt "atomic.flt.cast")))]
+        xr (cond
+             (ir/int-width xt) (atomic-load! xt x ao "omp.atomic.read")
+             (ir/struct-type? xt) (do (erased-name! "omp.atomic.read")
+                                      (first (atomic-load-libcall! alloca-ip x xt ao)))
+             :else (let [ld (atomic-load! (scalar-int-type xt) x ao "omp.atomic.load")]
+                     (named-cast! 'bitcast ld xt "atomic.flt.cast")))]
     (flush-after-atomic! dl ao :read)
     (store! xr v)
     (cfg/ip)))
 
 (defn create-atomic-write!
   "createAtomicWrite: an atomic store of the expression into x (bitcast to the integer of its size when not an integer), the
-  flush."
-  [x xt e ao]
-  (check-atomic-type! xt "write")
+  flush. A struct's by __atomic_store (AtomicInfo's libcall)."
+  [alloca-ip x xt e ao]
   (let [dl l/*cur-loc*]
-    (if (ir/int-width xt)
-      (atomic-store! e x ao)
-      (atomic-store! (named-cast! 'bitcast e (scalar-int-type xt) "atomic.src.int.cast") x ao))
+    (cond
+      (ir/int-width xt) (atomic-store! e x ao)
+      (ir/struct-type? xt) (do (erased-name! "omp.atomic.read") (atomic-store-libcall! alloca-ip x xt e ao))
+      :else (atomic-store! (named-cast! 'bitcast e (scalar-int-type xt) "atomic.src.int.cast") x ao))
     (flush-after-atomic! dl ao :write)
     (cfg/ip)))
 
@@ -1536,28 +1592,66 @@
     :xor (bin! 'xor a b nil [])
     (fail "Unsupported atomic update operation")))
 
+(defn- split-for-loop!
+  "emitAtomicUpdate's split: the block's terminator (a new unreachable when it has none) moved into X.atomic.exit, then the
+  block's new branch into X.atomic.cont, whose branch is erased. [cur exit cont cur-ti]."
+  [fnrec xname]
+  (let [cur l/*insert*
+        cur-ti (or (cfg/terminator cur) (cfg/emit-unreachable!))
+        exit (cfg/split-block! fnrec cur (:id cur-ti) (str xname ".atomic.exit"))
+        cont (cfg/split-block! fnrec cur (cfg/term-id cur) (str xname ".atomic.cont"))]
+    (cfg/erase! cont (cfg/term-id cont))
+    [cur exit cont cur-ti]))
+
+(defn- after-loop!
+  "The point after the loop: when X.atomic.exit's terminator is an unreachable, it is erased and the point is the block's end;
+  else before its terminator."
+  [exit cur-ti]
+  (if (= 'unreachable (:head (cfg/inst-info (cfg/terminator exit))))
+    (do (cfg/erase! exit (:id cur-ti)) (cfg/set-ip-end! exit))
+    (cfg/restore-ip! [exit (cfg/term-id exit)])))
+
 (defn emit-atomic-update!
-  "emitAtomicUpdate (not a struct): an atomicrmw for add, and, nand, or, xor, xchg (sub when x is the left operand) of an integer
-  (its result, and the operation done again: [old new]); else a compare-exchange loop: the atomic load X.atomic.load, the block
+  "emitAtomicUpdate: an atomicrmw for add, and, nand, or, xor, xchg (sub when x is the left operand) of an integer (its result,
+  and the operation done again: [old new]); a struct's loop by AtomicInfo's libcalls (__atomic_load into a temporary, the phi of
+  the struct, the update, __atomic_compare_exchange); else a compare-exchange loop: the atomic load X.atomic.load, the block
   split into X.atomic.cont (the loop: a phi of the old value, the update callback, stored to Xx.new.val at the alloca point, a
   cmpxchg) and X.atomic.exit. [old new]."
   [alloca-ip x xt e ao op update x-binop?]
   (when (str/starts-with? (arch) "amdgcn") (orefuse "an atomic update on AMDGPU (its atomicrmw metadata)"))
-  (if (and (ir/int-width xt) (or (#{:add :and :nand :or :xor :xchg} op) (and (= op :sub) x-binop?)))
+  (cond
+    (and (ir/int-width xt) (or (#{:add :and :nand :or :xor :xchg} op) (and (= op :sub) x-binop?)))
     (let [r (l/emit! {:t (:t e)
                       :form (fn [w] (list 'atomicrmw (symbol (name op)) (l/tv w x) (l/tv w e) ao :align (ir/store-size (:t e))))})]
       [r (if (= op :xchg) r (rmw-as-instruction! r e op))])
+
+    (ir/struct-type? xt)
+    (let [fnrec l/*fn*
+          xname (value-name x)
+          ;; OldVal, the atomic load X.atomic.load, erased at the end: its name taken and given back
+          _ (erased-name! (str xname ".atomic.load"))
+          [ld tmp] (atomic-load-libcall! alloca-ip x xt ao)
+          [cur exit cont cur-ti] (split-for-loop! fnrec xname)
+          _ (cfg/restore-ip! alloca-ip)
+          nv (alloca! xt (str xname "x.new.val"))
+          _ (cfg/set-ip-end! cont)
+          [phi ^java.util.ArrayList incoming] (phi! xt nil)
+          _ (.add incoming [ld cur])
+          upd (update phi)
+          _ (store! upd nv)
+          ok (atomic-cmpxchg-libcall! x xt tmp nv ao (failure-ordering ao))
+          again (load! xt tmp nil)]
+      (.add incoming [again l/*insert*])
+      (cfg/emit-condbr! ok exit cont)
+      (after-loop! exit cur-ti)
+      [phi upd])
+
+    :else
     (let [fnrec l/*fn*
           xname (value-name x)
           it (scalar-int-type xt)
           old (atomic-load! it x (get load-ordering ao ao) (str xname ".atomic.load"))
-          cur l/*insert*
-          t (cfg/terminator cur)
-          made? (nil? t)
-          cur-ti (or t (cfg/emit-unreachable!))
-          exit (cfg/split-block! fnrec cur (:id cur-ti) (str xname ".atomic.exit"))
-          cont (cfg/split-block! fnrec cur (cfg/term-id cur) (str xname ".atomic.cont"))
-          _ (cfg/erase! cont (cfg/term-id cont))
+          [cur exit cont cur-ti] (split-for-loop! fnrec xname)
           _ (cfg/restore-ip! alloca-ip)
           nv (alloca! xt (str xname "x.new.val"))
           _ (cfg/set-ip-end! cont)
@@ -1573,15 +1667,12 @@
           ok (l/extract-value! res [1] 'i1)]
       (.add incoming [prev l/*insert*])
       (cfg/emit-condbr! ok exit cont)
-      (if made?
-        (do (cfg/erase! exit (:id cur-ti)) (cfg/set-ip-end! exit))
-        (cfg/restore-ip! [exit (cfg/term-id exit)]))
+      (after-loop! exit cur-ti)
       [oldx upd])))
 
 (defn create-atomic-update!
   "createAtomicUpdate: emitAtomicUpdate, the flush."
   [alloca-ip x xt e ao op update x-binop?]
-  (check-atomic-type! xt "update")
   (let [dl l/*cur-loc*]
     (emit-atomic-update! alloca-ip x xt e ao op update x-binop?)
     (flush-after-atomic! dl ao :update)
@@ -1591,9 +1682,88 @@
   "createAtomicCapture: emitAtomicUpdate with the operation (xchg when the capture writes), the old (postfix) or new value stored
   into v, the flush."
   [alloca-ip x xt v e ao op update update-expr? postfix? x-binop?]
-  (check-atomic-type! xt "capture")
   (let [dl l/*cur-loc*
         [old new] (emit-atomic-update! alloca-ip x xt e ao (if update-expr? op :xchg) update x-binop?)]
     (store! (if postfix? old new) v)
     (flush-after-atomic! dl ao :capture)
+    (cfg/ip)))
+
+(defn- fcmp! "IRBuilder::CreateFCmp without fast-math flags (two constants refused: the folder's)." [p a b nm]
+  (when (and (ir/constant? a) (ir/constant? b)) (orefuse "an atomic compare's fcmp of two constants (the constant folder)"))
+  (l/emit! {:t 'i1 :name nm :form (fn [w] (list 'fcmp (keyword p) (:t a) ((:v w) a) ((:v w) b)))}))
+
+(defn- cmpxchg! [x c nv ao fo weak? al]
+  (l/emit! {:t (list 'struct (:t nv) 'i1)
+            :form (fn [w] (apply list 'cmpxchg (l/tv w x) (l/tv w c) (l/tv w nv) ao fo
+                                 (concat (when weak? [:weak true]) [:align al])))}))
+
+(defn create-atomic-compare!
+  "createAtomicCompare without v and r (MLIR's): for == an integer's cmpxchg (a floating point's under HandleFPNegZero: E and D
+  bitcast, x loaded, the NaN and the zeros sent to blocks of their own X.atomic.nan, .notnan, .zero, .normal before
+  X.atomic.exit, the old value and the success merged by phis, the old value bitcast back); for min and max an atomicrmw of the
+  operation reversed when x is the left operand; the flush."
+  [x xt e d ao op x-binop? signed? weak?]
+  (let [dl l/*cur-loc*
+        fo (failure-ordering ao)
+        int? (some? (ir/int-width (:t e)))]
+    (if (= op :eq)
+      (if-not int?
+        (let [fnrec l/*fn*
+              xname (value-name x)
+              it (scalar-int-type xt)
+              eb (named-cast! 'bitcast e it nil)
+              db (named-cast! 'bitcast d it nil)
+              xcur (atomic-load! it x :monotonic (str xname ".atomic.load"))
+              xfp (named-cast! 'bitcast xcur xt nil)
+              e-nan (fcmp! "uno" e e "atomic.e.isnan")
+              x-nan (fcmp! "uno" xfp xfp "atomic.x.isnan")
+              either (bin! 'or e-nan x-nan "atomic.either.nan" [])
+              cur l/*insert*
+              cur-ti (or (cfg/terminator cur) (l/emit! {:t 'void :void? true :form (fn [_] '(unreachable))}))
+              exit (cfg/split-block! fnrec cur (:id cur-ti) (str xname ".atomic.exit"))
+              nan-bb (cfg/create-block! fnrec (str xname ".atomic.nan") exit)
+              notnan-bb (cfg/create-block! fnrec (str xname ".atomic.notnan") exit)
+              zero-bb (cfg/create-block! fnrec (str xname ".atomic.zero") exit)
+              normal-bb (cfg/create-block! fnrec (str xname ".atomic.normal") exit)
+              _ (cfg/erase! cur (cfg/term-id cur))
+              _ (cfg/set-ip-end! cur)
+              _ (cfg/emit-condbr! either nan-bb notnan-bb)
+              _ (cfg/set-ip-end! nan-bb)
+              _ (cfg/emit-br! exit true)
+              _ (cfg/set-ip-end! notnan-bb)
+              zero (ir/c-fp xt 0)
+              x-zero (fcmp! "oeq" xfp zero (str xname ".atomic.xiszero"))
+              e-zero (fcmp! "oeq" e zero "atomic.e.iszero")
+              both (bin! 'and x-zero e-zero "atomic.both.zero" [])
+              _ (cfg/emit-condbr! both zero-bb normal-bb)
+              _ (cfg/set-ip-end! zero-bb)
+              rz (cmpxchg! x xcur db ao fo weak? (ir/store-size it))
+              old-z (l/extract-value! rz [0] it)
+              ok-z (l/extract-value! rz [1] 'i1)
+              _ (cfg/emit-br! exit true)
+              _ (cfg/set-ip-end! normal-bb)
+              rn (cmpxchg! x eb db ao fo weak? (ir/store-size it))
+              old-n (l/extract-value! rn [0] it)
+              ok-n (l/extract-value! rn [1] 'i1)
+              _ (cfg/emit-br! exit true)
+              _ (cfg/restore-ip! [exit (cfg/first-id exit)])
+              [old-phi ^java.util.ArrayList oi] (phi! it (str xname ".atomic.old"))
+              _ (doto oi (.add [xcur nan-bb]) (.add [old-z zero-bb]) (.add [old-n normal-bb]))
+              [ok-phi ^java.util.ArrayList si] (phi! 'i1 (str xname ".atomic.ok"))
+              _ (doto si (.add [(ir/c-int 'i1 0) nan-bb]) (.add [ok-z zero-bb]) (.add [ok-n normal-bb]))]
+          (if (= 'unreachable (:head (cfg/inst-info (cfg/terminator exit))))
+            (do (cfg/erase! exit (:id cur-ti)) (cfg/set-ip-end! exit))
+            (cfg/restore-ip! [exit (cfg/first-non-phi-id exit)]))
+          (named-cast! 'bitcast old-phi xt (str xname ".atomic.old.fp")))
+        (cmpxchg! x e d ao fo weak? (ir/store-size (:t d))))
+      (let [new-op (if x-binop?
+                     (if int?
+                       (if signed? ({:max :min :min :max} op) ({:max :umin :min :umax} op))
+                       ({:max :fmin :min :fmax} op))
+                     (if int?
+                       (if signed? op ({:max :umax :min :umin} op))
+                       ({:max :fmax :min :fmin} op)))]
+        (l/emit! {:t (:t e)
+                  :form (fn [w] (list 'atomicrmw (symbol (name new-op)) (l/tv w x) (l/tv w e) ao :align (ir/store-size (:t e))))})))
+    (flush-after-atomic! dl ao :compare)
     (cfg/ip)))
