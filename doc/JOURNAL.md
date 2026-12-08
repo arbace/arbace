@@ -37177,3 +37177,7 @@ recorded as passes), 24 min wall: 1,174 of 1,179 pass, 5 `:not-arm64`, controls 
 safety rule's ENOEXEC probe (`bin/a64i go-check procs`): guard.sh and guard.txt ENOEXEC and never run; the control (procs itself,
 an arm64 executable) runs, its child's exit 7. (On an arm64 host there is no x86-64 binary to probe; the amd64 branch of the probe
 is not exercised here.) Not added to test/reap/cells.edn (the main host's).
+
+## 2026-12-08: asm-rv-1207 takes 625-na-audit and 623-a64i-goroot; a64i's goroot record joins arm64's eval cell
+
+Merged mac/625-na-audit (b3f797c9c, fast-forward: goexperiment.* tags in the goroot classes, `keyed-record-problem`, self-test controls) and mac/623-a64i-goroot (29faefd1d: a64i's $GOROOT/test record re-recorded on the M2, 1,174 of 1,179 pass, 5 :not-arm64; budget.edn; 14 :speed rows removed from known.edn), no conflicts. By the user's decision (RVS102 (a), 2026-12-07) arm64 stayed at 100%, so test/reap/cells.edn's asm-arm64 :eval gained the goroot source (as riscv64's), with a control rule in test/crops/crops.edn (a64i-goroot/controls.txt). arm64 eval: 560 pass before, 1,734 pass + 5 na after. Records re-recorded (reap 60 of 60, 0 problems; crops-score self-test, judge --strict 0 problems; records-check, markers-check, gate/crops-test ok); asm-arm64 and asm-riscv64 1.0000 in all three scores, other crops unchanged.
