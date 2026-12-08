@@ -6,7 +6,8 @@
   - write: forms (an `.ae` from read, or MLIR text) as bytecode, at a version (0 to 6) and with a producer;
   - roundtrip: each `.mlirbc` of the corpus read, written back byte for byte, its generic print read again to the same
     forms and that text written to the same bytes;
-  - check: the RUN lines of test/Bytecode and Dialect/Builtin/Bytecode run as lit runs them, mlir-opt simulated by the
+  - check: the RUN lines of test/Bytecode, Dialect/Builtin/Bytecode and the LLVM dialect's --verify-roundtrip tests (L2)
+    run as lit runs them, mlir-opt simulated by the
     reader and writer and the canonical print, FileCheck by arbace.filecheck (each line's own verdict); and text written
     to bytecode and read back to equal forms (MLIR's identity: values by their definitions, attributes and types by their
     entries) over the samples, the bytecode tests' sections and the core tier.
@@ -15,6 +16,8 @@
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.apfloat :as fp]
+            [arbace.repr.mlir.bytecode-llvm :as bl]
             [arbace.repr.mlir.bytecode-io :as io]
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-read :as br]
@@ -361,7 +364,7 @@
 (defn mlir-opt
   "mlir-opt simulated for test/Bytecode's RUN lines: the input (bytecode by its magic, else MLIR text, split with
   -split-input-file) read, then written as bytecode (-emit-bytecode, -emit-bytecode-version, -emit-bytecode-producer,
-  -elide-resource-data-from-bytecode) or printed (opt-print), to -o's file or stdout. --verify-roundtrip: each section
+  -elide-resource-data-from-bytecode) or printed (opt-print), to -o's file or stdout. --verify-roundtrip: first each section
   written to bytecode and read back to its normal form. Returns {:exit :out BYTES :err TEXT :fs FS}, or {:unsupported OPT}."
   [args fs ^bytes stdin]
   (let [opts (keep (fn [^String a] (when (.startsWith a "-") (str/replace (first (str/split (str/replace-first a #"^--?" "") #"=")) "_" "-"))) args)
@@ -392,18 +395,20 @@
                                    (if (:forms r) r {:diag (text-diag fname r base)})))
                                secs)))
             results (mapv (fn [sec]
+                            ;; MlirOptMain.cpp's performActions: the round trip verified after the parse, then the output as
+                            ;; without it (L2: it printed nothing before, the RUN lines checked then not reading it)
+                            (let [v (when (and (not (:diag sec)) (has-flag? args "verify-roundtrip")) (verify-roundtrip (:forms sec)))]
                             (cond
                               (:diag sec) sec
-                              (has-flag? args "verify-roundtrip") (let [v (verify-roundtrip (:forms sec))]
-                                                                    (if (:ok v) {:text ""} {:diag (str fname ":0:0: error: " (:why v) "\n")}))
+                              (and v (not (:ok v))) {:diag (str fname ":0:0: error: " (:why v) "\n")}
                               ;; what mlir-opt holds in memory of a bytecode input: its use-list orders and its ranges; the
                               ;; version, the producer and the dialects' versions are the writer's config, not the input's
                               emit (let [w (write-bc (:forms sec) (when (bytecode? bs) (select-keys (:layer sec) [:uselists :ranges])) wopts)]
                                      (if (:bytes w) {:bytes (:bytes w)} {:diag (str "<stdin>:0:0: error: " (:error w) "\n")}))
-                              :else {:text (opt-print (:forms sec))}))
+                              :else {:text (opt-print (:forms sec))})))
                           sections)
             err (apply str (keep :diag results))
-            out (if (and emit (not (has-flag? args "verify-roundtrip")))
+            out (if emit
                   (let [b (java.io.ByteArrayOutputStream.)] (doseq [r results :when (:bytes r)] (.write b ^bytes (:bytes r) 0 (alength ^bytes (:bytes r)))) (.toByteArray b))
                   (latin1-bytes (str/join (str m/default-marker "\n") (keep :text results))))]
         (if (and o-val (empty? err))
@@ -508,7 +513,7 @@
                 :else (recur (rest ss) (:fs res)))))))))
 
 (defn run-file-rows
-  "The rows of one test file's RUN lines: [ID RESULT REASON], ID `run/FILE:LINE`."
+  "The rows of one test file's RUN lines: [ID RESULT REASON], ID `run/FILE:LINE`, the reason's paths relative to `root`."
   [^String root ^String f]
   (let [path (str root "/" f)
         text (m/slurp-latin1 path)]
@@ -521,11 +526,18 @@
                      (catch Throwable e {:exit 1 :reason (str "error: " (.getMessage e))}))
               row (cond (:unsupported r) [id :fail (str "unsupported: " (:unsupported r))]
                         (zero? (long (:exit r))) [id :pass ""]
-                        :else [id :fail (str (:reason r))])]
+                        ;; the pin's paths relative to its mlir/test (L2: the record the same on every checkout)
+                        :else [id :fail (str/replace (str (:reason r)) (str root "/") "")])]
           (recur (rest ls) (or (:fs r) fs) (conj out row)))))))
 
+(def llvm-run-files
+  "The LLVM dialect's tests whose RUN lines run the bytecode (`--verify-roundtrip`; L2, LLVMDialectBytecode.td's)."
+  ["Dialect/LLVMIR/alias.mlir" "Dialect/LLVMIR/bytecode.mlir" "Dialect/LLVMIR/debuginfo.mlir" "Dialect/LLVMIR/ifunc.mlir"
+   "Dialect/LLVMIR/indirectbr.mlir" "Dialect/LLVMIR/mmra.mlir" "Dialect/LLVMIR/ptr.mlir" "Dialect/LLVMIR/roundtrip.mlir"])
+
 (defn run-test-files
-  "The test files whose RUN lines the check runs: every `.mlir` under test/Bytecode and test/Dialect/Builtin/Bytecode."
+  "The test files whose RUN lines the check runs: every `.mlir` under test/Bytecode and test/Dialect/Builtin/Bytecode, and
+  the LLVM dialect's of `llvm-run-files`."
   [^String root]
   (let [out (java.util.ArrayList.)]
     (doseq [d ["Bytecode" "Dialect/Builtin/Bytecode"]]
@@ -534,7 +546,7 @@
                   (doseq [c (.listFiles f)] (walk c))
                   (when (.endsWith (.getName f) ".mlir") (.add out (rel root (.getPath f))))))]
         (walk (java.io.File. (str root "/" d)))))
-    (vec (sort out))))
+    (into (vec (sort out)) llvm-run-files)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; text written to bytecode and read back
@@ -606,8 +618,9 @@
 (def results-header
   (str ";; repr/mlir's bytecode level (bin/repr-mlir bytecode; doc/mlir/BYTECODE.md; ML7): one row a check, [ID RESULT REASON].\n"
        ";; mlirbc/FILE: the `.mlirbc` read, written back byte for byte, its generic print read again to the same forms and that\n"
-       ";; text written to the same bytes (bin/repr-mlir bytecode roundtrip). run/FILE:LINE: a RUN line of test/Bytecode or\n"
-       ";; test/Dialect/Builtin/Bytecode run as lit runs it, mlir-opt simulated by the reader, the writer and the canonical print,\n"
+       ";; text written to the same bytes (bin/repr-mlir bytecode roundtrip). run/FILE:LINE: a RUN line of test/Bytecode,\n"
+       ";; test/Dialect/Builtin/Bytecode or the LLVM dialect's --verify-roundtrip tests (arbace.repr.mlir.bytecode/llvm-run-files)\n"
+       ";; run as lit runs it, mlir-opt simulated by the reader, the writer and the canonical print,\n"
        ";; FileCheck by arbace.filecheck (the line's own verdict). text/CORPUS/FILE#N (text-vN/... at version N): the section's text\n"
        ";; written to bytecode and read back to the same normal form, and written again to the same bytes (bin/repr-mlir bytecode\n"
        ";; check). Classes in test/mlir/divergences-bytecode.edn. Written by `bin/repr-mlir bytecode roundtrip|check --record`.\n"
@@ -653,7 +666,8 @@
   reference file's bytes), :print (the subject's generic print read back, against the reference's forms), :text (the
   subject section's text written (at :version, default 6) and read back, against the reference section's normal form), :filecheck (the reference
   input through `not? mlir-opt FILE 2>&1 | FileCheck CHECK-FILE --check-prefix=P`: :same when it passes), :version (the
-  writer at :version: :same when it writes)."
+  writer at :version: :same when it writes), :run (the RUN lines of the test :test as the check runs them: :same when
+  every one passes). Any kind with :rounding runs with arbace.repr.mlir.apfloat/*rounding* bound to it."
   [^String root c]
   (case (:kind c)
     :bytes (let [r (read-bc (slurp-bytes (str root "/" (:subject c))) {:allow-unregistered true})
@@ -681,14 +695,18 @@
                  (if (and (not (:unsupported r)) (zero? (long (:exit r)))) :same :differs))
     :version (let [r (read-bc (slurp-bytes (str root "/" (:subject c))) {:allow-unregistered true})
                    w (write-bc (:forms r) (:layer r) {:version (:version c)})]
-               (if (:bytes w) :same :differs))))
+               (if (:bytes w) :same :differs))
+    :run (if (every? #(= :pass (second %)) (run-file-rows root (:test c))) :same :differs)))
 
 (defn run-controls
   "Each control (an ID starting `_control/`) must differ, each check (`_check/`) be the same: the lines and the failures."
   [^String root controls]
   (let [fails (java.util.ArrayList.) lines (java.util.ArrayList.)]
     (doseq [c controls]
-      (let [v (try (control-result root c) (catch Throwable e (keyword (str "error: " (.getMessage e)))))
+      (let [v (try (binding [fp/*rounding* (or (:rounding c) fp/*rounding*)
+                                     bl/*broken* (if (:broken c) #{(:broken c)} bl/*broken*)]
+                             (control-result root c))
+                   (catch Throwable e (keyword (str "error: " (.getMessage e)))))
             check (.startsWith ^String (:id c) "_check/")
             ok (if check (= v :same) (= v :differs))]
         (.add lines (str (if ok "" "FAIL: ") (if check "check " "control ") (:id c) ": " (name v)
@@ -770,7 +788,7 @@
                (doseq [[id r why] rows] (println (str id "\t" (name r) (when (seq why) (str "\t" why)))))
                (finish! rows {:record (flags "--record") :results results :classes classes :kinds ["run/"]
                               :root test-root
-                              :controls (filter #(= :filecheck (:kind %)) (read-edn controls-path))}))
+                              :controls (filter #(#{:filecheck :run} (:kind %)) (read-edn controls-path))}))
       "text" (let [;; the corpora: samples (test/mlir/*-samples.mlir), bytecode-tests (the RUN files' sections), core-tier (a list)
                    corpus (or (first files) "samples")
                    v (long (if (arg-val more "--version") (Long/parseLong (arg-val more "--version")) 6))

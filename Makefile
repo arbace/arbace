@@ -614,11 +614,11 @@ mlir-print-check-record: ## the parse-and-print files' lit verdicts recorded int
 
 ## MLIR's bytecode (ML7, doc/mlir/BYTECODE.md; bin/repr-mlir bytecode)
 .PHONY: mlir-bytecode-roundtrip mlir-bytecode-check mlir-bytecode-core mlir-bytecode-record mlir-bytecode-td
-mlir-bytecode-td: ## mlir/bytecode-builtin.edn regenerated from the pin's BuiltinDialectBytecode.td and compared byte for byte, with its negative control (bin/repr-mlir bytecode td)
+mlir-bytecode-td: ## mlir/bytecode-builtin.edn and mlir/bytecode-llvm.edn regenerated from the pin's BuiltinDialectBytecode.td and LLVMDialectBytecode.td and compared byte for byte, each with its negative control (bin/repr-mlir bytecode td)
 	bin/repr-mlir bytecode td
 mlir-bytecode-roundtrip: ## the 34 .mlirbc of the pin read, written back byte for byte, their generic print read again to the same forms, against test/mlir/bytecode-results.edn, its classes and controls (bin/repr-mlir bytecode roundtrip)
 	bin/repr-mlir bytecode roundtrip
-mlir-bytecode-check: ## the RUN lines of test/Bytecode and Dialect/Builtin/Bytecode simulated with FileCheck's verdicts, and the samples' and those tests' sections written to bytecode and read back (bin/repr-mlir bytecode check)
+mlir-bytecode-check: ## the RUN lines of test/Bytecode, Dialect/Builtin/Bytecode and the LLVM dialect's --verify-roundtrip tests simulated with FileCheck's verdicts, and the samples' and those tests' sections written to bytecode and read back (bin/repr-mlir bytecode check)
 	bin/repr-mlir bytecode check
 mlir-bytecode-core: ## the core tier's sections with no expected diagnostic written to bytecode and read back to the same forms, in seven processes (bin/repr-mlir bytecode check core-tier)
 	bin/repr-mlir bytecode check core-tier
