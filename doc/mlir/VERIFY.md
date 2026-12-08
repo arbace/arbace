@@ -210,6 +210,16 @@ old `:ods-invariants`: 198 pass, 25 `:refused`, 22 `:not-ported`, 13 `:op-verifi
 `:reader-diverges`, 237 `:ods-invariants`; here 693, 7 and 235 without the verifier's ODS half, 914, 3 and 10 with it.
 `bin/repr-mlir diag test`: 69 cases (the shared line's, the dotless op name's two, the dictionary's place's).
 
+On `mlir2-1208` 5ef230404 (E1d and N5, merged at `004a3a4db`; recorded at `5a92e9d98`, the plain run on it): expects 923 pass
+(10 with an op the ODS half refused), 949 fail, 135 refused, 23 custom, 693 left; valid 4,698 pass, 0 fail, 9 custom (513); 410 s,
+2.28 GB (record); 380 s, 2.25 GB (plain: ok, the 9 controls failing). Nine sections more pass, none less: `Dialect/LLVMIR/invalid.mlir#89`, `#90`, `#92`-`#95` (`:refused`
+before: E1d's `nvvm.mma.sync` verifier gives MLIR's message, K's predicates still refused out of tier),
+`Target/LLVMIR/nvvmir-invalid.mlir#79`, `Target/LLVMIR/openmp-llvm-invalid.mlir#5`, `#6` (`:left` before: E1d's verifiers).
+The classes: 756 not-ported, 693 left-to-passes, 178 op-verifier, 135 ods-refused, 32 custom-not-ported, 10 ods-invariants, 3
+reader-diverges, 2 verifier-self-test; the 268 as above. K's check re-recorded there at `4099f4c6d` (B2/clean 711 → 713, B2/unread
+12 → 10; A unchanged, 0 false positives), and the preds cases (the pool follows read-results.edn's re-record at E1d: 150 leaves
+take other values, none names an undefined alias; `preds test` at its record).
+
 K's check on the merged tree (re-recorded at `3cb1dbbb9`; 88 s, 1.57 GB): A 236 match, 67 refused, 15 unread, 2 wrong-line;
 false positives 0; its control failing; against the head's record the move of `37106678e` again (C/none 1,441 → 1,439, N/clean
 58 → 60: `IR/diagnostic-handler-verify-regex.mlir#0`, `#1` under diag's matcher). K's preds picker (`find-cases`) takes a value
@@ -349,7 +359,7 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
 
 ## What is left
 
-- K's refusals (141 sections of `:ods-refused`): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
+- K's refusals (135 sections of `:ods-refused` at 5ef230404): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
   transform, gpu, xevm, rocdl), K's to extend (633-K10); the predicates' helpers that emit their own errors
   (`Dialect/Bufferization/invalid.mlir#18`-`#23`: `verifyCompatibleBufferType`'s `shapes do not match`, BufferizationDialect.cpp:42-60).
 - A type's generated verifier (`IR/test-verifiers-type.mlir#6`, `#9`, `#12`, F's) and an interface's verifier with ODS's words
@@ -359,5 +369,5 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
   `#5` (`custom op 'linalg.elementwise' unable to parse elemwise op` after the region's error: `:mlir/more`) and
   `Dialect/Linalg/invalid.mlir#181` (the warning at an unknown place before `Cannot build binary Linalg operation`).
 - The asm result names in `block with no terminator, has OP` (DECISION 633-M5).
-- The custom ops the reader has no port of (32 sections `:custom` after D3); a pass or translation section's diagnostics (696
-  `:left`, ML7).
+- The custom ops the reader has no port of (32 sections `:custom` after D3); a pass or translation section's diagnostics (693
+  `:left` at 5ef230404, ML7).
