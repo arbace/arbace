@@ -92,3 +92,16 @@ See "Log" at the end, newest last.
   RF11_GOMEMLIMIT 16GiB, GOGC 200, RF11_PROCS 12, RF11_BATCH 1). After the build: the same with `comp` (RF_EXE=compiled), then
   `.tmp/val/cmp.sh SAMPLE` (every file of the two work dirs byte for byte; a file that differs again with each run's work path
   replaced). .tmp/val/ is scratch (gitignored); copy it before removing the worktree.
+- 08:50 UTC (the coordinator): both queued jobs withdrawn (their heavy-lock waiters killed by PID, before admission): a base build at
+  this branch's key would cost 26 GiB and 28 GB of disk the milestone path needs. Merged `jb5-host-1208` (fe751bc2e, the milestone
+  line: next + 622 + RISC-V) into the branch (928735935; doc/JOURNAL.md's conflict: both sides' entries kept, this branch's first; the
+  merge changes no file of arbace/rust or arbace/repr/rust, only bin/rust-front's and front-records.bash's lines from jb5). Checks:
+  `bin/arbace-go --gate-key` (ARBACE_HOST_EXE unset) = 321c57ec093123cef791..., jb5-host-1208's; arbace_aot_key d2b9e199d930... and
+  arbace_runtime_key 1f8fd557855f... equal to jb5-host-1208's worktree's, so program_base takes the gate's build
+  /root/arbace/.tmp/gate-exe/321c57ec093123cef791/amd64 (its aot.key must read d2b9e199d930...) once 622's gate build publishes it;
+  gate-key-crops-test PASS; stage 0 without ARBACE_HOST_EXE is the main checkout's, hard-linked (bin/seed --link), and `bin/jrt overlay`
+  works with it. ARBACE_HOST_EXE must stay unset for exe-build: gate_key hashes its bytes, so program_base would miss the gate's build.
+- Phase 2 now: `.tmp/queue-after-gate.sh` (RF_EXE_MEM_GIB=24) waits for `gate-build rc=0` in jb5-host-1208's .tmp/gate-build.log,
+  then, with at least 35 GB of disk free, runs `HEAVY_MEM_GIB=24 /root/arbace/bin/heavy-lock bin/rust-front exe-build` (unset
+  ARBACE_HOST_EXE, ARBACE_GOCACHE_TRIM_DRY=1); its decisions in .tmp/queue-after-gate.out. Then phase 3: `.tmp/val/eval-all.sh` and the
+  same with comp, under heavy-lock (HEAVY_MEM_GIB=18), then `.tmp/val/cmp.sh SAMPLE`.
