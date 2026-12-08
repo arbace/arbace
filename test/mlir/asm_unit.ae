@@ -6,6 +6,8 @@
   the negative controls (GTS81 (a)): each must fail, else the verb fails."
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.print :as pr]))
 
@@ -88,13 +90,28 @@
 (defn- body-parse "asmunit.body {...}  (a region always printed)" [p st] (asm/add-region! st (asm/parse-region p [])))
 (defn- body-print [q op] (asm/print-string q " ") (asm/print-region q (first (asm/op-regions op))))
 
+(defn- pretty-parse
+  "asmunit.pretty %a, %b start NAME end : TYPE (the inner op's full name kept as the attribute `inner`), else the generic
+  form's tail after the name: test/lib's PrettyPrintedRegionOp::parse's two OpAsmParser calls (queue 633 D3)"
+  [p st]
+  (let [os (asm/parse-operand-list p)]
+    (if (asm/parse-optional-keyword p "start")
+      (let [n (asm/parse-custom-operation-name p)]
+        (asm/parse-keyword p "end")
+        (let [t (asm/parse-colon-type p)]
+          (asm/add-attribute! st "inner" n)
+          (asm/resolve-operands p os (second t) st)
+          (asm/add-types! st (nth t 2))))
+      (asm/parse-generic-operation-after-op-name p st os))))
+
 (defn register-toys! []
   (asm/register-op! "asmunit.toy" {:parse toy-parse :print toy-print})
   (asm/register-op! "asmunit.loop" {:parse loop-parse :print loop-print :default-dialect "asmunit"})
   (asm/register-op! "asmunit.end" {:parse (fn [p st] nil) :print (fn [q op] nil)})
   (asm/register-op! "asmunit.br" {:parse br-parse :print br-print})
   (asm/register-op! "asmunit.decl" {:parse decl-parse :print decl-print})
-  (asm/register-op! "asmunit.body" {:parse body-parse :print body-print}))
+  (asm/register-op! "asmunit.body" {:parse body-parse :print body-print})
+  (asm/register-op! "asmunit.pretty" {:parse pretty-parse :print (fn [q op] nil)}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the parser functions: [label TEXT (fn [p] value) expected]
@@ -180,6 +197,112 @@
    ["empty region printed" "asmunit.body {}\nasmunit.body {\n}\n"
     '[(op [] asmunit.body [] :regions [(region)] :type (fn [] [])) (op [] asmunit.body [] :regions [(region)] :type (fn [] []))]]])
 
+;; queue 633 D3: what the reader gives where MLIR's parser stops, read as M's check reads it (g/parse-section):
+;; [label TEXT allow-unregistered? {:msg SUBSTRING :line L :col C :notes [[AT MSG]...] :more [[AT MSG]...]}], each key
+;; given compared (:notes and :more whole, absent ones nil)
+(def d3-error-cases
+  [["Parser::emitError at the end steps back one character" "// x\n{-#\n\n" true
+    {:msg "expected identifier key in file metadata dictionary" :line 3 :col 1 :notes nil :more nil}]
+   ["emitWrongTokenError backs up over blank and comment lines" "\"foo\"() : () -> (i32\n  // c\n\n\"bar\"() : () -> ()\n" true
+    {:line 1 :col 21}]
+   ["emitWrongTokenError at the end of the text" "\"foo\"() : () -> (i32\n" true {:line 1 :col 21}]
+   ["successors in non-terminator at the `[`" "\"arith.addi\"(%a, %b)[^bb1] : () -> ()\n" true
+    {:msg "successors in non-terminator" :line 1 :col 21}]
+   ["OpaqueAttr::verify without -allow-unregistered-dialect" "#attr = #unregistered_dialect.attribute\n" false
+    {:msg "#\"unregistered_dialect\"<\"attribute\"> : 'none' attribute created with unregistered dialect" :line 1 :col 31}]
+   ["OpaqueType::verify without -allow-unregistered-dialect" "!type = !unregistered_dialect<\"type\">\n" false
+    {:msg "`!\"unregistered_dialect\"<\"\"type\"\">` type created with unregistered dialect" :line 1 :col 9}]
+   ["a decimal literal for a float, with its note" "\"foo\"() {bar = 1 : f32} : () -> ()\n" true
+    {:msg "unexpected decimal integer literal for a floating point value" :line 1 :col 16
+     :notes [[15 "add a trailing dot to make the literal a float"]]}]
+   ["the lexer's error first" "func.func @0() {\n  return\n}\n" true
+    {:msg "@ identifier expected to start with letter or '_'" :line 1 :col 12}]
+   ["a type-first dense literal's element of another kind" "\"t\"() {a = dense<tensor<3xi32> : [\"foo\"]>} : () -> ()\n" true
+    {:msg "incompatible attribute for element type" :line 1 :col 40}]
+   ["a type-first dense literal's dynamic shape" "\"t\"() {a = dense<tensor<?xi32> : [1 : i32]>} : () -> ()\n" true
+    {:msg "dense elements type must have static shape" :line 1 :col 18}]
+   ["a type-first dense literal's type not shaped" "\"t\"() {a = dense<i32 : [1 : i32]>} : () -> ()\n" true
+    {:msg "expected a shaped type for dense elements" :line 1 :col 18}]
+   ["sparse values not 1-d" "\"t\"() {a = sparse<[[0, 0, 0]], [[-2.0]]> : vector<1x1x1xf16>} : () -> ()\n" true
+    {:msg "expected 1-d tensor for sparse element values" :line 1 :col 12}]
+   ["a sparse index outside the shape" "\"t\"() {a = sparse<1, 10> : tensor<1x1xi16>} : () -> ()\n" true
+    {:msg "sparse index #0 is not contained within the value shape, with index=[1, 1], and type='tensor<1x1xi16>'" :line 1 :col 12}]
+   ["a format's typed attribute" "llvm.mlir.addressof \"foo\" : i64 : !llvm.ptr\n" true
+    {:msg "custom op 'llvm.mlir.addressof' invalid kind of attribute specified" :line 1 :col 21}]
+   ["a format's typed type, with the class's name" "%0 = llvm.shufflevector %a, %a [0] : f32\n" true
+    {:msg "custom op 'llvm.shufflevector' invalid kind of type specified: expected builtin.vector, but found 'f32'" :line 1 :col 38}]
+   ["a parameter's failure, then the format's" "llvm.func @f() attributes {c = #llvm.cconv<cc_12>}\n" true
+    {:line 1 :col 44 :more [[48 "failed to parse CConvAttr parameter 'CallingConv' which is to be a `CConv`"]]}]
+   ["parseKeyword's failure in a struct, then the struct's" "\"t\"() {a = #test.custom_struct<type_str = \"s\", 1 = 2>} : () -> ()\n" true
+    {:msg "expected valid keyword" :line 1 :col 48 :more [[47 "expected a parameter name in struct"]]}]
+   ["a property's failure, then propertyParserCode's error" "test.op_with_enum_prop 0\n" true
+    {:msg "expected keyword for a test enum" :line 1 :col 24
+     :more [[23 "custom op 'test.op_with_enum_prop' invalid value for property value, expected a test enum"]]}]
+   ["parseNegateExpression's error after its operand's" "#m = affine_map<(i) -> (-())>\n" true
+    {:msg "no expression inside parentheses" :line 1 :col 27 :more [[26 "missing operand of negation"]]}]
+   ["a dialect attribute's failure, the lexer back after the symbol, then the op's error"
+    "linalg.elementwise kind=#linalg.elementwise_kind<dive> ins(%a : memref<4xf32>) outs(%b : memref<4xf32>)\n" true
+    {:msg "expected ::mlir::linalg::ElementwiseKind to be one of: " :line 1 :col 50
+     :more [[53 "failed to parse ElementwiseKindAttr parameter 'value' which is to be a `::mlir::linalg::ElementwiseKind`"]
+            [55 "custom op 'linalg.elementwise' expected operation 'kind' attribute"]]}]
+   ;; CustomOpAsmParser::emitError: a stripped attribute parsed through the op's parser has the op's prefix, a dialect
+   ;; symbol (its own CustomDialectAsmParser) none
+   ["a stripped attribute's errors through the op's parser" "%0 = vector.reduction <joho>, %a : vector<16xf32> into f32\n" true
+    {:msg-start "custom op 'vector.reduction' expected ::mlir::vector::CombiningKind to be one of: " :line 1 :col 24
+     :more [[27 "custom op 'vector.reduction' failed to parse Vector_CombiningKindAttr parameter 'value' which is to be a `::mlir::vector::CombiningKind`"]]}]
+   ["a dialect symbol's errors through its own parser" "\"t\"() {k = #vector.kind<joho>} : () -> ()\n" true
+    {:msg-start "expected ::mlir::vector::CombiningKind to be one of: " :line 1 :col 25
+     :more [[28 "failed to parse Vector_CombiningKindAttr parameter 'value' which is to be a `::mlir::vector::CombiningKind`"]]}]
+   ["parseCustomOperationName's token" "asmunit.pretty %a start %b end : (i32) -> i32\n" true
+    {:msg "expected bare identifier or keyword" :line 1 :col 25}]
+   ["the generic tail's operand types" "asmunit.pretty %a : () -> ()\n" true
+    {:msg "expected 1 operand type but had 0" :line 1 :col 21}]])
+
+(defn- d3-error [text allow]
+  (try (binding [b/*allow-unregistered-dialect* allow] (g/parse-section text) {:read true})
+       (catch arbace.lang.ExceptionInfo e
+         (let [x (ex-data e)]
+           (if (:mlir/error x)
+             {:msg (:mlir/error x) :line (:line x) :col (:col x) :notes (:mlir/notes x) :more (:mlir/more x)}
+             {:other (pr-str x)})))))
+
+(defn- d3-match? [got want]
+  (every? (fn [[k v]]
+            (case k
+              :msg (and (string? (:msg got)) (.contains ^String (:msg got) ^String v))
+              :msg-start (and (string? (:msg got)) (.startsWith ^String (:msg got) ^String v))
+              (= v (get got k))))
+          want))
+
+;; [label TEXT path expected]: the forms read (D3), `path` the ops' indices through regions (nil: the whole forms), the
+;; expected value the op's form, or with :meta its metadata's given keys
+(def d3-read-cases
+  [["a terminator's successors read" "\"test.foo\"()[^bb1] : () -> ()\n" nil
+    '[(op [] test.foo [] :succ [bb1] :type (fn [] []))]]
+   ["with -allow-unregistered-dialect, the symbol stays opaque" "#attr = #unregistered_dialect.attribute\n" nil
+    '[(attr-alias-def "attr" (opaque-attr "unregistered_dialect" "attribute"))]]
+   ;; the default dialect is the op's own while its parser runs (parseCustomOperation pushes it): "" for asmunit.pretty
+   ["parseCustomOperationName without a prefix" "asmunit.pretty %a, %b start foo end : (i32, i32) -> i32\n" nil
+    '[(op [] asmunit.pretty [%a %b] :attrs {:inner ".foo"} :type (fn [i32 i32] [i32]))]]
+   ["parseCustomOperationName with a prefix" "asmunit.pretty %a start special.op end : (i32) -> i32\n" nil
+    '[(op [] asmunit.pretty [%a] :attrs {:inner "special.op"} :type (fn [i32] [i32]))]]
+   ["parseGenericOperationAfterOpName with the operands given" "asmunit.pretty %a <{p = 1}> ({\n}) {k} : (i32) -> f32\n" nil
+    '[(op [] asmunit.pretty [%a] :props {:p (int 1)} :regions [(region)] :attrs {:k unit} :type (fn [i32] [f32]))]]])
+
+(def d3-meta-cases
+  "[label TEXT index expected-metadata]: the metadata of the section's `index`-th op form (in the forms' pre-order)."
+  [["633-K9: a generic op's written properties" "\"test.p\"() <{a = 1}> : () -> ()\n" 0 {:mlir/at 0 :mlir/prop-dict 11}]
+   ["633-K9: the format's attr-dict place" "%0 = vector.gather %b[%c][%i], %m, %t\n    { alignment = 0 } : memref<16xf32>, vector<16xi32>, vector<16xi1>, vector<16xf32> into vector<16xf32>\n" 0
+    {:mlir/form :custom :mlir/at 5 :mlir/attr-dict 42}]
+   ["633-K9: linalg's properties and attrsLoc" "%0 = linalg.add <{}> {foo = 1} ins(%a, %a : tensor<4xf32>, tensor<4xf32>) outs(%b : tensor<4xf32>) -> tensor<4xf32>\n" 0
+    {:mlir/form :custom :mlir/at 5 :mlir/prop-dict 16 :mlir/attr-dict 21}]
+   ["the generic tail's properties" "asmunit.pretty %a <{p = 1}> : (i32) -> f32\n" 0 {:mlir/form :custom :mlir/at 0 :mlir/prop-dict 18}]])
+
+(defn- d3-op-meta [text ^long i]
+  (let [forms (first (g/parse-section text))
+        ops (filter #(and (seq? %) (= 'op (first %))) (tree-seq coll? seq forms))]
+    (meta (nth ops i))))
+
 (def section-error-cases
   "[label TEXT message-substring]"
   [["result count" "%0:2 = asmunit.toy %a : i32\n" "operation defines 1 results but was provided 2 to bind"]
@@ -209,6 +332,25 @@
     (doseq [[label text msg] section-error-cases]
       (let [r (m/read-section text)]
         (ok (str "section error: " label) (and (:error r) (.contains ^String (:msg (:error r)) msg)) (pr-str r))))
+    (doseq [[label text allow want] d3-error-cases]
+      (let [got (d3-error text allow)]
+        (ok (str "D3 error: " label) (d3-match? got want) (pr-str got))))
+    (doseq [[label text _ want] d3-read-cases]
+      (let [got (try (first (g/parse-section text)) (catch Exception e (str "threw: " (.getMessage e))))]
+        (ok (str "D3 read: " label) (= want got) (pr-str got))))
+    (doseq [[label text i want] d3-meta-cases]
+      (let [got (try (d3-op-meta text i) (catch Exception e (str "threw: " (.getMessage e))))]
+        (ok (str "D3 meta: " label) (and (map? got) (= want (select-keys got (keys want)))) (pr-str got))))
+    ;; D3's negative controls: a case's diagnostic judged against another case's must fail; the opaque symbol with the
+    ;; option reads; a written attr-dict's place is not the op's name
+    (let [[_ t0 a0] (d3-error-cases 0) [_ _ _ w1] (d3-error-cases 3)]
+      (ok "control: D3 case 0's error against case 3's expectation" (not (d3-match? (d3-error t0 a0) w1)) "matches"))
+    (let [[_ t4 _ w4] (d3-error-cases 4)]
+      (ok "control: case 4 read with -allow-unregistered-dialect gives no error" (not (d3-match? (d3-error t4 true) w4)) "matches"))
+    (let [[_ t6 a6 w6] (d3-error-cases 6)]
+      (ok "control: case 6's notes dropped do not match" (not (d3-match? (dissoc (d3-error t6 a6) :notes) w6)) "matches"))
+    (let [[_ t i w] (d3-meta-cases 1) got (d3-op-meta t i)]
+      (ok "control: the attr-dict's place is not the op's" (not= (:mlir/at got) (:mlir/attr-dict w)) "the same"))
     ;; negative controls: each comparison must fail
     (let [[_ ta fa] (section-cases 0) [_ tb fb] (section-cases 2) [_ tc] (section-cases 4)
           ra (m/read-section ta) rb (m/read-section tb) rc (m/read-section tc)]
