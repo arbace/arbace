@@ -232,3 +232,38 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
   attributes alone (Parser.cpp:1659), an inherent attribute the attribute dictionary writes overrides the property a parser set, and
   the segment sizes' setInherentAttr ignores an array of another length than the properties' (omp.target's 14 sizes of 15,
   Dialect/OpenMP/ops.mlir:2417), the computed sizes staying.
+
+**Additions of 2026-12-08, D3 (the requests of M 10:46:19Z, K 633-K9 10:49:07Z, P 10:47:17Z).**
+- `(parse-custom-operation-name p)`: OperationParser::parseCustomOperationName (Parser.cpp:2044): a bare identifier or a keyword
+  (else `expected bare identifier or keyword`, the Parser's, no `custom op` prefix), consumed; the full name, a string: as spelled
+  when an op is registered so, else prefixed by the default dialect, which while an op's parser runs is that op's own (`""` for an
+  op with none: `.foo`, as MLIR gives it). `resolve-op-name` keeps a trailing dot (`foo.` -> `D.foo.`), as MLIR does.
+- `(parse-generic-operation-after-op-name p state)`, `(... p state operands)`: OperationParser::parseGenericOperationAfterOpName
+  (Parser.cpp:1416): the generic form's tail into the state, the operands parsed when `operands` is nil (else the given
+  UnresolvedOperands), successors (`successors in non-terminator` at the `[` for a registered op without IsTerminator), `<{...}>`
+  (each entry a property; the op noted :mlir/prop-dict), regions, the attribute dictionary, `: (T...) -> (U...)` (the results'
+  types added, the operands resolved; `expected N operand type(s) but had M` at the type).
+- The parser frame is `[name name-loc item-start depth empties results]`: index 4 D's (the regions read as `{}`), index 5 P's (the
+  results as written; settled with P on the board, 11:15:02Z and D3's post).
+- 633-K9: `(note-prop-dict! state at)` (the `<` of a `<{...}>` an op's parser read into OperationState::propertiesAttr: the format's
+  prop-dict, linalg's parseCommonStructuredOpParts, the generic tail) and `(note-attr-dict! state at)` (getCurrentLocation before the
+  attribute dictionary whose inherent attributes the parser verifies: the format's attr-dict, linalg's attrsLoc). The custom op's
+  form carries `:mlir/prop-dict AT` and `:mlir/attr-dict AT` in its metadata; a generic op written with `<...>` carries
+  `:mlir/prop-dict AT` too (a populated op's :props are not written: `:mlir/populated`).
+- `arbace.repr.mlir.generic/op-parsed-hook`: an atom, `(fn [p op] -> nil | {:at OFFSET :message MSG} | other)`, called on each op
+  once it is read (generic and custom, after its trailing location): an error map stops the read there with that message (the
+  parse-time checks: verifyInherentAttrs, genParserTypeResolution's constraints, setPropertiesFromAttribute; track K's
+  `arbace.mlir.verify-ods` ports them), anything else (a refusal) lets the read go on. nil by default: the reader runs none
+  (DECISION 633-D5). `(asm/parser-aliases p)`: the alias definitions read so far, `{[:attr N] V, [:type N] V}`, verify-ods'
+  `aliases` shape.
+- `arbace.repr.mlir.builtin/*allow-unregistered-dialect*` (true by default): bound to false, a dialect symbol of a dialect mlir-opt
+  does not register (`asm/registered-dialect?`: builtin, the ODS table's, those registered outside it) fails as OpaqueAttr::verify
+  and OpaqueType::verify fail at parse time (`... attribute created with unregistered dialect ...`, at parseExtendedSymbol's loc).
+- The reader's errors (`{:mlir/error MSG :at N :line L :col C}`) follow Parser::emitError: at the end of the text one character back;
+  an error token current means the lexer's error is reported in place of the parser's (Parser.cpp:240's abandon); `l/wrong-token!`
+  is emitWrongTokenError (back over blank lines and line comments). `:mlir/notes [[AT MSG] ...]` the notes attached to the error
+  (`l/fail!`'s fourth argument), `:mlir/more [[AT MSG] ...]` the errors emitted after it as the failure unwinds (`l/more-errors st e
+  pos msg`: AttrOrTypeFormatGen's `failed to parse X parameter 'Y' which is to be a `T``, the struct's `expected a parameter name in
+  struct`); AT a section offset.
+- `parse-float`'s errors are the Parser's (no `custom op` prefix), the decimal literal's with its note `add a trailing dot to make
+  the literal a float`.
