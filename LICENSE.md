@@ -2334,6 +2334,10 @@ covers what.
 - `test/mlir/mliri-own/` (mliri's own tests, doc/mlir/MLIRI.md §4; queue 633, N2) is Arbace's own; mliri's Linalg YAML table
   (`arbace.mlir.mliri/linalg-yaml-table`) is made at each run from the pinned `LinalgNamedStructuredOps.yaml` (Apache License 2.0
   with the LLVM Exceptions), nothing of it committed.
+- `go/arbace/mliri/runtime.ae`'s setArmVLBits (queue 633, N3) follows `mlir/lib/ExecutionEngine/ArmRunnerUtils.cpp` at the same
+  pin (setArmVectorLength's length check and message), and `arbace/repr/mlir/apfloat.ae`'s `convert-nan` (N3) follows
+  `llvm/lib/Support/APFloat.cpp`'s IEEEFloat::convert, makeQuiet and isSignaling; no code copied. Under the Apache License 2.0
+  with the LLVM Exceptions (section "LLVM (clang)" below).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
