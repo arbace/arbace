@@ -324,6 +324,63 @@
   (a/print-string q nm))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; the parser API's test ops: test.parse_integer_literal, test.parse_wrapped_keyword, test.parse_b64
+
+(defn- parse-integer-literal-parse
+  ;; mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp: ParseIntegerLiteralOp::parse
+  [p state]
+  (when (l/consume-if! p :colon)
+    (let [n (long (a/parse-integer p))]
+      (dotimes [_ n] (a/add-type! state 'index)))))
+
+(defn- parse-integer-literal-print
+  ;; mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp: ParseIntegerLiteralOp::print
+  [q op]
+  (let [n (count (a/op-result-types op))]
+    (when (pos? n) (a/print-string q (str " : " n)))))
+
+(defn- parse-wrapped-keyword-parse
+  ;; mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp: ParseWrappedKeywordOp::parse
+  [p state]
+  (a/add-attribute! state "keyword" (a/parse-keyword p)))
+
+(defn- parse-wrapped-keyword-print
+  ;; mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp: ParseWrappedKeywordOp::print
+  [q op]
+  (a/print-string q (str " " (a/op-attr op "keyword"))))
+
+(defn parse-base64-bytes
+  ";; AsmParser/AsmParserImpl.h: AsmParserImpl::parseBase64Bytes: a string token's spelling, its quotes and blanks trimmed,
+  decoded as base64 (llvm::decodeBase64): the bytes (a byte array)."
+  ^bytes [p]
+  (let [loc (l/tstart p)]
+    (when-not (l/is? p :string) (a/emit-error p loc "expected string"))
+    (let [sp (.trim (.replace ^String (l/spelling p) "\"" ""))
+          bs (try (.decode (java.util.Base64/getDecoder) sp)
+                  (catch IllegalArgumentException _ (a/emit-error p loc "invalid base64 encoding")))]
+      (l/consume! p)
+      bs)))
+
+(defn- parse-b64-parse
+  ;; mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp: ParseB64BytesOp::parse
+  ;; getStringAttr(StringRef(bytes)): the bytes as the string attribute's value, read as UTF-8 (DECISION 633-P3: a string
+  ;; attribute is text in the forms; bytes that are not UTF-8 are refused, never altered).
+  [p state]
+  (let [bs (parse-base64-bytes p)
+        dec (.newDecoder java.nio.charset.StandardCharsets/UTF_8)]
+    (a/add-attribute! state "b64"
+                      (try (str (.decode dec (java.nio.ByteBuffer/wrap bs)))
+                           (catch java.nio.charset.CharacterCodingException _
+                             (a/refuse! p :custom-cpp "test.parse_b64: bytes that are not UTF-8"))))))
+
+(defn- parse-b64-print
+  ;; mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp: ParseB64BytesOp::print
+  [q op]
+  (a/print-string q (str " \"" (.encodeToString (java.util.Base64/getEncoder)
+                                                (.getBytes ^String (a/op-attr op "b64") java.nio.charset.StandardCharsets/UTF_8))
+                         "\"")))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the registry
 
 (a/register-op! "test.affine_scope" {:parse affine-scope-parse :print affine-scope-print})
@@ -338,3 +395,17 @@
 (a/register-directive! "test.SwitchCases" {:parse switch-cases-parse :print switch-cases-print})
 (a/register-directive! "test.OptionalCustomParser" {:parse optional-custom-parser-parse :print optional-custom-parser-print})
 (a/register-directive! "test.CustomOperationNameEntry" {:parse custom-operation-name-entry-parse :print custom-operation-name-entry-print})
+(a/register-op! "test.parse_integer_literal" {:parse parse-integer-literal-parse :print parse-integer-literal-print})
+(a/register-op! "test.parse_wrapped_keyword" {:parse parse-wrapped-keyword-parse :print parse-wrapped-keyword-print})
+(a/register-op! "test.parse_b64" {:parse parse-b64-parse :print parse-b64-print})
+;; mlir/test/lib/Dialect/Test/TestOps.td: DefaultDialectOp::getDefaultDialect (its format the ODS engine's)
+(a/register-op! "test.default_dialect" {:default-dialect "test"})
+;; mlir/test/lib/Dialect/Test/TestDialect.cpp: TestDialect::getParseOperationHook, TestDialect::getOperationPrinter (ops the
+;; dialect parses and prints though it does not register them; `.with.dot` has no printer: printed generic)
+(a/register-op! "test.dialect_custom_printer"
+                {:parse (fn [p _state] (a/parse-keyword p "custom_format"))
+                 :print (fn [q _op] (a/print-string q " custom_format"))})
+(a/register-op! "test.dialect_custom_format_fallback"
+                {:parse (fn [p _state] (a/parse-keyword p "custom_format_fallback"))
+                 :print (fn [q _op] (a/print-string q " custom_format_fallback"))})
+(a/register-op! "test.dialect_custom_printer.with.dot" {:parse (fn [_p _state] nil)})
