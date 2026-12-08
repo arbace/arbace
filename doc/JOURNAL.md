@@ -37356,3 +37356,61 @@ is not exercised here.) Not added to test/reap/cells.edn (the main host's).
 ## 2026-12-08: asm-rv-1207 takes 625-na-audit and 623-a64i-goroot; a64i's goroot record joins arm64's eval cell
 
 Merged mac/625-na-audit (b3f797c9c, fast-forward: goexperiment.* tags in the goroot classes, `keyed-record-problem`, self-test controls) and mac/623-a64i-goroot (29faefd1d: a64i's $GOROOT/test record re-recorded on the M2, 1,174 of 1,179 pass, 5 :not-arm64; budget.edn; 14 :speed rows removed from known.edn), no conflicts. By the user's decision (RVS102 (a), 2026-12-07) arm64 stayed at 100%, so test/reap/cells.edn's asm-arm64 :eval gained the goroot source (as riscv64's), with a control rule in test/crops/crops.edn (a64i-goroot/controls.txt). arm64 eval: 560 pass before, 1,734 pass + 5 na after. Records re-recorded (reap 60 of 60, 0 problems; crops-score self-test, judge --strict 0 problems; records-check, markers-check, gate/crops-test ok); asm-arm64 and asm-riscv64 1.0000 in all three scores, other crops unchanged.
+
+## 2026-12-08: queue 622's JB5 line on the host (branch jb5-host-1208): merges, jdk/ afresh, the gate build, the edge and the rows
+
+- **Merges:** mac/622-jb5-own (ab9dcb4f2, JB5 and JB5's own members) into next's line (ecd597889) for the milestone
+  (94ebf6123), then mac/asm-rv-1207 (3d39283b4, the RISC-V line) before the gate build (452ad1328).
+- **javac's tool:** no tool at the merged tree's javac key (12ff83f8 at the merge, 8573c11e after jdk/'s conversion,
+  b4782497 after the edge below), so every repr/java and javac step ran on next's tool,
+  `.tmp/gate-exe/javac-0c58be8843439a806402`, with `REPR_JAVA_EXE` and `REPR_JAVA_STALE_OK=1`. This was accepted because
+  the JB5 merge changes jdk/'s overlay and jrt, not repr/java's reader or javac's world. A tool build at the key costs hours
+  that the milestone's day did not have. The provenance files name the tool they ran on, and verify does not compare it (JFS32).
+- **jdk/:** `bin/jrt-convert update` took 1517 s under the heavy lock at 14 GiB: 4024 sources read without javac (3811 native,
+  213 fallbacks), and 4284 of 4284 forms were equal to the committed ones. Only `jdk/provenance.edn`'s :files moved, by
+  `FoldCaseComparator` (a0c5a5589). `bin/jrt-convert verify` passed with 4284 of 4284 in 1486 s.
+- **The manifest:** `bin/jrt manifest` on the frozen JVM recorded `test/jrt/manifest-order.edn` whole, with getMethods' order
+  for every overloaded name of jrt's hand-written classes, a superset of JB5's bootstrap. manifest.edn, manifest_test.ae and
+  reflect_tables.ae came out byte for byte the committed ones (69679e0fd).
+- **t08762:** `test/java/jls/JB5Own.java` recorded on Java 26 (`bin/lib/java26.bash`, the jdk26u build, not the Mac's
+  JDK 25): javac and two runs agreeing, status 0, 3854 bytes of stdout (b1c447b99). Its verdict is :stdout (5a7e09bcb). Its read,
+  classes, print and nread rows pass; print's sub-level note is that 1 of 17 class files differs by a value's control
+  flow (fe751bc2e). The five other JB5 programs (JB5ForkJoin, JB5Lang, JB5Locks, JB5Reflection, JB5Threads) have no JDK
+  reference, so no level plans them: `bin/java-check --only JB5` at read, interp, classes, print, nread and diagnostics
+  planned 1 test, t08762.
+- **The gate build:** `bin/arbace-go --gate-build` at gate_key 321c57ec… passed in 13434 s (12:02 UTC), into
+  `.tmp/gate-exe/321c57ec093123cef791`.
+- **The edge:** `bin/j2g-edge update` (the own recorder, on 321c57ec's two j2g runs' questions: 3586 classes asked, 365
+  recorded) stopped, because the kept :method-order of `java/util/ResourceBundle` lacked `clearCache`, which was asked with
+  its overloads `()V` and `(Ljava/lang/ClassLoader;)V` (JBS57's overlay). Its remedy, `bin/j2g-edge update --jvm` (the
+  oracle tier, 7 min 10 s), re-recorded the edge on the frozen JVM. It adds HotSpot's order for clearCache and three
+  ForkJoinTask classes: AdaptedInterruptibleCallable, AdaptedInterruptibleRunnable and CallableWithTimeout. The own
+  recorder then gave the same bytes ("jdk/edge.edn unchanged", 25 s), and `bin/j2g-edge verify` passed with its control.
+  javac's edge and :jdk-edge were taken from `bin/javac-vendor edge --jvm` (current sources: 35 classes beyond jdk/edge.edn).
+  The own `edge`/`edge-verify` on the stale tool 0c58be88 differ from it by that tool's older questions: a getBundle-only
+  ResourceBundle order and seven javax.tools :exists answers. That check is left to javac-verify on a fresh tool
+  (1a912ce2c). The new jdk/edge.edn moves gate_key from 321c57ec to be3d7933. The steps below ran on the 321c57ec build
+  (`ARBACE_GATE_CACHE`); a `--gate-build` at be3d7933 that the own update started was stopped at once.
+- **j2g-unit:** `bin/j2g-unit` on the 321c57ec build: 557 pass, 0 FAIL, "all passed", 223 s.
+- **Rows:** t08762 interp passes, 10 s (a7f00928a). t05627 (`BadControlsTest`) interp passes by its own verdict, 8 s, where it
+  was :load-failed before ("No matching constructor of java/util/ResourceBundle$Control for argument types []"); the JDK's
+  record agrees (69eee2639). The compiled level is not recorded. Its run (`--levels interp,compiled --only 't08762 '`)
+  finished j2g (1 test, 0 refused) and was stopped in its Go build, about package 275, after 83 min, when the disk fell to
+  20 GB (the build took 6.5 GB of temporaries and 6 GB of Go's cache), under the 28 GB floor. `--analyze-only` on both tests,
+  465 s, says j2g's analysis refuses none of their classes: t05627's old refusal (no getBundle(String, Control)) is gone.
+- **Checks:** `bin/java-check --essential` ran 428 tests in 101 s, results saved. `bin/records-check` gave 9 pairs and 0
+  problems. Open:
+  - `bin/java-check golden --control` (java-check-judge's first half) fails: "t08762 JB5Own: no golden file
+    test/java/jls/JB5Own.out". JCV2 wants every jls program of the reference with a golden file reviewed in
+    `test/java/jls/golden.edn`.
+  - `bin/reap` gives 11 problems: t08762 has no compiled row; the Java read, eval and print counts are stale in
+    `test/reap/matrix.edn` (read 7846 against 7844 recorded, eval 3258 against 3256, eval n/a 68 against 69 with classloading
+    8 against 9, print 3326 against 3325).
+  - `bin/crops-score --judge --strict` gives 7 problems: those three matrix lines, Java independence 0.70 against 1.00, and
+    three refuted claims. The claims are refuted because `test/java/sources.edn` has no own source set for t08762.
+    `bin/java-check sources --only 't08762 '` makes none on tool 0c58be88: its `-verbose` names a parsed file
+    `[parsing started JB5Own.java]`, not `WrappedJavaFileObject[...]` as `record_sources` reads. t08323, recorded :own
+    before, comes out "not made" the same way.
+- **Alternatives considered:** building javac's tool at the key (hours, off the milestone's path); hand-adding the edge's
+  missing order (a record is the recorder's, not a hand's); rebuilding at be3d7933 for the steps after the edge (3.7 h for a
+  build whose only change is the edge's two answers).
