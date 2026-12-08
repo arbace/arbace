@@ -729,3 +729,55 @@ files. `bin/jrt manifest --api` regenerated the three files (`getPermittedSubcla
 prints what its lines expect) wait for their JDK 26 references on the host. On the host: `bin/jrt-convert update` and
 `verify` (`FoldCaseComparator`'s forms afresh), `bin/jrt manifest` on the frozen JVM (the same three files and the order
 file), the JB5 programs' references and levels, `bin/jrt test`, `bin/j2g-unit`, the gate.
+
+### As built: JB5's own (2026-12-07, VM, queue 622)
+
+The user's decisions JBS1-JBS12, JBS40-JBS45 and JBS50-JBS58 as recommended. Queue 622 closes JB5's own 22 members of the
+first round's table "Left open" but four: 6 were built in the second round (above), 12 now, the pool's factory family (4)
+left with a proposal (JBS60). No member was added to `test/jrt/java-base-by-design.edn`.
+
+- **JBS52 (a), `InvocationHandler.invokeDefault`.** jrt's `InvocationHandler_InvokeDefault_O_Method_O1__O`
+  (`go/arbace/jrt/reflect.ae`) checks as jdk26u's `InvocationHandler.invokeDefault` and `Proxy.invokeDefault` do: a null
+  proxy or method `NullPointerException`; "'proxy' is not a proxy instance"; "\"M\" is not a default method"; the caller's
+  access to the method (`checkMemberAccess`); `findProxyInterface`, a port of `Proxy.findProxyInterfaceOrElseThrow` ("is
+  not a method declared in the proxy class", "is overridden directly or indirectly by the proxy interfaces"); the arguments
+  converted as `Method.invoke` converts them (`IllegalArgumentException` for a wrong count, type or a null primitive). The
+  body is the declaring interface's, run non-virtually through the hook `jrt.DefaultMethodFor`, which j2g's dyn forms set
+  with the proxy hook (`dynDefaultMethod`): an interpreted interface's body by its key (`DynClass.ByKey`), else a
+  translated interface's entry of `dynIfaceDefaults` (the non-virtual invoker `superCall` uses), the arguments boxed. The
+  default's exception propagates as it is, as the JDK's (not wrapped). Without the hook (no proxies in the program)
+  `UnsupportedOperationException`. Not shared with JB4's `findSpecial` yet: JB4's `Lookup` is on queue 620's branch;
+  `DefaultMethodFor` is the invoker it can call (JBS61).
+- **JBS41 (a), `MethodHandleProxies`' default methods.** The wrapper (queue 620's overlay
+  `java/lang/invoke/MethodHandleProxies.java`) throws `UnsupportedOperationException` for a default method; once both
+  branches meet, its handler's `if (method.isDefault())` branch becomes `return InvocationHandler.invokeDefault(proxy,
+  method, args);` (jdk26u's wrapper calls the default through its own `findSpecial`: the same body). Not changed here: the
+  file is not on this branch.
+- **JBS58 (a), `RecordComponent.getAnnotatedType`.** A component's type annotations are its field's (JLS 8.10.3: a
+  `TYPE_USE` annotation of a component propagates to the private field, target `FIELD`; javac writes the same
+  `RuntimeVisibleTypeAnnotations` on both): `TypeAnnotationData.rawRecordComponentTypeAnnotations`,
+  `TypeAnnotationSupport.annotatedType(RecordComponent)` over `TypeAnnotationParser.buildAnnotatedType`, wired by j2g's
+  `type-annotation-calls` as `Field.getAnnotatedType` is.
+- **JBS57, `URLClassLoader`'s 3 and `ResourceBundle`'s 7** (built now, not with JB3: the module overloads stay JB3's, and
+  JB3 is not on this branch; the same files take them then). `URLClassLoader.findClass` defines the class file of a
+  directory URL (`NAME.class` by `findResource`) as jdk26u's `defineClass(String, Resource)` does (the package first,
+  sealing checked by `getAndVerifyPackage`), an interpreted class (JD3); `definePackage(String, Manifest, URL)` and
+  `isSealed` jdk26u's, the manifest read by `Manifest.getAttributes` where jdk26u asks `getTrustedAttributes`;
+  `getPermissions` a `Permissions` (no `SecureClassLoader` in the world, no permission granted: the Security Manager is
+  gone). `ResourceBundle`: `getBundle` with a `Control` (3), jdk26u's `getBundleImpl` without the cache (its checks
+  "Invalid Control: getFormats", "getCandidateLocales", "TTL=", the cause kept as `CacheKey.setCause` keeps it),
+  `clearCache` 2 (no cache: nothing to remove; `clearCache(null)` NPE), `Control.newBundle` and `needsReload` jdk26u's
+  (the named module's checks left out: no class of the Go build is in a named module); `getLocale` and `getBaseBundleName`
+  now answer. The divergence: with no cache, a second `getBundle` gives a new instance where the JDK's gives the cached one
+  until it expires (`test/java/jls/JB5Own.java` clears the cache where the JDK's answer would depend on it).
+- **The pool's factory family (4), left: JBS60.** `ForkJoinPool$ForkJoinWorkerThreadFactory` is not in the world (JB1's
+  list), and a factory's thread is a `ForkJoinWorkerThread`, whose translated constructor registers with jdk26u's pool
+  (`registerWorker`, `WorkQueue`); jrt's pool's workers are plain jrt threads made per task. A factory that the pool takes
+  and never calls would be a stub that lies.
+
+**Programs.** `test/java/jls/JB5Own.java`: `invokeDefault` through proxies of the program's interfaces and of
+`Comparator` (a JDK default), its errors; `RecordComponent.getAnnotatedType` against `Field.getAnnotatedType`, a
+parameterized component's argument; `URLClassLoader` over a temporary directory holding a class file (its hex, `javac
+--release 8 -g:none`), `definePackage` with a manifest's main and entry attributes, sealing, `getPermissions`;
+`ResourceBundle`'s Control overloads, a custom `Control`'s `newBundle` order, its errors, `newBundle` and `needsReload`.
+The VM's JDK 25 runs it as its lines expect; its JDK 26 reference is the host's (`bin/java-check --record-ref --only`).

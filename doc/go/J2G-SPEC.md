@@ -4047,6 +4047,10 @@ D6's other cuts were reversed one by one (the status at the top, B1-PLAN.md D6).
   and JCS170 (a) (the user, 2026-11-08; the triage's "As built: JCS169 (write-ahead)", "As built: JCS170 (write-ahead)"):
   a serializable lambda's site registers with jrt's `jdk.internal.jrt.SerialLambdas` (§7.11's adapter gains `Ser` and
   `writeReplace`), and `java.lang.reflect.Proxy` makes its classes over `Dyn` (§5.12, `Compiler$ProxySupport`).
+  Since JBS52 (a) (queue 622, doc/go/JAVA-BASE-SURVEY.md, "As built: JB5's own") `InvocationHandler.invokeDefault` runs
+  a proxy interface's default body non-virtually: jrt checks as jdk26u does, then asks the hook `jrt.DefaultMethodFor`,
+  which the dyn forms set with the proxy hook (`dynDefaultMethod`: an interpreted interface's body by key, `DynClass.ByKey`,
+  else the translated interface's entry of `dynIfaceDefaults`, the one `superCall` uses, the arguments boxed).
 - **Annotations at run time** and generic reflection (`getAnnotation`, `ParameterizedType`)
   (amendment R16, accepted 2026-10-08):
   - no annotations are kept: `isAnnotationPresent` is false, except

@@ -36157,3 +36157,29 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
   `java/util/concurrent/ForkJoinPool.java` (`newTaskFor`, `submitWithTimeout`, `TimeoutAction`,
   `invokeAllUninterruptibly`), `java/util/concurrent/ForkJoinTask.java` (the adapters); JLS 8.1.1.2, 8.9; java.base's class
   files of the platform pin (`jdk/platform/java.base.decls`: the `PermittedSubclasses` attributes).
+
+## 2026-12-08: JB5's own members (queue 622, VM)
+
+- **What:** JB5's own 22 members (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5's own"): 6 built in 621's second round, 12
+  now: `InvocationHandler.invokeDefault` (JBS52 (a)), `RecordComponent.getAnnotatedType` (JBS58 (a)), `URLClassLoader`'s
+  `findClass`, `definePackage(String, Manifest, URL)`, `getPermissions` and `ResourceBundle`'s 7 (JBS57, built now rather
+  than with JB3: the module overloads stay JB3's); the pool's factory family (4) left with JBS60. Nothing added to
+  `test/jrt/java-base-by-design.edn`. Program `test/java/jls/JB5Own.java`.
+- **How:** jrt's `InvocationHandler_InvokeDefault_O_Method_O1__O` (jdk26u's checks, `Proxy.findProxyInterfaceOrElseThrow`
+  ported), its body through the hook `jrt.DefaultMethodFor`, set by j2g's dyn forms (`dynDefaultMethod`: an interpreted
+  interface's default from `dynCfDefaults`, which dyncf's `setMethod` fills, else `dynIfaceDefaults`); the overlay
+  `URLClassLoader.java` and `ResourceBundle.java` (jdk26u's code, no bundle cache), read without javac on the tools' host
+  (`read-jdk --check --no-javac`); `TypeAnnotationData`/`TypeAnnotationSupport` for record components, wired by j2g's
+  `type-annotation-calls`; `ResourceBundle$Control` among j2g's class supers (an interpreted `Control` subclass); a
+  record's implicit fields carry their components' type annotations (`arbace.classes.analyze`); jrt's `definePackage`
+  stores a null seal base as nil. `bin/jrt manifest --api` regenerated the manifest and the reflect tables.
+- **Measured (VM, arm64):** java.base 16,864 to 16,876 of 17,546 members provided (96.2%), the classes in Go 16,876 of
+  16,932 (99.7%), by `bin/j2g --program` and `jrt.jrt-coverage` at the base (1a51a3228) and the branch. jrt's Go tests 172
+  of 185 (the 12 known failures, one skip); `bin/j2g-unit` 421 pass, the 2 platform failures and 2 skips as before;
+  `bin/java-check --essential` 428 of 428.
+- **Alternatives considered:** declaring `defineClass`/`definePackage` in `ClassLoader_I` (an interpreted subclass's
+  DynSub override takes `*URL` where jrt's takes `any`: super calls instead); a factory family that the pool never calls
+  (a stub that lies: JBS60); the bundle cache (no expiry or loader to key it in the Go build: none, and the program clears
+  the JDK's where its answer would depend on it).
+- **Sources:** jdk26u at `baf63fbe42b8`: `java/lang/reflect/InvocationHandler.java`, `Proxy.java`, `java/net/URLClassLoader.java`,
+  `java/util/ResourceBundle.java`, `sun/util/resources/Bundles.java`, `java/util/concurrent/ForkJoinPool.java`; JLS 8.10.3.
