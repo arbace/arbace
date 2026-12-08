@@ -276,6 +276,42 @@
   ["test Func/invalid.mlir#27"
    "\n\n// After moving the return-type checks from FuncOp::verify() to\n// FuncOp::verifyRegions() (hasRegionVerifier=1), the terminator is verified\n// first and emits a clean diagnostic instead of crashing.\nfunc.func @func_verifier_runs_before_region() -> () {\n  // expected-error @below {{requires 'valid' unit attribute}}\n  test.crashing_return\n}\n"
    :section "requires 'valid' unit attribute"]
+  ["result SCF/invalid.mlir#9"
+   "\n\nfunc.func @scf_for_incorrect_result_type(%arg0: index, %init: f32) {\n  // expected-error @below{{along control flow edge from parent to Operation scf.for: successor operand type #0 'f32' should match successor input type #0 'f64'}}\n  // expected-note @below{{region branch point}}\n  \"scf.for\"(%arg0, %arg0, %arg0, %init) (\n    {\n    ^bb0(%i0 : index, %iter: f32):\n      scf.yield %iter : f32\n    }\n  ) : (index, index, index, f32) -> (f64)\n  return\n}\n\n"
+   :result {:message "along control flow edge from parent to Operation scf.for: successor operand type #0 'f32' should match successor input type #0 'f64'" :notes ["region branch point"]}]
+  ["result SCF/invalid.mlir#24"
+   "\n\nfunc.func @parallel_different_types_of_results_and_reduces(\n    %arg0 : index, %arg1: index, %arg2: index) {\n  %zero = arith.constant 0.0 : f32\n  %res = scf.parallel (%i0) = (%arg0) to (%arg1)\n                                       step (%arg2) init (%zero) -> f32 {\n    // expected-error@+1 {{expects type of 0-th reduction operand: 'index' to be the same as the 0-th result type: 'f32'}}\n    scf.reduce(%arg0 : index) {\n      ^bb0(%lhs: index, %rhs: index):\n        scf.reduce.return %lhs : index\n    }\n  }\n  return\n}\n\n"
+   :result {:message "expects type of 0-th reduction operand: 'index' to be the same as the 0-th result type: 'f32'" :at "scf.reduce"}]
+  ["result SCF/invalid.mlir#40"
+   "\n\nfunc.func @parallel_invalid_yield(\n    %arg0: index, %arg1: index, %arg2: index) {\n  // expected-error@below {{expects body to terminate with 'scf.reduce'}}\n  scf.parallel (%i0) = (%arg0) to (%arg1) step (%arg2) {\n    %c0 = arith.constant 1.0 : f32\n    // expected-note@below {{terminator here}}\n    scf.yield %c0 : f32\n  }\n  return\n}\n\n"
+   :result {:message "expects body to terminate with 'scf.reduce'" :notes ["terminator here"]}]
+  ["result SCF/invalid.mlir#53"
+   "\n\nfunc.func @invalid_insert_dest(%in: tensor<100xf32>, %out: tensor<100xf32>) {\n  %c1 = arith.constant 1 : index\n  %num_threads = arith.constant 100 : index\n\n  %result = scf.forall (%thread_idx) in (%num_threads) shared_outs(%o = %out) -> (tensor<100xf32>) {\n      %1 = tensor.extract_slice %in[%thread_idx][1][1] : tensor<100xf32> to tensor<1xf32>\n      scf.forall.in_parallel {\n        // expected-error @+1 {{may only insert into an output block argument}}\n        tensor.parallel_insert_slice %1 into %out[%thread_idx][1][1] :\n          tensor<1xf32> into tensor<100xf32>\n      }\n  }\n  return\n}\n\n"
+   :result {:message "may only insert into an output block argument" :at "tensor.parallel_insert_slice"}]
+  ["result SCF/invalid.mlir#60"
+   "\n\nfunc.func @switch_wrong_types(%arg0: index) {\n  // expected-error @below {{'scf.index_switch' op expected each region to return 0 values, but default region returns 1}}\n  scf.index_switch %arg0\n  default {\n    // expected-note @below {{see yield operation here}}\n    scf.yield %arg0 : index\n  }\n  return\n}\n\n"
+   :result {:message "'scf.index_switch' op expected each region to return 0 values, but default region returns 1" :notes ["see yield operation here"]}]
+  ["result SCF/invalid.mlir#61"
+   "\n\nfunc.func @switch_wrong_types(%arg0: index, %arg1: i32) {\n  // expected-error @below {{'scf.index_switch' op expected result #0 of each region to be 'index'}}\n  scf.index_switch %arg0 -> index\n  case 0 {\n    // expected-note @below {{case region #0 returns 'i32' here}}\n    scf.yield %arg1 : i32\n  }\n  default {\n    scf.yield %arg0 : index\n  }\n  return\n}\n\n"
+   :result {:message "'scf.index_switch' op expected result #0 of each region to be 'index'" :notes ["case region #0 returns 'i32' here"]}]
+  ["result LLVMIR/invalid.mlir#44"
+   "\n\nllvm.func @void_func_result(%arg0: i32) {\n  // expected-error@below {{expected no operands}}\n  // expected-note@above {{when returning from function}}\n  llvm.return %arg0: i32\n}\n\n"
+   :result {:message "expected no operands" :notes ["when returning from function"]}]
+  ["result LLVMIR/invalid.mlir#110"
+   "\n\nllvm.func @foo(i32) -> i32\nllvm.func @__gxx_personality_v0(...) -> i32\n\nllvm.func @caller(%arg0: i32) -> i32 attributes { personality = @__gxx_personality_v0} {\n  %0 = llvm.mlir.constant(1 : i32) : i32\n  %1 = llvm.alloca %0 x !llvm.ptr : (i32) -> !llvm.ptr\n  // expected-note@+1 {{global addresses expected as operand to bitcast used in clauses for landingpad}}\n  %2 = llvm.bitcast %1 : !llvm.ptr to !llvm.ptr\n  %3 = llvm.invoke @foo(%0) to ^bb1 unwind ^bb2 : (i32) -> i32\n^bb1: // pred: ^bb0\n  llvm.return %0 : i32\n^bb2: // pred: ^bb0\n  // expected-error@+1 {{constant clauses expected}}\n  %5 = llvm.landingpad (catch %2 : !llvm.ptr) : !llvm.struct<(ptr, i32)>\n  llvm.return %0 : i32\n}\n\n"
+   :result {:message "constant clauses expected" :notes ["global addresses expected as operand to bitcast used in clauses for landingpad"]}]
+  ["result LLVMIR/invalid.mlir#147"
+   "\n\nllvm.mlir.global internal @side_effecting_global() : !llvm.struct<(i8)> {\n  %0 = llvm.mlir.constant(1 : i64) : i64\n  // expected-error@below {{ops with side effects not allowed in global initializers}}\n  %1 = llvm.alloca %0 x !llvm.struct<(i8)> : (i64) -> !llvm.ptr\n  %2 = llvm.load %1 : !llvm.ptr -> !llvm.struct<(i8)>\n  llvm.return %2 : !llvm.struct<(i8)>\n}\n\n"
+   :result {:message "ops with side effects not allowed in global initializers" :at "llvm.alloca"}]
+  ["result LLVMIR/invalid.mlir#169"
+   "\n\nllvm.comdat @__llvm_comdat {\n  // expected-error@below {{only comdat selector symbols can appear in a comdat region}}\n  llvm.return\n}\n\n"
+   :result {:message "only comdat selector symbols can appear in a comdat region" :at "llvm.return"}]
+  ["result LLVMIR/invalid.mlir#203"
+   "\n\nllvm.mlir.global external @x(42 : i32) : i32\n\nllvm.mlir.alias external @y4 : i32 {\n  %0 = llvm.mlir.addressof @x : !llvm.ptr\n  // expected-error@+1 {{ops with side effects are not allowed in alias initializers}}\n  %2 = llvm.load %0 : !llvm.ptr -> i32\n  llvm.return %0 : !llvm.ptr\n}\n\n"
+   :result {:message "ops with side effects are not allowed in alias initializers" :at "llvm.load"}]
+  ["result LLVMIR/invalid.mlir#211"
+   "\n\nllvm.func @t0() -> !llvm.ptr {\n  %0 = llvm.blockaddress <function = @t0, tag = <id = 1>> : !llvm.ptr\n  llvm.blocktag <id = 1>\n  llvm.br ^bb1\n^bb1:\n  // expected-error@+1 {{duplicate block tag '1' in the same function}}\n  llvm.blocktag <id = 1>\n  llvm.return %0 : !llvm.ptr\n}\n\n"
+   :result {:message "duplicate block tag '1' in the same function" :at "llvm.blocktag"}]
  ]
  :controls
  [{:id "e1f-builtin-verify" :mode :verify :subject "builtin IR/dense-elements-hex.mlir#0" :reference "builtin IR/dense-elements-hex.mlir#1"}
@@ -307,4 +343,9 @@
   {:id "e1f-symbol-verify" :mode :verify :subject "symbol IR/test-verifiers-attr.mlir#0" :reference "symbol IR/test-verifiers-attr.mlir#1"}
   {:id "e1f-symbol-mute" :mode :mute-attr-symbol-user :attr ["test" "symbol_ref_attr"] :subject "symbol IR/test-verifiers-attr.mlir#1"}
   {:id "e1f-test-verify" :mode :verify :subject "test Func/invalid.mlir#27" :reference "symbol IR/test-verifiers-attr.mlir#1"}
-  {:id "e1f-test-mute" :mode :mute-verify :op "test.crashing_return" :subject "test Func/invalid.mlir#27"}]}
+  {:id "e1f-test-mute" :mode :mute-verify :op "test.crashing_return" :subject "test Func/invalid.mlir#27"}
+  {:id "e1f-result-scf-note" :mode :expect :subject "result SCF/invalid.mlir#40" :want {:message "expects body to terminate with 'scf.reduce'"}}
+  {:id "e1f-result-llvm-at" :mode :expect :subject "result LLVMIR/invalid.mlir#211" :want {:message "duplicate block tag '1' in the same function"}}
+  {:id "e1f-result-mute-scf-for" :mode :mute-verify :op "scf.for" :subject "result SCF/invalid.mlir#9"}
+  {:id "e1f-result-mute-llvm-return" :mode :mute-verify :op "llvm.return" :subject "result LLVMIR/invalid.mlir#44"}
+  {:id "e1f-result-mute-llvm-global" :mode :mute-verify :op "llvm.mlir.global" :subject "result LLVMIR/invalid.mlir#147"}]}

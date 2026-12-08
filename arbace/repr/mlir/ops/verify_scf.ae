@@ -190,7 +190,7 @@
 
 (defn- verify-region-branch
   ;; mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyRegionBranchOpInterface (areTypesCompatible's default,
-  ;; ==); the note "region branch point" left out
+  ;; ==); the note "region branch point" at the op (parent) or the terminator, in the result map (E1f)
   [op]
   (when-let [{:keys [successors entry inputs]} (get region-branch-models (asm/op-name op))]
     (some (fn [point]
@@ -201,14 +201,15 @@
                                         (if (= :parent point) "parent" (str "Operation " (asm/op-name (first point))))
                                         " to "
                                         (if (= :op s) (str "Operation " (asm/op-name op)) (str "Region #" (second s))))
-                              ops (operands-of s) ins (inputs op s)]
+                              ops (operands-of s) ins (inputs op s)
+                              noted (fn [m] {:message m :notes [[(if (= :parent point) op (first point)) "region branch point"]]})]
                           (if (not= (count ops) (count ins))
-                            (c/op-error op (str edge ": region branch point has " (count ops) " operands, but region successor needs "
-                                                (count ins) " inputs"))
+                            (noted (c/op-error op (str edge ": region branch point has " (count ops) " operands, but region successor needs "
+                                                       (count ins) " inputs")))
                             (some (fn [[i a b]]
                                     (when-not (same-type? a b)
-                                      (c/op-error op (str edge ": successor operand type #" i " " (vu/quoted a)
-                                                          " should match successor input type #" i " " (vu/quoted b)))))
+                                      (noted (c/op-error op (str edge ": successor operand type #" i " " (vu/quoted a)
+                                                                 " should match successor input type #" i " " (vu/quoted b))))))
                                   (map vector (range) ops ins)))))
                       (successors op point)))))
           (branch-points op))))
@@ -235,10 +236,13 @@
 ;; scf (mlir/lib/Dialect/SCF/IR/SCF.cpp)
 
 (defn- verify-and-get-terminator
-  ;; SCF.cpp: verifyAndGetTerminator<TerminatorTy> (the note "terminator here" left out): [terminator nil] or [nil message]
+  ;; SCF.cpp: verifyAndGetTerminator<TerminatorTy>: [terminator nil] or [nil message], the note "terminator here" at the
+  ;; terminator in the result map (E1f)
   [op r ^String tname ^String message]
   (let [t (when (and r (not (c/region-empty? r))) (block-back (entry-block r)))]
-    (if (op-named? t tname) [t nil] [nil (c/op-error op message)])))
+    (if (op-named? t tname)
+      [t nil]
+      [nil (if t {:message (c/op-error op message) :notes [[t "terminator here"]]} (c/op-error op message))])))
 
 (defn- execute-region-verify
   ;; SCF.cpp: ExecuteRegionOp::verify
@@ -441,7 +445,7 @@
                         (op-named? o "tensor.parallel_insert_slice")
                         (let [d (first (vu/var-values o "dest"))]
                           (when (and fbody d (not (contains? out-ids (value-id d))))
-                            (c/op-error o "may only insert into an output block argument")))))
+                            (vu/at o "may only insert into an output block argument")))))
                     (block-ops (entry-block (first rs)))))))))))
 
 (defn- if-verify
@@ -458,7 +462,7 @@
   (or (implicit-terminator op "scf.yield") (verify-region-branch op)))
 
 (defn- index-switch-verify
-  ;; SCF.cpp: scf::IndexSwitchOp::verify (the notes left out)
+  ;; SCF.cpp: scf::IndexSwitchOp::verify (the notes at the yield in the result map, E1f)
   [op]
   (let [rs (regions op) cases (c/array-values (c/get-attr op "cases")) ncase (max 0 (dec (count rs)))
         rts (result-types op)
@@ -470,10 +474,12 @@
               (not (op-named? t "scf.yield"))
               (c/op-error op (str "expected region to end with scf.yield, but got " (asm/op-name t)))
               (not= (count (operand-types t)) (count rts))
-              (c/op-error op (str "expected each region to return " (count rts) " values, but " nm " returns " (count (operand-types t))))
+              {:message (c/op-error op (str "expected each region to return " (count rts) " values, but " nm " returns " (count (operand-types t))))
+               :notes [[t "see yield operation here"]]}
               :else
               (some (fn [[i rt ot]] (when-not (same-type? rt ot)
-                                      (c/op-error op (str "expected result #" i " of each region to be " (vu/quoted rt)))))
+                                      {:message (c/op-error op (str "expected result #" i " of each region to be " (vu/quoted rt)))
+                                       :notes [[t (str nm " returns " (vu/quoted ot) " here")]]}))
                     (map vector (range) rts (operand-types t))))))]
     (cond
       (not= (count cases) ncase) (c/op-error op (str "has " ncase " case regions but " (count cases) " case values"))
@@ -517,7 +523,7 @@
                       :else
                       (some (fn [[i rt ot]]
                               (when-not (same-type? rt ot)
-                                (c/op-error reduce (str "expects type of " i "-th reduction operand: " (vu/quoted ot)
+                                (vu/at reduce (str "expects type of " i "-th reduction operand: " (vu/quoted ot)
                                                         " to be the same as the " i "-th result type: " (vu/quoted rt)))))
                             (map vector (range nred) (result-types op) (operand-types reduce)))))))))))))
 
