@@ -18,12 +18,15 @@
                                   m2g's AOT level (doc/mlir/MLIRI.md §9): each AOT run (WORK/aot/ID.{out,err,code,stats}) judged
                                   by its CHECK lines, required compiled and equal to eval's run beside it (WORK/out/ID.*); a
                                   non-pass that is eval's in eval's classes (EVAL-CLASSES), else in CLASSES; eval's controls at
-                                  the AOT level and m2g's (AOT-CONTROLS); RESULTS compared with the fresh rows (or written)"
+                                  the AOT level and m2g's (AOT-CONTROLS); RESULTS compared with the fresh rows (or written)
+    yaml-tables WORK SRCROOT      m2g's Linalg YAML cases' table from mlir/linalg-named-maps.edn (WORK/m2g-yaml.tsv) and the
+                                  pin's YAML's (WORK/m2g-yaml.pin.tsv), which m2g check requires equal (queue 633, N7)"
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.print :as p]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.apfloat :as af]
+            [arbace.repr.mlir.affine :as affine]
             [arbace.mlir.linalg-yaml :as ly]
             [arbace.mlir.corpus.runs :as runs]
             [arbace.mlir.lit.shell :as sh]
@@ -63,6 +66,7 @@
   them: :option, a driver option that gives the pass's semantics; else the run's class (doc/mlir/MLIRI.md, \"The pipeline's
   semantics\")."
   {"test-cf-assert" {:option "--assert-no-abort"}
+   "test-lower-to-arm-sme" {:option "--arm-sme"}
    "generate-runtime-verification" {:option "--runtime-verification"}
    "test-expand-math" {:class :math-expansion}
    "test-math-polynomial-approximation" {:class :math-approximation}
@@ -106,18 +110,29 @@
   "The runs of a test's TEXT: [{:line :entry :result :not :stderr :filecheck [args] :passes [names] :options [driver args]
   :tools [the stages' tools]}], one a RUN line with an mlir-runner stage, in order."
   [^String text]
-  (let [scr (runs/script text)]
+  (let [scr (runs/script text)
+        lines (vec (for [l (runs/run-lines (:script scr))]
+                     (let [cmds (runs/commands (substitute-runner (:text l)))]
+                       [l (mapv (fn [c] (assoc (runs/unwrap (:words c)) :cmd c)) cmds)])))
+        opt-options (fn [stages] (vec (for [s stages :when (= "mlir-opt" (:tool s)) o (runs/options (:args s)) :when (:name o)] o)))
+        ;; a runner that reads %t: the passes of the RUN line before it whose mlir-opt wrote %t (`%{compile}` with `-o %t`
+        ;; on a line of its own, ArmSME's outerproduct-f32 and -f64: queue 633, N7)
+        t-options (fn [k] (some (fn [[_ stages]]
+                                  (when (some (fn [s] (and (= "mlir-opt" (:tool s))
+                                                           (some #(and (= "o" (:name %)) (= "%t" (:value %))) (runs/options (:args s)))))
+                                              stages)
+                                    (opt-options stages)))
+                                (rseq (subvec lines 0 k))))]
     (vec
-     (for [l (runs/run-lines (:script scr))
-           :let [cmds (runs/commands (substitute-runner (:text l)))
-                 stages (mapv (fn [c] (assoc (runs/unwrap (:words c)) :cmd c)) cmds)
-                 ri (first (keep-indexed (fn [i s] (when (runner-tools (:tool s)) i)) stages))]
+     (for [[k [l stages]] (map-indexed vector lines)
+           :let [ri (first (keep-indexed (fn [i s] (when (runner-tools (:tool s)) i)) stages))]
            :when ri
            :let [runner (nth stages ri)
                  ropts (runner-options (:args runner))
                  opt (fn [n d] (let [v (get ropts n)] (if (string? v) v d)))
                  before (subvec stages 0 ri)
-                 popts (vec (for [s before :when (= "mlir-opt" (:tool s)) o (runs/options (:args s)) :when (:name o)] o))
+                 popts (let [o (opt-options before)]
+                         (if (and (empty? o) (some #{"%t"} (:args runner))) (or (t-options k) []) o))
                  passes (mapv :name popts)
                  after (subvec stages (inc ri))
                  fcs (first (filter #(= "FileCheck" (:tool %)) after))]]
@@ -261,6 +276,35 @@
 (defn- slurp-or [^String path d]
   (if (.exists (File. path)) (m/slurp-latin1 path) d))
 
+(defn yaml-cases-table
+  "The driver's table of Linalg's YAML ops (linalg-yaml-table's format) made from mlir/linalg-named-maps.edn (E1e's table of
+  the pin's LinalgNamedStructuredOps.yaml, its maps repr/mlir's forms, printed back by arbace.repr.mlir.affine): the input of
+  m2g's YAML cases (queue 633, N7; bin/repr-mlir eval m2g gen|check), the ops whose maps are not rank-polymorphic."
+  [edn]
+  (apply str
+         (for [[n {:keys [maps index-attrs]}] (sort-by key (:ops edn))
+               :when (and (seq maps) (pos? (long (second (first maps)))))]
+           (str "linalg." n "\t" (str/join ";" (map affine/print-map-or-set maps)) "\t"
+                (str/join ";" (for [[a syms defaults] index-attrs]
+                                (str a "=" (str/join "," (for [s syms]
+                                                           (if (and (symbol? s) (.startsWith (name s) "s"))
+                                                             (subs (name s) 1)
+                                                             (throw (ex-info (str n ": an index attribute's result not a symbol") {})))))
+                                     ":" (str/join "," defaults))))
+                "\n"))))
+
+(defn yaml-tables
+  "WORK/m2g-yaml.tsv, m2g's YAML cases' table (yaml-cases-table of the committed mlir/linalg-named-maps.edn), and when SRC (the
+  pin's mlir/test) has the pin's YAML beside it, WORK/m2g-yaml.pin.tsv, the run's table (linalg-yaml-table of the YAML, E2's
+  port): bin/repr-mlir eval m2g check requires them equal as the driver reads them."
+  [work src]
+  (let [edn (read-string (slurp "mlir/linalg-named-maps.edn"))
+        yaml (File. (str src "/../" (subs yaml-path (count "mlir/"))))]
+    (spit (str work "/m2g-yaml.tsv") (yaml-cases-table edn))
+    (when (.exists yaml)
+      (spit (str work "/m2g-yaml.pin.tsv")
+            (linalg-yaml-table (m/slurp-latin1 (.getPath yaml)) (read-string (slurp "mlir/linalg-named-ops.edn")))))))
+
 (defn prepare
   "LIST's files read, their generic prints written, their runs planned (see the namespace's doc); with AOT-CONTROLS (m2g's,
   bin/repr-mlir eval --aot) also WORK/aot-runs.tsv, their runs: ID, NAME, the count of m2g's options, the options, the driver's
@@ -326,13 +370,14 @@
       (spit (str work "/aot-runs.tsv")
             (apply str
                    (for [c (read-controls aot-controls-path)
-                         :when (#{:m2g-swap :m2g-mutate :m2g-flags :m2g-uncompiled} (:kind c))
+                         :when (#{:m2g-swap :m2g-mutate :m2g-flags :m2g-skip :m2g-uncompiled} (:kind c))
                          :let [[x r] (by-id (:subject c))]
                          :when (and x (= :read (:read x)))
                          :let [opts (case (:kind c)
                                       :m2g-swap ["--swap" (str (:op c) "=" (:other c))]
                                       :m2g-mutate ["--mutate" (:op c) (pr-str (:from c)) (pr-str (:to c))]
                                       :m2g-flags (vec (:flags c))
+                                      :m2g-skip ["--skip" (:op c)]
                                       :m2g-uncompiled ["--interpreter"])]]
                      (str "control:" (:id c) "\t" (:name x) "\t" (count opts) "\t" (str/join "\t" opts) "\t"
                           (str/join "\t" (driver-args r (str work "/gen/" (:name x) ".rv.tsv"))) "\n"))))))
@@ -677,31 +722,43 @@
 ;; the interpreter's run of it (eval's driver), the two the same
 
 (def aot-results-header
-  ";; mliri's AOT level, m2g (bin/repr-mlir eval --aot --record; doc/mlir/MLIRI.md §9): [ID RESULT REASON DIGEST], each run of
+  ";; mliri's AOT level, m2g (bin/repr-mlir eval --aot --record; doc/mlir/MLIRI.md §9): [ID RESULT REASON DIGEST OPS COUNTS], each run of
 ;; test/mlir/eval-results.edn (ID FILE#LINE, FILE under mlir/test at llvmorg-23.1.5) run by its module's AOT program (m2g's Go
 ;; file built with the driver by TamaGo's go): RESULT :pass when the test's CHECK lines and lit's exit status pass it, every region
 ;; ran compiled and its verdict and stdout are eval's (the interpreter's run beside it), else :fail with REASON (\"as eval: \" and
 ;; eval's reason when eval's run fails the same way, \"m2g: ...\" when the levels differ or the run is not compiled); DIGEST the
-;; first 16 hex digits of its stdout's SHA-256; :unread and :no-runs rows as eval's. Read with the Clojure reader.
+;; first 16 hex digits of its stdout's SHA-256; OPS the ops the run executed (its steps), COUNTS the first 16 hex digits of the
+;; SHA-256 of its count of each op name (MLIRI_AOT_STATS's `count NAME N` lines; queue 633, N7: the two levels' counts equal for
+;; every run, else :fail); :unread and :no-runs rows as eval's. Read with the Clojure reader.
 ")
 
 (defn- digest16 ^String [^String s] (subs (sha256 s) 0 16))
 
 (defn- aot-stats
-  "An AOT run's summary (MLIRI_AOT_STATS): {:attached :regions :ops :inlined :interpreted :own {OP N}}, nil without."
+  "A run's summary (MLIRI_AOT_STATS, the AOT program's and the interpreter's): {:attached :regions :ops :inlined :interpreted
+  :own {OP N} :steps :counts {OP N} :counts-text}, nil without; :counts the times each op name ran, :counts-text its lines."
   [^String path]
   (when-let [t (slurp-or path nil)]
     (reduce (fn [m ^String l]
               (let [[k a b] (str/split l #" ")]
                 (cond (= k "own") (assoc-in m [:own a] (Long/parseLong b))
+                      (= k "count") (-> m (assoc-in [:counts a] (Long/parseLong b)) (update :counts-text str l "\n"))
                       (and k a) (assoc m (keyword k) (Long/parseLong a))
                       :else m)))
-            {:own {}} (str/split-lines t))))
+            {:own {} :counts {} :counts-text ""} (str/split-lines t))))
+
+(defn- counts-diff
+  "The first op name whose count differs between eval's run's stats ES and the AOT run's AS, as a reason, or nil."
+  [es as]
+  (when (and es as (not= (:counts es) (:counts as)))
+    (let [k (first (sort (filter #(not= (get (:counts es) %) (get (:counts as) %))
+                                 (distinct (concat (keys (:counts es)) (keys (:counts as)))))))]
+      (str "m2g: op counts differ from eval: " k " " (get (:counts es) k 0) " at eval, " (get (:counts as) k 0) " at AOT"))))
 
 (defn- aot-verdict
   "An AOT run's row's [RESULT REASON] from its run (o e c stats) and eval's (eo ee ec): the CHECK lines' verdict of each, the
   AOT run required compiled and equal to eval's."
-  [r file [o e c st] [eo ee ec]]
+  [r file [o e c st] [eo ee ec est]]
   (let [[va ra] (judge-run r file o e c)
         [ve re] (judge-run r file eo ee ec)]
     (cond
@@ -710,6 +767,8 @@
       (pos? (long (:interpreted st))) [:fail (str "m2g: " (:interpreted st) " region runs by the interpreter")]
       (not= [va ra] [ve re]) [:fail (clip (str "m2g: differs from eval: eval " (name ve) " " (pr-str re) ", AOT " (name va) " " (pr-str ra)) 300)]
       (not= (digest16 o) (digest16 eo)) [:fail (str "m2g: differs from eval: stdout " (digest16 eo) " at eval, " (digest16 o) " at AOT")]
+      (nil? est) [:fail "m2g: eval's run wrote no op counts"]
+      (counts-diff est st) [:fail (counts-diff est st)]
       (= :pass va) [:pass ""]
       :else [:fail (str "as eval: " ra)])))
 
@@ -744,7 +803,7 @@
                                                                (update :inlined + (or (:inlined st) 0))
                                                                (update :own #(merge-with + % (:own st)))))))
                                     (conj (into [id] (aot-verdict r (src-path src (:file x)) a (outs "out" id)))
-                                          (digest16 (first a))))))]
+                                          (digest16 (first a)) (:steps st) (when st (digest16 (:counts-text st)))))))]
                 row))
         cls (fn [[id res ^String reason :as row]]
               (if (or (#{:unread :no-runs} res) (.startsWith reason "as eval: "))
@@ -788,6 +847,11 @@
                                  :m2g-mutate (str "a program with " (:op c) "'s case's " (pr-str (:from c)) " made " (pr-str (:to c)))
                                  :m2g-flags (str "a program written with m2g's " (str/join " " (:flags c))))
                                ": " (name v) (when-not op-ok " (not compiled)"))])
+                       :m2g-skip
+                       (let [[v why] (aot-verdict r file (outs "aot" (str "control:" (:id c))) (outs "out" (:subject c)))
+                             counted (.startsWith ^String why "m2g: op counts differ")]
+                         [(:id c) (if (and (= :fail v) counted) :ok :wrong)
+                          (str "a program without " (:op c) "'s ops, judged beside eval's run: " (name v) " (" why ")")])
                        :m2g-uncompiled
                        (let [v (first (aot-verdict r file (outs "aot" (str "control:" (:id c))) (outs "out" (:subject c))))]
                          [(:id c) (if (= :fail v) :ok :wrong) (str "the subject run by the interpreter, judged as an AOT run: " (name v))])
@@ -833,4 +897,5 @@
     "prepare" (apply prepare args)
     "judge" (apply judge args)
     "judge-aot" (apply judge-aot args)
+    "yaml-tables" (apply yaml-tables args)
     (do (println (str "arbace.mlir.mliri: unknown verb " verb)) (System/exit 2))))
