@@ -278,7 +278,8 @@
     "expects a trailing functional type with one argument and one result"]])
 
 ;; [label TEXT op-name message-or-nil]: a registration's :verify (the C++ verify() ported) on the section's first op of that
-;; name: nil when it verifies, else the message MLIR's -verify-diagnostics tests expect (contained)
+;; name (op-name :section: the whole section's asm/verify-failure): nil when it verifies, else the message MLIR's
+;; -verify-diagnostics tests expect (contained)
 (def verify-cases
   [["verify: dma_start valid" "func.func @d(%a: memref<16xf32>, %b: memref<16xf32>, %t: memref<1xi32>, %i: index) {\n  memref.dma_start %a[%i], %b[%i], %i, %t[%i] : memref<16xf32>, memref<16xf32>, memref<1xi32>\n  \"func.return\"() : () -> ()\n}\n"
     "memref.dma_start" nil]
@@ -362,11 +363,11 @@
    ;; E1d: gpu.launch's and gpu.func's verifiers beyond ODS (mlir/test/Dialect/GPU/invalid.mlir's sections, the expected-error
    ;; lines dropped)
    ["verify: gpu.launch body empty" "func.func @empty_body(%sz : index) {\n  \"gpu.launch\"(%sz, %sz, %sz, %sz, %sz, %sz) ({\n  }) {operandSegmentSizes = array<i32: 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>} : (index, index, index, index, index, index) -> ()\n  return\n}\n"
-    "gpu.launch" "body region is empty"]
+    :section "body region is empty"]
    ["verify: gpu.launch region arguments" "func.func @no_region_attrs(%sz : index) {\n  \"gpu.launch\"(%sz, %sz, %sz, %sz, %sz, %sz) ({\n  ^bb1(%bx: index, %by: index, %bz: index,\n       %tx: index, %ty: index, %tz: index):\n    gpu.terminator\n  }) {operandSegmentSizes = array<i32: 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>} : (index, index, index, index, index, index) -> ()\n  return\n}\n"
-    "gpu.launch" "expected at least 12 region arguments, but got 6"]
+    :section "expected at least 12 region arguments, but got 6"]
    ["verify: gpu.launch terminator" "func.func @launch_requires_gpu_return(%sz : index) {\n  // @expected-note@+1 {{in 'gpu.launch' body region}}\n  gpu.launch blocks(%bx, %by, %bz) in (%sbx = %sz, %sby = %sz, %sbz = %sz)\n             threads(%tx, %ty, %tz) in (%stx = %sz, %sty = %sz, %stz = %sz) {\n    %one = arith.constant 1 : i32\n    \"gpu.yield\"(%one) : (i32) -> ()\n  }\n  return\n}\n"
-    "gpu.launch" "expected 'gpu.terminator' or a terminator with successors"]
+    :section "expected 'gpu.terminator' or a terminator with successors"]
    ["verify: gpu.func attribution type" "module {\n  gpu.module @gpu_funcs {\n    gpu.func @kernel() workgroup(%0: i32) {\n      gpu.return\n    }\n  }\n}\n"
     "gpu.func" "expected memref type in attribution"]
    ["verify: gpu.func workgroup memory space" "module {\n  gpu.module @gpu_funcs {\n    gpu.func @kernel() workgroup(%0: memref<4xf32, #gpu.address_space<private>>) {\n      gpu.return\n    }\n  }\n}\n"
@@ -411,10 +412,15 @@
                                         xs))
                   forms))))
 
-(defn- verify-of [text nm]
-  (let [r (m/read-section text) op (first-op-named (:forms r) nm)
-        v (:verify (.get ^java.util.Map asm/op-registry nm))]
-    (if (and op v) (v op) [:no-op-or-verifier (pr-str (or (:error r) (:custom r)))])))
+(defn- verify-of
+  "The case's verification: :section, the whole section's (asm/verify-failure); else the op `nm`'s :verify on its first op."
+  [text nm]
+  (let [r (m/read-section text)]
+    (if (= :section nm)
+      (if-let [fs (:forms r)] (asm/verify-failure fs) [:no-forms (pr-str (or (:error r) (:custom r)))])
+      (let [op (first-op-named (:forms r) nm)
+            v (:verify (.get ^java.util.Map asm/op-registry nm))]
+        (if (and op v) (v op) [:no-op-or-verifier (pr-str (or (:error r) (:custom r)))])))))
 
 (defn- loaded? [need]
   (case need
