@@ -61,11 +61,10 @@ Exit 0 when all hold. A1 owns the final numbers: the recorded rows are written o
 
 ### Measured (the host's FileCheck, `--filecheck host`, the VM, one core of the 4)
 
-`bin/filecheck self-check --filecheck host`: 154 tests in 1.6 s: pass 117, refused 2, unresolved 10, fail 17, unsupported 3, xfail 3, xpass 1,
-flaky-pass 1; 0 status differences and 0 RUN-line differences against lit's own; 82 unit cases, 0 failing; 5 controls and 2 positive
-checks as they must. The two refused: `FileCheck/dump-input/annotations.txt` (class `:python-tool`: line 87 runs `%python`, python is not
-an Arbace tool; its other RUN lines run) and `lit-self/missing-tool-fails.txt` (`:unmapped-tool-by-design`). 88 of the 89 FileCheck tests pass.
-`--filecheck arbace` today: 87 tests refused for the missing `arbace.filecheck/run`, so the self-check fails there until A1 merges.
+`bin/filecheck self-check --filecheck host`: 154 tests in 1.8 s: pass 118, refused 1, unresolved 10, fail 17, unsupported 3, xfail 3, xpass 1,
+flaky-pass 1; 0 status differences and 0 RUN-line differences against lit's own; 82 unit cases, 0 failing; 6 controls and 3 positive
+checks as they must. The one refused: `lit-self/missing-tool-fails.txt` (`:unmapped-tool-by-design`). All 89 FileCheck tests pass.
+`--filecheck arbace` today: the tests that run FileCheck are refused for the missing `arbace.filecheck/run`, so the self-check fails there until A1 merges.
 
 ## The reference
 
@@ -90,7 +89,10 @@ No case found where 23.1.7 differs from what the pin's sources say.
 - **DECISION 1: `2>&1` of an in-process pipeline merges stderr first, then stdout.** Real lit runs processes whose stderr is unbuffered and stdout buffered,
   so a tool's diagnostics come first in `2>&1`; an in-process tool has the two as separate byte arrays, so the merge is that order. No test of FileCheck's
   suite interleaves, the 89 agree with lit.
-- **DECISION 2: `%python` is not an Arbace tool.** `dump-input/annotations.txt` is refused with the name, class `:python-tool` (by design).
+- **DECISION 2: `%python` is a narrow table, not an interpreter** (the coordinator, 2026-12-08). `arbace.mlir.lit.tools/python-programs` maps the exact `-c` programs the corpora use,
+  matched byte for byte after substitution, to Arbace equivalents: `print("x\n" * 10**5, end="")` (annotations.txt line 87: 100,000 lines of `x`). Any other program or
+  option is refused with the tool's name (class `:python-tool`, now holding no FileCheck test). By hand, `test/mlir/lit-ref/python-diff.ae`: the 200,000 bytes equal the host's python3's.
+  Control `python-program-one-char-changed` (`10**5` -> `10**4`) must be refused.
 - **DECISION 3: the host's FileCheck is a development mode only** (`--filecheck host`), never a default, never recorded.
 - **DECISION 4: the features are data, not the host's.** `test/mlir/lit-host-features.edn`: an x86_64 Linux host without GPUs, `non-root-user` deliberately absent.
 - **DECISION 5: `cp` is in the table** (one test, `dump-input/context.txt`, copies a file), as `cp SRC DST` with no option; any option is refused.
@@ -128,4 +130,4 @@ A sample of how many would pass was not possible: A1's port was not merged (its 
 
 - `--filecheck arbace` untested until `arbace.filecheck/run` exists: record `filecheck-results.edn`, class the rows A1's port leaves non-passing.
 - Tools for track C (MLIR's suite): `mlir-opt`, `mlir-translate` and the rest are the table's to take; every unmapped option of a mapped tool is a refusal.
-- Not ported: `%python`, `win32Escapes`, lit's external shell (`execute_external`), `Output/` cleanup between runs, timeouts, `--per-test-coverage`.
+- Not ported: `%python` beyond its table, `win32Escapes`, lit's external shell (`execute_external`), `Output/` cleanup between runs, timeouts, `--per-test-coverage`.
