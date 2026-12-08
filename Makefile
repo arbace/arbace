@@ -1634,3 +1634,7 @@ mlir-translate-check: ## ML9: the llvm dialect translated to LLVM IR (arbace.mli
 .PHONY: mlir-import-check
 mlir-import-check: ## ML9: LLVM IR imported into the llvm dialect (arbace.mlir.llvm-import), Target/LLVMIR/Import's sections judged by their own CHECK lines and its files by lit, against test/mlir/import-results.edn, the classes and the controls (bin/repr-mlir import check [--record]; RECORD=1)
 	bin/repr-mlir import check $(if $(RECORD),--record)
+
+.PHONY: mlir-import-intrinsics
+mlir-import-intrinsics: ## ML9's import: the intrinsic table mlir/llvm-import-intrinsics.edn made afresh from the pinned .td files and compared (bin/repr-mlir import intrinsics check; GEN=1: gen)
+	bin/repr-mlir import intrinsics $(if $(GEN),gen,check)

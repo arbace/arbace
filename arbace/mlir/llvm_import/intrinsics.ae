@@ -1,0 +1,474 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/Target/LLVMIR/LLVMImportInterface.cpp
+;; (LLVMImportInterface::convertIntrinsic, convertUnregisteredIntrinsic), mlir/lib/Target/LLVMIR/ModuleImport.cpp
+;; (convertIntrinsic, convertIntrinsicArguments, convertValue's MetadataAsValue, convertMetadataToAttr, processFunction's
+;; skip of convertible intrinsics), mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMIRToLLVMTranslation.cpp and
+;; Dialect/NVVM/LLVMIRToNVVMTranslation.cpp (isConvertibleIntrinsic, convertIntrinsicImpl), the mlirBuilder of
+;; mlir/include/mlir/Dialect/LLVMIR/LLVMOpBase.td's LLVM_IntrOpBase and LLVMIntrinsicOps.td's LLVM_NoAliasScopeDeclOp (as
+;; LLVMIRConversionGen.cpp's emitOneMLIRBuilder writes them), llvm/lib/AsmParser/LLParser.cpp (validateEndOfModule's
+;; declarations of intrinsics called undeclared) and llvm/lib/IR/AutoUpgrade.cpp (UpgradeIntrinsicFunction's attributes:
+;; Intrinsic::getAttributes), by hand; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.intrinsics
+  "Intrinsics (queue 633, track R; doc/mlir/IMPORT.md): a call of an intrinsic the LLVM or NVVM dialect converts as its op
+  (the default mlirBuilder of LLVM_IntrOpBase, or a custom one ported here), any other as llvm.call_intrinsic, a metadata
+  operand as llvm.mlir.metadata_as_value; the declarations of convertible intrinsics skipped; an intrinsic's attributes
+  as Intrinsic::getAttributes gives them (LLParser resets a declaration's to them, AutoUpgrade.cpp:2005), and the
+  intrinsics a module calls without declaring them declared (LLParser.cpp:358). The table is mlir/llvm-import-intrinsics.edn
+  (arbace.mlir.llvm-import.intrinsics-gen). A custom mlirBuilder not ported is refused."
+  (:require [arbace.mlir.llvm-import.ir :as ir :refer [refuse]]
+            [arbace.mlir.llvm-import.build :as b]
+            [arbace.mlir.llvm-import.types :as ty]
+            [arbace.mlir.llvm-import.constants :as c]
+            [arbace.mlir.llvm-import.insts :as in]
+            [arbace.mlir.llvm-import.mdnode :as mn]
+            [arbace.mlir.llvm-import.metadata :as md]
+            [arbace.repr.llvm.intr :as intr]
+            [arbace.string :as str])
+  (:import (java.util HashMap)))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the table
+
+(defn- table-path ^String []
+  (or (System/getenv "REPR_MLIR_IMPORT_INTRINSICS")
+      (let [f (java.io.File. "mlir/llvm-import-intrinsics.edn")] (when (.exists f) (.getPath f)))
+      (some (fn [^String d] (let [f (java.io.File. d "mlir/llvm-import-intrinsics.edn")] (when (.exists f) (.getPath f))))
+            (.split (or (System/getenv "ARBACE_PATH") "") ":"))
+      "mlir/llvm-import-intrinsics.edn"))
+
+(defn- sha256 ^String [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s java.nio.charset.StandardCharsets/UTF_8))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
+
+(defonce ^:private the-table
+  (delay
+    (require 'arbace.repr.llvm.intr-table)
+    (let [t (binding [*read-eval* false] (read-string (slurp (table-path))))
+          names (mapv #(first (str/split % #" ")) (str/split-lines @(resolve 'arbace.repr.llvm.intr-table/lines)))
+          index (HashMap.)]
+      (doseq [[i n] (map-indexed vector names)] (.put index n i))
+      (assoc t :ok (= (:names-sha256 t) (sha256 (str/join "\n" names)))
+             :lines (str/split-lines (:attrs t)) :index index :barrier-set (set (:barrier t))))))
+
+(defn- table []
+  (let [t @the-table]
+    (when-not (:ok t) (refuse "mlir/llvm-import-intrinsics.edn and arbace.repr.llvm.intr-table name different intrinsics"))
+    t))
+
+(defn intrinsic-id
+  "Function::getIntrinsicID's intrinsic of the function name `nm` (Intrinsic::lookupIntrinsicID): its base name, nil for none."
+  [^String nm]
+  (:name (intr/lookup nm)))
+
+(defn convertible?
+  "LLVMImportInterface::isConvertibleIntrinsic of the function name `nm`."
+  [nm]
+  (when-let [id (intrinsic-id nm)]
+    (let [t (table)] (boolean (or (get (:registered t) id) (contains? (:barrier-set t) id))))))
+
+(defn- resolve-type [t]
+  (if (ir/named? t)
+    (if-let [[es packed?] (ir/struct-body t)] (apply list (if packed? 'packed 'struct) es) t)
+    t))
+
+(defn- type-str ^String [t] ((requiring-resolve 'arbace.repr.llvm.print/type-str) t))
+
+(defn- signature-valid? [nm fty]
+  (when-let [e (intr/lookup nm)] (nil? (intr/signature-error e fty type-str resolve-type))))
+
+(defn- range-form [[_ lo hi] t]
+  (let [w (long (ir/int-width (ir/elem-type (ir/norm-type t))))
+        trunc (fn [^long v] (let [m (.shiftLeft java.math.BigInteger/ONE (int w))
+                                  u (.mod (biginteger v) m)]
+                              (if (.testBit u (int (dec w))) (.subtract u m) u)))]
+    (list :range (str "i" w " " (trunc lo) ", " (trunc hi)))))
+
+(defn attributes
+  "Intrinsic::getAttributes of the intrinsic `nm` with the function type `fty` ((fn R [P...])): {:fn [ATTR...] :ret [...]
+  :params [[...] ...]} in repr/llvm's attribute forms; nil when `nm` is no intrinsic or `fty` not its signature."
+  [nm fty]
+  (when-let [id (intrinsic-id nm)]
+    (when (signature-valid? nm fty)
+      (let [t (table)
+            i (.get ^HashMap (:index t) id)
+            [f a] (str/split (nth (:lines t) i) #" ")
+            [_ r ps] fty
+            sets (into {} (when a (for [p (str/split a #",")] (let [[k s] (str/split p #":")] [(Long/parseLong k) (nth (:arg-sets t) (Long/parseLong s))]))))
+            forms (fn [k ty] (mapv #(if (vector? %) (range-form % ty) %) (get sets k [])))]
+        {:fn (if (= f "-") [] (vec (nth (:fn-sets t) (Long/parseLong f))))
+         :ret (forms 0 r)
+         :params (vec (map-indexed (fn [i p] (forms (inc i) p)) (remove #{'&} ps)))}))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the module as LLParser leaves it: intrinsics declared, their attributes Intrinsic::getAttributes
+
+(defn- global-sym [^String k] (symbol "g" k))
+
+(defn- with-attributes
+  "The function form `f` with the attribute lists `as` ({:fn :ret :params})."
+  [f as]
+  (let [[h g r params & more] f
+        o (apply hash-map (drop-while #(not (keyword? %)) more))
+        pre (take-while #(not (keyword? %)) more)
+        i (atom -1)
+        params (mapv (fn [p] (if (= p '&) p (let [k (swap! i inc)] (vec (concat [(first p)] (get (:params as) k []) (filter symbol? (rest p)))))))
+                     params)
+        o (-> o (assoc :attrs (:fn as)) (cond-> (seq (:ret as)) (assoc :ret-attrs (:ret as)) (empty? (:ret as)) (dissoc :ret-attrs)))]
+    (apply list (concat [h g r params] pre (mapcat identity o)))))
+
+(defn- fn-type-of [f]
+  (list 'fn (ir/norm-type (nth f 2)) (vec (for [p (nth f 3)] (if (= p '&) '& (ir/norm-type (first p)))))))
+
+(defn- undeclared-calls
+  "The calls of functions named llvm.* the module does not define: [NAME FUNCTION-TYPE] in the order of the module."
+  [m]
+  (binding [ir/*m* m]
+    (vec (for [f (:functions m) :when (= 'llvm/define (first f))
+               blk (:blocks (ir/function-body f))
+               inst (:insts blk)
+               :let [b (:body inst)]
+               :when (#{'call 'invoke 'callbr} (first b))
+               :let [[t callee args] (ir/positional b 1)]
+               :when (and (ir/global-ref? callee) (let [k (ir/global-key callee)]
+                                                    (and (string? k) (str/starts-with? k "llvm.") (nil? (get-in m [:gv k])))))]
+           [(ir/global-key callee) (let [t (ir/norm-type t)] (if (and (seq? t) (= 'fn (first t))) t (list 'fn t (mapv #(ir/norm-type (first %)) args))))]))))
+
+(defn- mangled [k fty] (intr/mangled-name (intr/lookup k) fty type-str resolve-type))
+
+(defn- walk-forms
+  "The form `x` with `f` applied bottom up (lists stay lists, vectors vectors, maps of their kind)."
+  [f x]
+  (f (cond (seq? x) (apply list (map #(walk-forms f %) x))
+           (vector? x) (mapv #(walk-forms f %) x)
+           (map? x) (into (empty x) (map (fn [[k v]] [(walk-forms f k) (walk-forms f v)])) x)
+           :else x)))
+
+(defn- rename-uses
+  "Value::replaceAllUsesWith of the functions `renames` ({OLD-KEY NEW-KEY}) over the module's forms."
+  [m renames]
+  (let [r (fn [x] (if (and (ir/global-ref? x) (contains? renames (ir/global-key x))) (global-sym (get renames (ir/global-key x))) x))
+        w #(walk-forms r %)]
+    (-> m (update :functions (fn [fs] (mapv w fs))) (update :globals (fn [gs] (mapv w gs)))
+        (update :aliases (fn [as] (mapv w as))) (update :ifuncs (fn [is] (mapv w is)))
+        (update :md w) (update :named-md w))))
+
+;; AutoUpgrade.cpp's upgradeIntrinsicFunction1 (case 'm', the masked intrinsics) and UpgradeIntrinsicCall (case
+;; Intrinsic::masked_load ...): the alignment operand an `align` attribute of the pointer, made by IRBuilder's
+;; CreateMaskedLoad, CreateMaskedStore, CreateMaskedGather and CreateMaskedScatter (IRBuilder.cpp)
+
+(defn- masked-kind
+  "The masked intrinsic of four arguments AutoUpgrade upgrades the declaration `f` as: :load, :gather, :store, :scatter, nil."
+  [f]
+  (let [k (ir/global-key (second f))]
+    (when (and (= 'llvm/declare (first f)) (string? k) (= 4 (count (remove #{'&} (nth f 3)))))
+      (some (fn [[p kind]] (when (str/starts-with? k p) kind))
+            [["llvm.masked.load" :load] ["llvm.masked.gather" :gather] ["llvm.masked.store" :store] ["llvm.masked.scatter" :scatter]]))))
+
+(defn- align-of
+  "GetAlign / GetMaybeAlign of the alignment operand: a power of two; zero and others refused (an error of LLVM's, or the
+  data layout's ABI alignment, not ported)."
+  [a]
+  (let [v (last a)]
+    (if (and (integer? v) (pos? (long v)) (zero? (bit-and (long v) (dec (long v)))))
+      (long v)
+      (refuse (str "a masked intrinsic's alignment operand " (pr-str v) " (AutoUpgrade's)")))))
+
+(defn- upgrade-masked
+  "The masked intrinsic `f` of four arguments upgraded: the declaration of Intrinsic::getName's name at the module's end, each
+  call rebuilt (the operands without the alignment, `align` on the pointer, the tail kind, the fast-math flags of an FP call
+  and the metadata kept; the call's other attributes dropped), `f` erased."
+  [m f]
+  (let [kind (masked-kind f)
+        k (ir/global-key (second f))
+        [_ r ps] (fn-type-of f)
+        [nps ai pi] (case kind (:load :gather) [[(nth ps 0) (nth ps 2) (nth ps 3)] 1 0] (:store :scatter) [[(nth ps 0) (nth ps 1) (nth ps 3)] 2 1])
+        nfty (list 'fn r nps)
+        want (intr/mangled-name (intr/lookup (str "llvm.masked." (name kind))) nfty type-str resolve-type)
+        _ (when (get-in m [:gv want]) (when-not (= want k) (refuse (str "the masked intrinsic " k " upgraded to " want ", a name taken"))))
+        fp? (fn [t] (in/fp-type? t))
+        call (fn [x]
+               (if (and (seq? x) (= 'call (first x)) (ir/global-ref? (nth x 2 nil)) (= k (ir/global-key (nth x 2))))
+                 (let [[t _ args] (ir/positional x 1)
+                       o (ir/opts x 4)
+                       al (align-of (nth args ai))
+                       keep (fn [i] (let [a (nth args i)] [(first a) (last a)]))
+                       nargs (mapv (fn [i] (if (= i pi) [(first (nth args i)) (list :align al) (last (nth args i))] (keep i)))
+                                   (case kind (:load :gather) [0 2 3] (:store :scatter) [0 1 3]))]
+                   (apply list (concat ['call t (global-sym want) nargs]
+                                       (when (:tail o) [:tail (:tail o)])
+                                       (when (and (:fmf o) (fp? t)) [:fmf (:fmf o)])
+                                       (when (:md o) [:md (:md o)]))))
+                 x))
+        m (-> m (update :functions (fn [fs] (vec (remove #(= k (ir/global-key (second %))) fs))))
+              (update :gv dissoc k))
+        forms (tree-seq coll? seq [(:functions m) (:globals m) (:aliases m) (:ifuncs m) (:md m)])
+        _ (when (not= (count (filter #(and (ir/global-ref? %) (= k (ir/global-key %))) forms))
+                      (count (filter #(and (seq? %) (= 'call (first %)) (ir/global-ref? (nth % 2 nil)) (= k (ir/global-key (nth % 2)))) forms)))
+            (refuse (str "the masked intrinsic " k " used by no call (AutoUpgrade's)")))
+        m (update m :functions (fn [fs] (mapv #(if (= 'llvm/define (first %)) (walk-forms call %) %) fs)))
+        nf (list 'llvm/declare (global-sym want) r (mapv vector nps))]
+    (-> m (update :functions conj nf) (assoc-in [:gv want] {:kind :function :form nf}))))
+
+(defn upgrade-module
+  "LLParser::validateEndOfModule's intrinsics: each intrinsic the module calls undeclared declared by its call's type (in
+  the order of the names, at the module's end; one of no intrinsic or of another signature an LLParser error, refused);
+  then UpgradeCallsToIntrinsic of every function in turn: a declared intrinsic of a valid signature whose name is not
+  Intrinsic::getName's remangled (remangleIntrinsicFunction: a declaration of that name made at the module's end, or the
+  one there of the same type, its calls renamed, the old one erased), and every intrinsic's attributes
+  Intrinsic::getAttributes. AutoUpgrade's upgrades of older intrinsics by name (upgradeIntrinsicFunction1) are not ported."
+  [m]
+  (let [calls (undeclared-calls m)
+        _ (doseq [[k xs] (group-by first (distinct calls)) :when (> (count xs) 1)]
+            (refuse (str "the intrinsic " k " called undeclared by two function types")))
+        m (reduce (fn [m [k fty]]
+                    (cond
+                      (get-in m [:gv k]) m
+                      (nil? (intrinsic-id k)) (refuse (str "LLParser's error: unknown intrinsic '" k "'"))
+                      (not (signature-valid? k fty)) (refuse (str "LLParser's error: the intrinsic " k " called by another signature"))
+                      (not= k (mangled k fty)) (refuse (str "the intrinsic " k " called undeclared by another name than Intrinsic::getName's"))
+                      :else (let [[_ r ps] fty
+                                  f (list 'llvm/declare (global-sym k) r (mapv vector ps))]
+                              (-> m (update :functions conj f) (assoc-in [:gv k] {:kind :function :form f})))))
+                  m (sort-by first (distinct calls)))
+        intrinsic-decl? (fn [f] (let [k (ir/global-key (second f))]
+                                  (and (= 'llvm/declare (first f)) (string? k) (str/starts-with? k "llvm.")
+                                       (signature-valid? k (fn-type-of f)))))
+        ;; UpgradeCallsToIntrinsic in the order of the module: upgradeIntrinsicFunction1's masked memory intrinsics of four
+        ;; arguments, else remangleIntrinsicFunction
+        m (reduce (fn [m f]
+                    (let [k (ir/global-key (second f)) fty (fn-type-of f) want (when (intrinsic-decl? f) (mangled k fty))]
+                      (cond
+                        (masked-kind f) (upgrade-masked m f)
+                        (or (not (intrinsic-decl? f)) (= k want))
+                        m
+                        :else
+                        (let [existing (get-in m [:gv want])
+                              _ (when (and existing (not (and (= :function (:kind existing)) (= fty (fn-type-of (:form existing))))))
+                                  (refuse (str "the intrinsic " k " remangled to " want ", a name taken")))
+                              m (-> m (update :functions (fn [fs] (vec (remove #(= k (ir/global-key (second %))) fs))))
+                                    (update :gv dissoc k)
+                                    (rename-uses {k want}))]
+                          (if existing
+                            m
+                            (let [[_ r ps] fty
+                                  cc (:cconv (ir/opts f 4))
+                                  nf (cond-> (list 'llvm/declare (global-sym want) r (mapv #(if (= % '&) % (vector %)) ps))
+                                       cc (concat [:cconv cc]) true (->> (apply list)))]
+                              (-> m (update :functions conj nf) (assoc-in [:gv want] {:kind :function :form nf}))))))))
+                  m (:functions m))
+        up (fn [f]
+             (let [k (ir/global-key (second f))]
+               (if-let [as (when (and (string? k) (str/starts-with? k "llvm.")) (attributes k (fn-type-of f)))]
+                 (with-attributes f as)
+                 f)))
+        fs (mapv up (:functions m))]
+    (-> m (assoc :functions fs)
+        (update :gv (fn [gv] (reduce (fn [gv f] (assoc-in gv [(ir/global-key (second f)) :form] f)) gv fs))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; metadata operands (ModuleImport::convertValue's MetadataAsValue, convertMetadataToAttr)
+
+(defn- dattr [m kvs] (list 'dialect-attr "llvm" m kvs))
+
+(defn- metadata-attr
+  "convertMetadataToAttrImpl: the metadata operand `x` as an llvm metadata attribute, nil for a shape the dialect does not
+  model (a constant but an integer, a value but a function, a cycle, null, a specialized node)."
+  [x path]
+  (let [n (mn/node x)]
+    (cond
+      (mn/md-string x) (dattr "md_string" {:value (mn/md-string x)})
+      (and n (mn/tuple? n)) (when-not (contains? path (:id n))
+                              (let [ops (mapv #(metadata-attr % (conj path (:id n))) (mn/tuple-ops n))]
+                                (when (every? some? ops) (dattr "md_node" {:operands ops}))))
+      n (refuse "a specialized metadata node as a value (DebugImporter's)")
+      (mn/const-int x) (let [[t _] (mn/const-md x) ci (mn/const-int x)]
+                         (dattr "md_const" {:value (list 'int (ir/signed-value (ir/int-const t (biginteger (:v ci)))) t)}))
+      (and (vector? x) (= 2 (count x)) (ir/global-ref? (second x))
+           (= :function (:kind (get-in ir/*m* [:gv (ir/global-key (second x))]))))
+      (dattr "md_func" {:name (list 'sym (ir/global-key (second x)))})
+      :else nil)))
+
+(defn- md-key [x] (if-let [n (mn/node x)] [:node (:id n)] [:md x]))
+
+(defn convert-metadata-value
+  "ModuleImport::convertValue of a MetadataAsValue: an llvm.mlir.metadata_as_value at the insertion point (mapped, so each
+  metadata once); an error at the module's location and ::failed when the metadata has no attribute."
+  [_t x]
+  (let [k [:metadata-as-value (md-key x)]]
+    (or (b/lookup-value k)
+        (if-let [a (metadata-attr x #{})]
+          (b/map-value! k (b/result (b/create! "llvm.mlir.metadata_as_value" [] [(ty/convert-type 'metadata)]
+                                               :props {:metadata a})))
+          (do (b/diag! :error (b/module-loc) (str "unsupported metadata: " (mn/diag-md x)))
+              ::failed)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; convertIntrinsic
+
+(defn- convert-arguments
+  "ModuleImport::convertIntrinsicArguments: [operands attributes] (the immargs as attributes; with op bundles their operands
+  after, op_bundle_sizes and op_bundle_tags), ::failed when a value fails."
+  [args bundles bundles? imm imm-names]
+  (let [imm-of (zipmap imm imm-names)
+        attrs (vec (for [[i n] (map vector imm imm-names)]
+                     (let [a (nth args i) cst (ir/const-of (first a) (last a))]
+                       [(keyword n) (let [x (c/scalar-attr cst)] (if (nil? x) (refuse (str "the immarg " n " of no scalar constant")) x))])))
+        vals (loop [as (map-indexed vector args) out []]
+               (if-let [[i a] (first as)]
+                 (if (contains? imm-of i)
+                   (recur (rest as) out)
+                   (let [v (in/arg-value a)] (if (= v ::failed) ::failed (recur (rest as) (conj out v)))))
+                 out))]
+    (cond
+      (= vals ::failed) ::failed
+      bundles? (let [bvals (vec (for [[_ & ins] bundles, a ins] (in/arg-value a)))]
+                 (if (some #(= % ::failed) bvals)
+                   ::failed
+                   [(into vals bvals)
+                    (into attrs [[:op_bundle_sizes (list 'array 'i32 (mapv #(dec (count %)) bundles))]
+                                 [:op_bundle_tags (mapv first bundles)]])]))
+      :else [vals attrs])))
+
+(defn- unhandled! [] (b/error! nil (str "unhandled intrinsic: " (in/inst-text))))
+
+(defn- result-types [t] (let [rt (ty/convert-type t)] (if (= rt ty/void) [] [rt])))
+
+(defn- convert-unregistered!
+  "LLVMImportInterface::convertUnregisteredIntrinsic: llvm.call_intrinsic."
+  [inst nm t args o]
+  (let [r (convert-arguments args nil false [] [])]
+    (if (= r ::failed)
+      ::failed
+      (let [[vals _] r
+            ;; a control's broken mapping (test/mlir/controls-import.edn :intrin-name): the intrinsic's base name
+            nm (if (contains? b/*broken* :intrin-name) (or (intrinsic-id nm) nm) nm)
+            op (b/create! "llvm.call_intrinsic" vals (result-types t) :props {:intrin nm :op_bundle_sizes (list 'array 'i32 [])})]
+        (in/set-fastmath! op (in/fp-type? t) (set (:fmf o)))
+        (in/set-call-arg-attrs! op args (:ret-attrs o) #{})
+        (in/map-result! inst op)))))
+
+(defn- default-builder!
+  "LLVM_IntrOpBase's mlirBuilder: convertIntrinsicArguments, the op made of the operands and attributes, the fastmath flags
+  (requiresFastmath), the arguments' and results' attributes but the immargs' (requiresArgAndResultAttrs)."
+  [inst e t args o]
+  (let [r (convert-arguments args (:bundles o) (:bundles e) (:imm e) (:imm-names e))]
+    (if (= r ::failed)
+      ::failed
+      (let [[vals attrs] r
+            op (b/create! (:op e) vals (if (pos? (long (:results e))) [(ty/convert-type t)] []) :props (into {} attrs))]
+        ;; a control's broken mapping (test/mlir/controls-import.edn :intrinsic-fastmath): the fast-math flags dropped
+        (when (and (:fastmath e) (not (contains? b/*broken* :intrinsic-fastmath))) (in/set-fastmath! op (in/fp-type? t) (set (:fmf o))))
+        (when (:arg-res e) (in/set-call-arg-attrs! op args (:ret-attrs o) (set (:imm e))))
+        (in/map-result! inst op)))))
+
+(defn- noalias-scope-decl!
+  "LLVM_NoAliasScopeDeclOp's mlirBuilder (LLVMIntrinsicOps.td): the scope of the list operand; the intrinsic dropped when the
+  list's scopes are not known (no load or store names them), a failure when it names more than one."
+  [inst args]
+  (let [x (last (first args))
+        n (mn/node x)
+        scopes (when n (md/lookup-alias-scopes n))]
+    (cond
+      (nil? scopes) nil
+      (not= 1 (count scopes)) ::failed
+      :else (b/map-no-result! (or (:key inst) inst) (b/create! "llvm.intr.experimental.noalias.scope.decl" [] [] :props {:scope (first scopes)})))))
+
+(defn- int-attr!
+  "ModuleImport::matchIntegerAttr: the operand converted (a constant materialized), its IntegerAttr."
+  [a]
+  (when (= ::failed (in/arg-value a)) (refuse "matchIntegerAttr of a metadata operand"))
+  (let [x (c/scalar-attr (ir/const-of (first a) (last a)))]
+    (if (nil? x) (refuse "matchIntegerAttr of no integer constant") x)))
+
+(defn- md-string-arg [a what]
+  (or (mn/md-string (last a)) (refuse (str what " of no metadata string"))))
+
+(def ^:private rounding-modes
+  ;; llvm::convertStrToRoundingMode (FPEnv.cpp) and RoundingModeAttr's cases (LLVMEnums.td)
+  {"round.dynamic" "dynamic" "round.tonearest" "tonearest" "round.tonearestaway" "tonearestaway" "round.downward" "downward"
+   "round.upward" "upward" "round.towardzero" "towardzero"})
+
+(def ^:private exception-behaviors
+  ;; llvm::convertStrToExceptionBehavior (FPEnv.cpp) and FPExceptionBehaviorAttr's cases (LLVMEnums.td)
+  {"fpexcept.ignore" "ignore" "fpexcept.maytrap" "maytrap" "fpexcept.strict" "strict"})
+
+(defn- constrained!
+  "LLVM_ConstrainedIntr's mlirBuilder: the first numArgs operands (convertIntrinsicArguments), the exception behavior and the
+  rounding mode of the metadata operands after them (matchFPExceptionBehaviorAttr, matchRoundingModeAttr)."
+  [inst e t args]
+  (let [n (long (:num-args e))
+        r (convert-arguments (take n args) nil false [] [])]
+    (if (= r ::failed)
+      ::failed
+      (let [[vals _] r
+            ex (get exception-behaviors (md-string-arg (nth args (if (:rounding e) (inc n) n)) "matchFPExceptionBehaviorAttr"))
+            rm (when (:rounding e) (get rounding-modes (md-string-arg (nth args n) "matchRoundingModeAttr")))
+            _ (when (or (nil? ex) (and (:rounding e) (nil? rm))) (refuse "a constrained intrinsic's metadata (FPEnv's assertion)"))
+            props (cond-> {:fpExceptionBehavior (b/enum-int "FPExceptionBehavior" ex)}
+                    rm (assoc :roundingmode (b/enum-int "RoundingMode" rm)))]
+        (in/map-result! inst (b/create! (:op e) vals [(ty/convert-type t)] :props props))))))
+
+(defn- param-align
+  "CallBase::getParamAlign(i).valueOrOne(): the call's `align` attribute of the argument."
+  ^long [args i]
+  (or (some #(when (and (seq? %) (= :align (first %))) (long (second %))) (butlast (rest (nth args i)))) 1))
+
+(defn- converted [args idx] (let [vs (mapv #(in/arg-value (nth args %)) idx)] (if (some #(= ::failed %) vs) ::failed vs)))
+
+(defn- custom-builder!
+  "The custom mlirBuilders of LLVMIntrinsicOps.td ported: the matrix intrinsics (LLVM_MatrixColumnMajorLoadOp,
+  LLVM_MatrixColumnMajorStoreOp, LLVM_MatrixMultiplyOp, LLVM_MatrixTransposeOp) and the masked memory ones
+  (LLVM_MaskedLoadOp, LLVM_MaskedStoreOp, LLVM_masked_gather, LLVM_masked_scatter); nil for another."
+  [inst e t args o]
+  (let [rt (fn [] [(ty/convert-type t)])
+        mk (fn [idx results props]
+             (let [vs (converted args idx)]
+               (if (= vs ::failed) ::failed (in/map-result! inst (b/create! (:op e) vs results :props (props))))))
+        nontemporal? (some #(= "nontemporal" (mn/md-kind (first %))) (partition 2 (:md o)))
+        al (fn [i] (list 'int (param-align args i) 'i32))
+        masked (fn [i] (fn [] (cond-> {:alignment (al i)} nontemporal? (assoc :nontemporal 'unit))))]
+    (case (:def e)
+      "LLVM_MatrixMultiplyOp" (mk [0 1] (rt) #(array-map :lhs_rows (int-attr! (nth args 2)) :lhs_columns (int-attr! (nth args 3))
+                                                         :rhs_columns (int-attr! (nth args 4))))
+      "LLVM_MatrixTransposeOp" (mk [0] (rt) #(array-map :rows (int-attr! (nth args 1)) :columns (int-attr! (nth args 2))))
+      "LLVM_MatrixColumnMajorLoadOp" (mk [0 1] (rt) #(array-map :isVolatile (int-attr! (nth args 2)) :rows (int-attr! (nth args 3))
+                                                                :columns (int-attr! (nth args 4))))
+      "LLVM_MatrixColumnMajorStoreOp" (mk [0 1 2] [] #(array-map :isVolatile (int-attr! (nth args 3)) :rows (int-attr! (nth args 4))
+                                                                 :columns (int-attr! (nth args 5))))
+      "LLVM_MaskedLoadOp" (mk [0 1 2] (rt) (masked 0))
+      "LLVM_MaskedStoreOp" (mk [0 1 2] [] (masked 1))
+      "LLVM_masked_gather" (mk [0 1 2] (rt) #(array-map :alignment (al 0)))
+      "LLVM_masked_scatter" (mk [0 1 2] [] #(array-map :alignment (al 1)))
+      nil)))
+
+(defn convert-intrinsic!
+  "ModuleImport::convertIntrinsic: the dialect's conversion of the intrinsic (none under -prefer-unregistered-intrinsics),
+  else llvm.call_intrinsic; `unhandled intrinsic` when it fails."
+  [inst _blk]
+  (let [b (:body inst)
+        [t callee args] (ir/positional b 1)
+        o (ir/opts b 4)
+        nm (ir/global-key callee)
+        id (intrinsic-id nm)
+        tbl (table)
+        e (when (and id (not (:prefer-unregistered (:opts b/*st*))))
+            (or (get (:registered tbl) id) (when (contains? (:barrier-set tbl) id) {:builder :barrier :def "NVVM_BarrierOp"})))
+        r (cond
+            (nil? e) (convert-unregistered! inst nm t args o)
+            (= :default (:builder e)) (default-builder! inst e t args o)
+            (= :constrained (:builder e)) (constrained! inst e t args)
+            (= "LLVM_NoAliasScopeDeclOp" (:def e)) (noalias-scope-decl! inst args)
+            :else (let [c (custom-builder! inst e t args o)]
+                    (cond (some? c) c
+                          (str/starts-with? id "llvm.dbg.") (refuse (str "a debug intrinsic (" id ": DebugImporter's)"))
+                          :else (refuse (str "the intrinsic " id " (" (:def e) "'s mlirBuilder)")))))]
+    (when (= r ::failed) (unhandled!))
+    r))
+
+(defn hooks
+  "arbace.mlir.llvm-import.insts' hooks."
+  [_opts]
+  {:intrinsic convert-intrinsic!
+   :convertible-intrinsic? convertible?
+   :value-metadata convert-metadata-value})

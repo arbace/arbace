@@ -2339,6 +2339,23 @@ covers what.
   `test/mlir/divergences-import.edn` and `test/mlir/controls-import.edn` quote the pinned `mlir/test/Target/LLVMIR/Import`'s file
   names and FileCheck's messages over their CHECK lines: these three are under the Apache License 2.0 with the LLVM Exceptions
   (section "LLVM (clang)" below). `test/mlir/import_check.ae` and `bin/lib/repr-mlir/import.bash` are Arbace's own.
+- `arbace/mlir/llvm_import/intrinsics.ae` and `arbace/mlir/llvm_import/intrinsics_gen.ae` (`arbace.mlir.llvm-import.intrinsics` and
+  `.intrinsics-gen`, ML9's import's intrinsics, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function, each file citing its sources:
+  `mlir/lib/Target/LLVMIR/LLVMImportInterface.cpp` (`convertIntrinsic`, `convertUnregisteredIntrinsic`), `ModuleImport.cpp`
+  (`convertIntrinsic`, `convertIntrinsicArguments`, `convertValue`'s `MetadataAsValue`, `convertMetadataToAttr`, `matchIntegerAttr`,
+  `matchFPExceptionBehaviorAttr`, `matchRoundingModeAttr`), `Dialect/LLVMIR/LLVMIRToLLVMTranslation.cpp` and
+  `Dialect/NVVM/LLVMIRToNVVMTranslation.cpp` (`isConvertibleIntrinsic`), `mlir/tools/mlir-tblgen/LLVMIRConversionGen.cpp`
+  (`emitConvertibleIntrinsics`, the mlirBuilders' substitutions), the mlirBuilders of `mlir/include/mlir/Dialect/LLVMIR/LLVMOpBase.td`
+  (`LLVM_IntrOpBase`) and `LLVMIntrinsicOps.td` (`LLVM_ConstrainedIntr`, the matrix, masked and `noalias.scope.decl` ops) with
+  `LLVMEnums.td`'s cases; `llvm/utils/TableGen/Basic/CodeGenIntrinsics.cpp` and `IntrinsicEmitter.cpp` (an intrinsic's properties,
+  `Intrinsic::getAttributes`), `llvm/lib/IR/AutoUpgrade.cpp` (`UpgradeIntrinsicFunction`, `UpgradeCallsToIntrinsic`, the masked
+  intrinsics' upgrade), `llvm/lib/IR/Intrinsics.cpp` (`remangleIntrinsicFunction`), `llvm/lib/IR/IRBuilder.cpp` (`CreateMaskedLoad`,
+  `CreateMaskedStore`, `CreateMaskedGather`, `CreateMaskedScatter`), `llvm/lib/IR/FPEnv.cpp` and `llvm/lib/AsmParser/LLParser.cpp`
+  (`validateEndOfModule`'s declarations of the intrinsics called undeclared, `parseMemoryAttr`); no code copied. The table it
+  generates, `mlir/llvm-import-intrinsics.edn`, made by Arbace's TableGen from `llvm/include/llvm/IR/Intrinsics*.td`,
+  `llvm/include/llvm/CodeGen/ValueTypes.td`, `mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td` and `NVVMOps.td`, holds their
+  names, ops and attributes: it is under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
 - `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
   `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:

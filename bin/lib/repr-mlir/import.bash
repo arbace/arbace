@@ -11,6 +11,10 @@
 #       -verify-diagnostics) and each file by lit (arbace.mlir.lit, the import as mlir-translate), against
 #       test/mlir/import-results.edn (--record writes it), every non-pass in a class of test/mlir/divergences-import.edn,
 #       the controls of test/mlir/controls-import.edn
+#   bin/repr-mlir import intrinsics gen|check
+#       the intrinsic table mlir/llvm-import-intrinsics.edn (arbace.mlir.llvm-import.intrinsics-gen: the dialects' convertible
+#       intrinsics of LLVMIntrinsicOps.td and NVVMOps.td, every intrinsic's Intrinsic::getAttributes of Intrinsics.td) made
+#       afresh by Arbace's TableGen; check: equal to the committed one
 caller=$PWD
 cd "$root" || exit 1
 case ${1:-} in
@@ -20,8 +24,23 @@ case ${1:-} in
     for a in "$@"; do ic_args="$ic_args \"${a//\"/\\\"}\""; done
     ARBACE_ROOT=$root arbace_tool -e "(do (load-file \"$root/test/mlir/import_check.ae\") nil)" -e "(mlir.import-check/main \"$mlir_dir\"$ic_args)"
     ;;
+  intrinsics)
+    mode=${2:-check}
+    case $mode in gen|check) ;; *) echo "bin/repr-mlir import intrinsics: gen or check, not '$mode'" >&2; exit 2 ;; esac
+    inc=$llvm_project/llvm/include
+    if [ ! -f "$inc/llvm/IR/Intrinsics.td" ] || [ ! -f "$inc/llvm/CodeGen/ValueTypes.td" ]; then
+      # Intrinsics.td and the targets' with the ValueTypes they include, from the pinned tarball (bin/repr-mlir corpus check)
+      tb=$main/.tmp/llvm/llvm-project-23.1.5.src.tar.xz
+      [ -f "$tb" ] || { echo "bin/repr-mlir import intrinsics: $tb is not on this host (bin/repr-cpp pins check)" >&2; exit 1; }
+      mkdir -p "$src"
+      tar -xJf "$tb" -C "$src" --wildcards 'llvm-project-23.1.5.src/llvm/include/llvm/IR/*.td' \
+        'llvm-project-23.1.5.src/llvm/include/llvm/CodeGen/*.td'
+    fi
+    arbace_tool -e "(do (load-file \"$root/arbace/mlir/llvm_import/intrinsics_gen.ae\") nil)" \
+      -e "(arbace.mlir.llvm-import.intrinsics-gen/-main \"$mode\" \"$inc\" \"$mlir_dir/include\" \"$root/mlir/llvm-import-intrinsics.edn\")"
+    ;;
   ""|-h|--help)
-    sed -n '4,15p' "$root/bin/lib/repr-mlir/import.bash" | sed 's/^# \{0,1\}//'
+    sed -n '4,19p' "$root/bin/lib/repr-mlir/import.bash" | sed 's/^# \{0,1\}//'
     ;;
   *)
     file=$1; shift
