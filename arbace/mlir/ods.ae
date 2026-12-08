@@ -19,24 +19,570 @@
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the oracle's side: each file's records as llvm-tblgen --dump-json prints them
 
+(defn- list-lines
+  "LIST's lines LABEL TAB REL TAB DIRS: a file's name in the records (relative to mlir/), its path relative to the include
+  directories, and the include directories, `:` between them."
+  [^String list]
+  (for [line (str/split-lines (slurp-text list)) :when (seq line)]
+    (let [[label rel dirs] (str/split line #"\t")] [label rel (str/split dirs #":")])))
+
 (defn json-files
-  "Each file of LIST (paths relative to the include directories) read alone, its JSON written to OUT/REL with `/` as
-  `_` and `.json` added; a line per file: REL MS ok, or REL MS fail MESSAGE."
-  [dirs ^String list ^String out]
-  (doseq [rel (str/split-lines (slurp-text list)) :when (seq rel)]
+  "Each file of LIST (list-lines) read alone, its JSON written to OUT/LABEL with `/` as `_` and `.json` added; a line
+  per file: LABEL MS ok, or LABEL MS fail MESSAGE."
+  [^String list ^String out]
+  (doseq [[label rel dirs] (list-lines list)]
     (let [t0 (System/currentTimeMillis)
-          r (try (spit-text (str out "/" (str/replace rel "/" "_") ".json") (tg/dump-json (tg/read-td rel dirs)))
+          r (try (spit-text (str out "/" (str/replace label "/" "_") ".json") (tg/dump-json (tg/read-td rel dirs)))
                  "ok"
                  (catch Throwable e (str "fail " (one-line (.getMessage e)))))]
-      (println rel (- (System/currentTimeMillis) t0) r)
+      (println label (- (System/currentTimeMillis) t0) r)
       (flush))))
 
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the records as mlir-tblgen reads them (mlir/lib/TableGen at the pin: Operator.cpp, Predicate.cpp, Trait.cpp, Attribute.cpp,
+;; Property.cpp, AttrOrTypeDef.cpp, Interfaces.cpp, EnumInfo.cpp, Dialect.cpp, Region.cpp, Successor.cpp)
+
+(def ^:dynamic ^java.util.IdentityHashMap *sup* nil)   ;; a record's superclasses' names
+(def ^:dynamic ^java.util.IdentityHashMap *vd* nil)    ;; an anonymous record's VarDefInit (the class and arguments it was made of)
+(def ^:dynamic ^java.util.IdentityHashMap *key* nil)   ;; a record's key, memoized
+
+(defn- fv [r ^String n] (when-let [e (.get ^java.util.Map (tg/est r :vals) n)] (nth e 2)))
+(defn- has-field? [r ^String n] (.containsKey ^java.util.Map (tg/est r :vals) n))
+(defn- sups [r] (or (.get *sup* r) (let [x (set (map tg/ename (tg/eget-supers r)))] (.put *sup* r x) x)))
+(defn- sub? [r ^String c] (and (tg/erec? r) (contains? (sups r) c)))
+(defn- sv "A string field's value, nil when unset." [x] (when (tg/strinit? x) (tg/sval x)))
+(defn- bit? [x] (cond (boolean? x) x (integer? x) (not (zero? (long x))) :else false))
+(defn- loc
+  "A record's location, FILE:LINE; none for one a VarDefInit made (its location is that of its first use in the file read)."
+  [r]
+  (when-not (.get *vd* r) (first (tg/est r :locs))))
+
+(declare rkey)
+
+(defn- cval
+  "A value as canonical text: TableGen's syntax, an anonymous record by the class and arguments it was made of."
+  ^String [x]
+  (cond
+    (= x tg/unset) "?"
+    (boolean? x) (if x "1" "0")
+    (integer? x) (str x)
+    (string? x) (pr-str x)
+    (tg/code? x) (str "[{" (tg/sval x) "}]")
+    (vector? x) (str "[" (str/join ", " (map cval x)) "]")
+    (tg/erec? x) (rkey x)
+    (tg/dag? x) (str "(" (cval (tg/dag-op x))
+                     (str/join "" (map-indexed (fn [i [a n]] (str (if (zero? i) " " ", ") (cval a) (when n (str ":$" n)))) (tg/dag-args x)))
+                     ")")
+    :else (tg/istr x)))
+
+(defn rkey
+  "A record's key in the table: its name, or for an anonymous record CLASS<ARGS> (the arguments of the VarDefInit that
+  made it, a named one NAME=VALUE), or anonymous@LOCATIONS when no VarDefInit made it (an anonymous def or defm). A name
+  is marked here, \u0001NAME\u0003LOCATION\u0002, and the table printed from the parts keeps NAME alone when the files
+  read hold one record of that name, else NAME@LOCATION (unmark)."
+  ^String [r]
+  (or (.get *key* r)
+      (let [k (if (not= :anon (tg/est r :kind))
+                (str "\u0001" (tg/ename r) "\u0003" (first (tg/est r :locs)) "\u0002")
+                (if-let [vd (.get *vd* r)]
+                  (str (tg/ename (:c vd)) "<"
+                       (str/join ", " (map (fn [[k v]] (if (string? k) (str (subs k (inc (.lastIndexOf ^String k ":"))) "=" (cval v)) (cval v)))
+                                           (:args vd)))
+                       ">")
+                  (str "anonymous@" (str/join "," (tg/est r :locs)))))]
+        (.put *key* r k)
+        k)))
+
+;; Predicate.cpp: a predicate as data and its condition as mlir-tblgen computes it (Pred::getCondition)
+
+(defn- pred-tree [p]
+  (cond
+    (not (tg/erec? p)) [:value (cval p)]
+    (sub? p "CombinedPred")
+    (let [ch (mapv pred-tree (fv p "children"))]
+      (case (tg/ename (fv p "kind"))
+        "PredCombinerAnd" (into [:and] ch)
+        "PredCombinerOr" (into [:or] ch)
+        "PredCombinerNot" (into [:not] ch)
+        "PredCombinerSubstLeaves" (into [:subst (sv (fv p "pattern")) (sv (fv p "replacement"))] ch)
+        "PredCombinerConcat" (into [:concat (sv (fv p "prefix")) (sv (fv p "suffix"))] ch)))
+    (sub? p "CPred") [:cpred (sv (fv p "predExpr"))]
+    :else [:pred (rkey p)]))
+
+(defn- substitute ^String [^String s substs]
+  (reduce (fn [^String s [^String pat ^String repl]]
+            (loop [s s pos (.indexOf s pat)]
+              (if (neg? pos) s
+                  (let [s (str (subs s 0 pos) repl (subs s (+ pos (count pat))))
+                        pos (+ pos (count repl))]
+                    (recur s (.indexOf s pat (int pos)))))))
+          s (reverse substs)))
+
+(defn- build-pred [p substs]
+  (if (sub? p "CombinedPred")
+    (let [kind (case (tg/ename (fv p "kind")) "PredCombinerAnd" :and "PredCombinerOr" :or "PredCombinerNot" :not
+                     "PredCombinerSubstLeaves" :subst "PredCombinerConcat" :concat)
+          all (if (= kind :subst) (conj substs [(sv (fv p "pattern")) (sv (fv p "replacement"))]) substs)]
+      (cond-> {:kind kind :children (mapv #(build-pred % all) (fv p "children"))}
+        (= kind :concat) (assoc :prefix (substitute (sv (fv p "prefix")) substs) :suffix (substitute (sv (fv p "suffix")) substs))))
+    {:kind :leaf :expr (substitute (sv (fv p "predExpr")) substs)}))
+
+(defn- ground [n]
+  (let [k (:kind n)]
+    (cond
+      (= k :subst) n
+      (and (= k :and) (empty? (:children n))) (assoc n :kind :true)
+      (and (= k :or) (empty? (:children n))) (assoc n :kind :false)
+      (= k :leaf) n
+      :else
+      (loop [cs (:children n) out []]
+        (if (empty? cs)
+          (assoc n :children out)
+          (let [c (ground (first cs))]
+            (if (#{:and :or} k)
+              (let [collapse (if (= k :and) :false :true) erase (if (= k :and) :true :false)]
+                (cond (= (:kind c) collapse) (assoc n :kind collapse :children [])
+                      (= (:kind c) erase) (recur (rest cs) out)
+                      :else (recur (rest cs) (conj out c))))
+              (recur (rest cs) (conj out c)))))))))
+
+(defn- combine ^String [n]
+  (case (:kind n)
+    :leaf (:expr n)
+    :true "true"
+    :false "false"
+    (let [cs (mapv combine (:children n))
+          bin (fn [op init] (case (count cs) 0 init 1 (first cs)
+                                  (str "(" (first cs) ")" (str/join "" (map #(str " " op " (" % ")") (rest cs))))))]
+      (case (:kind n)
+        :and (bin "&&" "true")
+        :or (bin "||" "false")
+        :not (str "!(" (first cs) ")")
+        :concat (str (:prefix n) (first cs) (:suffix n))
+        :subst (first cs)))))
+
+(defn condition
+  "Pred::getCondition: the C++ condition of the predicate record `p`."
+  ^String [p]
+  (cond (sub? p "CombinedPred") (combine (ground (build-pred p [])))
+        (sub? p "CPred") (sv (fv p "predExpr"))
+        :else nil))
+
+;; the table's entries: each a vector of [KEY VALUE] pairs in a fixed order, nil values left out
+
+(defn- pairs
+  "An entry: the [KEY VALUE] pairs of KVS in their order, those whose value is nil, false, an empty string or an empty
+  collection left out."
+  [& kvs]
+  (vec (keep (fn [[k v]] (when-not (or (nil? v) (false? v) (and (string? v) (empty? v)) (and (coll? v) (empty? v))) [k v]))
+             (partition 2 kvs))))
+
+(def ^:dynamic ^java.util.TreeMap *constraints* nil)
+
+(declare note-constraint!)
+
+(defn- ref! "A record referred to by the table: its key, a constraint noted in :constraints." [r]
+  (when (tg/erec? r) (when (sub? r "Constraint") (note-constraint! r)) (rkey r)))
+
+(defn- field-data [r ^String f]
+  (let [v (fv r f)]
+    (cond (= v tg/unset) nil
+          (nil? v) nil
+          (tg/strinit? v) (tg/sval v)
+          (boolean? v) v
+          (integer? v) v
+          (tg/erec? v) (ref! v)
+          :else (cval v))))
+
+(def ^:private constraint-fields
+  {:type [["cppType" :cpp-type] ["builderCall" :builder-call] ["baseType" :base-type] ["segmentAttrName" :segment-attr-name]]
+   :attr [["storageType" :storage-type] ["returnType" :return-type] ["convertFromStorage" :convert-from-storage]
+          ["constBuilderCall" :const-builder-call] ["defaultValue" :default-value] ["isOptional" :optional] ["valueType" :value-type]
+          ["baseAttr" :base-attr]]
+   :prop [["storageType" :storage-type] ["interfaceType" :interface-type] ["defaultValue" :default-value] ["baseProperty" :base-property]]
+   :prop-constraint [["interfaceType" :interface-type]]})
+
+(defn- constraint-kind [c]
+  (cond (sub? c "TypeConstraint") :type (sub? c "Attr") :attr (sub? c "AttrConstraint") :attr-constraint
+        (sub? c "Property") :prop (sub? c "PropConstraint") :prop-constraint (sub? c "RegionConstraint") :region
+        (sub? c "SuccessorConstraint") :successor :else :constraint))
+
+(defn- note-constraint! [c]
+  (let [k (rkey c)]
+    (when-not (.containsKey *constraints* k)
+      (.put *constraints* k nil)
+      (let [kind (constraint-kind c)
+            p (fv c "predicate")
+            extra (mapcat (fn [[f kw]] [kw (field-data c f)]) (constraint-fields kind))]
+        (.put *constraints* k
+              (apply pairs :key k :kind kind :loc (loc c) :summary (sv (fv c "summary"))
+                     :predicate (when (tg/erec? p) (pred-tree p)) :condition (when (tg/erec? p) (condition p))
+                     extra))))
+    k))
+
+(defn- unwrap [r] (if (sub? r "OpVariable") (fv r "constraint") r))
+
+(defn- named-constraint [[a n] kind-fn]
+  (let [r (unwrap a)]
+    (pairs :name n :constraint (ref! r) :kind (kind-fn r)
+           :decorators (when (sub? a "OpVariable") (not-empty (mapv ref! (fv a "decorators")))))))
+
+(defn- operand-kind [r]
+  (cond (sub? r "VariadicOfVariadic") :variadic-of-variadic (sub? r "Variadic") :variadic (sub? r "Optional") :optional :else nil))
+
+(defn- trait-entry [t]
+  (cond
+    (sub? t "PredTrait") (pairs :kind :pred :def (rkey t) :summary (sv (fv t "summary")) :predicate (pred-tree (fv t "predicate"))
+                                :condition (condition (fv t "predicate")))
+    (sub? t "GenInternalTrait") (pairs :kind :internal :def (rkey t) :name (sv (fv t "trait")))
+    (sub? t "InterfaceTrait") (let [ns (sv (fv t "cppNamespace")) tr (sv (fv t "trait"))]
+                                (pairs :kind :interface :def (rkey t) :name (if (empty? ns) tr (str ns "::" tr))
+                                       :declare-methods (sub? t "DeclareInterfaceMethods")
+                                       :always-declared (when (has-field? t "alwaysOverriddenMethods") (mapv sv (fv t "alwaysOverriddenMethods")))))
+    :else (let [ns (sv (fv t "cppNamespace")) tr (sv (fv t "trait"))]
+            (pairs :kind :native :def (rkey t) :name (if (empty? ns) tr (str ns "::" tr)) :structural (sub? t "StructuralOpTrait")))))
+
+(defn- op-traits
+  "Operator::populateOpStructure's traits: TraitLists flattened, each trait once, an interface's base interfaces before it."
+  [r]
+  (let [seen (java.util.IdentityHashMap.) out (java.util.ArrayList.)]
+    ((fn ins [l]
+       (doseq [t l]
+         (cond (sub? t "TraitList") (ins (fv t "traits"))
+               (.containsKey seen t) nil
+               :else (do (.put seen t true)
+                         (when (sub? t "Interface") (ins (fv t "baseInterfaces")))
+                         (.add out (trait-entry t))))))
+     (let [l (fv r "traits")] (if (vector? l) l [])))
+    (vec out)))
+
+(def ^:private op-flags
+  [["hasCustomAssemblyFormat" :has-custom-assembly-format] ["hasVerifier" :has-verifier] ["hasRegionVerifier" :has-region-verifier]
+   ["hasFolder" :has-folder] ["hasCanonicalizer" :has-canonicalizer] ["hasCanonicalizeMethod" :has-canonicalize-method]
+   ["skipDefaultBuilders" :skip-default-builders] ["useCustomPropertiesEncoding" :use-custom-properties-encoding]])
+
+(defn- dag-args [r f] (let [d (fv r f)] (if (tg/dag? d) (tg/dag-args d) [])))
+
+(defn- op-entry [r]
+  (let [dialect (fv r "opDialect")
+        dname (sv (fv dialect "name"))
+        nm (tg/ename r)
+        i (.indexOf ^String nm "_")
+        cls (cond (neg? i) nm (zero? i) nm (= i (dec (count nm))) (subs nm 0 i) :else (subs nm (inc i)))
+        args (dag-args r "arguments")
+        kinds (mapv (fn [[a _]] (let [x (unwrap a)] (cond (sub? x "TypeConstraint") :operand (sub? x "Attr") :attribute :else :property))) args)
+        sel (fn [k] (vec (keep-indexed (fn [i a] (when (= k (nth kinds i)) a)) args)))
+        derived (vec (for [[^String n [t _ v]] (tg/est r :vals)
+                           :when (and (vector? t) (= :rec (first t)) (some #(or (= "Attr" (tg/ename %)) (sub? % "Attr")) (second t)) (tg/erec? v))]
+                       (pairs :name n :constraint (ref! v))))
+        asm (fv r "assemblyFormat")]
+    (pairs :name (if (empty? dname) (sv (fv r "opName")) (str dname "." (sv (fv r "opName"))))
+           :def (rkey r) :dialect dname :cpp-namespace (sv (fv r "cppNamespace")) :cpp-class cls :loc (loc r)
+           :summary (sv (fv r "summary"))
+           :operands (mapv #(named-constraint % operand-kind) (sel :operand))
+           :attributes (mapv #(named-constraint % (fn [x] (cond-> nil (bit? (fv x "isOptional")) ((constantly :optional))))) (sel :attribute))
+           :properties (mapv #(named-constraint % (constantly nil)) (sel :property))
+           :arguments (mapv (fn [k] k) kinds)
+           :derived-attributes derived
+           :results (mapv #(named-constraint % operand-kind) (dag-args r "results"))
+           :regions (mapv #(named-constraint % (fn [x] (when (sub? x "VariadicRegion") :variadic))) (dag-args r "regions"))
+           :successors (mapv #(named-constraint % (fn [x] (when (sub? x "VariadicSuccessor") :variadic))) (dag-args r "successors"))
+           :traits (op-traits r)
+           :assembly-format (sv asm)
+           :flags (vec (for [[f k] op-flags :when (bit? (fv r f))] k))
+           :builders (let [b (fv r "builders")] (when (and (vector? b) (seq b)) (count b))))))
+
+(defn- param-entry [[p n]]
+  (let [d (fn [f] (when (tg/erec? p) (let [v (fv p f)] (when (tg/strinit? v) (tg/sval v)))))
+        cpp (if (tg/strinit? p) (tg/sval p) (d "cppType"))
+        dv (d "defaultValue")]
+    (pairs :name n :cpp-type cpp :def (when (tg/erec? p) (rkey p)) :summary (d "summary")
+           :default-value (when (seq dv) dv) :optional (boolean (seq dv)) :parser (d "parser") :printer (d "printer")
+           :constraint (when (and (tg/erec? p) (sub? p "Constraint")) (ref! p)))))
+
+(defn- attr-or-type-entry [r]
+  (let [d (fv r "dialect")]
+    (pairs :def (rkey r) :kind (if (sub? r "AttrDef") :attr :type)
+           :name (sv (fv r (if (sub? r "AttrDef") "attrName" "typeName")))
+           :dialect (when (tg/erec? d) (sv (fv d "name")))
+           :mnemonic (sv (fv r "mnemonic")) :cpp-class (sv (fv r "cppClassName")) :loc (loc r) :summary (sv (fv r "summary"))
+           :parameters (mapv param-entry (dag-args r "parameters"))
+           :assembly-format (sv (fv r "assemblyFormat"))
+           :has-custom-assembly-format (bit? (fv r "hasCustomAssemblyFormat"))
+           :traits (mapv rkey (let [l (fv r "traits")] (if (vector? l) l []))))))
+
+(defn- interface-entry [r]
+  (pairs :def (rkey r)
+         :kind (cond (sub? r "OpInterface") :op (sub? r "AttrInterface") :attr (sub? r "TypeInterface") :type (sub? r "DialectInterface") :dialect :else :interface)
+         :name (sv (fv r "cppInterfaceName")) :cpp-namespace (sv (fv r "cppNamespace")) :loc (loc r)
+         :base-interfaces (mapv rkey (let [l (fv r "baseInterfaces")] (if (vector? l) l [])))
+         :methods (mapv (fn [m]
+                          (pairs :name (sv (fv m "name")) :return-type (sv (fv m "returnType"))
+                                 :arguments (mapv (fn [[t n]] [(if (tg/strinit? t) (tg/sval t) (cval t)) n]) (dag-args m "arguments"))
+                                 :static (sub? m "StaticInterfaceMethod") :pure-virtual (sub? m "PureVirtualInterfaceMethod")
+                                 :declaration (sub? m "InterfaceMethodDeclaration")
+                                 :body (boolean (seq (sv (fv m "body")))) :default-body (boolean (seq (sv (fv m "defaultBody"))))))
+                        (let [l (fv r "methods")] (if (vector? l) l [])))))
+
+(defn- enum-entry [r]
+  (pairs :def (rkey r) :class-name (sv (fv r "className")) :cpp-namespace (sv (fv r "cppNamespace")) :loc (loc r)
+         :kind (if (sub? r "BitEnumBase") :bit :int) :underlying-type (sv (fv r "underlyingType")) :summary (sv (fv r "summary"))
+         :cases (mapv (fn [c] (pairs :symbol (sv (fv c "symbol")) :string (sv (fv c "str")) :value (fv c "value")))
+                      (let [l (fv r "enumerants")] (if (vector? l) l [])))))
+
+(def ^:private dialect-flags
+  [["hasCanonicalizer" :has-canonicalizer] ["hasConstantMaterializer" :has-constant-materializer]
+   ["hasNonDefaultDestructor" :has-non-default-destructor] ["hasOperationAttrVerify" :has-operation-attr-verify]
+   ["hasOperationInterfaceFallback" :has-operation-interface-fallback] ["hasRegionArgAttrVerify" :has-region-arg-attr-verify]
+   ["hasRegionResultAttrVerify" :has-region-result-attr-verify] ["isExtensible" :is-extensible]
+   ["useDefaultAttributePrinterParser" :use-default-attribute-printer-parser] ["useDefaultTypePrinterParser" :use-default-type-printer-parser]])
+
+(defn- dialect-entry [r]
+  (pairs :name (sv (fv r "name")) :def (rkey r) :cpp-namespace (sv (fv r "cppNamespace")) :loc (loc r)
+         :summary (sv (fv r "summary")) :dependent-dialects (mapv sv (let [l (fv r "dependentDialects")] (if (vector? l) l [])))
+         :flags (vec (for [[f k] dialect-flags :when (bit? (fv r f))] k))))
+
+(defn- interface?
+  "OpInterfacesGen's getAllInterfaceDefinitions: an Op, Attr, Type (or Dialect) interface, not a Declare...InterfaceMethods."
+  [r]
+  (and (some #(sub? r %) ["OpInterface" "AttrInterface" "TypeInterface" "DialectInterface"])
+       (not (some #(sub? r %) ["DeclareOpInterfaceMethods" "DeclareAttrInterfaceMethods" "DeclareTypeInterfaceMethods"]))))
+
+(defn file-part
+  "The table's entries of one file's records: {:ops {DEF entry} :attrs-types ... :constraints {KEY entry}}."
+  [w]
+  (binding [*sup* (java.util.IdentityHashMap.) *key* (java.util.IdentityHashMap.)
+            *vd* (let [m (java.util.IdentityHashMap.)]
+                   (doseq [vd (vals (:pool w))] (when-let [r (aget ^objects (:def vd) 0)] (.put m r vd)))
+                   m)
+            *constraints* (java.util.TreeMap.)]
+    (let [defs (vals (:defs w))
+          named (remove #(= :anon (tg/est % :kind)) defs)
+          by (fn [pred f] (into (sorted-map) (for [r named :when (pred r)] [(rkey r) (f r)])))
+          part {:dialects (by #(sub? % "Dialect") dialect-entry)
+                :ops (by #(sub? % "Op") op-entry)
+                :attrs-types (by #(or (sub? % "AttrDef") (sub? % "TypeDef")) attr-or-type-entry)
+                :interfaces (by interface? interface-entry)
+                :enums (by #(sub? % "EnumInfo") enum-entry)}]
+      (doseq [r named :when (sub? r "Constraint")] (note-constraint! r))
+      (assoc part :constraints (into (sorted-map) *constraints*)))))
+
+(defn- first-difference [a b]
+  (let [ma (into {} a) mb (into {} b)]
+    (first (for [k (distinct (concat (map first a) (map first b))) :when (not= (ma k) (mb k))] k))))
+
+(defn parts
+  "Each file of LIST (list-lines) read alone and its entries merged into one part (the first file's entry of a key kept,
+  a differing one noted in :conflicts), written to OUT as EDN; a line per file to stdout: LABEL MS ok|fail MESSAGE."
+  [^String list ^String out]
+  (let [acc (atom {:files [] :conflicts []})]
+    (doseq [[label rel dirs] (list-lines list)]
+      (let [t0 (System/currentTimeMillis)
+            r (try (let [p (file-part (tg/read-td rel dirs))]
+                     (swap! acc (fn [a]
+                                  (reduce (fn [a [sec m]]
+                                            (reduce (fn [a [k e]]
+                                                      (let [old (get-in a [sec k])]
+                                                        (cond (nil? old) (assoc-in a [sec k] e)
+                                                              (= old e) a
+                                                              :else (update a :conflicts conj [sec k label (first-difference old e)]))))
+                                                    a m))
+                                          (update a :files conj [label :read]) p)))
+                     "ok")
+                   (catch Throwable e
+                     (swap! acc update :files conj [label :does-not-read])
+                     (str "fail " (one-line (.getMessage e)))))]
+        (println label (- (System/currentTimeMillis) t0) r)
+        (flush)))
+    (spit-text out (pr-str @acc))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the table: the parts merged, printed one entry a line group, keys in a fixed order (doc/mlir/ODS.md)
+
+(defn- entry-str
+  "An entry ([KEY VALUE] pairs) as a map's text, its keys in their order."
+  ^String [e]
+  (str "{" (str/join " " (map (fn [[k v]] (str (pr-str k) " " (pr-str v))) e)) "}"))
+
+(defn- emit-entry [^StringBuilder sb entry]
+  (.append sb "\n  {")
+  (doseq [[i [k v]] (map-indexed vector entry)]
+    (when (pos? i) (.append sb "\n   "))
+    (.append sb (pr-str k)) (.append sb " ")
+    (if (and (vector? v) (seq v) (every? #(and (vector? %) (vector? (first %))) v))
+      ;; a vector of entries (operands, traits, cases, ...): one a line
+      (do (.append sb "[")
+          (doseq [[j e] (map-indexed vector v)]
+            (when (pos? j) (.append sb "\n    "))
+            (.append sb (entry-str e)))
+          (.append sb "]"))
+      (.append sb (pr-str v))))
+  (.append sb "}"))
+
+(defn- unmark
+  "The table's text with each marked name (rkey) as NAME, or NAME@LOCATION when the text holds records of that name at
+  more than one location."
+  ^String [^String text]
+  (let [re #"\u0001([^\u0003]*)\u0003([^\u0002]*)\u0002"
+        locs (reduce (fn [m [_ n l]] (update m n (fnil conj #{}) l)) {} (re-seq re text))]
+    (str/replace text re (fn [[_ n l]] (if (> (count (locs n)) 1) (str n "@" l) n)))))
+
+(defn merge-parts
+  "The table from the parts' files: {:files ... :dialects ... :ops ... :attrs-types ... :interfaces ... :enums ...
+  :constraints ...} as text. OVERRIDE (a control's): a part whose entries replace the parts' of the same key."
+  ^String [part-files header & [override]]
+  (let [ps (map #(read-string (slurp-text %)) part-files)
+        conflicts (java.util.ArrayList.)
+        sections [:dialects :ops :attrs-types :interfaces :enums :constraints]
+        merged (reduce (fn [a p]
+                         (.addAll conflicts (:conflicts p))
+                         (reduce (fn [a sec]
+                                   (reduce (fn [a [k e]]
+                                             (let [old (get-in a [sec k])]
+                                               (cond (nil? old) (assoc-in a [sec k] e)
+                                                     (= old e) a
+                                                     :else (do (.add conflicts [sec k (first-difference old e)]) a))))
+                                           a (get p sec)))
+                                 (update a :files into (:files p))
+                                 sections))
+                       {:files []} ps)
+        merged (if-let [o (some-> override slurp-text read-string)]
+                 (reduce (fn [a sec] (update a sec merge (get o sec))) merged sections)
+                 merged)
+        sb (StringBuilder.)
+        section (fn [k entries]
+                  (.append sb (str "\n " (pr-str k) " ["))
+                  (doseq [e entries] (emit-entry sb e))
+                  (.append sb "]"))
+        ops (sort-by (fn [e] (let [m (into {} e)] [(:name m) (:def m)])) (vals (:ops merged)))]
+    (.append sb (str ";; " header "\n{:ods 1"))
+    (.append sb (str "\n :files " (pr-str (vec (sort-by first (:files merged))))))
+    (.append sb (str "\n :conflicts " (pr-str (vec (sort (map pr-str conflicts))))))
+    (section :dialects (sort-by (fn [e] (str (second (first e)))) (vals (:dialects merged))))
+    (section :ops ops)
+    (doseq [k [:attrs-types :interfaces :enums :constraints]]
+      (section k (map val (sort-by key (get merged k)))))
+    (.append sb "}\n")
+    (unmark (str sb))))
+
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the shapes of the assembly formats (for ML4's format engine): the formats' elements counted by dialect tier
+
+(defn format-elements
+  "An assembly format's elements in order: [:literal TEXT], [:variable NAME], [:directive NAME] (custom<NAME> as
+  [:custom NAME]), [:string TEXT] (a custom directive's C++ argument), [:punct CHAR] for ( ) ? ^ : , = < > [ ] { } ->
+  and the like."
+  [^String f]
+  (let [n (count f)]
+    (loop [i 0 out []]
+      (if (>= i n) out
+          (let [c (.charAt f i)]
+            (cond
+              (Character/isWhitespace c) (recur (inc i) out)
+              (= c \`) (let [j (.indexOf f "`" (int (inc i)))] (recur (inc j) (conj out [:literal (subs f (inc i) j)])))
+              (= c \") (let [j (.indexOf f "\"" (int (inc i)))] (recur (inc j) (conj out [:string (subs f (inc i) j)])))
+              (= c \$) (let [j (loop [j (inc i)] (if (and (< j n) (let [d (.charAt f j)] (or (Character/isLetterOrDigit d) (= d \_)))) (recur (inc j)) j))]
+                         (recur j (conj out [:variable (subs f (inc i) j)])))
+              (or (Character/isLetter c) (= c \_))
+              (let [j (loop [j i] (if (and (< j n) (let [d (.charAt f j)] (or (Character/isLetterOrDigit d) (= d \_) (= d \-)))) (recur (inc j)) j))
+                    w (subs f i j)]
+                (if (and (= w "custom") (< j n) (= \< (.charAt f j)))
+                  (let [k (.indexOf f ">" (int j))] (recur (inc k) (conj out [:custom (subs f (inc j) k)])))
+                  (recur j (conj out [:directive w]))))
+              (and (= c \-) (< (inc i) n) (= \> (.charAt f (inc i)))) (recur (+ i 2) (conj out [:punct "->"]))
+              :else (recur (inc i) (conj out [:punct (str c)]))))))))
+
+(defn shapes
+  "The formats of the table's ops, attributes and types of DIALECTS (names), counted: how many have a declarative
+  format, a custom one (hasCustomAssemblyFormat) or none; the directives and custom directives by the number of formats
+  that use them; optional groups; literals."
+  [^String table dialects]
+  (let [t (read-string (slurp-text table))
+        ds (set dialects)
+        ops (filter #(ds (:dialect %)) (map #(into {} %) (:ops t)))
+        ats (filter #(ds (:dialect %)) (map #(into {} %) (:attrs-types t)))
+        count-by (fn [fs kind] (frequencies (mapcat (fn [f] (distinct (keep (fn [[k v]] (when (= k kind) v)) (format-elements f)))) fs)))
+        show (fn [title m] (println (str title ": " (str/join ", " (map (fn [[k v]] (str k " " v)) (sort-by (fn [[k v]] [(- v) k]) m))))))
+        report (fn [what xs custom?]
+                 (let [fmts (keep :assembly-format xs)]
+                   ;; OpDefinitionsGen's genParser: a declarative format wins over hasCustomAssemblyFormat
+                   (println (str what ": " (count xs) ", a declarative format " (count fmts) " (of them also marked custom "
+                                 (count (filter #(and (:assembly-format %) (custom? %)) xs)) "), a custom parser and printer "
+                                 (count (filter #(and (not (:assembly-format %)) (custom? %)) xs)) ", neither (the generic form) "
+                                 (count (remove #(or (:assembly-format %) (custom? %)) xs))))
+                   (show (str what "' directives (formats using each)") (count-by fmts :directive))
+                   (show (str what "' custom directives") (count-by fmts :custom))
+                   (println (str what "' formats with an optional group: "
+                                 (count (filter (fn [f] (some #(= [:punct "?"] %) (format-elements f))) fmts))
+                                 ", with an anchor ^: " (count (filter (fn [f] (some #(= [:punct "^"] %) (format-elements f))) fmts))))
+                   (show (str what "' literals (formats using each), the first 40") (into {} (take 40 (sort-by (fn [[k v]] [(- v) k]) (count-by fmts :literal)))))))]
+    (println (str "dialects: " (str/join " " (sort ds))))
+    (doseq [d (sort ds)]
+      (let [o (filter #(= d (:dialect %)) ops)]
+        (println (str "  " d ": ops " (count o) ", declarative " (count (keep :assembly-format o))
+                      ", custom " (count (filter #(and (not (:assembly-format %)) (some #{:has-custom-assembly-format} (:flags %))) o))))))
+    (report "ops" ops #(some #{:has-custom-assembly-format} (:flags %)))
+    (report "attributes and types" ats :has-custom-assembly-format)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the negative controls (test/mlir/controls-ods.edn)
+
+(defn- edit-once
+  "TEXT with FROM replaced by TO, FROM required exactly once."
+  ^String [^String text ^String from ^String to what]
+  (let [i (.indexOf text from)]
+    (when (or (neg? i) (not= i (.lastIndexOf text from)))
+      (throw (ex-info (str what ": the control's :from is not in it exactly once: " (pr-str from)) {})))
+    (str (subs text 0 i) to (subs text (+ i (count from))))))
+
+(defn table-controls
+  "Each control of CONTROLS with :check :table: its :file's source copied into WORK/NAME with :from replaced by :to, the
+  file read alone from there, its part merged before the check's PARTS, the table text against TABLE: it must differ.
+  FILES: the check's list (list-lines), for the file's include directories. True when every control fails as it must."
+  [^String controls ^String table ^String work ^String header ^String files part-files]
+  (let [lines (into {} (map (fn [[label rel dirs]] [label [rel dirs]]) (list-lines files)))
+        ref (slurp-text table)]
+    (every? identity
+            (doall
+             (for [{:keys [name file from to check]} (read-string (slurp-text controls)) :when (= :table check)]
+               (let [[rel dirs] (or (get lines file) (throw (ex-info (str "control " name ": no file " file) {})))
+                     src (some #(let [f (java.io.File. (str % "/" rel))] (when (.isFile f) f)) dirs)
+                     dir (str work "/" name)
+                     _ (spit-text (str dir "/" rel) (edit-once (slurp-text (str src)) from to (str "control " name)))
+                     part (str work "/" name ".part")
+                     _ (spit-text (str work "/" name ".list") (str file "\t" rel "\t" (str/join ":" (cons dir dirs)) "\n"))
+                     _ (binding [*out* (java.io.StringWriter.)] (parts (str work "/" name ".list") part))
+                     text (merge-parts part-files header part)
+                     diff (first (keep-indexed (fn [i [a b]] (when (not= a b) (inc i)))
+                                               (map vector (str/split-lines ref) (str/split-lines text))))]
+                 (spit-text (str work "/" name ".edn") text)
+                 (if (= text ref)
+                   (do (println (str "repr-mlir ods: control " name ": the table made with " file " edited is the committed one, NOT a failure")) false)
+                   (do (println (str "repr-mlir ods: control " name ": the table made with " file " edited differs (line " diff "), as it must")) true))))))))
+
+(defn oracle-controls
+  "Each control of CONTROLS with :check :oracle: Arbace's JSON of its :file (in MINE) with :from replaced by :to, into
+  OUT/NAME.json; a line NAME TAB FILE TAB RECORD TAB FIELD each, the difference the comparison must report."
+  [^String controls ^String mine ^String out]
+  (doseq [{:keys [name file from to record field check]} (read-string (slurp-text controls)) :when (= :oracle check)]
+    (spit-text (str out "/" name ".json")
+               (edit-once (slurp-text (str mine "/" (str/replace file "/" "_") ".json")) from to (str "control " name)))
+    (println (str/join "\t" [name file record field]))))
+
 (defn -main
-  "json DIRS LIST OUT: json-files (DIRS the include directories, `:` between them)."
+  "json LIST OUT: json-files; part LIST OUT: parts; merge OUT HEADER PART...: the table merged from the parts into OUT
+  (the first part's entry of a key kept)."
   [& args]
   (let [[verb & r] args
         status (case verb
-                 "json" (let [[dirs list out] r] (json-files (str/split dirs #":") list out) 0)
+                 "json" (let [[list out] r] (json-files list out) 0)
+                 "part" (let [[list out] r] (parts list out) 0)
+                 "merge" (let [[out header & ps] r] (spit-text out (merge-parts ps header)) 0)
+                 "table-controls" (let [[controls table work header files & ps] r]
+                                    (if (table-controls controls table work header files ps) 0 1))
+                 "oracle-controls" (let [[controls mine out] r] (oracle-controls controls mine out) 0)
+                 "shapes" (let [[table & ds] r] (shapes table ds) 0)
                  (do (println "arbace.mlir.ods: unknown verb" verb) 2))]
     (flush)
     (System/exit status)))

@@ -2085,6 +2085,19 @@ covers what.
   `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`, under the same licence; `test/mlir/linalg-yamlgen-ops.txt`
   lists the YAML's op names. `test/mlir/linalg_yaml_oracle.py` (by hand only) reads the pinned
   `mlir/python/mlir/dialects/linalg/opdsl/ops/core_named_ops.py` and `lang/dsl.py`'s naming rule, and is Arbace's own.
+- `arbace/mlir/ods.ae` (`arbace.mlir.ods`, MLIR's crop, ML2, doc/mlir/ODS.md) and the faithful evaluator of
+  `arbace/asm/tablegen.ae` (`read-td`, `dump-json`): ports of the LLVM Project's TableGen and of MLIR's TableGen library from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`): `llvm/lib/TableGen/TGLexer.cpp`,
+  `TGParser.cpp`, `Record.cpp` (the Inits, their resolution and folding, the records' instantiation) and `JSONBackend.cpp` (the
+  `--dump-json` output) by `tablegen.ae`; `mlir/lib/TableGen/Operator.cpp` (`populateOpStructure`: arguments, results, regions,
+  successors, traits), `Predicate.cpp` (`Pred::getCondition`, the combined predicates' substitution and simplification),
+  `Trait.cpp`, `Attribute.cpp`, `Property.cpp`, `AttrOrTypeDef.cpp`, `Interfaces.cpp`, `EnumInfo.cpp`, `Dialect.cpp`,
+  `Region.cpp`, `Successor.cpp`, and `mlir/tools/mlir-tblgen/OpInterfacesGen.cpp`'s `getAllInterfaceDefinitions` and
+  `OpDefinitionsGen.cpp`'s choice between a declarative and a custom format, by `ods.ae`; no code copied. `mlir/ods.edn` is
+  generated from the pinned `mlir/include/**/*.td` and `mlir/test/lib/Dialect/Test/*.td` (their summaries, formats, predicates
+  and C++ snippets are the LLVM Project's text) and is under the same licence: the Apache License 2.0 with the LLVM Exceptions
+  (section "LLVM (clang)" below). `test/mlir/ods_oracle.py` (by hand only), `test/mlir/controls-ods.edn` and
+  `test/mlir/ods-oracle-results.edn` are Arbace's own.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
