@@ -377,10 +377,12 @@
   "CodeExtractor::findInputsOutputs over the blocks: the values defined outside them (the function's arguments, its other
   blocks' instructions; with `globals?` the global variables) their instructions use, in the order of use; the values defined
   in them and used outside (the outputs) refused."
-  [fnrec blocks globals?]
+  [fnrec blocks globals? & [seed]]
   (let [idx (inst-index fnrec)
         bs (block-set blocks)
         out (java.util.LinkedHashMap.)]
+    ;; OutlineInfo's Inputs given beforehand come first (createTaskloop's bounds)
+    (doseq [v seed] (.putIfAbsent out (if (= :local (:k v)) (:id v) [:global (:name v)]) v))
     (doseq [b blocks, r (:insts b) :when (not (:record r))]
       (doseq [v (:operands (cfg/inst-info r))]
         (when (and (map? v)
@@ -591,7 +593,7 @@
     (let [exits (cfg/distinct-blocks (for [b blocks, s (cfg/successors b) :when (not (in-set? bs s))] s))
           _ (when (> (count exits) 1) (orefuse "an OpenMP region with more than one exit"))
           _ (doseq [x exits] (when (some :phi (:insts x)) (orefuse "an OpenMP region whose exit has phis")))
-          inputs (find-inputs old blocks false)
+          inputs (find-inputs old blocks false (:inputs oi))
           idx (inst-index old)
           excluded (:exclude oi)
           excluded? (fn [v] (some #(cfg/same? v %) excluded))
@@ -2224,3 +2226,187 @@
   "getOrCreateSrcLocStr(Loc) and getOrCreateIdent at the builder: the ident."
   []
   (ident! (srcloc!) 0 0))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; createTaskloop (O4)
+
+(defn- fake-int-val!
+  "createFakeIntVal(Builder, OuterAllocaIP, ToBeDeleted, InnerAllocaIP, Name, AsPtr false, Is64Bit): NAME.addr at the outer
+  alloca point and its load NAME.val, the load plus 10 at the inner point. [the load, the three to delete]."
+  [outer-ip inner-ip nm i64?]
+  (let [t (if i64? 'i64 'i32)
+        _ (cfg/restore-ip! outer-ip)
+        addr (alloca! t (str nm ".addr"))
+        val (load! t addr (str nm ".val"))
+        _ (cfg/restore-ip! inner-ip)
+        use (bin! 'add val (ir/c-int t 10) nil [])]
+    [val [addr val use]]))
+
+(defn- int-cast-named!
+  "IRBuilder::CreateIntCast(V, DestTy, isSigned, Name): V when it has the type, a constant folded, else trunc, sext or zext
+  named `nm`."
+  [v t signed? nm]
+  (let [w0 (long (ir/int-width (:t v))) w1 (long (ir/int-width t))]
+    (cond (= w0 w1) v
+          (> w0 w1) (named-cast! 'trunc v t nm)
+          :else (named-cast! (if signed? 'sext 'zext) v t nm))))
+
+(defn- gep2!
+  "IRBuilder::CreateGEP(Ty, Ptr, {i32 a, i32 b}, Name) of a non-constant pointer: not inbounds."
+  [t p a b nm]
+  (l/emit! {:t 'ptr :name nm
+            :form (fn [w] (list 'getelementptr t (l/tv w p) (l/tv w (ir/c-int 'i32 a)) (l/tv w (ir/c-int 'i32 b))))}))
+
+(defn- create-task-dup-fn!
+  "createTaskDuplicationFunction(PrivatesTy, PrivatesIndex, DupCB): a null pointer without a callback; else the internal function
+  omp_taskloop_dup(ptr %dest_task, ptr %src_task, i32 %lastprivate_flag): in its entry each task's context pointer (the
+  privates' field `index` of { kmp_task_ompbuilder_t, PRIVATES }: destPtr, srcPtr), the callback at the entry's end with the
+  entry's first instruction its alloca point, a return where it leaves the builder."
+  [privates-ty index dup-cb]
+  (if-not dup-cb
+    (ir/c-null 'ptr)
+    (let [nf (internal-fn! "omp_taskloop_dup" '[ptr ptr i32] ["dest_task" "src_task" "lastprivate_flag"] [])
+          [dest src] (:args @nf)
+          entry (first (:blocks @nf))
+          twp (list 'struct (rt-type [:struct "struct.kmp_task_ompbuilder_t"]) privates-ty)]
+      (binding [l/*fn* nf l/*insert* entry l/*insert-before* nil l/*cur-loc* nil]
+        (let [ctx-ptr (fn [arg nm] (gep2! privates-ty (gep2! twp arg 0 1 nil) 0 index nm))
+              dptr (ctx-ptr dest "destPtr")
+              sptr (ctx-ptr src "srcPtr")
+              after (dup-cb [entry (cfg/first-id entry)] (cfg/ip) dptr sptr)]
+          (cfg/restore-ip! after)
+          (cfg/emit-ret-void!)))
+      (ir/c-global 'ptr (:name @nf)))))
+
+(defn- taskloop-post-outline!
+  "createTaskloop's post-outline callback: at the extractor's call block's start the bounds cast to i64 (lb64, ub64, step64);
+  before the call the thread id, __kmpc_taskgroup (unless nogroup), the flags (untied, final, mergeable, priority),
+  __kmpc_omp_task_alloc, the shareds copied, the bounds' fields of the task's shareds, __kmpc_taskloop (nogroup 1, the
+  schedule, the grainsize, the duplication function), __kmpc_end_taskgroup; the call erased. In the task: the shareds loaded at
+  its entry's start, the bounds' loads the extractor made found, the loop's trip count from them at the preheader, the user
+  index's add taking the task's lower bound; the modeling values' uses the casts, the modeling instructions erased."
+  [{:keys [outer-fn ident lb ub step untied? talloca cli dup-fn to-be-deleted if-cond grainsize nogroup? sched flb fub fstep
+           fake-shareds final mergeable? priority]} nf {:keys [call call-block]}]
+  (let [call-args (vec (butlast (:operands (cfg/inst-info (cfg/record-of call-block (:id call))))))
+        [lb64 ub64 step64]
+        (binding [l/*fn* outer-fn]
+          (let [repl (cfg/block-containing outer-fn (:id call))
+                _ (cfg/restore-ip! [repl (cfg/first-non-phi-id repl)])
+                lb64 (int-cast-named! lb 'i64 true "lb64")
+                ub64 (int-cast-named! ub 'i64 true "ub64")
+                step64 (int-cast-named! step 'i64 true "step64")
+                _ (cfg/restore-ip! [(cfg/block-containing outer-fn (:id call)) (:id call)])
+                _ (runtime-function! "__kmpc_omp_task_alloc")
+                tid (thread-id! ident)
+                _ (when-not nogroup? (runtime-call! "__kmpc_taskgroup" [ident tid] nil))
+                flags (ir/c-int 'i32 (if untied? 0 1))
+                flags (if final (or! (ir/c-int 'i32 2) flags) flags)
+                flags (if mergeable? (or! (ir/c-int 'i32 4) flags) flags)
+                flags (if priority (or! (ir/c-int 'i32 32) flags) flags)
+                task-t (rt-type [:struct "struct.kmp_task_ompbuilder_t"])
+                task-size (ir/c-int 'i64 (quot (+ (long (ir/size-in-bits task-t)) 7) 8))
+                sarg (or (second call-args) (fail "createTaskloop: the outlined call without its argument struct"))
+                sarg-rec (cfg/record-of (cfg/block-containing outer-fn (:id sarg)) (:id sarg))
+                _ (when-not (alloca-info sarg-rec) (fail "createTaskloop: the argument struct not an alloca"))
+                shareds-size (ir/c-int 'i64 (ir/alloc-size (:t (:alloca sarg-rec))))
+                td (runtime-call! "__kmpc_omp_task_alloc" [ident tid flags task-size shareds-size (ir/c-global 'ptr (:name @nf))] nil)
+                al (pointer-alignment outer-fn (inst-index outer-fn) td)
+                ts (load! 'ptr td nil)
+                _ (l/call-intrinsic! "memcpy" 'void [ts sarg shareds-size (ir/c-int 'i1 0)]
+                                     :arg-attrs [[(list :align al)] [(list :align al)]])
+                lbp (gep2! fake-shareds ts 0 0 nil)
+                ubp (gep2! fake-shareds ts 0 1 nil)
+                stp (gep2! fake-shareds ts 0 2 nil)
+                ldstep (load! 'i64 stp nil)
+                ifv (if if-cond (int-cast-named! if-cond 'i32 true nil) (ir/c-int 'i32 1))
+                gs (if grainsize (int-cast-named! grainsize 'i64 true nil) (ir/c-int 'i64 0))]
+            ;; the control's broken rule :omp: nogroup 0 (__kmpc_taskloop's taskgroup again)
+            (runtime-call! "__kmpc_taskloop" [ident tid td ifv lbp ubp ldstep (ir/c-int 'i32 (if (ir/*broken* :omp) 0 1))
+                                              (ir/c-int 'i32 sched) gs dup-fn] nil)
+            (when-not nogroup? (runtime-call! "__kmpc_end_taskgroup" [ident tid] nil))
+            (cfg/erase! (cfg/block-containing outer-fn (:id call)) (:id call))
+            [lb64 ub64 step64]))]
+    (binding [l/*fn* nf l/*cur-loc* nil]
+      ;; the shareds loaded at the task's entry, the struct argument's other uses the load's
+      (let [arg (second (:args @nf))
+            uses (vec (region-uses (:blocks @nf) arg))
+            ld (cfg/with-ip [talloca (cfg/first-id talloca)] (load! 'ptr arg nil))]
+        (replace-uses! uses arg ld))
+      ;; the GEPs the extractor made to the bounds' fields and their loads
+      (let [found (atom {})]
+        (doseq [r (vec (:insts talloca)) :when (not (:record r))]
+          (let [{:keys [head operands]} (cfg/inst-info r)]
+            (cond
+              (= 'getelementptr head)
+              (let [o (nth operands 2 nil)]
+                (when (and o (= :int (:k o)))
+                  (case (.longValue (biginteger (:n o)))
+                    0 (swap! found assoc :lb (:id r))
+                    1 (swap! found assoc :ub (:id r))
+                    2 (swap! found assoc :step (:id r))
+                    nil)))
+              (= 'load head)
+              (let [p (first operands)]
+                (cond (identical? (:id p) (:lb @found)) (swap! found assoc :lb-load (rec-value r))
+                      (identical? (:id p) (:ub @found)) (swap! found assoc :ub-load (rec-value r))
+                      (identical? (:id p) (:step @found)) (swap! found assoc :step-load (rec-value r)))))))
+        (let [{llb :lb-load lub :ub-load lst :step-load} @found
+              _ (when-not (and llb lub lst) (fail "createTaskloop: the task's bounds not loaded in its entry"))
+              pre (cli-preheader cli)
+              iv (cli-indvar cli)
+              ivt (:t iv)
+              [ctc clb] (cfg/with-ip [pre (cfg/term-id pre)]
+                          (let [tcm1 (bin! 'sdiv (bin! 'sub lub llb nil []) lst nil [])
+                                tc (bin! 'add tcm1 (ir/c-int 'i64 1) "trip_cnt" [])]
+                            [(int-cast-named! tc ivt true nil) (int-cast-named! llb ivt true nil)]))]
+          (cli-set-trip-count! cli ctc)
+          ;; the user index's add (the canonical loop's iv * step + lb) takes the task's lower bound
+          (let [users (vec (cfg/users nf iv))]
+            (when-not (= 3 (count users)) (fail "Canonical loop should have exactly three uses of the ind var"))
+            (doseq [[b id] users :let [r (cfg/record-of b id)] :when (= 'mul (:head (cfg/inst-info r)))]
+              (doseq [[b2 id2] (vec (cfg/users nf (rec-value r)))
+                      :let [info (cfg/inst-info (cfg/record-of b2 id2))]
+                      :when (= 'add (:head info))]
+                (cfg/replace-uses-in! b2 id2 (second (:operands info)) clb)))))))
+    ;; the modeling values' uses replaced by the casts
+    (doseq [[fv nv] [[flb lb64] [fub ub64] [fstep step64]]]
+      (doseq [[b id] (vec (cfg/users outer-fn fv))] (cfg/replace-uses-in! b id fv nv)))
+    (doseq [v (reverse to-be-deleted)]
+      (let [[fr b] (or (some (fn [fr] (some (fn [b] (when (cfg/index-of b (:id v)) [fr b])) (:blocks @fr))) [outer-fn nf])
+                       (fail "an OpenMP modeling instruction not found"))]
+        (l/set-name! fr (:id v) "")
+        (cfg/erase! b (:id v))))))
+
+(defn create-taskloop!
+  "createTaskloop: the ident, the block split into taskloop.alloca, taskloop.body and taskloop.exit, the body by `body-gen`
+  (alloca point, code point, the exit block), the loop from `loop-info`, the modeling values global.tid (excluded from the
+  shareds) and the bounds lb, ub and step (i64, the shareds' first three fields, then the task context pointer), the
+  duplication function made now, the region registered for finalize() with the post-outline callback. The point at
+  taskloop.exit's start."
+  [{:keys [alloca-ip body-gen loop-info lb ub step untied? if-cond grainsize nogroup? sched final mergeable? priority
+           collapse dup-cb ctx-ptr]}]
+  (when (target-device?) (orefuse "createTaskloop on the target device"))
+  (when (> (long (or collapse 1)) 1) (orefuse "a taskloop's collapse (createTaskloop's collapsed bounds, O3b)"))
+  (let [outer-fn l/*fn*
+        ident (ident! (srcloc!) 0 0)
+        exit (cfg/split-bb! outer-fn true "taskloop.exit")
+        body (cfg/split-bb! outer-fn true "taskloop.body")
+        talloca (cfg/split-bb! outer-fn true "taskloop.alloca")
+        talloca-ip [talloca (cfg/first-id talloca)]
+        _ (body-gen talloca-ip [body (cfg/first-id body)] [exit])
+        cli (or (loop-info) (fail "createTaskloop: no CanonicalLoopInfo"))
+        [tid tid-del] (fake-int-val! alloca-ip talloca-ip "global.tid" false)
+        [flb lb-del] (fake-int-val! alloca-ip talloca-ip "lb" true)
+        [fub ub-del] (fake-int-val! alloca-ip talloca-ip "ub" true)
+        [fstep step-del] (fake-int-val! alloca-ip talloca-ip "step" true)
+        fake-shareds (list 'struct 'i64 'i64 'i64 'ptr)
+        dup-fn (create-task-dup-fn! fake-shareds 3 dup-cb)
+        oi {:outer-fn outer-fn :outer-alloc-bb (first alloca-ip) :entry talloca :exit exit :exclude [tid]
+            :inputs (cond-> [flb fub fstep] ctx-ptr (conj ctx-ptr))
+            :ident ident :lb lb :ub ub :step step :untied? untied? :talloca talloca :cli cli :dup-fn dup-fn
+            :to-be-deleted (vec (concat tid-del lb-del ub-del step-del)) :if-cond if-cond :grainsize grainsize
+            :nogroup? nogroup? :sched sched :flb flb :fub fub :fstep fstep :fake-shareds fake-shareds :final final
+            :mergeable? mergeable? :priority priority}]
+    (add-outline! (assoc oi :post-outline (fn [nf x] (taskloop-post-outline! oi nf x))))
+    (cfg/restore-ip! [exit (cfg/first-id exit)])
+    (cfg/ip)))
