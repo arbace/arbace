@@ -188,7 +188,7 @@ the inherent attributes. Each is a port at the pin; what is not ported is refuse
 |---|---|
 | a type without a TypeDef as a buildable type: GPUDialect::printType (GPUDialect.cpp:384: AsyncTokenType `!gpu.async.token`, NamedBarrierType, the three sparse handles), LLVMTypes.h's DEFINE_TRIVIAL_LLVM_TYPE (`!llvm.void`, `!llvm.label`, `!llvm.metadata`), builtin's TokenType (`token`) | format.ae's `handwritten-types` and `builtin-type-classes` |
 | builderCalls: `getIntegerType(N, /*isSigned=*/true)` (`siN`), `LLVMStructType::getLiteral(ctx, {...})`, `RankedTensorType::get({ShapedType::kDynamic}, E)`, `pdl::RangeType::get(E)` (RangeType::print, PDLTypes.cpp: `!pdl.range<M>`), a trailing `;` | format.ae's `build-type` |
-| TypesMatchWith's transformers: `pdl::RangeType::get($_self)` (pdl_interp.extract, pdl.types' builder), SMT's `cast<ArrayType>($_self).getRangeType()` and `getDomainType()` (smt.array.broadcast, smt.array.select), `cast<SMTFuncType>($_self).getRangeType()`/`getDomainTypes()` (smt.apply_func; the function type read from its parameters or from its opaque text, SMTTypes.td's format), `PtrMetadataType::get(cast<PtrLikeTypeInterface>($_self))` (ptr.get_metadata: `!ptr.ptr_metadata<T>`, PtrDialect.td:103), x86's `VectorType::get({shape[0]}, i1)` mask | format.ae's `apply-transformer*` |
+| TypesMatchWith's transformers: `pdl::RangeType::get($_self)` (pdl_interp.extract, pdl.types' builder), SMT's `cast<ArrayType>($_self).getRangeType()` and `getDomainType()` (smt.array.broadcast, smt.array.select), `cast<SMTFuncType>($_self).getRangeType()`/`getDomainTypes()` (smt.apply_func; the function type read from its parameters or from its opaque text, SMTTypes.td's format), `PtrMetadataType::get(cast<PtrLikeTypeInterface>($_self))` (ptr.get_metadata: `!ptr.ptr_metadata<T>`, PtrDialect.td:103), Async's `::llvm::cast<ValueType>($_self).getValueType()` (async.runtime.load/store, on `!async.value<T>` as P2's attrs/async.ae structures it: P's 13:14:37Z note; until that merge the opaque text is refused), x86's `VectorType::get({shape[0]}, i1)` mask | format.ae's `apply-transformer*` |
 | inferReturnTypes: DistinctObjectsOp (MemRefOps.cpp: the operands' types), PtrAddOp (PtrDialect.cpp: the base's type, a scalar base over a shaped offset the offset's shape of the base, `the shaped containers type must match`, `shapes of base and offset must match`), BVConstantOp (SMTOps.cpp:22: the value's type), ConcatOp (SMTOps.cpp:174: `!smt.bv<W1+W2>`), LocalOp and LocalGetOp/LocalTeeOp (WasmSSAOps.cpp: `!wasmssa<local ref to T>`, its element type) | `ops/infer.ae` |
 | Properties.td's ArrayProp, IntArrayProp and OptionalProp (:458, :580, :603) | `arbace.repr.mlir.props`' families `:array`, `:int-array`, `:optional` |
 | Tosa_I32Enum<...> of TOSA's EnumAttrs (TosaOpBase.td:228): an anonymous EnumInfo no def names | `arbace/mlir/ods.ae`'s `anonymous-enums`: `mlir/ods.edn`'s `:enums` (DECISION 633-D7) |
@@ -366,8 +366,9 @@ syntax, :727; an array's element; IntProp<int8_t>'s range; ptr_add's two message
 (must refuse), each transformer and port answered wrong (the operand's own type: must differ), a property printer wrong two ways
 (`some<...>` dropped, an array's last element dropped: must fail), two forms-vs pairs (`some<none>` against `none`, an IntArrayProp
 against an ArrayProp's text), the inherent attribute at the op (must miss MLIR's place) and an anonymous enum looked up by its
-name alone (must not build), with their `_check/` twins. In all 58 canonical, 32 generic, 24 errors, 1 inherent-at, 2
-class-default and 58 controls: 175 ok.
+name alone (must not build), with their `_check/` twins; the list `:transformer` (apply-transformer* on a type form: Async's
+ValueType structured and opaque) with its control (a type of another dialect with the same parameter must not answer). In all 58
+canonical, 32 generic, 24 errors, 1 inherent-at, 2 class-default, 2 transformer and 60 controls: 179 ok.
 
 ## Measured (the core tier's 9,343 sections, with the samples; `bin/repr-mlir roundtrip core-tier samples` through the guard)
 
