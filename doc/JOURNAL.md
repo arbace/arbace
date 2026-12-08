@@ -36008,3 +36008,44 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
 - **Tests:** `bin/j2g-unit`'s `test-clinit-chain` (fixture test/j2g/unit/clinit; 11 checks, 3 failing on 5838bac15's reach);
   `bin/j2g-unit` 474 passed, 0 failed. J2G-SPEC: "A root initializer is its class's initialization". Keys: the gate key
   fdede70d... -> 3ac2e4a6..., `arbace_javac_key` 86878f5f... -> c4b4ce0a..., `arbace_runtime_key` unchanged.
+
+## 2026-12-08: JB6 part 1 (queue 628): jdk26u's `/test/lib` read as Java forms without javac; the frameworks left to a decision
+
+JB6 (doc/go/JAVA-BASE-SURVEY.md §6 on `jb0-1207`; JC7, doc/classes/JAVA-CONFORMANCE-SURVEY.md §8), part 1, on the VM, from
+next `24aeb29ac`. No code, forms or records committed: this entry is the measurement.
+
+- **Host.** No javac's tool at the checkout's `arbace_javac_key` (`4c30f854...`) existed on the VM and building one was out of
+  the run's memory budget, so every read was `bin/repr-java read --no-javac`'s reader, `arbace.repr.java read --no-javac`,
+  on a stage 0 at next's seed pin (`c8aea390...`), evaluated from the checkout (`arbace_tool`, as JN10 part 1's runs);
+  java.base from the pack `jdk/platform/java.base.decls`, no platform directory (none on the VM: no JDK build tree).
+  jdk26u at the pin `baf63fbe42b8` (the fetched tree, `bin/lib/jdk26u.bash`). Peak 1.8 GB, 25-30 s per read of the 222 files.
+- **`test/lib`, all 222 files** (`jdk.test.lib.*`, `jdk.test.whitebox.*`, `jtreg.*`, `RedefineClassHelper`): 162 read natively,
+  60 need javac's tool. JC7's named plain parts: `Asserts` and `RandomFactory` read; `Utils` does not.
+- **A regression found: `new C<T>(...)` always falls back.** c279cb8d4 (java-print-1129, 2026-11-29) made the converter ask
+  `:names/type-tree` of each explicit type argument of a creation's class (`convert.ae`'s `new-class`, `^{:type-args [...]}`);
+  the native provider's walk (`scope.ae`, `:NEWCLASS`) types the class tree but not its `TYPEAPPLY`'s arguments, so the read
+  without javac declines on any `new ArrayList<String>()`. 19 of the 60 fallbacks are this (`Utils` among them), and so is
+  the samples' `TypeAnns.java` (4 fallbacks on stage 0 against `test/repr/java/nojavac-check-known.edn`'s 3): nojavac-check
+  should fail on next. A probe, not committed (it moves `repr_java_reader_hash`, so the provenance files with it): put
+  `:type` (`d/type-of-tree env a`) on each argument of an unqualified creation's `TYPEAPPLY` class. With it the samples are
+  back to the 3 known fallbacks, the 19 natively read ones equal to `test/repr/java/expected/java/sample` (javac's) but the
+  header line, and `test/lib` reads 181 of 222.
+- **The 41 left (with the probe):** 28 name a class of a module outside java.base (java.management and jdk.management 7,
+  jdk.jfr 11, jdk.attach 1, java.compiler 5, java.instrument 1, java.desktop 1, java.xml.crypto 1, jdk.httpserver 2), 8 more
+  through `jdk.test.whitebox.WhiteBox` (it names java.management's `MemoryUsage`): a read with a platform beyond the pack, or
+  on javac's tool, takes them; 5 are the native provider's declines: `:names/hoist` on a fully qualified name in an expression
+  (`HprofReader`, `FileUtils`) and on `this.buf[current++]` in a nested class (`ProcessTools`), `:infer/method-type` on a
+  lambda's generic thrown type (`VThreadPinner`), a lean on javac's choice (`VThreadRunner`).
+- **The checks run on the 181** (javac's forms, the corpora's reference, need javac's tool: not run): `--check` (every output
+  read back by `arbace.core/read`, 0 unreadable); the round trip's forms level (`arbace.repr.java.roundtrip compare`: printed
+  by `arbace.repr.java.print`, read again natively with the 41 originals on the source path): 213 of 215 forms files pass,
+  the package file and `NetworkConfiguration` (its printed text leans on javac's choice when read again) the two not; the ae
+  level 7 more, hexadecimal literals printed as decimal in the lines layout; the text level (`read --full`, printed in the
+  full layout): 181 of 181 byte for byte. Arbace's own framework subset `test/java/runner/` (JCS331 (a), 66 files): 65 read
+  natively, text 65 of 65; `Runner.java` declines `:names/hoist` (`java.util.function.Supplier` written qualified).
+- **The frameworks: stopped, as the task says.** JC7 (§8) left "TestNG or JUnit 5" open and pinned neither; JCS331 (a)
+  (the user, 2026-11-09) chose Arbace's own clean-room runner and API subsets over vendoring (JCS331 (b), "if (a)'s
+  measurements show behaviour the subset cannot reach"). The only framework pin in the tree is JUnit 4.13.2 with hamcrest 1.3
+  (`test/java/project/maven-pins.edn`, the Ghidra demo's). jdk26u's `TEST.ROOT` requires jtreg 8.1+1, whose bundled TestNG and
+  JUnit versions would be the reference if (b) were chosen. The choice is reported as a decision.
+- Scratch, logs and outputs: `.tmp/q628/` of the VM's checkout.
