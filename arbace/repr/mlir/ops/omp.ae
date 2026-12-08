@@ -1,0 +1,914 @@
+(ns arbace.repr.mlir.ops.omp
+  "omp's custom syntax (doc/mlir/OPS-E1.md, E1b): hand ports of mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp at
+  llvmorg-23.1.5: LoopNestOp's and CanonicalLoopOp's parse, print and verify, UnrollHeuristicOp's and UnrollPartialOp's
+  parse and print, and the custom directives of the OpenMP
+  clauses' declarative formats (the allocate, linear, aligned, schedule, order, grainsize, num_tasks, heap allocation,
+  dyn_groupprivate, copyprivate, depend, affinity, hint and map clauses, the clause attributes, the block argument clauses
+  of the regions (parseBlockArgRegion's family) and omp.iterator's header), each with its printer.
+
+  The OpenMP enum attributes the C++ builds (ClauseScheduleKindAttr::get and the like) are made from their generic text,
+  `#omp<MNEMONIC CASE>` or `#omp<MNEMONIC(CASE)>` after the attribute's ODS format (mlir/ods.edn's :attr-def-index), read
+  in the parser's context: the form the generic print reads back, whichever track registers omp's attributes. Loading it
+  registers them."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the OpenMP enum attributes
+
+(defn- attr-def [^String def-name]
+  (or (get (:attr-def-index (asm/ods)) def-name)
+      (throw (ex-info (str "repr/mlir: no attribute " def-name " in mlir/ods.edn") {:attr def-name}))))
+
+(defn- attr-enum "The ODS enum of the enum attribute `def-name`." [def-name]
+  (c/ods-enum (some :enum (:parameters (attr-def def-name)))))
+
+(defn- symbolize "symbolizeEnum: the case string `s` of `enum` when it is one, else nil." [enum ^String s]
+  (when (some #(= s (:string %)) (:cases enum)) s))
+
+(defn- enum-attr
+  "XAttr::get(ctx, value) of the enum attribute `def-name` and the case string `v`, read from its generic text."
+  [p def-name ^String v]
+  (let [d (attr-def def-name)
+        fmt (str (:assembly-format d))]
+    (c/parse-attribute-text p (if (.startsWith fmt "`(`")
+                                (str "#" (:dialect d) "<" (:mnemonic d) "(" v ")>")
+                                (str "#" (:dialect d) "<" (:mnemonic d) " " v ">")))))
+
+(defn- enum-attr-of
+  "The enum attribute's mnemonic and case string, [mnemonic case], when `a` (through its alias) is one of omp's dialect
+  attributes: F's form (dialect-attr \"omp\" M {:value V}) or the opaque text `M CASE` / `M(CASE)`."
+  [pq a]
+  (let [a (c/resolve-attr-alias pq a)]
+    (cond
+      (and (seq? a) (= 'dialect-attr (first a)))
+      (let [v (:value (nth a 3 nil))]
+        [(nth a 2) (if (sequential? v) (apply str (interpose "|" v)) (str v))])
+      (and (seq? a) (= 'opaque-attr (first a)))
+      (when-let [[_ m r] (re-matches #"(?s)\s*([A-Za-z_][A-Za-z0-9_.$]*)\s*(.*?)\s*" (nth a 2))]
+        [m (if (and (.startsWith ^String r "(") (.endsWith ^String r ")")) (.trim (subs r 1 (dec (count r)))) r)])
+      :else nil)))
+
+(defn- enum-value "stringifyEnum(attr.getValue()) of an enum attribute's form." ^String [pq a]
+  (or (second (enum-attr-of pq a)) (c/attribute-text a)))
+
+(defn- enum-attr? "dyn_cast<XAttr>: `a` is the enum attribute `def-name`." [pq a def-name]
+  (= (:mnemonic (attr-def def-name)) (first (enum-attr-of pq a))))
+
+(defn- print-text [q & xs] (asm/print-string q (apply str xs)))
+
+(defn- print-types [q ts] (doseq [[i t] (map-indexed vector ts)] (when (pos? i) (asm/print-string q ", ")) (asm/print-type q t)))
+
+(defn- current-op-name ^String [p]
+  (let [^java.util.ArrayList frames (l/op-frames p)] (str (aget ^objects (.get frames (dec (.size frames))) 0))))
+
+(defn- iterated-type?
+  "llvm::isa<mlir::omp::IteratedType>(ty): `!omp.iterated<...>`."
+  [p t]
+  (.startsWith (c/type-text (b/type-value p t)) "!omp.iterated<"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<AllocateAndAllocator>($allocate_vars, type($allocate_vars), $allocator_vars, type($allocator_vars))
+
+(defn- parse-allocate-and-allocator
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseAllocateAndAllocator
+  [p & _]
+  (let [allocate-vars (java.util.ArrayList.) allocate-types (java.util.ArrayList.)
+        allocator-vars (java.util.ArrayList.) allocator-types (java.util.ArrayList.)]
+    (asm/parse-comma-separated-list
+     p :none
+     (fn []
+       (.add allocator-vars (asm/parse-operand p))
+       (.add allocator-types (asm/parse-colon-type p))
+       (asm/parse-arrow p)
+       (.add allocate-vars (asm/parse-operand p))
+       (.add allocate-types (asm/parse-colon-type p))))
+    [(vec allocate-vars) (vec allocate-types) (vec allocator-vars) (vec allocator-types)]))
+
+(defn- print-allocate-and-allocator
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printAllocateAndAllocator
+  [q _op allocate-vars allocate-types allocator-vars allocator-types]
+  (let [n (count allocate-vars)]
+    (dotimes [i n]
+      (asm/print-operand q (nth allocator-vars i)) (asm/print-string q " : ") (asm/print-type q (nth allocator-types i))
+      (asm/print-string q " -> ")
+      (asm/print-operand q (nth allocate-vars i)) (asm/print-string q " : ") (asm/print-type q (nth allocate-types i))
+      (when-not (= i (dec n)) (asm/print-string q ", ")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<ClauseAttr>($attr): a StringEnumAttr's keyword
+
+(defn- strip-attr-constraint
+  "The attribute def under ODS's wrappers: OptionalAttr<X>, DefaultValuedAttr<X, ...>, ConfinedAttr<X, [...]> -> X."
+  ^String [^String s]
+  (if-let [[_ inner] (re-matches #"(?s)(?:OptionalAttr|DefaultValuedAttr|DefaultValuedOptionalAttr|ConfinedAttr)<(.*)>" s)]
+    (recur (loop [i 0 depth 0]
+             (if (>= i (count inner)) inner
+                 (let [ch (.charAt ^String inner i)]
+                   (cond (or (= ch \<) (= ch \[) (= ch \()) (recur (inc i) (inc depth))
+                         (or (= ch \>) (= ch \]) (= ch \))) (recur (inc i) (dec depth))
+                         (and (= ch \,) (zero? depth)) (.trim (subs inner 0 i))
+                         :else (recur (inc i) depth))))))
+    s))
+
+(defn- clause-attr-def
+  "The attribute def of the op's custom<ClauseAttr>($name) (the template argument ClauseAttr of parseClauseAttr): every omp
+  op's format has at most one."
+  ^String [^String op-name]
+  (let [def (asm/op-def op-name)
+        [_ a] (re-find #"custom<ClauseAttr>\(\$([A-Za-z_0-9]+)\)" (str (:assembly-format def)))]
+    (strip-attr-constraint (str (:constraint (first (filter #(= a (:name %)) (:attributes def))))))))
+
+(defn- parse-clause-attr
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseClauseAttr
+  [p & _]
+  (let [loc (c/current-location p)
+        enum-str (asm/parse-keyword p)
+        def-name (clause-attr-def (current-op-name p))]
+    (if (symbolize (attr-enum def-name) enum-str)
+      [(enum-attr p def-name enum-str)]
+      (c/emit-error! p loc (str "invalid clause value: '" enum-str "'")))))
+
+(defn- print-clause-attr
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printClauseAttr
+  [q _op attr]
+  (asm/print-string q (enum-value q attr)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<LinearClause>($linear_vars, type($linear_vars), $linear_step_vars, type($linear_step_vars), $linear_modifiers)
+
+(defn- parse-linear-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseLinearClause
+  [p & _]
+  (let [vars (java.util.ArrayList.) types (java.util.ArrayList.) step-vars (java.util.ArrayList.)
+        step-types (java.util.ArrayList.) modifiers (java.util.ArrayList.)]
+    (asm/parse-comma-separated-list
+     p :none
+     (fn []
+       (let [linear-modifier (asm/parse-optional-keyword p ["val" "ref" "uval"])
+             parens (some? linear-modifier)]
+         (when parens (asm/parse-lparen p))
+         (.add vars (asm/parse-operand p))
+         (.add types (asm/parse-colon-type p))
+         (asm/parse-equal p)
+         (.add step-vars (asm/parse-operand p))
+         (.add step-types (asm/parse-colon-type p))
+         (when parens (asm/parse-rparen p))
+         (.add modifiers (if linear-modifier (enum-attr p "LinearModifierAttr" linear-modifier) c/unit-attr)))))
+    [(vec vars) (vec types) (vec step-vars) (vec step-types) (vec modifiers)]))
+
+(defn- print-linear-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printLinearClause
+  [q _op linear-vars linear-types linear-step-vars step-var-types linear-modifiers]
+  (dotimes [i (count linear-vars)]
+    (when-not (zero? i) (asm/print-string q ", "))
+    ;; Print modifier keyword wrapper if present.
+    (let [mod-attr (when linear-modifiers (nth linear-modifiers i nil))
+          mod (when (and mod-attr (enum-attr? q mod-attr "LinearModifierAttr")) mod-attr)]
+      (when mod (print-text q (enum-value q mod) "("))
+      (asm/print-operand q (nth linear-vars i)) (asm/print-string q " : ") (asm/print-type q (nth linear-types i))
+      (asm/print-string q " = ") (asm/print-operand q (nth linear-step-vars i)) (asm/print-string q " : ")
+      (asm/print-type q (nth step-var-types i))
+      (when mod (asm/print-string q ")")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<AlignedClause>($aligned_vars, type($aligned_vars), $alignments)
+
+(defn- parse-aligned-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseAlignedClause
+  [p & _]
+  (let [vars (java.util.ArrayList.) types (java.util.ArrayList.) alignments (java.util.ArrayList.)]
+    (asm/parse-comma-separated-list
+     p :none
+     (fn []
+       (.add vars (asm/parse-operand p))
+       (.add types (asm/parse-colon-type p))
+       (asm/parse-arrow p)
+       (.add alignments (asm/parse-attribute p))))
+    [(vec vars) (vec types) (vec alignments)]))
+
+(defn- print-aligned-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printAlignedClause
+  [q _op aligned-vars aligned-types alignments]
+  (dotimes [i (count aligned-vars)]
+    (when-not (zero? i) (asm/print-string q ", "))
+    (asm/print-operand q (nth aligned-vars i)) (asm/print-string q " : ") (asm/print-type q (nth aligned-types i))
+    (asm/print-string q " -> ") (asm/print-attribute q (nth alignments i))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<ScheduleClause>($schedule_kind, $schedule_mod, $schedule_simd, $schedule_chunk, type($schedule_chunk))
+
+(defn- verify-schedule-modifiers
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: verifyScheduleModifiers: the modifiers, simd moved second
+  [p modifiers]
+  (let [enum (attr-enum "ScheduleModifierAttr")
+        nl (c/name-loc p)]
+    (when (> (count modifiers) 2) (c/emit-error! p nl " unexpected modifier(s)"))
+    (doseq [m modifiers] (when-not (symbolize enum m) (c/emit-error! p nl (str " unknown modifier type: " m))))
+    (cond
+      (= 1 (count modifiers)) (if (= "simd" (first modifiers)) ["none" "simd"] modifiers)
+      (= 2 (count modifiers)) (if (or (= "simd" (first modifiers)) (not= "simd" (second modifiers)))
+                                (c/emit-error! p nl " incorrect modifier order")
+                                modifiers)
+      :else modifiers)))
+
+(defn- parse-schedule-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseScheduleClause
+  [p & _]
+  (let [keyword (asm/parse-keyword p)
+        schedule (symbolize (attr-enum "ScheduleKindAttr") keyword)
+        _ (when-not schedule (c/emit-error! p (c/name-loc p) " expected schedule kind"))
+        schedule-attr (enum-attr p "ScheduleKindAttr" schedule)
+        [chunk-size chunk-type] (when (and (#{"static" "dynamic" "guided"} schedule) (asm/parse-optional-equal p))
+                                  (let [o (asm/parse-operand p)] [o (asm/parse-colon-type p)]))
+        modifiers (loop [ms []] (if (asm/parse-optional-comma p) (recur (conj ms (asm/parse-keyword p))) ms))
+        modifiers (verify-schedule-modifiers p modifiers)
+        schedule-mod (when (seq modifiers) (enum-attr p "ScheduleModifierAttr" (first modifiers)))
+        schedule-simd (when (> (count modifiers) 1) c/unit-attr)]
+    [schedule-attr schedule-mod schedule-simd chunk-size chunk-type]))
+
+(defn- print-schedule-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printScheduleClause
+  [q _op schedule-kind schedule-mod schedule-simd schedule-chunk schedule-chunk-type]
+  (asm/print-string q (enum-value q schedule-kind))
+  (when schedule-chunk
+    (asm/print-string q " = ") (asm/print-operand q schedule-chunk) (asm/print-string q " : ")
+    (asm/print-type q schedule-chunk-type))
+  (when schedule-mod (print-text q ", " (enum-value q schedule-mod)))
+  (when schedule-simd (asm/print-string q ", simd")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<OrderClause>($order, $order_mod)
+
+(defn- parse-order-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseOrderClause
+  [p & _]
+  (let [loc (c/current-location p)
+        enum-str (asm/parse-keyword p)
+        [order-mod loc enum-str]
+        (if (symbolize (attr-enum "OrderModifierAttr") enum-str)
+          (let [m (enum-attr p "OrderModifierAttr" enum-str)]
+            (when-not (asm/parse-optional-colon p) (c/silent-failure! p))
+            (let [loc (c/current-location p)] [m loc (asm/parse-keyword p)]))
+          [nil loc enum-str])]
+    (if (symbolize (attr-enum "OrderKindAttr") enum-str)
+      [(enum-attr p "OrderKindAttr" enum-str) order-mod]
+      (c/emit-error! p loc (str "invalid clause value: '" enum-str "'")))))
+
+(defn- print-order-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printOrderClause
+  [q _op order order-mod]
+  (when order-mod (print-text q (enum-value q order-mod) ":"))
+  (when order (asm/print-string q (enum-value q order))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<GrainsizeClause>($grainsize_mod, $grainsize, type($grainsize)), custom<NumTasksClause>(...)
+
+(defn- parse-granularity-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseGranularityClause
+  [p def-name clause-name]
+  (let [prescriptiveness (when-let [enum-str (asm/parse-optional-keyword p)]
+                           (if (symbolize (attr-enum def-name) enum-str)
+                             (let [a (enum-attr p def-name enum-str)] (asm/parse-comma p) a)
+                             (c/emit-error! p (c/current-location p)
+                                            (str "invalid " clause-name " modifier : '" enum-str "'"))))
+        operand (or (asm/parse-optional-operand p)
+                    (c/emit-error! p (c/current-location p) (str "expected " clause-name " operand")))
+        operand-type (asm/parse-colon-type p)]
+    [prescriptiveness operand operand-type]))
+
+(defn- print-granularity-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printGranularityClause
+  [q _op prescriptiveness operand operand-type]
+  (when prescriptiveness (print-text q (enum-value q prescriptiveness) ", "))
+  (when operand (asm/print-operand q operand) (asm/print-string q ": ") (asm/print-type q operand-type)))
+
+(defn- parse-grainsize-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseGrainsizeClause
+  [p & _] (parse-granularity-clause p "GrainsizeTypeAttr" "grainsize"))
+
+(defn- parse-num-tasks-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseNumTasksClause
+  [p & _] (parse-granularity-clause p "NumTasksTypeAttr" "num_tasks"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<HeapAllocClause>($in_type, $typeparams, type($typeparams), $shape, type($shape))
+
+(defn- parse-heap-alloc-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseHeapAllocClause
+  [p & _]
+  (let [in-type (asm/parse-type p)
+        [typeparams typeparams-types]
+        (if (asm/parse-optional-lparen p)
+          (let [ops (vec (asm/parse-operand-list p :none)) ts (vec (asm/parse-colon-type-list p))]
+            (asm/parse-rparen p) [ops ts])
+          [[] []])
+        shape (if (asm/parse-optional-comma p) (vec (asm/parse-operand-list p :none)) [])]
+    ;; inTypeAttr = TypeAttr::get(inType): a type attribute's form is its type
+    [in-type typeparams typeparams-types shape (vec (repeat (count shape) 'index))]))
+
+(defn- print-heap-alloc-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printHeapAllocClause
+  [q _op in-type typeparams typeparams-types shape _shape-types]
+  (asm/print-type q in-type)
+  (when (seq typeparams)
+    (asm/print-string q "(") (asm/print-operands q typeparams) (asm/print-string q " : ")
+    (print-types q typeparams-types) (asm/print-string q ")"))
+  (doseq [sh shape] (asm/print-string q ", ") (asm/print-operand q sh)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<DynGroupprivateClause>($dyn_groupprivate_access_group, $dyn_groupprivate_fallback, $dyn_groupprivate_size,
+;;                               type($dyn_groupprivate_size))
+
+(defn- parse-dyn-groupprivate-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseDynGroupprivateClause
+  [p & _]
+  (let [r (object-array 4)]
+    (asm/parse-comma-separated-list
+     p :none
+     (fn []
+       (cond
+         (asm/parse-optional-keyword p "cgroup")
+         (do (when (aget r 0) (c/emit-error! p (c/current-location p) "duplicate access group modifier"))
+             (aset r 0 (enum-attr p "AccessGroupModifierAttr" "cgroup")))
+         (asm/parse-optional-keyword p "fallback")
+         (do (when (aget r 1) (c/emit-error! p (c/current-location p) "duplicate fallback modifier"))
+             (when-not (asm/parse-optional-lparen p) (c/emit-error! p (c/current-location p) "expected '(' after 'fallback'"))
+             (let [fb-kind (or (asm/parse-optional-keyword p)
+                               (c/emit-error! p (c/current-location p) "expected fallback modifier (abort/null/default_mem)"))]
+               (when-not (#{"abort" "null" "default_mem"} fb-kind)
+                 (c/emit-error! p (c/current-location p) (str "invalid fallback modifier '" fb-kind "'")))
+               (aset r 1 (enum-attr p "FallbackModifierAttr" fb-kind))
+               (when-not (asm/parse-optional-rparen p)
+                 (c/emit-error! p (c/current-location p) "expected ')' after fallback modifier"))))
+         :else
+         (if-let [operand (asm/parse-optional-operand p)]
+           (do (when (aget r 2) (c/emit-error! p (c/current-location p) "duplicate size operand"))
+               (aset r 2 operand)
+               (when-not (asm/parse-optional-colon p)
+                 (c/emit-error! p (c/current-location p) "expected ':' and type after size operand"))
+               (aset r 3 (asm/parse-type p)))
+           (c/emit-error! p (c/current-location p) "expected dyn_groupprivate_size operand")))))
+    (vec r)))
+
+(defn- print-dyn-groupprivate-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printDynGroupprivateClause
+  [q _op modifier-first modifier-second dyn-groupprivate-size size-type]
+  (let [needs-comma (atom false)]
+    (when modifier-first (asm/print-string q (enum-value q modifier-first)) (reset! needs-comma true))
+    (when modifier-second
+      (when @needs-comma (asm/print-string q ", "))
+      (print-text q "fallback(" (enum-value q modifier-second) ")")
+      (reset! needs-comma true))
+    (when dyn-groupprivate-size
+      (when @needs-comma (asm/print-string q ", "))
+      (asm/print-operand q dyn-groupprivate-size) (asm/print-string q " : ") (asm/print-type q size-type))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the block argument clauses: parseClauseWithRegionArgs, parseBlockArgRegion and their printers
+
+(def ^:private block-arg-clauses
+  "BlockArgOpenMPOpInterface's order of the entry block's arguments, the order parseBlockArgRegion tries the keywords in, with
+  the message of its failure (use_device_ptr's as the source spells it)."
+  [["has_device_addr" "invalid `has_device_addr` format"] ["host_eval" "invalid `host_eval` format"]
+   ["in_reduction" "invalid `in_reduction` format"] ["map_entries" "invalid `map_entries` format"]
+   ["private" "invalid `private` format"] ["reduction" "invalid `reduction` format"]
+   ["task_reduction" "invalid `task_reduction` format"] ["use_device_addr" "invalid `use_device_addr` format"]
+   ["use_device_ptr" "invalid `use_device_addr` format"]])
+
+(def ^:private kind-params
+  "The directive's parameters of a clause by its kind (MapParseArgs, PrivateParseArgs, ReductionParseArgs)."
+  {:map [:vars :types] :private [:vars :types :syms :needs-barrier] :private-maps [:vars :types :syms :needs-barrier :map-indices]
+   :reduction [:vars :types :byref :syms] :reduction-mod [:modifier :vars :types :byref :syms]})
+
+(defn- parse-clause-with-region-args
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseClauseWithRegionArgs: the clause's values, its arguments appended
+  ;; to `region-args` with their types
+  [p kind ^java.util.ArrayList region-args]
+  (let [symbols? (#{:private :private-maps :reduction :reduction-mod} kind)
+        map-indices? (= kind :private-maps)
+        byref? (#{:reduction :reduction-mod} kind)
+        modifier? (= kind :reduction-mod)
+        needs-barrier? (#{:private :private-maps} kind)
+        operands (java.util.ArrayList.) symbol-vec (java.util.ArrayList.) map-indices-vec (java.util.ArrayList.)
+        is-by-ref-vec (java.util.ArrayList.) args (java.util.ArrayList.)]
+    (asm/parse-lparen p)
+    (let [modifier (when (and modifier? (asm/parse-optional-keyword p "mod"))
+                     (asm/parse-colon p)
+                     (let [enum-str (asm/parse-keyword p)]
+                       (asm/parse-comma p)
+                       (if (symbolize (attr-enum "ReductionModifierAttr") enum-str)
+                         (enum-attr p "ReductionModifierAttr" enum-str)
+                         (c/silent-failure! p))))]
+      (asm/parse-comma-separated-list
+       p :none
+       (fn []
+         (when byref? (.add is-by-ref-vec (boolean (asm/parse-optional-keyword p "byref"))))
+         (when symbols? (.add symbol-vec (asm/parse-attribute p)))
+         (.add operands (asm/parse-operand p))
+         (asm/parse-arrow p)
+         (.add args (asm/parse-argument p))
+         (when map-indices?
+           (if (asm/parse-optional-lsquare p)
+             (do (asm/parse-keyword p "map_idx") (asm/parse-equal p)
+                 (.add map-indices-vec (long (asm/parse-integer p))) (asm/parse-rsquare p))
+             (.add map-indices-vec -1)))))
+      (asm/parse-colon p)
+      (let [types (vec (asm/parse-comma-separated-list p :none #(asm/parse-type p)))]
+        (when-not (= (count operands) (count types)) (c/silent-failure! p))
+        (asm/parse-rparen p)
+        (let [needs-barrier (when (and needs-barrier? (asm/parse-optional-keyword p "private_barrier")) c/unit-attr)]
+          (doseq [[a t] (map vector args types)] (.add region-args (assoc a :type t)))
+          {:vars (vec operands) :types types
+           :syms (when symbols? (vec symbol-vec))
+           :map-indices (when (seq map-indices-vec) (c/dense-i64-array map-indices-vec))
+           ;; makeDenseBoolArrayAttr: null when empty
+           :byref (when (and byref? (seq is-by-ref-vec)) (c/dense-bool-array is-by-ref-vec))
+           :modifier modifier
+           :needs-barrier needs-barrier})))))
+
+(defn- parse-block-arg-region
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseBlockArgRegion with the clauses `spec` ([[keyword kind] ...]) the
+  ;; directive takes: [region params...] in the directive's parameters' order
+  [p spec]
+  (let [region-args (java.util.ArrayList.)
+        kinds (into {} spec)
+        values (into {}
+                     (for [[kw msg] block-arg-clauses
+                           :let [loc (c/current-location p)]
+                           :when (asm/parse-optional-keyword p kw)]
+                       (let [kind (kinds kw)]
+                         (when-not kind (c/emit-error! p (c/current-location p) msg))
+                         [kw (c/or-chain-error p loc msg (parse-clause-with-region-args p kind region-args))])))
+        ;; `for` is lazy: realize the clauses before the region
+        _ (count values)
+        region (asm/parse-region p (vec region-args))]
+    (into [region]
+          (for [[kw kind] spec, k (kind-params kind)]
+            (let [v (get values kw)]
+              (case k
+                (:vars :types) (get v k [])
+                (get v k)))))))
+
+(defn- print-clause-with-region-args
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printClauseWithRegionArgs
+  [q clause-name args-subrange {:keys [vars types syms map-indices byref modifier needs-barrier]}]
+  (when (seq args-subrange)
+    (print-text q clause-name "(")
+    (when modifier (print-text q "mod: " (enum-value q modifier) ", "))
+    (let [n (count vars)
+          syms (or syms (vec (repeat n nil)))
+          maps (or (c/array-values map-indices) (vec (repeat n -1)))
+          byrefs (or (c/array-values byref) (vec (repeat n false)))]
+      (dotimes [i n]
+        (when (pos? i) (asm/print-string q ", "))
+        (when (nth byrefs i) (asm/print-string q "byref "))
+        (when-let [sym (nth syms i)] (asm/print-attribute q sym) (asm/print-string q " "))
+        (asm/print-operand q (nth vars i))
+        (asm/print-string q " -> ")
+        (asm/print-operand q (first (nth args-subrange i)))
+        (let [m (long (nth maps i))] (when-not (= m -1) (print-text q " [map_idx=" m "]")))))
+    (asm/print-string q " : ")
+    (print-types q types)
+    (asm/print-string q ") ")
+    (when needs-barrier (asm/print-string q "private_barrier "))))
+
+(defn- print-block-arg-region
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printBlockArgRegion: each clause's block arguments the interface's
+  ;; (BlockArgOpenMPOpInterface: the entry block's arguments in the clauses' order, as many as each clause's variables)
+  [q spec region params]
+  (let [values (loop [spec spec params params out {}]
+                 (if-let [[kw kind] (first spec)]
+                   (let [ks (kind-params kind) n (count ks)]
+                     (recur (rest spec) (drop n params) (assoc out kw (zipmap ks (take n params)))))
+                   out))
+        entry-args (c/entry-block-args region)]
+    (loop [clauses (filter #(contains? values (first %)) block-arg-clauses) at 0]
+      (when-let [[kw] (first clauses)]
+        (let [v (values kw) n (count (:vars v))]
+          (print-clause-with-region-args q kw (subvec entry-args (min at (count entry-args)) (min (+ at n) (count entry-args))) v)
+          (recur (rest clauses) (+ at n)))))
+    (asm/print-region q region false)))
+
+(defn- block-arg-directive [spec]
+  {:parse (fn [p & _] (parse-block-arg-region p spec))
+   :print (fn [q _op region & params] (print-block-arg-region q spec region params))})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<Copyprivate>($copyprivate_vars, type($copyprivate_vars), $copyprivate_syms)
+
+(defn- parse-copyprivate
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseCopyprivate
+  [p & _]
+  (let [vars (java.util.ArrayList.) types (java.util.ArrayList.) syms (java.util.ArrayList.)]
+    (asm/parse-comma-separated-list
+     p :none
+     (fn []
+       (.add vars (asm/parse-operand p))
+       (asm/parse-arrow p)
+       (.add syms (asm/parse-attribute p))
+       (.add types (asm/parse-colon-type p))))
+    [(vec vars) (vec types) (vec syms)]))
+
+(defn- print-copyprivate
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printCopyprivate
+  [q _op copyprivate-vars copyprivate-types copyprivate-syms]
+  (when (some? copyprivate-syms)
+    (doseq [[i [v s t]] (map-indexed vector (map vector copyprivate-vars copyprivate-syms copyprivate-types))]
+      (when (pos? i) (asm/print-string q ", "))
+      (asm/print-operand q v) (asm/print-string q " -> ") (asm/print-attribute q s) (asm/print-string q " : ")
+      (asm/print-type q t))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<DependVarList>($depend_vars, type($depend_vars), $depend_kinds, $depend_iterated, type($depend_iterated),
+;;                       $depend_iterated_kinds)
+
+(defn- parse-depend-var-list
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseDependVarList
+  [p & _]
+  (let [vars (java.util.ArrayList.) types (java.util.ArrayList.) kinds (java.util.ArrayList.)
+        ivars (java.util.ArrayList.) itypes (java.util.ArrayList.) ikinds (java.util.ArrayList.)]
+    (asm/parse-comma-separated-list
+     p :none
+     (fn []
+       (let [keyword (asm/parse-keyword p)
+             _ (asm/parse-arrow p)
+             operand (asm/parse-operand p)
+             ty (asm/parse-colon-type p)
+             _ (when-not (symbolize (attr-enum "ClauseTaskDependAttr") keyword) (c/silent-failure! p))
+             kind-attr (enum-attr p "ClauseTaskDependAttr" keyword)]
+         (if (iterated-type? p ty)
+           (do (.add ivars operand) (.add itypes ty) (.add ikinds kind-attr))
+           (do (.add vars operand) (.add types ty) (.add kinds kind-attr))))))
+    [(vec vars) (vec types) (vec kinds) (vec ivars) (vec itypes) (vec ikinds)]))
+
+(defn- print-depend-var-list
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printDependVarList
+  [q _op depend-vars depend-types depend-kinds iterated-vars iterated-types iterated-kinds]
+  (let [first? (atom true)
+        entries (fn [vars types kinds]
+                  (dotimes [i (count vars)]
+                    (when-not @first? (asm/print-string q ", "))
+                    (print-text q (enum-value q (nth kinds i)) " -> ")
+                    (asm/print-operand q (nth vars i)) (asm/print-string q " : ") (asm/print-type q (nth types i))
+                    (reset! first? false)))]
+    (entries depend-vars depend-types depend-kinds)
+    (entries iterated-vars iterated-types iterated-kinds)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<AffinityClause>($iterated, $affinity_vars, type($iterated), type($affinity_vars))
+
+(defn- parse-affinity-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseAffinityClause (parseSplitIteratedList with no prefix)
+  [p & _]
+  (let [ivars (java.util.ArrayList.) itypes (java.util.ArrayList.) vars (java.util.ArrayList.) types (java.util.ArrayList.)]
+    (asm/parse-comma-separated-list
+     p :none
+     (fn []
+       (let [v (asm/parse-operand p) ty (asm/parse-colon-type p)]
+         (if (iterated-type? p ty) (do (.add ivars v) (.add itypes ty)) (do (.add vars v) (.add types ty))))))
+    [(vec ivars) (vec vars) (vec itypes) (vec types)]))
+
+(defn- print-affinity-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printAffinityClause (printSplitIteratedList)
+  [q _op iterated affinity-vars iterated-types affinity-var-types]
+  (doseq [[i [v t]] (map-indexed vector (concat (map vector iterated iterated-types) (map vector affinity-vars affinity-var-types)))]
+    (when (pos? i) (asm/print-string q ", "))
+    (asm/print-operand q v) (asm/print-string q " : ") (asm/print-type q t)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<SynchronizationHint>($hint)
+
+(def ^:private hint-bits [["uncontended" 1] ["contended" 2] ["nonspeculative" 4] ["speculative" 8]])
+
+(defn- parse-synchronization-hint
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseSynchronizationHint
+  [p & _]
+  (if (asm/parse-optional-keyword p "none")
+    [(c/i64-attr 0)]
+    (let [hint (atom 0)]
+      (asm/parse-comma-separated-list
+       p :none
+       (fn []
+         (let [hint-keyword (asm/parse-keyword p)]
+           (if-let [[_ bit] (first (filter #(= hint-keyword (first %)) hint-bits))]
+             (swap! hint bit-or bit)
+             (c/emit-error! p (c/current-location p) (str hint-keyword " is not a valid hint"))))))
+      [(c/i64-attr @hint)])))
+
+(defn- print-synchronization-hint
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printSynchronizationHint
+  [q _op hint-attr]
+  (let [hint (long (c/int-value hint-attr))]
+    (if (zero? hint)
+      (asm/print-string q "none")
+      (asm/print-string q (apply str (interpose ", " (for [[s bit] hint-bits :when (not (zero? (bit-and hint (long bit))))] s)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<MapClause>($map_type), custom<MembersIndex>($members_index), custom<CaptureType>($map_capture_type)
+
+(def ^:private map-keyword-bits
+  "parseMapClause's keywords and the ClauseMapFlags they set (mlir/include/mlir/Dialect/OpenMP/OpenMPEnums.td's values)."
+  [["always" 8] ["implicit" 256] ["ompx_hold" 2048] ["close" 512] ["present" 1024] ["to" 2] ["from" 4] ["tofrom" 6]
+   ["delete" 16] ["storage" 1] ["return_param" 32] ["private" 64] ["literal" 128] ["attach" 4096] ["attach_always" 8192]
+   ["attach_never" 16384] ["attach_auto" 32768] ["ref_ptr" 65536] ["ref_ptee" 131072] ["is_device_ptr" 262144]])
+
+(defn- map-flags-attr
+  ;; ClauseMapFlagsAttr::get(ctx, bits): the generic text stringifyClauseMapFlags gives (the set bits' cases in the enum's
+  ;; order joined by its separator, `none` for 0)
+  [p ^long bits]
+  (let [enum (attr-enum "ClauseMapFlagsAttr")
+        set-cases (for [cs (:cases enum) :let [v (long (:value cs))] :when (and (pos? v) (= v (bit-and bits v)))] (:string cs))]
+    (enum-attr p "ClauseMapFlagsAttr" (if (zero? bits) "none" (apply str (interpose (or (:separator enum) "|") set-cases))))))
+
+(defn- map-flags-bits ^long [q a]
+  (let [enum (attr-enum "ClauseMapFlagsAttr")
+        names (map #(.trim ^String %) (.split (enum-value q a) "\\|"))]
+    (reduce (fn [acc n] (bit-or (long acc) (long (or (:value (first (filter #(= n (:string %)) (:cases enum)))) 0)))) 0 names)))
+
+(defn- parse-map-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseMapClause
+  [p & _]
+  (let [bits (atom 0)]
+    (asm/parse-comma-separated-list
+     p :none
+     (fn [] (let [m (asm/parse-keyword p)]
+              (when-let [[_ b] (first (filter #(= m (first %)) map-keyword-bits))] (swap! bits bit-or b)))))
+    [(map-flags-attr p @bits)]))
+
+(defn- print-map-clause
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printMapClause
+  [q _op map-type]
+  (let [flags (map-flags-bits q map-type)
+        has (fn [^long f] (= f (bit-and flags f)))
+        to (has 2) from (has 4)
+        strs (concat (for [[s b] [["always" 8] ["implicit" 256] ["ompx_hold" 2048] ["close" 512] ["present" 1024]] :when (has b)] s)
+                     (cond (and to from) ["tofrom"] from ["from"] to ["to"] :else [])
+                     (for [[s b] [["delete" 16] ["return_param" 32] ["storage" 1] ["private" 64] ["literal" 128] ["attach" 4096]
+                                  ["attach_always" 8192] ["attach_never" 16384] ["attach_auto" 32768] ["ref_ptr" 65536]
+                                  ["ref_ptee" 131072] ["is_device_ptr" 262144]]
+                           :when (has b)] s)
+                     (when (zero? flags) ["none"]))]
+    (asm/print-string q (apply str (interpose ", " strs)))))
+
+(defn- parse-members-index
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseMembersIndex: an ArrayAttr of ArrayAttrs of i64 IntegerAttrs (array
+  ;; elements, printed without their type)
+  [p & _]
+  (loop [member-idxs []]
+    (asm/parse-lsquare p)
+    (let [values (vec (asm/parse-comma-separated-list p :none #(b/i64-element (long (asm/parse-integer p)))))]
+      (asm/parse-rsquare p)
+      (let [member-idxs (conj member-idxs values)]
+        (if (asm/parse-optional-comma p) (recur member-idxs) [member-idxs])))))
+
+(defn- print-members-index
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printMembersIndex
+  [q _op members-idx]
+  (when members-idx
+    (asm/print-string q (apply str (interpose ", " (for [v (c/resolve-attr-alias q members-idx)]
+                                                      (str "[" (apply str (interpose ", " (map c/int-value v))) "]")))))))
+
+(defn- parse-capture-type
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseCaptureType: an unknown keyword leaves the attribute null
+  [p & _]
+  (let [k (asm/parse-keyword p)]
+    [(when (#{"This" "ByRef" "ByCopy" "VLAType"} k) (enum-attr p "VariableCaptureKindAttr" k))]))
+
+(defn- print-capture-type
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printCaptureType
+  [q _op map-capture-type]
+  (let [v (enum-value q map-capture-type)]
+    (when (#{"This" "ByRef" "ByCopy" "VLAType"} v) (asm/print-string q v))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<IteratorHeader>($region, $loop_lower_bounds, $loop_upper_bounds, $loop_steps, type(...) x3)
+
+(defn- parse-iterator-header
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: parseIteratorHeader
+  [p & _]
+  (let [iv-loc (c/current-location p)
+        iv-args (vec (asm/parse-comma-separated-list
+                      p :none
+                      (fn [] (let [a (asm/parse-argument p)]
+                               (assoc a :type (if (asm/parse-optional-colon p) (asm/parse-type p) 'index))))))
+        _ (do (asm/parse-rparen p) (asm/parse-equal p) (asm/parse-lparen p))
+        ranges (vec (asm/parse-comma-separated-list
+                     p :none
+                     (fn [] (let [lb (asm/parse-operand p) _ (asm/parse-keyword p "to") ub (asm/parse-operand p)
+                                  _ (asm/parse-keyword p "step") st (asm/parse-operand p)]
+                              [lb ub st]))))]
+    (asm/parse-rparen p)
+    (when-not (= (count iv-args) (count ranges))
+      (c/emit-error! p iv-loc (str "mismatch: " (count iv-args) " variables but " (count ranges) " ranges")))
+    (let [ts (mapv :type iv-args)]
+      [(asm/parse-region p iv-args) (mapv first ranges) (mapv second ranges) (mapv #(nth % 2) ranges) ts ts ts])))
+
+(defn- print-iterator-header
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: printIteratorHeader
+  [q _op region lbs ubs steps & _]
+  (doseq [[i a] (map-indexed vector (c/entry-block-args region))]
+    (when (pos? i) (asm/print-string q ", "))
+    (asm/print-region-argument q a))
+  (asm/print-string q ") = (")
+  (dotimes [i (count lbs)]
+    (when (pos? i) (asm/print-string q ", "))
+    (asm/print-operand q (nth lbs i)) (asm/print-string q " to ") (asm/print-operand q (nth ubs i))
+    (asm/print-string q " step ") (asm/print-operand q (nth steps i)))
+  (asm/print-string q ") ")
+  (asm/print-region q region false true))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; omp.loop_nest
+
+(defn- parse-loop-nest
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: LoopNestOp::parse
+  [p state]
+  ;; Parse an opening `(` followed by induction variables followed by `)`
+  (let [ivs (asm/parse-argument-list p :paren)
+        loop-var-type (asm/parse-colon-type p)
+        _ (asm/parse-equal p)
+        lbs (asm/parse-operand-list p (count ivs) :paren)
+        _ (asm/parse-keyword p "to")
+        ubs (asm/parse-operand-list p (count ivs) :paren)
+        ivs (mapv #(assoc % :type loop-var-type) ivs)]
+    ;; Parse "inclusive" flag.
+    (when (asm/parse-optional-keyword p "inclusive") (asm/add-attribute! state "loop_inclusive" c/unit-attr))
+    ;; Parse step values.
+    (asm/parse-keyword p "step")
+    (let [steps (asm/parse-operand-list p (count ivs) :paren)
+          ;; Parse collapse
+          value (if (asm/parse-optional-keyword p "collapse")
+                  (do (asm/parse-lparen p) (let [v (asm/parse-integer p)] (asm/parse-rparen p) v))
+                  0)]
+      (when (> (long value) 1) (asm/add-attribute! state "collapse_num_loops" (c/i64-attr value)))
+      ;; Parse tiles
+      (let [tiles (when (asm/parse-optional-keyword p "tiles")
+                    (asm/parse-lparen p)
+                    (let [ts (vec (asm/parse-comma-separated-list p :none #(asm/parse-integer p)))] (asm/parse-rparen p) ts))]
+        (when (seq tiles) (asm/add-attribute! state "tile_sizes" (c/dense-i64-array tiles))))
+      ;; Parse the body.
+      (asm/add-region! state (asm/parse-region p ivs))
+      ;; Resolve operands.
+      (asm/resolve-operands p lbs loop-var-type state)
+      (asm/resolve-operands p ubs loop-var-type state)
+      (asm/resolve-operands p steps loop-var-type state)
+      ;; Parse the optional attribute list.
+      (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v)))))
+
+(defn- loop-bounds "SameVariadicOperandSize: the operands' three groups [lbs ubs steps]." [op]
+  (let [os (vec (asm/op-operands op)) n (quot (count os) 3)]
+    [(subvec os 0 n) (subvec os n (* 2 n)) (subvec os (* 2 n))]))
+
+(defn- print-loop-nest
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: LoopNestOp::print
+  [q op]
+  (let [region (first (asm/op-regions op))
+        args (c/entry-block-args region)
+        [lbs ubs steps] (loop-bounds op)]
+    (asm/print-string q " (") (asm/print-operands q (map first args)) (asm/print-string q ") : ")
+    (asm/print-type q (second (first args)))
+    (asm/print-string q " = (") (asm/print-operands q lbs) (asm/print-string q ") to (") (asm/print-operands q ubs)
+    (asm/print-string q ") ")
+    (when (c/get-attr op "loop_inclusive") (asm/print-string q "inclusive "))
+    (asm/print-string q "step (") (asm/print-operands q steps) (asm/print-string q ") ")
+    (when-let [num-collapse (c/int-value (c/get-attr op "collapse_num_loops"))]
+      (when (> (long num-collapse) 1) (print-text q "collapse(" num-collapse ") ")))
+    (when-let [tiles (c/array-values (c/resolve-attr-alias q (c/get-attr op "tile_sizes")))]
+      (print-text q "tiles(" (apply str (interpose ", " tiles)) ") "))
+    (asm/print-region q region false)))
+
+(defn- verify-loop-nest
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: LoopNestOp::verify, but its parent's LoopWrapperInterface
+  [op]
+  (let [[lbs] (loop-bounds op)
+        lb-types (vec (take (count lbs) (asm/op-operand-types op)))
+        ivs (c/entry-block-args (first (asm/op-regions op)))
+        num-ivs (count ivs)]
+    (cond
+      (empty? lbs) (c/op-error op "must represent at least one loop")
+      (not= (count lbs) num-ivs) (c/op-error op "number of range arguments and IVs do not match")
+      (some (fn [[t [_ it]]] (not= t it)) (map vector lb-types ivs))
+      (c/op-error op "range argument type does not match corresponding IV type")
+      (when-let [n (c/int-value (c/get-attr op "collapse_num_loops"))] (> (long n) num-ivs))
+      (c/op-error op "collapse value is larger than the number of loops")
+      (when-let [ts (c/array-values (c/get-attr op "tile_sizes"))] (> (count ts) num-ivs))
+      (c/op-error op "too few canonical loops for tile dimensions")
+      :else nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; omp.canonical_loop
+
+(defn- parse-canonical-loop
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: CanonicalLoopOp::parse
+  [p state]
+  (let [cli-type (c/parse-type-text p "!omp.cli")
+        ;; Parse (optional) omp.cli identifier
+        cli (when (asm/parse-optional-lparen p) (let [o (asm/parse-operand p)] (asm/parse-rparen p) o))
+        induction-variable (asm/parse-argument p true false)]
+    (asm/parse-keyword p "in")
+    (asm/parse-keyword p "range")
+    (asm/parse-lparen p)
+    (let [tripcount (asm/parse-operand p)]
+      (asm/parse-rparen p)
+      (asm/resolve-operand p tripcount (:type induction-variable) state)
+      ;; Parse the loop body.
+      (asm/add-region! state (asm/parse-region p [induction-variable]))
+      ;; We parsed the cli operand first, but because it is optional, it must be last in the operand list.
+      (when cli (asm/resolve-operand p cli cli-type state))
+      ;; Parse the optional attribute list.
+      (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v)))))
+
+(defn- print-canonical-loop
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: CanonicalLoopOp::print
+  [q op]
+  (let [[trip-count cli] (asm/op-operands op)
+        region (first (asm/op-regions op))
+        [iv iv-type] (first (c/entry-block-args region))]
+    (when cli (asm/print-string q "(") (asm/print-operand q cli) (asm/print-string q ")"))
+    (asm/print-string q " ") (asm/print-operand q iv) (asm/print-string q " : ") (asm/print-type q iv-type)
+    (asm/print-string q " in range(") (asm/print-operand q trip-count) (asm/print-string q ") ")
+    (asm/print-region q region false true)
+    (asm/print-optional-attr-dict q (c/get-attrs op))))
+
+(defn- verify-canonical-loop
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: CanonicalLoopOp::verify, the region's argument (not the CLI's uses)
+  [op]
+  (let [region (first (asm/op-regions op))]
+    (when-not (c/region-empty? region)
+      (let [args (c/entry-block-args region)]
+        (cond
+          (not= 1 (count args)) (c/op-error op "Canonical loop region must have exactly one argument")
+          (not= (second (first args)) (first (asm/op-operand-types op)))
+          (c/op-error op "Region argument must be the same type as the trip count")
+          :else nil)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; omp.unroll_heuristic, omp.unroll_partial
+
+(defn- parse-unroll
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: UnrollHeuristicOp::parse (`heuristic`: its optional `-> ()`, the output
+  ;; loop full unrolling has none) and UnrollPartialOp::parse
+  [heuristic p state]
+  (let [cli-type (c/parse-type-text p "!omp.cli")]
+    (asm/parse-lparen p)
+    (asm/resolve-operand p (asm/parse-operand p) cli-type state)
+    (asm/parse-rparen p)
+    (when (and heuristic (asm/parse-optional-arrow p))
+      (asm/parse-lparen p)
+      (asm/parse-rparen p))
+    ;; Parse the optional attribute list.
+    (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))))
+
+(defn- print-unroll
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: UnrollHeuristicOp::print, UnrollPartialOp::print
+  [q op]
+  (asm/print-string q "(")
+  (asm/print-operand q (first (asm/op-operands op)))
+  (asm/print-string q ")")
+  (asm/print-optional-attr-dict q (c/get-attrs op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations (omp's directives, looked up as omp.Name first)
+
+(asm/register-op! "omp.loop_nest" {:parse parse-loop-nest :print print-loop-nest :verify (c/with-ods-verify verify-loop-nest)})
+(asm/register-op! "omp.unroll_heuristic" {:parse (partial parse-unroll true) :print print-unroll :verify (c/with-ods-verify nil)})
+(asm/register-op! "omp.unroll_partial" {:parse (partial parse-unroll false) :print print-unroll :verify (c/with-ods-verify nil)})
+(asm/register-op! "omp.canonical_loop" {:parse parse-canonical-loop :print print-canonical-loop
+                                        :verify (c/with-ods-verify verify-canonical-loop)})
+
+(doseq [[nm d]
+        {"AllocateAndAllocator" {:parse parse-allocate-and-allocator :print print-allocate-and-allocator}
+         "ClauseAttr" {:parse parse-clause-attr :print print-clause-attr}
+         "LinearClause" {:parse parse-linear-clause :print print-linear-clause}
+         "AlignedClause" {:parse parse-aligned-clause :print print-aligned-clause}
+         "ScheduleClause" {:parse parse-schedule-clause :print print-schedule-clause}
+         "OrderClause" {:parse parse-order-clause :print print-order-clause}
+         "GrainsizeClause" {:parse parse-grainsize-clause :print print-granularity-clause}
+         "NumTasksClause" {:parse parse-num-tasks-clause :print print-granularity-clause}
+         "HeapAllocClause" {:parse parse-heap-alloc-clause :print print-heap-alloc-clause}
+         "DynGroupprivateClause" {:parse parse-dyn-groupprivate-clause :print print-dyn-groupprivate-clause}
+         "Copyprivate" {:parse parse-copyprivate :print print-copyprivate}
+         "DependVarList" {:parse parse-depend-var-list :print print-depend-var-list}
+         "AffinityClause" {:parse parse-affinity-clause :print print-affinity-clause}
+         "SynchronizationHint" {:parse parse-synchronization-hint :print print-synchronization-hint}
+         "MapClause" {:parse parse-map-clause :print print-map-clause}
+         "MembersIndex" {:parse parse-members-index :print print-members-index}
+         "CaptureType" {:parse parse-capture-type :print print-capture-type}
+         "IteratorHeader" {:parse parse-iterator-header :print print-iterator-header}
+         ;; parseTargetOpRegion, parseInReductionPrivateRegion, parseInReductionPrivateReductionRegion, parsePrivateRegion,
+         ;; parsePrivateReductionRegion, parseTaskReductionRegion, parseUseDeviceAddrUseDevicePtrRegion and their printers
+         "TargetOpRegion" (block-arg-directive [["has_device_addr" :map] ["host_eval" :map] ["in_reduction" :reduction]
+                                                ["map_entries" :map] ["private" :private-maps]])
+         "InReductionPrivateRegion" (block-arg-directive [["in_reduction" :reduction] ["private" :private]])
+         "InReductionPrivateReductionRegion" (block-arg-directive [["in_reduction" :reduction] ["private" :private]
+                                                                   ["reduction" :reduction-mod]])
+         "PrivateRegion" (block-arg-directive [["private" :private]])
+         "PrivateReductionRegion" (block-arg-directive [["private" :private] ["reduction" :reduction-mod]])
+         "TaskReductionRegion" (block-arg-directive [["task_reduction" :reduction]])
+         "UseDeviceAddrUseDevicePtrRegion" (block-arg-directive [["use_device_addr" :map] ["use_device_ptr" :map]])}]
+  (asm/register-directive! (str "omp." nm) d))

@@ -1,6 +1,7 @@
 (ns mlir.ops-e1
   "bin/repr-mlir ops-test: track E1's unit cases (queue 633, ML4; doc/mlir/OPS-E1.md): small sections in the custom syntax of
-  the ops E1 ports (func.func, builtin.module, llvm's, memref's, vector's, bufferization.alloc_tensor, arith.select), each
+  the ops E1 ports (func.func, builtin.module, llvm's, memref's, vector's, bufferization.alloc_tensor, arith.select; since E1b
+  transform's, gpu's, omp's, nvvm's mma ops, rocdl's cache policies, test.region_if and DimensionList), each
   read into the forms its generic text gives and judged by the read level's judges (arbace.repr.mlir/check-section: mode :full
   byte for byte, the .ae, the generic print read again, the canonical print read again), the expected forms where given; the
   parsers' own diagnostics against MLIR's messages; and the negative controls of test/mlir/controls-ops-e1.edn, each of which
@@ -70,7 +71,118 @@
    ["llvm.mlir.global string" "llvm.mlir.global internal constant @s(\"abc\")\n" nil nil]
    ["llvm.icmp" "func.func @c(%a: i32, %b: i32) {\n  %0 = llvm.icmp \"slt\" %a, %b : i32\n  \"func.return\"() : () -> ()\n}\n" nil nil]
    ["llvm.call direct" "func.func @c(%a: i32) {\n  %0 = llvm.call @f(%a) : (i32) -> i32\n  \"func.return\"() : () -> ()\n}\n" nil :llvm-attrs]
-   ["llvm.alloca" "func.func @c(%n: i64) {\n  %0 = llvm.alloca %n x i32 : (i64) -> !llvm.ptr\n  \"func.return\"() : () -> ()\n}\n" nil nil]])
+   ["llvm.alloca" "func.func @c(%n: i64) {\n  %0 = llvm.alloca %n x i32 : (i64) -> !llvm.ptr\n  \"func.return\"() : () -> ()\n}\n" nil nil]
+   ;; E1b: transform, gpu
+   ["transform.named_sequence" "transform.named_sequence @s(%a: !transform.any_op {transform.readonly}) {\n  \"transform.yield\"() : () -> ()\n}\n"
+    '[(op [] transform.named_sequence [] :props {:arg_attrs [{:transform.readonly unit}] :function_type (fn [(dialect-type "transform" "any_op" {})] []) :sym_name "s"}
+          :regions [(region (block nil [[%a (dialect-type "transform" "any_op" {})]] (op [] transform.yield [] :type (fn [] []))))] :type (fn [] []))]
+    nil]
+   ["transform.named_sequence external" "transform.named_sequence @e(!transform.any_op {transform.consumed}) -> !transform.any_op\n" nil nil]
+   ["transform.sequence extra bindings, parenthesized" "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op, %arg1: !transform.any_op, %arg2: !transform.any_op):\n  transform.sequence %arg0, %arg1, %arg2 : (!transform.any_op, !transform.any_op, !transform.any_op) failures(propagate) {\n  ^bb0(%arg3: !transform.any_op, %arg4: !transform.any_op, %arg5: !transform.any_op):\n  }\n}\n"
+    nil :engine]
+   ["transform.sequence extra bindings, bare" "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op, %arg1: !transform.any_op):\n  transform.sequence %arg0, %arg1 : !transform.any_op, !transform.any_op failures(propagate) {\n  ^bb0(%arg3: !transform.any_op, %arg4: !transform.any_op):\n  }\n}\n"
+    nil :engine]
+   ["gpu.warp_execute_on_lane_0 empty" "func.func @w(%laneid: index) {\n  gpu.warp_execute_on_lane_0(%laneid)[32] {\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["gpu.warp_execute_on_lane_0 args and results" "func.func @w(%laneid: index, %v0: vector<4xi32>) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32]\n  args(%v0 : vector<4xi32>) -> (vector<4xi32>) {\n   ^bb0(%arg0 : vector<128xi32>) :\n    \"gpu.yield\"(%arg0) : (vector<128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["gpu.binary default handler" "gpu.binary @b [#gpu.object<#nvvm.target, \"\">]\n" nil :engine]
+   ["gpu.binary handler" "gpu.binary @b <#gpu.select_object<1>> [#gpu.object<#nvvm.target, \"\">]\n" nil :engine]
+   ;; E1b: an operand type through an alias (mlir/test/Dialect/Linalg/standard.mlir#1), DimensionList
+   ;; (mlir/test/IR/custom-print-parse.mlir, mlir/test/Dialect/Shard/ops.mlir)
+   ["vector.outerproduct through type aliases" "!va = vector<4xf32>\n!vc = vector<4x4xf32>\nfunc.func @f(%a: !va, %b: !va, %c: !vc) {\n  %d = vector.outerproduct %a, %b, %c: !va, !va\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["test.custom_dimension_list_attr" "module @dimension_list {\n  test.custom_dimension_list_attr dimension_list = []\n  test.custom_dimension_list_attr dimension_list = 3\n  test.custom_dimension_list_attr dimension_list = 0\n  test.custom_dimension_list_attr dimension_list = 1x2\n  test.custom_dimension_list_attr dimension_list = ?\n  test.custom_dimension_list_attr dimension_list = ?x?\n}\n"
+    nil :engine]
+   ["shard.grid" "shard.grid @grid0(shape = 3x4x5)\nshard.grid @grid1(shape = 4x?)\nshard.grid @grid2(shape = [])\n"
+    nil :engine]
+   ;; E1b: nvvm's mma ops (mlir/test/Dialect/LLVMIR/nvvm.mlir, nvvm-mma-sp.mlir, nvvm-mma-blockscale.mlir)
+   ["nvvm.mma.sync" "func.func @nvvm_mma_m8n8k4_row_col_f32_f32(%a0 : vector<2xf16>, %a1 : vector<2xf16>,\n               %b0 : vector<2xf16>, %b1 : vector<2xf16>,\n               %c0 : f32, %c1 : f32, %c2 : f32, %c3 : f32, %c4 : f32, %c5 : f32, %c6 : f32, %c7 : f32) -> !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f32)> {\n  %0 = nvvm.mma.sync A[%a0, %a1] B[%b0, %b1] C[%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7]\n    {layoutA = #nvvm.mma_layout<row>, layoutB = #nvvm.mma_layout<col>,\n     shape = #nvvm.shape<m = 8, n = 8, k = 4>} : (vector<2xf16>, vector<2xf16>, f32) -> !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f32)>\n  llvm.return %0 : !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f32)>\n}\n"
+    nil :engine]
+   ["nvvm.mma.sp.sync" "func.func @nvvm_mma_sp_m16n8k16_f16_f16(\n    %a0 : vector<2xf16>, %a1 : vector<2xf16>,\n    %b0 : vector<2xf16>, %b1 : vector<2xf16>,\n    %c0 : vector<2xf16>, %c1 : vector<2xf16>,\n    %meta : i32) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)> {\n  %sel = llvm.mlir.constant(0 : i32) : i32\n  %0 = nvvm.mma.sp.sync A[%a0, %a1] B[%b0, %b1] C[%c0, %c1]\n                        sparseMetadata[%meta] selector[%sel]\n                        {shape = #nvvm.shape<m = 16, n = 8, k = 16>}\n      : (vector<2xf16>, vector<2xf16>, vector<2xf16>) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)>\n  return %0 : !llvm.struct<(vector<2xf16>, vector<2xf16>)>\n}\n"
+    nil :engine]
+   ["nvvm.mma.block_scale" "func.func @nvvm_mxf8f6f4_blockscale_mma_e2m1_e2m1(%a0: i32, %a1: i32, %a2: i32, %a3: i32,\n    %b0: i32, %b1: i32,\n    %c0: f32, %c1: f32, %c2: f32, %c3: f32,\n    %scaleAData: i32, %byteIdA: i16, %threadIdA: i16,\n    %scaleBData: i32, %byteIdB: i16, %threadIdB: i16)\n    -> !llvm.struct<(f32, f32, f32, f32)> {\n  %0 = nvvm.mma.block_scale A[%a0, %a1, %a2, %a3] B[%b0, %b1] C[%c0, %c1, %c2, %c3]\n                             scaleA[%scaleAData, %byteIdA, %threadIdA]\n                             scaleB[%scaleBData, %byteIdB, %threadIdB]\n                             {shape = #nvvm.shape<m = 16, n = 8, k = 32>,\n                              multiplicandAPtxType = #nvvm.mma_type<e2m1>,\n                              multiplicandBPtxType = #nvvm.mma_type<e2m1>,\n                              scaleVecSize = #nvvm.scale_vec_size<x1>,\n                              blockScaleFormat = #nvvm.block_scale_format<ue8m0>,\n                              kind = #nvvm.block_scale_kind<mxf8f6f4>}\n      : (i32, i32, f32) -> !llvm.struct<(f32, f32, f32, f32)>\n  return %0 : !llvm.struct<(f32, f32, f32, f32)>\n}\n"
+    nil :engine]
+   ;; E1b: gpu.launch and gpu.func (mlir/test/Dialect/GPU/ops.mlir's clauses, gathered)
+   ["gpu.launch, every clause" "func.func @l(%blk: index, %thrd: index, %t: !gpu.async.token, %sz: i32) {\n  %name = gpu.launch async [%t] clusters(%cx, %cy, %cz) in (%c_x = %blk, %c_y = %blk, %c_z = %blk)\n             blocks(%arg0, %arg1, %arg2) in (%grid_x = %blk, %grid_y = %blk, %grid_z = %blk)\n             threads(%arg3, %arg4, %arg5) in (%block_x = %thrd, %block_y = %thrd, %block_z = %thrd)\n             dynamic_shared_memory_size %sz module(@m) function(@f) cooperative\n             workgroup(%w: memref<42xf32, 3>) private(%pr: memref<2xf32, 5>) {\n    \"gpu.terminator\"() : () -> ()\n  } {foo = \"bar\"}\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["gpu.launch plain" "func.func @l(%blk: index) {\n  gpu.launch blocks(%bx, %by, %bz) in (%gx = %blk, %gy = %blk, %gz = %blk) threads(%tx, %ty, %tz) in (%lx = %blk, %ly = %blk, %lz = %blk) {\n    \"gpu.terminator\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["gpu.func, attributions and kernel" "gpu.module @gpu_funcs {\n  gpu.func @kernel_1(%arg0: f32 {llvm.noalias}) workgroup(%arg1: memref<42xf32, 3> {llvm.align = 8 : i64}, %arg2: memref<2xf32, 3>)\n      private(%arg3: memref<2xf32, 5>) kernel attributes {foo = \"bar\"} {\n    \"gpu.return\"() : () -> ()\n  }\n}\n"
+    nil :engine]
+   ;; E1b: test.region_if (mlir/test/Dialect/Bufferization/Transforms/buffer-hoisting.mlir)
+   ["test.region_if" "func.func @inner_region_control_flow(%arg0 : index) -> memref<?x?xf32> {\n  %0 = memref.alloc(%arg0, %arg0) : memref<?x?xf32>\n  %1 = test.region_if %0 : memref<?x?xf32> -> (memref<?x?xf32>) then {\n    ^bb0(%arg1 : memref<?x?xf32>):\n      test.region_if_yield %arg1 : memref<?x?xf32>\n  } else {\n    ^bb0(%arg1 : memref<?x?xf32>):\n      test.region_if_yield %arg1 : memref<?x?xf32>\n  } join {\n    ^bb0(%arg1 : memref<?x?xf32>):\n      test.region_if_yield %arg1 : memref<?x?xf32>\n  }\n  return %1 : memref<?x?xf32>\n}\n"
+    nil]
+   ["test.region_if two operands" "func.func @f(%a : i32, %b : f32) {\n  test.region_if %a, %b : i32, f32 -> () then {\n  ^bb0(%x : i32, %y : f32):\n    test.region_if_yield %x : i32\n  } else {\n  ^bb0(%x : i32, %y : f32):\n    test.region_if_yield %x : i32\n  } join {\n  ^bb0(%x : i32):\n    test.region_if_yield %x : i32\n  }\n  return\n}\n"
+    nil]
+   ;; E1b: omp.unroll_partial, omp.unroll_heuristic (mlir/test/Dialect/OpenMP/cli-unroll-partial.mlir, cli-unroll-heuristic.mlir)
+   ["omp.unroll_partial" "func.func @f(%tc : i32) -> () {\n  %canonloop = omp.new_cli\n  omp.canonical_loop(%canonloop) %iv : i32 in range(%tc) {\n    omp.terminator\n  }\n  omp.unroll_partial(%canonloop) {unroll_factor = 8 : i64}\n  return\n}\n"
+    nil :engine]
+   ["omp.unroll_heuristic" "func.func @f(%tc : i32) -> () {\n  %canonloop = omp.new_cli\n  omp.canonical_loop(%canonloop) %iv : i32 in range(%tc) {\n    omp.terminator\n  }\n  omp.unroll_heuristic(%canonloop)\n  return\n}\n"
+    nil :engine]
+   ["omp.unroll_heuristic arrow" "func.func @f(%tc : i32) -> () {\n  %canonloop = omp.new_cli\n  omp.canonical_loop(%canonloop) %iv : i32 in range(%tc) {\n    omp.terminator\n  }\n  omp.unroll_heuristic(%canonloop) -> ()\n  return\n}\n"
+    nil :engine]
+   ;; E1b: rocdl's CachePolicy (mlir/test/Dialect/LLVMIR/rocdl.mlir)
+   ["rocdl CachePolicy" "llvm.func @rocdl.cachepolicy.enums(%rsrc : vector<4xi32>, %offset : i32,\n                                   %soffset : i32, %vdata : i32,\n                                   %ptr : !llvm.ptr<1>) {\n  %r = rocdl.raw.buffer.load %rsrc, %offset, %soffset, pre_gfx12<glc|slc> : i32\n  %r942 = rocdl.raw.buffer.load %rsrc, %offset, %soffset, gfx942<sc0|nt> : i32\n  rocdl.global.prefetch %ptr, gfx12<nt_rt|scope_se> : !llvm.ptr<1>\n  rocdl.global.prefetch %ptr, gfx12<scope_sys|scal> : !llvm.ptr<1>\n  rocdl.raw.buffer.atomic.smax %vdata, %rsrc, %offset, %soffset, gfx12_atomic<nv> : i32\n  rocdl.raw.buffer.atomic.smax %vdata, %rsrc, %offset, %soffset, 2 : i32\n  llvm.return\n}\n"
+    nil :engine]
+   ;; E1b: omp (mlir/test/Dialect/OpenMP/ops.mlir), transform (mlir/test/Dialect/Linalg, mlir/test/Dialect/Transform)
+   ["omp.loop_nest" "func.func @l(%lb: index, %ub: index, %step: index) {\n  omp.loop_nest (%iv) : index = (%lb) to (%ub) inclusive step (%step) {\n    \"omp.yield\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    '[(op [] func.func [] :props {:sym_name "l" :function_type (fn [index index index] [])}
+          :regions [(region (block nil [[%lb index] [%ub index] [%step index]]
+                                   (op [] omp.loop_nest [%lb %ub %step] :props {:loop_inclusive unit}
+                                       :regions [(region (block nil [[%iv index]] (op [] omp.yield [] :type (fn [] []))))]
+                                       :type (fn [index index index] []))
+                                   (op [] func.return [] :type (fn [] []))))]
+          :type (fn [] []))]
+    nil]
+   ["omp.loop_nest collapse and tiles" "func.func @l(%lb: index, %ub: index, %step: index) {\n  omp.loop_nest (%i, %j) : index = (%lb, %lb) to (%ub, %ub) step (%step, %step) collapse(2) tiles(2, 4) {\n    \"omp.yield\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["omp.canonical_loop" "func.func @c(%tc: i32) {\n  omp.canonical_loop %iv : i32 in range(%tc) {\n    \"omp.terminator\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["omp.canonical_loop with its CLI" "func.func @c(%tc: i32) {\n  %cli = omp.new_cli\n  omp.canonical_loop(%cli) %iv : i32 in range(%tc) {\n    omp.terminator\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["omp.wsloop schedule, order and loop_nest" "func.func @w(%lb: index, %ub: index, %step: index) {\n  omp.wsloop schedule(dynamic, monotonic) order(reproducible:concurrent) {\n    omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {\n      omp.yield\n    }\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["omp.wsloop linear" "func.func @w(%lb: index, %ub: index, %step: index, %data_var: memref<i32>, %linear_var: i32) {\n  omp.wsloop schedule(static) linear(%data_var : memref<i32> = %linear_var : i32) {\n    omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {\n      omp.yield\n    }\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["omp.simd aligned" "func.func @s(%lb: index, %ub: index, %step: index, %data_var: memref<i32>, %data_var1: memref<i32>) {\n  omp.simd aligned(%data_var :  memref<i32> -> 32, %data_var1 : memref<i32> -> 128) {\n    omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {\n      omp.yield\n    }\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["omp.parallel reduction" "func.func @r(%0: !llvm.ptr) {\n  omp.parallel reduction(byref @add_f32 %0 -> %prv : !llvm.ptr) {\n    omp.terminator\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["omp.task in_reduction and depend" "func.func @t(%0: !llvm.ptr, %1: !llvm.ptr, %arg0: memref<i32>) {\n  omp.task depend(taskdependin -> %arg0 : memref<i32>, taskdependinout -> %arg0 : memref<i32>) in_reduction(@add_f32 %0 -> %a, @add_f32 %1 -> %b : !llvm.ptr, !llvm.ptr) {\n    omp.terminator\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["omp.single copyprivate" "func.func @s(%data_var: memref<i32>) {\n  omp.single copyprivate(%data_var -> @copy_i32 : memref<i32>) {\n    omp.terminator\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["omp.critical.declare hint" "omp.critical.declare @mutex5 hint(uncontended, nonspeculative)\n"
+    nil :engine]
+   ["omp.map.info members" "func.func @m(%arg1: !llvm.ptr, %mapv1: !llvm.ptr) {\n  %mapv2 = omp.map.info var_ptr(%arg1 : !llvm.ptr, !llvm.struct<(ptr, i64)>)   map_clauses(tofrom) capture(ByRef) members(%mapv1 : [0] : !llvm.ptr) -> !llvm.ptr {name = \"\"}\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["omp.iterator" "func.func @i(%arg: !llvm.ptr, %lb: index, %ub: index, %step: index) {\n  %it = omp.iterator(%iv: index) = (%lb to %ub step %step) {\n    omp.yield(%arg : !llvm.ptr)\n  } -> !omp.iterated<!llvm.ptr>\n  \"func.return\"() : () -> ()\n}\n"
+    nil :engine]
+   ["transform.structured.split static" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %t = transform.structured.split %arg0 after 42 {dimension = 0} : !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    '[(op [] transform.named_sequence [] :props {:sym_name "s" :function_type (fn [(dialect-type "transform" "any_op" {}) (dialect-type "transform" "any_op" {})] [])}
+          :regions [(region (block nil [[%arg0 (dialect-type "transform" "any_op" {})] [%arg1 (dialect-type "transform" "any_op" {})]]
+                                   (op [%t] transform.structured.split [%arg0] :props {:dimension (int 0) :static_chunk_sizes (int 42 i64)}
+                                       :type (fn [(dialect-type "transform" "any_op" {})] [(dialect-type "transform" "any_op" {})]))
+                                   (op [] transform.yield [] :type (fn [] []))))]
+          :type (fn [] []))]
+    nil]
+   ["transform.structured.split dynamic" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %t = transform.structured.split %arg0 after %arg1 {dimension = 0, multiway} : !transform.any_op, !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    nil nil]
+   ["transform.structured.tile_using_forall packed" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %1:2 = transform.structured.tile_using_forall %arg0 tile_sizes *(%arg1) : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)\n  \"transform.yield\"() : () -> ()\n}\n"
+    nil :engine]
+   ["transform.structured.tile_using_for inner_tile_alignments" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %1, %loop = transform.structured.tile_using_for %arg0 tile_sizes [8, %arg1] inner_tile_alignments = [Equal, Unknown] : (!transform.any_op, !transform.any_op) -> (!transform.any_op, !transform.any_op)\n  \"transform.yield\"() : () -> ()\n}\n"
+    nil :engine]
+   ["transform.structured.multitile_sizes" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %low, %high, %split = transform.structured.multitile_sizes %arg0 { target_size = 3, divisor = 2, dimension = 0 } : (!transform.any_op) -> !transform.param<i64>\n  \"transform.yield\"() : () -> ()\n}\n"
+    nil :engine]
+   ["transform.structured.continuous_tile_sizes" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %tiles, %splits = transform.structured.continuous_tile_sizes %arg0 { dimension = 1, target_size = 9} : (!transform.any_op) -> !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    nil :engine]
+   ["transform.structured.generalize" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %r = transform.structured.generalize %arg0 : (!transform.any_op) -> !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    nil :engine]
+   ["transform.match.structured.dim" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  transform.match.structured.dim %arg1[except(0, -1, 2)] : !transform.any_op\n  transform.match.structured.dim %arg1[all] : !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    nil :engine]
+   ["transform.foreach_match" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %r = transform.foreach_match in %arg0\n      @match_for -> @peel, @m2 -> @a2\n      : (!transform.any_op) -> !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    nil :engine]])
 
 ;; [label TEXT message]: the parsers' own diagnostics, MLIR's words
 (def error-cases
@@ -88,7 +200,61 @@
    ["vector.transfer_read rank" "%0 = vector.transfer_read %m[%i], %p : memref<4xf32>, vector<2x4xf32>\n"
     "expected a custom permutation_map when rank(source) != rank(destination)"]
    ["vector.outerproduct operands" "%0 = vector.outerproduct %a : vector<4xf32>, vector<8xf32>\n" "expected at least 2 operands"]
-   ["llvm.icmp predicate" "%0 = llvm.icmp \"foo\" %a, %b : i32\n" "'foo' is an incorrect value of the 'predicate' attribute"]])
+   ["llvm.icmp predicate" "%0 = llvm.icmp \"foo\" %a, %b : i32\n" "'foo' is an incorrect value of the 'predicate' attribute"]
+   ["transform.sequence types for all operands" "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op, %arg1: !transform.any_op, %arg2: !transform.any_op):\n  transform.sequence %arg0, %arg1, %arg2 : (!transform.any_op, !transform.any_op) failures(propagate) {\n  ^bb0(%arg3: !transform.any_op, %arg4: !transform.any_op, %arg5: !transform.any_op):\n  }\n}\n"
+    "expected types to be provided for all operands"]
+   ["gpu.warp_execute_on_lane_0 warp size" "gpu.warp_execute_on_lane_0(%laneid) {\n}\n" "expected '['"]
+   ;; E1b: DimensionList (mlir/test/IR/invalid-custom-print-parse.mlir: the first of each section's two expected errors;
+   ;; `Failed parsing dimension list.` follows it)
+   ["DimensionList not a list" "test.custom_dimension_list_attr dimension_list = -1\n"
+    "Failed parsing dimension list. Did you mean an empty list? It must be denoted by \"[]\"."]
+   ["DimensionList invalid dimension" "test.custom_dimension_list_attr dimension_list = 1x-1\n"
+    "invalid dimension"]
+   ["DimensionList bracketed" "test.custom_dimension_list_attr dimension_list = [2x3]\n"
+    "expected ']'"]
+   ;; E1b: nvvm's mma parsers' own diagnostics (NVVMDialect.cpp: MmaSpOp::parse, parseMmaTypeSignature; i32 A
+   ;; fragments infer no PTX type when not an accumulator)
+   ["nvvm.mma.sp.sync types" "func.func @f(%a: i32, %b: i32, %c: f32, %m: i32, %s: i32, %x: i16) {\n  %0 = nvvm.mma.sp.sync A[%a] B[%b] C[%c] sparseMetadata[%m] selector[%s] {shape = #nvvm.shape<m = 16, n = 8, k = 16>} : (i32, i32) -> !llvm.struct<(f32, f32, f32, f32)>\n  \"func.return\"() : () -> ()\n}\n"
+    "expected one type for each operand segment but got 2 types"]
+   ["nvvm.mma.block_scale types" "func.func @f(%a: i32, %b: i32, %c: f32, %m: i32, %s: i32, %x: i16) {\n  %0 = nvvm.mma.block_scale A[%a] B[%b] C[%c] scaleA[%s, %x, %x] scaleB[%s, %x, %x] : (i32, i32) -> !llvm.struct<(f32, f32, f32, f32)>\n  \"func.return\"() : () -> ()\n}\n"
+    "expected exactly 3 types"]
+   ["nvvm.mma.sp.sync inference" "func.func @f(%a: i32, %b: i32, %c: f32, %m: i32, %s: i32, %x: i16) {\n  %0 = nvvm.mma.sp.sync A[%a] B[%b] C[%c] sparseMetadata[%m] selector[%s] {shape = #nvvm.shape<m = 16, n = 8, k = 16>} : (i32, i32, f32) -> !llvm.struct<(f32, f32, f32, f32)>\n  \"func.return\"() : () -> ()\n}\n"
+    "attribute multiplicandAPtxType is not provided explicitly and cannot be inferred"]
+   ;; E1b: gpu.launch and gpu.func (mlir/test/Dialect/GPU/invalid.mlir)
+   ["gpu.launch result without async" "func.func @launch_result_no_async(%c1: index) {\n  %0 = gpu.launch blocks(%bx, %by, %bz) in (%gx = %c1, %gy = %c1, %gz = %c1) threads(%tx, %ty, %tz) in (%lx = %c1, %ly = %c1, %lz = %c1) {\n    \"gpu.terminator\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "gpu.launch requires 'async' keyword to return a value"]
+   ["gpu.launch blocks" "func.func @launch_wrong_blocks(%sz : index) {\n  gpu.launch blocks(%bx) in (%sbx = %sz, %sby = %sz, %sbz = %sz)\n             threads(%tx, %ty, %tz) in (%stx = %sz, %sty = %sz, %stz = %sz) {\n    \"gpu.terminator\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "'gpu.launch' blocks expects 3 arguments, but got 1"]
+   ["gpu.func named arguments" "gpu.module @gpu_funcs {\n  gpu.func @kernel_1(f32, f32) {\n  ^bb0(%arg0: f32):\n    \"gpu.return\"() : () -> ()\n  }\n}\n"
+    "custom op 'gpu.func' gpu.func requires named arguments"]
+   ;; E1b: test.region_if (TestOpDefs.cpp: RegionIfOp::parse; the count's message is resolveOperands')
+   ["test.region_if then" "func.func @f(%a : i32) {\n  test.region_if %a : i32 -> () {\n  } else {\n  } join {\n  }\n  return\n}\n"
+    "expected 'then'"]
+   ["test.region_if types" "func.func @f(%a : i32) {\n  test.region_if %a : i32, i32 -> () then {\n  } else {\n  } join {\n  }\n  return\n}\n"
+    "number of operands and types do not match: got 1 operands and 2 types"]
+   ;; E1b: omp.unroll_partial (OpenMPDialect.cpp: UnrollPartialOp::parse)
+   ["omp.unroll_partial paren" "func.func @f(%tc : i32) -> () {\n  %canonloop = omp.new_cli\n  omp.unroll_partial %canonloop {unroll_factor = 8 : i64}\n  return\n}\n"
+    "expected '('"]
+   ;; E1b: rocdl's CachePolicy (ROCDLDialect.cpp: parseCachePolicy; the bits' message is EnumsGen's FieldParser's)
+   ["rocdl CachePolicy family" "llvm.func @f(%rsrc : vector<4xi32>, %offset : i32, %soffset : i32) {\n  %r = rocdl.raw.buffer.load %rsrc, %offset, %soffset, gfx13<nt> : i32\n  llvm.return\n}\n"
+    "expected cache policy family 'pre_gfx12', 'gfx942', 'gfx12', 'gfx12_atomic', or a 32-bit integer"]
+   ["rocdl CachePolicy bits" "llvm.func @f(%rsrc : vector<4xi32>, %offset : i32, %soffset : i32) {\n  %r = rocdl.raw.buffer.load %rsrc, %offset, %soffset, pre_gfx12<glc|xyz> : i32\n  llvm.return\n}\n"
+    "expected one of [none, glc, slc, dlc, swz, scc, all, volatile] for pre-gfx12 buffer cache policy bits, got: xyz"]
+   ;; E1b: omp (mlir/test/Dialect/OpenMP/invalid.mlir), transform (mlir/test/Dialect/Linalg/transform-ops-invalid.mlir)
+   ["omp.wsloop order value" "func.func @o(%lb : index, %ub : index, %step : index) {\n  omp.wsloop order(default) {\n    omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {\n      omp.yield\n    }\n  }\n}\n"
+    "invalid clause value: 'default'"]
+   ["omp.wsloop schedule modifier" "func.func @o(%lb : i64, %ub : i64, %step : i64) {\n  omp.wsloop schedule(dynamic, ginandtonic) {\n    omp.loop_nest (%iv) : i64 = (%lb) to (%ub) step (%step) {\n      omp.yield\n    }\n  }\n}\n"
+    "unknown modifier type: ginandtonic"]
+   ["omp.critical.declare hint" "omp.critical.declare @mutex hint(invalid_hint)\n"
+    "invalid_hint is not a valid hint"]
+   ["omp.teams dyn_groupprivate" "func.func @t(%dyn_size: i32) {\n  omp.teams dyn_groupprivate(cgroup, cgroup, %dyn_size : i32) {\n    omp.terminator\n  }\n  return\n}\n"
+    "duplicate access group modifier"]
+   ["transform inner tile alignment" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %1, %loop = transform.structured.tile_using_for %arg0 tile_sizes [8] inner_tile_alignments = [Foo] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)\n  \"transform.yield\"() : () -> ()\n}\n"
+    "expected one of 'Unknown', 'Multiple' or 'Equal', but got 'Foo'"]
+   ["transform semi-function type" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %res = transform.structured.generalize %arg0 : !transform.any_op -> !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    "expected '('"]
+   ["transform multitile_sizes types" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %low, %high, %split = transform.structured.multitile_sizes %arg0 { target_size = 3, dimension = 0 } : (!transform.any_op, !transform.any_op) -> !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    "expects a trailing functional type with one argument and one result"]])
 
 ;; [label TEXT op-name message-or-nil]: a registration's :verify (the C++ verify() ported) on the section's first op of that
 ;; name: nil when it verifies, else the message MLIR's -verify-diagnostics tests expect (contained)
@@ -118,7 +284,59 @@
    ["verify: mask two ops" "func.func @k(%m: memref<16xf32>, %i: index, %p: f32, %k: vector<16xi1>) {\n  vector.mask %k {\n    %0 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n    %1 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n  } : vector<16xi1>\n  \"func.return\"() : () -> ()\n}\n"
     "vector.mask" "expects only one operation to mask"]
    ["verify: outerproduct kind" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>) {\n  %0 = vector.outerproduct %a, %b {kind = \"invalid\"} : vector<4xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
-    "vector.outerproduct" "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')"]])
+    "vector.outerproduct" "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')"]
+   ;; E1b: transform, gpu (mlir/test/Dialect/Transform/ops-invalid.mlir, mlir/test/Dialect/GPU/invalid.mlir)
+   ["verify: named_sequence valid" "transform.named_sequence @s(%a: !transform.any_op {transform.readonly}) -> !transform.any_op {\n  \"transform.yield\"(%a) : (!transform.any_op) -> ()\n}\n"
+    "transform.named_sequence" nil]
+   ["verify: named_sequence empty block" "\"transform.named_sequence\"() ({\n^bb0:\n}) { sym_name = \"external_named_sequence\", function_type = () -> () } : () -> ()\n"
+    "transform.named_sequence" "expected a non-empty body block"]
+   ["verify: named_sequence terminator" "transform.named_sequence @nested() {\n  \"func.return\"() : () -> ()\n}\n"
+    "transform.named_sequence" "expected 'transform.yield' as terminator"]
+   ["verify: named_sequence terminator operands" "transform.named_sequence @nested(%arg0: !transform.any_op) {\n  \"transform.yield\"(%arg0) : (!transform.any_op) -> ()\n}\n"
+    "transform.named_sequence" "expected terminator to have as many operands as the parent op has results"]
+   ["verify: named_sequence terminator types" "transform.named_sequence @nested(%arg0: !transform.any_op) -> !transform.op<\"builtin.module\"> {\n  \"transform.yield\"(%arg0) : (!transform.any_op) -> ()\n}\n"
+    "transform.named_sequence" "the type of the terminator operand #0 must match the type of the corresponding parent op result"]
+   ["verify: warp valid" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (vector<1x4xi32>) {\n    %0 = \"test.v\"() : () -> vector<4x32xi32>\n    \"gpu.yield\"(%0) : (vector<4x32xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0" nil]
+   ["verify: warp yield operands" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[64] -> (vector<4xi32>) {\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "gpu.warp_execute_on_lane_0" "'gpu.warp_execute_on_lane_0' op expected same number of yield operands and return values."]
+   ["verify: warp block arguments" "func.func @w(%laneid: index) {\n  gpu.warp_execute_on_lane_0(%laneid)[64] {\n  ^bb0(%arg0 : vector<128xi32>) :\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "gpu.warp_execute_on_lane_0" "'gpu.warp_execute_on_lane_0' op expected same number op arguments and block arguments."]
+   ["verify: warp distribution" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[64] -> (vector<4xi32>) {\n    %0 = \"test.v\"() : () -> vector<128xi32>\n    \"gpu.yield\"(%0) : (vector<128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "'gpu.warp_execute_on_lane_0' op incompatible distribution dimensions from 'vector<128xi32>' to 'vector<4xi32>'"]
+   ["verify: warp 2-d distribution" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (vector<4x4xi32>) {\n    %0 = \"test.v\"() : () -> vector<128x128xi32>\n    \"gpu.yield\"(%0) : (vector<128x128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "incompatible distribution dimensions from 'vector<128x128xi32>' to 'vector<4x4xi32>' with warp size = 32"]
+   ["verify: warp multiple" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (vector<1x3xi32>) {\n    %0 = \"test.v\"() : () -> vector<4x8xi32>\n    \"gpu.yield\"(%0) : (vector<4x8xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "expected expanded vector dimension #1 (8) to be a multipler of the distributed vector dimension (3)"]
+   ["verify: warp rank" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (vector<4x4xi32>) {\n    %0 = \"test.v\"() : () -> vector<128xi32>\n    \"gpu.yield\"(%0) : (vector<128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "'gpu.warp_execute_on_lane_0' op expected distributed vectors to have same rank and element type."]
+   ["verify: warp vector type" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (i32) {\n    %0 = \"test.v\"() : () -> vector<128xi32>\n    \"gpu.yield\"(%0) : (vector<128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "'gpu.warp_execute_on_lane_0' op expected vector type for distributed operands."]
+   ;; E1b: a ported verify() is not run on an op written through an alias (DECISION 633-E1-9)
+   ["verify: outerproduct through type aliases" "!va = vector<4xf32>\n!vc = vector<4x4xf32>\nfunc.func @f(%a: !va, %b: !va, %c: !vc) {\n  %d = vector.outerproduct %a, %b, %c: !va, !va\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.outerproduct" nil]
+   ;; E1b: omp (mlir/test/Dialect/OpenMP/invalid.mlir, cli-canonical_loop-invalid.mlir), transform.structured.split
+   ["verify: loop_nest valid" "func.func @l(%lb: index, %ub: index, %step: index) {\n  omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {\n    \"omp.yield\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "omp.loop_nest" nil]
+   ["verify: loop_nest type mismatch" "func.func @l(%lb: index, %ub: index, %step: index) {\n  \"omp.loop_nest\" (%lb, %ub, %step) ({\n  ^bb0(%iv2: i32):\n    \"omp.yield\"() : () -> ()\n  }) : (index, index, index) -> ()\n  \"func.return\"() : () -> ()\n}\n"
+    "omp.loop_nest" "range argument type does not match corresponding IV type"]
+   ["verify: loop_nest IV number" "func.func @l(%lb: index, %ub: index, %step: index) {\n  \"omp.loop_nest\" (%lb, %ub, %step) ({\n  ^bb0(%iv1 : index, %iv2 : index):\n    \"omp.yield\"() : () -> ()\n  }) : (index, index, index) -> ()\n  \"func.return\"() : () -> ()\n}\n"
+    "omp.loop_nest" "number of range arguments and IVs do not match"]
+   ["verify: loop_nest no loops" "func.func @l(%lb: index, %ub: index, %step: index) {\n  \"omp.loop_nest\" () ({\n  ^bb0():\n    \"omp.yield\"() : () -> ()\n  }) : () -> ()\n  \"func.return\"() : () -> ()\n}\n"
+    "omp.loop_nest" "op must represent at least one loop"]
+   ["verify: loop_nest collapse" "func.func @l(%lb: index, %ub: index, %step: index) {\n  omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) collapse(4) {\n    \"omp.yield\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "omp.loop_nest" "collapse value is larger than the number of loops"]
+   ["verify: loop_nest tiles" "func.func @l(%lb: index, %ub: index, %step: index) {\n  omp.loop_nest (%iv) : index =  (%lb) to (%ub) step (%step) tiles(2, 4) {\n    \"omp.yield\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "omp.loop_nest" "op too few canonical loops for tile dimensions"]
+   ["verify: canonical_loop valid" "func.func @c(%tc: i32) {\n  omp.canonical_loop %iv : i32 in range(%tc) {\n    \"omp.terminator\"() : () -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "omp.canonical_loop" nil]
+   ["verify: canonical_loop block arguments" "func.func @c(%tc: i32) {\n  \"omp.canonical_loop\" (%tc) ({\n    ^bb0(%iv: i32, %somearg: i32):\n      \"omp.terminator\"() : () -> ()\n  }) : (i32) -> ()\n  \"func.return\"() : () -> ()\n}\n"
+    "omp.canonical_loop" "Canonical loop region must have exactly one argument"]
+   ["verify: canonical_loop argument type" "func.func @c(%tc: i32) {\n  \"omp.canonical_loop\" (%tc) ({\n    ^bb0(%iv: i64):\n      \"omp.terminator\"() : () -> ()\n  }) : (i32) -> ()\n  \"func.return\"() : () -> ()\n}\n"
+    "omp.canonical_loop" "Region argument must be the same type as the trip count"]
+   ["verify: split valid" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %t = transform.structured.split %arg0 after 42 {dimension = 0} : !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    "transform.structured.split" nil]
+   ["verify: split point" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %t = \"transform.structured.split\"(%arg0) <{dimension = 0 : i64, static_chunk_sizes = -9223372036854775808 : i64}> : (!transform.any_op) -> !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
+    "transform.structured.split" "expects either a dynamic or a static split point to be provided"]])
 
 (defn- first-op-named [forms nm]
   (first (filter #(= nm (asm/op-name %))
@@ -145,8 +363,10 @@
 (defn- control-run
   "A negative control (test/mlir/controls-ops-e1.edn): {:id :mode :subject :reference}, by the cases' labels. Mode :forms:
   the subject's forms against the reference's expected forms; :full: the subject's forms printed with the reference's layer
-  against the subject's bytes; :error: the subject's error case's text judged against the reference's message. Returns
-  :differs or :same."
+  against the subject's bytes; :error: the subject's error case's text judged against the reference's message; :verify: the
+  subject's verify case judged against the reference's expectation; :mute-printer, :mute-directive: the subject judged with
+  the op's printer (:op) or the custom directive's printer (:directive, its registry name) printing nothing. Returns :differs
+  or :same."
   [{:keys [mode subject reference] :as c}]
   (let [case-of (fn [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))
                             (first (filter #(= l (first %)) verify-cases))))
@@ -165,7 +385,14 @@
                       (try
                         (asm/register-op! nm (assoc orig :print (fn [q op] nil)))
                         (if (= :pass (first (try (m/check-section st) (catch Exception e [:threw])))) :same :differs)
-                        (finally (.put reg nm orig)))))))
+                        (finally (.put reg nm orig))))
+      :mute-directive (let [^java.util.Map reg asm/directive-registry
+                            nm (:directive c)
+                            orig (.get reg nm)]
+                        (try
+                          (asm/register-directive! nm (assoc orig :print (fn [& _] nil)))
+                          (if (= :pass (first (try (m/check-section st) (catch Exception e [:threw])))) :same :differs)
+                          (finally (.put reg nm orig)))))))
 
 (defn main []
   (let [fails (atom 0) left (atom 0)

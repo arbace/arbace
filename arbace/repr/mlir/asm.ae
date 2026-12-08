@@ -634,13 +634,15 @@
   nil)
 
 (defn resolve-operands
-  ";; OpAsmParser::resolveOperands: `types` a vector (one per operand: `N operands present, but expected M` otherwise) or one
-  type for all."
-  ([p operands types state] (resolve-operands p operands types (l/tstart p) state))
+  ";; OpAsmParser::resolveOperands (IR/OpImplementation.h:1671-1706): `types` a vector, one per operand (`number of operands and
+  types do not match: got N operands and M types` at `loc`, else at the op's name when `loc` is nil, an invalid SMLoc), or one
+  type for all (no count check)."
+  ([p operands types state] (resolve-operands p operands types nil state))
   ([p operands types loc state]
    (if (vector? types)
      (do (when-not (= (count operands) (count types))
-           (emit-error p loc (str (count operands) " operands present, but expected " (count types))))
+           (emit-error p (or loc (get-name-loc p))
+                       (str "number of operands and types do not match: got " (count operands) " operands and " (count types) " types")))
          (doseq [[o t] (map vector operands types)] (resolve-operand p o t state)))
      (doseq [o operands] (resolve-operand p o types state)))
    nil))
@@ -741,6 +743,60 @@
           (:assembly-format def) [nil :no-engine]
           :else [nil :no-format])))
 
+(def ^:private ops-outside-the-table
+  "The ops mlir-opt registers that mlir/ods.edn does not hold (it reads mlir/include and test/lib/Dialect/Test alone), at
+  llvmorg-23.1.5: test/lib/Dialect/Transform/TestTransformDialectExtension.td (41), test/lib/Interfaces/TilingInterface/
+  TestTilingInterfaceTransformOps.td (9) and test/lib/Transforms/TestTransformsOps.td (3), the transform dialect's test
+  extension, each `Op<Transform_Dialect, \"NAME\">`; TestTransformDialectExtension.cpp's two C++ ops; test/lib/Dialect/Test/
+  TestDialect.h's ManualCppOpWithFold. Not unknown to MLIR: listed as custom C++ (not ported), never refused."
+  #{"transform.apply_conversion_patterns.transform.test_conversion_patterns"
+    "transform.apply_conversion_patterns.transform.test_type_converter" "transform.apply_patterns.transform.test_patterns"
+    "transform.test.fuse_and_yield" "transform.test.fuse_consumer" "transform.test.fuse_consumer_using_slice"
+    "transform.test.fuse_using_forall" "transform.test.make_composed_folded_affine_apply" "transform.test.move_operand_deps"
+    "transform.test.move_value_defns" "transform.test.query_consumer_fusability" "transform.test.query_producer_fusability"
+    "transform.test.tile_and_fuse_outer_parallel_partial_reduction" "transform.test.tile_using_custom_loop"
+    "transform.test.tile_using_forall" "transform.test_add_test_extension" "transform.test_add_to_param"
+    "transform.test_branching_transform_op_terminator" "transform.test_check_if_test_extension_present"
+    "transform.test_consume_operand" "transform.test_consume_operand_each" "transform.test_consume_operand_of_op_kind_or_fail"
+    "transform.test_copy_payload" "transform.test_correct_number_of_multi_results" "transform.test_dummy_payload_op"
+    "transform.test_emit_remark_and_erase_operand" "transform.test_initializer_extension"
+    "transform.test_mixed_null_and_non_null_results" "transform.test_mixed_success_and_silenceable"
+    "transform.test_notify_payload_op_replaced" "transform.test_produce_empty_payload" "transform.test_produce_invalid_ir"
+    "transform.test_produce_null_param" "transform.test_produce_null_payload" "transform.test_produce_null_value"
+    "transform.test_produce_param" "transform.test_produce_param_with_number_of_test_ops"
+    "transform.test_produce_self_handle_or_forward_operand" "transform.test_produce_transform_param_or_forward_operand"
+    "transform.test_produce_value_handle_to_argument_of_parent_block" "transform.test_produce_value_handle_to_result"
+    "transform.test_produce_value_handle_to_self_operand" "transform.test_re_enter_region"
+    "transform.test_remap_operand_to_self" "transform.test_remove_test_extension"
+    "transform.test_report_number_of_tracked_handles_nested_under" "transform.test_required_memory_effects"
+    "transform.test_reverse_payload_ops" "transform.test_succeed_if_operand_of_op_kind" "transform.test_tracked_rewrite"
+    "transform.test_transform_op_with_regions" "transform.test_wrong_number_of_multi_results"
+    "transform.test_wrong_number_of_results" "transform.test_transform_op"
+    "transform.test_transform_unrestricted_op_no_interface" "test.manual_cpp_op_with_fold"})
+
+(def ^:private dialects-outside-the-table
+  "The dialects mlir-opt registers that mlir/ods.edn does not index: test/lib/Dialect/TestDyn's `test_dyn` (a DynamicDialect)
+  and test/lib/Dialect/TestIRDLToCpp's `test_irdl_to_cpp`. A dialect loaded at run time (`--irdl-file`) is not known here."
+  #{"test_dyn" "test_irdl_to_cpp"})
+
+(defn- unknown-op!
+  ";; AsmParser/Parser.cpp: OperationParser::parseCustomOperation, an op name no registration and no ODS record knows: its
+  dialect not loaded, `Dialect `D' not found for custom op 'X' `, else `custom op 'X' is unknown` (each with ` (tried 'Y' as
+  well)` when the default dialect made the name). Left listed as custom: the three names test/lib's TestDialect::
+  getParseOperationHook parses (the pin's only dialect op hook), its dynamic ops (`test.dynamic_*`, DynamicOpDefinition), and
+  the ops and dialects mlir-opt registers outside the table (`ops-outside-the-table`, `dialects-outside-the-table`)."
+  [p ^String spelled ^String nm ^long loc]
+  (let [i (.indexOf nm ".")
+        d (if (neg? i) nm (subs nm 0 i))
+        tried (when (not= spelled nm) (str " (tried '" nm "' as well)"))]
+    (cond
+      (or (contains? #{"test.dialect_custom_printer" "test.dialect_custom_format_fallback" "test.dialect_custom_printer.with.dot"} nm)
+          (.startsWith nm "test.dynamic_") (contains? ops-outside-the-table nm) (contains? dialects-outside-the-table d))
+      nil
+      (or (= d "builtin") (contains? (:dialect-index (ods)) d))
+      (l/fail! p (str "custom op '" spelled "' is unknown" tried) loc)
+      :else (l/fail! p (str "Dialect `" d "' not found for custom op '" spelled "' " tried) loc))))
+
 (defn parse-custom-operation
   ";; AsmParser/Parser.cpp: OperationParser::parseCustomOperation from the op's name token: the name resolved, the default
   dialect pushed for its regions, its parser (the registry's, else the format engine's) run on a fresh OperationState, the
@@ -753,6 +809,7 @@
         nm (resolve-op-name p spelled)
         [how f] (op-parser nm)]
     (when-not how
+      (when (= f :unknown) (unknown-op! p spelled nm name-loc))
       (custom-throw p name-loc {:op nm :spelled spelled :why f}))
     (let [state (new-state nm)
           ^ArrayList frames (l/op-frames p)
@@ -1059,6 +1116,12 @@
            (flush-item! q depth)
            (.remove (q-frames q) (int (dec (.size (q-frames q))))))
       (print-generic q op depth))))
+
+(defn full?
+  "Whether the printer prints mode :full (each op as it was written) rather than the canonical text. A printer whose output
+  differs only in what the text wrote (linalg.generic's empty region) asks this, or `nested-written?` for its body's ops."
+  [q]
+  (q-full? q))
 
 (defn nested-written?
   "In mode :full, whether an op nested in the op being printed was written (custom or generic); nil canonically. A printer
