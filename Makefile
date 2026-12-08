@@ -1538,3 +1538,14 @@ wai-js-record: ## the js/wasm corpus recorded into test/wasm/js-results.edn and 
 	bin/wai js --record
 wasm-shim-check: ## the shim's gojs imports against Go's, wasm_exec.js's and wai's, its WebGPU operation table against wai's (bin/wasm check)
 	bin/wasm check
+
+## MLIR's by-hand oracle: Homebrew's mlir-opt 23.1.7 on the user's Mac, run as a bundle (queue 633 G; doc/mlir/ORACLE.md; bin/repr-mlir oracle)
+.PHONY: mlir-oracle-pack mlir-oracle-ingest mlir-oracle-judge mlir-oracle-selftest
+mlir-oracle-pack: ## the oracle's bundle .tmp/mlir-oracle/mlir-oracle-bundle.tar.xz (7,507 cases and Arbace's samples, run.sh for macOS), deterministic, its SHA-256 printed (bin/repr-mlir oracle pack)
+	bin/repr-mlir oracle pack
+mlir-oracle-ingest: ## the Mac's results FILE=mlir-oracle-results.tar.xz checked against the bundle's manifest, unpacked and pinned in test/mlir/oracle-pin.edn (bin/repr-mlir oracle ingest FILE)
+	bin/repr-mlir oracle ingest $(FILE)
+mlir-oracle-judge: ## the record alone, no mlir-opt: our generic print against mlir-opt's modulo SSA names and the implicit module, classes and controls (bin/repr-mlir oracle judge [--record]; exit 3 while no record is ingested)
+	bin/repr-mlir oracle judge $(if $(RECORD),--record)
+mlir-oracle-selftest: ## the whole oracle chain without a Mac: run.sh under busybox sh with a stub mlir-opt, synthetic results ingested and judged, LABELLED a self-test, with the controls (bin/repr-mlir oracle selftest [--full])
+	bin/repr-mlir oracle selftest $(if $(FULL),--full)
