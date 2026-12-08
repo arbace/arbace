@@ -1,0 +1,492 @@
+;; Copyright 2024 The Go Authors. All rights reserved.
+;; Use of this source code is governed by a BSD-style
+;; license that can be found in the LICENSE file.
+
+(in-ns 'go.cmd.vendor.golang_org.x.arch.riscv64.riscv64asm) (go/file "plan9x.go" :imports [
+
+
+    ^{:line 8} [fmt "fmt"]
+    ^{:line 9} [io "io"]
+    ^{:line 10} [strconv "strconv"]
+    ^{:line 11} [strings "strings"]])
+
+
+
+
+
+
+
+
+
+
+
+
+^{:go/end 406} (go/func GoSyntax "GoSyntax returns the Go assembler syntax for the instruction.\nThe syntax was originally defined by Plan 9.\nThe pc is the program counter of the instruction, used for\nexpanding PC-relative addresses into absolute ones.\nThe symname function queries the symbol table for the program\nbeing disassembled. Given a target address it returns the name\nand base address of the symbol containing the target, if any;\notherwise it returns \"\", 0.\nThe reader text should read from the text segment using text addresses\nas offsets; it is used to display pc-relative loads as constant loads.\n" ^string [^Inst inst ^uint64 pc ^{:tag (func [uint64] [string uint64])} symname ^io/ReaderAt text]
+  (when (== symname nil)
+    (set! symname ^{:go/end 26} (fn [uint64] :results [string uint64] (return "" 0))))
+
+
+  (let [hasVectorArg false
+      ^{:line 30 :tag (slice string)} args (zero (slice string))]
+    (range [_ a (.-Args inst)]
+      (when (== a nil)
+        (break))
+
+      (set! args (append args (plan9Arg (addr inst) pc symname a)))
+      (when [(values r ok) (assert Reg a)] ok
+        (set! hasVectorArg (or hasVectorArg ^:go/paren (and (>= r V0) (<= r V31))))))
+
+
+
+    (when hasVectorArg
+      (return (plan9VectorOp inst args)))
+
+
+    (let [op (.String (.-Op inst))]
+
+      (label :goSyntaxSwitch
+        (switch (.-Op inst)
+
+          (case [AMOADD_D AMOADD_D_AQ AMOADD_D_RL AMOADD_D_AQRL AMOADD_W AMOADD_W_AQ
+              ^{:line 51} AMOADD_W_RL AMOADD_W_AQRL AMOAND_D AMOAND_D_AQ AMOAND_D_RL AMOAND_D_AQRL
+              ^{:line 52} AMOAND_W AMOAND_W_AQ AMOAND_W_RL AMOAND_W_AQRL AMOMAXU_D AMOMAXU_D_AQ
+              ^{:line 53} AMOMAXU_D_RL AMOMAXU_D_AQRL AMOMAXU_W AMOMAXU_W_AQ AMOMAXU_W_RL AMOMAXU_W_AQRL
+              ^{:line 54} AMOMAX_D AMOMAX_D_AQ AMOMAX_D_RL AMOMAX_D_AQRL AMOMAX_W AMOMAX_W_AQ AMOMAX_W_RL
+              ^{:line 55} AMOMAX_W_AQRL AMOMINU_D AMOMINU_D_AQ AMOMINU_D_RL AMOMINU_D_AQRL AMOMINU_W
+              ^{:line 56} AMOMINU_W_AQ AMOMINU_W_RL AMOMINU_W_AQRL AMOMIN_D AMOMIN_D_AQ AMOMIN_D_RL
+              ^{:line 57} AMOMIN_D_AQRL AMOMIN_W AMOMIN_W_AQ AMOMIN_W_RL AMOMIN_W_AQRL AMOOR_D AMOOR_D_AQ
+              ^{:line 58} AMOOR_D_RL AMOOR_D_AQRL AMOOR_W AMOOR_W_AQ AMOOR_W_RL AMOOR_W_AQRL AMOSWAP_D
+              ^{:line 59} AMOSWAP_D_AQ AMOSWAP_D_RL AMOSWAP_D_AQRL AMOSWAP_W AMOSWAP_W_AQ AMOSWAP_W_RL
+              ^{:line 60} AMOSWAP_W_AQRL AMOXOR_D AMOXOR_D_AQ AMOXOR_D_RL AMOXOR_D_AQRL AMOXOR_W
+              ^{:line 61} AMOXOR_W_AQ AMOXOR_W_RL AMOXOR_W_AQRL SC_D SC_D_AQ SC_D_RL SC_D_AQRL
+              ^{:line 62} SC_W SC_W_AQ SC_W_RL SC_W_AQRL]
+            ;; Atomic instructions have special operand order.
+            (set! (values (aget args 2) (aget args 1)) (values (aget args 1) (aget args 2))))
+
+          (case [ADDI]
+            (when (== (.-Imm (assert Simm (aget (.-Args inst) 2))) 0)
+              (set! op "MOV")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [ADDIW]
+            (when (== (.-Imm (assert Simm (aget (.-Args inst) 2))) 0)
+              (set! op "MOVW")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [ORI]
+            (when (== (assert Reg (aget (.-Args inst) 0)) X0)
+              (let [simm (assert Simm (aget (.-Args inst) 2))]
+                (switch (bit-and (.-Imm simm) 2r11111)
+                  (case [0]
+                    (set! op "PREFETCHI"))
+                  (case [1]
+                    (set! op "PREFETCHR"))
+                  (case [3]
+                    (set! op "PREFETCHW"))
+                  (default
+                    (break :goSyntaxSwitch)))
+
+                ;; compared to ORI, the lowest 5 bits of simm.Imm in PREFETCH should be zeros
+                (set! (.-Imm simm) (bit-and-not (.-Imm simm) 2r11111))
+                (aset args 0 (plan9Arg (addr inst) pc symname (lit RegOffset (assert Reg (aget (.-Args inst) 1)) simm)))
+                (set! args (subslice args _ (- (len args) 2))))))
+
+
+          (case [ANDI]
+            (when (== (.-Imm (assert Simm (aget (.-Args inst) 2))) 255)
+              (set! op "MOVBU")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [BEQ]
+            (when (== (assert Reg (aget (.-Args inst) 1)) X0)
+              (set! op "BEQZ")
+              (aset args 1 (aget args 2))
+              (set! args (subslice args _ (- (len args) 1))))
+
+            (for [(values i j) (values 0 (- (len args) 1))] (< i j) (set! (values i j) (values (+ i 1) (- j 1)))
+              (set! (values (aget args i) (aget args j)) (values (aget args j) (aget args i)))))
+
+
+          (case [BGE]
+            (when (== (assert Reg (aget (.-Args inst) 1)) X0)
+              (set! op "BGEZ")
+              (aset args 1 (aget args 2))
+              (set! args (subslice args _ (- (len args) 1))))
+
+            (for [(values i j) (values 0 (- (len args) 1))] (< i j) (set! (values i j) (values (+ i 1) (- j 1)))
+              (set! (values (aget args i) (aget args j)) (values (aget args j) (aget args i)))))
+
+
+          (case [BLT]
+            (when (== (assert Reg (aget (.-Args inst) 1)) X0)
+              (set! op "BLTZ")
+              (aset args 1 (aget args 2))
+              (set! args (subslice args _ (- (len args) 1))))
+
+            (for [(values i j) (values 0 (- (len args) 1))] (< i j) (set! (values i j) (values (+ i 1) (- j 1)))
+              (set! (values (aget args i) (aget args j)) (values (aget args j) (aget args i)))))
+
+
+          (case [BNE]
+            (when (== (assert Reg (aget (.-Args inst) 1)) X0)
+              (set! op "BNEZ")
+              (aset args 1 (aget args 2))
+              (set! args (subslice args _ (- (len args) 1))))
+
+            (for [(values i j) (values 0 (- (len args) 1))] (< i j) (set! (values i j) (values (+ i 1) (- j 1)))
+              (set! (values (aget args i) (aget args j)) (values (aget args j) (aget args i)))))
+
+
+          (case [BLTU BGEU]
+            (for [(values i j) (values 0 (- (len args) 1))] (< i j) (set! (values i j) (values (+ i 1) (- j 1)))
+              (set! (values (aget args i) (aget args j)) (values (aget args j) (aget args i)))))
+
+
+          (case [CSRRW]
+            (switch (assert CSR (aget (.-Args inst) 1))
+              (case [FCSR]
+                (set! op "FSCSR")
+                (aset args 1 (aget args 2))
+                (set! args (subslice args _ (- (len args) 1))))
+              (case [FFLAGS]
+                (set! op "FSFLAGS")
+                (aset args 1 (aget args 2))
+                (set! args (subslice args _ (- (len args) 1))))
+              (case [FRM]
+                (set! op "FSRM")
+                (aset args 1 (aget args 2))
+                (set! args (subslice args _ (- (len args) 1))))
+              (case [CYCLE]
+                (when (and (== (assert Reg (aget (.-Args inst) 0)) X0) (== (assert Reg (aget (.-Args inst) 2)) X0))
+                  (set! op "UNIMP")
+                  (set! args nil)))))
+
+
+
+          (case [CSRRS]
+            (when (== (assert Reg (aget (.-Args inst) 2)) X0)
+              (switch (assert CSR (aget (.-Args inst) 1))
+                (case [FCSR]
+                  (set! op "FRCSR")
+                  (set! args (subslice args _ (- (len args) 2))))
+                (case [FFLAGS]
+                  (set! op "FRFLAGS")
+                  (set! args (subslice args _ (- (len args) 2))))
+                (case [FRM]
+                  (set! op "FRRM")
+                  (set! args (subslice args _ (- (len args) 2))))
+                (case [CYCLE]
+                  (set! op "RDCYCLE")
+                  (set! args (subslice args _ (- (len args) 2))))
+                (case [CYCLEH]
+                  (set! op "RDCYCLEH")
+                  (set! args (subslice args _ (- (len args) 2))))
+                (case [INSTRET]
+                  (set! op "RDINSTRET")
+                  (set! args (subslice args _ (- (len args) 2))))
+                (case [INSTRETH]
+                  (set! op "RDINSTRETH")
+                  (set! args (subslice args _ (- (len args) 2))))
+                (case [TIME]
+                  (set! op "RDTIME")
+                  (set! args (subslice args _ (- (len args) 2))))
+                (case [TIMEH]
+                  (set! op "RDTIMEH")
+                  (set! args (subslice args _ (- (len args) 2)))))))
+
+
+
+          (case [FENCE]
+            (let [fm (>> (.-Enc inst) 28)
+                ^{:line 204} pred (.String (assert MemOrder (aget (.-Args inst) 0)))
+                ^{:line 205} succ (.String (assert MemOrder (aget (.-Args inst) 1)))]
+              (when (== fm 2r1000)
+                (when (and (== pred "rw") (== succ "rw"))
+                  (return "FENCE.TSO"))
+
+                (return op))
+
+              ;; PAUSE is encoded as a FENCE instruction with pred=W, succ=0.
+              (when (and (== pred "w") (== succ ""))
+                (return "PAUSE"))
+
+              (when (or (!= fm 0) (== pred "") (== succ "") ^:go/paren (and (== pred "iorw") (== succ "iorw")))
+                ;; We've either got a full fence or a reserved encoding which should be
+                ;; treated as a full fence.
+                (return op))
+
+              (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))
+
+          (case [FMADD_D FMADD_H FMADD_Q FMADD_S FMSUB_D FMSUB_H
+              ^{:line 224} FMSUB_Q FMSUB_S FNMADD_D FNMADD_H FNMADD_Q FNMADD_S
+              ^{:line 225} FNMSUB_D FNMSUB_H FNMSUB_Q FNMSUB_S]
+            (set! (values (aget args 1) (aget args 3)) (values (aget args 3) (aget args 1))))
+
+          (case [FMV_W_X]
+            (when (== (assert Reg (aget (.-Args inst) 1)) X0)
+              (aset args 1 "$(0.0)"))
+
+            (fallthrough))
+          (case [FMV_X_W]
+            (set! op "MOVF"))
+
+          (case [FMV_D_X]
+            (when (== (assert Reg (aget (.-Args inst) 1)) X0)
+              (aset args 1 "$(0.0)"))
+
+            (fallthrough))
+          (case [FMV_X_D]
+            (set! op "MOVD"))
+
+          (case [FSGNJ_S]
+            (when (== (aget (.-Args inst) 2) (aget (.-Args inst) 1))
+              (set! op "MOVF")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [FSGNJ_D]
+            (when (== (aget (.-Args inst) 2) (aget (.-Args inst) 1))
+              (set! op "MOVD")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [FSGNJX_S]
+            (when (== (aget (.-Args inst) 2) (aget (.-Args inst) 1))
+              (set! op "FABSS")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [FSGNJX_D]
+            (when (== (aget (.-Args inst) 2) (aget (.-Args inst) 1))
+              (set! op "FABSD")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [FSGNJN_S]
+            (when (== (aget (.-Args inst) 2) (aget (.-Args inst) 1))
+              (set! op "FNEGS")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [FSGNJN_D]
+            (when (== (aget (.-Args inst) 2) (aget (.-Args inst) 1))
+              (set! op "FNESD")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [LD SD]
+            (set! op "MOV")
+            (when (== (.-Op inst) SD)
+              (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))
+
+
+          (case [LB SB]
+            (set! op "MOVB")
+            (when (== (.-Op inst) SB)
+              (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))
+
+
+          (case [LH SH]
+            (set! op "MOVH")
+            (when (== (.-Op inst) SH)
+              (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))
+
+
+          (case [LW SW]
+            (set! op "MOVW")
+            (when (== (.-Op inst) SW)
+              (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))
+
+
+          (case [LBU]
+            (set! op "MOVBU"))
+
+          (case [LHU]
+            (set! op "MOVHU"))
+
+          (case [LWU]
+            (set! op "MOVWU"))
+
+          (case [FLW FSW]
+            (set! op "MOVF")
+            (when (== (.-Op inst) FSW)
+              (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))
+
+
+          (case [FLD FSD]
+            (set! op "MOVD")
+            (when (== (.-Op inst) FSD)
+              (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))
+
+
+          (case [SUB]
+            (when (== (assert Reg (aget (.-Args inst) 1)) X0)
+              (set! op "NEG")
+              (aset args 1 (aget args 2))
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [XORI]
+            (when (== (.String (assert Simm (aget (.-Args inst) 2))) "-1")
+              (set! op "NOT")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [SLTIU]
+            (when (== (.-Imm (assert Simm (aget (.-Args inst) 2))) 1)
+              (set! op "SEQZ")
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [SLTU]
+            (when (== (assert Reg (aget (.-Args inst) 1)) X0)
+              (set! op "SNEZ")
+              (aset args 1 (aget args 2))
+              (set! args (subslice args _ (- (len args) 1)))))
+
+
+          (case [JAL]
+            (cond (== (assert Reg (aget (.-Args inst) 0)) X0) (do
+                (set! op "JMP")
+                (aset args 0 (aget args 1))
+                (set! args (subslice args _ (- (len args) 1))))
+              (== (assert Reg (aget (.-Args inst) 0)) X1) (do
+                (set! op "CALL")
+                (aset args 0 (aget args 1))
+                (set! args (subslice args _ (- (len args) 1)))) :else
+
+              (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))
+
+
+          (case [JALR]
+            (cond (== (assert Reg (aget (.-Args inst) 0)) X0) (do
+                (when (and (== (.-OfsReg (assert RegOffset (aget (.-Args inst) 1))) X1) (== (.-Imm (.-Ofs (assert RegOffset (aget (.-Args inst) 1)))) 0))
+                  (set! op "RET")
+                  (set! args nil)
+                  (break))
+
+                (set! op "JMP")
+                (aset args 0 (aget args 1))
+                (set! args (subslice args _ (- (len args) 1))))
+              (== (assert Reg (aget (.-Args inst) 0)) X1) (do
+                (set! op "CALL")
+                (aset args 0 (aget args 1))
+                (set! args (subslice args _ (- (len args) 1)))) :else
+
+              (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))
+
+
+          (case [VSETVLI VSETIVLI]
+            (set! (values (aget args 0) (aget args 1) (aget args 2)) (values (aget args 2) (aget args 0) (aget args 1))))
+
+          (case [VSETVL]
+            (set! (values (aget args 0) (aget args 2)) (values (aget args 2) (aget args 0))))))
+
+
+      ;; Reverse args, placing dest last.
+      (for [(values i j) (values 0 (- (len args) 1))] (< i j) (set! (values i j) (values (+ i 1) (- j 1)))
+        (set! (values (aget args i) (aget args j)) (values (aget args j) (aget args i))))
+
+
+      ;; Change to plan9 opcode format
+      ;; Atomic instructions do not have reorder suffix, so remove them
+      (set! op (strings/Replace op ".AQRL" "" -1))
+      (set! op (strings/Replace op ".AQ" "" -1))
+      (set! op (strings/Replace op ".RL" "" -1))
+      (set! op (strings/Replace op "." "" -1))
+
+      (when (!= args nil)
+        (set! op + (+ " " (strings/Join args ", "))))
+
+
+      ^{:line 405} op)))
+
+
+^{:go/end 437} (go/func plan9Arg ^string [^{:tag (* Inst)} inst ^uint64 pc ^{:tag (func [uint64] [string uint64])} symname ^Arg arg]
+  (type-switch [a arg]
+    (case [Uimm]
+      (return (fmt/Sprintf "$%d" (conv uint32 (.-Imm a)))))
+
+    (case [Simm]
+      (let [(values imm _) (strconv/Atoi (.String a))]
+        (when (or (== (.-Width a) 13) (== (.-Width a) 21))
+          (let [addr (+ (conv int64 pc) (conv int64 imm))]
+            (when [(values s base) (symname (conv uint64 addr))] (and (!= s "") (== (conv uint64 addr) base))
+              (return (fmt/Sprintf "%s(SB)" s)))
+
+            (return (fmt/Sprintf "%d(PC)" (/ imm 4)))))
+
+        (return (fmt/Sprintf "$%d" (conv int32 imm)))))
+
+    (case [RegOffset]
+      (if (== (.-Imm (.-Ofs a)) 0)
+        (return (fmt/Sprintf "(X%d)" (.-OfsReg a)))
+
+        (return (fmt/Sprintf "%s(X%d)" (.String (.-Ofs a)) (.-OfsReg a)))))
+
+
+    (case [RegPtr]
+      (return (fmt/Sprintf "(X%d)" (.-reg a))))
+
+    (default
+      (return (strings/ToUpper (.String arg))))))
+
+
+
+^{:go/end 493} (go/func plan9VectorOp ^string [^Inst inst ^{:tag (slice string)} args]
+  ;; Instruction is either a vector load, store or an arithmetic
+  ;; operation. We can use the inst.Enc to figure out which. Whatever
+  ;; it is, it has at least one argument.
+
+  (let [^string op (zero string)
+      ^{:line 445} rawArgs (subslice (.-Args inst))
+
+      ^{:line 447 :tag string} mask (zero string)]
+    (when (== (bit-and (.-Enc inst) (<< 1 25)) 0)
+      (set! mask "V0")
+      (when (not (implicitMask (.-Op inst)))
+        (set! args (subslice args 1))
+        (set! rawArgs (subslice rawArgs 1))))
+
+
+
+    (when (> (len args) 1)
+      (cond (== (bit-and (.-Enc inst) 0x7f) 0x7) (do
+          ;; It's a load
+          (when (== (len args) 3)
+            (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0))))
+
+          (set! op (pseudoRVVLoad (.-Op inst))))
+        (== (bit-and (.-Enc inst) 0x7f) 0x27)
+        ;; It's a store
+        (cond (== (len args) 3)
+          (set! (values (aget args 0) (aget args 1) (aget args 2)) (values (aget args 2) (aget args 0) (aget args 1)))
+          (== (len args) 2)
+          (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))) :else
+
+        (do
+          ;; It's an arithmetic instruction
+
+          (set! (values op args) (pseudoRVVArith (.-Op inst) rawArgs args))
+
+          (when (and (== (len args) 3) (not (imaOrFma (.-Op inst))))
+            (set! (values (aget args 0) (aget args 1)) (values (aget args 1) (aget args 0)))))))
+
+
+
+
+    ;; The mask is always the penultimate argument
+
+    (when (!= mask "")
+      (set! args (append (subslice args _ (- (len args) 1)) mask (aget args (- (len args) 1)))))
+
+
+    (when (== op "")
+      (set! op (.String (.-Op inst))))
+
+
+    (set! op (strings/Replace op "." "" -1))
+    (+ op " " (strings/Join args ", "))))

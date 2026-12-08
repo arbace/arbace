@@ -47,10 +47,11 @@
 (defn capture-field-name
   "The name of the field of local or anonymous class n holding captured local b: val$x, a $
   appended while the class declares a field of that name (SynthName1's own val$prm1; javac's
-  Lower names its proxies apart)."
+  Lower names its proxies apart). x is the local's name: a compact constructor's component named nil is
+  the local R/nil, javac's val$nil (review-1206)."
   [n b]
   (let [own (set (map :name (:fields (decl n))))]
-    (loop [nm (str "val$" (:sym b))]
+    (loop [nm (str "val$" (name (:sym b)))]
       (if (contains? own nm) (recur (str nm "$")) nm))))
 
 (defn this0-name
@@ -95,6 +96,14 @@
   the user's JT2-6 (a), java-tail3-1126), when the world has it: findVarHandle and its kin, the access modes and the
   fences written as its static calls. j2g binds it false: compiled code keeps J2G-SPEC §8.5's constant handles."
   true)
+
+(def ^:dynamic *method-refusal*
+  "nil (the interpreter: a method whose analysis fails fails its class), or a function of the class, the
+  method and the failure's message that returns why the method alone is refused, or nil when the class is
+  refused as before. j2g binds it (arbace.j2g.world/load-world; J2G-SPEC §4.1, \"A method refused alone\"):
+  a method whose body names a class whose header or members did not resolve becomes a method that throws,
+  recorded in its class's :state as :refused-methods {[name desc] why}, the rest of the class analyzed."
+  nil)
 
 (defn- class-exists? [n]
   (boolean (or (decl n) (env/known? n)
@@ -494,6 +503,21 @@
   (let [d (apply assoc (decl! n) :own-bounds own kvs)]
     (apply update-decl! n assoc :own-bounds own :bounds (bounds-of-scope d) kvs)))
 
+(defn- completion-supertypes
+  "Class n's supertypes, transitively, each class's completed interfaces (A8c's :completed-interfaces: those
+  *completion* added to a world variant) and theirs left out unless reached otherwise: the supertypes whose
+  concrete methods a completed class inherits as it declares them (n3-fixes-1206: a completed superclass's
+  completed interface's default is not inherited so either)."
+  [n]
+  (let [ups (fn [c] (let [i (env/info! c)]
+                      (remove nil? (cons (:super i) (remove (set (:completed-interfaces i)) (:interfaces i))))))]
+    (loop [todo (seq (ups n)) seen #{} acc []]
+      (if-let [[c & more] todo]
+        (if (contains? seen c)
+          (recur more seen acc)
+          (recur (seq (concat more (ups c))) (conj seen c) (conj acc c)))
+        acc))))
+
 (def ^:dynamic *completion*
   "nil, or (f what n have): what a class compiled from source lacks of the class of the same name a
   program's sources were compiled against (j2g's declarations outside the world, A8c:
@@ -534,9 +558,22 @@
                           (= n "java/lang/Object") nil
                           :else {:t :class :name "java/lang/Object" :args []})
                     impl]))
-        ;; A8c: the interfaces the class's declaration outside the world adds (*completion*)
-        ifaces-t (if-let [more (when *completion* (*completion* :interfaces n (map :name ifaces-t)))]
-                   (concat ifaces-t (for [i more] {:t :class :name i :args []}))
+        ;; A8c: the interfaces the class's declaration outside the world adds (*completion*), in the
+        ;; platform's order and with its type arguments; their type variables must be the class's own and
+        ;; their classes exist, else the class is refused (a raw Comparable would have no bridge)
+        own-ifaces (mapv :name ifaces-t)
+        ifaces-t (if-let [all (when *completion* (*completion* :interfaces n (vec ifaces-t)))]
+                   (do (doseq [it all
+                               :when (not (some #{(:name it)} own-ifaces))
+                               :let [nodes (tree-seq coll? #(if (map? %) (vals %) (seq %)) (:args it))
+                                     tvs (remove (set tp-syms) (keep #(when (and (map? %) (= :tvar (:t %))) (:sym %)) nodes))
+                                     cls (remove env/info (keep #(when (and (map? %) (= :class (:t %))) (:name %)) nodes))]]
+                         (when (or (seq tvs) (seq cls))
+                           (fail (str "A8c: the platform's " (str/replace n "/" ".") " implements "
+                                      (str/replace (:name it) "/" ".") " with type arguments naming "
+                                      (str/join ", " (concat (map str tvs) (map #(str/replace % "/" ".") cls)))
+                                      ", which the world's class lacks: it cannot be completed"))))
+                       all)
                    ifaces-t)
         sig? (or (seq tps) (and super-t (t/generic? super-t)) (some t/generic? ifaces-t))
         sig (when sig?
@@ -545,6 +582,7 @@
     (update-decl! n assoc :headers-done true
                   :super (:name super-t) :interfaces (mapv :name ifaces-t)
                   :super-t super-t :interfaces-t (vec ifaces-t)
+                  :completed-interfaces (vec (remove (set own-ifaces) (map :name ifaces-t)))
                   :signature sig
                   :permits (mapv #(:name (pt %)) (get-in d [:opts :permits]))
                   :annotations (decl-annotations scope (:meta d) (cond (= kind :annotation) "ANNOTATION_TYPE"
@@ -887,7 +925,11 @@
             record-fields (for [c comps]
                             {:name (:name c) :owner n :desc (:desc c) :sig (:sig c)
                              :flags (bit-or Opcodes/ACC_PRIVATE Opcodes/ACC_FINAL)
-                             :annotations (for-target (:annotations c) "FIELD") :component c})
+                             :annotations (for-target (:annotations c) "FIELD") :component c
+                             ;; queue 622 (JB5's own): the component's type annotations, which javac propagates to the
+                             ;; field (JLS 8.10.3, target FIELD): Field's and RecordComponent's getAnnotatedType read them
+                             :type-annotations (type-annotations scope (.getValue (TypeReference/newTypeReference TypeReference/FIELD))
+                                                                (:tn c) (:meta c))})
             declared? (fn [nm desc] (some #(and (= nm (:name %)) (= desc (:desc %))) methods))
             record-methods
             (when (= kind :record)
@@ -942,12 +984,14 @@
             all-fields (vec (concat enum-fields record-fields fields))
             all-methods (vec (concat enum-methods record-methods methods ctors))
             ;; A8c: the methods the class's declaration outside the world adds (*completion*)
-            ;; (have: its own methods and the concrete ones it inherits: a method a variant cut so that
-            ;; the class inherits it is no outside member)
+            ;; (have: its own methods and the concrete ones it inherits through the supertypes it declares: a
+            ;; method a variant cut so that the class inherits it is no outside member; a default of an
+            ;; interface the completion added, to it or to a completed supertype, is not inherited so, the
+            ;; platform's override of it being one: completion-supertypes)
             all-methods (if-let [more (when (and *completion* (*completion* :completes? n nil))
                                         (*completion* :methods n
                                                       (concat (map (juxt :name :desc) all-methods)
-                                                              (for [s (rest (env/all-supertypes n))
+                                                              (for [s (completion-supertypes n)
                                                                     m (:methods (env/info! s))
                                                                     :when (not (has? (:flags m) Opcodes/ACC_ABSTRACT))]
                                                                 [(:name m) (:desc m)]))))]
@@ -1601,6 +1645,27 @@
     :monitor (branching-tail? (:body node))
     false))
 
+(defn- tail-types
+  "The types of the values node's branches (through do, let, if, switch and try) end in."
+  [node]
+  (case (:op node)
+    (:if :if-instance) (concat (tail-types (:then node)) (tail-types (:else node)))
+    :switch (mapcat tail-types (cond->> (map :body (:cases node)) (:default node) (cons (:default node))))
+    :try (concat (tail-types (:body node)) (mapcat (comp tail-types :body) (:catches node)))
+    :do (tail-types (:ret node))
+    (:let :monitor) (tail-types (:body node))
+    [(:type node)]))
+
+(defn- null-unboxed-tail?
+  "Is node, converted to primitive `to` by unboxing, a branching value with a null tail whose other
+  tails are all references (Java's reference conditional c ? null : l of type Long unboxed to long,
+  JLS 15.25 table 15.25-C's lub(null, Long), then 5.1.8: a NullPointerException when null; the Ghidra
+  demo's G4, GoFuncData.getFuncDataValue)? It converts as a whole, never tail by tail (null is no long)."
+  [node to c]
+  (and (= c :unbox) (t/prim? to)
+       (let [ts (remove #{:none} (tail-types node))]
+         (and (some #{:null} ts) (every? #(or (= % :null) (t/ref? %)) ts)))))
+
 (defn bound-node
   "Node, a value of an intersection type (:bounds), as a value of its bound that converts to
   `to` (a cast to it, javac's TransTypes), or node."
@@ -1630,6 +1695,7 @@
       (and (or (nil? c) (and (= c :narrow-const) (not= :const (:op node)))
                ;; branches of different types are converted each by its own type (javac)
                (and (not= c :none) (branching-tail? node)))
+           (not (null-unboxed-tail? node to c))
            (#{:do :let :if :switch :label :if-instance :try :loop :monitor} (:op node))
            (or (t/prim? to) (t/ref? to)))
       ;; tails of a block take the context's type (literal narrowing in branches)
@@ -3529,6 +3595,44 @@
                         :outer (when (needs-outer-instance? sup) (outer-instance-for actx sup true))
                         :param-tags param-tags)))))
 
+;; review3-1206: the symbols a compact constructor's body assigns with set! in its own scope. A nested class's
+;; members and a lambda's body are not walked (their own locals may shadow a component's name, which Java allows in a
+;; local or anonymous class's method; an assignment of the component there is refused by analyze-set!'s "Cannot assign
+;; captured local"), only an anonymous class's constructor arguments and a letclass's body, which are the
+;; constructor's; a let or loop binding of a name hides it from the forms after it.
+(def ^:private compact-scan-skips
+  '#{lambda lambda* fn fn* letfn method-ref method-ref* defclass deftype deftype* defrecord reify reify* proxy})
+
+(defn- compact-assigned [body]
+  (let [acc (volatile! #{})
+        walk (fn walk [form hidden]
+               (cond
+                 (seq? form)
+                 (let [h (first form)
+                       hn (when (symbol? h) (symbol (name h)))]
+                   (cond
+                     (contains? compact-scan-skips hn) nil
+                     (= 'anon hn) (walk (nth form 2 nil) hidden)
+                     (= 'letclass hn) (doseq [f (nnext form)] (walk f hidden))
+                     (= 'class* hn) (case (second form)
+                                      :anon (walk (nth form 3 nil) hidden)
+                                      :local (doseq [f (drop 3 form)] (walk f hidden))
+                                      nil)
+                     (and ('#{let let* loop loop*} hn) (vector? (second form)))
+                     (let [hidden (reduce (fn [hidden [b init]]
+                                            (walk init hidden)
+                                            (if (symbol? b) (conj hidden b) hidden))
+                                          hidden (partition 2 (second form)))]
+                       (doseq [f (nnext form)] (walk f hidden)))
+                     :else
+                     (do (when (and (= 'set! h) (symbol? (second form)) (not (contains? hidden (second form))))
+                           (vswap! acc conj (second form)))
+                         (doseq [f form] (walk f hidden)))))
+                 (coll? form) (doseq [f form] (walk f hidden))
+                 :else nil))]
+    (doseq [f body] (walk f #{}))
+    @acc))
+
 (defn- analyze-ctor-body [n m]
   (let [actx (-> (body-actx n :method false (:bounds (or (:scope m) (class-scope n)))
                             {:name "<init>" :method m} "V")
@@ -3540,9 +3644,15 @@
                                         :outer-param true)]
                     (reset! (get-in actx [:frame :outer-param]) b)
                     b))
-        ;; a compact constructor's components are assignable locals
+        ;; a compact constructor's components are assignable locals; review-1206: those its body assigns, the
+        ;; others effectively final, so that a local or anonymous class may capture them as javac lets it (its
+        ;; field val$x); review3-1206: the scan keeps to the constructor's own scope (compact-assigned)
+        assigned (when (:compact m) (compact-assigned (get-in m [:member :body])))
         [actx bs] (bind-params actx n (if (:compact m)
-                                        (update m :params (fn [ps] (mapv #(assoc-in % [:meta :mutable] true) ps)))
+                                        (update m :params (fn [ps] (mapv #(if (contains? assigned (:sym %))
+                                                                            (assoc-in % [:meta :mutable] true)
+                                                                            %)
+                                                                         ps)))
                                         m))
         actx (assoc actx :in-ctor true)
         forms (get-in m [:member :body])
@@ -3646,7 +3756,23 @@
             :clinit (swap! clinit conj (analyze-body sactx (:body mb)))
             :method (let [m (methods-by-member (:mid mb))]
                       (when (:has-body mb)
-                        (swap! bodies assoc [(:name m) (:desc m)] (analyze-method-body n m))))
+                        (if-let [refuse *method-refusal*]
+                          (let [from (count @(:order *unit*))
+                                ab (try (analyze-method-body n m)
+                                        (catch arbace.lang.ExceptionInfo e
+                                          (if-let [why (refuse n m (ex-message e))]
+                                            (do
+                                              ;; the local and anonymous classes its body declared and did not finish
+                                              ;; (only the refused body creates them) failed with it
+                                              (doseq [c (subvec @(:order *unit*) from)
+                                                      :let [cst (some-> (decl c) :state)]
+                                                      :when (and cst (not (contains? @cst :bodies)))]
+                                                (swap! cst assoc :analyzed true :analysis-failed why))
+                                              (swap! st update :refused-methods assoc [(:name m) (:desc m)] why)
+                                              nil)
+                                            (throw e))))]
+                            (when ab (swap! bodies assoc [(:name m) (:desc m)] ab)))
+                          (swap! bodies assoc [(:name m) (:desc m)] (analyze-method-body n m)))))
             :ctor (let [m (methods-by-member (:mid mb))
                         m (or m (some #(when (and (= "<init>" (:name %)) (:compact %)) %) (:methods d)))]
                     (swap! bodies assoc [(:name m) (:desc m)] (analyze-ctor-body n m)))

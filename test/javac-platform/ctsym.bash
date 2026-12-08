@@ -27,12 +27,26 @@ ct_sym_kind() { if grep -qx '# kind: own' "$cts_pin" 2>"$quiet"; then echo own; 
 # cts_get KEY: ct-sym-build.edn's top-level :KEY "VALUE" (a line each, one space or { before it: not :origins' lines)
 cts_get() { sed -n "s/^[ {]:$1 \"\([^\"]*\)\"}\{0,1\}\$/\1/p" "$cts_build" | head -1; }
 # ct_sym_key: the SHA-256 of what the own ct.sym is made from: the platform's pin, the build's parameters, the tool's source
-# and the data at jdk26u's pin, and the scripts that make it
+# and the data at jdk26u's pin, and the scripts that make it. Since JO2 (doc/JDK-OPTIONAL-SURVEY.md, E4) the tool and the data
+# by jdk26u's pin, its commit and tree id (bin/lib/jdk26u.bash: git's object ids, which name every byte of CreateSymbols.java
+# and of the symbols' data), not by reading them: the key, and so the link of a made ct.sym, needs no jdk26u tree
 ct_sym_key() {
-  { sha256sum < "$out/platform.sha256"; sha256sum < "$cts_build"; sha256sum < "$jdk/$cts_tool"
-    (cd "$jdk/$cts_data" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum)
+  . "$root/bin/lib/jdk26u.bash"
+  { sha256sum < "$out/platform.sha256"; sha256sum < "$cts_build"
+    echo "jdk26u $JDK26U_COMMIT $JDK26U_TREE $cts_tool $cts_data"
     for f in ctsym.bash ctsym-run.ae gensrc-run.ae; do sha256sum < "$root/test/javac-platform/$f"; done
   } | sha256sum | cut -c1-64
+}
+
+# ct_sym_pinned C: a made ct.sym in the platform's cache C whose bytes are the pin's, the newest first (JO2: the link's fallback
+# when the key moved, a change to these scripts or to the key's form, before javac-tool made the key's; the pin is the bytes)
+ct_sym_pinned() {
+  local f want
+  want=$(pin_line "$cts_pin" ct.sym); [ -n "$want" ] || return 1
+  for f in $(ls -dt "$1"/ct-sym-* 2>"$quiet" | grep -v '\.tmp\.'); do
+    [ -f "$f/ok" ] && [ "$(sha256sum < "$f/ct.sym" | cut -c1-64)" = "$want" ] && { echo "$f/ct.sym"; return 0; }
+  done
+  return 1
 }
 
 # ct_sym_make DIR: the own ct.sym made into DIR/ct.sym (on javac's tool executable, JAVAC_EXE else gen_exe), with
@@ -105,7 +119,9 @@ ct_sym() {
   want=$(pin_line "$cts_pin" ct.sym)
   if [ "$(ct_sym_kind)" = own ]; then
     if [ "${2:-}" = --make ]; then f=$(ct_sym_own) || return 1
-    else f=$(JAVAC_VENDOR_CT_SYM_BUILD=0 ct_sym_own 2>"$quiet") || { echo "javac-vendor: warning: no own ct.sym made yet, $d has none (bin/javac-vendor ct-sym-own)" >&2; rm -f "$d/ct.sym"; return 0; }
+    else f=$(JAVAC_VENDOR_CT_SYM_BUILD=0 ct_sym_own 2>"$quiet") \
+           || f=$(c=$(JAVAC_VENDOR_PLATFORM_BUILD=0 own_cache 2>"$quiet") && ct_sym_pinned "$c") \
+           || { echo "javac-vendor: warning: no own ct.sym made yet, $d has none (bin/javac-vendor ct-sym-own; the full tier's javac-tool step makes it)" >&2; rm -f "$d/ct.sym"; return 0; }
     fi
   else
     c=$(conf); [ -n "$c" ] || { echo "javac-vendor: no JDK build tree in $jdk/build (its images/jdk/lib/ct.sym)" >&2; return 1; }

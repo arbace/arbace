@@ -12,14 +12,14 @@ CLOJURE_TESTS_GO ?= target/arbace-go/amd64/arbace-tests
 
 .PHONY: help seed-check stage0 seed-verify reseed build build-tests build-java smoke repl fixpoint goi-table goi-table-size \
   box box-smoke box-oracle box-suite box-goi box-tools box-rebuild box-convert mac-bundle mac-bundle-convert arm64-vm-check arm64-vm-goi \
-  program programs-check programs-essential gate gate-full gate-full-parallel night night-plan gate-weekly-plan gate-plan gate-costs gate-why gate-audit gate-prune gate-prune-worktrees gate-queue corpus-dedup cover-build gate-clean gate-full-clean gate-full-clean-only gate-clean-plan gate-pins gate-full-concurrent gate-full-clean-lanes gate-lanes-plan gate-mem-check gate-subsets gate-subsets-check gate-demos java-check-judge provenance-check reap crops-score records-check markers-check hooks suite oracle diffcheck generated-check gate-tests verify jdk-verify jrt-derive-check edge-verify javac-verify javac-classes javac-modules javac-platform-build fixtures-verify tamago-verify java-project-test javac-gensrc javac-platform-gensrc javac-descriptors java-project-fetch jrt-deflate jrt-files-check \
+  program programs-check programs-essential gate gate-full gate-full-parallel night night-plan gate-weekly-plan gate-plan gate-costs gate-why gate-audit gate-prune gate-prune-worktrees gate-queue corpus-dedup cover-build gate-clean gate-full-clean gate-full-clean-only gate-clean-plan gate-pins gate-full-concurrent gate-full-clean-lanes gate-lanes-plan gate-mem-check gate-subsets gate-subsets-check gate-demos java-check-judge provenance-check reap crops-score records-check markers-check hooks suite oracle diffcheck generated-check gate-tests verify jdk-verify jrt-derive-check edge-verify javac-verify javac-edge-verify javac-classes javac-modules javac-platform-build fixtures-verify tamago-verify java-project-test javac-gensrc javac-platform-gensrc javac-descriptors jdk26u-fetch jdk26u-check java-project-fetch jrt-deflate jrt-rbprops jrt-files-check \
   toolchain-verify box-vendor-verify x509roots-verify repr-go-roundtrip repr-go-roundtrip-text repr-go-native-check \
-  repr-java-check repr-java-roundtrip repr-java-text repr-java-jdk repr-java-parse-check repr-java-front-check repr-java-attr-check repr-java-nojavac-check repr-java-closure-check repr-java-platform-pack repr-java-platform-check repr-clojure-check repr-clojure-roundtrip repr-haskell-roundtrip repr-haskell-iface repr-haskell-text repr-haskell-layout repr-haskell-test repr-rust-roundtrip repr-rust-iface repr-rust-text repr-rust-pretty repr-rust-behaviour repr-rust-code repr-rust-all repr-rust-test repr-cpp-host-record repr-cpp-host-check repr-cpp-pins-check repr-cpp-target-gen repr-cpp-target-verify repr-cpp-target-oracle repr-cpp-record-dumps repr-cpp-verify-dumps repr-cpp-cxxdump-build repr-cpp-cxxdump-test repr-cpp-spec-check repr-cpp-c2j-check repr-scheme-c2j-check repr-ocaml-c2j-check repr-cpp-pp-check repr-cpp-ppref-build repr-cpp-ppref-fidelity repr-cpp-pp-record repr-cpp-cxxdump-check repr-cpp-roundtrip repr-cpp-roundtrip-corpus repr-cpp-pp-essential repr-cpp-roundtrip-essential repr-cpp-pp-record-results repr-llvm-roundtrip cppi-lower-check cppi-lower-corpus cppi-lower-essential cpp-essential cppi-runtime-build cppi-testsuite cppi-selftest cppi-run cppi-runtime-ci cppi-record-ref cppi-check cppi-check-aot cppi-route-compare cppi-divergences cppi-divergences-aot repr-c-host-record repr-c-host-check repr-c-ccdump repr-c-check repr-c-record repr-c-parse-check repr-c-read repr-c-print repr-c-roundtrip repr-c-corpus-dedup repr-c-record-gcc repr-c-c23 ci-diagnose ci-run ci-check ci-check-aot ci-dg ci-dg-essential ci-judge-test ci-c2j-check ci-cinterp-check ci-aot-translate ci-repl-session ci-divergences ci-musl ci-runtime ci-cirun-build ci-annot ci-annotations ci-annotations-record ci-record-ref ci-synth ci-synth-check goi-annotations goi-test goi-check goi-check-aot goi-check-aot-essential goi-check-nethttp goi-check-nethttp-arbace goi-divergences goi-divergences-aot java-check java-check-compiled java-check-analyze java-check-compiled-essential java-check-print java-check-nread java-check-diagnostics java-check-essential java-check-ref alpine-check alpine-test clean \
+  repr-java-check repr-java-suite-jvm repr-java-roundtrip repr-java-text repr-java-jdk repr-java-parse-check repr-java-front-check repr-java-attr-check repr-java-nojavac-check repr-java-closure-check repr-java-platform-pack repr-java-platform-check repr-clojure-check repr-clojure-roundtrip repr-haskell-roundtrip repr-haskell-iface repr-haskell-text repr-haskell-layout repr-haskell-test repr-rust-roundtrip repr-rust-iface repr-rust-text repr-rust-pretty repr-rust-behaviour repr-rust-code repr-rust-all repr-rust-test repr-cpp-host-record repr-cpp-host-check repr-cpp-pins-check repr-cpp-target-gen repr-cpp-target-verify repr-cpp-target-oracle repr-cpp-record-dumps repr-cpp-verify-dumps repr-cpp-cxxdump-build repr-cpp-cxxdump-test repr-cpp-spec-check repr-cpp-c2j-check repr-scheme-c2j-check repr-ocaml-c2j-check repr-cpp-pp-check repr-cpp-ppref-build repr-cpp-ppref-fidelity repr-cpp-pp-record repr-cpp-cxxdump-check repr-cpp-roundtrip repr-cpp-roundtrip-corpus repr-cpp-pp-essential repr-cpp-roundtrip-essential repr-cpp-pp-record-results repr-llvm-roundtrip cppi-lower-check cppi-lower-corpus cppi-lower-essential cpp-essential cppi-runtime-build cppi-testsuite cppi-selftest cppi-run cppi-runtime-ci cppi-record-ref cppi-check cppi-check-aot cppi-route-compare cppi-divergences cppi-divergences-aot repr-c-host-record repr-c-host-check repr-c-ccdump repr-c-check repr-c-record repr-c-parse-check repr-c-read repr-c-print repr-c-roundtrip repr-c-corpus-dedup repr-c-record-gcc repr-c-c23 ci-diagnose ci-run ci-check ci-check-aot ci-dg ci-dg-essential ci-judge-test ci-c2j-check ci-cinterp-check ci-aot-translate ci-repl-session ci-divergences ci-musl ci-runtime ci-cirun-build ci-annot ci-annotations ci-annotations-record ci-record-ref ci-synth ci-synth-check goi-annotations goi-test goi-check goi-check-aot goi-check-aot-essential goi-check-nethttp goi-check-nethttp-arbace goi-divergences goi-divergences-aot java-check java-check-compiled java-check-analyze java-check-compiled-essential java-check-print java-check-nread java-check-diagnostics java-check-essential java-check-ref alpine-check alpine-test clean \
   java-check-oracle java-check-rejudge java-check-stale java-verdicts java-golden ci-musl-lock-test \
   rsi-samples rsi-lower-check rsi-lower-check-all rsi-lower-check-native-all rsi-std-build rsi-runtime-build rsi-runtime-ci rsi-aot-lib ci-aot-lib rsi-record-ref rsi-check rsi-check-aot rsi-check-all rsi-divergences rsi-synthetic rsi-synthetic-check rsi-judge-test rsi-shim-check rsi-check-essential \
   repr-llvm-record-opt repr-llvm-record-rt llvmi-ir-make llvmi-ir-make-rt repr-llvm-records-verify llvmi-run llvmi-check llvmi-check-aot llvmi-record-ref llvmi-divergences llvmi-derived-check cppi-codegen-check cppi-codegen-gen \
   repr-llvm-check repr-llvm-check-essential repr-llvm-probes-check repr-llvm-probes-oracle repr-llvm-reviewed-check repr-llvm-judge-out-check llvm-controls-test llvmi-check-essential \
-  repr-asm-extract repr-asm-pins repr-asm-ensure asm-essential asm-amd64-essential asm-arm64-essential repr-asm-lists repr-asm-read repr-asm-print repr-asm-roundtrip repr-asm-record repr-asm-roundtrip-arm64 repr-asm-record-arm64 repr-asm-divergences \
+  repr-asm-extract repr-asm-pins repr-asm-ensure asm-essential asm-amd64-essential asm-arm64-essential repr-asm-lists repr-asm-read repr-asm-print repr-asm-roundtrip repr-asm-record repr-asm-roundtrip-arm64 repr-asm-record-arm64 repr-asm-roundtrip-riscv64 repr-asm-record-riscv64 repr-asm-go-riscv64 repr-asm-divergences \
   repr-asm-table repr-asm-table-check repr-asm-encode-check repr-asm-encode-record repr-asm-print-oracle \
   repr-asm-object repr-asm-object-check repr-asm-object-record repr-asm-object-oracle repr-asm-object-verdict repr-asm-object-verdict-record repr-asm-backend-check \
   repr-asm-link repr-asm-link-dump repr-asm-run-check repr-asm-run-record repr-asm-link-oracle \
@@ -79,6 +79,12 @@ programs-check: ## the samples of test/programs (Clojure, Java forms, Go forms, 
 java-project-test: ## the Java project model's fixtures: test/programs/java-project's modules compiled by javac on Arbace and read by repr/java from both trees and without javac, its closure and multi-release reports, the controls (bin/java-project test; after `make build-java`)
 	bin/java-project test
 
+jdk26u-fetch: ## jdk26u's tree at the pinned commit fetched shallow into the main checkout's .tmp/jdk26u and checked by its commit and tree id (bin/jdk26u fetch; JO1, doc/JDK-OPTIONAL-SURVEY.md)
+	bin/jdk26u fetch
+
+jdk26u-check: ## the tree the tools read (/root/jdk26u at the pin, else the fetched one) held to the pin's commit and tree id (bin/jdk26u check)
+	bin/jdk26u check
+
 java-project-fetch: ## the pinned Maven artifacts of Arbace's own Java fixtures (JUnit, hamcrest-core) into the main checkout's .tmp/maven, checked by size and SHA-256 (bin/java-project fetch; FROM=DIR copies from a local repository)
 	bin/java-project fetch $(if $(FROM),--from $(FROM),)
 
@@ -88,10 +94,51 @@ bytecode-check: ## classes defined from class-file bytes: test/bytecode's progra
 bytecode-record: ## rewrites test/bytecode/expected.edn: the programs on jdk26u's java and HotSpot's verdicts of the mutants (bin/bytecode-check --record-jdk [EXE])
 	bin/bytecode-check --record-jdk $(EXE)
 
+repr-jvm-unit: ## repr/jvm's own tests: JVM forms by hand decoded again, read back, and the fallbacks to bytes; symbolic forms by hand assembled with javac's choices and with stated ones (bin/repr-jvm unit; seconds; doc/jvm/SPEC.md)
+	bin/repr-jvm unit
+
+repr-jvm-corpus-list: ## the JVM .class crop's corpora (test/jvm/corpora.edn), each with its count recorded and on this host and its pin's state (bin/repr-jvm corpus list)
+	bin/repr-jvm corpus list
+
+repr-jvm-corpus-check: ## each JVM .class corpus against its pin or digest: the own platform's 68 module hashes, the javac corpora's digests, the frozen jar's SHA-256 (bin/repr-jvm corpus check)
+	bin/repr-jvm corpus check
+
+repr-jvm-corpus-make: ## the corpora repr/jvm makes: bytecode-check's 24 class files from committed sources into test/bytecode/classes (JVS12), test/java/jls's programs by javac on Arbace (bin/repr-jvm corpus make bytecode-check, java-jls)
+	bin/repr-jvm corpus make bytecode-check
+	bin/repr-jvm corpus make java-jls
+
+repr-jvm-roundtrip: ## every class file of the JVM .class corpora on this host read into its :full forms, printed back byte for byte and its .ae text read back, against test/jvm/roundtrip-results.edn, with the negative controls (bin/repr-jvm roundtrip; about 5 minutes at 6 processes)
+	bin/repr-jvm roundtrip $(if $(JOBS),--jobs $(JOBS),)
+
+repr-jvm-record: ## the round trip recorded into test/jvm/roundtrip-results.edn (bin/repr-jvm roundtrip --record)
+	bin/repr-jvm roundtrip --record $(if $(JOBS),--jobs $(JOBS),)
+
+repr-jvm-symbolic: ## the symbolic layer (JV2): every class file read into symbolic forms, assembled back byte for byte with its choices and the same class without them (javac's emulated), byte identity counted, against test/jvm/symbolic-results.edn, with the negative controls (bin/repr-jvm symbolic; about 17 minutes at 6 processes)
+	bin/repr-jvm symbolic $(if $(JOBS),--jobs $(JOBS),)
+
+repr-jvm-classfile-check: ## repr/jvm's read against java.lang.classfile's model on the tools' host, an N-version check over every corpus, against test/jvm/classfile-results.edn, with its controls (bin/repr-jvm classfile-check)
+	bin/repr-jvm classfile-check $(if $(JOBS),--jobs $(JOBS),)
+
+repr-jvm-checks: ## the JVM .class format checks (JVMS 4.8, HotSpot's texts): the JVMS-stated mutants by their stated verdicts, bytecode-check's 900 by HotSpot's record, the controls, against test/jvm/checks-results.edn (bin/repr-jvm checks; about a minute)
+	bin/repr-jvm checks
+
+repr-jvm-checks-corpora: ## every class file of the JVM .class corpora on this host through the format checks, each well-formed, against test/jvm/checks-corpora.edn (bin/repr-jvm checks --corpora)
+	bin/repr-jvm checks --corpora $(if $(JOBS),--jobs $(JOBS),)
+
+repr-jvm-checks-oracle: ## by hand, the oracle tier's: the own mutants on jdk26u's JDK, HotSpot's verdicts and messages against the stated ones and the checker's (bin/repr-jvm checks-oracle; never a check)
+	bin/repr-jvm checks-oracle
+
 jrt-files-check: ## go/arbace/jrt.ae's file lists against go/arbace/jrt's files, with its negative control (bin/jrt files-check --control; seconds)
 	bin/jrt files-check --control
 jrt-deflate: ## jrt's Deflater against the JDK's recorded bytes, 171 pairs, with its negative control (bin/jrt deflate [EXE]; seconds)
 	bin/jrt deflate $(EXE)
+
+jrt-manifest: ## jrt's manifest, its test file and member tables from java.base's class files and the recorded order, no JVM (bin/jrt manifest --api; seconds)
+	bin/jrt manifest --api
+
+jrt-rbprops: ## jrt's ResourceBundle.getBundle with .properties bundles, 8 cases against the JDK's answers, with its negative controls (bin/jrt rbprops [EXE] [--copy]; seconds)
+	bin/jrt rbprops $(EXE) $(COPY)
+
 programs-essential: ## the mixed sample and the one that must not build, as bin/gate runs them (bin/arbace-go --build-program --check mixed bad-go)
 	bin/arbace-go --build-program --check mixed bad-go
 goi-table: ## goi's table of compiled packages and its digests (bin/goi table; the build runs it)
@@ -235,13 +282,15 @@ jdk-verify: ## jdk/'s forms by repr/java and the JDK build's generators, on java
 	bin/jrt-convert verify
 jrt-derive-check: ## jrt's derived overlays made again from jdk26u and compared byte for byte (bin/jrt-convert derive --check; JCS166 (a))
 	bin/jrt-convert derive --check
-edge-verify: ## j2g's edge, on the frozen JVM (bin/j2g-edge verify)
+edge-verify: ## j2g's edge, the own record of the gate build's questions from the platform's class files (bin/j2g-edge verify; --jvm the frozen JVM's)
 	bin/j2g-edge verify
 j2g-unit: ## j2g's unit tests, each over a small fixture of test/j2g/unit/ with the edge and no JDK forms: seconds (bin/j2g-unit)
 	bin/j2g-unit
-javac-verify: ## jdk/javac, javac's forms (and the JDK build's tools, java.xml's SAX parser) read by javac on Arbace (the fixpoint), all of jdk.compiler's generated sources generated on the tool by the build's langtools tools (FlagsEnum through javac on Arbace's javax.tools API), its edge on the frozen JVM; j2g translates javac's world (bin/javac-vendor verify, check)
+javac-verify: ## jdk/javac, javac's forms (and the JDK build's tools, java.xml's SAX parser) read by javac on Arbace (the fixpoint), all of jdk.compiler's generated sources generated on the tool by the build's langtools tools (FlagsEnum through javac on Arbace's javax.tools API), its edge the own record of the tool build's questions; j2g translates javac's world (bin/javac-vendor verify, check)
 	bin/javac-vendor verify
 	bin/javac-vendor check
+javac-edge-verify: ## javac's edge alone, the own record of javac's tool build's questions with its negative control (bin/javac-vendor edge-verify; --jvm the frozen JVM's, the oracle tier's javac-edge-jvm)
+	bin/javac-vendor edge-verify
 javac-classes: ## javac on Arbace (the tool build) compiles the baseline, samples and jdk corpora as the JVM's javac, byte for byte (bin/javac-vendor classes)
 	bin/javac-vendor classes
 javac-modules: ## JCS359 stage 1: every module (JAVAC_VENDOR_MODULES some) by javac on Arbace against the build's class files, options from jdk/javac/platform-build.edn, differences judged against jdk/javac/platform-own-known.edn; heavy, a night's (bin/javac-vendor classes modules --jobs 3)
@@ -254,8 +303,10 @@ javac-platform-gensrc: ## JCS362 (a), JCS359 stage 2: jdk/javac/platform-gensrc.
 	bin/javac-vendor platform-gensrc --check
 javac-descriptors: ## JCS359 stage 3: the 68 module descriptors extended as AddPackagesAttribute and jmod create extend them, against the image's and jdk/javac/platform-descriptors-known.edn; seconds (bin/javac-vendor descriptors)
 	bin/javac-vendor descriptors
-repr-java-check: ## repr/java's converter checks on javac's tool executable: the baseline, the samples, the module sample (bin/repr-java check)
+repr-java-check: ## repr/java's converter checks on javac's tool executable: the baseline, the samples, the module sample, the JVM suite record on these forms (bin/repr-java check)
 	bin/repr-java check
+repr-java-suite-jvm: ## the oracle tier's repr-java-suite-jvm: the converted baseline compiled by the frozen jar, Clojure's suite on the JVM, on a pass the record test/repr/java/suite-jvm.edn (bin/repr-java check --suite)
+	bin/repr-java check --suite
 repr-java-jdk: ## jdk26u's 68 modules read by repr/java on javac's tool executable, no failures, the forms as test/repr/java/expected/jdk26u.sha256; long, not in verify (bin/repr-java check --jdk)
 	bin/repr-java check --jdk
 repr-java-parse-check: ## repr/java's native parser: every file of the samples, the baseline, jdk/forms' and javac's sources, jdk26u's 68 modules, mutants and jdk26u's tests parsed to javac on Arbace's trees, positions included (bin/repr-java parse-check)
@@ -594,9 +645,9 @@ asm-amd64-essential: ## the x86-64 assembly crop's essential gate steps by hand 
 asm-arm64-essential: ## the arm64 assembly crop's essential gate steps by hand (AX10, AR4): the arm64 round trip, encode check, object checks, object verdict, run check, a64i's check and its table check (test/gate/crops/asm.edn)
 	bin/repr-asm corpus ensure && bin/repr-asm --arch arm64 roundtrip && bin/repr-asm --arch arm64 encode-check && bin/repr-asm --arch arm64 object-check && bin/repr-asm --arch arm64 object-check mc-aarch64-obj && bin/repr-asm --arch arm64 object-verdict && bin/repr-asm --arch arm64 run-check && bin/a64i check --essential && bin/a64i table-check
 asm-essential: asm-amd64-essential asm-arm64-essential ## both assembly crops' essential steps by hand (AX10)
-repr-asm-lists: ## repr/asm's corpus lists, split-file parts and RUN-line flags (bin/repr-asm [--arch ARCH] corpus lists; ARCH=amd64|arm64)
+repr-asm-lists: ## repr/asm's corpus lists, split-file parts and RUN-line flags (bin/repr-asm [--arch ARCH] corpus lists; ARCH=amd64|arm64|riscv64)
 	bin/repr-asm $(if $(ARCH),--arch $(ARCH)) corpus lists
-repr-asm-read: ## an assembly file's forms as .ae text, mode :full (bin/repr-asm read --full FILE; FILE=..., ARCH=amd64|arm64, SYNTAX=att|gnu|apple|plan9)
+repr-asm-read: ## an assembly file's forms as .ae text, mode :full (bin/repr-asm read --full FILE; FILE=..., ARCH=amd64|arm64|riscv64, SYNTAX=att|gnu|apple|plan9|dis)
 	bin/repr-asm $(if $(ARCH),--arch $(ARCH)) read $(if $(SYNTAX),--syntax $(SYNTAX)) --full $(FILE)
 repr-asm-print: ## an .ae text of assembly forms printed back, its layer kept (bin/repr-asm print --full FILE; FILE=...)
 	bin/repr-asm print --full $(FILE)
@@ -608,6 +659,12 @@ repr-asm-roundtrip-arm64: ## repr/asm's arm64 round trip (GNU, Apple's spelling,
 	bin/repr-asm --arch arm64 roundtrip $(CORPORA)
 repr-asm-record-arm64: ## repr/asm's arm64 round trip recorded into test/asm/roundtrip-results-arm64.edn (bin/repr-asm --arch arm64 roundtrip --record [CORPUS...]; CORPORA=...)
 	bin/repr-asm --arch arm64 roundtrip --record $(CORPORA)
+repr-asm-roundtrip-riscv64: ## repr/asm's riscv64 round trip (GNU, Mach-O's spelling, llvm-mc's disassembler input, Plan 9 lexically; RV1) against test/asm/roundtrip-results-riscv64.edn, its classes and controls (bin/repr-asm --arch riscv64 roundtrip [CORPUS...]; CORPORA=...)
+	bin/repr-asm --arch riscv64 roundtrip $(CORPORA)
+repr-asm-record-riscv64: ## repr/asm's riscv64 round trip recorded into test/asm/roundtrip-results-riscv64.edn (bin/repr-asm --arch riscv64 roundtrip --record [CORPUS...]; CORPORA=...)
+	bin/repr-asm --arch riscv64 roundtrip --record $(CORPORA)
+repr-asm-go-riscv64: ## riscv64's Go side (RV3, RV4): Go's testdata encoded by obj/riscv's forms, rv-go assembled beside Go's asm, riscv64asm's decoding and re-encoding (bin/repr-asm --arch riscv64 go-encode-check, go-std-check, go-decode-check)
+	bin/repr-asm --arch riscv64 go-encode-check && bin/repr-asm --arch riscv64 go-std-check && bin/repr-asm --arch riscv64 go-decode-check
 repr-asm-table: ## amd64's instruction table asm/amd64/table.edn generated from llvm-project 23.1.5's X86 .td files by Arbace's TableGen (bin/repr-asm table gen)
 	bin/repr-asm table gen
 repr-asm-table-check: ## amd64's instruction table regenerated and compared with asm/amd64/table.edn byte for byte (bin/repr-asm table check)
@@ -671,6 +728,43 @@ a64i-go-compile: ## cmd/compile, cmd/asm, cmd/pack and cmd/link (test/asm/a64i-g
 	bin/a64i go-check --tools compile
 a64i-goroot-check: ## goi's GOROOT/test corpus (its linux record's run, rundir, buildrundir and runindir programs) built for linux/arm64 and run on this arm64 CPU and on a64i, a64i's run equal to the CPU's and the CPU's the golden .out (bin/a64i goroot-check; AR24)
 	bin/a64i goroot-check
+.PHONY: asm-riscv64-essential rv64i-light rv64i-run rv64i-check rv64i-record rv64i-decode-check rv64i-gen rv64i-gen-check rv64i-linux-check rv64i-synth rv64i-synth-record rv64i-fp-check rv64i-fp-record rv64i-go-check rv64i-go-tools rv64i-go-record rv64i-goroot-check rv64i-goroot-record
+asm-riscv64-essential: ## the riscv64 assembly crop's essential gate steps by hand (RV9; test/gate/crops/asm.edn): the round trip, encode check, relax check, Go's testdata, the essential object verdict, then rv64i's check, its FP vectors, its Linux layer, the synthetic programs, the Go programs, the Go builds held to their pins
+	bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 roundtrip && bin/repr-asm --arch riscv64 encode-check && bin/repr-asm --arch riscv64 relax-check && bin/repr-asm --arch riscv64 go-encode-check && bin/repr-asm --arch riscv64 object-verdict --only test/asm/essential-objverdict-riscv64.txt && bin/rv64i check && bin/rv64i fp-check --no-programs && bin/rv64i linux-check && bin/rv64i synth .tmp/rv64i/synth --run && bin/rv64i go-check && bin/rv64i go-check --tools gofmt && bin/rv64i go-check --tools --native-only && bin/rv64i goroot-check --build-only --verify
+rv64i-light: ## rv64i, RISC-V's machine (RV7): its light driver built alone by TamaGo's go into .tmp/rv64i/rv64i (bin/rv64i light)
+	bin/rv64i light
+rv64i-run: ## a static riscv64 executable run on rv64i, its bytes decoded; FORMS=... runs an eval build's forms (bin/rv64i run [--forms FORMS] EXE [ARG...]; EXE=..., ARGS=...)
+	bin/rv64i run $(if $(FORMS),--forms $(FORMS)) $(EXE) $(ARGS)
+rv64i-check: ## test/asm/rv64i/'s programs on rv64i from their forms (eval) and bytes (AOT), each by its stated verdict, the forms against the decoded words, the controls, against test/asm/rv64i/known.edn and test/asm/rv64i-results-riscv64.edn (bin/rv64i check)
+	bin/rv64i check
+rv64i-record: ## rv64i's check recorded into test/asm/rv64i/known.edn and test/asm/rv64i-results-riscv64.edn (bin/rv64i check --record)
+	bin/rv64i check --record
+rv64i-decode-check: ## rv64i's generated decoder held to RV4's over every 16-bit word, RV64GC's records' words and seeded random words, with its control (bin/rv64i decode-check)
+	bin/rv64i decode-check
+rv64i-gen: ## rv64i's decode table go/arbace/rv64i/dectab.ae made from asm/riscv64/table.edn (bin/rv64i gen)
+	bin/rv64i gen
+rv64i-gen-check: ## rv64i's decode table made again and compared with the committed file (bin/rv64i gen-check)
+	bin/rv64i gen-check
+rv64i-linux-check: ## rv64i's Linux layer's numbers recomputed from musl 1.2.6's and Go's pinned sources, then its two Linux programs, with the controls (bin/rv64i linux-check)
+	bin/rv64i linux-check
+rv64i-synth: ## the 19 synthetic programs written into .tmp/rv64i/synth, proved, run on rv64i on both routes and relaxed and unrelaxed, against test/asm/rv64i-synth-results-riscv64.edn (bin/rv64i synth DIR --run)
+	bin/rv64i synth .tmp/rv64i/synth --run
+rv64i-synth-record: ## the synthetic programs' digests and runs recorded (bin/rv64i synth DIR --run --record)
+	bin/rv64i synth .tmp/rv64i/synth --run --record
+rv64i-fp-check: ## rv64i's F and D arithmetic over fpref's exact vectors, the generated FP programs current and run on both routes, with the controls (bin/rv64i fp-check; NOPROGRAMS=1: --no-programs)
+	bin/rv64i fp-check $(if $(NOPROGRAMS),--no-programs)
+rv64i-fp-record: ## rv64i's FP vectors' record test/asm/rv64i-fp/results.edn (bin/rv64i fp-check --record)
+	bin/rv64i fp-check --record
+rv64i-go-check: ## real Go programs (test/asm/rv64i-go/) built for linux/riscv64 by TamaGo's go and run on rv64i, judged by their own output (bin/rv64i go-check)
+	bin/rv64i go-check
+rv64i-go-tools: ## Go's tools built for linux/riscv64 and run on rv64i, each run byte for byte the amd64 builds' native run (bin/rv64i go-check --tools [TOOL...]; TOOLS=gofmt|vet|compile)
+	bin/rv64i go-check --tools $(TOOLS)
+rv64i-go-record: ## rv64i's Go programs' and tools' runs recorded into test/asm/rv64i-go-results-riscv64.edn (bin/rv64i go-check --record-results, go-check --tools --record-results)
+	bin/rv64i go-check --record-results && bin/rv64i go-check --tools --record-results
+rv64i-goroot-check: ## goi's $GOROOT/test corpus built for linux/riscv64 and run on rv64i, by each test's own standard, against test/asm/rv64i-goroot-results-riscv64.edn (bin/rv64i goroot-check; JOBS=...)
+	bin/rv64i goroot-check --jobs $(or $(JOBS),4)
+rv64i-goroot-record: ## rv64i's $GOROOT/test check recorded (bin/rv64i goroot-check --record)
+	bin/rv64i goroot-check --record --jobs $(or $(JOBS),4)
 a64i-arbace-check: ## Arbace's own linux/arm64 executable (stage 0) on a64i: -e '(+ 1 2)', a REPL session and a namespace load, each equal to this arm64 CPU's run byte for byte, its lockstep equal to the first thread (bin/a64i arbace-check; AR25)
 	bin/a64i arbace-check
 x86i-light: ## x86i, the x86-64 integer machine (AX5.2): its light driver built alone by TamaGo's go into .tmp/x86i/x86i (bin/repr-asm x86i light)
@@ -703,6 +797,49 @@ repr-asm-table-check-arm64: ## the committed A64 tables equal to a fresh generat
 	bin/repr-asm --arch arm64 table check
 repr-asm-table-oracle-arm64: ## the oracle tier's, by hand: the LLVM table's instructions, AsmStrings and encodings against the host's llvm-tblgen 23.1.5 (bin/repr-asm --arch arm64 table oracle)
 	bin/repr-asm --arch arm64 table oracle
+.PHONY: repr-asm-table-riscv64 repr-asm-table-check-riscv64 repr-asm-table-oracle-riscv64 repr-asm-encode-riscv64 repr-asm-relax-riscv64
+.PHONY: repr-asm-objverdict-riscv64 repr-asm-objverdict-record-riscv64
+repr-asm-objverdict-riscv64: ## RV5: MC/RISCV's object tests by their own CHECK lines over Arbace's objects and views, and RV3's object-level errors, against test/asm/objverdict-results-riscv64.edn (bin/repr-asm --arch riscv64 object-verdict)
+	bin/repr-asm --arch riscv64 object-verdict
+repr-asm-objverdict-record-riscv64: ## RV5's object verdict recorded into test/asm/objverdict-results-riscv64.edn (bin/repr-asm --arch riscv64 object-verdict --record)
+	bin/repr-asm --arch riscv64 object-verdict --record
+repr-asm-table-riscv64: ## RV2: the riscv64 table regenerated, LLVM's RISCV.td records by Arbace's TableGen (bin/repr-asm --arch riscv64 table gen)
+	bin/repr-asm --arch riscv64 table gen
+repr-asm-table-check-riscv64: ## the committed riscv64 table equal to a fresh generation from llvm-project 23.1.5's RISC-V .td (bin/repr-asm --arch riscv64 table check)
+	bin/repr-asm --arch riscv64 table check
+repr-asm-encode-riscv64: ## RV3: MC/RISCV's standard files, every stated encoding and error by arbace.repr.asm.riscv64.enc, against test/asm/encode-results-riscv64.edn (bin/repr-asm --arch riscv64 encode-check)
+	bin/repr-asm --arch riscv64 encode-check
+repr-asm-relax-riscv64: ## RV3: branch relaxation, the stated targets of MC/RISCV's relaxation tests against the layout's (bin/repr-asm --arch riscv64 relax-check)
+	bin/repr-asm --arch riscv64 relax-check
+.PHONY: repr-asm-lld-riscv64 repr-asm-lld-record-riscv64 repr-asm-lld-objects-riscv64
+repr-asm-lld-riscv64: ## RV6: lld's riscv tests and P4 by their CHECK lines, Arbace's assembler, linker with relaxation and views, against test/asm/lld-results-riscv64.edn, its classes and controls (bin/repr-asm --arch riscv64 lld-check)
+	bin/repr-asm --arch riscv64 lld-check
+repr-asm-lld-record-riscv64: ## RV6's check recorded into test/asm/lld-results-riscv64.edn (bin/repr-asm --arch riscv64 lld-check --record)
+	bin/repr-asm --arch riscv64 lld-check --record
+repr-asm-lld-objects-riscv64: ## the oracle tier's, by hand: llvm-mc's objects and ld.lld's outputs of lld's riscv tests' RUN lines in DIR (bin/repr-asm --arch riscv64 lld-objects DIR; DIR=...)
+	bin/repr-asm --arch riscv64 lld-objects $(DIR)
+.PHONY: rv64i-torture-verify rv64i-torture-check rv64i-torture-run rv64i-torture-eval rv64i-torture-make rv64i-torture-native
+rv64i-torture-verify: ## RV7: the torture packs' SHA-256 pins and manifests (bin/rv64i-torture verify)
+	bin/rv64i-torture verify
+rv64i-torture-check: ## RV7: the torture packs assembled and linked by Arbace's own tools into static ELFs, against test/asm/rv64i/torture-aot-results.edn, its classes and controls (bin/rv64i-torture check; 40 minutes)
+	bin/rv64i-torture check
+rv64i-torture-run: ## RV7: the packs' ELFs run on rv64i, exit 0 the verdict, against test/asm/rv64i/torture-run-results.edn (bin/rv64i-torture run; 2 minutes)
+	bin/rv64i-torture run
+rv64i-torture-native: ## the oracle tier's, by hand: the run record's failures built for x86-64 by the host's clang 23 and gcc and run natively, against test/asm/rv64i/torture-native-results.edn: the triage's evidence (bin/rv64i-torture native)
+	bin/rv64i-torture native
+rv64i-torture-eval: ## RVS48 (b): a sample of the packs (test/asm/rv64i/torture-eval-sample.txt) on rv64i's eval route over relaxed and --no-relax links, held to the AOT route (bin/rv64i-torture eval)
+	bin/rv64i-torture eval
+rv64i-torture-make: ## the oracle tier's, by hand: clang 23 and gcc 16.2 compile gcc's torture programs, musl and compiler-rt's builtins to the packs (bin/rv64i-torture make)
+	bin/rv64i-torture make
+repr-asm-table-oracle-riscv64: ## the oracle tier's, by hand: the riscv64 table's instructions, pseudo-instructions, aliases, compress patterns, extensions, ... against the host's llvm-tblgen (bin/repr-asm --arch riscv64 table oracle)
+	bin/repr-asm --arch riscv64 table oracle
+.PHONY: repr-asm-decode-riscv64 repr-asm-decode-record-riscv64 repr-asm-decode-cross-riscv64
+repr-asm-decode-cross-riscv64: ## RV4's cross-check: decode-check's cases decoded by Arbace and by Go's riscv64asm (the rvgo driver), agreement by class against test/asm/decode-cross-riscv64.edn (bin/repr-asm --arch riscv64 decode-cross)
+	bin/repr-asm --arch riscv64 decode-cross
+repr-asm-decode-riscv64: ## RV4: riscv64's decoder and canonical printer, Disassembler/RISCV's CHECK lines and MC/RISCV's stated encodings, against test/asm/decode-results-riscv64.edn (bin/repr-asm --arch riscv64 decode-check [dis|enc]; LEVELS=...)
+	bin/repr-asm --arch riscv64 decode-check $(LEVELS)
+repr-asm-decode-record-riscv64: ## RV4's decode check recorded into test/asm/decode-results-riscv64.edn (bin/repr-asm --arch riscv64 decode-check --record)
+	bin/repr-asm --arch riscv64 decode-check --record $(LEVELS)
 repr-asm-encode-check-arm64: ## AR2's encode check: MC/AArch64's stated encodings, CHECK texts and error lines against test/asm/encode-results-arm64.edn, its classes and controls (bin/repr-asm --arch arm64 encode-check [CORPUS...]; CORPORA=...)
 	bin/repr-asm --arch arm64 encode-check $(CORPORA)
 repr-asm-encode-record-arm64: ## AR2's encode check recorded into test/asm/encode-results-arm64.edn (bin/repr-asm --arch arm64 encode-check --record)
@@ -1139,8 +1276,8 @@ repr-ocaml-check: ## O2's check: the round trip over the default corpora and ove
 	bin/repr-ocaml check
 
 ## OCaml's row of the REAP matrix and its gate steps (O8, doc/ocaml/OCAML-SURVEY.md, "As built: O8 (write-ahead)")
-.PHONY: j2g-unit
-.PHONY: bytecode-check bytecode-record
+.PHONY: j2g-unit jrt-manifest
+.PHONY: bytecode-check bytecode-record repr-jvm-unit repr-jvm-corpus-list repr-jvm-corpus-check repr-jvm-corpus-make repr-jvm-roundtrip repr-jvm-record repr-jvm-symbolic repr-jvm-classfile-check repr-jvm-checks repr-jvm-checks-corpora repr-jvm-checks-oracle
 .PHONY: program-mutant build-go-mutant-test
 .PHONY: repr-ocaml-record-results ocaml-read-essential oi-essential oi-divergences-all ocaml-essential ocaml-judges
 repr-ocaml-record-results: ## the round trip over every corpus at every level, recording the read and print levels' test/ocaml/{read,print}-results.edn (bin/repr-ocaml roundtrip --cmi --record-results all)

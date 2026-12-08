@@ -10,7 +10,7 @@
  * Since A5 of the Ghidra case study's G1 plan (doc/go/J2G-SPEC.md §10.3, "Resources by URL"): a resource
  * that several of a program's resource directories hold (the jars of its class path) is embedded once
  * a directory, the first at its path, directory K's at META-INF/arbace/roots/K/PATH, listed in the index
- * META-INF/arbace/roots (j2g, arbace.j2g.meta), so that getResources enumerates one URL a directory, in
+ * META-INF/arbace/roots-index (j2g, arbace.j2g.meta), so that getResources enumerates one URL a directory, in
  * the class path's order; and a translated class's class file has a URL, "jar:...!/p/C.class", as the
  * JDK's class path gives one, though no bytes (the Go build has no class files: opening it fails, so
  * getResourceAsStream answers null, as the JDK's does for a URL it cannot open). ClassLoader's resource
@@ -33,6 +33,19 @@
  * translated class as a names-only entry whose bytes are refused (FileNotFoundException, as A5's connection
  * refuses a class file's). The JarFile is a stored zip of the entry written once to java.io.tmpdir and
  * deleted as it is opened (ZipFile.OPEN_DELETE); getName() is the entry's name.
+ * Since the Ghidra demo's job 4, round 5 (doc/go/J2G-SPEC.md §10.3, "Class files by entry location"): an entry's location.
+ * j2g embeds META-INF/arbace/locations (K PATH a line, j2g's --entry-location: the path the JDK's class path would name for
+ * entry K), and a translated class's class file whose entry (the first whose listing names p/C.class) has one answers
+ * getResource under it, as the JDK's class path does: "jar:file:/PATH!/p/C.class" when PATH ends with .jar, else
+ * "file:/PATH/p/C.class" (PATH made absolute and canonical, as the JDK's class path makes its entries), so that code
+ * finding a class's jar or class directory by its class file's URL (Ghidra's SystemUtilities.getSourceLocationForClass,
+ * then Application's module of a class) finds that place. Still no class bytes: opening such a URL (made here) fails
+ * with FileNotFoundException at connect, so getResourceAsStream answers null as for A5's URL; only the URL's text read back
+ * into a new URL opens what the host's file there holds, as the JDK would. A class whose entry has no location (or no
+ * entry: no --entry-classes) keeps A5's URL.
+ * Since java-ffm-1127 URL's default jar: handler is this class's (jarHandler): a jar: URL naming the executable opens its
+ * embedded resource whatever made it (a URL's string read back, a relative spec resolved against one), another jar file's
+ * as the JDK's handler opens it.
  * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package jdk.internal.jrt;
@@ -47,6 +60,7 @@ import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.net.URLConnection;
+import java.net.URLStreamHandler;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -116,14 +130,14 @@ public final class ClassPathResources {
         return bytes0(name);
     }
 
-    /** The resource roots' index (META-INF/arbace/roots: "K NAME" a line), read once: the K's in order. */
+    /** The resource roots' index (META-INF/arbace/roots-index: "K NAME" a line; not META-INF/arbace/roots, the copies' directory), read once: the K's in order. */
     private static List<String> roots;
 
     private static List<String> roots() {
         synchronized (ClassPathResources.class) {
             if (roots == null) {
                 List<String> ks = new ArrayList<>();
-                byte[] b = bytes0("META-INF/arbace/roots");
+                byte[] b = bytes0("META-INF/arbace/roots-index");
                 if (b != null) {
                     for (String line : new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
                         int i = line.indexOf(' ');
@@ -199,6 +213,100 @@ public final class ClassPathResources {
             listings = ls;
         }
         return listings;
+    }
+
+    /** The entries' locations (META-INF/arbace/locations: K PATH a line), by index K, read once; empty without one. */
+    private static java.util.Map<Integer, String> locations;
+
+    private static synchronized java.util.Map<Integer, String> locations() {
+        if (locations == null) {
+            java.util.Map<Integer, String> m = new java.util.HashMap<>();
+            byte[] b = bytes0("META-INF/arbace/locations");
+            if (b != null) {
+                for (String line : new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                    int i = line.indexOf(' ');
+                    if (i > 0)
+                        m.put(Integer.parseInt(line.substring(0, i)), line.substring(i + 1));
+                }
+            }
+            locations = m;
+        }
+        return locations;
+    }
+
+    /** The handlers of the class files' URLs under an entry's location: their connections refuse (no class bytes). */
+    private static final URLStreamHandler locatedFileHandler = new LocatedFileHandler();
+
+    private static final URLStreamHandler locatedJarHandler = new LocatedJarHandler();
+
+    /** The file: URLs' handler of class files under a class directory's location. */
+    static final class LocatedFileHandler extends URLStreamHandler {
+        @Override
+        protected URLConnection openConnection(URL u) {
+            return new NoClassFileConnection(u);
+        }
+    }
+
+    /** The jar: URLs' handler of class files under a jar's location. */
+    static final class LocatedJarHandler extends sun.net.www.protocol.jar.Handler {
+        @Override
+        protected URLConnection openConnection(URL u) {
+            return new NoClassFileConnection(u);
+        }
+    }
+
+    /** The connection of a translated class's class file under its entry's location: connecting fails (no class file). */
+    static final class NoClassFileConnection extends URLConnection {
+        NoClassFileConnection(URL u) {
+            super(u);
+        }
+
+        @Override
+        public void connect() throws IOException {
+            throw new FileNotFoundException(url + " (a translated class has no class file)");
+        }
+
+        @Override
+        public InputStream getInputStream() throws IOException {
+            connect();
+            return null;
+        }
+    }
+
+    /**
+     * The URL of class file name (classFile's) under its entry's location (the first entry whose listing names it): the
+     * JDK class path's URL of that entry's class (a jar's, PATH ending with .jar, else a class directory's); null when the
+     * entry has no location or there is no entry.
+     */
+    private static URL locatedClassFile(String name) {
+        java.util.Map<Integer, String> ls = locations();
+        if (ls.isEmpty())
+            return null;
+        List<Integer> hs = holders(name);
+        String loc = hs.isEmpty() ? null : ls.get(hs.get(0));
+        if (loc == null)
+            return null;
+        try {
+            File f = new File(loc);
+            try {
+                f = f.getCanonicalFile();
+            } catch (IOException e) {
+                f = f.getAbsoluteFile();
+            }
+            String base = ParseUtil.fileToEncodedURL(f).toString();
+            String enc = ParseUtil.encodePath(name, false);
+            if (loc.endsWith(".jar"))
+                return new URL(null, "jar:" + base + "!/" + enc, locatedJarHandler);
+            return new URL(null, (base.endsWith("/") ? base : base + "/") + enc, locatedFileHandler);
+        } catch (MalformedURLException e) {
+            return null;
+        }
+    }
+
+    /** The URL of a translated class's class file: under its entry's location, else A5's jar: URL naming the executable. */
+    private static URL classFileURL(String name) {
+        URL u = locatedClassFile(name);
+        return u != null ? u : embeddedURL(name);
     }
 
     /** Does entry k's listing have name? */
@@ -375,7 +483,7 @@ public final class ClassPathResources {
                 return u;
         }
         if (classFile(name))
-            return embeddedURL(name);
+            return classFileURL(name);
         List<URL> ds = directoryURLs(name);
         return ds.isEmpty() ? null : ds.get(0);
     }
@@ -393,7 +501,7 @@ public final class ClassPathResources {
                 urls.add(embeddedURL(copy));
         }
         if (urls.isEmpty() && classFile(name))
-            urls.add(embeddedURL(name));
+            urls.add(classFileURL(name));
         if (urls.isEmpty())
             urls.addAll(directoryURLs(name));
         for (String d : path()) {
@@ -477,7 +585,36 @@ public final class ClassPathResources {
         return getResourceAsStream(ClassLoader.getSystemClassLoader(), name);
     }
 
-    /** The handler of the embedded resources' jar: URLs: their connection reads the resource. */
+    /**
+     * The jar: handler of java.net.URL's default factory (overlay/jdk/variants/URL.ae; java-ffm-1127): a jar: URL naming
+     * the executable, however it was made (new URL(spec), URI.toURL: an embedded resource's URL read back from its
+     * string, or resolved against one, as java.xml's catalog resolves its entries against the JDK catalog's URL), is
+     * opened as the embedded resource it names, as the JVM opens a URL of a jar on its class path; any other jar: URL
+     * the JDK's way (sun.net.www.protocol.jar.Handler's connection to the jar file).
+     */
+    public static URLStreamHandler jarHandler() {
+        return handler;
+    }
+
+    /** Does the jar: URL's file part (before "!/") name the executable? */
+    private static boolean namesExecutable(String jarFile) {
+        File exe = new File(executable());
+        try {
+            if (jarFile.equals(ParseUtil.fileToEncodedURL(exe).toString()))
+                return true;
+        } catch (MalformedURLException e) {
+            // no URL of the executable's path: the file: comparison below decides
+        }
+        if (!jarFile.startsWith("file:"))
+            return false;
+        return new File(ParseUtil.decode(jarFile.substring("file:".length()))).getAbsolutePath()
+                .equals(exe.getAbsolutePath());
+    }
+
+    /**
+     * The handler of the embedded resources' jar: URLs: their connection reads the resource; since java-ffm-1127 also
+     * URL's default jar: handler (jarHandler), a URL of another jar file opened as the JDK's handler opens it.
+     */
     static final class EmbeddedHandler extends sun.net.www.protocol.jar.Handler {
         @Override
         protected URLConnection openConnection(URL u) throws IOException {
@@ -485,6 +622,8 @@ public final class ClassPathResources {
             int i = s.indexOf("!/");
             if (i < 0)
                 throw new MalformedURLException("no !/ in spec");
+            if (!namesExecutable(s.substring(0, i)))
+                return super.openConnection(u);
             return new EmbeddedConnection(u, ParseUtil.decode(s.substring(i + 2)));
         }
     }

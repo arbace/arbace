@@ -6,9 +6,10 @@
 ;; putIntVolatile(null, address, v): unsafe.ae's arrayBytes, intSlot and longSlot) read and write the block; the
 ;; natives that take an address (sun.nio.fs's paths, read and write buffers, the cancellation flag:
 ;; nio_fs_linux.ae) reach it through nativeBytes and nativeCString. The JDK's sun.nio.fs keeps its NativeBuffer,
-;; NativeBuffers and Cancellable as they are. There is no address of a Java array or of a direct buffer (jrt's are
-;; heap buffers, F7): only allocateMemory's blocks. An access outside every block is an InternalError (on the JVM a
-;; fault). Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+;; NativeBuffers and Cancellable as they are. There is no address of a Java array: only allocateMemory's blocks and,
+;; since java-world-1129, the arrays NativeArrays.adopt makes blocks (a mapped buffer's region, jrt's heap copy of it);
+;; a direct buffer (java.nio.DirectByteBuffer, ByteBuffer.allocateDirect) is a block. An access outside every block is an
+;; InternalError (on the JVM a fault). Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (in-ns 'go.arbace.jrt)
 
 (go/file "nativemem.go"
@@ -171,3 +172,22 @@ bytes (not a copy); n = 0 an empty array, of any address.\n"
     (return (NewByteArray 0)))
   (let [b (nativeBytes a (conv int64 n))]
     (addr (lit ByteArray :A (unsafe/Slice (conv (* int8) (conv unsafe/Pointer (addr (aget b 0)))) n)))))
+
+(go/func NativeArrays_Adopt0_B1__J_native
+  "NativeArrays_Adopt0_B1__J_native is a new block of native memory whose bytes are the byte[] a's elements (shared, not
+copied; java-world-1129: a mapped buffer's region, jrt's heap copy of it, made a direct buffer's memory): its address,
+freed by Unsafe.freeMemory as any block (the array stays the collector's). An empty array is refused (Java's adopt
+answers 0 for it).\n"
+  ^int64 [^{:tag (* ByteArray)} a]
+  (let [n (len (.-A a))]
+    (when (== n 0)
+      (panic (IllegalArgumentException_New)))
+    (when (> (conv int64 n) nativeOffMask)
+      (panic (OutOfMemoryError_New_String (Str (+ "Unable to adopt " (.String (StrOfLong (conv int64 n))) " bytes")))))
+    (let [b (unsafe/Slice (conv (* byte) (conv unsafe/Pointer (unsafe/SliceData (.-A a)))) n)]
+      (.Lock nativeMu)
+      (let [id nativeNext]
+        (inc! nativeNext)
+        (aset nativeBlocks id b)
+        (.Unlock nativeMu)
+        (<< id 32)))))

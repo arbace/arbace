@@ -71,6 +71,9 @@
 ;;              as without :id-re: C's results files' "CORPUS FILE" as CORPUS/FILE), :subset-key K (the corpus map's key that
 ;;              holds the subset, default :subset: a corpus two checks rotate keeps one each; GT8.3: a vector of keys, their
 ;;              union, for a check of two levels: C's c-check [:subset-run :subset-read], c-aot [:subset-aot :subset-cf2g])
+;;              oc-speed-1129 (the user, 2026-11-29): :weekly-key K, the corpus map's key of ids (programs whose CPU caps are
+;;              hours) in neither the subset nor a slice, even after a failure: no nightly run picks them, the weekly tier's
+;;              whole part runs them
 ;;   :judges    {:failed-re ERE :failed-as REPL} on a step whose :uses read rotated checks' outputs (Java's judge): its
 ;;              failure's ids noted as a failure of the producer whose list names them (bin/lib/gate-run.bash's judge_note)
 ;;   :parts     [{:part P :inputs [...] :pins [...] :clean-only true ...} ...]: one step per part, NAME.P,
@@ -227,7 +230,9 @@
                ;; queue 023, report 022 finding 5: the libraries bin/java-check sources at its top, every --judge
                ;; run (program.bash, and version.bash through it; limit.bash), which the stage 0 host's
                ;; identity does not cover (the audit let them through as java-check's, a :uses producer's)
-               "bin/lib/program.bash" "bin/lib/version.bash" "bin/lib/limit.bash"]
+               "bin/lib/program.bash" "bin/lib/version.bash" "bin/lib/limit.bash"
+               ;; JO1: jdk26u's resolver, which bin/java-check sources at its top too (its pin)
+               "bin/lib/jdk26u.bash"]
   :repr-java ["arbace/repr/java.ae" "arbace/repr/java/" "bin/repr-java" "bin/lib/repr-java/" "test/repr/java/"
               "jdk/" "!jdk/provenance.edn" "!jdk/javac/provenance.edn" "overlay/jdk/" "bin/lib/frozen.bash" "bin/lib/java26.bash" "test/frozen-clojure.sha256"]
   ;; repr/java's tree checks per corpus (GT5): the common inputs, less each corpus's own data, which
@@ -305,6 +310,13 @@
   ;; it, all under :goi's go/), its C library's build (bin/pyi-clib, tools/pyi/clib), ssl's roots (x509roots/)
   :pyi ["bin/pyi" "bin/pyi-clib" "arbace/python.ae" "arbace/python/" "go/arbace/py.ae" "go/arbace/py/" "go/arbace/libm.ae" "go/arbace/libm/" "go/arbace/pytls.ae" "go/arbace/pytls/"
         "tools/pyi/" "x509roots/" :goi]
+  ;; riscv64 (RV9, 2026-12-07; doc/asm/RISCV64-SURVEY.md, "As built: RV9"): rvgo, riscv64's Go side (RV3, RV4): Go's assembler and Go's
+  ;; riscv64 decoder built alone by TamaGo's go from these forms
+  :rvgo ["tamago/cmd/go/cmd/internal/" "tamago/cmd/go/cmd/asm/" "tamago/cmd/go/cmd/vendor/" "tamago/cmd/src/" "test/asm/rvgo-driver/"
+         "bin/build-go" "bin/lib/build-go/" "bin/lib/repr-go-host.bash" "bin/repr-go" "bin/lib/repr-go/"]
+  ;; rv64i's light driver (RV7) and its scripts: built alone by TamaGo's go from these forms; its Go programs' and fp-check's drivers
+  :rv64i ["bin/rv64i" "bin/lib/rv64i/" "go/arbace/rv64i.ae" "go/arbace/rv64i/" "go/arbace/emu.ae" "go/arbace/emu/" "go/arbace/crt.ae"
+          "go/arbace/crt/" "bin/build-go" "bin/lib/build-go/" "bin/lib/repr-go-host.bash" "bin/repr-go" "bin/lib/repr-go/"]
   ;;@ groups (GT9: a crop's groups spliced above this line, gate.crops splice: test/gate/crops/*.edn)
   }
 
@@ -360,22 +372,26 @@
    :summary ["ok|FAIL" 1]}
   {:name suite-go :heavy true :mem-gib 19 :phase :essential :needs [go-build]
    :cmd "env CLOJURE_TESTS_GO=\"$GATE_TESTS\" bin/clojure-tests -j \"$GATE_JOBS\""
-   :hosts [:prog :stage0 :jdk] :never-loads [arbace.j2g] :inputs [:tools :suite] :env ["GATE_TEST_JOBS" "ARBACE_FROZEN_JAVA_HOME"]
+   ;; no JDK since 2026-11-30: bin/clojure-tests checks it (java -version, bin/lib/java26.bash) for the baseline on the JVM alone
+   :hosts [:prog :stage0] :never-loads [arbace.j2g] :inputs [:tools :suite] :env ["GATE_TEST_JOBS"]
    :summary ["TOTAL|regressions" 2]}
+  ;; the oracle without the JVM (2026-11-30; doc/go/ORACLE.md, "As built: the runner on stage 0"): the runner on stage 0, the
+  ;; expected files the frozen JVM recorded read and printed back byte for byte first (its reader and printer the reference's on
+  ;; them), the executable's runs compared with them; until 2026-11-30 the runner on the frozen JVM (now oracle-go-jvm, the oracle tier's)
   {:name oracle-go :mem-gib 10 :phase :essential :needs [go-build]
    :cmd "bin/oracle check \"$GATE_EXE -\" --timeout 900 --expected test/oracle/known-go-amd64-frozen.edn"
-   :hosts [:prog :stage0 :frozen :jdk] :never-loads [arbace.j2g] :inputs [:lib-tools "bin/oracle" "test/oracle/"]
-   :env ["ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG" "ARBACE_ORACLE_EXPECTED"] :summary ["^== " 2]}
+   :hosts [:prog :stage0] :never-loads [arbace.j2g] :inputs [:lib-tools "bin/oracle" "test/oracle/"]
+   :env ["ARBACE_ORACLE_EXPECTED"] :summary ["^== " 3]}
   {:name diffcheck :heavy :inner :mem-gib 50 :phase :essential :needs [go-build] :cmd "bin/diffcheck"
    :hosts [:gate :stage0] :inputs [:tools :build "bin/diffcheck" "test/diffcheck/" "test/oracle/" "test/j2g/"]
    :summary ["^== |^diffcheck: the runs" 5]}
   {:name goi-check :mem-gib 8 :phase :essential :chain goi-essential :needs [go-build]
    :cmd "env GOI_RUN_EXE=\"$GATE_EXE\" bin/goi check --essential --jobs 8"
-   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"] :inputs [:lib-tools :tools :goi :repr-go "bin/lib/limit.bash"]
+   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.split arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"] :inputs [:lib-tools :tools :goi :repr-go "bin/lib/limit.bash"]
    :summary ["^goi check( --aot)?:|regression|no reference|^goi divergences: (linux|essential)" 3]}
   {:name goi-aot-essential :mem-gib 9 :phase :essential :chain goi-essential :needs [go-build]
    :cmd "env ARBACE_HOST_EXE=\"$GATE_EXE\" bin/goi check --aot --essential --jobs 8"
-   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"]
+   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.split arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"]
    :inputs [:lib-tools :tools :goi :repr-go :build "bin/lib/limit.bash"]
    :summary ["^goi check( --aot)?:|regression|no reference|^goi divergences: (linux|essential)" 3]}
   ;; Java's essential check: the run (its results kept, GT5) and its judgment apart
@@ -397,7 +413,7 @@
    :summary ["^java-check essential-compiled:|not passing|refused" 4]}
   {:name suite-aot-essential :heavy :inner :mem-gib 32 :phase :essential :needs [go-build]
    :cmd "env CLOJURE_TESTS_AOT_EXES=\"$GATE_CACHE/amd64\" bin/clojure-tests --aot --essential -j 8"
-   :hosts [:gate :stage0 :jdk] :env ["ARBACE_FROZEN_JAVA_HOME"] :inputs [:tools :suite :build "arbace/" "test/java-fixtures/provenance.edn"] :summary ["TOTAL|regressions" 2]}
+   :hosts [:gate :stage0] :inputs [:tools :suite :build "arbace/" "test/java-fixtures/provenance.edn"] :summary ["TOTAL|regressions" 2]}
   {:name programs :heavy :inner :mem-gib 49 :phase :essential :needs [go-build]
    :cmd "env ARBACE_PROGRAM_BASE=\"$GATE_CACHE/amd64\" bin/arbace-go --build-program --check mixed bad-go"
    :hosts [:gate :stage0 :go] :inputs [:tools :build "test/programs/mixed/" "test/programs-fail/bad-go/" "tamago/goroot/" "tools/godump/" "jdk/ocaml/"]
@@ -419,9 +435,12 @@
   ;; tool namespaces stage 0 loads from the checkout when they differ from its embedded copies (the clean run's audit, gate-tests.loaded:
   ;; box, classes, go's checker, j2g's, repr/go's reader and printer, the lexers), no CLAUDE.md (claude-md, below)
   {:name gate-tests :mem-gib 8 :phase :full :cmd "env GATE_TESTS_JOBS=4 bin/gate-tests"
-   ;; :jdk: frozen-test sources bin/lib/java26.bash, which runs the JDK's java -version (the clean run's audit, 2026-11-06)
-   :hosts [:stage0 :jdk] :inputs [:lib-tools "bin/gate-tests" "bin/gate" "bin/gate-lane" "bin/corpus-dedup" "bin/arbace-go" "bin/lib/version.bash" "bin/lib/gate-run.bash" "bin/generated-check" "bin/j2g-edge" "bin/lib/frozen.bash"
+   ;; no :jdk since JO4 (JDO6 (a), doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4"): frozen-test sources bin/lib/java26.bash
+   ;; on a fabricated JDK, as on fabricated jars (until then the JDK's java -version, the clean run's audit, 2026-11-06)
+   :hosts [:stage0] :inputs [:lib-tools "bin/gate-tests" "bin/gate" "bin/gate-lane" "bin/corpus-dedup" "bin/arbace-go" "bin/lib/version.bash" "bin/lib/gate-run.bash" "bin/generated-check" "bin/j2g-edge" "bin/lib/frozen.bash"
                               "bin/lib/renamed-env.bash" "bin/gate-policy" "test/gate/" "test/j2g/" "tools/gateaudit/"
+                              ;; JO1: jdk26u-test (bin/jdk26u test), the resolver bin/gate, bin/corpus-dedup and the tests source
+                              "bin/jdk26u" "bin/lib/jdk26u.bash" "jdk/javac/platform.sha256"
                               ;; programs-parts-test (review 419 L3, DECISION 4 (a)): the samples' directories against programs-full's :parts
                               "test/programs/" "test/programs-fail/"
                               ;; cpp-runtime-key-test (cpp-key, 2026-11-25): bin/cppi runtime-key on a fabricated OUT, the key's files
@@ -487,7 +506,18 @@
    :inputs ["test/docs/claude-md-test.bash" "CLAUDE.md" "doc/GATE-SURVEY.md" "arbace/j2g/embed.ae" "bin/lib/version.bash" "test/gate/steps.edn"
             "test/reap/cells.edn" "test/crops/crops.edn"]
    :summary ["^FAIL" 4]}
-  {:name j2g-edge :mem-gib 8 :phase :essential :cmd "bin/j2g-edge verify"
+  ;; j2g's edge without the JVM (the user's decision of 2026-11-29; doc/go/J2G-SPEC.md, "As built: the own recorder"): the
+  ;; questions the gate build's two j2g runs asked (KEY20/amd64/{j2g,j2g-tests}/edge-asked.edn) answered from the platform's
+  ;; class files by test/j2g/edge_own.ae on stage 0, jdk/edge.edn the record byte for byte, with its negative control; until
+  ;; 2026-11-30 the frozen JVM's record (now j2g-edge-jvm, the oracle tier's)
+  {:name j2g-edge :mem-gib 2 :phase :essential :needs [go-build] :cmd "bin/j2g-edge verify"
+   :hosts [:gate :stage0] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"] :env ["J2G_EDGE_WORK" "J2G_EDGE_ASKED"]
+   :inputs [:lib-tools "bin/j2g-edge" "bin/javac-vendor" "bin/lib/gate-cache.bash" "test/j2g/edge_own.ae" "arbace/" "jdk/edge.edn"]
+   :summary ["^j2g-edge:|^   (jdk/edge.edn|control)" 3]}
+  ;; the oracle tier's (by hand at a tag, bin/gate --oracle): the frozen JVM's record of the edge (bin/j2g --record-edge, its
+  ;; reflection), jdk/edge.edn byte for byte, HotSpot's orders (:method-order, a CDS-archived class's methods) and the frozen
+  ;; jar's Arbace classes among them, which the own recorder keeps recorded; bin/j2g-edge update --jvm re-records them
+  {:name j2g-edge-jvm :mem-gib 8 :phase :oracle :chain java-oracle :cmd "bin/j2g-edge verify --jvm"
    :hosts [:gate :frozen :jdk] :env ["J2G_FIXTURES" "J2G_EDGE_WORK" "ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG"] :inputs ["bin/j2g-edge" "bin/j2g" "bin/lib/frozen.bash" "bin/lib/java26.bash" "arbace/" "jdk/" "!jdk/provenance.edn"
                                      "!jdk/javac/" "overlay/" "!overlay/jdk/javac/" "go/"]
    :summary ["^j2g-edge:" 1]}
@@ -1161,11 +1191,27 @@
   {:name javac-check :mem-gib 1 :phase :full :chain go :needs [javac-tool]
    :cmd "bin/javac-vendor check --from \"$GATE_JAVAC_DIR\""
    :hosts [:javac] :inputs ["bin/javac-vendor"] :summary ["^javac-vendor|^j2g: " 3]}
+  ;; javac's forms converted afresh and its edge recorded afresh, byte for byte. Since 2026-11-30 the edge without the JVM (the
+  ;; user's 2026-11-30 "yes, please", item 2 of the JVM-free gate; doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: javac's edge on
+  ;; the own recorder"): the questions of javac-tool's j2g run ($GATE_JAVAC_DIR/edge-asked.edn) answered from the platform's class
+  ;; files by test/j2g/edge_own.ae on stage 0, with its negative control; the frozen JVM's record is javac-edge-jvm's (the oracle
+  ;; tier). Since JO3 (JDO5 (a), the user 2026-12-02; doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4") no :jdk: the generate
+  ;; step compares jdk.compiler's generated sources with the build tree's as recorded, jdk/javac/generated.sha256, and takes
+  ;; spec.gmk's version strings from jdk/javac/platform-gensrc.edn (both in :repr-java's jdk/); the build tree is
+  ;; javac-platform-oracle's, which checks both records against it
   {:name javac-verify :heavy true :mem-gib 9 :phase :full :chain go :needs [javac-tool]
    :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/javac-vendor verify"
-   :env ["ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG"]
-   :hosts [:javac :frozen :jdk] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"] :inputs [:repr-java "bin/javac-vendor" "bin/lib/heavy.bash" "jdk/javac/provenance.edn"]
-   :summary ["^javac-vendor" 2]}
+   :env ["JAVAC_EDGE_ASKED"]
+   :hosts [:javac :stage0] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
+   :inputs [:repr-java "bin/javac-vendor" "bin/lib/heavy.bash" "jdk/javac/provenance.edn" "test/j2g/edge_own.ae"]
+   :summary ["^javac-vendor|^   control:" 3]}
+  ;; the oracle tier's (by hand at a tag, bin/gate --oracle): the frozen JVM's record of javac's edge (bin/j2g --program
+  ;; --record-edge over the program and javac's forms, less jdk/edge.edn), jdk/javac/edge.edn byte for byte; it re-records the
+  ;; kept answers (HotSpot's orders, the frozen jar's Arbace classes): bin/javac-vendor edge --jvm
+  {:name javac-edge-jvm :mem-gib 9 :phase :oracle :chain java-oracle :cmd "bin/javac-vendor edge-verify --jvm"
+   :hosts [:javac :frozen :jdk] :env ["J2G_JVM_OPTS" "ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG"]
+   :inputs ["bin/javac-vendor" "bin/lib/frozen.bash" "bin/lib/java26.bash"]
+   :summary ["^javac-vendor" 1]}
   ;; JOP6 (a): the oracle tier's since the own platform (the JDK's javac, a host toolchain, against javac on Arbace), on the
   ;; javac tool of the checkout's key the last --full built (absent: its host :javac-prog has no identity)
   {:name javac-classes :mem-gib 4 :phase :oracle :chain java-oracle
@@ -1200,9 +1246,10 @@
    :summary ["^javac-vendor" 2]}
   ;; the oracle tier's reference for the own platform (JOP6 (a), JCS366 (a)): the platform of the pin (its cache, not built here)
   ;; against the JDK build tree's class files, jmods' descriptors and support/gensrc, judged by the known files, with two negative
-  ;; controls; the build's configuration and its generated sources' records derived afresh and compared (JCS362 (a))
+  ;; controls; the build's configuration and its generated sources' records derived afresh and compared (JCS362 (a)); since JO3
+  ;; (JDO5 (a)) also javac-verify's record of the build's generated files, jdk/javac/generated.sha256 (generated-record --check)
   {:name javac-platform-oracle :mem-gib 2 :phase :oracle :chain java-oracle
-   :cmd "env JAVAC_VENDOR_PLATFORM_BUILD=0 bin/javac-vendor --work .tmp/javac-platform-oracle platform-oracle && bin/javac-vendor --work .tmp/javac-platform-oracle platform-build --check && bin/javac-vendor --work .tmp/javac-platform-oracle platform-gensrc --check"
+   :cmd "env JAVAC_VENDOR_PLATFORM_BUILD=0 bin/javac-vendor --work .tmp/javac-platform-oracle platform-oracle && bin/javac-vendor --work .tmp/javac-platform-oracle platform-build --check && bin/javac-vendor --work .tmp/javac-platform-oracle platform-gensrc --check && bin/javac-vendor --work .tmp/javac-platform-oracle generated-record --check"
    :hosts [:stage0 :jdk] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
    :inputs [:repr-java "bin/javac-vendor" "bin/lib/gate-cache.bash" "test/javac-platform/" "jdk/javac/platform-build.edn"
             "jdk/javac/platform-gensrc.edn" "jdk/javac/platform-own-known.edn" "jdk/javac/platform-gensrc-known.edn"
@@ -1210,17 +1257,43 @@
    :summary ["^javac-vendor|^   (oracle|control)" 6]}
   ;; JOP13 (a) (taken overnight, round 52; doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JOP13 (a)"): the JDK's source sets
   ;; (test/java/ref-jdk26.edn's :files, its javac -verbose) against Arbace's own record (test/java/sources.edn, javac on Arbace's),
-  ;; every test with one, and the negative control (a set judged against another test's); records alone, no javac
+  ;; every test with one, and the negative control (a set judged against another test's); records alone, no javac. Since JO4
+  ;; (JDO7 (a)) on the host :jdk26u (check_pin reads jdk26u's commit): absent where no tree resolves, not failed
   {:name java-sources-oracle :mem-gib 1 :phase :oracle :chain java-oracle
    :cmd "bin/java-check sources --check"
-   :hosts [:stage0] :never-loads [arbace.j2g]
+   :hosts [:stage0 :jdk26u] :never-loads [arbace.j2g]
    :inputs [:lib-tools :tools "bin/java-check" "test/java/check.ae" "test/java/ref-jdk26.edn" "test/java/sources.edn"]
    :summary ["^java-check sources|^   (differ|not-own|control)" 6]}
-  ;; repr/java's checks on javac's tool executable (JFS9 (a), JN5); its tree checks per corpus (GT5)
-  {:name repr-java :heavy true :mem-gib 16 :phase :full :chain java :start-after javac-tool :needs [javac-tool]
+  ;; the oracle's runner on the frozen JVM (2026-11-30, doc/go/ORACLE.md, "As built: the runner on stage 0"): the same check as
+  ;; the essential oracle-go, its runner the reference's own Arbace (the one that recorded the expected files) in place of
+  ;; stage 0, the same report: a cross-check of stage 0 as the runner's host (a fault of its reader, printer or regex shared with
+  ;; the executable under test would hide itself; oracle-go's read-back of the expected files catches it on their values),
+  ;; by hand at a tag (bin/gate --oracle), on the executable of the checkout's key the last gate built (absent: no identity)
+  {:name oracle-go-jvm :mem-gib 10 :phase :oracle :chain java-oracle
+   :cmd "bin/oracle check \"$GATE_EXE -\" --jvm --timeout 900 --expected test/oracle/known-go-amd64-frozen.edn"
+   :hosts [:prog :frozen :jdk] :never-loads [arbace.j2g] :inputs [:lib-base "bin/oracle" "bin/lib/frozen.bash" "bin/lib/java26.bash" "test/oracle/"]
+   :env ["ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG" "ARBACE_ORACLE_EXPECTED"] :summary ["^== " 3]}
+  ;; the oracle tier's (by hand at a tag, bin/gate --oracle; RJS1 (A), the user 2026-12-01, doc/classes/REPR-JAVA-SUITE-SURVEY.md,
+  ;; "As built: option A"): repr/java's converted baseline compiled by the frozen jar's Java forms compiler and Clojure's suite run
+  ;; on it on the JVM against test/baseline-results.edn (until 2026-12-01 the full step repr-java's); on a pass it writes the
+  ;; record test/repr/java/suite-jvm.edn (the SHA-256 of expected/baseline.sha256 it ran on, the jar's pin, the JDK, the totals),
+  ;; which repr-java requires; on the javac tool of the checkout's key the last --full built (absent: no identity). The first
+  ;; record's run (2026-12-01, by hand under bin/heavy-lock, 12 test JVMs): 205 s, 5,337 CPU s, the tree's peak 13.4 GiB (a 2 s
+  ;; sampler; the store's ten passes as the full step, 12.0-16.1 GiB: :mem-gib stays 16)
+  {:name repr-java-suite-jvm :heavy true :mem-gib 16 :phase :oracle :chain java-oracle
    :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" REPR_JAVA_TEST_JOBS=\"$GATE_JOBS\" bin/repr-java check --suite"
    :hosts [:javac :frozen :stage0 :jdk] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"] :inputs [:tools :repr-java :suite]
-   :env ["GATE_TEST_JOBS" "ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG"] :summary ["TOTAL|regressions" 2]}
+   :env ["GATE_TEST_JOBS" "REPR_JAVA_JVM_OPTS" "ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG"]
+   :summary ["TOTAL|regressions|^suite-jvm:" 3]}
+  ;; repr/java's checks on javac's tool executable (JFS9 (a), JN5); its tree checks per corpus (GT5). Since 2026-12-01 no JVM
+  ;; (RJS1 (A)): the baseline and the samples converted, their forms against the expected ones, and the oracle tier's record of the
+  ;; JVM's suite run (repr-java-suite-jvm's test/repr/java/suite-jvm.edn) on exactly these forms, a stale one a failure (RJS2 (a));
+  ;; 70 s and 1.7 GiB by hand (2026-12-01) in place of 3-7 minutes and 16 GiB
+  {:name repr-java :mem-gib 3 :phase :full :chain java :start-after javac-tool :needs [javac-tool]
+   :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/repr-java check"
+   :hosts [:javac :stage0] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
+   :inputs [:tools :repr-java "test/baseline-results.edn" "test/oracle/frozen-jar.sha256"]
+   :summary ["^(baseline|java|module|suite-jvm):" 5]}
   {:name repr-java-roundtrip :heavy :inner :mem-gib 34 :phase :full :chain java :needs [javac-tool]
    :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/repr-java roundtrip --corpus {part} --text"
    :hosts [:javac-prog :stage0] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"] :inputs [:tools :repr-java-checks]
@@ -1236,14 +1309,18 @@
   ;; regenerated jdk/ with this chunked driver, 1,643 s)
   {:name jrt-convert :heavy true :mem-gib 14 :phase :full :chain java :needs [javac-tool]
    :cmd "env GOMEMLIMIT=28GiB REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/jrt-convert verify"
-   :hosts [:javac :stage0 :frozen :jdk] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"] :env ["ARBACE_FROZEN_JAVA_HOME" "FROZEN_CP" "FROZEN_TAG" "ARBACE_ORACLE_JAR" "ARBACE_ORACLE_TAG"]
+   ;; no :frozen, no :jdk since 2026-11-30: nothing of bin/jrt-convert runs a JVM since JN7 (its generators on javac's tool, its
+   ;; edge step on stage 0), and with the own platform (jdk/javac/platform.sha256's "# kind: own") it reads nothing of the JDK
+   ;; build tree or image (the generated sources' reference the own pack's, cacerts and CaseFolding.java the recorded copies of
+   ;; jdk/javac/platform-records/): bin/lib/frozen.bash and java26.bash are sourced by none of it
+   :hosts [:javac :stage0] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
    :inputs [:tools :repr-java "bin/javac-vendor" "bin/jrt-convert" "bin/jrt" "bin/lib/heavy.bash" "test/jrt/" "doc/go/java-surface.edn" "jdk/provenance.edn"
             ;; F9's UnixConstants generated by repr/c's preprocessor on C's own target (B2, 2026-11-15)
             "test/javac-platform/cppout.ae" "jdk/javac/platform-build.edn" "bin/lib/repr-c/sysroot.bash" "test/c/host/" "c/target/" "c/include/"]
    :summary ["^verify:|^jrt-convert:" 2]}
   {:name java-fixtures :mem-gib 2 :phase :full :chain java :needs [javac-tool]
    :cmd "env REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/clojure-tests --java-fixtures verify"
-   :hosts [:javac-prog :stage0 :jdk] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"] :env ["ARBACE_FROZEN_JAVA_HOME"]
+   :hosts [:javac-prog :stage0] :never-loads [arbace.j2g] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
    ;; arbace/lang/: bin/repr-java declarations reads the runtime's Java forms (javac's class path for the fixtures;
    ;; GT7's fix round's audit)
    :inputs [:tools :repr-java :suite "bin/javac-vendor" "test/java-fixtures/provenance.edn" "arbace/lang/"]
@@ -1436,10 +1513,10 @@
     ;; the cover (doc/GATE-DIET-SURVEY.md, "The cover and unit keys", GDS21): in a run where it runs whole, suite-aot-essential is covered: the whole compiled suite holds test/clojure/essential-aot.txt's namespaces and their controls
     :subsumes [suite-aot-essential]
    :cmd "env CLOJURE_TESTS_AOT_EXES=\"$GATE_CACHE/amd64\" REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/clojure-tests --aot -j \"$GATE_JOBS\""
-   :hosts [:gate :stage0 :jdk :javac-prog] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
+   :hosts [:gate :stage0 :javac-prog] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
    :inputs [:tools :suite :build :repr-java-checks "arbace/" "test/java-fixtures/provenance.edn" "bin/java-project" "test/java/project.ae"
             "overlay/jdk/javac/variants/SecuritySupport.ae" "overlay/jdk/javac/variants/JdkXmlConfig.ae" "jdk/javac/provenance.edn" "jdk/javac/edge.edn"]
-   :env ["GATE_TEST_JOBS" "ARBACE_FROZEN_JAVA_HOME" "CLOJURE_TESTS_JDK_EXTRA" "CLOJURE_TESTS_JDK_EXTRA_CHUNK"]
+   :env ["GATE_TEST_JOBS" "CLOJURE_TESTS_JDK_EXTRA" "CLOJURE_TESTS_JDK_EXTRA_CHUNK"]
    :summary ["TOTAL|regressions|^levels:" 3]}
   ;; CDR16 (a) (the user, 2026-11-23; doc/CLOJURE-DESIGN-REVIEW.md): the eval level's java.xml rows, test/clojure/jdk-extra/
   ;; namespaces.txt's, on the extended test executable (bin/clojure-tests --jdk-extra-build's, the one suite-aot compiles on:
@@ -1447,10 +1524,10 @@
   ;; suite-go, on the test build alone, skips them (test/clojure/jdk-extra/eval-plain.edn)
   {:name suite-go-xml :heavy :inner :mem-gib 24 :phase :full :chain go :needs [go-build javac-tool suite-aot]
    :cmd "env CLOJURE_TESTS_AOT_EXES=\"$GATE_CACHE/amd64\" REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/clojure-tests --jdk-extra-build && env CLOJURE_TESTS_GO=\"$GATE_TESTS\" CLOJURE_TESTS_GO_EXTRA=.tmp/clojure-tests/jdk-extra/eval-build/arbace-tests-extra bin/clojure-tests -j 2 $(grep -v '^#' test/clojure/jdk-extra/namespaces.txt)"
-   :hosts [:gate :prog :stage0 :jdk :javac-prog] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
+   :hosts [:gate :prog :stage0 :javac-prog] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256"]
    :inputs [:tools :suite :build :repr-java-checks "arbace/" "bin/java-project" "test/java/project.ae"
             "overlay/jdk/javac/variants/SecuritySupport.ae" "overlay/jdk/javac/variants/JdkXmlConfig.ae" "jdk/javac/provenance.edn" "jdk/javac/edge.edn"]
-   :env ["ARBACE_FROZEN_JAVA_HOME" "CLOJURE_TESTS_JDK_EXTRA_CHUNK"]
+   :env ["CLOJURE_TESTS_JDK_EXTRA_CHUNK"]
    :summary ["TOTAL|regressions|REGRESSION" 3]}
   ;; since 2026-11-10 (doc/go/BUILD.md, "Java sources by module") java-project's Java sources read by repr/java on
   ;; javac's tool (bin/java-project read), so javac-tool too
@@ -1471,7 +1548,8 @@
    :cmd "bin/java-project fetch --check && env ARBACE_PROGRAM_BASE=\"$GATE_CACHE/amd64\" REPR_JAVA_EXE=\"$GATE_JAVAC\" bin/arbace-go --build-program --check {part}"
    :parts [{:part callback} {:part classpath} {:part hello-clojure} {:part hello-go :mem-gib 12} {:part hello-java}
            {:part java-project} {:part junit4} {:part mixed :mem-gib 46} {:part outside} {:part properties} {:part reflect-meta}
-           {:part refusals} {:part resources} {:part scan} {:part services} {:part bad-go :mem-gib 12}]
+           {:part refusals} {:part resources} {:part scan} {:part services} {:part split-proxy} {:part split-scc} {:part file-lock} {:part locations} {:part prune} {:part spi-legacy}
+           {:part edt :mem-gib 34} {:part beans :mem-gib 34} {:part bad-go :mem-gib 12} {:part bad-location :mem-gib 12}]
    :hosts [:gate :stage0 :go :javac-prog] :pins ["jdk/javac/platform.sha256" "jdk/javac/ct-sym.sha256" "test/java/project/maven-pins.edn"]
    :inputs [:tools :build :repr-java-checks "test/programs/" "test/programs-fail/" "tamago/goroot/" "tools/godump/" "bin/repr-clojure" "jdk/ocaml/" "bin/java-project" "test/java/project.ae"]
    :summary ["^arbace-go --build-program --check:|FAIL|warning" 4]}
@@ -1519,7 +1597,7 @@
   ;; since); 12 x 1.1 + 0.5 holds it (test/gate/lanes-test.bash's mem-check); the next clean run's record lets it come down
   {:name goi :mem-gib 12 :phase :full :chain repr-go :needs [go-build]
    :cmd "bin/goi annotations && env GOI_RUN_EXE=\"$GATE_EXE\" bin/goi test --gc"
-   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"] :inputs [:lib-tools :tools :goi :repr-go "bin/lib/limit.bash"]
+   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.split arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"] :inputs [:lib-tools :tools :goi :repr-go "bin/lib/limit.bash"]
    :summary ["^goi |FAIL|regression" 3]}
   ;; GT8 (the tools' lists): goi's check apart from the annotations and the checker's tests, one part (the record's
   ;; programs: run, directory and errorcheck alike, test/goi/check-linux-amd64.edn), rotated by bin/goi check --list;
@@ -1530,7 +1608,7 @@
     :subsumes [goi-check]
    :cmd "env GOI_RUN_EXE=\"$GATE_EXE\" bin/goi check --jobs 8"
    :audit-cmd "env GOI_RUN_EXE=\"$GATE_EXE\" bin/goi check --essential --jobs 8"
-   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"] :inputs [:lib-tools :tools :goi :repr-go "bin/lib/limit.bash"]
+   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.split arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"] :inputs [:lib-tools :tools :goi :repr-go "bin/lib/limit.bash"]
    :parts [{:part linux-amd64}]
    :rotate {:only "--list {list}" :universe "test/goi/check-linux-amd64.edn" :id-re "^\\s*\\[\"([^\"]+)\"" :subset "test/goi/subsets.edn"
             :always ["helloworld.go" "append1.go" "typeparam/dedup.go"] :failed-re "^   failing: (.+)$"}
@@ -1543,7 +1621,7 @@
     :subsumes [goi-aot-essential]
    :cmd "env ${GATE_AUDITED:+GODEBUG=asyncpreemptoff=1} ARBACE_HOST_EXE=\"$GATE_EXE\" bin/goi check --aot --jobs 8"
    :audit-cmd "env ${GATE_AUDITED:+GODEBUG=asyncpreemptoff=1} ARBACE_HOST_EXE=\"$GATE_EXE\" bin/goi check --aot --essential --jobs 8"
-   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"]
+   :hosts [:prog :stage0 :go] :never-loads [arbace.j2g.access arbace.j2g.checks arbace.j2g.code arbace.j2g.decls arbace.j2g.dyn arbace.j2g.dyncf arbace.j2g.edge arbace.j2g.embed arbace.j2g.fromfn arbace.j2g.jrt arbace.j2g.jvm arbace.j2g.main arbace.j2g.model arbace.j2g.names arbace.j2g.out arbace.j2g.reach arbace.j2g.split arbace.j2g.start arbace.j2g.vh arbace.j2g.world] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"]
    :inputs [:lib-tools :tools :goi :repr-go :build "bin/lib/limit.bash"]
    :parts [{:part linux-amd64}]
    :rotate {:only "--list {list}" :universe "test/goi/check-aot-linux-amd64.edn" :id-re "^\\s*\\[\"([^\"]+)\""
@@ -1712,7 +1790,7 @@
             :subset "test/c/corpora.edn" :subset-key :subset-roundtrip :always ["benchmarksgame/fannkuchredux.c" "benchmarksgame/fasta-8.c"]
             :failed-re "^FAIL ([^[:cntrl:]]+)[[:cntrl:]].*$"}}
   ;; ---- C++ (CX10 with CX8, CX9; GT9): the runtime's build, the essential chain (about 1.5 min warm), the chain cpp-full at night
-  {:name cpp-runtime :mem-gib 8 :phase :build :kind :build
+  {:name cpp-runtime :mem-gib 11 :phase :build :kind :build
    ;; cpp-key (2026-11-25): runtime-ci alone, which builds the runtime only when it is not at the checkout's key (bin/cppi runtime_key:
    ;; its data, pins and steps, the tools' host and the namespaces its last build loaded) and says which inputs moved; until then
    ;; runtime-build ran first, unconditionally: 128-163 min in each gate that needed the step, the key unmoved (5005e8505's two runs)
@@ -1802,7 +1880,9 @@
    ;; control's two files :always; preprocess (20 s) and dg-error (seconds) run whole
    ;; the 11-20 audit: dg-error dropped, "no record yet (CP247 (a) ...); skipped": a pass that judged nothing (it comes back with its record)
    :parts [{:part preprocess :mem-gib 1}
-           {:part dg-error-own :cmd "bin/repr-cpp dg --corpus dg-error --front native"
+           ;; cpp-int3-1129: --front native's read at GOMEMLIMIT 2500MiB (bin/lib/repr-cpp/dg): the whole own run's peak 7.2 GB at 6
+           ;; threads (6.9 GB at 1500MiB), the part's 4 threads under it
+           {:part dg-error-own :mem-gib 7 :cmd "bin/repr-cpp dg --corpus dg-error --front native"
             :rotate {:only "--only {list}" :universe "test/cpp/check-dg-linux-amd64.edn" :id-re "^\\[\"([^\"]+)\" :(?:pass|fail) "
                      :subset "test/cpp/subsets.edn" :subset-key :subset-dg :always ["gxx-dg/DRs/dr1423.C" "gxx-dg/DRs/dr2082.C"]
                      :failed-re "^FAIL (gxx-dg/[^ ]+) .*$"}}
@@ -2023,7 +2103,10 @@
    :rotate {:only "--only-list {list}" :universe "test/ocaml/check-oi.edn" :subset "test/ocaml/subsets.edn" :subset-key :subset-oi
             :always ["effects/cmphash" "effects/evenodd"]
             :id-re "^\\s*\\[\"([^\"]+)\"" :failed-re "^FAILING ([^ :]+):.*$"}}
-  {:name oi-aot :mem-gib 4 :phase :full :chain ocaml-full :needs [oi-check]
+  ;; pregate-1130: 20 GiB (was 12): oc-speed-1129's memory watcher lets a compiler-libs program's limit follow its live heap (tool-ocamldoc/t01
+  ;; peaks near 11 GB, ast-invariants/test 5.8 GB); its record run of the 120 heaviest rows passed with O2J_JOBS 3 under 14 GiB (a 17.5 GiB
+  ;; cap), so 4 jobs about 23 GiB: the step's cap at 125%; :heavy (GTS227 (a): 16 GiB or more is lane 1, the planner refuses it without)
+  {:name oi-aot :mem-gib 20 :heavy true :phase :full :chain ocaml-full :needs [oi-check]
    :cmd "env O2J_JOBS=4 bin/oi check --aot"
    :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/ocaml/corpora.edn"]
    :inputs [:lib-base :lib-tools :tools :ocaml :ocaml-run :ocaml-aot]
@@ -2031,9 +2114,11 @@
    :env ["O2J_GOMEMLIMIT" "O2J_GOGC"]
    :parts [{:part run}]
    :summary ["^o2j: [0-9]+ programs|pass, [0-9]+ failing|FAILING|CHANGED|GONE|control" 6]
-   :rotate {:only "--only-list {list}" :universe "test/ocaml/check-aot.edn" :subset "test/ocaml/subsets.edn"
+   ;; oc-speed-1129 (the user, 2026-11-29): :weekly-aot's programs (CPU caps of hours) in no night's list, the weekly tier's alone
+   :rotate {:only "--only-list {list}" :universe "test/ocaml/check-aot.edn" :subset "test/ocaml/subsets.edn" :weekly-key :weekly-aot
             :id-re "^\\s*\\[\"([^\"]+)\"" :failed-re "^FAILING ([^ :]+):.*$"}}
-  {:name oi-suite-aot :mem-gib 4 :phase :full :chain ocaml-full :needs [oi-check]
+  ;; pregate-1130: 6 GiB (was 4): the suite's regression (parsetree/test's limit following its live heap) ran under 5 GiB
+  {:name oi-suite-aot :mem-gib 6 :phase :full :chain ocaml-full :needs [oi-check]
    :cmd "env O2J_JOBS=4 bin/oi suite check --aot"
    :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/ocaml/corpora.edn"]
    :inputs [:lib-base :lib-tools :tools :ocaml :ocaml-run :ocaml-aot]
@@ -2041,7 +2126,8 @@
    :env ["O2J_GOMEMLIMIT" "O2J_GOGC"]
    :parts [{:part suite}]
    :summary ["^o2j: [0-9]+ programs|pass, [0-9]+ failing|FAILING|CHANGED|GONE|control" 6]
-   :rotate {:only "--only-list {list}" :universe "test/ocaml/check-suite-aot.edn" :subset "test/ocaml/subsets.edn"
+   ;; oc-speed-1129: :weekly-aot's programs (CPU caps of hours) in no night's list, the weekly tier's alone
+   :rotate {:only "--only-list {list}" :universe "test/ocaml/check-suite-aot.edn" :subset "test/ocaml/subsets.edn" :weekly-key :weekly-aot
             :id-re "^\\s*\\[\"([^\"]+)\"" :failed-re "^FAILING ([^ :]+):.*$"}}
   ;; OC181 (a): the judges' own tests on fixtures, no toolchain (bin/oi judges-test --fixtures); the dumps' determinism and the expect
   ;; action, the toolchain's, in the oracle tier's ocaml-oracle (judges-test --oracle)
@@ -2880,6 +2966,121 @@
            {:part mutants :pins ["test/python/records/python-pydump-mutants-lex.sha256" "test/python/records/python-pydump-mutants-parse.sha256"]}
            {:part outcomes}]
    :summary ["^verify|^records|FAIL|control" 12]}
+  ;; ---- riscv64 (RV0-RV8; doc/asm/RISCV64-SURVEY.md §11.4, "As built: RV5 and RV6 closed", "As built: RV9"): spliced into
+  ;; test/gate/steps.edn at RV9 (RVS2 (a)). On stage 0 and TamaGo's go (rvgo's and rv64i's light drivers, the Go programs rv64i runs),
+  ;; no assembler, linker, TableGen or emulator of the host (RVS6 (a)): every judge the test's own (its stated encodings and errors, its
+  ;; CHECK lines, Go's testdata's, a program's stated verdict, the generator's computed expectations, the .out files and gc's amd64
+  ;; runs, the amd64 builds' native runs of Go's tools). Measured 2026-12-07 on stage 0 by hand, one at a time (wall, peak RSS of the
+  ;; script's tree): roundtrip 42 s 1.0 GiB, encode-check 18 s 1.0 GiB, relax-check 14 s 0.9 GiB, go-encode-check 3 s 0.9 GiB,
+  ;; object-verdict --only the essential list 79 s, lld-check 31 s 1.5 GiB, go-std-check 61 s 0.6 GiB (rvgo warm); decode-check 60 s
+  ;; 1.4 GiB, decode-cross 54 s 1.4 GiB, go-decode-check 15 s 0.9 GiB, table check 48 s 1.8 GiB, the whole object verdict 8 min 2.1
+  ;; GiB; rv64i's in "As built: RV9"
+  ;; essential (RVS45 (a), RVS41 (a), RVS70 (b)): the round trip, the encodings and errors (RV3's object-level rows judged by the object
+  ;; assembler), the branch relaxation and Go's riscv64 testdata, each with its controls; lld-check and go-std-check in --full
+  ;; (asm-riscv64-link), so that the chain stays under :chain-s 120
+  {:name asm-riscv64-essential :mem-gib 2 :phase :essential :chain asm-riscv64-essential :essential-when-changed :asm-riscv64
+   :cmd "bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 roundtrip && bin/repr-asm --arch riscv64 encode-check && bin/repr-asm --arch riscv64 relax-check && bin/repr-asm --arch riscv64 go-encode-check"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn" "seed/goroot.sha256"]
+   :inputs [:lib-tools :tools :asm :rvgo]
+   :summary ["^repr-asm|^control|^_control|^FAIL" 20]}
+  ;; the object verdict's essential list (test/asm/essential-objverdict-riscv64.txt, the controls' files among its 19; judged on what it
+  ;; ran), a chain of its own beside (79 s): RVS70's aim, each essential chain under :chain-s
+  {:name asm-riscv64-obj-essential :mem-gib 2 :phase :essential :chain asm-riscv64-obj-essential :essential-when-changed :asm-riscv64
+   :cmd "bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 object-verdict --only test/asm/essential-objverdict-riscv64.txt"
+   :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn"]
+   :inputs [:lib-tools :tools :asm]
+   :summary ["^repr-asm object-verdict|^control|^FAIL" 10]}
+  ;; rv64i (RV7; RVS49 (a), RVS50 (a), RVS56 (a)): its check (the hand-written programs, the FP programs and the Linux programs on both
+  ;; routes, the forms check, the controls), its FP vectors (fp-check --no-programs: its programs are the check's), the Linux layer's
+  ;; numbers and programs (the controls' timeout cut to 5 s), each with its controls
+  {:name rv64i-essential :mem-gib 2 :phase :essential :chain rv64i-essential :essential-when-changed :asm-riscv64
+   :cmd "bin/repr-asm corpus ensure && bin/rv64i check && bin/rv64i fp-check --no-programs && RV64I_CONTROL_TIMEOUT=5 bin/rv64i linux-check"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn" "seed/goroot.sha256" "test/c/corpora.edn"]
+   :inputs [:lib-tools :tools :asm :rv64i]
+   :summary ["^rv64i check: (ok|coverage)|^rv64i fp-check: passed|^rv64i linux|^control|^FAIL" 12]}
+  ;; the synthetic programs (RV7; RVS58 (a), RVS61 (a)): the 19 programs written, their digests, the model's audit, the static proofs,
+  ;; each run on rv64i from its forms and its bytes, and assembled with +relax and linked relaxed and with --no-relax, the controls
+  {:name rv64i-synth-essential :mem-gib 2 :phase :essential :chain rv64i-synth-essential :essential-when-changed :asm-riscv64
+   :cmd "bin/rv64i synth .tmp/rv64i/synth-gate --run"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn"]
+   :inputs [:lib-tools :tools :asm :rv64i]
+   :summary ["^rv64i synth: [0-9]+ runs|^rv64i synth: passed|^rv64i synth control|^FAIL" 12]}
+  ;; Go on rv64i (RV8; RVS56 (a), RVS69 (a)): the Go programs and gofmt's runs on rv64i (rv64i-go-essential); the tools' and the
+  ;; $GOROOT/test programs' builds held to their pins and the wants to the native runs, no rv64i (rv64i-go-native)
+  {:name rv64i-go-essential :mem-gib 2 :phase :essential :chain rv64i-go-essential :essential-when-changed :asm-riscv64
+   :cmd "RV64I_CONTROL_TIMEOUT=5 bin/rv64i go-check && bin/rv64i go-check --tools gofmt"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["seed/goroot.sha256"]
+   :inputs [:lib-tools :tools :rv64i "test/asm/rv64i-go/" "test/asm/controls-rv64i-go.txt" "test/asm/controls-rv64i-go-tools.txt"
+            "test/asm/rv64i-go-results-riscv64.edn"]
+   :summary ["^rv64i go-check: [0-9]+ of|^rv64i go-check: ok|^control|^FAIL" 8]}
+  {:name rv64i-go-native :mem-gib 2 :phase :essential :chain rv64i-go-native :essential-when-changed :asm-riscv64
+   :cmd "bin/rv64i go-check --tools --native-only && bin/rv64i goroot-check --build-only --verify"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"]
+   :inputs [:lib-tools :tools :rv64i "test/asm/rv64i-go/" "test/asm/rv64i-goroot/" "test/asm/controls-rv64i-go-tools.txt"
+            "test/goi/check-linux-amd64.edn"]
+   :summary ["^rv64i go-check: [0-9]+ of|^rv64i goroot-check|^control|^FAIL" 8]}
+  ;; ---- riscv64: --full, the chain asm-riscv64-full
+  ;; the decoder and printer (RV4): MC/Disassembler/RISCV by its CHECK lines and MC/RISCV's stated encodings decoded, its
+  ;; cross-check against Go's riscv64asm and riscv64asm's own check (RVS8 (a), RVS41 (a))
+  {:name asm-riscv64-decode :mem-gib 2 :phase :full :chain asm-riscv64-full
+   :cmd "bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 decode-check && bin/repr-asm --arch riscv64 decode-cross && bin/repr-asm --arch riscv64 go-decode-check"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn" "seed/goroot.sha256"]
+   :inputs [:lib-tools :tools :asm :rvgo]
+   :summary ["^repr-asm|^control|^FAIL" 12]}
+  ;; RVS70 (b): RV6's links (lld's riscv tests whole, 31 s) and the runtime's assembly by Go's assembler (61 s), out of the essential step
+  {:name asm-riscv64-link :mem-gib 2 :phase :full :chain asm-riscv64-full
+   :cmd "bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 lld-check && bin/repr-asm --arch riscv64 go-std-check"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn" "seed/goroot.sha256"]
+   :inputs [:lib-tools :tools :asm :rvgo]
+   :summary ["^repr-asm|^control|^_control|^FAIL" 12]}
+  ;; the object verdict whole (RV5; RVS45 (a)): every MC/RISCV object test by its CHECK lines, 7 to 8 minutes, 2.1 GiB
+  {:name asm-riscv64-objverdict :mem-gib 3 :phase :full :chain asm-riscv64-full :needs [asm-riscv64-decode] :subsumes [asm-riscv64-obj-essential]
+   :cmd "bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 object-verdict"
+   :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn"]
+   :inputs [:lib-tools :tools :asm]
+   :summary ["^repr-asm object-verdict|^control|^FAIL" 10]}
+  ;; the print level from the forms (RVS107 (a), RVS128: the user, 2026-12-07, the :full tier beside decode-check): MC/RISCV's CHECK texts
+  ;; read into forms, printed back, read again and assembled to the stated encodings, and the fixup, .insn and reloc-text rows judged by
+  ;; their printed spelling, against test/asm/print-results-riscv64.edn by case, with its controls (test/asm/controls-print-riscv64.txt,
+  ;; each must differ); measured 2026-12-07 on stage 0 by hand: 4 min 57 s, 1.8 GiB ("As built: RVS127 and RVS128")
+  {:name asm-riscv64-print :mem-gib 3 :phase :full :chain asm-riscv64-full
+   :cmd "bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 print-check"
+   :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn"]
+   :inputs [:lib-tools :tools :asm]
+   :summary ["^repr-asm print-check|^control|^FAIL" 12]}
+  ;; the table (RV2): asm/riscv64/table.edn generated again from the pinned .td records and compared byte for byte
+  {:name asm-riscv64-table :mem-gib 3 :phase :full :chain asm-riscv64-full :needs [asm-riscv64-decode]
+   :cmd "bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 table check"
+   :hosts [:stage0] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn"]
+   :inputs [:lib-tools :tools :asm]
+   :summary ["^repr-asm|^FAIL" 4]}
+  ;; rv64i in --full (RVS49 (a), RVS50 (a)): its generated decoder against RV4's over 77,191 words (with its control), the decode table
+  ;; made again and compared, the whole fp-check (the vectors and the FP programs on both routes, with their control programs)
+  {:name rv64i-check :mem-gib 2 :phase :full :chain asm-riscv64-full
+   :cmd "bin/repr-asm corpus ensure && bin/rv64i decode-check && bin/rv64i gen-check && bin/rv64i fp-check"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn"]
+   :inputs [:lib-tools :tools :asm :rv64i]
+   :summary ["^rv64i|^control|^FAIL" 10]}
+  ;; Go on rv64i, weekly (RVS69 (a)): the tools' builds held to their pins, vet's and compile's runs on rv64i, and goi's $GOROOT/test
+  ;; corpus built (held to test/asm/rv64i-goroot/built.sha256) and run on rv64i against its record, with the go programs and gofmt
+  ;; again: every case of rv64i-go-essential and rv64i-go-native (:subsumes; RVS67 (a): the 11 programs over or near the budget named
+  ;; :speed in test/asm/rv64i-goroot/known.edn and not run)
+  {:name rv64i-goroot :mem-gib 2 :phase :weekly :chain rv64i-weekly :subsumes [rv64i-go-essential rv64i-go-native]
+   :cmd "bin/rv64i goroot-check --build-only --verify && bin/rv64i goroot-check --jobs 6 && RV64I_CONTROL_TIMEOUT=5 bin/rv64i go-check && bin/rv64i go-check --tools"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["seed/goroot.sha256" "seed/goroot-test.sha256"]
+   :inputs [:lib-tools :tools :rv64i "test/asm/rv64i-go/" "test/asm/rv64i-goroot/" "test/asm/controls-rv64i-go.txt"
+            "test/asm/controls-rv64i-go-tools.txt" "test/asm/divergences-rv64i-goroot.edn" "test/asm/rv64i-goroot-results-riscv64.edn"
+            "test/asm/rv64i-go-results-riscv64.edn" "test/goi/check-linux-amd64.edn"]
+   :summary ["^rv64i goroot-check|^rv64i go-check: [0-9]+ of|^rv64i go-check: ok|^control|^FAIL" 12]}
+  ;; the torture packs (RV7, RVS12 (a); agent rv7-torture's records, merged at RV9): the packs held to their pins, every unit assembled
+  ;; and each program linked by Arbace (6,278 of 6,332 at c36c2d970), each executable run on rv64i (6,183 of 6,278 exit 0), against
+  ;; test/asm/rv64i/torture-{aot,run}-results.edn and their classes, the controls of test/asm/rv64i/controls-torture.txt; weekly until the
+  ;; torture line measures it (its tier and rotation are its own to set)
+  {:name rv64i-torture :mem-gib 2 :phase :weekly :chain rv64i-torture
+   :cmd "bin/rv64i-torture verify && bin/rv64i-torture check && bin/rv64i-torture run"
+   :hosts [:stage0 :go] :never-loads [arbace.j2g] :pins ["test/asm/corpora.edn"]
+   :inputs [:lib-tools :tools :asm :rv64i "bin/rv64i-torture" "bin/lib/rv64i-torture/"]
+   :summary ["^rv64i-torture|^control|^FAIL" 10]}
   ;;@ steps (GT9: a crop's steps spliced above this line, gate.crops splice: test/gate/crops/*.edn)
   ]
 
@@ -2909,11 +3110,12 @@
          :asm-arm64 [asm-arm64-essential a64i-essential a64i-go-tools a64i-go-compile a64i-goroot a64i-check asm-arm64-table asm-arm64-table-oracle asm-arm64-object-oracle]
          :wasm [wasm-essential wasm-roundtrip wasm-wast wai-check wai-go wai-aot wai-go-aot wai-js]
          :python [pyi-aot-runtime python-read-essential pyi-essential pyi-runtime-tables pyi-aot-essential pyi-c2j pyi-check-aot pyi-runtime-textsig pyi-wheels pyi-runtime python-roundtrip-oracle pyi-oracle python-front python-native python-records-verify]
+         :asm-riscv64 [asm-riscv64-essential asm-riscv64-obj-essential rv64i-essential rv64i-synth-essential rv64i-go-essential rv64i-go-native asm-riscv64-decode asm-riscv64-link asm-riscv64-objverdict asm-riscv64-print asm-riscv64-table rv64i-check rv64i-goroot rv64i-torture]
          ;;@ crops (GT9: a crop's entry spliced above this line)
          }
  ;; GT8's budgets (the user, 2026-11-03), seconds, for :crops crops: the essential gate's wall (a merge), the nightly run
  ;; (bin/gate --full: serial), the clean run (bin/gate --full --clean: every part, audited)
- :budgets {:crops 11.5 :essential-s 900 :nightly-s 21600 :clean-s 86400
+ :budgets {:crops 12.0 :essential-s 900 :nightly-s 21600 :clean-s 86400
            ;; GT9 (doc/GATE-SURVEY.md, "GT9: the crops' gate", GTS210-GTS223 decided (a), "As built: GT9 (write-ahead)"): the seven
            ;; crops beyond the four, each a key of :crops once it has a step (bin/gate --costs knows them); their weights in a share
            ;; (GT9.1, LLS17: LLVM IR half a share, carved from C++'s and Rust's; the others 1; the four and the seven sum to :crops);
@@ -2923,8 +3125,9 @@
            ;; AX10 (the user, 2026-11-10; AXS16 (a), ARS15): the two assembly crops half a share each, one share between them (:crops 11)
            ;; WAS23 (a) (the user, 2026-11-13): WebAssembly half a share, as LLVM IR's and the asm crops' (:crops 11.5; B1's revisit, 2026-11-16:
            ;; the crop spliced at B1 without its budget entry, bin/gate --costs's "unknown crop :wasm")
-           :new-crops [:cpp :llvm :ocaml :scheme :haskell :rust :python :asm-amd64 :asm-arm64 :wasm]
-           :shares {:cpp 0.75 :rust 0.75 :llvm 0.5 :asm-amd64 0.5 :asm-arm64 0.5 :wasm 0.5}
+           ;; RV9 (RVS19 (a), 2026-12-07): riscv64's assembly half a share, as the other assembly crops' (:crops 12)
+           :new-crops [:cpp :llvm :ocaml :scheme :haskell :rust :python :asm-amd64 :asm-arm64 :wasm :asm-riscv64]
+           :shares {:cpp 0.75 :rust 0.75 :llvm 0.5 :asm-amd64 0.5 :asm-arm64 0.5 :wasm 0.5 :asm-riscv64 0.5}
            :chain-s 120 :chain-s-by {:llvm 60} :essential-mem-gib 3
            ;; CP381 (a) (the user, 2026-11-12): C++'s cpp-check-essential reads the samples' nodes cold at 3.18 GB (gf-cpp): 5 GiB
            :essential-mem-gib-by {:cpp 5}}
@@ -2959,6 +3162,9 @@
               "go/arbace/emu.ae" "go/arbace/emu/" "test/gate/crops/asm.edn"]
   :asm-arm64 ["bin/repr-asm" "arbace/repr/asm.ae" "arbace/repr/asm/" "arbace/asm/" "asm/" "test/asm/" "bin/a64i" "go/arbace/a64i.ae"
               "go/arbace/a64i/" "go/arbace/emu.ae" "go/arbace/emu/" "test/gate/crops/asm.edn"]
+  ;; RV9: riscv64's, with rv64i's scripts and forms and the Go side's driver
+  :asm-riscv64 ["bin/repr-asm" "arbace/repr/asm.ae" "arbace/repr/asm/" "arbace/asm/" "asm/" "test/asm/" "bin/rv64i" "bin/lib/rv64i/"
+                "go/arbace/rv64i.ae" "go/arbace/rv64i/" "go/arbace/emu.ae" "go/arbace/emu/" "test/asm/rvgo-driver/" "test/gate/crops/asm.edn"]
   ;; (Python's, for its fragment's steps when they are spliced)
   ;; (Python's, its fragments' steps spliced by queue 317's way (queue 428): pyi's scripts, front end, runtime and its lazy modules' Go
   ;; forms, the C library's build and node programs, the tools, the fragments)
@@ -3026,6 +3232,10 @@
   :qemu-aarch64 [[:require "${REPR_ASM_RUNNER:-qemu-aarch64}"] [:version "${REPR_ASM_RUNNER:-qemu-aarch64}" "--version"]
                  [:exe "${REPR_ASM_RUNNER:-qemu-aarch64}"]]
   :python [[:require "python3"] [:version "python3" "--version"] [:exe "python3"] [:file "/usr/lib/libpython3.*.so.1.0"]]
+  ;; JO4 (JDO7 (a), the user 2026-12-02; doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4"): jdk26u's tree, the one JO1's resolver
+  ;; finds (bin/jdk26u path: $JDK, /root/jdk26u at the pin, the fetched tree), by its commit and tree id; none where no tree
+  ;; resolves, so that the oracle tier's steps that read it and run no JDK (java-sources-oracle) are absent there, not failed
+  :jdk26u [[:require-dir "bin/jdk26u" "path"] [:lines "git" "-C" "{dir}" "rev-parse" "HEAD" "HEAD^{tree}"]]
   ;; B1 (the user, 2026-11-15, with ARS94 (a) and ARS96 (a)): an arm64 CPU, not a toolchain. Its identity is none on another CPU
   ;; (bin/gate's gate_host_id: :arch against uname -m), and a step on it is then absent in every phase (gate.plan's cpu-hosts: no
   ;; key, no run, no failure, never a pass), as the oracle tier's steps are where their toolchain is not: the steps whose reference
@@ -3045,7 +3255,8 @@
   [:rust "rust-src and rustc-dev's apks (tools/rsdump/apks.sha256), the crates and the UI tarball" "bin/repr-rust pins check"] ; gt9v-rust (on rust-re5)
   [:python "CPython 3.14.10 (tools/pydump/PYTHON_VERSION), the tarball, the site-packages apks and pyperformance" "bin/repr-python pins --check"]
   [:asm-amd64 "the assembly corpora's tarballs (test/asm/corpora.edn: musl 1.2.6, llvm-project 23.1.5, gcc 15.2.0)" "bin/repr-asm corpus check"]
-  [:asm-arm64 "the assembly corpora's tarballs (test/asm/corpora.edn, shared with x86-64)" "bin/repr-asm corpus check"]]
+  [:asm-arm64 "the assembly corpora's tarballs (test/asm/corpora.edn, shared with x86-64)" "bin/repr-asm corpus check"]
+  [:asm-riscv64 "the assembly corpora's tarballs (test/asm/corpora.edn, shared with x86-64 and arm64)" "bin/repr-asm corpus check"]]
 
  ;; GTS218 (a): each new crop's check step names its negative control before it is gated: STEP "FILE" (the control's record, judged
  ;; by the family's own judge, which the step's run reads: FILE among the step's inputs), or STEP {:waived "WHY"} (a check that
@@ -3221,5 +3432,19 @@
   python-front "bin/pyi"
   python-native "test/python/controls-read.edn"
   python-records-verify {:waived "the verifies' own crossed pairs (one file's live dump, or one outcome's live run, against another's record, which must differ: control passed or the verify fails; tools/pydump/records.bash)"}
+  asm-riscv64-essential ["test/asm/controls-riscv64.txt" "test/asm/controls-encode-riscv64.txt" {:waived "relax-check's control is in the verb: the relaxation's targets with Zca taken away (_control/relax-no-c) must differ"} "test/asm/controls-goasm-riscv64.txt"]
+  asm-riscv64-obj-essential "test/asm/controls-objverdict-riscv64.txt"
+  rv64i-essential ["test/asm/rv64i/controls.txt" {:waived "fp-check's controls are in the verb: one vector's expected result and one's flags altered (-control result, -control flag) must fail"} "test/asm/controls-rv64i-linux.txt"]
+  rv64i-synth-essential "test/asm/controls-rv64i-synth.txt"
+  rv64i-go-essential ["test/asm/controls-rv64i-go.txt" "test/asm/controls-rv64i-go-tools.txt"]
+  rv64i-go-native ["test/asm/controls-rv64i-go-tools.txt" {:waived "goroot-check --build-only --verify's control is in the verb: goroot-5, test/asm/rv64i-goroot/built.sha256 with one digest changed, must differ from the builds"}]
+  asm-riscv64-link ["test/asm/controls-lld-riscv64.txt" {:waived "go-std-check's control is in the verb: the runtime's object assembled again against Go's math object must differ (doc/asm/RISCV64-SURVEY.md, RV3's Go side)"}]
+  rv64i-check [{:waived "decode-check's control is in the verb: each word judged against the next word's answer must differ"} {:waived "a generation compared with the committed table byte for byte (go/arbace/rv64i/dectab.ae): no case to cross"} {:waived "fp-check's controls are in the verb: a vector's result and flags altered, and two control programs made from fp-cvt-int and fp-fma-s, must fail"}]
+  rv64i-torture "test/asm/rv64i/controls-torture.txt"
+  rv64i-goroot ["test/asm/rv64i-goroot/controls.txt" "test/asm/controls-rv64i-go.txt" "test/asm/controls-rv64i-go-tools.txt"]
+  asm-riscv64-decode ["test/asm/controls-decode-riscv64.txt" {:waived "decode-cross's control is in the verb: one case's Go text held to another's must differ"} "test/asm/controls-rv64asm-riscv64.txt"]
+  asm-riscv64-objverdict "test/asm/controls-objverdict-riscv64.txt"
+  asm-riscv64-print "test/asm/controls-print-riscv64.txt"
+  asm-riscv64-table {:waived "a generation compared with the committed table byte for byte (asm/riscv64/table.edn): no case to cross"}
   ;;@ controls (GT9: a crop's controls spliced above this line)
   }}

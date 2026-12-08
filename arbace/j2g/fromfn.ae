@@ -17,6 +17,13 @@
 
 (defn- tag [sym type] (with-meta sym {:tag type}))
 
+(def ^:dynamic *pkg*
+  "The package of the j2g_fromfn.go written: lang, or a split program's package (names/program-pkg?) for its own
+  functional interfaces, which lang's Go cannot name."
+  :lang)
+
+(defn- lang-sym [s] (if (= *pkg* :lang) (symbol s) (symbol "lang" s)))
+
 (def ^:private casts
   "Reflector.coerceAdapterReturn: a primitive result by RT's casts (boolean by truth)."
   {"Z" "booleanCast" "J" "longCast" "D" "doubleCast" "I" "intCast" "S" "shortCast" "B" "byteCast"
@@ -59,21 +66,21 @@
 
 (defn- result [r d]
   (cond
-    (casts d) (list (m/class-sym :lang "arbace/lang/RT" (str "_" (nm/method-base (casts d) (str "(Ljava/lang/Object;)" d)))) r)
+    (casts d) (list (m/class-sym *pkg* "arbace/lang/RT" (str "_" (nm/method-base (casts d) (str "(Ljava/lang/Object;)" d)))) r)
     (= "C" d) (list 'fromFnChar r)
     (= "Ljava/lang/Object;" d) r
     ;; checked against the array class of the return type, as dyn's results are (it was the
     ;; result's own class, through the generic NN, which Go cannot instantiate on an any, and
     ;; with the call written twice; amendment JB3)
-    (t/array? d) (m/array-test :lang :cast r d
+    (t/array? d) (m/array-test *pkg* :cast r d
                                (let [e (t/elem-type d)]
                                  (when-not (t/prim? e)
                                    (loop [e e n 0] (if (t/array? e) (recur (t/elem-type e) (inc n))
                                                      (nth (iterate #(list '.ArrayClass %) (if (t/prim? e)
                                                                                            (symbol (str "jrt/Prim_" (t/prim-desc->name e)))
-                                                                                           (m/class-sym :lang (t/desc->internal e) "_class")))
+                                                                                           (m/class-sym *pkg* (t/desc->internal e) "_class")))
                                                           n))))))
-    :else (list (m/class-sym :lang (t/desc->internal d) "_Cast") r)))
+    :else (list (m/class-sym *pkg* (t/desc->internal d) "_Cast") r)))
 
 (defn set-form
   "The statement setting FromFn of functional interface fi (in the init function)."
@@ -81,17 +88,17 @@
   (let [sam (a/find-sam fi)
         [ps r] (t/parse-method-desc (:desc sam))
         pn (vec (for [i (range (count ps))] (symbol (str "p" i))))
-        call (list '.ApplyTo_ISeq__O 'f (list 'RT_Seq_O__ISeq (apply list 'jrt/RefArrayOf 'jrt/Object_class (map box pn ps))))
-        fnf (list 'fn (cond-> (vec (map #(tag %1 (m/go-type :lang %2)) pn ps))
-                        (not= "V" r) (vary-meta assoc :tag (m/go-type :lang r)))
+        call (list '.ApplyTo_ISeq__O 'f (list (lang-sym "RT_Seq_O__ISeq") (apply list 'jrt/RefArrayOf 'jrt/Object_class (map box pn ps))))
+        fnf (list 'fn (cond-> (vec (map #(tag %1 (m/go-type *pkg* %2)) pn ps))
+                        (not= "V" r) (vary-meta assoc :tag (m/go-type *pkg* r)))
                   (if (= "V" r) call (list 'return (result call r))))]
-    (list 'set! (list '.-FromFn (list '.Info (m/class-sym :lang fi "_class")))
+    (list 'set! (list '.-FromFn (list '.Info (m/class-sym *pkg* fi "_class")))
           (list 'fn (with-meta [(tag 'x 'any)] {:tag 'any})
-                (list 'let ['f (list 'IFn_Cast 'x)]
-                      (list 'addr (list 'lit (m/class-sym :lang fi "_Fn") :Fn fnf)))))))
+                (list 'let ['f (list (lang-sym "IFn_Cast") 'x)]
+                      (list 'addr (list 'lit (m/class-sym *pkg* fi "_Fn") :Fn fnf)))))))
 
 (defn forms
-  "The forms of j2g_fromfn.go (package arbace/lang) for the functional interfaces fis."
+  "The forms of j2g_fromfn.go (package *pkg*: arbace/lang, or a split program's) for the functional interfaces fis."
   [fis]
   (when (seq fis)
     [(list 'j2g/comment (str "---- FromFn of " (count fis) " functional interfaces (J2G-SPEC §7.11)"))

@@ -172,6 +172,12 @@ covers what.
     `compile/default.pgo`: Copyright The Go Authors, under Go's BSD 3-Clause License (text
     below).
   Each Go file's notice is kept, as `;;` lines of its forms.
+- `asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm.ae` and `riscv64asm/` (doc/asm/RISCV64-SURVEY.md, "As built: RV3
+  and RV4's Go side"; asm/riscv64/go/README.md): Go's riscv64 decoder with its GNU and Plan 9 printers, golang.org/x/arch's
+  `riscv64/riscv64asm` (https://go.googlesource.com/arch) at `v0.27.1-0.20260521044007-9c1a596a2c97`, as the same tree's
+  `src/cmd/vendor/golang.org/x/arch/riscv64/riscv64asm/` vendors it (`src/cmd/vendor/modules.txt`), its eight files converted by
+  repr/go's native reader: Copyright The Go Authors, under Go's BSD 3-Clause License (text below; golang.org/x/arch's `LICENSE` is
+  that text word for word but its first line, `Copyright 2015 The Go Authors.`); each file's notice kept as `;;` lines.
 - `go/arbace/repr/go/internal/syntax.ae` and `syntax/` (doc/go/GO-PARSER-SURVEY.md, "As built:
   GP7"): a renamed copy of `tamago/cmd/`'s forms of `cmd/compile/internal/syntax` (above: the
   same tree's `src/cmd/compile/internal/syntax/`), its namespace and import path renamed
@@ -636,7 +642,7 @@ covers what.
   the latter over libmpdec, `Modules/_decimal/libmpdec/` (Copyright (c) 2008-2020 Stefan Krah, under the BSD 2-Clause License,
   section "libmpdec: BSD 2-Clause License" below), and since py-accel (2026-11-23) its `Modules/_zoneinfo.c` and
   `Modules/_elementtree.c`, the latter over the tarball's Expat, `Modules/expat/` (under the MIT License, section "Expat: MIT
-  License" below), and since queue 568 its `Modules/_pickle.c` (with `Modules/clinic/_pickle.c.h`), through the glue files
+  License" below), and since queue 568 its `Modules/_pickle.c` (with `Modules/clinic/_pickle.c.h`), and since py-json-1126 its `Modules/_json.c`, through the glue files
   `tools/pyi/clib/ctypestest/accel_*.c`, whose `accel_elementtree.c` copies `Modules/pyexpat.c`'s capsule table and
   unknown-encoding handler and `accel_pickle.c` `Objects/bytesobject.c`'s `_PyBytesWriter` functions and
   `Python/codecs.c`'s `Py_hexdigits`, under the PSF License Agreement) (their export tables `tools/pyi/lib-dynload/*.arbace-314.so` list the files' PyInit_
@@ -805,13 +811,15 @@ covers what.
   `arrangeTimeout` of `overlay/jdk/variants/CompletableFuture.ae`, `doInvokeAny` of
   `overlay/jdk/java.base/jdk/internal/jrt/ForkJoinPools.java`, and the default methods of
   `Future` in `go/arbace/jrt/executor.ae` (`Future_ResultNow__O`, `Future_ExceptionNow__Throwable`,
-  `Future_State__Future_State`) follow the code of https://github.com/openjdk/jdk26u at `baf63fb`
+  `Future_State__Future_State`), and `ForkJoinPool`'s `InvokeAllUninterruptibly` and `SubmitWithTimeout`'s timeout
+  action in `go/arbace/jrt/forkjoin.ae` (JBS55 (a), doc/go/JAVA-BASE-SURVEY.md, "As built: JB5") follow the code of
+  https://github.com/openjdk/jdk26u at `baf63fb`
   (`src/java.base/share/classes/java/util/concurrent/ThreadPerTaskExecutor.java`,
-  `Executors.java`, `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java`):
+  `Executors.java`, `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java`, `ForkJoinPool.java`):
   Copyright (c) Oracle and/or
   its affiliates, under the GNU General Public License version 2 with the Classpath Exception
   (text below); recorded as ports to be safe, by the rule of B7. `Executors.java`,
-  `CompletableFuture.java`, `AbstractExecutorService.java` and `Future.java` also carry the notice
+  `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java` and `ForkJoinPool.java` also carry the notice
   of their original version: "Written by Doug Lea with assistance from members of JCP JSR-166
   Expert Group and released to the public domain, as explained at
   http://creativecommons.org/publicdomain/zero/1.0/". The rest of the concurrency
@@ -1070,6 +1078,40 @@ covers what.
   General Public License version 2 with the Classpath Exception (text below); the rest of `test/jrt/derive.ae`, the
   bodies and helpers it writes and `test/jrt/vet.ae` are Arbace's own. The overlays it makes are covered above with
   their features (F7, F9, F10a, F10b, JCS164, F24).
+- Kerberos's and sun.misc's derived overlays (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-design-1122/1123" and
+  "As built: java-krb-1126"; recorded by the rule of B7): `overlay/jdk/java.base/sun/security/krb5/{Config,PrincipalName}.java`,
+  `sun/security/jgss/ProviderList.java` and `sun/misc/Unsafe.java` are jdk26u's files of the same paths
+  (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.security.jgss/share/classes/` and
+  `src/jdk.unsupported/share/classes/`) with the exact replacements `test/jrt/derive.ae` makes (`jd1123-derivations`,
+  `jk1126-derivations`, whose tables hold their replaced text; each file's header says so): Copyright (c) Oracle and/or its
+  affiliates, under the GNU General Public License version 2 with the Classpath Exception (text below), the derivations
+  Arbace's own (Eclipse Public License 1.0).
+- The foreign memory API's and java.nio's access derived overlays (doc/classes/JAVA-DEFERRED-TRIAGE.md, java-design-1122;
+  doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-ffm-1127"; train 10, 2026-11-27; recorded by the rule of B7):
+  `overlay/jdk/java.base/jdk/internal/foreign/{Utils,AbstractMemorySegmentImpl,LayoutPath}.java`,
+  `jdk/internal/foreign/layout/AbstractLayout.java`, `jdk/internal/access/JavaNioAccess.java` and `java/nio/Buffer.java` are
+  jdk26u's files of the same paths (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.base/share/classes/`) with the
+  exact replacements `test/jrt/derive.ae` makes (the `ffm-*-derivation` tables and `nio-buffer-derivation`, which hold their
+  replaced text; each file's header says so): Copyright (c) Oracle and/or its affiliates, under the GNU General Public License
+  version 2 with the Classpath Exception (text below), the derivations Arbace's own (Eclipse Public License 1.0).
+- Direct buffers and JNDI's LDAP provider (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-world-1129"; the user's
+  decisions of 2026-11-29; recorded by the rule of B7): the derived overlay `overlay/jdk/java.base/java/nio/Bits.java` is
+  jdk26u's file of the same path (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.base/share/classes/`) with the
+  exact replacements `test/jrt/derive.ae` makes (`direct-bits-derivation`, which holds its replaced text; its header says
+  so); `java/nio/DirectByteBuffer.java` and `DirectByteBufferR.java`, derived from the JDK build's `HeapByteBuffer.java` and
+  `HeapByteBufferR.java` as before, hold jdk26u's `src/java.base/share/classes/java/nio/Direct-X-Buffer.java.template`'s
+  constructors, attachment, Deallocator and cleaner (`direct-ctor`); `jdk/internal/jrt/BufferPool.java` holds the members of
+  jdk26u's `jdk.internal.misc.VM.BufferPool`, `sun/nio/ch/FileChannelImpl.java` jdk26u's `getMappedBufferPool` and
+  `getSyncMappedBufferPool` and `sun/management/ManagementFactoryHelper.java` jdk26u's `getBufferPoolMXBeans` and
+  `createBufferPoolMXBean` (`src/java.management/share/classes/`); and the jdk26u sources the closure adds
+  (`test/jrt/jrt_sources.ae`'s `direct-buffer-sources`, `java/nio/BufferCleaner.java` and `sun/nio/Cleaner.java`, and
+  `ldap-provider-sources`, 143 files of `src/java.naming/share/classes`: JNDI's LDAP provider, its toolkit and URL contexts,
+  the rest of javax.naming and the JdkLDAP provider; and `src/java.base/share/classes/sun/security/util/{TlsChannelBinding,ChannelBindingException}.java`)
+  join `jdk/forms/` (the converted closure): Copyright (c) Oracle and/or
+  its affiliates, under the GNU General Public License version 2 with the Classpath Exception (text below), the derivations
+  Arbace's own; the ProviderConfig variants' JdkLDAP lines, `jdk/internal/jrt/NativeArrays.java`'s `adopt`,
+  `go/arbace/jrt/nativemem.ae`'s `NativeArrays_Adopt0_B1__J_native`, its test in `go/arbace/jrt/nio_fs_test.ae` and the rest
+  of those files are Arbace's own, under the Eclipse Public License 1.0.
 - JMX's core, AccessFlag and type annotations (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: JMX-1 (write-ahead)", "As built:
   JCS273 (write-ahead)", "As built: JCS271 (b) (write-ahead)"; recorded by the rule of B7): the derived overlays
   `overlay/jdk/java.base/{com/sun/jmx,javax/management}/...` (21 files), `java/lang/management/ThreadInfo.java`,
@@ -1088,6 +1130,15 @@ covers what.
   records and `go/arbace/jrt/classdata.ae`'s natives are Arbace's own, under the Eclipse Public License 1.0. F13's
   overlays `LockInfo.java`, `MonitorInfo.java`, `MemoryUsage.java`, `javax/management/ObjectName.java` and
   `openmbean/CompositeData.java` are removed (jdk26u's in their place).
+- JB5's own members (queue 622, doc/go/JAVA-BASE-SURVEY.md, "As built: JB5's own"; recorded by the rule of B7):
+  `overlay/jdk/java.base/java/net/URLClassLoader.java`'s `findClass`, `getAndVerifyPackage`, `defineClass(String, URL)`,
+  `definePackage(String, Manifest, URL)`, `isSealed` and `getPermissions`, and `go/arbace/jrt/reflect.ae`'s
+  `InvocationHandler_InvokeDefault_O_Method_O1__O` and `findProxyInterface` follow the code of
+  https://github.com/openjdk/jdk26u at `baf63fb` (`src/java.base/share/classes/java/net/URLClassLoader.java`,
+  `java/lang/reflect/InvocationHandler.java`, `java/lang/reflect/Proxy.java`'s `findProxyInterfaceOrElseThrow`): Copyright
+  (c) Oracle and/or its affiliates, under the GNU General Public License version 2 with the Classpath Exception (text
+  below); the rest of those files, `arbace/j2g/dyn.ae`'s `dynDefaultMethod` and the tests are Arbace's own.
+  (`ResourceBundle.java`'s new parts are covered with it above, by its header.)
 - java.lang.invoke (F15, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F15 (java.lang.invoke)"; recorded by the rule of
   B7): the derived overlays `overlay/jdk/java.base/java/lang/invoke/{MethodType,MethodTypeForm,LambdaMetafactory}.java` and
   `sun/invoke/util/VerifyAccess.java` are jdk26u's files of the same paths (https://github.com/openjdk/jdk26u at `baf63fb`,
@@ -1122,10 +1173,11 @@ covers what.
   are Arbace's own, under the Eclipse Public License 1.0.
 - Java RMI (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F27 (write-ahead)"; recorded by the rule of B7): the derived
   overlays `overlay/jdk/java.base/java/rmi/server/RMIClassLoader.java` and
-  `overlay/jdk/java.base/sun/rmi/{transport/GC,runtime/Log,runtime/RuntimeUtil}.java` are jdk26u's files
+  `overlay/jdk/java.base/sun/rmi/{transport/GC,runtime/Log}.java` are jdk26u's files
   of the same paths (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.rmi/share/classes/`) with the exact
   replacements `test/jrt/derive.ae` makes, whose tables hold their replaced text (each file's header says so); and the
-  jdk26u sources the closure adds (`test/jrt/jrt_sources.ae`'s `rmi-sources`: 89 files of `src/java.rmi/share/classes`
+  jdk26u sources the closure adds (`test/jrt/jrt_sources.ae`'s `rmi-sources`: 91 files of `src/java.rmi/share/classes`
+  (`sun/rmi/runtime/RuntimeUtil.java` among them since java-small-1128, no longer derived)
   and `src/java.base/share/classes/java/lang/NoSuchMethodError.java`) join `jdk/forms/` (the converted closure); likewise
   JMX-2's, its connectors: the derived overlays `overlay/jdk/java.base/javax/management/remote/{JMXConnectorFactory,
   JMXConnectorServerFactory}.java`, `com/sun/jmx/remote/internal/{ClientCommunicatorAdmin,ServerCommunicatorAdmin,
@@ -1754,6 +1806,25 @@ covers what.
     are in the public domain (as each states: "This file is in the public domain"), in jdk26u's
     copies under jdk26u's GNU General Public License version 2 with the Classpath Exception
     (their headers; text below);
+  - java.xml's resources (java-ffm-1127; `bin/jrt-convert`'s `xml_clean`, as `make/modules/java.xml/Java.gmk` puts them
+    into the module: copied, the `.properties` files cleaned of comments and sorted by `make/common/JavaCompilation.gmk`'s
+    rule), from jdk26u's `src/java.xml/share/classes`: `com/sun/org/apache/xerces/internal/**/*.properties` (Apache Xerces'
+    messages; jdk26u's `src/java.xml/share/legal/xerces.md`), `com/sun/org/apache/xalan/internal/res/XSLTInfo.properties`
+    and `com/sun/org/apache/xml/internal/serializer/*.properties` (Apache Xalan's; `xalan.md`), all under the Apache License
+    2.0 (text in "Murmur3 (Guava): Apache License 2.0" below); `javax/xml/catalog/CatalogMessages.properties`,
+    `jdk/xml/internal/jdkcatalog/JDKCatalog.xml` and `jdk/xml/internal/jdkcatalog/java/dtd/*.dtd`, Copyright (c) Oracle and/or
+    its affiliates, under the GNU General Public License version 2 with the Classpath Exception (text below); and the JDK
+    catalog's W3C files, `jdk/xml/internal/jdkcatalog/w3c/` (XML Schema 1.0's DTDs and schemas, XHTML 1.0's and 1.1's DTDs,
+    modules and schemas, the XML specifications' DTD, the `xml:` namespace's schema), Copyright World Wide Web Consortium,
+    each under its W3C notice as jdk26u's `src/java.xml/share/legal/` records it (`schema10part1.md`, `schema10part2.md`,
+    `xhtml10.md`, `xhtml10schema.md`, `xhtml11.md`, `xhtml11schema.md`, `xmlspec.md`, `xmlxsd.md`; texts in "The JDK
+    catalog's W3C files: the W3C notices" below);
+  - java.xml.crypto's resources (java-tail-1129; `bin/jrt-convert`'s `xml_clean`, as `make/modules/java.xml.crypto/Java.gmk`
+    puts them into the module, the `.properties` file cleaned by the same rule), from jdk26u's
+    `src/java.xml.crypto/share/classes`: `com/sun/org/apache/xml/internal/security/resource/xmlsecurity_en.properties`,
+    `config.dtd` and `config.xml`, Apache Santuario's (jdk26u's `src/java.xml.crypto/share/legal/santuario.md`; their notice
+    "Licensed to the Apache Software Foundation (ASF)"), under the Apache License 2.0 (text in "Murmur3 (Guava): Apache
+    License 2.0" below);
   - `conf/security/java.security` (doc/go/JRT-NOTES.md, "Security"), the security properties,
     generated as the JDK build generates them (`make/modules/java.base/Gendata.gmk`: jdk26u's
     build tool `make/jdk/src/classes/build/tools/makejavasecurity/MakeJavaSecurity.java` run on
@@ -1976,6 +2047,41 @@ covers what.
   `MCTargetDesc/AArch64InstPrinter.cpp` (`printLogicalImm`, `printSIMDType10Operand`, ARS25's spelling) and
   `llvm/utils/TableGen/AsmMatcherEmitter.cpp` (MatchInstructionImpl's choice of diagnostic) from the same tarball, rule for rule; no
   code is copied. `test/asm/table_oracle_arm64.ae` reads llvm-tblgen's own output by hand (the oracle tier), never committed.
+- RV2 (doc/asm/RISCV64-SURVEY.md, "As built: RV2"; RVS8 (a)): `asm/riscv64/table.edn`, generated by `arbace/asm/riscv64/gen.ae` from
+  `llvm-project-23.1.5.src.tar.xz`'s `llvm/lib/Target/RISCV/*.td` with `llvm/include/llvm/{Target,CodeGen,IR,TableGen}/*.td` (read by
+  Arbace's TableGen, extracted into `.tmp/`, never committed), is a work derived from them, under the Apache License 2.0 with the
+  LLVM Exceptions (section "LLVM (clang)" below); the generator reads `Inst` as `llvm/utils/TableGen/CodeEmitterGen.cpp` does, and
+  the additions to `arbace/asm/tablegen.ae` (`let append` and `let prepend`, `!range`'s step, an identifier resolved where it is
+  written) follow `llvm/lib/TableGen/TGParser.cpp` and `llvm/docs/TableGen/ProgRef.rst` of the same tarball; no code is copied.
+  `test/asm/table_oracle_riscv64.ae` reads llvm-tblgen's own output by hand (the oracle tier), never committed.
+- RV3 (doc/asm/RISCV64-SURVEY.md, "As built: RV3"; RVS9 (a)): `arbace/repr/asm/riscv64/enc.ae` (the matcher, the near-miss report,
+  the custom operand parsers, compression, the pseudo-instructions' expansions, the encoder methods, the ISA string's state),
+  `matint.ae` (li's constant materialization) and `relax.ae` (branch relaxation) follow `llvm-project-23.1.5.src.tar.xz`'s
+  `llvm/lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp`, `MCTargetDesc/RISCVMCCodeEmitter.cpp`, `MCTargetDesc/RISCVMatInt.cpp`,
+  `MCTargetDesc/RISCVAsmBackend.cpp`, `MCTargetDesc/RISCVMCTargetDesc.cpp`, `MCTargetDesc/RISCVBaseInfo.cpp` and
+  `llvm/utils/TableGen/AsmMatcherEmitter.cpp` (MatchInstructionImpl with ReportMultipleNearMisses, ClassInfo's order), and the
+  operand types' MCOperandPredicates of `llvm/lib/Target/RISCV/RISCVInstrInfo{,C,Zc}.td`, rule for rule (all extracted into `.tmp/`,
+  never committed); works derived from them, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below);
+  written by hand; no code is copied.
+- RV6 (doc/asm/RISCV64-SURVEY.md, "As built: RV6"; RVS10 (a)): `arbace/asm/riscv64/link.ae` (riscv64's relocations, relaxation,
+  -r, the attributes' merge), `linkview.ae` (llvm-objdump's, llvm-readelf's, llvm-readobj's and llvm-nm's views), `lldcheck.ae` and
+  RV6's additions to `arbace/asm/link.ae` follow `llvm-project-23.1.5.src.tar.xz`'s `lld/ELF/Arch/RISCV.cpp`, `lld/ELF/{InputSection,
+  Relocations,Writer,LinkerScript,ScriptParser,OutputSections,Driver,Target}.cpp`, `llvm/lib/TargetParser/RISCVISAInfo.cpp`,
+  `llvm/lib/Support/RISCVISAUtils.cpp`, `llvm/tools/llvm-objdump/llvm-objdump.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`,
+  `llvm/tools/llvm-nm/llvm-nm.cpp`, `llvm/lib/Object/ELFObjectFile.cpp` and `llvm/lib/Target/RISCV/MCTargetDesc/RISCVMCTargetDesc.cpp`,
+  rule for rule (extracted into `.tmp/`, never committed); works derived from them, under the Apache License 2.0 with the LLVM
+  Exceptions (section "LLVM (clang)" below); written by hand; no code is copied. `test/asm/lld-riscv64/p4.s` is Arbace's own;
+  `test/asm/lld_objects.py` runs the host's LLVM tools by hand (the oracle tier).
+- RV5 (doc/asm/RISCV64-SURVEY.md, "As built: RV5"): `arbace/asm/riscv64/obj.ae` (the object assembler's RISC-V part: fixup kinds,
+  fixup values, relocation types, linker relaxation's R_RISCV_RELAX, R_RISCV_ALIGN and ADD/SUB pairs, LEB fragments, the mapping
+  symbols, .riscv.attributes, e_flags) and `arbace/asm/riscv64/objcheck.ae` (the llvm-objdump, llvm-readobj and llvm-readelf views)
+  follow `llvm-project-23.1.5.src.tar.xz`'s `llvm/lib/Target/RISCV/MCTargetDesc/{RISCVMCCodeEmitter,RISCVAsmBackend,
+  RISCVELFObjectWriter,RISCVELFStreamer,RISCVTargetStreamer,RISCVMCTargetDesc,RISCVMCObjectFileInfo,RISCVBaseInfo}.cpp`,
+  `llvm/lib/MC/{MCAssembler,MCExpr,MCObjectStreamer,MCELFStreamer,ELFObjectWriter,MCContext}.cpp`,
+  `llvm/lib/Support/RISCVISAUtils.cpp`, `llvm/lib/TargetParser/RISCVISAInfo.cpp`, `llvm/lib/Object/ELFObjectFile.cpp` and
+  `llvm/tools/llvm-objdump/{llvm-objdump,ELFDump}.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`, rule for rule (all extracted
+  into `.tmp/`, never committed); works derived from them, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM
+  (clang)" below); written by hand; no code is copied.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
@@ -2106,6 +2212,18 @@ covers what.
   Uppercase, Lowercase, Cased, Case_Ignorable, Extended_Pictographic), its simple and full case mappings and its Word_Break classes are Unicode's data, under the Unicode License V3 below ("The
   Unicode Character Database 16.0.0 (repr/scheme's Unicode data)"); the generator and the files' code are Arbace's own,
   under the Eclipse Public License 1.0.
+- `arbace/cpp/nfcdata.ae` (queue 601, doc/cpp/CPP-SURVEY.md, "As built: 601, round 3"): generated by `test/cpp/nfcdata.ae`
+  through `arbace.repr.scheme.ucd`'s normalization (the same generator as si's `go/arbace/scm/normdata.ae`) from the Unicode
+  Character Database 16.0.0's `UnicodeData.txt` and `DerivedNormalizationProps.txt` (https://www.unicode.org/Public/16.0.0/ucd/,
+  pinned by SHA-256 in `test/scheme/ucd.edn`): the canonical decompositions, primary composites and canonical combining classes
+  are Unicode's data, under the Unicode License V3 below ("The Unicode Character Database 16.0.0 (repr/scheme's Unicode data)");
+  `arbace/cpp/nfc.ae`, the generator and the file's code are Arbace's own, under the Eclipse Public License 1.0.
+- `arbace/cpp/unamedata.ae` (cpp-read-tail5, doc/cpp/CPP-SURVEY.md, "As built: cpp-read-tail5"): generated by
+  `test/cpp/unamedata.ae` from the Unicode Character Database 16.0.0's `UnicodeData.txt` and `NameAliases.txt`
+  (https://www.unicode.org/Public/16.0.0/ucd/, pinned by SHA-256 in `test/scheme/ucd.edn`; `NameAliases.txt` fetched
+  2026-11-29): the character names, the name ranges and the formal name aliases are Unicode's data, under the Unicode License
+  V3 below ("The Unicode Character Database 16.0.0 (repr/scheme's Unicode data)"); `arbace/cpp/uname.ae`, the generator and the
+  file's code are Arbace's own, under the Eclipse Public License 1.0.
 - `seed/arbace-seed-go.tar.xz` (since S4, 2026-10-13; doc/STANDALONE-NOTES.md, "S4: the
   Go-source seed"): the seed of the bootstrap, Arbace's Go program as the Go-hosted fixpoint
   printed it, the source of the Go build's executables (above): the main package with its
@@ -3602,11 +3720,11 @@ Entire Agreement. This Agreement constitutes the entire agreement between the pa
 
 ## The Unicode Character Database 16.0.0 (repr/scheme's Unicode data): Unicode License V3
 
-Covers the data of `arbace/repr/scheme/category.ae`, `arbace/repr/scheme/unicode.ae`, `arbace/repr/scheme/casefold.ae` and
-`go/arbace/scm/unicode.ae`, generated from the Unicode Character Database 16.0.0 (`UnicodeData.txt`,
+Covers the data of `arbace/repr/scheme/category.ae`, `arbace/repr/scheme/unicode.ae`, `arbace/repr/scheme/casefold.ae`,
+`go/arbace/scm/unicode.ae` and (queue 601, from `UnicodeData.txt` and `DerivedNormalizationProps.txt`) `arbace/cpp/nfcdata.ae` and (cpp-read-tail5, from `UnicodeData.txt` and `NameAliases.txt`) `arbace/cpp/unamedata.ae`, generated from the Unicode Character Database 16.0.0 (`UnicodeData.txt`,
 `extracted/DerivedGeneralCategory.txt`, `CaseFolding.txt`, and since SCS16 (b) `SpecialCasing.txt`, `DerivedCoreProperties.txt`,
 `PropList.txt`, since SCS21 (b) `auxiliary/WordBreakProperty.txt`, and since SCS23 (b) and SCS24 (b) `emoji/emoji-data.txt` and
-`auxiliary/WordBreakTest.txt` (the latter read by si's unit test, not copied); https://www.unicode.org/Public/16.0.0/ucd/, pinned by `test/scheme/ucd.edn`). The license, the text of
+`auxiliary/WordBreakTest.txt` (the latter read by si's unit test, not copied), and since cpp-read-tail5 `NameAliases.txt` (fetched 2026-11-29); https://www.unicode.org/Public/16.0.0/ucd/, pinned by `test/scheme/ucd.edn`). The license, the text of
 https://www.unicode.org/license.txt as fetched on 2026-11-08 (SHA-256
 `e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96`, pinned in `test/scheme/ucd.edn`):
 
@@ -6405,3 +6523,603 @@ CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING 
 WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
 DAMAGE.
 ```
+
+## The JDK catalog's W3C files: the W3C notices
+
+The W3C files of java.xml's built-in catalog in `jdk/data/jdk/xml/internal/jdkcatalog/w3c/` (java-ffm-1127; the resource
+data's item above), copied from https://github.com/openjdk/jdk26u at `baf63fb` (`src/java.xml/share/classes/jdk/xml/internal/
+jdkcatalog/w3c/`), unchanged. Their notices, as jdk26u's `src/java.xml/share/legal/` gives them, follow file by file.
+
+### `schema10part1.md`
+
+```
+## XML Schema Part 1: Structures Second Edition
+
+### W3C Software and Document license
+<pre>
+Software and Document license - 2023 version
+
+Copied from:  https://www.w3.org/copyright/software-license-2023
+
+License
+
+By obtaining and/or copying this work, you (the licensee) agree that you have
+read, understood, and will comply with the following terms and conditions.
+
+Permission to copy, modify, and distribute this work, with or without modification,
+for any purpose and without fee or royalty is hereby granted, provided that you
+include the following on ALL copies of the work or portions thereof, including
+modifications:
+
+    The full text of this NOTICE in a location viewable to users of the
+    redistributed or derivative work.
+    Any pre-existing intellectual property disclaimers, notices, or terms and
+    conditions. If none exist, the W3C software and document short notice should
+    be included.
+    Notice of any changes or modifications, through a copyright statement on the
+    new code or document such as "This software or document includes material
+    copied from or derived from [title and URI of the W3C document]. Copyright ©
+    [$year-of-document] World Wide Web Consortium.
+    https://www.w3.org/copyright/software-license-2023/"
+
+Disclaimers
+
+THIS WORK IS PROVIDED "AS IS," AND COPYRIGHT HOLDERS MAKE NO REPRESENTATIONS OR
+WARRANTIES, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO, WARRANTIES OF
+MERCHANTABILITY OR FITNESS FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF THE
+SOFTWARE OR DOCUMENT WILL NOT INFRINGE ANY THIRD PARTY PATENTS, COPYRIGHTS,
+TRADEMARKS OR OTHER RIGHTS.
+
+COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL OR
+CONSEQUENTIAL DAMAGES ARISING OUT OF ANY USE OF THE SOFTWARE OR DOCUMENT.
+
+The name and trademarks of copyright holders may NOT be used in advertising or
+publicity pertaining to the work without specific, written prior permission.
+Title to copyright in this work will at all times remain with copyright holders.
+
+------
+
+Copyright © 2004 W3C® (MIT, ERCIM, Keio), All Rights Reserved. W3C liability,
+trademark and document use rules apply.
+
+
+</pre>
+```
+
+### `schema10part2.md`
+
+```
+## XML Schema Part 2: Datatypes Second Edition
+
+### W3C Software and Document license
+<pre>
+Software and Document license - 2023 version
+
+Copied from:  https://www.w3.org/copyright/software-license-2023
+
+License
+
+By obtaining and/or copying this work, you (the licensee) agree that you have
+read, understood, and will comply with the following terms and conditions.
+
+Permission to copy, modify, and distribute this work, with or without modification,
+for any purpose and without fee or royalty is hereby granted, provided that you
+include the following on ALL copies of the work or portions thereof, including
+modifications:
+
+    The full text of this NOTICE in a location viewable to users of the
+    redistributed or derivative work.
+    Any pre-existing intellectual property disclaimers, notices, or terms and
+    conditions. If none exist, the W3C software and document short notice should
+    be included.
+    Notice of any changes or modifications, through a copyright statement on the
+    new code or document such as "This software or document includes material
+    copied from or derived from [title and URI of the W3C document]. Copyright ©
+    [$year-of-document] World Wide Web Consortium.
+    https://www.w3.org/copyright/software-license-2023/"
+
+Disclaimers
+
+THIS WORK IS PROVIDED "AS IS," AND COPYRIGHT HOLDERS MAKE NO REPRESENTATIONS OR
+WARRANTIES, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO, WARRANTIES OF
+MERCHANTABILITY OR FITNESS FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF THE
+SOFTWARE OR DOCUMENT WILL NOT INFRINGE ANY THIRD PARTY PATENTS, COPYRIGHTS,
+TRADEMARKS OR OTHER RIGHTS.
+
+COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL OR
+CONSEQUENTIAL DAMAGES ARISING OUT OF ANY USE OF THE SOFTWARE OR DOCUMENT.
+
+The name and trademarks of copyright holders may NOT be used in advertising or
+publicity pertaining to the work without specific, written prior permission.
+Title to copyright in this work will at all times remain with copyright holders.
+
+------
+
+Copyright © 2004 W3C® (MIT, ERCIM, Keio), All Rights Reserved. W3C liability,
+trademark and document use rules apply.
+
+</pre>
+```
+
+### `xhtml10.md`
+
+```
+## XHTML™ 1.0 The Extensible HyperText Markup Language
+
+### W3C Software Notice and License
+<pre>
+W3C(R) SOFTWARE NOTICE AND LICENSE
+
+Copyright (c) 1994-2002 World Wide Web Consortium, (Massachusetts
+Institute of Technology, Institut National de Recherche en
+Informatique et en Automatique, Keio University). All Rights
+Reserved. http://www.w3.org/Consortium/Legal/
+
+This W3C work (including software, documents, or other related items)
+is being provided by the copyright holders under the following
+license. By obtaining, using and/or copying this work, you (the
+licensee) agree that you have read, understood, and will comply with
+the following terms and conditions:
+
+Permission to use, copy, modify, and distribute this software and its
+documentation, with or without modification, for any purpose and
+without fee or royalty is hereby granted, provided that you include
+the following on ALL copies of the software and documentation or
+portions thereof, including modifications, that you make:
+
+    The full text of this NOTICE in a location viewable to users of
+    the redistributed or derivative work.
+
+    Any pre-existing intellectual property disclaimers, notices, or
+    terms and conditions. If none exist, a short notice of the following
+    form (hypertext is preferred, text is permitted) should be used within
+    the body of any redistributed or derivative code: "Copyright (C)
+    [$date-of-software] World Wide Web Consortium, (Massachusetts
+    Institute of Technology, Institut National de Recherche en
+    Informatique et en Automatique, Keio University). All Rights
+    Reserved. http://www.w3.org/Consortium/Legal/"
+
+    Notice of any changes or modifications to the W3C files, including
+    the date changes were made. (We recommend you provide URIs to the
+    location from which the code is derived.)
+
+THIS SOFTWARE AND DOCUMENTATION IS PROVIDED "AS IS," AND COPYRIGHT
+HOLDERS MAKE NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO, WARRANTIES OF MERCHANTABILITY OR FITNESS
+FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF THE SOFTWARE OR
+DOCUMENTATION WILL NOT INFRINGE ANY THIRD PARTY PATENTS, COPYRIGHTS,
+TRADEMARKS OR OTHER RIGHTS.
+
+COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL
+OR CONSEQUENTIAL DAMAGES ARISING OUT OF ANY USE OF THE SOFTWARE OR
+DOCUMENTATION.
+
+The name and trademarks of copyright holders may NOT be used in
+advertising or publicity pertaining to the software without specific,
+written prior permission. Title to copyright in this software and any
+associated documentation will at all times remain with copyright
+holders.
+
+</pre>
+```
+
+### `xhtml10schema.md`
+
+```
+## XHTML™ 1.0 in XML Schema
+
+### W3C® Intellectual Rights Notice and Legal Disclaimers
+<pre>
+Copyright © 1994-2002 W3C ® (Massachusetts Institute of Technology,
+Institut National de Recherche en Informatique et en Automatique, Keio University),
+All Rights Reserved.
+
+World Wide Web Consortium (W3C®) web site pages may contain other proprietary
+notices and copyright information, the terms of which must be observed and
+followed. Specific notices do exist for W3C documents and software. Also, there
+are specific usage policies associated with some of the W3C Icons. Please see
+our Intellectual Rights FAQ for common questions about using materials from our site.
+
+Notice and Disclaimers
+
+1. Unless otherwise noted, all materials contained in this Site are copyrighted
+and may not be used except as provided in these terms and conditions or in the
+copyright notice (documents and software) or other proprietary notice provided
+with the relevant materials.
+
+2. The materials contained in the Site may be downloaded or copied provided that
+ALL copies retain the copyright and any other proprietary notices contained on
+the materials. No material may be modified, edited or taken out of context such
+that its use creates a false or misleading statement or impression as to the
+positions, statements or actions of W3C.
+
+3. The name and trademarks of copyright holders may NOT be used in advertising
+or publicity pertaining to the Web site, its content, specifications, or
+software without specific, written prior permission. Title to copyright in
+Web site documents will at all times remain with copyright holders. Use of W3C
+trademarks and service marks is covered by the W3C Trademark and Servicemark
+License.
+
+4. Caches of W3C materials should comply with the "maximum time to live"
+information provided with the materials. After such materials have expired
+they should not be served from caches without first validating the contents
+of the W3C Site. Organizations that want to mirror W3C content must abide by
+the W3C Mirroring Policy.
+
+W3C®Trademarks and Generic Terms
+Trademarks owned by W3C host institutions on behalf of W3C and generic terms
+used by the W3C
+
+5. The trademarks, logos, and service marks (collectively the "Trademarks")
+displayed on the Site are registered and unregistered Trademarks of the
+Massachusetts Institute of Technology (MIT), Institut National de Recherche
+en Informatique et en Automatique (INRIA), or Keio University (Keio). All use
+of the W3C Trademarks is governed by the W3C Trademark and Servicemark License.
+No additional rights are granted by implication, estoppel, or otherwise. Terms
+which claimed as generic are not governed by any W3C license and are used as
+common descriptors by the W3C.
+
+The following is a list of W3C terms claimed as a trademark or generic term
+by MIT, INRIA, and/or Keio on behalf of the W3C:
+
+    W3C®, World Wide Web Consortium  (registered in numerous countries)
+    Amaya™, a Web Browser
+    CSS™, Cascading Style Sheets Specification
+    DOM™, Document Object Model
+    HTML (generic), HyperText Markup Language
+    HTTP (generic), Hypertext Transfer Protocol
+    MathML™, Mathematical Markup Language
+    Metadata (generic)
+    P3P™, Platform for Privacy Preferences Project
+    PICS™, Platform for Internet Content Selection
+    RDF (generic), Resource Description Framework
+    SMIL™, Synchronized Multimedia Integration Language
+    SVG™, Scalable Vector Graphics
+    WAI™, Web Accessibility Initiative
+    XENC (generic), XML Encryption
+    XHTML™, The Extensible HyperText Markup Language
+    XML (generic), Extensible Markup Language
+    XSL™,  Extensible Stylesheet Language
+
+    ACSS™, Aural Cascading Style Sheets
+    DSig™, Digital Signature Initiative
+    JEPI™, Joint Electronic Payment Initiative
+    Jigsaw™
+    PICSRules™
+    WebFonts™
+
+The absence of a product or service name or logo from this list does not
+constitute a waiver of MIT's, INRIA's, or Keio's trademark or other intellectual
+rights concerning that name or logo.
+
+Any questions concerning the use, status, or standing of W3C trademarks should
+be directed to: site-policy@w3.org or to W3C (c/o Joseph Reagle), Laboratory
+for Computer Science NE43-358, Massachusetts Institute of Technology, 200
+Technology Square, Cambridge, MA 02139.
+
+Non-W3C Trademarks; Member Trademarks
+
+The trademarks, logos, and service marks not owned on behalf of the W3C and
+that are displayed on the Site are the registered and unregistered marks of
+their respective owners. No rights are granted by the W3C to use such marks,
+whether by implication, estoppel, or otherwise.
+
+"METADATA" is a trademark of the Metadata Company. W3C uses the term "metadata"
+in a descriptive sense, meaning "data about data". W3C is not in any way
+affiliated with the Metadata Company.
+Legal Disclaimers
+
+6. W3C has not reviewed any or all of the web sites linked to this Site and is
+not responsible for the content of any off-site pages or any other web sites
+linked to this Site. Please understand that any non-W3C web site is independent
+from W3C, and W3C has no control over the content on that web site.
+In addition, a link to a non-W3C web site does not mean that W3C endorses or
+accepts any responsibility for the content, or the use, of such site. It is
+the user's responsibility to take precautions to ensure that whatever is
+selected is free of such items as viruses, worms, Trojan horses and other
+items of a destructive nature.
+
+7. Information W3C publishes on its Site may contain references or cross
+references to W3C specifications, projects, programs and services that are
+not announced or available in your country. Such references do not imply that
+W3C intends to announce such specifications, projects, programs or services
+in your country.
+
+8. Information on this Site may contain technical inaccuracies or typographical
+errors. Information may be changed or updated without notice. W3C may make
+improvements and/or changes in the materials contained in or described on this
+site at any time without notice. W3C may also make changes in these Terms and
+Conditions without notice. User is bound by such revisions and should therefore
+periodically visit this page to review the then current Terms and Conditions.
+
+9. Limitation on Warranties.
+
+ALL MATERIALS ON THE W3C SITE ARE PROVIDED "AS IS." W3C, MIT, INRIA, AND KEIO
+MAKE NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR IMPLIED, INCLUDING, BUT NOT
+LIMITED TO, WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE,
+TITLE OR NON-INFRINGEMENT. AS TO DOCUMENTS AND GRAPHICS PUBLISHED ON THIS SITE,
+W3C, MIT, INRIA, AND KEIO MAKE NO REPRESENTATION OR WARRANTY THAT THE CONTENTS
+OF SUCH DOCUMENT OR GRAPHICS ARE FREE FROM ERROR OR SUITABLE FOR ANY PURPOSE;
+NOR THAT IMPLEMENTATION OF SUCH CONTENTS WILL NOT INFRINGE ANY THIRD PARTY
+PATENTS, COPYRIGHTS, TRADEMARKS OR OTHER RIGHTS.
+
+Please note that some jurisdictions may not allow the exclusion of implied
+ warranties, so some of the above exclusions may not apply to you.
+
+10. Limitation on Liability.
+
+IN NO EVENT WILL W3C, MIT, INRIA, AND KEIO BE LIABLE TO ANY PARTY FOR ANY
+DIRECT, INDIRECT, SPECIAL OR CONSEQUENTIAL DAMAGES FOR ANY USE OF THIS SITE,
+OR ON ANY OTHER HYPERLINKED WEB SITE, INCLUDING, WITHOUT LIMITATION, ANY LOST
+PROFITS, BUSINESS INTERRUPTION, LOSS OF PROGRAMS OR OTHER DATA ON YOUR
+INFORMATION HANDLING SYSTEM OR OTHERWISE, EVEN IF W3C, MIT, INRIA, OR KEIO
+IS EXPRESSLY ADVISED OF THE POSSIBILITY OF SUCH DAMAGES.
+
+</pre>
+```
+
+### `xhtml11.md`
+
+```
+## XHTML™ 1.1 - Module-based XHTML - Second Edition
+
+### W3C Document license
+<pre>
+From: https://www.w3.org/copyright/document-license-2023
+
+Copied 10/15/2024
+
+License
+
+By using and/or copying this document, or the W3C document from which this
+statement is linked, you (the licensee) agree that you have read, understood,
+and will comply with the following terms and conditions:
+
+Permission to copy, and distribute the contents of this document, or the W3C
+document from which this statement is linked, in any medium for any purpose
+and without fee or royalty is hereby granted, provided that you include the
+following on ALL copies of the document, or portions thereof, that you use:
+
+    A link or URL to the original W3C document.
+    The pre-existing copyright notice of the original author, or if it doesn't
+    exist, a notice (hypertext is preferred, but a textual representation is
+    permitted) of the form: "Copyright © [$date-of-document] World Wide Web
+    Consortium. https://www.w3.org/copyright/document-license-2023/"
+    If it exists, the STATUS of the W3C document.
+
+When space permits, inclusion of the full text of this NOTICE should be provided.
+We request that authorship attribution be provided in any software, documents,
+or other items or products that you create pursuant to the implementation of the
+contents of this document, or any portion thereof.
+
+No right to create modifications or derivatives of W3C documents is granted
+pursuant to this license, except as follows: To facilitate implementation of
+the technical specifications set forth in this document, anyone may prepare
+and distribute derivative works and portions of this document in software,
+in supporting materials accompanying software, and in documentation of software,
+PROVIDED that all such works include the notice below. HOWEVER, the publication
+of derivative works of this document for use as a technical specification is
+expressly prohibited.
+
+In addition, "Code Components" —Web IDL in sections clearly marked as Web IDL;
+and W3C-defined markup (HTML, CSS, etc.) and computer programming language code
+clearly marked as code examples— are licensed under the W3C Software License.
+
+The notice is:
+
+"Copyright © 2023 W3C®. This software or document includes material copied from
+or derived from [title and URI of the W3C document]."
+
+Disclaimers
+
+THIS DOCUMENT IS PROVIDED "AS IS," AND COPYRIGHT HOLDERS MAKE NO REPRESENTATIONS
+OR WARRANTIES, EXPRESS OR IMPLIED, INCLUDING, BUT NOT LIMITED TO, WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, NON-INFRINGEMENT, OR TITLE;
+THAT THE CONTENTS OF THE DOCUMENT ARE SUITABLE FOR ANY PURPOSE; NOR THAT THE
+IMPLEMENTATION OF SUCH CONTENTS WILL NOT INFRINGE ANY THIRD PARTY PATENTS,
+COPYRIGHTS, TRADEMARKS OR OTHER RIGHTS.
+
+COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL OR
+CONSEQUENTIAL DAMAGES ARISING OUT OF ANY USE OF THE DOCUMENT OR THE PERFORMANCE
+OR IMPLEMENTATION OF THE CONTENTS THEREOF.
+
+The name and trademarks of copyright holders may NOT be used in advertising or
+publicity pertaining to this document or its contents without specific, written
+prior permission. Title to copyright in this document will at all times remain
+with copyright holders.
+
+</pre>
+```
+
+### `xhtml11schema.md`
+
+```
+## XHTML 1.1 XML Schema Definition
+
+### W3C® SOFTWARE NOTICE AND LICENSE
+<pre>
+http://www.w3.org/Consortium/Legal/copyright-software-19980720
+
+W3C® SOFTWARE NOTICE AND LICENSE
+
+Copyright © 1994-2002 World Wide Web Consortium, (Massachusetts Institute of
+Technology, Institut National de Recherche en Informatique et en Automatique,
+Keio University). All Rights Reserved. http://www.w3.org/Consortium/Legal/
+
+This W3C work (including software, documents, or other related items) is
+being provided by the copyright holders under the following license. By
+obtaining, using and/or copying this work, you (the licensee) agree that you
+have read, understood, and will comply with the following terms and conditions:
+Permission to use, copy, modify, and distribute this software and its
+documentation, with or without modification,  for any purpose and without fee
+or royalty is hereby granted, provided that you include the following on ALL
+copies of the software and documentation or portions thereof, including
+modifications, that you make:
+
+1.      The full text of this NOTICE in a location viewable to users of the
+redistributed or derivative work.
+
+2.      Any pre-existing intellectual property disclaimers, notices, or terms
+and conditions. If none exist, a short notice of the following form (hypertext
+is preferred, text is permitted) should be used within the body of any
+redistributed or derivative code: "Copyright © [$date-of-software] World Wide
+Web Consortium, (Massachusetts Institute of Technology, Institut National de
+Recherche en Informatique et en Automatique, Keio University). All Rights
+Reserved. http://www.w3.org/Consortium/Legal/"
+
+3.      Notice of any changes or modifications to the W3C files, including the
+date changes were made. (We recommend you provide URIs to the location from
+which the code is derived.)
+
+THIS SOFTWARE AND DOCUMENTATION IS PROVIDED "AS IS," AND COPYRIGHT HOLDERS MAKE
+NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO, WARRANTIES OF MERCHANTABILITY OR FITNESS FOR ANY PARTICULAR PURPOSE OR THAT
+THE USE OF THE SOFTWARE OR DOCUMENTATION WILL NOT INFRINGE ANY THIRD PARTY
+PATENTS, COPYRIGHTS, TRADEMARKS OR OTHER RIGHTS.
+COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL OR
+CONSEQUENTIAL DAMAGES ARISING OUT OF ANY USE OF THE SOFTWARE OR DOCUMENTATION.
+
+The name and trademarks of copyright holders may NOT be used in advertising or
+publicity pertaining to the software without specific, written prior permission.
+Title to copyright in this software and any associated documentation will at all
+times remain with copyright holders.
+
+The formulation of W3C's notice and license became active on August 14 1998 so
+as to improve compatibility with GPL. This version ensures that W3C software
+licensing terms are no more restrictive than GPL and consequently W3C software
+may be distributed in GPL packages. See the older formulation for the policy
+prior to this date. Please see our Copyright FAQ for common questions about
+using materials from our site, including specific terms and conditions for
+packages like libwww, Amaya, and Jigsaw. Other questions about this notice can
+be directed to site-policy@w3.org.
+
+</pre>
+```
+
+### `xmlspec.md`
+
+```
+## XML DTD for W3C specifications
+
+### W3C Software Notice and License
+<pre>
+W3C(R) SOFTWARE NOTICE AND LICENSE
+
+Copyright (c) 1994-2002 World Wide Web Consortium, (Massachusetts
+Institute of Technology, Institut National de Recherche en
+Informatique et en Automatique, Keio University). All Rights
+Reserved. http://www.w3.org/Consortium/Legal/
+
+This W3C work (including software, documents, or other related items)
+is being provided by the copyright holders under the following
+license. By obtaining, using and/or copying this work, you (the
+licensee) agree that you have read, understood, and will comply with
+the following terms and conditions:
+
+Permission to use, copy, modify, and distribute this software and its
+documentation, with or without modification, for any purpose and
+without fee or royalty is hereby granted, provided that you include
+the following on ALL copies of the software and documentation or
+portions thereof, including modifications, that you make:
+
+    The full text of this NOTICE in a location viewable to users of
+    the redistributed or derivative work.
+
+    Any pre-existing intellectual property disclaimers, notices, or
+    terms and conditions. If none exist, a short notice of the following
+    form (hypertext is preferred, text is permitted) should be used within
+    the body of any redistributed or derivative code: "Copyright (C)
+    [$date-of-software] World Wide Web Consortium, (Massachusetts
+    Institute of Technology, Institut National de Recherche en
+    Informatique et en Automatique, Keio University). All Rights
+    Reserved. http://www.w3.org/Consortium/Legal/"
+
+    Notice of any changes or modifications to the W3C files, including
+    the date changes were made. (We recommend you provide URIs to the
+    location from which the code is derived.)
+
+THIS SOFTWARE AND DOCUMENTATION IS PROVIDED "AS IS," AND COPYRIGHT
+HOLDERS MAKE NO REPRESENTATIONS OR WARRANTIES, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO, WARRANTIES OF MERCHANTABILITY OR FITNESS
+FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF THE SOFTWARE OR
+DOCUMENTATION WILL NOT INFRINGE ANY THIRD PARTY PATENTS, COPYRIGHTS,
+TRADEMARKS OR OTHER RIGHTS.
+
+COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL
+OR CONSEQUENTIAL DAMAGES ARISING OUT OF ANY USE OF THE SOFTWARE OR
+DOCUMENTATION.
+
+The name and trademarks of copyright holders may NOT be used in
+advertising or publicity pertaining to the software without specific,
+written prior permission. Title to copyright in this software and any
+associated documentation will at all times remain with copyright
+holders.
+
+----------
+
+COPYRIGHT:
+
+  Copyright (C) 2000, 2001, 2002, 2003 Sun Microsystems, Inc. All Rights Reserved.
+
+</pre>
+```
+
+### `xmlxsd.md`
+
+```
+## The "xml:" Namespace
+
+### W3C Software and Document license
+<pre>
+From: https://www.w3.org/copyright/software-license-2023/
+Copied on 2024/10/15
+
+License
+
+By obtaining and/or copying this work, you (the licensee) agree that you have
+read, understood, and will comply with the following terms and conditions.
+
+Permission to copy, modify, and distribute this work, with or without modification,
+for any purpose and without fee or royalty is hereby granted, provided that you
+include the following on ALL copies of the work or portions thereof, including
+modifications:
+
+    The full text of this NOTICE in a location viewable to users of the
+    redistributed or derivative work.
+    Any pre-existing intellectual property disclaimers, notices, or terms and
+    conditions. If none exist, the W3C software and document short notice should
+    be included.
+    Notice of any changes or modifications, through a copyright statement on the
+    new code or document such as "This software or document includes material
+    copied from or derived from [title and URI of the W3C document]. Copyright ©
+    [$year-of-document] World Wide Web Consortium.
+    https://www.w3.org/copyright/software-license-2023/"
+
+Disclaimers
+
+THIS WORK IS PROVIDED "AS IS," AND COPYRIGHT HOLDERS MAKE NO REPRESENTATIONS OR
+WARRANTIES, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO, WARRANTIES OF
+MERCHANTABILITY OR FITNESS FOR ANY PARTICULAR PURPOSE OR THAT THE USE OF THE
+SOFTWARE OR DOCUMENT WILL NOT INFRINGE ANY THIRD PARTY PATENTS, COPYRIGHTS,
+TRADEMARKS OR OTHER RIGHTS.
+
+COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL OR
+CONSEQUENTIAL DAMAGES ARISING OUT OF ANY USE OF THE SOFTWARE OR DOCUMENT.
+
+The name and trademarks of copyright holders may NOT be used in advertising or
+publicity pertaining to the work without specific, written prior permission.
+Title to copyright in this work will at all times remain with copyright holders.
+</pre>
+```
+
+
+## RV7's torture packs (test/asm/rv64i/packs/): riscv64 assembly of gcc's torture programs, musl and compiler-rt's builtins
+
+`test/asm/rv64i/packs/PRODUCER-torture-O0.tar.xz` and `-O2.tar.xz` hold riscv64 assembly that clang 23 and riscv-none-elf-gcc 16.2.0
+made (`bin/rv64i-torture make`, by hand; doc/asm/RISCV64-SURVEY.md, "As built: RV7, the torture packs") from the programs of gcc 9.1.0's
+`gcc/testsuite/gcc.c-torture/execute/`, its `ieee/` and `builtins/` (as packaged by modernc.org/ccorpus2 v1.6.0, `test/c/corpora.edn`'s
+`:torture-execute`), distributed under the GNU General Public License version 3 or later: its text is in the section "gcc's testsuite
+(the IR of gcc.c-torture/execute ...)" above, and these packs are under it as that IR is. `PRODUCER-musl.tar.xz` holds the assembly of musl
+1.2.6's C files (and its riscv64 `.s` files and the preprocessed `.S` ones), under the MIT license (the section "musl: MIT License" above),
+and `PRODUCER-rtlib.tar.xz` that of llvm-project 23.1.5's `compiler-rt/lib/builtins` for riscv64, under the Apache License 2.0 with LLVM
+Exceptions (the section "LLVM (clang)" above; each builtin's source names it in its header). Each pack's manifest names its source pins.

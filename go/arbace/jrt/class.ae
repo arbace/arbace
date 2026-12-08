@@ -41,7 +41,7 @@
   "ClassInfo describes a class of the closed world (J2G-SPEC §5.11). j2g's j2g_classes.go
 registers one per class with Define at Go package initialization, giving Name, Modifiers,
 Kind, Super, Interfaces, Declaring, Simple and Go; the fields holding functions and member
-tables (IsInstance, Init, Enum, FromFn, SerialNew, Fields, Methods, Ctors) may refer to class variables
+tables (IsInstance, Init, Enum, FromFn, SerialNew, Alloc, Fields, Methods, Ctors) may refer to class variables
 of their own package and are therefore set in an init function, through Info (Go rejects
 initialization cycles that Java's classes have). Reflection's use of the member tables is
 phase 2's (JRT-NOTES.md).\n"
@@ -57,6 +57,14 @@ phase 2's (JRT-NOTES.md).\n"
 for stack traces (JRT-NOTES.md, \"Stack traces\")\n"} Go
     ^{:tag string :doc "the source file a compiled namespace's class was compiled from, \"walk.ae\",
 its frames' file in stack traces (standalone S6), or empty\n"} Source
+    ^{:tag bool :doc "the class is sealed (Class.isSealed; JBS54 (a)): j2g's for a translated class its forms declare sealed,
+or an enum with a constant's class body (JLS 8.9), set in the init function; the interpreter's for a class made at run
+time (CFGo.setPermitted)\n"} Sealed
+    ^{:tag (slice (* Class)) :doc "a sealed class's permitted subclasses of the closed world, in the order of javac's
+PermittedSubclasses attribute (JBS54 (a)), set in the init function\n"} Permits
+    ^{:tag (slice string) :doc "a sealed class made at run time: its permitted subclasses by binary name, in the same
+order (the interpreter's, CFGo.setPermitted), resolved by ForName at each Class.getPermittedSubclasses, a name with no
+class left out (as the JVM resolves the attribute's names then, leaving out one it cannot load)\n"} PermitNames
     ^{:tag (slice FieldInfo)} Fields
     ^{:tag (slice MethodInfo)} Methods
     ^{:tag (slice CtorInfo)} Ctors
@@ -67,6 +75,9 @@ its frames' file in stack traces (standalone S6), or empty\n"} Source
     ^{:tag (func [any] [any]) :doc "for a functional interface: wraps an IFn into its adapter\n"} FromFn
     ^{:tag (func [] [any]) :doc "the object made for deserialization (jdk.internal.jrt.SerialAlloc; serial.ae,
 JCS167): nil when the class's objects cannot be (ReflectionFactory.newConstructorForSerialization's null)\n"} SerialNew
+    ^{:tag (func [] [any]) :doc "the object Unsafe.allocateInstance makes (G4's A35; unsafe.ae): the class's zero struct, no constructor run
+(C_Alloc, written by j2g for each instantiated concrete class when the program reaches sun.misc.Unsafe.allocateInstance); nil
+when the class has none\n"} Alloc
     ^{:tag int64 :doc "the default serialVersionUID computed from the class's declaration (JCS168, arbace.classes.suid:
 j2g's for a translated class with J2G_DEFAULT_SUID=1, the Java forms' host's for an interpreted one), when HasSerialUID\n"} SerialUID
     ^{:tag bool :doc "SerialUID is set (jdk.internal.jrt.SerialAlloc.defaultSUID; ObjectStreamClass.computeDefaultSUID asks it first)\n"} HasSerialUID
@@ -88,7 +99,42 @@ Field.get/set do.\n"
 instance method) with boxed arguments and returns its boxed result (nil for void).\n"
   (struct ^string Name ^{:tag (slice (* Class))} Params ^{:tag (* Class)} Return ^int32 Modifiers
           ^{:tag (atomic/Pointer String) :doc "the interned name, made by Method.getName's first call (S6: compiled code's reflection asks it often, from many threads)\n"} interned
-          ^{:tag (func [any (slice any)] [any])} Invoke))
+          ^{:tag (func [any (slice any)] [any])} Invoke
+          ^{:tag (func [int32 any (slice any)] [any]) :doc "when not nil, the member table's dispatch function Invoke calls
+with Index (decodeMembers): the interpreter's typed calls call it directly (java-speed-1129)\n"} Disp
+          ^int32 Index
+          ^{:tag TInvoke :doc "when not nil, the member table's typed invoker, called with Index: the method's arguments
+by their kinds, its result in the slot of TRet's kind (java-speed2-1129; typedMember)\n"} TDisp
+          ^{:tag byte :doc "the kind of TDisp's result: J (Z B C S I J), D (F D) or L (a reference, or void)\n"} TRet))
+
+(go/type TInvoke
+  "TInvoke is a member table's typed invoker (java-speed2-1129, j2g's C_tinvoke; jrt's hand-written tables'
+literals): method i of the table on this, its argument k the long jk (Z B C S I J), the double dk (F D) or
+the object ak by its parameter's type; its result in the slot of its kind (MethodInfo.TRet), the others
+zero. Only the methods typedMember admits have a case.\n"
+  (func [int32 any int64 int64 int64 float64 float64 float64 any any any] [int64 float64 any]))
+
+(go/func typedMember
+  "typedMember: whether a method of parameters ps and result r has a case in its table's typed invoker
+(java-speed2-1129): at most three parameters, and a primitive parameter or a primitive result; as j2g's
+arbace.j2g.out/typed-member? and test/jrt/tables.ae's typed-member? decide it.\n"
+  ^bool [^{:tag (slice (* Class))} ps ^{:tag (* Class)} r]
+  (when (> (len ps) 3)
+    (return false))
+  (when (and (.IsPrimitive__Z r) (!= r Prim_void))
+    (return true))
+  (range [_ p ps]
+    (when (.IsPrimitive__Z p)
+      (return true)))
+  false)
+
+(go/func typedRet
+  "typedRet: the kind of a typed invoker's result for result class r (MethodInfo.TRet).\n"
+  ^byte [^{:tag (* Class)} r]
+  (switch (.-desc r)
+    (case [\Z \B \C \S \I \J] (return \J))
+    (case [\F \D] (return \D)))
+  \L)
 
 (go/type CtorInfo "CtorInfo is one constructor of a member table (§5.11).\n"
   (struct ^{:tag (slice (* Class))} Params ^int32 Modifiers ^{:tag (func [(slice any)] [any])} New))

@@ -1,0 +1,80 @@
+(ns arbace.repr.jvm.ops
+  "The JVM's instruction set (JVMS 6.5, Java SE 26), as repr/jvm's instructions name it (doc/jvm/SPEC.md §4): each opcode's
+  mnemonic and the kind of its operands, from which arbace.repr.jvm.full decodes and encodes a Code attribute's code array.
+  Written from the JVMS's tables; no code copied.
+
+  The operand kinds:
+    :none            no operand
+    :s1 :s2          bipush's signed byte, sipush's signed short
+    :cp1 :cp2        a constant pool index, one byte (ldc) or two
+    :local           a local variable index, one byte (two under wide)
+    :iinc            a local index and a signed constant, one byte each (two each under wide)
+    :br2 :br4        a branch offset relative to the instruction, signed, two bytes or four
+    :tableswitch :lookupswitch   the padded switches
+    :invokeinterface an index, the count byte and a zero byte
+    :invokedynamic   an index and two zero bytes
+    :newarray        the array type's code (T_BOOLEAN 4 ... T_LONG 11)
+    :multianewarray  an index and the dimensions
+    :wide            the wide prefix (its instruction an iload ... aload, istore ... astore, ret or iinc)
+  The reserved opcodes (breakpoint 202, impdep1 254, impdep2 255) and the unassigned ones are not instructions a class
+  file may hold (JVMS 4.9.1): a code array with one is kept as its bytes.")
+
+(def table
+  "[opcode mnemonic kind] for the 202 instructions."
+  (let [none (fn [code & names] (map-indexed (fn [i n] [(+ code i) n :none]) names))]
+    (vec
+     (concat
+      (none 0 'nop 'aconst_null 'iconst_m1 'iconst_0 'iconst_1 'iconst_2 'iconst_3 'iconst_4 'iconst_5 'lconst_0 'lconst_1
+            'fconst_0 'fconst_1 'fconst_2 'dconst_0 'dconst_1)
+      [[16 'bipush :s1] [17 'sipush :s2] [18 'ldc :cp1] [19 'ldc_w :cp2] [20 'ldc2_w :cp2]
+       [21 'iload :local] [22 'lload :local] [23 'fload :local] [24 'dload :local] [25 'aload :local]]
+      (none 26 'iload_0 'iload_1 'iload_2 'iload_3 'lload_0 'lload_1 'lload_2 'lload_3 'fload_0 'fload_1 'fload_2 'fload_3
+            'dload_0 'dload_1 'dload_2 'dload_3 'aload_0 'aload_1 'aload_2 'aload_3
+            'iaload 'laload 'faload 'daload 'aaload 'baload 'caload 'saload)
+      [[54 'istore :local] [55 'lstore :local] [56 'fstore :local] [57 'dstore :local] [58 'astore :local]]
+      (none 59 'istore_0 'istore_1 'istore_2 'istore_3 'lstore_0 'lstore_1 'lstore_2 'lstore_3 'fstore_0 'fstore_1 'fstore_2
+            'fstore_3 'dstore_0 'dstore_1 'dstore_2 'dstore_3 'astore_0 'astore_1 'astore_2 'astore_3
+            'iastore 'lastore 'fastore 'dastore 'aastore 'bastore 'castore 'sastore
+            'pop 'pop2 'dup 'dup_x1 'dup_x2 'dup2 'dup2_x1 'dup2_x2 'swap
+            'iadd 'ladd 'fadd 'dadd 'isub 'lsub 'fsub 'dsub 'imul 'lmul 'fmul 'dmul 'idiv 'ldiv 'fdiv 'ddiv
+            'irem 'lrem 'frem 'drem 'ineg 'lneg 'fneg 'dneg 'ishl 'lshl 'ishr 'lshr 'iushr 'lushr 'iand 'land 'ior 'lor
+            'ixor 'lxor)
+      [[132 'iinc :iinc]]
+      (none 133 'i2l 'i2f 'i2d 'l2i 'l2f 'l2d 'f2i 'f2l 'f2d 'd2i 'd2l 'd2f 'i2b 'i2c 'i2s
+            'lcmp 'fcmpl 'fcmpg 'dcmpl 'dcmpg)
+      (map-indexed (fn [i n] [(+ 153 i) n :br2])
+                   '[ifeq ifne iflt ifge ifgt ifle if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple if_acmpeq
+                     if_acmpne goto jsr])
+      [[169 'ret :local] [170 'tableswitch :tableswitch] [171 'lookupswitch :lookupswitch]]
+      (none 172 'ireturn 'lreturn 'freturn 'dreturn 'areturn 'return)
+      [[178 'getstatic :cp2] [179 'putstatic :cp2] [180 'getfield :cp2] [181 'putfield :cp2]
+       [182 'invokevirtual :cp2] [183 'invokespecial :cp2] [184 'invokestatic :cp2] [185 'invokeinterface :invokeinterface]
+       [186 'invokedynamic :invokedynamic] [187 'new :cp2] [188 'newarray :newarray] [189 'anewarray :cp2]
+       [190 'arraylength :none] [191 'athrow :none] [192 'checkcast :cp2] [193 'instanceof :cp2]
+       [194 'monitorenter :none] [195 'monitorexit :none] [196 'wide :wide] [197 'multianewarray :multianewarray]
+       [198 'ifnull :br2] [199 'ifnonnull :br2] [200 'goto_w :br4] [201 'jsr_w :br4]]))))
+
+(def ^"[Ljava.lang.Object;" by-code
+  "An object array of 256: the opcode's [mnemonic kind], nil for the reserved and unassigned."
+  (let [a (object-array 256)]
+    (doseq [[c n k] table] (aset a (int c) [n k]))
+    a))
+
+(def by-name "mnemonic -> [opcode kind]" (into {} (map (fn [[c n k]] [n [c k]]) table)))
+
+(def wide-ops
+  "The instructions wide may modify (JVMS 6.5 wide)."
+  '#{iload lload fload dload aload istore lstore fstore dstore astore ret iinc})
+
+(defn insn-length
+  "The length in bytes of a :full instruction [pc mnemonic operand ...] (the switches' padding by its pc)."
+  ^long [[pc nm & xs]]
+  (case (second (by-name nm))
+    :none 1
+    (:s1 :cp1 :local :newarray) 2
+    (:s2 :cp2 :iinc :br2) 3
+    :multianewarray 4
+    (:br4 :invokeinterface :invokedynamic) 5
+    :tableswitch (+ 1 (mod (- 4 (mod (inc (long pc)) 4)) 4) 12 (* 4 (count (nth xs 3))))
+    :lookupswitch (+ 1 (mod (- 4 (mod (inc (long pc)) 4)) 4) 8 (* 8 (count (second xs))))
+    :wide (if (= (first xs) 'iinc) 6 4)))

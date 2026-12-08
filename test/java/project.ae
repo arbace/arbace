@@ -10,7 +10,9 @@
         values separated by tabs (bin/java-project reads it with read -a), the paths absolute
         (relative to BASE; $NAME/... under --root NAME=DIR; a coordinate g:a:v in the Maven
         repository); before them the line `outside` with :outside's values (platform,
-        class-path: the declarations outside the world j2g takes, A8 and A8b); first among
+        class-path: the declarations outside the world j2g takes, A8 and A8b), then, when there are rules, `roots-by` with :roots-by's rules
+        (G4's A28: one EDN map a value; a {:names-in GLOBS} rule's globs and an A28 rule's $NAME/... or absolute
+        :name-suffixes globs resolved as the paths are) and `roots-by-files` with the files those globs match; first among
         them :jdk-extra's modules (A15, the program's world extension: kind jdk, the JDK
         module's source directories in jdk26u's tree, $jdk26u/src/MODULE/{share,unix,linux}/classes,
         its closure and its j2g variants)
@@ -27,7 +29,8 @@
         tree's, as a class path loads it, a later tree's differing copy listed in FILE (`REL
         MODULE` a line, MODULE the tree's directory name) and an equal one silent"
   (:require [arbace.string :as str]
-            [arbace.java.io :as io])
+            [arbace.java.io :as io]
+            [arbace.j2g.meta :as meta])
   (:import (java.io File PushbackReader)))
 
 (defn- read-edn [f]
@@ -46,9 +49,35 @@
 ;; the model
 
 (def ^:private module-keys
-  #{:name :src :resources :deps :artifacts :javac :release :artifact :closure :patches})
+  #{:name :src :resources :deps :artifacts :javac :release :artifact :closure :patches :location})
 
-(def ^:private java-keys #{:release :javac :repository :modules :outside :shadow :jdk-extra})
+(def ^:private java-keys #{:release :javac :repository :modules :outside :shadow :resource-shadow :jdk-extra :roots-by})
+
+(defn- check-roots-by
+  "The :roots-by rules (G4's A28): reflective roots by rule, each {:subtype-of CLASS-or-[CLASS ...] :name-suffixes GLOB-or-[GLOB ...]
+  :concrete BOOL}: every concrete class of the program's modules a subtype of one of the classes whose simple name ends with a line
+  of a resource a glob matches is rooted with its no-argument constructor (j2g --roots-by, arbace.j2g.meta/rule-roots)."
+  [file j]
+  (let [rules (:roots-by j)
+        strs? (fn [x] (or (and (string? x) (seq x)) (and (vector? x) (seq x) (every? #(and (string? %) (seq %)) x))))]
+    (when-not (or (nil? rules) (vector? rules))
+      (fail file ": :roots-by is a vector of rules {:subtype-of CLASS :name-suffixes GLOBS} (A28)"))
+    (doseq [r rules]
+      (when-not (map? r) (fail file ": a :roots-by rule is a map: " (pr-str r)))
+      ;; {:names-in GLOBS}: the own classes the files the globs match name (files of the tree, outside the resources)
+      (when (contains? r :names-in)
+        (when-let [bad (seq (remove #{:names-in} (keys r)))]
+          (fail file ": :roots-by: a :names-in rule has no other key: " (vec bad) " in " (pr-str r)))
+        (when-not (strs? (:names-in r))
+          (fail file ": :roots-by :names-in is a glob over the file system ($NAME/..., absolute or under the base) or a vector of them: " (pr-str r))))
+      (when-let [bad (when-not (contains? r :names-in) (seq (remove #{:subtype-of :name-suffixes :concrete} (keys r))))]
+        (fail file ": :roots-by: unknown keys " (vec bad) " in " (pr-str r)))
+      (when-not (or (contains? r :names-in) (strs? (:subtype-of r)))
+        (fail file ": :roots-by needs :subtype-of, a class's binary name or a vector of them: " (pr-str r)))
+      (when-not (or (contains? r :names-in) (strs? (:name-suffixes r)))
+        (fail file ": :roots-by needs :name-suffixes, a glob over the modules' resources or ($NAME/..., absolute) the file system (a file of one suffix a line) or a vector of them: " (pr-str r)))
+      (when-not (contains? #{nil true false} (:concrete r))
+        (fail file ": :roots-by :concrete is true (the default) or false: " (pr-str r))))))
 
 (def ^:private jdk-extra-keys #{:module :closure :classes :variants})
 
@@ -109,14 +138,20 @@
          (case kind :jar ".jar" :sources "-sources.jar"))))
 
 (defn- resolve-path
-  "A path of the model: $NAME/rest under the root NAME, absolute as is, else under base."
+  "A path of the model: $NAME/rest under the root NAME (plan makes the roots canonical: an absolute path, else a failure),
+  absolute as is, else under base."
   [base roots p]
   (let [p (str p)]
     (cond
       (str/starts-with? p "$") (let [i (or (str/index-of p "/") (count p))
                                      n (subs p 1 i)
-                                     d (or (get roots n) (fail "no root " n " (--root " n "=DIR) for " p))]
-                                 (str d (subs p i)))
+                                     d (or (get roots n) (fail "no root " n " (--root " n "=DIR) for " p))
+                                     r (str d (subs p i))]
+                                 ;; review-1206: a glob over the file system that is not absolute would be read as a
+                                 ;; resources' glob by j2g, silently matching nothing
+                                 (when-not (str/starts-with? r "/")
+                                   (fail "the root " n " (--root " n "=" d ") does not resolve " p " into an absolute path"))
+                                 r)
       (str/starts-with? p "/") p
       :else (str base "/" p))))
 
@@ -153,6 +188,8 @@
           (fail file ": module " (:name md) ": :resources is a vector of directories, or :jar (an artifact's binary jar's)"))
         (when (and (= :jar (:resources md)) (not (:artifact md)))
           (fail file ": module " (:name md) ": :resources :jar is an artifact's"))
+        (when-not (or (nil? (:location md)) (and (string? (:location md)) (seq (:location md))))
+          (fail file ": module " (:name md) ": :location is a path (the module's jar or class directory as the JDK's class path names it)"))
         (doseq [d (:deps md)]
           (when-not (some #{d} names) (fail file ": module " (:name md) ": no module " d " (:deps)"))))
       (when-let [dup (seq (for [[n c] (frequencies names) :when (> c 1)] n))]
@@ -160,6 +197,10 @@
       (when-not (contains? #{nil true false} (:shadow j))
         (fail file ": :shadow is true (the default: a class in two modules the first's) or false (an error)"))
       (check-jdk-extra file j)
+      (check-roots-by file j)
+      (when-not (or (nil? (:resource-shadow j))
+                    (and (vector? (:resource-shadow j)) (every? #(and (string? %) (seq %)) (:resource-shadow j))))
+        (fail file ": :resource-shadow is a vector of resource paths (outside META-INF: in two modules that differ, the first's)"))
       j)))
 
 (defn- topo
@@ -200,8 +241,10 @@
         (loop [[a b & more :as os] opts acc {:roots {}}]
           (case a
             nil acc
+            ;; review-1206: the directory canonical (absolute), as base is: a relative --root resolved $NAME/... globs into
+            ;; relative ones, which j2g reads as resources' globs
             "--root" (let [i (or (str/index-of b "=") (fail "--root NAME=DIR"))]
-                       (recur more (assoc-in acc [:roots (subs b 0 i)] (subs b (inc i)))))
+                       (recur more (assoc-in acc [:roots (subs b 0 i)] (.getCanonicalPath (io/file (subs b (inc i)))))))
             "--repository" (recur more (assoc acc :repository b))
             (fail "plan: unknown option " a)))
         base (.getCanonicalPath (io/file base))
@@ -215,6 +258,25 @@
               (coord-path repo c kind))]
     ;; the declarations outside the world j2g takes (A8, A8b): the program's line, before the modules'
     (println (tsv-line "outside" (map name (:outside j))))
+    ;; the reflective roots by rule (G4's A28): the rules, one EDN map a value, after `outside`
+    ;; the rules' globs over the file system resolved as the model's paths: a :names-in rule's all ($NAME/..., absolute, else
+    ;; under base), an A28 rule's :name-suffixes those that are $NAME/... or absolute (the rest match the resources' paths);
+    ;; the files they match listed in `roots-by-files` (bin/java-project's roots-by-files.sha256, in the program's key)
+    (when (seq (:roots-by j))
+      (let [vs (fn [g] (if (string? g) [g] g))
+            fs? (fn [^String g] (or (str/starts-with? g "$") (str/starts-with? g "/")))
+            rules (for [r (:roots-by j)]
+                    (if (contains? r :names-in)
+                      {:names-in (mapv rp (vs (:names-in r)))}
+                      (update r :name-suffixes (fn [g] (let [v (mapv #(if (fs? %) (rp %) %) (vs g))]
+                                                         (if (string? g) (first v) v))))))
+            globs (mapcat (fn [r] (if (:names-in r) (:names-in r) (filter #(str/starts-with? % "/") (vs (:name-suffixes r))))) rules)]
+        (println (tsv-line "roots-by" (map pr-str rules)))
+        (when-let [fs (seq (distinct (mapcat meta/glob-files globs)))]
+          (println (tsv-line "roots-by-files" fs)))))
+    ;; the resources outside META-INF the program accepts in two modules that differ (the first module's): after `outside`
+    (when (seq (:resource-shadow j))
+      (println (tsv-line "resource-shadow" (:resource-shadow j))))
     ;; :jdk-extra (A15): the JDK modules of the program's world extension, first (a JDK module's resources
     ;; before the class path's, as the platform's loaders find them), each a module of kind jdk whose
     ;; sources are jdk26u's ($jdk26u, bin/java-project's --root jdk26u=DIR) source directories of the
@@ -242,7 +304,7 @@
       (println (tsv-line "variants" (map rp variants)))
       (println (tsv-line "shadow" [(if (false? (:shadow j)) "no" "yes")]))
       (println "end"))
-    (doseq [{:keys [name src resources artifacts javac release artifact closure patches]} mods
+    (doseq [{:keys [name src resources artifacts javac release artifact closure patches location]} mods
             :let [ds (deps* by order name)
                   ;; the binary jars on the class path: its own :artifacts and its dependencies'
                   arts (distinct (concat artifacts (mapcat #(:artifacts (by %)) ds)))]]
@@ -262,6 +324,8 @@
       (println (tsv-line "roots" (:roots closure)))
       (println (tsv-line "optional" (:optional closure)))
       (println (tsv-line "patches" (map rp patches)))
+      ;; the module's location (the Ghidra demo's job 4, round 5): j2g's --entry-location of its entry
+      (println (tsv-line "location" [(if location (rp location) "")]))
       (println (tsv-line "shadow" [(if (false? (:shadow j)) "no" "yes")]))
       (println "end"))))
 

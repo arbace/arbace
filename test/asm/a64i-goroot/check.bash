@@ -32,6 +32,10 @@ genv=(GOROOT="$GOROOT" GOTOOLCHAIN=local GOFLAGS= GOENV=off GOPROXY=off GOEXPERI
   && mv "$W/importcfg.tmp" "$W/importcfg" || { echo "FAIL: a64i goroot-check: go list -export std" >&2; exit 1; }
 TAGS="$(cd "$W" && env "${genv[@]}" "$GOROOT/bin/go" list -f '{{join context.ReleaseTags " "}} {{join context.ToolTags " "}}' runtime) linux arm64 gc test_run"
 export TAGS
+# the guest's GOROOT (RV9+): the go command and its tools for linux/arm64, which the programs that run go run on a64i (built by TamaGo's
+# go like the rv64i check's, bin/lib/rv64i/guest-goroot.bash); Go's telemetry off in the guest's configuration directory
+export A64I_GUEST_GOROOT=${A64I_GUEST_GOROOT:-$(GUEST_GOROOT_GOCACHE=$GOCACHE bash "$root/bin/lib/rv64i/guest-goroot.bash" "$root" arm64)}
+mkdir -p "$W/guest-config/go/telemetry"; echo off > "$W/guest-config/go/telemetry/mode"
 # the built programs kept (W/built/KEY): KEY the hash of the Go tree's pin (seed/goroot.sha256, VERSION), the corpus's ($GOROOT/test's
 # pin, goi's linux record) and one.bash, which builds them; other keys' directories removed; A64I_GOROOT_NOCACHE=1 builds them all
 if [ -z "${A64I_GOROOT_NOCACHE:-}" ]; then
@@ -83,7 +87,7 @@ else echo "FAIL: control goroot-4: helloworld.go with no recorded pass under A64
 # queue 308's second rule and its control goroot-5: a64i's budget is CPU time, not the wall clock. helloworld.go with A64I a shim
 # that sleeps 3 s and then runs a64i, under A64I_GOROOT_TMO=2: 3 s of wall time, almost no CPU time, so it passes (a wall budget
 # would time it out); with a shim that spins on the CPU, it is over its 2 s of CPU time: timeout, as it must
-printf '#!/bin/sh\nsleep 3\nexec "%s" "$@"\n' "$A64I" > "$W/a64i-sleep"; printf '#!/bin/sh\nwhile :; do :; done\n' > "$W/a64i-spin"; chmod +x "$W/a64i-sleep" "$W/a64i-spin"
+printf '#!/bin/sh\n%s 3\nexec "%s" "$@"\n' "$(command -v sleep)" "$A64I" > "$W/a64i-sleep"; printf '#!/bin/sh\nwhile :; do :; done\n' > "$W/a64i-spin"; chmod +x "$W/a64i-sleep" "$W/a64i-spin"
 tmo_run() { rm -rf "$rw"; mkdir -p "$rw"; cp "$W/importcfg" "$rw/"; W=$rw A64I=$1 A64I_GOROOT_TMO=2 bash "$root/test/asm/a64i-goroot/one.bash" helloworld.go; cut -f2 "$rw/res/helloworld.go.tsv" 2>/dev/null; }
 r3=$(tmo_run "$W/a64i-sleep") r4=$(tmo_run "$W/a64i-spin"); rm -rf "$rw" "$W/a64i-sleep" "$W/a64i-spin"
 if [ "$r3" = pass ]; then echo "a64i goroot-check: rule: a64i's budget is CPU time (helloworld.go after 3 s of sleep under A64I_GOROOT_TMO=2: pass)"

@@ -23,6 +23,10 @@
   (:require [arbace.string :as str])
   (:import (java.io File FileOutputStream PrintStream BufferedOutputStream)))
 
+;; (oc-tail) the runtime told that it runs at the light level (jdk/ocaml's Rt/LIGHT): a deep call goes on on a fresh thread (Rt/hop: the
+;; interpreter's 10,000 frames a thread), Gc.stat's heap is the program's (ExtGc/gcStat: stage 0's own heap left out)
+(System/setProperty "ocaml.rt.light" "1")
+
 (defn- cause [^Throwable e]
   (let [^Throwable c (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e))))
         m (.getMessage c)]
@@ -100,14 +104,64 @@
 
 (defn- set-loader! [] ((eval '(fn [f] (ocaml.rt.Main/setLoader f))) (plugin-loader)))
 
+;; (oc-design, the user's decision of 2026-11-28) the light level's signals of the OS: test/ocaml/o2j/host.ae's Go forms on goi, in this
+;; process, as the runtime's HostSys light host (HostSys/setLight; ExtSignal's sigaction, sigwait and kill of another process); loaded at
+;; its first use (goi's load, about a second of CPU), or before the program starts when a run hook waits for its start (host-ready!)
+(def ^:private host-file (str (.getParent (File. ^String *file*)) "/host.ae"))
+(def ^:private host-loaded (atom false))
+
+(defn- host! []
+  (locking host-loaded
+    (when-not @host-loaded
+      (binding [*ns* *ns*] (load-file host-file))
+      (reset! host-loaded true))))
+
+(defn- light-host []
+  (reify java.util.function.Function
+    (apply [_ x]
+      (let [^objects x x op (aget x 0) a (aget x 1) b (aget x 2)]
+        (if (= op "gccount")
+          ;; (oc-speed-1129) Go's completed collections (memwatch.ae's NumGC), -1 without it; host.ae not loaded for it
+          (long (if-let [f (resolve 'go.ocaml.o2jmem/NumGC)] (f) -1))
+          (do (host!)
+              (long (case op
+                      "sigaction" ((resolve 'go.ocaml.o2jhost/Sigaction) a b)
+                      "sigwait" ((resolve 'go.ocaml.o2jhost/Sigwait))
+                      "kill" ((resolve 'go.ocaml.o2jhost/Kill) a b)
+                      ;; (oc-tail-1129) Unix.execv's request (HostSys/lightExec): returns only when the exec failed, its errno
+                      "exec" ((resolve 'go.ocaml.o2jhost/Exec) a)))))))))
+
+(defn- set-host! [] ((eval '(fn [f] (ocaml.rt.HostSys/setLight f))) (light-host)))
+
+;; (oc-speed-1129) the memory limit raised with the live heap (test/ocaml/o2j/memwatch.ae): started before the units are defined, whose
+;; load is most of a large program's live heap; O2J_MEM_HEADROOM MiB at most above it (default 2048, 0: none)
+(def ^:private memwatch-file (str (.getParent (File. ^String *file*)) "/memwatch.ae"))
+
+(defn- mem-watch! []
+  (let [h (Long/parseLong (or (System/getenv "O2J_MEM_HEADROOM") "2048"))]
+    (binding [*ns* *ns*] (load-file memwatch-file))
+    (when (pos? h)
+      ((resolve 'go.ocaml.o2jmem/Watch) h))))
+
+;; O2J_READY_FILE (bin/oi's o2j_alone, a run hook's program): the program's load is not its time. The host loaded and the units
+;; defined, the file is written before the program's main starts; the hook's sleep waits for it (bin/oi's hook_sleep: a run hook's
+;; `sleep N` counts from the program's start, as the load allowance counts the CPU of the load apart, o2j_cpu)
+(defn- host-ready! []
+  (when-let [f (System/getenv "O2J_READY_FILE")]
+    (host!)
+    (spit f "ready\n")))
+
 (defn- single [argv]
   (let [[files [_ & args]] (split-with #(not= "--" %) argv)]
     (when-not
-      (try (require 'ocaml.rt)
+      (try (mem-watch!)
+           (require 'ocaml.rt)
            (set-loader!)
+           (set-host!)
            (doseq [f files] (load-file f))
            (drop-analysed!)
            (eval (list 'ocaml.rt.Main/setUnits (list 'into-array 'String (vec (unit-names files)))))
+           (host-ready!)
            true
            (catch Throwable e
              (.println System/err (str "o2j: load-failed: " (one-line (cause e))))
@@ -117,12 +171,16 @@
     (eval (list 'ocaml.u.M__main/main (list 'into-array 'String (vec (cons (or (System/getenv "O2J_ARGV0") (.getAbsolutePath (File. ^String (last files)))) args)))))))
 
 (defn- batch [list-file results timeout libdir]
+  (mem-watch!)
   (require 'ocaml.rt)
   (set-loader!)
+  (set-host!)
   (let [loaded (atom #{})
         out0 System/out err0 System/err
         ms (* 1000 (Long/parseLong timeout))
-        io-reset (try (eval '(fn [] (ocaml.rt.ExtIo/reset))) (catch Throwable _ (fn [] nil)))]
+        io-reset (try (eval '(fn [] (ocaml.rt.ExtIo/reset))) (catch Throwable _ (fn [] nil)))
+        exit-code (eval '(fn [] ocaml.rt.Main/exitCode))]
+    (eval '(set! ocaml.rt.Main/batch true))
     (with-open [res (java.io.FileWriter. ^String results true)]
       (doseq [line (str/split-lines (slurp list-file))
               :when (seq line)
@@ -150,8 +208,14 @@
                 t (Thread. ^Runnable (fn [] (reset! status (try (run argv) (catch Throwable e (.println System/err (str "o2j: " e)) 125)))))]
             (.setDaemon t true)
             (.start t)
-            (.join t ms)
-            (when (.isAlive t)
+            ;; (queue 603) the program's exit in another of its threads (Main/otherExit, batch true): its status the program's
+            (loop [left ms]
+              (when (and (.isAlive t) (pos? left) (neg? (long (exit-code))))
+                (.join t (min left 50))
+                (recur (- left 50))))
+            (when (and (.isAlive t) (not (neg? (long (exit-code)))))
+              (reset! status (exit-code)))
+            (when (and (.isAlive t) (neg? (long (exit-code))))
               (.flush ps)
               (System/setOut out0) (System/setErr err0)
               (.write res (str id "\ttimeout\t" timeout "\n"))
@@ -168,7 +232,7 @@
         (.flush res)
         ;; a program that ended with domains still running (parallel/backup_thread's): they would write into the next
         ;; program's output, so the process ends here (status 4) and the driver runs the rest in a new one (OT9's work)
-        (when (pos? (long (eval 'ocaml.rt.Effects/domainsRunning)))
+        (when (or (pos? (long (eval 'ocaml.rt.Effects/domainsRunning))) (not (neg? (long (exit-code)))))
           (System/exit 4))))
     (System/exit 0)))
 

@@ -1,0 +1,551 @@
+(ns arbace.repr.jvm.full
+  "repr/jvm's :full layer (doc/jvm/SPEC.md §3): a class file (JVMS 4, Java SE 26) as JVM forms that keep every byte's
+  decision (the constant pool in its order with its indices, the members and attributes in their order, the code's
+  offsets, the producer's StackMapTable frames), and back: (decode bytes) is the forms, (encode forms) the bytes, byte for
+  byte the original's by construction. Each attribute is decoded into its structure and encoded again on the spot; one
+  whose structure does not give its bytes back (an unknown attribute, a malformed or non-canonical one) is kept as its
+  bytes, (attr NAME (hex \"...\")), and so is a Utf8 entry whose modified UTF-8 is not the canonical encoding of its
+  string, (Utf8 (hex \"...\")). Arbace's own reader and writer, after jrt.classfile (test/jrt/classfile.ae) and
+  arbace.repr.java.classfile, whose byte and modified UTF-8 readers it follows; written from the JVMS, no code copied."
+  (:require [arbace.repr.jvm.ops :as ops])
+  (:import (java.io ByteArrayOutputStream)))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading: a cursor p (a long array of one) over bytes b
+
+(defn- at ^long [^longs p] (aget p 0))
+(defn- skip! [^longs p ^long n] (aset p 0 (+ (aget p 0) n)))
+(defn- u1! ^long [^bytes b ^longs p] (let [i (aget p 0)] (aset p 0 (inc i)) (bit-and (long (aget b (int i))) 0xff)))
+(defn- u2! ^long [^bytes b ^longs p] (let [h (u1! b p)] (bit-or (bit-shift-left h 8) (u1! b p))))
+(defn- u4! ^long [^bytes b ^longs p] (let [h (u2! b p)] (bit-or (bit-shift-left h 16) (u2! b p))))
+(defn- s1! ^long [^bytes b ^longs p] (let [v (u1! b p)] (if (>= v 0x80) (- v 0x100) v)))
+(defn- s2! ^long [^bytes b ^longs p] (let [v (u2! b p)] (if (>= v 0x8000) (- v 0x10000) v)))
+(defn- s4! ^long [^bytes b ^longs p] (long (unchecked-int (u4! b p))))
+
+(defn- rep
+  "n results of (f), in order (no laziness: f reads)."
+  [^long n f]
+  (loop [i 0 out (transient [])] (if (< i n) (recur (inc i) (conj! out (f))) (persistent! out))))
+
+(def ^:private hexf (java.util.HexFormat/of))
+(defn hex
+  "(hex \"...\"): n bytes of b from i as a form."
+  ([^bytes b] (hex b 0 (alength b)))
+  ([^bytes b ^long i ^long n] (list 'hex (.formatHex ^java.util.HexFormat hexf b (int i) (int (+ i n))))))
+(defn unhex ^bytes [h]
+  (when-not (and (seq? h) (= 'hex (first h)) (string? (second h)))
+    (throw (ex-info (str "repr/jvm: not a (hex \"...\") form: " (pr-str h)) {})))
+  (.parseHex ^java.util.HexFormat hexf ^CharSequence (second h)))
+(defn- hex! [^bytes b ^longs p ^long n]
+  (let [i (at p)]
+    (when (> (+ i n) (alength b)) (throw (ex-info "repr/jvm: past the end" {:at i :n n})))
+    (skip! p n) (hex b i n)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; writing: a ByteArrayOutputStream o
+
+(defn- w1 [^ByteArrayOutputStream o ^long v] (.write o (int (bit-and v 0xff))))
+(defn- w2 [^ByteArrayOutputStream o ^long v] (w1 o (bit-shift-right v 8)) (w1 o v))
+(defn- w4 [^ByteArrayOutputStream o ^long v] (w2 o (bit-shift-right v 16)) (w2 o v))
+(defn- wb [^ByteArrayOutputStream o ^bytes bs] (.write o bs 0 (alength bs)))
+(defn- out ^ByteArrayOutputStream [] (ByteArrayOutputStream.))
+(defn- bytes-of ^bytes [^ByteArrayOutputStream o] (.toByteArray o))
+
+(defn- check-u [^long v ^long bits what]
+  (when (or (neg? v) (>= v (bit-shift-left 1 bits)))
+    (throw (ex-info (str "repr/jvm: " what " " v " does not fit in " bits " bits") {:value v})))
+  v)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; modified UTF-8 (JVMS 4.4.7)
+
+(defn- mutf8-decode
+  "The string of n bytes at i, or nil when they are not modified UTF-8 (a zero byte, a bad sequence)."
+  [^bytes b ^long i ^long n]
+  (let [sb (StringBuilder.) end (+ i n)
+        u (fn ^long [^long j] (bit-and (long (aget b (int j))) 0xff))]
+    (loop [j i]
+      (if (>= j end)
+        (str sb)
+        (let [c (u j)]
+          (cond
+            (and (pos? c) (< c 0x80)) (do (.append sb (char c)) (recur (inc j)))
+            (= (bit-and c 0xe0) 0xc0)
+            (when (and (< (inc j) end) (= 0x80 (bit-and (u (inc j)) 0xc0)))
+              (.append sb (char (bit-or (bit-shift-left (bit-and c 0x1f) 6) (bit-and (u (inc j)) 0x3f))))
+              (recur (+ j 2)))
+            (= (bit-and c 0xf0) 0xe0)
+            (when (and (< (+ j 2) end) (= 0x80 (bit-and (u (inc j)) 0xc0)) (= 0x80 (bit-and (u (+ j 2)) 0xc0)))
+              (.append sb (char (bit-or (bit-shift-left (bit-and c 0x0f) 12) (bit-shift-left (bit-and (u (inc j)) 0x3f) 6)
+                                        (bit-and (u (+ j 2)) 0x3f))))
+              (recur (+ j 3)))
+            :else nil))))))
+
+(defn mutf8-encode
+  "A string's modified UTF-8."
+  ^bytes [^String s]
+  (let [o (out) n (.length s)]
+    (dotimes [k n]
+      (let [c (int (.charAt s k))]
+        (cond
+          (and (pos? c) (< c 0x80)) (w1 o c)
+          (< c 0x800) (do (w1 o (bit-or 0xc0 (bit-shift-right c 6))) (w1 o (bit-or 0x80 (bit-and c 0x3f))))
+          :else (do (w1 o (bit-or 0xe0 (bit-shift-right c 12))) (w1 o (bit-or 0x80 (bit-and (bit-shift-right c 6) 0x3f)))
+                    (w1 o (bit-or 0x80 (bit-and c 0x3f)))))))
+    (bytes-of o)))
+
+(defn- bytes= [^bytes a ^bytes b] (java.util.Arrays/equals a b))
+(defn- slice ^bytes [^bytes b ^long i ^long n] (java.util.Arrays/copyOfRange b (int i) (int (+ i n))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the constant pool (JVMS 4.4)
+
+(def pool-tags
+  "tag -> the entry's head and its operands' widths (in bytes; :utf8 Utf8's, :8 a Long's or a Double's bits)."
+  {1 ['Utf8 :utf8] 3 ['Integer [4]] 4 ['Float [4]] 5 ['Long :8] 6 ['Double :8] 7 ['Class [2]] 8 ['String [2]]
+   9 ['Fieldref [2 2]] 10 ['Methodref [2 2]] 11 ['InterfaceMethodref [2 2]] 12 ['NameAndType [2 2]]
+   15 ['MethodHandle [1 2]] 16 ['MethodType [2]] 17 ['Dynamic [2 2]] 18 ['InvokeDynamic [2 2]] 19 ['Module [2]]
+   20 ['Package [2]]})
+
+(def pool-heads (into {} (map (fn [[t [h w]]] [h [t w]]) pool-tags)))
+
+(defn- read-pool
+  "[entries names]: entries the pool's [index form] in order; names an object array of the Utf8 entries' strings."
+  [^bytes b ^longs p]
+  (let [n (u2! b p)
+        names (object-array (max n 1))]
+    (loop [k 1 out (transient [])]
+      (if (>= k n)
+        [(persistent! out) names]
+        (let [tag (u1! b p)
+              [head w] (or (pool-tags tag) (throw (ex-info (str "repr/jvm: constant pool tag " tag " at entry " k) {:tag tag})))]
+          (case w
+            :utf8 (let [len (u2! b p) i (at p)
+                        s (mutf8-decode b i len)
+                        form (if (and s (bytes= (mutf8-encode s) (slice b i len)))
+                               (do (aset names k s) (list 'Utf8 s))
+                               (list 'Utf8 (hex b i len)))]
+                    (when (> (+ i len) (alength b)) (throw (ex-info "repr/jvm: a Utf8 past the end" {:entry k})))
+                    (skip! p len)
+                    (recur (inc k) (conj! out [k form])))
+            :8 (let [hi (u4! b p) lo (u4! b p)
+                     v (bit-or (bit-shift-left hi 32) lo)]
+                 (recur (+ k 2) (conj! out [k (list head (if (= head 'Long) v (list 'bits (format "%016x" v))))])))
+            (let [ops (mapv (fn [width] (case (int width) 1 (u1! b p) 2 (u2! b p) 4 (u4! b p))) w)
+                  ops (case head
+                        Integer [(long (unchecked-int (first ops)))]
+                        Float [(list 'bits (format "%08x" (first ops)))]
+                        ops)]
+              (recur (inc k) (conj! out [k (apply list head ops)])))))))))
+
+(defn- bits-value ^long [x]
+  (if (and (seq? x) (= 'bits (first x))) (Long/parseUnsignedLong ^String (second x) 16)
+      (throw (ex-info (str "repr/jvm: not a (bits \"...\") form: " (pr-str x)) {}))))
+
+(defn- write-pool [^ByteArrayOutputStream o entries]
+  (let [n (if (seq entries)
+            (let [[k form] (peek (vec entries))] (+ k (if ('#{Long Double} (first form)) 2 1)))
+            1)]
+    (w2 o (check-u n 16 "the constant pool's count"))
+    (loop [expect 1 es (seq entries)]
+      (when es
+        (let [[k form] (first es) head (first form)
+              [tag w] (or (pool-heads head) (throw (ex-info (str "repr/jvm: no constant pool entry " head) {:form form})))]
+          (when (not= k expect)
+            (throw (ex-info (str "repr/jvm: constant pool entry " k " where " expect " is due") {:form form})))
+          (w1 o tag)
+          (case w
+            :utf8 (let [x (second form)
+                        bs (if (string? x) (mutf8-encode x) (unhex x))]
+                    (w2 o (check-u (alength bs) 16 "a Utf8's length")) (wb o bs))
+            :8 (let [v (long (if (= head 'Long) (second form) (bits-value (second form))))]
+                 (w4 o (unsigned-bit-shift-right v 32)) (w4 o v))
+            (let [ops (case head
+                        Integer [(bit-and (long (second form)) 0xffffffff)]
+                        Float [(bits-value (second form))]
+                        (rest form))]
+              (when (not= (count ops) (count w)) (throw (ex-info (str "repr/jvm: " head " takes " (count w) " operands") {:form form})))
+              (doseq [[width v] (map vector w ops)]
+                (case (int width) 1 (w1 o (check-u v 8 (str head))) 2 (w2 o (check-u v 16 (str head))) 4 (w4 o v)))))
+          (recur (+ (long k) (if (#{:8} w) 2 1)) (next es)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; code (JVMS 4.7.3, 6.5)
+
+(defn- decode-code
+  "A code array of n bytes at i as [[pc mnemonic operand...] ...]; nil when it holds no instruction sequence."
+  [^bytes b ^long i ^long n]
+  (try
+    (let [p (long-array [i]) end (+ i n)]
+      (loop [out (transient [])]
+        (let [start (at p)]
+          (cond
+            (= start end) (persistent! out)
+            (> start end) nil
+            :else
+            (let [pc (- start i)
+                  op (u1! b p)
+                  [nm kind] (or (aget ^objects ops/by-code (int op)) (throw (ex-info "reserved opcode" {})))
+                  insn (case kind
+                         :none [pc nm]
+                         :s1 [pc nm (s1! b p)]
+                         :s2 [pc nm (s2! b p)]
+                         :cp1 [pc nm (u1! b p)]
+                         :cp2 [pc nm (u2! b p)]
+                         :local [pc nm (u1! b p)]
+                         :iinc (let [x (u1! b p)] [pc nm x (s1! b p)])
+                         :br2 [pc nm (s2! b p)]
+                         :br4 [pc nm (s4! b p)]
+                         :newarray [pc nm (u1! b p)]
+                         :multianewarray (let [x (u2! b p)] [pc nm x (u1! b p)])
+                         :invokeinterface (let [x (u2! b p) c (u1! b p) z (u1! b p)]
+                                            (if (zero? z) [pc nm x c] [pc nm x c z]))
+                         :invokedynamic (let [x (u2! b p) z1 (u1! b p) z2 (u1! b p)]
+                                          (if (and (zero? z1) (zero? z2)) [pc nm x] [pc nm x z1 z2]))
+                         (:tableswitch :lookupswitch)
+                         (let [pad (mod (- 4 (mod (inc pc) 4)) 4)]
+                           (dotimes [_ pad] (when-not (zero? (u1! b p)) (throw (ex-info "switch padding" {}))))
+                           (if (= kind :tableswitch)
+                             (let [d (s4! b p) lo (s4! b p) hi (s4! b p)]
+                               (when (or (< hi lo) (> (- hi lo) 65535)) (throw (ex-info "tableswitch bounds" {})))
+                               [pc nm d lo hi (rep (inc (- hi lo)) #(s4! b p))])
+                             (let [d (s4! b p) np (s4! b p)]
+                               (when (or (neg? np) (> np 65536)) (throw (ex-info "lookupswitch count" {})))
+                               [pc nm d (rep np (fn [] (let [m (s4! b p)] [m (s4! b p)])))])))
+                         :wide
+                         (let [op2 (u1! b p)
+                               [nm2 _] (or (aget ^objects ops/by-code (int op2)) (throw (ex-info "wide" {})))]
+                           (when-not (ops/wide-ops nm2) (throw (ex-info "wide" {})))
+                           (if (= nm2 'iinc)
+                             (let [x (u2! b p)] [pc nm nm2 x (s2! b p)])
+                             [pc nm nm2 (u2! b p)])))]
+              (recur (conj! out insn)))))))
+    (catch Exception _ nil)))
+
+(defn- encode-code ^bytes [insns]
+  (let [o (out)]
+    (doseq [[pc nm & xs :as insn] insns]
+      (let [[op kind] (or (ops/by-name nm) (throw (ex-info (str "repr/jvm: no instruction " nm) {:insn insn})))
+            here (.size o)]
+        (when (not= pc here) (throw (ex-info (str "repr/jvm: instruction at " pc " where the code is at " here) {:insn insn})))
+        (w1 o op)
+        (case kind
+          :none nil
+          (:s1 :cp1 :local :newarray) (w1 o (first xs))
+          (:s2 :cp2 :br2) (w2 o (first xs))
+          :br4 (w4 o (first xs))
+          :iinc (do (w1 o (first xs)) (w1 o (second xs)))
+          :multianewarray (do (w2 o (first xs)) (w1 o (second xs)))
+          :invokeinterface (do (w2 o (first xs)) (w1 o (second xs)) (w1 o (if (> (count xs) 2) (nth xs 2) 0)))
+          :invokedynamic (do (w2 o (first xs)) (w1 o (if (> (count xs) 1) (nth xs 1) 0)) (w1 o (if (> (count xs) 2) (nth xs 2) 0)))
+          (:tableswitch :lookupswitch)
+          (do (dotimes [_ (mod (- 4 (mod (inc pc) 4)) 4)] (w1 o 0))
+              (if (= kind :tableswitch)
+                (let [[d lo hi offs] xs] (w4 o d) (w4 o lo) (w4 o hi) (doseq [x offs] (w4 o x)))
+                (let [[d pairs] xs] (w4 o d) (w4 o (count pairs)) (doseq [[m x] pairs] (w4 o m) (w4 o x)))))
+          :wide (let [[nm2 x c] xs [op2 _] (ops/by-name nm2)]
+                  (w1 o op2) (w2 o x) (when (= nm2 'iinc) (w2 o c))))))
+    (bytes-of o)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes (JVMS 4.7 and the JDK's own: CharacterRangeTable, CompilationID, ModuleHashes, ModuleResolution,
+;; ModuleTarget, SourceID, as java.lang.classfile.Attributes names them)
+
+(declare read-attrs write-attrs read-annotation write-annotation)
+
+;; element values and annotations (JVMS 4.7.16)
+(defn- read-ev [^bytes b ^longs p]
+  (let [t (char (u1! b p))]
+    (case t
+      (\B \C \D \F \I \J \S \Z \s \c) [(str t) (u2! b p)]
+      \e (let [x (u2! b p)] [(str t) x (u2! b p)])
+      \@ ["@" (read-annotation b p)]
+      \[ (into ["["] (rep (u2! b p) #(read-ev b p)))
+      (throw (ex-info (str "repr/jvm: element value tag " t) {})))))
+
+(defn read-annotation [^bytes b ^longs p]
+  (let [t (u2! b p)]
+    (into [t] (rep (u2! b p) (fn [] (let [n (u2! b p)] [n (read-ev b p)]))))))
+
+(defn- write-ev [^ByteArrayOutputStream o [t & xs]]
+  (w1 o (int (.charAt ^String t 0)))
+  (case t
+    "e" (do (w2 o (first xs)) (w2 o (second xs)))
+    "@" (write-annotation o (first xs))
+    "[" (do (w2 o (count xs)) (doseq [x xs] (write-ev o x)))
+    (w2 o (first xs))))
+
+(defn- write-annotation [^ByteArrayOutputStream o [t & pairs]]
+  (w2 o t) (w2 o (count pairs))
+  (doseq [[n v] pairs] (w2 o n) (write-ev o v)))
+
+;; type annotations (JVMS 4.7.20)
+(defn- read-type-annotation [^bytes b ^longs p]
+  (let [tt (u1! b p)
+        info (case (int tt)
+               (0x00 0x01 0x16) [(u1! b p)]
+               (0x10 0x17 0x42 0x43 0x44 0x45 0x46) [(u2! b p)]
+               (0x11 0x12) (let [x (u1! b p)] [x (u1! b p)])
+               (0x13 0x14 0x15) []
+               (0x40 0x41) (rep (u2! b p) (fn [] (let [s (u2! b p) l (u2! b p)] [s l (u2! b p)])))
+               (0x47 0x48 0x49 0x4a 0x4b) (let [x (u2! b p)] [x (u1! b p)])
+               (throw (ex-info (str "repr/jvm: type annotation target " tt) {})))
+        path (rep (u1! b p) (fn [] (let [k (u1! b p)] [k (u1! b p)])))]
+    [tt info path (read-annotation b p)]))
+
+(defn- write-type-annotation [^ByteArrayOutputStream o [tt info path ann]]
+  (w1 o tt)
+  (case (int tt)
+    (0x00 0x01 0x16) (w1 o (first info))
+    (0x10 0x17 0x42 0x43 0x44 0x45 0x46) (w2 o (first info))
+    (0x11 0x12) (do (w1 o (first info)) (w1 o (second info)))
+    (0x13 0x14 0x15) nil
+    (0x40 0x41) (do (w2 o (count info)) (doseq [[s l i] info] (w2 o s) (w2 o l) (w2 o i)))
+    (0x47 0x48 0x49 0x4a 0x4b) (do (w2 o (first info)) (w1 o (second info))))
+  (w1 o (count path)) (doseq [[k a] path] (w1 o k) (w1 o a))
+  (write-annotation o ann))
+
+;; StackMapTable (JVMS 4.7.4)
+(def ^:private vt-tags {0 :top 1 :int 2 :float 3 :double 4 :long 5 :null 6 :uninit-this})
+(def ^:private vt-codes (into {} (map (fn [[k v]] [v k]) vt-tags)))
+
+(defn- read-vt [^bytes b ^longs p]
+  (let [t (u1! b p)]
+    (case (int t)
+      7 [:object (u2! b p)]
+      8 [:uninit (u2! b p)]
+      (or (vt-tags t) (throw (ex-info (str "repr/jvm: verification type " t) {}))))))
+
+(defn- write-vt [^ByteArrayOutputStream o vt]
+  (if (vector? vt)
+    (do (w1 o (case (first vt) :object 7 :uninit 8)) (w2 o (second vt)))
+    (w1 o (vt-codes vt))))
+
+(defn- read-frame [^bytes b ^longs p]
+  (let [t (u1! b p)]
+    (cond
+      (< t 64) [:same t]
+      (< t 128) [:same1 t (read-vt b p)]
+      (< t 247) (throw (ex-info (str "repr/jvm: frame type " t) {}))
+      (= t 247) (let [d (u2! b p)] [:same1x d (read-vt b p)])
+      (< t 251) [:chop t (u2! b p)]
+      (= t 251) [:samex (u2! b p)]
+      (< t 255) (let [d (u2! b p)] (into [:append t d] (rep (- t 251) #(read-vt b p))))
+      :else (let [d (u2! b p) ls (rep (u2! b p) #(read-vt b p))] [:full d ls (rep (u2! b p) #(read-vt b p))]))))
+
+(defn- write-frame [^ByteArrayOutputStream o [k & xs]]
+  (case k
+    :same (w1 o (first xs))
+    :same1 (do (w1 o (first xs)) (write-vt o (second xs)))
+    :same1x (do (w1 o 247) (w2 o (first xs)) (write-vt o (second xs)))
+    :chop (do (w1 o (first xs)) (w2 o (second xs)))
+    :samex (do (w1 o 251) (w2 o (first xs)))
+    :append (let [[t d & vts] xs]
+              (when (not= (count vts) (- t 251)) (throw (ex-info "repr/jvm: an append frame's locals" {})))
+              (w1 o t) (w2 o d) (doseq [v vts] (write-vt o v)))
+    :full (let [[d ls st] xs]
+            (w1 o 255) (w2 o d) (w2 o (count ls)) (doseq [v ls] (write-vt o v)) (w2 o (count st)) (doseq [v st] (write-vt o v)))))
+
+;; tables of fixed-width rows
+(defn- read-rows [^bytes b ^longs p ^long count-width widths]
+  (rep (if (= count-width 1) (u1! b p) (u2! b p))
+       (fn [] (mapv (fn [w] (case (int w) 1 (u1! b p) 2 (u2! b p) 4 (u4! b p))) widths))))
+(defn- write-rows [^ByteArrayOutputStream o ^long count-width widths rows]
+  (if (= count-width 1) (w1 o (check-u (count rows) 8 "a table's count")) (w2 o (check-u (count rows) 16 "a table's count")))
+  (doseq [r rows]
+    (when (not= (count r) (count widths)) (throw (ex-info "repr/jvm: a table row's width" {:row r})))
+    (doseq [[w v] (map vector widths r)] (case (int w) 1 (w1 o (check-u v 8 "a u1")) 2 (w2 o (check-u v 16 "a u2")) 4 (w4 o v)))))
+
+(defn- read-u2s [^bytes b ^longs p] (rep (u2! b p) #(u2! b p)))
+(defn- write-u2s [^ByteArrayOutputStream o xs] (w2 o (count xs)) (doseq [x xs] (w2 o (check-u x 16 "an index"))))
+
+;; each attribute's payload: (read b p end names) -> the items after the name index; (write o items)
+(def ^:private one-u2 {:read (fn [b p _ _] [(u2! b p)]) :write (fn [o [x]] (w2 o (check-u x 16 "an index")))})
+(def ^:private empty-attr {:read (fn [_ _ _ _] []) :write (fn [_ _] nil)})
+(def ^:private u2-list {:read (fn [b p _ _] (read-u2s b p)) :write (fn [o xs] (write-u2s o xs))})
+(defn- rows-attr [cw widths]
+  {:read (fn [b p _ _] (read-rows b p cw widths)) :write (fn [o rows] (write-rows o cw widths rows))})
+(def ^:private annotations-attr
+  {:read (fn [b p _ _] (rep (u2! b p) #(read-annotation b p)))
+   :write (fn [o xs] (w2 o (count xs)) (doseq [a xs] (write-annotation o a)))})
+(def ^:private param-annotations-attr
+  {:read (fn [b p _ _] (rep (u1! b p) (fn [] (rep (u2! b p) #(read-annotation b p)))))
+   :write (fn [o ps] (w1 o (check-u (count ps) 8 "the parameters' count"))
+            (doseq [xs ps] (w2 o (count xs)) (doseq [a xs] (write-annotation o a))))})
+(def ^:private type-annotations-attr
+  {:read (fn [b p _ _] (rep (u2! b p) #(read-type-annotation b p)))
+   :write (fn [o xs] (w2 o (count xs)) (doseq [a xs] (write-type-annotation o a)))})
+
+(def attributes
+  "The 36 attributes java.lang.classfile.Attributes knows, by name: how their payload reads and writes."
+  {"ConstantValue" one-u2 "Signature" one-u2 "SourceFile" one-u2 "NestHost" one-u2 "ModuleMainClass" one-u2
+   "ModuleTarget" one-u2 "ModuleResolution" one-u2 "CompilationID" one-u2 "SourceID" one-u2
+   "Synthetic" empty-attr "Deprecated" empty-attr
+   "Exceptions" u2-list "NestMembers" u2-list "PermittedSubclasses" u2-list "ModulePackages" u2-list
+   "InnerClasses" (rows-attr 2 [2 2 2 2])
+   "EnclosingMethod" {:read (fn [b p _ _] (let [c (u2! b p)] [c (u2! b p)])) :write (fn [o [c m]] (w2 o c) (w2 o m))}
+   "MethodParameters" (rows-attr 1 [2 2])
+   "LineNumberTable" (rows-attr 2 [2 2])
+   "LocalVariableTable" (rows-attr 2 [2 2 2 2 2])
+   "LocalVariableTypeTable" (rows-attr 2 [2 2 2 2 2])
+   "CharacterRangeTable" (rows-attr 2 [2 2 4 4 2])
+   "SourceDebugExtension" {:read (fn [b p end _] [(hex! b p (- end (at p)))]) :write (fn [o [h]] (wb o (unhex h)))}
+   "RuntimeVisibleAnnotations" annotations-attr "RuntimeInvisibleAnnotations" annotations-attr
+   "RuntimeVisibleParameterAnnotations" param-annotations-attr "RuntimeInvisibleParameterAnnotations" param-annotations-attr
+   "RuntimeVisibleTypeAnnotations" type-annotations-attr "RuntimeInvisibleTypeAnnotations" type-annotations-attr
+   "AnnotationDefault" {:read (fn [b p _ _] [(read-ev b p)]) :write (fn [o [v]] (write-ev o v))}
+   "BootstrapMethods"
+   {:read (fn [b p _ _] (rep (u2! b p) (fn [] (let [m (u2! b p)] [m (read-u2s b p)]))))
+    :write (fn [o xs] (w2 o (count xs)) (doseq [[m args] xs] (w2 o m) (write-u2s o args)))}
+   "StackMapTable"
+   {:read (fn [b p _ _] (rep (u2! b p) #(read-frame b p)))
+    :write (fn [o fs] (w2 o (count fs)) (doseq [f fs] (write-frame o f)))}
+   "ModuleHashes"
+   {:read (fn [b p _ _] (let [alg (u2! b p)]
+                          (into [alg] (rep (u2! b p) (fn [] (let [m (u2! b p)] [m (hex! b p (u2! b p))]))))))
+    :write (fn [o [alg & hs]] (w2 o alg) (w2 o (count hs))
+             (doseq [[m h] hs] (let [bs (unhex h)] (w2 o m) (w2 o (alength bs)) (wb o bs))))}
+   "Module"
+   {:read (fn [b p _ _]
+            (let [nm (u2! b p) fl (u2! b p) v (u2! b p)
+                  req (read-rows b p 2 [2 2 2])
+                  exp-row (fn [] (let [x (u2! b p) f (u2! b p)] [x f (read-u2s b p)]))
+                  exps (rep (u2! b p) exp-row)
+                  opens (rep (u2! b p) exp-row)
+                  uses (read-u2s b p)
+                  provides (rep (u2! b p) (fn [] (let [c (u2! b p)] [c (read-u2s b p)])))]
+              [{:name nm :flags fl :version v} (apply list 'requires req) (apply list 'exports exps) (apply list 'opens opens)
+               (apply list 'uses uses) (apply list 'provides provides)]))
+    :write (fn [o [{:keys [name flags version]} [_ & req] [_ & exps] [_ & opens] [_ & uses] [_ & provides]]]
+             (w2 o name) (w2 o flags) (w2 o version)
+             (write-rows o 2 [2 2 2] req)
+             (doseq [xs [exps opens]] (w2 o (count xs)) (doseq [[x f to] xs] (w2 o x) (w2 o f) (write-u2s o to)))
+             (write-u2s o uses)
+             (w2 o (count provides)) (doseq [[c ws] provides] (w2 o c) (write-u2s o ws)))}
+   "Record"
+   {:read (fn [b p _ names]
+            (rep (u2! b p) (fn [] (let [nm (u2! b p) d (u2! b p)]
+                                    (apply list 'component {:name nm :desc d} (read-attrs b p names))))))
+    :write (fn [o cs] (w2 o (count cs))
+             (doseq [[_ {:keys [name desc]} & as] cs] (w2 o name) (w2 o desc) (write-attrs o as)))}
+   "Code"
+   {:read (fn [^bytes b p _ names]
+            (let [ms (u2! b p) ml (u2! b p) n (u4! b p) i (at p)
+                  _ (when (> (+ i n) (alength b)) (throw (ex-info "repr/jvm: code past the end" {})))
+                  insns (decode-code b i n)
+                  code (if (and insns (bytes= (encode-code insns) (slice b i n))) (apply list 'insns insns) (hex b i n))]
+              (skip! p n)
+              (let [hs (read-rows b p 2 [2 2 2 2])]
+                [{:max-stack ms :max-locals ml} code (apply list 'handlers hs) (apply list 'attrs (read-attrs b p names))])))
+    :write (fn [o [{:keys [max-stack max-locals]} code [_ & hs] [_ & as]]]
+             (w2 o max-stack) (w2 o max-locals)
+             (let [bs (if (= 'insns (first code)) (encode-code (rest code)) (unhex code))]
+               (w4 o (alength bs)) (wb o bs))
+             (write-rows o 2 [2 2 2 2] hs)
+             (write-attrs o as))}})
+
+(defn- write-attr [^ByteArrayOutputStream o form]
+  (let [[head n & items] form
+        payload (if (= head 'attr)
+                  (unhex (first items))
+                  (let [w (or (:write (attributes (name head))) (throw (ex-info (str "repr/jvm: no attribute " head) {:form form})))
+                        o2 (out)]
+                    (w o2 (vec items)) (bytes-of o2)))]
+    (w2 o (check-u n 16 "an attribute's name")) (w4 o (alength payload)) (wb o payload)))
+
+(defn- read-attr
+  "One attribute at p: (Name n item ...) when its name is known and its structure gives its bytes back, else (attr n (hex))."
+  [^bytes b ^longs p ^objects names]
+  (let [n (u2! b p) len (u4! b p) i (at p) end (+ i len)
+        _ (when (> end (alength b)) (throw (ex-info "repr/jvm: an attribute past the end" {:name n})))
+        nm (when (< n (alength names)) (aget names (int n)))
+        spec (when nm (attributes nm))
+        raw (fn [] (list 'attr n (hex b i len)))
+        form (if-not spec
+               (raw)
+               (try
+                 (let [q (long-array [i])
+                       items ((:read spec) b q end names)]
+                   (if (= (at q) end)
+                     (let [f (apply list (symbol nm) n items)
+                           o (out)]
+                       (write-attr o f)
+                       (if (bytes= (slice (bytes-of o) 6 len) (slice b i len)) f (raw)))
+                     (raw)))
+                 (catch Exception _ (raw))))]
+    (aset p 0 end)
+    form))
+
+(defn- read-attrs [^bytes b ^longs p ^objects names] (rep (u2! b p) #(read-attr b p names)))
+(defn- write-attrs [^ByteArrayOutputStream o as] (w2 o (count as)) (doseq [a as] (write-attr o a)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the class file (JVMS 4.1)
+
+(defn- read-member [^bytes b ^longs p ^objects names kind]
+  (let [fl (u2! b p) nm (u2! b p) d (u2! b p)]
+    (apply list kind {:access fl :name nm :desc d} (read-attrs b p names))))
+
+(defn decode
+  "A class file's :full forms:
+    (jvm/class-file {:minor m :major M}        ; :magic n too when it is not 0xCAFEBABE
+      (pool [1 entry] ...)
+      {:access a :this t :super s :interfaces [i ...]}
+      (fields (field {:access :name :desc} attribute ...) ...)
+      (methods (method {:access :name :desc} attribute ...) ...)
+      (attrs attribute ...)
+      (trailing (hex \"...\")))                ; only when bytes follow the class file
+  Throws on a file that is not one (truncated, an unknown constant pool tag)."
+  [^bytes b]
+  (let [p (long-array [0])
+        magic (u4! b p) minor (u2! b p) major (u2! b p)
+        [pool names] (read-pool b p)
+        acc (u2! b p) this (u2! b p) super (u2! b p) ifs (read-u2s b p)
+        fields (rep (u2! b p) #(read-member b p names 'field))
+        methods (rep (u2! b p) #(read-member b p names 'method))
+        attrs (read-attrs b p names)
+        end (at p)]
+    (when (> end (alength b)) (throw (ex-info "repr/jvm: truncated" {})))
+    (apply list
+           (cond-> ['jvm/class-file
+                    (cond-> {:minor minor :major major} (not= magic 0xCAFEBABE) (assoc :magic magic))
+                    (apply list 'pool pool)
+                    {:access acc :this this :super super :interfaces ifs}
+                    (apply list 'fields fields)
+                    (apply list 'methods methods)
+                    (apply list 'attrs attrs)]
+             (< end (alength b)) (conj (list 'trailing (hex b end (- (alength b) end))))))))
+
+(defn encode
+  "The class file of :full forms."
+  ^bytes [form]
+  (let [[head {:keys [minor major magic]} [_ & pool] {:keys [access this super interfaces]} [_ & fields] [_ & methods]
+         [_ & attrs] trailing] form
+        o (out)]
+    (when (not= head 'jvm/class-file) (throw (ex-info (str "repr/jvm: not a (jvm/class-file ...) form: " head) {})))
+    (w4 o (or magic 0xCAFEBABE)) (w2 o minor) (w2 o major)
+    (write-pool o pool)
+    (w2 o access) (w2 o this) (w2 o super) (write-u2s o interfaces)
+    (doseq [ms [fields methods]]
+      (w2 o (count ms))
+      (doseq [[_ {:keys [access name desc]} & as] ms] (w2 o access) (w2 o name) (w2 o desc) (write-attrs o as)))
+    (write-attrs o attrs)
+    (when trailing (wb o (unhex (second trailing))))
+    (bytes-of o)))
+
+(def known-attribute? (set (keys attributes)))
+
+(defn raw-attributes
+  "The attributes of a :full form kept as bytes although their name is a known attribute's: [[name n] ...]."
+  [form]
+  (let [names (into {} (keep (fn [[k [h s]]] (when (and (= h 'Utf8) (string? s)) [k s]))) (rest (nth form 2)))
+        acc (volatile! [])
+        walk (fn walk [x]
+               (when (seq? x)
+                 (if (and (= 'attr (first x)) (known-attribute? (names (second x))))
+                   (vswap! acc conj [(names (second x)) (second x)])
+                   (doseq [y x] (when (seq? y) (walk y))))))]
+    (doseq [x (drop 3 form)] (walk x))
+    @acc))

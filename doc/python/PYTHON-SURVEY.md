@@ -2538,7 +2538,9 @@ show the first line. And pyi's `frame.f_locals` is a snapshot, not PEP 667's wri
   (`bin/pyi-clib aot zstd`: 8.8 MB of Go, 60 s, 1.8 GB). `compression.zstd` is the tarball's Python over it.
 - **No threads.** zstd is built without `ZSTD_MULTITHREAD`: `nb_workers`' bounds are (0, 0), test_zstd's three
   multithreaded tests skip as on CPython over such a libzstd. The GIL is held around every library call; the objects'
-  PyMutex locks are the GIL.
+  PyMutex locks are the GIL. Since queue 593 built with `ZSTD_MULTITHREAD` (bounds (0, 256)): pool.c's workers are
+  musl's pthreads on ci's threads (crt's scheduler, the library's program's own), run while a call into the library
+  waits on a condition or yields at ci's preemption, never between calls.
 - **The reference.** Alpine's python3 3.14.10 has no `_zstd`, so `ref-cpython314-lib-test-all.edn` records test_zstd as a
   skipped module (no methods). `tools/pyi/clib/refmod.bash zstd OUT` builds CPython's own `Modules/_zstd` by the host's cc
   as an extension of the oracle's python3 (its pyconfig.h, the tarball's Include/) over the same pinned zstd with
@@ -8788,3 +8790,999 @@ and 557b): the table is the report's. What nobody owned and pyi could fix:
   `:code-objects` (a code object's weakref callback at its deletion: finalization timing), `:docstrings` (py-core's built-in
   docstrings), `:compiled-flaky` (timing, the cell's record decides), `:audit-hooks`' two (test_open is 545's native _io,
   test_cantrace the tracer's suspension), `:buffer-exports`' bytearray rows (PYI_BYTEARRAY_EXPORTS's cost, py-core's).
+
+## As built: py-odict-1125, classes in the cycle collector, chains of finalizers, an instance's own __reduce__ (2026-11-25, the main host, the burst's py-odict lane)
+
+The deferred eval classes `:ordered-dict-c` (31), `:zoneinfo-c` (11) and `:os-and-files-misc` (13). Train 5's executable
+(`b85611b74343b609b2a4`, `bin/pyi check --only` of the 63 names the three classes list, PYI_RUNTIME=compiled) already passed 52:
+the C OrderedDict's rows of py-mods-1122 (issue119004, gh-148660, the iterators' pickling, key changes during iteration,
+`__sizeof__`), the C `_zoneinfo` rows of py-accel's world (Modules/_zoneinfo.c built by ci, 2026-11-23), and every
+`:os-and-files-misc` row (the record predates py-os-1124, py-eval-1122 and 521's `_datetime`). The eleven left, read from CPython
+3.14.10 (Python/gc.c, Objects/typeobject.c's `type_traverse` and `object___reduce_ex___impl`, Objects/odictobject.c's
+`odict_traverse`):
+
+- **Chains of finalizers** (`test_highly_nested_subclass`, five: the builtin dict's, the C and pure OrderedDict's and their
+  subclasses'). A chain of 100 objects with `__del__`, each holding the next, is freed at once by CPython's reference counts and
+  by Go's collector a link a collection (Go keeps what a finalized object reaches for one more collection), so 218's rounds (at
+  most 8 a `gc.collect()`) ran 25 of the 100 `__del__` over test.support's three collections. `finRounds` now goes on while a
+  round handles something, up to `finMaxRounds` (256), and stops as before at the first round that handles nothing.
+- **A class in a cycle** (`test_reference_loop`, four: `class A: od = OrderedDict()`, `A.od[A] = None`, the class dead after
+  `gc.collect()`). Classes were no nodes of 241's cycle collector: the runtime's registries pinned every class. Design 241's
+  plan (2) is built: a class statement's class is a node (`cyIsNode`, unless a module holds it under a name: such a class is a
+  leaf, `cySetLeaves`), traversed as `type_traverse` (its namespace, `__base__`, `__bases__`, `__mro__` with itself first, the
+  metaclass), as are an instance's class, a heap class's `__dict__`/`__weakref__` getsets and `__slots__` members (their owner)
+  and the C OrderedDict (`odict_traverse`: the dict, each node's key, its instance dict). Before a probe `cyHideTypes` takes the
+  probed classes out of the registries where CPython keeps nothing or a weak reference (`classInfos`, a base's `subclasses`,
+  the class's own subclasses (by node), `keptBases`, `finished`, `readied`, `inheritsNew`, `reprOfInstance`, `structSeqHeap`),
+  drops their caches (`attrCache`, `initFn`) and the inline caches' entries that name a probed node, and takes a probed
+  OrderedDict's map of nodes out (a map's keys cannot be hidden); after the probe every entry is put back, the trash's too (its
+  finalizers may still use the class), and `cyForgetType` drops a class the collection freed (CPython's `remove_subclass` and the
+  type's caches). A base's subclasses lose the class through a new array (`cyWithout`): the old one, holding the class past the
+  shorter slice's end, kept it alive (the last class made was never collected until the next class statement).
+  `PYI_GC_DEBUG=2` lists every probed node and whether its probe ran.
+- **An instance's own `__reduce__`** (zoneinfo's pure `ZoneInfoPickleTest.test_from_file` and `test_pickle_after_from_file`):
+  `object.__reduce_ex__` with a class `__reduce__` overriding object's calls `getattr(self, '__reduce__')`, so `from_file`'s
+  instance attribute `obj.__reduce__ = obj._file_reduce` raises PicklingError (it called the class's).
+- **Proved** (pyi's AOT on the worktree, `bin/pyi check --aot --lib-test --fresh --only`, 31 modules whole, then 12 again after
+  the `__reduce_ex__` fix; the negative controls failing as they must): the 63 names of the three classes all pass; no row the
+  eval record passes fails but those that fail the same on train 5's executable (the C world's `_pickle` and `_datetime`
+  rows: the journal's entry lists them). Not recorded here: the train records from its build.
+
+## As built: py-enum-1125, a C type's own tp_new as __new__ in its dict (2026-11-25, the main host, the burst's py-odict lane)
+
+test_enum did not import on train 5 ("ReprEnum subclasses must be mixed with a data type": `class enum_type(date, ReprEnum)` at
+its class level): enum's `_find_data_type_` looks for `'__new__' in base.__dict__`, and the C `_datetime`'s date (521's, CPython's
+own C in the world ctypestest) had none. CPython's `type_ready_set_new` (Objects/typeobject.c) puts `add_tp_new_wrapper`'s
+`__new__` in the dict of a type with a tp_new of its own (not inherited, not Py_TPFLAGS_DISALLOW_INSTANTIATION) when the dict
+has none. arbace/pyctypes does it now for both ways a C type is made: `typeReady` (PyType_Ready and
+`_PyStaticType_InitForExtension`, the static types: its tp_new field before inheritance) and `typeFromSpec` (PyType_FromMetaclass:
+the spec's own Py_tp_new), before the methods as `type_ready_fill_dict` comes after; the wrapper is py's `ExtNewWrapper`, the
+built-in types' tp_new_wrapper (`makeSlotWrapper`'s staticmethod, one per type in `newWrappers`: its type checks, then the C
+tp_new). Taken from the Mac's paused candidate (queue 587, `e9a6de175` on mac/587-py-core-objects: `ExtNewWrapper` and the
+spec path), rewritten over this tree's staticmethod wrapper and extended to the static types, which `_datetime` uses.
+
+## As built: py-frame-1126, frame.clear() of a frame running on another thread (2026-11-26, the main host, the burst's py-frame lane)
+
+frame.clear() (tbobj.go's `frameClear`, queue 219) refused an executing frame only when it was on the current thread's chain
+of frames. CPython's frame_clear refuses any frame its thread owns (`FRAME_OWNED_BY_THREAD`). So traceback.clear_frames(tb),
+which unittest's assertRaises calls on the exception it caught, cleared the locals of a frame that was still running on
+another thread. Here that frame was multiprocessing's queue feeder `_feed`, blocked in its `nwait()`, reached through a
+PicklingError raised in the feeder and re-raised by `future.result()` in the main thread. The feeder woke up to
+"cannot access local variable 'nrelease'", then to the same error for 'ignore_epipe' in its handler, and died without
+failing the future: test_concurrent_futures' ProcessPoolSpawnExecutorDeadlockTest.test_shutdown_deadlock_pickle hung (the
+eval record's `:timeout`). `frameExecuting` now walks every thread's chain (`threadsNewestFirst`, the threads
+sys._current_frames lists), and a running generator's frame as before. Not a regression of train 6: the same program fails
+the same way on train 5's executable, and the eval loop's push-signal change of py-mp-1125 and py-regress-1126 plays no part.
+The program `test/python/pyi/q-frame-clear-thread.py` (its oracle outcome recorded) clears a waiting thread's frame through
+a traceback and through sys._current_frames(), then a finished thread's frame. On train 6's executable it prints "cleared"
+twice and dies with the UnboundLocalError, which makes it its own negative control.
+
+The lib-test runner (tools/pyi/libtest_all.py's run_module, the same branch) no longer waits on a dead driver's orphans: a
+kill takes the driver's process group, session, descendants and every holder of its output pipe (`kill_driver`), and once the
+driver is gone the holders are killed after `PYI_LIB_TEST_ORPHAN_GRACE` seconds (default 5) and the rest of its run once its
+output ends. The verdicts are unchanged: the running test's crash or timeout row, then the module's other tests, then the next
+module. Before, a driver dead in the C _pickle held train 6's record run for 3 h and this lane's AOT run for 2.5 h.
+
+## As built: py-regress-1126, train 5's held regressions at their causes (2026-11-26, the main host, the burst's py-regress lane)
+
+Train 5's eval run held 11 modules for regressions against next's record (the journal's entry of 2026-11-26). Their causes, each
+fixed as CPython 3.14.10 behaves:
+
+- **slot_tp_new** (arbace/pyctypes, capi_mirror): a heap class whose `__new__` along its MRO is a class statement's (`classNew`)
+  has `_Pyi_slot_tp_new` in its tp_new slot, the subtype's `__new__` called with the subtype first; the built-in types keep
+  `_Pyi_tp_new` (the built-in base's `__new__`). The C unpickler's NEWOBJ (`cls->tp_new`) now runs a list or tuple subclass's
+  own `__new__` (test_descr's test_reduce_copying, test_enum's tuple subclasses, NamedTuple's pickling).
+- **The lists after Python code** (pyctypes's `sized` and `syncUsedLists`, py's `ExtRunCount`): when Python code ran inside a
+  native, the lists' mirrors the natives used since the outermost entry into the world whose length Python changed are written
+  to C, C's own writes taken first, so a size C reads in place (PyList_GET_SIZE) is the list's after a callback resized it
+  (test_pickle's C test_evil_pickler_mutating_collection: "list changed size during iteration"). Writing every mutable mirror
+  instead (a first version) crashed test_pickle's AOT driver.
+- **The C stack's soft limit** (pyctypes, capi_accel's `cStackLimit`): `_PyThreadState_GetCurrent` sets the main thread state's
+  `c_stack_soft_limit` (offset 848) just above the caller's frame when the C thread is 50,000 calls deep or within four
+  `_PyOS_STACK_MARGIN_BYTES` of its stack's end, else 0, so the inline `_Py_EnterRecursiveCall` of a core module (_pickle's
+  `save`) raises through `_Py_CheckRecursiveCall`, "Stack overflow (used N kB) while pickling an object", before Go's 1 GB
+  goroutine stack overflows (test_functools' test_recursive_pickle).
+- **The wake pipe** (py, builtins_signal_wait): made for a read that may wait (not a regular file's, a directory's, a block
+  device's or a non-blocking descriptor's) and for a write to a blocking FIFO only, so a child that never waits has no
+  descriptor CPython's has not (test_subprocess's test_pass_fds).
+- **3.14's UTF-8 mode for open() and TextIOWrapper** (py, `utf8ModeOn`): the running version's rule, as sys.flags since 553;
+  under C.UTF-8 their default encoding is the locale's "UTF-8" (test_builtin's test_open_default_encoding, test_io's
+  CTextIOWrapperTest.test_default_encoding).
+- **The eval loop's push signal** (py, eval's runFrames): the reused `Thread.push` lets go of the frame once the loop took it; it
+  held the last frame pushed (an `__init__`'s, its instance in `initSelf`) outside the collector's graph, so a cycle through it
+  was never garbage and its `__del__` never ran at exit (test_traceback's test_print_traceback_at_exit).
+- Not this lane's: test_subprocess's test_one_environment_variable and test_os's
+  test_execve_env_concurrent_mutation_with_fspath_posix (a child without ARBACE_HOST_EXE in its environment) are fixed by
+  py-cli-1125's adopt_host_env; test_sys's test_ioencoding_nonascii and test_pickle's C test_wrong_newobj_ex_class are skipped as
+  CPython skips them.
+- **Measured** (pyi's AOT on the worktree, `bin/pyi check --aot --lib-test --fresh --only`, two runs, 15 and 12 modules): every held
+  row passes; against the eval record nothing it passes fails but CPython's two skips and test_signal's
+  test_stress_modifying_handlers, a timeout in the AOT driver that passes alone, not shown to be these changes' (the journal's entry). Not recorded: train 6 records
+  the 11 modules whole.
+## As built: py-cli-1125, the command-line classes at train 5 and the children with no environment (2026-11-25, the main host)
+
+`:pyi-command-line`, `:run-dir-zip-main`, `:pyi-main-module` and `:interactive-mode` list 90 rows; the eval record holds 41 of them
+as non-passes (20, 9, 8 and 4) and 49 as passes. At train 5's head (the gate executable b85611b74343b609b2a4, the runtime compiled,
+`bin/pyi check --only` of the 90 rows, 14 modules, 131 methods) 129 pass, 2 are classed and none fails: py-os-1124's command line,
+environment and process (argv's bytes, -X importtime, pycache_prefix, hash randomization, runpy's __main__ and zipimport, directory
+and zip mains, `.pyc` scripts, the caller's environment in os.environ) and the REPL's future flags serve 39 of the 41. The two left
+were test_subprocess's test_empty_env (ProcessTestCase and NoPoll): a child started with `env={}` is `tools/pyi/python3` with no
+ARBACE_HOST_EXE, so bin/pyi python took a stage 0 whose compiled runtime is another commit's and interpreted the checkout's
+go/arbace/py by goi, which cannot import `weak` (pytls). `adopt_host_env` (bin/pyi, the `python` verb, before runtime_from_source)
+takes the host's choice from the nearest ancestor whose /proc/PID/environ holds ARBACE_HOST_EXE (with ARBACE_GOI_FROM_SOURCE,
+PYI_RUNTIME, PYI_RUNTIME_NOTED, PYI_GOMEMLIMIT, PYI_THREADS): the way an installed python3 works in any environment, here the
+host that started the run. No ancestor with one: the default as before; os.environ stays what the caller gave. Measured: the two
+rows and four neighbours that strip the environment (test_one_environment_variable, test_env, test_communicate_errors x2) pass.
+Left to the record: the classes' lists keep the 90 names until the eval record runs these modules; every row measured passes.
+## As built: py-limits-1125, the eval's `:runner-limits` and `:host-memory` rows by cause (2026-11-25, the main host)
+
+The two classes are patterns over the record's rows (the runner's own words: a test past 300 s, idle past 90 s, a module past
+its hour; the test's processes past 8192 MB), most of them written by the 11-19 records night, before py-eval-1122, py-mods-1122,
+545's native _io and the compiler's speedups. Of the record's 85 `:runner-limits` rows and 79 `:host-memory` rows, 65 and 54
+are multiprocessing's and concurrent.futures' process pools (spawn's test_processes past its module timeout, 61; its test_manager,
+test_misc, test_multiprocessing_main_handling, test_concurrent_futures' process_pool, shutdown, deadlock: py-mp's lane), and 2 and
+17 run ci's C world (test_buffer over `_testbuffer.c`, test_capi's two: the C API lane). The rest, measured alone (one test, `bin/pyi
+python -m unittest`, the tree's resident set sampled every 2 s and capped at 2.6 GiB, on the gate build e0f40126 of main's runtime,
+compiled; `.tmp/w/batch.sh` and `res1.tsv` in the worktree):
+
+- **Pass alone now** (their rows move to a pass at the next record of their module): test_fstring's test_many_expressions (12-35 s,
+  1.4 GB), test_longexp (38 s, 1.8 GB), test_modulefinder's test_extended_opargs (102 s, 1.9 GB), the three compile errors of
+  `'-' * 100_000 + '1'` (test_code_module, test_pyrepl; test_pdb's moves with the Mac's 574): the parser's MAXSTACK MemoryError,
+  each about 5 s; test_cmd_line's test_relativedir_bug46421 (30 s, 2.5 GB), test_email's test_get_param_linear_complexity
+  (2 s: py-mods-1122's ASCII find), test_xml_etree(_c)'s test_deeply_nested_deepcopy (8 s, 3 s), test_uuid's
+  test_unix_getnode_from_libuuid (12 s), test_urllib2's test_http_body_pipe (9 s), test_logging's
+  test_should_not_rollover_named_pipe (0 s).
+- **Slow, passes past the limit**: test_email's TestFeedParsers.test_long_lines, 674 s (1,311 s of CPU, 2.6 GB) on main's runtime,
+  CPython 1.0 s: twenty thousand writes of 1,000 characters into feedparser's StringIO, then one 20 MB readlines; main's StringIO is
+  _pyio's, train 5's is 545's native one (measured there by `res2.tsv`, below).
+- **A hang, finalization's**: test_httpservers' RequestHandlerLoggingTestCase.test_get. The HTTP/1.1 response has no length, so
+  http.client marks it will_close and closes the connection, but the response's makefile keeps the socket open until the response
+  is deallocated: CPython's reference counting does that at the discarded getresponse(); under Go's collector the socket stays
+  open, the single-threaded HTTPServer waits in the keep-alive's next readline, and tearDown's shutdown() never returns (killed at
+  400 s, idle). test_err passes because send_error closes the connection. Proposed for `:finalization` (n/a, the user's 2026-11-23
+  decision on that class); not moved here.
+- **Need the train's runtime** (main's runtime is _pyio's and lacks py-os's interruptible send): test_io's seven
+  C/PySignalsTest interrupted and reentrant writes, test_wsgiref's test_interrupted_write (hangs on main's runtime: py-os-1124's
+  fix), test_compile's test_compiles_to_extended_op_arg (its import of _testcapi needs train 5's pyctypes), and the two that pass
+  2.6 GiB: test_regrtest's ProgramsTestCase.test_module_test (`-j4`: six pyi processes at once; its four siblings pass) and
+  test___all__'s test_all (900 s cap already in lib-test-limits.tsv; 2.95 GB at the kill). Queued under the big lock, 8 GiB, cap 7
+  GiB: `.tmp/w/list2.txt`, results `.tmp/w/res2.tsv`.
+
+Built:
+- **str.find, rfind, index and rindex on a non-ASCII str** (strmethods.go's runeIndex): the range was encoded whole at every call,
+  so `find(';', i)` in a loop was quadratic (40,000 calls on a 320 KB str: 25 s compiled, CPython 0.01 s). A one-code-point
+  needle is scanned directly; a longer one in windows doubling from the end the search starts at (256 code points first), so a
+  match costs its distance. Checked: 200,000 random cases against a naive search in Go, and 3,000 Python cases (find, rfind with
+  bounds, count) equal to CPython's digest; 10,000 and 40,000 calls on goi's interpreted runtime 0.5 s and 2.4 s (linear).
+- **A pyi child at GOGC 25** (tools/pyi/python3, `PYI_CHILD_GOGC`): every sys.executable child (multiprocessing's spawn, script_helper,
+  subprocess) was at the parent's GOGC 100. Measured: an idle child's heap 611 MB at 100, 465 at 50, 397 at 25 (the binary's 390 MB
+  of file pages beside it, shared between processes, half in each one's PSS when two run); importing test._test_multiprocessing
+  peaks at 2.0 GB at 100, 1.75 at 50, 1.42-1.50 at 25, wall 33-40 s against 34 s, CPU about 30% more. The child's os.environ is the
+  entry environment, captured before the assignment. The live heap after startup is about 330 MB: the rest of the footprint is
+  Arbace's (a bare executable 177 MB of heap) and the host compiler's, not reducible by GOGC.
+
+Caps proposed (the user's 2026-11-24 rule for OCaml, 1.5 x the CPU measured alone, as lib-test-limits.tsv's per-test rows): none yet
+for the tests that pass alone within 300 s; test_email's test_long_lines once `res2.tsv` measures it on the train's runtime (on main's,
+1.5 x 674 s wall would be 1,020 s; its row is better fixed than capped if 545's StringIO does not bring it near CPython).
+## As built: py-capi-1125, the C API's last natives of `:capi-port` and C threads (2026-11-25, the main host, the burst's py-capi stream)
+
+The classes `:capi-port` (84 rows) and `:extension-modules` (53) at train 5's base (c3efeae13): 76 of test_capi's, 52 of
+test_importlib's extension tests, and one each of test_inspect, test_call, test_clinic, test_code, test_ctypes, test_pickle,
+test_traceback and two of test_threading_local. Most were recorded before py-capi-1122's natives and its extension loader
+(test_importlib's "Requires dynamic loading support"); py-capi-1122's own `--only` runs (kept in `.tmp/kept/py-capi`) left 25 of
+them failing. The natives this stream adds (`go/arbace/pyctypes/capi_rest.go`, after CPython 3.14.10's sources; the PSF's license):
+
+- **PyErr_Display, PyErr_DisplayException** (Python/pythonrun.c's `_PyErr_Display`): a traceback given beside an exception with none
+  put on it, then `traceback._print_exception_bltin`, which colorizes as `_colorize` says (test_traceback's
+  test_colorized_traceback_is_the_default through `_testcapi.exception_print`); `sys.__excepthook__` when it cannot run.
+- **PyErr_Print, PyErr_PrintEx** (`_PyErr_PrintEx`): a SystemExit exits (atexit's functions, the streams flushed); `sys.last_exc`
+  and the legacy three; the audit event `sys.excepthook`; the hook called, its own failure displayed with the original.
+- **PyCode_Addr2Line**: `co_firstlineno` for a negative offset, else the line of the `co_lines()` range that holds the offset (-1
+  for none): test_code's test_co_branches through `_testcapi.code_offset_to_line`.
+- **Py_UniversalNewlineFgets** (`_Py_UniversalNewlineFgetsWithSize`): the bytes by the world's `fread`, `\r` and `\r\n` read as `\n`,
+  musl's ungetc done in place (the FILE's `rpos` stepped back, F_EOF cleared): the world links no getc.
+- **PyThread's locks and C threads**: a `PyThread_type_lock` is pyi's `_thread.lock` (acquire blocks with the GIL released, as
+  CPython's callers wrap it in Py_BEGIN_ALLOW_THREADS; timed and non-blocking forms; release of a free lock quiet, as the
+  semaphore lock's post), `PyThread_start_new_thread(func, arg)` a `_thread` thread whose body runs `func(arg)` on a C thread
+  of its own (`ci.Thread` on a 1 MiB stack mapped in the world, the main thread's thread-local objects), so the GIL serializes it
+  with the others; the world's entries from Go (`World.Call`, `push`, `guard`) take the running Python thread's C thread
+  (`World.thread`), so each thread's C frames stay on its own stack (test_threading_local's clear race,
+  `_testcapi.call_in_temporary_c_thread`; test_misc's TestThreadState, `_test_thread_state`).
+- **PySlice_Unpack around `__index__`**: when a slice index is no int or None, the mirrors are synchronized around the call as
+  around a call into C, so the macro PySlice_GetIndicesEx's `Py_SIZE` after it sees the list `__index__` resized (gh-72054,
+  test_slice's GetIndicesExMacroTest.test_getindicesex_seq).
+
+- **c_longdouble** (ffi.go, cfield.go; the coordinator's report of train 3's records): queue 522's builder (CR3 (a)) made ci's
+  long double x87's 80-bit extended in 16 bytes, a wide value of ci's; the world rebuilt with it (d65251e1) took pyctypes'
+  doubles for long doubles, so tf_D, tf_bD and _testfunc_D_bhilfD gave 0.0. TLongDouble is 16 bytes aligned to 16, passed as
+  ci's 'w' (its memory's two words), the 'g' field through crt's x87 conversions (`WType{N: 80, Float: true}`), 'G' two of them;
+  c_longdouble is no longer c_double's alias (ctypes aliases it when the sizes agree), as on CPython's x86-64.
+
+- **PyThread_type_lock's cell** is the world's malloc'd 8 bytes (a cbuf's finalizer had freed them a second time: musl's heap
+  corrupted, test_thread_gilstate_in_clear and then test_pyweakref_getref faulting in the same driver), and **the world's lock**:
+  while a C thread lives, one Python thread at a time is inside the C world (World.Call or a C thread's start to its return,
+  nested Python included), given up only in PyThread_acquire_lock's wait, with the error indicator and the mirrors' `touched`
+  kept across it (both are the world's, not a thread's).
+
+Measured (judged, not recorded; `bin/pyi check --only`, the two classes' 137 rows, test_misc's four TestThreadState methods,
+test_ctypes whole):
+- **Before**, on train 5's executable (b85611b74343: its pyctypes compiled, none of this stream's): 124 of the 137 pass already
+  (the rows predate py-capi-1122 and its extension loader), 4 skip as CPython does on Linux (test_importlib's case-sensitivity
+  tests: "requires a case-insensitive filesystem"), 9 fail: test_threading_local's two clear races, test_file's
+  universalnewlinefgets, test_slice's macro getindicesex_seq, test_code's co_branches, test_traceback's colorized default
+  (this stream's), test_call's method descriptor flag and test_getargs' two str subclass keywords (py-core's).
+- **After**, the same lists through `check --aot --lib-test` (the drivers compiled with the checkout's pyctypes; the gate's
+  executable compiles its own copy, so the eval path waits for the next train's build): the six pass, TestThreadState's four
+  pass, test_ctypes 555+ pass with no row of the record's passes lost (37 of its non-passes pass), its four long double
+  methods pass; left the three py-core rows. Expected on the record at the next train: `:capi-port` 84 -> 3 (test_call's and
+  test_getargs' two), `:extension-modules` 53 -> 0 (48 pass, 4 to the skip classes, test_ctypes' fortran_contiguous passes).
+## As built: py-mp-1125, multiprocessing's two deferred classes by cause (2026-11-25, the main host, the burst's py-mp stream)
+
+The classes at train 5 (c3efeae13): `:multiprocessing` 199 rows, `:multiprocessing-children` 83, by cause:
+
+- **The forkserver's EOF, before 535 (195 of `:multiprocessing`, 25 not-run pool rows and the `-c` scripts of
+  `:multiprocessing-children`).** "unexpected EOF" is forkserver.py's read_signed after the server died at its `os.fork()`;
+  the record's rows are the records night's of 2026-11-19, before queue 535 started the server's children as fresh pyi
+  processes (libpatch.ae; on next since train 3). Nothing to build: they leave at the next eval record of the modules
+  (`test.test_multiprocessing_forkserver.*`, `test.test_concurrent_futures.*`, `test.test_multiprocessing_spawn.test_misc`,
+  `test_compileall`, `test_logging`, `test_asyncio.test_events`, `test_re`, `test_cprofile`).
+- **The start method fork (13): test_multiprocessing_main_handling's ForkCmdLineTest**, whose scripts set the start
+  method their argv names: `:fork`'s (n/a, the user's decision of 2026-11-04), moved there.
+- **Reference counting's moment (spawn's test_heap): `:finalization`'s** (n/a, 537-2 (a)), beside its fork and forkserver
+  siblings: BufferWrapper's blocks freed by `del` alone.
+- **Built: a frame the thread's reused call signal kept.** `Thread.push` (eval.go's pushFrame, reused since 202b) held the
+  last Python frame pushed until the next call, so a frame that escaped (sys._getframe, a warning's caller walk through
+  f_back, a traceback) kept its locals past its return and past gc.collect(): resource_tracker's "process died" warning,
+  raised inside SemLock.__init__'s call chain, kept the semaphore alive (TestResourceTracker's test_resource_tracker_sigkill:
+  "<Semaphore(value=1)> is not None"). The loop now takes the frame and clears the signal. Probed (goi, the checkout's
+  runtime): a method that calls sys._getframe(0), its instance collected after del and gc.collect() (alive before; the
+  control, the old eval.ae, alive). An `__init__`'s frame of a class call still survives under goi, whose registers keep a
+  returned call's values (queue 218's REQUEST): the compiled runtime decides it.
+- **Built: a child's signal mask.** pthread_sigmask's mask is the module's (queue 231), and `_posixsubprocess.fork_exec`,
+  `posix_spawn` without `setsigmask` and `spawnv` now give it to the child (the forking thread's mask around ForkExec,
+  spawnSignals), as a C child inherits its thread's. Go's runtime unblocks SIGINT, SIGTERM and the rest of its kill signals at
+  its start, so a child that is pyi lost the mask and died of a SIGINT or SIGTERM sent while it started: bin/pyi python reads
+  its shell's SigBlk and pending sets from /proc and passes them (PYI_START_SIGBLK, PYI_START_SIGPND), ignores a blocked SIGINT
+  or SIGTERM until the exec (a pending one discarded, counted), and the runtime's init blocks those signals for the program,
+  notified, a pending one held (sigpending), so the program's SIG_IGN and unblock decide it as CPython's child does.
+  resource_tracker's parent blocks SIGINT and SIGTERM around the tracker's spawn and the tests send them at once
+  (test_resource_tracker_sigint, test_resource_tracker_sigterm). Probed (goi): the child of a parent that blocked SIGINT
+  and SIGTERM reports both blocked; a SIGINT sent 0.5 s after the spawn, before the child's main ignores it, no longer kills
+  it (exit status 0; before, killed by SIGINT).
+## As built: 574, 557's unowned deferred classes beyond 557b (2026-11-25, the Mac VM, queue 574)
+
+The classes of 557's table that 557b did not take, by size, each built or given an owner:
+
+- **`:pickle-builtin-reference` (9): stale.** The nine pass on the VM at 557b-r2's base (unittest of the nine on goi) and in 568's
+  whole AOT run of test_pickle; the row moves with the main host's next whole test_pickle record (568's "left for the host"). The
+  class goes then.
+- **`:tools-misc` (9 -> 7 by owner).** reindent's test_noargs: the standard streams' TextIOWrapper had no writelines (IOBase's, now
+  given), recorded. testpatch's test_tracebacks: `with`'s exceptional exit gave `__exit__` None for the traceback (below); passes
+  on the VM, test_unittest's record the main host's (its whole run on goi fails three rows that need no change of this round:
+  two weakrefs a test suite's run keeps alive on goi, already `:compiled-flaky`'s on the compiled cell, and a mock test past the
+  runner's 8 GiB cap). Left with owners: test_buffer's two (`_testbuffer`'s PyBUF_* names: 553), test_interpreters'
+  test_modified_arg (subinterpreters: 553), pyclbr's test_others (`_pickle.Pickler` a C class: 568), trace's two (gc.get_referrers
+  empty by 241-3 (a): DECISION 574-1), test_unittest's test_no_exception_leak (`__del__` at gc_collect: 551b).
+- **`:source-decoding`'s unowned rest (8).** str.format built its text through Go's []rune, so a lone surrogate (WTF-8's three bytes)
+  came out as three U+FFFD and a format spec's width counted three; now through the code points (difflib.diff_bytes's header,
+  email's surrogateescaped header values). str.encode's and bytes.decode's encoding and errors now pass clinic's str converter's
+  checks (a lone surrogate a UnicodeEncodeError, a NUL a ValueError), so email's `_encoded_words` reports a CharsetError for a
+  charset of surrogateescaped bytes. bin/pyi python takes `-mMOD` as one argument (quopri's script tests). difflib's and quopri's
+  rows recorded; test_email's five pass on the VM, its record the main host's (the VM has no tzdata: test_variable_tzname skips).
+  Four names the record already passes (test_eof's, three of test_source_encoding's) pruned.
+- **`:with-exit-traceback` (6, py-core's) and `:traceback-objects` (1) and core-objects-287's test_contextlib_async row: one cause.**
+  WITH_EXCEPT_START now passes the exception's `__traceback__` (with.go). test_with's six recorded and the class removed;
+  test_contextlib's and test_contextlib_async's test_contextmanager_traceback pass, the async one recorded (test_contextlib's
+  whole run on goi fails test_nokeepref, a weakref goi keeps alive, with or without this change).
+- **`:audit-hooks` (2 -> 1).** Tracing is off while the hooks run unless a hook's `__cantrace__` is true (sys_audit_tstate), and
+  eval, exec and compile raise the compile and exec events: test_cantrace recorded. test_open stays 545's (the native _io).
+- **`:doctests` (2 -> 1 on the VM).** test_pdb_issue_gh_127321: f_lineno is now None at a function's instruction with the IR's line 0
+  (NO_LOCATION; a module's 0 stays, as CPython's RESUME), so pdb's GH-127321 rule steps past it. test_pdb's record is left to the
+  main host (its whole run passes here, but it would also move a `:host-memory` row, a class the host's lanes own).
+  test_pdb_frame_refleak needs gc.get_referrers (DECISION 574-1).
+- **Left, with reasons:** `:compiled-flaky` (4: timing, the compiled cell's record decides), `:code-objects` (1: a code object's
+  weakref after del, finalization: 551b), `:docstrings` (1: the coroutine type's C docstrings, py-core's `:builtin-docstrings`
+  work; test_generators' stale name pruned).
+- Records: test_audit, test_tools, test_difflib, test_quopri, test_contextlib_async, test_sys_settrace and test_with written whole
+  from the run whose children ran on the compiled launcher (557b-1 (a)): 12 methods now pass, 0 regressions; the eval cell
+  40,843 / 1,405 / 1,291 -> 40,855 / 1,405 / 1,279.
+
+## As built: py-final-1126, what still held the dead after gc.collect() (2026-11-26, the main host, the burst's py-final lane)
+
+The deferred finalization classes `:finalization-collect` (20 non-passes in the eval record), `:ssl-finalization` (8),
+`:finalization-goi` (1), `:entry-frame-teardown` (1) and `:spawn-children-timing` (8), read row by row against the tests'
+sources (CPython 3.14.10's Lib/test) and probed with pyi's AOT on the worktree (train 6's tree, train 5's executable as the
+tools' host; each probe compiled and again on the loop, PYI_AOT_LOOP=1). Each holder found was a reference Go's collector saw
+and CPython does not have; nothing of the collector's design changed.
+
+- **A popped list item** (`list.pop()`, `remove`, `del l[i]`, `del l[a:]`, `l[a:] = []`): the shorter list kept its array
+  (`append(l.Items[:i:i])` with nothing after it), whose slots past the length Go still scans, so the last item cut outlived
+  its last reference. Clearing them at the cut crashed list.index's evil comparison (test_list's test_index: a Go loop over
+  the items, a callback that empties the list): `listCut` notes the list and its array (a ring of 64, under the GIL) and the
+  slots past its length are cleared at the next collection's start (`listScrub`: gc.collect() and the moment at del), when the
+  array is still the list's; a cut that empties the list takes an empty slice of no array. Served: as_completed's and
+  Executor.map's yielded futures (`yield fs.pop()`; the thread, process-spawn and interpreter pools'
+  test_free_reference_yielded_future, test_thread_pool's test_free_reference).
+- **A weakly referenced generator** reached itself through its frame (`frame.gen`), so with the Go finalizer its weak
+  reference gave it Go never finalized it: `trackLocked` turns the frame's pointer into the address as `track` does
+  (test_itertools' test_islice; any generator dropped with a weak reference to it).
+- **The thread's saved exception states** (`t.outer`, a generator's resumption): the pop left the exception in the slice's
+  array, a root holding its traceback's frames and their locals (asyncio's TLS tests: the SSL protocol, the SSL object and the
+  context behind a cancelled handshake's exception).
+- **The SSL engine's goroutine**: waiting for input or for its next operation it is a root, and the callbacks Go's TLS keeps in
+  the connection's config (verification, the session cache, PSK, the server's per-hello config) held the SSL object and its
+  context. They hold it now by a hidden address (`sslSockRef`), the object's death (TrackFinalizer, `sslSocketFinalize`)
+  clears it and stops the engine (its `dead` channel; every wait of the goroutine selects on it), and the engine no longer
+  keeps the last callback's closure. The cycle collector traverses the SSL object's context value and the context's PSK
+  callbacks too.
+- **`_thread._local`**: a global map of the locals' states held every local and its dicts. The state is the instance's last
+  slot (as `_asyncio`'s futObj), its per-thread dicts a list the collector traverses (`local_traverse`), and a thread holds its
+  locals by weak references (CPython's sentinel callbacks hold a weak reference to the local), dropping its dicts at its end.
+- **Classes**: a class a `del` lets go of is a seed of the next collection's graph and its cycle (the MRO) is probed as a
+  tracked node's (`cySuspects`; test_descr's test_remove_subclass: py-odict-1125's class nodes were reached only from a
+  tracked object). A dict subclass's instance that is its own `__dict__` (`Dict.self`) is an edge (test_cycle_through_dict).
+- **Generators in the graph**: an untracked suspended generator is a node, its frame's pointer back at it a slot hidden with
+  the rest (a Future's `__await__` held its future visibly from a task's cycle); a suspended generator's frame handed out
+  (asyncio's debug mode takes a coroutine's frame for a future's source traceback) is a node of its own. The pure-Python
+  Task and Future's test_log_destroyed_pending_task and test_shield_cancel_outer_exception_never_retrieved.
+- `PYI_GC_DEBUG=2` names an instance's class, a function's, generator's and frame's qualified name beside each node.
+
+Measured (`bin/pyi check --aot --lib-test --fresh --only`, 26 modules whole: the rows' modules and those of the code changed,
+test_list, test_userlist, test_gc, test_weakref, test_finalization, test_generators, test_coroutines, test_ssl, test_threading,
+test_contextlib, test_sys_settrace, test_ctypes, test_sqlite3; 5,148 methods, the negative controls failing as they must): of
+the 27 non-passes of the four finalization classes run, 19 pass (`:finalization-collect` 14 of 17 run, `:ssl-finalization` 4
+of 8, `:finalization-goi` 1 of 1, `:entry-frame-teardown` 0 of 1); 48 methods the eval record does not pass pass, and 2 it passes do not: test_threading's
+test_can_interrupt_tight_loops (passes alone: the run's load against the 100,000,000 iterations of its worker) and
+test_xml_etree's test_resource_warnings_exhausted (a 300 s timeout: the base's runtime takes as long, below).
+
+Left, by cause:
+- A chain of objects whose identity id() took (finalize.go's identity records, each with its Go finalizer): Go frees such a
+  chain a link a collection, so after test_xml_etree's test_deeply_nested_deepcopy (copy.deepcopy's memo over 500,000 nested
+  elements) every gc.collect() runs its 256 rounds, about 62 s, and the graph's seeds pass cyMaxNodes, so no cycle is probed:
+  test_xml_etree's test_cyclic_gc fails within its module (it passes alone), and the module's later collections take 200 s
+  (measured at the base and on this branch alike: test_treebuilder_end 197.5 s and 193 s after the deep copy). Not built
+  here: an identity without a finalizer that holds the object (a cleanup instead of a finalizer) changes 218's records.
+- The C world's objects (py-accel's): test_xml_etree_c's test_cyclic_gc (the C `_elementtree`'s elements, CPython's own C over
+  pyi's C API: their tp_traverse is not the collector's) and test_ctypes' test_pointer_types_factory (classes of
+  `_ctypes.PyCStructType`, held by the C world's records): a real gap of the C world's collector, not built here.
+- Reference counting's moment (n/a candidates under 537-2 (a), the user's to decide): test_frame's
+  test_entry_frames_are_invisible_during_teardown (the weak reference's callback at f's return, no collection: it runs at the
+  next one); test_ssl's test_create_connection_memory_leak and test_handshake_timeout_handler_leak (the context's weak
+  reference read right after the last reference goes, no gc.collect()); test_sslproto's two *_no_cycles (under
+  support.disable_gc(), the transport freed by reference counts alone).
+- `:spawn-children-timing` and `:finalization-collect`'s three test_multiprocessing_fork rows: their run (test_misc whole, spawn's eight
+  barrier rows) waits for the big lock; the spawn rows are the barrier's 30 s against a spawned child's start (queue 418), a
+  DECISION for the user (the journal's entry).
+
+### py-final-1126, second round: id() without a Go finalizer (2026-11-26, the user's answers)
+
+- A list's and a dictionary's identity is a field of their own (`List.ident`, `Dict.ident`), as an instance's: queue 418's record
+  in `tracked` carried a Go finalizer, and Go frees a chain of objects with finalizers a link a collection, so after
+  test_xml_etree's test_deeply_nested_deepcopy (copy.deepcopy's memo: 6,665 dicts and 3,333 lists taken by id() before its
+  RecursionError) every gc.collect() ran its 256 rounds (63 s) and the cycle graph's seeds passed cyMaxNodes. Now 0.06 s;
+  test_xml_etree whole in 30 s (1,144 s before), its test_cyclic_gc passing in its module. Tuples and sets keep the record.
+- What the record also did, a list or dictionary as a seed of the cycle collector, is kept for the case a test sees: a del of
+  one whose number id() took holds it until the next collection, a seed probed as a deleted class is (`cyHeld`, at most 256;
+  test_gc's test_saveall).
+- The user's 537-2 (a), 2026-11-26: test_frame's teardown callback, test_ssl's two leak checks and test_sslproto's two
+  `*_no_cycles` are `:finalization`'s (n/a); `:spawn-children-timing` stays deferred (its eight rows pass with the compiled
+  launcher's children).
+## As built: py-speed-1126, the eval's speed and memory classes by cause (2026-11-26, the main host, the burst's py-speed lane)
+
+The classes `:runner-limits` and `:host-memory` at train 6's base (025065fd1): 134 rows of the record match their patterns (74 and
+54 in no other class's `:tests`, beside the 6 already classed elsewhere: test_signal's wakeup, test_capi's three pending calls,
+test_httpservers' test_get, test_xml_etree's deepcopy and three of test_multiprocessing_main_handling's). By module: spawn's
+test_processes 70 (60 not run when its module passed the hour, 9 past 8192 MB, 1 stopped-in), spawn's test_manager 29 (past
+8192 MB), concurrent_futures' test_process_pool 6, test_multiprocessing_main_handling 7, the two test_misc's test_large_pool
+(past 16384 MB), forkserver's test_repr_rlock and test_deadlock's test_shutdown_deadlock_pickle (idle), and one each of
+test_datetime, test_email (two), test___all__, test_code_module, test_pyrepl, test_pdb, test_longexp, test_modulefinder,
+test_fstring and test_regrtest. Most were written by the 11-19 records night, before lib-test-limits.tsv's per-module caps
+(py-mods-1122: 16384 MB and 7200 s for the spawn and forkserver modules) and before 535, py-limits-1125 and py-mp-1125.
+Measured on train 5's executable (b85611b74343, PYI_RUNTIME=compiled; `.tmp/w/batch.sh`, `one.sh`: the process tree's resident
+set sampled, killed past 2.6 GiB outside the big lock), CPU profiles by `ARBACE_CPUPROFILE`, heaps by `ARBACE_MEMPROFILE`:
+
+- **Every spawned child paid 5.5 s and 11 s of CPU for shutil's imports.** shutil imports bz2, lzma and compression.zstd at its
+  import (`_BZ2_SUPPORTED` and the others), so every pyi process that imports shutil or tempfile (test.support,
+  test._test_multiprocessing, every multiprocessing child that unpickles a test's target) loaded `_bz2`, `_lzma` and `_zstd`,
+  pyi's lazy modules: goi read, checked and built `arbace/pybz2`, `pylzma`, `pyzstd` and their node programs' packages from
+  their forms (W-P6 (a)). `-X importtime` of `import test._test_multiprocessing` (warm, 7.7 s wall, 1.2 GB): `_bz2` 1.76 s,
+  `_zstd` 1.57 s, `_lzma` 0.75 s of its 5.05 s; `import _bz2, _lzma, _zstd` alone 6.9 s wall, 13.4 s of CPU and 918 MB
+  resident against 1.35 s and 778 MB for `pass` (GOGC 25, a child's); its profile goi's checker (`check-package` 27%), the
+  reader (17%) and the builder (`complete!` 15%), the rest the collector. CPython: microseconds (built-in extensions).
+  **Built**: the three glue packages listed in goi's table, compiled into the executable as 521 did for pyctypes (DECISION
+  521-2 (b)'s way; W-P6 (a) said "measured later": this is the measurement): `go/arbace/gotable.edn`,
+  `arbace.go.table/program-path?`, j2g's program copy (`arbace/j2g/main.ae`: pybz2, pylzma, pyzstd and the node programs they
+  import, `clib/bzip2`, `clib/xz`, `clib/zstd`, not listed), the keys (`bin/lib/version.bash`: out of `arbace_crop_paths`, into
+  `arbace_runtime_not`; `test/gate/audit.ae`'s crop rules, `test/gate/gate-key-crops-test.bash`), bin/pyi's runtime choice
+  (`runtime_clib_from_source`: the three from source with clib or py, or when their forms differ from the executable's commit;
+  `runtime_state`; `table-check`'s list). A compiled package's init registers its module at the start (RegisterBuiltinModule),
+  so the import finds it registered and loads nothing; the library's node program is still opened on the module's first use.
+  pysqlite3, pyssl and pyexpat stay lazy (no row of these classes imports them at start). Checked: `gate-key-crops-test.bash`
+  PASS; goi's checker takes the three in linux/amd64 at every interpreted import today (against the compiled py's digest), and
+  their files carry no build constraint. `bin/pyi table-check` did not finish within this lane's memory: the linux
+  configurations passed 10 GB (killed), the tamago ones ran clean through pyctypes at 7.5 GB and were stopped before the three
+  (arbace/py and crt fail tamago/amd64 on the base already: fcntlInt, syscall.FD_CLOEXEC, mmapNumberAsSsize; so the gate's table
+  is linux's). The first whole check of the listing is train 7's `bin/goi table`. The gain is per child; it reaches the eval with
+  train 7's build.
+- **The parser had no stack limit** (test_code_module's test_compile_error, test_pyrepl's test_compile_error_single_line,
+  test_pdb's test_compile_error_message: `'-' * 100_000 + '1'` compiled). CPython's generated rules count their nesting
+  (Parser/parser.c's `if (p->level++ == MAXSTACK ...)`, MAXSTACK 6000) and raise MemoryError "Parser stack overflowed - Python
+  source too complex to parse" (`_Pypegen_stack_overflow`) at the 6001st nested rule; pyi's port had no count, so its compiled
+  rules recursed 100,000 levels through Go's growing stack (no StackOverflowError in compiled code, J2G-SPEC V1) and then
+  converted and compiled the tree: one compile in mode single took 529 s wall, 1,184 s of CPU, 1.9 GB (scaling about
+  quadratically: '-' * 6000 3.3 s, CPython 0.005 s), and the module's run passed 2.6 GB in its 35th second. **Built**:
+  `arbace.repr.python.peg`'s `enter` and `leave` (the parser state's slot 9, p->level, reset to 0 at each pass of run-parser) and
+  the generator's rule functions wrapped in them (`arbace.repr.python.pegen`, every rule as CPython's, a left-recursive leader's
+  wrapper and its raw rule each; `parser.ae` regenerated, `parser315.ae` given the same textual change, verified exact on
+  parser.ae: the 3.15.2 tarball is not fetched here, its `pegen --check` to run where it is); the compiler's answer for the
+  reader's MemoryError is the MemoryError (`arbace.python.run`'s reader-error, the main module's error-answer too), not a
+  SyntaxError. Measured: the threshold is CPython's to the character (`ast.parse('-' * 5968 + '1')` passes and 5969 raises,
+  on both), 100,000 in modes ast, exec, single and eval 0.1-0.3 s; test_code_module whole 18 tests in 2.3 s (1.4 GB),
+  test_pyrepl's and test_pdb's rows 0.6 s and 0.5 s. Checked: `bin/repr-python pegen --check`, `parse-check --no-mutants`
+  (`REPR_PYTHON_PARSE_REF=recorded`) over errors, lex-errors, samples, synthetic and stdlib: 1,008 files equal, the controls
+  failing as they must. Left as it was: CPython's compiler also stops at the C stack (`'-' * 5000` is "RecursionError: Stack
+  overflow (used 992 kB) during compilation", `_Py_ReachedRecursionLimitWithMargin`); pyi's compiles it (no row needs it).
+- **Pass whole on train 5's runtime, no change**: test_longexp (13.5 s, 1.8 GB), test_modulefinder (17 tests in 21 s, 1.8 GB;
+  test_extended_opargs no longer 102 s), test_datetime's TestTimezoneConversions_Fast.test_easy alone (12 s, 1.5 GB; its
+  record's timeout was a loaded night's). They leave the class at their modules' next record.
+- **spawn's test_manager whole passes its memory now** (`python -m unittest` of the module, the tree's proportional set sampled,
+  on train 5's executable in a tree at train 6's commit): 82 tests in 693 s (2,152 s of CPU), peak 6,979 MB, 68 ok, 13
+  skipped as CPython's, 1 failure: the 29 `:host-memory` rows of the record (the 11-19 night's, killed past 8192 MB of
+  resident pages before py-mods-1122's proportional count, GOGC 25 for children and the 16384 MB cap) run, 28 pass. The 29th,
+  WithManagerTestPool.test_release_task_refs, fails "-10 != 0": CountedObject's instances decremented by `__del__` without
+  `__new__`'s count, because the world's C `_pickle` (Modules/_pickle.c's load_newobj, `tp_new(cls, args, NULL)`) does not
+  reach a Python class's `__new__` through pyi's C API on train 5 (probe: `pickle.loads(pickle.dumps(C(), 2))` never calls
+  `C.__new__`; CPython's does). Train 6 carries py-enum-1125's and py-regress-1126's tp_new work; to judge on its executable
+  (the pickle-core owner's otherwise, not this lane's).
+- **The children's memory.** A pyi child after `import test._test_multiprocessing` (GOGC 25): 1,062 MB resident, 576 MB of it
+  anonymous (its own), 486 MB the executable's file pages (shared: 281 MB its proportional share with one other process); the heap's
+  live data about 336 MB (528 MB in use less jrt's 64 MiB ballast and two C worlds' 64 MiB read-only reservations, never touched:
+  `crt.(*Mem).Rodata`'s capacity), of which ctypes' world 67 MB (`import ctypes`: the compiled ctypestest world's text,
+  py-accel's), Arbace's strings and namespaces about 140 MB (a bare `pass` process). So a test with N children holds about
+  0.6 N GB of its own: spawn's Barrier (five parties) and Pool (four workers) classes, 7 processes, fit the 16384 MB cap
+  py-mods-1122 gave the module (the record's rows were killed at 8192 MB), and the compiled lazy modules take 140 MB a child off.
+- **DECISION py-speed-1 (the two test_large_pool rows, `:host-memory`): `multiprocessing.Pool(200)`**, 200 spawned pyi children
+  at about 0.35 GB of their own each before any import (`pass`: 778 MB resident, about 350 MB anonymous) is 70 GB, past the
+  host's 62 GB; the record's rows were killed past 16384 MB (spawn's and forkserver's test_misc). CPython's children are about
+  15 MB each (3 GB). (a) recommended: a deferred class of its own for pyi's per-process footprint (the test is honest; a
+  footprint of tens of MB a process is the runtime's long term, not a lane's), owner PY8; (b) an n/a class "a pool of 200 whole
+  pyi processes past the host's memory", by the user's decision; (c) raise the module's cap, not possible on this host.
+  Not applied: a row whose peak passes 8 GiB is the user's.
+
+### py-speed-1126, round 2: a pyi child's footprint (the user's decision py-speed-1 (a), 2026-11-26)
+
+The two test_large_pool rows go into a deferred class for pyi's per-process footprint (owner PY8), and then are to pass:
+`multiprocessing.Pool(200)` must fit the host. Profiled first (ARBACE_MEMPROFILE, /proc/PID/smaps, GODEBUG=gctrace=1; train 5's
+and train 6's executables, a tree at train 6's commit; `.tmp/w/bare.sh`, `pool.sh`, `ab.sh` in that tree):
+- **A bare child** (`-c pass`, GOGC 25): 731 MB resident, 297 MB of it its own (anonymous, all of it Go's heap arena), 431 MB the
+  executable's file pages (208 MB of code, 209 MB of read-only data: tables and embedded forms), shared, so about 2 MB each of
+  200. Go's heap: about 140 MB live (Arbace's runtime init 37-40 MB, jrt's strings and class tables about 55 MB, goi's digest
+  27 MB) beside jrt's 64 MiB ballast, which is never touched.
+- **A Pool(2) worker**: about 540 MB of its own (the forkserver and the resource tracker about 270 MB each, the parent 705 MB).
+  Half of it is shutil's three lazy modules (round 1): with `_bz2`, `_lzma` and `_zstd` kept out, a worker-like child
+  (multiprocessing.pool, forkserver, queues, pickle, shutil) holds 275-290 MB. Its heap in use 254 MB: one C world's 64 MiB
+  read-only reservation (`crt.(*Mem).Rodata`, `make(0, 64<<20)`: the world `_pickle` lives in), never touched; jrt's strings
+  52 MB, 18 MB of them goi's digest as a string (with its 9 MB of inflated bytes, held by arbace.go's digest index for the whole
+  run); jrt's tables 16 MB; the world's data 10 MB; Python's code objects 8 MB. The rest of its resident pages is heap the
+  collector freed and Go's scavenger kept: it keeps up to the collector's goal, which the untouched reservations raise; under a
+  tight GOMEMLIMIT the same child holds about 233 MB, its live data.
+
+Built:
+- **The idle releaser** (arbace.python's idle-free!, started after the start): a daemon thread reads Go's heap statistics every 3 s,
+  and when less than 1 MiB was allocated since the last look and the heap's resident pages grew 16 MiB past the last release,
+  runtime/debug.FreeOSMemory gives the freed pages back. A busy process never idles 3 s and a short one ends first, so only a
+  waiting process pays one collection. PYI_IDLE_FREE=0 turns it off, PYI_IDLE_FREE_TRACE=1 prints each release. test_gc,
+  test_weakref and test_finalization give the same failing sets with it on and off (25 + 1, 9, none). This takes the
+  place of a FreeOSMemory at the end of the start, which saved 40 MB on a bare child but nothing on a worker, whose imports come
+  after the start, and which every short child would have paid.
+- **goi's digest let go after the start** (arbace.go's release-digest!: the index kept, the text dropped; a table namespace made
+  later reads the text again for its own part and does not keep it). Checked by evaluating arbace/go.ae on train 5's executable:
+  the forms of fmt (35) and strings (97) are the same after the release, a later go.unicode.utf8 has its docs. On the
+  executables before train 7 arbace.go is compiled and has no release-digest!, which arbace.python resolves by name (nil: nothing
+  done), so stage 0 and older executables run as before.
+- **A child's start at GOGC 50, not 200** (tools/pyi/python3: PYI_START_GOGC, with-start-gc; PYI_CHILD_START_GOGC another): the
+  start's peak is about 60 MB lower (train 6: 584-591 MB against 521-523 MB maximum resident) and the start is no slower (1.38-1.66 s
+  and 2.40-2.58 s of CPU at 200; 1.33-1.41 s and 2.43-2.48 s at 50). Matters when 200 workers start at once.
+- **Not done: no ballast for children.** Without jrt's ballast (ARBACE_MIN_HEAP_MB=0) a child's start took 0.3 s more CPU and
+  0.1-0.2 s more wall (four more collections), and the releaser returns the freed pages whatever the goal, so the ballast stays.
+
+Measured on train 6's executable (d238b3a23ca9), its runtime the tree's (compiled): a worker-like child 285 MB of its own without
+the releaser, 251 MB with it; a real Pool(2)'s workers (the lazy modules still interpreted there) 545 and 549 MB before, 483 and 487
+MB after; the Pool(2)'s five processes' proportional sets 2,479 MB before, 2,217 MB after. Expected for train 7 (the three modules
+compiled, the digest released, both measurable there only): a worker about 233 MB of its own, so Pool(200) about 47 GB with its
+parent, fork server and tracker (about 1.1 GB).
+
+Proposals, not built (C's crop and its records are at 100%; py-accel's and ci's code):
+- crt's read-only data reserved 64 MiB at its first use (`crt.(*Mem).Rodata`: `make([]byte, 0, 64<<20)`), per world opened: never
+  touched past what the world uses, but counted in the collector's goal (16 MB of slack at GOGC 25) and in GOMEMLIMIT's
+  accounting; growing it as the world asks would take that off every process that imports pickle.
+- the ctypestest world's text table on `import ctypes` (`clib/ctypestest/aot.setup` -> `ci.(*Loader).TopText`): 67 MB a process
+  (test._test_multiprocessing imports ctypes, so every child of the multiprocessing tests holds it).
+- goi's inflated digest bytes (go/arbace/goi's `digestText`, 9 MB, kept by a sync.Once for the process's life).
+- The runner's cap: test_large_pool's 200 workers need about 48 GB where its modules' cap is 16384 MB (lib-test-limits.tsv) and the
+  night runs two modules at once; to pass, its two rows need a per-test memory cap of about 50 GB and a run alone under the big
+  lock: the user's to decide, not applied.
+## As built: py-json-1126, _json as CPython's Modules/_json.c in the C world (2026-11-26, the main host, the burst's py-json lane)
+
+The user's by-design review (2026-11-26) made `:c-accelerators` (38 eval rows) and `:pickle-core` (2) deferred, to be built.
+
+- **_json** is CPython 3.14.10's `Modules/_json.c`, built by ci into the world `ctypestest` through
+  `tools/pyi/clib/ctypestest/accel_json.c`, as 568 built `_pickle`. The world's Key is 236ebb59: the world train 6's verify
+  regenerated plus `_json`. It is a lazy module of pyctypes. The thin Go `_json` (queue 459) is the fallback under
+  `PYI_C_ACCEL=0`.
+- **pyctypes:**
+  - `capi_json.go`: `PyCFunction_GetFunction`, and the `_Py_ID` identifiers and the `"json.decoder"` literal `_json.c` names in
+    `_PyRuntime`.
+  - `capi_unicode.go`: the PyUnicodeWriter's `pos` kept in its C block, which `_json.c`'s `_PyUnicodeWriter_IsEmpty` reads in
+    place.
+- **The classes' rows** pass at the AOT level on the worktree: all 43 names of the two classes, `_pickle`'s 35 among them (with
+  py-regress-1126's fixes) and `:pickle-core`'s two (the pure pickler's frames over the native `_io`). They leave the classes
+  with train 7's record of test_json, test_pickle, test_annotationlib and test_functools.
+- **The probe** (json's C paths, errors and identities) equals CPython's output but for the C stack's size in the decoder's
+  RecursionError message.
+## As built: 594, _testcapi's rows and the C API's behaviour (2026-11-26, the Mac VM, queue 594)
+
+The classes `:testcapi` (24), `:testcapi-behaviour` (43), `:extension-subinterp-check` (5), `:c-accelerator-gaps` (1),
+`:pickle-c-gaps` (1) and `:elementtree-c` (6) at train 6 (025065fd1), read against train 3's record and CPython 3.14.10's
+sources; built in go/arbace/pyctypes (the new capi_fatal.go and the files named) and go/arbace/py, one field and one case
+of go/arbace/crt:
+
+- **Py_FatalError, _Py_FatalErrorFunc** (Python/pylifecycle.c's fatal_error): "Fatal Python error: PREFIX: MSG", the
+  runtime's state, the threads' tracebacks (faulthandler's dump), _Py_DumpExtensionModules' list (sys.modules' modules of a
+  PyModuleDef, the built-in ones too, less sys.stdlib_module_names) and its count, then abort() (py's ExtFatalError).
+- **Py_BEGIN_ALLOW_THREADS**: PyEval_SaveThread gives the C thread's state up until PyEval_RestoreThread (PyGILState_Ensure
+  takes it again, PyGILState_Release(UNLOCKED) gives it back); PyThreadState_Get and the error setters called without it are
+  PyThreadState_Get's fatal error (test_no_FatalError_infinite_loop).
+- **PYTHONMALLOC's debug hooks** (Objects/obmalloc.c, debug, malloc_debug, pymalloc_debug, mimalloc_debug): RAW's and MEM's
+  blocks laid out as CPython's (the size, the API id, the FORBIDDENBYTE pads, CLEANBYTE data, DEADBYTE once freed), checked at
+  free and realloc (_PyMem_DebugCheckAddress: the bad ID, the leading and the trailing pad, the block dumped as
+  _PyObject_DebugDumpAddress dumps it), MEM's and OBJ's calls without the thread state the fatal error of
+  _PyMem_DebugCheckGIL. OBJ's blocks keep the world's layout (pyi's C objects are made and freed through it).
+- **raise() of the C world**: a signal the world leaves at SIG_DFL is the process's: crt's Sys.HostSignal (new) hands it to
+  py's ExtRaiseSignal, which trips a signal with a Python handler as CPython's C handler does inside raise; a generator
+  sent into after a yield raises its RESUME's eval-breaker error in its own frame (runResumed), so
+  raise_SIGINT_then_send_None's KeyboardInterrupt is the innermost generator's (bpo-30039).
+- **Types**: PyType_GetFlags is tp_flags as C reads them (CPython's for the built-in types); a class over object alone has
+  INLINE_VALUES, MANAGED_DICT and MANAGED_WEAKREF; HAVE_VERSION_TAG is set on no type (3.14); a class inherits
+  HAVE_VECTORCALL from its C base unless it defines `__call__` (inherit_slots), and `__call__` set on a C type clears it
+  there and calls the new `__call__` (update_one_slot), the classes over it refilled (py's ExtTypeExtraFlags,
+  ExtTypeAttrSet).
+- **Objects**: PyFunction_SetClosure takes any tuple (`__closure__` gives it); PyNumber_InPlacePower's three-argument form
+  tries `__ipow__` without the modulo first; PyObject_ClearManagedDict empties a class instance's dict;
+  PyUnstable_Object_ClearWeakRefsNoCallbacks; object() refuses weak references; slot_tp_descr_get calls `__get__` unbound
+  with three arguments (bpo-25750); `_io._BytesIOBuffer` is _io's attribute and refuses the obsolete NULL view.
+- **The C world's memory**: a bytes argument's copy (keepBytes) is zeroed a wchar_t past its data (wcslen over b''), and
+  PYI_PANIC_STACK=1 prints a Go panic's stack (debugging).
+- **Weak references to C-born objects** (py's ExtFinTrackable): a C type's instance is tracked as pyi's own objects are,
+  so its weak references no longer hold it and their callbacks run once Go collects it (_elementtree's test_weakref).
+- **Strings**: PyUnicode_WriteChar is capi_unicode.go's again (py-accel's copy had shadowed its checks), PyUnicode_FromWideChar
+  refuses a size below -1, a str mirror's state.interned (immortal static for '' and the latin-1 characters, mortal for
+  sys.intern's), chr() and PyUnicodeWriter_Finish give the latin-1 characters' singletons.
+- **Subinterpreters**: `_imp._override_multi_interp_extensions_check` keeps its override per interpreter (the main one
+  refuses it); the C world's loader refuses a single-phase module, and a multi-phase one by its Py_mod_multiple_interpreters,
+  in a subinterpreter that checks ("module X does not support loading in subinterpreters"); a subinterpreter's binascii
+  has its own Error and Incomplete; tstate->context is the thread's current context, cleared when C clears it, and a
+  context entered by a thread with none returns it to none.
+- **_posixsubprocess.fork_exec** converts the executable list first, as _PySequence_BytesToCharpArray (its size, then each
+  item by PySequence_GetItem).
+
+Measured (judged, not recorded; the AOT method on train 6's runtime with this branch's, `bin/pyi check --aot --lib-test
+--only`, lib-dynload on PYTHONPATH as bin/pyi python puts it on sys.path; .tmp/q594/p/): the six classes' 80 rows, then the
+touched modules whole (test_capi, test_call, test_descr, test_generators, test_context, test_weakref, test_xml_etree_c,
+test_binascii, test_funcattrs, test_builtin, test_importlib, test_import, test_subprocess, test_datetime and test_pickle's row:
+5,449 methods, 4,629 pass): against train 3's record 123 rows it does not pass pass (this stream's 35 of the six classes, test_importlib's extension tests with lib-dynload, py-capi-1125's and other trains' fixes the record predates), 0 regressions of the change (the record's passes that do
+not pass: test_datetime's twelve zoneinfo rows, the VM has no tzdata; test_importlib's test_nonmodule_cases, whose `-I` child
+ignores PYTHONPATH and so lacks lib-dynload, as only this measure's method has it; test_capi's
+PyUnicodeWriterTest.test_widechar, read past b'' by wcslen, fixed by keepBytes' padding and passing since).
+
+| class | rows | pass | moved (n/a by the class's rule) | left |
+|---|---|---|---|---|
+| :testcapi | 24 | 1 | 3 to :skipped-by-both | 20, DECISION 594-1 |
+| :testcapi-behaviour | 43 | 29 | 6 to :capi-refcounts, 3 to :finalization | 5, DECISIONs 594-1, -2, -3 |
+| :extension-subinterp-check | 5 | 2 | | 3, DECISION 594-1 |
+| :c-accelerator-gaps | 1 | | | 1, DECISION 594-1 |
+| :pickle-c-gaps | 1 | 1 | | |
+| :elementtree-c | 6 | 2 | | 4 (XMLParser.flush, the late tail's panic) |
+
+### 594, part 3: pyi's _testinternalcapi (the user's 594-1 (a)), 594-2 (a), 594-3 (a)
+
+- **`_testinternalcapi`**, pyi's own and partial (go/arbace/py/builtins_testinternalcapi.go): create_interpreter,
+  destroy_interpreter, exec_interpreter, next_interpreter_id, run_in_subinterp_with_config, get_interp_settings,
+  get_code_var_counts, _PyTraceMalloc_GetTraceback; with tracemalloc's C traces (PyTraceMalloc_Track and _Untrack, by
+  domain and address: _get_traces, the traced memory, the traceback by key). Importable everywhere: a test that reaches a
+  name it lacks fails on the absent name where it skipped, which :testinternalcapi-absent's patterns take (n/a, the same
+  absence); the runner's stand-ins carry the real names.
+- **lib-dynload** on the compiled Lib/test drivers' and the compiled launcher's sys.path after the stdlib (PYI_AOT_SITE,
+  arbace/python/aot.ae), as bin/pyi python's --site.
+- **The world's Expat capsule**: accel_elementtree.c defines XML_COMBINED_VERSION, which its copy of pyexpat.c's table
+  tests (undefined, every guarded field was NULL: XMLParser.flush did nothing).
+
+## As built: 597, 594's follow-ups (2026-11-26, the Mac VM, queue 597)
+
+- **The lists' mirrors merge C's in-place writes**: syncToC takes a slot C wrote (PyList_SET_ITEM) since the last
+  synchronization, where Go's item did not change, into Go's list before writing Go's items back, so a World.Call between
+  C's fill and the list's next use no longer zeroes C's slots (test_xml_etree_c's test_late_tail_mix_pi_comments: a
+  Python TreeBuilder subclass's comment factory between _elementtree's two data items).
+- **PyFunction_SetVectorcall**: py.Function.Vectorcall, every call path of a Python function through it when set; the
+  native sets the C vectorcallfunc (test_call's test_setvectorcall rows).
+## As built: 598, `:ctypes-port` and `:capi-port`'s remaining ports (2026-11-26, the Mac VM, queue 598)
+
+The two classes' 43 rows at train 6 (025065fd1): measured by `bin/pyi check --aot --lib-test --only` on train 6's runtime, 12
+pass already (py-capi-1125's), 31 fail. Built after CPython 3.14.10's Modules/_ctypes, Objects/ and Python/
+(`go/arbace/pyctypes/capi_q598.go`, `capi_stable.go`; callproc, ctypes, module, world; `go/arbace/py`'s audit, array, weakref and
+thread files):
+
+- **_ctypes' audit events** (none were raised): `ctypes.call_function`, `cdata`, `cdata/buffer`, `dlsym`, `dlsym/handle`, `dlopen`,
+  `addressof`, `PyObj_FromPtr`, `get_errno`, `set_errno`, `string_at`, `wstring_at`, `memoryview_at`; `_ctypes.call_function` and
+  `call_cdeclfunction` given.
+- **The stable ABI's symbols** for pythonapi (test_stable_abi_ctypes): Misc/stable_abi.toml's functions and data (the ifdefs
+  pyi's configuration defines included); a function with no native is a missingNative, as a world's undefined reference is.
+- **Natives**: PyBytes_FromFormat, PyUnicodeWriter_Format, the capsule's setters and getters, PyThreadState_EnterTracing,
+  LeaveTracing, GetFrame, GetID, ClearWeakRefsNoCallbacks, GC_NewWithExtraData, PyUnicode_Resize, PyUnstable_GC_VisitObjects
+  (over the handles: an object C can name has one), PyRefTracer's setter and getter, IsUniquelyReferenced,
+  IsUniqueReferencedTemporary, TryIncRef.
+- **PyThreadState_SetAsyncExc**: raised at the thread's next eval breaker check (`breakAsyncExc`); compiled frames go to the loop
+  while one is pending.
+- **array.buffer_info()** gives the address of the array's bytes mapped into the C world once _ctypes is imported, so
+  `from_address` of it shares the items (test_numbers' from_address tests).
+
+Left: test_issue18060's three (an ABI coincidence), test_csqrt (the world without `_Py_FFI_SUPPORT_C_COMPLEX`; ci's `csqrtl`
+wrong), test_audit's `string_at(id(...) + 40)` (id is no address): the report's DECISIONs; test_call's method descriptor flag
+(queue 594's), test_getargs' str subclass keywords (py-core's); seven test_capi rows of reference counts and immortality, n/a by
+`:capi-refcounts`' rule, moved there with train 7's record.
+
+## As built: py-breaker-1126, the compiled breaker and the C world's deallocations at gc.collect() (2026-11-26, the main host)
+
+- Compiled code checks the eval breaker where CPython does, at a backward jump (arbace.python.aot's `breaker`: one inline load,
+  `py.AotBreaking`; set, `py.AotBreak`, handleEvalBreaker, its error raised at the jump): a loop with no call yields the GIL on
+  a drop request and takes a pending signal (test_threading's test_can_interrupt_tight_loops). Its cost on a tight loop is
+  within the host's noise (29.5 -> 30.5, 46.5 -> 46.5, 33.3 -> 34.4 ns an iteration).
+- gc.collect()'s rounds (finRounds) give the C world its turn (py's `ExtReap`, pyctypes' `reapAtCollect`): the C-born objects
+  Go collected are deallocated then, not at the world's next entry, so what their memory held dies in the same collection, as
+  CPython's last Py_DECREF frees it (the C _pickle's Pickler and its memo: spawn's pickled Process and target,
+  test_multiprocessing_spawn's test_close and test_lose_target_ref).
+## As built: train 6, the lanes' records (2026-11-26, the main host)
+
+Train 6 merged py-regress (with py-enum and py-odict), py-cli, py-limits, py-capi, py-mp, 574, 579, 585 and j2g-chunks. It built
+one gate executable (KEY20 `d238b3a23ca9117d9cc8`) and recorded 67 Lib/test modules whole on it. Python eval went from
+43,203 / 68 / 611 to 43,375 / 6 / 482. Four modules are held with their record lines untouched: test_pickle (the C world's
+a_crash), test_sys, test.test_concurrent_futures.test_as_completed and test_deadlock. test_process_pool and 12 multiprocessing
+modules are not recorded: B's run hung on Pickler_dealloc's heap corruption. The details are in doc/JOURNAL.md, "Train 6".
+## As built: py-pickle-heap-1126, test_pickle's heap corruption (2026-11-26, the main host)
+
+test_pickle's C classes aborted in the C world's allocator ("a_crash at 0x0 in the C library ctypestest"), at a test that
+moved from run to run. The cause was pyctypes' handle of a memoryview: a proxy's 24-byte head, while
+PyMemoryView_GET_BUFFER is a macro and the C unpickler's READONLY_BUFFER (load_readonly_buffer) writes view.readonly in
+place at offset 88, into the reserved-size mark of the block two slots on, which mallocng's free checks. Every protocol-5
+out-of-band read-only buffer wrote it, and the loaded view stayed writable.
+
+- **A memoryview's mirror** (capi_mirror's kind 'v'): PyMemoryViewObject's 152 bytes (Include/cpython/memoryobject.h,
+  LP64), hash -1, its view's len, itemsize, ndim and readonly, its buf when the memory is the world's (0 for Go's). A
+  readonly C wrote is taken into Go's view by syncToC (C's write first) and syncFromC, to read-only only.
+- **597's list merge without its leak**: a list slot syncToC takes from C (PyList_SET_ITEM in place) is the slot's
+  synchronized value, C's own reference. 597 held another of the mirror's on it, which nothing gave back: the C unpickler's
+  in-place lists (LIST, Pdata_poplist) followed by a find_class kept all their items alive.
+- **Measured** (pyi's AOT on mac/train-7 with this branch, train 6's executable as host, `bin/pyi check --aot --lib-test
+  --fresh --only`, under the small slot): test_pickle whole three times, no crash (mac/train-7 without the memoryview fix: 1,
+  1 and 3 crashes): 940, 940 and 939 ok, 73 skipped and 1 timeout each (CPicklerTests' test_framed_write_sizes_with_delayed_writer
+  past 300 s, :pickle-c-gaps'), and in the third InMemoryPickleTests.test_unpickle_module_race failed once (two threads'
+  loads of a class whose module import waits on a barrier, one result where two are due; it passed in the five other whole
+  runs, M's and M'''s, and its pickle has no list or memoryview: a thread race of its own, not this change's); test_copy 81 and test_copyreg 6 pass, and 597's test_late_tail_mix_pi_comments too. :pickle-c-gaps'
+  test_evil_pickler_mutating_collection and test_optional_frames pass in all three: the class keeps the delayed writer alone
+  once test_pickle's record runs. Two probes by pyi's AOT, the out-of-band read-only view and the in-place list's items:
+  read-only and none alive, as CPython.
+- Left: train 6's B run of test_process_pool and 12 multiprocessing modules hung on Pickler_dealloc (the journal's "Train
+  6"), not measured here; their pickles take no out-of-band buffers, so it may be another cause.
+
+## As built: py-mp-1127, `:multiprocessing` and `:multiprocessing-children` at train 7 (2026-11-27, the main host)
+
+The classes' 64 rows at train 7's record (mac/train-7, f3da80d1c), each probed alone (`bin/pyi check --only`, one method a
+line, on train 7's executable c04e326d97bedc4262f7) or read from train 7's own runs:
+
+- **Already passing on train 7's executable (58).** `:multiprocessing`'s ProcessPoolForkserverProcessPoolExecutorTest rows
+  ("unexpected EOF", before queue 535's forkserver) but test_ressources_gced_in_workers (below), 40, pass in train 7's run
+  judge-2a (in its earlier run some crashed with the C `_pickle`'s segmentation fault, py-regress-1127's); TestStdinBadfiledescriptor's
+  two and forkserver's test_rapid_restart pass. Of `:multiprocessing-children`: spawn's and forkserver's TestResourceTracker
+  sigint/sigkill/sigterm (py-mp-1125's frame and signal mask), both test_poll_eintr, forkserver's
+  test_shared_memory_SharedMemoryServer_ignores_sigint (its KeyboardInterrupt needs SIGINT not ignored by the run's shell: train
+  7's wd-run.sh), fork's and spawn's test_worker_finalization_via_atexit_handler_of_multiprocessing, fork's
+  SharedMemoryManager_reuses_resource_tracker, spawn's test_finalize and test_release_task_refs; spawn's test_preload_resources
+  skips ('forkserver' only; its reference `:excluded`).
+- **Built: the forkserver child's preload leaks nothing** (libpatch.ae's `_pyi_serve_one`): forkserver's test_preload_resources
+  ("failed spawning forkserver or grandchild": two "leaked semaphore objects" warnings on stderr). mp_preload.py's
+  `multiprocessing.Lock()` runs again in pyi's child (the preload and then spawn's prepare of `__mp_main__`), where a forked child
+  only inherits the server's. The child now takes the request's alive fd and resource tracker before the preload (the preload's
+  Lock launched a tracker of the child's own), runs the finalizers the preload registered at its exit (process._bootstrap clears
+  util's registry, as a forked child drops its parent's), and collects after spawn's prepare when a finalizer of an object waits
+  (the Lock() made and dropped by `__mp_main__` dies at once in CPython, its finalizer run before the clear). Passes (`--only`).
+- **Built: the moment at del looks past an untracked value** (finalize.go's `finHeld`): test_ressources_gced_in_workers (spawn's
+  and forkserver's): concurrent.futures' worker lets go of a call's arguments by `del call_item`, a _CallItem whose args tuple holds
+  the EventfulGCObj whose `__del__` the test waits 1 s for; 222's DELETE_FAST check saw only the untracked _CallItem. DELETE_FAST
+  of an instance, tuple, list or dict now checks the tracked objects with work or weak references due that it holds, two levels
+  deep and at most 32 items, each as a deleted value's (one collection within the moment's budget; values never held, addresses
+  only). Probed natively (a `go test` of the printed runtime over the IR of probes; goi keeps a returned call's values in its
+  registers, so it cannot show a death): a tuple's and an instance's args tuple's `__del__` object die at their del, with the
+  old finalize.go at a later collection.
+- **Left: forkserver's TestManagerExceptions test_dispatch and test_queue_get** ("Empty() != None"): spawn's two, the same tests,
+  are `:finalization`'s (n/a, 537-2 (a), py-mp-1125): the handler's `e = None; del e` deletes None, the exception dies at the
+  handler's end only under reference counting. **test_large_pool** (fork's test_misc, its script's Pool(200) past the memory cap)
+  is the user's decision of 2026-11-27 (libtest_run.py's Pool(20)), recorded by train 7.
+## As built: py-small-1127, the eval cell's small deferred classes (2026-11-27, the main host)
+
+The small classes of test/python/divergences.edn's eval cell (31 rows at train 7's head), each row's cause read from its test
+and fixed in the runtime where pyi lacked something; targeted runs only (`bin/pyi check --only`, on train 7's executable;
+the checkout's runtime by goi, or compiled with `check --aot --lib-test --only` where the C world is needed).
+
+- **Already passing at train 7's head** (the record is older): test_weakset's union, intersection, symmetric_difference and
+  test_weak_destroy_and_mutate_while_iterating (:core-objects-287), test_memoryio's three PyBytesIO exports (:buffer-exports:
+  bytearray counts its exports since queue 595), test_tempfile's TestMktemp.test_basic (:os-and-files-misc), and, in train 7's
+  own run, fork's three resource tracker signal tests (:finalization-collect) and spawn's test_rapid_restart
+  (:goi-liveness-fallthrough); test_generators' test_raise_and_yield_from (:testcapi) passes with SIGINT at its default
+  action (train 7's wd-run.sh); its crash (status 130) was the driver's SIGINT inherited ignored.
+- **An exception subclass's `__del__`** (exc.go's trackExcDel): an instance of an exception class is an `*Exception` made by
+  BaseException's `__new__` (and NewException, ExceptionGroup's), not object's, so it was never tracked and its `__del__`
+  never ran. Tracked as class.go tracks an instance (test_unittest's test_no_exception_leak, :finalization-collect).
+- **The code object's cycle** (finalize.go, code.go): `Code.obj` (`__code__`'s identity) and `CodeObject.Code` hold each
+  other, a cycle Go never frees once the code object has a Go finalizer (a weak reference to it); the code object and its
+  Code are nodes of the cycle collection now (a function's Code slot, the code's free frames' Code slots listed too), so
+  gc.collect() finds them dead with the function that held them; and a nested code no longer holds its parent (queue 229's
+  `parent`, read by the bytecode view's isImportOriginated and irSuperOK): the parent's constants held the nested code's
+  own code object, a chain on which Go runs one finalizer a collection, so the probe of the code object never fired. The
+  outermost code's kind, instructions, names and imports are a `codeTop` the nested codes reach by `up` (code.go's
+  linkTops, at ReadIR) (test_code's CodeWeakRefTest.test_basic, :code-objects).
+- **Audit events of readline and ssl** (builtins_readline.go, builtins_ssl.go): read_init_file's, read_history_file's,
+  write_history_file's and append_history_file's `open` events as readline.c raises them (the filename, else
+  `<readline_init_file>` or `~/.history`, the mode's letter, 0), SSLContext.load_dh_params' Py_fopen event (test_audit's
+  test_open, :audit-hooks).
+- **sys.getsizeof** of `object()` (16) and of a memoryview (memory_sizeof: 144 and 24 a dimension, no GC header, as pyi's
+  memoryview names no Py_TPFLAGS_HAVE_GC) (test_buffer's test_memoryview_sizeof, :sys-getsizeof; test_capi's
+  test_heaptype_relative_special_members_errors, :testcapi-behaviour, sizes its heap type from `sys.getsizeof(object())`).
+- **Py_TPFLAGS_METHOD_DESCRIPTOR** on function, method_descriptor and wrapper_descriptor (typeflags.go; test_call's
+  test_method_descriptor_flag, :capi-port).
+- **The kwargs dict of a METH_VARARGS | METH_KEYWORDS C function** (eval.go's and aot.go's CALL_FUNCTION_EX, pyctypes'
+  callWith): `f(**{k: v})` whose key is a str subclass's instance passes the dict itself, its keys as given, as cfunction_call
+  does (pyi's keyword names are exact strs, so a key whose `__hash__` or `__eq__` is not str's was found by its text: test_getargs'
+  test_weird_str_subclass and test_weird_str_subclass2, :capi-port).
+- **_testinternalcapi.TIER2_THRESHOLD** (JUMP_BACKWARD_INITIAL_VALUE + 1; test_sys's test_jit_is_active, :sys-module).
+- **ctypes' complex arguments** (pyctypes' convParam): a simple type's from_param whose ffi type is a struct of its parts
+  (c_double_complex, c_float_complex, c_longdouble_complex) passes its bytes, not the address 0 of a struct by reference
+  (test_libc's test_csqrt's segmentation fault, :ctypes-port).
+- **PyConfig_Get("buffered_stdio")** from the start's -u (pyi's StdioUnbuffered: PYI_UNBUFFERED, which the start removes, so
+  the environment no longer told it; test_regrtest's test_add_python_opts, --fast-ci's worker, :regrtest-children).
+- **`help`'s pickle** (builtins_sys_info.go): `_sitebuiltins._Helper()` in the receiver, as queue 595 made the Quitters'
+  (test_interpreters' test_modified_arg: the exec() globals' `__builtins__` shared back, :tools-misc).
+- **A raise() of a signal the process ignores** (builtins_signal.go's ExtRaiseSignal): discarded, as the kernel discards it,
+  not the C world's default action, which ended the driver.
+
+**Measured** (each row once): on goi with the checkout's runtime (`bin/pyi check --only`, train 7's executable): test_audit's
+test_open and test_unittest's test_no_exception_leak pass; compiled, `bin/pyi check --aot --lib-test --only` (the C world needs
+the compiled runtime): test_buffer's test_memoryview_sizeof, test_capi's test_heaptype_relative_special_members_errors,
+test_weird_str_subclass and test_weird_str_subclass2, test_call's test_method_descriptor_flag, test_sys's test_jit_is_active,
+test_ctypes' test_libc test_csqrt, test_regrtest's test_add_python_opts, test_interpreters' test_modified_arg and test_code's
+CodeWeakRefTest.test_basic pass, with test_dis's test_disassemble_instance_method and test__find_imports and test_monitoring's
+TestLoadSuperAttr test_attr and test_method_call (the bytecode view's import and super checks over codeTop) passing as before.
+Left: test_weakset's test_weak_destroy_while_iterating (the item dies when the generator's `item` is rebound, at a refcount's
+moment pyi has none), test_regrtest's test_unraisable_exc (`obj = None` drops the last reference of a weakly referenced
+object inside the test: no moment at a rebinding), test_pickle's delayed writer (past the 300 s limit compiled), test_ctypes'
+test_pointer_types_factory and test_xml_etree_c's test_cyclic_gc (cycles through the C world's objects), test_sqlite3's
+test_table_lock_cursor_non_readonly_select (passes alone and in test_sqlite3.test_regression whole, compiled, fails in the
+package's run: an earlier test's state).
+## As built: py-cthreads-1127, the C world's threads at their serialized cost (2026-11-27, the main host; write-ahead: needs a build)
+
+py-regress-1127 (678975e2a) gave every Python thread a C stack of its own and fixed train 7's `_pickle` segfault. On train 9's
+executable (KEY20 `e89947b7637c5ceb2de8`) its thr.py (4 threads, C `_pickle` over objects whose `__reduce__` sleeps) took
+349 s and thr1.py (the same work in 1 thread) 13.3 s. CPython 3.14.10 runs both in about 1.1 s.
+
+- **Measured** (`ARBACE_CPUPROFILE`, jrt's, on `bin/pyi run`; probes `.tmp/p/thrn.py N ROUNDS SWITCH SLEEP` and the same with a
+  lock around each round). The work's timer, without startup:
+  - With no sleep, 1 thread for 5, 10, 20 and 40 rounds: 0.52, 1.56, 5.2 and 13.2 s. The cost grows with the work done, even
+    in 1 thread.
+  - 4 threads for 5 and 10 rounds: 5.5 and 23.4 s. 4 threads for 10 rounds with the rounds serialized by a lock: 12.7 s, the
+    1-thread cost of 40 rounds.
+  - Profile: 65% of both the 1-thread and the 4-thread runs is `refreshSizes`, after every native. It wrote ob_size for every
+    dict and bytearray proxy alive (`varSize`'s IsInstance and crt's `Store64`, `Mem.find`'s `sort.Search`). `reapDead`'s
+    deallocations took 15 to 20%, and the mirrors' `syncToC`/`syncFromC` took 6 to 20%. `cThreadSwitch` (ExtThreadSwitch)
+    does not show in the profile.
+- **The cause.** The proxies of count 0, the strings handed to C (keepAlive) and the C-born objects Go collected (the C
+  Pickler and Unpickler, whose memo holds every object pickled) were released or deallocated only with every thread out of C
+  at once (cDepth 0, and `reapDead` at cDepth 1). In thr.py some thread's C is always suspended in a reducer, so that never
+  happens: the proxies and mirrors grew with all the work, and each native and each entry walked all of them. In 1 thread
+  they grow until Go collects the Picklers. So the 4-thread run is quadratic in its total work, and the 1-thread run grows
+  between collections.
+- **The fix** (go/arbace/pyctypes, the printed Go read back by `bin/repr-go read --full`, printed again equal; go vet, go test):
+  - **Entries by thread.** Each thread's outermost C entry has a number (`entryOf`, `entrySeq`). A handle given to C before its
+    thread enters (a call's arguments) gets the number of that thread's next entry, which is dropped at a hand-off while the
+    thread is out of C. Every handle given to C (`handle`) records the range of entry numbers it went to (`recv`).
+  - **Release at a thread's own outermost return** (`releaseUnowned(true)`). It releases a proxy of count 0 when no other live
+    entry falls in the proxy's range (`heldElsewhere`). So a borrowed reference of a suspended entry stays valid, as before.
+    It also drops the strings of the entries that ended (`keep`, `dropKept`).
+  - **Deallocation at a thread's own outermost entry.** `reapDead` runs there (and `reapAtCollect` when this thread is out of
+    C), not only at the world's. `cTraverse` guards both (`traversing`).
+  - **cDepth 0.** The full release, the leaked subinterpreters and the pending calls stay there. That release also holds what a
+    thread out of C was given for its next entry.
+  - **C threads unchanged.** PyThread_start_new_thread's threads record nothing and keep their strings until cDepth 0.
+  - **refreshSizes** walks a slice (`varList`), reads a dict's size from its `*Dict`, and writes ob_size only when it changed.
+  - **Stacks pooled.** An ended thread's 1 MiB C stack goes to a pool of 8 (`newStack`, `freeStack`), not unmapped.
+  - The one case a suspended entry is not covered is a pointer its C read from memory (a list's item, PyList_GET_ITEM), not
+    through a native, whose owner Python code then dropped while the object lives on in Python. CPython's own C increfs such
+    an item around a call that can run Python code (`_pickle`'s batch_list_exact does).
+- **What the build must show** (`PYI_RUNTIME_REQUIRE=compiled`, `ARBACE_HOST_EXE` the new executable, `bin/pyi run`, from
+  py-regress-1127's scratch): thr.py prints `errors [] 0` in 3 of 3 runs, in well under its 349 s (the serialized cost: about 4
+  times thr1.py's work, so under 60 s); thr1.py prints `errors [] 0` and is not slower than its 13.3 s; `thrn.py 1 40 0.005 0`
+  is not slower than 13.2 s, and `thrn.py 4 10 0.005 0` is near it, not 23.4 s.
+
+## As built: py-regress2-1127, train 9's held rows at their causes (2026-11-27, the main host)
+
+Train 9's records (mac/train-9, built at 1939a8916, executables `.tmp/gate-exe/e89947b7637c5ceb2de8`) held ten rows at
+their old passes. Each probed alone or in its module's order on train 9's executable (`bin/pyi check --only`; the
+driver `test/python/libtest_run.py` started as the runner starts it, by pyi on the tools' host or by the compiled
+launcher; a train-9 worktree for the measurements), the Go fixes verified natively on the worktree's compiled launcher
+(bin/pyi's AOT module rebuilt from the checkout's runtime: the launcher runs the changed runtime compiled).
+
+- **test_compile's test_particularly_evil_undecodable and test_yet_more_evil_still_undecodable** (`2422b377a`): since
+  py-footprint-1127's 80cee17b6 a driver's children are compiled launcher programs, whose RunModule asks the host's compiler
+  for a non-UTF-8 script's error (mainSourceError, mode "source-error"); astjson's compile-answer read the bytes as a
+  string's (compile()'s "source code string cannot contain null bytes"). Every "source-error" request is a file's bytes
+  (the main module, PYTHONSTARTUP; compile()'s source_as_string refuses a null byte before it asks), so it now reads as the
+  file tokenizer (lex/*file-input*, as run-dump binds it): the two tests' files give CPython 3.14.10's three lines exactly
+  on the launcher.
+- **test_sys's test_ioencoding_nonascii** (no change): it skips, "requires FS encoding to match locale", where the record
+  has a pass, and CPython's own reference (`ref-cpython314-lib-test-all.edn`) has the same skip. pyi answers as CPython 3.14.10
+  in every environment tried (no LANG, LANG=C.UTF-8, LANG=C, LC_ALL=C, LC_CTYPE=POSIX; the launcher and pyi on the host):
+  utf-8 and UTF-8 outside UTF-8 mode, utf-8 twice in it (C and POSIX turn it on). The decorator runs in the driver, which
+  the runner starts with its own environment (libtest_all.py's `dict(os.environ)`, not env()'s LC_ALL=C.UTF-8 the oracle
+  gets), so the row follows the locale of the shell that launches the records: a pass needs a C or POSIX locale there.
+  The record's pass (2026-11-19, kept through 2026-11-25) is that or an older pyi's answer; no member of train 9 changed
+  _locale (getencoding: "ASCII" in the C locale, else "UTF-8", unchanged since queue 200) or the UTF-8 mode's rule. The
+  row is the record's: CPython's skip under the runner's environment.
+- **test_weakref's MappingTestCase.test_weak_keyed_union_operators and test_concurrent_futures.test_shutdown's
+  ThreadPoolShutdownTest.test_del_shutdown** (`9758cb8e6`, finalize.go): py-mp-1127's finHeld (4addbd6c6). A `del` of a
+  list, tuple, dict or instance checked every tracked object it held with work or weak references due, each by a Go
+  collection (finVerify). check_len_race's `del items` (20 RefCycles keyed in a WeakKeyDictionary, 99 rounds: objects
+  CPython cannot free at that moment either) spent about 2,000 collections, past the moment's budget (finDeleted: 50 ms
+  and a tenth of the run), so the next test's `del o1` left its weak references to a later collection; in test_shutdown
+  the module's earlier dels did the same to `del executor`, whose weak reference's callback wakes the workers (the
+  faulthandler's dump: four workers in `work_queue.get`, the main thread in join). Reproduced on train 9's launcher: the
+  union test after check_len_race fails with 5 rounds and passes with 1 or with `items = None`; test_del_shutdown's body
+  after a 20-round `del items` hangs, and joins with `items = None`. Not f6844d893's cyWeakGarbage (gc.collect's probe)
+  nor 609's hooks. finHeld now looks for work due alone (finWorkDue: a `__del__` or a finalizer): py-mp-1127's case keeps
+  its moment (an instance's args tuple's, a tuple's and a list's `__del__` object run at their del, as CPython's; spawn's
+  test_ressources_gced_in_workers ok), and an object with weak references alone that a deleted holder held gets its
+  callbacks at the next collection, as before py-mp-1127. Natively: test_weakref's first 30 tests in order, the union
+  test ok; test_shutdown's 43 tests up to test_del_shutdown, ThreadPoolShutdownTest's four ok.
+- **fork's test_misc TestResourceTracker.test_resource_tracker_sigkill and test_resource_tracker_sigterm** (`7bd8941e0`,
+  bin/pyi's compiler.sh): "[Errno 3] No such process" at `os.kill(pid, signum)`. Since 606-1 the resource tracker is a
+  compiled launcher child, and the host compiler it starts for its run-time compiles (aot.go's exec.Command of
+  compiler.sh) got the tracker's pipe (main(N)'s descriptor, passed without close-on-exec), which Go's exec keeps. Killed
+  by SIGKILL, the tracker left its compile server holding the pipe's read end, so the parent's PROBE write succeeded, no
+  tracker was launched again and `_pid` named the dead one (/proc: the pipe's holders, the tracker and its
+  compile-server). compiler.sh now closes each descriptor above 2 without O_CLOEXEC (its fdinfo flags) before its exec.
+  On train 9's executable with this bin/pyi: the two rows pass (`bin/pyi check --only`, the host's driver).
+  `c68758937` makes that loop silent: as first written it printed "can't open /proc/PID/fdinfo/3" (the glob's own
+  directory) on every compiled program's stderr when its host compiler started.
+- **test_datetime's ZoneInfoTest_Fast.test_gaps** (`532698694`, pyctypes' world.go): 11.4 s alone on train 9's
+  executable (`bin/pyi check --only`), about 300 s in the module's order on train 9 and on de740ca45's pyctypes alike
+  (test_folds 254 s and TestTimezoneConversions_Fast.test_easy 372 s before it): de740ca45 does not explain it. perf on the
+  driver: 70% in syncAllToC and syncAllFromC, which walk every mirror at each World.Call, and the mirrors grew over the
+  module (1,300 to 9,300 in its first minutes, IsoCalendarDate tuples and ints). datetime's isocalendar() allocates an
+  IsoCalendarDate, a C type over tuple (bornNew: its mirror in the map, mr.o the instance); the release of a handle whose
+  count is 0 skipped such an instance (its memory is its own, freed by its tp_dealloc once Go collects it) but left its
+  mirror in the map, which held the instance, so Go never collected it: every call leaked the instance and its items'
+  mirrors (1,000 calls a round: 0.74, 2.0, 3.1, 4.4, 5.6 s). The release takes the mirror out of the map now (the born
+  record keeps it; bornHandle puts it back and writes it to C when C is given the instance again). A speed fix, not a
+  limit: the 1.5 x rule over its 11.4 s alone gives a limit under the default 300 s. Natively, test_datetime's 548 _Fast
+  tests in order run in about 2 minutes where they took 16, the mirrors flat (about 1,430), test_gaps and test_folds ok,
+  the one failure the record's (CapiTest_Fast.test_type_check_in_subinterp); the same on the branch's own runtime (train 9's
+  pyctypes with this change and 9758cb8e6), 548 tests in about 2 minutes.
+- **spawn's test_processes WithProcessesTestPool.test_async_timeout and forkserver's WithProcessesTestProcess.test_interrupt**
+  (open): both pass alone on train 9's executable (`bin/pyi check --only`, 4 s and 6 s), with 7bd8941e0's compiler.sh and
+  without it, so their hang needs the module's order (the 700 s, 38 GB process modules under the big lock), not run here.
+  Candidates for that run: the compile servers that inherited a child's pass_fds pipes (7bd8941e0: a terminated or
+  interrupted child's compile server keeping its sentinel's or queue's write end open would leave the parent waiting for
+  EOF), finHeld's spent budget (9758cb8e6: a `del` of a pool's or a process's object missing its moment), and the mirrors'
+  growth (532698694); de740ca45 is not the cause of idle hangs (it removes CPU time, and these are idle).
+
+## As built: py-last6-1127, the eval cell's last six deferred rows (2026-11-27, the main host)
+
+Train 9's record (mac/next 2017d2d7b) left six deferred rows in the eval cell, each passing alone and failing in its module's
+run. Each module was run once whole in its order at the base (`bin/pyi check --fresh --only`, train 9's executable
+e89947b7637c5ceb2de8, `PYI_RUNTIME_REQUIRE=compiled`): all six failed as recorded. The dependencies were then narrowed with
+probes, not with more module runs. Commits on py-last6-1127: e7e05baf4 (pysqlite3), 2434f6b70 (the threads' masks), 16f1c72fc
+and bb1095afb (the exports), 2a913f0ee (the moment at a return). No record or class was edited: the rows leave their classes
+at the next record.
+
+- **:multiprocessing-children, spawn's and forkserver's WithProcessesTestPollEintr.test_poll_eintr.** The mask of
+  pthread_sigmask was the process's: multiprocessing.resource_sharer's `_serve` thread blocks every signal in itself
+  (`signal.pthread_sigmask(SIG_BLOCK, valid_signals())`), and in pyi that held SIGUSR1 (and every other signal) from the main
+  thread for the rest of the process, so the test's handler never ran. The earlier test is TestPicklingConnections.test_access
+  (`conn.send(w)` pickles a Connection in the parent: reduction.DupFd, the resource sharer). Measured at the base:
+  `--only` test_access + test_poll_eintr fails; a probe (a thread that blocks everything, then the main thread's SIGUSR1)
+  shows the main thread's mask full and no handler run. Fixed (builtins_signal.go, builtins_thread.go): each thread has its own
+  mask (sigMasks by ident, its creator's at its start, the start's mask for the main thread), pthread_sigmask sets and returns
+  the calling thread's, and a signal is held only while every running thread blocks it (applyProcessMask, also at a thread's
+  end), as the kernel delivers a process-directed signal to a thread that does not block it; a child started by ForkExec gets
+  its thread's mask. 607's "both drivers at once" was the load; train 9 ran the modules one at a time and failed them both.
+- **:buffer-exports, test_memoryio's PyBytesIOTest.test_getbuffer_empty and test_writelines_concurrent_export** ("BufferError
+  not raised"): no train 9 member regressed them; they fail in the module's run only. A refused resize asks Go's collector
+  whether the views died within a budget (exportsSpent: 200 ms and a tenth of the wall time), past which the resize is allowed;
+  CBytesIOTest's refusals spend it before PyBytesIOTest's run. Probe: 300 refusals of fresh exporters first, then a held
+  view's resize is allowed. Fixed (buffer_export.go's exportsHeldNear): before any collection, a view not released that the
+  running thread's frames hold (a fast local, a cell, the value stack, or one level below: an instance's attribute, a list's,
+  tuple's or dict's item) refuses the resize at once, with no collection and none of the budget; a view held elsewhere or
+  dropped is the collector's question as before. Such a view is alive in CPython too, so the refusal is never a false one.
+  Not within a finalizers' drain (bb1095afb): there the resize is allowed as exportsVerify allows it, since a `__del__`'s
+  refusal (_pyio.BytesIO.close's clear while a view is held, CPython's unraisable BufferError) left the dying BytesIO held by
+  the unraisable's traceback past gc.collect() (test_getbuffer_gc_collect failed with 16f1c72fc alone).
+- **:os-and-files-misc, test_tempfile's TestMktemp.test_basic** ("Directory not empty" at tearDown): the moment at a frame's
+  return (finAtReturn, the user's decision of 2026-11-22) runs a collection whenever a frame that made an object with a
+  `__del__` returns, within finSpent's budget (50 ms and a tenth of the wall time). Most of those collections find a survivor:
+  a factory's returned value (do_create's mktemped), an object its `__init__` stored (tempfile's `_TemporaryFileCloser` in its
+  wrapper), each noted up to finPendChecks times, so the module's earlier NamedTemporaryFile tests spent the budget and
+  test_basic's five deaths waited past its tearDown. Probe: 3000 survivors' returns first, then the test's body: "Directory not
+  empty". Fixed (finalize.go's finPendNear, eval.go passes the returned value): when every noted object is held by the
+  returned value or by the frames left running (as exportsHeldNear looks), the notes are settled as survivors with no
+  collection and none of the budget; a collection runs only when one may be dead. The collection would have found exactly
+  those alive, so only its cost changes.
+- **:finalization-goi, test_sqlite3's test_table_lock_cursor_non_readonly_select** ("database table is locked"): the earlier
+  tests are test_hooks' AuthorizerTests.test_authorizer_concurrent_mutation_in_call and _with_overflown_value: any nested C
+  call inside an authorizer callback (set_authorizer(None), set_progress_handler, sqlite3.complete_statement) moved goi's
+  depths so that the next select whose function callback ran a nested execute left its cursor in goi's slots above the stack's
+  top (pysqlite3 is a lazy package goi interprets: the executable does not list it), alive after `del` and gc.collect(). The
+  same probe passes compiled (`bin/pyi aot`). Fixed (pysqlite3's connection.go): reset_dead_cursors, which runs the
+  finalizers' rounds before a write when a statement is still busy, first runs goiScrub(256), py's scrubSlots in the
+  interpreted package. A weak reference to a pysqlite3 cursor also kept it alive past gc.collect() in a probe at the base (on
+  goi); not this row's cause (the test makes none), left noted.
+
+**Measured.** At the base each module's run fails its rows (test_memoryio, test_tempfile, the test_sqlite3 package; for
+test_poll_eintr the selection test_access + the row). With the changes:
+- test_sqlite3's row, at the eval level on train 9's executable (pysqlite3 is interpreted from the checkout): `--only` over
+  the two AuthorizerTests and the row, 44 of 44, the row "now pass".
+- The runtime's changes need the build for the eval level; until it, they were checked with the checkout's runtime: on goi
+  (`bin/pyi run`, `bin/pyi check --only`) and compiled by `bin/pyi aot`.
+  - test_memoryio whole by unittest on goi: 188 run, no failure (the two rows and test_getbuffer_gc_collect together).
+  - test_tempfile whole by unittest under `bin/pyi aot` (the module imported at run time, on the eval loop, the runtime
+    compiled): 121 run, no failure. On goi its `check --only` run still failed test_basic: goi's registers keep the returned
+    objects (`:finalization-goi`'s mechanism), so goi cannot show this row.
+  - test_poll_eintr: on goi the probe's handler runs, and `check --only` over test_access + the row for spawn and
+    forkserver: 45 of 45, both rows "now pass".
+- gofmt, go vet and go test (`bin/pyi runtime vet`) clean; `git status` clean on go/arbace/pytls after the read.
+
+## As built: py-regress3-1128, train 10's two held rows at their causes (2026-11-28, the main host)
+
+Train 10's records (mac/train-10, built at 451d5e73d, executables `.tmp/gate-exe/d22de370513411678d84`) held two rows at
+their old passes. Each was probed on train 10's executable (`bin/pyi check --only`, `PYI_RUNTIME_REQUIRE=compiled`), and the
+fixes were verified natively: `bin/pyi launcher` on that executable compiles the checkout's runtime into the compiled
+launcher, and the driver `test/python/libtest_run.py` runs on it as the runner starts it. A copy of train 10's own launcher
+in the same harness was the control. Commits on py-regress3-1128: 1df96a88a (pyctypes' cycles.go), 9a45247f9 (py's aot.go
+and interp.go). No record or class was edited.
+
+- **test_xml_etree_c's BasicElementTest.test_cyclic_gc** ("<...Dummy object> is not None"; `1df96a88a`). It fails alone too
+  (`bin/pyi check --only`). The cause is de740ca45 (py-cthreads-1127), not 532698694, 9758cb8e6 or 2a913f0ee:
+  - de740ca45 turned varProxies from a map of objects into a map of `*varProxy`, which holds the object `o` and a dict's
+    `*Dict` `d`.
+  - 609's cyHideC hides a handle that the probed C objects alone hold. It keeps the hidden proxy (once a bool, `varied`)
+    in the closure that puts it back. That closure is live on cyProbe's stack through `runtime.GC()`.
+  - So the hidden dict (an Element's attrib, holding the Dummy) stayed reachable, and the cycle d -> Element -> attrib -> d
+    looked held from outside.
+  - The fix: the proxy's `o` and `d` are cleared while it is hidden, and addVarProxy sets `d` again from `o` at the put back.
+  - Natively, the row passes on the fixed launcher and fails as recorded on train 10's launcher.
+  - 532698694 is untouched, so test_datetime's _Fast run keeps its speed (not timed again here).
+- **spawn's test_processes WithProcessesTestProcess.test_child_fd_inflation** ("2 != 1 : [22, 22, 22, 25, 25]"; `9a45247f9`).
+  Not 7bd8941e0 or c68758937: compiler.sh closes descriptors in the server, never in the child. Fork's resource-tracker fix
+  stays as it is.
+  - The cause: a compiled launcher child that misses the IR cache starts the host's compiler (hostCompile). It then keeps
+    the server's stdin pipe, stdout pipe and Go's pidfd, 3 descriptors, for the rest of its life.
+  - Spawn's `-c` command names the child's descriptors (`spawn_main(tracker_fd=N, pipe_handle=M)`), and that source is the
+    cache's key. So the children whose numbers an earlier run compiled hit the cache, and the others compiled and kept 3
+    descriptors more.
+  - Probe `.tmp/r3/p/fdp.py N`: the test's shape, each child's `/proc/self/fd`. On train 10's launcher, 5 children warm
+    gave [21 x 5], and 7 children [21 x 5, 24, 24]: the two new pipe handles missed. Whether the test fails depends on the
+    cache's state, which explains a pass in train 9's record.
+  - The fix: RunModule calls `mainCompiled` after it compiles the main module, and AotMain sets it to `hostDone` for
+    PYI_AOT_MAIN. That closes the server's stdin and waits for it. A later compile (an import the cache does not hold)
+    starts the server again, at about 0.6 s.
+  - On the fixed launcher, 9 and 11 children gave [21 x 9] and [21 x 11], with two new cache entries (two children
+    compiled). The row passes by the driver on that launcher under the big lock.
+- **Checks.** Both changes were edited in the printed Go and read back by `bin/pyi runtime read`. The launcher build's own
+  print is equal to the edited tree (`diff -r` of py and pyctypes). gofmt, go vet and go test (./py, ./pyctypes) are clean,
+  and `git status` is clean on go/arbace/pytls. The eval level needs the build.

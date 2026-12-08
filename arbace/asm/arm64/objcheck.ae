@@ -127,11 +127,15 @@
 
 (def ^:dynamic *target*
   "The views' target (queue 337: x86-64's object verdict binds its own): the file format's and the architecture's names, the
-  relocation types' names, the machine's section types and flags."
+  relocation types' names, the machine's section types and flags; RV5: :sto-name and :sto-gnu, the machine's st_other bit 0x80
+  (STO_RISCV_VARIANT_CC, VARIANT_CC)."
   {:format "elf64-littleaarch64" :arch "aarch64" :reloc-names obj/reloc-names
    :sht {0x70000003 "SHT_AARCH64_ATTRIBUTES"} :shf [["SHF_AARCH64_PURECODE" 0x20000000]] :gnu-flags {0x20000000 "y"}})
 
-(defn- reloc-name [t] (get (:reloc-names *target*) t (str "Unknown (" t ")")))
+(defn- reloc-name
+  "A relocation's type name; RV5: a relocation's own name first when it carries one (:vname, RISC-V's vendor relocations named
+  by the R_RISCV_VENDOR before them)."
+  [r] (or (:vname r) (let [t (:type r)] (get (:reloc-names *target*) t (str "Unknown (" t ")")))))
 
 (defn- c32? "An ELF32 target's view (x86-objs, AXS101: i386's)." [] (= 32 (long (:class *target* 64))))
 
@@ -141,7 +145,7 @@
                     (concat [(str "RELOCATION RECORDS FOR [" (:section (first rs)) "]:")
                              (if (c32?) "OFFSET   TYPE                     VALUE" "OFFSET           TYPE                     VALUE")]
                             (for [r rs :let [[nm a] (value-text o r)]]
-                              (format (if (c32?) "%08x %-24s %s" "%016x %-24s %s") (:offset r) (reloc-name (:type r))
+                              (format (if (c32?) "%08x %-24s %s" "%016x %-24s %s") (:offset r) (reloc-name r)
                                       (str nm (cond (pos? a) (str "+0x" (Long/toHexString a)) (neg? a) (str "-0x" (Long/toHexString (- a))) :else ""))))
                             [""]))
                   (partition-by :section (:relocs o)))))
@@ -154,8 +158,8 @@
                       ;; (x86-objs, AXS101: a REL section's name and no addend, printRelocation's optional one)
                       (concat [(str "  Section (" ri ") " (:name (nth (:sections o) ri)) " {")]
                               (for [r rs :let [[nm a] (value-text o r)]]
-                                (str "    0x" (str/upper-case (Long/toHexString (:offset r))) " " (reloc-name (:type r)) " "
-                                     (if (= nm "*ABS*") "-" nm) (when-not (:rel r) (str " 0x" (str/upper-case (Long/toHexString a))))))
+                                (str "    0x" (str/upper-case (Long/toHexString (:offset r))) " " (reloc-name r) " "
+                                     (if (= nm "*ABS*") "-" nm) (when-not (:rel r) (str " 0x" (str/upper-case (Long/toHexString (if (c32?) (bit-and a 0xffffffff) a)))))))
                               ["  }"])))
                   (partition-by :section (:relocs o)))
           ["]"]))
@@ -165,7 +169,7 @@
 (def ^:private sht-base
   {0 "SHT_NULL" 1 "SHT_PROGBITS" 2 "SHT_SYMTAB" 3 "SHT_STRTAB" 4 "SHT_RELA" 5 "SHT_HASH" 6 "SHT_DYNAMIC" 7 "SHT_NOTE"
    8 "SHT_NOBITS" 9 "SHT_REL" 11 "SHT_DYNSYM" 14 "SHT_INIT_ARRAY" 15 "SHT_FINI_ARRAY" 16 "SHT_PREINIT_ARRAY" 17 "SHT_GROUP"
-   18 "SHT_SYMTAB_SHNDX" 0x6fffff4c "SHT_LLVM_ADDRSIG"})
+   18 "SHT_SYMTAB_SHNDX" 0x6fff4c03 "SHT_LLVM_ADDRSIG"})
 (defn- sht-names [t] (get (merge sht-base (:sht *target*)) t))
 
 (def ^:private shf-base
@@ -231,7 +235,7 @@
                                    (if (zero? other)
                                      ["    Other: 0"]
                                      (concat [(str "    Other [ (" (hexu other) ")")]
-                                             (for [[n v] (sort-by first [["STV_INTERNAL" 1] ["STV_HIDDEN" 2] ["STV_PROTECTED" 3] ["STO_AARCH64_VARIANT_PCS" 0x80]])
+                                             (for [[n v] (sort-by first [["STV_INTERNAL" 1] ["STV_HIDDEN" 2] ["STV_PROTECTED" 3] [(:sto-name *target* "STO_AARCH64_VARIANT_PCS") 0x80]])
                                                    :when (if (< (long v) 4) (= v (bit-and other 3)) (= v (bit-and other (long v))))]
                                                (str "      " n " (" (hexu v) ")"))
                                              ["    ]"]))
@@ -280,7 +284,7 @@
               (get {0 "LOCAL" 1 "GLOBAL" 2 "WEAK" 10 "UNIQUE"} (:bind y) (str (:bind y)))
               (str (get ["DEFAULT" "INTERNAL" "HIDDEN" "PROTECTED"] (bit-and other 3))
                    (when (pos? (bit-and other 0x80))
-                     (str " [VARIANT_PCS" (let [r (bit-and other (bit-not 0x83))] (when (pos? r) (str " | " (Long/toHexString r)))) "]")))
+                     (str " [" (:sto-gnu *target* "VARIANT_PCS") (let [r (bit-and other (bit-not 0x83))] (when (pos? r) (str " | " (Long/toHexString r)))) "]")))
               (cond (zero? sh) "UND" (= sh 0xfff1) "ABS" (= sh 0xfff2) "COM" :else (str sh))
               (sym-name o y)])))))
 
@@ -358,13 +362,18 @@
          (let [r (filter #(= (:target %) (:info rs)) (:relocs o))]
            (concat
             ["" (str "Relocation section '" (:name rs) "' at offset 0x" (Long/toHexString (:offset rs)) " contains " (count r) " entries:")
-             "    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend"]
+             ;; (RV5: an ELF32 file's columns, GNUELFDumper's Bias 0, its r_info 8 digits)
+             (if (c32?) " Offset     Info    Type                Sym. Value  Symbol's Name + Addend"
+                 "    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend")]
             (for [x r :let [y (when (pos? (long (:sym x))) (nth syms (:sym x) nil))
                             nm (when y (sym-name o y))
-                            a (long (:addend x))]]
-              (str (pad-line [[0 (format "%016x" (:offset x))] [18 (format "%016x" (bit-or (bit-shift-left (long (:sym x)) 32) (long (:type x))))]
-                              [35 (reloc-name (:type x))] [58 (if y (format "%016x" (:value y)) "")] [69 (or nm "")]])
-                   (if (seq nm) (if (neg? a) (str " - " (Long/toHexString (- a))) (str " + " (Long/toHexString a))) (Long/toHexString a)))))))
+                            a (long (:addend x))
+                            w (if (c32?) "%08x" "%016x")
+                            cols (if (c32?) [0 10 19 42 53] [0 18 35 58 69])
+                            info (if (c32?) (bit-or (bit-shift-left (long (:sym x)) 8) (bit-and (long (:type x)) 0xff))
+                                     (bit-or (bit-shift-left (long (:sym x)) 32) (long (:type x))))]]
+              (str (pad-line (map vector cols [(format w (:offset x)) (format w info) (reloc-name x) (if y (format w (:value y)) "") (or nm "")]))
+                   (if (seq nm) (if (neg? a) (str " - " (Long/toHexString (- a))) (str " + " (Long/toHexString a))) (Long/toHexString (if (c32?) (bit-and a 0xffffffff) a))))))))
        rss))))
 
 (defn view-readelf
@@ -443,7 +452,7 @@
                             (format "%8x: %08x" off (reduce (fn [a [j b]] (bit-or a (bit-shift-left (long b) (* 8 j)))) 0 (map-indexed vector bs))))
                      rl (when relocs?
                           (for [r rs :when (<= off (long (:offset r)) (+ off 3)) :let [[nm a] (value-text o r)]]
-                            (format "\t\t%016x:  %s\t%s" (:offset r) (reloc-name (:type r))
+                            (format "\t\t%016x:  %s\t%s" (:offset r) (reloc-name r)
                                     (str nm (cond (pos? a) (str "+0x" (Long/toHexString a)) (neg? a) (str "-0x" (Long/toHexString (- a))) :else "")))))]
                  (recur (+ off k) (-> out (into lab) (conj line) (into rl)))))))))
       (filter #(and (pos? (bit-and (long (:flags %)) (if all? elf/SHF_ALLOC elf/SHF_EXECINSTR))) (not= 8 (long (:type %)))

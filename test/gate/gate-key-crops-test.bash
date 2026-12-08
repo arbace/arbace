@@ -17,6 +17,9 @@
 # and the javac key (the audit's :gate and :javac name none of them), the Go forms left out of arbace_runtime_key alone
 # (arbace_runtime_not, W-P3 (a)); C++'s oracle check tools (ncheck, tcheck, mutate and its expect, D341-1 (a); W-P4 (a)), rsi's and llvmi's tools (W-P5 (a),
 # W-D4 (a)), repr/ocaml (W-D5 (a)) and oicapi, hs, expat, pyexpat and pyi's lazy modules (W-P6 (a)) stay out of every key.
+# RV4 (2026-12-02): riscv64's decoder, printer and decode check (arbace/asm/riscv64/{decode,print,decode_check}.ae) out of every key.
+# RV6 (2026-12-02): riscv64's linker, its views and lld's tests' runner (arbace/asm/riscv64/{link,linkview,lldcheck}.ae) likewise.
+# RV5 (2026-12-02): riscv64's object assembler and object verdict (arbace/asm/riscv64/{obj,objcheck}.ae) out of every key.
 # By hand: test/gate/gate-key-crops-test.bash [ARBACE_GO [VERSION_BASH [AUDIT_AE [JAVAC_KEY_BASH]]]]   (older copies to test)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
@@ -37,12 +40,20 @@ grep -q '^gate_rest_key() {' "$d/fns.bash" && grep -q '^arbace_embedded_sources(
   || { echo "FAIL: gate_key, gate_rest_key, arbace_embedded_sources or arbace_embedded_resources not found"; exit 1; }
 
 excluded="bin/lib/ci/check bin/lib/oi/suite.bash bin/lib/repr-cpp/roundtrip bin/lib/crops/c2j-check bin/lib/hsi/check bin/lib/si/x bin/lib/pyi/x
-go/arbace/hs.ae go/arbace/hs/machine.ae go/arbace/oicapi.ae go/arbace/oicapi/x.ae go/arbace/expat.ae go/arbace/pyexpat/x.ae go/arbace/pybz2/x.ae go/arbace/pyssl.ae
+go/arbace/hs.ae go/arbace/hs/machine.ae go/arbace/oicapi.ae go/arbace/oicapi/x.ae go/arbace/expat.ae go/arbace/pyexpat/x.ae go/arbace/pysqlite3/x.ae go/arbace/pyssl.ae
 jdk/ocaml/ocaml/rt.ae jdk/ocaml/ocaml/rt/NInt.ae
 arbace/repr/cpp/ncheck.ae arbace/repr/cpp/tcheck.ae arbace/repr/llvm/mutate.ae arbace/repr/llvm/expect.ae arbace/rust.ae arbace/rust/x.ae arbace/llvm/run.ae
 arbace/repr/ocaml.ae arbace/repr/ocaml/print.ae arbace/repr/haskell.ae arbace/repr/rust/x.ae
-go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/arbace/a64i.ae go/arbace/a64i/exec.ae go/arbace/cix86.ae go/arbace/cix86/call.ae
-arbace/repr/wasm.ae arbace/repr/wasm/x.ae arbace/wasm/x.ae go/arbace/wai.ae go/arbace/wai/x.ae bin/lib/repr-wasm/x bin/lib/wai/x"
+go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/arbace/a64i.ae go/arbace/a64i/exec.ae go/arbace/rv64i.ae go/arbace/rv64i/exec.ae go/arbace/cix86.ae go/arbace/cix86/call.ae
+arbace/repr/wasm.ae arbace/repr/wasm/x.ae arbace/wasm/x.ae go/arbace/wai.ae go/arbace/wai/x.ae bin/lib/repr-wasm/x bin/lib/wai/x
+bin/lib/rv64i/x bin/lib/rv64i/go-check.bash bin/lib/rv64i-torture/cc-wrap arbace/asm/riscv64/torture.ae arbace/asm/riscv64/torture_run.ae
+arbace/repr/asm.ae arbace/repr/asm/dis.ae arbace/repr/asm/riscv64/gnu.ae arbace/repr/asm/riscv64/goasm.ae
+arbace/repr/asm/riscv64/enc.ae arbace/repr/asm/riscv64/encheck.ae arbace/repr/asm/riscv64/matint.ae arbace/repr/asm/riscv64/relax.ae
+asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm.ae
+arbace/asm/riscv64/decode.ae arbace/asm/riscv64/print.ae arbace/asm/riscv64/decode_check.ae
+arbace/asm/riscv64/link.ae arbace/asm/riscv64/linkview.ae arbace/asm/riscv64/lldcheck.ae
+arbace/asm/riscv64/obj.ae arbace/asm/riscv64/objcheck.ae arbace/asm/riscv64/dgen.ae arbace/asm/riscv64/eval.ae
+arbace/repr/jvm.ae arbace/repr/jvm/full.ae arbace/repr/jvm/symbolic.ae arbace/repr/jvm/assemble.ae arbace/repr/jvm/checks.ae arbace/repr/jvm/mutants.ae arbace/jvm/x.ae"
 kept="go/arbace/ci.ae go/arbace/ci/expr.ae go/arbace/cinterp.ae go/arbace/cinterp/natives.ae go/arbace/crt.ae go/arbace/crt/mem.ae
 arbace/c.ae arbace/c/build.ae arbace/c/cinterp.ae arbace/repr/c.ae arbace/repr/c/lex.ae arbace/lang/CInterp.ae
 arbace/repr/cpp.ae arbace/repr/cpp/convert.ae arbace/repr/llvm.ae arbace/repr/llvm/read.ae arbace/cpp/lower.ae arbace/cpp/rt/eh.c.ae
@@ -50,7 +61,7 @@ arbace/repr/scheme.ae arbace/repr/scheme/read.ae arbace/scheme/aot.ae arbace/rep
 arbace/python.ae arbace/python/scope.ae
 go/arbace/oi.ae go/arbace/oi/apply.ae go/arbace/scm.ae go/arbace/scm/eval.ae go/arbace/scminterp.ae go/arbace/scminterp/natives.ae
 go/arbace/py.ae go/arbace/py/frame.ae go/arbace/libm.ae go/arbace/libm/libm.ae
-go/arbace/clib/x.ae go/arbace/clib/worlds/worlds.ae go/arbace/pyctypes/x.ae
+go/arbace/clib/x.ae go/arbace/clib/worlds/worlds.ae go/arbace/pyctypes/x.ae go/arbace/pybz2/x.ae go/arbace/pyzstd.ae
 arbace/lang/SchemeInterp.ae arbace/scheme/interp.ae arbace/scheme/resource.ae scheme/psyntax/psyntax.pp.ae
 arbace/core.ae arbace/o2j.ae arbace/http.ae arbace/tls/x.ae arbace/go/check.ae arbace/repr/go.ae
 go/arbace.ae go/arbace/api.ae go/arbace/goi.ae go/arbace/goi/x.ae go/arbace/jrt/x.ae go/arbace/repr/go/godump.ae
@@ -113,8 +124,8 @@ grep -q '^arbace_runtime_key() {' "$d/keys.bash" && grep -q '^arbace_javac_key()
   || { echo "FAIL: arbace_runtime_key or arbace_javac_key not found"; exit 1; }
 crop_go="go/arbace/oi.ae go/arbace/oi/apply.ae go/arbace/scm.ae go/arbace/scm/eval.ae go/arbace/scminterp.ae
 go/arbace/scminterp/natives.ae go/arbace/py.ae go/arbace/py/frame.ae go/arbace/libm.ae go/arbace/libm/libm.ae
-go/arbace/clib/x.ae go/arbace/clib/worlds/worlds.ae go/arbace/pyctypes/x.ae"
-out_go="go/arbace/hs.ae go/arbace/hs/machine.ae go/arbace/oicapi.ae go/arbace/oicapi/x.ae go/arbace/expat.ae go/arbace/pyexpat/x.ae go/arbace/pybz2/x.ae go/arbace/wai.ae go/arbace/wai/x.ae go/arbace/pyssl.ae"
+go/arbace/clib/x.ae go/arbace/clib/worlds/worlds.ae go/arbace/pyctypes/x.ae go/arbace/pybz2/x.ae go/arbace/pyzstd.ae"
+out_go="go/arbace/hs.ae go/arbace/hs/machine.ae go/arbace/oicapi.ae go/arbace/oicapi/x.ae go/arbace/expat.ae go/arbace/pyexpat/x.ae go/arbace/pysqlite3/x.ae go/arbace/wai.ae go/arbace/wai/x.ae go/arbace/pyssl.ae"
 for f in seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 \
          bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi bin/javac-vendor; do
   mkdir -p "$r/$(dirname "$f")"; echo x > "$r/$f"

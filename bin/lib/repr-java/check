@@ -6,7 +6,10 @@
 # Usage: bin/repr-java check [--suite | --update]
 #        bin/repr-java check --jdk [--update] [MODULE...]   (long; not part of the default checks, see below)
 # repr/java runs on javac's tool executable (bin/repr-java; since JN6 its only host, nothing of steps 1-3
-# starts a JVM); step 4 on the frozen jar's back end (bin/lib/frozen.bash), the one JVM of these checks.
+# starts a JVM); step 4 on the frozen jar's back end (bin/lib/frozen.bash), the one JVM of these checks,
+# since 2026-12-01 the oracle tier's (doc/classes/REPR-JAVA-SUITE-SURVEY.md, "As built: option A"; RJS1 (A),
+# RJS2 (a), the user 2026-12-01): the full gate's repr-java runs steps 1-3 and 5, the oracle tier's
+# repr-java-suite-jvm steps 1-4 and writes the record step 5 reads.
 # The baseline is the frozen clojure/ (upstream Clojure and ASM), extracted from the freeze tag into
 # .tmp/frozen/ (bin/lib/tools.bash's frozen_clojure).
 #   1. converts the baseline's 183 Java files (clojure/) with --check: no failures, every file
@@ -21,7 +24,14 @@
 #      Java forms compiler (test/repr/java/build.ae: the checkout has no back end, O2 (a)) and runs
 #      Clojure's test suite on them (bin/clojure-tests, run "converted"), which must show no
 #      regressions against test/baseline-results.edn; REPR_JAVA_TEST_JOBS parallel test JVMs
-#      (default 16), REPR_JAVA_JVM_OPTS the compiling JVM's heap (default -Xmx24g).
+#      (default 16), REPR_JAVA_JVM_OPTS the compiling JVM's heap (default -Xmx24g). On a pass of steps
+#      1-4 it writes the record test/repr/java/suite-jvm.edn: the SHA-256 of expected/baseline.sha256 it
+#      ran on, the frozen jar's pin, the JDK's version, the reference's SHA-256 and the totals (left as it
+#      is when only its :date would change); a failing run writes nothing;
+#   5. without --suite or --update: the record's :baseline-sha256 must be expected/baseline.sha256's
+#      SHA-256 (RJS2 (a): forms the JVM's suite run has not passed on fail the check until the oracle
+#      tier's repr-java-suite-jvm, bin/repr-java check --suite, records them); a record of another
+#      frozen jar pin or reference is reported, not failed.
 # Each converted file's first line names its source: the checkout's path is left out of it
 # (clojure/..., test/repr/java/...), so that the output does not depend on where it was made. repr/java's
 # report (repr-java-report.edn: timings) is not compared.
@@ -33,7 +43,7 @@
 # modules' lines; test/repr/java/jdk.bash; work under .tmp/repr-java-jdk/;
 # doc/classes/CONVERTER-NOTES.md, "The converted JDK"); on javac's tool executable since JN6, against
 # the platform, which holds every module of the JDK image (JFS37).
-#   JDK_SRC     jdk26u's src directory (default /root/jdk26u/src)
+#   JDK_SRC     jdk26u's src directory (default JDK/src, JDK bin/lib/jdk26u.bash's jdk26u_root)
 # REPR_JAVA_CHECK_WORK names another work directory; REPR_JAVA_EXE (bin/repr-java) the tool.
 # Exit status: 0 when all checks pass.
 set -uo pipefail
@@ -115,18 +125,80 @@ sample java || status=1
 echo "== 3. a module declaration and package annotations (test/repr/java/module)"
 sample module || status=1
 
-[ "$mode" = --update ] && echo "update: $expected written: commit it"
+record=test/repr/java/suite-jvm.edn
+# record_field KEY: the string value of :KEY in the record (one key a line)
+record_field() { sed -n "s/^[ {]*:$1 \"\([^\"]*\)\".*/\1/p" "$record" | head -1; }
+if [ "$mode" = --update ]; then
+  echo "update: $expected written: commit it"
+  if [ -f "$record" ] && [ "$(record_field baseline-sha256)" != "$(sha256sum < "$expected/baseline.sha256" | cut -c1-64)" ]; then
+    echo "update: $record names another baseline.sha256: the oracle tier's repr-java-suite-jvm (bin/repr-java check --suite) owes a run on these forms (RJS2 (a): bin/repr-java check fails until it records them)"
+  fi
+elif [ "$mode" = "" ]; then
+  echo "== 5. the JVM's suite run on these forms ($record)"
+  want=$(sha256sum < "$expected/baseline.sha256" | cut -c1-64)
+  if [ ! -f "$record" ]; then
+    echo "suite-jvm: no $record: run the oracle tier's repr-java-suite-jvm (bin/gate --oracle, or bin/repr-java check --suite)"
+    status=1
+  elif [ "$(record_field baseline-sha256)" != "$want" ]; then
+    echo "suite-jvm: $record ran on baseline.sha256 $(record_field baseline-sha256), not on the current $want (RJS2 (a)):"
+    echo "   run the oracle tier's repr-java-suite-jvm (bin/gate --oracle, or bin/repr-java check --suite), which records the new forms"
+    status=1
+  else
+    echo "suite-jvm: $record's run ($(record_field date)) is on these forms (baseline.sha256 $want)"
+    jarpin=$(record_field frozen-jar)
+    grep -qxF "$jarpin" test/oracle/frozen-jar.sha256 ||
+      echo "suite-jvm: warning: the record's frozen jar ($jarpin) is no pin of test/oracle/frozen-jar.sha256"
+    [ "$(record_field reference-sha256)" = "$(sha256sum < test/baseline-results.edn | cut -c1-64)" ] ||
+      echo "suite-jvm: warning: test/baseline-results.edn changed since the record's run"
+  fi
+fi
 
 if [ "$mode" = --suite ]; then
   echo "== 4. Clojure's test suite on the converted baseline, compiled by the frozen jar's compiler"
   . bin/lib/frozen.bash
   # compiled against the frozen tree's javac classes (the classes the converted ones replace)
   FROZEN_CP=$frozen frozen_java test -Xss64m ${REPR_JAVA_JVM_OPTS:--Xmx24g} -- \
-    -m repr.java.build "$work/baseline" "$work/run/classes" || status=1
+    -m repr.java.build "$work/baseline" "$work/run/classes" | tee "$work/build.log" || status=1
   mkdir -p "$work/run/src"
   (cd "$frozen" && find clojure -type f ! -name '*.java' ! -name '*.class' | while read -r f; do
      mkdir -p "$root/$work/run/src/$(dirname "$f")"; cp "$f" "$root/$work/run/src/$f"; done)
   CLOJURE_SRC="$root/$work/run/classes:$root/$work/run/src" CLOJURE_TESTS_RUN=converted \
-    bin/clojure-tests -j "${REPR_JAVA_TEST_JOBS:-16}" | tail -6 || status=1
+    bin/clojure-tests -j "${REPR_JAVA_TEST_JOBS:-16}" | tee "$work/suite.log" | tail -6 || status=1
+  if [ $status = 0 ]; then
+    # the record (step 5's): written on a pass of steps 1-4 alone
+    jar=$(frozen_jar) || exit 1
+    total=$(sed -n 's/^TOTAL: \([0-9]*\) namespaces (\([0-9]*\) failed to load), \([0-9]*\) skipped *\([0-9]*\) *\([0-9]*\) *\([0-9]*\) *\([0-9]*\) *\([0-9]*\).*/:namespaces \1 :load-errors \2 :skipped \3 :tests \4 :assertions \5 :pass \6 :fail \7 :error \8/p' "$work/suite.log")
+    gen=$(sed -n 's/^test.generative: {:tests \([0-9]*\), :failures \([0-9]*\),.*/:generative \1 :generative-failures \2/p' "$work/suite.log")
+    classes=$(sed -n 's/^\([0-9]*\) files compiled, 0 failed, \([0-9]*\) classes written.*/:files \1 :classes \2/p' "$work/build.log")
+    jhome=$ARBACE_FROZEN_JAVA_HOME
+    jver=$(sed -n 's/^JAVA_RUNTIME_VERSION="\(.*\)"$/\1/p' "$jhome/release")
+    jsrc=$(sed -n 's/^SOURCE="\(.*\)"$/\1/p' "$jhome/release")
+    if [ -z "$total" ] || [ -z "$gen" ] || [ -z "$classes" ] || [ -z "$jver" ]; then
+      echo "suite-jvm: the run passed but its totals were not found ($work/suite.log, build.log, $jhome/release): no record written"
+      exit 1
+    fi
+    new=$work/suite-jvm.edn
+    {
+      echo ";; repr/java's converted baseline compiled by the frozen jar and Clojure's suite run on it on the JVM: the oracle tier's"
+      echo ";; repr-java-suite-jvm (bin/repr-java check --suite), written on its pass (bin/lib/repr-java/check, step 4). The full gate's"
+      echo ";; repr-java (bin/repr-java check, step 5) requires :baseline-sha256 to be test/repr/java/expected/baseline.sha256's SHA-256"
+      echo ";; (RJS2 (a), the user 2026-12-01; doc/classes/REPR-JAVA-SUITE-SURVEY.md, \"As built: option A\")"
+      echo "{:baseline-sha256 \"$(sha256sum < "$expected/baseline.sha256" | cut -c1-64)\""
+      echo " :frozen-jar \"$(sha256sum < "$jar" | cut -c1-64)  $(basename "$jar")\""
+      echo " :jdk \"$jver\""
+      echo " :jdk-source \"$jsrc\""
+      echo " :reference-sha256 \"$(sha256sum < test/baseline-results.edn | cut -c1-64)\""
+      echo " :build {$classes}"
+      echo " :totals {$total $gen}"
+      echo " :date \"$(date -u +%Y-%m-%d)\"}"
+    } > "$new"
+    if [ -f "$record" ] && cmp -s <(grep -v '^ :date ' "$record") <(grep -v '^ :date ' "$new"); then
+      echo "suite-jvm: $record holds this run already (its date $(record_field date) kept)"
+    else
+      cp "$new" "$record" && echo "suite-jvm: $record written (baseline.sha256 $(record_field baseline-sha256)): commit it"
+    fi
+  else
+    echo "suite-jvm: the run failed: $record left as it is"
+  fi
 fi
 exit $status

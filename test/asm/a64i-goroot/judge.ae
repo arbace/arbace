@@ -40,6 +40,37 @@
                [p kc (str kr " (" r ")")]
                [p (keyword (str "failing-" r)) dt]))))))
 
+(defn key-problem
+  "RVS104 (a), R2 (the user, 2026-12-07): the key of a :not-arm64 row [PROGRAM :not-arm64 DETAIL], an :na class's: DETAIL a
+  //go:build line the program's own source ($GOROOT/test/PROGRAM, GOROOT) holds before its package clause, and that line excluding
+  linux/arm64 without cgo under the tags TAGS (one.bash's: the driver's shouldTest); nil when it holds, else why not."
+  [goroot tags p dt]
+  (let [f (str goroot "/test/" p)
+        lines (when (exists? f) (take-while #(not (str/starts-with? % "package ")) (str/split-lines (slurp f))))
+        tagset (set (str/split (str/trim (str tags)) #"\s+"))
+        expr (when (str/starts-with? (str dt) "//go:build ") (subs dt 11))
+        ;; the expression with each tag its truth, then read and evaluated as and/or/not over booleans
+        value (fn [e] (let [t (-> e
+                                  (str/replace #"[A-Za-z0-9_.]+" #(if (tagset %) " true " " false "))
+                                  (str/replace "&&" " and ") (str/replace "||" " or ") (str/replace "!" " not "))]
+                        (letfn [(ev [toks] ; recursive descent: or of ands of unary
+                                  (let [[a r] (ev-and toks)]
+                                    (loop [a a r r] (if (= (first r) "or") (let [[b r2] (ev-and (rest r))] (recur (or a b) r2)) [a r]))))
+                                (ev-and [toks]
+                                  (let [[a r] (ev-un toks)]
+                                    (loop [a a r r] (if (= (first r) "and") (let [[b r2] (ev-un (rest r))] (recur (and a b) r2)) [a r]))))
+                                (ev-un [toks]
+                                  (case (first toks)
+                                    "not" (let [[a r] (ev-un (rest toks))] [(not a) r])
+                                    "(" (let [[a r] (ev (rest toks))] [a (rest r)])
+                                    [(= "true" (first toks)) (rest toks)]))]
+                          (first (ev (remove str/blank? (str/split (-> t (str/replace "(" " ( ") (str/replace ")" " ) ")) #"\s+")))))))]
+    (cond (nil? expr) (str p ": :not-arm64 with no //go:build line as its detail")
+          (nil? lines) (str p ": no source at " f)
+          (not (some #{dt} lines)) (str p ": its source holds no line " (pr-str dt) " before its package clause")
+          (value expr) (str p ": " dt " holds for linux/arm64: the driver runs it")
+          :else nil)))
+
 (defn- digests [w p] (let [f (str w "/res/" (str/replace p "/" "__") ".dig")] (when (exists? f) (first (tsv f)))))
 
 (defn control
@@ -68,6 +99,9 @@
     (println (str "a64i goroot-check: " (count (filter #(= :pass (second %)) run)) " of " (count run) " pass; "
                   (pr-str (into (sorted-map) (dissoc (frequencies (map second run)) :pass)))
                   "; a64i " ins " instructions in " (quot ms 1000) " s of runs"))
+    ;; R2's key (RVS104 (a)): every :not-arm64 row's //go:build line the program's own, excluding linux/arm64
+    (doseq [[i c dt] run :when (= c :not-arm64) :let [k (key-problem (System/getenv "GOROOT") (System/getenv "TAGS") i dt)] :when k]
+      (swap! problems conj (str "R2's key: " k)))
     (doseq [[i c dt] run]
       (cond (str/starts-with? (name c) "failing-") (swap! problems conj (str "failing: " i " " (subs (name c) 8) " " dt))
             (and (not= c :pass) (not (classes c))) (swap! problems conj (str "unclassed: " i " " (name c) " " dt))))
@@ -83,7 +117,14 @@
             (doseq [[i] old :when (not (ran i))] (swap! problems conj (str "recorded, not run: " i))))))
     (let [cf (str root "/test/asm/a64i-goroot/controls.txt")]
       (doseq [l (str/split-lines (slurp cf)) :let [l (str/trim l)] :when (and (seq l) (not (str/starts-with? l "#")))]
-        (let [[id kind subj ref] (str/split l #"\s+") v (control w kind subj ref)]
+        (let [[id kind subj ref] (str/split l #"\s+")
+              ;; kind key (RVS104 (a)): SUBJECT classed :not-arm64 with REFERENCE's //go:build line (the record's) must be refused
+              v (if (= kind "key")
+                  (let [dt (some (fn [[p c d]] (when (and (= p ref) (= c :not-arm64)) d)) old)]
+                    (cond (nil? dt) "left"
+                          (key-problem (System/getenv "GOROOT") (System/getenv "TAGS") subj dt) "differs"
+                          :else "same"))
+                  (control w kind subj ref))]
           (cond (= v "differs") (println (str "control " id ": fails as it must"))
                 (= v "left") (println (str "control " id ": left (not in this run)"))
                 :else (swap! problems conj (str "control " id ": " v))))))

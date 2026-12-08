@@ -21,7 +21,10 @@
   (:require [arbace.string :as str]
             [arbace.java.io :as io]))
 
-(def jdk (or (System/getenv "JDK") "/root/jdk26u"))
+(def jdk
+  "jdk26u's tree, resolved by its pin by bin/jrt-convert derive (bin/lib/jdk26u.bash, JO1), which passes it as JDK"
+  (or (System/getenv "JDK")
+      (throw (ex-info "jrt.derive: no JDK: run it through bin/jrt-convert derive, which resolves jdk26u by its pin (bin/lib/jdk26u.bash)" {}))))
 
 (defn- header [lines]
   (str "/*\n" (apply str (map #(str " * " % "\n") lines)) " */\n"))
@@ -329,80 +332,206 @@ import jdk.internal.misc.Unsafe;
  */
 ")
 
-;; F7: java.nio.DirectByteBuffer(R) (gendirect.py)
+;; F7: java.nio.DirectByteBuffer(R) (gendirect.py); since java-world-1129 (the user's decision of 2026-11-29, "Build
+;; direct buffers", in place of JCS152 (a)) a direct buffer of native memory, jdk26u's direct buffers' constructors,
+;; attachment and cleaner over jrt's (Unsafe.allocateMemory's blocks; a mapped buffer's region made a block)
 (def ^:private direct-ctor
-  "    // ByteBuffer.allocateDirect's: a buffer of cap bytes, mapping no file
-    DirectByteBuffer(int cap) {                                          // package-private
-        this(cap, cap, null);
+  "    // java-world-1129: a direct buffer's memory is native, jrt's (jdk.internal.misc.Unsafe's allocateMemory,
+    // go/arbace/jrt/nativemem.ae), as jdk26u's; MappedByteBuffer's mem shares its bytes as an array, which this
+    // class reads and writes (ix: offset is the buffer's start in it), ByteBuffer's own code and the views through
+    // the address (ByteBuffer's array field is null: no backing array)
+
+    // An object attached to this buffer. If this buffer is a view of another
+    // buffer then we use this field to keep a reference to that buffer to
+    // ensure that its memory isn't freed before we are done with it.
+    private final Object att;
+
+    public Object attachment() {
+        return att;
     }
 
-    // The JDK's constructors over memory addresses (Buffer's JavaNioAccess: JNI's NewDirectByteBuffer,
-    // memory segments' buffers): a native memory segment's (java-design-1122) shares the bytes of jrt's
-    // native block at addr (Unsafe.allocateMemory's, go/arbace/jrt/nativemem.ae) as its array
-    DirectByteBuffer(long addr, int cap, Object obj, MemorySegment segment) {
-        this(jdk.internal.jrt.NativeArrays.bytes(addr, cap), 0, cap, segment);
+    private static final class Deallocator implements Runnable {
+        private final long address;
+        private final long size;
+        private final int capacity;
+
+        private Deallocator(long address, long size, int capacity) {
+            assert address != 0;
+            this.address = address;
+            this.size = size;
+            this.capacity = capacity;
+        }
+
+        public void run() {
+            UNSAFE.freeMemory(address);
+            Bits.unreserveMemory(size, capacity);
+        }
     }
 
-    DirectByteBuffer(long addr, int cap, Object obj, java.io.FileDescriptor fd, boolean isSync,
+    // A mapped buffer's (jrt's FileChannel.map: the region's copy, a native block of its own): its memory freed when
+    // the buffer is unreachable, as jdk26u's FileChannelImpl unmaps, and uncounted from the mapped pool
+    private static final class Unmapper implements Runnable {
+        private final long address;
+        private final int capacity;
+
+        private Unmapper(long address, int capacity) {
+            this.address = address;
+            this.capacity = capacity;
+        }
+
+        public void run() {
+            UNSAFE.freeMemory(address);
+            HostFileChannels.unmapped(capacity);
+        }
+    }
+
+    private final Cleaner cleaner;
+
+    public Cleaner cleaner() { return cleaner; }
+
+    // Primary constructor (ByteBuffer.allocateDirect's)
+    //
+    DirectByteBuffer(int cap) {                   // package-private
+        this(cap, reserve(cap));
+    }
+
+    // jdk26u's primary constructor's reservation and allocation (VM.isDirectMemoryPageAligned is false in jrt)
+    private static long reserve(int cap) {
+        long size = Math.max(1L, (long)cap);
+        Bits.reserveMemory(size, cap);
+
+        long base = 0;
+        try {
+            base = UNSAFE.allocateMemory(size);
+        } catch (OutOfMemoryError x) {
+            Bits.unreserveMemory(size, cap);
+            throw x;
+        }
+        Bits.setMemory(base, size, (byte) 0);
+        return base;
+    }
+
+    private DirectByteBuffer(int cap, long base) {
+        super(-1, 0, cap, cap, NativeArrays.bytes(base, cap), base, 0, null, null);
+        long size = Math.max(1L, (long)cap);
+        Cleaner c;
+        try {
+            c = BufferCleaner.register(this, new Deallocator(base, size, cap));
+        } catch (Throwable t) {
+            // Prevent leak if the Deallocator or Cleaner fail for any reason
+            UNSAFE.freeMemory(base);
+            Bits.unreserveMemory(size, cap);
+            throw t;
+        }
+        cleaner = c;
+        att = null;
+    }
+
+    // Invoked to construct a direct ByteBuffer referring to the block of
+    // memory. A given arbitrary object may also be attached to the buffer.
+    // (Buffer's JavaNioAccess: a native memory segment's buffer; jrt's memory at addr, within one block)
+    DirectByteBuffer(long addr, int cap, Object ob, MemorySegment segment) {
+        super(-1, 0, cap, cap, NativeArrays.bytes(addr, cap), addr, 0, segment, null);
+        cleaner = null;
+        att = ob;
+    }
+
+    // A mapped memory segment's (none is made in the Go build): as the above
+    DirectByteBuffer(long addr, int cap, Object ob, java.io.FileDescriptor fd, boolean isSync,
                      MemorySegment segment) {
-        this(addr, cap);
+        this(addr, cap, ob, segment);
     }
 
+    // Invoked only by JNI: NewDirectByteBuffer(void*, long)
+    // and JavaNioAccess.newDirectByteBuffer(int).
     DirectByteBuffer(long addr, int cap) {
-        this(0, 0, null);
-        throw new UnsupportedOperationException(\"no direct memory in the Go build\");
+        this(addr, cap, null, null);
+    }
+
+    // A mapped buffer (jrt's FileChannel.map, HostFileChannels): the region's copy made a native block at addr
+    private DirectByteBuffer(byte[] contents, long addr, HostFileChannels.Mapping mapping) {
+        super(-1, 0, contents.length, contents.length, contents, addr, 0, null, mapping);
+        cleaner = (addr == 0) ? null : BufferCleaner.register(this, new Unmapper(addr, contents.length));
+        att = null;
     }
 
     static {
         HostFileChannels.setMappedBuffers(new HostFileChannels.MappedBuffers() {
             public MappedByteBuffer map(byte[] contents, HostFileChannels.Mapping m, boolean readOnly) {
-                int n = contents.length;
-                return readOnly
-                    ? new DirectByteBufferR(contents, -1, 0, n, n, 0, null, m)
-                    : new DirectByteBuffer(contents, -1, 0, n, n, 0, null, m);
+                long addr = NativeArrays.adopt(contents);
+                if (addr != 0)
+                    HostFileChannels.mapped(contents.length);
+                DirectByteBuffer b = new DirectByteBuffer(contents, addr, m);
+                return readOnly ? (MappedByteBuffer) b.asReadOnlyBuffer() : b;
             }
         });
     }
 
+    // For duplicates and slices
+    //
+    protected DirectByteBuffer(DirectByteBuffer db,         // package-private
+                               int mark, int pos, int lim, int cap,
+                               int off, MemorySegment segment)
+    {
+        super(mark, pos, lim, cap, db.mem, db.memAddress, off, segment, db.mapping);
+        cleaner = null;
+        Object attachment = db.att;
+        att = (attachment == null ? db : attachment);
+    }
+")
+
+(def ^:private direct-ctor-r
+  "    // For duplicates and slices (DirectByteBuffer's)
+    //
+    protected DirectByteBufferR(DirectByteBuffer db,         // package-private
+                                int mark, int pos, int lim, int cap,
+                                int off, MemorySegment segment)
+    {
+        super(db, mark, pos, lim, cap, off, segment);
+        this.isReadOnly = true;
+    }
+")
+
+(def ^:private direct-fields-doc
+  "    // The memory (java-world-1129): MappedByteBuffer's mem, the native memory's bytes as an array, and ByteBuffer's
+    // offset, the buffer's start in it; ByteBuffer's array field is null and its address the native memory's
 ")
 
 (def ^:private header-DirectByteBuffer
   "/*
- * Arbace (overlay/jdk, doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built: F7 (write-ahead)\"): jrt's
- * java.nio.DirectByteBuffer, in place of the JDK build's (generated from Direct-X-Buffer.java.template,
- * over memory addressed through Unsafe, which the Go build has not): a direct buffer of the Go
- * build is a heap buffer, its bytes a byte array, that is a MappedByteBuffer as the JDK's direct
- * buffers are (ByteBuffer.allocateDirect: no file; FileChannel.map: a file's region copied,
- * jdk.internal.jrt.HostFileChannels.Mapping). isDirect() answers false: the code that reads a
- * direct buffer through its address (jdk26u's isDirect branches) reads it as a heap buffer.
- * Derived mechanically from the JDK build's HeapByteBuffer.java (jdk26u at baf63fb,
- * make/modules/java.base/gensrc/GensrcBuffer.gmk from
- * src/java.base/share/classes/java/nio/Heap-X-Buffer.java.template; Copyright (c) Oracle and/or
- * its affiliates, GPL 2 with the Classpath Exception: LICENSE.md) by
- * the derivation \"As built: F7 (write-ahead)\" records: the class renamed, its superclass
- * MappedByteBuffer, the mapping passed to every buffer made from it, slice, duplicate and compact
- * returning a MappedByteBuffer; and DirectByteBuffer(int), ByteBuffer.allocateDirect's, the JDK's constructors over an
- * address (refusing: UnsupportedOperationException) and the static initializer giving HostFileChannels
- * the making of mapped buffers.
+ * Arbace (overlay/jdk, doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built: F7 (write-ahead)\"; doc/classes/JAVA-CONFORMANCE-SURVEY.md,
+ * \"As built: java-world-1129\"): jrt's java.nio.DirectByteBuffer, in place of the JDK build's (generated from
+ * Direct-X-Buffer.java.template). Since java-world-1129 (the user's decision of 2026-11-29, \"Build direct buffers\", in
+ * place of JCS152 (a)) a direct buffer is native memory, jrt's (Unsafe.allocateMemory's blocks, go/arbace/jrt/nativemem.ae),
+ * as jdk26u's: isDirect() true, no backing array (ByteBuffer's hb null: hasArray false, base() null), its address the
+ * memory's (ByteBuffer's code and the views read and write it through ScopedMemoryAccess, the null base's native
+ * accesses), ByteBuffer.allocateDirect's memory reserved and counted by java.nio.Bits (the direct pool) and freed by
+ * the cleaner (java.nio.BufferCleaner) when the buffer is unreachable, slices and views attached to the buffer they are
+ * made from (jdk26u's constructors); FileChannel.map's buffers (jrt's heap copy of the region,
+ * jdk.internal.jrt.HostFileChannels.Mapping) are the copy made a native block (NativeArrays.adopt), counted in the
+ * mapped pool. This class reads and writes the memory through mem, an array sharing its bytes
+ * (jdk.internal.jrt.NativeArrays), as the heap buffer it is derived from reads its array. Derived mechanically from the
+ * JDK build's HeapByteBuffer.java (jdk26u at baf63fb, make/modules/java.base/gensrc/GensrcBuffer.gmk from
+ * src/java.base/share/classes/java/nio/Heap-X-Buffer.java.template; Copyright (c) Oracle and/or its affiliates, GPL 2
+ * with the Classpath Exception: LICENSE.md) by test/jrt/derive.ae: the class renamed, its superclass MappedByteBuffer,
+ * the constructors jdk26u's Direct-X-Buffer.java.template's (the primary one, over an address, for duplicates and
+ * slices; its attachment, Deallocator and cleaner) over jrt's memory and the mapped buffers' factory, slice, duplicate
+ * and compact returning a MappedByteBuffer, the heap buffer's array accesses mem's, isDirect true, heapSegment refused
+ * as jdk26u's.
  */
 ")
 
 (def ^:private header-DirectByteBufferR
   "/*
- * Arbace (overlay/jdk, doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built: F7 (write-ahead)\"): jrt's
- * java.nio.DirectByteBufferR, in place of the JDK build's (generated from Direct-X-Buffer.java.template,
- * over memory addressed through Unsafe, which the Go build has not): a direct buffer of the Go
- * build is a heap buffer, its bytes a byte array, that is a MappedByteBuffer as the JDK's direct
- * buffers are (ByteBuffer.allocateDirect: no file; FileChannel.map: a file's region copied,
- * jdk.internal.jrt.HostFileChannels.Mapping). isDirect() answers false: the code that reads a
- * direct buffer through its address (jdk26u's isDirect branches) reads it as a heap buffer.
- * Derived mechanically from the JDK build's HeapByteBufferR.java (jdk26u at baf63fb,
+ * Arbace (overlay/jdk, doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built: F7 (write-ahead)\"; doc/classes/JAVA-CONFORMANCE-SURVEY.md,
+ * \"As built: java-world-1129\"): jrt's java.nio.DirectByteBufferR, in place of the JDK build's (generated from
+ * Direct-X-Buffer.java.template): a read-only direct buffer of native memory, DirectByteBuffer's (its header). Derived
+ * mechanically from the JDK build's HeapByteBufferR.java (jdk26u at baf63fb,
  * make/modules/java.base/gensrc/GensrcBuffer.gmk from
  * src/java.base/share/classes/java/nio/Heap-X-Buffer.java.template; Copyright (c) Oracle and/or
- * its affiliates, GPL 2 with the Classpath Exception: LICENSE.md) by
- * the derivation \"As built: F7 (write-ahead)\" records: the class renamed, its superclass
- * MappedByteBuffer, the mapping passed to every buffer made from it, slice, duplicate and compact
- * returning a MappedByteBuffer.
+ * its affiliates, GPL 2 with the Classpath Exception: LICENSE.md) by test/jrt/derive.ae: the class renamed, its one
+ * constructor jdk26u's for duplicates and slices, slice, duplicate and compact returning a MappedByteBuffer, the heap
+ * buffer's array accesses mem's, heapSegment refused as jdk26u's.
  */
 ")
 
@@ -1106,12 +1235,14 @@ import jdk.internal.util.OperatingSystem;
  */
 ")
 
-;; F7: the generated heap buffer made a direct one; the counts are each file's
+;; F7: the generated heap buffer made a direct one; the counts are each file's (java-world-1129: of native memory)
 (defn- direct-ops [r?]
   (let [c (fn [plain readonly] (if r? readonly plain))]
     (vec (remove #(and (vector? %) (zero? (nth % 2)))
                  [(fn [s] (subs s (str/index-of s "package java.nio;")))
-                  ["import java.util.Objects;" "import java.util.Objects;\nimport jdk.internal.jrt.HostFileChannels;" 1]
+                  ["import java.util.Objects;"
+                   "import java.util.Objects;\nimport jdk.internal.jrt.HostFileChannels;\nimport jdk.internal.jrt.NativeArrays;\nimport sun.nio.Cleaner;"
+                   (c 1 0)]
                   ["HeapByteBufferR" "DirectByteBufferR" (c 2 7)]
                   ["HeapByteBuffer" "DirectByteBuffer" (c 8 2)]
                   ["    extends ByteBuffer\n" "    extends MappedByteBuffer\n" (c 1 0)]
@@ -1119,18 +1250,23 @@ import jdk.internal.util.OperatingSystem;
                   ["public ByteBuffer slice(int index, int length)" "public MappedByteBuffer slice(int index, int length)" 1]
                   ["public ByteBuffer duplicate()" "public MappedByteBuffer duplicate()" 1]
                   ["public ByteBuffer compact()" "public MappedByteBuffer compact()" 1]
-                  ;; the protected constructor and its super call gain the mapping
-                  ["int off, MemorySegment segment)" "int off, MemorySegment segment,\n                                   HostFileChannels.Mapping mapping)" 1]
-                  ["super(mark, pos, lim, cap, buf, off, segment);" "super(mark, pos, lim, cap, buf, off, segment, mapping);" (c 1 0)]
-                  ["super(buf, mark, pos, lim, cap, off, segment);" "super(buf, mark, pos, lim, cap, off, segment, mapping);" (c 0 1)]
-                  ["super(-1, 0, lim, cap, new byte[cap], 0, segment);" "super(-1, 0, lim, cap, new byte[cap], 0, segment, null);" (c 1 0)]
-                  ["super(-1, off, off + len, buf.length, buf, 0, segment);" "super(-1, off, off + len, buf.length, buf, 0, segment, null);" (c 1 0)]
-                  ;; buffers made from this one: the same mapping
-                  [#"(new DirectByteBufferR?\(hb,[^;]*?segment)\)" "$1, mapping)" (c 4 3)]
-                  ;; DirectByteBuffer alone: ByteBuffer.allocateDirect's constructor, the JDK's over an address, the
-                  ;; mapped buffers' factory
-                  ["    DirectByteBuffer(int cap, int lim, MemorySegment segment)"
-                   (str direct-ctor "    DirectByteBuffer(int cap, int lim, MemorySegment segment)") (c 1 0)]]))))
+                  ;; java-world-1129: the heap buffer's constructors replaced by jdk26u's direct buffers' over jrt's memory
+                  ;; (DirectByteBuffer: the primary one, over an address, the mapped buffers' and their factory, for
+                  ;; duplicates and slices; DirectByteBufferR: for duplicates and slices)
+                  [#"(?s)    DirectByteBuffer\(int cap, int lim, MemorySegment segment\) \{.*?this\.address = ARRAY_BASE_OFFSET \+ off \* ARRAY_INDEX_SCALE;\n+    \}\n"
+                   (constantly direct-ctor) (c 1 0)]
+                  [#"(?s)    DirectByteBufferR\(int cap, int lim, MemorySegment segment\) \{.*?super\(buf, mark, pos, lim, cap, off, segment\);\n        this\.isReadOnly = true;\n+    \}\n"
+                   (constantly direct-ctor-r) (c 0 1)]
+                  [#"(?s)    // For speed these fields are actually declared in X-Buffer;.*?\*/\n" (constantly direct-fields-doc) (c 1 0)]
+                  ;; buffers made from this one: attached to it, over its memory
+                  [#"(new DirectByteBufferR?\()hb," "$1this," (c 4 3)]
+                  ;; the memory's array, MappedByteBuffer's mem (ByteBuffer's hb is null), ScopedMemoryAccess's offsets into it
+                  [#"\bhb\b" "mem" (c 36 1)]
+                  ["        return address + i;"
+                   "        return ARRAY_BASE_OFFSET + offset + i; // Arbace: into mem (address is the native memory's)" (c 1 0)]
+                  ["    public boolean isDirect() {\n        return false;\n    }" "    public boolean isDirect() {\n        return true;\n    }" (c 1 0)]
+                  ["        return SegmentFactories.arrayOfByteSegment(base, offset, length, readOnly, bufferScope);"
+                   "        // Direct buffers are not backed by an array.\n        throw new UnsupportedOperationException();" 1]]))))
 
 (def ^:private gensrc "build/linux-x86_64-server-release/support/gensrc/java.base/")
 ;; JOP5 (a) (doc/classes/JAVA-FRONTEND-SURVEY.md, "Own platform"): where a :from under gensrc is read, the generated
@@ -1535,40 +1671,9 @@ import java.lang.module.ModuleDescriptor;
         StackTraceElement[] st = new Throwable().getStackTrace();
         return st.length > 3 ? st[3] : new StackTraceElement(\"sun.rmi.runtime.Log\", \"log\", null, -1);
     }" 1]])
-   (rmi "sun/rmi/runtime/RuntimeUtil.java"
-        (str "the RMI runtime's threads are made without thread groups (jrt has none: java.lang.ThreadGroup is not in"
-             " the Go build), so the system and \"RMI Runtime\" groups are gone and both kinds of thread are"
-             " Thread(Runnable, String), their context class loader, name and daemon status as jdk26u sets them")
-        [["    /**
-     * Cached reference to the system (root) thread group.
-     */
-    private static final ThreadGroup systemThreadGroup;
-    static {
-        ThreadGroup group = Thread.currentThread().getThreadGroup();
-        ThreadGroup parent;
-        while ((parent = group.getParent()) != null) {
-            group = parent;
-        }
-        systemThreadGroup = group;
-    }
-
-    /**
-     * Special child of the system thread group for running tasks that
-     * may execute user code. The need for a separate thread group may
-     * be a vestige of it having had a different security policy from
-     * the system thread group, so this might no longer be necessary.
-     */
-    private static final ThreadGroup userThreadGroup =
-        new ThreadGroup(systemThreadGroup, \"RMI Runtime\");
-" "    // jrt: no thread groups (the system group and RMI Runtime's are gone)
-" 1]
-         ["     * @param group the thread group, should be systemThreadGroup or userThreadGroup\n" "" 1]
-         ["private static Thread newThread(ThreadGroup group, Runnable runnable, String name, boolean daemon) {
-        Thread t = new Thread(group, runnable, \"RMI \" + name);"
-          "private static Thread newThread(Runnable runnable, String name, boolean daemon) {
-        Thread t = new Thread(runnable, \"RMI \" + name);" 1]
-         ["return newThread(systemThreadGroup, runnable, name, daemon);" "return newThread(runnable, name, daemon);" 1]
-         ["return newThread(userThreadGroup, runnable, name, daemon);" "return newThread(runnable, name, daemon);" 1]])])
+   ;; RuntimeUtil: jdk26u's since java-small-1128 (JCS381's (a): the RMI runtime's threads in the system group and
+   ;; "RMI Runtime" again, jrt's thread groups since JCS322 (a); its derivation without groups dropped)
+   ])
 
 ;; F27's JMX-2: javax.management.remote's connectors, java.management's and java.management.rmi's
 
@@ -2170,9 +2275,15 @@ import java.lang.module.ModuleDescriptor;
    {:path "sun/security/krb5/Config.java"
     :from "src/java.security.jgss/share/classes/sun/security/krb5/Config.java"
     :header (jd1123-header "sun.security.krb5.Config"
-                           "macOS's SCDynamicStoreConfig branch dropped (the Go build runs on Linux).")
+                           "macOS's SCDynamicStoreConfig branch dropped, isWindows and isMacOS false (the Go build runs on Linux).")
     :ops [["                if (isMacosLionOrBetter()) {\n                    try {\n                        stanzaTable = SCDynamicStoreConfig.getConfig();\n                        if (DEBUG != null) {\n                            DEBUG.println(\"Loaded from SCDynamicStoreConfig\");\n                        }\n                        found = true;\n                    } catch (IOException ioe) {\n                        // OK. Will go on with file\n                    }\n                }\n"
-           "" 1]]}
+           "" 1]
+          ;; java-krb-1126: Config's native file name and default realm and KDCs asked jdk.internal.util.OperatingSystem,
+          ;; which is not in the world (j2g left getNativeFileName, getDefaultRealm and getKDCList out: every Config.getInstance
+          ;; failed); the Go build runs on Linux, so isWindows and isMacOS are false, as the JDK's OperatingSystem answers there
+          ["import jdk.internal.util.OperatingSystem;\n" "" 1]
+          ["OperatingSystem.isWindows()" "false" 3]
+          ["OperatingSystem.isMacOS()" "false" 2]]}
    ;; jdk.xml.internal.SecuritySupport: readConfig's JdkXmlConfig (with the JDK's built-in catalog, the XML security managers
    ;; and features: javac's tool world's) replaced by its configuration's own reading, JdkXmlConfig.loadConfig's: java.home's
    ;; conf/jaxp.properties (else, for StAX, conf/stax.properties), then java.xml.config.file's on top, read once
@@ -2182,6 +2293,126 @@ import java.lang.module.ModuleDescriptor;
                            "readConfig reads the JAXP configuration files itself, as JdkXmlConfig.loadConfig does.")
     :ops [["        return JdkXmlConfig.getInstance(stax).getJaxpConfig().getProperty(propName);\n    }\n"
            "        return JaxpConfigHolder.get(stax).getProperty(propName);\n    }\n\n    // Arbace: JdkXmlConfig.loadConfig's reading, once (the first caller's stax, as JdkXmlConfig's single instance)\n    private static final class JaxpConfigHolder {\n        private static volatile Properties config;\n\n        static Properties get(boolean stax) {\n            Properties p = config;\n            if (p == null) {\n                synchronized (JaxpConfigHolder.class) {\n                    p = config;\n                    if (p == null) {\n                        p = new Properties();\n                        String home = System.getProperty(\"java.home\");\n                        boolean found = load(p, new File(new File(home, \"conf\"), \"jaxp.properties\"));\n                        if (stax && !found) {\n                            load(p, new File(new File(home, \"conf\"), \"stax.properties\"));\n                        }\n                        String configFile = System.getProperty(\"java.xml.config.file\");\n                        if (configFile != null) {\n                            load(p, new File(configFile));\n                        }\n                        config = p;\n                    }\n                }\n            }\n            return p;\n        }\n\n        private static boolean load(Properties p, File f) {\n            if (doesFileExist(f)) {\n                try (final InputStream in = getFileInputStream(f)) {\n                    p.load(in);\n                    return true;\n                } catch (IOException e) {\n                    // as JdkXmlConfig.loadProperties\n                }\n            }\n            return false;\n        }\n    }\n" 1]]}])
+
+;; ---------------------------------------------------------------------------------------
+;; java-krb-1126 (the user's decision of 2026-11-26, the by-design review: :kerberos and :foreign deferred, to build): what
+;; the Kerberos tests and sun.misc.Unsafe's reach that jrt has not. Derived mechanically, each replacement asserted.
+
+(defn- jk1126-header [rel src what]
+  (header [(str "Arbace (overlay/jdk, doc/classes/JAVA-CONFORMANCE-SURVEY.md, java-krb-1126): jdk26u's " rel)
+           (str "(" src " at https://github.com/openjdk/jdk26u baf63fb), derived by test/jrt/derive.ae")
+           (str "(bin/jrt-convert derive): " what)
+           "jdk26u's text Copyright (c) Oracle and/or its affiliates, under the GNU General Public License version 2 with the"
+           "Classpath Exception (LICENSE.md); the derivation Copyright (c) the Arbace authors; Eclipse Public License 1.0."]))
+
+(def ^:private jk1126-derivations
+  [;; sun.security.krb5.PrincipalName: its static initializer took nameStrings' offset by
+   ;; Unsafe.objectFieldOffset(getDeclaredField("nameStrings")); jrt's member tables list a class's public fields
+   ;; (getDeclaredField of a private one is NoSuchFieldException) and jrt's Unsafe has the offset by name,
+   ;; objectFieldOffset(Class, String), as java.util.Random's variant asks it: every KerberosPrincipal failed in
+   ;; PrincipalName's initializer (t05298 t08051-t08053 t08199 t08201)
+   (let [rel "sun/security/krb5/PrincipalName.java" src (str "src/java.security.jgss/share/classes/" rel)]
+     {:path rel :from src
+      :header (jk1126-header "sun.security.krb5.PrincipalName" src
+                             "nameStrings' offset taken by name, objectFieldOffset(Class, String).")
+      :ops [["            NAME_STRINGS_OFFSET = unsafe.objectFieldOffset(\n                    PrincipalName.class.getDeclaredField(\"nameStrings\"));\n"
+             "            NAME_STRINGS_OFFSET = unsafe.objectFieldOffset(PrincipalName.class, \"nameStrings\");\n" 1]
+            ;; nothing in the block throws a ReflectiveOperationException now: javac refuses its catch
+            ["        } catch (ReflectiveOperationException e) {\n            throw new Error(e);\n        }\n"
+             "        } catch (RuntimeException e) {\n            throw new Error(e);\n        }\n" 1]]})
+   ;; sun.misc.Unsafe (jdk.unsupported), the classic Unsafe applications reach by reflection (getDeclaredField("theUnsafe"),
+   ;; m/reflection-roots), over jrt's jdk.internal.misc.Unsafe (t03656, FillArrayWithUnsafe): jdk.internal.reflect's
+   ;; Reflection is not in the world (its filter of getUnsafe dropped; getUnsafe's caller check is the JDK's answer to every
+   ;; caller outside the JDK, which the world's classes do not call: SecurityException), the warned flag of the
+   ;; memory-access methods a plain static under the class's lock (jrt's Unsafe has no static field bases), the warning
+   ;; printed to System.err (jrt's VM has no initialErr) naming the caller without a code source location (jrt's classes
+   ;; have no protection domain)
+   (let [rel "sun/misc/Unsafe.java" src (str "src/jdk.unsupported/share/classes/" rel)]
+     {:path rel :from src
+      :header (jk1126-header "sun.misc.Unsafe" src
+                             "no Reflection (getUnsafe's caller check refuses), the warned flag a plain static, the warning to System.err.")
+      :ops [["import jdk.internal.reflect.CallerSensitive;\nimport jdk.internal.reflect.Reflection;\n" "" 1]
+            ["    static {\n        Reflection.registerMethodsToFilter(Unsafe.class, Set.of(\"getUnsafe\"));\n    }\n\n" "" 1]
+            ["    @CallerSensitive\n    public static Unsafe getUnsafe() {\n        Class<?> caller = Reflection.getCallerClass();\n        if (!VM.isSystemDomainLoader(caller.getClassLoader()))\n            throw new SecurityException(\"Unsafe\");\n        return theUnsafe;\n    }\n"
+             "    public static Unsafe getUnsafe() {\n        // Arbace: the JDK's answer to a caller outside the JDK's own loaders; no class of the world calls it\n        throw new SecurityException(\"Unsafe\");\n    }\n" 1]
+            ["    private static final Object MEMORY_ACCESS_WARNED_BASE;\n    private static final long MEMORY_ACCESS_WARNED_OFFSET;\n    static {\n        try {\n            Field field = Unsafe.class.getDeclaredField(\"memoryAccessWarned\");\n            MEMORY_ACCESS_WARNED_BASE = theInternalUnsafe.staticFieldBase(field);\n            MEMORY_ACCESS_WARNED_OFFSET = theInternalUnsafe.staticFieldOffset(field);\n        } catch (Exception e) {\n            throw new ExceptionInInitializerError(e);\n        }\n    }\n" "" 1]
+            ["        return theInternalUnsafe.getBooleanVolatile(MEMORY_ACCESS_WARNED_BASE, MEMORY_ACCESS_WARNED_OFFSET);\n"
+             "        synchronized (Unsafe.class) {\n            return memoryAccessWarned;\n        }\n" 1]
+            ["        return theInternalUnsafe.compareAndSetBoolean(MEMORY_ACCESS_WARNED_BASE, MEMORY_ACCESS_WARNED_OFFSET, false, true);\n"
+             "        synchronized (Unsafe.class) {\n            if (memoryAccessWarned) {\n                return false;\n            }\n            memoryAccessWarned = true;\n            return true;\n        }\n" 1]
+            ["        CodeSource cs = callerClass.getProtectionDomain().getCodeSource();\n        String who = callerClass.getName();\n        if (cs != null && cs.getLocation() != null) {\n            who += \" (\" + cs.getLocation() + \")\";\n        }\n        return who;\n"
+             "        // Arbace: jrt's classes have no protection domain, so no code source's location\n        return callerClass.getName();\n" 1]
+            ["        VM.initialErr().println(message);\n" "        System.err.println(message);\n" 1]]})])
+
+;; java-ffm-1127: jdk.internal.access.JavaNioAccess, java.nio's access object that the foreign memory API's segments ask
+;; for (AbstractMemorySegmentImpl.NIO_ACCESS, HeapMemorySegmentImpl.makeByteBuffer: "class jdk.internal.access.JavaNioAccess
+;; is not in the closed world", t05828-t05830 t07775 and the native segments' t03584 t03640 t05096 t05812), in the world
+;; without getDirectBufferPool (its VM.BufferPool is a nested interface of jdk.internal.misc.VM, jrt's hand-written class,
+;; no nested class of its own); since java-world-1129 with it, its BufferPool jdk.internal.jrt.BufferPool (VM.BufferPool's
+;; members): java.nio.Bits' direct pool, which the management beans read (ManagementFactoryHelper's getBufferPoolMXBeans).
+;; Buffer's variant (overlay/jdk/variants/Buffer.ae) sets the access in SharedSecrets (arbace.j2g.model/serial-accessors).
+(def ^:private ffm-nio-access-derivation
+  {:path "jdk/internal/access/JavaNioAccess.java" :from "src/java.base/share/classes/jdk/internal/access/JavaNioAccess.java"
+   :header "/*
+ * Arbace (overlay/jdk, doc/classes/JAVA-CONFORMANCE-SURVEY.md, java-ffm-1127): jdk26u's jdk.internal.access.JavaNioAccess
+ * (https://github.com/openjdk/jdk26u at baf63fb, src/java.base/share/classes/jdk/internal/access/JavaNioAccess.java),
+ * derived mechanically (test/jrt/derive.ae, the replacement asserted once): getDirectBufferPool's BufferPool is
+ * jdk.internal.jrt.BufferPool (java-world-1129), VM.BufferPool's members, VM.BufferPool being a nested interface of jrt's
+ * hand-written jdk.internal.misc.VM (Go, no nested class): the direct buffers' pool of the management beans. The change
+ * Copyright (c) the Arbace authors; Eclipse Public License 1.0. jdk26u's notice follows.
+ */
+"
+   :ops [["import jdk.internal.misc.VM.BufferPool;\n" "import jdk.internal.jrt.BufferPool;\n" 1]]})
+
+;; java-world-1129 (the user's decision of 2026-11-29, "Build direct buffers", in place of JCS152 (a)): java.nio.Bits, the
+;; direct buffers' reservation of native memory (DirectByteBuffer's primary constructor and its Deallocator, JavaNioAccess's
+;; reserveMemory and unreserveMemory: the foreign memory API's native segments) and its count, the "direct" pool of the
+;; management beans (BUFFER_POOL, JavaNioAccess's getDirectBufferPool). jdk26u's but for what jrt's jdk.internal.misc.VM
+;; (Go) has not: the limit is Runtime.maxMemory (VM.maxDirectMemory's value without -XX:MaxDirectMemorySize: jrt's is
+;; GOMEMLIMIT, the native blocks being Go's memory), no boot phase, no JavaLangRefAccess (the reservation's slow path
+;; pauses where jdk26u waits for the reference handler), unaligned access true (jrt's are a byte slice's), BufferPool
+;; jdk.internal.jrt's.
+(def ^:private direct-bits-derivation
+  {:path "java/nio/Bits.java" :from "src/java.base/share/classes/java/nio/Bits.java"
+   :header "/*
+ * Arbace (overlay/jdk, doc/classes/JAVA-CONFORMANCE-SURVEY.md, \"As built: java-world-1129\"): jdk26u's java.nio.Bits
+ * (https://github.com/openjdk/jdk26u at baf63fb, src/java.base/share/classes/java/nio/Bits.java), derived mechanically
+ * (test/jrt/derive.ae, each replacement asserted once): the direct buffers' native memory reserved and counted as
+ * jdk26u's, but for what jrt's jdk.internal.misc.VM (Go) has not: the limit is Runtime.maxMemory (VM.maxDirectMemory's
+ * value without -XX:MaxDirectMemorySize), no boot phase, no JavaLangRefAccess (the slow path pauses where jdk26u waits
+ * for the reference handler), unaligned access true, the pool a jdk.internal.jrt.BufferPool (VM.BufferPool's members).
+ * The changes Copyright (c) the Arbace authors; Eclipse Public License 1.0. jdk26u's notice follows.
+ */
+"
+   :ops [["import jdk.internal.access.JavaLangRefAccess;\nimport jdk.internal.access.SharedSecrets;\n" "" 1]
+         ["import jdk.internal.misc.VM;\nimport jdk.internal.misc.VM.BufferPool;\n" "import jdk.internal.jrt.BufferPool;\n" 1]
+         ["    private static boolean UNALIGNED = UNSAFE.unalignedAccess();"
+          "    private static boolean UNALIGNED = true; // Arbace: jrt's accesses are a byte slice's" 1]
+         ["    private static volatile long MAX_MEMORY = VM.maxDirectMemory();"
+          "    private static volatile long MAX_MEMORY = Runtime.getRuntime().maxMemory(); // Arbace: VM.maxDirectMemory's default" 1]
+         ["        if (!MEMORY_LIMIT_SET && VM.initLevel() >= 1) {\n            MAX_MEMORY = VM.maxDirectMemory();"
+          "        if (!MEMORY_LIMIT_SET) { // Arbace: no boot phase in jrt\n            MAX_MEMORY = Runtime.getRuntime().maxMemory();" 1]
+         ["        JavaLangRefAccess jlra = SharedSecrets.getJavaLangRefAccess();\n" "" 1]
+         ["                progressing = jlra.waitForReferenceProcessing();"
+          "                // Arbace: no reference handler to wait for (jrt's references are Go's cleanups): a pause\n                Thread.sleep(1);\n                progressing = false;" 1]]})
+
+;; train 10 (2026-11-27): java.nio.Buffer's anonymous JavaNioAccess without getDirectBufferPool, as ffm-nio-access-derivation's
+;; interface: bin/jrt-convert's javac step compiles java.base's closure with the derived JavaNioAccess patched in, where
+;; jdk26u's Buffer.java overrode the method the interface no longer has ("does not override or implement a method from a
+;; supertype"); the Go build's Buffer variant (overlay/jdk/variants/Buffer.ae) replaces the static initializer as before.
+;; Since java-world-1129 getDirectBufferPool is jdk26u's again (Bits.BUFFER_POOL), its type jdk.internal.jrt.BufferPool
+(def ^:private nio-buffer-derivation
+  {:path "java/nio/Buffer.java" :from "src/java.base/share/classes/java/nio/Buffer.java"
+   :header "/*
+ * Arbace (overlay/jdk, doc/classes/JAVA-CONFORMANCE-SURVEY.md, java-ffm-1127, train 10): jdk26u's java.nio.Buffer
+ * (https://github.com/openjdk/jdk26u at baf63fb, src/java.base/share/classes/java/nio/Buffer.java), derived mechanically
+ * (test/jrt/derive.ae, the replacement asserted once): its JavaNioAccess's getDirectBufferPool returns
+ * jdk.internal.jrt.BufferPool (java-world-1129), as the derived jdk.internal.access.JavaNioAccess (VM.BufferPool is a
+ * nested interface of jrt's hand-written jdk.internal.misc.VM). The change Copyright (c) the Arbace authors; Eclipse
+ * Public License 1.0. jdk26u's notice follows.
+ */
+"
+   :ops [["import jdk.internal.misc.VM.BufferPool;\n" "import jdk.internal.jrt.BufferPool;\n" 1]]})
 
 ;; java-design-1122 (the burst's Java by-design stream, 2026-11-22): jdk.internal.foreign.Utils for the foreign memory API's
 ;; segments (test/jrt/jrt_sources.ae, ffm-sources): its static initializer looked up three method handles of the
@@ -2196,8 +2427,9 @@ import java.lang.module.ModuleDescriptor;
  * (https://github.com/openjdk/jdk26u at baf63fb, src/java.base/share/classes/jdk/internal/foreign/Utils.java),
  * derived mechanically (test/jrt/derive.ae, the replacement asserted once): its static initializer does not look up
  * the address layouts' method handles (java.lang.invoke's segment views are not in the Go build): the address
- * carrier is long, the three handles null. The change Copyright (c) the Arbace authors; Eclipse Public License 1.0.
- * jdk26u's notice follows.
+ * carrier is long, the three handles null; and makeRawSegmentViewVarHandleInternal, the layouts' var handles, throws
+ * UnsupportedOperationException (java.lang.invoke.VarHandle is not in the Go build). The change Copyright (c) the
+ * Arbace authors; Eclipse Public License 1.0. jdk26u's notice follows.
  */
 "
    :ops [["    static {
@@ -2233,8 +2465,29 @@ import java.lang.module.ModuleDescriptor;
         LONG_TO_ADDRESS_NO_TARGET = null;
     }
 " 1]
-         ["            handle = MethodHandles.filterValue(handle, LONG_TO_CARRIER, longToAddressAdapter);"
-          "            throw new UnsupportedOperationException(\"a var handle combinator (java.lang.invoke's are not in the Go build)\");" 1]]})
+         ;; jrt-lacks-1206 (the Ghidra demo's G2: j2g's "class java.lang.invoke.VarHandle is not in the closed world" at
+         ;; this method): a refusal of its own rather than j2g's J2g_Missing at SharedSecrets.getJavaLangInvokeAccess()
+         ["        Class<?> baseCarrier = layout.carrier();
+        if (layout.carrier() == MemorySegment.class) {
+            baseCarrier = ADDRESS_CARRIER_TYPE;
+        }
+
+        VarHandle handle = SharedSecrets.getJavaLangInvokeAccess().memorySegmentViewHandle(baseCarrier,
+                enclosing, layout.byteAlignment() - 1, layout.order(), constantOffset, offset);
+
+        if (layout instanceof AddressLayout addressLayout) {
+            MethodHandle longToAddressAdapter = addressLayout.targetLayout().isPresent() ?
+                    MethodHandles.insertArguments(LONG_TO_ADDRESS_TARGET, 1, addressLayout) :
+                    LONG_TO_ADDRESS_NO_TARGET;
+            handle = MethodHandles.filterValue(handle, LONG_TO_CARRIER, longToAddressAdapter);
+        }
+        return handle;
+    }
+"
+          "        // Arbace: no var handles of memory segments (java.lang.invoke.VarHandle is not in the Go build)
+        throw new UnsupportedOperationException(\"a memory segment's var handle (java.lang.invoke.VarHandle is not in the Go build)\");
+    }
+" 1]]})
 
 ;; java-design-1122: jdk.internal.foreign.AbstractMemorySegmentImpl, its accessors at a value layout without the layout's
 ;; var handle (java.lang.invoke's segment views are not in the Go build): each get and set (and at an index) through
@@ -2249,11 +2502,31 @@ import java.lang.module.ModuleDescriptor;
  * (test/jrt/derive.ae, each replacement asserted as often as the table says): the accessors at a value layout
  * (get, set, getAtIndex, setAtIndex) go through private helpers that check as jdk26u's SegmentVarHandle and access
  * as its X-VarHandleSegmentView template (ScopedMemoryAccess at the layout's byte order), not through the layout's
- * var handle (java.lang.invoke's segment views are not in the Go build); an address layout's access is refused. The
- * changes Copyright (c) the Arbace authors; Eclipse Public License 1.0. jdk26u's notice follows.
+ * var handle (java.lang.invoke's segment views are not in the Go build); an address layout's access is refused; a
+ * buffer's reference for a heap session is its array, a direct buffer's the buffer (bufferRef: no sun.nio.ch.DirectBuffer;
+ * java-world-1129). The changes Copyright (c) the Arbace authors; Eclipse Public License 1.0. jdk26u's notice follows.
  */
 "
    :ops [[#"layout\.varHandle\(\)\.get\(\(MemorySegment\)this, ([^;]+)\);" "vhGet(layout, $1);" 18]
+         ;; java-ffm-1127: a buffer's reference for a heap session (MemorySegment.ofBuffer of a buffer no segment made)
+         ;; without sun.nio.ch.DirectBuffer (not in the world: j2g stubbed bufferRef): a heap buffer's array; since
+         ;; java-world-1129 a direct buffer (no array, base null) is its own reference, as jdk26u's without an attachment
+         ["import sun.nio.ch.DirectBuffer;\n" "" 1]
+         ["        if (buffer instanceof DirectBuffer directBuffer) {
+            // direct buffer, return either the buffer attachment (for slices and views), or the buffer itself
+            return directBuffer.attachment() != null ?
+                    directBuffer.attachment() : directBuffer;
+        } else {
+            // heap buffer, return the underlying array
+            return NIO_ACCESS.getBufferBase(buffer);
+        }
+"
+          "        // Arbace (java-ffm-1127, java-world-1129): no sun.nio.ch.DirectBuffer in the world; a direct buffer (no
+        // array since java-world-1129) is its own reference, which keeps alive what it is attached to (the buffer
+        // it is a slice or a view of: jrt's DirectByteBuffer's attachment), so its memory
+        Object base = NIO_ACCESS.getBufferBase(buffer);
+        return (base != null) ? base : buffer;
+" 1]
          [#"layout\.varHandle\(\)\.set\(\(MemorySegment\)this, (.+), value\);" "vhSet(layout, $1, value);" 18]
          ["    // accessors\n" "    // Arbace (java-design-1122): a value layout's access without its var handle (java.lang.invoke's segment views,
     // VarHandleSegmentAs*, are not in the Go build): jdk26u's SegmentVarHandle.checkSegment (checkEnclosingLayout: the
@@ -2384,6 +2657,44 @@ import java.lang.module.ModuleDescriptor;
    :ops [["        return MethodHandles.collectCoordinates(varHandle(elements), 1, scaleHandle());"
           "        throw new UnsupportedOperationException(\"a var handle combinator (java.lang.invoke's are not in the Go build)\");" 1]]})
 
+;; ---------------------------------------------------------------------------------------
+;; G4's coordinator list (2026-12-03): java.io.Console. jdk26u's Console, JdkConsoleImpl over jrt's two natives
+;; (jdk.internal.jrt.HostFiles' ttyStatus0 and echo0, console_linux.ae), no ServiceLoader provider search (there is no
+;; jdk.internal.le), no SharedSecrets accessor (jrt's has none for JavaIOAccess: System.console() is j2g's, over
+;; Console.arbaceConsole()), the shutdown hook registered through Runtime.
+
+(defn- console-header [rel src what]
+  (header [(str "Arbace (overlay/jdk, doc/go/JRT-NOTES.md, \"As built: java.io.Console\"): jdk26u's " rel)
+           (str "(" src " at https://github.com/openjdk/jdk26u baf63fb), derived by test/jrt/derive.ae")
+           (str "(bin/jrt-convert derive): " what)
+           "jdk26u's text Copyright (c) Oracle and/or its affiliates, under the GNU General Public License version 2 with the"
+           "Classpath Exception (LICENSE.md); the derivation Copyright (c) the Arbace authors; Eclipse Public License 1.0."]))
+
+(def ^:private console-derivations
+  [(let [rel "java/io/Console.java" src (str "src/java.base/share/classes/" rel)]
+     {:path rel :from src
+      :header (console-header rel src
+                              "ttyStatus is jrt's (HostFiles.ttyStatus0); the JdkConsoleProvider search (ServiceLoader over the boot layer) is dropped, no provider but the built-in one exists; the SharedSecrets JavaIOAccess is replaced by arbaceConsole(), which j2g's System.console() calls.")
+      :ops [["import jdk.internal.access.JavaIOAccess;\nimport jdk.internal.access.SharedSecrets;\n" "" 1]
+            ["            for (var jcp : ServiceLoader.load(ModuleLayer.boot(), JdkConsoleProvider.class)) {\n"
+             "            for (var jcp : List.<JdkConsoleProvider>of()) {\n" 1]
+            ["    static {\n        // Set up JavaIOAccess in SharedSecrets\n        SharedSecrets.setJavaIOAccess(new JavaIOAccess() {\n            public Console console() {\n                return cons;\n            }\n            public boolean isStdinTty() {\n                return Console.isStdinTty();\n            }\n        });\n    }\n"
+             "\n    // Arbace: System.console() (j2g's, over jrt's hand-written System) asks this, as SharedSecrets' JavaIOAccess.console() does in the JDK\n    public static Console arbaceConsole() {\n        return cons;\n    }\n" 1]
+            ["    private static native int ttyStatus();\n"
+             "    private static int ttyStatus() {\n        return jdk.internal.jrt.HostFiles.ttyStatus0();\n    }\n" 1]]})
+   (let [rel "jdk/internal/io/JdkConsoleImpl.java" src (str "src/java.base/share/classes/" rel)]
+     {:path rel :from src
+      :header (console-header rel src
+                              "echo is jrt's (HostFiles.echo0); isStdinTty is ttyStatus0's bit; the shutdown hook that restores the echo is registered through Runtime.addShutdownHook (jrt's JavaLangAccess has no registerShutdownHook).")
+      :ops [["import jdk.internal.access.SharedSecrets;\n" "" 1]
+            ["SharedSecrets.getJavaIOAccess().isStdinTty()" "((jdk.internal.jrt.HostFiles.ttyStatus0() & 1) != 0)" 1]
+            ["    private static native boolean echo(boolean on) throws IOException;\n"
+             "    private static boolean echo(boolean on) throws IOException {\n        return jdk.internal.jrt.HostFiles.echo0(on);\n    }\n" 1]
+            ["            SharedSecrets.getJavaLangAccess()\n                    .registerShutdownHook(0 /* shutdown hook invocation order */,\n                            false /* only register if shutdown is not in progress */,\n                            new Runnable() {\n"
+             "            Runtime.getRuntime().addShutdownHook(new Thread(\n                            new Runnable() {\n" 1]
+            ["                                }\n                            });\n        } catch (IllegalStateException _) {"
+             "                                }\n                            }));\n        } catch (IllegalStateException _) {" 1]]})])
+
 (def derivations
   "Each derived overlay: :path below overlay/jdk/java.base, :from (jdk26u's file, relative to the checkout),
   :ops [[OLD NEW COUNT] or a function ...] (OLD a string or a regex, found exactly COUNT times, every one
@@ -2446,8 +2757,11 @@ import java.lang.module.ModuleDescriptor;
   mx-derivations
   async-derivations
   swing-derivations
-  [ffm-utils-derivation ffm-amsi-derivation ffm-layoutpath-derivation ffm-abstractlayout-derivation]
-  jd1123-derivations))
+  [ffm-utils-derivation ffm-amsi-derivation ffm-layoutpath-derivation ffm-abstractlayout-derivation
+   ffm-nio-access-derivation nio-buffer-derivation direct-bits-derivation]
+  jd1123-derivations
+  jk1126-derivations
+  console-derivations))
 
 ;; ---------------------------------------------------------------------------------------
 

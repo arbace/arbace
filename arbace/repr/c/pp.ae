@@ -1213,6 +1213,13 @@
   "cpp.intConst: a pp-number's value, Long or UVal; Arbace: C23's binary constants, digit
   separators and wb suffixes as gcc reads them."
   [^Cpp c ^Tok t]
+  (if-let [[_ pre] (when (:cxx (.-cfg c)) (re-matches #"([0-9][0-9A-Za-z']*?)(_[A-Za-z0-9_]*)" (src t)))]
+    ;; Arbace (cpp-sema-rest4): C++'s user-defined-literal ([lex.ext]/1) is no integer literal, so no #if's operand
+    ;; ([cpp.cond]/12: the controlling expression's pp-numbers are integer literals): an error, as gcc's and clang's "user-defined
+    ;; literal in preprocessor expression", the evaluation going on with the literal before its ud-suffix, as both do
+    ;; (cpp0x/udlit-preproc-neg.C, whose #error then fires)
+    (do (eh c (str (pos-str t) ": user-defined literal in preprocessor expression"))
+        (int-const c (Tok. (.-ch t) pre (.-sep t) (.-pf t) (.-po t) (.-m t) (.-hs t))))
   (let [s0 (src t)
         s1 (.replace s0 "'" "")                           ; Arbace: digit separators (C23 6.4.4.1)
         s (str/replace s1 #"(?i)(u?wb|wbu)$" "")        ; Arbace: _BitInt's suffixes
@@ -1233,7 +1240,7 @@
       wb (if (.contains suffix "u") (UVal. n) n)
       (#{"" "l" "ll"} suffix) (if (neg? (long n)) (UVal. n) n)
       (#{"llu" "lu" "u" "ul" "ull"} suffix) (UVal. n)
-      :else (do (eh c (str (pos-str t) ": invalid integer suffix")) 0))))
+      :else (do (eh c (str (pos-str t) ": invalid integer suffix")) 0)))))
 
 (defn- has-include?
   "cpp.hasInclude: whether #include (or #include_next, `next`) would find `raw`."
@@ -1593,8 +1600,16 @@
                 angled (and (> (count raw) 1) (.startsWith raw "<") (.endsWith raw ">"))
                 nm (when (or quoted angled) (subs raw 1 (dec (count raw))))
                 ^Tok s0 (s 0)]
-            (if-not nm
+            (cond
+              ;; (cpp-read-tail: C++'s user-defined-string-literal, a string-literal with its ud-suffix glued on, [lex.ext]/1, is
+              ;; no header-name nor a string-literal of the form [cpp.include]/4 takes: GCC's "#include expects \"FILENAME\" or
+              ;; <FILENAME>", the directive dropped and the unit read on, cpp0x/udlit-error1.C's `#include ""_x`; C's unchanged)
+              (and (:cxx (.-cfg c)) quoted (#{:STRINGLITERAL :HEADER_NAME} (ch s0)) (> (count s) 1)
+                   (= (ch (s 1)) :IDENTIFIER) (not (has-sep? (s 1))))
+              (eh c (str (pos-str s0) ": #include expects \"FILENAME\" or <FILENAME>"))
+              (not nm)
               (do (eh c (str (pos-str s0) ": invalid argument")) (slot! c CLOSED true))
+              :else
               (let [sysset (set (map clean (:sys (.-cfg c))))
                     ;; review 079's finding 3: a header is a system header by the directory it was found through
                     ;; the including file's own directory has the includer's status (libcpp search_path_head, review 086's finding 1)
@@ -2160,7 +2175,13 @@
                                      (.add ^ArrayList (slot c PRAGMAS)
                                            [(line-text (drop 2 line)) (when-let [^Included i (slot c INCLUDED)] (.-entry i))]))
                                    (pragma! c line))
-                      "line" nil
+                      ;; (cpp-read-tail: C++'s #line, [cpp.line]/3-5: a #line whose first token is neither a digit-sequence's
+                      ;; pp-number nor a name a macro may replace matches no form of the directive; GCC's "\"\"_x\" after #line
+                      ;; is not a positive integer", cpp0x/udlit-error1.C's `#line ""_x`; C's pp unchanged)
+                      "line" (when (and (:cxx (.-cfg c)) (> (count line) 3))
+                               (let [^Tok t (line 2)]
+                                 (when-not (#{:IDENTIFIER :PPNUMBER} (ch t))
+                                   (eh c (str (pos-str t) ": \"" (.-src t) "\" after #line is not a positive integer")))))
                       "error" (eh c (str (pos-str (line 1)) ": "
                                          (apply str (map-indexed (fn [i ^Tok v] (str (when (and (pos? i) (has-sep? v)) " ") (.-src v)))
                                                                  (subvec (pop line) 2)))))

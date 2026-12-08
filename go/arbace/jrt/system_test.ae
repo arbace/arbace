@@ -3,7 +3,8 @@
 (in-ns 'go.arbace.jrt)
 
 (go/file "system_test.go"
-  :imports [[fmt "fmt"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [testing "testing"] [time "time"]])
+  :imports [[fmt "fmt"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [testing "testing"]
+            [time "time"]])
 
 (go/func gcUntil "gcUntil collects until ok or 50 tries; whether ok.\n" ^bool [^{:tag (func [] [bool])} ok]
   (for [i 0] (< i 50) (inc! i)
@@ -123,6 +124,44 @@ tiny objects allocated beside it, 50 times (jdk/java/lang/ref's NullQueue, Refer
   (let [(values out _) (withCapturedHost (fn [] (.WriteString Stderr "to stderr")))]
     (when (!= out "to stderr")
       (.Errorf t "Stderr: %q" out))))
+
+(go/func TestRemoveShutdownHook
+  "TestRemoveShutdownHook: Runtime.removeShutdownHook as jdk26u's ApplicationShutdownHooks.remove: true for a registered
+hook, which no longer runs, false for one not registered (or removed already), NullPointerException for null, and once
+the hooks have started IllegalStateException(\"Shutdown in progress\") from add and remove alike.\n"
+  [^{:tag (* testing/T)} t]
+  (let [rt (Runtime_GetRuntime__Runtime)
+        rm (fn ^string [^Thread_I x] (res (fn ^string [] (strconv/FormatBool (.RemoveShutdownHook_Thread__Z rt x)))))
+        ^bool ran false
+        ^bool kept false
+        h (Thread_New_Runnable (RunnableOf (fn [] (set! ran true))))
+        k (Thread_New_Runnable (RunnableOf (fn [] (set! kept true))))]
+    ;; an earlier test's System.exit ran the hooks: start over
+    (.Lock hookMu)
+    (set! hooksRun false)
+    (set! hooks nil)
+    (.Unlock hookMu)
+    (.AddShutdownHook_Thread__V rt h)
+    (.AddShutdownHook_Thread__V rt k)
+    (when (!= (rm h) "true")
+      (.Error t "remove of a registered hook"))
+    (when (!= (rm h) "false")
+      (.Error t "remove of a removed hook"))
+    (when (!= (rm (Thread_New_Runnable (RunnableOf (fn [])))) "false")
+      (.Error t "remove of a hook never registered"))
+    (when (!= (rm nil) "!java.lang.NullPointerException")
+      (.Errorf t "remove of null: %s" (rm nil)))
+    (let [(values _ code) (withCapturedHost (fn [] (System_Exit_I__V 0)))]
+      (when (or (!= code 0) ran (not kept))
+        (.Errorf t "exit: code %d, removed hook ran %v, kept hook ran %v" code ran kept)))
+    (when (!= (rm k) "!java.lang.IllegalStateException: Shutdown in progress")
+      (.Errorf t "remove after the hooks started: %s" (rm k)))
+    (when (!= (res (fn ^string [] (.AddShutdownHook_Thread__V rt (Thread_New_Runnable (RunnableOf (fn [])))) "added"))
+              "!java.lang.IllegalStateException: Shutdown in progress")
+      (.Error t "add after the hooks started"))
+    (.Lock hookMu)
+    (set! hooksRun false)
+    (.Unlock hookMu)))
 
 (go/func TestRuntimeVersion "TestRuntimeVersion: Runtime.version() is the JDK build's, as the JDK's (JCS192:
 SerialRecordLocks.java's recorded line: 26.0.2.1-internal-adhoc.root.jdk26u, feature 26, interim 0, update 2,
@@ -319,3 +358,80 @@ tiny allocator by the channel.\n"
     (select
       (case [n (<! ch)] (.Errorf t "finalize() run twice (%q)" n))
       (default))))
+
+(go/func TestLoadLibrary
+  "TestLoadLibrary: System.loadLibrary and Runtime.loadLibrary fail as jdk26u's for a library found nowhere (jrt loads
+none): UnsatisfiedLinkError naming java.library.path and its value, the directory separator's own message for a name
+with a /, NullPointerException for null.\n"
+  [^{:tag (* testing/T)} t]
+  (let [old (System_GetProperty_String__String (Str "java.library.path"))
+        sys (fn ^string [^{:tag (* String)} n] (res (fn ^string [] (System_LoadLibrary_String__V n) "loaded")))
+        rt (fn ^string [^{:tag (* String)} n] (res (fn ^string [] (.LoadLibrary_String__V (Runtime_GetRuntime__Runtime) n) "loaded")))]
+    (System_SetProperty_String_String__String (Str "java.library.path") (Str "/usr/lib:/lib"))
+    (when [r (sys (Str "zip"))] (!= r "!java.lang.UnsatisfiedLinkError: no zip in java.library.path: /usr/lib:/lib")
+      (.Errorf t "System.loadLibrary: %s" r))
+    (when [r (rt (Str "awt"))] (!= r "!java.lang.UnsatisfiedLinkError: no awt in java.library.path: /usr/lib:/lib")
+      (.Errorf t "Runtime.loadLibrary: %s" r))
+    (when [r (sys (Str "a/b"))] (!= r "!java.lang.UnsatisfiedLinkError: Directory separator should not appear in library name: a/b")
+      (.Errorf t "a separator: %s" r))
+    (when [r (sys nil)] (!= r "!java.lang.NullPointerException")
+      (.Errorf t "null: %s" r))
+    (if (== old nil)
+      (System_ClearProperty_String__String (Str "java.library.path"))
+      (System_SetProperty_String_String__String (Str "java.library.path") old))))
+
+(go/type finBlock
+  "finBlock is a finalizable Java object whose finalize() says it started, then waits until its release channel is
+closed (the thread \"Finalizer\" held up, so that the objects found unreachable after it stay queued).\n"
+  (struct objectInstance ^{:tag (chan (struct))} release ^{:tag (chan (struct))} started))
+
+(go/method Finalize__V [^{:tag (* finBlock)} f]
+  (select
+    (case (>! (.-started f) (lit (struct))))
+    (default))
+  (<! (.-release f)))
+
+(go/func finBlockDrop "finBlockDrop makes a finalizable finBlock and drops it.\n"
+  [^{:tag (chan (struct))} release ^{:tag (chan (struct))} started]
+  (RegisterFinalizer (addr (lit finBlock :release release :started started))))
+
+(go/func TestVMFinalRefCount
+  "TestVMFinalRefCount: VM.getFinalRefCount counts the objects queued for finalization and not yet taken by the
+thread \"Finalizer\": with that thread held in one finalize(), two more unreachable finalizable objects are counted,
+and none once it is released and they ran.\n"
+  [^{:tag (* testing/T)} t]
+  (let [release (make (chan (struct)))
+        started (make (chan (struct)) 3)]
+    (finBlockDrop release started)
+    (when (not (gcUntil (fn ^bool [] (select (case (<! started) (return true)) (default (return false))))))
+      (.Fatal t "the first finalize() did not start"))
+    (finBlockDrop release started)
+    (finBlockDrop release started)
+    (when (not (gcUntil (fn ^bool [] (>= (VM_GetFinalRefCount__I) 2))))
+      (.Errorf t "pending with the Finalizer held: %d, want at least 2" (VM_GetFinalRefCount__I)))
+    (close release)
+    (let [ok false]
+      (for [i 0] (and (< i 100) (not ok)) (inc! i)
+        (set! ok (== (VM_GetFinalRefCount__I) 0))
+        (when (not ok) (time/Sleep (* 10 time/Millisecond))))
+      (when (not ok)
+        (.Errorf t "pending after the release: %d, want 0" (VM_GetFinalRefCount__I))))))
+
+(go/func TestVMGeteuidAndCDS
+  "TestVMGeteuidAndCDS: VM.geteuid is the process's effective user ID; CDS.isSingleThreadVM is false (no archive is
+dumped) and CDS.keepAlive keeps its object.\n"
+  [^{:tag (* testing/T)} t]
+  (when (!= (VM_Geteuid__J) (conv int64 (syscall/Geteuid)))
+    (.Errorf t "geteuid: %d, want %d" (VM_Geteuid__J) (syscall/Geteuid)))
+  (when (CDS_IsSingleThreadVM__Z)
+    (.Error t "isSingleThreadVM"))
+  (let [x (Str "kept")]
+    (CDS_KeepAlive_O__V x)
+    (.Lock cdsKeepMu)
+    (let [n (len cdsKeepAlive)
+          ^any last nil]
+      (when (> n 0)
+        (set! last (aget cdsKeepAlive (- n 1))))
+      (.Unlock cdsKeepMu)
+      (when (!= last (conv any x))
+        (.Error t "keepAlive: the object is not kept")))))

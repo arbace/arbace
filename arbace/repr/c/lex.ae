@@ -223,6 +223,7 @@
 (def ^:const F-LTCOLON 256)   ; the <:: rule (C++11)
 (def ^:const F-MODULES 512)   ; import <h>; and export import "h"; as header-name directives (-fmodules-ts)
 (def ^:const F-PEDANTIC 1024) ; cpp-read: -pedantic or -pedantic-errors, an identifier's characters C++23's (XID) alone, as libcpp's CPP_PEDANTIC
+(def ^:const F-NAMED 2048)    ; cpp-read-tail5: C++23's named-universal-character \N{...} in identifiers ([lex.universal.char], P2071R2)
 
 (def ^:const EOF -1)
 ;; cppScan's states
@@ -634,14 +635,30 @@
     ;; terminated" and ended the unit (the token check's known entries, class :unterminated-literal)
     :else (new-token s :OTHER)))
 
+(defn- named-ucn-length
+  "cpp-read-tail5: the length of C++23's named-universal-character at the offset, `\\N{` n-char-sequence `}` ([lex.universal.char]/1,
+  P2071R2), as an identifier takes it, 0 for none: its n-chars the characters a Unicode name or alias is spelled with alone (Unicode
+  4.8: A-Z, 0-9, space and hyphen-minus), at least one. libcpp's forms_identifier_p takes such a sequence whether or not it names a
+  character (no name: the error \"... is not a valid universal character\", the compiler proper's, arbace.repr.cpp.parse's
+  lexical-diags!, the sequence staying in the identifier); a sequence with another character can name none, so the backslash is a
+  token apart (GCC's warning \"treating it as separate tokens\"), as an empty or unterminated one is."
+  ^long [^Scanner s]
+  (if (and (cfeat? s F-NAMED) (= (rune s) 92) (= (peek-byte s 1) 78) (= (peek-byte s 2) 123))
+    (loop [k 3]
+      (let [c (peek-byte s k)]
+        (cond (or (and (>= c 65) (<= c 90)) (and (>= c 48) (<= c 57)) (= c 32) (= c 45)) (recur (inc k))
+              (and (= c 125) (> k 3)) (inc k)
+              :else 0)))
+    0))
+
 (defn- ucn-length
   "Arbace (CS50 (a)): the length of a universal character name at the offset (\\uXXXX, \\UXXXXXXXX,
-  6.4.3), which C allows in identifiers, 0 for none."
+  6.4.3), which C allows in identifiers, 0 for none; in C++23 a named-universal-character too (named-ucn-length)."
   ^long [^Scanner s]
   (if (and (= (rune s) 92) (or (= (peek-byte s 1) 117) (= (peek-byte s 1) 85)))
     (let [n (if (= (peek-byte s 1) 117) 4 8)]
       (if (every? #(hex-digit? (peek-byte s (+ 2 (long %)))) (range n)) (+ 2 n) 0))
-    0))
+    (named-ucn-length s)))
 
 (defn- skip-ucn [^Scanner s ^long n] (dotimes [_ n] (shift s)))
 

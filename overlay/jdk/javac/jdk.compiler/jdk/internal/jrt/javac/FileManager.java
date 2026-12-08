@@ -143,6 +143,145 @@ public class FileManager extends BaseFileManager {
     }
 
     /**
+     * java-small-1128 (T4241573, t05847): an entry of a jar or zip file on the source or class path, as javac's own
+     * file manager reads one through its zip file system (here java.util.zip.ZipFile, the world's since JC6b): its
+     * name and URI javac's ZipFileObject's (JAR(ENTRY), jar:file:JAR!/ENTRY), its path the jar's path and the entry below
+     * it (for its file name: isNameCompatible). Read only.
+     */
+    @ClientCodeWrapper.Trusted
+    public static final class JarObj extends ArbaceFileObject {
+        final File jar;
+        final String entry;
+        final String binaryName;
+        final Kind kind;
+
+        JarObj(BaseFileManager fm, File jar, String entry, Kind kind, String binaryName) {
+            super(fm, new File(jar.getAbsoluteFile(), entry).toPath().normalize());
+            this.jar = jar;
+            this.entry = entry;
+            this.binaryName = binaryName;
+            this.kind = kind;
+        }
+
+        @Override
+        protected String binaryName() {
+            return binaryName;
+        }
+
+        @Override
+        protected byte[] content() throws IOException {
+            try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(jar)) {
+                java.util.zip.ZipEntry e = z.getEntry(entry);
+                if (e == null) {
+                    throw new java.io.FileNotFoundException(jar + "(" + entry + ")");
+                }
+                try (InputStream in = z.getInputStream(e)) {
+                    return in.readAllBytes();
+                }
+            }
+        }
+
+        @Override
+        public String getName() {
+            return jar.getPath() + "(" + entry + ")";
+        }
+
+        @Override
+        public Kind getKind() {
+            return kind;
+        }
+
+        @Override
+        public URI toUri() {
+            return URI.create("jar:" + jar.getAbsoluteFile().toURI() + "!/" + entry);
+        }
+
+        @Override
+        public InputStream openInputStream() throws IOException {
+            return new java.io.ByteArrayInputStream(content());
+        }
+
+        @Override
+        public OutputStream openOutputStream() throws IOException {
+            throw new UnsupportedOperationException("a jar's entry is read only: " + this);
+        }
+
+        @Override
+        public Writer openWriter() throws IOException {
+            throw new UnsupportedOperationException("a jar's entry is read only: " + this);
+        }
+
+        @Override
+        public long getLastModified() {
+            try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(jar)) {
+                java.util.zip.ZipEntry e = z.getEntry(entry);
+                return e == null ? 0L : e.getTime();
+            } catch (IOException x) {
+                return 0L;
+            }
+        }
+
+        @Override
+        public boolean delete() {
+            return false;
+        }
+
+        @Override
+        public String toString() {
+            return getName();
+        }
+    }
+
+    /** Whether a path entry is a jar or zip file (javac's Locations: an archive by its file's being a regular file). */
+    static boolean isArchive(File r) {
+        String n = r.getName().toLowerCase(java.util.Locale.ROOT);
+        return r.isFile() && (n.endsWith(".jar") || n.endsWith(".zip"));
+    }
+
+    /** listDir for a jar's or zip's entries (java-small-1128), in the entries' name order. */
+    void listJar(File jar, String pkg, Set<JavaFileObject.Kind> kinds, boolean recurse, List<JavaFileObject> out) {
+        String dir = pkg.isEmpty() ? "" : pkg.replace('.', '/') + "/";
+        List<String> names = new ArrayList<>();
+        try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(jar)) {
+            java.util.Enumeration<? extends java.util.zip.ZipEntry> es = z.entries();
+            while (es.hasMoreElements()) {
+                java.util.zip.ZipEntry e = es.nextElement();
+                String n = e.getName();
+                if (e.isDirectory() || !n.startsWith(dir)) {
+                    continue;
+                }
+                String rest = n.substring(dir.length());
+                if (!recurse && rest.indexOf('/') >= 0) {
+                    continue;
+                }
+                names.add(n);
+            }
+        } catch (IOException x) {
+            return;
+        }
+        Collections.sort(names);
+        for (String n : names) {
+            for (JavaFileObject.Kind k : kinds) {
+                if (k != JavaFileObject.Kind.OTHER && n.endsWith(k.extension)) {
+                    String bn = n.substring(0, n.length() - k.extension.length()).replace('/', '.');
+                    out.add(new JarObj(this, jar, n, k, bn));
+                    break;
+                }
+            }
+        }
+    }
+
+    /** A jar's entry relative, or null (java-small-1128). */
+    JarObj findJar(File jar, String relative, JavaFileObject.Kind kind, String binaryName) {
+        try (java.util.zip.ZipFile z = new java.util.zip.ZipFile(jar)) {
+            java.util.zip.ZipEntry e = z.getEntry(relative);
+            return e == null || e.isDirectory() ? null : new JarObj(this, jar, relative, kind, binaryName);
+        } catch (IOException x) {
+            return null;
+        }
+    }
+
+    /**
      * A module's location: a system module, a module's patch, a module of the module source path
      * or a module's class output, one or more directories.
      */
@@ -388,24 +527,48 @@ public class FileManager extends BaseFileManager {
         return new DirLoader(dirs(location), ClassLoader.getSystemClassLoader());
     }
 
+    /**
+     * java-small-1128 (FileManagerGetServiceLoaderTest, t06334): jdk26u's JavacFileManager.getServiceLoader for a location
+     * that is not module-oriented, the service loaded through the location's class loader (the tool world's ServiceLoader
+     * finds its providers in the closed world's registry); a module-oriented location's needs a module layer, which the Go
+     * build has not (JavaFileManager's default, UnsupportedOperationException). javac's Module.addUses is left out: nothing
+     * is encapsulated in the closed world.
+     */
+    @Override
+    public <S> java.util.ServiceLoader<S> getServiceLoader(Location location, Class<S> service) throws IOException {
+        java.util.Objects.requireNonNull(location);
+        java.util.Objects.requireNonNull(service);
+        if (location.isModuleOrientedLocation()) {
+            throw new UnsupportedOperationException("a module-oriented location's service loader (no module layers)");
+        }
+        return java.util.ServiceLoader.load(service, getClassLoader(location));
+    }
+
     @Override
     public Iterable<JavaFileObject> list(Location location, String packageName, Set<JavaFileObject.Kind> kinds, boolean recurse) {
         List<JavaFileObject> out = new ArrayList<>();
         for (File r : dirs(location)) {
-            listDir(r, packageName, kinds, recurse, out);
+            if (isArchive(r)) {
+                listJar(r, packageName, kinds, recurse, out);
+            } else {
+                listDir(r, packageName, kinds, recurse, out);
+            }
         }
         return out;
     }
 
     @Override
     public String inferBinaryName(Location location, JavaFileObject file) {
-        return file instanceof Obj o ? o.binaryName : null;
+        return file instanceof Obj o ? o.binaryName : file instanceof JarObj j ? j.binaryName : null;
     }
 
     @Override
     public boolean isSameFile(FileObject a, FileObject b) {
         if (a instanceof Obj x && b instanceof Obj y) {
             return x.path.equals(y.path);
+        }
+        if (a instanceof JarObj x && b instanceof JarObj y) {
+            return x.jar.getAbsolutePath().equals(y.jar.getAbsolutePath()) && x.entry.equals(y.entry);
         }
         return a == b;
     }
@@ -467,8 +630,22 @@ public class FileManager extends BaseFileManager {
 
     @Override
     public JavaFileObject getJavaFileForInput(Location location, String className, JavaFileObject.Kind kind) {
-        File f = find(location, className.replace('.', '/') + kind.extension);
-        return f == null ? null : new Obj(this, f, kind, className);
+        String rel = className.replace('.', '/') + kind.extension;
+        // java-small-1128: the location's entries in order, a jar's among them
+        for (File r : dirs(location)) {
+            if (isArchive(r)) {
+                JarObj j = findJar(r, rel, kind, className);
+                if (j != null) {
+                    return j;
+                }
+            } else {
+                File f = new File(r, rel);
+                if (f.isFile()) {
+                    return new Obj(this, f, kind, className);
+                }
+            }
+        }
+        return null;
     }
 
     /**

@@ -40,9 +40,17 @@
  * platform logging bean, over java.util.logging's LoggingMXBean called directly (java.logging is in the world,
  * translated as java.base's: jdk26u's LoggingMXBeanAccess finds it by reflection only because java.management
  * may not read java.logging's module).
+ *
+ * java-small-1128 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-small-1128"): jdk26u's buffer pools' beans,
+ * getBufferPoolMXBeans and createBufferPoolMXBean, over the three pools of jdk26u's VM.getBufferPools (java.nio.Bits'
+ * "direct", FileChannelImpl's "mapped" and "mapped - 'non-volatile memory'"). Since java-world-1129 (the user's decision of
+ * 2026-11-29, "Build direct buffers", in place of JCS152 (a)) the pools are jdk26u's objects, jdk.internal.jrt.BufferPool
+ * (VM.BufferPool's members): the direct buffers' native memory counted by java.nio.Bits (JavaNioAccess's
+ * getDirectBufferPool), the mapped buffers' by FileChannelImpl (jrt's HostFileChannels), no sync mapping.
  */
 package sun.management;
 
+import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ClassLoadingMXBean;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.MemoryManagerMXBean;
@@ -140,6 +148,68 @@ public class ManagementFactoryHelper {
             names[i] = pools[i].getName();
         }
         return names;
+    }
+
+    // java-small-1128, java-world-1129: jdk26u's buffer pools (the header), made once, over jdk26u's VM.getBufferPools'
+    // three pools (VM.BufferPoolsHolder: jrt's VM is Go, its BufferPool jdk.internal.jrt's)
+    private static volatile List<BufferPoolMXBean> bufferPools;
+    public static List<BufferPoolMXBean> getBufferPoolMXBeans() {
+        if (bufferPools == null) {
+            synchronized (ManagementFactoryHelper.class) {
+                if (bufferPools == null) {
+                    List<BufferPoolMXBean> l = new ArrayList<>(3);
+                    l.add(createBufferPoolMXBean(jdk.internal.access.SharedSecrets.getJavaNioAccess().getDirectBufferPool()));
+                    l.add(createBufferPoolMXBean(sun.nio.ch.FileChannelImpl.getMappedBufferPool()));
+                    l.add(createBufferPoolMXBean(sun.nio.ch.FileChannelImpl.getSyncMappedBufferPool()));
+                    bufferPools = l;
+                }
+            }
+        }
+        return bufferPools;
+    }
+
+    private static final String BUFFER_POOL_MXBEAN_NAME = "java.nio:type=BufferPool";
+
+    /**
+     * Creates management interface for the given buffer pool.
+     */
+    private static BufferPoolMXBean
+        createBufferPoolMXBean(final jdk.internal.jrt.BufferPool pool)
+    {
+        return new BufferPoolMXBean() {
+            private volatile javax.management.ObjectName objname;  // created lazily
+            @Override
+            public javax.management.ObjectName getObjectName() {
+                javax.management.ObjectName result = objname;
+                if (result == null) {
+                    synchronized (this) {
+                        result = objname;
+                        if (result == null) {
+                            result = Util.newObjectName(BUFFER_POOL_MXBEAN_NAME +
+                                ",name=" + pool.getName());
+                            objname = result;
+                        }
+                    }
+                }
+                return result;
+            }
+            @Override
+            public String getName() {
+                return pool.getName();
+            }
+            @Override
+            public long getCount() {
+                return pool.getCount();
+            }
+            @Override
+            public long getTotalCapacity() {
+                return pool.getTotalCapacity();
+            }
+            @Override
+            public long getMemoryUsed() {
+                return pool.getMemoryUsed();
+            }
+        };
     }
 
     // JCS281 (b): jdk26u's getPlatformLoggingMXBean, java.util.logging always present

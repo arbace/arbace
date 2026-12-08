@@ -924,3 +924,66 @@ registerAsParallelCapable from no ClassLoader subclass refused, the assertion re
     (.ClearAssertionStatus__V l)
     (when (or (!= (len (.-classes (aget assertions l))) 0) (!= (len (.-packages (aget assertions l))) 0))
       (.Error t "clearAssertionStatus"))))
+
+(go/func TestSetAccessibleArray
+  "TestSetAccessibleArray: the static AccessibleObject.setAccessible(array, flag) sets every element's flag; a null
+array or element is NullPointerException, with flag true before any element is set (jdk26u's checking pass), with
+false after the elements before it.\n"
+  [^{:tag (* testing/T)} t]
+  (let [m1 (.GetMethod_String_Class1__Method testSquare_class (Str "get") nil)
+        m2 (.GetMethod_String_Class1__Method testSquare_class (Str "name") nil)
+        arr (fn ^{:tag (* RefArray)} [^{:tag (slice any)} xs]
+              (let [a (NewRefArray AccessibleObject_class (conv int32 (len xs)))]
+                (copy (.-A a) xs)
+                a))
+        set (fn ^string [^{:tag (* RefArray)} a ^bool flag]
+              (res (fn ^string [] (AccessibleObject_SetAccessible_AccessibleObject1_Z__V a flag) "ok")))
+        flags (fn ^string [] (+ (strconv/FormatBool (.IsAccessible__Z m1)) " " (strconv/FormatBool (.IsAccessible__Z m2))))]
+    (.SetAccessible_Z__V m1 false)
+    (.SetAccessible_Z__V m2 false)
+    (when (or (!= (set (arr (lit (slice any) m1 m2)) true) "ok") (!= (flags) "true true"))
+      (.Errorf t "set true: %s" (flags)))
+    (when (or (!= (set (arr (lit (slice any) m1 m2)) false) "ok") (!= (flags) "false false"))
+      (.Errorf t "set false: %s" (flags)))
+    (when (or (!= (set (arr (lit (slice any) m1 nil m2)) true) "!java.lang.NullPointerException") (!= (flags) "false false"))
+      (.Errorf t "a null element, true: none set (%s)" (flags)))
+    (.SetAccessible_Z__V m1 true)
+    (.SetAccessible_Z__V m2 true)
+    (when (or (!= (set (arr (lit (slice any) m1 nil m2)) false) "!java.lang.NullPointerException") (!= (flags) "false true"))
+      (.Errorf t "a null element, false: the first set (%s)" (flags)))
+    (when (!= (set nil true) "!java.lang.NullPointerException")
+      (.Error t "a null array"))))
+
+(go/func TestAllocateInstance
+  "TestAllocateInstance: jdk.internal.misc.Unsafe.allocateInstance (G4's A35, gson's UnsafeAllocator): a class with ClassInfo.Alloc
+gives its zero object, no constructor run (the constructor of testSquare checks its side), the class initialized first and once;
+InstantiationException (the class's name) for an abstract class, an interface, an array, a primitive type and a class without an
+allocation; NullPointerException for null; IllegalAccessException for java.lang.Class.\n"
+  [^{:tag (* testing/T)} t]
+  (let [info (.Info testSquare_class)
+        ^int inits 0
+        old (.-Init info)
+        alloc (fn ^string [^{:tag (* Class)} c]
+                (res (fn ^string []
+                       (.AllocateInstance_Class__O theUnsafe c)
+                       "ok")))]
+    (set! (.-Alloc info) (fn ^any [] (return (addr (lit testSquare :F_side 99.0)))))
+    (set! (.-Init info) (fn [] (inc! inits)))
+    (let [o (assert (* testSquare) (.AllocateInstance_Class__O theUnsafe testSquare_class))]
+      (when (!= inits 1)
+        (.Errorf t "the class initialized %d times for one allocation" inits))
+      (when (!= (.-F_side o) 99.0)
+        (.Errorf t "the object is not ClassInfo.Alloc's: side %v" (.-F_side o))))
+    (set! (.-Init info) old)
+    (set! (.-Alloc info) nil)
+    (let [cases (lit (slice string)
+                     (alloc testShape_class) "!java.lang.InstantiationException: test.Shape"
+                     (alloc Prim_int) "!java.lang.InstantiationException: int"
+                     (alloc objectArrayClass) "!java.lang.InstantiationException: [Ljava.lang.Object;"
+                     (alloc String_class) "!java.lang.InstantiationException: java.lang.String"
+                     (alloc testSquare_class) "!java.lang.InstantiationException: test.Square"
+                     (alloc nil) "!java.lang.NullPointerException"
+                     (alloc Class_class) "!java.lang.IllegalAccessException: Can not instantiate java.lang.Class")]
+      (for [i 0] (< i (len cases)) (set! i + 2)
+        (when (!= (aget cases i) (aget cases (+ i 1)))
+          (.Errorf t "allocateInstance case %d: got %q, want %q" (/ i 2) (aget cases i) (aget cases (+ i 1))))))))

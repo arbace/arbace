@@ -2,7 +2,8 @@
   "TableGen's language read and evaluated (doc/asm/AMD64-SURVEY.md §7.2, AXS4; doc/asm/AMD64.md, \"The table\"): the
   records of a `.td` file and its includes, as llvm-tblgen makes them (llvm-project 23.1.5, llvm/lib/TableGen/TGLexer.cpp,
   TGParser.cpp, Record.cpp and llvm/docs/TableGen/ProgRef.rst, Apache-2.0 WITH LLVM-exception: the language, written
-  again in Arbace; no llvm-tblgen runs). The generators of arbace.asm.amd64.gen read the records.
+  again in Arbace; no llvm-tblgen runs). The generators of arbace.asm.amd64.gen, arbace.asm.arm64.gen and
+  arbace.asm.riscv64.gen read the records.
 
   Evaluation is lazy: a record's field keeps its initializer and the scope it was written in (a class's template
   arguments, defvars, a multiclass's arguments and NAME, foreach's variables), and is evaluated when it is first read,
@@ -167,7 +168,7 @@
 (defn- kw? [p v] (at? p :id v))
 (defn- ident [p] (second (expect p :id nil)))
 
-(declare parse-value parse-type eat-field)
+(declare parse-value parse-type eat-field let-mode)
 
 (def ^:private type-kws #{"bit" "bits" "int" "string" "code" "dag" "list"})
 
@@ -316,12 +317,13 @@
             (eat p "}") out
             (eat p ";") (recur out)
             (kw? p "let") (do (adv p)
-                              (let [n (ident p)
+                              (let [m (let-mode p)
+                                    n (ident p)
                                     r (when (eat p "{") (let [r (parse-ranges p "}")] (expect p :punct "}") r))
                                     _ (expect p :punct "=")
                                     v (parse-value p)]
                                 (expect p :punct ";")
-                                (recur (conj out [:let n r v]))))
+                                (recur (conj out (if m [:let n r v nil m] [:let n r v])))))
             (kw? p "defvar") (do (adv p) (let [n (ident p) _ (expect p :punct "=") v (parse-value p)]
                                            (expect p :punct ";") (recur (conj out [:defvar n v]))))
             (or (kw? p "assert") (kw? p "dump"))
@@ -335,6 +337,13 @@
               (recur (conj out [:field t n v]))))))))
 
 (defn- eat-field [p] (when (kw? p "field") (adv p)))
+
+(defn- let-mode
+  "A let's mode before its field's name: `let append NAME` and `let prepend NAME` (TGParser's ParseLetMode: the words are
+  contextual, a field may be named append), :append, :prepend or nil."
+  [p]
+  (when (and (or (kw? p "append") (kw? p "prepend")) (= :id (first (peek2 p))))
+    (keyword (second (adv p)))))
 
 (declare parse-stmt)
 
@@ -375,11 +384,12 @@
                          body (if (eat p "{") (loop [out []] (if (eat p "}") out (recur (into out (parse-stmt p))))) (do (expect p :punct ";") []))]
                      [[:multiclass n ta su body]])
       "let" (let [ls (loop [out []]
-                       (let [n (ident p)
+                       (let [m (let-mode p)
+                             n (ident p)
                              r (when (eat p "{") (let [r (parse-ranges p "}")] (expect p :punct "}") r))
                              _ (expect p :punct "=")
                              x (parse-value p)
-                             out (conj out [n r x])]
+                             out (conj out [n r x m])]
                          (if (eat p ",") (recur out) out)))]
               (when-not (kw? p "in") (perr p "expected in"))
               (adv p)
@@ -476,6 +486,14 @@
         (or (bits? a) (bits? b)) (= (as-int a) (as-int b))
         :else (= a b)))
 
+(defn- hidden?
+  "Whether the field `n` was not yet declared where an expression of `scope` was written: a scope's :hide holds the fields
+  a class or def declares in its body that none of its superclasses declares, which its superclasses' arguments cannot
+  name (TGParser resolves an identifier when it parses it: `class C : B<(ins rnum:$rnum)> { bits<4> rnum; }` names the
+  def rnum, not the field)."
+  [^String n scope]
+  (loop [s scope] (when s (or (let [h (:hide s)] (or (= h :all) (contains? h n))) (recur (:up s))))))
+
 (defn- lookup
   [^String n scope rec]
   (loop [s scope]
@@ -484,14 +502,14 @@
         (force* e rec)
         (recur (:up s)))
       (cond
-        (and rec (contains? (rec-fields rec) n)) (fv rec n)
+        (and rec (contains? (rec-fields rec) n) (not (hidden? n scope))) (fv rec n)
         (and rec (= n "NAME")) (rec-name rec)
         (.containsKey ^HashMap (:gvars *w*) n) (.get ^HashMap (:gvars *w*) n)
         :else (or (lookup-def n) (fail (str "unknown identifier " n)))))))
 
 (defn- resolvable? [^String n scope rec]
   (or (loop [s scope] (when s (or (contains? (:vars s) n) (recur (:up s)))))
-      (and rec (or (contains? (rec-fields rec) n) (= n "NAME")))
+      (and rec (or (and (contains? (rec-fields rec) n) (not (hidden? n scope))) (= n "NAME")))
       (.containsKey ^HashMap (:gvars *w*) n)
       (some? (lookup-def n))))
 
@@ -578,6 +596,10 @@
       "range" (let [xs (mapv e args)]
                 (cond (and (= 1 (count xs)) (vector? (first xs))) (vec (range (count (first xs))))
                       (= 1 (count xs)) (vec (range (as-int (first xs))))
+                      ;; !range(START, END, STEP) (RISC-V's vector register groups: !range(0, 32, 2))
+                      (= 3 (count xs)) (let [st (as-int (nth xs 2))]
+                                         (when (zero? st) (fail "!range: a step of 0"))
+                                         (vec (range (as-int (first xs)) (as-int (second xs)) st)))
                       :else (vec (range (as-int (first xs)) (as-int (second xs))))))
       "foreach" (let [[v l x] args n (second v) seq (e l)
                       f (fn [it] (ev x {:vars {n {:v it}} :up scope} rec))]
@@ -648,14 +670,32 @@
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; records
 
+(declare entry-value)
+
+(defn- concat-entry
+  "An append or prepend entry's value: [MODE OLD NEW] of a field of type `t`."
+  [t [mode old new] rec]
+  (let [a (entry-value old rec)
+        b (coerce t (force* new rec))]
+    (if (= a unset)
+      b
+      (let [[x y] (if (= mode :append) [a b] [b a])]
+        (case (first t)
+          :list (vec (concat x y))
+          :string (str (vstr x) (vstr y))
+          :dag (Dag. (dag-op x) nil (into (dag-args x) (dag-args y)))
+          (fail (str "Cannot " (name mode) " to a field of type " (pr-str t))))))))
+
 (defn- entry-value [e rec]
-  (if (contains? e :sl)
+  (cond
+    (contains? e :cat) (concat-entry (:t e) (:cat e) rec)
+    (contains? e :sl)
     (let [base (bits-of (->bits (entry-value (:base e) rec) (second (:t e))))]
       (Bits. (reduce (fn [bs [ps se]]
                        (let [v (bits-of (->bits (force* se rec) (count ps)))]
                          (reduce (fn [bs [k p]] (assoc bs p (nth v (- (count ps) 1 k)))) bs (map-indexed vector ps))))
                      base (:sl e))))
-    (force* e rec)))
+    :else (force* e rec)))
 
 (def ^:private busy ::busy)
 
@@ -679,10 +719,17 @@
   [fields n ranges e scope]
   (let [old (get fields n)
         t (or (:t old) (:t e))]
-    (if ranges
+    (cond
+      ;; `let append` / `let prepend` (TGParser::SetValue's LetMode): the current entry concatenated with the new one,
+      ;; !listconcat, !strconcat or !con by the field's type, the new one alone when the current value is unset
+      (:mode e)
+      (do (when ranges (fail (str "Cannot use append/prepend with bit range: " n)))
+          (assoc fields n {:t t :cat [(:mode e) (or old {:v unset}) (dissoc e :mode)]}))
+      ranges
       (let [ps (slice-positions ranges scope nil)
             base (if (contains? old :sl) old {:t t :base (or old {:v unset}) :sl []})]
         (assoc fields n (update base :sl conj [ps e])))
+      :else
       (assoc fields n (cond (= t (:t e)) e
                             (contains? e :v) {:t t :v (coerce t (:v e))}
                             :else (assoc e :t t))))))
@@ -695,14 +742,16 @@
         nm (into {} named)
         scope (reduce (fn [s [i [t n d]]]
                         (let [e (or (get pos i) (get nm n)
-                                    (when d {:e d :s s})
+                                    ;; a default is parsed with the template arguments, before any field
+                                    (when d {:e d :s (assoc s :hide :all)})
                                     {:v unset})]
                           {:vars (assoc (:vars s) n (assoc e :t t)) :up nil}))
                       {:vars {} :up nil}
                       (map-indexed vector targs))
+        sscope (if-let [h (:hide cls)] (assoc scope :hide h) scope)
         [fields supers] (reduce (fn [acc [sc spos snamed]]
-                                  (class-fields acc sc (mapv (fn [a] {:e a :s scope}) spos)
-                                                (mapv (fn [[n a]] [n {:e a :s scope}]) snamed)))
+                                  (class-fields acc sc (mapv (fn [a] {:e a :s sscope}) spos)
+                                                (mapv (fn [[n a]] [n {:e a :s sscope}]) snamed)))
                                 [fields supers] cs)
         ;; the let stack around the class's definition, after its superclasses, before its body (ParseObjectBody's
         ;; ApplyLetStack: a class's record takes it as a def's does)
@@ -711,7 +760,7 @@
                              (case (first item)
                                :field (let [[_ t n v ce] item]
                                         [(assoc fields n (or ce (if v {:t t :e v :s s} {:t t :v unset}))) s])
-                               :let (let [[_ n r v ce] item] [(set-field fields n r (or ce {:e v :s s}) s) s])
+                               :let (let [[_ n r v ce m] item] [(set-field fields n r (or ce (cond-> {:e v :s s} m (assoc :mode m))) s) s])
                                :defvar (let [[_ n v] item] [fields {:vars (assoc (:vars s) n {:e v :s s}) :up nil}])))
                            [fields scope] body)]
     [fields (into (conj supers c) (:all-supers cls))]))
@@ -733,9 +782,19 @@
     :field (let [[_ t n v] item
                  c (if v (const-value v) unset)]
              (if (= c ::none) item [:field t n v {:t t :v (coerce t c)}]))
-    :let (let [[_ n r v] item c (const-value v)]
-           (if (or r (= c ::none)) item [:let n r v {:v c}]))
+    :let (let [[_ n r v _ m] item c (const-value v)]
+           (if (or r m (= c ::none)) item [:let n r v {:v c}]))
     item))
+
+(defn- body-fields
+  "The fields a body declares (`bits<4> rnum;`)."
+  [body]
+  (vec (for [item body :when (= :field (first item))] (nth item 2))))
+
+(defn- supers-fields
+  "The fields the classes of a superclass list declare, with theirs."
+  [su]
+  (reduce (fn [s [c]] (into s (:all-fields (.get ^HashMap (:classes *w*) c)))) #{} su))
 
 (defn- next-id ^long [] (let [^longs c (:counter *w*)] (aset c 0 (inc (aget c 0))) (aget c 0)))
 
@@ -756,6 +815,19 @@
 (defn- apply-frames [fields frames]
   (reduce (fn [f [n r e s]] (set-field f n r e s)) fields frames))
 
+(defn- dropped-supers
+  "The superclasses of a def of `supers` (and of the defm levels around it) when one of them is a dropped class, else nil."
+  [supers]
+  (when (seq (:drop *w*))
+    (let [^HashMap cs (:classes *w*)
+          add (fn [s [c]] (into (conj s c) (:all-supers (.get cs c))))
+          sups (reduce add #{} supers)
+          lvls *levels*
+          sups (reduce (fn [s i] (reduce add s (:supers (nth lvls i)))) sups (range (dec (count lvls)) 0 -1))]
+      (when (some sups (:drop *w*)) sups))))
+
+(declare complete-def*)
+
 (defn- complete-def
   "A record named `n` (nil: anonymous) of `supers` and `body` written in `scope`, the let levels around it applied in
   TGParser's order: the superclasses, the let stack the def was written in (ParseObjectBody's ApplyLetStack, before the
@@ -763,15 +835,26 @@
   around that defm (its ApplyLetStack). A level of a multiclass's base (`multiclass M : B`) takes no let of the level
   around it: AddSubMultiClass resolves B's records into M's without ApplyLetStack."
   [n supers body scope]
-  (let [acc (reduce (fn [acc [sc spos snamed]]
-                      (class-fields acc sc (mapv (fn [a] {:e a :s scope}) spos) (mapv (fn [[nm a]] [nm {:e a :s scope}]) snamed)))
+  (if-let [sups (dropped-supers supers)]
+    ;; a dropped class's record: its name and classes alone, its fields never made (RISC-V's vector pseudos: most of
+    ;; RISCV.td's records)
+    (let [id (next-id)] (register (Rec. (or n (str "anonymous_" id)) id {} sups (HashMap.) (nil? n))))
+    (complete-def* n supers body scope)))
+
+(defn- complete-def*
+  [n supers body scope]
+  (let [own (body-fields body)
+        hide (when (seq own) (not-empty (set (remove (supers-fields supers) own))))
+        sscope (if hide {:vars {} :up scope :hide hide} scope)
+        acc (reduce (fn [acc [sc spos snamed]]
+                      (class-fields acc sc (mapv (fn [a] {:e a :s sscope}) spos) (mapv (fn [[nm a]] [nm {:e a :s sscope}]) snamed)))
                     [{} #{}] supers)
         lvls *levels*
         acc [(apply-frames (first acc) (:frames (peek lvls))) (second acc)]
         [fields s] (reduce (fn [[fields s] item]
                              (case (first item)
                                :field (let [[_ t nm v] item] [(assoc fields nm (if v {:t t :e v :s s} {:t t :v unset})) s])
-                               :let (let [[_ nm r v] item] [(set-field fields nm r {:e v :s s} s) s])
+                               :let (let [[_ nm r v _ m] item] [(set-field fields nm r (cond-> {:e v :s s} m (assoc :mode m)) s) s])
                                :defvar (let [[_ nm v] item] [fields {:vars (assoc (:vars s) nm {:e v :s s}) :up s}])))
                            [(first acc) scope] body)
         [fields sups] (reduce (fn [[fields sups] i]
@@ -834,10 +917,14 @@
   (case (first st)
     :include (do (load-file* (second st)) scope)
     :class (let [[_ n ta su body] st
-                 all (reduce (fn [s [c]] (into (conj s c) (:all-supers (.get ^HashMap (:classes *w*) c)))) #{} su)]
-             (when-not (every? #(.get ^HashMap (:classes *w*) (first %)) su)
-               (fail (str "class " n ": unknown superclass in " (pr-str (map first su)))))
+                 all (reduce (fn [s [c]] (into (conj s c) (:all-supers (.get ^HashMap (:classes *w*) c)))) #{} su)
+                 _ (when-not (every? #(.get ^HashMap (:classes *w*) (first %)) su)
+                     (fail (str "class " n ": unknown superclass in " (pr-str (map first su)))))
+                 inherited (supers-fields su)
+                 own (body-fields body)]
              (.put ^HashMap (:classes *w*) n {:targs ta :supers su :body (mapv const-item body) :all-supers all
+                                              :all-fields (into inherited own)
+                                              :hide (not-empty (set (remove inherited own)))
                                               :frames (vec (mapcat :frames *levels*))})
              scope)
     :def (let [[_ n su body] st] (complete-def (def-name n scope) su body scope) scope)
@@ -867,7 +954,7 @@
                   (.put ^HashMap (:mcs *w*) n {:targs ta :body body :frames (vec (mapcat :frames *levels*))})
                   scope)
     :let (let [[_ ls body] st]
-           (binding [*levels* (push-frames (mapv (fn [[n r x]] [n r {:e x :s scope} scope]) ls))]
+           (binding [*levels* (push-frames (mapv (fn [[n r x m]] [n r (cond-> {:e x :s scope} m (assoc :mode m)) scope]) ls))]
              (exec-stmts body scope))
            scope)
     :foreach (let [[_ n it body] st]

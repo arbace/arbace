@@ -232,6 +232,11 @@ Java forms files and a jrt manifest:
    its Java declaration (supertypes, the members jrt implements, with descriptors and
    modifiers). j2g enters these as declarations and checks every use against them.
 
+A Java forms file without an `in-ns` holds classes of Java's unnamed package (repr/java writes a unit without a package
+declaration so): its imports are entered in the namespace `arbace.j2g.unnamed-package` and its top-level classes get
+`:package ""`, named by their simple names (`arbace.j2g.world/unnamed-package`, 2026-11-30; until then such a file was
+dropped without a word: the Ghidra demo's `AntlrGradle` driver, "root class not found").
+
 j2g enters all classes into one class environment (classes/SPEC.md §9.2: the compilation set,
 then sources), runs the analyzer over every class body (`resolve-members!`, `analyze-class!`,
 `add-bridges!`, as `arbace.classes.compiler` did before emitting, on `arbace-for-java-26` since
@@ -249,6 +254,39 @@ questions as data. With it j2g loads no class, reflects on none and writes no cl
 (javac's accessors are the analyzer's data); a class neither in the forms nor in the edge does
 not exist. `--jvm-reflection` asks the JVM instead. j2g first advances the runtime's id counter
 to a fixed value (`id-floor`), so that its output depends on its inputs alone.
+
+**As built: the own recorder** (2026-11-30, the user's decision of 2026-11-29, "j2g's edge without the JVM"). The edge is
+recorded without the JVM. Every j2g run with the edge writes what it asked of it, `OUT/edge-asked.edn` (`edge/asked-text`):
+the classes `arbace.classes.env` was asked where a recording run loads a class (`load-class`, `known?`, `reflected`,
+`info`; never one compiled from source) with the facets asked (`env/*asked*`), and j2g's own questions (`edge/*asked*`:
+`:exists`, `:unexported`, `:cut`, `:member-types`, and for `:method-order` the overloads asked). `test/j2g/edge_own.ae`
+(`j2g.edge-own`, on the tools' host) answers them from the platform's class files (jdk/javac/platform.sha256's, `bin/javac-vendor
+platform`) as `--record-edge` answers them from the frozen JVM's reflection: a class's `:info`, `:generics` and facets are A8c's
+declarations (`arbace.j2g.outside`'s `info-data`, `generics-data`, `facets-data`, read by `arbace.repr.java.classfile`), with what
+reflection takes from a class file beside them read by the recorder (the methods' declaration annotations as ASM's visitor gave
+them to `arbace.classes.jvm`, visible then invisible, the parameters' likewise; the fields' Deprecated and Synthetic bits ASM adds
+to their flags; NestHost) and what HotSpot adds at a class's load (jfrEventClassTransformer.cpp: a concrete subclass of
+jdk.internal.event.Event or jdk.jfr.Event declaring none of them gains public synthetic `begin`, `end`, `commit`, `isEnabled`,
+`shouldCommit`); `:cut` the class file's public members in the member tables' order (`Class.toString`'s spelling of the
+types), a constant only where `Field.get` may read it (a public class of an exported package); `:member-types` `getMethods`',
+`getFields`' and `getConstructors`' types over the class files' hierarchy; `:unexported` the modules' `module-info.class`
+(Module's unqualified exports, ModulePackages); `:exists` a class file of the platform. Kept recorded, taken from
+jdk/edge.edn: HotSpot's order of `getDeclaredMethods`, in no class file (`:method-order`, and the methods of a class whose
+recorded order is not the sorted one, a class of the JDK's CDS archive), and the answers about the frozen jar's Arbace classes
+(`:exists` of `arbace.*`, `:cut` and `:member-types` of `arbace/lang/XMLHandler`: the jar is pinned, so the JVM's answer cannot
+change; the checkout's sources define 71 asked classes the jar lacked, `Compiler$CF$*`, `CInterp`, `GoInterp`, `SchemeInterp`,
+which the recorder counts apart and answers as the jar does); the recorder checks they cover what the runs asked (a name the class
+declares has its recorded order, whose lists are the class file's declared methods; every member of an ordered class; a recorded
+answer for each Arbace class asked of `:cut` and `:member-types`) and reports a problem otherwise. `bin/j2g-edge verify` (the essential step `j2g-edge`, on
+`:gate` and `:stage0`) records the questions of the gate build's two runs (`KEY20/amd64/j2g/edge-asked.edn`,
+`KEY20/amd64/j2g-tests/edge-asked.edn`, which `bin/arbace-go`'s gate build keeps) and compares the record with jdk/edge.edn byte
+for byte, then its negative control (jdk/edge.edn with a class's flags and an `:exists` answer changed must differ); `update`
+writes the record. The frozen JVM's record is the oracle tier's (`bin/j2g-edge verify --jvm`, `update --jvm`: the step
+`j2g-edge-jvm`, `:phase :oracle`), which re-records the kept orders. A question no recorded order covers (a new CDS-archived
+class with overloads j2g has not asked before) is found only by it. Since the same day javac's edge too (`jdk/javac/edge.edn`, doc/classes/JAVA-FRONTEND-SURVEY.md,
+"As built: javac's edge on the own recorder"): javac's tool build's run writes its questions of both edges, which
+`javac-record` answers, the kept answers taken from both, less `jdk/edge.edn` (`subtract-edge`); `bin/javac-vendor edge`,
+`edge-verify`, `convert` and `verify` record it so, `edge --jvm` and the oracle tier's `javac-edge-jvm` on the frozen JVM.
 
 **The run** has four phases, each timed in `report.edn`'s `:times` (with the translation's and
 the writing's steps in `:steps`): the load (reading, entering and analyzing every class: the
@@ -568,7 +606,22 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
 
 - **Cut classes.** A class literal of a class outside the world (`Thread.State` in a switch
   map) is a class registered by name in the package's `j2g_cut.go`, with no members and no
-  instances; `instance?` of it is false (`(jrt/J2g_Discard x)`, which evaluates `x`).
+  instances; `instance?` of it is false (`(jrt/J2g_Discard x)`, which evaluates `x`). An
+  interface outside the world (declared, A8) is the exception (A32-edt, 2026-12-06: Ghidra's
+  `GhidraSwingTimer`, an `ActionListener` of a java.desktop subset without it): a class of the
+  world may implement it, so `instance?` of it is its cut Class object's `isInstance`, a cast to
+  it that object's `cast` (`code/outside-interface?`), and the implementer's `Interfaces` list it
+  (below), so that both, and `Class.isInstance`/`isAssignableFrom`, answer as the JVM. So is an
+  array of such an interface (review-1206, `code/outside-interface-array?`): `instance?` and a cast
+  of `ActionListener[]` are the array tests with the cut Class object as the component class (its
+  `ArrayClass`), true for a `Ticks[]` by the JVM's covariance. A cut interface's `Interfaces` name
+  its superinterfaces outside the world as cut classes too (`out/cut-closure` puts them among the
+  cuts once, before jrt's `j2g_cut.go` is written), so `MouseListener.class.isAssignableFrom(
+  MouseInputListener.class)` holds and its `getInterfaces()` is the JDK's. A superinterface whose Go
+  name another cut of its package has (since branch `n3-fixes-1206`: `javax.print.attribute.AttributeSet`
+  beside `javax.swing.text.AttributeSet`, both `AttributeSet_class` in jrt) is left out, the cuts taken
+  in order and the first kept, as a `--program`'s cut candidate is (§10.6): the cut interface stands for
+  that one's own superinterfaces, as before review-1206.
 - **Reflected marker interfaces.** A JDK interface without Java forms and without methods
   (`RandomAccess` and similar markers) that translated classes implement is declared from
   reflection: its marker and class, no code, so that `instance?` works. Interfaces with methods
@@ -583,7 +636,11 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   whose classes are all outside the world is dropped (nothing can throw them); a superinterface
   outside the world stands for its own superinterfaces in the class's `Interfaces` (JDK 21's
   `SequencedCollection` between `List` and `Collection`, before step 5's phase 2B translated
-  it).
+  it); since A32-edt it is listed there too, as its cut Class object, when the class's package
+  can name it (`out/cut-type-expr`); since review-1206 alone, as the JVM's `getInterfaces()`
+  lists the direct superinterfaces (acea73807 had listed its outside superinterfaces after it,
+  flattened, since the cut class listed only those of the world), its own superinterfaces in its
+  cut class's `Interfaces` (above). One the package cannot name still stands for its own.
 - **The REPL's cut classes and absent members** (amendment M3, accepted 2026-10-09). With
   `--program` (§10.6), j2g reads the embedded namespaces' sources (§10.3), collects the class
   names their forms mention (qualified symbols and their namespaces, import lists, metadata), and
@@ -686,6 +743,27 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   alone, not every member (`--own-roots all`, the default, keeps the REPL's world of §10.6). `--analyze-only` with
   `--resources` reports the same (`:services`, `:metadata-roots`, `:reflective-sites`, `:meta-roots` with the
   root keys), the day's light proof.
+
+  **A root initializer is its class's initialization** (2026-12-06, branch `j2g-clinit-1206`: the Ghidra demo's G4
+  judged run, its 6 exports equal to the JDK's but 17 extension points "not of interest": ElfAnalyzer, MapLoader,
+  PeLoader and the others, rooted by A28's `--roots-by` rule, threw in their initialization, which Ghidra's
+  ClassSearcher drops with every `LinkageError`). Every root spec gives its class's `<clinit>` key (`root-keys`), and
+  so do the rule's (A28: `CLASS#<init>()V` and the initializer; the `{:names-in ...}` rule's `CLASS#<clinit>()V`), the
+  reflective roots of main's lists and the stand-ins' roots. Reach had reached that key alone; the class's Go
+  `C_clinit` (`decls/init-forms`) runs its superclass's `Init` first and its superinterfaces' that declare a default
+  method, so the superclass's own `C_clinit`, unreached, was the stub `J2g_NotTranslated "p.Super.<clinit>"`
+  (`ghidra.app.analyzers.AbstractBinaryFormatAnalyzer`, `ghidra.app.util.opinion.AbstractProgramWrapperLoader`,
+  `AbstractPeDebugLoader`: abstract classes with no static initializer of their own, whose superclass has one). Now
+  reach (`reach-st`) reaches any `<clinit>` key as the class's initialization (`init-st`, which `new`, a static call
+  and a static field's access already used): JLS 12.4.2, the superclass chain's initializers and those of the
+  superinterfaces that declare a default method, then the class's own; an interface implemented without a default
+  method is not initialized with its implementor (JLS 12.4.1). A class kept only as a type, which no reached code and
+  no root initializes, keeps its stub (nothing can run it but `Class.forName(name, true, ...)` of a name no root
+  covers). Unit test: `bin/j2g-unit`'s `test-clinit-chain` (the fixture test/j2g/unit/clinit: a rule's ElfThing below
+  the abstract AbstractFormat, no static initializer, below Base; DeepThing below two abstract levels; IfaceThing with
+  WithDefault, an interface with a default method, and NoDefault, one without; each superclass's `C_clinit` code, not
+  the stub, WithDefault's reached and NoDefault's not; the controls: OnlyType, kept only as a field's type, a stub, and
+  without the rule's roots AbstractFormat's unreached; on 5838bac15 three of its checks fail).
 - **Refusals, stubbed or dropped** (GH6 (iv), item A7 of the G1 plan). A program class j2g refuses (its header,
   members or analysis fail: a type outside the world and the edge, such as java.desktop's) never fails the build:
   as before (JCS69 (b)) it is not translated and its uses are operation-level stubs, and since A7 the stub's
@@ -694,6 +772,25 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   method of another class needs it (its operations there throw), `:dropped [[class cause]]`, nothing translated
   needs it (`meta/refusals` over reach's `:unavailable`). Under `--own-roots entry` an unreached refused class is
   dropped; under the REPL's world every class is rooted, and a class only the roots name is dropped too.
+- **A method refused alone** (j2g-method-refuse-1201, 2026-12-01: the Ghidra demo's ANTLR job, StringTemplate 4's
+  `org.stringtemplate.v4.ST` refused whole for its `inspect()`'s `new STViz(...)`, a Swing class whose members did not
+  resolve, so that every use of ST threw). A method (not a constructor, initializer or field initializer) whose body's
+  analysis fails with a message naming a class whose header or members failed to resolve in its round (JCS69 (b)'s
+  causes, by `world/named-cause`, the whole name, internal or binary; not `world/related-classes`' fallback) is refused
+  alone: `arbace.classes.analyze/*method-refusal*`, which j2g binds to `world/method-refusal` (the interpreter leaves it
+  nil: unchanged), records it in its class's state, `:refused-methods {[name desc] why}`, and the rest of the class is
+  analyzed; the local and anonymous classes its body declared and left unfinished fail with it (`:analysis-failed`;
+  only the refused body creates them). Its Go body is `panic(jrt.J2g_Missing[any]("method p.C.m(desc) was refused by
+  j2g: WHY"))`, the same UnsupportedOperationException `j2g: ...` a refused class's uses throw (`decls/refused-method-why`);
+  reach notes it unavailable (`method refused: WHY`); the world, `report.edn` and `--analyze-only`'s report list them,
+  `:refused-methods [[class name desc why] ...]` sorted (printed `j2g: method refused C.m(desc): WHY` by
+  `--analyze-only`). Every other failure (a header, a field, a supertype, a constructor, a message naming no unresolved
+  class, a class absent from the world entirely, `Unable to resolve class`) refuses the class as before. Each round's
+  unresolved classes are taken once its classes resolved, so the outcome does not depend on the first round's analysis
+  running beside the second round's resolution, and J2G_JOBS's byte-identity holds. The runtime's and javac's builds
+  have no header or members failure, so their translations do not change. Unit tests: `bin/j2g-unit`'s
+  `test-refuse-method` (the fixture test/j2g/unit/refusemethod: Tpl's inspect and viewer refused alone, the controls
+  Holds, a constructor, and Typo, a failure naming no class, refused whole).
 - **Declarations outside the world** (A8 and A8b of the G1 plan, the user's decision of round 48, 2026-11-16; built on
   branch `ghidra-a8`: `arbace.j2g.outside`). `--outside-platform DIR` (the platform's exploded modules, `bin/repr-java
   platform-dir`) and `--outside-classes DIR=ORIGIN` (a directory of class files: a binary jar on javac's class path
@@ -713,7 +810,21 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   world: declarations only, from SOURCE` (`java.desktop (the platform)`, `org.example:toyext:1.0`): the program's
   semantics where its code runs, a loud failure where it would need the class. A member of a translated class whose
   descriptor names such a class exists in Go, the type Go's `any` (`m/member-desc?`, `m/member-mdesc?`: a world method
-  taking the outside interface, called with a world object implementing it, is no stub); a value of the class, a cast
+  taking the outside interface, called with a world object implementing it, is no stub); a translated interface's Go
+  type lists such methods too (`m/member-in-world?`, as `m/vmethods` gives them to its implementing classes, adapters
+  and dynamic classes and `code/missing-reason` to its callers; until 2026-12-01 it took `m/mdesc-in-world?` and left
+  them out: the Ghidra demo's sleighcompile, `DockingActionIf.createButton()` and its callers' Go "has no field or
+  method"), and `Object`'s methods on a value of such a class, Go's `any`, are jrt's helpers (§5.8; `c.getClass()` on
+  a `java.awt.Component` was a method call on `any`), and so are a world class's methods on such a value through the
+  source's upcast, its receiver converted to the owner's Go type, unchecked (`jrt.As`; `code/invoke-val`; since 2026-12-05,
+  A32's beans sample: java.awt.Component's `((AWTEvent) e).copyPrivateDataInto(...)` on a `MouseWheelEvent` was a method
+  call on `any`; test/j2g/unit.ae's `test-outside-receiver`), and an anonymous or local class's captured local of such a class
+  is a field of its struct, `any` (`decls/extra-fields` by `m/member-desc?`, as its constructor sets it); an inner
+  class of a class not in the world (refused, as a `JPanel`'s) has neither `this$0` nor a constructor (its real
+  descriptor names the outer class), so reading that enclosing instance and creating such a class are `J2g_Missing`
+  (`code/missing-reason`'s `:this-path`, `:outer-param-path` and `:new` by the real descriptor), and a `super(...)` of
+  jrt's hand-written class whose struct has no such `Ctor` method (`ReentrantReadWriteLock`) is one too, as `dyn`'s
+  constructors ask (2026-12-01); a value of the class, a cast
   to it and an array of it stay stubs, and a catch of it catches nothing (no instance of it exists). The reflection
   tables (dyncf's, dyn's) still list only members whose descriptors are in the world. A constant of such a class is folded
   as javac folds it; an annotation of such a type is left out at run time, as AnnotationParser skips a type it cannot
@@ -738,13 +849,29 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   world's questions; such a class keeps the edge's answers, is not outside and is not reported. (3) **The world's
   variants completed** (`outside/completion`, `analyze/*completion*`): a world class that is a platform class outside
   java.base (a jrt variant: `java.awt.Color`, which jrt cut of `Paint` and of its `ColorSpace` members) takes from
-  the platform's class the interfaces the world has not and that are declared outside (Color implements
-  `java.awt.Paint`, so `Graphics2D.setPaint(Color)` resolves) and its public and protected methods, neither
-  abstract, synthetic nor bridges, that it neither has nor inherits concretely and whose descriptors' classes exist
+  the platform's class the interfaces it lacks, declared outside (Color implements `java.awt.Paint`, so
+  `Graphics2D.setPaint(Color)` resolves) or, since 2026-12-06 (branch `j2g-paint-1206`), the world's own (a program
+  that puts `java.awt.Paint` in the world, the Ghidra demo's G4 by A32's java.desktop subset, keeps jrt's Color:
+  `test-outside-completion-world`); since branch `j2g-paint2-1206` each interface keeps the type arguments of the
+  platform's Signature attribute (a variant that cut `PwOrdered<PwLevel>` but kept `order(PwLevel)` takes
+  `PwOrdered<PwLevel>`, so the analysis makes the `order(Object)` bridge, the platform's own bridge being left out with
+  the synthetic methods), a type argument naming a type variable the variant lacks or a class that does not exist
+  refusing the class ("A8c: the platform's C implements I with type arguments naming ..."), and the class's interfaces
+  take the platform's declared order, then the variant's own the platform has not, but those the platform's interfaces
+  extend, transitively (since branch `n3-fixes-1206`: the variant's stand-in for an interface it cut, Color's
+  `Transparency` for `Paint`, is dropped once that interface is back), so that they are the direct interfaces alone, as
+  `getInterfaces()` lists them (Color: `Paint`, `Serializable`, the JDK's; `Transparency` reached through `Paint`). It
+  takes too its public and protected methods, neither
+  abstract, synthetic nor bridges, that it neither has nor inherits concretely through the supertypes it declares (a
+  default of an interface the completion added is not inherited so: the platform's override of it is an outside member,
+  never the default run in its place; since `n3-fixes-1206` neither is one the completion added to a supertype, a
+  completed superclass's: `analyze/completion-supertypes` walks the supertypes leaving each class's completed
+  interfaces out) and whose descriptors' classes exist
   (`getComponents(ColorSpace, float[])`, `getColorSpace()`, `createContext(...)`): derived `:outside-member` methods,
   whose Go bodies return `J2g_Missing`'s value, `method C.m(D) is outside the closed world: the world's C lacks it;
   declarations only, from java.desktop (the platform)` (`decls/outside-member-reason`). Constructors and fields are
-  left out, and an interface is never completed (a method there would be every world implementor's). (4) **A file's
+  left out, and an interface is never completed, of methods or interfaces (a method there, or a superinterface's
+  abstract one, would be every world implementor's). (4) **A file's
   own imports** (`analyze/file-import`, the unit's `:file-imports`, j2g's world): the files of a package share
   one namespace, whose imports were the union of theirs, the last file's winning a simple name two files import
   (Ghidra's `ghidra.util`: DateUtils' `java.util.function.Predicate` over AddressRangeIterators' commons-collections4
@@ -754,6 +881,86 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   the completion Paints is refused, with the edge alone Guarded, Watcher and Handler, a world class's member never
   names a java.base outside class, jdk.internal is not declared, without the file's imports Supplier is the
   namespace's).
+- **Pruning before the analysis** (A30 of the Ghidra demo's G4 plan, GH6 (i); 2026-12-05, branch `g4-a30-1205`;
+  `arbace.j2g.prune`). `--prune` (program.edn's `:prune true`, with `:roots :entry`; it implies `--own-roots entry` and
+  is an error with `--own-roots all`, where every own class is a root) prunes the program's own classes (`nm/own-class?`)
+  that no root reaches before the analysis: after the first round's headers and members resolved, before any
+  `analyze-class!` (the load's first round, the runtime's, the JDK's and the program's classes, is analyzed one class
+  after another, so a big program's analysis is its time and its memory: the analyzed bodies live until the
+  translation).
+  - **What is pruned.** The unit is a nest (a top-level class with every class declared in it). A nest reaches the own
+    classes its Java forms name: every symbol of the forms and of their metadata (type hints, generic signatures,
+    annotations) and a qualified symbol's namespace part (`C/m`, `C/1`), resolved as the analysis resolves a class name
+    from the top-level class's scope (`a/resolve-class-sym`: member classes, the file's own imports, the namespace's,
+    the package, java.lang), a dotted name also as a package with nested classes (`p.q.C.D`: `p/q/C$D`) and as a class
+    with nested ones (`C.D`); and every string constant's qualified tokens that are an own class's binary or internal
+    name (`Class.forName("p.C")`, `"Lp/C;"`). A nest no root reaches is pruned. Over-approximate by design: the reach
+    after the analysis (RTA over the analyzed code) uses only classes the code names, and an inherited member class is in
+    the nest of a supertype the class names, so what is translated is what it was without `--prune` (the unit test
+    compares the reach's classes and methods over both worlds); only the temporaries' numbers (`RT/nextID`, taken one
+    class after another in the first round) of the classes after a pruned one differ, which is why it is a plan key
+    and not the default.
+  - **The roots.** The `--root` and `--entry` specs' classes; native-image's metadata entries (unconditional, or once
+    their condition's class is kept); a service's providers once the service's nest is kept, or always when the service
+    is not the program's (the JDK's world is never pruned); the `--roots-by` rules' classes (A28, over the resolved
+    supertypes; their initializers reached as their classes' initialization, their superclasses' with them: "A root
+    initializer is its class's initialization" above); and every own class a `--resources` file names by its binary or internal name (a plugin list,
+    log4j's `Log4j2Plugins.dat`, a properties file; files up to 16 MiB read as Latin-1), and in a Clojure source (`.ae`,
+    `.clj`, `.cljc`: a `:main NS` program's namespaces, compiled in the second round after the prune) also by its
+    simple name (a namespace's `(import '(p C))`); the services' files and the metadata are left to their own,
+    conditional rules. The resources keep a class from the pruning without rooting it for the reach.
+  - **Names in files outside the resources** (2026-12-06, branch `j2g-namesin-1206`: G4's every run stopped at
+    `IllegalArgumentException: Invalid remote interface 'ghidra.framework.remote.RemoteRepositoryHandle'`, Ghidra's
+    `Ghidra/Framework/FileSystem/data/client.rmi.serial.filter` naming five remote interfaces, `remoteIf=p.C;`, that
+    Ghidra loads by `Class.forName` and tests with `isAssignableFrom`, read from its release tree and named by no form).
+    A second kind of `--roots-by` rule (`:java :roots-by`), `{:names-in GLOB-or-[GLOB ...]}`: the files of the file
+    system the globs match (`meta/glob-files`: `*` and `?` within a path's part, `**` across them; walked from the
+    longest leading directory without a wildcard; bin/java-project resolves `$NAME/...`, an absolute path, else the
+    model's base, as the model's paths, and lists the files in its plan's `roots-by-files` line, whose digests,
+    `WORK/roots-by-files.sha256`, are in the program's key) are read as Latin-1 (16 MiB at most a file), tokenized as the
+    resources' names are (`meta/text-names`, shared with the resources' scan: qualified tokens, dots as slashes, a
+    descriptor's leading `L` also dropped: `[Lp.C;`), and every own class a token names by its binary or internal name
+    is kept from the pruning and **rooted** by its initializer, the spec `p.C#<clinit>()V`: `Class.forName(name)`
+    initializes the class (JLS 12.4.1), so its static initializer is reached as the JDK runs it, and the class with its
+    supertypes is in the program, which `isAssignableFrom` needs; its constructors are not roots (a class named so is
+    no instance factory; A28's rule is for that). A token that is no own class (a JDK class, a package's `p.*`, a name
+    the program lacks) is ignored. `report.edn`'s `:roots-by` row of such a rule lists `:rule`, `:files` and `:classes`
+    (A28's rows `:suffixes` in place of `:files`); the prune's `:roots-by-kind` counts its roots under `:roots-by`. Unit
+    test: `bin/j2g-unit`'s `test-names-in` (the fixture test/j2g/unit/namesin: `ni.RemoteIf`, named only by
+    `data/client.rmi.serial.filter`, kept with its superinterface and translated by the reach, `ni.Main` holding no
+    constant naming it; the names of no own class ignored; the controls: without the rule both are pruned and not
+    reached, a rule of neither kind refused).
+    An A28 rule's `:name-suffixes` glob that is absolute (bin/java-project resolves a `$NAME/...` one into one) is read
+    from the file system the same way (`meta/glob-files`), a relative one still matched against the resources' paths:
+    G4's `$ghidra/Ghidra/*/*/data/ExtensionPoint.manifest` had matched no resource, its rule rooting nothing (n2's G4
+    report: `:suffixes []`). Its files are listed and keyed with the `:names-in` rules' (`roots-by-files`). Unit test:
+    `test-roots-by-world`'s manifest outside the resources (test/j2g/unit/rootsby/tree), with HEAD's behaviour, an
+    unresolved `$NAME/...` glob reading nothing, as the control.
+    Since review-1206 (2026-12-06): bin/java-project's plan makes each `--root NAME=DIR` canonical (a relative one had
+    resolved `$NAME/...` globs into relative ones, which j2g read as resources' globs, matching nothing), and fails on a
+    `$NAME/...` path that still does not resolve into an absolute one; j2g refuses a glob that reaches it as `$NAME/...`
+    (`meta/unresolved-glob!`); `meta/glob-files` follows a symbolic link to a directory but not into a cycle (a
+    directory whose canonical path is an ancestor's, `meta/walk-files`); a `:names-in` file over the 16 MiB is skipped
+    with a warning naming it. A `:names-in` file's pattern lines (`a.b.*`, a serial filter's package pattern) root
+    no class of the package: their token is the package's name (`a/b`), which roots a class only when one is so named. Unit test: `test-roots-by-paths`.
+  - **A pruned class reached at run time.** It stays declared, marked analyzed with the failure "pruned before the
+    analysis (j2g --prune, A30): ..." (its own header and member failures dropped from the load's), and is not analyzed
+    or translated. A kept class's code that used one (an edge the scan missed) gets the refusal's stubs (A7): reach
+    notes it unavailable, `report.edn`'s `:refused :stubbed` lists it, and each use throws
+    `UnsupportedOperationException("j2g: class p.C was refused by j2g: pruned before the analysis ...")` at run time.
+    A name no constant holds (`Class.forName(name)`, a scanner's) finds no pruned class: `ClassNotFoundException`, as
+    for any class the closed world lacks; a reflective framework's classes need a rule (A28), metadata or a resource
+    naming them. `report.edn`'s (and `--analyze-only`'s) `:prune` counts the own classes and nests, the kept and pruned,
+    the roots by kind, the resource roots with the file naming each, the conditions held, the seconds, and lists the
+    pruned top-level classes; A14's ranking (`bin/j2g-rank`) counts a run that loads a pruned class (or a class nested
+    in one) under the cause `[:pruned ...]`, so a JDK run's class logs show before a build whether a run would meet one.
+  - Unit tests: `bin/j2g-unit`'s `test-prune` (the fixture test/j2g/unit/prune: kept by code, a type hint, a constant
+    string, an import, a nested class, a resource, a service's provider and A28's rule; pruned: a subtype nothing names,
+    an unreached class, a rule's class of no listed suffix, a service nothing names with its provider, a class of
+    another package; the reach over the pruned and the whole worlds equal; the controls: a needed class forced pruned
+    is a stub naming the pruning, the resources' class pruned without them, `--own-roots all` refused) and `test-rank`'s
+    pruned cause; the program `test/programs/prune` (its run `needed` the negative control: a pruned class asked by a
+    name no constant holds fails loudly).
 - **The run-path ranking** (A14, 2026-11-17, branch `h-g2-arbace`: the Ghidra case study's G2 plan, GH1 (b) made a
   tool; it replaces the demo's `bin/analyze-g1-reach.py`): `bin/j2g-rank OUT REPORT RUNS...` (`test/j2g/rank.ae`, on
   the tools' host) reads an `--analyze-only` report made with `J2G_MISSING` (`:missing`, an operation the translation
@@ -787,6 +994,145 @@ use each other, and the hand-written `String` uses translated classes that use `
 runtime's two functions (§9.3). The module is `arbace` (`program.edn`: `{:module "arbace" :go
 "1.27"}`, BUILD.md); the build is `bin/build-go` over the forms tree. The synthetic check of
 §13.6 shows that gc handles a package of jrt's size.
+
+**As built: a program's own classes under the JDK's prefixes** (2026-12-04, the Ghidra demo's job 4, round 3; doc/JOURNAL.md,
+"A program's own class under the JDK's prefixes stays the program's"). The table's rows are prefixes (`names/jdk-prefix?`:
+`java`, `javax`, `jdk`, `sun`, `com.sun`, `org.xml`, `org.w3c`, `org.ietf`, `org.jcp` and the JDK build's tools), and a
+program's library may use one: msv's `com.sun.msv.*` and xsdlib's `com.sun.xml.util`, read as sources, went into `jrt` named by
+their simple names (two `XmlChars`, four `AttributeState`, `com.sun.msv.datatype.xsd.Comparator` beside `java.util.Comparator`:
+686 Go names declared twice) and made `jrt` import the program's `jp_4` (an import cycle). The rule as built: a class under a
+JDK prefix is the JDK's (`:jrt`, named as before) unless it is one of the program's own (`names/program-classes`): a top-level
+class of j2g's `--entry-classes` trees (the program's class path entries, which `bin/arbace-go --build-program` passes for a
+program with `:java` modules) whose package the JDK does not hold, neither the converted JDK (`--jdk`'s forms, a package file
+`p.ae`) nor the platform (`--outside-platform`'s exploded modules, a class file in directory `p`). Those classes, with their
+nested ones, are placed and named as any program class (`lang`, or `jp_K` when split; `J_..._J`), and are not `qualified?`
+under a tool-module prefix (a program's `javax.xml.bind`, gone from the JDK since 11, is `J_javax_xml_bind_..._J`, not
+`Jv_`). A class of a JDK package stays the JDK's, as a class path's class in a named module's package is the module's on the
+JVM: a `:jdk-extra` module's forms, an `--entry-classes` tree of their own (`bin/java-project`'s `NNN-java.xml`), stay in
+`jrt`, which for java.xml's packages outside `jdk/forms` (Xerces', `com.sun.org.apache.*`) needs the platform (`:outside
+[:platform]`, which a `:jdk-extra` program has for the rest of the module). The set is read once at the run's start
+(`main/program-classes!`, before any name is asked) and is empty without `--entry-classes`: the shipped and gate builds,
+javac's tool world, Java's compiled level, the Clojure suite's `:jdk-extra` program and every `test/programs` sample (none
+holds a class under a JDK prefix) are named and placed as before, by construction. The light proof: `bin/j2g-unit`'s
+`test-program-classes` (fixtures `test/j2g/unit/jdklike` and `jdklike-jdk`, the old rule's collision as the control) and
+`test/j2g/gonames.ae --program ARGS` over a program's j2g arguments, round 3's: the old rule 30 Go class names declared twice
+and 521 of the program's classes in `jrt`, the rule as built 0 and 0 (434 classes of msv and xsdlib the program's).
+
+gonames' other two kinds (2026-12-05, after A32's beans sample stopped on both in its second build, which the classes' names
+alone do not show): (a) a translated class of `jrt` whose type, interface or Class variable (`NAME`, `NAME_I`, `NAME_class`) a
+package-level name of jrt's hand-written Go declares (its funcs, vars, consts and types as §4.4's collision check counts them,
+`arbace.j2g.jrt/scan` less the stand-ins' files: `java.awt.Image` beside `jrt/image.ae`'s var `Image`), and (b) two cut
+classes (§4.1) of one Go package with the same name, both declaring `NAME_class` in `j2g_cut.go` (`java.awt.im.InputContext`
+beside `sun.awt.im.InputContext`). The cut classes are taken as the classes the world's forms and the embedded namespaces
+(`arbace/`) name, by imports, qualified symbols and, with the outside's classes (`--outside-platform`, `--outside-classes`), a
+file's own package's simple names, that the world does not hold: a superset of what a run cuts (no reach). A pair whose name a
+class of the world takes is counted apart, as possible: `m/go-name` names each by its binary name (`Cut_...`) when that class
+is translated. The public members' types the embedded names' cut classes add (one level) are left out: j2g leaves out such a
+type itself when its name meets another's. Each kind has its negative control, the pair under its name before its rename
+(`Awt_Image`, `Awt_Im_InputContext`), which must be reported; and the pair as `arbace.j2g.names` names it must not meet. With
+the two renames taken out, `--program` over the beans sample's arguments reports exactly the two names its build stopped on.
+
+**As built: the program's packages** (2026-12-02, stages (a) and (b) of the user's decisions of that day on the Ghidra
+program's `arbace/lang` object; doc/JOURNAL.md, "the Ghidra demo's jobs 3 and 4", "what fills arbace/lang's 6.67 GB
+object", "The user's decisions on the Ghidra program's 6.7 GB arbace/lang object"). Go's object format keeps its block
+offsets as uint32, so no package's object may reach 4 GiB; SleighCompile's `lang` was 6.67 GB, 54% of it gc's wrappers of
+the 183 proxy types' promoted `dynCore` methods (§5.12). A big `--program`'s own classes therefore get a package of their own:
+
+- **When.** `arbace.j2g.main/split-program!`, after the reach: the classes `nm/own-class?` puts in `lang`, when their
+  Java forms files exceed `split-threshold` (8 MiB; `J2G_SPLIT_BYTES`), or always with `--split on` (`J2G_SPLIT=on`;
+  `off` never; `auto` the default; `bin/arbace-go --build-program` passes `J2G_SPLIT` when set, else `--split on` for
+  `program.edn`'s `:split true`). Below the threshold, which every sample of `test/programs`, the test build's fixtures,
+  Java's compiled level's shards and diffcheck's corpora are, and without `--program` (the shipped and gate builds),
+  nothing is written differently: j2g's output is byte for byte the unsplit one. report.edn's `:split` records a split.
+- **The table.** `nm/program-packages` maps a top-level class to its package (`"jp"`), and `nm/pkg-of` reads it after
+  the compiled namespaces'; `nm/program-pkgs` holds every package of the split (`:jp`, `:jpdyn`, `:jpdyn_1` ...),
+  `nm/program-pkg?` asks it, `nm/compiled-pkg?` no longer counts them, `nm/user-class?` does (the `J_..._J` names and
+  `J_` files stay). A split by the class graph's components (stage (c)) fills the same table with several packages.
+- **The packages.** `arbace/jp` (the program's classes, with their own literal pool, conversions, frames, cut classes and
+  registrations, and the FromFn of its functional interfaces, `arbace.j2g.fromfn/*pkg*`), `arbace/jpdyn` (§5.12's
+  program half) and its shards `arbace/jpdyn_N`. Imports: `lang` ← `jp` ← `jpdyn` ← `jpdyn_N` (and the compiled
+  namespaces' packages may import `jp`); `cmd/arbace/main.go` imports them all, the entry's by name (`jp.J_..._main`),
+  the others blank (registration), and `image_types.go` their struct types (stage (c): `jp_1` ... `jp_N` in place of
+  `jp`, below). `checks/import-cycles` checks the emitted
+  files' imports (`out/file-imports`, the streamed ones' recorded as they are written): a cycle is an error naming
+  the edge and the file. jrt's `throwable.ae` is written with `isEvalInternal` also hiding `arbace/jpdyn...` frames
+  (`main/split-frames`).
+- **DWARF.** `bin/arbace-go --build-program` builds `arbace/jrt`, `arbace/lang` and `arbace/jp...` with
+  `-gcflags=...=-dwarf=false` (`bin/lib/program.bash`'s `program_dwarf_flags`): the link drops DWARF anyway (`-s -w`);
+  those packages are compiled for the program whatever the flags, while the rest (std, goi's, ci's, pyi's, the
+  compiled namespaces') stay the gate build's in Go's cache (gcflags are in the action ID). Java's compiled level's and
+  the suite's program builds keep their flags.
+- **Sizes.** Measured (M) on `test/programs/split-proxy` built split, without DWARF (Go's cache, `go list -export`):
+  `lang` 187 MB (the shipped runtime-only `lang`, with DWARF and its 183 DynSub types: 2.37 GB), `jp` 4 MB, `jpdyn`
+  39 MB, `jpdyn_1` 917 MB and `jpdyn_2` 915 MB (92 and 91 DynSub types of 4,329 slots and 1,303 markers: about 1.77 KB
+  of object a promoted method, all in), `jrt` 1.34 GB. Estimated (E) for SleighCompile from those and the survey's
+  measured object: `lang` about 0.2 GB, `jp` about 1.5 GB (its program's functions, 1.03 GB without their DWARF, and
+  their types and tables), `jpdyn` about 0.08 GB, four shards of about 0.91 GB (183 types x 11,232 methods, 2.06M
+  wrappers, 3.6 GB in all), `jrt` about 1.25 GB; the compiled namespaces' packages unchanged (the biggest,
+  `aot_arbace_cpp_sema`, 166 MB). Junitg1 and bigger: stage (c) for `jp`; the shards follow `J2G_SPLIT_SHARD_METHODS`.
+
+**As built: stage (c)** (2026-12-02, the third stage of the user's decisions of that day; the design doc/go/J2G-SPLIT-SCC.md
+with its recommended answers to Q1-Q9; doc/JOURNAL.md, "Ghidra's stage (c) built"). A split program's own classes over
+several Go packages along the class graph's strongly connected components, so that no package's object nears Go's 4 GiB:
+
+- **When.** `split-program!` with the split on (stage (b)'s rule) and the program's forms over one package's budget,
+  `split-pkg-bytes`: `--split-pkg-bytes N`, else `J2G_SPLIT_PKG_BYTES`, else 4 MiB of Java forms (`arbace.j2g.split/
+  default-pkg-bytes`); `program.edn`'s `:split-pkg-bytes` passes `--split-pkg-bytes` unless the variable is set. Within the
+  budget the graph is not computed and every class is in `jp`: stage (b)'s output byte for byte. A packing into one
+  package (one component over the budget holding everything) is named `jp` too.
+- **The graph** (`arbace.j2g.split/class-graph`, pure, parallel by node over `m/jobs`). A node is a Java forms file's
+  classes (its top-level classes and their nested ones), named by its least top-level class: j2g writes a file's classes
+  into one Go file (`source-top`), so the file, not the class, is the unit. Its weight is the file's bytes. An edge goes
+  from a node to every other node a string of its classes names, by kind (`split/kinds`): `:supers` (`:super`,
+  `:interfaces`, `:outer`), `:fields` (fields' and record components' descriptors), `:methods` (every declared method's
+  descriptor, a constructor's real one, its throws), `:annotations` (the class's, fields', methods' and parameters', forced
+  and scanned), `:code` (a deep scan of the analyzed nodes of the reached methods, `reach/method-code`, `<clinit>`'s
+  among them: every string of every map, vector, list and set, map keys too, each collection once, but the keys `:scope
+  :member :meta :frame :restart :boundary :sig :signature :type-annotations` and a `:const` node's `:val`; `walk-nodes`'
+  skipped `:b :temp :field :method :ctor :sam :var` are entered, the locals' and members' types), and `:cuts` (a name
+  outside T whose top-level class is a node's: that node to the nodes of its supertypes, `env/info` transitively,
+  `j2g_cut.go`'s `Define`). A string is the classes of a descriptor or signature when it starts with `(` or `[` or is
+  `L...;`, else itself; `top-of` maps a class to its node; other names are dropped, a compiled namespace's class recorded
+  (`:compiled`).
+- **Components and packing.** `split/components`: an iterative Tarjan over the nodes in sorted order, each node's
+  successors sorted; its emission order puts each component after those it reaches. `split/pack`: each component, in
+  that order, into the lowest package at or above its dependencies' highest with room under the budget, else a new one
+  after the last; a component over the budget alone in a new one. `split/package-names`: `jp_1` (the lowest, importing
+  only `lang` and `jrt`) ... `jp_N`. `split/plan` gives `nm/program-packages`, each node's reach (the packages its Go may
+  import: its own and its dependencies'), the packages' nodes and the report.
+- **The rest of the output** was already written over a package list by stage (b) (literal pools, conversions, frames,
+  cut classes, registrations, FromFn by `m/pkg`, `main.go`'s imports, `image_types.go`, jpdyn's imports through
+  `pkg-of`: `jpdyn` and its shards `jpdyn_N` import each `jp_K` they name, every package of a program interface among
+  them, and `main.go` imports every `jp_K`; no `jp_K` names `jpdyn`, so the order is `lang` <- `jp_1` ... `jp_N` <-
+  `jpdyn` <- `jpdyn_N`), so stage (c) changes three places: `names/class-pkg-rank` orders the packages (`jrt` and `lang` 0, `jp` 1,
+  `jp_K` K, a compiled namespace's above them all) and `names/adapter-pkg` puts a lambda adapter of `[fi & markers]` in
+  the highest package of its classes, `fi`'s on a tie (`code/adapter-sym` and the adapters' loop; Q9: below the
+  threshold, and whenever no marker is a program class above `fi`, `fi`'s package as before); `out/cut-type-expr` names a
+  class of a lower program package (a cut class's world supertypes, which the `:cuts` edges put at or below it).
+- **The checks.** `checks/import-cycles` as in stage (b). With several packages, `checks/unexplained-imports`: every
+  import `jp_i -> jp_j` of a file must be in the file's reach, a `J_` file's its node's, a package's generated file's its
+  nodes' and its lambda adapters' classes' nodes'; one that is not names the file, the import and the first name of it the
+  file writes (an edge kind the scan missed) as an error with `J2G_SPLIT_CHECK=1`, else as a warning, and report.edn's
+  `:split :unexplained` lists them. `checks/compiled-imports` (a compiled namespace's package importing a `jp_K`) and a
+  node naming a compiled namespace's class are errors with several packages (Q8: not designed until a program needs it;
+  one package, `jp`, keeps stage (b)'s rule). A component whose forms times `split/object-per-forms-byte` (71, E) exceed
+  2 GiB is warned about (Q4). report.edn's `:split` gains `:pkg-bytes` and, when the graph ran, `:graph` (`:nodes :edges
+  :components :largest :oversized :warned :by-package`, each package's name, bytes, nodes and classes); j2g prints the
+  graph's line. `bin/arbace-go`'s program key holds `J2G_SPLIT_PKG_BYTES` and `J2G_SPLIT_CHECK`.
+- **Tests.** `bin/j2g-unit`'s `test-split-scc` over `test/j2g/unit/split-scc` (each edge kind's edge, Tarjan, a package a
+  component at a budget of 1 byte, the adapter of `(& I M)` in the higher package, the classes translated with no cycle
+  and no unexplained import, one package `jp` above the fixture's size, and the negative control: without the `:fields`
+  kind P's import of Q's package is unexplained); `test/programs/split-scc` (`:split-pkg-bytes 1`, a part of
+  programs-full: 9 classes in 9 packages, `jp_1` ... `jp_9`, the marker adapter in `jp_4`, Marker's, `jpdyn` importing
+  `jp_2` and `jp_4`, the program interfaces' packages; its run against `main.out`) and `test/programs/split-proxy` built
+  with `J2G_SPLIT_PKG_BYTES=1` (4 packages), each built and run by `bin/arbace-go --build-program --check` with `J2G_SPLIT_CHECK=1` (no
+  unexplained import, no cycle); split-proxy at the default budget, one package `jp`: j2g's output byte for byte stage
+  (b)'s (its kept build's `prog`), but the program's embedded copy of `arbace/j2g`'s sources.
+- **SleighCompile (E).** `split/plan` over the design's measured graph (4,878 files, 33,744 edges, the night's printed
+  `lang`, a lower bound of the scan's) gives what `pack.py` gave: 2,871 components; at 4 MiB 6 packages of 4.19, 4.19,
+  4.19, 4.19, 6.96 (the 966-class component, oversized) and 3.18 MB of forms, the largest about 0.49 GB of object without
+  DWARF; at 8 MiB 4 packages. The scan's graph is an over-approximation of it, so its components can only be as large or
+  larger: tonight's run measures them.
 
 ### 4.3 Files and layout
 
@@ -926,11 +1272,28 @@ members `C_class`, `C_Init`, `C_init`, `C_clinit` (the static initializer, §6.2
 `C_InstanceOf`, `C_Cast`, `C_New...` and `Up_C_I` (§5.6) are generated. **Reserved suffixes**
 (JCS43 (a), doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JC2b"): a static field (or enum
 constant) whose munged name is one of the suffixes j2g derives package members from (`class`,
-`Init`, `init`, `clinit`, `clinit_pK`, `I`, `InstanceOf`, `Cast`, `members`, `New...`, `Fn...`;
+`Init`, `init`, `clinit`, `clinit_pK`, `I`, `InstanceOf`, `Cast`, `members`, `New...`, `Fn...`, and since 2026-11-30 the member
+table's dispatch functions `invoke`, `new`, `get`, `set` (§5.11), `SerialNew`, `AnnNew` and `ann`: the Ghidra demo's
+`ghidra.framework.data.TransientDataManager.set` was `C_set` beside its table's `C_set`;
 after any `_f` of its own; an enum's `C__VALUES` is its own field `$VALUES`) gets `_f` appended, as locals get `_`: `static int init` of
 `C` is `C_init_f`, beside `C`'s initialization state `C_init` (`arbace.j2g.names/reserved-member`).
 Static methods need no mark: their names hold the descriptor's `__` and return code, which no
 derived suffix does.
+
+**Cut classes named as the world's** (2026-11-30): a class outside the world that code names (a cut class, §4.1)
+whose Go name a class of the world has in its Go package, or one of jrt's hand-written types or Class variables, is named
+by its binary name after `Cut_` (`javax.swing.Timer` beside `java.util.Timer` is `Cut_javax_swing_Timer`;
+`arbace.j2g.names/cut-class-name`, applied by `arbace.j2g.model/go-name` once reachability has fixed the world, from the
+index `model/taken-go-names`): its `C_class` and member table never meet the world class's, and a class literal of it
+never names the other class. A cut class whose name no class of the world has keeps its simple name.
+
+**A cut class's supertypes as its package sees them** (2026-12-01): a cut class's `C_class` names its superclass and
+superinterfaces in the world as code of its Go package does (`jrt.EventListener_class` from `arbace/lang`, where a
+`--program`'s own cut classes are: the Ghidra demo's `docking.DockableComponent`), and one with no Class object there (jrt's
+hand-written class without one, a class of `arbace/lang` named from jrt) stands for its own supertypes, as one outside the
+world does (`arbace.j2g.out/cut-forms`, through `cut-type-expr`). A dynamic class's slot result of a type outside the world
+(`java.awt.Component`, Go's `any`) is the slot's value itself, of an array of one `jrt.As[*jrt.RefArray]`, and of jrt's
+hand-written class without a `C_Cast` `jrt.As[T]` (`arbace.j2g.dyn/convert-result`).
 
 **Package-private methods across packages.** A package-private method is not overridden by a
 method of a subclass in another package (JVMS 5.4.5); with the same Go name it would be. When
@@ -962,7 +1325,16 @@ package-private implementations above its own that it does not override (`reach/
 family j2g cannot rename stays the error: one holding an interface's method or a jrt class's
 (their Go names are fixed), or a declaration that overrides both sides (`p.T extends q.S extends
 p.A`, T's method overriding A's package-private one and S's public one). A world without a pair,
-the shipped program's, names everything as before.
+the shipped program's, names everything as before. **As built (2026-12-06, the Ghidra demo's G4: gson's
+`JsonTreeReader.locationString`, private, over `JsonReader`'s package-private one)**: a private instance
+method of a subclass in another package is a pair's other side too: it overrides nothing, and Java allows it
+only over package-private methods it cannot see, whose dispatch name its own Go method (a leaf's method, a
+non-leaf's `Impl_`) would take; so the package-private family is renamed, the private method keeps its name
+(`vbase` finds it first in the receiver's chain, as method resolution does). The check's error names why a
+pair stays one (`m/pp-families`' `:refused`: an interface's method, a jrt class's, or a declaration
+overriding both sides). A family's first refusal is its reason, kept when a later pair of the same family renames
+it (review-1206: the refused pair's sides then share the new name, and the check named no reason, "no family renamed
+apart").
 
 **Locals, parameters, labels.** Local and parameter names are kept, munged as Clojure's
 `munge` does for the characters Go does not allow (hand-written Java forms use Clojure names:
@@ -1190,7 +1562,12 @@ static type is `C` have that Go type. It lists:
 - every virtual method of `C` (its own and inherited, abstract or not: the instance methods
   that are not private, static or constructors), by their mangled names;
 - the superclass's interface, embedded (`jrt.Object_I` at the root), and the interfaces `C`
-  implements.
+  implements. A superclass of jrt's hand-written with no `S_I` (a leaf of jrt's, its values `*S`:
+  `java.util.concurrent.locks.ReentrantLock`, which Guava's `MapMakerInternalMap.Segment` extends and
+  subclasses, 2026-12-01) gives its virtual methods instead, those its Go struct has (promoted from the
+  embedded `S`) and no interface of `C` declares, then its own superclass's interface
+  (`arbace.j2g.decls/super-iface-elems`). A value of `C` converted to `S` itself is not `*S` (jrt.As
+  fails at run time): such a conversion stays unsupported, as for a leaf subclass of `S`.
 
 A **leaf class** (no subclass in the closed world) needs no such interface: its values are
 `*C`, its virtual methods are Go methods on `*C`, and calls on them are direct and inlinable.
@@ -1279,7 +1656,14 @@ both. So j2g writes, for a non-leaf class `C` and its subclasses:
   nearest declaring ancestor). `Outer/super` calls (§7.12) go through the outer instance the
   same way.
 - **Bridge methods** (derived by the analyzer: covariant returns, generic overrides) are
-  dispatch methods that call the bridged method and convert its result (§5.6).
+  dispatch methods that call the bridged method and convert its result (§5.6). javac's bridge of a
+  class nested in its own superclass calls the superclass's method by `invokespecial` (the enclosing
+  class's bridge is not there yet when the nested class is translated), even when that method is
+  abstract (Guava's `ImmutableSet.CachingAsList`'s `Iterator iterator()` over `ImmutableSet`'s abstract
+  `UnmodifiableIterator iterator()`): a translated class's abstract method has no `Impl_`, so the
+  bridge throws HotSpot's `AbstractMethodError` of such an `invokespecial`
+  (`'R C.m(P, ...)'`, `LinkResolver::runtime_resolve_special_method`), as the JVM would if it were
+  reached (2026-12-01).
 
 Forwarders are the price of keeping Java's dispatch on Go's interfaces; they are small and gc
 inlines most of them. §13.6 measures the code size.
@@ -1468,7 +1852,7 @@ with a `jrt.ClassInfo`, in two steps (amendment J1, accepted 2026-10-08):
 - `C_class`'s variable initializer, a `jrt.Define` call, gives the hierarchy only: `Name`,
   `Modifiers`, `Kind`, `Super`, `Interfaces`, `Declaring`, `Simple`, `Go`.
 - An `init` function sets the function and table fields (`IsInstance`, `Init`, `Enum`,
-  `FromFn`, `Fields`, `Methods`, `Ctors`) through `(.Info C_class)`, which returns the class's
+  `FromFn`, `Fields`, `Methods`, `Ctors`, and `Sealed`, `Permits` for a sealed class) through `(.Info C_class)`, which returns the class's
   `*jrt.ClassInfo`.
 
 Go rejects the initialization cycles that Java's mutually referring classes make (class A's
@@ -1492,6 +1876,7 @@ the same for its own classes and its stand-ins (§4.3).
 | `Init` | `C_Init` | `Class.forName(name, true, ...)`, static field access and `newInstance` through reflection; `Class.forName(name, false, loader)` and `ClassLoader.loadClass` find the class without it, its initializer then running at the first active use (A18 of the Ghidra case study's G2 plan, checked: `bin/j2g-unit`'s `forname:`, the run `test/programs/reflect-meta`'s `rm.Lazy`); a program's class is never one initialized at start (§6.2, `arbace.j2g.start`: the runtime's alone) |
 | `Enum` | the constants in order | `getEnumConstants`, `Enum.valueOf` |
 | `FromFn` | for a functional interface: wraps an `IFn` into its adapter (§7.11); set on every interface `Compiler.FISupport` may adapt, the `@FunctionalInterface` ones (amendment R13), by `arbace/lang`'s `j2g_fromfn.go` (§7.11, amendment E5) | `jrt.AdaptFn`, `Reflector`'s functional interface adaptation, `isAnnotationPresent(FunctionalInterface)` |
+| `Sealed`, `Permits` | a sealed class (its forms' `^:sealed`, or an enum with a constant's class body, JLS 8.9) and its permitted subclasses of the world: a permits clause's in order, else its direct subtypes in definition order (`arbace.j2g.out/permits`; JBS54 (a), doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"); the interpreter's classes give `PermitNames`, by binary name | `isSealed`, `getPermittedSubclasses` |
 
 The tables' entry types (jrt's `class.ae`):
 
@@ -1611,7 +1996,11 @@ j2g's list for `getDeclared*` use, so far `java.util.Random` (`getDeclaredField(
 `Unsafe`, §9.2) (amendment R15, accepted 2026-10-08). `Object`'s table, jrt's, lists its public
 methods and its protected `clone`, which `NewInstanceExpr.gatherMethods` offers `deftype` and
 `reify`. This is what `Compiler` and `Reflector` see on the JVM, where Clojure reaches only
-public members (§16 Q13).
+public members (§16 Q13). A `--program`'s native-image metadata adds fields: a reflect-config.json entry's
+`"fields"` (or `"allDeclaredFields": true`; reachability-metadata.json's `reflection` likewise) lists those fields of the named
+class in its member table whatever their access, as `m/reflection-roots`' (`arbace.j2g.meta/metadata-fields`,
+`m/*metadata-fields*`; the Ghidra demo's G2 job 7, 2026-12-05: a test's `getDeclaredField` of a JDK class's private field, which
+the JVM allows by `--add-opens`). jni-config's fields are not reflection's and add none.
 
 **Tables list, reachability translates** (amendment P2, accepted 2026-10-09). A table lists
 every public member whether or not reachability (§4.1) reached it; a member not reached is a
@@ -1779,6 +2168,32 @@ world (`CF$CallV`'s fallback) and reads and writes such a field through `Host.su
 (`CF$SuperField`).
 
 Functions (`fn*`) need no dynamic type: they are instances of ordinary evaluator classes (§10.2).
+
+**As built: the split program's Dyn** (2026-12-02; §4.2, "As built: the program's packages"). `lang`'s Go cannot name a
+split program's interfaces (`arbace/jp` imports `lang`), yet every one of the 183 proxyable classes must keep its full
+proxy behaviour, a proxy of a runtime or JDK class implementing a program interface included (the user's decision of
+2026-12-02; the survey's "a2", DynSub types without the program's slots, was refused). So, with `arbace.j2g.dyn`'s
+`*pkg*` the package the forms are written for:
+
+- **One numbering.** `split-keys`: lang's interfaces' slots (`slot-keys`, Object's first), then the program interfaces'
+  methods lang's lack, sorted; lang's `dynSlots` holds them all (a string needs no import), so `DynClass.Slots` and the
+  evaluator's `setMethod` are as before. A proxy class's own methods the interfaces lack follow, numbered from
+  `len(dynSlots)`: each DynSub type writes them as a slice (`dynExtras_DynSub_C`) and lang makes its slot map once, when a
+  proxy of C is first defined (`dynSubSlots`), instead of 183 map literals of every slot (the survey's a5).
+- **lang** keeps `Dyn` and `dynCore` with lang's and the JDK's interfaces' slots and markers (their fallbacks lang's
+  interfaces' defaults; their AbstractMethodError text the world's, `*text-ifaces*`), and no DynSub type. `DynClass` gains
+  `PNew`; `newDyn` answers `PNew(dc, f)` when set: `dynDefine` (defineClass's and dyncf's) marks a class implementing a
+  program interface (`dynMarkP`, the set `DynPRegister` gave); instance tests and `methodImpl` take any `dynObject`.
+  `dynSubFor` and dyncf's `cfSubFor`, `cfSerialFor` and `cfFieldsFor` read a registry (`DynSubRegister`, `DynSubEntry`);
+  `DynAddIfaceDefaults` and `DynSuperValue` serve jpdyn.
+- **arbace/jpdyn** (`jpdyn-forms`): `DynCore` (lang's dynCore with every slot and every marker, its fallbacks every
+  interface's defaults), `DynP` (`jrt.Object` and a `DynCore`, Dyn's six methods), `dynPNew`, the program interfaces'
+  defaults for dyncf's super calls, and an `init` registering them in lang; its own copies of dynRef, dynUnbox,
+  dynAbstract, dynObject and dynSuper (lang's are unexported).
+- **arbace/jpdyn_N** (`shards`, `shard-forms`): the DynSub types (`sub-forms` as before, each C's struct and a
+  `jpdyn.DynCore`, so every interface's methods by promotion) with dyncf's parts of them (`cf-entry`), cut into shards of
+  about `J2G_SPLIT_SHARD_METHODS` (600,000) promoted methods (about 1.1 GB of object, M), each registered in lang at
+  initialization. gc's wrappers, 2.06M functions for SleighCompile, are spread over those packages' objects instead of lang's.
 
 ## 6. Statics and initialization
 
@@ -3101,7 +3516,8 @@ nothing there). Fixture: `test/programs/classpath`; unit tests in `test/j2g/unit
 Ghidra case study's G1 plan, GH4 (iii) in part; on branch `ghidra-run`, write-ahead). `--resources DIR` is the
 class path's jar: a data file several of them hold is embedded once each, the first directory's at its path,
 directory K's (K its index among the `--resources`) at `META-INF/arbace/roots/K/PATH`, and the index
-`META-INF/arbace/roots` (`K NAME` a line) lists the directories with copies (`arbace.j2g.embed/user-resources`;
+`META-INF/arbace/roots-index` (`K NAME` a line; not `META-INF/arbace/roots`, a file the copies' directory would
+shadow: ENOTDIR at the write, 2026-11-30) lists the directories with copies (`arbace.j2g.embed/user-resources`;
 a namespace's source held twice stays an error). `ClassPathResources.findAll` (getResources) gives one URL a
 copy, in the directories' order, `jar:file:EXE!/META-INF/arbace/roots/K/PATH` for the copies; `find`
 (getResource) the first. A translated class's class file (`p/C.class`, p.C in jrt's registry) has a URL,
@@ -3139,6 +3555,49 @@ resource. Not done: a `:java` module without resources is no entry (`bin/java-pr
 directory for it), so its classes are listed nowhere; a scanner that opens the jar's file by its path (log4j's
 `ResolverUtil`'s `JarInputStream` over `extractPath(url)`) finds the executable, no jar. Fixtures: `test/programs/scan`,
 `test/j2g/unit/scan` (`bin/j2g-unit`'s `entries:`).
+
+**Class files by entry location** (the Ghidra demo's job 4, round 5; branch `ghidra-job4-1203`, 2026-12-04). A5's URL of a
+translated class's class file names the executable, `jar:file:EXE!/p/C.class`, so code that finds a class's jar or class
+directory from that URL finds the executable: Ghidra's `SystemUtilities.getSourceLocationForClass` takes EXE for a jar, and
+`Application.getModuleForClass` asserts that its name ends in `.jar` and takes its grandparent for the module ("Expected jar
+file but got: .../junitg1", then "module not found: work" for SleighLanguageValidator's `language_definitions.rxg`: G1's
+SolverTest, job 4's round 4). `--entry-location NAME=PATH` (with `--resources` NAME and `--entry-classes` for it; repeated)
+gives an entry the path the JDK's class path would name for it, embedded as `META-INF/arbace/locations` (`K PATH` a line,
+`arbace.j2g.meta/locations-text`); `ClassPathResources.find` and `findAll` answer a translated class's class file under the
+location of the first entry whose listing names it (A17's): `jar:file:/PATH!/p/C.class` when PATH ends with `.jar` (the
+module's jar, as an installation's `lib/`), else `file:/PATH/p/C.class` (a class directory), PATH made absolute and canonical
+as the JDK's class path makes its entries. Ghidra then finds a jar's module as its `lib/` parent's parent, or, for a
+directory, the module whose source tree holds the class's `.java` (`findModuleForJavaSource`), as from the reference's
+class directories. Still no class bytes: such a URL's connection (`NoClassFileConnection`, behind the handlers
+`LocatedFileHandler` and `LocatedJarHandler`) throws `FileNotFoundException` at `connect`, so `getResourceAsStream` answers
+null as for A5's URL; only the URL's text read back into a new `URL` (the default handlers) opens what the host's file at
+PATH holds, as the JDK would. An entry without a location, a class of no entry, and every resource keep their URLs (A5,
+A17). The program's side: a `:java` module's `:location` (`bin/java-project`: resolved as `:src`, its entry
+`resources.jars/NNN-MODULE` made even when it has no resource, listed in `WORK/locations`), which `bin/arbace-go
+--build-program` passes as `--entry-location`. Not done: `Class.getProtectionDomain().getCodeSource()` stays null for every
+class (jdk26u's `allPermDomain`, j2g's support form of java-tail-1125: a code source a class would need jrt's `Class` to hold
+its entry; no Ghidra code of G1's path asks it, only `CertificateManagerLauncher`); A17's package URLs (`getResources("p")`)
+still name the executable. Fixtures: `test/programs/locations` (a jar's and a directory's locations, the controls: an entry
+without one, the refused bytes, an absent class, a resource) and `test/programs-fail/bad-location`.
+
+**Packages from a jar's manifest** (jar-manifest-1201, 2026-12-01). jrt makes a class's `java.lang.Package` on demand
+with its name alone (`go/arbace/jrt/classloader.ae`'s `classPackage`), the JDK's answer for a class path directory; a
+class path jar's packages the JDK defines from the jar's manifest (jdk26u's `BuiltinClassLoader.defineOrCheckPackage` and
+`definePackage(String, Manifest, URL)`: each of `Specification-Title`, `-Version`, `-Vendor`, `Implementation-Title`,
+`-Version`, `-Vendor` and `Sealed` from the section `Name: p/q/` of the package's path when it has it, else from the main
+section; sealed, the seal base the jar's URL, when `Sealed` is `true` in any case). `--package-manifest MANIFEST=DIR`
+(repeated, in the class path's order) names a jar's manifest and the Java forms tree of its classes: j2g parses the
+manifest as `java.util.jar.Manifest.read` does (`arbace.j2g.meta/parse-manifest`: lines ended by CR LF, LF or CR,
+continuations, names ignoring case, sections of one name merged; a malformed header an error, as Manifest's
+`IOException`), takes each named package of the tree's classes (`meta/manifest-packages`; a package two jars hold the
+first's, as the class path's first class of it defines it) and the main package's `main` defines them, before the host
+and any class of the program, by the application loader's `ClassLoader.definePackage` (jrt's, an absent attribute
+null; the seal base, which jrt holds as a value and no method returns, the jar's name as a `String`): `classPackage`,
+`Package.getPackage` and `getDefinedPackage` find the loader's own package first. Unlike the JDK the packages are
+defined at the start, not as their first class loads (`getDefinedPackages` lists them all from the start). jrt is
+unchanged (no runtime key moves). `bin/arbace-go --build-program` gives each `:java` module whose binary jar has a
+manifest its own (BUILD.md, "Java sources by module"). Unit tests: `test/j2g/unit.ae`'s `test-package-manifest`;
+fixture `test/programs/java-project`.
 
 **The JDK's resource data** (amendment RD1, accepted 2026-10-10; JRT-NOTES.md, "The JDK's
 resource data"). Besides the sources, `--program` embeds the data that `bin/jrt-convert` makes
@@ -3588,6 +4047,10 @@ D6's other cuts were reversed one by one (the status at the top, B1-PLAN.md D6).
   and JCS170 (a) (the user, 2026-11-08; the triage's "As built: JCS169 (write-ahead)", "As built: JCS170 (write-ahead)"):
   a serializable lambda's site registers with jrt's `jdk.internal.jrt.SerialLambdas` (§7.11's adapter gains `Ser` and
   `writeReplace`), and `java.lang.reflect.Proxy` makes its classes over `Dyn` (§5.12, `Compiler$ProxySupport`).
+  Since JBS52 (a) (queue 622, doc/go/JAVA-BASE-SURVEY.md, "As built: JB5's own") `InvocationHandler.invokeDefault` runs
+  a proxy interface's default body non-virtually: jrt checks as jdk26u does, then asks the hook `jrt.DefaultMethodFor`,
+  which the dyn forms set with the proxy hook (`dynDefaultMethod`: an interpreted interface's body by key, `DynClass.ByKey`,
+  else the translated interface's entry of `dynIfaceDefaults`, the one `superCall` uses, the arguments boxed).
 - **Annotations at run time** and generic reflection (`getAnnotation`, `ParameterizedType`)
   (amendment R16, accepted 2026-10-08):
   - no annotations are kept: `isAnnotationPresent` is false, except

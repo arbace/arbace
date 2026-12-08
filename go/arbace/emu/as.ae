@@ -5,6 +5,7 @@
 (in-ns 'go.arbace.emu) (go/file "as.go" :doc "Package emu is the frame of Arbace's machine emulators (doc/asm/AMD64.md §10; AX5-DESIGN §1, AXS52 (a)): a Linux\nprocess's address space over crt's Mem (crt's slabs hold the bytes; emu keeps the permissions per page, Linux's layout and\na software TLB), its loader (a static ELF executable and the stack Linux builds for it) and the part of the kernel a\nmachine needs beyond crt's system calls (brk, mmap, munmap, mprotect). It imports std and arbace/crt only.\n" :imports [
 
 
+    [binary "encoding/binary"]
     [sort "sort"]
     ^{:line 8} [crt "arbace/crt"]])
 
@@ -303,17 +304,17 @@
           (set! (.-FaultKind a) FaultRead)
           (return 0 false))
 
+        ;; RV9+ (the speed): encoding/binary's little-endian reads, one load each (the bytes composed one by one before)
         (let [b (subslice (.-b e) o)]
           (switch size
             (case [1]
               (return (conv uint64 (aget b 0)) true))
             (case [2]
-              (return (bit-or (conv uint64 (aget b 0)) (<< (conv uint64 (aget b 1)) 8)) true))
+              (return (conv uint64 (.Uint16 binary/LittleEndian b)) true))
             (case [4]
-              (return (bit-or (conv uint64 (aget b 0)) (<< (conv uint64 (aget b 1)) 8) (<< (conv uint64 (aget b 2)) 16) (<< (conv uint64 (aget b 3)) 24)) true))
+              (return (conv uint64 (.Uint32 binary/LittleEndian b)) true))
             (default
-              (return (bit-or (conv uint64 (aget b 0)) (<< (conv uint64 (aget b 1)) 8) (<< (conv uint64 (aget b 2)) 16) (<< (conv uint64 (aget b 3)) 24)
-                  (<< (conv uint64 (aget b 4)) 32) (<< (conv uint64 (aget b 5)) 40) (<< (conv uint64 (aget b 6)) 48) (<< (conv uint64 (aget b 7)) 56)) true))))))
+              (return (.Uint64 binary/LittleEndian b) true))))))
 
 
     (let [^uint64 v (zero uint64)]
@@ -357,9 +358,20 @@
           ((.-OnCode a) (bit-and-not addr pageMask))
           (set! e (.entry a addr)))
 
+        ;; RV9+ (the speed): encoding/binary's little-endian writes, one store each
         (let [b (subslice (.-b e) o)]
-          (for [k 0] (< k size) (inc! k)
-            (aset b k (conv byte (>> v (* 8 k)))))
+          (switch size
+            (case [1]
+              (aset b 0 (conv byte v)))
+            (case [2]
+              (.PutUint16 binary/LittleEndian b (conv uint16 v)))
+            (case [4]
+              (.PutUint32 binary/LittleEndian b (conv uint32 v)))
+            (case [8]
+              (.PutUint64 binary/LittleEndian b v))
+            (default
+              (for [k 0] (< k size) (inc! k)
+                (aset b k (conv byte (>> v (* 8 k)))))))
 
           (return true))))
 

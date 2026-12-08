@@ -101,5 +101,20 @@ echo "$out" | grep -qx 'banned 1' && ok "audit: the build tree's class file read
 echo "$out" | grep -qx 'allowed 0' && ok "audit: nothing fails with the build pin or in the oracle tier" || no "audit, allowed: $out"
 echo "$out" | grep -qx 'own true false' && ok "audit: own-pin? reads the pin's kind" || no "audit, own-pin?: $out"
 
+# 8. JO1 (doc/JDK-OPTIONAL-SURVEY.md): with the gate's tree another than the local checkout, a read under the local checkout fails
+mkdir -p "$t/local/src" "$t/fetched/src"; touch "$t/local/src/a.java" "$t/fetched/src/a.java"
+cat > "$t/audit-local.ae" <<EOF
+(require '[gate.audit :as a])
+(let [ops {"$t/local/src/a.java" #{"R"} "$t/fetched/src/a.java" #{"R"}}
+      d (fn [f] (= f "jdk/javac/platform.sha256"))]
+  (println "local" (count (a/outside-problems ops "/none" "$t/fetched" "" d [] true "$t/local")))
+  (println "same" (count (a/outside-problems ops "/none" "$t/local" "" d [] true "$t/local")))
+  (println "none" (count (a/outside-problems ops "/none" "" "" d [] true "$t/local"))))
+EOF
+out=$(ARBACE_PATH=$root/test:$root "${ARBACE_HOST_EXE:?}" "$t/audit-local.ae" 2>&1)
+echo "$out" | grep -qx 'local 1' && ok "audit: a read of the local checkout fails when the gate resolved another tree (JO1)" || no "audit, local: $out"
+echo "$out" | grep -qx 'same 0' && ok "audit: the local checkout as the resolved tree reads under its pin" || no "audit, same: $out"
+echo "$out" | grep -qx 'none 1' && ok "audit: with no tree resolved, a read of the local checkout fails" || no "audit, none: $out"
+
 [ $fails = 0 ] && { echo "javac-platform-test: all passed"; exit 0; }
 echo "javac-platform-test: $fails failed"; exit 1

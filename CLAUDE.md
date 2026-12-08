@@ -91,10 +91,15 @@ Prior art:
   `arbace_tool`, `ARBACE_PATH`). The JVM (Java 26 explicitly, the JDK of the jdk26u checkout's own build, `${JDK:-/root/jdk26u}/build/linux-x86_64-server-release/images/jdk`, or `ARBACE_FROZEN_JAVA_HOME`, never the system default: `bin/lib/java26.bash`) runs only the frozen jar of `arbace-for-java-26-v4` (built from its tag,
   pinned by `test/oracle/frozen-jar.sha256`; `bin/lib/frozen.bash`, its tools' namespaces from the
   checkout as `.clj` links before the jar, repr/java's not among them since JN6): the oracle's
-  reference, the back end of `bin/repr-java check --suite` (the converted baseline compiled by the
-  jar's own compiler, Clojure's suite run on it), the edges' recordings (`bin/j2g-edge`,
-  `bin/javac-vendor edge`) and the data generators (`bin/jrt testdata|manifest|standins`,
-  `jrt-coverage`); a JDK is the reference javac `bin/javac-vendor classes` compares javac on Arbace
+  reference (its recording, `bin/oracle record`; its check's runner on stage 0 since 2026-11-30, the frozen JVM's runner,
+  `bin/oracle check --jvm`, the oracle tier's `oracle-go-jvm`: doc/go/ORACLE.md, "As built: the runner on stage 0"), the back end of `bin/repr-java check --suite` (the converted baseline compiled by the
+  jar's own compiler, Clojure's suite run on it; the oracle tier's `repr-java-suite-jvm` since 2026-12-01, its pass the record
+  `test/repr/java/suite-jvm.edn` that the full gate's plain `bin/repr-java check` requires to name the current `baseline.sha256`:
+  doc/classes/REPR-JAVA-SUITE-SURVEY.md, "As built: option A"), the edges' JVM recordings (`bin/j2g-edge --jvm`, the oracle tier's since
+  2026-11-30: HotSpot's orders of `getDeclaredMethods` and the frozen jar's Arbace classes, which the own recorder keeps;
+  `bin/javac-vendor edge --jvm` and `edge-verify --jvm`, the oracle tier's `javac-edge-jvm` since 2026-11-30 likewise) and the data generators (`bin/jrt testdata|manifest|standins`,
+  `jrt-coverage`; since JBS56 (a), doc/go/JAVA-BASE-SURVEY.md, "As built: JB5", `bin/jrt manifest --api` writes the same files on
+  the tools' host from the platform's class files and the order the JVM's run records, `test/jrt/manifest-order.edn`); a JDK is the reference javac `bin/javac-vendor classes` compares javac on Arbace
   with. Nothing of repr/java starts a JVM (JN6, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built:
   JN6"), and since JN7 ("As built: JN7") nothing of `bin/jrt-convert` either: the JDK build's
   tools of its generate step run as Java forms on javac's tool
@@ -105,7 +110,7 @@ Prior art:
   JFS52 (b)") `FlagsEnum` too, flagsgenerator compiling `Flags.java` through javax.tools' API on javac
   on Arbace (`jdk.internal.jrt.javac.SystemCompiler`): no generated source is copied.
 - `bin/clojure-tests` runs Clojure's upstream test suite against a Clojure, by default the
-  frozen baseline on the JVM (`test/baseline-results.edn`), or with `CLOJURE_TESTS_GO` the Go
+  frozen baseline on the JVM (`test/baseline-results.edn`; the JDK its alone since 2026-11-30), or with `CLOJURE_TESTS_GO` the Go
   build's test executable (`test/arbace-go-results.edn`; repr/clojure's translation and the report on the
   tools' host); `--aot` (REAP3, doc/FULL-SUPPORT-SURVEY.md, "As built: REAP3"): Clojure's AOT level, the
   suite and its libraries compiled by c2j with the runtime's namespaces on the gate's test build, j2g and
@@ -302,7 +307,8 @@ Prior art:
     `bin/lib/version.bash`'s `arbace_crop_paths` (the namespaces no executable embeds: repr/haskell, repr/rust, repr/ocaml, rsi's
     `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, repr/wasm, `arbace/wasm/`, and C++'s oracle check tools
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
-    pyexpat,hs,x86i,emu,a64i,wai,cix86}`, pyi's lazy modules `go/arbace/{pybz2,pylzma,pyzstd,pyssl,pysqlite3}`, OCaml's
+    pyexpat,hs,x86i,emu,a64i,wai,cix86}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
+    out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
     `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,repr-wasm,wai}`), is left out by `gate_key`,
     `gate_rest_key`, `arbace_runtime_key`, `arbace_embedded_sources`, `arbace_javac_key` and `arbace_javac_rest_key`, and the audit's
     hosts take it (`test/gate/audit.ae`'s `crop-rules`; `test/gate/gate-key-crops-test.bash`): a crop's commit under it moves none of
@@ -420,7 +426,9 @@ Prior art:
   `jdk/provenance.edn`; `bin/jrt-convert update` regenerates them, `verify` checks them, the vendoring tools reading
   without javac by default since JN9f (`bin/lib/repr-java/host.bash`'s `repr_java_vendor_read`; `REPR_JAVA_VENDOR_READ=javac`
   the old read; `bin/repr-java read --no-javac`); standalone S1); `jdk/edge.edn`, the JVM's answers j2g needs, so j2g uses no JVM reflection or ASM
-  (`bin/j2g-edge update`, `verify`, `trace`; S2, doc/STANDALONE-NOTES.md); `bin/jrt`); `overlay/go/` patches Go's runtime.
+  (`bin/j2g-edge update`, `verify`, `trace`; S2, doc/STANDALONE-NOTES.md; since 2026-11-30 recorded without the JVM: each j2g run
+  writes what it asked of its edge, `OUT/edge-asked.edn`, which `test/j2g/edge_own.ae` answers from the platform's class files,
+  A8c's declarations, doc/go/J2G-SPEC.md "As built: the own recorder"; `--jvm` the frozen JVM's record); `bin/jrt`); `overlay/go/` patches Go's runtime.
   `jdk/javac/`: javac's Java forms (jdk26u's jdk.compiler with its generated sources,
   java.compiler, `CommandLine` and the java.base classes javac's world needs, unpatched; jrt's
   own Java and j2g variants for that world in `overlay/jdk/javac/`; since JN7 also the JDK build's
@@ -429,14 +437,18 @@ Prior art:
   program's, `overlay/jdk/javac/closure.txt`, and jrt's zlib ports (`Deflater` since JN7, in the shipped world since JC6b with `Inflater`); since JFS48 (b) the
   langtools tools `make/langtools/tools/{compileproperties,propertiesparser}`, which generate
   jdk.compiler's resource bundles and `CompilerProperties`/`LauncherProperties` on the tool in
-  `convert`'s generate step, compared with the build tree's, and since JFS52 (b) `flagsgenerator`,
+  `convert`'s generate step, compared with the build tree's (since JO3 by its record, `jdk/javac/generated.sha256`, the build
+  tree the oracle tier's: doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4"), and since JFS52 (b) `flagsgenerator`,
   `FlagsEnum`, through javax.tools' API: `ToolProvider`'s tool-world variant returns javac on
   Arbace's `JavaCompiler`, `SystemCompiler`, JavacTool's tasks over its file manager as a standard
   one, against the platform), its source list, provenance
   and edge (`jdk/javac/edge.edn`: what javac's world asks beyond `jdk/edge.edn`), made by
   `bin/javac-vendor convert`: since JN5 read by javac on Arbace (the fixpoint: javac's tool reads
-  javac's own sources into these forms; javac's read left to the cases `--no-javac` falls back on, JN9f), the edge recorded on the frozen JVM (`verify` byte for
-  byte, `check`: j2g translates javac's world; doc/classes/JAVA-FRONTEND-SURVEY.md, JN2, JN5); the input of javac's tool build,
+  javac's own sources into these forms; javac's read left to the cases `--no-javac` falls back on, JN9f), the edge recorded without the JVM
+  since 2026-11-30 (the questions of javac's tool build's j2g run, its `edge-asked.edn`, kept beside the tool by `bin/javac-vendor tool`,
+  answered by `test/j2g/edge_own.ae`'s `javac-record` less `jdk/edge.edn`; `edge`, `edge-verify` with its negative control;
+  doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: javac's edge on the own recorder"; the frozen JVM's `edge --jvm`) (`verify` byte for
+  byte, no JVM, `check`: j2g translates javac's world; doc/classes/JAVA-FRONTEND-SURVEY.md, JN2, JN5); the input of javac's tool build,
   `bin/arbace-go --build-java` (`target/arbace-go/<arch>/arbace-javac`, not shipped). javac runs on
   it (JN3) through its command line on Arbace, `jdk.internal.jrt.javac.Main` with an Arbace file
   manager (jrt's own Java in `overlay/jdk/javac/jdk.compiler`), against the platform: the JDK build
@@ -479,7 +491,9 @@ Prior art:
   (`--print-cache`, `.tmp/repr-go-print-cache`); `--fixpoint` builds G1 by the host, G2 by G1, G3 by G2 into
   `target/arbace-go/fixpoint/` and requires G2 = G3. The oracle (`bin/oracle`, `test/oracle/`,
   `doc/go/ORACLE.md`) checks it against the frozen JVM Arbace (the v4 jar's expected results,
-  `test/oracle/expected`), against its known mismatches `test/oracle/known-go-amd64-frozen.edn`.
+  `test/oracle/expected`), against its known mismatches `test/oracle/known-go-amd64-frozen.edn`; the runner
+  on stage 0 since 2026-11-30 (no JVM: the expected files read and printed back byte for byte first), the
+  frozen JVM only recording them.
   Notes in `doc/go/`.
 - The box (B1b, `doc/go/BOX-SURVEY.md`, `doc/go/BOX-NOTES.md`): the same program built with
   TamaGo (`GOOS=tamago`) as a guest of a monitor on /dev/kvm (amd64) and Hypervisor.framework
@@ -539,7 +553,10 @@ Prior art:
   printed back byte for byte, its class files against the original's (`test/java/check-print.edn`; since JCV11 (b), 2026-11-08, a sub-level reported beside the pass, not counted: a test whose class files differ only by what the forms do not record passes, the difference its row's note).
 - `doc/ALPINE.md`: the host's Alpine packages as one minimal `apk add` line (`bin/alpine-env
   world`, `check`, `simulate`), the subset Arbace uses, and what apk does not provide (jdk26u,
-  TamaGo's Go, Go's module cache: only `bin/gate --full`'s vendoring checks need it). No build
+  TamaGo's Go, Go's module cache: only `bin/gate --full`'s vendoring checks need it). jdk26u's sources and tests by its pin
+  (JO1, doc/JDK-OPTIONAL-SURVEY.md): `bin/lib/jdk26u.bash`'s resolver, `$JDK`, else `/root/jdk26u` at the pin, else the tree
+  `bin/jdk26u fetch` fetched shallow into the main checkout's `.tmp/jdk26u/COMMIT` and verified by its commit and tree id
+  (`bin/jdk26u check`); the gate exports it as `JDK`. No build
   uses cgo (`CGO_ENABLED=0` everywhere, 2026-10-16).
 - `Makefile`: a familiar interface for newcomers, nothing more (`make help`): each target runs a
   script of `bin/`, which holds the logic. Keep it in step with `bin/`: when a script's name or
@@ -571,7 +588,11 @@ Prior art:
   slot taking only a job declared at most `HEAVY_LOCK_SMALL_GIB`, else the file `big.lock.small_gib`, else 8; 16 since
   2026-11-26, the user; since the evening of 2026-11-26 (the user) two slots again, each job in a cgroup v2 group of its own whose
   memory.max is 125% of its declaration (`HEAVY_LOCK_CAP_PCT`), the memory rule counting every job at its cap; the cgroup2 mount is by hand,
-  for the boot, `HEAVY_LOCK_CGROUP=0` without) and the
+  for the boot, `HEAVY_LOCK_CGROUP=0` without; since 2026-11-29 (the user: "more lock slots") N slots, `big.lock.K` for K of 2..N, N
+  `HEAVY_LOCK_SLOTS`, else `big.lock.slots` (4 on the host), else 2, read on every look, the lowest free slot taken, a job alone only when
+  every other slot is free, backfill and the memory rule over every holder, one look at a time under `big.lock.admit`, the two-slot
+  version's waiters (a state, no `.v-` mark) able to over-admit beside slots 3..N until they run out; doc/GATE-SURVEY.md, "As built: N
+  slots") and the
   gate itself does not (a caller that holds the lock sets `GATE_HEAVY_CMD=env`, else the gate waits for it),
   the `:heavy :inner` ones not: their tools take the lock around their heavy process alone (since GT5,
   GTS31 (b), `bin/lib/heavy.bash`: `bin/j2g`, repr/go's native reader and converter, repr/java's corpus
@@ -629,7 +650,7 @@ Prior art:
   `gate_key`: `arbace/` less the namespaces no executable embeds (`bin/lib/version.bash`'s `arbace_embedded_sources`:
   repr/java and `arbace_crop_paths`' namespaces; repr/scheme, repr/cpp, repr/llvm, repr/python and theirs are in it since W2) and `arbace_embedded_resources` (si's `scheme/psyntax/psyntax.pp.ae`), `go/` less the crops' Go forms (`arbace_crop_paths`'; ci's, cinterp's and crt's are in it since C9, and since W2 oi's, si's `scm` and `scminterp`, pyi's `py` and `libm`: j2g copies them into the program), `overlay/` and `jdk/` less
   javac's world, `jdk/platform/`, OCaml's `jdk/ocaml/` and the provenance files, `x509roots/`, the fixtures' forms,
-  `bin/lib` (less the repr checks', C's `ci/`, `arbace_crop_paths`' libraries, `gate-run.bash` and `cover.bash`; queue 111: no build
+  `bin/lib` (less the repr checks', C's `ci/`, `arbace_crop_paths`' libraries, `gate-run.bash`, `cover.bash` and since JO1 `jdk26u.bash`, keyed with the pin `jdk/javac/platform.sha256`; queue 111: no build
   reads them), since GT7 `tamago/goroot` and `tools/godump` (goi's table), the build's scripts, the
   seed's and Go's pins, Go's `VERSION` and `ARBACE_HOST_EXE`'s bytes when set; seconds when unchanged, else two Go-hosted builds, about 8 minutes: the
   test build reuses the executable's compiled namespaces), then
@@ -639,15 +660,16 @@ Prior art:
   minutes, 40 s cached; run by hand, `bin/diffcheck`, `bin/generated-check` without EXE and `bin/clojure-tests --aot` without
   `CLOJURE_TESTS_AOT_EXES` call `bin/arbace-go --gate-build` themselves and take its executables from that same
   `ARBACE_GATE_EXES/KEY20`, a hit after a gate run of the checkout's key, else two Go-hosted builds), Clojure's suite on the test build (`test/arbace-go-results.edn`),
-  the oracle against the frozen reference, and goi's essential check (`bin/goi check
+  the oracle against the frozen reference (its runner on stage 0 since 2026-11-30: no JVM), and goi's essential check (`bin/goi check
   --essential`: `$GOROOT/test`'s programs of `test/goi/essential.txt` interpreted against gc), Java's
   essential check (`bin/java-check --essential`: the jtreg tests of `test/java/essential.txt`
   interpreted from their committed forms against the JDK's recorded runs), and the generated variants'
   check (`bin/generated-check`, F7.3: `arbace/lang/go/CompilerNodes.ae` and `CompilerAOTFn.ae`, and
   since GP7 repr/go's generated Go forms, the dumper `go/arbace/repr/go/godump` and the renamed copy of gc's
-  syntax `go/arbace/repr/go/internal/syntax`, regenerated and compared with the committed files), and since 2026-10-24 `bin/j2g-edge verify` on the
-  frozen JVM (j2g's edge recorded afresh: an embedded namespace's new JDK class makes `jdk/edge.edn`
-  stale), and `bin/reap` (REAP1: the REAP matrix judged from the checks' recorded results, seconds), and since REAP8 the new levels' essential subsets (doc/FULL-SUPPORT-SURVEY.md, "As built: REAP8"): `bin/goi check --aot --essential` (`test/goi/essential-aot.txt`), `bin/java-check --essential-compiled` (the essential tests that pass compiled, one program cached by key) and `bin/clojure-tests --aot --essential` (`test/clojure/essential-aot.txt`'s namespaces compiled alone, cached by key), and since REAP7b `bin/arbace-go --build-program --check mixed` (a user's program of the three languages, its Go package compiled through its own goi table, built on the gate's executable, cached by key, and run; `--weekly` all of `test/programs/`), and since SM9 Scheme's essential subsets, about 1.5 minutes in two chains (`si-essential`: `bin/si unit`, `test --si`, `check --only test/scheme/essential-check.txt` with the negative controls, `r7rs`, `srfi`, then `check --aot --only test/scheme/essential-aot.txt`, si-aot-essential's before the crops tier; `scheme-read-essential`: repr/scheme's read check and round trip over every corpus but whimsical, `spec-check`, `bin/si corpora files`; on stage 0 and Go alone, Chez's dumps of the essential corpora from `test/scheme/records/essential/`, SCS2 (a); the hosts `:chez` and `:chibi`, `test/gate/steps.edn`'s `:host-ids`, the oracle tier's), and since O8 OCaml's essential subsets, about 1.5 minutes in two chains (`oi-essential`: `bin/oi test`, `repl-check`, `check --only-list test/ocaml/essential-check.txt`, OC67 (a), with the negative control, then the four judgments of the records, OC160 (a), oi-divergences' before the crops tier; `ocaml-read-essential`: `bin/repr-ocaml corpus check`, `roundtrip --text samples stdlib`, `menhir --check`, `embed-check`, `ocamllex-check`, `ocamlyacc-check`, `own-read --check`; no AOT step, OC95 (a); on stage 0 and Go alone, the host `:ocaml` the oracle tier's), the heavy steps, the whole-program j2g runs among them, one at a time under the heavy lock. Since the crops tier (the user, 2026-11-17;
+  syntax `go/arbace/repr/go/internal/syntax`, regenerated and compared with the committed files), and since 2026-10-24 `bin/j2g-edge verify`
+  (j2g's edge recorded afresh: an embedded namespace's new JDK class makes `jdk/edge.edn` stale; on the frozen JVM until
+  2026-11-30, since on stage 0: the gate build's two j2g runs' questions, `KEY20/amd64/{j2g,j2g-tests}/edge-asked.edn`, answered from
+  the platform's class files, with its negative control; the JVM's record the oracle tier's `j2g-edge-jvm`), and `bin/reap` (REAP1: the REAP matrix judged from the checks' recorded results, seconds), and since REAP8 the new levels' essential subsets (doc/FULL-SUPPORT-SURVEY.md, "As built: REAP8"): `bin/goi check --aot --essential` (`test/goi/essential-aot.txt`), `bin/java-check --essential-compiled` (the essential tests that pass compiled, one program cached by key) and `bin/clojure-tests --aot --essential` (`test/clojure/essential-aot.txt`'s namespaces compiled alone, cached by key), and since REAP7b `bin/arbace-go --build-program --check mixed` (a user's program of the three languages, its Go package compiled through its own goi table, built on the gate's executable, cached by key, and run; `--weekly` all of `test/programs/`), and since SM9 Scheme's essential subsets, about 1.5 minutes in two chains (`si-essential`: `bin/si unit`, `test --si`, `check --only test/scheme/essential-check.txt` with the negative controls, `r7rs`, `srfi`, then `check --aot --only test/scheme/essential-aot.txt`, si-aot-essential's before the crops tier; `scheme-read-essential`: repr/scheme's read check and round trip over every corpus but whimsical, `spec-check`, `bin/si corpora files`; on stage 0 and Go alone, Chez's dumps of the essential corpora from `test/scheme/records/essential/`, SCS2 (a); the hosts `:chez` and `:chibi`, `test/gate/steps.edn`'s `:host-ids`, the oracle tier's), and since O8 OCaml's essential subsets, about 1.5 minutes in two chains (`oi-essential`: `bin/oi test`, `repl-check`, `check --only-list test/ocaml/essential-check.txt`, OC67 (a), with the negative control, then the four judgments of the records, OC160 (a), oi-divergences' before the crops tier; `ocaml-read-essential`: `bin/repr-ocaml corpus check`, `roundtrip --text samples stdlib`, `menhir --check`, `embed-check`, `ocamllex-check`, `ocamlyacc-check`, `own-read --check`; no AOT step, OC95 (a); on stage 0 and Go alone, the host `:ocaml` the oracle tier's), the heavy steps, the whole-program j2g runs among them, one at a time under the heavy lock. Since the crops tier (the user, 2026-11-17;
   doc/GATE-DIET-SURVEY.md, "As built: the crops tier") the essential gate is the core (makefile, markers, seed, stage0, go-build, go-smoke,
   diffcheck, suite-go, oracle-go, goi-check, goi-aot-essential, java-check, java-check-judge, java-compiled, suite-aot-essential,
   programs, generated, jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md,
@@ -674,7 +696,7 @@ Prior art:
   check --from`: the tool build's own j2g run, javac's world translated once; `verify`:
   javac's forms read afresh by javac on Arbace, `classes baseline samples jdk java.base`), then
   repr/java's checks on the tool (JN5, JFS9): `bin/repr-java
-  check --suite`, `bin/repr-java roundtrip --corpus {part} --text` per corpus part (then mode `:full`
+  check` (no JVM since 2026-12-01: the forms against their hashes and the oracle tier's suite record), `bin/repr-java roundtrip --corpus {part} --text` per corpus part (then mode `:full`
   printed back to the original Java, byte for byte; the classes level by javac on Arbace),
   `bin/jrt-convert verify` (`jdk/` converted afresh, byte for byte), `bin/clojure-tests
   --java-fixtures verify` (the verifies compare the provenance but its host, which names the tool
@@ -697,8 +719,8 @@ Prior art:
   and repr/rust (`bin/repr-haskell`, `bin/repr-rust` round trips), unparked 2026-11-03, are in `--full` again (`haskell-roundtrip`,
   `rust-roundtrip` and their crops' chains). Run it when the Java forms'
   front end, repr/java, repr/go, j2g or jrt change (after a change to `overlay/jdk/java.base`, jrt's closure
-  or repr/java, `bin/jrt-convert update` first; after a change to what j2g asks of the JVM,
-  `bin/j2g-edge update`). `--full` is serial by default since GT3 (GTS13 (a); at once its chains overload a 62 GB host:
+  or repr/java, `bin/jrt-convert update` first; after a change to what j2g asks of its edge,
+  `bin/j2g-edge update`, after a gate build of the change). `--full` is serial by default since GT3 (GTS13 (a); at once its chains overload a 62 GB host:
   REAP9's runs, 2026-10-26). Since GD1 (doc/GATE-DIET-SURVEY.md, GDS1-GDS20 decided 2026-11-13, "As built: GD1") the night
   runs `bin/night` (its header the contract: a clean checkout at its upstream, the disk at most 85%, one gate, a pass
   fast-forwarding `--ff DIR`): `bin/gate --nightly` (GT8.4's subsets and slices; since GD2 every rotated subset by one rule, `bin/gate-subsets`; since

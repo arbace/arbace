@@ -70,6 +70,17 @@ printf 'require\t${FAKE_CMD:-fakec}\nexe\t${FAKE_CMD:-fakec}\n' > "$w/fake3.tsv"
 cp "$w/bin/fakec" "$w/bin/otherc"; echo '# other' >> "$w/bin/otherc"
 e1=$( PATH=$w/bin:$PATH; unset FAKE_CMD; gate_host_id "$w/fake3.tsv"); e2=$( PATH=$w/bin:$PATH; FAKE_CMD=otherc gate_host_id "$w/fake3.tsv")
 [ "$e1" != "$e2" ] && [ "$e1" != none ] && [ "$e2" != none ] && ok "\${NAME:-DEFAULT}: the environment's command, else the default" || bad "\${NAME:-DEFAULT}: $e1 $e2"
+# JO4 (JDO7 (a)): :require-dir, a tree a resolver finds (:jdk26u's bin/jdk26u path): none when the command fails or prints no
+# directory; else {dir}, its path in no identity (two paths with the same items' lines give one identity)
+mkdir -p "$w/tree1" "$w/tree2"; echo same > "$w/tree1/id"; echo same > "$w/tree2/id"
+printf 'require-dir\techo\t${FAKE_TREE:-%s}\nfile\t{dir}/id\n' "$w/tree1" > "$w/fake4.tsv"
+t1=$(unset FAKE_TREE; gate_host_id "$w/fake4.tsv"); t2=$(FAKE_TREE=$w/tree2 gate_host_id "$w/fake4.tsv")
+t3=$(FAKE_TREE=$w/no-tree gate_host_id "$w/fake4.tsv")
+printf 'require-dir\tfalse\nfile\t%s/tree1/id\n' "$w" > "$w/fake5.tsv"; t4=$(gate_host_id "$w/fake5.tsv")
+echo other > "$w/tree2/id"; t5=$(FAKE_TREE=$w/tree2 gate_host_id "$w/fake4.tsv")
+[ "$t1" != none ] && [ "$t1" = "$t2" ] && [ "$t3" = none ] && [ "$t4" = none ] && [ "$t5" != "$t1" ] && [ "$t5" != none ] \
+  && ok ":require-dir: none for a failing command or no directory; the tree's items, not its path, in the identity" \
+  || bad ":require-dir: $t1 $t2 $t3 $t4 $t5"
 
 # ---- hosts.edn gains the named hosts only
 cat > "$w/t1.edn" <<'F'
@@ -99,7 +110,7 @@ gate_crop_pins_list "$w/pins.edn" > "$w/pins-awk.tsv"; crops pins "$w/pins.edn" 
 cmp -s "$w/pins-awk.tsv" "$w/pins-ae.tsv" && [ "$(cut -f1 "$w/pins-awk.tsv" | LC_ALL=C sort | tr '\n' ' ')" = "$(cut -f1 "$w/pins0.tsv" | LC_ALL=C sort | tr '\n' ' ')" ] \
   && ok "the gated crops' pins (steps.edn's; not :zz-test's empty entry), awk and gate.crops alike" \
   || { bad "the pins differ or are wrong"; diff "$w/pins-awk.tsv" "$w/pins-ae.tsv"; cat "$w/pins-awk.tsv"; }
-cmp -s "$w/pins0.tsv" "$w/pins0-ae.tsv" && [ "$(cut -f1 "$w/pins0.tsv" | LC_ALL=C sort | tr '\n' ' ')" = "asm-amd64 asm-arm64 cpp haskell llvm ocaml python rust scheme " ] && ok "steps.edn gates C++, Haskell, LLVM IR, OCaml, Rust and Scheme (merge plan batches 1-2), the two assembly crops (AX10) and Python (queue 317): --pins checks their pins" || bad "steps.edn's crop pins: $(cat "$w/pins0.tsv")"
+cmp -s "$w/pins0.tsv" "$w/pins0-ae.tsv" && [ "$(cut -f1 "$w/pins0.tsv" | LC_ALL=C sort | tr '\n' ' ')" = "asm-amd64 asm-arm64 asm-riscv64 cpp haskell llvm ocaml python rust scheme " ] && ok "steps.edn gates C++, Haskell, LLVM IR, OCaml, Rust and Scheme (merge plan batches 1-2), the two assembly crops (AX10), Python (queue 317) and riscv64 assembly (RV9): --pins checks their pins" || bad "steps.edn's crop pins: $(cat "$w/pins0.tsv")"
 
 # ---- GTS216 (a)'s chains
 cat > "$w/cc.edn" <<'F'
@@ -122,7 +133,7 @@ crops concurrent "$w/cc.edn" > "$w/cc.out" 2>&1
 [ "$(tr '\n' ' ' < "$w/cc.out")" = "a b " ] && ok "concurrent chains: a (its needs in the chain or outside :full) and b; not the four's, :heavy, a part above 4 GiB, a need on another chain, one another chain needs, no :mem-gib, nor c past :max-gib" \
   || bad "concurrent chains: $(cat "$w/cc.out")"
 crops concurrent "$src/test/gate/steps.edn" > "$w/cc0.out" 2>&1
-[ "$(tr '\n' ' ' < "$w/cc0.out")" = "haskell-target-probe scheme-full ocaml-full llvm-full asm-amd64-full asm-arm64-full pyi-aot python-read " ] && ok "steps.edn: the gated crops' chains beside the serial run (not haskell-lib since HF10-P29/P32 (3b577236f, ec06f5853): hsi-check and hsi-check-aot, the serial run's, use its outputs, so it is a chain another needs; haskell-roundtrip is out of --full), haskell-target-probe (HFS-I9 (b)), scheme-full, ocaml-full, llvm-full: merge plan batches 1-2; asm-amd64-full, asm-arm64-full: AX10; wasm-full: WA1-WA3 (B1, WAS23 (a), its crop in :new-crops since B1's revisit) until gate-split (2026-11-20: wai-go-aot's three slices side by side, 7 GiB, past :max-step-gib), pyi-aot: Python's (queue 317; pyi-full's pyi-runtime is 5 GiB, past :max-step-gib), python-read since gate-split (within :max-gib once wasm-full left); cpp-full's cpp-check is 8 GiB, past :max-step-gib, and since GD1 rust-full's rsi-essential too, its 6.7 GiB peak declared)" || bad "steps.edn's chains: $(cat "$w/cc0.out")"
+[ "$(tr '\n' ' ' < "$w/cc0.out")" = "haskell-target-probe scheme-full ocaml-ppx-expect llvm-full asm-amd64-full asm-arm64-full python-read asm-riscv64-full rv64i-weekly rv64i-torture " ] && ok "steps.edn: the gated crops' chains beside the serial run (RV9: asm-riscv64-full, and the weekly rv64i-weekly and rv64i-torture; not haskell-lib since HF10-P29/P32 (3b577236f, ec06f5853): hsi-check and hsi-check-aot, the serial run's, use its outputs, so it is a chain another needs; haskell-roundtrip is out of --full), haskell-target-probe (HFS-I9 (b)), scheme-full, llvm-full: merge plan batches 1-2; ocaml-full until pregate-1130 (6b50858cb, c0afca7b7: oi-aot 20 GiB and :heavy, oi-suite-aot 6 GiB, both past :max-step-gib); ocaml-ppx-expect, the weekly ppx record's chain, since queue 548 (cebc27496); asm-amd64-full, asm-arm64-full: AX10; wasm-full: WA1-WA3 (B1, WAS23 (a), its crop in :new-crops since B1's revisit) until gate-split (2026-11-20: wai-go-aot's three slices side by side, 7 GiB, past :max-step-gib), pyi-aot: Python's (queue 317; pyi-full's pyi-runtime is 5 GiB, past :max-step-gib) until py-core (9d7d2ee6c, 2026-11-24: its pyi-runtime-textsig 3 -> 6 GiB, past :max-step-gib), python-read since gate-split (within :max-gib once wasm-full left); cpp-full's cpp-check is 8 GiB, past :max-step-gib, and since GD1 rust-full's rsi-essential too, its 6.7 GiB peak declared)" || bad "steps.edn's chains: $(cat "$w/cc0.out")"
 
 # ---- the rules
 mkdir -p "$w/r/test/ocaml"; echo '{}' > "$w/r/test/ocaml/controls.edn"; echo x > "$w/r/test/ocaml/other.edn"

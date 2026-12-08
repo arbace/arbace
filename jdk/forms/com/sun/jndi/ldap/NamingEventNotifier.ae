@@ -1,0 +1,150 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/NamingEventNotifier.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(com.sun.jndi.toolkit.ctx Continuation)
+        '(java.io IOException)
+        '(java.util Vector)
+        '(javax.naming Binding
+                       CompositeName
+                       InterruptedNamingException
+                       Name
+                       NamingEnumeration
+                       NamingException)
+        '(javax.naming.directory SearchResult)
+        '(javax.naming.event EventContext NamingEvent NamingExceptionEvent NamingListener)
+        '(javax.naming.ldap Control HasControls))
+
+(defclass ^:final NamingEventNotifier
+  :implements [Runnable]
+
+  (field ^:private ^:static ^:final ^boolean debug false)
+
+  (field ^:private ^{:tag (Vector NamingListener)} namingListeners)
+
+  (field ^:private ^Thread worker)
+
+  (field ^:private ^LdapCtx context)
+
+  (field ^:private ^EventContext eventSrc)
+
+  (field ^:private ^EventSupport support)
+
+  (field ^:private ^{:tag (NamingEnumeration SearchResult)} results)
+
+  (field ^NotifierArgs info)
+
+  (constructor :throws [NamingException] [this ^EventSupport support ^LdapCtx ctx ^NotifierArgs info
+                                          ^NamingListener firstListener]
+    (set! (.-info this) info)
+    (set! (.-support this) support)
+    (let [^:mutable ^Control psearch nil]
+      (try
+        (set! psearch (PersistentSearchControl. (.-mask info) true true Control/CRITICAL))
+        (catch IOException e
+          (let [ne (NamingException. "Problem creating persistent search control")]
+            (.setRootCause ne e)
+            (throw ne))))
+      (set! context (cast LdapCtx (.newInstance ctx (new Control/1 [psearch]))))
+      (set! eventSrc ctx)
+      (set! namingListeners (^:diamond Vector.))
+      (.addElement namingListeners firstListener)
+      (set! worker (Thread. this))
+      (.setDaemon worker true)
+      (.start worker)))
+
+  (method addNamingListener ^void [this ^NamingListener l]
+    (.addElement namingListeners l))
+
+  (method removeNamingListener ^void [this ^NamingListener l]
+    (.removeElement namingListeners l))
+
+  (method hasNamingListeners ^boolean [this]
+    (> (.size namingListeners) 0))
+
+  (method ^:public run ^void [this]
+    (try
+      (let [cont (Continuation.)]
+        (.setError cont this (.-name info))
+        (let [^Name nm (if (or (nil? (.-name info)) (.isEmpty (.-name info)))
+                           ^Name (CompositeName.)
+                           (.add (CompositeName.) (.-name info)))]
+          (set! results (.searchAux context nm (.-filter info) (.-controls info) true false cont))
+          (.setStartName (cast LdapSearchEnumeration results) (.-currentParsedDN context))
+          (let [^:mutable ^SearchResult si nil
+                ^:mutable ^Control/1 respctls nil
+                ^:mutable ^EntryChangeResponseControl ec nil
+                ^:mutable ^long changeNum 0]
+            (while (.hasMore results)
+              (set! si (cast SearchResult (.next results)))
+              (set! respctls (when (instance? HasControls si) (.getControls (cast HasControls si))))
+              (when debug
+                (.println System/err (java-str "notifier: " si))
+                (.println System/err (java-str "respCtls: " respctls)))
+              (when (some? respctls)
+                (loop [^int i 0]
+                  (when (< i (alength respctls))
+                    (when (instance? EntryChangeResponseControl (aget respctls i))
+                      (set! ec (cast EntryChangeResponseControl (aget respctls i)))
+                      (set! changeNum (.getChangeNumber ec))
+                      (switch (.getChangeType ec)
+                        EntryChangeResponseControl/ADD (.fireObjectAdded this si changeNum)
+                        EntryChangeResponseControl/DELETE (.fireObjectRemoved this si changeNum)
+                        EntryChangeResponseControl/MODIFY (.fireObjectChanged this si changeNum)
+                        EntryChangeResponseControl/RENAME
+                          (.fireObjectRenamed this si (.getPreviousDN ec) changeNum))))))))))
+      (catch InterruptedNamingException e
+        (when debug (.println System/err "NamingEventNotifier Interrupted")))
+      (catch NamingException e (.fireNamingException this e) (.removeDeadNotifier support info))
+      (finally (.cleanup this)))
+    (when debug (.println System/err "NamingEventNotifier finished")))
+
+  (method ^:private cleanup ^void [this]
+    (when debug (.println System/err "NamingEventNotifier cleanup"))
+    (try
+      (when (some? results)
+        (when debug (.println System/err "NamingEventNotifier enum closing"))
+        (.close results)
+        (set! results nil))
+      (when (some? context)
+        (when debug (.println System/err "NamingEventNotifier ctx closing"))
+        (.close context)
+        (set! context nil))
+      (catch NamingException e)))
+
+  (method stop ^void [this]
+    (when debug (.println System/err "NamingEventNotifier being stopping"))
+    (when (some? worker) (.interrupt worker) (set! worker nil)))
+
+  (method ^:private fireObjectAdded ^void [this ^Binding newBd ^long changeID]
+    (when-not (or (nil? namingListeners) (== (.size namingListeners) 0))
+      (let [e (NamingEvent. eventSrc NamingEvent/OBJECT_ADDED newBd nil changeID)]
+        (.queueEvent support e namingListeners))))
+
+  (method ^:private fireObjectRemoved ^void [this ^Binding oldBd ^long changeID]
+    (when-not (or (nil? namingListeners) (== (.size namingListeners) 0))
+      (let [e (NamingEvent. eventSrc NamingEvent/OBJECT_REMOVED nil oldBd changeID)]
+        (.queueEvent support e namingListeners))))
+
+  (method ^:private fireObjectChanged ^void [this ^Binding newBd ^long changeID]
+    (when-not (or (nil? namingListeners) (== (.size namingListeners) 0))
+      (let [oldBd (Binding. (.getName newBd) nil (.isRelative newBd))
+            e (NamingEvent. eventSrc NamingEvent/OBJECT_CHANGED newBd oldBd changeID)]
+        (.queueEvent support e namingListeners))))
+
+  (method ^:private fireObjectRenamed ^void [this ^Binding newBd ^String oldDN ^long changeID]
+    (when-not (or (nil? namingListeners) (== (.size namingListeners) 0))
+      (let [^:mutable ^Binding oldBd nil]
+        (try
+          (let [dn (javax.naming.ldap.LdapName. oldDN)]
+            (when (.startsWith dn (.-currentParsedDN context))
+              (let [relDN (.toString (.getSuffix dn (.size (.-currentParsedDN context))))]
+                (set! oldBd (Binding. relDN nil)))))
+          (catch NamingException e))
+        (when (nil? oldBd) (set! oldBd (Binding. oldDN nil false)))
+        (let [e (NamingEvent. eventSrc NamingEvent/OBJECT_RENAMED newBd oldBd changeID)]
+          (.queueEvent support e namingListeners)))))
+
+  (method ^:private fireNamingException ^void [this ^NamingException e]
+    (when-not (or (nil? namingListeners) (== (.size namingListeners) 0))
+      (let [evt (NamingExceptionEvent. eventSrc e)] (.queueEvent support evt namingListeners)))))

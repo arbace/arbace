@@ -87,7 +87,8 @@
 #             JN7: jrt.classfile, Arbace's class-file reader, the JDK's classes from the platform)
 #   report    report.md and report.edn; manifest.sha256 (every file of src and conv)
 # Environment:
-#   JDK        jdk26u's checkout (default /root/jdk26u)
+#   JDK        jdk26u's tree (default bin/lib/jdk26u.bash's jdk26u_root: /root/jdk26u at the pin, else
+#              the tree bin/jdk26u fetch verified)
 #   SURFACE    the java-surface data (default doc/go/java-surface.edn; `bin/java-surface F`
 #              recomputes it)
 #   REPR_JAVA_EXE  javac's tool executable, which runs repr/java, javac and the generators
@@ -114,7 +115,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 . bin/lib/tools.bash
 . bin/lib/repr-java/host.bash
-jdk=${JDK:-/root/jdk26u}
+. bin/lib/jdk26u.bash
+jdk=$(jdk26u_dir)
 if [ "${1:-}" = derive ]; then
   shift
   # JOP5 (a): the generated files it derives from (HeapByteBuffer(R).java, SocketOptionRegistry.java) under the generated
@@ -278,6 +280,32 @@ preproc_src() {
     cmp -s "$o" "$b" || { echo "jrt-convert: ${o#*/java.base/} differs from the JDK build's $b" >&2; return 1; }
     echo "   ${o#*/java.base/}: generated, the JDK build's byte for byte" >&2
   fi
+}
+
+# xml_clean SRC DATA [all] (java-ffm-1127): java.xml's resource files under SRC (its share/classes) into DATA as the JDK
+# build puts them into the module: the .dtd, .xsd, .xml, .ent and .mod files copied (Java.gmk's COPY), the .properties
+# files cleaned (Java.gmk's CLEAN: make/common/JavaCompilation.gmk's add_file_to_clean, its two seds and its sort, make's
+# LC_ALL=C), the base locale's alone (a name ending _xx or _xx_YY is a translation) unless the third argument is all;
+# held to the build's module (generated.edn's :data, modules/java.xml) byte for byte. java.xml.crypto's too (java-tail-1129),
+# all of them: its one bundle is the English one, com/sun/org/apache/xml/internal/security/resource/xmlsecurity_en
+xml_clean() {
+  local src=$1 dst=$2 rel
+  (cd "$src" && find . -type f \( -name '*.dtd' -o -name '*.xsd' -o -name '*.xml' -o -name '*.ent' -o -name '*.mod' \
+       -o -name '*.properties' \) | sed 's|^\./||' | LC_ALL=C sort) |
+    if [ "${3:-}" = all ]; then cat; else grep -v -E '_[a-z][a-z](_[A-Z][A-Z])?\.properties$'; fi > "$dst/.xml-resources" || return 1
+  [ -s "$dst/.xml-resources" ] || { echo "jrt-convert: no java.xml resources under $src" >&2; return 1; }
+  while read -r rel; do
+    mkdir -p "$dst/$(dirname "$rel")" || return 1
+    case $rel in
+      *.properties)
+        ( cat "$src/$rel" && echo "" ) \
+          | sed -e 's/\([^\\]\):/\1\\:/g' -e 's/\([^\\]\)=/\1\\=/g' -e 's/\([^\\]\)!/\1\\!/g' -e 's/^[ 	]*#.*/#/g' \
+          | sed -e '/^#/d' -e '/^$/d' -e :a -e '/\\$/N; s/\\\n//; ta' -e 's/^[ 	]*//;s/[ 	]*$//' -e 's/\\=/=/' \
+          | LC_ALL=C sort > "$dst/$rel" || return 1 ;;
+      *) cp "$src/$rel" "$dst/$rel" || return 1 ;;
+    esac
+  done < "$dst/.xml-resources"
+  rm -f "$dst/.xml-resources"
 }
 
 generate() {
@@ -606,6 +634,19 @@ generate() {
   # installs it: a copy of src/java.logging/share/conf/logging.properties (LogManager's variant
   # reads it as the resource conf/logging.properties)
   cp "$jdk/src/java.logging/share/conf/logging.properties" "$data/conf/logging.properties" || return 1
+  # java.xml's resources (java-ffm-1127): the java.xml module's resource files as make/modules/java.xml/Java.gmk puts
+  # them into the module (COPY += .dtd .xsd .xml .ent .mod: copied; CLEAN += .properties: JavaCompilation.gmk's
+  # add_file_to_clean, below), the base locale's alone (the Go build's locales are en-US's): Xerces', Xalan's and the
+  # catalog's message bundles, the serializer's entities and encodings, and the JDK's built-in catalog with its W3C DTDs
+  # and schemas, which javac's tool world reads (its ResourceBundle variant reads NAME.properties from the executable's
+  # resources; JdkXmlConfig's CatalogHolder variant the catalog). Without them Xerces' regular expressions fail
+  # ("Installation Problem???": every XML Schema's built-in types, t08094-t08096) and so does the JDK catalog's parse
+  xml_clean "$jdk/src/java.xml/share/classes" "$data" || return 1
+  # java.xml.crypto's resources (java-tail-1129), as make/modules/java.xml.crypto/Java.gmk puts them into its module (COPY
+  # += .dtd .xml, CLEAN += .properties): XML signature's message bundle, which its I18n reads in XMLDSigRI's initializer
+  # (Init.init; t08077 t08078: "Can't find bundle for base name com.sun.org.apache.xml.internal.security/resource/
+  # xmlsecurity"), and the resource configuration's DTD and default file; javac's tool world holds java.xml.crypto
+  xml_clean "$jdk/src/java.xml.crypto/share/classes" "$data" all || return 1
   # F9's sun.nio.fs.UnixConstants (B2, 2026-11-15), as make/modules/java.base/gensrc/GensrcMisc.gmk's
   # generate-preproc-src makes it, the way bin/javac-vendor gensrc does (JCS369 (a), test/javac-platform/gensrc.bash's
   # gensrc_preproc): the template preprocessed by repr/c's preprocessor on C's own target (no gcc) with the build's
@@ -853,7 +894,13 @@ if has generate; then
     echo " :data {"
     (cd "$work/data" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while read -r rel; do
       # lib/ and conf/: the image's own files (tzdb.dat, java.security), against the build's jdk/
-      case $rel in lib/*|conf/*) ref=${conf:+$(dirname "$conf")/jdk/$rel} ;; *) ref=${modules_ref:+$modules_ref/$rel} ;; esac
+      # java.xml's (xml_clean), against the build's modules/java.xml
+      case $rel in
+        lib/*|conf/*) ref=${conf:+$(dirname "$conf")/jdk/$rel} ;;
+        com/sun/org/apache/xml/internal/security/*) ref=${modules_ref:+$(dirname "$modules_ref")/java.xml.crypto/$rel} ;;
+        com/sun/org/apache/*|javax/xml/*|jdk/xml/*) ref=${modules_ref:+$(dirname "$modules_ref")/java.xml/$rel} ;;
+        *) ref=${modules_ref:+$modules_ref/$rel} ;;
+      esac
       if [ -z "$ref" ] || [ ! -f "$ref" ]; then v=:no-reference
       elif [ "$rel" = lib/security/cacerts ] && cmp -s "$work/data/$rel" "$ref"; then v=:build-image  # copied from it (above)
       elif cmp -s "$work/data/$rel" "$ref"; then v=:same

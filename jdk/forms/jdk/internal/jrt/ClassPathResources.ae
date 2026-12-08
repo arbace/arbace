@@ -9,7 +9,12 @@
                   IOException
                   InputStream
                   UncheckedIOException)
-        '(java.net JarURLConnection MalformedURLException URL URLClassLoader URLConnection)
+        '(java.net JarURLConnection
+                   MalformedURLException
+                   URL
+                   URLClassLoader
+                   URLConnection
+                   URLStreamHandler)
         '(java.nio.charset StandardCharsets)
         '(java.util ArrayList
                     Collections
@@ -47,7 +52,7 @@
       executable))
 
   (method ^:private ^:static path ^{:tag (List String)} []
-    (let [^{:tag (List String)} dirs (ArrayList.)
+    (let [^{:tag (List String)} dirs (^:diamond ArrayList.)
           p (System/getenv "ARBACE_PATH")]
       (when (some? p)
         (for-each [^String d (HostStore/pathEntries p)]
@@ -62,8 +67,8 @@
   (method ^:private ^:static roots ^{:tag (List String)} []
     (locking ClassPathResources
       (when (nil? roots)
-        (let [^{:tag (List String)} ks (ArrayList.)
-              b (ClassPathResources/bytes0 "META-INF/arbace/roots")]
+        (let [^{:tag (List String)} ks (^:diamond ArrayList.)
+              b (ClassPathResources/bytes0 "META-INF/arbace/roots-index")]
           (when (some? b)
             (for-each [^String line (.split (String. b StandardCharsets/UTF_8) "\n")]
               (let [i (.indexOf line \space)] (when (> i 0) (.add ks (.substring line 0 i))))))
@@ -74,7 +79,7 @@
 
   (method ^:private ^:static ^:synchronized entries ^{:tag (List String)} []
     (when (nil? entries)
-      (let [^{:tag (List String)} names (ArrayList.)
+      (let [^{:tag (List String)} names (^:diamond ArrayList.)
             b (ClassPathResources/bytes0 "META-INF/arbace/classpath")]
         (when (some? b)
           (for-each [^String line (.split (String. b StandardCharsets/UTF_8) "\n")]
@@ -87,7 +92,7 @@
 
   (method ^:private ^:static ^:synchronized owners ^{:tag (Map String Integer)} []
     (when (nil? owners)
-      (let [^{:tag (Map String Integer)} m (HashMap.)
+      (let [^{:tag (Map String Integer)} m (^:diamond HashMap.)
             b (ClassPathResources/bytes0 "META-INF/arbace/owners")]
         (when (some? b)
           (for-each [^String line (.split (String. b StandardCharsets/UTF_8) "\n")]
@@ -103,10 +108,10 @@
 
   (method ^:private ^:static ^:synchronized listings ^{:tag (List (List String))} []
     (when (nil? listings)
-      (let [^{:tag (List (List String))} ls (ArrayList.)]
+      (let [^{:tag (List (List String))} ls (^:diamond ArrayList.)]
         (loop [^int k 0]
           (when (< k (.size (ClassPathResources/entries)))
-            (.add ls (ArrayList.))
+            (.add ls (^:diamond ArrayList.))
             (recur (unchecked-inc-int k))))
         (let [b (ClassPathResources/bytes0 "META-INF/arbace/entries")]
           (when (some? b)
@@ -120,6 +125,75 @@
           (set! listings ls))))
     listings)
 
+  (field ^:private ^:static ^{:tag (Map Integer String)} locations)
+
+  (method ^:private ^:static ^:synchronized locations ^{:tag (Map Integer String)} []
+    (when (nil? locations)
+      (let [^{:tag (Map Integer String)} m (^:diamond HashMap.)
+            b (ClassPathResources/bytes0 "META-INF/arbace/locations")]
+        (when (some? b)
+          (for-each [^String line (.split (String. b StandardCharsets/UTF_8) "\n")]
+            (let [i (.indexOf line \space)]
+              (when (> i 0)
+                (.put m
+                      (Integer/parseInt (.substring line 0 i))
+                      (.substring line (unchecked-add-int i 1)))))))
+        (set! locations m)))
+    locations)
+
+  (field ^:private ^:static ^:final ^URLStreamHandler locatedFileHandler (LocatedFileHandler.))
+
+  (field ^:private ^:static ^:final ^URLStreamHandler locatedJarHandler (LocatedJarHandler.))
+
+  (defclass ^:static ^:final LocatedFileHandler
+    :extends URLStreamHandler
+
+    (method ^:protected openConnection ^URLConnection [this ^URL u]
+      (NoClassFileConnection. u)))
+
+  (defclass ^:static ^:final LocatedJarHandler
+    :extends Handler
+
+    (method ^:protected openConnection ^URLConnection [this ^URL u]
+      (NoClassFileConnection. u)))
+
+  (defclass ^:static ^:final NoClassFileConnection
+    :extends URLConnection
+
+    (constructor [this ^URL u] (super. u))
+
+    (method ^:public connect :throws [IOException] ^void [this]
+      (throw (FileNotFoundException.
+               (java-str (.-url this) " (a translated class has no class file)"))))
+
+    (method ^:public getInputStream :throws [IOException] ^InputStream [this]
+      (.connect this)
+      nil))
+
+  (method ^:private ^:static locatedClassFile ^URL [^String name]
+    (let [^{:tag (Map Integer String)} ls (ClassPathResources/locations)]
+      (when-not (.isEmpty ls)
+        (let [^{:tag (List Integer)} hs (ClassPathResources/holders name)
+              ^String loc (when-not (.isEmpty hs) (cast String (.get ls (.get hs 0))))]
+          (when (some? loc)
+            (try
+              (let [^:mutable f (File. loc)]
+                (try
+                  (set! f (.getCanonicalFile f))
+                  (catch IOException e (set! f (.getAbsoluteFile f))))
+                (let [base (.toString (ParseUtil/fileToEncodedURL f))
+                      enc (ParseUtil/encodePath name false)]
+                  (if (.endsWith loc ".jar")
+                      (URL. nil (java-str "jar:" base "!/" enc) locatedJarHandler)
+                      (URL. nil
+                            (java-str (if (.endsWith base "/") base (java-str base "/")) enc)
+                            locatedFileHandler))))
+              (catch MalformedURLException e nil)))))))
+
+  (method ^:private ^:static classFileURL ^URL [^String name]
+    (let [u (ClassPathResources/locatedClassFile name)]
+      (if (some? u) u (ClassPathResources/embeddedURL name))))
+
   (method ^:private ^:static lists ^boolean [^int k ^String name]
     (let [^{:tag (List (List String))} ls (ClassPathResources/listings)]
       (and (and (>= k 0) (< k (.size ls)))
@@ -130,7 +204,7 @@
       (if (.endsWith name "/") name (java-str name "/"))))
 
   (method ^:private ^:static holders ^{:tag (List Integer)} [^String name]
-    (let [^{:tag (List Integer)} ks (ArrayList.)]
+    (let [^{:tag (List Integer)} ks (^:diamond ArrayList.)]
       (when (some? name)
         (loop [^int k 0]
           (if (< k (.size (ClassPathResources/listings)))
@@ -147,7 +221,7 @@
           (ClassPathResources/embeddedURL (java-str "META-INF/arbace/roots/" k "/" name)))))
 
   (method ^:private ^:static directoryURLs ^{:tag (List URL)} [^String name]
-    (let [^{:tag (List URL)} urls (ArrayList.)
+    (let [^{:tag (List URL)} urls (^:diamond ArrayList.)
           d (ClassPathResources/dirName name)]
       (when (some? d)
         (for-each [^int k (ClassPathResources/holders d)]
@@ -155,7 +229,7 @@
       urls))
 
   (method ^:public ^:static classPath ^{:tag (List String)} []
-    (ArrayList. (ClassPathResources/entries)))
+    (^:diamond ArrayList. (ClassPathResources/entries)))
 
   (method ^:private ^:static entryIndex ^int [^String name]
     (if (nil? name) -1 (.indexOf (ClassPathResources/entries) name)))
@@ -247,20 +321,20 @@
                   ^URL u (when (some? b) (ClassPathResources/inDirectory b name))]
               (when (some? u) (return u))))
           (if (ClassPathResources/classFile name)
-              (ClassPathResources/embeddedURL name)
+              (ClassPathResources/classFileURL name)
               (let [^{:tag (List URL)} ds (ClassPathResources/directoryURLs name)]
                 (when-not (.isEmpty ds) (cast URL (.get ds 0))))))))
 
   (method ^:public ^:static findAll ^{:tag (List URL)} [^String name]
     (when (nil? name) (throw (NullPointerException.)))
-    (let [^{:tag (List URL)} urls (ArrayList.)]
+    (let [^{:tag (List URL)} urls (^:diamond ArrayList.)]
       (when (ClassPathResources/embedded0 name) (.add urls (ClassPathResources/embeddedURL name)))
       (for-each [^String k (ClassPathResources/roots)]
         (let [copy (java-str "META-INF/arbace/roots/" k "/" name)]
           (when (ClassPathResources/embedded0 copy)
             (.add urls (ClassPathResources/embeddedURL copy)))))
       (when (and (.isEmpty urls) (ClassPathResources/classFile name))
-        (.add urls (ClassPathResources/embeddedURL name)))
+        (.add urls (ClassPathResources/classFileURL name)))
       (when (.isEmpty urls) (.addAll urls (ClassPathResources/directoryURLs name)))
       (for-each [^String d (ClassPathResources/path)]
         (let [b (ClassPathResources/directoryURL d)
@@ -308,6 +382,19 @@
   (method ^:public ^:static systemResourceAsStream ^InputStream [^String name]
     (ClassPathResources/getResourceAsStream (ClassLoader/getSystemClassLoader) name))
 
+  (method ^:public ^:static jarHandler ^URLStreamHandler [] handler)
+
+  (method ^:private ^:static namesExecutable ^boolean [^String jarFile]
+    (let [exe (File. (ClassPathResources/executable))]
+      (try
+        (when (.equals jarFile (.toString (ParseUtil/fileToEncodedURL exe))) (return true))
+        (catch MalformedURLException e))
+      (if (not (.startsWith jarFile "file:"))
+          false
+          (.equals (.getAbsolutePath
+                     (File. (ParseUtil/decode (.substring jarFile (.length "file:")))))
+                   (.getAbsolutePath exe)))))
+
   (defclass ^:static ^:final EmbeddedHandler
     :extends Handler
 
@@ -315,7 +402,9 @@
       (let [s (.getFile u)
             i (.indexOf s "!/")]
         (when (< i 0) (throw (MalformedURLException. "no !/ in spec")))
-        (EmbeddedConnection. u (ParseUtil/decode (.substring s (unchecked-add-int i 2)))))))
+        (if (not (ClassPathResources/namesExecutable (.substring s 0 i)))
+            (.openConnection super u)
+            (EmbeddedConnection. u (ParseUtil/decode (.substring s (unchecked-add-int i 2))))))))
 
   (method ^:private ^:static entryAndPath ^Object/1 [^String name]
     (when (.startsWith name "META-INF/arbace/roots/")
@@ -356,7 +445,7 @@
                   (let [d (ClassPathResources/dirName plain)]
                     (when (and (some? d) (ClassPathResources/lists k d)) (new byte/1 0)))))))))
 
-  (field ^:private ^:static ^:final ^{:tag (Map Integer JarFile)} jarFiles (HashMap.))
+  (field ^:private ^:static ^:final ^{:tag (Map Integer JarFile)} jarFiles (^:diamond HashMap.))
 
   (method ^:static jarFile :throws [IOException] ^JarFile [^int k ^boolean caches]
     (locking jarFiles

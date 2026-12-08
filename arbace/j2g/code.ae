@@ -105,6 +105,23 @@
   the forms' positions (J2G-SPEC §4.3, §7.9.6)."
   nil)
 
+(def ^:dynamic *member-line?*
+  "Whether *line* is the member's own line (arbace.j2g.decls/member-line: its form's line in the forms
+  file), no statement's: in a class read with its Java lines a node's :java-line is then not compared
+  with it (a forms file's line and a Java line are of two files; java-tail-1129: ChainedExceptions'
+  a(), its member at the forms' line 55, its catch's throw new HighLevelException(e) at Java's 48,
+  t04701)."
+  false)
+
+(defn throw-line
+  "The Java line of a throw statement read with its Java lines, which the converter writes on the thrown
+  expression ((throw ^{:java/line 48} (HighLevelException. e))): the panic's, as javac's athrow is on the
+  throw's line (java-tail-1129, t04701); nil for any other node and in a class without Java lines."
+  [node]
+  (let [node (acc/unaccess node)]
+    (when (= :throw (:op node))
+      (:java-line (acc/unaccess (:expr node))))))
+
 (defn with-line
   "form with the current line as :j2g/line, unless it has one (lists only)."
   [form]
@@ -156,6 +173,13 @@
 (defn vt [node] (let [ty (a/value-type (:type node))] ty))
 
 (defn object-like? [d] (or (= d "Ljava/lang/Object;") (= d :null)))
+
+(defn outside-desc?
+  "Is d a class outside the closed world (a cut class, or one declared outside it: A8), whose Go type is any, as
+  Object's? Object's methods on such a value are jrt's helpers (invoke-val), as on an Object: Go's any has no
+  methods (the Ghidra demo's sleighcompile, 2026-12-01: DockingUtils' c.getClass() on a java.awt.Component)."
+  [d]
+  (and (string? d) (t/class-desc? d) (not (m/in-world? (t/desc->internal d)))))
 
 (defn zero-of
   "The Go zero value of descriptor d, as an expression."
@@ -520,6 +544,21 @@
         (str "class " (str/replace n "/" ".") " is outside the closed world: declarations only, from " o)
         (str "class " (str/replace n "/" ".") " is not in the closed world")))))
 
+(defn outside-interface?
+  "Is descriptor d an interface outside the closed world (not an array), declared (by the platform, A8): a class of the
+  world may implement it, so that its instances are those classes' (A32-edt, the Ghidra demo's G2, 2026-12-06)."
+  [d]
+  (and (string? d) (str/starts-with? d "L")
+       (let [n (t/desc->internal d)]
+         (and (not (m/in-world? n)) (some? (env/info n)) (env/interface? n)))))
+
+(defn outside-interface-array?
+  "Is descriptor d an array whose element type, all dimensions stripped, is an interface outside the closed world
+  (outside-interface?): an array of a class of the world implementing it is one by the JVM's array covariance
+  (Ticks[] instanceof ActionListener[]), tested by the cut Class object's array class (review-1206)."
+  [d]
+  (and (string? d) (t/array? d) (outside-interface? (subs d (t/array-dims d)))))
+
 (defn- desc-missing [d] (some class-missing (m/desc-classes d)))
 ;; a member's descriptor: a class declared outside the world (A8: m/outside?) is Go's any there, the member
 ;; existing (decls/class-methods, class-fields); a value of the class, a cast to it or an array of it stays missing
@@ -614,6 +653,11 @@
             (when (and (m/translated? mowner) (not (m/member-in-world? mowner (assoc (or mm node) :desc (:desc node)))))
               (str "method " (:name node) (:desc node) " is not in the closed world")))))
       :new (or (class-missing (:class node)) (mdesc-missing (:class node) (:desc (:ctor node)))
+               ;; its implicit parameters too, as decls/class-methods keeps the constructor: an inner class's outer
+               ;; instance of a class not in the world (refused: the Ghidra demo's ThemeColorTree, a JPanel, creating its
+               ;; ColorValueNode; sleighcompile, 2026-12-01), a captured local's class
+               (when (m/translated? (:class node))
+                 (mdesc-missing (:class node) (a/ctor-real-desc (:class node) (:ctor node))))
                (when (and (m/hand-written? (:class node)) (not= "java/lang/Object" (:class node)))
                  (let [n (nm/new-name (m/go-name (:class node)) (:desc (:ctor node)))]
                    (when-not (contains? (:funcs (:jrt m/*w*)) n)
@@ -626,7 +670,19 @@
                     scan (:jrt m/*w*)]
                 (when-not (or (contains? (:vars scan) s) (contains? (:consts scan) s))
                   (str "jrt lacks " (str/replace o "/" ".") "." (:name f)))))))
-      :cast (desc-missing (:class node))
+      ;; an enclosing instance read through this$0 of a class whose outer class is not in the world (refused or cut):
+      ;; the class has no this$0 field (decls/extra-fields) and no constructor (decls/class-methods), so no instance
+      (:this-path :outer-param-path)
+      (some (fn [c] (let [o (:outer (a/decl c))] (when (and o (not (m/in-world? o))) (class-missing o)))) (:path node))
+      ;; a captured local read through a field its class does not have (decls/captured-fields' :missing: a java.base
+      ;; class declared outside the world, the type of a JDK class's member nowhere, A8c): the class's constructor is
+      ;; not kept either (decls/class-methods, its real descriptor), so no instance reads it
+      :local (let [id (:id (:b node)) cap (:captured *f*)]
+               (when-let [[owner d] (get (:missing (meta cap)) id)]
+                 (when-not (contains? cap id) (fdesc-missing owner d))))
+      ;; A32-edt: a cast to an interface outside the world is checked by its cut Class object (cast-val)
+      :cast (when-not (or (outside-interface? (:class node)) (outside-interface-array? (:class node)))
+              (desc-missing (:class node)))
       :instance? nil
       :class-lit nil
       (:new-array :array-init) (desc-missing (:type node))
@@ -783,8 +839,12 @@
   later line its own line, as javac's (T7024096, t06142)."
   [node]
   (let [jl (:java-line node)]
-    (if (and jl *line* (> (long jl) (long *line*)) (#{:invoke :new} (:op node)))
-      (binding [*line* jl]
+    (if (and jl *line*
+             (or (and (#{:invoke :new} (:op node)) (or *member-line?* (> (long jl) (long *line*))))
+                 ;; a bound method reference's receiver checked for null on its own line, earlier or later
+                 ;; (javac's requireNonNull at the reference, 8172880: NullCheckLineNumberTest, t06329)
+                 (and (= :method-ref (:op node)) (= :bound (:kind node)) (not= (long jl) (long *line*)))))
+      (binding [*line* jl *member-line?* false]
         (let [r (expr* node)]
           (if (and (seq? (:x r)) (instance? arbace.lang.IObj (:x r)))
             (assoc r :x (vary-meta (:x r) assoc :j2g/line jl))
@@ -1042,6 +1102,12 @@
       (t/array? d) (v (m/array-test (pkg) :cast (coerce (:x x) (:t x) "Ljava/lang/Object;" (:nn x)) d
                                     (when-not (t/prim? (t/elem-type d)) (class-val (t/elem-type d))))
                       d)
+      ;; A32-edt (the Ghidra demo's G2, 2026-12-06): a cast to an interface outside the closed world (java.awt.event.
+      ;; ActionListener of a java.desktop subset without it), which a class of the world may implement: checked by
+      ;; its cut Class object, which the implementer's ClassInfo lists (out/class-registration), as the JVM's
+      ;; checkcast; its Go type is any
+      (outside-interface? d)
+      (v (list '.Cast_O__O (class-val d) (coerce (:x x) (:t x) "Ljava/lang/Object;" (:nn x))) d :nn (:nn x))
       ;; a cast to a class outside the closed world, which has no C_Cast (an instanceof
       ;; pattern's binding, whose cast is not a node of its own for missing-reason: javac's
       ;; file manager on a FileSystem's subclass): an operation-level stub, as an instance test
@@ -1066,6 +1132,12 @@
         o (coerce (:x x) (:t x) "Ljava/lang/Object;" (:nn x))
         cut (some #(not (m/in-world? %)) (m/desc-classes d))]
     (v (cond
+         ;; A32-edt: an interface outside the closed world, which a class of the world may implement: its cut Class
+         ;; object's isInstance (the implementer's ClassInfo lists it, out/class-registration), as the JVM's instanceof
+         (outside-interface? d) (list '.IsInstance_O__Z (class-val d) o)
+         ;; review-1206: an array of such an interface, ActionListener[]: the array test with the cut Class object as the
+         ;; component class (its ArrayClass's isInstance, the JVM's covariance: a Ticks[] is one)
+         (outside-interface-array? d) (m/array-test (pkg) :instance o d (class-val (t/elem-type d)))
          ;; nothing is an instance of a class outside the closed world
          cut (list (jsym "J2g_Discard") o)
          (t/array? d)
@@ -1228,6 +1300,16 @@
                                      (some #(and (= "finalize" (:name %)) (= "()V" (:desc %))) (:methods (env/info c)))))
                         (env/superclass-chain o))))))
 
+(defn- object-own?
+  "Is Object's method NAME DESC the one class O's instances have: no class of O's superclass chain below Object
+  declares it (java-small-1128: NonDirectSuper's OtherPackageTest.super.toString() from an anonymous class, whose owner
+  the analysis gives as the outer class's superclass, base.Base, which inherits Object's toString)?"
+  [o name desc]
+  (and (string? o) (not (str/starts-with? o "[")) (not (m/interface? o))
+       (not-any? (fn [c] (and (not= "java/lang/Object" c)
+                              (some #(and (= name (:name %)) (= desc (:desc %))) (:methods (env/info c)))))
+                 (env/superclass-chain o))))
+
 (defn receiver-null-check
   "The null check of value tv, a call Go takes as a statement: jrt.NN, typed *T, when tv's Go type is a pointer
   (a leaf class, String, an array), else J2g_NotNull[T], whose x compared as an any is nil for a nil interface
@@ -1280,9 +1362,12 @@
       ;; Throwable.printStackTrace(PrintWriter|PrintStream), Runtime.exec, Date.toInstant: j2g's
       ;; support function, the receiver first (jrt's classes cannot name the translated ones;
       ;; m/support-call-helpers)
+      ;; (a super call of a helper that dispatches to an override: the owner's body alone, m/support-super-helpers)
       (and (not= kind :static) (m/throwable-print-helper mowner name desc))
-      (let [[tv & as] (operands (cons (:target node) (:args node)) (cons nil ps))]
-        (rv (apply list (jsym (m/throwable-print-helper mowner name desc))
+      (let [[tv & as] (if (and (= kind :special) (not (:outer-super node)))
+                        (cons (this-val) (second (args-for desc (:args node))))
+                        (operands (cons (:target node) (:args node)) (cons nil ps)))]
+        (rv (apply list (jsym (m/support-call-helper kind mowner name desc))
                    (coerce (:x tv) (:t tv) (str "L" mowner ";") (:nn tv)) (map :x as))))
 
       ;; Date.from: j2g's support function (m/support-call-helpers)
@@ -1312,7 +1397,7 @@
         (cond
           (m/interface? mowner)
           (rv (apply list (m/class-sym (pkg) mowner (str "_" base)) ox (map :x args)))
-          (= mowner "java/lang/Object")
+          (or (= mowner "java/lang/Object") (object-own? mowner name desc))
           (case name
             "toString" (rv (list (jsym "Object_toString") ox))
             "hashCode" (rv (list (jsym "IdentityHash") ox))
@@ -1376,8 +1461,9 @@
             st (:t tv)
             recv (:x tv)]
         (cond
-          ;; Object's methods on an Object-typed receiver, or on an array: jrt's helpers
-          (or (object-like? st) (t/array? st))
+          ;; Object's methods on an Object-typed receiver, or on an array, or on a value of a class outside the world
+          ;; (Go's any, outside-desc?): jrt's helpers
+          (or (object-like? st) (t/array? st) (and (outside-desc? st) (object-helpers [name desc])))
           (if-let [h (object-helpers [name desc])]
             (rv (apply list (jsym h) (coerce recv st "Ljava/lang/Object;" (:nn tv)) (object-helper-args name desc (map :x args))))
             (fail (str "Object method " name desc " on an Object")))
@@ -1385,6 +1471,15 @@
           (rv (apply list (jsym (object-helpers [name desc])) (coerce recv st "Ljava/lang/Object;" (:nn tv)) (object-helper-args name desc (map :x args))))
           (m/pointer-desc? st)
           (rv (apply list (symbol (str "." base)) (if (:nn tv) recv (list (jsym "NN") recv)) (map :x args)))
+          ;; a receiver whose static type is a class outside the world (Go's any: a value of J2g_Missing, which throws
+          ;; first) and a method of a world class, its superclass: the source's upcast, ((AWTEvent) e).m() on a
+          ;; MouseWheelEvent, which the analysis leaves out (an upcast), as an unchecked conversion to the owner's Go type,
+          ;; as Go's any has no methods (A32, the beans sample's third build: java.awt.Component's and
+          ;; LightweightDispatcher's copyPrivateDataInto)
+          (and (outside-desc? st) (m/in-world? mowner) (not= "java/lang/Object" mowner))
+          (let [to (str "L" mowner ";")
+                r2 (coerce recv st to (:nn tv))]
+            (rv (apply list (symbol (str "." base)) (if (m/pointer-desc? to) (list (jsym "NN") r2) r2) (map :x args))))
           :else
           (rv (apply list (symbol (str "." base)) recv (map :x args))))))))
 
@@ -1608,8 +1703,9 @@
 (defn stmt!
   "Translates node in statement context."
   [node]
-  (binding [*line* (or (:line node) *line*)]
-    (stmt!* node)))
+  (let [l (or (:line node) (throw-line node))]
+    (binding [*line* (or l *line*) *member-line?* (and *member-line?* (nil? l))]
+      (stmt!* node))))
 
 (defn- stmt!*
   [node]
@@ -1703,8 +1799,9 @@
 (defn translate-ctx
   "Translates node in context ctx: {:k :stmt}, {:k :assign :var sym :desc d}, {:k :return}."
   [node ctx]
-  (binding [*line* (or (:line node) *line*)]
-    (translate-ctx* node ctx)))
+  (let [l (or (:line node) (throw-line node))]
+    (binding [*line* (or l *line*) *member-line?* (and *member-line?* (nil? l))]
+      (translate-ctx* node ctx))))
 
 (defn- translate-ctx*
   [node ctx]
@@ -2385,11 +2482,13 @@
 
 (defn adapter-sym
   "The adapter type F_Fn of functional interface fi, recorded for generation in fi's package;
-  with marker interfaces, the adapter F_Fn_M1_..._Mn that also implements them (JB5)."
+  with marker interfaces, the adapter F_Fn_M1_..._Mn that also implements them (JB5), in the highest
+  package of fi and its markers (names/adapter-pkg: a split program's marker in a package above fi's)."
   ([fi] (adapter-sym fi []))
   ([fi markers]
    (swap! (:lambdas *pkgstate*) conj (if (seq markers) (into [fi] markers) fi))
-   (m/class-sym (pkg) fi (apply str "_Fn" (map #(str "_" (m/go-name %)) markers)))))
+   (m/qualify (pkg) (nm/adapter-pkg (cons fi markers))
+              (apply str (m/go-name fi) "_Fn" (map #(str "_" (m/go-name %)) markers)))))
 
 (defn- convert-ref-or-prim
   "Converts Go value x of Java type from to Java type to, as LambdaMetafactory adapts:
@@ -2532,7 +2631,9 @@
                                      (emit! (list 'return (convert-ref-or-prim x iret r)))))))]
                     (concat (list 'fn (cond-> (with-meta (vec (map (fn [s d] (tag s (gotype d))) psyms ps)) {})
                                         (not= "V" r) (vary-meta assoc :tag (gotype r))))
-                            body)))))]
+                            body)))))
+        ;; java-ffm-1127: the literal's frame is the lambda's own method's (javac's lambda$M$N; out/literal-frames)
+        fnf (with-meta (apply list fnf) {:j2g/frame {:class (:class node) :method (:name node)}})]
     (let [x (list 'addr (list 'lit (adapter-sym fi (lambda-markers node)) :Fn fnf))]
       (if (serial-site? node)
         ;; JCS169: made by its site's factory of its captured values (the receiver first)
@@ -2574,8 +2675,11 @@
         recv (when (= kind :bound)
                (let [x (expr (:recv node))]
                  (hoist-value (if (:null-check node)
-                                (assoc x :x (if (m/pointer-desc? (:t x)) (list (jsym "NN") (:x x))
-                                                (list (list 'inst (jsym "J2g_NotNull") (gotype (:t x))) (:x x))))
+                                (assoc x :x (cond-> (if (m/pointer-desc? (:t x)) (list (jsym "NN") (:x x))
+                                                        (list (list 'inst (jsym "J2g_NotNull") (gotype (:t x))) (:x x)))
+                                              ;; read with its Java lines: the check on the reference's own line (its
+                                              ;; temporary's let may be another's, folded: java-tail-1129, t06329)
+                                              (:java-line node) with-line))
                                 x))))
         [mps mr] (t/parse-method-desc (:desc node))
         psyms (vec (for [i (range (count ps))] (fresh (str "p" i))))
@@ -2591,11 +2695,20 @@
                            (apply list (symbol (str (if (= (m/pkg owner) (pkg)) "" (str (nm/pkg-name (m/pkg owner)) "/"))
                                                     (nm/new-name (m/go-name owner) real)))
                                   args))
-                    :bound (let [rx (:x recv) rt (:t recv)
-                                 mm (m/find-method owner (:name node) (:desc node))]
+                    :bound (let [rt (:t recv)
+                                 mm (m/find-method owner (:name node) (:desc node))
+                                 ;; a receiver whose static type is a class outside the world (Go's any: a value of
+                                 ;; J2g_Missing, which throws first) and a method of a world class, its superclass, as
+                                 ;; invoke-val's: converted to the owner's Go type (jrt.As), unchecked, as Go's any has no
+                                 ;; methods (the Ghidra demo's G2, 2026-12-06: WindowUtilities' modalestDialog::toFront,
+                                 ;; a java.awt.Dialog's Window.toFront, was Go's "type any has no field or method
+                                 ;; ToFront__V"); the reference to a method of the outside class itself is missing-reason's
+                                 rx (if (and (outside-desc? rt) (m/in-world? owner) (not= "java/lang/Object" owner))
+                                      (coerce (:x recv) rt (str "L" owner ";") true)
+                                      (:x recv))]
                              (cond
-                               (object-like? rt)
-                               (apply list (jsym (object-helpers [(:name node) (:desc node)])) rx args)
+                               (or (object-like? rt) (and (outside-desc? rt) (object-helpers [(:name node) (:desc node)])))
+                               (apply list (jsym (object-helpers [(:name node) (:desc node)])) (:x recv) args)
                                ;; a private method of a non-leaf class is its Impl_, which
                                ;; takes the receiver's struct and the receiver (as invoke-val
                                ;; calls it): this::m in Process.onExit
@@ -2623,7 +2736,10 @@
                                 (not= "V" r) (vary-meta assoc :tag (gotype r))))
                     (if (= "V" r)
                       [(callf)]
-                      [(list 'return (convert-ref-or-prim (callf) ret-d r))]))]
+                      [(list 'return (convert-ref-or-prim (callf) ret-d r))]))
+        ;; java-ffm-1127: a method reference has no frame of its own (the JVM's is its hidden class's, which the adapter's
+        ;; stands for): the literal's frame elided (out/literal-frames)
+        fnf (with-meta (apply list fnf) {:j2g/frame {:elide true}})]
     (let [x (list 'addr (list 'lit (adapter-sym fi (lambda-markers node)) :Fn fnf))]
       (if (serial-site? node)
         ;; JCS169: made by its site's factory, the bound receiver its captured value

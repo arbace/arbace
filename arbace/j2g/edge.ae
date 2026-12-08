@@ -26,21 +26,34 @@
   "nil, or an atom of j2g's own sections being recorded: {section {key value}}."
   nil)
 
+(def ^:dynamic *asked*
+  "nil, or an atom of j2g's own questions a run with the edge asked of it (edge-asked.edn, which
+  bin/j2g-edge's own recorder answers from the platform's class files): {section {k what}}, what true,
+  or for :method-order the overloads asked ({name [desc ...]})."
+  nil)
+
+(defn- asked! [section k what]
+  (when *asked* (swap! *asked* assoc-in [section k] what)))
+
 (defn jvm
   "j2g's question k of section about the JVM: with an edge, its declared answer (nil when it has
-  none); else (f) on this JVM, recorded when not nil."
-  [section k f]
-  (if *edge*
-    (get-in *edge* [section k])
-    (let [v (f)]
-      (when (and *recording* (some? v)) (swap! *recording* assoc-in [section k] v))
-      v)))
+  none); else (f) on this JVM, recorded when not nil. `what` (default true) is what *asked* notes
+  of the question (the overloads of a :method-order question)."
+  ([section k f] (jvm section k f true))
+  ([section k f what]
+   (if *edge*
+     (do (asked! section k what)
+         (get-in *edge* [section k]))
+     (let [v (f)]
+       (when (and *recording* (some? v)) (swap! *recording* assoc-in [section k] v))
+       v))))
 
 (defn jvm?
   "A yes-or-no question k of section (a set in the edge: the keys answered yes)."
   [section k f]
   (if *edge*
-    (contains? (get *edge* section) k)
+    (do (asked! section k true)
+        (contains? (get *edge* section) k))
     (let [v (boolean (f))]
       (when (and *recording* v) (swap! *recording* update section (fnil conj #{}) k))
       v)))
@@ -283,6 +296,27 @@
               (into {} (for [[n facets] cs]
                          [n (canonical n (cond-> facets
                                            (:info facets) (update :info (comp info-data info-value))))]))))))
+
+(defn asked-text
+  "edge-asked.edn's text: what a run with the edge asked of it, which bin/j2g-edge's own recorder
+  (test/j2g/edge_own.ae) answers from the platform's class files as --record-edge answers it from the
+  JVM. `classes` env/*asked*'s map (internal name -> atom of facets), `sections` *asked*'s value."
+  [classes sections]
+  (let [cs (into (sorted-map) (for [[n a] classes] [n (into (sorted-set) @a)]))
+        secs (into (sorted-map)
+                   (for [[k m] sections]
+                     [k (if (every? true? (vals m)) (into (sorted-set) (keys m)) (into (sorted-map) m))]))]
+    (str ";; What j2g's run asked of its edge (arbace.classes.env/*asked*, arbace.j2g.edge/*asked*), answered by\n"
+         ";; bin/j2g-edge verify from the platform's class files (test/j2g/edge_own.ae); written by j2g.\n"
+         "{:classes\n {"
+         (str/join "\n  " (for [[n fs] cs] (str (pr-data n) " " (pr-data fs))))
+         "}"
+         (str/join (for [[k v] secs]
+                     (str "\n " (pr-data k) "\n "
+                          (if (map? v)
+                            (str "{" (str/join "\n  " (for [[kk vv] v] (str (pr-data kk) " " (pr-data vv)))) "}")
+                            (pr-data v)))))
+         "}\n")))
 
 (defn write-edge! [f edge]
   (io/make-parents f)

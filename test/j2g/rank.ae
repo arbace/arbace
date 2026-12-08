@@ -4,7 +4,9 @@
 
     -main OUT REPORT RUNS...
         REPORT: j2g --analyze-only's report.edn, with J2G_MISSING's :missing ([class why] pairs: an operation the
-        translation stubs) and :analysis-failures ([class message]: a class refused, every use of it a stub); RUNS:
+        translation stubs) and :analysis-failures ([class message]: a class refused, every use of it a stub), and
+        with --prune its :prune's :pruned (the top-level classes pruned before the analysis, A30, with their nested
+        classes: the cause [:pruned ...], a class the run loads that the program lacks); RUNS:
         the classes runs loaded, each file one of: an EDN map with :runs [{:class NAME :loaded [binary names]} ...]
         (one run a map, as the demo's ref/junit-closure-g2-jdk26.edn), an EDN map with :loaded {binary-name origin}
         (one run, named by the file, as ref/sleigh-closure-jdk26.edn), or text, a binary name a line (the JDK's
@@ -34,12 +36,20 @@
           [:refused (let [ps (str/split n #"\.")] (if (> (count ps) 2) (str/join "." (take 2 ps)) n))])
         [:other (subs why 0 (min 80 (count why)))])))
 
+(def pruned-cause
+  "The cause of a class j2g --prune left out (G4's A30): a run that loads it meets a class the program lacks."
+  [:pruned "before the analysis (j2g --prune, A30)"])
+
 (defn stubs
-  "{internal-class-name #{[kind detail] ...}} of a report map: its :missing and :analysis-failures."
+  "{internal-class-name #{[kind detail] ...}} of a report map: its :missing and :analysis-failures, and the top-level
+  classes its :prune lists (j2g --prune, A30), each pruned-cause."
   [report]
-  (reduce (fn [acc [n why]] (update acc n (fnil conj #{}) (cause why)))
+  (reduce (fn [acc [n why]] (update acc n (fnil conj #{}) (if (= why ::pruned) pruned-cause (cause why))))
           {}
-          (concat (:missing report) (:analysis-failures report))))
+          (concat (:missing report) (:analysis-failures report)
+                  (for [n (:pruned (:prune report))] [n ::pruned]))))
+
+(defn- top-of [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
 
 (defn- internal [n] (str/replace (str n) "." "/"))
 
@@ -49,7 +59,10 @@
   (let [per-run (vec (for [[r loaded] runs
                            :let [hits (into (sorted-map)
                                             (for [n (distinct (map internal loaded))
-                                                  :let [cs (get stubs n)] :when cs]
+                                                  ;; a nested class of a pruned top-level class is pruned with it
+                                                  :let [cs (or (get stubs n)
+                                                               (when (contains? (get stubs (top-of n)) pruned-cause) #{pruned-cause}))]
+                                                  :when cs]
                                               [n cs]))
                                  by (reduce (fn [m [n cs]] (reduce #(update %1 %2 (fnil conj (sorted-set)) n) m cs))
                                             (sorted-map) hits)]]

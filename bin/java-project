@@ -16,7 +16,9 @@
 #                                                  (A1), merged into WORK/forms (a package split over
 #                                                  modules: its namespace's loads united), the
 #                                                  resources into WORK/resources.all and, a directory
-#                                                  a module, WORK/resources.jars; with :outside
+#                                                  a module, WORK/resources.jars, the binary jars'
+#                                                  manifests into WORK/manifests/NNN-MODULE.MF (j2g's
+#                                                  --package-manifest); with :outside
 #                                                  (A8, A8b) j2g's arguments of the declarations
 #                                                  outside the world in WORK/outside.args, and with
 #                                                  :jdk-extra (A15) the variants of the program's
@@ -29,7 +31,7 @@
 #   bin/java-project test                          the fixtures (test/java/project/, test/programs/java-project),
 #                                                  with their negative controls
 # :jdk-extra (A15, GH13 (a)): a JDK module as a per-program world extension, [{:module "java.xml" :closure
-# {:roots [...]} :variants [...]}]: its sources jdk26u's ($jdk26u, default $JDK or /root/jdk26u) at the pin
+# {:roots [...]} :variants [...]}]: its sources jdk26u's ($jdk26u, default bin/lib/jdk26u.bash's jdk26u_root) at the pin
 # of jdk/javac/provenance.edn (the platform's), share's, unix's and linux's layers, cut by A3 against the
 # platform with --patch-module MODULE=TREE -Xprefer:source (the module's own classes taken from its sources,
 # java.base's and the others' from the platform), read by repr/java's read-jdk (--patch-module, as
@@ -37,11 +39,23 @@
 # merged into WORK/forms.all with the modules' (j2g puts the JDK's packages into jrt: the world, not the
 # shipped one), its :variants copied into WORK/variants/DIGEST and named by --variants in outside.args
 # (bin/arbace-go --build-program appends that file to j2g's arguments: the shipped runtime, gate_key and
-# bin/arbace-go unchanged). JAVA_PROJECT_JDK_THREADS: read-jdk's threads (default 1: memory).
+# bin/arbace-go unchanged); a resource of it the program's JDK data holds (jdk/data, or $JRT_CONV's) is left to the JDK's
+# copy (the image's: the build strips the properties' comments) and listed in WORK/resources.jdk-data, not in resources.jars
+# (j2g refuses a resource embedded twice). JAVA_PROJECT_JDK_THREADS: read-jdk's threads (default 1: memory).
+# :resource-shadow [PATH ...]: resources outside META-INF the program accepts in two modules that differ (libraries' build
+# metadata, as msv's xsdlib and isorelax each have version.properties): resources.all keeps the first module's, as a class
+# path's getResource answers, the later listed in WORK/resources.shadowed (each module's own in resources.jars); any
+# other file outside META-INF in two modules that differ is an error.
+# A module's :location PATH (the Ghidra demo's job 4, round 5; doc/go/J2G-SPEC.md §10.3, "Class files by entry location"):
+# the path the JDK's class path would name for its entry (a jar, PATH ending with .jar, or a class directory), resolved as
+# :src is; its entry WORK/resources.jars/NNN-MODULE made even when it has no resource, and listed in WORK/locations
+# (NNN-MODULE, a tab, PATH a line), from which bin/arbace-go --build-program gives j2g --entry-location: the module's
+# classes' class files answer getResource under PATH, as the JDK's class path gives them.
 # MODEL: a directory holding program.edn, or a plan file. OPTIONS:
 #   --base DIR            the directory the model's relative paths are under (default MODEL's)
 #   --root NAME=DIR       the model's $NAME/... paths (repeatable; $arbace, this checkout, and $jdk26u,
-#                         $JDK or /root/jdk26u, by default)
+#                         bin/lib/jdk26u.bash's jdk26u_root: $JDK, else /root/jdk26u at the pin, else the
+#                         fetched tree, by default)
 #   --repository DIR      the Maven repository (default the model's :repository, ARBACE_MAVEN_REPO)
 #   --only M,...          these modules (with read: their dependencies' sources are made too)
 #   --check front|nread   with read: each module also read from both trees (read --front both: the
@@ -61,6 +75,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/host.bash"
+. "$root/bin/lib/jdk26u.bash"
 
 usage() { sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 verb=${1:-}; [ $# -gt 0 ] && shift || usage
@@ -117,7 +132,7 @@ else mfile=$model; [ -n "$base" ] || base=$(dirname "$model"); fi
 mfile=$(cd "$(dirname "$mfile")" && pwd)/$(basename "$mfile")
 base=$(cd "$base" && pwd)
 printf '%s\n' "${plan_opts[@]}" | grep -q '^maven-pins=' || plan_opts+=(--root "maven-pins=$(pins_store)")
-printf '%s\n' "${plan_opts[@]}" | grep -q '^jdk26u=' || plan_opts+=(--root "jdk26u=${JDK:-/root/jdk26u}")
+printf '%s\n' "${plan_opts[@]}" | grep -q '^jdk26u=' || plan_opts+=(--root "jdk26u=$(jdk26u_dir)")
 printf '%s\n' "${plan_opts[@]}" | grep -q '^arbace=' || plan_opts+=(--root "arbace=$root")
 [ -n "${ARBACE_MAVEN_REPO:-}" ] && ! printf '%s\n' "${plan_opts[@]}" | grep -qx -- --repository \
   && plan_opts+=(--repository "$ARBACE_MAVEN_REPO")
@@ -572,7 +587,10 @@ if [ $status = 0 ] && [ "$verb" = read ]; then
     # the resources: the modules' directories and the artifacts' build outputs; a services file in two
     # modules concatenated; another META-INF file in two modules that differ (an artifact's LICENSE, NOTICE,
     # DEPENDENCIES) the first module's, as a class path's getResource answers, each module keeping its own in
-    # resources.jars, the paths listed in WORK/resources.shadowed; any other file in two modules that differ an error
+    # resources.jars, the paths listed in WORK/resources.shadowed; a file outside META-INF the model's :resource-shadow names
+    # likewise (libraries' build metadata, msv's xsdlib and isorelax's version.properties); any other file in two modules
+    # that differ an error
+    rshadow=$(vals "" resource-shadow)
     rm -rf "$work/resources.all"; mkdir -p "$work/resources.all"; : > "$work/resources.shadowed"
     for m in "${want[@]}"; do
       for r in $(vals "$m" resources) $( [ ! -d "$work/resources/$m" ] || echo "$work/resources/$m"); do
@@ -581,7 +599,11 @@ if [ $status = 0 ] && [ "$verb" = read ]; then
           if [ -e "$o" ]; then
             case $f in META-INF/services/*) cat "$r/$f" >> "$o" ;;
                        META-INF/*) cmp -s "$r/$f" "$o" || echo "$f $m" >> "$work/resources.shadowed" ;;
-                       *) cmp -s "$r/$f" "$o" || { echo "java-project: the resource $f in two modules ($m's differs)" >&2; exit 1; } ;; esac
+                       *) if [ -n "$rshadow" ] && grep -qxF -- "$f" <<< "$rshadow"; then
+                            cmp -s "$r/$f" "$o" || echo "$f $m" >> "$work/resources.shadowed"
+                          else
+                            cmp -s "$r/$f" "$o" || { echo "java-project: the resource $f in two modules ($m's differs)" >&2; exit 1; }
+                          fi ;; esac
           else mkdir -p "$(dirname "$o")"; cp "$r/$f" "$o"; fi
         done || status=1
       done
@@ -590,13 +612,29 @@ if [ $status = 0 ] && [ "$verb" = read ]; then
     # (resources.jars/NNN-MODULE): what bin/arbace-go --build-program gives j2g, each its own --resources,
     # so that ClassLoader.getResources finds a path several modules hold once a module and each module's
     # services and native-image metadata are its own (A5, J2G-SPEC §10.3)
-    rm -rf "$work/resources.jars"; mkdir -p "$work/resources.jars"
+    # A :jdk-extra module's resource that the program's JDK data already holds (j2g's jdk/data, or $JRT_CONV's) is
+    # the module's own as the JDK image serves it (the build strips the properties' comments): the image's copy is
+    # embedded, the source tree's left out of resources.jars (j2g refuses a resource embedded twice; job 4 round 3,
+    # java.xml: 108 such files, 93 equal and 15 differing only by the stripped comments)
+    jdata=${JRT_CONV:+$(dirname "$JRT_CONV")/data}; jdata=${jdata:-$root/jdk/data}
+    rm -rf "$work/resources.jars" "$work/resources.jdk-data" "$work/locations"; mkdir -p "$work/resources.jars"
+    : > "$work/locations"
     i=0
     for m in "${want[@]}"; do
       i=$((i + 1))
+      # a module's :location (the Ghidra demo's job 4, round 5): its entry exists even without resources, and
+      # WORK/locations names it (NNN-MODULE, a tab, the path): bin/arbace-go gives j2g --entry-location NNN-MODULE=PATH
+      loc=$(vals "$m" location)
+      if [ -n "$loc" ]; then
+        mkdir -p "$work/resources.jars/$(printf '%03d' $i)-$m"
+        printf '%s\t%s\n' "$(printf '%03d' $i)-$m" "$loc" >> "$work/locations"
+      fi
       for r in $(vals "$m" resources) $( [ ! -d "$work/resources/$m" ] || echo "$work/resources/$m"); do
         d=$work/resources.jars/$(printf '%03d' $i)-$m; mkdir -p "$d"
         (cd "$r" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while IFS= read -r f; do
+          if [ "${P[$m:kind]}" = jdk ] && [ -f "$jdata/$f" ]; then
+            echo "$m $f" >> "$work/resources.jdk-data"; continue
+          fi
           mkdir -p "$(dirname "$d/$f")"
           if [ -e "$d/$f" ]; then
             case $f in META-INF/services/*) cat "$r/$f" >> "$d/$f" ;;
@@ -604,6 +642,20 @@ if [ $status = 0 ] && [ "$verb" = read ]; then
           else cp "$r/$f" "$d/$f"; fi
         done || status=1
       done
+    done
+    # the binary jars' manifests (jar-manifest-1201): each module whose artifact's binary jar has a
+    # META-INF/MANIFEST.MF, that manifest as WORK/manifests/NNN-MODULE.MF (NNN its place in the plan's order, as
+    # resources.jars'), from which bin/arbace-go --build-program has j2g define the packages of the module's
+    # classes as the JDK's class path loader defines a jar's packages (j2g --package-manifest)
+    rm -rf "$work/manifests"; mkdir -p "$work/manifests"
+    i=0
+    for m in "${want[@]}"; do
+      i=$((i + 1))
+      bj=$(vals "$m" binary-jar)
+      [ -n "$bj" ] && [ -f "$bj" ] || continue
+      ents=$(unzip -Z1 "$bj") || { echo "java-project: $m: unzip -Z1 failed: $bj" >&2; status=1; continue; }
+      grep -qx META-INF/MANIFEST.MF <<< "$ents" || continue
+      unzip -p "$bj" META-INF/MANIFEST.MF > "$work/manifests/$(printf '%03d' $i)-$m.MF" || status=1
     done
     [ ! -s "$work/classes.shadowed" ] || echo "java-project: $(wc -l < "$work/classes.shadowed") classes of a later module shadowed in forms.all by an earlier module's ($work/classes.shadowed)"
     # :outside (A8, A8b): the declarations outside the world j2g takes, its arguments one a line in
@@ -627,6 +679,14 @@ if [ $status = 0 ] && [ "$verb" = read ]; then
           done ;;
       esac
     done
+    # :roots-by (G4's A28): the reflective roots by rule, one `--roots-by RULE` (an EDN map) a rule for j2g, in outside.args too
+    # (the program's key reads it)
+    while IFS= read -r r; do [ -z "$r" ] || printf '%s\n' --roots-by "$r" >> "$work/outside.args"; done < <(vals "" roots-by)
+    # the rules' files of the file system (outside the resources: a :names-in rule's, an A28 rule's $NAME/... or absolute
+    # :name-suffixes globs') by their digests in WORK/roots-by-files.sha256, which the program's key reads
+    rm -f "$work/roots-by-files.sha256"
+    mapfile -t rbf < <(vals "" roots-by-files)
+    [ ${#rbf[@]} = 0 ] || sha256sum "${rbf[@]}" > "$work/roots-by-files.sha256" || status=1
     # :jdk-extra's variants (A15): each module's files (a file, or a directory's .ae files) copied into
     # WORK/variants/DIGEST, named by their contents (bin/arbace-go keys a program by outside.args' text), one
     # --variants a module after the declarations outside the world

@@ -111,7 +111,17 @@
    ;; set by java.awt.font.TextAttribute's initializer on a JDK with java.desktop, outside the Go build, so the getter
    ;; answers null (BidiBase's fake attributes, as on a JDK without java.desktop); translated once JavaAWTFontAccess
    ;; is in the closure (test/jrt/jrt_sources.ae's q437-sources)
-   "jdk/internal/access/JavaAWTFontAccess" "java/awt/font/TextAttribute"})
+   "jdk/internal/access/JavaAWTFontAccess" "java/awt/font/TextAttribute"
+   ;; java-ffm-1127: java.nio's access (direct and heap buffers over memory segments, a buffer's base, address, segment and
+   ;; session), which the foreign memory API's segments ask for (AbstractMemorySegmentImpl.NIO_ACCESS), set by Buffer's
+   ;; static initializer (overlay/jdk/variants/Buffer.ae); translated once JavaNioAccess is in the closure (its derived
+   ;; overlay, test/jrt/derive.ae)
+   "jdk/internal/access/JavaNioAccess" "java/nio/Buffer"
+   ;; jrt-lacks-1206 (the Ghidra demo's G2): ThreadLocalRandom's access (its secondary seed and probe), which Striped64 and
+   ;; ScopedValue ask for in jdk26u (Striped64's variant asks jrt's ThreadLocalRandomProbes instead), set by
+   ;; ThreadLocalRandom$Access's static initializer; translated once JavaUtilConcurrentTLRAccess is in the closure
+   ;; (test/jrt/jrt_sources.ae's tlr-access-sources)
+   "jdk/internal/access/JavaUtilConcurrentTLRAccess" "java/util/concurrent/ThreadLocalRandom$Access"})
 
 (defn serial-accessor-bases
   "The Go base names of SharedSecrets' getter and setter of access interface i: [get set]."
@@ -125,7 +135,8 @@
   System.getProperties(), a Properties (out.ae; JRT-NOTES.md, \"Text and locales\":
   StaticProperty reads it); System.setProperties(Properties) (java-design-1123: GetSystemProperties,
   t04794); SharedSecrets' serialization accessors (JCS167: serial-accessors), when their interfaces are
-  translated; Thread.getAllStackTraces(), a HashMap (JCS320 (a)); System.getLogger(String), a System$Logger (queue 562)."
+  translated; Thread.getAllStackTraces(), a HashMap (JCS320 (a)); System.getLogger(String), a System$Logger (queue 562);
+  System.getSecurityManager() and setSecurityManager(SecurityManager), jdk26u's (java-tail-1129)."
   [cls base]
   (or (and (= cls "java/lang/System") (= base "GetProperties__Properties")
            (translated? "java/util/Properties"))
@@ -135,6 +146,10 @@
            (translated? "java/lang/System$Logger") (translated? "jdk/internal/jrt/SystemLoggers"))
       (and (= cls "java/lang/System") (= base "SetProperties_Properties__V")
            (translated? "java/util/Properties") (translated? "java/util/Iterator"))
+      ;; System.getSecurityManager() and setSecurityManager(sm) (java-tail-1129: XML signature's JavaUtils, javac's tool
+      ;; world, t08077 t08078): jdk26u's, null and UnsupportedOperationException, when SecurityManager is translated
+      (and (= cls "java/lang/System") (#{"GetSecurityManager__SecurityManager" "SetSecurityManager_SecurityManager__V"} base)
+           (translated? "java/lang/SecurityManager"))
       (and (= cls "java/lang/Thread") (= base "GetAllStackTraces__Map")
            (translated? "java/util/HashMap"))
       (and (= cls "jdk/internal/access/SharedSecrets")
@@ -260,7 +275,29 @@
   (or (when *w*
         (when-let [jc (get (:jrt-classes *w*) n)]
           (when-not (translated? n) (:go jc))))
-      (nm/go-class-name n)))
+      (let [g (nm/go-class-name n)]
+        ;; a class outside the world (a cut class, J2G-SPEC §4.1) whose name a class of the world has in its
+        ;; Go package (javax.swing.Timer beside java.util.Timer, javax.help.Map beside java.util.Map: the
+        ;; Ghidra demo's sleighcompile, 2026-11-30) is named by its binary name, Cut_..., so that its
+        ;; C_class and members never meet the world's and a class literal of it never names the other class
+        (if-let [taken (some-> (:taken-go-names *w*) (get (nm/pkg-of n)))]
+          (if (and (contains? taken g) (not (in-world? n)))
+            (nm/cut-class-name n)
+            g)
+          g))))
+
+(defn taken-go-names
+  "The Go names the world's classes take, by Go package: {pkg #{type-name ...}}, every class of T and
+  jrt's (by go-name, w bound, before the index joins it) and, in jrt's package, the types jrt's
+  hand-written Go declares. go-name gives a class outside the world whose name is among its package's
+  its binary name (nm/cut-class-name)."
+  [w]
+  (binding [*w* (dissoc w :taken-go-names)]
+    (let [cs (concat (T) (keys (:jrt-classes w)))
+          by (reduce (fn [m c] (update m (nm/pkg-of c) (fnil conj #{}) (go-name c))) {} cs)]
+      (update by :jrt (fnil into #{}) (concat (keys (:types (:jrt w)))
+                                              (keep #(when (str/ends-with? % "_class") (subs % 0 (- (count %) 6)))
+                                                    (:vars (:jrt w))))))))
 (defn pkg [n] (nm/pkg-of n))
 
 (defn abstract? [n] (has? (:flags (info n)) Opcodes/ACC_ABSTRACT))
@@ -341,6 +378,10 @@
    "javax/lang/model/util/ElementScannerPreview" "javax/lang/model/util/SimpleAnnotationValueVisitorPreview"
    "javax/lang/model/util/SimpleElementVisitorPreview" "javax/lang/model/util/SimpleTypeVisitorPreview"
    "javax/lang/model/util/TypeKindVisitorPreview"
+   ;; java-ffm-1127: XSLTC's translets, which TemplatesImpl defines from the class files its compiler writes (BCEL) through
+   ;; their TransletClassLoader (arbace.lang.Bytecode), extend AbstractTranslet ("a class extending ... AbstractTranslet is
+   ;; not in the Go build": t08083 t08091 t08093, probed on train 8's tool); javac's tool world alone, as F6's
+   "com/sun/org/apache/xalan/internal/xsltc/runtime/AbstractTranslet"
    ;; F12 (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F12 (write-ahead)"): the java.net classes the URL and
    ;; HTTP tests extend (their own authenticators, proxy selectors, sockets, server sockets, URL connections,
    ;; cached responses) and the reader one of them does
@@ -449,7 +490,16 @@
    "java/util/concurrent/CountDownLatch" "java/util/concurrent/Semaphore"
    ;; java-tail2-1126: java.io.StringReader, which the diffcheck fixture FxCode's run-time class extends (test/j2g/fixtures/
    ;; FxCode.ae; test/java/divergences-diffcheck.edn's :interp-world-limits, the interpreter's half: "cannot extend")
-   "java/io/StringReader"])
+   "java/io/StringReader"
+   ;; java-last-1130: JAAS's abstract Configuration, whose protected no-argument constructor LdapLoginModule/CheckConfigs'
+   ;; LdapConfiguration calls (t07869, its implicit super(); the interpreter's "No accessible constructor of
+   ;; javax.security.auth.login.Configuration": JLS 6.6.2's access holds, env/accessible?, but jrt's reflection lists no
+   ;; constructor of an abstract class and the world's signatures list a class's protected ones only for an extendable class)
+   "javax/security/auth/login/Configuration"
+   ;; queue 622 (JB5's own): ResourceBundle.Control, whose protected constructor a program's Control (an anonymous one in
+   ;; test/java/jls/JB5Own.java, jdk26u's BadControlsTest t05627) calls: "No matching constructor of
+   ;; java/util/ResourceBundle$Control" (no constructor listed, as Configuration's above)
+   "java/util/ResourceBundle$Control"])
 
 (def ^:private proxy-super? (set (concat proxy-supers class-supers)))
 
@@ -728,14 +778,25 @@
   java-rows-1124's decision 2: a short list, as GraalVM's reflection metadata names what a closed world keeps for reflection):
   class -> the names of its fields. jdk26u's tests read them with getDeclaredField and check their modifiers:
   JceSecurity.isRestricted (javax/crypto/JceSecurity/FinalRestricted, t07910: private static final) and AbstractSaslImpl.logger
-  (com/sun/security/sasl/util/CheckAccess, t07882: final)."
+  (com/sun/security/sasl/util/CheckAccess, t07882: final); since java-krb-1126 (the user's decision of 2026-11-26: :foreign to
+  build) sun.misc.Unsafe.theUnsafe, the field an application reads by getDeclaredField and setAccessible to have the classic
+  Unsafe (hotspot/jtreg/compiler/loopopts/FillArrayWithUnsafe, t03656), which GraalVM's reflection metadata names likewise."
   {"javax/crypto/JceSecurity" #{"isRestricted"}
-   "com/sun/security/sasl/util/AbstractSaslImpl" #{"logger"}})
+   "com/sun/security/sasl/util/AbstractSaslImpl" #{"logger"}
+   "sun/misc/Unsafe" #{"theUnsafe"}})
+
+(def ^:dynamic *metadata-fields*
+  "The fields a --program's native-image metadata registers for reflection (arbace.j2g.meta/data-metadata-fields:
+  {internal-name #{field-name ...} or :all}; the Ghidra demo's G2 job 7, 2026-12-05), bound by main.ae for the output."
+  {})
 
 (defn reflection-root-field?
-  "Is field f of class n in reflection-roots?"
+  "Is field f of class n in reflection-roots, or registered for reflection by the program's metadata
+  (*metadata-fields*)?"
   [n f]
-  (contains? (get reflection-roots n) (:name f)))
+  (or (contains? (get reflection-roots n) (:name f))
+      (let [s (get *metadata-fields* n)]
+        (or (= s :all) (contains? s (:name f))))))
 
 (def reflection-root-ctors
   "Classes whose constructors are in their member tables although not public (reflection-roots' list, the user's decision
@@ -783,6 +844,12 @@
   [c [name desc]]
   (let [mm (find-method c name desc)] (when (and mm (virtual-member? mm)) mm)))
 
+(defn- pdecl
+  "Class c's own private instance declaration of k = [name desc], or nil."
+  [c [name desc]]
+  (let [mm (find-method c name desc)]
+    (when (and mm (private? mm) (not (static? mm)) (not= "<init>" name) (not= "<clinit>" name)) mm)))
+
 (defn pp-name
   "The family name of method name in Java package pkg (go-mname): NAME-pp-PKG, the package's
   slashes as dashes; munged into Go as NAME_pp_PKG. A Java name cannot hold a dash."
@@ -796,12 +863,18 @@
   directly when cy is an interface, y is public or protected, or both are in one Java package
   (JVMS 5.4.5), and through overrides. The families are the components of direct overriding; one
   that holds the overridden side of a pair (y in a superclass of cx that x does not override) is
-  renamed after y's package, unless it holds an interface's or a class's that j2g does not
-  translate (jrt's Go is not renamed): the pair is then left to the check (checks/
-  package-private-overrides, an error)."
+  renamed after y's package. A private instance method x of a translated class is a pair's other
+  side too (2026-12-06, gson's JsonTreeReader.locationString over JsonReader's package-private
+  one): it overrides nothing, and Java allows it only over methods it cannot see, package-private
+  ones of other packages, whose dispatch name its own Go method (a leaf's, or a non-leaf's Impl_)
+  would take. A family is not renamed when it holds an interface's or a class's that j2g does not
+  translate (their Go names are fixed), or the pair's other side (a declaration that overrides both
+  sides): the pair is then left to the check (checks/package-private-overrides, an error), its
+  reason in :refused. {:renames {[c name desc] renamed-name} :refused {[y name desc] reason}}."
   [k Ts]
   (let [dT (filter #(and (not (interface? %)) (vdecl % k)) Ts)
-        ds (vec (distinct (concat dT (for [c dT s (all-supertypes c) :when (and (not= s c) (vdecl s k))] s))))
+        pT (filter #(and (not (interface? %)) (pdecl % k)) Ts)
+        ds (vec (distinct (concat dT (for [c (concat dT pT) s (all-supertypes c) :when (and (not= s c) (vdecl s k))] s))))
         dset (set ds)
         direct (into {} (for [x ds]
                           [x (vec (for [y (all-supertypes x)
@@ -821,23 +894,37 @@
         comp-of (into {} (for [x ds] [x (root x)]))
         members (group-by comp-of ds)
         ;; the pairs: y in a superclass of cx, which x does not override
-        pairs (for [x ds :when (not (interface? x))
-                    :let [r (reach x)]
-                    y (rest (superclass-chain x))
-                    :when (and (contains? dset y) (not (r y)))]
-                [x y])
-        forced? (fn [c] (some #(or (interface? %) (not (translated? %))) (members c)))
-        renamed (reduce (fn [acc [x y]]
-                          (let [c (comp-of y)]
-                            (if (or (contains? acc c) (forced? c) (= c (comp-of x)))
-                              acc
-                              (assoc acc c (pp-name (first k) (java-pkg y))))))
-                        {} (sort-by (comp vec reverse) pairs))]
-    (into {} (for [[c nm] renamed x (members c)] [[x (first k) (second k)] nm]))))
+        pairs (concat
+               (for [x ds :when (not (interface? x))
+                     :let [r (reach x)]
+                     y (rest (superclass-chain x))
+                     :when (and (contains? dset y) (not (r y)))]
+                 [x y])
+               ;; a private redeclaration: every package-private declaration above it of another
+               ;; package (the only ones Java lets it redeclare) keeps its dispatch name apart
+               (for [x pT
+                     y (rest (superclass-chain x))
+                     :when (and (contains? dset y) (pp-method? (vdecl y k)) (not= (java-pkg x) (java-pkg y)))]
+                 [x y]))
+        why (fn [c x]
+              (cond (some interface? (members c)) "its family holds an interface's method, whose Go name is fixed"
+                    (some #(not (translated? %)) (members c)) "its family holds a method of a class j2g does not translate (jrt's), whose Go name is fixed"
+                    (= c (comp-of x)) (str "a declaration overrides both sides (" x "'s family is the same)")))
+        [renamed refused]
+        (reduce (fn [[acc ref] [x y]]
+                  (let [c (comp-of y)]
+                    ;; review-1206: a family's first refusal is its reason, kept when a later pair renames it (the
+                    ;; refused pair's sides then share the new name: the check reports this reason, not "no pair")
+                    (cond (contains? acc c) [acc ref]
+                          (why c x) [acc (if (contains? ref c) ref (assoc ref c (why c x)))]
+                          :else [(assoc acc c (pp-name (first k) (java-pkg y))) ref])))
+                [{} {}] (sort-by (comp vec reverse) pairs))]
+    {:renames (into {} (for [[c nm] renamed x (members c)] [[x (first k) (second k)] nm]))
+     :refused (into {} (for [[c why] refused x (members c)] [[x (first k) (second k)] why]))}))
 
 (defn- compute-pp-families
-  "{:renames {[c name desc] renamed-name} :names #{name} :keys {renamed-name name}} of translated
-  classes T (key-families of each key that has a pair)."
+  "{:renames {[c name desc] renamed-name} :refused {[c name desc] reason} :names #{name}
+  :keys {renamed-name name}} of translated classes T (key-families of each key that has a pair)."
   [T]
   (let [Ts (vec (sort T))
         classes (remove interface? Ts)
@@ -849,10 +936,12 @@
                             mm (methods-of n)
                             :when (pp-method? mm)
                             :let [k [(:name mm) (:desc mm)]]
-                            :when (some #(and (not= (java-pkg %) (java-pkg n)) (vdecl % k)) sub)]
+                            :when (some #(and (not= (java-pkg %) (java-pkg n)) (or (vdecl % k) (pdecl % k))) sub)]
                         k)))
-        renames (into {} (mapcat #(key-families % Ts) ks))]
+        fs (map #(key-families % Ts) ks)
+        renames (into {} (mapcat :renames fs))]
     {:renames renames
+     :refused (into {} (mapcat :refused fs))
      :names (set (map second (keys renames)))
      :keys (into {} (for [[[_ n _] r] renames] [r n]))}))
 
@@ -863,7 +952,7 @@
   (let [x (:T *w*)
         cache (:vmethods-cache *w*)]
     (cond
-      (nil? x) {:renames {} :names #{} :keys {}}
+      (nil? x) {:renames {} :refused {} :names #{} :keys {}}
       (or (nil? cache) (instance? arbace.lang.IDeref x)) (compute-pp-families (T))
       :else (let [d (or (::pp @cache)
                         (::pp (swap! cache update ::pp #(or % (delay (compute-pp-families (T)))))))]
@@ -889,13 +978,14 @@
 
 (defn vbase
   "The Go method name (nm/method-base) of instance method name desc called on (or referred to
-  through) class o: its declaration's, the first in o's superclass chain, renamed when in a
-  family (go-mname)."
+  through) class o: its declaration's, the first in o's superclass chain (a private one too, as
+  method resolution finds it: a private redeclaration's own name), renamed when in a family
+  (go-mname)."
   [o name desc]
   (let [f (pp-families)]
     (if (or (empty? (:renames f)) (not (contains? (:names f) name)))
       (nm/method-base name desc)
-      (let [c (some #(when (vdecl % [name desc]) %) (superclass-chain o))]
+      (let [c (some #(when (or (vdecl % [name desc]) (pdecl % [name desc])) %) (superclass-chain o))]
         (nm/method-base (if c (go-mname c name desc) name) desc)))))
 
 (defn- class-access
@@ -964,6 +1054,18 @@
       (when (and d (not (#{:enum :record} (:kind d))) (not (:enum-body d)) (serializable? n)
                  (not (#{:local :anon} (:nesting d))))
         (serial-chain-super n)))))
+
+(defn alloc-new?
+  "G4's A35 (doc/go/JRT-NOTES.md, \"As built: G4's A35\"): is class n given C_Alloc, the zero object
+  jrt's Unsafe.allocateInstance makes (gson's UnsafeAllocator, Objenesis: an object without a constructor
+  run)? Only when the program reaches sun.misc.Unsafe.allocateInstance (main/run's :alloc?), for a
+  concrete translated class instantiated by the program (reach's :inst, when the world has it), neither
+  an enum nor an annotation nor an enum constant's body."
+  [n]
+  (when (and (:alloc? *w*) (translated? n) (not (interface? n)) (not (abstract? n))
+             (or (nil? (:inst *w*)) (contains? (:inst *w*) n)))
+    (let [d (a/decl n)]
+      (boolean (and d (not (#{:enum :annotation} (:kind d))) (not (:enum-body d)))))))
 
 (declare code-class?)
 
@@ -1223,6 +1325,82 @@
   [["getAnnotatedReturnType" false] ["getAnnotatedReceiverType" false]
    ["getAnnotatedParameterTypes" true] ["getAnnotatedExceptionTypes" true]])
 
+(def jb5-support-calls
+  "JB5 (doc/go/JAVA-BASE-SURVEY.md, \"As built: JB5\"): the members of java.base's classes in Go (jrt's hand-written
+  ones) that name translated types or call translated code, j2g's support functions (out/jb5-support-forms; the REPL's
+  entries out/jb5-init-entries), as [[owner name desc] function needs roots]: needs the classes the function names (each
+  translatable), roots the static and instance methods it calls, reached when the program makes the call
+  (support-call-roots)."
+  (let [al [["java/util/ArrayList" "<init>" "()V"] ["java/util/ArrayList" "add" "(Ljava/lang/Object;)Z"]]
+        lk "java/util/concurrent/locks/"
+        coll "()Ljava/util/Collection;"
+        cond-coll "(Ljava/util/concurrent/locks/Condition;)Ljava/util/Collection;"
+        dur [["java/time/Duration" "getSeconds" "()J"] ["java/time/Duration" "getNano" "()I"]]
+        fold [["jdk/internal/lang/CaseFolding" "fold" "(I)J"] ["jdk/internal/lang/CaseFolding" "isSingleCodePoint" "(J)Z"]]]
+    [;; the threads of a lock's or a semaphore's queues, an ArrayList (AQS's getQueuedThreads)
+     [[(str lk "ReentrantLock") "getQueuedThreads" coll] "J2g_ReentrantLockGetQueuedThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantLock") "getWaitingThreads" cond-coll] "J2g_ReentrantLockGetWaitingThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantReadWriteLock") "getQueuedThreads" coll] "J2g_ReentrantReadWriteLockGetQueuedThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantReadWriteLock") "getQueuedReaderThreads" coll] "J2g_ReentrantReadWriteLockGetQueuedReaderThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantReadWriteLock") "getQueuedWriterThreads" coll] "J2g_ReentrantReadWriteLockGetQueuedWriterThreads" "java/util/ArrayList" al]
+     [[(str lk "ReentrantReadWriteLock") "getWaitingThreads" cond-coll] "J2g_ReentrantReadWriteLockGetWaitingThreads" "java/util/ArrayList" al]
+     [["java/util/concurrent/Semaphore" "getQueuedThreads" coll] "J2g_SemaphoreGetQueuedThreads" "java/util/ArrayList" al]
+     ;; Thread.join(Duration), Thread.sleep(Duration): TimeUnit.NANOSECONDS.convert(duration), then jrt's
+     [["java/lang/Thread" "join" "(Ljava/time/Duration;)Z"] "J2g_ThreadJoinDuration" "java/time/Duration" dur]
+     [["java/lang/Thread" "sleep" "(Ljava/time/Duration;)V"] "J2g_ThreadSleepDuration" "java/time/Duration" dur]
+     ;; String's case folding (jdk26u's compareToFC over the translated CaseFolding) and splitWithDelimiters
+     [["java/lang/String" "compareToFoldCase" "(Ljava/lang/String;)I"] "J2g_StringCompareToFoldCase" "jdk/internal/lang/CaseFolding" fold]
+     [["java/lang/String" "equalsFoldCase" "(Ljava/lang/String;)Z"] "J2g_StringEqualsFoldCase" "jdk/internal/lang/CaseFolding" fold]
+     [["java/lang/String" "splitWithDelimiters" "(Ljava/lang/String;I)[Ljava/lang/String;"] "J2g_StringSplitWithDelimiters"
+      "java/util/regex/Pattern"
+      [["java/util/regex/Pattern" "compile" "(Ljava/lang/String;)Ljava/util/regex/Pattern;"]
+       ["java/util/regex/Pattern" "splitWithDelimiters" "(Ljava/lang/CharSequence;I)[Ljava/lang/String;"]]]
+     ;; Date.toLocaleString: DateFormat.getDateTimeInstance().format(this)
+     [["java/util/Date" "toLocaleString" "()Ljava/lang/String;"] "J2g_DateToLocaleString" "java/text/DateFormat"
+      [["java/text/DateFormat" "getDateTimeInstance" "()Ljava/text/DateFormat;"]
+       ["java/text/DateFormat" "format" "(Ljava/util/Date;)Ljava/lang/String;"]]]
+     ;; Member.accessFlags: the Method's, Constructor's or Field's (out/support-forms, JCS273)
+     [["java/lang/reflect/Member" "accessFlags" "()Ljava/util/Set;"] "J2g_MemberAccessFlags" "jdk/internal/jrt/AccessFlagSupport" []]
+     ;; Enum.describeConstable: getDeclaringClass().describeConstable().map(c -> EnumDesc.of(c, name()))
+     [["java/lang/Enum" "describeConstable" "()Ljava/util/Optional;"] "J2g_EnumDescribeConstable"
+      ["java/util/Optional" "java/lang/Enum$EnumDesc" "java/lang/constant/ClassDesc"]
+      [["java/lang/Enum$EnumDesc" "of" "(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/Enum$EnumDesc;"]
+       ["java/util/Optional" "of" "(Ljava/lang/Object;)Ljava/util/Optional;"]
+       ["java/util/Optional" "empty" "()Ljava/util/Optional;"]
+       ["java/util/Optional" "isPresent" "()Z"] ["java/util/Optional" "get" "()Ljava/lang/Object;"]
+       ["java/lang/constant/ClassDesc" "ofDescriptor" "(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;"]]]
+     ;; Package.isSealed(URL): url.equals(the seal base)
+     [["java/lang/Package" "isSealed" "(Ljava/net/URL;)Z"] "J2g_PackageIsSealedURL" "java/net/URL"
+      [["java/net/URL" "equals" "(Ljava/lang/Object;)Z"]]]
+     ;; ForkJoinTask.invokeAll(Collection): invokeAll(ForkJoinTask...) of its elements, the collection returned
+     [["java/util/concurrent/ForkJoinTask" "invokeAll" "(Ljava/util/Collection;)Ljava/util/Collection;"] "J2g_ForkJoinTaskInvokeAllCollection"
+      "java/util/Collection"
+      [["java/util/Collection" "toArray" "()[Ljava/lang/Object;"]]]
+     ;; ForkJoinPool.drainTasksTo (protected): none, jrt's pool hands each task to a worker at once
+     [["java/util/concurrent/ForkJoinPool" "drainTasksTo" "(Ljava/util/Collection;)I"] "J2g_ForkJoinPoolDrainTasksTo" "java/util/Collection" []]
+     ;; JBS55 (a): ForkJoinPool's newTaskFor (protected) and submitWithTimeout over jrt's InterruptibleTask, and
+     ;; invokeAllUninterruptibly over jrt's adapters, the tasks an ArrayList
+     [["java/util/concurrent/ForkJoinPool" "newTaskFor" "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/RunnableFuture;"]
+      "J2g_ForkJoinPoolNewTaskForRunnable" "java/util/concurrent/RunnableFuture" []]
+     [["java/util/concurrent/ForkJoinPool" "newTaskFor" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;"]
+      "J2g_ForkJoinPoolNewTaskForCallable" "java/util/concurrent/RunnableFuture" []]
+     [["java/util/concurrent/ForkJoinPool" "submitWithTimeout"
+       "(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;Ljava/util/function/Consumer;)Ljava/util/concurrent/ForkJoinTask;"]
+      "J2g_ForkJoinPoolSubmitWithTimeout" "java/util/function/Consumer" [["java/util/function/Consumer" "accept" "(Ljava/lang/Object;)V"]]]
+     [["java/util/concurrent/ForkJoinPool" "invokeAllUninterruptibly" "(Ljava/util/Collection;)Ljava/util/List;"]
+      "J2g_ForkJoinPoolInvokeAllUninterruptibly" "java/util/ArrayList" (conj al ["java/util/Collection" "toArray" "()[Ljava/lang/Object;"])]
+     ;; ClassLoader's protected defineClass(String, ByteBuffer, ProtectionDomain), findResource(String, String) and
+     ;; findResources(String) (a loader's own override first, as findResource(String)'s)
+     [["java/lang/ClassLoader" "defineClass" "(Ljava/lang/String;Ljava/nio/ByteBuffer;Ljava/security/ProtectionDomain;)Ljava/lang/Class;"]
+      "J2g_ClassLoaderDefineClassBuffer" ["java/nio/ByteBuffer" "java/security/ProtectionDomain"]
+      [["java/nio/Buffer" "remaining" "()I"] ["java/nio/Buffer" "position" "()I"] ["java/nio/ByteBuffer" "isDirect" "()Z"]
+       ["java/nio/ByteBuffer" "hasArray" "()Z"] ["java/nio/ByteBuffer" "array" "()[B"] ["java/nio/ByteBuffer" "arrayOffset" "()I"]
+       ["java/nio/ByteBuffer" "get" "([B)Ljava/nio/ByteBuffer;"] ["java/nio/ByteBuffer" "get" "(I[B)Ljava/nio/ByteBuffer;"]]]
+     [["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceModule"
+      "java/net/URL" []]
+     [["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] "J2g_ClassLoaderFindResources"
+      "java/util/Collections" [["java/util/Collections" "emptyEnumeration" "()Ljava/util/Enumeration;"]]]]))
+
 (def support-call-helpers
   "The instance methods of jrt's hand-written classes that jrt cannot write itself, as they name
   translated classes, by [owner name desc]: [support function, the translated class it needs].
@@ -1240,7 +1418,18 @@
          ["java/util/Date" "from" "(Ljava/time/Instant;)Ljava/util/Date;"] ["J2g_DateFrom" "java/time/Instant"]
          ;; System.inheritedChannel (JCS201 (a)): SelectorProvider.provider().inheritedChannel()
          ["java/lang/System" "inheritedChannel" "()Ljava/nio/channels/Channel;"]
-         ["J2g_SystemInheritedChannel" "java/nio/channels/spi/SelectorProvider"]}
+         ["J2g_SystemInheritedChannel" "java/nio/channels/spi/SelectorProvider"]
+         ;; System.getenv() (jrt-gaps-1202, log4j's StatusLogger in the Ghidra demo's sleighcompile): out.ae's
+         ;; J2g_SystemGetenv, the REPL's reflective one, the host's environment as an unmodifiable String map (a vector:
+         ;; every class it needs)
+         ["java/lang/System" "getenv" "()Ljava/util/Map;"] ["J2g_SystemGetenv" ["java/util/HashMap" "java/util/Collections"]]
+         ;; ClassLoader.findResource(String) (jrt-gaps-1202, a loader's override calling super.findResource): jdk26u's
+         ;; body, null; a virtual call a loader's own override (support-super-helpers: a super call ClassLoader's body)
+         ["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;"]
+         ["J2g_ClassLoaderFindResource" "java/net/URL"]
+         ;; System.console() (G4's coordinator list, 2026-12-03; doc/go/JRT-NOTES.md, "As built: java.io.Console"): the
+         ;; derived overlay Console's arbaceConsole(), the null or built-in console jdk26u's JavaIOAccess answers
+         ["java/lang/System" "console" "()Ljava/io/Console;"] ["J2g_SystemConsole" "java/io/Console"]}
         ;; ClassLoader's resources (A5 of the Ghidra case study's G1 plan; J2G-SPEC §10.3, "Resources by
         ;; URL"): jdk.internal.jrt.ClassPathResources' (a loader's own override first)
         (concat
@@ -1257,15 +1446,43 @@
           ;; Executable.accessFlags (java-tail-1125, t04832): j2g writes accessFlags on Method and Constructor alone
           ;; (out/support-forms, JCS273), so a call on an Executable is j2g's support function, the receiver's own
           [[["java/lang/reflect/Executable" "accessFlags" "()Ljava/util/Set;"]
-            ["J2g_ExecutableAccessFlags" "jdk/internal/jrt/AccessFlagSupport"]]])))
+            ["J2g_ExecutableAccessFlags" "jdk/internal/jrt/AccessFlagSupport"]]]
+          ;; JB5 (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"): members of jrt's hand-written classes over translated types
+          (for [[k f needs] jb5-support-calls] [k [f needs]]))))
+
+(def support-super-helpers
+  "The support functions of support-call-helpers that dispatch to a subclass's own override, by [owner name desc]: the
+function a super call (:special) of the member takes instead, the owner's body alone, so that an override's
+super.m() does not call itself (jrt-gaps-1202)."
+  {["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceSuper"
+   ;; JB5 (m/jb5-support-calls)
+   ["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResourceModuleSuper"
+   ["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] "J2g_ClassLoaderFindResourcesSuper"})
 
 (defn throwable-print-helper
   "The support function of a call of a member of support-call-helpers declared by its owner
-  (owner, the method's declaring class), when the class it needs has Java forms (main.ae then
+  (owner, the method's declaring class), when the class it needs (or each of a vector) has Java forms (main.ae then
   roots what the function calls); nil otherwise."
   [owner name desc]
   (when-let [[f c] (get support-call-helpers [owner name desc])]
-    (when (and (hand-written? owner) (translatable? c)
-               (or (not= owner "java/lang/ClassLoader") (class-loader-resource-ready? name desc)))
+    (when (and (hand-written? owner) (every? translatable? (if (string? c) [c] c))
+               (or (not= owner "java/lang/ClassLoader")
+                   (not-any? (fn [[n d]] (and (= n name) (= d desc))) class-loader-resource-helpers)
+                   (class-loader-resource-ready? name desc)))
       f)))
+
+(def support-call-roots
+  "What a support function of support-call-helpers calls, by [owner name desc]: [class name desc] static methods reach
+reaches (and their classes initialized) when the program makes the call, not in every world (jrt-gaps-1202; JB5's
+jb5-support-calls' too)."
+  (into {["java/lang/System" "getenv" "()Ljava/util/Map;"] [["java/util/Collections" "unmodifiableMap" "(Ljava/util/Map;)Ljava/util/Map;"]]
+         ["java/lang/System" "console" "()Ljava/io/Console;"] [["java/io/Console" "arbaceConsole" "()Ljava/io/Console;"]]}
+        (for [[k _ _ roots] jb5-support-calls :when (seq roots)] [k roots])))
+
+(defn support-call-helper
+  "The support function a call of kind (:static, :virtual, :special ...) of a member of support-call-helpers takes:
+throwable-print-helper's, or for a super call of a dispatching one its support-super-helpers function."
+  [kind owner name desc]
+  (when-let [f (throwable-print-helper owner name desc)]
+    (or (when (= kind :special) (get support-super-helpers [owner name desc])) f)))
 

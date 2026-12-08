@@ -15,7 +15,7 @@
 
 (in-ns 'ocaml.rt)
 
-(import '(java.io ByteArrayOutputStream DataInputStream File OutputStream RandomAccessFile IOException) '(java.util ArrayList HashMap IdentityHashMap) '(java.lang.ref WeakReference))
+(import '(java.io ByteArrayOutputStream DataInputStream DataOutputStream File OutputStream RandomAccessFile IOException) '(java.nio ByteBuffer) '(java.util ArrayList HashMap IdentityHashMap) '(java.lang.ref WeakReference))
 
 (defclass ^:public ^:final CApi
 
@@ -44,55 +44,119 @@
   (field ^:static ^ArrayList keptList (ArrayList.))
   (field ^:static ^long gen 0)
   (field ^:static ^boolean agentOn false)
+  ;; (oc-tail-1129) the bigarrays the C retains past the outermost call (oicapi's retain: a pointer to their elements in its static
+  ;; data), by the server's handle: their elements written into the C's copy with each outermost call's message and read back from its
+  ;; reply, so that the C's later reads and writes through the pointer see the runtime's bigarray (unboxed-primitive-args/test)
+  (field ^:static ^ArrayList retained (ArrayList.))
+  ;; each retained bigarray's elements as last written or read back (a copy, Object/1), so that one neither side changed is not sent:
+  ;; compared and copied by java.util.Arrays (stage 0's compiled JDK), not element by element
+  (field ^:static ^ArrayList retainedSnap (ArrayList.))
 
   ;; ---- writing
 
-  (method ^:static u8 ^void [^ByteArrayOutputStream o ^long b] (.write o (unchecked-int (bit-and b 255))))
-  (method ^:static u32 ^void [^ByteArrayOutputStream o ^long v]
-    (CApi/u8 o (bit-shift-right v 24)) (CApi/u8 o (bit-shift-right v 16)) (CApi/u8 o (bit-shift-right v 8)) (CApi/u8 o v))
-  (method ^:static u64 ^void [^ByteArrayOutputStream o ^long v]
-    (CApi/u32 o (bit-shift-right v 32)) (CApi/u32 o v))
-  (method ^:static bytes ^void [^ByteArrayOutputStream o ^byte/1 b]
-    (CApi/u32 o (alength b))
+  ;; (oc-speed-1129) a message is written through a DataOutputStream over its ByteArrayOutputStream: a byte, an int and a long each one
+  ;; call of stage 0's compiled JDK (writeByte, writeInt, writeLong: big-endian, as before), where u64 was eleven interpreted calls
+  ;; (two u32, eight u8); put and putUpdates call the stream's methods themselves
+  (method ^:static u8 ^void [^DataOutputStream o ^long b] (.writeByte o (unchecked-int b)))
+  (method ^:static u32 ^void [^DataOutputStream o ^long v] (.writeInt o (unchecked-int v)))
+  (method ^:static u64 ^void [^DataOutputStream o ^long v] (.writeLong o v))
+  (method ^:static bytes ^void [^DataOutputStream o ^byte/1 b]
+    (.writeInt o (alength b))
     (.write o b 0 (alength b)))
+  (method ^:static out ^DataOutputStream [^ByteArrayOutputStream b] (DataOutputStream. b))
 
   (method ^:static add ^void [x]
     (.put ids x (Integer/valueOf (.size nodes)))
     (.add nodes x))
 
   ;; v in the wire form
-  (method ^:static put ^void [^ByteArrayOutputStream o v]
+  (method ^:static put ^void [^DataOutputStream o v]
     (cond
-      (instance? Long v) (do (CApi/u8 o 105) (CApi/u64 o (.longValue (cast Long v))))
-      (instance? Double v) (do (CApi/u8 o 100) (CApi/u64 o (Double/doubleToRawLongBits (.doubleValue (cast Double v)))))
-      (instance? Integer v) (do (CApi/u8 o 108) (CApi/u32 o (long (.intValue (cast Integer v)))))
-      (instance? I64 v) (do (CApi/u8 o 106) (CApi/u64 o (.-v (cast I64 v))))
-      (instance? NInt v) (do (CApi/u8 o 110) (CApi/u64 o (.-v (cast NInt v))))
-      (nil? v) (do (CApi/u8 o 105) (CApi/u64 o 0))
-      (.containsKey ids v) (do (CApi/u8 o 114) (CApi/u32 o (long (.intValue (cast Integer (.get ids v))))))
+      (instance? Long v) (do (.writeByte o 105) (.writeLong o (.longValue (cast Long v))))
+      (instance? Double v) (do (.writeByte o 100) (.writeLong o (Double/doubleToRawLongBits (.doubleValue (cast Double v)))))
+      (instance? Integer v) (do (.writeByte o 108) (.writeInt o (.intValue (cast Integer v))))
+      (instance? I64 v) (do (.writeByte o 106) (.writeLong o (.-v (cast I64 v))))
+      (instance? NInt v) (do (.writeByte o 110) (.writeLong o (.-v (cast NInt v))))
+      (nil? v) (do (.writeByte o 105) (.writeLong o 0))
+      (.containsKey ids v) (do (.writeByte o 114) (.writeInt o (.intValue (cast Integer (.get ids v)))))
       (instance? Block v)
       (let [b (cast Block v) f (.-f b)]
         (CApi/add v)
-        (CApi/u8 o 98) (CApi/u32 o (long (.-tag b))) (CApi/u32 o (alength f))
+        (.writeByte o 98) (.writeInt o (.-tag b)) (.writeInt o (alength f))
         (loop [^int i 0] (when (< i (alength f)) (CApi/put o (aget f i)) (recur (unchecked-inc-int i)))))
-      (instance? byte/1 v) (do (CApi/add v) (CApi/u8 o 115) (CApi/bytes o (cast byte/1 v)))
+      (instance? byte/1 v) (do (CApi/add v) (.writeByte o 115) (CApi/bytes o (cast byte/1 v)))
       (instance? double/1 v)
       (let [d (cast double/1 v)]
         (CApi/add v)
-        (CApi/u8 o 102) (CApi/u32 o (alength d))
-        (loop [^int i 0] (when (< i (alength d)) (CApi/u64 o (Double/doubleToRawLongBits (aget d i))) (recur (unchecked-inc-int i)))))
+        (.writeByte o 102) (.writeInt o (alength d))
+        (loop [^int i 0] (when (< i (alength d)) (.writeLong o (Double/doubleToRawLongBits (aget d i))) (recur (unchecked-inc-int i)))))
       (and (instance? Custom v) (instance? BigArray (.-v (cast Custom v))))
-      (let [ba (cast BigArray (.-v (cast Custom v))) dims (.-dims ba) n (.size ba)]
+      (let [ba (cast BigArray (.-v (cast Custom v))) dims (.-dims ba) n (.size ba) text (CApi/textBA (.-kind ba))]
         (CApi/add v)
-        (CApi/u8 o 66) (CApi/u32 o (long (.-kind ba))) (CApi/u32 o (long (.-layout ba))) (CApi/u32 o (alength dims))
-        (loop [^int i 0] (when (< i (alength dims)) (CApi/u32 o (long (aget dims i))) (recur (unchecked-inc-int i))))
-        (CApi/u32 o n)
-        (loop [^int i 0] (when (< i n) (CApi/put o (aget (.-data ba) (unchecked-add-int (.-off ba) i))) (recur (unchecked-inc-int i)))))
+        (.writeByte o (if text 116 66)) (.writeInt o (.-kind ba)) (.writeInt o (.-layout ba)) (.writeInt o (alength dims))
+        (loop [^int i 0] (when (< i (alength dims)) (.writeInt o (aget dims i)) (recur (unchecked-inc-int i))))
+        (.writeInt o n)
+        (if text
+          (CApi/textPut o ba)
+          (loop [^int i 0] (when (< i n) (CApi/put o (aget (.-data ba) (unchecked-add-int (.-off ba) i))) (recur (unchecked-inc-int i))))))
       (and (instance? Custom v) (instance? CBlock (.-v (cast Custom v))))
       (let [c (cast Custom v)]
-        (CApi/u8 o 99) (CApi/bytes o (cast byte/1 (Rt/ofUtf8 (.-id c)))) (CApi/u64 o (.-addr (cast CBlock (.-v c)))))
-      (instance? Closure v) (do (CApi/add v) (CApi/u8 o 107) (CApi/u32 o (long (CApi/keep v))))
-      :else (do (CApi/add v) (CApi/u8 o 104))))
+        (.writeByte o 99) (CApi/bytes o (cast byte/1 (Rt/ofUtf8 (.-id c)))) (.writeLong o (.-addr (cast CBlock (.-v c)))))
+      (instance? Closure v) (do (CApi/add v) (.writeByte o 107) (.writeInt o (CApi/keep v)))
+      :else (do (CApi/add v) (.writeByte o 104))))
+
+  ;; (oc-speed-1129) a bigarray whose elements are Longs (the 8- and 16-bit integers, char, OCaml's int) or Integers (int32) crosses in
+  ;; bulk: to the server ('t' in place of 'B') as java.util.Arrays/toString's text of its elements, "[e0, e1, ...]", and back ('w') as
+  ;; their big-endian 64-bit (32-bit for int32) values, read by a LongBuffer (IntBuffer) and boxed by LongStream's (IntStream's)
+  ;; boxed().toArray(): each a few calls of stage 0's compiled JDK, where an element was an interpreted turn or more (an interpreted turn
+  ;; is about 600 ns: lib-bigarray/subarraystub's 41,001 calls of 131,008 int16 elements in and 90,068 out)
+  (method ^:static textBA ^boolean [^int kind]
+    (or (== kind 2) (== kind 3) (== kind 4) (== kind 5) (== kind 12) (== kind 6) (== kind 8)))
+  (method ^:static textPut ^void [^DataOutputStream o ^BigArray ba]
+    (let [n (.size ba) d (.-data ba) off (.-off ba)
+          a (if (and (== off 0) (== n (alength d))) d (java.util.Arrays/copyOfRange d off (unchecked-add-int off n)))]
+      (CApi/bytes o (.getBytes (java.util.Arrays/toString ^Object/1 a) java.nio.charset.StandardCharsets/ISO_8859_1))))
+  ;; n elements of a text kind from the message's bytes at pos ('w'), boxed
+  (method wideGet ^Object/1 [this ^int kind ^int n]
+    (let [p pos]
+      (if (== kind 6)
+        (let [a (new int/1 n)]
+          (.get (.asIntBuffer (ByteBuffer/wrap msg p (unchecked-multiply-int n 4))) a)
+          (set! pos (unchecked-add-int p (unchecked-multiply-int n 4)))
+          (.toArray (.boxed (java.util.stream.IntStream/of a))))
+        (let [a (new long/1 n)]
+          (.get (.asLongBuffer (ByteBuffer/wrap msg p (unchecked-multiply-int n 8))) a)
+          (set! pos (unchecked-add-int p (unchecked-multiply-int n 8)))
+          (.toArray (.boxed (java.util.stream.LongStream/of a)))))))
+
+  ;; (oc-tail-1129) a bigarray of 8- or 16-bit integers or chars as its elements' little-endian bytes (oicapi's rawBA): since
+  ;; oc-speed-1129 only a retained bigarray's elements from the server (retainedGet's mode 1); those kinds' elements are Longs (BaOps)
+  (method ^:static rawBA ^boolean [^int kind] (or (== kind 2) (== kind 3) (== kind 4) (== kind 5) (== kind 12)))
+  ;; the elements of ba from the message's bytes at pos
+  (method rawGet ^void [this ^BigArray ba]
+    (let [n (.size ba) d (.-data ba) off (.-off ba) kind (.-kind ba) p pos]
+      (cond
+        (== kind 4)
+        (loop [^int i 0]
+          (when (< i n)
+            (let [j (unchecked-add-int p (unchecked-multiply-int i 2))]
+              (aset d (unchecked-add-int off i)
+                    (Long/valueOf (long (unchecked-short (bit-or (bit-and (long (aget msg j)) 255) (bit-shift-left (long (aget msg (unchecked-inc-int j))) 8)))))))
+            (recur (unchecked-inc-int i))))
+        (== kind 5)
+        (loop [^int i 0]
+          (when (< i n)
+            (let [j (unchecked-add-int p (unchecked-multiply-int i 2))]
+              (aset d (unchecked-add-int off i)
+                    (Long/valueOf (bit-or (bit-and (long (aget msg j)) 255) (bit-shift-left (bit-and (long (aget msg (unchecked-inc-int j))) 255) 8)))))
+            (recur (unchecked-inc-int i))))
+        (== kind 2)
+        (loop [^int i 0]
+          (when (< i n) (aset d (unchecked-add-int off i) (Long/valueOf (long (aget msg (unchecked-add-int p i))))) (recur (unchecked-inc-int i))))
+        :else
+        (loop [^int i 0]
+          (when (< i n) (aset d (unchecked-add-int off i) (Long/valueOf (bit-and (long (aget msg (unchecked-add-int p i))) 255))) (recur (unchecked-inc-int i)))))
+      (set! pos (unchecked-add-int p (unchecked-multiply-int n (if (or (== kind 4) (== kind 5)) 2 1))))))
 
   ;; the closure v's handle, given at its first crossing (queue 530)
   (method ^:static keep ^int [v]
@@ -105,9 +169,10 @@
           n))))
 
   ;; the contents of the nodes known now
-  (method ^:static putUpdates ^void [^ByteArrayOutputStream o]
+  ;; (oc-speed-1129) a bigarray's contents after a byte: 1 (the server's own updates write 0 for one it left unchanged)
+  (method ^:static putUpdates ^void [^DataOutputStream o]
     (let [n (.size nodes)]
-      (CApi/u32 o n)
+      (.writeInt o n)
       (loop [^int k 0]
         (when (< k n)
           (let [v (.get nodes k)]
@@ -118,10 +183,13 @@
               (instance? byte/1 v) (.write o (cast byte/1 v) 0 (alength (cast byte/1 v)))
               (instance? double/1 v)
               (let [d (cast double/1 v)]
-                (loop [^int i 0] (when (< i (alength d)) (CApi/u64 o (Double/doubleToRawLongBits (aget d i))) (recur (unchecked-inc-int i)))))
+                (loop [^int i 0] (when (< i (alength d)) (.writeLong o (Double/doubleToRawLongBits (aget d i))) (recur (unchecked-inc-int i)))))
               (and (instance? Custom v) (instance? BigArray (.-v (cast Custom v))))
               (let [ba (cast BigArray (.-v (cast Custom v))) n (.size ba)]
-                (loop [^int i 0] (when (< i n) (CApi/put o (aget (.-data ba) (unchecked-add-int (.-off ba) i))) (recur (unchecked-inc-int i)))))
+                (.writeByte o 1)
+                (if (CApi/textBA (.-kind ba))
+                  (CApi/textPut o ba)
+                  (loop [^int i 0] (when (< i n) (CApi/put o (aget (.-data ba) (unchecked-add-int (.-off ba) i))) (recur (unchecked-inc-int i))))))
               :else nil))
           (recur (unchecked-inc-int k))))))
 
@@ -129,15 +197,17 @@
 
   (field ^byte/1 msg)
   (field ^int pos)
-  (constructor [this ^byte/1 msg] (set! (.-msg this) msg) (set! (.-pos this) 0))
+  ;; (oc-speed-1129) the message as a ByteBuffer (big-endian): rd32 and rd64 one compiled getInt or getLong at pos, where rd64 was eleven
+  ;; interpreted calls
+  (field ^ByteBuffer bb)
+  (constructor [this ^byte/1 msg] (set! (.-msg this) msg) (set! (.-pos this) 0) (set! (.-bb this) (ByteBuffer/wrap msg)))
 
   (method rd8 ^long [this]
     (let [b (long (bit-and (long (aget msg pos)) 255))] (set! pos (unchecked-inc-int pos)) b))
   (method rd32 ^long [this]
-    (let [a (.rd8 this) b (.rd8 this) c (.rd8 this) d (.rd8 this)]
-      (bit-or (bit-shift-left a 24) (bit-or (bit-shift-left b 16) (bit-or (bit-shift-left c 8) d)))))
+    (let [x (.getInt bb pos)] (set! pos (unchecked-add-int pos 4)) (bit-and (long x) 4294967295)))
   (method rd64 ^long [this]
-    (let [h (.rd32 this) l (.rd32 this)] (bit-or (bit-shift-left h 32) l)))
+    (let [x (.getLong bb pos)] (set! pos (unchecked-add-int pos 8)) x))
   (method rdBytes ^byte/1 [this ^int n]
     (let [b (java.util.Arrays/copyOfRange msg pos (unchecked-add-int pos n))] (set! pos (unchecked-add-int pos n)) b))
 
@@ -162,11 +232,19 @@
               (loop [^int i 0] (when (< i n) (aset d i (Double/longBitsToDouble (.rd64 this))) (recur (unchecked-inc-int i))))
               (CApi/add d)
               d)
-        66 (let [kind (unchecked-int (.rd32 this)) layout (unchecked-int (.rd32 this)) nd (unchecked-int (.rd32 this)) dims (new int/1 nd)]
+        (66 122 119)
+           (let [kf (unchecked-int (.rd32 this)) kind (bit-and-int kf 255) layout (unchecked-int (.rd32 this)) nd (unchecked-int (.rd32 this)) dims (new int/1 nd)]
              (loop [^int i 0] (when (< i nd) (aset dims i (unchecked-int (.rd32 this))) (recur (unchecked-inc-int i))))
-             (let [n (unchecked-int (.rd32 this)) data (new Object/1 n) c (BigArray/custom (BigArray. kind layout dims data 0))]
+             (let [n (unchecked-int (.rd32 this)) data (if (== op 119) (.wideGet this kind n) (new Object/1 n)) ba (BigArray. kind layout dims data 0) c (BigArray/custom ba)]
                (CApi/add c)
-               (loop [^int i 0] (when (< i n) (aset data i (.get this)) (recur (unchecked-inc-int i))))
+               (cond
+                 (== op 122) (.rawGet this ba)
+                 (== op 66) (loop [^int i 0] (when (< i n) (aset data i (.get this)) (recur (unchecked-inc-int i))))
+                 :else nil)
+               ;; (oc-tail) one the C allocated with memory the collector manages (the server's 0x200, oicapi's Managed): its memory
+               ;; sampled by Gc.Memprof from the source Custom, as caml_ba_alloc's caml_alloc_custom_mem (statmemprof/bigarray)
+               (when (not (== (bit-and-int kf 512) 0))
+                 (ExtGc/customMem c (unchecked-multiply (long n) (long (aget BaOps/ELT kind)))))
                c))
         99 (let [id (Rt/utf8 (.rdBytes this (unchecked-int (.rd32 this)))) a (.rd64 this) k (Long/valueOf a)
                  r (cast WeakReference (.get cblocks k)) c (if (some? r) (.get r) nil)]
@@ -200,8 +278,12 @@
               (let [d (cast double/1 v)]
                 (loop [^int i 0] (when (< i (alength d)) (aset d i (Double/longBitsToDouble (.rd64 this))) (recur (unchecked-inc-int i)))))
               (and (instance? Custom v) (instance? BigArray (.-v (cast Custom v))))
-              (let [ba (cast BigArray (.-v (cast Custom v))) m (.size ba)]
-                (loop [^int i 0] (when (< i m) (aset (.-data ba) (unchecked-add-int (.-off ba) i) (.get this)) (recur (unchecked-inc-int i)))))
+              ;; (oc-speed-1129) after a byte: 0 when the server left it unchanged since both sides last agreed on it
+              (let [ba (cast BigArray (.-v (cast Custom v))) m (.size ba) kind (.-kind ba)]
+                (when (not (== (.rd8 this) 0))
+                  (if (CApi/textBA kind)
+                    (System/arraycopy (.wideGet this kind m) 0 (.-data ba) (.-off ba) m)
+                    (loop [^int i 0] (when (< i m) (aset (.-data ba) (unchecked-add-int (.-off ba) i) (.get this)) (recur (unchecked-inc-int i)))))))
               :else nil))
           (recur (unchecked-inc-int k))))))
 
@@ -210,8 +292,8 @@
   ;; message o (its op, the updates and the payload) sent, its reply read: the reader after the reply's op (op) and updates (none
   ;; with 'N')
   (field ^int op)
-  (method ^:static exchange ^CApi [^ByteArrayOutputStream o]
-    (let [b (.toByteArray o)
+  (method ^:static exchange ^CApi [^ByteArrayOutputStream ob]
+    (let [b (.toByteArray ob)
           r (if (some? chan)
               (do (.write chan b 0 (alength b))
                   (let [n (.readInt chan) r (new byte/1 n)]
@@ -227,7 +309,7 @@
   ;; until the reply itself
   (method ^:static pipeExchange ^byte/1 [^byte/1 b]
     (let [h (ByteArrayOutputStream.)]
-      (CApi/u32 h (alength b))
+      (.writeInt (DataOutputStream. h) (alength b))
       (.write h b 0 (alength b))
       (.write pout (.toByteArray h))
       (.flush pout)
@@ -277,9 +359,9 @@
   (method ^:public ^:static finish ^void []
     (when (some? proc)
       (try
-        (let [o (ByteArrayOutputStream.)]
+        (let [ob (ByteArrayOutputStream.) o (CApi/out ob)]
           (CApi/u8 o 90)
-          (CApi/pipeExchange (.toByteArray o))
+          (CApi/pipeExchange (.toByteArray ob))
           (.close pout)
           (.waitFor proc))
         (catch Throwable t nil))
@@ -290,6 +372,8 @@
       (set! agentOn false)
       (.clear kept)
       (.clear keptList)
+      (.clear retained)
+      (.clear retainedSnap)
       (.flush System/out)
       (.flush System/err)))
 
@@ -308,7 +392,7 @@
                 (.add cbDead k)))
             (recur (unchecked-inc-int i))))))
     (when (and (== depth 0) (> (.size cbDead) 0) (or (some? chan) (some? proc)))
-      (let [o (ByteArrayOutputStream.)]
+      (let [ob (ByteArrayOutputStream.) o (CApi/out ob)]
         (CApi/u8 o 71)
         (CApi/u32 o (long (.size cbDead)))
         (loop [^int i 0]
@@ -316,7 +400,7 @@
             (CApi/u64 o (.longValue (cast Long (.get cbDead i))))
             (recur (unchecked-inc-int i))))
         (.clear cbDead)
-        (CApi/exchange o))))
+        (CApi/exchange ob))))
 
 ;; ---- the C's threads (queue 530; oicapi's threads.go and wire.go): a thread the C started speaks to the runtime only when it asks.
   ;; Once the server said the C started one ('t'), an agent (a daemon thread) polls every two milliseconds, holding the runtime's lock
@@ -348,9 +432,9 @@
     (set! depth 1)
     (let [prev (.get Effects/CUR)]
       (try
-        (let [o (ByteArrayOutputStream.)]
+        (let [ob (ByteArrayOutputStream.) o (CApi/out ob)]
           (CApi/u8 o 80)
-          (CApi/serveThread (CApi/exchange o)))
+          (CApi/serveThread (CApi/exchange ob)))
         (finally
           (.set Effects/CUR prev)
           (set! depth 0)
@@ -372,6 +456,7 @@
       81 (let [v (.get Rt/named (Rt/utf8 (.rdBytes rd (unchecked-int (.rd32 rd)))))]
            (CApi/serveThread (if (nil? v) (CApi/answer 78 nil) (CApi/answer 82 v))))
       86 (CApi/serveThread (CApi/answer 82 (CApi/runtimeEvents rd)))
+      77 (do (ExtGc/cMajorCycle) (CApi/serveThread (CApi/answer 82 Rt/UNIT)))
       (throw (Rt/internal (java-str "the C API: a C thread's message " (.-op rd))))))
   ;; ---- (queue 527) Marshal of the C's custom blocks (extern_custom, intern's CODE_CUSTOM_LEN): the operations' serialize and
   ;; deserialize run by the server ('S', 'D'), as ocamlopt's runtime calls them; at any depth (a callback may marshal), the reply's
@@ -385,10 +470,10 @@
       (let [top (== depth 0)]
         (when top (set! nodes (ArrayList.)) (set! ids (IdentityHashMap.)))
         (try
-          (let [o (ByteArrayOutputStream.)]
+          (let [ob (ByteArrayOutputStream.) o (CApi/out ob)]
             (CApi/u8 o 83)
             (CApi/u64 o (.-addr (cast CBlock (.-v c))))
-            (let [rd (CApi/exchange o)]
+            (let [rd (CApi/exchange ob)]
               (switch (.-op rd)
                 78 nil
                 82 (let [b (.rdBytes rd (unchecked-int (.rd32 rd))) s32 (.rd64 rd) s64 (.rd64 rd)]
@@ -404,13 +489,13 @@
       (let [top (== depth 0)]
         (when top (set! nodes (ArrayList.)) (set! ids (IdentityHashMap.)))
         (try
-          (let [o (ByteArrayOutputStream.)]
+          (let [ob (ByteArrayOutputStream.) o (CApi/out ob)]
             (CApi/u8 o 68)
             (CApi/bytes o (.getBytes name java.nio.charset.StandardCharsets/ISO_8859_1))
             (CApi/u32 o (long (unchecked-subtract-int end pos)))
             (.write o src pos (unchecked-subtract-int end pos))
             (CApi/u64 o expected)
-            (let [rd (CApi/exchange o)]
+            (let [rd (CApi/exchange ob)]
               (switch (.-op rd)
                 78 nil
                 82 (let [v (.get rd) size (.rd64 rd) used (.rd64 rd)]
@@ -445,6 +530,80 @@
             v (CApi/call3 "__oi_embed" "" (new Object/1 [start]) false)]
         (if (nil? v) -1 (Rt/l v)))))
 
+  ;; (oc-tail-1129) the outermost call's message ends with the retained bigarrays' elements (when there are any: u32 n, then each one's
+  ;; u32 handle, u8 mode, and for mode 1 u32 k and its k bytes (a byte an element), for mode 0 u32 k and k values, mode 2 none: unchanged
+  ;; since the last synchronization); its reply 'R' with, after the result, u32 m and each newly retained bigarray's node id and handle,
+  ;; then the retained bigarrays' elements as the C left them, in the same form (oicapi's wireRun)
+  (method ^:static retainedSame ^boolean [^int h]
+    (let [c (.get retained h) sn (.get retainedSnap h)]
+      (or (nil? c)
+          (and (some? sn)
+               (let [ba (cast BigArray (.-v (cast Custom c))) k (.size ba) off (.-off ba)]
+                 (and (== (alength (cast Object/1 sn)) k)
+                      (java.util.Arrays/equals (.-data ba) off (unchecked-add-int off k) (cast Object/1 sn) 0 k)))))))
+  (method ^:static retainedSnapshot ^void [^int h]
+    (let [ba (cast BigArray (.-v (cast Custom (.get retained h)))) off (.-off ba)]
+      (.set retainedSnap h (java.util.Arrays/copyOfRange (.-data ba) off (unchecked-add-int off (.size ba))))))
+  (method ^:static retainedPut ^void [^DataOutputStream o]
+    (let [n (.size retained)]
+      (CApi/u32 o n)
+      (loop [^int h 0]
+        (when (< h n)
+          (CApi/u32 o h)
+          (if (CApi/retainedSame h)
+            (CApi/u8 o 2)
+            (let [ba (cast BigArray (.-v (cast Custom (.get retained h)))) k (.size ba) kind (.-kind ba) d (.-data ba) off (.-off ba)]
+              (CApi/retainedSnapshot h)
+              (if (CApi/rawBA kind)
+                ;; (3) the elements as java.util.Arrays/toString writes them, "[e0, e1, ...]": made by stage 0's compiled JDK in one
+                ;; call, not an interpreted turn an element (2.2 million calls in unboxed-primitive-args/test)
+                (let [t (.getBytes (java.util.Arrays/toString (cast Object/1 (.get retainedSnap h))) java.nio.charset.StandardCharsets/ISO_8859_1)]
+                  (CApi/u8 o 3)
+                  (CApi/bytes o t))
+                (do (CApi/u8 o 0)
+                    (CApi/u32 o k)
+                    (loop [^int i 0] (when (< i k) (CApi/put o (aget d (unchecked-add-int off i))) (recur (unchecked-inc-int i))))))))
+          (recur (unchecked-inc-int h))))))
+  (method ^:static retainedGet ^void [^CApi rd]
+    (when (< (.-pos rd) (alength (.-msg rd)))
+      (let [m (unchecked-int (.rd32 rd))]
+        (loop [^int i 0]
+          (when (< i m)
+            (let [id (unchecked-int (.rd32 rd)) h (unchecked-int (.rd32 rd))]
+              (while (<= (.size retained) h) (.add retained nil) (.add retainedSnap nil))
+              (.set retained h (.get nodes id)))
+            (recur (unchecked-inc-int i)))))
+      (let [n (unchecked-int (.rd32 rd))]
+        (loop [^int j 0]
+          (when (< j n)
+            (let [h (unchecked-int (.rd32 rd)) mode (.rd8 rd)
+                  c (if (< h (.size retained)) (.get retained h) nil)]
+              ;; (4) the elements the C changed since the last synchronization: u32 k, then k times u32 index and u32 value (an int32)
+              (when (== mode 4)
+                (let [k (unchecked-int (.rd32 rd))
+                      ba (if (nil? c) nil (cast BigArray (.-v (cast Custom c))))
+                      sn (if (nil? c) nil (cast Object/1 (.get retainedSnap h)))]
+                  (loop [^int i 0]
+                    (when (< i k)
+                      (let [ix (unchecked-int (.rd32 rd)) e (Long/valueOf (long (unchecked-int (.rd32 rd))))]
+                        (when (and (some? ba) (< ix (.size ba)))
+                          (aset (.-data ba) (unchecked-add-int (.-off ba) ix) e)
+                          (when (and (some? sn) (< ix (alength sn))) (aset sn ix e))))
+                      (recur (unchecked-inc-int i))))))
+              (when (and (not (== mode 2)) (not (== mode 4)))
+                (let [k (unchecked-int (.rd32 rd))]
+                  (if (nil? c)
+                    (if (== mode 1) (.rdBytes rd k) (loop [^int i 0] (when (< i k) (.get rd) (recur (unchecked-inc-int i)))))
+                    (let [ba (cast BigArray (.-v (cast Custom c)))]
+                      (if (== mode 1)
+                        (.rawGet rd ba)
+                        (loop [^int i 0]
+                          (when (< i k)
+                            (aset (.-data ba) (unchecked-add-int (.-off ba) i) (.get rd))
+                            (recur (unchecked-inc-int i)))))
+                      (CApi/retainedSnapshot h))))))
+            (recur (unchecked-inc-int j)))))))
+
   (method ^:static call3 [^String name ^String reprs ^Object/1 args ^boolean prim]
     (when (not (CApi/open)) (throw (CApi/none name prim)))
     (when (== depth 0)
@@ -452,14 +611,15 @@
       (set! ids (IdentityHashMap.)))
     (set! depth (unchecked-inc-int depth))
     (try
-      (let [o (ByteArrayOutputStream.)]
+      (let [ob (ByteArrayOutputStream.) o (CApi/out ob)]
         (CApi/u8 o 67)
         (CApi/putUpdates o)
         (CApi/bytes o (cast byte/1 (Rt/ofUtf8 name)))
         (CApi/bytes o (cast byte/1 (Rt/ofUtf8 reprs)))
         (CApi/u32 o (alength args))
         (loop [^int i 0] (when (< i (alength args)) (CApi/put o (aget args i)) (recur (unchecked-inc-int i))))
-        (let [v (CApi/serve (CApi/exchange o) name prim)]
+        (when (and (== depth 1) (> (.size retained) 0)) (CApi/retainedPut o))
+        (let [v (CApi/serve (CApi/exchange ob) name prim)]
           ;; the signals the C sent itself, handled as OCaml's runtime does after an external returns: at the next poll point, an
           ;; allocation (ExtSignal/allocPoll, the translated programs' inline allocations through Rt/block by ExtGc/memprofSampling) or
           ;; a call's or loop's turn (Rt/force); before ocaml-aot (2026-11-24) at the return itself, so callback/signals_alloc's handler
@@ -478,7 +638,7 @@
   ;; the main's replies until the call's end: callbacks and named values answered, the end returned or raised
   (method ^:static serve [^CApi rd ^String name ^boolean prim]
     (switch (.-op rd)
-      82 (.get rd)
+      82 (let [v (.get rd)] (when (== depth 1) (CApi/retainedGet rd)) v)
       69 (throw (Exn. (.get rd)))
       88 (throw (Exit. (unchecked-int (.rd32 rd))))
       78 (if (.equals "__oi_embed" name) nil (throw (CApi/none name prim)))
@@ -490,6 +650,8 @@
       81 (let [v (.get Rt/named (Rt/utf8 (.rdBytes rd (unchecked-int (.rd32 rd)))))]
            (CApi/serve (if (nil? v) (CApi/answer 78 nil) (CApi/answer 82 v)) name prim))
       86 (CApi/serve (CApi/answer 82 (CApi/runtimeEvents rd)) name prim)
+      ;; (oc-tail) 'M': a major cycle the stubs' allocations ended (oicapi's MajorCycle)
+      77 (do (ExtGc/cMajorCycle) (CApi/serve (CApi/answer 82 Rt/UNIT) name prim))
       (throw (Rt/internal (java-str "the C API: a reply " (.-op rd))))))
 
   ;; (queue 583) the C consumer of runtime events ('V' u32 op, str s, u32 n, n i64: oicapi's RuntimeEvents) answered from this runtime's
@@ -532,9 +694,9 @@
 
   ;; the answer 'A': K and its value (R and E carry one)
   (method ^:static answer ^CApi [^int k v]
-    (let [o (ByteArrayOutputStream.)]
+    (let [ob (ByteArrayOutputStream.) o (CApi/out ob)]
       (CApi/u8 o 65)
       (CApi/putUpdates o)
       (CApi/u8 o k)
       (when (or (== k 82) (== k 69)) (CApi/put o v))
-      (CApi/exchange o))))
+      (CApi/exchange ob))))

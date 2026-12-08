@@ -5562,3 +5562,654 @@ int32 from AnnotationInvocationHandler.invoke), lambda deserialization (t06256).
   types), from the files the world holds: 1,739 lines, 705 new (XSLTC's instructions, functions and error classes, Xalan's
   XPath and DTM, Xerces' schema and DOM, BCEL, the XML security library, StAX's writers and events). The forms are the
   train's `bin/javac-vendor convert`.
+
+## As built: java-krb-1126, Kerberos and sun.misc.Unsafe (2026-11-26; branch `java-krb-1126`, from `train-4` `82b1dfff1` with next `0b3174413` merged)
+
+The user's by-design review of 2026-11-26 (doc/JOURNAL.md, "the by-design review") made `:kerberos` (5 interpreted + 5
+compiled rows) and `:foreign` (t03656 and t08053 interpreted) deferred, to build. Kerberos and GSS-API were already in the
+world since java-design-1122's round 2 (`test/jrt/jrt_sources.ae`'s `kerberos-sources`); train 4's report
+(`.tmp/gate-exe/9564e7a0c725952e4bb8/amd64/j2g/report.edn`, `:unavailable`) and the rows' traces named what stopped them:
+- **Every KerberosPrincipal** (t05298 t08051 t08052 t08053 t08199 t08201, the six rows): `sun.security.krb5.PrincipalName`'s
+  static initializer took `nameStrings`' offset by `Unsafe.objectFieldOffset(getDeclaredField("nameStrings"))`; jrt's member
+  tables list a class's public fields and jrt's Unsafe answers the offset by name (the JDK's `objectFieldOffset(Class,
+  String)`), so j2g stubbed the call ("jrt lacks ... objectFieldOffset(Ljava/lang/reflect/Field;)J") and the class never
+  initialized. Built: a derived overlay (`test/jrt/derive.ae`'s `jk1126-derivations`) asking the offset by name, as
+  `java.util.Random`'s variant does.
+- **Every Config.getInstance** (the keys from a password, t08199; the key tab's encryption types, t08201): the derived Config
+  still asked `jdk.internal.util.OperatingSystem` (not in the world), so j2g left `getNativeFileName`, `getDefaultRealm` and
+  `getKDCList` out. Built: the Config derivation's isWindows and isMacOS are `false` (the Go build runs on Linux), the import
+  dropped. Left out as before: `getRealmFromDNS` (sun.net.dns.ResolverConfiguration, reached only with `dns_lookup_realm`),
+  `Credentials.ensureLoaded` (the native ccache library, Windows' and macOS's), `DflCache`'s initializer (the acceptor's
+  replay cache, VM.geteuid).
+- **sun.misc.Unsafe** (t03656, FillArrayWithUnsafe: `ClassNotFoundException` interpreted, refused compiled): jdk.unsupported's
+  class as a derived overlay over jrt's jdk.internal.misc.Unsafe: without `jdk.internal.reflect.Reflection` (not in the world:
+  the filter of getUnsafe dropped, getUnsafe's caller check the JDK's answer to a caller outside the JDK, SecurityException),
+  the memory-access methods' warned flag a plain static under the class's lock (jrt's Unsafe has no static field bases), the
+  warning printed to System.err (jrt's VM has no initialErr) naming the caller without a code source (jrt's classes have no
+  protection domain); the members whose jdk.internal.misc.Unsafe methods jrt lacks stay j2g's stubs. `theUnsafe` is a
+  reflection root (`arbace.j2g.model/reflection-roots`, the user's short list of 2026-11-24), so `getDeclaredField("theUnsafe")`
+  finds it. The derived class's warning path was run interpreted (a copy in a scratch package with the test, on train 4's
+  executable): status 0, the JDK's four warning lines but the location.
+
+Proven by day: `bin/jrt-convert derive --check` 109 overlays, 0 not as derived; `bin/jrt-convert predict --list` of the seven
+rows on the three changed files (15 min under the big lock's small slot, HEAVY_MEM_GIB=6): the three read with their context,
+their forms committed (jdk/forms' `sun/misc.ae`, `sun/misc/Unsafe.ae`, krb5's `Config.ae` and `PrincipalName.ae`, the source
+list's two lines; the provenance's counts by hand, 3,861 sources and 4,105 forms), vet of the world 0 refused, j2g's analysis
+of the whole world 0 failures, the changed classes' stubs only sun.misc.Unsafe's 37 (the jdk.internal.misc.Unsafe members jrt
+lacks: none on t03656's path), and all seven rows analyzed at the compiled level (t03656 refused before). Waiting for the
+train's build: every row, interpreted and compiled (the classes are the world's, translated), after `bin/jrt-convert update`
+(the provenance) and `bin/j2g-edge update` (sun.misc.Unsafe's edge).
+
+## As built: train 8 (2026-11-27; branch `train-8`: java-tail2, java-tail3, java-krb-1126, t4-print-1125 on train 4's next)
+
+Built at `1e5fa9c99` (executables `04cc536dc3788fa7cfd4`, javac's tool `javac-9a1f4720034459311183`). On the way: j2g's renames
+for sun.misc.Unsafe (Misc_Unsafe, apart from jrt's Unsafe), the jrt: handler (Jrt_Handler) and DOMDigestMethod's nested digest
+classes (apart from its static fields of their names); the XML closure's files by each class's SourceFile (15 auxiliary
+classes' lines gone); `*runtime-varhandles*` false in every branch of j2g's run (the edges' recordings on the frozen JVM).
+Recorded: interp 17 and compiled 13 rows now passing (Kerberos's five, sun.misc.Unsafe's t03656, t08053, the jrt: URL, the
+interpreter's frames and access checks, t05254's auxiliary class, t08092, t08235, t04989 by its status, t05172), diffcheck's
+13 Java forms' cases (FxCode, FxVarHandles) agreeing, t07536 and t07537 at diagnostics, the whole print level (24 rows
+passing again; 33 to their classes under the user's stricter print judge, 556b-1 (a)). Java: read 7,844 / 0 / 0, eval
+3,222 / 0 / 31, AOT 3,238 / 0 / 37, print 3,291 / 0 / 34. Left: FFM's eight rows (JavaNioAccess, VM.isDirectMemoryPageAligned),
+XML's six (ModuleDescriptor$Builder, XSLTC's internal error), t05766 compiled.
+
+## As built: java-ffm-1127, the foreign memory API's buffers, XML's resources and translets, lambda frames (2026-11-27; branch `java-ffm-1127`, from mac/next `120b1b912`)
+
+Diagnosed on train 8's executables (`04cc536dc3788fa7cfd4`, javac's tool `javac-9a1f4720034459311183`) by single tests and
+probes (`bin/repr-java read` of a probe's Java, run by `test/java/run.ae` on the tool). Built, waiting for a Java train's build
+(every row below runs translated code: jrt-convert's update, the gate build and javac's tool):
+- **java.nio's access in the world** (`:jd1123-next-train`'s eight FFM rows, interp and compiled). The segments' buffers
+  (`HeapMemorySegmentImpl.makeByteBuffer`, a native segment's `asByteBuffer`, `ofBuffer`) and the native segments' reservation
+  ask `AbstractMemorySegmentImpl.NIO_ACCESS`, `SharedSecrets.getJavaNioAccess()`: "class jdk.internal.access.JavaNioAccess is
+  not in the closed world" (t05828-t05830 t07775). jdk.internal.access.JavaNioAccess a derived overlay (test/jrt/derive.ae,
+  `ffm-nio-access-derivation`: without `getDirectBufferPool`, whose `VM.BufferPool` is a nested interface of jrt's hand-written
+  VM), with jdk26u's `jdk.internal.access.foreign.UnmapperProxy` and `MappedMemoryUtilsProxy` (test/jrt/jrt_sources.ae's
+  ffm-sources); SharedSecrets holds it through j2g's accessors (`arbace.j2g.model/serial-accessors`, owner java.nio.Buffer);
+  Buffer's variant sets it again in its static initializer (overlay/jdk/variants/Buffer.ae: jdk26u's anonymous access but the
+  pool; no java.nio.Bits in the world, so `reserveMemory`/`unreserveMemory` keep no count and `pageSize` is Unsafe's; the
+  mapped memory's operations jrt's mapped buffers' heap copy). `AbstractMemorySegmentImpl.bufferRef` without
+  sun.nio.ch.DirectBuffer (j2g stubbed it: every Go build buffer is backed by an array, so the array; the derivation's new op).
+- **VM.isDirectMemoryPageAligned** (t03584 t03640 t05096 t05812: SegmentFactories' native allocation, "jrt lacks"): jrt's
+  `VM_IsDirectMemoryPageAligned__Z` false (no saved properties: a JVM without `-Dsun.nio.PageAlignDirectMemory=true`), and
+  `Unsafe.pageSize` (the host's page size, os.Getpagesize) for the access's pageSize; `bin/jrt manifest` regenerated (it also
+  picked up ClassLoader.getUnnamedModule and Module.addExports, in jrt since queue 575 but not in the manifest).
+- **java.xml's resources** (t08094-t08096, "internal error" from XSSimpleTypeDecl.applyFacets1). Probed on the tool: Xerces'
+  regular expressions load `com.sun.org.apache.xerces.internal.impl.xpath.regex.message` ("Installation Problem???  Couldn't
+  load messages"), so every XML Schema's built-in `language` type failed; with java.xml's properties on ARBACE_PATH the
+  schema then failed parsing the JDK's built-in catalog (`jdk/xml/internal/jdkcatalog/JDKCatalog.xml`, named by its jrt: URL);
+  with jdk26u's `src/java.xml/share/classes` on ARBACE_PATH all three pass interpreted (status 0). Built: `bin/jrt-convert`'s
+  data step puts java.xml's resources into jdk/data as `make/modules/java.xml/Java.gmk` puts them into the module (`xml_clean`:
+  the .dtd/.xsd/.xml/.ent/.mod files copied, the base locale's .properties cleaned by JavaCompilation.gmk's rule; 108 files,
+  byte for byte the JDK build's `modules/java.xml`, which generated.edn's :data now compares them with), so the executables
+  embed them; URL's default jar: handler is jrt's class path's (`ClassPathResources.jarHandler`, the EmbeddedHandler, which
+  opens a jar: URL naming the executable as its embedded resource however the URL was made and any other jar file the JDK's
+  way: a URI read back, the catalog's relative DTDs resolved against it); the tool world's CatalogHolder variant takes the
+  embedded catalog's URI after ARBACE_PATH's. LICENSE.md: the resources' item and the W3C notices of the catalog's files.
+- **XSLTC's translets** (t08083 t08091 t08093, "ModuleDescriptor$Builder is not in the closed world"). The tool world's
+  TemplatesImpl variant now replaces defineTransletClasses (no descriptor; the loader's unnamed module, as createModule's
+  variant had it) and cuts createModule. Probed: a translet XSLTC wrote (`generate-translet`) and defined through
+  `Lookup.defineClass` on the tool stops at "a class extending ...AbstractTranslet is not in the Go build": AbstractTranslet
+  joins `arbace.j2g.model/class-supers` (javac's tool world alone); j2g's analysis of javac's world then found jdk26u's
+  `thisModule.addReads(m)` stubbed ("jrt lacks java.lang.Module.addReads"): jrt's Module.addReads, the module itself, as
+  addExports (queue 575's rule: nothing encapsulated in the closed world). Not probed past that: the translet's bytecode
+  calling XSLTC's runtime through JD3's interpreter.
+- **The frames of lambdas and method references in compiled code** (t05766 compiled, "Bad method name"). A lambda's or a method
+  reference's Go function literal, unregistered, stood for its enclosing method: TestInferCaller's `testLambda(count,
+  logger::severe, ...)` inferred the caller `test5` (the literal's), where the JDK's walk hides the reference's frame (its
+  hidden class) and finds `testLambda`. j2g tags the literals (code/lambda-val: javac's `lambda$M$N` of its class;
+  method-ref-val: elided) and registers them in the frame table by gc's names (`out/literal-frames`: the function's
+  `.funcK`, a literal in a literal `.K`, counted in source order: cmd/compile's closureName, checked on a Go program, an
+  inlined function's literals keeping their names); jrt's frameOf takes a try body's literal in a lambda as the lambda's
+  frame. The diagnosis is by reading (train 8's record keeps the message's first line, not the expected and actual names;
+  a compiled run of t05766 alone, 24 GiB, could not run beside train 9 and was withdrawn). j2g unit test `test-ffm-1127`.
+
+Proven by day: `bin/jrt-convert derive --check` (110 overlays, 0 not as derived); `bin/jrt-convert predict --list` of the eight FFM rows (light:
+2.9 GB): the changed files read with context, their forms laid into jdk/forms (JavaNioAccess, the proxies, ClassPathResources;
+the provenance's counts by hand, 3,866 sources, 4,112 forms, 130 data), vet 151 variants with Buffer's replacing its
+initializer (one refusal, SHA3's, the same on 1e5fa9c99), j2g's analysis of the world with no stub left in Buffer, the
+segments' JavaNioAccess and SegmentFactories (the remaining FFM stubs are the var handles', Reflection's and VectorSupport's,
+as before), all eight rows analyzed at the compiled level (a second predict, `--since 1e5fa9c99`, for bufferRef's forms);
+j2g's analysis of javac's tool world (`--analyze-only` over jdk/javac/forms with both variant directories, 4.7 GB): 12,708
+classes, 0 analysis failures, the variants of TemplatesImpl (1 replaced, 1 cut), CatalogHolder, URL and Buffer applied, the
+only stub in TemplatesImpl, JdkXmlConfig, ClassPathResources and URL the addReads above (built since); `bin/javac-vendor names` (7,192 and 10,841 classes, 0 Go names
+twice); `bin/j2g-unit`'s new test (the other 7 failures the same on next); jrt's Go printed by `bin/jrt test`'s print step, `go vet`
+and `go test` of arbace/jrt with the runtime overlay (every test but the 11 that read the JVM's test data, not made here).
+
+## As built: java-small-1128, Java's small deferred classes and print's last rows (2026-11-28; branch `java-small-1128`, from mac/next `95431faa4`)
+
+Diagnosed on train 11's executables (`3760e8b9529a688afa4e`, javac's tool `javac-5815e65e30c33941fd3b`, `REPR_JAVA_STALE_OK=1`)
+by single tests and probes. Rows by cause (the train judges and records them):
+- **t06072** (NonDirectSuper, compiled, `:j2g-go`): `OtherPackageTest.super.toString()` from an anonymous class, the owner the
+  analysis gives as the outer class's superclass (base.Base, which inherits Object's toString), translated as Base's struct's
+  `Impl_ToString__String`, which Go does not have. j2g (code.ae's `object-own?`): an outer super call of a method no class of
+  the owner's superclass chain below Object declares is Object's, as the owner Object was. j2g unit `test-outer-super-object`
+  (fixture `test/j2g/unit/outersuper`, the old code failing it).
+- **t04723** (TypeAnnotationReflection, compiled, `:reflection`): `Outer2.TestClassException2.class.getDeclaredConstructor(Outer2.class)`,
+  NoSuchMethodException: an abstract class's constructors (out/member-tables' abstract-ctors) were listed by the source's
+  descriptor, an inner member class's without its outer instance. Now javac's, as a concrete class's. j2g unit
+  `test-abstract-inner-ctor` (fixture `test/j2g/unit/absinner`, the old code failing it). What the test asks after the
+  constructor (its exception types' annotations) is not probed.
+- **t04873** (Proxy Basic1, interp and compiled, `:reflection`): `cons.newInstance(new Object[] { null })` of a proxy class must
+  throw NullPointerException (Proxy(InvocationHandler)'s requireNonNull). j2g's `Compiler$Dyn.defineCtor` of a class
+  `defineJavaProxy` registered panics with NPE for a null handler (arbace/j2g/dyn.ae; Constructor.newInstance wraps it).
+- **t08077, t08078** (javax.xml.crypto.dsig GetInstanceTests, NullParent; interp `:security`, compiled `:design-also-compiled`):
+  TransformService.getInstance(alg, "DOM") without a provider: no provider XMLDSig. javac's tool world holds java.xml.crypto
+  (java-design-1123), so its ProviderConfig variant (`overlay/jdk/javac/variants/ProviderConfig.ae`, after the Go build's)
+  makes java.security's provider 8, `org.jcp.xml.dsig.internal.dom.XMLDSigRI`, by its name and its class name.
+- **t04784** (GetObjectName, interp and compiled, `:mxbeans`): `getPlatformMXBeans(BufferPoolMXBean.class)` threw "not in the Go
+  build yet". jdk26u's buffer pools' beans (ManagementFactoryHelper's getBufferPoolMXBeans and createBufferPoolMXBean, over the
+  three pools "direct", "mapped", "mapped - 'non-volatile memory'"), each of no native memory (the Go build's direct and mapped
+  buffers are heap buffers, JCS152 (a): count, capacity and memory used 0); ManagementFactory's BUFFER_POOL component, its
+  platform interface and its beans in the platform MBean server.
+- **t04809** (MyOwnSynchronizer, interp and compiled, `:mxbeans`; t04789 ThreadMXBeanProxy, `:design-also-na`, the same check):
+  ThreadInfo's locked synchronizers listed only jrt's ReentrantLocks; HotSpot lists every AbstractOwnableSynchronizer whose
+  exclusive owner the thread is. AbstractOwnableSynchronizer's variant tells jrt each change of the owner
+  (`HostManagement.ownerChanged0`, jrt's `HostManagement_OwnerChanged0_O_Thread_Thread__V_native`: syncHeld once tracked).
+- **t05255** (CloseServerSocketOnTermination, interp and compiled, `:rmi`): the accept loop's InternalError, uncaught in RMI's
+  own thread, counted because RuntimeUtil's derivation (F27) made RMI's threads without groups, so in main's. JCS381's (a)
+  (recommended, undecided: for the user): RuntimeUtil jdk26u's again (test/jrt/derive.ae's derivation dropped, jdk26u's file in
+  rmi-sources, the overlay removed), its threads in the system group and "RMI Runtime", which run.ae's jtreg rule does not judge
+  (DECISION 517-2 (a)). JMX's three thread makers are left as derived.
+- **t04725** (annotation UnitTest, interp, `:serialization`; compiled `:design-also-compiled`): 97 "Serialization" failures, "not
+  a Java object: int32": a deserialized annotation is a Proxy over jrt's AnnotationInvocationHandler, whose invoke returned
+  equals' and hashCode's results unboxed, which Compiler$ProxyFn casts to the return type's wrapper. invoke boxes them
+  (go/arbace/jrt/annotation.ae; annotation_test.ae's calls read the boxes). Reproduced by a probe (an annotation written and
+  read by the object streams, interpreted).
+- **t06256** (SerializableObjectMethods, interp, `:serialization`): `I1::hashCode` and `I2::hashCode` share the capturing class,
+  the implementation method's name and signature, the key of jrt's SerialLambdas' sites: the second replaced the first, whose
+  deserialization then failed $deserializeLambda$'s tests. Each site is kept beside the others of its key, the deserialized one
+  the site all of whose tests pass (overlay's SerialLambdas.java).
+- **t05980** (TwrNullTests, print, `:print-classes-unnamed`): repr/java's converter elided the `return;` that is a
+  try-with-resources' whole body, and javac compiles an empty body without its exception handler. The converter keeps such a
+  body's return (convert.ae's try-stmt); no such body in jdk/'s closure or the other corpora's tests. t05980 passes print.
+- **t04943** (ReportSocketClosed, print, `:print-classes-unnamed`): DECISION 610-1 (b), the printer's definite assignment by
+  Java's rule everywhere (a catch ending in a jump leaves no path unassigned; `*da-catch-jumps*` bound true for every local, not
+  only a captured one): t04943 passes print, its difference the named kinds.
+
+- **The review of `:design-also-compiled`'s 6 deferred rows** (the user's decision of 2026-11-28): t04833 (ModuleDescriptorAccessFlagTest),
+  refused by j2g at java.lang.module.ModuleDescriptor (the module system's descriptors: `:classloading`'s modules, n/a since
+  2026-11-26, where its interp row is), moved to `:design-also-compiled-na`; the other five are blocked by features being built
+  and stay: t04725 (annotations' serialization, built above), t08077 and t08078 (XML signature, built above), t05847 and t06334
+  (javac on Arbace's file manager, built below).
+- **t05847** (T4241573, interp `:design-also`, compiled `:design-also-compiled`): javac on Arbace's file manager served
+  directories alone (JFS5 (b)), so abs.jar's j.A on the source path was "package j does not exist". It serves a jar's or zip's
+  entries on the source and class paths (`JarObj` over java.util.zip.ZipFile; javac's ZipFileObject's names and URIs). Proven
+  on the JDK's JVM: overlay/jdk/javac/jdk.compiler compiled by the JDK's javac, its Main with `-sourcepath abs.jar` compiles j.A
+  from the jar (SourceFile "A.java"), the old file manager failing as the test does.
+- **t06334** (FileManagerGetServiceLoaderTest, interp `:classloading`, compiled `:design-also-compiled`): the standard file
+  manager's getServiceLoader was JavaFileManager's default (UnsupportedOperationException). jdk26u's JavacFileManager's for a
+  location that is not module-oriented: ServiceLoader.load through the location's class loader (ServiceLoader left the
+  by-design list with GH4 (ii)).
+
+- **t04668** (StringBuffer TestSynchronization, compiled, `:jrt-strings`): the self-test's should_pass calls the empty
+  `synchronized void sync_shouldnt_be_tested() {}`, whose Go body was empty (decls/method-forms' branch for a void method
+  without body forms wrote no monitor), so the calling thread never BLOCKED. That branch now enters and exits the monitor (this,
+  or the class for a static method), as method-code-forms does. j2g unit `test-sync-empty` (fixture `test/j2g/unit/syncempty`,
+  the old code failing it). Found in the generated Go of the compiled check below.
+
+Proven at the compiled level on train 11's executables (a check worktree at `3b4c0ddb4` with next's runtime, so the gate's
+compiled namespaces serve; `bin/java-check --levels read,compiled`, one shard of 6, 30 min, 23.6 GB under the big lock): t04723,
+t04873 and t06072 pass; t04668, t04701 and t06329 fail as recorded (t04668's cause above, built after the run).
+
+Proven at the print level by a whole print run (train 11's executables, train 10's tool with the checkout's converter and
+printer, `REPR_JAVA_STALE_OK=1`; 3,325 tests, 2 jobs, 3 h 19 min, 6.6 GB) against train 10's whole run: t04943 and t05980 pass,
+no other row's status changed (3,322 pass; the control c00001, t05503, t06125 and t08314 as recorded), 52 passing rows' class
+files' notes moved among the named kinds (a local's initializer written or not: 18 added, 17 gone, 17 changed), which
+DECISION 610-1 asked the run to measure. The conversion: `bin/jrt-convert verify` (the whole closure on the stale tool, 24 min,
+11.4 GB) differs from jdk/ in the five forms the overlays change (ManagementFactory, ManagementFactoryHelper, HostManagement,
+SerialLambdas, RuntimeUtil, its sources.txt line `share:java.rmi`) and nowhere else: the converter's try-with-resources change
+moves no form of the closure. The javac step alone (sources, generate, javac: 7,683 classes, 0 errors), `bin/jrt test --package
+jrt` (ok), `bin/jrt-convert derive --check` (110 overlays), `bin/javac-vendor names` (7,192 and 10,841 classes, 0 Go names
+twice), `bin/jrt-convert predict` (vet's one refusal SHA3's, as on next; j2g's analysis; the rows analyzed), `bin/j2g-unit`'s
+four new tests (the 7 other failures as on next).
+
+Analyzed, not built: t04701 (ChainedExceptions, compiled, `:stack`) and t06329 (NullCheckLineNumberTest, compiled, `:stack`), the
+lines of the compiled frames. In t04701's Go the catch's dispatch (`if tmp1 != nil { ... panic(HighLevelException) }`) after
+the try's literal carries no line of its own: the printer lays it on the line the method's form line gives (`at-line`'s
+member line, the .ae's 55, where the Java line is 48), the //line directive before it being the try body's (46), so the
+high-level exception's frame reads 55. The fix is j2g's: the catch clause's body under the line of its first statement or
+expression (the throw's `new`, :java/line 48), not the member's; t06329 is likely the same kind (the bound method reference's
+null check on line 29 inside the statement of line 27).
+
+Not built: t05346 and t07869 (JNDI's LDAP provider, JCS234 (a)), t08097 (jdk.dynalink, a module), t08164 (a direct buffer's
+isDirect(), JCS152 (a) decided false), t05503 (538-1 (b)), t06125 (`:print-pin-casts`, open: the printer's casts or the
+converter's pin), t04816 (finalization of a compiled object), t06279 (V1).
+
+## As built: queue 613, the interpreter's call path (2026-11-28; branch `java-interp-613`, from mac/next `18d589273`)
+
+The user's 612-2 (b) (2026-11-27), started 2026-11-28: the three exhaustive rows of `:speed-hang` at the interp level
+(t04620 StrictMath/ExhaustingTests, t04656 StringBuffer/ECoreIndexOf, t04494 Character/Supplementary), whose profiles
+(queue 612) gave Go's allocation and collector 25-35% (a frame and two slot arrays per interpreted call) and the calls into
+the world 20-30% (the arguments boxed into an Object[], converted and copied again by jrt's convertArgs, the result
+reboxed). Two changes in arbace/lang/Compiler.ae's CF, with jrt's natives:
+
+- **Pooled call frames** (`CF$Thr.acquire`, `release`, `unwind`). Each thread keeps a stack of frames (`Frame.below`,
+  `above`, `level`); an interpreted call (`Meth.frame`) takes the frame above the innermost in use, its slot arrays grown
+  to the method's counts and its long slots zeroed, and gives it back when the call returns (`Meth.run`, `runJ`, `runD`,
+  `runV`) or when an argument jumps before it runs (`Rt/args`, `argsC`), its reference slots cleared (a returned call
+  keeps no object alive, as a frame made per call kept none). The frames an exception leaves taken are given back where
+  it is caught: `Try`'s catch and finally and a bytecode method's handler (`BytecodeCode.interp`) unwind to the mark they
+  took on entry (a mark, not their own frame: a try in a switch expression among a call's arguments runs while the
+  callee's frame is already taken), the entries from outside (`Meth.invoke`, `Klass.runClinit`) to theirs on exit. Entry
+  frames are made as before and never pooled. Recursion takes one frame a level; another thread has its own pool (Thr is
+  per thread); a reentrant call from the world arrives through `Meth.invoke`, whose mark bounds what it gives back.
+- **Typed world calls** (`Rt/callWorld`, `Host.call0`-`call3`, `rawJ`, `rawD`, `rawL`). `CallR` and `CallV.reflect`
+  (when it has the method and it is not Object.clone, now decided once in the constructor) evaluate up to three
+  arguments by kind into locals and hand them to the host typed; the Go host's natives `Evaluator.invokeTyped0`-`3`
+  (jrt's natives.ae) convert each to its parameter's Go value as `convertArg` converts a box (widening, the reference's
+  instance check, IllegalArgumentException as before) and call the method's invoker; the result stays as the invoker
+  returns it, read by `rawJ`/`rawD`/`rawBox` (which read a box too, for the boxed paths left: more than three
+  arguments, a receiver's or proxy's method, superCall). `CallR` has its own `evalJ` and `evalD`. jrt's `isDirectInvoke`
+  knows the new natives' frames (`Compiler_Evaluator_InvokeTyped*`), so stack traces and reflection's caller are as
+  through `invokeDirect`. The default Host (TestHost) boxes as before.
+
+Measured on the host (64 processors, the interp level under `JAVA_CHECK_INTERP_CPUS=8`, `--timeout 500`,
+`JAVA_CHECK_ONCE=1`, `ARBACE_CPU_LOG`; next's executable 3760e8b9529a before, this branch's 3a627244f46e after; one run each,
+the three at once):
+
+| row | before: CPU s (wall s) | after: CPU s (wall s) | |
+|---|---|---|---|
+| t04494 Character/Supplementary | 609 (525) | 321 (323) | passes, 1.9 times less |
+| t04620 StrictMath/ExhaustingTests | 969 (809) | 534 (538) | passes, 1.8 times less |
+| t04656 StringBuffer/ECoreIndexOf | 2,123 (1,892) | 1,218 (1,212) | passes, 1.7 times less; still over 600 s |
+
+The profiles (150 s each, `ARBACE_CPUPROFILE`): the collector's mark workers from 10-14% of the samples to 3-5%, `mallocgc`
+from 11-15% to 2-6%, the process from 1.15-1.22 processors to 1.0; `Frame`'s construction (17% of t04620) gone (`Thr.acquire` 2.3%), `BoxedC` and
+`convertArgs` (19-52% of the world calls' rows) gone. What is left: the tree walk (ArithJ, Local, Let, If, Cmp), and in the
+world calls the invoker's `[]any` and its primitives' interface conversions (a char argument's `convT16`, 12.6% of t04494; an
+int's `convT32`), the member table's dispatch switch, and `CallV.lookup`'s `klassOf` per call on a world receiver. Not done
+here: invokers typed by signature (a j2g change to every member table), a table of the 65,536 char and short interface
+values for the arguments.
+
+Checked on the build: Java's essential interp subset (`bin/java-check --essential`) 428 of 428, as recorded, its three
+controls failing as they must; goi's essential check (`bin/goi check --essential`) 828 of 828, no regression, its controls failing as they must; Clojure's suite on the test build (`CLOJURE_TESTS_GO=... bin/clojure-tests`) 81 namespaces, 804 tests, 20,744 assertions, 0 failures, 0 errors, no regressions, its control failing as it must. No record or
+class changed: a Java train records the rows (their `:speed-hang` entries) from a whole interp run on its executable.
+
+## As built: java-tail-1129, Java's deferred rows after train 12 (2026-11-29; branch `java-tail-1129`, from mac/next `be568fea1`)
+
+Diagnosed on train 12's executables (`67ef58a13c1d9da91b60`, javac's tool `javac-3d981a30166ececaa0f6`, `REPR_JAVA_STALE_OK=1`)
+by single tests, j2g unit fixtures, Go probes and two compiled runs. The deferred rows after train 12 were interp 9, compiled 11
+and print 3. t04656 (ECoreIndexOf, interp, `:speed-hang`) went to java-speed-1129 (the coordinator, 2026-11-29). The other 22,
+by cause:
+
+- **t06256** (SerializableObjectMethods, interp, `:serialization`). `I2::hashCode` is deserialized, then called on `new I2() {}`. The call
+  reached I2's redeclared `int hashCode();` (abstract, no body). The cause was in interp.ae's vtable!: it put an interface's abstract
+  method into the vtable of a class whose superclass of the world (Object) implements it. CallV.lookup found the abstract method and
+  compiled it ("has no body"). Now an interface's abstract method that the class's nearest superclass of the world implements is no
+  longer the class's (`world-implements?`: the reflective method, not abstract). The call falls to the world's method by reflection
+  (JLS 8.4.8). Proven on train 12's executable with the checkout on ARBACE_PATH: t06256 passes interpreted. Java's essential interp
+  subset is 428 of 428 as recorded, and its three controls fail as they must.
+- **t08077, t08078** (GetInstanceTests, NullParent; interp and compiled, `:security`). XMLDSigRI's initializer (Init.init) failed on two
+  things, past java-small's ProviderConfig:
+  - java.xml.crypto's message bundle `com/sun/org/apache/xml/internal/security/resource/xmlsecurity` was missing (jdk26u has only its
+    `_en`);
+  - `JavaUtils.checkRegisterPermission` calls `System.getSecurityManager()`, which jrt lacks.
+
+  Built:
+  - bin/jrt-convert's data step puts java.xml.crypto's three resources into jdk/data, as make/modules/java.xml.crypto/Java.gmk puts
+    them into the module (`xml_clean SRC DATA all`: its one bundle is the English one). The three files are byte for byte the JDK
+    build's modules/java.xml.crypto, and generated.edn's :data now compares them with that module. jdk/data and the provenance's
+    count (130 -> 133) are committed by hand, as java-ffm-1127 did; `xml_clean` without `all` still makes java.xml's resources byte
+    for byte jdk/data's. LICENSE.md has an item for them (Apache Santuario, Apache License 2.0).
+  - `System.getSecurityManager()` and `setSecurityManager(sm)` are j2g-static functions when SecurityManager is translated (model.ae's
+    j2g-static?, out.ae's support code): jdk26u's null and UnsupportedOperationException.
+
+  Proven at the compiled level: both pass in a javac-world shard (the checkout's j2g and jdk/data). At the interp level, a probe got
+  the run past the bundle (the cleaned properties on ARBACE_PATH). It then stopped at the missing getSecurityManager, which the
+  compiled shard's identical translation of javac's world passes. The interp rows need javac's tool rebuilt; no tool was built here.
+- **t04701** (ChainedExceptions, compiled, `:stack`) and **t06329** (NullCheckLineNumberTest, compiled, `:stack`): the lines of compiled
+  frames in a class read with its Java lines. The converter puts a throw's line on its expression (`(throw ^{:java/line 48}
+  (HighLevelException. e))`), so the panic took the enclosing line. Here that was the member's own forms line (decls' member-line,
+  the .ae's 55), and the new's Java line was compared with it (only a later line was written). j2g now:
+  - gives a throw statement its expression's Java line (code.ae's throw-line);
+  - writes a call or creation under the member's forms line (no statement's line yet, `*member-line?*`) on its Java line;
+  - writes a bound method reference's null check on its own Java line, earlier or later than its statement's (javac's
+    requireNonNull at the reference, 8172880). Its temporary's form is lined, so that a folded let does not move it.
+
+  Classes without Java lines (jdk/, the runtime, c2j's) are unchanged: :java-line is set only in a class read with them. j2g unit
+  `test-java-lines` uses the fixture test/j2g/unit/lines; the old code fails both line checks. Proven at the compiled level: t04701
+  and t06329 pass, and a regression sample of 26 passing stack-trace, line and null-check rows all pass as recorded (t04377 t04402
+  t04611-t04615 t04618 t04684 t04688 t04702 t04704-t04707 t05253 t05254 t05766 t05859 t06142 t06296 t06304 t06314 t06326-t06328).
+- **t04816** (java/lang/ref/Basic, compiled, `:references`). The run dequeued 2 of its 3 references: Basic's weak and phantom
+  references, never the phantom reference to its field's `new Sub()`. Sub has no field of its own, so its Go struct is jrt.Object's
+  header alone: 8 bytes without a pointer. Go's tiny allocator packs such objects into one 16-byte block, freed only when all of them
+  are dead, so its cleanup (runtime.AddCleanup, the phantom's enqueue) never runs. A Go probe reproduces this with Basic's shape (a
+  finalizer, two cleanups and weak pointers on the header, an 8-byte Sub): Sub's cleanup never runs, and with 8 bytes of padding it
+  runs in the next cycle. The interpreted run passes: an interpreted object is a Dyn. j2g pads a translated class of no field of its
+  own over jrt.Object with `j2g_pad [8]byte` (decls.ae's class struct), as round 54 padded jrt's objectInstance (`new Object()`).
+  The cost is 8 bytes on each object of a fieldless class; c2j's code classes keep their header alone. j2g unit: Q (no field) is
+  padded and F (an int field) is not; the old code fails the first check. Proven at the compiled level (a second run, the whole
+  program translated with the padding, 23.3 GB): t04816 passes, and 19 passing rows pass as recorded: java/lang/ref's (t04817-t04819,
+  t04821-t04827), finalization's (t04275 t04682 t04683), WeakHashMap's (t05674 t05675), t04702 t04706 t04611 t06142.
+
+The compiled runs used train 12's compiled namespaces with `JAVA_CHECK_AOT_STALE_OK=1` (jdk/data moves the runtime's key; jrt and
+the runtime's sources are unchanged). The first run (32 GiB ticket, 1 h 28 min, 36.6 GB peak, the javac shard's j2g the largest)
+covered t04701 t06329 t04816 t08077 t08078 and the 26-row sample: 30 pass, t04816 failing as recorded before the padding. Judged by
+`bin/java-check --judge --partial`: 0 regressions in either run. j2g's unit tests: the 7 failures other than these are as on next.
+
+Not fixed, with evidence:
+- **t03640** (TestAssertWhenOuterStripMinedLoopRemoved; interp `:speed-hang`, compiled `:speed-hang-compiled`): n/a candidate.
+  It is HotSpot's C2 regression test for an assertion in loop strip mining. Its main runs `test()` 10,000 times, each a loop of 100,000
+  iterations with two `MemorySegment.setAtIndex(JAVA_LONG, ...)` stores: 2 x 10^9 foreign-memory stores through the layouts' var
+  handles, a loop only an optimizing JIT finishes in jtreg's time. It is the kind `:jit-loops` (n/a, the user's JD6) names, and it
+  times out at both levels (train 10's record: 603 s of CPU interpreted under the cap).
+- **t06279** (LambdaTest5, compiled, `:j2g-deep-stack`): n/a candidate. It expects a StackOverflowError from unbounded recursion.
+  This is J2G-SPEC's V1, kept by JCS121 (c) (2026-10-28): Go's stack overflow is fatal and not recoverable.
+- **t08164** (FindOneCharEncoderBugs, both levels, `:nio`): a direct buffer's isDirect() is false by JCS152 (a), which the user kept
+  on 2026-11-28 (the row stays deferred).
+- **t08314** (print, `:print-classes-unnamed`): DECISION 610-2 (a), the user's: the slot rule stays and the row stays deferred.
+- **t05503** (print, `:print-type-arguments`): DECISION 538-1 (b), the user's: deferred until JFS75 (b)'s model carries type arguments.
+- **t06125** (print, `:print-pin-casts`): left. The choice is open from t4-print-1125 (the printer leaving out casts javac's choice does
+  not need, or the converter pinning a call whose casts chose it), and making it is the user's.
+- **t05346** (both levels) and **t07869** (both levels; compiled refused at javax.naming.CommunicationException): JNDI's LDAP provider,
+  JCS234 (a): deferred until JNDI's providers have tests of their own.
+- **t08097** (BeanLinkerRecordsTest, both levels, `:invoke`): jdk.dynalink, a module outside the world (interp ClassNotFoundException
+  CallSiteDescriptor, compiled refused at SimpleRelinkableCallSite). Bringing jdk.dynalink in needs its linkers' method handles and
+  call sites (java.lang.invoke beyond what j2g compiles, J2G-SPEC §12): not in reach here.
+
+## As built: java-speed-1129, the world calls' protocol (2026-11-29; branch `java-speed-1129`, from mac/next `601148449`)
+
+The last row of `:speed-hang` at the interp level, t04656 (StringBuffer/ECoreIndexOf), after queue 613. Measured on train
+12's executable `67ef58a13c1d9da91b60` (one run, the 8-CPU cap, `JAVA_CHECK_ONCE=1`, `ARBACE_CPU_LOG`): it passes in 1,189 s
+of CPU (1,112 s wall), twice the 600 s threshold. Its profile (`ARBACE_CPUPROFILE`, the first 180 s): the test's loops
+(naiveFind's `codePointAt`, `Character.charCount`, `length()`; exhaustive's copies and buffers) are about six calls into the
+world per iteration, and the calls' protocol is 81% of the CPU (CallV.evalJ 48%, CallR.evalJ 34%), the callees' own work
+(String.codePointAt, StringBuffer.toString, Character.charCount) about 5%. Within it: the `[]any` of each typed call's
+arguments, allocated (`mallocgcSmallScanNoHeaderSC2`, 13.4%) and collected (the mark workers and the sweeper, 6.6%);
+InvokeTypedCount (2.9%, a frame made large by its error path), Rt/kind per argument per call (3.6%), CallV.lookup's
+klassOf through the host on receivers of final classes (5.3%), the member table's per-method closure
+(`decodeMembers.func1`, 4.0% with the dispatch), Local.eval's kind switch (5.0%), Rt's class-initialization checks on
+Rt/HOST (1.6%). Built (arbace/lang/Compiler.ae's CF, jrt's natives.ae, class.ae and members.ae), all general:
+
+- **The thread's argument arrays** (`CF$Thr.s1`-`s3`, Rt/callWorld, `Host.call1`-`call3`, `Evaluator.invokeTyped1`-`3`):
+  a typed world call of one to three arguments hands the invoker the thread's array of that count, taken after the
+  arguments are evaluated (the field nil while in use, so a call back into the interpreter from the callee takes a new
+  one) and given back when the call returns (not when it throws: the next call makes another); the native clears it
+  after the call. The invokers only read their arguments (jrt's convertArgs already passes a caller's own array). No
+  allocation per call. Expected: the allocation's 13% and most of the collector's 7%.
+- **The member table's dispatch called directly** (`MethodInfo.Disp`, `Index`, set by decodeMembers for a present
+  method): InvokeTypedCall calls the table's dispatch function with the method's index, without the closure (frames:
+  the closure was elided in traces, jrt's own, as the dispatch is). The typed calls' errors made apart
+  (`InvokeTypedFail`), InvokeTypedCount small; InvokeTypedArg tests the identity conversion first. Expected: 3-5%.
+- **Per-node precomputation in CallR and CallV**: the parameters' kinds (`Rt/kinds`, no Rt/kind per argument per call),
+  the host (`Rt/HOST` when the node is made, no Rt read per call), the slots of arguments that are locals of a long or
+  reference slot of their parameter's kind (`Rt/localSlots`, read from the frame without the node's evaluation) and of a
+  CallV's receiver local (`tslot`). Expected: 5-7%.
+- **No receiver lookup when it cannot be interpreted** (CallV's `world`): when the method or its class is final (String,
+  StringBuffer), no object of an interpreted class can be the receiver with a method of its own, so the call goes to the
+  world without klassOf and the inline cache. Expected: about 5%.
+- **Local's kind computed once** (`Local.k`): Local.eval without Rt/kind. Expected: 2%.
+
+Expected together: about 35-45% of t04656's CPU, 1,189 s to roughly 650-800 s; more where the allocation's collection
+was heavier (the UTF-16 halves, whose values over 255 box). Not measured here: the branch has no build of its own (the
+coordinator's decision, 2026-11-29: train 13 builds once with java-tail-1129's and this branch's changes, and measures
+t04656 on that build; `test/java/members-speed-1129.txt` names the row, the measured before and the expected after, and
+the command). Not built, for a next round from train 13's profile if the row stays over 600 s: invokers typed by
+signature (no boxing of a primitive argument or result: j2g's member tables), a table of boxed char, short and int
+values beyond Go's 256, specialized call nodes by arity and result kind (Rt/callWorld's generic branches, 6% flat).
+
+## As built: java-print-1129, print's last three deferred rows (2026-11-29; branch `java-print-1129`, from mac/next `e807de821`)
+
+The user's "Build all three" (2026-11-29): the three print rows left by queue 610 and java-small-1128. Diagnosed and checked
+on train 12's builds (executables `67ef58a13c1d9da91b60`, javac's tool `javac-3d981a30166ececaa0f6`, `REPR_JAVA_STALE_OK=1`:
+the tool loads the checkout's changed converter and printer, RT.toolSource); `bin/java-check --levels read,print --only` the
+three, before: t05503 fail, t06125 differ, t08314 differ (unnamed), as recorded; after: all three pass.
+
+- **t08314** (DefaultLocaleTestRun, `:print-classes-unnamed`; the user's 610-2 (b)). DefaultLocaleTest's main has a colon
+  switch whose first group declares `String str = null` and ends with `break`; the printer writes arrows, no initializer
+  and no breaks (the forms record none of them). Its class files differ by the initializer (aconst_null, astore), the
+  breaks' gotos and the try-with-resources locals' slots, which the arrow arms number apart: three kinds at once, so the
+  lines have unequal lengths and 538-2 (a)'s `slots-only?` (equal lengths, a one-to-one slot map) does not apply, and the
+  raw counting (`counted-kinds`) sees each moved load and store as a difference. `test/java/print.ae`'s `slot-blind-kinds`:
+  only when the raw counting names nothing, the lines' lengths differ and every method whose lines differ has a
+  tableswitch or lookupswitch on both sides, those methods' load, store and iinc slots are read as one and counted again;
+  the kinds it then names, with the local's slot, are the note. t08314 passes, its note "a value's control flow; a local's
+  initializer; a local's slot". It was the record's only print row with a `code:` reason, and the rule acts only where the
+  counting gives one, so no other recorded row's reason moves.
+- **t06125** (T7177306d, `:print-pin-casts`). `m(li, ls, c)` is pinned `^[Object Object Object]` (javac's inference rejects
+  the generic m; Arbace's resolution by erasure would choose it); java-read-1122's printer rule wrote the pin's widening
+  casts, `m((Object) li, (Object) ls, (Object) c)`, which the converter reads as hints (`^Object li`), and the pin is lost.
+  The converter turns a widening cast of a local or of an expression into a hint and drops only a literal's or a static
+  field's (`hint`), so a pinned call's bare local or expression had no cast in the source, and javac chose the pinned
+  method without one. The printer (`args-text`) writes the pin's cast only for an argument that takes no hint (t03216's
+  `v((Object) "s")` keeps it). No overload resolution in the printer was needed, and the converter and the forms are
+  unchanged. t06125 passes.
+- **t05503** (T6433170, `:print-type-arguments`; 538-1, JFS75 (b)'s model for the class instance creation).
+  `checkedList(checkedList(new ArrayList(), String.class), Object.class)` compiles only raw: the inner call is unchecked,
+  its result erased. The printer wrote `new ArrayList<>()` for every generic class, which infers `List<String>`, and javac
+  rejected the outer call. The converter (`new-class`) now records the source's type arguments on the creation's head:
+  `(^:diamond ArrayList.)`, `(^{:type-args [String (List Integer)]} HashMap.)`, the pinned `C/new` and `(.new o ^:diamond
+  Inner)` alike, nothing for a raw `new C()` (SPEC §5.1's table, §8.4). The printer (`new-text`, `class-type-args-text`)
+  writes them back as recorded; its two heuristics that guessed them (a for-each's `new ArrayList<Integer>()`,
+  `mref-new-recv-text`'s `new E<Short>()::id`) are gone, and so is the diamond for every generic class. The analyzer
+  ignores both items: `:type-args` is read only from a method symbol, `:diamond` only from an anonymous class's `Super`.
+  t05503 passes (its printed Java `checkedList(new ArrayList(), String.class)`); its interp row passes as recorded.
+  A scratch file with a diamond, explicit arguments (nested, a type variable, an array, `Map.Entry`'s), a qualified inner
+  creation with each, a pinned diamond and a raw creation reads, prints, reads back to the same forms, and reads to the same
+  forms by javac's trees, by the native trees (`--front native`), with native attribution (`--attr native`) and without
+  javac (`--no-javac`).
+
+Checked: `bin/repr-java roundtrip --corpus baseline,samples --text`: every file's levels as the references (baseline forms
+189, ae 182/7, classes 145/38, text 183; samples forms 27, ae 27, classes 17/7, text 24); 12 baseline files' and 3 samples
+files' forms now carry `^:diamond`, none a committed file. `bin/repr-java front-check --corpus samples,baseline`: the native
+trees' forms equal javac's. `attr-check` over the same: two differences beyond the known, both next's own (the same with
+next's converter on the same tool): samples' TypeAnns.java `TypeAnns<T>.@TypeUseA Inner` (a field's type, `:names/type-tree`
+without the annotation natively) and baseline's Compiler.ae `gen.EQ` (`(do gen GeneratorAdapter/EQ)` from javac's trees, the
+bare constant natively). The full print level is the train's.
+
+**What moves.** The print and judge changes (t06125, t08314) move no form. t05503's model moves every form of a source
+that writes a diamond or type arguments in a class instance creation, which is large: of jdk/sources.txt's sources found
+in jdk26u (2,462 of 3,867; the rest gensrc and overlays), 448 write one (2,260 creations); of jdk/javac/sources.txt's
+2,220, 398 (1,756); of test/java/forms/' 880 files, about 43; test/java-fixtures' few. So, as the brief asked, nothing
+was regenerated here. The train runs, after the tool's rebuild at this key: `bin/jrt-convert update` (jdk/),
+`bin/javac-vendor convert` (jdk/javac/), `bin/java-check --forms update` (test/java/forms/), `bin/clojure-tests
+--java-fixtures update`, `bin/repr-java check --jdk --update` (test/repr/java/expected/jdk26u.sha256); then the jdk corpus of
+the round trip (its F1 is jdk/forms: with unregenerated forms every creation would print raw), front-check, attr-check and
+nojavac-check whole, and the print level. The rest of JFS75 (b) (explicit type arguments of calls, `Stream.<X>of`) is not
+built: no row needs it.
+
+## As built: java-world-1129, direct buffers and JNDI's LDAP provider (2026-11-29; branch `java-world-1129`, from mac/next `2d6b44a25`)
+
+The user's decisions of 2026-11-29: "Build direct buffers" (in place of JCS152 (a), a direct buffer a heap buffer with
+isDirect() false) and "Build LDAP" (in place of JCS234 (a), JNDI's LDAP provider deferred); jdk.dynalink (t08097) was made
+n/a instead. Built, waiting for a Java train's conversion, build and records (train 14):
+
+- **Direct buffers** (t08164 FindOneCharEncoderBugs, both levels, `:nio`: `ByteBuffer.allocateDirect(..).asCharBuffer()`
+  must answer isDirect() true, one failed check and a stack dump a charset). A direct buffer is now native memory, jrt's
+  (jdk.internal.misc.Unsafe's allocateMemory blocks, go/arbace/jrt/nativemem.ae), with jdk26u's semantics:
+  - `isDirect()` true, no backing array: ByteBuffer's `hb` is null, so `hasArray()` false, `array()` and `arrayOffset()`
+    UnsupportedOperationException, `base()` null; the buffer's `address` is the memory's native address, which
+    ByteBuffer's own code (bulk puts, mismatch, equals, compareTo), the views (ByteBufferAs*Buffer, isDirect() their
+    buffer's) and the foreign memory API (`MemorySegment.ofBuffer`: a native segment) read and write through
+    ScopedMemoryAccess with a null base, as jdk26u's direct buffers do. DirectByteBuffer's own accessors read the memory
+    through `mem`, the block's bytes as a byte[] sharing them (jdk.internal.jrt.NativeArrays.bytes, java-design-1122's),
+    as the heap buffer they are derived from reads its array (test/jrt/derive.ae's `direct-ops`, from the JDK build's
+    HeapByteBuffer(R).java as before).
+  - The constructors are jdk26u's Direct-X-Buffer.java.template's (`direct-ctor`): the primary one (ByteBuffer.allocateDirect)
+    reserves the memory in java.nio.Bits, allocates and zeroes it and registers a cleaner (jdk26u's java.nio.BufferCleaner:
+    a PhantomReference per buffer, an innocuous thread taking them from their queue) whose Deallocator frees the block and
+    unreserves it when the buffer is unreachable; the constructors over an address (JavaNioAccess's newDirectByteBuffer: a
+    native memory segment's asByteBuffer, JNI's NewDirectByteBuffer) share the block at the address; duplicates, slices and
+    read-only views share the memory and are attached to the buffer they are made from (`attachment()`), which keeps the
+    memory alive. `cleaner()` returns the sun.nio.Cleaner.
+  - java.nio.Bits is a derived overlay (`direct-bits-derivation`): jdk26u's reservation and count, the limit
+    Runtime.maxMemory (VM.maxDirectMemory's default; jrt's is GOMEMLIMIT, Long.MAX_VALUE without one), no boot phase, the
+    slow path pausing where jdk26u waits for the reference handler (no JavaLangRefAccess), unaligned access true. Its
+    BUFFER_POOL is the "direct" pool: JavaNioAccess's getDirectBufferPool is jdk26u's again (the derived JavaNioAccess and
+    Buffer.java, and Buffer's variant), its type jdk.internal.jrt.BufferPool (jrt's own interface with
+    jdk.internal.misc.VM.BufferPool's members: jrt's VM is Go and has no nested classes). The variant's reserveMemory,
+    unreserveMemory and pageSize are Bits' (the native segments' memory counted in the direct pool, as jdk26u's).
+  - FileChannel.map's buffers (jrt's heap copy of the region, HostFileChannels.Mapping) are direct too: the copy is made a
+    native block by `NativeArrays.adopt` (go/arbace/jrt/nativemem.ae's `NativeArrays_Adopt0_B1__J_native`, the array's
+    elements shared, not copied), counted in the "mapped" pool (HostFileChannels.mapped/unmapped) and freed by the buffer's
+    cleaner; a READ_ONLY mapping is the read-only view of it. FileChannelImpl's getMappedBufferPool and
+    getSyncMappedBufferPool are jdk26u's (no sync mapping in the Go build).
+  - ManagementFactoryHelper's getBufferPoolMXBeans and createBufferPoolMXBean are jdk26u's over the three pools (JavaNioAccess's
+    direct pool, FileChannelImpl's two), so BufferPoolMXBean's count, total capacity and memory used are the buffers'.
+  - AbstractMemorySegmentImpl.bufferRef (the derivation's op): a direct buffer, with no array, is its own reference for a
+    segment's heap session, which keeps what it is attached to alive (no sun.nio.ch.DirectBuffer in the world).
+  - Kept: heap buffers unchanged; sun.nio.ch.DirectBuffer stays outside the world, so the channels' and the JCA's
+    `instanceof DirectBuffer` branches keep jrt's array paths (IOUtil, FileChannelImpl and the zip coders copy a buffer
+    without an array, as they did for the views); GaloisCounterMode's variant copies two direct buffers. Not built:
+    `sun.misc.Unsafe.invokeCleaner` (jrt's jdk.internal.misc.Unsafe, Go, has no invokeCleaner).
+- **JNDI's LDAP provider** (t07869 CheckConfigs, both levels: LdapLoginModule's three modes against ldap://localhost:23456,
+  each LoginException caused by a CommunicationException, `ClassNotFoundException: javax.naming.CommunicationException`
+  interpreted, refused at it compiled; t05346 GetInstance, both levels: `CertStore.getInstance("LDAP", a collection's
+  parameters)` must throw InvalidAlgorithmParameterException, "LDAP CertStore not available"). java.naming is whole in the
+  world (test/jrt/jrt_sources.ae's `ldap-provider-sources`, 143 files of src/java.naming/share/classes beside the 54 of F19
+  and queue 415): com.sun.jndi.ldap (LdapCtxFactory, LdapCtx, LdapClient, Connection, BER, the pool, SASL, StartTLS's
+  response), com.sun.jndi.toolkit (contexts, directory search, URL contexts), the ldap: and ldaps: URL context factories,
+  the rest of javax.naming, javax.naming.directory, .event, .ldap, .ldap.spi and .spi, and sun.security.provider.certpath.ldap
+  (JdkLDAP, LDAPCertStore, LDAPCertStoreImpl); and java.base's sun.security.util.TlsChannelBinding and ChannelBindingException,
+  which LdapSasl's channel binding names (j2g's analysis of the world refused LdapSasl without them: "Unknown type:
+  TlsChannelBinding$TlsChannelBindingType"; javac's step compiles against the platform, which has them). JdkLDAP, java.security's provider 10, is made by ProviderConfig's variants
+  (the Go build's and javac's tool world's) by its name and its class name; java.naming's module-info provides it
+  (jdk/provides.txt, `bin/jrt provides`). No variant, no native: LdapCtxFactory is found by NamingManager's variant
+  (Class.forName through VersionHelper's), its connection a Socket to the URL's host and port.
+  - What the tests ask needs no host outside the machine: CheckConfigs connects to localhost:23456 and 23457, where no
+    server listens (the test expects the refusal: "because no LDAP server is available"), so the connection fails with
+    ConnectException, LDAP's Connection wraps it in a CommunicationException and LdapLoginModule's LoginException carries
+    it; GetInstance never connects (LDAPCertStore refuses the parameters before any). Neither is an n/a candidate.
+
+Converted (`bin/jrt-convert update`, three times: then with TlsChannelBinding, then with ChannelBindingException, as j2g's
+analysis found them; javac's tool javac-3d981a30166ececaa0f6, train 12's, `REPR_JAVA_STALE_OK=1`: its forms of every file not
+changed here equal to the committed ones): 4,015 sources, 4,015 converted, 0 failures, 0 javac errors, 7,876 javac classes;
+jdk/forms 4,274 files, 17 changed (java/nio.ae, java/nio/{Buffer,DirectByteBuffer,DirectByteBufferR,MappedByteBuffer},
+javax/naming.ae, javax/naming/{directory,ldap,spi}.ae, jdk/internal/access/JavaNioAccess,
+jdk/internal/foreign/AbstractMemorySegmentImpl, jdk/internal/jrt.ae, jdk/internal/jrt/{HostFileChannels,NativeArrays},
+sun/management/ManagementFactoryHelper, sun/nio/ch/FileChannelImpl, sun/security/util.ae) and 162 added (java.naming's 143
+classes and 12 package files; java/nio/{Bits,BufferCleaner}, jdk/internal/jrt/BufferPool, sun/nio.ae, sun/nio/Cleaner,
+sun/security/util/{TlsChannelBinding,ChannelBindingException}); jdk/provenance.edn's counts 3,866/4,112/130 to
+4,015/4,274/130; `bin/jrt modules` (12 packages of java.naming in go/arbace/jrt/module_table.ae) and `bin/jrt provides`
+(JdkLDAP) regenerated, both `--check` current.
+
+Proven by day: `bin/jrt-convert derive --check` (111 overlays, 0 not as derived; Bits new, DirectByteBuffer(R), Buffer,
+JavaNioAccess and AbstractMemorySegmentImpl re-derived); `bin/jrt-convert vet` of Buffer.ae and ProviderConfig.ae on the
+converted world (0 refused); j2g's analysis of the whole world (`bin/j2g --analyze-only --jdk jdk/forms`, J2G_MISSING over
+the new and changed classes): 7,786 classes, 0 analysis failures, no operation-level stub in com.sun.jndi, javax.naming, the
+LDAP CertStore, java.nio's direct buffers, Bits, BufferCleaner, BufferPool, NativeArrays, HostFileChannels,
+ManagementFactoryHelper, FileChannelImpl or the channel binding; `bin/jrt test --arch amd64 --package jrt -run 'TestNativeArrays|TestNativeMemory'` (the new
+TestNativeArrays: bytes0's sharing, adopt0's block over an array, its bounds, its free, an empty array refused) ok.
+
+Not proven on a build here: the branch's own build waited in the big lock behind three 32 GiB jobs and was withdrawn at the
+coordinator's word (the user's: cut the walltime); train 14's gate build is the verification build. To run on it: the three
+rows (`JAVA_CHECK_EXE=... bin/java-check --levels read,interp --only 't08164|t05346|t07869'`, then compiled), the probe
+`.tmp/jw/probe-src/probe/DirectProbe.java` of the branch's worktree (allocateDirect's isDirect, no array, the direct pool's
+count, capacity and memory used, the views, slices, read-only views, MemorySegment.ofBuffer native, the cleaner returning the
+pool to its count after System.gc, a mapped buffer direct and counted with its write-back, the LDAP CertStore's refusal, a
+CommunicationException from ldap://localhost:23456; read by `bin/repr-java read`, run by `EXE test/java/run.ae ROOT
+probe.DirectProbe`; on train 12's executable it stops at javax.naming.CommunicationException, outside that world), and
+Java's essential interp subset (shared jrt paths: java.nio's buffers, Unsafe's native memory).
+
+## As built: java-speed2-1129, typed invokers (2026-11-29; branch `java-speed2-1129`, from mac/java-speed-1129 `6db4df9ff`)
+
+Round 2 for t04656 (StringBuffer/ECoreIndexOf), done beside round 1 so that one Java train (13) carries both:
+round 1's three "not built" items. The row's loops call `String.codePointAt(I)I`, `Character.charCount(I)I` and
+`String.length()I`; after round 1 each still boxes its int argument into an interface value (Go's convT32
+allocates every value over 255: the UTF-16 runs' code points), boxes its result the same way in the member
+table's dispatch, and reads it back through RawJ's type switch, across Rt/callWorld's generic branches. Built,
+all general (no case of the test's):
+
+- **Typed invokers** (j2g's member tables, jrt's hand-written tables, jrt's natives). A method of at most three
+  parameters with a primitive parameter or a primitive result (the one rule, `arbace.j2g.out/typed-member?`, jrt's
+  `typedMember`, test/jrt/tables.ae's `typed-member?`) has a case in its table's typed invoker, `jrt.TInvoke`:
+  `func(i int32, this any, j0, j1, j2 int64, d0, d1, d2 float64, a0, a1, a2 any) (int64, float64, any)`, argument k
+  the long jk (Z B C S I J, converted to the parameter's Go type in the case), the double dk (F D) or the object ak
+  (`As` as the boxed dispatch asserts it), the result in the slot of its kind (MethodInfo.TRet: J, D, or L for a
+  reference or void). j2g writes it as a fifth dispatch function per class, `C_tinvoke` (MemberTable.TInvoke, a
+  switch over the method's index as `C_invoke`, deterministic: the methods in the table's order), and decodeMembers
+  sets MethodInfo.TDisp and TRet for each "M" line the rule admits; jrt's hand-written classes' tables
+  (go/arbace/jrt/reflect_tables.ae, regenerated by `bin/jrt manifest`'s test/jrt/tables.ae on the frozen JVM, the
+  unchanged generator first proved to give the committed file byte for byte) carry a `:TDisp` literal and `:TRet` on
+  749 methods, Object's equals, hashCode and wait too. The interpreter's natives `Evaluator.invokeTypedJ0-3`
+  (a long slot's result) and `invokeTypedD0-3` (a double slot's) call TDisp when it serves the call
+  (`typedReady`: the result's kind, the parameter count, a receiver unless static; `typedArgOK`: each primitive
+  argument of its parameter's own type, each reference null or an instance of its parameter, as convertArg checks
+  it), else go the way they went (invokeTyped0-3, then RawJ/RawD); `invokeTyped1-3` (a reference or void result)
+  call TDisp first the same way. Nothing is boxed into an interface value on the way in or out, no argument
+  array is filled, no RawJ type switch. The dispatch functions' frames are elided in traces as `C_invoke`'s are
+  (demangle: a member without `__`), and the natives' names begin `InvokeTyped` (isDirectInvoke).
+- **Pre-boxed values** (jrt's `BoxedChar`, `BoxedShort`, `BoxedInt`): where a typed call still boxes an argument
+  (InvokeTypedArg: a method without a typed invoker, a widening), the char and short interface values whole and
+  the int ones from -32768 to 65535 come from tables made 256 at a time on a block's first use (atomic pointers;
+  two threads may both make a block, equal values), not allocated per call. They are the tables' Go values, never
+  Java objects: Java's boxes keep their identity and caches (Box, Integer.valueOf).
+- **Call nodes specialized by argument count and result kind** (arbace/lang/Compiler.ae's CF). `CallArgs` holds a
+  world call's arguments: up to three, each its node, parameter type, kind and direct slot (round 1's
+  Rt/localSlots) in fields of their own (no array reads, no Cell walk), more than three by the cells and types.
+  Rt/callWorld (a reference or void result), `callWorldJ` and `callWorldD` (a long or double slot's) evaluate
+  them by count in straight-line code and call the host's `call0-3`, `callJ0-3` or `callD0-3` (Host's defaults
+  read call0-3's result through rawJ/rawD, so TestHost is as before; the GoHost's call the typed natives).
+  CallR's evalJ and evalD and CallV's (the final receivers' world path and the reflective path of a world
+  receiver) use callWorldJ and callWorldD: no result box, no rawJ/rawD; the J and D paths pass no argument array
+  (the natives' fallback makes one), the L path keeps round 1's thread arrays.
+
+- **Planned calls** (measured below, then built): the typed natives' checks were 9% of the profile with the
+  three items above (typedReady's kind and count, typedArgOK's primitive types: a ClassInfo load per argument),
+  though for a node they never change. `CallArgs.fk` holds the node's plan, made once when the node is made:
+  the host's `typedPlan` (the GoHost's `Evaluator.typedPlan`: 1 when rm's typed invoker returns the node's
+  result kind, J or D, and takes the parameters' types as they are) gives the kind, else X. callWorldJ and
+  callWorldD then call `Evaluator.invokeTypedFJ0-3` and `invokeTypedFD0-3` directly (no host's virtual call, no
+  argument array, no type char): only a reference argument is checked per call, as convertArg checks it, and a
+  null receiver of an instance method throws as before. typedArgOK reads the class's desc (not 0 for a primitive
+  only) instead of the ClassInfo's kind; CallR's evalJ and evalD read the host field in place (CallR.h's call,
+  not inlined, 2%).
+
+Measured (one run, the 8-CPU cap, `JAVA_CHECK_ONCE=1`, `ARBACE_CPU_LOG`; the executable of this branch's
+compile check below, which carries round 1 and the first three items, not the planned calls; java-tail-1129 not
+merged): t04656 passes in **773 s of CPU** (744 s wall), against train 12's 1,189 s (1,112 s wall): 35% less,
+still over 600 s. Its profile (`ARBACE_CPUPROFILE`, the first 150 s): no argument array, no convT32, no RawJ; the
+calls' protocol from 81% to about 37% (callWorldJ 37% with its arguments' evaluation, the typed natives 17%:
+typedArgOK 6%, typedReady 3.4%, the dispatch to the tables' cases 1-2%); the tree walk (ArithJ, Local, Cmp,
+SetLocal, Let, Do) is the rest. The planned calls take most of the natives' checks and the host's hop: about
+10% more expected, so about 680-700 s with both rounds. Not over 600 by these alone: a next round from the tree
+walk (a call node per arity whose argument evaluation is inlined when it is a local or a constant; ArithJ's and
+Cmp's operands likewise).
+
+Checked: jrt's package printed with its stand-ins and built and vetted for linux/amd64 (`go build`, `go vet` of
+arbace/jrt, as `bin/jrt build --package jrt` does; the planned calls' natives again, printed from a tree of jrt
+alone: the whole go/ tree's print waits on a crop's 36 MB file); the runtime's and the JDK world's Java forms
+analyzed with this branch's Compiler.ae (`bin/j2g --program --analyze-only`: 8,619 classes, 0 failures, again
+with the planned calls); the program translated by j2g with train 12's compiled namespaces as its input and
+built by bin/build-go for amd64 (every changed package compiled: jrt, lang, the translated classes' 3,739 typed
+invokers, 2.4 MB of code beside the 6.7 MB of their boxed dispatch functions); on it, the unit test
+`test/java/speed2/typedcalls/TypedCalls.java` (calls of the world with arguments and results of every primitive
+type, void and references, zero to five arguments, a final class, an interface, statics, results read as long,
+double and boxed, seven exceptions, reference arguments of calls planned to a long or double slot; 65 checks) interpreted, its output the JDK's (`TypedCalls.expected`; on train
+12's executable too), and t04656 as above. No record changed.
+
+## As built: java-speed3-1129, the tree walk (2026-11-29; branch `java-speed3-1129`, from mac/java-speed2-1129 `339347909`)
+
+Round 3 for t04656 (StringBuffer/ECoreIndexOf). Round 2's last profile (its compile check's build, without the planned
+calls) put the tree walk at about 40% of the CPU: ArithJ, Local, Cmp, SetLocal, Let, Do and If of arbace/lang/Compiler.ae's
+CF, each node an interface call of its children (Local's 4%: called almost only by ArithJ and Cmp), and the calls' path
+at 37% (callWorldJ alone 10% flat: a large function with its host's fallbacks). Built, all general (by the nodes' shapes
+when they are made, nothing of the test's), in Compiler.ae's CF and one line of jrt:
+
+- **Operands in place** (`Rt/jslot`, `Rt/jconst`): ArithJ and a long Cmp read an operand that is a local of a long slot
+  (`ai`, `bi`) from the frame, and a second operand that is a constant (`bc`, `bj`) from the node, without the child's
+  evaluation or a jump check; ArithJ's operation, type and exactness are one code (0-15 int, 16-31 long, 32-47 exact),
+  one switch.
+- **Direct calls by shape**: If calls its test directly when it is a long Cmp (`cm`: no interface dispatch), and its exec
+  and test choose the branch in place (no call of branch); SetLocal calls its value directly when it is an ArithJ (`va`:
+  `x += e`, `i = i + 1`).
+- **Planned calls apart** (`Rt/planJ`, `Rt/planD`): a call whose CallArgs.fk is planned goes from CallV (a final
+  receiver's path first, the rest in `evalJSlow`/`evalDSlow`, a smaller function on the hot path) and CallR (no receiver
+  node evaluated for a static call) straight to the typed natives, through a function without callWorldJ's host fallbacks
+  and argument arrays.
+- **Loops**: Recur's first value read from fields (count, node, kind, slot) without the arrays; Let's bindings a chain of
+  `Bind` cells (node, slot, kind), init without the slots' and kinds' arrays.
+- **jrt**: Constructor.newInstance reads the class's modifiers once (GetModifiers looks up its InnerClasses data: 2% of
+  the run, every new of a class of the world, called twice before).
+
+Measured (one run, the 8-CPU cap, `JAVA_CHECK_ONCE=1`, `ARBACE_CPU_LOG`, bin/java-check's interp level narrowed to the
+row, as round 2 measured): on this branch's build at `ab2de8cfb` (rounds 1 and 2 with round 2's planned calls, and this
+round; j2g --program with train 12's compiled namespaces, bin/build-go for amd64), t04656 passes in **539 s of CPU**
+(509 s wall), against train 12's 1,189 s and round 2's 773 s without its planned calls: under the 600 s of `:speed-hang`.
+Round 2's planned calls were not measured apart (the coordinator's decision: round 2's queued build was redundant with
+this one, which carries it). Checked: the runtime's and the JDK world's Java forms analyzed with this branch's Compiler.ae
+(`bin/j2g --program --analyze-only`: 8,619 classes, 0 failures, for each batch); on the build, round 2's unit test
+(`test/java/speed2/typedcalls`, 65 checks) interpreted, its output the JDK's (`TypedCalls.expected`), Java's essential
+interp subset (`bin/java-check --levels interp --essential`: 428 of 428 pass, its controls as they must) and a Clojure smoke test (the CF evaluator's nodes are the
+Java forms', Clojure's evaluator shares the build). No record changed but `test/java/members-speed-1129.txt`'s row; the
+broad checks are the Java train's.

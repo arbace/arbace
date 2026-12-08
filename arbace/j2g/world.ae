@@ -117,6 +117,32 @@
   (let [f (first (filter #(and (seq? %) (symbol? (first %)) (= "in-ns" (name (first %)))) forms))]
     (when f (let [n (second f)] (if (seq? n) (second n) n)))))
 
+(def unnamed-package-ns
+  "The namespace a file of Java forms in Java's unnamed package is entered in (unnamed-package)."
+  'arbace.j2g.unnamed-package)
+
+(defn- unnamed-package
+  "The forms of a file of Java forms in Java's unnamed package: repr/java writes such a file (javac's
+  unit without a package declaration) with no in-ns, which j2g's world dropped without a word (the Ghidra
+  demo's AntlrGradle driver, 2026-11-30: \"root class not found\"). Its imports are entered in
+  unnamed-package-ns, as another file's in its package's namespace, and its top-level classes get
+  :package \"\" (SPEC.md §2's option; c2j's unnamed-package), so that they are named by their simple names
+  and resolve each other in the unnamed package. A file with an in-ns, or without classes, as it is."
+  [forms]
+  (if (or (ns-of-forms forms) (empty? (class-forms forms)))
+    forms
+    (letfn [(mark [f]
+              (cond
+                (and (seq? f) (= 'do (first f))) (with-meta (apply list 'do (map mark (rest f))) (meta f))
+                (class-form? f)
+                (let [[h nm & more] f
+                      [v more] (if (vector? (first more)) [[(first more)] (rest more)] [[] more])]
+                  (if (contains? (first (p/split-options more)) :package)
+                    f
+                    (with-meta (apply list h nm (concat v [:package ""] more)) (meta f))))
+                :else f))]
+      (cons (list 'in-ns (list 'quote unnamed-package-ns)) (map mark forms)))))
+
 (defn- top-names
   "The internal names of the top-level classes of a file's Java forms."
   [nsname forms]
@@ -354,6 +380,33 @@
       msg)
     msg))
 
+(defn named-cause
+  "The first class of causes (class -> its failure) whose whole name, internal or binary, message msg names, in
+  the message's order (the longer name first at one position), as [class why]; else nil."
+  [causes ^String msg]
+  (let [hits (for [[n why] causes
+                   :let [bin (str/replace (str n) "/" ".")
+                         i (max (.indexOf msg (str n)) (.indexOf msg ^String bin))]
+                   :when (and (not (neg? i))
+                              ;; the whole name: not a prefix of a longer one (p.C of p.C$D)
+                              (let [j (+ i (count bin))]
+                                (or (= j (count msg)) (not (re-find #"[\w$]" (subs msg j (inc j)))))))]
+               [i n why])]
+    (when-let [[_ n why] (first (sort-by (juxt first (comp - count str second)) hits))]
+      [n why])))
+
+(defn method-refusal
+  "arbace.classes.analyze/*method-refusal* for a round whose classes' header and member failures are
+  unresolved (class -> failure, the load's): a method whose analysis failed at a class it names that did not
+  resolve (\"No accessible constructor of p.C\", \"No static field f in p/C\"; JCS69 (b)'s causes) is refused
+  alone, why the failure's message; any other failure (a class naming none, a class related to the unresolved
+  one without naming it: unresolved-cause's related) fails the class as before (J2G-SPEC §4.1, \"A method
+  refused alone\")."
+  [unresolved]
+  (fn [_n _m msg]
+    (let [msg (str msg)]
+      (when (named-cause unresolved msg) msg))))
+
 (defn unresolved-cause
   "An analysis failure's message msg with the cause of the class it names, when that class's header
   or members failed to resolve (causes: class -> its failure, the import named): the analysis of
@@ -370,19 +423,11 @@
   ([causes ^String msg related]
    (if (or (empty? causes) (not (str/starts-with? msg "analysis: ")))
      msg
-     (let [hits (for [[n why] causes
-                      :let [bin (str/replace (str n) "/" ".")
-                            i (max (.indexOf msg (str n)) (.indexOf msg ^String bin))]
-                      :when (and (not (neg? i))
-                                 ;; the whole name: not a prefix of a longer one (p.C of p.C$D)
-                                 (let [j (+ i (count bin))]
-                                   (or (= j (count msg)) (not (re-find #"[\w$]" (subs msg j (inc j)))))))]
-                  [i n why])]
-       (if-let [[_ n why] (first (sort-by (juxt first (comp - count str second)) hits))]
+     (if-let [[n why] (named-cause causes msg)]
+       (str msg " (because " n ": " why ")")
+       (if-let [[n why] (first (for [r related :let [why (get causes r)] :when why] [r why]))]
          (str msg " (because " n ": " why ")")
-         (if-let [[n why] (first (for [r related :let [why (get causes r)] :when why] [r why]))]
-           (str msg " (because " n ": " why ")")
-           msg))))))
+         msg)))))
 
 (defn related-classes
   "queue 447: the classes class n is built on, as unresolved-cause tries them: its supertypes in the
@@ -414,8 +459,14 @@
   parallel after the second. Before the second round wait is called (j2g --await: the late
   input is being written meanwhile; bin/arbace-go starts j2g as the host compiles the
   namespaces). The rounds are the same with or without the wait: the output does not depend on
-  it."
-  [inputs & {:keys [variant-files late-inputs wait]}]
+  it.
+
+  prune (j2g --prune, G4's A30; arbace.j2g.prune): nil, or a function of the first round's classes (internal names,
+  their headers and members resolved) and their top-level classes' forms ({class [ns-object Java-form]}) returning
+  {:pruned #{class ...} :why STRING :report {...}}: the pruned classes are marked analyzed with the failure why and
+  not analyzed, their own header, member and bridge failures dropped from :failed; the world's :prune is the report
+  (J2G-SPEC §4.1, \"Pruning before the analysis\")."
+  [inputs & {:keys [variant-files late-inputs wait prune]}]
   (let [variants (read-variants variant-files)
         erased (get variants ::erase #{})
         variants (dissoc variants ::erase)
@@ -426,7 +477,7 @@
         parse (fn [ins]
                 (let [fs (vec (mapcat source-files ins))]
                   (join-continued
-                    (m/par-mapv (m/jobs) (fn [f] (try (let [forms (read-forms f)] {:file f :forms forms :ns (ns-of-forms forms)})
+                    (m/par-mapv (m/jobs) (fn [f] (try (let [forms (unnamed-package (read-forms f))] {:file f :forms forms :ns (ns-of-forms forms)})
                                                       ;; a file the reader refuses is its own failure, not
                                                       ;; the run's (doc/classes/JAVA-CONFORMANCE-SURVEY.md,
                                                       ;; JC2: an array type of more than nine dimensions)
@@ -442,7 +493,10 @@
         unit (new-unit)
         failed (atom (vec (for [{:keys [file read-error]} @parsed :when read-error] [(str file) (str "read: " read-error)])))
         ;; the classes whose header or members failed to resolve: class -> the failure
-        unresolved (atom {})]
+        unresolved (atom {})
+        ;; --prune (A30): the top-level classes' forms as entered, {class [ns-object Java-form]}
+        top-forms (when prune (atom {}))
+        prune-report (atom nil)]
     (binding [env/*compile-set* cs
               a/*unit* unit
               env/*from-source* from-source]
@@ -485,11 +539,13 @@
                                                         [cf counts] (apply-variant cf (or vfs []) n #(get variants %) applied)
                                                         _ (when vfs (swap! applied assoc n counts))
                                                         pc (p/parse-class {:ns nsobj :nesting :top} (rest cf))]
-                                                    {:pc pc :nsobj nsobj
+                                                    {:pc pc :nsobj nsobj :top n :cf (when top-forms cf)
                                                      :members (try (parse-member-classes pc) (catch Throwable _ nil))})
                                                   (catch Throwable e
                                                     {:error [(str file) (str "parse: " (.getMessage e))]})))
                                               units)]
+                       (when top-forms
+                         (swap! top-forms into (for [{:keys [top cf nsobj]} parsed :when cf] [top [nsobj cf]])))
                        (doseq [[[file] {:keys [pc nsobj members error]}] (map vector units parsed)]
                          (if error
                            (swap! failed conj error)
@@ -533,10 +589,13 @@
             ;; at a member the failed step left without a type, with an empty message ("Cannot
             ;; convert initializer of field  of type \"J\" to "). Marked analyzed, so that an outer
             ;; class analyzing its member classes in place skips it
-            analyze! (fn [n]
+            ;; snap: the round's unresolved classes once its classes resolved (the first round's analysis runs
+            ;; beside the second round's resolution), so that a method refused alone (method-refusal) does not
+            ;; depend on the timing
+            analyze! (fn [snap n]
                        (if-let [why (get @unresolved n)]
                          (swap! (:state (a/decl n)) assoc :analyzed true :analysis-failed why)
-                         (try (a/analyze-class! n)
+                         (try (binding [a/*method-refusal* (method-refusal snap)] (a/analyze-class! n))
                               (catch Throwable e
                                 (swap! (:state (a/decl n)) assoc :analysis-failed (.getMessage e))
                                 (swap! failed conj [n (str "analysis: " (.getMessage e)
@@ -544,6 +603,19 @@
             _ (enter! @parsed)
             names1 @(:order unit)
             _ (resolve! names1)
+            snap1 @unresolved
+            ;; --prune (A30): the first round's own classes no root reaches, never analyzed (marked analyzed with
+            ;; the failure why, as a class refused at its header is: reach notes a use of one unavailable)
+            pruned (if prune
+                     (let [{:keys [pruned why report]} (prune names1 @top-forms)]
+                       (doseq [n pruned] (swap! (:state (a/decl n)) assoc :analyzed true :analysis-failed why))
+                       (swap! failed (fn [fs] (vec (remove #(contains? pruned (first %)) fs))))
+                       (reset! prune-report report)
+                       (reset! top-forms nil)
+                       (lap :prune)
+                       pruned)
+                     #{})
+            names1a (if (seq pruned) (vec (remove pruned names1)) names1)
             ;; the first round's classes (the runtime's) one after another, as before: javac's
             ;; rules make the analysis of a class depend on others' (a local class's captured
             ;; variables); on a thread of their own, from here, in an id space of their own that
@@ -560,10 +632,10 @@
                            (fn []
                              (.set ^ThreadLocal (id-space) (java.util.concurrent.atomic.AtomicInteger. (int rt-start)))
                              (try (binding [a/*unit* (assoc unit :order rt-order)]
-                                    (run! analyze! names1))
+                                    (run! #(analyze! snap1 %) names1a))
                                   (finally (.remove ^ThreadLocal (id-space))))))))
                       ;; (a host without id spaces: first, as before)
-                      (do (binding [a/*unit* (assoc unit :order rt-order)] (run! analyze! names1)) nil))
+                      (do (binding [a/*unit* (assoc unit :order rt-order)] (run! #(analyze! snap1 %) names1a)) nil))
             _ (lap :analysis-started)
             _ (when wait (wait))
             _ (lap :wait)
@@ -575,6 +647,7 @@
             _ (enter! parsed2)
             names2 (vec (drop (count names1) @(:order unit)))
             _ (resolve! names2)
+            snap2 @unresolved
             ;; a group's member classes before the class enclosing them (a holder's analysis
             ;; would analyze its members, and one member's failure would fail the holder); a
             ;; top-level class without member classes (most loaders, deftypes) in the first
@@ -628,7 +701,7 @@
                                    (let [s (System/nanoTime)
                                          order (atom [])]
                                      (.set space (java.util.concurrent.atomic.AtomicInteger. (int analysis-id-base)))
-                                     (try (binding [a/*unit* (assoc unit :order order)] (run! analyze! g))
+                                     (try (binding [a/*unit* (assoc unit :order order)] (run! #(analyze! snap2 %) g))
                                           (finally (.remove space)))
                                      [(first g) (/ (- (System/nanoTime) s) 1e9) @order]))
                                  gs)
@@ -640,7 +713,7 @@
                 (doseq [[n d] (take 10 (sort-by (comp - second) rs))]
                   (println (format "j2g: analysis time %.3f s %s" d n))))))
           ;; a host without id spaces (older than SA143): one after another, as before
-          (run! analyze! names2))
+          (run! #(analyze! snap2 %) names2))
         (lap :analysis-compiled)
         (some-> runtime deref)
         ;; the unit's order as one round made it: the first round's classes, the second's, the
@@ -668,7 +741,15 @@
                              (for [[n msg] @failed]
                                [n (unresolved-cause causes (named n msg)
                                                     (when-not (contains? causes n) (related-classes #(get @cs %) n)))]))))
-     :variants @applied :erased erased}))
+     ;; the methods refused alone (method-refusal), [class name desc why] sorted
+     :refused-methods (vec (sort (for [[n d] @cs
+                                       :let [rm (some-> (:state d) deref :refused-methods)]
+                                       :when (and rm (not (some-> (:state d) deref :analysis-failed)))
+                                       [[mn md] why] rm]
+                                   [n mn md why])))
+     :variants @applied :erased erased
+     ;; --prune (A30): the prune's report, or nil
+     :prune @prune-report}))
 
 (defmacro with-world
   "Runs body with the world's class environment bound (analyzer and env functions see it)."

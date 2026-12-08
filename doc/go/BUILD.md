@@ -490,6 +490,8 @@ DIR/
                   :module, :go               a Go program's go.mod lines (the build's program.edn)
                   :roots :entry              the program's own Java classes rooted from the entry, the
                                              services and the metadata alone (default :all, every member)
+                  :prune true                (with :roots :entry) the program's own classes no root reaches
+                                             pruned before j2g's analysis (A30; j2g --prune)
   src/            Clojure namespaces (.ae, .clj, .cljc) and resources: a directory of the class path
   java/           Java forms (doc/classes/SPEC.md §9.2): each package's ns file and its classes' files
   go/             Go forms (SPEC.md §4.1): an Arbace program's namespaces of Go forms (go.P), or the
@@ -509,6 +511,16 @@ DIR/
   a class j2g refuses (a type outside the world) does not fail the build: j2g's `report.edn` lists it under
   `:refused`, `:stubbed` (reached: its uses throw, naming the refusal) or `:dropped`. The samples `services`,
   `resources`, `reflect-meta` and `refusals` of `test/programs/` show each.
+
+- **Pruning before the analysis** (`:prune true`, 2026-12-05, A30 of the Ghidra demo's G4 plan; J2G-SPEC §4.1, "Pruning before
+  the analysis"): with `:roots :entry`, j2g's `--prune`: before its analysis, a class-level reachability over the program's own
+  classes' forms (every symbol, type hint and constant string naming one) from the entry, the services' providers, the metadata,
+  `:java :roots-by`'s rules and every own class a resource names by its binary or internal name; the nests no root reaches are never
+  analyzed nor translated, a use of one (none, unless the scan missed an edge) a stub naming the pruning, a `Class.forName` of a
+  name no constant holds `ClassNotFoundException`. It cuts j2g's memory and time on a big program (its classes are analyzed one
+  after another in the load's first round); what is translated is the same, but the temporaries' numbers of the classes after a
+  pruned one differ (so it is a plan key, not the default). j2g's `report.edn`'s `:prune` counts and lists the pruned classes.
+  The sample `prune` of `test/programs/` shows it.
 
 - **The entry.** `:main NS` runs `NS/-main` with the command line (the program's main package puts
   `-m NS` before it: j2g's `--entry-arg`); `:main-class CLASS` calls `CLASS.main(String[])` directly,
@@ -630,7 +642,9 @@ data, `:java`:
   `META-INF/services` file in two modules concatenated; another `META-INF` file in two modules that
   differ, as artifacts' `LICENSE`, `NOTICE` and `DEPENDENCIES` do, the first module's, as a class path's
   `getResource` answers, the later ones listed in `WORK/resources.shadowed` and kept in their modules'
-  `resources.jars`; any other file in two modules an error unless equal). A class in two modules (A16,
+  `resources.jars`; a file outside `META-INF` the `:java` map's `:resource-shadow` names likewise, the program's choice
+  for libraries' build metadata, as msv's xsdlib and isorelax each carry a `version.properties`; any other file in two
+  modules an error unless equal). A class in two modules (A16,
   the Ghidra case study's GH14 (a): a library's old and new releases on one class path, hamcrest 2.2
   before hamcrest-core 1.3) is the first module's in the plan's order, as a class path loads it: the
   later modules' differing copies are listed in `WORK/classes.shadowed` (`REL MODULE` a line), an equal
@@ -701,9 +715,14 @@ data, `:java`:
   read-jdk` (`--patch-module` against the platform, as `bin/jrt-convert` and `bin/javac-vendor` read the JDK; the
   headers name `jdk26u src/MODULE/LAYER/classes/PATH`; `JAVA_PROJECT_JDK_THREADS`, default 1), both fronts and nread
   as a module's; no `classes` step (the platform has them). Its forms join `WORK/forms.all` (j2g's `pkg-of` puts the
-  JDK's packages into jrt, `tool-module-prefixes` names java.xml's classes by their binary names; a class with forms
+  JDK's packages into jrt, a package the platform or `jdk/forms` holds, while a class path module's class under a JDK
+  prefix in a package the JDK does not hold stays the program's: J2G-SPEC §4.2, "As built: a program's own classes under
+  the JDK's prefixes", 2026-12-04; `tool-module-prefixes` names java.xml's classes by their binary names; a class with forms
   wins over the edge's declaration, `env/known?`), its resources (the module's other files but HTML: Xerces'
-  messages, the JDK catalog) are `WORK/resources.jars/001-MODULE`, and its `:variants` (files, or directories of
+  messages, the JDK catalog) are `WORK/resources.jars/001-MODULE`, but a resource the program's JDK data already holds
+  (`jdk/data`, or `$JRT_CONV`'s): that is the module's own as the JDK image serves it (the build strips the properties'
+  comments), left to the JDK's copy and listed in `WORK/resources.jdk-data`, since j2g refuses a resource embedded twice
+  (2026-12-04, job 4's round 3: java.xml's 108 such files, 93 equal and 15 differing only by the comments), and its `:variants` (files, or directories of
   `.ae` files) are copied into `WORK/variants/DIGEST` and named by `--variants` in `outside.args`, which
   `--build-program` appends to j2g's arguments and keys: `bin/arbace-go`, j2g, the shipped runtime and `gate_key`
   are unchanged. The rest of the module stays declared outside with `:outside [:platform]` (A8). The fixture of the
@@ -724,6 +743,17 @@ data, `:java`:
   classes naming, JCS69 (b)), and `--aot` compiles the suite on the extended test executable when one of those namespaces is
   compiled (reflect's `javax.xml.stream` does not resolve on the test build); `bin/clojure-tests --jdk-extra-plan [--essential |
   --list FILE]` prints that selection without reading or building.
+- **Reflective roots by rule** (`:roots-by`, 2026-12-03, A28 of the Ghidra demo's G4 plan; doc/go/JRT-NOTES.md, "As built: G4's A28"): `:java`'s
+  `:roots-by`, a vector of rules `{:subtype-of CLASS-or-[CLASS ...] :name-suffixes GLOB-or-[GLOB ...] :concrete BOOL}`: every concrete class of
+  the program's own that is a subtype of one of the classes and whose simple name ends with a line (`#` comments, blank lines dropped) of a
+  resource a glob matches is rooted with its no-argument constructor and initializer (a plugin framework's classes named by a manifest and loaded
+  by `Class.forName`: Ghidra's `data/ExtensionPoint.manifest`). The read writes `--roots-by RULE` pairs into `WORK/outside.args`; j2g's report
+  lists each rule's classes (`:roots-by`). Without it nothing changes. Since 2026-12-06 (branch `j2g-namesin-1206`) a `:name-suffixes` glob that
+  is `$NAME/...` or absolute is resolved as the model's paths and read from the file system (the tree's manifests, outside the resources: G4's
+  `$ghidra/Ghidra/*/*/data/ExtensionPoint.manifest`, which as a resource glob matched nothing), a relative one matching the resources' paths as
+  before; and a second kind of rule, `{:names-in GLOB-or-[GLOB ...]}`, roots by its initializer every own class the files the globs match name
+  (doc/go/J2G-SPEC.md §4.1, "Names in files outside the resources"). Both kinds' files are listed in the plan's `roots-by-files` line, their
+  digests in `WORK/roots-by-files.sha256`, which the program's key reads.
 - **The commands.** `bin/java-project plan|sources|classes|read MODEL WORK` (MODEL a program's
   directory or a plan file holding the same map; `--root`, `--repository`, `--only M,...`, `--check
   front|nread`: each module also read from the native trees, the forms equal to javac's trees' as
@@ -741,6 +771,23 @@ data, `:java`:
   Since A17 (2026-11-17, the Ghidra case study's G2 plan) each module's entry also lists its classes: `--entry-classes
   NNN-MODULE=WORK/forms/MODULE` for each `resources.jars` directory, so that `getResources` of a package and an entry's
   `JarFile` list them names only (J2G-SPEC §10.3, "Package listings"; fixture `test/programs/scan`).
+  Since jar-manifest-1201 (2026-12-01) a module whose artifact's binary jar has a manifest defines the packages of its
+  classes with it, as the JDK's class path loader defines a jar's package: `read` writes the manifest as
+  `WORK/manifests/NNN-MODULE.MF` (NNN as `resources.jars`'; a module of sources, a `:jdk-extra` module or an artifact
+  without a binary jar none), and `--build-program` gives j2g `--package-manifest WORK/manifests/NNN-MODULE.MF=WORK/forms/MODULE`
+  for each, so that `Class.getPackage()`, `Package.getPackage` and the application loader's `getDefinedPackage` answer the
+  manifest's specification and implementation title, version and vendor and its sealing (the package's own section
+  `Name: p/q/` first, then the main section; J2G-SPEC §10.3, "Packages from a jar's manifest"). The ANTLR tool's
+  `Tool.class.getPackage().getImplementationVersion()` is `3.5.2` so (the Ghidra demo's A12: its antlr module's binary jar).
+  Fixture: `test/programs/java-project` (toylib's binary jar's manifest, `test/java/project/make-jars`; its runs the JDK's).
+- **A module's location** (`:location PATH`, 2026-12-04, ghidra-job4-1203; the Ghidra demo's job 4, round 5): the path the
+  JDK's class path would name for the module's entry, a jar (PATH ending with `.jar`) or a class directory, resolved as
+  `:src` is; `bin/java-project` makes the entry `resources.jars/NNN-MODULE` even when the module has no resource and lists
+  it in `WORK/locations` (`NNN-MODULE`, a tab, PATH a line), and `--build-program` gives j2g `--entry-location
+  NNN-MODULE=PATH`: the module's classes' `getResource("p/C.class")` answers `jar:file:/PATH!/p/C.class` or
+  `file:/PATH/p/C.class` (no bytes behind it), as code that finds a class's jar or directory by that URL expects (Ghidra's
+  `Application.getModuleForClass`; J2G-SPEC §10.3, "Class files by entry location"). Fixtures: `test/programs/locations`,
+  `test/programs-fail/bad-location`.
 - **A dependency's variants** (`:patches`, 2026-11-11, ghidra-g1b; GH8 (iii) for third-party sources): an
   artifact module's `:patches`, unified diffs applied in order (`patch -p1`) over its unpacked sources jar
   before the closure, each in the module's sources key and listed with its digest and the files it changes

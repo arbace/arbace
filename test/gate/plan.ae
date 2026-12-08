@@ -331,6 +331,10 @@
      (for [f logic] (str "logic " (get files f "missing") " " f))
      (for [h (:hosts step)] (let [id (host-id hosts step h)] (str "host " (name h) " " (if (= id :pending) "pending" id))))
      (for [p (:pins step)] (str "pin " (get files p "missing") " " p))
+     ;; JO1 (doc/JDK-OPTIONAL-SURVEY.md; JDO10 (a)): jdk26u's pin is the platform's commit and bin/lib/jdk26u.bash's tree id with
+     ;; its resolver, out of gate_key and the javac keys: a step that pins the platform keys the resolver with it
+     (when (some #{"jdk/javac/platform.sha256"} (:pins step))
+       [(str "pin " (get files "bin/lib/jdk26u.bash" "missing") " bin/lib/jdk26u.bash")])
      (for [e (:env step)] (let [v (System/getenv (str e))] (str "env " e (if v (str "=" v) " unset"))))
      (when-let [l (:list step)] [(str "list " (list-sha l) " " (count l))])
      (for [f sel] (str "file " (get files f) " " f)))))
@@ -503,7 +507,8 @@
                (when-not (or (nil? (:always r)) (vector? (:always r))) [(str nm ": :rotate's :always is not a vector of ids")])
                (when (and (:id-as r) (not (:id-re r))) [(str nm ": :rotate's :id-as without an :id-re")])
                (when-not (or (nil? (:subset-key r)) (keyword? (:subset-key r)) (and (vector? (:subset-key r)) (seq (:subset-key r)) (every? keyword? (:subset-key r))))
-                 [(str nm ": :rotate's :subset-key is not a keyword or a vector of keywords")])))
+                 [(str nm ": :rotate's :subset-key is not a keyword or a vector of keywords")])
+               (when-not (or (nil? (:weekly-key r)) (keyword? (:weekly-key r))) [(str nm ": :rotate's :weekly-key is not a keyword")])))
             (when-let [j (:judges s)]
               (concat
                (when-not (seq (:uses s)) [(str nm ": :judges on a step without :uses (its producers)")])
@@ -634,9 +639,13 @@
   (the negative controls' subjects, GTS81 (a)): ids of the universe in the subset and in every slice's list, so
   that every run of the part judges its controls"
   [root store step]
-  (when-let [{:keys [universe subset id-re id-as subset-key always]} (:rotate step)]
+  (when-let [{:keys [universe subset id-re id-as subset-key always weekly-key]} (:rotate step)]
     (when-let [declared (when subset (corpus-subset (str root "/" subset) (:part step) (and (some? id-re) (nil? id-as)) subset-key))]
     (let [part (:part step) nm (str (:name step))
+          ;; oc-speed-1129 (the user, 2026-11-29: "Accept, rotate them weekly"): the ids under the corpus map's :weekly-key
+          ;; (programs whose CPU caps are hours) in neither the subset nor a slice: no nightly run picks them, the weekly tier's
+          ;; whole part runs them
+          weekly (set (when weekly-key (corpus-subset (str root "/" subset) part (and (some? id-re) (nil? id-as)) weekly-key)))
           ;; (the universe read only for a part with a :subset: a plan reads no record of an unrotated part)
           u (record-ids (str root "/" universe) part id-re id-as)
           uset (set u)
@@ -646,11 +655,11 @@
               (binding [*out* *err*]
                 (println (str "gate plan: " nm ": :always names files its universe " universe " does not hold: " (str/join " " lost)))))
           failed (filterv uset (failed-of store nm))
-          sub (vec (sort (distinct (concat (filter uset declared) always failed))))
+          sub (vec (sort (distinct (remove weekly (concat (filter uset declared) always failed)))))
           subset-set (set sub)
-          rest (remove subset-set u)]
+          rest (remove #(or (subset-set %) (weekly %)) u)]
       (when (and declared (seq rest))
-        {:universe u :subset sub :failed failed :always always
+        {:universe u :subset sub :failed failed :always always :weekly (vec (sort (filter uset weekly)))
          :slices (into (sorted-map) (for [k (range period)]
                                       (let [ids (sort (filter #(= k (slice-of %)) rest))]
                                         [k (if (seq ids) (vec (sort (distinct (concat ids always)))) [])])))})))))
@@ -661,9 +670,11 @@
   and the record read as rotation-lists reads them (:subset-key, :id-re with :id-as: C's read lists, the merge of 193)"
   [root steps]
   (vec (for [s steps
-             :let [{:keys [universe subset id-re id-as subset-key]} (:rotate s)
+             :let [{:keys [universe subset id-re id-as subset-key weekly-key]} (:rotate s)
+                   bare (and (some? id-re) (nil? id-as))
                    declared (when (and universe subset)
-                              (corpus-subset (str root "/" subset) (:part s) (and (some? id-re) (nil? id-as)) subset-key))]
+                              (concat (corpus-subset (str root "/" subset) (:part s) bare subset-key)
+                                      (when weekly-key (corpus-subset (str root "/" subset) (:part s) bare weekly-key))))]
              :when (seq declared)
              :let [uset (set (record-ids (str root "/" universe) (:part s) id-re id-as))
                    unknown (remove uset declared)]

@@ -305,4 +305,61 @@
     Rt/UNIT)
 
   ;; Unix._exit: the end at once, no at_exit, the channels not flushed (Main/fail's Exit)
-  (method ^:public ^:static caml_unix_exit [st] (throw (Exit. (Rt/ii st)))))
+  (method ^:public ^:static caml_unix_exit [st] (throw (Exit. (Rt/ii st))))
+
+  ;; ---- ppx_expect's runtime stubs (oc-design, the user's decision of 2026-11-28: the opam expect tests at the light level).
+  ;; ppx_expect/runtime/ppx_expect_runtime_stubs.c reaches into io.h's struct channel for a channel's fd, then dup, dup2 and lseek
+  ;; on it: a test block's output rerouted into a temporary file, stdout and stderr dup2'd onto the file's descriptor and back, the
+  ;; output read up to stdout's lseek. At the light level the C stubs run in the `oi capi` server, another process, whose descriptors
+  ;; are not the program's (a channel crosses without a struct channel: a fault at 0x0), and the program's descriptors are this
+  ;; runtime's table (Fd); so the four stubs are the runtime's own, the same calls on Fd (arbace.o2j's runtime-externals takes the
+  ;; prefix ppx_expect_runtime_). oi's level serves the C itself on the host's descriptors (crt's HostFds, queue 547).
+  (field ^:static ^long ppxOut -1)
+  (field ^:static ^long ppxErr -1)
+
+  ;; dup(2) of the descriptor fd: its entry at the lowest free index; Sys_error as caml_sys_error
+  (method ^:static ppxDup ^long [^long fd]
+    (let [d (Fd/get fd)]
+      (when (nil? d) (throw (Fd/sysError 9 nil)))
+      (set! (.-extra d) (unchecked-inc-int (.-extra d)))
+      (Fd/install d)))
+
+  (method ^:static ppxDup2 ^void [^long fd ^long to]
+    (let [r (Fd/dup2 fd to)]
+      (when (< r 0) (throw (Fd/sysError (unchecked-negate r) nil)))))
+
+  (method ^:static ppxClose ^void [^long fd]
+    (let [r (Fd/close fd)]
+      (when (< r 0) (throw (Fd/sysError (unchecked-negate r) nil)))))
+
+  ;; ppx_expect_runtime_before_test: stdout's and stderr's descriptors saved (dup), then both the output's (dup2)
+  (method ^:public ^:static ppx_expect_runtime_before_test [output out err]
+    (let [o (long (.-fd (ExtIo/chan output)))
+          so (long (.-fd (ExtIo/chan out)))
+          se (long (.-fd (ExtIo/chan err)))]
+      (set! ppxOut (ExtUnixFd/ppxDup so))
+      (set! ppxErr (ExtUnixFd/ppxDup se))
+      (ExtUnixFd/ppxDup2 o so)
+      (ExtUnixFd/ppxDup2 o se)
+      Rt/UNIT))
+
+  ;; ppx_expect_runtime_after_test: the saved descriptors back on stdout's and stderr's (dup2), then closed
+  (method ^:public ^:static ppx_expect_runtime_after_test [out err]
+    (let [so (long (.-fd (ExtIo/chan out)))
+          se (long (.-fd (ExtIo/chan err)))]
+      (ExtUnixFd/ppxDup2 ppxOut so)
+      (ExtUnixFd/ppxDup2 ppxErr se)
+      (ExtUnixFd/ppxClose ppxOut)
+      (ExtUnixFd/ppxClose ppxErr)
+      Rt/UNIT))
+
+  ;; ppx_expect_runtime_out_channel_position: lseek(fd, 0, SEEK_CUR) of the channel's descriptor (the file's offset, which the
+  ;; channel's own position does not see: stdout's channel writes the file through the dup2'd descriptor)
+  (method ^:public ^:static ppx_expect_runtime_out_channel_position [c]
+    (let [r (Fd/seek (long (.-fd (ExtIo/chan c))) 0 1)]
+      (when (< r 0) (throw (Fd/sysError (unchecked-negate r) nil)))
+      (Long/valueOf r)))
+
+  ;; ppx_expect_runtime_flush_stubs_streams: C's stdout and stderr flushed; no C stub of the light level writes the program's
+  ;; streams (the server's own are its, CApi/finish flushes them at the end), so nothing to flush here
+  (method ^:public ^:static ppx_expect_runtime_flush_stubs_streams [u] Rt/UNIT))

@@ -1,0 +1,123 @@
+;; Converted from source/Main.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'filelock)
+
+(import '(java.io BufferedReader File InputStreamReader RandomAccessFile)
+        '(java.nio.channels FileChannel OverlappingFileLockException)
+        '(java.nio.file OpenOption StandardOpenOption)
+        '(java.util ArrayList List))
+
+(defclass ^:public Main
+  (method ^:static child :throws [Exception] ^{:tag (List String)} [^String mode ^File file]
+    (let [cmd (cast String (.get (.command (.info (ProcessHandle/current)))))
+          p (.start (.redirectError
+                      (ProcessBuilder. (new String/1 [cmd "child" mode (.getPath file)]))
+                      ProcessBuilder$Redirect/INHERIT))
+          ^{:tag (List String)} out (^:diamond ArrayList.)
+          r (BufferedReader. (InputStreamReader. (.getInputStream p) "UTF-8"))]
+      (loop [line (.readLine r)] (when (some? line) (.add out line) (recur (.readLine r))))
+      (.waitFor p)
+      out))
+
+  (method ^:static say ^void [^String what ^{:tag (List String)} lines]
+    (.println System/out (java-str what ": " lines)))
+
+  (method ^:static parent :throws [Exception] ^void [^String dir]
+    (let [pid (.pid (ProcessHandle/current))
+          proc (Long/parseLong (.getName (.getCanonicalFile (File. "/proc/self"))))]
+      (.println System/out
+                (java-str "pid: "
+                          (> pid 0)
+                          " "
+                          (== pid proc)
+                          " "
+                          (.isAlive (ProcessHandle/current))))
+      (.mkdirs (File. dir))
+      (let [file (File. dir "g3-filelock.sla.lock")]
+        (.delete file)
+        (let [raf (RandomAccessFile. file "rw")
+              ch (.getChannel raf)
+              l (.tryLock ch)]
+          (.println System/out
+                    (java-str "tryLock: "
+                              (some? l)
+                              " valid "
+                              (.isValid l)
+                              " shared "
+                              (.isShared l)
+                              " size "
+                              (== (.size l) Long/MAX_VALUE)
+                              " channel "
+                              (identical? (.channel l) ch)))
+          (let [ch2 (FileChannel/open (.toPath file)
+                                      (new OpenOption/1
+                                           [StandardOpenOption/READ StandardOpenOption/WRITE]))]
+            (try
+              (.tryLock ch2)
+              (.println System/out "second channel: locked")
+              (catch OverlappingFileLockException e
+                (.println System/out "second channel: OverlappingFileLockException")))
+            (Main/say "other process, exclusive" (Main/child "try" file))
+            (Main/say "other process, shared" (Main/child "shared" file))
+            (.release l)
+            (.println System/out (java-str "released: valid " (.isValid l)))
+            (Main/say "other process after release" (Main/child "try" file))
+            (let [s (.tryLock ch 0 10 true)]
+              (.println System/out
+                        (java-str "shared lock: "
+                                  (some? s)
+                                  " "
+                                  (.isShared s)
+                                  " "
+                                  (.position s)
+                                  " "
+                                  (.size s)))
+              (Main/say "other process shares it" (Main/child "shared" file))
+              (Main/say "other process wants it exclusively" (Main/child "try" file))
+              (.close s)
+              (.println System/out (java-str "closed lock: valid " (.isValid s)))
+              (let [t (.lock ch)
+                    p (.start (.redirectError
+                                (ProcessBuilder.
+                                  (new String/1
+                                       [(cast String
+                                              (.get (.command (.info (ProcessHandle/current)))))
+                                        "child"
+                                        "wait"
+                                        (.getPath file)]))
+                                ProcessBuilder$Redirect/INHERIT))]
+                (Thread/sleep 500)
+                (.println System/out (java-str "child waits for the lock: " (.isAlive p)))
+                (.release t)
+                (let [r (BufferedReader. (InputStreamReader. (.getInputStream p) "UTF-8"))
+                      ^{:tag (List String)} out (^:diamond ArrayList.)]
+                  (loop [line (.readLine r)]
+                    (when (some? line) (.add out line) (recur (.readLine r))))
+                  (.waitFor p)
+                  (Main/say "child after the release" out)
+                  (let [u (.tryLock ch)]
+                    (.println System/out (java-str "locked again: " (some? u)))
+                    (.close ch)
+                    (.println System/out (java-str "closed channel: valid " (.isValid u)))
+                    (Main/say "other process after the close" (Main/child "try" file))
+                    (.close ch2)
+                    (.close raf)
+                    (.delete file))))))))))
+
+  (method ^:static child :throws [Exception] ^void [^String mode ^String path]
+    (let [raf (RandomAccessFile. path "rw")
+          ch (.getChannel raf)]
+      (cond
+        (.equals mode "try")
+          (let [l (.tryLock ch)] (.println System/out ^String (if (nil? l) "null" "lock")))
+        (.equals mode "shared")
+          (let [l (.tryLock ch 0 10 true)]
+            (.println System/out ^String (if (nil? l) "null" "lock")))
+        :else
+          (let [l (.lock ch)] (.println System/out (java-str "lock after waiting " (.isValid l)))))
+      (.close raf)))
+
+  (method ^:public ^:static main :throws [Exception] ^void [^String/1 args]
+    (if (and (> (alength args) 0) (.equals (aget args 0) "child"))
+        (Main/child (aget args 1) (aget args 2))
+        (Main/parent ^String (if (> (alength args) 0) (aget args 0) ".tmp/tmp")))))

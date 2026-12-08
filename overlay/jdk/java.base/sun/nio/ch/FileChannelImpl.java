@@ -11,9 +11,11 @@
  * descriptor's (shared with the stream), a stream opened for appending writes at the end and
  * reports the size as its position, a positional read or write leaves the position alone, truncate
  * moves a position beyond the new size, transfers move bytes through a buffer, a lock is checked
- * against the process's other locks of the file (OverlappingFileLockException) but not against
- * other processes', and map copies the region into a heap buffer (jrt's MappedByteBuffer), written
- * back by force and when this channel closes. Interruption is AbstractInterruptibleChannel's (its
+ * against the process's other locks of the file (OverlappingFileLockException) and, through the host's
+ * lock (HostFiles.tryLock: fcntl's open file description locks on Linux, g3-jrt-1203), against
+ * other processes' (tryLock gives null, lock waits), and map copies the region into a heap buffer (jrt's MappedByteBuffer), written
+ * back by force and when this channel closes (since java-world-1129 the copy is a native block, the buffer direct, and
+ * the mapped pools of the management beans are jdk26u's getMappedBufferPool and getSyncMappedBufferPool). Interruption is AbstractInterruptibleChannel's (its
  * variant: a thread interrupted before or during an operation closes the channel and gets
  * ClosedByInterruptException). The rest Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
@@ -55,6 +57,14 @@ public class FileChannelImpl
 
     // Used to make native read and write calls
     private final FileDescriptor fd;
+
+    // Arbace: jdk26u's positionLock, the lock of the position-sensitive operations. They held fd's
+    // monitor across begin and end before, and an interrupt that closes the channel (begin or end:
+    // postInterrupt, close under closeLock) then waited for closeLock while holding fd's monitor, which
+    // a close holding closeLock waits for (implCloseChannel's HostFiles.setHandle, FileDescriptor.set):
+    // a deadlock (InterruptDeadlock). fd's monitor, which positional reads and writes and the streams
+    // take (HostFileChannels), is held only around the host's operations, never across begin and end
+    private final Object positionLock = new Object();
 
     // File access mode (immutable)
     private final boolean writable;
@@ -209,6 +219,11 @@ public class FileChannelImpl
         for (FileLock fl : HostFileChannels.removeLocks(lockKey, this)) {
             synchronized (fl) {
                 if (fl.isValid()) {
+                    try {
+                        HostFiles.unlock(handle(), fl.position(), fl.size());
+                    } catch (IOException x) {
+                        // the descriptor's close below releases the host's lock too
+                    }
                     ((FileLockImpl) fl).invalidate();
                 }
             }
@@ -244,8 +259,14 @@ public class FileChannelImpl
             off = 0;
             rem = b.length;
         }
-        int n = (pos < 0) ? HostFiles.read(handle(), b, off, rem)
-                          : HostFileChannels.pread(fd, pos, b, off, rem);
+        int n;
+        if (pos < 0) {
+            synchronized (fd) {
+                n = HostFiles.read(handle(), b, off, rem);
+            }
+        } else {
+            n = HostFileChannels.pread(fd, pos, b, off, rem);
+        }
         if (n > 0) {
             if (direct)
                 dst.position(dst.position() + n);
@@ -270,9 +291,11 @@ public class FileChannelImpl
             off = 0;
             src.duplicate().get(b);
         }
-        if (pos < 0)
-            HostFiles.write(handle(), b, off, rem);
-        else
+        if (pos < 0) {
+            synchronized (fd) {
+                HostFiles.write(handle(), b, off, rem);
+            }
+        } else
             HostFileChannels.pwrite(fd, pos, b, off, rem);
         src.position(src.position() + rem);
         return rem;
@@ -284,7 +307,7 @@ public class FileChannelImpl
         ensureOpen();
         if (!readable)
             throw new NonReadableChannelException();
-        synchronized (fd) {
+        synchronized (positionLock) {
             int n = 0;
             try {
                 beginBlocking();
@@ -304,7 +327,7 @@ public class FileChannelImpl
         ensureOpen();
         if (!readable)
             throw new NonReadableChannelException();
-        synchronized (fd) {
+        synchronized (positionLock) {
             long total = 0;
             try {
                 beginBlocking();
@@ -335,7 +358,7 @@ public class FileChannelImpl
         ensureOpen();
         if (!writable)
             throw new NonWritableChannelException();
-        synchronized (fd) {
+        synchronized (positionLock) {
             int n = 0;
             try {
                 beginBlocking();
@@ -355,7 +378,7 @@ public class FileChannelImpl
         ensureOpen();
         if (!writable)
             throw new NonWritableChannelException();
-        synchronized (fd) {
+        synchronized (positionLock) {
             long total = 0;
             try {
                 beginBlocking();
@@ -375,14 +398,16 @@ public class FileChannelImpl
     @Override
     public long position() throws IOException {
         ensureOpen();
-        synchronized (fd) {
+        synchronized (positionLock) {
             long p = -1;
             try {
                 beginBlocking();
                 if (!isOpen())
                     return 0;
                 // in append-mode then position is advanced to end before writing
-                p = append ? HostFiles.length(handle()) : HostFiles.position(handle());
+                synchronized (fd) {
+                    p = append ? HostFiles.length(handle()) : HostFiles.position(handle());
+                }
                 return p;
             } finally {
                 endBlocking(p > -1);
@@ -395,13 +420,15 @@ public class FileChannelImpl
         ensureOpen();
         if (newPosition < 0)
             throw new IllegalArgumentException();
-        synchronized (fd) {
+        synchronized (positionLock) {
             boolean done = false;
             try {
                 beginBlocking();
                 if (!isOpen())
                     return null;
-                HostFiles.seek(handle(), newPosition);
+                synchronized (fd) {
+                    HostFiles.seek(handle(), newPosition);
+                }
                 done = true;
                 return this;
             } finally {
@@ -413,13 +440,15 @@ public class FileChannelImpl
     @Override
     public long size() throws IOException {
         ensureOpen();
-        synchronized (fd) {
+        synchronized (positionLock) {
             long s = -1;
             try {
                 beginBlocking();
                 if (!isOpen())
                     return -1;
-                s = HostFiles.length(handle());
+                synchronized (fd) {
+                    s = HostFiles.length(handle());
+                }
                 return s;
             } finally {
                 endBlocking(s > -1);
@@ -454,22 +483,24 @@ public class FileChannelImpl
             throw new IllegalArgumentException("Negative size");
         if (!writable)
             throw new NonWritableChannelException();
-        synchronized (fd) {
+        synchronized (positionLock) {
             boolean done = false;
             try {
                 beginBlocking();
                 if (!isOpen())
                     return null;
-                int h = handle();
-                long size = HostFiles.length(h);
-                long p = HostFiles.position(h);
-                // truncate file if given size is less than the current size
-                if (newSize < size)
-                    HostFiles.setLength(h, newSize);
-                // if position is beyond new size then adjust it
-                if (p > newSize)
-                    p = newSize;
-                HostFiles.seek(h, p);
+                synchronized (fd) {
+                    int h = handle();
+                    long size = HostFiles.length(h);
+                    long p = HostFiles.position(h);
+                    // truncate file if given size is less than the current size
+                    if (newSize < size)
+                        HostFiles.setLength(h, newSize);
+                    // if position is beyond new size then adjust it
+                    if (p > newSize)
+                        p = newSize;
+                    HostFiles.seek(h, p);
+                }
                 done = true;
                 return this;
             } finally {
@@ -691,12 +722,31 @@ public class FileChannelImpl
         FileLockImpl fli = new FileLockImpl(this, position, size, shared);
         HostFileChannels.addLock(lockKey, fli);
         boolean completed = false;
+        boolean interrupted = false;
         try {
             beginBlocking();
-            completed = isOpen();
+            // Arbace: jdk26u's lock0 blocks in fcntl (F_SETLKW) and a signal wakes it; jrt asks the host's
+            // lock without waiting and waits itself, so that an interrupt (which closes the channel) or a
+            // close from another thread ends the wait
+            long wait = 1;
+            while (isOpen()) {
+                if (HostFiles.tryLock(handle(), position, size, shared)) {
+                    completed = isOpen();
+                    break;
+                }
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+                if (wait < 50)
+                    wait <<= 1;
+            }
         } finally {
             if (!completed)
                 HostFileChannels.removeLock(lockKey, fli);
+            if (interrupted)
+                Thread.currentThread().interrupt();
             try {
                 endBlocking(completed);
             } catch (ClosedByInterruptException e) {
@@ -719,11 +769,75 @@ public class FileChannelImpl
             size = Long.MAX_VALUE - Math.max(0, position);
         FileLockImpl fli = new FileLockImpl(this, position, size, shared);
         HostFileChannels.addLock(lockKey, fli);
-        return fli;
+        boolean completed = false;
+        try {
+            // null when another process holds a conflicting lock, as jdk26u's NO_LOCK
+            if (!HostFiles.tryLock(handle(), position, size, shared))
+                return null;
+            completed = true;
+            return fli;
+        } finally {
+            if (!completed)
+                HostFileChannels.removeLock(lockKey, fli);
+        }
     }
 
     void release(FileLockImpl fli) throws IOException {
         ensureOpen();
+        HostFiles.unlock(handle(), fli.position(), fli.size());
         HostFileChannels.removeLock(lockKey, fli);
+    }
+
+    // -- the mapped buffers' pools (java-world-1129): jdk26u's, over HostFileChannels' count of the mapped buffers
+    // (each mapping's memory its capacity: a copy of the region, no page rounding); no sync mapping in the Go build
+
+    /**
+     * Invoked by sun.management.ManagementFactoryHelper to create the management
+     * interface for mapped buffers.
+     */
+    public static jdk.internal.jrt.BufferPool getMappedBufferPool() {
+        return new jdk.internal.jrt.BufferPool() {
+            @Override
+            public String getName() {
+                return "mapped";
+            }
+            @Override
+            public long getCount() {
+                return HostFileChannels.mappedCount();
+            }
+            @Override
+            public long getTotalCapacity() {
+                return HostFileChannels.mappedCapacity();
+            }
+            @Override
+            public long getMemoryUsed() {
+                return HostFileChannels.mappedCapacity();
+            }
+        };
+    }
+
+    /**
+     * Invoked by sun.management.ManagementFactoryHelper to create the management
+     * interface for sync mapped buffers.
+     */
+    public static jdk.internal.jrt.BufferPool getSyncMappedBufferPool() {
+        return new jdk.internal.jrt.BufferPool() {
+            @Override
+            public String getName() {
+                return "mapped - 'non-volatile memory'";
+            }
+            @Override
+            public long getCount() {
+                return 0L;
+            }
+            @Override
+            public long getTotalCapacity() {
+                return 0L;
+            }
+            @Override
+            public long getMemoryUsed() {
+                return 0L;
+            }
+        };
     }
 }

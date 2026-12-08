@@ -1069,23 +1069,37 @@
             (.put (.-ctors k) (:desc m) mt)
             (.put (.-methods k) (str (:name m) (:desc m)) mt)))))))
 
+(defn- world-implements?
+  "Does class c of the world (a class's nearest superclass that is not interpreted) have a method
+  of key (name and descriptor) that is not abstract: Object's hashCode for an interface's
+  redeclared int hashCode()?"
+  [^Class c ^String key]
+  (let [i (.indexOf key "(")
+        rm (when (and c (pos? i)) (find-method c (subs key 0 i) (subs key i)))]
+    (boolean (and rm (not (java.lang.reflect.Modifier/isAbstract (.getModifiers rm)))))))
+
 (defn- vtable!
   "The virtual methods of k: its superclass's, its interfaces' defaults (when nothing else
-  gives them), then its own non-static, non-private methods."
+  gives them), then its own non-static, non-private methods. An interface's abstract method
+  that k's nearest superclass of the world implements is not k's (JLS 8.4.8: the class's
+  inherited method implements it; java-tail-1129, SerializableObjectMethods' I2, which
+  redeclares Object's hashCode, t06256): a call reaches the world's method by reflection."
   [^arbace.lang.Compiler$CF$Klass k]
-  (let [vt (.-vtable k)]
+  (let [vt (.-vtable k)
+        wc (when-not (.-iface k) (or (.worldSuper k) Object))]
     (when-let [sk (.-sup k)] (.putAll vt (.-vtable sk)))
     (doseq [^arbace.lang.Compiler$CF$Klass i (.-ifaces k)
             [key ^arbace.lang.Compiler$CF$Meth m] (.-vtable i)]
       (let [^arbace.lang.Compiler$CF$Meth old (.get vt key)]
-        (when (or (nil? old)
-                  (has? (.-flags old) ACC_ABSTRACT)
-                  ;; an interface's default inherited through the superclass that a more
-                  ;; specific interface of this class overrides (JLS 8.4.8, 9.4.1.3: B extends A
-                  ;; implements I2, A implements I1, I2 extends I1: I2.m; JC4b)
-                  (and (.-iface (.-k old)) (not (has? (.-flags m) ACC_ABSTRACT))
-                       (not (identical? (.-k old) (.-k m)))
-                       (.isSubclassOf (.-k m) (.-k old))))
+        (when (and (or (nil? old)
+                       (has? (.-flags old) ACC_ABSTRACT)
+                       ;; an interface's default inherited through the superclass that a more
+                       ;; specific interface of this class overrides (JLS 8.4.8, 9.4.1.3: B extends A
+                       ;; implements I2, A implements I1, I2 extends I1: I2.m; JC4b)
+                       (and (.-iface (.-k old)) (not (has? (.-flags m) ACC_ABSTRACT))
+                            (not (identical? (.-k old) (.-k m)))
+                            (.isSubclassOf (.-k m) (.-k old))))
+                   (not (and (nil? old) (has? (.-flags m) ACC_ABSTRACT) (world-implements? wc key))))
           (.put vt key m))))
     (doseq [[key ^arbace.lang.Compiler$CF$Meth m] (.-methods k)]
       (when-not (has? (.-flags m) (bit-or ACC_STATIC ACC_PRIVATE))
@@ -1768,6 +1782,19 @@
                (not (some #(and (= "serialVersionUID" (:name %)) (has? (:flags %) ACC_STATIC)) (:fields d))))
       (.setSerialUID (host) k (long (suid/default-suid n))))))
 
+(defn permitted
+  "JBS54 (a) (doc/go/JAVA-BASE-SURVEY.md): the permitted subclasses of class n of the compilation (internal names; order
+  its classes in definition order) when it is sealed, as javac's PermittedSubclasses attribute names them, else nil: a
+  class its forms declare sealed, its permits clause's classes (the forms' :permits), or with none its direct subtypes
+  the compilation declares (javac infers those of its compilation unit) in definition order; an enum with a constant's
+  class body (JLS 8.9: implicitly sealed), those classes. As j2g's (arbace.j2g.out/permits), which sees the world."
+  [n order]
+  (let [d (a/decl n)
+        direct? (fn [c] (let [cd (a/decl c)] (or (= n (:super cd)) (some #{n} (:interfaces cd)))))
+        bodies (when (= :enum (:kind d)) (seq (filter #(and (:enum-body (a/decl %)) (direct? %)) order)))]
+    (when (or (:sealed (:meta d)) bodies)
+      (vec (or (seq (:permits d)) bodies (filter direct? order))))))
+
 (defn define!
   "Compiles Java forms (each the rest of a defclass form) in namespace ns as one compilation,
   the sibling Java forms entered as declarations, into interpreted classes. Returns [[dotted-name
@@ -1817,6 +1844,14 @@
                   :let [o (ks (:outer d))]
                   :when (and o (.-cls ^arbace.lang.Compiler$CF$Klass o))]
             (.outer (host) (ks n) (.-cls ^arbace.lang.Compiler$CF$Klass o) (str (:simple d))))
+          ;; JBS54 (a): the sealed classes' permitted subclasses, by binary name (jrt finds them at each
+          ;; Class.getPermittedSubclasses: one a later compilation defines too, as the JVM loads it then)
+          (doseq [n sorted
+                  :let [^arbace.lang.Compiler$CF$Klass k (ks n)]
+                  :when (.-cls k)
+                  :let [ps (permitted n order)]
+                  :when ps]
+            (.permits (host) k (into-array String (map #(str/replace % "/" ".") ps))))
           ;; the classes' RUNTIME-visible annotations (F14), jrt's to decode on first use
           (doseq [n sorted
                   :let [^arbace.lang.Compiler$CF$Klass k (ks n)]

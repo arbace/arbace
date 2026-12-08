@@ -17,14 +17,32 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bubblewrap cabal \
-  cargo chez-scheme chrony clang clojure cloud-init coreutils cpio cups-dev dhcpcd diffutils \
-  doas dosfstools e2fsprogs-extra fastfetch findutils fontconfig-dev gcc-cross-embedded gdb \
-  github-cli go grep grub-efi happy hdparm htop hyperfine joker linux-virt maven mosh mount \
-  newlib nvme-cli ocaml5-compiler-libs openjdk25-src openssh openssh-server-pam perf pigz procps proot py3-pip \
-  qemu-aarch64 qemu-guest-agent qemu-system-aarch64 reptyr rsync sed strace tmux tree ugrep vim \
-  wget zellij zip
+apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bison bubblewrap cabal \
+  cargo chez-scheme chibi-scheme chrony clang clojure cloud-init coreutils cpio cups-dev dhcpcd \
+  diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex \
+  fontconfig-dev gcc-cross-embedded gdb github-cli go grep grub-efi happy hdparm htop hyperfine \
+  icu-data-en ifupdown-ng joker linux-virt lld23=23.1.5-r0 llvm23 llvm23-test-utils maven mkinitfs \
+  mosh mount newlib nodejs nvme-cli ocaml5-compiler-libs openjdk25-jdk openssh \
+  openssh-client-default openssh-server-pam perf pigz procps proot py3-pip qemu-aarch64 \
+  qemu-guest-agent qemu-system-aarch64 reptyr rsync sed strace tmux tree ugrep util-linux-misc vim \
+  wabt wasmtime wget zellij zip
 ```
+
+`util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
+612-1 (b): its runs capped at `JAVA_CHECK_INTERP_CPUS` processors by their CPU affinity; the level refuses to run uncapped
+without taskset), so the line above holds 68.
+
+`bison`, `elfutils-dev` and `flex` were installed on 2026-12-07 for kernel-demo's reference kernel build (Linux 7.3.8's
+Kbuild: kconfig's parser, objtool's libelf; doc/KERNEL-DEMO-SURVEY.md, KDS3), and added to this line by the user's decision of the
+same day, so the line above holds 71. The same day the user decided to match the line to the host ("Match the host"): it gains the eight
+packages installed since without a place on it, chibi-scheme (Scheme's oracle tier, below), ffmpeg (the user's, below),
+lld23 at 23.1.5-r0 and llvm23 with llvm23-test-utils (the LLVM, C++ and assembly crops' oracle tiers, below), nodejs,
+wabt and wasmtime (WebAssembly's oracle tier, doc/wasm/WASM-SURVEY.md), and loses openjdk25-src, no longer installed.
+Without openjdk25-src's dependencies the line's closure no longer holds a provider of six names that have several
+(`/bin/sh`, `icu-data`, `ifupdown-any`, `initramfs-generator`, `java-jdk`, `openssh-client`), so the user put the
+installed ones in world (`apk add busybox-binsh icu-data-en ifupdown-ng mkinitfs openjdk25-jdk openssh-client-default`, all six
+installed already, by the rule `check` holds, below). busybox-binsh is then implied by the line's other names, so the line names
+the five others and holds 83; `check` confirms it (world 103 entries, the closure with `install_if` the 661 installed).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -34,7 +52,8 @@ like. apk adds those on its own when what they name is present.
 Packages installed on the host after 2026-10-12 for the user's own use are outside Arbace's set
 and not in the line above: ffmpeg, installed to watch the user's screen recording about Moshi
 (the touch terminal, [IOS-REPL-SURVEY.md](IOS-REPL-SURVEY.md)), and kept by the user's choice
-(2026-10-16). With it world holds 85, `bin/alpine-env world` derives a line of 68 (the 67 and
+(2026-10-16). (Since 2026-12-07 the line above names it too, by the user's decision to match the line to the host:
+ffmpeg was installed to capture images from a short video the user recorded of the Moshi app's interface on the phone.) With it world holds 85, `bin/alpine-env world` derives a line of 68 (the 67 and
 ffmpeg), and 636 packages are installed; `check` confirms that line.
 
 `bin/alpine-env` derives and checks it:
@@ -70,14 +89,15 @@ scripts and has not yet been tried on a fresh host.
 | Need | Packages |
 |---|---|
 | The scripts | `bash coreutils findutils grep sed diffutils tar xz unzip` (flock, setsid, awk, bc, timeout and `time -v` from busybox; `unzip -Z1` needs Info-ZIP's `unzip`, the package) |
+| Java's interp level's CPU cap (`bin/java-check`, `JAVA_CHECK_INTERP_CPUS`, 612-1 (b); Alpine's busybox has no taskset applet) | `util-linux-misc` (taskset) |
 | The gate's audit (`bin/gate --audit`, and `--clean`, whose every step runs under it; GT4, GT7: `strace -f --seccomp-bpf`, `bin/lib/gate-run.bash`) | `strace` |
 | Helpers in some scripts (`alpine-env`, `arbace-go`'s REPL check, `box-arm64-vm`, `box-smoke`, `box-suite`, `goi`, `net-check`, `tamago-vendor`, `toolchain-vendor`, `gate-tests`' `test/java/timeouts-test.bash`) | `python3` |
 | Sources, Clojure's suite's jars from Maven Central, the arm64 VM's netboot | `git curl ca-certificates` |
 | The REPL's line editing (the executable runs its interactive REPL under it, doc/go/EXEC-NOTES.md; checked by `bin/arbace-go --smoke` and `bin/box-smoke`; optional) | `rlwrap` |
 | arm64 executables run on amd64 (`bin/arbace-go`, `bin/jrt`, `bin/j2g-evalproof`, `bin/j2g-check`, `bin/clojure-tests`, `bin/net-check`, `bin/build-go test`, `bin/repr-go check`); amd64 hosts only | `qemu-aarch64` |
 | The arm64 box's checks (`bin/box-arm64-vm`) | `qemu-system-aarch64 openssh-client` |
-| jrt-convert's generator JDK, and the boot JDK for jdk26u | `openjdk25-jdk` (on this host by `clojure` and `maven`, which depend on the virtual `java-jdk`: apk takes the provider of highest priority, openjdk25 today, so a newer JDK package would be taken instead; name `openjdk25-jdk`, as the line below does; `openjdk25-src` depends on the JRE only) |
-| Building jdk26u (headless) | `alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev` |
+| The boot JDK for jdk26u (whose build tree and image are the oracle tier's and the recorders' alone since JO3-JO4: no step outside `bin/gate --oracle` runs a JDK) | `openjdk25-jdk` (on this host by `clojure` and `maven`, which depend on the virtual `java-jdk`: apk takes the provider of highest priority, openjdk25 today, so a newer JDK package would be taken instead; name `openjdk25-jdk`, as the line below does; `openjdk25-src` depends on the JRE only) |
+| Building jdk26u (headless; its build tree the oracle tier's reference and the recorders' input, JO3-JO4) | `alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev` |
 | repr/c's oracle (`bin/repr-c host record` and `check --tokens --record` run `gcc -E`, `gcc -print-file-name=include`: gcc 15.2's answers recorded under `test/c/host` and `test/repr/c/pp-gcc.sha256`) | `gcc` (comes with `alpine-sdk`) |
 | Bootstrapping TamaGo's Go from source | `go` (Alpine's Go, used for nothing else) |
 | repr/haskell's helper `tools/hsdump` and its checks (`bin/repr-haskell`, since 2026-10-17): GHC's parser through its `ghc` library, CPP through GHC's driver; the interface level (`roundtrip --iface`, since R2): `ghc --make`, `ghc --show-iface`, `hsc2hs`; R6 (2026-10-18): `hsc2hs` run by the helper, GHC's `unlit` through its driver | `ghc` (9.14.1, pinned by `tools/hsdump/GHC_VERSION` and checked; on this host by `cabal`; its CPP and `hsc2hs` run `cc` from `gcc`, a dependency of `ghc`; `hsc2hs` and `unlit` ship in `ghc`) |
@@ -104,7 +124,7 @@ As one line:
 ```sh
 apk add bash coreutils findutils grep sed diffutils tar xz unzip python3 git curl \
   ca-certificates strace rlwrap qemu-aarch64 qemu-system-aarch64 openssh-client openjdk25-jdk \
-  alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev go
+  alpine-sdk autoconf zip alsa-lib-dev cups-dev fontconfig-dev go util-linux-misc
 ```
 
 The crops' checks, until their branches merge, add:
@@ -149,6 +169,16 @@ These are built or fetched once, and pinned where Arbace depends on their bytes:
     (`bin/j2g-edge`), the fixtures' forms and the data generators.
   - Its sources are repr/java's input (`bin/jrt-convert update`). Since S1, the build itself reads
     `jdk/`, not the checkout.
+  - Since JO1 (doc/JDK-OPTIONAL-SURVEY.md, 2026-12-02) the tools need not find its sources and tests here: the resolver
+    `bin/lib/jdk26u.bash` takes `$JDK`, else `/root/jdk26u` when its HEAD is the pinned commit, else the tree `bin/jdk26u fetch`
+    fetched (one shallow `git fetch --depth 1` of the commit from GitHub, about 150 MB down, 714 MB of files) into the main
+    checkout's `.tmp/jdk26u/COMMIT`, checked by its commit and tree id `6620560f9141cd8d5f42152b03fa7232d720fc76`
+    (`bin/jdk26u check`). The build tree, the image and the boot JDK stay the oracle tier's and the recorders'.
+  - Since JO3-JO4 (2026-12-02, doc/JDK-OPTIONAL-SURVEY.md, "As built: JO3, JO4"; JDO5 (a), JDO6 (a), JDO7 (a)) its build tree
+    and image are the oracle tier's and the recorders' alone: `javac-verify` reads records of the build tree
+    (`jdk/javac/generated.sha256`, `jdk/javac/platform-gensrc.edn`), `gate-tests` runs on a fabricated JDK, `bin/gate --pins`
+    checks the JDK and the frozen jar only with `--oracle`, and the oracle tier's steps are absent where no JDK (`:jdk`) or no
+    tree (`:jdk26u`) is found. A host without the build, the image or `openjdk25-jdk` runs every tier but the oracle's.
 - **TamaGo's Go**, go1.27.1 (https://github.com/usbarmory/tamago-go, VERSION 2026-08-28), in
   `/root/tamago-go` (`ARBACE_GOROOT`).
   - It builds everything Go: the executables, the box (its monitor, its guests and their tests),

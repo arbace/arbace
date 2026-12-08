@@ -7,7 +7,8 @@
   prints pass / by design / deferred per cell. A class of :kind :na (not applicable: the case is no
   program of the level, as Go's invalid programs at the AOT level, which have no forms to print) is
   reported beside the cell and left out of its denominator; :budget (over the check's time budget,
-  test/goi/timeouts.txt) is counted in it and reported beside it. A non-pass no class takes, or of a result its cell
+  test/goi/timeouts.txt) is reported beside it, and is outside completeness's denominator as bin/crops-score computes it
+  (crops.score's pass / (pass + design + deferred + pending); RVS110 (a), the user, 2026-12-07). A non-pass no class takes, or of a result its cell
   refuses (:refuse; Go's: a fail or an error, whatever the classes, as goi's judge), a class's :kind neither
   :design, :deferred, :na nor :budget (nor mapped by the cell's :kind-map), or a reference missing fails the
   verb, and so does a file a source names gone (but the :file of a source with :until, a check
@@ -497,20 +498,29 @@
         :rows (or (some (fn [c] (when (some #{id} (:ids c)) (:id c))) classes)
                   (some (fn [c] (when (some #(re-find % (str reason)) (:match c)) (:id c))) classes))
         :arm64 (some (fn [c] (when (and (or (nil? (:level c)) (= (:level c) level) (and (set? (:level c)) ((:level c) level)))
-                                        (or (some #(re-find % (str reason)) (:match c)) (some #{id} (:ids c))))
+                                        (or (some #(re-find % (str reason)) (:match c)) (some #{id} (:ids c))
+                                            ;; riscv64's encode classes (RV9) also name rows by a regexp over the ID
+                                            (some #(re-find % (str id)) (:id-match c))))
                                (:id c)))
                      classes))
       ::unclassed))
 
+(declare read-forms)
+
 (defmethod read-source :asm-rows [src]
   ;; rows [ID RESULT REASON] (bin/repr-asm roundtrip's, object-check's, run-check's, x86i-check's and x86i-decode-check's records;
   ;; :include selects a prefix of the ids): :class-of :result, a non-pass's RESULT is its class (the object, run and x86i judges record
-  ;; it: test/asm/object_judge.ae, x86i_judge.ae); :class-of :reason, the class the round trip's judge finds from REASON in :classes
-  (let [rows (vec (filter #(selected? src (str (first %))) (read-edn (:file src))))
+  ;; it: test/asm/object_judge.ae, x86i_judge.ae); :class-of :reason, the class the round trip's judge finds from REASON in :classes;
+  ;; :class-of :third (RV9: the riscv64 torture packs' records), rows [ID :pass ...] or [ID :fail CLASS REASON], the class the judge
+  ;; recorded; :rows-key K, the rows are the record's (a map's) K; :forms true, the rows are the file's forms, one a line (no vector)
+  (let [x (if (:forms src) (read-forms (:file src)) (read-edn (:file src)))
+        third? (= :third (:class-of src))
+        rows (vec (filter #(selected? src (str (first %))) (if-let [k (:rows-key src)] (get x k) x)))
+        rows (if third? (mapv (fn [[id r c why]] (if (= :pass r) [id :pass ""] [id c (str (name r) ": " why)])) rows) rows)
         classes (classes-of (:classes src))]
     {:pass (count (filter #(= :pass (second %)) rows)) :ids (mapv first rows) :selected (count rows)
      :entries (vec (for [[id r why] rows :when (not= :pass r)]
-                     (assoc (entry id r why) :class-id (if (= :result (:class-of src)) r (asm-class :rows classes (str id) nil why)))))
+                     (assoc (entry id r why) :class-id (if (#{:result :third} (:class-of src)) r (asm-class :rows classes (str id) nil why)))))
      :detail (str (count rows) " rows of " (:file src))}))
 
 (defmethod read-source :asm-counts [src]
@@ -526,6 +536,8 @@
                      (assoc (entry id c (str k " " (name c)) k) :class-id c)))
      :results-problems (vec (for [[id m] rows :when (not= (:stated m) (+ (:met m) (sum-by m)))]
                               (str (:name src) ": " id " states " (:stated m) ", met " (:met m) " and classed " (sum-by m))))
+     ;; (RVS107 (a): a record that names its unmet cases, {FILE {:stated N :unmet {CLASS [ID ...]}}}, for :own-elsewhere-cases)
+     :case-ids (into {} (for [[id m] rows :when (:unmet m)] [id (select-keys m [:stated :unmet])]))
      :detail (str (count rows) " files, " (format "%,d" (long (reduce + 0 (map (comp :stated second) rows)))) " stated in " (:file src))}))
 
 (defmethod read-source :asm-arm64 [src]
@@ -544,6 +556,16 @@
      :results-problems (when (not= (- lines pass) (count np))
                          [(str (:name src) ": " (- lines pass) " lines of " (:file src) " do not pass at " lvl ", " (count np) " non-passes listed")])
      :detail (str (count files) " files, " (format "%,d" (long lines)) " lines at the level " (name lvl))}))
+
+(defmethod read-source :rv64i-fp [src]
+  ;; RV9: bin/rv64i fp-check's record ({:vectors N :met N ...}, test/asm/rv64i-fp/results.edn, written only from a run with no
+  ;; fault): each vector of fpref's (Arbace's own exact reference) a case, met when go/arbace/rv64i's function gives its result and
+  ;; flags; the record names no vector that is not met, so :met must be :vectors
+  (let [r (read-edn (:file src))]
+    {:pass (:met r) :selected 1 :entries []
+     :results-problems (when (not= (:met r) (:vectors r))
+                         [(str (:name src) ": " (:file src) " meets " (:met r) " of its " (:vectors r) " vectors")])
+     :detail (str (format "%,d" (long (:vectors r))) " vectors over " (count (:ops r)) " operations at the seed " (:seed r) " in " (:file src))}))
 
 ;; the cases a source must have (report 021's finding 1: a shrunk record is a valid record)
 
@@ -717,6 +739,53 @@
          (:pass r) (update :pass + (count picked))
          (:rows r) (update :rows #(reduce (fn [m id] (assoc m id :pass)) % (keys picked))))
        (vec (remove #(contains? picked (:id %)) es))])
+    [r es]))
+
+(defn own-elsewhere-case-pick
+  "RVS107 (a) (the user, 2026-12-07; CR1 (a)'s rule by case): of the classed entries ES of an :asm-counts source (one a file and
+  class, :n its cases), the cases that pass by another check's verdict on the same case: each entry of a class marked :elsewhere
+  (the bytes cannot pass it: a fixup's, a `.insn`'s, a specifier's text), its cases IDS-OF's [FILE] {:stated N :unmet {CLASS
+  [ID ...]}} name, each passing where OTHER (the other check's record, {FILE {:stated N :unmet {CLASS [ID ...]}}}) states the
+  same number of cases for the file and leaves the id unmet in no class. {:picked {[FILE CLASS] [ID ...]} :problems [...]}: a
+  file whose two records differ in what they state, or whose classed entry names other than its ids' count, is a problem and
+  passes none."
+  [es ids-of other]
+  (reduce
+   (fn [acc e]
+     (let [f (:id e) cid (:id (:class e)) mine (get ids-of f) theirs (get other f)
+           ids (get-in mine [:unmet cid])
+           left (set (mapcat val (:unmet theirs)))]
+       (cond
+         (not (:elsewhere (:class e))) acc
+         (nil? theirs) (update acc :problems conj (str f ": not in the other check's record"))
+         (not= (:stated mine) (:stated theirs))
+         (update acc :problems conj (str f ": " (:stated mine) " cases stated, the other check's record " (:stated theirs)))
+         (not= (count ids) (:n e)) (update acc :problems conj (str f ": " (:n e) " " (name cid) " cases, " (count ids) " ids"))
+         :else (let [p (vec (remove left ids))]
+                 (if (seq p) (assoc-in acc [:picked [f cid]] p) acc)))))
+   {:picked {} :problems []} es))
+
+(defn- own-elsewhere-cases
+  "A source's :own-elsewhere-cases {:file F :what W :id-prefix P} (RVS107 (a)): its classed entries of a class marked :elsewhere less
+  the cases F's record passes (own-elsewhere-case-pick; F's file FILE is the source's P FILE), counted in :pass; [R ES]. F not
+  there: a problem (missing-files)."
+  [src r es]
+  (if-let [{:keys [file what id-prefix]} (:own-elsewhere-cases src)]
+    (if-not (exists? file)
+      [r es]
+      (let [other (into {} (for [[id m] (read-edn file)] [(str id-prefix id) m]))
+            {:keys [picked problems]} (own-elsewhere-case-pick es (:case-ids r) other)
+            n (reduce + 0 (map count (vals picked)))
+            es (vec (keep (fn [e] (let [k (count (get picked [(:id e) (:id (:class e))]))]
+                                    (cond (zero? k) e (< k (:n e)) (assoc e :n (- (:n e) k)) :else nil)))
+                          es))]
+        [(-> r
+             (update :pass + n)
+             (update :results-problems (fnil into []) (for [p problems] (str (:name src) ": " p)))
+             (update :detail #(str % (when % "; ") n " cases of the classes "
+                                   (str/join ", " (sort (distinct (map (comp name second) (keys picked)))))
+                                   " pass by " what " on the same case (RVS107 (a), CR1 (a)'s rule: " file ")")))
+         es]))
     [r es]))
 
 (defn other-level-record
@@ -939,7 +1008,8 @@
         (classify classes e))))
 
 (defn- kind-of [cell c]
-  (let [k (:kind c)]
+  ;; RV9: a class of :status alone (riscv64's encode classes and the torture packs' classes, test/goi/divergences.edn's older key)
+  (let [k (or (:kind c) (:status c))]
     (if (#{:design :deferred :na :budget} k) k (get (:kind-map cell) k))))
 
 (defn- per-file
@@ -972,7 +1042,8 @@
           (when-let [l (get-in src [:own-for :list])] (when-not (exists? l) [l]))
           ;; the user, 2026-11-22: an :own-verdict's expectations, an :own-elsewhere's records
           (when-let [f (get-in src [:own-verdict :file])] (when-not (exists? f) [f]))
-          (for [{:keys [file]} (get-in src [:own-elsewhere :records]) :when (not (exists? file))] file)))
+          (for [{:keys [file]} (get-in src [:own-elsewhere :records]) :when (not (exists? file))] file)
+          (when-let [f (get-in src [:own-elsewhere-cases :file])] (when-not (exists? f) [f]))))
 
 (defn- own-for
   "CP262 (b) (doc/cpp/CPP-SURVEY.md, \"As built: cpp-props\"): a source's :own-for {:file RECORD :list LIST :judge NAME}: the
@@ -1084,6 +1155,8 @@
             es (for [e (:entries r)] (let [c (classify-entry classes e)] (assoc e :class c :kind (when c (kind-of cell c)))))
             ;; (CR1 (a), the user 2026-11-22: a file known where the reference is wrong that passes by its own verdict elsewhere)
             [r es] (own-elsewhere src r es)
+            ;; (RVS107 (a), the user 2026-12-07: riscv64's decode-check enc cases the bytes cannot pass, by the print level's verdict)
+            [r es] (own-elsewhere-cases src r es)
             ;; burst 2026-11-23 (528-8 (a)'s rule): a classed light-level case the compiled level passes
             [r es] (other-level src r es)
             ;; :per-file (the token check's three sections, queue 122 finding 4): a file the known file lists at several levels
@@ -1162,7 +1235,7 @@
     (str "no check yet" (when (:until c) (str " (" (:until c) ")")))
     (str (n (:pass c)) (when (:pass-partial c) "+") " / " (n (:design c)) " / " (n (:deferred c))
          (when (pos? (:pending c)) (str " (" (n (:pending c)) " pending)"))
-         (when (pos? (:budget c)) (str " (" (n (:budget c)) " over budget, in the denominator)"))
+         (when (pos? (:budget c)) (str " (" (n (:budget c)) " over budget, outside completeness's denominator)"))
          (when (pos? (:na c)) (str " (" (n (:na c)) " n/a, not in the denominator)")))))
 
 (defn- print-source [s entries?]

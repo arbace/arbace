@@ -1,0 +1,65 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/sasl/SaslOutputStream.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap.sasl)
+
+(import '(java.io FilterOutputStream IOException OutputStream)
+        '(javax.security.sasl Sasl SaslClient SaslException))
+
+(defclass SaslOutputStream
+  :extends FilterOutputStream
+
+  (field ^:private ^:static ^:final ^boolean debug false)
+
+  (field ^:private ^byte/1 lenBuf (new byte/1 4))
+
+  (field ^:private ^int rawSendSize 65536)
+
+  (field ^:private ^SaslClient sc)
+
+  (constructor :throws [SaslException] [this ^SaslClient sc ^OutputStream out]
+    (super. out)
+    (set! (.-sc this) sc)
+    (when debug (.println System/err (java-str "SaslOutputStream: " out)))
+    (let [str (cast String (.getNegotiatedProperty sc Sasl/RAW_SEND_SIZE))]
+      (when (some? str)
+        (try
+          (set! rawSendSize (Integer/parseInt str))
+          (catch NumberFormatException e
+            (throw (SaslException.
+                     (java-str (java-str Sasl/RAW_SEND_SIZE " property must be numeric string: ")
+                               str))))))))
+
+  (method ^:public write :throws [IOException] ^void [this ^int b]
+    (let [buffer (new byte/1 1)] (aset buffer 0 (unchecked-byte b)) (.write this buffer 0 1)))
+
+  (method ^:public write :throws [IOException] ^void [this ^byte/1 buffer ^int offset ^int total]
+    (let [^:mutable ^int count 0
+          ^:mutable ^byte/1 wrappedToken nil]
+      (when debug (.println System/err (java-str "Total size: " total)))
+      (loop [^int i 0]
+        (when (< i total)
+          (set! count
+                (if (< (unchecked-subtract-int total i) rawSendSize)
+                    (unchecked-subtract-int total i)
+                    rawSendSize))
+          (set! wrappedToken (.wrap sc buffer (unchecked-add-int offset i) count))
+          (SaslOutputStream/intToNetworkByteOrder (alength wrappedToken) lenBuf 0 4)
+          (when debug (.println System/err (java-str "sending size: " (alength wrappedToken))))
+          (.write (.-out this) lenBuf 0 4)
+          (.write (.-out this) wrappedToken 0 (alength wrappedToken))
+          (recur (unchecked-add-int i rawSendSize))))))
+
+  (method ^:public close :throws [IOException] ^void [this]
+    (let [^:mutable ^SaslException save nil]
+      (try (.dispose sc) (catch SaslException e (set! save e)))
+      (.close super)
+      (when (some? save) (throw save))))
+
+  (method ^:private ^:static intToNetworkByteOrder ^void [^:mutable ^int num ^byte/1 buf ^int start
+                                                          ^int count]
+    (when (> count 4) (throw (IllegalArgumentException. "Cannot handle more than 4 bytes")))
+    (loop [^int i (unchecked-subtract-int count 1)]
+      (when (>= i 0)
+        (aset buf (unchecked-add-int start i) (unchecked-byte (bit-and-int num 0xff)))
+        (set! num (unsigned-bit-shift-right-int num 8))
+        (recur (unchecked-dec-int i))))))

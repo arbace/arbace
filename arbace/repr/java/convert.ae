@@ -120,6 +120,22 @@
       (symbol "arbace.core" n)
       s)))
 
+(def unreadable-names
+  "Java identifiers that Clojure reads as literals, not symbols: of them only nil is a legal Java
+  identifier (true and false are Java's literals too)."
+  #{"nil" "true" "false"})
+
+(defn readable-type-name
+  "The symbol of a class or type variable named `n` (`what`), refused when the reader would read it as a
+  literal (a class or type variable named nil): its name is the class files' (the class's, a Signature's),
+  and the forms and their consumers (arbace.classes, j2g) know types by their symbols, so no renaming of
+  the converter's alone keeps it; none is written rather than forms the reader rejects."
+  [^String n what]
+  (if (unreadable-names n)
+    (throw (ex-info (str "repr/java: a " what " named " n ": a type so named has no Java forms (the reader reads " n
+                         " as a literal)") {:name n :what what}))
+    (symbol n)))
+
 (defn- shadow-set [env]
   (into (set (keys (:scope env))) (concat (:names env) (:fields env))))
 
@@ -131,7 +147,7 @@
          in-scope (get (:scope env) simple)]
      (cond
        (and (identical? in-scope c) (not (str/blank? simple)))
-       (if (pos? dims) (symbol simple (str dims)) (symbol simple))
+       (let [s (readable-type-name simple "class")] (if (pos? dims) (symbol simple (str dims)) s))
        ;; a member of a local class out of its scope (Cltype7.Inclass7 after Cltype7's body):
        ;; Outer$Member, the outer named as it is here
        (and (m/local-class? c) (not (m/anonymous? c)) (some-> (m/owner c) m/class-sym?)
@@ -212,7 +228,7 @@
            (symbol? ef) (symbol (name ef) "1")
            :else (list 'array ef)))
        (m/captured? t) (type-form* env (erasure t) elem?)
-       (m/tvar? t) (symbol (m/simple-name (m/tsym t)))
+       (m/tvar? t) (readable-type-name (m/simple-name (m/tsym t)) "type variable")
        (m/wildcard? t)
        (case (m/wild-kind t)
          :unbound '?
@@ -1087,16 +1103,26 @@
           [afs _ nodes] (call-args env m (attr/constructor-type t m) (tr/f t :args) ve loose?)
           encl (when (tr/f t :encl) (coerce env (ex env (tr/f t :encl)) (erasure (attr/type-of (tr/f t :encl) :types/expr))))
           pin? (pin-needed? :ctor (current-class env) c m nodes (and ve loose?))
-          cr (class-ref env c)]
+          cr (class-ref env c)
+          ;; java-print-1129 (JFS75 (b)'s model, 538-1): the class's type arguments as the source wrote them, on the
+          ;; head: ^:diamond for new C<>(...), ^{:type-args [A B]} for new C<A, B>(...), nothing for a raw new C(...)
+          ;; (SPEC §4.3, §8.4); the printer writes them back, where javac's inference needs the source's choice
+          ;; (checkedList(new ArrayList(), String.class), raw: t05503)
+          clazz (tr/skip-parens (tr/f t :clazz))
+          targs (cond
+                  (tr/diamond? t) (do (note! :form/new-diamond) :diamond)
+                  (and (tr/is? clazz :TYPEAPPLY) (seq (tr/f clazz :arguments)))
+                  (do (note! :form/new-type-args)
+                      [:type-args (mapv #(type-form env (attr/type-of % :names/type-tree)) (tr/f clazz :arguments))]))]
       (note! :form/new)
       (r (cond
            (tr/f t :encl) (do (note! :form/qualified-new)
-                         (apply list (cond-> '.new pin? (m+ (param-tags env m))) encl cr afs))
+                         (apply list (cond-> '.new pin? (m+ (param-tags env m))) encl (m+ cr targs) afs))
            ;; a class type with type annotations: (new ^{A true} (C ^{B true} T) args)
            (type-annotated? (attr/type-of (tr/f t :clazz) :names/type-tree))
            (apply list 'new (cond-> (type-form env (attr/type-of (tr/f t :clazz) :names/type-tree)) pin? (m+ (param-tags env m))) afs)
-           pin? (apply list (m+ (member cr "new") (param-tags env m)) afs)
-           :else (apply list (if (symbol? cr) (symbol (str cr ".")) (member cr ".")) afs))
+           pin? (apply list (m+ (member cr "new") (param-tags env m) targs) afs)
+           :else (apply list (m+ (if (symbol? cr) (symbol (str cr ".")) (member cr ".")) targs) afs))
          (erasure (attr/type-of t :types/new))))))
 
 (defn- annotate-dims
@@ -1272,7 +1298,7 @@
         (when-not sym (throw (ex-info (str "no operator for " tg " " pa) {})))
         (list (h env sym) (coerce env a pa) (coerce env b (if shift? pb pb)))))))
 
-(declare has-patterns? pattern-bool cond-form pattern-binds dup-sides)
+(declare has-patterns? pattern-bool cond-form pattern-binds dup-sides local-name member-name)
 
 (defn- binary [env t]
   (let [tg (tr/tag-name t)
@@ -1706,11 +1732,10 @@
     (tr/is? p :BINDINGPATTERN)
     (let [v (tr/f p :var)
           sym (attr/sym v :binding)
-          nm (str (tr/f v :name))
-          s (symbol (if (= nm "") "_" nm))
+          s (local-name (str (tr/f v :name)))
           implicit? (or (nil? (tr/f v :vartype)) (tr/var-decl? v))]
       (note! :form/binding-pattern)
-      (swap! penv (fn [e] (-> e (assoc-in [:locals sym] s) (update :names conj nm))))
+      (swap! penv (fn [e] (-> e (assoc-in [:locals sym] s) (update :names conj (name s)))))
       (let [s (if (mutable? sym) (m+ s :mutable) s)]
         (cond
           (not implicit?) (tag s (type-form env (m/stype sym)))
@@ -2122,21 +2147,29 @@
   "Java names that would change the meaning of forms the converter writes if they were locals."
   #{})
 
-(defn- local-sym [env sym]
-  (let [n (m/sname sym)]
-    (symbol (cond (= n "") "_"
-                  (#{"nil" "true" "false"} n) (str n "_")
-                  :else n))))
+(def ^:dynamic *local-names*
+  "The names of the local variables and parameters of the compilation unit being converted:
+  heads that simplify writes are qualified when a local could shadow them."
+  #{})
+
+(defn- local-name
+  "The symbol of a local variable, parameter or pattern binding named `n` (\"\" for an unnamed one):
+  `n`, `_`, or, for a name the reader reads as a literal (a local named nil: Ghidra's
+  SleighProgramCompiler), `n` with underscores appended, the first such name no variable of the
+  compilation unit has (*local-names*), so that the renamed local shadows no other and no other
+  shadows it, and the printed Java, which declares it so, still compiles. A local's name is not in
+  the class files of -g:none (nor a parameter's, without -parameters)."
+  [^String n]
+  (symbol (cond (= n "") "_"
+                (unreadable-names n) (first (remove *local-names* (iterate #(str % "_") (str n "_"))))
+                :else n)))
+
+(defn- local-sym [env sym] (local-name (m/sname sym)))
 
 (defn- add-local [env sym s]
   (-> env
       (assoc-in [:locals sym] s)
       (update :names conj (name s))))
-
-(def ^:dynamic *local-names*
-  "The names of the local variables and parameters of the compilation unit being converted:
-  heads that simplify writes are qualified when a local could shadow them."
-  #{})
 
 (def ^:dynamic *assigned*
   "The local variables assigned somewhere in the class being converted (set by class-form)."
@@ -2730,7 +2763,10 @@
         et #(attr/type-of e :types/constant)]
     (cond
       (= "BOT" (tag-name (et))) nil
-      (enum-type? sel-type) (symbol (str (tr/tree-name e)))
+      ;; a constant named nil qualified by its enum, E/nil, as declared (member-name; javac compiles
+      ;; case E.nil as case nil)
+      (enum-type? sel-type) (let [n (str (tr/tree-name e))]
+                              (if (unreadable-names n) (member-name (m/tsym sel-type) n) (symbol n)))
       (tr/is? e :LITERAL)
       (let [x (literal env e)]
         (if (seq? (:f x)) (m/type-const (et)) (:f x)))
@@ -2915,8 +2951,26 @@
             (into [(wrap-label env t form)] (when (cn? t) (:fall ctx)))))
       [(wrap-label env t form)])))
 
+(declare switch-form-1)
+
 (defn switch-form
-  "A switch expression."
+  "A switch expression. A local declared in one statement group and used in a later one (JLS 6.3.2:
+  its scope is the rest of the switch block) is bound around the switch, as switch-stmt binds it (the
+  Ghidra demo's G4: DyldChainedPtr.removePointerTag's top8Bits, \"Bad set! target\")."
+  [env t x]
+  (let [pre (cross-case-locals t)]
+    (if (seq pre)
+      (let [[bv env'] (reduce (fn [[bv env] d]
+                                (let [[sf init env'] (binding-for env d nil)]
+                                  [(conj bv sf init) env']))
+                              [[] env] pre)]
+        (note! :switch/predeclared-local)
+        (binding [*predeclared* (into *predeclared* (map #(attr/sym % :local-decl) pre))]
+          (let [v (switch-form-1 env' t x)]
+            (r (list (h env 'let) bv (:f v)) (:t v)))))
+      (switch-form-1 env t x))))
+
+(defn- switch-form-1
   [env t _]
   (label-kw! env t "switch")
   (let [ty (erasure (attr/type-of t :types/expr))
@@ -2986,7 +3040,14 @@
         env' (if (or (seq (tr/f t :catchers)) (tr/f t :finalizer))
                (update env' :guarded (fnil into #{}) (vals (:locals env)))
                env')
-        body (stmts env' ctx' (tr/f (tr/f t :body) :stats))
+        stats (tr/f (tr/f t :body) :stats)
+        body (stmts env' ctx' stats)
+        ;; java-small-1128 (TwrNullTests, t05980): a try-with-resources whose body is only a `return;` the context
+        ;; elides keeps it: javac compiles an empty body without the body's exception handler, a return's body with it
+        body (if (and (seq resources) (empty? body) (= 1 (count stats))
+                      (tr/is? (first stats) :RETURN) (nil? (tr/f (first stats) :expr)))
+               (do (note! :form/return) [(list (h env 'return))])
+               body)
         body (if (seq resources)
                (do (note! :form/with-resources)
                    [(apply list (h env 'with-resources) rbinds body)])
@@ -3133,7 +3194,7 @@
   (when (seq tps)
     (note! :form/type-params)
     (vec (for [tp tps]
-           (let [nm (symbol (str (tr/f tp :name)))
+           (let [nm (readable-type-name (str (tr/f tp :name)) "type variable")
                  nm (apply m+ nm (annotation-items env (tr/f tp :annotations)))
                  bounds (tr/f tp :bounds)]
              (if (empty? bounds)
@@ -3187,15 +3248,19 @@
              (or (neg? p) (>= p (count *text*)) (not= \s (.charAt ^String *text* p))))))))
 
 (defn- param-forms
-  "[params-vector env'] for method tree `md`."
+  "[params-vector env'] for method tree `md`. The parameters of a record's explicit canonical
+  constructor (javac's RECORD flag on the constructor) are named as its components (JLS 8.10.4: the
+  same names), member-name's R/nil for one named nil, as a compact constructor's locals are; other
+  parameters so named are renamed (local-sym)."
   [env md omit-object?]
   (let [m (attr/sym md :method-decl)
         varargs? (m/has-flag? m d/VARARGS)
+        canonical? (and (= "<init>" (str (tr/f md :name))) (m/has-flag? m d/RECORD))
         ps (vec (tr/f md :params))
         n (count ps)]
     (reduce (fn [[pv env] [i d]]
               (let [sym (attr/sym d :param)
-                    s (local-sym env sym)
+                    s (if canonical? (member-name (m/owner m) (m/sname sym)) (local-sym env sym))
                     pt (m/stype sym)
                     sf (apply m+ s (concat (when (m/has-flag? sym d/FINAL) [:final])
                                            (when (and (mutable? sym) (not (m/has-flag? sym d/FINAL))) [:mutable])
@@ -3207,10 +3272,6 @@
                 (when (and (mutable? sym) (not (m/has-flag? sym d/FINAL))) (note! :form/mutable-param))
                 [pv (add-local env sym s)]))
             [[] env] (map-indexed vector ps))))
-
-(def unreadable-names
-  "Java identifiers that Clojure reads as literals, not symbols."
-  #{"nil" "true" "false"})
 
 (defn- member-name
   "The symbol naming a declared member: its Java name, or, for a name that reads as a Clojure
@@ -3271,7 +3332,7 @@
                             :loops () :yield-type nil)
                (not static?) (update :names conj (name recv)))
         compact-env (if compact?
-                      (reduce (fn [e p] (add-local e p (symbol (m/sname p)))) env' (m/param-syms m))
+                      (reduce (fn [e p] (add-local e p (member-name c (m/sname p)))) env' (m/param-syms m))
                       env')
         body (when-let [b (tr/f md :body)]
                (let [ss (vec (tr/f b :stats))
@@ -3375,7 +3436,7 @@
         kind-kw ({"INTERFACE" :interface "ENUM" :enum "RECORD" :record "ANNOTATION_TYPE" :annotation} k)
         mods (concat (modifier-items env cd :drop (when (#{"INTERFACE" "ANNOTATION_TYPE"} k) [:abstract]))
                      [(deprecated-item c (tr/f cd :mods))] [kind-kw])
-        nm (apply m+ (symbol (str (tr/f cd :name))) mods)
+        nm (apply m+ (readable-type-name (str (tr/f cd :name)) "class") mods)
         ;; the supertypes are Java's names outside the class's body, the analysis resolves them
         ;; with its member classes in scope: a reference whose name a member class claims
         ;; (class Y extends AX.Z { class AX ... }) is written by its binary name (JCS65 (a))
@@ -3390,7 +3451,9 @@
                 (vec (for [d (tr/f cd :defs)
                            :when (and (tr/is? d :VARDEF)
                                       (m/has-flag? (attr/sym d :field-decl) d/RECORD))]
-                       (apply m+ (symbol (str (tr/f d :name)))
+                       ;; a component named nil as a member so named, R/nil (member-name), which the
+                       ;; compact constructor's locals are too
+                       (apply m+ (member-name c (str (tr/f d :name)))
                               (concat (annotation-items env (tr/f (tr/f d :mods) :annotations))
                                       [(binding [*skip-anns* (mods-type-anns (tr/f d :mods))]
                                          (decl-tag env (m/stype (attr/sym d :field-decl)) true))])))))

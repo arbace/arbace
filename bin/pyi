@@ -94,7 +94,9 @@
 #                                  (test/python/check-lib-test-linux-amd64.edn, PYI_CHECK_RECORD) passes that does not pass now a
 #                                  regression, "   failing: ID" a line each; the negative controls (test/python/controls.edn);
 #                                  --only FILE: MODULE or MODULE/TEST-ID lines (the gate's rotation's lists); --record writes the
-#                                  record (the main host's); --judge DIR judged again, nothing run; RUN/results.tsv the rows
+#                                  record (the main host's); --judge DIR judged again, nothing run; RUN/results.tsv the rows;
+#                                  py-footprint-1127: the drivers' children (sys.executable) by the compiled launcher (bin/pyi
+#                                  launcher), as --aot's; PYI_CHILD_LAUNCHER=0: by pyi on the tools' host (tools/pyi/python3)
 #   bin/pyi runner [VERB ARGS...]  queue 234: tools/pyi/libtest_all.py compiled by pyi's AOT (kept by the runtime's key, the
 #                                  generator's and the script's digests), its path; with VERB, that verb run by it (owned,
 #                                  run, controls, table: the check's; PYI_RUNNER=python3 or pyi another runner)
@@ -332,7 +334,28 @@ runtime_clib_from_source() {
      || ! git -C "$root" diff --quiet "$commit" -- go/arbace/clib.ae go/arbace/clib; then clib=1; fi
   if [ -n "$clib" ]; then out=arbace/clib,arbace/pyctypes
   elif [ -n "$set" ] || ! git -C "$root" diff --quiet "$commit" -- go/arbace/pyctypes.ae go/arbace/pyctypes; then out=arbace/pyctypes; fi
+  # py-speed-1126: the glue of _bz2, _lzma and _zstd, listed too when EXE lists arbace/pybz2: from source with clib or py, or
+  # when its own forms differ from EXE's commit (an interpreted py registers no compiled package's module)
+  if [ "$(exe_lists "$exe" arbace/pybz2)" = true ]; then
+    local g
+    for g in pybz2 pylzma pyzstd; do
+      if [ -n "$clib" ] || [ -n "$set" ] || ! git -C "$root" diff --quiet "$commit" -- "go/arbace/$g.ae" "go/arbace/$g"; then
+        out+=${out:+,}arbace/$g
+      fi
+    done
+  fi
   echo "$out"
+}
+# exe_lists EXE PATH: true when EXE's goi table lists the Go package PATH (kept by the executable's identity), else false
+exe_lists() {
+  local exe=$1 p=$2 k f
+  k=$(stat -L -c '%n %s %Y %i' "$exe" | sha256sum | cut -c1-16); f="$WORK/exe-version/$k.${p//\//_}"
+  if [ ! -s "$f" ]; then
+    mkdir -p "$WORK/exe-version" "$WORK/tmp"
+    (cd "$WORK/tmp" && ARBACE_PATH= "$exe" -e "(println (boolean (some #{\"$p\"} (arbace.lang.GoInterp/paths))))" 2>/dev/null | tail -1) > "$f.$$" || true
+    mv -f "$f.$$" "$f"
+  fi
+  cat "$f"
 }
 runtime_from_source() {
   local verb=${1:-} exe v commit set="" why
@@ -402,6 +425,8 @@ runtime_state() {
   local ps=(py libm ci crt)
   out=$(cd "$WORK/tmp" && ARBACE_PATH= "$(arbace_exe)" -e '(println (boolean (some #{"arbace/pyctypes"} (arbace.lang.GoInterp/paths))))' 2>/dev/null | tail -1) || true
   [ "$out" != true ] || ps+=(clib pyctypes)
+  # py-speed-1126: and the glue of _bz2, _lzma and _zstd when it lists arbace/pybz2
+  [ "$(exe_lists "$(arbace_exe)" arbace/pybz2)" != true ] || ps+=(pybz2 pylzma pyzstd)
   for p in "${ps[@]}"; do case $src in *",arbace/$p,"*) ;; *) pkgs+=("go/arbace/$p.ae" "go/arbace/$p") ;; esac; done
   # every package from source: nothing runs compiled (an empty pathspec would diff the whole checkout)
   n=0; [ ${#pkgs[@]} = 0 ] || n=$( { git -C "$root" diff --name-only "$commit" -- "${pkgs[@]}"; git -C "$root" ls-files --others --exclude-standard -- "${pkgs[@]}"; } | wc -l)
@@ -470,15 +495,19 @@ runner_exe() { script_exe "$root/tools/pyi/libtest_all.py"; }
 # and its wrapper WORK/aot/bin/python3, sys.executable of a compiled Lib/test driver: CPython's command line by bin/pyi python
 # (cmd_python), the program run by the launcher's executable, not pyi on goi (a child's start about 3 s where goi's took 30 s
 # and more). The paths are written into the wrapper, so a child started with an empty environment starts compiled too.
+# py-footprint-1127: a child's collector at GOGC 100 (PYI_CHILD_GOGC another; set after PYI_ENTRY_ENV, so os.environ is the
+# caller's), not a compiled program's 400 (AotMain's, a benchmark's): its heap about twice its live data, a spawn worker
+# importing test._test_multiprocessing about 120 MB of its own where 400 gave about 145 MB.
 # Prints the wrapper's path
 launcher_py() {
   local exe w="$AOT/bin/python3" arch
-  exe=$(script_exe "$root/tools/pyi/launcher.py") || return 1
+  # queue 594: lib-dynload on the launcher's sys.path after the stdlib, as bin/pyi python's --site has it
+  exe=$(PYI_AOT_SITE="$root/tools/pyi/lib-dynload" script_exe "$root/tools/pyi/launcher.py") || return 1
   arch=$(uname -m)
   # platform.libc_ver(sys.executable) reads the next line as tools/pyi/python3's (test.support.linked_to_musl)
   printf '#!/bin/sh
 # bin/pyi'"'"'s compiled launcher (queue 284): pyi'"'"'s C library semantics are musl'"'"'s, ld-musl-%s.so.1
-PYI_ENTRY_ENV=$(env -u PYI_ENTRY_ENV -0 | tr '"'"'\\0\\n'"'"' '"'"'\\036\\035'"'"') PYI_LAUNCHER=%q PYI_LAUNCHER_PY=%q PYI_LAUNCHER_COMPILER=%q exec %q python "$@"
+PYI_ENTRY_ENV=$(env -u PYI_ENTRY_ENV -0 | tr '"'"'\\0\\n'"'"' '"'"'\\036\\035'"'"') GOGC=${PYI_CHILD_GOGC:-100} PYI_LAUNCHER=%q PYI_LAUNCHER_PY=%q PYI_LAUNCHER_COMPILER=%q exec %q python "$@"
 ' \
     "$arch" "$exe" "$w" "$AOT/compiler.sh" "$root/bin/pyi" > "$w.$$"
   chmod +x "$w.$$"; mv "$w.$$" "$w"
@@ -490,7 +519,7 @@ script_exe() {
   local f=$1 pkg out key
   pkg=p_$(basename "$f" .py | tr -c 'A-Za-z0-9\n' '_'); out="$AOT/bin/$pkg"
   aot_module >&2
-  key="$(cat "$AOT/mod/runtime.key") $(aot_gen) $(sha256sum < "$f" | cut -c1-16)"
+  key="$(cat "$AOT/mod/runtime.key") $(aot_gen) $(sha256sum < "$f" | cut -c1-16)${PYI_AOT_SITE:+ site=$PYI_AOT_SITE}"
   if [ "$(cat "$out.key" 2>/dev/null)" != "$key" ] || [ ! -x "$out" ]; then
     echo "pyi: ${f#$root/} compiled by pyi's AOT" >&2
     aot_compile "$pkg" "$f" "$out" >&2
@@ -817,7 +846,8 @@ pytop() {
 site_args=(--site "$root/tools/pyi/lib-dynload${PYI_SITE:+:$PYI_SITE}")
 
 # the host's side of the runtime (arbace.python.run): its work directory and a run's id for its scratch
-pyi_env() { export PYI_ROOT="$root" PYI_WORK="$WORK" PYI_RUN_ID="$$" PYI_EXECUTABLE="$root/tools/pyi/python3"; }
+# py-footprint-1127: PYI_CHILD_EXECUTABLE another sys.executable (bin/pyi check's: the compiled launcher's wrapper, launcher_py)
+pyi_env() { export PYI_ROOT="$root" PYI_WORK="$WORK" PYI_RUN_ID="$$" PYI_EXECUTABLE="${PYI_CHILD_EXECUTABLE:-$root/tools/pyi/python3}"; }
 
 cmd_repl() {
   if [ "${1:-}" = --check ]; then repl_check; return; fi
@@ -922,8 +952,9 @@ cmd_python() {
       -W*) wopts+="${1#-W}"$'\n'; shift ;;
       -) have=s; shift; break ;;
       --) shift; [ $# -gt 0 ] && { file=$1; have=f; shift; }; break ;;
-      -[IEsSBubqOPRdvi]*)
-        local o=${1#-} rest
+      # -mMOD and -cCODE alone too (queue 574: test_quopri's [sys.executable, "-mquopri"])
+      -[IEsSBubqOPRdvicm]*)
+        local o=${1#-} rest pre
         # -i: interactive after the code, or the REPL on stdin when there is none (queue 289); -q: no banner then
         case ${o%%[cm]*} in *i*) inspect=1 ;; esac
         case ${o%%[cm]*} in *q*) quiet=1; sflags+=q ;; esac
@@ -941,9 +972,11 @@ cmd_python() {
         case ${o%%[cm]*} in *[PI]*) safe=1 ;; esac
         # -u: the standard streams written through, write_through (PYI_UNBUFFERED; py-mods-1122)
         case ${o%%[cm]*} in *u*) unbuf=1 ;; esac
-        case $o in
-          *c*) rest=${o#*c}; if [ -n "$rest" ]; then code=$rest; shift; else code=$2; shift 2; fi; have=c; break ;;
-          *m*) rest=${o#*m}; if [ -n "$rest" ]; then mod=$rest; shift; else mod=$2; shift 2; fi; have=m; break ;;
+        # the first c or m ends the flags, the rest its argument (-Imcalendar: -m calendar)
+        pre=${o%%[cm]*}
+        case ${o:${#pre}:1} in
+          c) rest=${o#"$pre"c}; if [ -n "$rest" ]; then code=$rest; shift; else code=$2; shift 2; fi; have=c; break ;;
+          m) rest=${o#"$pre"m}; if [ -n "$rest" ]; then mod=$rest; shift; else mod=$2; shift 2; fi; have=m; break ;;
         esac
         shift ;;
       -*) echo "pyi python: unknown option $1" >&2; exit 2 ;;
@@ -1082,6 +1115,26 @@ PYI_SCRIPT
   # /dev/null on it at its start (runtime.checkfds), so the runtime closes it again (PYI_STDIN_CLOSED) before the program
   if { : 9<&0; } 2>/dev/null; then unset PYI_STDIN_CLOSED; else export PYI_STDIN_CLOSED=1; fi
   if [ -n "$sflags" ]; then export PYI_START_FLAGS=$sflags; else unset PYI_START_FLAGS; fi
+  # the signal mask this shell was started with (py-mp-1125): Go's runtime unblocks SIGINT, SIGTERM and its other
+  # signals on its threads before any of the program runs, and a SIGINT or SIGTERM pending then is the process's death by
+  # Go's default action. So the runtime takes the mask from here (PYI_START_SIGBLK, builtins_signal_wait.go's init: those
+  # signals blocked for the program and notified, one that arrives held, sigpending), with the ones already pending
+  # (PYI_START_SIGPND: ShdPnd and SigPnd); a blocked SIGINT or SIGTERM is ignored from here to the exec, which discards
+  # one pending (counted above) and keeps a later one from killing the runtime's start (the runtime reads an inherited
+  # SIG_IGN of SIGHUP alone; its notify replaces this one). resource_tracker's parent blocks SIGINT and SIGTERM around its
+  # spawn, and the test's SIGINT or SIGTERM, sent while this child starts, must be held until its main ignores it.
+  unset PYI_START_SIGBLK PYI_START_SIGPND
+  local sigblk="" sigpnd=0 l v
+  while read -r l v; do
+    case $l in SigBlk:) sigblk=$v ;; ShdPnd:|SigPnd:) case $v in *[!0-9a-fA-F]*|"") ;; *) sigpnd=$(( sigpnd | 16#$v )) ;; esac ;; esac
+  done < "/proc/$$/status" 2>/dev/null || true
+  case $sigblk in ""|*[!0-9a-fA-F]*|0000000000000000) ;; *)
+    export PYI_START_SIGBLK=$sigblk
+    sigpnd=$(( sigpnd & 16#$sigblk ))
+    [ "$sigpnd" = 0 ] || export PYI_START_SIGPND=$(printf '%x' "$sigpnd")
+    if (( 16#$sigblk & 0x2 )); then trap '' INT; fi
+    if (( 16#$sigblk & 0x4000 )); then trap '' TERM; fi ;;
+  esac
   # -i (queue 289): the runtime's REPL after the main module (PYI_INSPECT=1), or as the run (repl, repl-quiet: -q); on a
   # terminal without -i the REPL as the run with sys.flags' inspect and interactive 0 (tty, tty-quiet; queue 313)
   if [ -n "$stdinrepl" ] && [ -n "$inspect" ]; then export PYI_INSPECT=repl${quiet:+-quiet}
@@ -1273,10 +1326,17 @@ aot_compiler_sh() {
   # cache and compiler digest on the "# ir-cache:" line, read by the compiled program first (aot.go's irCacheRead, 202b);
   # the runtime's key on the "# ir-bin:" line, the stamp of the binary IR the compiled programs keep beside the cache's
   # answers (queue 329: a sidecar another runtime wrote is written again)
+  # py-regress2-1127: the descriptors the compiled program holds without close-on-exec (those its parent passed it, as
+  # multiprocessing's resource tracker's pipe, pass_fds) closed first: Go's exec gives them to this server, which outlived
+  # a tracker killed by test_resource_tracker_sigkill's SIGKILL and kept its pipe's read end open, so the parent's probe
+  # wrote on and launched no new tracker ("[Errno 3] No such process" at the next os.kill); CPython has no such process
   cat > "$AOT/compiler.sh" <<SH
 #!/bin/sh
 # ir-cache: $WORK/ir-cache $(compiler_digest)
 # ir-bin: $key
+for f in /proc/\$\$/fdinfo/*; do n=\${f##*/}; [ "\$n" -gt 2 ] 2>/dev/null && [ -e "\$f" ] || continue; fl=0
+  { while read -r k v; do [ "\$k" = flags: ] && fl=\$v; done; } 2>/dev/null < "\$f"
+  case \$fl in *[2367]??????) ;; *) eval "exec \$n>&-" ;; esac; done
 exec env ARBACE_PATH="$root" PYI_ROOT="$root" PYI_WORK="$WORK" PYI_RUN_ID="aot\$\$" GOMEMLIMIT=\${PYI_GOMEMLIMIT:-3GiB} \
   GOMAXPROCS=\${PYI_THREADS:-4} "$(arbace_exe)" -m arbace.python.aot compile-server
 SH
@@ -1757,6 +1817,14 @@ cmd_check_lib() {
       rm -f "$d"/_batch.*; split -l "$batch" -d -a 3 "$d/modules.txt" "$d/_batch."
       parts=("$d"/_batch.*)
     fi
+    # py-footprint-1127: pyi's drivers' children (sys.executable: script_helper's, subprocess's, multiprocessing's spawn and
+    # forkserver) by the compiled launcher too, as --aot's (queue 284), not a whole pyi on the tools' host each: a spawn
+    # worker about 70-150 MB of its own and started in about 0.5-1 s, where pyi on the host's was 260-320 MB at train 7
+    # (500-650 MB on train 6's stage 0) and 3-12 s (Pool(200) about 61 GB; _TestBarrier's parties late,
+    # :spawn-children-timing). PYI_CHILD_LAUNCHER=0: tools/pyi/python3 (pyi on the host) as before
+    if [ -z "$aot$oracle$cover" ] && [ "${PYI_CHILD_LAUNCHER:-1}" != 0 ]; then
+      local cpy; cpy=$(launcher_py) || return 1; export PYI_CHILD_EXECUTABLE="$cpy"
+    fi
     for part in "${parts[@]}"; do
       local drvdir=""; if [ -n "$aot" ]; then drvdir=$(aot_lib_drivers "$d" "$part") || return 1; fi
       # a compiled driver is a compiled program: bin/pyi run's environment (pyi_env: sys.executable tools/pyi/python3, so
@@ -1824,7 +1892,10 @@ aot_lib_driver() {
     printf '\n# queue 279: compiled ahead with the driver; never run here (main imports it after regrtest_setup)\nif sys.argv is None:\n    import %s\n' \
       "$(case $m in test.*) echo "$m" ;; *) echo "test.$m" ;; esac)"; } > "$w"
   t0=$(date +%s%N)
-  busybox time -v -o "$run/$m.aot-compile.time" "$root/bin/pyi" aot-compile "$pkg" "$w" "$out" > "$run/$m.aot-compile.log" 2>&1 || true
+  # queue 594: the driver's sys.path has lib-dynload after the stdlib, as bin/pyi python's --site has it (the C world's
+  # extension modules: test_import's and test_importlib's _testsinglephase and _testmultiphase)
+  PYI_AOT_SITE="$root/tools/pyi/lib-dynload" busybox time -v -o "$run/$m.aot-compile.time" "$root/bin/pyi" aot-compile "$pkg" "$w" "$out" \
+    > "$run/$m.aot-compile.log" 2>&1 || true
   kb=$(sed -n 's/.*Maximum resident set size (kbytes): //p' "$run/$m.aot-compile.time"); st=built why=""
   if [ -f "$out.refused" ]; then st=refused why=$(head -c 200 "$out.refused" | tr '\t\n' '  '); rm -f "$out"
   elif [ ! -x "$out" ]; then st=no-build why="see ${AOT#$root/}/log/$pkg.build"; fi
@@ -2566,7 +2637,7 @@ cmd_table_check() {
     esac
   done
   (cd "$root" && ARBACE_PATH="$root" GOMEMLIMIT=${PYI_TABLE_GOMEMLIMIT:-$("$root/bin/gate-policy" mem 4GiB)} \
-     "$host" "$root/test/python/table_check.ae" "$root/go/arbace/gotable.edn" "$w/out" arbace/libm,arbace/py,arbace/crt,arbace/ci,arbace/clib,arbace/pyctypes,arbace/clib/worlds \
+     "$host" "$root/test/python/table_check.ae" "$root/go/arbace/gotable.edn" "$w/out" arbace/libm,arbace/py,arbace/crt,arbace/ci,arbace/clib,arbace/pyctypes,arbace/clib/worlds,arbace/pybz2,arbace/pylzma,arbace/pyzstd \
        "${args[@]}" $tables) 2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; } | tee "$w/table-check.log"
   local rc=${PIPESTATUS[0]}
   echo "table-check: $((SECONDS - t0)) s"
@@ -3059,6 +3130,32 @@ records_overlay() {
   sed -i "s|:py-ref \"test/python/ref-cpython$RECV.edn\"|:py-ref \"test/python/ref-cpython$RECV-slice.edn\"|" "$o/test/reap/cells.edn"
   echo "$o"
 }
+
+# adopt_host_env (py-cli-1125, test_subprocess's test_empty_env): a child that a test starts with env={} (or an environment
+# without ARBACE_HOST_EXE) is bin/pyi python on no host of its own: it would take the checkout's or the main checkout's stage 0,
+# whose compiled runtime is another commit's (the checkout's go/arbace/py then interpreted by goi, which cannot, for the
+# runtime's packages that import weak), where CPython's python3 is an installed program that works in any environment. The
+# host's choice is read from the process tree instead: the nearest ancestor whose environment (/proc/PID/environ, what it was
+# started with) holds ARBACE_HOST_EXE gives it, with the runtime's decision and tuning it was started with. No ancestor that
+# has one (a process reparented to init, a bare shell), the default as before. os.environ stays what the caller gave
+# (PYI_ENTRY_ENV, tools/pyi/python3).
+adopt_host_env() {
+  local p=$PPID n=0 e v name
+  [ -z "${ARBACE_HOST_EXE:-}" ] || return 0
+  while [ "$p" -gt 1 ] 2>/dev/null && [ "$n" -lt 64 ]; do
+    if e=$(tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null) && grep -q '^ARBACE_HOST_EXE=.' <<< "$e"; then
+      for name in ARBACE_HOST_EXE ARBACE_GOI_FROM_SOURCE PYI_RUNTIME PYI_RUNTIME_NOTED PYI_GOMEMLIMIT PYI_THREADS; do
+        if grep -q "^$name=" <<< "$e"; then v=$(sed -n "s/^$name=//p" <<< "$e" | head -n 1); export "$name=$v"; fi
+      done
+      return 0
+    fi
+    p=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f2) || return 0
+    [ -n "$p" ] || return 0
+    n=$((n + 1))
+  done
+  return 0
+}
+[ "${1:-}" != python ] || adopt_host_env
 
 # the verbs that run pyi on goi decide its runtime first (runtime_from_source), for their children too
 case "${1:-}" in

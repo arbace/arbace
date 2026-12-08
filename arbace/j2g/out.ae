@@ -178,6 +178,16 @@
           chunks (partition-all (max 16 (quot (count forms) (* 2 (m/jobs)))) forms)]
       (into [] cat (m/par-mapv (m/jobs) (fn [fs] (mapv one fs)) chunks)))))
 
+(defn file-imports
+  "The Arbace packages (keywords) a Go forms file of package pkg holding forms imports (jrt, lang, a compiled
+  namespace's, a split program's): checks/import-cycles'."
+  [pkg forms]
+  (let [compiled (set (vals @nm/compiled-packages))]
+    (sort (for [q (used-qualifiers forms)
+                :when (or (= q "jrt") (= q "lang") (contains? compiled q) (nm/program-pkg? (keyword q)))
+                :when (not= q (nm/pkg-name pkg))]
+            (keyword q)))))
+
 (defn file-text
   "The text of a Go forms file of package pkg named go-name holding forms (a long one's forms
   without lines written in parallel first, unlined-texts)."
@@ -186,7 +196,7 @@
         pre (unlined-texts forms)
         quals (used-qualifiers forms)
         compiled (set (vals @nm/compiled-packages))
-        path-of (fn [q] (or (import-paths q) (when (contains? compiled q) (nm/pkg-path (keyword q)))))
+        path-of (fn [q] (or (import-paths q) (when (or (contains? compiled q) (nm/program-pkg? (keyword q))) (nm/pkg-path (keyword q)))))
         imports (vec (for [q (sort quals)
                            :when (path-of q)
                            :when (not (= q (nm/pkg-name pkg)))
@@ -225,7 +235,7 @@
   _j2g appended when the name would read as a build constraint."
   [pkg top]
   (let [base (cond (= pkg :jrt) (str/replace top "/" "_")
-                   (and (= pkg :lang) (nm/user-class? top)) (str "J_" (str/replace top "/" "_"))
+                   (and (or (= pkg :lang) (nm/program-pkg? pkg)) (nm/user-class? top)) (str "J_" (str/replace top "/" "_"))
                    :else (subs top (inc (.lastIndexOf ^String top "/"))))
         base (str/replace base "$" "_")
         parts (str/split base #"_")
@@ -418,7 +428,9 @@
 (def java-names
   "Classes of jrt's own Java (overlay/jdk) that stand for a JDK class jrt cannot translate (a
   nested class of a hand-written one): the name Class.getName answers for them."
-  {"jdk/internal/jrt/CaseInsensitiveComparator" "java.lang.String$CaseInsensitiveComparator"})
+  {"jdk/internal/jrt/CaseInsensitiveComparator" "java.lang.String$CaseInsensitiveComparator"
+   ;; JBS51 (a)
+   "jdk/internal/jrt/FoldCaseComparator" "java.lang.String$FoldCaseComparator"})
 
 (defn java-name [n] (or (java-names n) (str/replace n "/" ".")))
 
@@ -543,11 +555,14 @@ java-bytecode-1122 MalformedParametersException's (a class defined from bytes' M
   "JCS271 (b): each getAnnotated* j2g writes, [jrt type, the Java method, its Go name, returns an array?,
   TypeAnnotationSupport's method, its descriptor]."
   (let [at "Ljava/lang/reflect/AnnotatedType;" ats "[Ljava/lang/reflect/AnnotatedType;"
-        c "Ljava/lang/Class;" e "Ljava/lang/reflect/Executable;" f "Ljava/lang/reflect/Field;"]
+        c "Ljava/lang/Class;" e "Ljava/lang/reflect/Executable;" f "Ljava/lang/reflect/Field;"
+        rc "Ljava/lang/reflect/RecordComponent;"]
     (concat
       [["Class" "getAnnotatedSuperclass" false "annotatedSuperclass" (str "(" c ")" at)]
        ["Class" "getAnnotatedInterfaces" true "annotatedInterfaces" (str "(" c ")" ats)]
-       ["Field" "getAnnotatedType" false "annotatedType" (str "(" f ")" at)]]
+       ["Field" "getAnnotatedType" false "annotatedType" (str "(" f ")" at)]
+       ;; queue 622 (JB5, JBS58 (a)): the component's, TypeAnnotationData's of the record's field of its name
+       ["RecordComponent" "getAnnotatedType" false "annotatedType" (str "(" rc ")" at)]]
       (for [t ["Method" "Constructor"]
             [jm arr sm] [["getAnnotatedReturnType" false "annotatedReturnType"]
                          ["getAnnotatedReceiverType" false "annotatedReceiverType"]
@@ -571,7 +586,8 @@ java-bytecode-1122 MalformedParametersException's (a class defined from bytes' M
   (for [[t jm arr sm d] type-annotation-calls
         :let [gn (symbol (ta-go-name jm arr))
               ret (if arr '(* RefArray) (m/go-type :jrt "Ljava/lang/reflect/AnnotatedType;"))
-              arg ({"Ljava/lang/Class;" "Class" "Ljava/lang/reflect/Executable;" "Executable" "Ljava/lang/reflect/Field;" "Field"}
+              arg ({"Ljava/lang/Class;" "Class" "Ljava/lang/reflect/Executable;" "Executable" "Ljava/lang/reflect/Field;" "Field"
+                    "Ljava/lang/reflect/RecordComponent;" "RecordComponent"}
                    ;; the parameter's descriptor alone (B2, 2026-11-15: with the ")" the lookup gave nil and the
                    ;; call's name lost its parameter, TypeAnnotationSupport_AnnotatedSuperclass___AnnotatedType)
                    (subs d 1 (.indexOf ^String d ")")))
@@ -580,6 +596,279 @@ java-bytecode-1122 MalformedParametersException's (a class defined from bytes' M
           (str gn " is " t "." jm ": TypeAnnotationSupport." sm " (jdk26u's).\n")
           (with-meta [(tag 'x (list '* (symbol t)))] {:tag ret})
           (list fn-name 'x))))
+
+;; ---------------------------------------------------------------------------------------
+;; JB5 (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"): the members of jrt's hand-written classes over translated types,
+;; j2g's support functions (m/jb5-support-calls: a call of one of them is the function's, its roots reached), and their
+;; entries in the REPL's member tables
+
+(declare cut-type-expr access-flags?)
+
+(def jb5-mods
+  "The access flags of m/jb5-support-calls' members (jdk26u's), by [owner name desc]; public otherwise."
+  (let [lk "java/util/concurrent/locks/"]
+    {[(str lk "ReentrantLock") "getQueuedThreads" "()Ljava/util/Collection;"] 0x4
+     [(str lk "ReentrantLock") "getWaitingThreads" "(Ljava/util/concurrent/locks/Condition;)Ljava/util/Collection;"] 0x4
+     [(str lk "ReentrantReadWriteLock") "getQueuedThreads" "()Ljava/util/Collection;"] 0x4
+     [(str lk "ReentrantReadWriteLock") "getQueuedReaderThreads" "()Ljava/util/Collection;"] 0x4
+     [(str lk "ReentrantReadWriteLock") "getQueuedWriterThreads" "()Ljava/util/Collection;"] 0x4
+     [(str lk "ReentrantReadWriteLock") "getWaitingThreads" "(Ljava/util/concurrent/locks/Condition;)Ljava/util/Collection;"] 0x4
+     ["java/util/concurrent/Semaphore" "getQueuedThreads" "()Ljava/util/Collection;"] 0x4
+     ["java/lang/Thread" "join" "(Ljava/time/Duration;)Z"] 0x11
+     ["java/lang/Thread" "sleep" "(Ljava/time/Duration;)V"] 0x9
+     ["java/lang/Enum" "describeConstable" "()Ljava/util/Optional;"] 0x11
+     ["java/util/concurrent/ForkJoinTask" "invokeAll" "(Ljava/util/Collection;)Ljava/util/Collection;"] 0x9
+     ["java/util/concurrent/ForkJoinPool" "drainTasksTo" "(Ljava/util/Collection;)I"] 0x4
+     ["java/util/concurrent/ForkJoinPool" "newTaskFor" "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/RunnableFuture;"] 0x4
+     ["java/util/concurrent/ForkJoinPool" "newTaskFor" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;"] 0x4
+     ["java/lang/ClassLoader" "defineClass" "(Ljava/lang/String;Ljava/nio/ByteBuffer;Ljava/security/ProtectionDomain;)Ljava/lang/Class;"] 0x14
+     ["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"] 0x4
+     ["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] 0x4}))
+
+(defn jb5-ready?
+  "Whether j2g writes the support function of m/jb5-support-calls' member k: its owner jrt's and the classes it names
+  translated."
+  [k]
+  (when-let [[_ _ needs] (some #(when (= k (first %)) %) m/jb5-support-calls)]
+    (boolean (and (m/hand-written? (first k)) (every? m/translated? (if (string? needs) [needs] needs))
+                  (or (not= k ["java/lang/reflect/Member" "accessFlags" "()Ljava/util/Set;"]) (access-flags?))))))
+
+(defn- jb5-self
+  "x's jrt struct, owner's: x, or its Self_ method's when owner's Go type is its class interface."
+  [owner x]
+  (let [t (m/go-type :jrt (str "L" owner ";"))]
+    (if (and (symbol? t) (str/ends-with? (name t) "_I"))
+      (list (symbol (str ".Self_" (m/go-name owner))) x)
+      x)))
+
+(defn- jb5-static [c name desc & args]
+  (apply list (m/class-sym :jrt c (str "_" (nm/method-base name desc))) args))
+
+(defn- jb5-call [name desc x & args]
+  (apply list (symbol (str "." (nm/method-base name desc))) x args))
+
+(defn jb5-support-forms
+  "The support functions of m/jb5-support-calls j2g writes (jb5-ready?)."
+  []
+  (let [T (fn [d] (m/go-type :jrt d))
+        coll (T "Ljava/util/Collection;")
+        lk "java/util/concurrent/locks/"
+        nn (fn [x] (list 'when (list '== x nil) '(panic (NPE))))
+        fold (m/class-sym :jrt "jdk/internal/lang/CaseFolding" (str "_" (nm/method-base "fold" "(I)J")))
+        defn* (fn [[owner jm desc :as k] f doc body]
+                (when (jb5-ready? k)
+                  (let [[ps r] (t/parse-method-desc desc)
+                        static? (pos? (bit-and 0x8 (get jb5-mods k 0x1)))
+                        pn (vec (for [i (range (count ps))] (symbol (str "p" i))))
+                        params (vec (concat (when-not static? [(tag 'x (T (str "L" owner ";")))]) (map #(tag %1 (T %2)) pn ps)))]
+                    [(apply list 'go/func (symbol f)
+                            (str f " is " (str/replace owner "/" ".") "." jm desc ": " doc " (JB5).\n")
+                            (cond-> params (not= "V" r) (vary-meta assoc :tag (T r)))
+                            (concat (when-not static? [(nn 'x)]) (body pn)))])))
+        queue (fn [owner jm desc f call]
+                (defn* [owner jm desc] f "the threads, an ArrayList (AQS's)"
+                  (fn [pn] [(list 'return (list 'J2g_ThreadArrayList (apply call (jb5-self owner 'x) pn)))])))
+        rrwl (str lk "ReentrantReadWriteLock")
+        dur-keys [["java/lang/Thread" "join" "(Ljava/time/Duration;)Z"] ["java/lang/Thread" "sleep" "(Ljava/time/Duration;)V"]]]
+    (concat
+      (when (some #(and (= "java/util/ArrayList" (nth % 2)) (jb5-ready? (first %))) m/jb5-support-calls)
+        [(list 'go/func 'J2g_ThreadArrayList "J2g_ThreadArrayList is ts as an ArrayList (AQS's getQueuedThreads; JB5).\n"
+               (with-meta [(tag 'ts '(slice Thread_I))] {:tag coll})
+               '(let [a (ArrayList_New)]
+                  (range [_ t ts] (.Add_O__Z a t))
+                  (return a)))])
+      (queue (str lk "ReentrantLock") "getQueuedThreads" "()Ljava/util/Collection;" "J2g_ReentrantLockGetQueuedThreads"
+             (fn [x] (list '.queuedThreads x)))
+      (queue (str lk "ReentrantLock") "getWaitingThreads" "(Ljava/util/concurrent/locks/Condition;)Ljava/util/Collection;"
+             "J2g_ReentrantLockGetWaitingThreads" (fn [x c] (list '.waitingThreads x c)))
+      (queue rrwl "getQueuedThreads" "()Ljava/util/Collection;" "J2g_ReentrantReadWriteLockGetQueuedThreads"
+             (fn [x] (list '.queuedThreads x true true)))
+      (queue rrwl "getQueuedReaderThreads" "()Ljava/util/Collection;" "J2g_ReentrantReadWriteLockGetQueuedReaderThreads"
+             (fn [x] (list '.queuedThreads x false true)))
+      (queue rrwl "getQueuedWriterThreads" "()Ljava/util/Collection;" "J2g_ReentrantReadWriteLockGetQueuedWriterThreads"
+             (fn [x] (list '.queuedThreads x true false)))
+      (queue rrwl "getWaitingThreads" "(Ljava/util/concurrent/locks/Condition;)Ljava/util/Collection;"
+             "J2g_ReentrantReadWriteLockGetWaitingThreads" (fn [x c] (list '.waitingThreads x c)))
+      (queue "java/util/concurrent/Semaphore" "getQueuedThreads" "()Ljava/util/Collection;" "J2g_SemaphoreGetQueuedThreads"
+             (fn [x] (list '.queuedThreads x)))
+      ;; jdk26u's TimeUnit.NANOSECONDS.convert(Duration)
+      (when (some jb5-ready? dur-keys)
+        [(list 'go/func 'J2g_DurationNanos
+               "J2g_DurationNanos is TimeUnit.NANOSECONDS.convert(d): d's nanoseconds, saturated (JB5).\n"
+               (with-meta [(tag 'd (T "Ljava/time/Duration;"))] {:tag 'int64})
+               '(when (== d nil) (panic (NPE)))
+               (list 'let ['secs (jb5-call "getSeconds" "()J" 'd)
+                           'nano (list 'conv 'int64 (jb5-call "getNano" "()I" 'd))]
+                     '(when (and (< secs 0) (> nano 0))
+                        (inc! secs)
+                        (set! nano (- nano 1000000000)))
+                     '(let [v (+ (* secs 1000000000) nano)
+                            mx (conv int64 9223372036)]
+                        (when (or (and (< secs mx) (> secs (- mx))) (and (== secs mx) (> v 0)) (and (== secs (- mx)) (< v 0)))
+                          (return v))
+                        (when (> secs 0)
+                          (return 9223372036854775807))
+                        (return -9223372036854775808))))])
+      (defn* (first dur-keys) "J2g_ThreadJoinDuration" "jrt's JoinNanos of the duration's nanoseconds"
+        (fn [[d]] [(list 'let ['n (list 'J2g_DurationNanos d)]
+                         (list 'return (list '.JoinNanos (jb5-self "java/lang/Thread" 'x) 'n)))]))
+      (defn* (second dur-keys) "J2g_ThreadSleepDuration" "jrt's Thread_SleepNanos of the duration's nanoseconds"
+        (fn [[d]] [(list 'Thread_SleepNanos (list 'J2g_DurationNanos d))]))
+      ;; String's case folding: jrt's FoldCaseCompare with the translated CaseFolding.fold
+      (defn* ["java/lang/String" "compareToFoldCase" "(Ljava/lang/String;)I"] "J2g_StringCompareToFoldCase"
+        "jrt's FoldCaseCompare, CaseFolding.fold"
+        (fn [[o]] [(list 'return (list 'FoldCaseCompare '(.-value x) (list '.-value (list 'NN o)) fold))]))
+      (defn* ["java/lang/String" "equalsFoldCase" "(Ljava/lang/String;)Z"] "J2g_StringEqualsFoldCase"
+        "the same string, else not null and FoldCaseCompare 0"
+        (fn [[o]] [(list 'when (list '== 'x o) '(return true))
+                   (list 'when (list '== o nil) '(return false))
+                   (list 'return (list '== 0 (list 'FoldCaseCompare '(.-value x) (list '.-value o) fold)))]))
+      (defn* ["java/lang/String" "splitWithDelimiters" "(Ljava/lang/String;I)[Ljava/lang/String;"] "J2g_StringSplitWithDelimiters"
+        "Pattern.compile(regex).splitWithDelimiters(this, limit)"
+        (fn [[re lim]] [(list 'return (jb5-call "splitWithDelimiters" "(Ljava/lang/CharSequence;I)[Ljava/lang/String;"
+                                                (jb5-static "java/util/regex/Pattern" "compile" "(Ljava/lang/String;)Ljava/util/regex/Pattern;" re)
+                                                'x lim))]))
+      (defn* ["java/util/Date" "toLocaleString" "()Ljava/lang/String;"] "J2g_DateToLocaleString"
+        "a subclass's own override, else DateFormat.getDateTimeInstance().format(this)"
+        (fn [_] [(list 'let [(list 'values 'o 'ok)
+                             (list 'assert (list 'interface (list 'ToLocaleString__String (with-meta [] {:tag (T "Ljava/lang/String;")}))) 'x)]
+                       '(when ok (return (.ToLocaleString__String o))))
+                 (list 'return (jb5-call "format" "(Ljava/util/Date;)Ljava/lang/String;"
+                                         (jb5-static "java/text/DateFormat" "getDateTimeInstance" "()Ljava/text/DateFormat;") 'x))]))
+      ;; Method's, Constructor's and Field's accessFlags, j2g's (JCS273), or a program's own Member's override; jdk26u's
+      ;; default UnsupportedOperationException for a Member without one
+      (defn* ["java/lang/reflect/Member" "accessFlags" "()Ljava/util/Set;"] "J2g_MemberAccessFlags"
+        "the member's own (Method's, Constructor's, Field's or a program's Member's), else UnsupportedOperationException"
+        (fn [_] [(list 'let [(list 'values 'o 'ok)
+                             (list 'assert (list 'interface (list 'AccessFlags__Set (with-meta [] {:tag (T "Ljava/util/Set;")}))) 'x)]
+                       '(when ok (return (.AccessFlags__Set o))))
+                 '(panic (UnsupportedOperationException_New))]))
+      (defn* ["java/lang/Enum" "describeConstable" "()Ljava/util/Optional;"] "J2g_EnumDescribeConstable"
+        "Optional.of(EnumDesc.of(its class's ClassDesc, name())), empty for a hidden class"
+        (fn [_] [(list 'let ['c '(.GetDeclaringClass__Class x)]
+                       (list 'when '(.IsHidden__Z c) (list 'return (jb5-static "java/util/Optional" "empty" "()Ljava/util/Optional;")))
+                       (list 'return (jb5-static "java/util/Optional" "of" "(Ljava/lang/Object;)Ljava/util/Optional;"
+                                                 (jb5-static "java/lang/Enum$EnumDesc" "of" "(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/Enum$EnumDesc;"
+                                                             (jb5-static "java/lang/constant/ClassDesc" "ofDescriptor" "(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;"
+                                                                         '(.DescriptorString__String c))
+                                                             '(.Name__String x)))))]))
+      (defn* ["java/lang/Package" "isSealed" "(Ljava/net/URL;)Z"] "J2g_PackageIsSealedURL"
+        "url.equals(the seal base)"
+        (fn [[u]] [(list 'when (list '== u nil) '(panic (NPE)))
+                   (list 'return (jb5-call "equals" "(Ljava/lang/Object;)Z" u '(.-sealBase x)))]))
+      (defn* ["java/util/concurrent/ForkJoinTask" "invokeAll" "(Ljava/util/Collection;)Ljava/util/Collection;"]
+        "J2g_ForkJoinTaskInvokeAllCollection" "invokeAll(ForkJoinTask...) of its elements, then the collection"
+        (fn [[c]] [(list 'when (list '== c nil) '(panic (NPE)))
+                   (list 'ForkJoinTask_InvokeAll_ForkJoinTask1__V (jb5-call "toArray" "()[Ljava/lang/Object;" c))
+                   (list 'return c)]))
+      (defn* ["java/util/concurrent/ForkJoinPool" "drainTasksTo" "(Ljava/util/Collection;)I"] "J2g_ForkJoinPoolDrainTasksTo"
+        "none: jrt's pool hands each task to a worker when it is submitted"
+        (fn [_] ['(return 0)]))
+      ;; JBS55 (a): jrt's NewTaskFor_*, SubmitWithTimeout and InvokeAllUninterruptibly (go/arbace/jrt/forkjoin.ae)
+      (let [rf (T "Ljava/util/concurrent/RunnableFuture;")]
+        (concat
+          (defn* ["java/util/concurrent/ForkJoinPool" "newTaskFor" "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/RunnableFuture;"]
+            "J2g_ForkJoinPoolNewTaskForRunnable"
+            "jrt's NewTaskFor_Runnable_O, an AdaptedInterruptibleRunnable (outside a worker) or an AdaptedRunnable"
+            (fn [[r v]] [(list 'return (list 'assert rf (list '.NewTaskFor_Runnable_O 'x r v)))]))
+          (defn* ["java/util/concurrent/ForkJoinPool" "newTaskFor" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;"]
+            "J2g_ForkJoinPoolNewTaskForCallable"
+            "jrt's NewTaskFor_Callable, an AdaptedInterruptibleCallable (outside a worker) or an AdaptedCallable"
+            (fn [[c]] [(list 'return (list 'assert rf (list '.NewTaskFor_Callable 'x c)))]))))
+      (defn* ["java/util/concurrent/ForkJoinPool" "submitWithTimeout"
+              "(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;Ljava/util/function/Consumer;)Ljava/util/concurrent/ForkJoinTask;"]
+        "J2g_ForkJoinPoolSubmitWithTimeout" "jrt's SubmitWithTimeout, the action the Consumer's accept (none for null)"
+        (fn [[c n u a]] [(list 'let [(tag 'act '(func [ForkJoinTask_I])) nil]
+                               (list 'when (list '!= a nil)
+                                     (list 'set! 'act (list 'fn [(tag 'ft 'ForkJoinTask_I)] (jb5-call "accept" "(Ljava/lang/Object;)V" a 'ft))))
+                               (list 'return (list '.SubmitWithTimeout 'x c n u 'act)))]))
+      (defn* ["java/util/concurrent/ForkJoinPool" "invokeAllUninterruptibly" "(Ljava/util/Collection;)Ljava/util/List;"]
+        "J2g_ForkJoinPoolInvokeAllUninterruptibly" "jrt's InvokeAllUninterruptibly of the collection's elements, its tasks an ArrayList"
+        (fn [[c]] [(list 'when (list '== c nil) '(panic (NPE)))
+                   (list 'let ['a '(ArrayList_New)]
+                         (list 'range ['_ 'f (list '.InvokeAllUninterruptibly 'x (list '.-A (list 'NN (jb5-call "toArray" "()[Ljava/lang/Object;" c))))]
+                               '(.Add_O__Z a f))
+                         '(return a))]))
+      (defn* ["java/lang/ClassLoader" "defineClass" "(Ljava/lang/String;Ljava/nio/ByteBuffer;Ljava/security/ProtectionDomain;)Ljava/lang/Class;"]
+        "J2g_ClassLoaderDefineClassBuffer"
+        "the buffer's remaining bytes (a heap buffer's array in place, else copied: relative for a read-only heap buffer, absolute for a direct one, as jdk26u's defineClass2)"
+        (fn [[name b pd]]
+          (let [define (fn [arr off] (list '.DefineClass_String_B1_I_I_ProtectionDomain__Class '(.Self_ClassLoader x) name arr off 'n pd))]
+            [(list 'when (list '== b nil) '(panic (NPE)))
+             (list 'let ['n (jb5-call "remaining" "()I" b)]
+                   (list 'when (list 'not (jb5-call "isDirect" "()Z" b))
+                         (list 'when (jb5-call "hasArray" "()Z" b)
+                               (list 'return (define (jb5-call "array" "()[B" b)
+                                                  (list '+ (jb5-call "position" "()I" b) (jb5-call "arrayOffset" "()I" b)))))
+                         (list 'let ['tb '(NewByteArray n)]
+                               (jb5-call "get" "([B)Ljava/nio/ByteBuffer;" b 'tb)
+                               (list 'return (define 'tb 0))))
+                   (list 'let ['tb '(NewByteArray n)]
+                         (jb5-call "get" "(I[B)Ljava/nio/ByteBuffer;" b (jb5-call "position" "()I" b) 'tb)
+                         (list 'return (define 'tb 0))))])))
+      (let [ut (T "Ljava/net/URL;") st (T "Ljava/lang/String;") et (T "Ljava/util/Enumeration;")]
+        (concat
+          (defn* ["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"]
+            "J2g_ClassLoaderFindResourceModule" "a loader's own override, else findResource(name) for no module, null for one"
+            (fn [[mn name]]
+              [(list 'let [(list 'values 'o 'ok)
+                           (list 'assert (list 'interface (list 'FindResource_String_String__URL (with-meta [(tag 'm st) (tag 'n st)] {:tag ut}))) 'x)]
+                     (list 'when 'ok (list 'return (list '.FindResource_String_String__URL 'o mn name))))
+               (list 'return (list 'J2g_ClassLoaderFindResourceModuleSuper 'x mn name))]))
+          (when (jb5-ready? ["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"])
+            [(list 'go/func 'J2g_ClassLoaderFindResourceModuleSuper
+                   "J2g_ClassLoaderFindResourceModuleSuper is ClassLoader's own findResource(moduleName, name): findResource(name) for no module (a loader's own), else null (JB5).\n"
+                   (with-meta [(tag 'x 'ClassLoader_I) (tag 'mn st) (tag 'name st)] {:tag ut})
+                   '(when (!= mn nil) (return nil))
+                   (list 'let [(list 'values 'o 'ok)
+                               (list 'assert (list 'interface (list 'FindResource_String__URL (with-meta [(tag 'n st)] {:tag ut}))) 'x)]
+                         '(when ok (return (.FindResource_String__URL o name))))
+                   '(return nil))])
+          (defn* ["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"]
+            "J2g_ClassLoaderFindResources" "a loader's own override, else none (Collections.emptyEnumeration())"
+            (fn [[name]]
+              [(list 'let [(list 'values 'o 'ok)
+                           (list 'assert (list 'interface (list 'FindResources_String__Enumeration (with-meta [(tag 'n st)] {:tag et}))) 'x)]
+                     (list 'when 'ok (list 'return (list '.FindResources_String__Enumeration 'o name))))
+               (list 'return (jb5-static "java/util/Collections" "emptyEnumeration" "()Ljava/util/Enumeration;"))]))
+          (when (jb5-ready? ["java/lang/ClassLoader" "findResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"])
+            [(list 'go/func 'J2g_ClassLoaderFindResourcesSuper
+                   "J2g_ClassLoaderFindResourcesSuper is ClassLoader's own findResources: none (JB5).\n"
+                   (with-meta [(tag 'x 'ClassLoader_I) (tag 'name st)] {:tag et})
+                   (list 'return (jb5-static "java/util/Collections" "emptyEnumeration" "()Ljava/util/Enumeration;")))]))))))
+
+(defn jb5-init-forms
+  "The REPL's member-table entries of the JB5 support functions j2g writes (and of ClassLoader's resource helpers
+  m/class-loader-resource-helpers and findResource(String), which had none), by owner."
+  []
+  (let [cl-mods {"resources" 0x1 "getSystemResource" 0x9 "getSystemResources" 0x9 "getSystemResourceAsStream" 0x9 "findResource" 0x4}
+        entry (fn [[owner jm desc :as k] f]
+                (let [[ps r] (t/parse-method-desc desc)
+                      mods (or (get jb5-mods k) (when (= owner "java/lang/ClassLoader") (get cl-mods jm)) 0x1)
+                      static? (pos? (bit-and 0x8 mods))
+                      pcs (map #(cut-type-expr :jrt #{} %) ps)
+                      rc (cut-type-expr :jrt #{} r)
+                      call (apply list (symbol f)
+                                  (concat (when-not static? [(arg-conv :jrt (str "L" owner ";") 'this)])
+                                          (map-indexed (fn [i p] (arg-conv :jrt p (list 'aget 'args i))) ps)))]
+                  (when (and rc (every? some? pcs))
+                    (list 'lit 'MethodInfo :Name jm :Params (when (seq ps) (apply list 'lit '(slice (* Class)) pcs))
+                          :Return rc :Modifiers mods
+                          :Invoke (list 'fn '^any [^any this ^{:tag (slice any)} args]
+                                        (if (= "V" r) (list 'do call '(return nil)) (list 'return (result-any :jrt r call))))))))
+        jb5 (for [[k f] m/jb5-support-calls :when (jb5-ready? k)] [k f])
+        cl (when (and (m/translated? "jdk/internal/jrt/ClassPathResources") (m/hand-written? "java/lang/ClassLoader"))
+             (concat
+               (for [[nme desc f] m/class-loader-resource-helpers
+                     :when (and (m/class-loader-resource-ready? nme desc) (#{"resources" "getSystemResource" "getSystemResources" "getSystemResourceAsStream"} nme))]
+                 [["java/lang/ClassLoader" nme desc] f])
+               (when (and (m/translated? "java/net/URL") (m/throwable-print-helper "java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;"))
+                 [[["java/lang/ClassLoader" "findResource" "(Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderFindResource"]])))]
+    (for [[owner ks] (group-by (comp first first) (concat jb5 cl))
+          :let [es (keep (fn [[k f]] (entry k f)) ks)
+                c (m/class-sym :jrt owner "_class")]
+          :when (seq es)]
+      (list 'set! (list '.-Methods (list '.Info c)) (apply list 'append (list '.-Methods (list '.Info c)) es)))))
 
 (defn support-forms
   "j2g's helpers in package jrt (j2g_support): what translated code calls besides jrt's API."
@@ -592,6 +881,8 @@ java-bytecode-1122 MalformedParametersException's (a class defined from bytes' M
      (jrt-default-forwarders)
      ;; ForkJoinPool's ExecutorService methods over translated types (JC7)
      (fjp-support-forms)
+     ;; JB5's members over translated types (m/jb5-support-calls)
+     (jb5-support-forms)
      ;; Runtime.exec's overloads and Date.toInstant for translated calls (m/support-call-helpers;
      ;; JCS77 (a)): as the REPL's reflection entries below do
      (when (and (m/translated? "jdk/internal/jrt/RuntimeExec") (m/hand-written? "java/lang/Runtime"))
@@ -615,6 +906,23 @@ java-bytecode-1122 MalformedParametersException's (a class defined from bytes' M
               '(let [p (SelectorProvider_Provider__SelectorProvider)]
                  (when (== p nil) (panic (NPE)))
                  (return (.InheritedChannel__Channel p))))])
+     ;; ClassLoader.findResource(String) (m/support-call-helpers, jrt-gaps-1202): a loader's own override, else jdk26u's
+     ;; body, null; a super call (m/support-super-helpers) the body alone
+     (when (and (m/translated? "java/net/URL") (m/hand-written? "java/lang/ClassLoader"))
+       (let [ut (m/go-type :jrt "Ljava/net/URL;")
+             st (m/go-type :jrt "Ljava/lang/String;")]
+         [(list 'go/func 'J2g_ClassLoaderFindResource
+                "J2g_ClassLoaderFindResource is ClassLoader.findResource(String) of a loader: its own override, else null.\n"
+                (with-meta [(tag 'cl 'ClassLoader_I) (tag 'name st)] {:tag ut})
+                '(when (== cl nil) (panic (NPE)))
+                (list 'let [(list 'values 'o 'ok)
+                            (list 'assert (list 'interface (list 'FindResource_String__URL (with-meta [(tag 'n st)] {:tag ut}))) 'cl)]
+                      '(when ok (return (.FindResource_String__URL o name))))
+                '(return nil))
+          (list 'go/func 'J2g_ClassLoaderFindResourceSuper
+                "J2g_ClassLoaderFindResourceSuper is super.findResource(String) in a loader: ClassLoader's own body, null.\n"
+                (with-meta [(tag 'cl 'ClassLoader_I) (tag 'name st)] {:tag ut})
+                '(return nil))]))
      ;; ClassLoader's resources for translated calls (m/class-loader-resource-helpers; A5 of the Ghidra
      ;; case study's G1 plan, J2G-SPEC §10.3): a loader's own override of the method first (a translated
      ;; subclass, URLClassLoader's), else jrt's own Java ClassPathResources, which main.ae roots
@@ -1047,7 +1355,8 @@ element cast to CharSequence (the for loop's checkcast), then joined as the arra
           ^{:tag (* String)} [^{:tag (* Locale)} l ^{:tag (* String)} format ^{:tag (* RefArray)} args]
           (.ToString__String (.Format_String_O1__Formatter (Formatter_New_Locale l) format args))))
      ;; Throwable.printStackTrace(PrintStream|PrintWriter) and System.getenv() for the REPL's
-     ;; reflection (step 5 phase 2B): jrt cannot name the translated classes
+     ;; reflection (step 5 phase 2B): jrt cannot name the translated classes; J2g_SystemGetenv also a program's
+     ;; direct call of System.getenv() (m/support-call-helpers, jrt-gaps-1202)
      (when (m/translated? "java/io/PrintWriter")
        (list 'go/func 'J2g_PrintStackTraceWriter
              "J2g_PrintStackTraceWriter is Throwable.printStackTrace(PrintWriter): the trace's text printed.\n"
@@ -1064,6 +1373,13 @@ element cast to CharSequence (the for loop's checkcast), then joined as the arra
              ;; nil check rather than NN (JCS74 (a))
              '(when (== s nil) (panic (NPE)))
              '(.Print_String__V s (StackTraceString t))))
+     ;; System.console() (G4; m/support-call-helpers): java.io.Console's overlay's arbaceConsole(), which is null unless
+     ;; standard input and output are terminals, as jdk26u's
+     (when (m/translated? "java/io/Console")
+       (list 'go/func 'J2g_SystemConsole
+             "J2g_SystemConsole is System.console(): Console.arbaceConsole(), null unless standard input and output are terminals.\n"
+             (with-meta [] {:tag (m/go-type :jrt "Ljava/io/Console;")})
+             (list 'return (list (symbol (str (m/go-name "java/io/Console") "_" (nm/method-base "arbaceConsole" "()Ljava/io/Console;")))))))
      (when (and (m/translated? "java/util/HashMap") (m/translated? "java/util/Collections"))
        (list 'go/func 'J2g_SystemGetenv
              "J2g_SystemGetenv is System.getenv(): the host's environment as an unmodifiable map.\n"
@@ -1120,6 +1436,21 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
 (m/j2g-static?).\n"
              (with-meta [] {:tag (m/go-type :jrt "Ljava/util/Properties;")})
              '(J2g_SystemGetProperties)))
+     ;; System.getSecurityManager() and setSecurityManager(sm) (java-tail-1129; m/j2g-static?): jdk26u's, null (no
+     ;; security manager is ever set) and UnsupportedOperationException, as translated code calls them (XML signature's
+     ;; JavaUtils.checkRegisterPermission, javac's tool world)
+     (when (m/translated? "java/lang/SecurityManager")
+       (list 'go/func 'System_GetSecurityManager__SecurityManager
+             "System_GetSecurityManager__SecurityManager is System.getSecurityManager() as translated code calls it
+(m/j2g-static?): null, as jdk26u's.\n"
+             (with-meta [] {:tag (m/go-type :jrt "Ljava/lang/SecurityManager;")})
+             '(return nil)))
+     (when (m/translated? "java/lang/SecurityManager")
+       (list 'go/func 'System_SetSecurityManager_SecurityManager__V
+             "System_SetSecurityManager_SecurityManager__V is System.setSecurityManager(sm) as translated code calls it
+(m/j2g-static?): UnsupportedOperationException, as jdk26u's.\n"
+             [(tag 'sm (m/go-type :jrt "Ljava/lang/SecurityManager;"))]
+             '(panic (UnsupportedOperationException_New_String (Str "Setting a Security Manager is not supported")))))
      ;; System.getLogger(name) (queue 562, the user's JMS4; m/j2g-static?): jrt's SystemLoggers' logger as the
      ;; translated overlay java.lang.System$Logger
      (when (and (m/translated? "java/lang/System$Logger") (m/translated? "jdk/internal/jrt/SystemLoggers"))
@@ -1156,13 +1487,21 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
              [(tag 'err (m/go-type :jrt "Ljava/io/PrintStream;"))] '(set! System_err err)))
      (when (m/translated? "jdk/internal/jrt/CaseInsensitiveComparator")
        (list 'go/var (tag 'String_CASE_INSENSITIVE_ORDER (m/go-type :jrt "Ljava/util/Comparator;"))))
-     (when (or (m/translated? "jdk/internal/jrt/StandardStreams") (m/translated? "jdk/internal/jrt/CaseInsensitiveComparator"))
+     ;; String.UNICODE_CASEFOLD_ORDER (JBS51 (a)): jrt's FoldCaseComparator's one instance
+     (when (m/translated? "jdk/internal/jrt/FoldCaseComparator")
+       (list 'go/var (tag 'String_UNICODE_CASEFOLD_ORDER (m/go-type :jrt "Ljava/util/Comparator;"))))
+     (when (or (m/translated? "jdk/internal/jrt/StandardStreams") (m/translated? "jdk/internal/jrt/CaseInsensitiveComparator")
+               (m/translated? "jdk/internal/jrt/FoldCaseComparator"))
        (apply list 'go/func 'init []
               (concat
                 (when (m/translated? "jdk/internal/jrt/CaseInsensitiveComparator")
                   (concat (when-not (m/trivial-init? "jdk/internal/jrt/CaseInsensitiveComparator")
                             ['(CaseInsensitiveComparator_Init)])
                           ['(set! String_CASE_INSENSITIVE_ORDER CaseInsensitiveComparator_INSTANCE)]))
+                (when (m/translated? "jdk/internal/jrt/FoldCaseComparator")
+                  (concat (when-not (m/trivial-init? "jdk/internal/jrt/FoldCaseComparator")
+                            ['(FoldCaseComparator_Init)])
+                          ['(set! String_UNICODE_CASEFOLD_ORDER FoldCaseComparator_INSTANCE)]))
                 (when (m/translated? "jdk/internal/jrt/StandardStreams")
                   ['(set! System_in (StandardStreams_In__InputStream))
                    '(set! System_out (StandardStreams_Out__PrintStream))
@@ -1176,7 +1515,17 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                                            '(host s)
                                            '(return))
                                      '(.Print_String__V System_err (Str s))
-                                     '(.Flush__V System_err))))]))))
+                                     '(.Flush__V System_err))))
+                   ;; ThreadGroup.list prints to System.out, as jdk26u's does (JB5; jrt's host stream while it is
+                   ;; null)
+                   (list 'let [(tag 'hostOut (list 'func ['string])) 'StdoutPrint]
+                         (list 'set! 'StdoutPrint
+                               (list 'fn [(tag 's 'string)]
+                                     (list 'when (list '== 'System_out nil)
+                                           '(hostOut s)
+                                           '(return))
+                                     '(.Print_String__V System_out (Str s))
+                                     '(.Flush__V System_out))))]))))
      ;; records' derived equals and hashCode (java.lang.runtime.ObjectMethods)
      '(go/func J2g_ObjHash "J2g_ObjHash is Objects.hashCode.\n" ^int32 [^any x]
         (when (== x nil) (return 0))
@@ -1247,6 +1596,47 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
   [d]
   (str/replace d "/" "."))
 
+;; java-speed2-1129: the typed invokers (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-speed2-1129").
+;; A class's member table has a fifth dispatch function, C_tinvoke, for the methods of at most three
+;; parameters with a primitive parameter or a primitive result (typed-member?): argument i is the long ji
+;; (I J S B C Z), the double di (F D) or the object ai, by its parameter's type, and the result is
+;; returned as (long, double, object): a primitive in the slot of its kind, a reference (nil for void) in
+;; the third. No primitive is boxed into an interface value on the way in or out (the interpreter's
+;; typed calls, Compiler$Evaluator.invokeTypedJ0-3, invokeTypedD0-3, invokeTyped1-3: jrt's natives.ae).
+;; jrt's decodeMembers applies the same rule to each line's descriptor (MethodInfo.TDisp, TRet): keep
+;; them in step.
+
+(defn typed-member?
+  "Whether a method of parameters ps and result r (descriptors) has a case in its class's typed invoker:
+  at most three parameters, and a primitive parameter or a primitive result (jrt's typedMember)."
+  [ps r]
+  (and (<= (count ps) 3) (or (some t/prim? ps) (t/prim? r))))
+
+(defn- typed-arg
+  "Parameter i of type p in the typed invoker: its long, double or object argument as p's Go value."
+  [pkg p i]
+  (let [j (symbol (str "j" i)) d (symbol (str "d" i)) a (symbol (str "a" i))]
+    (case p
+      "Z" (list '!= j 0)
+      "B" (list 'conv 'int8 j)
+      "C" (list 'conv 'uint16 j)
+      "S" (list 'conv 'int16 j)
+      "I" (list 'conv 'int32 j)
+      "J" j
+      "F" (list 'conv 'float32 d)
+      "D" d
+      (arg-conv pkg p a))))
+
+(defn- typed-body
+  "The typed invoker's case of a method of result r whose call is call: the result in its kind's slot."
+  [pkg r call]
+  (case r
+    "V" [call '(return 0 0.0 nil)]
+    "Z" [(list 'if call '(return 1 0.0 nil) '(return 0 0.0 nil))]
+    ("B" "C" "S" "I" "J") [(list 'return (list 'conv 'int64 call) 0.0 nil)]
+    ("F" "D") [(list 'return 0 (list 'conv 'float64 call) nil)]
+    [(list 'return 0 0.0 (result-any pkg r call))]))
+
 (defn member-table-form
   "The MemberTable of class g's tables {:methods :ctors :fields} (amendment SZ3): the members'
   lines as data, and per kind one dispatch function, a switch over the member's index among
@@ -1262,16 +1652,28 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                                        (apply list 'switch 'i cases)
                                        (when ret ['(return nil)]))]))))
           inv (dispatch "invoke" [(tag 'i 'int32) (tag 'this 'any) (tag 'args '(slice any))] 'any (map :body methods))
+          ;; java-speed2-1129: the typed invoker (typed-member?), its results (long, double, object)
+          tinv (let [cases (keep-indexed (fn [i b] (when b (apply list 'case [i] b))) (map :tbody methods))]
+                 (when (seq cases)
+                   (let [sym (symbol (str g "_tinvoke"))]
+                     [sym (list 'go/func sym
+                                [(tag 'i 'int32) (tag 'this 'any) (tag 'j0 'int64) (tag 'j1 'int64) (tag 'j2 'int64)
+                                 (tag 'd0 'float64) (tag 'd1 'float64) (tag 'd2 'float64)
+                                 (tag 'a0 'any) (tag 'a1 'any) (tag 'a2 'any)]
+                                :results '[int64 float64 any]
+                                (apply list 'switch 'i cases)
+                                '(return 0 0.0 nil))])))
           nw (dispatch "new" [(tag 'i 'int32) (tag 'args '(slice any))] 'any (map :body ctors))
           gt (dispatch "get" [(tag 'i 'int32) (tag 'o 'any)] 'any (map :get fields))
           st (dispatch "set" [(tag 'i 'int32) (tag 'o 'any) (tag 'v 'any)] nil (map :set fields))]
-      [(keep second [inv nw gt st])
+      [(keep second [inv tinv nw gt st])
        (list 'addr
              (apply list 'lit (m/jrt-sym pkg "MemberTable")
                     (concat
                       [:Data (str/join "\n" (map :line (concat methods ctors fields)))]
                       (when cut [:Cut true])
                       (when inv [:Invoke (first inv)])
+                      (when tinv [:TInvoke (first tinv)])
                       (when nw [:New (first nw)])
                       (when gt [:Get (first gt)])
                       (when st [:Set (first st)]))))])))
@@ -1311,17 +1713,21 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                               private (m/private? mm)
                               args (map-indexed (fn [i p] (arg-conv pkg p (list 'aget 'args i))) ps)
                               recv (list 'assert rty 'this)
-                              call (cond static (apply list (symbol (str g "_" base)) args)
-                                         ;; private methods are not virtual (code/invoke-val): an
-                                         ;; interface's its function, a non-leaf class's its Impl_
-                                         (and private iface) (apply list (symbol (str g "_" base)) recv args)
-                                         (and private (not leaf))
-                                         (apply list (symbol (str ".Impl_" base)) (list (symbol (str ".Self_" g)) recv) recv args)
-                                         :else (apply list (symbol (str "." base)) recv args))
-                              ]]
+                              call-of (fn [args]
+                                        (cond static (apply list (symbol (str g "_" base)) args)
+                                              ;; private methods are not virtual (code/invoke-val): an
+                                              ;; interface's its function, a non-leaf class's its Impl_
+                                              (and private iface) (apply list (symbol (str g "_" base)) recv args)
+                                              (and private (not leaf))
+                                              (apply list (symbol (str ".Impl_" base)) (list (symbol (str ".Self_" g)) recv) recv args)
+                                              :else (apply list (symbol (str "." base)) recv args)))
+                              call (call-of args)]]
                     (do (run! cls ps) (cls r)
                         {:line (str "M" (bit-and (:flags mm) 0x1fff) " " (:name mm) " " (dotted-desc (:desc mm)))
-                         :body (if (= "V" r) [call '(return nil)] [(list 'return (result-any pkg r call))])}))
+                         :body (if (= "V" r) [call '(return nil)] [(list 'return (result-any pkg r call))])
+                         ;; java-speed2-1129: the typed invoker's case (typed-body), for typed-member?'s methods
+                         :tbody (when (typed-member? ps r)
+                                  (typed-body pkg r (call-of (map-indexed (fn [i p] (typed-arg pkg p i)) ps))))}))
           ;; --program: the public methods that do not exist in Go (their descriptors name
           ;; classes outside the world), as entries that throw, so that code naming them
           ;; analyzes (RT/toUrl) and fails when run (EVAL-NOTES.md, "Cut classes")
@@ -1352,7 +1758,12 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                         jparams (fn [mm] (vec (map jname (first (t/parse-method-desc (:desc mm))))))
                         ;; the JVM's order of the overloads of each name of more than one (the
                         ;; edge's :method-order: their parameters, in getDeclaredMethods's order)
-                        order (edge/jvm :method-order n #(method-order n mms))]
+                        order (edge/jvm :method-order n #(method-order n mms)
+                                        ;; the overloads asked (edge-asked.edn: the own recorder checks the
+                                        ;; recorded order covers them)
+                                        (into (sorted-map)
+                                              (for [[nme k] (frequencies (map :name mms)) :when (> k 1)]
+                                                [nme (vec (sort (distinct (map :desc (filter #(= nme (:name %)) mms)))))])))]
                     (assert (= (count mms) (count methods)))
                     (map (fn [[_ i]] (nth (vec methods) i))
                          (sort-by (fn [[mm i]]
@@ -1373,12 +1784,6 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                                  :let [[ps _] (t/parse-method-desc (:desc mm))]]
                              (do (run! cls ps)
                                  {:line (str "c" (bit-and (:flags mm) 0x1fff) " " (dotted-desc (:desc mm)))}))))
-          abstract-ctors (when (and abstract (not iface))
-                           (for [mm (d/class-methods n)
-                                 :when (and (public? mm) (= "<init>" (:name mm)))
-                                 :let [[ps _] (t/parse-method-desc (:desc mm))]]
-                             (do (run! cls ps)
-                                 {:line (str "c" (bit-and (:flags mm) 0x1fff) " " (dotted-desc (:desc mm)))})))
           ;; an inner member class's constructors too (h-java-members: AbstractQueuedSynchronizer's ConditionObject,
           ;; which a subclass makes with new ConditionObject()): their outer instance first, as the JVM's
           ;; reflection gives them (getParameterTypes), which the interpreter's env drops (inner-member?); a
@@ -1410,6 +1815,19 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                       {:line (str "C" (bit-and (:flags mm) 0x1fff) " " (dotted-desc real))
                        :body [(list 'return (apply list (symbol (nm/new-name g real))
                                                    (map-indexed (fn [i p] (arg-conv pkg p (list 'aget 'args i))) rps)))]}))
+          ;; an abstract class's (below): javac's descriptor too, an inner member class's outer instance first
+          ;; (java-small-1128: TypeAnnotationReflection's Outer2.TestClassException2.class.getDeclaredConstructor(Outer2.class),
+          ;; t04723 compiled: NoSuchMethodException), as the concrete classes' constructors above
+          abstract-ctors (when (and abstract (not iface))
+                           (for [mm (d/class-methods n)
+                                 :when (and (public? mm) (= "<init>" (:name mm)))
+                                 :let [real (a/ctor-real-desc n mm)
+                                       [ps _] (t/parse-method-desc (:desc mm))
+                                       [rps _] (t/parse-method-desc real)
+                                       desc (if (and (not= (count ps) (count rps)) (inner-ctor? ps rps)) real (:desc mm))
+                                       [dps _] (t/parse-method-desc desc)]]
+                             (do (run! cls dps)
+                                 {:line (str "c" (bit-and (:flags mm) 0x1fff) " " (dotted-desc desc))})))
           ;; a --program's own class's synthetic fields too (this$N, val$x), as the interpreter's (java-tail-1125)
           fields (for [f (concat (when (and own (not iface)) (d/synthetic-fields n)) (d/class-fields n))
                        ;; the reflection roots' fields (m/reflection-roots: the user's short list of 2026-11-24)
@@ -1445,6 +1863,29 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                           {:line (str "m" (bit-and flags 0x1fff) " " name " " (dotted-desc desc))})))]
         {:methods (concat methods synth) :ctors (concat ctors absent-ctors abstract-ctors) :fields fields}))))
 
+(declare cut-type-expr)
+
+(defn permits
+  "JBS54 (a) (doc/go/JAVA-BASE-SURVEY.md): the permitted subclasses of the world of class n (dd its declaration) when it
+  is sealed, as javac's PermittedSubclasses attribute orders them, else nil. A class its forms declare sealed: its permits
+  clause's classes of the world (the forms' :permits), or with none its direct subtypes of the world (javac infers those
+  of its compilation unit, and refused any other) in the analysis's definition order (javac's is by position in the unit;
+  a class the unit did not define, jrt's, last by name); an enum with a constant's class body (JLS 8.9: implicitly
+  sealed): those classes."
+  [n dd]
+  (let [enum-bodies (when (= :enum (:kind dd))
+                      (seq (filter #(:enum-body (a/decl %)) (m/subclasses n))))]
+    (when (or (:sealed (:meta dd)) enum-bodies)
+      (if-let [ps (seq (:permits dd))]
+        (vec (filter m/in-world? ps))
+        (let [subs (or enum-bodies
+                       (if (m/interface? n)
+                         (filter #(some #{n} (:interfaces (m/info %))) (concat (m/T) (keys (:jrt-classes m/*w*))))
+                         (m/subclasses n)))
+              ^java.util.List order (or (some-> a/*unit* :order deref) [])
+              pos (fn [c] (let [i (.indexOf order c)] (if (neg? i) Integer/MAX_VALUE i)))]
+          (vec (sort-by (fn [c] [(pos c) c]) (distinct (seq subs)))))))))
+
 (defn class-registration
   "C_class (Define, hierarchy only) and the init function setting its function and table
   fields (§5.11, amendment J1)."
@@ -1457,8 +1898,18 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
           sup (:super dd)
           ;; a superinterface outside the world stands for its own superinterfaces (JDK 21's
           ;; SequencedCollection between List and Collection), so that getInterfaces still
-          ;; reaches Collection (core's print-method preferences: EVAL-NOTES.md)
-          ifaces (distinct (mapcat (fn up [i] (if (m/in-world? i) [i] (mapcat up (:interfaces (m/info i)))))
+          ;; reaches Collection (core's print-method preferences: EVAL-NOTES.md); A32-edt (the Ghidra
+          ;; demo's G2, 2026-12-06: Ghidra's GhidraSwingTimer, an ActionListener, refused by Timer's
+          ;; EventListenerList.add) it is listed too, as its cut Class object (c/class-val records it),
+          ;; before them, when this package can name it (cut-type-expr): Class.isInstance, isAssignableFrom
+          ;; and j2g's instanceof and checkcast of it (code/outside-interface?) walk the class's
+          ;; supertypes to it, true as on the JVM; review-1206: alone, as on the JVM (getInterfaces lists the direct
+          ;; superinterfaces), since its cut Class object lists its own superinterfaces, those outside the world as cut
+          ;; classes too (cut-closure, cut-forms); one this package cannot name still stands for its own
+          ifaces (distinct (mapcat (fn up [i] (cond
+                                                (m/in-world? i) [i]
+                                                (and (env/interface? i) (cut-type-expr pkg #{i} (str "L" i ";"))) [i]
+                                                :else (mapcat up (:interfaces (m/info i)))))
                                    (:interfaces dd)))
           ;; a compiled fn's code (S6, :c2j/code) has none: nothing reflects on it, its fn's
           ;; class is made at run time (SA154)
@@ -1522,6 +1973,9 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                       ;; CDR10: the allocation for deserialization (jrt's SerialAlloc)
                       (when (m/serial-super n)
                         [(list 'set! (list '.-SerialNew 'i) (symbol (str g "_SerialNew")))])
+                      ;; G4's A35: the allocation Unsafe.allocateInstance makes
+                      (when (m/alloc-new? n)
+                        [(list 'set! (list '.-Alloc 'i) (symbol (str g "_Alloc")))])
                       ;; JCS168: the default serialVersionUID computed ahead of time (m/serial-uid)
                       (when-let [v (m/serial-uid n)]
                         [(list 'set! (list '.-SerialUID 'i) v)
@@ -1533,6 +1987,13 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                                               [(symbol (str g "__VALUES"))])))])
                       (when (member-table-form pkg g tables)
                         [(list 'set! (list '.-Table 'i) (symbol (str g "_members")))])
+                      ;; JBS54 (a): a sealed class, its permitted subclasses (Class.isSealed, getPermittedSubclasses)
+                      (when-let [ps (permits n dd)]
+                        (cons (list 'set! (list '.-Sealed 'i) true)
+                              (when (seq ps)
+                                [(list 'set! (list '.-Permits 'i)
+                                       (apply list 'lit (list 'slice (list '* (m/jrt-sym pkg "Class")))
+                                              (map #(c/class-val (str "L" % ";")) ps)))])))
                       ;; F14: an annotation type's objects (decls/annotation-impl-forms)
                       (when (= :annotation (:kind dd))
                         [(list 'set! (list '.-AnnNew 'i) (symbol (str g "_AnnNew")))])
@@ -1543,14 +2004,27 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
 (defn cut-forms
   "Class objects of classes outside the closed world that code names (class literals):
   registered by name only, so that Class.forName finds them and nothing is their instance
-  (\"cut\" classes, J2G-SPEC §4.1)."
-  [pkg classes]
+  (\"cut\" classes, J2G-SPEC §4.1). cuts: every cut class of the program (cut-type-expr's)."
+  ([pkg classes] (cut-forms pkg (set classes) classes))
+  ([pkg cuts classes]
+  ;; the world's classes named as package pkg sees them (jrt.EventListener_class from arbace/lang: a
+  ;; --program's cut classes of its own packages over the world's types, the Ghidra demo's sleighcompile,
+  ;; 2026-12-01), which c/class-val gives only inside a function's state (c/*f*'s :pkg); one with no Class
+  ;; object there (jrt's hand-written class without one, a class of arbace/lang named from jrt) stands for
+  ;; its own supertypes, as one outside the world does
+  (let [cls (fn [i] (when (m/in-world? i) (cut-type-expr pkg cuts (str "L" i ";"))))
+        ;; review-1206: a superinterface outside the world that is a cut interface too (cut-closure puts a cut interface's
+        ;; outside superinterfaces among the cuts) is named as its cut Class object, so that
+        ;; MouseListener.class.isAssignableFrom(MouseInputListener.class) holds as on the JVM
+        cls-i (fn [i] (or (cls i)
+                          (when (and (contains? cuts i) (env/interface? i)) (cut-type-expr pkg cuts (str "L" i ";")))))]
+  (doall
   (for [n (sort classes)
-        ;; its superinterfaces in the world, one outside standing for its own (as a class's ifaces
+        ;; its superinterfaces in the world or cut, one outside standing for its own (as a class's ifaces
         ;; above): an annotation type's java.lang.annotation.Annotation, so that
         ;; Class.forName("java.lang.SuppressWarnings").asSubclass(Annotation.class) holds (JCS51's
         ;; TestElementsAnnotatedWith; queue 575)
-        :let [is (distinct (mapcat (fn up [i] (if (m/in-world? i) [i] (mapcat up (:interfaces (env/info i)))))
+        :let [is (distinct (mapcat (fn up [i] (if (cls-i i) [i] (mapcat up (:interfaces (env/info i)))))
                                    (:interfaces (env/info n))))
               ;; an annotation type is one (Class.isAnnotation: RoundEnvironment.getElementsAnnotatedWith's check)
               ann (some-> (:flags (env/info n)) (bit-and 0x2000) pos?)]]
@@ -1569,15 +2043,36 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                                              (let [sup (loop [s (:super (env/info n))]
                                                          (cond (nil? s) nil
                                                                (= s "java/lang/Object") nil
-                                                               (m/in-world? s) s
+                                                               (cls s) s
                                                                :else (recur (:super (env/info s)))))]
                                                (if sup
-                                                 (c/class-val (str "L" sup ";"))
+                                                 (cls sup)
                                                  (m/jrt-sym pkg "Object_class"))))]
                                    (when (seq is)
                                      [:Interfaces (apply list 'lit (list 'slice (list '* (m/jrt-sym pkg "Class")))
-                                                         (map #(c/class-val (str "L" % ";")) is))])
-                                   [:Go (str (nm/pkg-path pkg) "." (m/go-name n) " (cut)")])))))))
+                                                         (map cls-i is))])
+                                   [:Go (str (nm/pkg-path pkg) "." (m/go-name n) " (cut)")]))))))))))
+
+(defn cut-closure
+  "The cut classes `cuts` (a set of internal names) with the superinterfaces outside the world of each cut interface,
+  transitively, those the platform declares (env/info): their cut Class objects, which cut-forms defines and names in
+  the cut interface's ClassInfo, so that the JVM's subtyping among interfaces outside the world holds (review-1206:
+  MouseInputListener's MouseListener and MouseMotionListener), and a class of the world implementing one lists only
+  its direct interfaces (class-registration). A superinterface whose Go name another cut of its Go package has (a
+  namesake: javax.print.attribute.AttributeSet beside javax.swing.text.AttributeSet, both AttributeSet_class in jrt) is
+  left out, as main leaves out a --program's cut candidate (n3-fixes-1206): the cut interface's ClassInfo stands for its
+  own superinterfaces there (cut-forms), as before review-1206. The cuts are taken in order, the first namesake kept."
+  [cuts]
+  (let [gname (fn [c] [(m/pkg c) (m/go-name c)])]
+    (loop [todo (seq (sort cuts)) acc (set cuts) names (set (map gname cuts))]
+      (if-let [[n & more] todo]
+        (let [ups (when (and (not (m/in-world? n)) (env/info n) (env/interface? n))
+                    (remove #(or (contains? acc %) (m/in-world? %) (nil? (env/info %))) (:interfaces (env/info n))))
+              [ups names] (reduce (fn [[ups names] u]
+                                    (if (contains? names (gname u)) [ups names] [(conj ups u) (conj names (gname u))]))
+                                  [[] names] ups)]
+          (recur (seq (concat more ups)) (into acc ups) names))
+        acc))))
 
 (defn support-table-forms
   "The member table entries of jrt's statics and methods that j2g writes (J2G-NOTES.md, phase
@@ -1628,6 +2123,7 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
         pst-w? (m/translated? "java/io/PrintWriter")
         pst-s? (m/translated? "java/io/PrintStream")
         getenv? (and (m/translated? "java/util/HashMap") (m/translated? "java/util/Collections"))
+        console? (m/translated? "java/io/Console")
         props? (m/translated? "java/util/Properties")
         logger? (and (m/translated? "java/lang/System$Logger") (m/translated? "jdk/internal/jrt/SystemLoggers"))
         ;; Runtime.exec over the translated ProcessBuilder, through jrt's own Java RuntimeExec
@@ -1641,6 +2137,8 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
         ;; ARBACE_PATH's files; JRT-NOTES.md, "Resources by URL")
         cp-resources? (m/translated? "jdk/internal/jrt/ClassPathResources")
         ci? (m/translated? "jdk/internal/jrt/CaseInsensitiveComparator")
+        ;; String.UNICODE_CASEFOLD_ORDER (JBS51 (a))
+        fc? (m/translated? "jdk/internal/jrt/FoldCaseComparator")
         ;; Date's members that name java.time.Instant, which jrt's own build cannot (JRT-NOTES.md,
         ;; phase 2B "Dates")
         instant? (m/translated? "java/time/Instant")
@@ -1672,10 +2170,12 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                    (when (protection-domain?)
                      [(sig "getProtectionDomain" [] 'ProtectionDomain_class 0x1
                            '(.GetProtectionDomain__ProtectionDomain ((inst As (* Class)) this)))]))]
-    (when (or (seq str-ms) (seq cls-ms) streams? loaders? ci? pst-w? pst-s? getenv? instant? props? exec? flags? tann? inherited? ver-opt? ver-list? stacks? logger?
+    (when (or (seq str-ms) (seq cls-ms) streams? loaders? ci? fc? pst-w? pst-s? getenv? instant? props? exec? flags? tann? inherited? ver-opt? ver-list? stacks? logger? console?
               (parameters?) string-transform? object-finalize?)
       [(apply list 'go/func 'init []
               (concat
+                ;; JB5's support functions (m/jb5-support-calls) and ClassLoader's resource helpers
+                (jb5-init-forms)
                 (when tann?
                   (for [[t jm arr] type-annotation-calls
                         :let [c (symbol (str t "_class"))]]
@@ -1756,6 +2256,11 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                           (append (.-Methods (.Info Thread_class))
                                   (lit MethodInfo :Name "getAllStackTraces" :Return Map_class :Modifiers 0x9
                                        :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (Thread_GetAllStackTraces__Map)))))])
+                (when console?
+                  [(list 'set! '(.-Methods (.Info System_class))
+                         (list 'append '(.-Methods (.Info System_class))
+                               (list 'lit 'MethodInfo :Name "console" :Return (symbol (str (m/go-name "java/io/Console") "_class")) :Modifiers 0x9
+                                     :Invoke '(fn ^any [^any this ^{:tag (slice any)} args] (J2g_SystemConsole)))))])
                 (when getenv?
                   ['(set! (.-Methods (.Info System_class))
                           (append (.-Methods (.Info System_class))
@@ -1809,6 +2314,11 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                           (append (.-Fields (.Info String_class))
                                   (lit FieldInfo :Name "CASE_INSENSITIVE_ORDER" :Type Comparator_class :Modifiers 0x19
                                        :Get (fn ^any [^any o] String_CASE_INSENSITIVE_ORDER))))])
+                (when fc?
+                  ['(set! (.-Fields (.Info String_class))
+                          (append (.-Fields (.Info String_class))
+                                  (lit FieldInfo :Name "UNICODE_CASEFOLD_ORDER" :Type Comparator_class :Modifiers 0x19
+                                       :Get (fn ^any [^any o] String_UNICODE_CASEFOLD_ORDER))))])
                 (when loaders?
                   [(list 'set! '(.-Methods (.Info Thread_class))
                          (list 'append '(.-Methods (.Info Thread_class))
@@ -1894,7 +2404,7 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
 (defn- cut-type-expr
   "The Class expression of type descriptor d (a cut class's member names it) from pkg, or nil
   when the Go build has no Class object for it there (a class outside the world that is not
-  cut, or one of arbace/lang named from jrt)."
+  cut, one of arbace/lang named from jrt, or a split program's class of a package not below pkg)."
   [pkg cuts d]
   (cond
     (t/prim-desc->name d) (symbol (str (if (= pkg :jrt) "" "jrt/") "Prim_" (t/prim-desc->name d)))
@@ -1902,7 +2412,11 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
     :else (let [n (t/desc->internal d)]
             (when (and (or (m/in-world? n) (contains? cuts n))
                        (or (= :jrt (m/pkg n)) (= pkg (m/pkg n))
-                           (and (not= pkg :jrt) (= :lang (m/pkg n))))
+                           (and (not= pkg :jrt) (= :lang (m/pkg n)))
+                           ;; a split program's class of a lower package (stage (c): the class graph's cut edges
+                           ;; put a cut class's supertypes at or below its package)
+                           (and (nm/program-pkg? pkg) (nm/program-pkg? (m/pkg n))
+                                (< 0 (nm/class-pkg-rank (m/pkg n)) (nm/class-pkg-rank pkg))))
                        ;; jrt's hand-written classes without a Class object
                        (or (not (m/hand-written? n)) (= n "java/lang/Object")
                            (contains? (:vars (:jrt m/*w*)) (str (m/go-name n) "_class"))))
@@ -2010,10 +2524,56 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                  (apply list 'lit '(slice (func [])) (for [n classes] (m/class-sym pkg n "_Init")))
                  (apply list 'lit '(slice string) (map m/go-qualified-name classes))))]))
 
+(defn- go-fn-name
+  "The Go function name runtime.Frame.Function gives top-level form f of package pkg (a go/func's pkg.F, a go/method's
+  pkg.(*T).M or pkg.T.M by its receiver's tag), or nil for another form or a generic function."
+  [pkg f]
+  (when (and (seq? f) (#{'go/func 'go/method} (first f)) (symbol? (second f)))
+    (let [[_ nm & more] f
+          params (first (filter vector? more))]
+      (when (and params (not (some #{:type-params} more)))
+        (str (nm/pkg-path pkg) "."
+             (if (= 'go/func (first f))
+               nm
+               (let [rt (:tag (meta (first params)))]
+                 (cond (and (seq? rt) (= '* (first rt)) (symbol? (second rt))) (str "(*" (second rt) ")." nm)
+                       (symbol? rt) (str rt "." nm)))))))))
+
+(defn literal-frames
+  "java-ffm-1127: the frames of the lambdas' and method references' Go function literals in class n's top-level forms
+  (code/lambda-val, method-ref-val: a literal tagged :j2g/frame), [go-name class method elide] each, named as gc names a
+  function literal: its function's name and .funcK, K counting the function's literals in source order from 1, a literal
+  in a literal L L's name and .K (cmd/compile/internal/ir's closureName; an inlined function's literals keep their
+  names). A lambda's literal is the frame of javac's lambda$M$N method of its class, a method reference's is elided (the
+  JVM's frame of it is its hidden class's, which the adapter's frame stands for: StackWalker hides it). A literal whose
+  tag was lost to a rewrite has no entry: its frame is its function's, as a try body's."
+  [n forms]
+  (let [pkg (m/pkg n)
+        out (volatile! [])]
+    (doseq [f forms
+            :let [g (go-fn-name pkg f)]
+            :when g]
+      (letfn [(scan [x prefix nested ^objects k]
+                (cond
+                  (and (seq? x) (= 'fn (first x)))
+                  (let [i (aset k 0 (inc (aget k 0)))
+                        nm (str prefix (if nested "." ".func") i)]
+                    (when-let [fr (:j2g/frame (meta x))]
+                      (vswap! out conj [nm (str/replace (or (:class fr) n) "/" ".") (or (:method fr) "") (boolean (:elide fr))]))
+                    (let [k2 (object-array [0])]
+                      (doseq [y (rest x)] (scan y nm true k2))))
+                  (or (seq? x) (vector? x)) (doseq [y x] (scan y prefix nested k))
+                  (map? x) (doseq [[a b] x] (scan a prefix nested k) (scan b prefix nested k))
+                  :else nil))]
+        (let [k (object-array [0])]
+          (doseq [y (nnext f)] (scan y g false k)))))
+    @out))
+
 (defn frames-forms
   "The frame table (§7.9.6, amendment J4): entries for methods whose Java names the demangler
   cannot read back (names with _ or $, or not starting with a lower case letter: the demangler
-  lowers the Go name's first letter, GenerifyStackTraces' A(), t04684)."
+  lowers the Go name's first letter, GenerifyStackTraces' A(), t04684); since java-ffm-1127 the
+  lambdas' and method references' function literals (literal-frames, merged in the package state's :frames)."
   [pkg classes]
   (let [entries (for [n classes
                       :when (a/decl n)
@@ -2035,7 +2595,11 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                             ;; a class initialized at start: the guard-free entry too (Futamura F4)
                             gofns (if (and static (m/start-class? n)) [gofn (str gofn "_NoInit")] [gofn])]
                       gf gofns]
-                  (list 'lit '_ gf (str/replace n "/" ".") (:name mm) 0))]
+                  (list 'lit '_ gf (str/replace n "/" ".") (:name mm) 0))
+        ;; java-ffm-1127: the lambdas' and method references' literals (literal-frames), sorted by their Go names
+        entries (concat entries
+                        (for [[gn cls mth elide] (sort-by first (distinct (some-> (:frames c/*pkgstate*) deref)))]
+                          (list 'lit '_ gn cls mth (if elide 1 0))))]
     (when (seq entries)
       [(list 'go/func 'init []
              (list (m/jrt-sym pkg "RegisterFrames") (apply list 'lit (list 'slice (m/jrt-sym pkg "FrameInfo")) entries)))])))

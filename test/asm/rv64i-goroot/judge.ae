@@ -1,0 +1,133 @@
+(ns asm.rv64i-goroot
+  "bin/rv64i goroot-check's judgment (RV8; doc/asm/RISCV64-SURVEY.md \"As built: RV8, the preparation\"; a64i's AR24 the model): each
+  program of goi's $GOROOT/test corpus (the run, rundir, buildrundir and runindir programs of test/goi/check-linux-amd64.edn) built
+  for linux/riscv64 and run on rv64i (test/asm/rv64i-goroot/one.bash's raw rows, results.tsv). There is no riscv64 CPU: a row
+  `[PROGRAM RESULT DETAIL]` is :pass (rv64i's run meets the test's own standard: status 0, the golden .out or no output), else a
+  class of test/asm/divergences-rv64i-goroot.edn: :gc-amd64 (neither rv64i's run nor gc's amd64 run meets the standard, and they
+  are equal), :not-riscv64 (the program's build constraint excludes linux/riscv64), :driver-skip (the action sets -goexperiment or
+  -godebug; gc's amd64 run timed out), or the class test/asm/rv64i-goroot/known.edn gives a program rv64i's run differs on, times
+  out on or that does not build (arch-dependent outputs by reason; rv64i's faults, pending); one it does not give is failing. Held
+  to test/asm/rv64i-goroot-results-riscv64.edn (RECORD: rewritten from a whole run without failures); a partial run (PARTIAL) to the
+  recorded rows of its programs. The negative controls (test/asm/rv64i-goroot/controls.txt) judged from the runs' digests must fail."
+  (:require [arbace.string :as str]))
+
+(def header
+  (str ";; rv64i's $GOROOT/test check (bin/rv64i goroot-check; doc/asm/RISCV64-SURVEY.md \"As built: RV8, the preparation\"): the run, rundir,\n"
+       ";; buildrundir and runindir programs of goi's linux record built for linux/riscv64 by TamaGo's go1.27.1 and run on rv64i: :pass (rv64i's\n"
+       ";; run meets the test's own standard), else a class of test/asm/divergences-rv64i-goroot.edn. Written by\n"
+       ";; `bin/rv64i goroot-check --record`. Read with the Clojure reader.\n"))
+
+(defn- exists? [^String p] (.exists (java.io.File. p)))
+
+(defn- tsv [^String path]
+  (if (exists? path)
+    (vec (for [l (str/split-lines (slurp path)) :when (seq l)] (str/split l #"\t" -1)))
+    []))
+
+(defn rows
+  "The run's rows from the raw rows RAW ([PROGRAM RAW DETAIL STATS]) and the known programs KNOWN ({PROGRAM [CLASS REASON]})."
+  [raw known]
+  (vec (for [[p r dt] raw]
+         (let [[kc kr] (known p)]
+           (case r
+             "pass" [p :pass ""]
+             "ref" [p :gc-amd64 dt]
+             "constraint" [p :not-riscv64 dt]
+             ;; a known program's amd64 reference run can time out under load (nosplit.go: the go command many times): its class is the known one
+             "skip" (if kc [p kc (str kr " (" r ")")] [p :driver-skip dt])
+             "speed" (if kc [p kc (str kr " (" r ")")] [p :speed "known over rv64i's budget: rv64i not run"])
+             ;; a known row's detail its reason and the raw result, never the run's own words (times, paths, dates): the record stable
+             (if kc
+               [p kc (str kr " (" r ")")]
+               [p (keyword (str "failing-" r)) dt]))))))
+
+(defn key-problem
+  "RVS104 (a), R2 (the user, 2026-12-07): the key of a :not-riscv64 row [PROGRAM :not-riscv64 DETAIL], an :na class's: DETAIL a
+  //go:build line the program's own source ($GOROOT/test/PROGRAM, GOROOT) holds before its package clause, and that line excluding
+  linux/riscv64 without cgo under the tags TAGS (one.bash's: the driver's shouldTest); nil when it holds, else why not."
+  [goroot tags p dt]
+  (let [f (str goroot "/test/" p)
+        lines (when (exists? f) (take-while #(not (str/starts-with? % "package ")) (str/split-lines (slurp f))))
+        tagset (set (str/split (str/trim (str tags)) #"\s+"))
+        expr (when (str/starts-with? (str dt) "//go:build ") (subs dt 11))
+        ;; the expression with each tag its truth, then read and evaluated as and/or/not over booleans
+        value (fn [e] (let [t (-> e
+                                  (str/replace #"[A-Za-z0-9_.]+" #(if (tagset %) " true " " false "))
+                                  (str/replace "&&" " and ") (str/replace "||" " or ") (str/replace "!" " not "))]
+                        (letfn [(ev [toks] ; recursive descent: or of ands of unary
+                                  (let [[a r] (ev-and toks)]
+                                    (loop [a a r r] (if (= (first r) "or") (let [[b r2] (ev-and (rest r))] (recur (or a b) r2)) [a r]))))
+                                (ev-and [toks]
+                                  (let [[a r] (ev-un toks)]
+                                    (loop [a a r r] (if (= (first r) "and") (let [[b r2] (ev-un (rest r))] (recur (and a b) r2)) [a r]))))
+                                (ev-un [toks]
+                                  (case (first toks)
+                                    "not" (let [[a r] (ev-un (rest toks))] [(not a) r])
+                                    "(" (let [[a r] (ev (rest toks))] [a (rest r)])
+                                    [(= "true" (first toks)) (rest toks)]))]
+                          (first (ev (remove str/blank? (str/split (-> t (str/replace "(" " ( ") (str/replace ")" " ) ")) #"\s+")))))))]
+    (cond (nil? expr) (str p ": :not-riscv64 with no //go:build line as its detail")
+          (nil? lines) (str p ": no source at " f)
+          (not (some #{dt} lines)) (str p ": its source holds no line " (pr-str dt) " before its package clause")
+          (value expr) (str p ": " dt " holds for linux/riscv64: the driver runs it")
+          :else nil)))
+
+(defn- digests [w p] (let [f (str w "/res/" (str/replace p "/" "__") ".dig")] (when (exists? f) (first (tsv f)))))
+
+(defn control
+  "A negative control KIND SUBJECT REFERENCE from the runs' digests in W (status, stdout, stderr's head, all output, the golden's):
+  `cross` (SUBJECT's rv64i run, status, stdout and stderr's head, against REFERENCE's), `golden` (SUBJECT's output against
+  REFERENCE's golden .out): differs as it must, same, or left (not run)."
+  [w kind subj ref]
+  (let [s (digests w subj) r (digests w ref)]
+    (cond (or (nil? s) (nil? r)) "left"
+          (= kind "cross") (if (= (subvec s 0 3) (subvec r 0 3)) "same" "differs")
+          (= kind "golden") (if (= (nth s 3) (nth r 4)) "same" "differs")
+          :else (str "unknown kind " kind))))
+
+(defn main [root w results record partial]
+  (let [rpath (str root "/test/asm/rv64i-goroot-results-riscv64.edn")
+        classes (set (map :id (read-string (slurp (str root "/test/asm/divergences-rv64i-goroot.edn")))))
+        known (into {} (for [[p c r] (read-string (slurp (str root "/test/asm/rv64i-goroot/known.edn")))] [p [c r]]))
+        raw (tsv results)
+        run (rows raw known)
+        ran (set (map first run))
+        old (if (exists? rpath) (read-string (slurp rpath)) [])
+        oldm (into {} (map (fn [[i c]] [i c]) old))
+        problems (atom [])
+        ins (reduce + 0 (for [[_ _ _ s] raw :let [[_ n] (re-find #" (\d+) instructions" (str s))] :when n] (Long/parseLong n)))
+        ms (reduce + 0 (for [[_ _ _ s] raw :let [[_ n] (re-find #"rv64i (\d+)ms" (str s))] :when n] (Long/parseLong n)))]
+    (println (str "rv64i goroot-check: " (count (filter #(= :pass (second %)) run)) " of " (count run) " pass; "
+                  (pr-str (into (sorted-map) (dissoc (frequencies (map second run)) :pass)))
+                  "; rv64i " ins " instructions in " (quot ms 1000) " s of runs"))
+    ;; R2's key (RVS104 (a)): every :not-riscv64 row's //go:build line the program's own, excluding linux/riscv64
+    (doseq [[i c dt] run :when (= c :not-riscv64) :let [k (key-problem (System/getenv "GOROOT") (System/getenv "TAGS") i dt)] :when k]
+      (swap! problems conj (str "R2's key: " k)))
+    (doseq [[i c dt] run]
+      (cond (str/starts-with? (name c) "failing-") (swap! problems conj (str "failing: " i " " (subs (name c) 8) " " dt))
+            (and (not= c :pass) (not (classes c))) (swap! problems conj (str "unclassed: " i " " (name c) " " dt))))
+    (doseq [[p [c]] known :when (and (ran p) (= :pass (second (first (filter #(= p (first %)) run)))))]
+      (println (str "rv64i goroot-check: known " p " (" (name c) ") passes now")))
+    (if (and (seq record) (empty? @problems))
+      (do (spit rpath (str header "[\n" (apply str (map (fn [r] (str (pr-str r) "\n")) (sort-by first run))) "]\n"))
+          (println (str "rv64i goroot-check: recorded " (count run) " rows into test/asm/rv64i-goroot-results-riscv64.edn")))
+      (do (doseq [[i c] run :let [o (oldm i)]]
+            (cond (nil? o) (swap! problems conj (str "not recorded: " i))
+                  (and (= o :pass) (not= c :pass)) (swap! problems conj (str i ": " (name c) ", recorded :pass"))))
+          (when-not (seq partial)
+            (doseq [[i] old :when (not (ran i))] (swap! problems conj (str "recorded, not run: " i))))))
+    (let [cf (str root "/test/asm/rv64i-goroot/controls.txt")]
+      (doseq [l (str/split-lines (slurp cf)) :let [l (str/trim l)] :when (and (seq l) (not (str/starts-with? l "#")))]
+        (let [[id kind subj ref] (str/split l #"\s+")
+              ;; kind key (RVS104 (a)): SUBJECT classed :not-riscv64 with REFERENCE's //go:build line (the record's) must be refused
+              v (if (= kind "key")
+                  (let [dt (some (fn [[p c d]] (when (and (= p ref) (= c :not-riscv64)) d)) old)]
+                    (cond (nil? dt) "left"
+                          (key-problem (System/getenv "GOROOT") (System/getenv "TAGS") subj dt) "differs"
+                          :else "same"))
+                  (control w kind subj ref))]
+          (cond (= v "differs") (println (str "control " id ": fails as it must"))
+                (= v "left") (println (str "control " id ": left (not in this run)"))
+                :else (swap! problems conj (str "control " id ": " v))))))
+    (doseq [p @problems] (println (str "FAIL: " p)))
+    (if (empty? @problems) (println "rv64i goroot-check: ok") (System/exit 1))))

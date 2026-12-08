@@ -152,7 +152,13 @@ own_cache() {
   local pin=$out/platform.sha256 c
   c=$(. "$root/bin/lib/gate-cache.bash" && arbace_gate_exes "$root")/platform-$(sha256sum < "$pin" | cut -c1-20)
   if [ -f "$c/ok" ]; then echo "$c"; return 0; fi
-  [ "${JAVAC_VENDOR_PLATFORM_BUILD:-1}" = 1 ] || { echo "javac-vendor: no own platform at $c (bin/javac-vendor platform-cache builds it)" >&2; return 1; }
+  # JO2 (doc/JDK-OPTIONAL-SURVEY.md, E4): a miss is built only where javac's tool and jdk26u's sources are, the full tier's
+  # javac-tool step (once per pin); elsewhere (the essential tier, a fresh host) it fails at once, naming that step
+  local jx=${JAVAC_EXE:-$root/target/arbace-go/amd64/arbace-javac} why=
+  [ "${JAVAC_VENDOR_PLATFORM_BUILD:-1}" = 1 ] || why="not built here (JAVAC_VENDOR_PLATFORM_BUILD=0)"
+  [ -n "$why" ] || [ -x "$jx" ] || why="no javac's tool $jx (JAVAC_EXE) to build it"
+  [ -n "$why" ] || [ -d "$jdk/src/java.base" ] || why="no jdk26u sources at $jdk (bin/jdk26u fetch)"
+  [ -z "$why" ] || { echo "javac-vendor: no own platform of the pin at $c, $why: the full tier's javac-tool step builds it once per pin (bin/gate --full, or bin/javac-vendor tool; bin/javac-vendor platform-cache by hand)" >&2; return 1; }
   mkdir -p "$(dirname "$c")"
   # built beside it as PLATFORM.tmp.PID (bin/gate --prune removes such a leftover when an hour old) under the hidden lock
   # .PLATFORM.lock (kept, as the executables' locks), then moved in place

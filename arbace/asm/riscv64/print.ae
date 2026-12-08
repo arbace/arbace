@@ -1,0 +1,358 @@
+(ns arbace.asm.riscv64.print
+  "riscv64's canonical printer (doc/asm/RISCV64-SURVEY.md §4.3, §14's RV4, \"As built: RV4\"): a machine instruction of
+  asm/riscv64/table.edn (an MCInst: arbace.asm.riscv64.decode's {:inst :ops}) printed as LLVM's RISCVInstPrinter prints it,
+  after llvm-project 23.1.5's lib/Target/RISCV/MCTargetDesc/RISCVInstPrinter.cpp (printInst: the compressed instruction
+  uncompressed and an alias tried when aliases print; the operands' print methods), the code TableGen's -gen-asm-writer
+  makes (utils/TableGen/AsmWriterEmitter.cpp's EmitPrintAliasInstruction: each InstAlias of EmitPriority 1 or more, by
+  priority then the .td's order, its conditions on the MCInst's operands, a tied operand of the same type skipped, the
+  ambiguous ones dropped; MCInstPrinter.cpp's matchAliasPatterns), the uncompressor TableGen's -gen-compress-inst-emitter
+  makes from the CompressPats (each pattern not compress-only, in the .td's order) and lib/TargetParser/RISCVTargetParser.cpp's
+  printVType, Apache-2.0 WITH LLVM-exception, written again in Arbace over the table.
+
+  The options (`opts`): :aliases (default true; false is `-M no-aliases`, `-riscv-no-aliases`), :numeric (`-M numeric`: the
+  architectural register names), :x8-fp (`-M emit-x8-as-fp`), :imm-hex (`--print-imm-hex`), :markup (`--cdis`'s colours),
+  :objdump (llvm-objdump's branch targets as addresses, with :address). An MCInst's immediate operands are always
+  constants here; an operand predicate of an alias or a pattern (C++, which the table does not hold) is read from the
+  operand type's name (`imm-ok?`), the one assumption of this printer."
+  (:require [arbace.asm.riscv64.decode :as d]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *opts* {})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; markup (MCInstPrinter::WithMarkup with colours: llvm-mc --cdis)
+
+(defn- mark ^String [kind ^String s]
+  (if (:markup *opts*)
+    (str (case kind :reg "\u001b[0;36m" :imm "\u001b[0;31m" :target "\u001b[0;33m") s "\u001b[0m")
+    s))
+
+(defn- hex-imm ^String [^long v]
+  (if (neg? v) (if (= v Long/MIN_VALUE) "-0x8000000000000000" (str "-0x" (Long/toHexString (- v)))) (str "0x" (Long/toHexString v))))
+
+(defn format-imm ^String [^long v] (if (:imm-hex *opts*) (hex-imm v) (str v)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; registers
+
+(defn reg-name
+  "A register's printed name (getRegisterName): the ABI name (the first AltName) unless :numeric, x8 as fp with :x8-fp."
+  ^String [t ^String r]
+  (let [[asm _ alts] (get (:regs t) r)]
+    (cond (:numeric *opts*) asm
+          (and (:x8-fp *opts*) (= r "X8")) "fp"
+          :else (or (first (remove nil? alts)) asm))))
+
+(defn- print-reg ^String [t r] (mark :reg (reg-name t r)))
+
+(defn- rc-of
+  "The register class of an operand type (a RegisterClass, or a RegisterOperand's), or nil."
+  [t ty]
+  (cond (get (:regclasses t) ty) ty
+        :else (let [o (get (:operands t) ty)] (when (#{:rc :regop} (:kind o)) (:rc o)))))
+
+(defn- in-class? [t rc r] (boolean (some #(= r %) (:regs (get (:regclasses t) rc)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the print methods
+
+(def ^:private fp32-imm
+  "LoadFP32ImmArr: fli's entries 2-31 as [EXPONENT MANTISSA] (RISCVBaseInfo.cpp)."
+  [[0x6f 0] [0x70 0] [0x77 0] [0x78 0] [0x7b 0] [0x7c 0] [0x7d 0] [0x7d 1] [0x7d 2] [0x7d 3] [0x7e 0] [0x7e 1] [0x7e 2]
+   [0x7e 3] [0x7f 0] [0x7f 1] [0x7f 2] [0x7f 3] [0x80 0] [0x80 1] [0x80 2] [0x81 0] [0x82 0] [0x83 0] [0x86 0] [0x87 0]
+   [0x8e 0] [0x8f 0] [0xff 0] [0xff 2]])
+
+(defn- fp-imm-value
+  "RISCVLoadFPImm::getFPImm: the float of fli's entry `i` (not 1, 30 or 31)."
+  [^long i]
+  (let [[sign i] (if (zero? i) [1 16] [0 i])
+        [e m] (nth fp32-imm (- i 2))]
+    (Float/intBitsToFloat (unchecked-int (bit-or (bit-shift-left sign 31) (bit-shift-left (long e) 23) (bit-shift-left (long m) 21))))))
+
+(defn- g12
+  "C's %.12g of a finite double: 12 significant digits, trailing zeros dropped, scientific below 1e-4 or from 1e12."
+  ^String [^double x]
+  (let [bd (.round (java.math.BigDecimal. x) (java.math.MathContext. 12))
+        exp (- (.precision bd) (.scale bd) 1)]
+    (if (or (< exp -4) (>= exp 12))
+      (let [unscaled (.stripTrailingZeros (.movePointLeft bd exp))
+            s (.toPlainString unscaled)]
+        (str s "e" (if (neg? exp) "-" "+") (if (< (Math/abs exp) 10) "0" "") (Math/abs exp)))
+      (.toPlainString (.stripTrailingZeros bd)))))
+
+(defn- print-fp-imm ^String [^long i]
+  (mark :imm (case i 1 "min" 30 "inf" 31 "nan"
+               (let [f (double (fp-imm-value i))]
+                 (if (== f (Math/floor f)) (format "%.1f" f) (g12 f))))))
+
+(def ^:private frm-names {0 "rne" 1 "rtz" 2 "rdn" 3 "rup" 4 "rmm" 7 "dyn"})
+
+(defn- vtype-text ^String [^long v]
+  (let [sew (bit-shift-left 1 (+ 3 (bit-and (bit-shift-right v 3) 7)))
+        lmul (bit-and v 7)
+        alt (pos? (bit-and v 0x100))]
+    (if (or (> sew 64) (= lmul 4) (and alt (>= sew 32)) (not= 0 (bit-shift-right v 9)))
+      (format-imm v)
+      (str "e" sew (when alt "alt")
+           (if (< lmul 4) (str ", m" (bit-shift-left 1 lmul)) (str ", mf" (bit-shift-left 1 (- 8 lmul))))
+           (if (pos? (bit-and v 0x40)) ", ta" ", tu")
+           (if (pos? (bit-and v 0x80)) ", ma" ", mu")))))
+
+(defn- stack-adj-base ^long [^long rlist rv64]
+  (let [n (+ (- rlist 4) 1 (if (= rlist 15) 1 0))
+        sz (* n (if rv64 8 4))]
+    (* 16 (quot (+ sz 15) 16))))
+
+(defn- reg-list ^String [t ^long v]
+  (let [arch (:numeric *opts*)
+        r #(print-reg t %)]
+    (str "{" (r "X1")
+         (when (>= v 5) (str ", " (r "X8")))
+         (when (>= v 6) (str "-" (when (or (= v 6) arch) (r "X9"))))
+         (when (>= v 7) (str (when arch ", ") (when (or (= v 7) arch) (r "X18"))))
+         (when (>= v 8) (str (when arch "-") (r (str "X" (+ 19 (- v 8) (if (= v 15) 1 0))))))
+         "}")))
+
+(defn print-operand
+  "The operand `i` of the MCInst `mi` by the print method `pm`."
+  ^String [t fs mi ^long i ^String pm]
+  (let [ops (:ops mi)
+        o (nth ops i)
+        imm (:imm o)
+        rv64 (contains? fs "Feature64Bit")]
+    (case (or pm "printOperand")
+      "printOperand" (if (contains? o :reg) (print-reg t (:reg o)) (mark :imm (format-imm imm)))
+      "printBranchOperand" (if (:objdump *opts*)
+                             (let [tg (+ (long (:address *opts* 0)) (long imm))]
+                               ;; formatHex of the uint64_t target (RV5: a negative one's 64 bits, 0xfffffffffffff07c)
+                               (mark :target (str "0x" (Long/toHexString (if rv64 tg (bit-and tg 0xffffffff))))))
+                             (mark :target (format-imm imm)))
+      "printCSRSystemRegister"
+      (let [hit (first (for [[nm enc req flags] (:sysregs t)
+                             :when (and (= enc imm) (not (contains? flags :alt-name)) (not (contains? flags :deprecated))
+                                        (not (and (contains? flags :rv32-only) rv64))
+                                        (every? #(contains? fs %) req))]
+                         nm))]
+        (mark :reg (or hit (format-imm imm))))
+      "printFenceArg" (let [v (long imm)]
+                        (str (when (pos? (bit-and v 8)) "i") (when (pos? (bit-and v 4)) "o")
+                             (when (pos? (bit-and v 2)) "r") (when (pos? (bit-and v 1)) "w") (when (zero? v) "0")))
+      "printFRMArg" (if (and (not= false (:aliases *opts*)) (= imm 7)) "" (str ", " (get frm-names imm)))
+      "printFRMArgLegacy" (if (= imm 0) "" (str ", " (get frm-names imm)))
+      "printFPImmOperand" (print-fp-imm imm)
+      "printZeroOffsetMemOp" (str "(" (print-reg t (:reg o)) ")")
+      "printVTypeI" (vtype-text imm)
+      "printXSfmmVType" (let [v (long imm)]
+                          (str "e" (bit-shift-left 1 (+ 3 (bit-and (bit-shift-right v 3) 7))) (when (pos? (bit-and v 0x100)) "alt")
+                               ", w" (bit-shift-left 1 (dec (bit-and (bit-shift-right v 9) 3)))))
+      "printSMTVType" (str ", " (case (long imm) 2 "i4" 3 "i8" (str imm)))
+      "printRegList" (reg-list t imm)
+      "printRegReg" (str (print-reg t (:reg (nth ops (inc i)))) "(" (print-reg t (:reg o)) ")")
+      "printStackAdj" (mark :imm (str (+ (long imm) (stack-adj-base (:imm (nth ops 0)) rv64))))
+      "printNegStackAdj" (mark :imm (str (- (+ (long imm) (stack-adj-base (:imm (nth ops 0)) rv64)))))
+      "printVMaskReg" (if (nil? (:reg o)) "" (str ", " (print-reg t (:reg o)) ".t"))
+      "printVScaleReg" (str ", " (print-reg t (:reg o)) ".scale")
+      "printTileLambda" (if (zero? (long imm)) "" (str ", L" (bit-shift-left 1 (dec (long imm)))))
+      (throw (ex-info (str "riscv64 printer: no print method " pm) {:print pm})))))
+
+(defn imm-ok?
+  "An immediate operand type's MCOperandPredicate over a constant (the .td's C++, which the table does not hold, read from
+  the operand's name as RISCVInstrInfo*.td defines its kinds: [bare_]simmN or uimmN, an `_lsbK` of K zero bits (the
+  value shifted), `nonzero`, `_plus1`; csr_sysreg twelve bits; uimmlog2xlen under the XLEN; XSfmmVTypeOp
+  isValidXSfmmVType; hack_bare_symbol_qc_e_li a symbol only, never a constant). A type of another shape holds for every
+  constant."
+  [fs ^String ty v]
+  (let [v (long v)
+        rv64 (contains? fs "Feature64Bit")]
+    (cond
+      (nil? ty) true
+      (str/starts-with? ty "hack_bare_symbol") false
+      (= ty "csr_sysreg") (<= 0 v 4095)
+      (= ty "uimmlog2xlen") (< -1 v (if rv64 64 32))
+      (= ty "uimmlog2xlennonzero") (< 0 v (if rv64 64 32))
+      (= ty "c_lui_imm") (or (< 0 v 32) (<= 0xfffe0 v 0xfffff))
+      (= ty "XSfmmVTypeOp") (and (zero? (bit-and v (bit-not 0x738))) (not= 0 (bit-and (bit-shift-right v 9) 3))
+                                 (<= (* (bit-shift-left 1 (+ 3 (bit-and (bit-shift-right v 3) 7)))
+                                        (bit-shift-left 1 (dec (bit-and (bit-shift-right v 9) 3)))) 64))
+      :else
+      (if-let [[_ su n lsb nz] (re-matches #"(?:bare_)?([su])imm(\d+)(?:_lsb(0+))?(nonzero)?(?:_[a-z]+)?" ty)]
+        (let [n (Long/parseLong n)
+              k (count (or lsb ""))
+              in (if (= su "s") (and (<= (- (bit-shift-left 1 (dec n))) v) (< v (bit-shift-left 1 (dec n))))
+                     (and (<= 0 v) (< v (bit-shift-left 1 n))))]
+          (and in (zero? (mod v (bit-shift-left 1 k))) (or (nil? nz) (not= v 0))))
+        true))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; printInstruction: the instruction's AsmString
+
+(defn- asm-pieces
+  "An AsmString's pieces: [:lit S] and [:op NAME]."
+  [^String s]
+  (loop [i 0 lit (StringBuilder.) out []]
+    (if (>= i (count s))
+      (if (pos? (.length lit)) (conj out [:lit (str lit)]) out)
+      (let [c (.charAt s i)]
+        (if (and (= c \$) (< (inc i) (count s)))
+          (let [braced (= \{ (.charAt s (inc i)))
+                j (if braced (.indexOf s "}" (int i)) (loop [j (inc i)] (if (and (< j (count s)) (let [ch (.charAt s j)] (or (Character/isLetterOrDigit ch) (= ch \_)))) (recur (inc j)) j)))
+                nm (if braced (first (str/split (subs s (+ i 2) j) #":")) (subs s (inc i) j))
+                out (if (pos? (.length lit)) (conj out [:lit (str lit)]) out)]
+            (recur (long (if braced (inc j) j)) (StringBuilder.) (conj out [:op nm])))
+          (recur (inc i) (.append lit c) out))))))
+
+(defn print-instruction
+  "The MCInst printed by its AsmString (printInstruction): a tab, then the string, each `$NAME` the operand of that name (a
+  complex operand's first sub-operand) by its type's print method."
+  ^String [t fs mi]
+  (let [insn (get (:insns t) (:inst mi))
+        ops (d/mi-operands t insn)]
+    (apply str "\t"
+           (for [[k v] (asm-pieces (:asm insn))]
+             (if (= k :lit) v
+                 (let [i (or (first (keep-indexed (fn [i o] (when (= v (:name o)) i)) ops))
+                             (first (keep-indexed (fn [i o] (when (= v (:parent o)) i)) ops)))
+                       o (nth ops i)
+                       pm (:print (get (:operands t) (or (:parent-type o) (:type o))))]
+                   (print-operand t fs mi i pm)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the uncompressor (RISCVRVC::uncompress, from the CompressPats)
+
+(defn- non-tied [ops] (vec (keep-indexed (fn [i o] (when-not (:tied o) i)) ops)))
+
+(defn- bind-args
+  "The dag's args matched against the MCInst's untied operands: the bindings {NAME OPERAND}, or nil."
+  [t args mops idx]
+  (when (= (count args) (count idx))
+    (reduce (fn [env [[kind v nm] i]]
+              (let [o (nth mops i)]
+                (case kind
+                  :reg (if (= (:reg o) v) env (reduced nil))
+                  :imm (if (and (contains? o :imm) (= (long (:imm o)) (long v))) env (reduced nil))
+                  :op (cond (and nm (contains? env nm)) (if (= (get env nm) o) env (reduced nil))
+                            (rc-of t v) (if (and (contains? o :reg) (in-class? t (rc-of t v) (:reg o))) (assoc env nm o) (reduced nil))
+                            :else (assoc env nm o))
+                  (reduced nil))))
+            {} (map vector args idx))))
+
+(defn- compress-index [t]
+  (group-by (comp first :output) (remove :compress-only (:compress t))))
+(def ^:private cindex (atom {}))
+
+(defn uncompress
+  "The uncompressed MCInst of a compressed one (the first CompressPat in the .td's order whose compressed side matches, its
+  predicates holding), or nil."
+  [t fs mi]
+  (let [pats (get (or (get @cindex t) (let [x (compress-index t)] (swap! cindex assoc t x) x)) (:inst mi))
+        src-ops (d/mi-operands t (get (:insns t) (:inst mi)))]
+    (some (fn [p]
+            (when (and (d/preds? t fs (:preds p)) (d/preds? t fs (:preds (get (:insns t) (first (:input p))))))
+              (when-let [env (bind-args t (second (:output p)) (:ops mi) (non-tied src-ops))]
+                (let [[dn dargs] (:input p)
+                      dops (d/mi-operands t (get (:insns t) dn))
+                      idx (non-tied dops)
+                      vals (when (= (count dargs) (count idx))
+                             (reduce (fn [m [[kind v nm] i]]
+                                       (let [o (case kind :reg {:reg v} :imm {:imm v} :op (get env nm) nil)
+                                             rc (when (= kind :op) (rc-of t v))
+                                             ok (cond (nil? o) false
+                                                      rc (in-class? t rc (:reg o))
+                                                      (and (= kind :op) (contains? o :imm)) (imm-ok? fs v (:imm o))
+                                                      :else true)]
+                                         (if ok (assoc m i o) (reduced nil))))
+                                     {} (map vector dargs idx)))]
+                  (when vals
+                    {:inst dn :ops (vec (for [i (range (count dops))]
+                                          (if-let [j (:tied (nth dops i))] (get vals j) (get vals i))))})))))
+          pats)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the aliases (printAliasInstr)
+
+(defn- count-ops ^long [^String s] (+ (count (filter #(= % \space) s)) (count (filter #(= % \tab) s))))
+
+(defn- alias-printer
+  "An alias's printer data over its result instruction: {:conds [...] :ops {NAME [INDEX PRINT-METHOD]} :n N :asm S}, or nil
+  when the alias is not printed (more operands than its instruction's string, an operand this printer does not take)."
+  [t a]
+  (let [insn (get (:insns t) (:result a))
+        mops (d/mi-operands t insn)]
+    (when (and insn (<= (count-ops (:asm a)) (count-ops (:asm insn))))
+      (loop [args (:args a) mi 0 conds [] opmap {}]
+        (if (empty? args)
+          {:conds (if (seq (:preds a)) (conj conds [:preds (:preds a)]) conds) :ops opmap :n (count mops) :asm (:asm a)}
+          (let [mi (long (loop [mi mi] (let [o (get mops mi)]
+                                   (if (and o (:tied o) (nil? (:parent o)) (= (:type o) (:type (nth mops (:tied o))))) (recur (inc mi)) mi))))
+                conds (into conds (repeat (max 0 (- mi (count conds))) [:ignore]))
+                [kind v nm] (first args)
+                width (long (if (and (= kind :op) (:mi (get (:operands t) v))) (count (:mi (get (:operands t) v))) 1))
+                pm (when (= kind :op) (let [p (:print (get (:operands t) v))] (when (and p (not= p "printOperand")) p)))]
+            (case kind
+              :reg (recur (rest args) (+ mi 1) (conj conds [:reg v]) opmap)
+              :imm (recur (rest args) (+ mi 1) (conj conds [:imm v]) opmap)
+              :op (if (rc-of t v)
+                    (if (contains? opmap nm)
+                      (recur (rest args) (+ mi width) (conj conds [:tied (first (get opmap nm))]) opmap)
+                      (recur (rest args) (+ mi width) (conj conds [:rc (rc-of t v)]) (assoc opmap nm [mi pm])))
+                    (recur (rest args) (+ mi width) (conj conds [:op v]) (assoc opmap nm [mi pm])))
+              :unset (recur (rest args) (+ mi 1) conds opmap)
+              nil)))))))
+
+(defn- alias-index [t]
+  (let [rows (keep-indexed (fn [k a] (when (>= (long (:priority a)) 1)
+                                       (when-let [p (alias-printer t a)] (assoc p :k k :priority (:priority a) :result (:result a)))))
+                           (:aliases t))]
+    (into {} (for [[op ps] (group-by :result rows)
+                   :let [ps (sort-by (fn [p] [(- (long (:priority p))) (:k p)]) ps)
+                         same (fn [a b] (and (= (:n a) (:n b)) (= (:conds a) (:conds b))))
+                         ps (filter (fn [p] (not (some #(and (not= (:k %) (:k p)) (same % p)) ps))) ps)]
+                   :when (seq ps)]
+               [op (vec ps)]))))
+(def ^:private aindex (atom {}))
+
+(defn- cond-holds? [t fs mi [kind v]]
+  (let [o v]
+    (case kind
+      :ignore true
+      :reg (= (:reg mi) v)
+      :imm (and (contains? mi :imm) (= (long (:imm mi)) (long v)))
+      :rc (and (contains? mi :reg) (some? (:reg mi)) (in-class? t v (:reg mi)))
+      :op (or (not (contains? mi :imm)) (imm-ok? fs v (:imm mi))))))
+
+(defn- alias-match [t fs mi p]
+  (let [ops (:ops mi)]
+    (loop [cs (:conds p) i 0]
+      (if (empty? cs) true
+          (let [[kind v :as c] (first cs)]
+            (cond (= kind :preds) (and (d/preds? t fs v) (recur (rest cs) i))
+                  (= kind :tied) (and (= (:reg (nth ops i)) (:reg (nth ops v))) (recur (rest cs) (inc i)))
+                  :else (and (cond-holds? t fs (nth ops i) c) (recur (rest cs) (inc i)))))))))
+
+(defn print-alias
+  "The alias printed for the MCInst (the first of its opcode's patterns that matches), or nil."
+  [t fs mi]
+  (let [ps (get (or (get @aindex t) (let [x (alias-index t)] (swap! aindex assoc t x) x)) (:inst mi))]
+    (when (and (seq ps) (= (count (:ops mi)) (:n (first ps))))
+      (when-let [p (first (filter #(alias-match t fs mi %) ps))]
+        (let [s ^String (:asm p)
+              k (loop [k 0] (if (and (< k (count s)) (not (#{\space \tab \$} (.charAt s k)))) (recur (inc k)) k))
+              rest-s (subs s k)
+              rest-s (if (and (seq rest-s) (#{\space \tab} (first rest-s))) (subs rest-s 1) rest-s)]
+          (str "\t" (subs s 0 k) (when (< k (count s)) "\t")
+               (apply str (for [[kind v] (asm-pieces rest-s)]
+                            (if (= kind :lit) v
+                                (let [[i pm] (get (:ops p) v)] (print-operand t fs mi i pm)))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; printInst
+
+(defn print-inst
+  "The MCInst printed as RISCVInstPrinter::printInst prints it (a leading tab, the mnemonic, a tab, the operands)."
+  ^String [t fs mi]
+  (let [aliases (not= false (:aliases *opts*))
+        mi2 (or (when aliases (uncompress t fs mi)) mi)]
+    (or (when aliases (print-alias t fs mi2))
+        (print-instruction t fs mi2))))

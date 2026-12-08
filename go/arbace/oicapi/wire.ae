@@ -11,10 +11,12 @@
 ;; The wire form of a value (big-endian): 'i' i64 an integer; 'd' f64 a float; 'l' i32 an int32; 'j' i64 an int64; 'n' i64 a nativeint;
 ;; 'r' u32 a node already known (the session's id); a new node, given the next id before its contents: 'b' u32 tag, u32 n, n values (a
 ;; block); 's' u32 n, n bytes; 'f' u32 n, n f64 (a float array); 'B' u32 kind, u32 layout, u32 nd, nd u32 dims, u32 n, n values (a
-;; bigarray's elements); 'k' u32 a closure's handle (queue 530: one a closure for the run, the runtime's); 'h' another Java object; and, no node: 'c' u32 len, the identifier, u64 the address (a custom
+;; bigarray's elements; oc-speed-1129: a textBA kind's, Java to Go, 't' with the same header then u32 k, k bytes of the elements as
+;; java.util.Arrays/toString writes them, Go to Java 'w' with the same header then n big-endian i64, i32 for int32); 'k' u32 a closure's handle (queue 530: one a closure for the run, the runtime's); 'h' another Java object; and, no node: 'c' u32 len, the identifier, u64 the address (a custom
 ;; block the C allocated, kept for the run); 'p' u32 i (Go to Java: fail.h's predefined exception i). A session is an outermost call:
 ;; the ids of both sides start again with it. The updates: u32 count, then the contents of each node of id below it in order (a
-;; block's fields, a string's bytes, a float array's floats, a bigarray's elements; nothing for the others): the node's state as the
+;; block's fields, a string's bytes, a float array's floats, a bigarray's elements after a byte, 1, or 0 for none when Go sends a textBA
+;; kind's that both sides last agreed on, its encoding as 't' or 'w' carries it; nothing for the others): the node's state as the
 ;; sender holds it when it writes (the C, OCaml's code or a callback may have stored into it).
 ;;
 ;; Ops, Java to Go: 'C' str name, str reprs, u32 n, n values (call the stub name; reprs "" a bytecode external's call, else the
@@ -23,7 +25,7 @@
 ;; 'E' value (it raised), 'X' i32 (the C called exit), 'F' str (a fatal error), 'N' (no stub of that name, or no stubs: OI_CSTUBS
 ;; unset), 'T' (the call unwound for the runtime's throwable), 'K' value, u32 n, n values (a callback: apply the closure), 'Q' str
 ;; (caml_named_value); (queue 583) 'V' u32 op, str s, u32 n, n i64 (the C consumer of runtime events on the runtime's ring: RuntimeEvents),
-;; answered 'R' a block of integers; 'G' u32 n, n u64 (queue 523: the C's custom blocks an asked collection found unreachable, at no call's depth),
+;; answered 'R' a block of integers; (oc-tail) 'M' (a major cycle the stubs' allocations ended: MajorCycle), answered 'R' unit; 'G' u32 n, n u64 (queue 523: the C's custom blocks an asked collection found unreachable, at no call's depth),
 ;; answered 'N' once their finalize ran; (queue 527, Marshal of the C's custom blocks: extern_custom and intern's CODE_CUSTOM_LEN, as
 ;; ocamlopt's runtime calls the operations') 'S' u64 the address (its operations' serialize: 'R', no updates, u32 n, n bytes, u64 the
 ;; 32-bit size, u64 the 64-bit size), 'D' str the identifier, str the data from the identifier's sizes to the message's end, u64 the
@@ -32,12 +34,17 @@
 ;; callback may marshal). The servers frame the messages (capi.go: a write a message, its reply u32 its length then it).
 (in-ns 'go.arbace.oicapi)
 
-(go/file "wire.go" :imports [[binary "encoding/binary"] [fmt "fmt"] [math "math"] [os "os"] [sync "sync"] [oi "arbace/oi"]])
+(go/file "wire.go" :imports [[binary "encoding/binary"] [bytes "bytes"] [fmt "fmt"] [math "math"] [os "os"] [sync "sync"] [oi "arbace/oi"]])
 
 ;; ---- the session: the mirrors' ids, the workers
 
-(go/type session "session is an outermost call's state: its nodes by id and back, its workers (the innermost last).\n"
-  (struct ^{:tag (slice oi/Value)} nodes ^{:tag (map any int)} ids ^{:tag (slice (* worker))} workers))
+(go/type session "session is an outermost call's state: its nodes by id and back, its workers (the innermost last); (oc-speed-1129) each\ntext kind's bigarray node's elements as both sides last agreed on them (wideEncode), so that an update leaves out one the C did not\nchange.\n"
+  (struct ^{:tag (slice oi/Value)} nodes ^{:tag (map any int)} ids ^{:tag (slice (* worker))} workers ^{:tag (map int (slice byte))} snaps))
+
+(go/method snap "snap records the elements b both sides agree on for the bigarray node id.\n" [^{:tag (* session)} s ^int id ^{:tag (slice byte)} b]
+  (when (== (.-snaps s) nil)
+    (set! (.-snaps s) (make (map int (slice byte)))))
+  (aset (.-snaps s) id b))
 
 (go/var ^{:tag (* session)} sess)
 
@@ -66,7 +73,8 @@
         (return false))
       (set! Apply wireApply)
       (set! Named wireNamed)
-      (set! RuntimeEvents wireRuntimeEvents)))
+      (set! RuntimeEvents wireRuntimeEvents)
+      (set! MajorCycle wireMajorCycle)))
   (== loadErr ""))
 
 ;; ---- the wire form
@@ -111,6 +119,52 @@
     (when (== p v)
       (return i)))
   -1)
+
+(go/func rawBA "rawBA tells whether a bigarray kind's elements are the C's bytes (oc-tail-1129): the 8- and 16-bit integers and char;\nsince oc-speed-1129 a retained bigarray's alone (putRetained's mode 1), a node crossing as textBA's.\n" ^bool [^int kind]
+  (or (== kind 2) (== kind 3) (== kind 4) (== kind 5) (== kind 12)))
+
+(go/func textBA "textBA tells whether a bigarray kind crosses in bulk (oc-speed-1129): the kinds whose elements the runtime holds as Longs\n(the 8- and 16-bit integers, char, OCaml's int) or Integers (int32): from the runtime as java.util.Arrays/toString's text ('t'),\nto it as big-endian 64-bit values, 32-bit for int32 ('w'), which it boxes with the JDK's streams.\n" ^bool [^int kind]
+  (or (rawBA kind) (== kind 6) (== kind 8)))
+
+(go/func wideEncode "wideEncode is a textBA kind's elements as 'w' sends them.\n" ^{:tag (slice byte)} [^int kind ^{:tag (slice oi/Value)} data]
+  (if (== kind 6)
+    (let [b (make (slice byte) (* 4 (len data)))]
+      (range [i e data]
+        (.PutUint32 binary/BigEndian (subslice b (* 4 i)) (conv uint32 (assert int32 e))))
+      (return b))
+    (let [b (make (slice byte) (* 8 (len data)))]
+      (range [i e data]
+        (.PutUint64 binary/BigEndian (subslice b (* 8 i)) (conv uint64 (oi/AsInt e))))
+      (return b))))
+
+(go/func textDecode "textDecode reads a textBA kind's elements from the runtime's java.util.Arrays/toString text t (\"[e0, e1, ...]\") into data.\n"
+  [^int kind ^{:tag (slice byte)} t ^{:tag (slice oi/Value)} data]
+  (smallIntsInit)
+  (let [i 0
+        v 0
+        neg false
+        in false]
+    (range [_ c t]
+      (when (and (>= c \0) (<= c \9))
+        (set! v (+ (* v 10) (conv int (- c \0))))
+        (set! in true)
+        (continue))
+      (when (== c \-)
+        (set! neg true)
+        (continue))
+      (when (or (== c \,) (== c \]))
+        (when (and in (< i (len data)))
+          (when neg
+            (set! v (- v)))
+          (if (== kind 6)
+            (aset data i (conv int32 v))
+            (aset data i (boxedInt v)))
+          (inc! i))
+        (set! v 0)
+        (set! neg false)
+        (set! in false)))
+    (when (!= i (len data))
+      (oi/Internalf "the C API: a bigarray's text holds %d of its %d elements" i (len data)))))
 
 (go/method put "put writes v in the wire form.\n" [^{:tag (* session)} s ^{:tag (* wbuf)} w ^oi/Value v]
   (type-switch [x v]
@@ -168,15 +222,24 @@
     (case [(* oi/Custom)]
       (when [(values kind layout dims data ok) (oi/BigarrayParts v)] ok
         (.add s v)
-        (.u8 w \B)
-        (.u32 w kind)
+        (if (textBA kind)
+          (.u8 w \w)
+          (.u8 w \B))
+        ;; (oc-tail) 0x200 in the kind: the C allocated it with memory the collector manages (Managed), sampled by the runtime's Memprof
+        (if (Managed v)
+          (.u32 w (bit-or kind 0x200))
+          (.u32 w kind))
         (.u32 w layout)
         (.u32 w (len dims))
         (range [_ d dims]
           (.u32 w d))
         (.u32 w (len data))
-        (range [_ e data]
-          (.put s w e))
+        (if (textBA kind)
+          (let [b (wideEncode kind data)]
+            (.snap s (- (len (.-nodes s)) 1) b)
+            (set! (.-b w) (append (.-b w) (spread b))))
+          (range [_ e data]
+            (.put s w e)))
         (return))
       (when [(values cb ok) (assert (* CBlock) (.-V x))] ok
         (.u8 w \c)
@@ -226,7 +289,7 @@
             (aset (.-F f) i (math/Float64frombits (.u64 r))))
           (.add s f)
           (return f)))
-      (case [\B]
+      (case [\B \t]
         (let [kind (.u32 r)
               layout (.u32 r)
               nd (.u32 r)
@@ -237,8 +300,15 @@
                 data (make (slice oi/Value) n)
                 v (oi/NewBigarray kind layout dims data)]
             (.add s v)
-            (for [i 0] (< i n) (inc! i)
-              (aset data i (.get s r)))
+            (switch op
+              (case [\t]
+                (let [k (.u32 r)]
+                  (textDecode (bit-and kind 0xff) (subslice (.-b r) (.-i r) (+ (.-i r) k)) data)
+                  (set! (.-i r) (+ (.-i r) k))
+                  (.snap s (- (len (.-nodes s)) 1) (wideEncode (bit-and kind 0xff) data))))
+              (default
+                (for [i 0] (< i n) (inc! i)
+                  (aset data i (.get s r)))))
             (return v))))
       (case [\k]
         (let [h (.u32 r)
@@ -274,10 +344,20 @@
           (case [(* oi/FloatArray)]
             (range [_ f (.-F x)]
               (.u64 w (math/Float64bits f))))
+          ;; (oc-speed-1129) a bigarray's contents after a byte: 0, none, when a text kind's elements are as both sides last agreed
           (case [(* oi/Custom)]
-            (when [(values _ _ _ data ok) (oi/BigarrayParts v)] ok
-              (range [_ e data]
-                (.put s w e)))))))))
+            (when [(values kind _ _ data ok) (oi/BigarrayParts v)] ok
+              (if (textBA kind)
+                (let [b (wideEncode kind data)]
+                  (let [(values old had) (aget (.-snaps s) i)]
+                    (if (and had (bytes/Equal old b))
+                      (.u8 w 0)
+                      (do (.u8 w 1)
+                          (.snap s i b)
+                          (set! (.-b w) (append (.-b w) (spread b)))))))
+                (do (.u8 w 1)
+                    (range [_ e data]
+                      (.put s w e)))))))))))
 
 (go/method getUpdates "getUpdates reads the contents of the nodes the sender knew into them.\n" [^{:tag (* session)} s ^{:tag (* rbuf)} r]
   (let [n (.u32 r)]
@@ -293,10 +373,17 @@
           (case [(* oi/FloatArray)]
             (range [j _ (.-F x)]
               (aset (.-F x) j (math/Float64frombits (.u64 r)))))
+          ;; (oc-speed-1129) the runtime's byte (always 1), then a text kind's elements as its text ('t')
           (case [(* oi/Custom)]
-            (when [(values _ _ _ data ok) (oi/BigarrayParts v)] ok
-              (range [j _ data]
-                (aset data j (.get s r))))))))))
+            (when [(values kind _ _ data ok) (oi/BigarrayParts v)] ok
+              (when (!= (.u8 r) 0)
+                (if (textBA kind)
+                  (let [k (.u32 r)]
+                    (textDecode kind (subslice (.-b r) (.-i r) (+ (.-i r) k)) data)
+                    (set! (.-i r) (+ (.-i r) k))
+                    (.snap s i (wideEncode kind data)))
+                  (range [j _ data]
+                    (aset data j (.get s r))))))))))))
 
 ;; ---- the worker's requests
 
@@ -365,6 +452,16 @@
         (return out)))
     (panic (addr (lit unwind)))))
 
+(go/func wireMajorCycle "wireMajorCycle is MajorCycle: 'M', answered 'R' once the runtime fired its finalisers (oc-tail); only inside a call (a\nworker to ask with): a custom block's serialize or deserialize ('S', 'D') runs in a session of its own, with none.\n" []
+  (when (or (== sess nil) (== (len (.-workers sess)) 0))
+    (return))
+  (let [ss sess
+        r (ask \M (fn [^{:tag (* wbuf)} w]))]
+    (when (== (.u8 r) \R)
+      (.get ss r)
+      (return))
+    (panic (addr (lit unwind)))))
+
 (go/func wireRun "wireRun is a worker's call: the stub name with the arguments read from r; its end the worker's last message.\n"
   [^{:tag (* worker)} wk ^string name ^string reprs ^{:tag (slice oi/Value)} args]
   (let [s sess
@@ -402,7 +499,74 @@
           (set! v (CallRaw name reprs args))))
       (.u8 w \R)
       (.putUpdates s w)
-      (.put s w v))))
+      (.put s w v)
+      ;; (oc-tail-1129) at the outermost call's end, when the C retains bigarrays (capi's retain): u32 m and each newly retained one's
+      ;; node id and handle, then every retained one's elements as the C left them (putRetained)
+      (when (and (== (len (.-workers s)) 1) (> (RetainedCount) 0))
+        (let [(values vs hs) (TakeRetained)
+              ^{:tag (slice int)} ids nil
+              ^{:tag (slice int)} hids nil]
+          (range [i x vs]
+            (when [(values id ok) (aget (.-ids s) x)] ok
+              (set! ids (append ids id))
+              (set! hids (append hids (aget hs i)))))
+          (.u32 w (len ids))
+          (range [i id ids]
+            (.u32 w id)
+            (.u32 w (aget hids i)))
+          (putRetained s w))))))
+
+;; (oc-tail-1129) the retained bigarrays' elements in the wire form: u32 n, then each one's u32 handle, u8 mode, and for mode 1 u32 k and
+;; its k bytes (a byte an element, rawKind), for mode 0 u32 k and k values, mode 2 nothing (unchanged since the last synchronization)
+(go/func putRetained "putRetained writes the retained bigarrays' elements as the C left them.\n" [^{:tag (* session)} s ^{:tag (* wbuf)} w]
+  (let [n (RetainedCount)]
+    (.u32 w n)
+    (for [h 0] (< h n) (inc! h)
+      (.u32 w h)
+      (when (RetainedSame h)
+        (.u8 w 2)
+        (continue))
+      ;; (4) a rawKind's elements the C changed since the last synchronization, as index and value pairs
+      (when [(values ix vs ok) (RetainedDiff h)] ok
+        (.u8 w 4)
+        (.u32 w (len ix))
+        (range [i x ix]
+          (.u32 w x)
+          (.u32 w (conv int (conv uint32 (conv int32 (aget vs i))))))
+        (continue))
+      (when [b (LoadRetainedRaw h)] (!= b nil)
+        (.u8 w 1)
+        (.u32 w (len b))
+        (set! (.-b w) (append (.-b w) (spread b)))
+        (continue))
+      (let [data (LoadRetained h)]
+        (.u8 w 0)
+        (.u32 w (len data))
+        (range [_ e data]
+          (.put s w e))))))
+
+(go/func getRetained "getRetained reads the runtime's elements of the retained bigarrays (an outermost call's message's end) into their\nstatic memory.\n" [^{:tag (* rbuf)} r]
+  (let [s (addr (lit session :ids (lit (map any int))))
+        n (.u32 r)]
+    (for [i 0] (< i n) (inc! i)
+      (let [h (.u32 r)
+            mode (.u8 r)
+            k 0]
+        (when (== mode 2)
+          (continue))
+        (set! k (.u32 r))
+        ;; (3) the runtime's java.util.Arrays/toString of the elements, "[e0, e1, ...]"
+        (when (== mode 3)
+          (StoreRetainedText h (subslice (.-b r) (.-i r) (+ (.-i r) k)))
+          (set! (.-i r) (+ (.-i r) k))
+          (continue))
+        (if (== mode 1)
+          (do (StoreRetainedRaw h (subslice (.-b r) (.-i r) (+ (.-i r) k)))
+              (set! (.-i r) (+ (.-i r) k)))
+          (let [data (make (slice oi/Value) k)]
+            (for [j 0] (< j k) (inc! j)
+              (aset data j (.get s r)))
+            (StoreRetained h data)))))))
 
 (go/func Handle "Handle is the reply to the runtime's message msg: a call's start, or an answer to the innermost worker's request; the\nworker's next request or its end.\n"
   ^{:tag (slice byte)} [^{:tag (slice byte)} msg]
@@ -411,6 +575,7 @@
         ^{:tag (* worker)} wk nil]
     (switch op
       (case [\C]
+        (set! retainOn true)
         (when (== sess nil)
           (set! sess (addr (lit session :ids (lit (map any int))))))
         (let [s sess]
@@ -421,6 +586,9 @@
                 args (make (slice oi/Value) n)]
             (for [i 0] (< i n) (inc! i)
               (aset args i (.get s r)))
+            ;; (oc-tail-1129) an outermost call's retained bigarrays' elements after the arguments
+            (when (and (== (len (.-workers s)) 0) (< (.-i r) (len (.-b r))))
+              (getRetained r))
             ;; (ocaml-aot, 2026-11-24) "__oi_embed": the stubs' own main (Embed), when they have one
             (when (or (not (wireLoad)) (and (== name embedName) (not (OwnMain))) (and (!= name embedName) (not (Has name))))
               (when (== (len (.-workers s)) 0)
@@ -468,7 +636,7 @@
           (return (.-b w)))))
     (let [out (<! (.-out wk))]
       (switch (aget out 0)
-        (case [\K \Q \V])
+        (case [\K \Q \V \M])
         (default
           (set! (.-workers sess) (subslice (.-workers sess) 0 (- (len (.-workers sess)) 1)))
           (when (== (len (.-workers sess)) 0)

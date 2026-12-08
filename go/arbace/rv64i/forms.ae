@@ -1,0 +1,345 @@
+(in-ns 'go.arbace.rv64i) (go/file "forms.go" :imports [
+
+
+    ^{:line 4} [errors "errors"]
+    ^{:line 5} [fmt "fmt"]
+    ^{:line 6} [strconv "strconv"]
+    ^{:line 7} [strings "strings"]])
+
+
+;; The forms' front end (eval, RV7): an instruction's form as arbace.asm.riscv64.eval lays it out (the machine instruction
+;; Arbace's assembler chose, after its pseudo-instructions' expansion, compression and branch relaxation, in RV1's
+;; vocabulary: `(c.addi (reg x 10) 1)`, `(lw (reg x 12) (mem {:base (reg x 2), :disp 8}))`, `(fadd.d (reg f 10) (reg f 11)
+;; (reg f 12) rtz)`, `(fence rw w)`), its symbolic operands values at the layout: `(addr V)` an address (a branch's or a
+;; jump's target: the offset V - pc), `(pct hi (addr V))`, `(pct lo (addr V))`, `(pct pcrel_hi (addr V))` and `(pct pcrel_lo
+;; (addr V) (addr L))` (V the target of the %pcrel_hi at L). FromForm lowers it to the Inst its encoding decodes to, through
+;; dectab's formRecs (the record's operands in its assembly string's order, the slots they fill, a compressed record's through
+;; its CompressPat): no encoder and no decoder, but for code as data in an executable section (`(.word W)`, `(.half H)`: its
+;; bits decoded by Decode, as AOT's route decodes them; RV7's torture triage, the Mac's review 611).
+
+
+(go/type Sx "Sx is an S-expression: an atom or a list (a map `{...}` read as a list of its keys and values, Map set).\n" (struct
+    ^{:line 21 :tag string} Atom
+    ^{:line 22 :tag (slice (* Sx))} List
+    ^{:line 23 :tag bool} IsList
+    ^{:line 24 :tag bool} Map))
+
+
+^{:go/end 39} (go/method String ^string [^{:tag (* Sx)} s]
+  (when (not (.-IsList s))
+    (return (.-Atom s)))
+
+  (let [p (make (slice string) (len (.-List s)))]
+    (range [i x (.-List s)]
+      (aset p i (.String x)))
+
+    (when (.-Map s)
+      (return (+ "{" (strings/Join p " ") "}")))
+
+    (+ "(" (strings/Join p " ") ")")))
+
+
+
+^{:go/end 90} (go/func ParseSx "ParseSx reads one S-expression of text.\n" [^string text] :results [(* Sx) error]
+  (let [i 0
+      ^{:line 44 :tag (func [] [(* Sx) error])} read (zero (func [] [(* Sx) error]))
+      ^{:line 45} skip ^{:go/end 49} (fn []
+        (while (and (< i (len text)) ^:go/paren (or (== (aget text i) \space) (== (aget text i) \tab) (== (aget text i) \newline) (== (aget text i) \,)))
+          (inc! i)))]
+
+
+    (set! read ^{:go/end 88} (fn [] :results [(* Sx) error]
+        (skip)
+        (when (>= i (len text))
+          (return nil (errors/New "end of form")))
+
+        (switch (aget text i)
+          (case [\( \{]
+            (let [end (conv byte \))]
+              (when (== (aget text i) \{)
+                (set! end \}))
+
+              (let [s (addr (lit Sx :IsList true :Map (== (aget text i) \{)))]
+                (inc! i)
+                (while true
+                  (skip)
+                  (when (>= i (len text))
+                    (return nil (errors/New "unclosed list")))
+
+                  (when (== (aget text i) end)
+                    (inc! i)
+                    (return s nil))
+
+                  (let [(values x err) (read)]
+                    (when (!= err nil)
+                      (return nil err))
+
+                    (set! (.-List s) (append (.-List s) x)))))))
+
+          (case [\) \}]
+            (return nil (errors/New (+ "unexpected " (conv string (aget text i)))))))
+
+        (let [j i]
+          (while (and (< j (len text)) (not (strings/ContainsRune " \t\n,(){}" (conv rune (aget text j)))))
+            (inc! j))
+
+          (let [s (addr (lit Sx :Atom (subslice text i j)))]
+            (set! i j)
+            (return s nil)))))
+
+    (read)))
+
+
+^{:go/breaks [[4 96]] :go/end 97} (go/method head ^string [^{:tag (* Sx)} s]
+  (when (and (.-IsList s) (not (.-Map s)) (> (len (.-List s)) 0) (not (.-IsList (aget (.-List s) 0))))
+    (return (.-Atom (aget (.-List s) 0))))
+
+  "")
+
+
+
+^{:go/breaks [[6 109]] :go/end 110} (go/method get "get is a map's value at key k (\":base\"), nil when absent.\n" ^{:tag (* Sx)} [^{:tag (* Sx)} s ^string k]
+  (when (not (.-Map s))
+    (return nil))
+
+  (for [i 0] (< (+ i 1) (len (.-List s))) (set! i + 2)
+    (when (and (not (.-IsList (aget (.-List s) i))) (== (.-Atom (aget (.-List s) i)) k))
+      (return (aget (.-List s) (+ i 1)))))
+
+
+  nil)
+
+
+(go/type formErr string)
+
+^{:go/end 116} (go/func ferr [^string f & ^{:tag (slice any)} a]
+  (panic (conv formErr (fmt/Sprintf f (spread a)))))
+
+
+
+
+^{:go/end 138} (go/func reg "reg is a register operand `(reg x N)` or `(reg f N)` of the class k (\"x\" or \"f\"); a zero-offset memory operand `(mem\n{:base (reg x N)})` is its base register.\n" ^int64 [^{:tag (* Sx)} o ^string k]
+  (when (and (== (.head o) "mem") (== (len (.-List o)) 2))
+    (let [m (aget (.-List o) 1)]
+      (when [d (.get m ":disp")] (and (!= d nil) (!= (value d 0 false) 0))
+        (ferr "a memory operand with a displacement where a register is: %s" o))
+
+      (when [b (.get m ":base")] (!= b nil)
+        (return (reg b k)))))
+
+
+  (when (or (!= (.head o) "reg") (!= (len (.-List o)) 3) (!= (.-Atom (aget (.-List o) 1)) k))
+    (ferr "not an %s register: %s" k o))
+
+  (let [(values n err) (strconv/Atoi (.-Atom (aget (.-List o) 2)))]
+    (when (or (!= err nil) (< n 0) (> n 31))
+      (ferr "register %s" o))
+
+    (conv int64 n)))
+
+
+^{:go/end 142} (go/func sext12 ^int64 [^int64 v]
+  (>> (conv int64 (<< (conv uint64 v) 52)) 52))
+
+
+
+
+^{:go/breaks [7] :go/end 194} (go/func value "value is an immediate operand's value at pc: an integer, `(addr V)` (V, or V - pc when pcrel: a branch's or jump's\ntarget), `(- E)`, or a specifier's field (`(pct hi|lo|pcrel_hi|pcrel_lo ...)`).\n" ^int64 [^{:tag (* Sx)} o ^uint64 pc ^bool pcrel]
+  (when (not (.-IsList o))
+    (let [(values v err) (strconv/ParseInt (.-Atom o) 0 64)]
+      (when (!= err nil)
+        (let [(values u err2) (strconv/ParseUint (.-Atom o) 0 64)]
+          (when (!= err2 nil)
+            (ferr "not a number: %s" (.-Atom o)))
+
+          (set! v (conv int64 u))))
+
+      (return v)))
+
+  (switch (.head o)
+    (case ["addr"]
+      (when (!= (len (.-List o)) 2)
+        (ferr "addr: %s" o))
+
+      (let [v (value (aget (.-List o) 1) pc false)]
+        (when pcrel
+          (return (- v (conv int64 pc))))
+
+        (return v)))
+    (case ["-"]
+      (when (== (len (.-List o)) 2)
+        (return (- (value (aget (.-List o) 1) pc pcrel)))))
+
+    (case ["pct"]
+      (when (< (len (.-List o)) 3)
+        (ferr "pct: %s" o))
+
+      (let [v (value (aget (.-List o) 2) pc false)]
+        (switch (.-Atom (aget (.-List o) 1))
+          (case ["hi"]
+            (return (bit-and (>> (+ v 0x800) 12) 0xfffff)))
+          (case ["lo"]
+            (return (sext12 (bit-and v 0xfff))))
+          (case ["pcrel_hi"]
+            (return (bit-and (>> (+ (- v (conv int64 pc)) 0x800) 12) 0xfffff)))
+          (case ["pcrel_lo"]
+            (when (!= (len (.-List o)) 4)
+              (ferr "pcrel_lo needs its %%pcrel_hi's place: %s" o))
+
+            (return (sext12 (bit-and (- v (value (aget (.-List o) 3) pc false)) 0xfff)))))
+
+        (ferr "the specifier %s" (.-Atom (aget (.-List o) 1))))))
+
+  (ferr "not an immediate: %s" o)
+  0)
+
+
+(go/var frmNames (lit (map string int64) ["rne" 0] ["rtz" 1] ["rdn" 2] ["rup" 3] ["rmm" 4] ["dyn" 7]))
+
+(go/var csrNames (lit (map string int64) ["fflags" csrFflags] ["frm" csrFrm] ["fcsr" csrFcsr] ["cycle" csrCycle] ["time" csrTime] ["instret" csrInstret]))
+
+
+^{:go/end 224} (go/func fenceSet "fenceSet is a fence's set: its letters i, o, r, w (8, 4, 2, 1), or a number.\n" ^int64 [^{:tag (* Sx)} o]
+  (when (.-IsList o)
+    (ferr "fence set %s" o))
+
+  (when [(values v err) (strconv/ParseInt (.-Atom o) 0 64)] (== err nil)
+    (return v))
+
+  (let [^int64 v (zero int64)]
+    (range [_ ch (.-Atom o)]
+      (switch ch
+        (case [\i]
+          (set! v bit-or 8))
+        (case [\o]
+          (set! v bit-or 4))
+        (case [\r]
+          (set! v bit-or 2))
+        (case [\w]
+          (set! v bit-or 1))
+        (default
+          (ferr "fence set %s" (.-Atom o)))))
+
+
+    ^{:line 223} v))
+
+
+
+^{:go/breaks [[5 233]] :go/end 234} (go/func pcrelRec "pcrelRec reports a record whose immediate is PC-relative (a branch's or jump's: its field decoder shifts, kSL).\n" ^bool [^{:tag (* recInfo)} ri]
+  (range [_ f (.-fields (.-row ri))]
+    (when (== (.-kind f) kSL)
+      (return true)))
+
+
+  false)
+
+
+
+^{:go/end 268} (go/func FromForm "FromForm lowers the form (text) at pc to its instruction, or gives the reason it cannot.\n" [^string text ^uint64 pc] :results [^Inst in ^string reason]
+  (defer (^{:go/end 246} (fn []
+        (when [r (recover)] (!= r nil)
+          (when [(values e ok) (assert formErr r)] ok
+            (set! (values in reason) (values (lit Inst) (+ ":form " (conv string e))))
+            (return))
+
+          (panic r)))))
+
+
+  (let [(values f err) (ParseSx text)]
+    (when (!= err nil)
+      (return (lit Inst) (+ ":form " (.Error err))))
+
+    (let [m (.head f)
+        ^{:line 252} cands (aget formsByMnemonic m)]
+      ;; code as data in an executable section (`.word`, `.half`, an alignment's nops: no MCInst, so the layout made no form): the
+      ;; eval names its bits, `(.word 0x...)` or `(.half 0x...)`, and they are decoded here, the instruction AOT's route runs
+      (when (and ^:go/paren (or (== m ".word") (== m ".half")) (== (len (.-List f)) 2))
+        (let [(values w err) (strconv/ParseUint (.-Atom (aget (.-List f) 1)) 0 32)]
+          (when (!= err nil)
+            (return (lit Inst) (+ ":form " (.Error err))))
+
+          (return (Decode (conv uint32 w) pc))))
+
+      (when (== (len cands) 0)
+        (return (lit Inst) (+ ":form no instruction " m)))
+
+      (let [args (subslice (.-List f) 1)]
+        (range [_ rc cands]
+          (let [ri (aget recs rc)
+              ^{:line 259} n (len (.-ops ri))
+              ^{:line 260} optRM (and (> n 0) ^:go/paren (or (== (.-kind (aget (.-ops ri) (- n 1))) "r") (== (.-kind (aget (.-ops ri) (- n 1))) "rl")))]
+            (when (and (!= (len args) n) (not (and optRM (== (len args) (- n 1)))))
+              (continue))
+
+            (return (lower ri rc args pc) "")))
+
+        (ferr "%s takes %d operands, not %d" m (len (.-ops (aget recs (aget cands 0)))) (len args))
+        (return)))))
+
+
+^{:go/end 336} (go/func lower ^Inst [^{:tag (* recInfo)} ri ^uint16 rc ^{:tag (slice (* Sx))} args ^uint64 pc]
+  (let [r (.-row ri)
+      ^{:line 272} in (lit Inst :Op (.-op r) :Aq (.-aq r) :Rl (.-rl r) :Size (conv uint8 (.-size r)) :Rec rc)
+      ^{:line 273} pcrel (pcrelRec ri)]
+    (range [i o (.-ops ri)]
+      (let [^{:tag (* Sx)} a (zero (* Sx))]
+        (when (< i (len args))
+          (set! a (aget args i)))
+
+        (let [^int64 v (zero int64)]
+          (switch (.-kind o)
+            (case ["x" "f"]
+              (set! v (reg a (.-kind o))))
+            (case ["i"]
+              (set! v (value a pc pcrel)))
+            (case ["c"]
+              (when (.-IsList a)
+                (ferr "csr %s" a))
+
+              (if [(values n ok) (aget csrNames (.-Atom a))] ok
+                (set! v n)
+
+                (set! v (value a pc false))))
+
+            (case ["e"]
+              (set! v (fenceSet a)))
+            (case ["r" "rl"]
+              (if (== a nil) (do
+                  (set! v 7)
+                  (when (== (.-kind o) "rl")
+                    (set! v 0)))
+
+                (if [(values n ok) (aget frmNames (.-Atom a))] (and ok (not (.-IsList a)))
+                  (set! v n)
+
+                  (ferr "rounding mode %s" a))))
+
+            (case ["m"]
+              (when (or (!= (.head a) "mem") (!= (len (.-List a)) 2) (not (.-Map (aget (.-List a) 1))))
+                (ferr "not a memory operand: %s" a))
+
+              (let [mp (aget (.-List a) 1)
+                  ^{:line 312} b (.get mp ":base")]
+                (when (== b nil)
+                  (ferr "no base: %s" a))
+
+                (when (>= (.-base o) 0)
+                  (.set in (.-base o) (reg b "x")))
+
+                (let [^int64 d (zero int64)]
+                  (when [dd (.get mp ":disp")] (!= dd nil)
+                    (set! d (value dd pc false)))
+
+                  (when (>= (.-disp o) 0)
+                    (.set in (.-disp o) d))
+
+                  (continue)))))
+
+          (range [_ s (.-slots o)]
+            (.set in s v)))))
+
+
+    (range [_ c (.-consts ri)]
+      (.set in (.-slot c) (.-c c)))
+
+    ^{:line 335} in))

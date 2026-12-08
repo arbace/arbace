@@ -78,6 +78,11 @@ gate_env() {
   # Java's check's cache of read forms, shared by the worktrees (GT5: keyed by the sources, the options,
   # the reader's sources and the tool's key), so that a level that runs where the read was skipped finds it
   export GATE_JAVA_FORMS=${GATE_JAVA_FORMS:-$main/.tmp/java-check/forms}
+  # JO1 (doc/JDK-OPTIONAL-SURVEY.md): jdk26u's tree resolved once by its pin (bin/lib/jdk26u.bash: JDK, else /root/jdk26u at
+  # the pin, else the tree bin/jdk26u fetch verified in the main checkout's .tmp/jdk26u) for every step, the tools' own default,
+  # and for the audit's outside rule; none resolved: JDK left unset, the steps that read it fail naming bin/jdk26u fetch
+  local jroot
+  jroot=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_root 2>"$TMPDIR/gate-jdk26u.err") && export JDK=$jroot
   # GD4 (GDS12 (a), doc/GATE-DIET-SURVEY.md, "As built: GD4"): the disk is the gate's: every tool's own guard (cppi's, rsi's:
   # bin/gate-policy disk-ok) yields under ARBACE_DISK_POLICY=gate, the runner's floor before each step deciding instead
   export ARBACE_DISK_POLICY=gate

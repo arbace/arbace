@@ -1,0 +1,85 @@
+;; repr/jvm's round trip judged (doc/jvm/SPEC.md §6; bin/repr-jvm roundtrip): the rows of test/jvm/roundtrip.ae (NAME RESULT
+;; REASON BYTES ATTRIBUTES, NAME CORPUS/PATH) against the records, test/jvm/roundtrip-results.edn, a corpus an entry:
+;;   {:files N :pass N :bytes N :passes "SHA-256 of the passing names, sorted, a line each" :non-pass [[NAME RESULT REASON] ...]}
+;; A corpus run passes when its entry is the record's (a recorded pass that fails, a new non-pass, a non-pass that passes
+;; now: each a failure, named), every non-pass is in a class of test/jvm/divergences-read.edn, and the negative controls'
+;; rows all failed as they must. --record writes the run's corpora's entries (the others kept). A script:
+;;
+;;   EXE test/jvm/judge.ae RESULTS CONTROLS RECORDS CLASSES ATTRS-OUT [--record] CORPUS...
+;;
+;; ATTRS-OUT: the attributes the run's forms hold, NAME<tab>FILES a line, and their cover of the 36 printed.
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.judge
+  (:require [arbace.string :as str]
+            [arbace.repr.jvm.full :as full]))
+
+(defn- sha256 ^String [^String s]
+  (let [d (java.security.MessageDigest/getInstance "SHA-256")]
+    (.formatHex (java.util.HexFormat/of) (.digest d (.getBytes s "UTF-8")))))
+
+(defn- tsv-rows [f] (for [l (str/split-lines (slurp f)) :when (seq l)] (str/split l #"\t" -1)))
+
+(defn- corpus-of [^String nm] (subs nm 0 (.indexOf nm "/")))
+
+(defn- entry [rows]
+  (let [pass (sort (for [[n r] rows :when (= r "pass")] n))]
+    {:files (count rows) :pass (count pass) :bytes (reduce + (map #(Long/parseLong (nth % 3)) rows))
+     :passes (sha256 (apply str (map #(str % "\n") pass)))
+     :non-pass (vec (sort (for [[n r why] rows :when (not= r "pass")] [n (keyword r) why])))}))
+
+(defn- classed? [classes [n r why]]
+  (some (fn [{:keys [results names match]}]
+          (and (contains? (set results) r)
+               (or (contains? (set names) n) (and match (re-find (re-pattern match) (str n " " why))))))
+        classes))
+
+(defn- write-records [f m]
+  (spit f (str ";; repr/jvm's round trip (bin/repr-jvm roundtrip; doc/jvm/SPEC.md §6): per corpus of test/jvm/corpora.edn, its class files,\n"
+               ";; those printed back byte for byte with their .ae text read back to the same forms, their bytes, the SHA-256 of the passing\n"
+               ";; names (CORPUS/PATH, sorted, a line each) and every non-pass with its class and reason. Written by bin/repr-jvm roundtrip\n"
+               ";; --record; read by test/jvm/judge.ae. Read with the Clojure reader.\n{"
+               (str/join "\n " (for [[k v] (sort-by key m)]
+                                 (str k " {:files " (:files v) " :pass " (:pass v) " :bytes " (:bytes v) " :passes " (pr-str (:passes v))
+                                      " :non-pass [" (str/join "\n   " (map pr-str (:non-pass v))) "]}")))
+               "}\n")))
+
+(let [[results controls records classes attrs-out & more] *command-line-args*
+      record? (some #{"--record"} more)
+      ids (remove #{"--record"} more)
+      rows (tsv-rows results)
+      by (group-by #(corpus-of (first %)) rows)
+      rec (if (.exists (java.io.File. ^String records)) (read-string (slurp records)) {})
+      cls (read-string (slurp classes))
+      bad (atom 0)
+      fail (fn [& xs] (swap! bad inc) (apply println "FAIL" xs))]
+  ;; the attributes' cover
+  (let [counts (frequencies (mapcat #(remove empty? (str/split (or (nth % 4 nil) "") #" ")) rows))
+        seen (set (keys counts))
+        never (sort (remove seen full/known-attribute?))]
+    (spit attrs-out (apply str (for [[k v] (sort counts)] (str k "\t" v "\n"))))
+    (println (str "repr-jvm roundtrip: attributes structured: " (count (filter seen full/known-attribute?)) " of "
+                  (count full/known-attribute?) " seen" (when (seq never) (str "; never in these corpora: " (str/join " " never)))
+                  (when (seen "attr") (str "; kept as bytes (unknown names or not their structure): " (counts "attr") " files")))))
+  (doseq [id ids]
+    (let [rs (by id) e (entry rs) r (get rec (keyword id))]
+      (println (format "repr-jvm roundtrip: %-22s %6d class files, %6d printed back byte for byte and read again equal, %d non-pass%s"
+                       id (:files e) (:pass e) (count (:non-pass e))
+                       (let [f (frequencies (map second (:non-pass e)))] (if (seq f) (str " " (pr-str f)) ""))))
+      (doseq [np (:non-pass e) :when (not (classed? cls np))] (fail id "unclassed non-pass:" (pr-str np)))
+      (when (and (not record?) (not= e r))
+        (cond
+          (nil? r) (fail id "not recorded (bin/repr-jvm roundtrip --record)")
+          :else (let [old (set (:non-pass r)) new (set (:non-pass e))]
+                  (doseq [x (remove old new)] (fail id "a non-pass the record does not hold:" (pr-str x)))
+                  (doseq [x (remove new old)] (fail id "a recorded non-pass that passes now (--record):" (pr-str x)))
+                  (when (not= (dissoc e :non-pass) (dissoc r :non-pass))
+                    (fail id "the run's counts or passing names are not the record's:" (pr-str (dissoc e :non-pass))
+                          "recorded" (pr-str (dissoc r :non-pass)))))))))
+  (let [cs (tsv-rows controls)
+        passed (filter #(not= "fail" (second %)) cs)]
+    (doseq [c passed] (fail "negative control passed (its judge cannot fail):" (first c)))
+    (println (str "repr-jvm roundtrip: negative controls: " (count cs) ", " (- (count cs) (count passed)) " failing as they must")))
+  (when record?
+    (write-records records (merge rec (into {} (for [id ids] [(keyword id) (entry (by id))]))))
+    (println "repr-jvm roundtrip: recorded" (str/join " " ids) "into" records))
+  (System/exit (if (zero? @bad) 0 1)))

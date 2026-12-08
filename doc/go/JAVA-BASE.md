@@ -16,6 +16,12 @@ build): j2g's program output made there (`bin/j2g --program`), JDK 26.0.2.1 buil
 `/root/jdk26u`. The numbers below are the last measurement's (`gotext`), as in
 `doc/go/java-base-coverage.edn`, unless a section says otherwise.
 
+**Superseded numbers (2026-12-07, JB0).** `doc/go/java-base-coverage.edn` now holds JB0's measurement of the shipped build
+(the gate's build at n3's key: 1,556 of 1,636 classes in Go, 16,724 of 17,546 members, 95.3%), and
+`doc/go/java-base-coverage-program.edn` the whole-java.base program's (16,744, 95.4%); the tables below are the 2026-10-11
+record's, kept as that history. The current inventory, the gaps and the plan to complete java.base are
+[JAVA-BASE-SURVEY.md](JAVA-BASE-SURVEY.md).
+
 Summary: java.base exports **1,636 API classes with 17,546 members** (public and protected
 methods, constructors and fields, of its 58 exported packages). The Go build has **666 of the
 classes (40.7%)**, and 79 more as names only, and provides **9,807 of the members (55.9%)**:

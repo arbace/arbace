@@ -8,6 +8,8 @@
             [arbace.repr.asm.amd64.att :as att]
             [arbace.repr.asm.amd64.intel :as intel]
             [arbace.repr.asm.arm64.gnu :as a64]
+            [arbace.repr.asm.riscv64.gnu :as rv]
+            [arbace.repr.asm.dis :as dis]
             [arbace.repr.asm.plan9 :as p9]
             [arbace.repr.asm.lex :as lex]
             [arbace.repr.asm.full :as full]
@@ -21,7 +23,8 @@
 
 ;; A dialect: the header's map {:arch :amd64|:arm64 :syntax :att|:gnu|:apple|:plan9 :cpp true?} (doc/asm/SPEC.md §1, §10, §11):
 ;; AX1's amd64 AT&T, AR1's arm64 GNU (ELF), Apple's (Darwin: `;` comments) and Plan 9's; :cpp a text of the C preprocessor
-;; (a `.S`; Plan 9's always).
+;; (a `.S`; Plan 9's always). RV1: {:arch :riscv64 :syntax :gnu} (RISC-V's GNU syntax, the x86 ELF lexer's rules: `#` a comment
+;; anywhere), {:arch :riscv64 :syntax :apple} (RISCVMCAsmInfoDarwin's: `;` comments, `%%` the separator) and {:arch :riscv64 :syntax :dis} (llvm-mc --disassemble's input, arbace.repr.asm.dis).
 (def amd64 {:arch :amd64 :syntax :att})
 
 (defn dialect
@@ -29,7 +32,7 @@
   [arch syntax ^String path]
   (let [arch (keyword (or arch "amd64"))
         syntax (keyword (or syntax (if (= arch :amd64) "att" "gnu")))
-        cpp? (or (= syntax :plan9) (and path (.endsWith path ".S")))]
+        cpp? (or (= syntax :plan9) (and path (.endsWith path ".S") (not= syntax :dis)))]
     (cond-> {:arch arch :syntax syntax} cpp? (assoc :cpp true))))
 
 (defn header-of [d] (list 'asm/unit d))
@@ -39,9 +42,9 @@
   the map names (:masm-integers, :motorola-integers: a RUN line's -masm-integers, -motorola-integers)."
   [d]
   (let [base (case (:syntax d)
-               (:att :intel) nil
-               :gnu {:hash :start}
-               :apple {:hash :start :semi :comment :sep "%%"}
+               (:att :intel :dis) nil
+               :gnu (if (= :riscv64 (:arch d)) {:pct true :dollar true} {:hash :start})
+               :apple (cond-> {:hash :start :semi :comment :sep "%%"} (= :riscv64 (:arch d)) (assoc :pct true :dollar true))
                :plan9 {:hash :start :high true :p9 true})
         opts (cond-> {} (:masm-integers d) (assoc :masm-int true) (:motorola-integers d) (assoc :motorola true))]
     (if (seq opts) (merge base opts) base)))
@@ -51,13 +54,25 @@
 (defn- amd64-insn-text ^String [f]
   (if (= :intel (some-> gnu/*syntax* deref)) (intel/insn-text f) (att/insn-text f)))
 
-(defn- insn-text-of [d] (case (:syntax d) (:att :intel) amd64-insn-text (:gnu :apple) a64/insn-text :plan9 p9/insn-text))
+(defn- insn-text-of [d]
+  (case (:syntax d)
+    (:att :intel) amd64-insn-text
+    (:gnu :apple) (if (= :riscv64 (:arch d)) rv/insn-text a64/insn-text)
+    :plan9 p9/insn-text
+    :dis dis/insn-text))
+
+;; RISC-V's directives kept as text (`.option arch, +zba, -c`: names with + and -) and read as its instructions are (`.insn`)
+(def ^:private rv-raw #{"option"})
+(def ^:private rv-dirs #{"insn"})
 
 (defmacro ^:private in-dialect [d & body]
   `(let [d# ~d]
      (binding [lex/*dialect* (lex-dialect d#)
                gnu/*syntax* (volatile! (if (= :intel (:syntax d#)) :intel :att))
-               gnu/*raw* (if (#{:gnu :apple} (:syntax d#)) (into gnu/raw-directives gnu/raw-text-directives) gnu/raw-directives)]
+               gnu/*raw* (cond (= :riscv64 (:arch d#)) (into gnu/raw-directives rv-raw)
+                               (#{:gnu :apple} (:syntax d#)) (into gnu/raw-directives gnu/raw-text-directives)
+                               :else gnu/raw-directives)
+               gnu/*arch-dirs* (if (and (= :riscv64 (:arch d#)) (#{:gnu :apple} (:syntax d#))) rv-dirs #{})]
        ~@body)))
 
 (defn latin1 ^String [^String path]
@@ -75,8 +90,11 @@
      (case (:syntax d)
        (:att :intel) (gnu/read-items src (fn [ts i] (att/read-insn src ts i))
                                      {:syntax (:syntax d) :intel (fn [ts i] (intel/read-insn src ts i)) :unread true})
-       (:gnu :apple) (gnu/read-items src (fn [ts i] (a64/read-insn src ts i (:cpp d)))
-                                     {:cpp (:cpp d) :raw gnu/raw-text-directives :req true :unread true})
+       (:gnu :apple) (if (= :riscv64 (:arch d))
+                       (gnu/read-items src (fn [ts i] (rv/read-insn ts i)) {:cpp (:cpp d) :raw rv-raw :dirs rv-dirs :unread true})
+                       (gnu/read-items src (fn [ts i] (a64/read-insn src ts i (:cpp d)))
+                                       {:cpp (:cpp d) :raw gnu/raw-text-directives :req true :unread true}))
+       :dis (gnu/read-items src (fn [ts i] (dis/read-insn ts i)) {:unread true})
        :plan9 (gnu/read-items src (fn [ts i] (p9/read-insn ts i)) {:cpp true})))))
 (defn read-text
   ([^String src] (read-text src amd64))
@@ -371,7 +389,7 @@
                     rows (for [l (str/split-lines (slurp lst)) :when (seq l)] (str/split l #"\t"))
                     res (pool-map (fn [[n p fl]]
                                     (let [fl (set (str/split (or fl "") #" "))
-                                          d (cond-> (dialect arch (cond (fl "plan9") "plan9" (fl "apple") "apple" (fl "intel") "intel") p)
+                                          d (cond-> (dialect arch (cond (fl "plan9") "plan9" (fl "apple") "apple" (fl "intel") "intel" (fl "dis") "dis") p)
                                               (fl "masm-integers") (assoc :masm-integers true)
                                               (fl "motorola-integers") (assoc :motorola-integers true))]
                                       (into [n] (check-one p (str work "/ae/" n ".ae") d

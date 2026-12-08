@@ -1,0 +1,53 @@
+(ns jrt.manifest-api
+  "jrt.manifest's source without a JVM (JBS56 (a), doc/go/JAVA-BASE-SURVEY.md, \"As built: JB5\"): java.base's
+  class files from the platform's pack, jdk/platform/java.base.decls (the class files jdk/javac/platform.sha256
+  pins, declarations only, bin/repr-java platform-pack; test/jrt/jb0/classfiles.py reads the same class files),
+  read by arbace.repr.java.classfile, each class's data as reflection gives it (jrt.manifest's docstring), and the
+  JVM's getMethods order as the frozen JVM recorded it (test/jrt/manifest-order.edn, jrt.manifest-jvm), on the
+  tools' host.
+
+  bin/jrt manifest --api   writes go/arbace/jrt/reflect_tables.ae, manifest.edn and manifest_test.ae as bin/jrt
+                           manifest does on the frozen JVM: the same files."
+  (:require [jrt.manifest :as m]
+            [jrt.tables :as t]
+            [arbace.repr.java.platform :as pl]
+            [arbace.repr.java.classfile :as cf]
+            [arbace.string :as str]))
+
+(def pack "jdk/platform/java.base.decls")
+(def order-file "test/jrt/manifest-order.edn")
+
+(defn class-data
+  "The data of class cname's class file (jrt.manifest's docstring): its modifiers as Class.getModifiers
+  computes them (a member class's InnerClasses flags, else its access flags; ACC_SUPER dropped; HotSpot's
+  compute_modifier_flags), each member's as getModifiers (the access flags the JVM recognizes for a method or a
+  constructor, 0x1DFF, for a field, 0x50DF), the superclass nil for an interface (getSuperclass)."
+  [p ^String cname]
+  (when-let [b (pl/class-bytes p "java.base" (str (str/replace cname "." "/") ".class"))]
+    (let [c (cf/parse b)
+          member (some #(when (= (:inner %) (:this c)) %) (:inner c))
+          mods (bit-and (if member (:flags member) (:flags c)) (bit-not 0x20) 0x7fff)
+          meth (fn [x] {:name (:name x) :desc (:desc x) :flags (bit-and (:flags x) 0x1dff)})]
+      {:modifiers mods
+       :super (when-not (m/interface? mods) (some-> (:super c) m/binary-name))
+       :methods (vec (for [x (:methods c) :when (not (#{"<init>" "<clinit>"} (:name x)))] (meth x)))
+       :ctors (vec (for [x (:methods c) :when (= "<init>" (:name x))] (dissoc (meth x) :name)))
+       :fields (vec (for [x (:fields c)] {:name (:name x) :desc (:desc x) :flags (bit-and (:flags x) 0x50df)}))})))
+
+(defn source
+  "The source of the pack's classes, with the recorded order."
+  []
+  (let [p (pl/file-pack pack)
+        order (binding [*read-eval* false] (read-string (slurp order-file)))
+        cache (atom {})]
+    {:class (fn [cname]
+              (if-let [[_ c] (find @cache cname)]
+                c
+                (let [c (class-data p cname)] (swap! cache assoc cname c) c)))
+     :order (fn [cname] (get order cname))}))
+
+(defn -main [& [edge]]
+  (let [src (source)
+        defs (m/defined "go/arbace/jrt.ae")]
+    (t/write! src defs)
+    (m/write! src defs edge)))

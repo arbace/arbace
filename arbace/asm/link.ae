@@ -39,7 +39,13 @@
   "AArch64's TargetInfo (lld/ELF/Arch/AArch64.cpp): defaultImageBase 0x200000 (a 2 MiB superpage), defaultMaxPageSize 64 KiB,
   trapInstr 0xd4d4d4d4."
   {:machine 183 :name "AArch64" :image-base 0x200000 :max-page 65536 :common-page 4096 :trap 0xd4})
+(def riscv64
+  "RISC-V's TargetInfo (lld/ELF/Arch/RISCV.cpp; RV6, doc/asm/RISCV64-SURVEY.md, \"As built: RV6\"): TargetInfo's defaults,
+  defaultImageBase 0x10000, defaultMaxPageSize 4096, trapInstr zeros; its relocations, relaxation and e_flags are
+  arbace.asm.riscv64.link's."
+  {:machine 243 :name "RISC-V" :image-base 0x10000 :max-page 4096 :common-page 4096 :trap 0})
 (def link-comment "the linker's line in .comment (lld's is its version)" "Linker: Arbace (arbace.asm.link)")
+(def ^:private rv-fn (memoize (fn [nm] @(requiring-resolve (symbol "arbace.asm.riscv64.link" nm)))))
 
 (def ^:private a64-reloc-names (delay @(requiring-resolve 'arbace.asm.arm64.obj/reloc-names)))
 (defn- fail [msg] (throw (ex-info (str msg) {:link/error (str msg)})))
@@ -64,15 +70,26 @@
       (= ".note.GNU-stack" (:name s))
       (not (zero? (bit-and (long (:flags s)) SHF_EXCLUDE)))))
 
-(defn- read-input [^long fi ^String path ^bytes b]
-  (when (and (>= (alength b) 8) (= "!<arch>\n" (String. b 0 8 "ISO-8859-1")))
+(defn- read-input [^long fi ^String path b]
+  (when (and (bytes? b) (>= (alength ^bytes b) 8) (= "!<arch>\n" (String. ^bytes b 0 8 "ISO-8859-1")))
     (unsupported :archive (str path ": an archive")))
-  (let [o (try (elf/read-object b) (catch Exception _ (fail (str path ": not an ELF64 object"))))
+  (let [o (if (map? b) b (try (elf/read-object b) (catch Exception _ (fail (str path ": not an ELF64 object")))))
         h (:header o)]
     (when-not (= 1 (:type h)) (if (= 3 (:type h)) (unsupported :shared (str path ": a shared object")) (fail (str path ": not a relocatable object"))))
     (when-not (= (:machine *arch*) (:machine h)) (fail (str path ": not an " (:name *arch*) " object")))
+    (let [rels (group-by :target (:relocs o))
+          ;; a mergeable section with relocations is linked as a regular one (lld's toRegularSection: InputFiles.cpp's
+          ;; initializeSections, "We simply handle mergeable sections with relocations as non-mergeable"; RV7's torture triage:
+          ;; clang's +relax label differences in .rodata.cst8, ADD32/SUB32 pairs); riscv64's alone for now, amd64's and arm64's
+          ;; links keep their :link-merge-relocs refusal and records (RVS98's report)
+          o (if (not= 243 (long (:machine *arch*))) o (update o :sections (fn [ss] (vec (map-indexed (fn [i s] (if (and (not (zero? (bit-and (long (or (:flags s) 0)) SHF_MERGE))) (seq (get rels i)))
+                                                                         (update s :flags #(bit-and-not (long %) (bit-or SHF_MERGE SHF_STRINGS)))
+                                                                         s))
+                                                           ss)))))]
     {:idx fi :path path :o o
-     :relocs (group-by :target (:relocs o))}))
+     :relocs rels
+     ;; (--emit-relocs: the relocations an output keeps, when they are not the applied ones; RV6)
+     :emit (when (:emit-relocs o) (group-by :target (:emit-relocs o)))})))
 
 (defn- groups
   "The object's groups: [SIGNATURE COMDAT? [MEMBER-INDEX...]]."
@@ -153,12 +170,19 @@
                           ".fini_array" ".init_array" ".preinit_array"} n)))))
 
 (defn- rank
-  "Writer's getSectionRank for x86-64 (no -T, no large sections): R, RX, RW TLS, RW RELRO, RW; NOBITS after PROGBITS."
-  ^long [o]
+  "Writer's getSectionRank for x86-64 (no -T, no large sections): R, RX, RW TLS, RW RELRO, RW; NOBITS after PROGBITS. (RV6:
+  a section -Ttext or --section-start places first, rank 0; RISC-V's .sdata and NOBITS but .sbss one later, beside .sbss.)"
+  ^long [o & [starts]]
   (let [fl (long (:flags o)) x (not (zero? (bit-and fl elf/SHF_EXECINSTR))) w (not (zero? (bit-and fl elf/SHF_WRITE)))
-        r (bit-shift-left 1 27)]
-    (if (zero? (bit-and fl elf/SHF_ALLOC))
+        r (bit-shift-left 1 27)
+        rv (if (and (= 243 (long (:machine *arch*))) (not (zero? (bit-and fl elf/SHF_ALLOC)))
+                    (or (= ".sdata" (:name o)) (and (= elf/SHT_NOBITS (:type o)) (not= ".sbss" (:name o)))))
+             1 0)]
+    (cond
+      (contains? starts (:name o)) 0
+      (zero? (bit-and fl elf/SHF_ALLOC))
       (bit-or r (bit-shift-left 1 26))
+      :else
       (let [r (cond (and (not w) (not x)) (bit-or r (bit-shift-left 1 9)
                                                  (cond (= (:name o) ".interp") 1 (= (:type o) SHT_NOTE) 2
                                                        (not= (:type o) elf/SHT_PROGBITS) 3 :else (bit-shift-left 1 11)))
@@ -166,7 +190,7 @@
                     :else (bit-or r (bit-shift-left 1 14)
                                   (if (zero? (bit-and fl elf/SHF_TLS)) (bit-shift-left 1 7) 0)
                                   (if (relro? o) 0 (bit-shift-left 1 8))))]
-        (if (= (:type o) elf/SHT_NOBITS) (bit-or r (bit-shift-left 1 6)) r)))))
+        (bit-or rv (if (= (:type o) elf/SHT_NOBITS) (bit-or r (bit-shift-left 1 6)) r))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; mergeable sections (MergeInputSection::splitIntoPieces, MergeNoTailSection)
@@ -204,6 +228,114 @@
                 :else (recur (long (+ at 4 len)) (conj acc [at (+ 4 len) (zero? (u32 d (+ at 4)))]))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
+;; --defsym's expressions (ScriptParser's readExpr, the subset lld's tests use: symbols and numbers added and subtracted)
+
+(defn defsym-terms
+  "The terms of a --defsym expression: [[SIGN TERM]...], TERM a number or a symbol's name."
+  [^String e]
+  (vec (for [[_ sg t] (re-seq #"([+-]?)\s*([A-Za-z_.$][A-Za-z0-9_.$@]*|0[xX][0-9a-fA-F]+|[0-9]+)" (str/trim e))]
+         [(if (= sg "-") -1 1)
+          (cond (re-matches #"0[xX][0-9a-fA-F]+" t) (Long/parseUnsignedLong (subs t 2) 16)
+                (re-matches #"[0-9]+" t) (Long/parseLong t)
+                :else t)])))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; a linker script's subset (ScriptParser: SECTIONS with output sections, their addresses, input section descriptions and
+;; symbol assignments; assignments outside SECTIONS; expressions of numbers, symbols, `.`, + - * / and parentheses; RV6)
+
+(defn- script-tokens [^String text]
+  (let [t (-> text (str/replace #"(?s)/\*.*?\*/" " ") (str/replace #"(?m)#.*$" " "))]
+    (vec (re-seq #"0[xX][0-9a-fA-F]+|[0-9]+[KM]?|[A-Za-z_.$*][A-Za-z0-9_.$*]*|[{}();:=+\-*/,]" t))))
+
+(defn- parse-expr
+  "An expression from the tokens at `i`: [AST NEXT]; AST a number, :dot, [:sym NAME] or [OP A B]."
+  [ts i]
+  (letfn [(prim [i]
+            (let [x (nth ts i)]
+              (cond (= x "(") (let [[e j] (sum (inc i))] [e (inc j)])
+                    (= x "-") (let [[e j] (prim (inc i))] [[:- 0 e] j])
+                    (= x ".") [:dot (inc i)]
+                    (re-matches #"0[xX][0-9a-fA-F]+" x) [(Long/parseUnsignedLong (subs x 2) 16) (inc i)]
+                    (re-matches #"[0-9]+[KM]?" x) [(* (Long/parseLong (str/replace x #"[KM]$" "")) (cond (str/ends-with? x "K") 1024 (str/ends-with? x "M") 1048576 :else 1)) (inc i)]
+                    :else [[:sym x] (inc i)])))
+          (prod [i] (loop [[a j] (prim i)]
+                      (if (#{"*" "/"} (nth ts j nil)) (let [[b k] (prim (inc j))] (recur [[(keyword (nth ts j)) a b] k])) [a j])))
+          (sum [i] (loop [[a j] (prod i)]
+                     (if (#{"+" "-"} (nth ts j nil)) (let [[b k] (prod (inc j))] (recur [[(keyword (nth ts j)) a b] k])) [a j])))]
+    (sum i)))
+
+(defn eval-expr
+  "An expression's value, `dot` the location counter, `sym` a symbol's value by name."
+  [e ^long dot sym]
+  (cond (number? e) (long e)
+        (= :dot e) dot
+        (= :sym (first e)) (long (sym (second e)))
+        :else (let [[op a b] e a (long (eval-expr a dot sym)) b (long (eval-expr b dot sym))]
+                (case op :+ (+ a b) :- (- a b) :* (* a b) :/ (quot a b)))))
+
+(defn parse-script
+  "The script's text: {:sections [{:name :addr AST :cmds [[:in [PATTERN...]] [:assign NAME AST]...]}] :assigns [[NAME AST]...]},
+  or throws :link/unsupported :linker-script for what the subset does not take."
+  [^String text]
+  (let [ts (script-tokens text)
+        n (count ts)
+        uns (fn [what] (throw (ex-info (str "linker script: " what) {:link/unsupported :linker-script})))]
+    (loop [i 0 m {:sections [] :assigns []}]
+      (if (>= i n)
+        m
+        (let [x (nth ts i)]
+          (cond
+            (= x ";") (recur (inc i) m)
+            (= x "SECTIONS")
+            (do (when-not (= "{" (nth ts (inc i) nil)) (uns "SECTIONS without {"))
+                (let [[secs j] (loop [j (+ i 2) secs []]
+                                 (let [y (nth ts j nil)]
+                                   (cond
+                                     (nil? y) (uns "unterminated SECTIONS")
+                                     (= y "}") [secs (inc j)]
+                                     (= y ";") (recur (inc j) secs)
+                                     (= "=" (nth ts (inc j) nil))
+                                     (let [[e k] (parse-expr ts (+ j 2))] (recur k (conj secs {:assign [y e]})))
+                                     :else
+                                     (let [[addr k] (if (= ":" (nth ts (inc j) nil)) [nil (inc j)] (let [[e k] (parse-expr ts (inc j))] [e k]))
+                                           _ (when-not (and (= ":" (nth ts k nil)) (= "{" (nth ts (inc k) nil))) (uns (str "output section " y)))
+                                           [cmds k] (loop [k (+ k 2) cmds []]
+                                                      (let [z (nth ts k nil)]
+                                                        (cond
+                                                          (nil? z) (uns "unterminated output section")
+                                                          (= z "}") [cmds (inc k)]
+                                                          (= z ";") (recur (inc k) cmds)
+                                                          (and (= "(" (nth ts (inc k) nil)) (#{"*" "KEEP"} z))
+                                                          (let [[pats k2] (loop [k2 (+ k 2) ps []]
+                                                                            (let [q (nth ts k2 nil)]
+                                                                              (cond (nil? q) (uns "unterminated pattern")
+                                                                                    (= q ")") [ps (inc k2)]
+                                                                                    (= q "*") (if (= "(" (nth ts (inc k2) nil))
+                                                                                                (let [[p2 k3] (loop [k3 (+ k2 2) p2 []] (if (= ")" (nth ts k3)) [p2 (inc k3)] (recur (inc k3) (conj p2 (nth ts k3)))))] [(into ps p2) (inc k3)])
+                                                                                                (recur (inc k2) (conj ps q)))
+                                                                                    :else (recur (inc k2) (conj ps q)))))]
+                                                            (recur k2 (conj cmds [:in pats])))
+                                                          (= "=" (nth ts (inc k) nil))
+                                                          (let [[e k2] (parse-expr ts (+ k 2))] (recur k2 (conj cmds [:assign z e])))
+                                                          :else (uns (str "command " z)))))]
+                                       (recur k (conj secs {:name y :addr addr :cmds cmds}))))))]
+                  (recur j (-> m (update :sections into (remove :assign secs))
+                               (update :assigns into (keep :assign secs))))))
+            (= "=" (nth ts (inc i) nil)) (let [[e j] (parse-expr ts (+ i 2))] (recur j (update m :assigns conj [x e])))
+            :else (uns (str "command " x))))))))
+
+(defn- glob? [^String p ^String s]
+  (boolean (re-matches (re-pattern (str/join ".*" (map #(java.util.regex.Pattern/quote %) (str/split p #"\*" -1)))) s)))
+
+;; --wrap=SYMBOL (Driver's wrapSymbols, RV6): a reference to SYMBOL is to __wrap_SYMBOL, one to __real_SYMBOL is to SYMBOL
+
+(defn wrap-name ^String [wrap ^String n]
+  (cond (empty? wrap) n
+        (contains? wrap n) (str "__wrap_" n)
+        (and (.startsWith n "__real_") (contains? wrap (subs n 7))) (subs n 7)
+        :else n))
+
+;; ---------------------------------------------------------------------------------------------------------------------
 ;; the link
 
 (defn- sec-of [files ^long fi ^long i] (nth (:sections (:o (nth files fi))) i))
@@ -211,11 +343,21 @@
 (defn link
   "The static executable of the objects `inputs` ([PATH BYTES]...): {:bytes BYTES} (and :layout with the option :layout), or {:error MESSAGE}, or
   {:unsupported CLASS :what TEXT}."
-  [inputs & [{:keys [entry layout] :or {entry "_start"}}]]
+  [inputs & [{:keys [entry layout defsym section-start undefined probe separate-code script emit-relocs wrap gc-sections ifunc-refs emulation] :or {entry "_start"}}]]
   (try
     (let [image-base (:image-base *arch*) max-page (:max-page *arch*) common-page (:common-page *arch*)
           aarch64? (= 183 (:machine *arch*))
+          ;; RV6: RISC-V (arbace.asm.riscv64.link: its relocations, the GOT's header, __global_pointer$, e_flags); the options
+          ;; lld's tests use (--defsym NAME=EXPR, -Ttext/--section-start, --undefined; :probe, the layout alone for the relaxation's
+          ;; passes)
+          riscv? (= 243 (:machine *arch*))
+          starts (into {} (or section-start {}))
           files (vec (map-indexed (fn [i [p b]] (read-input i p b)) inputs))
+          ;; an IFUNC (STT_GNU_IFUNC) on x86-64 and AArch64: their IPLT entries and IRELATIVEs are not built, so it is refused rather
+          ;; than linked as a plain function (RVS75 (b), until a test needs it; RISC-V's are built, RV9)
+          _ (when-not riscv?
+              (doseq [f files s (:symbols (:o f)) :when (and (= 10 (long (:type s))) (not= 0 (long (:shndx s))))]
+                (unsupported :ifunc (str "STT_GNU_IFUNC is not supported for this target (no IPLT or IRELATIVE): " (:name s) " in " (:path f)))))
           ;; COMDAT: the first group of a signature kept, the members of a later one discarded
           seen (java.util.HashSet.)
           discarded (java.util.HashSet.)
@@ -224,10 +366,62 @@
                 (if (.contains seen sig)
                   (doseq [m members] (.add discarded [(:idx f) m]))
                   (.add seen sig))))
-          live? (fn [fi i] (let [i (long i)]
-                             (and (pos? i) (< i 0xff00) (not (.contains discarded [fi i]))
-                                  (not (ignored? (sec-of files fi i))))))
-          table (resolve-symbols! files live?)
+          live0? (fn [fi i] (let [i (long i)]
+                              (and (pos? i) (< i 0xff00) (not (.contains discarded [fi i]))
+                                   (not (ignored? (sec-of files fi i))))))
+          ;; --gc-sections (MarkLive, RV6): from the entry's section, --undefined's, the sections lld keeps (not allocated, notes,
+          ;; init and fini arrays, .ctors/.dtors, SHF_GNU_RETAIN, a C identifier's when __start_/__stop_ is referenced) through
+          ;; their relocations' targets; the rest is not live
+          live? (if-not gc-sections
+                  live0?
+                  (let [t0 (resolve-symbols! files live0?)
+                        def-of (fn [n] (let [g (.get ^java.util.LinkedHashMap t0 n)]
+                                         (when (and g (= :defined (:state g)) (< 0 (long (:shndx (:sym g))) 0xff00)) [(:file g) (long (:shndx (:sym g)))])))
+                        marked (java.util.HashSet.)
+                        todo (java.util.ArrayDeque.)
+                        mark! (fn [k] (when (and k (live0? (first k) (second k)) (not (.contains marked k))) (.add marked k) (.add todo k)))
+                        start-stop (set (for [[n] t0 :let [[_ x] (re-matches #"__(?:start|stop)_(.*)" n)] :when x] x))]
+                    (mark! (def-of entry))
+                    (doseq [n undefined] (mark! (def-of n)))
+                    (doseq [f files [i s] (map-indexed vector (:sections (:o f)))
+                            :let [fl (long (:flags s)) nm (:name s)]
+                            :when (or (zero? (bit-and fl elf/SHF_ALLOC)) (= SHT_NOTE (long (:type s))) (pos? (bit-and fl 0x200000))
+                                      (#{SHT_INIT_ARRAY SHT_FINI_ARRAY SHT_PREINIT_ARRAY} (long (:type s)))
+                                      (re-matches #"\.(init|fini|ctors|dtors|jcr)(\..*)?" nm) (contains? start-stop nm))]
+                      (mark! [(:idx f) i]))
+                    (loop []
+                      (when-let [[fi i] (.poll todo)]
+                        (doseq [r (get (:relocs (nth files fi)) i)
+                                :let [y (nth (:symbols (:o (nth files fi))) (:sym r))]
+                                :when (pos? (long (:sym r)))]
+                          (if (= elf/STB_LOCAL (long (:bind y)))
+                            (mark! [fi (long (:shndx y))])
+                            (mark! (def-of (wrap-name wrap (:name y))))))
+                        (recur)))
+                    (fn [fi i] (and (live0? fi i)
+                                    (or (zero? (bit-and (long (:flags (sec-of files fi i))) elf/SHF_ALLOC)) (.contains marked [fi (long i)]))))))
+          ^java.util.LinkedHashMap table (resolve-symbols! files live?)
+          ;; --undefined: a reference; --defsym: a definition by an expression of symbols and numbers (a script assignment)
+          _ (doseq [n undefined :when (nil? (.get table n))]
+              (.put table n {:state :undef :weak false :file 0 :sym {:name n :bind elf/STB_GLOBAL :type elf/STT_NOTYPE :other 0 :shndx 0 :value 0 :size 0}
+                             :size 0 :align 0 :vis 0 :name n}))
+          _ (doseq [[n e] defsym]
+              (let [old (.get table n)]
+                (.put table n {:state :defined :defsym e :weak false :file (if old (:file old) 0)
+                               :sym {:name n :bind elf/STB_GLOBAL :type (if (and old (= :defined (:state old))) (:type (:sym old)) elf/STT_NOTYPE)
+                                     :other 0 :shndx elf/SHN_ABS :value 0 :size 0}
+                               :size 0 :align 0 :vis (if old (:vis old) 0) :name n})))
+          ;; a script's assignments: defined symbols, their values the layout's (script-vals)
+          script-assigns (when script (concat (for [sec (:sections script) [k nm e] (:cmds sec) :when (= k :assign)] [nm e (:name sec)])
+                                              (for [[nm e] (:assigns script)] [nm e nil])))
+          _ (doseq [[n _ osn] script-assigns]
+              (let [old (.get table n)]
+                (.put table n {:state :defined :script (or osn :abs) :weak false :file (if old (:file old) 0)
+                               :sym {:name n :bind elf/STB_GLOBAL :type elf/STT_NOTYPE :other 0 :shndx elf/SHN_ABS :value 0 :size 0}
+                               :size 0 :align 0 :vis (if old (:vis old) 0) :name n})))
+          script-vals (java.util.HashMap.)
+          script-target (fn [^String nm] (when script (some (fn [sec] (when (some (fn [[k pats]] (and (= k :in) (some #(glob? % nm) pats))) (:cmds sec)) (:name sec)))
+                                                         (:sections script))))
           gsym (fn [n] (.get ^java.util.LinkedHashMap table n))
           ;; the input sections into output sections, in creation order
           osecs (java.util.LinkedHashMap.)
@@ -244,14 +438,33 @@
                                         (update :align max (long (max 1 (long (:align s)))))
                                         (assoc :entsize (if (or (nil? (:entsize m)) (= (:entsize m) (:entsize s))) (:entsize s) 0)))))))
           eh-inputs (java.util.ArrayList.)
+          ;; a script's output sections first, in its order (NOBITS until an input says otherwise)
+          _ (doseq [sec (:sections script)] (osec! (:name sec) elf/SHT_NOBITS 0))
+          ;; RISC-V's .riscv.attributes: one section merged from them all, at the first one's place (mergeRISCVAttributesSections)
+          rv-attrs (when riscv?
+                     (let [ss (for [f files [i s] (map-indexed vector (:sections (:o f))) :when (and (live? (:idx f) i) (= 0x70000003 (long (:type s))))]
+                                [(str (:path f) ":(" (:name s) ")") (:data s)])]
+                       (when (seq ss) ((rv-fn "merge-attributes") ss))))
+          rv-attrs-seen (volatile! false)
           _ (doseq [f files [i s] (map-indexed vector (:sections (:o f))) :when (live? (:idx f) i)]
               (let [n (out-name (:name s))]
-                (if (and (= ".eh_frame" (:name s)) (not (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC))))
+                (cond
+                  (and rv-attrs (= 0x70000003 (long (:type s))))
+                  (when-not @rv-attrs-seen
+                    (vreset! rv-attrs-seen true)
+                    (add-item! (osec! ".riscv.attributes" 0x70000003 0) {:kind :rvattr} {:type 0x70000003 :flags 0 :align 1 :entsize 0}))
+                  (and (= ".eh_frame" (:name s)) (not (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC))))
                   (.add eh-inputs [(:idx f) i])
-                  (let [o (osec! n (:type s) (:flags s))]
+                  :else
+                  (let [n (or (script-target (:name s)) n)
+                        o (osec! n (:type s) (:flags s))]
                     (when (and (not (zero? (bit-and (long (:flags s)) SHF_MERGE))) (seq (get (:relocs f) i)))
                       (unsupported :merge-relocs (str (:name s) ": relocations in a mergeable section")))
-                    (add-item! o {:kind :isec :key [(:idx f) i]} s)))))
+                    (add-item! o {:kind :isec :key [(:idx f) i] :sname (:name s)} s)
+                    ;; --emit-relocs: the output section's relocations, .rela beside it (copyRelocations)
+                    (when (and emit-relocs (not (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC))) (seq (get (or (:emit f) (:relocs f)) i)))
+                      (add-item! (osec! (str ".rela" n) elf/SHT_RELA elf/SHF_INFO_LINK) {:kind :rela :key [(:idx f) i] :target n}
+                                 {:type elf/SHT_RELA :flags elf/SHF_INFO_LINK :align 8 :entsize 24}))))))
           ;; commons: a BSS section of each, in the symbol table's order
           _ (doseq [[n g] table :when (= :common (:state g))]
               (add-item! (osec! ".bss" elf/SHT_NOBITS 0) {:kind :common :name n}
@@ -262,7 +475,7 @@
           ;; symbols by file index
           symref (fn [^long fi ^long si]
                    (let [s (nth (:symbols (:o (nth files fi))) si)]
-                     (if (= elf/STB_LOCAL (:bind s)) [:local fi si] [:global (:name s)])))
+                     (if (= elf/STB_LOCAL (:bind s)) [:local fi si] [:global (wrap-name wrap (:name s))])))
           ;; the relocations scanned: the GOT's entries and GOTPCRELX's relaxation (RelocScan::process, adjustGotPcExpr)
           got (java.util.LinkedHashMap.)
           tls-got (java.util.HashSet.)
@@ -276,12 +489,41 @@
                                  (or (nil? g) (and (= :undef (:state g)) (:weak g))
                                      (and (= :defined (:state g)) (= (:shndx (:sym g)) elf/SHN_ABS))
                                      (= (:type (:sym g)) elf/STT_TLS)))))
-          _ (when-let [g (gsym "_GLOBAL_OFFSET_TABLE_")] (when (= :undef (:state g)) (vswap! flags conj :gotplt)))
+          _ (when-let [g (gsym "_GLOBAL_OFFSET_TABLE_")] (when (= :undef (:state g)) (vswap! flags conj (if riscv? :got :gotplt))))
+          ;; RISC-V's IFUNC (RV9, RVS71 (a); Relocations.cpp's RelocScan::process, processR_PC, processR_PLT_PC and
+          ;; handleNonPreemptibleIfunc): a defined STT_GNU_IFUNC symbol (never preemptible in a static executable) referenced by a
+          ;; GOT relocation (NEEDS_GOT), a call (NEEDS_PLT) or any other relocation of an allocated section (HAS_DIRECT_RELOC)
+          ifunc? (fn [[k a b]]
+                   (and riscv?
+                        (if (= k :local)
+                          (let [s (nth (:symbols (:o (nth files a))) b) sh (long (:shndx s))]
+                            (and (= 10 (long (:type s))) (< 0 sh 0xff00) (live? a sh)))
+                          (let [g (gsym a)]
+                            (and g (= :defined (:state g)) (not (:defsym g)) (not (:script g)) (= 10 (long (:type (:sym g)))))))))
+          ifn-got (java.util.HashSet.) ifn-plt (java.util.HashSet.) ifn-direct (java.util.HashSet.)
           _ (doseq [f files [i rs] (:relocs f) :when (and (live? (:idx f) i) (not= ".eh_frame" (:name (sec-of files (:idx f) i))))
                     [ri r] (map-indexed vector rs)]
               (let [t (long (:type r)) fi (:idx f) ref (symref fi (:sym r))
                     ^bytes d (:data (sec-of files fi i)) off (long (:offset r))]
-                (if aarch64?
+                (cond
+                  ;; an IFUNC's reference (RISC-V): its flags; its GOT entry, if any, decided once every reference is seen
+                  (and riscv? (pos? (long (:sym r))) (pos? (bit-and (long (:flags (sec-of files fi i))) elf/SHF_ALLOC)) (ifunc? ref))
+                  ;; (a relaxed relocation by its original type: a call relaxed to JAL is still a call)
+                  (case (long (or (:orig r) t))
+                    (0 32 43 51) nil
+                    (20 41) (.add ifn-got ref)
+                    (18 19 59) (.add ifn-plt ref)
+                    (.add ifn-direct ref))
+                  ;; RISC-V (RISCV::scanSectionImpl, a static executable): a GOT entry for GOT_HI20 and GOT32_PCREL, and for initial
+                  ;; exec's TLS_GOT_HI20 (the offset from tp); TLSDESC relaxed to local exec (no entry); GD not yet
+                  riscv?
+                  (case t
+                    (20 41) (when-not (.containsKey got ref) (.put got ref (.size got)))
+                    21 (do (when-not (.containsKey got ref) (.put got ref (.size got))) (.add tls-got ref))
+                    ;; general dynamic in a static executable: the GOT's pair, module 1 and the offset (handleTlsGd's constants)
+                    22 (when-not (.containsKey got [:gd ref]) (.put got [:gd ref] (.size got)) (.put got [:gd2 ref] (.size got)))
+                    nil)
+                  aarch64?
                   ;; AArch64 (RelocScan for AArch64::getRelExpr): a GOT entry for the GOT's relocations and initial exec's (kept,
                   ;; not relaxed to local exec: the entry holds the offset from the thread pointer)
                   (case t
@@ -290,6 +532,7 @@
                     (0x200 0x201 0x202 0x203 0x204 0x205 0x206 0x207 0x208 0x209 0x20a 0x230 0x231 0x232 0x233 0x234 0x235 0x236 0x237 0x238 0x239)
                     (unsupported :tls-gd-ld (str (get @a64-reloc-names t t) " (TLS GD/LD/TLSDESC)"))
                     nil)
+                  :else
                 (case t
                   (9 41 42) ;; GOTPCREL, GOTPCRELX, REX_GOTPCRELX
                   (let [op (when (>= off 2) (bit-and (long (aget d (- off 2))) 0xff))
@@ -305,10 +548,48 @@
                   (25 26 29 31) (vswap! flags conj :gotplt)
                   (19 20 34 35 36) (unsupported :tls-gd-ld (str "R_X86_64_" (get elf/reloc-names t t) " (TLS GD/LD/TLSDESC to LE)"))
                   nil))))
+          ;; (riscv64's eval, whose objects keep no fixups, names its instructions' references: [REF :plt|:direct])
+          _ (doseq [[ref k] ifunc-refs :when (ifunc? ref)] (.add ^java.util.HashSet (if (= k :plt) ifn-plt ifn-direct) ref))
+          ;; the IFUNCs' IPLT entries (handleNonPreemptibleIfunc, in postScanRelocations' order: the globals in the table's order, then
+          ;; each file's locals): each referenced IFUNC an entry, its .got.plt slot (IgotPltSection) and an R_RISCV_IRELATIVE in
+          ;; .rela.dyn whose addend is the resolver's address; one with a direct reference is canonical (its address the entry's, the
+          ;; symbol made STT_FUNC of size 0 in .iplt), and its GOT relocations take a .got entry holding that address; the others'
+          ;; GOT relocations take the .got.plt slot itself (gotInIgot)
+          iplt (let [m (java.util.LinkedHashMap.)
+                     gpos (into {} (map-indexed (fn [i n] [n i]) (keys table)))
+                     refs (sort-by (fn [[k a b]] (if (= k :global) [0 (long (get gpos a 0)) 0] [1 (long a) (long b)]))
+                                   (distinct (concat ifn-got ifn-plt ifn-direct)))]
+                 (doseq [r refs] (.put m r (.size m)))
+                 m)
+          canon? (fn [ref] (and (.containsKey iplt ref) (.contains ifn-direct ref)))
+          _ (doseq [[ref] iplt :when (and (canon? ref) (.contains ifn-got ref) (not (.containsKey got ref)))] (.put got ref (.size got)))
+          ;; RISC-V's GOT in postScanRelocations' order: the global symbols' entries in the table's order, then each file's locals,
+          ;; a symbol's GOT entry before its TLS GD pair
+          _ (when riscv?
+              (let [gpos (into {} (map-indexed (fn [i n] [n i]) (keys table)))
+                    base (fn [k] (if (and (vector? k) (#{:gd :gd2} (first k))) (second k) k))
+                    sub (fn [k] (cond (and (vector? k) (= :gd (first k))) 1 (and (vector? k) (= :gd2 (first k))) 2 :else 0))
+                    rank-of (fn [k] (let [[kind a b] (base k)]
+                                      (if (= kind :global) [0 (long (get gpos a 0)) 0 (long (sub k))] [1 (long a) (long b) (long (sub k))])))
+                    ks (sort-by rank-of (keys got))]
+                (.clear got)
+                (doseq [k ks] (.put got k (.size got)))))
+          ;; RISC-V's .got starts with its header's entry (gotHeaderEntriesNum 1: _DYNAMIC's address, 0 here)
+          got-header (if riscv? 1 0)
           _ (when (or (pos? (.size got)) (contains? @flags :got))
-              (add-item! (osec! ".got" elf/SHT_PROGBITS 0) {:kind :got} {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0}))
+              (add-item! (osec! (or (script-target ".got") ".got") elf/SHT_PROGBITS 0) {:kind :got :sname ".got"} {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0}))
           _ (when (contains? @flags :gotplt)
               (add-item! (osec! ".got.plt" elf/SHT_PROGBITS 0) {:kind :gotplt} {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0}))
+          ;; the IFUNCs' synthetic sections (RISC-V): .rela.dyn (the IRELATIVEs; lld 23 puts them there in a static executable too,
+          ;; getIRelativeSection), .got.plt (IgotPltSection) and .iplt (IpltSection, 16 bytes an entry)
+          _ (when (pos? (.size iplt))
+              (let [n (.size iplt)]
+                (add-item! (osec! (or (script-target ".rela.dyn") ".rela.dyn") elf/SHT_RELA 0) {:kind :reladyn :sname ".rela.dyn" :size (* 24 n)}
+                           {:type elf/SHT_RELA :flags elf/SHF_ALLOC :align 8 :entsize 24})
+                (add-item! (osec! (or (script-target ".got.plt") ".got.plt") elf/SHT_PROGBITS 0) {:kind :igotplt :sname ".got.plt" :size (* 8 n)}
+                           {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 8 :entsize 0})
+                (add-item! (osec! (or (script-target ".iplt") ".iplt") elf/SHT_PROGBITS 0) {:kind :iplt :sname ".iplt" :size (* 16 n)}
+                           {:type elf/SHT_PROGBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_EXECINSTR) :align 16 :entsize 0})))
           ;; .eh_frame: CIEs deduplicated by contents and personality, the FDEs of dead functions dropped
           eh (when (pos? (.size eh-inputs))
                (let [cies (java.util.LinkedHashMap.) out-of (java.util.HashMap.)]
@@ -342,13 +623,39 @@
                            (put! b 4 (- (+ p 4) cie-off) 4)
                            (.put offs [fi i at] p)
                            (.write o b 0 (alength b))))))
+                   ;; the ZERO terminator after the last record, every architecture (RVS77 (a): EhFrameSection::finalizeContents
+                   ;; adds one unconditionally, glibc's classify_object_over_fdes expecting it; an input's own is dropped by split)
+                   (.write o (byte-array 4) 0 4)
                    {:bytes (.toByteArray o) :offs offs
                     :align (reduce max 1 (map (fn [[fi i]] (long (:align (sec-of files fi i)))) eh-inputs))})))
           _ (when eh (add-item! (osec! ".eh_frame" elf/SHT_PROGBITS 0) {:kind :eh}
                                 {:type elf/SHT_PROGBITS :flags elf/SHF_ALLOC :align (:align eh) :entsize 0}))
           _ (add-item! (osec! ".relro_padding" elf/SHT_NOBITS 0) {:kind :relro-pad} {:type elf/SHT_NOBITS :flags (bit-or elf/SHF_ALLOC elf/SHF_WRITE) :align 1 :entsize 0})
-          ;; the order: lld's rank, stably
-          order0 (vec (sort-by rank (map deref (vals osecs))))
+          ;; a script's output sections: their items in the order of their commands (the inputs a description selects, then the
+          ;; assignments where they stand), an orphan of the same name after them; an output section left empty removed
+          _ (doseq [sec (:sections script) :let [o (.get osecs (:name sec))]]
+              (let [its (:items @o)
+                    used (java.util.HashSet.)
+                    out (vec (concat (mapcat (fn [[k a b]]
+                                               (if (= k :assign)
+                                                 [{:kind :assign :name a :expr b}]
+                                                 (doall (for [it its :when (and (not (.contains used it)) (:sname it) (some #(glob? % (:sname it)) a))]
+                                                          (do (.add used it) it)))))
+                                             (:cmds sec))
+                                     (remove #(.contains used %) its)))]
+                (if (empty? out) (.remove osecs (:name sec)) (vswap! o assoc :items out))))
+          ;; the order: lld's rank, stably (with a script, its sections in its order, each orphan after the last of them whose rank
+          ;; is not greater, else first; findOrphanPos's proximity, simply)
+          order0 (let [all (vec (sort-by #(rank % starts) (map deref (vals osecs))))]
+                   (if-not script
+                     all
+                     (let [snames (set (map :name (:sections script)))]
+                       (reduce (fn [acc o]
+                                 (let [r (rank o starts)
+                                       k (last (keep-indexed (fn [i x] (when (<= (long (rank x starts)) (long r)) i)) acc))]
+                                   (if k (vec (concat (subvec acc 0 (inc (long k))) [o] (subvec acc (inc (long k))))) (vec (cons o acc)))))
+                               (vec (for [sec (:sections script) :let [o (.get osecs (:name sec))] :when o] @o))
+                               (remove #(snames (:name %)) all)))))
           ;; .relro_padding only after a RELRO section that has a PT_LOAD
           order (let [seen-relro (volatile! false)]
                   (vec (for [o order0
@@ -358,10 +665,12 @@
                                (vreset! seen-relro true))
                              o))))
           ;; each output section's items laid out: the mergeable inputs as one synthetic section at the first one's place
+          rela-place (java.util.HashMap.)
           place (java.util.HashMap.)  ;; [fi i] -> [osec-name offset] or [osec-name {in-off out-off}]
           commons (java.util.HashMap.)
           contents (java.util.HashMap.) ;; osec name -> {:size :parts [[off bytes]]}
           got-off (volatile! nil) gotplt-off (volatile! nil) eh-off (volatile! nil)
+          reladyn-off (volatile! nil) igot-off (volatile! nil) iplt-off (volatile! nil)
           order (vec (for [o order]
                        (let [n (:name o) exec (not (zero? (bit-and (long (:flags o)) elf/SHF_EXECINSTR)))
                              merges (java.util.LinkedHashMap.)
@@ -410,8 +719,15 @@
                                                 (.add parts [base (.toByteArray o)])
                                                 (+ base (.size o)))
                                        :eh (let [p (align-up at (long (:align eh)))] (vreset! eh-off [n p]) (.add parts [p (:bytes eh)]) (+ p (alength ^bytes (:bytes eh))))
-                                       :got (let [p (align-up at 8)] (vreset! got-off [n p]) (+ p (* 8 (.size got))))
+                                       :rvattr (do (.add parts [at rv-attrs]) (+ at (alength ^bytes rv-attrs)))
+                                       :assign (do (.put script-vals [:off (:name it)] [n at (:expr it)]) at)
+                                       :rela (let [[fi i] (:key it) f (nth files fi) k (count (get (or (:emit f) (:relocs f)) i))]
+                                               (.put rela-place (:key it) [n at (:target it)]) (+ at (* 24 k)))
+                                       :got (let [p (align-up at 8)] (vreset! got-off [n p]) (+ p (* 8 (+ got-header (.size got)))))
                                        :gotplt (let [p (align-up at 8)] (vreset! gotplt-off [n p]) (+ p 24))
+                                       :reladyn (let [p (align-up at 8)] (vreset! reladyn-off [n p]) (+ p (long (:size it))))
+                                       :igotplt (let [p (align-up at 8)] (vreset! igot-off [n p]) (+ p (long (:size it))))
+                                       :iplt (let [p (align-up at 16)] (vreset! iplt-off [n p]) (+ p (long (:size it))))
                                        :relro-pad at))
                                    0 items)]
                          (.put contents n {:parts (vec parts) :exec exec})
@@ -421,7 +737,7 @@
           tbss? (fn [o] (and (= (:type o) elf/SHT_NOBITS) (not (zero? (bit-and (long (:flags o)) elf/SHF_TLS)))))
           pflags (fn [o] (bit-or PF_R (if (zero? (bit-and (long (:flags o)) elf/SHF_WRITE)) 0 PF_W)
                                  (if (zero? (bit-and (long (:flags o)) elf/SHF_EXECINSTR)) 0 PF_X)))
-          loads (let [acc (java.util.ArrayList.) cur (volatile! {:flags PF_R :secs [:headers] :last-nobits false})
+          loads (let [acc (java.util.ArrayList.) cur (volatile! {:flags PF_R :secs (if script [] [:headers]) :last-nobits false})
                       relro-end (let [v (volatile! nil) active (volatile! false)]
                                   (doseq [o order :when (and (alloc? o) (not (tbss? o)))]
                                     (if (relro? o) (vreset! active true) (when (and @active (nil? @v)) (vreset! v (:name o)) (vreset! active false))))
@@ -436,25 +752,61 @@
                   (vec acc))
           tls-secs (vec (for [o order :when (and (alloc? o) (not (zero? (bit-and (long (:flags o)) elf/SHF_TLS))))] (:name o)))
           relro-secs (vec (for [o order :when (and (alloc? o) (not (tbss? o)) (relro? o))] (:name o)))
-          nphdr (+ 1 (count loads) (if (seq tls-secs) 1 0) (if (seq relro-secs) 1 0) 1)
+          ;; RISC-V's notes (RV6's closing: the output's .note.gnu.property): PT_GNU_PROPERTY before PT_GNU_STACK, a PT_NOTE a note
+          ;; after it (createPhdrs; one a section, the notes' alignments apart)
+          notes (when riscv? (vec (for [o order :when (and (alloc? o) (= SHT_NOTE (long (:type o))))] (:name o))))
+          gprop (some #{".note.gnu.property"} notes)
+          nphdr (+ (if script 0 1) (count loads) (if (seq tls-secs) 1 0) (if (seq relro-secs) 1 0) 1 (if rv-attrs 1 0)
+                   (if gprop 1 0) (count notes))
           hdr-size (+ 64 (* 56 nphdr))
           first-of (into {} (for [l loads :let [s (first (:secs l))] :when (string? s)] [s l]))
           tls-first (first tls-secs)
           tls-align (reduce max 1 (for [o order :when (some #{(:name o)} tls-secs)] (long (:align o))))
           ;; the addresses (assignAddresses, fixSectionAlignments)
           addr (java.util.HashMap.)
-          _ (loop [os order dot (+ image-base hdr-size)]
+          ;; (a script's expressions: a symbol's value from the sections placed so far)
+          early-va (fn [nm]
+                     (if (.containsKey script-vals nm)
+                       (.get script-vals nm)
+                       (let [g (gsym nm) s (:sym g) sh (when s (long (:shndx s)))]
+                         (cond (nil? g) (fail (str "symbol not found: " nm))
+                               (and (= :defined (:state g)) (= sh elf/SHN_ABS) (not (:script g)) (not (:defsym g))) (long (:value s))
+                               (and (= :defined (:state g)) (not (:script g)) (not (:defsym g)) (< 0 (long sh) 0xff00))
+                               (let [[on p] (.get place [(:file g) sh])]
+                                 (if (and on (.containsKey addr on) (not (instance? java.util.TreeMap p)))
+                                   (+ (long (.get addr on)) (long p) (long (:value s)))
+                                   (unsupported :linker-script (str "symbol not yet placed in a script's expression: " nm))))
+                               :else (unsupported :linker-script (str "symbol in a script's expression not taken: " nm))))))
+          _ (loop [os order dot (if script 0 (+ image-base hdr-size))]
               (when-let [o (first os)]
                 (if (not (alloc? o))
                   (do (.put addr (:name o) 0) (recur (rest os) dot))
-                  (let [dot (cond (and (first-of (:name o)) (= (:name o) tls-first))
+                  (let [saddr (when script (:addr (first (filter #(= (:name o) (:name %)) (:sections script)))))
+                        dot (cond saddr (long (eval-expr saddr dot early-va))
+                                  (contains? starts (:name o)) (long (starts (:name o)))
+                                  (and (first-of (:name o)) (= (:name o) tls-first))
                                   (+ (align-up dot max-page) (align-up (rem dot max-page) tls-align))
-                                  (first-of (:name o)) (+ (align-up dot max-page) (rem dot max-page))
+                                  ;; -z separate-code: a transition between executable and other segments on a page of its own
+                                  (and separate-code (first-of (:name o))
+                                       (let [l (first-of (:name o)) k (.indexOf ^java.util.List loads l)]
+                                         (and (pos? k) (not= (bit-and (long (:flags (nth loads (dec k)))) PF_X) (bit-and (long (:flags l)) PF_X)))))
+                                  (align-up dot max-page)
+                                  ;; (fixSectionAlignments: not with a script's SECTIONS)
+                                  (and (first-of (:name o)) (not script)) (+ (align-up dot max-page) (rem dot max-page))
                                   :else dot)
-                        a (align-up dot (long (:align o)))
+                        a (if saddr dot (align-up dot (long (:align o))))
                         size (if (= ".relro_padding" (:name o)) (- (align-up a common-page) a) (long (:size o)))]
                     (.put addr (:name o) a)
-                    (recur (rest os) (if (tbss? o) dot (+ a size)))))))
+                    ;; the assignments of this output section, at their places
+                    (doseq [it (:items o) :when (= :assign (:kind it))]
+                      (let [[_ at e] (.get script-vals [:off (:name it)])]
+                        (.put script-vals (:name it) (eval-expr e (+ a (long at)) early-va))))
+                    ;; (.relro_padding grows its section to the page but leaves the location counter where it was,
+                    ;; LinkerScript::assignOffsets' expandOutputSection, so the next PT_LOAD starts at dot's page offset: RV9 for
+                    ;; RISC-V, every architecture since RVS74 (a))
+                    (recur (rest os) (if (or (tbss? o) (= ".relro_padding" (:name o))) dot (+ a size)))))))
+          ;; a script's assignments outside SECTIONS
+          _ (doseq [[nm e osn] script-assigns :when (nil? osn)] (.put script-vals nm (eval-expr e 0 early-va)))
           order (vec (for [o order] (if (= ".relro_padding" (:name o)) (assoc o :size (- (align-up (long (.get addr ".relro_padding")) common-page) (long (.get addr ".relro_padding")))) o)))
           by-name (into {} (map (juxt :name identity) order))
           ;; the empty PT_LOADs removed (removeEmptyPTLoad)
@@ -476,7 +828,10 @@
                                                                            (+ (long (.get offset f)) (- a (long (.get addr f)))))))
                             fo (if (and l (keyword? (first (:secs l))) (not= n (first (:secs l)))) (- a image-base) fo)]
                         (.put offset n fo)
-                        (recur (rest os) (long (if (= (:type o) elf/SHT_NOBITS) fo (+ (long fo) (long (:size o)))))))
+                        (let [nx (long (if (= (:type o) elf/SHT_NOBITS) fo (+ (long fo) (long (:size o)))))
+                              ;; -z separate-code: the file offset after the last executable segment's last section on a page
+                              last-rx (when separate-code (last (filter #(pos? (bit-and (long (:flags %)) PF_X)) loads)))]
+                          (recur (rest os) (if (and last-rx (= n (last (filter string? (:secs last-rx))))) (align-up nx max-page) nx))))
                       off))
           ;; the symbols' addresses
           tls-start (when tls-first (long (.get addr tls-first)))
@@ -504,7 +859,14 @@
                                         "_edata" (let [o (last (filter #(not= elf/SHT_NOBITS (:type %)) (map by-name (filter string? (:secs last-load)))))]
                                                    (when o (end-of o))))
                        (by-name ".bss") (assoc "__bss_start" (long (.get addr ".bss")))
-                       @gotplt-off (assoc "_GLOBAL_OFFSET_TABLE_" (+ (long (.get addr (first @gotplt-off))) (long (second @gotplt-off))))
+                       (and @gotplt-off (not riscv?)) (assoc "_GLOBAL_OFFSET_TABLE_" (+ (long (.get addr (first @gotplt-off))) (long (second @gotplt-off))))
+                       (and @got-off riscv?) (assoc "_GLOBAL_OFFSET_TABLE_" (+ (long (.get addr (first @got-off))) (long (second @got-off))))
+                       ;; RISC-V's gp (Writer's addOptionalRegular): .sdata's address + 0x800, else the ELF header's
+                       riscv? (assoc "__global_pointer$" (+ (if (by-name ".sdata") (long (.get addr ".sdata")) image-base) 0x800))
+                       ;; RISC-V's __rela_iplt_start/_end (addRelIpltSymbols, updateRelIpltSymbols: a position-dependent executable's; the
+                       ;; IRELATIVEs' .rela.dyn when it is needed, else the ELF header's address)
+                       riscv? (assoc "__rela_iplt_start" (if @reladyn-off (+ (long (.get addr (first @reladyn-off))) (long (second @reladyn-off))) image-base)
+                                     "__rela_iplt_end" (if @reladyn-off (+ (long (.get addr (first @reladyn-off))) (long (second @reladyn-off)) (* 24 (.size iplt))) image-base))
                        true (into (for [o order :when (re-matches #"[A-Za-z_][A-Za-z0-9_]*" (:name o)) :when (alloc? o)
                                         [k v] [[(str "__start_" (:name o)) (long (.get addr (:name o)))]
                                                [(str "__stop_" (:name o)) (+ (long (.get addr (:name o))) (long (:size o)))]]]
@@ -519,7 +881,10 @@
           made (java.util.HashMap.)
           _ (doseq [[n g] table :when (and (= :undef (:state g)) (contains? reserved n))]
               (.put made n (reserved n)))
-          sym-va (fn sym-va [ref addend]
+          ;; an IPLT entry's address and its .got.plt slot's (RISC-V's IFUNCs)
+          iplt-va (fn [ref] (when-let [k (.get iplt ref)] (+ (long (.get addr (first @iplt-off))) (long (second @iplt-off)) (* 16 (long k)))))
+          igot-va (fn [ref] (when-let [k (.get iplt ref)] (+ (long (.get addr (first @igot-off))) (long (second @igot-off)) (* 8 (long k)))))
+          sym-va0 (fn sym-va [ref addend]
                    (let [[k a b] ref]
                      (if (= k :local)
                        (let [s (nth (:symbols (:o (nth files a))) b) shndx (long (:shndx s))]
@@ -529,15 +894,24 @@
                                :else (sec-va a shndx (:value s) false)))
                        (let [g (gsym a)]
                          (case (:state g)
-                           :defined (let [s (:sym g) shndx (long (:shndx s))]
+                           :defined (if-let [e (or (:defsym g) (when (:script g) :script))]
+                                      (if (= e :script)
+                                        (long (.get script-vals a))
+                                      (reduce + 0 (for [[sg t] (defsym-terms e)]
+                                                    (* (long sg) (long (if (string? t)
+                                                                         (if (gsym t) (sym-va [:global t] 0) (fail (str "--defsym:1: symbol not found: " t)))
+                                                                         t))))))
+                                    (let [s (:sym g) shndx (long (:shndx s))]
                                       (cond (= shndx elf/SHN_ABS) (long (:value s))
                                             ;; a TLS symbol's address is its offset in the TLS segment (getSymVA)
                                             (= (:type s) elf/STT_TLS) (- (long (sec-va (:file g) shndx (:value s) false)) (long tls-start))
-                                            :else (sec-va (:file g) shndx (:value s) false)))
+                                            :else (sec-va (:file g) shndx (:value s) false))))
                            :common (let [[n p] (.get commons a)] (+ (long (.get addr n)) (long p)))
                            :undef (cond (.containsKey made a) (long (.get made a))
                                         (:weak g) 0
                                         :else (fail (str "undefined symbol: " a))))))))
+          ;; a canonical IFUNC's address is its IPLT entry's (handleNonPreemptibleIfunc's redirection)
+          sym-va (fn [ref addend] (if (canon? ref) (iplt-va ref) (sym-va0 ref addend)))
           ;; the section addend folded for a section symbol (getSymVA: a merge section's offset includes the addend)
           target-va (fn [ref ^long addend]
                       (let [[k a b] ref
@@ -546,12 +920,18 @@
                                                            (instance? java.util.TreeMap (second (.get place [a (:shndx s)]))))))]
                         (if sect? (sym-va ref addend) (+ (long (sym-va ref 0)) addend))))
           sym-size (fn [ref] (let [[k a b] ref] (if (= k :local) (long (:size (nth (:symbols (:o (nth files a))) b))) (long (or (:size (gsym a)) 0)))))
-          got-va (fn [ref] (+ (long (.get addr (first @got-off))) (long (second @got-off)) (* 8 (long (.get got ref)))))
+          got-va (fn [ref] (if (and (.containsKey iplt ref) (not (canon? ref)))
+                             (igot-va ref)
+                             (+ (long (.get addr (first @got-off))) (long (second @got-off)) (* 8 (+ got-header (long (.get got ref)))))))
           gotplt-va (fn [] (+ (long (.get addr (first @gotplt-off))) (long (second @gotplt-off))))
           ;; getTlsTpOffset for x86-64 (variant II): the offset in the segment, less its size and the alignment's padding
-          tp-off (if aarch64?
+          tp-off (cond
+                   ;; RISC-V (variant I, no gap): the offset in the segment, plus the segment's misalignment
+                   riscv? (fn [^long off] (+ off (bit-and (long tls-start) (dec (long tls-align)))))
+                   aarch64?
                    ;; variant I (AArch64): the offset in the segment after the TCB's two words, aligned to the segment
                    (fn [^long off] (+ off (align-up 16 (long tls-align))))
+                   :else
                    (fn [^long off] (- off (long tls-memsz) (bit-and (- (- (long tls-start)) (long tls-memsz)) (dec (long tls-align))))))
           ;; the output sections' bytes
           buf (fn [o] (let [b (byte-array (long (:size o)))]
@@ -562,8 +942,19 @@
           ;; the GOT's entries: S (no dynamic relocation in a static executable)
           _ (when @got-off
               (doseq [[ref i] got]
-                (put! (bufs (first @got-off)) (+ (long (second @got-off)) (* 8 (long i)))
-                      (if (.contains tls-got ref) (tp-off (sym-va ref 0)) (sym-va ref 0)) 8)))
+                (put! (bufs (first @got-off)) (+ (long (second @got-off)) (* 8 (+ got-header (long i))))
+                      (cond (and (vector? ref) (= :gd (first ref))) 1
+                            (and (vector? ref) (= :gd2 (first ref))) (- (long (sym-va (second ref) 0)) 0x800)
+                            (.contains tls-got ref) (tp-off (sym-va ref 0))
+                            :else (sym-va ref 0)) 8)))
+          ;; the IFUNCs' entries (RISC-V): each IPLT entry (RISCV::writePlt through writeIplt), its .got.plt slot left 0 (writeAddends
+          ;; is off for RELA: the IRELATIVE's addend says it), and the IRELATIVE (RelocationSection::writeTo: offset, info, addend)
+          _ (when @iplt-off
+              (doseq [[ref k] iplt]
+                (let [e (long (iplt-va ref)) slot (long (igot-va ref))]
+                  ((rv-fn "write-iplt!") (bufs (first @iplt-off)) (+ (long (second @iplt-off)) (* 16 (long k))) e slot)
+                  (let [^bytes b (bufs (first @reladyn-off)) h (+ (long (second @reladyn-off)) (* 24 (long k)))]
+                    (put! b h slot 8) (put! b (+ h 8) 58 8) (put! b (+ h 16) (long (sym-va0 ref 0)) 8)))))
           ;; the relocations applied (X86_64::relocate)
           apply! (fn [^bytes b ^long at ^long p r ref decision]
                    (let [t (long (:type r)) a (long (:addend r)) tname (get elf/reloc-names t t)
@@ -681,7 +1072,28 @@
                            (0x228 0x229) (ldst! (tp) 0) (0x22a 0x22b) (ldst! (tp) 1) (0x22c 0x22d) (ldst! (tp) 2) (0x22e 0x22f) (ldst! (tp) 3)
                            (0x23a 0x23b) (ldst! (tp) 4)
                            (unsupported :reloc (str "relocation " tname)))))
-          _ (doseq [f files [i rs] (:relocs f) :when (live? (:idx f) i)
+          ;; RISC-V's relocate (arbace.asm.riscv64.link/apply!), its context: the values' closures, the section's relocations (a
+          ;; %pcrel_lo's %pcrel_hi), the errors gathered (lld reports every one)
+          rv-errors (java.util.ArrayList.)
+          rv-ctx (when riscv?
+                   {:target-va target-va :sym-va sym-va :got-va got-va :tp-off tp-off :errors rv-errors
+                    :plt-va iplt-va
+                    :relocs (fn [fi i] (get (:relocs (nth files fi)) i))
+                    :sec-va (fn [fi i] (sec-va fi i 0 false))
+                    :sym (fn [fi si] (nth (:symbols (:o (nth files fi))) si))
+                    :symref symref :gsym gsym :path (fn [fi] (:path (nth files fi)))
+                    ;; a name the linker defines (lld's addOptionalRegular: __global_pointer$, __init_array_start, ...), weak
+                    ;; undefined in the objects, is that definition's to a PC-relative reference too (report 614's F1)
+                    :made? (fn [n] (.containsKey made n))
+                    :sec-name (fn [fi i] (:name (sec-of files fi i)))
+                    :live? live? :tls? (some? tls-start)
+                    :symbols-of (fn [fi] (:symbols (:o (nth files fi))))
+                    :gp (fn [] (if (gsym "__global_pointer$") (sym-va [:global "__global_pointer$"] 0) (get reserved "__global_pointer$")))})
+          app! (fn [b at p r ref decision fi i]
+                 (cond riscv? ((rv-fn "apply!") rv-ctx b at p r ref fi i)
+                       aarch64? (a64-apply! b at p r ref decision)
+                       :else (apply! b at p r ref decision)))
+          _ (doseq [f files [i rs] (:relocs f) :when (and (not probe) (live? (:idx f) i))
                     :let [fi (:idx f) s (sec-of files fi i)]
                     :when (and (not (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC))) (not= elf/SHT_NOBITS (:type s)))
                     [ri r] (map-indexed vector rs)]
@@ -698,10 +1110,81 @@
                         out (when rec (.get ^java.util.HashMap (:offs eh) [fi i (first rec)]))]
                     (when out
                       (let [at (+ (long (second @eh-off)) (long out) (- (long (:offset r)) (long (first rec))))]
-                        ((if aarch64? a64-apply! apply!) (bufs (first @eh-off)) at (+ (long (.get addr (first @eh-off))) at) r ref nil))))
+                        (app! (bufs (first @eh-off)) at (+ (long (.get addr (first @eh-off))) at) r ref nil fi i))))
                   (let [[n p] (.get place [fi i])
                         at (+ (long p) (long (:offset r)))]
-                    ((if aarch64? a64-apply! apply!) (bufs n) at (+ (long (.get addr n)) at) r ref (.get decisions [fi i ri]))))))
+                    (app! (bufs n) at (+ (long (.get addr n)) at) r ref (.get decisions [fi i ri]) fi i)))))
+          ;; the relocations of the sections not allocated (.debug_* and the like), as InputSection::relocateNonAlloc applies them
+          ;; (F1 of the Mac's review 613, the user's (a) of 2026-12-07): the place has no address (P is its offset in the output
+          ;; section), each type's RelExpr the target's getRelExpr for non-alloc sections (anything else lld's "unknown
+          ;; relocation"), a reference to a symbol that is not Defined (a discarded section's, an undefined one, the null
+          ;; symbol) in a .debug_* section the tombstone: 1 in .debug_loc and .debug_ranges, -1 in .debug_names, else 0, for an
+          ;; absolute or DTP-relative type alone; a PC-relative type relocated as at address 0, with lld's warning
+          _ (doseq [f files [i rs] (:relocs f) :when (and (not probe) (live? (:idx f) i))
+                    :let [fi (:idx f) s (sec-of files fi i) sname (:name s)]
+                    :when (and (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC)) (not= elf/SHT_NOBITS (:type s)) (.get place [fi i]))
+                    :let [[n p0] (.get place [fi i])
+                          ^bytes b (bufs n)
+                          debug? (.startsWith ^String sname ".debug")
+                          tombstone (when debug? (cond (#{".debug_loc" ".debug_ranges"} sname) 1 (= ".debug_names" sname) -1 :else 0))
+                          rs (vec rs)]
+                    [ri r] (map-indexed vector rs)]
+              (let [t (long (:type r)) a (long (:addend r)) si (long (:sym r))
+                    ref (when (pos? si) (symref fi si))
+                    tname (cond riscv? ((rv-fn "reloc-name") t) aarch64? (str (get @a64-reloc-names t t)) :else (str "R_X86_64_" (get elf/reloc-names t t)))
+                    ;; getRelExpr (X86_64's, AArch64's, RISCV's, for relocateNonAlloc)
+                    expr (cond riscv? (case t 0 :none (1 2) :abs (33 34 35 36 52 53 54 55 56 37 38 39 40) :add 57 :pc (60 61) :leb nil)
+                               aarch64? (case t 0 :none (0x101 0x102) :abs (0x104 0x105) :pc 0x405 :dtprel nil)
+                               :else (case t 0 :none (14 12 10 11 1) :abs (32 33) :size (21 17) :dtprel (15 13 2 24) :pc 25 :gotpltrel (26 29) :gotplt-pc nil))
+                    sym-name (fn [] (cond (nil? ref) "" (= :global (first ref)) (second ref)
+                                          :else (let [ls (nth (:symbols (:o f)) si)]
+                                                  (if (= elf/STT_SECTION (:type ls)) (:name (sec-of files fi (:shndx ls))) (:name ls)))))
+                    where (str (:path f) ":(" sname "+0x" (Long/toHexString (long (:offset r))) ")")
+                    ;; Defined (a discarded section's symbol is Undefined: InputFiles' rule; a linker-made one is Defined)
+                    ds (when ref
+                         (let [[k x y] ref]
+                           (if (= k :local)
+                             (let [sh (long (:shndx (nth (:symbols (:o f)) y)))] (or (= sh elf/SHN_ABS) (and (< 0 sh 0xff00) (live? fi sh))))
+                             (let [g (gsym x)] (or (#{:defined :common} (:state g)) (.containsKey made x))))))
+                    at (+ (long p0) (long (:offset r)))
+                    width (fn [] (cond riscv? (case t 1 4 2 8 57 4) aarch64? (case t (0x101 0x405) 8 0x102 4 0x105 4 0x104 8)
+                                       :else (case t (1 33 17 24) 8 (10 11 32 21 2) 4 (12 13) 2 (14 15) 1)))
+                    write! (fn [^long v]
+                             (when (and (not riscv?) (not aarch64?))
+                               (case t
+                                 10 (when-not (<= 0 v 0xffffffff) (fail (str where ": relocation " tname " out of range: " v " is not in [0, 4294967295]; references '" (sym-name) "'")))
+                                 (11 2) (when-not (s32? v) (fail (str where ": relocation " tname " out of range: " v " is not in [-2147483648, 2147483647]; references '" (sym-name) "'")))
+                                 nil))
+                             (put! b at v (width)))]
+                (cond
+                  (= expr :none) nil
+                  (nil? expr) (fail (str where ": unknown relocation (" t ") against symbol " (sym-name)))
+                  ;; RISC-V's SET_ULEB128 with its SUB_ULEB128 (relocateNonAlloc's own case): the tombstone for a symbol not Defined
+                  (= expr :leb)
+                  (when (= t 60)
+                    (if (and (not ds) tombstone)
+                      (let [n (loop [k 0] (if (bit-test (long (aget b (+ at k))) 7) (recur (inc k)) (inc k)))]
+                        (loop [k 0 x (long tombstone)]
+                          (when (< k n)
+                            (aset-byte b (+ at k) (unchecked-byte (bit-or (bit-and x 0x7f) (if (< k (dec n)) 0x80 0))))
+                            (recur (inc k) (unsigned-bit-shift-right x 7)))))
+                      ((rv-fn "apply!") rv-ctx b at at r ref fi i)))
+                  (and tombstone (#{:abs :dtprel} expr) (not ds))
+                  (put! b at (long tombstone) (width))
+                  (not ds) (if (#{:abs :dtprel :pc} expr)
+                             ;; an Undefined symbol's address is 0
+                             (write! (- (+ 0 a) (if (= expr :pc) at 0)))
+                             (fail (str where ": relocation " tname " against a symbol that is not defined: " (sym-name))))
+                  (= expr :add) ((rv-fn "apply!") rv-ctx b at at r ref fi i)
+                  (= expr :abs) (write! (long (target-va ref a)))
+                  (= expr :dtprel) (write! (- (long (target-va ref a)) (if riscv? 0x800 0)))
+                  (= expr :size) (write! (+ (long (sym-size ref)) a))
+                  (= expr :gotpltrel) (write! (- (long (target-va ref a)) (long (gotplt-va))))
+                  (= expr :pc)
+                  (do (binding [*out* *err*] (println (str "repr-asm link: warning: " where ": has non-ABS relocation " tname " against symbol '" (sym-name) "'")))
+                      (write! (- (long (target-va ref a)) at)))
+                  :else (fail (str where ": has non-ABS relocation " tname " against symbol '" (sym-name) "'")))))
+          _ (when (pos? (.size rv-errors)) (fail (str/join "\n" rv-errors)))
           ;; the symbol table (demoteAndCopyLocalSymbols, finalizeSections, sortSymTabSymbols)
           shidx (into {} (map-indexed (fn [i o] [(:name o) (inc (long i))]) order))
           out-shndx (fn [fi shndx] (let [[n] (.get place [fi shndx])] (long (shidx n))))
@@ -713,9 +1196,10 @@
                                                                                  (some? (.get place [fi sh]))))
                                    :when (not (and (.startsWith ^String (:name s) ".L") (< 0 sh 0xff00)
                                                    (not (zero? (bit-and (long (:flags (sec-of files fi sh))) SHF_MERGE)))))]
-                               {:file fi :name (:name s) :bind elf/STB_LOCAL :type (:type s) :other (:other s)
-                                :shndx (cond (= sh elf/SHN_ABS) elf/SHN_ABS (zero? sh) 0 :else (out-shndx fi sh))
-                                :value (cond (= sh elf/SHN_ABS) (:value s) (zero? sh) 0 :else (sym-va [:local fi i] 0)) :size (:size s)}))
+                               (let [cn (canon? [:local fi i])]
+                                 {:file fi :ref [:local fi i] :name (:name s) :bind elf/STB_LOCAL :type (if cn elf/STT_FUNC (:type s)) :other (:other s)
+                                  :shndx (cond cn (long (shidx (first @iplt-off))) (= sh elf/SHN_ABS) elf/SHN_ABS (zero? sh) 0 :else (out-shndx fi sh))
+                                  :value (cond (= sh elf/SHN_ABS) (:value s) (zero? sh) 0 :else (sym-va [:local fi i] 0)) :size (if cn 0 (:size s))})))
           internal (count files)
           global-entries (vec (for [[n g] table
                                     :let [st (:state g) s (:sym g) v (long (:vis g))
@@ -723,28 +1207,68 @@
                                     :when (or (not= :undef st) true)]
                                 (let [hidden (or (= v STV_HIDDEN) (= v STV_INTERNAL) (some? madev))
                                       [shndx value file]
-                                      (cond (some? madev) [(or (some (fn [o] (when (and (alloc? o) (<= (long (.get addr (:name o))) (long madev))
+                                      (cond (some? madev) [(or (when (and @reladyn-off (#{"__rela_iplt_start" "__rela_iplt_end"} n)) (long (shidx (first @reladyn-off))))
+                                                               (some (fn [o] (when (and (alloc? o) (<= (long (.get addr (:name o))) (long madev))
                                                                                       (<= (long madev) (+ (long (.get addr (:name o))) (long (:size o)))))
                                                                              (long (shidx (:name o)))))
                                                                   (reverse order))
                                                             elf/SHN_ABS)
                                                         madev internal]
+                                            (:script g)
+                                            [(if (and (string? (:script g)) (shidx (:script g))) (long (shidx (:script g))) elf/SHN_ABS) (sym-va [:global n] 0) (:file g)]
+                                            (:defsym g)
+                                            (let [base (first (filter string? (map second (defsym-terms (:defsym g)))))
+                                                  bg (when base (gsym base))
+                                                  bsh (when (and bg (= :defined (:state bg)) (not (:defsym bg))) (long (:shndx (:sym bg))))]
+                                              [(if (and bsh (< 0 (long bsh) 0xff00)) (out-shndx (:file bg) bsh) elf/SHN_ABS) (sym-va [:global n] 0) (:file g)])
+                                            (canon? [:global n]) [(long (shidx (first @iplt-off))) (sym-va [:global n] 0) (:file g)]
                                             (= st :defined) (let [sh (long (:shndx s))]
                                                               (if (= sh elf/SHN_ABS) [elf/SHN_ABS (:value s) (:file g)]
                                                                   [(out-shndx (:file g) sh) (sym-va [:global n] 0) (:file g)]))
                                             (= st :common) [(long (shidx (first (.get commons n)))) (sym-va [:global n] 0) (:file g)]
                                             :else [0 0 (:file g)])]
-                                  {:file file :name n
+                                  {:file file :name n :ref [:global n]
                                    :bind (cond hidden elf/STB_LOCAL (and (= st :undef) (some? madev)) elf/STB_GLOBAL (:weak g) elf/STB_WEAK :else elf/STB_GLOBAL)
-                                   :type (if (some? madev) elf/STT_NOTYPE (if (= st :common) elf/STT_OBJECT (:type s)))
+                                   :type (cond (some? madev) elf/STT_NOTYPE (= st :common) elf/STT_OBJECT (canon? [:global n]) elf/STT_FUNC :else (:type s))
                                    :other (if (some? madev) STV_HIDDEN v)
-                                   :shndx shndx :value value :size (if (some? madev) 0 (or (:size g) 0))})))
-          all (concat local-entries global-entries)
+                                   :shndx shndx :value value :size (if (or (some? madev) (canon? [:global n])) 0 (or (:size g) 0))})))
+          ;; --emit-relocs: a section symbol for each output section an input section fills (addSectionSymbols), with that input's file
+          sec-entries (when emit-relocs
+                        (vec (for [o order
+                                   :let [it (first (filter #(#{:isec :merge :comment} (:kind %)) (:items o)))]
+                                   :when (and it (not= elf/SHT_RELA (:type o)))]
+                               {:file (when (= :isec (:kind it)) (first (:key it))) :ref [:osec (:name o)] :name "" :bind elf/STB_LOCAL
+                                :type elf/STT_SECTION :other 0 :shndx (long (shidx (:name o)))
+                                :value (if (alloc? o) (if (= :isec (:kind it)) (sec-va (first (:key it)) (second (:key it)) 0 false) (long (.get addr (:name o)))) 0)
+                                :size 0})))
+          all (concat local-entries sec-entries global-entries)
           locals (let [ls (filter #(= elf/STB_LOCAL (:bind %)) all) groups (java.util.LinkedHashMap.)]
                    (doseq [s ls] (.put groups (:file s) (conj (vec (.get groups (:file s))) s)))
                    (apply concat (vals groups)))
           globals (remove #(= elf/STB_LOCAL (:bind %)) global-entries)
           symtab (vec (concat locals globals))
+          ;; --emit-relocs: the relocations' bytes, offsets the places' addresses, symbols the output's, a section symbol's addend the
+          ;; input section's offset in its output section
+          bufs (if-not emit-relocs
+                 bufs
+                 (let [sidx (into {} (map-indexed (fn [i e] [(:ref e) (inc (long i))]) symtab))
+                       acc (java.util.HashMap.)]
+                   (doseq [[[fi i] [n at tgt]] rela-place]
+                     (let [f (nth files fi) rs (get (or (:emit f) (:relocs f)) i)
+                           ^bytes b (or (.get acc n) (let [b (byte-array (long (:size (by-name n))))] (.put acc n b) b))
+                           base (long (sec-va fi i 0 false))]
+                       (doseq [[k r] (map-indexed vector rs)]
+                         (let [h (+ (long at) (* 24 (long k)))
+                               ls (when (pos? (long (:sym r))) (nth (:symbols (:o f)) (:sym r)))
+                               ref (when ls (symref fi (:sym r)))
+                               sect? (and ls (= elf/STT_SECTION (:type ls)))
+                               [si add] (cond (nil? ls) [0 (:addend r)]
+                                              sect? (let [[on] (.get place [fi (:shndx ls)])]
+                                                      [(get sidx [:osec on] 0) (+ (long (:addend r)) (- (long (sec-va fi (:shndx ls) 0 false)) (long (.get addr on))))])
+                                              :else [(get sidx ref 0) (:addend r)])
+                               t (long (if (and (zero? (long (:type r))) (:orig r)) (:orig r) (:type r)))]
+                           (put! b h (+ base (long (:offset r))) 8) (put! b (+ h 8) (bit-or (bit-shift-left (long si) 32) t) 8) (put! b (+ h 16) (long add) 8)))))
+                   (merge bufs (into {} acc))))
           ;; the string tables: .strtab in the symbols' order of addition, .shstrtab deduplicated
           strtab-o (java.io.ByteArrayOutputStream.)
           _ (.write strtab-o 0)
@@ -780,7 +1304,7 @@
                   [type flags off a (- (+ (long (.get offset (:name z))) (if (= elf/SHT_NOBITS (:type z)) 0 (long (:size z)))) off)
                    (- (+ (long (.get addr (:name z))) (long (:size z))) a) align]))
           phdrs (vec (concat
-                      [[PT_PHDR PF_R 64 (+ image-base 64) (* 56 nphdr) (* 56 nphdr) 8]]
+                      (when-not script [[PT_PHDR PF_R 64 (+ image-base 64) (* 56 nphdr) (* 56 nphdr) 8]])
                       (for [l loads]
                         (let [ss (filter string? (:secs l))]
                           (if (keyword? (first (:secs l)))
@@ -791,14 +1315,28 @@
                             (seg PT_LOAD (:flags l) ss max-page))))
                       (when (seq tls-secs) [(seg PT_TLS PF_R tls-secs tls-align)])
                       (when (seq relro-secs) [(seg PT_GNU_RELRO PF_R relro-secs 1)])
-                      [[PT_GNU_STACK (bit-or PF_R PF_W) 0 0 0 0 0]]))
-          entry-va (let [g (gsym entry)]
+                      (when gprop [(seg 0x6474e553 PF_R [gprop] (long (:align (by-name gprop))))])
+                      ;; RVS108 (a) (the user, 2026-12-07; RVS99 (b)): for EM_RISCV, GNU ld's rule (bfd's elflink.c,
+                      ;; bfd_elf_size_dynamic_sections' "x" note): an input taken into the link whose .note.GNU-stack is
+                      ;; SHF_EXECINSTR (gcc's nested functions' trampolines) makes the stack RWX; lld's RW otherwise, and for
+                      ;; amd64 and arm64 always (an object without the note is not taken as asking for one)
+                      [[PT_GNU_STACK (if (and riscv? (some (fn [f] (some #(and (= ".note.GNU-stack" (:name %))
+                                                                                (not (zero? (bit-and (long (:flags %)) elf/SHF_EXECINSTR))))
+                                                                          (:sections (:o f))))
+                                                           files))
+                                       (bit-or PF_R PF_W PF_X) (bit-or PF_R PF_W))
+                        0 0 0 0 0]]
+                      (for [n notes] (seg 4 PF_R [n] (long (:align (by-name n)))))
+                      (when rv-attrs [[0x70000003 PF_R (.get offset ".riscv.attributes") 0 (alength ^bytes rv-attrs) (alength ^bytes rv-attrs) 1]])))
+          entry-va (if (re-matches #"0[xX][0-9a-fA-F]+|[0-9]+" (str entry)) (Long/decode (str entry))
+                     (let [g (gsym entry)]
                      (if (and g (= :defined (:state g))) (sym-va [:global entry] 0)
-                         (do (binding [*out* *err*] (println (str "repr-asm link: warning: cannot find entry symbol " entry "; not setting start address"))) 0)))]
+                         (do (binding [*out* *err*] (println (str "repr-asm link: warning: cannot find entry symbol " entry "; not setting start address"))) 0))))]
       ;; the ELF header (writeEhdr, writeHeader)
-      (System/arraycopy (byte-array [0x7f 0x45 0x4c 0x46 2 1 1 0]) 0 out 0 8)
+      ;; (EI_OSABI: without -m, LinkerDriver::inferMachineType's, the first input's that is not ELFOSABI_NONE; 613's F4)
+      (System/arraycopy (byte-array [0x7f 0x45 0x4c 0x46 2 1 1 (if emulation 0 (or (some #(let [a (long (or (:osabi (:header (:o %))) 0))] (when-not (zero? a) a)) files) 0))]) 0 out 0 8)
       (put! out 16 2 2) (put! out 18 (:machine *arch*) 2) (put! out 20 1 4) (put! out 24 entry-va 8) (put! out 32 64 8) (put! out 40 shoff 8)
-      (put! out 48 0 4) (put! out 52 64 2) (put! out 54 56 2) (put! out 56 (count phdrs) 2) (put! out 58 64 2) (put! out 60 nsec 2)
+      (put! out 48 (if riscv? (long ((rv-fn "eflags") (map (fn [f] [(:path f) (:header (:o f))]) files))) 0) 4) (put! out 52 64 2) (put! out 54 56 2) (put! out 56 (count phdrs) 2) (put! out 58 64 2) (put! out 60 nsec 2)
       (put! out 62 (+ (count order) 2) 2)
       (doseq [[i [type fl off va fs ms al]] (map-indexed vector phdrs)]
         (let [h (+ 64 (* 56 (long i)))]
@@ -816,7 +1354,8 @@
             k (count order)]
         (doseq [[i o] (map-indexed vector order)]
           (shdr! (inc (long i)) (.get shstr-off (:name o)) (:type o) (:flags o) (.get addr (:name o)) (.get offset (:name o)) (:size o)
-                 0 0 (:align o) (:entsize o)))
+                 ;; (--emit-relocs' .rela sections; an allocated one, RISC-V's IRELATIVEs' .rela.dyn, links nothing: no .dynsym)
+                 (if (and (= elf/SHT_RELA (:type o)) (not (alloc? o))) (+ k 1) 0) (if (and (= elf/SHT_RELA (:type o)) (not (alloc? o))) (long (shidx (subs (:name o) 5))) 0) (:align o) (:entsize o)))
         (shdr! (+ k 1) (.get shstr-off ".symtab") elf/SHT_SYMTAB 0 0 symtab-off (alength symtab-bytes) (+ k 3) (inc (count locals)) 8 24)
         (shdr! (+ k 2) (.get shstr-off ".shstrtab") elf/SHT_STRTAB 0 0 shstr-off* (alength shstr-bytes) 0 0 1 0)
         (shdr! (+ k 3) (.get shstr-off ".strtab") elf/SHT_STRTAB 0 0 strtab-off (alength strtab-bytes) 0 0 1 0))
@@ -824,6 +1363,11 @@
       ;; and a global symbol's address by name
       (cond-> {:bytes out}
         layout (assoc :layout {:local (fn [fi sh off] (when (.get place [fi sh]) (sec-va fi sh off false)))
+                               ;; (RV6's relaxation: the resolved global by name, and its address by the link's own rules)
+                               :gsym gsym :sym-va sym-va
+                               ;; (RV9: an IFUNC's IPLT entry, the target of its calls and of its canonical references)
+                               :iplt-va iplt-va
+                               :iplt-entries (vec (for [[ref] iplt] [(iplt-va ref) (igot-va ref)]))
                                :tp (fn [va] (tp-off (- (long va) (long tls-start))))
                                :got (fn [nm] (when (.get got [:global nm]) (got-va [:global nm])))
                                ;; a local symbol's entry by its place in its object: the GOT keys a local by its symbol
@@ -874,9 +1418,21 @@
 
 (defn build-tests
   "Each NAME<tab>PATH of LIST: its sources assembled and linked into WORK/NAME; WORK/build.tsv: NAME RESULT DETAIL (built,
-  else the class of what failed), WORK/want.tsv: NAME EXIT STDOUT-HEX."
-  [lst work musl & [arch]]
-  (let [assemble (requiring-resolve (if (= arch "arm64") 'arbace.asm.arm64.obj/assemble-file 'arbace.asm.amd64.obj/assemble-file))
+  else the class of what failed), WORK/want.tsv: NAME EXIT STDOUT-HEX. riscv64's `mode` \"relax\" or \"no-relax\": assembled with
+  +relax and linked by arbace.asm.riscv64.link relaxed or with --no-relax (RVS48 (b))."
+  [lst work musl & [arch mode]]
+  (let [;; (RVS48 (b): riscv64's link mode, "relax" or "no-relax": assembled with +relax, linked by arbace.asm.riscv64.link with
+        ;; its relaxation, or --no-relax)
+        relax (when (and (= arch "riscv64") (#{"relax" "no-relax"} mode)) mode)
+        assemble (case arch
+                   "arm64" (requiring-resolve 'arbace.asm.arm64.obj/assemble-file)
+                   ;; RV7: riscv64's programs as RV64GC (rv64i's, arbace.asm.riscv64.dgen/mattr), linker relaxation off (llvm-mc's
+                   ;; default without +relax)
+                   "riscv64" (let [f (requiring-resolve 'arbace.asm.riscv64.obj/assemble-file)
+                                   mattr @(requiring-resolve 'arbace.asm.riscv64.dgen/mattr)]
+                               (fn [s] (f s {:mattr (if relax (conj mattr "+relax") mattr)})))
+                   (requiring-resolve 'arbace.asm.amd64.obj/assemble-file))
+        link (if relax (fn [objs] ((rv-fn "link") objs {:no-relax (= relax "no-relax")})) link)
         rows (for [l (str/split-lines (slurp lst)) :when (seq l)] (str/split l #"\t"))
         res (vec (for [[n p] rows]
                    (let [v (verdict (slurp p))
@@ -997,7 +1553,7 @@
                          (str n "\t" (str/join " " objs) "\n")))))))
 
 (defn -main
-  "link OUT OBJ...: the executable written (exit 1 with the class); build LIST WORK MUSL; verdicts WORK; control WORK SUBJECT
+  "link OUT OBJ...: the executable written (exit 1 with the class); build LIST WORK MUSL [ARCH [MODE]]; verdicts WORK; control WORK SUBJECT
   REFERENCE."
   [verb & args]
   (case verb
@@ -1008,7 +1564,7 @@
                (write-bytes out bs)
                (do (binding [*out* *err*] (println (str "repr-asm link: " (if (:error r) (str "error: " (:error r)) (str (name (:unsupported r)) ": " (:what r))))))
                    (System/exit 1))))
-    "build" (let [[lst work musl arch] args] (binding [*arch* (if (= arch "arm64") aarch64 *arch*)] (build-tests lst work musl arch)))
+    "build" (let [[lst work musl arch mode] args] (binding [*arch* (case arch "arm64" aarch64 "riscv64" riscv64 *arch*)] (build-tests lst work musl arch mode)))
     "verdicts" (apply verdicts args)
     "control" (println (apply control args))
     "compare" (apply compare-exes args)

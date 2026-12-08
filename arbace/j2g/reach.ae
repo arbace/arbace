@@ -370,15 +370,23 @@
 (defn- use-desc! [^State st d]
   (uses! st (desc-classes (.-cx st) d)))
 
+(declare init-st)
+
 (defn- reach-st
-  "reach! in the run whose state is st."
+  "reach! in the run whose state is st. A class's initializer [c \"<clinit>\" \"()V\"] is reached as its class's
+  initialization (init-st, JLS 12.4.2): its superclasses' initializers and its superinterfaces' that declare a default
+  method first, then its own, which C_clinit's Go runs in that order (decls/init-forms). A root initializer (a root spec's,
+  A28's --roots-by rule's, a reflective root's) had reached the key alone, its superclasses' left stubs that its C_clinit
+  calls (the Ghidra demo's G4, 2026-12-06: ElfAnalyzer's initialization threw in AbstractBinaryFormatAnalyzer's stub)."
   [^State st k]
   (let [c (nth k 0)
         ^java.util.LinkedHashSet reached (.-reached st)]
-    (when (and c (not (.contains reached k)) (.contains ^java.util.LinkedHashSet (.-tr st) c)
-               (get (.-cs st) c) ((.-slice st) c))
-      (.add reached k)
-      (.add ^java.util.ArrayList (.-queue st) k))))
+    (if (and c (= "<clinit>" (nth k 1)) (not (.contains ^java.util.HashSet (.-inited st) c)))
+      (init-st st c)
+      (when (and c (not (.contains reached k)) (.contains ^java.util.LinkedHashSet (.-tr st) c)
+                 (get (.-cs st) c) ((.-slice st) c))
+        (.add reached k)
+        (.add ^java.util.ArrayList (.-queue st) k)))))
 
 (defmacro ^:private reach*
   "reach-st, at once (inline) for a method already reached."
@@ -620,7 +628,15 @@
                       ;; inherited from a superclass jrt has
                       (some #(and (m/in-world? %) (or (= % "java/lang/Object") (hw-method-exists? st % mm)))
                             (rest (all-supers (.-cx st) owner)))))
-        (note-unavailable! st (str "jrt lacks " (str/replace owner "/" ".") "." name desc))))))
+        (note-unavailable! st (str "jrt lacks " (str/replace owner "/" ".") "." name desc)))))
+  ;; a call j2g's support function answers reaches what the function calls (m/support-call-roots: System.getenv()'s
+  ;; Collections.unmodifiableMap, jrt-gaps-1202), only when the program makes the call
+  (when-let [ks (get m/support-call-roots [owner name desc])]
+    (when (m/throwable-print-helper owner name desc)
+      (doseq [[c :as k] ks]
+        (when (use* st c)
+          (init* st c)
+          (reach* st k))))))
 
 
 (defn- vh-const?
@@ -1065,6 +1081,8 @@
           dst @(:state d)
           mm (when-not (= name "<clinit>") (find-method-of (.-cx st) c [name desc]))]
       (when-let [why (:analysis-failed dst)] (note-unavailable! st (str "analysis failed: " why)))
+      ;; a method refused alone (arbace.j2g.world/method-refusal): its body throws
+      (when-let [why (get (:refused-methods dst) [name desc])] (note-unavailable! st (str "method refused: " why)))
       (when mm
         (doseq [cl (m/method-desc-classes desc)] (use-st st cl)))
       ;; a program's own native method, which nothing implements: its body throws UnsatisfiedLinkError, as the JVM's

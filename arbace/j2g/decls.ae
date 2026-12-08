@@ -65,7 +65,8 @@
 (defn- capture-field-name
   "The name of the field of local or anonymous class n holding captured local b: val$x, a $
   appended while the class declares a field of that name (as arbace.classes.analyze/
-  capture-field-name; here too, since j2g may run on a host whose analysis predates it)."
+  capture-field-name; here too, since j2g may run on a host whose analysis predates it; x the local's name, val$nil for
+  a compact constructor's R/nil, review-1206)."
   [n b]
   (let [d (a/decl n)
         own (set (map :name (:fields d)))
@@ -74,20 +75,26 @@
         ;; JCS62's compiled half, JC4b)
         names (loop [[c & more] (some-> d :state deref :captures) taken own acc {}]
                 (if c
-                  (let [nm (loop [nm (str "val$" (:sym c))] (if (contains? taken nm) (recur (str nm "$")) nm))]
+                  (let [nm (loop [nm (str "val$" (name (:sym c)))] (if (contains? taken nm) (recur (str nm "$")) nm))]
                     (recur more (conj taken nm) (assoc acc (:id c) nm)))
                   acc))]
     (or (get names (:id b))
-        (loop [nm (str "val$" (:sym b))]
+        (loop [nm (str "val$" (name (:sym b)))]
           (if (contains? own nm) (recur (str nm "$")) nm)))))
 
 (defn- captured-fields
   "binding id -> Go form reading the captured local from the class's field (local and
-  anonymous classes), for code of class n."
+  anonymous classes), for code of class n. Only the captures whose field extra-fields gives the class
+  (m/member-desc?); the others in the map's metadata, :missing {id [class type]}, for code's
+  missing-reason: a captured local of a java.base class declared outside the world in a JDK class
+  (A8c; java.xml's TemplatesImpl$2, a ModuleFinder capturing TemplatesImpl$1, a ModuleReference: the Ghidra
+  demo's job 4, round 4, 2026-12-04), whose readers had named a field the struct does not have"
   [n tsym & [outer-p]]
   (let [d (a/decl n)
+        missing (volatile! {})
+        field? (fn [c b] (or (m/member-desc? c (:type b)) (do (vswap! missing assoc (:id b) [c (:type b)]) false)))
         own (if (and d (#{:local :anon} (:nesting d)))
-              (into {} (for [b (:captures @(:state d))]
+              (into {} (for [b (:captures @(:state d)) :when (field? n b)]
                          [(:id b) (list (symbol (str ".-" (nm/field-name (capture-field-name n b)))) tsym)]))
               {})
         ;; a member class of a local class (or of its member) reads the local class's captured
@@ -101,13 +108,13 @@
                   (if (and cd od (:outer-instance? cd) (m/in-world? o))
                     (let [x' (if (and outer-p (= c n)) outer-p (c/outer-field x c))
                           acc (if (#{:local :anon} (:nesting od))
-                                (into acc (for [b (:captures @(:state od))]
+                                (into acc (for [b (:captures @(:state od)) :when (field? o b)]
                                             [(:id b) (list (symbol (str ".-" (nm/field-name (capture-field-name o b))))
                                                            (if (m/leaf? o) x' (list (symbol (str ".Self_" (m/go-name o))) x')))]))
                                 acc)]
                       (recur o x' acc))
                     acc)))]
-    (merge outer own)))
+    (with-meta (merge outer own) {:missing (apply dissoc @missing (concat (keys outer) (keys own)))})))
 
 (defn member-line
   "The Java forms line of method or constructor m (its member form's), or nil."
@@ -129,7 +136,7 @@
                                   :captured (if t (captured-fields n t) {})
                                   :method-name (:name m)
                                   :sync (has? (:flags m) Opcodes/ACC_SYNCHRONIZED))
-              c/*line* (member-line m)]
+              c/*line* (member-line m) c/*member-line?* true]
       (let [fid (:fn-id c/*f*)]
         (binding [c/*f* (assoc c/*f* :method-fn fid)]
           (let [params (vec (for [b (:params ab)] (c/binding-sym b)))
@@ -165,6 +172,13 @@
 
 (defn- body-of [n mm] (get (:bodies @(:state (a/decl n))) [(:name mm) (:desc mm)]))
 
+(defn refused-method-why
+  "The message of method mm of class n refused alone (arbace.j2g.world/method-refusal), as a refused
+  class's (code/class-missing): \"method p.C.m(desc) was refused by j2g: <its analysis failure>\"."
+  [n mm]
+  (str "method " (str/replace n "/" ".") "." (:name mm) (:desc mm) " was refused by j2g: "
+       (str/replace (str (get (:refused-methods @(:state (a/decl n))) [(:name mm) (:desc mm)])) #"\s+" " ")))
+
 (defn reached? [n mm] (contains? *reached* [n (:name mm) (:desc mm)]))
 
 ;; ---------------------------------------------------------------------------------------
@@ -182,11 +196,43 @@
       (m/jrt-sym pkg "Object")
       (m/class-sym pkg s))))
 
-(defn super-iface-type [pkg n]
-  (let [s (:super (a/decl n))]
-    (if (or (nil? s) (= s "java/lang/Object"))
-      (m/jrt-sym pkg "Object_I")
-      (m/class-sym pkg s "_I"))))
+(defn hw-leaf?
+  "Is n jrt's hand-written class with no class interface N_I (its values *N: m/leaf?), which a translated
+  class may still extend (java.util.concurrent.locks.ReentrantLock: Guava's MapMakerInternalMap.Segment)?"
+  [n]
+  (and (some? n) (not= n "java/lang/Object") (m/hand-written? n) (not (m/interface? n))
+       (not (contains? (:types (:jrt m/*w*)) (str (m/go-name n) "_I")))))
+
+(declare iface-method-elem interface-closure)
+
+(defn super-iface-elems
+  "The elements of translated non-leaf class n's interface N_I that its superclass gives: the superclass's
+  interface S_I embedded (jrt.Object_I at the root). A superclass of jrt's hand-written with no S_I (hw-leaf?:
+  the Ghidra demo's sleighcompile, 2026-12-01, Guava's MapMakerInternalMap.Segment over ReentrantLock, whose
+  jrt.ReentrantLock_I does not exist) gives its methods instead, those of its instance methods the struct
+  has in Go (a promoted method of the embedded struct), the interfaces n implements not declaring them
+  (they are embedded already), then its own superclass's elements likewise. own: the method names n's
+  interface declares itself (an override), left out here."
+  [pkg n own]
+  (let [ifaces (interface-closure n)
+        in-iface? (fn [mm] (some (fn [j] (some #(and (= (:name mm) (:name %)) (= (:desc mm) (:desc %)))
+                                                (:methods (env/info j))))
+                                 ifaces))]
+    (loop [s (:super (a/decl n)) acc [] seen (set own)]
+      (if (hw-leaf? s)
+        (let [ms (jrt/struct-methods (:jrt m/*w*) (m/go-name s))
+              es (for [mm (:methods (env/info s))
+                       :when (m/virtual-member? mm)
+                       :when (not (m/object-keys [(:name mm) (:desc mm)]))
+                       :when (m/mdesc-in-world? (:desc mm))
+                       :when (not (in-iface? mm))
+                       :let [e (iface-method-elem pkg mm s)]
+                       :when (contains? ms (name (first e)))]
+                   e)
+              es (vals (into (sorted-map) (for [e es :when (not (seen (name (first e))))] [(name (first e)) e])))]
+          (recur (:super (env/info s)) (into acc es) (into seen (map #(name (first %)) es))))
+        (cons (if (or (nil? s) (= s "java/lang/Object")) (m/jrt-sym pkg "Object_I") (m/class-sym pkg s "_I"))
+              acc)))))
 
 (defn field-go-type
   "The Go type of a field, atomic for a volatile one (§8.2)."
@@ -208,8 +254,12 @@
     (concat
       (when (and (:outer-instance? d) (m/in-world? (:outer d)))
         [(tag (symbol (nm/field-name (a/this0-name n))) (gt pkg (str "L" (:outer d) ";")))])
+      ;; a captured local of a class declared outside the world too (A8, Go's any), as the constructor, which
+      ;; decls/class-methods keeps by m/member-mdesc? of its real descriptor, sets it and the code reads it (the
+      ;; Ghidra demo's DockingWindowManager's anonymous listener capturing a java.awt.Component; sleighcompile,
+      ;; 2026-12-01)
       (when (#{:local :anon} (:nesting d))
-        (for [b (:captures @(:state d)) :when (m/desc-in-world? (:type b))]
+        (for [b (:captures @(:state d)) :when (m/member-desc? n (:type b))]
           (tag (symbol (nm/field-name (capture-field-name n b))) (gt pkg (:type b))))))))
 
 (defn synthetic-fields
@@ -293,6 +343,13 @@
           (cond
             (or (nil? sup) (= sup "java/lang/Object")) nil
             (not (m/in-world? sup)) (c/emit! (c/missing-expr (str "superclass " sup) "V"))
+            ;; a superclass jrt writes by hand whose struct has no such constructor method (ReentrantReadWriteLock, which
+            ;; jrt makes only by ReentrantReadWriteLock_New: Ghidra's ghidra.util.Lock extends it; the Ghidra demo's
+            ;; sleighcompile, 2026-12-01): a J2g_Missing stub, as code/missing-reason's "jrt lacks constructor" of a new
+            (and (m/hand-written? sup)
+                 (not (contains? (jrt/struct-methods (:jrt m/*w*) (m/go-name sup)) (nm/ctor-base (:desc (:ctor node))))))
+            (c/emit! (c/missing-expr (str "jrt lacks constructor " (str/replace sup "/" ".") (:desc (:ctor node))
+                                          " for a subclass") "V"))
             :else
             (let [ss (list (symbol (str ".-" (m/go-name sup))) 't)
                   sctor (:ctor node)
@@ -354,7 +411,7 @@
         reached (reached? n mm)
         st @(:state d)]
     (binding [c/*f* (new-fn-state pkg n :t 't :this (if leaf 't 'this) :method-ret "V" :ctor true :method-name "<init>")
-              c/*line* (member-line mm)]
+              c/*line* (member-line mm) c/*member-line?* true]
       (let [fid (:fn-id c/*f*)
             outer-p (when (:outer-instance? d) (c/fresh-raw "this_0"))
             ;; the analysis's binding of the outer instance parameter (a lambda's or a prologue
@@ -393,7 +450,11 @@
                                  (c/emit! (if (m/pointer-desc? od)
                                             (list (c/jsym "NN") outer-p)
                                             (list (list 'inst (c/jsym "J2g_NotNull") (gt pkg od)) outer-p))))
-                               (c/emit! (list 'set! (list (symbol (str ".-" (nm/field-name (a/this0-name n)))) 't) outer-p))))
+                               ;; the field extra-fields gives (the outer class in the world): an anonymous class of a
+                               ;; class declared outside the world (Toolkit's DesktopPropertyChangeSupport, refused)
+                               ;; keeps its constructor, the outer instance Go's any, but has no this$0 (A32, beans)
+                               (when (m/in-world? (:outer d))
+                                 (c/emit! (list 'set! (list (symbol (str ".-" (nm/field-name (a/this0-name n)))) 't) outer-p)))))
                            (if (:nested-call ab)
                              (c/stmt! (:body ab))
                              (do
@@ -547,11 +608,26 @@
             tbase (m/vbase (or (:owner tg) n) (:name tg) (:desc tg))
             call (if (:special mm)
                    (let [sup (:super d)]
-                     (if (and (m/hand-written? (:owner tg)) (not (contains? (jrt/struct-methods (:jrt m/*w*) (m/go-name (:owner tg))) (nm/impl-name tbase))))
+                     (cond
+                       ;; javac's bridge of a class nested in its superclass calls that class's method by invokespecial,
+                       ;; the enclosing class's own bridge not there yet (analyze/add-bridges!), even when it is abstract
+                       ;; (Guava's ImmutableSet.CachingAsList's Iterator iterator() over ImmutableSet's abstract
+                       ;; UnmodifiableIterator iterator(): the Ghidra demo's sleighcompile, 2026-12-01): no Impl_ to call;
+                       ;; HotSpot's AbstractMethodError of an invokespecial selecting an abstract method
+                       ;; (LinkResolver::runtime_resolve_special_method), as the JVM would if it were reached. A class jrt
+                       ;; writes by hand keeps its call below: jrt may give its abstract method a body
+                       (and (m/abstract-m? tg) (not (m/hand-written? (:owner tg))))
+                       (list 'panic (list (m/jrt-sym pkg "AbstractMethodError_New_String")
+                                          (list (m/jrt-sym pkg "Str")
+                                                (let [[ps r] (t/parse-method-desc (:desc tg))]
+                                                  (str "'" (m/java-type-name r) " " (str/replace (:owner tg) "/" ".") "."
+                                                       (:name tg) "(" (str/join ", " (map m/java-type-name ps)) ")'")))))
+                       (and (m/hand-written? (:owner tg)) (not (contains? (jrt/struct-methods (:jrt m/*w*) (m/go-name (:owner tg))) (nm/impl-name tbase))))
                        (apply list (symbol (str "." tbase)) (list (symbol (str ".-" (m/go-name sup))) 't) args)
+                       :else
                        (apply list (symbol (str ".Impl_" tbase)) (list (symbol (str ".-" (m/go-name sup))) 't) this args)))
                    (apply list (symbol (str "." tbase)) this args))]
-        (if (= "V" br)
+        (if (or (= "V" br) (= 'panic (first call)))
           [call]
           [(list 'return
                  (if (and (t/ref? tr) (t/ref? br) (not= tr br) (not (env/assignable? tr br)))
@@ -650,9 +726,22 @@
                        (and reached (m/mdesc-in-world? (:desc (:bridge-of mm))))))
               (let [pn (vec (for [i (range (count ps))] (symbol (str "p" i))))]
                 [pn (derived-body pkg n mm pn)])
-              ;; a void method without body forms is empty (as emit writes it)
+              ;; a method refused alone (arbace.j2g.world/method-refusal; J2G-SPEC §4.1, "A method refused alone"):
+              ;; its body throws UnsupportedOperationException with its failure, as a refused class's uses do
+              (and reached (get (:refused-methods @(:state (a/decl n))) [(:name mm) (:desc mm)]))
+              [(vec (for [i (range (count ps))] (symbol (str "p" i))))
+               [(list 'panic (list (list 'inst (m/jrt-sym pkg "J2g_Missing") 'any)
+                                   (refused-method-why n mm)))]]
+              ;; a void method without body forms is empty (as emit writes it); a synchronized one still enters and
+              ;; exits its monitor (java-small-1128: TestSynchronization's sync_shouldnt_be_tested, t04668 compiled:
+              ;; its caller's thread never BLOCKED), as method-code-forms writes it
               (and reached (nil? ab) (= "V" r) (not (:analysis-failed @(:state (a/decl n)))))
-              [(vec (for [i (range (count ps))] (symbol (str "p" i)))) []]
+              [(vec (for [i (range (count ps))] (symbol (str "p" i))))
+               (if (has? (:flags mm) Opcodes/ACC_SYNCHRONIZED)
+                 (let [lk (if static (m/class-sym pkg n "_class") (if (or leaf iface) 't 'this))]
+                   [(list (m/jrt-sym pkg "MonitorEnter") lk)
+                    (list 'defer (list (m/jrt-sym pkg "MonitorExit") lk))])
+                 [])]
               (and reached ab (not (:analysis-failed @(:state (a/decl n)))))
               (try
                 (method-code-forms pkg n mm ab {:t (when (and (not static) (not iface)) 't)
@@ -987,6 +1076,14 @@
                             (when call [call])
                             ['t])))])))
 
+(defn alloc-forms
+  "G4's A35: C_Alloc, the object of class n Unsafe.allocateInstance makes (m/alloc-new?): n's zero struct, no
+  constructor and no initializer run (jrt initializes the class first, ClassInfo.Init)."
+  [pkg n]
+  (when (m/alloc-new? n)
+    [(list 'go/func (symbol (str (m/go-name n) "_Alloc")) (with-meta [] {:tag 'any})
+           (list 'addr (list 'lit (symbol (m/go-name n)))))]))
+
 (defn annotation-impl-forms
   "F14: the Go type of annotation type n's annotations, C_ann, embedding jrt.AnnotationObj (its
 equals, hashCode, toString, annotationType and the Object protocol, jdk26u's
@@ -1006,8 +1103,9 @@ member returning AnnotationObj.Member in n's Go types; C_AnnNew, the new object 
               :when (and (m/interface? j) (not (m/hand-written? j)))]
           (list 'go/method (symbol (str "Is_" (m/go-name j))) [recv]))
         (for [mm (:methods (a/decl n))
+              ;; the members n's Go interface declares (class-forms: m/member-in-world?)
               :when (and (m/abstract-m? mm) (not (m/static? mm)) (str/starts-with? (:desc mm) "()")
-                         (m/mdesc-in-world? (:desc mm)))
+                         (m/member-in-world? n mm))
               :let [r (second (t/parse-method-desc (:desc mm)))
                     v (list '.Member base (:name mm))]]
           (list 'go/method (symbol (nm/method-base (:name mm) (:desc mm))) (with-ret [recv] pkg r)
@@ -1040,26 +1138,43 @@ member returning AnnotationObj.Member in n's Go types; C_AnnNew, the new object 
                           ;; (a code interface has no marker: its method's name and arity tell
                           ;; its code classes apart, SA159)
                           (when-not (code-iface? n) [(list (symbol (str "Is_" g)) [])])
+                          ;; the methods m/vmethods gives n (m/member-in-world?: also those whose descriptors name
+                          ;; classes declared outside the world, Go's any there, A8), as its implementing classes
+                          ;; (dispatch-forms), its adapters and dynamic classes (out/adapter-forms, dyn) and its
+                          ;; callers (code/missing-reason) have them: mdesc-in-world? here left out Ghidra's
+                          ;; DockingActionIf.createButton() (a javax.swing.JButton), its callers' Go "has no field or
+                          ;; method" (the Ghidra demo's sleighcompile, 2026-12-01)
                           (for [mm (:methods d)
-                                :when (and (not (m/static? mm)) (not (m/private? mm)) (m/mdesc-in-world? (:desc mm)))
+                                :when (and (not (m/static? mm)) (not (m/private? mm)) (m/member-in-world? n mm))
                                 :when (not (m/object-keys [(:name mm) (:desc mm)]))]
                             (iface-method-elem pkg mm)))))]
           (concat
             [(list 'go/type (symbol g)
                    (apply list 'struct (if (code-class? n) (tag 'j2g_header 'uint64) (super-struct-type pkg n))
-                          (concat
-                            (for [f ifields] (tag (symbol (nm/field-name (:name f))) (field-go-type pkg f)))
-                            (extra-fields pkg n))))]
+                          (let [fs (concat
+                                     (for [f ifields] (tag (symbol (nm/field-name (:name f))) (field-go-type pkg f)))
+                                     (extra-fields pkg n))]
+                            ;; a class of no field of its own over jrt.Object, the header alone, 8 bytes without a
+                            ;; pointer: Go's tiny allocator packs such objects into one 16-byte block, freed only when
+                            ;; all of them are dead, so a weak or phantom reference to one may never be cleared or
+                            ;; enqueued (java-tail-1129: java/lang/ref/Basic's Sub, t04816 compiled); 8 bytes of padding
+                            ;; make it 16, as jrt's objectInstance (round 54)
+                            (if (and (empty? fs) (not (code-class? n)) (= (super-struct-type pkg n) (m/jrt-sym pkg "Object")))
+                              [(tag 'j2g_pad '(array 8 byte))]
+                              fs))))]
             (when-not leaf
-              [(list 'go/type (symbol (str g "_I"))
-                     (apply list 'interface (super-iface-type pkg n)
-                            (concat
-                              (for [s (interface-closure n)] (m/class-sym pkg s))
-                              [(list (symbol (str "Self_" g)) (with-meta [] {:tag (list '* (symbol g))}))]
-                              (for [mm methods
-                                    :when (m/virtual-member? mm)
-                                    :when (not (m/object-keys [(:name mm) (:desc mm)]))]
-                                (iface-method-elem pkg mm n)))))
+              [(let [own (for [mm methods
+                               :when (m/virtual-member? mm)
+                               :when (not (m/object-keys [(:name mm) (:desc mm)]))]
+                           (iface-method-elem pkg mm n))
+                     [sup & sup-ms] (super-iface-elems pkg n (map #(name (first %)) own))]
+                 (list 'go/type (symbol (str g "_I"))
+                       (apply list 'interface sup
+                              (concat
+                                (for [s (interface-closure n)] (m/class-sym pkg s))
+                                [(list (symbol (str "Self_" g)) (with-meta [] {:tag (list '* (symbol g))}))]
+                                sup-ms
+                                own))))
                (list 'go/method (symbol (str "Self_" g)) (with-meta [(tag 't (list '* (symbol g)))] {:tag (list '* (symbol g))}) 't)])
             (for [j (markers n)
                   :when (not (code-iface? j))]
@@ -1071,6 +1186,7 @@ member returning AnnotationObj.Member in n's Go types; C_AnnNew, the new object 
         (when-not iface
           (mapcat #(ctor-forms pkg n %) (filter #(= "<init>" (:name %)) methods)))
         (when-not iface (serial-new-forms pkg n))
+        (when-not iface (alloc-forms pkg n))
         (mapcat #(method-forms pkg n %) (remove #(= "<init>" (:name %)) methods))
         (when (and (not iface) (not abstract))
           (if (code-class? n)
