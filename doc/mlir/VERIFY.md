@@ -128,6 +128,52 @@ recorded run: 1,111 custom-not-ported, 505 left-to-passes, 790 not-ported, 268 o
 reader-diverges, 3 structural-in-reader, 2 verifier-self-test. `bin/repr-mlir diag test`: 52 cases (diag's 18 with MLIR's own
 tests of the handler, verify's 33 and its control), 3.5 s, peak 1.0 GB.
 
+### At M2 (queue 633): K's ODS half, on `mlir2-1208` c561349be (merged at `0838e3140`)
+
+The same corpora on the merged tree (the reader reads far more: 29 expects and 23 valid sections custom, against 314 and 797),
+without the ODS half (`--no-ods`, at `37106678e`) and with it (recorded at `eaea40a5b`, the plain run at `9a433b15d`):
+
+| | without the ODS half (`--no-ods`) | with it (`vo/verify-op` and the parse-time checks) |
+|---|---|---|
+| expects: pass / fail / refused / custom / left | 630 / 1,348 / 0 / 29 / 716 | 845 / 1,012 / 141 / 29 / 696 |
+| the reader's error: sections; its first error matched at its line with its text | 434; 417 | 434; 417 |
+| the verifier's diagnostics: sections (resolution, verification, container); all matched | 560 (31, 527, 2); 246 | 732 (72, 658, 2); 461 |
+| no diagnostic where some is expected | 1,700 | 1,528 |
+| the sections whose expected diagnostics all are structural; pass | 183; 180 | 183; 180 |
+| valid: pass / fail / custom (pass with a refusal) | 4,683 / 1 / 23 | 4,684 / 0 / 23 (508) |
+| wall, peak RSS (both corpora, one process, the host shared) | 661 s, 2.08 GB | 566 s, 2.15 GB (record); 344 s, 2.07 GB (plain: ok, the 9 controls failing) |
+
+The one valid failure without the ODS half, `Dialect/Bufferization/ops.mlir#0` (`requires the same shape`), was the `Same*`
+traits' blindness to ShapedTypeInterface's dialect types (`!test.test_memref<[42], f32>`), fixed at `eaea40a5b` before the
+recorded run; with the ODS half, valid has no failure: 0 false positives over 4,684 sections read and verified (K measured 0
+over 6,187 with its own driver). The ODS half's 72 resolution diagnostics are its parse-time checks (resolution 31 → 72).
+
+The 268 sections of class `:ods-invariants` in the record at 235bb4fa0 (`4a90dcd30`), judged now: 196 pass, 25 `:refused`
+(K's `:out-of-tier`), 12 `:ods-invariants`, and 35 in the classes of C++ verifiers (22 `:not-ported`, 13 `:op-verifier`: their
+expected message is an op's, an interface's or a type's verifier written with ODS's words, which the old class's wider pattern
+took for ODS's, e.g. `'arith.constant' op integer return type must be signless`, `elements literal must be a shaped type`).
+The 12 left: `Dialect/Bufferization/invalid.mlir#18`-`#23` (Bufferization_TensorAndBufferMatch's predicate calls
+`typesMatchAfterBufferization`, whose `verifyCompatibleBufferType` emits `shapes do not match` or `element types do not match`
+before the trait's message, BufferizationDialect.cpp:42-60: K's evaluator gives the trait's alone), `Dialect/Vector/invalid.mlir#174`,
+`#175` (the right text one line up: verifyInherentAttrs reports at the attr-dict, 633-K9, D's), `IR/test-verifiers-type.mlir#6`,
+`#9`, `#12` (a type's generated verifier, F's) and `Dialect/Linalg/invalid.mlir#24` (IndexingMapOpInterface.cpp:39, an
+interface's verifier with ODS's words).
+
+The 141 `:refused` sections: 140 with K's `:out-of-tier` (the refusing dialects nvvm 55, test 28, transform 25, gpu 16, xevm
+12, rocdl 4) and 1 `:structural`. The classes of the recorded run: 761 not-ported, 696 left-to-passes, 178 op-verifier, 141
+ods-refused, 52 custom-not-ported, 49 reader-diverges, 12 ods-invariants, 7 format-type-parse, 3 structural-in-reader, 2
+verifier-self-test. `format-type-parse` (7, new): MLIR's parse rejects the op's type (`invalid kind of type specified`, a
+format's typed type directive, OpImplementation.h:1315), the reader reads it and the ODS half then reports the operand's
+constraint (`Target/LLVMIR/llvmir-invalid.mlir#22`, `#24`, `#25`, `#26`, `#31`, `Dialect/Tensor/invalid.mlir#50`,
+`Dialect/Vector/invalid.mlir#18`): D's. `bin/repr-mlir diag test`: 64 cases, with the verify controls `control-swap` and
+`control-shadow` (the name-shadowing case without the parsers' table gives MLIR's `region entry argument '%0' is already in use`).
+
+K's check, `bin/repr-mlir verify-ods check`, on the merged tree with diag's matcher (re-recorded on `0838e3140`, committed at `37106678e`; 125 s, 1.46 GB):
+A 236 match, 67 refused, 15 unread, 2 wrong-line; false positives 0; its controls failing. Against the head's record (made at
+1d5cab16d) it moved by `IR/diagnostic-handler-verify-regex.mlir#0`, `#1` (C/none → N/clean: their `-re` regexes are malformed,
+computeExpectedDiags reports them and expects nothing, as diag does) and one valid section B/unread → B/clean (the reader's
+change since 1d5cab16d: E1c and N3 were merged after that record, and no reader file of this branch differs from the head).
+
 The negative controls (`test/mlir/controls-diag.edn`, each subject passing first, each control failing):
 - `swap-no-terminator`, `swap-dominance`, `swap-dominance-graph`, `swap-valid-invalid`: a section's expected-* lines judged
   against another section's emitted diagnostics;
@@ -228,15 +274,22 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
 
 ## What is left
 
-- K's refusals (the sections of `:ods-refused`): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
-  transform, gpu, xevm, rocdl), K's to extend.
+- K's refusals (141 sections of `:ods-refused`): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
+  transform, gpu, xevm, rocdl), K's to extend (633-K10); the predicates' helpers that emit their own errors (12 `:ods-invariants`,
+  above).
 - The positions the forms do not give (633-K9, asked of D): the attr-dict's offset, where `verifyInherentAttrs` reports
   (`parser.getCurrentLocation()` before `parseOptionalAttrDict`; `Dialect/Vector/invalid.mlir#174`, `#175`: the right text one
   line up), and `:mlir/prop-dict`.
-- The dialects' own `verify()`s and `verifyRegions()`s (199 sections of `:op-verifier`): the ports' `:verify` registrations.
-- The reader's divergences (38 `:reader-diverges`, 3 `:structural-in-reader`), reported to D and F on the board at 10:46:19Z:
+- The dialects' own `verify()`s and `verifyRegions()`s (178 sections of `:op-verifier` at M2): the ports' `:verify` registrations.
+- The format's typed type parse (7 `:format-type-parse`, D's).
+- The reader's divergences new at M2 (11 of the 49, sections the reader reads since c561349be; D's): `Dialect/LLVMIR/invalid.mlir#16`
+  (`invalid kind of type specified` without its `: expected builtin.function, but found '!llvm.ptr'`, and at the line's start),
+  `Dialect/Linalg/transform-ops-invalid.mlir#9` (`expected SSA value or integer`), `IR/enum-attr-invalid.mlir#4`, `#5`, `#7`, `#8`,
+  `#10`-`#12` (`invalid value for property value, expected a test enum`: an enum property's parse), `IR/invalid-custom-print-parse.mlir#0`,
+  `#2` (`Failed parsing dimension list.`, a custom directive's error).
+- The reader's divergences (49 `:reader-diverges` at M2, 3 `:structural-in-reader`), reported to D and F on the board at 10:46:19Z:
   Parser::emitError's step back at EOF, `successors in non-terminator` at the `[`, OpaqueAttr/OpaqueType's verify, the notes a
   reader error carries (`:mlir/notes`), AttrOrTypeFormatGen's `failed to parse X parameter`.
 - The asm result names in `block with no terminator, has OP` (DECISION 633-M5).
-- The custom ops the reader has no port of (1,111 sections `:custom`); a pass or translation section's diagnostics (505
+- The custom ops the reader has no port of (52 sections `:custom` at M2); a pass or translation section's diagnostics (696
   `:left`, ML7).
