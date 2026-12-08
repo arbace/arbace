@@ -33,6 +33,34 @@
 
 (def ^:dynamic *ranges* "The layer's FileLineColRanges that print as a FileLineColLoc." #{})
 
+(def ^:dynamic *callbacks*
+  "BytecodeWriterConfig's attached callbacks (attachAttributeCallback, attachTypeCallback; L8 633-L18: the test pass
+  -test-bytecode-roundtrip, arbace.repr.mlir.bytecode): {:attr f :type f}, (f form) -> nil (the callback fails: the
+  entry's dialect writes it) or {:group G :w ITEMS :msg TEXT}, the entry written with ITEMS in the group G (nil: its own
+  dialect's), TEXT printed (llvm::outs()) at each call that succeeds. Tried before the dialect's writer, in IRNumbering's
+  number(Attribute)/number(Type) and in writeAttrTypeSection's emitAttrOrType alike."
+  nil)
+
+(def ^:dynamic *outs*
+  "llvm::outs() of the writer's hooks (a java.util.List of lines: the callbacks' messages, TestVersionedOpA's
+  writeProperties' `downgrading op properties...`), nil outside the test pass (L8, 633-L18)."
+  nil)
+
+(defn- out! [^String line] (when-let [^java.util.List o *outs*] (.add o line)))
+
+(defn- form-dialect
+  "The dialect of an attribute's or type's form (numberDialect(&attr.getDialect())): an opaque or dialect form's, else builtin."
+  ^String [x]
+  (if (and (seq? x) (contains? '#{opaque-type opaque-attr dialect-type dialect-attr} (first x))) (str (second x)) "builtin"))
+
+(defn- callback-entry
+  "An entry a writer callback writes: its group (the override, else its own dialect), its own dialect (IRNumbering numbers it
+  first), its items and the callback's message."
+  [kind x {:keys [group w msg]}]
+  (let [own (form-dialect x)]
+    (cond-> {:k kind :d (or group own) :own-d own :w (vec w)}
+      msg (assoc :msg msg))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; entries: the builtin dialect's writers (the generated writeAttribute/writeType, their TypeSwitch's cases in the
 ;; table's order with its predicates)
@@ -85,8 +113,10 @@
       :else {:k :type :d d :asm text})))
 
 (defn type-e
-  "A type's entry."
+  "A type's entry (a writer callback's, *callbacks*, first)."
   [t]
+  (if-let [x (when-let [f (:type *callbacks*)] (f t))]
+    (callback-entry :type t x)
   (cond
     (symbol? t)
     (let [s (name t)]
@@ -131,7 +161,7 @@
       (opaque-type dialect-type) (dialect-type-e t)
       type-alias (refuse! (str "an unresolved type alias: " (second t)) {:what :alias :form t})
       (refuse! (str "not a type: " (pr-str t)) {:what :type :form t}))
-    :else (refuse! (str "not a type: " (pr-str t)) {:what :type :form t})))
+    :else (refuse! (str "not a type: " (pr-str t)) {:what :type :form t}))))
 
 ;; integers and floats
 
@@ -296,8 +326,10 @@
           (seq (bd/resource-refs a)) (assoc :res (vec (bd/resource-refs a)))))))))
 
 (defn attr-e
-  "An attribute's entry."
+  "An attribute's entry (a writer callback's, *callbacks*, first)."
   [a]
+  (if-let [x (when-let [f (:attr *callbacks*)] (f a))]
+    (callback-entry :attr a x)
   (cond
     (string? a) (battr "StringAttr" [[:str a]])
     (boolean? a) (int-attr (if a 1 0) 'i1)
@@ -349,7 +381,7 @@
       (opaque-attr dialect-attr) (dialect-attr-e a)
       attr-alias (refuse! (str "an unresolved attribute alias: " (second a)) {:what :alias :form a})
       (refuse! (str "not an attribute: " (pr-str a)) {:what :attr :form a}))
-    :else (refuse! (str "not an attribute: " (pr-str a)) {:what :attr :form a})))
+    :else (refuse! (str "not an attribute: " (pr-str a)) {:what :attr :form a}))))
 
 (def ^:private llvm-custom-attrs
   "LLVMDialectBytecode.td's LLVMDialectAttributes (the attributes LLVM's dialect writes with an encoding of its own; its
@@ -615,6 +647,9 @@
         (check-entry! e)
         (.put m e n)
         (.add ordered e)
+        ;; a callback's entry: its own dialect numbered before the group it overrides (IRNumbering.cpp), its message printed
+        (when-let [od (:own-d e)] (dialect! st od))
+        (when-let [msg (:msg e)] (out! msg))
         (dialect! st (:d e))
         (when (:w e) (number-items! st (:w e)))
         (doseq [[d k] (:res e)] (.add ^java.util.LinkedHashSet (:resources (dialect! st d)) k))))))
@@ -832,7 +867,9 @@
         test-major (first (get (:dialect-versions cfg) "test" bd/test-current-version))]
     (case nm
       "test.versionedA" (if (< (long test-major) 2)
-                          [[:a (attr-e (pv "dims"))]]
+                          ;; TestOpDefs.cpp's TestVersionedOpA::writeProperties prints at each call below version 2.0 (L8)
+                          (do (out! "downgrading op properties...")
+                              [[:a (attr-e (pv "dims"))]])
                           [[:a (attr-e (pv "dims"))] [:a (attr-e (pv "modifier"))]])
       "test.with_versioned_properties" (let [pr (pv "prop") iv (fn [k] (let [x (get pr k)] (if (seq? x) (long (second x)) 0)))]
                                          [[:v (iv :value1)] [:v (iv :value2)]])
@@ -1171,7 +1208,8 @@
 (defn write-forms
   "The bytecode of `forms` (one root operation, and a `(file-metadata ...)` for its resources) as mlir-opt writes it.
   `layer`: what bytecode-read's layer records (nil for none). `opts`: {:version V (default the layer's, else 6) :producer
-  P (default the layer's, else \"MLIR23.1.5\")}. Throws ex-info {:bc/refuse ...} where a part is not ported, {:bc/error
+  P (default the layer's, else \"MLIR23.1.5\") :dialect-versions {DIALECT VERSION} (setDialectVersion, over the layer's;
+  L8)}. Throws ex-info {:bc/refuse ...} where a part is not ported, {:bc/error
   MSG} as the writer fails."
   ^bytes [forms layer opts]
   (let [version (long (or (:version opts) (:version layer) io/k-version))
@@ -1180,7 +1218,7 @@
                             {:bc/error (str "unsupported version requested " version ", must be in range [0, " io/k-version "]")})))
         root (root-form (resolve-aliases forms))
         cfg {:version version
-             :dialect-versions (dialect-versions layer)
+             :dialect-versions (merge (dialect-versions layer) (:dialect-versions opts))
              :uselists (:uselists layer)
              :resources (:dialect (metadata-resources forms))
              :external (:external (metadata-resources forms))}]
@@ -1224,6 +1262,8 @@
             (evar! oe (:num (.get ^java.util.LinkedHashMap (:dialects st) dn)))
             (evar! oe (count es))
             (doseq [x es]
+              ;; emitAttrOrType: the callbacks again (their message printed again, L8)
+              (when-let [msg (:msg x)] (out! msg))
               (if (:w x)
                 (emit-items! ae st strings (:w x))
                 (do (ebytes! ae (io/latin1-bytes (:asm x))) (ebyte! ae 0)))

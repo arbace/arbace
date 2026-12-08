@@ -9,8 +9,8 @@
 #       classes test/mlir/divergences-oracle-bytecode.edn, controls test/mlir/controls-oracle-bytecode.edn; exit 3 when no
 #       record with bytecode runs is unpacked (the user's run is pending)
 #   oracle_selftest_bytecode [--full]   the self-test's bytecode part (oracle selftest calls it after its run.sh part): run.sh of
-#       the bundle v2 under busybox sh with a stub mlir-opt that emits our own writer's bytes (the manifest's first 200 cases and
-#       Arbace's 16 samples, run.sh's --cases; all 7,523 with --full), the 23.0 version refused, a timeout, the resume,
+#       the bundle v2 under busybox sh with a stub mlir-opt that emits our own writer's bytes (the manifest's first 200 cases,
+#       Arbace's 16 samples and the controls' cases, run.sh's --cases; all 7,523 with --full), the 23.0 version refused, a timeout, the resume,
 #       --text-only, ingest and judge --bytecode --record with its controls, a changed byte caught. SELF-TEST everywhere.
 oracle_bc_shards=${ORACLE_BC_SHARDS:-8}
 oracle_bc_tool() { ARBACE_ROOT=$root arbace_tool -m arbace.mlir.oracle-bytecode "$@"; }
@@ -51,10 +51,12 @@ oracle_selftest_bytecode() {
   [ "${1:-}" = --full ] && full=1
   [ -d "$oracle_work/bundle-v2/mlir-oracle" ] || { echo "repr-mlir oracle selftest: the bundle v2 is not staged (oracle pack first)" >&2; return 1; }
   rm -rf "${st:?}"; mkdir -p "$st/stub" "$st/data"
-  # the cases: every one with --full, else the manifest's first 200 and Arbace's 16 samples (the controls' cases)
+  # the cases: every one with --full, else the manifest's first 200, Arbace's 16 samples and every case the controls name (L8: the
+  # :stock-reason control's, a test op's custom form and a parser's rejection)
   lim=200; [ -n "$full" ] && lim=0
   if [ "$lim" != 0 ]; then
-    { tail -n +2 "$oracle_stage/manifest.tsv" | head -n "$lim" | cut -f1; tail -n +2 "$oracle_stage/manifest.tsv" | cut -f1 | grep '^samples/'; } > "$st/cases.txt"
+    { tail -n +2 "$oracle_stage/manifest.tsv" | head -n "$lim" | cut -f1; tail -n +2 "$oracle_stage/manifest.tsv" | cut -f1 | grep '^samples/'
+      grep -o ':\(subject\|reference\) "[^"]*"' "$root/test/mlir/controls-oracle-bytecode.edn" | sed 's/^[^"]*"\(.*\)"$/\1/'; } | awk '!seen[$0]++' > "$st/cases.txt"
     args=(--cases "$st/cases.txt")
   fi
   echo "== oracle selftest, the bytecode part (L6; SELF-TEST, not an oracle record): the bundle v2's run.sh, a stub emitting our own writer's bytes"

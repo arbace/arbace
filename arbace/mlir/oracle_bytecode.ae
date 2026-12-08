@@ -179,6 +179,29 @@
                                   (when read [(str "read: " read)])
                                   (when again [(str "again: " again)])))]))
 
+(declare stock-unknown-custom)
+
+(def stock-cause
+  "The words of a :rejected row's reason when the case's operation of mlir/test/lib explains mlir-opt's rejection (L8,
+  633-L18): the judge counts them apart."
+  "an operation of mlir/test/lib's test dialects written in its custom form")
+
+(defn rejected-reason
+  "A :rejected row's reason: mlir-opt's exit and first error, and when the case writes an operation of mlir/test/lib in its
+  custom form (stock-unknown-custom, over our reader's `forms` of the case's `text`) why: Homebrew's mlir-opt registers no
+  mlir/test/lib, so its parser knows no such operation (AsmParser/Parser.cpp:2108-2165, `custom op 'NAME' is unknown` or
+  `Dialect `D' not found for custom op 'NAME'`). The cause is claimed only when mlir-opt's errors name that operation; else
+  the operation is named beside (L8, the coordinator's item 3: a reader of a user's run is told why, and not misled)."
+  [forms ^String text g]
+  (let [err (str (:err g))
+        op (when (seq forms) (stock-unknown-custom forms text))
+        named? (and op (re-find (re-pattern (str "custom op '" (java.util.regex.Pattern/quote op) "'")) err))]
+    (str "mlir-opt rejects the text (exit " (:rc g) "): " (o/first-error err)
+         (cond named? (str "; why: " op " is " stock-cause ", which Homebrew's stock mlir-opt does not register (no mlir/test/lib), "
+                           "so its parser knows no such operation; our reader reads it with mlir/test/lib's ODS: no verdict, no fault")
+               op (str "; the case also writes " op ", " stock-cause ", which Homebrew's stock mlir-opt does not register")
+               :else ""))))
+
 (defn judge-case
   "The rows of one case, one per bytecode run of the record: [[ID RESULT REASON] ...]; nil when the case is not in the record
   (a partial run). Non-failures: :pass, :not-read (our text reader does not read the case), :rejected (mlir-opt rejects the
@@ -194,7 +217,7 @@
                          b (run-of resdir base mode)]]
                (cond
                  (:not-read cf) [id :not-read (:not-read cf)]
-                 (not= "0" (:rc g)) [id :rejected (str "mlir-opt rejects the text (exit " (:rc g) "): " (o/first-error (:err g)))]
+                 (not= "0" (:rc g)) [id :rejected (rejected-reason (:forms cf) (r/slurp-latin1 (str bundle "/" (:case c))) g)]
                  (:refused cf) [id :fail (str "mlir-opt reads the text, ours refuses its forms: " (:refused cf))]
                  (nil? (:rc b)) [id :fail "no oracle result for the run"]
                  (= "timeout" (:rc b)) [id :fail "mlir-opt timed out"]
@@ -292,12 +315,24 @@
   bytes, of :mode or :reference-mode: must differ), :foreign-read (our reader of :reference's mlir-opt bytes against the
   subject's located forms: must differ), :same (the subject against its own bytes: must pass), :foreign-order (633-L16: in
   place of mlir-opt's bytes, our writer's of the subject with its first value of two uses or more's use-list reversed: the
-  write check must fail and name the use-list orders)."
+  write check must fail and name the use-list orders), :stock-reason (L8, 633-L18: the subject's :rejected reason, from its
+  text run, must say why, a test op's custom form; with :reference, from the reference's text run, a rejection of another
+  cause, it must not claim that cause)."
   [bundle resdir producer mtext {:keys [kind subject reference mode reference-mode at]}]
   (let [cs (mtext subject) cr (mtext (or reference subject))
         {:keys [version]} (first (filter #(= mode (:mode %)) modes))]
-    (if (or (nil? cs) (nil? cr))
+    (cond
+      (or (nil? cs) (nil? cr))
       [:left "a case not in the bundle"]
+      (= kind :stock-reason)
+      (let [fs (case-forms bundle cs)
+            g (run-of resdir (base-of (:case cr)) "g")]
+        (cond
+          (nil? (:forms fs)) [:left (str "the subject is not read: " (or (:not-read fs) (:refused fs)))]
+          (or (nil? (:rc g)) (= "0" (:rc g))) [:left (str "mlir-opt does not reject " (or reference subject) " (" (or (:rc g) "no run") ")")]
+          :else (let [claims? (str/includes? (rejected-reason (:forms fs) (r/slurp-latin1 (str bundle "/" (:case cs))) g) "; why: ")]
+                  (if (= (boolean reference) claims?) :breaks :holds))))
+      :else
       (let [fs (case-forms bundle cs)
             rb (run-of resdir (base-of (:case cr)) (or reference-mode mode))
             unreg (contains? (:flags cs) "allow-unregistered-dialect")]
@@ -350,6 +385,11 @@
             :let [xs (filter #(.startsWith ^String (first %) (str row "/")) rows)] :when (seq xs)]
       (println (str "  " row ": " (count xs) " rows: " (str/join ", " (map (fn [[k v]] (str v " " (name k))) (sort-by str (frequencies (map second xs))))))))
     (doseq [[c n] (sort-by str (frequencies (keep #(classify classes %) failing)))] (println (str "  " n " in class " (name c))))
+    ;; L8 (633-L18): the rejections a test op's custom form explains, apart (no verdict, not a failure of either side)
+    (let [st (filter #(and (= :rejected (second %)) (str/includes? (str (nth % 2)) "; why: ")) rows)]
+      (when (seq st)
+        (println (str "  " (count st) " :rejected rows (" (count (distinct (map #(subs (first %) (inc (.indexOf ^String (first %) "/"))) st)))
+                      " cases) because the case writes " stock-cause ", which Homebrew's stock mlir-opt does not register: no verdict"))))
     (let [[rt firsts] (mlir-round-trip bundle resdir (:runs env))]
       (doseq [[m cnt] (sort-by key rt)] (println (str "  MLIR's own round trip, " m " read back: " (str/join ", " (map (fn [[k v]] (str v " " (name k))) (sort-by key cnt))))))
       (when (seq firsts) (println (str "    first: " (str/join "; " firsts)))))
@@ -358,9 +398,11 @@
           bad (atom 0)]
       (doseq [c (bc/read-edn controls-path)]
         (let [res (try (control-outcome bundle resdir producer mtext c) (catch Throwable e [:left (str "internal: " (.getMessage e))]))]
-          (cond (vector? res) (do (swap! bad inc) (println (str "FAIL: control " (:id c) ": left (" (second res) "): a control that cannot run")))
-                (= res :holds) (println (str (if (= :same (:kind c)) "check " "control ") (:id c) (if (= :same (:kind c)) ": passes, as it must" ": fails, as it must")))
-                :else (do (swap! bad inc) (println (str "FAIL: " (if (= :same (:kind c)) "check " "control ") (:id c) (if (= :same (:kind c)) ": does not pass" ": passes")))))))
+          ;; a check (`_check/`: :same, :stock-reason without a reference) holds when it passes, a control when it fails
+          (let [check? (.startsWith ^String (:id c) "_check/")]
+            (cond (vector? res) (do (swap! bad inc) (println (str "FAIL: " (if check? "check " "control ") (:id c) ": left (" (second res) "): a control that cannot run")))
+                  (= res :holds) (println (str (if check? "check " "control ") (:id c) (if check? ": passes, as it must" ": fails, as it must")))
+                  :else (do (swap! bad inc) (println (str "FAIL: " (if check? "check " "control ") (:id c) (if check? ": does not pass" ": passes"))))))))
       (when (pos? (long @bad)) (swap! problems conj (str @bad " controls did not behave"))))
     (if record?
       (do (r/spit-latin1 out (str (header self-test? (:version env) producer) "[\n" (apply str (map #(str (pr-str %) "\n") rows)) "]\n"))
@@ -415,10 +457,10 @@
         m (manifest bundle)
         m (if-let [f (opt "--cases")] (let [want (set (str/split-lines (r/slurp-latin1 f)))] (filterv #(want (:id %)) m)) m)
         cs (shard-of (if (pos? limit) (subvec m 0 (min limit (count m))) m) k n)
-        none (fn [^String base ^String why]
+        none (fn [^String base ^String why & [^String error]]
                (doseq [md ["g" "c"]]
                  (r/spit-latin1 (str base "." md ".out") "")
-                 (r/spit-latin1 (str base "." md ".err") (str "SELFTEST: no synthetic output (" why ")\nerror: selftest\n"))
+                 (r/spit-latin1 (str base "." md ".err") (str "SELFTEST: no synthetic output (" why ")\nerror: " (or error "selftest") "\n"))
                  (r/spit-latin1 (str base "." md ".rc") "1\n"))
                0)
         counts (pmap-in-order
@@ -432,8 +474,11 @@
                       (and ours (:expects c))
                       (do (none base "the stub rejects a case that expects errors, as mlir-opt rejects those its parser or verifier reports") 1)
                       (and ours (stock-unknown-custom (:forms rd) text))
-                      (do (none base (str "the stub rejects a case with " (stock-unknown-custom (:forms rd) text)
-                                          "'s custom form, which the stock registry lacks (custom op is unknown)")) 3)
+                      (let [op (stock-unknown-custom (:forms rd) text)]
+                        ;; AsmParser's words (Parser.cpp:2164), as mlir-opt gives them (L8: the judge's reason reads them)
+                        (none base (str "the stub rejects a case with " op "'s custom form, which the stock registry lacks")
+                              (str "custom op '" op "' is unknown"))
+                        3)
                       ours
                       (let [s (o/wrap-module ours (o/synthetic-rename ours))]
                         (doseq [md ["g" "c"]] (r/spit-latin1 (str base "." md ".out") s) (r/spit-latin1 (str base "." md ".err") "") (r/spit-latin1 (str base "." md ".rc") "0\n"))
