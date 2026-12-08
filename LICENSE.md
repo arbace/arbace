@@ -2409,6 +2409,22 @@ covers what.
   generates, `mlir/llvm-import-intrinsics.edn`, made by Arbace's TableGen from `llvm/include/llvm/IR/Intrinsics*.td`,
   `llvm/include/llvm/CodeGen/ValueTypes.td`, `mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td` and `NVVMOps.td`, holds their
   names, ops and attributes: it is under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
+  Its NVVM part (ML9's import's third part) also ports `mlir/lib/Target/LLVMIR/Dialect/NVVM/LLVMIRToNVVMTranslation.cpp`
+  (`convertBarrierSyncIntrinsic`), the mlirBuilder of `NVVMOps.td`'s `NVVM_SpecialRangeableRegisterOp` and `llvm/lib/IR/AutoUpgrade.cpp`'s
+  NVVM barriers (`upgradeIntrinsicFunction1`'s case 'n', `upgradeNVVMIntrinsicCall`); no code copied.
+- `arbace/mlir/llvm_import/debug.ae` (`arbace.mlir.llvm-import.debug`, ML9's import's debug info, doc/mlir/IMPORT.md; queue 633,
+  track R): a port of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function
+  for function, citing its sources: `mlir/lib/Target/LLVMIR/DebugImporter.cpp` (every node's `translateImpl`, `translate`,
+  `createRecSelf`, `translateLoc`, `translateFuncLocation`, `translateExpression`, `translateGlobalVariableExpression`),
+  `mlir/include/mlir/Support/CyclicReplacerCache.h` (`lookupOrInit`, `finalizeReplacement`, `wasRepeated`), `ModuleImport.cpp`
+  (`processDebugRecord`, `processDebugRecords`, `processDebugOpArgumentsAndInsertionPt`, `setDebugIntrinsicBuilderInsertionPoint`,
+  `matchLocalVariableAttr`, processInstruction's debug label records), `mlir/lib/IR/Diagnostics.cpp` (`findLocToShow` and the
+  call stack's notes), `llvm/lib/AsmParser/LLParser.cpp` (the specialized nodes' fields and their defaults),
+  `llvm/lib/IR/DebugInfoMetadata.cpp` (`DIExpression::ExprOperand::getSize`, `DIScope::getFilename`, `DISubprogram::toSPFlags`),
+  `llvm/include/llvm/IR/DebugInfoFlags.def` (the flags' values), `llvm/include/llvm/Support/GenericDomTreeConstruction.h`
+  (SemiNCA's preorder, the order of a node's children); with it `insts.ae`, `loops.ae` and `intrinsics.ae` port
+  `LoopAnnotationImporter.cpp`'s `convertStartLoc` and `convertEndLoc` and `llvm/lib/IR/AutoUpgrade.cpp`'s debug intrinsics
+  (`upgradeIntrinsicFunction1`'s case 'd', `upgradeDbgIntrinsicToDbgRecord`); no code copied.
 - `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
   `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:
