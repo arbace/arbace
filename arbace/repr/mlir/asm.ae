@@ -54,27 +54,37 @@
 
 (defn strip-ns "A C++ class's name without its namespaces." ^String [^String c] (let [i (.lastIndexOf c "::")] (if (neg? i) c (subs c (+ i 2)))))
 
+(defn- class-key
+  "A class's key in the registries: its full name without the leading `::` (two dialects' classes may share a name:
+  mlir::arith::IntegerOverflowFlagsAttr, mlir::LLVM::IntegerOverflowFlagsAttr); a name given without namespace its own key."
+  ^String [^String c]
+  (let [c (.trim c) c (if (.startsWith c "::") (subs c 2) c)]
+    (if (neg? (.indexOf c "::")) (str "classbare:" c) (str "class:" c))))
+
+(defn- class-entry-of "The registration of the class `c`: by its full name, else by its bare name." [^ConcurrentHashMap reg ^String c]
+  (or (.get reg (class-key c)) (.get reg (str "classbare:" (strip-ns (.trim c))))))
+
 (defn register-attr-def!
   "An AttrDef's parser (after its mnemonic, (f p type)) and printer; with :cpp-class also its class's (the op formats'
   parseCustomAttributeWithFallback)."
   [^String dialect ^String mnemonic m]
   (.put attr-def-registry (str dialect "." mnemonic) m)
-  (when-let [c (:cpp-class m)] (.put attr-def-registry (str "class:" (strip-ns c)) m)))
+  (when-let [c (:cpp-class m)] (.put attr-def-registry (class-key c) m)))
 
 (defn register-type-def! "A TypeDef's parser (after its mnemonic, (f p)) and printer; with :cpp-class also its class's." [^String dialect ^String mnemonic m]
   (.put type-def-registry (str dialect "." mnemonic) m)
-  (when-let [c (:cpp-class m)] (.put type-def-registry (str "class:" (strip-ns c)) m)))
+  (when-let [c (:cpp-class m)] (.put type-def-registry (class-key c) m)))
 
 (defn attr-class-parser "The registered parser of the attribute class `cpp-class` (with or without namespace), or nil." [^String cpp-class]
-  (:parse (.get attr-def-registry (str "class:" (strip-ns cpp-class)))))
+  (:parse (class-entry-of attr-def-registry cpp-class)))
 (defn attr-class-printer
   "The registered printStrippedAttrOrType of the attribute class `cpp-class`: (f form) -> the text after the mnemonic, or nil."
   [^String cpp-class]
-  (:print-stripped (.get attr-def-registry (str "class:" (strip-ns cpp-class)))))
+  (:print-stripped (class-entry-of attr-def-registry cpp-class)))
 (defn type-class-printer "The registered stripped printer of the type class `cpp-class`, or nil." [^String cpp-class]
-  (:print-stripped (.get type-def-registry (str "class:" (strip-ns cpp-class)))))
+  (:print-stripped (class-entry-of type-def-registry cpp-class)))
 (defn type-class-parser "The registered parser of the type class `cpp-class`, or nil." [^String cpp-class]
-  (:parse (.get type-def-registry (str "class:" (strip-ns cpp-class)))))
+  (:parse (class-entry-of type-def-registry cpp-class)))
 
 (defn register-form-printer!
   "The printer of a form that is not builtin's: its head -> (f form), the form's whole text (`#llvm.linkage<internal>`);
@@ -271,19 +281,29 @@
 (defn parse-decimal-integer [p]
   (let [loc (l/tstart p) v (parse-optional-decimal-integer p)] (if (nil? v) (emit-error p loc "expected integer value") v)))
 
+(def ^:private float-bits
+  "APFloat::semanticsSizeInBits of the float types' semantics (parseFloat(double&) is IEEEdouble's)."
+  {'f16 16 'bf16 16 'f32 32 'f64 64 'f80 80 'f128 128 'tf32 19
+   'f8E5M2 8 'f8E4M3 8 'f8E4M3FN 8 'f8E5M2FNUZ 8 'f8E4M3FNUZ 8 'f8E4M3B11FNUZ 8 'f8E3M4 8 'f8E8M0FNU 8
+   'f6E2M3FN 6 'f6E3M2FN 6 'f4E2M1FN 4})
+
 (defn parse-float
-  ";; AsmParser/AsmParserImpl.h: parseFloat: `-`? a float or integer literal, its spelling as the forms keep it (a string,
-  `(float \"..\")`'s), with `type` the semantics (an integer literal must then be hexadecimal for a float, as
-  parseFloatFromLiteral)."
+  ";; AsmParser/AsmParserImpl.h: parseFloat, Parser.cpp: parseFloatFromLiteral, parseFloatFromIntegerLiteral: `-`? a float
+  literal, or a hexadecimal integer literal (the float's bits; no `-`, at most the type's width), its spelling as the forms keep
+  it (a string, `(float \"..\")`'s). `type` the semantics (a float type's symbol), else IEEEdouble (parseFloat(double&))."
   ([p] (parse-float p nil))
   ([p type]
    (let [neg (l/consume-if! p :minus)
          sp (l/spelling p)]
      (case (l/kind p)
        :float (do (l/consume! p) (str (when neg "-") sp))
-       :int (do (when (and type (not (and (> (.length sp) 1) (= \x (.charAt sp 1)))) false)
+       :int (do (when-not (and (> (.length sp) 1) (= \x (.charAt sp 1)))
                   (emit-error p "unexpected decimal integer literal for a floating point value"))
-                (l/consume! p) (str (when neg "-") sp))
+                (when neg (emit-error p "hexadecimal float literal should not have a leading minus"))
+                (let [bits (.bitLength (java.math.BigInteger. (subs sp 2) 16))
+                      w (get float-bits (or type 'f64))]
+                  (when (and w (> bits (long w))) (emit-error p "hexadecimal float constant out of range for type")))
+                (l/consume! p) sp)
        (emit-error p "expected floating point literal")))))
 
 (defn parse-optional-symbol-name
@@ -309,7 +329,7 @@
   ([p type cpp-class]
    (if (l/is? p :hash)
      (b/parse-attr p type)
-     (if-let [f (when cpp-class (:parse (.get attr-def-registry (str "class:" (strip-ns cpp-class)))))]
+     (if-let [f (when cpp-class (:parse (class-entry-of attr-def-registry cpp-class)))]
        (f p type)
        (b/parse-attr p type)))))
 
@@ -320,19 +340,19 @@
   ([p cpp-class]
    (if (l/is? p :bang)
      (b/parse-type p)
-     (if-let [f (when cpp-class (:parse (.get type-def-registry (str "class:" (strip-ns cpp-class)))))]
+     (if-let [f (when cpp-class (:parse (class-entry-of type-def-registry cpp-class)))]
        (f p)
        (b/parse-type p)))))
 
 (defn register-attr-class!
   "The parser of an attribute def by its C++ class (for parseCustomAttributeWithFallback in op formats): (f p type). The class
-  is named with or without its namespace (`::mlir::LLVM::LinkageAttr` or `LinkageAttr`); register-attr-def! with a :cpp-class
-  registers it too."
+  is named with its namespaces (`::mlir::LLVM::LinkageAttr`, looked up by them) or without (`LinkageAttr`, the fallback for
+  any namespace); register-attr-def! with a :cpp-class registers it too."
   [^String cpp-class m]
-  (.put attr-def-registry (str "class:" (strip-ns cpp-class)) m))
+  (.put attr-def-registry (class-key cpp-class) m))
 
 (defn register-type-class! "The parser of a type def by its C++ class: (f p)." [^String cpp-class m]
-  (.put type-def-registry (str "class:" (strip-ns cpp-class)) m))
+  (.put type-def-registry (class-key cpp-class) m))
 
 (defn- named-attr-list
   ";; AsmParser/Parser.cpp: Parser::parseAttributeDict into a NamedAttrList: [[NAME VALUE] ...] in written order, NAME a
@@ -518,7 +538,7 @@
   (when (l/consume-if! p :lparen)
     (l/comma-list-until p :rparen
                         (fn [] (let [a (parse-argument p)] (parse-equal p) [a (parse-operand p)]))
-                        false)))
+                        true)))
 
 (defn parse-successor
   ";; AsmParser/Parser.cpp: OperationParser::parseSuccessor: `^bb` as the block's form (a symbol or a string)."
@@ -750,7 +770,7 @@
             (when (zero? nres) (l/fail! p "cannot name an operation with no results" start))
             (when-not (= nres want) (l/fail! p (str "operation defines " nres " results but was provided " want " to bind") start))))
         (l/push-item! p (long (aget fr 2)) (l/prev-end p))
-        (with-meta op {:mlir/form :custom})))))
+        (with-meta op {:mlir/form :custom :mlir/at name-loc})))))
 
 (reset! g/custom-op-hook parse-custom-operation)
 
@@ -780,7 +800,8 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the printer (`q`): an AsmPrinter over the section's items [depth text]
 
-;; q: [items current-text frames(op depth) default-dialects flags cursor aliases mode]
+;; q: [items current-text frames(op depth index) default-dialects flags ids aliases mode]; ids the section's ops (by identity) to
+;; their pre-order index, the index of their flag
 (defn new-printer
   "A printer of a section's items. `flags` the string of the ops' forms in pre-order, as mode :full records it (c read
   custom, g generic, i not written); `mode` :full (each op as it was written: an op not written never, a written terminator
@@ -791,7 +812,7 @@
   ([flags aliases mode]
    (let [q (object-array 8)]
      (aset q 0 (ArrayList.)) (aset q 1 (StringBuilder.)) (aset q 2 (ArrayList.))
-     (aset q 3 (doto (ArrayList.) (.add "builtin"))) (aset q 4 (or flags "")) (aset q 5 (long-array 1)) (aset q 6 aliases)
+     (aset q 3 (doto (ArrayList.) (.add "builtin"))) (aset q 4 (or flags "")) (aset q 5 (java.util.IdentityHashMap.)) (aset q 6 aliases)
      (aset q 7 mode)
      q)))
 
@@ -900,8 +921,11 @@
   (let [ps (op-props op)]
     (vec (sort-by first (map (fn [[k v]] [(name-of k) v]) (concat (when (map? ps) ps) (op-discardable-attrs op)))))))
 
-(defn print-functional-type ";; OpAsmPrinter::printFunctionalType(Operation*): `(A, B) -> R`." [q op]
-  (print-string q (str "(" (types-str (op-operand-types op)) ") -> " (results-str (op-result-types op)))))
+(defn print-functional-type
+  ";; OpAsmPrinter::printFunctionalType(Operation*): `(A, B) -> R`; (q inputs results): AsmPrinter::printFunctionalType(TypeRange,
+  TypeRange)."
+  ([q op] (print-functional-type q (op-operand-types op) (op-result-types op)))
+  ([q inputs results] (print-string q (str "(" (types-str inputs) ") -> " (results-str results)))))
 
 (defn print-successor ";; OpAsmPrinter::printSuccessor." [q b] (print-string q (pr/block-ref b)))
 
@@ -924,7 +948,7 @@
    (print-optional-attr-dict q attrs)
    (print-optional-location-specifier q lc)))
 
-(declare print-op next-flag count-ops)
+(declare print-op count-ops)
 
 (defn- terminator? [op] (and (seq? op) (= 'op (first op)) (op-has-trait? (op-name op) "::mlir::OpTrait::IsTerminator")))
 
@@ -937,14 +961,14 @@
   (let [full? (q-full? q)]
     (doseq [[j blk] (map-indexed vector (rest r))]
       (let [[_ n args & ops] blk]
+        ;; OperationPrinter::printRegion's shouldAlwaysPrintBlockHeader (canonically the entry block's name is not kept)
         (when (if (pos? j) true
                   (if full? (some? n)
-                      (or (some? n) (and print-empty-block (empty? ops)) (and print-entry-block-args (seq args)))))
+                      (or (and print-empty-block (empty? ops)) (and print-entry-block-args (seq args)))))
           (.add (q-items q) [depth (pr/label-str (pr/entry-label-block r blk))]))
         (let [elide (and (not full?) (zero? j) (not print-block-terminators) (seq ops) (terminator? (last ops)))
               shown (if elide (butlast ops) ops)]
-          (doseq [o shown] (print-op q o (inc depth)))
-          (when elide (dotimes [_ (count-ops (last ops))] (next-flag q))))))))
+          (doseq [o shown] (print-op q o (inc depth))))))))
 
 (defn print-region
   ";; IR/AsmPrinter.cpp: OperationPrinter::printRegion: `{`, the blocks (the default dialect of the region's op pushed), `}`;
@@ -969,10 +993,24 @@
           (when-let [def (op-def nm)]
             (when ((or (:can-print? eng) (:has-format? eng)) def) (fn [q op] ((:print eng) q op def))))))))
 
-(defn- next-flag ^Character [q]
-  (let [^String fl (q-flags q) ^longs c (aget ^objects q 5) i (aget c 0)]
-    (aset c 0 (inc i))
-    (if (< i (.length fl)) (.charAt fl (int i)) \g)))
+(defn- op-index "The op's pre-order index in the section's forms, or -1 (an op a printer made)." ^long [q op]
+  (let [i (.get ^java.util.IdentityHashMap (aget ^objects q 5) op)] (if i (long i) -1)))
+
+(defn- flag-of
+  "How the op was written (mode :full's flags, by its pre-order index in the forms, whatever order a printer visits the ops
+  in: scf.index_switch prints its case regions before its default region, ODS's first): c, i or g; g for an op a printer made."
+  ^Character [q op]
+  (let [^String fl (q-flags q) i (op-index q op)]
+    (if (and (>= i 0) (< i (.length fl))) (.charAt fl (int i)) \g)))
+
+(defn- index-ops!
+  "The section's ops by identity to their pre-order index (op-flags' order)."
+  [q forms]
+  (let [^java.util.IdentityHashMap ids (aget ^objects q 5) n (long-array 1)
+        walk (fn walk [op]
+               (.put ids op (Long/valueOf (aget n 0))) (aset n 0 (inc (aget n 0)))
+               (doseq [r (op-regions op) blk (rest r) o (drop 3 blk)] (walk o)))]
+    (doseq [x forms :when (= 'op (first x))] (walk x))))
 
 (defn- results-prefix ^String [op] (let [rs (op-results op)] (if (seq rs) (str (apply str (interpose ", " (map pr/ssa-str rs))) " = ") "")))
 
@@ -988,7 +1026,7 @@
     (if (nil? rs)
       (.add (q-items q) [depth (str (pr/head-str op o) (pr/tail-str o))])
       (do (.add (q-items q) [depth (str (pr/head-str op o) " ({")])
-          (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (aget ^longs (aget ^objects q 5) 0))]))
+          (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
           (.add dd "")
           (doseq [[i r] (map-indexed vector rs)]
             (when (pos? i) (.add (q-items q) [depth "}, {"]))
@@ -1007,20 +1045,16 @@
   [q op ^long depth]
   (let [full? (q-full? q)
         nm (op-name op)
-        flag (next-flag q)
+        flag (flag-of q op)
         flag (if (and (= flag \i) (not full?)) (if (op-printer nm) \c \g) flag)]
     (case flag
-      \i (dotimes [_ (dec (count-ops op))] (next-flag q))
+      \i nil
       \c (let [printer (or (op-printer nm) (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
-               dd (q-dd q)
-               ^longs cur (aget ^objects q 5)
-               start (aget cur 0)]
-           (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf start)]))
+               dd (q-dd q)]
+           (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
            (print-string q (results-prefix op))
            (print-string q (short-name nm (.get dd (dec (.size dd)))))
            (printer q op)
-           ;; whatever the printer printed, the flags go on after the op's nested ops
-           (aset cur 0 (+ start (dec (long (count-ops op)))))
            (when-let [lc (op-loc op)] (print-string q (str " loc(" (pr/loc-str lc) ")")))
            (flush-item! q depth)
            (.remove (q-frames q) (int (dec (.size (q-frames q))))))
@@ -1031,31 +1065,37 @@
   with a short form that leaves its body out takes the short form in :full only when its body was not written."
   [q]
   (when (q-full? q)
-    (let [^objects f (q-frame q) op (aget f 0) start (long (aget f 2)) ^String fl (q-flags q)
-          n (dec (count-ops op))]
-      (boolean (some (fn [i] (let [i (long i)] (and (< i (.length fl)) (not= \i (.charAt fl (int i)))))) (range start (+ start n)))))))
+    (let [^objects f (q-frame q) op (aget f 0) start (inc (long (aget f 2))) ^String fl (q-flags q)
+          n (dec (long (count-ops op)))]
+      (and (pos? start)
+           (boolean (some (fn [i] (let [i (long i)] (and (< i (.length fl)) (not= \i (.charAt fl (int i)))))) (range start (+ start n))))))))
 
 (defn print-custom-or-generic-op
   ";; IR/AsmPrinter.cpp: OperationPrinter::printCustomOrGenericOp: an op printed inline, in the current item (vector.mask's
-  `{ op }`): custom when it was read custom (canonically: when it has a printer), else generic; an op with regions only custom."
+  `{ op }`): custom when it was read custom (canonically: when it has a printer), else generic; an op with regions only custom.
+  In mode :full the op's items are its own, as the reader's spans are (the region's `{` ended the op's item): the current
+  item ends, the op's follow at the next depth, and what the printer prints after it starts the op's next item."
   [q op]
+  (if (q-full? q)
+    (let [^objects f (q-frame q) depth (long (aget f 1))]
+      (flush-item! q depth)
+      (print-op q op (inc depth)))
   (let [nm (op-name op)
-        flag (next-flag q)
+        flag (flag-of q op)
         flag (if (and (= flag \i) (not (q-full? q))) (if (op-printer nm) \c \g) flag)
         ^objects f (q-frame q) depth (long (aget f 1))]
     (if (= flag \c)
       (let [printer (or (op-printer nm) (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
-            dd (q-dd q) ^longs cur (aget ^objects q 5) start (aget cur 0)]
-        (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf start)]))
+            dd (q-dd q)]
+        (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
         (print-string q (results-prefix op))
         (print-string q (short-name nm (.get dd (dec (.size dd)))))
         (printer q op)
-        (aset cur 0 (+ start (dec (long (count-ops op)))))
         (when-let [lc (op-loc op)] (print-string q (str " loc(" (pr/loc-str lc) ")")))
         (.remove (q-frames q) (int (dec (.size (q-frames q))))))
       (let [o (op-opts op)]
         (when (:regions o) (throw (ex-info (str "repr/mlir print: " nm " generic with regions inline") {:op nm})))
-        (print-string q (str (pr/head-str op o) (pr/tail-str o)))))))
+        (print-string q (str (pr/head-str op o) (pr/tail-str o))))))))
 
 (defn- top-items [q x]
   (if (= 'op (first x)) (print-op q x 0) (.addAll (q-items q) (pr/top-items x))))
@@ -1073,6 +1113,7 @@
   ([forms flags] (section-items forms flags :full))
   ([forms flags mode]
    (let [q (new-printer flags (section-aliases forms) mode)]
+     (index-ops! q forms)
      (doseq [x forms] (top-items q x))
      (vec (q-items q)))))
 
@@ -1087,13 +1128,30 @@
     (doseq [x forms :when (= 'op (first x))] (walk x))
     (let [s (.toString sb)] (when (some #(not= \g %) s) s))))
 
+(defonce ^{:doc "A whole-section verifier (track M's arbace.mlir.verify sets it): (f forms) -> nil, or the first failure's
+  message."} verify-hook (atom nil))
+
+(defn verify-failure
+  ";; IR/AsmPrinter.cpp: verifyOpAndAdjustFlags's verify(op): the message of the first op of the section whose registered
+  :verify (register-op!'s, (f op) -> nil or the C++ message) fails, in pre-order, then verify-hook's; nil when none fails."
+  [forms]
+  (or (some (fn walk [op]
+              (or (when-let [f (:verify (.get op-registry (op-name op)))] (f op))
+                  (some walk (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))))
+            (filter #(and (seq? %) (= 'op (first %))) forms))
+      (when-let [h @verify-hook] (h forms))))
+
 (defn canonical-text
   "The section's canonical text (ML4's canonical print): the ops read custom printed in their canonical custom form, the
-  others generic, as MLIR prints them (terminators elided where its printers elide them). `flags` the ops' written forms
-  (mode :full's :ops; by default from the forms' metadata)."
+  others generic, as MLIR prints them (terminators elided where its printers elide them); the whole section generic when an
+  op fails verification (AsmPrinter's verifyOpAndAdjustFlags: printGenericOpForm). `flags` the ops' written forms (mode
+  :full's :ops; by default from the forms' metadata)."
   (^String [forms] (canonical-text forms (op-flags forms)))
   (^String [forms flags]
-  (let [items (section-items forms flags :canonical) sb (StringBuilder.)]
+  (let [flags (if (verify-failure forms)
+                (apply str (repeat (reduce + 0 (map count-ops (filter #(and (seq? %) (= 'op (first %))) forms))) \g))
+                flags)
+        items (section-items forms flags :canonical) sb (StringBuilder.)]
     (doseq [[i [d t]] (map-indexed vector items)]
       (.append sb (pr/canonical-gap i d)) (.append sb ^String t))
     (.append sb (pr/canonical-end items))
