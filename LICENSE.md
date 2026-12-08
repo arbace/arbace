@@ -2127,6 +2127,34 @@ covers what.
   `Targets/OSTargets.h`'s `LinuxTargetInfo::getOSDefines` and `Targets.cpp`'s `DefineStd` and `defineCPUMacros`, under
   the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below), the file carrying clang's notice;
   `cpp/target/clang.edn`, the facts it reads (PickFP's float strings among them, from the same file), likewise.
+- `arbace/mlir/lit.ae` and `arbace/mlir/lit/*.ae` (`arbace.mlir.lit`, lit's RUN-line subset, doc/mlir/LIT.md; MLIR crop, queue 631,
+  track A): ports of parts of lit, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`):
+  `llvm/utils/lit/lit/{TestRunner,ShUtil,ShCommands,ShellEnvironment,InprocBuiltins,BooleanExpression,Test,worker}.py`
+  (the directive scan, the substitutions, the internal shell's lexer, parser and executor, the boolean expressions),
+  `llvm/utils/lit/lit/llvm/{config,subst}.py` and `llvm/utils/lit/lit/formats/shtest.py` (the tools' substitutions and the verdicts),
+  `llvm/test/lit.cfg.py` and `llvm/test/FileCheck/lit.local.cfg` (the suite's configuration, as data in `arbace/mlir/lit/config.ae`),
+  and, in `arbace/mlir/lit/tools.ae`, ports of `llvm/utils/split-file/split-file.cpp`, `llvm/utils/not/not.cpp` and
+  `llvm/utils/count/count.c`; `test/mlir/lit-unit.edn` ports the unit cases of `llvm/utils/lit/tests/unit/ShUtil.py` and of the
+  `TestBooleanExpression` class of `BooleanExpression.py`; `test/mlir/lit-ref/lit.cfg.py` is derived from `llvm/test/lit.cfg.py`
+  (a minimal site configuration for running the real lit by hand over llvm/test/FileCheck); all under the Apache License 2.0 with the
+  LLVM Exceptions (section "LLVM (llvm/test files in test/llvm/essential/, repr/llvm's verifier and tables)" below, which holds
+  the text of `llvm/LICENSE.TXT` of that release), each file carrying its source's notice. The tests of `llvm/test/FileCheck` are
+  read in place from the tarball and not stored; `test/mlir/lit-ref-filecheck.edn` and `lit-ref-self.edn` hold the results of
+  lit 23.1.7 run by hand (data, no code).
+- `arbace/filecheck.ae` and `arbace/filecheck/*.ae` (`arbace.filecheck`, FileCheck, doc/mlir/FILECHECK.md; MLIR crop, queue 631,
+  track A, ML5): ports of parts of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the same pin): FileCheck's library
+  `llvm/lib/FileCheck/FileCheck.cpp`, `FileCheckImpl.h` and `llvm/include/llvm/FileCheck/FileCheck.h` (`arbace/filecheck/core.ae`),
+  its driver `llvm/utils/FileCheck/FileCheck.cpp` (`arbace/filecheck.ae`), and of `llvm/lib/Support/`: `Regex.cpp`
+  (`arbace/filecheck/regex.ae`), `SourceMgr.cpp`, `raw_ostream.cpp`, `WithColor.cpp`, `Process.cpp` with `Unix/Process.inc`
+  (the colour escapes), `Error.cpp`, `StringRef.cpp` (integer parsing) and `llvm/include/llvm/ADT/edit_distance.h`
+  (`arbace/filecheck/sm.ae`, `core.ae`), `xxhash.cpp` (`xxh3_64bits`) and `StringMap.cpp` (`arbace/filecheck/xxhash.ae`), and `CommandLine.cpp` (`arbace/filecheck/cl.ae`); `arbace/filecheck/help.ae` holds the
+  texts of the tool's `--help`, `--help-hidden`, `--help-list`, `--help-list-hidden` and `--version` as LLVM's CommandLine prints
+  them; all under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (llvm/test files in test/llvm/essential/,
+  repr/llvm's verifier and tables)" below). `arbace/filecheck/regex.ae` also ports `llvm/lib/Support/regcomp.c`,
+  `regengine.inc`, `regexec.c`, `regerror.c`, `regex2.h` and `regex_impl.h`, Henry Spencer's regex library as 4.4BSD and OpenBSD
+  have it, under the BSD 3-Clause License of its notice (section "Henry Spencer's regex (LLVM's llvm/lib/Support/reg*): BSD
+  3-Clause License" below). `test/mlir/filecheck_oracle.ae` and `test/mlir/*filecheck-oracle.edn` are Arbace's own; the MLIR test
+  files the oracle reads (`mlir/test` of the same tarball, Apache 2.0 WITH LLVM-exception) are read in place and not stored.
 - `arbace/repr/cpp/diag.ae` (`arbace.repr.cpp.diag`, Arbace's own C++ front end's diagnostics, doc/cpp/CPP-SURVEY.md, "As built:
   CX12 (first slice)"): its diagnostics' texts are clang's (`clang/include/clang/Basic/DiagnosticSemaKinds.td`) and its rules follow
   clang's Sema (`clang/lib/Sema/SemaExpr.cpp`'s `DiagnoseEmptyLookup`, `SemaDecl.cpp`'s `MergeVarDecl`, `MergeFunctionDecl`,
@@ -5234,6 +5262,45 @@ INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
 LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
 OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
+```
+
+## Henry Spencer's regex (LLVM's llvm/lib/Support/reg*): BSD 3-Clause License
+
+Covers the port of `llvm/lib/Support/regcomp.c`, `regengine.inc`, `regexec.c`, `regerror.c`, `regex2.h` and `regex_impl.h` of
+llvm-project 23.1.5 in `arbace/filecheck/regex.ae` (LLVM's notice: "This code is derived from OpenBSD's libc/regex, original license
+follows:").
+
+```
+Copyright (c) 1992, 1993, 1994 Henry Spencer.
+Copyright (c) 1992, 1993, 1994
+	The Regents of the University of California.  All rights reserved.
+
+This code is derived from software contributed to Berkeley by
+Henry Spencer.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
 ```
 
 ## LLVM (llvm/test files in test/llvm/essential/, repr/llvm's verifier and tables): Apache License 2.0 with LLVM Exceptions

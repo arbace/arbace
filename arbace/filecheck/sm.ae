@@ -1,0 +1,394 @@
+(ns arbace.filecheck.sm
+  "The parts of LLVM's Support library FileCheck prints through (doc/mlir/FILECHECK.md): raw_ostream's colours
+  (raw_ostream.cpp's changeColor, resetColor; Process.cpp's colour table and Unix/Process.inc's escapes), WithColor
+  (WithColor.cpp, WithColor.h), SourceMgr and SMDiagnostic (SourceMgr.cpp: FindBufferContainingLoc, getLineAndColumn,
+  GetMessage, SMDiagnostic::print), llvm::Error as FileCheck uses it (Error.h, Error.cpp: joinErrors,
+  logAllUnhandledErrors), write_escaped and StringRef's edit_distance (edit_distance.h); llvm-project 23.1.5, Apache-2.0
+  WITH LLVM-exception.
+
+  Texts are byte strings: one char per byte (0-255). A location (LLVM's SMLoc, a pointer) is a long: a buffer's base plus
+  an offset, the buffers laid one after another with a gap of one, so that the pointer one past a buffer's end (its NUL)
+  belongs to it, as FindBufferContainingLoc has it; 0 is the null location."
+  (:import [java.util ArrayList]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------
+;; raw_ostream, with its colours
+
+(deftype OStream [^StringBuilder sb ^booleans colors])
+
+(defn ostream
+  "A raw_ostream into a string: colors-enabled as errs() and outs() have it (raw_fd_ostream enables them), a
+  raw_string_ostream not."
+  ^OStream [colors-enabled]
+  (OStream. (StringBuilder.) (doto (boolean-array 1) (aset 0 (boolean colors-enabled)))))
+
+(defn os-str ^String [^OStream os] (.toString ^StringBuilder (.-sb os)))
+(defn os-clear! [^OStream os] (.setLength ^StringBuilder (.-sb os) 0))
+(defn enable-colors! [^OStream os b] (aset ^booleans (.-colors os) 0 (boolean b)))
+
+(defn w
+  "OS << x, for strings, chars and numbers."
+  [^OStream os x]
+  (let [^StringBuilder sb (.-sb os)]
+    (cond (string? x) (.append sb ^String x)
+          (char? x) (.append sb (char x))
+          :else (.append sb (str x))))
+  os)
+
+(def ^:const BLACK 0) (def ^:const RED 1) (def ^:const GREEN 2) (def ^:const YELLOW 3) (def ^:const BLUE 4)
+(def ^:const MAGENTA 5) (def ^:const CYAN 6) (def ^:const WHITE 7) (def ^:const BRIGHT_BLACK 8)
+(def ^:const SAVEDCOLOR 16) (def ^:const RESET 17)
+
+(defn- color-code
+  "Process.cpp's colorcodes[bg][bold][code & 15]: \"\\033[0;\" BOLD FGBG CODE \"m\"."
+  ^String [^long code bold bg]
+  (let [c (bit-and code 15)]
+    (str "\033[0;" (if bold "1;" "") (if (< c 8) (if bg "4" "3") (if bg "10" "9")) (rem c 8) "m")))
+
+(defn change-color!
+  "raw_ostream::changeColor: nothing unless the stream's colours are enabled (ColorNeedsFlush is false: FileCheck uses
+  ANSI escapes); SAVEDCOLOR is OutputBold (\\033[1m) whatever bold says."
+  [^OStream os ^long color bold bg]
+  (when (aget ^booleans (.-colors os) 0)
+    (if (== color SAVEDCOLOR) (w os "\033[1m") (w os (color-code color bold bg))))
+  os)
+
+(defn reset-color! [^OStream os] (when (aget ^booleans (.-colors os) 0) (w os "\033[0m")) os)
+(defn reverse-color! [^OStream os] (when (aget ^booleans (.-colors os) 0) (w os "\033[7m")) os)
+
+;; ---------------------------------------------------------------------------------------------
+;; WithColor
+
+(def ^:dynamic *use-color*
+  "WithColor's --color: nil when unset (the auto-detection then asks has_colors, false: a run's streams are no
+  terminals), true or false when given."
+  nil)
+
+(defn colors-enabled?
+  "WithColor::colorsEnabled for a mode :enable, :disable or :auto."
+  [mode]
+  (case mode :enable true :disable false :auto (true? *use-color*)))
+
+(defn wc-open
+  "WithColor(OS, Color, Bold, BG, Mode)'s constructor: the colour changed when enabled. Returns whether it is, for
+  wc-close (the destructor's resetColor)."
+  ([os color] (wc-open os color false false :auto))
+  ([os color bold] (wc-open os color bold false :auto))
+  ([os color bold bg mode]
+   (let [en (colors-enabled? mode)]
+     (when en (change-color! os color bold bg))
+     en)))
+
+(defn wc-close [os en] (when en (reset-color! os)) os)
+
+(defmacro with-color
+  "WithColor(os, color, bold, bg, mode) << ...: body writes, then the colour is reset."
+  [[os & args] & body]
+  `(let [os# ~os en# (wc-open os# ~@args)] ~@body (wc-close os# en#)))
+
+(defn- wc-highlight
+  "WithColor(OS, HighlightColor, Mode): Error red bold, Warning magenta bold, Note black bold, Remark blue bold."
+  [os kind disable-colors]
+  (let [mode (if disable-colors :disable :auto)
+        en (colors-enabled? mode)]
+    (when en
+      (case kind
+        :error (change-color! os RED true false)
+        :warning (change-color! os MAGENTA true false)
+        :note (change-color! os BLACK true false)
+        :remark (change-color! os BLUE true false)))
+    en))
+
+(defn wc-label
+  "WithColor::error(OS, \"\", DisableColors) << ... and its siblings: \"error: \" (or warning, note, remark) in its
+  colour, reset at once (the temporary dies before the message)."
+  [os kind disable-colors]
+  (let [en (wc-highlight os kind disable-colors)]
+    (w os (case kind :error "error: " :warning "warning: " :note "note: " :remark "remark: "))
+    (wc-close os en)))
+
+;; ---------------------------------------------------------------------------------------------
+;; StringExtras: isPrint, write_escaped, edit_distance
+
+(defn print-char? [^long c] (and (>= c 0x20) (<= c 0x7e)))
+
+(defn write-escaped
+  "raw_ostream::write_escaped(Str, UseHexEscapes=false)."
+  [os ^String s]
+  (dotimes [i (.length s)]
+    (let [c (int (.charAt s i))]
+      (case c
+        92 (w os "\\\\")
+        9 (w os "\\t")
+        10 (w os "\\n")
+        34 (w os "\\\"")
+        (if (print-char? c)
+          (w os (char c))
+          (w os (str "\\" (bit-and (bit-shift-right c 6) 7) (bit-and (bit-shift-right c 3) 7) (bit-and c 7)))))))
+  os)
+
+(defn- levenshtein-bits
+  "The Levenshtein distance of from and to (insertions, deletions, replacements: edit_distance.h's dynamic programming with
+  AllowReplacements and no maximum), by Myers' bit-vector algorithm in Hyyro's blocks of 64 rows (Myers 1999, \"A fast
+  bit-vector algorithm for approximate string matching based on dynamic programming\"; Hyyro 2003, the global distance with
+  the boundary row D[0][j] = j): the same number, the rows of `from` 64 to a word. Chars below 256 (byte strings)."
+  ^long [^String from ^String to]
+  (let [m (.length from) n (.length to)
+        nw (quot (+ m 63) 64)
+        peq (long-array (* 256 nw))
+        vp (long-array nw) vn (long-array nw)
+        last-bit (bit-shift-left 1 (bit-and (dec m) 63))]
+    (dotimes [i m]
+      (let [k (+ (* (int (.charAt from i)) nw) (quot i 64))]
+        (aset peq k (bit-or (aget peq k) (bit-shift-left 1 (bit-and i 63))))))
+    (java.util.Arrays/fill vp -1)
+    (loop [j 0 score m]
+      (if (>= j n)
+        score
+        (let [base (* (int (.charAt to j)) nw)
+              score (loop [w 0 hin 1 score score]
+                      (if (>= w nw)
+                        score
+                        (let [pv (aget vp w) mv (aget vn w)
+                              hneg (if (== hin -1) 1 0)
+                              eq0 (aget peq (+ base w))
+                              xv (bit-or eq0 mv)
+                              eq (bit-or eq0 hneg)
+                              xh (bit-or (bit-xor (unchecked-add (bit-and eq pv) pv) pv) eq)
+                              ph (bit-or mv (bit-not (bit-or xh pv)))
+                              mh (bit-and pv xh)
+                              lastw (== w (dec nw))
+                              mask (if lastw last-bit Long/MIN_VALUE)
+                              hout (long (cond (not (zero? (bit-and ph mask))) 1 (not (zero? (bit-and mh mask))) -1 :else 0))
+                              ph (bit-or (bit-shift-left ph 1) (if (== hin 1) 1 0))
+                              mh (bit-or (bit-shift-left mh 1) hneg)]
+                          (aset vp w (bit-or mh (bit-not (bit-or xv ph))))
+                          (aset vn w (bit-and ph xv))
+                          (recur (inc w) hout (long (if lastw (+ score hout) score))))))]
+          (recur (inc j) (long score)))))))
+
+(defn- byte-string? [^String s] (loop [i 0] (cond (>= i (.length s)) true (> (int (.charAt s i)) 255) false :else (recur (inc i)))))
+
+(declare edit-distance-dp)
+
+(defn edit-distance
+  "ComputeEditDistance(FromArray, ToArray, AllowReplacements, MaxEditDistance) of llvm/ADT/edit_distance.h; with
+  replacements and no maximum (printFuzzyMatch's case) by the bit-vector algorithm, the same distance."
+  ^long [^String from ^String to allow-replacements ^long max-edit]
+  (cond
+    (and allow-replacements (zero? max-edit) (pos? (.length from)) (byte-string? from) (byte-string? to)) (levenshtein-bits from to)
+    :else (edit-distance-dp from to allow-replacements max-edit)))
+
+(defn- edit-distance-dp
+  "edit_distance.h's dynamic programming, row by row."
+  ^long [^String from ^String to allow-replacements ^long max-edit]
+  (let [m (.length from) n (.length to)
+        row (long-array (inc n))]
+    (dotimes [i (inc n)] (aset row i i))
+    (if (and (pos? max-edit) (> (Math/abs (- m n)) max-edit))
+      (inc max-edit)
+    (loop [y 1]
+      (if (> y m)
+        (aget row n)
+        (let [_ (aset row 0 y)
+              best (loop [x 1 previous (dec y) best (aget row 0)]
+                     (if (> x n)
+                       best
+                       (let [old (aget row x)
+                             v (if allow-replacements
+                                 (min (+ previous (if (== (int (.charAt from (dec y))) (int (.charAt to (dec x)))) 0 1))
+                                      (inc (min (aget row (dec x)) (aget row x))))
+                                 (if (== (int (.charAt from (dec y))) (int (.charAt to (dec x))))
+                                   previous
+                                   (inc (min (aget row (dec x)) (aget row x)))))]
+                         (aset row x v)
+                         (recur (inc x) old (min best v)))))]
+          (if (and (pos? max-edit) (> best max-edit))
+            (inc max-edit)
+            (recur (inc y)))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; SourceMgr
+
+(deftype Buf [^String name ^String text ^long base ^objects nl]
+  Object
+  (toString [_] name))
+
+(defn buf-newlines
+  "The buffer's offset cache: the offsets of its newlines."
+  ^ints [^Buf b]
+  (or (aget ^objects (.-nl b) 0)
+      (let [^String t (.-text b) n (.length t)
+            a (java.util.ArrayList.)]
+        (loop [i 0] (let [j (.indexOf t "\n" (int i))] (when (>= j 0) (.add a (Integer/valueOf j)) (recur (inc j)))))
+        (let [r (int-array (.size a))]
+          (dotimes [i (.size a)] (aset r i (.intValue ^Integer (.get a i))))
+          (aset ^objects (.-nl b) 0 r)
+          r))))
+
+(deftype SM [^ArrayList bufs ^longs next-base])
+
+(defn source-mgr ^SM [] (SM. (ArrayList.) (doto (long-array 1) (aset 0 1))))
+
+(defn add-buffer!
+  "SourceMgr::AddNewSourceBuffer: the buffer's id (one-origin) and its base address."
+  [^SM sm ^String name ^String text]
+  (let [base (aget ^longs (.-next-base sm) 0)
+        b (Buf. name text base (object-array 1))]
+    (aset ^longs (.-next-base sm) 0 (+ base (.length text) 1))
+    (.add ^ArrayList (.-bufs sm) b)
+    b))
+
+(defn buffer ^Buf [^SM sm ^long id] (.get ^ArrayList (.-bufs sm) (int (dec id))))
+
+(defn find-buffer
+  "FindBufferContainingLoc: the id of the buffer whose [start, end] holds loc, or 0."
+  ^long [^SM sm ^long loc]
+  (let [^ArrayList bs (.-bufs sm) n (.size bs)]
+    (loop [i 0]
+      (if (== i n)
+        0
+        (let [^Buf b (.get bs i) base (.-base b)]
+          (if (and (>= loc base) (<= loc (+ base (.length ^String (.-text b)))))
+            (inc i)
+            (recur (inc i))))))))
+
+(defn- lower-bound ^long [^ints a ^long v]
+  (loop [lo 0 hi (alength a)]
+    (if (< lo hi)
+      (let [mid (unsigned-bit-shift-right (+ lo hi) 1)]
+        (if (< (aget a mid) v) (recur (inc mid) hi) (recur lo mid)))
+      lo)))
+
+(defn line-and-column
+  "SourceMgr::getLineAndColumn: [line col], one-origin; lines are counted by '\\n' alone."
+  ([^SM sm ^long loc] (line-and-column sm loc (find-buffer sm loc)))
+  ([^SM sm ^long loc ^long id]
+   (let [b (buffer sm id) off (- loc (.-base b)) nl (buf-newlines b)
+         i (lower-bound nl off)
+         ls (if (zero? i) 0 (inc (aget nl (dec i))))]
+     [(inc i) (inc (- off ls))])))
+
+(defrecord Diag [^String filename ^long line ^long col kind ^String msg ^String linestr ranges])
+
+(defn get-message
+  "SourceMgr::GetMessage(Loc, Kind, Msg, Ranges): an SMDiagnostic. The line runs between '\\n' or '\\r' on either side;
+  ranges are clipped to it and made column pairs."
+  ([sm loc kind msg] (get-message sm loc kind msg nil))
+  ([^SM sm ^long loc kind ^String msg ranges]
+   (if (zero? loc)
+     (Diag. "<unknown>" 0 -1 kind msg "" [])
+     (let [id (find-buffer sm loc)
+           b (buffer sm id) ^String t (.-text b) base (.-base b)
+           off (- loc base) n (.length t)
+           ls (loop [p off] (if (and (> p 0) (let [c (.charAt t (dec p))] (and (not= c \newline) (not= c \return))))
+                              (recur (dec p)) p))
+           le (loop [p off] (if (and (< p n) (let [c (.charAt t p)] (and (not= c \newline) (not= c \return))))
+                              (recur (inc p)) p))
+           cols (vec (for [[rs re] ranges
+                           :when (and rs (not (zero? (long rs))) (not (zero? (long re))))
+                           :let [rs (- (long rs) base) re (- (long re) base)]
+                           :when (not (or (> rs le) (< re ls)))
+                           :let [rs (max rs ls) re (min re le)]]
+                       [(- rs ls) (- re ls)]))
+           [line col] (line-and-column sm loc id)]
+       (Diag. (.-name b) line (dec (long col)) kind msg (.substring t (int ls) (int le)) cols)))))
+
+(defn- print-source-line [os ^String line]
+  (let [n (.length line)]
+    (loop [i 0 out-col 0]
+      (when (< i n)
+        (let [nt (.indexOf line "\t" (int i))]
+          (if (neg? nt)
+            (w os (.substring line (int i)))
+            (do (w os (.substring line (int i) (int nt)))
+                (let [out-col (long (loop [oc (+ out-col (- nt i))]
+                                (w os \space)
+                                (let [oc (inc oc)] (if (zero? (rem oc 8)) oc (recur oc)))))]
+                  (recur (inc nt) out-col))))))))
+  (w os \newline))
+
+(defn print-diag
+  "SMDiagnostic::print(nullptr, OS, ShowColors): location, kind label, message, then the source line and its caret line
+  (ranges as '~'), tabs expanded to 8 columns; a line with a byte above 0x7f gets no caret line."
+  ([os d] (print-diag os d true))
+  ([os ^Diag d show-colors]
+   (let [mode (if show-colors :auto :disable)
+         filename (.-filename d) line (.-line d) col (.-col d)]
+     (with-color [os SAVEDCOLOR true false mode]
+       (when-not (empty? filename)
+         (w os (if (= filename "-") "<stdin>" filename))
+         (when (not= line -1)
+           (w os \:) (w os line)
+           (when (not= col -1) (w os \:) (w os (inc col))))
+         (w os ": ")))
+     (wc-label os (.-kind d) (not show-colors))
+     (with-color [os SAVEDCOLOR true false mode] (w os (.-msg d)) (w os \newline))
+     (when-not (or (== line -1) (== col -1))
+       (let [^String ls (.-linestr d) n (.length ls)]
+         (if (some #(> (int %) 0x7f) ls)
+           (print-source-line os ls)
+           (let [caret (char-array (inc n) \space)]
+             (doseq [[a b] (.-ranges d)]
+               (java.util.Arrays/fill caret (int a) (int (min (long b) (inc n))) \~))
+             (if (<= col n) (aset caret col \^) (aset caret n \^))
+             (let [cs (.replaceAll (String. caret) " +$" "")]
+               (print-source-line os ls)
+               (with-color [os GREEN true false mode]
+                 (loop [i 0 out-col 0]
+                   (when (< i (.length cs))
+                     (if (or (>= i n) (not= (.charAt ls i) \tab))
+                       (do (w os (.charAt cs i)) (recur (inc i) (inc out-col)))
+                       (let [oc (long (loop [oc out-col]
+                                        (w os (.charAt cs i))
+                                        (let [oc (inc oc)] (if (zero? (rem oc 8)) oc (recur oc)))))]
+                         (recur (inc i) oc)))))
+                 (w os \newline))))))))
+   os))
+
+(defn print-message
+  "SourceMgr::PrintMessage(Loc, Kind, Msg, Ranges) to os (errs())."
+  ([os sm loc kind msg] (print-message os sm loc kind msg nil))
+  ([os sm loc kind msg ranges] (print-diag os (get-message sm loc kind msg ranges) true)))
+
+;; ---------------------------------------------------------------------------------------------
+;; llvm::Error, as FileCheck uses it: a list of error infos (joinErrors makes an ErrorList)
+
+(deftype Err [infos])
+
+(defn err? [x] (instance? Err x))
+(defn err ^Err [info] (Err. [info]))
+(defn err-infos [^Err e] (.-infos e))
+
+(defn join-errors
+  "joinErrors(E1, E2), either possibly nil (success)."
+  [a b]
+  (cond (nil? a) b (nil? b) a :else (Err. (into (vec (err-infos a)) (err-infos b)))))
+
+(defn diag-error
+  "ErrorDiagnostic::get(SM, Loc, Msg, Range)."
+  ([sm loc msg] (diag-error sm loc msg nil))
+  ([sm loc msg range] (err {:kind :diag :diag (get-message sm loc :error msg) :range range})))
+
+(defn log-info
+  "ErrorInfoBase::log for each kind FileCheck makes."
+  [os info]
+  (case (:kind info)
+    :diag (print-diag os (:diag info) true)
+    :undef (w os (str "undefined variable: " (:name info)))
+    :overflow (w os "overflow error")
+    :not-found (w os "String not found in input")
+    :reported (w os "error previously reported")
+    :string (w os (:msg info)))
+  os)
+
+(defn info-message ^String [info]
+  (let [os (ostream false)] (log-info os info) (os-str os)))
+
+(defn log-all-unhandled-errors
+  "logAllUnhandledErrors(E, OS): each error's log, then a newline."
+  [os e]
+  (when e (doseq [i (err-infos e)] (log-info os i) (w os \newline)))
+  os)

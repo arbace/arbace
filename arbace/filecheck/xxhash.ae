@@ -1,0 +1,179 @@
+(ns arbace.filecheck.xxhash
+  "llvm::xxh3_64bits (llvm-project 23.1.5's llvm/lib/Support/xxhash.cpp, XXH3 64 with the default secret and seed 0, its
+  scalar path) and the iteration order of an llvm::StringMap (llvm/lib/Support/StringMap.cpp: the low 32 bits of xxh3 as the
+  hash, linear probing from hash & (buckets - 1), 16 buckets first, doubled when more than three quarters full), the order
+  FileCheck prints a pattern's numeric variables in (doc/mlir/FILECHECK.md, DECISION 3). Apache-2.0 WITH LLVM-exception,
+  LICENSE.md.")
+
+(set! *warn-on-reflection* true)
+
+(def ^:private ^bytes secret
+  (byte-array
+    (map unchecked-byte
+         [0xb8 0xfe 0x6c 0x39 0x23 0xa4 0x4b 0xbe 0x7c 0x01 0x81 0x2c 0xf7 0x21 0xad 0x1c
+          0xde 0xd4 0x6d 0xe9 0x83 0x90 0x97 0xdb 0x72 0x40 0xa4 0xa4 0xb7 0xb3 0x67 0x1f
+          0xcb 0x79 0xe6 0x4e 0xcc 0xc0 0xe5 0x78 0x82 0x5a 0xd0 0x7d 0xcc 0xff 0x72 0x21
+          0xb8 0x08 0x46 0x74 0xf7 0x43 0x24 0x8e 0xe0 0x35 0x90 0xe6 0x81 0x3a 0x26 0x4c
+          0x3c 0x28 0x52 0xbb 0x91 0xc3 0x00 0xcb 0x88 0xd0 0x65 0x8b 0x1b 0x53 0x2e 0xa3
+          0x71 0x64 0x48 0x97 0xa2 0x0d 0xf9 0x4e 0x38 0x19 0xef 0x46 0xa9 0xde 0xac 0xd8
+          0xa8 0xfa 0x76 0x3f 0xe3 0x9c 0x34 0x3f 0xf9 0xdc 0xbb 0xc7 0xc7 0x0b 0x4f 0x1d
+          0x8a 0x51 0xe0 0x4b 0xcd 0xb4 0x59 0x31 0xc8 0x9f 0x7e 0xc9 0xd9 0x78 0x73 0x64
+          0xea 0xc5 0xac 0x83 0x34 0xd3 0xeb 0xc3 0xc5 0x81 0xa0 0xff 0xfa 0x13 0x63 0xeb
+          0x17 0x0d 0xdd 0x51 0xb7 0xf0 0xda 0x49 0xd3 0x16 0x55 0x26 0x29 0xd4 0x68 0x9e
+          0x2b 0x16 0xbe 0x58 0x7d 0x47 0xa1 0xfc 0x8f 0xf8 0xb8 0xd1 0x7a 0xd0 0x31 0xce
+          0x45 0xcb 0x3a 0x8f 0x95 0x16 0x04 0x28 0xaf 0xd7 0xfb 0xca 0xbb 0x4b 0x40 0x7e])))
+
+(def ^:private ^:const PRIME32-1 0x9E3779B1)
+(def ^:private ^:const PRIME32-2 0x85EBCA77)
+(def ^:private ^:const PRIME32-3 0xC2B2AE3D)
+(def ^:private PRIME64-1 (unchecked-long 11400714785074694791N))
+(def ^:private PRIME64-2 (unchecked-long 14029467366897019727N))
+(def ^:private PRIME64-3 (unchecked-long 1609587929392839161N))
+(def ^:private PRIME64-4 (unchecked-long 9650029242287828579N))
+(def ^:private PRIME64-5 (unchecked-long 2870177450012600261N))
+(def ^:private PRIME-MX1 (unchecked-long 0x165667919E3779F9N))
+(def ^:private PRIME-MX2 (unchecked-long 0x9FB21C651E98DF25N))
+
+(defn- u8 ^long [^bytes b ^long i] (bit-and (long (aget b i)) 0xff))
+(defn- r32 ^long [^bytes b ^long i]
+  (bit-or (u8 b i) (bit-shift-left (u8 b (+ i 1)) 8) (bit-shift-left (u8 b (+ i 2)) 16) (bit-shift-left (u8 b (+ i 3)) 24)))
+(defn- r64 ^long [^bytes b ^long i] (bit-or (r32 b i) (bit-shift-left (r32 b (+ i 4)) 32)))
+(defn- ushr ^long [^long x ^long n] (unsigned-bit-shift-right x n))
+(defn- rotl ^long [^long x ^long r] (bit-or (bit-shift-left x r) (ushr x (- 64 r))))
+(defn- mul ^long [^long a ^long b] (unchecked-multiply a b))
+(defn- add ^long [^long a ^long b] (unchecked-add a b))
+
+(defn- mul128-fold64
+  "XXH3_mul128_fold64: the 128-bit product's halves xored, by the 32-bit cross products of its portable branch."
+  ^long [^long lhs ^long rhs]
+  (let [m32 0xFFFFFFFF
+        lo-lo (mul (bit-and lhs m32) (bit-and rhs m32))
+        hi-lo (mul (ushr lhs 32) (bit-and rhs m32))
+        lo-hi (mul (bit-and lhs m32) (ushr rhs 32))
+        hi-hi (mul (ushr lhs 32) (ushr rhs 32))
+        cross (add (add (ushr lo-lo 32) (bit-and hi-lo m32)) lo-hi)
+        upper (add (add (ushr hi-lo 32) (ushr cross 32)) hi-hi)
+        lower (bit-or (bit-shift-left cross 32) (bit-and lo-lo m32))]
+    (bit-xor upper lower)))
+
+(defn- xxh64-avalanche ^long [^long h]
+  (let [h (bit-xor h (ushr h 33)) h (mul h PRIME64-2) h (bit-xor h (ushr h 29)) h (mul h PRIME64-3)]
+    (bit-xor h (ushr h 32))))
+
+(defn- xxh3-avalanche ^long [^long h]
+  (let [h (bit-xor h (ushr h 37)) h (mul h PRIME-MX1)] (bit-xor h (ushr h 32))))
+
+(defn- bswap32 ^long [^long x] (bit-and (long (Integer/reverseBytes (unchecked-int x))) 0xFFFFFFFF))
+
+(defn- len-1to3 ^long [^bytes in ^long len]
+  (let [c1 (u8 in 0) c2 (u8 in (bit-shift-right len 1)) c3 (u8 in (dec len))
+        combined (bit-and (bit-or (bit-shift-left c1 16) (bit-shift-left c2 24) c3 (bit-shift-left len 8)) 0xFFFFFFFF)
+        bitflip (bit-xor (r32 secret 0) (r32 secret 4))]
+    (xxh64-avalanche (bit-xor combined bitflip))))
+
+(defn- len-4to8 ^long [^bytes in ^long len]
+  (let [input1 (r32 in 0) input2 (r32 in (- len 4))
+        acc (bit-xor (r64 secret 8) (r64 secret 16))
+        acc (bit-xor acc (bit-or input2 (bit-shift-left input1 32)))
+        acc (bit-xor acc (rotl acc 49) (rotl acc 24))
+        acc (mul acc PRIME-MX2)
+        acc (bit-xor acc (add (ushr acc 35) len))
+        acc (mul acc PRIME-MX2)]
+    (bit-xor acc (ushr acc 28))))
+
+(defn- len-9to16 ^long [^bytes in ^long len]
+  (let [lo (bit-xor (bit-xor (r64 secret 24) (r64 secret 32)) (r64 in 0))
+        hi (bit-xor (bit-xor (r64 secret 40) (r64 secret 48)) (r64 in (- len 8)))
+        acc (add (add (add len (Long/reverseBytes lo)) hi) (mul128-fold64 lo hi))]
+    (xxh3-avalanche acc)))
+
+(defn- mix16 ^long [^bytes in ^long i ^long s]
+  (mul128-fold64 (bit-xor (r64 secret s) (r64 in i)) (bit-xor (r64 secret (+ s 8)) (r64 in (+ i 8)))))
+
+(defn- len-17to128 ^long [^bytes in ^long len]
+  (let [acc (add (mul len PRIME64-1) (mix16 in 0 0))
+        end (mix16 in (- len 16) 16)
+        [acc end] (if (> len 32)
+                    (let [acc (add acc (mix16 in 16 32)) end (add end (mix16 in (- len 32) 48))]
+                      (if (> len 64)
+                        (let [acc (add acc (mix16 in 32 64)) end (add end (mix16 in (- len 48) 80))]
+                          (if (> len 96)
+                            [(add acc (mix16 in 48 96)) (add end (mix16 in (- len 64) 112))]
+                            [acc end]))
+                        [acc end]))
+                    [acc end])]
+    (xxh3-avalanche (add (long acc) (long end)))))
+
+(defn- len-129to240 ^long [^bytes in ^long len]
+  (let [rounds (quot len 16)
+        acc (loop [i 0 acc (mul len PRIME64-1)] (if (< i 8) (recur (inc i) (add acc (mix16 in (* 16 i) (* 16 i)))) acc))
+        acc (xxh3-avalanche acc)
+        acc (loop [i 8 acc acc] (if (< i rounds) (recur (inc i) (add acc (mix16 in (* 16 i) (+ (* 16 (- i 8)) 3)))) acc))
+        acc (add acc (mix16 in (- len 16) (- 136 17)))]
+    (xxh3-avalanche acc)))
+
+(defn- accumulate-512! [^longs acc ^bytes in ^long ii ^long si]
+  (dotimes [i 8]
+    (let [v (r64 in (+ ii (* 8 i))) k (bit-xor v (r64 secret (+ si (* 8 i))))
+          j (bit-xor i 1)]
+      (aset acc j (add (aget acc j) v))
+      (aset acc i (add (aget acc i) (mul (bit-and k 0xFFFFFFFF) (ushr k 32)))))))
+
+(defn- scramble! [^longs acc ^long si]
+  (dotimes [i 8]
+    (let [a (aget acc i) a (bit-xor a (ushr a 47)) a (bit-xor a (r64 secret (+ si (* 8 i))))]
+      (aset acc i (mul a PRIME32-1)))))
+
+(defn- hash-long ^long [^bytes in ^long len]
+  (let [ssize 192 stripes-per-block (quot (- ssize 64) 8) block-len (* 64 stripes-per-block)
+        nb-blocks (quot (dec len) block-len)
+        acc (long-array [PRIME32-3 PRIME64-1 PRIME64-2 PRIME64-3 PRIME64-4 PRIME32-2 PRIME64-5 PRIME32-1])]
+    (dotimes [n nb-blocks]
+      (dotimes [s stripes-per-block] (accumulate-512! acc in (+ (* n block-len) (* s 64)) (* s 8)))
+      (scramble! acc (- ssize 64)))
+    (let [nb-stripes (quot (- (dec len) (* block-len nb-blocks)) 64)]
+      (dotimes [s nb-stripes] (accumulate-512! acc in (+ (* nb-blocks block-len) (* s 64)) (* s 8))))
+    (accumulate-512! acc in (- len 64) (- ssize 64 7))
+    (loop [i 0 r (mul len PRIME64-1)]
+      (if (< i 4)
+        (recur (inc i) (add r (mul128-fold64 (bit-xor (aget acc (* 2 i)) (r64 secret (+ 11 (* 16 i))))
+                                             (bit-xor (aget acc (inc (* 2 i))) (r64 secret (+ 11 (* 16 i) 8))))))
+        (xxh3-avalanche r)))))
+
+(defn xxh3-64
+  "llvm::xxh3_64bits of the bytes."
+  ^long [^bytes in]
+  (let [len (alength in)]
+    (cond
+      (> len 240) (hash-long in len)
+      (> len 128) (len-129to240 in len)
+      (> len 16) (len-17to128 in len)
+      (> len 8) (len-9to16 in len)
+      (>= len 4) (len-4to8 in len)
+      (pos? len) (len-1to3 in len)
+      :else (xxh64-avalanche (bit-xor (r64 secret 56) (r64 secret 64))))))
+
+(defn string-hash
+  "StringMapImpl::hash: xxh3_64bits truncated to 32 bits, of a byte string (one char per byte)."
+  ^long [^String key]
+  (bit-and (xxh3-64 (.getBytes key java.nio.charset.StandardCharsets/ISO_8859_1)) 0xFFFFFFFF))
+
+(defn string-map-order
+  "The order an llvm::StringMap iterates the keys inserted in this order (distinct keys, none removed): its buckets in order."
+  [keys]
+  (loop [ks (seq keys) ^objects table (object-array 16) ^longs hashes (long-array 16) n 0]
+    (if-not ks
+      (vec (remove nil? table))
+      (let [k (first ks) h (string-hash k) nb (alength table)
+            b (loop [b (bit-and h (dec nb))] (if (nil? (aget table b)) b (recur (bit-and (inc b) (dec nb)))))]
+        (aset table b k) (aset hashes b h)
+        (let [n (inc n)]
+          (if (> (* n 4) (* nb 3))
+            (let [nn (* nb 2) t2 (object-array nn) h2 (long-array nn)]
+              (dotimes [i nb]
+                (when-let [x (aget table i)]
+                  (let [hh (aget hashes i)
+                        b (loop [b (bit-and hh (dec nn))] (if (nil? (aget t2 b)) b (recur (bit-and (inc b) (dec nn)))))]
+                    (aset t2 b x) (aset h2 b hh))))
+              (recur (next ks) t2 h2 n))
+            (recur (next ks) table hashes n)))))))
