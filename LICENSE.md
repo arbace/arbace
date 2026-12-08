@@ -2379,6 +2379,21 @@ covers what.
   `mlir/test/Target/LLVMIR`'s file names and FileCheck's messages over their CHECK lines: these three are under the Apache License
   2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/translate_check.ae`,
   `bin/lib/repr-mlir/translate.bash` and `test/mlir/translate-fold.{mlir,ll}` (written by hand) are Arbace's own.
+- `arbace/mlir/llvm/{vcix,nvvm,gpu,omp,ptr}.ae` (`arbace.mlir.llvm.vcix`, `.nvvm`, `.gpu`, `.omp`, `.ptr`: the other dialects'
+  translations to LLVM IR, MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q3: the other dialects"; queue 633, track Q3): ports of the
+  LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/VCIX/VCIXToLLVMIRTranslation.cpp` and the `llvmBuilder`s of
+  `mlir/include/mlir/Dialect/LLVMIR/VCIXOps.td`; `mlir/lib/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.cpp`, the
+  `llvmBuilder`s of `mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td`, `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp`
+  (`getIntrinsicIDAndArgs`, `inferOperandMMAType`, the tcgen05 and TMA tables) and `NVVMIntrinsicUtils.cpp` (the ImmArgPrinters);
+  `mlir/lib/Target/LLVMIR/Dialect/GPU/GPUToLLVMIRTranslation.cpp` and `SelectObjectAttr.cpp`;
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (`amendOperation`, `convertFlagsAttr`,
+  `convertDeclareTargetAttr` on functions) with `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (`createGlobalFlag`);
+  `mlir/lib/Target/LLVMIR/Dialect/Ptr/PtrToLLVMIRTranslation.cpp`; `mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp`'s module flag
+  and intrinsic integer attributes; `ModuleTranslation.cpp`'s `convertDialectAttributes` over globals and the module's ops,
+  `llvm/lib/Transforms/Utils/ModuleUtils.cpp` (`appendToGlobalArray`), `llvm/lib/IR/Module.cpp` (`addModuleFlag`,
+  `getOrInsertFunction`), `llvm/lib/Analysis/ConstantFolding.cpp`'s `ConstantFoldCastOperand` and `llvm/lib/IR/Instructions.cpp`'s
+  `isEliminableCastPair` (in `arbace/mlir/llvm/ir.ae`); no code copied.
 - `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
   `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:
