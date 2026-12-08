@@ -790,7 +790,8 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the printer (`q`): an AsmPrinter over the section's items [depth text]
 
-;; q: [items current-text frames(op depth) default-dialects flags cursor aliases mode]
+;; q: [items current-text frames(op depth index) default-dialects flags ids aliases mode]; ids the section's ops (by identity) to
+;; their pre-order index, the index of their flag
 (defn new-printer
   "A printer of a section's items. `flags` the string of the ops' forms in pre-order, as mode :full records it (c read
   custom, g generic, i not written); `mode` :full (each op as it was written: an op not written never, a written terminator
@@ -801,7 +802,7 @@
   ([flags aliases mode]
    (let [q (object-array 8)]
      (aset q 0 (ArrayList.)) (aset q 1 (StringBuilder.)) (aset q 2 (ArrayList.))
-     (aset q 3 (doto (ArrayList.) (.add "builtin"))) (aset q 4 (or flags "")) (aset q 5 (long-array 1)) (aset q 6 aliases)
+     (aset q 3 (doto (ArrayList.) (.add "builtin"))) (aset q 4 (or flags "")) (aset q 5 (java.util.IdentityHashMap.)) (aset q 6 aliases)
      (aset q 7 mode)
      q)))
 
@@ -937,7 +938,7 @@
    (print-optional-attr-dict q attrs)
    (print-optional-location-specifier q lc)))
 
-(declare print-op next-flag count-ops)
+(declare print-op count-ops)
 
 (defn- terminator? [op] (and (seq? op) (= 'op (first op)) (op-has-trait? (op-name op) "::mlir::OpTrait::IsTerminator")))
 
@@ -957,8 +958,7 @@
           (.add (q-items q) [depth (pr/label-str (pr/entry-label-block r blk))]))
         (let [elide (and (not full?) (zero? j) (not print-block-terminators) (seq ops) (terminator? (last ops)))
               shown (if elide (butlast ops) ops)]
-          (doseq [o shown] (print-op q o (inc depth)))
-          (when elide (dotimes [_ (count-ops (last ops))] (next-flag q))))))))
+          (doseq [o shown] (print-op q o (inc depth))))))))
 
 (defn print-region
   ";; IR/AsmPrinter.cpp: OperationPrinter::printRegion: `{`, the blocks (the default dialect of the region's op pushed), `}`;
@@ -983,10 +983,24 @@
           (when-let [def (op-def nm)]
             (when ((or (:can-print? eng) (:has-format? eng)) def) (fn [q op] ((:print eng) q op def))))))))
 
-(defn- next-flag ^Character [q]
-  (let [^String fl (q-flags q) ^longs c (aget ^objects q 5) i (aget c 0)]
-    (aset c 0 (inc i))
-    (if (< i (.length fl)) (.charAt fl (int i)) \g)))
+(defn- op-index "The op's pre-order index in the section's forms, or -1 (an op a printer made)." ^long [q op]
+  (let [i (.get ^java.util.IdentityHashMap (aget ^objects q 5) op)] (if i (long i) -1)))
+
+(defn- flag-of
+  "How the op was written (mode :full's flags, by its pre-order index in the forms, whatever order a printer visits the ops
+  in: scf.index_switch prints its case regions before its default region, ODS's first): c, i or g; g for an op a printer made."
+  ^Character [q op]
+  (let [^String fl (q-flags q) i (op-index q op)]
+    (if (and (>= i 0) (< i (.length fl))) (.charAt fl (int i)) \g)))
+
+(defn- index-ops!
+  "The section's ops by identity to their pre-order index (op-flags' order)."
+  [q forms]
+  (let [^java.util.IdentityHashMap ids (aget ^objects q 5) n (long-array 1)
+        walk (fn walk [op]
+               (.put ids op (Long/valueOf (aget n 0))) (aset n 0 (inc (aget n 0)))
+               (doseq [r (op-regions op) blk (rest r) o (drop 3 blk)] (walk o)))]
+    (doseq [x forms :when (= 'op (first x))] (walk x))))
 
 (defn- results-prefix ^String [op] (let [rs (op-results op)] (if (seq rs) (str (apply str (interpose ", " (map pr/ssa-str rs))) " = ") "")))
 
@@ -1002,7 +1016,7 @@
     (if (nil? rs)
       (.add (q-items q) [depth (str (pr/head-str op o) (pr/tail-str o))])
       (do (.add (q-items q) [depth (str (pr/head-str op o) " ({")])
-          (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (aget ^longs (aget ^objects q 5) 0))]))
+          (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
           (.add dd "")
           (doseq [[i r] (map-indexed vector rs)]
             (when (pos? i) (.add (q-items q) [depth "}, {"]))
@@ -1021,20 +1035,16 @@
   [q op ^long depth]
   (let [full? (q-full? q)
         nm (op-name op)
-        flag (next-flag q)
+        flag (flag-of q op)
         flag (if (and (= flag \i) (not full?)) (if (op-printer nm) \c \g) flag)]
     (case flag
-      \i (dotimes [_ (dec (count-ops op))] (next-flag q))
+      \i nil
       \c (let [printer (or (op-printer nm) (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
-               dd (q-dd q)
-               ^longs cur (aget ^objects q 5)
-               start (aget cur 0)]
-           (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf start)]))
+               dd (q-dd q)]
+           (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
            (print-string q (results-prefix op))
            (print-string q (short-name nm (.get dd (dec (.size dd)))))
            (printer q op)
-           ;; whatever the printer printed, the flags go on after the op's nested ops
-           (aset cur 0 (+ start (dec (long (count-ops op)))))
            (when-let [lc (op-loc op)] (print-string q (str " loc(" (pr/loc-str lc) ")")))
            (flush-item! q depth)
            (.remove (q-frames q) (int (dec (.size (q-frames q))))))
@@ -1045,9 +1055,10 @@
   with a short form that leaves its body out takes the short form in :full only when its body was not written."
   [q]
   (when (q-full? q)
-    (let [^objects f (q-frame q) op (aget f 0) start (long (aget f 2)) ^String fl (q-flags q)
-          n (dec (count-ops op))]
-      (boolean (some (fn [i] (let [i (long i)] (and (< i (.length fl)) (not= \i (.charAt fl (int i)))))) (range start (+ start n)))))))
+    (let [^objects f (q-frame q) op (aget f 0) start (inc (long (aget f 2))) ^String fl (q-flags q)
+          n (dec (long (count-ops op)))]
+      (and (pos? start)
+           (boolean (some (fn [i] (let [i (long i)] (and (< i (.length fl)) (not= \i (.charAt fl (int i)))))) (range start (+ start n))))))))
 
 (defn print-custom-or-generic-op
   ";; IR/AsmPrinter.cpp: OperationPrinter::printCustomOrGenericOp: an op printed inline, in the current item (vector.mask's
@@ -1060,17 +1071,16 @@
       (flush-item! q depth)
       (print-op q op (inc depth)))
   (let [nm (op-name op)
-        flag (next-flag q)
+        flag (flag-of q op)
         flag (if (and (= flag \i) (not (q-full? q))) (if (op-printer nm) \c \g) flag)
         ^objects f (q-frame q) depth (long (aget f 1))]
     (if (= flag \c)
       (let [printer (or (op-printer nm) (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
-            dd (q-dd q) ^longs cur (aget ^objects q 5) start (aget cur 0)]
-        (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf start)]))
+            dd (q-dd q)]
+        (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
         (print-string q (results-prefix op))
         (print-string q (short-name nm (.get dd (dec (.size dd)))))
         (printer q op)
-        (aset cur 0 (+ start (dec (long (count-ops op)))))
         (when-let [lc (op-loc op)] (print-string q (str " loc(" (pr/loc-str lc) ")")))
         (.remove (q-frames q) (int (dec (.size (q-frames q))))))
       (let [o (op-opts op)]
@@ -1093,6 +1103,7 @@
   ([forms flags] (section-items forms flags :full))
   ([forms flags mode]
    (let [q (new-printer flags (section-aliases forms) mode)]
+     (index-ops! q forms)
      (doseq [x forms] (top-items q x))
      (vec (q-items q)))))
 
