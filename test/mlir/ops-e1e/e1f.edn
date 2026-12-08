@@ -1,6 +1,16 @@
 ;; E1f (queue 633), the builtin types' and attributes' checks (:read), the defs' getChecked (:read), the port results
 ;; that name another op, notes and further errors (:result), the attributes' symbol uses and index's casts (:section). Each case a section of
-;; the pinned MLIR tests (llvmorg-23.1.5, mlir/test/...). Made by .tmp/e1/e1f-gen.py.
+;; the pinned MLIR tests (llvmorg-23.1.5, mlir/test/...).
+;; Derivation, to redo by hand from the pin: the label is GROUP FILE#N, FILE under mlir/test/ without its `Dialect/`, and
+;; FILE#N its section N counted from 0 as lit's -split-input-file cuts it (arbace.mlir.corpus.split/split-sections, the pin's
+;; splitAndProcessBuffer: from after one `// -----` marker to the next, so a section after the first starts with the marker
+;; line's newline). The expectation by kind: :read and :section, the `{{...}}` text of the section's first `expected-error`,
+;; verbatim (nil: a section with none); :read-more, the further errors, each the text of a later `expected-error` line or a
+;; part of it, in order; :result, a map written by hand from the section's `expected-*` lines: :message the whole diagnostic
+;; the pinned C++ emits at the first `expected-error` (containing its text; nil without one), :at the op on the line that
+;; line points to, :notes each `expected-note` as [OP TEXT] (OP the op on the line the note points to, nil for a note attached
+;; without a location of its own), :more the further errors, :remarks each `expected-remark` as [OP TEXT]. The controls are
+;; chosen by hand.
 {:cases
  [
   ["llvm LLVMIR/types-invalid.mlir#0"
@@ -248,7 +258,7 @@
    :read-more ["unable to parse elemwise op"]]
   ["result Func/invalid.mlir#1"
    "\n\nfunc.func private @return_i32_f32() -> (i32, f32)\n\nfunc.func @call() {\n  // expected-error @+3 {{op result type mismatch at index 0}}\n  // expected-note @+2 {{op result types: 'f32', 'i32'}}\n  // expected-note @+1 {{function result types: 'i32', 'f32'}}\n  %0:2 = call @return_i32_f32() : () -> (f32, i32)\n  return\n}\n\n"
-   :result {:message "'func.call' op result type mismatch at index 0" :notes ["      op result types: 'f32', 'i32'" "function result types: 'i32', 'f32'"]}]
+   :result {:message "'func.call' op result type mismatch at index 0" :notes [[nil "      op result types: 'f32', 'i32'"] [nil "function result types: 'i32', 'f32'"]]}]
   ["result Func/invalid.mlir#2"
    "\n\nfunc.func @resulterror() -> i32 {\n^bb42:\n  return    // expected-error {{'func.return' op has 0 operands, but enclosing function (@resulterror) returns 1}}\n}\n\n"
    :result {:message "'func.return' op has 0 operands, but enclosing function (@resulterror) returns 1" :at "func.return"}]
@@ -278,28 +288,28 @@
    :section "requires 'valid' unit attribute"]
   ["result SCF/invalid.mlir#9"
    "\n\nfunc.func @scf_for_incorrect_result_type(%arg0: index, %init: f32) {\n  // expected-error @below{{along control flow edge from parent to Operation scf.for: successor operand type #0 'f32' should match successor input type #0 'f64'}}\n  // expected-note @below{{region branch point}}\n  \"scf.for\"(%arg0, %arg0, %arg0, %init) (\n    {\n    ^bb0(%i0 : index, %iter: f32):\n      scf.yield %iter : f32\n    }\n  ) : (index, index, index, f32) -> (f64)\n  return\n}\n\n"
-   :result {:message "along control flow edge from parent to Operation scf.for: successor operand type #0 'f32' should match successor input type #0 'f64'" :notes ["region branch point"]}]
+   :result {:message "along control flow edge from parent to Operation scf.for: successor operand type #0 'f32' should match successor input type #0 'f64'" :notes [["scf.for" "region branch point"]]}]
   ["result SCF/invalid.mlir#24"
    "\n\nfunc.func @parallel_different_types_of_results_and_reduces(\n    %arg0 : index, %arg1: index, %arg2: index) {\n  %zero = arith.constant 0.0 : f32\n  %res = scf.parallel (%i0) = (%arg0) to (%arg1)\n                                       step (%arg2) init (%zero) -> f32 {\n    // expected-error@+1 {{expects type of 0-th reduction operand: 'index' to be the same as the 0-th result type: 'f32'}}\n    scf.reduce(%arg0 : index) {\n      ^bb0(%lhs: index, %rhs: index):\n        scf.reduce.return %lhs : index\n    }\n  }\n  return\n}\n\n"
    :result {:message "expects type of 0-th reduction operand: 'index' to be the same as the 0-th result type: 'f32'" :at "scf.reduce"}]
   ["result SCF/invalid.mlir#40"
    "\n\nfunc.func @parallel_invalid_yield(\n    %arg0: index, %arg1: index, %arg2: index) {\n  // expected-error@below {{expects body to terminate with 'scf.reduce'}}\n  scf.parallel (%i0) = (%arg0) to (%arg1) step (%arg2) {\n    %c0 = arith.constant 1.0 : f32\n    // expected-note@below {{terminator here}}\n    scf.yield %c0 : f32\n  }\n  return\n}\n\n"
-   :result {:message "expects body to terminate with 'scf.reduce'" :notes ["terminator here"]}]
+   :result {:message "expects body to terminate with 'scf.reduce'" :notes [["scf.yield" "terminator here"]]}]
   ["result SCF/invalid.mlir#53"
    "\n\nfunc.func @invalid_insert_dest(%in: tensor<100xf32>, %out: tensor<100xf32>) {\n  %c1 = arith.constant 1 : index\n  %num_threads = arith.constant 100 : index\n\n  %result = scf.forall (%thread_idx) in (%num_threads) shared_outs(%o = %out) -> (tensor<100xf32>) {\n      %1 = tensor.extract_slice %in[%thread_idx][1][1] : tensor<100xf32> to tensor<1xf32>\n      scf.forall.in_parallel {\n        // expected-error @+1 {{may only insert into an output block argument}}\n        tensor.parallel_insert_slice %1 into %out[%thread_idx][1][1] :\n          tensor<1xf32> into tensor<100xf32>\n      }\n  }\n  return\n}\n\n"
    :result {:message "may only insert into an output block argument" :at "tensor.parallel_insert_slice"}]
   ["result SCF/invalid.mlir#60"
    "\n\nfunc.func @switch_wrong_types(%arg0: index) {\n  // expected-error @below {{'scf.index_switch' op expected each region to return 0 values, but default region returns 1}}\n  scf.index_switch %arg0\n  default {\n    // expected-note @below {{see yield operation here}}\n    scf.yield %arg0 : index\n  }\n  return\n}\n\n"
-   :result {:message "'scf.index_switch' op expected each region to return 0 values, but default region returns 1" :notes ["see yield operation here"]}]
+   :result {:message "'scf.index_switch' op expected each region to return 0 values, but default region returns 1" :notes [["scf.yield" "see yield operation here"]]}]
   ["result SCF/invalid.mlir#61"
    "\n\nfunc.func @switch_wrong_types(%arg0: index, %arg1: i32) {\n  // expected-error @below {{'scf.index_switch' op expected result #0 of each region to be 'index'}}\n  scf.index_switch %arg0 -> index\n  case 0 {\n    // expected-note @below {{case region #0 returns 'i32' here}}\n    scf.yield %arg1 : i32\n  }\n  default {\n    scf.yield %arg0 : index\n  }\n  return\n}\n\n"
-   :result {:message "'scf.index_switch' op expected result #0 of each region to be 'index'" :notes ["case region #0 returns 'i32' here"]}]
+   :result {:message "'scf.index_switch' op expected result #0 of each region to be 'index'" :notes [["scf.yield" "case region #0 returns 'i32' here"]]}]
   ["result LLVMIR/invalid.mlir#44"
    "\n\nllvm.func @void_func_result(%arg0: i32) {\n  // expected-error@below {{expected no operands}}\n  // expected-note@above {{when returning from function}}\n  llvm.return %arg0: i32\n}\n\n"
-   :result {:message "expected no operands" :notes ["when returning from function"]}]
+   :result {:message "expected no operands" :notes [["llvm.func" "when returning from function"]]}]
   ["result LLVMIR/invalid.mlir#110"
    "\n\nllvm.func @foo(i32) -> i32\nllvm.func @__gxx_personality_v0(...) -> i32\n\nllvm.func @caller(%arg0: i32) -> i32 attributes { personality = @__gxx_personality_v0} {\n  %0 = llvm.mlir.constant(1 : i32) : i32\n  %1 = llvm.alloca %0 x !llvm.ptr : (i32) -> !llvm.ptr\n  // expected-note@+1 {{global addresses expected as operand to bitcast used in clauses for landingpad}}\n  %2 = llvm.bitcast %1 : !llvm.ptr to !llvm.ptr\n  %3 = llvm.invoke @foo(%0) to ^bb1 unwind ^bb2 : (i32) -> i32\n^bb1: // pred: ^bb0\n  llvm.return %0 : i32\n^bb2: // pred: ^bb0\n  // expected-error@+1 {{constant clauses expected}}\n  %5 = llvm.landingpad (catch %2 : !llvm.ptr) : !llvm.struct<(ptr, i32)>\n  llvm.return %0 : i32\n}\n\n"
-   :result {:message "constant clauses expected" :notes ["global addresses expected as operand to bitcast used in clauses for landingpad"]}]
+   :result {:message "constant clauses expected" :notes [["llvm.bitcast" "global addresses expected as operand to bitcast used in clauses for landingpad"]]}]
   ["result LLVMIR/invalid.mlir#147"
    "\n\nllvm.mlir.global internal @side_effecting_global() : !llvm.struct<(i8)> {\n  %0 = llvm.mlir.constant(1 : i64) : i64\n  // expected-error@below {{ops with side effects not allowed in global initializers}}\n  %1 = llvm.alloca %0 x !llvm.struct<(i8)> : (i64) -> !llvm.ptr\n  %2 = llvm.load %1 : !llvm.ptr -> !llvm.struct<(i8)>\n  llvm.return %2 : !llvm.struct<(i8)>\n}\n\n"
    :result {:message "ops with side effects not allowed in global initializers" :at "llvm.alloca"}]
@@ -326,37 +336,37 @@
    :section "cast incompatible"]
   ["result SCF/invalid.mlir#34"
    "\n\nfunc.func @std_if_incorrect_yield(%arg0: i1, %arg1: f32)\n{\n  // expected-error@+1 {{along control flow edge from Operation scf.yield to Operation scf.if: region branch point has 1 operands, but region successor needs 2 inputs}}\n  %x, %y = scf.if %arg0 -> (f32, f32) {\n    %0 = arith.addf %arg1, %arg1 : f32\n    // expected-note@+1 {{region branch point}}\n    scf.yield %0 : f32\n  } else {\n    %0 = arith.subf %arg1, %arg1 : f32\n    scf.yield %0, %0 : f32, f32\n  }\n  return\n}\n\n"
-   :result {:message "along control flow edge from Operation scf.yield to Operation scf.if: region branch point has 1 operands, but region successor needs 2 inputs" :notes ["region branch point"]}]
+   :result {:message "along control flow edge from Operation scf.yield to Operation scf.if: region branch point has 1 operands, but region successor needs 2 inputs" :notes [["scf.yield" "region branch point"]]}]
   ["result SCF/invalid.mlir#39"
    "\n\nfunc.func @std_for_operands_mismatch_4(%arg0 : index, %arg1 : index, %arg2 : index) {\n  %s0 = arith.constant 0.0 : f32\n  %t0 = arith.constant 1.0 : f32\n  // expected-error @below {{along control flow edge from Operation scf.yield to Region #0: successor operand type #1 'i32' should match successor input type #1 'f32'}}\n  %result1:2 = scf.for %i0 = %arg0 to %arg1 step %arg2\n                    iter_args(%si = %s0, %ti = %t0) -> (f32, f32) {\n    %sn = arith.addf %si, %si : f32\n    %ic = arith.constant 1 : i32\n    // expected-note @below {{region branch point}}\n    scf.yield %sn, %ic : f32, i32\n  }\n  return\n}\n\n"
-   :result {:message "along control flow edge from Operation scf.yield to Region #0: successor operand type #1 'i32' should match successor input type #1 'f32'" :notes ["region branch point"]}]
+   :result {:message "along control flow edge from Operation scf.yield to Region #0: successor operand type #1 'i32' should match successor input type #1 'f32'" :notes [["scf.yield" "region branch point"]]}]
   ["result SCF/invalid.mlir#43"
    "\n\nfunc.func @while_bad_terminator() {\n  // expected-error@+1 {{expects the 'before' region to terminate with 'scf.condition'}}\n  scf.while : () -> () {\n    // expected-note@+1 {{terminator here}}\n    \"some.other_terminator\"() : () -> ()\n  } do {\n    scf.yield\n  }\n}\n\n"
-   :result {:message "expects the 'before' region to terminate with 'scf.condition'" :notes ["terminator here"]}]
+   :result {:message "expects the 'before' region to terminate with 'scf.condition'" :notes [["some.other_terminator" "terminator here"]]}]
   ["result SCF/invalid.mlir#46"
    "\n\nfunc.func @while_invalid_terminator() {\n  // expected-error @below {{expects the 'before' region to terminate with 'scf.condition'}}\n  scf.while : () -> () {\n  ^bb0:\n    // expected-note @below{{terminator here}}\n    \"test.foo\"() : () -> ()\n  } do {\n  ^bb0:\n    \"test.bar\"() : () -> ()\n  }\n}\n\n"
-   :result {:message "expects the 'before' region to terminate with 'scf.condition'" :notes ["terminator here"]}]
+   :result {:message "expects the 'before' region to terminate with 'scf.condition'" :notes [["test.foo" "terminator here"]]}]
   ["result SCF/invalid.mlir#47"
    "\n\nfunc.func @while_cross_region_type_mismatch() {\n  %true = arith.constant true\n  // expected-error@+1 {{along control flow edge from Operation scf.condition to Region #1: region branch point has 0 operands, but region successor needs 1 inputs}}\n  scf.while : () -> () {\n    // expected-note@+1 {{region branch point}}\n    scf.condition(%true)\n  } do {\n  ^bb0(%arg0: i32):\n    scf.yield\n  }\n}\n\n"
-   :result {:message "along control flow edge from Operation scf.condition to Region #1: region branch point has 0 operands, but region successor needs 1 inputs" :notes ["region branch point"]}]
+   :result {:message "along control flow edge from Operation scf.condition to Region #1: region branch point has 0 operands, but region successor needs 1 inputs" :notes [["scf.condition" "region branch point"]]}]
   ["result SCF/invalid.mlir#48"
    "\n\nfunc.func @while_cross_region_type_mismatch() {\n  %true = arith.constant true\n  // expected-error@+1 {{along control flow edge from Operation scf.condition to Region #1: successor operand type #0 'i1' should match successor input type #0 'i32'}}\n  %0 = scf.while : () -> (i1) {\n    // expected-note@+1 {{region branch point}}\n    scf.condition(%true) %true : i1\n  } do {\n  ^bb0(%arg0: i32):\n    scf.yield\n  }\n}\n\n"
-   :result {:message "along control flow edge from Operation scf.condition to Region #1: successor operand type #0 'i1' should match successor input type #0 'i32'" :notes ["region branch point"]}]
+   :result {:message "along control flow edge from Operation scf.condition to Region #1: successor operand type #0 'i1' should match successor input type #0 'i32'" :notes [["scf.condition" "region branch point"]]}]
   ["result SCF/invalid.mlir#49"
    "\n\nfunc.func @while_result_type_mismatch() {\n  %true = arith.constant true\n  // expected-error@+1 {{along control flow edge from Operation scf.condition to Operation scf.while: region branch point has 1 operands, but region successor needs 0 inputs}}\n  scf.while : () -> () {\n    // expected-note@+1 {{region branch point}}\n    scf.condition(%true) %true : i1\n  } do {\n  ^bb0(%arg0: i1):\n    scf.yield\n  }\n}\n\n"
-   :result {:message "along control flow edge from Operation scf.condition to Operation scf.while: region branch point has 1 operands, but region successor needs 0 inputs" :notes ["region branch point"]}]
+   :result {:message "along control flow edge from Operation scf.condition to Operation scf.while: region branch point has 1 operands, but region successor needs 0 inputs" :notes [["scf.condition" "region branch point"]]}]
   ["result SCF/invalid.mlir#50"
    "\n\nfunc.func @while_bad_terminator() {\n  %true = arith.constant true\n  // expected-error@+1 {{expects the 'after' region to terminate with 'scf.yield'}}\n  scf.while : () -> () {\n    scf.condition(%true)\n  } do {\n    // expected-note@+1 {{terminator here}}\n    \"some.other_terminator\"() : () -> ()\n  }\n}\n\n"
-   :result {:message "expects the 'after' region to terminate with 'scf.yield'" :notes ["terminator here"]}]
+   :result {:message "expects the 'after' region to terminate with 'scf.yield'" :notes [["some.other_terminator" "terminator here"]]}]
   ["result SCF/invalid.mlir#63"
    "\n\nfunc.func @parallel_missing_terminator(%0 : index) {\n  // expected-error @below {{expects body to terminate with 'scf.reduce'}}\n  \"scf.parallel\"(%0, %0, %0) ({\n  ^bb0(%arg1: index):\n    // expected-note @below {{terminator here}}\n    %2 = \"arith.constant\"() {value = 1.000000e+00 : f32} : () -> f32\n  }) {operandSegmentSizes = array<i32: 1, 1, 1, 0>} : (index, index, index) -> ()\n  return\n}\n\n"
-   :result {:message "expects body to terminate with 'scf.reduce'" :notes ["terminator here"]}]
+   :result {:message "expects body to terminate with 'scf.reduce'" :notes [["arith.constant" "terminator here"]]}]
   ["result LLVMIR/invalid.mlir#45"
    "\n\nllvm.func @non_void_func_no_result() -> i32 {\n  // expected-error@below {{expected 1 operand}}\n  // expected-note@above {{when returning from function}}\n  llvm.return\n}\n\n"
-   :result {:message "expected 1 operand" :notes ["when returning from function"]}]
+   :result {:message "expected 1 operand" :notes [["llvm.func" "when returning from function"]]}]
   ["result LLVMIR/invalid.mlir#46"
    "\n\nllvm.func @func_result_mismatch(%arg0: f32) -> i32 {\n  // expected-error@below {{mismatching result types}}\n  // expected-note@above {{when returning from function}}\n  llvm.return %arg0 : f32\n}\n\n"
-   :result {:message "mismatching result types" :notes ["when returning from function"]}]
+   :result {:message "mismatching result types" :notes [["llvm.func" "when returning from function"]]}]
  ]
  :controls
  [{:id "e1f-builtin-verify" :mode :verify :subject "builtin IR/dense-elements-hex.mlir#0" :reference "builtin IR/dense-elements-hex.mlir#1"}
@@ -396,4 +406,5 @@
   {:id "e1f-result-mute-llvm-global" :mode :mute-verify :op "llvm.mlir.global" :subject "result LLVMIR/invalid.mlir#147"}
   {:id "e1f-index-verify" :mode :verify :subject "index Index/index-errors.mlir#0" :reference "test Func/invalid.mlir#27"}
   {:id "e1f-index-mute-casts" :mode :mute-verify :op "index.casts" :subject "index Index/index-errors.mlir#1"}
-  {:id "e1f-index-mute-castu" :mode :mute-verify :op "index.castu" :subject "index Index/index-errors.mlir#2"}]}
+  {:id "e1f-index-mute-castu" :mode :mute-verify :op "index.castu" :subject "index Index/index-errors.mlir#2"}
+  {:id "e1g-note-place" :mode :expect :subject "result SCF/invalid.mlir#40" :want {:message "expects body to terminate with 'scf.reduce'" :notes [["scf.parallel" "terminator here"]]}}]}

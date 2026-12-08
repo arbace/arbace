@@ -7,6 +7,13 @@
   unchanged. A plain run compares them with test/mlir/filecheck-bench.edn (--record rewrites it) and judges the
   negative controls of test/mlir/controls-filecheck-bench.edn, which must fail.
 
+  No host path in the record (queue 633, E1h): FileCheck's diagnostics name the check file, PATH:L:C, and the pin's files
+  are named by their absolute path under LIT_PIN_TREE: the digest is of the output with the pin's mlir/test written
+  @MLIR_TEST@ (arbace.mlir.mliri/host-text, eval's), the check files made into the work directory are named relative to
+  it (FileCheck's cwd), and a run whose output as digested still names the pin tree, the work directory or the checkout
+  (arbace.mlir.mliri/host-leak) fails the verb, --record included; the control :path-leak requires the leak check to see
+  the path in a failing workload's output as run.
+
     anchored      Vector/canonicalize.mlir (4,424 lines), every line as an anchored CHECK-NEXT: {{^}}LINE{{$}} (an empty
                   one CHECK-EMPTY:)
     ssa-not       the same lines with their SSA names as {{%[[:alnum:]_]+}}, a CHECK-NOT of an absent alternation
@@ -22,6 +29,7 @@
 
   Options: --work DIR, --only NAME[,NAME...], --repeat N (each workload N times, every time printed)."
   (:require [arbace.filecheck :as fc]
+            [arbace.mlir.mliri :as mliri]
             [arbace.string :as str])
   (:import [java.io File]
            [java.nio.file Files]
@@ -67,8 +75,12 @@
                                 (str "CHECK: " (str/upper-case t) "\n"))))
                           (drop-last-empty (vec (lines text))))))
 
+(defn- mlir-test
+  "The pin's mlir/test, the sources' directory host-text writes @MLIR_TEST@."
+  ^String [] (str (pin-tree) "/mlir/test"))
+
 (defn- workloads [^File work]
-  (let [mt (str (pin-tree) "/mlir/test/")
+  (let [mt (str (mlir-test) "/")
         canon (str mt "Dialect/Vector/canonicalize.mlir")
         tiling (str mt "Dialect/Tensor/tiling.mlir")
         poly (str mt "Dialect/Math/polynomial-approximation.mlir")
@@ -76,7 +88,8 @@
         attrs (str mt "Dialect/Builtin/Bytecode/attrs.mlir")
         alias (str mt "Analysis/test-alias-analysis.mlir")
         f (fn [n] (str (File. work n)))
-        made (fn [n gen src] (let [p (f n)] (when-not (.exists (File. p)) (spit-l1 p (gen (slurp-l1 src)))) p))
+        ;; a made file is named relative to the work directory, FileCheck's cwd: its messages name no host path
+        made (fn [n gen src] (let [p (f n)] (when-not (.exists (File. p)) (spit-l1 p (gen (slurp-l1 src)))) n))
         self (fn [n src] {:name n :args ["--allow-unused-prefixes" src] :input src})]
     (.mkdirs work)
     [{:name "anchored" :args [(made "anchored.check" gen-anchored canon)] :input canon}
@@ -86,13 +99,23 @@
      (self "typical-vars" attrs)
      (self "dag-pass" alias)
      {:name "typical-strip" :args ["--allow-unused-prefixes" tiling]
-      :input (made "tiling-stripped.mlir" #(str/replace % directive-re "") tiling)}
+      :input (f (made "tiling-stripped.mlir" #(str/replace % directive-re "") tiling))}
      (self "dag-fail" poly)
      {:name "ignore-case" :args ["--ignore-case" (made "fixed.check" gen-fixed canon)] :input canon}]))
 
 (defn- sha ^String [^String s]
   (let [d (.digest (MessageDigest/getInstance "SHA-256") (.getBytes s StandardCharsets/ISO_8859_1))]
     (subs (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d)) 0 16)))
+
+(defn- digested
+  "A run's output as the record digests it: stdout, a NUL and stderr, the pin's mlir/test written @MLIR_TEST@."
+  ^String [r] (mliri/host-text (str (:stdout r) "\u0000" (:stderr r)) (mlir-test)))
+
+(defn- host-leak
+  "The first host path TEXT holds, or nil: the pin tree's, the work directory's or the checkout's (each as given and canonical,
+  and the tools' working directory), by arbace.mlir.mliri/host-leak."
+  [^String text ^File work]
+  (some #(mliri/host-leak text %) [(pin-tree) (str work) (root)]))
 
 (defn- record-file ^String [] (str (root) "/test/mlir/filecheck-bench.edn"))
 (defn- controls-file ^String [] (str (root) "/test/mlir/controls-filecheck-bench.edn"))
@@ -107,35 +130,46 @@
         ws (cond->> (workloads work) only (filter #(only (:name %))))
         t-all (System/nanoTime)
         _ (println (format "%-14s %9s %5s %8s %8s  %s" "workload" "seconds" "exit" "stdout" "stderr" "digest(stdout+stderr)"))
+        raw (atom {})
         results (vec (for [w ws, _ (range repeat)]
                        (let [input (Files/readAllBytes (.toPath (File. (str (:input w)))))
                              t0 (System/nanoTime)
                              r (fc/run-bytes (:args w) {:stdin input :env {} :cwd (str work) :argv0 "FileCheck"})
                              secs (/ (- (System/nanoTime) t0) 1e9)
-                             row [(:name w) (long (:exit r)) (sha (str (:stdout r) "\u0000" (:stderr r)))]]
+                             d (digested r)
+                             row [(:name w) (long (:exit r)) (sha d)]]
+                         (swap! raw assoc (:name w) {:as-run (str (:stdout r) "\u0000" (:stderr r)) :digested d})
                          (println (format "%-14s %9.3f %5d %8d %8d  %s" (:name w) secs (long (:exit r)) (count (:stdout r))
                                           (count (:stderr r)) (peek row)))
                          (flush)
-                         row)))]
+                         row)))
+        leaks (vec (for [[n {:keys [digested]}] (sort @raw) :let [p (host-leak digested work)] :when p] [n p]))]
     (println (format "total %.3f s" (/ (- (System/nanoTime) t-all) 1e9)))
+    (when (seq leaks)
+      (println "host paths in the outputs as digested (nothing recorded):" (pr-str leaks))
+      (System/exit 1))
     (if record
       (let [prior (if (.exists (File. (record-file))) (into {} (map (juxt first identity) (read-string (slurp-l1 (record-file))))) {})
             ran (into {} (map (juxt first identity) results))
             rows (keep #(or (ran (:name %)) (prior (:name %))) (workloads work))]
         (spit-l1 (record-file)
                  (str ";; bin/filecheck bench --record (test/mlir/filecheck_bench.ae; doc/mlir/FILECHECK.md, \"Speed: as built\"): [WORKLOAD EXIT DIGEST],\n"
-                      ";; DIGEST the first 16 hex digits of the SHA-256 of stdout, a NUL and stderr. A plain run requires them unchanged.\n[\n"
+                      ";; DIGEST the first 16 hex digits of the SHA-256 of stdout, a NUL and stderr, the pin's mlir/test written @MLIR_TEST@\n"
+                      ";; (no host path, queue 633, E1h). A plain run requires them unchanged.\n[\n"
                       (apply str (map #(str (pr-str %) "\n") rows)) "]\n"))
         (println "recorded" (count rows) "rows in" (record-file)))
       (let [rec (into {} (map (fn [[n e d]] [n [e d]]) (read-string (slurp-l1 (record-file)))))
             judge (fn [[n e d] ref] (= [e d] ref))
             bad (remove #(judge % (rec (first %))) results)
             ;; negative controls (test/mlir/controls-filecheck-bench.edn): a run judged against another workload's record, or
-            ;; against its own with the digest's first digit changed: each must fail
+            ;; against its own with the digest's first digit changed, or (:path-leak) the leak check on the workload's output as
+            ;; run, which names the check file by its host path: each must fail
             ran (into {} (map (juxt first identity) results))
             flip (fn [[e ^String d]] [e (str (if (= (first d) \0) "1" "0") (subs d 1))])
             controls (vec (for [[kind n other] (read-string (slurp-l1 (controls-file))) :let [r (ran n)] :when (and r (rec n))]
-                            (judge r (if (= kind :flip) (flip (rec n)) (rec other)))))]
+                            (if (= kind :path-leak)
+                              (nil? (host-leak (:as-run (@raw n)) work))
+                              (judge r (if (= kind :flip) (flip (rec n)) (rec other))))))]
         (println "outputs as recorded:" (- (count results) (count bad)) "of" (count results)
                  (if (seq bad) (str "; differing: " (pr-str (vec bad))) ""))
         (println "negative controls:" (count controls) "of which failing as they must:" (count (remove true? controls)))

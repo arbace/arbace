@@ -1,0 +1,83 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/test/lib/Dialect/Test/TestOpDefs.cpp,
+;; mlir/test/lib/Dialect/Test/TestDialect.cpp and mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp, by hand; Apache License 2.0
+;; with LLVM Exceptions (LICENSE.md).
+(ns arbace.repr.mlir.ops.verify-test
+  "The verifiers ML6's diag check left to E1 after E1f (queue 633, E1g; doc/mlir/OPS-E1.md, E1g): the test dialect's ops'
+  verify() and verifyRegions() that the core tier's IR tests exercise (the type and attribute traits, test.verifiers'
+  remarks), and the dialects' attribute hooks: verifyOperationAttribute (asm/register-op-attribute-verifier!: the test
+  dialect's, LLVM's `llvm.data_layout`; NVVM's and ROCDL's are track M's, M4) and verifyRegionArgAttribute / verifyRegionResultAttribute
+  (ops/function.ae's register-region-attr-verifier!: the test dialect's)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.function :as f]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private test-cpp "mlir/test/lib/Dialect/Test/TestOpDefs.cpp: ")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the traits of types and attributes (Type::hasTrait, Attribute::hasTrait): an ODS def's NativeTypeTrait or NativeAttrTrait
+;; (mlir/ods.edn's :traits); a builtin type or attribute has none of the test dialect's
+
+(defn- def-traits [x kind]
+  (when (and (seq? x) (= (if (= :type kind) 'dialect-type 'dialect-attr) (first x)))
+    (:traits (a/def-of (str (nth x 1)) kind (str (nth x 2))))))
+
+(defn type-has-trait? "Type::hasTrait<TRAIT> of a type form (an ODS type def's NativeTypeTrait)." [t ^String trait]
+  (boolean (some #{trait} (def-traits t :type))))
+
+(defn attr-has-trait? "Attribute::hasTrait<TRAIT> of an attribute form (an ODS attribute def's NativeAttrTrait)." [x ^String trait]
+  (boolean (some #{trait} (def-traits x :attr))))
+
+;; TestOpDefs.cpp:699 ResultTypeWithTraitOp::verify (emitError: the message alone)
+(vu/port! "test.result_type_with_trait"
+          {:verify (fn [op] (when-not (type-has-trait? (first (asm/op-result-types op)) "TestTypeTrait")
+                              "result type should have trait 'TestTypeTrait'"))
+           :by "E1g" :cpp [(str test-cpp "ResultTypeWithTraitOp::verify")]})
+
+;; TestOpDefs.cpp:709 AttrWithTraitOp::verify (emitError)
+(vu/port! "test.attr_with_trait"
+          {:verify (fn [op] (when-not (attr-has-trait? (c/get-attr op "attr") "TestAttrTrait")
+                              "'attr' attribute should have trait 'TestAttrTrait'"))
+           :by "E1g" :cpp [(str test-cpp "AttrWithTraitOp::verify")]})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; TestOpDefs.cpp:868-897 TestVerifiersOp::verify and verifyRegions: their `hasOneBlock` checks follow SizedRegion<1>'s and
+;; SingleBlock's (verified before them); `mlir::verify(definingOp)` and `mlir::verify(&op)` verify again ops the Verifier
+;; has verified already (the operand's defining op before, the nested ops before verifyRegions), so they succeed and
+;; repeat diagnostics already emitted: left out (DECISION 633-E1-29). The remark at the op's location (mlir::emitRemark).
+
+(vu/port! "test.verifiers"
+          {:verify (fn [_] {:remarks [[nil "success run of verifier"]]})
+           :verify-regions (fn [_] {:remarks [[nil "success run of region verifier"]]})
+           :by "E1g" :cpp [(str test-cpp "TestVerifiersOp::verify") (str test-cpp "TestVerifiersOp::verifyRegions")]})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the dialects' attribute hooks
+
+(defn- resolved
+  "(f op' attr-name value') on the op as MLIR holds it (verify-util/with-aliases-resolved: the copy with the section's aliases
+  applied), the value read from the copy."
+  [f]
+  (fn [op ^String nm _]
+    (vu/with-aliases-resolved (fn [o] (f o nm (c/get-attr o nm))) op)))
+
+;; test/lib/Dialect/Test/TestDialect.cpp:381 TestDialect::verifyOperationAttribute, :388 verifyRegionArgAttribute, :398
+;; verifyRegionResultAttribute: `test.invalid_attr` refused (op->emitError)
+(asm/register-op-attribute-verifier! "test" (fn [_ ^String nm _] (when (= "test.invalid_attr" nm) "invalid to use 'test.invalid_attr'")))
+(doseq [k [:arg :result]]
+  (f/register-region-attr-verifier! "test" k (fn [_ _ _ ^String nm _] (when (= "test.invalid_attr" nm) "invalid to use 'test.invalid_attr'"))))
+
+;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp:4544 LLVMDialect::verifyOperationAttribute: `llvm.data_layout` a string that
+;; llvm::DataLayout::parse takes (verifyDataLayoutString, :4529: the error logged by logAllUnhandledErrors, its message and a
+;; newline; DataLayout::parse is track R's port, arbace.mlir.llvm-import.datalayout/parse-error)
+(asm/register-op-attribute-verifier!
+ "llvm" (resolved
+         (fn [op ^String nm v]
+           (when (= "llvm.data_layout" nm)
+             (if (string? v)
+               (when-let [m ((a/loaded-resolve 'arbace.mlir.llvm-import.datalayout/parse-error) v)]
+                 (c/op-error op (str "invalid data layout descriptor: " m "\n")))
+               (c/op-error op "expected 'llvm.data_layout' to be a string attributes"))))))

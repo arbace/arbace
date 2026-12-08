@@ -40,6 +40,7 @@
   (or (= a b) (try (= (c/type-text a) (c/type-text b)) (catch Throwable _ true))))
 
 (defn- signless-integer? "Type::isSignlessInteger." [t] (and (symbol? t) (boolean (re-matches #"i[0-9]+" (name t)))))
+(defn- integer-type? "isa<IntegerType>: signless, signed or unsigned." [t] (and (symbol? t) (boolean (re-matches #"[su]?i[0-9]+" (name t)))))
 
 (defn- enclosing
   "The block and region holding `op` in its parent op ([block region]), nil at the top or without the section's forms."
@@ -186,13 +187,28 @@
    ;; IndexSwitchOp::getSuccessorRegions (getRegions(): the default region first), getSuccessorInputs
    {:successors (fn [op point] (if (= :parent point) (mapv (fn [i] [:region i]) (range (count (regions op)))) [:op]))
     :entry (fn [_ _] [])
-    :inputs (fn [op s] (if (= :op s) (result-types op) []))}})
+    :inputs (fn [op s] (if (= :op s) (result-types op) []))}
+   ;; E1g: the test dialect's ops with their own areTypesCompatible (test/lib/Dialect/Test/TestOpDefs.cpp:1487-1541):
+   ;; equal types, or two IntegerTypes
+   "test.region_types_compat"
+   ;; TestRegionTypesCompatOp::getSuccessorRegions, getEntrySuccessorOperands (getEntries), getSuccessorInputs
+   {:successors (fn [_ point] (if (= :parent point) [[:region 0]] [:op]))
+    :entry (fn [op _] (operand-types op))
+    :inputs (fn [op s] (if (= :op s) (result-types op) (region-arg-types (region-at op 0))))
+    :compatible? (fn [a b] (or (same-type? a b) (and (integer-type? a) (integer-type? b))))}
+   "test.loop_types_compat"
+   ;; TestLoopTypesCompatOp::getSuccessorRegions (the body always, the op after a terminator), getEntrySuccessorOperands
+   ;; (getInitArgs), getSuccessorInputs
+   {:successors (fn [_ point] (if (= :parent point) [[:region 0]] [[:region 0] :op]))
+    :entry (fn [op _] (operand-types op))
+    :inputs (fn [op s] (if (= :op s) (result-types op) (region-arg-types (region-at op 0))))
+    :compatible? (fn [a b] (or (same-type? a b) (and (integer-type? a) (integer-type? b))))}})
 
 (defn- verify-region-branch
   ;; mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyRegionBranchOpInterface (areTypesCompatible's default,
   ;; ==); the note "region branch point" at the op (parent) or the terminator, in the result map (E1f)
   [op]
-  (when-let [{:keys [successors entry inputs]} (get region-branch-models (asm/op-name op))]
+  (when-let [{:keys [successors entry inputs compatible?] :or {compatible? same-type?}} (get region-branch-models (asm/op-name op))]
     (some (fn [point]
             (let [operands-of (fn [s] (if (= :parent point) (entry op s) (terminator-operand-types (first point) s)))]
               (when (or (= :parent point) (some? (terminator-operand-types (first point) :op)))
@@ -207,7 +223,8 @@
                             (noted (c/op-error op (str edge ": region branch point has " (count ops) " operands, but region successor needs "
                                                        (count ins) " inputs")))
                             (some (fn [[i a b]]
-                                    (when-not (same-type? a b)
+                                    ;; areTypesCompatible: the op's own (E1g), else ==
+                                    (when-not (compatible? a b)
                                       (noted (c/op-error op (str edge ": successor operand type #" i " " (vu/quoted a)
                                                                  " should match successor input type #" i " " (vu/quoted b))))))
                                   (map vector (range) ops ins)))))
@@ -830,6 +847,28 @@
 (vu/port! "cf.switch" {:verify (fn [op] (or (verify-branch-op op) (switch-verify op))) :by "E1e"
                        :cpp ["mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp: SwitchOp::verify"
                              "mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands"]})
+
+;; E1g: the test dialect's RegionBranchOpInterface ops with their own areTypesCompatible (IR/test-branch-types-compatible.mlir);
+;; the region traits in the ops' trait order (TestOps.td:2869-2891): RegionBranchOpInterface, then the implicit terminator;
+;; LoopLikeOpInterface first for test.loop_types_compat (getInits, getRegionIterArgs: the body's arguments,
+;; getYieldedValues: the test.types_compat_yield's operands, getLoopResults: the results)
+(vu/port! "test.region_types_compat"
+          {:verify-regions (fn [op] (or (verify-region-branch op) (implicit-terminator op "test.types_compat_yield"))) :by "E1g"
+           :cpp ["mlir/test/lib/Dialect/Test/TestOpDefs.cpp: TestRegionTypesCompatOp::areTypesCompatible"
+                 "mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyRegionBranchOpInterface"]})
+(vu/port! "test.loop_types_compat"
+          {:verify-regions (fn [op]
+                             (or (when-let [body (for-body op)]
+                                   (let [y (block-back body)]
+                                     (verify-loop-like op {:inits (operand-types op) :iter-args (block-arg-types body)
+                                                           :yielded (if (op-named? y "test.types_compat_yield") (operand-types y) [])
+                                                           :results (result-types op)})))
+                                 (verify-region-branch op)
+                                 (implicit-terminator op "test.types_compat_yield")))
+           :by "E1g"
+           :cpp ["mlir/test/lib/Dialect/Test/TestOpDefs.cpp: TestLoopTypesCompatOp::areTypesCompatible"
+                 "mlir/lib/Interfaces/LoopLikeInterface.cpp: detail::verifyLoopLikeOpInterface"
+                 "mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyRegionBranchOpInterface"]})
 
 (vu/port! "func.func" {:verify bufferization-arg-attrs :verify-regions func-verify-regions :by "E1e"
                        :cpp ["mlir/lib/Dialect/Func/IR/FuncOps.cpp: FuncOp::verifyRegions"

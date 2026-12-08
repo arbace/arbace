@@ -2166,6 +2166,12 @@ covers what.
   E1f's lines in track F's `arbace/repr/mlir/attrs.ae`, `attrs/llvm.ae` (`mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp`'s array, function
   and struct checks, `LLVMAttrs.cpp`'s `DIDerivedTypeAttr::verify`) and `attrs/test.ae` (`mlir/test/lib/Dialect/Test/TestAttributes.cpp`'s
   `TestSymbolRefAttr::verifySymbolUses`), and `mlir/lib/IR/SymbolTable.cpp`'s attribute walk in `arbace/repr/mlir/asm.ae`, the same way.
+  Since E1g also `arbace/repr/mlir/ops/verify_test.ae` (`arbace.repr.mlir.ops.verify-test`: `mlir/test/lib/Dialect/Test/TestOpDefs.cpp`'s
+  and `TestDialect.cpp`'s verifiers and attribute hooks, `mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp`'s `verifyOperationAttribute`),
+  `test/mlir/ops-e1e/e1g.edn`, and E1g's lines in `arbace/repr/mlir/asm.ae` (`mlir/lib/IR/Verifier.cpp`'s dialect attribute
+  verification), `attrs.ae` and `attrs/llvm.ae` (`mlir/lib/Dialect/LLVMIR/IR/LLVMAttrs.cpp`'s `TBAANodeAttr::classof`), `generic.ae`
+  (`mlir/lib/AsmParser/Parser.cpp`'s dialect resources and `Token.cpp`'s `getHexStringValue`), `ops/function.ae`
+  (`mlir/include/mlir/Interfaces/FunctionInterfaces.h`'s `verifyTrait`) and `ops/linalg.ae` (`convertScalarToDtype`'s warning), the same way.
 - `arbace/repr/mlir/ops/verify_nvvm.ae`, `verify_xevm.ae`, `verify_transform.ae` and `verify_dialects.ae`
   (`arbace.repr.mlir.ops.verify-nvvm`, `.verify-xevm`, `.verify-transform`, `.verify-dialects`: queue 633 track M4's hand ports,
   doc/mlir/VERIFY.md, ML6) and `test/mlir/ops-e1e/nvvm.edn`, `xevm.edn`, `transform.edn`: ports of the `verify()` of
