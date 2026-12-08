@@ -223,7 +223,11 @@ bytecode run of the record; rows `bc-default/ID`, `bc-v5/ID`, `bc-v0/ID`:
   metadata, and mlir-opt's stock registry (`arbace.repr.mlir.bytecode-dialects/*stock*`: Homebrew's mlir-opt has no mlir/test/lib,
   so the ODS operations of its .td files are unregistered and the test dialect has no bytecode interface);
 - **write**: our writer's bytes of it at the run's version, the producer `MLIR` and mlir-opt's version (`env.txt`;
-  `MlirOptMain.cpp`'s default `BytecodeWriterConfig`), against mlir-opt's, byte for byte (the reason names the offset);
+  `MlirOptMain.cpp`'s default `BytecodeWriterConfig`), against mlir-opt's, byte for byte (the reason names the offset); since L7
+  our writer writes the use-list orders of the parse's in-memory order (doc/mlir/BYTECODE.md §14, DECISION 633-L16), and where the
+  bytes differ at version 3 or more and mlir-opt's file gives other use-lists than that model, the reason says so (`(use-list
+  orders differ: N of M values (first KEY: OURS against THEIRS))`, each value's uses head first as `[owner-op operand]`, the ops
+  numbered in pre-order);
 - **read**: our reader of mlir-opt's bytes, to the same normal form as those forms (`arbace.repr.mlir.bytecode/normal-form`) and
   the same resources; below version 5 a difference the version makes is named as such (`lost at version 0`: our own bytes of the
   case at that version read back to the same forms as mlir-opt's, and at version 5 to the case's own; BytecodeWriter.cpp writes no
@@ -235,11 +239,12 @@ reader does not read the case) and `:rejected` (mlir-opt rejects the text: no by
 run that fails is `:pass` when our writer refuses too (`both refuse`). MLIR's own round trip, each `r` print against the `g` print
 text for text, is counted beside (no row). Classes `test/mlir/divergences-oracle-bytecode.edn`, matched on "ID REASON" so that a
 class can name a version: `:oracle-timeout`, `:props-below-v5` (by design, the `lost at version 0` reasons alone),
-`:use-list-orders` (deferred, 633-L5: the reason says when mlir-opt's file holds orders), `:version-23.1.7` (empty); the others
-wait for the record. Controls `test/mlir/controls-oracle-bytecode.edn`, on Arbace's samples: `:flip-byte` (one byte of mlir-opt's
+`:version-23.1.7` (empty); the others wait for the record (L6's deferred `:use-list-orders`, 633-L5's consequence, was dropped at
+L7: the orders are modelled, 633-L16, and a difference is a row to look at). Controls `test/mlir/controls-oracle-bytecode.edn`, on Arbace's samples: `:flip-byte` (one byte of mlir-opt's
 file changed: the middle, in the producer string, the last), `:foreign-write` (a section's forms written against another's bytes,
 and the default version's against version 0's of the same section), `:foreign-read` (another section's bytes read against a
-section's forms) must fail; `:same` must pass; a control that cannot run (its subject not read, its bytes not in the record) is a
+section's forms) and, since L7, `:foreign-order` (in mlir-opt's place, our writer's bytes of `samples/oracle-samples.mlir#3` with
+`%outer`'s use-list reversed: the write check must fail and name the use-list orders) must fail; `:same` must pass; a control that cannot run (its subject not read, its bytes not in the record) is a
 problem too. Rows go to `test/mlir/oracle-bytecode-results.edn` with `--record` (the real oracle's only; the self-test's in
 `.tmp/mlir-oracle/selftest-bytecode/`), and a plain run compares with them as G's judge does. Without a record with bytecode runs
 it exits 3.
@@ -256,7 +261,7 @@ with results, `transform.test_produce_param`'s custom form that Homebrew's mlir-
 whose errors are a pass's, which mlir-opt parses, are judged by the user's record alone. Then, under busybox sh: run.sh v2 refuses
 a 23.0.4 stub; one `b5` run sleeping past a 2 s limit is recorded `timeout` and its read-back `skipped`; the resume (three cases'
 version-0 runs removed, run.sh again: the same `SHA256SUMS` but `env.txt`'s); `--text-only` (20 cases, 40 runs, `runs: g c`);
-ingest; `judge --bytecode --self-test --record` with its 11 controls; and one byte (offset 40) of an unpacked `.bd.out` changed:
+ingest; `judge --bytecode --self-test --record` with its 14 controls and checks (11 at L6); and one byte (offset 40) of an unpacked `.bd.out` changed:
 its row must fail (`write: bytes differ at 40`).
 
 **Measured** (2026-12-08, the self-test on HOST's arm64, every process under `GOMEMLIMIT=2500MiB`; SELF-TEST figures, Arbace's own
@@ -284,5 +289,5 @@ location alias our writer refuses when it locates the forms. The bundle v2's res
 order: about 10 MB packed, 500 MB unpacked while run.sh runs.
 
 **What is left (bytecode).** The user's run of the bundle v2 (or v1, the main session's choice), then `ingest`, `judge --bytecode
---record`, and the classes of what the record shows (the use-list orders of text input, 633-L5, likely first; 23.1.7's own
-differences by the 23.1.5 -> 23.1.7 diff of mlir/lib/Bytecode).
+--record`, and the classes of what the record shows (23.1.7's own differences by the 23.1.5 -> 23.1.7 diff of mlir/lib/Bytecode;
+the use-list orders of a text input are modelled since L7, 633-L16: a row naming them is the model's to fix).
