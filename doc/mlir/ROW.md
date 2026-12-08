@@ -10,6 +10,11 @@ crops-score entry, ML11 going ahead write-ahead here; the core (doc/CORE-SURVEY.
 op/region shape as Clojure data and is probably not identical to it, so MLIR's forms stay faithful to MLIR as ML1's SPEC defines
 them, and the row holds nothing that presumes the core.
 
+The user's rulings of 2026-12-08 on the row's two questions (relayed on queue 633's board at 2026-12-08T17:28:44Z): **D633-11
+(a)**, read's `:expects-errors` and diag's `:left-to-passes` are n/a, cases the level cannot apply to; **D633-13 (a)**, MLIR's
+four `:na` classes stand (print's `:other-tools`, `:pass-pipeline`, `:tool-cli`, the runner's `:asserts`). D7 wrote both into
+the classes' `:decided` (§5); `bin/crops-score --judge --strict` names none of MLIR's classes since.
+
 The main session's two conditions, kept:
 
 1. The row's records and readers are the shapes the crops use already. Every source is a `[ID RESULT REASON]` record read by
@@ -33,6 +38,7 @@ The main session's two conditions, kept:
 | `test/mlir/subsets.edn` | `mliri-aot`'s rotation subset, `:subset-aot`, 113 of 290 files, written by `bin/gate-subsets crops` on a scratch splice (DECISION 633-D14; the `crop-rotations` entry is the landing's, §7) |
 | `test/gate/caches.edn` | five rows: `.tmp/mlir` (main), `repr-mlir`, `mliri`, `mlir-print-check`, `mlir-oracle` |
 | `Makefile` | `mlir-essential` (the chain as the gate runs it), `mlir-print` (one file printed back, the one verb without a target), `mlir-bytecode-versions` (the weekly versions 0-5), `mlir-reap-rows` (`CHECK=1`); `make check-makefile` passes |
+| `test/mlir/divergences-{read,diag,print,runner}.edn` (D7, branch `mlir2-D-asm`, merged here) | the user's rulings in six classes' `:decided`: `:expects-errors` (read, D's) and `:left-to-passes` (diag, M's: its `:kind` and `:decided` lines only) `:kind :na` by D633-11 (a); print's `:other-tools`, `:pass-pipeline`, `:tool-cli` and the runner's `:asserts`, `:na` already, by D633-13 (a) (§5) |
 | `test/reap/matrix.edn`, `test/crops/scores.edn` | MLIR's cells and scores recorded (§6) |
 
 ## 2. The cells (write-ahead)
@@ -64,17 +70,22 @@ The round trip is in both read and print, as WebAssembly's is: a pass is a secti
 printed back byte for byte and its generic print read again to the same forms. The bytecode record is the print cell's only
 (DECISION 633-D10): every row of it writes bytes.
 
-`bin/reap` at the merged head fd6ba1011 with this branch's changes (64 of 64 cells checked, none of MLIR's failing; its 10
-problems are the Java rows of `test/reap/matrix.edn` that were stale at the baseline already, §7), MLIR's row and its sources:
+`bin/reap` at the merged head f22c20f85 (mlir2-1208's acc1a0752, M3 and E1f, with D7's classes; D6 measured at fd6ba1011, d651f058f
+merged) with this branch's changes (64 of 64 cells checked, none of MLIR's failing; its 10 problems are the Java rows of
+`test/reap/matrix.edn` that were stale at the baseline already, §7), MLIR's row and its sources:
 
 | | read | eval | AOT | print |
 |---|---|---|---|---|
-| MLIR | 16,124 / 1,137 / 307 | 1,072 / 7 / 46 (2 n/a, not in the denominator) | 589 / 3 / 41 | 17,192 / 555 / 22 (4 n/a, not in the denominator) |
+| MLIR | 16,206 / 5 / 248 (1,109 n/a, not in the denominator) | 1,072 / 7 / 46 (2 n/a, not in the denominator) | 589 / 3 / 41 | 17,192 / 100 / 22 (459 n/a, not in the denominator) |
+
+At fd6ba1011, before the rulings and M3's diag record: read 16,124 / 1,137 / 307, print 17,192 / 555 / 22 (4 n/a). The n/a
+counts are D633-11 (a)'s: read's 455 `:expects-errors` and 654 `:left-to-passes` (677 before M3), print's 455 `:expects-errors`
+and its own four (D633-13 (a)).
 
 | cell | source | passes, non-passes |
 |---|---|---|
 | read | `bin/repr-mlir roundtrip` | 9,678 sections pass, 460 not |
-| read | `bin/repr-mlir diag check --verify` | 6,446 sections pass, 984 not |
+| read | `bin/repr-mlir diag check --verify` | 6,528 sections pass, 902 not (6,446 and 984 at fd6ba1011) |
 | read | the lexical level (beside) | shown, not counted |
 | eval | `bin/repr-mlir eval` | 589 runs pass, 44 not |
 | eval | `bin/repr-mlir synth eval` | 456 programs pass, 3 not (S: 459 of 459 when N's fixes land) |
@@ -95,19 +106,20 @@ copy of today's record with two trailing fields per row to the same numbers, 0 p
 
 ### 2.1 The classes in the matrix's vocabulary (write-ahead)
 
-Every class of the row's classes files at the merged head (fd6ba1011), with the kind the matrix gives it (`:kind-map {:by-design
+Every class of the row's classes files at the merged head (f22c20f85), with the kind the matrix gives it (`:kind-map {:by-design
 :design :mliri-bug :deferred}` in eval, `{:by-design :design}` in the other cells; `:design`, `:deferred`, `:na` and `:budget`
-directly). None is pending (`:decided :pending`); none of the kind `:na` cites a decision of the user's yet (DECISION 633-D13).
+directly). None is pending (`:decided :pending`); every class of the kind `:na` cites the user's ruling with its date (D625-2 (a)):
+"D633-11 (a), the user, 2026-12-08" or "D633-13 (a), the user, 2026-12-08" (§5).
 
 | file | cell | by design | deferred | n/a |
 |---|---|---|---|---|
-| `divergences-read.edn` | read, print | `:expects-errors`, `:empty-entry-block`, `:printer-elides` | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` | |
-| `divergences-diag.edn` | read | `:left-to-passes`, `:verifier-self-test` | `:custom-not-ported`, `:ods-refused`, `:reader-diverges`, `:ods-invariants`, `:op-verifier`, `:not-ported` | |
+| `divergences-read.edn` | read, print | `:empty-entry-block`, `:printer-elides` | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` | `:expects-errors` (D633-11 (a)) |
+| `divergences-diag.edn` | read | `:verifier-self-test` | `:custom-not-ported`, `:ods-refused`, `:reader-diverges`, `:ods-invariants`, `:op-verifier`, `:not-ported` | `:left-to-passes` (D633-11 (a)) |
 | `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` | `:unread-custom`, `:unread-error`, `:target-intrinsics` | |
 | `divergences-synth.edn` | eval | | `:mliri-bug` (kind `:mliri-bug`, mapped), `:unread` | |
-| `divergences-runner.edn` | eval | `:object-file`, `:math-approximation`, `:math-expansion` | `:mliri-op`, `:mliri-runtime-function` | `:asserts` |
+| `divergences-runner.edn` | eval | `:object-file`, `:math-approximation`, `:math-expansion` | `:mliri-op`, `:mliri-runtime-function` | `:asserts` (D633-13 (a)) |
 | `divergences-eval-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
-| `divergences-print.edn` | print | `:unverified-ir` (`:design`) | `:bytecode`, `:custom-cpp`, `:custom-directive`, `:format-refusal`, `:op-unknown`, `:dialect-attr-type`, `:defaults`, `:irdl-dynamic`, `:options`, `:byte-tools` | `:pass-pipeline`, `:tool-cli`, `:other-tools` |
+| `divergences-print.edn` | print | `:unverified-ir` (`:design`) | `:bytecode`, `:custom-cpp`, `:custom-directive`, `:format-refusal`, `:op-unknown`, `:dialect-attr-type`, `:defaults`, `:irdl-dynamic`, `:options`, `:byte-tools` | `:pass-pipeline`, `:tool-cli`, `:other-tools` (D633-13 (a)) |
 | `divergences-bytecode.edn` | print | `:invalid-bytecode`, `:test-dialect-1.12`, `:unregistered-props-below-v5`, `:native-props-below-v5`, `:undefined-value` | `:pass-not-simulated`, `:prop-custom-print`, `:complex-dense-print`, `:custom-encoding`, `:native-properties`, `:test-dialect-interfaces`, `:run-input-not-read`, `:run-print-aliases`, `:run-print-p2`, `:read-level-type` | |
 | out of the matrix: `divergences-translate.edn` | (D12) | `:other-tools`, `:cross-section-checks` (`:design`) | `:reader`, `:other-dialects`, `:llvm-constructs`, `:dialect-builders` | `:no-check-lines` |
 | out of the matrix: `divergences-import.edn` | (D12) | `:cross-section-checks` (`:design`) | `:debug-info`, `:intrinsics`, `:datalayout-parse` | `:asserts`, `:no-checks` |
@@ -159,7 +171,7 @@ half GiB. The peaks are the processes' (GOMEMLIMIT-bound, about the same on amd6
 | `mliri-aot` | nightly, rotated | 42.1 a night warm (about 370 cold, not measured); whole 173.3 warm, 774.6 cold | 1.68 | 2 | fd6ba1011; whole at 546ba85e5 |
 | `mlir-translate` | nightly | 86.6 | 1.71 | 2 | da2a5d9a3 |
 | `mlir-filecheck` | nightly | 13.1 | 0.89 | 1 | 546ba85e5 |
-| `mlir-diag` | weekly, `mlir-weekly` | 889.2 | 2.45 | 3 | 546ba85e5 (pieces) |
+| `mlir-diag` | weekly, `mlir-weekly` | 565.5 | 2.47 | 3 | f22c20f85 (D7; 889.2 s, 2.45 GiB at 546ba85e5, pieces) |
 | `mlir-read` | weekly | 289.4 | 2.03 | 2.5 | pieces (verify-ods at da2a5d9a3) |
 | `mlir-bytecode-weekly` | weekly | 304.6 | 2.44 | 3 | da2a5d9a3 (one stale record row, §7) |
 | `mlir-tables` | weekly | 224.2 | 1.32 | 1.5 | 546ba85e5 (pieces) |
@@ -174,7 +186,8 @@ sums to 857.6 s warm (m2g's night 42.1 s), within that bound, and to about 1,190
 module (m2g's programs built again: about 370 s), over it; both on a VM loaded about twice over. GTS222 (a) keeps MLIR "measuring"
 until each step has two passes on the host, which then decide. If the host's passes are over, DECISION 633-D14's fallbacks in
 order: `mlir-translate` (out of the matrix) and `mlir-units` weekly (137.6 s), then m2g weekly whole with its essential subset
-nightly (LLVM IR's `llvmi-aot` precedent). The weekly chain `mlir-weekly` adds 1,707.4 s, out of the nightly sums (GD3).
+nightly (LLVM IR's `llvmi-aot` precedent). The weekly chain `mlir-weekly` adds 1,383.7 s (1,707.4 s with diag's 889.2 s at
+546ba85e5), out of the nightly sums (GD3).
 
 ### 4.2 The essential subsets (write-ahead)
 
@@ -230,6 +243,11 @@ date; the precedent is D629-2 (a)'s Scheme `:suite-ill-formed`, cases the level 
 the classes' owners (`divergences-read.edn`: D; `divergences-diag.edn`: M); (b) keep them by design (as built); (c) an adapter that
 writes one read-level row a section (diag's verdict for a section with expected-* lines, the round trip's for the others): a derived
 record that duplicates two judges. **Recommended: (a)**, the user's to rule; (b) until then.
+**Ruled: (a), the user, 2026-12-08 (D633-11 (a); relayed on queue 633's board at 2026-12-08T17:28:44Z).** D7 (branch `mlir2-D-asm`,
+93d2968ed) made both classes `:kind :na` with `:decided "...; n/a: D633-11 (a), the user, 2026-12-08 (cases the level cannot apply
+to)"`, diag's by its `:kind` and `:decided` lines alone (M's file, announced on the board). At f22c20f85: read 16,206 / (16,206 + 5
++ 248) = 98.5% (1,109 n/a: 455 and 654, `:left-to-passes` 677 before M3's diag record), print 17,192 / (17,192 + 100 + 22) = 99.3%
+(459 n/a).
 
 **DECISION 633-D12 (the synthetic corpus in eval; translation and import out of the matrix; taken by D in D6, the user may revisit).**
 - The synthetic corpus (`test/mlir/synth-results.edn`, track S, ML8 "the synthetic programs"; the survey's eval cell, §2, and
@@ -259,6 +277,10 @@ also `:pass-pipeline` and `:tool-cli` (DECISION 633-P8), and with the runner's p
 the landing (n/a, or another kind); until then `bin/crops-score --judge` names them, one problem each; (b) their owner (P)
 re-kinds them `:deferred` or `:design` until a ruling (counted: the print cell about 0.01% to 0.03% lower); (c) `:mlir` out of
 `:na-rules`: refused, it bypasses the user's rule. **Recommended: (a)**, with (b) the fallback if the landing cannot wait.
+**Ruled: (a), the user, 2026-12-08 (D633-13 (a); relayed on queue 633's board at 2026-12-08T17:28:44Z): the four classes stand n/a.**
+D7 (93d2968ed) appended "n/a: D633-13 (a), the user, 2026-12-08" to the `:decided` of print's `:other-tools`, `:pass-pipeline` and
+`:tool-cli` and the runner's `:asserts` (their `:kind` was `:na` already). `bin/crops-score --judge --strict` at f22c20f85 names
+none of MLIR's classes.
 
 **DECISION 633-D14 (the essential chain and the rotation; taken by D in D6, the user may revisit).** Three parts.
 - The essential chain (GTS215: at most `:chain-s` 120 s warm, at most 3 GiB, never heavy): (a) as built: one step,
@@ -307,20 +329,22 @@ has no AOT level (no compiled path for the llvm dialect's runs yet): the AOT cel
 
 ## 6. Scores (write-ahead)
 
-`bin/crops-score --crop mlir` at the merged head with this branch's changes:
+`bin/crops-score --crop mlir` at the merged head f22c20f85 (acc1a0752 with D7's classes) with this branch's changes:
 
 | crop | completeness | (without by design) | maturity | independence |
 |---|---|---|---|---|
-| MLIR | 94.2% | 96.8% | 91.7% | 100.0% |
+| MLIR | 96.5% | 96.9% | 91.7% | 100.0% |
 
-- **Completeness 94.2%** (the mean of read 91.8%, eval 95.3%, AOT 93.0%, print 96.8%; without by design 96.8%: 98.1%, 95.9%,
-  93.5%, 99.9%). Short of 100 by the classed non-passes, every one in a class: read's 1,137 by design are 455 sections MLIR rejects
-  on purpose and 677 whose diagnostics are a pass's (DECISION 633-D11 asks the user to rule both n/a: read would be 98.1%, print
-  99.3%), its 307 deferred are in the read and diag classes' deferred kinds (custom syntax and C++ parsers not ported, ops past the core
-  tier, verifiers not ported); eval's 46 deferred are 41 of eval's own (custom syntax mliri's reader leaves, error cases, target
+(At fd6ba1011, before the rulings: 94.2% / 96.8% / 91.7% / 100.0%.)
+
+- **Completeness 96.5%** (the mean of read 98.5%, eval 95.3%, AOT 93.0%, print 99.3%; without by design 96.9%: 98.5%, 95.9%,
+  93.5%, 99.9%). Short of 100 by the classed non-passes, every one in a class: read's 1,109 n/a (455 sections MLIR rejects on
+  purpose, 654 whose diagnostics are a pass's: D633-11 (a), the user, 2026-12-08) are outside the denominator; its 5 by design are
+  `:empty-entry-block` 2, `:printer-elides` 1 and diag's `:verifier-self-test` 2; its 248 deferred are in the read and diag classes'
+  deferred kinds (custom syntax and C++ parsers not ported, ops past the core tier, verifiers not ported); eval's 46 deferred are 41 of eval's own (custom syntax mliri's reader leaves, error cases, target
   intrinsics), the three mliri defects the synthetic corpus found (`:mliri-bug`) and the runner's two (an op and a runtime function
   mliri lacks); AOT's 41 are eval's (m2g's runs eval does not pass, "as eval"); print's 22 deferred are the printers' and the
-  bytecode level's missing cases.
+  bytecode level's missing cases; print's 459 n/a are the round trip's 455 `:expects-errors` and its own four (D633-13 (a)).
 - **Maturity 91.7%**: five items at 100% (the four cells recorded, every non-pass in a class, 9 of 9 check families with negative
   controls, the REAP row, records without a host path) and the gate steps at 50%: they are in the GT9 fragment only, not spliced
   (the item reaches 100% once the landing splices them, §7).
@@ -328,17 +352,17 @@ has no AOT level (no compiled path for the llvm dialect's runs yet): the AOT cel
   `:go`: no toolchain host), 0 refuted, 0 unverified.
 
 `test/crops/scores.edn` holds MLIR's line as `--record` writes it (crops.score's `score-crop` and `score-line`; `--record` writes
-nothing while Java's matrix rows are stale or MLIR's `:na` classes await the user). `bin/crops-score --judge --strict` names 6
-problems: Java's two stale matrix cells (the baseline's) and MLIR's four `:na` classes that cite no decision of the user's
-(`divergences-print.edn`'s `:other-tools`, `:pass-pipeline`, `:tool-cli`, `divergences-runner.edn`'s `:asserts`): DECISION 633-D13.
+nothing while Java's matrix rows are stale). `bin/crops-score --judge --strict` names 2 problems, Java's two stale matrix cells
+(the baseline's), and none of MLIR's: its six `:na` classes cite the user's rulings (D633-11 (a), D633-13 (a), §5). At fd6ba1011 it
+named 6: those two and the four `:na` classes that awaited D633-13.
 
 ## 7. Landing checklist (for the main session; write-ahead)
 
 In order, after the milestone gate, on main with `mlir2-row` merged (through `mlir2-1208`):
 
-1. **The user's rulings first** (or their fallbacks): DECISION 633-D13 (MLIR's `:na` classes: print's `:other-tools`,
-   `:pass-pipeline`, `:tool-cli` and the runner's `:asserts`) and, optionally, DECISION 633-D11 (`:expects-errors`, `:left-to-passes` n/a). Without 633-D13's
-   ruling or fallback, `bin/crops-score --judge --strict` fails on those classes.
+1. **The user's rulings**: given, 2026-12-08: D633-11 (a) (`:expects-errors`, `:left-to-passes` n/a) and D633-13 (a) (print's
+   `:other-tools`, `:pass-pipeline`, `:tool-cli` and the runner's `:asserts` n/a), written into the classes' `:decided` by D7
+   (`mlir2-D-asm`, 93d2968ed, merged here and into `mlir2-1208` by the coordinator); nothing left to rule.
 2. **Splice** `test/gate/crops/mlir.edn` into `test/gate/steps.edn` (`gate.crops splice`, as batch 1's fragments: the sections
    `;;@ groups`, `;;@ steps`, `;;@ crops`, `;;@ controls`).
 3. **`test/gate/steps.edn`'s hand edits** (the fragment's sections do not reach them):
@@ -369,7 +393,8 @@ In order, after the milestone gate, on main with `mlir2-row` merged (through `ml
      not there either: `test/wasm/` and `test/asm/` might join in the same edit); its `:summary` regex may add `MLIR`.
 4. **Records that moved under the row** (their owners', not D6's): the bytecode record's version-5 row
    `text-v5/bytecode-tests/Dialect/Ptr/ops.mlir#0` passes since D5's merge where `test/mlir/bytecode-results.edn` says `:fail`
-   (`mlir-bytecode-weekly` fails on it until L's `bin/repr-mlir bytecode check --version 5 ... --record`); when S2's
+   (`mlir-bytecode-weekly` fails on it until L's `bin/repr-mlir bytecode check --version 5 ... --record`: done by L7 on
+   `mlir2-L-bytecode`, f8b5de6b5, which is not in `mlir2-1208` at acc1a0752); when S2's
    `test/mlir/synth-aot-results.edn` lands, MLIR's AOT cell takes it (DECISION 633-D12): `{:name "bin/repr-mlir synth eval --aot
    (...)" :unit "programs" :reader :results :file "test/mlir/synth-aot-results.edn" :classes [S2's classes "test/mlir/divergences-synth.edn"]
    :same-cases "test/mlir/synth-results.edn"}`, its controls in `crops.edn` and in the fragment's step that runs it.
@@ -403,10 +428,31 @@ In order, after the milestone gate, on main with `mlir2-row` merged (through `ml
    - `test/docs/claude-md-test.bash`'s two count controls move with the text: `s/sixteen rows, 64 cells since/fifteen rows, 60
      cells since/` and `s/each of the sixteen crops'/each of the fifteen crops'/` in place of the fourteen/thirteen lines.
 8. **AGENDA and JOURNAL** (not edited here): AGENDA's MLIR line "ML11 the row: landed (doc/mlir/ROW.md), the budget measuring"; a
-   JOURNAL entry naming this branch's commits, the decisions taken (633-D9, D10, D12, D14) and asked (633-D11, D13), the measured
+   JOURNAL entry naming this branch's commits, the decisions taken (633-D9, D10, D12, D14, D15) and the user's rulings (D633-11 (a),
+   D633-13 (a), 2026-12-08), the measured
    table (§4.1) and the landing's re-records.
 
 ## 8. Proofs (write-ahead)
+
+**D7 (2026-12-08), at f22c20f85** (mlir2-1208's acc1a0752, M3 and E1f, merged into `mlir2-D-asm` and D7's classes committed there,
+93d2968ed; that branch merged here), through the guard, one process at a time, the logs in `.tmp/row/d7*`:
+
+- `bin/crops-score --judge --strict` before the re-records (17:32:23Z): 4 problems, Java's two and MLIR's read and print matrix
+  cells (judged with the new kinds, recorded without them); after p-matrix and p-scores re-recorded MLIR's cells and line
+  (17:33:23Z): **2 problems, Java's two stale cells (the baseline's)**, none of MLIR's. `bin/crops-score --crop mlir`: 96.5% / 96.9%
+  / 91.7% / 100.0%, 0 problems.
+- `bin/reap` (17:34:06Z): 64 of 64 cells checked, 10 problems, Java's stale rows alone (as at 546ba85e5); MLIR's row as §2 shows.
+- The essential diag subset (`test/mlir/essential-diag.txt`, 72 lines, fixed at 546ba85e5): every section is in M3's
+  `diag-results.edn` and passes.
+- `mlir-diag` measured again (its inputs moved with M3 and E1f), the step's command against a private extraction
+  (`REPR_MLIR_SRC` in the worktree's `.tmp/mlir-src`, from the pinned tarball; the shared `.tmp/mlir/src` not touched): 565.5 s
+  (17:34:46Z to 17:44:12Z, load about 15 on 8 cores), peak 2.47 GiB, `:mem-gib` 3 unchanged; exit 0, its 9 controls failing as they
+  must; expects 1,933 pass, 133 fail, 3 refused, 654 left; valid 4,707 of 4,707. It also says "112 recorded non-passes pass now
+  (--record to keep them)": `diag-results.edn` at acc1a0752 is behind its own code by 112 sections (classes 93 `:not-ported` and
+  37 `:op-verifier` now, against 195 and 42 recorded): the diag record's owner's re-record, not the row's; the row's cells read
+  the record as committed.
+
+**D6, at fd6ba1011:**
 
 All on the VM, 2026-12-08, through queue 633's guard, one process at a time, at the merged head (fd6ba1011, mlir2-1208's d651f058f
 merged) with this branch's changes, the logs in the worktree's `.tmp/row/` (scratch, not committed):
