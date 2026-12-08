@@ -545,50 +545,64 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; regengine.inc: the matcher
 
-(defmacro ^:private fwd [dst src here n] `(when (.get ~src (int ~here)) (.set ~dst (int (+ ~here ~n)))))
+(defn- consumes?
+  "Whether the char-consuming op s (OCHAR, OANY, OANYOF, OBOL, OEOL, OBOW, OEOW) takes ch, as step's cases test it."
+  [^objects sets ^long s ^long ch]
+  (let [op (OP s)]
+    (cond (== op OCHAR) (== ch (OPND s))
+          (== op OANYOF) (and (<= ch 255) (ch-in? (aget sets (OPND s)) ch))
+          (== op OANY) (<= ch 255)
+          (== op OBOL) (or (== ch BOL) (== ch BOLEOL))
+          (== op OEOL) (or (== ch EOL) (== ch BOLEOL))
+          (== op OBOW) (== ch BOW)
+          (== op OEOW) (== ch EOW)
+          :else false)))
 
 (defn- step!
-  "step(g, start, stop, bef, ch, aft): the states reachable after ch from bef, added into aft."
+  "step(g, start, stop, bef, ch, aft): the states reachable after ch from bef, added into aft. Spencer's step passes over
+  every op of the strip from start to stop: a char-consuming op at `here` moves bef's state there on when it takes ch,
+  every other op propagates aft's state at `here` forward (O_PLUS also back to its OPLUS_, the pass then resuming there),
+  so aft ends as the least set closed under those rules (a state set late is set only by O_PLUS's back edge, and the
+  pass resumes from it). This computes the same set visiting the states present only: bef's states that take ch first,
+  then aft's states in increasing order, each rule applied once its state is set, resuming at a back edge's target.
+  When bef is aft (the flag steps), a char-consuming op reads the states set during the pass, so there its move is one
+  of the closure's rules."
   ^BitSet [^Re g ^long start ^long stop ^BitSet bef ^long ch ^BitSet aft]
-  (let [^longs strip (.-strip g) ^objects sets (.-sets g)]
-    (loop [pc start]
-      (if (< pc stop)
-        (let [s (aget strip pc) op (OP s) here pc]
+  (let [^longs strip (.-strip g) ^objects sets (.-sets g) aliased (identical? bef aft)]
+    (when-not aliased
+      (loop [x (.nextSetBit bef (int start))]
+        (when (and (>= x 0) (< x stop))
+          (when (consumes? sets (aget strip x) ch) (.set aft (int (inc x))))
+          (recur (.nextSetBit bef (int (inc x)))))))
+    (loop [x (.nextSetBit aft (int start))]
+      (if (or (< x 0) (>= x stop))
+        aft
+        (let [s (aget strip x) op (OP s) nx (inc x)]
           (cond
-            (== op OCHAR) (do (when (== ch (OPND s)) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OBOL) (do (when (or (== ch BOL) (== ch BOLEOL)) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OEOL) (do (when (or (== ch EOL) (== ch BOLEOL)) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OBOW) (do (when (== ch BOW) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OEOW) (do (when (== ch EOW) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OANY) (do (when (<= ch 255) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OANYOF) (do (when (and (<= ch 255) (ch-in? (aget sets (OPND s)) ch)) (fwd aft bef here 1))
-                               (recur (inc pc)))
-            (or (== op OBACK_) (== op O_BACK) (== op OPLUS_) (== op O_QUEST) (== op OLPAREN) (== op ORPAREN)
-                (== op O_CH))
-            (do (fwd aft aft here 1) (recur (inc pc)))
+            (or (== op OCHAR) (== op OANYOF) (== op OANY) (== op OBOL) (== op OEOL) (== op OBOW) (== op OEOW))
+            (do (when (and aliased (consumes? sets s ch)) (.set aft (int nx)))
+                (recur (.nextSetBit aft (int nx))))
+            (or (== op OLPAREN) (== op ORPAREN) (== op OPLUS_) (== op O_QUEST) (== op O_CH) (== op OBACK_) (== op O_BACK))
+            (do (.set aft (int nx)) (recur (.nextSetBit aft (int nx))))
             (== op O_PLUS)
-            (let [n (OPND s)]
-              (fwd aft aft here 1)
-              (let [i (.get aft (int (- here n)))]
-                (when (.get aft (int here)) (.set aft (int (- here n))))
-                (if (and (not i) (.get aft (int (- here n))))
-                  (recur (- pc n))
-                  (recur (inc pc)))))
+            (let [t (- x (OPND s))]
+              (.set aft (int nx))
+              (if (.get aft (int t))
+                (recur (.nextSetBit aft (int nx)))
+                (do (.set aft (int t)) (recur t))))
             (or (== op OQUEST_) (== op OCH_))
-            (do (fwd aft aft here 1) (fwd aft aft here (OPND s)) (recur (inc pc)))
+            (do (.set aft (int nx)) (.set aft (int (+ x (OPND s)))) (recur (.nextSetBit aft (int nx))))
             (== op OOR1)
-            (do (when (.get aft (int here))
-                  (let [look (loop [look 1] (let [x (aget strip (+ pc look))]
-                                              (if (== (OP x) O_CH) look (recur (+ look (OPND x))))))]
-                    (fwd aft aft here look)))
-                (recur (inc pc)))
+            (let [look (loop [look 1] (let [y (aget strip (+ x look))]
+                                        (if (== (OP y) O_CH) look (recur (+ look (OPND y))))))]
+              (.set aft (int (+ x look)))
+              (recur (.nextSetBit aft (int nx))))
             (== op OOR2)
             (let [n (OPND s)]
-              (fwd aft aft here 1)
-              (when (not= (OP (aget strip (+ pc n))) O_CH) (fwd aft aft here n))
-              (recur (inc pc)))
-            :else (recur (inc pc))))
-        aft))))
+              (.set aft (int nx))
+              (when (not= (OP (aget strip (+ x n))) O_CH) (.set aft (int (+ x n))))
+              (recur (.nextSetBit aft (int nx))))
+            :else (recur (.nextSetBit aft (int nx)))))))))
 
 ;; A lazy DFA over step for one (startst, stopst): its interned state sets and memoized transitions.
 (deftype Dfa [^Re g ^long startst ^long stopst ^HashMap ids ^ArrayList sets ^ArrayList chf ^ArrayList chs
