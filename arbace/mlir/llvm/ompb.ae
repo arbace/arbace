@@ -2778,7 +2778,8 @@
             (when (nth runtime i)
               (let [s (const-inbounds-gep2-32! st sizes-arr 0 i)]
                 (store-aligned! (int-cast! (nth sizes i) 'i64 true) s (ir/pref-align 'ptr))))
-            (let [mf (or (custom-mapper i) (ir/c-null 'ptr))
+            ;; the callbacks' info.HasMapper = true with a mapper
+            (let [mf (or (when-let [m (custom-mapper i)] (swap! info assoc :has-mapper true) m) (ir/c-null 'ptr))
                   ;; the control's broken rule :omp: the mappers' element by i32 indices
                   maddr (if (ir/*broken* :omp) (inbounds-gep2! pat ma 0 i nil) (gep2-64! pat ma 0 i nil))]
               (store-aligned! mf maddr (ir/pref-align 'ptr)))))))))
@@ -2845,9 +2846,11 @@
   function `mapper-fn` alone (nowait: refused, emitTargetTask). The `if` clause by emitIfClause. The point after it."
   [{:keys [alloca-ip device-id if-cond info gen-map-info custom-mapper mapper-fn body-gen]}]
   (when (target-device?) (orefuse "createTargetData on the target device"))
-  (let [src (srcloc!)
+  (let [;; the LocationDescription's debug location and function; its string and ident made when first needed (SrcLocInfo
+        ;; null: after the offloading arrays, a mapper function among them)
+        dl l/*cur-loc* fname (:name @l/*fn*)
         loc (atom nil)
-        ident (fn [] (or @loc (reset! loc (ident! src 0 0))))
+        ident (fn [] (or @loc (reset! loc (ident! (srcloc-dl! dl fname) 0 0))))
         map-info (atom nil)
         args (fn [rt] [(ident) device-id (ir/c-int 'i32 (:n @info)) (:base rt) (:ptrs rt) (:sizes rt) (:maptypes rt)
                        (:mapnames rt) (:mappers rt)])
@@ -3421,3 +3424,116 @@
             :device-id device-id :deps deps :to-be-deleted to-del}]
     (add-outline! (assoc oi :post-outline (fn [nf x] (target-task-post-outline! oi nf x))))
     (cfg/ip)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; User-defined mappers (O5): emitUserDefinedMapper, emitUDMapperArrayInitOrDel
+
+(defn- flag-member-offset "getFlagMemberOffset: MEMBER_OF's lowest bit." ^long [] (Long/numberOfTrailingZeros (map-flag :member-of)))
+
+(defn- gep! "IRBuilder::CreateGEP(Ty, Ptr, Idx, Name) of a non-constant pointer: a getelementptr, not inbounds." [t p idx nm]
+  (l/emit! {:t 'ptr :name nm :form (fn [w] (list* 'getelementptr t (l/tv w p) (map #(l/tv w %) idx)))}))
+
+(defn- ud-mapper-array-init-or-del!
+  "emitUDMapperArrayInitOrDel: for an array (size above 1; at init also a base not the begin) the delete bit clear (init) or
+  set (del) branches to .omp.array..init (.del), where the whole array's component is pushed (its size in bytes, the map
+  type without TO and FROM, IMPLICIT), else to `exit`."
+  [handle base begin size map-type map-name esize exit init?]
+  (let [prefix (if init? ".init" ".del")
+        body (l/new-block)
+        i64 #(ir/c-int 'i64 %)
+        is-array (icmp! "sgt" size (i64 1) "omp.arrayinit.isarray")
+        del-bit (bin! 'and map-type (i64 (map-flag :delete)) nil [])
+        [c del-cond] (if init?
+                       (let [base-is-begin (icmp! "ne" base begin nil)
+                             c (bin! 'or is-array base-is-begin nil [])]
+                         [c (icmp! "eq" del-bit (i64 0) (platform-name ["omp.array" prefix ".delete"]))])
+                       [is-array (icmp! "ne" del-bit (i64 0) (platform-name ["omp.array" prefix ".delete"]))])
+        c (bin! 'and c del-cond nil [])]
+    (cfg/emit-condbr! c body exit)
+    (emit-block! body (platform-name ["omp.array" prefix]) false)
+    (let [asize (bin! 'mul size (i64 esize) nil [:nuw])
+          mt (bin! 'and map-type (i64 (bit-not (bit-or (map-flag :to) (map-flag :from)))) nil [])
+          mt (bin! 'or mt (i64 (map-flag :implicit)) nil [])]
+      (runtime-call! "__tgt_push_mapper_component" [handle base begin asize mt map-name] nil))))
+
+(defn emit-user-defined-mapper!
+  "emitUserDefinedMapper: the internal function `fname` (noinline nounwind, void(ptr handle, ptr base, ptr begin, i64 size, i64
+  type, ptr name), each parameter noundef): the size in elements (udiv exact), the array's init, then a loop over the elements
+  (omp.arraymap.head, body with the current element's phi) where `gen-map-info` (the point, the phi, the begin) gives the map
+  infos, each pushed (or passed to its own mapper, `custom-mapper` of its index) with its map type made from the caller's
+  (alloc, to, from or as is; a MEMBER_OF one shifted by the components so far), then the array's del and omp.done. The builder
+  back at its point. The function's pointer."
+  [gen-map-info elem-t fname custom-mapper preserve-member-of?]
+  (let [nf (internal-fn! fname '[ptr ptr ptr i64 i64 ptr] [] [])
+        _ (swap! nf assoc :fn-attrs (ir/attr-sort [:noinline :nounwind]) :param-attrs (vec (repeat 6 [:noundef])))
+        [handle base-in begin-in size-in map-type map-name] (:args @nf)
+        saved (cfg/ip)
+        i64 #(ir/c-int 'i64 %)]
+    (binding [l/*fn* nf l/*insert* (first (:blocks @nf)) l/*insert-before* nil]
+      (let [esize (ir/store-size elem-t)
+            size (bin! 'udiv size-in (i64 esize) nil [:exact])
+            ptr-end (gep! elem-t begin-in [size] nil)
+            head (l/new-block)]
+        (ud-mapper-array-init-or-del! handle base-in begin-in size map-type map-name esize head true)
+        (emit-block! head "omp.arraymap.head" false)
+        (let [body (l/new-block) done (l/new-block)
+              is-empty (icmp! "eq" begin-in ptr-end "omp.arraymap.isempty")]
+          (cfg/emit-condbr! is-empty done body)
+          (emit-block! body "omp.arraymap.body" false)
+          (let [[phi incoming] (phi! 'ptr "omp.arraymap.ptrcurrent")
+                _ (.add ^java.util.ArrayList incoming [begin-in head])
+                info (gen-map-info (cfg/ip) phi begin-in)
+                _ (cfg/set-ip-end! l/*insert*)
+                prev (runtime-call! "__tgt_mapper_num_components" [handle] nil)
+                shifted (bin! 'shl prev (i64 (flag-member-offset)) nil [])
+                last-b (atom body)
+                member-of-mask (unchecked-long 0xFFFF000000000000)]
+            (dotimes [i (count (:base info))]
+              (let [cur-base (nth (:base info) i) cur-begin (nth (:ptrs info) i) cur-size (nth (:sizes info) i)
+                    cur-name (if (seq (:names info)) (nth (:names info) i) (ir/c-null 'ptr))
+                    flags (long (nth (:types info) i))
+                    ori (i64 flags)
+                    member (if (and preserve-member-of? (zero? (bit-and flags member-of-mask)))
+                             ori
+                             (bin! 'add ori shifted nil [:nuw]))
+                    left (bin! 'and map-type (i64 (bit-or (map-flag :to) (map-flag :from))) nil [])
+                    [alloc-b alloc-else to-b to-else from-b end-b] (repeatedly 6 l/new-block)
+                    is-alloc (icmp! "eq" left (i64 0) nil)
+                    _ (cfg/emit-condbr! is-alloc alloc-b alloc-else)
+                    _ (emit-block! alloc-b "omp.type.alloc" false)
+                    alloc-mt (bin! 'and member (i64 (bit-not (bit-or (map-flag :to) (map-flag :from)))) nil [])
+                    _ (cfg/emit-br! end-b true)
+                    _ (emit-block! alloc-else "omp.type.alloc.else" false)
+                    is-to (icmp! "eq" left (i64 (map-flag :to)) nil)
+                    _ (cfg/emit-condbr! is-to to-b to-else)
+                    _ (emit-block! to-b "omp.type.to" false)
+                    to-mt (bin! 'and member (i64 (bit-not (map-flag :from))) nil [])
+                    _ (cfg/emit-br! end-b true)
+                    _ (emit-block! to-else "omp.type.to.else" false)
+                    is-from (icmp! "eq" left (i64 (map-flag :from)) nil)
+                    _ (cfg/emit-condbr! is-from from-b end-b)
+                    _ (emit-block! from-b "omp.type.from" false)
+                    from-mt (bin! 'and member (i64 (bit-not (map-flag :to))) nil [])
+                    _ (emit-block! end-b "omp.type.end" false)
+                    _ (reset! last-b end-b)
+                    [cur-mt mt-in] (phi! 'i64 "omp.maptype")
+                    ;; the control's broken rule :omp: the alloc and to arms' map types swapped
+                    _ (doseq [x (if (ir/*broken* :omp)
+                                  [[to-mt alloc-b] [alloc-mt to-b] [from-mt from-b] [member to-else]]
+                                  [[alloc-mt alloc-b] [to-mt to-b] [from-mt from-b] [member to-else]])]
+                        (.add ^java.util.ArrayList mt-in x))
+                    args [handle cur-base cur-begin cur-size cur-mt cur-name]]
+                (if-let [child (custom-mapper i)]
+                  (l/call-value! child (list 'fn 'void '[ptr ptr ptr i64 i64 ptr]) args {:fn-attrs [:nounwind]})
+                  (runtime-call! "__tgt_push_mapper_component" args nil))))
+            (let [nxt (gep! elem-t phi [(ir/c-int 'i32 1)] "omp.arraymap.next")
+                  _ (.add ^java.util.ArrayList incoming [nxt @last-b])
+                  is-done (icmp! "eq" nxt ptr-end "omp.arraymap.isdone")
+                  exit (l/new-block)]
+              (cfg/emit-condbr! is-done exit body)
+              (emit-block! exit "omp.arraymap.exit" false)
+              (ud-mapper-array-init-or-del! handle base-in begin-in size map-type map-name esize done false)
+              (emit-block! done "omp.done" true)
+              (cfg/emit-ret-void!))))))
+    (cfg/restore-ip! saved)
+    (ir/c-global 'ptr (:name @nf))))

@@ -47,6 +47,7 @@
                  :host_eval_vars :if_expr :in_reduction_vars :is_device_ptr_vars :map_vars :map_iterated :private_vars
                  :thread_limit_vars]
    "omp.target_data" [:device :if_expr :map_vars :map_iterated :use_device_addr_vars :use_device_ptr_vars]
+   "omp.declare_mapper.info" [:map_vars :map_iterated]
    "omp.target_enter_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_exit_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_update" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]})
@@ -1679,6 +1680,18 @@
   [mop]
   (ompb/mapping-information! (l/op-loc mop)))
 
+(declare lookup-symbol)
+
+(defn- mapper-op-of
+  "A map's user-defined mapper: its mapper_id's omp.declare_mapper (lookupNearestSymbolFrom), else nil."
+  [mop]
+  (when-let [a (l/attr mop :mapper_id)]
+    (lookup-symbol "omp.declare_mapper" (second (l/resolve-alias a)))))
+
+(def ^:private ^:dynamic *in-mapper*
+  "A declare_mapper's maps being converted (mapInfoOp->getParentOfType<omp::DeclareMapperOp>())."
+  false)
+
 (defn- collect-map-data!
   "collectMapDataFromMapOperands: an entry per map (its pointer, base pointer, declare target, base type, size, flags, name,
   member), then the use_device_addr and use_device_ptr operands (an equal map marked RETURN_PARAM, else an entry of size 0),
@@ -1701,12 +1714,11 @@
             dt? (boolean (declare-target-to? orig))
             vpt (l/ltype (l/attr mop :var_ptr_type))
             vppt (when vpp (l/ltype (l/attr mop :var_ptr_ptr_type)))
-            size-t (if (or attach-ref? (not vpp)) vpt vppt)
-            _ (when (l/attr mop :mapper_id) (ompb/orefuse "a user-defined mapper (emitUserDefinedMapper, O5)"))]
+            size-t (if (or attach-ref? (not vpp)) vpt vppt)]
         (swap! data conj {:orig orig :ptr ptr :base orig :decl-target? dt? :clause mop :base-type (or vppt vpt)
                           :size (size-in-bytes! size-t (when-not attach-ref? mop))
-                          :type (convert-clause-map-flags mt) :name (mapping-information! mop) :dev :none :mapper nil
-                          :mapping? true :member? (member? map-vars mop)})))
+                          :type (convert-clause-map-flags mt) :name (mapping-information! mop) :dev :none
+                          :mapper (mapper-op-of mop) :mapping? true :member? (member? map-vars mop)})))
     (let [find-map! (fn [lv dev nmembers]
                       (let [found (atom false)]
                         (swap! data (fn [d] (vec (for [e d]
@@ -1739,12 +1751,11 @@
             dev-ptr? (has-bits? mt 262144)
             bt (l/ltype (l/attr mop (if vpp :var_ptr_ptr_type :var_ptr_type)))
             always? (not (zero? (bit-and flags (ompb/map-flag :always))))]
-        (when (and always? (l/attr mop :mapper_id)) (ompb/orefuse "a user-defined mapper (emitUserDefinedMapper, O5)"))
         (swap! data conj {:orig lv :ptr lv :base lv :decl-target? false :clause mop :base-type bt
                           :size (ir/c-int 'i64 (quot (long (ir/size-in-bits bt)) 8))
                           :type (cond always? flags dev-ptr? flags :else (ompb/map-flag :literal))
-                          :name (mapping-information! mop) :dev (if dev-ptr? :pointer :address) :mapper nil :mapping? false
-                          :member? (member? has-dev-addr mop)})))
+                          :name (mapping-information! mop) :dev (if dev-ptr? :pointer :address)
+                          :mapper (when always? (mapper-op-of mop)) :mapping? false :member? (member? has-dev-addr mop)})))
     @data))
 
 (defn- bounds-offset!
@@ -1824,7 +1835,7 @@
         flag (if (and ptr? (not attach?) (:decl-target? e)) (bit-or flag (ompb/map-flag :ptr-and-obj)) flag)
         ref-ptee? (and (not (has-bits? mt 65536)) (has-bits? mt 131072))
         ref-ptr-ptee? (has-bits? mt (bit-or 65536 131072))
-        base (if (and parent (not (or ref-ptee? (and ref-ptr-ptee? ptr?)))) (:base (nth data parent)) (:base e))]
+        base (if (and (not *in-mapper*) parent (not (or ref-ptee? (and ref-ptr-ptee? ptr?)))) (:base (nth data parent)) (:base e))]
     (swap! combined push-map-info
            {:base base :ptr (:ptr e) :dev (if (zero? member-of) (:dev e) :none) :mapper (:mapper e) :name (:name e) :type flag
             :size (if ptr? (ompb/select! (ompb/icmp! "eq" (:ptr e) (ir/c-null (:t (:ptr e))) nil) (ir/c-int 'i64 0) (:size e) nil)
@@ -1889,8 +1900,12 @@
   (let [e (nth data i)
         mop (:clause e)
         partial? (true? (l/resolve-alias (l/attr mop :partial_map)))
+        ;; a user-defined mapper's base entry keeps the copy direction and the common modifiers
         base-flag (bit-or (if (and (= directive :target) (not (:decl-target? e))) (ompb/map-flag :target-param) 0)
-                          (bit-and (long (:type e)) (bit-or (ompb/map-flag :present) (ompb/map-flag :return-param))))
+                          (bit-and (long (:type e))
+                                   (if (:mapper e)
+                                     (reduce bit-or (map ompb/map-flag [:to :from :always :close :present :ompx-hold :implicit]))
+                                     (bit-or (ompb/map-flag :present) (ompb/map-flag :return-param)))))
         push! (fn [m] (swap! combined push-map-info m))
         [low high ptr] (if-not partial?
                          [(:ptr e) (const-gep1! (:base-type e) (:ptr e) false) (:ptr e)]
@@ -1903,7 +1918,8 @@
                                         (:base-type (nth data li)))]
                            [(:base (nth data fi)) (const-gep1! cast-t (:base (nth data li)) true) (:base (nth data fi))]))
         size (ptr-diff! high low)]
-    (push! {:type base-flag :dev (:dev e) :mapper nil :name (mapping-information! mop) :base (:base e) :ptr ptr :size size})
+    (push! {:type base-flag :dev (:dev e) :mapper (when-not partial? (:mapper e)) :name (mapping-information! mop) :base (:base e)
+            :ptr ptr :size size})
     (when-not partial?
       (let [flag (long (:type e))
             close? (has-bits? flag (ompb/map-flag :close))
@@ -1957,6 +1973,34 @@
         (individual-map! combined data i directive)))
     @combined))
 
+(defn- mapper-fn!
+  "getOrCreateUserDefinedMapperFunc on the host: the function .omp_mapper.NAME of the module, else emitUserDefinedMapper's (its
+  map infos: the declare_mapper's block converted with its argument the current element, its declare_mapper.info's maps
+  collected and given genMapInfos of the directive, the mapping forgotten after; a nested map's own mapper the same way,
+  members' MEMBER_OF flags kept). Its pointer."
+  [decl directive]
+  (let [fname (ompb/platform-name ["omp_mapper" (l/attr decl :sym_name)])]
+    (if (some #(= fname (:name @%)) (:functions @l/*m*))
+      (ir/c-global 'ptr fname)
+      (let [region (first (l/op-regions decl))
+            blk (first (l/region-blocks region))
+            info-op (last (l/mlir-block-ops blk))
+            _ (when-not (= "omp.declare_mapper.info" (l/op-name info-op)) (fail "a declare_mapper without its declare_mapper.info"))
+            s (segs info-op)
+            _ (when (seq (:map_iterated s)) (todo! info-op "map/motion clause with iterator modifier"))
+            map-vars (:map_vars s)
+            sym-val (first (region-entry-args region))
+            combined (atom nil)
+            gen (fn [ip phi _begin]
+                  (cfg/restore-ip! ip)
+                  (with-isolated-values
+                    (l/map-value! sym-val phi)
+                    (convert-block-ops! blk)
+                    (binding [*in-mapper* true]
+                      (reset! combined (gen-map-infos! (collect-map-data! map-vars [] [] []) directive)))))
+            custom (fn [i] (when-let [m (nth (:mappers @combined) i)] (mapper-fn! m directive)))]
+        (ompb/emit-user-defined-mapper! gen (l/ltype (l/attr decl :type)) fname custom true)))))
+
 (defn- convert-target-data!
   "convertOmpTargetData: the if (false without target triples), the device (cast to i64, else -1), the maps collected, and
   createTargetData: target_data with its body (the use_device_addr and use_device_ptr block arguments the device pointers'
@@ -1984,7 +2028,7 @@
         data (collect-map-data! (:map_vars s) use-ptr use-addr [])
         combined (atom nil)
         gen-map-info (fn [ip] (cfg/restore-ip! ip) (reset! combined (gen-map-infos! data directive)))
-        custom-mapper (fn [i] (when (nth (:mappers @combined) i) (ompb/orefuse "a user-defined mapper (O5)")) nil)
+        custom-mapper (fn [i] (when-let [m (nth (:mappers @combined) i)] (mapper-fn! m directive)))
         region (first (l/op-regions f))
         args (when region (region-entry-args region))
         addr-args (take (count use-addr) args)
@@ -2183,7 +2227,7 @@
                                  (seq (:names c)) (update :names conj nul))]
                          (reset! combined c)
                          c))
-        custom-mapper (fn [i] (when (nth (:mappers @combined) i) (ompb/orefuse "a user-defined mapper (O5)")) nil)
+        custom-mapper (fn [i] (when-let [m (nth (:mappers @combined) i)] (mapper-fn! m :target)))
         ;; initTargetDefaultAttrs on the host: the teams' bounds (the host_eval clauses), else one team under a parallel or simd
         path (captured-path f)
         cap (peek path)
