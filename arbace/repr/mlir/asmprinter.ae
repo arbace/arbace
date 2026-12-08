@@ -1249,6 +1249,15 @@
     (when (nil? top) (throw (ex-info "source must contain a single top-level operation, found: more" {})))
     (str (print-top (norm-op (if (:debuginfo? opts) top (strip-locs top))) opts) "\n")))
 
+(defn- bc-write-opts
+  "The bytecode writer's options from mlir-opt's (BytecodeWriterConfig: -emit-bytecode-version, -emit-bytecode-producer,
+  -elide-resource-data-from-bytecode)."
+  [opts]
+  (cond-> {}
+    (:bc-version opts) (assoc :version (:bc-version opts))
+    (:bc-producer opts) (assoc :producer (:bc-producer opts))
+    (:elide-resource-data opts) (assoc :elide-resource-data true)))
+
 (defn- write-section
   "One buffer written as bytecode (-emit-bytecode, MlirOptMain.cpp's writeBytecodeToFile; P2, queue 633): the section read as
   print-section reads it, written by L's writer at -emit-bytecode-version (default the current, 6) with
@@ -1262,12 +1271,7 @@
                           :else (throw e)))))]
     (if (:error rd)
       rd
-      (let [w ((requiring-resolve 'arbace.repr.mlir.bytecode/write-bc)
-               (:forms rd) nil
-               (cond-> {}
-                 (:bc-version opts) (assoc :version (:bc-version opts))
-                 (:bc-producer opts) (assoc :producer (:bc-producer opts))
-                 (:elide-resource-data opts) (assoc :elide-resource-data true)))]
+      (let [w ((requiring-resolve 'arbace.repr.mlir.bytecode/write-bc) (:forms rd) nil (bc-write-opts opts))]
         (if (:bytes w) {:bytes (:bytes w)} {:error {:line 0 :col 0 :msg (:error w)}})))))
 
 (def ^:private accepted-flags
@@ -1335,15 +1339,19 @@
           parts (if marker (mapv (fn [[s e]] [s (subs text s e)]) (:sections (m/split text marker))) [[0 text]])
           out (StringBuilder.) err (StringBuilder.) bout (java.io.ByteArrayOutputStream.)
           failed (atom false)]
-      (if (and bc? (not (:emit-bytecode opts)))
+      (if bc?
         (let [r ((requiring-resolve 'arbace.repr.mlir.bytecode/read-bc) in {:allow-unregistered (boolean (:allow opts))})]
           (if (:error r)
             (do (reset! failed true) (.append err ^String ((requiring-resolve 'arbace.repr.mlir.bytecode/diag-text) name r)))
-            (let [o (try {:out (print-forms (:forms r) opts)}
+            (let [o (try (if (:emit-bytecode opts)
+                           ;; bytecode in, bytecode out: the forms read written again (no layer kept: the writer's options')
+                           (let [w ((requiring-resolve 'arbace.repr.mlir.bytecode/write-bc) (:forms r) nil (bc-write-opts opts))]
+                             (if (:bytes w) w {:error (:error w)}))
+                           {:out (print-forms (:forms r) opts)})
                          (catch Throwable e {:error (str "arbace's printer failed: " (or (ex-message e) (str e)))}))]
-              (if (:out o)
-                (.append out ^String (:out o))
-                (do (reset! failed true) (.append err (str name ":1:1: error: " (:error o) "\n")))))))
+              (cond (:bytes o) (.write bout ^bytes (:bytes o) 0 (alength ^bytes (:bytes o)))
+                    (:out o) (.append out ^String (:out o))
+                    :else (do (reset! failed true) (.append err (str name ":1:1: error: " (:error o) "\n")))))))
       (doseq [[i [start part]] (map-indexed vector parts)]
         (when (pos? i) (.append out "// -----\n"))
         (let [buffer (if marker
