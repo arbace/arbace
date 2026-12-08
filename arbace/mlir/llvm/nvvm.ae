@@ -1,0 +1,824 @@
+(ns arbace.mlir.llvm.nvvm
+  "The NVVM dialect's translation to LLVM IR (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other dialects\"): ports at
+  llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.cpp, of the llvmBuilders of
+  mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td and of the helpers they call in mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp
+  (getIntrinsicIDAndArgs, getIntrinsicID and the like), op by op. The ops of NVVM_IntrOp (the base llvmBuilder) are converted
+  by arbace.mlir.llvm from mlir/llvm-intrinsics.edn; an op whose builder is not ported here is refused (DECISION 633-Q1).
+
+  An intrinsic is named by its enum (llvm::Intrinsic::ENUM), as the C++ does; mlir/llvm-intrinsics.edn holds every nvvm_*
+  intrinsic (arbace.mlir.llvm.intrinsics-td's builder-enum-prefixes)."
+  (:require [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
+            [arbace.mlir.llvm.intrinsics :as intr]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; helpers
+
+(def ^:private shared-as "NVVMMemorySpace::Shared" 3)
+(def ^:private shared-cluster-as "NVVMMemorySpace::SharedCluster" 7)
+
+(defn- segs
+  "The operands by their ODS names, each a vector of its values (AttrSizedOperandSegments' sizes)."
+  [f names]
+  (let [vs (l/operand-values f)
+        seg (l/dense-i32 (l/attr f :operandSegmentSizes))]
+    (when-not (= (count seg) (count names)) (fail (str (l/op-name f) "'s operand segments " (pr-str seg))))
+    (loop [ns names ss seg i 0 out {}]
+      (if-let [n (first ns)]
+        (let [k (long (first ss))] (recur (rest ns) (rest ss) (+ i k) (assoc out n (subvec vs i (+ i k)))))
+        out))))
+
+(defn- tma-id
+  "The cp.async.bulk.tensor intrinsics' tables (mode × dimension, notIntrinsic refused): PREFIX MODE _ DIM d; tile from 1 to 5
+  dimensions, the im2col modes from 3, gather4 and scatter4 at 5 (their intrinsics' 2d)."
+  [prefix mode dim]
+  (let [dim (long dim)
+        ok (case mode "tile" (<= 1 dim 5) ("tile_gather4" "tile_scatter4") (= dim 5) (<= 3 dim 5))]
+    (when-not ok (refuse (str "an NVVM cp.async.bulk.tensor of mode " mode " in " dim " dimensions (notIntrinsic)")))
+    (if (= dim 5)
+      (if (#{"tile_gather4" "tile_scatter4"} mode) (str prefix mode "_2d") (str prefix mode "_5d"))
+      (str prefix mode "_" dim "d"))))
+
+(defn- ptr-as ^long [v] (long (if (ir/ptr-type? (:t v)) (ir/ptr-as (:t v)) 0)))
+
+(defn- call!
+  "createIntrinsicCall(builder, id, args) (ret nil: the intrinsic's own type) or (builder, id, retTy, args)."
+  ([enum args] (l/call-intrinsic! enum nil args))
+  ([enum ret args] (l/call-intrinsic! enum ret args)))
+
+(defn- enum
+  "An enum attribute's case name, `dflt` when the attribute is absent (DefaultValuedAttr)."
+  [f k dflt]
+  (if-let [a (l/attr f k)] (l/enum-str a) dflt))
+
+(defn- flag [f k] (l/flag? f k))
+
+(defn- bool-attr
+  "A DefaultValuedAttr<BoolAttr, dflt>."
+  [f k dflt]
+  (let [a (l/attr f k)] (if (nil? a) dflt (true? (l/resolve-alias a)))))
+
+(defn- scope-space
+  "The `_scope_X_space_Y` suffix of the mbarrier intrinsics: the scope attribute, the address's space (shared::cluster or
+  shared::cta)."
+  [f a]
+  (str "_scope_" (if (= "cluster" (enum f :scope "cta")) "cluster" "cta") "_space_" (if (= shared-cluster-as (ptr-as a)) "cluster" "cta")))
+
+(defn- to-shared
+  "castPtrToAddrSpace(Shared) of a generic pointer (isPtrInGenericSpace), else the pointer."
+  [a]
+  (if (= 0 (ptr-as a)) (l/cast! 'addrspacecast a (list 'ptr shared-as)) a))
+
+(defn- single-result!
+  "NVVM_SingleResultIntrinsicOp's llvmBuilder: the call, its value the result when the op has one."
+  [f enum args]
+  (let [v (call! enum (when (seq (l/op-results f)) (l/result-type f)) args)]
+    (when (seq (l/op-results f)) (l/set-result! f v))))
+
+(defn- opd
+  "The operands by their names, from the op's ODS operand list `names` (an optional one nil when absent): the operands
+  segment sizes when the op has them, else in order."
+  [f names]
+  (let [vs (l/operand-values f)
+        seg (l/dense-i32 (l/attr f :operandSegmentSizes))]
+    (if (seq seg)
+      (loop [ns names ss seg i 0 out {}]
+        (if-let [n (first ns)]
+          (let [k (long (first ss))]
+            (recur (rest ns) (rest ss) (+ i k) (assoc out n (if (= k 1) (nth vs i) (when (pos? k) (subvec vs i (+ i k)))))))
+          out))
+      (zipmap names (concat vs (repeat nil))))))
+
+
+
+(defn- i32 [n] (ir/c-int 'i32 n))
+(defn- i16 [n] (ir/c-int 'i16 n))
+(defn- i64 [n] (ir/c-int 'i64 n))
+(defn- i1 [b] (ir/c-int 'i1 (if b 1 0)))
+
+(defn- zext-or-bitcast!
+  "IRBuilder's CreateZExtOrBitCast."
+  [v t]
+  (let [w0 (ir/int-width (:t v)) w1 (ir/int-width t)]
+    (cond (= (:t v) t) v
+          (and w0 w1 (< (long w0) (long w1))) (l/cast! 'zext v t)
+          :else (l/cast! 'bitcast v t))))
+
+(defn- pack-into-64!
+  "packValInto64Bits: the field zero-extended to i32, masked, zero-extended to i64, shifted to `start`, or'ed into `result`."
+  [result field size start]
+  (let [field (zext-or-bitcast! field 'i32)
+        mask (if (< (long size) 32) (dec (bit-shift-left 1 (long size))) 0xffffffff)
+        field (if (not= mask 0xffffffff) (l/binop! 'and 'i32 field (i32 mask) []) field)
+        field (zext-or-bitcast! field 'i64)
+        field (l/binop! 'shl 'i64 field (i64 start) [])]
+    (l/binop! 'or 'i64 result field [])))
+
+(defn- fneg!
+  "IRBuilder's CreateFNeg (no fast-math flags: NVVM's ops have none)."
+  [a]
+  (if (ir/constant? a)
+    (refuse "an NVVM op's folding fneg")
+    (l/emit! {:t (:t a) :form (fn [w] (list 'fneg (:t a) ((:v w) a)))})))
+
+(defn- scalarized-call!
+  "createScalarizedIntrinsicCall (NVVMToLLVMIRTranslation.cpp): an f32 or f64 vector's two lanes called one by one and
+  inserted into a poison vector; else the call."
+  [enum t args ret]
+  (if (and (ir/vec-type? t) (#{'float 'double} (ir/scalar-type t)))
+    (reduce (fn [acc i]
+              (let [lane (mapv #(l/emit! {:t (ir/scalar-type (:t %)) :form (fn [w] (list 'extractelement (l/tv w %) ['i32 ((:v w) (i32 i))]))}) args)
+                    r (call! enum ret lane)]
+                (l/emit! {:t (:t acc) :form (fn [w] (list 'insertelement (l/tv w acc) (l/tv w r) ['i32 ((:v w) (i32 i))]))})))
+            (ir/c-poison (list 'vector 2 (ir/scalar-type t))) [0 1])
+    (call! enum ret args)))
+
+(def ^:private rnd-index {"none" 0 "rn" 1 "rm" 2 "rp" 3 "rz" 4})
+
+(defn- arith-rnd
+  "A rounding mode RN..RZ (the verifier's), refused otherwise; `dflt` for NONE when the C++ table maps it (addf's RN)."
+  [rnd dflt what]
+  (cond (#{"rn" "rm" "rp" "rz"} rnd) rnd
+        (and dflt (= rnd "none")) dflt
+        :else (refuse (str "an NVVM " what " rounding " rnd))))
+
+(defn- lower-addf!
+  "AddFOp::lowerAddFToLLVMIR (NVVMToLLVMIRTranslation.cpp), shared by nvvm.addf and nvvm.subf."
+  [f lhs rhs]
+  (let [t (:t lhs) st (ir/scalar-type t) rnd (enum f :rnd "none") sat? (not= "none" (enum f :sat "none")) ftz (flag f :ftz)
+        add! #(scalarized-call! % t [lhs rhs] t)]
+    (l/set-result! f
+      (case st
+        half (if sat?
+               (add! (str "nvvm_add_rn" (when ftz "_ftz") "_sat_" (if (ir/vec-type? t) "v2f16" "f16")))
+               (l/binop! 'fadd t lhs rhs []))
+        bfloat (l/binop! 'fadd t lhs rhs [])
+        double (add! (str "nvvm_add_" (arith-rnd rnd "rn" "addf") "_d"))
+        float (add! (str "nvvm_add_" (arith-rnd rnd "rn" "addf") (when ftz "_ftz") (when sat? "_sat") "_f"))
+        (refuse (str "an NVVM addf of " (pr-str t)))))))
+
+(defn- lower-fma!
+  "FmaOp::lowerFmaToLLVMIR (NVVMToLLVMIRTranslation.cpp)."
+  [f]
+  (let [[a b c] (l/operand-values f) t (l/result-type f) st (ir/scalar-type t) vec? (ir/vec-type? t)
+        sat? (= "sat" (enum f :sat "none")) ftz (flag f :ftz) relu (flag f :relu) oob (flag f :oob)
+        fma! (fn [enum ret] (scalarized-call! enum t [a b c] ret))]
+    (l/set-result! f
+      (case st
+        half (if oob
+               (fma! (if relu "nvvm_fma_rn_oob_relu" "nvvm_fma_rn_oob") t)
+               (if (and sat? relu)
+                 (refuse "an NVVM fma with sat and relu")
+                 (fma! (str "nvvm_fma_rn" (when ftz "_ftz") (when sat? "_sat") (when relu "_relu") "_f16" (when vec? "x2")) t)))
+        bfloat (if oob
+                 (fma! (if relu "nvvm_fma_rn_oob_relu" "nvvm_fma_rn_oob") t)
+                 (fma! (str "nvvm_fma_rn" (when relu "_relu") "_bf16" (when vec? "x2")) t))
+        double (fma! (str "nvvm_fma_" (arith-rnd (enum f :rnd "none") nil "fma") "_d") st)
+        float (fma! (str "nvvm_fma_" (arith-rnd (enum f :rnd "none") nil "fma") (when ftz "_ftz") (when sat? "_sat") "_f") st)
+        (refuse (str "an NVVM fma of " (pr-str t)))))))
+
+(def ^:private tensormap-values
+  "The tensormap field values' enums (NVVMOps.td): each attribute's cases in their values' order."
+  {"tensormap_elemtype" ["u8" "u16" "u32" "s32" "u64" "s64" "f16" "f32" "f32.ftz" "f64" "bf16" "tf32" "tf32.ftz" "b4x16" "b4x16_p64" "b6x16_p32"]
+   "tensormap_interleave_layout" ["no_interleave" "b16" "b32"]
+   "tensormap_swizzle_mode" ["no_swizzling" "b32" "b64" "b128" "b96"]
+   "tensormap_swizzle_atomicity" ["b16" "b32" "b32_flip_b8" "b64"]
+   "tensormap_fill_mode" ["zero" "oob_nan"]})
+
+(defn- tensormap-value
+  "TensormapReplaceOp's TypeSwitch: a field value attribute's enum value."
+  [a]
+  (let [r (l/resolve-alias a)
+        cases (when (and (seq? r) (= 'dialect-attr (first r)) (= "nvvm" (second r))) (tensormap-values (nth r 2)))
+        i (when cases (.indexOf ^java.util.List cases (l/enum-str r)))]
+    (if (and i (>= (long i) 0)) i (refuse (str "an NVVM tensormap value " (pr-str a))))))
+
+(def ^:private small-float-names
+  "The narrow float types' names in the conversion intrinsics (TypeSwitch's cases), two packed values each."
+  {'f8E4M3FN "e4m3x2" 'f8E5M2 "e5m2x2" 'f8E8M0FNU "ue8m0x2" 'f6E2M3FN "e2m3x2" 'f6E3M2FN "e3m2x2" 'f4E2M1FN "e2m1x2"})
+
+(defn- small-float
+  "A TypeAttr's narrow float type among `allowed` (the C++ TypeSwitch's cases; another llvm_unreachable, refused)."
+  [f k allowed]
+  (let [t (l/attr f k) nm (small-float-names t)]
+    (if (and nm (contains? allowed nm)) nm (refuse (str "an NVVM " (subs (l/op-name f) 5) " of the type " (pr-str t))))))
+
+(defn- res-of [f v] (l/set-result! f v))
+
+(defn- packed-result!
+  "The f6x2, f8x2 and s2f6x2 conversions' result: the packed i16, or bitcast to <2 x i8>."
+  [f v]
+  (res-of f (if (= 'i16 (l/result-type f)) v (l/cast! 'bitcast v '(vector 2 i8)))))
+
+(def ^:private scale-one "The default scale factor, 1 for both elements (0x7f7f)." 0x7f7f)
+
+(defn- convert!
+  "The narrow conversions' builders (NVVMOps.td's convert.* ops, their getIntrinsicID and getIntrinsicIDAndArgs in
+  NVVMDialect.cpp)."
+  [f nm]
+  (let [vs (l/operand-values f)
+        relu (bool-attr f :relu false)
+        r (when relu "_relu")
+        satf (when (= "satfinite" (enum f :sat "none")) "_satfinite")
+        rnd (enum f :rnd "none")
+        scale #(or (second vs) (i16 scale-one))
+        to-i16 #(l/cast! 'bitcast % 'i16)]
+    (case nm
+      "nvvm.convert.f32x2.to.f4x2"
+      (res-of f (l/cast! 'trunc (call! (str "nvvm_ff_to_e2m1x2_rn" r "_satfinite") vs) 'i8))
+      ("nvvm.convert.f16x2.to.f4x2" "nvvm.convert.bf16x2.to.f4x2")
+      (let [t (small-float f :dstTy #{"e2m1x2"})]
+        (res-of f (l/cast! 'trunc (call! (str "nvvm_" (if (= nm "nvvm.convert.f16x2.to.f4x2") "f16x2" "bf16x2") "_to_" t "_rn" r "_satfinite")
+                                         [(first vs)]) 'i8)))
+      "nvvm.convert.f32x2.to.f6x2"
+      (packed-result! f (call! (str "nvvm_ff_to_" (small-float f :dstTy #{"e2m3x2" "e3m2x2"}) "_rn" r "_satfinite") vs))
+      ("nvvm.convert.f16x2.to.f6x2" "nvvm.convert.bf16x2.to.f6x2")
+      (packed-result! f (call! (str "nvvm_" (if (= nm "nvvm.convert.f16x2.to.f6x2") "f16x2" "bf16x2") "_to_"
+                                    (small-float f :dstTy #{"e2m3x2" "e3m2x2"}) "_rn" r "_satfinite")
+                               [(first vs)]))
+      "nvvm.convert.f32x2.to.f8x2"
+      (let [t (small-float f :dstTy #{"e4m3x2" "e5m2x2" "ue8m0x2"})]
+        (packed-result! f (call! (if (= t "ue8m0x2")
+                                   (str "nvvm_ff_to_ue8m0x2_" (case rnd "rz" "rz" "rp" "rp" (refuse (str "an NVVM convert.f32x2.to.f8x2 to ue8m0 rounding " rnd))) satf)
+                                   (str "nvvm_ff_to_" t "_rn" r))
+                                 vs)))
+      "nvvm.convert.f16x2.to.f8x2"
+      (packed-result! f (call! (str "nvvm_f16x2_to_" (small-float f :dstTy #{"e4m3x2" "e5m2x2"}) "_rn" r) [(first vs)]))
+      "nvvm.convert.bf16x2.to.f8x2"
+      (let [t (small-float f :dstTy #{"e4m3x2" "e5m2x2" "ue8m0x2"})]
+        (packed-result! f (call! (if (= t "ue8m0x2")
+                                   (str "nvvm_bf16x2_to_ue8m0x2_" (if (= rnd "rp") "rp" "rz") satf)
+                                   (str "nvvm_bf16x2_to_" t "_rn" r "_satfinite"))
+                                 [(first vs)])))
+      "nvvm.convert.f8x2.to.f16x2"
+      (res-of f (call! (str "nvvm_" (small-float f :srcType #{"e4m3x2" "e5m2x2"}) "_to_f16x2_rn" r) [(to-i16 (first vs))]))
+      "nvvm.convert.f8x2.to.bf16x2"
+      (let [t (small-float f :srcType #{"e4m3x2" "e5m2x2" "ue8m0x2"}) p (to-i16 (first vs))]
+        (res-of f (if (= t "ue8m0x2")
+                    (call! "nvvm_ue8m0x2_to_bf16x2" [p])
+                    (call! (str "nvvm_" t "_to_bf16x2_rn" r satf "_scale_n2_ue8m0") [p (scale)]))))
+      "nvvm.convert.f6x2.to.f16x2"
+      (res-of f (call! (str "nvvm_" (small-float f :srcType #{"e2m3x2" "e3m2x2"}) "_to_f16x2_rn" r) [(to-i16 (first vs))]))
+      "nvvm.convert.f6x2.to.bf16x2"
+      (res-of f (call! (str "nvvm_" (small-float f :srcType #{"e2m3x2" "e3m2x2"}) "_to_bf16x2_rn" r satf "_scale_n2_ue8m0")
+                       [(to-i16 (first vs)) (scale)]))
+      "nvvm.convert.f4x2.to.f16x2"
+      (do (small-float f :srcType #{"e2m1x2"})
+          (res-of f (call! (str "nvvm_e2m1x2_to_f16x2_rn" r) [(l/cast! 'zext (first vs) 'i16)])))
+      "nvvm.convert.f4x2.to.bf16x2"
+      (do (small-float f :srcType #{"e2m1x2"})
+          (res-of f (call! (str "nvvm_e2m1x2_to_bf16x2_rn" r satf "_scale_n2_ue8m0") [(l/cast! 'zext (first vs) 'i16) (scale)])))
+      "nvvm.convert.f32x2.to.s2f6x2"
+      (packed-result! f (call! (str "nvvm_ff_to_s2f6x2_rn" r "_satfinite_scale_n2_ue8m0")
+                               [(first vs) (second vs) (or (nth vs 2 nil) (i16 scale-one))]))
+      "nvvm.convert.bf16x2.to.s2f6x2"
+      (packed-result! f (call! (str "nvvm_bf16x2_to_s2f6x2_rn" r "_satfinite_scale_n2_ue8m0") [(first vs) (scale)]))
+      "nvvm.convert.s2f6x2.to.bf16x2"
+      (res-of f (call! (str "nvvm_s2f6x2_to_bf16x2_rn" r satf "_scale_n2_ue8m0") [(to-i16 (first vs)) (scale)]))
+      ("nvvm.convert.f32x2.to.f16x2" "nvvm.convert.f32x2.to.bf16x2")
+      (res-of f (call! (str "nvvm_ff2" (if (= nm "nvvm.convert.f32x2.to.f16x2") "f16x2" "bf16x2") "_"
+                            (case rnd ("rn" "rz" "rs") rnd (refuse (str "an NVVM " (subs nm 5) " rounding " rnd))) r satf)
+                       vs))
+      nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the ops
+
+(defn- cg
+  "The tcgen05 ops' CTA group suffix; the control's broken rule :nvvm exchanges the groups."
+  [f]
+  (let [two (= "cta_2" (enum f :group "cta_1"))]
+    (if (if (ir/*broken* :nvvm) (not two) two) "cg2" "cg1")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; tcgen05.mma (NVVMDialect.cpp's Tcgen05MMA*Op::getIntrinsicIDAndArgs)
+
+(def ^:private mma-kinds "Tcgen05MMAKind's values." {"f16" 0 "tf32" 1 "f8f6f4" 2 "i8" 3 "mxf8f6f4" 4 "mxf4" 5 "mxf4nvf4" 6})
+(def ^:private collector-ops "Tcgen05MMACollectorOp's values." {"discard" 0 "lastuse" 1 "fill" 2 "use" 3})
+(def ^:private b-buffers "Tcgen05MMACollectorBBuffer's values." {"b0" 0 "b1" 1 "b2" 2 "b3" 3})
+
+(defn- enum-value [table f k dflt]
+  (let [c (enum f k dflt)]
+    (or (get table c) (refuse (str "an NVVM " (subs (l/op-name f) 5) " " (name k) " " (pr-str c))))))
+
+(defn- cta-group
+  "getNVVMCtaGroupKind of the ctaGroup attribute: 1 or 2."
+  [f]
+  (case (enum f :ctaGroup nil) "cta_1" 1 "cta_2" 2 (refuse (str "an NVVM " (subs (l/op-name f) 5) " without a CTA group"))))
+
+(defn- tcgen05-mma!
+  "Tcgen05MMAOp and Tcgen05MMASparseOp::getIntrinsicIDAndArgs: the intrinsic of the table [disable output lane][scale input D]
+  [A in tensor memory][CTA group][A shift] (its entries spelled by these parts; A shift on a shared A notIntrinsic, refused);
+  D, A, B, idesc, enable input D, the sparse metadata, the scale and lanes when given, then kind, the CTA group (without lanes)
+  and the collector op as i32."
+  [f sp?]
+  (let [o (opd f (concat [:matrixD :matrixA :matrixB :idesc :enableInputD] (when sp? [:sparseMetadata]) [:scaleInputD :disableOutputLane]))
+        a (:matrixA o)
+        tensor? (ir/ptr-type? (:t a))
+        cg (cta-group f)
+        ashift? (flag f :aShift)
+        sc (:scaleInputD o)
+        dol (:disableOutputLane o)
+        _ (when (and ashift? (not tensor?)) (refuse (str "an NVVM " (subs (l/op-name f) 5) " with A shift on a shared A (notIntrinsic)")))
+        id (str "nvvm_tcgen05_mma" (when sp? "_sp") (if tensor? "_tensor" "_shared") (when sc "_scale_d")
+                (when dol (str "_disable_output_lane_cg" cg)) (when ashift? "_ashift"))]
+    (call! id (vec (concat [(:matrixD o) a (:matrixB o) (:idesc o) (:enableInputD o)] (when sp? [(:sparseMetadata o)])
+                           (when sc [sc]) (when dol [dol])
+                           [(i32 (enum-value mma-kinds f :kind nil))]
+                           (when-not dol [(i32 cg)])
+                           [(i32 (enum-value collector-ops f :collectorOp "discard"))])))))
+
+(defn- tcgen05-mma-block-scale!
+  "Tcgen05MMABlockScaleOp and Tcgen05MMASparseBlockScaleOp::getIntrinsicIDAndArgs: the intrinsic of the kind and the block
+  scale (the other pairs llvm_unreachable, refused); D, A, B, idesc, enable input D, the sparse metadata, the scales, the CTA
+  group and the collector op."
+  [f sp?]
+  (let [o (opd f (concat [:matrixD :matrixA :matrixB :idesc :enableInputD] (when sp? [:sparseMetadata]) [:scaleA :scaleB]))
+        a (:matrixA o)
+        kind (enum f :kind nil)
+        bs (enum f :blockScale "default")
+        suffix (get {["mxf8f6f4" "default"] "" ["mxf8f6f4" "block32"] "_block32" ["mxf4" "default"] "" ["mxf4" "block32"] "_block32"
+                     ["mxf4nvf4" "block32"] "_block32" ["mxf4nvf4" "block16"] "_block16"}
+                    [kind bs])
+        _ (when-not suffix (refuse (str "an NVVM " (subs (l/op-name f) 5) " of kind " kind " and block scale " bs " (llvm_unreachable)")))
+        id (str "nvvm_tcgen05_mma" (when sp? "_sp") (if (ir/ptr-type? (:t a)) "_tensor" "_shared") "_" kind "_block_scale" suffix)]
+    (call! id (vec (concat [(:matrixD o) a (:matrixB o) (:idesc o) (:enableInputD o)] (when sp? [(:sparseMetadata o)])
+                           [(:scaleA o) (:scaleB o) (i32 (cta-group f)) (i32 (enum-value collector-ops f :collectorOp "discard"))])))))
+
+(defn- tcgen05-mma-ws!
+  "Tcgen05MMAWsOp and Tcgen05MMAWsSparseOp::getIntrinsicIDAndArgs: the zero column mask's intrinsic when it is given; D, A, B,
+  idesc, enable input D, the sparse metadata, the mask, then kind, the collector B buffer and the collector op."
+  [f sp?]
+  (let [o (opd f (concat [:matrixD :matrixA :matrixB :idesc :enableInputD] (when sp? [:sparseMetadata]) [:zeroColMask]))
+        a (:matrixA o)
+        z (:zeroColMask o)
+        id (str "nvvm_tcgen05_mma_ws" (when sp? "_sp") (if (ir/ptr-type? (:t a)) "_tensor" "_shared") (when z "_zero_col_mask"))]
+    (call! id (vec (concat [(:matrixD o) a (:matrixB o) (:idesc o) (:enableInputD o)] (when sp? [(:sparseMetadata o)]) (when z [z])
+                           [(i32 (enum-value mma-kinds f :kind nil)) (i32 (enum-value b-buffers f :collectorBBuffer "b0"))
+                            (i32 (enum-value collector-ops f :collectorOp "discard"))])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; mma.sp.sync, mma.block_scale, mma.sp.block_scale (NVVMOps.td's MMA_SP_SYNC_INTR, MMA_BLOCK_SCALE_INTR and
+;; MMA_SP_BLOCK_SCALE_INTR: the getIntrinsicID their TableGen generates, an if per supported combination)
+
+(def ^:private fp8-types #{"e4m3" "e5m2" "e3m2" "e2m3" "e2m1"})
+
+(defn- mma-signature
+  "MMA_SIGNATURE: the fragments' PTX types that end the intrinsic's name."
+  [a b c d]
+  (apply str (map #(str "_" %) (cond (fp8-types a) [d a b c] (= a "f16") [d c] (not= a b) [a b] :else [a]))))
+
+(defn- mma-ops
+  "MMA_OPS: [geom A B C D] for each geometry and type (B A's when none are given, D C's)."
+  [geoms as bs cs ds]
+  (for [g geoms a as b (if (seq bs) bs [a]) c cs d (if (seq ds) ds [c])] [g a b c d]))
+
+(def ^:private mma-sp-sync-ops
+  "NVVM_MMA_OPS.all_mma_sp_sync_ops."
+  (let [f8 ["e4m3" "e5m2" "e3m2" "e2m3" "e2m1"]]
+    (vec (concat (mma-ops ["m16n8k16" "m16n8k32"] ["bf16"] [] ["f32"] [])
+                 (mma-ops ["m16n8k8" "m16n8k16"] ["tf32"] [] ["f32"] [])
+                 (mma-ops ["m16n8k16" "m16n8k32"] ["f16"] [] ["f16" "f32"] ["f16" "f32"])
+                 (mma-ops ["m16n8k64"] f8 f8 ["f16" "f32"] ["f16" "f32"])
+                 (mma-ops ["m16n8k64" "m16n8k128"] ["s4" "u4"] ["s4" "u4"] ["s32"] [])
+                 (mma-ops ["m16n8k32" "m16n8k64"] ["s8" "u8"] ["s8" "u8"] ["s32"] [])))))
+
+(def ^:private mma-block-scale-ops
+  "NVVM_MMA_OPS.all_mma_block_scale_ops."
+  (let [f8 ["e2m1" "e2m3" "e3m2" "e5m2" "e4m3"]]
+    (vec (concat (mma-ops ["m16n8k64"] ["e2m1"] ["e2m1"] ["f32"] []) (mma-ops ["m16n8k32"] f8 f8 ["f32"] [])))))
+
+(def ^:private mma-sp-block-scale-ops
+  "NVVM_MMA_OPS.all_mma_sp_block_scale_ops."
+  (let [f8 ["e4m3" "e5m2" "e3m2" "e2m3" "e2m1"]]
+    (vec (concat (mma-ops ["m16n8k128"] ["e2m1"] ["e2m1"] ["f32"] []) (mma-ops ["m16n8k64"] f8 f8 ["f32"] [])))))
+
+(defn- mma-sp-supported?
+  "NVVM_MMA_SP_SUPPORTED."
+  [[geom a b c d] metadata kind satf]
+  (let [int? (contains? #{"s8" "u8" "s4" "u4"} a)
+        narrow #{"e3m2" "e2m3" "e2m1"}]
+    (cond
+      (and (= satf 1) (not int?)) false
+      (and (#{"f16" "bf16" "tf32"} a) (not= a b)) false
+      (and (#{"m16n8k16" "m16n8k32" "m16n8k64"} geom) (not= c d)) false
+      (and (= kind "") (or (narrow a) (narrow b))) false
+      (and (= kind "") (= geom "m16n8k64") (or (= c "f16") (= d "f16"))) false
+      (and (not= kind "") (or (= metadata "sp") (not= geom "m16n8k64") int?)) false
+      :else true)))
+
+(defn- mma-block-scale-supported?
+  "NVVM_MMA_BLOCK_SCALE_SUPPORTED (`sp?` false) and NVVM_MMA_SP_BLOCK_SCALE_SUPPORTED: the sparse ops' geometries are twice as deep."
+  [sp? geom kind stype svs]
+  (let [k4 (if sp? "m16n8k128" "m16n8k64") k8 (if sp? "m16n8k64" "m16n8k32")]
+    (boolean
+     (or (and (= geom k4) (= kind "mxf4") (#{"" ".scale_2x"} svs) (= stype "ue8m0"))
+         (and (= geom k4) (= kind "mxf4nvf4") (= svs ".scale_2x") (= stype "ue8m0"))
+         (and (= geom k4) (= kind "mxf4nvf4") (= svs ".scale_4x") (#{"ue4m3" "ue8m0"} stype))
+         (and (= geom k8) (= kind "mxf8f6f4") (#{"" ".scale_1x"} svs) (= stype "ue8m0"))))))
+
+(defn- infer-mma-type
+  "MmaOp::inferOperandMMAType of an MLIR type's form (nil where it is std::nullopt)."
+  [t acc?]
+  (cond
+    (= t 'f64) "f64"
+    (or (= t 'f16) (= t '(vector [2] f16))) "f16"
+    (= t 'f32) (if acc? "f32" "tf32")
+    (and (symbol? t) (re-matches #"[su]?i[0-9]+" (name t))) (when acc? "s32")
+    (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t)) (= "struct" (nth t 2)))
+    (when-let [b (seq (:body (nth t 3)))] (infer-mma-type (first b) acc?))
+    :else nil))
+
+(defn- mma-geom
+  "The shape attribute's geometry, m16n8k16."
+  [f]
+  (let [m (nth (l/resolve-alias (l/attr f :shape)) 3)]
+    (str "m" (l/int-value (:m m)) "n" (l/int-value (:n m)) "k" (l/int-value (:k m)))))
+
+(defn- mma-types
+  "The A and B PTX types (the attributes, which the parser infers) and C's and D's inferred."
+  [f c-type d-type]
+  (let [a (enum f :multiplicandAPtxType nil) b (enum f :multiplicandBPtxType nil)
+        c (infer-mma-type c-type true) d (infer-mma-type d-type true)]
+    (when-not (and a b c d) (refuse (str "an NVVM " (subs (l/op-name f) 5) " whose PTX types are not inferred (" (pr-str [a b c d]) ")")))
+    [a b c d]))
+
+(defn- mma-sp-sync!
+  "MmaSpOp::getIntrinsicIDAndArgs: every operand; MMA_SP_SYNC_INTR's first supported combination of the op's geometry and
+  types, its metadata (orderedMetadata), then the kinds (\"\" before kind::f8f6f4: the op's kind is not compared) and the
+  saturations (the attribute's when given, else wrapped before satfinite); none, not_intrinsic (refused)."
+  [f]
+  (let [segs (l/dense-i32 (l/attr f :operandSegmentSizes))
+        geom (mma-geom f)
+        [a b c d] (mma-types f (nth (l/op-operand-types f) (+ (long (first segs)) (long (second segs))))
+                             (first (l/op-result-types f)))
+        metadata (if (flag f :orderedMetadata) "sp::ordered_metadata" "sp")
+        satf (when-let [x (l/attr f :intOverflowBehavior)]
+               (or ({"wrapped" 0 "satfinite" 1} (l/enum-str x)) (refuse (str "an NVVM mma.sp.sync overflow " (pr-str x)))))
+        op [geom a b c d]
+        [kind s] (when (some #{op} mma-sp-sync-ops)
+                   (first (for [kind ["" "kind::f8f6f4"] s [0 1]
+                                :when (and (mma-sp-supported? op metadata kind s) (or (nil? satf) (= satf s)))]
+                            [kind s])))]
+    (when-not kind (refuse (str "an NVVM mma.sp.sync of " (pr-str [op metadata satf]) " (not_intrinsic)")))
+    (res-of f (call! (str "nvvm_mma_" (str/replace metadata "::" "_") "_" geom "_row_col"
+                          (when (seq kind) (str "_" (str/replace kind "::" "_"))) (when (= s 1) "_satfinite")
+                          (mma-signature a b c d))
+                     (l/operand-values f)))))
+
+(defn- mma-block-scale!
+  "MmaBlockScaleOp and MmaSpBlockScaleOp::getIntrinsicIDAndArgs: every operand; MMA_BLOCK_SCALE_INTR's (MMA_SP_BLOCK_SCALE_INTR's)
+  combination of the geometry, A, B, C (the result's first element's type), the kind, the block scale format and the scale
+  vector size (getScaleVecSizeStr: .scale_1x, _2x, _4x); none, not_intrinsic (refused)."
+  [f sp?]
+  (let [rt (first (l/op-result-types f))
+        geom (mma-geom f)
+        [a b c] (mma-types f (first (:body (nth rt 3))) rt)
+        kind (enum f :kind nil)
+        stype (enum f :blockScaleFormat nil)
+        svs ({"x1" ".scale_1x" "x2" ".scale_2x" "x4" ".scale_4x"} (enum f :scaleVecSize nil))
+        op (first (filter #(= (take 4 %) [geom a b c]) (if sp? mma-sp-block-scale-ops mma-block-scale-ops)))]
+    (when-not (and op svs (mma-block-scale-supported? sp? geom kind stype svs))
+      (refuse (str "an NVVM " (subs (l/op-name f) 5) " of " (pr-str [geom a b c kind stype svs]) " (not_intrinsic)")))
+    (res-of f (call! (str (if sp? "nvvm_mma_sp_ordered_metadata_block_scale_" "nvvm_mma_block_scale_") geom "_row_col_" kind
+                          (str/replace svs "." "_") (apply mma-signature (rest op)) "_" stype)
+                     (l/operand-values f)))))
+
+(defn convert-op!
+  "convertOperation: the op's llvmBuilder (NVVMConversions.inc)."
+  [f]
+  (let [nm (l/op-name f)
+        res! #(l/set-result! f %)]
+    (case nm
+      "nvvm.tcgen05.shift"
+      (call! (str "nvvm_tcgen05_shift_down_" (cg f)) (l/operand-values f))
+      "nvvm.elect.sync"
+      (let [[m] (l/operand-values f)
+            t (call! "nvvm_elect_sync" [(or m (i32 0xFFFFFFFF))])]
+        (res! (l/extract-value! t [1] 'i1)))
+      "nvvm.pmevent"
+      (call! "nvvm_pm_event_mask"
+             [(if-let [e (l/attr f :eventId)]
+                (i16 (bit-and 0xFFFF (bit-shift-left 1 (long (l/int-value e)))))
+                (i16 (l/int-value (l/attr f :maskedEventId))))])
+      "nvvm.tcgen05.fence"
+      (call! (if (= "before" (enum f :kind nil)) "nvvm_tcgen05_fence_before_thread_sync" "nvvm_tcgen05_fence_after_thread_sync") [])
+      "nvvm.tcgen05.wait"
+      (call! (if (= "load" (enum f :kind nil)) "nvvm_tcgen05_wait_ld" "nvvm_tcgen05_wait_st") [])
+      "nvvm.tcgen05.mma_smem_desc"
+      (let [[sa ldo sdo bo ldm sw] (l/operand-values f)]
+        (res! (-> (i64 0)
+                  (pack-into-64! sa 14 0) (pack-into-64! ldo 14 16) (pack-into-64! sdo 14 32)
+                  (pack-into-64! (i32 1) 3 46) (pack-into-64! bo 3 49) (pack-into-64! ldm 1 52) (pack-into-64! sw 3 61))))
+      "nvvm.rsqrt"
+      (let [[s] (l/operand-values f) rt (l/result-type f) ftz (flag f :ftz)]
+        (res! (call! (str "nvvm_rsqrt_approx_" (when ftz "ftz_") (if (= rt 'float) "f" "d")) rt [s])))
+      "nvvm.tcgen05.commit"
+      (let [{a :addr m :multicastMask} (opd f [:addr :multicastMask])]
+        (call! (str "nvvm_tcgen05_commit" (when m "_mc") (when (= shared-as (ptr-as a)) "_shared") "_" (cg f))
+               (if m [a m] [a])))
+      "nvvm.tcgen05.alloc"
+      (let [[a n] (l/operand-values f)]
+        (call! (str "nvvm_tcgen05_alloc" (when (= shared-as (ptr-as a)) "_shared") "_" (cg f)) [a n]))
+      "nvvm.tcgen05.dealloc"
+      (call! (str "nvvm_tcgen05_dealloc_" (cg f)) (l/operand-values f))
+      "nvvm.tcgen05.relinquish_alloc_permit"
+      (call! (str "nvvm_tcgen05_relinq_alloc_permit_" (cg f)) [])
+      ("nvvm.mbarrier.complete_tx" "nvvm.mbarrier.expect_tx")
+      (let [[a n] (l/operand-values f)]
+        (call! (str "nvvm_mbarrier_" (subs nm 14) "_scope_" (if (= "cluster" (enum f :scope "cta")) "cluster" "cta")
+                    "_space_" (if (= shared-cluster-as (ptr-as a)) "cluster" "cta"))
+               'void [a n]))
+      "nvvm.clusterlaunchcontrol.try.cancel"
+      (let [[sm mb] (l/operand-values f)]
+        (call! (if (flag f :multicast) "nvvm_clusterlaunchcontrol_try_cancel_async_multicast_shared"
+                   "nvvm_clusterlaunchcontrol_try_cancel_async_shared")
+               [sm mb]))
+      "nvvm.clusterlaunchcontrol.query.cancel"
+      (res! (call! (str "nvvm_clusterlaunchcontrol_query_cancel_"
+                        ({"is_canceled" "is_canceled" "get_first_cta_id_x" "get_first_ctaid_x" "get_first_cta_id_y" "get_first_ctaid_y"
+                          "get_first_cta_id_z" "get_first_ctaid_z"} (enum f :query_type nil)))
+                   (l/operand-values f)))
+      ;; NVVM_F32UnaryApproxOp's getIntrinsicIDAndArgs
+      ("nvvm.cos" "nvvm.sin" "nvvm.log2" "nvvm.ex2")
+      (let [ftz (flag f :ftz) rt (l/result-type f)]
+        (res! (call! (case nm
+                       "nvvm.cos" (if ftz "nvvm_cos_approx_ftz_f" "nvvm_cos_approx_f")
+                       "nvvm.sin" (if ftz "nvvm_sin_approx_ftz_f" "nvvm_sin_approx_f")
+                       "nvvm.log2" (if ftz "nvvm_lg2_approx_ftz_f" "nvvm_lg2_approx_f")
+                       "nvvm.ex2" (if ftz "nvvm_ex2_approx_ftz" "nvvm_ex2_approx"))
+                     rt (l/operand-values f))))
+      "nvvm.mbarrier.init"
+      (let [[a n] (l/operand-values f)]
+        (call! (if (= shared-as (ptr-as a)) "nvvm_mbarrier_init_shared" "nvvm_mbarrier_init") [a n]))
+      "nvvm.mbarrier.inval"
+      (let [[a] (l/operand-values f)]
+        (call! (if (= shared-as (ptr-as a)) "nvvm_mbarrier_inval_shared" "nvvm_mbarrier_inval") 'void [a]))
+      "nvvm.cp.async.mbarrier.arrive"
+      (let [[a] (l/operand-values f)]
+        (call! (str "nvvm_cp_async_mbarrier_arrive" (when (flag f :noinc) "_noinc") (when (= shared-as (ptr-as a)) "_shared"))
+               'void [a]))
+      "nvvm.prmt"
+      (let [vs (l/operand-values f)
+            [lo hi sel] (if (= 3 (count vs)) vs [(first vs) nil (second vs)])
+            mode (enum f :mode "default")
+            i (long ({"default" 0 "f4e" 1 "b4e" 2 "rc8" 3 "ecl" 4 "ecr" 5 "rc16" 6} mode))]
+        (res! (call! (if (zero? i) "nvvm_prmt" (str "nvvm_prmt_" mode)) (l/result-type f)
+                     (if (< i 3) [lo hi sel] [lo sel]))))
+      "nvvm.convert.float.to.tf32"
+      (let [rnd (enum f :rnd "none") sf (when (= "satfinite" (enum f :sat "none")) "_satfinite")
+            relu (when (and (flag f :relu) (not= rnd "rna")) "_relu")]
+        (when-not (#{"rn" "rz" "rna"} rnd) (refuse (str "an NVVM convert.float.to.tf32 rounding " rnd)))
+        (res! (call! (str "nvvm_f2tf32_" rnd relu sf) (l/operand-values f))))
+      "nvvm.cp.async.bulk.global.shared.cta"
+      (let [{d :dstMem sm :srcMem n :size h :l2CacheHint bm :byteMask} (opd f [:dstMem :srcMem :size :l2CacheHint :byteMask])
+            args [d sm n (or h (i64 0)) (i1 h)]]
+        (if bm
+          (call! "nvvm_cp_async_bulk_shared_cta_to_global_bytemask" (conj args bm))
+          (call! "nvvm_cp_async_bulk_shared_cta_to_global" args)))
+      "nvvm.cp.async.bulk.shared.cluster.global"
+      (let [{d :dstMem sm :srcMem mb :mbar n :size mc :multicastMask h :l2CacheHint}
+            (opd f [:dstMem :srcMem :mbar :size :multicastMask :l2CacheHint])
+            cta? (= shared-as (ptr-as d))]
+        (call! (if cta? "nvvm_cp_async_bulk_global_to_shared_cta" "nvvm_cp_async_bulk_global_to_shared_cluster")
+               (vec (concat [d mb sm n] (when-not cta? [(or mc (i16 0))]) [(or h (i64 0))] (when-not cta? [(i1 mc)]) [(i1 h)]))))
+      "nvvm.mma.sp.sync" (mma-sp-sync! f)
+      "nvvm.mma.block_scale" (mma-block-scale! f false)
+      "nvvm.mma.sp.block_scale" (mma-block-scale! f true)
+      "nvvm.tcgen05.mma" (tcgen05-mma! f false)
+      "nvvm.tcgen05.mma.sp" (tcgen05-mma! f true)
+      "nvvm.tcgen05.mma.block_scale" (tcgen05-mma-block-scale! f false)
+      "nvvm.tcgen05.mma.sp.block_scale" (tcgen05-mma-block-scale! f true)
+      "nvvm.tcgen05.mma.ws" (tcgen05-mma-ws! f false)
+      "nvvm.tcgen05.mma.ws.sp" (tcgen05-mma-ws! f true)
+      ;; ConvertF32x4ToF{8,6,4}x4Op::getIntrinsicID: always .rs and satfinite, relu by the attribute
+      ("nvvm.convert.f32x4.to.f8x4" "nvvm.convert.f32x4.to.f6x4" "nvvm.convert.f32x4.to.f4x4")
+      (let [t (l/attr f :dstTy)
+            n4 (get ({"nvvm.convert.f32x4.to.f8x4" {'f8E4M3FN "e4m3x4" 'f8E5M2 "e5m2x4"}
+                      "nvvm.convert.f32x4.to.f6x4" {'f6E2M3FN "e2m3x4" 'f6E3M2FN "e3m2x4"}
+                      "nvvm.convert.f32x4.to.f4x4" {'f4E2M1FN "e2m1x4"}} nm) t)]
+        (when-not n4 (refuse (str "an NVVM " (subs nm 5) " of the type " (pr-str t) " (llvm_unreachable)")))
+        (res-of f (call! (str "nvvm_f32x4_to_" n4 "_rs" (if (bool-attr f :relu false) "_relu" "") "_satfinite") (l/operand-values f))))
+      ("nvvm.convert.f32x2.to.f4x2" "nvvm.convert.f16x2.to.f4x2" "nvvm.convert.bf16x2.to.f4x2" "nvvm.convert.f32x2.to.f6x2"
+       "nvvm.convert.f16x2.to.f6x2" "nvvm.convert.bf16x2.to.f6x2" "nvvm.convert.f32x2.to.f8x2" "nvvm.convert.f16x2.to.f8x2"
+       "nvvm.convert.bf16x2.to.f8x2" "nvvm.convert.f8x2.to.f16x2" "nvvm.convert.f8x2.to.bf16x2" "nvvm.convert.f6x2.to.f16x2"
+       "nvvm.convert.f6x2.to.bf16x2" "nvvm.convert.f4x2.to.f16x2" "nvvm.convert.f4x2.to.bf16x2" "nvvm.convert.f32x2.to.s2f6x2"
+       "nvvm.convert.bf16x2.to.s2f6x2" "nvvm.convert.s2f6x2.to.bf16x2" "nvvm.convert.f32x2.to.f16x2" "nvvm.convert.f32x2.to.bf16x2")
+      (convert! f nm)
+      "nvvm.tensormap.replace"
+      (let [[a nv] (l/operand-values f)]
+        (call! (str "nvvm_tensormap_replace_" (enum f :field nil)) 'void
+               (vec (concat [a] (when-let [o (l/attr f :ord)] [(i32 (l/int-value o))]) (when nv [nv])
+                            (when-let [v (l/attr f :new_value_attr)] [(i32 (tensormap-value v))])))))
+      "nvvm.tcgen05.cp"
+      (let [[ta sd] (l/operand-values f)
+            shape (subs (enum f :shape nil) 6)
+            sm (case shape
+                 "32x128b" "32x128b_warpx4"
+                 "64x128b" (if (= "warpx2_01_23" (enum f :multicast "none")) "64x128b_warpx2_01_23" "64x128b_warpx2_02_13")
+                 shape)
+            fmt (some->> (l/attr f :srcFormat) l/enum-str (str "_"))]
+        (call! (str "nvvm_tcgen05_cp_" sm fmt "_" (cg f)) [ta sd]))
+      ("nvvm.tcgen05.ld" "nvvm.tcgen05.st")
+      (let [ld? (= nm "nvvm.tcgen05.ld")
+            vs (l/operand-values f)
+            [ta v off] (if ld? [(first vs) nil (second vs)] [(first vs) (second vs) (nth vs 2 nil)])
+            num (long (ir/elem-count (if ld? (l/result-type f) (:t v))))
+            shape (subs (enum f :shape nil) 6)
+            k (case shape "16x128b" 2 "16x256b" 4 1)
+            mx (case shape "16x128b" 128 "16x256b" 128 128)
+            id (str "nvvm_tcgen05_" (if ld? "ld_" "st_") shape "_x" (quot num k))]
+        (when-not (and (>= num k) (<= num mx) (zero? (rem num k))) (refuse (str "an NVVM " (subs nm 5) " of " num " values in shape " shape)))
+        (let [p (i1 (flag f (if ld? :pack :unpack)))
+              r (call! id (if ld? (if off [ta off p] [ta p]) (if off [ta off v p] [ta v p])))]
+          (when ld? (res! r))))
+      "nvvm.tcgen05.ld.red"
+      (let [[a off] (l/operand-values f)
+            [dt rt] (l/op-result-types f)
+            num (long (ir/elem-count (l/ltype dt)))
+            fl (= 'float (l/ltype rt))
+            shape (subs (enum f :shape nil) 6)
+            _ (when-not (and (#{"32x32b" "16x32bx2"} shape) (>= num 2)) (refuse (str "an NVVM tcgen05.ld.red of shape " shape)))
+            r (call! (str "nvvm_tcgen05_ld_red_" shape "_x" num (if fl "_f32" "_i32"))
+                     (vec (concat [a] (when (= shape "16x32bx2") [off]) [(i32 (if (= "min" (enum f :op nil)) 0 1))]
+                                  (when fl [(i1 (flag f :abs)) (i1 (flag f :nan))]))))
+            [d0 d1] (l/op-results f)]
+        (l/map-value! d0 (l/extract-value! r [0] (l/ltype dt)))
+        (l/map-value! d1 (l/extract-value! r [1] (l/ltype rt))))
+      "nvvm.cp.async.bulk.tensor.shared.cluster.global"
+      (let [{[d] :dstMem [tma] :tmaDescriptor cs :coordinates [mb] :mbar im :im2colOffsets [mc] :multicastMask [h] :l2CacheHint}
+            (segs f [:dstMem :tmaDescriptor :coordinates :mbar :im2colOffsets :multicastMask :l2CacheHint :predicate])
+            cta-only (bool-attr f :isCTAOnly false)
+            cg (i32 (case (enum f :group nil) nil 0 "cta_1" 1 "cta_2" 2))]
+        (call! (tma-id (if cta-only "nvvm_cp_async_bulk_tensor_g2s_cta_" "nvvm_cp_async_bulk_tensor_g2s_") (enum f :mode "tile") (count cs))
+               (vec (concat [d mb tma] cs im
+                            (if cta-only
+                              [(or h (i64 0)) (i1 h)]
+                              [(or mc (i16 0)) (or h (i64 0)) (i1 mc) (i1 h) cg])))))
+      "nvvm.cp.async.bulk.prefetch"
+      (let [[sm n h] (l/operand-values f)]
+        (call! "nvvm_cp_async_bulk_prefetch_L2" 'void [sm n (or h (i64 0)) (i1 h)]))
+      "nvvm.cp.async.bulk.tensor.prefetch"
+      (let [{[tma] :tmaDescriptor cs :coordinates im :im2colOffsets [h] :l2CacheHint}
+            (segs f [:tmaDescriptor :coordinates :im2colOffsets :l2CacheHint])]
+        (call! (tma-id "nvvm_cp_async_bulk_tensor_prefetch_" (enum f :mode "tile") (count cs)) 'void
+               (vec (concat [tma] cs im [(or h (i64 0)) (i1 h)]))))
+      "nvvm.cp.async.bulk.tensor.global.shared.cta"
+      (let [{[tma] :tmaDescriptor [sm] :srcMem cs :coordinates [h] :l2CacheHint}
+            (segs f [:tmaDescriptor :srcMem :coordinates :l2CacheHint :predicate])]
+        (call! (tma-id "nvvm_cp_async_bulk_tensor_s2g_" (enum f :mode "tile") (count cs))
+               (vec (concat [sm tma] cs [(or h (i64 0)) (i1 h)]))))
+      "nvvm.cp.async.bulk.tensor.reduce"
+      (let [{[tma] :tmaDescriptor [sm] :srcMem cs :coordinates [h] :l2CacheHint}
+            (segs f [:tmaDescriptor :srcMem :coordinates :l2CacheHint])
+            mode (enum f :mode "tile")]
+        (when-not (#{"tile" "im2col"} mode) (refuse (str "an NVVM cp.async.bulk.tensor.reduce of mode " mode)))
+        (call! (tma-id (str "nvvm_cp_async_bulk_tensor_reduce_" (enum f :redKind nil) "_") mode (count cs))
+               (vec (concat [sm tma] cs [(or h (i64 0)) (i1 h)]))))
+      "nvvm.cp.async.bulk.shared.cluster.shared.cta"
+      (let [[d sm mb n] (l/operand-values f)]
+        (call! "nvvm_cp_async_bulk_shared_cta_to_cluster" [d mb sm n]))
+      "nvvm.prefetch"
+      (let [[a] (l/operand-values f)
+            args [(if (flag f :in_param_space) (l/cast! 'addrspacecast a '(ptr 101)) a)]
+            lvl (some-> (l/attr f :cacheLevel) l/enum-str)
+            ev (some-> (l/attr f :evictPriority) l/enum-str)
+            as (ptr-as a)]
+        (call! (cond
+                 (flag f :tensormap) "nvvm_prefetch_tensormap"
+                 (and (flag f :uniform) (= lvl "L1")) "nvvm_prefetchu_L1"
+                 (and ev (= lvl "L2")) (case ev "evict_last" "nvvm_prefetch_global_L2_evict_last"
+                                         "evict_normal" "nvvm_prefetch_global_L2_evict_normal"
+                                         (refuse (str "an NVVM prefetch eviction priority " ev)))
+                 :else (str "nvvm_prefetch_" (case as 0 "" 1 "global_" 5 "local_" (refuse (str "an NVVM prefetch in address space " as))) lvl))
+               'void args))
+      "nvvm.addf" (let [[x y] (l/operand-values f)] (lower-addf! f x y))
+      "nvvm.subf" (let [[x y] (l/operand-values f)] (lower-addf! f x (fneg! y)))
+      "nvvm.fma" (lower-fma! f)
+      "nvvm.barrier"
+      (let [{id :barrierId n :numberOfThreads} (opd f [:barrierId :numberOfThreads])
+            al (bool-attr f :aligned true)]
+        (call! (str "nvvm_barrier_cta_sync" (when al "_aligned") (if n "_count" "_all")) 'void (if n [(or id (i32 0)) n] [(or id (i32 0))])))
+      "nvvm.barrier.arrive"
+      (let [vs (l/operand-values f) [id n] (if (= 2 (count vs)) vs [nil (first vs)])]
+        (call! (if (bool-attr f :aligned true) "nvvm_barrier_cta_arrive_aligned_count" "nvvm_barrier_cta_arrive_count") 'void
+               [(or id (i32 0)) n]))
+      "nvvm.barrier.reduction"
+      (let [vs (l/operand-values f) [id p] (if (= 2 (count vs)) vs [nil (first vs)])
+            c (if (ir/constant? p)
+                (ir/fold-icmp "ne" p (i32 0))
+                (l/emit! {:t 'i1 :form (fn [w] (list 'icmp :ne 'i32 ((:v w) p) ((:v w) (i32 0))))}))
+            r (call! (str "nvvm_barrier_cta_red_" (enum f :reductionOp nil) (when (bool-attr f :aligned true) "_aligned") "_all")
+                     [(or id (i32 0)) c])]
+        (res! (l/cast! 'zext r 'i32)))
+      "nvvm.fence.sc.cluster" (call! "nvvm_fence_sc_cluster" [])
+      "nvvm.fence.mbarrier.init" (call! "nvvm_fence_mbarrier_init_release_cluster" [])
+      "nvvm.fence.sync_restrict"
+      (call! (if (= "acquire" (enum f :order nil)) "nvvm_fence_acquire_sync_restrict_space_cluster_scope_cluster"
+                 "nvvm_fence_release_sync_restrict_space_cta_scope_cluster") [])
+      "nvvm.fence.proxy.sync_restrict"
+      (call! (if (= "acquire" (enum f :order nil)) "nvvm_fence_proxy_async_generic_acquire_sync_restrict_space_cluster_scope_cluster"
+                 "nvvm_fence_proxy_async_generic_release_sync_restrict_space_cta_scope_cluster") [])
+      "nvvm.fence.proxy"
+      (call! (case (enum f :kind nil)
+               "alias" "nvvm_fence_proxy_alias"
+               "async" "nvvm_fence_proxy_async"
+               "async.global" "nvvm_fence_proxy_async_global"
+               "async.shared" (if (= "cta" (enum f :space nil)) "nvvm_fence_proxy_async_shared_cta" "nvvm_fence_proxy_async_shared_cluster")
+               (refuse (str "an NVVM fence.proxy kind " (enum f :kind nil))))
+             [])
+      ("nvvm.fence.proxy.acquire" "nvvm.fence.proxy.release")
+      (let [rel (= nm "nvvm.fence.proxy.release")]
+        (when-not (and (= "generic" (enum f :fromProxy "generic")) (= "tensormap" (enum f :toProxy "tensormap")))
+          (refuse "an NVVM fence.proxy between other proxies"))
+        (call! (str "nvvm_fence_proxy_tensormap_generic_" (if rel "release" "acquire") "_" (enum f :scope nil))
+               (if rel [] (vec (l/operand-values f)))))
+      ("nvvm.mbarrier.arrive.nocomplete" "nvvm.mbarrier.arrive_drop.nocomplete")
+      (let [[a n] (l/operand-values f)]
+        (res! (call! (str "nvvm_mbarrier_" (if (= nm "nvvm.mbarrier.arrive.nocomplete") "arrive" "arrive_drop") "_noComplete"
+                          (when (= shared-as (ptr-as a)) "_shared"))
+                     (l/result-type f) [a n])))
+      ("nvvm.mbarrier.arrive" "nvvm.mbarrier.arrive_drop")
+      (let [[a n] (l/operand-values f)
+            id (str "nvvm_mbarrier_" (subs nm 14) (when (bool-attr f :relaxed false) "_relaxed") (scope-space f a))
+            mb (to-shared a)]
+        (if (and (nil? n) (= id "nvvm_mbarrier_arrive_scope_cta_space_cta"))
+          (single-result! f "nvvm_mbarrier_arrive_shared" [mb])
+          (single-result! f id [mb (or n (i32 1))])))
+      ("nvvm.mbarrier.arrive.expect_tx" "nvvm.mbarrier.arrive_drop.expect_tx")
+      (let [[a n] (l/operand-values f)
+            id (str "nvvm_mbarrier_" (str/replace (subs nm 14) "." "_") (when (bool-attr f :relaxed false) "_relaxed") (scope-space f a))
+            v (call! id [(to-shared a) n])]
+        (when (seq (l/op-results f)) (l/set-result! f v)))
+      "nvvm.mbarrier.try_wait"
+      (let [[a s t] (l/operand-values f)]
+        (single-result! f (str "nvvm_mbarrier_try_wait" (when (= 'i32 (:t s)) "_parity") (when t "_tl")
+                               (when (bool-attr f :relaxed false) "_relaxed")
+                               "_scope_" (if (= "cluster" (enum f :scope "cta")) "cluster" "cta") "_space_cta")
+                        (if t [(to-shared a) s t] [(to-shared a) s])))
+      "nvvm.sqrt.approx"
+      (res! (call! (if (flag f :ftz) "nvvm_sqrt_approx_ftz_f" "nvvm_sqrt_approx_f") (l/result-type f) (l/operand-values f)))
+      ("nvvm.sqrt" "nvvm.divf")
+      (let [rt (l/result-type f) ftz (flag f :ftz) rnd (enum f :rnd "none") op (subs nm 5)
+            sfx (if (= rt 'float) (if ftz "_ftz_f" "_f") "_d")]
+        (res! (call! (cond
+                       (and (= nm "nvvm.divf") (flag f :approx)) (if ftz "nvvm_div_approx_ftz_f" "nvvm_div_approx_f")
+                       (and (= nm "nvvm.divf") (flag f :full)) (if ftz "nvvm_div_full_ftz" "nvvm_div_full")
+                       (#{"rn" "rm" "rp" "rz"} rnd) (str "nvvm_" (if (= op "divf") "div" op) "_" rnd sfx)
+                       :else (refuse (str "an NVVM " op " rounding " rnd)))
+                     rt (l/operand-values f))))
+      "nvvm.mbarrier.test.wait"
+      (let [[a s] (l/operand-values f)
+            par (= 'i32 (:t s))
+            a (to-shared a)]
+        (res! (call! (str "nvvm_mbarrier_test_wait" (when par "_parity") (when (bool-attr f :relaxed false) "_relaxed")
+                          "_scope_" (if (= "cluster" (enum f :scope "cta")) "cluster" "cta") "_space_cta")
+                     'i1 [a s])))
+      (if (and (str/starts-with? nm "nvvm.read.ptx.sreg.") (intr/op-entry nm))
+        ;; NVVM_PureSpecialRangeableRegisterOp: baseLlvmBuilder, setRangeRetAttrCode, baseLlvmBuilderCoda
+        (l/convert-intrinsic-op! f (intr/op-entry nm) (if-let [r (l/attr f :range)] [(l/range-attr r)] []))
+        (refuse (str "the NVVM operation " nm " (its llvmBuilder not ported)"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; NVVMDialectLLVMIRTranslationInterface's amendOperation and convertParameterAttr
+
+(defn- dims
+  "formatv(\"{0:$[,]}\") of a DenseI32ArrayAttr's values."
+  [v]
+  (let [xs (l/dense-i32 v)]
+    (if (nil? xs) (refuse (str "an NVVM dimension attribute " (pr-str v))) (str/join "," xs))))
+
+(defn amend-function
+  "amendOperation of an llvm.func's NVVM attribute: the changes to its record ({:fn-attrs [...]} or {:cconv TEXT})."
+  [nm v & _]
+  (case nm
+    "nvvm.maxntid" {:fn-attrs [["nvvm.maxntid" (dims v)]]}
+    "nvvm.reqntid" {:fn-attrs [["nvvm.reqntid" (dims v)]]}
+    "nvvm.cluster_dim" {:fn-attrs [["nvvm.cluster_dim" (dims v)]]}
+    "nvvm.cluster_max_blocks" {:fn-attrs [["nvvm.maxclusterrank" (str (ir/unsigned-of (l/int-value v) 64))]]}
+    "nvvm.minctasm" {:fn-attrs [["nvvm.minctasm" (str (ir/unsigned-of (l/int-value v) 64))]]}
+    "nvvm.maxnreg" {:fn-attrs [["nvvm.maxnreg" (str (ir/unsigned-of (l/int-value v) 64))]]}
+    "nvvm.kernel" {:cconv "ptx_kernel"}
+    "nvvm.blocksareclusters" {:fn-attrs [["nvvm.blocksareclusters"]]}
+    {}))
+
+(defn amend-global!
+  "amendOperation of an llvm.mlir.global's NVVM attribute: nvvm.managed the nvvm.annotations entry !{ptr @g, !\"managed\", i32 1}."
+  [gname nm v]
+  (when (= nm "nvvm.managed")
+    (l/named-md-add! "nvvm.annotations"
+                     (l/md-tuple [(l/md-const (or (l/lookup-global gname) (fail (str "unknown global " gname))))
+                                  (l/md-string "managed") (l/md-const (i32 1))]))))
+
+(defn amend-op!
+  "amendOperation of another op than a function or a global: failure()."
+  [f nm v]
+  (refuse (str "an NVVM dialect attribute " nm " on " (l/op-name f) " (amendOperation's failure)")))
+
+(defn param-attr
+  "convertParameterAttr: nvvm.grid_constant the string attribute \"nvvm.grid_constant\"."
+  [nm v]
+  (when (= nm "nvvm.grid_constant") ["nvvm.grid_constant"]))
