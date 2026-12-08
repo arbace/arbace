@@ -179,13 +179,34 @@ The six runs pass: Arith's and Math's `test-apfloat-emulation*.mlir` (`--convert
 `test-arith-expand-truncf-extf.mlir` (f4E2M1FN's truncf and extf; `--arith-expand="include-f4e2m1=true"`'s lowering
 gives APFloat's conversion on its cases).
 
-## 5. Results (2026-12-08, N2: the runtime verification and the floats, on mlir2-1208 at 1a673549a)
+### Linalg's YAML ops (N2)
 
-`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 118 files of
+A named op's body is its region in the generic print (repr/mlir builds it from mlir/linalg-named-ops.edn's assignments, as
+the generated regionBuilder does); what the print does not hold is a YAML op's indexing maps and index attributes. Before N2
+the driver restated the maps of mmt4d and six convolutions in Go; since N2 none is restated: `arbace.mlir.mliri/linalg-yaml-table`
+reads the pinned LinalgNamedStructuredOps.yaml through `arbace.mlir.linalg-yaml/read-configs` (the reader that made
+mlir/linalg-named-ops.edn, whose sha256 of the YAML it requires, and whose ops it requires to name each op) and writes
+`WORK/linalg-yaml.tsv`, a line per op whose maps are not rank-polymorphic (57 of the YAML's 81: every convolution,
+depthwise convolution, pooling, quantized and mmt4d op, matvec, vecmat, dot, fill_rng_2d...; the elementwise ones'
+`affine_map<() -> ()>` stay the driver's, built for the operands' rank): its static indexing maps as the YAML writes them and
+each index attribute's symbols (its index_attr_map) and default_indices. Every run gets it (`--linalg-yaml`); the driver runs
+any op the table names as a structured op. The :beside check's `linalg-yaml` row holds it: `mliridriver linalg-yaml TABLE`
+prints the table as the driver parsed it (its maps by its own printer), byte for byte Arbace's. The YAML ops beyond the
+Integration tests' top level (their tests are in Linalg/CPU/ArmSVE and SparseTensor/CPU) are run by mliri's own test,
+`test/mlir/mliri-own/yaml-ops.mlir` (listed in test/mlir/mliri-files.txt as `@` and its path in the checkout):
+pooling_nhwc_max, pooling_nhwc_sum with strides, depthwise_conv_1d_nwc_wc and quantized_matmul against values computed by
+hand. Controls: `:no-yaml` (a convolution's run without the table must fail), `:yaml-mutate` (the depthwise map shifted must
+fail), `:break` on pooling_nhwc_max and quantized_matmul, `:yaml-echo-mutate` (mmt4d's map in the driver's print changed must
+differ).
+
+## 5. Results (2026-12-08, N2: the runtime verification, the floats and the YAML ops, on mlir2-1208 at 1a673549a)
+
+`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 119 files of
 `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU, Linalg/CPU,
-Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU), 115 read by repr/mlir, 159 runs, **157 pass**, 2 fail, every
-non-pass in a class; the :beside check 115 of 115 (its walks too); the floats 33 of 40 (semantics 18 of 18, values 11 of 11,
-NaN bits 4 of 11, the other 7 in `:arbace-apfloat-nan`). By family (runs passing / runs; files unread):
+Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; mliri's own yaml-ops.mlir), 116 read by repr/mlir, 160
+runs, **158 pass**, 2 fail, every non-pass in a class; the :beside check 116 of 116 (its walks too); beside it 34 of 41: the
+Linalg YAML table 1 of 1, the float semantics 18 of 18, values 11 of 11, NaN bits 4 of 11 (the other 7 in
+`:arbace-apfloat-nan`). By family (runs passing / runs; files unread):
 
 | family | runs | unread files |
 |---|---|---|
@@ -200,10 +221,12 @@ NaN bits 4 of 11, the other 7 in `:arbace-apfloat-nan`). By family (runs passing
 | Tensor | 8 / 8 | 0 |
 | Tosa/CPU | 0 / 0 | 1 |
 | Vector/CPU | 57 / 57 | 2 |
+| mliri-own | 1 / 1 | 0 |
 
 History: at the foundation's base (7d6e45986) 98 files were read and 100 of 134 runs passed; with the integration head f841552a7
 merged (E1b's transform ops, E1's alias fix, E2's linalg regions: 17 more files read) and the convolutions, mmt4d, pack and unpack,
-124 of 159 (track N); with the runtime verification (§4), 151 of 159; with the floats (§4), 157 of 159 (N2).
+124 of 159 (track N); with the runtime verification (§4), 151 of 159; with the floats (§4), 157 of 159; with the YAML ops'
+table (§4) the same, and mliri's own test of them, 158 of 160 (N2).
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
@@ -228,7 +251,8 @@ vector.transfer_read, scf.for, linalg.conv_2d_nhwc_hwcf, linalg.mmt4d, linalg.pa
 program), `:beside-mutate` (the driver's print with one token changed must read to other forms); since N2 the runtime verification's
 `:no-rv`, `:rv-mutate` and `:walk-mutate` (§4), and the floats' `:semantics-mutate` (the driver's table with one field of a
 type changed must differ from Arbace's: f8E4M3FN's maximum exponent, f8E5M2FNUZ's NaN encoding, f4E2M1FN's non-finite
-behaviour) and `:floats-mutate` (a decoded pattern changed must differ). 31 controls, all as they must be.
+behaviour) and `:floats-mutate` (a decoded pattern changed must differ), and the YAML ops' (§4). 36 controls, all as they must
+be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -250,6 +274,6 @@ operand is a memref): the rule for such ops above came from it.
 ## 8. Next
 
 The next burst starts from: vector.shuffle's and tosa's
-readers (ML4: 3 files); ComplexToStandard's formulas for the other complex ops; the rest of the YAML's named ops (pooling,
-depthwise and quantized convolutions) as data generated from the YAML; the Integration subdirectories (Vector/CPU/ArmSVE, AMX,
-X86: scalable vectors and target intrinsics), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.
+readers (ML4: 3 files, D2's and P's, to measure when they land); ComplexToStandard's formulas for the other complex ops; the
+Integration subdirectories (Linalg/CPU/ArmSVE and Vector/CPU/ArmSVE, AMX, X86: scalable vectors and target intrinsics, their
+runner `%mcr_aarch64_cmd`), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.

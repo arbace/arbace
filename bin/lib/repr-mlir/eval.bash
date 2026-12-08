@@ -60,6 +60,10 @@ mliri_eval() {
     "$mliri_exe" print "$work/gen/$name.mlir" > "$work/rt/$name.mlir" 2> "$work/rt/$name.err" || rm -f "$work/rt/$name.mlir"
     "$mliri_exe" walk "$work/gen/$name.mlir" > "$work/rt/$name.walk" 2>> "$work/rt/$name.err" || rm -f "$work/rt/$name.walk"
   done < <(awk -F'\t' '$3 == "read" {print $1}' "$work/files.tsv")
+  # Linalg's YAML ops' table as the driver reads it (the :beside check's)
+  if [ -f "$work/linalg-yaml.tsv" ]; then
+    "$mliri_exe" linalg-yaml "$work/linalg-yaml.tsv" > "$work/rt/linalg-yaml.tsv" 2> "$work/rt/linalg-yaml.err" || rm -f "$work/rt/linalg-yaml.tsv"
+  fi
   # the floats: the driver's semantics table and the conversions of each type of at most 8 bits (the :beside check's)
   "$mliri_exe" semantics > "$work/rt/semantics.tsv" 2> "$work/rt/semantics.err" || rm -f "$work/rt/semantics.tsv"
   for name in $(awk -F'\t' '$5 <= 8 {print $1}' "$work/rt/semantics.tsv" 2>/dev/null); do
