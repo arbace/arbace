@@ -8,7 +8,9 @@
   CastOpInterface, mlir/lib/Dialect/MemRef/IR/MemoryAccessOpInterfaces.cpp's IndexedAccessOpInterface, memref.get_global's
   SymbolUserOpInterface). A check this port cannot answer from the forms (a layout it cannot reduce to strides, an
   affine expression to simplify) is skipped, never guessed. Loading it registers the ports (verify-util/port!)."
-  (:require [arbace.repr.mlir.asm :as asm]
+  (:require [arbace.repr.mlir.affine :as af]
+            [arbace.repr.mlir.affine-simplify :as as]
+            [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.ops.common :as c]
             [arbace.repr.mlir.ops.verify-util :as vu]))
 
@@ -1105,15 +1107,82 @@
   (and (c/affine-map? m) (zero? (c/map-num-symbols m)) (= (c/map-num-dims m) (count (c/map-results m)))
        (let [ps (map c/dim-position (c/map-results m))] (and (every? some? ps) (apply distinct? ps)))))
 
-;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: TransposeOp::verify. The result type against the canonical transposed input
-;; type (MemRefType::canonicalizeStridedLayout, simplifyAffineExpr's canonical expressions) is not ported.
+;; A memref's layout as MLIR stores it (queue 633 E1g, for transpose): [:strided strides offset] (a StridedLayoutAttr,
+;; kDynamic for `?`) or [:map MAP] (an AffineMapAttr, MLIR's map: affine-simplify's build-map; no layout written is
+;; MemRefType::get's identity map of the rank)
+
+(defn- identity-of-rank [^long n] (list 'affine-map n 0 (mapv as/dim-expr (range n))))
+
+(defn- stored-layout [t]
+  (let [l (memref-layout t)]
+    (cond (nil? l) [:map (identity-of-rank (c/rank t))]
+          (= 'strided (first l)) (let [[s o] (strided-parts l)] [:strided s o])
+          :else [:map (as/build-map l)])))
+
+;; mlir/lib/IR/BuiltinAttributes.cpp: makeStridedLinearLayoutMap (StridedLayoutAttr::getAffineMap): the offset (a constant,
+;; or symbol 0 when dynamic) plus each dimension times its stride (a constant, or the next symbol when dynamic), through
+;; AffineExpr's operators
+(defn- strided-linear-map [strides ^long offset]
+  (let [[e ns] (if (= KD offset) [(as/sym-expr 0) 1] [offset 0])
+        [e ns] (reduce (fn [[e ns] [i s]]
+                         (let [[m ns] (if (= KD s) [(as/sym-expr ns) (inc (long ns))] [s ns])]
+                           [(as/add e (as/mul (as/dim-expr i) m)) ns]))
+                       [e ns] (map-indexed vector strides))]
+    (list 'affine-map (count strides) ns [e])))
+
+(defn- layout-map "MemRefLayoutAttrInterface::getAffineMap." [[k a b]] (if (= :map k) a (strided-linear-map a b)))
+
+;; mlir/lib/IR/BuiltinTypes.cpp: MemRefType::canonicalizeStridedLayout, of a shape and a stored layout
+(defn- canonicalize-strided-layout [shape lay]
+  (let [[_ nd ns xs :as m] (layout-map lay)
+        nd (long nd) ns (long ns)
+        default [:map (identity-of-rank (count shape))]]
+    (cond (as/identity-map? m) lay
+          (not= 1 (count xs)) lay
+          (and (zero? nd) (zero? ns)) (if (and (number? (first xs)) (zero? (long (first xs)))) default lay)
+          (empty? shape) lay
+          :else (let [e (as/simplify-affine-expr (first xs) nd ns)]
+                  (if (= e (as/canonical-strided-layout-expr shape))
+                    default
+                    [:map (list 'affine-map nd ns [e])])))))
+
+(defn- stored-strides-and-offset
+  "MemRefType::getStridesAndOffset of a stored layout: [strides offset] as longs (kDynamic), nil when not strided."
+  [shape [k a b]]
+  (if (= :strided k) [a b] (as/int-strides-and-offset a shape)))
+
+(defn- stored-type-text
+  "A memref of a stored layout as AsmPrinter prints it: an identity AffineMapAttr elided, the map's expressions as MLIR built
+  them (affine-simplify's print), the memory space as MemRefType::get keeps it."
+  [shape elt [k a b :as lay] space]
+  (let [l (case k :map (when-not (as/identity-map? a) a) :strided (strided-form a b))]
+    (binding [af/*built-print* (fn [e _] (as/print-expr e))]
+      (c/type-text (memref-form shape elt l space)))))
+
+;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: TransposeOp::verify; inferTransposeResultType (the input's strides and offset
+;; permuted by applyPermutationMap, a StridedLayoutAttr) and the result type, each through canonicalizeStridedLayout,
+;; compared as MLIR uniques types (shape, element type, the stored layout, the memory space); the result type printed as
+;; written, the canonical one as computed (queue 633 E1g). Skipped when the input's layout is not strided (the C++
+;; asserts) or this port cannot tell.
 (defn- verify-transpose [op]
-  (let [p (c/get-attr op "permutation") in (group-type op "in")]
+  (let [p (c/get-attr op "permutation") in (group-type op "in") rt (result-type op)]
     (when (c/affine-map? p)
       (cond (not (if (empty? (c/map-results p)) (and (zero? (c/map-num-dims p)) (zero? (c/map-num-symbols p))) (permutation-map? p)))
             (c/op-error op "expected a permutation map")
             (and (c/ranked-memref-type? in) (not= (c/map-num-dims p) (c/rank in)))
-            (c/op-error op "expected a permutation map of same rank as the input")))))
+            (c/op-error op "expected a permutation map of same rank as the input")
+            (and (c/ranked-memref-type? in) (c/ranked-memref-type? rt))
+            (let [shape (dims in) lin (stored-layout in)]
+              (when-let [[strides offset] (stored-strides-and-offset shape lin)]
+                (let [perm (fn [xs] (mapv #(nth xs (c/dim-position %)) (c/map-results p)))
+                      ishape (perm shape)
+                      canon (canonicalize-strided-layout ishape [:strided (perm strides) offset])
+                      rshape (dims rt) rlay (stored-layout rt)]
+                  (when-not (and (= rshape ishape) (= (c/element-type rt) (c/element-type in)) (same-space? rt in)
+                                 (= (canonicalize-strided-layout rshape rlay) canon))
+                    (c/op-error op (str "result type '" (stored-type-text rshape (c/element-type rt) rlay (memref-space rt))
+                                        "' is not equivalent to the canonical transposed input type '"
+                                        (stored-type-text ishape (c/element-type in) canon (memref-space in)) "'"))))))))))
 
 ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: ViewOp::verify (emitError: the message alone)
 (defn- verify-view [op]

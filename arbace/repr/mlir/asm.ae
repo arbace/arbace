@@ -1446,23 +1446,78 @@
       (some (fn [[k v]]
               (when (and (not (inherent (name-of k))) (seq? v) (= 'dialect-attr (first v)))
                 (when-let [f (.get ^java.util.Map attr-symbol-users [(str (nth v 1)) (str (nth v 2))])]
-                  (port-result (f op v)))))
+                  (let [r (port-result (f op v))] (when (some? (port-message r)) r)))))
             (sort-by #(name-of (key %)) (op-discardable-attrs op))))))
+
+;; E1g (queue 633): a port's result map may carry :remarks [[FORM-or-nil MSG] ...] (mlir::emitRemark at FORM's location, nil
+;; the op's): without :message it is a success whose remarks are emitted, with :message they come before the error
+;; (test.verifiers' verify and verifyRegions). *port-remarks*, when bound to a java.util.List, collects the remarks of the
+;; successes verify-result walks past.
+(def ^:dynamic *port-remarks* nil)
+
+(defn port-failure? "A port's result that fails (a message, or a map with one); a map of :remarks alone succeeds." [r]
+  (some? (port-message r)))
+
+(defn- failed
+  "`r`, the port's result on `op`, when it fails, else nil, its :remarks (a success's) added to *port-remarks* when bound
+  ([FORM MSG], a nil FORM as `op`)."
+  [r op]
+  (if (port-failure? r)
+    r
+    (do (when-let [^java.util.List l (and (map? r) *port-remarks*)] (doseq [[o m] (:remarks r)] (.add l [(or o op) m]))) nil)))
+
+;; E1g (queue 633): the dialects' verifyOperationAttribute (IR/Verifier.cpp:299-309, OperationVerifier::verifyOnEntrance(Operation&)
+;; before verifyInvariants, for every op, registered or not): DIALECT's (f op attr-name value) -> nil or a port's result, for
+;; each discardable attribute of the op whose name's dialect (its prefix before the first `.`, NamedAttribute::getNameDialect)
+;; registers one.
+(defonce ^:private op-attribute-verifiers (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register-op-attribute-verifier!
+  "DIALECT's verifyOperationAttribute: (f op attr-name value) -> nil or a port's result (E1g); f nil removes it."
+  [^String dialect f]
+  (if f (.put ^java.util.Map op-attribute-verifiers dialect f) (.remove ^java.util.Map op-attribute-verifiers dialect)))
+
+(defn op-attribute-verifier "The verifyOperationAttribute registered for DIALECT, nil when none." [^String dialect]
+  (.get ^java.util.Map op-attribute-verifiers dialect))
+
+(defn verify-op-attributes
+  "OperationVerifier::verifyOnEntrance's loop over Operation::getDiscardableAttrDictionary (the dictionary's attributes that
+  are not the op's inherent ones, by name): each one's dialect's verifyOperationAttribute (register-op-attribute-verifier!);
+  nil, or the first failure's port result (port-result)."
+  [op]
+  (when-not (.isEmpty ^java.util.Map op-attribute-verifiers)
+    (let [inherent (set (map #(:name (into {} %)) (:attributes (op-def (op-name op)))))]
+      (some (fn [[k v]]
+              (let [n (name-of k) i (.indexOf n ".")]
+                (when (and (pos? i) (not (inherent n)))
+                  (when-let [f (.get ^java.util.Map op-attribute-verifiers (subs n 0 i))]
+                    (failed (port-result (f op n v)) op)))))
+            (sort-by #(name-of (key %)) (op-discardable-attrs op))))))
+
+;; E1g (queue 633): the reader's warnings. *reader-warnings*, when bound to a java.util.List, receives [LOC-or-nil MSG] for each
+;; warning the read emits (reader-warning!; nil: an unknown location, as linalg's region builder's emitWarning); a check binds it
+;; around the read and emits them before the read's error.
+(def ^:dynamic *reader-warnings* nil)
+
+(defn reader-warning! "A warning of the read at LOC (nil: unknown), kept in *reader-warnings* when bound." [loc ^String msg]
+  (when-let [^java.util.List l *reader-warnings*] (.add l [loc msg])))
 
 (defn verify-result
   "verify-failure's first failure as the port gave it (asm/port-result: its map while port-results-at is set), the
-  :verify-hook's message, or nil."
+  :verify-hook's message, or nil. Each op's dialects' verifyOperationAttribute (verify-op-attributes) before its :verify
+  (E1g); a success's :remarks go to *port-remarks* when bound."
   [forms]
   (binding [*verify-forms* forms]
     (let [tops (filter #(and (seq? %) (= 'op (first %))) forms)]
       (or (some (fn walk [op]
                   (let [reg (.get op-registry (op-name op))]
-                    (or (when-let [f (:verify reg)] (f op))
+                    (or (verify-op-attributes op)
+                        (when-let [f (:verify reg)] (failed (f op) op))
                         (some walk (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))
-                        (when-let [g (:verify-regions reg)] (g op)))))
+                        (when-let [g (:verify-regions reg)] (failed (g op) op)))))
                 tops)
           (some (fn uses [op]
-                  (or (when-let [u (:verify-symbol-uses (.get op-registry (op-name op)))] (u op))
+                  (or (when-let [u (:verify-symbol-uses (.get op-registry (op-name op)))] (failed (u op) op))
                       (attr-symbol-uses op)
                       (some uses (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))))
                 tops)

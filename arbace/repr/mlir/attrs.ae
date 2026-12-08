@@ -651,10 +651,32 @@
 (defn- has-parse? "The def has a static parse (a format, an empty one, or a custom one)." [df]
   (let [df (with-empty-format df)] (boolean (and df (or (:assembly-format df) (:has-custom-assembly-format df))))))
 
+(def ^:private hand-classes
+  "queue 633 E1g: the C++ attribute classes of no ODS def whose classof a dialect writes by hand (LLVMAttrs.cpp's
+  TBAANodeAttr::classof, ...): the class's name to the [dialect mnemonic] pairs of the defs it admits (register-hand-class!)."
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register-hand-class!
+  "A hand-written attribute class's classof (queue 633 E1g): `pairs` the [dialect mnemonic] of the defs it admits; a field of
+  that class then refuses any other dialect attribute (\"invalid kind of attribute specified\"), as class-check! does for a
+  def's class."
+  [^String cls pairs]
+  (if pairs
+    (.put ^java.util.concurrent.ConcurrentHashMap hand-classes cls (set pairs))
+    (.remove ^java.util.concurrent.ConcurrentHashMap hand-classes cls)))
+
+(defn hand-class "The [dialect mnemonic] pairs register-hand-class! gave `cls`, nil when none." [^String cls]
+  (.get ^java.util.concurrent.ConcurrentHashMap hand-classes cls))
+
 (defn- class-check!
   "parseCustomAttributeWithFallback's dyn_cast: the value is of the parameter's class, else \"invalid kind of attribute
   specified\" (only checked for a dialect class: the builtin ones' kinds are the verifier's)."
   [p fld v loc]
+  ;; queue 633 E1g: a hand-written class (register-hand-class!), the value alias-resolved as below
+  (when-let [ok (and (nil? (:def fld)) (:class fld) (.get ^java.util.concurrent.ConcurrentHashMap hand-classes (:class fld)))]
+    (let [w (if (and (seq? v) (= 'attr-alias (first v))) (asm/attr-alias-value p (second v)) v)]
+      (when (and (dialect-form? w) (not (contains? ok [(second w) (nth w 2)])))
+        (emit-error! p "invalid kind of attribute specified" loc))))
   (when-let [df (:def fld)]
     ;; an alias's use is its value (the aliases defined so far, as MLIR's parser resolves them)
     (let [w (if (and (seq? v) (#{'attr-alias 'type-alias} (first v)))
