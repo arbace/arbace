@@ -105,3 +105,8 @@ See "Log" at the end, newest last.
   then, with at least 35 GB of disk free, runs `HEAVY_MEM_GIB=24 /root/arbace/bin/heavy-lock bin/rust-front exe-build` (unset
   ARBACE_HOST_EXE, ARBACE_GOCACHE_TRIM_DRY=1); its decisions in .tmp/queue-after-gate.out. Then phase 3: `.tmp/val/eval-all.sh` and the
   same with comp, under heavy-lock (HEAVY_MEM_GIB=18), then `.tmp/val/cmp.sh SAMPLE`.
+- 12:02 UTC: 622's gate build passed (`gate-build rc=0 seconds=13434`); /root/arbace/.tmp/gate-exe/321c57ec093123cef791/amd64 holds
+  arbace, aot/, aot.key = d2b9e199d930... (this branch's arbace_aot_key) and an executable whose :runtime is 1f8fd557855f... (this
+  branch's arbace_runtime_key): program_base's choice is that build, no base build. But the disk had 24 GB free (< 35): the watcher
+  queued nothing (.tmp/queue-after-gate.out). Waiting for the coordinator's go-ahead; to queue by hand then:
+  `cd /root/arbace/.tmp/worktrees/rf14a-compiled-front && export TMPDIR=$PWD/.tmp/tmp ARBACE_GOCACHE_TRIM_DRY=1 HEAVY_MEM_GIB=24 && unset ARBACE_HOST_EXE ARBACE_HEAVY_CMD && setsid nohup /usr/bin/time -v /root/arbace/bin/heavy-lock bin/rust-front exe-build > .tmp/exe-build.out 2> .tmp/exe-build.time < /dev/null &`
