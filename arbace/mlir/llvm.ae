@@ -434,6 +434,8 @@
   #{"align" "allockind" "allocsize" "dereferenceable" "dereferenceable_or_null" "memory" "nofpclass" "captures" "dead_on_return"
     "alignstack" "uwtable" "vscale_range" "denormal_fpenv"})
 
+(declare memory-effects)
+
 (defn- int-attr
   "Attribute::get(Ctx, Kind, Val) of an int kind, as an attribute value."
   [k ^long n]
@@ -446,6 +448,11 @@
                   (list :allocsize (if (= m 0xFFFFFFFF) (str e) (str e "," m))))
     "vscale_range" (let [lo (unsigned-bit-shift-right n 32) hi (bit-and n 0xFFFFFFFF)] (list :vscale_range (str lo "," hi)))
     "uwtable" (case n 2 :uwtable 1 '(:uwtable "sync") (refuse "uwtable(none)"))
+    ;; MemoryEffects::createFromIntValue (ModRef.h): two bits a location, IRMemLocation's order
+    "memory" (let [mr #(nth ["none" "read" "write" "readwrite"] (bit-and (unsigned-bit-shift-right n (* 2 (long %))) 3))]
+               (list :memory (memory-effects (list 'dialect-attr "llvm" "memory_effects"
+                                                   {:argMem (mr 0) :inaccessibleMem (mr 1) :errnoMem (mr 2) :other (mr 3)
+                                                    :targetMem0 (mr 4) :targetMem1 (mr 5)}))))
     (refuse (str "the passthrough attribute " k " with a value"))))
 
 (defn- passthrough-attr
@@ -1147,6 +1154,27 @@
                            (emit! {:t rt :form (fn [w] (apply list 'getelementptr (concat flags [et (tv w base)] (map #(tv w %) idxs))))}))))
         (= nm "llvm.va_arg") (let [[a] (operand-values f) rt (result-type f)]
                                (set-result! f (emit! {:t rt :form (fn [w] (list 'va_arg (tv w a) rt))})))
+        ;; convertOperationImpl's InlineAsmOp: InlineAsm::get of (result, operands) and a call of it, its tail call kind, the
+        ;; operands' elementtype attributes at index i + 1 when the op has a result (the return's index when it has none)
+        (= nm "llvm.inline_asm")
+        (let [args (operand-values f)
+              rts (op-result-types f)
+              ret (if (seq rts) (ltype (first rts)) 'void)
+              intel? (when-let [d (attr f :asm_dialect)] (= 1 (long (int-value d))))
+              asm {:k :asm :t 'ptr :asm (attr f :asm_string) :constraints (attr f :constraints)
+                   :flags (vec (concat (when (flag? f :has_side_effects) ['sideeffect]) (when (flag? f :is_align_stack) ['alignstack])
+                                       (when intel? ['inteldialect])))}
+              tk (or (enum-str (attr f :tail_call_kind)) "none")
+              shift (if (seq rts) 1 0)
+              idx-attrs (into {} (keep-indexed (fn [i d] (let [d (resolve-alias d)]
+                                                         (when (and (map? d) (seq d))
+                                                           [(+ i shift) [(list :elementtype (list 'type (ltype (:elementtype d))))]])))
+                                               (or (resolve-alias (attr f :operand_attrs)) [])))
+              arg-attrs (vec (for [i (range (count args))] (get idx-attrs (inc i) [])))
+              ret-attrs (get idx-attrs 0 [])
+              fty (list 'func ret (mapv :t args))]
+          (set-result! f (emit! {:t ret :void? (= ret 'void) :call true
+                                 :form (fn [w] (call-form w 'call ret fty asm args arg-attrs ret-attrs [] (when (not= tk "none") [:tail (keyword tk)])))})))
         (= nm "llvm.atomicrmw")
         (let [[p v] (operand-values f)
               b (attr f :bin_op)
@@ -1344,12 +1372,14 @@
         gt (if str-init (:t str-init) gt)
         as (long (int-value (or (attr f :addr_space) 0)))]
     (when (some? (attr f :dbg_exprs)) (refuse "a global's debug info"))
-    (when (some? (attr f :target_specific_attrs)) (refuse "target_specific_attrs"))
+
     {:kind :global :name nm :t gt :as as :linkage linkage :constant (flag? f :constant)
      :thread-local (flag? f :thread_local_) :externally-initialized (flag? f :externally_initialized)
      :unnamed-addr (unnamed-addr-of f) :visibility (visibility-of f) :dso-local (flag? f :dso_local)
      :section (attr f :section) :align (when-let [a (attr f :alignment)] (int-value a))
      :comdat (when-let [c (attr f :comdat)] (last (resolve-alias c)))
+     ;; the target-specific attributes (convertMLIRAttributesToLLVM, as the passthrough's entries)
+     :attrs (when-let [ts (resolve-alias (attr f :target_specific_attrs))] (ir/attr-sort (map passthrough-attr ts)))
      :value v :str-init str-init :region (when has-init region) :op f}))
 
 (defn- drop-init? [linkage init] (or (and (= linkage :external) (nil? init)) (= linkage :extern_weak)))
