@@ -1,4 +1,4 @@
-# ML9: the llvm dialect translated to LLVM IR (as built, first and second parts)
+# ML9: the llvm dialect translated to LLVM IR (as built, first and second parts; Q3: the other dialects)
 
 Queue 633, tracks Q and Q2 (MLIR burst 2), 2026-12-08, branch `mlir2-Q-translate`. Plan: doc/mlir/MLIR-SURVEY.md §9, §14 ML9,
 MLS12 (a). This note covers what is built, and ends with a plan for the OpenMP translation (a survey, nothing built). The survey
@@ -24,6 +24,7 @@ repr/llvm (`arbace.repr.llvm`, another crop's code) is used and not changed. Not
 | `arbace.mlir.llvm.debug` | `arbace/mlir/llvm/debug.ae` | `DebugTranslation.cpp` (Q2). See "Debug info" below. |
 | `arbace.mlir.llvm.intrinsics` | `arbace/mlir/llvm/intrinsics.ae` | The intrinsics' names and attributes (Q2). See "Intrinsics" below. |
 | `arbace.mlir.llvm.intrinsics-td` | `arbace/mlir/llvm/intrinsics_td.ae` | The generator of `mlir/llvm-intrinsics.edn` (Q2). See "Intrinsics" below. |
+| `arbace.mlir.llvm.{vcix,nvvm,gpu,omp,ptr}` | `arbace/mlir/llvm/{vcix,nvvm,gpu,omp,ptr}.ae` | The other dialects' translations (Q3). See "Q3: the other dialects" below. |
 
 ### arbace.mlir.llvm
 
@@ -134,7 +135,7 @@ The check reads FileCheck's `{LITERAL}` modifier (`CHECK{LITERAL}:`) as a direct
 
 ### The negative controls
 
-The controls are data, in `test/mlir/controls-translate.edn`. There are twenty, and all twenty hold.
+The controls are data, in `test/mlir/controls-translate.edn`. Q2 had twenty, all holding. Q3 adds fifteen (see "Q3's controls"), so there are now 35, and all hold.
 
 Ten positive controls must pass: nsw_nuw#0, comdat#0, llvmir#1, ifunc#0, loop-metadata#0, and since Q2 llvmir-debug#0,
 arm-neon#0, alias#2, llvmir#41, llvmir-le-specific#0.
@@ -312,6 +313,154 @@ dense_resource 2, operand bundles 1, the byte type 1, ensureDistinctSuccessors 1
   35 data layout strings that test/Target/LLVMIR's `dlti.dl_spec`s translate to are accepted by `llvm-as` and printed back
   unchanged.
 
+## Q3: the other dialects (as built, 2026-12-08)
+
+Track Q3 (queue 633, burst 2), on `mlir2-Q-translate` after mlir2-1208 94eed29a9. It covers the other dialects'
+`LLVMTranslationDialectInterface`s, smallest first by the sections each unblocks, then OpenMP's O1. DECISION 633-Q1 holds
+throughout: a construct not ported is refused and classed, never printed partially.
+
+**The dispatch.** `arbace.mlir.llvm`'s `dialect-namespaces` maps a dialect to its namespace: nvvm, vcix, gpu, omp and ptr.
+`amending-dialects` lists the dialects whose interface has an `amendOperation`: llvm, nvvm, rocdl, omp, xevm and ptr. A
+namespace defines whichever of these hooks its interface has:
+- `convert-op!` (convertOperation);
+- `amend-module!` (amendOperation on the module, in the order of the attribute dictionary);
+- `amend-function`, which returns the changes to the function's record: `:fn-attrs`, `:cconv`, `:visibility` and `:erase`;
+- `amend-global!`;
+- `amend-op!`;
+- `param-attr` (convertParameterAttr).
+
+An amending dialect with no namespace is refused, as are its attributes. `top-level-dialects` (gpu) lists the dialects whose
+ops may sit in the module body. They are converted in the module's order after the metadata, as `convertOperation(*module)`'s
+walk does.
+
+**Builders for dialects** (in `arbace.mlir.llvm`):
+- `get-or-insert-function!`, `call-function!`, `add-global!`, and `add-function!` (with a named entry block);
+- `append-to-global-array!` (`appendToGlobalArray`);
+- `add-module-flag!` (`Module::addModuleFlag`);
+- `call-intrinsic!` (`createIntrinsicCall` by enum; a non-overloaded intrinsic declared by its own type, `intr/fixed-type`);
+- `cast!`, `binop!`, `extract-value!`, `insert-value!` and `zext-or-trunc!`, IRBuilder<TargetFolder>'s.
+
+`arbace.mlir.llvm.ir` gains `anonymous-struct!` (an unnamed identified struct, `%0`, numbered before the named ones), and the
+folder gains ptrtoint and ptrtoaddr of an inttoptr of an integer (`ConstantFoldCastOperand`, `isEliminableCastPair`'s case
+11). The writer prints a named block (an entry block called `entry`) by its name and leaves it out of the slots.
+
+| Namespace | File | What it ports |
+|---|---|---|
+| `arbace.mlir.llvm.vcix` | `arbace/mlir/llvm/vcix.ae` | `VCIXToLLVMIRTranslation.cpp` and `VCIXOps.td`'s llvmBuilders (`getXlenType`, `createVL`, the `riscv_sf_vc_*` intrinsics) |
+| `arbace.mlir.llvm.nvvm` | `arbace/mlir/llvm/nvvm.ae` | `NVVMToLLVMIRTranslation.cpp`, `NVVMOps.td`'s llvmBuilders, `NVVMDialect.cpp`'s `getIntrinsicIDAndArgs` tables, `NVVMIntrinsicUtils.cpp`'s ImmArgPrinters |
+| `arbace.mlir.llvm.gpu` | `arbace/mlir/llvm/gpu.ae` | `GPUToLLVMIRTranslation.cpp` and `SelectObjectAttr.cpp` |
+| `arbace.mlir.llvm.omp` | `arbace/mlir/llvm/omp.ae` | `OpenMPToLLVMIRTranslation.cpp`'s `amendOperation`, `convertFlagsAttr`, `convertDeclareTargetAttr` on functions; `OMPIRBuilder::createGlobalFlag` |
+| `arbace.mlir.llvm.ptr` | `arbace/mlir/llvm/ptr.ae` | `PtrToLLVMIRTranslation.cpp` |
+
+### The dialects
+
+- **NVVM** (69 sections). The interface's `amendOperation`:
+  - the kernel attributes become function attributes, and `nvvm.kernel` becomes the `ptx_kernel` convention;
+  - `nvvm.managed` adds `nvvm.annotations`;
+  - `convertParameterAttr` takes `nvvm.grid_constant`;
+  - a global's dialect attributes now pass through their dialect's `amendOperation` (before Q3 they were ignored).
+
+  The llvmBuilders of every op the corpus meets: the TMA family, mbarrier, barriers, fences, clusterlaunchcontrol, bulk copies,
+  the special registers with their ranges, the narrow float conversions (`convert.*` and `convert.f32x4.to.f{8,6,4}x4`), tcgen05
+  (alloc, commit, cp, ld, st, ld.red, shift, mma and its `.sp`, `.block_scale`, `.ws` variants), and mma.sync with its
+  `.sp`/`.block_scale` variants. The last four are MMA_SP_SYNC_INTR's first supported combination, MMA_BLOCK_SCALE_INTR,
+  MMA_SP_BLOCK_SCALE_INTR and MMA_SIGNATURE, ported with `inferOperandMMAType`. `mlir/llvm-intrinsics.edn` now holds every
+  `nvvm_*` and `riscv_sf_vc_*` intrinsic (`builder-enum-prefixes`), and `bin/repr-mlir translate intrinsics` still makes it
+  again equal. Every section of `test/Target/LLVMIR/nvvm/` passes, and so does external-func-dialect-attr#0 (`nvvm.minctasm`).
+- **VCIX** (17). `vcix.v.iv` and `vcix.v.sv`, with the xlen of the opcode's width.
+- **GPU** (9: gpu.mlir's sections). These are the target-independent parts:
+  - `gpu.module` is ignored.
+  - `gpu.binary`, through `#gpu.select_object`, picks an object by index or by target (the last equal one).
+    `embedBinaryImpl`'s `_binary` and `_module` globals are created, with the load and unload functions in `.text.startup`,
+    registered as constructor and destructor at priority 123. The offload, assembly (`mgpuModuleLoadJIT` with its `O` level),
+    bin and fatbin formats are handled.
+  - `gpu.launch_func` makes the kernel's argument struct and array and the `mgpu*` calls: cooperative, cluster or plain;
+    synchronised and destroyed unless async.
+
+  A target comparison that cannot be decided, an `A` alloca address space, and any other gpu op are refused.
+- **ROCDL's module flags** (3: rocdl-module-flags). `ModuleFlagAttrInterface`'s `#rocdl.buffer_oob_mode_flag` and
+  `tbuffer_oob_mode_flag` become `llvm.mlir.module_flag`s. `IntrinsicIntegerAttrInterface`'s `#rocdl.buffer_oob_mode` gives
+  their i32. rocdl.mlir (one section, 402 ops, `rocdl.kernel` and many builders of their own) stays refused.
+- **OpenMP, O1** (13). `amendOperation`:
+  - `omp.is_target_device`, `omp.is_gpu`, `omp.requires` and `omp.target_triples` set the configuration (the module's
+    `:omp`);
+  - `omp.flags` adds the `openmp-device` module flag (Max, on the device) and, on a GPU without `no_gpu_lib`, the five
+    `__omp_rtl_*` globals (weak_odr hidden constant i32, created before the module's globals as
+    `convertOperation(*module)` runs first);
+  - `omp.version` adds the `openmp` module flag;
+  - `omp.declare_target` on a function: on the device a `host` function is erased after its conversion (refused when another
+    op uses it), and a definition of external linkage and default visibility is made hidden.
+
+  Refused, all as dialect attributes and so classed `:other-dialects`: every omp op (O2-O6), `omp.declare_target` on a global
+  (its offload entries are O5's), and `omp.host_ir_filepath` (it reads a file's offload metadata). These pass:
+  openmp-llvm.mlir #93-#104 and omptarget-declare-target-func-visibility.mlir. #109 (only `omp.requires`) translates and has
+  no CHECK line.
+
+  The plan's other O1 items (the mutable IR, value names, `mlir/omp-runtime.edn` from OMPKinds.def, the simple runtime calls)
+  unblock no section by themselves. Every section with barrier, flush, taskwait or taskyield also has a parallel region, a
+  loop or a target, so they belong to O2 with `createParallel`.
+- **Ptr** (1: ptr.mlir). `ptr.constant` (null, or an address cast by inttoptr), `ptr_add` (GEP i8 with its no-wrap flag),
+  `ptr_diff` (ptrtoaddr, sub with nuw/nsw, the signed integer cast), load and store (atomic orderings, syncscope, volatile,
+  nontemporal, invariant, invariant_group), `type_offset` (the folded GEP of null), gather, masked_load, masked_store and
+  scatter. A negative address, and an address wider than the pointer, are refused: the attribute's APInt width is not in the
+  form.
+
+Not unblocked: **ACC** (4 sections of openacc-llvm.mlir) needs OpenMPIRBuilder's `getOrCreateIdent`,
+`getOrCreateRuntimeFunctionPtr`, `createMapperAllocas` and `emitMapperCall`, which is O2-O5's ground. rocdl.mlir is described
+above. No section of the level is blocked by ArmNeon, ArmSVE, ArmSME, AMX, X86 or XeVM. arm-neon, arm-sve, arm-sme and xevm pass,
+because their ops' builders are the base one from Q2's table. amx.mlir and x86.mlir are outside the level, because their RUN
+lines run mlir-opt's conversions first.
+
+### Q3's controls
+
+Fifteen, five dialects with three each. All hold, 35 of 35 with Q2's twenty:
+
+| Dialect | Positive | Broken rule | Foreign CHECK lines |
+|---|---|---|---|
+| VCIX | vcix-rv32#0 | `:vcix`: vcix.v.sv's scalar float and integer intrinsics exchanged | vcix-rv32#0 against #1 |
+| NVVM | nvvm/tcgen05-alloc#0 | `:nvvm`: the tcgen05 ops' CTA groups exchanged | tcgen05-alloc#0 against tcgen05-commit#0 |
+| GPU | gpu#0 | `:gpu`: a synchronous launch's stream destroyed before it is synchronized | gpu#0 against gpu#8 |
+| OpenMP | openmp-llvm#99 | `:omp`: the teams' and threads' oversubscription globals exchanged | openmp-llvm#99 against #93 |
+| Ptr | ptr#0 | `:ptr`: ptr_diff's operands exchanged | ptr#0 against openmp-llvm#99 |
+
+### Measured (2026-12-08T15:20Z, mlir2-Q-translate 58424a805)
+
+**The curve, sections passing out of 707:**
+
+| Step | Passing | Gain |
+|---|---|---|
+| Q2 | 247 | |
+| NVVM | 316 | +69 |
+| VCIX | 333 | +17 |
+| GPU | 342 | +9 |
+| ROCDL's flags | 345 | +3 |
+| OpenMP O1 | 358 | +13 |
+| Ptr | 359 | +1 |
+
+No pass was lost.
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 359 |
+| fail | 5 (`:cross-section-checks`, as at Q2) |
+| unchecked | 6 (`:no-check-lines`; openmp-llvm#109 new) |
+| refused | 337: omp 331, acc 4, rocdl 1, functions in the program address space 4 (openmp-target-default-as#0, now past `omp.is_gpu`, `:llvm-constructs`) 1 |
+
+**Files: 285.** 119 pass, 166 refused: omp 162, acc 1, rocdl 1, the program address space 1, and nvvm/barrier.mlir's
+mlir-opt RUN line (`:other-tools`) 1.
+
+Unclassed: 0. `--record` wrote `test/mlir/translate-results.edn`. The check with `--outputs` took 48.7 s wall, peak RSS 1.83 GB
+(1,825,536 KB), under the guard's GOMEMLIMIT. `translate intrinsics` makes the table again equal in 48.5 s, and its control
+differs.
+
+**The oracle, by hand.** The host's `llvm-as` (23.1.7) accepts all 370 outputs of the run (pass, fail and unchecked).
+
+**The other levels.** check, eval and roundtrip load none of the files Q3 changed. Only `bin/lib/repr-mlir/translate.bash` and
+`test/mlir/translate_check.ae` require `arbace.mlir.llvm*`, and only translate reads `mlir/llvm-intrinsics.edn`. So those levels
+are unchanged by construction.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. A custom kind
@@ -322,8 +471,9 @@ dense_resource 2, operand bundles 1, the byte type 1, ensureDistinctSuccessors 1
 
 ## What is left (where the next part starts)
 
-1. The other dialects' `LLVMTranslationDialectInterface`s: OpenMP with OpenMPIRBuilder (see the plan below), NVVM (68
-   sections by the first refusal), VCIX (17), GPU (10), ACC (4), Ptr, ROCDL, and the rest of Arm*, AMX, X86, XeVM.
+1. The other dialects' `LLVMTranslationDialectInterface`s. Q3 ported NVVM, VCIX, GPU (target-independent), ROCDL's module flags,
+   Ptr and OpenMP's O1. Still left: OpenMP's O2-O6 (331 sections; see the plan below), ACC (4, on OpenMPIRBuilder), and
+   rocdl.mlir's builders (1).
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
    vectors and floats, functions in a non-zero program address space.
 3. The import direction (`--import-llvm`) is track R's.

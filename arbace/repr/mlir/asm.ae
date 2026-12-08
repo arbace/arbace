@@ -1180,6 +1180,22 @@
 
 (defn- terminator? [op] (and (seq? op) (= 'op (first op)) (op-has-trait? (op-name op) "::mlir::OpTrait::IsTerminator")))
 
+(def ^:dynamic *op-comment*
+  "-mlir-print-value-users (queue 633, P3; bound by arbace.repr.mlir.asmprinter's canonical print): (f op) -> the text
+  printUsersComment(op) appends after an op's location (OperationPrinter::printFullOpWithIndentAndLoc), or nil. Not asked
+  of an op printed inline (printCustomOrGenericOp)."
+  nil)
+
+(def ^:dynamic *block-comments*
+  "-mlir-print-value-users (queue 633, P3): (f block) -> the lines printUsersComment(BlockArgument) prints at a block's start,
+  one an argument, at its ops' indent (OperationPrinter::print(Block*)), or nil."
+  nil)
+
+(defn- block-comments! [q blk ^long depth]
+  (when-let [f *block-comments*] (doseq [c (f blk)] (.add (q-items q) [depth c]))))
+
+(defn- op-comment ^String [op] (or (when-let [f *op-comment*] (f op)) ""))
+
 (defn- print-blocks
   ";; IR/AsmPrinter.cpp: OperationPrinter::printRegion's blocks and print(Block*): the labels (an entry block's when
   `print-entry-block-args` and it has arguments, or `print-empty-block` and it is empty; in mode :full when it was written,
@@ -1194,6 +1210,7 @@
                   (if full? (some? n)
                       (or (and print-empty-block (empty? ops)) (and print-entry-block-args (seq args)))))
           (.add (q-items q) [depth (pr/label-str (pr/entry-label-block r blk))]))
+        (block-comments! q blk (inc depth))
         (let [elide (and (not full?) (zero? j) (not print-block-terminators) (seq ops) (terminator? (last ops)))
               shown (if elide (butlast ops) ops)]
           (doseq [o shown] (print-op q o (inc depth))))))))
@@ -1260,10 +1277,10 @@
   (let [o (op-opts op) rs (:regions o) dd (q-dd q)]
     (cond
       (nil? rs)
-      (.add (q-items q) [depth (str (pr/head-str op o) (pr/tail-str o))])
+      (.add (q-items q) [depth (str (pr/head-str op o) (pr/tail-str o) (op-comment op))])
       ;; --mlir-print-skip-regions: printGenericOp's regions each printRegion's `{...}`
       pr/*skip-regions*
-      (.add (q-items q) [depth (str (pr/head-str op o) " (" (apply str (interpose ", " (repeat (count rs) "{...}"))) ")" (pr/tail-str o))])
+      (.add (q-items q) [depth (str (pr/head-str op o) " (" (apply str (interpose ", " (repeat (count rs) "{...}"))) ")" (pr/tail-str o) (op-comment op))])
       :else
       (do (.add (q-items q) [depth (str (pr/head-str op o) " ({")])
           (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
@@ -1274,10 +1291,11 @@
               (cond (or (pos? j) (some? (second blk))) (.add (q-items q) [depth (pr/label-str blk)])
                     (and (not (q-full? q)) (or (seq (nth blk 2)) (= 3 (count blk))))
                     (.add (q-items q) [depth (pr/label-str (pr/entry-label-block r blk))]))
+              (block-comments! q blk (inc depth))
               (doseq [x (drop 3 blk)] (print-op q x (inc depth)))))
           (.remove dd (int (dec (.size dd))))
           (.remove (q-frames q) (int (dec (.size (q-frames q)))))
-          (.add (q-items q) [depth (str "})" (pr/tail-str o))])))))
+          (.add (q-items q) [depth (str "})" (pr/tail-str o) (op-comment op))])))))
 
 (defn print-op
   "An op's items at `depth`: custom when it was read custom (the flags), generic else; an op not written left out in mode
@@ -1300,6 +1318,7 @@
            (print-string q (short-name nm (.get dd (dec (.size dd)))))
            (printer q op)
            (when-let [lc (op-loc op)] (print-string q (pr/loc-suffix lc)))
+           (when *op-comment* (print-string q (op-comment op)))
            (flush-item! q depth)
            (.remove (q-frames q) (int (dec (.size (q-frames q))))))
       (print-generic q op depth))))
