@@ -1,0 +1,203 @@
+(ns arbace.mlir.corpus.runs
+  "The RUN lines of an MLIR lit test, read as far as the corpus' classifier needs (doc/mlir/CORPUS.md, \"The RUN-line classifier\").
+  This is a minimal reader: it is not `arbace.mlir.lit` (MLS9), which interprets and runs the lines, and it should move onto
+  lit's reader once both are merged. The keywords are found as `llvm/utils/lit/lit/TestRunner.py` finds them
+  (`parseIntegratedTestScriptCommands`: the regex over the whole file, so anywhere in a line, the first keyword of a line
+  only; `RUN:`, `XFAIL:`, `REQUIRES:`, `UNSUPPORTED:`, `ALLOW_RETRIES:`, `END.`, `DEFINE:`, `REDEFINE:`), joined as
+  `_parseKeywords` and `CommandDirective.add_continuation` join them (a `RUN:` line ending in a backslash goes on in the
+  next `RUN:` line: the command less its backslash, then the line's text with its right side stripped). `DEFINE:` and
+  `REDEFINE:` substitutions `%{name}` are expanded in the RUN lines after them. A shell tokenizer splits a line into its
+  pipeline stages; `mlir-opt`'s options are told from its passes by the tables of `arbace.mlir.corpus`."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private kw-re
+  ;; (?d): only \n ends a line, as in Python's `.` (Java's `.` stops at \r, \u0085 and the Unicode separators too)
+  (re-pattern "(?d)(RUN:|XFAIL:|REQUIRES:|UNSUPPORTED:|ALLOW_RETRIES:|END\\.|DEFINE:|REDEFINE:)(.*)\\n"))
+
+(defn- rstrip ^String [^String s]
+  (loop [n (.length s)] (if (and (pos? n) (Character/isWhitespace (.charAt s (dec n)))) (recur (dec n)) (subs s 0 n))))
+(defn- lstrip ^String [^String s]
+  (let [n (.length s)] (loop [i 0] (if (and (< i n) (Character/isWhitespace (.charAt s i))) (recur (inc i)) (subs s i)))))
+(defn- strip ^String [s] (lstrip (rstrip s)))
+(defn- strip-cr ^String [^String s] (loop [n (.length s)] (if (and (pos? n) (= \return (.charAt s (dec n)))) (recur (dec n)) (subs s 0 n))))
+
+(defn script
+  "The lit keywords of TEXT, in the order lit takes them: {:script [directive ...], :requires [...], :unsupported [...],
+  :xfail [...], :allow-retries [...], :end-line N-or-nil}. A script directive is {:kw \"RUN:\"|\"DEFINE:\"|\"REDEFINE:\",
+  :line N, :end-line N, :text S} with the continuation lines joined (:line the first line, :end-line the last)."
+  [^String text]
+  (let [text (if (.endsWith text "\n") text (str text "\n"))
+        m (re-matcher kw-re text)]
+    (loop [pos 0 line 1 scr [] acc {:requires [] :unsupported [] :xfail [] :allow-retries []}]
+      (if-not (.find m)
+        (assoc acc :script scr :end-line nil)
+        (let [start (long (.start m))
+              ;; the line number: 1 + the newlines before the match, counted from the last match
+              line (long (loop [i pos l line] (if (< i start) (recur (inc i) (if (= \newline (.charAt text (int i))) (inc l) l)) l)))
+              kw (.group m 1)
+              ln (strip-cr (.group m 2))]
+          (case kw
+            ("RUN:" "DEFINE:" "REDEFINE:")
+            (let [prev (peek scr)
+                  cont? (and prev (= kw (:kw prev)) (let [t (rstrip (:text prev))] (and (pos? (.length ^String t)) (= \\ (.charAt ^String t (dec (.length ^String t)))))))
+                  scr (if cont?
+                        (let [pt (rstrip (:text prev))
+                              pt (subs pt 0 (dec (.length pt)))]
+                          (conj (pop scr)
+                                (assoc prev :end-line line
+                                       :text (if (= kw "RUN:") (str pt (rstrip ln)) (str (rstrip pt) " " (lstrip ln))))))
+                        (conj scr {:kw kw :line line :end-line line :text (if (= kw "RUN:") (rstrip ln) ln)}))]
+              (recur start line scr acc))
+            "XFAIL:" (recur start line scr (update acc :xfail conj (strip ln)))
+            "REQUIRES:" (recur start line scr (update acc :requires conj (strip ln)))
+            "UNSUPPORTED:" (recur start line scr (update acc :unsupported conj (strip ln)))
+            "ALLOW_RETRIES:" (recur start line scr (update acc :allow-retries conj (strip ln)))
+            "END." (if (= "" (strip ln))
+                     (assoc acc :script scr :end-line line)
+                     (recur start line scr acc))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; substitutions
+
+(def ^:private subst-re (re-pattern "^\\s*(%\\{[_a-zA-Z][-_:0-9a-zA-Z]*\\})\\s*=(.*)$"))
+
+(defn- strip-if
+  "A `%if COND %{ THEN %} %else %{ ELSE %}` kept as its THEN (the classifier asks for the kind a line has when its feature holds)."
+  ^String [^String s]
+  (if-not (.contains s "%if")
+    s
+    (-> s
+        (str/replace (re-pattern "%else\\s*%\\{.*?%\\}") "")
+        (str/replace (re-pattern "%if.*?%\\{") "")
+        (str/replace "%}" ""))))
+
+(defn run-lines
+  "The RUN lines of SCRIPT (the :script of `script`) with the `%{name}` substitutions of the DEFINE: and REDEFINE: lines
+  before each expanded, and %if kept as its THEN: [{:line :end-line :text :has-if}]."
+  [scr]
+  (loop [xs (seq scr) subs {} out []]
+    (if-not xs
+      out
+      (let [d (first xs)]
+        (if (= "RUN:" (:kw d))
+          (let [t (loop [^String t (:text d) n 0]
+                    (let [t2 (reduce (fn [^String acc [k v]] (.replace acc ^String k ^String v)) t subs)]
+                      (if (or (= t2 t) (> n 8)) t2 (recur t2 (inc n)))))]
+            (recur (next xs) subs
+                   (conj out {:line (:line d) :end-line (:end-line d) :text (strip-if t) :has-if (.contains ^String (:text d) "%if")})))
+          (let [m (re-matches subst-re (:text d))]
+            (recur (next xs) (if m (assoc subs (nth m 1) (strip (nth m 2))) subs) out)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a shell line into its stages
+
+(defn- dq-end
+  "The end of a double-quoted string whose body starts at I: [index after the closing quote, the body less its escapes]."
+  [^String s i n]
+  (loop [j i b (StringBuilder.)]
+    (cond
+      (>= j n) [j (str b)]
+      (= \" (.charAt s (int j))) [(inc j) (str b)]
+      (and (= \\ (.charAt s (int j))) (< (inc j) n) (contains? #{\" \\ \$ \`} (.charAt s (int (inc j)))))
+      (recur (+ j 2) (.append b (.charAt s (int (inc j)))))
+      :else (recur (inc j) (.append b (.charAt s (int j)))))))
+
+(defn tokens
+  "The tokens of the shell line S: [{:op \"|\"} {:w \"word\"} ...]. Operators: | || && & ; and the redirections (> >> < with
+  an optional fd before and &N after, &>). Quotes ('...', \"...\" with backslash escapes) and backslash escapes are removed
+  from words; a quoted empty string is a word."
+  [^String s]
+  (let [n (.length s)]
+    (loop [i 0 cur nil out []]
+      (let [flush (fn [out cur] (if cur (conj out {:w (str cur)}) out))]
+        (if (>= i n)
+          (flush out cur)
+          (let [c (.charAt s (int i))]
+            (cond
+              (Character/isWhitespace c) (recur (inc i) nil (flush out cur))
+              (= c \\) (if (< (inc i) n)
+                         (recur (+ i 2) (str (or cur "") (.charAt s (int (inc i)))) out)
+                         (recur (inc i) cur out))
+              (= c \') (let [j (.indexOf s "'" (int (inc i)))
+                             j (if (neg? j) n j)]
+                         (recur (inc j) (str (or cur "") (subs s (inc i) j)) out))
+              (= c \") (let [[j b] (dq-end s (inc i) n)]
+                         (recur (long j) (str (or cur "") b) out))
+              (contains? #{\| \& \; \> \<} c)
+              (let [;; a word that is only digits right before > or < is the fd of the redirection
+                    fd (when (and cur (re-matches #"\d+" cur) (contains? #{\> \<} c)) cur)
+                    out (if fd out (flush out cur))
+                    two (when (< (inc i) n) (.charAt s (int (inc i))))
+                    three (when (< (+ i 2) n) (.charAt s (int (+ i 2))))
+                    [op len]
+                    (cond
+                      (and (= c \|) (= two \|)) ["||" 2]
+                      (and (= c \&) (= two \&)) ["&&" 2]
+                      (and (= c \&) (= two \>)) (if (= three \>) ["&>>" 3] ["&>" 2])
+                      (and (= c \>) (= two \>)) [">>" 2]
+                      (and (= c \>) (= two \&) three (Character/isDigit ^char three)) [(str ">&" three) 3]
+                      :else [(str c) 1])]
+                (recur (+ i (long len)) nil (conj out {:op (str fd op)})))
+              :else (recur (inc i) (str (or cur "") c) out))))))))
+
+(defn commands
+  "The commands of the shell line S: [{:sep \"|\" or nil (the operator before it), :words [...], :redirs [[op target]...]}]."
+  [s]
+  (loop [ts (seq (tokens s)) sep nil cur {:words [] :redirs []} out []]
+    (let [close (fn [] (if (or (seq (:words cur)) (seq (:redirs cur))) (conj out (assoc cur :sep sep)) out))]
+      (if-not ts
+        (close)
+        (let [t (first ts)]
+          (cond
+            (:w t) (recur (next ts) sep (update cur :words conj (:w t)) out)
+            (contains? #{"|" "||" "&&" "&" ";"} (:op t)) (recur (next ts) (:op t) {:words [] :redirs []} (close))
+            ;; a redirection: with &N inside it takes no target
+            (re-find #"&\d$" (:op t)) (recur (next ts) sep (update cur :redirs conj [(:op t) nil]) out)
+            :else (let [tgt (second ts)]
+                    (if (and tgt (:w tgt))
+                      (recur (nnext ts) sep (update cur :redirs conj [(:op t) (:w tgt)]) out)
+                      (recur (next ts) sep (update cur :redirs conj [(:op t) nil]) out)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a stage: its tool and options
+
+(def wrappers #{"not" "env" "time" "timeout" "nice"})
+
+(defn unwrap
+  "A command's words less the wrappers before the tool (`not`, `not --crash`, `env A=B`): {:not N :tool T :args [...]}.
+  :tool is the first word's last path component."
+  [words]
+  (loop [ws (seq words) nots 0]
+    (let [w (first ws)]
+      (cond
+        (nil? w) {:not nots :tool nil :args []}
+        (= w "not") (recur (next ws) (inc nots))
+        (and (> nots 0) (= w "--crash")) (recur (next ws) nots)
+        (= w "env") (recur (next ws) nots)
+        (re-matches #"[A-Za-z_][A-Za-z_0-9]*=.*" w) (recur (next ws) nots)
+        :else {:not nots :tool (let [i (.lastIndexOf ^String w "/")] (if (neg? i) w (subs w (inc i)))) :args (vec (next ws))}))))
+
+(def value-options
+  "The options that take their value as the next word when written without `=` (cl::ValueRequired): -o and the like."
+  #{"o" "pass-pipeline" "debug-only" "p"})
+
+(defn options
+  "The options of an mlir tool's ARGS: [{:name :value :raw}] for each `-x`/`--x[=v]` and the input files [\"%s\" ...] as {:file}."
+  [args]
+  (loop [as (seq args) out []]
+    (if-not as
+      out
+      (let [^String a (first as)]
+        (cond
+          (= a "-") (recur (next as) (conj out {:file "-"}))
+          (and (.startsWith a "-") (> (.length a) 1))
+          (let [body (if (.startsWith a "--") (subs a 2) (subs a 1))
+                eq (.indexOf body "=")
+                name (if (neg? eq) body (subs body 0 eq))
+                v (when-not (neg? eq) (subs body (inc eq)))]
+            (if (and (nil? v) (contains? value-options name) (next as))
+              (recur (nnext as) (conj out {:name name :value (second as) :raw a}))
+              (recur (next as) (conj out {:name name :value v :raw a}))))
+          :else (recur (next as) (conj out {:file a})))))))
