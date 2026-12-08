@@ -21,6 +21,7 @@
             [arbace.repr.mlir.bytecode-dialects :as bd]
             [arbace.repr.mlir.bytecode-io :as io]
             [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.affine-simplify :as as]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -41,7 +42,7 @@
 
 (declare attr-e type-e loc-e)
 
-(def ^:private type-heads '#{fn complex tuple tensor memref vector opaque-type type-alias})
+(def ^:private type-heads '#{fn complex tuple tensor memref vector opaque-type dialect-type type-alias})
 
 (defn type-form?
   "Whether an attribute position's form is a type (a TypeAttr)."
@@ -63,6 +64,17 @@
   "skipDefaultMemorySpace: an integer attribute of value 0 is no memory space."
   [a]
   (and (seq? a) (= 'int (first a)) (number? (second a)) (zero? (long (second a)))))
+
+(defn- dialect-type-e
+  "A type of another dialect (kept opaque, or a dialect form arbace.repr.mlir.attrs reads): the test dialect's `!test.i32`
+  its code 99 (TestBytecodeDialectInterface::writeType), else its print as an asm entry (the dialect's interface writes
+  nothing of its own: builtin's fallback, BytecodeWriter's writeAttrOrTypeAsm... the printed text)."
+  [t]
+  (let [d (second t) text (p/type-str t)]
+    (cond
+      (= "builtin" d) (refuse! (str "a builtin type kept opaque: " (pr-str t)) {:what :type :form t})
+      (and (= "test" d) (= "!test.i32" text)) {:k :type :d "test" :w [[:v 99]]}
+      :else {:k :type :d d :asm text})))
 
 (defn type-e
   "A type's entry."
@@ -107,11 +119,7 @@
                  (btype "VectorTypeWithScalableDims" [[:v (count sc)]] (map #(vector :b (if % 1 0)) sc)
                         (shape-items ds) [[:t (type-e elt)]])
                  (btype "VectorType" (shape-items ds) [[:t (type-e elt)]])))
-      opaque-type (let [[_ d data] t]
-                    (or (when (= "test" d) (when-let [w (bd/write-test-type t)] {:k :type :d "test" :w (mapv #(vector :v %) w)}))
-                        (if (= "builtin" d)
-                          (refuse! (str "a builtin type kept opaque: " (pr-str t)) {:what :type :form t})
-                          {:k :type :d d :asm (p/type-str t)})))
+      (opaque-type dialect-type) (dialect-type-e t)
       type-alias (refuse! (str "an unresolved type alias: " (second t)) {:what :alias :form t})
       (refuse! (str "not a type: " (pr-str t)) {:what :type :form t}))
     :else (refuse! (str "not a type: " (pr-str t)) {:what :type :form t})))
@@ -173,6 +181,14 @@
     (into [[:v (case (first e) :add 3 :mul 4 :mod 5 :floordiv 6 :ceildiv 7)]]
           (concat (affine-expr-items (second e)) (affine-expr-items (nth e 2))))))
 
+(defn- mlir-expr
+  "arbace.repr.mlir.affine-simplify's expression (MLIR's tree) as the writer's [:dim n] [:sym n] [:const v] [:add a b] ..."
+  [e]
+  (cond (number? e) [:const (long e)]
+        (as/dim? e) [:dim (as/position e)]
+        (as/sym? e) [:sym (as/position e)]
+        :else [(case (first e) + :add * :mul mod :mod floordiv :floordiv ceildiv :ceildiv) (mlir-expr (nth e 1)) (mlir-expr (nth e 2))]))
+
 (defn- affine-map-items [^long nd ^long ns results]
   (let [nr (count results)
         dims (map #(when (= :dim (first %)) (second %)) results)
@@ -189,7 +205,9 @@
 
 ;; locations
 
-(defn- loc-e [x]
+(defn loc-e
+  "A location's entry."
+  [x]
   (cond
     (= 'unknown-loc x) (battr "UnknownLoc")
     (seq? x)
@@ -220,6 +238,17 @@
     (if (= 1 (count names))
       (flat-e (first names))
       (battr "SymbolRefAttr" [[:a (attr-e (first names))] [:v (dec (count names))]] (map #(vector :a (flat-e %)) (rest names))))))
+
+(defn- dialect-attr-e
+  "An attribute of another dialect: the test dialect's `#test.attr_params<v0, v1>` its code 0 in the new encoding
+  (TestBytecodeDialectInterface::writeAttribute), else its print as an asm entry."
+  [a]
+  (let [d (second a) text (p/attr-str a)]
+    (if (= "builtin" d)
+      (refuse! (str "a builtin attribute kept opaque: " (pr-str a)) {:what :attr :form a})
+      (if-let [[_ v0 v1] (when (= "test" d) (re-matches #"#test\.attr_params<(-?[0-9]+), (-?[0-9]+)>" text))]
+        {:k :attr :d "test" :w [[:v 0] [:v (Long/parseLong v0)] [:v (Long/parseLong v1)]]}
+        {:k :attr :d d :asm text}))))
 
 (defn attr-e
   "An attribute's entry."
@@ -253,17 +282,18 @@
                        vt (list 'tensor (if (empty? vsh) [(first (second it))] vsh) et)]
                    (battr "SparseElementsAttr" [[:t (type-e t)] [:a (dense-e ind it)] [:a (dense-e vals vt)]]))))
       distinct (let [[_ n x] a] (assoc (battr "DistinctAttr" [[:a (attr-e (if (> (count a) 2) x 'unit))]]) :id n))
-      affine-map (let [[_ nd ns xs] a] (battr "AffineMapAttr" (affine-map-items nd ns (mapv bb/affine-of-form xs))))
-      affine-set (let [[_ nd ns cs] a cs (mapv bb/constraint-of-form cs)]
-                   (battr "IntegerSetAttr" [[:v nd] [:v ns] [:v (count cs)]] (mapcat (comp affine-expr-items first) cs)
-                          (map #(vector :b (if (second %) 1 0)) cs)))
+      ;; the expressions as AffineParser builds them (arbace.repr.mlir.affine-simplify: AffineExpr.cpp's constructors)
+      affine-map (let [[_ nd ns xs] (as/build-map a)] (battr "AffineMapAttr" (affine-map-items nd ns (mapv mlir-expr xs))))
+      affine-set (let [[_ nd ns cs] (as/build-set a)]
+                   (battr "IntegerSetAttr" [[:v nd] [:v ns] [:v (count cs)]] (mapcat (comp affine-expr-items mlir-expr second) cs)
+                          (map #(vector :b (if (= '== (first %)) 1 0)) cs)))
+      dense-typed (let [[_ t elems] a]
+                    (if (bb/builtin-element? (io/element-type t))
+                      (dense-e elems t)
+                      (refuse! (str "a typed dense literal of element type " (pr-str (io/element-type t))) {:what :dense-typed})))
       strided (let [[_ st off] a]
                 (battr "StridedLayoutAttr" [[:s (dim (or off 0))] [:v (count st)]] (map #(vector :s (dim %)) st)))
-      opaque-attr (let [[_ d] a]
-                    (or (when (= "test" d) (when-let [w (bd/write-test-attr a)] {:k :attr :d "test" :w (mapv #(vector :v %) w)}))
-                        (if (= "builtin" d)
-                          (refuse! (str "a builtin attribute kept opaque: " (pr-str a)) {:what :attr :form a})
-                          {:k :attr :d d :asm (p/attr-str a)})))
+      (opaque-attr dialect-attr) (dialect-attr-e a)
       attr-alias (refuse! (str "an unresolved attribute alias: " (second a)) {:what :alias :form a})
       (refuse! (str "not an attribute: " (pr-str a)) {:what :attr :form a}))
     :else (refuse! (str "not an attribute: " (pr-str a)) {:what :attr :form a})))
@@ -398,7 +428,7 @@
                 (.add ops-by-id op)
                 (doto op
                   (.put :oid my-id) (.put :name nm) (.put :registered registered) (.put :props-storage (or props-if (not registered)))
-                  (.put :results results) (.put :props props) (.put :attrs attrs)
+                  (.put :results results) (.put :props props) (.put :attrs attrs) (.put :type (:type o))
                   (.put :loc (or (:loc o) 'unknown-loc)) (.put :parent-rid parent-rid)
                   (.put :succ-names (:succ o)) (.put :isolated-trait (bd/isolated-trait? nm)))
                 (.add pending [op scope opnds ins])
@@ -437,9 +467,9 @@
             (.put op :operands vs)))
         {:root root :ops ops-by-id}))))
 
-(defn- region-ops [region] (mapcat :ops (.get ^java.util.HashMap region :blocks)))
+(defn region-ops [region] (mapcat :ops (.get ^java.util.HashMap region :blocks)))
 
-(defn- succ-ids [^java.util.HashMap op parent-region]
+(defn succ-ids [^java.util.HashMap op parent-region]
   (mapv (fn [n] (or (get (.get ^java.util.HashMap parent-region :bnames) (str n))
                     (refuse! (str "a successor that names no block: " n) {:what :successor :name (str n)})))
         (.get op :succ-names)))
@@ -872,19 +902,32 @@
              (bit-shift-left (bit-and 0xff (long (aget bs 2))) 16) (bit-shift-left (bit-and 0xff (long (aget bs 3))) 24))
      (java.util.Arrays/copyOfRange bs 4 (alength bs))]))
 
+(defn- resource-kind
+  "A resource entry's kind as the text parser gives it (ParsedResourceEntry::getKind): true/false a bool, a string spelled
+  \"0x... a blob, else a string."
+  [v]
+  (cond (boolean? v) :bool
+        (and (string? v) (.startsWith ^String v "0x")) :blob
+        (string? v) :string
+        :else (refuse! (str "a resource value that is not a blob, a bool or a string: " (pr-str v)) {:what :resources})))
+
 (defn- metadata-resources
-  "The forms' `(file-metadata ...)` builtin dialect resources {key hex}; external resources and other dialects'
-  resources refused."
+  "The forms' `(file-metadata ...)` resources: {:builtin {key hex} :external [[NAME [[key kind value] ...]] ...]} (the
+  builtin dialect's blobs, and the external resources mlir-opt keeps in its FallbackAsmResourceMap, in the text's order);
+  other dialects' resources refused."
   [forms]
-  (let [md (filter #(and (seq? %) (= 'file-metadata (first %))) forms)]
-    (into {} (for [m md [k groups] (second m)
-                   :let [_ (when-not (= "dialect_resources" (key-name k))
-                             (refuse! "external resources are not written" {:what :external-resources}))]
-                   [d entries] groups
-                   :let [_ (when-not (= "builtin" (key-name d))
-                             (refuse! (str "dialect '" (key-name d) "' resources are not written") {:what :resources :dialect (key-name d)}))]
-                   [rk v] entries]
-               (if (string? v) [(key-name rk) v] (refuse! "a builtin resource that is not a blob" {:what :resources}))))))
+  (let [md (filter #(and (seq? %) (= 'file-metadata (first %))) forms)
+        groups (for [m md [k gs] (second m)] [(key-name k) gs])]
+    {:builtin (into {} (for [[k gs] groups :when (= "dialect_resources" k)
+                             [d entries] gs
+                             :let [_ (when-not (= "builtin" (key-name d))
+                                       (refuse! (str "dialect '" (key-name d) "' resources are not written") {:what :resources :dialect (key-name d)}))]
+                             [rk v] entries]
+                         (if (= :blob (resource-kind v)) [(key-name rk) v] (refuse! "a builtin resource that is not a blob" {:what :resources}))))
+     :external (vec (for [[k gs] groups :when (= "external_resources" k)
+                          [nm entries] gs]
+                      [(key-name nm) (mapv (fn [[rk v]] [(key-name rk) (resource-kind v) v]) entries)]))
+     :unknown (vec (for [[k] groups :when (not (#{"dialect_resources" "external_resources"} k))] k))}))
 
 (defn- dialect-versions
   "The layer's version entries {dialect hex} as the writer's config: builtin [version], test [major minor]."
@@ -911,7 +954,8 @@
         cfg {:version version
              :dialect-versions (dialect-versions layer)
              :uselists (:uselists layer)
-             :resources (metadata-resources forms)}]
+             :resources (:builtin (metadata-resources forms))
+             :external (:external (metadata-resources forms))}]
     (binding [*ranges* (set (:ranges layer))]
       (let [ir (build-ir root)
             st (number-ir ir cfg)
@@ -964,8 +1008,23 @@
           (write-op! ir-e st cfg w (:root ir) nil)
           (section! out io/sec-ir ir-e))
         ;; the resource sections
-        (let [ro (em) rs (em) prev (long-array 1)]
-          (evar! ro 0)
+        (let [ro (em) rs (em) prev (long-array 1)
+              kind-code {:blob 0 :bool 1 :string 2}]
+          ;; the external resources (FallbackAsmResourceMap's printers, one a group): the data, then the group's name and
+          ;; its entries' keys into the string section
+          (evar! ro (count (:external cfg)))
+          (doseq [[nm entries] (:external cfg)]
+            (let [rows (vec (for [[k kind v] entries]
+                              (do (when-not (:elide-resource-data opts)
+                                    (case kind
+                                      :blob (let [[a ^bytes data] (resource-blob v)]
+                                              (evar! rs a) (evar! rs (alength data)) (align-to! rs a) (ebytes! rs data))
+                                      :bool (ebyte! rs (if v 1 0))
+                                      :string (evar! rs (string-id! strings v))))
+                                  (let [sz (- (esize rs) (aget prev 0))] (aset prev 0 (esize rs)) [k kind sz]))))]
+              (evar! ro (string-id! strings nm))
+              (evar! ro (count rows))
+              (doseq [[k kind sz] rows] (evar! ro (string-id! strings k)) (evar! ro sz) (ebyte! ro (kind-code kind)))))
           (doseq [d dialects]
             (let [entries (java.util.ArrayList.)
                   append (fn [k kind] (.add entries [k kind (- (esize rs) (aget prev 0))]) (aset prev 0 (esize rs)))]
@@ -973,7 +1032,9 @@
                 (doseq [k (:resources d)]
                   (when-let [v (get (:resources cfg) k)]
                     (let [[a ^bytes data] (resource-blob v)]
-                      (evar! rs a) (evar! rs (alength data)) (align-to! rs a) (ebytes! rs data)
+                      ;; ResourceBuilder::buildBlob: emitOwnedBlobAndAlignment, nothing with shouldElideResourceData
+                      (when-not (:elide-resource-data opts)
+                        (evar! rs a) (evar! rs (alength data)) (align-to! rs a) (ebytes! rs data))
                       (append k 0))))
                 (doseq [k (:resources d)] (when-not (contains? (:resources cfg) k) (append k 0))))
               (when (pos? (.size entries))

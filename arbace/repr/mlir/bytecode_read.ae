@@ -172,7 +172,7 @@
           nx (io/varint! ro)
           external (vec (for [_ (range nx)]
                           (let [k (string! c ro)]
-                            ;; mlir-opt has no external resource parser: the group is read and ignored, with a warning
+                            ;; mlir-opt keeps them (its FallbackAsmResourceMap parses any group)
                             [(b/key-form k) (resource-group c ro rr false nil)])))
           dialect (loop [out []]
                     (if (io/empty-r? ro)
@@ -185,9 +185,11 @@
                         (when-not (#{"builtin" "test"} nm) (io/fail! (str "unexpected resources for dialect '" nm "'")))
                         (recur (conj out [(b/key-form nm) (resource-group c ro rr true #(.add handles [nm %]))])))))]
       (cs! c :handles (vec handles))
-      (cs! c :resources (cond-> []
-                          (seq dialect) (conj [:dialect_resources dialect])
-                          (seq external) (conj [:external_resources external]))))))
+      ;; the printer prints a group with entries only (an elided blob, read empty, is not one)
+      (let [dialect (filterv (comp seq second) dialect) external (filterv (comp seq second) external)]
+        (cs! c :resources (cond-> []
+                            (seq dialect) (conj [:dialect_resources dialect])
+                            (seq external) (conj [:external_resources external])))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; attributes and types
@@ -424,7 +426,8 @@
                          (when-not (or (io/int-type? t) (fp/float-type? t))
                            (io/fail! (str "expected integer or float type, got: " (print-type t))))
                          (list 'array t (bb/array-elements raw t)))
-      "DenseTypedElementsAttr" (let [t (v "type") ^bytes raw (v "rawData")]
+      ;; DenseIntOrFPElementsAttrStorage::getKey: all elements equal is a splat (an unpacked i1 0x00 of 8 elements too)
+      "DenseTypedElementsAttr" (let [t (v "type") raw (bb/canonical-raw (v "rawData") t)]
                                  (with-meta (list 'dense (bb/dense-literal raw t true) t)
                                    {:bc/raw raw}))
       "DenseStringElementsAttr" (let [t (v "type")] (list 'dense (bb/string-literal (v "rawStringData") t) t))
