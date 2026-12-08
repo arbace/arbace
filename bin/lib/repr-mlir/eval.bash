@@ -12,6 +12,9 @@
 #   bin/repr-mlir eval run [DRIVER ARGS...] FILE           the driver on one generic print (mliridriver run -e NAME ... FILE)
 #   bin/repr-mlir eval build                               the driver built (light: go/arbace/mliri with go/arbace/libm and
 #       test/mlir/mliri-driver printed by bin/build-go --print-only, built by TamaGo's go), unless current
+#   bin/repr-mlir eval --aot [--record] [--only LIST | --essential] [--keep]   m2g, the AOT level (bin/repr-mlir aot; ML10, N6):
+#       bin/lib/repr-mlir/aot.bash
+#   bin/repr-mlir eval m2g gen|check                       m2g's case table, go/arbace/mliri/m2gcases.ae (bin/lib/repr-mlir/aot.bash)
 #
 # The driver (MLIRI_EXE names another): .tmp/mliri/mliridriver, keyed by its Go forms' digest and Go's VERSION.
 set -euo pipefail
@@ -79,6 +82,12 @@ mliri_eval() {
   (cd "$root" && arbace_tool -m arbace.mlir.mliri judge "$work" "$mlir_test" "$eval_results" "$eval_beside" "$eval_classes" "$eval_controls" "$record")
 }
 
+case " $* " in
+  *" --aot "*|" m2g "*)
+    aot_args=(); for a in "$@"; do [ "$a" = --aot ] || aot_args+=("$a"); done
+    . "$root/bin/lib/repr-mlir/aot.bash" "${aot_args[@]}"
+    return 0 ;;
+esac
 eval_record= eval_list=$eval_files eval_keep=
 case ${1:-} in
   build) mliri_build; echo "$mliri_exe" ;;
