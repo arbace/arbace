@@ -2154,7 +2154,8 @@ covers what.
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:
   `mlir/tools/mlir-tblgen/AttrOrTypeFormatGen.cpp`, `AttrOrTypeDefGen.cpp`, `FormatGen.cpp` and `EnumsGen.cpp` (the generated
   parsers and printers, interpreted from `mlir/ods.edn`), `mlir/include/mlir/IR/EnumAttr.td`, `DialectImplementation.h`
-  (FieldParser) and `OpImplementation.h` (printStrippedAttrOrType, KeywordSwitch); `mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp`,
+  (FieldParser) and `OpImplementation.h` (printStrippedAttrOrType, KeywordSwitch), `mlir/lib/IR/ExtensibleDialect.cpp` (the
+  dynamic definitions); `mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp`,
   `LLVMTypes.cpp`, `LLVMAttrs.cpp` and `mlir/include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td`; `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`;
   `mlir/lib/Dialect/X86/IR/X86Dialect.cpp`; `mlir/lib/Dialect/DLTI/DLTI.cpp`; `mlir/lib/Dialect/Transform/IR/TransformDialect.cpp`;
   `mlir/test/lib/Dialect/Test/TestTypes.cpp` and `TestAttributes.cpp`; no code copied. `attrs/dwarf.ae` holds the DWARF names and

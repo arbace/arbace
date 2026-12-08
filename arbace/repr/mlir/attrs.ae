@@ -22,7 +22,8 @@
 (set! *warn-on-reflection* true)
 
 (declare parse-attribute parse-type parse-optional-attribute parse-optional-type attr-text type-text print-def-body
-         print-stripped def-for-class enum-by-name parse-def parse-stripped parser-context dialect-symbol-text)
+         print-stripped def-for-class enum-by-name parse-def parse-stripped parser-context dialect-symbol-text
+         dynamic-text)
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; failures: MLIR's errors through lex's fail!, a part not ported as {:mlir/unported WHAT} (the symbol then stays opaque)
@@ -251,7 +252,7 @@
 (def ^:private punct-msgs
   {:arrow "'->'" :colon "':'" :comma "','" :equal "'='" :less "'<'" :greater "'>'" :lparen "'('" :rparen "')'"
    :lsquare "'['" :rsquare "']'" :lbrace "'{'" :rbrace "'}'" :question "'?'" :plus "'+'" :star "'*'" :bar "'|'" :minus "'-'"
-   :ellipsis "'...'"})
+   :ellipsis "'...'" :slash "'/'"})
 
 (defn parse-punct "AsmParserImpl::parseLess and its kin." [p k] (l/expect! p k (str "expected " (punct-msgs k))) true)
 (defn parse-optional-punct "AsmParserImpl::parseOptionalLess and its kin: true when consumed." [p k] (l/consume-if! p k))
@@ -430,9 +431,11 @@
         hook (.get dialects d)
         sym (if-let [f (if (= h 'dialect-attr) (:print-attribute hook) (:print-type hook))]
               (f form)
-              (let [df (def-of d (if (= h 'dialect-attr) :attr :type) mn)]
-                (when-not df (unported! (str "no printer for " h " " d "." mn)))
-                (print-def-body df mn params)))]
+              (let [kind (if (= h 'dialect-attr) :attr :type)
+                    df (def-of d kind mn)]
+                (or (when-not df (dynamic-text d kind mn params))
+                    (do (when-not df (unported! (str "no printer for " h " " d "." mn)))
+                        (print-def-body df mn params)))))]
     (str (pr/dialect-symbol (if (= h 'dialect-attr) "#" "!") d sym)
          (when (and (= h 'dialect-attr) (> (count form) 4)) (str " : " (type-text t))))))
 
@@ -1101,6 +1104,49 @@
     (.toString sb)))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
+;; ExtensibleDialect's dynamic attributes and types (mlir/lib/IR/ExtensibleDialect.cpp): defined in C++ at run time, their
+;; parameters a list of attributes; registered by a port with register-dynamic!, read to {:params [A ...]} ({} for none)
+
+(def ^:private ^java.util.concurrent.ConcurrentHashMap dynamic-defs (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register-dynamic!
+  "DynamicAttrDefinition::get / DynamicTypeDefinition::get of DIALECT's NAME (`kind` :attr or :type): {:verify (fn [params]
+  -> nil or the verifier's message) :parse (fn [p] -> params) :print (fn [params] -> the text after the name)}, :parse and
+  :print by default typeOrAttrParser and typeOrAttrPrinter."
+  [dialect kind nm m]
+  (.put dynamic-defs [dialect kind nm] m) nm)
+
+(defn dynamic-def [dialect kind nm] (.get dynamic-defs [dialect kind nm]))
+
+(defn parse-dynamic-params
+  "ExtensibleDialect.cpp's typeOrAttrParser: `(<>)?` or `<attr (, attr)*>`."
+  [p]
+  (if (or (not (parse-optional-punct p :less)) (parse-optional-punct p :greater))
+    []
+    (loop [v [(parse-attribute p)]]
+      (if (parse-optional-punct p :greater)
+        v
+        (do (parse-punct p :comma) (recur (conj v (parse-attribute p))))))))
+
+(defn dynamic-params-text "ExtensibleDialect.cpp's typeOrAttrPrinter: nothing for none, else `<a, b>`." ^String [params]
+  (if (empty? params) "" (str "<" (str/join ", " (map #(attr-text %) params)) ">")))
+
+(defn parse-dynamic
+  "ExtensibleDialect::parseOptionalDynamicAttr/Type after the name: DynamicAttr::parse (the definition's parser, then
+  getChecked: the verifier's message at the parser's name location `loc`)."
+  [p dialect kind nm loc]
+  (let [df (dynamic-def dialect kind nm)
+        params ((or (:parse df) parse-dynamic-params) p)]
+    (when-let [msg (when-let [v (:verify df)] (v params))] (emit-error! p msg loc))
+    (list (if (= kind :attr) 'dialect-attr 'dialect-type) dialect nm (if (seq params) {:params params} {}))))
+
+(defn dynamic-text
+  "DynamicAttr::print / DynamicType::print: the name, then the definition's printer; nil when NAME is no dynamic definition."
+  [dialect kind nm m]
+  (when-let [df (dynamic-def dialect kind nm)]
+    (str nm ((or (:print df) dynamic-params-text) (vec (:params m))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
 ;; the dialects' dispatch (AttrOrTypeDefGen.cpp's generatedAttributeParser/Printer and the default dialect hooks)
 
 (defn generated-parse
@@ -1132,9 +1178,12 @@
           [st v] (generated-parse p dialect :attr type)]
       (case st
         ::ok v
-        ::unknown (if (extensible? dialect)
+        ::unknown (cond
+                    ;; AttrOrTypeDefGen.cpp's dispatch of an extensible dialect: parseOptionalDynamicAttr
+                    (dynamic-def dialect :attr v) (parse-dynamic p dialect :attr v loc)
+                    (and (extensible? dialect) (not (:dynamic-ported (.get dialects dialect))))
                     (unported! (str "a dynamic attribute of " dialect ": " v))
-                    (emit-error! p (str "unknown attribute `" v "` in dialect `" dialect "`") loc))
+                    :else (emit-error! p (str "unknown attribute `" v "` in dialect `" dialect "`") loc))
         ;; KeywordSwitch's parseKeywordOrCompletion: OpImplementation.h's parseKeyword
         ::no-keyword (emit-error! p "expected valid keyword" loc)))))
 
@@ -1146,9 +1195,11 @@
           [st v] (generated-parse p dialect :type nil)]
       (case st
         ::ok v
-        ::unknown (if (extensible? dialect)
+        ::unknown (cond
+                    (dynamic-def dialect :type v) (parse-dynamic p dialect :type v loc)
+                    (and (extensible? dialect) (not (:dynamic-ported (.get dialects dialect))))
                     (unported! (str "a dynamic type of " dialect ": " v))
-                    (emit-error! p (str "unknown  type `" v "` in dialect `" dialect "`") loc))
+                    :else (emit-error! p (str "unknown  type `" v "` in dialect `" dialect "`") loc))
         ::no-keyword (emit-error! p "expected valid keyword" loc)))))
 
 (defn register-defaults!
