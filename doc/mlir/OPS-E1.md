@@ -16,7 +16,8 @@ stop at: transform's, gpu's, omp's, nvvm's, rocdl's, the test dialect's `test.re
 ## What is registered
 
 `arbace.repr.mlir.dialects` requires the namespaces below; loading one registers its ops with `register-op!`
-(`{:parse (fn [p state]) :print (fn [q op]) :verify (fn [op] -> nil or MSG) :default-dialect D}`) or its directives with
+(`{:parse (fn [p state]) :print (fn [q op]) :verify (fn [op] -> nil or MSG) :verify-regions (fn [op] -> nil or MSG) :default-dialect
+D}`; `:verify-regions` since E1d, DECISION 633-E1-13) or its directives with
 `register-directive!`.
 
 | namespace | registers | C++ ported (`mlir/` at llvmorg-23.1.5) |
@@ -31,11 +32,12 @@ stop at: transform's, gpu's, omp's, nvvm's, rocdl's, the test dialect's `test.re
 | `arbace.repr.mlir.ops.arith` | `arith.select` | `lib/Dialect/Arith/IR/ArithOps.cpp`: `SelectOp::parse`/`print` |
 | `arbace.repr.mlir.ops.directives` | `DynamicIndexList`, `GEPIndices`, `InsertExtractValueElementType`, `ShuffleType`, `LLVMLinkage`, `OpBundles`, `llvm.SwitchOpCases`, `cf.SwitchOpCases`, `IndirectBrOpSucessors`, `GlobalMemrefOpTypeAndInitialValue` | `lib/Interfaces/ViewLikeInterface.cpp`: `parseDynamicIndexList`, `printDynamicIndexList` (public, C++-shaped, for C++ parsers that call them: E2's `scf.forall`); `LLVMDialect.cpp`: `parseGEPIndices`/`printGEPIndices`, `getInsertExtractValueElementType`, `parse`/`printInsertExtractValueElementType`, `parse`/`printShuffleType`, `parse`/`printLLVMLinkage`, `parse`/`printOpBundles` (`parseOneOpBundle`, `printOneOpBundle`, `resolveOpBundleOperands`), `parse`/`printSwitchOpCases`, `parse`/`printIndirectBrOpSucessors`; `ControlFlowOps.cpp`: `parse`/`printSwitchOpCases`; `MemRefOps.cpp`: `parse`/`printGlobalMemrefOpTypeAndInitialValue`, `getTensorTypeFromMemRefType`; since E1b `DimensionList`: `lib/IR/AsmPrinter.cpp`'s `parseDimensionList`, `printDimensionList` (the `custom<DimensionList>` of `shard.grid` and the test dialect) |
 | `arbace.repr.mlir.ops.transform` (E1b) | `transform.named_sequence`, `transform.structured.split`; directives `SequenceOpOperands`, `ForeachMatchSymbols`, `SemiFunctionType`, `PackedOrDynamicIndexList`, `MultitileSizesTypes`, `ContinuousTileSizeTypes`, `InnerTileAlignmentArray`, `TransformMatchDims` | `lib/Dialect/Transform/IR/TransformOps.cpp`: `NamedSequenceOp::parse`/`print`/`verify` (over `function_interface_impl`), `parseSequenceOpOperands`, `parseForeachMatchSymbols` and their printers; `lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp`: `SplitOp::parse`/`print`/`verify`, `parseMultitileSizesTypes`, `parseContinuousTileSizeTypes`; `lib/Dialect/Linalg/TransformOps/Syntax.cpp`: `parseSemiFunctionType` (both overloads), `printSemiFunctionType`; `lib/Dialect/Transform/Utils/Utils.cpp`: `parsePackedOrDynamicIndexList`; `lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp`: `parseTransformMatchDims`; `lib/Interfaces/TilingInterface.cpp`: `parseInnerTileAlignmentArray`; each with its printer |
-| `arbace.repr.mlir.ops.gpu` (E1b) | `gpu.warp_execute_on_lane_0`, `gpu.func`, `gpu.launch`; directives `AsyncDependencies`, `LaunchDimType`, `LaunchFuncOperands`, `OffloadingHandler` | `lib/Dialect/GPU/IR/GPUDialect.cpp`: `WarpExecuteOnLane0Op::parse`/`print`/`verify`, `GPUFuncOp::parse`/`print` (`parseAttributions`, `printAttributions`), `LaunchOp::parse`/`print` (`parseSizeAssignment`, `printSizeAssignment`), `parseAsyncDependencies`, `parseLaunchDimType`, `parseLaunchFuncOperands`, `parseOffloadingHandler` and their printers |
+| `arbace.repr.mlir.ops.gpu` (E1b) | `gpu.warp_execute_on_lane_0`, `gpu.func`, `gpu.launch`; directives `AsyncDependencies`, `LaunchDimType`, `LaunchFuncOperands`, `OffloadingHandler` | `lib/Dialect/GPU/IR/GPUDialect.cpp`: `WarpExecuteOnLane0Op::parse`/`print`/`verify`, `GPUFuncOp::parse`/`print` (`parseAttributions`, `printAttributions`), `LaunchOp::parse`/`print` (`parseSizeAssignment`, `printSizeAssignment`), `parseAsyncDependencies`, `parseLaunchDimType`, `parseLaunchFuncOperands`, `parseOffloadingHandler` and their printers; since E1d `GPUFuncOp::verifyType`, `verifyBody`, `LaunchOp::verify`, `verifyRegions` |
 | `arbace.repr.mlir.ops.omp` (E1b) | `omp.loop_nest`, `omp.canonical_loop`, `omp.unroll_heuristic`, `omp.unroll_partial`; 25 directives (`omp.NAME`): `AllocateAndAllocator`, `ClauseAttr`, `LinearClause`, `AlignedClause`, `ScheduleClause`, `OrderClause`, `GrainsizeClause`, `NumTasksClause`, `HeapAllocClause`, `DynGroupprivateClause`, `Copyprivate`, `DependVarList`, `AffinityClause`, `SynchronizationHint`, `MapClause`, `MembersIndex`, `CaptureType`, `IteratorHeader`, `TargetOpRegion`, `InReductionPrivateRegion`, `InReductionPrivateReductionRegion`, `PrivateRegion`, `PrivateReductionRegion`, `TaskReductionRegion`, `UseDeviceAddrUseDevicePtrRegion` | `lib/Dialect/OpenMP/IR/OpenMPDialect.cpp`: `LoopNestOp`, `CanonicalLoopOp` (`::parse`/`print`/`verify`), `UnrollHeuristicOp`, `UnrollPartialOp` (`::parse`/`print`), the clauses' `parse*`/`print*` functions and `parseBlockArgRegion`'s family |
-| `arbace.repr.mlir.ops.nvvm` (E1b) | `nvvm.mma.sync`, `nvvm.mma.sp.sync`, `nvvm.mma.block_scale`, `nvvm.mma.sp.block_scale` | `lib/Dialect/LLVMIR/IR/NVVMDialect.cpp`: `MmaOp::inferOperandMMAType`, `MmaOp`, `MmaSpOp`, `MmaBlockScaleOp`, `MmaSpBlockScaleOp` `::parse`/`print` with their helpers (`parseMmaOperand`, `printOperandList`, `processOperandFragments`, `parseMmaTypeSignature`, `inferAndSetMultiplicandTypes`); not their `verify()` |
+| `arbace.repr.mlir.ops.omp-verify` (E1d) | `:verify` and `:verify-regions` of omp's other 44 ops with verifiers, and ODS's checks of every omp op | `lib/Dialect/OpenMP/IR/OpenMPDialect.cpp`: the ops' `verify()`, `verifyRegions()`, the clauses' `verify*` checks, the interfaces' `verifyImpl`; `include/mlir/Dialect/OpenACCMPCommon/Interfaces/AtomicInterfaces.td`: the atomic interfaces' verifiers; the traits' and ODS constraints' checks omp uses (section "E1d") |
+| `arbace.repr.mlir.ops.nvvm` (E1b) | `nvvm.mma.sync`, `nvvm.mma.sp.sync`, `nvvm.mma.block_scale`, `nvvm.mma.sp.block_scale` | `lib/Dialect/LLVMIR/IR/NVVMDialect.cpp`: `MmaOp::inferOperandMMAType`, `MmaOp`, `MmaSpOp`, `MmaBlockScaleOp`, `MmaSpBlockScaleOp` `::parse`/`print` with their helpers (`parseMmaOperand`, `printOperandList`, `processOperandFragments`, `parseMmaTypeSignature`, `inferAndSetMultiplicandTypes`); since E1d their `verify()` |
 | `arbace.repr.mlir.ops.rocdl` (E1b) | directive `rocdl.CachePolicy` | `lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp`: `parseCachePolicy`, `parseCachePolicyEnum`, `printCachePolicy`, `printCachePolicyEnum` (the enums by F's `FieldParser`) |
-| `arbace.repr.mlir.ops.test` (E1b) | `test.region_if` | `test/lib/Dialect/Test/TestOpDefs.cpp`: `RegionIfOp::parse`/`print` |
+| `arbace.repr.mlir.ops.test` (E1b) | `test.region_if`; since E1d directives `test.CustomOptionalOperand`, `test.DummyRegionRef` | `test/lib/Dialect/Test/TestOpDefs.cpp`: `RegionIfOp::parse`/`print`; `test/lib/Dialect/Test/TestFormatUtils.cpp`: `parseCustomOptionalOperand`/`printCustomOptionalOperand`, `parseDummyRegionRef`/`printDummyRegionRef` |
 | `arbace.repr.mlir.ops.common` | (shared) | `lib/IR/OpDefinition.cpp`: `impl::ensureRegionTerminator`; `tools/mlir-tblgen/OpDefinitionsGen.cpp`: `addSizeCountTrait` and the traits' `verifyTrait` messages of `lib/IR/Operation.cpp`; the forms' accessors (attributes, types, affine maps) |
 
 ## The check: `bin/repr-mlir ops-test` (`make mlir-ops-test`)
@@ -271,10 +273,113 @@ Records: `test/mlir/print-results.edn` re-recorded (16 rows, every one an improv
 of `test/mlir/divergences-print.edn` removed (its files pass); the controls `:broken-result-names-omp` and `:positive-omp-cli` in
 `test/mlir/controls-print.edn`.
 
+## E1d: the C++ syntax and the verifiers left (2026-12-08)
+
+On `mlir2-E1-ops` after `mlir2-1208` at `6e7641191`, then `f4838db3c` (D3, L3, P, Q merged). The coordinator's four items:
+
+1. **`omp.declare_simd`'s `custom<UniformClause>` and what `Dialect/OpenMP/ops.mlir` stops at next.** P had already ported
+   `UniformClause` (`ops/omp_cli.ae`, merged with P), so E1d's copy was dropped before its commit (board, 11:54:00Z). With it
+   `Dialect/OpenMP/ops.mlir` passes print-check, and still passes with E1d's verifiers (print-check at E1d's head with
+   `f4838db3c` merged: 134 of 184, every row as at `f4838db3c` itself).
+2. **The single-section items of E1b's Left list.** P holds `spirv.module`, `spirv.func`, `shape.assuming`, `async.execute`,
+   `test.pretty_printed_region`, `CustomOperationNameEntry`, `OptionalCustomParser` and the test dialect's other ops (P's
+   list, board 10:42:57Z; merged with P). E1d ported the two directives left over: `custom<CustomOptionalOperand>`
+   (`test.oilist_custom`, `IR/traits.mlir#69` passes) and `custom<DummyRegionRef>` (`IR/region.mlir#7`, which then prints
+   `{ ^bb0: }` as `{ }` and reads back blockless, the class `:empty-entry-block` of `test/mlir/divergences-read.edn`, P's DECISION
+   633-P6 (a)), in `ops/test.ae` from `test/lib/Dialect/Test/TestFormatUtils.cpp` (`61055fe79`).
+3. **acc's `custom<Var>`.** P's, with OpenACC's other directives (`ops/openacc.ae`).
+4. **The verifiers not ported.** Each port read from the pin, with `ops-test` cases from the pinned invalid tests and controls:
+   - `nvvm.mma.sync`, `nvvm.mma.sp.sync`, `nvvm.mma.block_scale`, `nvvm.mma.sp.block_scale` (`93d9d7b82`;
+     `lib/Dialect/LLVMIR/IR/NVVMDialect.cpp`: `MmaOp::verify`, `MmaSpOp::verify`, `MmaBlockScaleOp::verify`,
+     `MmaSpBlockScaleOp::verify`). Over the core tier's 255 such ops the 8 expected errors match and the 247 valid ones
+     verify. The sparse and block-scale ops have no pinned invalid test: their error cases are one-attribute mutations of the
+     pinned valid tests' first functions (DECISION 633-E1-16).
+   - `gpu.func` and `gpu.launch` beyond ODS (`7cbce7be4`, `226651929`; `lib/Dialect/GPU/IR/GPUDialect.cpp`: `GPUFuncOp::verifyType`
+     and `verifyBody` through `function_interface_impl::verifyTrait`, `LaunchOp::verify`, `LaunchOp::verifyRegions`). Over the
+     pinned tests' sections that hold either op (220 files), judged whole: the 11 expected errors match, the 391 valid sections
+     verify; the 37 other expectations are other ops' (`gpu.dynamic_shared_memory`, `gpu.return`), ODS's attribute constraints,
+     HasParent, or passes' errors.
+   - omp's ops beyond `omp.loop_nest` and `omp.canonical_loop` (`404bf490f`, new namespace `arbace.repr.mlir.ops.omp-verify`,
+     `ops/omp_verify.ae`): `lib/Dialect/OpenMP/IR/OpenMPDialect.cpp`'s `verify()` and `verifyRegions()` of 44 ops with their
+     clause checks (`verifyReductionVarList`, `verifyPrivateVarList`, `verifyAlignedClause`, `verifyNontemporalClause`,
+     `verifyLinearModifiers`, `verifySynchronizationHint`, `verifyNumTeamsClause`, `verifyDependVarList`, `verifyMapClause`,
+     `verifyMapInfoDefinedArgs`, `verifyCopyprivateVarList`, `verifyDynGroupprivateClause`, `verifyOrderedParent`,
+     `verifyAlignment`, ...), the interfaces' verifiers (`BlockArgOpenMPOpInterface`, `LoopWrapperInterface::verifyImpl`,
+     `ComposableOpInterface::verifyImpl`), `include/mlir/Dialect/OpenACCMPCommon/Interfaces/AtomicInterfaces.td`'s
+     `verifyCommon`, `verifyRegionsCommon` and `AtomicUpdateOpInterface`'s, the traits omp's ops carry (`SingleBlock`,
+     `SingleBlockImplicitTerminator`, `HasParent`, `HasAncestor`, `AllTypesMatch`) and the ODS attribute and region constraints
+     they use (`I64ArrayAttr`, `IntPositive`, `StrAttr`, `IntMinValue`, `SizedRegion`, `MaxSizedRegion`, omp.iterator's result),
+     in the order `OpDefinitionsGen.cpp` and `IR/Verifier.cpp` run them. Over the pinned tests' sections that hold an `omp.` op
+     (190 files), judged whole by `asm/verify-failure`: 302 expected errors match, 0 other message, the 374 valid sections
+     verify (0 false positives); 56 expectations are not caught: 49 are the LLVM IR translation's
+     (`Target/LLVMIR/openmp-todo.mlir` 43, `openmp-llvm-invalid.mlir` 6, mlir-translate's, no verifier's), and 7 are the
+     Dialect tests' not ported (Left below). 75 sections that expect errors and 8 valid ones do not read (other tracks').
+
+The scans are scratch (`.tmp/e1/verify-scan.ae`'s `scan-sections`, `.tmp/e1/vsec-omp.ae`, `vsec-gpu.ae`, through the guard,
+about 11 s each, peak RSS below 1.3 GB); the cases they found are in `ops-test`.
+
+**D's ask** (board, 12:33:15Z): `ops/common.ae`'s `chain-error!` (a C++ parser's `return parser.emitError(loc) << msg` after a
+callee's failure) now throws `asm/more-errors`, the second diagnostic in the error's `:mlir/more [[AT MSG]]` (D3's contract;
+`:mlir/also` before, which nothing read). `ops-test`'s chained cases check both messages of `Dialect/LLVMIR/invalid.mlir#33` and
+`#35` (`llvm.call`'s trailing types), with a control.
+
+**The check.** `ops-test` (283 checks, 0 failing): the verify cases gain `:section` (the whole section's
+`asm/verify-failure`: the engine's order, the section's forms bound), 24 omp error cases from `Dialect/OpenMP/invalid.mlir` and
+`invalid-interface.mlir` (one per verifier family: atomic read, update, capture, compare; private and reduction lists; the loop
+wrapper; composite nesting; map types; host_eval; workdistribute; cancel; declare_reduction's regions; private's copy region;
+the iterator's step; loop_nest's parent; HasAncestor; AllTypesMatch; the block arguments; MaxSizedRegion; the critical
+symbol; IntPositive), two valid functions of `Dialect/OpenMP/ops.mlir` (`@omp_target_host_eval`, `@omp_atomic_capture`), the
+gpu.launch cases moved to `:section`, and the chained cases. New controls: `:verify` pairs (a valid case judged by an error
+case's message), `:verify-preorder` (the subject's section verified with each op's `:verify-regions` before its nested ops,
+which must not give MLIR's message: `Dialect/OpenMP/invalid.mlir`'s `@omp_loop_invalid_nesting2`, whose `omp.simd` is
+verified by its region's `omp.loop` first) and `:chained`.
+
+**DECISION 633-E1-13 (`verifyRegions` after the nested ops).** `IR/Verifier.cpp` verifies an op's invariants (the size traits,
+OpInvariants, the traits' `verifyTrait`, `verify()`), then its regions' ops, then `verifyRegionInvariants` (the region traits,
+the interfaces with `verifyWithRegions`, `verifyRegions()`). The order decides which message a test sees
+(`Dialect/OpenMP/invalid.mlir`: a parent's `verifyRegions` fails only after its child's `verify` passed, #192-#203, #257, #305,
+#321). `asm/verify-failure` (D's, additive, announced 12:18:27Z and in this note) now runs a registration's `:verify-regions` after
+the op's nested ops; `:verify` keeps running before them. E1's earlier verifiers stay in `:verify` (none of them looks into
+nested ops but `gpu.launch`'s, moved). Alternative considered: one `:verify` that walks the regions itself (the messages of
+nested ops would come out of the parent's verifier, twice when the walk reaches them).
+
+**DECISION 633-E1-14 (the IR around an op).** OpenMP's verifiers ask of the IR around the op: the parent op and its ancestors
+(`getParentOfType`, HasParent, HasAncestor, the composite nesting), an operand's defining op and a value's users (`map.info`'s
+members, `host_eval`'s uses, the atomic ops' operands), a symbol (`SymbolTable::lookupNearestSymbolFrom`: privatizers,
+reductions, mappers, `omp.critical`'s name). The op forms carry none of it. `asm/verify-failure` binds `asm/*verify-forms*` to the
+section's forms; `omp-verify` builds once per section (by identity) the parents, the values (scoped as the reader scopes them:
+a region's names shadow, an isolated op's do not reach out) and the users, and asks of them. Outside `verify-failure` the
+binding is nil and those checks are skipped, as `c/with-ods-verify` skips an op written through aliases (DECISION 633-E1-9).
+`CriticalOp::verifySymbolUses` (SymbolUserOpInterface, which MLIR runs from the symbol table's verifier after the ops) runs at
+the op, in its `:verify-regions`; no pinned test has another error between them.
+
+**DECISION 633-E1-15 (ODS's constraints, locally).** The ODS checks omp's tests expect (`I64ArrayAttr`'s, `IntPositive`'s,
+`StrAttr`'s, `IntMinValue`'s, `SizedRegion`'s, `MaxSizedRegion`'s, `AllTypesMatch`'s, the HasParent and HasAncestor traits) are
+ported in `omp-verify` from the op records' constraints and traits (`asm/op-def`), for omp's ops alone, in ODS's order (the
+attribute constraints, the region constraints, then the traits in declaration order); a generic implementation for every
+dialect is K's predicate table's and M's verifier's (DECISION 633-E1-3). An untyped integer in an `I64ArrayAttr` (`[128]` in a
+property) is i64, as ODS builds it. ODS's generic operand checks (an operand's type, `operandSegmentSizes`' count, an optional
+group's size) are not ported (Left).
+
+**DECISION 633-E1-16 (cases where the pin has no invalid test).** `MmaSpOp::verify`, `MmaBlockScaleOp::verify` and
+`MmaSpBlockScaleOp::verify` have no `expected-error` in the pinned tests. Their cases take the pinned valid tests' first
+functions (`Dialect/LLVMIR/nvvm-mma-sp.mlir`, `nvvm-mma-blockscale.mlir`, `nvvm-mma-sparse-blockscale.mlir`) as the valid case and
+change one attribute for the error (the shape, `scale_vec_size`, the geometry), the message the C++'s `emitOpError` text. Likewise
+`gpu.launch`'s "needs to be named when async keyword is specified" is never emitted at the pin (`getNumResults() == 0 &&
+getAsyncToken()`: the token is the optional result, null without one): ported as the C++ reads, no case.
+
+**Left.** Not ported, each an uncaught expectation of the pinned Dialect tests: `ComposableOpInterface`'s dominance checks
+(`Dialect/OpenMP/invalid-interface.mlir#5`, "nested combined child op is part of a loop", `#6`, "doesn't unconditionally
+execute"; they need the dominance info of the region tree), `TaskloopContextOp`'s bounds defined outside it or by pure,
+regionless ops (`invalid.mlir#303`; it needs the ops' memory effects), ODS's generic operand checks (`#185`, `#285`, `#286`; not
+an op's own, M's verifier), and `#91`'s "invalid kind of type specified" (a typed parse of the format engine, D's). The LLVM IR
+translation's errors (49) are mlir-translate's.
+
 ## 23.1.7 against the pin
 
 None found. The VM's LLVM 23.1.7 (`/usr/lib/llvm23`) has no MLIR (no `mlir-opt`, no headers, no library), so no oracle run was
 possible; every port was read from the pinned 23.1.5 sources alone (`.tmp/mlir/src/llvm-project-23.1.5.src/`). One port first
 written from memory was corrected to the pin: `MaskOp::print` prints the block's front op whenever the block has one (not
 `getMaskableOp`'s, which needs two). E1b the same: none found, every port read from the pinned sources; the messages of its error cases are
-the pinned tests' `expected-error` texts.
+the pinned tests' `expected-error` texts. E1d the same: every verifier read from the pin; the cases' messages are the
+pinned tests' `expected-error` texts, or, where the pin has no invalid test (DECISION 633-E1-16), the C++'s `emitOpError` text.

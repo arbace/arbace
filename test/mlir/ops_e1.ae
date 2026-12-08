@@ -1,7 +1,9 @@
 (ns mlir.ops-e1
   "bin/repr-mlir ops-test: track E1's unit cases (queue 633, ML4; doc/mlir/OPS-E1.md): small sections in the custom syntax of
   the ops E1 ports (func.func, builtin.module, llvm's, memref's, vector's, bufferization.alloc_tensor, arith.select; since E1b
-  transform's, gpu's, omp's, nvvm's mma ops, rocdl's cache policies, test.region_if and DimensionList), each
+  transform's, gpu's, omp's, nvvm's mma ops, rocdl's cache policies, test.region_if and DimensionList; since E1d the test
+  dialect's CustomOptionalOperand and DummyRegionRef, the verifiers of nvvm's mma ops, gpu.func, gpu.launch and omp's ops, and
+  the chained errors' :mlir/more), each
   read into the forms its generic text gives and judged by the read level's judges (arbace.repr.mlir/check-section: mode :full
   byte for byte, the .ae, the generic print read again, the canonical print read again), the expected forms where given; the
   parsers' own diagnostics against MLIR's messages; and the negative controls of test/mlir/controls-ops-e1.edn, each of which
@@ -10,6 +12,7 @@
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.full :as full]
+            [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.dialects]))
 
 ;; [label TEXT expected-forms-or-nil needs]: needs :engine (the declarative format engine), :llvm-types (F's LLVM forms),
@@ -469,6 +472,28 @@
                                         xs))
                   forms))))
 
+;; [label TEXT first-message second-message]: a C++ parser's `return parser.emitError(loc) << msg` after a callee's failure
+;; (ops/common.ae's or-chain-error): the callee's error first, the parser's second in the error's :mlir/more, as the pinned
+;; tests expect both (mlir/test/Dialect/LLVMIR/invalid.mlir at the pin, by section)
+(def chained-cases
+  [["llvm.call direct, trailing types (LLVMIR/invalid.mlir#33)"
+    "func.func private @standard_func_callee()\n\nfunc.func @call_missing_ptr_type(%arg : i8) {\n  llvm.call @standard_func_callee(%arg) : !llvm.ptr, (i8) -> (i8)\n  llvm.return\n}\n"
+    "expected '('" "expected direct call to have 1 trailing type"]
+   ["llvm.call indirect, function type (LLVMIR/invalid.mlir#35)"
+    "func.func @call_non_function_type(%callee : !llvm.ptr, %arg : i8) {\n  llvm.call %callee(%arg) : !llvm.ptr, !llvm.func<i8 (i8)>\n  llvm.return\n}\n"
+    "expected '('" "expected trailing function type"]])
+
+(defn- chained-of
+  "The section's reader error: [first-message [second-message ...]] (:mlir/error, then :mlir/more's), or [:read]."
+  [text]
+  (try (g/parse-section text) [:read]
+       (catch arbace.lang.ExceptionInfo e
+         (let [x (ex-data e)] [(:mlir/error x) (mapv second (:mlir/more x))]))))
+
+(defn- chained-match? [[m1 more] want1 want2]
+  (and (string? m1) (.contains ^String m1 ^String want1)
+       (= 1 (count more)) (.contains ^String (first more) ^String want2)))
+
 (defn- verify-of
   "The case's verification: :section, the whole section's (asm/verify-failure); else the op `nm`'s :verify on its first op."
   [text nm]
@@ -493,14 +518,15 @@
   "A negative control (test/mlir/controls-ops-e1.edn): {:id :mode :subject :reference}, by the cases' labels. Mode :forms:
   the subject's forms against the reference's expected forms; :full: the subject's forms printed with the reference's layer
   against the subject's bytes; :error: the subject's error case's text judged against the reference's message; :verify: the
-  subject's verify case judged against the reference's expectation; :verify-preorder: the subject's section verified with each
+  subject's verify case judged against the reference's expectation; :chained: the subject's chained error against the reference's two
+  messages; :verify-preorder: the subject's section verified with each
   op's :verify-regions run before its regions' ops (not after, as MLIR does) against its own expectation; :mute-printer,
   :mute-directive: the subject judged with
   the op's printer (:op) or the custom directive's printer (:directive, its registry name) printing nothing. Returns :differs
   or :same."
   [{:keys [mode subject reference] :as c}]
   (let [case-of (fn [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))
-                            (first (filter #(= l (first %)) verify-cases))))
+                            (first (filter #(= l (first %)) verify-cases)) (first (filter #(= l (first %)) chained-cases))))
         [_ st] (case-of subject) [_ rt rmsg] (case-of reference)]
     (case mode
       :forms (if (= (:forms (m/read-section st)) (:forms (m/read-section rt))) :same :differs)
@@ -510,6 +536,8 @@
                (if (and (:error r) (.contains ^String (:msg (:error r)) ^String rmsg)) :same :differs))
       :verify (let [[_ st nm] (case-of subject) [_ _ _ rmsg] (case-of reference) v (verify-of st nm)]
                 (if (if rmsg (and (string? v) (.contains ^String v ^String rmsg)) (nil? v)) :same :differs))
+      :chained (let [[_ st] (case-of subject) [_ _ r1 r2] (case-of reference)]
+                 (if (chained-match? (chained-of st) r1 r2) :same :differs))
       :verify-preorder (let [[_ st _ msg] (case-of subject)
                              fs (:forms (m/read-section st))
                              v (binding [asm/*verify-forms* fs]
@@ -552,6 +580,9 @@
     (doseq [[label text msg] error-cases]
       (let [r (m/read-section text)]
         (ok (str "error: " label) (and (:error r) (.contains ^String (:msg (:error r)) ^String msg)) (pr-str r))))
+    (doseq [[label text m1 m2] chained-cases]
+      (let [v (chained-of text)]
+        (ok (str "chained: " label) (chained-match? v m1 m2) (pr-str v))))
     (doseq [c (binding [*read-eval* false] (read-string (slurp "test/mlir/controls-ops-e1.edn")))]
       (let [v (try (control-run c) (catch Exception e (str "threw: " (.getMessage e))))]
         (ok (str "control " (:id c) ": must differ") (= :differs v) (pr-str v))))
