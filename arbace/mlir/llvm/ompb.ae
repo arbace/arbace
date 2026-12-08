@@ -15,6 +15,7 @@
             [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
             [arbace.mlir.llvm.cfg :as cfg]
             [arbace.mlir.llvm.debug :as dbg]
+            [arbace.mlir.llvm.writer :as w]
             [arbace.filecheck.xxhash :as xxh]))
 
 (set! *warn-on-reflection* true)
@@ -2976,6 +2977,43 @@
     (when (some #(same-const? % g) (:operands (cfg/inst-info r)))
       (cfg/replace-uses-in! b (:id r) g a))))
 
+(defn set-subprogram!
+  "Function::setSubprogram: the function's subprogram, its !dbg attachment."
+  [fnrec sp]
+  (swap! fnrec (fn [f] (assoc f :sp sp :md (conj (vec (remove #(= "!dbg" (first %)) (:md f))) ["!dbg" sp])))))
+
+(defn- fixup-debug-info!
+  "FixupDebugInfoForOutlinedFunction on the host (a function with a subprogram): each variable record whose location is a
+  replaced input (`repl`, ValueReplacementMap: the input's key to [argument index]) set to the argument, its variable the same
+  with that argument's number from 1 (GetUpdatedDIVariable); then each record whose location is an instruction of another block,
+  or an argument outside the entry block, moved before that block's last instruction (MoveDebugRecordToCorrectBlock)."
+  [nf repl]
+  (when (:sp @nf)
+    (let [entry (first (:blocks @nf))
+          arg-ids (let [m (java.util.IdentityHashMap.)] (doseq [a (:args @nf)] (.put m (:id a) true)) m)
+          moves (java.util.ArrayList.)]
+      (doseq [b (:blocks @nf), r (vec (:insts b)) :when (:dbg r)]
+        (let [{:keys [k v var ex dl]} (:dbg r)
+              v (w/replaced (:repl r) v)
+              ;; the control's broken rule :omp: the argument numbered from 0 (an argument number 0 is none)
+              [v var] (if-let [[a n] (get repl (w/repl-key v))]
+                        [a (dbg/local-variable-with-arg var (if (ir/*broken* :omp) n (inc (long n))))]
+                        [v var])
+              nr (assoc (l/dbg-variable-record k v var ex dl) :record true :void? true :id (:id r))
+              need (when (= :local (:k v))
+                     (if (.containsKey arg-ids (:id v))
+                       entry
+                       (or (cfg/block-containing nf (:id v)) (orefuse "a debug record's location in another function"))))]
+          (cfg/update-record! b (:id r) (constantly nr))
+          (when (and need (not (identical? need b))) (.add moves [b (:id r) need]))))
+      (doseq [[b id need] moves]
+        (let [rec (cfg/take-inst! b id)
+              ^java.util.ArrayList is (:insts need)
+              ;; insertDbgRecordBefore(RequiredBB->back()): after the records the last instruction already has
+              i (loop [i (dec (.size is))] (if (and (>= i 0) (:record (.get is i))) (recur (dec i)) i))]
+          (when (neg? i) (fail "a debug record moved into a block without instructions"))
+          (.add is (int i) rec))))))
+
 (defn- create-outlined-target-fn!
   "createOutlinedFunction on the host: an internal void function of the inputs' types and the implicit dyn_ptr, the parent's
   target-cpu and target-features, its blocks entry, outlined.body and target.exit (branches), the body by `body-cb` (the alloca
@@ -2990,7 +3028,6 @@
                   :fn-attrs (string-fn-attrs parent #{"target-cpu" "target-features"})
                   :param-attrs (vec (repeat (count params) [])) :ret-attrs [] :args args :blocks []
                   :branches (java.util.IdentityHashMap.)})]
-    (when (:sp @parent) (orefuse "a target region of a function with debug info (the outlined function's subprogram)"))
     (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
     (let [entry (cfg/create-block! nf "entry" nil)]
       (binding [l/*fn* nf l/*insert* entry l/*insert-before* nil l/*cur-loc* nil]
@@ -3011,7 +3048,8 @@
                 :else (doseq [[b id] (vec (cfg/users nf v))] (cfg/replace-uses-in! b id v a))))
             ;; DeferredReplacement: the globals last
             (doseq [[v a] pairs :when (global? v)]
-              (replace-constant-uses! nf v a))))))
+              (replace-constant-uses! nf v a))
+            (fixup-debug-info! nf (into {} (map-indexed (fn [i [v _]] [(w/repl-key v) [(nth args i) i]]) pairs)))))))
     nf))
 
 (def ^:private kernel-arg-version 5)
