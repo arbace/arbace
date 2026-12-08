@@ -2174,15 +2174,18 @@ covers what.
   data; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/ops/test_syntax.ae`, `pdl.ae`, `smt.ae`, `wasmssa.ae`, `tosa.ae`, `omp_cli.ae`, `amdgpu.ae`,
-  `ml_program.ae`, `sparse_tensor.ae`, `shape.ae`, `async.ae` and `spirv.ae` (`arbace.repr.mlir.ops.test-syntax`, `.pdl`, `.smt`,
-  `.wasmssa`, `.tosa`, `.omp-cli`, `.amdgpu`, `.ml-program`, `.sparse-tensor`, `.shape`, `.async`, `.spirv`: the C++ custom syntax
+  `ml_program.ae`, `sparse_tensor.ae`, `shape.ae`, `async.ae`, `spirv.ae` and `openacc.ae` (`arbace.repr.mlir.ops.test-syntax`,
+  `.pdl`, `.smt`, `.wasmssa`, `.tosa`, `.omp-cli`, `.amdgpu`, `.ml-program`, `.sparse-tensor`, `.shape`, `.async`, `.spirv`,
+  `.openacc`: the C++ custom syntax
   of ML7's print cell, queue 633 track P, doc/mlir/OPS-P.md), P's additions to `arbace/repr/mlir/asm.ae` (the custom op's
   results and location: `get-num-results`, `get-result-name`, `set-location!`), `test/mlir/ops_p.ae` and
   `test/mlir/controls-ops-p.edn`: hand ports of the custom parsers, printers, directives and name hooks of
   `mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp`, `TestOpDefs.cpp`, `TestFormatUtils.cpp`, `TestDialect.cpp` and `TestOps.td`,
   `mlir/lib/Dialect/PDL/IR/PDL.cpp`, `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp`, `mlir/lib/Dialect/SMT/IR/SMTOps.cpp`,
   `mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp`, `mlir/lib/Dialect/Tosa/IR/TosaOps.cpp`,
-  `mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp` (`parseLoopTransformClis`), `mlir/lib/Dialect/AMDGPU/IR/AMDGPUOps.cpp`
+  `mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp` (`parseLoopTransformClis`, `parseUniformClause`),
+  `mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp` (its custom directives) and `OpenACCCG.cpp` (`ComputeRegionOp`),
+  `mlir/lib/Dialect/AMDGPU/IR/AMDGPUOps.cpp`
   (`parseMNKDimensionList`), `mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp` (`parseTypedInitialValue`, `parseTokenOrdering`),
   `mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp` (`parseLevelRange`, the iterate and coiterate loops),
   `mlir/lib/Dialect/Shape/IR/Shape.cpp` (`AssumingOp`, `ConstShapeOp`, `ReduceOp`), `mlir/lib/Dialect/Async/IR/Async.cpp`

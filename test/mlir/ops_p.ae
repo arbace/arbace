@@ -171,7 +171,33 @@
                                             "  spirv.ARM.GraphOutputs %0 : !spirv.arm.tensor<1x14x28x61xi16>"
                                             "}")
     nil]
-   ["spirv.CompositeExtract" (fn-section "%v: vector<4xf32>" "%0 = spirv.CompositeExtract %v[1 : i32] : vector<4xf32>") nil]])
+   ["spirv.CompositeExtract" (fn-section "%v: vector<4xf32>" "%0 = spirv.CompositeExtract %v[1 : i32] : vector<4xf32>") nil]
+   ;; OpenACC.cpp, OpenACCCG.cpp (Dialect/OpenACC/ops.mlir, ops-cg.mlir)
+   ["acc.parallel num_gangs, num_workers, wait" (fn-section "%n: i64, %w: i64, %wd: i64"
+                                                            "acc.parallel num_gangs({%n: i64, %n: i64}) num_workers(%w: i64 [#acc.device_type<nvidia>]) wait({devnum: %wd : i64, %w : i64}) {"
+                                                            "  acc.yield" "}")
+    nil]
+   ["acc.loop control, gang" (fn-section "%c0: index, %c10: index, %c1: index, %s: i64"
+                                         "acc.parallel {"
+                                         "  acc.loop gang({static=%s: i64, num=%s: i64}) control(%i : index) = (%c0 : index) to (%c10 : index) step (%c1 : index) {"
+                                         "    acc.yield" "  } attributes {independent = [#acc.device_type<none>]}"
+                                         "  acc.yield" "}")
+    nil]
+   ["acc.copyin, copyout" (fn-section "%a: memref<i32>"
+                                      "%c = acc.copyin varPtr(%a : memref<i32>) -> memref<i32> {dataClause = #acc<data_clause acc_copy>}"
+                                      "acc.copyout accPtr(%c : memref<i32>) to varPtr(%a : memref<i32>) {dataClause = #acc<data_clause acc_copy>}")
+    nil]
+   ["acc.compute_region" (fn-section "%a: memref<i32>"
+                                     "acc.compute_region ins(%arg0 = %a) : (memref<i32>) {"
+                                     "  %c1 = arith.constant 1 : i32" "  memref.store %c1, %arg0[] : memref<i32>" "  acc.yield"
+                                     "} {origin = \"acc.serial\"}")
+    nil]
+   ["acc.routine" (lines "module {"
+                         "  func.func @acc_func(%a : i64) -> () {" "    return" "  }"
+                         "  acc.routine @r2 func(@acc_func) bind(\"acc_func_gpu\")"
+                         "  acc.routine @r9 func(@acc_func) bind(\"acc_func_gpu_gang_dim1\") gang(dim: 1 : i64)"
+                         "}")
+    nil]])
 
 ;; [label TEXT message]: the pinned tests' expected-error lines (by file and line), or P's own where the C++ message has no test
 (def error-cases
@@ -193,6 +219,9 @@
    ;; Dialect/SPIRV/IR/structure-ops.mlir:467
    ["spirv.func control" (lines "spirv.func @missing_function_control() { spirv.Return }")
     "expected function_control attribute specified as string"]
+   ;; OpenACC.cpp: parseCombinedConstructsLoop (no test at the pin)
+   ["acc.loop combined" (fn-section "" "acc.loop combined(gang) {" "  acc.yield" "} attributes {independent = [#acc.device_type<none>]}")
+    "expected compute construct name"]
    ;; Dialect/Tosa/verifier.mlir:853
    ["tosa.cond_if input types" (fn-section "%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<i1>"
                                            "%0 = tosa.cond_if %arg2 (%arg3 = %arg0, %arg4 = %arg1) : tensor<i1> () -> tensor<f32> {"
@@ -210,7 +239,8 @@
 (defn- control-run
   "A negative control (test/mlir/controls-ops-p.edn), by the cases' labels. Mode :forms: the subject's forms against the
   reference's; :error: the subject's error against the reference's message; :mute-printer: the subject judged with OP's
-  printer replaced by one that prints nothing after the name; :generic-edit: the subject's custom read against its expected
+  printer replaced by one that prints nothing after the name; :mute-directive: the same with the custom directive
+  DIRECTIVE's printer; :generic-edit: the subject's custom read against its expected
   generic text with FROM replaced by TO. Returns :differs or :same."
   [{:keys [mode subject reference] :as c}]
   (let [[_ st swant] (case-of subject) [_ rt rmsg] (case-of reference)]
@@ -226,6 +256,14 @@
                         (asm/register-op! nm (assoc orig :print (fn [q op] nil)))
                         (if (= :pass (first (try (m/check-section st) (catch Exception e [:threw])))) :same :differs)
                         (finally (.put reg nm orig))))
+      :mute-directive (let [^java.util.Map reg asm/directive-registry
+                            nm (:directive c)
+                            orig (.get reg nm)]
+                        (when-not (:print orig) (throw (ex-info (str nm " is not a registered directive") {})))
+                        (try
+                          (.put reg nm (assoc orig :print (fn [& _] nil)))
+                          (if (= :pass (first (try (m/check-section st) (catch Exception e [:threw])))) :same :differs)
+                          (finally (.put reg nm orig))))
       :generic-edit (let [edited (.replaceFirst ^String swant ^String (java.util.regex.Pattern/quote (:from c))
                                                 (java.util.regex.Matcher/quoteReplacement (:to c)))
                           g (m/read-section edited)]
