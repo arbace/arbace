@@ -91,6 +91,14 @@ rebuild (the cheapest, but the record is then not reproducible from the reposito
 oracle tier's kind, its bytes are pinned by SHA-256 in the tree, and a clone without the branch still judges nothing but fails with
 a clear message (`oracle judge` exits 3). Until decided, the pin file and the results stay in `.tmp/` and `test/mlir/`.
 
+Settled 2026-12-08 (queue 633-G1, by the main session: the oracle tier's established store, no new branch). The user's first
+record (mlir-opt Homebrew LLVM 23.1.7, Darwin 25.6.0 arm64, bundle v2, 7,523 cases, 2026-12-08T18:01:35Z; results SHA-256
+`1399561447c028419378a518c362446070af3e4e8b9f699bad24269f0dbf803e`, 9,351,640 B) is the pack `mlir-oracle-results-llvm-23.1.7` on
+`oracle-packs`, in `bin/oracle-records`' format: its one member the results tarball byte for byte (the manifest
+`test/mlir/records/mlir-oracle-results-llvm-23.1.7.tsv` names its SHA-256), the pack pinned by
+`test/mlir/records/mlir-oracle-results-llvm-23.1.7.sha256` (`7e7fd1d2...`); `bin/oracle-records fetch` and `unpack` give the tarball
+back, which `oracle ingest` takes; `test/mlir/oracle-pin.edn` pins the record ingested.
+
 ## Judge
 
 `bin/repr-mlir oracle judge [--record]` reads the record alone; no mlir-opt runs. For each manifest case, in order:
