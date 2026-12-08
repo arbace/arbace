@@ -17,6 +17,7 @@
             [arbace.repr.mlir.bytecode-dialects :as bd]
             [arbace.repr.mlir.bytecode-props :as bp]
             [arbace.repr.mlir.bytecode-llvm :as bl]
+            [arbace.repr.mlir.bytecode-quant :as bq]
             [arbace.repr.mlir.bytecode-io :as io]
             [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.lex :as l]
@@ -248,7 +249,8 @@
                                    (if-let [msg (:mlir/error (ex-data ex))] (io/fail! msg) (throw ex))))]
                       (when-not (= :eof (l/kind st))
                         (io/fail! (str "trailing characters found after " what " assembly format: " (subs txt (l/tstart st)))))
-                      x))
+                      ;; a dialect's LocationAttr is a location (the forms' `(loc L)` in an attribute's place; L4)
+                      (if (and (= kind :attr) (bd/location-attr? x) (not (contains? bd/*broken* :dialect-location))) (list 'loc x) x)))
                   (catch Throwable t (aset memo i nil) (throw t)))]
           (when-not (io/empty-r? r) (io/fail! (str "unexpected trailing bytes after " what " entry")))
           (aset memo i x)
@@ -372,7 +374,7 @@
       "succeeded(readAffineMap($_reader, context, $_var))" (read-affine-map r)
       "succeeded(readDenseTypedElementsAttr($_reader, type, $_var))"
       (let [t (.get env "type") et (io/element-type t)]
-        (when-not (bb/builtin-element? et)
+        (when-not (or (bb/builtin-element? et) (bd/dense-element-type et))
           (io/fail! (str "DenseTypedElementsAttr element type must implement DenseElementTypeInterface, but got: " (print-type et))))
         (let [^bytes blob (blob! r)]
           (if-not (= 'i1 et)
@@ -397,6 +399,10 @@
       (let [[i f] (io/varint-flag! r)]
         (when f (let [a (attr-at c i)] (if (attr-is? ct a) a (io/fail! (str "expected mlir::" ct ", but got: " (print-attr a)))))))
       "succeeded(readOptionalInt($_reader, $_var))" (let [[v f] (io/varint-flag! r)] (when f v))
+      ;; QuantDialectBytecode.td's (mlir/bytecode-quant.edn, L4) with QuantDialectBytecode.cpp's helpers: readDoubleAPFloat
+      ;; (readAPFloatWithKnownSemantics(IEEEdouble): 64 bits), readOptionalSignedVarInt (a bool, then the signed varint)
+      "succeeded(readDoubleAPFloat($_reader, $_var))" (bq/read-double (read-ap-int r 64))
+      "succeeded(readOptionalSignedVarInt($_reader, $_var))" (when-not (zero? (long (io/byte! r))) (io/signed-varint! r))
       (cond
         ;; readOptionalArrayRef<T>: a bool, then (when true) a list of optional attributes, or of varints for an integer T
         (re-matches #"succeeded\(readOptionalArrayRef<(.*)>\(\$_reader, \$_var\)\)" ps)
@@ -454,9 +460,12 @@
                              (io/fail! (str "expected data size (" n " elements, " es " bytes each) does not match: " (alength raw) " bytes"))))
                          (list 'array t (bb/array-elements raw t (v "size"))))
       ;; DenseIntOrFPElementsAttrStorage::getKey: all elements equal is a splat (an unpacked i1 0x00 of 8 elements too)
-      "DenseTypedElementsAttr" (let [t (v "type") raw (bb/canonical-raw (v "rawData") t)]
-                                 (with-meta (list 'dense (bb/dense-literal raw t true) t)
-                                   {:bc/raw raw}))
+      "DenseTypedElementsAttr" (let [t (v "type")]
+                                 (if (bd/dense-element-type (io/element-type t))
+                                   (bd/dense-typed-form (v "rawData") t)
+                                   (let [raw (bb/canonical-raw (v "rawData") t)]
+                                     (with-meta (list 'dense (bb/dense-literal raw t true) t)
+                                       {:bc/raw raw}))))
       "DenseStringElementsAttr" (let [t (v "type")] (list 'dense (bb/string-literal (v "rawStringData") t) t))
       "SparseElementsAttr" (let [t (v "type") ind (v "indices") vals (v "values")
                                  iraw (:bc/raw (meta ind))]
@@ -540,6 +549,23 @@
     (doseq [m (:members e)] (.put env (:name m) (read-member c r m env)))
     (list 'dialect-attr "llvm" (bl/mnemonic-of e) (bl/params-form e env))))
 
+(defn- read-quant-type
+  "QuantDialectBytecodeInterface::readType (the generated ::readType of mlir/bytecode-quant.edn): the code, then the entry's
+  members; the type's form the text reader's of its print (`!quant.` and the body as QuantDialect::printType prints it), so
+  the same form as the text's whichever form the read level gives a quant type ((opaque-type \"quant\" BODY) at L4's merge,
+  a dialect-type form once the read level parses them)."
+  [c r]
+  (let [code (io/varint! r)
+        e (or (bq/entry-of-code code) (io/fail! (str "unknown attribute code: " code)))
+        env (java.util.HashMap.)]
+    (doseq [m (:members e)] (.put env (:name m) (read-member c r m env)))
+    (let [txt (str "!quant." (bq/body e env))
+          st (l/state txt)
+          t (b/parse-type st)]
+      (when-not (= :eof (l/kind st))
+        (io/fail! (str "trailing characters found after type assembly format: " (subs txt (l/tstart st)))))
+      t)))
+
 (defn- read-custom [c r kind d idx]
   (load-dialect! c d)
   (let [nm (dialect-name c d)]
@@ -550,6 +576,8 @@
       "llvm" (if (= kind :attr)
                (read-llvm-attr c r)
                (io/fail! "unknown LLVM type code: the LLVM dialect has no type of its own encoding"))
+      ;; the generated ::readAttribute of a dialect with no attribute: "unknown attribute", no code read
+      "quant" (if (= kind :type) (read-quant-type c r) (io/fail! "unknown attribute"))
       (if (dialect-known? nm)
         (refuse! (str "the custom bytecode encoding of dialect '" nm "' is not ported") {:what :custom-encoding :dialect nm})
         (io/fail! (str "dialect '" nm "' does not implement the bytecode interface"))))))

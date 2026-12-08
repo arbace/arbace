@@ -15,10 +15,13 @@
   and the negative controls of test/mlir/controls-bytecode.edn must fail (their checks pass)."
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.print :as p]
             [arbace.repr.mlir.apfloat :as fp]
             [arbace.repr.mlir.bytecode-llvm :as bl]
             [arbace.repr.mlir.bytecode-props :as bp]
+            [arbace.repr.mlir.bytecode-dialects :as bd]
+            [arbace.repr.mlir.bytecode-quant :as bq]
             [arbace.repr.mlir.bytecode-io :as io]
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-read :as br]
@@ -142,14 +145,26 @@
       (doseq [x forms :when (op? x)] (walk x)))
     (.toString sb)))
 
+(def ^:dynamic *ssa-names*
+  "The runs' print names the values and blocks as AsmPrinter's SSANameState does (arbace.repr.mlir.asmprinter/rename: `%0`,
+  `%arg0`, `^bb1`, the ops' getAsmResultNames hooks; DECISION 633-L9). false in the control that prints the names read."
+  true)
+
+(defn- ssa-named
+  "The root operation with its values and blocks named as SSANameState names them (the form itself when it does not rename)."
+  [root generic]
+  (if *ssa-names*
+    (try (first (ap/rename root {:generic? generic})) (catch Throwable _ root))
+    root))
+
 (defn opt-print
-  "mlir-opt's print of a section's forms: the root operation (the implicit module made), its locations dropped, each op
-  with a custom printer in its custom form (asm/canonical-text); generic where the custom print fails, and every op with
-  `generic` (-mlir-print-op-generic, L3)."
+  "mlir-opt's print of a section's forms: the root operation (the implicit module made), its values and blocks named as
+  AsmPrinter's SSANameState names them (L4), its locations dropped, each op with a custom printer in its custom form
+  (asm/canonical-text); generic where the custom print fails, and every op with `generic` (-mlir-print-op-generic, L3)."
   (^String [forms] (opt-print forms false))
   (^String [forms generic]
    (let [md (filter #(and (seq? %) (= 'file-metadata (first %))) forms)
-         fs (strip-locs (into [(bw/root-form (bw/resolve-aliases forms))] md))]
+         fs (strip-locs (into [(ssa-named (bw/root-form (bw/resolve-aliases forms)) generic)] md))]
      (if generic
        (asm/canonical-text fs "")
        (try (asm/canonical-text fs (printer-flags fs))
@@ -578,9 +593,39 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; text written to bytecode and read back
 
+(defn- resource-map
+  "The forms' file metadata resources: {[GROUP DIALECT-OR-NAME KEY] VALUE}."
+  [forms]
+  (into {} (for [x forms :when (and (seq? x) (= 'file-metadata (first x)))
+                 [g gs] (second x) [d entries] gs [k v] entries]
+             [[(name g) (name d) (name k)] v])))
+
+(defn- referenced-resources
+  "The dialect resources the forms reference: #{[DIALECT KEY]} (dense_resource's handles, a dialect attribute's,
+  bytecode-dialects/resource-refs)."
+  [forms]
+  (set (for [x (tree-seq coll? seq forms)
+             r (cond (and (seq? x) (= 'dense-resource (first x)) (string? (second x))) [["builtin" (second x)]]
+                     (and (seq? x) (#{'dialect-attr 'opaque-attr} (first x))) (try (bd/resource-refs x) (catch Throwable _ nil))
+                     :else nil)]
+         r)))
+
+(defn resources-difference
+  "What the resources read back lack or change (L4), nil when none: as mlir-opt writes them, each dialect resource read
+  back the text's (the same value: the alignment and the data), each one the IR references and the text gives read back
+  (the unreferenced dropped: IRNumbering numbers the referenced alone), every external resource kept."
+  [forms back-forms]
+  (let [a (resource-map forms) b (resource-map back-forms) refs (referenced-resources back-forms)]
+    (or (first (for [[k v] b :when (not= v (get a k))] (str "the resource " (pr-str k) " read back as " (pr-str v))))
+        (first (for [[[g d r :as k] v] a
+                     :when (and (not (contains? b k))
+                                (or (= "external_resources" g) (and (= "dialect_resources" g) (contains? refs [d r])))
+                                (not (and (string? v) (= "0x" v))))]
+                 (str "the resource " (pr-str k) " is not read back"))))))
+
 (defn text-row
-  "One section's text read, written to bytecode (version `v`), read back: the same normal form (entries), and written
-  again to the same bytes. nil when the text does not read (the read level's)."
+  "One section's text read, written to bytecode (version `v`), read back: the same normal form (entries) and resources
+  (resources-difference), and written again to the same bytes. nil when the text does not read (the read level's)."
   [^String id ^String text v]
   (let [r (m/read-section text)]
     (when (:forms r)
@@ -599,6 +644,7 @@
                       b (binding [bw/*ranges* (set (:ranges (:layer back)))] (normal-form (first (filter op? (:forms back))) true))
                       w2 (write-bc (:forms back) (:layer back) {})]
                   (cond (not= a b) [id :fail (str "forms differ: " (first-difference a b))]
+                        (resources-difference (:forms r) (:forms back)) [id :fail (str "resources differ: " (resources-difference (:forms r) (:forms back)))]
                         (:error w2) [id :fail (str "written again: " (:error w2))]
                         (first-diff (:bytes w) (:bytes w2)) [id :fail (str "written again: bytes differ at " (first-diff (:bytes w) (:bytes w2)))]
                         :else [id :pass ""]))))))
@@ -692,7 +738,8 @@
 (defn control-result
   "A control's or check's outcome: :same or :differs. Kinds: :bytes (the subject `.mlirbc` read and written, against the
   reference file's bytes), :print (the subject's generic print read back, against the reference's forms), :text (the
-  subject section's text written (at :version, default 6) and read back, against the reference section's normal form), :filecheck (the reference
+  subject section's text written (at :version, default 6) and read back, against the reference section's normal form and
+  resources), :filecheck (the reference
   input through `not? mlir-opt FILE 2>&1 | FileCheck CHECK-FILE --check-prefix=P`: :same when it passes), :version (the
   writer at :version: :same when it writes), :run (the RUN lines of the test :test as the check runs them: :same when
   every one passes). Any kind with :rounding runs with arbace.repr.mlir.apfloat/*rounding* bound to it."
@@ -714,7 +761,9 @@
                 back (when (:bytes w) (read-bc (:bytes w) {:allow-unregistered true}))]
             (if (and (:forms back)
                      (= (binding [bw/*ranges* (set (:ranges (:layer back)))] (normal-form (first (filter op? (:forms back))) true))
-                   (normal-form (bw/root-form (bw/resolve-aliases (:forms rr))) true)))
+                        (normal-form (bw/root-form (bw/resolve-aliases (:forms rr))) true))
+                     ;; the resources too (L4): the subject's read back against the reference's
+                     (nil? (resources-difference (:forms rr) (:forms back))))
               :same :differs))
     :filecheck (let [cmd (str (when (:not c) "not ") "mlir-opt %S/" (.getName (java.io.File. ^String (:input c)))
                               (when (:args c) (str " " (:args c))) " 2>&1 | FileCheck %s --check-prefix=" (:prefix c))
@@ -734,7 +783,10 @@
     (doseq [c controls]
       (let [v (try (binding [fp/*rounding* (or (:rounding c) fp/*rounding*)
                                      bl/*broken* (if (:broken c) #{(:broken c)} bl/*broken*)
-                                     bp/*broken* (if (:broken c) #{(:broken c)} bp/*broken*)]
+                                     bp/*broken* (if (:broken c) #{(:broken c)} bp/*broken*)
+                                     bd/*broken* (if (:broken c) #{(:broken c)} bd/*broken*)
+                                     bq/*broken* (if (:broken c) #{(:broken c)} bq/*broken*)
+                                     *ssa-names* (if (= :read (:names c)) false *ssa-names*)]
                              (control-result root c))
                    (catch Throwable e (keyword (str "error: " (.getMessage e)))))
             check (.startsWith ^String (:id c) "_check/")
@@ -819,14 +871,14 @@
                (finish! rows {:record (flags "--record") :results results :classes classes :kinds ["run/"]
                               :root test-root
                               :controls (filter #(#{:filecheck :run} (:kind %)) (read-edn controls-path))}))
-      "text" (let [;; the corpora: samples (test/mlir/*-samples.mlir), bytecode-tests (the RUN files' sections), core-tier (a list)
+      "text" (let [;; the corpora: samples (test/mlir/*-samples.mlir: the read's, the oracle's, the bytecode's own), bytecode-tests (the RUN files' sections), core-tier (a list)
                    corpus (or (first files) "samples")
                    v (long (if (arg-val more "--version") (Long/parseLong (arg-val more "--version")) 6))
                    pre (if (= 6 v) "text/" (str "text-v" v "/"))
                    secs (case corpus
                           "samples" (vec (mapcat (fn [f] (map (fn [[id t]] [(str "samples/" id) t])
                                                               (file-sections (str (repo-root) "/test/mlir") f)))
-                                                 ["read-samples.mlir" "oracle-samples.mlir"]))
+                                                 ["read-samples.mlir" "oracle-samples.mlir" "bytecode-samples.mlir"]))
                           "bytecode-tests" (vec (mapcat (fn [f] (map (fn [[id t]] [(str "bytecode-tests/" id) t]) (file-sections test-root f)))
                                                         (run-test-files test-root)))
                           "core-tier" (let [lst (arg-val more "--list")]
