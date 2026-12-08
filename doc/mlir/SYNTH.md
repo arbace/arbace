@@ -86,6 +86,9 @@ MLS11 (a)). Counts at the record: programs, CHECK lines, printed values (vector 
 | memref-scf | 2 | 75 | 75 | 2 |
 | total | 459 | 6,286 | 64,529 | 456 |
 
+The same after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12-08, the driver rebuilt at 15:25:12Z): `gen
+--check` byte for byte, 456 of 459 pass, the same three `:mliri-bug` rows, the 17 controls ok, the record unchanged.
+
 - **arith-int** (ArithOps.td:271-1020, 1197-1268, 1352-1878; LangRef.md:10639-11239, 12461-12553): addi, subi, muli, divsi, divui,
   ceildivsi, ceildivui, floordivsi, remsi, remui, andi, ori, xori, shli, shrsi, shrui, minsi, maxsi, minui, maxui at i1, i8, i16,
   i32, i64, i7 and i33 (each edge value against each, as vectors: 140 programs; every op on scalars: 7); the flags (nsw, nuw on
@@ -219,6 +222,8 @@ by printU64); VectorOps.td at the pin holds no splat op (a scalar's broadcast an
 
 ## What is left
 
-- AOT: the same corpus through m2g (track N), its record beside eval's.
+- AOT: the same corpus through m2g (N6, merged at 546ba85e5: `bin/repr-mlir eval --aot` compiles each module to Go and builds
+  it with the driver, one build a module, cached by its text), its record beside eval's; the Integration list's harness, so a
+  synth entry point is the work.
 - mliri's two bugs (track N): the rows leave `:mliri-bug` when they pass (`synth eval --record`).
 - DECISION 633-S5's question; f8E8M0FNU; libm's functions from a pinned libm (633-S3 (b)).
