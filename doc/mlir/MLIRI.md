@@ -351,7 +351,8 @@ streaming is the pipeline's `-enable-arm-streaming`), its tiles (a vector of two
 VectorToArmSME.cpp's VectorPrintToArmSMELowering: the FileCheck failures "is on the same line as previous match") and
 `vector.mask` around `vector.outerproduct`; X86's runs are `mlir-translate | %lli` on the LLVM IR (AMX needs Sapphire Rapids
 or Intel SDE), no mlir-runner, and LLVMIR/CPU/X86's two are `llvm.inline_asm` of x86 assembly. None is small: 38 rows (28 runs
-and the 10 files without a run), §5.
+and the 10 files without a run), §5. Since N7 (§10) the tiles' print and vector.mask are mliri's: 9 of ArmSME's runs left the
+class, the streaming vector length's 17 are in it.
 
 ### SparseTensor (N5)
 
@@ -532,7 +533,12 @@ its present result perturbed) and the pre-sparsification rewrites' `arith.select
 (GenSemiRingReduction); the break perturbs a sparse tensor's first stored value. `disassemble` and `push_back` have none: the
 break perturbs the first result, which no test at the pin checks (disassemble's positions; push_back's buffer, whose values
 line in sparse_rewrite_push_back.mlir is `// CHECK (`, without the colon, no directive). Since N6 `break-cond-br` (branches.mlir,
-§9: cf.cond_br's condition perturbed). 66 controls, all as they must be.
+§9: cf.cond_br's condition perturbed). Since N7 (§10) `break-vector-mask` and `mask-ignored` (mask.mlir; `--mask-ignored`: the
+maskable op run unmasked, vector.mask's rule before N7 had one), `mask-ignored-outerproduct` (ArmSME's outerproduct-f32.mlir#20),
+`no-arm-sme-tile-print` (tile-fill.mlir) and `no-arm-sme-masked-outerproduct` (outerproduct-f64.mlir#17; `--no-arm-sme`: the run
+as if its pipeline had no -test-lower-to-arm-sme), `break-index-cmp`, `break-complex-sqrt` and `complex-fast-all` (enums.mlir;
+`--complex-fast-all`: every complex op as if its fastmath were fast, the flags' reading before N7). 74 controls, all as they must
+be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -565,11 +571,12 @@ operand is a memref): the rule for such ops above came from it.
 
 ## 8. Next
 
-m2g (§9) is done for the whole set; left of it: the ops that run their own exec in an AOT program (Linalg's YAML ops, whose
-bodies could be cases of the YAML table's maps; the wrappers are by design; the unsupported ops are the ArmSME and X86 bursts'), the cost of a
-program a module (one program for many modules, as w2g shares by shape, when the set grows), and a check that holds the two levels'
-op counts equal for every run, not only those that read the clock. The next burst starts from: x86.avx512's format transformers (the three X86 files unread, whose runs are lli's on the
-target's intrinsics anyway); an ArmSME burst (the streaming vector length, the tiles' print, vector.mask: 26 runs); GPU's
+m2g (§9) is done for the whole set, and since N7 (§10) the Linalg YAML ops' cases and the op counts of every run held equal at
+both levels; left of it: the ops that still run their own exec in an AOT program (the sparsifier's kernel ops run by spEval, the
+wrappers composed at run time, by design; the unsupported ops are the ArmSME and X86 bursts'), and the cost of a program a module
+(one program for many modules, as w2g shares by shape, when the set grows). The next burst starts from: x86.avx512's format
+transformers (the three X86 files unread, whose runs are lli's on the target's intrinsics anyway); an ArmSME burst (the streaming
+vector length, `setArmSVLBits` and `arm_sme.streaming_vl`: 17 runs; the tiles' print and vector.mask are N7's, §10); GPU's
 CPU paths; then §7.3's later rows. SparseTensor/CPU is done (N5, §4: 380 of 380); left of it: SparseTensor/GPU (CUDA's
 cuSPARSE and the sparsifier's GPU codegen, the GPU burst's) and `SparseTensor/python` (no mlir-runner run); in mliri, a
 scalarized custom reduction into a dense output of rank above 0 starts every output point at the identity, the sparsifier
@@ -658,8 +665,9 @@ compiled shape (blocks, arguments, ops, slots, successors).
 its name has an entry, its registration was made by the entry's statement (`Init`, FILE:LINE of the init function's call, as
 `runtime.Callers` reports it at registration: `regAt`) and the function it runs is the registered one (the same code pointer), not
 a wrapper. `--break OP` (eval's controls) and the runtime verification's checks (`-generate-runtime-verification`, §4) are
-wrappers composed at run time, and a Linalg YAML op has no registration (the structured engine with the YAML table's maps, §4):
-such an op runs its own exec in the compiled region and is counted (`own exec`).
+wrappers composed at run time: such an op runs its own exec in the compiled region and is counted (`own exec`). A Linalg YAML
+op has no registration (the structured engine with the YAML table's maps, §4); until N7 it ran its own exec too, since N7 its case
+is generated from the maps' table and guarded by the run's table (§10, DECISION 633-N7 (d)).
 Rejected: the name alone (a wrapper or a stale table's case would run silently: eval's `:break` controls would pass at AOT); the
 closure's entry line from `runtime.FuncForPC` (not reliable for a closure: 58 against 57 measured in a probe).
 
@@ -758,3 +766,109 @@ and `:yaml-mutate` ones by the AOT program with the driver's flags; the print an
 each of which must fail its subject's CHECK lines with the op compiled; `:m2g-uncompiled`, the subject run by the interpreter and
 judged as an AOT run, which must fail (no compiled region ran); `:m2g-differ`, the subject's AOT stdout changed where its CHECK
 lines do not look (print-memref.mlir's `rank = `), which must fail as differing from eval's.
+
+## 10. N7: vector.mask, ArmSME's tile print, track S's two bugs, the YAML ops at AOT, op counts
+
+**vector.mask** (DECISION 633-N7 (a)). VectorOps.td's MaskOp predicates the one maskable op of its region (MaskableOpInterface);
+"the vector.mask operation does not prescribe how a maskable operation should be masked", so mliri follows each op's lowering at
+the pin: the maskable op is marked when its function is prepared (`Op.masking`, the vector.mask around it; an empty vector.mask
+yields its values) and reads the mask itself:
+- `transfer_read` and `transfer_write` take the mask as their own (LowerVectorMask.cpp's MaskedTransferReadOpPattern and
+  MaskedTransferWriteOpPattern): the padding in the masked-off lanes, nothing written there;
+- `gather` takes the mask and the vector.mask's passthru as its own, or zeros (MaskedGatherOpPattern);
+- `reduction` folds the active lanes into its accumulator, or into the kind's neutral value without one (ConvertVectorToLLVM.cpp's
+  MaskedReductionOpConversion: vp.reduce's start, add/or/xor 0, mul 1, and all ones, the integer extremes, minnumf and maxnumf a
+  quiet NaN); `maximumf` and `minimumf` as lowerMaskedReductionWithRegular: the masked-off lanes made the mask's neutral value (the
+  smallest denormal negated, the largest finite value), then the plain reduction, so a masked maximumf over negative lanes gives
+  -1.4013e-45 as the compiled code does;
+- `multi_reduction` and `contract`: a masked-off lane of the source, a masked-off point of the iteration space adds nothing
+  (LowerVectorMultiReduction.cpp's and LowerVectorContract.cpp's selects of the accumulator);
+- `outerproduct`: a masked-off lane is the accumulator's (OuterProductOpLowering, selectPassthru), without an accumulator the
+  product (createContractArithOp's plain mul ignores the mask), and under -test-lower-to-arm-sme 0 (VectorToArmSME's outer product
+  on a tile made by arm_sme.zero: the masked tests of ArmSME's outerproduct-f32 and -f64 expect zeros);
+- the passthru, MaskOp's "the masked-off lanes in the result vector are taken from the corresponding lanes of the pass-thru",
+  applied after the region when the mask has the result's lanes (of the lowerings only gather's takes one; transfer_read's refuses
+  it, contract's mask is the iteration space's).
+Rejected: one rule for every op (select the result by the mask): wrong for reductions, contract and the outer product without an
+accumulator, whose lowerings differ; an error for the ops whose lowering refuses a passthru (the program's own level runs what
+the op's definition says).
+
+**-test-lower-to-arm-sme** (DECISION 633-N7 (b)). The pass's semantics a run at the program's own level lacks: a vector.print of
+an SME tile (ArmSME's isValidSMETileVectorType: two scalable dimensions of 128 bits' elements) prints it row by row
+(VectorToArmSME.cpp's VectorPrintToArmSMELowering: a loop of 1-D prints with the op's punctuation), and the masked outer product
+above; the driver's `--arm-sme`, from the RUN line's passes (`arbace.mlir.mliri/pipeline-passes`). A runner whose input is `%t`
+takes the passes of the RUN line before it that wrote `%t` with `mlir-opt ... -o %t` (outerproduct-f32's and -f64's
+`%{compile}` on a line of its own); no other run's options changed (18 files have such a line). Rejected: printing every
+2-D scalable vector row by row (only the pass does: without it the generic lowering prints the nested vector).
+
+**Enum attributes** (DECISION 633-N7 (c); track S's two `:mliri-bug` rows, ML8's synthetic corpus). `enumKeyword` gave the text
+inside a dialect attribute's angle brackets; the index dialect's own form, `#index<cmp_predicate eq>` (the attribute's mnemonic,
+then its keyword), gave `cmp_predicate eq`, which matched none of index.cmp's predicates: every comparison was false. The
+keyword is now the word after the mnemonic in that form. The complex ops' fastmath flags were found by a test of the attribute's
+text for "fast", which `#arith.fastmath<none>` (the generic print's default) passed: every complex op ran with contract, nnan
+and ninf (complex.mul's parts as fmas: (3 - 4i)(M + Mi), M the largest f32, gave an imaginary part of -inf where the
+definition's is a NaN; csqrt's, crsqrt's and ctanh's special cases skipped). The flags are now the attribute's keyword list
+(`none`, `fast` all seven, or flags joined by commas). `test/mlir/mliri-own/enums.mlir` holds both (CHECK lines by hand); no
+Integration run changed (eval's rows, and the AOT digests of the complex programs: §10.1).
+
+**The YAML ops at AOT** (DECISION 633-N7 (d)). Linalg's YAML ops ran their own exec in an AOT program (N6's record: the
+largest part of the 541 static ops running their own exec, conv_2d 63, conv_2d_nhwc_hwcf 58, conv_3d 22, conv_2d_nchw_fchw 16 and
+the rest). Their cases are now generated into the same table, `M2GCases`, by `mliridriver m2g-cases DIR OUT --linalg-yaml TABLE`: TABLE the driver's format (`linalg.NAME\tMAPS\tINDEX-ATTRS`) made by `arbace.mlir.mliri/yaml-tables` from
+`mlir/linalg-named-maps.edn` (E1e's table, repr/mlir's forms of the pin's maps, printed back by `arbace.repr.mlir.affine`): one
+case an op, `m.structuredYAML(fr, o, BUILD)`, BUILD a function literal returning the op's maps (Go literals of `AffineMap` and
+`Expr`) and index attributes (their symbols and defaults), made once an op into its cache; the entry's `YAML` the op's line as
+the driver prints it back (`LinalgYAMLLine`). The runtime's guard runs the case only when the run's table (`--linalg-yaml`,
+prepare's, from the pin's YAML by E2's port) holds the same line and the op's exec is the table's structured op (not broken):
+eval's controls `no-yaml-conv-2d-nhwc-hwcf`, `yaml-mutate-depthwise` and `break-conv-2d-nhwc-hwcf` still fail at AOT. `eval m2g
+check` first requires the edn's table and the pin's YAML's equal as the driver reads them (two sources: E1e's reader forms, E2's
+YAML port), then compares the YAML cases with the rest, entry by entry (their `YAML` too): 57 YAML ops, 457 cases. Rejected:
+the run's own table compiled per program (a program's cases would be the run's input, not the table's); the maps' text in the
+case, parsed at run time (not compiled).
+
+**Op counts at both levels** (DECISION 633-N7 (e)). Each op counts its runs (`Op.runs`, at the step both levels take: runBlock's
+and m2g's `step`), and `MLIRI_AOT_STATS` gets `steps N` and a `count NAME N` line an op name, from the interpreter's run too.
+judge-aot fails a run whose counts differ from eval's run's, after the verdict and the stdout (`m2g: op counts differ from eval:
+NAME E at eval, A at AOT`), and the row records them: `[ID RESULT REASON DIGEST OPS COUNTS]`, OPS the run's steps, COUNTS the first
+16 hex digits of the SHA-256 of its count lines. The ops `spEval` runs one by one in a sparsifier kernel take no step at either
+level and are not counted. The control: `m2g-skip-dealloc`, mask.mlir's program written without memref.dealloc (m2g `--skip OP`:
+neither the op's step nor its case), whose CHECK lines and stdout are eval's and which must fail on the counts alone. Rejected: the
+total alone (an op skipped and another run twice would cancel); every op's count in the row (the record would hold thousands of
+numbers: the digest is compared, the stats file keeps them).
+
+The comparison of the two tables has its control too, `edn-conv-dilation` (`test/mlir/controls-m2g.tsv`, kind `edn-mutate`: the
+edn's table with conv_2d_nhwc_hwcf's dilation symbol changed must no longer read as the pin's YAML's).
+
+**mask.mlir** (`test/mlir/mliri-own/mask.mlir`): each maskable op under vector.mask, with and without accumulator and passthru,
+the neutral values of a masked reduction over no lane, and an empty vector.mask; its CHECK lines computed by hand from the rules
+above.
+
+### 10.1 Results
+
+2026-12-08, N7 on 0aec18b55 (mlir2-N-mliri, N7's 69ff4e77c with mlir2-1208 546ba85e5 merged), each command one guarded process.
+`bin/repr-mlir eval --record` 15:50:41Z to 15:53:23Z: 292 files, 292 read, **622 runs, 600 pass**, 22 fail; beside 292 of 292;
+floats 41 of 41; every non-pass in a class (`:target-intrinsics` 32 rows: 19 runs, ArmSME's 17 and LLVMIR/CPU/X86's 2, and 13
+files without a run; `:pipeline-representation`, `:undefined-contents`, `:transform-not-preserving` 1 run each); 74 controls ok.
+The rows that changed: ArmSME's outerproduct-f32.mlir and outerproduct-f64.mlir #11, #14 (the tile's print), #17, #20
+(vector.mask and the print) and tile-fill.mlir#1 (the print), fail to pass; mask.mlir#25 and enums.mlir#14 new, passing. No
+other row moved: the complex programs (Complex/CPU/correctness.mlir, complex.mlir, SparseTensor's complex ones) print what they
+printed, at both levels (their AOT digests are N6's). Plain again 16:11:03Z to 16:12:51Z, exit 0.
+
+`bin/repr-mlir eval --aot --record` 15:53:40Z to 16:07:31Z (the 96 programs of an `--essential` run at 15:44Z on the same mliri
+cached, the rest built): **622 runs at AOT, 600 pass, equal to eval**: every run's verdict, stdout digest and op counts eval's
+(the rows `[ID RESULT REASON DIGEST OPS COUNTS]`: no run without counts); the 22 failing runs eval's, `"as eval: ..."`, in eval's
+classes; 81 controls ok (65 of eval's that run at AOT, 16 of m2g's). The rows that changed against N6's record: the nine runs
+above, and the two new files. In the programs, 26,344 ops in compiled regions over the runs, 26,032 running their case compiled,
+312 their own exec: no Linalg YAML op among them (N6's 541 included them, conv_2d's 63 the first, and the unsupported vector.mask's 24),
+the ops `spEval` interprets (sparse_tensor.binary 59, reduce 45, unary 43, select 8), the runtime verification's wrapped ops
+(memref.cast 30, tensor.cast 21, tensor.dim 19, memref.subview 10, tensor.extract_slice 10, linalg.generic 9, memref.load 6)
+and ArmSME's `arm_sme.streaming_vl` 15 (unsupported, its runs `:target-intrinsics` at both levels). Plain again 16:07:56Z to
+16:10:41Z, exit 0, every row as recorded; `--essential` (81 files, 155 runs: the list made again by its rule, the ArmSME files
+whose runs now pass in it) 16:14:19Z to 16:15:05Z, exit 0, 150 pass, 5 as eval, every one of the 81 controls run. `bin/repr-mlir
+eval m2g check` exit 0: the YAML ops' table 57 ops, the edn's equal to the pin's YAML's; 457 cases (400 registrations, 57 YAML
+ops), 0 refused; its 8 controls ok.
+
+**Cost.** 195 programs built in the record, 586.3 s in all, mean 3.01 s, at most 4.81 s, peak RSS 339 MiB; with the essential
+run's 96 (238.2 s, mean 2.48 s), 291 programs, 1.7 GB of cache. N6's builds had a mean of 1.12 s: the table is larger (the 57
+YAML cases' literal maps), and the host's load was 15 to 18 over the record (other tracks' runs; `uptime` at 16:15:18Z: 9.87,
+15.63, 18.24); the two are not separated.
+

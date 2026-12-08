@@ -41,7 +41,9 @@ m2g_yaml_dir=$aot_dir/yaml
 m2g_yaml() {
   rm -rf "$m2g_yaml_dir"; mkdir -p "$m2g_yaml_dir"
   (cd "$root" && arbace_tool -m arbace.mlir.mliri yaml-tables "$m2g_yaml_dir" "$mlir_test") || return 1
-  [ -f "$m2g_yaml_dir/m2g-yaml.pin.tsv" ] || return 0
+  if [ ! -f "$m2g_yaml_dir/m2g-yaml.pin.tsv" ]; then
+    echo "m2g: the YAML ops' table from mlir/linalg-named-maps.edn alone (the pin's YAML not found)"; return 0
+  fi
   "$mliri_exe" linalg-yaml "$m2g_yaml_dir/m2g-yaml.tsv" > "$m2g_yaml_dir/edn.txt" || return 1
   "$mliri_exe" linalg-yaml "$m2g_yaml_dir/m2g-yaml.pin.tsv" > "$m2g_yaml_dir/pin.txt" || return 1
   if ! cmp -s "$m2g_yaml_dir/edn.txt" "$m2g_yaml_dir/pin.txt"; then
@@ -49,6 +51,7 @@ m2g_yaml() {
     diff "$m2g_yaml_dir/edn.txt" "$m2g_yaml_dir/pin.txt" | head -6 >&2
     return 1
   fi
+  echo "m2g: the YAML ops' table: $(grep -c . "$m2g_yaml_dir/m2g-yaml.tsv") ops, mlir/linalg-named-maps.edn's equal to the pin's YAML's"
 }
 
 m2g_check() {
@@ -70,6 +73,19 @@ m2g_check_controls() {
                        --mutate-source "$file" "$from" "$to" > "$TMPDIR/m2g-control.out" 2>&1 || rc=$? ;;
       yaml-mutate) "$mliri_exe" m2g-check "$m2g_print" "$m2g_print/m2gcases.go" --linalg-yaml "$m2g_yaml_dir/m2g-yaml.tsv" \
                      --mutate-yaml "$from" "$to" > "$TMPDIR/m2g-control.out" 2>&1 || rc=$? ;;
+      edn-mutate)
+        # the edn's table (mlir/linalg-named-maps.edn's YAML ops) with its first FROM made TO must differ from the pin's YAML's
+        local t; t=$(cat "$m2g_yaml_dir/m2g-yaml.tsv")
+        [ "${t/"$from"/"$to"}" != "$t" ] || { echo "  control $id: wrong ($kind: \"$from\" not in the table)"; bad=1; continue; }
+        printf '%s\n' "${t/"$from"/"$to"}" > "$TMPDIR/m2g-control.tsv"
+        "$mliri_exe" linalg-yaml "$TMPDIR/m2g-control.tsv" > "$TMPDIR/m2g-control.txt" || rc=2
+        [ "$rc" != 0 ] || cmp -s "$TMPDIR/m2g-control.txt" "$m2g_yaml_dir/pin.txt" || rc=1
+        if [ "$rc" = 1 ]; then
+          echo "  control $id: ok ($kind: the edn's table no longer the pin's YAML's: $(diff "$TMPDIR/m2g-control.txt" "$m2g_yaml_dir/pin.txt" | grep -c '^<') lines differ)"
+        else
+          echo "  control $id: wrong ($kind: exit $rc, the tables equal)"; bad=1
+        fi
+        continue ;;
       *) echo "  control $id: wrong (unknown kind $kind)"; bad=1; continue ;;
     esac
     if [ "$rc" = 1 ]; then
