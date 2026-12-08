@@ -932,19 +932,79 @@ void {0}::regionBuilder(ImplicitLocOpBuilder &b,
              (str nm " (line " line "): differs from the source's raw string at line " l2))))))
 
 (defn- apply-control
-  "A control's one-field edit of the YAML text: in the document after ANCHOR, the first FROM replaced by TO."
+  "A control's one-field edit of the YAML text: the first FROM at or after ANCHOR (which must occur once) replaced by TO."
   [^String text {:keys [id ^String anchor ^String from ^String to]}]
   (let [a (.indexOf text anchor)
         _ (when (or (neg? a) (not= a (.lastIndexOf text anchor))) (throw (ex-info (str "control " id ": the anchor is not unique") {})))
-        f (.indexOf text from (+ a (.length anchor)))]
+        f (.indexOf text from a)]
     (when (neg? f) (throw (ex-info (str "control " id ": no " (pr-str from) " after its anchor") {})))
     (str (subs text 0 f) to (subs text (+ f (.length from))))))
 
+(defn- sha256 ^String [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s java.nio.charset.StandardCharsets/UTF_8))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
+
+(def ods-name "LinalgNamedStructuredOps.yamlgen.td")
+(def impl-name "LinalgNamedStructuredOps.yamlgen.cpp.inc")
+
+(defn- names-text ^String [configs]
+  (apply str (for [op configs] (str (get-in op [:metadata :name]) "\t" (get-in op [:metadata :cpp-class-name]) "\n"))))
+
+(defn- digests-text ^String [{o :ods i :impl}]
+  (str (sha256 o) "  " ods-name "\n" (sha256 i) "  " impl-name "\n"))
+
+(defn record
+  "The records of the pinned YAML's outputs: RECORD (their SHA-256, sha256sum's format) and NAMES (each op's name and
+  C++ class, a line each)."
+  [^String yaml-path ^String record-path ^String names-path]
+  (let [text (slurp-text yaml-path)
+        g (generate text true true false)]
+    (when (:error g) (throw (ex-info (:error g) {})))
+    (spit-text record-path (digests-text g))
+    (spit-text names-path (names-text (read-configs text)))
+    (println (str "linalg-yaml: recorded " (count (read-configs text)) " ops, " record-path ", " names-path))))
+
+(defn check
+  "The check by its own verdicts: the pinned YAML generated again (OUTDIR/the two outputs), its digests equal to RECORD
+  and its ops to NAMES; then the negative controls of CONTROLS, each judged by the same judge, which must find each
+  edited YAML's outputs different from the record, and different where the control says (:changes). A line per verdict;
+  true when all hold."
+  [^String yaml-path ^String record-path ^String names-path ^String controls-path ^String out]
+  (let [text (slurp-text yaml-path)
+        recorded (slurp-text record-path)
+        judge (fn [g] (and (nil? (:error g)) (= (digests-text g) recorded)))
+        g (generate text true true false)
+        _ (when-not (:error g)
+            (spit-text (str out "/" ods-name) (:ods g))
+            (spit-text (str out "/" impl-name) (:impl g)))
+        names-ok (and (nil? (:error g)) (= (names-text (read-configs text)) (slurp-text names-path)))
+        [r-ods r-impl] (map #(first (str/split % #"\s+")) (str/split-lines recorded))
+        control-results
+        (for [c (read-string (slurp-text controls-path))]
+          (let [cg (generate (apply-control text c) true true false)
+                changed (if (:error cg) #{:error}
+                            (set (concat (when (not= (sha256 (:ods cg)) r-ods) [:ods])
+                                         (when (not= (sha256 (:impl cg)) r-impl) [:impl]))))
+                passes (judge cg)]
+            [(:id c) passes changed (= changed (:changes c))]))]
+    (println (str "linalg-yaml: the outputs (" ods-name ", " impl-name ") " (if (judge g) "equal to the record" "DIFFER from the record")
+                  (when (:error g) (str " (" (:error g) ")"))))
+    (println (str "linalg-yaml: the ops " (if names-ok "equal to the record" "DIFFER from the record")
+                  " (" (count (when-not (:error g) (read-configs text))) " ops)"))
+    (doseq [[id passes changed as-said] control-results]
+      (println (str "linalg-yaml: control " id ": " (if passes "PASSES (the judge cannot tell it from the record)" "fails, as it must")
+                    ", changed " (str/join " " (map name (sort changed)))
+                    (when-not as-said " (NOT what the control says it changes)"))))
+    (let [ok (and (judge g) names-ok (every? (fn [[_ p _ a]] (and (not p) a)) control-results))]
+      (println (str "linalg-yaml: check " (if ok "passes" "FAILS") ", " (count control-results) " controls"))
+      ok)))
+
 (defn -main
   "gen [TOOL-ARGS...]: mlir-linalg-ods-yaml-gen's command line (INPUT -o-ods-decl=FILE -o-impl=FILE, `-` stdout);
-  check-templates CPP: the raw templates against the pinned source; names YAML: each op's name and C++ class, a line
-  each; controls YAML CONTROLS.edn OUTDIR: each control's edited YAML generated into OUTDIR/ID.td (OUTDIR/ID.err when
-  it does not generate)."
+  check-templates CPP: the raw templates against the pinned source; record YAML RECORD NAMES and check YAML RECORD
+  NAMES CONTROLS OUTDIR (`record`, `check`); names YAML: each op's name and C++ class, a line
+  each; controls YAML CONTROLS.edn OUTDIR: each control's edited YAML generated into OUTDIR/ID.td and ID.cpp.inc
+  (OUTDIR/ID.err, the message, when it does not generate)."
   [& args]
   (let [[verb & r] args
         status (try
@@ -954,16 +1014,19 @@ void {0}::regionBuilder(ImplicitLocOpBuilder &b,
                                        (doseq [x d] (println x))
                                        (println (str "templates: " (count raw-templates) " raw strings, " (count d) " differences"))
                                        (if (empty? d) 0 1))
+                   "record" (do (apply record r) 0)
+                   "check" (if (apply check r) 0 1)
                    "names" (do (doseq [op (read-configs (slurp-text (first r)))]
                                  (println (str (get-in op [:metadata :name]) "\t" (get-in op [:metadata :cpp-class-name]))))
                                0)
                    "controls" (let [[yaml-path controls out] r
                                     text (slurp-text yaml-path)]
                                 (doseq [c (read-string (slurp-text controls))]
-                                  (let [{o :ods err :error} (generate (apply-control text c) true false false)]
+                                  (let [{o :ods i :impl err :error} (generate (apply-control text c) true true false)]
                                     (if err
                                       (spit-text (str out "/" (:id c) ".err") (str err "\n"))
-                                      (spit-text (str out "/" (:id c) ".td") o))))
+                                      (do (spit-text (str out "/" (:id c) ".td") o)
+                                          (spit-text (str out "/" (:id c) ".cpp.inc") i)))))
                                 0)
                    (do (binding [*out* *err*] (println (str "arbace.mlir.linalg-yaml: unknown verb " (pr-str verb)))) 2))
                  (catch arbace.lang.ExceptionInfo e
