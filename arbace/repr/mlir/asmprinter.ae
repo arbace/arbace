@@ -29,8 +29,10 @@
 (def ^:dynamic *broken*
   "The negative controls' knob (test/mlir/controls-print.edn): a set of the rules to break, each of which must make its
   files fail: :alias-hoisting (no alias: every attribute and type printed in place), :result-names (no getAsmResultNames
-  nor getAsmBlockArgumentNames), :float-print (a float printed as written), :pred-comments (no predecessor comment).
-  Empty but in the controls."
+  nor getAsmBlockArgumentNames), :float-print (a float printed as written), :pred-comments (no predecessor comment);
+  queue 633's P2: :arg-loc-alias (an argument's location by its alias), :sparse-splat (a sparse attribute as written),
+  :inherent-split (a generic op's inherent attributes left in its dictionary), :block-names (no getAsmBlockNames),
+  :unnamed-results (an op written without result names printed without them). Empty but in the controls."
   #{})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -322,10 +324,46 @@
       dialect-type (norm-attr t)
       t)))
 
+(defn- split-inherent
+  "Operation::create's setAttrs for a registered op (every ODS op of the pin stores its inherent attributes as properties):
+  the inherent attributes of a generic op's dictionary set over its properties (setInherentAttr; a segment sizes array
+  that is not the properties' length ignored, as OpDefinitionsGen's genPropertiesSupport does), the rest discardable; the
+  custom parsers' states are split so already (asm/state->op) (queue 633, P2)."
+  [nm o]
+  (let [def (asm/op-def nm) attrs (:attrs o) props (:props o)]
+    (if (and def (map? attrs) (or (nil? props) (map? props)) (not (contains? *broken* :inherent-split)))
+      (let [inh (asm/inherent-attr-names def)
+            kn (fn [k] (if (keyword? k) (name k) (str k)))
+            n-of (fn [a] (when (and (seq? a) (= 'array (first a)) (vector? (nth a 2 nil))) (count (nth a 2))))
+            moved (filter (fn [[k]] (inh (kn k))) attrs)]
+        (if (empty? moved)
+          o
+          (let [pm (reduce (fn [pm [k v]]
+                             (let [cur (get pm k)]
+                               (if (and cur (#{"operandSegmentSizes" "resultSegmentSizes"} (kn k)) (not= (n-of v) (n-of cur)))
+                                 pm
+                                 (assoc pm k v))))
+                           (or props {}) moved)
+                am (into {} (remove (fn [[k]] (inh (kn k)))) attrs)]
+            (cond-> (assoc o :props pm) (seq am) (assoc :attrs am) (empty? am) (dissoc :attrs)))))
+      o)))
+
+(def ^:private unnamed-results (java.util.concurrent.atomic.AtomicLong.))
+
+(defn- name-results
+  "An op written without result names whose type has results (OperationParser::parseOperation binds names only when some
+  are written; the results exist all the same): one group of fresh names, which SSANameState numbers (queue 633, P2)."
+  [op o]
+  (let [outs (let [t (:type o)] (when (and (seq? t) (= 'fn (first t))) (nth t 2 nil)))
+        n (count outs)]
+    (if (and (empty? (nth op 1)) (pos? n) (not (contains? *broken* :unnamed-results)))
+      [(symbol (str "%__unnamed" (.incrementAndGet ^java.util.concurrent.atomic.AtomicLong unnamed-results) (when (> n 1) (str ":" n))))]
+      (nth op 1))))
+
 (defn- norm-op
   "The op's attributes and types as MLIR holds them, its regions' too."
   [op]
-  (let [o (op-opts op)
+  (let [o (split-inherent (op-name op) (op-opts op))
         o (cond-> o
             (contains? o :props) (update :props norm-attr)
             (contains? o :attrs) (update :attrs norm-attr)
@@ -338,7 +376,7 @@
                                                                                                                 (map norm-op ops)))
                                                                                                        (rest r))))
                                                                      rs))))]
-    (rebuild op (nth op 1) (nth op 3) o)))
+    (rebuild op (name-results op o) (nth op 3) o)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; SSANameState (AsmPrinter.cpp:1395-1862)
@@ -421,6 +459,12 @@
         groups (ArrayList. [0])
         n (num-results op)]
     (when-not (:generic? st)
+      ;; OpAsmOpInterface::getAsmBlockNames (setBlockNameFn: the name sanitized, `^` before it), before the result names;
+      ;; registered as (fn [op] -> [[block-index name] ...]) of the op's first region (queue 633, P2)
+      (when-let [f (when-not (contains? *broken* :block-names) (hook (op-name op) :asm-block-names))]
+        (let [blocks (vec (rest (first (op-regions op))))]
+          (doseq [[i nm] (f op) :when (< (long i) (count blocks))]
+            (.put ^IdentityHashMap (:block-names st) (nth blocks i) (sanitize-identifier (str nm))))))
       (when-let [f (hook (op-name op) :asm-result-names)]
         (doseq [[r nm] (f op) :when (< (long r) n)]
           (set-name! st [:r oid (long r)] nm ctr sc)
@@ -920,7 +964,8 @@
   "A `(dense LITERAL TYPE)`'s canonical text, `dense<...> : TYPE`, or nil when its element type is not ported (the form's
   own print then)."
   ([d type-text] (dense-text d type-text nil))
-  ([[_ lit t] type-text elide]
+  ([d type-text elide] (dense-text d type-text elide true))
+  ([[_ lit t] type-text elide allow-hex]
   (let [et (shaped-element-type t)
         dims (shape-of t)
         n (when dims (reduce * 1 dims))]
@@ -938,7 +983,7 @@
                        (and splat? (seq elts)) (:text (first elts))
                        (zero? (long n)) ""
                        (not= (count elts) n) nil
-                       (> (long n) 100) (bytes-hex elts et)
+                       (and allow-hex (> (long n) 100)) (bytes-hex elts et)
                        :else ((fn fmt [xs ds]
                                 (if (empty? ds)
                                   (:text (first xs))
@@ -947,6 +992,30 @@
                               elts dims))]
             (cond (= body :elided) (str "dense_resource<__elided__> : " (type-text t))
                   body (str "dense<" body "> : " (type-text t))))))))))
+
+(defn- literal-shape
+  "TensorLiteralParser::getShape: a literal's dimensions, [] for a scalar."
+  [lit]
+  (loop [l lit dims []] (if (vector? l) (recur (first l) (conj dims (count l))) dims)))
+
+(defn- sparse-text
+  "A `(sparse INDICES VALUES TYPE)`'s canonical text (AsmPrinter.cpp's printAttributeImpl for SparseElementsAttr: `sparse<`,
+  the indices by printDenseTypedElementsAttr(allowHex=false), `, `, the values by printDenseElementsAttr(allowHex=true), `>`,
+  nothing between when there is no index), its indices' and values' shapes as Parser::parseSparseElementsAttr makes them (a
+  scalar's: [1, rank] and [the indices' first dimension]); nil when an element type is not ported (queue 633, P2)."
+  [[_ idx vals t] type-text]
+  (let [dims (shape-of t) et (shaped-element-type t)]
+    (when (and dims et)
+      (if (or (nil? idx) (zero? (long (count (flatten [idx])))))
+        (str "sparse<> : " (type-text t))
+        (let [ishape (let [s (literal-shape idx)] (if (empty? s) [1 (count dims)] s))
+              vshape (let [s (literal-shape vals)] (if (empty? s) [(first ishape)] s))
+              body (fn [lit ty hex?]
+                     (when-let [s (dense-text (list 'dense lit ty) (constantly "") nil hex?)]
+                       (subs s (count "dense<") (- (count s) (count "> : ")))))
+              i (body idx (list 'tensor ishape 'i64) false)
+              v (body vals (list 'tensor vshape et) true)]
+          (when (and i v) (str "sparse<" i ", " v "> : " (type-text t))))))))
 
 (defn- elided-text
   "printAttribute(attr, AttrTypeElision::May): an i64 integer's and a non-hexadecimal f64 float's type left out."
@@ -1035,9 +1104,10 @@
         :label (str (print x) (or (when-not (contains? *broken* :pred-comments) (.get ^IdentityHashMap (.get ps :comments) x)) ""))
         :alias (when-let [a (.get aliases [(if (type-form? x) :type :attr) x])]
                  (when (or (not (:type? a)) (.contains ^HashSet (.get ps :printed-types) (:text a))) (:text a)))
-        :loc (if (= [:attr x] (.get ps :skip))
-               (do (.put ps :skip nil) (print x))
-               (if-let [a (.get aliases [:attr x])] (:text a) (print x)))
+        :loc (cond (= [:attr x] (.get ps :skip)) (do (.put ps :skip nil) (print x))
+                   ;; an argument's location: printLocation(loc, /*allowAlias=*/false), its nested ones by alias
+                   (and pr/*arg-loc* (not (contains? *broken* :arg-loc-alias))) (binding [pr/*arg-loc* false] (print x))
+                   :else (if-let [a (.get aliases [:attr x])] (:text a) (print x)))
         :type (if (= [kind x] (.get ps :skip))
                 (do (.put ps :skip nil) (print x))
                 (let [a (.get aliases [:type x])]
@@ -1061,6 +1131,8 @@
                                  lim (long (.get ps :elide))]
                              (or (and (not (splat idx)) (< lim (long (cnt idx)))) (and (not (splat vals)) (< lim (long (cnt vals)))))))
                       (str "dense_resource<__elided__> : " (pr/type-str (nth x 3)))
+                      (and (seq? x) (= 'sparse (first x)) (= 4 (count x)) (not (contains? *broken* :sparse-splat)))
+                      (or (sparse-text x pr/type-str) (print x))
                       (and (seq? x) (= 'distinct (first x)))
                       (let [^HashMap ids (.get ps :distinct) id (second x)
                             n (or (.get ids id) (let [n (.size ids)] (.put ids id n) n))]
@@ -1089,7 +1161,10 @@
                                               (and pr/*bare* (seq? x) (#{'affine-map 'affine-set} (first x))) (print x)
                                               ;; an op's or a block argument's location (printed with -mlir-print-debuginfo)
                                               ;; can be deferred; one inside an attribute is that attribute's child
-                                              (= kind :loc) (do (visit! as :attr x true) (binding [*nested* true] (print x)))
+                                              ;; a block's or region's argument's location cannot be deferred
+                                              ;; (AliasInitializer's `initializer.visit(arg.getLoc(), false)`)
+                                              (= kind :loc) (do (visit! as :attr x (not pr/*arg-loc*))
+                                                                (binding [*nested* true pr/*arg-loc* false] (print x)))
                                               (= kind :alias) (do (visit! as (if (type-form? x) :type :attr) x false) "#_")
                                               :else (do (visit! as kind x false) (binding [*nested* true] (print x)))))
                       af/*built-print* built-expr-printer
