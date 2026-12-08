@@ -86,3 +86,9 @@ See "Log" at the end, newest last.
   `cd /root/arbace/.tmp/worktrees/rf14a-compiled-front && export TMPDIR=$PWD/.tmp/tmp ARBACE_HOST_EXE=/root/arbace/target/seed/amd64/arbace ARBACE_GOCACHE_TRIM_DRY=1 HEAVY_MEM_GIB=26 && setsid nohup /usr/bin/time -v /root/arbace/bin/heavy-lock bin/rust-front exe-build > .tmp/exe-build.out 2> .tmp/exe-build.time &`
   (no base at the checkout's aot key: a --build for amd64 first, then the program; logs: target/arbace-go/*.log,
   target/arbace-go/programs/rust-front/*.log, the main checkout's .tmp/rust-front-exe/KEY24.build.log)
+- 08:31 UTC: phase 2 queued (the command above; .tmp/exe-build.out, .tmp/exe-build.time). 08:40: the evaluated validation runs queued
+  (`HEAVY_MEM_GIB=18 /root/arbace/bin/heavy-lock .tmp/val/eval-all.sh`: .tmp/val/run.sh eval SAMPLE for panics, intrinsics, unwind;
+  RF11_WORK .tmp/val/eval-SAMPLE, the record configuration of rust-threads-1207's .tmp/p1/measure.sh with the kit's copies,
+  RF11_GOMEMLIMIT 16GiB, GOGC 200, RF11_PROCS 12, RF11_BATCH 1). After the build: the same with `comp` (RF_EXE=compiled), then
+  `.tmp/val/cmp.sh SAMPLE` (every file of the two work dirs byte for byte; a file that differs again with each run's work path
+  replaced). .tmp/val/ is scratch (gitignored); copy it before removing the worktree.
