@@ -186,7 +186,8 @@
   "The module's text, as llvm::Module::print writes it."
   ^String [m]
   (binding [ir/*dl* (if-let [d (:datalayout m)] (ir/parse-datalayout d) ir/*dl*)
-            *md-ids* (java.util.HashMap.)]
+            *md-ids* (java.util.HashMap.)
+            ir/*block-labels* (java.util.HashMap.)]
     (let [s (stream)
           groups (java.util.LinkedHashMap.)
           group-of (fn [as] (or (.get groups as) (let [n (.size groups)] (.put groups as n) n)))
@@ -196,7 +197,18 @@
           gvf (fn [v] (value-form gslots v))
           flags (mapv (fn [[beh k v]] (array-map :md :tuple :ops [(array-map :md :value :v (ir/c-int 'i32 beh)) (array-map :md :string :s k) v])) (:flags m))
           named (mapv (fn [[nm nodes]] [nm (if (= nm "llvm.module.flags") flags nodes)])
-                      (or (seq (:named-md m)) (when (seq flags) [["llvm.module.flags" nil]])))]
+                      (or (seq (:named-md m)) (when (seq flags) [["llvm.module.flags" nil]])))
+          ;; each function's local slots (SlotTracker::processFunction: the arguments, then each block and its non-void
+          ;; instructions), numbered before the print: a blockaddress names a block of any function by its slot
+          fn-slots (into {} (for [f fns]
+                              (let [slots (java.util.IdentityHashMap.) n (atom 0)]
+                                (doseq [a (:args f)] (.put slots (:id a) (dec (swap! n inc))))
+                                (doseq [b (:blocks f)]
+                                  (.put slots (:id b) (dec (swap! n inc)))
+                                  (doseq [i (:insts b)] (when-not (:void? i) (.put slots (:id i) (dec (swap! n inc))))))
+                                [(:name f) slots])))]
+      (doseq [[[fname tag] bid] (:block-tags m)]
+        (.put ^java.util.HashMap ir/*block-labels* [fname tag] (symbol (str "%" (.get ^java.util.IdentityHashMap (get fn-slots fname) bid)))))
       ;; processModule: the named metadata's nodes, the functions' attribute sets
       (doseq [[_ nodes] named n nodes] (create-md-slot! mdslots n))
       (doseq [f fns] (when (seq (:fn-attrs f)) (group-of (:fn-attrs f))))
@@ -246,18 +258,13 @@
                         "\n")))
       ;; the functions
       (doseq [f fns]
-        (let [slots (java.util.IdentityHashMap.)
+        (let [slots (get fn-slots (:name f))
               vf (fn [v] (value-form slots v))
-              n (atom 0)
               blocks (:blocks f)
               define? (seq blocks)]
-          ;; processFunction
-          (doseq [a (:args f)] (.put slots (:id a) (dec (swap! n inc))))
-          (doseq [b blocks]
-            (.put slots (:id b) (dec (swap! n inc)))
-            (doseq [i (:insts b)]
-              (when-not (:void? i) (.put slots (:id i) (dec (swap! n inc))))
-              (when (and (:call i) (seq (:fn-attrs i))) (group-of (:fn-attrs i)))))
+          ;; processFunction: the slots (numbered beforehand), the calls' attribute sets
+          (doseq [b blocks, i (:insts b)]
+            (when (and (:call i) (seq (:fn-attrs i))) (group-of (:fn-attrs i))))
           (doseq [[_ node] (sorted-attachments (:md f))] (create-md-slot! mdslots node))
           (doseq [b blocks, i (:insts b), [_ node] (sorted-attachments (:md i))] (create-md-slot! mdslots node))
           (text! s "\n")

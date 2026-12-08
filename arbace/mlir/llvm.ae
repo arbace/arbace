@@ -804,15 +804,61 @@
     (flag? f :invariant) (conj ["!invariant.load" (md-tuple [])])
     (flag? f :invariantGroup) (conj ["!invariant.group" (md-tuple [])])))
 
-(defn- refuse-aa [f]
-  (doseq [k [:alias_scopes :noalias_scopes :tbaa :dereferenceable]]
-    (when (some? (attr f k)) (refuse (str "the metadata " (name k))))))
+(defn- cached-md!
+  "The node of attribute a in cache k of the module (one node per attribute, as ModuleTranslation's mappings keep them)."
+  [k a make]
+  (let [kk (deep-resolve a)]
+    (or (get-in @*m* [k kk])
+        (let [n (make)] (swap! *m* assoc-in [k kk] n) n))))
+
+(defn- tbaa-md
+  "createTBAAMetadata's node of a TBAA attribute: a root (its id's string, or an anonymous root referencing itself, which LLVM
+  makes distinct), a type descriptor (its id, each member's type and i64 offset), a tag (base type, access type, i64 offset,
+  i64 1 when constant)."
+  [a]
+  (let [a (resolve-alias a)
+        m (nth a 3)
+        i64 #(md-const (ir/c-int 'i64 (int-value %)))]
+    (cached-md! :tbaa a
+      (fn []
+        (case (nth a 2)
+          "tbaa_root" (if-let [id (:id m)] (md-tuple [(md-string id)]) (md-distinct [] true))
+          "tbaa_type_desc" (md-tuple (cons (md-string (:id m))
+                                           (mapcat (fn [mem] (let [mm (nth (resolve-alias mem) 3)] [(tbaa-md (:typeDesc mm)) (i64 (:offset mm))]))
+                                                   (resolve-alias (:members m)))))
+          "tbaa_tag" (md-tuple (concat [(tbaa-md (:base_type m)) (tbaa-md (:access_type m)) (i64 (:offset m))]
+                                       (when (true? (:constant m)) [(i64 1)])))
+          (fail (str "a TBAA attribute " (nth a 2))))))))
+
+(defn- alias-scope-md
+  "getOrCreateAliasScope: the scope's node [id, domain, description?] and its domain's [id, description?], an id that is a
+  string written as its MDString, a distinct id as the node itself (LLVM makes the self-referencing node distinct)."
+  [a]
+  (let [a (resolve-alias a)
+        node (fn [m extra] (let [id (resolve-alias (:id m)) desc (:description m)
+                                 rest-ops (concat extra (when desc [(md-string desc)]))]
+                             (if (string? id) (md-tuple (cons (md-string id) rest-ops)) (md-distinct rest-ops true))))]
+    (cached-md! :alias-scopes a
+      (fn []
+        (let [m (nth a 3)
+              d (resolve-alias (:domain m))
+              dn (cached-md! :alias-domains d (fn [] (node (nth d 3) [])))]
+          (node m [dn]))))))
 
 (defn- aa-attachments
-  "setAccessGroupsMetadata (and, refused for now, setAliasScopeMetadata and setTBAAMetadata): the op's attachments."
+  "setAccessGroupsMetadata, setAliasScopeMetadata, setTBAAMetadata and setDereferenceableMetadata: the op's attachments."
   [f]
-  (refuse-aa f)
-  (if-let [g (access-groups-md f)] [["!llvm.access.group" g]] []))
+  (let [scopes (fn [k] (let [v (resolve-alias (attr f k))] (when (seq v) (md-tuple (map alias-scope-md v)))))
+        tags (resolve-alias (attr f :tbaa))
+        deref (some-> (attr f :dereferenceable) resolve-alias (nth 3))]
+    (vec (keep identity
+               [(when-let [g (access-groups-md f)] ["!llvm.access.group" g])
+                (when-let [n (scopes :alias_scopes)] ["!alias.scope" n])
+                (when-let [n (scopes :noalias_scopes)] ["!noalias" n])
+                ;; more than one tag: a warning, no attachment
+                (when (= 1 (count tags)) ["!tbaa" (tbaa-md (first tags))])
+                (when deref [(if (true? (:mayBeNull deref)) "!dereferenceable_or_null" "!dereferenceable")
+                             (md-tuple [(md-const (ir/c-int 'i64 (int-value (:bytes deref))))])])]))))
 
 (defn- sync-scope
   "getLLVMSyncScope: the op's syncscope name, nil for the system scope (LLVMContext's \"\", SyncScope::System, printed without one)."
@@ -1035,10 +1081,10 @@
                                  (= op 'trunc) (vec (concat (when nuw [:nuw]) (when nsw [:nsw])))
                                  (#{'fpext 'fptrunc} op) *fmf*
                                  :else [])]
-                     (when (and (= op 'inttoptr) (some? (attr f :dereferenceable))) (refuse "dereferenceable metadata"))
                      (set-result! f (if (ir/constant? a)
                                       (ir/fold-cast op a rt)
-                                      (emit! {:t rt :form (fn [w] (list* op (concat flags [(:t a) ((:v w) a) rt])))}))))
+                                      (emit! {:t rt :md (if (= op 'inttoptr) (filterv #(.startsWith ^String (first %) "!deref") (aa-attachments f)) [])
+                                              :form (fn [w] (list* op (concat flags [(:t a) ((:v w) a) rt])))}))))
         (= nm "llvm.alloca") (let [[n] (operand-values f)
                                    et (ltype (attr f :elem_type))
                                    rt (result-type f)
@@ -1101,6 +1147,42 @@
                            (emit! {:t rt :form (fn [w] (apply list 'getelementptr (concat flags [et (tv w base)] (map #(tv w %) idxs))))}))))
         (= nm "llvm.va_arg") (let [[a] (operand-values f) rt (result-type f)]
                                (set-result! f (emit! {:t rt :form (fn [w] (list 'va_arg (tv w a) rt))})))
+        (= nm "llvm.atomicrmw")
+        (let [[p v] (operand-values f)
+              b (attr f :bin_op)
+              op (if (string? (enum-str b)) (enum-str b)
+                     (nth ["xchg" "add" "sub" "and" "nand" "or" "xor" "max" "min" "umax" "umin" "fadd" "fsub" "fmax" "fmin"
+                           "uinc_wrap" "udec_wrap" "usub_cond" "usub_sat" "fmaximum" "fminimum" "fmaximumnum" "fminimumnum"]
+                          (long (int-value b))))
+              op (case op "_and" "and" "_or" "or" "_xor" "xor" op)
+              ord (orderings (long (int-value (attr f :ordering))))
+              ;; IRBuilder::CreateAtomicRMW without an alignment: the value's store size
+              al (or (when-let [a (attr f :alignment)] (int-value a)) (ir/store-size (:t v)))
+              ss (sync-scope f)
+              md (aa-attachments f)]
+          (set-result! f (emit! {:t (:t v) :md md
+                                 :form (fn [w] (apply list 'atomicrmw (symbol op) (tv w p) (tv w v) ord
+                                                      (concat (when (flag? f :volatile_) [:volatile true]) (when ss [:syncscope ss]) [:align al])))})))
+        (= nm "llvm.cmpxchg")
+        (let [[p c nv] (operand-values f)
+              so (orderings (long (int-value (attr f :success_ordering))))
+              fo (orderings (long (int-value (attr f :failure_ordering))))
+              al (or (when-let [a (attr f :alignment)] (int-value a)) (ir/store-size (:t nv)))
+              ss (sync-scope f)
+              md (aa-attachments f)]
+          (set-result! f (emit! {:t (list 'struct (:t nv) 'i1) :md md
+                                 :form (fn [w] (apply list 'cmpxchg (tv w p) (tv w c) (tv w nv) so fo
+                                                      (concat (when (flag? f :weak) [:weak true]) (when (flag? f :volatile_) [:volatile true])
+                                                              (when ss [:syncscope ss]) [:align al])))})))
+        ;; BlockAddress::get(fn, the block the tag names), resolved when the module is printed (convertUnresolvedBlockAddress)
+        (= nm "llvm.blockaddress")
+        (let [m (nth (resolve-alias (attr f :block_addr)) 3)
+              fname (second (resolve-alias (:function m)))
+              tag (long (int-value (:id (nth (resolve-alias (:tag m)) 3))))]
+          (set-result! f {:k :blockaddress :t (result-type f) :fn fname :tag tag}))
+        (= nm "llvm.blocktag")
+        (let [tag (long (int-value (:id (nth (resolve-alias (attr f :tag)) 3))))]
+          (swap! *m* assoc-in [:block-tags [(:name @*fn*) tag]] (:id *insert*)))
         (= nm "llvm.fence") (let [ord (orderings (long (int-value (attr f :ordering)))) ss (sync-scope f)]
                               (emit! {:t 'void :void? true :form (fn [_] (apply list 'fence ord (when ss [:syncscope ss])))}))
         (= nm "llvm.landingpad") (let [rt (result-type f) cls (operand-values f)]
