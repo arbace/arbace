@@ -1,0 +1,299 @@
+(ns arbace.mlir.diag
+  "MLIR's diagnostic verifier, `-verify-diagnostics` (doc/mlir/VERIFY.md; doc/mlir/MLIR-SURVEY.md §4.3, §6.3, ML6): a port of
+  mlir/lib/IR/Diagnostics.cpp's SourceMgrDiagnosticVerifierHandler at llvmorg-23.1.5 (ExpectedDiag, computeExpectedDiags,
+  computeRegex, process, verify) and of the parts of SourceMgrDiagnosticHandler it prints through (emitDiagnostic,
+  convertLocToSMLoc), over llvm/lib/Support/SourceMgr.cpp's printing as arbace.filecheck.sm ports it.
+
+  The directives: `expected-(error|note|remark|warning)(-re)? *(@([+-][0-9]+|above|below|unknown))? *{{(.*)}}$` matched on
+  each line of the buffer (split at '\\n', trimmed at the right of \" \\t\\n\\v\\f\\r\") by llvm::Regex, the POSIX extended
+  regular expressions of Henry Spencer's engine as llvm/lib/Support/regcomp.c and regengine.inc have them (arbace.filecheck.regex,
+  the port FileCheck uses: leftmost-longest, the same submatches). The text between the first `{{` and the line's last `}}`
+  is the expected message: a substring of the emitted one, or with `-re` a regex made of the text's literal parts
+  (Regex::escape) and each `{{...}}` inside it as a group, searched in the message (llvm::Regex::match, unanchored).
+
+  A diagnostic is matched against the expected ones of its file at its line (unknown locations against the `@unknown`
+  ones), the first expected one of its kind whose text matches marked; one whose text matches with another kind is a near
+  miss. What is left is reported as MLIR prints it: `unexpected error: MSG` at the diagnostic's location, `'note'
+  diagnostic emitted when expecting a 'error'` at the expected one's, and at the end `expected error \"TEXT\" was not
+  produced` for each expected one never matched, in the file's order, then the `@unknown` ones; each through
+  SourceMgr::PrintMessage (`FILE:LINE:COL: error: MSG`, the source line, the caret and the range).
+
+  Emitted diagnostics are maps {:severity :error|:warning|:note|:remark :line L :col C :message M} with L and C the file's
+  (1-based; a note follows its diagnostic in the list, as registerInContext processes them); :line nil for a location with
+  no file location (:loc-text its printed location, absent for UnknownLoc), :file F for a file location in another file.
+  `verify-buffer` is the whole run over a file's diagnostics (mlir-opt -verify-diagnostics' stderr and verdict);
+  `judge-section` the same restricted to one section of a split file (its lines), the read level's judge."
+  (:require [arbace.filecheck.regex :as rx]
+            [arbace.filecheck.sm :as sm]
+            [arbace.mlir.corpus.split :as split]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the directives (SourceMgrDiagnosticVerifierHandlerImpl::expected, computeExpectedDiags)
+
+(def directive-pattern
+  "SourceMgrDiagnosticVerifierHandlerImpl::expected's pattern, as Diagnostics.cpp writes it."
+  "expected-(error|note|remark|warning)(-re)? *(@([+-][0-9]+|above|below|unknown))? *{{(.*)}}$")
+
+(def ^:private directive-re (delay (rx/regex directive-pattern 0)))
+
+(defn- rtrim-end
+  "StringRef::rtrim(\" \\t\\n\\v\\f\\r\"): the end of s[from, to) without its trailing white space."
+  ^long [^String s ^long from ^long to]
+  (loop [e to]
+    (if (and (> e from) (let [c (.charAt s (int (dec e)))] (or (= c \space) (= c \tab) (= c \newline) (= c \u000b) (= c \u000c) (= c \return))))
+      (recur (dec e))
+      e)))
+
+(defn- get-as-int
+  "StringRef::getAsInteger(0, int): radix 0 senses 0x, 0b, 0o and a leading 0 (octal); nil when it does not parse."
+  [^String s]
+  (let [[radix digits] (cond (or (.startsWith s "0x") (.startsWith s "0X")) [16 (subs s 2)]
+                             (or (.startsWith s "0b") (.startsWith s "0B")) [2 (subs s 2)]
+                             (.startsWith s "0o") [8 (subs s 2)]
+                             (and (.startsWith s "0") (> (.length s) 1)) [8 (subs s 1)]
+                             :else [10 s])]
+    (try (let [v (java.math.BigInteger. ^String digits (int radix))]
+           (when (<= (.bitLength v) 31) (.intValue v)))
+         (catch Exception _ nil))))
+
+(defn compute-regex
+  "ExpectedDiag::computeRegex: [:ok RE] (the regex of a `-re` directive's text, llvm::Regex's) or [:error MESSAGE]."
+  [^String substring]
+  (let [sb (StringBuilder.)]
+    (loop [^String s substring]
+      (if (= "" s)
+        [:ok (rx/regex (.toString sb) 0)]
+        (let [i (.indexOf s "{{")]
+          (if (neg? i)
+            (do (.append sb (rx/escape s)) (recur ""))
+            (let [_ (.append sb (rx/escape (subs s 0 i)))
+                  s (subs s (+ i 2))
+                  j (.indexOf s "}}")]
+              (if (neg? j)
+                [:error "found start of regex with no end '}}'"]
+                (let [r (subs s 0 j)
+                      err (rx/valid-error (rx/regex r 0))]
+                  (if err
+                    [:error (str "invalid regex: " err)]
+                    (do (.append sb "(") (.append sb r) (.append sb ")")
+                        (recur (subs s (+ j 2))))))))))))))
+
+(defn- line-spans
+  "StringRef::split(lines, '\\n'): the [start end) of each line, empty ones kept (a text ending in '\\n' has an empty last one)."
+  [^String s]
+  (loop [pos 0 out (transient [])]
+    (let [i (.indexOf s "\n" (int pos))]
+      (if (neg? i)
+        (persistent! (conj! out [pos (.length s)]))
+        (recur (inc i) (conj! out [pos i]))))))
+
+(defn compute-expected
+  "SourceMgrDiagnosticVerifierHandlerImpl::computeExpectedDiags over a buffer's text: {:diags [E ...] :unknown [E ...]
+  :errors [[POS LEN MESSAGE] ...]}, an E {:kind :error|:warning|:note|:remark :line L :pos P :substring S :re R} (P the
+  offset of its `expected-`, nil for an `@unknown` one; R the regex of a `-re` one), :errors the `-re` directives whose
+  regex does not compile (computeRegex's message, printed at P with the text's length as its range; the directive dropped)."
+  [^String text]
+  (let [re @directive-re
+        spans (line-spans text)
+        e (count spans)
+        diags (java.util.ArrayList.)
+        unknown (java.util.ArrayList.)
+        errors (java.util.ArrayList.)
+        pending (java.util.ArrayList.)]
+    (loop [i 0 last-non 0]
+      (when (< i e)
+        (let [[a b] (spans i)
+              m (rx/match re text a (rtrim-end text a b))]
+          (if-not m
+            (do (doseq [k pending] (.set diags (int k) (assoc (.get diags (int k)) :line (inc i))))
+                (.clear pending)
+                (recur (inc i) i))
+            (let [^longs m m
+                  grp (fn [g] (let [so (aget m (* 2 g)) eo (aget m (inc (* 2 g)))] (when (>= so 0) (subs text so eo))))
+                  pos (aget m 0)
+                  kind (keyword (grp 1))
+                  substring (grp 5)
+                  rec {:kind kind :line (inc i) :pos pos :substring substring}
+                  [ok rec] (if (grp 2)
+                             (let [[k v] (compute-regex substring)]
+                               (if (= k :ok) [true (assoc rec :re v)]
+                                   (do (.add errors [pos (.length ^String substring) v]) [false nil])))
+                             [true rec])]
+              (when ok
+                (let [off (grp 3)]
+                  (if-not off
+                    (.add diags rec)
+                    (let [off (subs off 1)]
+                      (case (.charAt ^String off 0)
+                        (\+ \-) (let [v (get-as-int (subs off 1))
+                                      v (long (or v 0))]
+                                  (.add diags (update rec :line #(if (= \+ (.charAt ^String off 0)) (+ (long %) v) (- (long %) v)))))
+                        \u (.add unknown (assoc rec :pos nil))
+                        \a (.add diags (assoc rec :line (inc last-non)))
+                        \b (do (.add pending (.size diags)) (.add diags (assoc rec :line e))))))))
+              (recur (inc i) last-non))))))
+    {:diags (vec diags) :unknown (vec unknown) :errors (vec errors)}))
+
+(defn match-expected?
+  "ExpectedDiag::match: the regex found in `msg`, else the text contained in it."
+  [e ^String msg]
+  (if-let [r (:re e)]
+    (some? (rx/match r msg 0 (.length msg)))
+    (.contains msg ^String (:substring e))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; printing (SourceMgr::PrintMessage, SourceMgrDiagnosticHandler::emitDiagnostic)
+
+(defn- kind-str ^String [k] (case k :note "note" :warning "warning" :error "error" :remark "remark"))
+
+(defn- find-loc-for-line-and-column
+  "SourceMgr::FindLocForLineAndColumn in the buffer: its offset, or nil (SMLoc())."
+  [^String text ^long line ^long col]
+  (let [p (if (<= line 1) 0
+              (loop [i 0 l 1] (let [j (.indexOf text "\n" (int i))]
+                                (cond (neg? j) nil (= (inc l) line) (inc j) :else (recur (inc j) (inc l))))))]
+    (when p
+      (let [p (long p) c (if (zero? col) 0 (dec col))]
+        (cond (zero? c) p
+              (> (+ p c) (.length text)) nil
+              (let [seg (subs text p (+ p c))] (or (>= (.indexOf seg "\n") 0) (>= (.indexOf seg "\r") 0))) nil
+              :else (+ p c))))))
+
+(defn- print-at
+  "SourceMgr::PrintMessage(os, Loc, Kind, Msg[, Ranges]) with Loc an offset of the buffer (nil: SMLoc())."
+  ([ctx pos kind msg] (print-at ctx pos kind msg nil))
+  ([{:keys [os smgr base]} pos kind msg range]
+   (let [loc (if pos (+ (long base) (long pos)) 0)]
+     (sm/print-message os smgr loc kind msg (when (and pos range) [[(+ (long base) (long (first range))) (+ (long base) (long (second range)))]])))))
+
+(defn- emit-diagnostic
+  "SourceMgrDiagnosticHandler::emitDiagnostic(loc, message, kind): at the diagnostic's file location when the buffer has it,
+  else `FILE:LINE:COL: KIND: MSG` with no source line; with no file location `<unknown>:0: KIND: [LOC: ]MSG`."
+  [{:keys [os name ^String text] :as ctx} d ^String msg kind]
+  (let [{:keys [line col file loc-text]} d]
+    (if (nil? line)
+      (print-at ctx nil kind (str (when loc-text (str loc-text ": ")) msg))
+      (let [file (or file name)
+            p (when (and (pos? (long line)) (pos? (long col)) (= file name))
+                (find-loc-for-line-and-column text line col))]
+        (if p
+          (print-at ctx p kind msg)
+          (sm/print-diag os (sm/->Diag (str file ":" line ":" col) -1 -1 kind msg "" []) true))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the handler (process, verify)
+
+(defn- new-ctx [^String name ^String text level]
+  (let [os (sm/ostream false)
+        smgr (sm/source-mgr)
+        b (sm/add-buffer! smgr name text)]
+    {:os os :smgr smgr :base (.-base ^arbace.filecheck.sm.Buf b) :name name :text text :level (or level :all)
+     :status (volatile! true)}))
+
+(defn- report-regex-errors! [ctx errors]
+  (doseq [[pos len msg] errors]
+    (print-at ctx pos :error msg [pos (+ (long pos) (long len))])
+    (vreset! (:status ctx) false)))
+
+(defn- process!
+  "SourceMgrDiagnosticVerifierHandler::process(loc, msg, kind) over the expected ones `diags` (a vector of volatiles holding
+  E's, :matched set when matched) and `unknown`."
+  [ctx diags unknown d]
+  (let [{:keys [severity line file ^String message]} d
+        here (and line (= (or file (:name ctx)) (:name ctx)))
+        cands (cond (nil? line) unknown here diags :else [])]
+    (loop [[v & more] cands near nil]
+      (if v
+        (let [e @v]
+          (if (and line (not= (long line) (long (:line e))))
+            (recur more near)
+            (if (match-expected? e message)
+              (if (= severity (:kind e))
+                (vswap! v assoc :matched true)
+                (recur more e))
+              (recur more near))))
+        (when-not (= :only-expected (:level ctx))
+          (if near
+            (print-at ctx (:pos near) :error (str "'" (kind-str severity) "' diagnostic emitted when expecting a '" (kind-str (:kind near)) "'"))
+            (emit-diagnostic ctx d (str "unexpected " (kind-str severity) ": " message) :error))
+          (vreset! (:status ctx) false))))))
+
+(defn- verify!
+  "SourceMgrDiagnosticVerifierHandler::verify: `expected K \"TEXT\" was not produced` for each expected one left."
+  [ctx vs]
+  (doseq [v vs]
+    (let [e @v]
+      (when-not (:matched e)
+        (print-at ctx (:pos e) :error (str "expected " (kind-str (:kind e)) " \"" (:substring e) "\" was not produced")
+                  (when (:pos e) [(:pos e) (+ (long (:pos e)) (.length ^String (:substring e)))]))
+        (vreset! (:status ctx) false)))))
+
+(defn- result [ctx vs]
+  {:ok @(:status ctx)
+   :output (sm/os-str (:os ctx))
+   :expected (count vs)
+   :unmatched (vec (keep (fn [v] (let [e @v] (when-not (:matched e) (dissoc e :re)))) vs))})
+
+(defn verify-buffer
+  "mlir-opt -verify-diagnostics over a whole buffer: `name` its identifier (the path mlir-opt was given), `text` its
+  contents, `emitted` every diagnostic of the run in order; opts {:level :all|:only-expected, :near-misses [offset ...]
+  (splitAndProcessBuffer's warnings, printed before the chunks)}. {:ok bool :output STDERR :expected N :unmatched [E ...]}."
+  ([name text emitted] (verify-buffer name text emitted nil))
+  ([^String name ^String text emitted {:keys [level near-misses]}]
+   (let [ctx (new-ctx name text level)
+         {:keys [diags unknown errors]} (compute-expected text)
+         diags (mapv volatile! diags)
+         unknown (mapv volatile! unknown)]
+     (report-regex-errors! ctx errors)
+     (doseq [p near-misses] (print-at ctx p :warning "near miss with file split marker"))
+     (doseq [d emitted] (process! ctx diags unknown d))
+     (verify! ctx (concat diags unknown))
+     (result ctx (into diags unknown)))))
+
+(defn line-range
+  "The [first last] lines of the window [start, end) of `text` (a section of a split file): the first line is the one the
+  section starts in (the rest of its marker's line), the last the line of its last char."
+  [^String text ^long start ^long end]
+  (let [nls (split/newline-offsets text)]
+    [(split/line-at nls start) (split/line-at nls (max start (dec end)))]))
+
+(defn judge-section
+  "The verifier restricted to one section [start, end) of `text`, the split file `name`: the expected diagnostics are the
+  file's (computed on the whole buffer, as mlir-opt does) whose line is the section's, and its `@unknown` ones written in
+  the section; `emitted` the section's diagnostics. The same result as verify-buffer, its output what mlir-opt prints for
+  this section (the regex errors of its directives, its messages, then its expected diagnostics not produced)."
+  ([name text start end emitted] (judge-section name text start end emitted nil))
+  ([^String name ^String text start end emitted {:keys [level]}]
+   (let [start (long start) end (long end)
+         ctx (new-ctx name text level)
+         [l0 l1] (line-range text start end)
+         {:keys [diags unknown errors]} (compute-expected text)
+         in? (fn [^long p] (and (>= p start) (< p end)))
+         mine (fn [es] (mapv volatile! (filter #(<= (long l0) (long (:line %)) (long l1)) es)))
+         ;; an @unknown directive keeps the line it is written on (its :line, its :pos dropped as fileLoc is)
+         diags (mine diags)
+         unknown (mine unknown)]
+     (report-regex-errors! ctx (filter (fn [[p]] (in? p)) errors))
+     (doseq [d emitted] (process! ctx diags unknown d))
+     (verify! ctx (concat diags unknown))
+     (result ctx (into diags unknown)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; helpers for the emitters
+
+(defn offset->line-col
+  "The file's 1-based [line col] of offset `pos` (SourceMgr::getLineAndColumn: lines counted by '\\n', a column a byte)."
+  [^String text ^long pos]
+  (let [nls (split/newline-offsets text)
+        l (split/line-at nls pos)
+        ls (if (= l 1) 0 (inc (aget nls (- l 2))))]
+    [l (inc (- pos ls))]))
+
+(defn error-at
+  "A diagnostic {:severity :error ...} at the file offset `pos` of `text` (a parser's error at its token)."
+  ([text pos msg] (error-at text pos msg :error))
+  ([^String text pos msg severity]
+   (let [[l c] (offset->line-col text pos)]
+     {:severity severity :line l :col c :message msg})))
