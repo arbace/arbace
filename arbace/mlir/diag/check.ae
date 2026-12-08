@@ -14,6 +14,8 @@
             [arbace.repr.mlir :as m]
             [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.mlir.verify-ods :as vo]
             [arbace.string :as str])
   (:import [java.util.concurrent Executors Future ConcurrentHashMap]))
 
@@ -74,29 +76,76 @@
   "Whether the verification runs track K's ODS half (arbace.mlir.verify's :ods; `bin/repr-mlir diag check --no-ods`: not)."
   (atom true))
 
+(def ^:dynamic *parse-time*
+  "The parse-time ODS checks of the section being read, when the check runs them through the reader's g/op-parsed-hook: an
+  atom {:failure {:at :message} :refusals [...]}; nil (the default, and --no-ods): the hook does nothing."
+  nil)
+
+(defn- parse-time-hook
+  "g/op-parsed-hook (D3): track K's three parse-time checks on each op as the reader makes it, in MLIR's order
+  (verifyInherentAttrs, at a custom parser's :mlir/attr-dict; a format's type resolution; setPropertiesFromAttribute),
+  recorded in *parse-time*, the first failure and the refusals before it, never thrown: the read goes on. When the read
+  succeeds the verifier makes the same checks in their place among the resolution's errors (arbace.mlir.verify's
+  parse-time-ods!); when it stops later, at a reader error or a custom op, MLIR stopped at the failure (DECISION 633-M10)."
+  [p op]
+  (when-let [a *parse-time*]
+    (when-not (:failure @a)
+      (let [al (try (asm/parser-aliases p) (catch Exception _ nil))]
+        (some (fn [f]
+                (let [r (try (f op al) (catch Exception e {:refused :eval :why (str "throws: " (.getMessage e))}))]
+                  (cond (nil? r) nil
+                        (:refused r) (do (swap! a update :refusals conj (assoc (select-keys r [:refused :why :op]) :stage :parse)) nil)
+                        (string? (:message r))
+                        (let [at (or (when (identical? f vo/verify-inherent-attrs) (:mlir/attr-dict (meta op))) (:at r))]
+                          (when (number? at) (swap! a assoc :failure {:at at :message (:message r)}) true))
+                        :else nil)))
+              [vo/verify-inherent-attrs vo/verify-format-types vo/verify-properties-conversion]))))
+  nil)
+
 (defn section-diags
   "A section read and verified as mlir-opt parses it: {:stage :read|:resolve|:verify|:container|nil|:custom :emitted [...]
-  :custom-why ... :refusals [...]}."
+  :custom-why ... :refusals [...]}. The read with mlir-opt's options (D3, 633-D5): the RUN line's -allow-unregistered-dialect
+  bound (builtin's *allow-unregistered-dialect*), a reader error emitted with its notes and the errors MLIR emits after it
+  (:mlir/more, :mlir/also), K's parse-time checks through the reader's hook (parse-time-hook)."
   [^String name ^String text ^long start ^long end opts verify?]
-  (let [s (subs text (int start) (int end))]
+  (let [s (subs text (int start) (int end))
+        pt (atom {:refusals []})
+        mark (fn [ds] (if (seq (:refusals @pt)) (mapv #(assoc % :after-refusal true) ds) ds))
+        failure-diags (fn [] (when-let [{:keys [at message]} (:failure @pt)]
+                               {:stage :resolve :emitted (mark [(d/error-at text (+ start (long at)) message)])
+                                :refusals (:refusals @pt)}))]
+    (compare-and-set! g/op-parsed-hook nil parse-time-hook)
     (try
-      (let [[forms] (g/parse-section s)]
-        (if (or (not verify?) (:no-verify opts))
-          {:stage nil :emitted []}
+      (let [[forms] (binding [b/*allow-unregistered-dialect* (boolean (:allow-unregistered opts))
+                              *parse-time* (when @ods? pt)]
+                      (g/parse-section s))]
+        (cond
+          (not verify?) {:stage nil :emitted []}
+          ;; --mlir-very-unsafe-disable-verifier-on-parsing: no verifier, the parser's own checks still made
+          (:no-verify opts) (or (failure-diags) {:stage nil :emitted []})
+          :else
           (let [r (v/verify-forms (v/context name text start s forms (assoc opts :ods @ods?)) forms)]
             {:stage (:stage r) :emitted (:diags r) :port-errors (:port-errors r) :refusals (:refusals r)})))
       (catch arbace.lang.ExceptionInfo e
         (let [x (ex-data e)]
-          (cond (:mlir/error x)
+          (cond (and verify? (or (:mlir/error x) (:mlir/custom x)) (:failure @pt))
+                (failure-diags)
+                (:mlir/error x)
                 (let [p (+ start (long (or (:at x) 0)))
                       ^String msg (:mlir/error x)]
                   {:stage :read
-                   :emitted (-> [(d/error-at text p msg)]
-                                ;; Parser.cpp's parseCustomOperation attaches its note to the unknown dialect's error
-                                (into (when (re-find #"^Dialect `[^']*' not found for custom op " msg)
-                                        [(d/error-at text p (available-dialects-note) :note)]))
-                                ;; a reader's notes, [[AT MSG] ...] at section offsets
-                                (into (for [[at m] (:mlir/notes x)] (d/error-at text (+ start (long at)) m :note))))})
+                   :refusals (:refusals @pt)
+                   :emitted (mark
+                             (-> [(d/error-at text p msg)]
+                                 ;; Parser.cpp's parseCustomOperation attaches its note to the unknown dialect's error
+                                 (into (when (re-find #"^Dialect `[^']*' not found for custom op " msg)
+                                         [(d/error-at text p (available-dialects-note) :note)]))
+                                 ;; a reader's notes, [[AT MSG] ...] at section offsets
+                                 (into (for [[at m] (:mlir/notes x)] (d/error-at text (+ start (long at)) m :note)))
+                                 ;; the errors MLIR emits after it (D3's :mlir/more [[AT MSG] ...], E1's :mlir/also [{:mlir/error :at}])
+                                 (into (for [[at m] (:mlir/more x)] (d/error-at text (+ start (long at)) m)))
+                                 (into (for [a (:mlir/also x) :when (:mlir/error a)]
+                                         (d/error-at text (+ start (long (or (:at a) 0))) (:mlir/error a))))))})
                 (:mlir/custom x)
                 (if-let [ds (custom-diags text start (:mlir/custom x))]
                   {:stage :read :emitted ds}
@@ -218,8 +267,8 @@
 
 (defn- run-control
   "A negative control: [nil NOTE] when its subject passes and the control fails, as it must (NOTE the judge's first message);
-  else [WHY]. Kind :structural-rule: the subject's row (a section the structural rule excuses by its class) gives no problem,
-  and with the classes' :structural marks removed it must give one."
+  else [WHY]. Kind :structural-rule: the subject (a section whose expected diagnostics all are structural) passes, and judged
+  with its emitted diagnostics dropped the check's structural rule must report it."
   [{:keys [kind section other]} sections classes]
   (let [{fname :name :keys [text start end opts kind-of corpus]} (sections section)
         judge (fn [em] (d/judge-section fname text start end em {:level (:level opts)}))
@@ -228,11 +277,14 @@
     (cond
       (= kind :structural-rule)
       (let [r (judge-one fname text start end (if (= corpus "valid") :valid kind-of) opts true)
-            row [section (r 0) (r 1) corpus (r 2)]
-            unmarked (mapv #(dissoc % :structural) classes)]
-        (cond (seq (structural-problems classes [row])) [(str "its subject " section " is not excused: " (first (structural-problems classes [row])))]
-              (empty? (structural-problems unmarked [row])) [(str section " without the :structural marks passes the rule (" (r 0) ")")]
-              :else [nil (first (structural-problems unmarked [row]))]))
+            dropped (judge [])
+            st (cond-> {:stage nil :emitted 0 :expected (:expected dropped)}
+                 (and (seq (:texts dropped)) (every? v/structural-message? (:texts dropped))) (assoc :structural true))
+            row [section (if (:ok dropped) :pass :fail) (str "none: " (reason-of (:output dropped))) corpus st]]
+        (cond (not= :pass (r 0)) [(str "its subject " section " does not pass (" (r 0) " " (r 1) ")")]
+              (not (:structural (r 2))) [(str "its subject " section "'s expected diagnostics are not all structural")]
+              (empty? (structural-problems classes [row])) [(str section " with its diagnostics dropped passes the rule")]
+              :else [nil (first (structural-problems classes [row]))]))
       (not (:ok (judge (:emitted own)))) [(str "its subject " section " does not pass")]
       (= kind :swap)
       (let [o (sections other)

@@ -262,10 +262,29 @@
   (let [nls (split/newline-offsets text)]
     [(split/line-at nls start) (split/line-at nls (max start (dec end)))]))
 
+(defn section-expected
+  "The expected diagnostics of the section [start, end) of `text` ({:diags :unknown}, `expected` the file's
+  compute-expected): mlir-opt computes them on the whole buffer and matches every chunk's diagnostics against them
+  (MlirOptMain.cpp:653 and :780, Diagnostics.cpp:897), so a section's are those whose line is the section's; on a line two
+  sections share (ToolUtilities.cpp:37 splits at the marker anywhere in a line: `\"J// -----`), those written in the
+  section (DECISION 633-M11). The `@unknown` ones by the line they are written on."
+  ([text start end] (section-expected text start end (compute-expected text)))
+  ([^String text start end {:keys [diags unknown]}]
+   (let [start (long start) end (long end)
+         [l0 l1] (line-range text start end)
+         l0 (long l0) l1 (long l1)
+         mid-start? (and (pos? start) (not= \newline (.charAt text (int (dec start)))))
+         mid-end? (and (pos? end) (< end (.length text)) (not= \newline (.charAt text (int (dec end)))))
+         in-lines? (fn [e] (<= l0 (long (:line e)) l1))
+         shared? (fn [^long l] (or (and mid-start? (= l l0)) (and mid-end? (= l l1))))
+         written-here? (fn [e] (let [p (:pos e)] (and p (>= (long p) start) (< (long p) end))))]
+     {:diags (filterv (fn [e] (and (in-lines? e) (or (not (shared? (long (:line e)))) (written-here? e)))) diags)
+      :unknown (filterv in-lines? unknown)})))
+
 (defn judge-section
   "The verifier restricted to one section [start, end) of `text`, the split file `name`: the expected diagnostics are the
-  file's (computed on the whole buffer, as mlir-opt does) whose line is the section's, and its `@unknown` ones written in
-  the section; `emitted` the section's diagnostics. The same result as verify-buffer, its output what mlir-opt prints for
+  file's (computed on the whole buffer, as mlir-opt does) whose line is the section's (section-expected), and its
+  `@unknown` ones written in the section; `emitted` the section's diagnostics. The same result as verify-buffer, its output what mlir-opt prints for
   this section (the regex errors of its directives, its messages, then its expected diagnostics not produced), and
   :first-matched, whether the first emitted diagnostic matched an expected one (its line, kind and text), and :texts, the
   expected diagnostics' texts."
@@ -273,13 +292,12 @@
   ([^String name ^String text start end emitted {:keys [level]}]
    (let [start (long start) end (long end)
          ctx (new-ctx name text level)
-         [l0 l1] (line-range text start end)
-         {:keys [diags unknown errors]} (compute-expected text)
+         {:keys [errors] :as expected} (compute-expected text)
          in? (fn [^long p] (and (>= p start) (< p end)))
-         mine (fn [es] (mapv volatile! (filter #(<= (long l0) (long (:line %)) (long l1)) es)))
          ;; an @unknown directive keeps the line it is written on (its :line, its :pos dropped as fileLoc is)
-         diags (mine diags)
-         unknown (mine unknown)]
+         {:keys [diags unknown]} (section-expected text start end expected)
+         diags (mapv volatile! diags)
+         unknown (mapv volatile! unknown)]
      (report-regex-errors! ctx (filter (fn [[p]] (in? p)) errors))
      (let [ms (mapv #(process! ctx diags unknown %) emitted)]
        (verify! ctx (concat diags unknown))
