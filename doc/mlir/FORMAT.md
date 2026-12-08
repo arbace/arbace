@@ -324,6 +324,20 @@ the dynamic op's parse and its verifier, two directives, the tiling op's verifie
 cases in `test/mlir/format-cases.edn` (:canonical 4, :generic 5, :errors 2, :transformer 3, and `:verify`, a new list: a section's
 asm/verify-failure, 4).
 
+**Proofs (D5 at `d7ebec12c`, mlir2-1208 e3bde2a86 merged; each through the guard, one process at a time, 2026-12-08 15:02-15:13Z
+and 15:15-15:18Z).** `bin/repr-mlir roundtrip` (its default corpora) exit 0: core-tier 8,886 pass, 2 `:empty-entry-block`, 455
+`:expects-errors`; core-conversion 782 pass, 1 `:printer-elides`, 2 `:tier-2-op`; samples 10 of 10; 10,138 sections in 102 s (108 s
+with the process's start). `format-test` ok (218 cases and checks, 76 controls failing as they must), `asm-test` ok, `ops-test` 0
+failing (and its E2 and P sets). `verify-ods check`: 0 false positives; its record (made at D4's merge, `630fa8294`, before P2's)
+differs only by sections it has `:unread` that read now, D5's 12 (each probed) and 7 the head reads since P2's merge (A:
+Vector/invalid.mlir#234 `:unread` to `:match`, MLIR's message from verify-format-types; B, B2, C and N: 18 read, their refusals
+`:out-of-tier`, and IR/enum-attr-roundtrip.mlir#0 a `:property` refusal: verify-ods' check-properties takes an enum property's
+interface value from an IntegerAttr only, not from its attribute form `#test<enum ...>`), left to M's re-record at the merge as
+before. `verifier-scan`: the core tier 1,024 match, 18 other, 1,150 none, 0 false; the conversions 0 match, 0 other, 9 none,
+0 false; 6 controls each. `print-check`: 175 of 184 (P2's record 174), IR/properties.mlir `:fail` to `:pass`, the one row differing,
+20 controls holding; the record left to P. `bytecode`: ok, as recorded. `ods check`: `mlir/ods.edn` the generator's byte for byte,
+the five table controls differing as they must, D5's `tiling-fuse-consumer-format` at the edited format (line 53,132).
+
 ## What the engine refuses (each a `custom format: OP: DETAIL` row, never a guess)
 
 - **ODS properties** (`the ODS property NAME: ...`, `the prop-dict's ...`): since D2 (below, "Properties") the engine reads and
@@ -468,6 +482,8 @@ canonical, 32 generic, 24 errors, 1 inherent-at, 2 class-default, 2 transformer 
 | D2 whole with `1a673549a` merged (the setInherentAttr rule too) | 8,811 | 9 | 435 | 1 | 87 |
 | `mlir2-1208` at `6d621e8ff` (D3, Q, P, L3 merged), D4's base | 8,824 | 9 | 453 | 1 | 56 |
 | D4 on `6d621e8ff` | 8,857 | 9 | 453 | 1 | 23 (format engine 3, directives 2, C++ syntax 18) |
+| `mlir2-1208` at `bfd0ce972` (D4, E1e, Q2, P2, L5 merged) with D5's first commit (`9dc525fb7`), D5's base | 8,875 | 2 | 454 | 0 | 12 (format engine 2, directive 1, custom syntax 9) |
+| D5 (`e55287036`) | 8,886 | 2 | 455 | 0 | 0 |
 
 With `1a673549a` merged, E2b's print check (`bin/repr-mlir print-check`) goes from 95 to 102 of 184 files (Bufferization/ops,
 LLVMIR's alias, dynamic-gep-index, indirectbr, opaque-ptr and tbaa-roundtrip, IR/core-ops); of the 14 rows that differ from its
