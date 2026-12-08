@@ -754,6 +754,10 @@
 (def ^:dynamic *vals* "The SSA values' mapping: a java.util.HashMap of symbol -> value." nil)
 (def ^:dynamic *blocks* "The MLIR block name -> LLVM block." nil)
 (def ^:dynamic *insert* "The block the builder inserts into (an LLVM block)." nil)
+(def ^:dynamic *insert-before*
+  "The instruction (its :id) of *insert* the builder inserts before (IRBuilder::SetInsertPoint(Instruction*)), nil for the block's
+  end: the OpenMP translation's insertion points (arbace.mlir.llvm.cfg)."
+  nil)
 (def ^:dynamic *fmf* "The builder's fast-math flags (FastMathFlagGuard): a vector of keywords." [])
 (def ^:dynamic *global-init* "True in a global's or alias's initializer region: no instruction may be made." false)
 (def ^:dynamic *cur-loc* "The builder's current debug location (SetCurrentDebugLocation): a DILocation node or nil." nil)
@@ -770,14 +774,44 @@
 
 (defn map-value! [s v] (.put ^java.util.HashMap *vals* s v))
 
+(defn set-name!
+  "Value::setName in the function `fnrec` (an atom): the value's (its :id's) name in the function's symbol table, made unique as
+  ValueSymbolTable::makeUniqueName makes a local's (the base and the table's LastUnique counter, incremented, without a dot);
+  an empty name removes it. The name taken."
+  [fnrec id ^String base]
+  (when-not (:vnames @fnrec)
+    (swap! fnrec assoc :vnames (java.util.IdentityHashMap.) :vst (java.util.HashMap.) :last-unique (long-array 1)))
+  (let [{:keys [^java.util.IdentityHashMap vnames ^java.util.HashMap vst ^longs last-unique]} @fnrec]
+    (when-let [old (.get vnames id)] (.remove vst old) (.remove vnames id))
+    (when-not (= "" base)
+      (let [nm (if-not (.containsKey vst base)
+                 base
+                 (loop [] (let [n (aset last-unique 0 (inc (aget last-unique 0))) c (str base n)]
+                            (if (.containsKey vst c) (recur) c))))]
+        (.put vst nm id)
+        (.put vnames id nm)
+        nm))))
+
+(defn value-name "A local value's name in the function `fnrec` (an atom), nil when unnamed." [fnrec id]
+  (when-let [^java.util.IdentityHashMap vn (:vnames @fnrec)] (.get vn id)))
+
 (defn emit!
-  "Insert an instruction at the builder's point: {:t T :void? b ...} with :form (fn [w] FORM); its value."
+  "Insert an instruction at the builder's point: {:t T :void? b ...} with :form (fn [w] FORM); its value. An instruction with a
+  :name (the OpenMP translation's) is named in *fn* (set-name!), the name kept in the function's table, not the record."
   [inst]
   (when *global-init* (fail "unemittable constant value"))
   (let [id (Object.)
+        nm (:name inst)
         ;; IRBuilder::Insert's AddMetadataToInst: the current debug location
-        inst (cond-> (assoc inst :id id) *cur-loc* (update :md (fnil conj []) ["!dbg" *cur-loc*]))]
-    (.add ^java.util.ArrayList (:insts *insert*) inst)
+        inst (cond-> (dissoc (assoc inst :id id) :name) *cur-loc* (update :md (fnil conj []) ["!dbg" *cur-loc*]))
+        ^java.util.ArrayList insts (:insts *insert*)]
+    (if-let [b *insert-before*]
+      (let [i (loop [i 0] (cond (= i (.size insts)) (fail "an insertion point before an instruction not in the block")
+                                (identical? b (:id (.get insts i))) i
+                                :else (recur (inc i))))]
+        (.add insts (int i) inst))
+      (.add insts inst))
+    (when (and nm (not= "" nm)) (set-name! *fn* id nm))
     {:k :local :t (:t inst) :id id :inst inst}))
 
 (defn- emit-record!
@@ -1242,6 +1276,17 @@
     (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs [] :md []
             :form (fn [w] (call-form w 'call ret fty callee args [] [] [] nil))})))
 
+(defn call-value!
+  "IRBuilder::CreateCall(fty, callee, args, name): the call of `callee` (a value) of the function type `fty` ((fn RET [PARAMS])),
+  `opts` the record's other fields (:name, :fn-attrs, :arg-attrs [[attr ...] ...], :ret-attrs, :cconv); its value."
+  [callee fty args opts]
+  (let [[_ ret] fty
+        {:keys [fn-attrs arg-attrs ret-attrs cconv]} opts]
+    (emit! (merge {:t ret :void? (= ret 'void) :call true :fn-attrs (vec fn-attrs) :md []
+                   :form (fn [w] (call-form w 'call ret fty callee args (or arg-attrs []) (or ret-attrs []) (or fn-attrs [])
+                                            (when cconv [:cconv cconv])))}
+                  (select-keys opts [:name :md :void?])))))
+
 (defn add-global!
   "new GlobalVariable(M, ...) of the record `g` ({:name :t :linkage :constant :init ...}): appended to the globals, its pointer.
   A name the module has is refused (LLVM would rename the new global)."
@@ -1291,8 +1336,8 @@
 
 (def ^:private top-level-dialects
   "The ported dialects whose ops translateModuleToLLVMIR's loop over the module's other operations converts (convertOperation
-  at the module's level): gpu.binary, gpu.module."
-  #{"gpu"})
+  at the module's level): gpu.binary, gpu.module; omp's declarations (omp.private, omp.declare_reduction, ...: nothing)."
+  #{"gpu" "omp"})
 
 (defn- dialect-fn
   "The function `fname` of the dialect `d`'s namespace."
@@ -1477,9 +1522,16 @@
       ["!prof" (md-tuple (into [(md-string "branch_weights")] (map #(md-const (ir/c-int 'i32 (long %))) ws)))])))
 
 (defn- record-branch!
-  "branchMapping: the terminator's LLVM block, for the phis."
-  [f]
-  (.put ^java.util.IdentityHashMap (:branches @*fn*) f *insert*))
+  "branchMapping: the terminator's LLVM instruction (its block and id), for the phis."
+  [f v]
+  (.put ^java.util.IdentityHashMap (:branches @*fn*) f [*insert* (:id v)]))
+
+(defn- branch-block
+  "connectPHINodes' terminator->getParent(): the block holding the branch now (an OpenMP construct may have split its block
+  since)."
+  [fnrec [b id]]
+  (let [has? (fn [blk] (some #(identical? id (:id %)) (:insts blk)))]
+    (if (has? b) b (or (some #(when (has? %) %) (:blocks @fnrec)) b))))
 
 (defn- switch-cases [f]
   (let [cv (resolve-alias (attr f :case_values))]
@@ -1492,8 +1544,8 @@
   (if-let [a (attr f :loop_annotation)] [["!llvm.loop" (loop-annotation-md a)]] []))
 
 (defn- convert-terminator! [f]
-  (let [nm (op-name f)]
-    (case nm
+  (let [nm (op-name f)
+        v (case nm
       "llvm.return" (let [[v] (operand-values f)]
                       (emit! {:t 'void :void? true :form (fn [w] (if v (list 'ret (:t v) ((:v w) v)) '(ret void)))}))
       "llvm.unreachable" (emit! {:t 'void :void? true :form (fn [_] '(unreachable))})
@@ -1539,8 +1591,8 @@
                                                                (concat (when cc [:cconv cc]) (bundles-opt w bundles)
                                                                        [:to ((:v w) n) :unwind ((:v w) u)])))})]
                         (set-result! f v)))
-      (refuse (str "the terminator " nm)))
-    (record-branch! f)))
+      (refuse (str "the terminator " nm)))]
+    (record-branch! f v)))
 
 (def ^:private terminators #{"llvm.return" "llvm.unreachable" "llvm.br" "llvm.cond_br" "llvm.switch" "llvm.resume" "llvm.indirectbr" "llvm.invoke"})
 
@@ -1941,19 +1993,40 @@
                       blocks)]
     (into blocks* extra)))
 
+(defn region-blocks
+  "A region's blocks as the translation sees them: ensureDistinctSuccessors' blocks added (legalizeForLLVMExport)."
+  [region]
+  (if (*broken* :distinct-successors) (vec (rest region)) (ensure-distinct-successors (vec (rest region)))))
+
+(defn mlir-block-name "An MLIR block's name." [b] (block-name b))
+(defn mlir-block-args "An MLIR block's arguments ([name type loc?] ...)." [b] (block-args b))
+(defn mlir-block-ops "An MLIR block's operations." [b] (block-ops b))
+
+(declare convert-blocks!)
+
 (defn convert-function-body!
   "convertOneFunction's body: the blocks created in region order, converted in dominance order, the phis connected."
   [fnrec region]
-  (let [blocks (if (*broken* :distinct-successors) (vec (rest region)) (ensure-distinct-successors (vec (rest region))))
+  (let [blocks (region-blocks region)
         llbs (mapv (fn [_] (new-block)) blocks)
         bmap (zipmap (map block-name blocks) llbs)]
     (swap! fnrec assoc :blocks llbs :branches (java.util.IdentityHashMap.))
-    (binding [*fn* fnrec *blocks* bmap]
+    (binding [*fn* fnrec]
       ;; the entry block's arguments are the function's
       (doseq [[[a] v] (map vector (block-args (first blocks)) (:args @fnrec))] (map-value! a v))
+      (convert-blocks! blocks bmap nil))))
+
+(defn convert-blocks!
+  "ModuleTranslation::convertBlock of a region's blocks in dominance order (the entry block's arguments not converted: its owner
+  maps them), then connectPHINodes: `blocks` the region's MLIR blocks (region-blocks), `bmap` their LLVM blocks by name;
+  `on-block`, when given, called with each MLIR block after its operations, at the builder's point (convertOmpOpRegions' branch
+  of an omp.terminator or omp.yield)."
+  [blocks bmap on-block]
+  (let [fnrec *fn*]
+    (binding [*blocks* bmap]
       (let [phis (java.util.HashMap.)]
         (doseq [b (blocks-by-dominance blocks)]
-          (binding [*insert* (bmap (block-name b))]
+          (binding [*insert* (bmap (block-name b)) *insert-before* nil]
             (when-not (= b (first blocks))
               (.put phis (block-name b)
                     (vec (for [[a t :as a+] (block-args b)]
@@ -1965,14 +2038,15 @@
                              (map-value! a v)
                              incoming)))))
             (doseq [o (block-ops b)]
-              (binding [*cur-loc* (dbg/translate-loc (op-loc o) (:sp @fnrec))] (convert-op! o)))))
+              (binding [*cur-loc* (dbg/translate-loc (op-loc o) (:sp @fnrec))] (convert-op! o)))
+            (when on-block (on-block b))))
         ;; connectPHINodes
         (doseq [b (rest blocks)]
           (doseq [[i incoming] (map-indexed vector (.get phis (block-name b)))]
             (doseq [[_ t] (predecessors blocks (block-name b))]
               (.add ^java.util.ArrayList incoming
                     [(value-of (phi-source t (block-name b) i))
-                     (.get ^java.util.IdentityHashMap (:branches @fnrec) t)]))))))))
+                     (branch-block fnrec (.get ^java.util.IdentityHashMap (:branches @fnrec) t))]))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; The module (translateModuleToLLVMIR)
@@ -2406,6 +2480,8 @@
               (swap! *m* update :flags conj [2 "Debug Info Version" (md-const (ir/c-int 'i32 3))]))
             (when (and (msvc-triple? (:triple @*m*)) (not (some #(= "CodeView" (second %)) (:flags @*m*))))
               (swap! *m* update :flags conj [2 "CodeView" (md-const (ir/c-int 'i32 1))]))
+            ;; the OpenMP IR builder's finalize (the outlining), after the bodies and the debug info's flags
+            (doseq [fin (:finalizers @*m*)] (fin))
             (assoc @*m* :named-types @ir/*named-types* :di @dbg/*dt*)))))))
 
 (defn- line-starts
