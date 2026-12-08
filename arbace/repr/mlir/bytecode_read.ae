@@ -11,10 +11,11 @@
   to. The layer keeps what the forms cannot say and the writer needs: the version and producer, the dialects' version
   entries, the operations' registered flags (version 5 on), the use-list orders (raw), a location range's stored values."
   (:require [arbace.repr.mlir.affine-simplify :as as]
-            [arbace.repr.mlir.bytecode-apfloat :as fp]
+            [arbace.repr.mlir.apfloat :as fp]
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-dialects :as bd]
+            [arbace.repr.mlir.bytecode-llvm :as bl]
             [arbace.repr.mlir.bytecode-io :as io]
             [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.lex :as l]
@@ -343,6 +344,8 @@
 
 (declare read-member)
 
+(declare opt-attr)
+
 (defn- read-leaf [c r m ^java.util.Map env]
   (let [ps (:parser m) ct (:c-type m)]
     (case ps
@@ -388,7 +391,22 @@
       (let [[d k] (entry-at (or (cg c :handles) []) (io/varint! r) "resource handle")]
         (when-not (= "builtin" d) (io/fail! "provided resource handle differs from the expected resource type"))
         k)
-      (refuse! (str "the builtin table's parser " ps " is not ported") {:what :table :parser ps}))))
+      ;; LLVMDialectBytecode.td's (mlir/bytecode-llvm.edn) with LLVMDialectBytecode.cpp's helpers
+      "succeeded($_reader.readOptionalAttribute($_var))"
+      (let [[i f] (io/varint-flag! r)]
+        (when f (let [a (attr-at c i)] (if (attr-is? ct a) a (io/fail! (str "expected mlir::" ct ", but got: " (print-attr a)))))))
+      "succeeded(readOptionalInt($_reader, $_var))" (let [[v f] (io/varint-flag! r)] (when f v))
+      (cond
+        ;; readOptionalArrayRef<T>: a bool, then (when true) a list of optional attributes, or of varints for an integer T
+        (re-matches #"succeeded\(readOptionalArrayRef<(.*)>\(\$_reader, \$_var\)\)" ps)
+        (let [t (second (re-matches #"succeeded\(readOptionalArrayRef<(.*)>\(\$_reader, \$_var\)\)" ps))]
+          (if (zero? (io/byte! r))
+            []
+            (let [n (io/varint! r)]
+              (vec (repeatedly n (if (#{"uint64_t" "int64_t" "unsigned"} t) #(io/varint! r) #(opt-attr c r)))))))
+        ;; a LocalVar (`(($_var = (T)_rawX), true)`): not in the bytecode; arbace.repr.mlir.bytecode-llvm reads it from _rawX
+        (re-matches #"\(\(\$_var = \([A-Za-z:]+\)_raw[A-Za-z]+\), true\)" ps) ::local
+        :else (refuse! (str "the bytecode table's parser " ps " is not ported") {:what :table :parser ps})))))
 
 (defn- read-member [c r m env]
   (case (:kind m)
@@ -511,6 +529,16 @@
       (doseq [m (:members e)] (.put env (:name m) (read-member c r m env)))
       (build c (:name e) env idx))))
 
+(defn- read-llvm-attr
+  "LLVMDialectBytecodeInterface::readAttribute (the generated ::readAttribute): the code, then the entry's members of
+  mlir/bytecode-llvm.edn; the attribute's form (dialect-attr \"llvm\" MNEMONIC PARAMS)."
+  [c r]
+  (let [code (io/varint! r)
+        e (or (bl/entry-of-code code) (io/fail! (str "unknown attribute code: " code)))
+        env (java.util.HashMap.)]
+    (doseq [m (:members e)] (.put env (:name m) (read-member c r m env)))
+    (list 'dialect-attr "llvm" (bl/mnemonic-of e) (bl/params-form e env))))
+
 (defn- read-custom [c r kind d idx]
   (load-dialect! c d)
   (let [nm (dialect-name c d)]
@@ -518,6 +546,9 @@
       "builtin" (read-builtin c r kind idx)
       "test" (or (if (= kind :attr) (bd/read-test-attr r (get (cg c :versions) "test")) (bd/read-test-type r))
                  (io/fail! (str "failed to read a test dialect " (if (= kind :attr) "attribute" "type"))))
+      "llvm" (if (= kind :attr)
+               (read-llvm-attr c r)
+               (io/fail! "unknown LLVM type code: the LLVM dialect has no type of its own encoding"))
       (if (dialect-known? nm)
         (refuse! (str "the custom bytecode encoding of dialect '" nm "' is not ported") {:what :custom-encoding :dialect nm})
         (io/fail! (str "dialect '" nm "' does not implement the bytecode interface"))))))

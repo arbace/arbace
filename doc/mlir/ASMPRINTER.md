@@ -16,7 +16,7 @@ by the pinned tests alone.
 | file | namespace | what |
 |---|---|---|
 | `arbace/repr/mlir/asmprinter.ae` | `arbace.repr.mlir.asmprinter` | the printer, the forms' normal form, the `mlir-opt` tool |
-| `arbace/repr/mlir/apfloat.ae` | `arbace.repr.mlir.apfloat` | APFloat's semantics and printing (`printFloatValue`'s text) |
+| `arbace/repr/mlir/apfloat.ae` | `arbace.repr.mlir.apfloat` | APFloat's semantics and printing (`printFloatValue`'s text); since queue 633's L2 the one port the bytecode shares (doc/mlir/BYTECODE.md §9): every builtin float type's semantics, the 8-, 6- and 4-bit kinds too |
 | `arbace/repr/mlir/ops/names.ae` | `arbace.repr.mlir.ops.names` | the `getAsmResultNames` and `getAsmBlockArgumentNames` hooks of ops no hand port carries |
 | `arbace/repr/mlir/ops/funclike.ae` | `arbace.repr.mlir.ops.funclike` | `ml_program.func` and `ml_program.subgraph` over `function_interface_impl` |
 | `arbace/repr/mlir/ops/directives2.ae` | `arbace.repr.mlir.ops.directives2` | irdl's `SingleBlockRegion`, `NamedValueList(WithVariadicity)`, `AttributesOp`; ml_program's `SymbolVisibility` |
@@ -57,8 +57,8 @@ DECISION 633-E2b-1: the hooks of ops whose syntax another track ports (E1's memr
 
 What MLIR holds after parsing, so that the printers print what mlir-opt prints: an integer attribute's value of its type's
 width (`APInt`, signless printed signed, `i1` as `true`/`false`), an untyped one `i64`; a float's value through
-`arbace.repr.mlir.apfloat` (`printFloatValue`: the shortest text that reads back, else `%e`-style, hex for the small and
-non-IEEE formats); `dense<...>` as `printDenseElementsAttr` (splat, nested brackets by shape, a hex string `"0x..."`
+`arbace.repr.mlir.apfloat` (`printFloatValue`: the six-digit exponential text when it reads back, else toString's
+default form, else hex: infinities, NaNs and values whose default form has no '.'; every builtin float type since L2); `dense<...>` as `printDenseElementsAttr` (splat, nested brackets by shape, a hex string `"0x..."`
 when not a splat and over 100 elements, `i1` one byte an element); affine maps and sets as `AffineExpr.cpp` builds them
 (K's `arbace.repr.mlir.affine-simplify`, called for every map, also inside `affine.for`'s bounds through
 `af/*built-print*`); memref's identity layout and memory space 0 dropped; `strided` with offset 0 shortened; a dialect
