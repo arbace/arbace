@@ -99,7 +99,13 @@ and `_OP` lines, each name with its value), then Dwarf.cpp's eight `DW_OP_LLVM_`
 - Every def with a mnemonic is registered with `asm/register-attr-def!`/`register-type-def!` (`:parse`, `:print-stripped`,
   `:cpp-class`) and its class (`register-attr-class!`, `register-type-class!`: `mlir::LLVM::LinkageAttr`, the short name when
   unique), which D's op format engine uses for a `$attr` of a dialect class (`parseCustomAttributeWithFallback`) and for its
-  stripped print; `LLVMStructType` (C++ only, no ODS def) is registered by hand.
+  stripped print; `LLVMStructType` (C++ only, no ODS def) is registered by hand. A parameter of a dialect class checks the
+  value's kind (`invalid kind of attribute specified`) through an alias's value too (`asm/attr-alias-value`, the aliases
+  defined so far), as MLIR resolves the alias before the `dyn_cast`.
+- A def's C++ `verify` (genVerifyDecl) is registered with `register-verify!` and run by the generated parse's `getChecked`,
+  its message at the body's start: `TargetFeaturesAttr::verify` (`LLVMAttrs.cpp`), `LLVMByteType::verify` (`LLVMTypes.cpp`), the
+  test dialect's dynamic definitions' verifiers; the other defs' verifiers are not ported (the table does not mark
+  genVerifyDecl; `.tmp/f/verify-cands.py` lists the symbols read on a line an `expected-error` targets).
 
 ## The check: `bin/repr-mlir attrs` (`make mlir-attrs`, `make mlir-attrs-record`)
 
@@ -118,9 +124,9 @@ printed; the print read again. Verdicts (`arbace.repr.mlir.attrs.check`):
 a plain run compares (`the run equals the record`) and fails on any failure verdict or any changed count, then runs the
 negative controls, `test/mlir/controls-attrs.edn`:
 
-- 31 cases, each a text with its verdict and MLIR's message where it is an error (`#llvm.linkage<intrenal>`,
+- 34 cases, each a text with its verdict and MLIR's message where it is an error (`#llvm.linkage<intrenal>`,
   `#nvvm.shape<m = 16, n = 8>`, `#nvvm.shape<m = 16, m = 8, k = 16>`, `!llvm.struct<"a">`, `!llvm.struct<opaque>`,
-  `!x86.amx.tile<?x16xbf16>`, `#dlti.target_device_spec<>`, `#test<"x" -> "y">`, `!test.dynamic_pair<f64>`, `!test.nosuch`, ...);
+  `!x86.amx.tile<?x16xbf16>`, `#dlti.target_device_spec<>`, `#test<"x" -> "y">`, `!test.dynamic_pair<f64>`, `!test.nosuch`, `#llvm.target_features<["sme"]>`, `!llvm.byte<8388608>`, ...);
 - 3 swaps: a symbol's parameter changed in the text (`linkage` to `private`, `nvvm.shape`'s `k` to 32, `!llvm.ptr`'s
   address space to 3), whose form must differ from the original's;
 - the record itself: one count changed must fail the comparison, the record unchanged must pass.
@@ -130,30 +136,30 @@ Work files in `.tmp/repr-mlir/attrs/` (`run.tsv`: ID, offset, symbol, verdict, f
 
 ## Measured (2026-12-08, `.tmp/f/measure/` of the track's worktree)
 
-`bin/repr-mlir attrs` over the core tier, on the table with `:print-quoted`: 26,560 dialect symbol occurrences in 29
-dialects and 229 symbols (dialect, sigil, mnemonic), 24 s, peak RSS 1.06 GB.
+`bin/repr-mlir attrs` over the core tier, on the table with `:print-quoted`, at 28ccef2b5 (D through 3ea31b2cc and E1 merged):
+26,560 dialect symbol occurrences in 29 dialects and 229 symbols (dialect, sigil, mnemonic), 24 s, peak RSS 1.07 GB.
 
 | verdict | count |
 |---|---|
-| canonical | 26,043 |
+| canonical | 26,034 |
 | normalized | 426 |
-| error-expected | 27 |
+| error-expected | 36 |
 | unported | 10 |
 | opaque | 54 |
 
-Structured: 26,469 of 26,560 (99.66%); of the 26,514 in registered dialects, 26,469 structured, 27 MLIR's rejections, 10
-unported, 8 opaque. No `:error`, `:differs`, `:print-fails` or `:exception`. Every one of the 27 error-expected symbols fails
-with the message of an `expected-error` of its section (checked by substring, 27 of 27; `.tmp/f/measure.py`). Of the 229
-symbols, 181 read structured at every occurrence, 13 at some, 35 at none (23 of them in unregistered dialects).
+Structured: 26,460 of 26,560 (99.6%); of the 26,514 in registered dialects, 26,460 structured, 36 MLIR's rejections, 10
+unported, 8 opaque. No `:error`, `:differs`, `:print-fails` or `:exception`. Every one of the 36 error-expected symbols fails
+with the message of an `expected-error` of its section (checked by substring, 36 of 36; `.tmp/f/measure.py`). Of the 229
+symbols, 179 read structured at every occurrence, 15 at some, 35 at none (23 of them in unregistered dialects).
 
 By dialect (structured = canonical + normalized):
 
 | dialect | total | structured | canonical | normalized | error-expected | unported | opaque |
 |---|---|---|---|---|---|---|---|
-| llvm | 13202 | 13191 | 12837 | 354 | 11 | 0 | 0 |
+| llvm | 13202 | 13186 | 12832 | 354 | 16 | 0 | 0 |
 | transform | 7071 | 7071 | 7071 | 0 | 0 | 0 | 0 |
 | nvvm | 5199 | 5199 | 5196 | 3 | 0 | 0 | 0 |
-| test | 317 | 298 | 289 | 9 | 14 | 5 | 0 |
+| test | 317 | 294 | 285 | 9 | 18 | 5 | 0 |
 | omp | 146 | 146 | 143 | 3 | 0 | 0 | 0 |
 | ptr | 123 | 123 | 120 | 3 | 0 | 0 | 0 |
 | linalg | 122 | 121 | 121 | 0 | 1 | 0 | 0 |
@@ -180,10 +186,10 @@ The rest, by symbol:
 - unported (10): `#sparse_tensor.encoding` 3 (`SparseTensorEncodingAttr::parse`); `#complex.number` 2
   (`Complex_NumberAttr`'s C++ parse, APFloat); `#test.e1di64_elements` 2 and `#test.i64_elements` 1 (the elements attributes'
   resource handles); `!test.ap_float` 1 (an APFloat parameter); `#test.sub_elements_access` 1.
-- error-expected (MLIR's rejections, 27): `llvm # cconv`, `llvm # mlir.module_flag`, `rocdl # buffer_oob_mode_flag`,
-  `!llvm.struct` 3, `!llvm.tensor`/`!llvm.f32`/`!llvm.ifoo` 4, `!llvm.target` 2, `linalg # elementwise_kind`,
-  `test # bit_enum`, `test # custom_float` 1, `test # custom_struct` 7, `test # <enum>` 1, the test dialect's dynamic
-  definitions' verifiers 4 (`expected 0 type arguments, but had 1`, ...).
+- error-expected (MLIR's rejections, 36): `llvm # cconv`, `llvm # mlir.module_flag`, `rocdl # buffer_oob_mode_flag`,
+  `!llvm.struct` 3, `!llvm.tensor`/`!llvm.f32`/`!llvm.ifoo` 4, `!llvm.target` 2, `llvm # target_features` 3, `!llvm.byte` 2,
+  `linalg # elementwise_kind`, `test # bit_enum`, `test # custom_float` 5 (D's `parse-float`), `test # custom_struct` 7,
+  `test # <enum>` 1, the test dialect's dynamic definitions' verifiers 4 (`expected 0 type arguments, but had 1`, ...).
 - normalized (426): whitespace and comments inside the symbol (the bulk of llvm's debug info attributes), a nested `!llvm.`
   prefix dropped (61), nested debug info attributes printed stripped (57), `dlti.dl_spec`'s entries printed as `KEY = VALUE`
   (49), defaults elided (`#nvvm.target<chip = "sm_75">` is `#nvvm.target`), struct parameters in declaration order, a
@@ -197,12 +203,16 @@ On the integration's `mlir/ods.edn` (no `:print-quoted` yet): 45 `:error`, the d
 
 - `bin/repr-mlir check` (the lexical level, `lex.ae`'s dialect-body path): unchanged, 9,332 pass and 11 expects-errors of
   9,343 sections, the samples 10 of 10, its controls hold, ok.
-- `bin/repr-mlir roundtrip core-tier samples` (the read level, D's at the merge of 30b721474): core tier 274 pass, 89
+- `bin/repr-mlir roundtrip core-tier samples` (the read level). With D alone (30b721474): core tier 274 pass, 89
   expects-errors (D's alone: 283 and 78); 11 sections more expect errors and now fail with MLIR's error
   (`IR/custom-struct-attr-roundtrip.mlir#1-#7`, `IR/custom-float-attr-roundtrip.mlir#5`, `Dialect/LLVMIR/func.mlir#14`,
   `Dialect/LLVMIR/invalid.mlir#210`, `Dialect/LLVMIR/rocdl.mlir#23`), 2 custom sections now pass (`llvm.blockaddress`), and 53
   move past a format D refused for want of an attribute class (omp's `data_sharing_type`, ...) to their next blocker (49 a C++
-  op, 4 another format). Two samples are invalid MLIR once the test dialect is registered: `test/mlir/read-samples.mlir#3`'s
+  op, 4 another format). With D (3ea31b2cc), E1 (mlir2-1208 at 88c1221d0) and F at 28ccef2b5: core tier 4,731 pass, 3,551
+  custom-cpp, 381 custom-directive, 9 custom-syntax, 311 expects-errors, 360 format-engine, none unclassed (E1's three
+  `Target/LLVMIR/llvmir-invalid.mlir#34-#36` now fail with their expected `target features ...`; `Dialect/LLVMIR/tbaa-invalid.mlir#0-#1`
+  with `invalid kind of attribute specified`), 69 s, peak RSS 1.61 GB. Two samples are invalid MLIR once the test dialect is
+  registered: `test/mlir/read-samples.mlir#3`'s
   `tensor<2x!test.string>` (no such test type: `unknown type!`) and `#6`'s `!test<"opaque data">` and `#test<"x" -> "y">`
   (`expected valid keyword`); they fail with these and so do three of the read level's controls (`_control/full-samples-vs-core`,
   `_check/full-samples-6-itself`, `_control/attr-samples-3`): see DECISION 633-F1 below.
@@ -225,6 +235,7 @@ On the integration's `mlir/ods.edn` (no `:print-quoted` yet): 45 `:error`, the d
   `Complex_NumberAttr` and `TestTypeAPFloat` (APFloat parses), the test dialect's elements attributes (resource handles) and
   `TestSubElementsAccessAttr`; the other dialects' C++ syntax the core tier does not write (amdgpu, nvgpu, emitc's opaque
   types, ...). `TestIntegerType::verify` fails past 8 bits without a message of MLIR's; F's message is its own.
-- D's `parse-float` accepts what MLIR rejects (`IR/custom-float-attr-roundtrip.mlir#1-#4`: a decimal integer for a float,
-  hexadecimal literals wider than the type).
 - H's regeneration of `mlir/ods.edn` with `:print-quoted`.
+- The defs' C++ verifiers beyond the three ported (`ModuleFlagAttr::verify`'s `verifyModuleFlagValue`, the ODS parameter
+  constraints' `genVerifyInvariants` of `test.type_pred_trait_combined`, ...), with a table key for genVerifyDecl (H's).
+- DECISION 633-F1's sample edit (the coordinator's) and the re-record of `test/mlir/read-results.edn`.
