@@ -1217,31 +1217,59 @@
               (op-error! V bad "using value defined outside the region" [(op-loc c ir o) "required by region isolation constraints"])
               (recur more)))))))
 
+(defn- verify-symbol-users!
+  "detail::verifySymbolTable's last part (SymbolTable.cpp:507-524): walkSymbolTable over the table's region (SymbolTable.cpp:80-100:
+  a worklist of regions, the last pushed taken first, each region's ops in order, a nested symbol table's regions not entered),
+  each op's registered :verify-symbol-uses (SymbolUserOpInterface::verifySymbolUses; E1e's ports), the first failure ending the
+  walk. SymbolUserAttrInterface's verifySymbolUses on the discardable attributes is not ported."
+  [V o]
+  (let [ir (:ir V)]
+    (loop [wl (vec (:regions (op ir o)))]
+      (if (empty? wl)
+        true
+        (let [r (peek wl)
+              [ok wl] (reduce (fn [[_ wl] o2]
+                                (let [x (op ir o2)
+                                      f (when-not (:tmp x) (:verify-symbol-uses (.get ^java.util.Map asm/op-registry (:name x))))]
+                                  (if (and f (not (run-port V o2 f)))
+                                    (reduced [false wl])
+                                    [true (if (trait? ir o2 (str T "SymbolTable")) wl (into wl (:regions x)))])))
+                              [true (pop wl)]
+                              (for [bb (region-blocks ir r) o2 (block-ops ir bb)] o2))]
+          (if ok (recur wl) false))))))
+
 (defn- verify-symbol-table [V o]
   (let [ir (:ir V) c (:c V) rs (:regions (op ir o))]
     (cond (not= 1 (count rs)) (op-error! V o "Operations with a 'SymbolTable' must have exactly one region")
           (not= 1 (count (region-blocks ir (first rs)))) (op-error! V o "Operations with a 'SymbolTable' must have exactly one block")
           :else
-          (let [seen (HashMap.)]
-            (loop [[o2 & more] (for [bb (region-blocks ir (first rs)) o2 (block-ops ir bb)] o2)]
-              (if (nil? o2) true
-                  (let [nm (canon c (attr-of ir o2 "sym_name"))
-                        s (cond (string? nm) nm (and (seq? nm) (= 'str (first nm))) (second nm))]
-                    (cond (nil? s) (recur more)
-                          (.containsKey seen s)
-                          (emit-error! V o2 (str "redefinition of symbol named '" s "'") [(.get seen s) "see existing symbol definition here"])
-                          :else (do (.put seen s (op-loc c ir o2)) (recur more))))))))))
+          (and (let [seen (HashMap.)]
+                 (loop [[o2 & more] (for [bb (region-blocks ir (first rs)) o2 (block-ops ir bb)] o2)]
+                   (if (nil? o2) true
+                       (let [nm (canon c (attr-of ir o2 "sym_name"))
+                             s (cond (string? nm) nm (and (seq? nm) (= 'str (first nm))) (second nm))]
+                         (cond (nil? s) (recur more)
+                               (.containsKey seen s)
+                               (emit-error! V o2 (str "redefinition of symbol named '" s "'") [(.get seen s) "see existing symbol definition here"])
+                               :else (do (.put seen s (op-loc c ir o2)) (recur more)))))))
+               (verify-symbol-users! V o)))))
 
 (defn- verify-region-invariants!
-  "RegisteredOperationName::verifyRegionInvariants: the region traits in the op's trait order (verifyRegions not ported)."
+  "RegisteredOperationName::verifyRegionInvariants: the region traits in the op's trait order (verifyRegionTraits), then the
+  op's verifyRegions() (hasRegionVerifier: a port's registered :verify-regions, E1e's; Verifier.cpp's verifyOnExit, after the
+  nested ops)."
   [V o]
-  (every? (fn [t]
-            (let [tn (str (:name t))]
-              (cond (.startsWith tn (str T "SingleBlockImplicitTerminator")) (verify-implicit-terminator V o t)
-                    (= tn (str T "IsIsolatedFromAbove")) (verify-isolated V o)
-                    (= tn (str T "SymbolTable")) (verify-symbol-table V o)
-                    :else true)))
-          (:traits (asm/op-def (op-key-name (:ir V) o)))))
+  (and (every? (fn [t]
+                 (let [tn (str (:name t))]
+                   (cond (.startsWith tn (str T "SingleBlockImplicitTerminator")) (verify-implicit-terminator V o t)
+                         (= tn (str T "IsIsolatedFromAbove")) (verify-isolated V o)
+                         (= tn (str T "SymbolTable")) (verify-symbol-table V o)
+                         :else true)))
+               (:traits (asm/op-def (op-key-name (:ir V) o))))
+       (let [x (op (:ir V) o)]
+         (if-let [g (when-not (:tmp x) (:verify-regions (.get ^java.util.Map asm/op-registry (:name x))))]
+           (run-port V o g)
+           true))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the walk (Verifier.cpp's OperationVerifier)
@@ -1420,6 +1448,9 @@
   [c forms]
   (let [V {:c c :dom (HashMap.) :port-errors (ArrayList.)}
         stage (volatile! nil)]
+    ;; the ports' checks that ask of the IR around their op (the parent, a defining op, a symbol, the section's aliases) read
+    ;; the section's forms (asm/*verify-forms*, E1e's verify-util; skipped without them)
+    (binding [asm/*verify-forms* forms]
     (try
       (let [ir (build c forms)
             V (assoc V :ir ir :uses (use-lists ir))]
@@ -1431,7 +1462,7 @@
                      (str "source must contain a single top-level operation, found: " n))
               (vreset! stage :container)))))
       (catch arbace.lang.ExceptionInfo e
-        (if (::fatal (ex-data e)) (vreset! stage :resolve) (throw e))))
+        (if (::fatal (ex-data e)) (vreset! stage :resolve) (throw e)))))
     {:diags (vec (:diags c)) :stage @stage :port-errors (vec (:port-errors V)) :refusals (vec (:refusals c))}))
 
 (def structural-messages
