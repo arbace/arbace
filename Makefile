@@ -204,6 +204,11 @@ filecheck-self-check-host: ## the same with the host's FileCheck in arbace.filec
 	bin/filecheck self-check --filecheck host
 filecheck-self-check-record: ## the self-check's rows recorded into test/mlir/filecheck-results.edn (bin/filecheck self-check --record)
 	bin/filecheck self-check --record
+.PHONY: filecheck-bench filecheck-bench-record
+filecheck-bench: ## arbace.filecheck's speed: workloads made from MLIR's tests timed in one process, their outputs' digests against test/mlir/filecheck-bench.edn with the negative controls of test/mlir/controls-filecheck-bench.edn (doc/mlir/FILECHECK.md, "Speed: as built"; bin/filecheck bench)
+	bin/filecheck bench
+filecheck-bench-record: ## the bench's output digests recorded into test/mlir/filecheck-bench.edn (bin/filecheck bench --record)
+	bin/filecheck bench --record
 gate-audit: ## audit STEP=... (every check without): the files a step reads under strace against its declared inputs in test/gate/steps.edn; an undeclared read fails (bin/gate --audit)
 	bin/gate --audit $(STEP)
 gate-prune: ## the gate's store, executables and every cache of test/gate/caches.edn by its rule (GD4): the last 5 passes and 30 days per step, the newest 3 executables, Go's cache to 8 GiB, ... (bin/gate --prune; DRY=--dry-run, CHEAP=--cheap)
@@ -577,6 +582,17 @@ mlir-lex-record: ## the lexical level's rows recorded into test/mlir/lex-results
 .PHONY: mlir-asm-test
 mlir-asm-test: ## the custom syntax API's unit cases: a toy dialect read, judged and printed, the errors' messages and the negative controls (bin/repr-mlir asm-test)
 	bin/repr-mlir asm-test
+
+## MLIR's dialect attributes and types (ML4, doc/mlir/ATTRS.md; bin/repr-mlir attrs)
+.PHONY: mlir-attrs mlir-attrs-record
+mlir-attrs: ## every dialect attribute and type of the core tier read by the dialects' parsers, printed and read again, against test/mlir/attrs-results.edn, with the controls of test/mlir/controls-attrs.edn (bin/repr-mlir attrs)
+	bin/repr-mlir attrs
+mlir-attrs-record: ## the attribute and type level recorded into test/mlir/attrs-results.edn (bin/repr-mlir attrs --record)
+	bin/repr-mlir attrs --record
+
+.PHONY: mlir-format-test
+mlir-format-test: ## the declarative op format engine's unit cases: canonical prints against the tests' CHECK lines, custom and generic texts to the same forms, MLIR's messages, and the negative controls of test/mlir/controls-format.edn (bin/repr-mlir format-test)
+	bin/repr-mlir format-test
 .PHONY: mlir-ops-test
 mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
 	bin/repr-mlir ops-test
@@ -721,6 +737,9 @@ mlir-preds-cases: ## each mapped predicate's positive and negative value found a
 	bin/repr-mlir preds cases $(if $(RECORD),--record)
 mlir-preds-test: ## the cases judged on the table, each swapped as its negative control, and the controls, against test/mlir/preds-results.edn (bin/repr-mlir preds test [--record]; RECORD=1)
 	bin/repr-mlir preds test $(if $(RECORD),--record)
+.PHONY: mlir-affine-check
+mlir-affine-check: ## AffineExpr's simplification (arbace.repr.mlir.affine-simplify) judged by the tests' CHECK lines, AffineExprTest.cpp's assertions and the stride test, with its negative controls, against test/mlir/affine-results.edn (bin/repr-mlir affine check [--record]; RECORD=1)
+	bin/repr-mlir affine check $(if $(RECORD),--record)
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)

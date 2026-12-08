@@ -420,10 +420,49 @@
         (when (and (more? p) (rep-op? p))
           (seterr! p REG_BADRPT))))))
 
+(defn- plain-char?
+  "Whether c, outside a bracket, is an ERE atom that p-ere-exp makes ordinary! at once: not ( ) ^ $ | * + ? . [ \\ {."
+  [^long c]
+  (not (or (== c 40) (== c 41) (== c 94) (== c 36) (== c 124) (== c 42) (== c 43) (== c 63) (== c 46) (== c 91)
+           (== c 92) (== c 123))))
+
+(defn- rep-at?
+  "rep-op? at s[i] (end the parse's end): * + ? or { before a digit."
+  [^String s ^long i ^long end]
+  (let [c (int (.charAt s (int i)))]
+    (or (== c 42) (== c 43) (== c 63)
+        (and (== c 123) (< (inc i) end) (isdigit? (int (.charAt s (int (inc i)))))))))
+
+(defn- p-literals!
+  "A run of literal atoms parsed at once: a plain char, or a backslash before a char other than 1-9 and g, each not
+  followed by a repetition operator, is p-ere-exp's (ordinary! p c) with no operator after it, which emits OCHAR c (not
+  under REG_ICASE, where ordinary! makes a letter a bracket: the caller asks only without it). The atom before an
+  operator is left to p-ere-exp, and so is a char of OUT or more (p-ere's stop at the top). True when it took at least
+  one atom."
+  [^Parse p]
+  (let [^String s (aget ^objects (.-src p) 0) end (reg p 1) i0 (reg p 0) h0 (here p)]
+    (ensure-cap! p (+ h0 (- end i0)))
+    (let [^longs st (strip p)
+          h (loop [i i0 h h0]
+              (if (>= i end)
+                (do (reg! p 0 i) h)
+                (let [c (int (.charAt s (int i)))
+                      esc (and (== c 92) (< (inc i) end)
+                               (let [d (int (.charAt s (int (inc i))))] (not (or (and (>= d 49) (<= d 57)) (== d 103)))))
+                      nxt (if esc (+ i 2) (inc i))]
+                  (if (and (or esc (and (< c OUT) (plain-char? c))) (not (and (< nxt end) (rep-at? s nxt end))))
+                    (do (aset st h (bit-or OCHAR (bit-and (if esc (int (.charAt s (int (inc i)))) c) 0xff)))
+                        (recur nxt (inc h)))
+                    (do (reg! p 0 i) h)))))]
+      (reg! p 3 h)
+      (> h h0))))
+
 (defn- p-ere [p ^long stop]
   (loop [first? true prevback 0 prevfwd 0]
     (let [conc (here p)]
-      (while (and (more? p) (let [c (peek1 p)] (and (not= c 124) (not= c stop)))) (p-ere-exp p))
+      (while (and (more? p) (let [c (peek1 p)] (and (not= c 124) (not= c stop))))
+        (when-not (and (zero? (bit-and (reg p 4) REG_ICASE)) (zero? (reg p 2)) (p-literals! p))
+          (p-ere-exp p)))
       (require! p (not= (here p) conc) REG_EMPTY)
       (if-not (eat? p 124)
         (when-not first? (ahead! p prevfwd) (astern! p O_CH prevback))
@@ -436,9 +475,51 @@
               (emit! p OOR2 0)
               (recur false prevback prevfwd))))))))
 
-;; the compiled regex (re_guts) and its memoized automata
+;; the compiled regex (re_guts) and its memoized automata; fixed: a Fixed plan or nil
 (deftype Re [^longs strip ^long nstates ^long firststate ^long laststate ^long cflags ^long nbol ^long neol
-             ^long nsub ^boolean backrefs ^long nplus ^String must ^objects sets ^long error ^HashMap dfas])
+             ^long nsub ^boolean backrefs ^long nplus ^String must ^objects sets ^long error ^HashMap dfas fixed])
+
+;; A strip that is a concatenation of single-character pieces (OCHAR, OANY, OANYOF), anchors (OBOL, OEOL) and
+;; parentheses, with no alternation, repetition, word boundary or back-reference, matches strings of one length only:
+;; its leftmost match is the first position at which every piece matches and every anchor holds. That is the match the
+;; engine finds (fast's first match end is the first match's, slow then finds that start, and dissect puts each paren
+;; at its offset, the last of a duplicated one winning), so the plan finds it by searching its longest run of OCHARs
+;; natively and checking the rest at each occurrence. kinds: a char (0-255), -1 any char, -2-i the set i.
+(deftype Fixed [^long len ^longs kinds ^String run ^long runoff ^longs bols ^longs eols ^longs gs ^longs ge])
+
+(defn- fixed-plan
+  "The Fixed plan of a strip, or nil when it is not a fixed-length concatenation or holds no OCHAR."
+  [^longs st ^long firststate ^long laststate ^long nsub]
+  (let [kinds (ArrayList.) bols (ArrayList.) eols (ArrayList.) gs (long-array (inc nsub) -1) ge (long-array (inc nsub) -1)
+        ok (loop [pc (inc firststate)]
+             (if (>= pc laststate)
+               true
+               (let [s (aget st pc) op (OP s) n (.size kinds)]
+                 (cond
+                   (== op OCHAR) (do (.add kinds (OPND s)) (recur (inc pc)))
+                   (== op OANY) (do (.add kinds -1) (recur (inc pc)))
+                   (== op OANYOF) (do (.add kinds (- -2 (OPND s))) (recur (inc pc)))
+                   (== op OBOL) (do (.add bols n) (recur (inc pc)))
+                   (== op OEOL) (do (.add eols n) (recur (inc pc)))
+                   (== op OLPAREN) (do (aset gs (OPND s) n) (recur (inc pc)))
+                   (== op ORPAREN) (do (aset ge (OPND s) n) (recur (inc pc)))
+                   :else false))))]
+    (when ok
+      (let [len (.size kinds)
+            ks (long-array len)
+            _ (dotimes [j len] (aset ks j (long (.get kinds j))))
+            [rs rl] (loop [j 0 cs 0 cl 0 bs 0 bl 0]          ;; the first longest run of chars
+                      (if (== j len)
+                        (if (> cl bl) [cs cl] [bs bl])
+                        (if (>= (aget ks j) 0)
+                          (let [cs (if (zero? cl) j cs) cl (inc cl)]
+                            (recur (inc j) cs cl bs bl))
+                          (if (> cl bl) (recur (inc j) 0 0 cs cl) (recur (inc j) 0 0 bs bl)))))
+            rs (long rs) rl (long rl)]
+        (when (pos? rl)
+          (let [sb (StringBuilder.)]
+            (loop [j rs] (when (< j (+ rs rl)) (.append sb (char (aget ks j))) (recur (inc j))))
+            (Fixed. len ks (.toString sb) rs (long-array (map long bols)) (long-array (map long eols)) gs ge)))))))
 
 (defn- findmust [^longs st ^long slen]
   ;; returns [must-or-nil bad?]
@@ -497,59 +578,99 @@
             _ (when (or bad1 bad2) (seterr! p REG_ASSERT))
             ^ArrayList sets (.-sets p)]
         (Re. st (alength st) firststate laststate cflags (reg p 6) (reg p 7) (reg p 5) (== 1 (reg p 8)) (long nplus)
-             must (.toArray sets) (reg p 2) (HashMap.))))))
+             must (.toArray sets) (reg p 2) (HashMap.)
+             (when (and (zero? (reg p 2)) (not (== 1 (reg p 8)))) (fixed-plan st firststate laststate (reg p 5))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; regengine.inc: the matcher
 
-(defmacro ^:private fwd [dst src here n] `(when (.get ~src (int ~here)) (.set ~dst (int (+ ~here ~n)))))
+(defn- consumes?
+  "Whether the char-consuming op s (OCHAR, OANY, OANYOF, OBOL, OEOL, OBOW, OEOW) takes ch, as step's cases test it."
+  [^objects sets ^long s ^long ch]
+  (let [op (OP s)]
+    (cond (== op OCHAR) (== ch (OPND s))
+          (== op OANYOF) (and (<= ch 255) (ch-in? (aget sets (OPND s)) ch))
+          (== op OANY) (<= ch 255)
+          (== op OBOL) (or (== ch BOL) (== ch BOLEOL))
+          (== op OEOL) (or (== ch EOL) (== ch BOLEOL))
+          (== op OBOW) (== ch BOW)
+          (== op OEOW) (== ch EOW)
+          :else false)))
 
 (defn- step!
-  "step(g, start, stop, bef, ch, aft): the states reachable after ch from bef, added into aft."
+  "step(g, start, stop, bef, ch, aft): the states reachable after ch from bef, added into aft. Spencer's step passes over
+  every op of the strip from start to stop: a char-consuming op at `here` moves bef's state there on when it takes ch,
+  every other op propagates aft's state at `here` forward (O_PLUS also back to its OPLUS_, the pass then resuming there),
+  so aft ends as the least set closed under those rules (a state set late is set only by O_PLUS's back edge, and the
+  pass resumes from it). This computes the same set visiting the states present only: bef's states that take ch first,
+  then aft's states in increasing order, each rule applied once its state is set, resuming at a back edge's target.
+  When bef is aft (the flag steps), a char-consuming op reads the states set during the pass, so there its move is one
+  of the closure's rules."
   ^BitSet [^Re g ^long start ^long stop ^BitSet bef ^long ch ^BitSet aft]
-  (let [^longs strip (.-strip g) ^objects sets (.-sets g)]
-    (loop [pc start]
-      (if (< pc stop)
-        (let [s (aget strip pc) op (OP s) here pc]
+  (let [^longs strip (.-strip g) ^objects sets (.-sets g) aliased (identical? bef aft)]
+    (when-not aliased
+      (loop [x (.nextSetBit bef (int start))]
+        (when (and (>= x 0) (< x stop))
+          (when (consumes? sets (aget strip x) ch) (.set aft (int (inc x))))
+          (recur (.nextSetBit bef (int (inc x)))))))
+    (loop [x (.nextSetBit aft (int start))]
+      (if (or (< x 0) (>= x stop))
+        aft
+        (let [s (aget strip x) op (OP s) nx (inc x)]
           (cond
-            (== op OCHAR) (do (when (== ch (OPND s)) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OBOL) (do (when (or (== ch BOL) (== ch BOLEOL)) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OEOL) (do (when (or (== ch EOL) (== ch BOLEOL)) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OBOW) (do (when (== ch BOW) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OEOW) (do (when (== ch EOW) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OANY) (do (when (<= ch 255) (fwd aft bef here 1)) (recur (inc pc)))
-            (== op OANYOF) (do (when (and (<= ch 255) (ch-in? (aget sets (OPND s)) ch)) (fwd aft bef here 1))
-                               (recur (inc pc)))
-            (or (== op OBACK_) (== op O_BACK) (== op OPLUS_) (== op O_QUEST) (== op OLPAREN) (== op ORPAREN)
-                (== op O_CH))
-            (do (fwd aft aft here 1) (recur (inc pc)))
+            (or (== op OCHAR) (== op OANYOF) (== op OANY) (== op OBOL) (== op OEOL) (== op OBOW) (== op OEOW))
+            (do (when (and aliased (consumes? sets s ch)) (.set aft (int nx)))
+                (recur (.nextSetBit aft (int nx))))
+            (or (== op OLPAREN) (== op ORPAREN) (== op OPLUS_) (== op O_QUEST) (== op O_CH) (== op OBACK_) (== op O_BACK))
+            (do (.set aft (int nx)) (recur (.nextSetBit aft (int nx))))
             (== op O_PLUS)
-            (let [n (OPND s)]
-              (fwd aft aft here 1)
-              (let [i (.get aft (int (- here n)))]
-                (when (.get aft (int here)) (.set aft (int (- here n))))
-                (if (and (not i) (.get aft (int (- here n))))
-                  (recur (- pc n))
-                  (recur (inc pc)))))
+            (let [t (- x (OPND s))]
+              (.set aft (int nx))
+              (if (.get aft (int t))
+                (recur (.nextSetBit aft (int nx)))
+                (do (.set aft (int t)) (recur t))))
             (or (== op OQUEST_) (== op OCH_))
-            (do (fwd aft aft here 1) (fwd aft aft here (OPND s)) (recur (inc pc)))
+            (do (.set aft (int nx)) (.set aft (int (+ x (OPND s)))) (recur (.nextSetBit aft (int nx))))
             (== op OOR1)
-            (do (when (.get aft (int here))
-                  (let [look (loop [look 1] (let [x (aget strip (+ pc look))]
-                                              (if (== (OP x) O_CH) look (recur (+ look (OPND x))))))]
-                    (fwd aft aft here look)))
-                (recur (inc pc)))
+            (let [look (loop [look 1] (let [y (aget strip (+ x look))]
+                                        (if (== (OP y) O_CH) look (recur (+ look (OPND y))))))]
+              (.set aft (int (+ x look)))
+              (recur (.nextSetBit aft (int nx))))
             (== op OOR2)
             (let [n (OPND s)]
-              (fwd aft aft here 1)
-              (when (not= (OP (aget strip (+ pc n))) O_CH) (fwd aft aft here n))
-              (recur (inc pc)))
-            :else (recur (inc pc))))
-        aft))))
+              (.set aft (int nx))
+              (when (not= (OP (aget strip (+ x n))) O_CH) (.set aft (int (+ x n))))
+              (recur (.nextSetBit aft (int nx))))
+            :else (recur (.nextSetBit aft (int nx)))))))))
 
-;; A lazy DFA over step for one (startst, stopst): its interned state sets and memoized transitions.
+;; A lazy DFA over step for one (startst, stopst): its interned state sets and memoized transitions; first: the chars
+;; that take the fresh set elsewhere (fresh-first), or nil.
 (deftype Dfa [^Re g ^long startst ^long stopst ^HashMap ids ^ArrayList sets ^ArrayList chf ^ArrayList chs
-              ^ArrayList flg ^long fresh ^long empty])
+              ^ArrayList flg ^long fresh ^long empty first])
+
+(defn- fresh-first
+  "The chars that a state of the fresh set (the start state's closure) takes, as a String of at most 4, or nil when fresh
+  holds an anchor or word boundary (a flag step could move it), the stop state, OANY or more chars. Any other char
+  steps fresh to fresh (no state takes it, and fresh is closed), and so do the flag steps, so while fast's set is fresh
+  it may pass over the chars outside these unread: its state and coldp are what reading them would make."
+  [^Re g ^BitSet fresh ^long startst ^long stopst]
+  (when-not (.get fresh (int stopst))
+    (let [^longs strip (.-strip g) ^objects sets (.-sets g) sb (StringBuilder.)]
+      (loop [x (.nextSetBit fresh (int startst))]
+        (if (or (< x 0) (>= x stopst))
+          (.toString sb)
+          (let [s (aget strip x) op (OP s)]
+            (cond
+              (== op OCHAR) (let [c (char (OPND s))]
+                              (when (neg? (.indexOf sb (str c))) (.append sb c))
+                              (when (<= (.length sb) 4) (recur (.nextSetBit fresh (int (inc x))))))
+              (== op OANYOF) (let [^longs cs (aget sets (OPND s))]
+                               (when (<= (+ (.length sb) (nch cs)) 4)
+                                 (dotimes [c 256]
+                                   (when (and (ch-in? cs c) (neg? (.indexOf sb (str (char c))))) (.append sb (char c))))
+                                 (recur (.nextSetBit fresh (int (inc x))))))
+              (or (== op OANY) (== op OBOL) (== op OEOL) (== op OBOW) (== op OEOW)) nil
+              :else (recur (.nextSetBit fresh (int (inc x)))))))))))
 
 (defn- intern-set ^long [^Dfa d ^BitSet b]
   (let [^HashMap ids (.-ids d)]
@@ -566,12 +687,13 @@
 (defn- dfa ^Dfa [^Re g ^long startst ^long stopst]
   (let [k (+ (* startst 1000003) stopst) ^HashMap dfas (.-dfas g)]
     (or (.get dfas k)
-        (let [d0 (Dfa. g startst stopst (HashMap.) (ArrayList.) (ArrayList.) (ArrayList.) (ArrayList.) 0 0)
+        (let [d0 (Dfa. g startst stopst (HashMap.) (ArrayList.) (ArrayList.) (ArrayList.) (ArrayList.) 0 0 nil)
               b (doto (BitSet.) (.set (int startst)))
               b (step! g startst stopst b NOTHING b)
               fresh (intern-set d0 b)
               empty (intern-set d0 (BitSet.))
-              d (Dfa. g startst stopst (.-ids d0) (.-sets d0) (.-chf d0) (.-chs d0) (.-flg d0) fresh empty)]
+              d (Dfa. g startst stopst (.-ids d0) (.-sets d0) (.-chf d0) (.-chs d0) (.-flg d0) fresh empty
+                      (fresh-first g b startst stopst))]
           (.put dfas k d)
           d))))
 
@@ -623,16 +745,27 @@
 (defn- at ^long [^M m ^long p] (if (== p (.-endp m)) OUT (int (.charAt ^String (.-s m) (int p)))))
 (defn- before ^long [^M m ^long p] (if (== p (.-beginp m)) OUT (int (.charAt ^String (.-s m) (int (dec p))))))
 
+(defn- next-first
+  "The first position in [p, stop) whose char is one of first's, or stop."
+  ^long [^String s ^String first ^long p ^long stop]
+  (loop [k 0 best stop]
+    (if (== k (.length first))
+      best
+      (let [i (long (.indexOf s (int (.charAt first k)) (int p) (int best)))]
+        (recur (inc k) (if (neg? i) best i))))))
+
 (defn- fast ^long [^M m ^long start ^long stop ^long startst ^long stopst]
-  (let [^Re g (.-g m) d (dfa g startst stopst) fresh (.-fresh d)]
+  (let [^Re g (.-g m) d (dfa g startst stopst) fresh (.-fresh d) ^String first (.-first d) ^String s (.-s m)]
     (loop [p start c (before m start) st fresh coldp -1]
-      (let [lastc c c (at m p)
-            coldp (if (== st fresh) p coldp)
-            st (flag-step d st (flag-code g lastc c))]
-        (if (or (has? d st stopst) (== p stop))
-          (do (aset ^longs (.-regs m) 0 coldp)
-              (if (has? d st stopst) (inc p) -1))
-          (recur (inc p) c (char-step d st c true) coldp))))))
+      (if (and first (== st fresh) (< p stop) (neg? (.indexOf first (int (.charAt s (int p))))))
+        (let [q (next-first s first p stop)] (recur q (before m q) st coldp))   ;; fresh-first: fresh stays fresh
+        (let [lastc c c (at m p)
+              coldp (if (== st fresh) p coldp)
+              st (flag-step d st (flag-code g lastc c))]
+          (if (or (has? d st stopst) (== p stop))
+            (do (aset ^longs (.-regs m) 0 coldp)
+                (if (has? d st stopst) (inc p) -1))
+            (recur (inc p) c (char-step d st c true) coldp)))))))
 
 (defn- slow ^long [^M m ^long start ^long stop ^long startst ^long stopst]
   (let [^Re g (.-g m) ^longs strip (.-strip g) ^String s (.-s m)
@@ -803,22 +936,67 @@
           :else -1)))))
 
 (defn index-of
-  "The first occurrence of needle in s[from, to), as an offset into s, or -1. A short range is searched in a copy, so
-  that a miss never scans past to (CHECK-NOT's regions are short, and the input after them long)."
+  "The first occurrence of needle in s[from, to), as an offset into s, or -1: String.indexOf(str, from, to), which never
+  scans past to (CHECK-NOT's regions are short, and the input after them long) and copies nothing."
   ^long [^String s ^String needle ^long from ^long to]
-  (let [n (.length needle)]
-    (cond
-      (> (+ from n) to) -1
-      (<= (- to from) 65536) (let [i (.indexOf (.substring s (int from) (int to)) needle)] (if (neg? i) -1 (+ from i)))
-      :else (let [i (.indexOf s needle (int from))] (if (and (>= i 0) (<= (+ i n) to)) i -1)))))
+  (if (> (+ from (.length needle)) to)
+    -1
+    (.indexOf s needle (int from) (int to))))
+
+(defn- fixed-match
+  "matcher's result for a Fixed plan on s[start, stop): the first p at which every piece matches and every anchor holds
+  (BOL at start or after a newline, EOL at stop or before one, as the engine's flags have them), with each
+  subexpression at its offset; nil when there is none."
+  [^Re g ^Fixed f ^String s ^long nmatch ^long start ^long stop]
+  (let [len (long (.-len f)) ^longs kinds (.-kinds f) ^String run (.-run f) runoff (long (.-runoff f))
+        ^longs bols (.-bols f) ^longs eols (.-eols f) ^objects sets (.-sets g)
+        nl (not (zero? (bit-and (.-cflags g) REG_NEWLINE)))
+        last (- stop len)
+        to (+ last runoff (.length run))
+        at? (fn [^long p]
+              (and (loop [j 0]
+                     (if (== j len)
+                       true
+                       (let [c (int (.charAt s (int (+ p j)))) k (aget kinds j)]
+                         (if (cond (>= k 0) (== c k)
+                                   (== k -1) (<= c 255)
+                                   :else (and (<= c 255) (ch-in? (aget sets (- -2 k)) c)))
+                           (recur (inc j))
+                           false))))
+                   (loop [i 0]
+                     (if (== i (alength bols))
+                       true
+                       (let [q (+ p (aget bols i))]
+                         (if (or (== q start) (and nl (== (int (.charAt s (int (dec q)))) 10))) (recur (inc i)) false))))
+                   (loop [i 0]
+                     (if (== i (alength eols))
+                       true
+                       (let [q (+ p (aget eols i))]
+                         (if (or (== q stop) (and nl (== (int (.charAt s (int q))) 10))) (recur (inc i)) false))))))]
+    (when (<= start last)
+      (loop [from (+ start runoff)]
+        (let [i (long (index-of s run from to))]
+          (when (>= i 0)
+            (let [p (- i runoff)]
+              (if (at? p)
+                (let [r (long-array (* 2 (max nmatch 1)) -1) ^longs gs (.-gs f) ^longs ge (.-ge f)]
+                  (aset r 0 p) (aset r 1 (+ p len))
+                  (loop [i 1] (when (and (< i nmatch) (< i (alength gs)))
+                                (when (>= (aget gs i) 0) (aset r (* 2 i) (+ p (aget gs i))))
+                                (when (>= (aget ge i) 0) (aset r (inc (* 2 i)) (+ p (aget ge i))))
+                                (recur (inc i))))
+                  r)
+                (recur (inc i))))))))))
 
 (defn- matcher
   "matcher(g, s, nmatch, pmatch, REG_STARTEND) on s[start, stop): nil (REG_NOMATCH) or a long[2*nmatch] of offsets
   into s (-1 for a subexpression that did not take part)."
   [^Re g ^String s ^long nmatch ^long start ^long stop]
   (let [must (.-must g)]
-    (if (and must (< (index-of s must start stop) 0))
-      nil
+    (cond
+      (.-fixed g) (fixed-match g (.-fixed g) s nmatch start stop)
+      (and must (< (index-of s must start stop) 0)) nil
+      :else
       (let [nsub (.-nsub g) gf (inc (.-firststate g)) gl (.-laststate g)
             pm (long-array (* 2 (inc nsub)) -1)
             m (M. g s start stop (long-array 1) pm (long-array (inc (.-nplus g))))

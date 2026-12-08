@@ -1,0 +1,691 @@
+(ns arbace.repr.mlir.affine-simplify
+  "MLIR's AffineExpr as MLIR builds it, a port of llvmorg-23.1.5's mlir/lib/IR/AffineExpr.cpp (Apache-2.0 WITH
+  LLVM-exception; doc/mlir/AFFINE.md): the simplification its constructors apply (operator+, operator*, floorDiv,
+  ceilDiv, operator%: simplifyAdd, simplifyMul, simplifyFloorDiv, simplifyCeilDiv, simplifyMod, the constant folding
+  with its overflow checks, the canonical operand order), simplifyAffineExpr (the semi-affine pass simplifySemiAffine,
+  SimpleAffineExprFlattener of include/mlir/IR/AffineExprVisitor.h, getAffineExprFromFlatForm and
+  getSemiAffineExprFromFlatForm), AffineMap.cpp's simplifyAffineMap, AsmPrinter.cpp's print of an expression, a map and
+  an integer set, and lib/IR/BuiltinAttributeInterfaces.cpp's getStridesAndOffset of an affine layout (with
+  BuiltinTypes.cpp's makeCanonicalStridedLayoutExpr).
+
+  An expression here is MLIR's tree, in the forms' vocabulary (doc/mlir/SPEC.md §4.6) less `-` and `neg`: a constant a
+  long, a dimension `dN`, a symbol `sN`, `(+ a b)`, `(* a b)`, `(floordiv a b)`, `(ceildiv a b)`, `(mod a b)`. MLIR
+  uniques its expressions, so its `==` is this tree's `=`. `build` makes it from the reader's tree as AffineParser.cpp
+  does while it parses (a subtraction `a + b * -1`, a negation `a * -1`, every node through its constructor), `build-map`
+  and `build-set` a map or a set (a set's constraint `(>= e 0)` or `(== e 0)`, `a <= b` as `b - a >= 0`, no constraint
+  as `0 == 0`). A constructor given nil (a C++ null AffineExpr, which MLIR would dereference) throws."
+  (:import [java.util ArrayList]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Kinds
+
+(defn const? [e] (number? e))
+(defn dim? [e] (and (symbol? e) (= \d (.charAt (name e) 0))))
+(defn sym? [e] (and (symbol? e) (= \s (.charAt (name e) 0))))
+(defn position "A dimension's or symbol's position." ^long [e] (Long/parseLong (subs (name e) 1)))
+(defn dim-expr [^long i] (symbol (str "d" i)))
+(defn sym-expr [^long i] (symbol (str "s" i)))
+(defn- kind? [e k] (and (seq? e) (= k (first e))))
+(defn- l [e] (nth e 1))
+(defn- r [e] (nth e 2))
+
+(defn symbolic-or-constant?
+  "AffineExpr::isSymbolicOrConstant (AffineExpr.cpp:180): no dimension in the tree."
+  [e]
+  (cond (number? e) true
+        (symbol? e) (sym? e)
+        :else (and (symbolic-or-constant? (l e)) (symbolic-or-constant? (r e)))))
+
+(defn pure-affine?
+  "AffineExpr::isPureAffine (AffineExpr.cpp:202): products, divisions and remainders only by constants."
+  [e]
+  (if-not (seq? e)
+    true
+    (let [[h a b] e]
+      (case h
+        + (and (pure-affine? a) (pure-affine? b))
+        * (and (pure-affine? a) (pure-affine? b) (or (const? a) (const? b)))
+        (floordiv ceildiv mod) (and (pure-affine? a) (const? b))))))
+
+(defn- ugcd
+  "std::gcd of two uint64_t (the longs' bits read unsigned)."
+  ^long [^long a ^long b]
+  (loop [a a b b] (if (zero? b) a (recur b (Long/remainderUnsigned a b)))))
+
+(defn largest-known-divisor
+  "AffineExpr::getLargestKnownDivisor (AffineExpr.cpp:232), int64_t arithmetic as C++'s wraps."
+  ^long [e]
+  (cond
+    (const? e) (Math/abs (long e))
+    (symbol? e) 1
+    :else
+    (case (first e)
+      (ceildiv floordiv) (let [b (r e)]
+                           (if (and (const? b) (not (zero? (long b))))
+                             (let [ld (largest-known-divisor (l e))]
+                               (if (zero? (rem ld (long b))) (Math/abs (quot ld (long b))) 1))
+                             1))
+      * (unchecked-multiply (largest-known-divisor (l e)) (largest-known-divisor (r e)))
+      (+ mod) (ugcd (largest-known-divisor (l e)) (largest-known-divisor (r e))))))
+
+;; llvm/include/llvm/Support/MathExtras.h
+(defn- div-would-overflow? [^long n ^long d] (and (= n Long/MIN_VALUE) (= d -1)))
+(defn- floor-div-signed "divideFloorSigned." ^long [^long n ^long d]
+  (if (zero? n)
+    0
+    (let [bias (if (>= d 0) -1 1)]
+      (if (= (>= n 0) (>= d 0)) (quot n d) (unchecked-subtract (quot (unchecked-subtract n bias) d) 1)))))
+(defn- ceil-div-signed "divideCeilSigned." ^long [^long n ^long d]
+  (if (zero? n)
+    0
+    (let [bias (if (>= d 0) 1 -1)]
+      (if (= (>= n 0) (>= d 0)) (unchecked-add (quot (unchecked-subtract n bias) d) 1) (quot n d)))))
+(defn mod-euclid "llvm::mod: the remainder of the Euclidean division, for a positive divisor." ^long [^long n ^long d]
+  (let [m (rem n d)] (if (neg? m) (unchecked-add m d) m)))
+(defn- add-overflow? [^long a ^long b] (neg? (bit-and (bit-xor a (unchecked-add a b)) (bit-xor b (unchecked-add a b)))))
+(defn- mul-overflow? [^long a ^long b]
+  (not (zero? (.compareTo (.multiply (biginteger a) (biginteger b)) (biginteger (unchecked-multiply a b))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The constructors (AffineExpr.cpp:648-1086)
+
+(declare add mul floor-div ceil-div modulo simplify-add)
+
+(defn- need [e] (if (nil? e) (throw (ex-info "arbace.repr.mlir.affine-simplify: a null AffineExpr (MLIR would dereference it)" {})) e))
+
+(defn- order-commutative
+  "orderCommutativeArgs (AffineExpr.cpp:804): symbols or dimensions by position, a dimension before a symbol."
+  [a b]
+  (cond (and (sym? a) (sym? b)) (if (< (position a) (position b)) [a b] [b a])
+        (and (dim? a) (dim? b)) (if (< (position a) (position b)) [a b] [b a])
+        (and (dim? a) (sym? b)) [a b]
+        (and (sym? a) (dim? b)) [b a]
+        :else [a b]))
+
+(defn- simplify-add-tail
+  "simplifyAdd's last part (AffineExpr.cpp:735-787), `rhs` a product: `expr - (expr floordiv q) * q` as `expr mod q`."
+  [lhs rhs]
+  (let [lrhs (l rhs) rrhs (r rhs)
+        first-try (when (and (const? rrhs) (== -1 (long rrhs)) (kind? lrhs '*))
+                    (let [llrhs (l lrhs) rlrhs (r lrhs)]
+                      (cond (not (kind? llrhs 'floordiv)) ::null
+                            (and (= (r llrhs) rlrhs) (= lhs (l llrhs))) (modulo lhs rlrhs)
+                            :else nil)))]
+    (cond
+      (= ::null first-try) nil
+      first-try first-try
+      (not (kind? lrhs 'floordiv)) nil
+      :else
+      (let [llrhs (l lrhs) rlrhs (r lrhs)
+            positive? (and (const? rlrhs) (pos? (long rlrhs)))]
+        (cond
+          (and positive? (= lhs llrhs) (= rlrhs (mul rrhs -1))) (modulo lhs rlrhs)
+          (kind? lhs '+) (when-let [s (simplify-add (r lhs) rhs)] (add (l lhs) s))
+          :else nil)))))
+
+(defn- simplify-add
+  "simplifyAdd (AffineExpr.cpp:648): nil when nothing simplifies."
+  [lhs rhs]
+  (let [lc (const? lhs) rc (const? rhs)]
+    (cond
+      (and lc rc) (let [a (long lhs) b (long rhs)] (when-not (add-overflow? a b) (unchecked-add a b)))
+      (or lc (and (symbolic-or-constant? lhs) (not (symbolic-or-constant? rhs)))) (add rhs lhs)
+      (and rc (zero? (long rhs))) lhs
+      (and rc (kind? lhs '+) (const? (r lhs))) (add (l lhs) (unchecked-add (long (r lhs)) (long rhs)))
+      :else
+      (let [[c1 e1] (if (and (kind? lhs '*) (const? (r lhs))) [(r lhs) (l lhs)] [1 lhs])
+            [c2 e2] (if (and (kind? rhs '*) (const? (r rhs))) [(r rhs) (l rhs)] [1 rhs])]
+        (cond
+          (= e1 e2) (mul e1 (unchecked-add (long c1) (long c2)))
+          (and (kind? lhs '+) (const? (r lhs))) (add (add (l lhs) rhs) (r lhs))
+          (not (kind? rhs '*)) nil
+          :else (simplify-add-tail lhs rhs))))))
+
+
+(defn add
+  "AffineExpr::operator+ (AffineExpr.cpp:827)."
+  [a b]
+  (need a) (need b)
+  (or (simplify-add a b) (let [[x y] (order-commutative a b)] (list '+ x y))))
+
+(defn- simplify-mul
+  "simplifyMul (AffineExpr.cpp:839)."
+  [lhs rhs]
+  (let [lc (const? lhs) rc (const? rhs)]
+    (cond
+      (and lc rc) (let [a (long lhs) b (long rhs)] (when-not (mul-overflow? a b) (unchecked-multiply a b)))
+      (and (not (symbolic-or-constant? lhs)) (not (symbolic-or-constant? rhs))) nil
+      (or (not (symbolic-or-constant? rhs)) lc) (mul rhs lhs)
+      (and rc (== 1 (long rhs))) lhs
+      (and rc (zero? (long rhs))) rhs
+      (and rc (kind? lhs '*) (const? (r lhs))) (mul (l lhs) (unchecked-multiply (long (r lhs)) (long rhs)))
+      (and (kind? lhs '*) (const? (r lhs))) (mul (mul (l lhs) rhs) (r lhs))
+      :else nil)))
+
+(defn mul
+  "AffineExpr::operator* (AffineExpr.cpp:891)."
+  [a b]
+  (need a) (need b)
+  (or (simplify-mul a b) (let [[x y] (order-commutative a b)] (list '* x y))))
+
+(defn neg "AffineExpr::operator- (unary): `e * -1`." [e] (mul e -1))
+(defn sub "AffineExpr::operator- (binary): `a + b * -1`." [a b] (add a (neg b)))
+
+(defn- simplify-floor-div
+  "simplifyFloorDiv (AffineExpr.cpp:912)."
+  [lhs rhs]
+  (let [rc (const? rhs)]
+    (cond
+      (and (= lhs rhs) (or (not rc) (>= (long rhs) 1))) 1
+      (or (not rc) (zero? (long rhs))) nil
+      (const? lhs) (when-not (div-would-overflow? lhs rhs) (floor-div-signed lhs rhs))
+      (== 1 (long rhs)) lhs
+      :else
+      (let [d (long rhs)]
+        (or (when (and (kind? lhs '*) (const? (r lhs)) (zero? (rem (long (r lhs)) d)))
+              (mul (l lhs) (quot (long (r lhs)) d)))
+            (when (kind? lhs '+)
+              (when (or (zero? (rem (largest-known-divisor (l lhs)) d)) (zero? (rem (largest-known-divisor (r lhs)) d)))
+                (add (floor-div (l lhs) d) (floor-div (r lhs) d)))))))))
+
+(defn floor-div
+  "AffineExpr::floorDiv (AffineExpr.cpp:964)."
+  [a b]
+  (need a) (need b)
+  (or (simplify-floor-div a b) (list 'floordiv a b)))
+
+(defn- simplify-ceil-div
+  "simplifyCeilDiv (AffineExpr.cpp:974)."
+  [lhs rhs]
+  (let [rc (const? rhs)]
+    (cond
+      (and (= lhs rhs) (or (not rc) (>= (long rhs) 1))) 1
+      (or (not rc) (zero? (long rhs))) nil
+      (const? lhs) (when-not (div-would-overflow? lhs rhs) (ceil-div-signed lhs rhs))
+      (== 1 (long rhs)) lhs
+      :else
+      (let [d (long rhs)]
+        (when (and (kind? lhs '*) (const? (r lhs)) (zero? (rem (long (r lhs)) d)))
+          (mul (l lhs) (quot (long (r lhs)) d)))))))
+
+(defn ceil-div
+  "AffineExpr::ceilDiv (AffineExpr.cpp:1015)."
+  [a b]
+  (need a) (need b)
+  (or (simplify-ceil-div a b) (list 'ceildiv a b)))
+
+(defn- simplify-mod
+  "simplifyMod (AffineExpr.cpp:1025)."
+  [lhs rhs]
+  (let [rc (const? rhs)]
+    (cond
+      (and (= lhs rhs) (or (not rc) (>= (long rhs) 1))) 0
+      (or (not rc) (< (long rhs) 1)) nil
+      (const? lhs) (mod-euclid lhs rhs)
+      (zero? (rem (largest-known-divisor lhs) (long rhs))) 0
+      :else
+      (let [d (long rhs)]
+        (or (when (kind? lhs '+)
+              (cond (zero? (rem (largest-known-divisor (l lhs)) d)) (modulo (r lhs) d)
+                    (zero? (rem (largest-known-divisor (r lhs)) d)) (modulo (l lhs) d)))
+            (when (and (kind? lhs 'mod) (const? (r lhs)) (>= (long (r lhs)) 1) (zero? (mod-euclid (r lhs) d)))
+              (modulo (l lhs) d)))))))
+
+(defn modulo
+  "AffineExpr::operator% (AffineExpr.cpp:1080)."
+  [a b]
+  (need a) (need b)
+  (or (simplify-mod a b) (list 'mod a b)))
+
+(defn binary
+  "getAffineBinaryOpExpr (AffineExpr.cpp:68): the constructor of a kind."
+  [k a b]
+  (case k + (add a b) * (mul a b) floordiv (floor-div a b) ceildiv (ceil-div a b) mod (modulo a b)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; From the reader's tree (AffineParser.cpp's construction) and back to text (AsmPrinter.cpp)
+
+(defn build
+  "MLIR's expression of the reader's tree (arbace.repr.mlir.affine's `+ - * floordiv ceildiv mod neg`), built bottom-up
+  through the constructors as AffineParser::getAffineBinaryOpExpr and parseNegateExpression build it."
+  [e]
+  (cond
+    (number? e) (long e)
+    (symbol? e) e
+    :else
+    (let [[h a b] e]
+      (case h
+        + (add (build a) (build b))
+        - (sub (build a) (build b))
+        * (mul (build a) (build b))
+        floordiv (floor-div (build a) (build b))
+        ceildiv (ceil-div (build a) (build b))
+        mod (modulo (build a) (build b))
+        neg (mul (build a) -1)))))
+
+(defn build-map
+  "MLIR's AffineMap of a reader's `(affine-map ND NS [exprs])`: each result built."
+  [[_ nd ns xs]]
+  (list 'affine-map nd ns (mapv build xs)))
+
+(defn build-set
+  "MLIR's IntegerSet of a reader's `(affine-set ND NS [constraints])` (AffineParser::parseAffineConstraint): `a >= b`
+  as `(>= a - b 0)`, `a <= b` as `(>= b - a 0)`, `a == b` as `(== a - b 0)`; no constraint as `(== 0 0)`
+  (parseIntegerSetConstraints)."
+  [[_ nd ns cs]]
+  (list 'affine-set nd ns
+        (if (empty? cs)
+          [(list '== 0 0)]
+          (mapv (fn [[o a b]]
+                  (case o
+                    >= (list '>= (sub (build a) (build b)) 0)
+                    <= (list '>= (sub (build b) (build a)) 0)
+                    == (list '== (sub (build a) (build b)) 0)))
+                cs))))
+
+(defn build-map-or-set [x] (if (= 'affine-map (first x)) (build-map x) (build-set x)))
+
+(defn- print-into [^StringBuilder sb e strong?]
+  (cond
+    (const? e) (.append sb (str e))
+    (symbol? e) (.append sb (name e))
+    :else
+    (let [[h a b] e
+          open #(when strong? (.append sb "("))
+          close #(when strong? (.append sb ")"))]
+      (if (not= h '+)
+        (do (open)
+            (if (and (= h '*) (const? b) (== -1 (long b)))
+              (do (.append sb "-") (print-into sb a true))
+              (do (print-into sb a true) (.append sb (str " " (name h) " ")) (print-into sb b true)))
+            (close))
+        (do (open)
+            (cond
+              (and (kind? b '*) (const? (r b)) (== -1 (long (r b))))
+              (do (print-into sb a false) (.append sb " - ") (print-into sb (l b) (kind? (l b) '+)))
+              (and (kind? b '*) (const? (r b)) (< (long (r b)) -1))
+              (do (print-into sb a false) (.append sb " - ") (print-into sb (l b) true)
+                  (.append sb (str " * " (unchecked-negate (long (r b))))))
+              (and (const? b) (neg? (long b)))
+              (do (print-into sb a false) (.append sb (str " - " (unchecked-negate (long b)))))
+              :else
+              (do (print-into sb a false) (.append sb " + ") (print-into sb b false)))
+            (close))))))
+
+(defn print-expr
+  "AsmPrinter::Impl::printAffineExprInternal (lib/IR/AsmPrinter.cpp) of an expression, weakly bound: a product by -1 as
+  a negation, a sum with a negated or negative right operand as a subtraction."
+  ^String [e]
+  (let [sb (StringBuilder.)] (print-into sb e false) (.toString sb)))
+
+(defn- ids ^String [nd ns]
+  (str "(" (apply str (interpose ", " (map #(str "d" %) (range nd)))) ")"
+       (when (pos? (long ns)) (str "[" (apply str (interpose ", " (map #(str "s" %) (range ns)))) "]"))))
+
+(defn print-map-or-set
+  "AsmPrinter::Impl::printAffineMap and printIntegerSet of a built map or set: the text inside `affine_map<...>` or
+  `affine_set<...>`."
+  ^String [[k nd ns xs]]
+  (str (ids nd ns)
+       (if (= k 'affine-map)
+         (str " -> (" (apply str (interpose ", " (map print-expr xs))) ")")
+         (str " : (" (apply str (interpose ", " (map (fn [[o e]] (str (print-expr e) (if (= o '==) " == 0" " >= 0"))) xs))) ")"))))
+
+(defn attr-text
+  "The canonical text of a reader's affine map or set attribute: `affine_map<...>` or `affine_set<...>` as mlir-opt
+  prints it."
+  ^String [x]
+  (let [b (build-map-or-set x)]
+    (str (if (= 'affine-map (first b)) "affine_map<" "affine_set<") (print-map-or-set b) ">")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; simplifyAffineExpr (AffineExpr.cpp:349-645, 1101-1660)
+
+(declare simplify-affine-expr)
+
+(defn- can-simplify-division-by-symbol?
+  "canSimplifyDivisionBySymbol (AffineExpr.cpp:357)."
+  ([e pos op] (can-simplify-division-by-symbol? e pos op false))
+  ([e ^long pos op from-mul?]
+   (cond
+     (const? e) (zero? (long e))
+     (dim? e) false
+     (sym? e) (== pos (position e))
+     :else
+     (case (first e)
+       + (and (can-simplify-division-by-symbol? (l e) pos op) (can-simplify-division-by-symbol? (r e) pos op))
+       mod (and (can-simplify-division-by-symbol? (l e) pos 'mod) (can-simplify-division-by-symbol? (r e) pos 'mod))
+       * (or (can-simplify-division-by-symbol? (l e) pos op true) (can-simplify-division-by-symbol? (r e) pos op true))
+       (floordiv ceildiv) (cond (not= op (first e)) false
+                                from-mul? false
+                                :else (can-simplify-division-by-symbol? (l e) pos (first e)))))))
+
+(defn- symbolic-divide
+  "symbolicDivide (AffineExpr.cpp:425): nil where the C++ returns a null expression."
+  [e ^long pos op]
+  (cond
+    (const? e) (when (zero? (long e)) 0)
+    (dim? e) nil
+    (sym? e) 1
+    :else
+    (case (first e)
+      + (binary '+ (symbolic-divide (l e) pos op) (symbolic-divide (r e) pos op))
+      mod (binary 'mod (symbolic-divide (l e) pos 'mod) (symbolic-divide (r e) pos 'mod))
+      * (if-not (can-simplify-division-by-symbol? (l e) pos op)
+          (mul (l e) (symbolic-divide (r e) pos op))
+          (mul (symbolic-divide (l e) pos op) (r e)))
+      (floordiv ceildiv) (binary (first e) (symbolic-divide (l e) pos (first e)) (r e)))))
+
+(defn- summands
+  "getSummandExprs (AffineExpr.cpp:477)."
+  [e]
+  (if (kind? e '+) (concat (summands (l e)) (summands (r e))) [e]))
+
+(defn- negated
+  "isNegatedAffineExpr (AffineExpr.cpp:489): the expression `c` negates (`-1 * e` or `e * -1`), else nil."
+  [c]
+  (when (kind? c '*)
+    (cond (and (const? (l c)) (== -1 (long (l c)))) (r c)
+          (and (const? (r c)) (== -1 (long (r c)))) (l c))))
+
+(defn- mod-of-mod-subtraction?
+  "isModOfModSubtraction (AffineExpr.cpp:518)."
+  [lhs rhs nd ns]
+  (let [ss (vec (summands lhs)) n (count ss)]
+    (boolean
+      (some (fn [i]
+              (let [inner (negated (ss i))]
+                (when (and inner (kind? inner 'mod) (= (r inner) rhs))
+                  (let [diff (reduce (fn [d j] (if (= i j) d (add d (ss j)))) 0 (range n))
+                        diff (simplify-affine-expr (sub diff (l inner)) nd ns)]
+                    (and (const? diff) (zero? (long diff)))))))
+            (range n)))))
+
+(defn- simplify-semi-affine
+  "simplifySemiAffine (AffineExpr.cpp:551)."
+  [e nd ns]
+  (if-not (seq? e)
+    e
+    (case (first e)
+      (+ *) (binary (first e) (simplify-semi-affine (l e) nd ns) (simplify-semi-affine (r e) nd ns))
+      (floordiv ceildiv mod)
+      (let [k (first e)
+            slhs (simplify-semi-affine (l e) nd ns)
+            srhs (simplify-semi-affine (r e) nd ns)]
+        (cond
+          (mod-of-mod-subtraction? slhs srhs nd ns) 0
+          (not (sym? srhs)) (binary k slhs srhs)
+          (not (can-simplify-division-by-symbol? (l e) (position srhs) k)) (binary k slhs srhs)
+          (= k 'mod) 0
+          :else (or (symbolic-divide slhs (position srhs) k) (binary k slhs srhs)))))))
+
+(defn flat->expr
+  "getAffineExprFromFlatForm (AffineExpr.cpp:1101): `flat` [dims, symbols, locals, constant]."
+  [^longs flat ^long nd ^long ns locals]
+  (let [n (alength flat)]
+    (when-not (= (- n nd ns 1) (count locals))
+      (throw (ex-info "arbace.repr.mlir.affine-simplify: unexpected number of local expressions" {})))
+    (let [e (reduce (fn [e ^long j]
+                      (let [c (aget flat j)]
+                        (if (zero? c) e (add e (mul (if (< j nd) (dim-expr j) (sym-expr (- j nd))) c)))))
+                    0 (range (+ nd ns)))
+          e (reduce (fn [e ^long j]
+                      (let [c (aget flat j)]
+                        (if (zero? c) e (add e (mul (nth locals (- j nd ns)) c)))))
+                    e (range (+ nd ns) (dec n)))
+          k (aget flat (dec n))]
+      (if (zero? k) e (add e k)))))
+
+(defn- semi-flat->expr
+  "getSemiAffineExprFromFlatForm (AffineExpr.cpp:1148): the terms in order of [position, key] (the C++'s indices; a key
+  met twice keeps its first expression and coefficient, as DenseMap::insert does, in a build without assertions)."
+  [^longs flat ^long nd ^long ns locals]
+  (let [n (alength flat)
+        mx (max nd ns)
+        index->expr (java.util.HashMap.)
+        coefficients (java.util.HashMap.)
+        indices (ArrayList.)
+        add-entry (fn [index c e]
+                    (.add indices index)
+                    (when-not (.containsKey coefficients index) (.put coefficients index c))
+                    (when-not (.containsKey index->expr index) (.put index->expr index e)))
+        offset-sym (long-array [0])
+        offset-dim (long-array [-1])
+        next-sym! (fn [] (let [v (+ mx (aget offset-sym 0))] (aset offset-sym 0 (inc (aget offset-sym 0))) v))
+        next-dim! (fn [] (let [v (aget offset-dim 0)] (aset offset-dim 0 (dec v)) v))
+        added (boolean-array (- n nd ns 1))]
+    (doseq [j (range nd (+ nd ns)) :let [c (aget flat j)] :when (not (zero? c))]
+      (add-entry [(- j nd) (next-sym!)] c (sym-expr (- j nd))))
+    (doseq [i (range (count locals))
+            :let [c (aget flat (+ nd ns i)) le (nth locals i)]
+            :when (and (not (zero? c)) (seq? le))
+            :let [a (l le) b (r le)]
+            :when (and (symbol? a) (or (symbol? b) (const? b)))]
+      (cond
+        (const? b) (if (dim? a)
+                     (add-entry [(position a) (next-dim!)] c le)
+                     (add-entry [(position a) (next-sym!)] c le))
+        (dim? a) (add-entry [(position a) (position b)] c le)
+        :else (add-entry [(position a) (next-sym!)] c le))
+      (aset added i true))
+    (doseq [j (range nd) :let [c (aget flat j)] :when (not (zero? c))]
+      (add-entry [j (next-dim!)] c (dim-expr j)))
+    (let [e (reduce (fn [e index] (add e (mul (.get index->expr index) (.get coefficients index))))
+                    0 (sort indices))
+          e (reduce (fn [e ^long j]
+                      (let [c (aget flat j)]
+                        (if (or (zero? c) (aget added (- j nd ns))) e (add e (mul (nth locals (- j nd ns)) c)))))
+                    e (range (+ nd ns) (dec n)))
+          k (aget flat (dec n))]
+      (if (zero? k) e (add e k)))))
+
+;; SimpleAffineExprFlattener (include/mlir/IR/AffineExprVisitor.h; AffineExpr.cpp:1322-1585): a stack of rows
+;; [dims, symbols, locals, constant], the locals' expressions, their count.
+
+(defn- flattener [nd ns] {:nd nd :ns ns :nl (long-array 1) :stack (ArrayList.) :locals (ArrayList.)})
+(defn- nl ^long [f] (aget ^longs (:nl f) 0))
+(defn- ncols ^long [f] (+ (long (:nd f)) (long (:ns f)) (nl f) 1))
+(defn- local-start ^long [f] (+ (long (:nd f)) (long (:ns f))))
+(defn- locals [f] (vec (:locals f)))
+(defn- push-row! ^longs [f] (let [a (long-array (ncols f))] (.add ^ArrayList (:stack f) a) a))
+(defn- top ^longs [f] (let [^ArrayList s (:stack f)] (.get s (dec (.size s)))))
+(defn- pop-row! ^longs [f] (let [^ArrayList s (:stack f)] (.remove s (int (dec (.size s))))))
+(defn- fill! [^longs a ^long v] (dotimes [i (alength a)] (aset a i v)))
+(defn- find-local ^long [f e] (.indexOf ^ArrayList (:locals f) e))
+
+(defn- add-local!
+  "addLocalFloorDivId and addLocalIdSemiAffine: a zero column for the new local in every row of the stack."
+  [f e]
+  (let [^ArrayList s (:stack f) at (+ (local-start f) (nl f))]
+    (dotimes [i (.size s)]
+      (let [^longs a (.get s i) n (alength a) b (long-array (inc n))]
+        (System/arraycopy a 0 b 0 at)
+        (System/arraycopy a at b (inc at) (- n at))
+        (.set s i b)))
+    (.add ^ArrayList (:locals f) e)
+    (aset ^longs (:nl f) 0 (inc (nl f)))))
+
+(defn- add-local-semi-affine!
+  "addLocalVariableSemiAffine (AffineExpr.cpp:1477): the top row becomes the local `e`, added when new."
+  [f e]
+  (let [loc (find-local f e)]
+    (when (== -1 loc) (add-local! f e))
+    (let [row (top f)]
+      (fill! row 0)
+      (aset row (+ (local-start f) (if (== -1 loc) (dec (nl f)) loc)) 1))
+    true))
+
+(defn- visit-mul! [f e]
+  (let [rhs (pop-row! f) lhs (top f) nd (:nd f) ns (:ns f)]
+    (if-not (const? (r e))
+      (add-local-semi-affine! f (mul (flat->expr lhs nd ns (locals f)) (flat->expr rhs nd ns (locals f))))
+      (let [c (aget rhs (dec (alength rhs)))]
+        (dotimes [i (alength lhs)] (aset lhs i (unchecked-multiply (aget lhs i) c)))
+        true))))
+
+(defn- visit-add! [f]
+  (let [rhs (pop-row! f) lhs (top f)]
+    (dotimes [i (alength rhs)] (aset lhs i (unchecked-add (aget lhs i) (aget rhs i))))
+    true))
+
+(defn- visit-mod! [f e]
+  (let [rhs (pop-row! f) lhs (top f) nd (:nd f) ns (:ns f)]
+    (if-not (const? (r e))
+      (add-local-semi-affine! f (modulo (flat->expr lhs nd ns (locals f)) (flat->expr rhs nd ns (locals f))))
+      (let [c (aget rhs (dec (alength rhs)))]
+        (cond
+          (<= c 0) false
+          (every? #(zero? (rem (aget lhs (int %)) c)) (range (alength lhs))) (do (fill! lhs 0) true)
+          :else
+          (let [dividend (aclone lhs)
+                g (long (reduce (fn [^long g ^long i] (ugcd g (Math/abs (aget lhs i)))) c (range (alength lhs))))
+                _ (when-not (== g 1) (dotimes [i (alength dividend)] (aset dividend i (quot (aget dividend i) g))))
+                divisor (quot c g)
+                fd (floor-div (flat->expr dividend nd ns (locals f)) divisor)
+                loc (find-local f fd)]
+            (if (== -1 loc)
+              (do (add-local! f fd) (aset (top f) (+ (local-start f) (dec (nl f))) (unchecked-negate c)))
+              (let [row (top f) i (+ (local-start f) loc)] (aset row i (unchecked-subtract (aget row i) c))))
+            true))))))
+
+(defn- visit-div! [f e ceil?]
+  (let [rhs (pop-row! f) lhs (top f) nd (:nd f) ns (:ns f)
+        make (fn [a b] (if ceil? (ceil-div a b) (floor-div a b)))]
+    (if-not (const? (r e))
+      (add-local-semi-affine! f (make (flat->expr lhs nd ns (locals f)) (flat->expr rhs nd ns (locals f))))
+      (let [c (aget rhs (dec (alength rhs)))]
+        (if (<= c 0)
+          false
+          (let [g (long (reduce (fn [^long g ^long i] (ugcd g (Math/abs (aget lhs i)))) (Math/abs c) (range (alength lhs))))
+                _ (when-not (== g 1) (dotimes [i (alength lhs)] (aset lhs i (quot (aget lhs i) g))))
+                divisor (quot c g)]
+            (if (== divisor 1)
+              true
+              (let [de (make (flat->expr lhs nd ns (locals f)) divisor)
+                    loc (find-local f de)]
+                (when (== -1 loc) (add-local! f de))
+                (let [row (top f)]
+                  (fill! row 0)
+                  (aset row (+ (local-start f) (if (== -1 loc) (dec (nl f)) loc)) 1))
+                true))))))))
+
+(defn- walk!
+  "AffineExprVisitor<SimpleAffineExprFlattener, LogicalResult>::walkPostOrder: false on a failure (a division or remainder
+  by a non-positive constant, MLIR's poison)."
+  [f e]
+  (cond
+    (const? e) (let [row (push-row! f)] (aset row (dec (alength row)) (long e)) true)
+    (symbol? e) (let [p (position e) d? (dim? e) lim (long (if d? (:nd f) (:ns f)))]
+                  (when-not (< p lim)
+                    (throw (ex-info (str "arbace.repr.mlir.affine-simplify: " e " out of the map's " lim) {})))
+                  (aset (push-row! f) (if d? p (+ (long (:nd f)) p)) 1)
+                  true)
+    :else
+    (and (walk! f (l e)) (walk! f (r e))
+         (case (first e)
+           + (visit-add! f)
+           * (visit-mul! f e)
+           mod (visit-mod! f e)
+           floordiv (visit-div! f e false)
+           ceildiv (visit-div! f e true)))))
+
+(defn flatten-expr
+  "SimpleAffineExprFlattener over one expression: [row locals], or nil when the walk fails."
+  [e nd ns]
+  (let [f (flattener nd ns)]
+    (when (walk! f e) [(vec (top f)) (locals f)])))
+
+(defn simplify-affine-expr
+  "simplifyAffineExpr (AffineExpr.cpp:1607): a semi-affine expression through simplifySemiAffine first, then flattened
+  and rebuilt from its flat form (the semi-affine one in order of positions)."
+  [e nd ns]
+  (let [e (if (pure-affine? e) e (simplify-semi-affine e nd ns))
+        f (flattener nd ns)]
+    (if-not (walk! f e)
+      e
+      (let [flat (top f) locs (locals f) nd (long nd) ns (long ns)]
+        (cond
+          (pure-affine? e) (flat->expr flat nd ns locs)
+          (= e (flat->expr flat nd ns locs)) e
+          :else (semi-flat->expr flat nd ns locs))))))
+
+(defn simplify-affine-map
+  "simplifyAffineMap (AffineMap.cpp:770) of a built map: each result simplified."
+  [[_ nd ns xs]]
+  (list 'affine-map nd ns (mapv #(simplify-affine-expr % nd ns) xs)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Strides (lib/IR/BuiltinAttributeInterfaces.cpp:86-222, lib/IR/BuiltinTypes.cpp:943)
+
+(def dynamic "ShapedType::kDynamic." Long/MIN_VALUE)
+
+(defn identity-map?
+  "AffineMap::isIdentity (AffineMap.cpp:343)."
+  [[_ nd _ xs]]
+  (and (= nd (count xs)) (every? true? (map-indexed (fn [i x] (and (dim? x) (== i (position x)))) xs))))
+
+(defn canonical-strided-layout-expr
+  "makeCanonicalStridedLayoutExpr (BuiltinTypes.cpp:943) of sizes (`dynamic` for a dynamic one): the row-major layout,
+  a stride after a dynamic size a new symbol."
+  [sizes]
+  (if (empty? sizes)
+    0
+    (let [n (count sizes)]
+      (loop [i (dec n) e nil poison? false running 1 nsym 0]
+        (if (neg? i)
+          (simplify-affine-expr e n nsym)
+          (let [size (long (nth sizes i))
+                stride (if poison? (sym-expr nsym) running)
+                nsym (if poison? (inc nsym) nsym)
+                term (mul (dim-expr i) stride)
+                e (if e (add e term) term)]
+            (if (pos? size)
+              (if (mul-overflow? running size)
+                (recur (dec i) e true running nsym)
+                (recur (dec i) e poison? (* running size) nsym))
+              (recur (dec i) e true running nsym))))))))
+
+(defn- extract-strides!
+  "extractStrides (BuiltinAttributeInterfaces.cpp:101), with extractStridesFromTerm: false on a division or remainder."
+  [e factor ^objects strides ^objects offset]
+  (if-not (seq? e)
+    (do (if (dim? e)
+          (let [p (position e)] (aset strides p (add (aget strides p) factor)))
+          (aset offset 0 (add (aget offset 0) (mul e factor))))
+        true)
+    (case (first e)
+      (ceildiv floordiv mod) false
+      * (let [a (l e) b (r e)]
+          (cond (dim? a) (let [p (position a)] (aset strides p (add (aget strides p) (mul b factor))) true)
+                (symbolic-or-constant? a) (extract-strides! b (mul factor a) strides offset)
+                :else (extract-strides! a (mul factor b) strides offset)))
+      + (let [r1 (extract-strides! (l e) factor strides offset)
+              r2 (extract-strides! (r e) factor strides offset)]
+          (and r1 r2)))))
+
+(defn strides-and-offset
+  "getStridesAndOffset (BuiltinAttributeInterfaces.cpp:161) of a built map and a shape: [strides offset] as expressions,
+  or nil (failure: a map of several results that is not the identity, or a simplified result extractStrides refuses)."
+  [m shape]
+  (let [[_ nd ns xs] m
+        rank (count shape)
+        strides (object-array (repeat rank 0))
+        offset (object-array [0])]
+    (cond
+      (and (not= 1 (count xs)) (not (identity-map? m))) nil
+      (identity-map? m) (if (zero? rank)
+                          [[] 0]
+                          (do (extract-strides! (canonical-strided-layout-expr shape) 1 strides offset)
+                              [(vec strides) (aget offset 0)]))
+      (extract-strides! (simplify-affine-expr (first xs) nd ns) 1 strides offset)
+      [(mapv #(simplify-affine-expr % nd ns) strides) (simplify-affine-expr (aget offset 0) nd ns)]
+      :else nil)))
+
+(defn int-strides-and-offset
+  "getAffineMapStridesAndOffset (BuiltinAttributeInterfaces.cpp:207): [strides offset] as integers, `dynamic` for an
+  expression that is not a constant; nil on failure."
+  [m shape]
+  (when-let [[ss o] (strides-and-offset m shape)]
+    (let [v #(if (const? %) (long %) dynamic)] [(mapv v ss) (v o)])))
