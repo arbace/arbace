@@ -27,6 +27,26 @@
 
 (defn- use-key [s] (let [n (name s) i (.lastIndexOf n "#")] (if (pos? i) [(subs n 0 i) (Long/parseLong (subs n (inc i)))] [n 0])))
 
+(defn- resolve-aliases
+  "The section's forms with its alias definitions applied, as the parser holds them (asmprinter/resolve-aliases), every form
+  that holds no alias kept identical: {:n->o copy -> its form, :o->n form -> its copy} (identity maps of the forms rebuilt)."
+  [forms]
+  (let [defs (into {} (for [x forms :when (and (seq? x) (= 'attr-alias-def (first x)))] [(second x) (nth x 2)]))
+        tdefs (into {} (for [x forms :when (and (seq? x) (= 'type-alias-def (first x)))] [(second x) (nth x 2)]))
+        n->o (IdentityHashMap.) o->n (IdentityHashMap.)
+        same? (fn [xs ys] (every? true? (map identical? xs ys)))
+        sub (fn sub [x]
+              (cond (and (seq? x) (= 'attr-alias (first x)) (contains? defs (second x))) (sub (defs (second x)))
+                    (and (seq? x) (= 'type-alias (first x)) (contains? tdefs (second x))) (sub (tdefs (second x)))
+                    (seq? x) (let [ys (mapv sub x)]
+                               (if (same? x ys) x (let [y (with-meta (apply list ys) (meta x))] (.put n->o y x) (.put o->n x y) y)))
+                    (vector? x) (let [ys (mapv sub x)] (if (same? x ys) x (with-meta ys (meta x))))
+                    (map? x) (let [ys (into {} (map (fn [[k v]] [k (sub v)])) x)]
+                               (if (every? (fn [[k v]] (identical? v (get ys k))) x) x ys))
+                    :else x))]
+    (doseq [x forms] (sub x))
+    {:n->o n->o :o->n o->n}))
+
 (defn- build-context
   "{:parents op -> parent op, :defs op -> [value or nil per operand], :args block -> [value per argument], :results op ->
   [value per result], :users value id -> [op ...], :top the top-level ops}: an operand is the value its name has in the innermost region that defines it, as the
@@ -58,7 +78,7 @@
              (doseq [blk (rest r) o (drop 3 blk)] (add-defs! m o) (.put parents o op))
              (walk-all (for [blk (rest r) o (drop 3 blk)] o) (cons m scopes))))))
      tops (list top-defs))
-    {:parents parents :defs defs :args args :results results :users users :top tops}))
+    {:parents parents :defs defs :args args :results results :users users :top tops :resolved (delay (resolve-aliases forms))}))
 
 (def ^:private ^ThreadLocal context-cache (ThreadLocal.))
 
@@ -71,8 +91,34 @@
 
 (defn known? "The section's forms are there: the checks that need the IR around the op can run." [] (some? (context)))
 
+;; A port run on an op written through an alias sees its copy with the section's aliases applied, and so does every
+;; question it asks of the IR around it (DECISION 633-E1-19): the questions take a copy to its form and answer with copies.
+;; A port that indexes the section's forms itself keys its index by `form-of` and answers with `copy-of`.
+(def ^:dynamic ^:private *resolved* nil)
+(defn form-of "The section's form of an op or block (its copy's original while a port runs on a copy)." [x]
+  (if-let [r *resolved*] (or (.get ^IdentityHashMap (:n->o r) x) x) x))
+(defn copy-of "The op or block a port running on a copy sees for the section's form `x` (`x` itself otherwise)." [x]
+  (if-let [r *resolved*] (or (.get ^IdentityHashMap (:o->n r) x) x) x))
+(def ^:private in form-of)
+(def ^:private out copy-of)
+(defn- out-v [v] (if (and *resolved* v (nth v 1)) (assoc v 1 (out (nth v 1))) v))
+
+(defn with-aliases-resolved
+  "(f op), on the op as MLIR holds it: an op that writes a type or an attribute through an alias, on its copy with the
+  section's alias definitions applied (asm/*verify-forms*'s attr-alias-def and type-alias-def); nil when there is no such
+  copy (no section's forms, an alias the section does not define): the port is skipped, DECISION 633-E1-9."
+  [f op]
+  (if-not (c/written-through-alias? op)
+    (f op)
+    (when-let [ctx (context)]
+      (let [r @(:resolved ctx) op' (.get ^IdentityHashMap (:o->n r) op)]
+        (when (and op' (not (c/written-through-alias? op')))
+          (binding [*resolved* r] (f op')))))))
+
+(reset! c/alias-runner with-aliases-resolved)
+
 (defn parent-op "Operation::getParentOp: nil at the top or without the section's forms." [op]
-  (when-let [ctx (context)] (.get ^IdentityHashMap (:parents ctx) op)))
+  (when-let [ctx (context)] (out (.get ^IdentityHashMap (:parents ctx) (in op)))))
 
 (defn ancestors-of [op] (take-while some? (iterate parent-op (parent-op op))))
 
@@ -80,17 +126,17 @@
   (first (filter #(= nm (asm/op-name %)) (ancestors-of op))))
 
 (defn operand-values "The op's operands as values (nil when unresolved or without the forms)." [op]
-  (when-let [ctx (context)] (.get ^IdentityHashMap (:defs ctx) op)))
+  (when-let [ctx (context)] (some->> (.get ^IdentityHashMap (:defs ctx) (in op)) (mapv out-v))))
 
-(defn block-args "A block's arguments as values." [blk] (when-let [ctx (context)] (.get ^IdentityHashMap (:args ctx) blk)))
+(defn block-args "A block's arguments as values." [blk] (when-let [ctx (context)] (.get ^IdentityHashMap (:args ctx) (in blk))))
 
 (defn users-of "Value::getUsers: the ops that use the value, once each." [v]
-  (when-let [ctx (context)] (when v (seq (.get ^HashMap (:users ctx) (first v))))))
+  (when-let [ctx (context)] (when v (seq (map out (.get ^HashMap (:users ctx) (first v)))))))
 
 (defn defining-op "Value::getDefiningOp: nil for a block argument or an unresolved value." [v] (when v (nth v 1)))
 
 (defn op-results "Operation::getResults as values (nil without the section's forms)." [op]
-  (when-let [ctx (context)] (.get ^IdentityHashMap (:results ctx) op)))
+  (when-let [ctx (context)] (some->> (.get ^IdentityHashMap (:results ctx) (in op)) (mapv out-v))))
 
 (defn symbol-table-ops
   "The ops of the symbol table nearest to `op` (SymbolTable::lookupNearestSymbolFrom): the nearest ancestor with the
@@ -99,7 +145,7 @@
   (let [m (first (filter #(asm/op-has-trait? (asm/op-name %) "::mlir::OpTrait::SymbolTable") (ancestors-of op)))]
     (if m
       (for [r (asm/op-regions m) blk (rest r) o (drop 3 blk)] o)
-      (:top (context)))))
+      (map out (:top (context))))))
 
 (defn lookup-symbol "The op named `sym` (a `(sym \"n\")` form) in the nearest symbol table, nil when none." [op sym]
   (let [n (when (and (seq? sym) (= 'sym (first sym)) (= 2 (count sym))) (second sym))]
@@ -132,18 +178,21 @@
 
 (defn port!
   "Registers the hand port of an op's C++ verifier: {:verify (fn [op] -> nil or MSG), :verify-regions (the same, run after
-  the op's regions' ops: verifyRegions and the region traits), :cpp [\"FILE: Class::verify\" ...] the C++ it ports, :by the
-  track}. An op that already has a :verify (ODS's checks with another port, ops/*.ae) keeps it first; a new :verify runs
-  verify-ods first (c/with-ods-verify). Neither runs on an op written through an alias (DECISION 633-E1-9)."
-  [^String nm {:keys [verify verify-regions cpp by]}]
+  the op's regions' ops: verifyRegions and the region traits), :verify-symbol-uses (the same, run after every op of the
+  section: SymbolUserOpInterface's verifySymbolUses), :cpp [\"FILE: Class::verify\" ...] the C++ it ports, :by the track}. An op that already has a :verify (ODS's checks with another port, ops/*.ae) keeps it first; a new :verify runs
+  verify-ods first (c/with-ods-verify). An op written through an alias is verified as its copy with the section's aliases
+  applied (with-aliases-resolved; DECISIONS 633-E1-9, 633-E1-19)."
+  [^String nm {:keys [verify verify-regions verify-symbol-uses cpp by]}]
   (let [old (.get ^java.util.Map asm/op-registry nm)
-        old-v (:verify old) old-r (:verify-regions old)
-        guard (fn [f] (fn [op] (when-not (c/written-through-alias? op) (f op))))]
+        old-v (:verify old) old-r (:verify-regions old) old-u (:verify-symbol-uses old)
+        guard (fn [f] (fn [op] (with-aliases-resolved f op)))]
     (asm/register-op! nm (cond-> {:verify-cpp (into (vec (:verify-cpp old)) cpp) :verify-by (or by (:verify-by old))}
                            verify (assoc :verify (if old-v (let [g (guard verify)] (fn [op] (or (old-v op) (g op))))
                                                      (c/with-ods-verify verify)))
                            verify-regions (assoc :verify-regions (let [g (guard verify-regions)]
-                                                                   (if old-r (fn [op] (or (old-r op) (g op))) g)))))))
+                                                                   (if old-r (fn [op] (or (old-r op) (g op))) g)))
+                           verify-symbol-uses (assoc :verify-symbol-uses (let [g (guard verify-symbol-uses)]
+                                                                           (if old-u (fn [op] (or (old-u op) (g op))) g)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; types (mlir/lib/IR/TypeUtilities.cpp, BuiltinTypes.cpp)

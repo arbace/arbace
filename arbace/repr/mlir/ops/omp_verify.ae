@@ -13,11 +13,11 @@
   traits in the op's trait order, then verifyRegions()), which asm/verify-failure runs after the op's regions, as
   IR/Verifier.cpp does. What the C++ asks of the IR around the op (the parent op, an operand's defining op and users, a
   symbol) it asks of the section's forms, which asm/verify-failure binds as asm/*verify-forms* (nil elsewhere: those checks
-  are skipped). CriticalOp's verifySymbolUses (SymbolUserOpInterface, run by the SymbolTable's verifier after the ops) runs
-  at the op, in its :verify-regions. Not ported: ComposableOpInterface's dominance checks of a combined op (the nested
-  child in a loop, not unconditionally executed), TaskloopContextOp's check that its bounds are defined outside it or by
-  pure, regionless ops, and ODS's generic operand checks (operand types, segment counts, an optional group's size), which
-  are no op's own. Loading it registers them."
+  are skipped). CriticalOp's verifySymbolUses (SymbolUserOpInterface, run by the SymbolTable's verifier after the ops) is its
+  :verify-symbol-uses, which asm/verify-failure runs after every op. ComposableOpInterface's dominance checks of a combined op run over the region's
+  blocks and their terminators' successors; TaskloopContextOp's bounds check takes an op's purity from its ODS traits (an
+  op whose purity rests on C++ taken as pure). Not ported: ODS's generic operand checks (operand types, segment counts,
+  an optional group's size), which are no op's own. Loading it registers them."
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.ops.common :as c]
             [arbace.repr.mlir.ops.verify-util :as vu
@@ -349,17 +349,55 @@
       (not (or (= "omp.loop_nest" (asm/op-name (first os))) (loop-wrapper? (first os))))
       (c/op-error op "nested in loop wrapper is not another loop wrapper or `omp.loop_nest`"))))
 
+(defn- region-cfg
+  "The region's blocks as a graph: [blocks succ] with `blocks` the block forms in order and `succ` index -> the indices of
+  its terminator's successors (Block::getSuccessors)."
+  [r]
+  (let [blocks (vec (rest r))
+        idx (into {} (keep-indexed (fn [i b] (when (nth b 1) [(name (nth b 1)) i])) blocks))]
+    [blocks (mapv (fn [b] (let [t (last (drop 3 b))]
+                            (if (op-form? t) (vec (keep #(idx (name (if (symbol? %) % (first %)))) (asm/op-successors t))) [])))
+                  blocks)]))
+
+(defn- reachable
+  "The blocks reachable from `from` by zero or more edges, never entering `avoid` (nil: none)."
+  [succ from avoid]
+  (loop [seen #{} todo [from]]
+    (if-let [[x & more] (seq todo)]
+      (if (or (= x avoid) (seen x)) (recur seen (vec more)) (recur (conj seen x) (into (vec more) (succ x))))
+      seen)))
+
+(defn- combined-dominance
+  ;; OpenMPDialect.cpp: ComposableOpInterface::verifyImpl, the combined op's last checks: the nested op's block may not be
+  ;; reachable from its own successors (Block::isReachable), and it must dominate every block reachable from the entry
+  ;; that has no successors (DominanceInfo over the region's CFG: B is dominated by P when P is B or B cannot be reached
+  ;; from the entry without passing P)
+  [op nested]
+  (let [r (region-at op 0)
+        [blocks succ] (region-cfg r)
+        pb (first (keep-indexed (fn [i b] (when (some #(identical? nested %) (drop 3 b)) i)) blocks))]
+    (when pb
+      (let [from-entry (reachable succ 0 nil)
+            around (if (zero? pb) #{} (reachable succ 0 pb))]
+        (cond
+          ;; Block::isReachable walks from the successor's own successors: a successor other than pb reaches pb as here,
+          ;; and pb itself (a self loop) is its own successor's successor
+          (some (fn [s] (contains? (reachable succ s nil) pb)) (succ pb))
+          (c/op-error op "nested combined child op is part of a loop")
+          (some (fn [i] (and (from-entry i) (empty? (succ i)) (not= i pb) (around i))) (range (count blocks)))
+          (c/op-error op "nested combined child op doesn't unconditionally execute"))))))
+
 (defn- verify-composable
-  ;; OpenMPDialect.cpp: ComposableOpInterface::verifyImpl (verifyWithRegions); the combined op's dominance checks ("nested
-  ;; combined child op is part of a loop", "... doesn't unconditionally execute") are not ported
+  ;; OpenMPDialect.cpp: ComposableOpInterface::verifyImpl (verifyWithRegions)
   [op]
   (cond
     (not= 1 (count (asm/op-regions op))) (c/op-error op "composable ops must have a single region")
     (and (composite? op) (not (or (loop-wrapper? op) (= "omp.parallel" (asm/op-name op)))))
     (c/op-error op "non-loop wrapper cannot be composite")
     (combined? op)
-    (when (> (count (filter #(or (composable? %) (loop-wrapper? %)) (region-ops op 0))) 1)
-      (c/op-error op "multiple eligible child ops found in combined op"))))
+    (let [eligible (filter #(or (composable? %) (loop-wrapper? %)) (region-ops op 0))]
+      (cond (> (count eligible) 1) (c/op-error op "multiple eligible child ops found in combined op")
+            (= 1 (count eligible)) (combined-dominance op (first eligible))))))
 
 (defn- implicit-terminator
   ;; mlir/include/mlir/IR/OpDefinition.h: SingleBlockImplicitTerminator<T>::Impl::verifyRegionTrait; an empty region is fine
@@ -627,7 +665,7 @@
   ;; NewCliOp::verify: the CLI used by at most one generator and one consumer, and a consumed CLI generated
   [op]
   (when (known?)
-    (let [v (first (.get ^IdentityHashMap (:results (context)) op))]
+    (let [v (first (vu/op-results op))]
       (when v
         (loop [us (cli-uses v) gen nil cons nil]
           (if-let [[r u] (first us)]
@@ -989,10 +1027,56 @@
         "the grainsize clause and num_tasks clause are mutually exclusive and may not appear on the same taskloop directive")
       (when-not (combined? op) (c/op-error op "must always contain the 'omp.combined' attribute"))))
 
-(defn- taskloop-context-regions
-  ;; TaskloopContextOp::verifyRegions (the bounds' check not ported)
+(defn- has-def? [o ^String d] (boolean (some #(= d (:def %)) (:traits (asm/op-def (asm/op-name o))))))
+
+(defn- purity
+  "mlir/lib/Interfaces/SideEffectInterfaces.cpp: isPure (isSpeculatable and isMemoryEffectFree) of a regionless op from its
+  ODS traits: :pure, :impure, or :unknown when it rests on a C++ method (getSpeculatability, getEffects) not read here."
+  [o]
+  (if-not (asm/op-def (asm/op-name o))
+    :unknown
+    (let [spec (cond (not (asm/op-has-trait? (asm/op-name o) "::mlir::ConditionallySpeculatable::Trait")) :impure
+                     (or (has-def? o "AlwaysSpeculatableImplTrait") (has-def? o "RecursivelySpeculatableImplTrait")) :pure
+                     :else :unknown)
+          mem (cond (has-def? o "NoMemoryEffect") :pure
+                    (asm/op-has-trait? (asm/op-name o) "::mlir::OpTrait::HasRecursiveMemoryEffects") :pure
+                    (asm/op-has-trait? (asm/op-name o) "::mlir::MemoryEffectOpInterface::Trait") :unknown
+                    :else :impure)]
+      (cond (or (= :impure spec) (= :impure mem)) :impure
+            (and (= :pure spec) (= :pure mem)) :pure
+            :else :unknown))))
+
+(defn- inside-values
+  "The ids of the values defined in the op's regions (results and block arguments, at any depth)."
   [op]
-  (when-not (some #(= "omp.taskloop.wrapper" (asm/op-name %)) (drop 3 (entry-block (region-at op 0))))
+  (let [acc (java.util.HashSet.)]
+    ((fn walk [o]
+       (doseq [r (asm/op-regions o) blk (rest r)]
+         (doseq [v (block-args blk)] (.add acc (first v)))
+         (doseq [x (drop 3 blk) :when (op-form? x)]
+           (doseq [v (vu/op-results x)] (.add acc (first v)))
+           (walk x))))
+     op)
+    acc))
+
+(defn- taskloop-context-regions
+  ;; TaskloopContextOp::verifyRegions; the bounds' isValidBoundValue: a value defined outside the region is valid, else
+  ;; its defining op must be regionless and pure (an op whose purity rests on C++ is taken as pure: no false failure)
+  ;; with valid operands
+  [op]
+  (if-let [w (first (filter #(= "omp.taskloop.wrapper" (asm/op-name %)) (drop 3 (entry-block (region-at op 0)))))]
+    (let [ln (wrapped-loop w)]
+      (when (and ln (known?))
+        (let [inside (inside-values op)
+              valid? (fn valid? [v]
+                       (or (nil? v)
+                           (not (.contains ^java.util.HashSet inside (first v)))
+                           (let [d (defining-op v)]
+                             (and d (empty? (asm/op-regions d)) (not= :impure (purity d))
+                                  (every? valid? (operand-values d))))))]
+          (when-not (every? valid? (operand-values ln))
+            (c/op-error op (str "expects loop bounds and steps to be defined outside of the taskloop.context region or by "
+                                "pure, regionless operations that do not depend on block arguments"))))))
     (c/op-error op "expected a TaskloopWrapperOp directly nested in the region")))
 
 (defn- ordered-parent
@@ -1144,7 +1228,7 @@
             (c/op-error op (str "omp.iterated element type (" (quoted (first elt)) ") does not match omp.yield operand type (" (quoted yt) ")")))))))
 
 (defn- critical-symbol-uses
-  ;; CriticalOp::verifySymbolUses (SymbolTable's verification runs it after the table's ops verify; here at the op)
+  ;; CriticalOp::verifySymbolUses (SymbolTable's verification runs it after the table's ops verify: :verify-symbol-uses)
   [op]
   (when-let [n (c/get-attr op "name")]
     (when (and (known?) (not= "omp.critical.declare" (some-> (lookup-symbol op n) asm/op-name)))
@@ -1209,7 +1293,7 @@
    "omp.workdistribute" [workdistribute-verify nil]
    "omp.declare_simd" [declare-simd-verify nil]
    "omp.iterator" [iterator-verify nil]
-   "omp.critical" [nil critical-symbol-uses]
+   "omp.critical" [nil nil]
    "omp.new_cli" [new-cli-verify nil]
    "omp.tile" [tile-verify nil]
    "omp.fuse" [fuse-verify nil]})
@@ -1225,10 +1309,13 @@
                                                (when (and (= "omp.loop_nest" nm) (known?) (not (loop-wrapper? (parent-op op))))
                                                  (c/op-error op "expects parent op to be a loop wrapper"))))})))
 
-;; every other omp op: :verify (ODS's checks first, c/with-ods-verify; an op written through an alias skips the rest,
-;; DECISION 633-E1-9) and :verify-regions
+;; every other omp op: :verify (ODS's checks first, c/with-ods-verify; an op written through an alias verified as its copy
+;; with the section's aliases applied, DECISION 633-E1-19) and :verify-regions
 (doseq [[nm _] (:op-index (asm/ods))
         :when (and (.startsWith ^String nm "omp.") (not (contains? own-verifiers nm)))
         :let [[pre post] (get verifiers nm)]]
   (asm/register-op! nm {:verify (c/with-ods-verify (fn [op] (or (pre-traits op) (when pre (pre op)))))
-                        :verify-regions (fn [op] (when-not (c/written-through-alias? op) (or (region-traits op) (when post (post op)))))}))
+                        :verify-regions (fn [op] (c/run-resolved (fn [op] (or (region-traits op) (when post (post op)))) op))}))
+
+;; CriticalOp::verifySymbolUses: SymbolUserOpInterface's, which the SymbolTable's verifier runs after the table's ops
+(asm/register-op! "omp.critical" {:verify-symbol-uses (fn [op] (c/run-resolved critical-symbol-uses op))})

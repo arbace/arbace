@@ -10,7 +10,8 @@
   verifier-scan: every section of the core tier (.tmp/repr-mlir/lists/core-tier.tsv, bin/repr-mlir corpus's) read and judged
   whole by asm/verify-failure (the registrations' :verify and :verify-regions in MLIR's order, the section's forms bound)
   against its `expected-error` texts: a section that expects errors :match (the first failure is one of them), :other (a
-  failure that is none of them), :none (no failure; its dialect the op on the expected error's line), :unread; a section that
+  failure that is none of them; a section whose RUN line expects the failure through FileCheck, its CHECK texts), :none (no
+  failure; its dialect the op on the expected error's line), :unread; a section that
   expects none :ok or :false (a false positive). Per dialect: the sections' counts, a valid section counted under each dialect
   whose ops it holds. Arguments: dialect names (only the sections that name one of their ops), `--load FILE` (a file loaded
   first: a verifier being written)."
@@ -80,14 +81,27 @@
 (defn- msg-dialect "The dialect of the op a diagnostic names (`'tensor.extract' op ...`), nil when none." [^String v]
   (when v (when-let [[_ n] (re-find #"'([a-z_][a-z0-9_]*\.[A-Za-z0-9_.]+)' op" v)] (dialect-of n))))
 
+(defn- re-expectation
+  "An `expected-error-re` text as a pattern (mlir/lib/IR/Diagnostics.cpp, ExpectedDiag::computeRegex): its `{{...}}` parts
+  regular expressions, the rest literal; one that is no valid pattern (IR/diagnostic-handler-verify-regex.mlir's own
+  error cases) its text."
+  [^String txt]
+  (try (re-pattern (apply str (map (fn [[_ lit rx]] (if rx (str "(?:" rx ")") (java.util.regex.Pattern/quote lit)))
+                                   (re-seq #"([^{]+|\{(?!\{))|\{\{(.*?)\}\}" txt))))
+       (catch Exception _ txt)))
+
 (defn- expectations
-  "The section's expected errors: [[line-index text] ...], the line the directive points to (@+N, @-N, @above, @below or its
-  own)."
+  "The section's expected errors: [[line text] ...], the line the directive points to (@+N, @-N, @above, @below or its
+  own); an `expected-error-re`'s text a pattern."
   [^String s]
   (let [lines (vec (str/split-lines s))]
     (vec (for [[i l] (map-indexed vector lines)
-               [_ at txt] (re-seq #"expected-error\s*(@[^\s{]*)?\s*\{\{(.*?)\}\}" l)
-               :let [t (cond (nil? at) i
+               [_ re? at txt] (concat (map #(vec (cons (first %) (cons nil (rest %))))
+                                           (re-seq #"expected-error\s*(@[^\s{]*)?\s*\{\{(.*?)\}\}" l))
+                                      (map (fn [[a b c]] [a true b c])
+                                           (re-seq #"expected-error-re\s*(@[^\s{]*)?\s*\{\{(.*)\}\}" l)))
+               :let [txt (if re? (re-expectation txt) txt)
+                     t (cond (nil? at) i
                              (= "@above" at) (dec i)
                              (= "@below" at) (inc i)
                              (re-matches #"@[+-][0-9]+" at) (+ i (Long/parseLong (str/replace (subs at 1) "+" "")))
@@ -101,12 +115,14 @@
   "{:verdict V :v MSG :dialects #{...}} of the section text `s` of the file text `txt`."
   [^String txt ^String s]
   (let [r (try (m/read-section s) (catch Throwable e {:error (str e)}))
-        exps (expectations s)
+        exps (let [e (expectations s)]
+               ;; a section that expects its error through FileCheck (`not mlir-opt ...`): its CHECK lines' texts
+               (if (seq e) e (vec (for [[_ t] (re-seq #"(?m)//\s*CHECK(?:-NEXT)?:\s*(.*\S)" s)] ["" t]))))
         expects (m/expects-errors? txt s)]
     (if-let [fs (:forms r)]
       (let [v (try (asm/verify-failure fs) (catch Throwable e (str "THREW " e)))
             dias (set (keep #(dialect-of (asm/op-name %)) (walk-ops fs)))
-            hit (and (string? v) (some (fn [[_ t]] (.contains ^String v ^String t)) exps))]
+            hit (and (string? v) (some (fn [[_ t]] (if (string? t) (.contains ^String v ^String t) (re-find t v))) exps))]
         {:verdict (cond (and expects hit) :match (and expects v) :other expects :none v :false :else :ok)
          :v v :dialects dias
          :dialect (or (msg-dialect v) (some (fn [[l _]] (line-dialect l)) exps))
@@ -135,7 +151,7 @@
               :unread-valid (bump "?" :unread-valid))
             (when (contains? #{:other :none :false} verdict)
               (.add out (str id "\t" (name verdict) "\t" (or (if (= :false verdict) (msg-dialect v) dialect) "?") "\t" v
-                             "\t" (pr-str (vec (take 2 expected))))))))))
+                             "\t" (pr-str (mapv str (take 2 expected))))))))))
     (doseq [l out] (println l))
     (println "verifier-scan: per dialect (match, other, none, false, valid-ok, unread)")
     (doseq [[d m] stats
@@ -160,7 +176,8 @@
   "A group's cases file, {:cases [[label TEXT :section MSG-or-nil] ...] :controls [{:id :mode :subject ...} ...]}: each case's
   section judged whole by asm/verify-failure (nil when MSG is nil, else a message containing MSG); each control must differ:
   :verify (the subject's section judged against the reference's expectation), :mute-verify (the subject judged with the op
-  :op's ported verifier taken away, its :verify ODS's checks alone and no :verify-regions: the port is what catches it).
+  :op's ported verifier taken away, its :verify ODS's checks alone and no :verify-regions nor :verify-symbol-uses: the port
+  is what catches it).
   `ok` is called (ok label good? detail)."
   [file ok]
   (let [{:keys [cases controls]} (binding [*read-eval* false] (read-string (slurp file)))
@@ -176,7 +193,7 @@
                             (if (expected? (section-verify st) rmsg) :same :differs))
                   :mute-verify (let [^java.util.Map reg asm/op-registry orig (.get reg op)]
                                  (try (.put reg op (-> orig (assoc :verify (arbace.repr.mlir.ops.common/with-ods-verify nil))
-                                                       (dissoc :verify-regions)))
+                                                       (dissoc :verify-regions :verify-symbol-uses)))
                                       (if (expected? (section-verify st) smsg) :same :differs)
                                       (finally (.put reg op orig)))))
                 (catch Exception e (str "threw: " (.getMessage e))))]

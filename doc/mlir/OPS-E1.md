@@ -394,6 +394,56 @@ print-check's rows in E1's dialects that still fail stop at other tracks' work: 
 `memref.distinct_objects`' `inferReturnTypes` (`Dialect/MemRef/ops.mlir`): D's engine; the test transform extension's ops
 absent from `mlir/ods.edn` (`Dialect/Transform/test-dialect-injection.mlir` and the two `include/` files): H's.
 
+## E1e: the core's hand verifiers (ML6, 2026-12-08)
+
+On `mlir2-E1-ops` after `mlir2-1208` at `d7173be60`. The task: MLIR-SURVEY.md's ML6 hand verifiers of the core tier's dialects,
+each ported from the pin with the pinned `invalid*.mlir` sections as cases.
+
+**The frame** (`a9b0d2354`):
+- `bin/repr-mlir verifier-census [--record]` (`make mlir-verifier-census`; `test/mlir/verifiers.ae`): every op of the core
+  tier's 16 dialects whose ODS record has `hasVerifier` or `hasRegionVerifier` (`mlir/ods.edn`'s `:flags`), with the C++ its
+  registration ports (`:verify-cpp`, `:verify-by`, which `arbace.repr.mlir.ops.verify-util/port!` sets) or a port outside the
+  registry (`builtin.module`'s `ModuleOp::verify`, M's `arbace.mlir.verify`); `test/mlir/verifier-census.edn` holds the record,
+  a plain run compares (exit 1 on a difference).
+- `bin/repr-mlir verifier-scan [DIALECT...] [--load FILE]` (`make mlir-verifier-scan`): every section of the core tier
+  (`.tmp/repr-mlir/lists/core-tier.tsv`, 9,343) read and judged whole by `asm/verify-failure` (the registrations' `:verify` and
+  `:verify-regions` in IR/Verifier.cpp's order, the section's forms bound) against its `expected-error` texts: `match`, `other`
+  (a failure none of them contains), `none`, and for a section that expects no error `false` (a false positive: exit 1) or
+  `valid-ok`, per dialect (the expected error's op's dialect; a valid section under each dialect it holds). About 50 s, peak
+  1.4 GB.
+- `bin/repr-mlir verifier-cases FILE... [--load FILE]`: a group's cases and controls, `test/mlir/ops-e1e/GROUP.edn` (`ops-test`
+  runs every such file): each case a whole section judged by `asm/verify-failure` (nil or a message containing the expected
+  text); the controls `:verify` (a case judged against another's expectation) and `:mute-verify` (a case judged with the op's
+  port taken away: ODS's checks alone), each of which must fail.
+- `arbace.repr.mlir.ops.verify-util` (`ops/verify_util.ae`): the section's context moved out of `omp-verify` (parents,
+  defining ops, users, block arguments, symbols, operand groups), `port!` (a registration's `:verify` composed after the one
+  there, `:verify-regions` likewise, ODS's checks first, an alias-written op skipped, `:verify-cpp` cited) and the shaped
+  types' queries.
+- `FunctionOpInterface`'s "type of entry block argument" message quotes its types as the pin's diagnostic prints them
+  (`Dialect/LLVMIR/func.mlir#6` was `other`, now `match`).
+
+**The census before E1e:** 160 ops, 7 ported (E1's `vector.transfer_read`, `transfer_write`, `outerproduct`, `mask` (part),
+`memref.dma_start`, `llvm.mlir.global` (part); M's `builtin.module`). By dialect (ported of total): affine 0/16, arith 0/10,
+bufferization 0/3, builtin 1/2, cf 0/1, complex 0/2, func 0/1, linalg 0/16, llvm 1/37, memref 1/19, scf 0/10, tensor 0/15,
+vector 4/28. The survey's 148 (§4, §14) counts the C++ definitions otherwise; the census counts ODS's flags (156 `hasVerifier`,
+10 `hasRegionVerifier`, 6 ops with both), DECISION 633-E1-17.
+
+**The scan before E1e** (13:09:30Z to 13:10:18Z, peak 1.41 GB): 74 match, 4 other, 2,095 none, 0 false over the core tier; of
+the core dialects: vector 37 match / 190 none, memref 13 / 132, tensor 0 / 76, linalg 0 / 191, affine 0 / 69, scf 0 / 68,
+arith 0 / 154, llvm 9 / 301 / 1 other, func 4 / 43 / 3 other, bufferization 0 / 25, cf 0 / 7, complex 0 / 4, builtin 0 / 3.
+Many `none` rows are ODS constraints (K's predicate table and M's verifier, not run by `asm/verify-failure`), parser errors
+and, for llvm, the LLVM IR translation's.
+
+**E1d's Left items** (`ops/omp_verify.ae`): `ComposableOpInterface::verifyImpl`'s two dominance checks of a combined op, over
+the region's blocks and their terminators' successors (`Block::isReachable` from the nested op's block's successors; dominance
+as "every path from the entry to an exit block passes the nested op's block"), and `TaskloopContextOp::verifyRegions`' bounds
+(`isValidBoundValue`: a value defined outside the region, else a regionless pure op with valid operands; `isPure` from the
+op's ODS traits, `ConditionallySpeculatable` with `AlwaysSpeculatableImplTrait` and `NoMemoryEffect` or
+`RecursiveMemoryEffects`; an op whose purity rests on its C++ (`getSpeculatability`, `getEffects`) taken as pure, so that no
+valid op fails, DECISION 633-E1-18). The omp sections' scan: 317 to 320 matched (`invalid-interface.mlir#5`, `#6`,
+`invalid.mlir#303`), the 382 valid sections still verify; `test/mlir/ops-e1e/omp.edn`: 8 cases (the three pinned sections,
+five valid or invalid edits of them), 5 controls.
+
 ## 23.1.7 against the pin
 
 None found. The VM's LLVM 23.1.7 (`/usr/lib/llvm23`) has no MLIR (no `mlir-opt`, no headers, no library), so no oracle run was
