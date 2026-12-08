@@ -220,6 +220,20 @@ reader-diverges, 2 verifier-self-test; the 268 as above. K's check re-recorded t
 12 → 10; A unchanged, 0 false positives), and the preds cases (the pool follows read-results.edn's re-record at E1d: 150 leaves
 take other values, none names an undefined alias; `preds test` at its record).
 
+On `mlir2-1208` ec0f2933c (D4, the format engine's last refusals, merged at `aa8eecd84`; recorded at `f2eb33647`, the plain run on
+it): expects 928 pass (10 with an op the ODS half refused), 949 fail, 144 refused, 9 custom, 693 left; the structural sections
+185, all pass; valid 4,703 pass, 0 fail, 4 custom (514); 341 s, 2.21 GB (record); 462 s, 2.16 GB (plain: ok, the 9 controls failing). D4 reads 19 more sections: 10 pass
+(`IR/token-type.mlir#3`, `#5`, `#6`, `#10`, `#11`, `Dialect/Affine/affine-loop-invariant-code-motion.mlir#28`,
+`Dialect/Affine/scalrep.mlir#0`, `Dialect/LLVMIR/canonicalize.mlir#35`, `Dialect/LLVMIR/roundtrip.mlir#0`,
+`Dialect/MemRef/ops.mlir#0`), 9 are `:refused` (`IR/test-op-property-predicates.mlir#2`-`#10`: K's predicates of
+`test.op_with_property_predicates`, out of tier). The token sections needed the traits OpDefinitionsGen derives from a statically
+token operand or result (OpDefinitionsGen.cpp:4167-4178, TokenConsumerTrait and TokenProducerTrait; not in the ODS table's
+traits), now in the verifier's trait lookup (`24c368d69`; `IR/token-type.mlir#5` was a structural section failing). D4
+also gives K's `verify-inherent-attrs` the attr-dict's place for a declarative op (K's check: no wrong-line, A 239 match, re-recorded
+at `630fa8294`); the check keeps 633-M12 for an attribute written in a structured op's first dictionary. The preds cases do not
+move there, and `preds test` holds. The classes: 756 not-ported, 693 left-to-passes, 178 op-verifier, 144 ods-refused, 13
+custom-not-ported, 10 ods-invariants, 3 reader-diverges, 2 verifier-self-test; the 268 as above.
+
 K's check on the merged tree (re-recorded at `3cb1dbbb9`; 88 s, 1.57 GB): A 236 match, 67 refused, 15 unread, 2 wrong-line;
 false positives 0; its control failing; against the head's record the move of `37106678e` again (C/none 1,441 → 1,439, N/clean
 58 → 60: `IR/diagnostic-handler-verify-regex.mlir#0`, `#1` under diag's matcher). K's preds picker (`find-cases`) takes a value
@@ -359,15 +373,22 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
 
 ## What is left
 
-- K's refusals (135 sections of `:ods-refused` at 5ef230404): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
+- K's refusals (144 sections of `:ods-refused` at ec0f2933c): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
   transform, gpu, xevm, rocdl), K's to extend (633-K10); the predicates' helpers that emit their own errors
   (`Dialect/Bufferization/invalid.mlir#18`-`#23`: `verifyCompatibleBufferType`'s `shapes do not match`, BufferizationDialect.cpp:42-60).
 - A type's generated verifier (`IR/test-verifiers-type.mlir#6`, `#9`, `#12`, F's) and an interface's verifier with ODS's words
   (`Dialect/Linalg/invalid.mlir#24`, IndexingMapOpInterface.cpp:39).
-- The dialects' own `verify()`s and `verifyRegions()`s (178 sections of `:op-verifier`): the ports' `:verify` registrations.
+- The dialects' own `verify()`s and `verifyRegions()`s (178 sections of `:op-verifier`): the ports' registrations. The verifier
+  runs a port's `:verify` at the op's entry (`run-port`); E1e (`mlir2-1208` 9862acad8, not merged here) ports 160 of the 160 core
+  ops' and asks (board, 13:48:46Z) for `:verify` with `asm/*verify-forms*` bound to the section's forms, `:verify-regions` at the
+  op's exit after its regions' ops, and `:verify-symbol-uses` after the module's ops: the next step, with the record re-recorded
+  after it.
+- 633-M12 against D4's `verify-inherent-attrs` (board, 13:08:38Z: "take :at from the result as it is"): the two agree on a
+  declarative op's dictionary and on a structured op's attribute read after its dictionary; for an attribute written in a
+  structured op's first dictionary MLIR reports at attrsLoc (LinalgOps.cpp:326), where 633-M12 puts it and K's puts the op.
 - The reader's divergences (3 `:reader-diverges` after D3, the Linalg port's second diagnostic): `Dialect/Linalg/elementwise/invalid.mlir#4`,
   `#5` (`custom op 'linalg.elementwise' unable to parse elemwise op` after the region's error: `:mlir/more`) and
   `Dialect/Linalg/invalid.mlir#181` (the warning at an unknown place before `Cannot build binary Linalg operation`).
 - The asm result names in `block with no terminator, has OP` (DECISION 633-M5).
-- The custom ops the reader has no port of (32 sections `:custom` after D3); a pass or translation section's diagnostics (693
+- The custom ops the reader has no port of (13 sections `:custom` after D4); a pass or translation section's diagnostics (693
   `:left` at 5ef230404, ML7).
