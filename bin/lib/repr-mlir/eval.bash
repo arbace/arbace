@@ -54,7 +54,8 @@ mliri_eval() {
   [ -n "$keep" ] || rm -rf "$work"
   mkdir -p "$work/gen" "$work/out" "$work/rt"
   grep -v '^#' "$list" | sed '/^$/d' > "$work/files.list"
-  arbace_tool -m arbace.mlir.mliri prepare "$work/files.list" "$mlir_test" "$work" "$eval_controls"
+  # from the checkout's root: mlir/linalg-named-ops.edn and mliri's own tests (`@PATH`) are paths in it
+  (cd "$root" && arbace_tool -m arbace.mlir.mliri prepare "$work/files.list" "$mlir_test" "$work" "$eval_controls")
   # the driver: each module printed back, each run run (stdout, stderr, the exit status), under a CPU and wall limit each
   while IFS=$'\t' read -r name _; do
     "$mliri_exe" print "$work/gen/$name.mlir" > "$work/rt/$name.mlir" 2> "$work/rt/$name.err" || rm -f "$work/rt/$name.mlir"
@@ -75,7 +76,7 @@ mliri_eval() {
     timeout "${MLIRI_TIMEOUT:-60}" "$mliri_exe" run $args "$work/gen/$name.mlir" > "$b.out" 2> "$b.err" || rc=$?
     echo "$rc" > "$b.code"
   done < "$work/runs.tsv"
-  arbace_tool -m arbace.mlir.mliri judge "$work" "$mlir_test" "$eval_results" "$eval_beside" "$eval_classes" "$eval_controls" "$record"
+  (cd "$root" && arbace_tool -m arbace.mlir.mliri judge "$work" "$mlir_test" "$eval_results" "$eval_beside" "$eval_classes" "$eval_controls" "$record")
 }
 
 eval_record= eval_list=$eval_files eval_keep=
