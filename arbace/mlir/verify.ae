@@ -444,22 +444,73 @@
   [c r stage]
   (.add ^ArrayList (:refusals c) (assoc (select-keys r [:refused :why :op]) :stage stage)))
 
+(defn- dict-keys-at
+  "The top-level names of the attribute dictionary written at offset `at` of `s` (after blanks and an `attributes` keyword:
+  attr-dict-with-keyword), as a set; nil when no `{` is there."
+  [^String s at]
+  (when (and s (number? at) (< (long at) (.length s)))
+    (let [n (.length s)
+          blank (fn [^long i] (loop [i i] (if (and (< i n) (Character/isWhitespace (.charAt s (int i)))) (recur (inc i)) i)))
+          i0 (long (blank (long at)))
+          i0 (long (if (.startsWith s "attributes" (int i0)) (blank (+ i0 10)) i0))]
+      (when (and (< i0 n) (= \{ (.charAt s (int i0))))
+        (loop [i (inc i0) depth 1 key? true ks #{}]
+          (if (or (>= i n) (zero? depth))
+            ks
+            (let [ch (.charAt s (int i))
+                  nx (when (< (inc i) n) (.charAt s (int (inc i))))]
+              (cond
+                (= ch \")
+                (let [j (long (loop [j (inc i)]
+                                (cond (>= j n) j
+                                      (= \\ (.charAt s (int j))) (recur (+ j 2))
+                                      (= \" (.charAt s (int j))) (inc j)
+                                      :else (recur (inc j)))))]
+                  (recur j depth false (if (and key? (= depth 1)) (conj ks (subs s (int (inc i)) (int (max (inc i) (dec j))))) ks)))
+                (and key? (= depth 1) (or (Character/isLetter ch) (= ch \_)))
+                (let [j (long (loop [j i]
+                                (if (and (< j n) (let [c (.charAt s (int j))] (or (Character/isLetterOrDigit c) (= c \_) (= c \$) (= c \.))))
+                                  (recur (inc j)) j)))]
+                  (recur j depth false (conj ks (subs s (int i) (int j)))))
+                (and (= ch \-) (= nx \>)) (recur (+ i 2) depth key? ks)
+                (and (= ch \>) (= nx \=)) (recur (+ i 2) depth key? ks)
+                (#{\{ \[ \( \<} ch) (recur (inc i) (inc depth) false ks)
+                (#{\} \] \) \>} ch) (recur (inc i) (dec depth) false ks)
+                (and (= ch \,) (= depth 1)) (recur (inc i) depth true ks)
+                :else (recur (inc i) depth key? ks)))))))))
+
+(defn inherent-attrs-place
+  "Where MLIR reports a parse-time verifyInherentAttrs failure `r` (track K's verify-inherent-attrs) of the op `form` read from
+  `text`: {:at AT}, or nil when MLIR's parse makes no such check on that attribute. A generic op's at its name (Parser.cpp:1592's
+  srcLocation, K's :at); a custom parser's at the dictionary it reads (OpFormatGen.cpp:1631's `loc`, LinalgOps.cpp:274's
+  attrsLoc: the reader's :mlir/attr-dict, 633-K9) when the failing attribute is written in that dictionary: the parse checks
+  `result.attributes` as it stands there, so an attribute a hand-written parser reads after it (parseDstStyleOp's
+  `dimensions`, `permutation`, LinalgOps.cpp:1490-1513) is the op verifier's, at the op, once the parse is done (DECISION
+  633-M12). A message that names no attribute keeps the dictionary's place."
+  [^String text form r]
+  (if-let [ad (:mlir/attr-dict (meta form))]
+    (let [nm (second (re-find #"attribute '([^']+)' failed to satisfy constraint" (str (:message r))))]
+      (when (or (nil? nm) (contains? (dict-keys-at text ad) nm))
+        {:at ad}))
+    {:at (:at r)}))
+
 (defn- parse-time-ods!
   "The parse-time ODS checks of an op once its parser made it (track K's arbace.mlir.verify-ods), in MLIR's order:
   verifyInherentAttrs on the dictionary the parse checks (verify-inherent-attrs: a custom parser's as it reads its
   attr-dict, Parser.cpp:1592's for a generic op), a declarative format's type resolution (verify-format-types, the
   generated parser's end), setPropertiesFromAttr on a `<{...}>` once the op is made (verify-properties-conversion,
   Parser.cpp:1604 and parseCustomOperation's); the first failure ends
-  the parse at the op's name, verifyInherentAttrs' at the dictionary a custom parser read (OpFormatGen.cpp:1631's `loc`,
-  getCurrentLocation before parseOptionalAttrDict: the reader's :mlir/attr-dict, 633-K9; a generic op's at its name,
-  Parser.cpp:1592's srcLocation); a refusal recorded and passed."
+  the parse at the op's name, verifyInherentAttrs' where inherent-attrs-place puts it (the dictionary a custom parser read,
+  when the attribute is written there; a generic op's name); a refusal recorded and passed."
   [c form]
   (let [al (force (:ods-aliases c))]
     (doseq [f [vo/verify-inherent-attrs vo/verify-format-types vo/verify-properties-conversion]]
       (let [r (f form al)]
         (cond (nil? r) nil
               (:refused r) (refused! c r :parse)
-              :else (let [at (or (when (identical? f vo/verify-inherent-attrs) (:mlir/attr-dict (meta form))) (:at r))]
+              :else (when-let [{:keys [at]} (if (identical? f vo/verify-inherent-attrs)
+                                              (inherent-attrs-place (:text c) form r)
+                                              {:at (:at r)})]
                       (perror! c (pos-loc c at) (:message r))))))))
 
 (def ^:private late-resolving-parsers
