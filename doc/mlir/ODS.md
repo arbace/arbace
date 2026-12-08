@@ -212,7 +212,13 @@ This section holds every constraint the other sections name, and every named `Co
   - type: `:cpp-type`, `:builder-call`, `:base-type`, `:segment-attr-name`;
   - attr: `:storage-type`, `:return-type`, `:convert-from-storage`, `:const-builder-call`, `:default-value`, `:optional`,
     `:value-type`, `:base-attr`;
-  - prop: `:storage-type`, `:interface-type`, `:default-value`, `:base-property`.
+  - prop: `:storage-type`, `:interface-type`, `:default-value`, `:base-property`; since queue 633's D2 (2026-12-08, the format
+    engine's properties, doc/mlir/FORMAT.md) also its code, as the record holds it: `:storage-default`
+    (`storageTypeValueOverride`), `:parser`, `:optional-parser`, `:printer`, `:convert-to-attribute`,
+    `:convert-from-attribute`; the EnumProp family's parameters (EnumAttr.td): `:enum` (the EnumInfo's name), `:mnemonic`
+    (NamedEnumProp's), `:attr-form` and `:store-in-custom-attribute` (EnumPropWithAttrForm's); and `:classes`, the record's
+    TableGen classes in Record::getSuperClasses's order, each once (`_cls_UnitProp`, `IntProp`, `EnumProp`,
+    `NamedEnumPropWithAttrForm`, ...): the family the engine interprets, OpFormatGen's isUnit among them.
 
 The predicate as data (`Predicate.cpp`'s classes):
 

@@ -18,6 +18,9 @@ own texts.
 | `printer-plan`, `gen-printer`, `print-instr` | OperationFormat::genPrinter: `shouldEmitSpaceBefore` and `lastWasPunctuation` decided once per format, as the generator decides them (an optional group's then-elements, then its else-elements), the elided attributes (defaults equal, unit anchors, the segment sizes), `printStrippedAttrOrType` (an alias stays the alias; a value of the class its registered stripped printer's text, else its text less `#dialect.mnemonic` or less `#dialect<mnemonic`/`>`), `printOptionalAttrDict` |
 | `symbolize`, `stringify` | `tools/mlir-tblgen/EnumsGen.cpp`: the strToSym and symToStr functions (bit enums with their separator, groups printed first when `printBitEnumPrimaryGroups`, the all-bits-unset case) |
 | `populate-defaults`, `default-text` | `tools/mlir-tblgen/OpDefinitionsGen.cpp`'s genPopulateDefaultAttributes (`Operation::create`, `lib/IR/Operation.cpp:70`): a non-optional DefaultValuedAttr the text left out takes its default, its constant builder evaluated for the shapes the table uses (integer, float, bool, string, unit, array, enum by its def's format, an attribute without parameters such as `#ub.poison`); a default the engine cannot evaluate refuses the op |
+| `props.ae` (queue 633, D2) | `include/mlir/IR/Properties.td` (Property, UnitProp, BoolProp, IntProp, StringProp, DefaultValuedProp, ConfinedProp), `include/mlir/IR/EnumAttr.td` (EnumProp, EnumPropWithAttrForm, NamedEnumProp, NamedEnumPropWithAttrForm), `include/mlir/IR/ODSSupport.h` and `lib/IR/ODSSupport.cpp` (convertFromAttribute/convertToAttribute's overloads), `tools/mlir-tblgen/EnumsGen.cpp` (the enums' FieldParser and its `std::optional` variant), `lib/AsmParser/AsmParserImpl.h` (parseOptionalIntegerAndCheck) |
+| the property elements of `format.ae` | `tools/mlir-tblgen/OpFormatGen.cpp`: genPropertyParser (:1213), the elided unit anchor (:1452, :877), the oilist's unit properties, genNonDefaultValueCheck on properties (:1987-2030), genPropDictPrinter (:2031), `setPropertiesFromParsedAttr` (:1284: the prop-dict's properties, then its attributes, then `unknown key` from OpState::parseProperties); `tools/mlir-tblgen/OpDefinitionsGen.cpp`'s getPropertiesAsAttr, initProperties and setPropertiesFromAttr (every property in the forms, a missing one at its storage's initial value) |
+| `ops/infer.ae` (queue 633, D2) | `lib/Dialect/Vector/IR/VectorOps.cpp:3341` (ShuffleOp::inferReturnTypes), `lib/Dialect/Bufferization/IR/BufferizationOps.cpp:923` (DeallocOp::inferReturnTypes) |
 | `asm.ae` (the framework) | `lib/AsmParser/Parser.cpp` (`parseCustomOperation`, `parseCustomOperationName`, `parseSSAUse`, `parseFloatFromLiteral`, CustomOpAsmParser), `AsmParserImpl.h`, `AffineParser.cpp`, `include/mlir/IR/OpImplementation.h`, `lib/IR/AsmPrinter.cpp` (OperationPrinter: regions, blocks, `shouldAlwaysPrintBlockHeader`, `printCustomOrGenericOp`, `printFunctionalType`, `verifyOpAndAdjustFlags`), `include/mlir/IR/OpDefinition.h` (`printOpName`) |
 
 ## How a section is read and printed
@@ -37,7 +40,9 @@ own texts.
 - **The forms.** A custom op reads to the same `(op ...)` form its generic text gives (MLS4 (a)): ODS's attributes in `:props`, the
   others in `:attrs`, the defaults populated, enums stored as their attribute (an I64EnumAttr `1 : i64`, an EnumAttr
   `#arith.fastmath<none>`). Metadata, which equality ignores: `:mlir/form` (`:custom`, `:implicit` for a built terminator) and
-  `:mlir/at` (the name token's section offset) on op forms, `:mlir/at` on SSA symbols.
+  `:mlir/at` (the name token's section offset) on op forms, `:mlir/at` on SSA symbols. Every ODS property is in `:props` as
+  getPropertiesAsAttr gives it (one the text left out at its storage's initial value), and since D2 a registered op read generic
+  holds the same defaults (DECISION 633-D4; `:mlir/populated` names the keys the read added).
 - **Mode :full** prints each op as it was written: custom from its form through its printer, generic generically, a built op never.
   How each op was written is the layer's `:ops` string in pre-order (c, g, i); since `d931fd6ef` the printer looks it up by the op
   itself (its pre-order index, by identity), whatever order a printer visits the ops in.
@@ -64,20 +69,70 @@ is empty still gets its space, so `tensor.from_elements : tensor<0xindex>` print
 spaces, as mlir-tblgen's code prints it (`_odsPrinter << ' '; _odsPrinter << getElements();`); the test's CHECK line matches either,
 FileCheck folding horizontal whitespace (test/mlir/format-cases.edn's `from-elements-empty`).
 
+## Properties (queue 633, D2): as built
+
+**The table.** `arbace/mlir/ods.ae` records, for each property constraint of `mlir/ods.edn` (`:kind :prop`), the Property
+record's code as TableGen resolves it: `:parser`, `:optional-parser`, `:printer`, `:convert-to-attribute`,
+`:convert-from-attribute`, `:storage-type`, `:interface-type`, `:default-value`, `:storage-default` (storageTypeValueOverride),
+`:base-property`, the enum's `:enum`, `:mnemonic` and `:attr-form` (EnumProp and its kin), `:store-in-custom-attribute`, and
+`:classes`, the record's TableGen superclasses (doc/mlir/ODS.md). `bin/repr-mlir ods gen`, `ods check` and `ods oracle` agree byte
+for byte with the table regenerated on the branch.
+
+**The families** (`arbace.repr.mlir.props`). A property is interpreted only when its code is its family's own, text for text
+(whitespace aside), so nothing is guessed from a name: UnitProp (`unit`/`unit_absent`; its attribute a UnitAttr when true, a
+BoolAttr `false` when false), BoolProp (an integer read through parseInteger, `true`/`false` too; printed `true`/`false`; a BoolAttr),
+IntProp of ODSSupport's four storages (`int64_t`, `int32_t`, `int8_t`, `uint8_t`: parseOptionalIntegerAndCheck's range,
+`integer value too large`; an IntegerAttr of the width), StringProp (parseOptionalString, printString; a StringAttr), EnumProp and
+EnumPropWithAttrForm (EnumsGen's FieldParser, its `std::optional` variant for an optional parse, their messages with the allowed
+keywords; the attribute an IntegerAttr of the enum's width, `static_cast` of the underlying type), NamedEnumProp and
+NamedEnumPropWithAttrForm (`mnemonic<...>`), and DefaultValuedProp and ConfinedProp of them (which copy their base's code; the
+default evaluated by the family's own literal rules). An ArrayProp, an OptionalProp, a property with code of its own, a
+storageTypeValueOverride or a default the family cannot read is refused by name.
+
+**The engine.** A property variable parses with genPropertyParser's code (the property's parser, then `invalid value for property
+NAME, expected SUMMARY` when it fails) and prints with the property's printer; an optional group anchored on a property, or
+starting with one, takes the property's optional parser (only when the property has a default and an optional parser, as
+OpFormatGen requires); a UnitProp anchor that is not the group's first element is elided and set to true when the group is
+taken (OpFormatGen.cpp:1452); an oilist clause's unit property likewise; genNonDefaultValueCheck compares a property with its
+default value. `prop-dict` reads a dictionary of the properties the format does not print, then the attributes, and fails on a
+key neither names (`invalid properties {...} for op NAME: unknown key '"KEY"' when parsing properties dictionary`, at the op, as
+OpState::parseProperties says); its print lists the properties not printed elsewhere and not at their default. `attr-dict` holds
+no pure property. The forms hold every property (getPropertiesAsAttr), a property the text left out at its storage's initial
+value (initProperties: the default value, else the value-initialized storage), so a custom text and its generic print read to
+the same forms: `llvm.getelementptr inbounds|nuw %p[1]` holds `noWrapFlags = 7 : i32`, `llvm.add %a, %b overflow<nsw, nuw>`
+`overflowFlags = 3 : i32`, affine.linearize_index without `disjoint` `disjoint = false`.
+
+**The canonical judge** compares properties as read (DECISION 633-D3, withdrawn).
+
+**Operation::setAttrs.** An inherent attribute written in the attribute dictionary goes to the properties over what the parser
+set (setInherentAttr), with no duplicate error (MLIR checks the attributes alone, Parser.cpp:1659); the segment sizes'
+setInherentAttr ignores an array of another length than the properties', so `omp.target ... {operandSegmentSizes = array<i32:
+0,0,3,0,0,0,0,0,0,0,0,0,0,0>}` (14 sizes of 15, Dialect/OpenMP/ops.mlir:2417) keeps the computed sizes (cases
+`segment-sizes-other-length`, `segment-sizes-same-length`).
+
+**inferReturnTypes.** `ops/infer.ae` ports ShuffleOp::inferReturnTypes (the mask's length, at least 1, then v1's trailing
+dimensions, its element type; `expected vector type` when v1 is not a vector) and DeallocOp::inferReturnTypes (an `i1` per
+retained memref, the third operand segment); a v1 given by a type alias is refused.
+
 ## What the engine refuses (each a `custom format: OP: DETAIL` row, never a guess)
 
-- **ODS properties** (`the ODS properties NAME, ...`): `mlir/ods.edn` records a property's storage and default but not its `parser`,
-  `optionalParser`, `printer`, `convertToAttribute` and `convertFromAttribute` code, nor its TableGen class (UnitProp, EnumProp,
-  NamedEnumPropWithAttrForm, ...). The core tier's sections first blocked by one (the final merged measure): llvm.getelementptr 99
-  (GEPNoWrapFlagsProp, an EnumProp), affine.linearize_index 80 (UnitProp), llvm.add 46, llvm.sub 10, llvm.shl 5, llvm.mul 4,
-  llvm.trunc 3 (LLVM_IntegerOverflowFlagsProp, a NamedEnumPropWithAttrForm), the test dialect's property ops 23: 270 in all.
-- **C++ result inference** (`the result types (inferReturnTypes in C++)`): vector.shuffle 40, bufferization.dealloc 26; a port registers
-  it with `(format/register-infer-return-types! "OP" f)`.
-- **Defaults the engine cannot build** (`the default value of NAME`): llvm.intr.dbg.value/declare's `locationExpr` 6, llvm.inline_asm's
-  `tail_call_kind` 3, one `target_vector_bitwidth`. It builds integer, float, bool, string, unit, dense array, array, dictionary and
-  enum defaults, an attribute without parameters (`#ub.poison`), `static_cast<[u]intN_t>(V)`, `std::numeric_limits<unsigned>::max()`
-  and hexadecimal integers wrapped to the attribute's width (transform.apply_patterns' `max_iterations`, `-1 : i64`: 108 sections
-  once refused), and a string's `X::getOperationName()` by the op of that C++ class (transform.structured.pad's `copy_back_op`, 23).
+- **ODS properties** (`the ODS property NAME: ...`, `the prop-dict's ...`): since D2 (below, "Properties") the engine reads and
+  prints the families of Properties.td and EnumAttr.td whose code is the family's own; it refuses the rest, each by name:
+  OptionalProp (test.op_with_property_predicates 11), ArrayProp (test.with_properties 1), a property stored in its custom attribute,
+  a property whose code is its own, a prop-dict value whose convertFromAttribute fails (test.op_with_enum_prop_attr_form's
+  `#test<enum second>`, an EnumPropWithAttrForm's attribute form, 1): 13 sections in the measure with E1b merged (the 270 of before
+  are read).
+- **C++ result inference** (`the result types (inferReturnTypes in C++)`): vector.shuffle and bufferization.dealloc are ported
+  (`ops/infer.ae`, D2); left ptr.ptr_add 1 and memref.distinct_objects 1. A port registers it with
+  `(format/register-infer-return-types! "OP" f)`.
+- **Defaults the engine cannot build** (`the default value of NAME`): none left in the core tier. It builds integer, float, bool,
+  string, unit, dense array, array (BoolArrayAttr's too, D2), dictionary and enum defaults, an attribute without parameters
+  (`#ub.poison`), `static_cast<[u]intN_t>(V)`, `std::numeric_limits<unsigned>::max()` and hexadecimal integers wrapped to the
+  attribute's width (transform.apply_patterns' `max_iterations`, `-1 : i64`: 108 sections once refused), a string's
+  `X::getOperationName()` by the op of that C++ class (transform.structured.pad's `copy_back_op`, 23), and (D2) an AttrDef's
+  `X::get($_builder.getContext(), $0)` with one parameter, an enum's case (llvm.inline_asm's `TailCallKind::None`,
+  `#llvm.tailcallkind<none>`) or an empty ArrayRef (llvm.intr.dbg.value/declare's `locationExpr`, `#llvm.di_expression<>`), printed by
+  F's printer and read again: 28 sections.
 - **Buildable types and transformers in C++** the engine does not evaluate (`the buildable type ...`, `the transformer ...`): the
   token types (test.token.*, llvm.intr.coro.suspend), `!llvm.metadata`, x86's mask vector, a few element-type casts (about 10).
 - **Attribute and type classes with no parser registered** (`the attribute class C (dialect.mnemonic) has no parser registered`): an
@@ -111,6 +166,28 @@ transform ops come in); (c) the read drops such an attribute (not MLIR's memory:
 the print is MLIR's and stable (print, read, print gives the same text), and the difference is one MLIR makes itself. Its case and
 control: format-test's `load-nontemporal-default` (passes with it) and `_control/no-elision-load` (the equality without it fails).
 
+**DECISION 633-D3 (properties compared as their storage; withdrawn in D2).** The canonical judge compared each property as its
+storage (its attribute converted from and back, dropped at its storage's initial value), so that two attributes MLIR stores alike
+would agree. Once the generic read holds Operation::create's defaults too (633-D4), no verdict depends on it: the core tier's
+round trip with it switched off gives the same rows (8,809 pass), and the unit cases hold. Withdrawn, so that the judge compares
+properties as read and stays the stricter.
+
+**DECISION 633-D4 (the generic read holds Operation::create's defaults; taken by D in D2, the user may revisit).** MLIR's
+Operation::create populates a registered op's default-valued attributes (populateDefaultAttrs) and initializes its properties
+(initProperties), whatever syntax the op was read from; until D2 the custom read did and the generic read did not, so
+`"arith.addf"(%a, %b) : (f32, f32) -> f32` and `arith.addf %a, %b : f32` read to different forms, and our generic print of the
+former was not MLIR's (`<{fastmath = #arith.fastmath<none>}>`). Options: (a) as built: the generic read adds what Operation::create
+adds (`generic/populate-hook`, `format/populate-generic`: each non-optional DefaultValuedAttr that neither the properties nor the
+attribute dictionary wrote, each property the text left out at its storage's initial value; a default the engine cannot build
+and a property family it refuses left out, since the generic read never refuses), the op's metadata `:mlir/populated` names the
+keys, and mode :full prints the text as written through the layer's item text (so an edited `.ae` prints MLIR's generic text);
+(b) the same with the keys in the layer and the printer omitting them in :full (smaller layers, but an edited value of a
+populated key would be dropped); (c) as before: forms as written, the generic print not MLIR's for these ops. Recommended (a): one
+vocabulary for both syntaxes (MLS4 (a)), the generic print MLIR's, and :full byte for byte. In the core tier 102 sections hold
+such an op (153 ops); no verdict changed. Cases `generic-populated-*`, controls `_control/no-generic-defaults-*` (the hook off
+must make the forms differ) and `_control/generic-as-written-gep-empty-layer` (the populated op printed without its layer must not
+give the text back).
+
 ## The unit cases and their controls (bin/repr-mlir format-test, make mlir-format-test)
 
 `test/mlir/format_unit.ae` over `test/mlir/format-cases.edn`: 14 canonical cases (read custom, every judge of the section passing,
@@ -133,6 +210,20 @@ own (must hold); boundary values the range check must take (`-128 : i8`, `255 : 
 memref.load, hold on arith.cmpi). 18 controls in all. All pass on the branch and in the merged tree; `bin/repr-mlir asm-test`
 (the API's unit cases with a toy dialect) passes in both too.
 
+D2 added 20 canonical cases (16 of properties: test.with_default_valued_properties elided and given, the enum properties of
+IR/enum-attr-roundtrip.mlir plain, bit, named and at their defaults, llvm's `overflow<...>` (Target/LLVMIR/openmp-simd-linear.mlir),
+mlir-tblgen/op-format.mlir's elided unit anchor present and absent and its unit not elided, the oilist's unit properties,
+TestPropPatternOp1's string, integer and bool; 4 of inferReturnTypes), 11 generic (populated properties and GEP's flags, the two
+inferred ops, the three defaults of AttrDef builders and BoolArrayAttr, the generic read's defaults three ways), 9 errors (the seven
+of IR/enum-attr-invalid.mlir, the prop-dict's unknown key of IR/invalid-custom-print-parse.mlir, `expected vector type`) and 16
+controls: a property's printer forced wrong three ways (NamedEnumProp's mnemonic dropped, UnitProp's two keywords exchanged, an
+IntProp printed plus one; must fail) and itself (must hold), populateDefaultAttrs off for the properties and the three new defaults
+(must differ), a populated text's forms against the given one's, a wrong inferReturnTypes port twice (v1's type answered) and the port
+itself, the generic read's defaults off twice, the populated generic op printed as written (holds) and without its layer (must
+differ). With the two segment sizes' cases, 35 canonical, 16 generic, 18 errors, 34 controls: 103 ok. asm-test adds five cases of empty regions (`{}` an op's printer
+leaves out, written on one line and two, absent, with a block, printed) and a control (the empty region's forms printed with the
+bodiless text's layer must not give the braces): 69 ok.
+
 ## Measured (the core tier's 9,343 sections, with the samples; `bin/repr-mlir roundtrip core-tier samples` through the guard)
 
 | tree | pass | read, a judge failing | rejected as the section expects | read errors not expected | still custom |
@@ -142,6 +233,29 @@ memref.load, hold on arith.cmpi). 18 controls in all. All pass on the branch and
 | D, the integration (E1, E2, H, K) and F (`811a3bf1a`) merged | 7,173 | 13 | 375 | 16 | 1,766 |
 | D's branch at `a72a07077` (its range checks, D2, the defaults; E1 and H merged at `4d9ed0850`) | 4,515 | 3 | 302 | 0 | 4,523 |
 | D (`a72a07077`), the integration (`25df86de2`: E1, E2, F, G, H, J, K), E1b (`311caa4ec`) merged | 7,970 | 11 | 416 | 16 | 930 |
+| D2's base, `mlir2-1208` at `235bb4fa0` (D merged, without E1b) | 7,146 | 9 | 413 | 1 | 1,774 |
+| D2 (properties, inferReturnTypes; `2b5bbee48`) on `235bb4fa0` | 7,397 | 9 | 426 | 2 | 1,509 |
+| D2 whole (also the empty regions, the AttrDef defaults, the generic read's defaults) on `235bb4fa0` | 7,410 | 9 | 426 | 2 | 1,496 |
+| `mlir2-1208` at `f841552a7` (E1b merged) | 8,415 | 11 | 422 | 0 | 495 |
+| D2 whole with `f841552a7` merged (`8fa434475`) | 8,809 | 11 | 435 | 1 | 87 |
+| `mlir2-1208` at `1a673549a` (E2b, L, N merged), the coordinator's figure | 8,417 | | | | |
+| D2 whole with `1a673549a` merged (the setInherentAttr rule too) | 8,811 | 9 | 435 | 1 | 87 |
+
+With `1a673549a` merged, E2b's print check (`bin/repr-mlir print-check`) goes from 95 to 102 of 184 files (Bufferization/ops,
+LLVMIR's alias, dynamic-gep-index, indirectbr, opaque-ptr and tbaa-roundtrip, IR/core-ops); of the 14 rows that differ from its
+record the other 7 now stop later, three of them unclassed and none D's: LLVMIR/debuginfo.mlir:63 (F's `#llvm.di_derived_type`
+prints `flags = "Zero"`, MLIR elides it), OpenMP/cli-canonical_loop.mlir:8 (omp.canonical_loop's induction variable is named
+`%iv` by its OpAsmOpInterface, the printer's), and E1's vector.contract.
+
+D2's rows: the format engine's refusals 368 -> 32 on `235bb4fa0` and 452 -> 39 with E1b. The read errors the sections expect gain
+13 (IR/enum-attr-invalid.mlir's seven, Dialect/LLVMIR/invalid.mlir's three of llvm.getelementptr, IR/invalid-custom-print-parse.mlir's
+unknown key, Dialect/Vector/invalid.mlir's `expected vector type`, Dialect/Bufferization/invalid.mlir's result count), every message
+MLIR's, listed as regressions of `test/mlir/read-results.edn` until the coordinator records them. The one read error not expected is
+E1's: Dialect/Vector/ops.mlir#0 now reads to vector.contract, whose `#contraction_trait1` names its `iterator_types` by the alias
+`#iterator_types1` inside the dictionary alias (ContractionOp::parse's port resolves the dictionary's alias, not the value's;
+the board, 10:53). The 11 failing are the 9 canonical-invalid and E2's two (fixed on `mlir2-E2-ops`). The 87 still custom: the
+engine 39 (properties 13, buildable types 19, transformers 5, inferReturnTypes 2), 17 at a directive nobody
+registered, 13 C++ ops not ported, 18 of no parser (the transform test extension, test.dynamic_custom_parser_printer).
 
 The last row is the exit measure: of the 9,343 sections, 8,413 read with every custom op structured (no op left at a parser not
 ported or a format refused), and 7,970 pass the whole judge; the 11 failing are 9 canonical-invalid (sections that expect errors,
@@ -157,13 +271,9 @@ bufferization.dealloc's result inference). Wall time 25 s on D's branch, 55 to 8
 
 ## Left, and where the next burst starts
 
-1. ODS properties in formats (270 sections): track H's table to record, per property constraint, its `parser`, `optionalParser`, `printer`,
-   `convertToAttribute`, `convertFromAttribute` and base property class; the engine then follows OpFormatGen's genPropertyParser (an
-   optional group anchored on a property with a default and an optional parser), the printer's `getPrinterCall`, and the forms of
-   `getPropertiesAsAttr` (every property present, a UnitProp `false` as a BoolAttr, an EnumProp as its IntegerAttr). About 250
-   sections.
-2. Operation::create's defaults in the generic read too (a generic op that leaves out a DefaultValuedAttr has it in MLIR's memory):
-   the populated keys marked in metadata so that mode :full prints the generic op as written.
+1. ODS properties: done in D2 but OptionalProp and ArrayProp (their parsers delegate to the element's; 12 sections) and an
+   EnumPropWithAttrForm's attribute form in a prop-dict (1).
+2. Operation::create's defaults in the generic read: done in D2 (DECISION 633-D4).
 3. The OpenMP clauses' directives (`OpenMPDialect.cpp`), transform.named_sequence and transform.sequence, gpu.warp_execute_on_lane_0.
 4. The own-verdict level (the tests that run `mlir-opt -mlir-print-op-generic` with no pass, their CHECK lines against our generic
    print by arbace.filecheck) was not built in this burst.
