@@ -21,6 +21,7 @@
             [arbace.mlir.llvm-import.insts :as in]
             [arbace.mlir.llvm-import.mdnode :as mn]
             [arbace.mlir.llvm-import.metadata :as md]
+            [arbace.mlir.llvm-import.attrs :as at]
             [arbace.repr.llvm.intr :as intr]
             [arbace.string :as str])
   (:import (java.util HashMap)))
@@ -210,6 +211,43 @@
         nf (list 'llvm/declare (global-sym want) r (mapv vector nps))]
     (-> m (update :functions conj nf) (assoc-in [:gv want] {:kind :function :form nf}))))
 
+;; AutoUpgrade.cpp's upgradeIntrinsicFunction1 (case 'n', the NVVM intrinsics expanded: NewFn none) and
+;; upgradeNVVMIntrinsicCall's barriers: each call replaced by a call of the bar.sync intrinsic (IRBuilder::CreateIntrinsic,
+;; its declaration made at the module's end when missing), the old function erased
+
+(def ^:private nvvm-barriers
+  ;; the old name: [the new intrinsic, the new call's arguments of the old call's]
+  {"llvm.nvvm.barrier0" ["llvm.nvvm.barrier.cta.sync.aligned.all" (fn [_] [['i32 0]])]
+   "llvm.nvvm.barrier.n" ["llvm.nvvm.barrier.cta.sync.aligned.all" (fn [as] [(first as)])]
+   "llvm.nvvm.bar.sync" ["llvm.nvvm.barrier.cta.sync.aligned.all" (fn [as] [(first as)])]
+   "llvm.nvvm.barrier" ["llvm.nvvm.barrier.cta.sync.aligned.count" (fn [as] [(first as) (second as)])]
+   "llvm.nvvm.barrier.sync" ["llvm.nvvm.barrier.cta.sync.all" (fn [as] [(first as)])]
+   "llvm.nvvm.barrier.sync.cnt" ["llvm.nvvm.barrier.cta.sync.count" (fn [as] [(first as) (second as)])]})
+
+(def ^:private nvvm-expanded-not-ported
+  ;; the rest of upgradeIntrinsicFunction1's NVVM names expanded by name (the list of `Expand`), refused
+  #{"llvm.nvvm.barrier0.popc" "llvm.nvvm.barrier0.and" "llvm.nvvm.barrier0.or" "llvm.nvvm.clz.ll" "llvm.nvvm.popc.ll"
+    "llvm.nvvm.h2f" "llvm.nvvm.swap.lo.hi.b64" "llvm.nvvm.tanh.approx.f32"})
+
+(defn- upgrade-nvvm-barrier
+  [m f]
+  (let [k (ir/global-key (second f))
+        [want argf] (get nvvm-barriers k)
+        m (-> m (update :functions (fn [fs] (vec (remove #(= k (ir/global-key (second %))) fs))))
+              (update :gv dissoc k))
+        call (fn [x]
+               (if (and (seq? x) (= 'call (first x)) (ir/global-ref? (nth x 2 nil)) (= k (ir/global-key (nth x 2))))
+                 (let [[t _ args] (ir/positional x 1)]
+                   (list 'call t (global-sym want) (mapv (fn [a] [(first a) (last a)]) (argf args))))
+                 x))
+        m (update m :functions (fn [fs] (mapv #(if (= 'llvm/define (first %)) (walk-forms call %) %) fs)))]
+    (when (some #(and (ir/global-ref? %) (= k (ir/global-key %))) (tree-seq coll? seq [(:functions m) (:globals m) (:aliases m) (:ifuncs m) (:md m)]))
+      (refuse (str "the NVVM intrinsic " k " used by no call (AutoUpgrade's)")))
+    (if (get-in m [:gv want])
+      m
+      (let [nf (list 'llvm/declare (global-sym want) 'void (mapv (fn [_] ['i32]) (argf [nil nil])))]
+        (-> m (update :functions conj nf) (assoc-in [:gv want] {:kind :function :form nf}))))))
+
 (defn upgrade-module
   "LLParser::validateEndOfModule's intrinsics: each intrinsic the module calls undeclared declared by its call's type (in
   the order of the names, at the module's end; one of no intrinsic or of another signature an LLParser error, refused);
@@ -240,6 +278,9 @@
                     (let [k (ir/global-key (second f)) fty (fn-type-of f) want (when (intrinsic-decl? f) (mangled k fty))]
                       (cond
                         (masked-kind f) (upgrade-masked m f)
+                        (and (= 'llvm/declare (first f)) (contains? nvvm-barriers k)) (upgrade-nvvm-barrier m f)
+                        (and (= 'llvm/declare (first f)) (contains? nvvm-expanded-not-ported k))
+                        (refuse (str "the NVVM intrinsic " k " (AutoUpgrade's expansion, not ported)"))
                         (or (not (intrinsic-decl? f)) (= k want))
                         m
                         :else
@@ -442,6 +483,35 @@
       "LLVM_masked_scatter" (mk [0 1 2] [] #(array-map :alignment (al 1)))
       nil)))
 
+(defn- range-ret!
+  "The NVVM special registers' mlirBuilder (NVVM_SpecialRangeableRegisterOp, NVVMOps.td): the default builder's arguments, then
+  the call's own `range` return attribute (not its declaration's) as the op's range."
+  [inst e t args o]
+  (let [r (convert-arguments args (:bundles o) false [] [])]
+    (if (= r ::failed)
+      ::failed
+      (let [[vals attrs] r
+            op (b/create! (:op e) vals [(ty/convert-type t)] :props (into {} attrs))]
+        (when-let [a (ir/get-attr (ir/attr-set (or (:ret-attrs o) [])) "range")]
+          (let [[rt lo hi] (at/range-value (:value a))
+                sgn (fn [^java.math.BigInteger x] (ir/signed-value (ir/int-const rt x)))]
+            (b/set-prop! op :range (list 'dialect-attr "llvm" "constant_range" {:width (ir/int-width rt) :lower (sgn lo) :upper (sgn hi)}))))
+        (in/map-result! inst op)))))
+
+(defn- barrier!
+  "LLVMIRToNVVMTranslation.cpp's convertBarrierSyncIntrinsic: the four bar.sync intrinsics as nvvm.barrier, `aligned` and the
+  thread count from the intrinsic."
+  [inst id args o]
+  (let [aligned (contains? #{"llvm.nvvm.barrier.cta.sync.aligned.all" "llvm.nvvm.barrier.cta.sync.aligned.count"} id)
+        count? (contains? #{"llvm.nvvm.barrier.cta.sync.count" "llvm.nvvm.barrier.cta.sync.aligned.count"} id)
+        r (convert-arguments args (:bundles o) false [] [])]
+    (if (= r ::failed)
+      ::failed
+      (let [[vals _] r
+            ops (if count? [(first vals) (last vals)] [(first vals)])]
+        (b/map-no-result! (or (:key inst) inst)
+                          (b/create! "nvvm.barrier" ops [] :props {:operandSegmentSizes (list 'array 'i32 [1 (if count? 1 0)]) :aligned aligned}))))))
+
 (defn convert-intrinsic!
   "ModuleImport::convertIntrinsic: the dialect's conversion of the intrinsic (none under -prefer-unregistered-intrinsics),
   else llvm.call_intrinsic; `unhandled intrinsic` when it fails."
@@ -458,6 +528,8 @@
             (nil? e) (convert-unregistered! inst nm t args o)
             (= :default (:builder e)) (default-builder! inst e t args o)
             (= :constrained (:builder e)) (constrained! inst e t args)
+            (= :range-ret (:builder e)) (range-ret! inst e t args o)
+            (= :barrier (:builder e)) (barrier! inst id args o)
             (= "LLVM_NoAliasScopeDeclOp" (:def e)) (noalias-scope-decl! inst args)
             :else (let [c (custom-builder! inst e t args o)]
                     (cond (some? c) c
