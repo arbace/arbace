@@ -274,3 +274,6 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
   next token, as MLIR's.
 - `parse-float`'s errors are the Parser's (no `custom op` prefix), the decimal literal's with its note `add a trailing dot to make
   the literal a float`.
+- `print-arrow-type-list` writes ` -> T` with its leading space, as printArrowTypeList (OpImplementation.h:260) does (P's request,
+  11:40:11Z); before D3 it wrote `-> T` and its callers the space (test.region_if's printer in ops/test.ae changed with it; P's
+  ops/tosa.ae and ops/sparse_tensor.ae drop theirs at their merge).
