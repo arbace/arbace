@@ -1,0 +1,64 @@
+;; The reviewed hand table of arbace.mlir.preds (doc/mlir/PREDS.md, "The hand table"): the core tier's C++ predicates the
+;; translator refuses, each mapped by hand to an Arbace expression over the vocabulary of arbace/mlir/preds.ae, citing the
+;; C++ it comes from at the pin (llvm-project 23.1.5, mlir/ unless said). `:pred` is the leaf's text after SubstLeaves
+;; with its runs of white space made one space; `:vars` its free variables as the table writes them; `:ops`, when given,
+;; the ops whose class defines the methods the text calls through `this` (a use by another op is refused, :op-method).
+;; An entry the translator maps, or no use meets, is an error of `bin/repr-mlir preds gen`: the table stays minimal.
+[{:pred "(!getStringLiteral() || (!getSource() && getPunctuation() == PrintPunctuation::NewLine))"
+  :vars {}
+  :ops ["vector.print"]
+  :arbace (let [s (ods-attr op "stringLiteral") src (ods-value op "source") p (ods-attr op "punctuation")]
+            (or (not (some? s))
+                (and (not (some? src)) (= "newline" (if (some? p) (enum-attr-keyword p) "newline")))))
+  :source "include/mlir/Dialect/Vector/IR/VectorOps.td:2855-2868 (Vector_PrintOp: the trait; Optional $source, DefaultValuedAttr<Vector_PrintPunctuation, NewLine> $punctuation, OptionalAttr<Builtin_StringAttr> $stringLiteral: absent, getStringLiteral() is null and getPunctuation() the default); include/mlir/Dialect/Vector/IR/VectorAttributes.td:69-83 (PrintPunctuation's cases, NewLine \"newline\"; its attribute `#vector.punctuation<newline>`)"}
+ {:pred "((getPos() % getResultVectorType().getNumElements()) == 0)"
+  :vars {}
+  :ops ["vector.scalable.extract"]
+  :arbace (= (rem (apint-zext (int-attr-get-value (ods-attr op "pos"))) (get-num-elements (ods-value op "result"))) 0)
+  :source "include/mlir/Dialect/Vector/IR/VectorOps.td:1001-1009 (Vector_ScalableExtractOp: the trait, I64Attr $pos, $result) and :1046-1048 (getResultVectorType: getResult()'s type); include/mlir/IR/CommonAttrConstraints.td:252-267 (I64Attr's getter: getValue().getZExtValue())"}
+ {:pred "((getPos() % getSourceVectorType().getNumElements()) == 0)"
+  :vars {}
+  :ops ["vector.scalable.insert"]
+  :arbace (= (rem (apint-zext (int-attr-get-value (ods-attr op "pos"))) (get-num-elements (ods-value op "valueToStore"))) 0)
+  :source "include/mlir/Dialect/Vector/IR/VectorOps.td:944-954 (Vector_ScalableInsertOp: the trait, $valueToStore, I64Attr $pos) and :992-994 (getSourceVectorType: getValueToStore()'s type); include/mlir/IR/CommonAttrConstraints.td:252-267 (I64Attr's getter)"}
+ {:pred "(getSrcVectorBitWidth() <= 131072)"
+  :vars {}
+  :ops ["llvm.intr.vector.extract" "llvm.intr.vector.insert"]
+  :arbace (let [v (ods-value op "srcvec")]
+            (<= (* (nth (llvm-get-vector-num-elements v) 0) (get-int-or-float-bit-width (get-element-type v))) 131072))
+  :source "include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td:1310-1339 (LLVM_vector_insert: $srcvec; getVectorBitWidth: getVectorNumElements(v).getKnownMinValue() * the element type's getIntOrFloatBitWidth(); getSrcVectorBitWidth: getSrcvec()'s) and :1344-1372 (LLVM_vector_extract, the same methods)"}
+ {:pred "(getDstVectorBitWidth() <= 131072)"
+  :vars {}
+  :ops ["llvm.intr.vector.insert"]
+  :arbace (let [v (ods-value op "dstvec")]
+            (<= (* (nth (llvm-get-vector-num-elements v) 0) (get-int-or-float-bit-width (get-element-type v))) 131072))
+  :source "include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td:1310-1339 (LLVM_vector_insert: $dstvec; getDstVectorBitWidth: getVectorBitWidth(getDstvec().getType()))"}
+ {:pred "(getResVectorBitWidth() <= 131072)"
+  :vars {}
+  :ops ["llvm.intr.vector.extract"]
+  :arbace (let [v (ods-value op "res")]
+            (<= (* (nth (llvm-get-vector-num-elements v) 0) (get-int-or-float-bit-width (get-element-type v))) 131072))
+  :source "include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td:1344-1372 (LLVM_vector_extract: $res; getResVectorBitWidth: getVectorBitWidth(getRes().getType()))"}
+ {:pred "([](::llvm::ArrayRef<int64_t> a) { return std::adjacent_find(std::begin(a), std::end(a)) == std::end(a); }(::llvm::cast<DenseI64ArrayAttr>($_self).asArrayRef()))"
+  :vars {"$_self" "mlir::Attribute"}
+  :arbace (no-adjacent-equal (dense-array-as-array-ref self))
+  :source "include/mlir/IR/CommonAttrConstraints.td:863-872 (DenseArrayStrictlySorted: no two adjacent elements equal, std::adjacent_find finding none)"}
+ {:pred "( [&](){ auto srcVec = getSourceVectorType(); return srcVec.getDimSize(srcVec.getRank() - 1) % 2 == 0; }() )"
+  :vars {}
+  :ops ["vector.deinterleave"]
+  :arbace (let [v (ods-value op "source")] (= (rem (get-dim-size v (- (get-rank v) 1)) 2) 0))
+  :source "include/mlir/Dialect/Vector/IR/VectorOps.td:606-614 (SourceVectorEvenElementCount) and :616-666 (Vector_DeinterleaveOp: getSourceVectorType, getSource()'s type)"}
+ {:pred "(std::equal_to<>()( [&]() -> ::mlir::VectorType { auto vectorType = ::llvm::cast<::mlir::VectorType>($lhs.getType()); ::mlir::VectorType::Builder builder(vectorType); if (vectorType.getRank() == 0) { static constexpr int64_t v2xTyShape[] = {2}; return builder.setShape(v2xTyShape); } auto lastDim = vectorType.getRank() - 1; return builder.setDim(lastDim, vectorType.getDimSize(lastDim) * 2); }() , $result.getType()))"
+  :vars {"$lhs" "ods" "$result" "ods"}
+  :arbace (= (let [t (ods-value op "lhs")]
+               (if (= (get-rank t) 0)
+                 (vector-set-shape t [2])
+                 (let [d (- (get-rank t) 1)] (vector-set-dim t d (* (get-dim-size t d) 2)))))
+             (ods-value op "result"))
+  :source "include/mlir/Dialect/Vector/IR/VectorOps.td:524-538 (ResultIsDoubleSourceVectorType); include/mlir/IR/BuiltinTypes.h:290-330 (VectorType::Builder: setShape drops the scalable flags, setDim keeps them)"}
+ {:pred "(std::equal_to<>()( [&]() -> ::mlir::VectorType { auto vectorType = ::llvm::cast<mlir::VectorType>($source.getType()); ::mlir::VectorType::Builder builder(vectorType); auto lastDim = vectorType.getRank() - 1; auto newDimSize = vectorType.getDimSize(lastDim) / 2;; if (newDimSize <= 0) return vectorType; // (invalid input type) return builder.setDim(lastDim, newDimSize); }() , $res1.getType()))"
+  :vars {"$res1" "ods" "$source" "ods"}
+  :arbace (= (let [t (ods-value op "source") d (- (get-rank t) 1) n (quot (get-dim-size t d) 2)]
+               (if (<= n 0) t (vector-set-dim t d n)))
+             (ods-value op "res1"))
+  :source "include/mlir/Dialect/Vector/IR/VectorOps.td:590-604 (ResultIsHalfSourceVectorType<\"res1\">, used by Vector_DeinterleaveOp); include/mlir/IR/BuiltinTypes.h:322-326 (VectorType::Builder::setDim)"}]
