@@ -15,6 +15,10 @@
 
 (set! *warn-on-reflection* true)
 
+(def ^:dynamic *broken*
+  "arbace.mlir.llvm/*broken*'s rules as the translation's other namespaces see them (bound by arbace.mlir.llvm/translate-section)."
+  #{})
+
 (defn fail
   "A translation error: MLIR's message at the op (the forms' :mlir/at), as emitError gives it."
   ([msg] (throw (ex-info msg {:mlir/translate msg})))
@@ -66,11 +70,15 @@
 ;; The DataLayout (llvm/lib/IR/DataLayout.cpp): the default one, `e` with pointers of 64 bits
 
 (def ^:dynamic *dl*
-  "The module's DataLayout: {:int-specs [[bits abi pref] ...] :float-specs ... :ptr {AS [bits abi pref]} :vector-specs [...]}."
+  "The module's DataLayout: {:int-specs [[bits abi pref] ...] :float-specs ... :ptr {AS [bits abi pref index-bits]} :vector-specs
+  [...] :ni #{AS} :program-as AS}: the non-integral address spaces (ni, a pointer spec's u or e: mustNotIntroduceIntToPtr) and
+  the program address space (P)."
   {:int-specs [[8 1 1] [16 2 2] [32 4 4] [64 4 8]]
    :float-specs [[16 2 2] [32 4 4] [64 8 8] [128 16 16]]
    :vector-specs []
-   :ptr {0 [64 8 8]}
+   :ptr {0 [64 8 8 64]}
+   :ni #{}
+   :program-as 0
    :struct-abi 1
    :struct-pref 8})
 
@@ -150,7 +158,7 @@
 
 (defn parse-datalayout
   "A DataLayout string's specifications over the defaults (DataLayout::parseLayoutString, the parts sizes and alignments
-  read: i, f, v, p, a; the rest kept as text only)."
+  read: i, f, v, p (with its index width and its u and e flags), a, ni, P; the rest kept as text only)."
   [^String s]
   (reduce
    (fn [dl ^String tok]
@@ -161,11 +169,15 @@
          (re-matches #"i[0-9]+:[0-9]+(:[0-9]+)?" tok) (update dl :int-specs put (spec (str/split (subs tok 1) #":")))
          (re-matches #"f[0-9]+:[0-9]+(:[0-9]+)?" tok) (update dl :float-specs put (spec (str/split (subs tok 1) #":")))
          (re-matches #"v[0-9]+:[0-9]+(:[0-9]+)?" tok) (update dl :vector-specs put (spec (str/split (subs tok 1) #":")))
-         (re-matches #"p[0-9]*:[0-9]+:[0-9]+(:[0-9]+)*" tok)
-         (let [[as-s & ps] (str/split (subs tok 1) #":")
+         (re-matches #"p[ue]*[0-9]*(\([^)]*\))?:[0-9]+:[0-9]+(:[0-9]+)*" tok)
+         (let [[_ flags as-s] (re-matches #"p([ue]*)([0-9]*).*" tok)
+               ps (rest (str/split tok #":"))
                as (if (= "" as-s) 0 (bits as-s))
-               [sz a p] (map bits ps)]
-           (assoc-in dl [:ptr as] [sz (quot a 8) (quot (or p a) 8)]))
+               [sz a p ix] (map bits ps)]
+           (cond-> (assoc-in dl [:ptr as] [sz (quot a 8) (quot (or p a) 8) (or ix sz)])
+             (seq flags) (update :ni conj as)))
+         (re-matches #"ni(:[0-9]+)+" tok) (update dl :ni into (map bits (rest (str/split tok #":"))))
+         (re-matches #"P[0-9]+" tok) (assoc dl :program-as (bits (subs tok 1)))
          (re-matches #"a[0-9]*:[0-9]+(:[0-9]+)?" tok)
          (let [[_ a p] (str/split tok #":")] (assoc dl :struct-abi (max 1 (quot (bits a) 8)) :struct-pref (quot (bits (or p a)) 8)))
          :else dl)))
@@ -184,7 +196,11 @@
 
 (defn index-type
   "The index type of a pointer's address space (the pointer's width)."
-  [pt] (symbol (str "i" (first (ptr-spec (ptr-as pt))))))
+  [pt] (let [sp (ptr-spec (ptr-as pt))] (symbol (str "i" (nth sp 3 (first sp))))))
+
+(defn must-not-introduce-inttoptr?
+  "DataLayout::mustNotIntroduceIntToPtr: a pointer of a non-integral address space."
+  [t] (let [t (scalar-type t)] (and (ptr-type? t) (contains? (:ni *dl*) (ptr-as t)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Integers
@@ -588,7 +604,7 @@
       :else (let [r (cfbi op a b)]
               (cond
                 r r
-                (desirable-binop? op) {:k :expr :t t :op op :args [a b] :flags []}
+                (desirable-binop? op) {:k :expr :t t :op op :args (if (*broken* :folding) [b a] [a b]) :flags []}
                 :else nil)))))
 
 ;; GEPs of constants (ConstantFolding.cpp's SymbolicallyEvaluateGEP over ConstantExpr::getGetElementPtr)
@@ -696,7 +712,8 @@
             nw (if (and (nw :nusw) (not (nw :inbounds)) overflow?) (disj nw :nusw) nw)
             base-int (when (and (= :expr (:k ptr)) (= 'inttoptr (:op ptr)) (int-c? (first (:args ptr)))) (ci (first (:args ptr))))]
         (cond
-          (or (= :null (:k ptr)) (and base-int (not (zero? (.signum (unsigned-of base-int (size-in-bits (:t ptr))))))))
+          (and (or (= :null (:k ptr)) (and base-int (not (zero? (.signum (unsigned-of base-int (size-in-bits (:t ptr))))))))
+               (not (must-not-introduce-inttoptr? (:t ptr))))
           (let [pbits (size-in-bits (:t ptr))]
             (fold-cast 'inttoptr (c-int (symbol (str "i" pbits)) (.add (unsigned-of (or base-int 0) pbits) (biginteger off))) t))
           :else
