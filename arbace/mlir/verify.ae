@@ -155,6 +155,13 @@
 
 (defn- dialect-of ^String [^String n] (let [i (.indexOf n ".")] (if (neg? i) n (subs n 0 i))))
 
+(defn- referenced-dialect
+  "An op name's dialect as OperationName::getDialect has it, StringAttr::getReferencedDialect (StringAttrStorage::initialize,
+  MLIRContext.cpp:1170-1175): the part before the first `.` when both parts are non-empty, else nil (`\"index\"()` has no
+  dialect; parseGenericOperation's own check splits it as dialect-of does)."
+  [^String n]
+  (let [i (.indexOf n ".")] (when (and (pos? i) (< (inc i) (.length n))) (subs n 0 i))))
+
 (defn registered-dialect?
   "A dialect mlir-opt registers (MLIRContext::getOrLoadDialect succeeds): the ODS table's dialects."
   [^String d] (contains? (:dialect-index (asm/ods)) d))
@@ -1234,13 +1241,14 @@
         isolated (for [r (:regions x) bb (region-blocks ir r) o2 (block-ops ir bb) :when (isolated-op? ir o2)] o2)
         ok (reduce (fn [ok o2] (and (verify-op-and-dominance! V o2) ok)) true (doall isolated))]
     (and ok
-         (cond (registered? ir o) (verify-region-invariants! V o)
-               (not (registered-dialect? (dialect-of (:name x))))
-               (if (:allow-unregistered (:c V)) true
-                   (op-error! V o "created with unregistered dialect. If this is intended, please call allowUnregisteredDialects() on the MLIRContext, or use -allow-unregistered-dialect with the MLIR opt tool used"))
-               (not (contains? unknown-op-dialects (dialect-of (:name x))))
-               (emit-error! V o (str "unregistered operation '" (:name x) "' found in dialect ('" (dialect-of (:name x)) "') that does not allow unknown operations"))
-               :else true))))
+         (let [d (referenced-dialect (str (:name x)))]
+           (cond (registered? ir o) (verify-region-invariants! V o)
+                 (or (nil? d) (not (registered-dialect? d)))
+                 (if (:allow-unregistered (:c V)) true
+                     (op-error! V o "created with unregistered dialect. If this is intended, please call allowUnregisteredDialects() on the MLIRContext, or use -allow-unregistered-dialect with the MLIR opt tool used"))
+                 (not (contains? unknown-op-dialects d))
+                 (emit-error! V o (str "unregistered operation '" (:name x) "' found in dialect ('" d "') that does not allow unknown operations"))
+                 :else true)))))
 
 (defn- verify-operation! [V o]
   (let [ir (:ir V) work (ArrayList.)]
