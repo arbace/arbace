@@ -377,6 +377,16 @@
       (if-let [v (asm/attr-alias-value p (second a))] (recur v (inc n)) a)
       a)))
 
+(defn resolve-type-alias
+  "A type's form seen through its aliases (`!name` defined in the section, `p` a parser or a printer): what the C++ holds
+  after parseType (the aliased type; the alias is only its spelling). A form that is no alias, or an undefined one, is
+  returned as it is."
+  [p t]
+  (loop [t t n 0]
+    (if (and (seq? t) (= 'type-alias (first t)) (< n 64))
+      (if-let [v (asm/type-alias-value p (second t))] (recur v (inc n)) t)
+      t)))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; verifiers (a registration's :verify, doc/mlir/OPS-E1.md: the C++ verify() conditions the printers rely on)
 
@@ -440,7 +450,17 @@
                   (op-error op (str "requires attribute '" name "'"))))
               (:attributes def)))))
 
+(defn- written-through-alias?
+  "The op's form (its types, attributes, regions and nested ops) holds a `!name` or `#name` alias: the verifiers see the
+  forms alone, not the section's alias definitions, so they cannot see through it."
+  [op]
+  (boolean (some #(and (seq? %) (contains? #{'type-alias 'attr-alias} (first %)))
+                 (tree-seq coll? (fn [x] (if (map? x) (vals x) (seq x))) op))))
+
 (defn with-ods-verify
-  "A registration's :verify: verify-ods, then the op's own verify() port `f` (nil: none ported)."
+  "A registration's :verify: verify-ods, then the op's own verify() port `f` (nil: none ported). `f` is not run on an op
+  written through an alias (DECISION 633-E1-9, doc/mlir/OPS-E1.md): MLIR verifies the aliased types and attributes, which
+  a verifier given the op's form alone cannot see, so it would fail an op MLIR accepts (Linalg/standard.mlir#1's
+  vector.outerproduct on !vector_type_A)."
   [f]
-  (fn [op] (or (verify-ods op) (when f (f op)))))
+  (fn [op] (or (verify-ods op) (when (and f (not (written-through-alias? op))) (f op)))))
