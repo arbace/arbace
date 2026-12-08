@@ -188,6 +188,9 @@ All six controls fail as they must. One run takes 75 s at 1.5 GB.
   section's; `text-matches?` is `d/match-expected?`. The record moved by two sections, `IR/diagnostic-handler-verify-regex.mlir#0`
   and `#1`, from `C/none` to `N/clean`: their directives' regexes are malformed (`{{{{}}`, `{{ {{(}} }}`), which
   computeExpectedDiags reports as the handler's errors and does not expect, so they have no directives, as in MLIR.
+  Since M2 after D3 the section's directives are `d/section-expected`'s (DECISION 633-M11, doc/mlir/VERIFY.md): on a line two
+  sections share (a split inside a line), those written in the section; the record did not move (re-recorded at `3cb1dbbb9`
+  on mlir2-1208 6d621e8ff's merge, the same two sections' move against the head's record).
 - **633-K9 (asked of D): two positions on the forms.** `:mlir/prop-dict`, and the attr-dict's offset. Until then the
   check reads the first from the text, and the second gives the 2 wrong-line sections.
 - **633-K10 (open): widen the predicate table beyond the core dialects.** Over all 48 dialects of `mlir/ods.edn` the

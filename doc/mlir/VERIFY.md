@@ -94,7 +94,9 @@ The API (for D's canonical text, E2's printer and K's ODS half):
   sections and MLIR's diagnostics for them), with their negative controls.
 - `diag check [--verify] [--record] [--only LIST] [expects] [valid]`: the core tier's sections (`test/mlir/corpus-tier.tsv`):
   `expects`, those with an expected-* line; `valid`, those of kinds pass, parse-print and execution with none. Each read as the
-  read level reads it (the dialects' ports loaded); its reader error, else (with `--verify`) the verifier's diagnostics, judged
+  read level reads it (the dialects' ports loaded), with mlir-opt's options since D3 (its RUN line's
+  `-allow-unregistered-dialect`, the errors MLIR emits after the reader's, K's parse-time checks through the reader's hook:
+  DECISION 633-M10); its reader error, else (with `--verify`) the verifier's diagnostics, judged
   by `diag/judge-section` against its own expected-* lines with the options of its file's RUN lines (`-allow-unregistered-dialect`,
   `--no-implicit-module`, `-verify-diagnostics=only-expected`, `--mlir-very-unsafe-disable-verifier-on-parsing`). Rows `[ID
   RESULT REASON CORPUS]` against `test/mlir/diag-results.edn` (`--record` rewrites the run corpora's rows), every non-pass in a
@@ -104,7 +106,7 @@ The API (for D's canonical text, E2's printer and K's ODS half):
   refused an op and no diagnostic was emitted before that refusal, is `:refused` (DECISION 633-M8, class `:ods-refused`).
   `--no-ods` runs the verifier without the ODS half (a measurement: the record is neither compared nor written). A section whose expected diagnostics all are the
   structural verifier's (`v/structural-message?`) and that does not pass fails the check unless its class is marked
-  `:structural true` (`:structural-in-reader`, the three the reader owes). The reader's error is emitted with its notes: Parser.cpp's
+  `:structural true` (none since D3: `:structural-in-reader` held the three the reader owed until then). The reader's error is emitted with its notes: Parser.cpp's
   `Available dialects: ...` after `Dialect `d' not found for custom op`, and a reader's own `:mlir/notes` (`[[AT MSG] ...]`, AT a
   section offset).
 
@@ -174,6 +176,48 @@ A 236 match, 67 refused, 15 unread, 2 wrong-line; false positives 0; its control
 computeExpectedDiags reports them and expects nothing, as diag does) and one valid section B/unread → B/clean (the reader's
 change since 1d5cab16d: E1c and N3 were merged after that record, and no reader file of this branch differs from the head).
 
+### At M2 after D3: on `mlir2-1208` 6d621e8ff (merged at `0c5abfc0a`)
+
+D3 (with Q, P and L3) gave the reader mlir-opt's options and K9's positions; the check takes them (`9c6670640`): it binds
+`builtin/*allow-unregistered-dialect*` as the section's RUN line implies, emits a reader error's `:mlir/more` (MLIR's second
+errors) and E1's `:mlir/also` after it (`Dialect/LLVMIR/invalid.mlir#33`, `#35`), and runs K's three parse-time checks through
+`g/op-parsed-hook` (DECISION 633-M10); a line two sections share gives its directives to the section they are written in
+(633-M11: `IR/invalid-builtin-attributes.mlir#69` had `#68`'s `@+1` directive, the split `"J// -----` inside line 532); a
+dotless op name has no dialect (`StringAttr::getReferencedDialect`, MLIRContext.cpp:1170: `IR/parser.mlir#0`'s `"index"()`,
+the valid corpus's one failure once D3 read it, fixed at `32f2731de`); verifyInherentAttrs at the dictionary only for an
+attribute written in it (633-M12, `3cec56d3d`). Without the ODS half (`--no-ods`, at `3cb1dbbb9`, before the dotless fix) and
+with it (recorded at `e665bcb93`, the plain run on it):
+
+| | without the ODS half (`--no-ods`) | with it |
+|---|---|---|
+| expects: pass / fail / refused / custom / left | 693 / 1,296 / 0 / 23 / 711 | 914 / 949 / 141 / 23 / 696 |
+| the reader's error: sections; its first error matched at its line with its text | 454; 450 | 450; 450 |
+| the verifier's diagnostics: sections (resolution, verification, container); all matched | 557 (31, 524, 2); 246 | 724 (73, 649, 2); 467 |
+| no diagnostic where some is expected | 1,689 | 1,526 |
+| the sections whose expected diagnostics all are structural; pass | 183; 183 | 183; 183 |
+| valid: pass / fail / custom (pass with a refusal) | 4,697 / 1 / 9 | 4,698 / 0 / 9 (513) |
+| wall, peak RSS (both corpora, one process, the host shared) | 307 s, 2.17 GB | 476 s, 2.18 GB (record); 513 s, 2.16 GB (plain: ok, the 9 controls failing) |
+
+Against the record at c561349be (845 pass): 69 more expects sections pass (47 of `:reader-diverges`, 14 of `:not-ported`, 6
+`:custom`, 2 of `:ods-invariants`: `Dialect/Vector/invalid.mlir#174`, `#175`, the attr-dict's place) and 14 more valid sections
+(`:custom` before); none passes less. Valid has no failure: 0 false positives over 4,698 sections read and verified. The classes
+of the recorded run: 756 not-ported, 696 left-to-passes, 178 op-verifier, 141 ods-refused, 32 custom-not-ported, 10
+ods-invariants, 3 reader-diverges, 2 verifier-self-test; `:structural-in-reader` and `:format-type-parse` are removed, empty
+since D3 (`IR/invalid.mlir#26`, `IR/invalid-unregistered.mlir#1`, `#2`; the format's typed type parse). The 268 sections of the
+old `:ods-invariants`: 198 pass, 25 `:refused`, 22 `:not-ported`, 13 `:op-verifier`, 10 `:ods-invariants`
+(`Dialect/Bufferization/invalid.mlir#18`-`#23`, `Dialect/Linalg/invalid.mlir#24`, `IR/test-verifiers-type.mlir#6`, `#9`,
+`#12`). D3's own scratch measure of this check with these options (its patch, a hook that throws) gave 714 pass, 19
+`:reader-diverges`, 237 `:ods-invariants`; here 693, 7 and 235 without the verifier's ODS half, 914, 3 and 10 with it.
+`bin/repr-mlir diag test`: 69 cases (the shared line's, the dotless op name's two, the dictionary's place's).
+
+K's check on the merged tree (re-recorded at `3cb1dbbb9`; 88 s, 1.57 GB): A 236 match, 67 refused, 15 unread, 2 wrong-line;
+false positives 0; its control failing; against the head's record the move of `37106678e` again (C/none 1,441 → 1,439, N/clean
+58 → 60: `IR/diagnostic-handler-verify-regex.mlir#0`, `#1` under diag's matcher). K's preds picker (`find-cases`) takes a value
+only when its text reads alone to the same answer (an alias its section defines is not in the text: the
+DIGlobalVariableExpressionAttr positive named `#di_compile_unit`); `test/mlir/preds-cases.edn` re-recorded at `fcb95feba` (257
+of 264 leaves take other values, the read level's passing sections far more than at the old record; no text names an alias it
+does not define), `bin/repr-mlir preds test` at its record byte for byte (59 s, 2.63 GB and 5 s).
+
 The negative controls (`test/mlir/controls-diag.edn`, each subject passing first, each control failing):
 - `swap-no-terminator`, `swap-dominance`, `swap-dominance-graph`, `swap-valid-invalid`: a section's expected-* lines judged
   against another section's emitted diagnostics;
@@ -181,8 +225,10 @@ The negative controls (`test/mlir/controls-diag.edn`, each subject passing first
   terminator, has %0 = "arith.select"(...)`;
 - `use-before-def`, `use-before-def-2`: `Dialect/Arith/canonicalize.mlir#0` and `#5` with a use moved before its definition give
   `operand #0 does not dominate this use`;
-- `structural-rule`, `structural-rule-2`: `IR/invalid.mlir#26` and `IR/invalid-unregistered.mlir#1` judged against the classes
-  without their `:structural` marks: the check's structural rule must report them;
+- `structural-rule`, `structural-rule-2`: `IR/invalid.mlir#38` (`redefinition of symbol named 'redef'`) and `IR/invalid.mlir#7`
+  (`entry block of region may not have predecessors`), passing structural sections, judged with their diagnostics dropped:
+  the check's structural rule must report them (until M2 their subjects were `IR/invalid.mlir#26` and
+  `IR/invalid-unregistered.mlir#1`, failing sections a `:structural` class excused; D3 made them pass);
 - `bin/repr-mlir diag test`'s `verify control-swap` (one case's diagnostics as another's) and diag's own.
 
 
@@ -256,6 +302,35 @@ registrations are the printer's (`SSANameState::shadowRegionArgs`, `emitc.expres
 they are not the parse's data. Alternative considered: deriving the scopes from `:shadow-region-args` (wrong for
 `emitc.expression`, and silent for `test.isolated_region`).
 
+**DECISION 633-M10 (K's parse-time checks through the reader's hook, recorded; queue 633's M2 after D3).** D3's
+`g/op-parsed-hook` runs on each op as the reader makes it; the check sets it to K's three parse-time checks in MLIR's order
+(`verifyInherentAttrs`, at a custom parser's `:mlir/attr-dict`; a format's type resolution; `setPropertiesFromAttribute`) and
+has it record the first failure and the refusals before it, not throw. A read that succeeds goes to the verifier, whose
+`parse-time-ods!` makes the same checks in their place among the resolution's errors (a redefinition or a type mismatch of a
+use before the failing op is MLIR's first error, and a hook that threw would report the later op); a read that stops later
+(a reader error, or a custom op the reader has no port of) gives the recorded failure, MLIR's first error, since MLIR's parse
+stopped there (a resolution error before it is then not seen: the forms are not returned). A reader error after a refusal is
+marked `:after-refusal` (633-M8). Under `--mlir-very-unsafe-disable-verifier-on-parsing` the parse-time checks still run
+(they are the parser's). Alternative considered: the hook throwing, as D3's measure had it (it reverses the order against a
+resolution error earlier in the text).
+
+**DECISION 633-M11 (a line two sections share).** mlir-opt computes the expected diagnostics once over the whole file and
+matches every chunk's diagnostics against them, the locations in the file's lines (`MlirOptMain.cpp:653`, `:780`,
+`Diagnostics.cpp:897`); the split is at the marker anywhere in a line (`ToolUtilities.cpp:37`). The per-section judge gives a
+section the directives whose line is its own; on a line two sections share (a split inside a line:
+`IR/invalid-builtin-attributes.mlir`'s `"J// -----`) those written in the section (`d/section-expected`; K's adapter uses it
+too). Alternative considered: by the written position alone (it loses a directive written before a separator for the next
+section's first line, which mlir-opt's file-wide matching satisfies).
+
+**DECISION 633-M12 (where a parse-time verifyInherentAttrs failure is).** A custom parser's verifyInherentAttrs checks
+`result.attributes` as it stands at the dictionary (OpFormatGen.cpp:1631; LinalgOps.cpp:274, :326 in
+parseCommonStructuredOpParts), so it reports there only an attribute written in that dictionary; an attribute a hand-written
+parser reads after it (parseDstStyleOp's `dimensions`, LinalgOps.cpp:1490-1513, for linalg.reduce, map, transpose and broadcast)
+is the op verifier's, at the op, once the parse is done (`v/inherent-attrs-place`: the dictionary's names read from the text at
+the reader's `:mlir/attr-dict`; K's `written-dict` takes all of a structured op's properties). A message that names no attribute
+keeps the dictionary's place; a generic op's stays at its name. `Dialect/Linalg/invalid.mlir#71`, `#72`. Alternative considered:
+narrowing K's `written-dict` for parseDstStyleOp's ops (the dictionary's own names are still not in the forms).
+
 **DECISION 633-M7 (the classes).** A non-pass is classed by the stage that emitted the section's first diagnostic and the
 first expected diagnostic left unproduced (the reason `STAGE: MESSAGE (at L:C) / not produced: TEXT`): `:reader-diverges` the
 reader's errors that are not MLIR's (D's, F's: reported on the board), `:ods-invariants` an ODS invariant's message left (K's
@@ -275,21 +350,14 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
 ## What is left
 
 - K's refusals (141 sections of `:ods-refused`): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
-  transform, gpu, xevm, rocdl), K's to extend (633-K10); the predicates' helpers that emit their own errors (12 `:ods-invariants`,
-  above).
-- The positions the forms do not give (633-K9, asked of D): the attr-dict's offset, where `verifyInherentAttrs` reports
-  (`parser.getCurrentLocation()` before `parseOptionalAttrDict`; `Dialect/Vector/invalid.mlir#174`, `#175`: the right text one
-  line up), and `:mlir/prop-dict`.
-- The dialects' own `verify()`s and `verifyRegions()`s (178 sections of `:op-verifier` at M2): the ports' `:verify` registrations.
-- The format's typed type parse (7 `:format-type-parse`, D's).
-- The reader's divergences new at M2 (11 of the 49, sections the reader reads since c561349be; D's): `Dialect/LLVMIR/invalid.mlir#16`
-  (`invalid kind of type specified` without its `: expected builtin.function, but found '!llvm.ptr'`, and at the line's start),
-  `Dialect/Linalg/transform-ops-invalid.mlir#9` (`expected SSA value or integer`), `IR/enum-attr-invalid.mlir#4`, `#5`, `#7`, `#8`,
-  `#10`-`#12` (`invalid value for property value, expected a test enum`: an enum property's parse), `IR/invalid-custom-print-parse.mlir#0`,
-  `#2` (`Failed parsing dimension list.`, a custom directive's error).
-- The reader's divergences (49 `:reader-diverges` at M2, 3 `:structural-in-reader`), reported to D and F on the board at 10:46:19Z:
-  Parser::emitError's step back at EOF, `successors in non-terminator` at the `[`, OpaqueAttr/OpaqueType's verify, the notes a
-  reader error carries (`:mlir/notes`), AttrOrTypeFormatGen's `failed to parse X parameter`.
+  transform, gpu, xevm, rocdl), K's to extend (633-K10); the predicates' helpers that emit their own errors
+  (`Dialect/Bufferization/invalid.mlir#18`-`#23`: `verifyCompatibleBufferType`'s `shapes do not match`, BufferizationDialect.cpp:42-60).
+- A type's generated verifier (`IR/test-verifiers-type.mlir#6`, `#9`, `#12`, F's) and an interface's verifier with ODS's words
+  (`Dialect/Linalg/invalid.mlir#24`, IndexingMapOpInterface.cpp:39).
+- The dialects' own `verify()`s and `verifyRegions()`s (178 sections of `:op-verifier`): the ports' `:verify` registrations.
+- The reader's divergences (3 `:reader-diverges` after D3, the Linalg port's second diagnostic): `Dialect/Linalg/elementwise/invalid.mlir#4`,
+  `#5` (`custom op 'linalg.elementwise' unable to parse elemwise op` after the region's error: `:mlir/more`) and
+  `Dialect/Linalg/invalid.mlir#181` (the warning at an unknown place before `Cannot build binary Linalg operation`).
 - The asm result names in `block with no terminator, has OP` (DECISION 633-M5).
-- The custom ops the reader has no port of (52 sections `:custom` at M2); a pass or translation section's diagnostics (696
+- The custom ops the reader has no port of (32 sections `:custom` after D3); a pass or translation section's diagnostics (696
   `:left`, ML7).

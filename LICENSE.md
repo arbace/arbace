@@ -2369,7 +2369,8 @@ covers what.
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), function for function, each citing its
   file: `mlir/lib/IR/Diagnostics.cpp` (`SourceMgrDiagnosticVerifierHandler`: the expected-* directives, their placement, the
   `-re` patterns, `process`, `verify`; `SourceMgrDiagnosticHandler::emitDiagnostic`; `adjustPrintingFlags`),
-  `mlir/lib/Tools/mlir-opt/MlirOptMain.cpp` (the split input's handler and its options), `mlir/lib/IR/Verifier.cpp`
+  `mlir/lib/Tools/mlir-opt/MlirOptMain.cpp` (the split input's handler and its options; the split itself, `splitAndProcessBuffer`
+  in `mlir/lib/Support/ToolUtilities.cpp`, read as a fact), `mlir/lib/IR/Verifier.cpp`
   (`OperationVerifier`: the worklist, the blocks' and terminators' checks, the unregistered operations, the dominance check and
   its note), `mlir/lib/IR/Dominance.cpp` (dominance between operations and values; the blocks' tree computed by Cooper, Harvey and
   Kennedy's published algorithm, the tree LLVM's Semi-NCA gives), `mlir/lib/IR/Operation.cpp` and `mlir/include/mlir/IR/OpDefinition.h` (the structural traits' `verifyTrait`s,
@@ -2378,7 +2379,9 @@ covers what.
   `mlir/lib/AsmParser/Parser.cpp` and `Parser.h` (the SSA scopes: `resolveSSAUse`, `addDefinition`, `popSSANameScope`, the
   forward references, `finalize`, the deferred location aliases, the custom operations' dialect messages; when the dialects' parsers resolve their operands and which isolate a region's
   names, read from `mlir/lib/Dialect/SCF/IR/SCF.cpp`, `OpenMPDialect.cpp`, `VectorOps.cpp`, `OpenACCCG.cpp` and
-  `mlir/test/lib/Dialect/Test/TestOpDefs.cpp` as facts) and
+  `mlir/test/lib/Dialect/Test/TestOpDefs.cpp` as facts; where a parse-time verifyInherentAttrs reports, from
+  `mlir/tools/mlir-tblgen/OpFormatGen.cpp` and `mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp`, an op name's dialect from
+  `mlir/lib/IR/MLIRContext.cpp`'s `StringAttrStorage::initialize`, as facts) and
   `mlir/lib/IR/AsmPrinter.cpp` (`SSANameState`'s local numbering, for the generic print in a diagnostic); no code copied; their
   messages are MLIR's. `test/mlir/diag_unit.ae` and `test/mlir/verify_unit.ae` hold small MLIR sections and MLIR's messages for
   them, and the MLIR test files the check reads (`mlir/test` of the same tarball) are read in place and not stored;
