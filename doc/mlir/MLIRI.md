@@ -199,12 +199,12 @@ hand. Controls: `:no-yaml` (a convolution's run without the table must fail), `:
 fail), `:break` on pooling_nhwc_max and quantized_matmul, `:yaml-echo-mutate` (mmt4d's map in the driver's print changed must
 differ).
 
-## 5. Results (2026-12-08, N2: the runtime verification, the floats and the YAML ops, on mlir2-1208 at 1a673549a)
+## 5. Results (2026-12-08, N2: the runtime verification, the floats and the YAML ops, on mlir2-1208 at c70058c23, D2 merged)
 
 `bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 119 files of
 `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU, Linalg/CPU,
-Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; mliri's own yaml-ops.mlir), 116 read by repr/mlir, 160
-runs, **158 pass**, 2 fail, every non-pass in a class; the :beside check 116 of 116 (its walks too); beside it 34 of 41: the
+Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; mliri's own yaml-ops.mlir), 118 read by repr/mlir, 162
+runs, **160 pass**, 2 fail, every non-pass in a class; the :beside check 118 of 118 (its walks too); beside it 34 of 41: the
 Linalg YAML table 1 of 1, the float semantics 18 of 18, values 11 of 11, NaN bits 4 of 11 (the other 7 in
 `:arbace-apfloat-nan`). By family (runs passing / runs; files unread):
 
@@ -220,13 +220,15 @@ Linalg YAML table 1 of 1, the float semantics 18 of 18, values 11 of 11, NaN bit
 | Standard/CPU | 3 / 3 | 0 |
 | Tensor | 8 / 8 | 0 |
 | Tosa/CPU | 0 / 0 | 1 |
-| Vector/CPU | 57 / 57 | 2 |
+| Vector/CPU | 59 / 59 | 0 |
 | mliri-own | 1 / 1 | 0 |
 
 History: at the foundation's base (7d6e45986) 98 files were read and 100 of 134 runs passed; with the integration head f841552a7
 merged (E1b's transform ops, E1's alias fix, E2's linalg regions: 17 more files read) and the convolutions, mmt4d, pack and unpack,
 124 of 159 (track N); with the runtime verification (§4), 151 of 159; with the floats (§4), 157 of 159; with the YAML ops'
-table (§4) the same, and mliri's own test of them, 158 of 160 (N2).
+table (§4) the same, and mliri's own test of them, 158 of 160; with D2's merge (vector.shuffle's inferReturnTypes: shuffle.mlir
+and 0-d-vectors.mlir read) and the 0-d masks (`vector.constant_mask [0]` and `vector.create_mask` of 0 on `vector<i1>`: the
+element is the one size's, 0 or 1; mliri gave 1), 160 of 162 (N2).
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
@@ -273,7 +275,7 @@ operand is a memref): the rule for such ops above came from it.
 
 ## 8. Next
 
-The next burst starts from: vector.shuffle's and tosa's
-readers (ML4: 3 files, D2's and P's, to measure when they land); ComplexToStandard's formulas for the other complex ops; the
+The next burst starts from: tosa's
+reader (ML4: Tosa/CPU's test-maxpool-dynamic.mlir at tosa.max_pool2d, P's; vector.shuffle's landed with D2); ComplexToStandard's formulas for the other complex ops; the
 Integration subdirectories (Linalg/CPU/ArmSVE and Vector/CPU/ArmSVE, AMX, X86: scalable vectors and target intrinsics, their
 runner `%mcr_aarch64_cmd`), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.
