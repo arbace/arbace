@@ -1,0 +1,100 @@
+(ns arbace.repr.mlir.ops.transform
+  "transform's custom syntax (doc/mlir/OPS-E1.md, E1b): hand ports of mlir/lib/Dialect/Transform/IR/TransformOps.cpp's
+  NamedSequenceOp::parse and ::print (over function_interface_impl, arbace.repr.mlir.ops.function) and its custom directives
+  parseSequenceOpOperands/printSequenceOpOperands, at llvmorg-23.1.5. Loading it registers them."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.function :as f]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; transform.named_sequence
+
+(defn- parse-named-sequence
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: transform::NamedSequenceOp::parse
+  [p state]
+  (f/parse-function-op p state false "function_type"
+                       (fn [inputs results _variadic] (c/fn-type inputs results))
+                       "arg_attrs" "res_attrs"))
+
+(defn- print-named-sequence
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: transform::NamedSequenceOp::print
+  [q op]
+  (let [t (c/get-attr op "function_type")]
+    (f/print-function-op q op (c/fn-inputs t) (c/fn-results t) false "function_type" "arg_attrs" "res_attrs")))
+
+(defn- verify-named-sequence
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: transform::NamedSequenceOp::verify (verifyNamedSequenceOp), after
+  ;; FunctionOpInterface's verifyTrait: the checks on the op's own body; those on its parents (the symbol table's
+  ;; transform.with_named_sequence, an enclosing transform op) and verifyFunctionLikeConsumeAnnotations not ported
+  [op]
+  (let [t (c/get-attr op "function_type")]
+    (or (f/verify-function-trait op (c/fn-inputs t) (c/fn-results t))
+        (let [body (first (asm/op-regions op))
+              blk (when body (second body))
+              ops (vec (when blk (drop 3 blk)))]
+          (cond
+            (or (nil? blk)) nil
+            (empty? ops) (c/op-error op "expected a non-empty body block")
+            (not= "transform.yield" (asm/op-name (peek ops))) (c/op-error op "expected 'transform.yield' as terminator")
+            :else
+            (let [terminator (peek ops)
+                  operand-types (vec (asm/op-operand-types terminator))
+                  results (vec (c/fn-results t))]
+              (if (not= (count operand-types) (count results))
+                (c/op-error terminator "expected terminator to have as many operands as the parent op has results")
+                (some (fn [i] (when (not= (nth operand-types i) (nth results i))
+                                (c/op-error terminator (str "the type of the terminator operand #" i
+                                                            " must match the type of the corresponding parent op result ("
+                                                            (c/type-text (nth operand-types i)) " vs "
+                                                            (c/type-text (nth results i)) ")"))))
+                      (range (count results))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<SequenceOpOperands>($root, type($root), $extra_bindings, type($extra_bindings))
+
+(defn- parse-sequence-op-operands
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: parseSequenceOpOperands
+  "[root root-type extra-bindings extra-binding-types]; all nil when no root operand is written."
+  [p & _]
+  (let [root-operand (asm/parse-optional-operand p)]
+    (if (nil? root-operand)
+      [nil nil [] []]
+      (let [extra-bindings (if (asm/parse-optional-comma p) (vec (asm/parse-operand-list p)) [])
+            _ (asm/parse-colon p)
+            ;; The paren is truly optional.
+            _ (asm/parse-optional-lparen p)
+            root-type (asm/parse-type p)
+            extra-binding-types (if (seq extra-bindings)
+                                  (do (asm/parse-comma p) (vec (asm/parse-type-list p)))
+                                  [])]
+        (when-not (= (count extra-binding-types) (count extra-bindings))
+          (c/emit-error! p (c/name-loc p) "expected types to be provided for all operands"))
+        ;; The paren is truly optional.
+        (asm/parse-optional-rparen p)
+        [root-operand root-type extra-bindings extra-binding-types]))))
+
+(defn- print-sequence-op-operands
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: printSequenceOpOperands
+  [q _op root root-type extra-bindings extra-binding-types]
+  (when (some? root)
+    (asm/print-operand q root)
+    (let [has-extras (boolean (seq extra-bindings))]
+      (when has-extras
+        (asm/print-string q ", ")
+        (asm/print-operands q extra-bindings))
+      (asm/print-string q " : ")
+      (when has-extras (asm/print-string q "("))
+      (asm/print-type q root-type)
+      (when has-extras
+        ;; `<< ", " << llvm::interleaved(extraBindingTypes) << ')'`
+        (doseq [t extra-binding-types] (asm/print-string q ", ") (asm/print-type q t))
+        (asm/print-string q ")")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations
+
+(asm/register-op! "transform.named_sequence" {:parse parse-named-sequence :print print-named-sequence
+                                              :verify (c/with-ods-verify verify-named-sequence)})
+(asm/register-directive! "SequenceOpOperands" {:parse parse-sequence-op-operands :print print-sequence-op-operands})
