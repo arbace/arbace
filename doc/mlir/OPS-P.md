@@ -326,6 +326,17 @@ On mlir2-P-print after merging mlir2-1208 e3bde2a86 (698dd5a50), through the gua
 | ops-test-p | 105 ok, 0 failing | 15:22:06-15:22:14 |
 | attrs | equals the record (26,560 symbols), controls hold | 15:22:20-15:22:42 |
 
+After merging mlir2-1208 546ba85e5 (D5, the records after M2 and N6; 546bb3fa5):
+
+| check | result | UTC |
+|---|---|---|
+| roundtrip | exit 0: core tier 8,886 pass, 455 expects-errors, 2 empty-entry-block; core-conversion 782 of 785; samples 10 of 10 | 15:23:36-15:28:29 |
+| print-check `--record` | **178 of 184 pass**, 6 refused, 0 fail, 0 unclassified; controls 24 of 24; IR/properties.mlir passes (D5's) | 15:28:34-15:30:27 |
+| format-test | 218 ok | 15:30:31-15:30:45 |
+| ops-test-p | 105 ok, 0 failing | 15:30:45-15:30:58 |
+| attrs | equals the record (26,560 symbols), controls hold | 15:30:58-15:31:27 |
+| `oracle selftest` (SELF-TEST) | the stub's timeout `timeout`; G's judge 7,523 pass; canonical judge 7,499 pass (413 both reject, all at the same line:col), 24 expected-error, 0 not-read (7,086 printed); the 26 controls of both judges behave; 8 min, peak 1.7 GB | 15:31:31-15:39:30 |
+
 ## Decisions
 
 - DECISION 633-P1 (a): a location the C++ takes from the source position (`getEncodedSourceLoc`: `parseOptionalLoc` without a
@@ -375,7 +386,7 @@ On mlir2-P-print after merging mlir2-1208 e3bde2a86 (698dd5a50), through the gua
 
 ## What is left
 
-After P3, print-check's 7 non-passes (6 after D5's merge, which makes IR/properties.mlir pass), each in an argued class
+After P3 and D5's merge, print-check's 6 non-passes (178 of 184 pass), each in an argued class
 (DECISION 633-P8): `:irdl-dynamic` (IRDL's loading and its verifiers, a later item), `:unverified-ir` (by design),
 `:pass-pipeline`, `:tool-cli` and `:other-tools` (outside the parse-and-print set's sense). The canonical judge waits for the
 user's record (`oracle judge --canonical` exits 3 until one is ingested); its first real run classes every printed difference
