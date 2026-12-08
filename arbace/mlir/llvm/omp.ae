@@ -43,6 +43,9 @@
    "omp.distribute" [:allocate_vars :allocator_vars :dist_schedule_chunk_size :private_vars]
    "omp.teams" [:allocate_vars :allocator_vars :dyn_groupprivate_size :if_expr :num_teams_lower :num_teams_upper_vars
                 :private_vars :reduction_vars :thread_limit_vars]
+   "omp.target" [:allocate_vars :allocator_vars :depend_vars :depend_iterated :device :dyn_groupprivate_size :has_device_addr_vars
+                 :host_eval_vars :if_expr :in_reduction_vars :is_device_ptr_vars :map_vars :map_iterated :private_vars
+                 :thread_limit_vars]
    "omp.target_data" [:device :if_expr :map_vars :map_iterated :use_device_addr_vars :use_device_ptr_vars]
    "omp.target_enter_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
    "omp.target_exit_data" [:depend_vars :depend_iterated :device :if_expr :map_vars :map_iterated]
@@ -1739,12 +1742,10 @@
                 [] bs)))))
 
 (defn- inbounds-gep-named!
-  "IRBuilder::CreateInBoundsGEP(Ty, Ptr, Idx, Name): folded to the pointer for a global and zero indices."
+  "IRBuilder<TargetFolder>::CreateInBoundsGEP(Ty, Ptr, Idx, Name): a constant pointer with constant indices folded (FoldGEP)."
   [t p idx nm]
-  (if (= :global (:k p))
-    (if (every? #(and (= :int (:k %)) (zero? (.signum (biginteger (:n %))))) idx)
-      p
-      (ompb/orefuse "a constant getelementptr of a mapped global (array_offset)"))
+  (if (and (ir/constant? p) (every? ir/constant? idx))
+    (ir/fold-gep t p idx [:inbounds] 'ptr)
     (l/emit! {:t 'ptr :name nm :form (fn [w] (list* 'getelementptr :inbounds t (l/tv w p) (map #(l/tv w %) idx)))})))
 
 (defn- altered-by-capture!
@@ -1851,10 +1852,13 @@
   (ompb/bin! 'sub (l/cast! 'ptrtoaddr a 'i64) (l/cast! 'ptrtoaddr b 'i64) nil []))
 
 (defn- const-gep1!
-  "IRBuilder::CreateConstGEP1_32(Ty, Ptr, 1) (CreateGEP(Ty, Ptr, i64 1): `i64?`): a getelementptr, not inbounds."
+  "IRBuilder<TargetFolder>::CreateConstGEP1_32(Ty, Ptr, 1) (CreateGEP(Ty, Ptr, i64 1): `i64?`): a getelementptr, not inbounds;
+  of a constant pointer folded (FoldGEP)."
   [t p i64?]
-  (when (= :global (:k p)) (ompb/orefuse "a constant getelementptr past a mapped global"))
-  (l/emit! {:t 'ptr :form (fn [w] (list 'getelementptr t (l/tv w p) (l/tv w (ir/c-int (if i64? 'i64 'i32) 1))))}))
+  (let [i (ir/c-int (if i64? 'i64 'i32) 1)]
+    (if (ir/constant? p)
+      (ir/fold-gep t p [i] [] 'ptr)
+      (l/emit! {:t 'ptr :form (fn [w] (list 'getelementptr t (l/tv w p) (l/tv w i)))}))))
 
 (defn- map-parent-with-members!
   "mapParentWithMembers: the parent's base entry (TARGET_PARAM for a target's kernel argument, PRESENT and RETURN_PARAM kept),
@@ -1994,6 +1998,98 @@
                                                 :gen-map-info gen-map-info :custom-mapper custom-mapper :mapper-fn rtl
                                                 :body-gen body-gen}))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; Offloading (O5): target regions on the host (convertOmpTarget)
+
+(defn- find-file-loc
+  "Location::findInstanceOf<FileLineColLoc>: the first file location in pre-order."
+  [loc]
+  (when (seq? loc)
+    (case (first loc)
+      file-loc loc
+      name-loc (find-file-loc (nth loc 2))
+      callsite-loc (or (find-file-loc (nth loc 1)) (find-file-loc (nth loc 2)))
+      fused-loc (some find-file-loc (second loc))
+      nil)))
+
+(defn- convert-target!
+  "convertOmpTarget on the host: the maps collected, the kernel's default and runtime attributes (the device cast to i64, else
+  -1; the target's thread_limit), the inputs (the maps' values but declare target ones, members and attach maps), the alloca
+  point, and createTarget: the body outlined (the map and has_device_addr block arguments the host's variables, the private
+  variables allocated, initialized and copied, the region inlined as omp.target, the private variables cleaned up), the
+  arrays of genMapInfos with the implicit dyn_ptr's null entry (TARGET_PARAM | LITERAL), the if clause, the dynamic
+  groupprivate size (zero-extended or truncated to i32) and its fallback."
+  [f]
+  (let [s (segs f)
+        _ (when (or (seq (:allocate_vars s)) (seq (:allocator_vars s))) (todo! f "allocate"))
+        kernel (enum-value (l/attr f :kernel_type))
+        _ (when (= "bare" kernel) (todo! f "ompx_bare"))
+        _ (when (or (seq (:in_reduction_vars s)) (l/attr f :in_reduction_byref) (l/attr f :in_reduction_syms)) (todo! f "in_reduction"))
+        _ (when (seq (:map_iterated s)) (todo! f "map/motion clause with iterator modifier"))
+        _ (when (> (count (:thread_limit_vars s)) 1) (todo! f "thread_limit with multi-dimensional values"))
+        _ (when (or (l/attr f :omp.combined) (l/attr f :omp.composite) (seq (:host_eval_vars s)))
+            (ompb/orefuse "a combined target region's host-evaluated clauses (extractHostEvalClauses, O5)"))
+        _ (when (seq (:private_vars s)) (ompb/orefuse "a target region's private clause (mappedPrivateVars, O5)"))
+        _ (when (or (seq (:depend_vars s)) (seq (:depend_iterated s)) (l/attr f :depend_kinds))
+            (ompb/orefuse "a target region's depend clause (emitTargetTask, O5)"))
+        _ (when (seq (:is_device_ptr_vars s)) (ompb/orefuse "a target region's is_device_ptr clause (O5)"))
+        region (first (l/op-regions f))
+        args (region-entry-args region)
+        hda (:has_device_addr_vars s)
+        [hda-args args] [(subvec args 0 (count hda)) (subvec args (count hda))]
+        map-vars (:map_vars s)
+        map-args (subvec args 0 (count map-vars))
+        loc (or (find-file-loc (l/op-loc f)) (fail "No file found from location"))
+        entry-info (ompb/target-entry-info (nth loc 1) (nth loc 2) (:name @l/*fn*))
+        offload-entry? (boolean (seq (get-in @l/*m* [:omp :target-triples])))
+        data (collect-map-data! map-vars [] [] hda)
+        combined (atom nil)
+        gen-map-info (fn [ip]
+                       (cfg/restore-ip! ip)
+                       (let [c (gen-map-infos! data :target)
+                             nul (ir/c-null 'ptr)
+                             c (cond-> (-> c (update :base conj nul) (update :ptrs conj nul) (update :dev conj :none)
+                                           (update :sizes conj (ir/c-int 'i64 0))
+                                           (update :types conj (bit-or (ompb/map-flag :target-param) (ompb/map-flag :literal)))
+                                           (update :mappers conj nil))
+                                 (seq (:names c)) (update :names conj nul))]
+                         (reset! combined c)
+                         c))
+        custom-mapper (fn [i] (when (nth (:mappers @combined) i) (ompb/orefuse "a user-defined mapper (O5)")) nil)
+        tl (first (:thread_limit_vars s))
+        runtime-attrs {:max-teams [nil] :target-thread-limit [(when tl (l/value-of tl))] :teams-thread-limit [nil] :max-threads nil
+                       :trip-count nil
+                       :device-id (if-let [d (first (:device s))] (ompb/int-cast! (l/value-of d) 'i64 true) (ir/c-int 'i64 -1))}
+        default-attrs {:max-teams [-1]}
+        attach (ompb/map-flag :attach)
+        inputs (vec (for [e data :when (not (or (:decl-target? e) (:member? e) (has-bits? (long (:type e)) attach)))] (:orig e)))
+        [alloca-ip dealloc] (find-alloc-insert-points!)
+        if-cond (when-let [c (first (:if_expr s))] (l/value-of c))
+        dyn (when-let [d (first (:dyn_groupprivate_size s))] (ompb/int-cast! (l/value-of d) 'i32 false))
+        fallback ({"abort" 0 "null" 1 "default_mem" 2} (or (enum-value (l/attr f :dyn_groupprivate_fallback)) "default_mem"))
+        map-var-ptr (fn [v] (l/value-of (first (:var_ptr (msegs (map-def v))))))
+        body-cb (fn [b-alloca-ip code-ip exit-b]
+                  (set! l/*cur-loc* nil)
+                  (with-isolated-values
+                    (doseq [[a v] (map vector map-args map-vars)] (l/map-value! a (map-var-ptr v)))
+                    (doseq [[a v] (map vector hda-args hda)] (l/map-value! a (map-var-ptr v)))
+                    (let [pinfo (private-vars-info f [] (+ (count hda) (count map-vars)))]
+                      (allocate-private-vars! pinfo b-alloca-ip)
+                      (cfg/restore-ip! code-ip)
+                      (init-private-vars! pinfo)
+                      (copy-first-private-vars! pinfo (l/flag? f :private_needs_barrier))
+                      (let [[cont _] (binding [*alloc-stack* (conj *alloc-stack* {:ip b-alloca-ip :dealloc [exit-b]})]
+                                       (convert-omp-op-regions! region "omp.target" false))]
+                        (cfg/restore-ip! [cont (cfg/term-id cont)])
+                        (cleanup-private-vars! pinfo)
+                        (cfg/ip)))))]
+    (when (nil? fallback) (fail "unexpected dyn_groupprivate fallback type"))
+    (cfg/restore-ip! (ompb/create-target! {:offload-entry? offload-entry? :alloca-ip alloca-ip :entry-info entry-info
+                                           :default-attrs default-attrs :runtime-attrs runtime-attrs :if-cond if-cond
+                                           :inputs inputs :gen-map-info gen-map-info :body-cb body-cb
+                                           :custom-mapper custom-mapper :nowait? (l/flag? f :nowait) :dyn-mem dyn
+                                           :fallback fallback}))))
+
 (def ^:private no-op-ops
   "convertOperation's ops that translate to nothing: their owners use them."
   #{"omp.yield" "omp.terminator" "omp.declare_mapper" "omp.declare_mapper.info" "omp.declare_reduction" "omp.critical.declare"
@@ -2053,6 +2149,7 @@
         "omp.scope" (convert-scope! f)
         "omp.sections" (convert-sections! f)
         ("omp.target_data" "omp.target_enter_data" "omp.target_exit_data" "omp.target_update") (convert-target-data! f)
+        "omp.target" (convert-target! f)
         (refuse (str "the operation " nm)))))))
 
 (defn- bool-attr
