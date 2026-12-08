@@ -576,6 +576,30 @@
 (defn- enum-value-text "The text of the enum value `v` (a C++ expression) of the enum `e`, as its printer prints it, or nil." [e ^String v]
   (when-let [n (enum-cpp-value e v)] (stringify e (long n))))
 
+(defn- op-name-of-class
+  "The op name of the C++ class `::ns::Class` (`X::getOperationName()` in a default value), or nil."
+  [^String cls]
+  (let [i (.lastIndexOf cls "::") ns (subs cls 0 (max 0 i)) c (subs cls (+ i 2))]
+    (some (fn [[nm d]] (when (and (= c (:cpp-class d)) (= ns (:cpp-namespace d))) nm)) (:op-index (asm/ods)))))
+
+(defn- integer-default
+  "An integer default value's text for an iW (uiW when `unsigned`) IntegerAttr built by getIntegerAttr(type, int64_t): a
+  decimal or hexadecimal literal, `std::numeric_limits<unsigned>::max()`, or `static_cast<[u]intN_t>(V)` (V cast to N bits),
+  then the attribute's APInt of W bits, printed signed unless unsigned; nil otherwise."
+  [^String dv ^long w unsigned]
+  (let [v (if-let [[_ u n x] (re-matches #"static_cast<(u?)int(\d+)_t>\((-?\d+)\)" dv)]
+            (let [x (biginteger x) n (Long/parseLong n)]
+              (if (= u "u") (.mod x (.shiftLeft java.math.BigInteger/ONE (int n))) x))
+            (cond (re-matches #"-?\d+" dv) (biginteger dv)
+                  (re-matches #"0x[0-9a-fA-F]+" dv) (java.math.BigInteger. (subs dv 2) 16)
+                  ;; unsigned: 32 bits on every target the pin builds for
+                  (= dv "std::numeric_limits<unsigned>::max()") (biginteger 4294967295)))]
+    (when v
+      (let [m (.shiftLeft java.math.BigInteger/ONE (int w))
+            b (.mod ^java.math.BigInteger v m)
+            b (if (and (not unsigned) (pos? w) (.testBit b (int (dec w)))) (.subtract b m) b)]
+        (str b)))))
+
 (defn- default-text
   "The text of an ODS attribute's default value (its constBuilderCall with defaultValue as $0), :none when it makes no
   attribute (a null), or nil when the engine cannot evaluate it."
@@ -585,8 +609,14 @@
       (when-let [[_ w u] (re-matches #"\$_builder\.getIntegerAttr\(\$_builder\.getIntegerType\((\d+)(, /\*isSigned=\*/false)?\), \$0\)" cb)]
         (if (and (= w "1") (not u))
           (if (contains? #{"0" "false"} dv) "false" "true")
-          (str dv " : " (if u "ui" "i") w)))
-      (when (= cb "$_builder.getStringAttr($0)") (when (.startsWith dv "\"") dv))
+          (when-let [v (integer-default dv (Long/parseLong w) (some? u))]
+            (str v " : " (if u "ui" "i") w))))
+      (when (= cb "$_builder.getStringAttr($0)")
+        (if (.startsWith dv "\"")
+          dv
+          ;; an op's name: `::mlir::bufferization::MaterializeInDestinationOp::getOperationName()`
+          (when-let [[_ cls] (re-matches #"([\w:]+)::getOperationName\(\)" dv)]
+            (when-let [nm (op-name-of-class cls)] (str "\"" nm "\"")))))
       (when (= cb "$_builder.getBoolAttr($0)") (if (contains? #{"false" "0"} dv) "false" "true"))
       (when (= cb "(($0) ? $_builder.getUnitAttr() : nullptr)") (if (contains? #{"false" "0"} dv) :none "unit"))
       (when-let [[_ t] (re-matches #"\$_builder\.getDense(I\d+|F\d+|Bool)ArrayAttr\(\$0\)" cb)]
