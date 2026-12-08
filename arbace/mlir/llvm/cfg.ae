@@ -175,6 +175,14 @@
     (add-pred! dest l/*insert*)
     v))
 
+(defn emit-condbr!
+  "IRBuilder::CreateCondBr(cond, t, e) at the builder's point and location (the uses of t, then e)."
+  [c t e]
+  (let [v (l/emit! {:t 'void :void? true :form (fn [w] (list 'br 'i1 ((:v w) c) ((:v w) t) ((:v w) e)))})]
+    (add-pred! t l/*insert*)
+    (add-pred! e l/*insert*)
+    v))
+
 (defn emit-unreachable! "new UnreachableInst at the builder's point (no location)." []
   (binding [l/*cur-loc* nil] (l/emit! {:t 'void :void? true :form (fn [_] '(unreachable))})))
 
@@ -243,6 +251,31 @@
     (binding [l/*cur-loc* loc] (with-ip [b nil] (emit-br! nb true)))
     (doseq [s (distinct-blocks (successors nb))] (phi-incoming-replace! s b nb))
     nb))
+
+(defn splice-bb!
+  "OpenMPIRBuilder's llvm::spliceBB(Builder, New, CreateBranch): the instructions from the builder's point to its block's end
+  moved to the start of `nb` (no phi updated), with `branch?` a branch to nb (the builder's location); the builder at the old
+  block's terminator (with a branch) or end, its location kept."
+  [nb branch?]
+  (let [[old before] (ip)
+        first-new (first-id nb)]
+    (when before
+      (let [^java.util.ArrayList is (:insts old)
+            tail (vec (.subList is (int (index-of old before)) (.size is)))]
+        (doseq [r tail] (move-inst! old (:id r) nb first-new))))
+    (when branch? (with-ip [old nil] (emit-br! nb true)))
+    (set! l/*insert* old)
+    (set! l/*insert-before* (when branch? (term-id old)))
+    nil))
+
+(defn users
+  "The instructions of the function using value `v`: [block id] of each, in block order (Value::uses, as far as the order of
+  replacement goes)."
+  [fnrec v]
+  (for [b (:blocks @fnrec), r (:insts b)
+        :when (not (:record r))
+        :when (some #(same? v %) (:operands (inst-info r)))]
+    [b (:id r)]))
 
 (defn split-bb!
   "OpenMPIRBuilder's llvm::splitBB(Builder, CreateBranch, Name): a new block after the builder's block named `nm` (the old block's

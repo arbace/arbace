@@ -29,7 +29,8 @@
 
 (def ^:private operand-names
   {"omp.parallel" [:allocate_vars :allocator_vars :if_expr :num_threads_vars :private_vars :reduction_vars]
-   "omp.taskwait" [:depend_vars :depend_iterated]})
+   "omp.taskwait" [:depend_vars :depend_iterated]
+   "omp.wsloop" [:allocate_vars :allocator_vars :linear_vars :linear_step_vars :private_vars :reduction_vars :schedule_chunk]})
 
 (defn- segs
   "The op's operands by their ODS names (AttrSizedOperandSegments' sizes), each a vector of the MLIR values."
@@ -37,7 +38,11 @@
   (let [names (or (operand-names (l/op-name f)) (fail (str "the operands of " (l/op-name f))))
         opds (vec (l/op-operands f))
         seg (l/dense-i32 (l/attr f :operandSegmentSizes))
-        seg (if (seq seg) seg (if (= 1 (count names)) [(count opds)] (fail (str (l/op-name f) "'s operand segments"))))]
+        ;; absent: one group takes every operand; with no operand (a property left at its default) every group is empty
+        seg (cond (seq seg) seg
+                  (= 1 (count names)) [(count opds)]
+                  (empty? opds) (vec (repeat (count names) 0))
+                  :else (fail (str (l/op-name f) "'s operand segments")))]
     (when-not (= (count seg) (count names)) (fail (str (l/op-name f) "'s operand segments " (pr-str seg))))
     (loop [ns names ss seg i 0 out {}]
       (if-let [n (first ns)]
@@ -69,9 +74,11 @@
 (defn- convert-omp-op-regions!
   "convertOmpOpRegions: the builder's block split at its point (\"omp.region.cont\", the continuation), the region's blocks
   made after it (named `block-name`), its branch retargeted to the region's entry, the blocks converted, each omp.terminator
-  and omp.yield a branch to the continuation (its operands the continuation's phis' incoming values, `phis?`). [continuation
-  phis]."
-  [region block-name phis?]
+  and omp.yield a branch to the continuation (its operands the continuation's phis' incoming values from the block, `phis?`),
+  each block of a loop wrapper's region (`wrapper?`) a branch to it; the branch at the location of the block's last op.
+  [continuation phis]."
+  ([region block-name phis?] (convert-omp-op-regions! region block-name phis? false))
+  ([region block-name phis? wrapper?]
   (let [fnrec l/*fn*
         cont (cfg/split-bb! fnrec true "omp.region.cont")
         source l/*insert*
@@ -79,7 +86,7 @@
         bmap (reduce (fn [m b] (assoc m (l/mlir-block-name b) (cfg/create-block! fnrec block-name (cfg/next-block fnrec source))))
                      {} blocks)
         source-term (cfg/term-id source)
-        yields (keep (fn [b] (let [t (last (l/mlir-block-ops b))] (when (= "omp.yield" (l/op-name t)) t))) blocks)
+        yields (when-not wrapper? (keep (fn [b] (let [t (last (l/mlir-block-ops b))] (when (= "omp.yield" (l/op-name t)) t))) blocks))
         types (when (seq yields) (mapv l/ltype (l/op-operand-types (first yields))))
         _ (when (and (seq types) (not phis?)) (fail "expected continuation block PHIs if converted regions yield values"))
         phis (when phis?
@@ -96,12 +103,15 @@
     (l/convert-blocks! blocks bmap
                        (fn [b]
                          (let [t (last (l/mlir-block-ops b))]
-                           (when (omp-terminator? t)
-                             (let [llbb l/*insert*]
-                               (cfg/emit-br! cont true)
-                               (doseq [[[_ ^java.util.ArrayList incoming] v] (map vector phis (l/operand-values t))]
-                                 (.add incoming [v llbb])))))))
-    [cont (mapv first phis)]))
+                           (binding [l/*cur-loc* (dbg/translate-loc (l/op-loc t) (:sp @fnrec))]
+                             (cond
+                               wrapper? (cfg/emit-br! cont true)
+                               (omp-terminator? t)
+                               (let [llbb (bmap (l/mlir-block-name b))]
+                                 (cfg/emit-br! cont true)
+                                 (doseq [[[_ ^java.util.ArrayList incoming] v] (map vector phis (l/operand-values t))]
+                                   (.add incoming [v llbb]))))))))
+    [cont (mapv first phis)])))
 
 (defn- construct-cancellable?
   "constructIsCancellable: an omp.cancel or omp.cancellation_point nested in the op."
@@ -321,6 +331,105 @@
                                       :if-cond if-cond :num-threads num-threads :proc-bind pb :cancellable? cancellable?})]
     (cfg/restore-ip! after)))
 
+(def ^:private loop-wrappers "LoopWrapperInterface's ops." #{"omp.wsloop" "omp.simd" "omp.distribute" "omp.loop" "omp.taskloop"})
+
+(def ^:dynamic *loop-info*
+  "The OpenMPLoopInfoStackFrame of the outermost loop wrapper being converted: an atom of the CanonicalLoopInfo its loop nest
+  made."
+  nil)
+
+(defn- direct-parent "The omp op around the current one (its parent op, as far as omp ops nest)." []
+  (let [ps *omp-parents*] (when (> (count ps) 1) (nth ps (- (count ps) 2)))))
+
+(defn- check-wsloop!
+  "checkImplementationStatus of omp.wsloop: allocate, order, a reduction modifier other than task."
+  [f s]
+  (when (or (seq (:allocate_vars s)) (seq (:allocator_vars s))) (todo! f "allocate"))
+  (when (or (l/attr f :order) (l/attr f :order_mod)) (todo! f "order"))
+  (when-let [m (l/attr f :reduction_mod)]
+    (let [m (l/enum-str m)]
+      (when (not= m "defaultmod")
+        (if (not= m "task")
+          (todo! f "reduction with modifier")
+          (when (some true? (let [b (l/resolve-alias (l/attr f :reduction_byref))] (if (seq? b) (nth b 2 []) [])))
+            (todo! f "task reduction modifier with by-ref reduction")))))))
+
+(defn- sext-or-trunc!
+  "IRBuilder<TargetFolder>::CreateSExtOrTrunc."
+  [v t]
+  (let [a (long (ir/int-width (:t v))) b (long (ir/int-width t))]
+    (cond (= a b) v (> a b) (l/cast! 'trunc v t) :else (l/cast! 'sext v t))))
+
+(defn- convert-wsloop!
+  "convertOmpWsloop on the host: the private variables (allocatePrivateVars, initPrivateVars, copyFirstPrivateVars), the
+  region converted as omp.wsloop.region (its loop nest a canonical loop), then applyWorkshareLoop with the schedule, the
+  private variables' dealloc regions after the loop."
+  [f]
+  (let [s (segs f)
+        _ (check-wsloop! f s)
+        _ (when (seq (:linear_vars s)) (ompb/orefuse "omp.wsloop's linear clause (O3b)"))
+        _ (when (seq (:reduction_vars s)) (ompb/orefuse "omp.wsloop's reduction clause (O3b)"))
+        _ (when (= "omp.distribute" (direct-parent)) (ompb/orefuse "omp.wsloop in omp.distribute (O4)"))
+        _ (when (construct-cancellable? f) (ompb/orefuse "a cancellable worksharing loop (O4)"))
+        region (first (l/op-regions f))
+        loop-op (first (l/mlir-block-ops (first (l/region-blocks region))))
+        _ (when-not (= "omp.loop_nest" (l/op-name loop-op)) (ompb/orefuse (str "omp.wsloop around " (l/op-name loop-op))))
+        step (l/value-of (nth (l/op-operands loop-op) (* 2 (quot (count (l/op-operands loop-op)) 3))))
+        iv-t (:t step)
+        kind (some-> (l/attr f :schedule_kind) l/enum-str)
+        chunk (when-let [c (first (:schedule_chunk s))] (sext-or-trunc! (l/value-of c) iv-t))
+        info (private-vars-info f (:private_vars s) 0)
+        [alloca-ip _] (find-alloc-insert-points!)
+        _ (allocate-private-vars! info alloca-ip)
+        _ (init-private-vars! info)
+        _ (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
+        ordered? (some? (l/attr f :ordered))
+        mod (some-> (l/attr f :schedule_mod) l/enum-str)
+        simd? (l/flag? f :schedule_simd)
+        needs-barrier? (not (l/flag? f :nowait))
+        _ (ompb/push-fini! (fn [_] nil) :for false)
+        dl l/*cur-loc*
+        [cont _] (convert-omp-op-regions! region "omp.wsloop.region" false true)
+        cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
+    (cfg/restore-ip! [cont (cfg/first-id cont)])
+    (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic") (= mod "nonmonotonic") ordered?)
+    (ompb/pop-fini!)
+    (cleanup-private-vars! info)))
+
+(defn- convert-loop-nest!
+  "convertOmpLoopNest: a canonical loop per induction variable (signed, the trip counts computed before the outermost), the
+  region converted in the innermost body as omp.loop_nest.region; the outermost loop the loop wrapper's (collapse and tiling
+  of more than one loop: O3b). The builder after the loop."
+  [f]
+  (let [opds (vec (l/op-operands f))
+        n (quot (count opds) 3)
+        lbs (subvec opds 0 n) ubs (subvec opds n (* 2 n)) steps (subvec opds (* 2 n))
+        region (first (l/op-regions f))
+        ivs (region-entry-args region)
+        inclusive? (l/flag? f :loop_inclusive)
+        dl l/*cur-loc*
+        omp-ip (cfg/ip)
+        clis (atom [])
+        body-ips (atom [])
+        body-gen (fn [ip iv]
+                   (l/map-value! (nth ivs (count @clis)) iv)
+                   (swap! body-ips conj ip)
+                   (when (= (count @clis) (dec n))
+                     (cfg/restore-ip! ip)
+                     (let [[cont _] (convert-omp-op-regions! region "omp.loop_nest.region" false)]
+                       (cfg/restore-ip! [cont (cfg/first-id cont)]))))]
+    (when (l/attr f :tile_sizes) (ompb/orefuse "omp.loop_nest's tile sizes (O3b)"))
+    (when (> (long (or (some-> (l/attr f :collapse_num_loops) l/int-value) 1)) 1) (ompb/orefuse "omp.loop_nest's collapse (O3b)"))
+    (dotimes [i n]
+      (let [[loc compute] (if (zero? i) [omp-ip omp-ip] [(peek @body-ips) (ompb/cli-preheader-ip (first @clis))])
+            cli (binding [l/*cur-loc* dl]
+                  (ompb/create-canonical-loop! loc body-gen (l/value-of (lbs i)) (l/value-of (ubs i)) (l/value-of (steps i))
+                                               true inclusive? compute "loop"))]
+        (swap! clis conj cli)))
+    (let [after (ompb/cli-after-ip (first @clis))]
+      (when *loop-info* (reset! *loop-info* (first @clis)))
+      (cfg/restore-ip! after))))
+
 (def ^:private no-op-ops
   "convertOperation's ops that translate to nothing: their owners use them."
   #{"omp.yield" "omp.terminator" "omp.declare_mapper" "omp.declare_mapper.info" "omp.declare_reduction" "omp.critical.declare"
@@ -348,6 +457,10 @@
                          (when (l/flag? f :nowait) (todo! f "nowait"))
                          (ompb/create-taskwait!))
         "omp.parallel" (convert-parallel! f)
+        "omp.wsloop" (if (and (loop-wrappers nm) (not (loop-wrappers (direct-parent))))
+                       (binding [*loop-info* (atom nil)] (convert-wsloop! f))
+                       (convert-wsloop! f))
+        "omp.loop_nest" (convert-loop-nest! f)
         (refuse (str "the operation " nm)))))))
 
 (defn- bool-attr

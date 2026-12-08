@@ -240,17 +240,23 @@
             (> k 64) ""
             :else (recur (get-in n [:f :scope]) (inc k))))))
 
-(defn srcloc!
-  "getOrCreateSrcLocStr(LocationDescription): the builder's debug location's ;file;function;line;column;; (the module's name
-  for an empty file, the function's for an empty subprogram name), else ;unknown;unknown;0;0;;."
-  []
-  (if-let [loc l/*cur-loc*]
+(defn srcloc-dl!
+  "getOrCreateSrcLocStr(DebugLoc, F): the location's ;file;function;line;column;; (the module's name for an empty file, F's
+  name, when given, for an empty subprogram name), else ;unknown;unknown;0;0;;."
+  [loc fname]
+  (if loc
     (let [st @dbg/*dt*
           f (:f loc)
           file (let [x (di-scope-file st (:scope f))] (if (= "" x) "LLVMDialectModule" x))
-          func (let [x (di-subprogram-name st (:scope f))] (if (= "" x) (:name @l/*fn*) x))]
+          func (let [x (di-subprogram-name st (:scope f))] (if (and (= "" x) fname) fname x))]
       (srcloc-str! (str ";" file ";" func ";" (:line f) ";" (:column f 0) ";;")))
     (srcloc-str! ";unknown;unknown;0;0;;")))
+
+(defn srcloc!
+  "getOrCreateSrcLocStr(LocationDescription): the builder's debug location's (the function's name for an empty subprogram
+  name)."
+  []
+  (srcloc-dl! l/*cur-loc* (:name @l/*fn*)))
 
 (defn ident!
   "getOrCreateIdent: the ident_t of the location, its flags (KMPC added) and reserve2 flags: cached, else a global of the module
@@ -829,3 +835,301 @@
         (let [ui-b (cfg/block-containing outer-fn (:id ui))]
           (cfg/erase! ui-b (:id ui))
           [ui-b nil])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Canonical loops (CanonicalLoopInfo, createLoopSkeleton, createCanonicalLoop, calculateCanonicalLoopTripCount)
+
+(defn bin!
+  "IRBuilder::CreateBinOp (the ConstantFolder: two integer constants folded), named `nm`, its wrap flags `flags`."
+  [op a b nm flags]
+  (or (when (and (ir/constant? a) (ir/constant? b)) (ir/fold-binop op a b flags))
+      (l/emit! {:t (:t a) :name nm :form (fn [w] (list* op (concat flags [(:t a) ((:v w) a) ((:v w) b)])))})))
+
+(defn icmp! "IRBuilder::CreateICmp: two constants folded." [p a b nm]
+  (if (and (ir/constant? a) (ir/constant? b))
+    (ir/fold-icmp p a b)
+    (l/emit! {:t 'i1 :name nm :form (fn [w] (list 'icmp (keyword p) (:t a) ((:v w) a) ((:v w) b)))})))
+
+(defn select!
+  "IRBuilder::CreateSelect with the ConstantFolder: folded only when the condition and both values are constants."
+  [c a b nm]
+  (if (and (ir/constant? c) (ir/constant? a) (ir/constant? b) (= :int (:k c)))
+    (if (zero? (.signum (biginteger (:n c)))) b a)
+    (l/emit! {:t (:t a) :name nm :form (fn [w] (list 'select (l/tv w c) (l/tv w a) (l/tv w b)))})))
+
+(defn phi!
+  "IRBuilder::CreatePHI: the phi and its incoming list ([value block] pairs, added in order)."
+  [t nm]
+  (let [incoming (java.util.ArrayList.)]
+    [(l/emit! {:t t :name nm :phi incoming
+               :form (fn [w] (apply list 'phi t (map (fn [[x blk]] [((:v w) x) ((:v w) blk)]) incoming)))})
+     incoming]))
+
+(defn- rec-value "The value of an instruction record." [r] {:k :local :t (:t r) :id (:id r) :inst r})
+
+(defn cli-preheader [{:keys [header latch]}] (first (remove #(cfg/same? latch %) (:preds header))))
+(defn cli-body [{:keys [cond]}] (first (:succs (cfg/inst-info (cfg/terminator cond)))))
+(defn cli-after [{:keys [exit]}] (first (cfg/successors exit)))
+(defn cli-indvar [{:keys [header]}] (rec-value (first (:insts header))))
+(defn cli-trip-count [{:keys [cond]}] (second (:operands (cfg/inst-info (first (:insts cond))))))
+(defn cli-preheader-ip [cli] (let [p (cli-preheader cli)] [p (cfg/term-id p)]))
+(defn cli-body-ip [cli] (let [b (cli-body cli)] [b (cfg/first-id b)]))
+(defn cli-after-ip [cli] (let [a (cli-after cli)] [a (cfg/first-id a)]))
+
+(defn cli-set-trip-count!
+  "CanonicalLoopInfo::setTripCount: the condition's compare takes the new trip count."
+  [{:keys [cond] :as cli} tc]
+  (cfg/replace-uses-in! cond (:id (first (:insts cond))) (cli-trip-count cli) tc))
+
+(defn cli-map-indvar!
+  "CanonicalLoopInfo::mapIndVar: the induction variable's uses outside the condition and the latch replaced by the updater's
+  value (its own uses kept)."
+  [{:keys [cond latch] :as cli} updater]
+  (let [iv (cli-indvar cli)
+        uses (vec (remove (fn [[b _]] (or (cfg/same? b cond) (cfg/same? b latch))) (cfg/users (:fn cli) iv)))
+        nv (updater iv)]
+    (doseq [[b id] uses] (cfg/replace-uses-in! b id iv nv))
+    nv))
+
+(defn- loop-skeleton!
+  "createLoopSkeleton: the blocks omp_NAME.preheader, .header, .cond, .body (before `pre-before`), .inc, .exit, .after (before
+  `post-before`), at the location `dl`, the induction variable counting from 0 by 1 (nuw) while below the trip count."
+  [fnrec tc pre-before post-before nm dl]
+  (let [t (:t tc)
+        blk (fn [suffix before] (cfg/create-block! fnrec (str "omp_" nm "." suffix) before))
+        pre (blk "preheader" pre-before)
+        header (blk "header" pre-before)
+        cnd (blk "cond" pre-before)
+        body (blk "body" pre-before)
+        latch (blk "inc" post-before)
+        exit (blk "exit" post-before)
+        after (blk "after" post-before)]
+    (binding [l/*fn* fnrec l/*cur-loc* dl l/*insert* nil l/*insert-before* nil]
+      (cfg/set-ip-end! pre) (cfg/emit-br! header true)
+      (cfg/set-ip-end! header)
+      (let [[iv incoming] (phi! t (str "omp_" nm ".iv"))]
+        (.add ^java.util.ArrayList incoming [(ir/c-int t 0) pre])
+        (cfg/emit-br! cnd true)
+        (cfg/set-ip-end! cnd)
+        (let [cmp (icmp! "ult" iv tc (str "omp_" nm ".cmp"))]
+          (cfg/emit-condbr! cmp body exit))
+        (cfg/set-ip-end! body) (cfg/emit-br! latch true)
+        (cfg/set-ip-end! latch)
+        (let [nx (bin! 'add iv (ir/c-int t 1) (str "omp_" nm ".next") [:nuw])]
+          (cfg/emit-br! header true)
+          (.add ^java.util.ArrayList incoming [nx latch]))
+        (cfg/set-ip-end! exit) (cfg/emit-br! after true)))
+    {:header header :cond cnd :latch latch :exit exit :fn fnrec}))
+
+(defn create-canonical-loop-tc!
+  "createCanonicalLoop(Loc, BodyGenCB, TripCount, Name): the skeleton after the builder's block, the block split at the builder
+  (its rest moved to the after block, spliceBB) and branched to the preheader, then `body-gen` called with the body's point
+  and the induction variable. The loop."
+  [body-gen tc nm]
+  (let [fnrec l/*fn*
+        dl l/*cur-loc*
+        bb l/*insert*
+        nxt (cfg/next-block fnrec bb)
+        cli (loop-skeleton! fnrec tc nxt nxt nm dl)]
+    (cfg/splice-bb! (cli-after cli) false)
+    (cfg/emit-br! (cli-preheader cli) true)
+    (body-gen (cli-body-ip cli) (cli-indvar cli))
+    cli))
+
+(defn trip-count!
+  "calculateCanonicalLoopTripCount at the builder: the number of iterations from start to stop by step (signed: the step's sign
+  normalized; inclusive or not), named omp_NAME.tripcount."
+  [start stop step signed? inclusive? nm]
+  (let [t (:t start)
+        zero (ir/c-int t 0) one (ir/c-int t 1)
+        [incr span zero-cmp]
+        (if signed?
+          (let [neg? (icmp! "slt" step zero nil)
+                incr (select! neg? (bin! 'sub zero step nil []) step nil)
+                lb (select! neg? stop start nil)
+                ub (select! neg? start stop nil)
+                span (bin! 'sub ub lb nil [:nsw])
+                zc (icmp! (if inclusive? "slt" "sle") ub lb nil)]
+            [incr span zc])
+          [step (bin! 'sub stop start nil [:nuw]) (icmp! (if inclusive? "ult" "ule") stop start nil)])
+        count-if-looping (if inclusive?
+                           (bin! 'add (bin! 'udiv span incr nil []) one nil [])
+                           (let [two (bin! 'add (bin! 'udiv (bin! 'sub span one nil []) incr nil []) one nil [])
+                                 one-cmp (icmp! "ule" span incr nil)]
+                             (select! one-cmp one two nil)))]
+    (select! zero-cmp zero count-if-looping (str "omp_" nm ".tripcount"))))
+
+(defn create-canonical-loop!
+  "createCanonicalLoop(Loc, BodyGenCB, Start, Stop, Step, IsSigned, InclusiveStop, ComputeIP): the trip count at `compute-ip`
+  (nil: the builder's point), then the loop at the builder's point (`loc-ip`), its body given start + iv * step."
+  [loc-ip body-gen start stop step signed? inclusive? compute-ip nm]
+  (let [dl l/*cur-loc*
+        tc (cfg/with-guard
+             (if compute-ip (cfg/with-ip compute-ip (binding [l/*cur-loc* dl] (trip-count! start stop step signed? inclusive? nm)))
+                 (cfg/with-ip loc-ip (binding [l/*cur-loc* dl] (trip-count! start stop step signed? inclusive? nm)))))]
+    ;; without a compute point the loop's point is the builder's after the trip count: the same point
+    (cfg/with-guard
+      (cfg/restore-ip! loc-ip)
+      (set! l/*cur-loc* dl)
+      (create-canonical-loop-tc!
+        (fn [[b before] iv]
+          (cfg/restore-ip! [b before])
+          (let [span (bin! 'mul iv step nil [])
+                ind (bin! 'add span start nil [])]
+            (body-gen (cfg/ip) ind)))
+        tc nm))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Worksharing loops (applyWorkshareLoop, applyStaticWorkshareLoop, applyDynamicWorkshareLoop)
+
+(def ^:private sched
+  "OMPScheduleType's values (llvm/include/llvm/Frontend/OpenMP/OMPConstants.h)."
+  {:static-chunked 1 :static 2 :dynamic-chunked 3 :guided-chunked 4 :runtime 5 :auto 6 :guided-simd 14 :runtime-simd 15
+   :distribute-chunked 27 :distribute 28
+   :unordered 32 :ordered 64 :nomerge 128 :monotonic (bit-shift-left 1 29) :nonmonotonic (bit-shift-left 1 30)})
+
+(defn schedule-type
+  "computeOpenMPScheduleType: the base schedule of the clause's kind, its ordering and monotonicity modifiers."
+  ^long [kind chunk? simd? monotonic? nonmonotonic? ordered?]
+  (let [base (case kind
+               ("static" nil) (if chunk? (sched :static-chunked) (sched :static))
+               "dynamic" (sched :dynamic-chunked)
+               "guided" (if simd? (sched :guided-simd) (sched :guided-chunked))
+               "auto" (sched :auto)
+               "runtime" (if simd? (sched :runtime-simd) (sched :runtime))
+               (orefuse (str "the schedule kind " kind)))
+        ord (bit-or (long base) (long (if ordered? (sched :ordered) (sched :unordered))))
+        ord (cond (= ord (bit-or (sched :guided-simd) (sched :ordered))) (bit-or (sched :guided-chunked) (sched :ordered))
+                  (= ord (bit-or (sched :runtime-simd) (sched :ordered))) (bit-or (sched :runtime) (sched :ordered))
+                  :else ord)
+        b (bit-and ord 31)]
+    (cond monotonic? (bit-or ord (long (sched :monotonic)))
+          nonmonotonic? (bit-or ord (long (sched :nonmonotonic)))
+          (or (= b (sched :static)) (= b (sched :static-chunked)) ordered?) ord
+          :else (bit-or ord (long (sched :nonmonotonic))))))
+
+(defn- width-suffix [t]
+  (case (long (ir/int-width t)) 32 "4u" 64 "8u" (fail "unknown OpenMP loop iterator bitwidth")))
+
+(defn- first-non-phi-dbg-alloca
+  "BasicBlock::getFirstNonPHIOrDbgOrAlloca: the id of the block's first instruction that is no phi, debug record or alloca."
+  [b]
+  (some #(when-not (or (:phi %) (:record %) (alloca-info %)) (:id %)) (:insts b)))
+
+(defn- bound-allocas!
+  "The allocas of the bounds the runtime's init function computes: p.lastiter (i32), p.lowerbound, p.upperbound, p.stride."
+  [[ab _] t]
+  (cfg/with-ip [ab (first-non-phi-dbg-alloca ab)]
+    [(alloca! 'i32 "p.lastiter") (alloca! t "p.lowerbound") (alloca! t "p.upperbound") (alloca! t "p.stride")]))
+
+(defn- apply-static!
+  "applyStaticWorkshareLoop: __kmpc_for_static_init_{4u,8u} in the preheader on the bounds 0 and trip count - 1, the loop's trip
+  count and induction variable rebased on the bounds it gives, __kmpc_for_static_fini in the exit, then the loop's barrier."
+  [dl cli alloca-ip needs-barrier?]
+  (let [_ (cfg/restore-ip! (cli-preheader-ip cli))
+        _ (set! l/*cur-loc* dl)
+        src (srcloc-dl! dl nil)
+        loc (ident! src (ident-flag "WORK_LOOP") 0)
+        iv (cli-indvar cli)
+        t (:t iv)
+        init-nm (str "__kmpc_for_static_init_" (width-suffix t))
+        _ (runtime-function! init-nm)
+        _ (runtime-function! "__kmpc_for_static_fini")
+        [plast plb pub pstride] (bound-allocas! alloca-ip t)
+        pre (cli-preheader cli)
+        zero (ir/c-int t 0) one (ir/c-int t 1)]
+    (cfg/restore-ip! [pre (cfg/term-id pre)])
+    (store! zero plb)
+    (store! (bin! 'sub (cli-trip-count cli) one nil []) pub)
+    (store! one pstride)
+    (let [tid (thread-id! (ident! src 0 0))]
+      (runtime-call! init-nm [loc tid (ir/c-int 'i32 (bit-or (long (sched :static)) (long (sched :unordered)))) plast plb pub pstride one zero] nil)
+      (let [lb (load! t plb nil)
+            iub (load! t pub nil)
+            tc (bin! 'add (bin! 'sub iub lb nil []) one nil [])]
+        (cli-set-trip-count! cli tc)
+        (cli-map-indvar! cli (fn [old]
+                               (let [body (cli-body cli)]
+                                 (cfg/restore-ip! [body (cfg/first-non-phi-id body)])
+                                 (set! l/*cur-loc* dl)
+                                 (bin! 'add old lb nil []))))
+        (let [ex (:exit cli)]
+          (cfg/restore-ip! [ex (cfg/term-id ex)])
+          (runtime-call! "__kmpc_for_static_fini" [loc tid] nil))
+        (when needs-barrier?
+          (set! l/*cur-loc* dl)
+          (create-barrier! :for false false))
+        (cli-after-ip cli)))))
+
+(defn- apply-dynamic!
+  "applyDynamicWorkshareLoop: __kmpc_dispatch_init_{4u,8u} in the preheader (bounds 1 and the trip count, the chunk), an outer
+  loop omp_PREHEADER.outer.cond around the loop calling __kmpc_dispatch_next_{4u,8u}, the loop's bounds the ones it gives,
+  __kmpc_dispatch_fini_{4u,8u} in the latch when ordered, the loop's barrier in its exit."
+  [dl cli alloca-ip sched-type needs-barrier? chunk]
+  (let [ordered? (= (bit-and sched-type (long (sched :ordered))) (long (sched :ordered)))
+        _ (set! l/*cur-loc* dl)
+        src (srcloc-dl! dl nil)
+        loc (ident! src (ident-flag "WORK_LOOP") 0)
+        iv (cli-indvar cli)
+        t (:t iv)
+        sfx (width-suffix t)
+        _ (runtime-function! (str "__kmpc_dispatch_init_" sfx))
+        _ (runtime-function! (str "__kmpc_dispatch_next_" sfx))
+        [plast plb pub pstride] (bound-allocas! alloca-ip t)
+        pre (cli-preheader cli)
+        one (ir/c-int t 1)
+        _ (cfg/restore-ip! [pre (cfg/term-id pre)])
+        _ (store! one plb)
+        ub (cli-trip-count cli)
+        _ (store! ub pub)
+        _ (store! one pstride)
+        {:keys [header exit cond latch]} cli
+        fnrec (:fn cli)
+        after-ip (cli-after-ip cli)
+        chunk (or chunk one)
+        tid (thread-id! (ident! src 0 0))
+        _ (runtime-call! (str "__kmpc_dispatch_init_" sfx) [loc tid (ir/c-int 'i32 sched-type) one ub one chunk] nil)
+        pre-name (or (l/value-name fnrec (:id pre)) "")
+        outer (cfg/create-block! fnrec (str pre-name ".outer.cond") nil)]
+    (cfg/set-ip-end! outer)
+    (let [res (runtime-call! (str "__kmpc_dispatch_next_" sfx) [loc tid plast plb pub pstride] nil)
+          more (icmp! "ne" res (ir/c-int 'i32 0) nil)
+          lb (bin! 'sub (load! t plb nil) one "lb" [])]
+      (cfg/emit-condbr! more header exit)
+      ;; the header's phi: from the outer condition, the lower bound
+      (let [^java.util.ArrayList inc (:phi (first (:insts header)))]
+        (.set inc 0 [lb outer]))
+      (cfg/replace-uses-in! pre (cfg/term-id pre) header outer)
+      ;; the inner condition: the upper bound the runtime gave, its exit the outer condition
+      (cfg/restore-ip! [cond (cfg/first-non-phi-id cond)])
+      (let [cmp (first (:insts cond))
+            ub2 (load! t pub "ub")]
+        (cfg/replace-uses-in! cond (:id cmp) ub ub2))
+      (let [br (cfg/terminator cond)]
+        ;; setSuccessor(1, OuterCond)
+        (cfg/replace-uses-in! cond (:id br) exit outer))
+      (when ordered?
+        (cfg/restore-ip! [latch (cfg/term-id latch)])
+        (runtime-call! (str "__kmpc_dispatch_fini_" sfx) [loc tid] nil))
+      (when needs-barrier?
+        (cfg/restore-ip! [exit (cfg/term-id exit)])
+        (set! l/*cur-loc* dl)
+        (create-barrier! :for false false))
+      after-ip)))
+
+(defn apply-workshare-loop!
+  "applyWorkshareLoop on the host: the effective schedule's static or dynamic scheme (a chunked static one, and distribute's,
+  refused: O3b/O4). The point after the loop."
+  [dl cli alloca-ip needs-barrier? kind chunk simd? monotonic? nonmonotonic? ordered?]
+  (when (target-device?) (orefuse "a worksharing loop on the target device (O5)"))
+  (let [st (schedule-type kind (some? chunk) simd? monotonic? nonmonotonic? ordered?)
+        is-ordered? (= (bit-and st (long (sched :ordered))) (long (sched :ordered)))
+        base (bit-and st 31)]
+    (cfg/with-guard
+      (cond
+        (= base (sched :static))
+        (if is-ordered? (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk) (apply-static! dl cli alloca-ip needs-barrier?))
+        (= base (sched :static-chunked))
+        (if is-ordered? (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk)
+            (orefuse "a static schedule with a chunk (applyStaticChunkedWorkshareLoop's loop metadata, O3b)"))
+        :else (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk)))))
