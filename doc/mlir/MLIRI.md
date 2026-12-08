@@ -537,8 +537,8 @@ line in sparse_rewrite_push_back.mlir is `// CHECK (`, without the colon, no dir
 maskable op run unmasked, vector.mask's rule before N7 had one), `mask-ignored-outerproduct` (ArmSME's outerproduct-f32.mlir#20),
 `no-arm-sme-tile-print` (tile-fill.mlir) and `no-arm-sme-masked-outerproduct` (outerproduct-f64.mlir#17; `--no-arm-sme`: the run
 as if its pipeline had no -test-lower-to-arm-sme), `break-index-cmp`, `break-complex-sqrt` and `complex-fast-all` (enums.mlir;
-`--complex-fast-all`: every complex op as if its fastmath were fast, the flags' reading before N7). 74 controls, all as they must
-be.
+`--complex-fast-all`: every complex op as if its fastmath were fast, the flags' reading before N7), `break-memref-reshape` and
+`vector-print-format` (reshape.mlir, R2's two gaps). 76 controls, all as they must be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -838,37 +838,58 @@ numbers: the digest is compared, the stats file keeps them).
 The comparison of the two tables has its control too, `edn-conv-dilation` (`test/mlir/controls-m2g.tsv`, kind `edn-mutate`: the
 edn's table with conv_2d_nhwc_hwcf's dilation symbol changed must no longer read as the pin's YAML's).
 
+**R2's two gaps** (track R2's mlir-runner check, `bin/repr-mlir runner check`, which runs `test/mlir-runner`'s programs on mliri
+through eval's harness: mlir-runner/memref-reshape.mlir#1, `:mliri-op`, and mlir-runner/utils.mlir#4, `:mliri-runtime-function`).
+`memref.reshape` (MemRefOps.td's ReshapeOp) views the source's buffer in the shape its shape operand holds, with row-major
+strides; MemRefToLLVM.cpp's MemRefReshapeOpLowering gives a ranked result its type's static sizes and its type's offset (0: the
+result's layout is the identity) and an unranked result the shape operand's length as its rank and the source's offset, as
+mliri now does. The runtime function `printMemrefVector4x4xf32` (RunnerUtils.cpp, a StridedMemRefType of `Vector2D<4, 4,
+float>`: the prefix "Memref ") prints each element by RunnerUtils.h's VectorDataPrinter: "(" the first row, ", ", the middle
+rows each after twice as many spaces as dimensions follow and before ", ", the last after as many spaces, ")"; a newline after
+each but the last when more than one dimension follows. Both runs pass with the driver of this section (the runner check's
+record is R's: `bin/repr-mlir runner check --record` moves the two rows once N7 is merged). `test/mlir/mliri-own/reshape.mlir`
+holds both, its CHECK lines by hand under `--strict-whitespace` (the reshapes of a 3x4 memref to 2x6, to 12 through unranked
+types, to 2x2x3, a store through a reshaped view seen in the source, and a 1x2 memref of vector<4x4xf32>), checked also with
+LLVM's FileCheck on mliri's output. Its controls: `break-memref-reshape` (a `:break` of an op whose result is a memref moves the
+result's view one element further, the buffer as it was: perturb's memref case, new) and `vector-print-format` (the driver's
+`--vector-print-format`: the vector elements in vector.print's format, as a printer that reused it would).
+
 **mask.mlir** (`test/mlir/mliri-own/mask.mlir`): each maskable op under vector.mask, with and without accumulator and passthru,
 the neutral values of a masked reduction over no lane, and an empty vector.mask; its CHECK lines computed by hand from the rules
 above.
 
 ### 10.1 Results
 
-2026-12-08, N7 on 0aec18b55 (mlir2-N-mliri, N7's 69ff4e77c with mlir2-1208 546ba85e5 merged), each command one guarded process.
-`bin/repr-mlir eval --record` 15:50:41Z to 15:53:23Z: 292 files, 292 read, **622 runs, 600 pass**, 22 fail; beside 292 of 292;
-floats 41 of 41; every non-pass in a class (`:target-intrinsics` 32 rows: 19 runs, ArmSME's 17 and LLVMIR/CPU/X86's 2, and 13
-files without a run; `:pipeline-representation`, `:undefined-contents`, `:transform-not-preserving` 1 run each); 74 controls ok.
-The rows that changed: ArmSME's outerproduct-f32.mlir and outerproduct-f64.mlir #11, #14 (the tile's print), #17, #20
-(vector.mask and the print) and tile-fill.mlir#1 (the print), fail to pass; mask.mlir#25 and enums.mlir#14 new, passing. No
-other row moved: the complex programs (Complex/CPU/correctness.mlir, complex.mlir, SparseTensor's complex ones) print what they
-printed, at both levels (their AOT digests are N6's). Plain again 16:11:03Z to 16:12:51Z, exit 0.
+2026-12-08, N7, each command one guarded process. First on 0aec18b55 (mlir2-N-mliri, N7's 69ff4e77c with mlir2-1208 546ba85e5
+merged): `bin/repr-mlir eval --record` 15:50:41Z to 15:53:23Z: 292 files, 292 read, 622 runs, 600 pass, 22 fail; the rows that
+changed: ArmSME's outerproduct-f32.mlir and outerproduct-f64.mlir #11, #14 (the tile's print), #17, #20 (vector.mask and the
+print) and tile-fill.mlir#1 (the print), fail to pass; mask.mlir#25 and enums.mlir#14 new, passing. No other row moved: the
+complex programs (Complex/CPU/correctness.mlir, complex.mlir, SparseTensor's complex ones) print what they printed, at both
+levels (their AOT digests are N6's). `bin/repr-mlir eval --aot --record` 15:53:40Z to 16:07:31Z: 622 runs, 600 pass, equal to
+eval; the rows that changed against N6's record the nine runs above and the two new files; 195 programs built (with the 96 of an
+`--essential` run before it, 291), 586.3 s in all, mean 3.01 s, at most 4.81 s, peak RSS 339 MiB, the host's load 15 to 18 (other
+tracks' runs). Then mlir2-1208 89a108b3f merged (b52c53a39, S's corpus among it): `bin/repr-mlir synth eval --record` 16:51:49Z
+to 16:53:41Z, **459 of 459 pass**, the 3 `:mliri-bug` rows (index/cmp.mlir, complex/mul-f32.mlir, mul-f64.mlir) passing, no
+other row moved, its 17 controls ok; eval (16:53:48Z to 16:55:23Z) and eval --aot (16:55:26Z to 16:58:19Z) exit 0 as recorded.
 
-`bin/repr-mlir eval --aot --record` 15:53:40Z to 16:07:31Z (the 96 programs of an `--essential` run at 15:44Z on the same mliri
-cached, the rest built): **622 runs at AOT, 600 pass, equal to eval**: every run's verdict, stdout digest and op counts eval's
-(the rows `[ID RESULT REASON DIGEST OPS COUNTS]`: no run without counts); the 22 failing runs eval's, `"as eval: ..."`, in eval's
-classes; 81 controls ok (65 of eval's that run at AOT, 16 of m2g's). The rows that changed against N6's record: the nine runs
-above, and the two new files. In the programs, 26,344 ops in compiled regions over the runs, 26,032 running their case compiled,
-312 their own exec: no Linalg YAML op among them (N6's 541 included them, conv_2d's 63 the first, and the unsupported vector.mask's 24),
-the ops `spEval` interprets (sparse_tensor.binary 59, reduce 45, unary 43, select 8), the runtime verification's wrapped ops
-(memref.cast 30, tensor.cast 21, tensor.dim 19, memref.subview 10, tensor.extract_slice 10, linalg.generic 9, memref.load 6)
-and ArmSME's `arm_sme.streaming_vl` 15 (unsupported, its runs `:target-intrinsics` at both levels). Plain again 16:07:56Z to
-16:10:41Z, exit 0, every row as recorded; `--essential` (81 files, 155 runs: the list made again by its rule, the ArmSME files
-whose runs now pass in it) 16:14:19Z to 16:15:05Z, exit 0, 150 pass, 5 as eval, every one of the 81 controls run. `bin/repr-mlir
-eval m2g check` exit 0: the YAML ops' table 57 ops, the edn's equal to the pin's YAML's; 457 cases (400 registrations, 57 YAML
+The final state, with R2's two gaps (reshape.mlir) on that merge: `bin/repr-mlir eval --record` 17:04:34Z to 17:05:36Z: 293 files,
+293 read, **623 runs, 601 pass**, 22 fail; beside 293 of 293; floats 41 of 41; every non-pass in a class (`:target-intrinsics`
+32 rows: 19 runs, ArmSME's 17 and LLVMIR/CPU/X86's 2, and 13 files without a run; `:pipeline-representation`,
+`:undefined-contents`, `:transform-not-preserving` 1 run each); 76 controls ok; the one row that changed, reshape.mlir#15, new
+and passing. `bin/repr-mlir eval --aot --record` 17:05:39Z to 17:16:46Z (every program built again: mliri changed): **623 runs
+at AOT, 601 pass, equal to eval**: every run's verdict, stdout digest and op counts eval's (the rows `[ID RESULT REASON DIGEST OPS
+COUNTS]`: no run without counts); the 22 failing runs eval's, `"as eval: ..."`, in eval's classes; 83 controls ok (67 of eval's
+that run at AOT, 16 of m2g's); the one row that changed, reshape.mlir#15. In the programs, 26,397 ops in compiled regions over the
+runs, 26,085 running their case compiled, 312 their own exec: no Linalg YAML op among them (N6's 541 included them, conv_2d's 63
+the first, and the unsupported vector.mask's 24), the ops `spEval` interprets (sparse_tensor.binary 59, reduce 45, unary 43,
+select 8), the runtime verification's wrapped ops (memref.cast 30, tensor.cast 21, tensor.dim 19, memref.subview 10,
+tensor.extract_slice 10, linalg.generic 9, memref.load 6) and ArmSME's `arm_sme.streaming_vl` 15 (unsupported, its runs
+`:target-intrinsics` at both levels). Plain again 17:16:57Z to 17:18:17Z, exit 0, every row as recorded. `--essential` (82 files, 156
+runs: the list made again by its rule, the ArmSME files whose runs now pass in it, and reshape.mlir) 17:18:41Z to 17:19:22Z, exit
+0, 151 pass, 5 as eval, every one of the 83 controls run. `bin/repr-mlir
+eval m2g check` exit 0: the YAML ops' table 57 ops, the edn's equal to the pin's YAML's; 458 cases (401 registrations, 57 YAML
 ops), 0 refused; its 8 controls ok.
 
-**Cost.** 195 programs built in the record, 586.3 s in all, mean 3.01 s, at most 4.81 s, peak RSS 339 MiB; with the essential
-run's 96 (238.2 s, mean 2.48 s), 291 programs, 1.7 GB of cache. N6's builds had a mean of 1.12 s: the table is larger (the 57
-YAML cases' literal maps), and the host's load was 15 to 18 over the record (other tracks' runs; `uptime` at 16:15:18Z: 9.87,
-15.63, 18.24); the two are not separated.
-
+**Cost.** The final record built 292 programs (modules and controls), 523.0 s in all, mean 1.79 s, at most 3.85 s, peak RSS
+349 MiB (N6: 395.0 s, mean 1.12 s, at most 2.78 s, for 287); the programs' cache 1.7 GB. The host's load over it about 11 to 14
+(`uptime` at 17:18:17Z: 7.94, 11.16, 13.76); the earlier record's mean of 3.01 s was at a load of 15 to 18.
