@@ -1,0 +1,260 @@
+# MLS7: ODS's predicates as Arbace predicates
+
+As built by queue 633, track K (2026-12-08). The verifier (ML6) needs the C++ predicates of ODS's constraints as Arbace
+predicates. doc/mlir/MLIR-SURVEY.md's MLS7, decided (a) by the user: a reviewed table maps each C++ predicate the core tier
+uses to an Arbace predicate, and an unmapped predicate is a classed refusal. This is that table, its translator, its hand
+entries, its tests and its controls. The verifier itself (`verifyInvariantsImpl`'s order and messages) is ML6's.
+
+- `arbace/mlir/preds.ae` (`arbace.mlir.preds`): the census, the translator, the vocabulary, the interpreter, the table's
+  generation, the cases and the verbs.
+- `mlir/preds.edn`: the table, generated (`bin/repr-mlir preds gen`), checked by regeneration byte for byte (`preds check`).
+- `mlir/preds-hand.edn`: the reviewed hand table, an input of the generation.
+- `test/mlir/preds-values.mlir`: the hand palette of values (generic syntax, read by the reader).
+- `test/mlir/preds-cases.edn`: each mapped leaf's positive and negative value (`preds cases [--record]`).
+- `test/mlir/preds-results.edn`: their verdicts (`preds test [--record]`).
+- `test/mlir/controls-preds.edn`: the table's and the cases' negative controls.
+- `bin/lib/repr-mlir/preds.bash`, `make mlir-preds-gen`, `mlir-preds-check`, `mlir-preds-cases`, `mlir-preds-test`.
+
+## 1. The count
+
+The core tier is the 16 dialects of MLS3: builtin, func, arith, math, cf, scf, memref, tensor, vector, affine, linalg, index,
+complex, ub, bufferization and llvm. mlir/ods.edn gives them 690 ops and 153 attribute and type definitions. Their
+verifier tests 2,887 uses of a predicate:
+
+| role | uses | distinct constraints |
+|---|---:|---:|
+| operand | 1,238 | 99 |
+| result | 612 | 67 |
+| attribute | 774 | 120 |
+| property | 7 | 3 |
+| region | 118 | 4 |
+| successor | 13 | 2 (no predicate: `AnySuccessor`) |
+| attribute or type parameter | 1 | 1 |
+| op trait (`PredOpTrait`, `TypesMatchWith`, `AllTypesMatch`, ...) | 124 | 90 |
+
+There are 239 distinct constraints and 90 distinct traits. Their predicate trees have 264 distinct leaves: CPred bodies
+after SubstLeaves' substitution, written as `Pred::getCondition` writes them. One text, arith.constant's `AllTypesMatch`,
+names an attribute in one op and an operand in another. Keyed by text and free variables, that makes 265 leaves. There are
+also 3 Concat wrappers: ShapedType's element-type lambda and two ArrayAttr `all_of` lambdas.
+
+**The composition is complete.** Every predicate of mlir/ods.edn is a tree of only `:cpred`, `:and`, `:or`, `:not`,
+`:subst` and `:concat` nodes (11,991, 3,366, 2,409, 299, 1,267 and 632 of them). There is no unexpanded reference. In each
+of the 2,874 core uses that have a predicate, every leaf after substitution occurs verbatim in the use's `:condition`
+(631-B3's getCondition). The table is keyed on the tree's leaves, not on `:condition`'s text, because the text loses the
+And/Or/Not structure. `use-expr` composes a whole predicate from the leaves in getCondition's order: SubstLeaves applied
+innermost first, Concat's prefix and suffix around its child.
+
+**The shapes** (`leaf-shape`, from the parsed C++):
+
+| shape | leaves | translator | hand |
+|---|---:|---:|---:|
+| `:isa`: a class test | 117 | 117 | |
+| `:types-match`: an op's values' types compared | 66 | 66 | |
+| `:method-test`: a method of the value's class (`isSignlessInteger(32)`, `hasStaticShape()`) | 31 | 31 | |
+| `:op-level`: another test of the op (`$_op.getNumOperands()`, the op's methods) | 20 | 14 | 6 |
+| `:compare`: a property compared with a constant | 15 | 15 | |
+| `:function`: a free function (`isCompatibleOuterType`, `hasNItems`) | 9 | 9 | |
+| `:lambda` | 2 | 1 | 1 |
+| `:unparsed`: statements in a lambda, a comment | 3 | | 3 |
+| `:logical`, `:true` | 2 | 2 | |
+
+## 2. The translator
+
+The translator has two parts:
+
+- **The parser** (`lex-cpp`, `parse-cpp`) reads the C++ subset ODS predicates are written in. That covers qualified names
+  with template arguments, calls, method calls, indexing, `! - ~`, the binary operators by C++ precedence, `?:`, braced
+  lists, `T<..>{}` initializers, and lambdas whose body is one `return`. A comment, a statement, `&`, `*`, `->` or a data
+  member is a refusal (`:parse`).
+- **The compiler** (`compile-node`) is typed. It follows each node's static C++ type: a class, `bool`, `int64_t`,
+  `llvm::APInt`, `ArrayRef<...>`, `mlir::TypeRange`, `ods` for an op's `$name`, and so on. It emits a form over a closed
+  vocabulary (`vocab`), which `eval-expr` interprets. There is no `eval`.
+
+The compiler's main cases:
+
+- `cast<T>(x)` and `dyn_cast<T>(x)` change only the static type.
+- `isa<A, B>(x)` becomes a class test (`class-test`), which takes one of these forms:
+  - A builtin class or interface: `(cpp-isa? x "mlir::VectorType")`, by `builtin-classes`.
+    - Each derived class's `classof` is ported and cited. Examples are TensorType, BaseMemRefType, Fixed and Scalable
+      VectorType, BoolAttr, FlatSymbolRefAttr, DenseInt/FPElementsAttr and the DenseArray classes.
+    - Each builtin interface lists its builtin implementers. `check-builtin-interfaces` checks those lists against
+      mlir/ods.edn's builtin definitions at every generation.
+  - An interface with dialect implementers: `(or (cpp-isa? ...) (dialect-type? x "emitc" "array") ...)`. This covers
+    every definition that declares the interface or one derived from it. External models, which mlir/ods.edn does not
+    see, are a reviewed table (`external-models`): bufferization's `TensorLikeType` and `BufferLikeType` on the builtin
+    tensors and memrefs. LLVM's `PointerElementTypeInterface` has none: its only model at the pin is the test dialect's.
+    An interface that nothing implements, and that is not in the reviewed table, is refused (`:unknown-class`).
+  - A dialect's attribute or type, by dialect and mnemonic: `(dialect-attr? x "llvm" "linkage")`. This includes one in a
+    nested namespace (`::mlir::LLVM::comdat::ComdatAttr`), and the llvm dialect's C++-only types (`LLVMVoidType` and the
+    rest, `llvm-cpp-types`).
+  - An enum attribute that EnumsGen specializes. Its `classof` is the base predicate (EnumsGen.cpp:618): `(int-enum-attr? x
+    64 [0 1 2])` or `(bit-enum-attr? x 32 3)`. The width comes from the enum's underlying type, which EnumAttr.td:213 makes
+    `uint<width>_t` and no core definition overrides.
+- `x.m(args)` is looked up in `method-table` by static class, then by its bases (`class-supers`). Its 67 entries are
+  methods of Type, IntegerType, FloatType, ShapedType, VectorType, FunctionType, MemRefType, the typed attributes,
+  IntegerAttr, APInt, TypeAttr, ArrayAttr, DenseArrayAttr, StringAttr and Operation.
+- `hasTrait<T>()` becomes the definitions that carry the native trait.
+- Free functions come from `functions`: `getElementTypeOrSelf`, the LLVM compatibility tests, `llvm::hasNItems`,
+  `llvm::is_sorted`, `typesMatchAfterBufferization`, `llvm::all_of` with its lambda, and `std::equal_to<>()`.
+- Functions of internal linkage (`static` in a dialect's .cpp) are resolved by the leaf's dialect (`file-static-functions`).
+  `getI1SameShape` has one definition in arith and math (ArithOps.cpp:194, MathOps.cpp:24) and another in llvm
+  (LLVMDialect.cpp:84: a vector of i1 only for a compatible vector, else i1). Such a leaf carries `$_dialect` among its
+  variables.
+- An immediately called lambda becomes a `let`.
+- An op's `$name` follows OpDefinitionsGen.cpp:820's populateSubstitutions:
+  - An operand or result becomes `(ods-value op "name")`.
+  - An attribute becomes `(ods-attr op "name")`, typed by its getter's return type. Only the identity conversion
+    (`convertFromStorage` `$_self`) is taken; another is refused (`:op-attribute`). None in the core needs it.
+  - An implicit `getName()` naming one of the leaf's own `$name`s is that value. The getter's name follows
+    Operator.cpp:877 with StringExtras.cpp:111's camel case.
+  - Any other implicit `this` call, an op's own method, is refused (`:op-method`).
+
+**The values.** The predicates take the forms of doc/mlir/SPEC.md §3-§5:
+
+- A type is its form, and an attribute its form; a type form in attribute position is a TypeAttr.
+- An SSA value is represented by its type. The verifier knows nothing else of it, and `.getType()` on a value is the
+  identity. A variadic group is a vector of types, and an absent optional operand is nil, its getter's null Value.
+- An op is `op-view` of its generic form under its ODS entry. The operands and results are split by segments, as
+  `operandSegmentSizes` or the one variadic group decides.
+- A property's value is its interface value. For the core's two enum properties, EnumProp's convertFromAttribute
+  (EnumAttr.td:586) turns the IntegerAttr that stores it into its zero-extended value.
+- The values are canonical: aliases resolved, as MLIR uniques types and attributes. That resolution is the verifier's part.
+- A helper given the wrong kind of value throws, as the C++ `cast` would assert. ODS guards every cast by an isa first.
+
+**The dialects' attributes and types are opaque today.** The reader keeps `!llvm.ptr<1>` as `(opaque-type "llvm"
+"ptr<1>")`. `dialect-type` reads its mnemonic as the data's leading identifier. The few helpers that look inside take the
+data's text:
+
+- `llvm-ptr-get-address-space` reads `ptr<N>`.
+- `llvm-is-loadable-type` reads an opaque struct and a target extension's name.
+- `enum-attr-keyword` reads `#vector.punctuation<newline>`.
+- `llvm-val-and-bool-struct-type` builds `!llvm.struct<(T, i1)>` as MLIR prints it.
+
+When track F gives these attributes and types forms of their own, `dialect-type`, `dialect-attr` and these helpers are
+the only functions to change (DECISION 633-K2).
+
+**`isStrided` is ported partly.** MemRefType::isStrided means getStridesAndOffset succeeds (BuiltinTypes.cpp:867-886,
+BuiltinAttributeInterfaces.cpp:161):
+
+- The identity layout succeeds, and so does a strided layout.
+- An affine map of several results fails, unless it is the identity.
+- A map of one result succeeds when it has no floordiv, ceildiv or mod.
+- A map of one result with any of those three needs simplifyAffineExpr, which is not ported. `is-strided` throws there, an
+  evaluation refusal (DECISION 633-K3).
+
+## 3. The hand table
+
+`mlir/preds-hand.edn` maps the 10 leaves the translator refuses. Each entry quotes its C++ text with white space
+normalized, gives its variables, its Arbace expression and its source at the pin. An op-method entry also names `:ops`,
+the ops whose class defines the methods it calls; a use by another op is refused (`:op-method`).
+
+- `vector.print`'s `!getStringLiteral() || (!getSource() && getPunctuation() == PrintPunctuation::NewLine)`. An absent
+  `punctuation` is its default, NewLine.
+- `vector.scalable.extract` and `vector.scalable.insert`'s `getPos() % get{Result,Source}VectorType().getNumElements() == 0`.
+  I64Attr's getter returns its zero-extended value.
+- `llvm.intr.vector.{insert,extract}`'s `get{Src,Dst,Res}VectorBitWidth() <= 131072` (three leaves). The bit width is
+  `getVectorNumElements(v).getKnownMinValue() * the element's bit width`.
+- DenseArrayStrictlySorted's `std::adjacent_find` lambda, which means no two adjacent elements are equal.
+- `SourceVectorEvenElementCount` (vector.deinterleave), a lambda with a statement.
+- `ResultIsDoubleSourceVectorType` and `ResultIsHalfSourceVectorType<"res1">`, which use VectorType::Builder in statement
+  lambdas. They are ported with `vector-set-shape` (setShape drops the scalable flags) and `vector-set-dim` (setDim keeps
+  them).
+
+A hand entry that the translator also maps, or that no use meets, is an error of the generation: the hand table stays
+minimal.
+
+## 4. The table
+
+`mlir/preds.edn` has four parts:
+
+- `:counts`: the leaves, how they are mapped, the refusals by class, the shapes, the wrappers, and the coverage per role.
+- `:wrappers`: each Concat wrapper's prefix, suffix and variables, its expression with `hole` for the child, and the
+  variables bound at the hole.
+- `:leaves`: each leaf's text, `:vars`, `:shape`, `:uses`, and `:by :translator` or `:by :hand` with its `:arbace`
+  expression (a hand entry also has `:ops` and `:source`). A refused leaf has `:refused CLASS` and `:why` instead.
+- `:pin` and `:tier`.
+
+The refusal classes are `:parse`, `:unknown-class`, `:unknown-method`, `:unknown-function`, `:op-method`, `:op-attribute`,
+`:unbound` and `:types`. None occurs in the core today.
+
+**Coverage.** Of the core ops' operand, result and attribute uses, all 2,624 are fully mapped: every leaf and wrapper of
+their predicate has an expression. So are all 2,887 uses of every role. 13 of them, the successors, have no predicate.
+
+## 5. The tests
+
+`bin/repr-mlir preds cases` finds, for each mapped leaf, a value that makes it true and one that makes it false. Each value
+is a form the reader produces. The candidates come in this order:
+
+1. The values of the read level's passing sections (test/mlir/read-results.edn's 181 `:pass` rows, the samples'
+   included): their types, attributes, regions and ops.
+2. The hand palette test/mlir/preds-values.mlir.
+3. For an op's leaf, ops built from the palette's types and attributes. Each is built uniformly from one type, then with
+   one value of another type, with variadic groups of 1 or 2 and optional groups present or absent. Its attributes are
+   absent or taken from the palette, and its segment sizes are set when the op has them.
+
+Each case's value is stored as the generic text the reader reads back to it (`value-text`, `text-value`). The 526 values
+come from:
+
+| origin | values |
+|---|---:|
+| the corpus | 247 |
+| the samples | 45 |
+| the palette | 55 |
+| ops built from the palette | 179 |
+
+`bin/repr-mlir preds test` judges every case on mlir/preds.edn's expression. Of the 265 leaves:
+
+- 264 have a positive and 262 a negative, each giving its answer.
+- The missing ones are reviewed:
+  - `(true)` is a constant.
+  - `isa<LLVM::PointerElementTypeInterface>` is constant false in the core.
+  - `isa<Type>(cast<TypeAttr>(..).getValue())` is true wherever its cast holds.
+  - `$_op.getNumOperands() > 1` has one user, linalg.softmax, which has two operands.
+
+  These are `:constant`, or `:exempt` with `case-exemptions`' reason.
+
+**The controls.**
+
+- Every case is also judged swapped: each value for the other's answer. All 262 + 264 swapped judgments fail, as they
+  must.
+- test/mlir/controls-preds.edn adds controls on the table (`preds check`): a hand entry negated, or a hand entry dropped
+  (its leaf refused), must make the regenerated table differ, and the unperturbed table must be the same.
+- It also adds controls on the cases (`preds test`). Each of these must fail its leaf's cases:
+  - a translated class test negated;
+  - a translated op-level leaf negated (arith's getI1SameShape);
+  - a hand entry negated (vector.interleave's);
+  - `isa<MemRefType>`'s cases judged on `isa<VectorType>`'s expression;
+  - `isSignlessInteger(64)`'s cases judged on `isSignlessInteger(32)`'s expression.
+
+  The unperturbed cases must pass.
+
+**Costs** (arm64 host, nice 15, GOMEMLIMIT 2500MiB):
+
+| verb | time | peak RSS |
+|---|---:|---:|
+| `gen` | 1.6 s | 0.77 GB |
+| `check` with its controls | 4.5 s | 0.96 GB |
+| `cases` (reads 181 sections) | 19 s | 1.0 GB |
+| `test` | 1.4 s | 0.77 GB |
+
+## 6. For ML6
+
+To verify an op, take each use's predicate tree from mlir/ods.edn. Compose it with `use-expr` over `table-index` of
+mlir/preds.edn: for a constraint, the environment is `use-env`'s, with `$_self` of the constraint kind's C++ type; for a
+trait, `$_op` with the op's attributes. Evaluate it with `eval-expr`:
+
+- `{'self value}` for a constraint, with each element of a variadic group in turn, as ODS does;
+- `{'op (op-view form ods-op)}` for a trait.
+
+A `:refused` result, or an evaluation that throws (the `isStrided` case), is the verifier's classed refusal, never a
+verdict. The order of the checks and their messages are ML6's.
+
+## 7. Decisions
+
+- **633-K1, an SSA value is its type** (taken). The predicates see only types, attributes and the op's shape.
+- **633-K2, dialect attributes and types are opaque today** (taken, pending track F). The helpers that read opaque data are
+  listed in §2.
+- **633-K3, `isStrided` with floordiv, ceildiv or mod throws** (taken, open for the user). The alternatives are to port
+  simplifyAffineExpr, or to refuse those layouts by class in ML6.
+- **633-K4, enum property values** (taken). They come from their attribute as EnumProp converts it. The opaque custom form
+  of EnumPropWithAttrForm (`#llvm.overflow<nsw>`) is not converted yet.
