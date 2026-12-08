@@ -34,3 +34,16 @@ use (class_lock_t *t, struct only_semicolons *s, struct qualified_anon *q)
 {
   return (t->lock != 0) + s->x + one () + q->flags + *q->p + (int) q->a + q->i;
 }
+
+/* fs/readdir.c's scoped user access: __auto_type as a for's declaration (gcc's c_parser_for_statement takes declaration
+   specifiers there) */
+int
+sum_auto (int n)
+{
+  int s = 0;
+  for (__auto_type i = 0; i < n; i++)
+    s += i;
+  for (__auto_type const j = &s; j; )
+    return *j;
+  return s;
+}
