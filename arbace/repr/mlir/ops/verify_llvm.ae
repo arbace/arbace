@@ -482,7 +482,10 @@
                   (cond
                     (= "llvm.bitcast" dn)
                     (let [a (first (vu/operand-values d))]
-                      (when-not (= "llvm.mlir.addressof" (some-> (vu/defining-op a) asm/op-name)) "constant clauses expected"))
+                      ;; .attachNote(bcOp.getLoc()) (E1f: the result map's note at the llvm.bitcast)
+                      (when-not (= "llvm.mlir.addressof" (some-> (vu/defining-op a) asm/op-name))
+                        {:message "constant clauses expected"
+                         :notes [[d "global addresses expected as operand to bitcast used in clauses for landingpad"]]}))
                     (contains? #{"llvm.mlir.zero" "llvm.mlir.addressof"} dn) nil
                     :else (str "clause #" idx " is not a known constant - null, addressof, bitcast")))))
             (map vector (range) (asm/op-operand-types op) (vu/operand-values op))))))
@@ -541,11 +544,13 @@
 (defn- verify-return [op]
   (when-let [f (vu/parent-of-type op "llvm.func")]
     (when-let [[ret] (func-type-parts f)]
-      (let [arg (first (asm/op-operand-types op))]
+      (let [arg (first (asm/op-operand-types op))
+            ;; diag.attachNote(parent->getLoc()) (E1f: the result map's note at the llvm.func)
+            noted (fn [^String m] {:message (c/op-error op m) :notes [[f "when returning from function"]]})]
         (cond
-          (llvm/void-type? ret) (when (seq (asm/op-operands op)) (c/op-error op "expected no operands"))
-          (empty? (asm/op-operands op)) (c/op-error op "expected 1 operand")
-          (not (same-type? ret arg)) (c/op-error op "mismatching result types"))))))
+          (llvm/void-type? ret) (when (seq (asm/op-operands op)) (noted "expected no operands"))
+          (empty? (asm/op-operands op)) (noted "expected 1 operand")
+          (not (same-type? ret arg)) (noted "mismatching result types"))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; casts: llvm.zext, llvm.sext, llvm.bitcast, llvm.ptrtoaddr
@@ -811,7 +816,9 @@
           (cond
             (empty? (asm/op-operands ret)) (c/op-error op "initializer region cannot return void")
             (not (same-type? rt t)) (c/op-error op (str "initializer region type " (q rt) " does not match global type " (q t)))
-            (some #(not (has-no-effect? %)) os) "ops with side effects not allowed in global initializers"
+            ;; op.emitError() at the op (E1f: the result map's :at)
+            (some #(not (has-no-effect? %)) os)
+            {:at (first (filter #(not (has-no-effect? %)) os)) :message "ops with side effects not allowed in global initializers"}
             (some? (c/get-attr op "value")) (c/op-error op "cannot have both initializer value and region")))))))
 
 (defn- check-global-xtor-data
@@ -895,7 +902,9 @@
         (cond
           (or (empty? (asm/op-operands ret)) (not (ptr? (first (asm/op-operand-types ret)))))
           (c/op-error op "initializer region must always return a pointer")
-          (some #(not (has-no-effect? %)) os) "ops with side effects are not allowed in alias initializers")))))
+          ;; op.emitError() at the op (E1f: the result map's :at)
+          (some #(not (has-no-effect? %)) os)
+          {:at (first (filter #(not (has-no-effect? %)) os)) :message "ops with side effects are not allowed in alias initializers"})))))
 
 (def ^:private ifunc-linkages #{"external" "internal" "private" "weak" "weak_odr" "linkonce" "linkonce_odr"})
 
@@ -928,7 +937,8 @@
 
 ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ComdatOp::verifyRegions
 (defn- verify-comdat-regions [op]
-  (some #(when-not (= "llvm.comdat_selector" (asm/op-name %)) "only comdat selector symbols can appear in a comdat region")
+  ;; op.emitError() at the op (E1f: the result map's :at)
+  (some #(when-not (= "llvm.comdat_selector" (asm/op-name %)) {:at % :message "only comdat selector symbols can appear in a comdat region"})
         (mapcat region-ops (asm/op-regions op))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1085,13 +1095,14 @@
         (each res-attrs results verify-region-result-attribute false))))
 
 (defn- verify-block-tags
-  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyBlockTags (the message emitted at the second llvm.blocktag)
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: verifyBlockTags (the message emitted at the second llvm.blocktag: the result
+  ;; map's :at, E1f)
   [op]
   (loop [os (filter #(= "llvm.blocktag" (asm/op-name %)) (walk-ops op)) seen #{}]
     (when-let [o (first os)]
       (let [id (block-tag-id (c/get-attr o "tag"))]
         (if (contains? seen id)
-          (str "duplicate block tag '" id "' in the same function: ")
+          {:at o :message (str "duplicate block tag '" id "' in the same function: ")}
           (recur (rest os) (conj seen id)))))))
 
 (defn- verify-landingpad-types

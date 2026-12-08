@@ -113,7 +113,14 @@
     (when-let [ctx (context)]
       (let [r @(:resolved ctx) op' (.get ^IdentityHashMap (:o->n r) op)]
         (when (and op' (not (c/written-through-alias? op')))
-          (binding [*resolved* r] (f op')))))))
+          (binding [*resolved* r]
+            ;; a result map's ops (asm/port-result) named by their section's forms
+            (let [x (f op')]
+              (if (map? x)
+                (cond-> x
+                  (:at x) (update :at form-of)
+                  (:notes x) (update :notes (fn [ns] (mapv (fn [[o m]] [(when o (form-of o)) m]) ns))))
+                x))))))))
 
 (reset! c/alias-runner with-aliases-resolved)
 
@@ -176,6 +183,11 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; registration
 
+(defn at
+  "`o`->emitOpError(msg) from another op's verifier: the port's result map naming `o` (asm/port-result, E1f)."
+  [o ^String msg]
+  {:at o :message (c/op-error o msg)})
+
 (defn port!
   "Registers the hand port of an op's C++ verifier: {:verify (fn [op] -> nil or MSG), :verify-regions (the same, run after
   the op's regions' ops: verifyRegions and the region traits), :verify-symbol-uses (the same, run after every op of the
@@ -183,12 +195,13 @@
   verify-ods first (c/with-ods-verify). An op written through an alias is verified as its copy with the section's aliases
   applied (with-aliases-resolved; DECISIONS 633-E1-9, 633-E1-19)."
   [^String nm {:keys [verify verify-regions verify-symbol-uses cpp by]}]
+  ;; a port's result: nil, MSG or asm/port-result's map (E1f), given as asm/port-result gives it
   (let [old (.get ^java.util.Map asm/op-registry nm)
         old-v (:verify old) old-r (:verify-regions old) old-u (:verify-symbol-uses old)
-        guard (fn [f] (fn [op] (with-aliases-resolved f op)))]
+        guard (fn [f] (fn [op] (asm/port-result (with-aliases-resolved f op))))]
     (asm/register-op! nm (cond-> {:verify-cpp (into (vec (:verify-cpp old)) cpp) :verify-by (or by (:verify-by old))}
                            verify (assoc :verify (if old-v (let [g (guard verify)] (fn [op] (or (old-v op) (g op))))
-                                                     (c/with-ods-verify verify)))
+                                                     (c/with-ods-verify (comp asm/port-result verify))))
                            verify-regions (assoc :verify-regions (let [g (guard verify-regions)]
                                                                    (if old-r (fn [op] (or (old-r op) (g op))) g)))
                            verify-symbol-uses (assoc :verify-symbol-uses (let [g (guard verify-symbol-uses)]
