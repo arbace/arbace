@@ -2,8 +2,9 @@
   "repr/mlir's builtin types, attributes and locations, and the dialect symbols kept opaque (doc/mlir/SPEC.md §4; ML3):
   ports of mlir/lib/AsmParser/TypeParser.cpp, AttributeParser.cpp, LocationParser.cpp and DialectSymbolParser.cpp at
   llvmorg-23.1.5, the grammar as the parser takes it (its token tests, its order, its messages). The read is syntactic:
-  what MLIR checks once it builds the IR (an element type valid for a container, an integer that fits its type, a dense
-  literal's shape against its type, a memref layout's kind) is the verifier's, a later level; the forms keep what the text
+  what MLIR checks once it builds the IR (an element type valid for a container, a dense element that fits its type, a dense
+  literal's shape against its type, a memref layout's kind) is the verifier's, a later level (a scalar integer attribute's
+  range is the parser's, parseDecOrHexAttr's, and checked here); the forms keep what the text
   says. A dialect attribute or type (`#d.x<...>`, `!d<...>`) is kept as MLIR's OpaqueAttr and OpaqueType hold an
   unregistered dialect's: its dialect and its data, the balanced body's text."
   (:require [arbace.repr.mlir.lex :as l]
@@ -223,13 +224,46 @@
   #{'bf16 'f16 'tf32 'f32 'f64 'f80 'f128 'f8E5M2 'f8E4M3 'f8E4M3FN 'f8E5M2FNUZ 'f8E4M3FNUZ 'f8E4M3B11FNUZ 'f8E3M4 'f4E2M1FN
     'f6E2M3FN 'f6E3M2FN 'f8E8M0FNU})
 
+(defn- int-type
+  "An integer type's width and signedness (IndexType's internal storage width, 64, for `index`); nil for another type (an
+  alias, a dialect type: not checked here)."
+  [t]
+  (when (symbol? t)
+    (let [n (name t)]
+      (if (= n "index")
+        [64 :index]
+        (when-let [[_ pre w] (re-matches #"(i|si|ui)([0-9]+)" n)]
+          [(Long/parseLong w) (case pre "i" :signless "si" :signed "ui" :unsigned)])))))
+
+(defn- check-int-range!
+  ";; AttributeParser.cpp: Parser::parseDecOrHexAttr's checks after the type (llvmorg-23.1.5, lines 421-442) and
+  buildAttributeAPInt (361-404): a negative literal of an unsigned type is refused; the magnitude must fit the width; a
+  negative value's negation must have the sign bit set (so `-0` is out of range, as there); a positive signed or index
+  value must not."
+  [st v neg t pos]
+  (when-let [[w kind] (int-type t)]
+    (let [w (long w)
+          m (if (string? v)
+              (let [^String s v s (if (.startsWith s "-") (subs s 1) s)] (java.math.BigInteger. (subs s 2) 16))
+              (.abs (biginteger v)))
+          out #(l/fail! st "integer constant out of range for attribute" pos)]
+      (when (and neg (= kind :unsigned))
+        (l/fail! st "negative integer literal not valid for unsigned integer type" pos))
+      (when (> (.bitLength m) w) (out))
+      (cond (zero? w) (when neg (out))
+            neg (when (or (zero? (.signum m)) (pos? (.compareTo m (.shiftLeft java.math.BigInteger/ONE (int (dec w)))))) (out))
+            (#{:signed :index} kind) (when (>= (.bitLength m) w) (out))))))
+
 (defn- int-attr
-  "Parser::parseDecOrHexAttr after the integer token: with a float type given, a decimal literal is refused
-  (parseFloatFromIntegerLiteral)."
-  [st v type]
-  (when (and type (contains? float-types type) (not (string? v)))
-    (l/fail! st "unexpected decimal integer literal for a floating point value" (l/prev-end st)))
-  (typed 'int v st type))
+  "Parser::parseDecOrHexAttr after the integer token (at `pos`, negative when `neg`): the type given, else after `:`, else
+  i64; a float type refuses a decimal literal (parseFloatFromIntegerLiteral), an integer type one out of its range."
+  [st v type pos neg]
+  (let [r (typed 'int v st type)
+        t (nth r 2 nil)]
+    (when (and (contains? float-types t) (not (string? v)))
+      (l/fail! st "unexpected decimal integer literal for a floating point value" pos))
+    (check-int-range! st v neg (or t 'i64) pos)
+    r))
 
 (defn- element
   "TensorLiteralParser::parseElement: a number (decimal), `(int \"0x..\")`, `(float \"1.5\")`, a boolean, a string,
@@ -423,10 +457,10 @@
     :lbrace (parse-attr-dict st)
     :hash (parse-extended st :attr type)
     :float (let [v (l/spelling st)] (l/consume! st) (typed 'float v st type))
-    :int (let [v (int-value (l/spelling st) false)] (l/consume! st) (int-attr st v type))
+    :int (let [v (int-value (l/spelling st) false) pos (l/tstart st)] (l/consume! st) (int-attr st v type pos false))
     :minus (do (l/consume! st)
                (case (l/kind st)
-                 :int (let [v (int-value (l/spelling st) true)] (l/consume! st) (int-attr st v type))
+                 :int (let [v (int-value (l/spelling st) true) pos (l/tstart st)] (l/consume! st) (int-attr st v type pos true))
                  :float (let [v (str "-" (l/spelling st))] (l/consume! st) (typed 'float v st type))
                  (l/wrong-token! st "expected constant integer or floating point value")))
     :string (let [v (l/string-value (l/text st) (l/tstart st) (l/tend st))]
