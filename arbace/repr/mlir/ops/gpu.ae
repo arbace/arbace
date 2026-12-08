@@ -2,8 +2,8 @@
   "gpu's custom syntax (doc/mlir/OPS-E1.md, E1b): hand ports of mlir/lib/Dialect/GPU/IR/GPUDialect.cpp at llvmorg-23.1.5:
   WarpExecuteOnLane0Op's parse, print and verify, GPUFuncOp's and LaunchOp's parse and print (with parseAttributions,
   printAttributions, parseSizeAssignment, printSizeAssignment), and the custom directives of gpu's declarative formats
-  (parseAsyncDependencies, parseLaunchDimType, parseLaunchFuncOperands, parseOffloadingHandler and their printers).
-  Loading it registers them."
+  (parseAsyncDependencies, parseLaunchDimType, parseLaunchFuncOperands, parseOffloadingHandler and their printers); since
+  queue 633's E1d GPUFuncOp's verifyType and verifyBody and LaunchOp's verify and verifyRegions. Loading it registers them."
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.ops.build :as b]
@@ -419,5 +419,93 @@
 (asm/register-directive! "LaunchDimType" {:parse parse-launch-dim-type :print print-launch-dim-type})
 (asm/register-directive! "LaunchFuncOperands" {:parse parse-launch-func-operands :print print-launch-func-operands})
 (asm/register-directive! "OffloadingHandler" {:parse parse-offloading-handler :print print-offloading-handler})
-(asm/register-op! "gpu.func" {:parse parse-gpu-func :print print-gpu-func :verify (c/with-ods-verify nil)})
-(asm/register-op! "gpu.launch" {:parse parse-launch :print print-launch :verify (c/with-ods-verify nil)})
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verifiers beyond ODS (E1d, queue 633): GPUFuncOp's verifyType and verifyBody under FunctionOpInterface's verifyTrait,
+;; LaunchOp::verify and LaunchOp::verifyRegions (GPUDialect.cpp at the pin)
+
+(defn- verify-attributions
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: verifyAttributions: `args` the attributions' block arguments ([name type]),
+  ;; `memory-space` gpu::AddressSpace's case (stringifyAddressSpace)
+  [op args ^String memory-space]
+  (some (fn [[_ t]]
+          (if-not (and (seq? t) (= 'memref (first t)))
+            (c/op-error op "expected memref type in attribution")
+            ;; We can only verify the address space if it hasn't already been lowered from the AddressSpaceAttr to a
+            ;; target-specific numeric value.
+            (when-let [as (some #(when (and (seq? %) (= 'dialect-attr (first %)) (= "gpu" (second %)) (= "address_space" (nth % 2)))
+                                   (:value (nth % 3 nil)))
+                                (drop 3 t))]
+              (when (not= as memory-space)
+                (c/op-error op (str "expected memory space " memory-space " in attribution"))))))
+        args))
+
+(defn- kernel? "GPUFuncOp::isKernel: the kernel property, or the legacy discardable gpu.kernel." [op]
+  (or (some? (c/get-attr op "kernel")) (some? (c/get-attr op "gpu.kernel"))))
+
+(defn- verify-gpu-func
+  ;; mlir/include/mlir/Interfaces/FunctionInterfaces.h: function_interface_impl::verifyTrait with GPUFuncOp::verifyType
+  ;; and GPUFuncOp::verifyBody (GPUDialect.cpp)
+  [op]
+  (let [t (c/get-attr op "function_type")
+        inputs (when (c/fn-type? t) (vec (c/fn-inputs t)))
+        body (first (asm/op-regions op))]
+    ;; a function_type not a function type fails ODS's constraint (TypeAttrOf<FunctionType>), before the trait
+    (when (c/fn-type? t)
+    (or
+     ;; verifyType
+     (when (and (kernel? op) (seq (c/fn-results t))) (c/op-error op "expected void return type for kernel function"))
+     (f/verify-attr-dicts op (c/get-attr op "arg_attrs") (count inputs) "argument" "arguments")
+     (f/verify-attr-dicts op (c/get-attr op "res_attrs") (count (c/fn-results t)) "result" "results")
+     (when (not= 1 (count (asm/op-regions op))) (c/op-error op "expects one region"))
+     ;; verifyBody
+     (if (or (nil? body) (c/region-empty? body))
+       (c/op-error op "expected body with at least one block")
+       (let [args (vec (c/entry-block-args body))
+             n (count inputs)
+             nwg (workgroup-count op)]
+         (or (when (< (count args) (+ n nwg))
+               (c/op-error op (str "expected at least " (+ n nwg) " arguments to body region")))
+             (some (fn [i]
+                     (let [bt (second (nth args i)) ft (nth inputs i)]
+                       (when (not= ft bt)
+                         (c/op-error op (str "expected body region argument #" i " to be of type " (c/type-text ft) ", got "
+                                             (c/type-text bt))))))
+                   (range n))
+             (verify-attributions op (take nwg (drop n args)) "workgroup")
+             (verify-attributions op (drop (+ n nwg) args) "private"))))))))
+
+(defn- verify-launch
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: LaunchOp::verify, then LaunchOp::verifyRegions (MLIR runs the latter after
+  ;; the body's ops verify; here the op's checks come first, its body's ops after)
+  [op]
+  (let [sizes (vec (map long (c/array-values (c/get-attr op "operandSegmentSizes"))))
+        cluster (mapv #(pos? (long (get sizes % 0))) [7 8 9])
+        has-cluster (every? true? cluster)
+        body (first (asm/op-regions op))]
+    (or
+     (when (and (not has-cluster) (some true? cluster)) (c/op-error op "cluster size must be all present"))
+     ;; Kernel launch takes kNumConfigOperands leading operands for grid/block sizes and transforms them into
+     ;; kNumConfigRegionAttributes region arguments for block/thread identifiers and grid/block sizes.
+     (if (or (nil? body) (c/region-empty? body))
+       (c/op-error op "body region is empty")
+       (let [args (vec (c/entry-block-args body))
+             ncfg (+ 12 (if has-cluster 6 0))
+             nwg (workgroup-count op)]
+         (or (when (< (count args) (+ ncfg nwg))
+               (c/op-error op (str "expected at least " (+ ncfg nwg) " region arguments, but got " (count args))))
+             ;; Verify Attributions Address Spaces.
+             (verify-attributions op (take nwg (drop ncfg args)) "workgroup")
+             (verify-attributions op (drop (+ ncfg nwg) args) "private")
+             ;; Block terminators without successors are expected to exit the kernel region and must be `gpu.terminator`
+             ;; (the error is the terminator's own; its note, `in 'gpu.launch' body region`, at the launch).
+             (some (fn [blk]
+                     (when-let [last-op (last (drop 3 blk))]
+                       (when (and (empty? (asm/op-successors last-op)) (not= "gpu.terminator" (asm/op-name last-op)))
+                         "expected 'gpu.terminator' or a terminator with successors")))
+                   (rest body))
+             ;; `getNumResults() == 0 && getAsyncToken()`: getAsyncToken() is the optional result, null without one, so
+             ;; "needs to be named when async keyword is specified" is never emitted at the pin
+             nil))))))
+
+(asm/register-op! "gpu.func" {:parse parse-gpu-func :print print-gpu-func :verify (c/with-ods-verify verify-gpu-func)})
+(asm/register-op! "gpu.launch" {:parse parse-launch :print print-launch :verify (c/with-ods-verify verify-launch)})
