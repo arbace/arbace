@@ -98,33 +98,31 @@ a clear message (`oracle judge` exits 3). Until decided, the pin file and the re
 1. Our reader (`arbace.repr.mlir/read-section`) reads the case text. A custom form: **`:not-read`** (no verdict, not a failure, the
    reason names the operation). A reader error with mlir-opt's run: see 4.
 2. No result for the case, or `timeout`: `:fail` (classes `:oracle-timeout`).
-3. mlir-opt exited 0 and we read it: our generic print (`arbace.repr.mlir.print/section-text`) against mlir-opt's `g.out`, after the
-   normalisations below: `:pass`, or `:fail` with the first differing normalised line, `line N: ours ... | theirs ...`. mlir-opt
-   exited 0 and we reject: `:fail` (`we reject what mlir-opt reads: line:col: message`, class `:reader-rejects`).
+3. mlir-opt exited 0 and we read it: ML7's generic print (`arbace.mlir.oracle-canonical/our-print` with `generic?`: asmprinter's
+   `-mlir-print-op-generic`, the port of AsmPrinter.cpp's printGenericOp, aliases and all) against mlir-opt's `g.out`, **byte for
+   byte**: `:pass`, or `:fail` with the first differing line, `line N: ours ... | theirs ...`. mlir-opt exited 0 and we reject: `:fail`
+   (`we reject what mlir-opt prints: line:col: message`, class `:reader-rejects`); our printer throws: `:fail` (`:printer-fails`).
 4. mlir-opt exited non-zero: if we reject too, `:pass` (`both reject`, with its first error); if we read it and the section expects
    errors, **`:expected-error`** (recorded as such: not a failure; mlir-opt's exit status and first error in the reason); if we read it
-   and the section does not expect errors, `:fail` (`mlir-opt rejects, we read it`, class `:oracle-rejects`).
+   and the section does not expect errors, `:fail` (`mlir-opt rejects, we print it`, class `:oracle-rejects`).
 
-The normalisations, all of them, applied to both texts (`arbace.mlir.oracle/normal`), each with its reason:
+Since queue 633's P4 (2026-12-08, the user's record; doc/mlir/OPS-P.md, "P4", DECISION 633-P9) the generic judge is the canonical
+judge's (P3, DECISION 633-P7) in generic mode: the same verdicts (`oracle-canonical/judge-case`), the print ML7's. G's read-level
+print (`arbace.repr.mlir.print/section-text`, which keeps the source's spellings) with its normalisations (an alpha-renaming, the
+implicit module unwrapped, final newlines) was judged against the record first: 2,456 failures, nearly all AsmPrinter's own choices
+(aliases, the entry label, APFloat's spellings, result groups, `// pred:` comments) that undoing one by one would reach into values;
+ML7's print equalled mlir-opt's on 1,858 of them as it is. **Nothing is normalised** in either judge: a difference is classed by
+its root cause, argued from the pin's sources (`divergences-oracle.edn`, `divergences-oracle-canonical.edn`), never hidden.
 
-- **Final newlines** trimmed (`trim-end`): mlir-opt ends its output with one newline, our print may not.
-- **The implicit module** (`unwrap`): when mlir-opt's output is `"builtin.module"() ({` ... `}) : () -> ()` and our print is not itself
-  one top-level `builtin.module` op, the first and last lines are dropped and the body dedented by two spaces. mlir-opt wraps its input
-  in a module unless the input is one module op. An empty body that mlir-opt prints with an entry-block label `^bb0:` is taken as empty
-  (a case where the real print is not known here: **unverified**, to be confirmed by the record).
-- **Alpha-renaming of SSA values and blocks** (`rename`): the text is lexed (`arbace.repr.mlir.lex`, so strings and dialect bodies are
-  not touched); a value defined (the results before `=` of a line's first token, block arguments in `^bb(...)`) is renamed `%vN` by
-  order of definition over the whole text, a block `^bN` by order of first mention in its region; a use takes the innermost scope's
-  name; a `{` followed by a newline opens a region scope (its definitions end at its `}`), any other `{` is a dictionary and opens none
-  (mlir-opt reuses names in sibling regions as `%0` again, a source may reuse `%a`: scopes make both the same); a use before any
-  definition (a graph region, a branch to a later block) is entered in the current scope and the definition finds it. `%x#2`'s `#2` stays.
-  Done by scopes and not by a global map so that a name reused in sibling regions is two values, as in the print of mlir-opt.
+**The oracle's registry** (DECISION 633-P10): Homebrew's mlir-opt has no mlir/test/lib (mlir/tools/mlir-opt/mlir-opt.cpp:339-344 at
+the pin registers the test dialect and the test transform extension only under MLIR_INCLUDE_TESTS), so both judges read and print
+with `arbace.repr.mlir.asm/*stock*` bound: an op of the test dialect or of a `Test*.td` file is unregistered (its generic form read
+as any unregistered op's, its custom form rejected: `custom op 'X' is unknown`), as the bytecode judge's `bytecode-dialects/*stock*`.
 
-Nothing else is normalised. Differences that remain and are expected to show in the record, and will be classed, not hidden:
-alias hoisting (`#map = ...` lines that mlir-opt makes for dialect attributes and locations, ours not), explicit `loc(...)`
-that mlir-opt drops without `--mlir-print-debuginfo`, an explicit entry-block label, attribute spellings (`dense<...>`, floats), and
-custom-syntax prints (canonical mode is recorded, not judged: ML4's reference). `divergences-oracle.edn` has the classes that follow
-from the judge's rules, goi's format; the others wait for the record (DECISION for the main session, when the record is in).
+**Paths**: mlir-opt's diagnostics name the case by the absolute path of the Mac's run (`/.../mlir-oracle/cases/c00042.mlir:3:5:
+error: ...`); `first-error` keeps `L:C: message`, and both judges refuse to record a reason that names a case's path (the bytecode
+judge takes its reasons through the same function). The outputs `g.out` and `c.out` name no path: no case of the record prints a
+location (`--mlir-print-debuginfo` is not among the flags).
 
 Rows go in `test/mlir/oracle-results.edn` (`[ID RESULT REASON]`, RESULT `:pass`, `:fail`, `:not-read` or `:expected-error`) with
 `--record`, and a plain run compares with it: a recorded `:pass` that does not pass now, a case not recorded, a `:fail` outside
@@ -134,9 +132,13 @@ labelled SELF-TEST in its header.
 ### Controls
 
 `test/mlir/controls-oracle.edn` (data, GTS81 (a)), judged from the same record: `:cross` (a case's print against another case's
-mlir-opt print) must fail; `:mutate-use` (the case's print with its first value use replaced once by another name: what an
-alpha-renaming must not hide) against its own reference must fail; `:same` must pass. 14 controls on Arbace's own samples; a control
-whose cases are not read in a run is "left", with its reason.
+mlir-opt print) must fail; `:mutate-use` (the case's print with its first value use replaced once by another name) against its own
+reference must fail; `:same` must pass. Since P4 also `:token` (one token of the print changed, `oracle-canonical/change-token`:
+an alias definition's integer, a resource blob's bytes) and `:full-registry` (the case printed with the pin's registry, its test
+library: IR/attribute.mlir#0's `<{attr = 3 : i32}>` against the stock `{attr = 3 : i32}`), which must fail, and checks on an alias
+case, a resource case and a test-dialect case, which pass: 20 controls and checks. The canonical judge's are
+`controls-oracle-canonical.edn` (15, P4's `:full-registry` on IR/traits.mlir#58's getAsmResultNames). On the user's record every
+control fails as it must and every check passes. A control whose cases are not read in a run is "left", with its reason.
 
 ## The self-test, without a Mac (`bin/repr-mlir oracle selftest [--full]`)
 
@@ -149,6 +151,8 @@ with the oracle (shown: `ingest` of its tarball without `--self-test` is refused
 2. Synthetic results (`oracle-tool selftest`): for each case our reader reads, our generic print renamed by an **independent**
    implementation (regexps over the text outside string literals, a global first-appearance map: `%0`, `^bb0`) and wrapped in the
    implicit module; for the others exit status 1 and an error line. Ingested with `--self-test`, judged with `--self-test --record`.
+   Since P4 the stub's outputs are ML7's own prints in both modes (`g.out` generic, `c.out` canonical; the judges' plumbing, the
+   pin, the classes and the controls are what the self-test proves: the print is judged by the user's record).
 3. Result, 2026-12-08: 7,523 cases, **198 pass** (124 compared and equal, 74 both reject), 7,325 not read (custom syntax: the reader's
    state), 0 fail; controls: 4 `:cross` and 6 `:mutate-use` fail as they must, 4 `:same` pass. The negative controls of the checks
    themselves: a results tarball with one byte of one file changed is refused by `SHA256SUMS`; the same changed file unpacked in the
@@ -161,13 +165,17 @@ those of the generic form in the sources (`mlir/lib/IR/AsmPrinter.cpp`) and of t
 
 ## 23.1.7 versus the pin
 
-None found, none can be: no 23.1.7 print was available. The class `:version-23.1.7` exists, empty; members are added by id once a
-difference is shown by the record and the cause is confirmed in the 23.1.5 sources.
+None found. The class `:version-23.1.7` exists in both class files, empty: on the user's record (Homebrew's 23.1.7, 2026-12-08)
+every difference from our prints is explained by the 23.1.5 sources themselves (each class's `:why` cites the pin's file and lines);
+none needed the release diff. A member is added by id only when the 23.1.5 -> 23.1.7 diff proves it (the commit, or the file's
+lines in both).
 
 ## What is left
 
-- The user's run (`./run.sh` on the Mac), then `bin/repr-mlir oracle ingest`, `judge --record`, the classes of the real divergences.
-- The decision on where the results live.
+- The user's run is in (2026-12-08; its pack on oracle-packs, 633-G1) and both text judges are recorded (P4): generic 5,325 pass,
+  571 fail, 1,627 expected-error; canonical 5,817 pass, 79 fail, 1,627 expected-error; 0 unclassed. Every class is `:deferred`
+  (doc/mlir/OPS-P.md, "P4"): the printer's alias order and argument attributes, the memoized Linalg maps, the VCIX registration,
+  and the rest, each owed to a track.
 - Canonical mode's use: since queue 633's P3 `bin/repr-mlir oracle judge --canonical` judges ML7's canonical print against the
   `c.out` files, byte for byte (doc/mlir/OPS-P.md, "P3", DECISION 633-P7; its rows `test/mlir/oracle-canonical-results.edn`).
 - The 1,836 sections that need `mlir/test/lib`: a pinned build with the test library, a later DECISION as the census says.
