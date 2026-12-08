@@ -181,9 +181,13 @@
 
 (declare op-form)
 
+(defn- debuginfo? [] (boolean (:debuginfo (:opts *st*))))
+
 (defn- block-form [b]
   (let [{:keys [label args ops]} @b]
-    (apply list 'block label (vec args) (map op-form ops))))
+    ;; a block argument's location, printed with -mlir-print-debuginfo: UnknownLoc (the entry block's the function's, which
+    ;; is unknown without a DISubprogram; a phi's translateLoc of no DILocation)
+    (apply list 'block label (if (debuginfo?) (mapv #(conj % 'unknown-loc) args) (vec args)) (map op-form ops))))
 
 (defn- region-form [r]
   (if-let [bs (seq @r)]
@@ -234,12 +238,14 @@
       (seq (:attrs o)) (concat [:attrs (:attrs o)])
       (seq (:regions o)) (concat [:regions (mapv region-form (:regions o))])
       true (concat [:type (list 'fn types (vec (:rtypes o)))])
+      (debuginfo?) (concat [:loc (or (:loc o) 'unknown-loc)])
       true (->> (apply list)))))
 
 (defn module-form
   "The builtin.module of the module's ops, with its attributes."
   [attrs]
-  (list 'op [] 'builtin.module []
-        :regions [(apply list 'region [(apply list 'block nil [] (map op-form (block-ops (:module *st*))))])]
-        :attrs attrs
-        :type '(fn [] [])))
+  (cond-> (list 'op [] 'builtin.module []
+                :regions [(apply list 'region [(apply list 'block nil [] (map op-form (block-ops (:module *st*))))])]
+                :attrs attrs
+                :type '(fn [] []))
+    (debuginfo?) (->> (#(concat % [:loc (module-loc)])) (apply list))))

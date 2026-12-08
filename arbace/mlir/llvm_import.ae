@@ -39,11 +39,23 @@
            {:llvm.target_triple (:triple m)
             :llvm.module_asm (vec (for [a (:asm m) ^String line (str/split a #"\n") :when (seq line)] line))})))
 
+(defn- debug-info?
+  "Whether the module's forms hold what DebugImporter translates into locations: a !dbg attachment, a debug record or a call
+  of a debug intrinsic."
+  [forms]
+  (boolean (some (fn [x] (or (= x '!dbg)
+                             (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) "dbg_"))
+                             (and (symbol? x) (= "g" (namespace x)) (str/starts-with? (name x) "llvm.dbg."))))
+                 (tree-seq coll? seq forms))))
+
 (defn translate-module
   "translateLLVMIRToModule of the forms of one buffer: {:module FORM :diags [...]} or {:failed true :diags [...]}. A
   refusal throws (ex-info ... {:mlir/import-refused WHAT})."
   [forms ^String buffer opts]
-  (when (:debuginfo opts) (ir/refuse "-mlir-print-debuginfo (the locations of DebugImporter)"))
+  ;; -mlir-print-debuginfo: every location is UnknownLoc or the module's while nothing gives DebugImporter a DILocation or a
+  ;; DISubprogram; a module with debug info is refused (DECISION 633-R2)
+  (when (and (:debuginfo opts) (debug-info? forms))
+    (ir/refuse "-mlir-print-debuginfo (the locations of DebugImporter)"))
   (binding [ir/*m* (ir/module-of forms)]
     (binding [ir/*m* (it/upgrade-module ir/*m*)
               ir/*dl* (ir/data-layout (:dl ir/*m*))
