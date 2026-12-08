@@ -204,6 +204,11 @@ filecheck-self-check-host: ## the same with the host's FileCheck in arbace.filec
 	bin/filecheck self-check --filecheck host
 filecheck-self-check-record: ## the self-check's rows recorded into test/mlir/filecheck-results.edn (bin/filecheck self-check --record)
 	bin/filecheck self-check --record
+.PHONY: filecheck-bench filecheck-bench-record
+filecheck-bench: ## arbace.filecheck's speed: workloads made from MLIR's tests timed in one process, their outputs' digests against test/mlir/filecheck-bench.edn with negative controls (doc/mlir/FILECHECK.md, "Speed"; bin/filecheck bench)
+	bin/filecheck bench
+filecheck-bench-record: ## the bench's output digests recorded into test/mlir/filecheck-bench.edn (bin/filecheck bench --record)
+	bin/filecheck bench --record
 gate-audit: ## audit STEP=... (every check without): the files a step reads under strace against its declared inputs in test/gate/steps.edn; an undeclared read fails (bin/gate --audit)
 	bin/gate --audit $(STEP)
 gate-prune: ## the gate's store, executables and every cache of test/gate/caches.edn by its rule (GD4): the last 5 passes and 30 days per step, the newest 3 executables, Go's cache to 8 GiB, ... (bin/gate --prune; DRY=--dry-run, CHEAP=--cheap)
