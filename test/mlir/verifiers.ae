@@ -231,18 +231,36 @@
   (try (arbace.repr.mlir.generic/parse-section text) nil
        (catch arbace.lang.ExceptionInfo e (mapv second (:mlir/more (ex-data e))))))
 
+;; E1g's kind :read-warnings: the warnings the read emits (asm/*reader-warnings*), their messages; *warnings-off* (a negative
+;; control) reads with the channel unbound
+(def ^:private ^:dynamic *warnings-off* false)
+
+(defn- section-read-warnings [text]
+  (let [l (java.util.ArrayList.)]
+    (binding [asm/*reader-warnings* (when-not *warnings-off* l)]
+      (try (arbace.repr.mlir.generic/parse-section text) (catch arbace.lang.ExceptionInfo _ nil)))
+    (mapv second l)))
+
 (defn- section-result [text]
   (let [r (m/read-section text)]
     (if-let [fs (:forms r)]
       (let [was @asm/port-results-at]
         (try (reset! asm/port-results-at true)
-             (let [x (asm/verify-result fs)]
-               (if (map? x)
-                 (cond-> {:message (:message x)}
-                   (:at x) (assoc :at (asm/op-name (:at x)))
-                   (:notes x) (assoc :notes (mapv second (:notes x)))
-                   (:more x) (assoc :more (vec (:more x))))
-                 x))
+             ;; E1g: each note and remark as [OP-NAME-or-nil MSG], the op it is attached to (nil: the failing op's own place);
+             ;; the remarks of the ports that succeeded before (asm/*port-remarks*) first, then the failure's
+             (let [rl (java.util.ArrayList.)
+                   x (binding [asm/*port-remarks* rl] (asm/verify-result fs))
+                   named (fn [ps] (mapv (fn [[o m]] [(when o (asm/op-name o)) m]) ps))
+                   v (if (map? x)
+                       (cond-> {:message (:message x)}
+                         (:at x) (assoc :at (asm/op-name (:at x)))
+                         (:notes x) (assoc :notes (named (:notes x)))
+                         (:remarks x) (assoc :remarks (named (:remarks x)))
+                         (:more x) (assoc :more (vec (:more x))))
+                       x)]
+               (cond (empty? rl) v
+                     (map? v) (update v :remarks #(into (named rl) %))
+                     :else {:message v :remarks (named rl)}))
              (finally (reset! asm/port-results-at was))))
       [:no-forms (pr-str (or (:error r) (:custom r)))])))
 
@@ -256,6 +274,9 @@
     ;; :read-more: the further errors' messages, `want` a vector of message parts
     :read-more (let [v (section-read-more text)]
                  [v (and (= (count v) (count want)) (every? true? (map #(expected? %1 %2) v want)))])
+    ;; E1g: the read's warnings, `want` a vector of message parts
+    :read-warnings (let [v (section-read-warnings text)]
+                     [v (and (= (count v) (count want)) (every? true? (map #(expected? %1 %2) v want)))])
     :result (let [v (section-result text)]
               [v (if (map? want)
                    (and (map? v) (expected? (:message v) (:message want)) (= (dissoc v :message) (dissoc want :message)))
@@ -297,7 +318,21 @@
                   :mute-def-verify (binding [arbace.repr.mlir.attrs/*verify-defs* false] (same?))
                   :mute-attr-symbol-user (let [[d mn] attr f (asm/attr-symbol-user d mn)]
                                            (try (asm/register-attr-symbol-user! d mn nil) (same?)
-                                                (finally (asm/register-attr-symbol-user! d mn f)))))
+                                                (finally (asm/register-attr-symbol-user! d mn f))))
+                  ;; E1g: a dialect's verifyOperationAttribute taken away (:attr DIALECT), its verifyRegionArgAttribute or
+                  ;; verifyRegionResultAttribute (:attr [DIALECT :arg|:result]), a hand-written attribute class's classof
+                  ;; (:attr CLASS), the dialect resources' checks, the read's warnings
+                  :mute-op-attr (let [f (asm/op-attribute-verifier attr)]
+                                  (try (asm/register-op-attribute-verifier! attr nil) (same?)
+                                       (finally (asm/register-op-attribute-verifier! attr f))))
+                  :mute-region-attr (let [[d k] attr f (arbace.repr.mlir.ops.function/region-attr-verifier d k)]
+                                      (try (arbace.repr.mlir.ops.function/register-region-attr-verifier! d k nil) (same?)
+                                           (finally (arbace.repr.mlir.ops.function/register-region-attr-verifier! d k f))))
+                  :mute-hand-class (let [ps (arbace.repr.mlir.attrs/hand-class attr)]
+                                     (try (arbace.repr.mlir.attrs/register-hand-class! attr nil) (same?)
+                                          (finally (arbace.repr.mlir.attrs/register-hand-class! attr ps))))
+                  :mute-resources (binding [arbace.repr.mlir.generic/*check-resources* false] (same?))
+                  :mute-warnings (binding [*warnings-off* true] (same?)))
                 (catch Exception e (str "threw: " (.getMessage e))))]
         (ok (str "control " id ": must differ") (= :differs v) (pr-str v))))))
 
