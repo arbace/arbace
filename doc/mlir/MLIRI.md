@@ -896,7 +896,7 @@ ops), 0 refused; its 8 controls ok.
 349 MiB (N6: 395.0 s, mean 1.12 s, at most 2.78 s, for 287); the programs' cache 1.7 GB. The host's load over it about 11 to 14
 (`uptime` at 17:18:17Z: 7.94, 11.16, 13.76); the earlier record's mean of 3.01 s was at a load of 15 to 18.
 
-## 11. N8: ArmSME's streaming vector length, the sparse ops at AOT, programs of one module, the synthetic corpus's cache
+## 11. N8: ArmSME's streaming vector length, the sparse ops at AOT, programs of one module, the synthetic corpus's cache, S2's bugs, no host path in a record
 
 **SME's streaming mode** (DECISION 633-N8 (a)). A function runs in streaming mode when it carries `arm_streaming` or
 `arm_locally_streaming` (the func dialect's attributes; `llvm.`-prefixed after EnableArmStreaming.cpp, which sets
@@ -992,6 +992,39 @@ other's at this key nor one being built. S2's side: synth.bash's prune loop (ove
 Rejected: a cache an entry point (S2's first shape): the same key and build in two places, and a whole run of one could not
 see the other's programs; one prune for both by "used by this run" (a whole eval run would remove every synthetic program).
 
+**S2's three bugs** (DECISION 633-N8 (g); the coordinator's, from S2's 2026-12-08T17:24:31Z report, rows of
+test/mlir/divergences-synth.edn's `:mliri-bug`). `vector.to_elements` (VectorOps.td's ToElementsOp: the source's elements, one
+result each, in row-major order, a 0-d vector's one) was missing: registered, with its m2g case. A rank-0 memref's
+`memref.expand_shape` had strides 0 (no reassociation group to carry the source's stride): ExpandStridedMetadata.cpp:521-525's
+special case gives every size and stride 1 (the pass -test-lower-to-llvm runs, TestLowerToLLVM.cpp:68-69), and so does mliri.
+mliri's own `test/mlir/mliri-own/elements.mlir` holds both (CHECK lines by hand); controls `break-to-elements`,
+`break-expand-shape`, and at AOT `m2g-mutate-to-elements`. The third, f8E8M0FNU's NaN printed `inf` (truncf, mulf, divf and
+addf-f8E8M0FNU), is the pin's own print, not mliri's: printApFloat prints `APFloat(sem, bits).convertToDouble()` with `%lg`
+(APFloatWrappers.cpp:83-90); convertToDouble converts to IEEEdouble (APFloat.cpp:5979-5990); initFromIEEEAPInt gives a type
+without trailing significand bits the significand 1, its integer bit, its NaN (0xff) too; IEEEFloat::convert shifts it left by
+53 - 1 = 52 (APFloat.cpp:2522-2524) and keeps the category NaN, unquieted (`is_signaling` false: NanOnly); and
+convertIEEEFloatToAPInt (APFloat.cpp:3443 on) clears the integer bit, leaving the exponent all ones over a zero fraction: +inf's
+bits, which printf prints `inf` (read in the pin's llvm/lib/Support/APFloat.cpp). The op's definition makes a NaN and the pin's
+runtime prints inf: the pin's contradiction (S's class, 633-S5 (a)), mliri's print unchanged (its toF64Bits says so since N2).
+Rejected: printing `nan` (S2's expectation from the definition): not what the pin's runner prints.
+
+**No host path in a record** (DECISION 633-N8 (h); the coordinator's landing blocker, D's find on the row, 2026-12-08T18:19:20Z).
+The AOT record's DIGEST hashed the run's stdout, and the runtime verification's programs print each failing op's location,
+`Location: loc("PATH":L:C)`, PATH the file as lit's `%s` gives it: the pinned sources' absolute path on the host
+(`$REPR_MLIR_SRC/llvm-project-23.1.5.src/mlir/test/...`, mliri's `rv-table` the same). 27 rows of `eval-aot-results.edn` (the
+runtime-verification files' runs) held the host's path through their digests: with another `REPR_MLIR_SRC` (a private extraction,
+another checkout, the clean run's `.tmp/gate-clean/SHA`) they differed. Now the digest is of the stdout with the sources'
+directory (as given, and canonical) written `@MLIR_TEST@` (`arbace.mlir.mliri/host-text`); the run itself keeps lit's path (its
+CHECK lines match `loc({{.*}})`). A check guards it: no run's output as digested, no row of eval's records (results and beside)
+and no row of the AOT record holds a host path (`host-leak`: the sources' directory as given or canonical, the checkout's), else
+the verb fails; its control `path-leak-subview` (test/mlir/controls-eval-aot.edn, kind `:path-leak`) requires the subject's
+stdout as run to hold the path and as digested not to. The other records whose text or digest comes from a run hold no host
+path: eval's results and beside (FileCheck's messages name the test relative to mlir/test), and, scanned for one, the runner's,
+translate's, import's, diag's and synth's records (synth's programs are named under the checkout, relative); one record does,
+directly, which is not mliri's: test/mlir/filecheck-results.edn's lit-self/missing-input-file.txt row (lit's exception names
+`.../worktrees/mlir-fc/.tmp/lit-filecheck/...`), reported. Rejected: running mliri on paths relative to the sources (lit's `%s` is
+absolute: the output would not be the runner's); a token in the record for each host (still the host's path in the run's file).
+
 ### 11.1 Results
 
 2026-12-08, N8, each command one guarded process. The driver first in the dev module: the ArmSME files with SVL 128 as the
@@ -1015,3 +1048,16 @@ list made again by its rule: 85 files, 160 runs, load-vertical.mlir, vector-load
 subjects) 17:58:15Z to 17:58:57Z, exit 0, 157 pass, 3 as eval, every one of the 89 controls run. `bin/repr-mlir eval m2g check`
 17:59:02Z to 17:59:08Z, exit 0: 464 cases, 0 refused, its 8 controls ok. `bin/repr-mlir synth eval` 17:59:08Z to 18:00:15Z,
 exit 0: 459 of 459 pass, as recorded, its 17 controls ok.
+
+The landing blocker (633-N8 (h)) and S2's two bugs, on f77014a2c with N8's 5edc18ef0: `bin/repr-mlir eval --record` 18:15:11Z
+to 18:16:06Z, 295 files, **625 runs, 619 pass** (elements.mlir#11 new and passing), 82 controls ok; `bin/repr-mlir eval --aot
+--record` 18:16:09Z to 18:25:44Z, cold (mliri changed): 295 programs built, 456.5 s in all, mean 1.55 s, at most 3.08 s, peak
+RSS 347 MiB; **625 runs at AOT, 619 pass, equal to eval**, 93 controls ok (`path-leak-subview` among them); the rows that
+changed: the 27 runtime-verification runs' digests (now of the host-free text) and elements.mlir#11, new. `bin/repr-mlir eval m2g
+check` exit 0, 465 cases. The proof that no record depends on the sources' place: eval --record (18:26:09Z to 18:26:58Z) on the
+shared tree (`.tmp/mlir/src`), its three records kept; a private extraction, `REPR_MLIR_SRC=.tmp/n/src bin/repr-mlir corpus src`
+in this worktree (the pin's SHA-256 and SHA-512 checked, 59 paths, 106 MB); eval --record (18:27:08Z to 18:27:57Z) and eval
+--aot --record (18:27:57Z to 18:29:16Z) on it: `eval-results.edn`, `eval-beside.edn` and `eval-aot-results.edn` byte for byte
+the shared tree's (`cmp`), the control's subject printing the private path and digesting none. Then on the shared tree
+`--essential` (86 files, 161 runs: elements.mlir added as a control's subject) 18:29:35Z to 18:30:19Z, exit 0, 158 pass, 3 as
+eval, 93 controls; plain eval --aot 18:30:19Z to 18:31:32Z, exit 0.

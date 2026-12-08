@@ -431,6 +431,28 @@
     (some (fn [c] (when (or (some #(= id %) (:ids c)) (some #(re-find % id) (:id-match c)) (some #(re-find % s) (:match c))) (:id c)))
           classes)))
 
+(def src-token
+  "What a run's output holds in place of the sources' directory (mlir/test at the pin, as REPR_MLIR_SRC places it) before a record
+  digests it or keeps its text (queue 633, N8): the runtime verification's messages name each op's location, `loc(\"PATH\":L:C)`,
+  PATH the file as lit's %s gives it, the host's path."
+  "@MLIR_TEST@")
+
+(defn- src-forms
+  "The sources' directory SRC as a run can name it: as given, and canonical; the longer first."
+  [^String src]
+  (vec (sort-by #(- (count %)) (distinct (remove str/blank? [src (.getCanonicalPath (File. src))])))))
+
+(defn host-text
+  "A run's output S with the sources' directory SRC written as src-token: what a record digests (no host path in a record)."
+  ^String [^String s ^String src]
+  (reduce (fn [^String t ^String p] (.replace t p ^String src-token)) s (src-forms src)))
+
+(defn host-leak
+  "The first host path S holds, or nil: the sources' directory SRC (as given, canonical) or the checkout's (the tools' working
+  directory, canonical). A record holds none of them, directly or through a digest (queue 633, N8)."
+  [^String s ^String src]
+  (first (filter #(.contains s ^String %) (distinct (conj (src-forms src) (.getCanonicalPath (File. ".")))))))
+
 (defn- rows-text [header rows]
   (str header "[\n" (apply str (for [r rows] (str (pr-str r) "\n"))) "]\n"))
 
@@ -706,6 +728,7 @@
     (doseq [r (take 200 bunclassed)] (println (str "  UNCLASSED beside " (pr-str r))))
     (doseq [[id v why] cres] (println (str "  control " id ": " (name v) " (" why ")")))
     (let [cok (every? #(#{:ok :left} (second %)) cres)
+          leak (host-leak (str (rows-text "" rows) (rows-text "" (into brows frows))) src)
           same (if (= record "record")
                  (do (spit results (rows-text results-header rows))
                      (spit beside (rows-text beside-header (into brows frows)))
@@ -714,7 +737,8 @@
                  (and (compare-record "mliri eval" results rows) (compare-record "mliri eval (beside)" beside (into brows frows))))]
       (when-not cok (println "mliri eval: a control is not as it must be"))
       (when (seq unclassed) (println (str "mliri eval: " (count unclassed) " non-passes in no class")))
-      (when-not (and cok same (empty? unclassed) (empty? bunclassed)) (System/exit 1)))))
+      (when leak (println (str "mliri eval: a row holds a host path, " leak)))
+      (when-not (and cok same (empty? unclassed) (empty? bunclassed) (nil? leak)) (System/exit 1)))))
 
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -727,7 +751,8 @@
 ;; file built with the driver by TamaGo's go): RESULT :pass when the test's CHECK lines and lit's exit status pass it, every region
 ;; ran compiled and its verdict and stdout are eval's (the interpreter's run beside it), else :fail with REASON (\"as eval: \" and
 ;; eval's reason when eval's run fails the same way, \"m2g: ...\" when the levels differ or the run is not compiled); DIGEST the
-;; first 16 hex digits of its stdout's SHA-256; OPS the ops the run executed (its steps), COUNTS the first 16 hex digits of the
+;; first 16 hex digits of its stdout's SHA-256, the sources' directory written as @MLIR_TEST@ (queue 633, N8: no host path in a
+;; record, a runtime verification's location among them); OPS the ops the run executed (its steps), COUNTS the first 16 hex digits of the
 ;; SHA-256 of its count of each op name (MLIRI_AOT_STATS's `count NAME N` lines; queue 633, N7: the two levels' counts equal for
 ;; every run, else :fail); :unread and :no-runs rows as eval's. Read with the Clojure reader.
 ")
@@ -803,7 +828,7 @@
                                                                (update :inlined + (or (:inlined st) 0))
                                                                (update :own #(merge-with + % (:own st)))))))
                                     (conj (into [id] (aot-verdict r (src-path src (:file x)) a (outs "out" id)))
-                                          (digest16 (first a)) (:steps st) (when st (digest16 (:counts-text st)))))))]
+                                          (digest16 (host-text (first a) src)) (:steps st) (when st (digest16 (:counts-text st)))))))]
                 row))
         cls (fn [[id res ^String reason :as row]]
               (if (or (#{:unread :no-runs} res) (.startsWith reason "as eval: "))
@@ -855,6 +880,13 @@
                        :m2g-uncompiled
                        (let [v (first (aot-verdict r file (outs "aot" (str "control:" (:id c))) (outs "out" (:subject c))))]
                          [(:id c) (if (= :fail v) :ok :wrong) (str "the subject run by the interpreter, judged as an AOT run: " (name v))])
+                       :path-leak
+                       (let [o (first (outs "aot" (:subject c)))
+                             raw (host-leak o src)
+                             kept (host-leak (host-text o src) src)]
+                         [(:id c) (if (and raw (nil? kept)) :ok :wrong)
+                          (str "the subject's AOT stdout as run: " (if raw (str "holds " raw) "no host path")
+                               "; as digested: " (if kept (str "holds " kept) "none"))])
                        :m2g-differ
                        (let [[o e cd st] (outs "aot" (:subject c))
                              i (.indexOf ^String o ^String (:from c))
@@ -863,6 +895,11 @@
                          [(:id c) (if (and (= :fail v) (not (neg? i))) :ok :wrong)
                           (str "the subject's AOT stdout with " (pr-str (:from c)) " made " (pr-str (:to c)) ": " (name v)
                                (when (neg? i) " (no such text)"))])))))))
+        leaks (vec (concat
+                    (for [x plan :when (= :read (:read x)) r (:runs x)
+                          :let [id (run-id (:file x) r) p (host-leak (host-text (first (outs "aot" id)) src) src)] :when p]
+                      [id p])
+                    (for [r rows :let [p (host-leak (pr-str r) src)] :when p] [(first r) p])))
         npass (count (filter #(= :pass (second %)) rows))
         nruns (count (filter #(#{:pass :fail} (second %)) rows))
         s @stats]
@@ -890,7 +927,9 @@
                    (empty? diffs)))]
       (when-not cok (println "mliri eval --aot: a control is not as it must be"))
       (when (seq unclassed) (println (str "mliri eval --aot: " (count unclassed) " non-passes in no class")))
-      (when-not (and cok same (empty? unclassed)) (System/exit 1)))))
+      (doseq [[id p] (take 20 leaks)] (println (str "  HOST PATH " id ": " p)))
+      (when (seq leaks) (println (str "mliri eval --aot: " (count leaks) " runs or rows hold a host path (a digest must not)")))
+      (when-not (and cok same (empty? unclassed) (empty? leaks)) (System/exit 1)))))
 
 (defn -main [verb & args]
   (case verb
