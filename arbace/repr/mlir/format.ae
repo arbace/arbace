@@ -6,6 +6,7 @@
   symbolize and stringify functions, and Operation::create's populateDefaultAttrs. What the engine cannot do it refuses, naming
   what (asm/refuse!): the section is then listed with the reason, never guessed."
   (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as attrs]
             [arbace.repr.mlir.builtin :as b]
             [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.print :as pr]
@@ -602,6 +603,25 @@
             b (if (and (not unsigned) (pos? w) (.testBit b (int (dec w)))) (.subtract b m) b)]
         (str b)))))
 
+(defn- class-default
+  "`X::get($_builder.getContext(), $0)` of an AttrDef X with one parameter (queue 633, D2): the attribute with that
+  parameter $0, an enum's case (`TailCallKind::None`: llvm.inline_asm's tail_call_kind) or an array's `{}` (an empty
+  ArrayRef: llvm.intr.dbg.value's locationExpr), printed by its printer (F's); nil for any other."
+  [^String cb ^String dv]
+  (when-let [[_ cls] (re-matches #"([\w:]+)::get\(\$_builder\.getContext\(\), \$0\)" cb)]
+    (let [d (class-entry cls)
+          [prm & more] (:parameters d)]
+      (when (and d (= :attr (:kind d)) (:mnemonic d) prm (empty? more))
+        (let [k (keyword (:name prm))
+              ns (subs cls 0 (max 0 (.lastIndexOf ^String cls "::")))
+              v (cond
+                  (and (:array-ref prm) (= dv "{}")) []
+                  :else (when-let [e (attrs/enum-by-name (str (:cpp-type prm)) ns)]
+                          (when-let [e (get (:enums @tables) (:def e))]
+                            (enum-value-text e dv))))]
+          (when (some? v)
+            (try (pr/attr-str (list 'dialect-attr (:dialect d) (:mnemonic d) {k v})) (catch Exception _ nil))))))))
+
 (defn- default-text
   "The text of an ODS attribute's default value (its constBuilderCall with defaultValue as $0), :none when it makes no
   attribute (a null), or nil when the engine cannot evaluate it."
@@ -628,6 +648,11 @@
             (if (= "" body) (str "array<" et ">") (str "array<" et ": " body ">")))))
       (when (contains? #{"$_builder.getAffineMapArrayAttr($0)" "$_builder.getArrayAttr($0)" "$_builder.getTypeArrayAttr($0)"} cb)
         (when (= dv "{}") "[]"))
+      ;; Builder::getBoolArrayAttr (queue 633, D2: transform.structured.promote's use_full_tile_buffers)
+      (when (= cb "$_builder.getBoolArrayAttr($0)")
+        (when (and (.startsWith dv "{") (.endsWith dv "}"))
+          (let [xs (remove empty? (map #(.trim ^String %) (.split (subs dv 1 (dec (count dv))) ",")))]
+            (when (every? #{"true" "false"} xs) (str "[" (apply str (interpose ", " xs)) "]")))))
       (when (= cb "$_builder.getDictionaryAttr($0)") (when (= dv "{}") "{}"))
       (when-let [[_ w] (re-matches #"\$_builder\.getI(\d+)ArrayAttr\(\$0\)" cb)]
         (when (and (.startsWith dv "{") (.endsWith dv "}"))
@@ -646,7 +671,8 @@
                 (let [vt (build-type (str (:builder-call (asm/constraint (or (:value-type c) (:value-type (asm/constraint base)) "")))))
                       n (enum-cpp-value e dv)]
                   (when (and vt n)
-                    (str n " : " (pr/type-str vt)))))))))))
+                    (str n " : " (pr/type-str vt)))))
+              (class-default cb dv)))))))
 
 (defonce ^:private ^ConcurrentHashMap default-cache (ConcurrentHashMap.))
 
