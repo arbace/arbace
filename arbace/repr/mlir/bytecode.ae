@@ -23,6 +23,7 @@
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-read :as br]
             [arbace.repr.mlir.bytecode-write :as bw]
+            [arbace.repr.mlir.asmprinter :as ap]
             [arbace.filecheck :as fc]
             [arbace.string :as str])
   (:import [java.util.concurrent Executors Callable Future TimeUnit]))
@@ -145,15 +146,21 @@
 (defn opt-print
   "mlir-opt's print of a section's forms: the root operation (the implicit module made), its locations dropped, each op
   with a custom printer in its custom form (asm/canonical-text); generic where the custom print fails, and every op with
-  `generic` (-mlir-print-op-generic, L3)."
+  `generic` (-mlir-print-op-generic, L3); `popts` the asmprinter's print options (P2: {:local-scope? true} for
+  -mlir-print-local-scope)."
   (^String [forms] (opt-print forms false))
-  (^String [forms generic]
+  (^String [forms generic] (opt-print forms generic {}))
+  (^String [forms generic popts]
    (let [md (filter #(and (seq? %) (= 'file-metadata (first %))) forms)
          fs (strip-locs (into [(bw/root-form (bw/resolve-aliases forms))] md))]
      (if generic
        (asm/canonical-text fs "")
-       (try (asm/canonical-text fs (printer-flags fs))
-            (catch Throwable _ (asm/canonical-text fs "")))))))
+       ;; P2 (queue 633): AsmPrinter's print, as print-check's mlir-opt prints (arbace.repr.mlir.asmprinter): the aliases
+       ;; AliasInitializer hoists, the ops' getAsmResultNames; the canonical text where it throws
+       (or (try (ap/print-forms (into [(bw/root-form (bw/resolve-aliases forms))] md) popts)
+                (catch Throwable _ nil))
+           (try (asm/canonical-text fs (printer-flags fs))
+                (catch Throwable _ (asm/canonical-text fs ""))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; MLIR's identity of the IR: the normal form two sections are compared in
@@ -416,7 +423,8 @@
                               ;; (the printer numbers them): a text section's forms printed as read back from their
                               ;; bytecode, which carries none (L3)
                               :else {:text (opt-print (if (bytecode? bs) (:forms sec) (unnamed (:forms sec)))
-                                                      (has-flag? args "mlir-print-op-generic"))})))
+                                                      (has-flag? args "mlir-print-op-generic")
+                                                      {:local-scope? (has-flag? args "mlir-print-local-scope")})})))
                           sections)
             err (apply str (keep :diag results))
             out (if emit
@@ -734,7 +742,8 @@
     (doseq [c controls]
       (let [v (try (binding [fp/*rounding* (or (:rounding c) fp/*rounding*)
                                      bl/*broken* (if (:broken c) #{(:broken c)} bl/*broken*)
-                                     bp/*broken* (if (:broken c) #{(:broken c)} bp/*broken*)]
+                                     bp/*broken* (if (:broken c) #{(:broken c)} bp/*broken*)
+                                     ap/*broken* (if (:printer-broken c) #{(:printer-broken c)} ap/*broken*)]
                              (control-result root c))
                    (catch Throwable e (keyword (str "error: " (.getMessage e)))))
             check (.startsWith ^String (:id c) "_check/")

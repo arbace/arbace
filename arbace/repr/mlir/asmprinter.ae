@@ -32,7 +32,9 @@
   nor getAsmBlockArgumentNames), :float-print (a float printed as written), :pred-comments (no predecessor comment);
   queue 633's P2: :arg-loc-alias (an argument's location by its alias), :sparse-splat (a sparse attribute as written),
   :inherent-split (a generic op's inherent attributes left in its dictionary), :block-names (no getAsmBlockNames),
-  :unnamed-results (an op written without result names printed without them). Empty but in the controls."
+  :unnamed-results (an op written without result names printed without them), :array-floats (a dense array's float
+  elements as bare texts, printed quoted; test/mlir/controls-bytecode.edn's :printer-broken), :bytecode-input (mlir-opt
+  reads a .mlirbc input as text). Empty but in the controls."
   #{})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -198,7 +200,8 @@
   (let [b (int-literal-value v)
         m (.shiftLeft BigInteger/ONE (int width))
         u (.mod b m)]
-    (big->num (if (and (not= signedness :unsigned) (.testBit u (int (dec width)))) (.subtract u m) u))))
+    ;; an i0's value is 0 (P2: no sign bit to test)
+    (big->num (if (and (not= signedness :unsigned) (pos? width) (.testBit u (int (dec width)))) (.subtract u m) u))))
 
 (declare norm-attr norm-type)
 
@@ -250,7 +253,10 @@
 (defn- norm-array [[_ t xs :as a]]
   (if (< (count a) 3)
     a
-    (list 'array t (mapv (fn [e] (cond (float-type? t) (if (and (seq? e) (= 'float (first e))) (norm-float-text (second e) t) e)
+    (list 'array t (mapv (fn [e] (cond (float-type? t) (if (and (seq? e) (= 'float (first e)))
+                                                         ;; the element's form kept (P2: a bare text printed as a string)
+                                                         (if (contains? *broken* :array-floats) (norm-float-text (second e) t) (list 'float (norm-float-text (second e) t)))
+                                                         e)
                                        (int-type-info t) (let [[w s] (int-type-info t)]
                                                            (if (or (integer? e) (string? e))
                                                              (let [c (canon-int e w s)] (if (= w 1) (not (zero? (long c))) c))
@@ -1232,6 +1238,38 @@
           (let [top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
             {:out (str (print-top top opts) "\n")}))))))
 
+(defn print-forms
+  "A section's forms as read (the text reader's or the bytecode reader's) printed as print-section prints its text's,
+  without locations: the aliases resolved, the implicit module made, print-top with `opts`, a file-metadata's resources
+  (queue 633, P2: L's simulated mlir-opt, arbace.repr.mlir.bytecode/opt-print, and print-check's .mlirbc inputs)."
+  ^String [forms opts]
+  (let [forms (resolve-aliases forms)
+        opts (if-let [md (first (filter #(and (seq? %) (= 'file-metadata (first %))) forms))] (assoc opts :file-metadata md) opts)
+        top (module-of forms (not (:no-implicit-module? opts)))]
+    (when (nil? top) (throw (ex-info "source must contain a single top-level operation, found: more" {})))
+    (str (print-top (norm-op (if (:debuginfo? opts) top (strip-locs top))) opts) "\n")))
+
+(defn- write-section
+  "One buffer written as bytecode (-emit-bytecode, MlirOptMain.cpp's writeBytecodeToFile; P2, queue 633): the section read as
+  print-section reads it, written by L's writer at -emit-bytecode-version (default the current, 6) with
+  -emit-bytecode-producer and -elide-resource-data-from-bytecode: {:bytes B} or {:error {:line :col :msg}}."
+  [^String text opts]
+  (let [rd (try {:forms (first (g/parse-section text))}
+                (catch arbace.lang.ExceptionInfo e
+                  (let [d (ex-data e)]
+                    (cond (:mlir/custom d) {:error {:line (:line (:mlir/custom d)) :col 1 :msg (str "custom syntax not read: " (pr-str (:mlir/custom d)))}}
+                          (:mlir/error d) {:error {:line (:line d) :col (:col d) :msg (:mlir/error d)}}
+                          :else (throw e)))))]
+    (if (:error rd)
+      rd
+      (let [w ((requiring-resolve 'arbace.repr.mlir.bytecode/write-bc)
+               (:forms rd) nil
+               (cond-> {}
+                 (:bc-version opts) (assoc :version (:bc-version opts))
+                 (:bc-producer opts) (assoc :producer (:bc-producer opts))
+                 (:elide-resource-data opts) (assoc :elide-resource-data true)))]
+        (if (:bytes w) {:bytes (:bytes w)} {:error {:line 0 :col 0 :msg (:error w)}})))))
+
 (def ^:private accepted-flags
   {"-split-input-file" :split "--split-input-file" :split
    "-allow-unregistered-dialect" :allow "--allow-unregistered-dialect" :allow
@@ -1244,7 +1282,12 @@
    ;; the pass manager's: with no pass named, nothing to verify after
    "-verify-each" :verify-each "--verify-each" :verify-each
    "-mlir-print-skip-regions" :skip-regions? "--mlir-print-skip-regions" :skip-regions?
-   "-mlir-pretty-debuginfo" :pretty-debuginfo? "--mlir-pretty-debuginfo" :pretty-debuginfo?})
+   "-mlir-pretty-debuginfo" :pretty-debuginfo? "--mlir-pretty-debuginfo" :pretty-debuginfo?
+   ;; P2 (queue 633): the bytecode writer's (L's arbace.repr.mlir.bytecode/write-bc)
+   "-emit-bytecode" :emit-bytecode "--emit-bytecode" :emit-bytecode
+   "-elide-resource-data-from-bytecode" :elide-resource-data "--elide-resource-data-from-bytecode" :elide-resource-data})
+
+(defn- unquote-arg ^String [^String v] (if (and (> (count v) 1) (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v))
 
 (defn parse-args
   "mlir-opt's command line, the options the parse-and-print RUN lines use: {:opts :input :output} or {:refused OPTION}."
@@ -1259,6 +1302,10 @@
                                                      (recur (next as) (assoc opts :split true :marker (if (and (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v)) input output))
           (re-matches #"--?mlir-elide-resource-strings-if-larger=[0-9]+" a)
           (recur (next as) (assoc opts :resource-limit (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
+          (re-matches #"--?emit-bytecode-version=[0-9]+" a)
+          (recur (next as) (assoc opts :bc-version (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
+          (re-matches #"--?emit-bytecode-producer=.*" a)
+          (recur (next as) (assoc opts :bc-producer (unquote-arg (subs a (inc (.indexOf a "="))))) input output)
           (re-matches #"--?mlir-elide-elementsattrs-if-larger=[0-9]+" a)
           (recur (next as) (assoc opts :elide-elements (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
           (= a "-o") (recur (nnext as) opts input (second as))
@@ -1280,24 +1327,37 @@
     (let [^bytes in (if (= input "-") (or (:stdin ctx) (byte-array 0)) (read-file (abs (:cwd ctx) input)))
           text (latin1 in)
           name (if (= input "-") "<stdin>" input)
-          marker (when (:split opts) (or (:marker opts) "// -----"))
+          ;; P2 (queue 633): a bytecode input (BytecodeReader's isBytecode: the magic ML\xEFR) read by L's reader
+          ;; (arbace.repr.mlir.bytecode), its whole buffer one part (no text marker in it); a read failure is mlir-opt's
+          ;; FILE:0:0 diagnostic
+          bc? (and (not (contains? *broken* :bytecode-input)) ((requiring-resolve 'arbace.repr.mlir.bytecode/bytecode?) in))
+          marker (when (and (:split opts) (not bc?)) (or (:marker opts) "// -----"))
           parts (if marker (mapv (fn [[s e]] [s (subs text s e)]) (:sections (m/split text marker))) [[0 text]])
-          out (StringBuilder.) err (StringBuilder.)
+          out (StringBuilder.) err (StringBuilder.) bout (java.io.ByteArrayOutputStream.)
           failed (atom false)]
+      (if (and bc? (not (:emit-bytecode opts)))
+        (let [r ((requiring-resolve 'arbace.repr.mlir.bytecode/read-bc) in {:allow-unregistered (boolean (:allow opts))})]
+          (if (:error r)
+            (do (reset! failed true) (.append err ^String ((requiring-resolve 'arbace.repr.mlir.bytecode/diag-text) name r)))
+            (let [o (try {:out (print-forms (:forms r) opts)}
+                         (catch Throwable e {:error (str "arbace's printer failed: " (or (ex-message e) (str e)))}))]
+              (if (:out o)
+                (.append out ^String (:out o))
+                (do (reset! failed true) (.append err (str name ":1:1: error: " (:error o) "\n")))))))
       (doseq [[i [start part]] (map-indexed vector parts)]
         (when (pos? i) (.append out "// -----\n"))
         (let [buffer (if marker
                        ;; splitAndProcessBuffer's chunk: "within split at NAME:LINE offset " (ToolUtilities.cpp)
                        (str "within split at " name ":" (inc (count (filter #(= \newline %) (subs text 0 start)))) " offset ")
                        name)
-              r (try (print-section part (assoc opts :buffer buffer))
+              r (try (if (:emit-bytecode opts) (write-section part opts) (print-section part (assoc opts :buffer buffer)))
                      (catch Throwable e {:error {:line 1 :col 1 :msg (str "arbace's printer failed: " (or (ex-message e) (str e)))}}))]
           (if-let [e (:error r)]
             (let [line0 (count (filter #(= \newline %) (subs text 0 start)))]
               (reset! failed true)
               (.append err (str name ":" (+ line0 (long (or (:line e) 1))) ":" (or (:col e) 1) ": error: " (:msg e) "\n")))
-            (.append out ^String (:out r)))))
-      (let [o (->latin1 (.toString out))]
+            (if (:bytes r) (.write bout ^bytes (:bytes r) 0 (alength ^bytes (:bytes r))) (.append out ^String (:out r)))))))
+      (let [o (if (:emit-bytecode opts) (.toByteArray bout) (->latin1 (.toString out)))]
         (if (and output (not= output "-"))
           (do (write-file (abs (:cwd ctx) output) o false)
               {:exit (if @failed 1 0) :stdout (byte-array 0) :stderr (->latin1 (.toString err))})
