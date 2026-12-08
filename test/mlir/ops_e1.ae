@@ -1,7 +1,9 @@
 (ns mlir.ops-e1
   "bin/repr-mlir ops-test: track E1's unit cases (queue 633, ML4; doc/mlir/OPS-E1.md): small sections in the custom syntax of
   the ops E1 ports (func.func, builtin.module, llvm's, memref's, vector's, bufferization.alloc_tensor, arith.select; since E1b
-  transform's, gpu's, omp's, nvvm's mma ops, rocdl's cache policies, test.region_if and DimensionList), each
+  transform's, gpu's, omp's, nvvm's mma ops, rocdl's cache policies, test.region_if and DimensionList; since E1d the test
+  dialect's CustomOptionalOperand and DummyRegionRef, the verifiers of nvvm's mma ops, gpu.func, gpu.launch and omp's ops, and
+  the chained errors' :mlir/more), each
   read into the forms its generic text gives and judged by the read level's judges (arbace.repr.mlir/check-section: mode :full
   byte for byte, the .ae, the generic print read again, the canonical print read again), the expected forms where given; the
   parsers' own diagnostics against MLIR's messages; and the negative controls of test/mlir/controls-ops-e1.edn, each of which
@@ -10,6 +12,7 @@
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.full :as full]
+            [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.dialects]))
 
 ;; [label TEXT expected-forms-or-nil needs]: needs :engine (the declarative format engine), :llvm-types (F's LLVM forms),
@@ -113,6 +116,18 @@
    ;; E1c: vector.contract's trait with an alias inside (mlir/test/Dialect/Vector/ops.mlir#0)
    ["vector.contract, iterator_types a nested alias" "#contraction_accesses1 = [              // 7,  8, 16, 15\n  affine_map<(f0, f1, f2, f3, c0, c1) -> (c0, f0, c1, f2)>,\n                                        // 8, 16,  7,  5\n  affine_map<(f0, f1, f2, f3, c0, c1) -> (f1, c1, c0, f3)>,\n                                        // 8,  8, 15,  5\n  affine_map<(f0, f1, f2, f3, c0, c1) -> (f0, f1, f2, f3)>\n]\n#iterator_types1 = [\"parallel\", \"parallel\", \"parallel\", \"parallel\", \"reduction\",\n                    \"reduction\"]\n#contraction_trait1 = {\n  indexing_maps = #contraction_accesses1,\n  iterator_types = #iterator_types1\n}\n#contraction_trait2 = {\n  indexing_maps = #contraction_accesses1,\n  iterator_types = #iterator_types1,\n  kind = #vector.kind<maxnumf>\n}\nfunc.func @contraction(%arg0 : vector<7x8x16x15xf32>, %arg1 : vector<8x16x7x5xf32>,\n                  %arg3 : vector<8x8x15x5xf32>) {\n  %1 = vector.contract #contraction_trait1 %arg0, %arg1, %arg3\n      : vector<7x8x16x15xf32>, vector<8x16x7x5xf32> into vector<8x8x15x5xf32>\n  %4 = vector.contract #contraction_trait2 %arg0, %arg1, %arg3\n      : vector<7x8x16x15xf32>, vector<8x16x7x5xf32> into vector<8x8x15x5xf32>\n  return\n}\n"
     nil]
+   ;; E1d: the test dialect's directives custom<CustomOptionalOperand> (mlir/test/IR/traits.mlir#69) and custom<DummyRegionRef>
+   ;; (mlir/test/IR/region.mlir#7, an op in its region: the section's empty entry block reads back blockless, :empty-entry-block)
+   ["test.oilist_custom" "func.func @succeededOilistCustom(%arg0: i32, %arg1: i32, %arg2: i32) {\n  test.oilist_custom private (%arg0, %arg1 : i32, i32)\n  test.oilist_custom private (%arg0, %arg1 : i32, i32) nowait\n  test.oilist_custom nowait reduction (%arg1) private (%arg0, %arg1 : i32, i32)\n  return\n}\n"
+    nil :engine]
+   ["test.oilist_custom reduction" "func.func @r(%a: i32) {\n  test.oilist_custom reduction (%a)\n  \"func.return\"() : () -> ()\n}\n"
+    '[(op [] func.func [] :props {:sym_name "r" :function_type (fn [i32] [])}
+          :regions [(region (block nil [[%a i32]]
+                                   (op [] test.oilist_custom [%a] :props {:operandSegmentSizes (array i32 [0 1])} :type (fn [i32] []))
+                                   (op [] func.return [] :type (fn [] []))))]
+          :type (fn [] []))]
+    :engine]
+   ["test.dummy_op_with_region_ref" "test.dummy_op_with_region_ref {\n  \"test.foo\"() : () -> ()\n}\n" nil :engine]
    ;; E1b: test.region_if (mlir/test/Dialect/Bufferization/Transforms/buffer-hoisting.mlir)
    ["test.region_if" "func.func @inner_region_control_flow(%arg0 : index) -> memref<?x?xf32> {\n  %0 = memref.alloc(%arg0, %arg0) : memref<?x?xf32>\n  %1 = test.region_if %0 : memref<?x?xf32> -> (memref<?x?xf32>) then {\n    ^bb0(%arg1 : memref<?x?xf32>):\n      test.region_if_yield %arg1 : memref<?x?xf32>\n  } else {\n    ^bb0(%arg1 : memref<?x?xf32>):\n      test.region_if_yield %arg1 : memref<?x?xf32>\n  } join {\n    ^bb0(%arg1 : memref<?x?xf32>):\n      test.region_if_yield %arg1 : memref<?x?xf32>\n  }\n  return %1 : memref<?x?xf32>\n}\n"
     nil]
@@ -158,7 +173,8 @@
     nil :engine]
    ["omp.critical.declare hint" "omp.critical.declare @mutex5 hint(uncontended, nonspeculative)\n"
     nil :engine]
-   ["omp.map.info members" "func.func @m(%arg1: !llvm.ptr, %mapv1: !llvm.ptr) {\n  %mapv2 = omp.map.info var_ptr(%arg1 : !llvm.ptr, !llvm.struct<(ptr, i64)>)   map_clauses(tofrom) capture(ByRef) members(%mapv1 : [0] : !llvm.ptr) -> !llvm.ptr {name = \"\"}\n  \"func.return\"() : () -> ()\n}\n"
+   ;; E1d: the member defined by an omp.map.info (MapInfoOp::verify's verifyMapInfoDefinedArgs, now ported)
+   ["omp.map.info members" "func.func @m(%arg1: !llvm.ptr, %arg2: !llvm.ptr) {\n  %mapv1 = omp.map.info var_ptr(%arg2 : !llvm.ptr, i64) map_clauses(tofrom) capture(ByRef) -> !llvm.ptr {name = \"\"}\n  %mapv2 = omp.map.info var_ptr(%arg1 : !llvm.ptr, !llvm.struct<(ptr, i64)>)   map_clauses(tofrom) capture(ByRef) members(%mapv1 : [0] : !llvm.ptr) -> !llvm.ptr {name = \"\"}\n  \"func.return\"() : () -> ()\n}\n"
     nil :engine]
    ["omp.iterator" "func.func @i(%arg: !llvm.ptr, %lb: index, %ub: index, %step: index) {\n  %it = omp.iterator(%iv: index) = (%lb to %ub step %step) {\n    omp.yield(%arg : !llvm.ptr)\n  } -> !omp.iterated<!llvm.ptr>\n  \"func.return\"() : () -> ()\n}\n"
     nil :engine]
@@ -233,6 +249,9 @@
    ;; E1c: vector.contract (VectorOps.cpp: ContractionOp::parse, the iterator types seen through the nested alias)
    ["vector.contract, a nested alias's bad iterator type" "#contraction_accesses1 = [              // 7,  8, 16, 15\n  affine_map<(f0, f1, f2, f3, c0, c1) -> (c0, f0, c1, f2)>,\n                                        // 8, 16,  7,  5\n  affine_map<(f0, f1, f2, f3, c0, c1) -> (f1, c1, c0, f3)>,\n                                        // 8,  8, 15,  5\n  affine_map<(f0, f1, f2, f3, c0, c1) -> (f0, f1, f2, f3)>\n]\n#iterator_types1 = [\"parallel\", \"parallel\", \"parallel\", \"parallel\", \"reduction\",\n                    \"sideways\"]\n#contraction_trait1 = {\n  indexing_maps = #contraction_accesses1,\n  iterator_types = #iterator_types1\n}\n#contraction_trait2 = {\n  indexing_maps = #contraction_accesses1,\n  iterator_types = #iterator_types1,\n  kind = #vector.kind<maxnumf>\n}\nfunc.func @contraction(%arg0 : vector<7x8x16x15xf32>, %arg1 : vector<8x16x7x5xf32>,\n                  %arg3 : vector<8x8x15x5xf32>) {\n  %1 = vector.contract #contraction_trait1 %arg0, %arg1, %arg3\n      : vector<7x8x16x15xf32>, vector<8x16x7x5xf32> into vector<8x8x15x5xf32>\n  %4 = vector.contract #contraction_trait2 %arg0, %arg1, %arg3\n      : vector<7x8x16x15xf32>, vector<8x16x7x5xf32> into vector<8x8x15x5xf32>\n  return\n}\n"
     "unexpected iterator_type (sideways)"]
+   ;; E1d: custom<CustomOptionalOperand> (TestFormatUtils.cpp: parseCustomOptionalOperand's parseRParen)
+   ["test.oilist_custom reduction unclosed" "func.func @r(%a: i32) {\n  test.oilist_custom reduction (%a nowait\n  \"func.return\"() : () -> ()\n}\n"
+    "expected ')'"]
    ;; E1b: test.region_if (TestOpDefs.cpp: RegionIfOp::parse; the count's message is resolveOperands')
    ["test.region_if then" "func.func @f(%a : i32) {\n  test.region_if %a : i32 -> () {\n  } else {\n  } join {\n  }\n  return\n}\n"
     "expected 'then'"]
@@ -263,7 +282,8 @@
     "expects a trailing functional type with one argument and one result"]])
 
 ;; [label TEXT op-name message-or-nil]: a registration's :verify (the C++ verify() ported) on the section's first op of that
-;; name: nil when it verifies, else the message MLIR's -verify-diagnostics tests expect (contained)
+;; name (op-name :section: the whole section's asm/verify-failure): nil when it verifies, else the message MLIR's
+;; -verify-diagnostics tests expect (contained)
 (def verify-cases
   [["verify: dma_start valid" "func.func @d(%a: memref<16xf32>, %b: memref<16xf32>, %t: memref<1xi32>, %i: index) {\n  memref.dma_start %a[%i], %b[%i], %i, %t[%i] : memref<16xf32>, memref<16xf32>, memref<1xi32>\n  \"func.return\"() : () -> ()\n}\n"
     "memref.dma_start" nil]
@@ -317,6 +337,121 @@
     "'gpu.warp_execute_on_lane_0' op expected distributed vectors to have same rank and element type."]
    ["verify: warp vector type" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (i32) {\n    %0 = \"test.v\"() : () -> vector<128xi32>\n    \"gpu.yield\"(%0) : (vector<128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
     "'gpu.warp_execute_on_lane_0' op expected vector type for distributed operands."]
+   ;; E1d: nvvm's mma verifiers (MmaOp::verify: mlir/test/Dialect/LLVMIR/invalid.mlir, mlir/test/Target/LLVMIR/nvvmir-invalid.mlir;
+   ;; MmaSpOp's, MmaBlockScaleOp's, MmaSpBlockScaleOp's: no pinned invalid test, the pinned valid tests' first functions
+   ;; (nvvm-mma-sp.mlir, nvvm-mma-blockscale.mlir, nvvm-mma-sparse-blockscale.mlir) and E1d's one-attribute mutations of them)
+   ["verify: mma.sync A operands" "func.func @nvvm_invalid_mma_0(%a0 : f16, %a1 : f16,\n                         %b0 : vector<2xf16>, %b1 : vector<2xf16>,\n                         %c0 : f32, %c1 : f32, %c2 : f32, %c3 : f32,\n                         %c4 : f32, %c5 : f32, %c6 : f32, %c7 : f32) -> !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f32)> {\n  %0 = nvvm.mma.sync A[%a0, %a1] B[%b0, %b1] C[%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7]\n    {layoutA=#nvvm.mma_layout<row>, layoutB=#nvvm.mma_layout<col>, shape = #nvvm.shape<m = 8, n = 8, k = 4>} : (f16, vector<2xf16>, f32) -> !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f32)>\n  llvm.return %0 : !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f32)>\n}\n"
+    "nvvm.mma.sync" "Could not match types for the A operands; expected one of 2xvector<2xf16> but got f16, f16"]
+   ["verify: mma.sync result" "func.func @nvvm_invalid_mma_1(%a0 : vector<2xf16>, %a1 : vector<2xf16>,\n                         %b0 : vector<2xf16>, %b1 : vector<2xf16>,\n                         %c0 : f32, %c1 : f32, %c2 : f32, %c3 : f32,\n                         %c4 : f32, %c5 : f32, %c6 : f32, %c7 : f32) -> !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f16)> {\n  %0 = nvvm.mma.sync A[%a0, %a1] B[%b0, %b1] C[%c0, %c1, %c2, %c3, %c4, %c5, %c6, %c7]\n    {layoutA=#nvvm.mma_layout<row>, layoutB=#nvvm.mma_layout<col>, shape = #nvvm.shape<m = 8, n = 8, k = 4>} : (vector<2xf16>, vector<2xf16>, f32) -> !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f16)>\n  llvm.return %0 : !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f16)>\n}\n"
+    "nvvm.mma.sync" "Could not match allowed types for the result; expected one of !llvm.struct<(vector<2xf16>, vector<2xf16>, vector<2xf16>, vector<2xf16>)>, !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f32)> but got !llvm.struct<(f32, f32, f32, f32, f32, f32, f32, f16)>"]
+   ["verify: mma.sync shape" "func.func @nvvm_invalid_mma_3(%a0 : vector<2xf16>, %a1 : vector<2xf16>,\n                         %b0 : vector<2xf16>, %b1 : vector<2xf16>,\n                         %c0 : vector<2xf16>, %c1 : vector<2xf16>) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)> {\n  %0 = nvvm.mma.sync A[%a0, %a1] B[%b0, %b1] C[%c0, %c1] {layoutA=#nvvm.mma_layout<row>, layoutB=#nvvm.mma_layout<col>, shape = #nvvm.shape<m = 8, n = 8, k = 16>} : (vector<2xf16>, vector<2xf16>, vector<2xf16>) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)>\n  llvm.return %0 : !llvm.struct<(vector<2xf16>, vector<2xf16>)>\n}\n"
+    "nvvm.mma.sync" "unimplemented variant for MMA shape <8, 8, 16>"]
+   ["verify: mma.sync b1Op" "func.func @nvvm_invalid_mma_8(%a0 : i32, %a1 : i32,\n                               %b0 : i32,\n                               %c0 : i32, %c1 : i32, %c2 : i32, %c3 : i32) -> !llvm.struct<(i32, i32, i32, i32)> {\n  %0 = nvvm.mma.sync A[%a0, %a1] B[%b0] C[%c0, %c1, %c2, %c3]\n    {layoutA = #nvvm.mma_layout<row>, layoutB = #nvvm.mma_layout<col>,\n     multiplicandAPtxType = #nvvm.mma_type<b1>, multiplicandBPtxType = #nvvm.mma_type<b1>,\n     shape = #nvvm.shape<m = 16, n = 8, k = 128>} : (i32, i32, i32) -> !llvm.struct<(i32,i32,i32,i32)>\n  llvm.return %0 : !llvm.struct<(i32,i32,i32,i32)>\n}\n"
+    "nvvm.mma.sync" "op requires b1Op attribute"]
+   ["verify: mma.sync ctype" "llvm.func @nvvm_mma_m16n8k16_f32_f16(%a0 : vector<2xf16>, %a1 : vector<2xf16>,\n                                     %a2 : vector<2xf16>, %a3 : vector<2xf16>,\n                                     %b0 : vector<2xf16>, %b1 : vector<2xf16>,\n                                     %c0 : vector<2xf16>, %c1 : vector<2xf16>) -> !llvm.struct<(f32, f32, f32, f32)> {\n  %0 = nvvm.mma.sync A[%a0, %a1, %a2, %a3] B[%b0, %b1] C[%c0, %c1]\n    {layoutA = #nvvm.mma_layout<row>, layoutB = #nvvm.mma_layout<col>,\n     shape = #nvvm.shape<m = 16, n = 8, k = 16>} : (vector<2xf16>, vector<2xf16>, vector<2xf16>) -> !llvm.struct<(f32, f32, f32, f32)>\n  llvm.return %0 : !llvm.struct<(f32, f32, f32, f32)>\n}\n"
+    "nvvm.mma.sync" "ctype does not match dtype"]
+   ["verify: mma.sync layouts" "llvm.func @nvvm_mma_m16n8k32_s4_s4(%a0 : i32, %a1 : i32, %b0 : i32, %c0 : i32, %c1 : i32, %c2 : i32, %c3 : i32) -> !llvm.struct<(i32,i32,i32,i32)> {\n  %0 = nvvm.mma.sync A[%a0, %a1] B[%b0] C[%c0, %c1, %c2, %c3]\n    {layoutA = #nvvm.mma_layout<col>, layoutB = #nvvm.mma_layout<col>,\n     multiplicandAPtxType = #nvvm.mma_type<s4>, multiplicandBPtxType = #nvvm.mma_type<s4>,\n     intOverflowBehavior=#nvvm.mma_int_overflow<satfinite>,\n     shape = #nvvm.shape<m = 16, n = 8, k = 32>} : (i32, i32, i32) -> !llvm.struct<(i32,i32,i32,i32)>\n  llvm.return %0 : !llvm.struct<(i32,i32,i32,i32)>\n}\n"
+    "nvvm.mma.sync" "Only m8n8k4 with f16 supports other layouts."]
+   ["verify: mma.sp.sync valid" "func.func @nvvm_mma_sp_m16n8k16_f16_f16(\n    %a0 : vector<2xf16>, %a1 : vector<2xf16>,\n    %b0 : vector<2xf16>, %b1 : vector<2xf16>,\n    %c0 : vector<2xf16>, %c1 : vector<2xf16>,\n    %meta : i32) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)> {\n  %sel = llvm.mlir.constant(0 : i32) : i32\n  %0 = nvvm.mma.sp.sync A[%a0, %a1] B[%b0, %b1] C[%c0, %c1]\n                        sparseMetadata[%meta] selector[%sel]\n                        {shape = #nvvm.shape<m = 16, n = 8, k = 16>}\n      : (vector<2xf16>, vector<2xf16>, vector<2xf16>) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)>\n  return %0 : !llvm.struct<(vector<2xf16>, vector<2xf16>)>\n}\n"
+    "nvvm.mma.sp.sync" nil]
+   ["verify: mma.sp.sync shape" "func.func @nvvm_mma_sp_m16n8k16_f16_f16(\n    %a0 : vector<2xf16>, %a1 : vector<2xf16>,\n    %b0 : vector<2xf16>, %b1 : vector<2xf16>,\n    %c0 : vector<2xf16>, %c1 : vector<2xf16>,\n    %meta : i32) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)> {\n  %sel = llvm.mlir.constant(0 : i32) : i32\n  %0 = nvvm.mma.sp.sync A[%a0, %a1] B[%b0, %b1] C[%c0, %c1]\n                        sparseMetadata[%meta] selector[%sel]\n                        {shape = #nvvm.shape<m = 16, n = 8, k = 8>}\n      : (vector<2xf16>, vector<2xf16>, vector<2xf16>) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)>\n  return %0 : !llvm.struct<(vector<2xf16>, vector<2xf16>)>\n}\n"
+    "nvvm.mma.sp.sync" "unimplemented variant for MMA shape <16, 8, 8>"]
+   ["verify: mma.block_scale valid" "func.func @nvvm_mxf8f6f4_blockscale_mma_e2m1_e2m1(%a0: i32, %a1: i32, %a2: i32, %a3: i32,\n    %b0: i32, %b1: i32,\n    %c0: f32, %c1: f32, %c2: f32, %c3: f32,\n    %scaleAData: i32, %byteIdA: i16, %threadIdA: i16,\n    %scaleBData: i32, %byteIdB: i16, %threadIdB: i16)\n    -> !llvm.struct<(f32, f32, f32, f32)> {\n  %0 = nvvm.mma.block_scale A[%a0, %a1, %a2, %a3] B[%b0, %b1] C[%c0, %c1, %c2, %c3]\n                             scaleA[%scaleAData, %byteIdA, %threadIdA]\n                             scaleB[%scaleBData, %byteIdB, %threadIdB]\n                             {shape = #nvvm.shape<m = 16, n = 8, k = 32>,\n                              multiplicandAPtxType = #nvvm.mma_type<e2m1>,\n                              multiplicandBPtxType = #nvvm.mma_type<e2m1>,\n                              scaleVecSize = #nvvm.scale_vec_size<x1>,\n                              blockScaleFormat = #nvvm.block_scale_format<ue8m0>,\n                              kind = #nvvm.block_scale_kind<mxf8f6f4>}\n      : (i32, i32, f32) -> !llvm.struct<(f32, f32, f32, f32)>\n  return %0 : !llvm.struct<(f32, f32, f32, f32)>\n}\n"
+    "nvvm.mma.block_scale" nil]
+   ["verify: mma.block_scale scale_vec_size" "func.func @nvvm_mxf8f6f4_blockscale_mma_e2m1_e2m1(%a0: i32, %a1: i32, %a2: i32, %a3: i32,\n    %b0: i32, %b1: i32,\n    %c0: f32, %c1: f32, %c2: f32, %c3: f32,\n    %scaleAData: i32, %byteIdA: i16, %threadIdA: i16,\n    %scaleBData: i32, %byteIdB: i16, %threadIdB: i16)\n    -> !llvm.struct<(f32, f32, f32, f32)> {\n  %0 = nvvm.mma.block_scale A[%a0, %a1, %a2, %a3] B[%b0, %b1] C[%c0, %c1, %c2, %c3]\n                             scaleA[%scaleAData, %byteIdA, %threadIdA]\n                             scaleB[%scaleBData, %byteIdB, %threadIdB]\n                             {shape = #nvvm.shape<m = 16, n = 8, k = 32>,\n                              multiplicandAPtxType = #nvvm.mma_type<e2m1>,\n                              multiplicandBPtxType = #nvvm.mma_type<e2m1>,\n                              scaleVecSize = #nvvm.scale_vec_size<x2>,\n                              blockScaleFormat = #nvvm.block_scale_format<ue8m0>,\n                              kind = #nvvm.block_scale_kind<mxf8f6f4>}\n      : (i32, i32, f32) -> !llvm.struct<(f32, f32, f32, f32)>\n  return %0 : !llvm.struct<(f32, f32, f32, f32)>\n}\n"
+    "nvvm.mma.block_scale" "unsupported Kind, ScaleVecSize and BlockScaleFormat attributes for mma.m16n8k32"]
+   ["verify: mma.sp.block_scale valid" "func.func @nvvm_mxf8f6f4_sp_blockscale_mma_e2m1_e2m1(%a0: i32, %a1: i32, %a2: i32, %a3: i32,\n    %b0: i32, %b1: i32, %b2: i32, %b3: i32,\n    %c0: f32, %c1: f32, %c2: f32, %c3: f32,\n    %sparseMetadata: i32,\n    %scaleAData: i32, %byteIdA: i16, %threadIdA: i16,\n    %scaleBData: i32, %byteIdB: i16, %threadIdB: i16)\n    -> !llvm.struct<(f32, f32, f32, f32)> {\n  %sparsitySelector = llvm.mlir.constant(0 : i32) : i32\n  %0 = nvvm.mma.sp.block_scale A[%a0, %a1, %a2, %a3] B[%b0, %b1, %b2, %b3] C[%c0, %c1, %c2, %c3]\n                                sparseMetadata[%sparseMetadata]\n                                selector[%sparsitySelector]\n                                scaleA[%scaleAData, %byteIdA, %threadIdA]\n                                scaleB[%scaleBData, %byteIdB, %threadIdB]\n                                {shape = #nvvm.shape<m = 16, n = 8, k = 64>,\n                                 multiplicandAPtxType = #nvvm.mma_type<e2m1>,\n                                 multiplicandBPtxType = #nvvm.mma_type<e2m1>,\n                                 scaleVecSize = #nvvm.scale_vec_size<x1>,\n                                 blockScaleFormat = #nvvm.block_scale_format<ue8m0>,\n                                 kind = #nvvm.block_scale_kind<mxf8f6f4>,\n                                 orderedMetadata}\n      : (i32, i32, f32) -> !llvm.struct<(f32, f32, f32, f32)>\n  return %0 : !llvm.struct<(f32, f32, f32, f32)>\n}\n"
+    "nvvm.mma.sp.block_scale" nil]
+   ["verify: mma.sp.block_scale geometry" "func.func @nvvm_mxf8f6f4_sp_blockscale_mma_e2m1_e2m1(%a0: i32, %a1: i32, %a2: i32, %a3: i32,\n    %b0: i32, %b1: i32, %b2: i32, %b3: i32,\n    %c0: f32, %c1: f32, %c2: f32, %c3: f32,\n    %sparseMetadata: i32,\n    %scaleAData: i32, %byteIdA: i16, %threadIdA: i16,\n    %scaleBData: i32, %byteIdB: i16, %threadIdB: i16)\n    -> !llvm.struct<(f32, f32, f32, f32)> {\n  %sparsitySelector = llvm.mlir.constant(0 : i32) : i32\n  %0 = nvvm.mma.sp.block_scale A[%a0, %a1, %a2, %a3] B[%b0, %b1, %b2, %b3] C[%c0, %c1, %c2, %c3]\n                                sparseMetadata[%sparseMetadata]\n                                selector[%sparsitySelector]\n                                scaleA[%scaleAData, %byteIdA, %threadIdA]\n                                scaleB[%scaleBData, %byteIdB, %threadIdB]\n                                {shape = #nvvm.shape<m = 16, n = 8, k = 16>,\n                                 multiplicandAPtxType = #nvvm.mma_type<e2m1>,\n                                 multiplicandBPtxType = #nvvm.mma_type<e2m1>,\n                                 scaleVecSize = #nvvm.scale_vec_size<x1>,\n                                 blockScaleFormat = #nvvm.block_scale_format<ue8m0>,\n                                 kind = #nvvm.block_scale_kind<mxf8f6f4>,\n                                 orderedMetadata}\n      : (i32, i32, f32) -> !llvm.struct<(f32, f32, f32, f32)>\n  return %0 : !llvm.struct<(f32, f32, f32, f32)>\n}\n"
+    "nvvm.mma.sp.block_scale" "unsupported Geom for sparse mma with block scaling"]
+   ;; E1d: gpu.launch's and gpu.func's verifiers beyond ODS (mlir/test/Dialect/GPU/invalid.mlir's sections, the expected-error
+   ;; lines dropped)
+   ["verify: gpu.launch body empty" "func.func @empty_body(%sz : index) {\n  \"gpu.launch\"(%sz, %sz, %sz, %sz, %sz, %sz) ({\n  }) {operandSegmentSizes = array<i32: 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>} : (index, index, index, index, index, index) -> ()\n  return\n}\n"
+    :section "body region is empty"]
+   ["verify: gpu.launch region arguments" "func.func @no_region_attrs(%sz : index) {\n  \"gpu.launch\"(%sz, %sz, %sz, %sz, %sz, %sz) ({\n  ^bb1(%bx: index, %by: index, %bz: index,\n       %tx: index, %ty: index, %tz: index):\n    gpu.terminator\n  }) {operandSegmentSizes = array<i32: 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>} : (index, index, index, index, index, index) -> ()\n  return\n}\n"
+    :section "expected at least 12 region arguments, but got 6"]
+   ["verify: gpu.launch terminator" "func.func @launch_requires_gpu_return(%sz : index) {\n  // @expected-note@+1 {{in 'gpu.launch' body region}}\n  gpu.launch blocks(%bx, %by, %bz) in (%sbx = %sz, %sby = %sz, %sbz = %sz)\n             threads(%tx, %ty, %tz) in (%stx = %sz, %sty = %sz, %stz = %sz) {\n    %one = arith.constant 1 : i32\n    \"gpu.yield\"(%one) : (i32) -> ()\n  }\n  return\n}\n"
+    :section "expected 'gpu.terminator' or a terminator with successors"]
+   ["verify: gpu.func attribution type" "module {\n  gpu.module @gpu_funcs {\n    gpu.func @kernel() workgroup(%0: i32) {\n      gpu.return\n    }\n  }\n}\n"
+    "gpu.func" "expected memref type in attribution"]
+   ["verify: gpu.func workgroup memory space" "module {\n  gpu.module @gpu_funcs {\n    gpu.func @kernel() workgroup(%0: memref<4xf32, #gpu.address_space<private>>) {\n      gpu.return\n    }\n  }\n}\n"
+    "gpu.func" "expected memory space workgroup in attribution"]
+   ["verify: gpu.func kernel result" "module {\n  gpu.module @gpu_funcs {\n    gpu.func @kernel() -> index kernel {\n      %0 = arith.constant 0 : index\n      gpu.return\n    }\n  }\n}\n"
+    "gpu.func" "expected void return type for kernel function"]
+   ["verify: gpu.func body arguments" "module {\n  gpu.module @gpu_funcs {\n    \"gpu.func\"() ({\n    ^bb0(%arg0: f32, %arg1: memref<?xf32>, %arg2: memref<5xf32, 3>, %arg3: memref<5xf32, 5>):\n      \"gpu.return\"() : () -> ()\n    } ) {function_type = (f32, memref<?xf32>) -> (), gpu.kernel, sym_name = \"kernel_1\", workgroup_attributions = 3: i64} : () -> ()\n  }\n}\n"
+    "gpu.func" "expected at least 5 arguments to body region"]
+   ["verify: gpu.func body block" "module {\n  gpu.module @gpu_funcs {\n    \"gpu.func\"() ({}) {function_type = () -> (), gpu.kernel, sym_name = \"kernel\"} : () -> ()\n  }\n}\n"
+    "gpu.func" "expected body with at least one block"]
+   ;; E1d: omp's verifiers (arbace/repr/mlir/ops/omp_verify.ae), each section judged whole by asm/verify-failure (:section:
+   ;; the engine's order, the regions' verifiers after their ops, the section's forms bound for parents, values and symbols);
+   ;; the sections are mlir/test/Dialect/OpenMP/invalid.mlir's and invalid-interface.mlir's at the pin, the valid ones
+   ;; ops.mlir's functions
+   ["verify: omp atomic.read same location" "func.func @omp_atomic_read6(%x: memref<i32>, %v: memref<i32>) {\n  // expected-error @below {{read and write must not be to the same location for atomic reads}}\n  omp.atomic.read %x =  %x hint(speculative) : memref<i32>, memref<i32>, i32\n  return\n}\n"
+    :section "read and write must not be to the same location for atomic reads"]
+   ["verify: omp atomic.update memory order" "func.func @omp_atomic_update3(%x: memref<i32>, %expr: i32) {\n  // expected-error @below {{memory-order must not be acq_rel or acquire for atomic updates}}\n  omp.atomic.update memory_order(acq_rel) %x : memref<i32> {\n  ^bb0(%xval: i32):\n    %newval = llvm.add %xval, %expr : i32\n    omp.yield (%newval : i32)\n  }\n  return\n}\n"
+    :section "memory-order must not be acq_rel or acquire for atomic updates"]
+   ["verify: omp atomic.capture sequence" "func.func @omp_atomic_capture(%x: memref<i32>, %v: memref<i32>, %expr: i32) {\n  omp.atomic.capture {\n    // expected-error @below {{invalid sequence of operations in the capture region}}\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n    omp.terminator\n  }\n  return\n}\n"
+    :section "invalid sequence of operations in the capture region"]
+   ["verify: omp atomic.compare predicate" "func.func @omp_atomic_compare_invalid_cmpf_predicate(%x: memref<f64>, %e: f64, %d: f64) {\n  // expected-error @below {{unsupported comparison operator 'ult' in atomic compare region, supported operators are: oeq, ogt, olt}}\n  omp.atomic.compare %x : memref<f64> {\n  ^bb0(%xval: f64):\n    %cmp = arith.cmpf ult, %xval, %e : f64\n    %sel = arith.select %cmp, %d, %xval : f64\n    omp.yield(%sel : f64)\n  }\n  return\n}\n"
+    :section "unsupported comparison operator 'ult' in atomic compare region"]
+   ["verify: omp private type mismatch" "func.func @private_type_mismatch(%arg0: index) {\n// expected-error @below {{type mismatch between a private variable and its privatizer op, var type: 'index' vs. privatizer op type: '!llvm.ptr'}}\n  omp.parallel private(@var1.privatizer %arg0 -> %arg2 : index) {\n    omp.terminator\n  }\n\n  return\n}\n\nomp.private {type = private} @var1.privatizer : index init {\n^bb0(%arg0: !llvm.ptr, %arg1: !llvm.ptr):\n  omp.yield(%arg0 : !llvm.ptr)\n}\n"
+    :section "type mismatch between a private variable and its privatizer op"]
+   ["verify: omp reduction symbols" "func.func @omp_sections(%data_var : memref<i32>) -> () {\n  // expected-error @below {{expected as many reduction symbol references as reduction variables}}\n  \"omp.sections\" (%data_var) ({\n  ^bb0(%arg0: memref<i32>):\n    omp.terminator\n  }) {operandSegmentSizes = array<i32: 0,0,0,1>} : (memref<i32>) -> ()\n  return\n}\n"
+    :section "expected as many reduction symbol references as reduction variables"]
+   ["verify: omp reduction accumulator" "omp.declare_reduction @add_f32 : f32\ninit {\n^bb0(%arg: f32):\n  %0 = arith.constant 0.0 : f32\n  omp.yield (%0 : f32)\n}\ncombiner {\n^bb1(%arg0: f32, %arg1: f32):\n  %1 = arith.addf %arg0, %arg1 : f32\n  omp.yield (%1 : f32)\n}\natomic {\n^bb2(%arg2: !llvm.ptr, %arg3: !llvm.ptr):\n  %2 = llvm.load %arg3 : !llvm.ptr -> f32\n  llvm.atomicrmw fadd %arg2, %2 monotonic : !llvm.ptr, f32\n  omp.yield\n}\n\nfunc.func @foo(%lb : index, %ub : index, %step : index, %mem : memref<1xf32>) {\n  %c1 = arith.constant 1 : i32\n\n  // expected-error @below {{expected accumulator ('memref<1xf32>') to be the same type as reduction declaration ('!llvm.ptr')}}\n  omp.wsloop reduction(@add_f32 %mem -> %prv : memref<1xf32>) {\n    omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {\n      %2 = arith.constant 2.0 : f32\n      omp.yield\n    }\n  }\n  return\n}\n"
+    :section "expected accumulator ('memref<1xf32>') to be the same type as reduction declaration ('!llvm.ptr')"]
+   ["verify: omp loop wrapper nested op" "func.func @loopwrapper_multiple(%x : i32) {\n  // expected-error @below {{op loop wrapper does not contain exactly one nested op}}\n  omp.wsloop {\n    omp.simd {\n      omp.loop_nest (%iv) : i32 = (%x) to (%x) step (%x) {\n        omp.yield\n      }\n    } {omp.composite}\n    llvm.call @foo() : () -> ()\n  } {omp.composite}\n  return\n}\n"
+    :section "op loop wrapper does not contain exactly one nested op"]
+   ["verify: omp distribute wsloop parent" "func.func @omp_distribute_nested_wrapper(%lb: index, %ub: index, %step: index) -> () {\n  // expected-error @below {{an 'omp.wsloop' nested wrapper is only allowed when a composite 'omp.parallel' is the direct parent}}\n  omp.distribute {\n    \"omp.wsloop\"() ({\n      omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {\n        \"omp.yield\"() : () -> ()\n      }\n    }) {omp.composite} : () -> ()\n  } {omp.composite}\n}\n"
+    :section "an 'omp.wsloop' nested wrapper is only allowed when a composite 'omp.parallel' is the direct parent"]
+   ["verify: omp loop standalone in simd" "func.func @omp_loop_invalid_nesting2(%lb : index, %ub : index, %step : index) {\n\n  omp.simd {\n    // expected-error @below {{'omp.loop' op expected to be a standalone loop wrapper}}\n    omp.loop {\n      omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {\n        omp.yield\n      }\n    } {omp.composite}\n  }\n\n  return\n}\n"
+    :section "'omp.loop' op expected to be a standalone loop wrapper"]
+   ["verify: omp target_enter_data map type" "func.func @omp_target_enter_data(%map1: memref<?xi32>) {\n  %mapv = omp.map.info var_ptr(%map1 : memref<?xi32>, tensor<?xi32>)   map_clauses(from) capture(ByRef) -> memref<?xi32> {name = \"\"}\n  // expected-error @below {{to and alloc map types are permitted}}\n  omp.target_enter_data map_entries(%mapv : memref<?xi32>){}\n  return\n}\n"
+    :section "to and alloc map types are permitted"]
+   ["verify: omp target host_eval" "func.func @omp_target_host_eval_loop1(%x : i32) {\n  // expected-error @below {{op host_eval argument only legal as loop bounds and steps in 'omp.loop_nest' when trip count must be evaluated in the host}}\n  omp.target kernel_type(generic) host_eval(%x -> %arg0 : i32) {\n    omp.wsloop {\n      omp.loop_nest (%iv) : i32 = (%arg0) to (%arg0) step (%arg0) {\n        omp.yield\n      }\n    }\n    omp.terminator\n  } {omp.combined}\n  return\n}\n"
+    :section "host_eval argument only legal as loop bounds and steps"]
+   ["verify: omp workdistribute teams" "// Test: nested teams not allowed in workdistribute\nfunc.func @invalid_workdistribute_nested_teams() -> () {\n  omp.teams {\n    // expected-error @below {{nested teams constructs not allowed in workdistribute}}\n    omp.workdistribute {\n      omp.teams {\n        omp.terminator\n      }\n      omp.terminator\n    }\n    omp.terminator\n  }\n  return\n}\n"
+    :section "nested teams constructs not allowed in workdistribute"]
+   ["verify: omp cancel parallel" "func.func @omp_cancel() {\n  omp.sections {\n    // expected-error @below {{cancel parallel must appear inside a parallel region}}\n    omp.cancel cancellation_construct_type(parallel)\n    // CHECK: omp.terminator\n    omp.terminator\n  }\n  return\n}\n"
+    :section "cancel parallel must appear inside a parallel region"]
+   ["verify: omp declare_reduction initializer" "// expected-error @below {{op expects two arguments to the initializer region when an allocation region is used}}\nomp.declare_reduction @add_f32 : f32\nalloc {\n^bb0(%arg: f32):\n// nonsense test code\n  omp.yield (%arg : f32)\n}\ninit {\n^bb0(%arg0: f32):\n  %0 = arith.constant 0.0 : f32\n  omp.yield (%0 : f32)\n}\ncombiner {\n^bb1(%arg0: f32, %arg1: f32):\n  %1 = arith.addf %arg0, %arg1 : f32\n  omp.yield (%1 : f32)\n}\n"
+    :section "op expects two arguments to the initializer region when an allocation region is used"]
+   ["verify: omp private copy region" "// expected-error @below {{`firstprivate` clauses require at least a `copy` region.}}\nomp.private {type = firstprivate} @x.privatizer : f32 init {\n^bb0(%arg0: f32, %arg1: f32):\n  omp.yield(%arg0 : f32)\n}\n"
+    :section "`firstprivate` clauses require at least a `copy` region."]
+   ["verify: omp iterator zero step" "func.func @iterator_zero_step(%s2 : !llvm.struct<(ptr, i64)>) {\n  %lb = arith.constant 1 : index\n  %ub = arith.constant 4 : index\n  %st = arith.constant 0 : index\n\n  // expected-error@+1 {{loop step must not be zero}}\n  %0 = omp.iterator(%iv: index) = (%lb to %ub step %st) {\n    omp.yield(%s2 : !llvm.struct<(ptr, i64)>)\n  } -> !omp.iterated<!llvm.struct<(ptr, i64)>>\n  return\n}\n"
+    :section "loop step must not be zero"]
+   ["verify: omp loop_nest parent" "func.func @invalid_parent(%lb : index, %ub : index, %step : index) {\n  // expected-error@+1 {{op expects parent op to be a loop wrapper}}\n  omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {\n    omp.yield\n  }\n}\n"
+    :section "op expects parent op to be a loop wrapper"]
+   ["verify: omp workshare.loop_wrapper ancestor" "func.func @missing_workshare(%idx : index) {\n  // expected-error @below {{'omp.workshare.loop_wrapper' op expects ancestor op 'omp.workshare'}}\n  omp.workshare.loop_wrapper {\n    omp.loop_nest (%iv) : index = (%idx) to (%idx) step (%idx) {\n      omp.yield\n    }\n  }\n  return\n}\n"
+    :section "expects ancestor op 'omp.workshare'"]
+   ["verify: omp threadprivate types" "func.func @omp_threadprivate() {\n  %1 = llvm.mlir.addressof @_QFsubEx : !llvm.ptr\n  // expected-error @below {{op failed to verify that all of {sym_addr, tls_addr} have same type}}\n  %2 = omp.threadprivate %1 : !llvm.ptr -> memref<i32>\n  return\n}\n"
+    :section "op failed to verify that all of {sym_addr, tls_addr} have same type"]
+   ["verify: omp section block arguments" "omp.declare_reduction @add_f32 : f32\ninit {\n^bb0(%arg: f32):\n  %0 = arith.constant 0.0 : f32\n  omp.yield (%0 : f32)\n}\ncombiner {\n^bb1(%arg0: f32, %arg1: f32):\n  %1 = arith.addf %arg0, %arg1 : f32\n  omp.yield (%1 : f32)\n}\n\nfunc.func @omp_sections(%x : !llvm.ptr) {\n  omp.sections reduction(@add_f32 %x -> %arg0 : !llvm.ptr) {\n    // expected-error @below {{op expected at least 1 entry block argument(s)}}\n    omp.section {\n      omp.terminator\n    }\n    omp.terminator\n  }\n  return\n}\n"
+    :section "op expected at least 1 entry block argument(s)"]
+   ["verify: omp declare_reduction alloc blocks" "// expected-error @below {{op region #0 ('allocRegion') failed to verify constraint: region with at most 1 blocks}}\nomp.declare_reduction @alloc_reduction : !llvm.ptr\nalloc {\n^bb0(%arg: !llvm.ptr):\n  %c1 = arith.constant 1 : i32\n  %0 = llvm.alloca %c1 x f32 : (i32) -> !llvm.ptr\n  cf.br ^bb1(%0: !llvm.ptr)\n^bb1(%ret: !llvm.ptr):\n  omp.yield (%ret : !llvm.ptr)\n}\ninit {\n^bb0(%arg: !llvm.ptr):\n  %cst = arith.constant 1.0 : f32\n  llvm.store %cst, %arg : f32, !llvm.ptr\n  omp.yield (%arg : !llvm.ptr)\n}\ncombiner {\n^bb1(%arg0: !llvm.ptr, %arg1: !llvm.ptr):\n  %0 = llvm.load %arg0 : !llvm.ptr -> f32\n  %1 = llvm.load %arg1 : !llvm.ptr -> f32\n  %2 = arith.addf %0, %1 : f32\n  llvm.store %2, %arg0 : f32, !llvm.ptr\n  omp.yield (%arg0 : !llvm.ptr)\n}\n"
+    :section "region #0 ('allocRegion') failed to verify constraint: region with at most 1 blocks"]
+   ["verify: omp critical symbol" "func.func @omp_critical2() -> () {\n  // expected-error @below {{expected symbol reference @excl to point to a critical declaration}}\n  omp.critical(@excl) {\n    omp.terminator\n  }\n  return\n}\n"
+    :section "expected symbol reference @excl to point to a critical declaration"]
+   ["verify: omp alloc_shared_mem alignment" "func.func @alloc_shared_mem_invalid_alignment1(%n: i32) -> () {\n  // expected-error @below {{op attribute 'mem_alignment' failed to satisfy constraint: 64-bit signless integer attribute whose value is positive}}\n  %0 = omp.alloc_shared_mem %n x i64 : (i32) align(-2) -> !llvm.ptr\n  return\n}\n"
+    :section "attribute 'mem_alignment' failed to satisfy constraint: 64-bit signless integer attribute whose value is positive"]
+   ["verify: omp target host_eval valid" "func.func @omp_target_host_eval(%x : i32) {\n  omp.target kernel_type(generic) host_eval(%x -> %arg0 : i32) {\n    omp.teams num_teams(to %arg0 : i32) thread_limit(%arg0 : i32) {\n      omp.terminator\n    }\n    omp.terminator\n  }\n\n  omp.target kernel_type(spmd) host_eval(%x -> %arg0 : i32) {\n    omp.teams {\n      omp.parallel num_threads(%arg0 : i32) {\n        omp.distribute {\n          omp.wsloop {\n            omp.loop_nest (%iv) : i32 = (%arg0) to (%arg0) step (%arg0) {\n              omp.yield\n            }\n          } {omp.composite}\n        } {omp.composite}\n        omp.terminator\n      } {omp.composite}\n      omp.terminator\n    } {omp.combined}\n    omp.terminator\n  } {omp.combined}\n\n  omp.target kernel_type(spmd) host_eval(%x -> %arg0 : i32) {\n    omp.parallel num_threads(%arg0 : i32) {\n      omp.wsloop {\n        omp.loop_nest (%iv) : i32 = (%arg0) to (%arg0) step (%arg0) {\n          omp.yield\n        }\n      }\n      omp.terminator\n    } {omp.combined}\n    omp.terminator\n  } {omp.combined}\n\n  omp.target kernel_type(generic) host_eval(%x -> %arg0 : i32) {\n    omp.parallel num_threads(%arg0 : i32) {\n      omp.terminator\n    }\n    omp.terminator\n  }\n\n  omp.target kernel_type(generic) host_eval(%x -> %arg0 : i32) {\n    omp.teams {\n      omp.distribute {\n        omp.loop_nest (%iv) : i32 = (%arg0) to (%arg0) step (%arg0) {\n          omp.yield\n        }\n      }\n      omp.terminator\n    } {omp.combined}\n    omp.terminator\n  } {omp.combined}\n\n  omp.target kernel_type(spmd) host_eval(%x -> %arg0 : i32) {\n    omp.teams {\n      omp.loop {\n        omp.loop_nest (%iv) : i32 = (%arg0) to (%arg0) step (%arg0) {\n          omp.yield\n        }\n      }\n      omp.terminator\n    } {omp.combined}\n    omp.terminator\n  } {omp.combined}\n  return\n}\n"
+    :section nil]
+   ["verify: omp atomic.capture valid" "func.func @omp_atomic_capture(%v: memref<i32>, %x: memref<i32>, %expr: i32) {\n  omp.atomic.capture{\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n  omp.atomic.capture{\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n  }\n  omp.atomic.capture{\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n    omp.atomic.write %x = %expr : memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(none) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(uncontended) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(contended) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(nonspeculative) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(speculative) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(uncontended, nonspeculative) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(contended, nonspeculative) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(uncontended, speculative) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(contended, speculative) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture memory_order(seq_cst) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture memory_order(acq_rel) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture memory_order(acquire) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture memory_order(release) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture memory_order(relaxed) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  omp.atomic.capture hint(contended, speculative) memory_order(seq_cst) {\n    omp.atomic.update %x : memref<i32> {\n    ^bb0(%xval: i32):\n      %newval = llvm.add %xval, %expr : i32\n      omp.yield(%newval : i32)\n    }\n    omp.atomic.read %v = %x : memref<i32>, memref<i32>, i32\n  }\n\n  return\n}\n"
+    :section nil]
+   ;; the loop transformations' verifiers (NewCliOp::verify, TileOp::verify, FuseOp::verify; invalid-tile.mlir, invalid-fuse.mlir,
+   ;; cli-tile.mlir and cli-fuse.mlir at the pin)
+   ["verify: omp new_cli generator" "func.func @missing_generator(%tc : i32, %ts : i32) {\n  // expected-error@+1 {{'omp.new_cli' op CLI has no generator}}\n  %canonloop = omp.new_cli\n\n  // expected-note@+1 {{see consumer here: \"omp.tile\"(%0, %arg1) <{operandSegmentSizes = array<i32: 0, 1, 1>}> : (!omp.cli, i32) -> ()}}\n  omp.tile <-(%canonloop) sizes(%ts : i32)\n\n  return\n}\n"
+    :section "'omp.new_cli' op CLI has no generator"]
+   ["verify: omp tile perfectly nested" "func.func @not_perfectly_nested(%tc : i32, %ts : i32) {\n  %canonloop1 = omp.new_cli\n  %canonloop2 = omp.new_cli\n  omp.canonical_loop(%canonloop1) %iv1 : i32 in range(%tc) {\n    %v = arith.constant 42 : i32\n    omp.canonical_loop(%canonloop2) %iv2 : i32 in range(%tc) {\n      omp.terminator\n    }\n    omp.terminator\n  }\n\n  // expected-error@+1 {{'omp.tile' op tiled loop nest must be perfectly nested}}\n  omp.tile <-(%canonloop1, %canonloop2) sizes(%ts, %ts : i32, i32)\n\n  llvm.return\n}\n"
+    :section "'omp.tile' op tiled loop nest must be perfectly nested"]
+   ["verify: omp tile rectangular" "func.func @non_nectangular(%tc : i32, %ts : i32) {\n  %canonloop1 = omp.new_cli\n  %canonloop2 = omp.new_cli\n  omp.canonical_loop(%canonloop1) %iv1 : i32 in range(%tc) {\n    omp.canonical_loop(%canonloop2) %iv2 : i32 in range(%iv1) {\n      omp.terminator\n    }\n    omp.terminator\n  }\n\n  // expected-error@+1 {{'omp.tile' op tiled loop nest must be rectangular}}\n  omp.tile <-(%canonloop1, %canonloop2) sizes(%ts, %ts : i32, i32)\n\n  llvm.return\n}\n"
+    :section "'omp.tile' op tiled loop nest must be rectangular"]
+   ["verify: omp fuse generatees" "func.func @wrong_generatees1(%tc1 : i32, %tc2 : i32) {\n  %canonloop1 = omp.new_cli\n  %canonloop2 = omp.new_cli\n  omp.canonical_loop(%canonloop1) %iv : i32 in range(%tc1) {\n    omp.terminator\n  }\n  omp.canonical_loop(%canonloop2) %iv : i32 in range(%tc2) {\n    omp.terminator\n  }\n\n  %fused1 = omp.new_cli\n  %fused2 = omp.new_cli\n  // expected-error@+1 {{'omp.fuse' op in a complete fuse the number of generatees must be exactly 1}}\n  omp.fuse (%fused1, %fused2) <-(%canonloop1, %canonloop2) \n\n  llvm.return\n}\n"
+    :section "'omp.fuse' op in a complete fuse the number of generatees must be exactly 1"]
+   ["verify: omp tile 2d valid" "func.func @omp_tile_2d_pretty(%tc1 : i32, %tc2 : i32, %ts1 : i32, %ts2 : i32) -> () {\n  %cli_outer = omp.new_cli\n  %cli_inner = omp.new_cli\n  %grid1 = omp.new_cli\n  %grid2 = omp.new_cli\n  %intratile1 = omp.new_cli\n  %intratile2 = omp.new_cli\n  omp.canonical_loop(%cli_outer) %iv_outer : i32 in range(%tc1) {\n    omp.canonical_loop(%cli_inner) %iv_inner : i32 in range(%tc2) {\n      omp.terminator\n    }\n    omp.terminator\n  }\n  omp.tile (%grid1, %grid2, %intratile1, %intratile2) <- (%cli_outer, %cli_inner) sizes(%ts1, %ts2 : i32, i32)\n  return\n}\n"
+    :section nil]
+   ["verify: omp fuse looprange valid" "func.func @omp_fuse_looprange(%tc1 : i32, %tc2 : i32, %tc3 : i32) -> () {\n  %canonloop_s0 = omp.new_cli\n  %canonloop_s1 = omp.new_cli\n  %canonloop_s2 = omp.new_cli\n  %canonloop_fuse = omp.new_cli\n  %fused = omp.new_cli\n  omp.canonical_loop (%canonloop_s0) %iv_s0 : i32 in range(%tc1) {\n      omp.terminator\n  }\n  omp.canonical_loop (%canonloop_s1) %iv_s1 : i32 in range(%tc2) {\n      omp.terminator\n  }\n  omp.canonical_loop (%canonloop_s2) %iv_s2 : i32 in range(%tc3) {\n      omp.terminator\n  }\n  // %canonloop_s1, %canonloop_s2) looprange(first = 1, count = 2)\n  omp.fuse(%fused, %canonloop_fuse) <- (%canonloop_s0, %canonloop_s1, %canonloop_s2) looprange(first = 1, count = 2)\n  return\n}\n"
+    :section nil]
    ;; E1b: a ported verify() is not run on an op written through an alias (DECISION 633-E1-9)
    ["verify: outerproduct through type aliases" "!va = vector<4xf32>\n!vc = vector<4x4xf32>\nfunc.func @f(%a: !va, %b: !va, %c: !vc) {\n  %d = vector.outerproduct %a, %b, %c: !va, !va\n  \"func.return\"() : () -> ()\n}\n"
     "vector.outerproduct" nil]
@@ -351,10 +486,37 @@
                                         xs))
                   forms))))
 
-(defn- verify-of [text nm]
-  (let [r (m/read-section text) op (first-op-named (:forms r) nm)
-        v (:verify (.get ^java.util.Map asm/op-registry nm))]
-    (if (and op v) (v op) [:no-op-or-verifier (pr-str (or (:error r) (:custom r)))])))
+;; [label TEXT first-message second-message]: a C++ parser's `return parser.emitError(loc) << msg` after a callee's failure
+;; (ops/common.ae's or-chain-error): the callee's error first, the parser's second in the error's :mlir/more, as the pinned
+;; tests expect both (mlir/test/Dialect/LLVMIR/invalid.mlir at the pin, by section)
+(def chained-cases
+  [["llvm.call direct, trailing types (LLVMIR/invalid.mlir#33)"
+    "func.func private @standard_func_callee()\n\nfunc.func @call_missing_ptr_type(%arg : i8) {\n  llvm.call @standard_func_callee(%arg) : !llvm.ptr, (i8) -> (i8)\n  llvm.return\n}\n"
+    "expected '('" "expected direct call to have 1 trailing type"]
+   ["llvm.call indirect, function type (LLVMIR/invalid.mlir#35)"
+    "func.func @call_non_function_type(%callee : !llvm.ptr, %arg : i8) {\n  llvm.call %callee(%arg) : !llvm.ptr, !llvm.func<i8 (i8)>\n  llvm.return\n}\n"
+    "expected '('" "expected trailing function type"]])
+
+(defn- chained-of
+  "The section's reader error: [first-message [second-message ...]] (:mlir/error, then :mlir/more's), or [:read]."
+  [text]
+  (try (g/parse-section text) [:read]
+       (catch arbace.lang.ExceptionInfo e
+         (let [x (ex-data e)] [(:mlir/error x) (mapv second (:mlir/more x))]))))
+
+(defn- chained-match? [[m1 more] want1 want2]
+  (and (string? m1) (.contains ^String m1 ^String want1)
+       (= 1 (count more)) (.contains ^String (first more) ^String want2)))
+
+(defn- verify-of
+  "The case's verification: :section, the whole section's (asm/verify-failure); else the op `nm`'s :verify on its first op."
+  [text nm]
+  (let [r (m/read-section text)]
+    (if (= :section nm)
+      (if-let [fs (:forms r)] (asm/verify-failure fs) [:no-forms (pr-str (or (:error r) (:custom r)))])
+      (let [op (first-op-named (:forms r) nm)
+            v (:verify (.get ^java.util.Map asm/op-registry nm))]
+        (if (and op v) (v op) [:no-op-or-verifier (pr-str (or (:error r) (:custom r)))])))))
 
 (defn- loaded? [need]
   (case need
@@ -370,12 +532,15 @@
   "A negative control (test/mlir/controls-ops-e1.edn): {:id :mode :subject :reference}, by the cases' labels. Mode :forms:
   the subject's forms against the reference's expected forms; :full: the subject's forms printed with the reference's layer
   against the subject's bytes; :error: the subject's error case's text judged against the reference's message; :verify: the
-  subject's verify case judged against the reference's expectation; :mute-printer, :mute-directive: the subject judged with
+  subject's verify case judged against the reference's expectation; :chained: the subject's chained error against the reference's two
+  messages; :verify-preorder: the subject's section verified with each
+  op's :verify-regions run before its regions' ops (not after, as MLIR does) against its own expectation; :mute-printer,
+  :mute-directive: the subject judged with
   the op's printer (:op) or the custom directive's printer (:directive, its registry name) printing nothing. Returns :differs
   or :same."
   [{:keys [mode subject reference] :as c}]
   (let [case-of (fn [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))
-                            (first (filter #(= l (first %)) verify-cases))))
+                            (first (filter #(= l (first %)) verify-cases)) (first (filter #(= l (first %)) chained-cases))))
         [_ st] (case-of subject) [_ rt rmsg] (case-of reference)]
     (case mode
       :forms (if (= (:forms (m/read-section st)) (:forms (m/read-section rt))) :same :differs)
@@ -385,6 +550,17 @@
                (if (and (:error r) (.contains ^String (:msg (:error r)) ^String rmsg)) :same :differs))
       :verify (let [[_ st nm] (case-of subject) [_ _ _ rmsg] (case-of reference) v (verify-of st nm)]
                 (if (if rmsg (and (string? v) (.contains ^String v ^String rmsg)) (nil? v)) :same :differs))
+      :chained (let [[_ st] (case-of subject) [_ _ r1 r2] (case-of reference)]
+                 (if (chained-match? (chained-of st) r1 r2) :same :differs))
+      :verify-preorder (let [[_ st _ msg] (case-of subject)
+                             fs (:forms (m/read-section st))
+                             v (binding [asm/*verify-forms* fs]
+                                 (some (fn walk [op]
+                                         (let [reg (.get ^java.util.Map asm/op-registry (asm/op-name op))]
+                                           (or (when-let [f (:verify reg)] (f op)) (when-let [g (:verify-regions reg)] (g op))
+                                               (some walk (for [r (asm/op-regions op) blk (rest r) o (drop 3 blk)] o)))))
+                                       (filter #(and (seq? %) (= 'op (first %))) fs)))]
+                         (if (and (string? v) (.contains ^String v ^String msg)) :same :differs))
       :mute-printer (let [^java.util.Map reg asm/op-registry
                           nm (:op c)
                           orig (.get reg nm)]
@@ -418,6 +594,9 @@
     (doseq [[label text msg] error-cases]
       (let [r (m/read-section text)]
         (ok (str "error: " label) (and (:error r) (.contains ^String (:msg (:error r)) ^String msg)) (pr-str r))))
+    (doseq [[label text m1 m2] chained-cases]
+      (let [v (chained-of text)]
+        (ok (str "chained: " label) (chained-match? v m1 m2) (pr-str v))))
     (doseq [c (binding [*read-eval* false] (read-string (slurp "test/mlir/controls-ops-e1.edn")))]
       (let [v (try (control-run c) (catch Exception e (str "threw: " (.getMessage e))))]
         (ok (str "control " (:id c) ": must differ") (= :differs v) (pr-str v))))

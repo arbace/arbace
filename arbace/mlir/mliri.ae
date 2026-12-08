@@ -21,6 +21,7 @@
             [arbace.repr.mlir.apfloat :as af]
             [arbace.mlir.linalg-yaml :as ly]
             [arbace.mlir.corpus.runs :as runs]
+            [arbace.mlir.lit.shell :as sh]
             [arbace.filecheck :as fc]
             [arbace.string :as str])
   (:import [java.io File]))
@@ -88,6 +89,14 @@
 (defn- stderr-merged? [c]
   (some (fn [[op target]] (and (re-find #"&" (str op)) (= "1" (str target)))) (:redirs c)))
 
+(defn- runner-env
+  "The environment `env NAME=VALUE ...` gives the runner's command C (lit's shell, strip-prefix): {NAME VALUE} or nil (the
+  sparse tests' TENSOR{i}, getTensorFilename's, queue 633, N5)."
+  [c]
+  (let [pre (try (sh/strip-prefix {:args (:words c)} (vec (:words c)) {})
+                 (catch arbace.lang.ExceptionInfo _ nil))]
+    (not-empty (:env pre))))
+
 (defn plan-runs
   "The runs of a test's TEXT: [{:line :entry :result :not :stderr :filecheck [args] :passes [names] :options [driver args]
   :tools [the stages' tools]}], one a RUN line with an mlir-runner stage, in order."
@@ -120,7 +129,12 @@
                             m (when v (re-find #"verbose-level=(\d+)" v))]
                         (if m (Long/parseLong (second m)) 1)))
         :options (vec (distinct (concat (keep #(get-in pipeline-passes [% :option]) passes)
-                                        (when (= "row-major" (get ropts "matrix-default-layout")) ["--matrix-row-major"]))))
+                                        (when (= "row-major" (get ropts "matrix-default-layout")) ["--matrix-row-major"])
+                                        (when (some #(and (= "sparsifier" (:name %))
+                                                          (re-find #"enable-runtime-library=false" (str (:value %))))
+                                                    popts)
+                                          ["--sparse-codegen"]))))
+        :env (runner-env (:cmd runner))
         :classes (vec (distinct (keep #(get-in pipeline-passes [% :class]) passes)))
         :tools (mapv :tool stages)
         :requires (:requires scr)}))))
@@ -129,11 +143,15 @@
 
 (def ^:dynamic *yaml-table* "The run's Linalg YAML table (prepare's work/linalg-yaml.tsv), or nil." nil)
 
+(def ^:dynamic *mlir-src-dir* "lit's %mlir_src_dir (the pin's mlir directory: SRC's parent), or nil." nil)
+
 (defn- driver-args [r rv-path]
   (-> ["-e" (:entry r) "--entry-point-result" (:result r)]
       (into (remove #{"--runtime-verification"}) (:options r))
       (into (when (:rv-verbose r) ["--runtime-verification" rv-path "--rv-verbose" (str (:rv-verbose r))]))
-      (into (when *yaml-table* ["--linalg-yaml" *yaml-table*]))))
+      (into (when *yaml-table* ["--linalg-yaml" *yaml-table*]))
+      (into (mapcat (fn [[k v]] ["--env" (str k "=" (cond-> (str v) *mlir-src-dir* (str/replace "%mlir_src_dir" *mlir-src-dir*)))])
+                    (sort (:env r))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the module's operations in the driver's order, and the runtime verification's side table
@@ -268,7 +286,8 @@
                      :runs (plan-runs text)}))))
         by-id (into {} (for [x plan r (:runs x)] [(run-id (:file x) r) [x r]]))
         sb (StringBuilder.)]
-    (binding [*yaml-table* yaml-table]
+    (binding [*yaml-table* yaml-table
+              *mlir-src-dir* (if (.endsWith ^String src "/test") (subs src 0 (- (count src) 5)) (str src "/.."))]
     (doseq [x plan :when (= :read (:read x)) r (:runs x)]
       (.append sb (str (run-id (:file x) r) "\t" (:name x) "\t"
                        (str/join "\t" (driver-args r (str work "/gen/" (:name x) ".rv.tsv"))) "\n")))
