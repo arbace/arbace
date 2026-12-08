@@ -248,6 +248,40 @@
       (let [nf (list 'llvm/declare (global-sym want) 'void (mapv (fn [_] ['i32]) (argf [nil nil])))]
         (-> m (update :functions conj nf) (assoc-in [:gv want] {:kind :function :form nf}))))))
 
+;; AutoUpgrade.cpp's debug intrinsics (upgradeIntrinsicFunction1's 'd' case, upgradeDbgIntrinsicToDbgRecord): each call of
+;; llvm.dbg.value, declare, label or assign becomes the debug record inserted before it (insertDbgRecordBefore, the call
+;; erased: the record goes with the next instruction), its location the call's; the declaration is erased
+
+(def ^:private dbg-records
+  {"llvm.dbg.value" 'dbg_value "llvm.dbg.declare" 'dbg_declare "llvm.dbg.label" 'dbg_label "llvm.dbg.assign" 'dbg_assign})
+
+(defn- upgrade-dbg
+  [m f]
+  (let [k (ir/global-key (second f))
+        rec (get dbg-records k)
+        call->record
+        (fn [x]
+          (if (and (seq? x) (= 'call (first x)) (ir/global-ref? (nth x 2 nil)) (= k (ir/global-key (nth x 2))))
+            (let [[_ _ args] (ir/positional x 1)
+                  o (ir/opts x 4)
+                  loc (some (fn [[a v]] (when (= "!dbg" (str a)) v)) (partition 2 (:md o)))
+                  unwrap (fn [a] (if (and (vector? a) (= 'metadata (first a))) (second a) (refuse (str "a debug intrinsic's operand " (pr-str a)))))
+                  ops (mapv unwrap args)]
+              (when-not loc (refuse (str "a call of " k " without a !dbg location")))
+              (when (and (= rec 'dbg_value) (not= 3 (count ops))) (refuse "llvm.dbg.value of the old signature (its offset)"))
+              (apply list rec (conj ops loc)))
+            x))
+        m (-> m (update :functions (fn [fs] (vec (remove #(= k (ir/global-key (second %))) fs))))
+              (update :gv dissoc k))
+        m (update m :functions
+                  (fn [fs] (mapv (fn [g] (if (= 'llvm/define (first g))
+                                           (walk-forms (fn [x] (if (and (seq? x) (= 'block (first x))) (apply list (map call->record x)) x)) g)
+                                           g))
+                                 fs)))]
+    (when (some #(and (ir/global-ref? %) (= k (ir/global-key %))) (tree-seq coll? seq [(:functions m) (:globals m) (:aliases m)]))
+      (refuse (str "the debug intrinsic " k " used by no call")))
+    m))
+
 (defn upgrade-module
   "LLParser::validateEndOfModule's intrinsics: each intrinsic the module calls undeclared declared by its call's type (in
   the order of the names, at the module's end; one of no intrinsic or of another signature an LLParser error, refused);
@@ -277,6 +311,8 @@
         m (reduce (fn [m f]
                     (let [k (ir/global-key (second f)) fty (fn-type-of f) want (when (intrinsic-decl? f) (mangled k fty))]
                       (cond
+                        (and (= 'llvm/declare (first f)) (contains? dbg-records k)) (upgrade-dbg m f)
+                        (and (= 'llvm/declare (first f)) (= k "llvm.dbg.addr")) (refuse "llvm.dbg.addr (AutoUpgrade's DW_OP_deref)")
                         (masked-kind f) (upgrade-masked m f)
                         (and (= 'llvm/declare (first f)) (contains? nvvm-barriers k)) (upgrade-nvvm-barrier m f)
                         (and (= 'llvm/declare (first f)) (contains? nvvm-expanded-not-ported k))
@@ -339,7 +375,7 @@
   (let [k [:metadata-as-value (md-key x)]]
     (or (b/lookup-value k)
         (if-let [a (metadata-attr x #{})]
-          (b/map-value! k (b/result (b/create! "llvm.mlir.metadata_as_value" [] [(ty/convert-type 'metadata)]
+          (b/map-value! k (b/result (b/create! "llvm.mlir.metadata_as_value" [] [(ty/convert-type 'metadata)] :loc nil
                                                :props {:metadata a})))
           (do (b/diag! :error (b/module-loc) (str "unsupported metadata: " (mn/diag-md x)))
               ::failed)))))

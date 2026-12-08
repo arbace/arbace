@@ -3,11 +3,12 @@
 ;; hand; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
 (ns arbace.mlir.llvm-import.loops
   "Loop annotations and access groups (queue 633, track R; doc/mlir/IMPORT.md): an !llvm.loop node as a
-  #llvm.loop_annotation, the access group nodes as distinct #llvm.access_group attributes. A loop node's DILocations (its
-  start and end locations, DebugImporter's) are refused until the debug port."
+  #llvm.loop_annotation, the access group nodes as distinct #llvm.access_group attributes, a loop node's DILocations its
+  start and end locations (DebugImporter's translateLoc)."
   (:require [arbace.mlir.llvm-import.ir :as ir]
             [arbace.mlir.llvm-import.build :as b]
             [arbace.mlir.llvm-import.mdnode :as mn :refer [node tuple-ops md-string const-int]]
+            [arbace.mlir.llvm-import.debug :as dbg]
             [arbace.string :as str])
   (:import (java.util HashMap LinkedHashMap)))
 
@@ -191,11 +192,18 @@
       (if (pos? (.size ^LinkedHashMap (:props st)))
         (do (doseq [k (.keySet ^LinkedHashMap (:props st))] (b/warn! loc (str "unknown loop annotation " k))) nil)
         (do
-          (when (seq (:locations st)) (ir/refuse "a loop's DILocations (DebugImporter's locations)"))
-          (let [r (create-if-non-null "loop_annotation"
+          ;; convertStartLoc and convertEndLoc: the DILocations translated, kept when they are fused locations
+          (let [ls (:locations st)
+                fused (fn [l] (when (and (seq? l) (= 'fused-loc (first l))) (list 'loc l)))
+                start (when (seq ls) (fused (dbg/translate-location (first ls))))
+                end (cond (< (count ls) 2) nil
+                          (> (count ls) 2) (do (b/diag! :error loc "expected loop metadata to have at most two DILocations") ::failed)
+                          :else (fused (dbg/translate-location (second ls))))
+                r (create-if-non-null "loop_annotation"
                                       [:disableNonforced dnf :vectorize vz :interleave il :unroll un :unrollAndJam uj
                                        :licm licm :distribute dist :pipeline pipe :peeled peel :unswitch unsw
-                                       :mustProgress mp :isVectorized isv :parallelAccesses pa])]
+                                       :mustProgress mp :isVectorized isv :startLoc start :endLoc end
+                                       :parallelAccesses pa])]
             (when-not (= r ::failed) r)))))))
 
 (defn translate-loop-annotation

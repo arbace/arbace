@@ -1,0 +1,705 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/Target/LLVMIR/DebugImporter.cpp (each
+;; DI node's translateImpl, translate, createRecSelf, translateLoc, translateFuncLocation, translateExpression,
+;; translateGlobalVariableExpression), mlir/include/mlir/Support/CyclicReplacerCache.h (lookupOrInit, finalizeReplacement,
+;; wasRepeated), mlir/lib/Target/LLVMIR/ModuleImport.cpp (processDebugRecord, processDebugOpArgumentsAndInsertionPt,
+;; setDebugIntrinsicBuilderInsertionPoint, the debug label records of processInstruction), mlir/lib/IR/Diagnostics.cpp
+;; (SourceMgrDiagnosticHandler's findLocToShow and its call stack notes), llvm/lib/AsmParser/LLParser.cpp (the
+;; specialized nodes' fields and their defaults), llvm/lib/IR/DebugInfoMetadata.cpp (DIExpression::ExprOperand::getSize,
+;; DIScope::getFilename, DISubprogram::toSPFlags) and llvm/include/llvm/IR/DebugInfoFlags.def (the flags' values), by hand;
+;; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.debug
+  "DebugImporter (queue 633, track R; doc/mlir/IMPORT.md, DECISION 633-R2): LLVM's debug info metadata as the llvm
+  dialect's DI attributes (`(dialect-attr \"llvm\" \"di_...\" {...})`, a parameter left out when it holds ODS's default,
+  as MLIR's parser reads the printed text back), the recursive types' cycles broken by CyclicReplacerCache's rules
+  (recId, isRecSelf), the DILocations as locations (file-loc, fused-loc with the scope, callsite-loc for inlinedAt), and
+  the debug records as llvm.intr.dbg.value, llvm.intr.dbg.declare and llvm.intr.dbg.label."
+  (:require [arbace.mlir.llvm-import.ir :as ir :refer [refuse]]
+            [arbace.mlir.llvm-import.build :as b]
+            [arbace.mlir.llvm-import.mdnode :as mn]
+            [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.attrs.dwarf :as dwarf]
+            [arbace.string :as str])
+  (:import (java.util ArrayList HashMap HashSet TreeSet Collections)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *di*
+  "DebugImporter's state for one module (new-state)."
+  nil)
+
+(defn new-state
+  "DebugImporter's members: the cache (CyclicReplacerCache: standaloneCache, dependentCache, replacementStack,
+  cyclicElementFrame), nodeToRecId, nodeToDistinctAttr, and dropDICompositeTypeElements."
+  [drop-elements?]
+  {:drop-elements (boolean drop-elements?)
+   :standalone (HashMap.)
+   :dependent (HashMap.)
+   :stack (ArrayList.)
+   :cyclic (HashMap.)
+   :rec-ids (HashMap.)
+   :distinct-ids (HashMap.)})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the nodes' fields as LLParser reads them
+
+(defn- fields [n] (apply hash-map (rest (:form n))))
+(defn- kind [n] (when n (let [f (:form n)] (when (and (seq? f) (symbol? (first f))) (name (first f))))))
+(defn- null? [x] (or (nil? x) (= 'null x)))
+(defn- fnode "The node an MDField names, nil for null." [x] (when-not (null? x) (mn/node x)))
+
+(defn- mds
+  "MDStringField: getCanonicalMDString's null for an absent or empty string."
+  [x]
+  (when (and (string? x) (not= "" x)) x))
+
+(defn- uint ^long [x]
+  (cond (nil? x) 0 (integer? x) (long x) (true? x) 1 (false? x) 0 (= 'true x) 1 (= 'false x) 0
+        :else (refuse (str "a debug info integer field " (pr-str x)))))
+
+(defn- bool [x] (boolean (or (true? x) (= 'true x))))
+
+(defn- dwarf-name
+  "A DWARF field's value (a name, or its number) as the name the LLVM_DIParameter forms hold; nil for 0 (the parameter's
+  default, which the parser leaves out)."
+  [table x]
+  (cond
+    (null? x) nil
+    (symbol? x) (let [s (name x)
+                      v (get table s)]
+                  (when (nil? v) (refuse (str "the DWARF name " s)))
+                  (when-not (zero? (long v)) s))
+    (integer? x) (when-not (zero? (long x))
+                   (or (some (fn [[k v]] (when (= (long v) (long x)) k)) (sort-by key table))
+                       (refuse (str "the DWARF value " x))))
+    :else (refuse (str "a DWARF field " (pr-str x)))))
+
+;; DebugInfoFlags.def's HANDLE_DI_FLAG and HANDLE_DISP_FLAG
+(def ^:private llvm-di-flags
+  {"DIFlagZero" 0 "DIFlagPrivate" 1 "DIFlagProtected" 2 "DIFlagPublic" 3 "DIFlagFwdDecl" (bit-shift-left 1 2)
+   "DIFlagAppleBlock" (bit-shift-left 1 3) "DIFlagReservedBit4" (bit-shift-left 1 4) "DIFlagVirtual" (bit-shift-left 1 5)
+   "DIFlagArtificial" (bit-shift-left 1 6) "DIFlagExplicit" (bit-shift-left 1 7) "DIFlagPrototyped" (bit-shift-left 1 8)
+   "DIFlagObjcClassComplete" (bit-shift-left 1 9) "DIFlagObjectPointer" (bit-shift-left 1 10) "DIFlagVector" (bit-shift-left 1 11)
+   "DIFlagStaticMember" (bit-shift-left 1 12) "DIFlagLValueReference" (bit-shift-left 1 13)
+   "DIFlagRValueReference" (bit-shift-left 1 14) "DIFlagExportSymbols" (bit-shift-left 1 15)
+   "DIFlagSingleInheritance" (bit-shift-left 1 16) "DIFlagMultipleInheritance" (bit-shift-left 2 16)
+   "DIFlagVirtualInheritance" (bit-shift-left 3 16) "DIFlagIntroducedVirtual" (bit-shift-left 1 18)
+   "DIFlagBitField" (bit-shift-left 1 19) "DIFlagNoReturn" (bit-shift-left 1 20) "DIFlagTypePassByValue" (bit-shift-left 1 22)
+   "DIFlagTypePassByReference" (bit-shift-left 1 23) "DIFlagEnumClass" (bit-shift-left 1 24) "DIFlagThunk" (bit-shift-left 1 25)
+   "DIFlagNonTrivial" (bit-shift-left 1 26) "DIFlagBigEndian" (bit-shift-left 1 27) "DIFlagLittleEndian" (bit-shift-left 1 28)
+   "DIFlagAllCallsDescribed" (bit-shift-left 1 29) "DIFlagNameIsSimplified" (bit-shift-left 1 30)
+   "DIFlagIndirectVirtualBase" (bit-or (bit-shift-left 1 2) (bit-shift-left 1 5))})
+
+(def ^:private llvm-sp-flags
+  {"DISPFlagZero" 0 "DISPFlagVirtual" 1 "DISPFlagPureVirtual" 2 "DISPFlagLocalToUnit" (bit-shift-left 1 2)
+   "DISPFlagDefinition" (bit-shift-left 1 3) "DISPFlagOptimized" (bit-shift-left 1 4) "DISPFlagPure" (bit-shift-left 1 5)
+   "DISPFlagElemental" (bit-shift-left 1 6) "DISPFlagRecursive" (bit-shift-left 1 7) "DISPFlagMainSubprogram" (bit-shift-left 1 8)
+   "DISPFlagDeleted" (bit-shift-left 1 9) "DISPFlagObjCDirect" (bit-shift-left 1 11)})
+
+(defn- flag-value
+  "DIFlagField and DISPFlagField: a flag's name, its number, or `(| A B ...)`."
+  ^long [table x]
+  (cond (null? x) 0
+        (integer? x) (long x)
+        (symbol? x) (long (or (get table (name x)) (refuse (str "the debug info flag " x))))
+        (and (seq? x) (= '| (first x))) (reduce bit-or 0 (map #(flag-value table %) (rest x)))
+        :else (refuse (str "debug info flags " (pr-str x)))))
+
+(defn- bit-enum [nm] (or (a/enum-by-name nm "::mlir::LLVM") (refuse (str "the enum " nm))))
+
+(defn- symbolize-bits
+  "symbolizeDIFlags / symbolizeDISubprogramFlags: the value when its bits are the enum's, else nil."
+  [nm ^long v]
+  (let [e (bit-enum nm)
+        valid (reduce bit-or 0 (map #(long (:value %)) (:cases e)))]
+    (when (zero? (bit-and v (bit-not valid))) v)))
+
+(defn- bits-form
+  "A bit enum's value as the parser's form: its strings (EnumsGen's symbolToString), nil for 0 (the parameter's default)."
+  [nm v]
+  (when (and v (not (zero? (long v)))) (a/stringify-bits (bit-enum nm) (long v))))
+
+(defn- enum-string
+  "An int enum's case string of value `v`, nil for 0 (the parameter's default)."
+  [nm ^long v]
+  (when-not (zero? v)
+    (or (some #(when (= v (long (:value %))) (:string %)) (:cases (bit-enum nm)))
+        (refuse (str "the value " v " of " nm)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the attributes' forms
+
+(def ^:private param-cache (HashMap.))
+
+(defn- params-of [mnemonic]
+  (or (.get ^HashMap param-cache mnemonic)
+      (let [ps (:parameters (a/def-of "llvm" :attr mnemonic))]
+        (.put ^HashMap param-cache mnemonic ps)
+        ps)))
+
+(defn- default-value?
+  "Whether `v` is an OptionalParameter's default (T(): null, 0, false, empty), which the printer leaves out."
+  [p v]
+  (and (:optional p)
+       (or (nil? v) (false? v) (and (integer? v) (zero? (long v)) (not (str/starts-with? (str (:cpp-type p)) "std::optional")))
+           (and (sequential? v) (empty? v)))))
+
+(defn dattr
+  "A DI attribute's form: `kvs` its parameters in order, those holding their defaults left out."
+  [mnemonic & kvs]
+  (let [ps (into {} (map (fn [p] [(keyword (:name p)) p]) (params-of mnemonic)))]
+    (list 'dialect-attr "llvm" mnemonic
+          (into {} (for [[k v] (partition 2 kvs)
+                         :let [p (or (get ps k) (throw (ex-info (str "no parameter " k " of " mnemonic) {})))]
+                         :when (not (or (nil? v) (default-value? p v)))]
+                     [k v])))))
+
+(defn- akind [x] (when (and (seq? x) (= 'dialect-attr (first x))) (nth x 2)))
+(defn- with-param [x k v] (list 'dialect-attr "llvm" (nth x 2) (assoc (nth x 3) k v)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; CyclicReplacerCache
+
+(defn- frames ^ArrayList [] (:stack *di*))
+(defn- frame [^long i] (.get (frames) (int i)))
+(defn- top-frame [] (.get (frames) (dec (.size (frames)))))
+(defn- new-frame [] {:depending (HashSet.) :dependent (TreeSet. (Collections/reverseOrder))})
+
+(defn- lookup-or-init
+  "CyclicReplacerCache::lookupOrInit: [:hit RESULT] or [:init]; `breaker` is the cycle breaker (createRecSelf)."
+  [k breaker]
+  (let [^HashMap standalone (:standalone *di*)
+        ^HashMap dependent (:dependent *di*)
+        ^HashMap cyclic (:cyclic *di*)]
+    (cond
+      (.containsKey standalone k) [:hit (.get standalone k)]
+      (.containsKey dependent k) (let [[r hi] (.get dependent k)]
+                                   (.add ^TreeSet (:dependent (top-frame)) hi)
+                                   [:hit r])
+      :else
+      (let [^ArrayList fs (or (.get cyclic k) (let [l (ArrayList.)] (.put cyclic k l) l))
+            repeated? (pos? (.size fs))
+            broken (when repeated? (breaker))]
+        (if (some? broken)
+          (let [dep (.get fs (dec (.size fs)))]
+            (.put dependent k [broken dep])
+            (.add ^TreeSet (:dependent (top-frame)) dep)
+            [:hit broken])
+          (do (when (> (.size fs) 2) (refuse "an illegal 3rd repeat of a debug info node (CyclicReplacerCache)"))
+              (.add fs (Long/valueOf (long (.size (frames)))))
+              (.add (frames) (new-frame))
+              [:init]))))))
+
+(defn- was-repeated? [] (.contains ^TreeSet (:dependent (top-frame)) (dec (.size (frames)))))
+
+(defn- finalize-replacement!
+  "CyclicReplacerCache::finalizeReplacement."
+  [k result]
+  (let [^ArrayList fs (frames)
+        cur (top-frame)
+        ^TreeSet deps (:dependent cur)
+        ^HashMap standalone (:standalone *di*)
+        ^HashMap dependent (:dependent *di*)]
+    (.remove deps (dec (.size fs)))
+    (cond
+      (= 1 (.size fs)) (.put standalone k result)
+      (.isEmpty deps) (.put standalone k result)
+      :else (let [hi (.first deps)
+                  prev (frame (- (.size fs) 2))]
+              (.put dependent k [result hi])
+              (.addAll ^TreeSet (:dependent prev) deps)
+              (.add ^HashSet (:depending (frame hi)) k)))
+    (doseq [d (:depending cur)] (.remove dependent d))
+    (.remove fs (int (dec (.size fs))))
+    (let [^HashMap cyclic (:cyclic *di*)
+          ^ArrayList l (.get cyclic k)]
+      (.remove l (int (dec (.size l))))
+      (when (.isEmpty l) (.remove cyclic k)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; translate
+
+(declare translate translate-expression)
+
+(defn- distinct-id
+  "getOrCreateDistinctID."
+  [n]
+  (let [^HashMap m (:distinct-ids *di*)]
+    (or (.get m (:id n)) (let [d (b/distinct-attr nil)] (.put m (:id n) d) d))))
+
+(defn- t "translate of an MDField." [x] (translate (fnode x)))
+
+(defn- expr-field
+  "getDataLocationExp, getRankExp, getAllocatedExp, getAssociatedExp, getStringLengthExp...: the field's expression,
+  translated, nil when it holds none."
+  [x]
+  (let [n (fnode x)] (when (= "!DIExpression" (kind n)) (translate-expression n))))
+
+(defn- list-ops "A tuple field's operands, nil for null." [x] (when-let [n (fnode x)] (or (mn/tuple-ops n) (refuse "a debug info list that is no tuple"))))
+
+(defn- scope-of [n] (fnode (:scope (fields n))))
+
+(defn file-name
+  "DIScope::getFilename: the scope's file's name, \"\" without a file."
+  ^String [n]
+  (cond (nil? n) ""
+        (= "!DIFile" (kind n)) (str (:filename (fields n)))
+        :else (if-let [f (fnode (:file (fields n)))] (str (:filename (fields f))) "")))
+
+(defn- int-bound
+  "DISubrange's getAttrOrNull: a ConstantInt as an i64 IntegerAttr (its sign extended value), an expression, a local or a
+  global variable; nil for anything else."
+  [x ints?]
+  (cond
+    (null? x) nil
+    (integer? x) (when ints? (list 'int x 'i64))
+    :else (let [n (fnode x)]
+            (case (kind n)
+              "!DIExpression" (translate-expression n)
+              ("!DILocalVariable" "!DIGlobalVariable") (translate n)
+              (if-let [c (when ints? (mn/const-int x))]
+                (list 'int (ir/signed-value (ir/int-const (:t c) (:v c))) 'i64)
+                nil)))))
+
+(defn- translate-impl
+  "DebugImporter::translateImpl of each node kind (nil when it cannot be translated)."
+  [n]
+  (let [m (fields n)]
+    (case (kind n)
+      "!DIBasicType"
+      (dattr "di_basic_type" :tag (dwarf-name dwarf/tag (or (:tag m) 'DW_TAG_base_type)) :name (mds (:name m))
+             :sizeInBits (uint (:size m)) :encoding (dwarf-name dwarf/ate (:encoding m)))
+
+      "!DICompileUnit"
+      (let [lang (or (:language m) (when (:sourceLanguageName m) (refuse "a DICompileUnit's sourceLanguageName")))
+            emission (case (some-> (:emissionKind m) name) (nil "NoDebug") 0 "FullDebug" 1 "LineTablesOnly" 2 "DebugDirectivesOnly" 3
+                       (refuse (str "the emission kind " (:emissionKind m))))
+            ntk (case (some-> (:nameTableKind m) name) (nil "Default") 0 "GNU" 1 "None" 2 "Apple" 3
+                  (refuse (str "the name table kind " (:nameTableKind m))))
+            imports (vec (remove nil? (map translate (map fnode (list-ops (:imports m))))))
+            id (distinct-id n)
+            file (t (:file m))]
+        (dattr "di_compile_unit" :id id :sourceLanguage (dwarf-name dwarf/lang lang) :file file
+               :producer (mds (:producer m)) :isOptimized (bool (:isOptimized m))
+               :emissionKind (enum-string "DIEmissionKind" emission)
+               :isDebugInfoForProfiling (bool (:debugInfoForProfiling m))
+               :nameTableKind (enum-string "DINameTableKind" ntk)
+               :splitDebugFilename (mds (:splitDebugFilename m)) :importedEntities imports))
+
+      "!DICompositeType"
+      (let [fl (symbolize-bits "DIFlags" (flag-value llvm-di-flags (:flags m)))
+            vector? (and fl (pos? (bit-and (long fl) (bit-shift-left 1 11))))
+            elements (when (or vector? (not (:drop-elements *di*)))
+                       (mapv #(translate (fnode %)) (list-ops (:elements m))))
+            elements (if (some nil? elements) [] (vec elements))
+            base (t (:baseType m))
+            tag (dwarf-name dwarf/tag (:tag m))]
+        (when-not (and (= tag "DW_TAG_array_type") (nil? base))
+          (let [file (t (:file m))
+                scope (t (:scope m))
+                dl (expr-field (:dataLocation m))
+                rank (expr-field (:rank m))
+                alloc (expr-field (:allocated m))
+                assoc (expr-field (:associated m))
+                disc (t (:discriminator m))]
+            (dattr "di_composite_type" :tag tag :name (mds (:name m)) :file file :line (uint (:line m)) :scope scope
+                   :baseType base :flags (bits-form "DIFlags" fl) :sizeInBits (uint (:size m)) :alignInBits (uint (:align m))
+                   :dataLocation dl :rank rank :allocated alloc :associated assoc :identifier (mds (:identifier m))
+                   :discriminator disc :elements elements))))
+
+      "!DIDerivedType"
+      (let [base (t (:baseType m))]
+        (when-not (and (not (null? (:baseType m))) (nil? base))
+          (let [x (:extraData m)
+                xn (fnode x)
+                extra (cond (and xn (str/starts-with? (str (kind xn)) "!DI")) (translate xn)
+                            :else (when-let [c (mn/const-int x)]
+                                    (list 'int (ir/signed-value (ir/int-const (:t c) (:v c))) (:t c))))
+                file (t (:file m))
+                scope (t (:scope m))]
+            (dattr "di_derived_type" :tag (dwarf-name dwarf/tag (:tag m)) :name (mds (:name m)) :file file
+                   :line (uint (:line m)) :scope scope :baseType base :sizeInBits (uint (:size m))
+                   :alignInBits (uint (:align m)) :offsetInBits (uint (:offset m))
+                   :dwarfAddressSpace (when (some? (:dwarfAddressSpace m)) (uint (:dwarfAddressSpace m)))
+                   :flags (bits-form "DIFlags" (symbolize-bits "DIFlags" (flag-value llvm-di-flags (:flags m))))
+                   :extraData extra))))
+
+      "!DIStringType"
+      (let [sl (t (:stringLength m))
+            sle (expr-field (:stringLengthExpression m))
+            sloc (expr-field (:stringLocationExpression m))]
+        (dattr "di_string_type" :tag (dwarf-name dwarf/tag (or (:tag m) 'DW_TAG_string_type)) :name (mds (:name m))
+               :sizeInBits (uint (:size m)) :alignInBits (uint (:align m)) :stringLength sl :stringLengthExp sle
+               :stringLocationExp sloc :encoding (dwarf-name dwarf/ate (:encoding m))))
+
+      "!DIFile"
+      (list 'dialect-attr "llvm" "di_file" {:name (str (:filename m)) :directory (str (:directory m))})
+
+      "!DILabel"
+      (let [scope (t (:scope m))]
+        (when-not (and (not (null? (:scope m))) (nil? scope))
+          (dattr "di_label" :scope scope :name (mds (:name m)) :file (t (:file m)) :line (uint (:line m)))))
+
+      "!DILexicalBlock"
+      (let [scope (t (:scope m))]
+        (when-not (and (not (null? (:scope m))) (nil? scope))
+          (dattr "di_lexical_block" :scope scope :file (t (:file m)) :line (uint (:line m)) :column (uint (:column m)))))
+
+      "!DILexicalBlockFile"
+      (let [scope (t (:scope m))]
+        (when-not (and (not (null? (:scope m))) (nil? scope))
+          (dattr "di_lexical_block_file" :scope scope :file (t (:file m)) :discriminator (uint (:discriminator m)))))
+
+      "!DIGlobalVariable"
+      (let [scope (t (:scope m)) file (t (:file m)) type (t (:type m))]
+        (dattr "di_global_variable" :scope scope :name (mds (:name m)) :linkageName (mds (:linkageName m)) :file file
+               :line (uint (:line m)) :type type :isLocalToUnit (bool (:isLocal m))
+               :isDefined (if (contains? m :isDefinition) (bool (:isDefinition m)) true) :alignInBits (uint (:align m))))
+
+      "!DILocalVariable"
+      (let [scope (t (:scope m))]
+        (when-not (and (not (null? (:scope m))) (nil? scope))
+          (let [file (t (:file m)) type (t (:type m))]
+            (dattr "di_local_variable" :scope scope :name (mds (:name m)) :file file :line (uint (:line m))
+                   :arg (uint (:arg m)) :alignInBits (uint (:align m)) :type type
+                   :flags (bits-form "DIFlags" (symbolize-bits "DIFlags" (flag-value llvm-di-flags (:flags m))))))))
+
+      "!DIModule"
+      (let [file (t (:file m)) scope (t (:scope m))]
+        (dattr "di_module" :file file :scope scope :name (mds (:name m)) :configMacros (mds (:configMacros m))
+               :includePath (mds (:includePath m)) :apinotes (mds (:apinotes m)) :line (uint (:line m))
+               :isDecl (bool (:isDecl m))))
+
+      "!DINamespace"
+      (dattr "di_namespace" :name (mds (:name m)) :scope (t (:scope m)) :exportSymbols (bool (:exportSymbols m)))
+
+      "!DIImportedEntity"
+      (let [elements (mapv #(translate (fnode %)) (list-ops (:elements m)))
+            scope (t (:scope m)) entity (t (:entity m)) file (t (:file m))]
+        (dattr "di_imported_entity" :tag (dwarf-name dwarf/tag (:tag m)) :scope scope :entity entity :file file
+               :line (uint (:line m)) :name (mds (:name m)) :elements elements))
+
+      "!DISubprogram"
+      (let [id (when (:distinct n) (distinct-id n))
+            scope (t (:scope m))]
+        (when-not (and (not (null? (:scope m))) (nil? scope))
+          (let [spf (if (contains? m :spFlags)
+                      (flag-value llvm-sp-flags (:spFlags m))
+                      ;; DISubprogram::toSPFlags of the fields of older IR
+                      (bit-or (case (some-> (:virtuality m) name) (nil "DW_VIRTUALITY_none") 0 "DW_VIRTUALITY_virtual" 1
+                                "DW_VIRTUALITY_pure_virtual" 2 (refuse (str "the virtuality " (:virtuality m))))
+                              (if (bool (:isLocal m)) 4 0)
+                              (if (if (contains? m :isDefinition) (bool (:isDefinition m)) true) 8 0)
+                              (if (bool (:isOptimized m)) 16 0)))
+                spf (or (symbolize-bits "DISubprogramFlags" spf) (refuse "invalid subprogram flags"))
+                type (t (:type m))]
+            (when-not (and (not (null? (:type m))) (nil? type))
+              (let [retained (vec (for [x (list-ops (:retainedNodes m))
+                                        :let [rn (fnode x)]
+                                        :when (not= "!DIGlobalVariableExpression" (kind rn))]
+                                    (translate rn)))
+                    retained (if (some nil? retained) [] retained)
+                    anns (vec (for [x (list-ops (:annotations m))
+                                    :let [ops (mn/tuple-ops (fnode x))]
+                                    :when (= 2 (count ops))
+                                    :let [k (mn/md-string (first ops)) v (mn/md-string (second ops))]
+                                    :when (and k v)]
+                                (list 'dialect-attr "llvm" "di_annotation" {:name k :value v})))
+                    unit (t (:unit m))
+                    file (t (:file m))]
+                (dattr "di_subprogram" :id id :compileUnit unit :scope scope :name (mds (:name m))
+                       :linkageName (mds (:linkageName m)) :file file :line (uint (:line m)) :scopeLine (uint (:scopeLine m))
+                       :subprogramFlags (bits-form "DISubprogramFlags" spf) :type type :retainedNodes retained
+                       :annotations anns))))))
+
+      "!DISubrange"
+      (let [count (int-bound (:count m) true)
+            upper (int-bound (:upperBound m) true)]
+        (when (or count upper)
+          (dattr "di_subrange" :count count :lowerBound (int-bound (:lowerBound m) true) :upperBound upper
+                 :stride (int-bound (:stride m) true))))
+
+      "!DICommonBlock"
+      (let [scope (t (:scope m)) decl (t (:declaration m)) file (t (:file m))]
+        (dattr "di_common_block" :scope scope :decl decl :name (mds (:name m)) :file file :line (uint (:line m))))
+
+      "!DIGenericSubrange"
+      (let [count (int-bound (:count m) false)
+            upper (int-bound (:upperBound m) false)
+            lower (int-bound (:lowerBound m) false)
+            stride (int-bound (:stride m) false)]
+        (when (or count upper)
+          (list 'dialect-attr "llvm" "di_generic_subrange"
+                (into {} (remove (comp nil? val) {:count count :lowerBound lower :upperBound upper :stride stride})))))
+
+      "!DISubroutineType"
+      (let [types (mapv (fn [x] (if (null? x) (list 'dialect-attr "llvm" "di_null_type" {}) (translate (fnode x))))
+                        (list-ops (:types m)))]
+        (when-not (some nil? types)
+          (dattr "di_subroutine_type" :callingConvention (dwarf-name dwarf/cc (:cc m)) :types types)))
+
+      nil)))
+
+(def ^:private rec-self-kinds
+  ;; getRecSelfConstructor: the kinds that take part in the cycle breaking
+  {"!DICompositeType" "di_composite_type" "!DISubprogram" "di_subprogram" "!DICompileUnit" "di_compile_unit"})
+
+(defn- rec-id [n]
+  (let [^HashMap m (:rec-ids *di*)]
+    (or (.get m (:id n)) (let [d (b/distinct-attr nil)] (.put m (:id n) d) d))))
+
+(defn- create-rec-self
+  "DebugImporter::createRecSelf: the self reference of a node of a cycle, nil for a kind that cannot break one."
+  [n]
+  (when-let [mn (get rec-self-kinds (kind n))]
+    (list 'dialect-attr "llvm" mn {:recId (rec-id n) :isRecSelf true})))
+
+(defn translate
+  "DebugImporter::translate(DINode *): the node's attribute, nil when it cannot be translated (or for nil)."
+  [n]
+  (when n
+    (let [k (:id n)
+          [st r] (lookup-or-init k #(create-rec-self n))]
+      (if (= st :hit)
+        (when-not (= r ::null) r)
+        (let [x (try (translate-impl n)
+                     (catch Throwable e
+                       ;; the frame stays balanced for a refusal: the whole import fails with it
+                       (throw e)))
+              x (if (and x (was-repeated?))
+                  (with-param x :recId (.get ^HashMap (:rec-ids *di*) k))
+                  x)]
+          (finalize-replacement! k (if (some? x) x ::null))
+          x)))))
+
+(defn translate-md
+  "translate of a metadata operand (`!N` or an inline node)."
+  [x]
+  (translate (fnode x)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; expressions
+
+(def ^:private two-arg-ops
+  #{"DW_OP_LLVM_convert" "DW_OP_LLVM_fragment" "DW_OP_LLVM_extract_bits_sext" "DW_OP_LLVM_extract_bits_zext" "DW_OP_bregx"})
+(def ^:private one-arg-ops
+  #{"DW_OP_constu" "DW_OP_consts" "DW_OP_deref_size" "DW_OP_plus_uconst" "DW_OP_LLVM_tag_offset" "DW_OP_LLVM_entry_value"
+    "DW_OP_LLVM_arg" "DW_OP_regx"})
+
+(defn- op-args
+  "DIExpression::ExprOperand::getSize less one."
+  ^long [^String op]
+  (cond (re-matches #"DW_OP_breg[0-9]+" op) 1
+        (contains? two-arg-ops op) 2
+        (contains? one-arg-ops op) 1
+        :else 0))
+
+(defn translate-expression
+  "DebugImporter::translateExpression: a DIExpression node (or its form) as #llvm.di_expression, nil for nil."
+  [n]
+  (when n
+    (let [elems (vec (rest (:form n)))
+          value (fn [x] (cond (integer? x) (long x)
+                              (and (symbol? x) (str/starts-with? (name x) "DW_ATE_")) (long (or (get dwarf/ate (name x)) (refuse (str "the encoding " x))))
+                              (and (symbol? x) (str/starts-with? (name x) "DW_OP_")) (long (or (get dwarf/op (name x)) (refuse (str "the op " x))))
+                              :else (refuse (str "a DIExpression element " (pr-str x)))))
+          ops (loop [xs elems out []]
+                (if-let [x (first xs)]
+                  (let [op (if (symbol? x) (name x) (refuse (str "a DIExpression opcode " (pr-str x))))
+                        k (op-args op)
+                        args (mapv value (take k (rest xs)))]
+                    (when (< (count args) k) (refuse "a DIExpression whose last operation lacks its arguments"))
+                    (recur (drop (inc k) xs)
+                           (conj out (list 'dialect-attr "llvm" "di_expression_elem"
+                                           (cond-> {:opcode op} (seq args) (assoc :arguments args))))))
+                  out))]
+      (list 'dialect-attr "llvm" "di_expression" (if (seq ops) {:operations ops} {})))))
+
+(defn translate-global-expression
+  "translateGlobalVariableExpression of a DIGlobalVariableExpression node."
+  [n]
+  (let [m (fields n)]
+    (dattr "di_global_variable_expression" :var (t (:var m)) :expr (translate-expression (fnode (:expr m))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; locations
+
+(declare translate-loc)
+
+(defn translate-location
+  "DebugImporter::translateLoc of a DILocation node (nil: UnknownLoc, nil)."
+  [n]
+  (if n
+    (let [m (fields n)
+          scope (scope-of n)
+          _ (when-not scope (refuse "a DILocation without a scope"))
+          ;; a control's broken rule (test/mlir/controls-import.edn :di-column): the column one more
+          fl (list 'file-loc (file-name scope) (uint (:line m)) (cond-> (uint (:column m)) (contains? b/*broken* :di-column) inc))
+          s (translate scope)
+          r (if s (list 'fused-loc [fl] s) fl)]
+      (if-not (null? (:inlinedAt m))
+        (list 'callsite-loc r (translate-loc (:inlinedAt m)))
+        r))
+    nil))
+
+(defn translate-loc "translateLoc of a DILocation operand (`!N`, an inline node, null or nil)." [x] (translate-location (fnode x)))
+
+(defn dbg-attachment "A form's !dbg attachment, nil for none." [md] (some (fn [[k v]] (when (= k "dbg") v)) (mn/attachments md)))
+
+(defn translate-func-location
+  "DebugImporter::translateFuncLocation: the function's DISubprogram's file and line in a location fused with it (nil:
+  UnknownLoc)."
+  [md]
+  (when-let [sp (fnode (dbg-attachment md))]
+    (when (= "!DISubprogram" (kind sp))
+      (list 'fused-loc [(list 'file-loc (file-name sp) (uint (:line (fields sp))) 0)] (translate sp)))))
+
+(defn global-expressions
+  "GlobalVariable::getDebugInfo's expressions translated (the global's dbg_exprs)."
+  [md]
+  (vec (for [[k v] (mn/attachments md) :when (= k "dbg")
+             :let [n (fnode v)] :when (= "!DIGlobalVariableExpression" (kind n))]
+         (translate-global-expression n))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the diagnostics' locations (SourceMgrDiagnosticHandler)
+
+(defn loc-to-show
+  "findLocToShow: a call site's callee, a fused location's first child to show, a file location; nil for unknown."
+  [loc]
+  (cond
+    (nil? loc) nil
+    (= 'unknown-loc loc) nil
+    (seq? loc) (case (first loc)
+                 file-loc loc
+                 callsite-loc (loc-to-show (second loc))
+                 fused-loc (some loc-to-show (second loc))
+                 loc (loc-to-show (second loc))
+                 nil)
+    :else nil))
+
+(defn- call-site-loc [loc]
+  (when (seq? loc)
+    (case (first loc)
+      callsite-loc loc
+      fused-loc (some call-site-loc (second loc))
+      loc (call-site-loc (second loc))
+      nil)))
+
+(defn location-stack
+  "emitDiagnostic(Diagnostic&)'s stack: [[LOC CONTEXT] ...], the diagnostic's location to show and the callers it was
+  called from (callStackLimit 10)."
+  [loc]
+  (let [first-loc (loc-to-show loc)
+        out (cond-> [] first-loc (conj [first-loc nil]))]
+    (if-let [cs (call-site-loc loc)]
+      (loop [l (nth cs 2) depth 0 out out]
+        (if (>= depth 10)
+          out
+          (let [out (if-let [s (loc-to-show l)] (conj out [s "called from"]) out)]
+            (if-let [c (call-site-loc l)] (recur (nth c 2) (inc depth) out) out))))
+      out)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; debug records (ModuleImport::processDebugRecord, processInstruction's labels)
+
+(defn- record-loc [r] (translate-loc (last r)))
+
+(defn label-record!
+  "processInstruction's debug label record: an llvm.intr.dbg.label at the insertion point; false when its label does not
+  translate (the expensive warning, and processInstruction returns before the instruction is converted)."
+  [r text]
+  (let [loc (record-loc r)
+        l (translate-md (second r))]
+    (if l
+      (do (b/create! "llvm.intr.dbg.label" [] [] :props {:label l} :loc loc) true)
+      (do (when (:expensive-warnings (:opts b/*st*))
+            (b/warn! loc (str "unhandled debug record " text)))
+          false))))
+
+(defn- successors [blk] (if-let [t (last (b/block-ops blk))] (mapv first (:succ @t)) []))
+
+(defn- dominated-children
+  "DominanceInfo's tree children of `root` in the region's `blocks`: the blocks `root` immediately dominates, in the order
+  of SemiNCA's DFS (preorder, the successors in their order), as attachNewSubtree adds them."
+  [blocks root]
+  (let [entry (first blocks)
+        pre (java.util.IdentityHashMap.)
+        _ (loop [stack [entry]]
+            (when-let [x (peek stack)]
+              (let [stack (pop stack)]
+                (if (.containsKey pre x)
+                  (recur stack)
+                  (do (.put pre x (.size pre))
+                      (recur (into stack (reverse (successors x)))))))))
+        post (ArrayList.)
+        seen (java.util.IdentityHashMap.)
+        visit (fn visit [x] (.put seen x true) (doseq [y (successors x)] (when-not (.containsKey seen y) (visit y))) (.add post x))
+        _ (visit entry)
+        po (java.util.IdentityHashMap.)
+        _ (doseq [i (range (.size post))] (.put po (.get post (int i)) i))
+        rpo (reverse (vec post))
+        preds (fn [x] (filter (fn [y] (some #(identical? x %) (successors y))) (keys po)))
+        idom (java.util.IdentityHashMap.)
+        _ (.put idom entry entry)
+        intersect (fn [a c] (loop [a a c c]
+                              (if (identical? a c) a
+                                  (let [pa (long (.get po a)) pc (long (.get po c))]
+                                    (cond (< pa pc) (recur (.get idom a) c)
+                                          :else (recur a (.get idom c)))))))]
+    (loop []
+      (let [changed (atom false)]
+        (doseq [x (rest rpo)]
+          (let [ps (filter #(.containsKey idom %) (preds x))
+                n (reduce intersect (first ps) (rest ps))]
+            (when-not (identical? n (.get idom x)) (.put idom x n) (reset! changed true))))
+        (when @changed (recur))))
+    (sort-by #(.get pre %) (filter #(and (not (identical? % entry)) (identical? root (.get idom %))) (keys po)))))
+
+(defn- insertion-after-value!
+  "setDebugIntrinsicBuilderInsertionPoint: after the value's defining op, at the start of its block for a block argument
+  (after its landingpad); for a terminator's value before the terminator of the first block the terminator's block
+  dominates (false when it dominates none: the record cannot be converted)."
+  [v blocks]
+  (if-let [op (b/defining-op v)]
+    (if (contains? #{"llvm.invoke"} (:name @op))
+      (if-let [d (first (dominated-children blocks (:block @op)))]
+        (do (reset! (:ip b/*st*) {:block d :before (last (b/block-ops d))}) true)
+        false)
+      (do (b/ip-after! (:block @op) op) true))
+    (let [blk (or (some (fn [bl] (when (some #(= v (first %)) (:args @bl)) bl)) blocks)
+                  (refuse "a debug record's value without a definition"))
+          l (b/block-ops blk)
+          f (first l)]
+      (if (and f (= "llvm.landingpad" (:name @f)))
+        (b/ip-after! blk f)
+        (b/ip-start! blk))
+      true)))
+
+(defn variable-record!
+  "ModuleImport::processDebugRecord of a #dbg_value or #dbg_declare (a #dbg_assign dropped): `convert` gives the
+  address's value (nil when it has none), `text` the record's text, `blocks` the function's blocks."
+  [r convert text blocks]
+  (let [loc (record-loc r)
+        warn (fn [] (when (:expensive-warnings (:opts b/*st*))
+                      (b/warn! loc (str "unhandled debug variable record " text))))
+        [h addr var expr] r
+        arglist? (and (seq? addr) (= '!DIArgList (first addr)))
+        no-addr? (not (vector? addr))]
+    (cond
+      arglist? (warn)
+      no-addr? (warn)
+      :else
+      (let [lv (let [vn (fnode var)] (when (= "!DILocalVariable" (kind vn)) (translate vn)))] ;; matchLocalVariableAttr
+        (if-not lv
+          (warn)
+          (if-let [v (convert addr)]
+            (b/with-ip
+              (if-not (insertion-after-value! v blocks)
+               (warn)
+               (let [e (translate-expression (fnode expr))
+                    nm (case h dbg_declare "llvm.intr.dbg.declare" dbg_value "llvm.intr.dbg.value" nil)]
+                (if nm
+                  (b/create! nm [v] [] :props (cond-> {:varInfo lv} e (assoc :locationExpr e)) :loc loc)
+                  (warn)))))
+            ;; processDebugOpArgumentsAndInsertionPt's error (diag(*address): the value's text), then the record dropped
+            (do (b/diag! :error loc (str "failed to convert a debug operand: " text)) (warn))))))))

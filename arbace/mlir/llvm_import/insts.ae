@@ -12,6 +12,7 @@
             [arbace.mlir.llvm-import.build :as b]
             [arbace.mlir.llvm-import.constants :as c]
             [arbace.mlir.llvm-import.attrs :as at]
+            [arbace.mlir.llvm-import.debug :as dbg]
             [arbace.string :as str])
   (:import (java.util ArrayList HashMap HashSet LinkedHashSet)))
 
@@ -19,7 +20,7 @@
 
 (def ^:dynamic *hooks*
   "The other concerns' entry points (bound by arbace.mlir.llvm-import): {:intrinsic (f inst callee) :metadata (f op inst)
-  :function-metadata (f op f) :debug-record (f record) :value-metadata (f t v)}."
+  :function-metadata (f op f) :value-metadata (f t v)}."
   {})
 
 (defn- hook [k] (get *hooks* k))
@@ -452,7 +453,7 @@
         (map-result! inst op))
 
       (= h 'phi)
-      (b/map-value! (:key inst) (b/add-argument! (:mlir-block blk) (rtype)))
+      (b/map-value! (:key inst) (b/add-argument! (:mlir-block blk) (rtype) b/*loc*))
 
       (= h 'call) (map-result! inst (convert-call! inst b))
 
@@ -652,17 +653,44 @@
          (and (ir/global-ref? callee) (let [k (ir/global-key callee)] (and (string? k) (str/starts-with? k "llvm.")))
               (= :function (:kind (get-in ir/*m* [:gv (ir/global-key callee)])))))))
 
+(defn- record-text "DbgRecord::print: the record's text." ^String [r] (str/trim ((ir/print-fn 'inst-str) r)))
+
+(defn- process-record!
+  "processInstruction's debug records: a variable record kept for processDebugRecords (addDebugRecord), a label record
+  converted in place; false when processInstruction returns there (a label that does not translate)."
+  [r]
+  (case (first r)
+    (dbg_value dbg_declare dbg_assign) (do (.add ^ArrayList (:debug-records b/*st*) r) true)
+    dbg_label (dbg/label-record! r (record-text r))
+    (refuse (str "the debug record " (first r)))))
+
+(defn- process-debug-records!
+  "ModuleImport::processDebugRecords: each kept variable record converted after the function's instructions, its value
+  the mapped one or a constant converted (processDebugRecord's convertArgOperandToValue)."
+  [region]
+  (let [blocks @region]
+    ;; a control's broken rule (test/mlir/controls-import.edn :dbg-record-order): the records taken last first, so those of
+    ;; one value come out in their own order
+    (doseq [r (cond-> (vec (:debug-records b/*st*)) (contains? b/*broken* :dbg-record-order) rseq)]
+      (dbg/variable-record! r
+                            (fn [[t v]]
+                              (cond (ir/local? v) (b/lookup-value (ir/local-key v))
+                                    :else (c/convert-constant-expr (ir/const-of t v))))
+                            (record-text r)
+                            blocks))
+    (.clear ^ArrayList (:debug-records b/*st*))))
+
 (defn process-instruction!
-  "ModuleImport::processInstruction."
+  "ModuleImport::processInstruction: the ops created at the instruction's location (translateLoc of its !dbg); an
+  intrinsic call converted before its debug records are looked at (they are dropped with it)."
   [inst blk]
-  (binding [*inst* inst]
+  (binding [*inst* inst
+            b/*loc* (dbg/translate-loc (dbg/dbg-attachment (:md inst)))]
     (if (intrinsic-call? (:body inst))
       (if-let [f (hook :intrinsic)]
         (f inst blk)
         (refuse (str "the intrinsic " (ir/global-key (nth (ir/positional (:body inst) 1) 1)))))
-      (do
-        (doseq [r (:records inst)]
-          (if-let [f (hook :debug-record)] (f r) (refuse "a debug record")))
+      (when (every? process-record! (:records inst))
         (convert-instruction! inst blk)))))
 
 (defn- reachable
@@ -732,8 +760,8 @@
       (b/with-ip
         (b/ip-end! (:module b/*st*))
         (let [region (b/new-region)
-              op (b/create! "llvm.func" [] [] :props (function-props f k ft o nil) :regions [region])
-              loc nil ;; translateFuncLocation: UnknownLoc without a DISubprogram
+              loc (dbg/translate-func-location (:md o))
+              op (b/create! "llvm.func" [] [] :props (function-props f k ft o nil) :regions [region] :loc loc)
               fattrs (at/fn-attr-set (or (:attrs o) []))
               psets (at/param-attr-sets (remove #{'&} params))]
           (when-let [c (c/comdat-name o k)] (b/set-prop! op :comdat (.get ^HashMap (:comdat-map b/*st*) c)))
@@ -777,16 +805,15 @@
                   entry (:mlir-block (first blocks))
                   [_ ptypes] (ty/fn-parts ft)]
               (doseq [[a t] (map vector args ptypes)]
-                (b/map-value! a (b/add-argument! entry t)))
+                (b/map-value! a (b/add-argument! entry t loc)))
               (binding [*fn* {:by-name by-name :region region :name k}]
                 (c/set-constant-block! entry)
                 (doseq [n (rpo (map :name blocks) by-name)]
                   (let [bl (get by-name n)]
                     (process-basic-block! bl)
-                    (doseq [r (:trailing bl)]
-                      (if-let [f (hook :debug-record)] (f r) (refuse "a debug record")))
+                    (when (seq (:trailing bl)) (refuse "a debug record after a block's terminator"))
                     (when (ir/address-taken? k n)
                       (b/with-ip
                         (b/ip-start! (:mlir-block bl))
                         (b/create! "llvm.blocktag" [] [] :props {:tag (list 'dialect-attr "llvm" "blocktag" {:id (:index bl)})})))))
-                (when-let [h (hook :debug-finish)] (h))))))))))
+                (process-debug-records! region)))))))))

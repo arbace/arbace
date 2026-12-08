@@ -18,6 +18,7 @@
             [arbace.mlir.llvm-import.datalayout :as dl]
             [arbace.mlir.llvm-import.metadata :as md]
             [arbace.mlir.llvm-import.intrinsics :as it]
+            [arbace.mlir.llvm-import.debug :as dbg]
             [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.dialects]
@@ -39,27 +40,15 @@
            {:llvm.target_triple (:triple m)
             :llvm.module_asm (vec (for [a (:asm m) ^String line (str/split a #"\n") :when (seq line)] line))})))
 
-(defn- debug-info?
-  "Whether the module's forms hold what DebugImporter translates into locations: a !dbg attachment, a debug record or a call
-  of a debug intrinsic."
-  [forms]
-  (boolean (some (fn [x] (or (= x '!dbg)
-                             (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) "dbg_"))
-                             (and (symbol? x) (= "g" (namespace x)) (str/starts-with? (name x) "llvm.dbg."))))
-                 (tree-seq coll? seq forms))))
-
 (defn translate-module
   "translateLLVMIRToModule of the forms of one buffer: {:module FORM :diags [...]} or {:failed true :diags [...]}. A
   refusal throws (ex-info ... {:mlir/import-refused WHAT})."
   [forms ^String buffer opts]
-  ;; -mlir-print-debuginfo: every location is UnknownLoc or the module's while nothing gives DebugImporter a DILocation or a
-  ;; DISubprogram; a module with debug info is refused (DECISION 633-R2)
-  (when (and (:debuginfo opts) (debug-info? forms))
-    (ir/refuse "-mlir-print-debuginfo (the locations of DebugImporter)"))
   (binding [ir/*m* (ir/module-of forms)]
     (binding [ir/*m* (it/upgrade-module ir/*m*)
               ir/*dl* (ir/data-layout (:dl ir/*m*))
               b/*st* (assoc (b/new-state opts) :module-loc (list 'file-loc (or (:source-filename ir/*m*) buffer) 0 0))
+              dbg/*di* (dbg/new-state (:drop-di-composite opts))
               ty/*structs-as-literals* (boolean (:structs-as-literals opts))
               ir/*constant-int-for-splat* (boolean (:constant-int-for-splat opts))
               c/*process-instruction* in/convert-constant-expression!
@@ -90,11 +79,16 @@
 
 (defn diag-text
   "A diagnostic as SourceMgrDiagnosticHandler prints it when its location is no buffer's line: an unknown location
-  `<unknown>:0: SEV: MSG`, a file location `FILE:LINE:COL: SEV: MSG`."
+  `<unknown>:0: SEV: MSG`, a file location `FILE:LINE:COL: SEV: MSG`; for another location the one findLocToShow finds,
+  then a note `called from` for each caller of a call site location (emitDiagnostic(Diagnostic&))."
   ^String [{:keys [severity loc msg]}]
-  (cond
-    (and (seq? loc) (= 'file-loc (first loc))) (str (nth loc 1) ":" (nth loc 2) ":" (nth loc 3) ": " (sev-name severity) ": " msg "\n")
-    :else (str "<unknown>:0: " (sev-name severity) ": " msg "\n")))
+  (let [one (fn [l sev m] (if (and (seq? l) (= 'file-loc (first l)))
+                            (str (nth l 1) ":" (nth l 2) ":" (nth l 3) ": " (sev-name sev) ": " m "\n")
+                            (str "<unknown>:0: " (sev-name sev) ": " m "\n")))
+        stack (dbg/location-stack loc)]
+    (if (empty? stack)
+      (one loc severity msg)
+      (apply str (one (ffirst stack) severity msg) (for [[l ctx] (rest stack)] (one l :note ctx))))))
 
 ;; the expected-* directives (SourceMgrDiagnosticVerifierHandlerImpl::computeExpectedDiags), those at @unknown
 

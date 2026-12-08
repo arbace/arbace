@@ -8,6 +8,7 @@
             [arbace.mlir.llvm-import.types :as ty]
             [arbace.mlir.llvm-import.build :as b]
             [arbace.mlir.llvm-import.attrs :as at]
+            [arbace.mlir.llvm-import.debug :as dbg]
             [arbace.string :as str])
   (:import (java.util ArrayList HashMap LinkedHashSet)))
 
@@ -222,7 +223,8 @@
   "ModuleImport::convertConstantExpr: the constant and its dependencies converted after the last constant (or at the start
   of the constant block), the insertion point after it updated."
   [c]
-  (b/with-ip
+  (binding [b/*loc* nil] ;; convertConstant's UnknownLoc
+   (b/with-ip
     (if-let [op @(:const-op b/*st*)]
       (b/ip-after! @(:const-block b/*st*) op)
       (b/ip-start! @(:const-block b/*st*)))
@@ -230,7 +232,7 @@
       (b/map-value! d (convert-constant d)))
     (let [v (b/lookup-value c)]
       (reset! (:const-op b/*st*) (b/defining-op v))
-      v)))
+      v))))
 
 (defn set-constant-block!
   "ModuleImport::setConstantInsertionPointToStart."
@@ -346,8 +348,6 @@
   "ModuleImport::convertGlobal."
   [g]
   (let [[k t init o] (global-parts g)]
-    ;; getDebugInfo's DIGlobalVariableExpressions become dbg_exprs through DebugImporter, not ported yet
-    (when (some #(= "!dbg" (str %)) (take-nth 2 (:md o))) (refuse "a global's !dbg (DebugImporter's dbg_exprs)"))
     (b/with-ip
       (global-insertion!)
       (let [c (when init (ir/const-of t init))
@@ -356,7 +356,10 @@
             nm (symbol-name k)
             align (:align o)
             as (or (:addrspace o) 0)
+            ;; getDebugInfo's DIGlobalVariableExpressions, translated (GlobalOp::build's dbg_exprs when there are some)
+            gves (dbg/global-expressions (:md o))
             props (cond-> {:sym_name nm :global_type mt :linkage (linkage o) :addr_space (list 'int as 'i32)}
+                    (seq gves) (assoc :dbg_exprs gves)
                     (:constant o) (assoc :constant 'unit)
                     (some? attr) (assoc :value attr)
                     (and align (pos? (long align))) (assoc :alignment (list 'int align 'i64))

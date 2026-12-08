@@ -16,6 +16,10 @@
 
 (def ^:dynamic *st* "The import's state (new-state)." nil)
 
+(def ^:dynamic *loc*
+  "The location of the ops created now (the instruction's translateLoc; nil: UnknownLoc)."
+  nil)
+
 (def ^:dynamic *broken*
   "The rules broken on purpose (test/mlir/controls-import.edn's :broken controls): a set of keywords."
   #{})
@@ -116,9 +120,9 @@
 (defn block-ops ^ArrayList [b] (:ops @b))
 
 (defn add-argument!
-  "Block::addArgument: a new value of type `t` appended to the block's arguments."
-  [b t]
-  (let [v (fresh-value t)] (swap! b update :args conj [v t]) v))
+  "Block::addArgument: a new value of type `t` appended to the block's arguments, at location `loc` (nil: UnknownLoc)."
+  ([b t] (add-argument! b t nil))
+  ([b t loc] (let [v (fresh-value t)] (swap! b update :args conj (if loc [v t loc] [v t])) v)))
 
 (defn- index-of ^long [^ArrayList l x]
   (loop [i 0] (cond (>= i (.size l)) -1 (identical? (.get l i) x) i :else (recur (inc i)))))
@@ -159,7 +163,7 @@
   [name operands rtypes & {:as o}]
   (let [rs (mapv fresh-value rtypes)
         op (atom (merge {:name name :results rs :rtypes (vec rtypes) :operands (vec operands) :succ [] :props {} :attrs {}
-                         :regions []}
+                         :regions [] :loc *loc*}
                         o))]
     (doseq [r rs] (.put ^HashMap (:defs *st*) r op))
     (insert! op)))
@@ -185,9 +189,10 @@
 
 (defn- block-form [b]
   (let [{:keys [label args ops]} @b]
-    ;; a block argument's location, printed with -mlir-print-debuginfo: UnknownLoc (the entry block's the function's, which
-    ;; is unknown without a DISubprogram; a phi's translateLoc of no DILocation)
-    (apply list 'block label (if (debuginfo?) (mapv #(conj % 'unknown-loc) args) (vec args)) (map op-form ops))))
+    ;; a block argument's location, printed with -mlir-print-debuginfo: the entry block's the function's, a phi's its
+    ;; translateLoc (nil: UnknownLoc)
+    (apply list 'block label (if (debuginfo?) (mapv (fn [[v t l]] [v t (or l 'unknown-loc)]) args) (mapv #(subvec % 0 2) args))
+           (map op-form ops))))
 
 (defn- region-form [r]
   (if-let [bs (seq @r)]
