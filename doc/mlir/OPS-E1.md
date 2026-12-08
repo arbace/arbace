@@ -899,6 +899,96 @@ with them: the trial). M's: invalid-properties #1-#5, dynamic#16 (argued above),
 the other NVVM rows. With the hook in place, `Bufferization/invalid` #5 and #17 (BufferizationDialect's
 verifyOperationAttribute, `bufferization.writable` and `bufferization.manual_deallocation`) are a registration away.
 
+## E1i: the IR mlir-opt holds, for the oracle's judges (2026-12-08)
+
+On `mlir2-E1-ops`, `mlir2-1208` `bd207af75` (P4: the user's oracle record judged) merged at `cffa76148`. The task: the
+reader-side classes P4 found in the user's record of Homebrew's mlir-opt 23.1.7, each `:deferred` in
+`test/mlir/divergences-oracle.edn` or `-oracle-canonical.edn`: `:verifier-memoized-maps` (187 generic rows),
+`:inherent-attr-kind` (1 + 1), `:default-dialect-foreach` (2 canonical), `:reader-undeclared-value` (1 + 1).
+
+**1. The IR mlir-opt holds** (new `arbace/mlir/held_ir.ae`, `arbace.mlir.held-ir`; DECISION 633-E1-34). The judges printed
+the reader's forms; mlir-opt prints the IR it holds after `performActions` has parsed and verified the text. `held` is that IR,
+from the forms, in MLIR's order, each stage a port that models it:
+- the parse's resolution: track M's `arbace.mlir.verify/build` (TopLevelOperationParser's resolution of every use, finalize's
+  `use of undeclared SSA value name`, deferred locations, and track K's parse-time checks), with the case's flags
+  (`allow-unregistered-dialect`, `no-implicit-module`); its first error is a rejection, a verdict as the reader's own errors are
+  (`samples/read-samples.mlir#9`: `%a` and `%b` used, never defined, rejected at 4:27 as mlir-opt does). A failure of the port
+  that is not a parse error gives no verdict (the section printed as read);
+- the ops' creation: `Operation::create`'s `setAttrs` gives each inherent attribute to the generated `setInherentAttr`, a
+  `dyn_cast_or_null` to the property's storage class (OpDefinitionsGen.cpp:1627-1632, Operation.cpp:301-318 at the pin), so a
+  value of another class leaves the property null: `created-op` removes it (K's `verify-ods/stored?` decides the class; which
+  dictionary as K's `with-storage` has it: a custom op's properties, a generic op's dictionary without `<{...}>`; an alias use
+  resolved first, a class the table does not know kept). `Dialect/LLVMIR/inlining.mlir#2`: `function_entry_count = 42 : i64` on
+  `llvm.func`, whose property is `OptionalAttr<LLVM_FunctionEntryCountAttr>` (LLVMOps.td:2042), gone, as in mlir-opt's print;
+  the call's `branch_weights = dense<42> : vector<1xi32>` stays, as it must: `branch_weights` is inherent to `llvm.invoke`,
+  `llvm.cond_br` and `llvm.switch` (LLVMOps.td:744, 1135, 1228), not to `llvm.call`, where it is discardable;
+- the verifier's side effects: a registry in D's `asm.ae` (additive, announced on the board 19:28Z: `register-verify-effect!`,
+  `verified-forms`, and `map-ops`, the forms' walker over every region and block, post-order, metadata kept), applied to IR
+  that resolved. `ops/verify_linalg.ae` registers the 57 static ops of LinalgNamedStructuredOps.yaml: their generated
+  `getIndexingMaps` (structuredOpIndexingMapsFormat, mlir-linalg-ods-yaml-gen.cpp:623-637) reads `linalg.memoized_indexing_maps`
+  first (`getAttrOfType<ArrayAttr>`: any array is the answer), else builds the static maps, binds their symbols to the index
+  attributes and simplifies them (:913-925, E1e's `bind-symbols`), and sets the array on the op as a discardable attribute;
+  verifyStructuredOpInterface asks every structured op's maps (LinalgInterfaces.cpp:1323-1343), so every such op of IR that
+  verifies holds it. The rank polymorphic ops (rankPolyStructuredOpIndexingMapsFormat) memoize nothing. The generic print shows
+  the attribute with its maps' aliases; the named ops' custom print elides it (printNamedStructuredOp's elidedAttrs, already in
+  `ops/linalg.ae`), and ML7's alias pass is a dummy print through the same printers, so the canonical print and its aliases do
+  not move (`_check/same-memoized-maps-elided`).
+
+`arbace.mlir.oracle-canonical/our-print` (P's, announced) prints `held`'s forms in both judges: three lines. The reader's
+forms are unchanged: the read, print-check, the round trip and diag see what they saw.
+
+**2. transform.foreach's default dialect** (D's `asm.ae`, one entry of `default-dialect-table` removed, announced 19:28Z;
+DECISION 633-E1-35). ForeachOp has a static `getDefaultDialect` in its `extraClassDeclaration` but does not declare
+OpAsmOpInterface (TransformOps.td:624-630 at the pin), and the parser and printer ask the interface
+(`dyn_cast<OpAsmOpInterface>`), so its region has no default dialect: mlir-opt prints `transform.split_handle` there
+(`Dialect/Linalg/multisize-tiling-full.mlir` #0, #1). Every other entry of the table declares the interface at the pin.
+`asm/*default-dialects*` (nil by default) lets a caller put an entry back, for the control.
+
+**Controls** (`:kind :model-off`, both judges' controls files; the judges' control loops take it, `held-ir/call-with-off`): each
+model turned off must fail against its subject's own reference, each with a check that passes:
+`_control/model-off-verify-effects` (convert-conv2d-to-img2col#0's generic print without its `#map` and
+`linalg.memoized_indexing_maps`), `_control/model-off-inherent-kind` (inlining#2, both modes: `function_entry_count` printed),
+`_control/model-off-resolve` (read-samples#9, both modes: printed where mlir-opt rejects),
+`_control/model-off-default-dialect-foreach` (canonical: `split_handle` printed bare at line 16).
+
+**Measured** (through the guard, one process at a time; logs in the worktree's `.tmp/e1/e1i/logs/`, not committed):
+- `oracle pack` (19:35:44Z) then `oracle ingest` of the user's `mlir-oracle-results.tar.xz` (SHA-256 `13995614...`): manifest
+  `04b7ca89...`, 7,523 cases, the pin `test/mlir/oracle-pin.edn` byte for byte the committed one.
+- `oracle judge --record` (19:37:30Z, 70 s) and `--canonical --record` (19:38:40Z, 83 s, peak 1.75 GB), then both plain
+  (19:41:47Z-19:44:22Z): ok. Generic 5,598 pass, 382 fail, 1,543 expected-error (was 5,325, 571, 1,627); canonical 5,905
+  pass, 75 fail, 1,543 expected-error (was 5,817, 79, 1,627); 0 unclassed; 25 and 21
+  controls and checks behave. Against the records before: generic 189 rows `:fail` to `:pass`, exactly the three classes' ids
+  (187 + 1 + 1); canonical 4 (inlining#2, multisize-tiling-full #0, #1, read-samples#9); in both, 84 rows `:expected-error`
+  to `:pass` (both reject), 78 by the resolution (35 with mlir-opt's message, 46 at its line and column with a message M words
+  without the custom parser's `custom op 'X'` prefix), 6 by E1g's reader checks (633-E1-32: tbaa-invalid#2,
+  invalid-file-metadata #6-#10, which mlir-opt rejects earlier, on the stock registry's unknown `test` dialect); no row worse.
+  The four classes are taken out of the divergences files (16 to 13 generic, 17 to 14 canonical).
+- `print-check` (19:44:22Z, 71 s, peak 2.02 GB): 178 of 184, 6 refused, OK (as recorded).
+- `ops-test` (19:45:33Z, 11 s): 1,428 checks, 0 failing.
+- `diag check --verify expects valid` (19:46:26Z, 377 s, peak 2.59 GB): expects 1,947 pass, 119 fail, 3 refused, 654 left;
+  valid 4,707 pass, 0 fail: as recorded.
+- `roundtrip` (19:52:43Z, 121 s, peak 2.59 GB): core tier 8,808 pass, 533 expects-errors, 2 empty-entry-block; conversion 782
+  of 785; samples 10 of 10; ok: no row moves (the reader's forms are unchanged; the foreach entry reads nothing the corpus
+  writes bare).
+
+**DECISION 633-E1-34 (the IR mlir-opt holds, a stage between the read and the print).** What mlir-opt prints is the IR after
+its parse and verifier, so the judges print that, made by the ports that model each stage, in MLIR's order. Options: (a) a stage
+of its own, `held-ir`, called by the judges (chosen): the reader's forms stay the text's, which the round trip, mode `:full`,
+print-check and diag compare with the text, and each stage reuses its track's port (M's resolution, K's storage test, E1's
+verifiers); (b) in the reader (D's `state->op` dropping the attribute, the reader adding the memo): the forms would no longer
+read back to the text, and the memo is not the parse's; (c) in the printer (P's): the printer prints what it is given, as
+AsmPrinter does, and would have to re-derive the parse. The resolution's other rejections count as verdicts too: 78 sections
+mlir-opt rejects and the reader read now reject as well.
+
+**DECISION 633-E1-35 (a default dialect is the interface's).** An op's regions have a default dialect only when the op
+implements OpAsmOpInterface (OpAsmParser's and AsmPrinter's `dyn_cast<OpAsmOpInterface>`), whatever static method its class
+declares; the table lists the ops whose ODS declares the interface and leaves the dialect to C++. Option considered: keeping
+transform.foreach for its static method, which the user's record refutes (#0, #1).
+
+**Left.** P5's printer classes are untouched. The generic judge's 382 and the canonical judge's 75 failures are other tracks'
+classes. A generic op's `<{...}>` holding an inherent attribute of another kind fails mlir-opt's parse
+(`setPropertiesFromAttr`), K's `verify-properties-conversion` at the resolution: left as K has it.
+
 ## 23.1.7 against the pin
 
 None found. The VM's LLVM 23.1.7 (`/usr/lib/llvm23`) has no MLIR (no `mlir-opt`, no headers, no library), so no oracle run was
@@ -915,3 +1005,6 @@ LLVMDialect.cpp, IndexOps.cpp and the test dialect's); the cases' messages are t
 TestDialect.cpp, TestDynDialect.cpp, MemRefOps.cpp, BuiltinTypes.cpp, BuiltinAttributes.cpp, LLVMDialect.cpp, LLVMAttrs.cpp,
 Parser.cpp, Token.cpp, Verifier.cpp, FunctionInterfaces.h, Arith's Utils.cpp, Diagnostics.cpp); the cases' messages are the
 pinned tests' `expected-error`, `expected-note`, `expected-remark` and `expected-warning` texts.
+E1i the same: none found; every model read from the pinned sources (Operation.cpp, OpDefinitionsGen.cpp, Parser.cpp,
+mlir-linalg-ods-yaml-gen.cpp, LinalgInterfaces.cpp, LLVMOps.td, TransformOps.td); the user's record of Homebrew's mlir-opt
+23.1.7 agrees with the pin on every row that moved.
