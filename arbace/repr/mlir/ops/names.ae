@@ -20,7 +20,7 @@
 (defn- signed-text
   "operator<<(raw_ostream&, const APInt&): the value printed as signed, of `width` bits (64 for index)."
   ^String [v ^long width]
-  (let [b (cond (integer? v) (BigInteger/valueOf (long v))
+  (let [b (cond (integer? v) (biginteger v)
                 (string? v) (let [^String s v neg (.startsWith s "-") s (if neg (subs s 1) s)
                                   b (if (.startsWith s "0x") (BigInteger. (subs s 2) 16) (BigInteger. s))]
                               (if neg (.negate b) b))
@@ -36,6 +36,12 @@
 
 (defn- one [nm] (fn [_op] [[0 nm]]))
 
+(def ^:dynamic *defining-op*
+  "Value::getDefiningOp for the hooks that look at their operands (arith.muli's): (f value) -> the op whose result the
+  value (an operand as written) is, or nil; bound by the canonical printer (arbace.repr.mlir.asmprinter) while it names
+  the values."
+  (constantly nil))
+
 ;; arith.constant (ArithOps.cpp: arith::ConstantOp::getAsmResultNames)
 (defn constant-names [op]
   (let [v (a/op-attr op "value")
@@ -48,6 +54,21 @@
       :else [[0 "cst"]])))
 
 (a/register-op! "arith.constant" {:asm-result-names constant-names})
+
+;; arith.muli (ArithOps.cpp: arith::MulIOp::getAsmResultNames): an index product of a constant (m_Constant: an
+;; arith.constant's integer value) and vector.vscale, in either order, is `c<value>_vscale`
+(a/register-op! "arith.muli"
+                {:asm-result-names
+                 (fn [op]
+                   (when (= 'index (first (a/op-result-types op)))
+                     (let [[x y] (a/op-operands op)
+                           def-name (fn [v] (some-> (*defining-op* v) (nth 2) str))
+                           const (fn [v] (let [d (*defining-op* v)]
+                                           (when (and d (= "arith.constant" (str (nth d 2))))
+                                             (let [c (a/op-attr d "value")] (when (int-attr? c) c)))))
+                           base (cond (and (const x) (= "vector.vscale" (def-name y))) (const x)
+                                      (and (const y) (= "vector.vscale" (def-name x))) (const y))]
+                       (when base [[0 (str "c" (signed-text (second base) 64) "_vscale")]]))))})
 (a/register-op! "complex.constant" {:asm-result-names (one "cst")})
 (a/register-op! "func.constant" {:asm-result-names (one "f")})
 
