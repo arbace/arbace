@@ -223,12 +223,46 @@
     (if (>= i (min pos (.length s))) [line col]
         (if (= \newline (.charAt s (int i))) (recur (inc i) (inc line) 1) (recur (inc i) line (inc col))))))
 
+(defn- throw-error! [^objects st msg ^long pos notes]
+  (let [[l c] (line-col (text st) pos)]
+    (throw (ex-info (str l ":" c ": " msg) (cond-> {:mlir/error msg :at pos :line l :col c}
+                                             (seq notes) (assoc :mlir/notes (vec notes)))))))
+
+(def ^:dynamic *op-asm-parser*
+  "The `custom op 'NAME' ` prefix while an attribute or a type parses itself through the op's OpAsmParser
+  (parseCustomAttributeWithFallback, parseCustomTypeWithFallback: CustomOpAsmParser::emitError prefixes what the
+  AsmParser's emitError emits, the generated parsers' and parseKeyword's), nil else (a dialect symbol's own
+  CustomDialectAsmParser, the Parser's own errors). Bound by the format engine, read by the def parsers' emitError."
+  nil)
+
+(defn error-pos
+  "Parser::emitError(message)'s place (Parser.cpp:192): the current token's start, one character back at the end of the
+  text."
+  ^long [^objects st]
+  (let [p (tstart st)] (if (and (identical? :eof (kind st)) (pos? p)) (dec p) p)))
+
 (defn fail!
-  "Throws the parser's error at `pos` (the current token's start by default), MLIR's message."
-  ([^objects st msg] (fail! st msg (tstart st)))
-  ([^objects st msg ^long pos]
-   (let [[l c] (line-col (text st) pos)]
-     (throw (ex-info (str l ":" c ": " msg) {:mlir/error msg :at pos :line l :col c})))))
+  "Throws the parser's error, MLIR's message, at `pos`; by default at the current token, one character back at the end of
+  the text (Parser::emitError(message), Parser.cpp:192). When the current token is a lexer error, the lexer's error stands
+  (Lexer::emitError reported it when the token was lexed; Parser::emitError(loc, message) abandons its own, Parser.cpp:240).
+  `notes` [[AT MSG] ...]: the notes attached to the error (Diagnostic::attachNote), in the ex-data as :mlir/notes."
+  ([^objects st msg] (fail! st msg (error-pos st)))
+  ([^objects st msg ^long pos] (fail! st msg pos nil))
+  ([^objects st msg ^long pos notes]
+   (if (identical? :error (kind st))
+     (throw-error! st (aget st 9) (tend st) nil)
+     (throw-error! st msg pos notes))))
+
+(defn more-errors
+  "The ex-info `e` (a reader error) with the error `msg` at `pos` emitted after its own: :mlir/more [[AT MSG] ...] in its
+  ex-data, in the order MLIR emits them (a caller's diagnostic after a callee's failure: AttrOrTypeFormatGen's
+  `failed to parse X parameter ...`); `e` itself when the current token is a lexer error (Parser::emitError abandons the
+  caller's) or `e` is no reader error. Rethrow the result."
+  [^objects st ^Throwable e ^long pos msg]
+  (let [x (ex-data e)]
+    (if (and (:mlir/error x) (not (identical? :error (kind st))))
+      (ex-info (.getMessage e) (update x :mlir/more (fnil conj []) [pos msg]) (.getCause e))
+      e)))
 
 (defn- set-token! [^objects st t]
   (aset st 1 (t 0)) (aset st 2 (t 1)) (aset st 3 (t 2))
@@ -268,13 +302,36 @@
    :fmb "{-#" :fme "#-}"})
 (defn token-spelling [k] (spellings k))
 
+(defn- comment-start
+  "findCommentStart (Parser.cpp:204): the offset of the first `//` in s[from, to) outside a string literal (a backslash
+  escapes the next character), or -1."
+  ^long [^String s ^long from ^long to]
+  (loop [i from in-string false]
+    (if (>= i to)
+      -1
+      (let [c (.charAt s (int i))]
+        (cond in-string (cond (= c \\) (recur (+ i 2) true) (= c \") (recur (inc i) false) :else (recur (inc i) true))
+              (= c \") (recur (inc i) true)
+              (and (= c \/) (< (inc i) to) (= \/ (.charAt s (int (inc i))))) i
+              :else (recur (inc i) false))))))
+
 (defn wrong-token!
-  "Parser::emitWrongTokenError: the error at the end of the previous token when the current one is on a later line."
+  "Parser::emitWrongTokenError (Parser.cpp:254): the error at the current token (one character back at the end of the
+  text), backed up over blank lines and the line comments before it to the end of the text on the last line that has
+  some (the expected token belongs there)."
   [^objects st msg]
   (check-error! st)
-  (let [s (text st) p (prev-end st)
-        nl (loop [i p] (if (>= i (tstart st)) false (if (= \newline (.charAt s (int i))) true (recur (inc i)))))]
-    (fail! st msg (if (and nl (pos? p)) p (tstart st)))))
+  (let [^String s (text st)
+        loc (let [p (tstart st)] (if (and (identical? :eof (kind st)) (pos? p)) (dec p) p))]
+    (loop [end loc]
+      (let [end (long (loop [e end] (if (and (pos? e) (let [c (.charAt s (int (dec e)))] (or (= c \space) (= c \tab)))) (recur (dec e)) e)))]
+        (cond
+          (zero? end) (fail! st msg loc)
+          (let [c (.charAt s (int (dec end)))] (not (or (= c \newline) (= c \return)))) (fail! st msg end)
+          :else (let [end (dec end)
+                      nl (max (.lastIndexOf s "\n" (int (dec end))) (.lastIndexOf s "\r" (int (dec end))))
+                      cs (comment-start s (max 0 nl) end)]
+                  (recur (long (if (neg? cs) end cs)))))))))
 
 (defn expect!
   "Parser::parseToken: consumes a token of kind `k`, else fails with `msg`."

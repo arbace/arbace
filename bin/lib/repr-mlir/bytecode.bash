@@ -11,13 +11,15 @@
 #                                               byte for byte, its generic print read again to the same forms and that text written
 #                                               to the same bytes; the controls of kinds bytes, print and version
 #   bin/repr-mlir bytecode td [--record]           mlir/bytecode-builtin.edn and mlir/bytecode-llvm.edn regenerated from the pin's
-#                                               BuiltinDialectBytecode.td and LLVMDialectBytecode.td and compared byte for byte,
-#                                               each with its negative control (--record writes them)
+#                                               BuiltinDialectBytecode.td and LLVMDialectBytecode.td, and mlir/bytecode-props.edn
+#                                               (L3: the native properties' bytecode code) from the op records, compared byte
+#                                               for byte, each with its negative control (--record writes them)
 #   bin/repr-mlir bytecode check [--record] [--version N] [--only REGEX] [runs] [samples] [bytecode-tests] [core-tier]
 #                                               (default runs samples bytecode-tests; --only: the text corpora's sections whose
 #                                               ID it finds, those rows alone recorded)
-#                                               runs: the RUN lines of test/Bytecode, test/Dialect/Builtin/Bytecode and the LLVM
-#                                               dialect's --verify-roundtrip tests (arbace.repr.mlir.bytecode/llvm-run-files) as lit runs
+#                                               runs: the RUN lines of test/Bytecode, test/Dialect/Builtin/Bytecode, the LLVM
+#                                               dialect's --verify-roundtrip tests (arbace.repr.mlir.bytecode/llvm-run-files) and
+#                                               the pin's other bytecode tests (L3: other-run-files) as lit runs
 #                                               them (mlir-opt simulated, FileCheck by arbace.filecheck); the others: each section's
 #                                               text written to bytecode and read back to the same normal form and written again to
 #                                               the same bytes (core-tier: test/mlir/corpus-tier.tsv's sections with no
@@ -33,8 +35,9 @@ bc_tool() { arbace_tool -m arbace.repr.mlir.bytecode "$@" --mlir "$mlir_dir" --t
 case $bc_verb in
   read|write) bc_tool "$bc_verb" "$@" ;;
   td)
-    # mlir/bytecode-builtin.edn regenerated from the pin's BuiltinDialectBytecode.td and compared byte for byte (--record
-    # writes it), with its negative control: a copy with one code changed must not pass
+    # mlir/bytecode-builtin.edn and -llvm.edn regenerated from the pin's BuiltinDialectBytecode.td and LLVMDialectBytecode.td
+    # and compared byte for byte (--record writes them), with their negative controls: a copy with one code changed must not
+    # pass; then mlir/bytecode-props.edn (L3)
     bc_td() { arbace_tool -m arbace.repr.mlir.bytecode-td "$@"; }
     for bc_d in builtin llvm; do
       if [ "${1:-}" = --record ]; then
@@ -48,7 +51,20 @@ case $bc_verb in
         fi
         echo "control: the $bc_d table against a copy with one code changed fails, as it must"
       fi
-    done ;;
+    done
+    # mlir/bytecode-props.edn (L3): the native properties' bytecode code from the op records; its control a copy with one
+    # property's name changed
+    bc_test=$mlir_dir/test/lib/Dialect/Test
+    if [ "${1:-}" = --record ]; then
+      bc_td props "$mlir_dir/include" "$bc_test" "$root/mlir/bytecode-props.edn"
+    else
+      bc_td props-check "$mlir_dir/include" "$bc_test" "$root/mlir/bytecode-props.edn" || exit 1
+      sed '0,/:name "overflowFlags"/s//:name "overflowFlag"/' "$root/mlir/bytecode-props.edn" > "$root/.tmp/repr-mlir/bytecode/td-control.edn"
+      if bc_td props-check "$mlir_dir/include" "$bc_test" "$root/.tmp/repr-mlir/bytecode/td-control.edn" >/dev/null; then
+        echo "FAIL: control: the properties table checked against a copy with one name changed passes"; exit 1
+      fi
+      echo "control: the properties table against a copy with one name changed fails, as it must"
+    fi ;;
   roundtrip) [ -d "$mlir_dir/test" ] || { echo "repr-mlir bytecode: $mlir_dir/test missing" >&2; exit 1; }
              bc_tool roundtrip "$@" ;;
   check)

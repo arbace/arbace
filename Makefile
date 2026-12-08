@@ -614,11 +614,11 @@ mlir-print-check-record: ## the parse-and-print files' lit verdicts recorded int
 
 ## MLIR's bytecode (ML7, doc/mlir/BYTECODE.md; bin/repr-mlir bytecode)
 .PHONY: mlir-bytecode-roundtrip mlir-bytecode-check mlir-bytecode-core mlir-bytecode-record mlir-bytecode-td
-mlir-bytecode-td: ## mlir/bytecode-builtin.edn and mlir/bytecode-llvm.edn regenerated from the pin's BuiltinDialectBytecode.td and LLVMDialectBytecode.td and compared byte for byte, each with its negative control (bin/repr-mlir bytecode td)
+mlir-bytecode-td: ## mlir/bytecode-builtin.edn and mlir/bytecode-llvm.edn regenerated from the pin's BuiltinDialectBytecode.td and LLVMDialectBytecode.td, and mlir/bytecode-props.edn (the native properties' bytecode code) from its op records, compared byte for byte, each with its negative control (bin/repr-mlir bytecode td)
 	bin/repr-mlir bytecode td
 mlir-bytecode-roundtrip: ## the 34 .mlirbc of the pin read, written back byte for byte, their generic print read again to the same forms, against test/mlir/bytecode-results.edn, its classes and controls (bin/repr-mlir bytecode roundtrip)
 	bin/repr-mlir bytecode roundtrip
-mlir-bytecode-check: ## the RUN lines of test/Bytecode, Dialect/Builtin/Bytecode and the LLVM dialect's --verify-roundtrip tests simulated with FileCheck's verdicts, and the samples' and those tests' sections written to bytecode and read back (bin/repr-mlir bytecode check)
+mlir-bytecode-check: ## the RUN lines of test/Bytecode, Dialect/Builtin/Bytecode, the LLVM dialect's --verify-roundtrip tests and the pin's other bytecode tests simulated with FileCheck's verdicts, and the samples' and those tests' sections written to bytecode and read back (bin/repr-mlir bytecode check)
 	bin/repr-mlir bytecode check
 mlir-bytecode-core: ## the core tier's sections with no expected diagnostic written to bytecode and read back to the same forms, in seven processes (bin/repr-mlir bytecode check core-tier)
 	bin/repr-mlir bytecode check core-tier
@@ -1627,3 +1627,6 @@ mlir-oracle-judge: ## the record alone, no mlir-opt: our generic print against m
 	bin/repr-mlir oracle judge $(if $(RECORD),--record)
 mlir-oracle-selftest: ## the whole oracle chain without a Mac: run.sh under busybox sh with a stub mlir-opt, synthetic results ingested and judged, LABELLED a self-test, with the controls (bin/repr-mlir oracle selftest [--full])
 	bin/repr-mlir oracle selftest $(if $(FULL),--full)
+.PHONY: mlir-translate-check
+mlir-translate-check: ## ML9: the llvm dialect translated to LLVM IR (arbace.mlir.llvm), Target/LLVMIR's sections judged by their own CHECK lines and its files by lit, against test/mlir/translate-results.edn, the classes and the negative controls (bin/repr-mlir translate check [--record]; RECORD=1)
+	bin/repr-mlir translate check $(if $(RECORD),--record)

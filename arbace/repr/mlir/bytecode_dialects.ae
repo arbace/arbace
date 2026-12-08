@@ -12,6 +12,7 @@
     getPropertiesAsAttribute).
   Anything else with a custom encoding is refused, its dialect and the reason named."
   (:require [arbace.repr.mlir.bytecode-io :as io]
+            [arbace.repr.mlir.bytecode-props :as bp]
             [arbace.repr.mlir.builtin :as b]
             [arbace.string :as str]))
 
@@ -157,7 +158,7 @@
 (defn read-props
   "The properties of a registered operation `nm` read from its blob's reader `r`, as an attribute form (a dictionary, nil
   when empty). `f` has :attr (read an attribute index: the attribute's form), :opt-attr (readOptionalAttribute),
-  :version (the bytecode version), :dialect-version (a dialect's [major minor] or nil)."
+  :string (readString), :version (the bytecode version), :dialect-version (a dialect's [major minor] or nil)."
   [^String nm r f]
   (let [attr (:attr f) opt-attr (:opt-attr f) version (long (:version f))
         dv ((:dialect-version f) "test")]
@@ -174,15 +175,14 @@
             _ (when (some #{:use-custom-properties-encoding} (:flags e))
                 (throw (ex-info (str "repr/mlir: the custom properties encoding of " nm " is not ported")
                                 {:bc/refuse {:what :custom-properties :op nm}})))
-            _ (when (seq (:properties e))
-                (throw (ex-info (str "repr/mlir: the native properties of " nm " are not ported")
-                                {:bc/refuse {:what :native-properties :op nm}})))
             attrs (inherent-attrs e)
             nopnd (count (:operands e)) nres (count (:results e))
             all-names (map :name (concat (:attributes e) (:derived-attributes e)))
             legacy-o (count (filter #(neg? (compare % "operand_segment_sizes")) all-names))
             legacy-r (count (filter #(neg? (compare % "result_segment_sizes")) all-names))
-            items (cond-> (mapv (fn [[n req]] [:attr n req]) attrs)
+            ;; genPropertiesSupport's attrOrProperties: the attributes, the native properties, the segment sizes
+            items (cond-> (into (mapv (fn [[n req]] [:attr n req]) attrs)
+                                (map (fn [sp] [:prop sp]) (when (seq (:properties e)) (bp/specs nm e))))
                     (trait? e "AttrSizedOperandSegments") (conj [:seg "operandSegmentSizes" nopnd])
                     (trait? e "AttrSizedResultSegments") (conj [:seg "resultSegmentSizes" nres]))
             out (java.util.TreeMap.)]
@@ -193,6 +193,7 @@
             (.put out "resultSegmentSizes" (attr r)))
           (case k
             :attr (let [v (if x (attr r) (opt-attr r))] (when (some? v) (.put out n v)))
+            :prop (.put out (:name n) (bp/read-prop nm n r f))
             :seg (when (>= version io/k-native-properties-ods-segment-size)
                    (.put out n (dense-i32-array (read-sparse-array r x))))))
         (when-not (.isEmpty out)
