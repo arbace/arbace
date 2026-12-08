@@ -610,6 +610,152 @@ DLTI sizes, `StridedLayoutAttr::isIdentity`, IndexingMapOpInterface on contract,
 `llvm.data_layout`, BufferizationDialect's operation attribute). M2's diag check is the judge of record: it needs to call the
 three phases with the section's forms bound (board, 13:13Z and 13:49Z).
 
+## E1f: ML6's verifier rows left to E1 and F (2026-12-08)
+
+On `mlir2-E1-ops` after `mlir2-1208` at `e3bde2a86` (P2, L5, M2 and N6 merged). The task: the coordinator's four items of
+ML6's verifier rows that M2's report left to E1 and to F (F's track finished, its rows E1's). The judge of record is M's
+`bin/repr-mlir diag check --verify expects valid` (doc/mlir/VERIFY.md), `verifier-scan` beside it.
+
+**1. The builtin attributes' and types' verifiers, where a parse's getChecked raises them.** New
+`arbace/repr/mlir/builtin_checked.ae` (`arbace.repr.mlir.builtin-checked`), called by D's `arbace/repr/mlir/builtin.ae` (one
+require, one-line calls, additive, board 15:2xZ) at the C++'s places, each check citing its C++:
+- TypeParser.cpp: `parseComplexType`'s element (an integer or float type), `parseMemRefType`'s element
+  (`BaseMemRefType::isValidElementType`) and its list (a layout after a memory space, two memory spaces, a layout of an unranked
+  memref), `parseTensorType`'s element (`TensorType::isValidElementType`); the getChecked of the types built:
+  `VectorType::verifyInvariants` (the generated `elementType` check, then `VectorType::verify`'s sizes), `MemRefType::verify`
+  (the layout's `verifyLayout`: an affine map's dimensions against the rank, a strided layout's strides) and
+  `isSupportedMemorySpace`.
+- AttributeParser.cpp: `parseDecOrHexAttr`'s type (an integer literal of a float type through
+  `Parser::parseFloatFromIntegerLiteral`: decimal refused with its note, hexadecimal without a minus and within the type's size;
+  another non-integer type refused), `parseFloatAttr`'s type, `TensorLiteralParser::parseList`'s ranks, `parseElementsLiteralType`
+  (shaped, static), `TensorLiteralParser::getAttr` (the shapes, zero elements, a complex type's counts, `getIntAttrElements`'
+  signs, floats, `true`/`false` and ranges through `buildAttributeAPInt`, `getFloatAttrElements`, `getStringAttr`'s string tokens
+  for any other element type, `getHexAttr` with `isValidRawBuffer`), `parseSparseElementsAttr`'s two literals,
+  `parseDenseArrayAttr` with `DenseArrayElementParser`, `parseDistinctAttr`'s redefinition and
+  `parseDenseResourceElementsAttr`'s shaped type.
+A type or attribute the forms do not identify (a dialect's, an alias whose value the section has not defined) is not judged.
+LLVMTypes.cpp's array and function verifiers, the struct's element check (literal: `getLiteralChecked` at the `<`; identified:
+`trySetStructBody` at the body) and LLVMAttrs.cpp's `DIDerivedTypeAttr::verify` in F's `attrs/llvm.ae` (`register-verify!`, and
+`parse-struct`). The generated `verifyInvariantsImpl` of every ODS def F's generated parser builds (`parse-def`'s getChecked):
+new `arbace/mlir/def_invariants.ae` (`arbace.mlir.def-invariants`), each constrained parameter by K's predicate table, each
+PredTrait's CPred by K's translator (DECISION 633-E1-26); `IR/test-verifiers-type.mlir`'s parameter and trait cases.
+
+**2. A port's message at another op** (DECISION 633-E1-27, agreed with M on the board, 15:12Z and 15:16Z): a port's result is
+nil, its message (at the op, as before), or `{:message MSG :at FORM :notes [[FORM MSG] ...] :more [MSG ...]}`: `:at` the op form
+the error is emitted at, `:notes` attached to it (FORM nil: the error's place), `:more` further errors at the op after it.
+`asm/port-results-at` (false until M's verifier takes the map; M sets it when its run-port does) gates the map: without it a
+port gives its message (`asm/port-result`, applied by `verify-util/port!`), so every caller of the registry is unchanged until
+then; `asm/port-message` gives the message of either; `asm/verify-result` the first failure as the port gave it
+(`verify-failure` its message). `with-aliases-resolved` maps a result's forms back to the section's. Users:
+`FuncOp::verifyRegions`' two errors at `returnOp` (`Func/invalid#2`, `#3`, `diagnostic-handler-verify-regex#2`),
+`CallOp::verifySymbolUses`' two notes (`Func/invalid#1`), `GenericAtomicRMWOp::verify`'s `nestedOp->emitError`
+(`MemRef/invalid#125`, at the `memref.alloc`); and in E1e's ports (`7a28ab173`) the notes and places they left out:
+RegionBranchOpInterface's "region branch point" (at the op or the terminator; `SCF/invalid#9`, `#34`, `#39`, `#47`-`#49`),
+`verifyAndGetTerminator`'s "terminator here" (`#40`, `#43`, `#46`, `#50`, `#63`), `IndexSwitchOp::verify`'s notes at the yield
+(`#60`, `#61`), `ParallelOp::verify`'s check at the `scf.reduce` (`#24`), `InParallelOp::verify`'s at the
+`tensor.parallel_insert_slice` (`#53`); llvm's `ReturnOp::verify` "when returning from function" (`LLVMIR/invalid#44`-`#46`),
+`LandingpadOp::verify`'s note at the bitcast (`#110`), `GlobalOp`'s, `AliasOp`'s and `ComdatOp`'s `verifyRegions` and
+`verifyBlockTags` at the nested op (`#147`, `#203`, `#169`, `#211`). `verify-util/at` builds `o->emitOpError(msg)`'s map.
+
+**3. SymbolUserAttrInterface's symbol uses** (DECISION 633-E1-28): `asm/register-attr-symbol-user!` registers a dialect
+attribute's `verifySymbolUses` (f op attr); `asm/attr-symbol-uses` runs them over the op's discardable attributes (the
+dictionary's attributes, by name, that are not the op's inherent ones, `Operation::getDiscardableAttrs`), as
+`detail::verifySymbolTable` does right after the op's own `SymbolUserOpInterface` (SymbolTable.cpp:509-518): in
+`asm/verify-result`'s walk, and in M's `verify-symbol-users!` (M3, board 15:16Z). The one implementation at the pin,
+`TestSymbolRefAttr::verifySymbolUses` (TestAttributes.cpp:231, `lookupNearestSymbolFrom` from the op itself), in F's
+`attrs/test.ae`: `IR/test-verifiers-attr.mlir#1`.
+
+**4. InferTypeOpInterface and the Linalg port's second diagnostic.** `verifyInferredResultTypes`' "failed to infer returned
+types" follows `refineReturnTypes`' message as the result's `:more` (`vector.extract`, `vector.shuffle`: `Vector/invalid#24`,
+`#25`): verifier-side, E1's. The Linalg rows are the reader's: `elementwise/invalid#4`, `#5`'s "unable to parse elemwise op"
+(LinalgOps.cpp:4996-4999, after `parseNamedStructuredOp`'s failure) now chained by E2's `ops/linalg.ae` (one `try`, announced,
+E2 finished); `Linalg/invalid#181`'s `expected-warning @unknown` ("could not cast operand of type 'f16' to 'vector<4xf16>'",
+`convertScalarToDtype`'s warning while the region builder runs inside the parse) needs a warning channel in the reader (D's
+`lex`/`asm`) and E2's region builder to emit it: left, D's and E2's.
+
+Also `test.crashing_return`'s `TestCrashingReturnOp::verify` (TestOpDefs.cpp:1346, `Func/invalid#27`), and `index.casts`' and
+`index.castu`'s CastOpInterface verifier (`impl::verifyCastInterfaceOp` over their `areCastCompatible`, IndexOps.cpp:553, :569,
+in E1e's `cast-compatible?` of `ops/verify_aac.ae`; `Dialect/Index/index-errors#0`-`#3`, `d59871abb`).
+
+**DECISION 633-E1-25 (the builtin checks in the reader, at MLIR's places).** MLIR raises these errors while it parses (the
+parser's own checks and the getChecked of each type and attribute it builds), and the first is the section's first
+diagnostic; so they are the reader's, thrown at the C++'s place (`arbace.repr.mlir.builtin-checked`, called from `builtin.ae`,
+F's `parse-def` and `attrs/llvm.ae`), not a pass over the read forms. What the forms do not identify (a dialect's type or
+attribute, an alias the section has not defined) is never judged. Consequence: the read level's 72 expects sections that read
+before now stop at their expected error (`:pass` to `:expects-errors`, the coordinator's re-record of
+`test/mlir/read-results.edn`); no other row changes. Alternative considered: a verifier over the forms after the read
+(rejected: the C++ reports at the parse, before any verifier, and with the parse's locations).
+
+**DECISION 633-E1-26 (the defs' generated invariants from ODS).** A def's `verifyInvariantsImpl` (AttrOrTypeDefGen.cpp:367-415)
+is generated code, so it is not ported by hand: each parameter whose type is a constraint is checked by K's predicate table
+(`verify-ods/use-expr`, the table's leaves), and a constraint only defs use (the table holds the ops') by K's translator on the
+constraint's whole condition; each PredTrait's `CPred` by the translator with the parameters bound by their C++ types
+(`unsigned`, `int64_t`, `ArrayRef<int64_t>`, `Type`, `Attribute`); a refusal, or a predicate that throws on a value, is not
+judged. `parse-def` loads the namespace (and the table) only for a def that has such a parameter or trait
+(`requiring-resolve`: `arbace.mlir.preds` requires the reader, so the reader cannot require it).
+
+**DECISION 633-E1-27 (a port's result map).** As in item 2: one map shape for every phase (`:verify`, `:verify-regions`,
+`:verify-symbol-uses` and the attributes' symbol uses), gated by `asm/port-results-at` so that the two tracks' merges land in
+either order (M reads the vars through `ns-resolve`). Alternatives considered: an exception with the op in its data (rejected:
+the ports return, the verifier decides what to emit), a second registry key per phase for "the op it is emitted at"
+(rejected: the notes and further errors need the same channel).
+
+**DECISION 633-E1-28 (SymbolUserAttrInterface by dialect attribute).** The registry is keyed by the attribute's dialect and
+mnemonic (the forms' `(dialect-attr D M PARAMS)`); the discardable attributes are the dictionary's minus the op's ODS inherent
+attributes, walked by name (DictionaryAttr's order). Only the test dialect implements the interface at the pin.
+
+**The cases** (`test/mlir/ops-e1e/e1f.edn`, made by `.tmp/e1/e1f-gen.py`, not committed, from the pinned sections as
+`arbace.mlir.corpus.split` splits them): `bin/repr-mlir verifier-cases` (and `ops-test`) gains the kinds `:read` (the section's
+read error, nil when it reads), `:read-more` (the reader's further errors) and `:result` (the first failure as its port gives it
+with `asm/port-results-at` set: the message, the op it is emitted at, its notes' and further errors' messages), and the controls
+`:expect` (a subject against the control's own expectation: a result without its `:at`, notes or further errors), `:mute-read`
+(`builtin-checked/*checked*` false), `:mute-def-verify` (`attrs/*verify-defs*` false) and `:mute-attr-symbol-user`. 118 cases
+(79 reads: the 72 sections the diag check gains at the read, and 7 valid sections; 2 Linalg `:read-more`; 30 results; 7 sections
+judged whole), 38 controls, each of which fails as it must. A result case judges its notes' messages, not the op each is
+attached to (the diag check judges their lines once M's verifier takes the map).
+
+**Measured** (logs in the worktree's `.tmp/e1/logs/`, not committed; under the guard, one process at a time, the host loaded):
+- `bin/repr-mlir diag check --verify expects valid` (M's, the judge of record). Before, at `e3bde2a86` (14:50:47Z, 479 s,
+  peak 2.58 GB): expects 1,744 pass, 149 fail, 145 refused, 3 custom, 682 left; valid 4,704 pass, 0 fail; classes 131
+  not-ported, 9 ods-invariants, 4 op-verifier, 3 reader-diverges, 2 verifier-self-test, 145 ods-refused, 6 custom-not-ported,
+  682 left-to-passes. After, at `10fd34fe8` (16:48:29Z, 732 s, peak 2.54 GB): expects 1,824 pass, 71 fail, 145 refused, 0 custom,
+  683 left; valid 4,707 pass, 0 fail (0 false positives); classes 57 not-ported, 7 ods-invariants, 4 op-verifier, 1
+  reader-diverges, 2 verifier-self-test, 145 ods-refused, 0 custom-not-ported, 683 left-to-passes. Row by row: 79 rows `:fail`
+  to `:pass`, all E1f's (invalid-builtin-attributes 37, invalid-builtin-types 12, LLVMIR/types-invalid 7, test-verifiers-type 6,
+  invalid-dense-array-attr 4, Index/index-errors 4, dense-elements-hex 3, Linalg/elementwise/invalid 2, MemRef/invalid 2,
+  Func/invalid 1, attribute 1), none worse; the merge's D5 moved the 6 custom rows (4 pass, 1 left, `Vector/invalid#234` reads
+  now and fails at the reader's SSA type resolution, D's). The rows of items 2-4 that wait for M's run-port (M3, board 15:16Z):
+  Func/invalid#1, #2, #3, diagnostic-handler-verify-regex#2, Vector/invalid#24, #25, MemRef/invalid#125, test-verifiers-attr#1,
+  SCF/invalid's 15 and LLVMIR/invalid's 8 (#44-#46, #110, #147, #169, #203, #211): 31 rows, 30 of them `:result` cases of
+  `e1f.edn` (the map gives MLIR's diagnostics: message, place, notes, further errors) and `test-verifiers-attr#1` a whole
+  section's; whether M's check matches each note at its line is M's to measure once it takes the map. One run of four (at
+  `d59871abb`) failed `IR/test-verifiers-type#9` with "Attempting to call unbound fn": the diag check reads on several threads,
+  and `requiring-resolve` found `def-invariants/verify-invariants` interned but unbound while another thread loaded it; fixed
+  in `10fd34fe8` (`attrs/loaded-resolve`: an unbound var resolved again under `RT/REQUIRE_LOCK`, which the loader holds).
+- `bin/repr-mlir roundtrip` (at `7a28ab173`, 16:16Z, 236 s, peak 2.42 GB): core tier 8,814 of 9,343, conversion 782 of 785,
+  samples 10 of 10; exit 1 on 72 rows `:pass` to `:expects-errors`, exactly the 72 expects sections the diag check gains at the
+  read (each a read error now, "the section expects errors"; for the coordinator's re-record of `test/mlir/read-results.edn`), no
+  other row. The two commits after it change a verifier and how the reader resolves `verify-invariants`, not what it reads.
+- `bin/repr-mlir verifier-scan` (at `10fd34fe8`, 17:01Z, 99 s, peak 1.60 GB): 1,030 match, 18 other, 1,072 none, 0 false, 6 of 6
+  controls (E1e: 1,024, 18, 1,131, 0); the none to unread moves are the sections that stop at the read now, the match gains
+  index's casts. `--corpus core-conversion` (16:14Z): 9 none, 0 false.
+- `bin/repr-mlir verifier-census` (16:33Z): 160 of 160, as recorded, its 2 controls failing as they must.
+- `bin/repr-mlir ops-test` (at `10fd34fe8`, 17:00Z, 13 s, peak 1.44 GB): 1,370 checks, 0 failing (E1e's 1,214, E1f's 156:
+  118 cases, 38 controls).
+- `bin/repr-mlir print-check`: at `e3bde2a86` with E1f (15:46Z) 174 of 184, as recorded; at `10fd34fe8` (17:02Z, 87 s, peak
+  2.00 GB) 175, controls 20 of 20, the one difference `IR/properties.mlir` passing (D5's `custom<UsingPropertyInCustom>`, merged
+  with `mlir2-1208` at `eb79417a8`; P3's record follows on `mlir2-1208`).
+
+**Left.** The 31 rows above until M's run-port takes the result map (then `asm/port-results-at` is set and they are judged by
+the map). `Linalg/invalid#181`'s warning (D's reader diagnostics have no warning; E2's region builder would emit it).
+`MemRef/invalid#16` (`memref.transpose`'s canonical type, E1e's skipped `simplifyAffineExpr`, and M's terminator check before
+the nested op's verifier). `LLVMIR/invalid#116` (`llvm.data_layout`'s descriptor, E1e's left). Of the other not-ported rows:
+`IR/invalid-properties` (5, the properties' `setFromAttr` messages, D's), `IR/invalid-file-metadata` (5, the file metadata
+resources, the reader's), `IR/test-branch-types-compatible` (3, the test dialect's RegionBranchOpInterface),
+`IR/test-verification-order` (3, remarks), `IR/traits` #76, #78 (the test types' and attributes' traits), `IR/invalid-func-op`
+#8, #9 and `nvvm.mlir#1`, `rocdl.mlir#21` (dialect attribute verifiers on ops), `tbaa-invalid#2`, `IR/dynamic#16`,
+`pm_event_invalid` (2, nvvm's).
+
 ## 23.1.7 against the pin
 
 None found. The VM's LLVM 23.1.7 (`/usr/lib/llvm23`) has no MLIR (no `mlir-opt`, no headers, no library), so no oracle run was
@@ -618,4 +764,8 @@ written from memory was corrected to the pin: `MaskOp::print` prints the block's
 `getMaskableOp`'s, which needs two). E1b the same: none found, every port read from the pinned sources; the messages of its error cases are
 the pinned tests' `expected-error` texts. E1d the same: every verifier read from the pin; the cases' messages are the
 pinned tests' `expected-error` texts, or, where the pin has no invalid test (DECISION 633-E1-16), the C++'s `emitOpError` text. E1e
-the same: every verifier read from the pin by E1 and its six sub-agents; no case's message comes from 23.1.7.
+the same: every verifier read from the pin by E1 and its six sub-agents; no case's message comes from 23.1.7. E1f the same:
+none found; every check and port read from the pinned sources (TypeParser.cpp, AttributeParser.cpp, BuiltinTypes.cpp,
+BuiltinAttributes.cpp, AttrOrTypeDefGen.cpp, LLVMTypes.cpp, LLVMAttrs.cpp, SymbolTable.cpp, ControlFlowInterfaces.cpp, SCF.cpp,
+LLVMDialect.cpp, IndexOps.cpp and the test dialect's); the cases' messages are the pinned tests' `expected-error` and
+`expected-note` texts.
