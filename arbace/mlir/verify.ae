@@ -225,10 +225,29 @@
 
 (defn- fn-parts [c t] (let [t (canon c t)] (if (and (seq? t) (= 'fn (first t))) [(vec (second t)) (vec (nth t 2))] [[] []])))
 
-(defn- shaped? [t] (and (seq? t) (contains? '#{vector tensor memref} (first t))))
-(defn- element-type-or-self [t] (if (shaped? t) (nth t 2) t))
-(defn- ranked? [t] (and (shaped? t) (vector? (second t))))
-(defn- shape [t] (mapv #(if (vector? %) (first %) %) (second t)))
+(def ^:private shaped-dialect-types
+  "The dialect types whose definition lists ShapedTypeInterface at the pin, [dialect mnemonic]: their shape and element type
+  are their parameters `shape` and `elementType`, their hasRank true (EmitCTypes.td:39, XeGPUTypes.td:54 and :187, X86.td:701,
+  test/lib's TestTypeDefs.td:453 and :474)."
+  #{["emitc" "array"] ["xegpu" "tensor_desc"] ["xegpu" "mem_desc"] ["x86" "amx.tile"] ["test" "test_tensor"] ["test" "test_memref"]})
+
+(defn- builtin-shaped? [t] (and (seq? t) (contains? '#{vector tensor memref} (first t))))
+(defn- dialect-shaped?
+  "A dialect type of ShapedTypeInterface the reader parsed: (dialect-type D M {:shape [...] :elementType T ...})."
+  [t]
+  (and (seq? t) (= 'dialect-type (first t)) (contains? shaped-dialect-types [(nth t 1 nil) (nth t 2 nil)])
+       (let [p (nth t 3 nil)] (and (map? p) (contains? p :shape) (contains? p :elementType)))))
+(defn- opaque-shaped?
+  "A dialect type of ShapedTypeInterface the reader keeps as text: its shape is not known."
+  [t]
+  (and (seq? t) (contains? '#{opaque-type dialect-type} (first t)) (not (dialect-shaped? t))
+       (let [d (nth t 1 nil) m (nth t 2 nil)]
+         (and (string? m) (contains? shaped-dialect-types [d (let [i (.indexOf ^String m "<")] (if (neg? i) m (subs m 0 i)))])))))
+;; mlir::ShapedType (dyn_cast<ShapedType>): the builtin vector, tensor and memref types and the dialect types above
+(defn- shaped? [t] (or (builtin-shaped? t) (dialect-shaped? t)))
+(defn- element-type-or-self [t] (cond (builtin-shaped? t) (nth t 2) (dialect-shaped? t) (:elementType (nth t 3)) :else t))
+(defn- ranked? [t] (or (and (builtin-shaped? t) (vector? (second t))) (dialect-shaped? t)))
+(defn- shape [t] (if (dialect-shaped? t) (vec (:shape (nth t 3))) (mapv #(if (vector? %) (first %) %) (second t))))
 (defn- scalable-vector? [t] (and (seq? t) (= 'vector (first t)) (boolean (some vector? (second t)))))
 (defn- tensor-encoding [t] (when (and (ranked? t) (= 'tensor (first t))) (nth t 3 nil)))
 
@@ -871,6 +890,14 @@
         has (fn [^String s] (.startsWith tn (str T s)))]
     (cond
       (has "SingleBlockImplicitTerminator") true
+      ;; a shaped type whose shape the forms do not give: the trait not judged, a refusal (never a pass, 633-M8)
+      (and (some has ["SameOperandsShape" "SameOperandsAndResultShape" "SameOperandsElementType"
+                      "SameOperandsAndResultElementType" "SameOperandsAndResultType" "SameOperandsAndResultRank"])
+           (some opaque-shaped? (concat (operand-types ir o) (result-types ir o))))
+      (do (refused! c {:refused :opaque-type :op (op-key-name ir o)
+                       :why (str (subs tn (count T)) ": a ShapedTypeInterface type the reader keeps opaque")}
+                    :verify)
+          true)
       (has "SingleBlock")
       (loop [[[i r] & more] (map-indexed vector (:regions x))]
         (if (nil? r) true
