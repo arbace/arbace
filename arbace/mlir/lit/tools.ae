@@ -494,6 +494,78 @@
         (res 1 "" (str "cp: can't stat '" (first as) "': No such file or directory\n"))
         (do (sh/write-file! (str dst) (sh/read-file (str src)) false) (ok))))))
 
+;; ---------------------------------------------------------------------------------------------
+;; cmp and llvm-strings (queue 633, P3: print-check's two tool refusals). Not in default-table, so no suite that refused them
+;; before gets a verdict it did not ask for: a suite names them in its :tools (test/mlir/print_check.ae).
+
+(defn tool-cmp
+  "cmp -s FILE1 FILE2 (POSIX cmp's silent mode, the only one the corpora use: Dialect/Builtin/Bytecode/builtin_fixed.mlir's RUN
+  line 3): exit 0 when the files' bytes are the same, 1 when they differ, 2 when one cannot be read (its message on stderr, as
+  GNU's and BusyBox's cmp print it even with -s). `-` is stdin. Any other option or form is refused."
+  [ctx args]
+  (let [as (vec (rest args))]
+    (when-not (and (= 3 (count as)) (= "-s" (first as))) (refuse (str "cmp " (str/join " " as))))
+    (let [rd (fn [f] (if (= f "-")
+                       (or (:stdin ctx) empty-bytes)
+                       (let [p (abs-path (:cwd ctx) f)] (when (.isFile (File. ^String p)) (sh/read-file p)))))
+          a (rd (as 1)) b (rd (as 2))]
+      (cond (nil? a) (res 2 "" (str "cmp: " (as 1) ": No such file or directory\n"))
+            (nil? b) (res 2 "" (str "cmp: " (as 2) ": No such file or directory\n"))
+            (java.util.Arrays/equals ^"[B" a ^"[B" b) (res 0)
+            :else (res 1)))))
+
+(defn tool-llvm-strings
+  "llvm-strings (llvm/tools/llvm-strings/llvm-strings.cpp at llvmorg-23.1.5, `strings` and main): each run of at least
+  --bytes (-n, default 4) characters that are isPrint (0x20 to 0x7e) or a tab, a line each, with --print-file-name (-f) the
+  file's name first (`{standard input}` for stdin) and with --radix (-t) o, d or x its offset (`%7o `, `%7u `, `%7x `); the
+  files given, else stdin; --all (-a) ignored as there; a file that cannot be read is named on stderr and skipped (exit 0).
+  --help and --version are refused."
+  [ctx args]
+  (let [bad (fn [m] {:exit 1 :stdout empty-bytes :stderr (utf8 (str (first args) ": error: " m "\n"))})
+        parse-n (fn [v] (let [n (try (Long/decode ^String v) (catch Exception _ nil))] (if (and n (pos? (long n))) n ::bad)))]
+    (loop [as (seq (rest args)) n 4 f? false radix "" files [] dashdash false]
+      (if-let [^String a (first as)]
+        (cond
+          (or dashdash (not (.startsWith a "-")) (= a "-")) (recur (next as) n f? radix (conj files a) dashdash)
+          (= a "--") (recur (next as) n f? radix files true)
+          (#{"-a" "--all"} a) (recur (next as) n f? radix files dashdash)
+          (#{"-f" "--print-file-name"} a) (recur (next as) n true radix files dashdash)
+          (or (#{"-n" "--bytes" "-t" "--radix"} a) (re-matches #"(--bytes=|--radix=|-n|-t).+" a))
+          (let [[k v more] (cond (#{"-n" "--bytes" "-t" "--radix"} a) [a (second as) (nnext as)]
+                                 (.startsWith a "--") [(subs a 0 (.indexOf a "=")) (subs a (inc (.indexOf a "="))) (next as)]
+                                 :else [(subs a 0 2) (subs a 2) (next as)])]
+            (cond (nil? v) (bad (str "argument to '" k "' is missing"))
+                  (#{"-n" "--bytes"} k) (let [m (parse-n v)]
+                                          (if (= m ::bad) (bad (str "expected a positive integer, but got '" v "'"))
+                                              (recur more m f? radix files dashdash)))
+                  (#{"" "o" "d" "x"} v) (recur more n f? v files dashdash)
+                  :else (bad "--radix value should be one of: '' (no offset), 'o' (octal), 'd' (decimal), 'x' (hexadecimal)")))
+          :else (refuse (str "llvm-strings' option " a)))
+        (let [out (java.io.ByteArrayOutputStream.) err (StringBuilder.)
+              emit (fn [^String nm ^bytes bs ^long off ^long len]
+                     (when (>= len (long n))
+                       (let [pre (str (when f? (str nm ": "))
+                                      (case radix "" "" "o" (format "%7o " off) "d" (format "%7d " off) "x" (format "%7x " off)))
+                             pb (->latin1 pre)]
+                         (.write out pb 0 (alength pb)) (.write out bs (int off) (int len)) (.write out 10))))]
+          (doseq [file (if (empty? files) ["-"] files)]
+            (let [^bytes bs (if (= file "-")
+                              (or (:stdin ctx) empty-bytes)
+                              (let [p (abs-path (:cwd ctx) file)] (when (.isFile (File. ^String p)) (sh/read-file p))))
+                  nm (if (= file "-") "{standard input}" file)]
+              (if (nil? bs)
+                (.append err (str file ": No such file or directory\n"))
+                (let [len (alength bs)]
+                  (loop [i 0 s -1]
+                    (if (< i len)
+                      (let [c (bit-and (long (aget bs i)) 0xff) p? (or (<= 0x20 c 0x7e) (= c 9))]
+                        (cond (and p? (neg? s)) (recur (inc i) i)
+                              p? (recur (inc i) s)
+                              (>= s 0) (do (emit nm bs s (- i s)) (recur (inc i) -1))
+                              :else (recur (inc i) s)))
+                      (when (>= s 0) (emit nm bs s (- len s)))))))))
+          {:exit 0 :stdout (.toByteArray out) :stderr (utf8 (str err))})))))
+
 (def default-table
   {"FileCheck" filecheck "not" tool-not "count" tool-count "split-file" tool-split-file "printf" tool-printf
    "echo" tool-echo "@echo" tool-echo "cat" tool-cat "sed" tool-sed "cp" tool-cp "python3" tool-python

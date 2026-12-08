@@ -34,7 +34,9 @@
   :inherent-split (a generic op's inherent attributes left in its dictionary), :block-names (no getAsmBlockNames),
   :unnamed-results (an op written without result names printed without them), :array-floats (a dense array's float
   elements as bare texts, printed quoted; test/mlir/controls-bytecode.edn's :printer-broken), :bytecode-input (mlir-opt
-  reads a .mlirbc input as text). Empty but in the controls."
+  reads a .mlirbc input as text); queue 633, P3: :bytecode-producer (-emit-bytecode-producer ignored: the writer's default
+  producer, which cmp -s and llvm-strings must see), :use-order (-mlir-print-value-users' uses in the text's order, not
+  the use lists' head-first order). Empty but in the controls."
   #{})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -475,12 +477,18 @@
         (doseq [[r nm] (f op) :when (< (long r) n)]
           (set-name! st [:r oid (long r)] nm ctr sc)
           (when (pos? (long r)) (.add groups (long r))))))
-    (when (pos? n)
-      (let [k [:r oid 0]]
-        (when-not (.containsKey ^HashMap (:ids st) k)
-          (.put ^HashMap (:ids st) k (Long/valueOf (aget ctr 0))) (aset ctr 0 (inc (aget ctr 0)))))
-      (when (> (.size groups) 1)
-        (.put ^IdentityHashMap (:groups st) op (vec (sort (distinct groups))))))))
+    (if (pos? n)
+      (do
+        (let [k [:r oid 0]]
+          (when-not (.containsKey ^HashMap (:ids st) k)
+            (.put ^HashMap (:ids st) k (Long/valueOf (aget ctr 0))) (aset ctr 0 (inc (aget ctr 0)))))
+        (when (> (.size groups) 1)
+          (.put ^IdentityHashMap (:groups st) op (vec (sort (distinct groups))))))
+      ;; -mlir-print-value-users (queue 633, P3): an operation with no result needs an id (operationIDs, from nextValueID)
+      (when (:value-users? st)
+        (let [k [:o oid]]
+          (when-not (.containsKey ^HashMap (:ids st) k)
+            (.put ^HashMap (:ids st) k (Long/valueOf (aget ctr 0))) (aset ctr 0 (inc (aget ctr 0)))))))))
 
 (defn- number-region!
   "SSANameState::numberValuesInRegion and numberValuesInBlock."
@@ -503,9 +511,9 @@
 
 (defn number-values
   "SSANameState's constructor over the top op (the regions on a stack, each from the counters its parent region left)."
-  [top {:keys [generic? unique-ids?]}]
+  [top {:keys [generic? unique-ids? value-users?]}]
   (let [st {:ids (HashMap.) :names (HashMap.) :groups (IdentityHashMap.) :ops (IdentityHashMap.) :blocks (IdentityHashMap.)
-            :block-names (IdentityHashMap.) :generic? generic?}
+            :block-names (IdentityHashMap.) :generic? generic? :value-users? value-users?}
         ctr (long-array 3)
         top-scope (new-scope nil)
         stack (ArrayList.)]
@@ -554,6 +562,10 @@
 
 (declare rename-op)
 
+(def ^:dynamic ^:private *renamed*
+  "rename's map from a renamed op or block to the one it was made from (an IdentityHashMap), for -mlir-print-value-users."
+  nil)
+
 (defn- rename-region
   "The region with its blocks named as SSANameState names them and every use renamed (`scopes` the enclosing regions'
   maps from a written name to its text)."
@@ -576,9 +588,11 @@
                                 :let [bid (id-of (:blocks st) blk)
                                       [_ _ args & ops] blk
                                       nm (when (pos? j) (symbol (.get ^IdentityHashMap (:block-names st) blk)))]]
-                            (apply list 'block nm
-                                   (vec (map-indexed (fn [i a] (assoc a 0 (symbol (str "%" (value-name st [:a bid i]))))) args))
-                                   (map #(rename-op st % scopes bnames comments) ops))))]
+                            (let [nb (apply list 'block nm
+                                            (vec (map-indexed (fn [i a] (assoc a 0 (symbol (str "%" (value-name st [:a bid i]))))) args))
+                                            (map #(rename-op st % scopes bnames comments) ops))]
+                              (when *renamed* (.put ^IdentityHashMap *renamed* nb blk))
+                              nb)))]
       ;; the label's comment (OperationPrinter::print(Block*)): the predecessors, by the terminators' successors
       (let [preds (HashMap.)]
         (doseq [blk new-blocks :let [t (last (drop 3 blk))] :when (op? t) s (:succ (op-opts t))]
@@ -617,7 +631,9 @@
         o (cond-> o
             (contains? o :succ) (update :succ (fn [ss] (mapv #(or (.get ^HashMap bnames %) %) ss)))
             (contains? o :regions) (update :regions (fn [rs] (mapv #(rename-region st % scopes comments) rs))))]
-    (rebuild op (result-defs st op) (mapv resolve (nth op 3)) o)))
+    (let [new (rebuild op (result-defs st op) (mapv resolve (nth op 3)) o)]
+      (when *renamed* (.put ^IdentityHashMap *renamed* new op))
+      new)))
 
 (defn- value-uses
   "The ops' parents and their results' uses, for the name hooks that need them (names/*parent-of*, names/*uses-of*):
@@ -650,9 +666,93 @@
      top ())
     [parents uses]))
 
+;; -mlir-print-value-users (queue 633, P3): the use lists and printUsersComment
+
+(defn- use-lists
+  "Every value's uses in MLIR's use-list order, as the parser makes them (IR/UseDefLists.h: IROperand::insertIntoCurrent puts
+  a new use at the head of its value's list; AsmParser/Parser.cpp): an op's operands become uses when the op is created,
+  after its regions are parsed (post-order), operand by operand; a block's arguments are defined at its header, an op's
+  results when it is created (OperationParser::addDefinition); a use of a value not yet defined is a use of its forward
+  reference's placeholder, whose uses replaceAllUsesWith moves to the value head first (so they end in their own order). A
+  name is the value it names in the innermost region that defines it, as value-uses resolves it. [results args]: op ->
+  {result-index [[user operand-index] ...]}, block -> {argument-index [...]}, each list head first (IdentityHashMaps)."
+  [top]
+  (let [res (IdentityHashMap.) args (IdentityHashMap.) ph-res (IdentityHashMap.) ph-args (IdentityHashMap.)
+        slot (fn ^ArrayList [^IdentityHashMap m obj idx create?]
+               (let [^HashMap h (or (.get m obj) (when create? (let [h (HashMap.)] (.put m obj h) h)))]
+                 (when h (or (.get h idx) (when create? (let [l (ArrayList.)] (.put h idx l) l))))))
+        define! (fn [[kind obj idx]]
+                  (let [l (slot (if (= kind :r) res args) obj idx true)
+                        ^ArrayList p (slot (if (= kind :r) ph-res ph-args) obj idx false)]
+                    (when p (doseq [u p] (.add ^ArrayList l 0 u)) (.clear p))))
+        use! (fn [[kind obj idx] u]
+               (let [l (or (slot (if (= kind :r) res args) obj idx false) (slot (if (= kind :r) ph-res ph-args) obj idx true))]
+                 ;; the negative control's :use-order: the uses in the text's order (a list's tail, not its head)
+                 (if (contains? *broken* :use-order) (.add ^ArrayList l u) (.add ^ArrayList l 0 u))))]
+    ((fn walk [op scopes]
+       (doseq [r (op-regions op)]
+         (let [defs (HashMap.)]
+           (doseq [blk (rest r) [i a] (map-indexed vector (nth blk 2))] (.put defs [(name (first a)) 0] [:a blk (Long/valueOf (long i))]))
+           (doseq [blk (rest r) o (drop 3 blk)]
+             (let [start (atom 0)]
+               (doseq [[base cnt] (result-groups (nth o 1))]
+                 (dotimes [k cnt] (.put defs [base k] [:r o (Long/valueOf (+ (long @start) k))]))
+                 (swap! start + (long cnt)))))
+           (let [scopes (cons defs scopes)]
+             (doseq [blk (rest r)]
+               (dotimes [i (count (nth blk 2))] (define! [:a blk (Long/valueOf i)]))
+               (doseq [o (drop 3 blk)] (walk o scopes))))))
+       (doseq [[i v] (map-indexed vector (nth op 3)) :when (symbol? v)]
+         (when-let [ref (some #(.get ^HashMap % (use-key v)) scopes)] (use! ref [op i])))
+       (dotimes [k (num-results op)] (define! [:r op (Long/valueOf k)])))
+     top ())
+    [res args]))
+
+(defn- users-comments
+  "printUsersComment of every op and block of the original `top`, keyed by its renamed form (`renamed`, new -> original):
+  [ops blocks], ops the text after an op (` // id: %N`, ` // unused`, ` // user: ...`, ` // users: (...), (...)`), blocks
+  the lines `// %arg0 is used by ...` (IR/AsmPrinter.cpp: OperationPrinter::printUsersComment, printValueUsers,
+  printUserIDs; SSANameState::printOperationID)."
+  [st top ^IdentityHashMap renamed]
+  (let [[^IdentityHashMap res ^IdentityHashMap args] (use-lists top)
+        users (fn [^IdentityHashMap m obj idx] (let [^HashMap h (.get m obj) l (when h (.get h (Long/valueOf (long idx))))] (if l (mapv first l) [])))
+        op-id (fn [op] (let [oid (.get ^IdentityHashMap (:ops st) op)
+                             v (when oid (.get ^HashMap (:ids st) [:o oid]))]
+                         (if v (str "%" v) "<<UNKNOWN OPERATION>>")))
+        user-ids (fn [u] (let [n (num-results u)] (if (zero? n) (op-id u) (str/join ", " (map #(result-text st u %) (range n))))))
+        value-users (fn [us] (if (empty? us)
+                               "unused"
+                               (let [seen (java.util.IdentityHashMap.) sb (StringBuilder.)]
+                                 (doseq [[i u] (map-indexed vector us) :when (nil? (.put seen u true))]
+                                   (when (pos? (long i)) (.append sb ", "))
+                                   (.append sb ^String (user-ids u)))
+                                 (.toString sb))))
+        op-comment (fn [op]
+                     (let [n (num-results op) per (mapv #(users res op %) (range n))]
+                       (cond
+                         (and (zero? n) (seq (nth op 3))) (str " // id: " (op-id op))
+                         (and (pos? n) (every? empty? per)) " // unused"
+                         (pos? n)
+                         (let [distinct-users (let [seen (java.util.IdentityHashMap.)] (filterv #(nil? (.put seen % true)) (apply concat per)))
+                               in-results (reduce + 0 (map num-results distinct-users))
+                               one? (and (<= in-results 1) (<= (count distinct-users) 1) (= n 1))]
+                           (str " // " (if one? "user" "users") ": "
+                                (str/join ", " (map #(if (> n 1) (str "(" (value-users %) ")") (value-users %)) per))))
+                         :else nil)))
+        ops (IdentityHashMap.) blocks (IdentityHashMap.)]
+    (doseq [[nw orig] renamed]
+      (if (= 'block (first orig))
+        (let [bid (.get ^IdentityHashMap (:blocks st) orig)]
+          (.put blocks nw (vec (for [i (range (count (nth orig 2)))
+                                     :let [us (users args orig i)]]
+                                 (str "// %" (value-name st [:a bid i]) (if (empty? us) " is unused" (str " is used by " (value-users us))))))))
+        (when-let [c (op-comment orig)] (.put ops nw c))))
+    [ops blocks]))
+
 (defn rename
-  "The top op with its values and blocks named as SSANameState names them: [op comments], `comments` the labels'
-  predecessor comments by block (an IdentityHashMap)."
+  "The top op with its values and blocks named as SSANameState names them: [op comments users], `comments` the labels'
+  predecessor comments by block (an IdentityHashMap), `users` nil or, with :value-users? (-mlir-print-value-users), [ops
+  blocks], users-comments' maps by the renamed forms."
   [top opts]
   (let [defs (HashMap.)
         _ ((fn walk [op] (doseq [[base _] (result-groups (nth op 1))] (.put defs base op))
@@ -664,8 +764,10 @@
                      names/*uses-of* (fn [op r] (let [^HashMap m (.get uses op)]
                                                   (if m (vec (or (.get m (Long/valueOf (long r))) [])) [])))]
              (number-values top opts))
-        comments (IdentityHashMap.)]
-    [(rename-op st top () (HashMap.) comments) comments]))
+        comments (IdentityHashMap.)
+        renamed (when (:value-users? opts) (IdentityHashMap.))
+        new-top (binding [*renamed* renamed] (rename-op st top () (HashMap.) comments))]
+    [new-top comments (when renamed (users-comments st top renamed))]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; AliasInitializer (AsmPrinter.cpp:612-1330)
@@ -1156,7 +1258,7 @@
   aliases that cannot be deferred, the op, a newline, the deferred aliases. `opts` {:generic? :local-scope? :unique-ids?}."
   ^String [top opts]
   (let [generic? (:generic? opts)
-        [top comments] (rename top opts)
+        [top comments [user-ops user-blocks]] (rename top opts)
         flags (apply str (repeat (count-ops top) (if generic? \g \i)))
         as (alias-state)
         _ (when-not (:local-scope? opts)
@@ -1186,6 +1288,8 @@
     (.put ps :elide (:elide-elements opts))
     (.put ps :resources (java.util.LinkedHashSet.))
     (binding [pr/*print-hook* (print-hook ps)
+              asm/*op-comment* (when user-ops (fn [op] (.get ^IdentityHashMap user-ops op)))
+              asm/*block-comments* (when user-blocks (fn [blk] (.get ^IdentityHashMap user-blocks blk)))
               af/*built-print* built-expr-printer
               pr/*mlir-opt* true
               pr/*skip-regions* (boolean (:skip-regions? opts))
@@ -1255,7 +1359,7 @@
   [opts]
   (cond-> {}
     (:bc-version opts) (assoc :version (:bc-version opts))
-    (:bc-producer opts) (assoc :producer (:bc-producer opts))
+    (and (:bc-producer opts) (not (contains? *broken* :bytecode-producer))) (assoc :producer (:bc-producer opts))
     (:elide-resource-data opts) (assoc :elide-resource-data true)))
 
 (defn- write-section
@@ -1287,6 +1391,8 @@
    "-verify-each" :verify-each "--verify-each" :verify-each
    "-mlir-print-skip-regions" :skip-regions? "--mlir-print-skip-regions" :skip-regions?
    "-mlir-pretty-debuginfo" :pretty-debuginfo? "--mlir-pretty-debuginfo" :pretty-debuginfo?
+   ;; queue 633, P3: printUsersComment (OpPrintingFlags::printValueUsers)
+   "-mlir-print-value-users" :value-users? "--mlir-print-value-users" :value-users?
    ;; P2 (queue 633): the bytecode writer's (L's arbace.repr.mlir.bytecode/write-bc)
    "-emit-bytecode" :emit-bytecode "--emit-bytecode" :emit-bytecode
    "-elide-resource-data-from-bytecode" :elide-resource-data "--elide-resource-data-from-bytecode" :elide-resource-data})
