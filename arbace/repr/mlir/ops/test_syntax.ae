@@ -324,6 +324,108 @@
   (a/print-string q nm))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; test.pretty_printed_region: parseGenericOperationAfterOpName and parseCustomOperationName
+
+(defn parse-generic-operation-after-op-name
+  ";; mlir/lib/AsmParser/Parser.cpp: OperationParser::parseGenericOperationAfterOpName (CustomOpAsmParser's), the operands
+  given (parsedOperandUseInfo; nil: `(` the operand list `)` read): the successors, `<` the properties `>`, `(` the regions
+  `)`, the attribute dictionary and `:` the function type, into the state, the operands resolved with its inputs."
+  [p state operands]
+  (let [operands (or operands
+                     (do (when-not (l/consume-if! p :lparen) (l/fail! p "expected '(' to start operand list"))
+                         (let [xs (if (l/is? p :percent) (a/parse-operand-list p) [])]
+                           (when-not (l/consume-if! p :rparen) (l/fail! p "expected ')' to end operand list"))
+                           xs)))]
+    ;; Parse the successor list.
+    (when (l/is? p :lsquare)
+      ;; Check if the operation is not a known terminator.
+      (let [nm (a/state-name state)]
+        (when-not (or (nil? (a/op-def nm)) (a/op-has-trait? nm "::mlir::OpTrait::IsTerminator"))
+          (l/fail! p "successors in non-terminator")))
+      (a/add-successors! state (a/parse-comma-separated-list p :square #(a/parse-successor p))))
+    ;; Parse the properties.
+    (when (l/consume-if! p :less)
+      (let [props (a/parse-attribute p)]
+        (when-not (l/consume-if! p :greater) (l/fail! p "expected '>' to close properties"))
+        (doseq [[k v] props] (a/set-property! state k v))))
+    ;; Parse the region list.
+    (when (l/consume-if! p :lparen)
+      (loop []
+        (a/add-region! state (a/parse-region p []))
+        (when (l/consume-if! p :comma) (recur)))
+      (when-not (l/consume-if! p :rparen) (l/fail! p "expected ')' to end region list")))
+    ;; Parse the attributes.
+    (when (l/is? p :lbrace) (a/add-attributes! state (a/parse-optional-attr-dict p)))
+    ;; Parse the operation type.
+    (when-not (l/consume-if! p :colon) (l/fail! p "expected ':' followed by operation type"))
+    (let [type-loc (a/get-current-location p)
+          t (a/parse-type p)]
+      (when-not (c/fn-type? t) (l/fail! p "expected function type" type-loc))
+      (a/add-types! state (c/fn-results t))
+      ;; Check that we have the right number of types for the operands.
+      (let [n (count operands) m (count (c/fn-inputs t))]
+        (when-not (= n m) (l/fail! p (str "expected " n " operand type" (if (= n 1) "" "s") " but had " m) type-loc)))
+      ;; Resolve all of the operands.
+      (a/resolve-operands p operands (vec (c/fn-inputs t)) type-loc state))))
+
+(defn- pretty-printed-region-parse
+  ;; mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp: PrettyPrintedRegionOp::parse
+  ;; Without a location specifier the C++ takes the operands' position (getEncodedSourceLoc), which the forms do not hold:
+  ;; the built values and ops then have no location (unknown; DECISION 633-P1).
+  [p state]
+  (let [loc (a/get-current-location p)
+        ;; Parse the operands.
+        operands (a/parse-operand-list p)]
+    ;; Check if we are parsing the pretty-printed version
+    ;;  test.pretty_printed_region start <inner-op> end : <functional-type>
+    ;; Else fallback to parsing the "non pretty-printed" version.
+    (if-not (a/parse-optional-keyword p "start")
+      (parse-generic-operation-after-op-name p state operands)
+      (let [inner-op-name (parse-custom-operation-name p)
+            _ (a/parse-keyword p "end")
+            _ (a/parse-colon p)
+            t-loc (a/get-current-location p)
+            op-fntype (a/parse-type p)
+            _ (when-not (c/fn-type? op-fntype) (c/emit-error! p t-loc "invalid kind of type specified"))
+            ;; If location of the op is explicitly provided, then use it; Else use the parser's current location.
+            op-loc (a/parse-optional-location-specifier p)]
+        ;; Derive the SSA-values for op's operands.
+        (a/resolve-operands p operands (vec (c/fn-inputs op-fntype)) loc state)
+        ;; Create a basic-block inside op's region, and insert an "inner-op" operation in it. Just for testing purposes, we can
+        ;; assume that inner op is a binary op with result and operand types all same as the test-op's first operand.
+        (let [inner-op-type (first (c/fn-inputs op-fntype))
+              g (b/namer p)
+              lhs (b/fresh-arg! g)
+              rhs (b/fresh-arg! g)
+              res (b/fresh-value! g)
+              with-loc (fn [op] (if op-loc (with-meta (apply list (concat op [:loc op-loc])) (meta op)) op))
+              inner (with-loc (b/build-op! p inner-op-name [[lhs inner-op-type] [rhs inner-op-type]] [] [res] [inner-op-type]))
+              ;; Insert a return statement in the block returning the inner-op's result.
+              ret (with-loc (b/build-op! p "test.return" [[res inner-op-type]] [] [] []))
+              arg (fn [v] (if op-loc [v inner-op-type op-loc] [v inner-op-type]))]
+          (a/add-region! state (list 'region (b/new-block [(arg lhs) (arg rhs)] [inner ret])))
+          ;; Populate the op operation-state with result-type and location.
+          (a/add-types! state (c/fn-results op-fntype))
+          (when op-loc (a/set-location! state op-loc)))))))
+
+(defn- pretty-printed-region-print
+  ;; mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp: PrettyPrintedRegionOp::print
+  [q op]
+  (a/print-string q " ")
+  (a/print-operands q (a/op-operands op))
+  (let [r (region-of op)
+        inner (first (drop 3 (second r)))]
+    ;; Assuming that region has a single non-terminator inner-op, if the inner-op meets some criteria (which in this case is
+    ;; a simple one based on the name of inner-op), then we can print the entire region in a succinct way.
+    (if (= "test.special.op" (a/op-name inner))
+      (a/print-string q " start test.special.op end")
+      (do (a/print-string q " (")
+          (a/print-region q r)
+          (a/print-string q ")"))))
+  (a/print-string q " : ")
+  (a/print-functional-type q op))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the parser API's test ops: test.parse_integer_literal, test.parse_wrapped_keyword, test.parse_b64
 
 (defn- parse-integer-literal-parse
@@ -409,3 +511,8 @@
                 {:parse (fn [p _state] (a/parse-keyword p "custom_format_fallback"))
                  :print (fn [q _op] (a/print-string q " custom_format_fallback"))})
 (a/register-op! "test.dialect_custom_printer.with.dot" {:parse (fn [_p _state] nil)})
+(a/register-op! "test.pretty_printed_region" {:parse pretty-printed-region-parse :print pretty-printed-region-print})
+;; mlir/test/lib/Dialect/Test/TestOps.td: AsmBlockNameOp::getAsmBlockNames ("foo" + count over the region's blocks), as data:
+;; (fn [op] -> [[block-index name] ...]) of its one region (the printer's to honor: SSANameState's setBlockNameFn)
+(a/register-op! "test.block_names"
+                {:asm-block-names (fn [op] (vec (map-indexed (fn [i _] [i (str "foo" i)]) (rest (first (a/op-regions op))))))})
