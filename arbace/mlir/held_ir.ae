@@ -1,0 +1,133 @@
+(ns arbace.mlir.held-ir
+  "The IR mlir-opt holds when it prints a section with no pass (MlirOptMain.cpp's performActions: parseSourceFile, then the
+  verifier), from the reader's forms (queue 633, E1i; doc/mlir/OPS-E1.md, \"E1i\"). The reader keeps what the text says; three
+  stages between the text and mlir-opt's IR change what is printed, each modelled where MLIR has it, by the ports that model it:
+  - the parse's resolution (OperationParser's, track M's arbace.mlir.verify/build): a parse error such as finalize's `use of
+    undeclared SSA value name` for a forward reference no op defines, and the parse-time checks of the ODS half (track K's),
+    reject the section;
+  - the ops' creation (Operation::create's setAttrs): an inherent attribute reaches the generated setInherentAttr, a
+    dyn_cast_or_null to its property's storage class (OpDefinitionsGen.cpp's genPropertiesSupport), and a value of another
+    class is dropped: the op holds no such attribute (track K's arbace.mlir.verify-ods/stored?, the rule its with-storage
+    applies before verifyInvariants);
+  - the verifier's side effects on the ops (arbace.repr.mlir.asm's register-verify-effect!, verified-forms): the YAML named ops'
+    getIndexingMaps memoizes `linalg.memoized_indexing_maps` (arbace.repr.mlir.ops.verify-linalg).
+  The oracle's judges print `held`'s forms (arbace.mlir.oracle-canonical/our-print). *off* turns a stage off, the judges'
+  controls (:kind :model-off): the gap restored, the case must then fail."
+  (:require [arbace.mlir.verify :as v]
+            [arbace.mlir.verify-ods :as vo]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.ops.verify-linalg]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *off*
+  "The stages and models turned off (the judges' controls): :resolve (no parse resolution), :inherent-kind (no setInherentAttr
+  drop), :verify-effects (no verifier side effect), :default-dialect-foreach (the reader's and printer's old default dialect
+  of transform.foreach's region, `transform`, restored: asm/*default-dialects*)."
+  #{})
+
+(def models #{:resolve :inherent-kind :verify-effects :default-dialect-foreach})
+
+(defn call-with-off
+  "(f) with the models `ks` turned off (a keyword or a collection of them; an unknown one throws)."
+  [ks f]
+  (let [ks (set (if (keyword? ks) [ks] ks))]
+    (when-let [u (seq (remove models ks))] (throw (ex-info (str "arbace.mlir.held-ir: no model " (first u)) {:models ks})))
+    (binding [*off* ks
+              asm/*default-dialects* (if (ks :default-dialect-foreach)
+                                       (assoc asm/*default-dialects* "transform.foreach" "transform")
+                                       asm/*default-dialects*)]
+      (f))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the parse's resolution
+
+(defn- m-opts [flags]
+  {:allow-unregistered (contains? flags "allow-unregistered-dialect")
+   :no-implicit-module (contains? flags "no-implicit-module")})
+
+(defn resolve-error
+  "The parse's resolution of the section's forms (track M's arbace.mlir.verify/build: TopLevelOperationParser's resolution of
+  every use and finalize; the ODS half's parse-time checks), with the parse flags `flags` (a set of the oracle's flag names):
+  nil when it resolves, else its first error {:line :col :msg} (the line and column in `text`, the section). A failure of the
+  port that is not a parse error gives nil (no verdict: the section printed as read)."
+  [^String text forms flags]
+  (let [c (v/context "<section>" text 0 text forms (m-opts flags))]
+    (try (v/build c forms) nil
+         (catch arbace.lang.ExceptionInfo e
+           (when (:arbace.mlir.verify/fatal (ex-data e))
+             (when-let [d (first (filter #(= :error (:severity %)) (:diags c)))]
+               {:line (:line d) :col (:col d) :msg (:message d)})))
+         (catch Throwable _ nil))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the ops' creation: setInherentAttr's dyn_cast_or_null
+
+(defn- has-alias? [x] (some #(and (seq? %) (contains? '#{type-alias attr-alias} (first %))) (tree-seq coll? seq x)))
+
+(defn- unalias
+  "`x` with its alias uses replaced by their definitions (`aliases` arbace.mlir.verify-ods/section-aliases'), ::unresolved when
+  one has none."
+  [x aliases ^long depth]
+  (cond
+    (> depth 64) ::unresolved
+    (and (seq? x) (contains? '#{type-alias attr-alias} (first x)))
+    (let [k [(if (= 'type-alias (first x)) :type :attr) (second x)]]
+      (if (contains? aliases k) (unalias (get aliases k) aliases (inc depth)) ::unresolved))
+    (or (seq? x) (vector? x) (map? x))
+    (let [ys (map #(unalias % aliases depth) (if (map? x) (mapcat identity x) x))]
+      (cond (some #(= ::unresolved %) ys) ::unresolved
+            (map? x) (apply hash-map ys)
+            (vector? x) (vec ys)
+            :else (apply list ys)))
+    :else x))
+
+(defn created-op
+  "The op form as Operation::create leaves it: the inherent attributes whose value setInherentAttr's dyn_cast_or_null rejects
+  removed (vo/stored? false: a class the table does not know, or an alias without a definition, kept). Which dictionary, as
+  track K's with-storage has it: a custom op's properties (its attr-dict's inherent attributes, asm/state->op's split; its
+  format's own attributes are of their class by construction), a generic op's attribute dictionary when it has no `<{...}>`
+  (a generic op's `<{...}>` goes through setPropertiesFromAttr, which fails the parse on such a value instead: left as written)."
+  [op aliases]
+  (let [def (asm/op-def (asm/op-name op))
+        o (apply hash-map (drop 4 op))
+        k (cond (nil? def) nil
+                (= :custom (:mlir/form (meta op))) :props
+                (and (not (contains? o :props)) (map? (:attrs o))) :attrs
+                :else nil)
+        m (when k (get o k))]
+    (if-not (map? m)
+      op
+      (let [drop (set (for [a (:attributes def)
+                            :let [kk (b/key-form (:name a))]
+                            :when (contains? m kk)
+                            :let [x (get m kk)
+                                  x (if (has-alias? x) (unalias x aliases 0) x)]
+                            :when (and (not= ::unresolved x) (false? (vo/stored? (asm/constraint (:constraint a)) x)))]
+                        kk))]
+        (if (empty? drop)
+          op
+          (let [m2 (with-meta (into {} (remove (fn [[x _]] (drop x)) m)) (meta m))
+                kvs (mapcat (fn [[kk vv]] [kk (if (= kk k) m2 vv)]) (partition 2 (drop 4 op)))]
+            (with-meta (apply list (concat (take 4 op) kvs)) (meta op))))))))
+
+(defn created-forms
+  "The section's forms with every op as created (created-op)."
+  [forms]
+  (let [aliases (delay (try (vo/section-aliases forms) (catch Exception _ {})))]
+    (asm/map-ops #(created-op % @aliases) forms)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the whole
+
+(defn held
+  "The section's reader forms as mlir-opt holds them after its parse and verifier: {:forms FORMS}, or {:error {:line :col
+  :msg}} when the parse's resolution rejects the section. `text` the section's text (the forms' positions are in it),
+  `flags` the case's parse flags (a set of names: allow-unregistered-dialect, no-implicit-module)."
+  [^String text forms flags]
+  (if-let [e (when-not (*off* :resolve) (resolve-error text forms flags))]
+    {:error e}
+    {:forms (cond->> forms
+              (not (*off* :inherent-kind)) created-forms
+              (not (*off* :verify-effects)) asm/verified-forms)}))

@@ -149,15 +149,22 @@
 (def ^:private default-dialect-table
   "OpAsmOpInterface::getDefaultDialect of the ops whose declarative format leaves it to C++ (extraClassDeclaration):
   mlir/include/mlir/IR/BuiltinOps.td ModuleOp; Async/IR/AsyncOps.td FuncOp; EmitC/IR/EmitC.td ForOp, FuncOp, IfOp,
-  SwitchOp, DoOp; Shape/IR/ShapeOps.td FunctionLibraryOp, FuncOp; Transform's WithPDLPatternsOp, ForeachOp, SequenceOp;
-  lib/Dialect/PDL/IR/PDL.cpp PatternOp, RewriteOp."
+  SwitchOp, DoOp; Shape/IR/ShapeOps.td FunctionLibraryOp, FuncOp; Transform's WithPDLPatternsOp, SequenceOp;
+  lib/Dialect/PDL/IR/PDL.cpp PatternOp, RewriteOp. Each declares OpAsmOpInterface; ForeachOp (TransformOps.td:624-630)
+  has a static getDefaultDialect but not the interface, so its region has none (queue 633, E1i: the oracle record's
+  multisize-tiling-full.mlir #0 and #1 print `transform.split_handle` in full there)."
   {"builtin.module" "builtin" "async.func" "async" "emitc.for" "emitc" "emitc.func" "emitc" "emitc.if" "emitc"
    "emitc.switch" "emitc" "emitc.do" "emitc" "shape.function_library" "shape" "shape.func" "shape"
-   "transform.with_pdl_patterns" "transform" "transform.foreach" "transform" "transform.sequence" "transform"
+   "transform.with_pdl_patterns" "transform" "transform.sequence" "transform"
    "pdl.pattern" "pdl" "pdl.rewrite" "pdl" "func.func" "func"})
 
+(def ^:dynamic *default-dialects*
+  "Default dialects that win over the registry's and the table's, {op-name dialect} (nil: none): the oracle judges' control
+  that restores the table's old `transform.foreach` entry (queue 633, E1i), which must then fail."
+  nil)
+
 (defn default-dialect-of "The default dialect an op's regions see (\"\" when it has none)." ^String [name]
-  (or (:default-dialect (op-entry name)) (get default-dialect-table name) ""))
+  (or (get *default-dialects* name) (:default-dialect (op-entry name)) (get default-dialect-table name) ""))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the custom operation's frame (on the parser state's op-frames stack): [name name-loc item-start depth empties], empties
@@ -1590,3 +1597,47 @@
           (region [r]
             (apply list 'region (map-indexed (fn [j [h n args & ops]] (apply list h (if (zero? j) nil n) args (map op ops))) (rest r))))]
     (mapv op forms)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verifier's side effects on the IR (queue 633, E1i): what an op's verification changes in the op, which mlir-opt then
+;; prints. Each registration (op name -> f, (f op) the op as its verifier leaves it) is a port's; verified-forms applies them
+;; to a section's forms, every op in every region, as OperationVerifier's walk reaches each op of IR that verifies.
+
+(defonce ^{:doc "The verifier's side effects by op name: (f op) -> the op as its verification leaves it."} verify-effects
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register-verify-effect!
+  "Registers (f op) -> op, the change the verification of an op named `nm` makes to it (f nil removes it): e.g. the YAML named
+  ops' getIndexingMaps, which verifyStructuredOpInterface calls, memoizing `linalg.memoized_indexing_maps` on the op."
+  [^String nm f]
+  (if f (.put ^java.util.concurrent.ConcurrentHashMap verify-effects nm f) (.remove ^java.util.concurrent.ConcurrentHashMap verify-effects nm))
+  nil)
+
+(defn map-ops
+  "The section's forms with (f op) in each op's place, in every region and block, an op's regions first (post-order); the
+  forms' metadata kept (positions, written forms)."
+  [f forms]
+  (letfn [(keep-meta [new old] (if (instance? arbace.lang.IObj new) (with-meta new (meta old)) new))
+          (op [x]
+            (if-not (and (seq? x) (= 'op (first x)))
+              x
+              (let [v (vec x) i (.indexOf ^java.util.List v :regions)
+                    x2 (if (neg? i) x (keep-meta (apply list (assoc v (inc i) (keep-meta (mapv region (nth v (inc i))) (nth v (inc i))))) x))]
+                (keep-meta (f x2) x2))))
+          (region [r]
+            (if-not (and (seq? r) (= 'region (first r)))
+              r
+              (keep-meta (apply list 'region (map block (rest r))) r)))
+          (block [b]
+            (if-not (and (seq? b) (= 'block (first b)))
+              b
+              (let [[h n args & ops] b] (keep-meta (apply list h n args (map op ops)) b))))]
+    (keep-meta (mapv op forms) forms)))
+
+(defn verified-forms
+  "The section's forms as mlir-opt holds them once its verifier has run on them: each op with a registered verify effect replaced
+  by the effect's result (map-ops)."
+  [forms]
+  (if (.isEmpty ^java.util.concurrent.ConcurrentHashMap verify-effects)
+    forms
+    (map-ops (fn [x] (if-let [f (.get ^java.util.concurrent.ConcurrentHashMap verify-effects (op-name x))] (f x) x)) forms)))
