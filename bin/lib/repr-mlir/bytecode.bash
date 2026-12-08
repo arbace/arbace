@@ -10,6 +10,8 @@
 #   bin/repr-mlir bytecode roundtrip [--record] [FILE...]   each .mlirbc of the pin's mlir/test (default all 34) read, written back
 #                                               byte for byte, its generic print read again to the same forms and that text written
 #                                               to the same bytes; the controls of kinds bytes, print and version
+#   bin/repr-mlir bytecode td [--record]           mlir/bytecode-builtin.edn regenerated from the pin's BuiltinDialectBytecode.td
+#                                               and compared byte for byte, with its negative control (--record writes it)
 #   bin/repr-mlir bytecode check [--record] [--version N] [--only REGEX] [runs] [samples] [bytecode-tests] [core-tier]
 #                                               (default runs samples bytecode-tests; --only: the text corpora's sections whose
 #                                               ID it finds, those rows alone recorded)
@@ -28,6 +30,21 @@ export ARBACE_ROOT=$root
 bc_tool() { arbace_tool -m arbace.repr.mlir.bytecode "$@" --mlir "$mlir_dir" --threads "$bc_threads"; }
 case $bc_verb in
   read|write) bc_tool "$bc_verb" "$@" ;;
+  td)
+    # mlir/bytecode-builtin.edn regenerated from the pin's BuiltinDialectBytecode.td and compared byte for byte (--record
+    # writes it), with its negative control: a copy with one code changed must not pass
+    bc_td() { arbace_tool -m arbace.repr.mlir.bytecode-td "$@"; }
+    if [ "${1:-}" = --record ]; then
+      bc_td table "$mlir_dir/include" "$root/mlir/bytecode-builtin.edn"
+    else
+      bc_td check "$mlir_dir/include" "$root/mlir/bytecode-builtin.edn" || exit 1
+      mkdir -p "$root/.tmp/repr-mlir/bytecode"
+      sed '0,/:index 1 /s//:index 9 /' "$root/mlir/bytecode-builtin.edn" > "$root/.tmp/repr-mlir/bytecode/td-control.edn"
+      if bc_td check "$mlir_dir/include" "$root/.tmp/repr-mlir/bytecode/td-control.edn" >/dev/null; then
+        echo "FAIL: control: the table checked against a copy with one code changed passes"; exit 1
+      fi
+      echo "control: the table against a copy with one code changed fails, as it must"
+    fi ;;
   roundtrip) [ -d "$mlir_dir/test" ] || { echo "repr-mlir bytecode: $mlir_dir/test missing" >&2; exit 1; }
              bc_tool roundtrip "$@" ;;
   check)

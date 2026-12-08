@@ -605,7 +605,9 @@ mlir-linalg-named-check: ## the table generated again and compared byte for byte
 	bin/repr-mlir linalg-named check
 
 ## MLIR's bytecode (ML7, doc/mlir/BYTECODE.md; bin/repr-mlir bytecode)
-.PHONY: mlir-bytecode-roundtrip mlir-bytecode-check mlir-bytecode-core mlir-bytecode-record
+.PHONY: mlir-bytecode-roundtrip mlir-bytecode-check mlir-bytecode-core mlir-bytecode-record mlir-bytecode-td
+mlir-bytecode-td: ## mlir/bytecode-builtin.edn regenerated from the pin's BuiltinDialectBytecode.td and compared byte for byte, with its negative control (bin/repr-mlir bytecode td)
+	bin/repr-mlir bytecode td
 mlir-bytecode-roundtrip: ## the 34 .mlirbc of the pin read, written back byte for byte, their generic print read again to the same forms, against test/mlir/bytecode-results.edn, its classes and controls (bin/repr-mlir bytecode roundtrip)
 	bin/repr-mlir bytecode roundtrip
 mlir-bytecode-check: ## the RUN lines of test/Bytecode and Dialect/Builtin/Bytecode simulated with FileCheck's verdicts, and the samples' and those tests' sections written to bytecode and read back (bin/repr-mlir bytecode check)
