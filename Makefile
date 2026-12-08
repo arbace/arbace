@@ -804,6 +804,14 @@ mlir-m2g-check: ## m2g's case table go/arbace/mliri/m2gcases.ae made again from 
 	bin/repr-mlir eval m2g check
 mlir-m2g-gen: ## m2g's case table made from mliri's sources and written into go/arbace/mliri/m2gcases.ae (bin/repr-mlir eval m2g gen)
 	bin/repr-mlir eval m2g gen
+
+.PHONY: mlir-print mlir-bytecode-versions mlir-essential
+mlir-print: ## one file of MLIR forms printed back to MLIR, FILE=PATH.ae OUT=PATH (--full: the original byte for byte; bin/repr-mlir print --full FILE -o OUT)
+	bin/repr-mlir print --full $(FILE) -o $(OUT)
+mlir-bytecode-versions: ## the samples' and Bytecode tests' sections written at bytecode versions 0-5 and read back, against test/mlir/bytecode-results.edn (bin/repr-mlir bytecode check --version N samples bytecode-tests)
+	for v in 0 1 2 3 4 5; do bin/repr-mlir bytecode check --version $$v samples bytecode-tests || exit 1; done
+mlir-essential: ## ML11, write-ahead: MLIR's essential chain as the gate runs it (test/gate/crops/mlir.edn's mlir-essential; doc/mlir/ROW.md): the read and diag subsets, FileCheck's self-check, m2g's essential programs, with their controls
+	bin/repr-mlir corpus src && bin/repr-mlir roundtrip --only test/mlir/essential-read.txt --controls test/mlir/essential-read-controls.txt && bin/repr-mlir diag check --verify --only test/mlir/essential-diag.txt expects valid && bin/filecheck self-check && bin/repr-mlir eval --aot --essential
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)

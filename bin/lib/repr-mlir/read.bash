@@ -7,7 +7,7 @@
 #                                               reader's error) is named on stderr, exit 1
 #   bin/repr-mlir print [--full|--generic] FILE.ae [-o OUT]   the forms printed: --generic (the default) the generic print,
 #                                               sections joined by the marker; --full: with the layer, the original byte for byte
-#   bin/repr-mlir roundtrip [--record] [--only LIST] [CORPUS...]   the read level: each section of CORPUS (core-tier: the core tier's
+#   bin/repr-mlir roundtrip [--record] [--only LIST] [--controls FILE] [CORPUS...]   the read level: each section of CORPUS (core-tier: the core tier's
 #                                               sections, test/mlir/corpus-tier.tsv; core-conversion: the core conversions' inputs,
 #                                               test/mlir/corpus-conversion.tsv (queue 633, D5; DECISION 633-D8); samples:
 #                                               test/mlir/read-samples.mlir; default the three)
@@ -16,8 +16,11 @@
 #                                               (--record rewrites the run's corpora's rows), every non-pass in a class of
 #                                               test/mlir/divergences-read.edn, the controls of test/mlir/controls-read.txt (modes full
 #                                               and attr) failing and their checks passing; --only LIST: the sections LIST names (ID a
-#                                               line), judged on what ran. WORK .tmp/repr-mlir/rt
-#   bin/repr-mlir check [--record] [--only LIST] [--census] [CORPUS...]   the lexical level (default core-tier and samples): each section's tokens and trivia printed back byte
+#                                               line), judged on what ran; --controls FILE: FILE's controls (the format of
+#                                               test/mlir/controls-read.txt) in place of controls-read.txt's (queue 633, D6: the
+#                                               essential chain's few, test/mlir/essential-read-controls.txt, each control one
+#                                               process of about 7 s). WORK .tmp/repr-mlir/rt
+#   bin/repr-mlir check [--record] [--only LIST] [--controls FILE] [--census] [CORPUS...]   the lexical level (default core-tier and samples): each section's tokens and trivia printed back byte
 #                                               for byte, against test/mlir/lex-results.edn, the controls of mode lex; --census: also
 #                                               the census of the custom forms the read level lists, test/mlir/custom-census.edn (after
 #                                               a roundtrip of the core tier). WORK .tmp/repr-mlir/lex
@@ -51,8 +54,8 @@ read_list() { # CORPUS: the list ID FILE START END EXPECTS into $read_lists/CORP
 }
 
 # controls: ID MODE SUBJECT REFERENCE, ids of the lists; a control (_control/...) must differ, a check (_check/...) be the same
-read_controls() { # MODES ALL-LIST
-  local modes=$1 all=$2 fails=0 cid mode subj ref sl rl v
+read_controls() { # MODES ALL-LIST [CONTROLS-FILE]
+  local modes=$1 all=$2 file=${3:-$root/test/mlir/controls-read.txt} fails=0 cid mode subj ref sl rl v
   while read -r cid mode subj ref; do
     case $cid in ''|'#'*) continue ;; esac
     case " $modes " in *" $mode "*) ;; *) continue ;; esac
@@ -65,18 +68,19 @@ read_controls() { # MODES ALL-LIST
       _check/*) if [ "$v" = same ]; then echo "check $cid: the same, as it must"; else echo "FAIL: check $cid: $v"; fails=$((fails + 1)); fi ;;
       *) if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi ;;
     esac
-  done < "$root/test/mlir/controls-read.txt"
+  done < "$file"
   return $fails
 }
 
 read_run() { # LEVEL RESULTS WORK MODES args...
   local level=$1 results=$2 work=$3 modes=$4; shift 4
-  local record= only= ids=() census= id fails=0
+  local record= only= ids=() census= id fails=0 controls=
   while [ $# -gt 0 ]; do
     case $1 in
       --record) record=1; shift ;;
       --only) only=${2:-}; shift 2 ;;
       --census) census=1; shift ;;
+      --controls) controls=${2:-}; shift 2 ;;
       -*) echo "repr-mlir $read_verb: unknown option $1" >&2; exit 2 ;;
       *) ids+=("$1"); shift ;;
     esac
@@ -90,6 +94,7 @@ read_run() { # LEVEL RESULTS WORK MODES args...
     [ -f "$only" ] || { echo "repr-mlir $read_verb: --only $only: no such file" >&2; exit 2; }
     [ -z "$record" ] || { echo "repr-mlir $read_verb: --only with --record would drop the rows it did not run" >&2; exit 2; }
   fi
+  [ -z "$controls" ] || [ -f "$controls" ] || { echo "repr-mlir $read_verb: --controls $controls: no such file" >&2; exit 2; }
   rm -rf "$work"; mkdir -p "$work"
   : > "$work/all.tsv"
   for id in "${ids[@]}"; do read_list "$id"; cat "$read_lists/$id.tsv" >> "$work/all.tsv"; done
@@ -101,7 +106,7 @@ read_run() { # LEVEL RESULTS WORK MODES args...
   local t0=$SECONDS
   arbace_tool -m arbace.repr.mlir check "$work/run.tsv" "$work/rows.tsv" --level "$level" --threads "$read_threads"
   echo "repr-mlir $read_verb: $(wc -l < "$work/run.tsv") sections, $((SECONDS - t0)) s (the process with its start)"
-  read_controls "$modes" "$work/all.tsv" || fails=$((fails + $?))
+  read_controls "$modes" "$work/all.tsv" "$controls" || fails=$((fails + $?))
   arbace_tool -e "(do (load-file \"$root/test/mlir/read_judge.ae\") nil)" \
     -e "(mlir.read-judge/main \"repr-mlir $read_verb\" \"$level\" \"$results\" \"$work/rows.tsv\" \"$root/test/mlir/divergences-read.edn\" \"${record:-}\" \"${only:-}\")" ||
     fails=$((fails + 1))
