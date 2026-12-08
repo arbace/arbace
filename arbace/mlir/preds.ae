@@ -20,6 +20,7 @@
             [arbace.walk :refer [postwalk-replace]]
             [arbace.repr.mlir :as m]
             [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.affine-simplify :as as]
             [arbace.repr.mlir.print :as p]))
 
 (set! *warn-on-reflection* true)
@@ -539,26 +540,23 @@
     (if (and (seq as) (layout? (first as))) (second as) (first as))))
 (defn get-layout [t] (let [a (nth t 3 nil)] (when (contains? '#{affine-map strided} (head a)) a)))
 
-(defn- affine-heads [e] (if (seq? e) (cons (first e) (mapcat affine-heads (rest e))) []))
-
 (defn is-strided
   "MemRefType::isStrided (BuiltinTypes.cpp:882): getStridesAndOffset succeeds (BuiltinTypes.cpp:867, the layout's;
   StridedLayoutAttr's always, BuiltinAttributes.cpp:262; an affine map's, BuiltinAttributeInterfaces.cpp:161: the identity
-  succeeds, a map of several results fails, one result succeeds when extractStrides (:101) does on it simplified, which
-  fails on a floordiv, ceildiv or mod). A single result with none of these succeeds (extractStrides takes any sum and
-  product of dimensions, symbols and constants); with one, the answer needs simplifyAffineExpr (AffineExpr.cpp), not ported:
-  it throws (an evaluation refusal)."
+  succeeds, a map of several results fails, one result succeeds when extractStrides (:101) does on it simplified by
+  simplifyAffineExpr, which fails on a floordiv, ceildiv or mod left). The affine map's case is
+  arbace.repr.mlir.affine-simplify's port (doc/mlir/AFFINE.md; decision 633-K3, option (a)): the map built by MLIR's
+  constructors, its result simplified, its strides extracted. A layout the reader kept as an alias use is refused (an
+  evaluation refusal): whether the alias names a layout or a memory space is its definition's, which the value lacks."
   [t]
   (when-not (= "mlir::MemRefType" (type-class t)) (bad! "not a memref type" t))
+  (when (= 'attr-alias (head (nth t 3 nil)))
+    (bad! "isStrided of a memref whose layout or memory space is an alias use (its definition not in the value)" t))
   (let [l (get-layout t)]
     (cond (nil? l) true
           (= 'strided (head l)) true
-          :else (let [[_ nd _ results] l]
-                  (cond (and (= (count results) nd) (= (seq results) (seq (map #(symbol (str "d" %)) (range nd))))) true
-                        (not= 1 (count results)) false
-                        (some '#{floordiv ceildiv mod} (affine-heads (first results)))
-                        (bad! "isStrided of a layout with floordiv, ceildiv or mod (simplifyAffineExpr, not ported)" t)
-                        :else true)))))
+          :else (boolean (as/strides-and-offset (as/build-map l)
+                                                (mapv #(if (number? %) (long %) as/dynamic) (second t)))))))
 
 (defn type-attr-get-value
   "TypeAttr::getValue: the type the attribute holds."
