@@ -52,6 +52,18 @@
 (defn- canonical-passes? "A :canonical case's judgment." [[_ t _ want]]
   (and (= (canonical t) (or want t)) (passes? t)))
 
+(defn- verification "A :verify case's TEXT verified: asm/verify-failure's message, nil when it verifies." [^String text]
+  (if-let [fs (forms-of text)] (asm/verify-failure fs) :unread))
+
+(defn- without-registration
+  "`f` run with the op `op`'s hand port (its asm/register-op! entry) or the directive `directive`'s registration taken away,
+  then put back (queue 633, D5)."
+  [op directive f]
+  (let [^java.util.Map reg (if op asm/op-registry asm/directive-registry) k (or op directive) saved (.get reg k)]
+    (when op (clear-op! op))
+    (try (.remove reg k) (f)
+         (finally (when saved (.put reg k saved)) (when op (clear-op! op))))))
+
 (defn- judge-control
   "A control's judgment: true when it holds (a `_check/` must hold, a `_control/` must not)."
   [c cases]
@@ -60,6 +72,28 @@
         text-of (fn [id] (or (canon id) (first (gen id))))
         case-of (fn [k id] (first (filter #(= id (first %)) (k cases))))]
     (case (:kind c)
+      ;; queue 633, D5: a custom directive's property parameters, an EnumPropWithAttrForm's attribute form, getNumElements of
+      ;; a scalable vector, D's hand ports taken away
+      :no-prop-params (let [[_ t] (case-of :canonical (:subject c)) op (op-of t)
+                            orig @#'arbace.repr.mlir.format/custom-param-set!]
+                        (clear-op! op)
+                        (try (with-redefs-fn {#'arbace.repr.mlir.format/custom-param-set!
+                                              (fn [env state e v] (when-not (= :prop (:k e)) (orig env state e v)))}
+                               #(canonical-passes? (case-of :canonical (:subject c))))
+                             (finally (clear-op! op))))
+      :no-attr-form (let [[cu ge] (gen (:subject c)) op (op-of ge)
+                          orig arbace.repr.mlir.props/entry-family]
+                      (clear-op! op)
+                      (try (with-redefs-fn {#'arbace.repr.mlir.props/entry-family (fn [e] (dissoc (orig e) :attr-form :store-custom))}
+                             #(let [f (forms-of cu)] (and (some? f) (= f (forms-of ge)))))
+                           (finally (clear-op! op))))
+      :no-scalable-count (let [[_ tf self want] (case-of :transformer (:subject c))
+                               sc @#'arbace.repr.mlir.format/static-count]
+                           (with-redefs-fn {#'arbace.repr.mlir.format/shaped-num-elements (fn [t] (sc (second t)))}
+                             #(= (transformer-of [nil tf self]) want)))
+      :without-port (let [k (or (:cases c) :canonical) cs (case-of k (:subject c))]
+                      (without-registration (:op c) (:directive c)
+                                            #(if (= k :verify) (= (nth cs 2) (verification (nth cs 1))) (canonical-passes? cs))))
       ;; queue 633, D4: the types without a TypeDef, the transformers, the inherent attributes' place, the anonymous enums
       :without-handwritten (let [t (canon (:subject c)) op (op-of t)]
                              (clear-op! op)
@@ -175,6 +209,9 @@
     (doseq [[id _ _ want src :as k] (:transformer cases)]
       (let [got (transformer-of k)]
         (ok (str "transformer: " id " (" src ")") (= got want) (pr-str got))))
+    (doseq [[id text want src] (:verify cases)]
+      (let [got (verification text)]
+        (ok (str "verify: " id " (" src ")") (= got want) (pr-str got))))
     (doseq [c controls]
       (let [holds (try (judge-control c cases) (catch Exception e (println (str "     " (:id c) " threw: " (.getMessage e))) false))
             must (if (.startsWith ^String (:id c) "_check/") true (= :pass (:must c)))]
