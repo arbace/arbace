@@ -145,21 +145,27 @@ At the record (15:13:06Z): 5 non-passes, 0 unclassed.
   global-variables.ll#1 against #0, intrinsic-unregistered.ll#1 against #2, metadata-tbaa.ll#0 against metadata-loop.ll#0,
   debug-info.ll#2 against #1.
 
-## Measured (2026-12-08, mlir2-R-import, mlir2-1208 e3bde2a86 merged)
+## Measured (2026-12-08, mlir2-R-import, mlir2-1208 546ba85e5 merged)
 
 On the arm64 VM, stage 0 `ARBACE_HOST_EXE=.../q620/target/seed/arm64/arbace`, each run through `.tmp/mlir2/run.sh` under
-`busybox time -v`:
+`busybox time -v`; the record before the last merge, the proofs after it (merge 190929462):
 
 | Command | At (date -u) | Exit | Wall | Peak RSS |
 |---|---|---|---|---|
 | `bin/repr-mlir import check --record` | 15:13:06Z | 0 | 26.55 s | 1,753,260 KB |
-| `make check-makefile` | 15:16:48Z | 0 | 0.14 s | 6,364 KB |
-| `bin/markers-check` | 15:16:48Z | 0 | 1.13 s | 84,988 KB |
-| `bash test/gate/gate-key-crops-test.bash` | 15:16:49Z | 0 (PASS) | 35.18 s | 6,416 KB |
-| `bin/repr-mlir import check` | 15:17:27Z | 0 | 33.23 s | 1,682,084 KB |
-| `bin/repr-mlir import intrinsics check` | 15:18:04Z | 0 | 30.10 s | 1,702,640 KB |
-| `bin/repr-mlir translate check` (track Q's, unchanged: 247 of 707 sections, 45 of 285 files) | 15:18:37Z | 0 | 48.70 s | 1,648,196 KB |
-ROUNDTRIP_ROW
+| `make check-makefile` | 15:29:54Z | 0 | 0.02 s | 4,340 KB |
+| `bin/markers-check` | 15:29:55Z | 0 | 0.93 s | 78,356 KB |
+| `bash test/gate/gate-key-crops-test.bash` | 15:29:56Z | 0 (PASS) | 43.34 s | 6,412 KB |
+| `bin/repr-mlir import check` | 15:30:39Z | 0 | 51.63 s | 1,652,260 KB |
+| `bin/repr-mlir import intrinsics check` | 15:31:36Z | 0 | 23.85 s | 1,788,284 KB |
+| `bin/repr-mlir translate check` (track Q's, unchanged: 247 of 707 sections, 45 of 285 files) | 15:32:00Z | 0 | 45.50 s | 1,640,724 KB |
+| `bin/repr-mlir roundtrip` (core-conversion 782 of 785, core-tier 8,886 of 9,343, samples 10 of 10) | 15:32:48Z | 0 | 5 m 12.77 s | 2,587,352 KB |
+
+At the merge of e3bde2a86 (15:14:48Z) the round trip exited 1 (15:19:41Z): `IR/invalid-custom-print-parse.mlir#5` was
+`:pass` and failed ("read error ... expected attribute of type 'builtin.float'", the section expects errors), mlir2-1208's
+own at e3bde2a86 (none of this track's files is read by the round trip); track D5's record (e55287036, merged into
+mlir2-1208 at 546ba85e5, 15:23:32Z) holds it as `:fail`. mlir2-1208's own tree at 546ba85e5 (`git archive` into `.tmp/`)
+exited 0 (15:23:57Z, 5 m 6.03 s, 2,547,144 KB), and so did this branch after merging it.
 
 The record: sections 375: 372 pass, 1 fail, 1 refused, 1 unchecked; files 67: 65 pass, 1 refused, 1 unsupported; 0
 unclassed; controls 21 of 21.
