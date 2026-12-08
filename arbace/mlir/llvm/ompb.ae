@@ -992,6 +992,109 @@
         tc nm))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; collapseLoops (redirectTo, redirectAllPredecessorsTo, removeUnusedBlocksFromParent, DeleteDeadBlocks)
+
+(defn- remove-predecessor-keep!
+  "BasicBlock::removePredecessor(Pred, KeepOneInputPHIs true): each phi of the block loses its first incoming entry from `pred`."
+  [b pred]
+  (doseq [i (:insts b) :when (:phi i)]
+    (let [^java.util.ArrayList inc (:phi i)
+          k (first (keep-indexed (fn [k [_ blk]] (when (cfg/same? blk pred) k)) (vec inc)))]
+      (when k (.remove inc (int k))))))
+
+(defn- redirect-to!
+  "redirectTo(Source, Target, DL): the source's (unconditional) branch made one to the target, its old successor's phis losing
+  the source (kept with one input); a source without a terminator a new branch at DL."
+  [fnrec src target dl]
+  (if-let [t (cfg/terminator src)]
+    (let [{:keys [head succs]} (cfg/inst-info t)]
+      (when-not (and (= 'br head) (= 1 (count succs))) (fail "redirectTo: not an unconditional branch"))
+      (remove-predecessor-keep! (first succs) src)
+      (cfg/replace-uses-in! src (:id t) (first succs) target))
+    (binding [l/*fn* fnrec l/*insert* src l/*insert-before* nil l/*cur-loc* dl] (cfg/emit-br! target true))))
+
+(defn- redirect-all-predecessors-to!
+  "redirectAllPredecessorsTo(OldTarget, NewTarget, DL): each predecessor of the old target redirected to the new one."
+  [fnrec old target dl]
+  (doseq [p (vec (cfg/distinct-blocks (vec (:preds old))))] (redirect-to! fnrec p target dl)))
+
+(defn- remove-unused-blocks!
+  "removeUnusedBlocksFromParent: of the blocks, those a branch from outside them (or from one kept) reaches kept, to a fixpoint;
+  the others deleted (DeleteDeadBlocks: a surviving successor's phis would lose them, refused; values used outside them
+  refused; the blocks erased)."
+  [fnrec bbs]
+  (let [internal? (fn [b] (some #(cfg/same? b %) bbs))
+        kept (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))
+        users-of (fn [bb] (for [b (:blocks @fnrec) :let [t (cfg/terminator b)] :when t
+                                :when (some #(cfg/same? bb %) (:succs (cfg/inst-info t)))]
+                            b))]
+    (loop []
+      (let [changed (atom false)]
+        (doseq [bb bbs :when (not (.contains kept (:id bb)))]
+          (when (some (fn [u] (or (not (internal? u)) (.contains kept (:id u)))) (users-of bb))
+            (.add kept (:id bb))
+            (reset! changed true)))
+        (when @changed (recur))))
+    (let [dead (cfg/distinct-blocks (remove #(.contains kept (:id %)) bbs))
+          dead? (fn [b] (some #(cfg/same? b %) dead))]
+      (doseq [bb dead]
+        (doseq [sb (cfg/successors bb) :when (and (not (dead? sb)) (some :phi (:insts sb)))]
+          (orefuse "a dead loop control block's successor with phis (DeleteDeadBlocks' removePredecessor)"))
+        (doseq [r (:insts bb) :when (not (:record r))]
+          (when (some (fn [[ub _]] (not (dead? ub))) (cfg/users fnrec (rec-value r)))
+            (orefuse "a dead loop control block's value used elsewhere (DeleteDeadBlocks' poison)"))))
+      (doseq [bb dead] (erase-block! fnrec bb)))))
+
+(defn collapse-loops!
+  "collapseLoops(DL, Loops, {}): the trip counts multiplied (nuw) at the outermost's preheader, a skeleton omp_collapsed after
+  the outermost's preheader and before its after block, each loop's induction variable derived from the collapsed one (urem
+  and udiv, the innermost least significant), the bodies chained (the code between the loops sunk into the nest), the input
+  loops replaced and their control blocks no longer used erased. The collapsed loop."
+  [loops dl]
+  (if (= 1 (count loops))
+    (first loops)
+    (let [outer (first loops)
+          inner (peek loops)
+          fnrec (:fn outer)
+          orig-pre (cli-preheader outer)
+          orig-after (cli-after outer)
+          old-control (vec (mapcat (fn [c] [(cli-preheader c) (:header c) (:cond c) (:latch c) (:exit c) (cli-after c)]) loops))
+          tc (binding [l/*fn* fnrec l/*cur-loc* dl]
+               (cfg/with-ip (cli-preheader-ip outer)
+                 (binding [l/*cur-loc* dl]
+                   ;; the control's broken rule :omp: the product without nuw
+                   (reduce (fn [acc c] (bin! 'mul acc (cli-trip-count c) nil (if (ir/*broken* :omp) [] [:nuw])))
+                           (cli-trip-count outer) (rest loops)))))
+          res (loop-skeleton! fnrec tc (cfg/next-block fnrec orig-pre) orig-after "collapsed" dl)
+          n (count loops)
+          new-ivs (binding [l/*fn* fnrec]
+                    (cfg/with-ip (cli-body-ip res)
+                      (binding [l/*cur-loc* dl]
+                        (loop [i (dec n) left (cli-indvar res) out {}]
+                          (if (>= i 1)
+                            (let [t (cli-trip-count (nth loops i))
+                                  r (bin! 'urem left t nil [])
+                                  q (bin! 'udiv left t nil [])]
+                              (recur (dec i) q (assoc out i r)))
+                            (assoc out 0 left))))))
+          cont (atom {:block (cli-body res) :pred nil})
+          continue-with! (fn [dest next-src]
+                           (let [{:keys [block pred]} @cont]
+                             (if block (redirect-to! fnrec block dest dl) (redirect-all-predecessors-to! fnrec pred dest dl))
+                             (reset! cont {:block nil :pred next-src})))]
+      (doseq [i (range (dec n))] (continue-with! (cli-body (nth loops i)) (:header (nth loops (inc i)))))
+      (continue-with! (cli-body inner) (:latch inner))
+      (doseq [i (range (dec n) 0 -1)] (continue-with! (cli-after (nth loops i)) (:latch (nth loops (dec i)))))
+      (continue-with! (:latch res) nil)
+      (redirect-to! fnrec orig-pre (cli-preheader res) dl)
+      (redirect-to! fnrec (cli-after res) orig-after dl)
+      (doseq [i (range n)]
+        (let [iv (cli-indvar (nth loops i))]
+          (doseq [[b id] (vec (cfg/users fnrec iv))] (cfg/replace-uses-in! b id iv (new-ivs i)))))
+      (remove-unused-blocks! fnrec old-control)
+      res)))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; Worksharing loops (applyWorkshareLoop, applyStaticWorkshareLoop, applyDynamicWorkshareLoop)
 
 (def ^:private sched
@@ -1159,15 +1262,109 @@
         (create-barrier! :for false false))
       after-ip)))
 
+(declare parallel-accesses! add-loop-metadata! redirect-to! named-cast!)
+
+(defn- zext-or-trunc-named!
+  "IRBuilder::CreateZExtOrTrunc(V, DestTy, Name): V when it has the width, a constant folded, else zext or trunc named `nm`."
+  [v t nm]
+  (let [w0 (long (ir/int-width (:t v))) w1 (long (ir/int-width t))]
+    (cond (= w0 w1) v
+          (< w0 w1) (named-cast! 'zext v t nm)
+          :else (named-cast! 'trunc v t nm))))
+
+(defn- apply-static-chunked!
+  "applyStaticChunkedWorkshareLoop: the loop's parallel accesses (its llvm.loop properties), p.lastiter, p.lowerbound,
+  p.upperbound and p.stride at the alloca point, in the preheader the chunk sizes (chunksize, distschedulechunksize) and the
+  trip count, the bounds 0 and trip count - 1 (0 for none), __kmpc_for_static_init_{4u,8u} with the schedule and the chunk (a
+  second for a dist_schedule, unless the schedule is a distribute's), the first chunk's bounds and the stride; an outer
+  dispatch loop over the chunks (createCanonicalLoop omp_dispatch) around the loop, whose trip count becomes the chunk's
+  (omp_chunk.tripcount) and whose induction variable is offset by the dispatch counter; __kmpc_for_static_fini and the barrier
+  in the dispatch's exit. The point after the dispatch loop."
+  [dl cli alloca-ip needs-barrier? chunk sched-type dist-chunk dist-sched-type]
+  (let [iv (cli-indvar cli)
+        orig-tc (cli-trip-count cli)
+        ivt (:t iv)
+        w (long (ir/int-width ivt))
+        _ (when (> w 64) (fail "Max supported tripcount bitwidth is 64 bits"))
+        it (if (<= w 32) 'i32 'i64)
+        zero (ir/c-int it 0) one (ir/c-int it 1)
+        fnrec (:fn cli)
+        _ (add-loop-metadata! cli [(parallel-accesses! cli)])
+        init-nm (str "__kmpc_for_static_init_" (width-suffix it))
+        _ (runtime-function! init-nm)
+        _ (runtime-function! "__kmpc_for_static_fini")
+        _ (cfg/restore-ip! alloca-ip)
+        _ (set! l/*cur-loc* dl)
+        plast (alloca! 'i32 "p.lastiter")
+        plb (alloca! it "p.lowerbound")
+        pub (alloca! it "p.upperbound")
+        pstride (alloca! it "p.stride")
+        _ (swap-state! assoc :last-iter plast)
+        _ (cfg/restore-ip! (cli-preheader-ip cli))
+        _ (set! l/*cur-loc* dl)
+        csize (zext-or-trunc-named! (or chunk zero) it "chunksize")
+        dsize (zext-or-trunc-named! (or dist-chunk zero) it "distschedulechunksize")
+        ctc (if (= (long (ir/int-width (:t orig-tc))) (long (ir/int-width it))) orig-tc (named-cast! 'zext orig-tc it "tripcount"))
+        _ (store! zero plb)
+        oub (bin! 'sub ctc one nil [])
+        tz (icmp! "eq" ctc zero nil)
+        _ (store! (select! tz zero oub nil) pub)
+        _ (store! one pstride)
+        src (srcloc-dl! dl nil)
+        loc (ident! src (cond-> (long (ident-flag "WORK_LOOP")) dist-sched-type (bit-or (long (ident-flag "WORK_DISTRIBUTE")))) 0)
+        tid (thread-id! (ident! src 0 0))
+        init! (fn [st ch] (runtime-call! init-nm [loc tid (ir/c-int 'i32 st) plast plb pub pstride one ch] nil))
+        ordered-dist-chunked (bit-or (long (sched :distribute-chunked)) (long (sched :ordered)))
+        ordered-dist (bit-or (long (sched :distribute)) (long (sched :ordered)))
+        _ (init! sched-type csize)
+        ;; the control's broken rule :omp: the dist_schedule's second call for a distribute's own schedule too
+        _ (when (and dist-sched-type (or (ir/*broken* :omp) (and (not= sched-type ordered-dist-chunked) (not= sched-type ordered-dist))))
+            (init! dist-sched-type dsize))
+        fcs (load! it plb "omp_firstchunk.lb")
+        fcstop (load! it pub "omp_firstchunk.ub")
+        fce (bin! 'add fcstop one nil [])
+        crange (bin! 'sub fce fcs "omp_chunk.range" [])
+        nstride (load! it pstride "omp_dispatch.stride")
+        denter (cfg/split-bb! fnrec true "")
+        counter (atom nil)
+        dcli (create-canonical-loop! (cfg/ip) (fn [_ c] (reset! counter c)) fcs ctc nstride false false nil "dispatch")
+        dbody (cli-body dcli) dlatch (:latch dcli) dexit (:exit dcli) dafter (cli-after dcli)
+        dcounter @counter]
+    (redirect-to! fnrec dafter (cli-after cli) dl)
+    (redirect-to! fnrec (:exit cli) dlatch dl)
+    (redirect-to! fnrec dbody denter dl)
+    (let [pre (cli-preheader cli)]
+      (cfg/restore-ip! [pre (cfg/term-id pre)])
+      (set! l/*cur-loc* dl)
+      (let [cend (bin! 'add dcounter crange nil [])
+            last? (icmp! "uge" cend ctc "omp_chunk.is_last")
+            until (bin! 'sub ctc dcounter nil [])
+            ctc2 (select! last? until crange "omp_chunk.tripcount")
+            bctc (if (= it ivt) ctc2 (named-cast! 'trunc ctc2 ivt "omp_chunk.tripcount.trunc"))
+            _ (cli-set-trip-count! cli bctc)
+            bdc (if (= it ivt) dcounter (named-cast! 'trunc dcounter ivt "omp_dispatch.iv.trunc"))]
+        (cli-map-indvar! cli (fn [old]
+                               (let [body (cli-body cli)]
+                                 (cfg/restore-ip! [body (cfg/first-non-phi-id body)])
+                                 (bin! 'add old bdc nil []))))))
+    (cfg/restore-ip! [dexit (cfg/first-non-phi-id dexit)])
+    (runtime-call! "__kmpc_for_static_fini" [loc tid] nil)
+    (when needs-barrier?
+      (set! l/*cur-loc* dl)
+      (create-barrier! :for false false))
+    [dafter (cfg/first-non-phi-id dafter)]))
+
 (defn apply-workshare-loop!
-  "applyWorkshareLoop on the host: the effective schedule's static or dynamic scheme (a chunked static one refused: O3b); the
-  loop type :for, :distribute or :distribute-for, the distribute's dist_schedule and its chunk. The point after the loop."
+  "applyWorkshareLoop on the host: the effective schedule's static, static chunked or dynamic scheme; the loop type :for,
+  :distribute or :distribute-for, the distribute's dist_schedule and its chunk. The point after the loop."
   [dl cli alloca-ip needs-barrier? kind chunk simd? monotonic? nonmonotonic? ordered? & [loop-type has-dist-schedule? dist-chunk]]
   (when (target-device?) (orefuse "a worksharing loop on the target device (O5)"))
   (let [st (schedule-type kind (some? chunk) simd? monotonic? nonmonotonic? ordered? (some? dist-chunk))
         is-ordered? (= (bit-and st (long (sched :ordered))) (long (sched :ordered)))
         base (bit-and st 31)
-        chunked! #(orefuse "a static schedule with a chunk (applyStaticChunkedWorkshareLoop's loop metadata, O3b)")]
+        dist-st (when has-dist-schedule?
+                  (bit-or (long (if dist-chunk (sched :distribute-chunked) (sched :distribute))) (long (sched :ordered))))
+        chunked! #(apply-static-chunked! dl cli alloca-ip needs-barrier? chunk st dist-chunk dist-st)]
     (cfg/with-guard
       (cond
         (#{(sched :static) (sched :distribute)} base)

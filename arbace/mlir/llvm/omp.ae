@@ -703,8 +703,8 @@
 
 (defn- convert-loop-nest!
   "convertOmpLoopNest: a canonical loop per induction variable (signed, the trip counts computed before the outermost), the
-  region converted in the innermost body as omp.loop_nest.region; the outermost loop the loop wrapper's (collapse and tiling
-  of more than one loop: O3b). The builder after the loop."
+  region converted in the innermost body as omp.loop_nest.region; the first collapse_num_loops loops collapsed (collapseLoops),
+  the loop wrapper's loop (tiling: O3b). The builder after the original outermost loop."
   [f]
   (let [opds (vec (l/op-operands f))
         n (quot (count opds) 3)
@@ -724,15 +724,17 @@
                      (let [[cont _] (convert-omp-op-regions! region "omp.loop_nest.region" false)]
                        (cfg/restore-ip! [cont (cfg/first-id cont)]))))]
     (when (l/attr f :tile_sizes) (ompb/orefuse "omp.loop_nest's tile sizes (O3b)"))
-    (when (> (long (or (some-> (l/attr f :collapse_num_loops) l/int-value) 1)) 1) (ompb/orefuse "omp.loop_nest's collapse (O3b)"))
     (dotimes [i n]
       (let [[loc compute] (if (zero? i) [omp-ip omp-ip] [(peek @body-ips) (ompb/cli-preheader-ip (first @clis))])
             cli (binding [l/*cur-loc* dl]
                   (ompb/create-canonical-loop! loc body-gen (l/value-of (lbs i)) (l/value-of (ubs i)) (l/value-of (steps i))
                                                true inclusive? compute "loop"))]
         (swap! clis conj cli)))
-    (let [after (ompb/cli-after-ip (first @clis))]
-      (when *loop-info* (reset! *loop-info* (first @clis)))
+    ;; collapseLoops of the first collapse_num_loops loops; the builder after the original outermost loop
+    (let [after (ompb/cli-after-ip (first @clis))
+          k (long (or (some-> (l/attr f :collapse_num_loops) l/int-value) 1))
+          top (ompb/collapse-loops! (subvec @clis 0 (max 1 (min k n))) dl)]
+      (when *loop-info* (reset! *loop-info* top))
       (cfg/restore-ip! after))))
 
 (defn- inlined-body-gen
