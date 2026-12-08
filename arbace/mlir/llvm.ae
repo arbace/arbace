@@ -468,6 +468,30 @@
         (let [b (long b)] (if (= b (bit-and m b)) (recur (rest ns) (bit-and m (bit-not b)) (conj out nm)) (recur (rest ns) m out)))
         (str/join " " out)))))
 
+(def ^:private nvvm-imm-printers
+  "llvm/lib/IR/NVVMIntrinsicUtils.cpp's ImmArgPrinters: each one's texts by the immediate's zero-extended value, and whether
+  another value is llvm_unreachable (true) or prints nothing (false)."
+  {"printTcgen05MMAKind" [["f16" "tf32" "f8f6f4" "i8"] true]
+   "printTcgen05CollectorUsageOp" [["discard" "lastuse" "fill" "use"] true]
+   "printTensormapElemType" [["u8" "u16" "u32" "s32" "u64" "s64" "f16" "f32" "f32.ftz" "f64" "bf16" "tf32" "tf32.ftz" "b4x16"
+                              "b4x16_p64" "b6x16_p32"] false]
+   "printTensormapInterleaveLayout" [["No interleave" "16B interleave" "32B interleave"] false]
+   "printTensormapSwizzleMode" [["No swizzling" "32B swizzling" "64B swizzling" "128B swizzling" "96B swizzling"] false]
+   "printTensormapSwizzleAtomicity" [["16B" "32B" "32B + 8B flip" "64B"] false]})
+
+(defn- nvvm-imm-text
+  "An NVVM ImmArgPrinter's text of the constant `a` (a ConstantInt; printTensormapFillMode: zero, else OOB-NaN)."
+  [fnm a]
+  (if-not (and (= :int (:k a)) (ir/int-width (:t a)))
+    (refuse (str fnm " of " (pr-str a)))
+    (let [v (ir/unsigned-of (:n a) (ir/int-width (:t a)))]
+      (if (= fnm "printTensormapFillMode")
+        (if (zero? v) "Zero fill" "OOB-NaN fill")
+        (let [[texts strict] (nvvm-imm-printers fnm)]
+          (cond (< v (count texts)) (nth texts (long v))
+                strict (refuse (str fnm " of the value " v " (llvm_unreachable)"))
+                :else ""))))))
+
 (defn- arg-comments
   "AsmWriter's comments of a call's constant arguments when it calls an intrinsic whose ArgInfo pretty-prints them
   (Intrinsic::hasPrettyPrintedArgs): {:callee NAME :at {argument \"comment\"}} for the writer, nil when none. Each is
@@ -487,7 +511,9 @@
                                               "printFPClassMask" (if (and (= :int (:k a)) (ir/int-width (:t a)))
                                                                   (str "(" (fp-class-text (long (ir/unsigned-of (:n a) (ir/int-width (:t a))))) ")")
                                                                   (refuse (str "printFPClassMask of " (pr-str a))))
-                                              (refuse (str "the intrinsic argument printer " fnm))))]
+                                              (if (or (nvvm-imm-printers fnm) (= fnm "printTensormapFillMode"))
+                                                (nvvm-imm-text fnm a)
+                                                (refuse (str "the intrinsic argument printer " fnm)))))]
                              :when (seq txt)]
                          [i txt]))]
           (when (seq at) {:callee nm :at at}))))))
@@ -738,7 +764,7 @@
   [s]
   (or (.get ^java.util.HashMap *vals* s) (fail (str "use of an unmapped value " s))))
 
-(defn- map-value! [s v] (.put ^java.util.HashMap *vals* s v))
+(defn map-value! [s v] (.put ^java.util.HashMap *vals* s v))
 
 (defn emit!
   "Insert an instruction at the builder's point: {:t T :void? b ...} with :form (fn [w] FORM); its value."

@@ -180,6 +180,22 @@
         float (fma! (str "nvvm_fma_" (arith-rnd (enum f :rnd "none") nil "fma") (when ftz "_ftz") (when sat? "_sat") "_f") st)
         (refuse (str "an NVVM fma of " (pr-str t)))))))
 
+(def ^:private tensormap-values
+  "The tensormap field values' enums (NVVMOps.td): each attribute's cases in their values' order."
+  {"tensormap_elemtype" ["u8" "u16" "u32" "s32" "u64" "s64" "f16" "f32" "f32.ftz" "f64" "bf16" "tf32" "tf32.ftz" "b4x16" "b4x16_p64" "b6x16_p32"]
+   "tensormap_interleave_layout" ["no_interleave" "b16" "b32"]
+   "tensormap_swizzle_mode" ["no_swizzling" "b32" "b64" "b128" "b96"]
+   "tensormap_swizzle_atomicity" ["b16" "b32" "b32_flip_b8" "b64"]
+   "tensormap_fill_mode" ["zero" "oob_nan"]})
+
+(defn- tensormap-value
+  "TensormapReplaceOp's TypeSwitch: a field value attribute's enum value."
+  [a]
+  (let [r (l/resolve-alias a)
+        cases (when (and (seq? r) (= 'dialect-attr (first r)) (= "nvvm" (second r))) (tensormap-values (nth r 2)))
+        i (when cases (.indexOf ^java.util.List cases (l/enum-str r)))]
+    (if (and i (>= (long i) 0)) i (refuse (str "an NVVM tensormap value " (pr-str a))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the ops
 
@@ -283,6 +299,46 @@
             cta? (= shared-as (ptr-as d))]
         (call! (if cta? "nvvm_cp_async_bulk_global_to_shared_cta" "nvvm_cp_async_bulk_global_to_shared_cluster")
                (vec (concat [d mb sm n] (when-not cta? [(or mc (i16 0))]) [(or h (i64 0))] (when-not cta? [(i1 mc)]) [(i1 h)]))))
+      "nvvm.tensormap.replace"
+      (let [[a nv] (l/operand-values f)]
+        (call! (str "nvvm_tensormap_replace_" (enum f :field nil)) 'void
+               (vec (concat [a] (when-let [o (l/attr f :ord)] [(i32 (l/int-value o))]) (when nv [nv])
+                            (when-let [v (l/attr f :new_value_attr)] [(i32 (tensormap-value v))])))))
+      "nvvm.tcgen05.cp"
+      (let [[ta sd] (l/operand-values f)
+            shape (subs (enum f :shape nil) 6)
+            sm (case shape
+                 "32x128b" "32x128b_warpx4"
+                 "64x128b" (if (= "warpx2_01_23" (enum f :multicast "none")) "64x128b_warpx2_01_23" "64x128b_warpx2_02_13")
+                 shape)
+            fmt (some->> (l/attr f :srcFormat) l/enum-str (str "_"))]
+        (call! (str "nvvm_tcgen05_cp_" sm fmt "_" (cg f)) [ta sd]))
+      ("nvvm.tcgen05.ld" "nvvm.tcgen05.st")
+      (let [ld? (= nm "nvvm.tcgen05.ld")
+            vs (l/operand-values f)
+            [ta v off] (if ld? [(first vs) nil (second vs)] [(first vs) (second vs) (nth vs 2 nil)])
+            num (long (ir/elem-count (if ld? (l/result-type f) (:t v))))
+            shape (subs (enum f :shape nil) 6)
+            k (case shape "16x128b" 2 "16x256b" 4 1)
+            mx (case shape "16x128b" 128 "16x256b" 128 128)
+            id (str "nvvm_tcgen05_" (if ld? "ld_" "st_") shape "_x" (quot num k))]
+        (when-not (and (>= num k) (<= num mx) (zero? (rem num k))) (refuse (str "an NVVM " (subs nm 5) " of " num " values in shape " shape)))
+        (let [p (i1 (flag f (if ld? :pack :unpack)))
+              r (call! id (if ld? (if off [ta off p] [ta p]) (if off [ta off v p] [ta v p])))]
+          (when ld? (res! r))))
+      "nvvm.tcgen05.ld.red"
+      (let [[a off] (l/operand-values f)
+            [dt rt] (l/op-result-types f)
+            num (long (ir/elem-count (l/ltype dt)))
+            fl (= 'float (l/ltype rt))
+            shape (subs (enum f :shape nil) 6)
+            _ (when-not (and (#{"32x32b" "16x32bx2"} shape) (>= num 2)) (refuse (str "an NVVM tcgen05.ld.red of shape " shape)))
+            r (call! (str "nvvm_tcgen05_ld_red_" shape "_x" num (if fl "_f32" "_i32"))
+                     (vec (concat [a] (when (= shape "16x32bx2") [off]) [(i32 (if (= "min" (enum f :op nil)) 0 1))]
+                                  (when fl [(i1 (flag f :abs)) (i1 (flag f :nan))]))))
+            [d0 d1] (l/op-results f)]
+        (l/map-value! d0 (l/extract-value! r [0] (l/ltype dt)))
+        (l/map-value! d1 (l/extract-value! r [1] (l/ltype rt))))
       "nvvm.cp.async.bulk.tensor.shared.cluster.global"
       (let [{[d] :dstMem [tma] :tmaDescriptor cs :coordinates [mb] :mbar im :im2colOffsets [mc] :multicastMask [h] :l2CacheHint}
             (segs f [:dstMem :tmaDescriptor :coordinates :mbar :im2colOffsets :multicastMask :l2CacheHint :predicate])
