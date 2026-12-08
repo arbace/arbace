@@ -2173,6 +2173,23 @@ covers what.
   `parseNamedValueList(WithVariadicity)` and `parseAttributesOp` with their printers; `mlir/test/lit.cfg.py`'s configuration as
   data; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+- `arbace/repr/mlir/bytecode.ae`, `bytecode_io.ae`, `bytecode_td.ae`, `bytecode_builtin.ae`, `bytecode_read.ae`,
+  `bytecode_write.ae`, `bytecode_dialects.ae` and `apfloat.ae` (`arbace.repr.mlir.bytecode` and its parts: MLIR's bytecode,
+  ML7, queue 633 track L, doc/mlir/BYTECODE.md), `bin/lib/repr-mlir/bytecode.bash`, `test/mlir/controls-bytecode.edn`,
+  `test/mlir/divergences-bytecode.edn` and `test/mlir/bytecode-results.edn`: ports of `mlir/include/mlir/Bytecode/Encoding.h`
+  and `BytecodeImplementation.h` (`readSparseArray`, `writeSparseArray`), `mlir/lib/Bytecode/Reader/BytecodeReader.cpp` (with
+  its error messages), `mlir/lib/Bytecode/Writer/BytecodeWriter.cpp` and `IRNumbering.cpp`, `mlir/lib/IR/BuiltinDialectBytecode.cpp`,
+  `mlir/lib/IR/AttributeDetail.h` (`getKey`), `BuiltinAttributes.cpp` (`DenseArrayAttr::verify`), `MLIRContext.cpp`
+  (`UnregisteredOpModel::populateInherentAttrs`), `mlir/lib/IR/AsmPrinter.cpp` (`printDenseElementsAttrImpl`,
+  `printDenseIntElement`, `printDenseArrayAttr`, `printFloatValue`, `FallbackAsmResourceMap`), `mlir/lib/AsmParser/Parser.cpp`
+  (`ParsedResourceEntry::getKind`), `mlir/tools/mlir-tblgen/BytecodeDialectGen.cpp` (its reading of the records) and
+  `OpDefinitionsGen.cpp` (`genPropertiesSupportForBytecode`, `populateInherentAttrs`' segment sizes),
+  `mlir/test/lib/Dialect/Test/TestDialectInterfaces.cpp`, `TestOpDefs.cpp` and `TestDialect.cpp` (the test dialect's bytecode
+  interface and versioned properties), `llvm/lib/Support/APFloat.cpp` and `APInt.cpp` (the float semantics, bit patterns,
+  `toString`, rounding) and of lit's RUN-line semantics (`llvm/utils/lit`); `mlir/bytecode-builtin.edn` is generated from the
+  pinned `mlir/include/mlir/IR/BuiltinDialectBytecode.td` (its C++ snippets are the LLVM Project's text); all from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the
+  LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
   MLIR's `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), its 22 format templates copied verbatim, with the parts of the LLVM Project it

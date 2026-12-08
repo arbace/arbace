@@ -1,0 +1,142 @@
+(ns arbace.repr.mlir.bytecode-td
+  "The builtin dialect's bytecode encodings as data (doc/mlir/BYTECODE.md, ML7): mlir/include/mlir/IR/BuiltinDialectBytecode.td
+  at llvmorg-23.1.5 read by arbace.asm.tablegen's evaluator (`read-td`, the records as llvm-tblgen makes them), and the table
+  mlir-tblgen -gen-bytecode makes of them (mlir/tools/mlir-tblgen/BytecodeDialectGen.cpp) written as data,
+  mlir/bytecode-builtin.edn: each attribute's and type's code (its index in BuiltinDialectAttributes/Types' elems), its C++
+  class (getCType), its printerPredicate and builder, and its members in encoding order, each with its kind (a leaf: its
+  cParser/cPrinter/cGetter strings and C type; an Array: its element, readAttributes/readTypes/readList/readListWithKnownSize
+  as emitParseHelper chooses; a CompositeBytecode: its members). arbace.repr.mlir.bytecode interprets the table: the C++
+  snippets it names (`readVarInt`, `readAPIntWithKnownWidth`, the helpers of BuiltinDialectBytecode.cpp) are mapped to
+  ports there, a snippet it does not know refused when the table is loaded. `-main`: `table OUT` writes the table,
+  `check FILE` regenerates it and compares."
+  (:require [arbace.asm.tablegen :as tg]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- fv [r ^String n] (when-let [e (.get ^java.util.Map (tg/est r :vals) n)] (nth e 2)))
+(defn- has? [r ^String n] (.containsKey ^java.util.Map (tg/est r :vals) n))
+(defn- sv "A string field's value; nil when the record has no such field (getValueAsOptionalString)." [r ^String n]
+  (when (has? r n) (let [v (fv r n)] (when (tg/strinit? v) (tg/sval v)))))
+(defn- sups [r] (set (map tg/ename (tg/eget-supers r))))
+(defn- anon? [r] (= :anon (tg/est r :kind)))
+
+(defn- c-type
+  "BytecodeDialectGen.cpp's getCType: an Array's `SmallVector<T>` of its element's; a record's cType, else its name."
+  ^String [r]
+  (let [arr? (contains? (sups r) "Array")
+        d (if arr? (fv r "elemT") r)
+        ct (sv d "cType")
+        t (cond (seq ct) ct
+                (anon? d) nil
+                :else (tg/ename d))]
+    (when t (if arr? (str "SmallVector<" t ">") t))))
+
+(declare members)
+
+(defn- member
+  "A member of a dag (or an Array's element) as data."
+  [r ^String nm]
+  (let [s (sups r)]
+    (cond
+      (contains? s "Array")
+      (let [e (fv r "elemT") es (sups e) composite? (contains? es "CompositeBytecode")]
+        (cond-> {:name nm :kind :array
+                 :read (cond (and (not composite?) (contains? es "AttributeKind")) :attributes
+                             (and (not composite?) (contains? es "TypeKind")) :types
+                             (contains? s "ArrayWithKnownSize") :list-known-size
+                             :else :list)
+                 :elem (member e nm)}
+          (seq (sv r "cGetter")) (assoc :getter (sv r "cGetter"))
+          (contains? s "ArrayWithKnownSize") (assoc :known-size (sv r "knownSizeRef"))))
+      (contains? s "CompositeBytecode")
+      (cond-> {:name nm :kind :composite :c-type (c-type r) :builder (sv r "cBuilder") :members (members r)}
+        (seq (sv r "cGetter")) (assoc :getter (sv r "cGetter")))
+      :else
+      (cond-> {:name nm :kind :leaf}
+        (not (anon? r)) (assoc :def (tg/ename r))
+        (c-type r) (assoc :c-type (c-type r))
+        (seq (sv r "cParser")) (assoc :parser (sv r "cParser"))
+        (seq (sv r "cPrinter")) (assoc :printer (sv r "cPrinter"))
+        (seq (sv r "cGetter")) (assoc :getter (sv r "cGetter"))
+        (contains? s "AttributeKind") (assoc :of :attribute)
+        (contains? s "TypeKind") (assoc :of :type)))))
+
+(defn- members [r]
+  (let [d (fv r "members")]
+    (mapv (fn [[a n]] (member a (str n))) (tg/dag-args d))))
+
+(defn- entry [i r kind]
+  (let [nm (tg/ename r)]
+    (if (= nm "ReservedOrDead")
+      {:index i :name nm}
+      (cond-> {:index i :name nm :kind kind :c-type (c-type r)}
+        (seq (sv r "printerPredicate")) (assoc :predicate (sv r "printerPredicate"))
+        true (assoc :builder (str/trim (sv r "cBuilder")))
+        true (assoc :members (members r))))))
+
+(defn table
+  "The table of the records of BuiltinDialectBytecode.td (read from INCLUDE, the pinned mlir/include)."
+  [^String include]
+  (let [w (tg/read-td "mlir/IR/BuiltinDialectBytecode.td" [include])
+        defs (vals (:defs w))
+        one (fn [cls] (let [xs (filter #(contains? (sups %) cls) defs)]
+                        (when-not (= 1 (count xs)) (throw (ex-info (str "expected one " cls ", found " (count xs)) {})))
+                        (first xs)))
+        attrs (one "DialectAttributes") types (one "DialectTypes")]
+    {:dialect (sv attrs "dialect")
+     :attributes (vec (map-indexed #(entry %1 %2 :attribute) (fv attrs "elems")))
+     :types (vec (map-indexed #(entry %1 %2 :type) (fv types "elems")))}))
+
+(def ^:private key-order [:index :name :kind :of :def :c-type :read :known-size :predicate :getter :parser :printer :builder
+                          :members :elem])
+
+(defn- emit [^StringBuilder sb x ^long ind]
+  (cond
+    (map? x)
+    (do (.append sb "{")
+        (let [ks (sort-by #(let [i (.indexOf ^java.util.List key-order %)] (if (neg? i) 99 i)) (keys x))]
+          (doseq [[j k] (map-indexed vector ks)]
+            (when (pos? j) (.append sb " "))
+            (.append sb (pr-str k)) (.append sb " ")
+            (emit sb (get x k) ind)))
+        (.append sb "}"))
+    (and (vector? x) (seq x) (map? (first x)))
+    (do (.append sb "[")
+        (doseq [[j e] (map-indexed vector x)]
+          (when (pos? j) (.append sb "\n") (dotimes [_ (inc ind)] (.append sb " ")))
+          (emit sb e (inc ind)))
+        (.append sb "]"))
+    :else (.append sb (pr-str x))))
+
+(defn table-text
+  "The table's text: a header comment, then the map, one entry a line group."
+  ^String [t]
+  (let [sb (StringBuilder.)]
+    (.append sb ";; mlir/bytecode-builtin.edn: the builtin dialect's bytecode encodings (doc/mlir/BYTECODE.md), made by\n")
+    (.append sb ";; bin/repr-mlir bytecode td (arbace.repr.mlir.bytecode-td) from llvm-project 23.1.5's\n")
+    (.append sb ";; mlir/include/mlir/IR/BuiltinDialectBytecode.td as BytecodeDialectGen.cpp reads it; do not edit\n")
+    (.append sb "{:dialect ") (.append sb (pr-str (:dialect t)))
+    (doseq [k [:attributes :types]]
+      (.append sb "\n ") (.append sb (pr-str k)) (.append sb "\n [")
+      (doseq [[j e] (map-indexed vector (get t k))]
+        (when (pos? j) (.append sb "\n  "))
+        (emit sb e 2))
+      (.append sb "]"))
+    (.append sb "}\n")
+    (.toString sb)))
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn -main [& args]
+  (let [[verb a b] args]
+    (case verb
+      "table" (let [s (table-text (table a))]
+                (with-open [o (java.io.FileOutputStream. ^String b)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))
+                (println "wrote" b))
+      "check" (let [s (table-text (table a)) old (slurp-text b)]
+                (if (= s old)
+                  (println "bytecode td: the table regenerated is" b "byte for byte")
+                  (do (println "FAIL: bytecode td: the table regenerated differs from" b) (System/exit 1))))
+      (do (println "usage: table INCLUDE OUT | check INCLUDE FILE") (System/exit 2)))))
