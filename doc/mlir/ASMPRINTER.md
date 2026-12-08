@@ -74,7 +74,10 @@ saved and restored per isolated region, `%argN` for entry-block arguments, `%N` 
 invalid character escaped), result groups (`%x:3`) as `getResultIDAndNumber` makes them; a multi-result op without
 `OpAsmOpInterface` names the first value of each ODS result group as `genOpAsmInterface` generates; `^bbN` labels and their
 predecessor comments (`// pred: ^bb0`, `// 2 preds: ...`); `-mlir-print-unique-ssa-ids` and the generic form number
-uniquely (`shouldPrintUniqueSSAIDs`). The hooks see the op's form and, for `arith.muli`'s vscale name, the operands'
+uniquely (`shouldPrintUniqueSSAIDs`). `OpAsmPrinter::shadowRegionArgs` (SSANameState::shadowRegionArgs, called by an op's
+custom printer: test.isolated_region's) is register-op!'s `:shadow-region-args` (`(fn [op] -> [[region-index [operand
+...]] ...])`, the operands as written): the region's entry arguments take the operands' printed names after the numbering,
+when the op prints custom. The hooks see the op's form and, for `arith.muli`'s vscale name, the operands'
 defining ops (`names/*defining-op*`).
 
 ### AliasInitializer and AliasState (`initialize-aliases`)

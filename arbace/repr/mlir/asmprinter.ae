@@ -542,10 +542,28 @@
                         :else (str "  // " (count ps) " preds: " (str/join ", " (map #(str "^" (name %)) (sort-by order ps)))))))))
       (apply list 'region new-blocks))))
 
+(defn- shadow-region-args!
+  "SSANameState::shadowRegionArgs, called by an op's custom printer (OpAsmPrinter::shadowRegionArgs): the entry block's
+  arguments of a region take the names of the values given (printValueID with its result number, without the `%`), after
+  the numbering (the %argN counters already spent). The op's hook: register-op!'s :shadow-region-args, (fn [op] ->
+  [[region-index [operand-as-written-or-nil ...]] ...])."
+  [st op resolve]
+  (when-let [f (when-not (or (:generic? st) (contains? *broken* :result-names) (nil? (asm/op-printer (op-name op))))
+                 (get (.get ^java.util.Map asm/op-registry (op-name op)) :shadow-region-args))]
+    (doseq [[ri vs] (f op)
+            :let [blk (second (nth (op-regions op) ri nil))]
+            :when (seq? blk)
+            [i v] (map-indexed vector vs)
+            :when (and v (< (long i) (count (nth blk 2))))]
+      (let [bid (id-of (:blocks st) blk)]
+        (.put ^HashMap (:ids st) [:a bid i] :named)
+        (.put ^HashMap (:names st) [:a bid i] (subs (name (resolve v)) 1))))))
+
 (defn- rename-op [st op scopes bnames comments]
   (let [o (op-opts op)
         resolve (fn [s] (let [[base k] (use-key s)]
                           (if-let [t (some #(.get ^HashMap % [base k]) scopes)] (symbol t) s)))
+        _ (shadow-region-args! st op resolve)
         o (cond-> o
             (contains? o :succ) (update :succ (fn [ss] (mapv #(or (.get ^HashMap bnames %) %) ss)))
             (contains? o :regions) (update :regions (fn [rs] (mapv #(rename-region st % scopes comments) rs))))]
