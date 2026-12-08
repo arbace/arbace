@@ -37195,3 +37195,25 @@ none (the header's 23.1.7). Self-test controls: a gcc16 row without the field, w
 does not name (each refused), beside a holding gcc16 row and a clang23 row. A mutant (one row's field removed) gives 1 problem in
 `--judge`. RVS106's decided text in doc/asm/RISCV64-SURVEY.md states it. The rows stay n/a. Alternatives: (b) rebuild the 11
 natively with gcc 16.2, (c) by design until then (not taken, the user).
+
+## 2026-12-08 - queue 629: D625-2 (a), every crop's n/a and budget classes checked (branch 629-d625-prepared)
+
+The user's decision D625-2 (a) (2026-12-08, queue 625's findings 4-6). test/crops/crops.edn: an `:na-rules` entry for each of the
+12 crops that had none (`:rules {}`), so crops.score's `na-problems` checks every `:na` class of all 15 crops and, new,
+every `:budget` class (`budget-class-problems`). `decided-problems` replaces the bare `#"the user"`: a citation of the user's with
+its date, and no pending wording ("for the user", "to confirm", "awaiting", "proposed", "a proposal", "pending the user") unless a
+citation of the user's follows it (the proposal settled, its history kept: Haskell's `:process`, `:skipped`, Python's
+`:tracemalloc-driver-depth` pass so). Self-test controls for the wording and, finding 4, for `na-keyed-problems` as a whole
+(its `:decided` check, no control, a control the key takes) on the tree's `:gcc-version`. Before the fixes the widened check
+raised 24 problems over 19 classes; the stale texts were fixed by citing the decisions that settled them, each found in the
+record: x86-64's six cross classes (doc/JOURNAL.md, 2026-11-22, "the user's decisions on the burst's by-design and counting
+questions": the cross judge's 723 rows count out of the cases; the classes file's header already said so), Python's
+`:forkserver-preload` (535-1 (a), "queue 535's decisions (the user's, through the main session)", 2026-11-23), Go's AOT `:no-forms`
+and eval `:speed` (doc/go/GOI-DESIGN-REVIEW.md, "Decided (2026-11-05, the user)": Proposals 2 (b) and 3 (b); queue 625 had listed
+`:no-forms` as naming no decision: its text named only GC47, G1, GPS9, GPS43), Scheme's `:ecraven-reader-corners` (SCS31 (a)) and
+`:chibi-optional-fallback` (SCS28 (a); doc/scheme/SCHEME-SURVEY.md, "Decided (the user, 2026-11-17, round 51)"), riscv64's goroot
+`:speed` (RVS110 (a)), arm64's goroot `:speed` (RVS130, the user's 2026-12-08 "a64i's :speed kept", numbered here: the next free RVS
+number, RVS122 being taken; recorded in doc/asm/RISCV64-SURVEY.md). Left refused, not invented: Scheme's `:suite-ill-formed` (2 rows;
+SCS3 (b) was the main session's recommendation, 2026-11-08) and WebAssembly's `:go-action` (2 rows; goi's check's rule), and
+WebAssembly's `:go-speed` until D625-3 (a)'s commit. `--judge --strict`: 4 problems (those three classes), no completeness changed.
+doc/CROPS-SCORE.md, "Decided (the user, 2026-12-08): D625-2 (a)". Alternative: (b) keep the check to three crops (not taken).

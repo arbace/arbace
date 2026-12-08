@@ -3218,6 +3218,9 @@ The user's decisions of 2026-12-07 (doc/JOURNAL.md, "the plan to 100%"):
   doc/go/GOI-DESIGN-REVIEW.md) stay as written.
 - **RVS111** (a), the user, 2026-12-07: the 14 vendor `:assembler` lines are built with the 28 where no vendor relocation is needed,
   else `:vendor` `:na` under RVS4 (a).
+- **RVS130** (the user, 2026-12-08, with D625-1/2/3; RVS122 was taken): a64i's goroot `:speed` class (`:budget`) is kept, a
+  program over its budget in test/asm/a64i-goroot/budget.edn (RVS110 (a)'s form, RVS121); its `:decided` cites it, so D625-2
+  (a)'s check takes it.
 
 **Who builds what:**
 - the torture agent: R3-R5, `:frame-pointer`, `:exec-stack` (RVS108) and the `fp` fault, plus its own RVS100 (b) and
