@@ -2272,6 +2272,27 @@ covers what.
   `test/mlir/verify-ods-results.edn` and `test/mlir/controls-verify-ods.edn` quote the MLIR tests' expected diagnostics and
   ODS's summaries: these two are under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
   `test/mlir/verify_ods_check.ae` is Arbace's own.
+- `arbace/mlir/llvm.ae` and `arbace/mlir/llvm/{ir,writer,tool}.ae` (`arbace.mlir.llvm`, `.ir`, `.writer`, `.tool`, MLIR's crop, ML9,
+  doc/mlir/TRANSLATE.md; queue 633, track Q): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/mlir/corpora.edn`), function for function: `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp` (`translateModuleToLLVMIR`,
+  `prepareLLVMModule`, `getLLVMConstant`, `convertDenseElementsAttr`, `buildSequentialConstant`, the globals, aliases, ifuncs and
+  comdats, `convertFunctionSignatures`, `convertOneFunction`'s attributes, `convertArgAndResultAttrs`, `convertMLIRAttributeToLLVM`,
+  the blocks in dominance order and `connectPHINodes`, `convertDialectAttributes`, `setLoopMetadata`, the branch weights, the
+  ident, command line and dependent libraries' metadata), `TypeToLLVM.cpp`, `LoopAnnotationTranslation.cpp`,
+  `Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp` (the ops whose builder is C++, `convertMetadataAttr`, `convertModuleFlagsOp`,
+  `convertLinkerOptionsOp`, `amendOperationImpl`'s `llvm.mmra`) and the `llvmBuilder`s of `mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td`;
+  `mlir/lib/Tools/mlir-translate/MlirTranslateMain.cpp` and `mlir/lib/Support/ToolUtilities.cpp` (the driver and its split);
+  `llvm/lib/IR/AsmWriter.cpp` (the module's print: `printModule`, `SlotTracker`'s numbering, `writeConstantInternal`,
+  `writeAPFloatInternal`, the attribute groups, the comdats' order), `Attributes.cpp` (`getAsString`, the sort of the attributes,
+  `MemoryEffects`' print), `ConstantFold.cpp` (the folds of the binary operators, casts, compares, `insertvalue` and
+  `extractvalue`), `Constants.cpp` (`ConstantArray::get`, `ConstantStruct::get`, `ConstantVector::get`), `DataLayout.cpp`,
+  `MDBuilder.cpp`, `MemoryModelRelaxationAnnotations.cpp`, `llvm/include/llvm/IR/FixedMetadataKinds.def` (the kinds' order),
+  `llvm/include/llvm/Analysis/TargetFolder.h` and `llvm/include/llvm/IR/IRBuilder.h` (what the builder folds),
+  `llvm/lib/Support/ModRef.cpp` and `llvm/lib/TargetParser/Triple.cpp` (the MSVC environment); no code copied. Its records
+  `test/mlir/translate-results.edn`, `test/mlir/divergences-translate.edn` and `test/mlir/controls-translate.edn` quote the pinned
+  `mlir/test/Target/LLVMIR`'s file names and FileCheck's messages over their CHECK lines: these three are under the Apache License
+  2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/translate_check.ae` and
+  `bin/lib/repr-mlir/translate.bash` are Arbace's own.
 - `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
   `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:

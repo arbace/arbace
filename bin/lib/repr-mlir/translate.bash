@@ -11,6 +11,7 @@
 #       test/mlir/translate-results.edn (--record writes it), every non-pass in a class of test/mlir/divergences-translate.edn,
 #       the negative controls of test/mlir/controls-translate.edn; --part K/N --save OUT runs one part of the files into OUT,
 #       --judge OUT... judges (and with --record records) the parts together
+caller=$PWD
 cd "$root" || exit 1
 case ${1:-} in
   check)
@@ -26,8 +27,8 @@ case ${1:-} in
     file=$1; shift
     tr_args="\"mlir-translate\" \"-mlir-to-llvmir\""
     for a in "$@"; do tr_args="$tr_args \"${a//\"/\\\"}\""; done
-    case $file in /*) abs=$file ;; *) abs=$PWD/$file ;; esac
-    arbace_tool -e "(require 'arbace.mlir.llvm.tool)" -e "(let [r (try (arbace.mlir.llvm.tool/mlir-translate {:cwd \"$PWD\"} [$tr_args \"$abs\"])
+    case $file in /*) abs=$file ;; *) abs=$caller/$file ;; esac
+    arbace_tool -e "(require 'arbace.mlir.llvm.tool)" -e "(let [r (try (arbace.mlir.llvm.tool/mlir-translate {:cwd \"$caller\"} [$tr_args \"$abs\"])
                      (catch arbace.lang.ExceptionInfo e (binding [*out* *err*] (println (str \"refused: \" (ex-message e)))) (System/exit 3)))]
         (.write System/out ^bytes (:stdout r)) (.flush System/out)
         (.write System/err ^bytes (:stderr r)) (.flush System/err)

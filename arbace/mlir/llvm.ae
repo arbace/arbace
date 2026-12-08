@@ -236,6 +236,42 @@
 
 (defn- total-count ^long [lt] (if (or (ir/array-type? lt) (ir/vec-type? lt)) (* (ir/elem-count lt) (total-count (ir/elem-type lt))) 1))
 
+(defn- agg-elem-type [t i] (if (ir/struct-type? t) (nth (first (ir/struct-body t)) i) (ir/elem-type t)))
+(defn- agg-count ^long [t] (if (ir/struct-type? t) (count (first (ir/struct-body t))) (long (ir/elem-count t))))
+
+(defn- aggregate-element
+  "Constant::getAggregateElement: the element i of a constant aggregate (an aggregate's own, a zero's zero, an undef's undef,
+  a poison's poison), nil for another constant (an expression, a global)."
+  [c i]
+  (let [t (:t c) i (long i)]
+    (when (and (or (ir/struct-type? t) (ir/array-type? t) (ir/vec-type? t)) (< -1 i (agg-count t)))
+      (case (:k c)
+        (:array :struct :vector) (nth (:elts c) i nil)
+        :zero (ir/zero-of (agg-elem-type t i))
+        :undef (ir/c-undef (agg-elem-type t i))
+        :poison (ir/c-poison (agg-elem-type t i))
+        nil))))
+
+(defn- fold-extractvalue
+  "ConstantFoldExtractValueInstruction (ConstantFold.cpp): nil when it does not fold."
+  [c idxs]
+  (if (empty? idxs) c (when-let [e (aggregate-element c (first idxs))] (recur e (rest idxs)))))
+
+(defn- fold-insertvalue
+  "ConstantFoldInsertValueInstruction: the aggregate with the element at idxs replaced, ConstantStruct::get or ConstantArray::get
+  normalizing it (all zero, all undef, all poison); nil when an element is not a constant aggregate's."
+  [agg v idxs]
+  (if (empty? idxs)
+    v
+    (let [t (:t agg)
+          es (mapv #(aggregate-element agg %) (range (agg-count t)))]
+      (when (every? some? es)
+        (let [i (long (first idxs))
+              inner (fold-insertvalue (nth es i) v (rest idxs))]
+          (when-not inner (refuse "folding insertvalue into a constant that is not an aggregate"))
+          (let [es (assoc es i inner)]
+            (if (ir/struct-type? t) (ir/c-struct t es) (ir/c-array t es))))))))
+
 (defn constant-of
   "getLLVMConstant(llvmType, attr)."
   [lt a]
@@ -482,6 +518,19 @@
     (when-let [m (get as :memory_effects)] (conj! out (list :memory (memory-effects m))))
     (persistent! out)))
 
+(defn- denormal-fpenv-str
+  "convertDenormalFPEnvAttribute, then DenormalFPEnv::print(OS, OmitIfSame = true) (llvm/lib/Support/FloatingPointMode.cpp,
+  llvm/include/llvm/ADT/FloatingPointMode.h's DenormalMode::print with its non-legacy names): the text inside denormal_fpenv(...)."
+  [a]
+  (let [m (nth (resolve-alias a) 3)
+        k #(enum-str (get m %))
+        dflt [(k :default_output_mode) (k :default_input_mode)]
+        f32 [(k :float_output_mode) (k :float_input_mode)]
+        mode (fn [[o i]] (if (= o i) o (str o "|" i)))]
+    (if (= f32 dflt)
+      (mode dflt)
+      (str (when (not= dflt ["ieee" "ieee"]) (str (mode dflt) ", ")) "float: " (mode f32)))))
+
 (defn- fn-attributes
   "A function's attributes: convertFunctionAttributes and the passthrough (every function), then convertOneFunction's (a
   definition's alone: the arm states, target-cpu ... instrument-function-exit), as attribute values."
@@ -491,11 +540,7 @@
     (when-let [t (get as :target_features)] (conj! out ["target-features" (let [m (nth (resolve-alias t) 3)] (str/join "," (:features m)))]))
     (when-let [fp (get as :frame_pointer)] (conj! out ["frame-pointer" (enum-str fp)]))
     (when-let [u (get as :uwtable_kind)] (let [k (enum-str u)] (case k "none" nil "sync" (conj! out '(:uwtable "sync")) "async" (conj! out :uwtable))))
-    (when-let [v (get as :denormal_fpenv)] (refuse "denormal_fpenv"))
-    (when-let [v (get as :intel_reqd_sub_group_size)] (refuse "kernel attributes"))
-    (when-let [v (get as :vec_type_hint)] (refuse "kernel attributes"))
-    (when-let [v (get as :work_group_size_hint)] (refuse "kernel attributes"))
-    (when-let [v (get as :reqd_work_group_size)] (refuse "kernel attributes"))
+    (when-let [v (get as :denormal_fpenv)] (conj! out (list :denormal_fpenv (denormal-fpenv-str v))))
     (when-let [v (get as :instrument)] (refuse "instrument"))
     (when-let [p (get as :passthrough)] (doseq [e (resolve-alias p)] (conj! out (passthrough-attr e))))
     (when defined?
@@ -528,7 +573,17 @@
   [f]
   (let [as (op-attrs f)]
     (vec (keep identity
-               [(when-let [e (resolve-alias (get as :function_entry_count))]
+               [;; convertFunctionKernelAttributes
+                (when-let [h (resolve-alias (get as :vec_type_hint))]
+                  (let [m (nth h 3) t (resolve-alias (:hint m)) t (if (and (seq? t) (= 'type (first t))) (second t) t)]
+                    ["!vec_type_hint" (md-tuple [(md-const (ir/c-undef (ltype t))) (md-const (ir/c-int 'i32 (if (true? (:is_signed m)) 1 0)))])]))
+                (when-let [a (get as :work_group_size_hint)]
+                  ["!work_group_size_hint" (md-tuple (map #(md-const (ir/c-int 'i32 %)) (dense-i32 a)))])
+                (when-let [a (get as :reqd_work_group_size)]
+                  ["!reqd_work_group_size" (md-tuple (map #(md-const (ir/c-int 'i32 %)) (dense-i32 a)))])
+                (when-let [a (get as :intel_reqd_sub_group_size)]
+                  ["!intel_reqd_sub_group_size" (md-tuple [(md-const (ir/c-int 'i32 (int-value a)))])])
+                (when-let [e (resolve-alias (get as :function_entry_count))]
                   (let [m (nth e 3)
                         synthetic? (= "synthetic" (enum-str (:count_type m)))
                         imports (let [i (:imports m)] (cond (nil? i) [] (sequential? i) i :else [i]))
@@ -759,12 +814,17 @@
   (refuse-aa f)
   (if-let [g (access-groups-md f)] [["!llvm.access.group" g]] []))
 
+(defn- sync-scope
+  "getLLVMSyncScope: the op's syncscope name, nil for the system scope (LLVMContext's \"\", SyncScope::System, printed without one)."
+  [f]
+  (let [ss (attr f :syncscope)] (when-not (or (nil? ss) (= "" ss)) ss)))
+
 (defn- mem-opts
   "A load's or store's trailing options: :atomic, :syncscope, :align, :volatile, :md."
   [f t]
   (let [ord (orderings (long (int-value (or (attr f :ordering) 0))))
         al (when-let [a (attr f :alignment)] (let [n (long (int-value a))] (when (pos? n) n)))]
-    {:volatile (flag? f :volatile_) :atomic ord :syncscope (attr f :syncscope) :align (or al (ir/abi-align t))
+    {:volatile (flag? f :volatile_) :atomic ord :syncscope (sync-scope f) :align (or al (ir/abi-align t))
      :md (into (md-kind-attachments f) (aa-attachments f))}))
 
 (defn- opts-list [o keys] (mapcat (fn [k] (let [v (get o k)] (when (and (some? v) (not= v false) (not= v [])) [k v]))) keys))
@@ -1001,14 +1061,14 @@
                                (set-result! f (if (and (ir/constant? c) (= :int (:k c)))
                                                 (if (zero? (.signum (biginteger (:n c)))) b a)
                                                 (emit! {:t (:t a) :form (fn [w] (apply list 'select (concat fmf [(tv w c) (tv w a) (tv w b)])))}))))
+        ;; IRBuilder::CreateFreeze folds nothing
         (= nm "llvm.freeze") (let [[a] (operand-values f)]
-                               (set-result! f (if (ir/constant? a) (refuse "folding freeze")
-                                                  (emit! {:t (:t a) :form (fn [w] (list 'freeze (:t a) ((:v w) a)))}))))
+                               (set-result! f (emit! {:t (:t a) :form (fn [w] (list 'freeze (:t a) ((:v w) a)))})))
         (= nm "llvm.extractvalue") (let [[a] (operand-values f) pos (dense-i32 (attr f :position)) rt (result-type f)]
-                                     (set-result! f (if (ir/constant? a) (refuse "folding extractvalue")
+                                     (set-result! f (or (when (ir/constant? a) (fold-extractvalue a pos))
                                                         (emit! {:t rt :form (fn [w] (apply list 'extractvalue (tv w a) pos))}))))
         (= nm "llvm.insertvalue") (let [[a v] (operand-values f) pos (dense-i32 (attr f :position))]
-                                    (set-result! f (if (and (ir/constant? a) (ir/constant? v)) (refuse "folding insertvalue")
+                                    (set-result! f (or (when (and (ir/constant? a) (ir/constant? v)) (fold-insertvalue a v pos))
                                                        (emit! {:t (:t a) :form (fn [w] (apply list 'insertvalue (tv w a) (tv w v) pos))}))))
         (= nm "llvm.extractelement") (let [[a i] (operand-values f) rt (result-type f)]
                                        (set-result! f (if (and (ir/constant? a) (ir/constant? i)) (refuse "folding extractelement")
@@ -1041,7 +1101,7 @@
                            (emit! {:t rt :form (fn [w] (apply list 'getelementptr (concat flags [et (tv w base)] (map #(tv w %) idxs))))}))))
         (= nm "llvm.va_arg") (let [[a] (operand-values f) rt (result-type f)]
                                (set-result! f (emit! {:t rt :form (fn [w] (list 'va_arg (tv w a) rt))})))
-        (= nm "llvm.fence") (let [ord (orderings (long (int-value (attr f :ordering)))) ss (attr f :syncscope)]
+        (= nm "llvm.fence") (let [ord (orderings (long (int-value (attr f :ordering)))) ss (sync-scope f)]
                               (emit! {:t 'void :void? true :form (fn [_] (apply list 'fence ord (when ss [:syncscope ss])))}))
         (= nm "llvm.landingpad") (let [rt (result-type f) cls (operand-values f)]
                                    (set-result! f (emit! {:t rt :form (fn [w] (apply list 'landingpad rt
@@ -1383,7 +1443,8 @@
                 fns (vec (for [o body :when (= "llvm.func" (op-name o))] (atom (function-record o))))]
             (doseq [o body]
               (let [n (op-name o)]
-                (when-not (#{"llvm.mlir.global" "llvm.mlir.alias" "llvm.mlir.ifunc" "llvm.func" "llvm.comdat" "llvm.module_flags" "llvm.linker_options" "llvm.named_metadata"} n)
+                (when-not (#{"llvm.mlir.global" "llvm.mlir.alias" "llvm.mlir.ifunc" "llvm.func" "llvm.comdat" "llvm.module_flags" "llvm.linker_options" "llvm.named_metadata"
+                                 "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)
                   (refuse (str "the top-level operation " n)))))
             (swap! *m* assoc :globals globals :aliases aliases* :ifuncs ifuncs :functions fns
                    :by-name (merge (into {} (for [g globals] [(:name g) (ir/c-global (gv-ptr (:as g)) (:name g))]))
@@ -1404,6 +1465,23 @@
                                        :else init)]
                             (assoc g :init init)))))
             (swap! *m* assoc :aliases (vec (for [a aliases*] (assoc a :aliasee (initializer-value (:region a))))))
+            ;; llvm.mlir.global_ctors and global_dtors: appendToGlobalCtors/Dtors (ModuleUtils.cpp's appendToGlobalArray), each
+            ;; entry erasing the array's global and appending a new one with the entry added; an empty list a zero array
+            (doseq [o body :let [n (op-name o)] :when (#{"llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)]
+              (let [ctor? (= n "llvm.mlir.global_ctors")
+                    gname (if ctor? "llvm.global_ctors" "llvm.global_dtors")
+                    syms (resolve-alias (attr o (if ctor? :ctors :dtors)))
+                    prios (resolve-alias (attr o :priorities))
+                    et '(struct i32 ptr ptr)
+                    entries (vec (for [[sym prio] (map vector syms prios)]
+                                   (let [fname (second (resolve-alias sym))
+                                         fv (or (lookup-function-global fname) (fail (str "unknown function " fname)))]
+                                     (ir/c-struct et [(ir/c-int 'i32 (int-value prio)) fv (ir/zero-of 'ptr)]))))
+                    at (list 'array (count entries) et)
+                    g {:kind :global :name gname :t at :as 0 :linkage :appending :constant false
+                       :init (if (empty? entries) (ir/c-zero at) (ir/c-array at entries))}]
+                (swap! *m* update :globals (fn [gs] (conj (vec (remove #(= gname (:name %)) gs)) g)))
+                (swap! *m* update :by-name assoc gname (ir/c-global 'ptr gname))))
             ;; the other top-level operations, in order: the module flags, the linker options, the named metadata
             (doseq [o body]
               (case (op-name o)
