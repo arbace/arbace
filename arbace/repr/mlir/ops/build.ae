@@ -206,15 +206,27 @@
 
 (def ^:private names-cache (atom [nil nil]))
 
+(defn- percent-tokens
+  "The section's `%` tokens [START END] as the lexer gives them (comments skipped, a dialect symbol's body taken whole); up
+  to a lexer error, the tokens before it."
+  [^String t]
+  (try (vec (keep (fn [[k s e]] (when (= k :percent) [s e])) (l/tokens t)))
+       (catch arbace.lang.ExceptionInfo _
+         (loop [pos 0 out []]
+           (let [[k s e] (l/next-token t pos)]
+             (case k
+               (:eof :error) out
+               (recur (long e) (if (= k :percent) (conj out [s e]) out))))))))
+
 (defn section-ssa-names
-  "Every SSA name the section's text spells (`%x` as \"x\", `%x#1` and `%x:2` as \"x\"), so that the values a parser
-  builds are named apart from every value the text defines or uses."
+  "Every SSA name the section's tokens spell (`%x` as \"x\", `%x#1` and `%x:2` as \"x\"), so that the values a parser
+  builds are named apart from every value the text defines or uses. The lexer's tokens, not the raw text: a comment's
+  `%arg0` (a CHECK line's) names no value (queue 633, D's finding on Dialect/Linalg/transform-op-peel-and-vectorize.mlir)."
   [p]
   (let [^String t (l/text p) [k v] @names-cache]
     (if (identical? k t)
       v
-      (let [m (re-seq #"%([0-9]+|[A-Za-z_$.\-][A-Za-z0-9_$.\-]*)" t)
-            v (into #{} (map second) m)]
+      (let [v (into #{} (map (fn [[s e]] (subs t (inc (long s)) e))) (percent-tokens t))]
         (reset! names-cache [t v])
         v))))
 

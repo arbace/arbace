@@ -1,0 +1,259 @@
+(ns arbace.repr.mlir.apfloat
+  "MLIR's floating point values as its printer prints them (queue 633, track E2b; doc/mlir/ASMPRINTER.md): a port of
+  llvmorg-23.1.5's llvm/lib/Support/APFloat.cpp IEEEFloat::toString (toStringImpl, both AdjustToPrecision), the decimal
+  conversion convertFromString makes (round to nearest, ties to even), bitcastToAPInt's encoding, and
+  mlir/lib/IR/AsmPrinter.cpp's printFloatValue; with mlir/lib/AsmParser's reading of a literal (Token::getFloatingPointValue:
+  the text as a double, then APFloat::convert to the type's semantics, ties to even; a hexadecimal integer literal the
+  value's bits). Apache-2.0 WITH LLVM-exception (LICENSE.md).
+
+  A value is {:sem S :cat (:zero :normal :inf :nan) :neg bool :exp E :sig N :bits B}: as IEEEFloat holds it, `exp` the
+  unbiased exponent of the significand's leading bit and `sig` the significand of `precision` bits (a denormal's `exp` the
+  minimum exponent, its `sig` below 2^(p-1)); a NaN keeps its bits. The semantics are the IEEE ones MLIR's builtin types
+  name (f16, bf16, tf32, f32, f64, f80, f128); the 8-, 6- and 4-bit kinds are not ported (`semantics` gives nil)."
+  (:import [java.math BigInteger]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private sems
+  ;; llvm/lib/Support/APFloat.cpp's fltSemantics: maxExponent, minExponent, precision, sizeInBits; f80 with an explicit integer bit
+  {"f16" {:name "f16" :emax 15 :emin -14 :p 11 :bits 16}
+   "bf16" {:name "bf16" :emax 127 :emin -126 :p 8 :bits 16}
+   "tf32" {:name "tf32" :emax 127 :emin -126 :p 11 :bits 19}
+   "f32" {:name "f32" :emax 127 :emin -126 :p 24 :bits 32}
+   "f64" {:name "f64" :emax 1023 :emin -1022 :p 53 :bits 64}
+   "f80" {:name "f80" :emax 16383 :emin -16382 :p 64 :bits 80 :explicit true}
+   "f128" {:name "f128" :emax 16383 :emin -16382 :p 113 :bits 128}})
+
+(defn semantics "The semantics of a float type's name, or nil (not ported)." [^String type-name] (get sems type-name))
+
+(def ^:private two (BigInteger/valueOf 2))
+(def ^:private ^BigInteger ten BigInteger/TEN)
+
+(defn- pow10 ^BigInteger [^long n] (.pow ten (int n)))
+
+(defn- round-rational
+  "The value num/den (positive) rounded to nearest, ties to even, in `sem`: [cat exp sig] (overflow to :inf, underflow to
+  :zero), convertFromString's and convert's rounding."
+  [sem ^BigInteger num ^BigInteger den]
+  (let [p (long (:p sem)) emin (long (:emin sem)) emax (long (:emax sem))
+        ;; e with 2^e <= num/den < 2^(e+1)
+        e0 (- (.bitLength num) (.bitLength den))
+        e (if (>= (.compareTo (if (neg? e0) (.shiftLeft num (int (- e0))) num)
+                              (if (neg? e0) den (.shiftLeft den (int e0))))
+                  0)
+            e0 (dec e0))
+        exp (max e emin)
+        shift (- (dec p) exp)
+        ;; sig-exact = num/den * 2^shift
+        n (if (neg? shift) num (.shiftLeft num (int shift)))
+        d (if (neg? shift) (.shiftLeft den (int (- shift))) den)
+        qr (.divideAndRemainder n d)
+        ^BigInteger q (aget qr 0) ^BigInteger r (aget qr 1)
+        c (.compareTo (.shiftLeft r 1) d)
+        q (if (or (pos? c) (and (zero? c) (.testBit q 0))) (.add q BigInteger/ONE) q)
+        [exp ^BigInteger q] (if (>= (.bitLength q) (inc p)) [(inc exp) (.shiftRight q 1)] [exp q])]
+    (cond (zero? (.signum q)) [:zero 0 BigInteger/ZERO]
+          (> exp emax) [:inf 0 BigInteger/ZERO]
+          :else [:normal exp q])))
+
+(defn- make [sem cat neg exp sig] {:sem sem :cat cat :neg (boolean neg) :exp exp :sig sig})
+
+(defn from-decimal
+  "APFloat(sem, text) (convertFromString): a decimal literal `[-+]?D[.D][(e|E)[-+]?D]` rounded to nearest, ties to even."
+  [sem ^String s]
+  (let [m (re-matches #"([-+]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([-+]?[0-9]+))?" s)
+        _ (when-not m (throw (ex-info (str "apfloat: not a decimal literal: " s) {:text s})))
+        [_ sign ip fp ex] m
+        digits (str ip (or fp ""))
+        d (if (= "" digits) BigInteger/ZERO (BigInteger. digits))
+        e10 (- (if ex (Long/parseLong (if (.startsWith ^String ex "+") (subs ex 1) ex)) 0) (count (or fp "")))
+        neg (= sign "-")]
+    (if (zero? (.signum d))
+      (make sem :zero neg 0 BigInteger/ZERO)
+      (let [[cat exp sig] (if (neg? e10) (round-rational sem d (pow10 (- e10))) (round-rational sem (.multiply d (pow10 e10)) BigInteger/ONE))]
+        (make sem cat neg exp sig)))))
+
+(defn- exact-rational
+  "A finite nonzero value as [num den] (positive)."
+  [{:keys [exp sig sem]}]
+  (let [s (- (long exp) (dec (long (:p sem))))]
+    (if (neg? s) [sig (.shiftLeft BigInteger/ONE (int (- s)))] [(.shiftLeft ^BigInteger sig (int s)) BigInteger/ONE])))
+
+(defn convert
+  "APFloat::convert(sem, rmNearestTiesToEven): the value in other semantics."
+  [v sem]
+  (case (:cat v)
+    :normal (let [[n d] (exact-rational v) [cat exp sig] (round-rational sem n d)] (make sem cat (:neg v) exp sig))
+    :nan (make sem :nan (:neg v) 0 BigInteger/ZERO)
+    (make sem (:cat v) (:neg v) 0 BigInteger/ZERO)))
+
+(defn from-bits
+  "APFloat(sem, APInt bits): the value of a bit pattern (a hexadecimal literal's)."
+  [sem ^BigInteger bits]
+  (let [p (long (:p sem)) nbits (long (:bits sem)) explicit (:explicit sem)
+        mbits (if explicit p (dec p))
+        ebits (- nbits mbits 1)
+        neg (.testBit bits (int (dec nbits)))
+        mant (.and bits (.subtract (.shiftLeft BigInteger/ONE (int mbits)) BigInteger/ONE))
+        ef (.longValue (.and (.shiftRight bits (int mbits)) (BigInteger/valueOf (dec (bit-shift-left 1 ebits)))))
+        all-ones (dec (bit-shift-left 1 ebits))
+        bias (long (:emax sem))
+        frac (if explicit (.clearBit mant (int (dec p))) mant)]
+    (cond (= ef all-ones) (if (zero? (.signum frac)) (make sem :inf neg 0 BigInteger/ZERO) (assoc (make sem :nan neg 0 BigInteger/ZERO) :bits bits))
+          (zero? ef) (if (zero? (.signum mant)) (make sem :zero neg 0 BigInteger/ZERO) (make sem :normal neg (:emin sem) mant))
+          :else (make sem :normal neg (- ef bias) (if explicit mant (.setBit mant (int (dec p))))))))
+
+(defn to-bits
+  "bitcastToAPInt: the value's bit pattern."
+  ^BigInteger [{:keys [sem cat neg exp ^BigInteger sig] :as v}]
+  (if (= cat :nan)
+    (:bits v)
+    (let [p (long (:p sem)) nbits (long (:bits sem)) explicit (:explicit sem)
+          mbits (if explicit p (dec p)) ebits (- nbits mbits 1)
+          all-ones (dec (bit-shift-left 1 ebits)) bias (long (:emax sem))
+          [ef mant] (case cat
+                      :zero [0 BigInteger/ZERO]
+                      :inf [all-ones (if explicit (.shiftLeft BigInteger/ONE (int (dec p))) BigInteger/ZERO)]
+                      :normal (if (.testBit sig (int (dec p)))
+                                [(+ (long exp) bias) (if explicit sig (.clearBit sig (int (dec p))))]
+                                [0 sig]))
+          b (.or (.shiftLeft (BigInteger/valueOf ef) (int mbits)) mant)]
+      (if neg (.setBit b (int (dec nbits))) b))))
+
+(defn equal?
+  "bitwiseIsEqual."
+  [a b]
+  (and (= (:cat a) (:cat b)) (= (:neg a) (:neg b))
+       (case (:cat a) :normal (and (= (long (:exp a)) (long (:exp b))) (= (:sig a) (:sig b))) :nan (= (:bits a) (:bits b)) true)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; IEEEFloat::toString (APFloat.cpp:4049-4344)
+
+(defn- adjust-sig
+  "AdjustToPrecision(APInt&, exp, FormatPrecision): [significand exp]."
+  [^BigInteger sig ^long exp ^long fp]
+  (let [bits (.bitLength sig)
+        required (quot (+ (* fp 196) 58) 59)]
+    (if (<= bits required)
+      [sig exp]
+      (let [removable (quot (* (- bits required) 59) 196)]
+        (if (zero? removable) [sig exp] [(.divide sig (pow10 removable)) (+ exp removable)])))))
+
+(defn- adjust-buffer
+  "AdjustToPrecision(buffer, exp, FormatPrecision): the buffer holds the digits least significant first."
+  [^StringBuilder buf ^long exp ^long fp]
+  (let [n (.length buf)]
+    (if (<= n fp)
+      exp
+      (let [first-sig (- n fp)]
+        (if (< (int (.charAt buf (dec first-sig))) (int \5))
+          (let [fs (loop [fs first-sig] (if (and (< fs n) (= \0 (.charAt buf fs))) (recur (inc fs)) fs))]
+            (.delete buf 0 fs)
+            (+ exp fs))
+          (let [fs (loop [i first-sig fs first-sig]
+                     (cond (= i n) fs
+                           (= \9 (.charAt buf i)) (recur (inc i) (inc fs))
+                           :else (do (.setCharAt buf i (char (inc (int (.charAt buf i))))) fs)))]
+            (if (= fs n)
+              (do (.setLength buf 0) (.append buf \1) (+ exp fs))
+              (do (.delete buf 0 fs) (+ exp fs)))))))))
+
+(defn- to-string-impl ^String [neg ^long exp0 ^BigInteger sig0 ^long sem-precision ^long fp0 ^long max-padding truncate-zero]
+  (let [out (StringBuilder.)
+        _ (when neg (.append out \-))
+        fp (if (zero? fp0) (+ 2 (quot (* sem-precision 59) 196)) fp0)
+        tz (.getLowestSetBit sig0)
+        exp (+ exp0 tz)
+        sig (.shiftRight sig0 tz)
+        [sig exp] (cond (zero? exp) [sig exp]
+                        (pos? exp) [(.shiftLeft sig (int exp)) 0]
+                        :else [(.multiply sig (.pow (BigInteger/valueOf 5) (int (- exp)))) exp])
+        [^BigInteger sig exp] (adjust-sig sig exp fp)
+        buf (StringBuilder.)
+        exp (loop [s sig exp (long exp) in-trail true]
+              (if (zero? (.signum s))
+                exp
+                (let [qr (.divideAndRemainder s ten) d (.intValue ^BigInteger (aget qr 1))]
+                  (if (and in-trail (zero? d))
+                    (recur (aget qr 0) (inc exp) true)
+                    (do (.append buf (char (+ 48 d))) (recur (aget qr 0) exp false))))))
+        exp (adjust-buffer buf exp fp)
+        nd (.length buf)
+        digit (fn [i] (.charAt buf (int i)))
+        scientific (if (zero? max-padding)
+                     true
+                     (if (>= exp 0)
+                       (or (> exp max-padding) (> (+ nd exp) fp))
+                       (let [msd (+ exp (dec nd))] (if (>= msd 0) false (> (- msd) max-padding)))))]
+    (cond
+      scientific
+      (let [exp (+ exp (dec nd))]
+        (.append out (digit (dec nd)))
+        (.append out \.)
+        (if (and (= nd 1) truncate-zero)
+          (.append out \0)
+          (doseq [i (range 1 nd)] (.append out (digit (- nd 1 i)))))
+        (when (and (not truncate-zero) (> fp (dec nd)))
+          (dotimes [_ (- fp nd -1)] (.append out \0)))
+        (.append out (if truncate-zero \E \e))
+        (.append out (if (>= exp 0) \+ \-))
+        (let [e (Math/abs (long exp)) es (str e) es (if (and (not truncate-zero) (< (count es) 2)) (str "0" es) es)]
+          (.append out es)))
+      (>= exp 0)
+      (do (doseq [i (range nd)] (.append out (digit (- nd 1 i))))
+          (dotimes [_ exp] (.append out \0)))
+      :else
+      (let [whole (+ exp nd)]
+        (if (pos? whole)
+          (do (doseq [i (range whole)] (.append out (digit (- nd i 1))))
+              (.append out \.))
+          (do (.append out "0.")
+              (dotimes [_ (- whole)] (.append out \0))))
+        (doseq [i (range (max 0 whole) nd)] (.append out (digit (- nd i 1))))))
+    (.toString out)))
+
+(defn to-string
+  "IEEEFloat::toString(Str, FormatPrecision, FormatMaxPadding, TruncateZero); the defaults 0, 3, true."
+  (^String [v] (to-string v 0 3 true))
+  (^String [{:keys [sem cat neg exp sig]} ^long fp ^long max-padding truncate-zero]
+   (case cat
+     :inf (if neg "-Inf" "+Inf")
+     :nan "NaN"
+     :zero (str (when neg "-")
+                (if (zero? max-padding)
+                  (if truncate-zero "0.0E+0" (str "0.0" (apply str (repeat (max 0 (dec fp)) \0)) "e+00"))
+                  "0"))
+     :normal (to-string-impl neg (- (long exp) (dec (long (:p sem)))) sig (:p sem) fp max-padding truncate-zero))))
+
+(defn- hex-literal "APInt::toString(radix 16, unsigned, formatAsCLiteral): `0x` and the upper-case digits." ^String [^BigInteger b]
+  (str "0x" (.toUpperCase (.toString b 16))))
+
+(defn print-value
+  "AsmPrinter.cpp's printFloatValue: [text printed-hex?]. The six-digit exponential form when it reads back to the same
+  value, else toString's default when it has a '.', else (and for infinities and NaNs) the bits in hexadecimal."
+  [v]
+  (or (when (#{:normal :zero} (:cat v))
+        (let [s (to-string v 6 0 false)]
+          (if (equal? (from-decimal (:sem v) s) v)
+            [s false]
+            (let [s (to-string v)] (when (.contains s ".") [s false])))))
+      [(hex-literal (to-bits v)) true]))
+
+(defn read-literal
+  "The value MLIR's parser gives a float literal's text for the float type `type-name` (mlir/lib/AsmParser: a decimal text
+  read as a double (Token::getFloatingPointValue, strtod) and converted to the type, ties to even; `0x...` the bits of an
+  integer literal of the type's width), or nil when the type's semantics are not ported or the text is not a literal."
+  [^String text ^String type-name]
+  (when-let [sem (semantics type-name)]
+    (cond
+      (re-matches #"0x[0-9a-fA-F]+" text) (from-bits sem (BigInteger. (subs text 2) 16))
+      (re-matches #"-0x[0-9a-fA-F]+" text) nil
+      (re-matches #"[-+]?[0-9]*(\.[0-9]*)?([eE][-+]?[0-9]+)?" text)
+      (let [d (from-decimal (semantics "f64") text)] (if (= "f64" type-name) d (convert d sem)))
+      (= text "inf") (make sem :inf false 0 BigInteger/ZERO)
+      :else nil)))
+
+(defn canonical-text
+  "A float literal's text as mlir-opt prints the attribute's value (printFloatValue): [text printed-hex?], or nil (not ported)."
+  [^String text ^String type-name]
+  (when-let [v (read-literal text type-name)] (print-value v)))

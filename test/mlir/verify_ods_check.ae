@@ -1,0 +1,480 @@
+(ns mlir.verify-ods-check
+  "bin/repr-mlir verify-ods's check (doc/mlir/VERIFY-ODS.md; queue 633, K2): arbace.mlir.verify-ods judged by the core
+  tier's own verdicts, its `expected-*` directives.
+
+  - Each section of test/mlir/corpus-tier.tsv is read by the reader and verified as mlir-opt does with ODS's part alone:
+    at parse time, in parse order (an op after the ops of its regions; the first failure ends the parse), each generic op
+    written without `<{...}>` through verifyInherentAttrs and each declarative custom op through its format's
+    transformer type checks (verify-format-types); then the verifier's walk (mlir/lib/IR/Verifier.cpp): the
+    parser's top-level container, each op on entrance (its AttrSized*Segments traits and its verifyInvariantsImpl, in
+    trait order), its non-isolated ops in pre-order, the first failure ending the op's scope, and at its exit every op of
+    its blocks that is IsolatedFromAbove, each a scope of its own.
+  - Each emitted diagnostic is matched with the section's directives as SourceMgrDiagnosticVerifierHandler matches them
+    (the line, the kind, the text a substring or `-re`'s regex; a directive may match several). A minimal matcher of the
+    track's own, until track M's arbace.mlir.diag lands (decision 633-K8).
+  - The sets: A, the sections whose expected errors include ODS's (the texts of genVerifier's and verifyValueSizeAttr's
+    messages, or a fragment of an ODS constraint's summary): each such directive must be produced and nothing produced
+    unexpected; B, the sections with no directive whose RUN lines need the input valid (pass, parse-print, translation):
+    any diagnostic is a false positive; B2, the diagnostics and pass-diagnostics sections with no directive (valid input
+    too, unless a `not` line checks the error with FileCheck); C, the other sections with directives (each diagnostic
+    produced matched or not, informational).
+  - The negative controls (test/mlir/controls-verify-ods.edn), each judged by this judge, each must fail."
+  (:require [arbace.string :as str]
+            [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.dialects]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.mlir.verify-ods :as vo]))
+
+(set! *warn-on-reflection* true)
+
+(defn- read-edn [path] (binding [*read-eval* false] (read-string (slurp path))))
+(defn- head [x] (when (seq? x) (first x)))
+(defn- opts [op] (apply hash-map (drop 4 op)))
+(defn- op? [x] (= 'op (head x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The tier and the files
+
+(defn tier-rows
+  "test/mlir/corpus-tier.tsv's rows: {:id FILE#N :file :start :end :kind :expected}."
+  [path]
+  (vec (for [line (rest (str/split-lines (slurp path)))
+             :let [[f n _ a b kind _ expected] (str/split line #"\t")]]
+         {:id (str f "#" n) :file f :start (Long/parseLong a) :end (Long/parseLong b) :kind kind
+          :expected (Long/parseLong expected)})))
+
+(defn- line-starts ^longs [^String s]
+  (let [out (java.util.ArrayList.)]
+    (.add out (long 0))
+    (dotimes [i (.length s)] (when (= \newline (.charAt s i)) (.add out (long (inc i)))))
+    (long-array out)))
+
+(defn- line-of
+  "The 1-based line of offset `off`."
+  ^long [^longs starts ^long off]
+  (let [i (java.util.Arrays/binarySearch starts off)]
+    (if (neg? i) (- (- i) 1) (inc i))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The directives (mlir/lib/IR/Diagnostics.cpp, SourceMgrDiagnosticVerifierHandlerImpl::computeExpectedDiags)
+
+(def ^:private expected-re
+  #"expected-(error|note|remark|warning)(-re)? *(@([+-][0-9]+|above|below|unknown))? *\{\{(.*)\}\}$")
+
+(defn- rtrim ^String [^String s] (str/replace s #"\s+$" ""))
+
+(defn directives
+  "The directives of the file's lines [first-line, last-line] (1-based): [{:kind :re :line L-or-:unknown :text :at-line}],
+  their lines as the handler computes them: `@+N`/`@-N` relative, `@above` the last line before that is no directive,
+  `@below` the next line that is none."
+  [lines ^long first-line ^long last-line]
+  (loop [n first-line last-plain nil pending [] out []]
+    (if (> n last-line)
+      out
+      (let [^String l (rtrim (nth lines (dec n) ""))
+            mt (re-find expected-re l)]
+        (if-not mt
+          (recur (inc n) n [] (into out (map #(assoc % :line n) pending)))
+          (let [[_ kind re _ off text] mt
+                d {:kind kind :re (boolean re) :text text :at-line n}]
+            (cond
+              (nil? off) (recur (inc n) last-plain pending (conj out (assoc d :line n)))
+              (= "unknown" off) (recur (inc n) last-plain pending (conj out (assoc d :line :unknown)))
+              (= "above" off) (recur (inc n) last-plain pending (conj out (assoc d :line last-plain)))
+              (= "below" off) (recur (inc n) last-plain (conj pending d) out)
+              :else (recur (inc n) last-plain pending
+                           (conj out (assoc d :line (+ n (Long/parseLong (str/replace off "+" "")))))))))))))
+
+(defn- regex-of
+  "An `-re` directive's text as a regex: its literal parts quoted, its `{{...}}` parts as written (Diagnostics.cpp's
+  ExpectedDiag::computeRegex)."
+  [^String text]
+  (loop [s text out ""]
+    (let [i (.indexOf s "{{")]
+      (if (neg? i)
+        (re-pattern (str out (java.util.regex.Pattern/quote s)))
+        (let [j (.indexOf s "}}" (+ i 2))]
+          (if (neg? j)
+            (re-pattern (str out (java.util.regex.Pattern/quote s)))
+            (recur (subs s (+ j 2)) (str out (if (pos? i) (java.util.regex.Pattern/quote (subs s 0 i)) "") "(" (subs s (+ i 2) j) ")"))))))))
+
+(defn text-matches? [d ^String msg]
+  (if (:re d)
+    (boolean (re-find (regex-of (:text d)) msg))
+    (str/includes? msg (:text d))))
+
+(defn match
+  "The handler's process: each emitted {:kind :line :message} matched by the first directive of its line whose text
+  matches and whose kind is its own (a directive may match several). {:matched #{directive-index} :unexpected [e ...]}."
+  [ds emitted]
+  (let [ds (vec ds)]
+    (reduce (fn [acc e]
+              (if-let [i (first (keep-indexed (fn [i d] (when (and (= (:line d) (:line e)) (= (:kind d) (:kind e))
+                                                                    (text-matches? d (:message e)))
+                                                           i))
+                                              ds))]
+                (update acc :matched conj i)
+                (update acc :unexpected conj e)))
+            {:matched #{} :unexpected []} emitted)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Which expected errors are ODS's
+
+(def ^:private ods-text-res
+  ;; the messages whose words are ODS's alone (the constraint's summary after them, when any, is checked apart)
+  [#"requires attribute '" #"failed to satisfy constraint" #"group starting at #" #"failed to verify constraint: "
+   #"requires dense i32 array attribute" #"attribute cannot have negative elements" #"does not match with the total size"
+   #"in property conversion: "])
+
+(def ^:private summaries
+  (delay (vec (distinct (keep (fn [c] (let [s (str/trim (str (:summary c)))] (when (seq s) s)))
+                              (:constraints (asm/ods)))))))
+
+(def ^:private trait-summaries
+  (delay (vec (distinct (for [o (:ops (asm/ods)) t (:traits o) :when (= :pred (:kind t))
+                              :let [s (str/trim (str (:summary t)))] :when (seq s)]
+                          s)))))
+
+(defn- summary-prefix?
+  "Whether `s` is an ODS summary of `pool`, or the start of one (a directive may stop early)."
+  [pool ^String s]
+  (let [s (str/trim s)] (and (seq s) (boolean (some #(.startsWith ^String % s) pool)))))
+
+(defn ods-class
+  "Whether a directive's text is an ODS message (the op's verifyInvariantsImpl, its format's parse checks,
+  verifyValueSizeAttr): :text (words only ODS writes), :must-be (`operand #N must be S`, `'VAR' must be S`, S the
+  start of a constraint's summary), :trait (`failed to verify that S`, S the start of an op's PredOpTrait summary),
+  :summary (a fragment of 16 characters or more of a constraint's summary, the words the message ends with), or nil."
+  [d]
+  (when (= "error" (:kind d))
+    (let [t (str/replace (:text d) #"^'[^']+' op " "")]
+      (cond (some #(re-find % t) ods-text-res) :text
+            (when-let [[_ x] (re-find #"(?:(?:operand|result) #[0-9]+|^'[A-Za-z_][A-Za-z0-9_]*') must be (.*?)(?:, but got.*)?$" t)]
+              (summary-prefix? @summaries x)) :must-be
+            (when-let [[_ x] (re-find #"failed to verify that (.*)$" t)] (summary-prefix? @trait-summaries x)) :trait
+            (and (not (:re d)) (>= (count t) 16) (some #(str/includes? % t) @summaries)) :summary
+            :else nil))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The walk
+
+(def ^:private trait-order-defs #{"AttrSizedOperandSegments" "AttrSizedResultSegments"})
+
+(defn- ops-of-region [r] (for [b (rest r) x (drop 3 b) :when (op? x)] x))
+(defn- child-ops [op] (for [r (:regions (opts op)) x (ops-of-region r)] x))
+
+(defn- isolated?
+  "IsolatedFromAbove with regions (the walk's `o.getNumRegions() != 0`: a registered op's ODS regions, or the form's)."
+  [op]
+  (and (vo/isolated? op)
+       (or (seq (:regions (opts op)))
+           (seq (:regions (asm/op-def (vo/op-name op)))))))
+
+(def ^:private single-block-re #"^(SingleBlock|SingleBlockImplicitTerminator<.*>)$")
+
+(defn- check-op
+  "verifyOnEntrance's ODS part: the AttrSized*Segments traits in trait order, then verifyInvariantsImpl. Before them the
+  structural verifier's (track M's) failures this judge must know to stop where MLIR stops, without their messages: a
+  count trait's (verify-op's :structural refusal) and SingleBlock's (a region of more than one block), each
+  {:non-ods WHAT}."
+  [op aliases]
+  (let [ods-op (asm/op-def (vo/op-name op))]
+    (or (when (and (some #(re-matches single-block-re (str (:def %))) (:traits ods-op))
+                   (some (fn [r] (> (count (rest r)) 1)) (:regions (opts op))))
+          {:non-ods "SingleBlock: a region of more than one block"})
+        (some (fn [t] (when (trait-order-defs (:def t)) (vo/verify-trait op (:def t)))) (:traits ods-op))
+        (let [r (vo/verify-op op aliases)]
+          (if (= :structural (:refused r)) {:non-ods (str "a count or structural trait: " (:why r))} r)))))
+
+(defn verify-section
+  "The ODS diagnostics mlir-opt emits for a section's forms, in order, and the refusals met: {:emitted [{:at :message
+  :after-refusal BOOL}] :refusals [{:refused :why :at}] :non-ods [...] :phase :parse|:verify}. A refusal is taken as a
+  pass (the walk goes on); a diagnostic after one is marked, as MLIR may have stopped before it."
+  [forms]
+  (let [aliases (vo/section-aliases forms)
+        ;; an op written with a trailing location (`loc(...)`, :loc) reports there, not at its line: the judge counts
+        ;; its diagnostics at no line (`@unknown`'s)
+        located (set (for [x (tree-seq coll? seq forms) :when (and (op? x) (contains? (opts x) :loc))] (:mlir/at (meta x))))
+        refusals (java.util.ArrayList.)
+        refused? (volatile! false)
+        mark (fn [d] (assoc d :after-refusal @refused?))
+        tops (filter op? forms)
+        ;; the parse: post-order (an op's regions before it), the first failure ends it: its attribute dictionary
+        ;; (verifyInherentAttrs), then a custom op's format type resolution
+        parse-fail (let [check (fn [r] (cond (:refused r) (do (.add refusals r) (vreset! refused? true) nil)
+                                             r (mark r)
+                                             :else nil))
+                         visit (fn visit [op]
+                                 (or (some visit (child-ops op))
+                                     (check (vo/verify-properties-conversion op aliases))
+                                     (check (vo/verify-inherent-attrs op aliases))
+                                     (when (= :custom (:mlir/form (meta op)))
+                                       (check (vo/verify-format-types op aliases)))))]
+                     (some visit tops))]
+    (if parse-fail
+      {:emitted [parse-fail] :refusals (vec refusals) :phase :parse :located located}
+      (let [emitted (java.util.ArrayList.)
+            non-ods (java.util.ArrayList.)
+            ;; one op's entrance, its non-isolated ops in pre-order, its exit; true when it fails
+            walk (fn walk [op]
+                   (let [r (when op (check-op op aliases))]
+                     (cond
+                       (:refused r) (do (.add refusals r) (vreset! refused? true))
+                       (:non-ods r) (.add non-ods r)
+                       r (.add emitted (mark r)))
+                     (if (and r (not (:refused r)))
+                       true
+                       (let [kids (if op (child-ops op) tops)]
+                         (or (boolean (some (fn [k] (when-not (isolated? k) (walk k))) kids))
+                             ;; the exit: every isolated op of its blocks, each a scope of its own
+                             (let [fails (doall (map (fn [k] (walk k)) (filter isolated? kids)))]
+                               (boolean (some true? fails))))))))]
+        (walk nil)
+        {:emitted (vec emitted) :refusals (vec refusals) :non-ods (vec non-ods) :phase :verify :located located}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; A section judged
+
+(def ^:private valid-kinds #{"pass" "parse-print" "translation"})
+
+(defn- check-texts
+  "The literal texts the CHECK lines of the file's lines [l0, l1] look for: each pattern after its `error: `, its longest
+  part outside `{{...}}` and `[[...]]`."
+  [lines ^long l0 ^long l1]
+  (vec (for [n (range l0 (inc l1))
+             :let [l (nth lines (dec n) "")
+                   [_ pat] (re-find #"//\s*CHECK[A-Z-]*:\s*(.*)$" l)]
+             :when pat
+             :let [pat (str/replace pat #"^.*?error: " "")
+                   parts (remove str/blank? (str/split pat #"\{\{.*?\}\}|\[\[.*?\]\]"))
+                   best (last (sort-by count parts))]
+             :when (and best (>= (count (str/trim best)) 8))]
+         (str/trim best))))
+
+(defn not-run?
+  "Whether a RUN line of the file runs a tool under `not` (its errors checked by FileCheck, not by directives)."
+  [lines]
+  (boolean (some #(re-find #"^\s*//\s*RUN:(.*[\s|;(])?not\s" %) lines)))
+
+(defn prop-dict-reader
+  "vo/*prop-dict-written?* read on the section's text: the op's name, from its position, followed by `<{`."
+  [^String text]
+  (fn [op]
+    (let [at (long (or (:mlir/at (meta op)) 0))
+          nm (str (nth op 2))
+          i (.indexOf text nm (int at))]
+      (and (>= i 0) (.startsWith (str/triml (subs text (+ i (count nm)))) "<{")))))
+
+(defn judge-section
+  "A tier row judged on the file's text: {:id :set :verdict ...}."
+  [row ^String ftext ^longs starts lines not?]
+  (let [{:keys [id start end kind expected]} row
+        text (subs ftext start end)
+        l0 (line-of starts start)
+        l1 (line-of starts (max start (dec end)))
+        ds (if (pos? (long expected)) (directives lines l0 l1) [])
+        ods-ds (keep-indexed (fn [i d] (when-let [c (ods-class d)] [i c])) ds)
+        set-id (cond (seq ods-ds) :A
+                     (seq ds) :C
+                     not? :N
+                     (valid-kinds kind) :B
+                     (#{"diagnostics" "pass-diagnostics"} kind) :B2
+                     :else :other)
+        r (try (m/read-section text) (catch Exception e {:error {:msg (str "throws: " (.getMessage e))}}))]
+    (if-not (:forms r)
+      ;; the reader's refusal of a custom syntax it does not port, or a parse error (MLIR's or the reader's)
+      {:id id :set set-id :verdict :unread
+       :why (if (:custom r) (str "custom " (name (or (:why (:custom r)) :unknown)) ": " (:op (:custom r))) (str "error: " (:msg (:error r))))}
+      (let [v (try (binding [vo/*prop-dict-written?* (prop-dict-reader text)] (verify-section (:forms r)))
+                   (catch Exception e {:throws (str (.getMessage e))}))]
+        (if (:throws v)
+          {:id id :set set-id :verdict :throws :why (:throws v)}
+          (let [em (mapv (fn [e] (cond-> {:kind "error" :message (:message e)
+                                          :line (if ((:located v) (:at e)) :unknown (line-of starts (+ start (long (or (:at e) 0)))))}
+                                   (:after-refusal e) (assoc :after-refusal true)))
+                         (:emitted v))
+                {:keys [matched unexpected]} (match ds em)
+                ods-missing (vec (for [[i c] ods-ds :when (not (matched i))] (assoc (nth ds i) :class c)))
+                rcls (vec (distinct (map :refused (:refusals v))))
+                rdia (vec (sort (distinct (keep #(some-> (:op %) str (str/split #"\.") first) (:refusals v)))))
+                base (cond-> {:id id :set set-id :emitted em :refusals rcls :refused-dialects rdia :phase (:phase v)}
+                       (seq (:non-ods v)) (assoc :non-ods (count (:non-ods v))))]
+            (case set-id
+              :A (assoc base
+                        :ods (count ods-ds) :ods-matched (- (count ods-ds) (count ods-missing))
+                        :verdict (cond (and (seq unexpected) (every? :after-refusal unexpected)) :refused
+                                       ;; the expected text, at another line: the location MLIR reports is not the op's
+                                       (and (seq unexpected)
+                                            (every? (fn [e] (some #(text-matches? % (:message e)) ods-missing)) unexpected))
+                                       :wrong-line
+                                       (seq unexpected) :other-diagnostic
+                                       (empty? ods-missing) :match
+                                       (seq rcls) :refused
+                                       :else :missing)
+                        :missing ods-missing :unexpected unexpected)
+              (:B :B2) (assoc base :verdict (if (seq em) :false-positive (if (seq rcls) :clean-with-refusals :clean)))
+              ;; a `not` run's errors are its CHECK lines': each diagnostic must agree with one
+              :N (let [checks (check-texts lines l0 l1)
+                       agree? (fn [e] (some (fn [^String t] (str/includes? (:message e) t)) checks))]
+                   (assoc base :verdict (cond (empty? em) (if (seq rcls) :clean-with-refusals :clean)
+                                              (every? agree? em) :agrees-with-check
+                                              :else :disagrees-with-check)))
+              (assoc base :verdict (cond (empty? em) (if (seq rcls) :none-with-refusals :none)
+                                         (seq unexpected) :unexpected
+                                         :else :matched)
+                     :unexpected unexpected))))))))
+
+(defn judge-rows
+  "Every row of `rows` judged, the files read once each (under `test-dir`)."
+  [test-dir rows]
+  (let [by-file (group-by :file rows)]
+    (vec (mapcat (fn [[f rs]]
+                   (let [ftext (m/slurp-latin1 (str test-dir "/" f))
+                         starts (line-starts ftext)
+                         lines (vec (.split ^String ftext "\n" -1))
+                         not? (not-run? lines)]
+                     (map #(judge-section % ftext starts lines not?) rs)))
+                 (sort-by key by-file)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The controls
+
+(defn- judge-text
+  "A text of a control's own read and verified: its emitted diagnostics' messages, or {:unread why}."
+  [^String text]
+  (let [r (m/read-section text)]
+    (if-not (:forms r)
+      {:unread (str (or (:custom r) (:error r)))}
+      {:messages (mapv :message (:emitted (binding [vo/*prop-dict-written?* (prop-dict-reader text)]
+                                            (verify-section (:forms r)))))})))
+
+(defn- passes-a?
+  "A's judgment: every ODS directive matched, nothing unexpected."
+  [ds em]
+  (let [ods (keep-indexed (fn [i d] (when (ods-class d) i)) ds)
+        {:keys [matched unexpected]} (match ds em)]
+    (and (seq ods) (every? matched ods) (empty? unexpected))))
+
+(defn- run-control
+  "A control judged: {:name :failed BOOL :judgments N :detail ...}; a control fails when every judgment it makes fails."
+  [c js by-id test-dir]
+  (let [a-match (sort-by :id (filter #(= [:A :match] [(:set %) (:verdict %)]) js))
+        dir-of (fn [j] (let [row (by-id (:id j))
+                             ftext (m/slurp-latin1 (str test-dir "/" (:file row)))
+                             starts (line-starts ftext)
+                             lines (vec (.split ^String ftext "\n" -1))]
+                         (directives lines (line-of starts (:start row)) (line-of starts (max (:start row) (dec (:end row)))))))]
+    (case (:kind c)
+      ;; each matched section's diagnostics, put at the lines of the next matched section's ODS directives, against them
+      :cross
+      (let [av (vec a-match)
+            n (count av)
+            texts (fn [j] (map :text (filter ods-class (dir-of j))))
+            apart? (fn [ta tb] (not-any? (fn [x] (some (fn [y] (or (str/includes? x y) (str/includes? y x))) tb)) ta))
+            ;; each section with the next whose ODS directives' texts are apart from its own (neither within the other)
+            pairs (vec (keep (fn [i] (let [a (nth av i) ta (texts a)]
+                                       (some (fn [k] (let [b (nth av (mod (+ i k) n))] (when (apart? ta (texts b)) [a b])))
+                                             (range 1 n))))
+                             (range n)))
+            passed (vec (for [[a b] pairs
+                              :let [db (vec (dir-of b))
+                                    ob (vec (filter ods-class db))
+                                    ea (:emitted a)]
+                              :let [em (map-indexed (fn [i e] (assoc e :line (:line (nth ob (min i (dec (count ob))))))) ea)]
+                              :when (passes-a? db em)]
+                          [(:id a) (:id b)]))]
+        {:name (:name c) :judgments (count pairs) :failed (empty? passed) :passed passed})
+      ;; each matched section's diagnostics a line lower
+      :shift
+      (let [passed (vec (for [a a-match
+                              :let [em (map #(update % :line (fn [l] (if (number? l) (inc l) l))) (:emitted a))]
+                              :when (passes-a? (dir-of a) em)]
+                          (:id a)))]
+        {:name (:name c) :judgments (count a-match) :failed (empty? passed) :passed passed})
+      ;; a text of the control's own, or a clean section mutated: the clean judgment (no diagnostic) must fail, with
+      ;; the diagnostic :expect
+      (:text :mutate)
+      (let [text (if (= :mutate (:kind c))
+                   (let [row (by-id (:case c))
+                         t (subs (m/slurp-latin1 (str test-dir "/" (:file row))) (:start row) (:end row))]
+                     (when-not (str/includes? t (:from c)) (throw (ex-info (str "control " (:name c) ": no :from in its case") {})))
+                     (str/replace-first t (:from c) (:to c)))
+                   (:text c))
+            {:keys [messages unread]} (judge-text text)]
+        {:name (:name c) :judgments 1
+         :failed (boolean (seq messages))
+         :expected (= [(:expect c)] (vec (take 1 messages)))
+         :detail (if unread {:unread unread} {:messages messages})}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The record
+
+(defn- sorted-freqs [xs] (into (sorted-map) (frequencies xs)))
+(defn- vname [[s v]] (str (name s) "/" (name v)))
+
+(defn- write-record
+  "The results, one entry a line, in a stable order."
+  [out js controls]
+  (let [by-set (group-by :set js)
+        fp (sort (for [j js :when (#{:false-positive :disagrees-with-check :throws} (:verdict j))] (:id j)))
+        a (sort-by :id (:A by-set))
+        produced (sort-by :id (filter #(seq (:emitted %)) (concat (:C by-set) (:N by-set))))]
+    (with-open [w (java.io.PrintWriter. (java.io.FileWriter. ^String out))]
+      (binding [*out* w]
+        (println ";; bin/repr-mlir verify-ods check's results (doc/mlir/VERIFY-ODS.md): the core tier judged by its own")
+        (println ";; directives. Written by --record; a plain run compares with it byte for byte.")
+        (println "{:judged" (count js))
+        (println " :verdicts")
+        (println (str "  {" (str/join "\n   " (map (fn [[k n]] (str (pr-str k) " " n)) (sorted-freqs (map vname (map (juxt :set :verdict) js))))) "}"))
+        (println " :refusals")
+        (println (str "  {" (str/join "\n   " (map (fn [[k n]] (str (pr-str k) " " n))
+                                                   (sorted-freqs (for [j js r (:refusals j)] (str (name (:set j)) "/" (name r))))))
+                      "}"))
+        (println " :refusing-dialects")
+        (println (str "  {" (str/join "\n   " (map (fn [[k n]] (str (pr-str k) " " n))
+                                                   (sorted-freqs (for [j js d (:refused-dialects j)] d))))
+                      "}"))
+        (println " :false-positives" (pr-str (vec fp)))
+        (println " :A")
+        (println (str "  {" (str/join "\n   " (for [j a]
+                                                 (str (pr-str (:id j)) " "
+                                                      (pr-str (cond-> [(:verdict j)]
+                                                                (seq (:refusals j)) (conj (vec (sort (:refusals j))))
+                                                                (= :unread (:verdict j)) (conj (:why j))
+                                                                (#{:other-diagnostic :wrong-line :missing} (:verdict j))
+                                                                (conj (mapv :text (:missing j)))
+                                                                (seq (:unexpected j)) (conj (mapv :message (:unexpected j))))))))
+                      "}"))
+        (println " :produced")
+        (println (str "  {" (str/join "\n   " (for [j produced]
+                                                 (str (pr-str (:id j)) " " (pr-str [(:set j) (:verdict j) (mapv :message (:emitted j))]))))
+                      "}"))
+        (println " :controls")
+        (println (str "  [" (str/join "\n   " (map #(pr-str (select-keys % [:name :judgments :failed :expected])) controls)) "]}"))))))
+
+(defn -main
+  "bin/repr-mlir verify-ods check: TEST-DIR TIER CONTROLS OUT. Exit 1 on a false positive, a throw or a control that
+  does not fail."
+  [& args]
+  (let [[test-dir tier controls-path out] args
+        rows (tier-rows tier)
+        by-id (into {} (map (juxt :id identity) rows))
+        t0 (System/currentTimeMillis)
+        js (judge-rows test-dir rows)
+        controls (mapv #(run-control % js by-id test-dir) (read-edn controls-path))
+        bad (filter #(#{:false-positive :disagrees-with-check :throws} (:verdict %)) js)
+        cbad (remove #(and (:failed %) (not (false? (:expected %)))) controls)
+        f (sorted-freqs (map (juxt :set :verdict) js))]
+    (write-record out js controls)
+    (println "repr-mlir verify-ods:" (count js) "sections judged in" (quot (- (System/currentTimeMillis) t0) 1000) "s")
+    (doseq [s [:A :B :B2 :N :C :other]]
+      (println (str "  " (name s) ": ") (str/join ", " (for [[[s2 v] n] f :when (= s s2)] (str n " " (name v))))))
+    (println "  false positives:" (count bad) (str/join " " (map :id bad)))
+    (doseq [c controls]
+      (println "  control" (:name c)
+               (cond (not (:failed c)) "PASSES: the check is broken"
+                     (false? (:expected c)) "fails, but not with its :expect diagnostic"
+                     :else "fails, as it must")
+               (str "(" (:judgments c) " judgments)")
+               (if (and (:failed c) (not (false? (:expected c)))) "" (pr-str (or (:passed c) (:detail c))))))
+    (System/exit (if (and (empty? bad) (empty? cbad)) 0 1))))
