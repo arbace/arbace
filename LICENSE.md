@@ -2238,7 +2238,9 @@ covers what.
   the print functions) and `mlir/lib/ExecutionEngine/Float16bits.cpp`'s printing of f16 and bf16; `ops_vector.go`'s vector.print
   follows `mlir/lib/Conversion/VectorToSCF/VectorToSCF.cpp` (DecomposePrintOpConversion) and
   `mlir/lib/Conversion/VectorToLLVM/ConvertVectorToLLVM.cpp` (VectorPrintOpConversion); `ops_math.go`'s complex.pow ports
-  `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`'s powOpConversionImpl; `interp.go`'s entry and its result's print
+  `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`'s powOpConversionImpl; `ops_linalg.go` restates the indexing maps
+  and index attributes of `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`'s mmt4d and convolutions and follows
+  `LinalgRelayoutOps.td`'s pack and unpack; `interp.go`'s entry and its result's print
   follow `mlir/lib/ExecutionEngine/JitRunner.cpp`; `parse.go` and `print.go` follow repr/mlir's generic print
   (`arbace/repr/mlir/print.ae`, Arbace's own after `mlir/lib/IR/AsmPrinter.cpp`); no code copied. These are under the Apache License
   2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `test/mlir/mliri-driver/`, `arbace/mlir/mliri.ae`,

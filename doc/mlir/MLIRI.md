@@ -65,8 +65,12 @@ The ops (the census of the families' readable programs drove the order):
   `gather`, `scatter`, `transfer_read` and `transfer_write` with permutation maps, broadcast dimensions, masks in
   inferTransferOpMaskType's order, padding, and `in_bounds` dimensions accessed as the lowering's plain vector access does);
 - linalg: every structured op run as `linalg.generic` is defined (the generic print holds a named op's built region), the maps of
-  the named ops that print none (fill, matvec, vecmat, dot, batch_matmul, transpose, broadcast, reduce, the elementwise ones) from
-  their definitions, `linalg.index`;
+  the named ops that print none from their definitions: fill, matmul, matvec, vecmat, dot, batch_matmul, transpose, broadcast,
+  reduce and the elementwise ones from the ops' C++ and ODS, and mmt4d and the convolutions (conv_1d, conv_2d, conv_3d, conv_1d_nwc_wcf,
+  conv_2d_nhwc_hwcf, conv_3d_ndhwc_dhwcf) as LinalgNamedStructuredOps.yaml's `static_indexing_maps`, their symbols bound by the
+  `strides` and `dilations` attributes (`index_attr_map`, `default_indices`); `linalg.index`; `linalg.pack` and `linalg.unpack`
+  (LinalgRelayoutOps.td: the outer dimensions permuted by `outer_dims_perm`, the inner tiles of `inner_dims_pos`, static or dynamic,
+  pack's padding past the source's end);
 - llvm: constants, `call` (the module's functions or the runtime utilities), `return`, undef/poison/zero, `insertelement`,
   `extractelement`, `shufflevector`, `insertvalue`, `extractvalue`, the vector reductions (`fadd` and `fmul` ordered from their
   start value), `matrix.multiply` and `matrix.transpose` (column-major, or row-major with the runner's
@@ -101,12 +105,12 @@ A RUN line's mlir-opt passes are skipped; where a pass gives the program a seman
 | `-generate-runtime-verification` | not yet: the class `:runtime-verification` |
 | `-test-arith-emulate-wide-int` | nothing to do (the emulation keeps the values), but a CHECK prefix that checks the emulated representation is `:pipeline-representation` (by design) |
 
-## 5. Results (2026-12-08, this branch's base 7d6e45986)
+## 5. Results (2026-12-08, the integration head f841552a7 merged)
 
-`bin/repr-mlir eval` (`make mlir-eval`; 14 s, 1.15 GiB peak, one guarded process; the driver's light build 1.4 s warm): the 118
+`bin/repr-mlir eval` (`make mlir-eval`; 15 s, 1.19 GiB peak, one guarded process; the driver's light build 1.4 s warm): the 118
 files of `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU,
-Linalg/CPU, Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU), 98 read by repr/mlir, 134 runs, **100 pass**, 34
-fail, every non-pass in a class; the :beside check 98 of 98. By family (runs passing / runs; files unread):
+Linalg/CPU, Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU), 115 read by repr/mlir, 159 runs, **124 pass**, 35
+fail, every non-pass in a class; the :beside check 115 of 115. By family (runs passing / runs; files unread):
 
 | family | runs | unread files |
 |---|---|---|
@@ -114,34 +118,44 @@ fail, every non-pass in a class; the :beside check 98 of 98. By family (runs pas
 | Complex/CPU | 1 / 1 | 0 |
 | ControlFlow | 1 / 1 | 0 |
 | LLVMIR/CPU | 3 / 3 | 0 |
-| Linalg/CPU | 9 / 10 | 13 |
+| Linalg/CPU | 28 / 30 | 0 |
 | Math/CPU | 3 / 5 | 0 |
 | MemRef | 2 / 20 | 0 |
 | Standard/CPU | 3 / 3 | 0 |
 | Tensor | 0 / 8 | 0 |
 | Tosa/CPU | 0 / 0 | 1 |
-| Vector/CPU | 52 / 52 | 6 |
+| Vector/CPU | 57 / 57 | 2 |
 
-Every Vector/CPU run read passes. MemRef's and Tensor's non-passes are all the runtime verification's tests.
+Every Vector/CPU run read passes; MemRef's and Tensor's non-passes are all the runtime verification's tests. At this branch's base
+(7d6e45986) 98 files were read and 100 of 134 runs passed: the merge's readers (E1b's transform ops, E1's alias fix, E2's linalg
+regions) read 17 more files, whose transform scripts (tiling, packing, vectorization) mliri skips as it skips the pipeline: 24 more
+runs pass once the convolutions, mmt4d, pack and unpack run.
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
 | class | kind | rows |
 |---|---|---|
 | `:runtime-verification` | deferred | 27 runs |
-| `:unread-custom` | deferred | 18 files |
 | `:apfloat` | deferred | 6 runs |
-| `:unread-error` | deferred | 2 files |
+| `:unread-custom` | deferred | 3 files |
 | `:pipeline-representation` | by design | 1 run |
+| `:transform-not-preserving` | by design | 1 run |
+| `:unread-error` | deferred | none (kept for the reader's regressions) |
+
+`:transform-not-preserving`: test-matmul-masked-vec.mlir's transform script vectorizes an 8x4 matmul with vector sizes [4, 4, 2], so
+the transformed program computes four rows and the CHECK lines expect zeros in the other four; the program itself computes eight.
 
 ## 6. The negative controls
 
 `test/mlir/controls-eval.edn`, run with every eval: `:positive` (a passing run must pass), `:swap-check` (a run's output judged by
-another test's CHECK lines must fail), `:break` (the run again with one op's semantics broken by `--break OP`: its first result made
-wrong, or for an op without results its first operand; arith.addi, arith.mulf, vector.contract, vector.print, vector.reduction,
-vector.transfer_read, scf.for: each must fail its program), `:beside-mutate` (the driver's print with one token changed must read
-to other forms). 14 controls, all as they must be. A first choice of swap pair, reductions-i32 against reductions-i64's CHECK
-lines, passed: the two tests print the same values; the control now uses reductions-f32's.
+another test's CHECK lines must fail), `:break` (the run again with one op's semantics broken by `--break OP`: its first result
+made wrong, a tensor's first element too; for an op without results its first operand, or when that is a memref the first element
+of its last memref operand after it ran; arith.addi, arith.mulf, vector.contract, vector.print, vector.reduction,
+vector.transfer_read, scf.for, linalg.conv_2d_nhwc_hwcf, linalg.mmt4d, linalg.pack, linalg.matmul on tensors: each must fail its
+program), `:beside-mutate` (the driver's print with one token changed must read to other forms). 20 controls, all as they must be.
+A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
+control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
+operand is a memref): the rule for such ops above came from it.
 
 ## 7. Divergences kept by design
 
@@ -154,8 +168,8 @@ lines, passed: the two tests print the same values; the control now uses reducti
 
 ## 8. Next
 
-The next burst starts from: the integration head's merge (more files read: E1b's transform ops, the outerproduct alias fix); the
-runtime verification (`-generate-runtime-verification`'s inserted checks as a driver option, their messages in the ops' generic
-print); the minifloats and the APFloat runtime; ComplexToStandard's formulas for the other complex ops; the Integration
-subdirectories (Vector/CPU/ArmSVE, AMX, X86: scalable vectors and target intrinsics), SparseTensor, Async, GPU's CPU paths; then
-§7.3's later rows.
+The next burst starts from: the runtime verification (`-generate-runtime-verification`'s inserted checks as a driver option,
+their messages in the ops' generic print: 27 runs); the minifloats and the APFloat runtime (6 runs); vector.shuffle's and tosa's
+readers (ML4: 3 files); ComplexToStandard's formulas for the other complex ops; the rest of the YAML's named ops (pooling,
+depthwise and quantized convolutions) as data generated from the YAML; the Integration subdirectories (Vector/CPU/ArmSVE, AMX,
+X86: scalable vectors and target intrinsics), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.
