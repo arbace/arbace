@@ -8,4 +8,4 @@
 #                               negative controls of test/mlir/controls-ops-e2.edn (each must fail); a case that needs another
 #                               track's part not there is left, and said so
 cd "$root" || exit 1
-arbace_tool -e "(do (load-file \"$root/test/mlir/ops_e2.ae\") nil)" -e "(mlir.ops-e2/main)"
+arbace_tool -e "(do (load-file \"$root/test/mlir/ops_e2.ae\") nil)" -e "(mlir.ops-e2/main \"$mlir_dir/test\")"
