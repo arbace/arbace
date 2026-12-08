@@ -394,7 +394,8 @@
           classes (into {} (for [e (:attrs-types t) :when (:cpp-class e)]
                              [(str (dialect-ns (:dialect e)) "::" (:cpp-class e)) e]))
           defs (into {} (for [e (:attrs-types t)] [(:def e) e]))
-          enums (into {} (for [e (:enums t)] [(:def e) e]))
+          ;; a case without :string has the empty string (EnumCase's str defaults to "")
+          enums (into {} (for [e (:enums t)] [(:def e) (update e :cases (fn [cs] (mapv #(update % :string (fn [x] (or x ""))) cs)))]))
           ops-by-class (into {} (for [o (:ops t) :when (:cpp-class o)] [(str (strip-colons (str (:cpp-namespace o))) "::" (:cpp-class o)) (:name o)]))]
       {:classes classes :defs defs :enums enums :ops-by-class ops-by-class})))
 
@@ -517,12 +518,20 @@
             [_ en] (when p (re-matches #"EnumParameter<(\w+)>" (str (:def p))))]
         (when-let [e (and en (get (:enums @tables) en))] [d e])))))
 
-(defn- enum-value-text
-  "The text of the enum value `v` (a C++ expression `::ns::Enum::sym` or `a | b`) of the enum `e`, its cases' strings, or nil."
+(defn- enum-cpp-value
+  "The value of a C++ expression of the enum `e`'s cases (`::ns::Enum::sym`, `a | b`, `{}` the zero value), or nil."
   [e ^String v]
-  (let [syms (map #(let [s (.trim ^String %)] (subs s (inc (.lastIndexOf s ":")))) (.split v "\\|"))
-        cs (map #(enum-case-by-symbol e %) syms)]
-    (when (every? some? cs) (apply str (interpose (or (:separator e) "|") (map :string cs))))))
+  (let [v (.trim v)]
+    (if (contains? #{"{}" "0"} v)
+      0
+      (let [syms (map #(let [s (.trim ^String %)] (subs s (inc (.lastIndexOf s ":")))) (.split v "\\|"))
+            cs (map #(enum-case-by-symbol e %) syms)]
+        (when (every? some? cs) (reduce bit-or 0 (map #(long (:value %)) cs)))))))
+
+(declare stringify)
+
+(defn- enum-value-text "The text of the enum value `v` (a C++ expression) of the enum `e`, as its printer prints it, or nil." [e ^String v]
+  (when-let [n (enum-cpp-value e v)] (stringify e (long n))))
 
 (defn- default-text
   "The text of an ODS attribute's default value (its constBuilderCall with defaultValue as $0), :none when it makes no
@@ -556,10 +565,9 @@
                   (when-let [s (enum-value-text e dv)] (str "#" (:dialect d) "." (:mnemonic d) "<" s ">"))))
               (when-let [e (get (:enums @tables) base)]
                 (let [vt (build-type (str (:builder-call (asm/constraint (or (:value-type c) (:value-type (asm/constraint base)) "")))))
-                      syms (map #(let [s (.trim ^String %)] (subs s (inc (.lastIndexOf s ":")))) (.split dv "\\|"))
-                      cs (map #(enum-case-by-symbol e %) syms)]
-                  (when (and vt (every? some? cs))
-                    (str (reduce bit-or 0 (map :value cs)) " : " (pr/type-str vt)))))))))))
+                      n (enum-cpp-value e dv)]
+                  (when (and vt n)
+                    (str n " : " (pr/type-str vt)))))))))))
 
 (defonce ^:private ^ConcurrentHashMap default-cache (ConcurrentHashMap.))
 
@@ -595,7 +603,10 @@
   [entry]
   (let [c (attr-constraint entry) base (base-attr-key entry)
         e (get (:enums @tables) base)]
-    (when (and e (= :attr (:kind (asm/constraint base))) (seq (:underlying-type e)) (seq (:const-builder-call c))) e)))
+    ;; the base attribute's constant builder (Attribute::getConstBuilderTemplate of getBaseAttr)
+    (when (and e (= :attr (:kind (asm/constraint base))) (seq (:underlying-type e))
+               (seq (or (:const-builder-call (asm/constraint base)) (:const-builder-call c))))
+      e)))
 
 (defn- all-bits-unset [e] (first (filter #(zero? (long (:value %))) (:cases e))))
 
@@ -1386,17 +1397,14 @@
           els))
 
 (defn can-print?
-  "Whether the engine prints the op's format: it compiles, has no ODS property, its directives have printers registered."
+  "Whether the engine prints the op's format: it compiles, has no ODS property, its implicit terminator is known."
   [def]
   (and (:assembly-format def)
        (empty? (:properties def))
        (let [fmt (compile-format def)]
          (and (not (:error fmt))
-              (every? (fn [e] (case (:k e)
-                                :prop false
-                                :custom (some? (:print (asm/lookup-directive (:dialect def) (:name e))))
-                                true))
-                      (elements-all (:elements fmt)))
+              ;; a custom directive the parse met has its printer (a port registers both); one it never met is never printed
+              (every? (fn [e] (not= :prop (:k e))) (elements-all (:elements fmt)))
               (or (not (:implicit-term fmt)) (some? (implicit-terminator def (:implicit-term fmt))))))))
 
 (asm/set-format-engine! {:parse parse-with-format :print print-with-format :has-format? (fn [def] (some? (:assembly-format def)))

@@ -900,8 +900,11 @@
   (let [ps (op-props op)]
     (vec (sort-by first (map (fn [[k v]] [(name-of k) v]) (concat (when (map? ps) ps) (op-discardable-attrs op)))))))
 
-(defn print-functional-type ";; OpAsmPrinter::printFunctionalType(Operation*): `(A, B) -> R`." [q op]
-  (print-string q (str "(" (types-str (op-operand-types op)) ") -> " (results-str (op-result-types op)))))
+(defn print-functional-type
+  ";; OpAsmPrinter::printFunctionalType(Operation*): `(A, B) -> R`; (q inputs results): AsmPrinter::printFunctionalType(TypeRange,
+  TypeRange)."
+  ([q op] (print-functional-type q (op-operand-types op) (op-result-types op)))
+  ([q inputs results] (print-string q (str "(" (types-str inputs) ") -> " (results-str results)))))
 
 (defn print-successor ";; OpAsmPrinter::printSuccessor." [q b] (print-string q (pr/block-ref b)))
 
@@ -937,9 +940,10 @@
   (let [full? (q-full? q)]
     (doseq [[j blk] (map-indexed vector (rest r))]
       (let [[_ n args & ops] blk]
+        ;; OperationPrinter::printRegion's shouldAlwaysPrintBlockHeader (canonically the entry block's name is not kept)
         (when (if (pos? j) true
                   (if full? (some? n)
-                      (or (some? n) (and print-empty-block (empty? ops)) (and print-entry-block-args (seq args)))))
+                      (or (and print-empty-block (empty? ops)) (and print-entry-block-args (seq args)))))
           (.add (q-items q) [depth (pr/label-str (pr/entry-label-block r blk))]))
         (let [elide (and (not full?) (zero? j) (not print-block-terminators) (seq ops) (terminator? (last ops)))
               shown (if elide (butlast ops) ops)]
@@ -1037,8 +1041,14 @@
 
 (defn print-custom-or-generic-op
   ";; IR/AsmPrinter.cpp: OperationPrinter::printCustomOrGenericOp: an op printed inline, in the current item (vector.mask's
-  `{ op }`): custom when it was read custom (canonically: when it has a printer), else generic; an op with regions only custom."
+  `{ op }`): custom when it was read custom (canonically: when it has a printer), else generic; an op with regions only custom.
+  In mode :full the op's items are its own, as the reader's spans are (the region's `{` ended the op's item): the current
+  item ends, the op's follow at the next depth, and what the printer prints after it starts the op's next item."
   [q op]
+  (if (q-full? q)
+    (let [^objects f (q-frame q) depth (long (aget f 1))]
+      (flush-item! q depth)
+      (print-op q op (inc depth)))
   (let [nm (op-name op)
         flag (next-flag q)
         flag (if (and (= flag \i) (not (q-full? q))) (if (op-printer nm) \c \g) flag)
@@ -1055,7 +1065,7 @@
         (.remove (q-frames q) (int (dec (.size (q-frames q))))))
       (let [o (op-opts op)]
         (when (:regions o) (throw (ex-info (str "repr/mlir print: " nm " generic with regions inline") {:op nm})))
-        (print-string q (str (pr/head-str op o) (pr/tail-str o)))))))
+        (print-string q (str (pr/head-str op o) (pr/tail-str o))))))))
 
 (defn- top-items [q x]
   (if (= 'op (first x)) (print-op q x 0) (.addAll (q-items q) (pr/top-items x))))
