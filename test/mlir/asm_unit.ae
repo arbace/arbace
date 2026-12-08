@@ -1,0 +1,211 @@
+(ns mlir.asm-unit
+  "bin/repr-mlir asm-test: the custom syntax API's unit cases (ML4; doc/mlir/ASM-API.md, doc/mlir/FORMAT.md): the parser
+  functions on small texts, a toy dialect `asmunit` registered by hand (results, operands, attributes, properties,
+  successors, regions with named entry arguments, a default dialect, an implicit terminator) read into the forms its generic
+  text gives, the section's judges (mode :full byte for byte, the .ae, the generic and the canonical prints read again), and
+  the negative controls (GTS81 (a)): each must fail, else the verb fails."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as pr]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the toy dialect
+
+(defn- toy-parse
+  "asmunit.toy %a, %b {attrs} : T  (one result of type T, both operands T)"
+  [p st]
+  (let [ops (asm/parse-operand-list p)
+        as (asm/parse-optional-attr-dict p)
+        t (asm/parse-colon-type p)]
+    (asm/resolve-operands p ops t st)
+    (asm/add-attributes! st as)
+    (asm/add-types! st [t])))
+
+(defn- toy-print [q op]
+  (asm/print-string q " ")
+  (asm/print-operands q (asm/op-operands op))
+  (asm/print-optional-attr-dict q (asm/op-attrs op))
+  (asm/print-string q " : ")
+  (asm/print-type q (first (asm/op-result-types op))))
+
+(defn- loop-parse
+  "asmunit.loop (%i : index) = %lb { ... }  (a region with a named entry argument; the terminator asmunit.end implicit)"
+  [p st]
+  (let [args (asm/parse-argument-list p :paren true false)
+        _ (asm/parse-equal p)
+        lb (asm/parse-operand p)
+        _ (asm/resolve-operand p lb 'index st)
+        r (asm/parse-region p args)
+        [h n as & ops] (second r)
+        ops (if (and (seq ops) (= "asmunit.end" (asm/op-name (last ops)))) ops
+                (concat ops [(asm/implicit-op (list 'op [] 'asmunit.end [] :type (list 'fn [] [])))]))]
+    (asm/add-region! st (list 'region (apply list h n as ops)))
+    (asm/add-attributes! st (asm/parse-optional-attr-dict-with-keyword p))))
+
+(defn- loop-print [q op]
+  (let [r (first (asm/op-regions op))
+        [_ _ args] (second r)]
+    (asm/print-string q " (")
+    (doseq [[i a] (map-indexed vector args)]
+      (when (pos? i) (asm/print-string q ", "))
+      (asm/print-region-argument q a [] false))
+    (asm/print-string q ") = ")
+    (asm/print-operand q (first (asm/op-operands op)))
+    (asm/print-string q " ")
+    (asm/print-region q r false false)
+    (asm/print-optional-attr-dict-with-keyword q (asm/op-attrs op))))
+
+(defn- br-parse
+  "asmunit.br ^bb1(%a : i32), ^bb2  (successors with operands; operandSegmentSizes as a property)"
+  [p st]
+  (let [[b1 v1 t1] (asm/parse-successor-and-use-list p)
+        _ (asm/parse-comma p)
+        [b2 v2 t2] (asm/parse-successor-and-use-list p)]
+    (asm/add-successors! st [b1 b2])
+    (asm/resolve-operands p v1 t1 st)
+    (asm/resolve-operands p v2 t2 st)
+    (asm/set-property! st "operandSegmentSizes" (list 'array 'i32 [(count v1) (count v2)]))))
+
+(defn- br-print [q op]
+  (let [[_ _ [k1 _]] (asm/op-attr op "operandSegmentSizes")
+        vs (asm/op-operands op) ts (asm/op-operand-types op)
+        [b1 b2] (asm/op-successors op)]
+    (asm/print-string q " ")
+    (asm/print-successor-and-use-list q b1 (take k1 vs) (take k1 ts))
+    (asm/print-string q ", ")
+    (asm/print-successor-and-use-list q b2 (drop k1 vs) (drop k1 ts))))
+
+(defn register-toys! []
+  (asm/register-op! "asmunit.toy" {:parse toy-parse :print toy-print})
+  (asm/register-op! "asmunit.loop" {:parse loop-parse :print loop-print :default-dialect "asmunit"})
+  (asm/register-op! "asmunit.end" {:parse (fn [p st] nil) :print (fn [q op] nil)})
+  (asm/register-op! "asmunit.br" {:parse br-parse :print br-print}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the parser functions: [label TEXT (fn [p] value) expected]
+
+(def api-cases
+  [["optional-keyword any" "foo bar" asm/parse-optional-keyword "foo"]
+   ["optional-keyword given" "foo" #(asm/parse-optional-keyword % "foo") true]
+   ["optional-keyword absent" "foo" #(asm/parse-optional-keyword % "bar") nil]
+   ["optional-keyword of a list" "to x" #(asm/parse-optional-keyword % ["into" "to"]) "to"]
+   ["optional-keyword not a keyword" "%a" asm/parse-optional-keyword nil]
+   ["keyword-or-string" "\"a b\"" asm/parse-keyword-or-string "a b"]
+   ["integer negative" "-42" asm/parse-integer -42]
+   ["integer hexadecimal" "0x10" asm/parse-integer 16]
+   ["optional-integer absent" "x" asm/parse-optional-integer nil]
+   ["comma list square" "[1, 2, 3]" (fn [p] (asm/parse-comma-separated-list p :square #(asm/parse-integer p))) [1 2 3]]
+   ["comma list optional absent" "x" (fn [p] (asm/parse-comma-separated-list p :optional-paren #(asm/parse-integer p))) nil]
+   ["comma list lt empty" "<>" (fn [p] (asm/parse-comma-separated-list p :lt #(asm/parse-integer p))) []]
+   ["symbol-name" "@foo" asm/parse-symbol-name "foo"]
+   ["symbol-name quoted" "@\"a b\"" asm/parse-symbol-name "a b"]
+   ["operand with result number" "%x#2" asm/parse-operand '%x#2]
+   ["operand list paren" "(%a, %b)" #(asm/parse-operand-list % :paren) '[%a %b]]
+   ["operand list none" ": i32" asm/parse-operand-list []]
+   ["argument typed with attrs and loc" "%a : i32 {k = 1} loc(\"f\":1:2)" #(asm/parse-argument % true true)
+    {:ssa '%a :type 'i32 :attrs [["k" '(int 1)]] :loc '(file-loc "f" 1 2)}]
+   ["argument list" "(%a : i32, %b : f32)" #(asm/parse-argument-list % :paren true false) [{:ssa '%a :type 'i32} {:ssa '%b :type 'f32}]]
+   ["assignment list" "(%x = %y, %z = %w)" asm/parse-optional-assignment-list [[{:ssa '%x} '%y] [{:ssa '%z} '%w]]]
+   ["successor and use list" "^bb1(%a, %b : i32, f32)" asm/parse-successor-and-use-list '[bb1 [%a %b] [i32 f32]]]
+   ["attr dict in order" "{b = 1, a}" asm/parse-optional-attr-dict [["b" '(int 1)] ["a" 'unit]]]
+   ["attr dict with keyword" "attributes {x = \"s\"}" asm/parse-optional-attr-dict-with-keyword [["x" "s"]]]
+   ["typed attribute" "5" #(asm/parse-attribute % 'i64) '(int 5 i64)]
+   ["typed attribute keeps a written type" "5 : i8" asm/parse-attribute '(int 5 i8)]
+   ["colon type list" ": i32, f32" asm/parse-colon-type-list '[i32 f32]]
+   ["arrow type list" "-> (i32, f32)" asm/parse-arrow-type-list '[i32 f32]]
+   ["optional arrow type list" "x" asm/parse-optional-arrow-type-list []]
+   ["dimension list" "4x?x8xf32" #(asm/parse-dimension-list % true true) '[4 ? 8]]
+   ["dimension list no trailing x" "4x8" #(asm/parse-dimension-list % false false) [4 8]]
+   ["float" "-1.5" asm/parse-float "-1.5"]
+   ["attribute text" "" #(asm/parse-attribute-text % "dense<1> : vector<2xi32>") '(dense 1 (vector [2] i32))]
+   ["attribute text printed" "" (fn [_] (asm/attribute-text '(int 1 i8))) "1 : i8"]])
+
+(def api-error-cases
+  "[label TEXT f message-substring]: required parses fail with MLIR's message."
+  [["keyword missing" "bar" #(asm/parse-keyword % "foo") "expected 'foo'"]
+   ["colon missing" "x" asm/parse-colon "expected ':'"]
+   ["operand count" "%a, %b" #(asm/parse-operand-list % 3 :none) "expected 3 operands"]
+   ["symbol name missing" "x" asm/parse-symbol-name "expected valid '@'-identifier for symbol name"]])
+
+(defn- run-api [label text f]
+  (let [p (l/state text)] (f p)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; sections: [label TEXT expected-forms]
+
+(def section-cases
+  [["toy" "%0 = asmunit.toy %a, %b {k = 1} : i32\n"
+    '[(op [%0] asmunit.toy [%a %b] :attrs {:k (int 1)} :type (fn [i32 i32] [i32]))]]
+   ["loop with implicit end" "asmunit.loop (%i : index) = %lb {\n  %1 = toy %i, %i : index\n}\n"
+    '[(op [] asmunit.loop [%lb] :regions [(region (block nil [[%i index]] (op [%1] asmunit.toy [%i %i] :type (fn [index index] [index]))
+                                                     (op [] asmunit.end [] :type (fn [] []))))]
+          :type (fn [index] []))]]
+   ["loop with written end and attributes" "asmunit.loop (%i : index) = %lb {\n  end\n} attributes {a}\n"
+    '[(op [] asmunit.loop [%lb] :regions [(region (block nil [[%i index]] (op [] asmunit.end [] :type (fn [] []))))]
+          :attrs {:a unit} :type (fn [index] []))]]
+   ["branch" "\"test.r\"() ({\n^bb0(%a: i32):\n  asmunit.br ^bb1(%a : i32), ^bb2\n^bb1(%b: i32):\n  \"test.t\"() : () -> ()\n^bb2:\n  \"test.t\"() : () -> ()\n}) : () -> ()\n"
+    '[(op [] test.r [] :regions [(region (block bb0 [[%a i32]]
+                                           (op [] asmunit.br [%a] :succ [bb1 bb2] :props {:operandSegmentSizes (array i32 [1 0])} :type (fn [i32] [])))
+                                         (block bb1 [[%b i32]] (op [] test.t [] :type (fn [] [])))
+                                         (block bb2 [] (op [] test.t [] :type (fn [] []))))]
+          :type (fn [] []))]]
+   ["generic within custom, spacing kept" "asmunit.loop (%i : index)  =  %lb {\n  \"test.x\"(%i) : (index) -> ()   // c\n}\n"
+    '[(op [] asmunit.loop [%lb] :regions [(region (block nil [[%i index]] (op [] test.x [%i] :type (fn [index] []))
+                                                     (op [] asmunit.end [] :type (fn [] []))))]
+          :type (fn [index] []))]]
+   ["full name and trailing location" "%0 = asmunit.toy %a : f32 loc(\"x\":3:4)\n"
+    '[(op [%0] asmunit.toy [%a] :type (fn [f32] [f32]) :loc (file-loc "x" 3 4))]]])
+
+(def section-error-cases
+  "[label TEXT message-substring]"
+  [["result count" "%0:2 = asmunit.toy %a : i32\n" "operation defines 1 results but was provided 2 to bind"]
+   ["named entry with a label" "asmunit.loop (%i : index) = %lb {\n^bb0:\n}\n" "invalid block name in region with named arguments"]
+   ["duplicate attribute" "%0 = asmunit.toy %a {k, k = 2} : i32\n" "duplicate key 'k'"]])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the run
+
+(defn main []
+  (register-toys!)
+  (let [fails (atom 0)
+        ok (fn [label good? detail]
+             (if good? (println (str "ok   " label))
+                 (do (swap! fails inc) (println (str "FAIL " label ": " detail)))))]
+    (doseq [[label text f want] api-cases]
+      (let [got (try (run-api label text f) (catch Exception e (str "threw: " (.getMessage e))))]
+        (ok (str "api: " label) (= got want) (str "got " (pr-str got) ", want " (pr-str want)))))
+    (doseq [[label text f msg] api-error-cases]
+      (let [got (try (run-api label text f) nil (catch Exception e (.getMessage e)))]
+        (ok (str "api error: " label) (and got (.contains ^String got msg)) (str "got " (pr-str got)))))
+    (doseq [[label text want] section-cases]
+      (let [r (m/read-section text)
+            v (m/check-section text)]
+        (ok (str "section forms: " label) (= want (:forms r)) (str "got " (pr-str (or (:forms r) r))))
+        (ok (str "section judge: " label) (= :pass (first v)) (pr-str v))))
+    (doseq [[label text msg] section-error-cases]
+      (let [r (m/read-section text)]
+        (ok (str "section error: " label) (and (:error r) (.contains ^String (:msg (:error r)) msg)) (pr-str r))))
+    ;; negative controls: each comparison must fail
+    (let [[_ ta fa] (section-cases 0) [_ tb fb] (section-cases 2) [_ tc] (section-cases 4)
+          ra (m/read-section ta) rb (m/read-section tb) rc (m/read-section tc)]
+      (ok "control: case 0's forms against case 2's" (not= (:forms ra) fb) "the same")
+      (ok "control: case 2's :full print against case 4's bytes"
+          (not= tc (arbace.repr.mlir.full/print-full (:forms rb) (:layer rb))) "the same")
+      (ok "control: case 4's forms with case 2's layer printed against case 4's bytes"
+          (not= tc (try (arbace.repr.mlir.full/print-full (:forms rc) (:layer rb)) (catch Exception e (.getMessage e)))) "the same")
+      ;; a printer that drops the attributes: the canonical print must not read again to the same forms
+      (asm/register-op! "asmunit.toy" {:parse toy-parse
+                                       :print (fn [q op] (asm/print-string q " ") (asm/print-operands q (asm/op-operands op))
+                                                (asm/print-string q " : ") (asm/print-type q (first (asm/op-result-types op))))})
+      (ok "control: a printer that drops the attributes fails the canonical judge"
+          (= "canonical: the canonical print reads again to other forms" (second (m/check-section ta))) (pr-str (m/check-section ta)))
+      (asm/register-op! "asmunit.toy" {:parse toy-parse :print toy-print})
+      ;; without the loop's default dialect, `toy` in its region does not resolve
+      (asm/register-op! "asmunit.loop" {:default-dialect ""})
+      (ok "control: without its default dialect the loop's `toy` is not asmunit.toy"
+          (not= (nth (section-cases 1) 2) (:forms (m/read-section (second (section-cases 1))))) "resolved")
+      (asm/register-op! "asmunit.loop" {:default-dialect "asmunit"})
+      (ok "check: the default dialect restored, the loop reads again" (= (nth (section-cases 1) 2) (:forms (m/read-section (second (section-cases 1))))) "differs"))
+    (println (str "asm-test: " (if (zero? @fails) "ok" (str @fails " failures"))))
+    (when (pos? @fails) (System/exit 1))))
