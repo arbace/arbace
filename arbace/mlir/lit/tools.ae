@@ -91,7 +91,7 @@
         (res 2 "" (str (first args) ": invalid count argument '" a "'\n"))
         (let [^"[B" in (or (:stdin ctx) empty-bytes)
               lines (loop [i 0 k 0] (if (= i (alength in)) k (recur (inc i) (if (= (aget in i) 10) (inc k) k))))]
-          (if (= cnt lines) (ok) (res 1 "" (str "Expected " cnt " lines, got " lines ".\n"))))))))
+          (if (= cnt lines) (ok) (res 1 "" (str "Expected " (if (neg? cnt) (+ (bigint cnt) (.shiftLeft BigInteger/ONE 64)) cnt) " lines, got " lines ".\n"))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; split-file
@@ -173,14 +173,21 @@
             (do
               (swap! state assoc-in [:parts (:last @state) :end] (count s))
               (doseq [[name {:keys [begin end leading]}] (:parts @state)]
-                (let [f (File. ^String (str out-path "/" name))]
-                  (.mkdirs (.getParentFile f))
+                (let [part-path (str out-path "/" name)
+                      ;; sys::fs::create_directories(parent_path(partPath)): every lexical prefix made, `..` and all
+                      parent (subs part-path 0 (max 1 (.lastIndexOf ^String part-path "/")))]
+                  (reduce (fn [acc c] (let [p (str acc "/" c)] (.mkdir (File. ^String p)) p)) ""
+                          (remove empty? (str/split parent #"/")))
                   (let [pad (apply str (repeat leading eol))
                         body (if begin (subs s begin (max begin end)) "")]
-                    (sh/write-file! (str f) (->latin1 (str pad body)) false))))
+                    (when (.isDirectory (File. ^String part-path)) (throw (ex-info "io" {:io-failure true})))
+                    (sh/write-file! part-path (->latin1 (str pad body)) false))))
               (ok)))))
       (catch arbace.lang.ExceptionInfo e
-        (if-let [m (:fatal (ex-data e))] (res 1 empty-bytes m) (throw e))))))
+        (cond
+          (:fatal (ex-data e)) (res 1 empty-bytes (str errs (:fatal (ex-data e))))
+          (:io-failure (ex-data e)) (res 1 empty-bytes "LLVM ERROR: IO failure on output stream: Bad file descriptor\n")
+          :else (throw e))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; printf, echo, cat, true, false

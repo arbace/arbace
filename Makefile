@@ -190,6 +190,13 @@ gate-costs: ## each step's cost from the store of passes (the last 5: wall, CPU,
 	bin/gate --full --costs
 gate-why: ## why STEP=... runs: its key's inputs, its passes, what changed since the latest (bin/gate --why STEP)
 	bin/gate --why $(STEP)
+.PHONY: filecheck-self-check filecheck-self-check-host filecheck-self-check-record
+filecheck-self-check: ## llvm/test/FileCheck's tests by their lit verdicts through arbace.mlir.lit over arbace.filecheck, against lit's own, the classes and the negative controls (doc/mlir/LIT.md; bin/filecheck self-check)
+	bin/filecheck self-check
+filecheck-self-check-host: ## the same with the host's FileCheck in arbace.filecheck's place, a development mode proving the lit layer alone, never recorded (bin/filecheck self-check --filecheck host)
+	bin/filecheck self-check --filecheck host
+filecheck-self-check-record: ## the self-check's rows recorded into test/mlir/filecheck-results.edn (bin/filecheck self-check --record)
+	bin/filecheck self-check --record
 gate-audit: ## audit STEP=... (every check without): the files a step reads under strace against its declared inputs in test/gate/steps.edn; an undeclared read fails (bin/gate --audit)
 	bin/gate --audit $(STEP)
 gate-prune: ## the gate's store, executables and every cache of test/gate/caches.edn by its rule (GD4): the last 5 passes and 30 days per step, the newest 3 executables, Go's cache to 8 GiB, ... (bin/gate --prune; DRY=--dry-run, CHEAP=--cheap)

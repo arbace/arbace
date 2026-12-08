@@ -2078,6 +2078,20 @@ covers what.
   `Targets/OSTargets.h`'s `LinuxTargetInfo::getOSDefines` and `Targets.cpp`'s `DefineStd` and `defineCPUMacros`, under
   the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below), the file carrying clang's notice;
   `cpp/target/clang.edn`, the facts it reads (PickFP's float strings among them, from the same file), likewise.
+- `arbace/mlir/lit.ae` and `arbace/mlir/lit/*.ae` (`arbace.mlir.lit`, lit's RUN-line subset, doc/mlir/LIT.md; MLIR crop, queue 631,
+  track A): ports of parts of lit, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`):
+  `llvm/utils/lit/lit/{TestRunner,ShUtil,ShCommands,ShellEnvironment,InprocBuiltins,BooleanExpression,Test,worker}.py`
+  (the directive scan, the substitutions, the internal shell's lexer, parser and executor, the boolean expressions),
+  `llvm/utils/lit/lit/llvm/{config,subst}.py` and `llvm/utils/lit/lit/formats/shtest.py` (the tools' substitutions and the verdicts),
+  `llvm/test/lit.cfg.py` and `llvm/test/FileCheck/lit.local.cfg` (the suite's configuration, as data in `arbace/mlir/lit/config.ae`),
+  and, in `arbace/mlir/lit/tools.ae`, ports of `llvm/utils/split-file/split-file.cpp`, `llvm/utils/not/not.cpp` and
+  `llvm/utils/count/count.c`; `test/mlir/lit-unit.edn` ports the unit cases of `llvm/utils/lit/tests/unit/ShUtil.py` and of the
+  `TestBooleanExpression` class of `BooleanExpression.py`; `test/mlir/lit-ref/lit.cfg.py` is derived from `llvm/test/lit.cfg.py`
+  (a minimal site configuration for running the real lit by hand over llvm/test/FileCheck); all under the Apache License 2.0 with the
+  LLVM Exceptions (section "LLVM (llvm/test files in test/llvm/essential/, repr/llvm's verifier and tables)" below, which holds
+  the text of `llvm/LICENSE.TXT` of that release), each file carrying its source's notice. The tests of `llvm/test/FileCheck` are
+  read in place from the tarball and not stored; `test/mlir/lit-ref-filecheck.edn` and `lit-ref-self.edn` hold the results of
+  lit 23.1.7 run by hand (data, no code).
 - `arbace/repr/cpp/diag.ae` (`arbace.repr.cpp.diag`, Arbace's own C++ front end's diagnostics, doc/cpp/CPP-SURVEY.md, "As built:
   CX12 (first slice)"): its diagnostics' texts are clang's (`clang/include/clang/Basic/DiagnosticSemaKinds.td`) and its rules follow
   clang's Sema (`clang/lib/Sema/SemaExpr.cpp`'s `DiagnoseEmptyLookup`, `SemaDecl.cpp`'s `MergeVarDecl`, `MergeFunctionDecl`,
