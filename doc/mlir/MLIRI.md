@@ -299,17 +299,43 @@ sequential dispatch (`async-dispatch=false`: the caller launches blocks 1 to n-1
 group: 0, 1, ..., n-1). Justified by the CHECK lines: the Async/CPU files print each memref after a loop nest whose iterations
 write disjoint elements ("verify that we process each element of the iteration space once"), so they hold any order that runs
 every iteration once (the default `async-dispatch=true`'s halving dispatch orders the blocks otherwise, unseen);
-`mlir-runner/async.mlir` (outside Integration, not read yet, below) prints the memref's state in program order, [1, 0, 0, 0]
+`mlir-runner/async.mlir` (outside Integration, below) prints the memref's state in program order, [1, 0, 0, 0]
 before the outer execute, [1, 2, 0, 0] in its body, the no-op body's thread id before the inner body's [1, 2, 3, 0] (the inner
 depends on the no-op's token), [1, 2, 3, 4] after the inner await and again in main after the outer's, which this order gives
 (main reaches its await, the outer body runs; it awaits the inner, the queue runs the no-op then the inner), as would running each
 body at its execute; an order that lets a caller pass an await before the body ran fails main's last line. The thread ids are
 FileCheck variables (`[[THREAD0:.*]]`, main's `[[MAIN]]` matched twice), so one id for every task matches. All 11 runs pass; the
 control `parallel-twice` (`--parallel-twice`: each iteration's body run twice, a dispatcher that launches a block twice) must
-fail test-async-parallel-for-1d.mlir. The ops themselves (`async.execute`, `await`, `create_group`, `add_to_group`,
-`await_all`, `async.func`, `call`, `return`, `runtime.await`, `runtime.is_error`) are in the five `mlir-runner/async*.mlir`
-files, which repr/mlir does not read yet: `async.execute` and `async.func` have C++ parsers (Async.cpp's ExecuteOp::parse,
-FuncOp::parse), `!async.value<T>` a C++ type parser, AwaitOp's format a `custom<AwaitResultType>` directive (§8).
+fail test-async-parallel-for-1d.mlir.
+
+The ops themselves (`async.execute`, `await`, `create_group`, `add_to_group`, `await_all`, `async.func`, `call`, `return`,
+`runtime.await`, `runtime.is_error`) are in the five `mlir-runner/async*.mlir` files, outside Integration, which repr/mlir reads
+since P's merge (mlir2-1208 d4edd53d5: Async.cpp's ExecuteOp and FuncOp parsers, `custom<AwaitResultType>`); they join the list
+(5 runs, all pass; `ops_async.go`), as `-async-to-async-runtime`, `-async-func-to-async-runtime` and AsyncRuntime.cpp make them:
+a token or value is available or not, in the error state or not; a group (`create_group N`) is available when N tokens were
+added and all are, in the error state when one is; `add_to_group` gives the token's rank. In DECISION (c)'s order an execute's
+body is queued with the frame's values as they are at the execute (its captures), and when the code waits, the first queued task
+whose dependencies and operands are available runs (a task whose dependency is a task suspended further up, waiting itself, is
+passed over, as a pool's worker takes another task; none runnable is a deadlock, a failure); an `async.func` runs at its
+`async.call`, in the caller, since its coroutine starts there and suspends only at an await, which the queue satisfies. The
+error state, after AsyncToAsyncRuntime.cpp: in a coroutine (an execute's or an async.func's body, not the functions it calls) a
+failed `cf.assert` ends it with its token and values in the error state, without the message (AssertOpLowering branches to the
+coroutine's set-error block), an await of an operand in the error state likewise, and a task whose dependency or operand is in
+the error state does not run its body; outside a coroutine such an await is cf.assert's "Awaited async operand is in error
+state". `mlirAsyncRuntimePrintCurrentThreadId` prints `Current thread id: 1` on the caller's thread and `2` in a queued task
+(the worker), FileCheck variables in async.mlir and async-group.mlir. The control `async-no-wait` (`--async-no-wait`: an await
+goes on without running the queue, the tasks run when the entry returns) must fail async.mlir: main's last print is [1, 0, 0, 0].
+
+### tosa.max_pool2d (N4)
+
+Tosa/CPU's one file, test-maxpool-dynamic.mlir, reads since P's merge (tosa's C++ syntax). Its pipeline is
+`tosa-infer-shapes,tosa-to-linalg-named,tosa-to-linalg,tosa-to-arith`; mliri runs `tosa.max_pool2d` as MaxPool2dConverter
+(TosaToLinalgNamed.cpp at the pin) lowers it (`ops_tosa.go`): the NHWC input padded by `pad` [top, bottom, left, right] with the
+initial value, the output filled with it, then `linalg.pooling_nhwc_max` (`_unsigned` for an unsigned element) with `kernel`,
+`stride` and dilation 1, each output element the maximum of the initial value and its window in the window's order
+(arith.maximumf, NaN propagating; `nan_mode = IGNORE` keeps the accumulator for a NaN input, the converter's compare and select).
+The initial value is APFloat::getLargest's negative for a float, 0 for an unsigned integer, the signed minimum for a signless
+one. The static and the dynamic shapes give the same 16 values (1 of 1 run); the control `break-max-pool2d` must fail it.
 
 ### The target families (N4)
 
@@ -329,9 +355,9 @@ and the 10 files without a run), §5.
 `bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 180 files of
 `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU, Linalg/CPU,
 Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; Linalg/CPU/ArmSVE: 8; since N4 Vector/CPU/ArmSVE: 9,
-Async/CPU: 4, the target families: 38; mliri's own yaml-ops.mlir, fma.mlir and complex.mlir), 176 read by repr/mlir, 233 runs,
-**202 pass**, 31 fail, every non-pass in a class (28 runs and 10 files without a run `:target-intrinsics`, deferred; 3 by
-design; 4 files unread); the :beside check 176 of 176 (its walks too); beside it 41 of 41: the Linalg YAML table 1 of 1, the
+Async/CPU: 4, the target families: 38, mlir-runner's async files: 5; mliri's own yaml-ops.mlir, fma.mlir and complex.mlir), 182
+read by repr/mlir, 239 runs, **208 pass**, 31 fail, every non-pass in a class (28 runs and 10 files without a run
+`:target-intrinsics`, deferred; 3 by design; 3 files unread); the :beside check 182 of 182 (its walks too); beside it 41 of 41: the Linalg YAML table 1 of 1, the
 float semantics 18 of 18, values 11 of 11, NaN bits 11 of 11. By family (runs passing / runs; files unread):
 
 | family | runs | unread files |
@@ -346,7 +372,7 @@ float semantics 18 of 18, values 11 of 11, NaN bits 11 of 11. By family (runs pa
 | MemRef | 20 / 20 | 0 |
 | Standard/CPU | 3 / 3 | 0 |
 | Tensor | 8 / 8 | 0 |
-| Tosa/CPU | 0 / 0 | 1 |
+| Tosa/CPU | 1 / 1 | 0 |
 | Vector/CPU | 59 / 59 | 0 |
 | Vector/CPU/ArmSVE (N4) | 12 / 12 | 0 |
 | Async/CPU (N4) | 11 / 11 | 0 |
@@ -355,6 +381,7 @@ float semantics 18 of 18, values 11 of 11, NaN bits 11 of 11. By family (runs pa
 | Linalg/CPU/ArmSME (N4) | 2 / 6 | 0 |
 | Vector/CPU/X86 and X86/AMX (N4) | 0 / 0 | 3 (10 without a run) |
 | LLVMIR/CPU/X86 (N4) | 0 / 2 | 0 |
+| mlir-runner's async files (N4) | 5 / 5 | 0 |
 | mliri-own | 3 / 3 | 0 |
 
 History: at the foundation's base (7d6e45986) 98 files were read and 100 of 134 runs passed; with the integration head f841552a7
@@ -374,13 +401,16 @@ decimal, never a NaN. N4 on c561349be (mlir2-1208 after N3's merge): scalable ve
 and mliri's own complex.mlir, Async/CPU, the target families: 202 of 233. The rows that changed: 70 new rows in
 `eval-results.edn` (57 runs: Vector/CPU/ArmSVE 12, Async/CPU 11, the target families 33, complex.mlir 1; 3 unread X86 files; 10
 files without a run) and 49 in `eval-beside.edn` (the new files read), none of the 176 earlier rows changed (Complex/CPU/
-correctness.mlir passes with the new formulas, Linalg/CPU/ArmSVE's 12 of 13 with the scaled shapes).
+correctness.mlir passes with the new formulas, Linalg/CPU/ArmSVE's 12 of 13 with the scaled shapes). Then, merged with
+mlir2-1208 at f4838db3c (P's reader: tosa's and async's C++ syntax): Tosa/CPU's test-maxpool-dynamic.mlir reads (its row
+`:unread` to absent, its run new and passing: tosa.max_pool2d as `-tosa-to-linalg-named` lowers it, §4), and mlir-runner's five
+async files join the list (5 rows, all pass): 208 of 239; `eval-beside.edn` 6 rows more.
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
 | class | kind | rows |
 |---|---|---|
-| `:unread-custom` | deferred | 4 files (Tosa/CPU's test-maxpool-dynamic.mlir; X86's mask-compress.mlir, sparse-dot-product.mlir and vp2intersect-i32.mlir at x86.avx512's formats) |
+| `:unread-custom` | deferred | 3 files (X86's mask-compress.mlir, sparse-dot-product.mlir and vp2intersect-i32.mlir at x86.avx512's formats) |
 | `:target-intrinsics` | deferred | 28 runs and 10 files without a run (§4, the target families) |
 | `:pipeline-representation` | by design | 1 run |
 | `:transform-not-preserving` | by design | 1 run |
@@ -409,7 +439,8 @@ fail: 7 types' do) and `:driver-flags` (`fma-twice`: mliri's own fma.mlir run wi
 as before N3, must fail: its f32 lane is 256 + 2^-14, not 256 + 2^-15) and the `:break` of `vector.vscale` on
 pack-scalable-inner-tile.mlir (`break-vscale`); since N4 `scalable-unscaled` and `break-create-mask-scalable` (scalable
 vectors), `complex-naive` and `complex-range-basic` (complex.mlir) and `parallel-twice` (Async/CPU), all five `:driver-flags` or
-`:break` (§4). 44 controls, all as they must be.
+`:break` (§4); then `async-no-wait` (mlir-runner/async.mlir, `--async-no-wait`) and `break-max-pool2d`
+(test-maxpool-dynamic.mlir, `--break tosa.max_pool2d`). 46 controls, all as they must be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -438,12 +469,8 @@ operand is a memref): the rule for such ops above came from it.
 
 ## 8. Next
 
-The next burst starts from: tosa's reader (ML4: Tosa/CPU's test-maxpool-dynamic.mlir at tosa.max_pool2d, P's); the five
-`mlir-runner/async*.mlir` files (5 runs): repr/mlir's ports of Async.cpp's ExecuteOp and FuncOp parsers and printers, the
-`!async.value` type's parser and AwaitOp's `custom<AwaitResultType>` (they change the read level's, the census's and the print
-check's rows for test/Dialect/Async), then mliri's async ops in DECISION 633-N4 (c)'s order with their errors
-(async-error.mlir: a failed assert in a body sets its token's and values' error, an await in a body passes it on, one outside
-asserts); an ArmSME burst (the streaming vector length, the tiles' print, vector.mask: 26 runs); SparseTensor (below); GPU's
+The next burst starts from: x86.avx512's format transformers (the three X86 files unread, whose runs are lli's on the
+target's intrinsics anyway); an ArmSME burst (the streaming vector length, the tiles' print, vector.mask: 26 runs); SparseTensor (below); GPU's
 CPU paths; then §7.3's later rows.
 
 ### SparseTensor: the survey (N4) and the plan
