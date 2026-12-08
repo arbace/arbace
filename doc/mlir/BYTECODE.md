@@ -557,3 +557,68 @@ peaks in GiB):
 
 `bytecode-results.edn` re-recorded (14:16:43Z to 14:21:07Z): 7,439 rows (7,383 at L4): 2 improved (SMT/array.mlir:1,
 SMT/basic.mlir:1), 3 changed, 43 new passing, 13 new failing, all classed.
+
+## 13. L6 (queue 633, 2026-12-08, worktree m2-l at mlir2-1208 e3bde2a86 merged)
+
+MLIR's own bytes as the judge of the writer and the reader, through G's by-hand oracle: the bundle v2's bytecode runs and `oracle
+judge --bytecode` (doc/mlir/ORACLE.md, "The bundle v2: bytecode", where the runs, ingest, the judge, the classes, the controls and
+the self-test are described). No mlir-opt runs here; until the user's record exists the self-test runs the whole chain with a stub
+that emits our own writer's bytes.
+
+**DECISION 633-L13: the versions emitted.** mlir-opt's default (6 at 23.1.x), 5 and 0, each file read back by mlir-opt. Each
+version boundary's feature is on in one run and off in another: ODS's segment sizes in the properties (6 against 5); the dialect
+versions (1), lazy loading's sections of isolated regions (2), use-list orders (3), unknown block-argument locations elided (4)
+and native properties (5) all at once (5 against 0); 0 is also the oldest reader's format, and the text check's other version
+(`bytecode check --version 0|5`). Alternatives: (b) the default alone (2 runs a parsed case: nothing below the properties'
+encoding judged); (c) all seven (14 runs a parsed case, each boundary alone: about seven times v1's runs, for the user's machine
+to spend); (d) default, 5, 4 and 0 (8 runs a case; 4 against 0 would separate the properties' merge from the four older features).
+(a) taken: 6 runs a parsed case, about three and a half times v1's runs in all; a difference at 0 and not at 5 is narrowed by hand
+(`bin/repr-mlir bytecode write --version N`).
+
+**DECISION 633-L14: the bundle v2 beside v1.** G's `oracle-run.sh` and `oracle-README.txt` stay v1's, byte for byte; v2's are new
+files (`oracle-run-v2.sh`, `oracle-README-v2.txt`); `pack` makes both from one stage (the same cases and manifest), so either's
+results ingest and G's judge reads either's (v2's `g` and `c` runs are v1's). Recommended to the main session: **v2**. It holds
+v1's runs unchanged (`--text-only` is v1's exactly, a fallback on the Mac without another bundle) and adds MLIR's bytes, which
+only the user's machine can make; its cost is the user's time, about three and a half times v1's runs. Note: v1 as G packed it
+(SHA-256 f5ccf0fd..., manifest 86a81731..., 47d52d4de at 08:47Z) is stale: two of its supplement's sections,
+`test/mlir/read-samples.mlir` #3 and #6, changed after it (b1b47de71 at 09:56Z, 633-F1 (a): the test dialect's symbols moved to an
+opaque dialect; b402ae39f at 12:22Z, D3: #3's typed dense literal), so its results would not ingest against today's stage; v1
+packed from the tree at e3bde2a86 is c1faa335... (manifest 04b7ca89...). Alternatives: (b) v2 in G's files, v1 from git only (v1
+no longer made by `pack`); (c) v2 alone (the main session could not choose).
+
+**DECISION 633-L15: the case as mlir-opt holds it.** The judge's forms are mlir-opt's after its parse: the parser's locations (the
+bytecode carries every op's and block argument's location) by P's `asmprinter/add-locs` in the buffer `cases/cNNNNN.mlir`, which
+is the path `run.sh` passes (its bytecode runs run from the bundle's directory: deterministic, no path of the user's machine in
+the record), and the stock registry: `bytecode-dialects/*stock*` (bound by the oracle's judge and prep alone; false elsewhere, so
+the text check is unchanged) makes the ODS operations of mlir/test/lib's .td files unregistered and gives the test dialect no
+bytecode interface (no version entry, `!test.i32` and `#test.attr_params` written as their assembly text). Alternatives: (b)
+`--strip-debuginfo` in the runs (a pass between the parse and the write: the explicit locations lost, the location encodings
+unjudged); (c) absolute paths (the user's home in the record, the bytes differing from one machine to another); (d) the pin's
+registry (the test dialect registered: every case with a test op would differ from Homebrew's bytes for that alone).
+
+**The judge's own rules.** `read` below version 5 names a difference the version makes (`..., lost at version 0 (our own bytes
+read alike; kept at version 5)`: our writer's bytes of the case at that version read back to mlir-opt's forms, and at 5 to the
+case's own), and only those reasons are the class `:props-below-v5` (by design: BytecodeWriter.cpp writes no native property below
+5, the text check's `:native-props-below-v5`); any other read difference at 0 stays unclassed. Found by the first self-test:
+Dialect/Affine/affine-expand-index-ops.mlir#4 and #5, affine.linearize_index's `disjoint` (a UnitProp), at version 0. A control
+that cannot run fails the judge. A case our reader reads but whose forms cannot be located as mlir-opt holds them (an undefined
+alias, IR/invalid-locations.mlir#14: `loc(#invalid_alias)`) is `:rejected` when mlir-opt rejects it, else a `:fail` (`mlir-opt
+reads the text, ours refuses its forms`); the first `--full` self-test stopped there in the stub's data (prep), fixed (prep also
+survives a print or a read that throws). The second failed 27 cases at two or three versions each, every one a case that expects
+errors which our text reader reads and mlir-opt rejects (invalid IR, or a test op's custom form): the stub rejects a case that
+expects errors since (doc/mlir/ORACLE.md, the self-test's bytecode part).
+
+**Checks before the self-test** (a probe over Arbace's 16 samples and the first 30 cases, written at the three versions under the
+stock registry and read back to the same normal form): all pass but `samples/read-samples.mlir#7` at version 0 (test.two's
+`<{...}>`, an unregistered op's properties, which MLIR's writer drops below 5) and `samples/read-samples.mlir#9` (a use of an
+undefined value: our writer refuses, mlir-opt rejects the text).
+
+**Proofs** (2026-12-08, the worktree m2-l at e3bde2a86 with L6's changes; every process under the guard, `GOMEMLIMIT=2500MiB`):
+
+| check | result |
+|---|---|
+| `bin/repr-mlir oracle pack`, twice | equal bytes: v1 `c1faa335ed97ba4b4a99eca90236a490deca67301bec3951573980f03c91c68a` (1,172,840 bytes, G's files), v2 `f17ae3276b4ea44e0a331960be1eae40d1e8ebcfa7a4d4e144ad401e00d6cb33` (1,174,020 bytes); manifest `04b7ca89b0fa27ecbd6ed972e3a4a83b9386f9b05dcc9d3eac4970c60617cf5b` |
+| `bin/repr-mlir oracle selftest --full` | exit 0, 1,387.82 s, peak 2,632,164 KiB; its controls as they must (doc/mlir/ORACLE.md, "Measured") |
+| `bin/repr-mlir oracle selftest` | exit 0, 258.87 s, peak 2,519,028 KiB |
+| `bin/repr-mlir bytecode check` | exit 0, 77.58 s, peak 1,993,880 KiB (after the `*stock*` change, false by default: run 66 of 84 pass, text 27 of 28 and 74 of 74, its 73 controls and checks as they must) |
+| `make check-makefile` | exit 0 |

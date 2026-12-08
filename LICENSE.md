@@ -2251,7 +2251,11 @@ covers what.
   `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td`, `mlir/bytecode-quant.edn` (L4) from
   `mlir/include/mlir/Dialect/Quant/IR/QuantDialectBytecode.td`, and `mlir/bytecode-props.edn` (L3) from the op records of
   `mlir/include/mlir/Dialect/Affine/IR/AffineOps.td`, `LLVMIR/LLVMOps.td`, `Ptr/IR/PtrOps.td` and
-  `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (their C++ snippets are the LLVM Project's text); all from
+  `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (their C++ snippets are the LLVM Project's text); since L6 the
+  oracle's bytecode level, `arbace/mlir/oracle_bytecode.ae`, `bin/lib/repr-mlir/oracle-bytecode.bash`, `oracle-run-v2.sh`,
+  `oracle-README-v2.txt`, `test/mlir/controls-oracle-bytecode.edn` and `divergences-oracle-bytecode.edn`
+  (`mlir/lib/Tools/mlir-opt/MlirOptMain.cpp`'s bytecode options and default producer, `BytecodeWriter.cpp`'s rule below
+  version 5, `mlir/lib/Parser/Parser.cpp`'s `parseSourceFile`: the implicit module's location); all from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the
   LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
