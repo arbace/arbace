@@ -156,8 +156,10 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
 
 **Additions of 2026-12-08, after the first merge (the board's 09:09:54Z line).**
 - Printer: `(attr-alias-value q "map")`, `(type-alias-value q "t")` work on a printer too (the section's alias definitions,
-  collected when the printer is made). After an op's custom printer returns, the flags of mode :full go on after the op's nested
-  ops, whatever the printer printed (`start + count-ops - 1`). `(nested-written? q)`: in :full, true when an op nested in the op
+  collected when the printer is made). Mode :full's flags (how each op was written) are looked up by the op itself (its pre-order
+  index in the section's forms, by identity), whatever order a printer visits the ops in or leaves out (scf.index_switch prints
+  its case regions before the default region ODS lists first; linalg's named ops never print their built region); an op a
+  printer makes itself counts as generic. `(nested-written? q)`: in :full, true when an op nested in the op
   being printed was written (custom or generic), nil canonically (a printer whose short form leaves its body out takes it in :full
   only when no nested op was written). `(print-custom-or-generic-op q op)`: OperationPrinter::printCustomOrGenericOp, the op inline in
   the current item (custom when it was read custom, canonically when a printer exists; generic otherwise, without regions).
