@@ -55,7 +55,8 @@ crop's paths (`bin/lib/version.bash`'s `arbace_crop_paths`: `arbace/mlir/*`, `bi
   (`Parser::parseFloatFromIntegerLiteral`), so that no literal is rounded by the reader.
 
 A generated case is a value the definition fixes. The values were never taken from mliri's output; mliri agreed on 456 of 459
-programs at S's record, its three disagreements its bugs, and on 548 of 566 at S2's, its 18 disagreements six bugs (below).
+programs at S's record, its three disagreements its bugs, on 548 of 566 at S2's, its 18 disagreements six bugs, and on 560 of 566
+after N7 fixed two of them (below).
 
 ## The print formats (at the pin)
 
@@ -86,20 +87,21 @@ MLS11 (a)). Counts at the record: programs, CHECK lines, printed values (vector 
 | arith-float | 71 | 654 | 12,377 | 71 | 71 |
 | arith-smallfloat | 126 | 1,174 | 22,184 | 122 | 122 |
 | math | 46 | 171 | 2,469 | 46 | 46 |
-| index | 32 | 346 | 3,560 | 22 | 22 |
-| complex | 12 | 302 | 4,000 | 10 | 10 |
+| index | 32 | 346 | 3,560 | 32 | 32 |
+| complex | 12 | 302 | 4,000 | 12 | 12 |
 | vector | 19 | 376 | 727 | 19 | 19 |
 | memref-scf | 2 | 75 | 75 | 2 | 2 |
 | scf | 59 | 333 | 2,346 | 59 | 59 |
 | arith-casts | 18 | 611 | 13,693 | 18 | 18 |
 | vector-shape | 10 | 323 | 4,284 | 9 | 9 |
 | memref-views | 5 | 401 | 401 | 4 | 4 |
-| total | 566 | 7,978 | 88,272 | 548 | 548 |
+| total | 566 | 7,978 | 88,272 | 560 | 560 |
 
-At S's record: 459 programs (arith-smallfloat 120, index 23, the four S2 families absent), 6,286 CHECK lines, 64,529 values,
-456 passing. Values count a CHECK line's comma-separated items when it prints a vector, else 1 (a memref's data line 1).
+At S's record: 459 programs (arith-smallfloat 120, index 23, the four S2 families absent), 6,286 CHECK lines, 64,529 values, 456
+passing; at S2's first record, before N7's fixes, 548 of 566 at both levels (index 22, complex 10). Values count a CHECK line's
+comma-separated items when it prints a vector, else 1 (a memref's data line 1).
 
-The same after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12-08, the driver rebuilt at 15:25:12Z): `gen
+S's corpus after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12-08, the driver rebuilt at 15:25:12Z): `gen
 --check` byte for byte, 456 of 459 pass, the same three `:mliri-bug` rows, the 17 controls ok, the record unchanged.
 
 - **arith-int** (ArithOps.td:271-1020, 1197-1268, 1352-1878; LangRef.md:10639-11239, 12461-12553): addi, subi, muli, divsi, divui,
@@ -175,20 +177,9 @@ The same after the merge of mlir2-1208 at 546ba85e5 (N6's m2g, M2, D5; 2026-12-0
 
 ## The classes
 
-`test/mlir/divergences-synth.edn` (goi's format). At S2's record (mliri as `mlir2-1208` 546ba85e5 has it; N7, not merged here
-yet, fixes the first two bugs):
+`test/mlir/divergences-synth.edn` (goi's format). At the record (`mlir2-1208` 408e09002 merged, N7's mliri):
 
-- `:mliri-bug` (18 rows, six bugs), each with its evidence in `:bugs`:
-  - **index.cmp** (`index/cmp-PRED.mlir`, 10 programs since S2; `index/cmp.mlir` at S's record): interp.go's `enumKeyword` takes the
-    text between `<` and `>` of an opaque attribute, for `#index<cmp_predicate eq>` the text `cmp_predicate eq`, which no case of
-    ops_core.go's switch matches: every comparison false. Expected `cmp eq 0: ( 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )`, mliri `cmp eq 0:
-    ( 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )`; 106 of the 110 lines differ (every line of eq, ne, sle, sge, ule and uge, 10 of the 11 of
-    slt, sgt, ult and ugt).
-  - **complex.mul** (`complex/mul-f32.mlir`, `mul-f64.mlir`): ops_complex.go's `celOf` tests `strings.Contains(s, "fast")` on the
-    fastmath attribute's text, and the generic print's `#arith.fastmath<none>` contains it: every complex op runs with the
-    contract flag (cmul's parts as fmas) and nnan/ninf. Expected `mul (3,-4) im: ( ..., {{-?}}nan, -1.4013e-45 )` ((-4)L + 3H =
-    -inf + inf at f32, L the largest f32, H = L/2), mliri `..., -inf, ...` (fma(3, H, -inf)); 4 of each program's 26 lines differ.
-    The same flag skips the special-case selects of complex sqrt, rsqrt, tan, tanh (not generated here: DECISION 633-S3).
+- `:mliri-bug` (6 rows, three bugs, found by S2's families and f8E8M0FNU), each with its evidence in `:bugs`:
   - **vector.print of f8E8M0FNU** (S2: `arith-smallfloat/{truncf-f32,mulf,divf,addf}-f8E8M0FNU.mlir`): apfloat.go's `toF64Bits`
     (go/arbace/mliri/apfloat.ae:179-208, APFloat::convertToDouble's bits) shifts a NaN's significand left by 53 - precision into the
     double's fraction; f8E8M0FNU's precision 1 (APFloat.cpp:88-97, its NaN the exponent's all-ones pattern) puts it at bit 52,
@@ -211,6 +202,17 @@ yet, fixes the first two bugs):
   no row, as `:unread`: the record has nothing to class, the file keeps the decision's evidence beside the classes.
 - `:unread` (0 rows): kept for the reader's regressions.
 
+Fixed by N7 (`mlir2-N-mliri` 69ff4e77c), their rows passing since and out of the class (12 rows at S2's first record):
+
+- **index.cmp** (`index/cmp-PRED.mlir`, 10 programs since S2; `index/cmp.mlir` at S's record): interp.go's `enumKeyword` took the
+  text between `<` and `>` of an opaque attribute, for `#index<cmp_predicate eq>` the text `cmp_predicate eq`, which no case of
+  ops_core.go's switch matched: every comparison false. Expected `cmp eq 0: ( 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )`, mliri `cmp eq 0:
+  ( 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 )`; 106 of the 110 lines differed.
+- **complex.mul** (`complex/mul-f32.mlir`, `mul-f64.mlir`): ops_complex.go's `celOf` tested `strings.Contains(s, "fast")` on the
+  fastmath attribute's text, and the generic print's `#arith.fastmath<none>` contains it: every complex op ran with the contract
+  flag (cmul's parts as fmas) and nnan/ninf. Expected `mul (3,-4) im: ( ..., {{-?}}nan, -1.4013e-45 )` ((-4)L + 3H = -inf + inf at
+  f32, L the largest f32, H = L/2), mliri `..., -inf, ...` (fma(3, H, -inf)); 4 of each program's 26 lines differed.
+
 ## The negative controls
 
 `test/mlir/controls-synth.edn`, 25 since S2 (17 at S's record), each `:ok` at the record: a positive a family (14: the subject
@@ -231,11 +233,13 @@ for each of mliri's prepare's runs (the program's generic print, its RUN line's 
 its op counts in `MLIRI_AOT_STATS`), the module's AOT program (`aot_prog`: m2g's Go file built with the driver by TamaGo's go, kept
 by the module's text in `.tmp/mliri/aot-synth/progs/`) and its run (`aot_run`). `arbace.mlir.synth/judge-aot` judges each AOT run by
 the program's CHECK lines and beside the interpreter's run with mliri's `aot-verdict`: `:pass` when its CHECK lines pass, every
-region ran compiled and its status and stdout are the interpreter's; `:fail "as eval: ..."` when both levels fail alike (classed by
-eval's class, `as-eval/CLASS`); `:fail "m2g: ..."` when they differ or the run is not compiled (the classes of
-`test/mlir/divergences-synth-aot.edn`, none at the record). Rows `[ID RESULT REASON DIGEST]`, ID the program's path under
-`test/mlir/synth`, DIGEST the first 16 hex digits of the stdout's SHA-256 (eval-aot's shape before N7), in
-`test/mlir/synth-aot-results.edn`.
+region ran compiled and its status, stdout and count of each op name are the interpreter's (N7); `:fail "as eval: ..."` when both
+levels fail alike (classed by eval's class, `as-eval/CLASS`); `:fail "m2g: ..."` when they differ or the run is not compiled (the
+classes of `test/mlir/divergences-synth-aot.edn`, none at the record). Rows `[ID RESULT REASON DIGEST OPS COUNTS]`, eval-aot's since
+N7, ID the program's path under `test/mlir/synth`, DIGEST the first 16 hex digits of the stdout's SHA-256, OPS the ops the run
+executed, COUNTS the first 16 hex digits of the SHA-256 of its count of each op name, in `test/mlir/synth-aot-results.edn` (until
+N7's merge `[ID RESULT REASON DIGEST]`, eval-aot's shape then). m2g's YAML ops' table (N7's `m2g_yaml`, in `m2g_check`) is made in
+`.tmp/mliri/aot-synth/yaml`.
 
 Bounds (the queue's 3 GiB a process): every build and run under `ulimit -v` (`SYNTH_AOT_VMEM_GIB`, 3), and no module above
 `SYNTH_AOT_MAX_OPS` ops (900: the generic print's op lines; a larger one is not built, its row `m2g`'s "not built: N ops"). Go's
@@ -244,13 +248,19 @@ stopped (S2's first trial, 15:53Z), 867 ops (arith-int's scalar programs) up to 
 0.86 GB, 482 ops 6.8 s and 0.51 GB, the small programs 2.3 to 3.8 s and 0.2 to 0.3 GB. The generator keeps every program under the
 bound (the largest 867; index's cmp split a predicate a program).
 
-At the record (2026-12-08, the first whole run 16:30:08Z to 16:55:05Z): 566 programs, 548 pass, the 18 others `as eval:`
-`:mliri-bug` rows (`as-eval/mliri-bug`), none unclassed, and every AOT run equal to its interpreter's run byte for byte (stdout and
-exit status, 566 of 566); 54,595 ops ran in compiled regions, 54,590 by their m2g case, 5 by their own exec (elements.mlir's
-vector.to_elements, which mliri lacks). Cost: 550 modules built (20 were kept from the trials), 1,314.9 s of Go builds, 2.39 s mean
-and 12.43 s the longest, 1,096 MiB the largest build's peak RSS; the run 1,496.7 s (24.9 minutes) in all, its peak RSS 1,892,124 KiB
-(1.80 GiB). Again with every module kept: the check 17:03:06Z to 17:05:09Z, 123.7 s; the record 17:06:45Z to 17:09:45Z, 180.0 s,
-every control `:ok`, its bytes those of the check's record.
+S2's first record (2026-12-08, before N7; the first whole run 16:30:08Z to 16:55:05Z): 566 programs, 548 pass, the 18 others
+`as eval:` `:mliri-bug` rows, every AOT run equal to its interpreter's run byte for byte (stdout and exit status, 566 of 566).
+Cost: 550 modules built (20 were kept from the trials), 1,314.9 s of Go builds, 2.39 s mean and 12.43 s the longest, 1,096 MiB the
+largest build's peak RSS; the run 1,496.7 s (24.9 minutes) in all, its peak RSS 1,892,124 KiB (1.80 GiB); again with every module
+kept 123.7 to 180.0 s.
+
+With N7's mliri (`mlir2-N-mliri` 57356c759, a trial merge: 17:28:32Z to 17:47:14Z, every module built again, mliri's key changed):
+566 programs, 560 pass, the 6 others `as eval:` `:mliri-bug` rows (`as-eval/mliri-bug`), none unclassed; every AOT run equal to its
+interpreter's run in stdout, exit status and each op name's count (566 of 566); 54,595 ops ran in compiled regions, 54,590 by
+their m2g case, 5 by their own exec (elements.mlir's vector.to_elements, which mliri lacks). Cost: 570 modules built (the 566 and
+4 controls' mutated programs), 994.6 s of Go builds, 1.74 s mean and 7.94 s the longest, 1,078 MiB the largest build's peak RSS;
+the run 1,121.7 s (18.7 minutes) in all, its peak RSS 1,910,312 KiB (1.82 GiB). On `mlir2-1208` 408e09002 merged (N7 81b989e46)
+the same two records byte for byte (eval's, then AOT's 18:05:49Z to 18:07:54Z, every module kept, 125.1 s).
 
 The negative controls, `test/mlir/controls-synth-aot.edn`, 18, each `:ok`: `:positive` (9: a family's subject passes at AOT);
 `:foreign` (3: addi-i8's AOT output against addi-i7's CHECK lines, minnumf-f32's against minimumf-f32's, nested-if-i8's against
@@ -351,11 +361,7 @@ built (recommended); (b) deferred, as S7; (c) every op, negatives with a run's b
 
 ## What is left
 
-- mliri's bugs (track N): N7 fixes index.cmp and complex.mul (on `mlir2-N-mliri`, not merged here yet); the three S2 found
-  (f8E8M0FNU's NaN print, vector.to_elements, a rank-0 expand_shape's strides) are forwarded. Their rows leave `:mliri-bug` when
-  they pass (`synth eval --record`, then `synth eval --aot --record`).
-- After N7's merge: eval-aot's rows become `[ID RESULT REASON DIGEST OPS COUNTS]` (each op name's count, the interpreter's
-  against the AOT run's); the synthetic AOT record keeps `[ID RESULT REASON DIGEST]` until then (its interpreter's run already
-  writes `MLIRI_AOT_STATS`).
+- mliri's three bugs S2 found (f8E8M0FNU's NaN print, vector.to_elements, a rank-0 expand_shape's strides), forwarded to track N:
+  their rows leave `:mliri-bug` when they pass (`synth eval --record`, then `synth eval --aot --record`).
 - DECISION 633-S9's question (the pin's lowering against its op definition, as 633-S5's, decided (a): its contradiction would
   join `:pin-contradiction`); f8E8M0FNU's integer conversions (633-S10); libm's functions from a pinned libm (633-S3 (b)).

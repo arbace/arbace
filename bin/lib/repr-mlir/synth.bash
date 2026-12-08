@@ -83,6 +83,7 @@ synth_aot() {
   aot_library=1
   . "$root/bin/lib/repr-mlir/eval.bash" --aot
   aot_dir=$mliri_dir/aot-synth
+  m2g_yaml_dir=$aot_dir/yaml   # m2g_check's YAML ops' table (N7's m2g_yaml) beside the synthetic programs, not eval's
   aot_work=$aot_dir/work
   mliri_build
   m2g_check > "$TMPDIR/m2g-check.out" 2>&1 || { cat "$TMPDIR/m2g-check.out" >&2; echo "repr-mlir synth eval --aot: the case table is not mliri's: bin/repr-mlir eval m2g gen" >&2; return 1; }
