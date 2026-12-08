@@ -54,7 +54,18 @@ case $bc_verb in
           # IR, or the pass's own error: the read level judges those)
           awk -F'\t' -v t="$mlir_dir/test" 'NR > 1 && $8 == 0 { printf "%s#%s\t%s/%s\t%s\t%s\n", $1, $2, t, $1, $4, $5 }' \
             "$root/test/mlir/corpus-tier.tsv" > "$root/.tmp/repr-mlir/bytecode/core-tier.tsv"
-          bc_tool text core-tier --list "$root/.tmp/repr-mlir/bytecode/core-tier.tsv" "${bc_version[@]}" "${bc_flags[@]}" || bc_fails=$((bc_fails + 1)) ;;
+          # in parts, one process each (each about 2 GB at its peak), unless --only names the sections
+          if printf '%s\n' "${bc_flags[@]}" | grep -qx -- --only; then
+            bc_tool text core-tier --list "$root/.tmp/repr-mlir/bytecode/core-tier.tsv" "${bc_version[@]}" "${bc_flags[@]}" \
+              || bc_fails=$((bc_fails + 1))
+          else
+            for bc_group in '(IR|Bytecode|Dialect/(Builtin|Complex|ControlFlow|Func|Index|LLVM|UB|Math|Arith))/' \
+                            'Dialect/(Affine|Bufferization|MemRef)/' 'Dialect/(SCF|Tensor)/' 'Dialect/Vector/' 'Dialect/Linalg/' \
+                            'Dialect/LLVMIR/' 'Target/LLVMIR/'; do
+              bc_tool text core-tier --list "$root/.tmp/repr-mlir/bytecode/core-tier.tsv" "${bc_version[@]}" "${bc_flags[@]}" \
+                --only "^core-tier/$bc_group" || bc_fails=$((bc_fails + 1))
+            done
+          fi ;;
         *) bc_tool text "$bc_part" "${bc_version[@]}" "${bc_flags[@]}" || bc_fails=$((bc_fails + 1)) ;;
       esac
     done

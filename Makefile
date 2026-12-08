@@ -598,6 +598,19 @@ mlir-linalg-named: ## Linalg's named ops' table mlir/linalg-named-ops.edn genera
 	bin/repr-mlir linalg-named gen
 mlir-linalg-named-check: ## the table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check)
 	bin/repr-mlir linalg-named check
+
+## MLIR's bytecode (ML7, doc/mlir/BYTECODE.md; bin/repr-mlir bytecode)
+.PHONY: mlir-bytecode-roundtrip mlir-bytecode-check mlir-bytecode-core mlir-bytecode-record
+mlir-bytecode-roundtrip: ## the 34 .mlirbc of the pin read, written back byte for byte, their generic print read again to the same forms, against test/mlir/bytecode-results.edn, its classes and controls (bin/repr-mlir bytecode roundtrip)
+	bin/repr-mlir bytecode roundtrip
+mlir-bytecode-check: ## the RUN lines of test/Bytecode and Dialect/Builtin/Bytecode simulated with FileCheck's verdicts, and the samples' and those tests' sections written to bytecode and read back (bin/repr-mlir bytecode check)
+	bin/repr-mlir bytecode check
+mlir-bytecode-core: ## the core tier's sections with no expected diagnostic written to bytecode and read back to the same forms, in seven processes (bin/repr-mlir bytecode check core-tier)
+	bin/repr-mlir bytecode check core-tier
+mlir-bytecode-record: ## the bytecode level's rows recorded into test/mlir/bytecode-results.edn: the files, the RUN lines, the text corpora at version 6 and 0-5 (bin/repr-mlir bytecode roundtrip --record, check --record)
+	bin/repr-mlir bytecode roundtrip --record
+	bin/repr-mlir bytecode check --record runs samples bytecode-tests core-tier
+	for v in 0 1 2 3 4 5; do bin/repr-mlir bytecode check --record --version $$v samples bytecode-tests || exit 1; done
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)
