@@ -43,6 +43,15 @@
 
 (def runner-tools #{"mlir-runner" "mlir-cpu-runner"})
 
+(def runner-substitutions
+  "lit's substitutions that name the runner, as the pin's mlir/test/Integration/lit.local.cfg makes them:
+  configure_aarch64_mcr_cmd's %mcr_aarch64_cmd is `mlir-runner` unless the build runs AArch64's tests under an emulator
+  (ARM_EMULATOR_EXECUTABLE, then the emulator before it): mliri runs the program, so the runner alone (queue 633, N3)."
+  [["%mcr_aarch64_cmd" "mlir-runner"]])
+
+(defn- substitute-runner ^String [^String line]
+  (reduce (fn [^String l [k v]] (.replace l ^String k ^String v)) line runner-substitutions))
+
 (def pipeline-passes
   "The mlir-opt passes of a RUN line whose semantics a run at the program's own level does not have, and how mliri takes
   them: :option, a driver option that gives the pass's semantics; else the run's class (doc/mlir/MLIRI.md, \"The pipeline's
@@ -86,7 +95,7 @@
   (let [scr (runs/script text)]
     (vec
      (for [l (runs/run-lines (:script scr))
-           :let [cmds (runs/commands (:text l))
+           :let [cmds (runs/commands (substitute-runner (:text l)))
                  stages (mapv (fn [c] (assoc (runs/unwrap (:words c)) :cmd c)) cmds)
                  ri (first (keep-indexed (fn [i s] (when (runner-tools (:tool s)) i)) stages))]
            :when ri
@@ -265,12 +274,13 @@
                        (str/join "\t" (driver-args r (str work "/gen/" (:name x) ".rv.tsv"))) "\n")))
     ;; the controls that need runs of their own: a broken op's semantics; the runtime verification's side table mutated, or
     ;; the checks left out
-    (doseq [c controls :when (#{:break :rv-mutate :no-rv :no-yaml :yaml-mutate} (:kind c))
+    (doseq [c controls :when (#{:break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate} (:kind c))
             :let [[x r] (by-id (:subject c))]
             :when (and x (= :read (:read x)))]
       (let [table (str work "/gen/" (:name x) ".rv.tsv")
             args (case (:kind c)
                    :break (into (driver-args r table) ["--break" (:op c)])
+                   :driver-flags (into (driver-args r table) (:flags c))
                    :no-rv (driver-args (dissoc r :rv-verbose) table)
                    :rv-mutate (let [t (slurp-or table "")
                                     i (.indexOf ^String t ^String (:from c))
@@ -301,6 +311,17 @@
 
 (defn- clip ^String [^String s n] (if (> (count s) n) (subs s 0 n) s))
 
+(defn- unhost
+  "MSG with the test file's absolute path FILE written as the records name it: under mlir/test, or from the checkout's test/
+  for mliri's own (no host path in a record)."
+  ^String [^String file ^String msg]
+  (let [i (.lastIndexOf file "/mlir/test/")
+        j (.lastIndexOf file "/test/mlir/")
+        rel (cond (not (neg? i)) (subs file (+ i (count "/mlir/test/")))
+                  (not (neg? j)) (str "@" (subs file (inc j)))
+                  :else file)]
+    (.replace msg file ^String rel)))
+
 (defn judge-run
   "A run's verdict: [RESULT REASON], RESULT :pass or :fail. OUT, ERR, CODE the driver's; the FileCheck arguments' %s the test
   file FILE (absolute); the CHECK lines judged on OUT (and ERR after it when the line merges stderr)."
@@ -314,7 +335,7 @@
     (cond
       (and status-ok fc-ok) [:pass ""]
       (not status-ok) [:fail (clip (str "exit " code (when expect-fail " (expected a failure)") ": " (first-line err)) 300)]
-      :else [:fail (clip (str "FileCheck: " (first-line (:stderr fcr))) 300)])))
+      :else [:fail (clip (str "FileCheck: " (unhost file (first-line (:stderr fcr)))) 300)])))
 
 (defn- class-of
   "A row's class: the first of CLASSES whose :ids holds its ID, one of whose :id-match regexps finds its ID, or one of whose
@@ -411,24 +432,33 @@
 (defn floats-diffs
   "The driver's conversions of float type `n` (`mliridriver floats`' text) against apfloat's convert: [values
   nans], each the first differing lines, [[line arbace] ...] (an `e` line's probe converted, a `d` line's pattern as a
-  double); `values` where a side's result is not a NaN, `nans` where both are NaNs of other bits (the payload, the sign)."
-  [n ^String text]
+  double); `values` where a side's result is not a NaN, `nans` where both are NaNs of other bits (the payload, the sign).
+  `convert` is apfloat's convert-bits, or a control's other rule."
+  ([n text] (floats-diffs n text af/convert-bits))
+  ([n ^String text convert]
   (let [s (get af/table n)
         f64 (get af/table "f64")
         rows (for [l (str/split-lines text) :when (seq l)
                    :let [[k a b] (str/split l #"\t")]
                    :when (#{"d" "e"} k)]
                (if (= k "d")
-                 (let [w (af/convert-bits s f64 (java.math.BigInteger. ^String a))
+                 (let [w (convert s f64 (java.math.BigInteger. ^String a))
                        g (java.math.BigInteger. ^String b 16)]
                    {:line l :want (format "%016x" w) :same (= w g) :nans (and (f64-nan? w) (f64-nan? g))})
-                 (let [w (af/convert-bits f64 s (java.math.BigInteger. ^String a 16))
+                 (let [w (convert f64 s (java.math.BigInteger. ^String a 16))
                        g (java.math.BigInteger. ^String b)]
                    {:line l :want (str w) :same (= w g)
                     :nans (and (= :nan (:cat (af/decode s w))) (= :nan (:cat (af/decode s g))))})))
         bad (remove :same rows)]
     [(vec (take 8 (for [r bad :when (not (:nans r))] [(:line r) (:want r)])))
-     (vec (take 8 (for [r bad :when (:nans r)] [(:line r) (:want r)])))]))
+     (vec (take 8 (for [r bad :when (:nans r)] [(:line r) (:want r)])))])))
+
+(defn canonical-nan-convert
+  "The NaN rule Arbace's APFloat port had before N3 (the negative control of the floats-nan rows): a NaN converted to the
+  target's canonical quiet NaN with the source's sign (makeNaN(false, sign)), no payload; every other value apfloat's."
+  [from to bits]
+  (let [v (af/decode from bits)]
+    (if (= :nan (:cat v)) (#'af/nan-bits to (:neg v)) (af/convert-bits from to bits))))
 
 (defn- floats-rows [work]
   (let [go (go-semantics (slurp-or (str work "/rt/semantics.tsv") ""))]
@@ -506,7 +536,7 @@
         cres (vec
               (for [c controls
                     :let [[x r] (by-id (:subject c))]]
-                (if-not (or (#{:semantics-mutate :floats-mutate :yaml-echo-mutate} (:kind c)) (and x (= :read (:read x))))
+                (if-not (or (#{:semantics-mutate :floats-mutate :floats-nan-rule :yaml-echo-mutate} (:kind c)) (and x (= :read (:read x))))
                   [(:id c) :left "its subject is not in this run"]
                   (case (:kind c)
                     :positive (let [[o e cd] (outs (:subject c))
@@ -516,12 +546,13 @@
                                       [o e cd] (outs (:subject c))
                                       v (first (judge-run orr (src-path src (:file ox)) o e cd))]
                                   [(:id c) (if (= :fail v) :ok :wrong) (str "the subject's output against " (:other c) "'s CHECK lines: " (name v))])
-                    (:break :rv-mutate :no-rv :no-yaml :yaml-mutate)
+                    (:break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate)
                     (let [[o e cd] (outs (str "control:" (:id c)))
                           v (first (judge-run r (src-path src (:file x)) o e cd))]
                       [(:id c) (if (= :fail v) :ok :wrong)
                        (str (case (:kind c)
                               :break (str "with " (:op c) " broken")
+                              :driver-flags (str "with the driver's " (str/join " " (:flags c)))
                               :no-rv "without the runtime verification's checks"
                               :no-yaml "without the Linalg YAML table"
                               :yaml-mutate (str "with the YAML table's " (pr-str (:from c)) " made " (pr-str (:to c)))
@@ -551,6 +582,14 @@
                                         [(:id c) (if (seq d) :ok :wrong)
                                          (str "the driver's YAML table with " (pr-str (:from c)) " made " (pr-str (:to c)) ": "
                                               (if (seq d) "differs" (if (neg? i) "no such text" "the same as Arbace's")))])
+                    :floats-nan-rule (let [rule (case (:rule c) :canonical-nan canonical-nan-convert)
+                                           bad (vec (for [[n s] (sort-by key af/table) :when (<= (long (:bits s)) 8)
+                                                          :let [t (slurp-or (str work "/rt/floats-" n ".tsv") nil)]
+                                                          :when (and t (seq (second (floats-diffs n t rule))))]
+                                                      n))]
+                                       [(:id c) (if (seq bad) :ok :wrong)
+                                        (str "the floats-nan rows under the " (name (:rule c)) " rule: "
+                                             (if (seq bad) (str (count bad) " fail (" (str/join ", " bad) ")") "all pass"))])
                     :floats-mutate (let [t (slurp-or (str work "/rt/floats-" (:type c) ".tsv") "")
                                          i (.indexOf ^String t ^String (:from c))
                                          d (when-not (neg? i)
