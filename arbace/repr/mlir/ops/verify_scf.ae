@@ -1,0 +1,840 @@
+(ns arbace.repr.mlir.ops.verify-scf
+  "Hand ports of the C++ verifiers of the scf, cf, func, builtin and bufferization dialects (doc/mlir/OPS-E1.md, E1e, queue
+  633, ML6) at llvmorg-23.1.5, line by line, in the C++'s order and with its messages: the ops' verify() and verifyRegions(),
+  the structural traits they carry (SingleBlock, SingleBlockImplicitTerminator, NoRegionArguments, HasParent), the interface
+  verifiers whose messages the pinned tests expect (RegionBranchOpInterface's verifyRegionBranchOpInterface, BranchOpInterface's
+  verifyBranchSuccessorOperands, WeightedBranchOpInterface's verifyBranchWeights, LoopLikeOpInterface's
+  verifyLoopLikeOpInterface, InParallelOpInterface's verifyInParallelOpInterface) and func's symbol uses (CallOp and
+  ConstantOp::verifySymbolUses, in :verify-symbol-uses: MLIR runs them from the symbol table's region trait, after the ops).
+  Sources: mlir/lib/Dialect/SCF/IR/SCF.cpp, ControlFlow/IR/ControlFlowOps.cpp, Func/IR/FuncOps.cpp, IR/BuiltinDialect.cpp,
+  Bufferization/IR/BufferizationOps.cpp, Dialect/Utils/VerificationUtils.cpp, Dialect/Utils/StaticValueUtils.cpp,
+  Interfaces/ControlFlowInterfaces.cpp, LoopLikeInterface.cpp, ParallelCombiningOpInterface.cpp, ViewLikeInterface.cpp,
+  include/mlir/IR/OpDefinition.h, IR/Operation.cpp. Loading it registers them (verify-util/port!). Apache-2.0 WITH
+  LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the forms
+
+(defn- regions [op] (vec (asm/op-regions op)))
+(defn- region-at [op i] (nth (regions op) i nil))
+(defn- block-ops [blk] (drop 3 blk))
+(defn- entry-block [r] (second r))
+(defn- block-arg-types [blk] (if blk (mapv second (nth blk 2)) []))
+(defn- region-arg-types "Region::getArguments' types: the entry block's ([] when empty)." [r] (block-arg-types (entry-block r)))
+(defn- block-back "Block::back: the block's last op, nil when the block is empty." [blk] (last (block-ops blk)))
+(defn- op-named? [o ^String nm] (and o (= nm (asm/op-name o))))
+(defn- has-trait? [o ^String t] (and o (asm/op-has-trait? (asm/op-name o) t)))
+(defn- operand-types [op] (vec (asm/op-operand-types op)))
+(defn- result-types [op] (vec (asm/op-result-types op)))
+(defn- group-types [op ^String nm] (mapv second (get (vu/operand-groups op) nm)))
+
+(defn- same-type?
+  "Type equality (`==` on uniqued types): the forms equal, or the same canonical text (two spellings of one type); a type the
+  printer cannot print counts as equal (no failure on what the forms cannot tell)."
+  [a b]
+  (or (= a b) (try (= (c/type-text a) (c/type-text b)) (catch Throwable _ true))))
+
+(defn- signless-integer? "Type::isSignlessInteger." [t] (and (symbol? t) (boolean (re-matches #"i[0-9]+" (name t)))))
+
+(defn- enclosing
+  "The block and region holding `op` in its parent op ([block region]), nil at the top or without the section's forms."
+  [op]
+  (when-let [p (vu/parent-op op)]
+    (some (fn [r] (some (fn [blk] (when (some #(identical? op %) (block-ops blk)) [blk r])) (rest r))) (regions p))))
+
+(defn- value-id [v] (when v (first v)))
+(defn- same-value? [a b] (and a b (= (value-id a) (value-id b))))
+
+(defn- const-int
+  "getConstantIntValue / m_ConstantInt on a value: the integer of a ConstantLike op's `value` (an IntegerAttr), nil else."
+  [v]
+  (let [d (vu/defining-op v)]
+    (when (and d (has-trait? d "::mlir::OpTrait::ConstantLike"))
+      (let [x (c/int-value (c/get-attr d "value"))] (when x (try (long x) (catch Throwable _ nil)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the structural traits (include/mlir/IR/OpDefinition.h, lib/IR/Operation.cpp), verified before OpInvariants in their
+;; declaration order (mlir-tblgen's genTraits puts the StructuralOpTrait ones first)
+
+(defn- single-block
+  ;; mlir/include/mlir/IR/OpDefinition.h: SingleBlock<ConcreteType>::verifyTrait
+  [op]
+  (some (fn [[i r]]
+          (let [blks (rest r)]
+            (cond (empty? blks) nil
+                  (> (count blks) 1) (c/op-error op (str "expects region #" i " to have 0 or 1 blocks"))
+                  (and (not (has-trait? op "::mlir::OpTrait::NoTerminator")) (empty? (block-ops (first blks))))
+                  (c/op-error op "expects a non-empty block"))))
+        (map-indexed vector (regions op))))
+
+(defn- no-region-arguments
+  ;; mlir/lib/IR/Operation.cpp: OpTrait::impl::verifyNoRegionArguments
+  [op]
+  (let [rs (regions op)]
+    (some (fn [[i r]]
+            (when (and (not (c/region-empty? r)) (seq (region-arg-types r)))
+              (c/op-error op (if (> (count rs) 1) (str "region #" i " should have no arguments") "region should have no arguments"))))
+          (map-indexed vector rs))))
+
+(def ^:private class-names
+  "Per dialect prefix, an op class's name (FuncOp) to its op's name (func.func)."
+  (delay (reduce (fn [m [nm d]] (let [i (.indexOf ^String nm ".")]
+                                  (if (and (pos? i) (:cpp-class d)) (assoc-in m [(subs nm 0 i) (:cpp-class d)] nm) m)))
+                 {} (:op-index (asm/ods)))))
+
+(defn- has-parent
+  ;; mlir/include/mlir/IR/OpDefinition.h: HasParent<ParentOpTypes...>::Impl::verifyTrait (ODS's HasParent and ParentOneOf);
+  ;; the names streamed as an ArrayRef<StringRef>: interleaved with ", "
+  [op ^String trait]
+  (when-let [[_ classes] (re-find #"^::mlir::OpTrait::HasParent<(.*)>::Impl$" trait)]
+    (when (vu/known?)
+      (let [nm (asm/op-name op) dia (subs nm 0 (.indexOf nm "."))
+            names (mapv #(let [k (.trim ^String %)] (get-in @class-names [dia (last (.split k "::"))] k)) (.split ^String classes ","))]
+        (when-not (contains? (set names) (some-> (vu/parent-op op) asm/op-name))
+          (c/op-error op (str "expects parent op " (if (= 1 (count names)) "'" "to be one of '")
+                              (apply str (interpose ", " names)) "'")))))))
+
+(defn- structural-traits
+  "The op's StructuralOpTrait verifiers, in its traits' order."
+  [op]
+  (some (fn [t]
+          (let [n (str (:name t))]
+            (cond (= n "::mlir::OpTrait::SingleBlock") (single-block op)
+                  (= n "::mlir::OpTrait::NoRegionArguments") (no-region-arguments op)
+                  :else (has-parent op n))))
+        (:traits (asm/op-def (asm/op-name op)))))
+
+(defn- implicit-terminator
+  ;; mlir/include/mlir/IR/OpDefinition.h: SingleBlockImplicitTerminator<TerminatorOpType>::Impl::verifyRegionTrait (its note,
+  ;; "in custom textual format, the absence of terminator implies '...'", left out: a note)
+  [op ^String tname]
+  (some (fn [r]
+          (when-not (c/region-empty? r)
+            (let [t (block-back (entry-block r))]
+              ;; region.front().back() of an empty block: the Verifier's "empty block" error comes first (Verifier.cpp's
+              ;; verifyOnEntrance(Block)), so it is never reached on an empty block
+              (when (and t (not (op-named? t tname)))
+                (c/op-error op (str "expects regions to end with '" tname "', found '" (asm/op-name t) "'"))))))
+        (regions op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; RegionBranchOpInterface (mlir/lib/Interfaces/ControlFlowInterfaces.cpp), with each scf op's getSuccessorRegions,
+;; getEntrySuccessorOperands and getSuccessorInputs (SCF.cpp). A branch point is :parent or [terminator region-index]; a
+;; successor :op (the parent operation) or [:region i].
+
+(defn- terminator-operand-types
+  "RegionBranchTerminatorOpInterface::getSuccessorOperands(successor) of a terminator: ReturnLike's all operands (scf.yield,
+  scf.forall.in_parallel, func.return), ConditionOp::getMutableSuccessorOperands' getArgs (the operands after the condition),
+  ReduceOp's none, the test dialect's LoopBlockTerminatorOp's exitArg to the parent op and nextIterArg to a region
+  (test/lib/Dialect/Test/TestOpDefs.cpp); nil for another terminator (not modelled: its edges are not checked)."
+  [t succ]
+  (cond (op-named? t "scf.condition") (vec (rest (operand-types t)))
+        (op-named? t "scf.reduce") []
+        (op-named? t "test.loop_block_term") (vec (take 1 (drop (if (= :op succ) 1 0) (operand-types t))))
+        (has-trait? t "::mlir::OpTrait::ReturnLike") (operand-types t)))
+
+(defn- branch-points
+  ;; RegionBranchOpInterface::getAllRegionBranchPoints: the parent, then every block's last op that implements
+  ;; RegionBranchTerminatorOpInterface, region by region
+  [op]
+  (into [:parent]
+        (for [[i r] (map-indexed vector (regions op)) blk (rest r)
+              :let [t (block-back blk)]
+              :when (has-trait? t "::mlir::RegionBranchTerminatorOpInterface::Trait")]
+          [t i])))
+
+(declare for-static-trip-count)
+
+(def ^:private region-branch-models
+  "Per op, {:successors (fn [op point] -> [succ ...]) :entry (fn [op succ] -> operand types) :inputs (fn [op succ] -> types)}."
+  {"scf.for"
+   ;; ForOp::getSuccessorRegions, getEntrySuccessorOperands (getInitArgs), getSuccessorInputs
+   {:successors (fn [op point]
+                  (let [tc (for-static-trip-count op)]
+                    (cond (and tc (= :parent point)) (if (zero? tc) [:op] [[:region 0]])
+                          (and tc (= 1 tc)) [:op]
+                          :else [[:region 0] :op])))
+    :entry (fn [op _] (vec (drop 3 (operand-types op))))
+    :inputs (fn [op s] (if (= :op s) (result-types op) (vec (drop 1 (region-arg-types (region-at op 0))))))}
+   "scf.while"
+   ;; WhileOp::getSuccessorRegions, getEntrySuccessorOperands (getInits), getSuccessorInputs
+   {:successors (fn [_ point]
+                  (cond (= :parent point) [[:region 0]]
+                        (= 1 (second point)) [[:region 0]]
+                        :else [:op [:region 1]]))
+    :entry (fn [op _] (operand-types op))
+    :inputs (fn [op s] (if (= :op s) (result-types op) (region-arg-types (region-at op (second s)))))}
+   "scf.if"
+   ;; IfOp::getSuccessorRegions, getSuccessorInputs; getEntrySuccessorOperands' default (none)
+   {:successors (fn [op point]
+                  (if (= :parent point)
+                    [[:region 0] (if (c/region-empty? (region-at op 1)) :op [:region 1])]
+                    [:op]))
+    :entry (fn [_ _] [])
+    :inputs (fn [op s] (if (= :op s) (result-types op) []))}
+   "scf.execute_region"
+   ;; ExecuteRegionOp::getSuccessorRegions, getSuccessorInputs
+   {:successors (fn [_ point] (if (= :parent point) [[:region 0]] [:op]))
+    :entry (fn [_ _] [])
+    :inputs (fn [op s] (if (= :op s) (result-types op) []))}
+   "scf.index_switch"
+   ;; IndexSwitchOp::getSuccessorRegions (getRegions(): the default region first), getSuccessorInputs
+   {:successors (fn [op point] (if (= :parent point) (mapv (fn [i] [:region i]) (range (count (regions op)))) [:op]))
+    :entry (fn [_ _] [])
+    :inputs (fn [op s] (if (= :op s) (result-types op) []))}})
+
+(defn- verify-region-branch
+  ;; mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyRegionBranchOpInterface (areTypesCompatible's default,
+  ;; ==); the note "region branch point" left out
+  [op]
+  (when-let [{:keys [successors entry inputs]} (get region-branch-models (asm/op-name op))]
+    (some (fn [point]
+            (let [operands-of (fn [s] (if (= :parent point) (entry op s) (terminator-operand-types (first point) s)))]
+              (when (or (= :parent point) (some? (terminator-operand-types (first point) :op)))
+                (some (fn [s]
+                        (let [edge (str "along control flow edge from "
+                                        (if (= :parent point) "parent" (str "Operation " (asm/op-name (first point))))
+                                        " to "
+                                        (if (= :op s) (str "Operation " (asm/op-name op)) (str "Region #" (second s))))
+                              ops (operands-of s) ins (inputs op s)]
+                          (if (not= (count ops) (count ins))
+                            (c/op-error op (str edge ": region branch point has " (count ops) " operands, but region successor needs "
+                                                (count ins) " inputs"))
+                            (some (fn [[i a b]]
+                                    (when-not (same-type? a b)
+                                      (c/op-error op (str edge ": successor operand type #" i " " (vu/quoted a)
+                                                          " should match successor input type #" i " " (vu/quoted b)))))
+                                  (map vector (range) ops ins)))))
+                      (successors op point)))))
+          (branch-points op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; LoopLikeOpInterface (mlir/lib/Interfaces/LoopLikeInterface.cpp: detail::verifyLoopLikeOpInterface, verifyWithRegions)
+
+(defn- verify-loop-like
+  "`m`: {:inits :iter-args :yielded :results (nil: getLoopResults' nullopt) :ivs (nil: nullopt) :valid-iv?}, the op's types.
+  Every op ported here also implements RegionBranchOpInterface, so the type checks are skipped as the C++ skips them."
+  [op {:keys [inits iter-args yielded results ivs valid-iv?]}]
+  (cond
+    (not= (count inits) (count iter-args))
+    (c/op-error op (str "different number of inits and region iter_args: " (count inits) " != " (count iter-args)))
+    (and (seq yielded) (not= (count iter-args) (count yielded)))
+    (c/op-error op (str "different number of region iter_args and yielded values: " (count iter-args) " != " (count yielded)))
+    (and results (not= (count results) (count iter-args)))
+    (c/op-error op (str "different number of loop results and region iter_args: " (count results) " != " (count iter-args)))
+    :else
+    (some (fn [[i t]] (when-not (valid-iv? t) (c/op-error op (str i "-th induction variable has invalid type: " (vu/quoted t)))))
+          (map-indexed vector ivs))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf (mlir/lib/Dialect/SCF/IR/SCF.cpp)
+
+(defn- verify-and-get-terminator
+  ;; SCF.cpp: verifyAndGetTerminator<TerminatorTy> (the note "terminator here" left out): [terminator nil] or [nil message]
+  [op r ^String tname ^String message]
+  (let [t (when (and r (not (c/region-empty? r))) (block-back (entry-block r)))]
+    (if (op-named? t tname) [t nil] [nil (c/op-error op message)])))
+
+(defn- execute-region-verify
+  ;; SCF.cpp: ExecuteRegionOp::verify
+  [op]
+  (let [r (region-at op 0)]
+    (cond (or (nil? r) (c/region-empty? r)) (c/op-error op "region needs to have at least one block")
+          (pos? (count (region-arg-types r))) (c/op-error op "region cannot have any arguments"))))
+
+(defn- for-body [op] (let [r (region-at op 0)] (when (and r (not (c/region-empty? r))) (entry-block r))))
+
+(defn- for-verify
+  ;; SCF.cpp: ForOp::verify (getBody() on an empty region: ODS's SizedRegion<1> fails first, OpInvariants, so skipped)
+  [op]
+  (when-let [body (for-body op)]
+    (let [nargs (count (block-arg-types body))]
+      (cond (< nargs 1)
+            (c/op-error op (str "expected body to have at least 1 argument(s) for the induction variable, but got " nargs))
+            ;; Check that the number of init args and op results is the same.
+            (not= (count (drop 3 (operand-types op))) (count (result-types op)))
+            (c/op-error op "mismatch in number of loop-carried values and defined values")))))
+
+(defn- ub-minus-lb
+  ;; SCF.cpp: scf::computeUbMinusLb: ub an arith.addi of lb and a constant, with nsw (signed) or nuw (unsigned)
+  [lb ub signed]
+  (let [add (vu/defining-op ub)]
+    (when (op-named? add "arith.addi")
+      (let [flags (try (c/attribute-text (c/get-attr add "overflowFlags")) (catch Throwable _ ""))
+            [l r] (vu/operand-values add)]
+        (when (and (.contains ^String flags (if signed "nsw" "nuw")) (same-value? l lb))
+          (const-int r))))))
+
+(defn- for-static-trip-count
+  ;; SCF.cpp: ForOp::getStaticTripCount: constantTripCount(lb, ub, step, isSigned = !unsignedCmp, computeUbMinusLb)
+  ;; (mlir/lib/Dialect/Utils/StaticValueUtils.cpp): the trip count when it is known, else nil
+  [op]
+  (when (vu/known?)
+    (let [[lb ub step] (vu/operand-values op)
+          [lbt ubt] (operand-types op)
+          ;; getBitwidth: an IntegerType's width (isIndex false), else the index type's internal width
+          width (fn [t] (if-let [w (and (not (c/index-type? t)) (c/int-type-width t))] [w false] [64 true]))
+          bw (long (first (width lbt)))
+          signed (not (c/has-attr? op "unsignedCmp"))
+          norm (fn [x] (bigint (if signed (c/sign-extend (long x) bw) (c/zero-extend (long x) bw))))
+          stepc (const-int step)]
+      (cond (not= (width lbt) (width ubt)) nil
+            (same-value? lb ub) 0
+            (and (= 0 (const-int lb)) (same-value? ub step)) 1
+            (and stepc (zero? (long stepc))) nil
+            :else
+            (let [lbc (const-int lb) ubc (const-int ub)
+                  diff (cond lbc (when ubc (let [l (norm lbc) u (norm ubc)] (if (<= u l) :zero (- u l))))
+                             ubc nil
+                             :else (some-> (ub-minus-lb lb ub signed) norm))]
+              (cond (= :zero diff) 0
+                    (nil? diff) nil
+                    (neg? diff) 0
+                    (nil? stepc) nil
+                    (and signed (neg? (c/sign-extend (long stepc) bw))) nil
+                    :else (let [s (bigint (c/zero-extend (long stepc) bw))]
+                            (+ (quot diff s) (if (zero? (rem diff s)) 0 1)))))))))
+
+(defn- for-loop-like [op]
+  (let [body (for-body op) args (block-arg-types body) y (block-back body)]
+    {:inits (vec (drop 3 (operand-types op))) :iter-args (vec (drop 1 args))
+     ;; ForOp::getYieldedValuesMutable: the scf.yield's operands (SingleBlockImplicitTerminator verified it first)
+     :yielded (if (op-named? y "scf.yield") (operand-types y) [])
+     :results (result-types op) :ivs (vec (take 1 args))
+     ;; ForOp::isValidInductionVarType
+     :valid-iv? (fn [t] (or (c/index-type? t) (signless-integer? t)))}))
+
+(defn- for-verify-regions
+  ;; SCF.cpp: ForOp::verifyRegions, after the region traits: SingleBlockImplicitTerminator<YieldOp>, LoopLikeOpInterface,
+  ;; RegionBranchOpInterface (the traits' order)
+  [op]
+  (when-let [body (for-body op)]
+    (or (implicit-terminator op "scf.yield")
+        (verify-loop-like op (for-loop-like op))
+        (verify-region-branch op)
+        (let [args (block-arg-types body) ts (operand-types op) rs (result-types op)
+              inits (vec (drop 3 ts)) iter-args (vec (drop 1 args))]
+          (cond (< (count args) 1)
+                (c/op-error op (str "expected body to have at least 1 argument(s) for the induction variable, but got " (count args)))
+                (not (same-type? (first args) (first ts)))
+                (c/op-error op "expected induction variable to be same type as bounds and step")
+                (not= (count iter-args) (count rs))
+                (c/op-error op "mismatch in number of basic block args and defined values")
+                :else
+                (some (fn [[i a b r]]
+                        (cond (not (same-type? a r)) (c/op-error op (str "types mismatch between " i "th iter operand and defined value"))
+                              (not (same-type? b r)) (c/op-error op (str "types mismatch between " i "th iter region arg and defined value"))))
+                      (map vector (range) inits iter-args rs)))))))
+
+(def ^:private mapping-attrs #{"block" "warpgroup" "warp" "thread" "lane" "memory_space"})
+
+(defn- device-mapping? "DeviceMappingAttrInterface: gpu's mapping attributes (GPUDeviceMappingAttr.td)." [a]
+  (and (seq? a) (= 'dialect-attr (first a)) (= "gpu" (second a)) (contains? mapping-attrs (nth a 2 nil))))
+
+(defn- device-masking? "DeviceMaskingAttrInterface: #gpu.mask." [a]
+  (and (seq? a) (= 'dialect-attr (first a)) (= "gpu" (second a)) (= "mask" (nth a 2 nil))))
+
+(defn- verify-list-of-operands-or-integers
+  ;; mlir/lib/Interfaces/ViewLikeInterface.cpp: verifyListOfOperandsOrIntegers (emitError: no op prefix)
+  [^String nm num-elements static-vals values]
+  (cond (not= (count static-vals) num-elements)
+        (str "expected " num-elements " " nm " values, got " (count static-vals))
+        (not= (count values) (count (filter #(= c/k-dynamic (long %)) static-vals)))
+        (str "expected " (count (filter #(= c/k-dynamic (long %)) static-vals)) " dynamic " nm " values")))
+
+(defn- forall-rank [op] (count (c/array-values (c/get-attr op "staticLowerBound"))))
+
+(defn- forall-verify
+  ;; SCF.cpp: ForallOp::verify
+  [op]
+  (when-let [body (for-body op)]
+    (let [rank (forall-rank op)
+          outs (group-types op "outputs")
+          args (block-arg-types body)
+          mapping (c/get-attr op "mapping")]
+      (cond
+        (not= (count (result-types op)) (count outs))
+        (c/op-error op (str "produces " (count (result-types op)) " results, but has only " (count outs) " outputs"))
+        (not= (count args) (+ rank (count outs)))
+        (c/op-error op (str "region expects " rank " arguments"))
+        :else
+        (or (some (fn [i] (when-not (c/index-type? (nth args i))
+                            (c/op-error op (str "expects " i "-th block argument to be an index"))))
+                  (range rank))
+            (some (fn [i] (when-not (same-type? (nth args (+ i rank)) (nth outs i))
+                            (c/op-error op (str "type mismatch between " i "-th output and corresponding block argument"))))
+                  (range (count outs)))
+            (when (and (vector? mapping) (seq mapping))
+              (cond (not= (count (filter device-mapping? mapping)) rank)
+                    (c/op-error op "mapping attribute size must match op rank")
+                    (> (count (filter device-masking? mapping)) 1)
+                    ;; getMappingAttrName() streamed: a StringAttr, printed quoted
+                    (c/op-error op "\"mapping\" supports at most one device masking attribute")))
+            ;; Verify mixed static/dynamic control variables.
+            (verify-list-of-operands-or-integers "lower bound" rank (c/array-values (c/get-attr op "staticLowerBound"))
+                                                 (vu/vars op "dynamicLowerBound"))
+            (verify-list-of-operands-or-integers "upper bound" rank (c/array-values (c/get-attr op "staticUpperBound"))
+                                                 (vu/vars op "dynamicUpperBound"))
+            (verify-list-of-operands-or-integers "step" rank (c/array-values (c/get-attr op "staticStep"))
+                                                 (vu/vars op "dynamicStep")))))))
+
+(defn- verify-destination-style
+  ;; mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface (verifyWithRegions), with
+  ;; scf.forall's getDpsInitsMutable (the outputs) and getTiedOpResult (the output's index among the outputs)
+  [op ^String inits-group]
+  (let [groups (vu/operand-groups op)
+        start (reduce + 0 (map (fn [d] (count (get groups (:name d))))
+                               (take-while #(not= inits-group (:name %)) (:operands (asm/op-def (asm/op-name op))))))
+        inits (map-indexed (fn [i [_ t]] [(+ start i) i t]) (get groups inits-group))
+        rts (result-types op)]
+    (or (some (fn [[n _ t]] (when-not (or (c/tensor-type? t) (c/memref-type? t))
+                              (c/op-error op (str "expected that operand #" n " is a tensor or a memref"))))
+              inits)
+        (let [outs (filter #(c/tensor-type? (nth % 2)) inits) ntr (count (filter c/tensor-type? rts))]
+          (if (not= ntr (count outs))
+            (c/op-error op (str "expected the number of tensor results (" ntr ") to be equal to the number of output tensors ("
+                                (count outs) ")"))
+            (some (fn [[n i t]] (let [r (nth rts i nil)]
+                                  (when (and r (not (same-type? r t)))
+                                    (c/op-error op (str "expected type of operand #" n " (" (vu/quoted t)
+                                                        ") to match type of corresponding result (" (vu/quoted r) ")")))))
+                  outs))))))
+
+(defn- forall-verify-regions
+  ;; ForallOp's region traits: SingleBlockImplicitTerminator<InParallelOp>, then LoopLikeOpInterface (ForallOp's
+  ;; getRegionIterArgs, getInits (the outputs), getLoopInductionVars; no yielded values, no loop results);
+  ;; RegionBranchOpInterface's edges carry no values (no getEntrySuccessorOperands or getSuccessorInputs of its own,
+  ;; scf.forall.in_parallel has no operands): nothing to check; then DestinationStyleOpInterface
+  [op]
+  (when-let [body (for-body op)]
+    (let [rank (forall-rank op) args (block-arg-types body)]
+      (or (implicit-terminator op "scf.forall.in_parallel")
+          (verify-loop-like op {:inits (group-types op "outputs") :iter-args (vec (drop rank args)) :yielded [] :results nil
+                                :ivs (vec (take rank args)) :valid-iv? c/index-type?})
+          (verify-destination-style op "outputs")))))
+
+(defn- in-parallel-verify
+  ;; ParallelCombiningOpInterface.cpp: detail::verifyInParallelOpInterface (emitError), then SCF.cpp: InParallelOp::verify
+  [op]
+  (let [rs (regions op)]
+    (cond
+      (not= 1 (count rs)) "expected single region op"
+      (not= 1 (count (rest (first rs)))) "expected single block op region"
+      :else
+      (when (vu/known?)
+        (let [forall (vu/parent-op op)]
+          (if-not (op-named? forall "scf.forall")
+            (c/op-error op "expected forall op parent")
+            (let [fbody (for-body forall)
+                  out-ids (set (map value-id (drop (forall-rank forall) (vu/block-args fbody))))]
+              (some (fn [o]
+                      (cond
+                        (not (has-trait? o "::mlir::ParallelCombiningOpInterface::Trait"))
+                        (c/op-error op "expected only ParallelCombiningOpInterface ops")
+                        ;; getUpdatedDestinations: tensor.parallel_insert_slice's dest (the one implementation at the pin
+                        ;; outside the test dialect); another op's destinations are not checked
+                        (op-named? o "tensor.parallel_insert_slice")
+                        (let [d (first (vu/var-values o "dest"))]
+                          (when (and fbody d (not (contains? out-ids (value-id d))))
+                            (c/op-error o "may only insert into an output block argument")))))
+                    (block-ops (entry-block (first rs)))))))))))
+
+(defn- if-verify
+  ;; SCF.cpp: IfOp::verify
+  [op]
+  (when (and (pos? (count (result-types op))) (let [r (region-at op 1)] (or (nil? r) (c/region-empty? r))))
+    (c/op-error op "must have an else block if defining values")))
+
+(defn- if-verify-regions
+  ;; IfOp's region traits: SingleBlockImplicitTerminator<YieldOp>, RegionBranchOpInterface. InferTypeOpInterface's
+  ;; (verifyInferredResultTypes with IfOp::inferReturnTypes, the then region's scf.yield types) is not ported: after the
+  ;; region branch check it can only fail where ODS's region constraints fail first
+  [op]
+  (or (implicit-terminator op "scf.yield") (verify-region-branch op)))
+
+(defn- index-switch-verify
+  ;; SCF.cpp: scf::IndexSwitchOp::verify (the notes left out)
+  [op]
+  (let [rs (regions op) cases (c/array-values (c/get-attr op "cases")) ncase (max 0 (dec (count rs)))
+        rts (result-types op)
+        verify-region
+        (fn [r ^String nm]
+          ;; region.front().back(): ODS's SizedRegion<1> holds a block, the Verifier's block check a non-empty one
+          (when-let [t (when (and r (not (c/region-empty? r))) (block-back (entry-block r)))]
+            (cond
+              (not (op-named? t "scf.yield"))
+              (c/op-error op (str "expected region to end with scf.yield, but got " (asm/op-name t)))
+              (not= (count (operand-types t)) (count rts))
+              (c/op-error op (str "expected each region to return " (count rts) " values, but " nm " returns " (count (operand-types t))))
+              :else
+              (some (fn [[i rt ot]] (when-not (same-type? rt ot)
+                                      (c/op-error op (str "expected result #" i " of each region to be " (vu/quoted rt)))))
+                    (map vector (range) rts (operand-types t))))))]
+    (cond
+      (not= (count cases) ncase) (c/op-error op (str "has " ncase " case regions but " (count cases) " case values"))
+      :else
+      (or (some (fn [[i v]] (when (some #(= v %) (take i cases)) (c/op-error op (str "has duplicate case value: " v))))
+                (map-indexed vector cases))
+          (verify-region (first rs) "default region")
+          (some (fn [[i r]] (verify-region r (str "case region #" i))) (map-indexed vector (rest rs)))))))
+
+(defn- index-switch-verify-regions
+  [op]
+  (or (implicit-terminator op "scf.yield") (verify-region-branch op)))
+
+(defn- parallel-verify
+  ;; SCF.cpp: ParallelOp::verify
+  [op]
+  (let [steps (vu/var-values op "step") nsteps (count (vu/vars op "step"))]
+    (cond
+      (zero? nsteps) (c/op-error op "needs at least one tuple element for lowerBound, upperBound and step")
+      ;; Check whether all constant step values are positive.
+      (some #(when-let [x (const-int %)] (<= (long x) 0)) steps) (c/op-error op "constant step operand must be positive")
+      :else
+      (when-let [body (for-body op)]
+        (let [args (block-arg-types body)]
+          (cond
+            (not= (count args) nsteps)
+            (c/op-error op (str "expects the same number of induction variables: " (count args) " as bound and step values: " nsteps))
+            (some #(not (c/index-type? %)) args)
+            (c/op-error op "expects arguments for the induction variable to be of index type")
+            :else
+            (let [[reduce msg] (verify-and-get-terminator op (region-at op 0) "scf.reduce" "expects body to terminate with 'scf.reduce'")]
+              (or msg
+                  (let [nres (count (result-types op)) nred (count (regions reduce)) ninit (count (vu/vars op "initVals"))]
+                    (cond
+                      (not= nres nred)
+                      (c/op-error op (str "expects number of results: " nres " to be the same as number of reductions: " nred))
+                      (not= nres ninit)
+                      (c/op-error op (str "expects number of results: " nres " to be the same as number of initial values: " ninit))
+                      ;; Delegate error reporting to ReduceOp
+                      (not= (count (asm/op-operands reduce)) ninit) nil
+                      :else
+                      (some (fn [[i rt ot]]
+                              (when-not (same-type? rt ot)
+                                (c/op-error reduce (str "expects type of " i "-th reduction operand: " (vu/quoted ot)
+                                                        " to be the same as the " i "-th result type: " (vu/quoted rt)))))
+                            (map vector (range nred) (result-types op) (operand-types reduce)))))))))))))
+
+(defn- parallel-verify-regions
+  ;; ParallelOp's region traits: SingleBlockImplicitTerminator<ReduceOp> (LoopLikeOpInterface's and RegionBranchOpInterface's
+  ;; checks are vacuous for it: no inits, no iter_args, no edge values; its induction variables' type checked by verify())
+  [op]
+  (implicit-terminator op "scf.reduce"))
+
+(defn- reduce-verify-regions
+  ;; SCF.cpp: ReduceOp::verifyRegions
+  [op]
+  (let [rs (regions op) ts (operand-types op)]
+    (if (not= (count rs) (count ts))
+      (c/op-error op (str "expects number of reduction regions: " (count rs) " to be the same as number of reduction operands: " (count ts)))
+      (some (fn [[i r t]]
+              ;; getReductions()[i].front(): ODS's VariadicRegion<SizedRegion<1>> holds a block
+              (when-let [blk (entry-block r)]
+                (let [args (block-arg-types blk)]
+                  (cond
+                    ;; unreachable in MLIR: the Verifier's "empty block: expect at least a terminator" comes first
+                    (empty? (block-ops blk)) (c/op-error op (str i "-th reduction has an empty body"))
+                    (or (not= 2 (count args)) (some #(not (same-type? % t)) args))
+                    (c/op-error op (str "expected two block arguments with type " (vu/quoted t) " in the " i "-th reduction region"))
+                    (not (op-named? (block-back blk) "scf.reduce.return"))
+                    (c/op-error op "reduction bodies must be terminated with an 'scf.reduce.return' op")))))
+            (map vector (range) rs ts)))))
+
+(defn- reduce-return-verify
+  ;; SCF.cpp: ReduceReturnOp::verify
+  [op]
+  (when-let [[blk] (enclosing op)]
+    (let [expected (first (block-arg-types blk)) t (first (operand-types op))]
+      (when (and expected t (not (same-type? expected t)))
+        (c/op-error op (str "must have type " (vu/quoted expected) " (the type of the reduction inputs)"))))))
+
+(defn- while-verify
+  ;; SCF.cpp: scf::WhileOp::verify
+  [op]
+  (let [[_ m1] (verify-and-get-terminator op (region-at op 0) "scf.condition"
+                                          "expects the 'before' region to terminate with 'scf.condition'")]
+    (or m1
+        (second (verify-and-get-terminator op (region-at op 1) "scf.yield"
+                                           "expects the 'after' region to terminate with 'scf.yield'")))))
+
+(defn- while-verify-regions
+  ;; WhileOp's region traits in its traits' order: RegionBranchOpInterface, LoopLikeOpInterface (getInits, getRegionIterArgs
+  ;; (the before region's arguments), getYieldedValuesMutable (the after region's scf.yield); no loop results, no induction
+  ;; variables)
+  [op]
+  (when (and (region-at op 0) (region-at op 1))
+    (or (verify-region-branch op)
+        (let [y (block-back (entry-block (region-at op 1)))]
+          (verify-loop-like op {:inits (operand-types op) :iter-args (region-arg-types (region-at op 0))
+                                :yielded (if (op-named? y "scf.yield") (operand-types y) []) :results nil :ivs nil})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; cf (mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp) and BranchOpInterface, WeightedBranchOpInterface
+;; (mlir/lib/Interfaces/ControlFlowInterfaces.cpp)
+
+(defn- successor-block
+  "Operation::getSuccessor: the block named `s` in the region holding the op, nil when not found."
+  [op s]
+  (when-let [[_ r] (enclosing op)]
+    (some #(when (= s (nth % 1)) %) (rest r))))
+
+(defn- verify-branch-successor-operands
+  ;; ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands (no produced operands; areTypesCompatible's ==)
+  [op succ-no operand-ts]
+  (when-let [dest (successor-block op (nth (vec (asm/op-successors op)) succ-no nil))]
+    (let [args (block-arg-types dest)]
+      (if (not= (count operand-ts) (count args))
+        (str "branch has " (count operand-ts) " operands for successor #" succ-no ", but target block has " (count args))
+        (some (fn [[i a b]] (when-not (same-type? a b) (str "type mismatch for bb argument #" i " of successor #" succ-no)))
+              (map vector (range) operand-ts args))))))
+
+(defn- successor-operand-types
+  "BranchOpInterface::getSuccessorOperands of cf's branches (BranchOp, CondBranchOp, SwitchOp)."
+  [op i]
+  (case (asm/op-name op)
+    "cf.br" (operand-types op)
+    "cf.cond_br" (group-types op (if (zero? i) "trueDestOperands" "falseDestOperands"))
+    "cf.switch" (if (zero? i)
+                  (group-types op "defaultOperands")
+                  ;; getCaseOperandsMutable(i - 1): the case_operand_segments' i-th segment
+                  (let [segs (map long (c/array-values (c/get-attr op "case_operand_segments")))
+                        all (group-types op "caseOperands")
+                        start (reduce + 0 (take (dec i) segs))]
+                    (vec (take (nth (vec segs) (dec i) 0) (drop start all)))))))
+
+(defn- verify-branch-op
+  ;; BranchOpInterface's verify (ControlFlowInterfaces.td): each successor's operands
+  [op]
+  (when (vu/known?)
+    (some #(verify-branch-successor-operands op % (successor-operand-types op %)) (range (count (asm/op-successors op))))))
+
+(defn- verify-branch-weights
+  ;; ControlFlowInterfaces.cpp: detail::verifyBranchWeights, verifyWeights (emitError)
+  [op]
+  (let [ws (c/array-values (c/get-attr op "branch_weights")) n (count (asm/op-successors op))]
+    (when (seq ws)
+      (cond (not= (count ws) n) (str "expects number of branch weights to match number of successors: " (count ws) " vs " n)
+            (every? #(zero? (long %)) ws) "branch weights cannot all be zero"))))
+
+(defn- switch-verify
+  ;; ControlFlowOps.cpp: SwitchOp::verify
+  [op]
+  (let [cv (c/get-attr op "case_values") ndest (dec (count (asm/op-successors op)))]
+    ;; with no case values but case destinations the C++ dereferences an empty optional: not checked
+    (when (and cv (seq? cv) (= 'dense (first cv)))
+      (let [flag-t (first (operand-types op)) cvt (c/element-type (last cv))
+            ;; DenseIntElementsAttr::size: the type's element count (a splat holds one value)
+            shape (c/shape (last cv))
+            n (if (and shape (every? number? shape)) (reduce * 1 shape) (count (c/dense-elements-values cv)))]
+        (cond (not (same-type? cvt flag-t))
+              (c/op-error op (str "'flag' type (" (vu/quoted flag-t) ") should match case value type (" (vu/quoted cvt) ")"))
+              (not= n ndest)
+              (c/op-error op (str "number of case values (" n ") should match number of case destinations (" ndest ")")))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; func (mlir/lib/Dialect/Func/IR/FuncOps.cpp)
+
+(defn- func-verify-regions
+  ;; FuncOps.cpp: FuncOp::verifyRegions: each block's RegionBranchTerminatorOpInterface terminator against the result types
+  ;; (getMutableSuccessorOperands(parent): terminator-operand-types; a terminator it does not model is not checked)
+  [op]
+  (let [r (region-at op 0) fnt (c/get-attr op "function_type") nm (c/get-attr op "sym_name")]
+    (when (and r (not (c/region-empty? r)) (c/fn-type? fnt))
+      (let [rts (vec (c/fn-results fnt))]
+        (some (fn [blk]
+                (let [t (block-back blk)]
+                  (when-let [ots (when (has-trait? t "::mlir::RegionBranchTerminatorOpInterface::Trait")
+                                   (terminator-operand-types t :op))]
+                    (if (not= (count ots) (count rts))
+                      (c/op-error t (str "has " (count ots) " operands, but enclosing function (@" nm ") returns " (count rts)))
+                      (some (fn [[i a b]]
+                              (when-not (same-type? a b)
+                                (str "type of return operand " i " (" (vu/quoted a) ") doesn't match function result type ("
+                                     (vu/quoted b) ") in function @" nm)))
+                            (map vector (range) ots rts))))))
+              (rest r))))))
+
+(defn- bufferization-arg-attrs
+  ;; mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp: BufferizationDialect::verifyRegionArgAttribute (emitError),
+  ;; as function_interface_impl::verifyTrait (FunctionInterfaces.h) calls it for each argument's attribute of the dialect, in
+  ;; the dictionary's (sorted) order. It runs here after the FunctionOpInterface trait E1 ported (ops/function.ae), not
+  ;; interleaved with its per-argument checks: the order differs only for a function with both kinds of error. A layout
+  ;; that is not a MemRefLayoutAttrInterface is caught only when it is no attribute of a layout's kind at all (a string, a
+  ;; number, a boolean).
+  [op]
+  (let [aas (c/get-attr op "arg_attrs") r (region-at op 0) external (or (nil? r) (c/region-empty? r))]
+    (when (vector? aas)
+      (some (fn [d]
+              (when (map? d)
+                (some (fn [[k v]]
+                        (let [n (c/attr-name k)]
+                          (case n
+                            "bufferization.writable"
+                            (cond (not (boolean? v)) "'bufferization.writable' is expected to be a boolean attribute"
+                                  external "'bufferization.writable' is invalid on external functions")
+                            "bufferization.access"
+                            (cond (not (string? v)) "'bufferization.access' is expected to be a string attribute"
+                                  (not (contains? #{"none" "read" "write" "read-write"} v)) "invalid value for 'bufferization.access'")
+                            "bufferization.buffer_layout"
+                            (when (or (string? v) (number? v) (boolean? v))
+                              "'bufferization.buffer_layout' is expected to be a memref layout attribute")
+                            (when (.startsWith ^String n "bufferization.")
+                              ;; the C++ names kBufferLayoutAttrName here, whatever the attribute
+                              "attribute 'bufferization.buffer_layout' not supported as a region arg attribute by the bufferization dialect"))))
+                      (sort-by #(c/attr-name (key %)) d))))
+            aas))))
+
+(defn- lookup-func
+  "SymbolTableCollection::lookupNearestSymbolFrom<FuncOp>: the func.func named by the (sym ...) form, nil when none."
+  [op sym]
+  (let [f (vu/lookup-symbol op sym)] (when (op-named? f "func.func") f)))
+
+(defn- flat-symbol? [a] (and (seq? a) (= 'sym (first a)) (= 2 (count a)) (string? (second a))))
+
+(defn- call-verify-symbol-uses
+  ;; FuncOps.cpp: CallOp::verifySymbolUses (the notes left out)
+  [op]
+  (when (vu/known?)
+    (let [callee (c/get-attr op "callee")]
+      (if-not (flat-symbol? callee)
+        (c/op-error op "requires a 'callee' symbol reference attribute")
+        (if-let [fn-op (lookup-func op callee)]
+          (let [fnt (c/get-attr fn-op "function_type") ins (vec (c/fn-inputs fnt)) outs (vec (c/fn-results fnt))
+                ots (operand-types op) rts (result-types op)]
+            (cond
+              (not= (count ins) (count ots)) (c/op-error op "incorrect number of operands for callee")
+              :else
+              (or (some (fn [[i a b]] (when-not (same-type? a b)
+                                        (c/op-error op (str "operand type mismatch: expected operand type " (vu/quoted a)
+                                                            ", but provided " (vu/quoted b) " for operand number " i))))
+                        (map vector (range) ins ots))
+                  (when (not= (count outs) (count rts)) (c/op-error op "incorrect number of results for callee"))
+                  (some (fn [[i a b]] (when-not (same-type? a b) (c/op-error op (str "result type mismatch at index " i))))
+                        (map vector (range) rts outs)))))
+          (c/op-error op (str "'" (second callee) "' does not reference a valid function")))))))
+
+(defn- constant-verify-symbol-uses
+  ;; FuncOps.cpp: ConstantOp::verifySymbolUses
+  [op]
+  (when (vu/known?)
+    (let [v (c/get-attr op "value")]
+      (when (flat-symbol? v)
+        (if-let [fn-op (lookup-func op v)]
+          (when-not (same-type? (c/get-attr fn-op "function_type") (first (result-types op)))
+            (c/op-error op "reference to function with mismatched type"))
+          (c/op-error op (str "reference to undefined function '" (second v) "'")))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; builtin (mlir/lib/IR/BuiltinDialect.cpp) and bufferization (mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp)
+
+(defn- unrealized-cast-verify
+  ;; BuiltinDialect.cpp: UnrealizedConversionCastOp::verify
+  [op]
+  (when (zero? (count (result-types op))) (c/op-error op "expected at least one result for cast operation")))
+
+(defn- verify-dynamic-dimension-count
+  ;; mlir/lib/Dialect/Utils/VerificationUtils.cpp: verifyDynamicDimensionCount
+  [op t dynamic-sizes]
+  (let [expected (count (filter vu/dynamic? (c/shape t))) actual (count dynamic-sizes)]
+    (when (not= expected actual)
+      (c/op-error op (str "incorrect number of dynamic sizes, has " actual ", expected " expected)))))
+
+(defn- alloc-tensor-verify
+  ;; BufferizationOps.cpp: AllocTensorOp::verify
+  [op]
+  (let [copy (group-types op "copy") sizes (vu/vars op "dynamic_sizes") t (first (result-types op))]
+    (cond (and (seq copy) (seq sizes)) "dynamic sizes not needed when copying a tensor"
+          (and (empty? copy) t) (verify-dynamic-dimension-count op t sizes)
+          (and (seq copy) (not (same-type? (first copy) t))) "expected that `copy` and return type match")))
+
+(defn- verify-ranks-match
+  ;; VerificationUtils.cpp: verifyRanksMatch
+  [op lhs rhs ^String lhs-name ^String rhs-name]
+  (when (and (vu/ranked? lhs) (vu/ranked? rhs) (not= (c/rank lhs) (c/rank rhs)))
+    (c/op-error op (str lhs-name " rank (" (c/rank lhs) ") does not match " rhs-name " rank (" (c/rank rhs) ")"))))
+
+(defn- materialize-verify
+  ;; BufferizationOps.cpp: MaterializeInDestinationOp::verify
+  [op]
+  (let [[src dest] (operand-types op) rts (result-types op)
+        tensor? (c/tensor-type? dest) memref? (c/memref-type? dest)]
+    (cond
+      (not (or tensor? memref?)) (c/op-error op "'dest' must be a tensor or a memref")
+      (and tensor? (not= 1 (count rts))) (c/op-error op "tensor 'dest' implies exactly one tensor result")
+      (and tensor? (not (same-type? dest (first rts)))) (c/op-error op "result and 'dest' types must match")
+      (and memref? (pos? (count rts))) (c/op-error op "memref 'dest' implies zero results")
+      (and (c/has-attr? op "restrict") (not memref?)) (c/op-error op "'restrict' is valid only for memref destinations")
+      (not= (c/has-attr? op "writable") memref?)
+      (c/op-error op "'writable' must be specified if and only if the destination is of memref type")
+      (not= (vu/ranked? src) (vu/ranked? dest)) (c/op-error op "source/destination shapes are incompatible")
+      (vu/ranked? src)
+      (or (verify-ranks-match op src dest "source" "destination")
+          (when (some (fn [[a b]] (and (not (vu/dynamic? a)) (not (vu/dynamic? b)) (not= a b))) (map vector (c/shape src) (c/shape dest)))
+            (c/op-error op "source/destination shapes are incompatible"))))))
+
+(defn- dealloc-verify
+  ;; BufferizationOps.cpp: DeallocOp::verify
+  [op]
+  (cond (not= (count (vu/vars op "memrefs")) (count (vu/vars op "conditions")))
+        (c/op-error op "must have the same number of conditions as memrefs to deallocate")
+        (not= (count (vu/vars op "retained")) (count (result-types op)))
+        (c/op-error op "must have the same number of updated conditions (results) as retained operands")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; registration: :verify the structural traits, then the interfaces' verifyTrait, then verify(); :verify-regions the region
+;; traits, then verifyRegions()
+
+(defn- with-traits [f] (fn [op] (or (structural-traits op) (when f (f op)))))
+
+(def ^:private scf-cpp "mlir/lib/Dialect/SCF/IR/SCF.cpp: ")
+
+(doseq [[nm v r cpp]
+        [["scf.execute_region" execute-region-verify verify-region-branch ["ExecuteRegionOp::verify" "RegionBranchOpInterface"]]
+         ["scf.for" for-verify for-verify-regions ["ForOp::verify" "ForOp::verifyRegions" "LoopLikeOpInterface" "RegionBranchOpInterface"]]
+         ["scf.forall" forall-verify forall-verify-regions ["ForallOp::verify" "LoopLikeOpInterface" "DestinationStyleOpInterface"]]
+         ["scf.forall.in_parallel" in-parallel-verify nil ["InParallelOp::verify" "InParallelOpInterface"]]
+         ["scf.if" if-verify if-verify-regions ["IfOp::verify" "RegionBranchOpInterface"]]
+         ["scf.index_switch" index-switch-verify index-switch-verify-regions ["IndexSwitchOp::verify" "RegionBranchOpInterface"]]
+         ["scf.parallel" parallel-verify parallel-verify-regions ["ParallelOp::verify"]]
+         ["scf.reduce" nil reduce-verify-regions ["ReduceOp::verifyRegions"]]
+         ["scf.reduce.return" reduce-return-verify nil ["ReduceReturnOp::verify"]]
+         ["scf.while" while-verify while-verify-regions ["WhileOp::verify" "RegionBranchOpInterface" "LoopLikeOpInterface"]]
+         ["scf.yield" nil nil ["HasParent"]]
+         ["scf.condition" nil nil ["HasParent"]]]]
+  (vu/port! nm (cond-> {:verify (with-traits v) :cpp (mapv #(str scf-cpp %) cpp) :by "E1e"}
+                 r (assoc :verify-regions r))))
+
+(vu/port! "cf.br" {:verify verify-branch-op :by "E1e"
+                   :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands"]})
+(vu/port! "cf.cond_br" {:verify (fn [op] (or (verify-branch-op op) (verify-branch-weights op))) :by "E1e"
+                        :cpp ["mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands"
+                              "mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchWeights"]})
+(vu/port! "cf.switch" {:verify (fn [op] (or (verify-branch-op op) (switch-verify op))) :by "E1e"
+                       :cpp ["mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp: SwitchOp::verify"
+                             "mlir/lib/Interfaces/ControlFlowInterfaces.cpp: detail::verifyBranchSuccessorOperands"]})
+
+(vu/port! "func.func" {:verify bufferization-arg-attrs :verify-regions func-verify-regions :by "E1e"
+                       :cpp ["mlir/lib/Dialect/Func/IR/FuncOps.cpp: FuncOp::verifyRegions"
+                             "mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp: BufferizationDialect::verifyRegionArgAttribute"]})
+(vu/port! "func.return" {:verify (with-traits nil) :by "E1e" :cpp ["mlir/include/mlir/IR/OpDefinition.h: HasParent<FuncOp>"]})
+(vu/port! "func.call" {:verify-symbol-uses call-verify-symbol-uses :by "E1e"
+                       :cpp ["mlir/lib/Dialect/Func/IR/FuncOps.cpp: CallOp::verifySymbolUses"]})
+(vu/port! "func.constant" {:verify-symbol-uses constant-verify-symbol-uses :by "E1e"
+                           :cpp ["mlir/lib/Dialect/Func/IR/FuncOps.cpp: ConstantOp::verifySymbolUses"]})
+
+(vu/port! "builtin.unrealized_conversion_cast" {:verify unrealized-cast-verify :by "E1e"
+                                                :cpp ["mlir/lib/IR/BuiltinDialect.cpp: UnrealizedConversionCastOp::verify"]})
+
+(vu/port! "bufferization.alloc_tensor" {:verify alloc-tensor-verify :by "E1e"
+                                        :cpp ["mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp: AllocTensorOp::verify"]})
+(vu/port! "bufferization.materialize_in_destination"
+          {:verify materialize-verify :by "E1e"
+           :cpp ["mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp: MaterializeInDestinationOp::verify"]})
+(vu/port! "bufferization.dealloc" {:verify dealloc-verify :by "E1e"
+                                   :cpp ["mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp: DeallocOp::verify"]})
