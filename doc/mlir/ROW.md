@@ -1,0 +1,440 @@
+# MLIR's row (ML11), write-ahead
+
+Status: **write-ahead** (queue 633, track D, D6; 2026-12-08). Built on the branch `mlir2-row` for the main session, which lands it on
+main after the milestone gate, splices the fragment and measures the budget. Nothing here is on main, nothing is spliced, and no
+record outside MLIR's is re-recorded. The plan is doc/mlir/MLIR-SURVEY.md §12.3 (the row), §12.4 (the fragment), §12.5 (the
+budget), §13 (MLS2 (a), the user 2026-12-01: `:mlir` enters `cells.edn` and `crops.edn` in one commit) and §14's ML11 line.
+
+The user's decisions of 2026-12-08 (about 17:15 UTC, through the main session): MLIR counts as a crop, with its REAP row and its
+crops-score entry, ML11 going ahead write-ahead here; the core (doc/CORE-SURVEY.md, CRS1 (c), CRS2 (b)) borrows MLIR's generic
+op/region shape as Clojure data and is probably not identical to it, so MLIR's forms stay faithful to MLIR as ML1's SPEC defines
+them, and the row holds nothing that presumes the core.
+
+The main session's two conditions, kept:
+
+1. The row's records and readers are the shapes the crops use already. Every source is a `[ID RESULT REASON]` record read by
+   `:asm-rows` or `:results` (WebAssembly's, the assembly rows', goi's), no new reader, no new record field (DECISION 633-D9). One
+   record needed an adapter, written on MLIR's side as the condition asks: R2's mlir-runner record, a map whose classes name runs by
+   `:id-match`, given to `bin/reap` as `test/mlir/runner-reap.edn` by `bin/repr-mlir reap-rows` (DECISION 633-D15). Nothing here
+   fixes the MLIR forms' design beyond ML1's SPEC: the row reads the checks' verdicts, never the forms.
+2. Each step's measured `:mem-gib` and its machine are in the fragment's comments (§4).
+
+## 1. What was built (write-ahead)
+
+| file | what |
+|---|---|
+| `test/reap/cells.edn` | `:mlir` ("MLIR") in `:languages` and `:names`, after WebAssembly; its four cells (§2) |
+| `test/crops/crops.edn` | the crop `:mlir` (`:steps #"^(mlir\|mliri)-"`, `:branches #"^mac/mlir-"`, eight controls by family), and `:na-rules :mlir` (D625-2 (a)) |
+| `test/crops/independence.edn` | `:mlir`'s five stages, each 1 (§3) |
+| `test/gate/crops/mlir.edn` | the GT9 fragment, unspliced (§4) |
+| `test/mlir/essential-read.txt`, `essential-diag.txt`, `essential-read-controls.txt` | the essential chain's subsets, each fixed by a rule written in its header (§4.2) |
+| `bin/lib/repr-mlir/read.bash` | `bin/repr-mlir roundtrip` and `check` take `--controls FILE` (`controls-read.txt`'s format; without it nothing changes) |
+| `bin/repr-mlir reap-rows [--check]` (`bin/lib/repr-mlir/reap-rows.bash`, `test/mlir/reap_rows.ae`, `test/mlir/controls-reap-rows.edn`) | the adapter: `test/mlir/runner-reap.edn` (derived, never edited) from R2's record with the class R2's own judge gives each run (DECISION 633-D15); `--check` holds the file to its regeneration and runs its two controls; one line in `bin/repr-mlir`'s dispatch |
+| `test/mlir/subsets.edn` | `mliri-aot`'s rotation subset, `:subset-aot`, 113 of 290 files, written by `bin/gate-subsets crops` on a scratch splice (DECISION 633-D14; the `crop-rotations` entry is the landing's, §7) |
+| `test/gate/caches.edn` | five rows: `.tmp/mlir` (main), `repr-mlir`, `mliri`, `mlir-print-check`, `mlir-oracle` |
+| `Makefile` | `mlir-essential` (the chain as the gate runs it), `mlir-print` (one file printed back, the one verb without a target), `mlir-bytecode-versions` (the weekly versions 0-5), `mlir-reap-rows` (`CHECK=1`); `make check-makefile` passes |
+| `test/reap/matrix.edn`, `test/crops/scores.edn` | MLIR's cells and scores recorded (§6) |
+
+## 2. The cells (write-ahead)
+
+Each source's classes are the ones its own judge reads, and the reader is chosen to give each non-pass the class that judge gives
+it. A probe (`.tmp/row/p-cmp.ae`, D6's scratch) classified every non-pass row of the eight records both ways at 546ba85e5:
+**0 differences** (read 460, lex 11, diag 984, eval 44, eval-beside 0, AOT 44, print-check 10, bytecode 115 rows).
+
+| cell | source (role) | record | reader | classes |
+|---|---|---|---|---|
+| read | `bin/repr-mlir roundtrip` (check) | `test/mlir/read-results.edn` | `:asm-rows :class-of :reason` (read_judge: `:ids`, then REASON) | `divergences-read.edn` |
+| read | `bin/repr-mlir diag check --verify` (check) | `test/mlir/diag-results.edn` | `:asm-rows :class-of :reason` (diag's `:results` filters are implied by its reasons' prefixes: 0 differences) | `divergences-diag.edn` |
+| read | `bin/repr-mlir check`, the lexical level (beside) | `test/mlir/lex-results.edn` | `:asm-rows :class-of :reason` | `divergences-read.edn` |
+| eval | `bin/repr-mlir eval` (check) | `test/mlir/eval-results.edn` | `:results` (mliri's class-of: `:ids`, then "RESULT REASON"; no class uses `:id-match`) | `divergences-eval.edn` |
+| eval | mliri's parser held to the reader (beside) | `test/mlir/eval-beside.edn` | `:results` | `divergences-eval.edn` |
+| eval | `bin/repr-mlir synth eval` (check; DECISION 633-D12) | `test/mlir/synth-results.edn` | `:results` (synth's classify: `:ids`, then "RESULT REASON"); the cell's `:kind-map` takes `:mliri-bug` as `:deferred` | `divergences-synth.edn` |
+| eval | `bin/repr-mlir runner check` (check; DECISION 633-D15) | `test/mlir/runner-reap.edn`, derived from `test/mlir/runner-results.edn` by `bin/repr-mlir reap-rows` | `:asm-rows :class-of :result` (each non-pass's class R2's own `class-of` gave it: `:ids`, `:id-match`, then "RESULT REASON") | `divergences-runner.edn` |
+| AOT | `bin/repr-mlir eval --aot` (check) | `test/mlir/eval-aot-results.edn` | `:results`, `:same-cases test/mlir/eval-results.edn` (goi's AOT precedent) | `["divergences-eval-aot.edn" "divergences-eval.edn"]`: a run eval does not pass is "as eval", in eval's class by its `:ids` |
+| print | `bin/repr-mlir roundtrip`'s print side (check) | `test/mlir/read-results.edn` | `:asm-rows :class-of :reason` | `divergences-read.edn` |
+| print | `bin/repr-mlir print-check` (check) | `test/mlir/print-results.edn` | `:results` | `divergences-print.edn` |
+| print | `bin/repr-mlir bytecode roundtrip, check` (check) | `test/mlir/bytecode-results.edn` | `:results` (bytecode's classify: `:ids`, then "RESULT REASON") | `divergences-bytecode.edn` |
+
+The synthetic corpus and the runner joined the eval cell after the coordinator's question (2026-12-08): ML8 names "the synthetic
+programs" and ML9 "the test/mlir-runner programs", the survey's eval cell (§2) lists both and MLS10 (a) owes them, and rv64i's and
+Python's synthetic programs are counted in their eval cells. The runner has no AOT level (no compiled path for its runs); S2's
+`synth-aot-results.edn` is not on this branch (the landing adds it, §7).
+
+The round trip is in both read and print, as WebAssembly's is: a pass is a section read in mode `:full`, its `.ae` read back,
+printed back byte for byte and its generic print read again to the same forms. The bytecode record is the print cell's only
+(DECISION 633-D10): every row of it writes bytes.
+
+`bin/reap` at the merged head fd6ba1011 with this branch's changes (64 of 64 cells checked, none of MLIR's failing; its 10
+problems are the Java rows of `test/reap/matrix.edn` that were stale at the baseline already, §7), MLIR's row and its sources:
+
+| | read | eval | AOT | print |
+|---|---|---|---|---|
+| MLIR | 16,124 / 1,137 / 307 | 1,072 / 7 / 46 (2 n/a, not in the denominator) | 589 / 3 / 41 | 17,192 / 555 / 22 (4 n/a, not in the denominator) |
+
+| cell | source | passes, non-passes |
+|---|---|---|
+| read | `bin/repr-mlir roundtrip` | 9,678 sections pass, 460 not |
+| read | `bin/repr-mlir diag check --verify` | 6,446 sections pass, 984 not |
+| read | the lexical level (beside) | shown, not counted |
+| eval | `bin/repr-mlir eval` | 589 runs pass, 44 not |
+| eval | `bin/repr-mlir synth eval` | 456 programs pass, 3 not (S: 459 of 459 when N's fixes land) |
+| eval | `bin/repr-mlir runner check` (through `reap-rows`) | 27 runs pass, 8 not |
+| eval | mliri's parser held to the reader (beside) | shown, not counted |
+| AOT | `bin/repr-mlir eval --aot` | 589 runs pass, 44 not |
+| print | the round trip's print side | 9,678 sections pass, 460 not |
+| print | `bin/repr-mlir print-check` | 178 files pass, 6 not |
+| print | `bin/repr-mlir bytecode roundtrip, check` | 7,336 checks pass, 115 not |
+
+The whole matrix as `bin/reap` printed it (`.tmp/row/r1-reap.log` in the worktree): Clojure, Java, Go, C, C++, Scheme, OCaml, Python,
+LLVM, Rust, Haskell, the three assembly rows and WebAssembly as recorded, then MLIR's row above (sixteen rows, 64 cells).
+`test/reap/matrix.edn` holds MLIR's four cells as `bin/reap --record` writes them (reap.main's `judge-cell`, `cell-record` and
+`matrix-text`, the other cells as recorded: `--record` writes nothing while Java's rows are stale); `bin/reap` finds no difference
+in MLIR's cells. When N7 lands (eval 293 files, 623 runs, 601 pass, AOT the same, synth 459 of 459), the cells move with it: the
+landing's `bin/reap --record` (§7). N7's wider AOT rows `[ID RESULT REASON DIGEST OPS COUNTS]` were checked: the AOT cell judges a
+copy of today's record with two trailing fields per row to the same numbers, 0 problems.
+
+### 2.1 The classes in the matrix's vocabulary (write-ahead)
+
+Every class of the row's classes files at the merged head (fd6ba1011), with the kind the matrix gives it (`:kind-map {:by-design
+:design :mliri-bug :deferred}` in eval, `{:by-design :design}` in the other cells; `:design`, `:deferred`, `:na` and `:budget`
+directly). None is pending (`:decided :pending`); none of the kind `:na` cites a decision of the user's yet (DECISION 633-D13).
+
+| file | cell | by design | deferred | n/a |
+|---|---|---|---|---|
+| `divergences-read.edn` | read, print | `:expects-errors`, `:empty-entry-block`, `:printer-elides` | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` | |
+| `divergences-diag.edn` | read | `:left-to-passes`, `:verifier-self-test` | `:custom-not-ported`, `:ods-refused`, `:reader-diverges`, `:ods-invariants`, `:op-verifier`, `:not-ported` | |
+| `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` | `:unread-custom`, `:unread-error`, `:target-intrinsics` | |
+| `divergences-synth.edn` | eval | | `:mliri-bug` (kind `:mliri-bug`, mapped), `:unread` | |
+| `divergences-runner.edn` | eval | `:object-file`, `:math-approximation`, `:math-expansion` | `:mliri-op`, `:mliri-runtime-function` | `:asserts` |
+| `divergences-eval-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
+| `divergences-print.edn` | print | `:unverified-ir` (`:design`) | `:bytecode`, `:custom-cpp`, `:custom-directive`, `:format-refusal`, `:op-unknown`, `:dialect-attr-type`, `:defaults`, `:irdl-dynamic`, `:options`, `:byte-tools` | `:pass-pipeline`, `:tool-cli`, `:other-tools` |
+| `divergences-bytecode.edn` | print | `:invalid-bytecode`, `:test-dialect-1.12`, `:unregistered-props-below-v5`, `:native-props-below-v5`, `:undefined-value` | `:pass-not-simulated`, `:prop-custom-print`, `:complex-dense-print`, `:custom-encoding`, `:native-properties`, `:test-dialect-interfaces`, `:run-input-not-read`, `:run-print-aliases`, `:run-print-p2`, `:read-level-type` | |
+| out of the matrix: `divergences-translate.edn` | (D12) | `:other-tools`, `:cross-section-checks` (`:design`) | `:reader`, `:other-dialects`, `:llvm-constructs`, `:dialect-builders` | `:no-check-lines` |
+| out of the matrix: `divergences-import.edn` | (D12) | `:cross-section-checks` (`:design`) | `:debug-info`, `:intrinsics`, `:datalayout-parse` | `:asserts`, `:no-checks` |
+| out of the matrix: `divergences-filecheck.edn` | | `:python-tool`, `:unmapped-tool-by-design` | | |
+| out of the matrix: `divergences-oracle{,-bytecode,-canonical}.edn` (by hand) | | `:oracle-rejects`, `:oracle-timeout`, `:props-below-v5` | `:reader-rejects`, `:printer-fails`, `:use-list-orders` | (`:version-23.1.7`: `:kind :version`, the oracle's own) |
+
+## 3. The crop and its independence (write-ahead)
+
+`test/crops/crops.edn`'s `:mlir`: eight control rules, one a family of the cells' `:check` sources, each the family's own negative
+control as data: `controls-read.txt`'s `_control/` lines (the round trip, both cells), `controls-diag.edn`'s `:swap` (a section's
+emitted diagnostics against another's `expected-*`), `controls-eval.edn`'s `:swap-check` (a program's output against another's
+CHECK lines), `controls-synth.edn`'s `:foreign` (a synthetic program's run judged by another's CHECK lines),
+`controls-runner.edn`'s `:swap-check` (a runner program's output against another's CHECK lines), `controls-eval-aot.edn`'s
+`:m2g-swap`, `controls-print.edn`'s `:foreign-checks`, `controls-bytecode.edn`'s `_control/` entries. The adapter's own controls
+(`controls-reap-rows.edn`) are the gate step's, not a family's: it judges nothing.
+
+`test/crops/independence.edn`'s `:mlir`: read, eval, AOT, print and judge each 1, reviewed: no MLIR tool runs at check time (there
+is none on the hosts); the inputs are the pinned tarball's sources and tests; mliri's driver and m2g's programs are built by
+TamaGo's go (the seed's toolchain); the runner's programs in the llvm dialect go through Arbace's mlir-runner, Q's translation,
+llvmi's lowering to C and ci (Arbace's C interpreter); every judge is the input's own. One fact is stated for review: FileCheck's port is itself held
+to llvm/test/FileCheck's tests and, there, compared with the VM's lit's record (`test/mlir/lit-ref-filecheck.edn`, made by hand);
+that record judges no cell's case, so the judge stage stays 1. Each stage's steps are the fragment's; `bin/crops-score
+--strict` cross-checks them against the steps' hosts (`:stage0`, `:go`: no toolchain host).
+
+## 4. The fragment (write-ahead)
+
+`test/gate/crops/mlir.edn` (not spliced): four groups (`:mlir`, `:mliri`, `:mlir-filecheck`, and `:mlir-runner` for the runner's
+llvmi and ci), thirteen steps, the crop's list and each check's controls. Every step runs on `:stage0` (and `:go` where mliri's driver
+or m2g's programs are built by TamaGo's go), `:never-loads [arbace.j2g]`, pinned by `test/mlir/corpora.edn`; no MLIR tool, no host
+toolchain. Each chain's first command is `bin/repr-mlir corpus src`, which extracts the pinned tarball's parts into the main checkout's
+`.tmp/mlir/src` only when its stamp differs and otherwise writes nothing (the trees every MLIR check reads; the clean run's too).
+`gate.crops check` on a scratch splice with the landing's hand edits (§7): **0 problems**.
+
+### 4.1 Measured (write-ahead)
+
+On the VM, arm64 (aarch64), 8 cores, 62 GB, 2026-12-08, each command once through queue 633's guard (nice 15, GOMEMLIMIT 2500MiB,
+the tools' GOMAXPROCS 4 and REPR_MLIR_THREADS 4), `/usr/bin/time -f "%e s %M KB"`, the host shared with the burst's other tracks
+(load about 16 on 8 cores: the walls are loaded ones). `:mem-gib` is the peak with at least 10% above it, rounded up to the next
+half GiB. The peaks are the processes' (GOMEMLIMIT-bound, about the same on amd64); the walls scale with the cores and the load.
+
+| step | tier, chain | wall (s) | peak (GiB) | `:mem-gib` | head |
+|---|---|---:|---:|---:|---|
+| `mlir-essential` | essential, `mlir-essential` | 140.4 | 1.97 | 2.5 | da2a5d9a3 |
+| `mlir-units` | nightly, `mlir-full` | 51.0 | 1.35 | 1.5 | da2a5d9a3 |
+| `mlir-roundtrip` | nightly | 321.7 | 2.31 | 3 | 546ba85e5 (pieces) |
+| `mlir-print-check` | nightly | 111.7 | 1.86 | 2.5 | da2a5d9a3 |
+| `mlir-bytecode` | nightly | 72.5 | 1.88 | 2.5 | da2a5d9a3 |
+| `mliri-check` | nightly | 158.9 | 1.77 | 2 | fd6ba1011 |
+| `mliri-aot` | nightly, rotated | 42.1 a night warm (about 370 cold, not measured); whole 173.3 warm, 774.6 cold | 1.68 | 2 | fd6ba1011; whole at 546ba85e5 |
+| `mlir-translate` | nightly | 86.6 | 1.71 | 2 | da2a5d9a3 |
+| `mlir-filecheck` | nightly | 13.1 | 0.89 | 1 | 546ba85e5 |
+| `mlir-diag` | weekly, `mlir-weekly` | 889.2 | 2.45 | 3 | 546ba85e5 (pieces) |
+| `mlir-read` | weekly | 289.4 | 2.03 | 2.5 | pieces (verify-ods at da2a5d9a3) |
+| `mlir-bytecode-weekly` | weekly | 304.6 | 2.44 | 3 | da2a5d9a3 (one stale record row, §7) |
+| `mlir-tables` | weekly | 224.2 | 1.32 | 1.5 | 546ba85e5 (pieces) |
+
+"pieces": the step's commands measured one by one and summed (each `bin/repr-mlir corpus src` a no-op but the first). The
+essential chain is over GTS215's `:chain-s 120` on this loaded VM (140.4 s; its pieces apart 127.7 s): the host's warm passes
+decide (DECISION 633-D14).
+
+**The budget (§12.5, MLS20 (a): half a crop's share).** With `:crops` 12.5 a share of `:nightly-s` 21600 is at most 1,728 s, half a
+share at most 864 s (less the essential and shared parts `bin/gate --costs` subtracts). The nightly chain `mlir-full` measured here
+sums to 857.6 s warm (m2g's night 42.1 s), within that bound, and to about 1,190 s on a night after a change to m2g, mliri or a
+module (m2g's programs built again: about 370 s), over it; both on a VM loaded about twice over. GTS222 (a) keeps MLIR "measuring"
+until each step has two passes on the host, which then decide. If the host's passes are over, DECISION 633-D14's fallbacks in
+order: `mlir-translate` (out of the matrix) and `mlir-units` weekly (137.6 s), then m2g weekly whole with its essential subset
+nightly (LLVM IR's `llvmi-aot` precedent). The weekly chain `mlir-weekly` adds 1,707.4 s, out of the nightly sums (GD3).
+
+### 4.2 The essential subsets (write-ahead)
+
+Each list is fixed by a rule written in its header, so that the main session (or a later track) can make it again from the
+records: no hand-picked section.
+
+| list | rule | size | controls |
+|---|---|---|---|
+| `test/mlir/essential-read.txt` | per family (`Dialect/X`, `Conversion/X`, else the top directory), the first passing section of each of its first three files, in `read-results.edn`'s order at 546ba85e5 | 103 sections | `test/mlir/essential-read-controls.txt`: three lines of `controls-read.txt` as they are there (a sample's `:full` print against a core section's bytes, a section's attributes made wrong: both must fail; a section against itself: must pass), run by the new `--controls FILE` of `bin/repr-mlir roundtrip` and `check` (DECISION 633-D14) |
+| `test/mlir/essential-diag.txt` | per family and corpus (expects, valid), the first passing section of each of its first two files; then every section a control of `controls-diag.edn` names, not yet listed | 68 sections | diag's 9 controls, all (they run on the whole list, whatever `--only` keeps) |
+| `test/mlir/eval-aot-essential.txt` (N6's, unchanged) | N6's subset | 80 programs | `controls-eval.edn` at the AOT level and `controls-eval-aot.edn` |
+| FileCheck's self-check | whole (13 s) | llvm/test/FileCheck | `controls-filecheck.edn`, 6 |
+
+`bin/repr-mlir roundtrip --controls FILE` (and `check --controls FILE`) is the one change to a tool: the read verbs ran
+`controls-read.txt` whole (15 controls, one process each, about 6 s each: about 88 s, most of the chain's budget); `--controls` names
+another file of the same format. Its usage lines say so; without it nothing changes.
+
+## 5. DECISIONs (write-ahead)
+
+Each recommends one option; "taken by D" marks what this branch builds, "for the user" what only the user can rule.
+
+**DECISION 633-D9 (the readers; taken by D in D6, the user may revisit).** Each source is read by a reader `test/reap/main.ae`
+has, chosen so that the matrix's class of every non-pass is the one its own check's judge gives it. Options: (a) as built: `:asm-rows
+:class-of :reason` where the judge matches REASON (the round trip's `read_judge`, diag's), `:results` where it matches "RESULT
+REASON" (print-check's, mliri's, bytecode's); the AOT source with eval's classes after its own (the AOT judge's "as eval" rule, by
+`:ids`) and `:same-cases` eval's record; (b) an adapter in `bin/lib/repr-mlir` writing every record again in one shape for one
+reader (a derived record to keep in step); (c) a reader of MLIR's own in `test/reap/main.ae`. **Recommended: (a)**: nothing new,
+the main session's first condition, and the probe's 0 differences over every non-pass row. (b) and (c) only if a later record
+leaves the `[ID RESULT REASON]` kind (translation's map record is such a case, DECISION 633-D12).
+
+**DECISION 633-D10 (what the read and print cells read; taken by D in D6, the user may revisit).**
+- diag's record: (a) a `:check` source of the read cell (as built): the survey's §1 gives the read cell MLIR's `-verify-diagnostics`
+  rule (a section with expected-* lines must be rejected with each at its line and with its text, a valid one read and verified
+  with none), and `bin/repr-mlir diag check --verify` is that judge; (b) `:beside` (shown, not counted); (c) out of the matrix.
+  **Recommended: (a).**
+- verify-ods: (a) out of the matrix (as built): its record is a summary map, not rows; it is K's ODS half, whose verdicts diag
+  `--verify` already gives section by section; it stays a gate check of its own (`verify-ods check` in the weekly `mlir-read`); (b) a reader for its map: a new
+  reader, against the first condition. **Recommended: (a).**
+- the lexical level (`bin/repr-mlir check`): (a) `:beside` in read (as built): the same sections at a sub-level of the round trip;
+  (b) counted, as C's token check is: the same sections twice in one cell. **Recommended: (a).**
+- bytecode's record: (a) the print cell's only (as built): every row writes bytes (a `.mlirbc` written back, a RUN line's
+  `-emit-bytecode`, a section's text written at each version); (b) also read with `:include #"^mlirbc/"` (6 passes, 28 by design: the
+  invalid files), the same rows in two cells. **Recommended: (a).**
+
+**DECISION 633-D11 (the rows a level cannot apply to: the round trip's `:expects-errors`, diag's `:left-to-passes`; for the
+user).** The round trip's 455 `:expects-errors` rows are sections MLIR rejects on purpose (they carry expected-* lines): no round
+trip applies, and diag judges each of them in the same cell (they pass there). diag's 677 `:left-to-passes` rows are pass and
+translation sections that read and verify with no diagnostic: their expected diagnostics are a pass's, which the row does not owe
+(MLS10). Both are by design today, so they sit in the denominator: the read cell 1,137 by design of 17,568 (91.8%), the print cell
+455 of its 555 by design (96.8%). Options: (a) the user rules both n/a (D625-2 (a): an n/a class cites the user's decision with its
+date; the precedent is D629-2 (a)'s Scheme `:suite-ill-formed`, cases the level cannot apply to): read 16,124 / (16,124 + 5 + 307) =
+98.1%, print 17,192 / (17,192 + 100 + 22) = 99.3%, the `:kind :na` and `:decided "...; n/a: D633-x (a), the user, DATE"` written by
+the classes' owners (`divergences-read.edn`: D; `divergences-diag.edn`: M); (b) keep them by design (as built); (c) an adapter that
+writes one read-level row a section (diag's verdict for a section with expected-* lines, the round trip's for the others): a derived
+record that duplicates two judges. **Recommended: (a)**, the user's to rule; (b) until then.
+
+**DECISION 633-D12 (the synthetic corpus in eval; translation and import out of the matrix; taken by D in D6, the user may revisit).**
+- The synthetic corpus (`test/mlir/synth-results.edn`, track S, ML8 "the synthetic programs"; the survey's eval cell, §2, and
+  MLS10 (a)): programs Arbace's generator writes, each judged by CHECK lines the generator computed from the ops' definitions and
+  its exit status. (a) counted in the eval cell (as built), as rv64i's synthetic programs (`bin/rv64i synth --run`) and Python's
+  synthetic corpus are in their eval cells: reader `:results` as it is, classes `divergences-synth.edn`, whose `:mliri-bug` kind
+  (3 programs: mliri's defects the corpus found, named with their cause) the cell's `:kind-map` takes as `:deferred` (C's and
+  C++'s `:gap` precedent: work owed, counted against the cell); (b) `:beside` (shown, not counted); (c) out of the matrix, a gate
+  step only. **Recommended: (a)**. Its AOT level (S2's `synth-aot-results.edn`, eval-aot's `[ID RESULT REASON DIGEST]` shape) is not
+  on this branch: the AOT cell takes it when it lands, reader `:results` with `:same-cases "test/mlir/synth-results.edn"`
+  (landing step 4).
+- Translation and import (`test/mlir/translate-results.edn` 359 of 707, `import-results.edn` 373 of 375, ML9): the llvm dialect
+  exported to LLVM IR and LLVM IR imported into it, judged by Target/LLVMIR's own CHECK lines: none of MLIR's read, eval, AOT or
+  print of MLIR's text. (a) out of the matrix (as built): the nightly step `mlir-translate` with their controls
+  (`controls-translate.edn`, `controls-import.edn`), counted in the crop's maturity (its gate steps), in no cell; (b) `:beside` in
+  the AOT cell (translation is the first step of MLIR's own AOT path, `mlir-translate | llc`): both records are maps
+  `{:sections :files}` whose classes match "RESULT REASON", which no reader reads as their judges do, so an adapter like 633-D15's
+  would be needed, and their `:na` classes (`:no-check-lines`; import's `:asserts`, `:no-checks`) would join 633-D13's list; (c) a
+  fifth column: not the row's to add. **Recommended: (a).**
+
+**DECISION 633-D13 (`:mlir` in `:na-rules`; for the user).** D625-2 (a) (the user, 2026-12-08) holds every crop's `:na` and
+`:budget` classes to a decision of the user's with its date, and `crops.edn` lists every crop in `:na-rules`. MLIR's cells' `:na`
+classes cite none: `divergences-print.edn`'s `:other-tools` (2 rows: another tool than mlir-opt) at 546ba85e5, and after P3's merge
+also `:pass-pipeline` and `:tool-cli` (DECISION 633-P8), and with the runner's programs in eval (633-D15)
+`divergences-runner.edn`'s `:asserts` (2 runs: lit's `REQUIRES: asserts`, a debug build's output; riscv64's `:requires-asserts` is
+`:na` by the user's RVS104 (a), 2026-12-07, a ruling for that crop alone). Options: (a) `:mlir` in `:na-rules` (as built) and the user rules them at
+the landing (n/a, or another kind); until then `bin/crops-score --judge` names them, one problem each; (b) their owner (P)
+re-kinds them `:deferred` or `:design` until a ruling (counted: the print cell about 0.01% to 0.03% lower); (c) `:mlir` out of
+`:na-rules`: refused, it bypasses the user's rule. **Recommended: (a)**, with (b) the fallback if the landing cannot wait.
+
+**DECISION 633-D14 (the essential chain and the rotation; taken by D in D6, the user may revisit).** Three parts.
+- The essential chain (GTS215: at most `:chain-s` 120 s warm, at most 3 GiB, never heavy): (a) as built: one step,
+  `mlir-essential`, of the cells' small subsets with their controls (the round trip's read and print, diag's read, FileCheck's
+  self-check, m2g's AOT), measured 140.4 s at the merged head (its pieces apart 127.7 s), peak 1.97 GiB; the full lists' controls replaced by a subset through the new `--controls FILE` of
+  the read verbs (the whole `controls-read.txt` is 15 processes, about 90 s); (b) the survey's sketch (§12.4: ODS's core check, the
+  lexical level, mliri and m2g subsets): `ods check` alone is about 3 minutes, over the chain's budget. **Recommended: (a).**
+- The tiers: (a) as built: the nightly (`:phase :full`, chain `mlir-full`) runs the cells' checks whole (the round trip with the
+  attributes and AffineExpr, print-check, the bytecode level, mliri, m2g rotated) and FileCheck's self-check and the translation;
+  the weekly (`:phase :weekly`, chain `mlir-weekly`, GD3: out of the nightly sums, the clean run's whole) the diagnostic verifier
+  over the whole tier (882 s; its subset nightly in `mlir-essential`), the lexical level with the verifier census and scan and ODS's
+  verifier checks, and the generated tables regenerated byte for byte (ODS, the directives, the linalg tables, the predicates); (b)
+  everything nightly: 2,565 s measured (m2g rotated), about 3 times half a share (§4.1); (c) diag rotated nightly as well (GT8.4,
+  a seventh a night): its record is per section and `--only` exists, but it needs a second rotation entry and the diag subset
+  already runs nightly. **Recommended: (a)**; (c) if the weekly gap proves too long.
+- m2g's rotation (asked by the coordinator; the survey's §12.4 sketch "`:rotate` a seventh nightly"): measured whole 774.6 s
+  cold (287 of 290 programs built by TamaGo's go, 623 s of builds) and 173.3 s warm (every program cached by key in
+  `.tmp/mliri/aot`): a change to m2g, mliri or a program's module makes a night cold. (a) as built: `mliri-aot`'s part `programs`
+  rotates (GT8.4, GDS31 (a)'s crop rotations: `--only {list}` over `test/mlir/eval-aot-results.edn`'s files, the subset
+  `test/mlir/subsets.edn`'s `:subset-aot` with the controls' 47 subject files, the non-passes and `eval-aot-essential.txt`'s 80
+  files kept, the rest in seven slices; `--weekly` and the clean run whole), which needs one entry in `test/gate/subsets.ae`'s
+  `crop-rotations`, the landing's with the splice (gate.subsets' `step-parts` throws on a rotation whose step is not in the table,
+  so the entry cannot wait on this branch; its text in §7), `test/mlir/subsets.edn` made by it on a scratch splice here (a night:
+  113 + 26 of 290 files, 42.1 s warm); (b)
+  whole every night (no tooling; a cold night costs about 13 minutes, the half share's whole nightly); (c) weekly whole, the nightly
+  AOT the essential subset alone (LLVM IR's `llvmi-aot` precedent, GDS4 (a)). **Recommended: (a)**, (c) if the rotation's
+  entry is not wanted.
+
+**DECISION 633-D15 (the mlir-runner programs in eval, through an adapter; taken by D in D6, the user may revisit).** R2's record
+`test/mlir/runner-results.edn` (ML9 "the 23 test/mlir-runner programs on llvmi"; the survey's eval cell, §2, and MLS10 (a) name
+them) is a map `{:runs [[ID RESULT REASON PATH] ...] :files [...]}` and its classes name two runs by `:id-match` and the rest by
+`:match` on "RESULT REASON". No reader takes both: `:results` reads a vector and its classify knows `:ids`, `:tests` and `:match`
+but not `:id-match`; `:asm-rows` takes a map's rows (`:rows-key`) but matches REASON alone. (a) as built: an adapter on MLIR's side
+(the main session's condition 1), `bin/repr-mlir reap-rows` (`bin/lib/repr-mlir/reap-rows.bash`, `test/mlir/reap_rows.ae`), writes
+`test/mlir/runner-reap.edn` from the record's `:runs`, each non-pass with the class R2's own judge gives it (its `class-of`, loaded
+from `test/mlir/runner_check.ae`, not copied; `:unclassified` when none does, which bin/reap fails on), the `:asm-rows :class-of
+:result` shape of the x86i and object judges' records; R2's record and classes stay as R2 writes them; `reap-rows --check` in the
+nightly `mliri-check` requires the file equal to its regeneration and its two controls (`test/mlir/controls-reap-rows.edn`: a class
+removed must give `:unclassified`, a run changed must differ) caught; the cost, a derived record to regenerate after the runner's
+`--record` (one command; the check catches a forgotten one); (b) two generic changes to `test/reap/main.ae`: `:results` taking
+`:rows-key`, and its classify honouring `:id-match` as `asm-class :arm64` does (no derived file; a reader change every crop's
+`:results` sources then run through); (c) R2's two `:id-match` classes rewritten with `:ids` (the same four ids) and only `:rows-key`
+added to `:results` (one reader change, a change to R2's classes); (d) the runner out of the matrix, a gate step only. **Recommended:
+(a)** for the landing, as the condition asks; (b) when the matrix's readers are next revised, which retires the adapter. The runner
+has no AOT level (no compiled path for the llvm dialect's runs yet): the AOT cell does not take it.
+
+## 6. Scores (write-ahead)
+
+`bin/crops-score --crop mlir` at the merged head with this branch's changes:
+
+| crop | completeness | (without by design) | maturity | independence |
+|---|---|---|---|---|
+| MLIR | 94.2% | 96.8% | 91.7% | 100.0% |
+
+- **Completeness 94.2%** (the mean of read 91.8%, eval 95.3%, AOT 93.0%, print 96.8%; without by design 96.8%: 98.1%, 95.9%,
+  93.5%, 99.9%). Short of 100 by the classed non-passes, every one in a class: read's 1,137 by design are 455 sections MLIR rejects
+  on purpose and 677 whose diagnostics are a pass's (DECISION 633-D11 asks the user to rule both n/a: read would be 98.1%, print
+  99.3%), its 307 deferred are in the read and diag classes' deferred kinds (custom syntax and C++ parsers not ported, ops past the core
+  tier, verifiers not ported); eval's 46 deferred are 41 of eval's own (custom syntax mliri's reader leaves, error cases, target
+  intrinsics), the three mliri defects the synthetic corpus found (`:mliri-bug`) and the runner's two (an op and a runtime function
+  mliri lacks); AOT's 41 are eval's (m2g's runs eval does not pass, "as eval"); print's 22 deferred are the printers' and the
+  bytecode level's missing cases.
+- **Maturity 91.7%**: five items at 100% (the four cells recorded, every non-pass in a class, 9 of 9 check families with negative
+  controls, the REAP row, records without a host path) and the gate steps at 50%: they are in the GT9 fragment only, not spliced
+  (the item reaches 100% once the landing splices them, §7).
+- **Independence 100%**: the five stages each 1, the facts reviewed (§3), cross-checked with the fragment's steps' hosts (`:stage0`,
+  `:go`: no toolchain host), 0 refuted, 0 unverified.
+
+`test/crops/scores.edn` holds MLIR's line as `--record` writes it (crops.score's `score-crop` and `score-line`; `--record` writes
+nothing while Java's matrix rows are stale or MLIR's `:na` classes await the user). `bin/crops-score --judge --strict` names 6
+problems: Java's two stale matrix cells (the baseline's) and MLIR's four `:na` classes that cite no decision of the user's
+(`divergences-print.edn`'s `:other-tools`, `:pass-pipeline`, `:tool-cli`, `divergences-runner.edn`'s `:asserts`): DECISION 633-D13.
+
+## 7. Landing checklist (for the main session; write-ahead)
+
+In order, after the milestone gate, on main with `mlir2-row` merged (through `mlir2-1208`):
+
+1. **The user's rulings first** (or their fallbacks): DECISION 633-D13 (MLIR's `:na` classes: print's `:other-tools`,
+   `:pass-pipeline`, `:tool-cli` and the runner's `:asserts`) and, optionally, DECISION 633-D11 (`:expects-errors`, `:left-to-passes` n/a). Without 633-D13's
+   ruling or fallback, `bin/crops-score --judge --strict` fails on those classes.
+2. **Splice** `test/gate/crops/mlir.edn` into `test/gate/steps.edn` (`gate.crops splice`, as batch 1's fragments: the sections
+   `;;@ groups`, `;;@ steps`, `;;@ crops`, `;;@ controls`).
+3. **`test/gate/steps.edn`'s hand edits** (the fragment's sections do not reach them):
+   - `:budgets`: `:new-crops` gains `:mlir`; `:shares` gains `:mlir 0.5` (§12.5, MLS20: half a share, as LLVM IR's, the assembly
+     crops' and WebAssembly's); `:crops 12.0` becomes `12.5` (gate.crops check: the four and the new crops' weights sum to `:crops`);
+     nothing for the chains: `mlir-full` (every step at most 3 GiB, its `:needs` in the chain) qualifies for `:night-concurrent`
+     (GTS216 (a)) and is admitted beside the serial night when the earlier chains' peaks leave 3 GiB of `:max-gib 24`.
+   - `:crop-paths`: `:mlir ["bin/repr-mlir" "bin/lib/repr-mlir/" "bin/filecheck" "arbace/repr/mlir.ae" "arbace/repr/mlir/"
+     "arbace/mlir/" "arbace/filecheck.ae" "arbace/filecheck/" "go/arbace/mliri.ae" "go/arbace/mliri/" "mlir/" "test/mlir/"
+     "test/gate/crops/mlir.edn"]` (the crops tier: the essential step runs only when these, its declaration or its environment
+     changed).
+   - `:crop-pins`: `[:mlir "the llvm-project-23.1.5 tarball (test/mlir/corpora.edn, C++'s pin too)" "bin/repr-mlir corpus check"]`.
+   - `:tools`: `"!arbace/repr/mlir.ae" "!arbace/repr/mlir/" "!arbace/mlir/" "!arbace/filecheck.ae" "!arbace/filecheck/"`, as the
+     other crops' namespaces (GDS8 (a)): they are in `bin/lib/version.bash`'s `arbace_crop_paths` already, but not out of `:tools`,
+     so that without this edit every MLIR commit would rerun every step on stage 0 that declares `:tools`.
+   - `test/gate/subsets.ae`'s `crop-rotations` (not a steps.edn edit; kept out of this branch because `gate.subsets`' `step-parts`
+     throws on a rotation whose step is not in the table, so the entry would break `bin/gate-subsets` until the splice), after the
+     `haskell-lib-stg` entry, exactly:
+     ```
+        ;; ML11 (doc/mlir/ROW.md, DECISION 633-D14): mliri-aot's programs (test/gate/crops/mlir.edn), ids the record's files (its
+        ;; rows FILE#LINE, and FILE for a file of no run), the AOT essential programs kept
+        {:step "mliri-aot" :nonpass #"^\s*\[\"([^\"#]+)(#[^\"]*)?\" :(?!pass\b)" :keep ["test/mlir/eval-aot-essential.txt"]
+         :area (first-of "/" 3)}
+     ```
+     then `bin/gate-subsets crops --check` (test/mlir/subsets.edn as committed here, made by that entry on a scratch splice; a moved
+     `eval-aot-results.edn` makes it again with `bin/gate-subsets crops`).
+   - the `reap` step's `:inputs`: `"test/mlir/*.edn"` (its records and classes; WebAssembly's and the assembly rows' records are
+     not there either: `test/wasm/` and `test/asm/` might join in the same edit); its `:summary` regex may add `MLIR`.
+4. **Records that moved under the row** (their owners', not D6's): the bytecode record's version-5 row
+   `text-v5/bytecode-tests/Dialect/Ptr/ops.mlir#0` passes since D5's merge where `test/mlir/bytecode-results.edn` says `:fail`
+   (`mlir-bytecode-weekly` fails on it until L's `bin/repr-mlir bytecode check --version 5 ... --record`); when S2's
+   `test/mlir/synth-aot-results.edn` lands, MLIR's AOT cell takes it (DECISION 633-D12): `{:name "bin/repr-mlir synth eval --aot
+   (...)" :unit "programs" :reader :results :file "test/mlir/synth-aot-results.edn" :classes [S2's classes "test/mlir/divergences-synth.edn"]
+   :same-cases "test/mlir/synth-results.edn"}`, its controls in `crops.edn` and in the fragment's step that runs it.
+5. **Re-record** on the landed tree: `bin/reap --record` (`test/reap/matrix.edn`: MLIR's four cells, and whatever moved since) and
+   `bin/crops-score --record` (`test/crops/scores.edn`).
+6. **Run** (the baseline's own failures, not the row's, at 546ba85e5 and still: `bin/reap`'s and `crops-score --judge`'s Java
+   matrix rows (stale at the baseline), `caches-test.bash --coverage`'s `guest-goroot`, `rv64i`, `rv64i-torture`, `claude-md`'s RV9
+   lines (`rv64i*` libraries and weekly steps, "fifteen")): `make check-makefile`, `bin/markers-check`, `test/gate/gate-key-crops-test.bash`, `test/gate/caches-test.bash --coverage`,
+   `bin/records-check`, `bin/reap`, `bin/crops-score --judge --strict`, `test/docs/claude-md-test.bash`, `gate.crops check` on the
+   table (`test/gate/crops-test.bash`), then `bin/gate --plan` (the crops tier: `mlir-essential` deferred unless its paths changed)
+   and `bin/gate --costs` (MLIR "measuring" until two passes of each step, GTS222 (a)).
+7. **CLAUDE.md** (not edited here), the exact text:
+   - `fourteen rows, 56 cells since WA2,` becomes `sixteen rows, 64 cells since ML11, 2026-12-DD, doc/mlir/ROW.md; fifteen rows,
+     60 cells since RV9, 2026-12-07; fourteen rows, 56 cells since WA2,` (the test wants `sixteen rows, 64 cells since`; RV9's row
+     is the baseline's gap, "fifteen" today);
+   - the row list `... arm64 assembly and WebAssembly (` gains `, riscv64 assembly` (the baseline's gap) and `and MLIR`;
+   - `each of the fourteen crops'` becomes `each of the sixteen crops'`;
+   - the crops' script libraries `bin/lib/{...}` gain `repr-mlir,mliri` (with RV9's `rv64i,rv64i-torture`, the baseline's gap), and
+     the Go forms `go/arbace/{...}` gain `mliri` (with `rv64i`);
+   - the crops tier's list "where their keys agree (`asm-amd64-essential`, ..., `rust-read-essential`" may name `mlir-essential`
+     (the test then requires it an essential step with `:essential-when-changed`, which it is);
+   - a paragraph for the row, after WebAssembly's, in the crops' style: "MLIR's row since ML11 (doc/mlir/ROW.md, write-ahead;
+     doc/mlir/MLIR-SURVEY.md): read `bin/repr-mlir roundtrip` and `diag check --verify` (`test/mlir/{read,diag}-results.edn`, the
+     lexical level beside), eval `bin/repr-mlir eval` (mliri), AOT `eval --aot` (m2g), print the round trip's print side,
+     `print-check` and the bytecode level, classes `test/mlir/divergences*.edn`, judged by the tests' own verdicts; no MLIR tool;
+     its gate steps `test/gate/crops/mlir.edn`'s"; with eval's synthetic corpus (`bin/repr-mlir synth eval`) and runner programs
+     (`bin/repr-mlir runner check`, read through `bin/repr-mlir reap-rows`' `test/mlir/runner-reap.edn`), and the steps by name: the
+     crops tier's `mlir-essential`; nightly `mlir-units`, `mlir-roundtrip`, `mlir-print-check`, `mlir-bytecode`, `mliri-check`,
+     `mliri-aot` (rotated, `test/mlir/subsets.edn`), `mlir-translate`, `mlir-filecheck`; weekly `mlir-diag`, `mlir-read`,
+     `mlir-bytecode-weekly`, `mlir-tables` (the test requires every `:phase :weekly` step named: these four fail it until named).
+   - `test/docs/claude-md-test.bash`'s two count controls move with the text: `s/sixteen rows, 64 cells since/fifteen rows, 60
+     cells since/` and `s/each of the sixteen crops'/each of the fifteen crops'/` in place of the fourteen/thirteen lines.
+8. **AGENDA and JOURNAL** (not edited here): AGENDA's MLIR line "ML11 the row: landed (doc/mlir/ROW.md), the budget measuring"; a
+   JOURNAL entry naming this branch's commits, the decisions taken (633-D9, D10, D12, D14) and asked (633-D11, D13), the measured
+   table (§4.1) and the landing's re-records.
+
+## 8. Proofs (write-ahead)
+
+All on the VM, 2026-12-08, through queue 633's guard, one process at a time, at the merged head (fd6ba1011, mlir2-1208's d651f058f
+merged) with this branch's changes, the logs in the worktree's `.tmp/row/` (scratch, not committed):
+
+- `bin/reap` (17:20:05Z): 64 of 64 cells checked, 0 with no check yet, 10 problems, all of them Java's stale rows of
+  `test/reap/matrix.edn` (the same 10 at 546ba85e5 before any change here); MLIR's row as §2 shows, no difference from its recorded
+  cells. `bin/reap --self-test`: ok.
+- `bin/crops-score --crop mlir`: 94.2% / 96.8% / 91.7% / 100.0% (§6). `bin/crops-score --judge --strict` (17:21:18Z): 16 crops, 0
+  facts refuted, 0 unverified, 6 problems: Java's two stale cells (the baseline's) and MLIR's four `:na` classes (DECISION 633-D13);
+  no difference from `test/crops/scores.edn`.
+- `gate.crops check` on a scratch splice of the fragment with the landing's hand edits (`gate.crops splice`, then §7's edits applied
+  by a script that requires each to match once): **0 problems**; `test/gate/crops-test.bash`: pass.
+- `bin/gate-subsets crops` on that splice (with the landing's `crop-rotations` entry, both put back after): wrote
+  `test/mlir/subsets.edn` (113 of 290 files: always 47, classed 36, essential 80 overlapping, 19 strata); the other crops' subsets
+  files it rewrote from their own moved records were put back untouched.
+- Each step's command once (§4.1), every control failing as it must: the essential chain's (the round trip's 3, diag's 9,
+  FileCheck's 6 with 3 positive checks, eval's and m2g's at the AOT level); units' (format, ops E1, E2, P, diag); the round trip's
+  (`controls-read.txt`, attrs, affine 4 kinds); print-check 24 of 24; bytecode's `_control/` entries (and every version's); mliri's
+  eval controls, synth's, the runner's 11 of 11 and the adapter's 2 of 2; m2g's table controls and eval's at the AOT level;
+  translate 35 of 35 and import 21 of 21; FileCheck's; diag's 9; the corpus's, the lexical level's, verify-ods' and the verifiers';
+  the tables' (ODS, the directives, the linalg YAML and named ops, the predicates, the bytecode tables, the intrinsics). Every step
+  exited 0 but `mlir-bytecode-weekly`, on the one stale record row of §7 (version 5's `Dialect/Ptr/ops.mlir#0` passes, the record
+  says `:fail`).
+- The adapter: `bin/repr-mlir reap-rows` wrote `test/mlir/runner-reap.edn` (35 rows, 27 pass, 0 unclassified); `--check` passes and
+  its two controls are caught; the file with one class changed by hand fails `--check` (exit 1), then put back.
+- N7's AOT rows: the AOT cell over a copy of `eval-aot-results.edn` with two trailing fields a row: the same cell, 0 problems.
+- `test/gate/gate-key-crops-test.bash`: PASS (no key moves). `bin/markers-check`: ok. `make check-makefile`: ok. `bin/records-check`:
+  ok. `test/gate/caches-test.bash --coverage`: every `.tmp` name of MLIR's scripts has its row (`mlir`, `repr-mlir`, `mliri`,
+  `mlir-print-check`, `mlir-oracle`, `mlir-runner`, `mlir-synth`); it still fails on the baseline's `guest-goroot`, `rv64i`,
+  `rv64i-torture`. `test/docs/claude-md-test.bash`: fails only on CLAUDE.md's text, the lines §7 lists (and the baseline's RV9
+  lines).
