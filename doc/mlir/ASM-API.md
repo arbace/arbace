@@ -115,7 +115,8 @@ The contract above holds as written; these are its additions and the points it l
 - `(parse-custom-attribute-with-fallback p type cpp-class)` and `(parse-custom-type-with-fallback p cpp-class)` look the class up
   in `(register-attr-class! "LinkageAttr" {:parse (f p type)})` / `(register-type-class! "LLVMPointerType" {:parse (f p)})`
   (an AttrDef's or TypeDef's own `parse`, after its mnemonic), else the generic parse.
-- `(resolve-operands p operands types loc state)`: the five-argument form reports a count mismatch at `loc`.
+- `(resolve-operands p operands types loc state)`: the five-argument form reports a count mismatch at `loc` (nil: the op's name,
+  as an invalid SMLoc does; the four-argument form's).
 - `(parse-generic-operation p)`: a nested op in the generic form.
 
 **OperationState.** `state` is a mutable map. Beside the contract's: `add-type!`, `add-successor!`, `(add-attributes! state
@@ -195,3 +196,15 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
 - Source positions as metadata (equality and the .ae unchanged): every op form carries `{:mlir/at N}`, N the section offset of its
   name token (generic and custom; MLIR's op location), and every SSA symbol the reader makes, uses (`ssa-use`, `parse-operand`),
   arguments (block arguments, `parse-argument`'s `:ssa`) and results, `{:mlir/at N}` at its token.
+
+**Additions of 2026-12-08, the requests of 09:34-09:43 (E2's).**
+- `resolve-operands` with a vector of types says what OpAsmParser::resolveOperands says at llvmorg-23.1.5 (OpImplementation.h:1691-1706):
+  `number of operands and types do not match: got N operands and M types`, at `loc`, else at the op's name (the four-argument form
+  passes none). The older `N operands present, but expected M` is gone.
+- `(full? q)`: whether the printer prints mode :full (each op as written) rather than the canonical text.
+- The builtin integer attribute (`parse-attribute`, with or without a type, and every generic attribute) checks what
+  Parser::parseDecOrHexAttr and buildAttributeAPInt check (AttributeParser.cpp:361-444): a decimal literal of a float type (also a
+  type after `:`) `unexpected decimal integer literal for a floating point value`; a negative literal of an unsigned type `negative
+  integer literal not valid for unsigned integer type`; a value outside the type's width (index: 64), a positive one with the sign
+  bit set for a signed or index type, or a negative one (`-0` included) whose negation does not set it: `integer constant out of
+  range for attribute`, at the integer token. Dense elements are not checked yet (TensorLiteralParser's own message).
