@@ -741,6 +741,23 @@
           (:assembly-format def) [nil :no-engine]
           :else [nil :no-format])))
 
+(defn- unknown-op!
+  ";; AsmParser/Parser.cpp: OperationParser::parseCustomOperation, an op name no registration and no ODS record knows: its
+  dialect not loaded, `Dialect `D' not found for custom op 'X' `, else `custom op 'X' is unknown` (each with ` (tried 'Y' as
+  well)` when the default dialect made the name). Left listed as custom: the three names test/lib's TestDialect::
+  getParseOperationHook parses (the pin's only dialect op hook) and its dynamic ops (`test.dynamic_*`, DynamicOpDefinition)."
+  [p ^String spelled ^String nm ^long loc]
+  (let [i (.indexOf nm ".")
+        d (if (neg? i) nm (subs nm 0 i))
+        tried (when (not= spelled nm) (str " (tried '" nm "' as well)"))]
+    (cond
+      (or (contains? #{"test.dialect_custom_printer" "test.dialect_custom_format_fallback" "test.dialect_custom_printer.with.dot"} nm)
+          (.startsWith nm "test.dynamic_"))
+      nil
+      (or (= d "builtin") (contains? (:dialect-index (ods)) d))
+      (l/fail! p (str "custom op '" spelled "' is unknown" tried) loc)
+      :else (l/fail! p (str "Dialect `" d "' not found for custom op '" spelled "' " tried) loc))))
+
 (defn parse-custom-operation
   ";; AsmParser/Parser.cpp: OperationParser::parseCustomOperation from the op's name token: the name resolved, the default
   dialect pushed for its regions, its parser (the registry's, else the format engine's) run on a fresh OperationState, the
@@ -753,6 +770,7 @@
         nm (resolve-op-name p spelled)
         [how f] (op-parser nm)]
     (when-not how
+      (when (= f :unknown) (unknown-op! p spelled nm name-loc))
       (custom-throw p name-loc {:op nm :spelled spelled :why f}))
     (let [state (new-state nm)
           ^ArrayList frames (l/op-frames p)

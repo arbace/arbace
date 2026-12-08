@@ -179,3 +179,19 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
   `state-operands`, `state-operand-types`, `state-attr`, `state-attrs` read the state.
 - `(canonical-text forms flags)`: ML4's canonical print, the ops read custom printed custom, the others generic (`flags` the layer's
   `:ops`); `(section-items forms flags mode)`, mode `:full` or `:canonical`.
+
+**Additions of 2026-12-08, the tracks' requests of 09:12-09:26 (`8fc06947a`).**
+- Verification before the canonical print (AsmPrinter.cpp's verifyOpAndAdjustFlags: an op that fails `verify` prints generic, and all
+  it holds with it): `register-op!` takes `:verify (fn [op] -> nil or the C++ message)`, and `asm/verify-hook` is an atom for a whole
+  section's verifier (`(reset! asm/verify-hook (fn [forms] -> nil or MSG))`, track M's). `(verify-failure forms)` is the first
+  message (the registrations in pre-order, then the hook); `canonical-text` prints the whole section generic when there is one.
+- `parse-optional-assignment-list` allows the empty list `()` (parseCommaSeparatedListUntil's allowEmptyList).
+- `(parse-operand p false)` and every argument read (`parse-argument`, block arguments): a `#N` after the name fails `result number not
+  allowed in argument list` at the `#` (Parser::parseSSAUse).
+- `(parse-float p)`, `(parse-float p type)`: Parser::parseFloatFromLiteral: a float literal, or a hexadecimal integer literal (the
+  float's bits) without a leading minus (`hexadecimal float literal should not have a leading minus`) and at most the type's width
+  (`hexadecimal float constant out of range for type`; `type` a float type's symbol, `f32`, `bf16`, `f80`, ..., nil IEEEdouble's 64:
+  parseFloat(double&)); a decimal integer fails `unexpected decimal integer literal for a floating point value`, with or without type.
+- Source positions as metadata (equality and the .ae unchanged): every op form carries `{:mlir/at N}`, N the section offset of its
+  name token (generic and custom; MLIR's op location), and every SSA symbol the reader makes, uses (`ssa-use`, `parse-operand`),
+  arguments (block arguments, `parse-argument`'s `:ssa`) and results, `{:mlir/at N}` at its token.
