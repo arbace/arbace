@@ -12,6 +12,7 @@
             [arbace.repr.mlir :as r]
             [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.dialects]))
 
@@ -42,10 +43,12 @@
   (str resdir "/" (second (re-find #"cases/(c\d+)\.mlir" case-path))))
 
 (defn result-of
-  "The canonical run of a case (run.sh's mode c): {:rc :out :err}, :rc nil when the record has none."
-  [resdir case-path]
-  (let [b (base-of resdir case-path) rc (slurp-opt (str b ".c.rc"))]
-    {:rc (when rc (str/trim rc)) :out (or (slurp-opt (str b ".c.out")) "") :err (or (slurp-opt (str b ".c.err")) "")}))
+  "A case's run in run.sh's mode `mode` (\"c\" canonical, the default; \"g\" generic): {:rc :out :err}, :rc nil when the
+  record has none."
+  ([resdir case-path] (result-of resdir case-path "c"))
+  ([resdir case-path ^String mode]
+   (let [b (base-of resdir case-path) rc (slurp-opt (str b "." mode ".rc"))]
+     {:rc (when rc (str/trim rc)) :out (or (slurp-opt (str b "." mode ".out")) "") :err (or (slurp-opt (str b "." mode ".err")) "")})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; our print
@@ -58,10 +61,15 @@
   (cond-> {} (contains? flags "no-implicit-module") (assoc :no-implicit-module? true)))
 
 (defn our-print
-  "A case's text printed canonically as mlir-opt prints it (MlirOptMain.cpp's performActions with no pass): {:out TEXT}, or
-  {:custom OP} (an operation in a custom form no port reads: no verdict), {:error {:line :col :msg}} (our reader rejects),
-  {:printer MSG} (our printer throws)."
-  [^String text flags]
+  "A case's text printed as mlir-opt prints it (MlirOptMain.cpp's performActions with no pass), canonically or, `generic?`,
+  as `--mlir-print-op-generic` (P4, DECISION 633-P9): {:out TEXT}, or {:custom OP} (an operation in a custom form no port
+  reads: no verdict), {:error {:line :col :msg}} (our reader rejects), {:printer MSG} (our printer throws). Read and printed
+  with the oracle's registry, Homebrew's (asm/*stock*: no mlir/test/lib; DECISION 633-P10), unless `stock?` is false (the
+  controls' :full-registry: the pin's registry with its test library)."
+  ([^String text flags] (our-print text flags false true))
+  ([^String text flags generic?] (our-print text flags generic? true))
+  ([^String text flags generic? stock?]
+  (binding [asm/*stock* (boolean stock?)]
   (let [rd (try {:forms (first (g/parse-section text))}
                 (catch arbace.lang.ExceptionInfo e
                   (let [d (ex-data e)]
@@ -70,14 +78,14 @@
                           :else {:printer (str "reader: " (or (ex-message e) (str e)))})))
                 (catch Throwable e {:printer (str "reader: " (or (ex-message e) (str e)))}))]
     (if (:forms rd)
-      (try {:out (ap/print-forms (:forms rd) (opts-of flags))}
+      (try {:out (ap/print-forms (:forms rd) (cond-> (opts-of flags) generic? (assoc :generic? true)))}
            (catch Throwable e
              (let [m (or (ex-message e) (str e))]
                ;; MlirOptMain's own rejection (parseSourceFileForTool with -no-implicit-module and several top-level ops)
                (if (.startsWith ^String m "source must contain a single top-level operation")
                  {:error {:line 1 :col 1 :msg m}}
                  {:printer m}))))
-      rd)))
+      rd)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the comparison: byte for byte (DECISION 633-P7)
@@ -103,8 +111,12 @@
           (when-let [[_ lc msg] (re-find #"^.*?:(\d+:\d+): error: (.*)$" ln)] (str lc ": " (trunc msg))))
         (str/split-lines err)))
 
-(defn- first-error [^String err]
-  (or (diag-position err) (some #(when (re-find #"error:" %) (trunc %)) (str/split-lines err)) (trunc (first (str/split-lines (str err "\n")))) ""))
+(defn first-error
+  "mlir-opt's first error for a reason: diag-position's, else the first `error:` line, else the first line."
+  [^String err]
+  (or (diag-position err)
+      (str/replace (or (some #(when (re-find #"error:" %) (trunc %)) (str/split-lines err)) (trunc (first (str/split-lines (str err "\n")))) "")
+                   #"\S*cases/c\d+\.mlir:?" "")))
 
 (def non-failures #{:pass :not-read :expected-error})
 
@@ -155,11 +167,12 @@
 
 (defn- header [self-test? version]
   (str ";; repr/mlir's oracle level, canonical mode (bin/repr-mlir oracle judge --canonical; doc/mlir/ORACLE.md, doc/mlir/OPS-P.md; queue 633\n"
-       ";; track P3): each case of the oracle's bundle (the core tier's 7,507 oracle-able sections and Arbace's samples) printed canonically by\n"
+       ";; tracks P3 and P4): each case of the oracle's bundle (the core tier's 7,507 oracle-able sections and Arbace's samples) printed canonically by\n"
        ";; ML7's printer (arbace.repr.mlir.asmprinter, as mlir-opt with the case's parse flags and no pass) against mlir-opt's own canonical print of\n"
        ";; the same text, byte for byte (no normalisation, DECISION 633-P7): :pass (the same bytes, or both reject); :fail with the first differing\n"
        ";; line, classed in test/mlir/divergences-oracle-canonical.edn; :not-read (an operation in a custom form no port reads: no verdict);\n"
-       ";; :expected-error (mlir-opt rejects a section that expects errors).\n"
+       ";; :expected-error (mlir-opt rejects a section that expects errors). With the oracle's registry: no mlir/test/lib (asm/*stock*, DECISION\n"
+       ";; 633-P10).\n"
        (if self-test?
          ";; SELF-TEST: this is NOT an oracle record. The canonical prints judged are our own (a stub mlir-opt returning ML7's print), made to\n;; exercise the judge and its controls.\n"
          (str ";; mlir-opt: " version " (the record pinned in test/mlir/oracle-pin.edn)\n"))
@@ -210,7 +223,9 @@
             (or (nil? cs) (nil? cr)) (do (println (str "FAIL: control " id ": a case not in the bundle")) (swap! ctrl-fails inc))
             (not (:out (ours cs))) (println (str "control " id ": left (" subject " not printed in this run: " (first (byid subject)) ")"))
             :else
-            (let [p (:out (ours cs))
+            (let [p (if (= kd :full-registry)
+                      (:out (our-print (r/slurp-latin1 (str bundle "/" (:case cs))) (:flags cs) false false))
+                      (:out (ours cs)))
                   p (if (= kd :token) (change-token p token-kind (long (or token 0))) p)
                   res (result-of resdir (:case cr))
                   d (when p (if (= "0" (:rc res)) (first-difference p (:out res)) "the reference was not printed"))]
@@ -219,6 +234,9 @@
                     d (println (str "control " id ": fails as it must (" d ")"))
                     :else (do (println (str "FAIL: control " id ": the comparison passed")) (swap! ctrl-fails inc)))))))
       (let [problems (atom (vec (concat (map #(str "unclassed: " (first %) " " (nth % 2)) (take 40 unclassed))
+                                        (when (> (count unclassed) 40) [(str (count unclassed) " unclassed in all")])
+                                        ;; a reason must not carry the run's path (the Mac's home directory)
+                                        (map #(str "a reason names the run's path: " (first %)) (filter #(re-find #"/cases/c\d+\.mlir" (str (nth % 2))) rows))
                                         (when (pos? @ctrl-fails) [(str @ctrl-fails " controls did not behave")]))))]
         (when record?
           (spit out (str (header self-test? version) "[\n" (apply str (map (fn [[i r w]] (str "[" (q i) " " r " " (q w) "]\n")) (sort-by first rows))) "]\n"))
@@ -238,24 +256,26 @@
 ;; the self-test's stub: our own canonical print in run.sh's layout (never an oracle record)
 
 (defn selftest-main
-  "selftest BUNDLE OUTDIR: cNNNNN.c.{out,err,rc} for every case as a stub mlir-opt returning ML7's canonical print would
-  leave them (a case we do not print: exit 1 and an error line). The generic files (`.g.*`) are arbace.mlir.oracle's."
+  "selftest BUNDLE OUTDIR: cNNNNN.{g,c}.{out,err,rc} for every case as a stub mlir-opt returning ML7's print would leave them,
+  generic (`--mlir-print-op-generic`, mode g) and canonical (mode c); a case we do not print: exit 1 and an error line."
   [[bundle outdir]]
   (let [m (read-manifest bundle) n (atom 0) t0 (System/nanoTime)]
     (doseq [c m
-            :let [o (try (our-print (r/slurp-latin1 (str bundle "/" (:case c))) (:flags c)) (catch Throwable e {:printer (str e)}))
-                  b (base-of outdir (:case c))]]
+            :let [t (r/slurp-latin1 (str bundle "/" (:case c)))
+                  b (base-of outdir (:case c))]
+            [md generic?] [["g" true] ["c" false]]
+            :let [o (try (our-print t (:flags c) generic?) (catch Throwable e {:printer (str e)}))]]
       (if (:out o)
-        (do (swap! n inc)
-            (r/spit-latin1 (str b ".c.out") (:out o)) (r/spit-latin1 (str b ".c.err") "") (r/spit-latin1 (str b ".c.rc") "0\n"))
-        (do (r/spit-latin1 (str b ".c.out") "")
-            (r/spit-latin1 (str b ".c.err") (str "SELFTEST: no canonical print (ours: "
-                                                 (cond (:custom o) (str "custom " (:custom o))
-                                                       (:error o) (str (:line (:error o)) ":" (:col (:error o)) ": " (:msg (:error o)))
-                                                       :else (:printer o))
-                                                 ")\n" (when (:error o) (str "selftest:" (:line (:error o)) ":" (:col (:error o)) ": error: " (:msg (:error o)) "\n"))))
-            (r/spit-latin1 (str b ".c.rc") "1\n"))))
-    (println (format "oracle selftest --canonical (SELF-TEST): %d cases, %d with our canonical print as the stub's output (%.1f s)"
+        (do (when-not generic? (swap! n inc))
+            (r/spit-latin1 (str b "." md ".out") (:out o)) (r/spit-latin1 (str b "." md ".err") "") (r/spit-latin1 (str b "." md ".rc") "0\n"))
+        (do (r/spit-latin1 (str b "." md ".out") "")
+            (r/spit-latin1 (str b "." md ".err") (str "SELFTEST: no print (ours: "
+                                                      (cond (:custom o) (str "custom " (:custom o))
+                                                            (:error o) (str (:line (:error o)) ":" (:col (:error o)) ": " (:msg (:error o)))
+                                                            :else (:printer o))
+                                                      ")\n" (when (:error o) (str "selftest:" (:line (:error o)) ":" (:col (:error o)) ": error: " (:msg (:error o)) "\n"))))
+            (r/spit-latin1 (str b "." md ".rc") "1\n"))))
+    (println (format "oracle selftest (SELF-TEST): %d cases, %d with ML7's prints (generic and canonical) as the stub's output (%.1f s)"
                      (count m) (long @n) (/ (- (System/nanoTime) t0) 1e9)))))
 
 (defn -main [& args]
@@ -263,8 +283,9 @@
     (case verb
       "judge" (judge-main more)
       "selftest" (selftest-main more)
-      ;; print BUNDLE ID: one case's canonical print (by hand)
-      "print" (let [[bundle id] more c (first (filter #(= id (:id %)) (read-manifest bundle))) o (our-print (r/slurp-latin1 (str bundle "/" (:case c))) (:flags c))]
+      ;; print BUNDLE ID [--generic]: one case's print (by hand)
+      "print" (let [[bundle id gen] more c (first (filter #(= id (:id %)) (read-manifest bundle)))
+                    o (our-print (r/slurp-latin1 (str bundle "/" (:case c))) (:flags c) (= gen "--generic"))]
                 (if (:out o) (print (:out o)) (println (pr-str o))) (flush))
-      (do (println "arbace.mlir.oracle-canonical judge BUNDLE RESULTS CLASSES CONTROLS OUT [--self-test] [--record] | selftest BUNDLE OUTDIR | print BUNDLE ID")
+      (do (println "arbace.mlir.oracle-canonical judge BUNDLE RESULTS CLASSES CONTROLS OUT [--self-test] [--record] | selftest BUNDLE OUTDIR | print BUNDLE ID [--generic]")
           (System/exit 2)))))
