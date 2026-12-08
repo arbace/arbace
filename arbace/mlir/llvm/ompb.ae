@@ -1079,7 +1079,10 @@
                                              (cond-> (= loop-type :distribute-for) (conj (alloca! t "p.distupperbound")))
                                              (into [pstride one zero]))
                                  nil))]
-      (init! (if (= loop-type :distribute) ordered-distribute (bit-or (long (sched :static)) (long (sched :unordered)))))
+      ;; the control's broken rule :omp: a distribute's loop unordered static
+      (init! (if (and (= loop-type :distribute) (not (ir/*broken* :omp)))
+               ordered-distribute
+               (bit-or (long (sched :static)) (long (sched :unordered)))))
       (when (and has-dist-schedule? (not= loop-type :distribute)) (init! ordered-distribute))
       (let [lb (load! t plb nil)
             iub (load! t pub nil)
@@ -1921,7 +1924,8 @@
           tid (thread-id! ident)
           const-if (when (and if-cond (= :int (:k if-cond))) if-cond)
           merged-if0? (and const-if (zero? (.signum (biginteger (:n const-if)))))
-          flags (ir/c-int 'i32 (if tied? 1 0))
+          ;; the control's broken rule :omp: a tied task's flag 0 (an untied one's 1)
+          flags (ir/c-int 'i32 (if (not= (boolean tied?) (boolean (ir/*broken* :omp))) 1 0))
           flags (if final (or! (select! final (ir/c-int 'i32 2) (ir/c-int 'i32 0) nil) flags) flags)
           flags (if (or mergeable? merged-if0?) (or! (ir/c-int 'i32 4) flags) flags)
           flags (if event (or! (ir/c-int 'i32 64) flags) flags)
@@ -2037,7 +2041,8 @@
     (binding [l/*fn* outer-fn]
       (cfg/with-ip [(cfg/block-containing outer-fn (:id call)) (:id call)]
         (runtime-call! "__kmpc_fork_teams"
-                       (cond-> [ident (ir/c-int 'i32 (- (count call-args) 2)) (ir/c-global 'ptr (:name @nf))]
+                       ;; the control's broken rule :omp: the shared arguments counted with the thread ids' one
+                       (cond-> [ident (ir/c-int 'i32 (- (count call-args) (if (ir/*broken* :omp) 1 2))) (ir/c-global 'ptr (:name @nf))]
                          shared? (conj (nth call-args 2)))
                        nil)))
     (doseq [v (reverse (conj to-be-deleted call))]
@@ -2171,8 +2176,51 @@
   (when (seq aligned) (orefuse "a simd loop's aligned variables (CreateAlignmentAssumption, O4b)"))
   (when if-cond (orefuse "a simd loop's if clause (createIfVersion, O4b)"))
   (let [pa (when (or (nil? safelen) concurrent?) (parallel-accesses! cli))
-        props (cond-> (if pa [pa] [])
-                true (conj (l/md-tuple [(l/md-string "llvm.loop.vectorize.enable") (l/md-const (ir/c-int 'i1 1))]))
+        ve (l/md-tuple [(l/md-string "llvm.loop.vectorize.enable") (l/md-const (ir/c-int 'i1 1))])
+        ;; the control's broken rule :omp: vectorize.enable before the parallel accesses
+        props (cond-> (cond (nil? pa) [ve] (ir/*broken* :omp) [ve pa] :else [pa ve])
                 (or simdlen safelen) (conj (l/md-tuple [(l/md-string "llvm.loop.vectorize.width")
                                                         (l/md-const (ir/c-int 'i64 (or simdlen safelen)))])))]
     (add-loop-metadata! cli props)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Task reductions' helpers (O4): MLIR's emitTaskReductionInitCall builds them with these
+
+(defn internal-fn!
+  "Function::Create(void(PARAMS), internal, NAME, M) appended to the module (renamed when the name is taken), its arguments
+  named, `fn-attrs` its attributes, an entry block (BasicBlock::Create(ctx, \"entry\", F))."
+  [nm params arg-names fn-attrs]
+  (when (pos? (default-target-as)) (orefuse "a function in another program address space"))
+  (let [nm (unique-function-name! nm)
+        nf (atom {:kind :function :name nm :ret 'void :params params :varargs false :linkage :internal
+                  :fn-attrs (vec fn-attrs) :param-attrs (vec (repeat (count params) [])) :ret-attrs []
+                  :args (vec (for [t params] {:k :local :t t :id (Object.)})) :blocks [] :branches (java.util.IdentityHashMap.)})]
+    (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
+    (doseq [[a n] (map vector (:args @nf) arg-names)] (l/set-name! nf (:id a) n))
+    (cfg/create-block! nf "entry" nil)
+    nf))
+
+(defn named-struct-type!
+  "StructType::getTypeByName(ctx, NAME), else StructType::create(ctx, BODY, NAME)."
+  [nm body]
+  (let [sym (symbol (str "%" nm))]
+    (when-not (contains? @ir/*named-types* sym)
+      (swap! ir/*named-types* #(-> % (assoc sym {:body (vec body) :packed false}) (update :order (fnil conj []) sym))))
+    sym))
+
+(defn struct-gep-ib!
+  "IRBuilder::CreateStructGEP(Ty, Ptr, k): getelementptr inbounds nuw Ty, Ptr, i32 0, i32 k."
+  [st p k nm]
+  (l/emit! {:t 'ptr :name nm
+            :form (fn [w] (list 'getelementptr :inbounds :nuw st (l/tv w p) (l/tv w (ir/c-int 'i32 0)) (l/tv w (ir/c-int 'i32 k))))}))
+
+(defn inbounds-gep2!
+  "IRBuilder::CreateInBoundsGEP(Ty, Ptr, {i32 a, i32 b}, Name) of a non-constant pointer."
+  [t p a b nm]
+  (l/emit! {:t 'ptr :name nm
+            :form (fn [w] (list 'getelementptr :inbounds t (l/tv w p) (l/tv w (ir/c-int 'i32 a)) (l/tv w (ir/c-int 'i32 b))))}))
+
+(defn ident-here!
+  "getOrCreateSrcLocStr(Loc) and getOrCreateIdent at the builder: the ident."
+  []
+  (ident! (srcloc!) 0 0))

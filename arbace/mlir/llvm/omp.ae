@@ -420,11 +420,12 @@
   [ri]
   (inline-cleanup! (mapv #(region-n % 4) (:decls ri)) @(:priv ri) "omp.reduction.cleanup" true))
 
-(defn- check-reduction-mod!
-  "The reduction clause's task modifier: emitTaskReductionInitCall's task reduction scope (O4)."
+(defn- task-reduction-mod?
+  "isTaskReductionMod: the reduction clause's task modifier with reductions (emitTaskReductionInitCall's scope)."
   [f ri]
-  (when (and (seq (:vars ri)) (= "task" (some-> (l/attr f :reduction_mod) l/enum-str)))
-    (ompb/orefuse "the task reduction modifier (__kmpc_taskred_modifier_init, O4)")))
+  (and (seq (:vars ri)) (= "task" (some-> (l/attr f :reduction_mod) l/enum-str))))
+
+(declare task-reduction-init-call! task-reduction-modifier-fini!)
 
 (defn- create-reductions-and-cleanup!
   "createReductionsAndCleanup: an unreachable at the builder as createReductions' point, then (not teams) the barrier of a
@@ -473,7 +474,7 @@
         _ (check-parallel! f s)
         info (private-vars-info f (:private_vars s) 0)
         ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
-        _ (check-reduction-mod! f ri)
+        task-mod? (task-reduction-mod? f ri)
         cancellable? (construct-cancellable? f)
         region (first (l/op-regions f))
         if-cond (when-let [c (first (:if_expr s))] (l/value-of c))
@@ -489,12 +490,15 @@
                      (init-private-vars! info)
                      (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
                      (init-reduction-vars! ri ab)
+                     (when task-mod?
+                       (task-reduction-init-call! (:decls ri) @(:priv ri) "__omp_taskred_mod_" alloca-ip true false))
                      (let [[cont _] (binding [*alloc-stack* (conj *alloc-stack* {:ip alloca-ip :dealloc dealloc})]
                                       (convert-omp-op-regions! region "omp.par.region" false))]
                        ;; the reductions at the continuation's terminator, an unreachable their point
                        (when (seq (:vars ri))
                          (let [infos (reduction-infos ri)]
                            (cfg/restore-ip! [cont (cfg/term-id cont)])
+                           (when task-mod? (task-reduction-modifier-fini! false))
                            (let [tmp (cfg/emit-unreachable!)]
                              (cfg/restore-ip! [cont (:id tmp)])
                              (let [after (ompb/create-reductions! alloca-ip infos (:byref ri) false)]
@@ -578,7 +582,8 @@
                              step (sext-or-trunc! step t)
                              start (ompb/load! t pre nil)
                              m (ompb/bin! 'mul iv step nil [])]
-                         (ompb/store! (ompb/bin! 'add start m nil []) tmp))
+                         ;; the control's broken rule :omp: the start and the product exchanged
+                         (ompb/store! (if (ir/*broken* :omp) (ompb/bin! 'add m start nil []) (ompb/bin! 'add start m nil [])) tmp))
       (ir/fp-type? t) (let [step (sext-or-trunc! step (:t iv))
                                m (ompb/bin! 'mul iv step nil [])
                                start (ompb/load! t pre nil)
@@ -664,7 +669,8 @@
         _ (init-private-vars! info)
         _ (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
         _ (init-reduction-vars! ri (first alloca-ip))
-        _ (check-reduction-mod! f ri)
+        task-mod? (task-reduction-mod? f ri)
+        _ (when task-mod? (task-reduction-init-call! (:decls ri) @(:priv ri) "__omp_taskred_mod_" alloca-ip true true))
         ordered? (some? (l/attr f :ordered))
         mod (some-> (l/attr f :schedule_mod) l/enum-str)
         simd? (l/flag? f :schedule_simd)
@@ -688,6 +694,7 @@
         (finalize-linear-vars! lp (or (ompb/last-iter) (fail "`lastiter` in CanonicalLoopInfo is nullptr")))
         (cfg/restore-ip! old)))
     (ompb/pop-fini!)
+    (when task-mod? (task-reduction-modifier-fini! true))
     (create-reductions-and-cleanup! ri alloca-ip (l/flag? f :nowait))
     (cleanup-private-vars! info)))
 
@@ -833,10 +840,12 @@
                         (doseq [[a b] (map vector outer-args (region-entry-args sr))] (l/map-value! b (l/value-of a)))
                         (convert-omp-op-regions! sr "omp.section.region" false)))))]
     (when (seq gens)
-      (check-reduction-mod! f ri)
+      (when (task-reduction-mod? f ri)
+        (task-reduction-init-call! (:decls ri) @(:priv ri) "__omp_taskred_mod_" alloca-ip true true))
       (let [[aip _] (find-alloc-insert-points!)
             after (ompb/create-sections! aip gens no-fini (construct-cancellable? f) (l/flag? f :nowait))]
         (cfg/restore-ip! after)
+        (when (task-reduction-mod? f ri) (task-reduction-modifier-fini! true))
         (create-reductions-and-cleanup! ri aip (l/flag? f :nowait))))))
 
 (defn- atomic-ordering
@@ -962,6 +971,100 @@
            (let [lv (l/value-of v)]
              {:kind (or (depend-kinds (l/enum-str k)) (fail (str "the depend kind " (pr-str k)))) :t (:t lv) :v lv})))))
 
+(defn- taskred-decls
+  "collectAndValidateTaskloopRedDecls: the clause's omp.declare_reduction ops, a non-byref scalar's shape (one initializer
+  argument, no cleanup region, a combiner)."
+  [f syms-key clause op-name]
+  (let [syms (let [a (l/resolve-alias (l/attr f syms-key))] (if (sequential? a) a []))]
+    (vec (for [sym syms]
+           (let [d (lookup-symbol "omp.declare_reduction" (sym-name sym))]
+             (when-not (= 1 (count (l/mlir-block-args (first (l/region-blocks (region-n d 1))))))
+               (ompb/orefuse (str clause " with two-argument initializer in " op-name)))
+             (when (has-region? d 4) (ompb/orefuse (str clause " with cleanup region in " op-name)))
+             (when-not (has-region? d 2) (fail (str clause " declare_reduction is missing a combiner region")))
+             d)))))
+
+(defn- taskred-init-fn!
+  "emitTaskReductionInitFn: BASE.red.init(ptr %priv, ptr %orig), norecurse: the mold the original (loaded as omp.orig unless a
+  pointer), the initializer inlined (omp.taskred.init), what it yields stored to %priv."
+  [d base]
+  (let [nf (ompb/internal-fn! (str base ".red.init") '[ptr ptr] ["priv" "orig"] [:norecurse])
+        [priv orig] (:args @nf)
+        region (region-n d 1)]
+    (binding [l/*fn* nf l/*insert* (first (:blocks @nf)) l/*insert-before* nil l/*cur-loc* nil *alloc-stack* []]
+      (with-isolated-values
+        (let [[[mold mt]] (l/mlir-block-args (first (l/region-blocks region)))
+              ov (if (ir/ptr-type? (l/ltype mt)) orig (ompb/load! (l/ltype mt) orig "omp.orig"))]
+          (l/map-value! mold ov)
+          (let [ys (inline-convert-regions! region "omp.taskred.init")]
+            (when-not (= 1 (count ys)) (fail "expected one value yielded from reduction initializer"))
+            (ompb/store! (first ys) priv)
+            (cfg/emit-ret-void!)))))
+    nf))
+
+(defn- taskred-comb-fn!
+  "emitTaskReductionCombFn: BASE.red.comb(ptr %lhs, ptr %rhs), norecurse: both loaded (omp.lhs, omp.rhs), the combiner inlined
+  (omp.taskred.comb), what it yields stored to %lhs."
+  [d base]
+  (let [nf (ompb/internal-fn! (str base ".red.comb") '[ptr ptr] ["lhs" "rhs"] [:norecurse])
+        [lhs rhs] (:args @nf)
+        region (region-n d 2)
+        t (decl-type d)]
+    (binding [l/*fn* nf l/*insert* (first (:blocks @nf)) l/*insert-before* nil l/*cur-loc* nil *alloc-stack* []]
+      (with-isolated-values
+        (let [[[a] [b]] (l/mlir-block-args (first (l/region-blocks region)))
+              lv (ompb/load! t lhs "omp.lhs")
+              rv (ompb/load! t rhs "omp.rhs")]
+          (l/map-value! a lv)
+          (l/map-value! b rv)
+          (let [ys (inline-convert-regions! region "omp.taskred.comb")]
+            (when-not (= 1 (count ys)) (fail "expected one value yielded from reduction combiner"))
+            (ompb/store! (first ys) lhs)
+            (cfg/emit-ret-void!)))))
+    nf))
+
+(defn- task-reduction-init-call!
+  "emitTaskReductionInitCall: the kmp_taskred_input_t array .taskred.input at the alloca point, each entry (.taskred.elem) its
+  shared and original pointer, size, init and combiner functions (PREFIX + the decl's name), a null fini and flags 0; then
+  __kmpc_taskred_init(gtid, n, array) or (`modifier?`) __kmpc_taskred_modifier_init(ident, gtid, is_ws, n, array), named
+  .taskred.desc."
+  [decls origs prefix alloca-ip modifier? ws?]
+  (let [size-t (symbol (str "i" (ir/size-in-bits 'ptr)))
+        redt (ompb/named-struct-type! "kmp_taskred_input_t" ['ptr 'ptr size-t 'ptr 'ptr 'ptr 'i32])
+        n (count decls)
+        arrt (list 'array n redt)
+        arr (cfg/with-guard (cfg/restore-ip! alloca-ip) (ompb/alloca! arrt ".taskred.input"))]
+    (doseq [[i d] (map-indexed vector decls)]
+      (let [orig (nth origs i)
+            ;; a pointer of another address space cast to the generic one
+            orig (if (and (ir/ptr-type? (:t orig)) (pos? (long (ir/ptr-as (:t orig))))) (l/cast! 'addrspacecast orig 'ptr) orig)
+            et (decl-type d)
+            base (str prefix (l/attr d :sym_name))
+            init-fn (taskred-init-fn! d base)
+            comb-fn (taskred-comb-fn! d base)
+            elem (ompb/inbounds-gep2! arrt arr 0 i ".taskred.elem")
+            field! (fn [k v] (ompb/store! v (ompb/struct-gep-ib! redt elem k nil)))]
+        (field! 0 orig)
+        (field! 1 orig)
+        (field! 2 (ir/c-int size-t (ir/alloc-size et)))
+        (field! 3 (ir/c-global 'ptr (:name @init-fn)))
+        (field! 4 (ir/c-null 'ptr))
+        (field! 5 (ir/c-global 'ptr (:name @comb-fn)))
+        ;; the control's broken rule :omp: the entry's flags 1
+        (field! 6 (ir/c-int 'i32 (if (ir/*broken* :omp) 1 0)))))
+    (let [ident (ompb/ident-here!)
+          gtid (ompb/thread-id! ident)]
+      (if modifier?
+        (ompb/runtime-call! "__kmpc_taskred_modifier_init" [ident gtid (ir/c-int 'i32 (if ws? 1 0)) (ir/c-int 'i32 n) arr] ".taskred.desc")
+        (ompb/runtime-call! "__kmpc_taskred_init" [gtid (ir/c-int 'i32 n) arr] ".taskred.desc")))))
+
+(defn- task-reduction-modifier-fini!
+  "emitTaskReductionModifierFini: __kmpc_task_reduction_modifier_fini(ident, gtid, is_ws) at the builder."
+  [ws?]
+  (let [ident (ompb/ident-here!)
+        gtid (ompb/thread-id! ident)]
+    (ompb/runtime-call! "__kmpc_task_reduction_modifier_fini" [ident gtid (ir/c-int 'i32 (if ws? 1 0))] nil)))
+
 (defn- convert-task!
   "convertOmpTaskOp: the private variables that read their mold allocated in a heap context struct (omp.task.context_ptr),
   initialized in omp.private.init and copied in omp.private.copy before omp.task.start; createTask with the body (the other
@@ -974,7 +1077,6 @@
         _ (when (some true? (bool-array (l/attr f :in_reduction_byref))) (todo! f "in_reduction with byref modifier"))
         _ (when (seq (:affinity_vars s)) (ompb/orefuse "omp.task's affinity clause (__kmpc_omp_reg_task_with_affinity, O4b)"))
         _ (when (or (seq (:iterated s)) (seq (:depend_iterated s))) (ompb/orefuse "omp.task's iterated dependences (O4b)"))
-        _ (when (seq (:in_reduction_vars s)) (ompb/orefuse "omp.task's in_reduction (__kmpc_task_reduction_get_th_data, O4b)"))
         fnrec l/*fn*
         region (first (l/op-regions f))
         info (private-vars-info f (:private_vars s) (count (:in_reduction_vars s)))
@@ -985,6 +1087,8 @@
                         k (count (:in_reduction_vars s))]
                     (mapv #(l/ltype (second (nth as (+ k %)))) (range n)))
         [alloca-ip dealloc] (find-alloc-insert-points!)
+        in-red-decls (taskred-decls f :in_reduction_syms "in_reduction" "omp.task")
+        in-red-origs (mapv l/value-of (:in_reduction_vars s))
         _ (when l/*insert-before* (fail "convertOmpTaskOp: the builder not at its block's end"))
         start (cfg/create-block! fnrec "omp.task.start" nil)
         br (cfg/emit-br! start true)
@@ -1026,6 +1130,18 @@
                                (let [v (nth @llvm i)
                                      v (if (ir/ptr-type? (nth arg-types i)) v (ompb/load! (nth arg-types i) v nil))]
                                  (l/map-value! (nth (:args info) i) v)))
+                             ;; in_reduction: the executing thread's private copy, __kmpc_task_reduction_get_th_data
+                             (when (seq in-red-decls)
+                               (let [ident (ompb/ident-here!)
+                                     gtid (ompb/thread-id! ident)
+                                     args (region-entry-args region)]
+                                 (doseq [[i o] (map-indexed vector in-red-origs)]
+                                   (let [o (if (and (ir/ptr-type? (:t o)) (pos? (long (ir/ptr-as (:t o))))) (l/cast! 'addrspacecast o 'ptr) o)
+                                         priv (ompb/runtime-call! "__kmpc_task_reduction_get_th_data" [gtid (ir/c-null 'ptr) o]
+                                                                  "omp.inred.priv")
+                                         at (l/ltype (second (nth (l/mlir-block-args (first (l/region-blocks region))) i)))
+                                         priv (if (and (ir/ptr-type? at) (pos? (long (ir/ptr-as at)))) (l/cast! 'addrspacecast priv at) priv)]
+                                     (l/map-value! (nth args i) priv)))))
                              (let [[cont _] (convert-omp-op-regions! region "omp.task.region" false)]
                                (cfg/restore-ip! [cont (cfg/term-id cont)])
                                (cleanup-private-vars! (assoc info :llvm llvm))
@@ -1042,15 +1158,20 @@
           (cfg/restore-ip! after))))))
 
 (defn- convert-taskgroup!
-  "convertOmpTaskgroupOp: createTaskgroup with the region converted as omp.taskgroup.region (task_reduction refused)."
+  "convertOmpTaskgroupOp: createTaskgroup with the body: the task_reduction descriptor and __kmpc_taskred_init
+  (emitTaskReductionInitCall), the block arguments the originals, the region converted as omp.taskgroup.region."
   [f]
   (let [s (segs f)
         _ (check-allocate! f s)
         _ (when (some true? (bool-array (l/attr f :task_reduction_byref))) (todo! f "task_reduction with byref modifier"))
-        _ (when (seq (:task_reduction_vars s)) (ompb/orefuse "omp.taskgroup's task_reduction (__kmpc_taskred_init, O4b)"))
+        decls (taskred-decls f :task_reduction_syms "task_reduction" "omp.taskgroup")
         region (first (l/op-regions f))
-        body-gen (fn [_ code-ip _]
+        body-gen (fn [alloca-ip code-ip _]
                    (cfg/restore-ip! code-ip)
+                   (when (seq decls)
+                     (task-reduction-init-call! decls (mapv l/value-of (:task_reduction_vars s)) "__omp_taskred_" alloca-ip false false))
+                   (doseq [[a v] (map vector (region-entry-args region) (:task_reduction_vars s))]
+                     (l/map-value! a (l/value-of v)))
                    (convert-omp-op-regions! region "omp.taskgroup.region" false))
         [alloca-ip dealloc] (find-alloc-insert-points!)]
     (cfg/restore-ip! (ompb/create-taskgroup! alloca-ip dealloc body-gen))))
