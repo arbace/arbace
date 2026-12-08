@@ -12,6 +12,11 @@
 
 (declare type-str attr-str loc-str)
 
+(def ^:dynamic *skip-regions*
+  "OpPrintingFlags::skipRegions (mlir-opt's --mlir-print-skip-regions): OperationPrinter::printRegion prints `{...}` for a
+  region (asm's print-region and its generic print consult it; bound by arbace.repr.mlir.asmprinter)."
+  false)
+
 (def ^:dynamic *mlir-opt*
   "True while arbace.repr.mlir.asmprinter prints mlir-opt's output (ML7): a printer that keeps a written form for the read
   level's round trip (E2's DECISION E2-3, linalg.map's and linalg.reduce's short form only for a built body) prints as the
@@ -174,6 +179,33 @@
   "A location's text inside `loc(...)` (the hook's kind :loc, x the location form)."
   ^String [x] (if-let [h *print-hook*] (h :loc x loc-str*) (loc-str* x)))
 
+(def ^:dynamic *pretty-debuginfo*
+  "OpPrintingFlags::enableDebugInfo(prettyForm) (mlir-opt's -mlir-pretty-debuginfo): an op's or a block argument's location
+  printed by printLocationInternal's pretty form, without `loc(...)` (bound by arbace.repr.mlir.asmprinter)."
+  false)
+
+(defn- pretty-loc-str
+  ;; AsmPrinter.cpp: printLocationInternal(loc, /*pretty=*/true, isTopLevel): a nested location by its alias when it has one
+  ^String [x top?]
+  (let [nested (fn [y] (or (when-let [h *print-hook*] (h :alias y nil)) (pretty-loc-str y false)))]
+    (if (= x 'unknown-loc)
+      "[unknown]"
+      (case (first x)
+        file-loc (let [[_ f ln c el ec] x]
+                   (str f ":" ln (when (> (count x) 3) (str ":" c)) (when (> (count x) 4) (str " to " (when el el) ":" ec))))
+        name-loc (str (quoted (second x)) (when (> (count x) 2) (str "(" (nested (nth x 2)) ")")))
+        callsite-loc (let [callee (second x) caller (nth x 2)]
+                       (str (nested callee)
+                            (if (and (seq? callee) (= 'name-loc (first callee)) (seq? caller) (= 'file-loc (first caller)) (<= (count caller) 4))
+                              " at " "\n at ")
+                            (nested caller)))
+        fused-loc (str (when (> (count x) 2) (str "<" (attr-str (nth x 2)) ">")) "[" (join ", " (map nested (second x))) "]")
+        (attr-str x)))))
+
+(defn loc-suffix
+  "printOptionalLocationSpecifier's text after an op or a block argument: ` loc(...)`, or the pretty form."
+  ^String [x] (if *pretty-debuginfo* (str " " (pretty-loc-str x true)) (str " loc(" (loc-str x) ")")))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; operations and the top level: items [depth text]
 
@@ -186,7 +218,7 @@
 (defn- label-str* ^String [[_ n args]]
   (str (block-ref n)
        (when (seq args)
-         (str "(" (join ", " (map (fn [[v t lc]] (str (ssa-str v) ": " (type-str t) (when lc (str " loc(" (loc-str lc) ")")))) args)) ")"))
+         (str "(" (join ", " (map (fn [[v t lc]] (str (ssa-str v) ": " (type-str t) (when lc (loc-suffix lc)))) args)) ")"))
        ":"))
 
 (defn label-str ^String [blk] (if-let [h *print-hook*] (h :label blk label-str*) (label-str* blk)))
@@ -194,7 +226,7 @@
 (defn tail-str ^String [{:keys [attrs type loc]}]
   (str (when (seq attrs) (str " " (dict-str attrs)))
        " : " (type-str type)
-       (when loc (str " loc(" (loc-str loc) ")"))))
+       (when loc (loc-suffix loc))))
 
 (defn head-str ^String [[_ results nm operands] {:keys [succ props] :as o}]
   (str (when (seq results) (str (join ", " (map ssa-str results)) " = "))

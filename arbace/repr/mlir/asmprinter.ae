@@ -542,10 +542,28 @@
                         :else (str "  // " (count ps) " preds: " (str/join ", " (map #(str "^" (name %)) (sort-by order ps)))))))))
       (apply list 'region new-blocks))))
 
+(defn- shadow-region-args!
+  "SSANameState::shadowRegionArgs, called by an op's custom printer (OpAsmPrinter::shadowRegionArgs): the entry block's
+  arguments of a region take the names of the values given (printValueID with its result number, without the `%`), after
+  the numbering (the %argN counters already spent). The op's hook: register-op!'s :shadow-region-args, (fn [op] ->
+  [[region-index [operand-as-written-or-nil ...]] ...])."
+  [st op resolve]
+  (when-let [f (when-not (or (:generic? st) (contains? *broken* :result-names) (nil? (asm/op-printer (op-name op))))
+                 (get (.get ^java.util.Map asm/op-registry (op-name op)) :shadow-region-args))]
+    (doseq [[ri vs] (f op)
+            :let [blk (second (nth (op-regions op) ri nil))]
+            :when (seq? blk)
+            [i v] (map-indexed vector vs)
+            :when (and v (< (long i) (count (nth blk 2))))]
+      (let [bid (id-of (:blocks st) blk)]
+        (.put ^HashMap (:ids st) [:a bid i] :named)
+        (.put ^HashMap (:names st) [:a bid i] (subs (name (resolve v)) 1))))))
+
 (defn- rename-op [st op scopes bnames comments]
   (let [o (op-opts op)
         resolve (fn [s] (let [[base k] (use-key s)]
                           (if-let [t (some #(.get ^HashMap % [base k]) scopes)] (symbol t) s)))
+        _ (shadow-region-args! st op resolve)
         o (cond-> o
             (contains? o :succ) (update :succ (fn [ss] (mapv #(or (.get ^HashMap bnames %) %) ss)))
             (contains? o :regions) (update :regions (fn [rs] (mapv #(rename-region st % scopes comments) rs))))]
@@ -901,6 +919,76 @@
         (and (seq? x) (= 'float (first x)) (= 'f64 (nth x 2 nil)) (not (.startsWith (str (second x)) "0x"))) (str (second x))
         :else (pr/attr-str x)))
 
+(defn- resource-handle
+  "An attribute's resource handle [dialect key] (printResourceHandle's): builtin's dense_resource, the test dialect's
+  e1di64_elements (TestDialectResourceBlobHandle), written or opaque."
+  [x]
+  (when (seq? x)
+    (case (first x)
+      dense-resource ["builtin" (let [k (second x)] (if (keyword? k) (name k) (str k)))]
+      opaque-attr (when (= "test" (str (second x)))
+                    (when-let [[_ k] (re-matches #"e1di64_elements<\s*([^>\s]+)\s*>" (str (nth x 2)))] ["test" k]))
+      dialect-attr (when (and (= "test" (str (second x))) (= "e1di64_elements" (str (nth x 2))))
+                     (let [m (nth x 3 nil) v (when (map? m) (first (vals m)))] (when v ["test" (if (keyword? v) (name v) (str v))])))
+      nil)))
+
+(defn- record-resource!
+  "AsmState's dialect resources: a handle the print reaches, in the order it is first printed."
+  [^java.util.Map ps x]
+  (when-let [h (resource-handle x)]
+    (when-let [^java.util.LinkedHashSet s (.get ps :resources)] (.add s h))))
+
+(defn- blob-text
+  "A blob resource's value as ResourceBuilder::buildBlob prints it: \"0x\", its alignment and its data in upper-case hex."
+  ^String [^String v]
+  (str "\"0x" (.toUpperCase (subs v 2)) "\""))
+
+(defn- resource-value-text
+  "FallbackAsmResourceMap's entry: a blob (a hex string \"0x...\"), a bool, or a string (printEscapedString)."
+  ^String [v]
+  (cond (boolean? v) (str v)
+        (and (string? v) (re-matches #"0x[0-9a-fA-F]*" v)) (blob-text v)
+        :else (pr/quoted (str v))))
+
+(defn- file-metadata-text
+  "OperationPrinter::printFileMetadataDictionary and printResourceFileMetadata: the referenced dialect resources that have
+  data (`{-# dialect_resources: ... #-}`), then every external resource kept (FallbackAsmResourceMap), each entry dropped
+  when its text is longer than `limit` (--mlir-elide-resource-strings-if-larger; 0: none, the block still opened)."
+  ^String [metadata referenced limit]
+  (let [section (fn [k] (some (fn [[kk v]] (when (= (name kk) k) v)) (second metadata)))
+        data (into {} (for [[d entries] (section "dialect_resources")] [(name d) (into {} (map (fn [[k v]] [(str k) v])) entries)]))
+        dialect-order (distinct (map first referenced))
+        providers-d (for [d (concat (filter #{"builtin"} dialect-order) (remove #{"builtin"} dialect-order))]
+                      [d (for [[dd k] referenced :when (= dd d) :let [v (get-in data [d k])] :when v] [k (blob-text v)])])
+        providers-e (for [[nm entries] (section "external_resources")] [(name nm) (for [[k v] entries] [(str k) (resource-value-text v)])])
+        sb (StringBuilder.)
+        saw (volatile! false)
+        open! (fn [] (when-not @saw (vreset! saw true) (.append sb "\n{-#\n")))
+        emit (fn [dict-name providers need-resource-comma]
+               (let [had-resource (volatile! false) need-entry-comma (volatile! false)]
+                 (doseq [[nm entries] providers]
+                   (let [had-entry (volatile! false)]
+                     (doseq [[k text] entries]
+                       (open!)
+                       (when-not (and limit (or (zero? (long limit)) (> (count text) (long limit))))
+                         (when-not @had-resource
+                           (vreset! had-resource true)
+                           (when need-resource-comma (.append sb ",\n"))
+                           (.append sb (str "  " dict-name "_resources: {\n")))
+                         (if-not @had-entry
+                           (do (vreset! had-entry true)
+                               (when @need-entry-comma (.append sb ",\n"))
+                               (.append sb (str "    " nm ": {\n")))
+                           (.append sb ",\n"))
+                         (.append sb (str "      " (pr/keyword-or-string k) ": " text))))
+                     (when @had-entry (vreset! need-entry-comma true) (.append sb "\n    }"))))
+                 (when @had-resource (.append sb "\n  }"))
+                 @had-resource))]
+    (let [had (emit "dialect" providers-d false)]
+      (emit "external" providers-e had))
+    (when @saw (.append sb "\n#-}\n"))
+    (.toString sb)))
+
 (defn- print-hook
   "The canonical print's hook: aliases (AliasState::getAlias), the built maps, ArrayAttr's elements printed with type
   elision May, distinct ids renumbered in print order (DistinctState), and the labels' comments."
@@ -918,8 +1006,9 @@
                 (do (.put ps :skip nil) (print x))
                 (let [a (.get aliases [:type x])]
                   (if (and a (.contains ^HashSet (.get ps :printed-types) (:text a))) (:text a) (print x))))
-        :attr (if-let [a (when-not (or (= [kind x] (.get ps :skip)) (and pr/*bare* (seq? x) (#{'affine-map 'affine-set} (first x))))
-                           (.get aliases [:attr x]))]
+        :attr (if-let [a (do (record-resource! ps x)
+                             (when-not (or (= [kind x] (.get ps :skip)) (and pr/*bare* (seq? x) (#{'affine-map 'affine-set} (first x))))
+                           (.get aliases [:attr x])))]
                 (:text a)
                 (do (when (= [kind x] (.get ps :skip)) (.put ps :skip nil))
                     (cond
@@ -968,7 +1057,8 @@
                                               (= kind :alias) (do (visit! as (if (type-form? x) :type :attr) x false) "#_")
                                               :else (do (visit! as kind x false) (binding [*nested* true] (print x)))))
                       af/*built-print* built-expr-printer
-                      pr/*mlir-opt* true]
+                      pr/*mlir-opt* true
+                      pr/*skip-regions* (boolean (:skip-regions? opts))]
               (asm/section-items [top] flags :canonical)))
         aliases (if (or (:local-scope? opts) (contains? *broken* :alias-hoisting)) [] (initialize-aliases as))
         ps (HashMap.)]
@@ -977,9 +1067,12 @@
     (.put ps :printed-types (HashSet.))
     (.put ps :distinct (HashMap.))
     (.put ps :elide (:elide-elements opts))
+    (.put ps :resources (java.util.LinkedHashSet.))
     (binding [pr/*print-hook* (print-hook ps)
               af/*built-print* built-expr-printer
-              pr/*mlir-opt* true]
+              pr/*mlir-opt* true
+              pr/*skip-regions* (boolean (:skip-regions? opts))
+              pr/*pretty-debuginfo* (boolean (:pretty-debuginfo? opts))]
       (let [sb (StringBuilder.)
             print-aliases (fn [deferred?]
                             (doseq [a aliases :when (= (boolean (:defer a)) deferred?)]
@@ -996,6 +1089,8 @@
         (.append sb (items-text (asm/section-items [top] flags :canonical)))
         (.append sb "\n")
         (print-aliases true)
+        (when-let [md (:file-metadata opts)]
+          (.append sb (file-metadata-text md (vec (.get ps :resources)) (:resource-limit opts))))
         (.toString sb)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1018,6 +1113,7 @@
     (if (:error rd)
       rd
       (let [forms (resolve-aliases (:forms rd))
+            opts (if-let [md (first (filter #(and (seq? %) (= 'file-metadata (first %))) forms))] (assoc opts :file-metadata md) opts)
             top (module-of forms (not (:no-implicit-module? opts)))
             implicit? (and top (not (some #(identical? top %) forms)))]
         (if (nil? top)
@@ -1035,7 +1131,9 @@
    "-no-implicit-module" :no-implicit-module? "--no-implicit-module" :no-implicit-module?
    "-mlir-print-debuginfo" :debuginfo? "--mlir-print-debuginfo" :debuginfo?
    ;; the pass manager's: with no pass named, nothing to verify after
-   "-verify-each" :verify-each "--verify-each" :verify-each})
+   "-verify-each" :verify-each "--verify-each" :verify-each
+   "-mlir-print-skip-regions" :skip-regions? "--mlir-print-skip-regions" :skip-regions?
+   "-mlir-pretty-debuginfo" :pretty-debuginfo? "--mlir-pretty-debuginfo" :pretty-debuginfo?})
 
 (defn parse-args
   "mlir-opt's command line, the options the parse-and-print RUN lines use: {:opts :input :output} or {:refused OPTION}."
@@ -1048,6 +1146,8 @@
           (contains? accepted-flags a) (recur (next as) (assoc opts (accepted-flags a) true) input output)
           (re-matches #"--?split-input-file=.*" a) (let [v (subs a (inc (.indexOf a "=")))]
                                                      (recur (next as) (assoc opts :split true :marker (if (and (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v)) input output))
+          (re-matches #"--?mlir-elide-resource-strings-if-larger=[0-9]+" a)
+          (recur (next as) (assoc opts :resource-limit (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
           (re-matches #"--?mlir-elide-elementsattrs-if-larger=[0-9]+" a)
           (recur (next as) (assoc opts :elide-elements (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
           (= a "-o") (recur (nnext as) opts input (second as))

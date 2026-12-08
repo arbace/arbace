@@ -1019,7 +1019,7 @@
     (print-string q (str "(" (apply str (interpose ", " (map pr/ssa-str operands))) " : " (types-str types) ")"))))
 
 (defn print-optional-location-specifier ";; OpAsmPrinter::printOptionalLocationSpecifier: ` loc(...)`." [q loc]
-  (when loc (print-string q (str " loc(" (pr/loc-str loc) ")"))))
+  (when loc (print-string q (pr/loc-suffix loc))))
 
 (defn print-region-argument
   ";; IR/AsmPrinter.cpp: OperationPrinter::printRegionArgument(arg, argAttrs, omitType): `%a: T {attrs} loc(..)`."
@@ -1059,13 +1059,15 @@
   ([q r print-entry-block-args] (print-region q r print-entry-block-args true false))
   ([q r print-entry-block-args print-block-terminators] (print-region q r print-entry-block-args print-block-terminators false))
   ([q r print-entry-block-args print-block-terminators print-empty-block]
+   (if pr/*skip-regions*
+     (print-string q "{...}")
    (let [^objects f (q-frame q) depth (long (aget f 1)) dd (q-dd q)]
      (print-string q "{")
      (flush-item! q depth)
      (.add dd (default-dialect-of (op-name (aget f 0))))
      (print-blocks q r depth print-entry-block-args print-block-terminators print-empty-block)
      (.remove dd (int (dec (.size dd))))
-     (print-string q "}"))))
+     (print-string q "}")))))
 
 (defn op-printer "The printer of the op `nm`: the registry's, else the format engine's, else nil (generic)." [^String nm]
   (let [entry (.get op-registry nm)
@@ -1105,8 +1107,13 @@
 
 (defn- print-generic [q op ^long depth]
   (let [o (op-opts op) rs (:regions o) dd (q-dd q)]
-    (if (nil? rs)
+    (cond
+      (nil? rs)
       (.add (q-items q) [depth (str (pr/head-str op o) (pr/tail-str o))])
+      ;; --mlir-print-skip-regions: printGenericOp's regions each printRegion's `{...}`
+      pr/*skip-regions*
+      (.add (q-items q) [depth (str (pr/head-str op o) " (" (apply str (interpose ", " (repeat (count rs) "{...}"))) ")" (pr/tail-str o))])
+      :else
       (do (.add (q-items q) [depth (str (pr/head-str op o) " ({")])
           (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
           (.add dd "")
@@ -1137,7 +1144,7 @@
            (print-string q (results-prefix op))
            (print-string q (short-name nm (.get dd (dec (.size dd)))))
            (printer q op)
-           (when-let [lc (op-loc op)] (print-string q (str " loc(" (pr/loc-str lc) ")")))
+           (when-let [lc (op-loc op)] (print-string q (pr/loc-suffix lc)))
            (flush-item! q depth)
            (.remove (q-frames q) (int (dec (.size (q-frames q))))))
       (print-generic q op depth))))
@@ -1179,7 +1186,7 @@
         (print-string q (results-prefix op))
         (print-string q (short-name nm (.get dd (dec (.size dd)))))
         (printer q op)
-        (when-let [lc (op-loc op)] (print-string q (str " loc(" (pr/loc-str lc) ")")))
+        (when-let [lc (op-loc op)] (print-string q (pr/loc-suffix lc)))
         (.remove (q-frames q) (int (dec (.size (q-frames q))))))
       (let [o (op-opts op)]
         (when (:regions o) (throw (ex-info (str "repr/mlir print: " nm " generic with regions inline") {:op nm})))
