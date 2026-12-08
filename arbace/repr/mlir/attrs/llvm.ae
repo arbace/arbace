@@ -116,9 +116,12 @@
     (or (.get contexts p)
         (let [c {:bodies (java.util.HashMap.) :stack (java.util.ArrayList.)}] (.put contexts p c) c))))
 
+(declare llvm-element-type-ok? quoted-type)
+
 (defn- parse-struct
   "LLVMStructType::parse."
   [p]
+  (let [loc (a/cur p)]
   (a/parse-punct p :less)
   (let [{:keys [^java.util.HashMap bodies ^java.util.ArrayList stack]} (context p)
         nm (a/parse-optional-string p)
@@ -155,13 +158,18 @@
                                xs))
                       _ (a/parse-punct p :greater)
                       m (cond-> {:body body} packed (assoc :packed true) identified (assoc :name nm))]
+                  ;; getLiteralChecked's LLVMStructType::verifyInvariants (LLVMTypes.cpp:546, mlir::emitError at the `<`),
+                  ;; trySetStructBody's check for an identified struct (LLVMTypeSyntax.cpp:121, at the subtypes)
+                  (when-let [bad (and a/*verify-defs* (first (remove llvm-element-type-ok? body)))]
+                    (let [msg (str "invalid LLVM structure element type: " (quoted-type bad))]
+                      (if identified (a/emit-error! p msg sub-loc) (l/fail! p msg loc))))
                   (when identified
                     (let [old (.get bodies nm) new {:body body :packed packed}]
                       (when (and old (not= old new))
                         (a/emit-error! p "identified type already used with a different body" (if (empty? body) kw-loc sub-loc)))
                       (.put bodies nm new)))
                   (llvm-type "struct" m))
-                (finally (when identified (.remove stack (dec (.size stack)))))))))))))
+                (finally (when identified (.remove stack (dec (.size stack))))))))))))))
 
 (def ^:private simple-kws #{"void" "ppc_fp128" "label" "metadata" "x86_amx"})
 
@@ -348,3 +356,38 @@
  (fn [m] (let [w (long (:bitWidth m))]
            (cond (zero? w) "bitwidth must be greater than 0"
                  (>= w 8388608) (str "bitwidth must be less than 8388608, but got " w)))))
+
+;; LLVMTypes.cpp's verify of the array and function types (genVerifyDecl), getChecked from their generated parsers
+;; (E1f): LLVMArrayType::isValidElementType (:151), LLVMFunctionType::isValidArgumentType and isValidResultType (:238,
+;; :245); an alias whose type the form does not hold is not judged
+(defn- llvm-kw [t] (when (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t))) (nth t 2)))
+(defn llvm-element-type-ok?
+  "LLVMArrayType::isValidElementType and LLVMStructType::isValidElementType: not void, label, metadata, a function or token."
+  [t]
+  (not (or (contains? #{"void" "label" "metadata" "func"} (llvm-kw t)) (= 'token t))))
+(defn- quoted-type [t] (str "'" (a/type-text t) "'"))
+
+(a/register-verify!
+ "llvm" :type "array"
+ (fn [m] (let [et (:elementType m)]
+           (when-not (llvm-element-type-ok? et) (str "invalid array element type: " (quoted-type et))))))
+
+(a/register-verify!
+ "llvm" :type "func"
+ (fn [m] (let [r (:returnType m)]
+           (if (contains? #{"func" "metadata" "label"} (llvm-kw r))
+             (str "invalid function result type: " (quoted-type r))
+             (some (fn [t] (when (or (contains? #{"void" "func"} (llvm-kw t))
+                                     (and (= "struct" (llvm-kw t)) (:opaque (nth t 3))))
+                             (str "invalid function argument type: " (quoted-type t))))
+                   (:params m))))))
+
+;; LLVMAttrs.cpp:211: DIDerivedTypeAttr::verify: extraData a DINodeAttr or an IntegerAttr (an alias's use not judged)
+(a/register-verify!
+ "llvm" :attr "di_derived_type"
+ (fn [m] (let [x (:extraData m)]
+           (when (and (some? x)
+                      (not (or (number? x) (true? x) (false? x)
+                               (and (seq? x) (contains? '#{int attr-alias dialect-attr opaque-attr} (first x))
+                                    (or (not= 'dialect-attr (first x)) (and (= "llvm" (second x)) (.startsWith (str (nth x 2)) "di")))))))
+             "extraData must be a DINodeAttr or an IntegerAttr"))))
