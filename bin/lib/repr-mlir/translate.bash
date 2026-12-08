@@ -11,6 +11,11 @@
 #       test/mlir/translate-results.edn (--record writes it), every non-pass in a class of test/mlir/divergences-translate.edn,
 #       the negative controls of test/mlir/controls-translate.edn; --part K/N --save OUT runs one part of the files into OUT,
 #       --judge OUT... judges (and with --record records) the parts together
+#   bin/repr-mlir translate intrinsics [--record]
+#       mlir/llvm-intrinsics.edn (the intrinsic ops' builders and the intrinsics' attributes, arbace.mlir.llvm.intrinsics-td) made
+#       again from the pin's mlir/include and llvm/include/llvm/IR/Intrinsics*.td and compared byte for byte, with its negative
+#       control, a copy with one intrinsic's memory effects changed (--record writes it); REPR_MLIR_LLVM_INCLUDE names another
+#       llvm/include
 caller=$PWD
 cd "$root" || exit 1
 case ${1:-} in
@@ -20,8 +25,22 @@ case ${1:-} in
     for a in "$@"; do tc_args="$tc_args \"${a//\"/\\\"}\""; done
     ARBACE_ROOT=$root arbace_tool -e "(do (load-file \"$root/test/mlir/translate_check.ae\") nil)" -e "(mlir.translate-check/main \"$mlir_dir\"$tc_args)"
     ;;
+  intrinsics)
+    shift
+    li=${REPR_MLIR_LLVM_INCLUDE:-$llvm_project/llvm/include}
+    [ -f "$li/llvm/IR/Intrinsics.td" ] ||
+      { echo "repr-mlir translate intrinsics: no $li/llvm/IR/Intrinsics.td (the pinned sources: bin/repr-mlir corpus src)" >&2; exit 2; }
+    if [ "${1:-}" = --record ]; then
+      ARBACE_ROOT=$root arbace_tool -m arbace.mlir.llvm.intrinsics-td table "$mlir_dir/include" "$li" "$root/mlir/llvm-intrinsics.edn"
+    else
+      mkdir -p "$root/.tmp/repr-mlir/translate"
+      sed '0,/:memory 3,/s//:memory 2,/' "$root/mlir/llvm-intrinsics.edn" > "$root/.tmp/repr-mlir/translate/intrinsics-control.edn"
+      ARBACE_ROOT=$root arbace_tool -m arbace.mlir.llvm.intrinsics-td check "$mlir_dir/include" "$li" "$root/mlir/llvm-intrinsics.edn" \
+        "$root/.tmp/repr-mlir/translate/intrinsics-control.edn"
+    fi
+    ;;
   ""|-h|--help)
-    sed -n '4,16p' "$root/bin/lib/repr-mlir/translate.bash" | sed 's/^# \{0,1\}//'
+    sed -n '4,18p' "$root/bin/lib/repr-mlir/translate.bash" | sed 's/^# \{0,1\}//'
     ;;
   *)
     file=$1; shift

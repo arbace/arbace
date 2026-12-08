@@ -1641,3 +1641,6 @@ mlir-oracle-selftest: ## the whole oracle chain without a Mac: run.sh under busy
 .PHONY: mlir-translate-check
 mlir-translate-check: ## ML9: the llvm dialect translated to LLVM IR (arbace.mlir.llvm), Target/LLVMIR's sections judged by their own CHECK lines and its files by lit, against test/mlir/translate-results.edn, the classes and the negative controls (bin/repr-mlir translate check [--record]; RECORD=1)
 	bin/repr-mlir translate check $(if $(RECORD),--record)
+.PHONY: mlir-translate-intrinsics
+mlir-translate-intrinsics: ## ML9: mlir/llvm-intrinsics.edn (the intrinsic ops' builders, the intrinsics' attributes) made again from the pin's .td files and compared byte for byte, with its negative control (bin/repr-mlir translate intrinsics [--record]; RECORD=1)
+	bin/repr-mlir translate intrinsics $(if $(RECORD),--record)
