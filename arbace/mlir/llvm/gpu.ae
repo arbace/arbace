@@ -1,0 +1,196 @@
+(ns arbace.mlir.llvm.gpu
+  "The GPU dialect's translation to LLVM IR (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other dialects\"): a port at
+  llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/GPU/GPUToLLVMIRTranslation.cpp (gpu.module ignored, gpu.binary and
+  gpu.launch_func through the binary's offloading handler) and of SelectObjectAttr.cpp, the handler #gpu.select_object
+  (getSelectedObject, embedBinaryImpl, LaunchKernel): the selected object embedded as a global string, loaded and unloaded by a
+  global constructor and destructor, a launch a sequence of calls of the mgpu* runtime. Both are target-independent: no GPU
+  toolchain is run. Another offloading handler is refused."
+  (:require [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]))
+
+(set! *warn-on-reflection* true)
+
+(defn- dialect-attr? [a d n] (and (seq? a) (= 'dialect-attr (first a)) (= d (second a)) (= n (nth a 2))))
+
+(defn- object-params
+  "A #gpu.object's parameters ({:target :format :object :properties :kernels})."
+  [o]
+  (let [o (l/resolve-alias o)]
+    (if (dialect-attr? o "gpu" "object") (nth o 3) (fail "not a GPU object attribute"))))
+
+(defn- target-equal
+  "Attribute equality of two targets (getSelectedObject's obj.getTarget() == target): true, false, or :unknown for two attributes
+  of one kind whose written parameters agree but differ in which are written (a default value may make them equal)."
+  [a b]
+  (cond
+    (= a b) true
+    (and (seq? a) (seq? b) (= 'dialect-attr (first a) (first b)) (= (take 3 a) (take 3 b)))
+    (let [ma (nth a 3) mb (nth b 3)]
+      (if (some (fn [k] (and (contains? mb k) (not= (get ma k) (get mb k)))) (keys ma)) false :unknown))
+    :else false))
+
+(defn- selected-object
+  "SelectObjectAttrImpl::getSelectedObject: the handler's target an index, else the last object whose target is it; without one
+  the first object. Its parameters."
+  [b]
+  (let [h (l/resolve-alias (l/attr b :offloadingHandler))
+        _ (when-not (dialect-attr? h "gpu" "select_object")
+            (refuse (str "the GPU offloading handler " (pr-str h) " (only #gpu.select_object is ported)")))
+        objs (vec (l/resolve-alias (l/attr b :objects)))
+        t (some-> (:target (nth h 3)) l/resolve-alias)
+        idx (cond
+              (nil? t) 0
+              (and (seq? t) (= 'int (first t))) (long (l/int-value t))
+              :else (reduce (fn [acc [i o]]
+                              (case (target-equal (l/resolve-alias (:target (object-params o))) t)
+                                true i
+                                false acc
+                                :unknown (refuse "a GPU object's target compared with parameters left to their defaults")))
+                            -1 (map-indexed vector objs)))]
+    (when (or (neg? idx) (>= idx (count objs))) (fail "the requested target object couldn't be found"))
+    (object-params (nth objs idx))))
+
+(defn- string-constant
+  "ConstantDataArray::getString(ctx, s, addNull): the bytes of `s` (its characters' codes, as the reader keeps them), a NUL
+  added when `add-null`."
+  [^String s add-null]
+  (let [bs (concat (map int s) (when add-null [0]))]
+    (ir/c-array (list 'array (count bs) 'i8) (map #(ir/c-int 'i8 %) bs))))
+
+(defn- ret-void! [] (l/emit! {:t 'void :void? true :form (fn [_] '(ret void))}))
+
+(defn- store!
+  "IRBuilder::CreateStore: the value's ABI alignment."
+  [v p]
+  (l/emit! {:t 'void :void? true :form (fn [w] (list 'store (l/tv w v) (l/tv w p) :align (ir/abi-align (:t v))))}))
+
+(defn- load-ptr!
+  "IRBuilder::CreateLoad(ptr, p): the pointer's ABI alignment."
+  [p]
+  (l/emit! {:t 'ptr :form (fn [w] (list 'load 'ptr (l/tv w p) :align (ir/abi-align 'ptr)))}))
+
+(defn- module-identifier [nm] (str nm "_module"))
+
+(defn- embed-binary!
+  "embedBinaryImpl: the object as `<name>_binary` (internal constant, align 8, a NUL added to assembly, the properties' section),
+  `<name>_module` (an internal pointer, null), `<name>_load` (mgpuModuleLoad, or mgpuModuleLoadJIT of the properties' O for
+  assembly) in the constructors and `<name>_unload` (mgpuModuleUnload) in the destructors, both at priority 123."
+  [nm obj]
+  (let [fmt (or (:format obj) "fatbin")
+        _ (when-not (#{"offload" "assembly" "bin" "fatbin"} fmt) (refuse (str "the GPU object format " (pr-str fmt))))
+        asm? (= fmt "assembly")
+        ^String data (l/resolve-alias (:object obj))
+        _ (when-not (string? data) (fail "a GPU object without a string"))
+        props (l/resolve-alias (:properties obj))
+        section (let [s (some-> (get props :section) l/resolve-alias)] (when (string? s) s))
+        opt (let [o (some-> (get props :O) l/resolve-alias)]
+              (if (and (seq? o) (= 'int (first o)))
+                (do (when-not (= 'i32 (nth o 2 nil)) (refuse (str "an O property of the type " (pr-str (nth o 2 nil)) " (ConstantInt::get(i32, APInt) asserts)")))
+                    (l/int-value o))
+                0))
+        init (string-constant data asm?)
+        bin (l/add-global! (cond-> {:name (str nm "_binary") :t (:t init) :linkage :internal :constant true :init init :align 8}
+                             section (assoc :section section)))
+        modp (l/add-global! {:name (module-identifier nm) :t 'ptr :linkage :internal :constant false :init (ir/c-null 'ptr)})
+        size (ir/c-int 'i64 (+ (count data) (if asm? 1 0)))
+        [loadf lblk] (l/add-function! (str nm "_load") :internal {:section ".text.startup"})]
+    (binding [l/*insert* lblk l/*cur-loc* nil]
+      (let [m (if asm?
+                (l/call-function! "mgpuModuleLoadJIT" 'ptr '[ptr i32 i64] [bin (ir/c-int 'i32 opt) size])
+                (l/call-function! "mgpuModuleLoad" 'ptr '[ptr i64] [bin size]))]
+        (store! m modp)
+        (ret-void!)))
+    (l/append-to-global-array! "llvm.global_ctors" loadf 123)
+    (let [[unloadf ublk] (l/add-function! (str nm "_unload") :internal {:section ".text.startup"})]
+      (binding [l/*insert* ublk l/*cur-loc* nil]
+        (l/call-function! "mgpuModuleUnload" 'void '[ptr] [(load-ptr! modp)])
+        (ret-void!))
+      (l/append-to-global-array! "llvm.global_dtors" unloadf 123))))
+
+(defn- binary-op
+  "SymbolTable::lookupNearestSymbolFrom<gpu::BinaryOp>: the module's gpu.binary of that name."
+  [nm]
+  (first (filter #(and (= "gpu.binary" (l/op-name %)) (= nm (l/attr % :sym_name))) (:ops @l/*m*))))
+
+(defn- show-count?
+  "AllocaInst's printing of its array size: unless it is the constant i32 1."
+  [n] (not (and (= :int (:k n)) (= 'i32 (:t n)) (= 1 (long (:n n))))))
+
+(defn- kernel-arg-array!
+  "LaunchKernel::createKernelArgArray: the kernel operands stored into an unnamed struct (StructType::create), each member's
+  address into an array of pointers (alloca ptr, intptr N); the array."
+  [args intptr]
+  (let [st (ir/anonymous-struct! (map :t args))
+        s (l/emit! {:t 'ptr :form (fn [_] (list 'alloca st :align (ir/pref-align st)))})
+        n (ir/c-int intptr (count args))
+        arr (l/emit! {:t 'ptr :form (fn [w] (apply list 'alloca 'ptr (concat (when (show-count? n) [:count (l/tv w n)])
+                                                                             [:align (ir/pref-align 'ptr)])))})]
+    (doseq [[i a] (map-indexed vector args)]
+      ;; CreateStructGEP (inbounds nuw 0, i), CreateConstGEP1_32 (no flags): the pointers are no constants, nothing folds
+      (let [m (l/emit! {:t 'ptr :form (fn [w] (list 'getelementptr :inbounds :nuw st (l/tv w s) (l/tv w (ir/c-int 'i32 0)) (l/tv w (ir/c-int 'i32 i))))})]
+        (store! a m)
+        (let [e (l/emit! {:t 'ptr :form (fn [w] (list 'getelementptr 'ptr (l/tv w arr) (l/tv w (ir/c-int 'i32 i))))})]
+          (store! m e))))
+    arr))
+
+(defn- launch-kernel!
+  "launchKernel and LaunchKernel::createKernelLaunch: the argument array, the module's function (mgpuModuleGetFunction of
+  `<module>_<kernel>_name`), the stream (the async object, else mgpuStreamCreate, synchronized and destroyed after), the
+  launch: mgpuLaunchKernelCooperative (cooperative, the cluster or zeros), mgpuLaunchClusterKernel (a cluster),
+  mgpuLaunchKernel."
+  [f]
+  (let [k (l/resolve-alias (l/attr f :kernel))
+        _ (when-not (and (seq? k) (= 'sym (first k)) (= 3 (count k))) (refuse (str "a kernel symbol " (pr-str k))))
+        mname (nth k 1) kname (nth k 2)
+        b (or (binary-op mname) (fail (str "Couldn't find the binary holding the kernel: " mname)))
+        _ (selected-object b)
+        segs (l/dense-i32 (l/attr f :operandSegmentSizes))
+        _ (when-not (= 13 (count segs)) (fail "gpu.launch_func's operand segments"))
+        vals (l/operand-values f)
+        groups (loop [ss segs vs vals out []]
+                 (if-let [n (first ss)] (recur (rest ss) (drop n vs) (conj out (vec (take n vs)))) out))
+        [_ gx gy gz bx by bz cx cy cz dyn kargs async] groups
+        one (fn [g] (or (first g) (fail "a launch dimension missing")))
+        [gx gy gz bx by bz] (map one [gx gy gz bx by bz])
+        cluster? (and (seq cx) (seq cy) (seq cz))
+        _ (when-let [dl (:datalayout @l/*m*)]
+            (when (re-find #"(^|-)A[1-9]" dl) (refuse "an alloca address space in the data layout")))
+        intptr (symbol (str "i" (ir/size-in-bits 'ptr)))
+        p 'ptr
+        dyn (or (first dyn) (ir/c-int 'i32 0))
+        arr (kernel-arg-array! kargs intptr)
+        modp (or (l/lookup-global (module-identifier mname)) (fail (str "Couldn't find the binary: " (module-identifier mname))))
+        mobj (load-ptr! modp)
+        gname (str mname "_" kname "_name")
+        fname (or (when (some #(= gname (:name %)) (:globals @l/*m*)) (l/lookup-global gname))
+                  ;; IRBuilder::CreateGlobalString: private unnamed_addr constant, i8's preferred alignment
+                  (let [init (string-constant kname true)]
+                    (l/add-global! {:name gname :t (:t init) :linkage :private :constant true :init init
+                                    :unnamed-addr :unnamed_addr :align (ir/pref-align 'i8)})))
+        mfun (l/call-function! "mgpuModuleGetFunction" p [p p] [mobj fname])
+        stream (if (seq async) (first async) (l/call-function! "mgpuStreamCreate" p [] []))
+        nul (ir/c-null p)]
+    (cond
+      (l/flag? f :cooperative)
+      (let [[cx cy cz] (if cluster? (map first [cx cy cz]) (repeat 3 (ir/c-int intptr 0)))]
+        (l/call-function! "mgpuLaunchKernelCooperative" 'void [p intptr intptr intptr intptr intptr intptr intptr intptr intptr 'i32 p p p]
+                          [mfun gx gy gz cx cy cz bx by bz dyn stream arr nul]))
+      cluster?
+      (l/call-function! "mgpuLaunchClusterKernel" 'void [p intptr intptr intptr intptr intptr intptr intptr intptr intptr 'i32 p p p]
+                        [mfun (first cx) (first cy) (first cz) gx gy gz bx by bz dyn stream arr nul])
+      :else
+      (l/call-function! "mgpuLaunchKernel" 'void [p intptr intptr intptr intptr intptr intptr 'i32 p p p 'i64]
+                        [mfun gx gy gz bx by bz dyn stream arr nul (ir/c-int 'i64 (count kargs))]))
+    (when-not (seq async)
+      (l/call-function! "mgpuStreamSynchronize" 'void [p] [stream])
+      (l/call-function! "mgpuStreamDestroy" 'void [p] [stream]))))
+
+(defn convert-op!
+  "GPUDialectLLVMIRTranslationInterface::convertOperation."
+  [f]
+  (let [nm (l/op-name f)]
+    (case nm
+      "gpu.module" nil
+      "gpu.binary" (embed-binary! (l/attr f :sym_name) (selected-object f))
+      "gpu.launch_func" (launch-kernel! f)
+      (fail (str "unsupported GPU operation: " nm)))))

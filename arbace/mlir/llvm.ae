@@ -112,6 +112,7 @@
   (let [body (mapv ltype (:body m))]
     (if (contains? m :name)
       (let [nm (symbol (str "%" (:name m)))]
+        (when (:anon (get @ir/*named-types* nm)) (refuse (str "an identified struct named " (:name m) " beside an unnamed one of that number")))
         (when-not (contains? @ir/*named-types* nm)
           (swap! ir/*named-types* #(-> % (assoc nm (if (:opaque m) {:opaque true} {:body body :packed (boolean (:packed m))}))
                                         (update :order (fnil conj []) nm))))
@@ -1216,11 +1217,80 @@
             :form (fn [w] (call-form w 'call ret fty callee args (or arg-attrs []) (or ret-attrs []) (vec fn-attrs)
                                      (concat (when (seq fmf) [:fmf fmf]) (bundles-opt w bundles))))})))
 
+(defn get-or-insert-function!
+  "Module::getOrInsertFunction(fname, ret(params)): the module's function of that name (whatever its type: the call states its
+  own), else an external declaration of the type, without attributes, appended to the functions; its pointer. A global variable
+  of that name is refused (LLVM would return it as the callee)."
+  [fname ret params]
+  (cond
+    (some #(= fname (:name @%)) (:functions @*m*)) (lookup-global fname)
+    (lookup-global fname) (refuse (str "getOrInsertFunction of " fname ", a global variable's name"))
+    :else (let [rec {:kind :function :name fname :ret ret :params (vec params) :varargs false :linkage :external
+                     :fn-attrs [] :param-attrs [] :ret-attrs []
+                     :args (vec (for [t params] {:k :local :t t :id (Object.)}))}
+                v (ir/c-global 'ptr fname)]
+            (swap! *m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name fname] v))))
+            v)))
+
+(defn call-function!
+  "IRBuilder::CreateCall(getOrInsertFunction(fname, ret(params)), args): the call, its value."
+  [fname ret params args]
+  (let [callee (get-or-insert-function! fname ret params)
+        fty (list 'fn ret (vec params))]
+    (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs [] :md []
+            :form (fn [w] (call-form w 'call ret fty callee args [] [] [] nil))})))
+
+(defn add-global!
+  "new GlobalVariable(M, ...) of the record `g` ({:name :t :linkage :constant :init ...}): appended to the globals, its pointer.
+  A name the module has is refused (LLVM would rename the new global)."
+  [g]
+  (when (lookup-global (:name g)) (refuse (str "a new global named " (:name g) ", a name the module has (LLVM renames it)")))
+  (let [v (ir/c-global 'ptr (:name g))]
+    (swap! *m* (fn [m] (-> m (update :globals conj (merge {:kind :global :as 0} g)) (assoc-in [:by-name (:name g)] v))))
+    v))
+
+(defn add-function!
+  "Function::Create(void(), linkage, name, M) with an entry block named `entry` (BasicBlock::Create(ctx, \"entry\", F)): the
+  record appended to the functions (`opts` its other fields, e.g. :section), [its pointer, the entry block]. A name the module
+  has is refused (LLVM would rename it)."
+  [fname linkage opts]
+  (when (lookup-global fname) (refuse (str "a new function named " fname ", a name the module has (LLVM renames it)")))
+  (let [blk (assoc (new-block) :name "entry")
+        rec (merge {:kind :function :name fname :ret 'void :params [] :varargs false :linkage linkage
+                    :fn-attrs [] :param-attrs [] :ret-attrs [] :args [] :blocks [blk]}
+                   opts)
+        v (ir/c-global 'ptr fname)]
+    (swap! *m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name fname] v))))
+    [v blk]))
+
+(defn append-to-global-array!
+  "ModuleUtils.cpp's appendToGlobalArray (appendToGlobalCtors and appendToGlobalDtors): the array `gname`'s entries with
+  {i32 priority, ptr fn, ptr null} appended, the old global erased and a new appending one added at the end."
+  [gname fv priority]
+  (let [old (first (filter #(= gname (:name %)) (:globals @*m*)))
+        et (if old (ir/elem-type (:t old)) '(struct i32 ptr ptr))
+        init (:init old)
+        cur (cond (nil? old) []
+                  (= :array (:k init)) (:elts init)
+                  (and (= :zero (:k init)) (zero? (long (ir/elem-count (:t old))))) []
+                  :else (refuse (str "appending to " gname " of the initializer " (pr-str init))))
+        entries (conj (vec cur) (ir/c-struct et [(ir/c-int 'i32 priority) fv (ir/zero-of 'ptr)]))
+        at (list 'array (count entries) et)]
+    (swap! *m* update :globals (fn [gs] (conj (vec (remove #(= gname (:name %)) gs))
+                                              {:kind :global :name gname :t at :as 0 :linkage :appending :constant false
+                                               :init (ir/c-array at entries)})))
+    (swap! *m* update :by-name assoc gname (ir/c-global 'ptr gname))))
+
 (def ^:private dialect-namespaces
   "The dialects whose LLVMTranslationDialectInterface's convertOperation is ported, each in a namespace of its own whose
   `convert-op!` converts one op of the dialect (or refuses it). Their ops' base builders (LLVM_IntrOpBase's, in
   mlir/llvm-intrinsics.edn) are converted here first."
-  {"nvvm" 'arbace.mlir.llvm.nvvm "vcix" 'arbace.mlir.llvm.vcix})
+  {"nvvm" 'arbace.mlir.llvm.nvvm "vcix" 'arbace.mlir.llvm.vcix "gpu" 'arbace.mlir.llvm.gpu})
+
+(def ^:private top-level-dialects
+  "The ported dialects whose ops translateModuleToLLVMIR's loop over the module's other operations converts (convertOperation
+  at the module's level): gpu.binary, gpu.module."
+  #{"gpu"})
 
 (defn- dialect-fn
   "The function `fname` of the dialect `d`'s namespace."
@@ -2187,9 +2257,11 @@
                 fns (vec (for [o body :when (= "llvm.func" (op-name o))] (atom (function-record o))))]
             (doseq [o body]
               (let [n (op-name o)]
-                (when-not (#{"llvm.mlir.global" "llvm.mlir.alias" "llvm.mlir.ifunc" "llvm.func" "llvm.comdat" "llvm.module_flags" "llvm.linker_options" "llvm.named_metadata"
-                                 "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)
+                (when-not (or (#{"llvm.mlir.global" "llvm.mlir.alias" "llvm.mlir.ifunc" "llvm.func" "llvm.comdat" "llvm.module_flags" "llvm.linker_options" "llvm.named_metadata"
+                                     "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)
+                              (top-level-dialects (first (str/split n #"\." 2))))
                   (refuse (str "the top-level operation " n)))))
+            (swap! *m* assoc :ops body)
             ;; convertFunctionSignatures' DebugTranslation::translate(func): the subprogram of the function's location
             (when (:enabled @dbg/*dt*)
               (doseq [fr fns]
@@ -2269,7 +2341,11 @@
                   (doseq [n (resolve-alias (attr o :nodes))]
                     (let [md (metadata-attr n)]
                       (when (and md (= :tuple (:md md))) (named-md-add! nm md)))))
-                nil))
+                ;; a ported dialect's top-level op (gpu.binary, gpu.module), by its own builder (no insertion point, no location)
+                (let [d (first (str/split (op-name o) #"\." 2))]
+                  (when (top-level-dialects d)
+                    (binding [*insert* nil *cur-loc* nil]
+                      ((dialect-fn d "convert-op!") o))))))
             ;; the functions' bodies
             (doseq [fr fns]
               (when-let [p (:personality-sym @fr)]

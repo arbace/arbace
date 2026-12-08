@@ -266,7 +266,8 @@
                               (let [slots (java.util.IdentityHashMap.) n (atom 0)]
                                 (doseq [a (:args f)] (.put slots (:id a) (dec (swap! n inc))))
                                 (doseq [b (:blocks f)]
-                                  (.put slots (:id b) (dec (swap! n inc)))
+                                  ;; a named block has no slot (add-function!'s entry)
+                                  (when-not (:name b) (.put slots (:id b) (dec (swap! n inc))))
                                   (doseq [i (:insts b)] (when-not (:void? i) (.put slots (:id i) (dec (swap! n inc))))))
                                 [(:name f) slots])))]
       (doseq [[[fname tag] bid] (:block-tags m)]
@@ -286,7 +287,8 @@
                       (str "module asm\n" (str/join "\n" (map #(str "    \"" (esc %) "\"") (:asm m))))))
       (when (seq (:order (:named-types m)))
         (text! s "\n")
-        (doseq [nm (:order (:named-types m)) :let [d (get (:named-types m) nm)]]
+        ;; printTypeIdentities: the numbered (unnamed identified) types, then the named ones
+        (doseq [nm (sort-by #(if (:anon (get (:named-types m) %)) 0 1) (:order (:named-types m))) :let [d (get (:named-types m) nm)]]
           (simple-form! s (list 'llvm/type nm (if (:opaque d) 'opaque (apply list (if (:packed d) 'packed 'struct) (:body d)))) "\n")))
       ;; AssemblyWriter's Comdats: a SetVector of the comdats the global objects use (the functions, then the global
       ;; variables), in their first use's order; a comdat no global object uses is not printed
@@ -345,7 +347,8 @@
                 params (param-list f define? slots)
                 body (when define?
                        (vec (for [[bi b] (map-indexed vector blocks)]
-                              (apply list 'block (when (pos? bi) (symbol (str "%" (.get slots (:id b)))))
+                              (apply list 'block (cond (:name b) (symbol (str "%" (:name b)))
+                                                       (pos? bi) (symbol (str "%" (.get slots (:id b)))))
                                      (for [i (:insts b)]
                                        (let [core ((:form i) w)
                                              core (if (and (seq (:md i)) (not (:record i)))
@@ -364,9 +367,12 @@
                        nil
                        (do
                          (doseq [[bi b] (map-indexed vector blocks)]
-                           (if (zero? bi)
-                             (text! s "\n")
-                             (let [label (str (.get slots (:id b)) ":")
+                           (cond
+                             ;; printBasicBlock: a named entry block's label, without the predecessors' comment
+                             (and (zero? bi) (:name b)) (do (text! s "\n") (item! s) (text! s "\n"))
+                             (zero? bi) (text! s "\n")
+                             :else
+                             (let [label (str (or (:name b) (.get slots (:id b))) ":")
                                    preds (:preds b)]
                                (text! s "\n")
                                (item! s)
