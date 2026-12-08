@@ -603,6 +603,26 @@ mlir-linalg-named: ## Linalg's named ops' table mlir/linalg-named-ops.edn genera
 	bin/repr-mlir linalg-named gen
 mlir-linalg-named-check: ## the table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check)
 	bin/repr-mlir linalg-named check
+.PHONY: mlir-print-check mlir-print-check-record
+mlir-print-check: ## ML7: the canonical printer as mlir-opt, the parse-and-print files' lit verdicts against test/mlir/print-results.edn, their classes, the negative controls (bin/repr-mlir print-check)
+	bin/repr-mlir print-check
+mlir-print-check-record: ## the parse-and-print files' lit verdicts recorded into test/mlir/print-results.edn (bin/repr-mlir print-check --record)
+	bin/repr-mlir print-check --record
+
+## MLIR's bytecode (ML7, doc/mlir/BYTECODE.md; bin/repr-mlir bytecode)
+.PHONY: mlir-bytecode-roundtrip mlir-bytecode-check mlir-bytecode-core mlir-bytecode-record mlir-bytecode-td
+mlir-bytecode-td: ## mlir/bytecode-builtin.edn regenerated from the pin's BuiltinDialectBytecode.td and compared byte for byte, with its negative control (bin/repr-mlir bytecode td)
+	bin/repr-mlir bytecode td
+mlir-bytecode-roundtrip: ## the 34 .mlirbc of the pin read, written back byte for byte, their generic print read again to the same forms, against test/mlir/bytecode-results.edn, its classes and controls (bin/repr-mlir bytecode roundtrip)
+	bin/repr-mlir bytecode roundtrip
+mlir-bytecode-check: ## the RUN lines of test/Bytecode and Dialect/Builtin/Bytecode simulated with FileCheck's verdicts, and the samples' and those tests' sections written to bytecode and read back (bin/repr-mlir bytecode check)
+	bin/repr-mlir bytecode check
+mlir-bytecode-core: ## the core tier's sections with no expected diagnostic written to bytecode and read back to the same forms, in seven processes (bin/repr-mlir bytecode check core-tier)
+	bin/repr-mlir bytecode check core-tier
+mlir-bytecode-record: ## the bytecode level's rows recorded into test/mlir/bytecode-results.edn: the files, the RUN lines, the text corpora at version 6 and 0-5 (bin/repr-mlir bytecode roundtrip --record, check --record)
+	bin/repr-mlir bytecode roundtrip --record
+	bin/repr-mlir bytecode check --record runs samples bytecode-tests core-tier
+	for v in 0 1 2 3 4 5; do bin/repr-mlir bytecode check --record --version $$v samples bytecode-tests || exit 1; done
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)
@@ -740,6 +760,16 @@ mlir-preds-test: ## the cases judged on the table, each swapped as its negative 
 .PHONY: mlir-affine-check
 mlir-affine-check: ## AffineExpr's simplification (arbace.repr.mlir.affine-simplify) judged by the tests' CHECK lines, AffineExprTest.cpp's assertions and the stride test, with its negative controls, against test/mlir/affine-results.edn (bin/repr-mlir affine check [--record]; RECORD=1)
 	bin/repr-mlir affine check $(if $(RECORD),--record)
+.PHONY: mlir-verify-ods
+mlir-verify-ods: ## ML6's ODS half (arbace.mlir.verify-ods) judged by the core tier's expected-* directives, 0 false positives on the valid sections, with its negative controls, against test/mlir/verify-ods-results.edn (bin/repr-mlir verify-ods check [--record]; RECORD=1)
+	bin/repr-mlir verify-ods check $(if $(RECORD),--record)
+.PHONY: mlir-eval mlir-eval-record mlir-eval-build
+mlir-eval: ## ML8, mliri: MLIR's Integration tests run at their own level by the light driver go/arbace/mliri, judged by their CHECK lines, against test/mlir/eval-results.edn and eval-beside.edn, the classes and the negative controls (doc/mlir/MLIRI.md; bin/repr-mlir eval)
+	bin/repr-mlir eval
+mlir-eval-record: ## mliri's rows recorded into test/mlir/eval-results.edn and test/mlir/eval-beside.edn (bin/repr-mlir eval --record)
+	bin/repr-mlir eval --record
+mlir-eval-build: ## mliri's light driver built by TamaGo's go into .tmp/mliri/mliridriver, unless current (bin/repr-mlir eval build)
+	bin/repr-mlir eval build
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)

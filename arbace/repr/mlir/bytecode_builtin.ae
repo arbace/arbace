@@ -1,0 +1,233 @@
+(ns arbace.repr.mlir.bytecode-builtin
+  "The builtin dialect's values as MLIR's bytecode holds them and as the forms say them (doc/mlir/BYTECODE.md, ML7), both
+  ways, ports at llvmorg-23.1.5:
+  - the elements of DenseTypedElementsAttr, DenseStringElementsAttr and DenseArrayAttr: their raw storage
+    (AttributeDetail.h's getKey: one element when all are equal, a splat; an element ceil(width/8) bytes, i1 a byte,
+    index 64 bits, complex two) and their print (AsmPrinter.cpp's printDenseElementsAttrImpl, printDenseIntElement,
+    printFloatValue, printDenseArrayAttr; hexadecimal above 100 elements, shouldPrintElementsAttrWithHex);
+  - (affine expressions are arbace.repr.mlir.affine-simplify's: AffineExpr.cpp's constructors and AsmPrinter's print);
+  - FileLineColRange's start and end from its stored values (Location.cpp, AsmPrinter's printLocationInternal)."
+  (:require [arbace.repr.mlir.bytecode-apfloat :as fp]
+            [arbace.repr.mlir.bytecode-io :as io]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private ^java.math.BigInteger ZERO java.math.BigInteger/ZERO)
+(def ^:private ^java.math.BigInteger ONE java.math.BigInteger/ONE)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; element types
+
+(defn complex-elt [t] (when (and (seq? t) (= 'complex (first t))) (second t)))
+
+(defn elt-bits
+  "getDenseElementBitWidth: an element's width in bits (complex: twice its element's), nil for a type without one."
+  [t]
+  (cond (io/int-type? t) (io/int-type-width t)
+        (= 'index t) 64
+        (fp/float-type? t) (fp/width t)
+        (complex-elt t) (when-let [w (elt-bits (complex-elt t))] (* 2 (long w)))
+        :else nil))
+
+(defn storage-bytes ^long [t] (quot (+ (long (elt-bits t)) 7) 8))
+
+(defn builtin-element? [t] (or (io/int-type? t) (= 'index t) (fp/float-type? t) (some? (complex-elt t))))
+
+(defn- le-big
+  "The little-endian bytes [s, s+n) of `b` as an unsigned BigInteger."
+  ^java.math.BigInteger [^bytes b ^long s ^long n]
+  (let [be (byte-array (inc n))]
+    (dotimes [i n] (aset be (- n i) (aget b (+ s i))))
+    (java.math.BigInteger. be)))
+
+(defn- big-le
+  "An unsigned BigInteger's `n` little-endian bytes."
+  ^bytes [^java.math.BigInteger v ^long n]
+  (let [out (byte-array n)]
+    (dotimes [i n] (aset out i (unchecked-byte (.longValue (.and (.shiftRight v (int (* 8 i))) (java.math.BigInteger/valueOf 255))))))
+    out))
+
+(defn int-element
+  "printDenseIntElement: true/false for i1, else the value signed unless the type is unsigned."
+  [^java.math.BigInteger v t]
+  (if (= 'i1 t)
+    (not (zero? (.signum v)))
+    (let [w (long (io/int-type-width t))]
+      (io/print-int (.and v (io/mask w)) w (not (io/unsigned-type? t))))))
+
+(defn float-element
+  "printFloatValue inside a literal: (float \"1.000000e+00\"), or (int \"0x7FC00000\") when printed in hexadecimal."
+  [bits t]
+  (let [[s hex] (fp/print-value (fp/sem-of t) bits)]
+    (if hex (list 'int s) (list 'float s))))
+
+(defn- scalar-element [^java.math.BigInteger v t]
+  (if (fp/float-type? t) (float-element v t) (int-element v (if (= 'index t) 'i64 t))))
+
+(defn element
+  "An element's form from its stored bits (a BigInteger of the type's storage)."
+  [^java.math.BigInteger v t]
+  (if-let [e (complex-elt t)]
+    (let [w (long (elt-bits e))]
+      (list 'cplx (scalar-element (.and v (io/mask w)) e) (scalar-element (.shiftRight v (int w)) e)))
+    (scalar-element v t)))
+
+(defn nest
+  "printDenseElementsAttrImpl's literal of `elems` (all the elements) for a shape: nil for none, the element alone for a
+  splat, else vectors nested by the shape."
+  [elems shape splat]
+  (cond splat (first elems)
+        (empty? elems) nil
+        (empty? shape) (first elems)
+        :else (letfn [(by [xs dims]
+                        (if (= 1 (count dims))
+                          (vec xs)
+                          (let [inner (reduce * 1 (rest dims))]
+                            (mapv #(by % (rest dims)) (partition inner xs)))))]
+                (by elems shape))))
+
+(defn hex-string ^String [^bytes b]
+  (let [sb (StringBuilder. "0x") hx "0123456789ABCDEF"]
+    (doseq [x b] (let [v (bit-and 0xff (long x))] (.append sb (.charAt hx (bit-shift-right v 4))) (.append sb (.charAt hx (bit-and v 15)))))
+    (.toString sb)))
+
+(defn hex-bytes ^bytes [^String s]
+  (let [h (subs s 2) n (quot (count h) 2) out (byte-array n)]
+    (dotimes [i n] (aset out i (unchecked-byte (Integer/parseInt (subs h (* 2 i) (+ 2 (* 2 i))) 16))))
+    out))
+
+(defn dense-raw-splat?
+  "getKey's splat: the raw data one element (of more than one, or one alone)."
+  [^bytes raw t]
+  (= (alength raw) (storage-bytes t)))
+
+(defn dense-literal
+  "The literal of a DenseTypedElementsAttr of type `t` from its raw storage, as the print writes it (hexadecimal when
+  `allow-hex` and above 100 elements and not a splat)."
+  [^bytes raw t allow-hex]
+  (let [et (io/element-type t) sb (storage-bytes et) shape (io/shape t)
+        n (io/num-elements t)
+        splat (and (pos? (alength raw)) (= (alength raw) sb))]
+    (cond
+      (and allow-hex (> n 100) (not splat)) (hex-string raw)
+      :else (let [cnt (if splat 1 (quot (alength raw) sb))
+                  elems (mapv #(element (le-big raw (* % sb) sb) et) (range cnt))]
+              (nest elems shape splat)))))
+
+(defn canonical-raw
+  "getKey's storage: the raw data of one element when all are equal."
+  ^bytes [^bytes raw t]
+  (let [sb (storage-bytes (io/element-type t)) n (alength raw)]
+    (if (and (> n sb) (zero? (mod n sb))
+             (every? (fn [i] (java.util.Arrays/equals raw (int 0) (int sb) raw (int (* (long i) sb)) (int (* (inc (long i)) sb)))) (range 1 (quot n sb))))
+      (java.util.Arrays/copyOf raw sb)
+      raw)))
+
+(defn string-literal
+  "A DenseStringElementsAttr's literal: its strings, one when all are equal."
+  [strs t]
+  (let [splat (or (= 1 (count strs)) (and (seq strs) (apply = strs)))]
+    (nest (if splat [(first strs)] (vec strs)) (io/shape t) (and splat (seq strs)))))
+
+(defn array-elements
+  "printDenseArrayAttr's elements of a DenseArrayAttr of element type `t` from its raw data, `size` of them (its own
+  parameter: an i0 array's raw data is empty)."
+  [^bytes raw t size]
+  (let [w (if (= 'i1 t) 8 (long (elt-bits t))) bs (quot w 8)]
+    (mapv (fn [i]
+            (let [v (if (pos? bs) (le-big raw (* i bs) bs) ZERO)]
+              (if (fp/float-type? t) (float-element v t) (int-element v t))))
+          (range (long size)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; elements from the forms (the writer's way back)
+
+(defn- parse-int-text ^java.math.BigInteger [^String s]
+  (let [neg (.startsWith s "-") s (if neg (subs s 1) s)
+        v (if (.startsWith s "0x") (java.math.BigInteger. (subs s 2) 16) (java.math.BigInteger. s))]
+    (if neg (.negate v) v)))
+
+(defn scalar-bits
+  "An element form's bits for the scalar type `t` (two's complement in the type's width; a float's bits)."
+  ^java.math.BigInteger [e t]
+  (cond
+    (fp/float-type? t)
+    (cond (and (seq? e) (= 'float (first e))) (fp/parse-literal (fp/sem-of t) (second e))
+          (and (seq? e) (= 'int (first e)) (string? (second e))) (parse-int-text (second e))
+          (number? e) (fp/parse-literal (fp/sem-of t) (str e))
+          :else (throw (ex-info (str "repr/mlir bytecode: not a float element: " (pr-str e)) {:bc/refuse {:what :element :form e}})))
+    :else
+    (let [w (long (or (io/int-type-width (if (= 'index t) 'i64 t)) 64))
+          v (cond (true? e) ONE (false? e) ZERO
+                  (number? e) (io/->big e)
+                  (and (seq? e) (= 'int (first e))) (let [x (second e)] (if (string? x) (parse-int-text x) (io/->big x)))
+                  :else (throw (ex-info (str "repr/mlir bytecode: not an integer element: " (pr-str e)) {:bc/refuse {:what :element :form e}})))]
+      (.and ^java.math.BigInteger v (io/mask w)))))
+
+(defn element-bits ^java.math.BigInteger [e t]
+  (if-let [et (complex-elt t)]
+    (let [[_ a b] e w (long (elt-bits et))]
+      (.or (scalar-bits a et) (.shiftLeft (scalar-bits b et) (int w))))
+    (scalar-bits e t)))
+
+(defn- flat
+  "A nested literal's elements in order (only the vectors are nesting: an element form is a list)."
+  [x]
+  (if (vector? x) (mapcat flat x) [x]))
+
+(defn literal-raw
+  "A dense literal's raw storage for type `t` (a hexadecimal string its bytes; the storage canonical: one element when all
+  are equal)."
+  ^bytes [lit t]
+  (let [et (io/element-type t) sb (storage-bytes et)]
+    (cond
+      (nil? lit) (byte-array 0)
+      (string? lit) (canonical-raw (hex-bytes lit) t)
+      :else (let [elems (flat lit)
+                  out (java.io.ByteArrayOutputStream.)]
+              (doseq [e elems] (let [bb (big-le (element-bits e et) sb)] (.write out bb 0 (alength bb))))
+              (canonical-raw (.toByteArray out) t)))))
+
+(defn array-raw
+  "A DenseArrayAttr's raw data from its element forms."
+  ^bytes [xs t]
+  (let [w (if (= 'i1 t) 8 (long (elt-bits t))) bs (quot w 8) out (java.io.ByteArrayOutputStream.)]
+    (doseq [e xs] (let [bb (big-le (scalar-bits e t) bs)] (.write out bb 0 (alength bb))))
+    (.toByteArray out)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; an attribute from its text
+
+(defn parse-attr-text
+  "An attribute's form from its text, as the text reader reads it."
+  [^String s]
+  (let [st (l/state s) a (b/parse-attr st)]
+    (when-not (= :eof (l/kind st)) (throw (ex-info (str "repr/mlir bytecode: trailing text after " s) {})))
+    a))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; FileLineColRange
+
+(defn range-loc
+  "A FileLineColRange's location form from its stored values (0 to 4: line, column, [end line,] end column)."
+  [f vals]
+  (let [vals (vec vals) n (count vals)
+        sl (nth vals 0 0) sc (nth vals 1 0)
+        [el ec] (case n 3 [sl (nth vals 2)] 4 [(nth vals 2) (nth vals 3)] [sl sc])]
+    (cond (and (= ec sc) (= sl el)) (list 'file-loc f sl sc)
+          (= sl el) (list 'file-loc f sl sc nil ec)
+          :else (list 'file-loc f sl sc el ec))))
+
+(defn range-vals
+  "writeFileLineColRangeLocs' values of a location form (file-loc f l c [el] ec)."
+  [[_ _ sl sc el ec :as x]]
+  (let [sl (long sl) sc (long (or sc 0))
+        [el ec] (cond (<= (count x) 4) [sl sc] (nil? el) [sl (long ec)] :else [(long el) (long ec)])]
+    (cond (and (zero? sl) (zero? sc) (zero? el) (zero? ec)) []
+          (and (zero? sc) (= sl el)) [sl]
+          (and (= ec sc) (= sl el)) [sl sc]
+          (= sl el) [sl sc ec]
+          :else [sl sc el ec])))

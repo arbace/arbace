@@ -1,0 +1,299 @@
+(ns arbace.mlir.mliri
+  "mliri's harness (doc/mlir/MLIRI.md; doc/mlir/MLIR-SURVEY.md §7, ML8, MLS11 (a)): MLIR's Integration tests run at their own
+  level. A test file is read by repr/mlir (`arbace.repr.mlir/read-section`), its forms printed generic
+  (`arbace.repr.mlir.print/section-text`) and handed to the light driver (`go/arbace/mliri`, built by TamaGo's go alone,
+  bin/lib/repr-mlir/eval.bash), which parses that text, prints it back (the :beside check: its print read again by Arbace's
+  reader must give the same forms, and the same text) and runs each RUN line's entry as mlir-runner would after the line's
+  mlir-opt pipeline, the pipeline itself skipped (MLS11 (a)). Each run's output is judged by the test's own CHECK lines,
+  arbace.filecheck with the line's FileCheck arguments, and the exit status by lit's (pipefail, `not`).
+
+  Verbs (the tools' host; bin/repr-mlir eval runs them):
+    prepare LIST SRCROOT WORK     LIST's files (paths under SRCROOT, mlir/test's) read: WORK/gen/NAME.mlir (the generic print),
+                                  WORK/plan.edn (the runs and the controls' runs), WORK/runs.tsv (the driver's runs: ID, NAME,
+                                  its arguments), WORK/files.tsv (each file read or not: NAME, FILE, read|custom|error, reason)
+    judge WORK SRCROOT RESULTS BESIDE CLASSES CONTROLS RECORD
+                                  the runs judged (WORK/out/ID.{out,err,code}), the driver's prints compared (WORK/rt/NAME.mlir),
+                                  the controls run; RESULTS and BESIDE compared with the fresh rows (RECORD \"record\": written)"
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.mlir.corpus.runs :as runs]
+            [arbace.filecheck :as fc]
+            [arbace.string :as str])
+  (:import [java.io File]))
+
+(set! *warn-on-reflection* true)
+
+(defn slug
+  "A file's name in WORK: its path under mlir/test with / as __."
+  [^String f]
+  (-> f (str/replace "/" "__") (str/replace #"\.mlir$" "")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a file's runs: the RUN lines that pipe mlir-runner into FileCheck
+
+(def runner-tools #{"mlir-runner" "mlir-cpu-runner"})
+
+(def pipeline-passes
+  "The mlir-opt passes of a RUN line whose semantics a run at the program's own level does not have, and how mliri takes
+  them: :option, a driver option that gives the pass's semantics; else the run's class (doc/mlir/MLIRI.md, \"The pipeline's
+  semantics\")."
+  {"test-cf-assert" {:option "--assert-no-abort"}
+   "generate-runtime-verification" {:class :runtime-verification}
+   "test-expand-math" {:class :math-expansion}
+   "test-math-polynomial-approximation" {:class :math-approximation}
+   "math-expand-ops" {:class :math-expansion}
+   "test-math-sincos-fusion" {:class nil}})
+
+(def runner-value-options
+  "mlir-runner's options (JitRunner.cpp's cl::opts and the ExecutionEngine's) that take their value as the next word when written
+  without `=`."
+  #{"e" "entry-point-result" "shared-libs" "march" "mcpu" "mattr" "object-filename" "dump-object-file"})
+
+(defn runner-options
+  "mlir-runner's ARGS as {name value}: `-x v`, `-x=v`, `--x=v`; a flag's value true."
+  [args]
+  (loop [as (seq args) out {}]
+    (if-not as
+      out
+      (let [^String a (first as)]
+        (if (and (.startsWith a "-") (> (.length a) 1))
+          (let [body (if (.startsWith a "--") (subs a 2) (subs a 1))
+                eq (.indexOf body "=")
+                nm (if (neg? eq) body (subs body 0 eq))]
+            (cond
+              (not (neg? eq)) (recur (next as) (assoc out nm (subs body (inc eq))))
+              (and (contains? runner-value-options nm) (next as)) (recur (nnext as) (assoc out nm (second as)))
+              :else (recur (next as) (assoc out nm true))))
+          (recur (next as) out))))))
+
+(defn- stderr-merged? [c]
+  (some (fn [[op target]] (and (re-find #"&" (str op)) (= "1" (str target)))) (:redirs c)))
+
+(defn plan-runs
+  "The runs of a test's TEXT: [{:line :entry :result :not :stderr :filecheck [args] :passes [names] :options [driver args]
+  :tools [the stages' tools]}], one a RUN line with an mlir-runner stage, in order."
+  [^String text]
+  (let [scr (runs/script text)]
+    (vec
+     (for [l (runs/run-lines (:script scr))
+           :let [cmds (runs/commands (:text l))
+                 stages (mapv (fn [c] (assoc (runs/unwrap (:words c)) :cmd c)) cmds)
+                 ri (first (keep-indexed (fn [i s] (when (runner-tools (:tool s)) i)) stages))]
+           :when ri
+           :let [runner (nth stages ri)
+                 ropts (runner-options (:args runner))
+                 opt (fn [n d] (let [v (get ropts n)] (if (string? v) v d)))
+                 before (subvec stages 0 ri)
+                 passes (vec (for [s before :when (= "mlir-opt" (:tool s)) o (runs/options (:args s)) :when (:name o)] (:name o)))
+                 after (subvec stages (inc ri))
+                 fcs (first (filter #(= "FileCheck" (:tool %)) after))]]
+       {:line (:line l)
+        :entry (opt "e" "main")
+        :result (opt "entry-point-result" "f32")
+        :not (:not runner)
+        :stderr (boolean (stderr-merged? (:cmd runner)))
+        :filecheck (when fcs (:args fcs))
+        :fc-not (when fcs (:not fcs))
+        :passes passes
+        :options (vec (distinct (concat (keep #(get-in pipeline-passes [% :option]) passes)
+                                        (when (= "row-major" (get ropts "matrix-default-layout")) ["--matrix-row-major"]))))
+        :classes (vec (distinct (keep #(get-in pipeline-passes [% :class]) passes)))
+        :tools (mapv :tool stages)
+        :requires (:requires scr)}))))
+
+(defn- run-id [f r] (str f "#" (:line r)))
+
+(defn- driver-args [r]
+  (into ["-e" (:entry r) "--entry-point-result" (:result r)] (:options r)))
+
+(defn- read-controls [path]
+  (if (.exists (File. ^String path)) (read-string (slurp path)) []))
+
+(defn prepare
+  "LIST's files read, their generic prints written, their runs planned (see the namespace's doc)."
+  [list src work controls-path]
+  (let [files (remove str/blank? (map str/trim (str/split-lines (slurp list))))
+        controls (read-controls controls-path)
+        plan (vec
+              (for [f files]
+                (let [text (m/slurp-latin1 (str src "/" f))
+                      r (try (m/read-section text)
+                             (catch Throwable e {:error {:msg (str "internal: " (.getMessage e))}}))
+                      name (slug f)]
+                  (if-let [forms (:forms r)]
+                    (do (m/spit-latin1 (str work "/gen/" name ".mlir") (p/section-text forms))
+                        {:file f :name name :read :read :runs (plan-runs text)})
+                    {:file f :name name :read (if (:custom r) :custom :error)
+                     :reason (if (:custom r) (pr-str (:custom r)) (pr-str (:error r)))
+                     :runs (plan-runs text)}))))
+        by-id (into {} (for [x plan r (:runs x)] [(run-id (:file x) r) [x r]]))
+        sb (StringBuilder.)]
+    (doseq [x plan :when (= :read (:read x)) r (:runs x)]
+      (.append sb (str (run-id (:file x) r) "\t" (:name x) "\t" (str/join "\t" (driver-args r)) "\n")))
+    ;; the controls that need runs of their own: a broken op's semantics
+    (doseq [c controls :when (= :break (:kind c))
+            :let [[x r] (by-id (:subject c))]
+            :when (and x (= :read (:read x)))]
+      (.append sb (str "control:" (:id c) "\t" (:name x) "\t" (str/join "\t" (into (driver-args r) ["--break" (:op c)])) "\n")))
+    (spit (str work "/runs.tsv") (str sb))
+    (spit (str work "/files.tsv")
+          (apply str (for [x plan] (str (:name x) "\t" (:file x) "\t" (name (:read x)) "\t" (or (:reason x) "") "\n"))))
+    (spit (str work "/plan.edn") (pr-str plan))
+    (println (str "mliri prepare: " (count plan) " files, " (count (filter #(= :read (:read %)) plan)) " read, "
+                  (count (for [x plan :when (= :read (:read x)) r (:runs x)] r)) " runs"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; judging
+
+(defn- slurp-or [^String path d]
+  (if (.exists (File. path)) (m/slurp-latin1 path) d))
+
+(defn- first-line ^String [^String s]
+  (let [s (str/trim s) i (.indexOf s "\n")]
+    (if (neg? i) s (subs s 0 i))))
+
+(defn- clip ^String [^String s n] (if (> (count s) n) (subs s 0 n) s))
+
+(defn judge-run
+  "A run's verdict: [RESULT REASON], RESULT :pass or :fail. OUT, ERR, CODE the driver's; the FileCheck arguments' %s the test
+  file FILE (absolute); the CHECK lines judged on OUT (and ERR after it when the line merges stderr)."
+  [r ^String file out err code]
+  (let [expect-fail (pos? (or (:not r) 0))
+        status-ok (if expect-fail (not= 0 code) (= 0 code))
+        input (if (:stderr r) (str out err) out)
+        fcr (when (:filecheck r)
+              (fc/run (mapv #(str/replace % "%s" file) (:filecheck r)) {:stdin input}))
+        fc-ok (or (nil? fcr) (if (pos? (or (:fc-not r) 0)) (not= 0 (:exit fcr)) (= 0 (:exit fcr))))]
+    (cond
+      (and status-ok fc-ok) [:pass ""]
+      (not status-ok) [:fail (clip (str "exit " code (when expect-fail " (expected a failure)") ": " (first-line err)) 300)]
+      :else [:fail (clip (str "FileCheck: " (first-line (:stderr fcr))) 300)])))
+
+(defn- class-of
+  "A row's class: the first of CLASSES whose :ids holds its ID, one of whose :id-match regexps finds its ID, or one of whose
+  :match regexps finds \"RESULT REASON\" (RESULT without its colon)."
+  [classes [id res reason]]
+  (let [s (str (name res) " " reason)]
+    (some (fn [c] (when (or (some #(= id %) (:ids c)) (some #(re-find % id) (:id-match c)) (some #(re-find % s) (:match c))) (:id c)))
+          classes)))
+
+(defn- rows-text [header rows]
+  (str header "[\n" (apply str (for [r rows] (str (pr-str r) "\n"))) "]\n"))
+
+(def results-header
+  ";; mliri's runs of MLIR's Integration tests at their own level (bin/repr-mlir eval --record; doc/mlir/MLIRI.md): [ID RESULT REASON],
+;; ID FILE#LINE (the RUN line's first line), FILE under mlir/test at llvmorg-23.1.5, RESULT :pass, :fail (judged by the test's own
+;; CHECK lines and lit's exit status), :unread (repr/mlir does not read the file: REASON its stop; no run), :no-runs (no RUN line
+;; runs mlir-runner). Read with the Clojure reader.
+")
+
+(def beside-header
+  ";; mliri's parser held to Arbace's reader (bin/repr-mlir eval --record; doc/mlir/MLIRI.md, \"The :beside check\"): [FILE RESULT
+;; REASON], the driver's print of each module it read (the generic print repr/mlir handed it) read again by repr/mlir: :pass when
+;; the forms are equal (asm/normalize) and the text the same bytes. Read with the Clojure reader.
+")
+
+(defn- beside-row [x work]
+  (let [gen (slurp-or (str work "/gen/" (:name x) ".mlir") nil)
+        rt (slurp-or (str work "/rt/" (:name x) ".mlir") nil)]
+    (cond
+      (nil? rt) [(:file x) :fail (clip (str "the driver did not print: " (first-line (slurp-or (str work "/rt/" (:name x) ".err") ""))) 300)]
+      :else
+      (let [a (m/read-section gen) b (m/read-section rt)]
+        (cond
+          (not (:forms b)) [(:file x) :fail (clip (str "its print does not read: " (pr-str (or (:error b) (:custom b)))) 300)]
+          (not= (asm/normalize (:forms a)) (asm/normalize (:forms b))) [(:file x) :fail "the forms differ"]
+          (not= gen rt) [(:file x) :fail "the forms are equal, the text differs"]
+          :else [(:file x) :pass ""])))))
+
+(defn- compare-record [label ^String path rows]
+  (let [old (when (.exists (File. path)) (read-string (slurp path)))
+        om (into {} (map (fn [[id r s]] [id [r s]]) old))
+        nm (into {} (map (fn [[id r s]] [id [r s]]) rows))
+        diffs (vec (concat
+                    (for [[id v] nm :when (not= v (om id))] (str "  " id ": " (pr-str (om id)) " -> " (pr-str v)))
+                    (for [[id v] om :when (not (contains? nm id))] (str "  " id ": " (pr-str v) " -> (absent)"))))]
+    (when (seq diffs)
+      (println (str label ": " (count diffs) " rows differ from " path ":"))
+      (doseq [d (take 40 diffs)] (println d)))
+    (empty? diffs)))
+
+(defn judge
+  "The runs, the beside check and the controls judged; the records compared or written (see the namespace's doc). Exit status 0
+  when every row is the record's, every non-pass in a class and every control as it must be."
+  [work src results beside classes-path controls-path record]
+  (let [plan (read-string (slurp (str work "/plan.edn")))
+        classes (read-string (slurp classes-path))
+        controls (read-controls controls-path)
+        outs (fn [id] (let [b (str work "/out/" (str/replace id #"[/#:]" "_"))]
+                        [(slurp-or (str b ".out") "") (slurp-or (str b ".err") "")
+                         (let [c (str/trim (slurp-or (str b ".code") "127"))] (if (re-matches #"-?\d+" c) (Long/parseLong c) 127))]))
+        rows (vec
+              (for [x plan
+                    row (cond
+                          (not= :read (:read x)) [[(:file x) :unread (clip (str (name (:read x)) ": " (:reason x)) 300)]]
+                          (empty? (:runs x)) [[(:file x) :no-runs ""]]
+                          :else (for [r (:runs x)]
+                                  (let [id (run-id (:file x) r)
+                                        [o e c] (outs id)]
+                                    (into [id] (judge-run r (str src "/" (:file x)) o e c)))))]
+                row))
+        brows (vec (for [x plan :when (= :read (:read x))] (beside-row x work)))
+        by-id (into {} (for [x plan r (:runs x)] [(run-id (:file x) r) [x r]]))
+        unclassed (vec (for [r rows :when (not= :pass (second r)) :when (not (class-of classes r))] r))
+        bunclassed (vec (for [r brows :when (not= :pass (second r)) :when (not (class-of classes r))] r))
+        ;; the controls
+        cres (vec
+              (for [c controls
+                    :let [[x r] (by-id (:subject c))]]
+                (if-not (and x (= :read (:read x)))
+                  [(:id c) :left "its subject is not in this run"]
+                  (case (:kind c)
+                    :positive (let [[o e cd] (outs (:subject c))
+                                    v (first (judge-run r (str src "/" (:file x)) o e cd))]
+                                [(:id c) (if (= :pass v) :ok :wrong) (str "the subject " (name v))])
+                    :swap-check (let [[ox orr] (by-id (:other c))
+                                      [o e cd] (outs (:subject c))
+                                      v (first (judge-run orr (str src "/" (:file ox)) o e cd))]
+                                  [(:id c) (if (= :fail v) :ok :wrong) (str "the subject's output against " (:other c) "'s CHECK lines: " (name v))])
+                    :break (let [[o e cd] (outs (str "control:" (:id c)))
+                                 v (first (judge-run r (str src "/" (:file x)) o e cd))]
+                             [(:id c) (if (= :fail v) :ok :wrong) (str "with " (:op c) " broken: " (name v))])
+                    :beside-mutate (let [rt (str work "/rt/" (:name x) ".mlir")
+                                         t (m/slurp-latin1 rt)
+                                         i (.indexOf ^String t ^String (:from c))]
+                                     (if (neg? i)
+                                       [(:id c) :wrong (str "no " (pr-str (:from c)) " in the print")]
+                                       (let [mut (str (subs t 0 i) (:to c) (subs t (+ i (count (:from c)))))
+                                             a (m/read-section (slurp-or (str work "/gen/" (:name x) ".mlir") ""))
+                                             b (m/read-section mut)
+                                             same (and (:forms b) (= (asm/normalize (:forms a)) (asm/normalize (:forms b))))]
+                                         [(:id c) (if same :wrong :ok) (str "a mutated print: " (if same "the same forms" "differs"))])))))))
+        npass (count (filter #(= :pass (second %)) rows))
+        nruns (count (filter #(#{:pass :fail} (second %)) rows))
+        nread (count (filter #(= :read (:read %)) plan))
+        bpass (count (filter #(= :pass (second %)) brows))]
+    (println (str "mliri eval: " (count plan) " files, " nread " read; " nruns " runs, " npass " pass, "
+                  (- nruns npass) " fail; beside " bpass " of " (count brows) " pass"))
+    (doseq [[k v] (sort-by (comp - val) (frequencies (for [r rows :when (not= :pass (second r))] (or (class-of classes r) :unclassed))))]
+      (println (str "  " (name k) ": " v)))
+    (doseq [r (take 200 unclassed)] (println (str "  UNCLASSED " (pr-str r))))
+    (doseq [r (take 200 bunclassed)] (println (str "  UNCLASSED beside " (pr-str r))))
+    (doseq [[id v why] cres] (println (str "  control " id ": " (name v) " (" why ")")))
+    (let [cok (every? #(#{:ok :left} (second %)) cres)
+          same (if (= record "record")
+                 (do (spit results (rows-text results-header rows))
+                     (spit beside (rows-text beside-header brows))
+                     (println (str "mliri eval: recorded " results " and " beside))
+                     true)
+                 (and (compare-record "mliri eval" results rows) (compare-record "mliri eval (beside)" beside brows)))]
+      (when-not cok (println "mliri eval: a control is not as it must be"))
+      (when (seq unclassed) (println (str "mliri eval: " (count unclassed) " non-passes in no class")))
+      (when-not (and cok same (empty? unclassed) (empty? bunclassed)) (System/exit 1)))))
+
+(defn -main [verb & args]
+  (case verb
+    "prepare" (apply prepare args)
+    "judge" (apply judge args)
+    (do (println (str "arbace.mlir.mliri: unknown verb " verb)) (System/exit 2))))
