@@ -1410,14 +1410,48 @@
   op, an operand's defining op, a symbol: arbace.repr.mlir.ops.omp-verify) asks of them."
   nil)
 
-(defn verify-failure
-  ";; IR/AsmPrinter.cpp: verifyOpAndAdjustFlags's verify(op): the message of the first op of the section whose registered
-  :verify (register-op!'s, (f op) -> nil or the C++ message) fails, in pre-order, then verify-hook's; nil when none fails.
-  An op's :verify-regions, when registered, runs after its regions' ops verify (IR/Verifier.cpp: verifyRegionInvariants,
-  the region traits and verifyRegions(), after the nested ops). An op's :verify-symbol-uses (SymbolUserOpInterface's
-  verifySymbolUses), when registered, runs after every op verified, in pre-order (IR/SymbolTable.cpp: detail::verifySymbolTable,
-  the SymbolTable trait's region verification of the (implicit) module; a nested symbol table's uses are verified at its
-  own exit there, here with the module's: queue 633, E1e). *verify-forms* is bound to the forms meanwhile."
+;; A port's result (queue 633, E1f): nil, its message (emitted at the op), or {:message MSG :at FORM :notes [[FORM MSG] ...]
+;; :more [MSG ...]}: :at the op form it is emitted at (absent: the op; FuncOp::verifyRegions' returnOp->emitOpError), :notes
+;; attached to it (FORM nil: the op's location), :more the further errors at the op after it (verifyInferredResultTypes'
+;; "failed to infer returned types" after refineReturnTypes' message). A verifier that takes the map sets port-results-at;
+;; until then a port gives its message alone (port-result).
+(defonce ^{:doc "true when the verifier takes a port's result map (port-result)."} port-results-at (atom false))
+
+(defn port-message "A port's result (nil, MSG or the map) as its message, or nil." [r] (if (map? r) (:message r) r))
+
+(defn port-result
+  "A port's result as the verifier takes it: the map when port-results-at is set, else its message (a string or nil)."
+  [r]
+  (if (and (map? r) (not @port-results-at)) (:message r) r))
+
+(defonce ^:private attr-symbol-users (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register-attr-symbol-user!
+  "SymbolUserAttrInterface's verifySymbolUses of the dialect attribute DIALECT MNEMONIC: (f op attr) -> nil or a port's
+  result, `op` the op whose discardable attribute it is (E1f); f nil removes it."
+  [^String dialect ^String mnemonic f]
+  (if f (.put ^java.util.Map attr-symbol-users [dialect mnemonic] f) (.remove ^java.util.Map attr-symbol-users [dialect mnemonic])))
+
+(defn attr-symbol-user "The registered verifySymbolUses of DIALECT MNEMONIC, or nil." [^String dialect ^String mnemonic]
+  (.get ^java.util.Map attr-symbol-users [dialect mnemonic]))
+
+(defn attr-symbol-uses
+  "detail::verifySymbolTable's per-op check of the discardable attributes (IR/SymbolTable.cpp:513-518, after the op's
+  SymbolUserOpInterface): each attribute of the op's dictionary, by name, that is not one of the op's inherent attributes
+  (Operation::getDiscardableAttrs) and whose dialect attribute registers a verifySymbolUses (register-attr-symbol-user!);
+  nil, or the first failure's port result (port-result)."
+  [op]
+  (when-not (.isEmpty ^java.util.Map attr-symbol-users)
+    (let [inherent (set (map #(:name (into {} %)) (:attributes (op-def (op-name op)))))]
+      (some (fn [[k v]]
+              (when (and (not (inherent (name-of k))) (seq? v) (= 'dialect-attr (first v)))
+                (when-let [f (.get ^java.util.Map attr-symbol-users [(str (nth v 1)) (str (nth v 2))])]
+                  (port-result (f op v)))))
+            (sort-by #(name-of (key %)) (op-discardable-attrs op))))))
+
+(defn verify-result
+  "verify-failure's first failure as the port gave it (asm/port-result: its map while port-results-at is set), the
+  :verify-hook's message, or nil."
   [forms]
   (binding [*verify-forms* forms]
     (let [tops (filter #(and (seq? %) (= 'op (first %))) forms)]
@@ -1429,9 +1463,22 @@
                 tops)
           (some (fn uses [op]
                   (or (when-let [u (:verify-symbol-uses (.get op-registry (op-name op)))] (u op))
+                      (attr-symbol-uses op)
                       (some uses (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))))
                 tops)
           (when-let [h @verify-hook] (h forms))))))
+
+(defn verify-failure
+  ";; IR/AsmPrinter.cpp: verifyOpAndAdjustFlags's verify(op): the message of the first op of the section whose registered
+  :verify (register-op!'s, (f op) -> nil or the C++ message) fails, in pre-order, then verify-hook's; nil when none fails.
+  An op's :verify-regions, when registered, runs after its regions' ops verify (IR/Verifier.cpp: verifyRegionInvariants,
+  the region traits and verifyRegions(), after the nested ops). An op's :verify-symbol-uses (SymbolUserOpInterface's
+  verifySymbolUses), when registered, runs after every op verified, in pre-order (IR/SymbolTable.cpp: detail::verifySymbolTable,
+  the SymbolTable trait's region verification of the (implicit) module; a nested symbol table's uses are verified at its
+  own exit there, here with the module's: queue 633, E1e), with the op's discardable attributes' (attr-symbol-uses, E1f).
+  A port's result map gives its message (port-message). *verify-forms* is bound to the forms meanwhile."
+  [forms]
+  (port-message (verify-result forms)))
 
 (defn canonical-text
   "The section's canonical text (ML4's canonical print): the ops read custom printed in their canonical custom form, the
