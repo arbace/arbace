@@ -22,7 +22,9 @@ wrote it, with no lowering pipeline. This page is the as-built record of its fou
   cite the pinned sources; the build prints them in the lines layout (the same code; the comments are the forms' record).
 - **The :beside check.** The driver's parser is held to Arbace's reader: for every module it reads, `mliridriver print` prints its
   structures back in repr/mlir's generic print, and repr/mlir reads that print again; the row passes when the forms are equal
-  (`asm/normalize`) and the text is the same bytes (`test/mlir/eval-beside.edn`).
+  (`asm/normalize`) and the text is the same bytes (`test/mlir/eval-beside.edn`), and since N2 when its walk of the ops
+  (`mliridriver walk`: each op's index in pre-order and its name) is Arbace's (`arbace.mlir.mliri/walk-text`), the keys of the
+  runtime verification's side tables (§4).
 - **The runs.** For each RUN line of the file with an `mlir-runner` stage (lit's reader, `arbace.mlir.corpus.runs`: the script,
   the substitutions, the shell's commands), the runner's `-e` (default `main`) and `-entry-point-result` (default `f32`,
   JitRunner.cpp's) name the entry and how its result prints; the `mlir-opt` stage before it is skipped (MLS11 (a)), but for the
@@ -102,15 +104,51 @@ A RUN line's mlir-opt passes are skipped; where a pass gives the program a seman
 |---|---|
 | `-test-cf-assert` | the driver's `--assert-no-abort`: `cf.assert` prints its message (as `puts`) and goes on; without it a failed assert prints and aborts (exit 134) |
 | runner `-matrix-default-layout=row-major` | the driver's `--matrix-row-major` |
-| `-generate-runtime-verification` | not yet: the class `:runtime-verification` |
+| `-generate-runtime-verification` | the driver's `--runtime-verification TABLE` (below) |
 | `-test-arith-emulate-wide-int` | nothing to do (the emulation keeps the values), but a CHECK prefix that checks the emulated representation is `:pipeline-representation` (by design) |
 
-## 5. Results (2026-12-08, the integration head f841552a7 merged)
+### The runtime verification (N2)
 
-`bin/repr-mlir eval` (`make mlir-eval`; 15 s, 1.19 GiB peak, one guarded process; the driver's light build 1.4 s warm): the 118
-files of `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU,
-Linalg/CPU, Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU), 115 read by repr/mlir, 159 runs, **124 pass**, 35
-fail, every non-pass in a class; the :beside check 115 of 115. By family (runs passing / runs; files unread):
+`-generate-runtime-verification` (mlir/lib/Transforms/GenerateRuntimeVerification.cpp at the pin) walks the module, and before
+each op that implements `RuntimeVerifiableOpInterface` (mlir/include/mlir/Interfaces/RuntimeVerifiableOpInterface.td) inserts its
+external model's checks, each a `cf.assert` whose message `DefaultErrMsgGenerator` writes: `ERROR: Runtime op verification
+failed`, the op printed (verbose level 1, the default: `Operation::print` with `elideLargeElementsAttrs(16)`, `skipRegions`,
+`useLocalScope`; level 0 leaves it out), `^ ` and the check's message, `Location: ` and the op's location. mliri runs the same
+checks before the op, in the same order:
+
+- the checks are Go, ports of the three external models: mlir/lib/Dialect/MemRef/Transforms/RuntimeOpVerification.cpp
+  (assume_alignment, atomic_rmw, cast with its rank, sizes, offset and strides, copy, dim, expand_shape, generic_atomic_rmw,
+  load, store, subview with its offsets and last positions), mlir/lib/Dialect/Tensor/Transforms/RuntimeOpVerification.cpp
+  (cast, dim, extract, extract_slice, insert) and mlir/lib/Dialect/Linalg/Transforms/RuntimeOpVerification.cpp (every structured
+  op: the loop ranges from the operands' shapes, then each operand's indexing map at the first and last iteration, never
+  negative, its largest value plus one equal to the dimension, at most it for a map result that is not a lone dimension);
+  `go/arbace/mliri/rv.ae`;
+- the op's text and location are Arbace's, not the driver's: `arbace.mlir.mliri/rv-table` prints each such op with repr/mlir's
+  canonical printer (`arbace.repr.mlir.asmprinter/print-top` with `:local-scope?`, `:skip-regions?` and `:elide-elements 16`,
+  the module's names as `AsmState` numbers them, `rename`) and its location as the parser gives it (`add-locs`:
+  `loc("PATH":LINE:COL)`, PATH the test file as lit names it), into the side table `gen/NAME.rv.tsv` (`INDEX`, `NAME`, the text,
+  the location; `\\`, `\t` and `\n` escaped), INDEX the op's place in the module's pre-order walk of the generic print; the
+  driver's `--runtime-verification TABLE` (`--rv-verbose N` for the pass's `verbose-level`) attaches each row's checks to the
+  op at that index and refuses a table whose names are not the module's; the :beside check holds the walk (§1), so the indices
+  are Arbace's;
+- a failed check is a failed `cf.assert` (`-test-cf-assert`: the message by `puts`, then on), and the op runs after it as the
+  lowered program would, undefined: mliri lets it run and, where its access faults (exit 1), gives its results zeros (the
+  tests print nothing of them);
+- two driver changes the tests needed: `builtin.unrealized_conversion_cast` of an LLVM memref descriptor to a memref (the
+  aligned pointer's buffer, found by its address when it was made of an integer: the buffers are registered by address), and
+  slots for results an op has but its text does not bind (`memref.load %m[%i] : memref<1xf32>` with no `%x =`).
+
+All 27 runs pass (MemRef 20 of 20, Tensor 8 of 8, Linalg's runtime-verification.mlir); the class `:runtime-verification` is gone.
+Its controls: `:no-rv` (the run without the checks must fail: load's and Linalg's), `:rv-mutate` (the side table with one text
+changed must fail: subview's sizes, tensor.cast's name), a `:swap-check` (load's output against store's CHECK lines) and
+`:walk-mutate` (the driver's walk with one op's name changed must differ from Arbace's).
+
+## 5. Results (2026-12-08, N2: the runtime verification, on mlir2-1208 at 1a673549a)
+
+`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 118 files of
+`test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU, Linalg/CPU,
+Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU), 115 read by repr/mlir, 159 runs, **151 pass**, 8 fail, every
+non-pass in a class; the :beside check 115 of 115 (its walks too). By family (runs passing / runs; files unread):
 
 | family | runs | unread files |
 |---|---|---|
@@ -118,24 +156,22 @@ fail, every non-pass in a class; the :beside check 115 of 115. By family (runs p
 | Complex/CPU | 1 / 1 | 0 |
 | ControlFlow | 1 / 1 | 0 |
 | LLVMIR/CPU | 3 / 3 | 0 |
-| Linalg/CPU | 28 / 30 | 0 |
+| Linalg/CPU | 29 / 30 | 0 |
 | Math/CPU | 3 / 5 | 0 |
-| MemRef | 2 / 20 | 0 |
+| MemRef | 20 / 20 | 0 |
 | Standard/CPU | 3 / 3 | 0 |
-| Tensor | 0 / 8 | 0 |
+| Tensor | 8 / 8 | 0 |
 | Tosa/CPU | 0 / 0 | 1 |
 | Vector/CPU | 57 / 57 | 2 |
 
-Every Vector/CPU run read passes; MemRef's and Tensor's non-passes are all the runtime verification's tests. At this branch's base
-(7d6e45986) 98 files were read and 100 of 134 runs passed: the merge's readers (E1b's transform ops, E1's alias fix, E2's linalg
-regions) read 17 more files, whose transform scripts (tiling, packing, vectorization) mliri skips as it skips the pipeline: 24 more
-runs pass once the convolutions, mmt4d, pack and unpack run.
+History: at the foundation's base (7d6e45986) 98 files were read and 100 of 134 runs passed; with the integration head f841552a7
+merged (E1b's transform ops, E1's alias fix, E2's linalg regions: 17 more files read) and the convolutions, mmt4d, pack and unpack,
+124 of 159 (track N); with the runtime verification (§4), 151 of 159 (N2).
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
 | class | kind | rows |
 |---|---|---|
-| `:runtime-verification` | deferred | 27 runs |
 | `:apfloat` | deferred | 6 runs |
 | `:unread-custom` | deferred | 3 files |
 | `:pipeline-representation` | by design | 1 run |
@@ -152,7 +188,8 @@ another test's CHECK lines must fail), `:break` (the run again with one op's sem
 made wrong, a tensor's first element too; for an op without results its first operand, or when that is a memref the first element
 of its last memref operand after it ran; arith.addi, arith.mulf, vector.contract, vector.print, vector.reduction,
 vector.transfer_read, scf.for, linalg.conv_2d_nhwc_hwcf, linalg.mmt4d, linalg.pack, linalg.matmul on tensors: each must fail its
-program), `:beside-mutate` (the driver's print with one token changed must read to other forms). 20 controls, all as they must be.
+program), `:beside-mutate` (the driver's print with one token changed must read to other forms); since N2 the runtime verification's
+`:no-rv`, `:rv-mutate` and `:walk-mutate` (§4). 27 controls, all as they must be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -168,8 +205,7 @@ operand is a memref): the rule for such ops above came from it.
 
 ## 8. Next
 
-The next burst starts from: the runtime verification (`-generate-runtime-verification`'s inserted checks as a driver option,
-their messages in the ops' generic print: 27 runs); the minifloats and the APFloat runtime (6 runs); vector.shuffle's and tosa's
+The next burst starts from: the minifloats and the APFloat runtime (6 runs); vector.shuffle's and tosa's
 readers (ML4: 3 files); ComplexToStandard's formulas for the other complex ops; the rest of the YAML's named ops (pooling,
 depthwise and quantized convolutions) as data generated from the YAML; the Integration subdirectories (Vector/CPU/ArmSVE, AMX,
 X86: scalable vectors and target intrinsics), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.

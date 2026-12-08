@@ -17,6 +17,7 @@
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.print :as p]
             [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.asmprinter :as ap]
             [arbace.mlir.corpus.runs :as runs]
             [arbace.filecheck :as fc]
             [arbace.string :as str])
@@ -39,7 +40,7 @@
   them: :option, a driver option that gives the pass's semantics; else the run's class (doc/mlir/MLIRI.md, \"The pipeline's
   semantics\")."
   {"test-cf-assert" {:option "--assert-no-abort"}
-   "generate-runtime-verification" {:class :runtime-verification}
+   "generate-runtime-verification" {:option "--runtime-verification"}
    "test-expand-math" {:class :math-expansion}
    "test-math-polynomial-approximation" {:class :math-approximation}
    "math-expand-ops" {:class :math-expansion}
@@ -85,7 +86,8 @@
                  ropts (runner-options (:args runner))
                  opt (fn [n d] (let [v (get ropts n)] (if (string? v) v d)))
                  before (subvec stages 0 ri)
-                 passes (vec (for [s before :when (= "mlir-opt" (:tool s)) o (runs/options (:args s)) :when (:name o)] (:name o)))
+                 popts (vec (for [s before :when (= "mlir-opt" (:tool s)) o (runs/options (:args s)) :when (:name o)] o))
+                 passes (mapv :name popts)
                  after (subvec stages (inc ri))
                  fcs (first (filter #(= "FileCheck" (:tool %)) after))]]
        {:line (:line l)
@@ -96,6 +98,10 @@
         :filecheck (when fcs (:args fcs))
         :fc-not (when fcs (:not fcs))
         :passes passes
+        :rv-verbose (when (some #{"generate-runtime-verification"} passes)
+                      (let [v (some #(when (= "generate-runtime-verification" (:name %)) (:value %)) popts)
+                            m (when v (re-find #"verbose-level=(\d+)" v))]
+                        (if m (Long/parseLong (second m)) 1)))
         :options (vec (distinct (concat (keep #(get-in pipeline-passes [% :option]) passes)
                                         (when (= "row-major" (get ropts "matrix-default-layout")) ["--matrix-row-major"]))))
         :classes (vec (distinct (keep #(get-in pipeline-passes [% :class]) passes)))
@@ -104,11 +110,75 @@
 
 (defn- run-id [f r] (str f "#" (:line r)))
 
-(defn- driver-args [r]
-  (into ["-e" (:entry r) "--entry-point-result" (:result r)] (:options r)))
+(defn- driver-args [r rv-path]
+  (-> ["-e" (:entry r) "--entry-point-result" (:result r)]
+      (into (remove #{"--runtime-verification"}) (:options r))
+      (into (when (:rv-verbose r) ["--runtime-verification" rv-path "--rv-verbose" (str (:rv-verbose r))]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the module's operations in the driver's order, and the runtime verification's side table
+
+(defn- op? [x] (and (seq? x) (= 'op (first x))))
+(defn- op-name ^String [op] (let [n (nth op 2)] (if (symbol? n) (name n) (str n))))
+
+(defn op-walk
+  "An op and the ops of its regions in pre-order (Operation::walk<PreOrder>): the order of mliri's op indices."
+  [op]
+  (let [out (java.util.ArrayList.)]
+    ((fn walk [o] (.add out o) (doseq [r (:regions (p/op-opts o)) blk (rest r) x (drop 3 blk)] (walk x))) op)
+    (vec out)))
+
+(defn walk-text
+  "A section's ops in pre-order, one `INDEX\tNAME` line each: what `mliridriver walk` prints of the generic print."
+  [forms]
+  (apply str (map-indexed (fn [i o] (str i "\t" (op-name o) "\n")) (mapcat op-walk (filter op? forms)))))
+
+(def rv-ops
+  "The ops whose RuntimeVerifiableOpInterface external models generate checks at the pin (mlir/lib/Dialect/MemRef/Transforms/
+  RuntimeOpVerification.cpp, mlir/lib/Dialect/Tensor/Transforms/RuntimeOpVerification.cpp); Linalg's structured ops beside
+  (mlir/lib/Dialect/Linalg/Transforms/RuntimeOpVerification.cpp, rv-op?)."
+  #{"memref.assume_alignment" "memref.atomic_rmw" "memref.cast" "memref.copy" "memref.dim" "memref.expand_shape"
+    "memref.generic_atomic_rmw" "memref.load" "memref.store" "memref.subview"
+    "tensor.cast" "tensor.dim" "tensor.extract" "tensor.extract_slice" "tensor.insert"})
+
+(def ^:private linalg-not-structured
+  "linalg's ops outside LinalgStructuredOps.td's GET_OP_LIST (LinalgOps.td's, LinalgRelayoutOps.td's)."
+  #{"linalg.yield" "linalg.index" "linalg.pack" "linalg.unpack" "linalg.softmax" "linalg.winograd_filter_transform"
+    "linalg.winograd_input_transform" "linalg.winograd_output_transform"})
+
+(defn rv-op? [^String n]
+  (or (contains? rv-ops n) (and (.startsWith n "linalg.") (not (contains? linalg-not-structured n)))))
+
+(defn- tsv-escape ^String [^String s]
+  (-> s (str/replace "\\" "\\\\") (str/replace "\t" "\\t") (str/replace "\n" "\\n")))
+
+(defn rv-table
+  "The runtime verification's side table of a section (GenerateRuntimeVerification.cpp's DefaultErrMsgGenerator): for each
+  op rv-op? names, `INDEX\tNAME\tOP\tLOC`, INDEX its place in the pre-order walk of the generic print, OP the op as the pass
+  prints it (Operation::print with elideLargeElementsAttrs, skipRegions and useLocalScope, the names of an AsmState of the
+  module: arbace.repr.mlir.asmprinter's print-top), LOC its location as the parser gives it (`loc(\"PATH\":LINE:COL)`, PATH
+  the file as mlir-opt reads it). nil when the normal form's walk is not the generic print's (no table: the runs refuse)."
+  [forms ^String text ^String path]
+  (let [raw (vec (mapcat op-walk (filter op? forms)))
+        fs (ap/resolve-aliases forms)
+        top (ap/module-of fs true)
+        implicit? (not (some #(identical? top %) fs))
+        top (#'ap/norm-op (ap/add-locs top path text implicit?))
+        [top _] (ap/rename top {})
+        w (op-walk top)
+        norm (if implicit? (subvec w 1) w)]
+    (when (and (= (count raw) (count norm)) (= (map op-name raw) (map op-name norm)))
+      (apply str
+             (for [[i op] (map-indexed vector norm) :when (rv-op? (op-name op))]
+               (let [loc (:loc (p/op-opts op))
+                     t (str/trim (ap/print-top (#'ap/strip-locs op) {:local-scope? true :skip-regions? true :elide-elements 16}))]
+                 (str i "\t" (op-name op) "\t" (tsv-escape t) "\t" (tsv-escape (str "loc(" (p/loc-str loc) ")")) "\n")))))))
 
 (defn- read-controls [path]
   (if (.exists (File. ^String path)) (read-string (slurp path)) []))
+
+(defn- slurp-or [^String path d]
+  (if (.exists (File. path)) (m/slurp-latin1 path) d))
 
 (defn prepare
   "LIST's files read, their generic prints written, their runs planned (see the namespace's doc)."
@@ -122,20 +192,37 @@
                              (catch Throwable e {:error {:msg (str "internal: " (.getMessage e))}}))
                       name (slug f)]
                   (if-let [forms (:forms r)]
-                    (do (m/spit-latin1 (str work "/gen/" name ".mlir") (p/section-text forms))
-                        {:file f :name name :read :read :runs (plan-runs text)})
+                    (let [runs (plan-runs text)
+                          rv (when (some :rv-verbose runs) (rv-table forms text (str src "/" f)))]
+                      (m/spit-latin1 (str work "/gen/" name ".mlir") (p/section-text forms))
+                      (spit (str work "/gen/" name ".walk") (walk-text forms))
+                      (when rv (spit (str work "/gen/" name ".rv.tsv") rv))
+                      {:file f :name name :read :read :runs (if (and (some :rv-verbose runs) (nil? rv))
+                                                              (mapv #(assoc % :rv-refused true) runs)
+                                                              runs)})
                     {:file f :name name :read (if (:custom r) :custom :error)
                      :reason (if (:custom r) (pr-str (:custom r)) (pr-str (:error r)))
                      :runs (plan-runs text)}))))
         by-id (into {} (for [x plan r (:runs x)] [(run-id (:file x) r) [x r]]))
         sb (StringBuilder.)]
     (doseq [x plan :when (= :read (:read x)) r (:runs x)]
-      (.append sb (str (run-id (:file x) r) "\t" (:name x) "\t" (str/join "\t" (driver-args r)) "\n")))
-    ;; the controls that need runs of their own: a broken op's semantics
-    (doseq [c controls :when (= :break (:kind c))
+      (.append sb (str (run-id (:file x) r) "\t" (:name x) "\t"
+                       (str/join "\t" (driver-args r (str work "/gen/" (:name x) ".rv.tsv"))) "\n")))
+    ;; the controls that need runs of their own: a broken op's semantics; the runtime verification's side table mutated, or
+    ;; the checks left out
+    (doseq [c controls :when (#{:break :rv-mutate :no-rv} (:kind c))
             :let [[x r] (by-id (:subject c))]
             :when (and x (= :read (:read x)))]
-      (.append sb (str "control:" (:id c) "\t" (:name x) "\t" (str/join "\t" (into (driver-args r) ["--break" (:op c)])) "\n")))
+      (let [table (str work "/gen/" (:name x) ".rv.tsv")
+            args (case (:kind c)
+                   :break (into (driver-args r table) ["--break" (:op c)])
+                   :no-rv (driver-args (dissoc r :rv-verbose) table)
+                   :rv-mutate (let [t (slurp-or table "")
+                                    i (.indexOf ^String t ^String (:from c))
+                                    mt (str work "/gen/" (:name x) ".rv-" (:id c) ".tsv")]
+                                (spit mt (if (neg? i) t (str (subs t 0 i) (:to c) (subs t (+ i (count (:from c)))))))
+                                (driver-args r mt)))]
+        (.append sb (str "control:" (:id c) "\t" (:name x) "\t" (str/join "\t" args) "\n"))))
     (spit (str work "/runs.tsv") (str sb))
     (spit (str work "/files.tsv")
           (apply str (for [x plan] (str (:name x) "\t" (:file x) "\t" (name (:read x)) "\t" (or (:reason x) "") "\n"))))
@@ -146,8 +233,6 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; judging
 
-(defn- slurp-or [^String path d]
-  (if (.exists (File. path)) (m/slurp-latin1 path) d))
 
 (defn- first-line ^String [^String s]
   (let [s (str/trim s) i (.indexOf s "\n")]
@@ -205,6 +290,9 @@
           (not (:forms b)) [(:file x) :fail (clip (str "its print does not read: " (pr-str (or (:error b) (:custom b)))) 300)]
           (not= (asm/normalize (:forms a)) (asm/normalize (:forms b))) [(:file x) :fail "the forms differ"]
           (not= gen rt) [(:file x) :fail "the forms are equal, the text differs"]
+          ;; the walk: the driver's op indices (the runtime verification's side table's keys) are Arbace's
+          (not= (slurp-or (str work "/gen/" (:name x) ".walk") "") (slurp-or (str work "/rt/" (:name x) ".walk") nil))
+          [(:file x) :fail "the forms and the text are equal, the walks differ"]
           :else [(:file x) :pass ""])))))
 
 (defn- compare-record [label ^String path rows]
@@ -257,9 +345,25 @@
                                       [o e cd] (outs (:subject c))
                                       v (first (judge-run orr (str src "/" (:file ox)) o e cd))]
                                   [(:id c) (if (= :fail v) :ok :wrong) (str "the subject's output against " (:other c) "'s CHECK lines: " (name v))])
-                    :break (let [[o e cd] (outs (str "control:" (:id c)))
-                                 v (first (judge-run r (str src "/" (:file x)) o e cd))]
-                             [(:id c) (if (= :fail v) :ok :wrong) (str "with " (:op c) " broken: " (name v))])
+                    (:break :rv-mutate :no-rv)
+                    (let [[o e cd] (outs (str "control:" (:id c)))
+                          v (first (judge-run r (str src "/" (:file x)) o e cd))]
+                      [(:id c) (if (= :fail v) :ok :wrong)
+                       (str (case (:kind c)
+                              :break (str "with " (:op c) " broken")
+                              :no-rv "without the runtime verification's checks"
+                              :rv-mutate (str "with the side table's " (pr-str (:from c)) " made " (pr-str (:to c))))
+                            ": " (name v))])
+                    :walk-mutate (let [w (slurp-or (str work "/rt/" (:name x) ".walk") "")
+                                       ls (vec (str/split-lines w))
+                                       i (long (:line c))
+                                       mut (if (< (inc i) (count ls))
+                                             (str (str/join "\n" (assoc ls i (str i "\t" (second (str/split (ls (inc i)) #"\t")))))
+                                                  "\n")
+                                             w)
+                                       same (= mut (slurp-or (str work "/gen/" (:name x) ".walk") ""))]
+                                   [(:id c) (if same :wrong :ok) (str "the driver's walk with op #" i " named as #" (inc i) ": "
+                                                                       (if same "the same as Arbace's" "differs"))])
                     :beside-mutate (let [rt (str work "/rt/" (:name x) ".mlir")
                                          t (m/slurp-latin1 rt)
                                          i (.indexOf ^String t ^String (:from c))]

@@ -3,7 +3,9 @@
 #
 #   bin/repr-mlir eval [--record] [--only LIST] [--keep]   the Integration tests of test/mlir/mliri-files.txt (or LIST: paths under
 #       mlir/test, one a line) read by repr/mlir, each module's generic print handed to the light driver, which prints it back
-#       (the :beside check) and runs each RUN line's mlir-runner entry with the pipeline skipped; the outputs judged by the tests'
+#       (the :beside check, with its walk of the ops: the runtime verification's side tables' keys) and runs each RUN line's
+#       mlir-runner entry with the pipeline skipped (-generate-runtime-verification's checks from Arbace's side table
+#       gen/NAME.rv.tsv); the outputs judged by the tests'
 #       own CHECK lines (arbace.filecheck), against test/mlir/eval-results.edn and test/mlir/eval-beside.edn (--record writes them),
 #       every non-pass in a class of test/mlir/divergences-eval.edn, the negative controls of test/mlir/controls-eval.edn as they
 #       must be; work in .tmp/mliri/eval (--keep: not cleared first)
@@ -56,6 +58,7 @@ mliri_eval() {
   # the driver: each module printed back, each run run (stdout, stderr, the exit status), under a CPU and wall limit each
   while IFS=$'\t' read -r name _; do
     "$mliri_exe" print "$work/gen/$name.mlir" > "$work/rt/$name.mlir" 2> "$work/rt/$name.err" || rm -f "$work/rt/$name.mlir"
+    "$mliri_exe" walk "$work/gen/$name.mlir" > "$work/rt/$name.walk" 2>> "$work/rt/$name.err" || rm -f "$work/rt/$name.walk"
   done < <(awk -F'\t' '$3 == "read" {print $1}' "$work/files.tsv")
   while IFS=$'\t' read -r id name args; do
     local b=$work/out/$(printf '%s' "$id" | tr '/#:' '___') rc=0
