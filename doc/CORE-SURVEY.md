@@ -1,0 +1,924 @@
+# The core: one program representation for every crop — survey
+
+Status: survey, 2026-12-08, at the user's request: the ultimate goal the user set that day, a definitive Arbace language on which
+eval and AOT work for every crop, the crops reduced to read and print. This is a design document only. No code under `arbace/`,
+`go/`, `bin/`, `tools/` or `test/` changed; the only file written is this one. Nothing here is adopted. The decisions are the user's,
+as proposals CRS1-CRS24 (§4); the stages are CR0-CR12 (§5). The user will refine the direction step by step, and this survey is
+meant as the first step's material, not as a plan to start.
+
+Base: branch `core-survey-1208` from `main` `24aeb29ac`. The work was reading and light counting (`wc -l`, `grep`):
+
+- CLAUDE.md, every crop's SPEC.md and survey (doc/go, doc/c, doc/C23-SURVEY.md, doc/cpp, doc/llvm, doc/rust, doc/scheme,
+  doc/ocaml, doc/python, doc/haskell, doc/wasm, doc/asm, doc/classes, doc/jvm), doc/FUTAMURA-SURVEY.md, doc/STANDALONE-SURVEY.md,
+  doc/go/SPEED-NOTES.md, doc/go/EVAL-SPEED.md, doc/go/BUILD.md, doc/mlir/MLIR-SURVEY.md, doc/js/JS-SURVEY.md,
+  doc/classes/CLASSFILE-CROP-SURVEY.md, doc/asm/RISCV64-SURVEY.md;
+- three branches of the remote `mac`, read with `git show` only: `mac/kernel-demo-survey-1207` (doc/KERNEL-DEMO-SURVEY.md),
+  `mac/rf14a-compiled-front` (`RF14A-NOTES.md`), `mac/asm-rv-1207` (RISC-V), and the log of `mac/mlir-1208`;
+- the gate build of 2026-12-08 (`jb5-host-1208`, key `321c57ec0931`): its log and its outputs in the main checkout's
+  `.tmp/gate-exe/321c57ec093123cef791/amd64/`, listed and sized (`ls`, `du`);
+- primary sources on the web for the prior art (§3), each cited by URL. Nothing was cloned or downloaded.
+
+No Arbace executable was built or run. No lock was taken. Counts are `wc -l` over `.ae` files (comments and blank lines included)
+unless a row says otherwise; a count from a heuristic (heads by grep) is marked **estimate**. A fact read from memory and not
+confirmed from a fetched page is marked **to verify**.
+
+Words used throughout:
+
+- **a crop**: one of the languages Arbace reads, evaluates, compiles and prints: the fourteen rows of `test/reap/cells.edn`
+  (Clojure, Java, Go, C, C++, Scheme, OCaml, Python, LLVM IR, Rust, Haskell, x86-64, arm64 and WebAssembly), with RISC-V's
+  assembly (built on `mac/asm-rv-1207`) and the JVM's class files (repr/jvm, JV0-JV1 on main) beside the matrix. MLIR (unparked
+  2026-12-08, `mac/mlir-1208`) and JavaScript (surveyed, doc/js/JS-SURVEY.md) are the candidates for the next ones.
+- **crop forms**: a crop's own forms, the output of its reader (Go forms, C forms, Rust forms, ...), each specified in its SPEC.md.
+- **the core**: the program representation this survey is about: one data structure for a program of any crop or of several,
+  on which one evaluator and one compiler work. The user calls the language it represents **the definitive Arbace language**.
+  The survey uses "core forms" for its data.
+- **a lowered representation**: what an evaluator actually runs, when it is not the crop forms (Scheme's core forms, OCaml's
+  Lambda, Haskell's STG, C's node program, ...).
+- **the managed world**: values that Go's garbage collector owns (Clojure's, Java's, Go's, Python's, Scheme's, OCaml's,
+  Haskell's). **The flat world**: a byte-addressed address space (`go/arbace/crt`'s `Mem`, x86i's and a64i's `emu`, wai's linear
+  memory), where a pointer is an integer and an object is its bytes (C, C++, LLVM IR, Rust, the assembly crops, Wasm's memory).
+- **a semantic dialect**: a set of core operations with one meaning (MLIR's word, §3.1): a dialect for flat memory, one for
+  managed objects, one for control, and so on (CRS1).
+
+## Summary
+
+- **The user's direction, condensed**: the crops become read and print modules, preferably attached to the one Arbace REPL at
+  run time; eval and AOT work on the definitive Arbace language, crop-agnostic, able to represent every crop, mixed sources
+  included, in one data structure. Readers are the project's main takeaway; printers are what funds it (transpilation). Two more
+  crops, then none for a while; then the common representation, speed and space, and the bridges between the core and the
+  crops' native formats.
+- **There is no common representation today, but there are three hubs** (§1.4):
+  - **C's node program** is the evaluator and compiler of four crops: C, C++, LLVM IR and Rust all end in `arbace.cpp.lower`
+    (LLVM forms → C forms), `arbace.c.build` (C forms → node program) and ci or cf2g. Haskell's, OCaml's and Python's runtimes
+    also call C through it (`go/arbace/hs/cprog.ae`, `go/arbace/oicapi`, `go/arbace/clib`).
+  - **Java forms** carry three crops to Go: Clojure (c2j), Java, and OCaml (o2j, Lambda → Java forms), all through j2g.
+  - **Go forms** are the sink of every AOT route but the assembly crops' (which write ELF themselves): j2g, cf2g, Scheme's,
+    Python's and Haskell's AOT emit Go forms, and wai's w2g emits Go text.
+- **Fourteen crops run on about ten different lowered representations** (§1.3): Clojure's `Code` nodes, Java's `CF` nodes, Go
+  forms, C's node program, Scheme's core forms (10 heads), OCaml's Lambda, Python's IR (about 80 ops), Haskell's STG (about 36
+  heads), wai's internal code and machine code. Each has its own machine in Go forms; together the machines and their runtimes
+  are about 243,000 lines of Go forms (§1.1), most of it Python's runtime.
+- **The crop forms are syntax, not semantics.** C forms reuse Go forms' vocabulary and C++ forms extend C forms (doc/c/SPEC.md
+  principle 1, CS6 (a); doc/cpp/SPEC.md, CP10), but inside a C declaration `+` means C's `+`: the same head has a different
+  meaning per context. What each evaluator knows that its forms leave implicit (§1.2) is large for C++ and Rust (all of Sema, trait
+  resolution, monomorphisation, layout), moderate for Go, C, OCaml, Python and Haskell, and small for LLVM IR, STG and Wasm. **The
+  core's first job is to make semantics explicit**, where the crop forms only have to round-trip.
+- **Mixing exists in three shapes and none is one data structure** (§1.5): Java forms are special forms of Clojure's compiler (one
+  value model); Go and C forms are macros that hand their quoted forms to a per-crop REPL state (Go values cross by Go type, C
+  values do not cross at all: only the exit status); mixed programs are separate trees linked at build time through `IFn` and
+  goi's table.
+- **The costs that motivate "speed and space" are measured** (§1.6): the gate build of 2026-12-08 took 13,434 s (3 h 44 min), two
+  j2g runs of 3,496 s and 3,265 s among it; j2g's closed world is 47,665 classes (209,233 methods reached) and the executable is
+  858 MB. The Rust front is 55,050 lines evaluated, 81% of its time in the evaluator; c2j makes 11,898 classes (69 MB of Java
+  forms) of it.
+- **Prior art (§3)** teaches four things that fit Arbace: MLIR's multi-level IR (one generic shape, many dialects, progressive
+  lowering, locations); Truffle's message-based interop and its managed C (Sulong); the WebAssembly component model's shared-nothing
+  boundaries with lifting and lowering; Racket's languages as libraries and Nanopass's many small passes. It also warns: the CLR's
+  common type system and the JVM bend every language to one object model, and each single-language IR (GHC Core, Lambda, MIR, SIL,
+  Go SSA) is good because it is specific.
+- **The recommendation in one paragraph** (§4): a multi-level core, not one level (CRS1 (c)): crop forms at the top (unchanged, the
+  readers' and printers' data), Go forms at the bottom (unchanged, the back end's input and goi's), and between them a small
+  kernel of generic operations with regions, in MLIR's shape as Clojure data (CRS2 (b)), carrying semantic dialects (flat memory,
+  managed objects, control, numerics, laziness) that each crop lowers into, two memory worlds with explicit boundaries (CRS3 (b)),
+  delimited control as the one control primitive (CRS7 (b)), and per-crop interpreters kept as the oracles of the core's
+  evaluator (CRS17 (c)). Start from the hub that exists (C's node program, which already serves four crops) and the transpilation
+  pair that is funded and planned (C → Rust, the kernel-demo's c2r), and grow the core by raising existing lowerings into it, one
+  crop at a time, each step proved byte for byte against the crop's recorded verdicts (§5).
+- **Decide first** (§6): CRS1 and CRS2 (the core's level and shape), because MLIR's forms (`doc/mlir/SPEC.md`, ML1, being written)
+  and c2r (K1-K2 of the kernel-demo) are the two pieces of work in progress that could become the core's kernel and its first pass,
+  or two more one-off representations.
+
+## 0. The request
+
+The user's foundation concepts (2026-12-08, condensed in the brief, the user's words where quoted):
+
+1. The crops "ought to become, effectively, read and print modules only, preferably dynamically attached to the single Arbace
+   REPL runtime".
+2. Eval and AOT work on "the definitive Arbace language". It is crop-agnostic as much as possible and can represent all the crops,
+   from possibly mixed sources, in a single data structure: **the program representation**.
+3. Constructing that language needs a deep understanding of programming paradigms in general: that is why so many languages were
+   vendored or reimplemented, for academic value, practicality and popularity.
+4. Readers (parse, represent, eval, AOT) are the project's main takeaway. Printers are more valuable for funding, because
+   transpilation is popular.
+5. Two more crops join soon, then no more for a while. Then the emphasis shifts to the common representation, to speed and space,
+   and to the bridges between the core and the crops' native formats.
+6. The user will refine this step by step. Nothing is decided yet.
+
+This survey reads (1) and (2) as two separable goals. Read-and-print modules is about **where the crop ends** (its forms are the
+boundary; its evaluator is no longer the product). The single representation is about **what is below** that boundary. The first
+can be approached crop by crop; the second needs a few early decisions that are expensive to change (§6).
+
+## 1. Where things stand (measured)
+
+### 1.1 The crops at a glance
+
+Heads are the crop forms' distinct head symbols, counted from the SPEC's tables or the converter's emitted symbols (**estimates**,
+±15%). "Machine" is the evaluator's back end in Go forms (`go/arbace/...`), lines by `wc -l`; the analysis in Arbace (`arbace/...`)
+is listed apart where it is large.
+
+| crop | forms (heads) | read | what eval runs | machine (lines) | AOT route | print |
+|---|---|---|---|---|---|---|
+| Clojure | 25 special forms (+13 of the Java forms, `Compiler.ae`'s `specials`) | `LispReader` 1,291; repr/clojure for `.clj` | `Expr` trees closure-compiled to `Code` nodes at first call | the core's `Compiler.ae` 14,280 + generated `CompilerNodes.ae` 11,525 | c2j → Java forms → j2g → Go forms → gc | `pr`; repr/clojure byte for byte |
+| Java | 13 special forms, 19 macros (`doc/classes/SPEC.md` §9.5) | native parser + converter, `arbace/repr/java` 27,801 | analyzed nodes → `CF` nodes (`arbace.classes.interp`) | in `Compiler.ae` (CF, about 2,500) + `arbace/classes` 9,471 | j2g → Go forms → gc | `:full` byte for byte; javac's class files byte for byte |
+| Go | about 107 (`doc/go/SPEC.md` §13.5) | native (go/parser compiled as Go forms) | **the Go forms themselves**, checked, as typed closures | goi 8,996 (+ `arbace/go` 21,091) | repr/go print → gc | `:full` byte for byte |
+| C | about 115, Go forms' vocabulary + 71 `c/` symbols | native port of cc, 13,064 | C forms → checker → **node program** → closures over `crt` memory | ci, cinterp, crt 8,124 (+ `arbace/c` 10,337) | node program → cf2g → Go forms | `:full` byte for byte |
+| C++ | C's + about 70 `cpp/` heads (`doc/cpp/SPEC.md`) | native parser 10,463 (repr/cpp 30,108) | **LLVM IR** (clang's recorded packs, or the own `sema`/`codegen`) → C → node program | ci (+ `arbace/cpp` 42,115 without tables) | → cf2g | `:full` byte for byte |
+| LLVM IR | about 85 (22 top-level + opcodes) | native, `read.ae` 1,380 (+ verifier 5,031) | `arbace.cpp.lower` → C forms → node program | ci (+ `arbace/llvm` 711) | → cf2g | `:full`; clang's objects byte for byte |
+| Rust | about 25 `rs/` item heads + about 40 inside (estimate) | native, repr/rust 12,178 | **rustc's IR** (recorded packs) → C → node program; the own front (MIR → LLVM forms) in progress | ci (+ `arbace/rust` 41,329, `front/` 35,378) | → cf2g | `:full` byte for byte |
+| Scheme | 6 escapes; a program is data. Core forms: 10 heads | native, 3,669 | psyntax's expansion → **core forms** → nodes over a heap continuation | si 18,320 | core forms → Go forms (`arbace/scheme/aot.ae`) | `:full` byte for byte |
+| OCaml | about 108 (Parsetree, `doc/ocaml/SPEC.md` §12) | native, Menhir's automaton built (repr/ocaml 29,865) | native typer (14,165) → **Lambda** → closures | oi 16,582 (+ oicapi 2,364) | Lambda → **Java forms** (o2j, 1,687) → j2g | `:full` byte for byte |
+| Python | 112 (`Parser/Python.asdl`, `doc/python/SPEC.md` §13) | native, pegen's grammar, 8,208 | `scope` + `compile` → **pyi's IR** (about 80 ops) → frame machine | py 141,741 (130,519 without tables; mostly the runtime) | IR → Go forms (`arbace/python/aot.ae`) | `:full` byte for byte |
+| Haskell | about 30 `hs/` top heads (+ expressions); STG: about 36 | native, GHC's lexer and parser ported (repr/haskell 49,091) | **STG** (GHC's dumps, or the native front: rename, typecheck, desugar, simplify, CoreToStg) → eval/apply machine | hs 14,637 | STG → Go over hsi's machine (`go/arbace/hs/aot.ae`) | `:full` byte for byte |
+| WebAssembly | 15 items + 493 instructions (generated `ops.ae`) | native, 3,648 | **the bytes**: wai's own decoder and validator → flat internal code | wai 14,393 | w2g → **Go text** (not forms) | `:full` byte for byte |
+| x86-64 asm | open: a head per directive and mnemonic, from LLVM's tables | native, 6,017 (with arm64) | **machine code** of a static ELF (x86i) | x86i 6,304 + emu 1,770 | own encoder, linker, ELF/Mach-O/COFF writers (no Go) | `:full` byte for byte |
+| arm64 asm | as x86-64 | as above | machine code, or the forms lowered to `Inst` (a64i) | a64i 12,101 | as above | as above |
+
+The machines in Go forms sum to about 243,000 lines (goi 8,996, ci/cinterp/crt 8,124, si 18,320, oi 16,582, py 141,741, hs 14,637,
+wai 14,393, x86i 6,304, a64i 12,101, emu 1,770). With RISC-V (`mac/asm-rv-1207`: rv64i 4,383) and repr/jvm the picture does not
+change: RISC-V is a third CPU on emu, repr/jvm reads and prints only.
+
+Runtime libraries, by crop:
+
+| crop | library | as what |
+|---|---|---|
+| Clojure, Java | `arbace/lang` (57,789), jrt (`go/arbace/jrt` 52,136, hand-written Go forms), `overlay/jdk` (122,447), `jdk/forms` (696,705 lines of Java forms, 4,283 files) | translated by j2g; jrt's strings are UTF-16 |
+| Go | Go's standard library, compiled, listed in goi's table (`go/arbace/gotable.edn`, about 117 packages, estimate); its declarations embedded as a digest (about 18 MB) | compiled Go; some generic packages interpreted |
+| C, and C++, LLVM IR, Rust | musl 1.2.6 as C forms (1,538 files, 62,557 lines of C); `crt`'s natives (syscalls, setjmp, signals) | C forms, interpreted or cf2g'd |
+| C++ | libstdc++ 15.2 and libsupc++: 198 units compiled to IR by clang once, about 38 MB of IR, lowered | LLVM forms → C forms |
+| Rust | std of rust-src 1.99.1: 110 units built to IR by Cargo, about 51 MB of IR, 94 lowered; compiler_builtins as ci's ports | LLVM forms → C forms |
+| Scheme | `scheme/lib` (61 files, 11,407 lines: R6RS, R7RS, SRFIs, Chibi's), psyntax (476 KB) | Scheme text, expanded at load |
+| OCaml | the stdlib, typed natively; 444 externals ported to Go (`go/arbace/oi/ext_*`); real C stubs on ci (oicapi) | Lambda; Go; C on ci |
+| Python | CPython 3.14.10's `Lib/` compiled at import; the C modules re-implemented in Go (113 `builtins_*` files, `pyexpat`, `pyssl`, `pysqlite3`, ...); C libraries (bzip2, xz, zstd, sqlite) as ci node programs (`go/arbace/clib`) | IR; Go; C on ci |
+| Haskell | the boot libraries' STG (ghc-prim, ghc-bignum, ghc-internal, base, ...), GHC's dumps packed; the RTS in Go (`rts.ae`, `cbits.ae`); a program's C on ci | STG; Go; C on ci |
+| WebAssembly | WASI preview 1 in Go (`wasi.ae` 1,060), a headless JS world for Go's `js/wasm` | Go |
+| asm | no libc: system calls to emu's kernel, then `crt`'s | Go |
+
+### 1.2 What each evaluator knows that its forms leave implicit
+
+| crop | implicit in the crop forms, known to the evaluator or its front | where the knowledge lives |
+|---|---|---|
+| Clojure | reflection on unhinted calls, boxing and primitive channels, overflow checks in `Numbers`, var indirection, class init guards | `Compiler.ae`, `Numbers`, `Reflector` |
+| Java | the converter writes names, declared types, overload tags, erasure casts, evaluation-order temporaries (`doc/classes/SPEC.md` §7); still implicit: class init order (JLS 12.4.2), wraparound, `finally` with jumps, a lambda's target type | `arbace.classes.analyze` re-resolves (JLS 15.12.2, erased) |
+| Go | written as annotations from go/types: constant values, type arguments, embedded paths, `:=`'s new or reuse, init order, some expression types (`doc/go/SPEC.md` §11.1); derived: method sets, layout, implicit `&` and `*`, interface conversions | `arbace.go.check`, which also verifies the annotations |
+| C | types, promotions and the usual arithmetic conversions, layout by the SysV psABI as gcc lays it out, linkage, constant expressions, `_Generic` | `arbace.c.check` |
+| C++ | all of Sema and CodeGen: lookup, overloads, implicit conversions and members, templates (kept as written, instances as facts beside), vtables, RTTI, Itanium layout and mangling, cleanups, exceptions | clang (the packs) or `arbace.cpp.sema` 22,765 + `template` 10,015 |
+| Rust | macro expansion (the forms are unexpanded), name and trait resolution, inference, monomorphisation, drop elaboration, layout, const evaluation | rustc (the packs) or `arbace/rust/front` (layouts still the helper's `layout_of`) |
+| LLVM IR | little: the IR is typed and explicit; the data layout must be clang's x86-64 | `arbace.cpp.lower` |
+| Scheme | hygiene and phases (resolved before si sees code); tail calls, call/cc, dynamic-wind, handlers belong to the machine | psyntax; si |
+| OCaml | types (erased into Lambda), pattern compilation, labelled and optional arguments, functors, unboxing decisions | the native typer, Translcore, Matching, Translmod |
+| Python | scopes (local, cell, free, global), comprehension inlining, deferred annotations, `__class__` cells; the object model (slots, descriptors, MRO, metaclasses); CPython's hashing | `arbace.python.scope`, `compile`; `go/arbace/py` |
+| Haskell | instance selection, defaulting, deriving, fixity, layout, `Typeable` evidence; in STG laziness and dictionaries are already explicit | the native typecheck (7,828) or GHC |
+| WebAssembly | stack types and heights (recomputed at decode), label targets | wai's decoder and validator |
+| asm | instruction semantics (the tables give syntax and encoding only), implicit register effects, undefined flag bits | x86i's `sem*` families, a64i's exec, fp and simd files |
+
+The pattern: **the forms record syntax faithfully (every crop prints back byte for byte) and the semantics sit in a per-crop
+front and machine**. Only three crops' forms are close to their meaning: LLVM IR, Wasm and Go (with its annotations).
+
+### 1.3 The lowered representations that exist
+
+| representation | of which crops | heads or ops | made by | run by | compiled by |
+|---|---|---|---|---|---|
+| `Expr` / `Code` nodes | Clojure | 56 `Expr` kinds (estimate), 41 + 43 `Code` kinds; c2j's `defnode` 6 kinds | `Compiler` | the closure compiler | c2j → Java forms |
+| `CF` nodes | Java forms | typed `eval`, `evalJ`, `evalD`, `exec`, `test` | `arbace.classes.analyze`, `interp` | `Compiler$CF` | j2g |
+| Go forms (checked) | Go; the sink of most AOT | about 107 | repr/go; j2g, cf2g, Scheme's, Python's AOT | goi | gc |
+| C's node program | C, C++, LLVM IR, Rust; C libraries of Python, OCaml, Haskell | commands `fn native static data at alias fnalias start code init` | `arbace.c.build` | ci | cf2g |
+| LLVM forms | LLVM IR; C++ and Rust on their way to C | about 85 | repr/llvm; `arbace.cpp.codegen`; `arbace.rust.back.codegen` | (lowered to C first) | (lowered to C first) |
+| MIR forms | Rust's own front (in progress) | doc/rust/MIR.md | `arbace.rust.front` | (lowered to LLVM forms) | |
+| Scheme core forms | Scheme | 10 | psyntax | si | `arbace.scheme.aot` |
+| Lambda | OCaml | Lambda's constructors | the native typer, or ocamlc | oi | o2j → Java forms |
+| pyi's IR | Python | about 80 ops | `arbace.python.compile` | pyi's frame machine | `arbace.python.aot` |
+| STG | Haskell | about 36 | the native front, or GHC | hsi | `go/arbace/hs/aot.ae` |
+| wai's internal code | Wasm | flat `Ins` with stack heights | wai's decoder | wai | w2g (Go text) |
+| machine code | the assembly crops | the ISA | the own encoder and linker | x86i, a64i, rv64i | (it is the output) |
+
+Ten evaluated representations for fourteen crops, five AOT routes (j2g, cf2g, a crop's own emitter of Go forms, w2g's Go text, the
+own native back end), four of them ending in Go. None of the lowered representations is shared between a managed crop and a flat
+one; one (the node program) is shared among the four flat crops.
+
+### 1.4 The graph today
+
+```
+ MANAGED WORLD (Go's GC)                                   FLAT WORLD (crt's byte-addressed memory)
+
+ Clojure ─c2j─┐                                            C ──────────────check, build──┐
+ Java ────────┼─► JAVA FORMS ─j2g─┐                        C++ ─clang packs / own codegen─┐   │
+ OCaml ─typer─► Lambda ─o2j──┘    │                        Rust ─rustc packs / own MIR───► LLVM FORMS ─cpp.lower─► C FORMS
+                                  │                        LLVM IR ──────────────────────┘                        │
+ Go ─────────────────────────────►├─► GO FORMS ─repr/go─► gc ◄──cf2g── NODE PROGRAM ◄─────────────────────────────┘
+ Scheme ─psyntax─► core forms ────┤        ▲                              │ ▲
+ Python ─compile─► pyi IR ────────┤        │ goi                          ci │ Python's clib, OCaml's oicapi,
+ Haskell ─front─► STG ────────────┘                                          │ Haskell's cprog: C called from the managed machines
+ Wasm ─decode─► wai code ─w2g─► Go text ─► gc                              (identity words for managed objects, cprog.ae)
+ x86-64, arm64 ─own encoder, linker─► ELF (no Go)            x86i, a64i on emu's memory; hsi's asm.ae uses x86i
+```
+
+Three hubs, then: **Java forms** (the JVM's object model, for Clojure, Java and OCaml's AOT), **C's node program** (the flat model,
+for C, C++, LLVM IR and Rust, and the managed machines' C), and **Go forms** (everything's back end). The flat hub is the most
+general today: four crops and three runtimes' foreign calls go through it, and it already has the parts a core needs (a checker, a
+builder, an interpreter, a compiler, a REPL, a printer back to source).
+
+### 1.5 Mixing today
+
+| shape | how | what crosses | limits |
+|---|---|---|---|
+| Java forms in a Clojure namespace | special forms of Clojure's compiler (`class*`, `label*`, ...); a fn using them compiled whole by `arbace.classes` | one value model: Java objects and `IFn` | none at the boundary; it is one language |
+| Go forms in a Clojure namespace (`arbace/go.ae`, 368 lines) | macros hand the quoted form to `arbace.go.repl`, which checks and defines it as a var of `go.<path>` | by Go type: `int` → `Long`, `string` → `String`, results as vectors, everything else an opaque `GoValue`; an Arbace fn passed to Go becomes a Go func; Go calls Arbace through the package `arbace` | Java forms and Go forms meet only through `IFn` |
+| C forms in a Clojure namespace (`arbace/c.ae`, 51 lines; `test/c/repl/letters.ae`) | macros declare units into `arbace.c.repl`; `(c/run-main 'ns)` links with musl and runs `main` | argv strings in, the exit status out | no call of a C function from Clojure, no C value visible |
+| a mixed program (`test/programs/mixed`, `bin/arbace-go --build-program`) | separate trees `src/`, `java/`, `go/`, compiled separately and linked by `go build` | Clojure → Java by static calls, Clojure → Go through goi's table's vars, Java → Clojure through `IFn` | no Go → Java except through Arbace objects; no C |
+| a managed machine calling C (hsi `cprog.ae`, oi `oicapi`, pyi `clib`) | a node program loaded into ci over the machine's own `crt` memory | integers, floats and addresses; a managed object as an "identity word" (a pinned byte array's address, else a unique unmapped address) | per crop, hand-written each time |
+
+No source mixes two foreign crops, and no mixed program is one data structure: the mixing is by linking, by `IFn`, or by a
+per-crop foreign-call bridge into ci.
+
+### 1.6 Costs (speed and space)
+
+| what | measured | source |
+|---|---|---|
+| the gate build (stage 0 → both executables) | **13,434 s** (3 h 44 min): first build j2g 1,737 s + `go build` 1,553 s; c2j 1,292 s; shipped build **j2g 3,496 s** + `go build` 682 s; test build 4,433 s (**j2g 3,265 s**, `go build` 1,038 s) | `jb5-host-1208`'s `.tmp/gate-build.log`, 2026-12-08, key `321c57ec0931` |
+| j2g's closed world | 47,665 classes, 209,233 methods reached | `.tmp/gate-exe/321c57ec…/amd64/j2g/report.edn` |
+| j2g's output | 592 MB (`gen`) + 733 MB (`prog`) of Go forms; `aot/` 289 MB | `du` of the same directory |
+| the executable | **858,185,888 bytes** (tests 868,454,560) | `ls -l` |
+| the Rust front | 57 files, 55,050 lines, evaluated; **81%** of the mutator's samples under an evaluator frame | `mac/rf14a-compiled-front:RF14A-NOTES.md` |
+| the Rust front compiled by c2j | 56 units, 11,898 classes, **69 MB of Java forms**, 5 min 10 s, peak 8.1 GiB | same |
+| the evaluator against compiled | compiled namespaces 3.2× faster than evaluated; the closure compiler 12.8× faster than the old tree walker; the evaluator 54× slower than HotSpot (geometric means) | doc/FUTAMURA-SURVEY.md §3.3; doc/go/SPEED-NOTES.md |
+| the Java forms' interpreter | 14 to 40× faster than the Clojure evaluator on the same work | doc/FUTAMURA-SURVEY.md §3.4 |
+| `go build` of jrt and lang (2026-11-20) | jrt 92 MB of Go, 332 s; arbace/lang 67 MB, 349 s; j2g peak 27.5-29.0 GiB | doc/go/BUILD.md, "The build in bounded steps" |
+
+Two observations. The expansion is large at each step of the compiled pipeline: 55,050 lines of Rust front become 69 MB of Java
+forms, and the program's j2g output is 1.3 GB of Go forms for an 858 MB executable. And the cost is whole-program: j2g translates
+the closed world in one run, so a change to one namespace pays about an hour of j2g twice in the gate build. Both are what CRS20
+and CRS21 address.
+
+## 2. The paradigm axes
+
+For each axis: what the crops need, how each does it today (from §1 and the specs), and what the core must provide. The tables
+group crops that do the same thing.
+
+### 2.1 Evaluation strategy
+
+| strategy | crops | how today |
+|---|---|---|
+| strict, applicative order | all but Haskell | each machine |
+| strict with explicit laziness | Clojure (lazy seqs, `delay`), OCaml (`Lazy`, `caml_lazy*`), Scheme (`delay`, `force`), Python (generators), Rust (iterators: library) | library values |
+| lazy by default (call by need) | Haskell | STG: thunks, update frames, eager blackholing, `<<loop>>` (hsi) |
+| evaluation order specified | Java (JLS left to right), Go (spec's order), OCaml (unspecified, right to left in practice), C (unsequenced: UB) | the converter writes temporaries (Java), the checker orders (Go) |
+
+**The core needs**: strict evaluation with an explicit `thunk`/`force` pair and update semantics (GHC's STG, the model, §3.7), and
+an explicit sequencing rule: core forms evaluate in a defined order, and a crop whose order is unspecified chooses one when it
+lowers (as Java's converter already writes temporaries).
+
+### 2.2 Control
+
+| mechanism | crops | how today |
+|---|---|---|
+| exceptions with unwinding | Clojure, Java (Go panics, `jrt.Catch` + `recover`), Python (exception tables in the IR), OCaml (panics of `*Exn`), Haskell (`catch#` frames, masking, asynchronous exceptions), Scheme (R6RS conditions, `raise-continuable`), Go (panic/recover) | each machine's own; Go panics in most |
+| exceptions in flat code | C++, Rust (panics), LLVM IR (`invoke`, `landingpad`) | a pending flag after every call that may unwind (`arbace/cpp/rt/eh.c.ae`, `arbace/rust/rt/eh.c.ae`): no host unwinding |
+| non-local jumps | C (`setjmp`/`longjmp`: a native that unwinds ci's frames), `goto` into blocks (ci's labels as codes) | ci |
+| first-class continuations | Scheme (multi-shot `call/cc`, O(1) capture of a heap frame list, dynamic-wind) | si's heap continuation; not across a Go primitive's callback (`go/arbace/scm/eval.ae:205`) |
+| effects and one-shot continuations | OCaml 5 (effect handlers) | a goroutine per fiber, one-shot (`Continuation_already_resumed`) |
+| generators, coroutines, async | Python (generators and coroutines as frame objects; AOT as state machines), C++20 coroutines (`cpp/co-await`, lowered by clang), Rust async (lowered by rustc to state machines) | per crop |
+| green threads | Haskell (a run queue, 20,000-node slices), Go (real goroutines) | hsi's scheduler; Go's |
+| OS threads | Java, Clojure, C, C++, Rust, OCaml domains, Python threads | goroutines everywhere (under a lock in OCaml and Python) |
+| tail calls | Scheme (required), Haskell (by construction), OCaml (self calls as loops in o2j, general in oi), Wasm (`return_call`), Clojure (only `recur`) | the machines; compiled Go has none |
+
+**The core needs** one general control primitive and its cheap special cases. The general one is **delimited continuations**
+(prompts and control operators, or effect handlers): exceptions, generators, async, OCaml's effects and Scheme's `call/cc` are all
+expressible in them. The special cases (unwinding, a loop, a tail call, a one-shot resume) are what the compiler must make cheap.
+On Go the implementation choices are few and known (CRS7): an explicit heap stack (si, hsi, pyi's frames: multi-shot, slow), a
+goroutine per fiber (oi: one-shot, cheap enough), Go's runtime coroutines (`runtime/coro.go`'s `newcoro`/`coroswitch`, which
+`iter.Pull` uses: one-shot; Arbace already patches Go's runtime in `overlay/go/runtime`), or a CPS or state-machine transform
+in the compiler (Python's and Scheme's AOT, rustc's async).
+
+### 2.3 Memory
+
+| model | crops | how today |
+|---|---|---|
+| garbage-collected objects | Clojure, Java, Go, Python, Scheme, OCaml, Haskell, Wasm's GC types | Go's collector: the machines' objects are Go values |
+| a flat byte-addressed space | C, C++, LLVM IR, Rust, Wasm's linear memory, the assembly crops | `crt`'s `Mem` (slabs, 8 MiB stack, musl's `malloc`); emu's pages with R/W/X; wai's byte slice of 64 KiB pages |
+| ownership and borrowing | Rust | checked by rustc (or the own front's passes), erased before IR |
+| pointers into managed memory | Go (`unsafe.Pointer`, real cells: `(addr x)` is a real `*T`), Haskell (pinned byte arrays moved into crt's space on request), Python's ctypes | per crop |
+| manual memory in managed code | Go's `unsafe`, Java's `Unsafe` (jrt), OCaml's `Obj` | jrt; oi |
+| layout under the program's control | C, C++, Rust (`repr(C)`), Go (struct layout), LLVM IR (data layout) | ci's checker, the IR's layout, Go's |
+
+**The core needs** two worlds, both first class: managed objects (Go's GC) and flat memory (an address space of bytes with
+layout), and explicit operations between them: pin or copy a managed byte array into flat memory, give a managed object an
+identity word in flat memory (as hsi does), wrap a flat region as a managed view. Ownership is a front's check and a printer's
+attribute, not a core semantics (CRS3).
+
+### 2.4 Typing
+
+| discipline | crops | how today |
+|---|---|---|
+| dynamic | Clojure, Python, Scheme | runtime tags |
+| static nominal, erased generics | Java | analyzed types; generics only in declarations |
+| static structural interfaces, generics by instantiation | Go | `arbace.go.check` |
+| static, layout-bearing | C, LLVM IR, Wasm (validated stack types) | the checkers |
+| Hindley-Milner with modules and functors | OCaml | the native typer (14,165 lines), erased into Lambda |
+| HM with type classes, type families, GADTs | Haskell | the native typecheck (dictionary passing), erased into STG |
+| templates and concepts | C++ | Sema and template instantiation, erased into IR |
+| traits, monomorphisation, lifetimes | Rust | rustc or the own front, erased into IR |
+| none (registers and widths) | the assembly crops | |
+
+**The core needs** types at two strengths: the **representation types** every core operation is checked against (integer widths,
+floats, pointers, managed references, aggregates with layout, function signatures: what the compiler must know), and the **source
+types** as attributes, kept for the printers and for transpilation (a Rust lifetime, a Haskell class constraint, a Java generic
+signature), not checked by the core. Every typed crop already erases its types before its machine runs; the core keeps them
+beside the code instead of dropping them (CRS8).
+
+### 2.5 Dispatch
+
+| mechanism | crops | how today |
+|---|---|---|
+| virtual methods (vtables) | Java (inline caches in `CF`), C++ (vtables in the IR) | per machine; data in flat memory for C++ |
+| interfaces (itables, dynamic type) | Go (inline caches by dynamic type), Java | goi; j2g |
+| protocols and multimethods | Clojure | the runtime (three calls a protocol call in the evaluator) |
+| traits (vtables for `dyn`, monomorphic otherwise) | Rust | in rustc's IR |
+| type classes (dictionaries) | Haskell | dictionary passing, explicit in STG |
+| duck typing with descriptors and MRO | Python | type slots, C3 MRO |
+| method tables on objects | OCaml objects (`caml_get_public_method`) | oi |
+| first-class functions only | Scheme, C (function pointers), Wasm (`call_indirect`, `call_ref`) | |
+
+**The core needs** direct calls, indirect calls through function values, and a table lookup (a vtable, an itable or a
+dictionary is a record of functions); the source's dispatch kind kept as an attribute so the printer can write a trait, a class or
+a protocol back. Dynamic lookup by name (Python, Clojure's reflection) is a library operation of the managed dialect, with inline
+caches as the evaluator's optimisation (CRS17).
+
+### 2.6 Modules and linking
+
+| model | crops |
+|---|---|
+| namespaces of vars, late-bound at the REPL | Clojure; Go and C at the REPL (calls through cells) |
+| packages and classes, a closed world at build | Java (j2g's closed world), Go |
+| translation units linked by symbol (static linking, sections, relocations) | C, C++, LLVM IR, Rust (crates as IR units), the assembly crops (ELF, Mach-O, COFF) |
+| phased libraries with an expander at run time | Scheme (R6RS through psyntax) |
+| structures, signatures and functors, first-class modules | OCaml |
+| modules with interfaces, lazily loaded by name | Haskell (STG units by name) |
+| imports at run time, executed modules | Python |
+| imports and exports, instantiation | Wasm |
+
+**The core needs** one unit (a module of core forms with imports and exports by name, and a content key), linked statically for
+AOT and late-bound through cells at the REPL, as Go and C already are. Functors, phases and Python's executed imports lower to
+code that runs at link or load time. The unit is also the cache's unit (CRS21).
+
+### 2.7 Numerics
+
+| semantics | crops |
+|---|---|
+| fixed width, wrapping | Java, Go, Wasm, OCaml (63-bit `int`), Rust in release builds, C's unsigned |
+| fixed width, overflow is UB | C's and C++'s signed arithmetic, LLVM IR's `nsw`/`nuw` (poison) |
+| fixed width, checked (trap or promote) | Clojure (`long` with overflow checks), Rust in debug builds (panics) |
+| arbitrary precision | Python's `int`, Scheme's exact integers and rationals, Clojure's `BigInt` and `Ratio`, Haskell's `Integer` (bignat) |
+| IEEE 754 | all; strictness differs: jrt keeps `Math` as `StrictMath` (class GJ2, the Ghidra demo's `Math.log`), x87's `long double` (C, `x86_fp80`) is computed as `double` by ci (CS35) |
+
+**The core needs** fixed-width integer operations with the overflow behaviour as part of the operation (wrap, trap, or "may assume
+none" for C's UB: LLVM's `nsw` flags, MLIR's `arith` overflow flags), arbitrary-precision integers as a managed type, and IEEE
+operations with an explicit strictness and rounding mode.
+
+### 2.8 Strings and encodings
+
+| representation | crops |
+|---|---|
+| UTF-16 code units | Java, Clojure (jrt's strings) |
+| UTF-8 bytes, not validated | Go, Rust (validated), Haskell's `Text` (UTF-8 since text-2) |
+| code points (with lone surrogates: WTF-8 in pyi) | Python, Scheme (runes) |
+| bytes | C, C++, OCaml, Wasm, the assembly crops |
+| lists of characters | Haskell's `String` |
+
+**The core needs** bytes and a few string representations side by side, not one string type: converting Java's UTF-16 or Python's
+code points to one representation at every call would change their complexity (indexing) and their identity. At a boundary
+between crops, one interface type (a sequence of Unicode scalar values, as the component model's `string`, §3.4) with explicit
+transcoding (CRS10).
+
+### 2.9 Concurrency and memory models
+
+| model | crops | how today |
+|---|---|---|
+| Go's memory model (data-race-free programs are sequentially consistent) | Go | Go itself |
+| the Java memory model | Java, Clojure | jrt over goroutines; `volatile` as atomics; non-volatile interface fields can tear (J2G-SPEC V7) |
+| C11 atomics and orderings | C, C++, Rust, LLVM IR | ci over musl's primitives and `futex` natives |
+| a global lock | Python (the GIL), OCaml (domains under one lock, released when blocking and every 4,096 steps) | pyi; oi |
+| green threads, MVar, STM | Haskell | hsi, one transaction at a time |
+| one thread | Scheme, Wasm (atomics as plain accesses), x86i | |
+
+**The core needs** threads as goroutines, atomics with C11's orderings as operations (LLVM's and MLIR's), and a per-crop lock as a
+library choice (a crop that needs a GIL takes one). A data race keeps its source language's meaning only as far as Go's memory
+model allows; that is a recorded divergence class already (J2G-SPEC V7), and stays one.
+
+### 2.10 Undefined behaviour
+
+| policy | crops |
+|---|---|
+| the machine's behaviour at gcc `-O0` where it defines one, traps for what the checked mode detects, UB-free corpora, an `-O0`/`-O2` disagreement compared on status (CS10 (a)) | C, and through the lowering C++, LLVM IR, Rust |
+| everything defined; a trap is an error value | Wasm (`*Trap` with the spec's messages), Java, Go (panics) |
+| none in the language; errors are exceptions | Python, Scheme, OCaml (but `Obj.magic`), Haskell (but `unsafeCoerce`) |
+| undefined bits modelled, an unmodelled instruction is SIGILL, never a silent result | x86i, a64i |
+
+**The core needs** an explicit position, because it is the one axis where an evaluator and a compiler may legitimately disagree.
+The choice that fits Arbace's judges (byte-for-byte outputs, per-test verdicts) is CS10's generalised: **the core's evaluator gives
+every operation one defined result or a trap**, the flags that license an optimiser (`nsw`, `inbounds`, `noalias`) are kept as
+attributes and checked by the evaluator in a checked mode (as Miri checks Rust, §3.7), and the compiler emits the same defined
+result (CRS9).
+
+## 3. Prior art
+
+Each item says what it is, what it teaches for Arbace, and where it falls short for Arbace's constraints: a static Go executable
+without cgo, data as Clojure forms, byte-for-byte judges. The URLs are the pages read on 2026-12-08. A claim marked **to verify**
+comes from memory or from a page that did not load.
+
+### 3.1 MLIR and ClangIR
+
+- **What**: a compiler infrastructure whose only structural unit is the operation: an op has a name, operands, results,
+  attributes, successors and nested regions, and a region holds blocks with arguments in place of phi nodes. Dialects are
+  namespaces of ops, types and attributes; any number coexist in one module, and an unregistered op still round-trips in the
+  generic form ([LangRef](https://mlir.llvm.org/docs/LangRef/), [Rationale](https://mlir.llvm.org/docs/Rationale/Rationale/),
+  Lattner et al., [arXiv 2002.11054](https://arxiv.org/abs/2002.11054)). Ops are declared once in ODS (TableGen), and
+  mlir-tblgen generates their classes, verifiers, parsers, printers and docs
+  ([Operations](https://mlir.llvm.org/docs/DefiningDialects/Operations/)). The dialect conversion framework lowers
+  progressively: a target marks ops legal, illegal or dynamically legal, patterns chain, and a partial conversion may leave
+  unknown ops behind ([DialectConversion](https://mlir.llvm.org/docs/DialectConversion/)). The bytecode is versioned per dialect,
+  with lazily decoded sections, a string table and a textual fallback for any attribute
+  ([BytecodeFormat](https://mlir.llvm.org/docs/BytecodeFormat/)). Locations (file, line, column; fused; call sites) are attached
+  to every op (LangRef). ClangIR is a C and C++ dialect between Clang's AST and LLVM IR, motivated by what SIL and MIR give
+  Swift and Rust; it can attach AST nodes to its ops, and it is being upstreamed
+  ([ClangIR](https://llvm.github.io/clangir/)). Flang's FIR is a Fortran dialect with Fortran's types and ops
+  ([FIR](https://flang.llvm.org/docs/FIRLangRef.html)).
+- **For Arbace**: the closest prior art to the user's direction. One generic shape for every level, dialects for semantics,
+  regions that keep structure (a loop stays a loop until a pass flattens it, which is what an idiomatic printer needs), a
+  table of op definitions from which the verifier, the evaluator's dispatch and the printer are generated (Arbace already
+  evaluates TableGen, `arbace/asm/tablegen.ae`, and the MLIR crop's ML2 builds `mlir/ods.edn` from MLIR's `.td` files: 317 of 343
+  files equal to llvm-tblgen's dump, `mac/mlir-1208` 62ba42c30), partial conversion for mixed programs, and locations for
+  provenance. The MLIR crop's forms (`doc/mlir/MLIR-SURVEY.md` §4.2: `(op [%0] arith.addi [%a %b] ...)`, regions and blocks as
+  forms) are already a sketch of such a kernel written as Clojure data.
+- **Falls short**: MLIR is structure and machinery, not semantics. It has no evaluator, no GC, no value model shared by two
+  dialects; each dialect brings its own meaning. Its standard dialects (`arith`, `scf`, `cf`, `memref`, `llvm`) cover the flat
+  world well and the managed world not at all (closures, dynamic types, GC'd objects, laziness, continuations). The
+  implementation is C++; Arbace would reuse the data model and the method, not the code.
+
+### 3.2 GraalVM Truffle, the Polyglot API and Sulong
+
+- **What**: languages written as self-specialising AST interpreters; Graal compiles a hot root by partial evaluation of the
+  interpreter (Futamura's first projection), with deoptimisation back to the interpreter
+  ([Truffle](https://www.graalvm.org/latest/graalvm-as-a-platform/language-implementation-framework/),
+  [PartialEvaluation](https://www.graalvm.org/latest/graalvm-as-a-platform/language-implementation-framework/PartialEvaluation/),
+  [Optimizing](https://www.graalvm.org/latest/graalvm-as-a-platform/language-implementation-framework/Optimizing/)). Interop is a
+  fixed vocabulary of messages any value answers (`isNumber`, `fitsInInt`, `readMember`, `invokeMember`, `hasArrayElements`,
+  `execute`, `isPointer`, `toNative`, ...): each language keeps its own object representation, and values pass between
+  languages in one heap without copying ([InteropLibrary](https://www.graalvm.org/latest/graalvm-as-a-platform/language-implementation-framework/InteropMigration/),
+  [Polyglot](https://www.graalvm.org/latest/reference-manual/polyglot-programming/)). Sulong runs LLVM bitcode (C, C++,
+  Fortran) on Truffle ([Sulong](https://github.com/oracle/graal/tree/master/sulong),
+  [compatibility](https://docs.oracle.com/en/graalvm/enterprise/21/docs/reference-manual/llvm/Compatibility/)); its "managed
+  mode", C on a GC'd heap without native memory, is **to verify** (its page 404'd).
+- **For Arbace**: the interop model. A message protocol over values is how mixed managed crops can share values without one
+  object model, and it is close to what Clojure already is (protocols over host objects; Go values already answer field and
+  method interop as `GoValue`, GOI-SPEC §5.6). Sulong shows LLVM IR as one more guest beside dynamic languages, which is what
+  Arbace's flat hub is. Self-specialising nodes with inline caches are what goi's interface calls and Java's `CF` virtual calls
+  already do.
+- **Falls short**: the speed comes from a JIT on the JVM. A static Go executable has no Graal; partial evaluation becomes ahead of
+  time (Futamura F1 (a), staged `defnode`), as doc/FUTAMURA-SURVEY.md concluded. Native Image's closed world (no class loading
+  at run time, reflection registered at build) is Arbace's situation too
+  ([Native Image metadata](https://www.graalvm.org/latest/reference-manual/native-image/metadata/)).
+
+### 3.3 The .NET CLR's common type system
+
+- **What**: ECMA-335 ([ECMA](https://ecma-international.org/publications-and-standards/standards/ecma-335/)) defines one type
+  system for every language on the CLI: value and reference types, classes, structs, enums, interfaces, delegates, single
+  inheritance ([CTS](https://learn.microsoft.com/en-us/dotnet/standard/common-type-system)), and the CLS, a smaller profile that
+  a library's public surface must keep to for every language to use it: no unsigned integers in public signatures, no pointers,
+  no varargs, exceptions derived from `System.Exception`
+  ([CLS](https://learn.microsoft.com/en-us/dotnet/standard/language-independence)).
+- **For Arbace**: the split between what a language may do inside and what it may show at a boundary. An Arbace boundary profile
+  (CRS4) plays the CLS's role, and each crop keeps its richness behind it.
+- **Falls short**: the CTS is one object model, and everything is a class or a struct; C, assembly and Scheme sit outside it or
+  on top of it, and the CLS excludes exactly what the flat crops need (unsigned types, pointers). Higher-kinded types are absent
+  (**to verify** from a primary source). Arbace should not bend fourteen crops to one object model.
+
+### 3.4 The WebAssembly component model, WasmGC, exceptions and stack switching
+
+- **What**: components with typed imports and exports, linked shared-nothing: a call between components copies its arguments
+  and results between their memories, lifted and lowered by the canonical ABI (`canon lift`, `canon lower`, with options for the
+  memory, the allocator and the string encoding: UTF-8, UTF-16 or Latin-1+UTF-16); resources cross as `own` and `borrow` handles
+  into a per-instance table; WIT describes the types
+  ([Explainer](https://github.com/WebAssembly/component-model/blob/main/design/mvp/Explainer.md)). WasmGC adds managed structs and
+  arrays with iso-recursive types, `i31ref` and checked casts, the engine owning layout and collection
+  ([MVP](https://github.com/WebAssembly/gc/blob/main/proposals/gc/MVP.md)). Exceptions are tagged with `try_table` and `exnref`
+  ([Exceptions](https://github.com/WebAssembly/exception-handling/blob/main/proposals/exception-handling/Exceptions.md)); stack
+  switching adds typed one-shot continuations with `suspend`, `resume` and handlers, for generators, async and green threads
+  ([stack switching](https://github.com/WebAssembly/stack-switching/blob/main/proposals/stack-switching/Explainer.md)).
+- **For Arbace**: the worked example of a typed boundary between worlds that keep their own memory: exactly the flat ↔ managed
+  boundary (CRS3, CRS4, CRS6). Its string type with an explicit encoding per side is CRS10. Stack switching's one-shot
+  continuations with handlers is the control primitive CRS7 recommends, specified for an engine without stack copying. wai already
+  implements WasmGC, `try_table` and tail calls (WAI.md §1), so Arbace holds a tested implementation of two of these.
+- **Falls short**: copying at every boundary rules out shared mutable structures between crops (a Clojure map passed to Python
+  is copied); recursive value types are not allowed yet; the ABI's allocator protocol has known limits (Explainer). Inside the
+  managed world Arbace can do better than copying: one Go heap, Truffle's way.
+
+### 3.5 The JVM as a polyglot target
+
+- **What**: `invokedynamic` links a call site on its first execution through a bootstrap method returning a `CallSite` over a
+  `MethodHandle`, which gave dynamic languages their own dispatch on the JVM
+  ([java.lang.invoke](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/invoke/package-summary.html));
+  virtual threads unmount at blocking calls ([virtual threads](https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html)).
+- **For Arbace**: Arbace has lived this: its first product was Clojure on the JVM, its Java forms are the JVM's model, and OCaml's
+  AOT goes through Java forms today. A per-site linker (an inline cache with an explicit link function) is the dispatch hook the
+  core's evaluator needs for dynamic crops.
+- **Falls short**: everything must be a class and a method; no guaranteed tail calls and no value types (Valhalla's status **to
+  verify**: openjdk.org refused the fetch). Arbace's own measurements say the same: OCaml's o2j turns self tail calls into loops
+  and leaves the rest to the stack, and the Haskell survey rejected "STG to Java forms" (Eta's route; doc/haskell/HASKELL-EVAL-SURVEY.md
+  §7). **Java forms should not be the core.**
+
+### 3.6 Racket's languages and Nanopass
+
+- **What**: in Racket a language is a reader plus an expander's starting point (`#lang`); macros expand every language into one
+  small fully-expanded core (`#%plain-lambda`, `case-lambda`, `if`, `begin`, `let-values`, `letrec-values`, `set!`, `quote`,
+  `with-continuation-mark`, `#%plain-app`, ...), and a language's meaning is its binding of the core's names, so languages share
+  modules ([languages](https://docs.racket-lang.org/guide/languages.html),
+  [syntax model](https://docs.racket-lang.org/reference/syntax-model.html); "Languages as Libraries", Tobin-Hochstadt et al.,
+  PLDI 2011, [PDF](https://www-old.cs.utah.edu/plt/publications/pldi11-tscff.pdf), its body **to verify**). Racket CS runs it on
+  Chez Scheme (Flatt et al., "Rebuilding Racket on Chez Scheme", ICFP 2019, **to verify**). Nanopass writes a compiler as many
+  small passes over many intermediate languages, each language defined as a difference from the previous one (Keep and Dybvig,
+  "A Nanopass Framework for Commercial Compiler Development", ICFP 2013, cited by the
+  [framework's README](https://github.com/nanopass/nanopass-framework-scheme); its mechanics **to verify**); Chez Scheme's compiler
+  is written in it.
+- **For Arbace**: "a language is a reader and a printer" is Racket's `#lang` minus the expander. The core's dialects as
+  differences of one another (a dialect adds and removes ops from its parent) is Nanopass's, and it makes many small,
+  separately checkable lowerings cheap: the right granularity for Arbace's proofs (each pass checked byte for byte, CR steps).
+  Arbace's Scheme crop already runs psyntax, the expander Racket's descends from.
+- **Falls short**: every Racket language is a Racket program in the end, which suits Clojure and Scheme and not C or assembly;
+  phases and scope sets are a cost a non-Lisp crop does not need.
+
+### 3.7 The IRs of single languages
+
+| IR | what it teaches | where it stops |
+|---|---|---|
+| GHC Core (System FC) and STG | a small typed lambda calculus with coercions, then an untyped one where allocation (`let`), evaluation (`case`) and update are explicit (**to verify**: the wiki and the STG paper did not load; hsi's STG-SPEC is Arbace's own reading) | laziness and dictionaries made explicit: what the core's thunk and dispatch ops must express; types gone in STG |
+| OCaml's Lambda and Flambda | an untyped functional IR after pattern compilation and module lowering; Flambda's inlining and specialisation ([manual](https://ocaml.org/manual/flambda.html)) | oi already evaluates Lambda; it shows how far a typed language erases before running |
+| Rust's MIR | a CFG of statements and terminators, nested expressions flattened, drops and overflow checks explicit, borrow checking on it ([RFC 1211](https://rust-lang.github.io/rfcs/1211-mir.html), [dev guide](https://rustc-dev-guide.rust-lang.org/mir/index.html)) | the model for the flat world's middle level; Arbace's own front already produces MIR forms (doc/rust/MIR.md) |
+| Go's SSA | values with an op, a type, args and `aux`; memory threaded as a value; lowering by generated rewrite rules ([README](https://raw.githubusercontent.com/golang/go/master/src/cmd/compile/internal/ssa/README.md)) | the back end Arbace's AOT already relies on, through gc |
+| Swift's SIL | SSA with block arguments; raw SIL with dataflow errors made canonical by mandatory passes; ownership SSA checked until lowered ([SIL.md](https://github.com/swiftlang/swift/blob/main/docs/SIL/SIL.md)) | the raw → canonical split is a good model for "crop forms raised into the core, then checked" |
+
+Each is good because it is specific: MIR bakes in drops and unwinding, SIL its ownership, Go's SSA Go's memory. None is a
+core for fourteen crops; each is a model for one dialect.
+
+### 3.8 LLVM IR, CompCert and K
+
+- **LLVM IR** ([LangRef](https://llvm.org/docs/LangRef.html), [UB](https://llvm.org/docs/UndefinedBehavior.html)): immediate UB
+  for what traps, deferred UB as `poison` (and the deprecated `undef`), `freeze` to stop it; pointer provenance separate from
+  the address; an axiomatic memory model with C++'s orderings. It is the flat world's lingua franca and already Arbace's for
+  C++, Rust and LLVM IR. It erases everything the managed crops and the printers need (structure, closures, GC, dispatch).
+- **CompCert** ([doc](https://compcert.org/doc/index.html), [Memory](https://compcert.org/doc/html/compcert.common.Memory.html)):
+  a chain of eleven small languages (CompCert C, Clight, Csharpminor, Cminor, CminorSel, RTL, LTL, Linear, Mach, Asm) each pass
+  proved; a block-based memory where a pointer is a block and an offset and an access out of range has no meaning. For Arbace:
+  many small levels, each with a defined semantics, is how a chain stays checkable; a block-and-offset memory is how a checked
+  mode can detect what C's UB hides (ci's checked mode, CS10). It is C only, and its proofs are Coq's.
+- **The K framework** ([kframework.org](https://kframework.org/)): a language defined once as rewrite rules over configurations;
+  the interpreter and the verifier derived from it (KEVM, [evm-semantics](https://github.com/runtimeverification/evm-semantics)).
+  Its definitions of C, Java and Python are **to verify** (the home page did not list them). For Arbace: the ideal of "one
+  definition of semantics" behind Futamura F1, and a warning: K's interpreters are slow, and Arbace's judges need full
+  conformance runs.
+
+### 3.9 Smaller items
+
+| item | lesson | source |
+|---|---|---|
+| Miri | an interpreter of MIR as a UB detector: out-of-bounds, use-after-free, uninitialised reads, invalid values, data races, aliasing models | [rust-lang/miri](https://github.com/rust-lang/miri) |
+| c2rust | C → Rust that "preserves functionality" and gives unsafe, unidiomatic Rust; safety left to a refactoring tool, an LLM postprocessor and cross-checks | [immunant/c2rust](https://github.com/immunant/c2rust) |
+| DARPA TRACTOR | a funded programme to translate legacy C to Rust of a skilled Rust developer's quality, by static and dynamic analysis with LLMs; MIT Lincoln Laboratory evaluates | [darpa.mil](https://www.darpa.mil/research/programs/translating-all-c-to-rust) |
+| wazero | a WebAssembly runtime in pure Go, no cgo, whose compiler turns a module into native code for amd64 and arm64 when it is compiled and runs it in process (it marks its code segment read and execute only, `PROT_READ` and `PROT_EXEC`, `internal/platform/mmap_unix.go`); an interpreter elsewhere | [wazero](https://github.com/tetratelabs/wazero), [mmap_unix.go](https://raw.githubusercontent.com/tetratelabs/wazero/main/internal/platform/mmap_unix.go) |
+| Go's `plugin` | dynamic loading of Go code exists only with cgo (`plugin_dlopen.go` builds only on linux, darwin or freebsd with cgo) and an identical toolchain | [plugin](https://pkg.go.dev/plugin), [plugin_dlopen.go](https://raw.githubusercontent.com/golang/go/master/src/plugin/plugin_dlopen.go) |
+| Go's runtime coroutines | `newcoro` and `coroswitch`: "extra concurrency without extra parallelism", a goroutine handed control directly, used by `iter.Pull`; a resume continues once (no copy of a continuation) | [runtime/coro.go](https://raw.githubusercontent.com/golang/go/master/src/runtime/coro.go) |
+| Cranelift's IR | SSA with block parameters, functions compiled independently; a fast back end's IR | [ir.md](https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/cranelift/docs/ir.md) |
+| SPIR-V | a binary IR of self-sized, skippable instructions and named extended sets | [spec](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html) |
+| Haxe | one source to many targets as source: the targets drift into tiers of quality, and a least common API returns | [targets](https://haxe.org/documentation/introduction/compiler-targets.html) |
+
+### 3.10 What the prior art says, together
+
+1. **Kernel plus dialects** (MLIR, Nanopass, CompCert's chain): one generic shape, semantics in dialects, many small
+   lowerings. No single-level IR serves source-faithful printing and machine-level evaluation at once.
+2. **No universal object model** (the CLR's and the JVM's lesson): interop by messages over native representations in one heap
+   (Truffle) and by typed, copying boundaries between memories (the component model).
+3. **One definition of each operation, several consumers** (ODS's generated code, K, Truffle's partial evaluation, Arbace's own
+   `defnode`): the evaluator and the compiler derived from one table, or at least checked against one.
+4. **Delimited, one-shot control** is the primitive that engines without stack copying converge on (Wasm stack switching,
+   OCaml 5's effects, Go's coroutines); multi-shot continuations stay an interpreter's feature.
+5. **Transpilation that is safe is a funded problem with no complete answer** (TRACTOR, c2rust): translating behaviour is
+   solved; idiomatic, safe output is not, and it is judged by test suites.
+
+## 4. Design questions (CRS1-CRS24)
+
+Each question gives its context, the options and a recommendation with the reason. None is decided; the user refines them step
+by step (§0). §6 orders them.
+
+### 4.1 The core's level and shape
+
+- **CRS1 The level of the core.**
+  - (a) **High level only**: one core of a few special forms that every crop expands into, as Racket's fully expanded programs
+    (§3.6) or Clojure's 25 special forms. Good for printing and for the managed crops; C, LLVM IR and assembly would emulate
+    their memory and control in it.
+  - (b) **Low level only**: one SSA or CFG IR every crop lowers into, as LLVM IR or C's node program. Good for the flat crops and
+    for speed; it erases what the printers and the managed crops need (structure, closures, dynamic types, laziness), so
+    transpilation would have to raise everything back.
+  - (c) **Multi-level**: a small kernel (a generic op shape with regions, types, attributes and locations) carrying **semantic
+    dialects** (flat memory, managed objects, control, numerics, laziness, structured control) that crops lower into
+    progressively; crop forms above it, unchanged; Go forms below it, unchanged, as the back end's input.
+  - *Recommended: (c).* §1.3 shows ten lowered representations already, at different levels for good reasons (STG for laziness,
+    the node program for flat memory, Lambda after pattern compilation); a single level would force most of them to be
+    re-derived. (c) lets each existing lowering become a dialect and a pass, which is how the work can proceed one crop at a time
+    with each step proved against that crop's records (§5). It is also what MLIR, Nanopass and CompCert converge on (§3.10, 1).
+- **CRS2 The kernel's data shape.**
+  - (a) **Clojure-style special forms**, a fixed set of heads with fixed meanings, extended per need (as the Java forms extended
+    Clojure's compiler with 13).
+  - (b) **MLIR's generic shape as Clojure data**: every core form is an op with a name (dialect-qualified), results, operands,
+    attributes, regions of blocks with arguments, and a location; readable by the Clojure reader (no data readers). The MLIR
+    crop's forms (`doc/mlir/MLIR-SURVEY.md` §4.2, ML1's SPEC in progress) would be the same data, so MLIR's standard dialects
+    (`func`, `scf`, `cf`, `arith`, `memref`, `llvm`) are available as core dialects with their verifiers from ODS (ML2's
+    `mlir/ods.edn`), and MLIR's text is a printer of the core for free.
+  - (c) **Go forms extended**: the AOT sink as the core, since every route ends there and goi evaluates them.
+  - *Recommended: (b)*, on one condition: that the MLIR crop's forms are designed knowing they double as the kernel's (one
+    question to settle in ML1 now, §6). (a) grows by accretion and gives no generic machinery (every pass must know every
+    head). (c) puts Go's semantics (its integers, its interfaces, its GC) at the core's top and has no regions for structure the
+    printers need. The cost of (b) is verbosity: an op form is longer than a special form. Crop forms stay the human surface, and
+    CRS20's encoding makes size a non-issue for storage.
+- **CRS3 The memory worlds.**
+  - (a) **One managed world**: flat memory as managed byte arrays everywhere (crt's `Mem` already is Go slices), pointers as
+    (array, offset) pairs (Sulong's managed mode, CompCert's blocks).
+  - (b) **Two worlds with explicit boundary operations**: managed objects on Go's heap; flat memory as address spaces of bytes
+    with layout; ops to cross (pin or copy a byte array, a handle for a managed object, a managed view of a flat region).
+  - (c) **One flat world**: managed objects allocated in flat memory with Arbace's own collector.
+  - *Recommended: (b).* It is what exists (§1.4) and what each side needs: the flat crops' records depend on addresses and layout
+    being gcc's and clang's (CS9, CS120), the managed crops' on Go's GC. (a) is already true inside one address space but does not
+    serve integer-pointer casts and assembly. (c) belongs to the ISA horizon (an own back end that can keep a collector's
+    invariants), not to the core's first stages.
+
+### 4.2 Interoperation
+
+- **CRS4 The value model at boundaries.**
+  - (a) A **common type system** every crop maps onto (the CLR's, §3.3).
+  - (b) **Messages over native representations** inside the managed world (Truffle's interop, §3.2: a value answers "is it a
+    number, a string, callable, indexable, a member map"), and **typed, copying boundaries** between worlds and at a program's
+    edges (the component model's interface types, §3.4), the interface types written as core forms.
+  - (c) **Per-pair adapters**, as today (`GoValue` and Go-typed conversions, `IFn`, hsi's identity words).
+  - *Recommended: (b).* Clojure already works this way over Java objects and Go values (interop by protocol, not by conversion),
+    so the managed world needs a protocol made explicit, not a new object model. The flat world cannot share Go's heap, so it
+    needs a boundary that copies or hands out handles. (a) is the lesson not to repeat; (c) is N² as crops multiply.
+- **CRS5 The calling convention.**
+  - (a) Every cross-crop call through a boxed `invoke` (Clojure's `IFn`).
+  - (b) **Core signatures in representation types** (integer widths, floats, references, handles, aggregates by value or by
+    address): each crop's lowering produces core functions with such signatures, and an adapter per crop (N), generated from the
+    signatures, wraps them for the others; `IFn` is the managed dialect's dynamic case.
+  - (c) Hand-written per pair.
+  - *Recommended: (b).* Today's three conversions (Clojure ↔ Java, Clojure ↔ Go, managed machine ↔ ci) become three instances of
+    one generator; the compiler can call directly when both sides' signatures are static.
+- **CRS6 GC and manual memory across a boundary.**
+  - (a) **Handles**: flat code holds an index into a per-boundary table of managed objects (the component model's resources, a
+    JNI reference); the table keeps them alive; freeing a handle is explicit.
+  - (b) **Identity words and pinning**: a managed object is a unique word in flat memory, a byte array pinned into the flat space
+    (hsi's `cprog.ae`).
+  - (c) Copy everything.
+  - *Recommended: (a) as the rule, (b)'s pinned byte arrays as the zero-copy case for bytes.* A Go pointer stored only in a
+    flat slab is invisible to Go's collector (the slab is bytes), so the object can be freed under the flat code; a handle table
+    is a root. hsi's identity words are handles in all but name.
+
+### 4.3 Semantics in the core
+
+- **CRS7 Control.**
+  - (a) Exceptions in the core, every other control mechanism in its crop's machine.
+  - (b) **Delimited, one-shot control as the core's primitive** (prompts and handlers, as Wasm's stack switching and OCaml 5's
+    effects): exceptions, generators, async, coroutines and effects are its special cases, the compiler makes the common ones
+    cheap (unwinding to a handler, a loop, a self tail call); one-shot resumption compiled to a goroutine handoff, or to Go's
+    runtime coroutines (`newcoro`, `coroswitch`, §3.9) exposed through Arbace's own runtime patch (`overlay/go/runtime`); Scheme's
+    multi-shot `call/cc` in the evaluator (heap frames, as si) and, compiled, as a CPS-transformed dialect or a recorded class.
+  - (c) CPS for everything.
+  - *Recommended: (b).* oi's goroutine per fiber already runs OCaml's effects; pyi's AOT already compiles generators to state
+    machines; si already captures multi-shot continuations in heap frames. (c) would slow every call of every crop and break
+    calls into Go.
+- **CRS8 Types in the core.**
+  - (a) Untyped, as Clojure: types only as hints.
+  - (b) **Representation types checked** (what the compiler needs: widths, floats, pointers, references, handles, layouts,
+    signatures), **source types carried as attributes** (a Rust lifetime, a Haskell constraint, a Java generic signature), kept
+    for printers and transpilation, not checked by the core.
+  - (c) A full typed core (a System F with higher kinds) checking every crop's types.
+  - *Recommended: (b).* Every typed crop erases before its machine runs (§2.4); the crops' own checkers (goi's, ci's, OCaml's
+    typer, Haskell's typecheck, the Rust front) stay the judges of their type systems. (c) is a research programme per crop.
+- **CRS9 Numerics and undefined behaviour.**
+  - (a) LLVM's model in the core (poison, `undef`, `freeze`), UB exploited by the compiler.
+  - (b) **Every core operation has one defined result or traps** (CS10 (a) generalised): overflow behaviour is part of the
+    operation (wrap, trap, or "assumed absent" for C's signed UB), the UB-licensing flags (`nsw`, `inbounds`, `noalias`) are
+    attributes the evaluator checks in a checked mode (Miri's role, §3.9) and the compiler ignores, emitting the defined result.
+  - (c) Per crop.
+  - *Recommended: (b).* Arbace's judges compare outputs byte for byte; an evaluator and a compiler that may disagree on UB would
+    make every difference a debate. gc does not exploit UB anyway, so (a) would buy nothing on the current back end. The checked
+    mode makes the core's evaluator a UB detector for C, C++ and Rust's unsafe code: a capability worth stating to funders.
+- **CRS10 Strings.**
+  - (a) One core string type (UTF-8), converted at every crop's entry.
+  - (b) **Several representations in the managed dialect** (UTF-16 code units, UTF-8, code points, bytes) with their own
+    indexing, and **one interface type at boundaries** (Unicode scalar values) with explicit transcoding (the component model's
+    `string-encoding`).
+  - *Recommended: (b).* (a) changes Java's and Python's indexing complexity and identity, which their conformance records would
+    see.
+- **CRS11 Concurrency and memory models.**
+  - (a) **Threads as goroutines, atomics with C11's orderings as core ops, a per-crop global lock as a library choice**; a data
+    race keeps its language's meaning only as far as Go's memory model allows (a recorded class, J2G-SPEC V7).
+  - (b) One global lock for the whole core.
+  - *Recommended: (a).* It is what the crops do today (§2.9); (b) would serialise Go's and Java's threads.
+- **CRS12 Laziness.** (a) A `thunk`/`force` pair with update and blackholing in the managed dialect, STG's case and let as
+  ordinary core ops (hsi's machine as its model); (b) Haskell kept on its own machine. *Recommended: (a)*, late in the order
+  (CRS23): STG is already small (about 36 heads) and explicit, so the dialect is a translation of hsi's machine, not a design.
+
+### 4.4 Fidelity, transpilation and printing
+
+- **CRS13 Source fidelity and provenance.**
+  - (a) Core forms carry their crop forms as attributes.
+  - (b) **Core ops carry locations** (crop, unit, a path into the crop forms or a span; fused when passes combine ops, as MLIR's
+    locations), and the crop forms stay the source of truth: printing unchanged code prints the crop forms (mode `:full`, byte
+    for byte as now), and only transpiled or rewritten code is printed from the core.
+  - (c) No provenance.
+  - *Recommended: (b).* (a) doubles every program's size; (c) loses error messages, debugging and the link a transpiler needs to
+    carry comments across.
+- **CRS14 How transpilation is built.**
+  - (a) **Pairwise translators** (today: j2g, cf2g, o2j; planned: c2r): each can be idiomatic, there are N² of them.
+  - (b) **Through the core**: A is raised into the core's structured dialects, B's crop forms are produced from them, B's
+    printer prints; idiom comes from structure kept long (regions, named types, source-type attributes).
+  - (c) **Hybrid**: pairwise translators written as core passes, sharing the core's passes (goto structuring, integer
+    semantics, layout, naming), their A-specific and B-specific parts shrinking as the core grows.
+  - *Recommended: (c) now, (b) as the aim.* c2r's own survey lists its hard parts (KERNEL-DEMO-SURVEY §5: inline asm, sections,
+    goto structuring, bit-fields, symbols, constant initialisers, integer semantics, builtins); at least four of them (goto
+    structuring, integer semantics, layout, symbols) are the same passes C → Go and LLVM IR → C need. Written once as core passes,
+    they serve every pair from the flat world.
+- **CRS15 The first transpilation pairs.**
+
+  | pair | exists | cost (estimate) | value | judge |
+  |---|---|---|---|---|
+  | C → Rust | c2r designed (kernel-demo K0-K8) | large: unsafe Rust first, safe later | the most fundable (TRACTOR, §3.9); the kernel boots | the boot transcript; C's corpora's verdicts on the Rust build |
+  | C → Go | cf2g (machine-level Go, not idiomatic) | medium: structure from the C forms instead of the node program | the cheapest proof of the core's structured level; Go is the house language | goi's checker accepts, gc builds, C's records per test |
+  | Java → Go | j2g (whole-program, jrt-bound) | medium to large for idiomatic output | a huge corpus (jdk26u's tests) already judged | Java's records per test |
+  | LLVM IR → C | `arbace.cpp.lower` | small: it exists | decompilation (the Ghidra demo's neighbourhood) | llvmi's records |
+  | Python → Go or Rust | none | large (dynamic semantics) | popular (speed) | Lib/test per test |
+  | OCaml → Java | o2j | exists | little on its own | oi's records |
+
+  *Recommended:* C → Rust first, because it is planned, funded in kind and the hub's crop; C → Go second, as the core's own test
+  (most of its semantics are already Arbace's and the judges exist); then Java → Go made idiomatic. Measure idiom, not only
+  behaviour: for Rust the share of `unsafe` and raw pointers, for Go `gofmt` and `vet`, a recorded count per corpus.
+- **CRS16 Printing from the core.** (a) A printer per crop from the core directly; (b) **core → crop forms → the crop's
+  existing printer** (the "raiser" of B). *Recommended: (b)*: the printers are the crops' most tested parts (every one byte for
+  byte), and a raiser to crop forms is judged by the crop's own checker before anything is printed.
+
+### 4.5 Eval and AOT
+
+- **CRS17 One evaluator.**
+  - (a) A core evaluator replaces every crop's machine at once.
+  - (b) **goi as the one evaluator**: everything lowered to Go forms, then interpreted (cf2g's, j2g's and the crops' AOT outputs
+    run by goi).
+  - (c) **A core evaluator built from staged definitions** (Futamura F1 (a), `defnode`: each core op defined once, the
+    evaluator's node and the compiler's template generated from it), checked per test against each crop's machine (F2's
+    differential method), each machine kept as the crop's oracle until the core passes its records, then off the hot path and
+    kept as the reference and the source of semantics.
+  - *Recommended: (c).* (a) throws away 243,000 lines of tuned, judged machines at once. (b) is worth a one-day measurement (does
+    goi run cf2g's output of C's essential corpus, and how fast?) because it is free if it works, but Go forms are too low to
+    keep structure, provenance or the source's dynamic semantics, and goi pays Go's static checks on generated code.
+- **CRS18 One compiler.**
+  - (a) **Core → Go forms**: one emitter, replacing cf2g, Scheme's, Python's and Haskell's emitters and o2j progressively, gc
+    below it.
+  - (b) Core → Java forms → j2g (Clojure's route today).
+  - (c) Core → machine code through the assembly crops' encoders and linker (the own back end).
+  - *Recommended: (a) now, (c) as the ISA horizon.* (b) puts the JVM's model under every crop (§3.5) and pays j2g's
+    whole-program cost (§1.6). j2g stays the translator of the Java forms' world (jrt, javac) until the managed dialect absorbs
+    Java (CR9).
+
+### 4.6 Attachment, speed and space
+
+- **CRS19 How a crop attaches to the running REPL.** Go cannot load Go code at run time without cgo (`plugin`, §3.9), and
+  Arbace's builds are `CGO_ENABLED=0`.
+  - (a) **Evaluated namespaces**: a crop's reader and printer are namespaces loaded from source on `require` (today's
+    `arbace_crop_paths`): dynamic, but slow (the Rust front: 81% in the evaluator).
+  - (b) **Compiled into the executable** (W2's embedded crops): fast, static; the executable grows (858 MB) and every crop's
+    change moves the keys.
+  - (c) **Separately compiled crop programs, attached as processes** that speak forms over a pipe (`(attach :rust)` starts it;
+    `read` and `print` are requests with text in and forms out). RF14a is the build half (a whole Arbace executable with the
+    front compiled, called by the CLI with files); the protocol half does not exist yet.
+  - (d) **An own code loader**: crop code compiled by Arbace's own back end into machine code and run in process; wazero (§3.9)
+    shows pure Go can do it for code that keeps to its own memory (flat-world code), not for code that holds Go pointers.
+  - (e) The box's tool guests (S7): each crop a guest image.
+  - *Recommended: (c) for readers and printers, (a) kept for development, (b) for the core and its evaluator, (d) as research
+    after the own back end.* A reader is a function from text to forms and a printer its inverse: a process boundary costs one
+    serialisation, which CRS20's encoding makes cheap, and it brings crash isolation, a memory cap per crop (the heavy lock's
+    cgroups) and keys that move only the crop's own program. The helpers (`tools/*dump`) already work this way as oracles.
+- **CRS20 A compact encoding of forms.**
+  - (a) Text only, as now.
+  - (b) **A binary encoding** after MLIR's bytecode (§3.1): a string and symbol table, varints, back-references for shared
+    subtrees, per-unit sections decoded lazily, a version per dialect; the text stays the canonical, printable form, and text ↔
+    binary round-trips byte for byte.
+  - (c) An off-the-shelf format (CBOR, Transit, Fressian).
+  - *Recommended: (b).* It is the wire format of CRS19 (c) and the store format of CRS21; (c) would not know symbols, metadata
+    and positions the way the Clojure reader does, and Arbace's rule is that formats target the Clojure reader.
+- **CRS21 Incremental caching per unit.**
+  - (a) Whole program, as now (j2g translates 47,665 classes in each of two runs of about an hour).
+  - (b) **A content key per unit at every stage** (a namespace's c2j output, a class's or package's j2g output, a unit's core
+    forms, a printed Go package: the print cache exists; gc's cache exists), the whole-program analyses replaced by per-unit
+    summaries.
+  - (c) Also structural sharing in memory (interned symbols and types, hash-consed subtrees).
+  - *Recommended: (b), then (c).* §1.6's numbers say where the time goes: two hour-long j2g runs in a 3 h 44 min build, because
+    j2g's analysis needs the closed world. A per-unit summary of what j2g needs from a class (its edge, its reached methods) is
+    what makes (b) possible; the core inherits the rule from its first stage instead of retrofitting it.
+
+### 4.7 Order and records
+
+- **CRS22 The semantic inventory, now.** (a) **Now, as data**: each crop's form heads, and its lowered representation's ops,
+  classified by §2's axes and mapped to candidate core ops, one file per crop (`test/core/inventory/CROP.edn`, read by the Clojure
+  reader), checked complete against the SPEC's tables, with a negative control (a head left out fails); (b) later, with the core.
+  *Recommended: (a).* It needs no build, it can be done by crop owners in parallel with the remaining crop work, and it is where
+  the "deep understanding of programming paradigms" (§0, 3) becomes a reviewable artifact. It also turns this survey's head
+  counts (estimates) into measured ones.
+- **CRS23 The order in which crops join the core.**
+  - (a) **The flat hub first** (C, then LLVM IR, C++ and Rust, which share its node program), **then Scheme** (the smallest
+    managed crop: 10 core heads; multi-shot continuations test CRS7), **then Clojure and Java** (the largest; the runtime
+    itself), then OCaml, Python, Go, Wasm, Haskell, the assembly crops last (they are machine code already).
+  - (b) Clojure and Java first (the core's own language).
+  - (c) The smallest first (Scheme, Wasm).
+  - *Recommended: (a).* Four crops move with one hub, the kernel-demo pulls the same way (CRS15), and Clojure's runtime is the
+    riskiest to move (every executable depends on it).
+- **CRS24 The two new crops.** (a) Built as today's (own forms, own evaluator); (b) **built for the core**: read and print
+  only, eval and AOT through the core's dialects as they exist. *Recommended: (b) for MLIR*: its forms are the kernel's (CRS2),
+  and its evaluator (mliri, MLS11) would be the core's evaluator of the standard dialects, so building it apart would build the
+  same thing twice. *For JavaScript, (b) if the managed dialect exists when it starts, else (a) with an inventory from its first
+  day.* (The candidates named in the repo are MLIR, JavaScript and the JVM's class files; which two join is the user's choice.)
+
+## 5. A staged roadmap (CR0-CR12)
+
+After the "great milestone" the user named; each stage small, each with its proof in the project's style. Sizes are
+**estimates** (S: days, M: one to two weeks, L: more), for orientation only.
+
+| stage | what | proof | size |
+|---|---|---|---|
+| **CR0** | The semantic inventory (CRS22): every crop's heads and lowered ops classified by axis, mapped to candidate core ops | every head of each SPEC's tables classified; a negative control fails; no build | S per crop |
+| **CR1** | The kernel: `doc/core/SPEC.md` (op, region, block, attributes, types, locations as Clojure data, in step with the MLIR crop's ML1), its reader and printer | core forms printed back byte for byte; MLIR's generic-form corpus read and printed byte for byte as core forms | M |
+| **CR2** | The flat dialect, by raising: C's node program as core forms, one op per command | the node program printed back from core forms byte for byte over C's corpora and musl; ci runs the printed programs, per-test verdicts equal to `test/c/check*.edn` | M |
+| **CR3** | The core's evaluator and compiler for the flat dialect, from staged definitions (`defnode` extended to a table of core ops) | per test equal to ci (C's records); the compiler's Go forms equal to cf2g's byte for byte, then free to differ once the records hold | M-L |
+| **CR4** | Structured flat dialect (loops, branches, scopes kept from C forms); C → Go printed idiomatically through repr/go; c2r's passes written as core passes (KERNEL-DEMO K2+) | goi's checker accepts the Go, gc builds it, C's records hold per test; the kernel's boot transcript for c2r | L |
+| **CR5** | LLVM IR, C++ and Rust onto the core: `arbace.cpp.lower` emits the flat dialect instead of C forms | llvmi's, cppi's and rsi's records per test unchanged | M |
+| **CR6** | The binary encoding (CRS20) and per-unit keys (CRS21) on the flat path | text ↔ binary byte for byte over every committed forms tree (`jdk/`, `tamago/`, musl's forms); a unit's change rebuilds that unit alone (measured) | M |
+| **CR7** | The managed and control dialects with Scheme: core forms (10 heads) lowered into them; delimited control (CRS7) | si's records per test (check, R7RS, SRFI, ecraven); AOT against `arbace.scheme.aot`'s records | L |
+| **CR8** | The boundary: interface types and handles (CRS4-CRS6); one library's bridge (pyi's bzip2 through `clib`, or hsi's `cprog`) rewritten as a core boundary | the library's tests byte for byte; one mixed C + Scheme (or C + Clojure) program as one core program | M |
+| **CR9** | Clojure and Java forms on the core: `Compiler`'s `Expr` trees lowered to core forms (c2j's successor) | diffcheck (F2) per form; Clojure's suite per test; Java's essential records | L |
+| **CR10** | Attachment (CRS19 (c)): a reader as a compiled crop program speaking encoded forms over a pipe, `(attach :CROP)` at the REPL (RF14a's descendant) | the attached reader's forms byte for byte the evaluated reader's over the crop's read corpora; its speed measured | M |
+| **CR11** | OCaml (Lambda), Python (IR), Go, Wasm, Haskell (STG, laziness) onto the core, one at a time; each machine kept as its oracle | each crop's records per test | L each |
+| **CR12** | The own back end for the flat dialect: machine code by the assembly crops' encoders and linker, loaded in process (wazero's method) | the flat dialect's records per test; research, no date | L |
+
+The stages keep two invariants: **no crop's record changes** while it moves (a move is a refactoring judged by the records it
+already has), and **every intermediate form prints back** (the core's text, the crop's forms) so a reviewer can read any stage's
+output.
+
+## 6. What to decide first
+
+1. **CRS1 and CRS2** (the level and the shape). They are cheap to decide now and expensive later, because two pieces of work in
+   progress would become the core's first parts or two more one-off representations: the MLIR crop's forms (ML1's SPEC, on
+   `mac/mlir-1208`) and c2r (the kernel-demo's K1-K2).
+2. **CRS22** (the inventory now): no build, parallel to the crops' remaining work, and the input of every other question.
+3. **CRS15 with CRS14** (the first pair and how it is built): whether c2r is written as core passes from its first line.
+4. **CRS19** (attachment): RF14a has built the compiled half; whether the next half is a forms protocol over a pipe decides
+   what the Rust front's next step is.
+5. **CRS23 and CRS24** (the order, the two new crops): they decide whether the flat hub is the first stage.
+
+The rest can wait until CR1-CR3 have been tried.
+
+## 7. Risks
+
+- **A second system.** A core designed for fourteen crops at once may never run one. The stages answer this by moving one hub
+  first and proving each move on records that exist.
+- **Speed.** A general evaluator is slower than a tuned machine (pyi's frame machine, hsi's eval/apply loop). Staged
+  definitions and inline caches recover some of it; the machines stay as references, and a crop whose speed class grows is
+  visible in its records' time classes.
+- **The libraries do not shrink.** The core changes how programs run, not what they run against: musl's forms, CPython's `Lib/`
+  and its Go re-implementations, jrt and the JDK's forms, std's IR, the boot libraries' STG all stay. The 243,000 lines of machines
+  are partly runtime libraries (most of pyi's 141,741).
+- **Two evaluators per crop during the move** doubles that crop's gate cost until its machine leaves the hot path; the gate's
+  budget (GDS2) must hold it, by moving the differential runs to the night's tier.
+- **Coupling to MLIR.** If the kernel is MLIR-shaped and MLIR's forms change for MLIR's sake (a new syntax, a property encoding),
+  the core changes with them. The kernel's SPEC must be Arbace's, with MLIR's forms an instance of it, not the reverse.
+- **Undefined behaviour as policy** (CRS9 (b)) rules out a UB-exploiting optimiser in the core. That is a choice in favour of
+  the judges, and it should be stated as one.
+
+## 8. Not measured
+
+- Exact head counts: the table's counts are from SPEC tables and greps (±15%); CR0 replaces them.
+- Whether goi can run cf2g's, Scheme's or Python's emitted Go forms, and at what speed (CRS17 (b)'s one-day experiment).
+- The sizes of the lowered representations per test (node programs, Lambda, STG, pyi's IR), which CRS20's encoding would act on.
+- The speed of each machine against its reference toolchain on one benchmark set (the records hold time classes, not ratios).
+- What share of j2g's whole-program analysis could be per-unit summaries (CRS21).
+- Whether TamaGo allows an executable mapping in the box (CRS19 (d)): **to verify** before the box is unparked.
+
+## 9. Sources
+
+In the repository (main `24aeb29ac` unless named): CLAUDE.md; doc/{go,c,cpp,llvm,rust,scheme,ocaml,python,haskell,wasm,asm,
+classes,jvm}/SPEC.md; doc/haskell/STG-SPEC.md; doc/C23-SURVEY.md (§6.4, CS10); doc/FUTAMURA-SURVEY.md (§3, F1-F11);
+doc/STANDALONE-SURVEY.md; doc/go/{GOI-SPEC,SPEED-NOTES,EVAL-SPEED,BUILD,J2G-SPEC}.md; doc/ocaml/{OCAML-SURVEY,TYPER}.md;
+doc/python/PYI-SPEC.md; doc/haskell/HASKELL-EVAL-SURVEY.md; doc/wasm/WAI.md; doc/llvm/LOWER.md; doc/rust/{EVAL,MIR,FRONTEND-SURVEY}.md;
+doc/mlir/MLIR-SURVEY.md; doc/js/JS-SURVEY.md; doc/classes/CLASSFILE-CROP-SURVEY.md; doc/asm/RISCV64-SURVEY.md; `arbace/go.ae`,
+`arbace/c.ae`, `arbace/c/repl.ae`, `test/c/repl/letters.ae`, `test/programs/mixed`, `arbace/o2j.ae`, `go/arbace/hs/cprog.ae`,
+`go/arbace/clib/clib.ae`, `go/arbace/scm/eval.ae`, `overlay/go/runtime/`; `mac/kernel-demo-survey-1207:doc/KERNEL-DEMO-SURVEY.md`;
+`mac/rf14a-compiled-front:RF14A-NOTES.md`; `mac/asm-rv-1207`; `mac/mlir-1208`'s log; `jb5-host-1208`'s `.tmp/gate-build.log`
+and `.tmp/gate-exe/321c57ec093123cef791/amd64/` (2026-12-08).
+
+On the web: the URLs in §3, read on 2026-12-08. Pages that did not load (each claim from them marked **to verify**): Sulong's
+MANAGED.md (404), the Canonical ABI page (no text), webassembly.org's feature table, openjdk.org's JEP 444, JEP 401, Valhalla and
+Loom pages (403), the PLDI 2011 paper's body, the Nanopass ICFP 2013 paper, Racket CS's pages (403), GHC's wiki (bot
+protection), the STG paper and Leroy's memory-model paper (unreadable PDFs), the MPS help page (404).
