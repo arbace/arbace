@@ -147,9 +147,10 @@ The last row is the exit measure: of the 9,343 sections, 8,413 read with every c
 ported or a format refused), and 7,970 pass the whole judge; the 11 failing are 9 canonical-invalid (sections that expect errors,
 recorded) and 2 (E2's, below); the 432 read errors are 416 the sections' own expected rejections and 16 not expected (F's 15 DI flags,
 waiting on H's `:print-quoted`; E1's vector.outerproduct through a type alias, Dialect/Linalg/standard.mlir#1). The 930 still
-custom, by first blocker: 369 refused by the engine (ODS properties 270, inferReturnTypes in C++ 66, defaults 10, buildable types
-and transformers 23), 480 at a directive nobody registered, 65 at a C++ op nobody ported (omp.canonical_loop 10, nvvm.mma.sync 10,
-transform.structured.split 9, ...), 16 at ops outside the table (the transform test extension). Of E1's and E2's C++ ops none is
+custom, by first blocker: 369 refused by the engine (ODS properties 270, inferReturnTypes in C++ 67, defaults 9, buildable types,
+transformers and attribute classes 23), 480 at a directive nobody registered, 65 at a C++ op nobody ported (omp.canonical_loop 10, nvvm.mma.sync 10,
+transform.structured.split 9, ...), 16 at ops with no parser (15 of the transform test extension, outside the table;
+test.dynamic_custom_parser_printer). Of E1's and E2's C++ ops none is
 a first blocker; their dialects' 330 sections wait on the engine (llvm's and affine's properties, vector.shuffle's and
 bufferization.dealloc's result inference). Wall time 25 s on D's branch, 55 to 80 s merged (one process, 4 threads); peak RSS
 1.47 GB on the branch, 1.82 GB merged.
