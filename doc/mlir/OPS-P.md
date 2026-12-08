@@ -144,7 +144,7 @@ elements quoted fail Builtin's attrs.mlir; with their checks); ops-test-p's case
 (`mute-test-transform-op-printer`, `mute-versioned-properties-printer`, `generic-versioned-properties-value2`); the ODS table's
 `transform-ext-produce-param-format`.
 
-### P2's measure
+### P2's first measure (before the merges of D4 and L4)
 
 On mlir2-P-print with mlir2-1208 `5ef230404` merged (N5's head), through the guard `.tmp/mlir2/run.sh`, times from `date -u`:
 
@@ -167,6 +167,57 @@ external_resources, general, operand_segment_sizes, resources, resources_elision
 versioning/versioned_op_with_native_properties}; Quant/Bytecode/types refused to fail (class `:bytecode`: quant's bytecode
 encoding is not in L's writer); the reasons of eight others (Async/runtime now stops at async.runtime.store's format, PDL,
 PDLInterp, SMT/basic, WasmSSA/{if, local}, and the two `cmp`/`llvm-strings` refusals, class `:byte-tools`).
+
+### After the merges of D4 and L4
+
+mlir2-P-print merged mlir2-1208 at `ec0f2933c` (D4: the format engine's last refusals, TOSA's anonymous enums in
+`mlir/ods.edn`, 633-D7) and mlir2-L-bytecode at `4f0e09f18` (L4: the runs' SSANameState names, 633-L9; the composite native
+properties; quant's encoding), both local. L4's `opt-print` and P2's met in `bytecode.ae`: resolved by whole marker lines, P2's
+`asmprinter/print-forms` branch taken only under L4's `*ssa-names*` (L4's control `_control/run-smt-integers-names-read`,
+the names as read, prints the canonical text alone and still fails), `run-controls` binding L4's `bd`, `bq`, `*ssa-names*` and
+P2's `ap`. Then:
+
+- DECISION 633-P5's stand-in is gone (D4's table: asm's `state->op` populates `nan_mode`).
+- The two merges together lost rows that neither lost alone, both fixed by P2 (announced): D4's `arbace.repr.mlir.props` knows
+  ArrayProp, IntArrayProp and OptionalProp, as families of its own shape, which L4's `bytecode_props.ae` took for its own
+  ("its coding and its family differ": bytecode-samples #3-#6, IR/test-op-property-predicates), so `value-family` takes a
+  composite family of props' for none and L4's own answer as before; and D4's engine now reads ptr.gather, whose mask
+  operand's type came out as the result's (`vector<4xf32>`): format.ae's `tablegen-strings` skipped a TypesMatchWith's
+  `[{...}]` transformer (ptr's four masked ops, the only ones of the table), so the resolver had none. The block is read and
+  `ShapedType::clone(i1)` is known; L's bytecode check saw it (Ptr/ops.mlir, Target/LLVMIR/ptr.mlir: forms differ at the
+  op's type), print-check could not (the custom form prints no operand type).
+- `attrs.smt` (new): BitVectorAttr (`SMTAttributes.cpp:104-146`, the literal's own APInt width, sext or range-checked trunc, the
+  type required, printed signed), the form `(dialect-attr "smt" "bv" {:value N} (dialect-type "smt" "bv" {:width W}))` that
+  D4's `infer-bv-constant` reads; `ops/names.ae`'s smt.bv.constant `c<N>_bv<W>` (D's new unclassed row
+  Dialect/SMT/bitvectors.mlir).
+- GPU (Dialect/GPU/ops.mlir): `custom<AllReduceOperation>` in `ops/directives2.ae`; GPU_IndexOp's names read from the enum's
+  form (every dimension was named x); KernelTableAttr::get's sort (`attrs/gpu.ae`); a qualified ArrayRef parameter printed by
+  `operator<<(ArrayRef<T>)`, comma-separated (`attrs.ae`: it printed an ArrayAttr's brackets, `<[[...]]>`, which the re-read
+  refused); MMAMatrixType's element type as a transformer (`format.ae`).
+- test.with_nice_properties (`ops/test_syntax.ae`, `TestDialect.cpp:99-113`) and the test dialect's MyStructProperty and
+  MyStructProperty2 as a string's family for prop-dict (`props.ae`, MyPropStruct's asAttribute and setFromAttr, the code
+  checked text for text).
+- `mlir-opt` tests BytecodeReader's magic itself: print-check loads no bytecode namespace for a text input.
+
+Controls: attrs (BitVectorAttr's six cases and a swap of its value; the kernel table's order and its qualified list),
+ops-test-p (gpu.all_reduce, test.with_nice_properties: cases, diagnostics, `generic-all-reduce-op`,
+`mute-nice-properties-printer`, `generic-nice-properties-label`), format-test (ptr.gather's mask and MMA's element: generic
+cases, transformer cases, `_control/transformer-wrong-ptr-mask`, `_control/transformer-wrong-mma-element`).
+
+### P2's measure
+
+On mlir2-P-print at the commit after `58a9ae242` (mlir2-1208 `ec0f2933c` and mlir2-L-bytecode `4f0e09f18` merged), through
+the guard `.tmp/mlir2/run.sh`, times from `date -u` (2026-12-08):
+
+| check | result | when |
+|---|---|---|
+| `bin/repr-mlir print-check` | 174 of 184 pass, 1 fail, 9 refused, 0 unclassified; controls 20 of 20 hold; `test/mlir/print-results.edn` re-recorded: against P2's first record 14 rows fail to pass (Async/runtime, GPU/ops, GPU/sparse-roundtrip, LLVMIR/roundtrip, MemRef/ops, PDL/ops, PDLInterp/ops, Ptr/ops, Quant/Bytecode/types, SMT/{array, basic, bitvectors}, WasmSSA/custom_parser/{if, local}) and IR/properties' reason (now custom<UsingPropertyInCustom>) | 14:20:31Z-14:21:46Z (recorded) |
+| `bin/repr-mlir roundtrip` (core tier, 9,343 sections) | 8,865 pass, 9 canonical-invalid, 1 custom-directive, 10 custom-syntax, 2 empty-entry-block, 454 expects-errors, 2 format-engine, 0 unclassed; 41 recorded non-passes pass now; 1 row pass to expects-errors, IR/invalid-custom-print-parse.mlir#5 (as at P2's first measure: MLIR's own diagnostic); samples 10 of 10 | 14:21:54Z-14:24:10Z |
+| `bin/repr-mlir attrs` | the run equals the record, 26,560 symbols; controls hold | 14:17:02Z-14:17:20Z |
+| `bin/repr-mlir ops-test-p` | 105 ok, 0 failing | 14:18:11Z-14:18:16Z |
+| `bin/repr-mlir format-test` | 186 ok | 14:16:54Z-14:16:59Z |
+| `bin/repr-mlir ods check` (after the D4 merge; the table unchanged since) | the table the generator's, byte for byte; 4 table controls as they must | 13:54:38Z-13:56:21Z |
+| `bin/repr-mlir bytecode check runs samples bytecode-tests core-tier` | runs 66 of 84 (L4's record 57), samples 27 of 28, bytecode-tests 74 of 74, core tier 6,608 of 6,609 (L4's 6,585 of 6,586); no row from pass to fail, 0 unclassed; 9 run rows fail to pass (versioned_op_with_native_properties.mlir:15 and :27, Builtin/Bytecode/attrs.mlir:1, LLVMIR/debuginfo.mlir:1, LLVMIR/roundtrip.mlir:1, Ptr/ops.mlir:1, SMT/{array, basic, bitvectors}.mlir:1) and 28 new rows pass (the files D4's engine reads now); the controls and checks as they must | 14:24:21Z-14:27:09Z |
 
 ## Decisions
 
@@ -192,7 +243,8 @@ PDLInterp, SMT/basic, WasmSSA/{if, local}, and the two `cmp`/`llvm-strings` refu
   Options: (a) the stand-in, to be removed when the table holds the enum; (b) leave the refusal until the table's generator
   records anonymous enums (one pass lost meanwhile); (c) parse the EnumParameter's `:def` text in the populator (D's file, a
   guess at the case strings the table does not hold). (a): the same forms as C++'s, no recorded pass lost; the table's fix is
-  posted to D.
+  posted to D. Removed by P2 after D4's merge (ec0f2933c, 633-D7: the table holds every anonymous enum): asm's
+  `state->op` populates `nan_mode` itself; ops-test-p's tosa.argmax case against its generic text passes without it.
 - DECISION 633-P6 (a), the coordinator's to confirm: IR/test-region-branch-op-verifier.mlir#1
   (`test.switch_with_no_break %arg case 0 { ^bb: } ...`, `custom<SwitchCases>`: each case region one empty block with no
   arguments and no terminator) is classed `:empty-entry-block` `:by-design` at the read level: MLIR's `printRegion` leaves
@@ -216,19 +268,15 @@ PDLInterp, SMT/basic, WasmSSA/{if, local}, and the two `cmp`/`llvm-strings` refu
 
 ## What is left
 
-After P2 the 24 non-passes of print-check, by what blocks them:
+After P2 the 10 non-passes of print-check, by what blocks them:
 
-- The format engine (D's `format.ae`, D4 at work; 14 files, class format-refusal): a buildable type (gpu.wait's AsyncTokenType:
-  GPU/ops, GPU/sparse-roundtrip; llvm.mlir.metadata_as_value: LLVMIR/roundtrip; pdl.types' RangeType: PDL/ops), a type
-  transformer (pdl_interp.extract, smt.array.broadcast, smt.apply_func, async.runtime.store's
-  `::llvm::cast<ValueType>($_self).getValueType()`: Async/runtime, whose `!async.value` is structured since P2),
-  `inferReturnTypes` (memref.distinct_objects, ptr.ptr_add, smt.bv.constant, wasmssa.local and local_get), an ODS property array
-  (test.with_properties: IR/properties).
-- The bytecode (L's): Quant/Bytecode/types (quant's BytecodeDialectInterface not in the writer).
+- IR/properties.mlir (class custom-directive): test.using_property_in_custom's `custom<UsingPropertyInCustom>($prop)` and
+  test.using_property_ref_in_custom's `custom<IntProperty>`/`custom<SumProperty>`: a property passed to a custom directive as
+  its storage (genCustomDirectiveParser) is not in the format engine's directive contract (format.ae refuses it; D's).
 - Tools and options outside print-check's table (9): `cmp` and `llvm-strings` after the writer (L's bytecode check runs them),
   mlir-rewrite, mlir-transform-opt, and five mlir-opt options (`--irdl-file`, `--mlir-very-unsafe-disable-verifier-on-parsing`,
   `-mlir-print-value-users`, `--run-reproducer`, `--show-dialects`).
 
-The `nan_mode` stand-in of DECISION 633-P5 goes when `mlir/ods.edn` records TOSA's anonymous enums: D4's `anonymous-enums`,
-not merged into mlir2-1208 when P2 ended, so the stand-in stays (P2's item 6, left for the merge after D4). The smt.int.constant
-hook is one now (`ops/smt.ae`'s).
+The classes `:format-refusal` and `:bytecode` of `test/mlir/divergences-print.edn` hold no row now; they stay for the refusals
+they describe. The roundtrip's IR/invalid-custom-print-parse.mlir#5 (pass to expects-errors) and its 41 rows that pass now
+are the coordinator's to record in `read-results.edn`; L4's `bytecode-results.edn` likewise (its 9 rows that pass now and 28 new passing rows; no row from pass to fail).
