@@ -205,7 +205,7 @@ filecheck-self-check-host: ## the same with the host's FileCheck in arbace.filec
 filecheck-self-check-record: ## the self-check's rows recorded into test/mlir/filecheck-results.edn (bin/filecheck self-check --record)
 	bin/filecheck self-check --record
 .PHONY: filecheck-bench filecheck-bench-record
-filecheck-bench: ## arbace.filecheck's speed: workloads made from MLIR's tests timed in one process, their outputs' digests against test/mlir/filecheck-bench.edn with negative controls (doc/mlir/FILECHECK.md, "Speed"; bin/filecheck bench)
+filecheck-bench: ## arbace.filecheck's speed: workloads made from MLIR's tests timed in one process, their outputs' digests against test/mlir/filecheck-bench.edn with the negative controls of test/mlir/controls-filecheck-bench.edn (doc/mlir/FILECHECK.md, "Speed: as built"; bin/filecheck bench)
 	bin/filecheck bench
 filecheck-bench-record: ## the bench's output digests recorded into test/mlir/filecheck-bench.edn (bin/filecheck bench --record)
 	bin/filecheck bench --record
