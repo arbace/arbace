@@ -10,6 +10,7 @@
   `translate-section` takes a section's forms (arbace.repr.mlir's) and gives the text `mlir-translate -mlir-to-llvmir` prints,
   or throws: {:mlir/translate MSG} for MLIR's own error, {:mlir/translate-refused WHAT} for what the port does not take yet."
   (:require [arbace.mlir.llvm.debug :as dbg]
+            [arbace.mlir.llvm.intrinsics :as intr]
             [arbace.mlir.llvm.ir :as ir :refer [fail refuse]]
             [arbace.mlir.llvm.writer :as w]
             [arbace.repr.mlir.apfloat :as apf]
@@ -950,18 +951,22 @@
         ;; the call's type is written whole when the callee is variadic (AsmWriter: a vararg function type)
         t (if var? fty ret)]
     (apply list head t ((:v w) callee)
-           (vec (map-indexed (fn [i a] (into [(:t a)] (conj (mapv #(w/attr-form % false) (nth arg-attrs i [])) ((:v w) a)))) args))
+           (vec (map-indexed (fn [i a] (into [(:t a)] (conj (mapv #(w/attr-form % false) (nth arg-attrs i []))
+                                                             (if (= :md (:k a)) ((:mdop w) (:node a)) ((:v w) a)))))
+                             args))
            (concat (when (seq ret-attrs) [:ret-attrs (mapv #(w/attr-form % false) ret-attrs)])
                    (when (seq fn-attrs) [:attrs [((:group w) fn-attrs)]])
                    extra))))
+
+(declare op-bundles bundles-opt)
 
 (defn- convert-call!
   [f]
   (let [[callee indirect?] (callee-of f)
         opds (operand-values f)
         callee (if indirect? (first opds) callee)
+        [opds bundles] (op-bundles f opds)
         args (if indirect? (vec (rest opds)) opds)
-        _ (when (seq (dense-i32 (attr f :op_bundle_sizes))) (refuse "operand bundles"))
         rts (op-result-types f)
         ret (if (seq rts) (ltype (first rts)) 'void)
         vt (attr f :var_callee_type)
@@ -973,8 +978,203 @@
         fn-attrs (ir/attr-sort (call-fn-attrs f))]
     (let [v (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs fn-attrs :md (into (vec (keep identity [(branch-weights f)])) (aa-attachments f))
                     :form (fn [w] (call-form w 'call ret fty callee args arg-attrs ret-attrs fn-attrs
-                                             (concat (when tail [:tail tail]) (when (seq fmf) [:fmf fmf]) (when cc [:cconv cc]))))})]
+                                             (concat (when tail [:tail tail]) (when (seq fmf) [:fmf fmf]) (when cc [:cconv cc])
+                                                     (bundles-opt w bundles))))})]
       (set-result! f v))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Intrinsics (ModuleTranslation.cpp's createIntrinsicCall, the llvmBuilders of LLVM_IntrOpBase's ops, Intrinsics.cpp's
+;; getOrInsertDeclaration; the table mlir/llvm-intrinsics.edn, arbace.mlir.llvm.intrinsics)
+
+(defn- merge-attrs
+  "AttrBuilder::merge: the attributes `added` over `base`, a kind in both taking added's value."
+  [base added]
+  (let [ks (set (map ir/attr-key added))]
+    (vec (concat (remove #(ks (ir/attr-key %)) base) added))))
+
+(defn- intrinsic-attrs
+  "Intrinsic::getAttributes of the intrinsic entry `e` for the function type: {:fn :ret :params}, each sorted."
+  [e ret params]
+  (let [a (intr/attributes e ret params #(int-attr "memory" %))]
+    {:fn (ir/attr-sort (:fn a)) :ret (ir/attr-sort (:ret a)) :params (mapv ir/attr-sort (:params a))}))
+
+(defn- intrinsic-declaration!
+  "Intrinsic::getOrInsertDeclaration of [name entry] named `fname` (the overload types' getName) for the function type: the
+  module's function of that name, else a declaration made with getAttributes' attributes and appended to the functions; its
+  pointer."
+  [[nm e] fname ret params]
+  (let [fty (list 'fn ret (vec params))
+        var? (= '& (peek (vec params)))
+        params (if var? (pop (vec params)) (vec params))]
+    (when-not (intr/signature-valid? nm fty)
+      (refuse (str "the intrinsic " fname " called as " (pr-str fty) " (not its signature)")))
+    (if-let [fr (first (filter #(= fname (:name @%)) (:functions @*m*)))]
+      (do (when-not (and (= ret (:ret @fr)) (= params (:params @fr)) (= var? (boolean (:varargs @fr))))
+            (refuse (str "the intrinsic " fname " declared with another type (renamed .invalid)")))
+          (lookup-global fname))
+      (let [as (intrinsic-attrs e ret params)
+            rec {:kind :function :name fname :ret ret :params params :varargs var? :linkage :external
+                 :fn-attrs (:fn as) :param-attrs (:params as) :ret-attrs (:ret as)
+                 :args (vec (for [t params] {:k :local :t t :id (Object.)}))}
+            v (ir/c-global 'ptr fname)]
+        (swap! *m* (fn [m] (-> m (update :functions conj (atom rec)) (assoc-in [:by-name fname] v))))
+        v))))
+
+(defn- op-bundles
+  "createIntrinsicCall's and convertOperandBundles' bundles: with op_bundle_sizes and op_bundle_tags both set, the last operands
+  (as many as the sizes sum to) as [tag values] each; [the other operands, the bundles]."
+  [f opds]
+  (let [sizes (dense-i32 (attr f :op_bundle_sizes))
+        tags (resolve-alias (attr f :op_bundle_tags))]
+    (if (and (some? (attr f :op_bundle_sizes)) (some? tags) (seq sizes))
+      (let [n (reduce + sizes)
+            k (- (count opds) n)
+            bopds (subvec opds k)]
+        [(subvec opds 0 k)
+         (loop [ss sizes ts (seq tags) at 0 out []]
+           (if (seq ss)
+             (let [sz (long (first ss))]
+               (recur (rest ss) (rest ts) (+ at sz) (conj out [(resolve-alias (first ts)) (subvec bopds at (+ at sz))])))
+             out))])
+      [opds []])))
+
+(defn- bundles-opt [w bundles]
+  (when (seq bundles) [:bundles (mapv (fn [[tag vs]] (into [tag] (map #(tv w %) vs))) bundles)]))
+
+(defn- immarg-constant
+  "createIntrinsicCall's immarg: getLLVMConstant of the attribute (an IntegerAttr or FloatAttr) in its own type."
+  [a]
+  (let [a (resolve-alias a)
+        at (cond (boolean? a) 'i1
+                 (integer? a) 'i64
+                 (and (seq? a) (= 'int (first a))) (or (attr-type a) 'i64)
+                 (and (seq? a) (= 'float (first a))) (or (attr-type a) 'f64)
+                 :else (refuse (str "an immarg attribute " (pr-str a))))]
+    (constant-of (ltype at) a)))
+
+(defn- intrinsic-call!
+  "builder.CreateCall of the intrinsic `[name entry]`: the declaration for the overload types, the call (the builder's fast-math
+  flags when it is an FPMathOperator), its value. Options: :arg-attrs :ret-attrs :fn-attrs (the call's) :bundles :md, :fname
+  (the declaration's name when the caller has it)."
+  [ie tys ret args & {:keys [arg-attrs ret-attrs bundles md fname fn-attrs]}]
+  (let [nfixed (:vararg (second ie))
+        ;; Intrinsic::getType: a variadic intrinsic's fixed parameters, then `...`
+        params (if nfixed (conj (vec (take nfixed (map :t args))) '&) (mapv :t args))
+        callee (intrinsic-declaration! ie (or fname (if (seq tys) (intr/intrinsic-name (first ie) tys) (first ie))) ret params)
+        fty (list 'fn ret params)
+        fmf (if (fp-math-type? ret) *fmf* [])]
+    (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs (vec fn-attrs) :md (vec md)
+            :md-operands (vec (keep #(when (= :md (:k %)) (:node %)) args))
+            :form (fn [w] (call-form w 'call ret fty callee args (or arg-attrs []) (or ret-attrs []) (vec fn-attrs)
+                                     (concat (when (seq fmf) [:fmf fmf]) (bundles-opt w bundles))))})))
+
+(defn- convert-intrinsic-op!
+  "The base llvmBuilder of LLVM_IntrOpBase (LLVMOpBase.td): createIntrinsicCall (the operand bundles, the immargs from their
+  attributes, the overloaded results' and operands' types), then setAccessGroupsMetadata, setAliasScopeMetadata and
+  setTBAAMetadata, convertArgAndResultAttrs without the immargs, and the result."
+  [f e]
+  (let [[opds bundles] (op-bundles f (operand-values f))
+        ipos (:immarg-positions e)
+        imm (zipmap ipos (map #(immarg-constant (let [a (attr f (keyword %))] (if (some? a) a (fail (str "missing the immarg attribute " %))))) (:immarg-names e)))
+        args (loop [i 0 os (seq opds) out []]
+               (cond (contains? imm i) (recur (inc i) os (conj out (imm i)))
+                     os (recur (inc i) (next os) (conj out (first os)))
+                     :else out))
+        nres (long (:results e))
+        ret (if (zero? nres) 'void (result-type f))
+        tys (vec (concat (for [i (:overloaded-results e)]
+                           (if (> nres 1) (nth (first (ir/struct-body ret)) i) ret))
+                         (for [i (:overloaded-operands e)] (:t (nth args i)))))
+        [arg-attrs ret-attrs] (if (:arg-res-attrs e)
+                                (let [aa (resolve-alias (attr f :arg_attrs)) ra (resolve-alias (attr f :res_attrs))
+                                      non-imm (vec (remove (set ipos) (range (count args))))
+                                      by-arg (into {} (map-indexed (fn [j i] [i (when (and aa (< j (count aa))) (ir/attr-sort (param-attrs (nth aa j))))]) non-imm))]
+                                  [(vec (for [i (range (count args))] (or (by-arg i) [])))
+                                   (if (seq ra) (ir/attr-sort (param-attrs (first ra))) [])])
+                                [[] []])
+        v (intrinsic-call! (intr/intrinsic (:enum e)) tys ret args :arg-attrs arg-attrs :ret-attrs ret-attrs :bundles bundles
+                           :md (when (or (:access-groups e) (:alias-analysis e)) (aa-attachments f)))]
+    (when (pos? nres) (set-result! f v))))
+
+(defn- convert-call-intrinsic!
+  "convertCallLLVMIntrinsicOp (LLVMToLLVMIRTranslation.cpp): the intrinsic lookupIntrinsicID finds for the name, its declaration
+  (an overloaded one's name from the call's type, getOverloadedDeclaration), the call with the op's fast-math flags, its operand
+  bundles and its argument and result attributes. A call type that is not the intrinsic's is refused (MLIR's errors name the
+  declared type, which the table does not hold)."
+  [f]
+  (let [iname (resolve-alias (attr f :intrin))
+        [args bundles] (op-bundles f (operand-values f))
+        ie (or (intr/lookup iname) (fail (str "could not find LLVM intrinsic: \"" iname "\"")))
+        rts (op-result-types f)
+        ret (if (seq rts) (ltype (first rts)) 'void)
+        fty (list 'fn ret (mapv :t args))
+        fname (if (:overloaded (second ie))
+                (or (intr/overload-name (first ie) fty) (refuse (str "the intrinsic " iname " called as " (pr-str fty) " (not its signature)")))
+                (first ie))
+        [arg-attrs ret-attrs] (call-arg-attrs f (count args))
+        v (intrinsic-call! ie [] ret args :fname fname :arg-attrs arg-attrs :ret-attrs ret-attrs :bundles bundles)]
+    (when (seq rts) (set-result! f v))))
+
+(defn- convert-custom-intrinsic!
+  "The llvmBuilders of their own of LLVM_IntrOpBase's ops (LLVMIntrinsicOps.td), ported one by one."
+  [f e]
+  (let [nm (op-name f)]
+    (case nm
+      ;; getOrCreateAliasScopes({scope}), then IRBuilder's CreateNoAliasScopeDeclaration
+      "llvm.intr.experimental.noalias.scope.decl"
+      (intrinsic-call! (intr/intrinsic (:enum e)) [] 'void [{:k :md :t 'metadata :node (md-tuple [(alias-scope-md (attr f :scope))])}])
+      ;; IRBuilder's CreateMaskedLoad, CreateMaskedStore, CreateMaskedGather, CreateMaskedScatter (CreateMaskedIntrinsic:
+      ;; the data's and pointers' types overloaded, the alignment a parameter attribute), with setNonTemporalMetadataCode
+      ("llvm.intr.masked.load" "llvm.intr.masked.gather")
+      (let [[p mask pt] (operand-values f) rt (result-type f)
+            al (long (int-value (attr f :alignment)))
+            v (intrinsic-call! (intr/intrinsic (:enum e)) [rt (:t p)] rt [p mask (or pt (ir/c-poison rt))]
+                               :arg-attrs [[(list :align al)]] :md (when (= nm "llvm.intr.masked.load") (md-kind-attachments f)))]
+        (set-result! f v))
+      ("llvm.intr.masked.store" "llvm.intr.masked.scatter")
+      (let [[v p mask] (operand-values f) al (long (int-value (attr f :alignment)))]
+        (intrinsic-call! (intr/intrinsic (:enum e)) [(:t v) (:t p)] 'void [v p mask]
+                         :arg-attrs [[] [(list :align al)]] :md (when (= nm "llvm.intr.masked.store") (md-kind-attachments f))))
+      ;; MatrixBuilder (llvm/include/llvm/IR/MatrixBuilder.h): CreateColumnMajorLoad and Store (the element type's ABI alignment
+      ;; a parameter attribute), CreateMatrixTranspose, CreateMatrixMultiply
+      "llvm.intr.matrix.column.major.load"
+      (let [[p stride] (operand-values f) rt (result-type f)
+            u32 #(ir/c-int 'i32 (int-value (attr f %)))]
+        (set-result! f (intrinsic-call! (intr/intrinsic (:enum e)) [rt (:t stride)] rt
+                                        [p stride (ir/c-int 'i1 (if (zero? (long (int-value (or (attr f :isVolatile) 0)))) 0 1)) (u32 :rows) (u32 :columns)]
+                                        :arg-attrs [[(list :align (ir/abi-align (ir/elem-type rt)))]])))
+      "llvm.intr.matrix.column.major.store"
+      (let [[m p stride] (operand-values f)
+            u32 #(ir/c-int 'i32 (int-value (attr f %)))]
+        (intrinsic-call! (intr/intrinsic (:enum e)) [(:t m) (:t stride)] 'void
+                         [m p stride (ir/c-int 'i1 (if (zero? (long (int-value (or (attr f :isVolatile) 0)))) 0 1)) (u32 :rows) (u32 :columns)]
+                         :arg-attrs [[] [(list :align (ir/abi-align (ir/elem-type (:t m))))]]))
+      "llvm.intr.matrix.transpose"
+      (let [[m] (operand-values f) rows (int-value (attr f :rows)) cols (int-value (attr f :columns))
+            rt (list 'vector (* (long rows) (long cols)) (ir/elem-type (:t m)))]
+        (set-result! f (intrinsic-call! (intr/intrinsic (:enum e)) [rt] rt [m (ir/c-int 'i32 rows) (ir/c-int 'i32 cols)])))
+      "llvm.intr.matrix.multiply"
+      (let [[a b] (operand-values f) lr (int-value (attr f :lhs_rows)) lc (int-value (attr f :lhs_columns)) rc (int-value (attr f :rhs_columns))
+            rt (list 'vector (* (long lr) (long rc)) (ir/elem-type (:t a)))]
+        (set-result! f (intrinsic-call! (intr/intrinsic (:enum e)) [rt (:t a) (:t b)] rt
+                                        [a b (ir/c-int 'i32 lr) (ir/c-int 'i32 lc) (ir/c-int 'i32 rc)])))
+      (if (str/starts-with? nm "llvm.intr.experimental.constrained.")
+        ;; LLVM_ConstrainedIntr's builder: the declaration for the overloaded result and operands, then IRBuilder's
+        ;; CreateConstrainedFPCall: the rounding mode's metadata string when the intrinsic takes one (the op's roundingmode,
+        ;; translateRoundingMode), the exception behavior's, and the call's strictfp (setConstrainedFPCallAttr)
+        (let [opds (operand-values f) rt (result-type f)
+              tys (vec (concat (when (seq (:overloaded-results e)) [rt]) (map #(:t (nth opds %)) (:overloaded-operands e))))
+              mds (fn [s] {:k :md :t 'metadata :node (md-string s)})
+              enum-int (fn [a names] (let [a (resolve-alias a)] (if-let [s (enum-str a)] s (get names (long (int-value a))))))
+              rm (when-let [a (attr f :roundingmode)]
+                   (let [k (enum-int a {0 "towardzero" 1 "tonearest" 2 "upward" 3 "downward" 4 "tonearestaway" 7 "dynamic"})]
+                     (or ({"towardzero" "round.towardzero" "tonearest" "round.tonearest" "upward" "round.upward" "downward" "round.downward"
+                           "tonearestaway" "round.tonearestaway" "dynamic" "round.dynamic"} k)
+                         (fail (str "invalid rounding mode " k)))))
+              eb (let [k (enum-int (attr f :fpExceptionBehavior) {0 "ignore" 1 "maytrap" 2 "strict"})] (str "fpexcept." k))]
+          (set-result! f (intrinsic-call! (intr/intrinsic (:enum e)) tys rt (vec (concat opds (when rm [(mds rm)]) [(mds eb)]))
+                                          :fn-attrs [:strictfp])))
+        (refuse (str "the operation " nm " (its llvmBuilder of its own)"))))))
 
 (defn- succ-operands
   "A terminator's successor operands by its segment sizes: a vector, one list per successor."
@@ -1049,7 +1249,7 @@
                           call-ops (subvec opds 0 (first seg))
                           callee (if indirect? (first call-ops) callee)
                           args (if indirect? (vec (rest call-ops)) call-ops)
-                          _ (when (seq (dense-i32 (attr f :op_bundle_sizes))) (refuse "operand bundles"))
+                          [_ bundles] (op-bundles f opds)
                           rts (op-result-types f)
                           ret (if (seq rts) (ltype (first rts)) 'void)
                           vt (attr f :var_callee_type)
@@ -1061,7 +1261,8 @@
                       (add-pred! n) (add-pred! u)
                       (let [v (emit! {:t ret :void? (= ret 'void) :call true :fn-attrs fn-attrs :md (vec (keep identity [(branch-weights f)]))
                                       :form (fn [w] (call-form w 'invoke ret fty callee args arg-attrs ret-attrs fn-attrs
-                                                               (concat (when cc [:cconv cc]) [:to ((:v w) n) :unwind ((:v w) u)])))})]
+                                                               (concat (when cc [:cconv cc]) (bundles-opt w bundles)
+                                                                       [:to ((:v w) n) :unwind ((:v w) u)])))})]
                         (set-result! f v)))
       (refuse (str "the terminator " nm)))
     (record-branch! f)))
@@ -1163,10 +1364,18 @@
                               (emit! {:t 'void :void? true :md (:md o)
                                       :form (fn [w] (apply list 'store (tv w v) (tv w p) (opts-list o [:atomic :volatile :syncscope :align])))}))
         (= nm "llvm.call") (convert-call! f)
-        (= nm "llvm.select") (let [[c a b] (operand-values f) fmf (if (fp-math-type? (:t a)) *fmf* [])]
-                               (set-result! f (if (and (ir/constant? c) (= :int (:k c)))
-                                                (if (zero? (.signum (biginteger (:n c)))) b a)
-                                                (emit! {:t (:t a) :form (fn [w] (apply list 'select (concat fmf [(tv w c) (tv w a) (tv w b)])))}))))
+        ;; TargetFolder::FoldSelect: three constants folded by ConstantFoldSelectInstruction (its scalar cases)
+        (= nm "llvm.select") (let [[c a b] (operand-values f) fmf (if (fp-math-type? (:t a)) *fmf* [])
+                                   folded (when (and (ir/constant? c) (ir/constant? a) (ir/constant? b))
+                                            (cond (= :int (:k c)) (if (zero? (.signum (biginteger (:n c)))) b a)
+                                                  (#{:zero :null} (:k c)) b
+                                                  (= :poison (:k c)) (ir/c-poison (:t a))
+                                                  (= :undef (:k c)) (if (#{:undef :poison} (:k a)) a b)
+                                                  (= a b) a
+                                                  (= :poison (:k a)) b
+                                                  (= :poison (:k b)) a))]
+                               (set-result! f (or folded
+                                                  (emit! {:t (:t a) :form (fn [w] (apply list 'select (concat fmf [(tv w c) (tv w a) (tv w b)])))}))))
         ;; IRBuilder::CreateFreeze folds nothing
         (= nm "llvm.freeze") (let [[a] (operand-values f)]
                                (set-result! f (emit! {:t (:t a) :form (fn [w] (list 'freeze (:t a) ((:v w) a)))})))
@@ -1271,7 +1480,10 @@
                                                                                     (concat (when (flag? f :cleanup) [:cleanup])
                                                                                             (map (fn [c] (list (if (ir/array-type? (:t c)) 'filter 'catch) (:t c) ((:v w) c))) cls))))})))
         (#{"llvm.intr.dbg.value" "llvm.intr.dbg.declare" "llvm.intr.dbg.label"} nm) (convert-dbg-op! f)
-        :else (refuse (str "the operation " nm))))))
+        (= nm "llvm.call_intrinsic") (convert-call-intrinsic! f)
+        :else (if-let [e (intr/op-entry nm)]
+                (if (= :base (:builder e)) (convert-intrinsic-op! f e) (convert-custom-intrinsic! f e))
+                (refuse (str "the operation " nm)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Dialect attributes (convertDialectAttributes: each dialect's amendOperation)
@@ -1544,19 +1756,25 @@
         aa (resolve-alias (attr f :arg_attrs))
         ra (resolve-alias (attr f :res_attrs))]
     (amend-operation! f nil 0)
-    {:kind :function :name nm :ret ret :params params :varargs var?
-     :linkage (linkage-of f) :cconv (cconv-of (attr f :CConv)) :visibility (visibility-of f)
-     :unnamed-addr (unnamed-addr-of f) :dso-local (flag? f :dso_local)
-     :fn-attrs (ir/attr-sort (fn-attributes f (let [r (first (op-regions f))] (and r (> (count r) 1)))))
-     :md (function-md f)
-     :param-attrs (vec (for [i (range (count params))] (if (and aa (< i (count aa))) (ir/attr-sort (param-attrs (nth aa i))) [])))
-     :ret-attrs (if (seq ra) (ir/attr-sort (param-attrs (first ra))) [])
-     :section (attr f :section) :gc (attr f :garbageCollector)
-     :align (when-let [a (attr f :alignment)] (int-value a))
-     :comdat (when-let [c (attr f :comdat)] (last (resolve-alias c)))
-     :personality-sym (when-let [p (attr f :personality)] (second (resolve-alias p)))
-     :args (vec (for [t params] {:k :local :t t :id (Object.)}))
-     :op f}))
+    ;; Function's constructor: a function named as an intrinsic, of its signature, starts with Intrinsic::getAttributes'
+    ;; attributes, which convertFunctionSignatures' then add to
+    (let [ia (when-let [ie (intr/lookup nm)]
+               (when (intr/signature-valid? (first ie) (list 'fn ret (if var? (conj params '&) params)))
+                 (intrinsic-attrs (second ie) ret params)))]
+      {:kind :function :name nm :ret ret :params params :varargs var?
+       :linkage (linkage-of f) :cconv (cconv-of (attr f :CConv)) :visibility (visibility-of f)
+       :unnamed-addr (unnamed-addr-of f) :dso-local (flag? f :dso_local)
+       :fn-attrs (ir/attr-sort (merge-attrs (:fn ia) (fn-attributes f (let [r (first (op-regions f))] (and r (> (count r) 1))))))
+       :md (function-md f)
+       :param-attrs (vec (for [i (range (count params))]
+                           (ir/attr-sort (merge-attrs (nth (:params ia) i []) (when (and aa (< i (count aa))) (param-attrs (nth aa i)))))))
+       :ret-attrs (ir/attr-sort (merge-attrs (:ret ia) (when (seq ra) (param-attrs (first ra)))))
+       :section (attr f :section) :gc (attr f :garbageCollector)
+       :align (when-let [a (attr f :alignment)] (int-value a))
+       :comdat (when-let [c (attr f :comdat)] (last (resolve-alias c)))
+       :personality-sym (when-let [p (attr f :personality)] (second (resolve-alias p)))
+       :args (vec (for [t params] {:k :local :t t :id (Object.)}))
+       :op f})))
 
 (defn- debug-enabled?
   "DebugTranslation's debugEmissionIsEnabled: some op of the module (the module itself among them) has a known location; an op
