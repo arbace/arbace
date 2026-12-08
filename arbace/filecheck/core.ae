@@ -763,17 +763,29 @@
 
 (defn- has-variable? [p] (not (and (empty? (:subs p)) (.isEmpty ^TreeMap (:vdefs p)))))
 
-(defn- find-fixed ^long [^R buf ^R fixed icase]
-  (if-not icase
-    (let [^String f (r-str fixed) i (rx/index-of (.-s buf) f (.-b buf) (.-e buf))]
-      (if (neg? i) NPOS (- i (.-b buf))))
-    (let [lower (fn ^String [^String s] (let [cs (.toCharArray s)]
-                                          (dotimes [i (alength cs)] (aset cs i (char (ascii-lower (int (aget cs i))))))
-                                          (String. cs)))
-          ^String f (lower (r-str fixed))
-          ^String hay (lower (r-str buf))
-          i (.indexOf hay f)]
-      (if (neg? i) NPOS i))))
+(defn- ascii-lower-str
+  "s with A-Z made a-z and every other char kept (the C locale's tolower, as StringRef's *_insensitive compare): one
+  native String.replace per letter."
+  ^String [^String s]
+  (loop [s s c 65] (if (> c 90) s (recur (.replace s (char c) (char (+ c 32))) (inc c)))))
+
+;; the last buffer text lowered and its lowered copy, so that --ignore-case lowers the input once, not once a pattern
+(def ^:private ^java.util.concurrent.atomic.AtomicReference lowered (java.util.concurrent.atomic.AtomicReference. nil))
+
+(defn- ascii-lowered ^String [^String s]
+  (let [^objects c (.get lowered)]
+    (if (and c (identical? (aget c 0) s))
+      (aget c 1)
+      (let [l (ascii-lower-str s)] (.set lowered (object-array [s l])) l))))
+
+(defn- find-fixed
+  "Buffer.find(FixedStr), or Buffer.find_insensitive(FixedStr) under --ignore-case: the first offset at which the
+  ASCII-lowered texts agree, found in the buffer's whole text lowered once."
+  ^long [^R buf ^R fixed icase]
+  (let [^String hay (if icase (ascii-lowered (.-s buf)) (.-s buf))
+        ^String f (if icase (ascii-lower-str (r-str fixed)) (r-str fixed))
+        i (rx/index-of hay f (.-b buf) (.-e buf))]
+    (if (neg? i) NPOS (- i (.-b buf)))))
 
 (defn pattern-match
   "Pattern::match(Buffer, SM): {:pos :len} (and :err nil) or {:err Err}."
@@ -1386,20 +1398,15 @@
     (and (validate-prefixes "check" u (:check-prefixes req))
          (validate-prefixes "comment" u (:comment-prefixes req)))))
 
+(def ^:private ^java.util.regex.Pattern hspace-run (java.util.regex.Pattern/compile "[ \t]+"))
+
 (defn canonicalize
-  "FileCheck::CanonicalizeFile: \\r\\n made \\n; unless strict whitespace, each run of spaces and tabs one space."
+  "FileCheck::CanonicalizeFile: \\r\\n made \\n; unless strict whitespace, each run of spaces and tabs one space. The
+  C++ makes one pass; here String.replace drops each \\r before a \\n, then a native replaceAll makes each run of spaces
+  and tabs one space: a dropped \\r is followed by a \\n, so it never joins two runs, and the text is the same."
   ^String [^String s req]
-  (let [n (.length s) sb (StringBuilder. n) strict (:no-canon-ws req)]
-    (loop [i 0]
-      (when (< i n)
-        (let [c (.charAt s i)]
-          (cond
-            (and (<= i (- n 2)) (= c \return) (= (.charAt s (inc i)) \newline)) (recur (inc i))
-            (or strict (and (not= c \space) (not= c \tab))) (do (.append sb c) (recur (inc i)))
-            :else (do (.append sb \space)
-                      (recur (long (loop [j (inc i)] (if (and (< j n) (let [d (.charAt s j)] (or (= d \space) (= d \tab))))
-                                                       (recur (inc j)) j)))))))))
-    (.toString sb)))
+  (let [s (.replace s "\r\n" "\n")]
+    (if (:no-canon-ws req) s (.replaceAll (.matcher hspace-run s) " "))))
 
 (defn- clear-local-vars! [^Ctx ctx]
   (let [^HashMap gvt (.-gvt ctx) ^HashMap gnvt (.-gnvt ctx)]
