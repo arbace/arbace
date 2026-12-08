@@ -185,8 +185,10 @@ These are the Op, Attr, Type and Dialect interfaces, without the `Declare...Inte
 
 ### `:enums`
 
-These are the records of class `EnumInfo`. An `EnumAttr`'s enum and its attribute both appear. Each entry has the following
-keys:
+These are the records of class `EnumInfo`. An `EnumAttr`'s enum and its attribute both appear. Since queue 633's D4
+(`anonymous-enums`, DECISION 633-D7 in doc/mlir/FORMAT.md) the anonymous ones too, which a class instantiation made inline
+(TOSA's `Tosa_I32Enum<"NanPropagationMode", ...>` inside its EnumAttr, SPIR-V's `SPIRV_I32Enum` and `SPIRV_BitEnum`): their `:def`
+is their key, `CLASS<ARGS>`, as an EnumParameter's `:enum` names them. Each entry has the following keys:
 
 - `:def`, `:class-name`, `:cpp-namespace`, `:loc`;
 - `:kind`: `:bit` for a `BitEnumBase`, else `:int`;
