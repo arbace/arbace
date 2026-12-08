@@ -1796,14 +1796,24 @@
              [kind sym :as b] (leaf-binding vars form)
              owners (sort (distinct (map #(:owner (uses %)) (:uses e))))
              owners (if (:ops e) (filter (set (:ops e)) owners) owners)
+             ;; a value is taken only when its text reads alone (no alias of its section) to a value with the same answer,
+             ;; as judge-cases reads and judges it (queue 633, M2: #llvm.di_global_variable_expression<... #di_compile_unit
+             ;; ...> named an alias its text does not define)
+             text-kind (case kind (:none :prop) :attr kind)
+             holds? (fn [text r op]
+                      (try (= r (eval-case form b (text-value text-kind text) (when op (ops op))))
+                           (catch Exception _ false)))
              pick (fn [cands]
                     (loop [cs cands pos nil neg nil]
                       (if (or (empty? cs) (and pos neg)) [pos neg]
                           (let [[k x from op] (first cs)
-                                r (eval-case form b x (when op (ops op)))]
+                                r (eval-case form b x (when op (ops op)))
+                                want (or (and (nil? pos) (true? r)) (and (nil? neg) (false? r)))
+                                text (when want (value-text [k x]))
+                                ok (and want (holds? text r op))]
                             (recur (rest cs)
-                                   (or pos (when (true? r) {:text (value-text [k x]) :from from :op op}))
-                                   (or neg (when (false? r) {:text (value-text [k x]) :from from :op op})))))))
+                                   (or pos (when (and ok (true? r)) {:text text :from from :op op}))
+                                   (or neg (when (and ok (false? r)) {:text text :from from :op op})))))))
              cands (case kind
                      :none [[:attr 'unit "test/mlir/preds-values.mlir (any value: the leaf is a constant)" nil]]
                      :prop (map (fn [[k x from]] [k x from nil]) (by-kind :attr))

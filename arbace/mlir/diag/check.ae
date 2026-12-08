@@ -1,0 +1,400 @@
+(ns arbace.mlir.diag.check
+  "bin/repr-mlir diag check (doc/mlir/VERIFY.md; ML6): the core tier's sections read as the read level reads them (the
+  dialects' ports loaded), the reader's error, or arbace.mlir.verify's diagnostics on what reads, judged by arbace.mlir.diag
+  against the section's own expected-* lines as `mlir-opt -verify-diagnostics` judges them (the options of the file's RUN
+  lines: -allow-unregistered-dialect, --no-implicit-module, -verify-diagnostics=only-expected, the verifier on parsing
+  disabled). Corpora: `expects` (the sections with an expected-* line) and `valid` (the sections of kinds pass, parse-print
+  and execution with none, which must verify with no diagnostic). Rows [ID RESULT REASON CORPUS]: :pass, :fail (the first
+  message of the judge's output, after the stage that emitted: read, resolve, verify, container, none), :custom (the reader
+  stops at a custom op it has no port of: no verdict), :left (a pass-diagnostics or translation section that reads and
+  verifies: its diagnostics are its passes'); against test/mlir/diag-results.edn, every non-pass in a class of
+  test/mlir/divergences-diag.edn, the controls of test/mlir/controls-diag.edn failing as they must."
+  (:require [arbace.mlir.diag :as d]
+            [arbace.mlir.verify :as v]
+            [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.mlir.verify-ods :as vo]
+            [arbace.string :as str])
+  (:import [java.util.concurrent Executors Future ConcurrentHashMap]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the file's RUN lines: the options of the runs that verify diagnostics
+
+(defn run-commands
+  "The RUN lines' commands, continuations (`\\` at a line's end) joined."
+  [^String text]
+  (let [lines (keep #(second (re-find #"^\s*//\s*RUN:(.*)$" %)) (str/split-lines text))]
+    (loop [[l & more] lines cur nil out []]
+      (if (nil? l)
+        (if cur (conj out cur) out)
+        (let [s (str cur l) t (str/trimr s)]
+          (if (.endsWith ^String t "\\")
+            (recur more (str (subs t 0 (dec (count t))) " ") out)
+            (recur more nil (conj out s))))))))
+
+(defn run-options
+  "The options of the runs with -verify-diagnostics (else of every run): {:allow-unregistered :no-implicit-module :level
+  :no-verify}; a flag counts when any such run sets it."
+  [^String text]
+  (let [cmds (run-commands text)
+        vd (filter #(re-find #"(^|\s)--?verify-diagnostics" %) cmds)
+        cs (if (seq vd) vd cmds)
+        any? (fn [re] (boolean (some #(re-find re %) cs)))]
+    {:allow-unregistered (any? #"(^|\s)--?allow-unregistered-dialect\b")
+     :no-implicit-module (any? #"(^|\s)--?no-implicit-module\b")
+     :level (if (any? #"--?verify-diagnostics=only-expected") :only-expected :all)
+     :no-verify (any? #"--?mlir-very-unsafe-disable-verifier-on-parsing")}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a section's diagnostics
+
+(defn- available-dialects-note
+  "Parser.cpp's note for a custom op whose dialect is not registered: the registered dialects (the ODS table's) merged with
+  the loaded builtin, unregistered in mlir-opt's registry (marked)."
+  ^String []
+  (let [ds (sort (conj (disj (set (keys (:dialect-index (asm/ods)))) "builtin") "builtin"))]
+    (str "Available dialects: "
+         (apply str (interpose ", " (map #(if (= "builtin" %) "builtin (*)" %) ds)))
+         " (* corresponding to loaded but unregistered dialects); for more info on dialect registration see "
+         "https://mlir.llvm.org/getting_started/Faq/#registered-loaded-dependent-whats-up-with-dialects-management")))
+
+(defn- custom-diags
+  "The diagnostics MLIR's parser gives where the reader stops at a custom op that MLIR knows no parser of (Operation.cpp's
+  OpState::parse: an ODS op with no format), or nil (a C++ parser not ported, or an op mlir-opt registers outside the
+  table, which the reader leaves custom with :why :unknown: no verdict). The reader gives the unknown ops' errors itself
+  (asm's unknown-op!, track D)."
+  [^String text ^long start {:keys [why at]}]
+  (case why
+    :no-format [(d/error-at text (+ start (long at)) "has no custom assembly form")]
+    nil))
+
+(def ods?
+  "Whether the verification runs track K's ODS half (arbace.mlir.verify's :ods; `bin/repr-mlir diag check --no-ods`: not)."
+  (atom true))
+
+(def ^:dynamic *parse-time*
+  "The parse-time ODS checks of the section being read, when the check runs them through the reader's g/op-parsed-hook: an
+  atom {:failure {:at :message} :refusals [...]}; nil (the default, and --no-ods): the hook does nothing."
+  nil)
+
+(defn- parse-time-hook
+  "g/op-parsed-hook (D3): track K's three parse-time checks on each op as the reader makes it, in MLIR's order
+  (verifyInherentAttrs, where v/inherent-attrs-place puts it; a format's type resolution; setPropertiesFromAttribute),
+  recorded in *parse-time*, the first failure and the refusals before it, never thrown: the read goes on. When the read
+  succeeds the verifier makes the same checks in their place among the resolution's errors (arbace.mlir.verify's
+  parse-time-ods!); when it stops later, at a reader error or a custom op, MLIR stopped at the failure (DECISION 633-M10)."
+  [p op]
+  (when-let [a *parse-time*]
+    (when-not (:failure @a)
+      (let [al (try (asm/parser-aliases p) (catch Exception _ nil))]
+        (some (fn [f]
+                (let [r (try (f op al) (catch Exception e {:refused :eval :why (str "throws: " (.getMessage e))}))]
+                  (cond (nil? r) nil
+                        (:refused r) (do (swap! a update :refusals conj (assoc (select-keys r [:refused :why :op]) :stage :parse)) nil)
+                        (string? (:message r))
+                        (let [at (:at (if (identical? f vo/verify-inherent-attrs)
+                                        (v/inherent-attrs-place (l/text p) op r)
+                                        r))]
+                          (when (number? at) (swap! a assoc :failure {:at at :message (:message r)}) true))
+                        :else nil)))
+              [vo/verify-inherent-attrs vo/verify-format-types vo/verify-properties-conversion]))))
+  nil)
+
+(defn section-diags
+  "A section read and verified as mlir-opt parses it: {:stage :read|:resolve|:verify|:container|nil|:custom :emitted [...]
+  :custom-why ... :refusals [...]}. The read with mlir-opt's options (D3, 633-D5): the RUN line's -allow-unregistered-dialect
+  bound (builtin's *allow-unregistered-dialect*), a reader error emitted with its notes and the errors MLIR emits after it
+  (:mlir/more, :mlir/also), K's parse-time checks through the reader's hook (parse-time-hook)."
+  [^String name ^String text ^long start ^long end opts verify?]
+  (let [s (subs text (int start) (int end))
+        pt (atom {:refusals []})
+        mark (fn [ds] (if (seq (:refusals @pt)) (mapv #(assoc % :after-refusal true) ds) ds))
+        failure-diags (fn [] (when-let [{:keys [at message]} (:failure @pt)]
+                               {:stage :resolve :emitted (mark [(d/error-at text (+ start (long at)) message)])
+                                :refusals (:refusals @pt)}))]
+    (compare-and-set! g/op-parsed-hook nil parse-time-hook)
+    (try
+      (let [[forms] (binding [b/*allow-unregistered-dialect* (boolean (:allow-unregistered opts))
+                              *parse-time* (when @ods? pt)]
+                      (g/parse-section s))]
+        (cond
+          (not verify?) {:stage nil :emitted []}
+          ;; --mlir-very-unsafe-disable-verifier-on-parsing: no verifier, the parser's own checks still made
+          (:no-verify opts) (or (failure-diags) {:stage nil :emitted []})
+          :else
+          (let [r (v/verify-forms (v/context name text start s forms (assoc opts :ods @ods?)) forms)]
+            {:stage (:stage r) :emitted (:diags r) :port-errors (:port-errors r) :refusals (:refusals r)})))
+      (catch arbace.lang.ExceptionInfo e
+        (let [x (ex-data e)]
+          (cond (and verify? (or (:mlir/error x) (:mlir/custom x)) (:failure @pt))
+                (failure-diags)
+                (:mlir/error x)
+                (let [p (+ start (long (or (:at x) 0)))
+                      ^String msg (:mlir/error x)]
+                  {:stage :read
+                   :refusals (:refusals @pt)
+                   :emitted (mark
+                             (-> [(d/error-at text p msg)]
+                                 ;; Parser.cpp's parseCustomOperation attaches its note to the unknown dialect's error
+                                 (into (when (re-find #"^Dialect `[^']*' not found for custom op " msg)
+                                         [(d/error-at text p (available-dialects-note) :note)]))
+                                 ;; a reader's notes, [[AT MSG] ...] at section offsets
+                                 (into (for [[at m] (:mlir/notes x)] (d/error-at text (+ start (long at)) m :note)))
+                                 ;; the errors MLIR emits after it (D3's :mlir/more [[AT MSG] ...], E1's :mlir/also [{:mlir/error :at}])
+                                 (into (for [[at m] (:mlir/more x)] (d/error-at text (+ start (long at)) m)))
+                                 (into (for [a (:mlir/also x) :when (:mlir/error a)]
+                                         (d/error-at text (+ start (long (or (:at a) 0))) (:mlir/error a))))))})
+                (:mlir/custom x)
+                (if-let [ds (custom-diags text start (:mlir/custom x))]
+                  {:stage :read :emitted ds}
+                  {:stage :custom :custom (:mlir/custom x)})
+                :else (throw e)))))))
+
+(defn- reason-of
+  "The judge output's first error message with its place, and when it is not an expected diagnostic left unproduced, the
+  first one left: `MSG (at L:C)[ / not produced: TEXT]`."
+  ^String [^String out]
+  (let [msgs (keep #(when-let [[_ _ ln col sev msg] (re-find #"^(.*?):(\d+):(?:(\d+):)? (error|warning|note|remark): (.*)$" %)]
+                      {:line ln :col (or col "0") :sev sev :msg msg})
+                   (str/split-lines out))
+        e (first (filter #(= "error" (:sev %)) msgs))
+        left (some #(second (re-find #"^expected \w+ \"(.*)\" was not produced$" (:msg %))) msgs)]
+    (cond (nil? e) (str (first (remove str/blank? (str/split-lines out))))
+          (or (nil? left) (re-find #"^expected \w+ \".*\" was not produced$" (:msg e)))
+          (str (:msg e) " (at " (:line e) ":" (:col e) ")")
+          :else (str (:msg e) " (at " (:line e) ":" (:col e) ") / not produced: " left))))
+
+(defn- refusal-text
+  "The first refusal of the ODS half: `CLASS OP (STAGE)`."
+  ^String [refusals]
+  (let [{:keys [refused op stage]} (first refusals)]
+    (str (name refused) " " op " (" (name stage) ")")))
+
+(defn judge-one
+  "A section's row [RESULT REASON stats]. An expects section that fails after the ODS half refused an op (its first
+  diagnostic marked :after-refusal, or none) is :refused, not a verdict (633-K11: MLIR may have stopped at the refused op)."
+  [^String fname ^String text ^long start ^long end kind opts verify?]
+  (let [{:keys [stage emitted custom port-errors refusals]} (section-diags fname text start end opts verify?)
+        st {:stage stage :emitted (count emitted)}
+        st (if (seq port-errors) (assoc st :port-errors (count port-errors)) st)
+        st (if (seq refusals) (assoc st :refusals (count refusals)) st)]
+    (cond
+      (= :custom stage)
+      [:custom (str "custom: " (:op custom) " (" (name (:why custom)) ") at line " (:line custom)) st]
+      (and (not= kind "diagnostics") (empty? emitted) (not= kind :valid))
+      [:left (str "left: the section reads and verifies; its diagnostics are its passes' (" kind ")") st]
+      :else
+      (let [r (d/judge-section fname text start end emitted {:level (:level opts)})
+            st (assoc st :expected (:expected r) :matched-first (:first-matched r))
+            st (if (and (seq (:texts r)) (every? v/structural-message? (:texts r))) (assoc st :structural true) st)]
+        (cond (:ok r) [:pass "" st]
+              (and (seq refusals) (not= kind :valid) (or (empty? emitted) (:after-refusal (first emitted))))
+              [:refused (str "refused: " (refusal-text refusals) " / " (if stage (name stage) "none") ": " (reason-of (:output r))) st]
+              :else [:fail (str (if stage (name stage) "none") ": " (reason-of (:output r))) st])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; records, classes, controls
+
+(defn- read-all [path]
+  (let [r (java.io.PushbackReader. (java.io.StringReader. (slurp path))) eof (Object.)]
+    (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x)))))))
+
+(defn- read-record [path] (if (.exists (java.io.File. ^String path)) (first (read-all path)) []))
+
+(defn classify [classes [id result reason]]
+  (when-not (= result :pass)
+    (or (some (fn [c] (when (some #{id} (:ids c)) (:id c))) classes)
+        (some (fn [c] (when (and (or (nil? (:results c)) (contains? (set (:results c)) result))
+                                 (some #(re-find % (str reason)) (:match c)))
+                        (:id c)))
+              classes))))
+
+(def header
+  (str ";; ML6's diagnostics level (bin/repr-mlir diag check; doc/mlir/VERIFY.md): each section of the core tier with an expected-*\n"
+       ";; line (corpus expects) and each of kinds pass, parse-print and execution with none (corpus valid), read by repr/mlir, its\n"
+       ";; reader error or arbace.mlir.verify's diagnostics judged by arbace.mlir.diag against its expected-* lines as mlir-opt\n"
+       ";; -verify-diagnostics judges them: [ID RESULT REASON CORPUS], RESULT :pass, :fail (the stage that emitted and the judge's\n"
+       ";; first message), :custom (the reader stops at a custom op it has no port of) or :left (a pass or translation section that\n"
+       ";; reads and verifies: its diagnostics are its passes'), classed in test/mlir/divergences-diag.edn. Written by `bin/repr-mlir\n"
+       ";; diag check --record`. Read with the Clojure reader.\n"))
+
+(defn- q [s] (pr-str (str s)))
+
+(defn- mutate
+  "A control's forms (the metadata kept): :drop-terminator removes the last op of the first block, depth first, that has
+  one; :use-before-def moves the first op of a block, its last (the terminator) aside, whose operand an earlier op of that
+  block defines to the block's front."
+  [kind forms]
+  (let [done (volatile! false)
+        rebuild (fn [x xs] (with-meta (apply list xs) (meta x)))
+        drop-term (fn [bk] (if (> (count bk) 3) (do (vreset! done true) (rebuild bk (butlast bk))) bk))
+        base (fn [s] (first (str/split (name s) #"[#:]")))
+        move-use (fn [bk]
+                   (let [ops (vec (drop 3 bk))
+                         defined (volatile! #{})
+                         j (first (keep-indexed (fn [j o]
+                                                  (let [hit (some #(contains? @defined (base %)) (nth o 3))]
+                                                    (doseq [r (nth o 1)] (vswap! defined conj (base r)))
+                                                    (when (and hit (pos? j) (< j (dec (count ops)))) j)))
+                                                ops))]
+                     (if j
+                       (do (vreset! done true)
+                           (rebuild bk (concat (take 3 bk) [(nth ops j)] (subvec ops 0 j) (subvec ops (inc j)))))
+                       bk)))
+        f (case kind :drop-terminator drop-term :use-before-def move-use)
+        walk-op (fn walk-op [o]
+                  (if (or (not (seq? o)) (not= 'op (first o))) o
+                      (let [v (vec o) i (.indexOf ^java.util.List v :regions)]
+                        (if (neg? i) o
+                            (rebuild o (assoc v (inc i)
+                                              (mapv (fn [r]
+                                                      (rebuild r (cons (first r)
+                                                                       (map (fn [bk]
+                                                                              (let [bk (rebuild bk (concat (take 3 bk) (map walk-op (drop 3 bk))))]
+                                                                                (if @done bk (f bk))))
+                                                                            (rest r)))))
+                                                    (nth v (inc i)))))))))]
+    (mapv walk-op forms)))
+
+(defn- structural-problems
+  "The rows that fail with expected diagnostics all the structural verifier's, in no class marked :structural."
+  [classes rows]
+  (let [structural-ok (set (keep #(when (:structural %) (:id %)) classes))]
+    (for [r rows :when (and (= :fail (second r)) (:structural (nth r 4)) (not (structural-ok (classify classes r))))]
+      (str "structural, not given: " (first r) " " (nth r 2)))))
+
+(defn- run-control
+  "A negative control: [nil NOTE] when its subject passes and the control fails, as it must (NOTE the judge's first message);
+  else [WHY]. Kind :structural-rule: the subject (a section whose expected diagnostics all are structural) passes, and judged
+  with its emitted diagnostics dropped the check's structural rule must report it."
+  [{:keys [kind section other]} sections classes]
+  (let [{fname :name :keys [text start end opts kind-of corpus]} (sections section)
+        judge (fn [em] (d/judge-section fname text start end em {:level (:level opts)}))
+        own (section-diags fname text start end opts true)
+        note (fn [r] [nil (reason-of (:output r))])]
+    (cond
+      (= kind :structural-rule)
+      (let [r (judge-one fname text start end (if (= corpus "valid") :valid kind-of) opts true)
+            dropped (judge [])
+            st (cond-> {:stage nil :emitted 0 :expected (:expected dropped)}
+                 (and (seq (:texts dropped)) (every? v/structural-message? (:texts dropped))) (assoc :structural true))
+            row [section (if (:ok dropped) :pass :fail) (str "none: " (reason-of (:output dropped))) corpus st]]
+        (cond (not= :pass (r 0)) [(str "its subject " section " does not pass (" (r 0) " " (r 1) ")")]
+              (not (:structural (r 2))) [(str "its subject " section "'s expected diagnostics are not all structural")]
+              (empty? (structural-problems classes [row])) [(str section " with its diagnostics dropped passes the rule")]
+              :else [nil (first (structural-problems classes [row]))]))
+      (not (:ok (judge (:emitted own)))) [(str "its subject " section " does not pass")]
+      (= kind :swap)
+      (let [o (sections other)
+            r (judge (:emitted (section-diags (:name o) (:text o) (:start o) (:end o) (:opts o) true)))]
+        (if (:ok r) [(str section " judged against " other "'s diagnostics passes")] (note r)))
+      :else
+      (let [s (subs ^String text (int start) (int end))
+            [forms] (g/parse-section s)
+            forms2 (mutate kind forms)
+            r (judge (:diags (v/verify-forms (v/context fname text start s forms2 opts) forms2)))]
+        (cond (= forms forms2) [(str "the mutation " (name kind) " changes nothing in " section)]
+              (:ok r) [(str section " with " (name kind) " passes")]
+              :else (note r))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the run
+
+(defn -main
+  "LIST (ID FILE START END KIND CORPUS) OUT-ROWS ALL-LIST TESTDIR VERIFY RECORD PARTIAL [ODS]"
+  [list-path out-path all-path test-dir verify record partial & [ods]]
+  (reset! ods? (not= ods "no-ods"))
+  (let [verify? (= verify "yes")
+        record? (= record "yes")
+        partial? (= partial "partial")
+        results-path (str test-dir "/diag-results.edn")
+        classes (first (read-all (str test-dir "/divergences-diag.edn")))
+        controls (first (read-all (str test-dir "/controls-diag.edn")))
+        parse-line (fn [line] (let [[id f a b k c] (str/split line #"\t")] {:id id :file f :start (Long/parseLong a) :end (Long/parseLong b) :kind k :corpus c}))
+        lines (mapv parse-line (remove str/blank? (str/split-lines (slurp list-path))))
+        all (into {} (map (fn [x] [(:id x) x])) (map parse-line (remove str/blank? (str/split-lines (slurp all-path)))))
+        cache (ConcurrentHashMap.)
+        file-of (fn [^String f] (or (.get cache f)
+                                    (let [t (m/slurp-latin1 f) x {:text t :opts (run-options t)}] (.put cache f x) x)))
+        section (fn [id] (let [{:keys [file start end kind]} (all id) {:keys [text opts]} (file-of file)]
+                           {:name file :text text :start start :end end :opts opts :kind-of kind :corpus (:corpus (all id))}))
+        pool (Executors/newFixedThreadPool (int (Long/parseLong (or (System/getenv "REPR_MLIR_DIAG_THREADS") "4"))))
+        t0 (System/currentTimeMillis)
+        job (fn [{:keys [id file start end kind corpus]}]
+              (let [{:keys [text opts]} (file-of file)
+                    r (try (judge-one file text start end (if (= corpus "valid") :valid kind) opts verify?)
+                           (catch Throwable e
+                             (when (System/getenv "REPR_MLIR_DIAG_TRACE") (.printStackTrace e))
+                             [:fail (str "internal: " (.getMessage e)) {}]))]
+                [id (r 0) (r 1) corpus (r 2)]))
+        futs (mapv (fn [x] (.submit pool ^Callable (fn [] (job x)))) lines)
+        rows (mapv (fn [^Future f] (.get f)) futs)
+        _ (.shutdown pool)
+        secs (quot (- (System/currentTimeMillis) t0) 1000)
+        problems (atom [])]
+    (m/spit-latin1 out-path (apply str (map (fn [r] (str (pr-str r) "\n")) rows)))
+    ;; the measurements
+    (doseq [[c rs] (sort (group-by #(nth % 3) rows))]
+      (let [by (frequencies (map second rs))
+            stages (frequencies (map #(:stage (nth % 4)) rs))
+            read-errs (filter #(= :read (:stage (nth % 4))) rs)
+            first-ok (count (filter #(:matched-first (nth % 4)) read-errs))
+            ver (filter #(contains? #{:resolve :verify :container} (:stage (nth % 4))) rs)]
+        (println (str "repr-mlir diag check: " c ": " (count rs) " sections in " secs " s: " (get by :pass 0) " pass ("
+                      (count (filter #(and (= :pass (second %)) (:refusals (nth % 4))) rs)) " with an op the ODS half refused), "
+                      (get by :fail 0) " fail, " (get by :refused 0) " refused, " (get by :custom 0) " custom, "
+                      (get by :left 0) " left" (when-not @ods? " (--no-ods: without the ODS half)")))
+        (println (str "  the reader's error: " (count read-errs) " sections, its first error matched at its line with its text: " first-ok
+                      "; the verifier's diagnostics: " (count ver) " sections (resolution " (get stages :resolve 0) ", verification "
+                      (get stages :verify 0) ", container " (get stages :container 0) "), all matched: "
+                      (count (filter #(= :pass (second %)) ver))
+                      "; no diagnostic: " (get stages nil 0)))
+        (let [sr (filter #(:structural (nth % 4)) rs)]
+          (when (seq sr)
+            (println (str "  the sections whose expected diagnostics all are the structural verifier's: " (count sr) ", "
+                          (count (filter #(= :pass (second %)) sr)) " pass, " (count (filter #(= :custom (second %)) sr)) " custom"))))
+        (let [pe (reduce + 0 (keep #(:port-errors (nth % 4)) rs))]
+          (when (pos? pe) (println (str "  the ports' verify threw in " pe " ops (counted as no message)"))))))
+    (when-not @ods? (println "repr-mlir diag check: --no-ods, the record not compared"))
+    ;; the classes
+    (doseq [r rows :when (and (not= :pass (second r)) (not (classify classes r)))]
+      (swap! problems conj (str "unclassed: " (first r) " " (second r) " " (nth r 2))))
+    ;; a section whose expected diagnostics all are the structural verifier's passes, or its class says why not
+    (swap! problems into (structural-problems classes rows))
+    (let [by (frequencies (keep #(classify classes %) rows))]
+      (println (str "  classes: " (apply str (interpose ", " (for [[k n] (sort-by str by)] (str n " " (name k))))))))
+    ;; the record (not with --no-ods: a measurement without the ODS half)
+    (when @ods?
+     (let [old (read-record results-path)
+          ran (set (map #(nth % 3) rows))
+          runm (into {} (map (fn [r] [(first r) (second r)])) rows)
+          in-run? (fn [r] (if partial? (contains? runm (first r)) (contains? ran (nth r 3))))
+          old-run (filter in-run? old)
+          oldm (into {} (map (fn [r] [(first r) (second r)])) old-run)]
+      (if record?
+        (let [rs (sort-by first (concat (remove in-run? old) (map #(subvec % 0 4) rows)))]
+          (m/spit-latin1 results-path (str header "[\n" (apply str (map (fn [[i r why c]] (str "[" (q i) " " r " " (q why) " " (q c) "]\n")) rs)) "]\n"))
+          (println (str "repr-mlir diag check: recorded " (count rows) " rows into " results-path)))
+        (do
+          (doseq [[i r] oldm :when (and (= r :pass) (not= (runm i) :pass))]
+            (swap! problems conj (str "was :pass, now " (runm i) ": " i)))
+          (let [better (count (filter (fn [[i r]] (and (not= r :pass) (= (runm i) :pass))) oldm))]
+            (when (pos? better) (println (str "repr-mlir diag check: " better " recorded non-passes pass now (--record to keep them)"))))
+          (doseq [[i] rows :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i)))
+          (doseq [[i] old-run :when (not (contains? runm i))] (swap! problems conj (str "recorded, not run: " i)))))))
+    ;; the controls
+    (do
+      (doseq [ctl controls]
+        (let [[why note] (try (run-control ctl section classes) (catch Throwable e [(str "internal: " (.getMessage e))]))]
+          (println (str "  control " (:id ctl) " (" (name (:kind ctl)) "): " (or why (str "fails, as it must: " note))))
+          (when why (swap! problems conj (str "control " (:id ctl) ": " why))))))
+    (doseq [p (take 40 @problems)] (println (str "FAIL: " p)))
+    (when (> (count @problems) 40) (println (str "FAIL: ... " (- (count @problems) 40) " more")))
+    (if (empty? @problems)
+      (println "repr-mlir diag check: ok")
+      (do (println (str "repr-mlir diag check: " (count @problems) " problems")) (System/exit 1)))))
