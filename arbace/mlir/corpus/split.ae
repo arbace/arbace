@@ -1,0 +1,82 @@
+(ns arbace.mlir.corpus.split
+  "The section splitter of `mlir-opt -split-input-file` (and `mlir-translate`'s), exactly as the pinned llvm-project 23.1.5 does it:
+  `mlir/lib/Support/ToolUtilities.cpp`'s `splitAndProcessBuffer` (Apache-2.0 WITH LLVM-exception), written again in Arbace
+  (doc/mlir/CORPUS.md, \"The section splitter\").
+
+  The input is a string of one char a byte (a file read as ISO-8859-1), so every offset is a byte offset. The marker is
+  `// -----` (`kDefaultSplitMarker`) unless the option gives one. The buffer is split at every occurrence of the marker
+  less its last two chars (`// ---`), wherever it is: not at line starts only, and `// ------` and longer dash runs split
+  too. A piece after an occurrence closes the section before it only when the piece starts with the marker's last two
+  chars (`--`), has more than two chars and its third char is not `0` (the source's test, meant as `-`, is `'0'`);
+  otherwise the occurrence is a near miss (a warning in mlir-opt) and the section goes on across it. A file that starts
+  with the marker has an empty first piece, and then (`prev.empty()`) the second piece is taken whole, its `--` kept.
+  Nothing is renumbered: a section is a window on the original buffer, its first char the one after the marker's 8th
+  (the rest of the marker line is the section's first line), and diagnostics and `expected-*` lines count lines in the
+  original file (`Lexer`'s main buffer is the last buffer, whose chars `SourceMgr::getLineAndColumn` finds in the first."
+  )
+
+(set! *warn-on-reflection* true)
+
+(def default-marker "// -----")
+(def ^:private check-len 2)
+
+(defn newline-offsets
+  "The offsets of the `\\n` chars of TEXT, a long array."
+  ^longs [^String text]
+  (let [n (alength (.toCharArray text))
+        out (java.util.ArrayList.)]
+    (loop [i (.indexOf text "\n")]
+      (when (>= i 0) (.add out (long i)) (recur (.indexOf text "\n" (int (inc i))))))
+    (long-array out)))
+
+(defn line-at
+  "The 1-based line of offset OFF, by the newline offsets NLS (binary search)."
+  ^long [^longs nls ^long off]
+  (loop [lo 0 hi (alength nls)]
+    (if (< lo hi)
+      (let [mid (quot (+ lo hi) 2)]
+        (if (< (aget nls mid) off) (recur (inc mid) hi) (recur lo mid)))
+      (inc lo))))
+
+(defn- raw-pieces
+  "StringRef::split(Separator): the [start end] of each piece between non-overlapping occurrences of SEP, empty pieces kept."
+  [^String text ^String sep]
+  (let [n (.length text) sl (.length sep)]
+    (loop [pos 0 out (transient [])]
+      (let [i (.indexOf text sep (int pos))]
+        (if (neg? i)
+          (persistent! (conj! out [pos n]))
+          (recur (+ i sl) (conj! out [pos i])))))))
+
+(defn split-sections
+  "The sections of TEXT as mlir's splitAndProcessBuffer makes them: {:sections [{:index :start :end :line} ...], :near-misses
+  [offset ...], :marker M}. Each section's text is TEXT's [start, end); :line is the 1-based line of its first char, in the
+  original file. An empty MARKER (or nil) means no splitting: the one section, the whole text. A file with no section at
+  all (an empty buffer, split) has none."
+  ([text] (split-sections text default-marker))
+  ([^String text marker]
+   (let [n (.length text)
+         nls (newline-offsets text)
+         mk (fn [i [s e]] {:index i :start s :end e :line (line-at nls s)})]
+     (if (or (nil? marker) (= "" marker))
+       {:sections [(mk 0 [0 n])] :near-misses [] :marker marker}
+       (let [^String marker marker
+             sep (subs marker 0 (- (.length marker) check-len))
+             tail (subs marker (- (.length marker) check-len))
+             raws (raw-pieces text sep)
+             {:keys [out prev near]}
+             (reduce
+              (fn [{:keys [out prev near] :as st} [s e]]
+                (if (or (nil? prev) (= (nth prev 0) (nth prev 1)))
+                  (assoc st :prev [s e])
+                  (let [blen (- e s)
+                        ok (and (.startsWith text ^String tail (int s))
+                                (> blen check-len)
+                                (not= \0 (.charAt text (int (+ s check-len)))))]
+                    (if ok
+                      {:out (conj out prev) :prev [(+ s check-len) e] :near near}
+                      {:out out :prev [(nth prev 0) e] :near (conj near s)}))))
+              {:out [] :prev nil :near []}
+              raws)
+             out (if (and prev (not= (nth prev 0) (nth prev 1))) (conj out prev) out)]
+         {:sections (vec (map-indexed mk out)) :near-misses near :marker marker})))))

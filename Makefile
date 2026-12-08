@@ -526,6 +526,25 @@ repr-cpp-pp-record-results: ## the token check's results, test/repr/cpp/pp-check
 	bin/repr-cpp pp-check --corpus cpp-lexical --record-results && bin/repr-cpp pp-check --corpus gxx-dg --sample 10 --record-results && bin/repr-cpp pp-check --corpus libstdcxx-headers --sample 8 --record-results
 repr-llvm-roundtrip: ## repr/llvm's round trip over a list of IR files: forms, .ae text, print, forms again, clang -c's objects equal (bin/repr-llvm roundtrip LIST WORK; LIST=... WORK=...)
 	bin/repr-llvm roundtrip $(LIST) $(WORK)
+
+## MLIR's corpus (ML1, doc/mlir/CORPUS.md, doc/mlir/MLIR-SURVEY.md §10; bin/repr-mlir corpus)
+.PHONY: mlir-corpus-src mlir-corpus-verify-src mlir-corpus-check mlir-corpus-passes mlir-corpus-passes-record mlir-corpus-list mlir-corpus-classify mlir-corpus-record
+mlir-corpus-src: ## the pinned llvm-project tarball's parts MLIR's crop reads extracted into .tmp/mlir/src, unless current (bin/repr-mlir corpus src)
+	bin/repr-mlir corpus src
+mlir-corpus-verify-src: ## the extraction against the tarball's member list, file for file and size for size (bin/repr-mlir corpus src --verify)
+	bin/repr-mlir corpus src --verify
+mlir-corpus-check: ## the tarball's SHA-256 and SHA-512 against test/mlir/corpora.edn's pin and test/cpp/corpora.edn's, nothing extracted (bin/repr-mlir corpus check)
+	bin/repr-mlir corpus check
+mlir-corpus-passes: ## the registered passes and options scanned from the pinned sources against test/mlir/corpus-passes.edn (bin/repr-mlir corpus passes)
+	bin/repr-mlir corpus passes
+mlir-corpus-passes-record: ## the pass table rewritten from the pinned sources (bin/repr-mlir corpus passes --record)
+	bin/repr-mlir corpus passes --record
+mlir-corpus-list: ## the core tier's files and kinds, CORPUS=NAME another corpus (bin/repr-mlir corpus list)
+	bin/repr-mlir corpus list $(CORPUS)
+mlir-corpus-classify: ## every corpus's files split into sections and classified, judged against test/mlir/corpus-{tier.tsv,files.tsv,counts.edn}, the splitter's cases and the negative controls (bin/repr-mlir corpus classify)
+	bin/repr-mlir corpus classify
+mlir-corpus-record: ## the classification recorded into test/mlir/corpus-{tier.tsv,files.tsv,counts.edn} (bin/repr-mlir corpus classify --record)
+	bin/repr-mlir corpus classify --record
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)
