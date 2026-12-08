@@ -281,19 +281,29 @@
 (defn parse-decimal-integer [p]
   (let [loc (l/tstart p) v (parse-optional-decimal-integer p)] (if (nil? v) (emit-error p loc "expected integer value") v)))
 
+(def ^:private float-bits
+  "APFloat::semanticsSizeInBits of the float types' semantics (parseFloat(double&) is IEEEdouble's)."
+  {'f16 16 'bf16 16 'f32 32 'f64 64 'f80 80 'f128 128 'tf32 19
+   'f8E5M2 8 'f8E4M3 8 'f8E4M3FN 8 'f8E5M2FNUZ 8 'f8E4M3FNUZ 8 'f8E4M3B11FNUZ 8 'f8E3M4 8 'f8E8M0FNU 8
+   'f6E2M3FN 6 'f6E3M2FN 6 'f4E2M1FN 4})
+
 (defn parse-float
-  ";; AsmParser/AsmParserImpl.h: parseFloat: `-`? a float or integer literal, its spelling as the forms keep it (a string,
-  `(float \"..\")`'s), with `type` the semantics (an integer literal must then be hexadecimal for a float, as
-  parseFloatFromLiteral)."
+  ";; AsmParser/AsmParserImpl.h: parseFloat, Parser.cpp: parseFloatFromLiteral, parseFloatFromIntegerLiteral: `-`? a float
+  literal, or a hexadecimal integer literal (the float's bits; no `-`, at most the type's width), its spelling as the forms keep
+  it (a string, `(float \"..\")`'s). `type` the semantics (a float type's symbol), else IEEEdouble (parseFloat(double&))."
   ([p] (parse-float p nil))
   ([p type]
    (let [neg (l/consume-if! p :minus)
          sp (l/spelling p)]
      (case (l/kind p)
        :float (do (l/consume! p) (str (when neg "-") sp))
-       :int (do (when (and type (not (and (> (.length sp) 1) (= \x (.charAt sp 1)))) false)
+       :int (do (when-not (and (> (.length sp) 1) (= \x (.charAt sp 1)))
                   (emit-error p "unexpected decimal integer literal for a floating point value"))
-                (l/consume! p) (str (when neg "-") sp))
+                (when neg (emit-error p "hexadecimal float literal should not have a leading minus"))
+                (let [bits (.bitLength (java.math.BigInteger. (subs sp 2) 16))
+                      w (get float-bits (or type 'f64))]
+                  (when (and w (> bits (long w))) (emit-error p "hexadecimal float constant out of range for type")))
+                (l/consume! p) sp)
        (emit-error p "expected floating point literal")))))
 
 (defn parse-optional-symbol-name
@@ -528,7 +538,7 @@
   (when (l/consume-if! p :lparen)
     (l/comma-list-until p :rparen
                         (fn [] (let [a (parse-argument p)] (parse-equal p) [a (parse-operand p)]))
-                        false)))
+                        true)))
 
 (defn parse-successor
   ";; AsmParser/Parser.cpp: OperationParser::parseSuccessor: `^bb` as the block's form (a symbol or a string)."
@@ -760,7 +770,7 @@
             (when (zero? nres) (l/fail! p "cannot name an operation with no results" start))
             (when-not (= nres want) (l/fail! p (str "operation defines " nres " results but was provided " want " to bind") start))))
         (l/push-item! p (long (aget fr 2)) (l/prev-end p))
-        (with-meta op {:mlir/form :custom})))))
+        (with-meta op {:mlir/form :custom :mlir/at name-loc})))))
 
 (reset! g/custom-op-hook parse-custom-operation)
 
@@ -1118,13 +1128,30 @@
     (doseq [x forms :when (= 'op (first x))] (walk x))
     (let [s (.toString sb)] (when (some #(not= \g %) s) s))))
 
+(defonce ^{:doc "A whole-section verifier (track M's arbace.mlir.verify sets it): (f forms) -> nil, or the first failure's
+  message."} verify-hook (atom nil))
+
+(defn verify-failure
+  ";; IR/AsmPrinter.cpp: verifyOpAndAdjustFlags's verify(op): the message of the first op of the section whose registered
+  :verify (register-op!'s, (f op) -> nil or the C++ message) fails, in pre-order, then verify-hook's; nil when none fails."
+  [forms]
+  (or (some (fn walk [op]
+              (or (when-let [f (:verify (.get op-registry (op-name op)))] (f op))
+                  (some walk (for [r (op-regions op) blk (rest r) o (drop 3 blk)] o))))
+            (filter #(and (seq? %) (= 'op (first %))) forms))
+      (when-let [h @verify-hook] (h forms))))
+
 (defn canonical-text
   "The section's canonical text (ML4's canonical print): the ops read custom printed in their canonical custom form, the
-  others generic, as MLIR prints them (terminators elided where its printers elide them). `flags` the ops' written forms
-  (mode :full's :ops; by default from the forms' metadata)."
+  others generic, as MLIR prints them (terminators elided where its printers elide them); the whole section generic when an
+  op fails verification (AsmPrinter's verifyOpAndAdjustFlags: printGenericOpForm). `flags` the ops' written forms (mode
+  :full's :ops; by default from the forms' metadata)."
   (^String [forms] (canonical-text forms (op-flags forms)))
   (^String [forms flags]
-  (let [items (section-items forms flags :canonical) sb (StringBuilder.)]
+  (let [flags (if (verify-failure forms)
+                (apply str (repeat (reduce + 0 (map count-ops (filter #(and (seq? %) (= 'op (first %))) forms))) \g))
+                flags)
+        items (section-items forms flags :canonical) sb (StringBuilder.)]
     (doseq [[i [d t]] (map-indexed vector items)]
       (.append sb (pr/canonical-gap i d)) (.append sb ^String t))
     (.append sb (pr/canonical-end items))
