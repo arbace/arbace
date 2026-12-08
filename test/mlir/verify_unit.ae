@@ -221,7 +221,21 @@
     :want [[:error 2 3 "'dest' must be fixed-length vector of any non-token type values, but got 'vector<[2]xf32>'"]]}
    {:name "trailing-loc"
     :text "func.func @f() {\n  %x = arith.constant 0 : i32 loc(\"t.mlir\":9:4)\n}\n"
-    :want [[:error 9 4 "block with no terminator, has %0 = \"arith.constant\"() <{value = 0 : i32}> : () -> i32"]]}])
+    :want [[:error 9 4 "block with no terminator, has %0 = \"arith.constant\"() <{value = 0 : i32}> : () -> i32"]]}
+   ;; M4: the dialects' verifyOperationAttribute at verifyOnEntrance (Verifier.cpp:299-309), before the op's invariants:
+   ;; NVVM's kernel attribute (its name a StringRef, unquoted), ROCDL's (a StringAttr, quoted), on llvm.func none
+   {:name "dialect-attribute-nvvm-kernel"
+    :text "func.func @f() attributes {nvvm.kernel} {\n  return\n}\n"
+    :want [[:error 1 1 "'nvvm.kernel' attribute attached to unexpected op"]]}
+   {:name "dialect-attribute-rocdl-kernel"
+    :text "func.func @f() attributes {rocdl.kernel} {\n  return\n}\n"
+    :want [[:error 1 1 "'\"rocdl.kernel\"' attribute attached to unexpected op"]]}
+   {:name "dialect-attribute-llvm-func"
+    :text "llvm.func @k() attributes {nvvm.kernel, rocdl.kernel} {\n  llvm.return\n}\n"
+    :want []}
+   {:name "dialect-attribute-before-invariants"
+    :text "func.func @f() -> i32 {\n  %0 = \"arith.constant\"() {nvvm.kernel} : () -> i32\n  return %0 : i32\n}\n"
+    :want [[:error 2 8 "'nvvm.kernel' attribute attached to unexpected op"]]}])
 
 (defn- run-case
   "A case's diagnostics [severity line col message] (:after-refusal appended when marked), and its refusals' classes when
@@ -254,6 +268,25 @@
                     (finally (if old (.put reg n old) (.remove reg n))))
            want [[:error 3 5 "probe at the yield"] [:note 3 5 "probe's note"] [:error 2 3 "probe after"]]]
        (if (= got want) [] [(str "got  " (pr-str got)) (str "want " (pr-str want))]))]
+    ;; M4, E1g's :remarks (the board, 2026-12-08T17:24:43Z): remarks first, at their forms' ops (nil: the op's); no :message a
+    ;; success (the walk goes on to the next op's error), with :message the error after them
+    ["verify port-remarks"
+     (let [reg ^java.util.Map asm/op-registry n "scf.execute_region" old (.get reg n)
+           text "func.func @f() {\n  scf.execute_region {\n    scf.yield\n  }\n  scf.execute_region {\n    scf.yield\n  }\n  return\n}\n"
+           port (fn [form]
+                  (let [y (last (drop 3 (second (first (:regions (apply hash-map (drop 4 form)))))))]
+                    {:remarks [[nil "probe remark"] [y "probe remark at the yield"]]}))
+           got (try (.put reg n (assoc (or old {}) :verify port)) (run-case {:text text})
+                    (finally (if old (.put reg n old) (.remove reg n))))
+           got2 (try (.put reg n (assoc (or old {}) :verify (fn [_] {:remarks [[nil "probe remark"]] :message "probe error"})))
+                     (run-case {:text text})
+                     (finally (if old (.put reg n old) (.remove reg n))))
+           want [[:remark 2 3 "probe remark"] [:remark 3 5 "probe remark at the yield"]
+                 [:remark 5 3 "probe remark"] [:remark 6 5 "probe remark at the yield"]]
+           want2 [[:remark 2 3 "probe remark"] [:error 2 3 "probe error"]]]
+       (cond-> []
+         (not= got want) (conj (str "got  " (pr-str got)) (str "want " (pr-str want)))
+         (not= got2 want2) (conj (str "got2  " (pr-str got2)) (str "want2 " (pr-str want2)))))]
     ["verify control-swap" (if (= (run-case (nth cases 6)) (:want (nth cases 11))) ["passed"] [])]
     ["verify control-shadow"
      (let [c (first (filter #(= "name-shadowing" (:name %)) cases))

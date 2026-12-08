@@ -447,11 +447,30 @@
                                 :else (recur (rest xs) (inc idx))))))]
               (if (= :stop (first r)) (second r) (recur (inc i) (long (second r)))))))))))
 
+(defn- blocks-after
+  "The labels of the blocks after the op's block in its region, found in the section's forms (asm/*verify-forms*, the op
+  by identity), or nil when they are not there (a successor predicate that asks is then refused)."
+  [form]
+  (when-let [forms asm/*verify-forms*]
+    (let [found (volatile! nil)]
+      ((fn walk [ops]
+         (doseq [o ops :while (nil? @found) :when (and (seq? o) (= 'op (first o)))]
+           (doseq [r (asm/op-regions o) :while (nil? @found)]
+             (let [blks (vec (rest r))]
+               (dotimes [i (count blks)]
+                 (when (and (nil? @found) (some #(identical? form %) (drop 3 (nth blks i))))
+                   (vreset! found (mapv second (subvec blks (inc i))))))
+               (when (nil? @found) (walk (for [b blks x (drop 3 b)] x)))))))
+       forms)
+      @found)))
+
 (defn- check-successors
-  "genSuccessorVerifier: each successor of a group with a predicate."
-  [op ods-op o]
+  "genSuccessorVerifier: each successor of a group with a predicate (CodeGenHelpers.cpp:241-250's message). `form` the op
+  as the section holds it: a predicate's `($_op).getBlock()` is its block there (queue 633 M4)."
+  [op ods-op o form]
   (let [succs (vec (:succ o))
-        specs (:successors ods-op)]
+        specs (:successors ods-op)
+        view (delay {:name (op-name op) :blocks-after (blocks-after form)})]
     (loop [i 0 index 0]
       (if (= i (count specs))
         nil
@@ -462,9 +481,9 @@
                   r (loop [xs ss idx index]
                       (if (empty? xs)
                         [:next idx]
-                        (let [ok (evaluate op ods-op :successor (:name s) c {'self (first xs)})]
+                        (let [ok (evaluate op ods-op :successor (:name s) c {'self (first xs) 'op @view})]
                           (cond (map? ok) [:stop ok]
-                                (false? ok) [:stop (error-at op (str "successor #" idx " ('" (:name s) ")' failed to verify constraint: " (:summary c)))]
+                                (false? ok) [:stop (error-at op (str "successor #" idx " ('" (:name s) "') failed to verify constraint: " (:summary c)))]
                                 :else (recur (rest xs) (inc idx))))))]
               (if (= :stop (first r)) (second r) (recur (inc i) (long (second r)))))))))))
 
@@ -482,7 +501,8 @@
   ([op] (verify-op op nil))
   ([op aliases]
    (when-let [ods-op (asm/op-def (op-name op))]
-     (let [[op r] (with-aliases op aliases)]
+     (let [form op
+           [op r] (with-aliases op aliases)]
        (or r
            (let [op (with-storage op ods-op)
                  o (opts op)
@@ -502,7 +522,7 @@
                    (when (some #(= :pred (:kind %)) (:traits ods-op))
                      (check-pred-traits op ods-op (op-view ods-op op o ins outs gs)))
                    (check-regions op ods-op o)
-                   (check-successors op ods-op o)))))))))
+                   (check-successors op ods-op o form)))))))))
 
 (defn verify-trait
   "The structural trait `def` of the op (\"AttrSizedOperandSegments\", \"AttrSizedResultSegments\"): verifyValueSizeAttr

@@ -76,3 +76,14 @@
 ^bb1:
   "preds.op"() : () -> ()
 }) : () -> ()
+
+// -----
+
+// Queue 633 M4's dialects (acc, arm_sme, omp, shard): their types and enum attributes, which the tier's sections do not
+// hold (spellings of the dialects' assembly formats; acc's par_dim and par_dims the reader does not read: left).
+"preds.m4"() {t = [!acc.data_bounds_ty, !acc.declare_token, !acc.private_type<memref<f32>>],
+  ha = #acc<defaultvalue none>, hb = #acc.combined_constructs<kernels_loop>, hc = #acc.device_type<none>,
+  hf = #acc.gang_arg_type<Num>, hg = #acc.reduction_operator<add>, ia = #arm_sme.kind<add>, ib = #arm_sme.layout<horizontal>,
+  ic = #arm_sme.type_size<byte>, ja = #omp<access_group_modifier(cgroup)>, jb = #omp<bindkind thread>,
+  jc = #omp<grainsizetype strict>, jd = #omp<numtaskstype strict>, je = #omp<fallback_modifier(abort)>,
+  jf = #omp<order_mod reproducible>, ka = #shard<partial sum>} : () -> ()

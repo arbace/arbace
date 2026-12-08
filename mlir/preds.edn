@@ -5,9 +5,9 @@
 ;; (:by :translator or :hand; arbace.mlir.preds/eval-expr's vocabulary) or its refusal by class; every Concat
 ;; wrapper, `hole` its child. arbace.mlir.preds/use-expr composes a constraint's whole predicate from it.
 {:pin "llvm-project 23.1.5"
- :tier ["builtin" "func" "arith" "math" "cf" "scf" "memref" "tensor" "vector" "affine" "linalg" "index" "complex" "ub" "bufferization" "llvm" "gpu" "nvvm" "rocdl" "xevm" "transform" "test"]
+ :tier ["builtin" "func" "arith" "math" "cf" "scf" "memref" "tensor" "vector" "affine" "linalg" "index" "complex" "ub" "bufferization" "llvm" "gpu" "nvvm" "rocdl" "xevm" "transform" "test" "arm_sme" "arm_neon" "shard" "acc" "omp"]
  :counts
- {:leaves 628, :translator 617, :hand 9, :refused {:parse 2}, :shapes {:compare 89, :function 24, :isa 275, :lambda 5, :logical 4, :method-test 87, :op-level 33, :other 1, :true 1, :types-match 105, :unparsed 4}, :wrappers 9, :wrappers-refused 0, :uses 7901, :no-predicate 23, :coverage {:attribute {:uses 2433, :mapped 2433, :distinct 356, :distinct-mapped 356}, :operand {:uses 3287, :mapped 3287, :distinct 264, :distinct-mapped 264}, :parameter {:uses 10, :mapped 10, :distinct 6, :distinct-mapped 6}, :property {:uses 76, :mapped 76, :distinct 51, :distinct-mapped 51}, :region {:uses 219, :mapped 219, :distinct 7, :distinct-mapped 7}, :result {:uses 1673, :mapped 1673, :distinct 193, :distinct-mapped 193}, :successor {:uses 25, :mapped 23, :distinct 4, :distinct-mapped 2}, :trait {:uses 178, :mapped 178, :distinct 132, :distinct-mapped 132}}, :core-operand-result-attribute {:uses 7393, :mapped 7393, :refused-by {}}}
+ {:leaves 728, :translator 696, :hand 17, :refused {:op-method 7, :parse 3, :unknown-method 5}, :shapes {:compare 105, :function 24, :isa 323, :lambda 5, :logical 4, :method-test 89, :op-level 42, :other 1, :true 1, :types-match 127, :unparsed 7}, :wrappers 9, :wrappers-refused 0, :uses 9438, :no-predicate 23, :coverage {:attribute {:uses 3012, :mapped 3012, :distinct 423, :distinct-mapped 423}, :operand {:uses 3940, :mapped 3933, :distinct 315, :distinct-mapped 313}, :parameter {:uses 10, :mapped 10, :distinct 6, :distinct-mapped 6}, :property {:uses 76, :mapped 76, :distinct 51, :distinct-mapped 51}, :region {:uses 282, :mapped 282, :distinct 7, :distinct-mapped 7}, :result {:uses 1768, :mapped 1747, :distinct 216, :distinct-mapped 212}, :successor {:uses 25, :mapped 25, :distinct 4, :distinct-mapped 4}, :trait {:uses 325, :mapped 257, :distinct 172, :distinct-mapped 158}}, :core-operand-result-attribute {:uses 8720, :mapped 8692, :refused-by {:unknown-method 28}}}
  :wrappers
  [{:prefix "::llvm::all_of($_self, " :suffix ")" :vars {"$_self" "llvm::ArrayRef<int64_t>"}
    :arbace (all-of-fn self hole) :inner-vars {"$_self" "llvm::ArrayRef<int64_t>"}}
@@ -29,8 +29,9 @@
    :arbace (fn [baseStore] (let [baseIface baseStore] hole)) :inner-vars {"baseIface" "int64_t", "baseStore" "int64_t"}}]
  :leaves
  [{:pred "(\n      [&] {\n        for (::mlir::Block *block = ($_op).getBlock()->getNextNode(); block;\n             block = block->getNextNode())\n          if (block == $_self)\n            return true;\n        return false;\n      }()\n    )"
-  :vars {"$_self" "mlir::Block"} :shape :unparsed :uses 1 :refused :parse
-  :why "expected '(', got [:p \"{\"]"}
+  :vars {"$_self" "mlir::Block"} :shape :unparsed :uses 1 :by :hand
+  :source "test/lib/Dialect/Test/TestOps.td:1138-1149 (ForwardSuccessor, used by TestFallthroughBranchOp): the blocks after the op's block in its region, getNextNode until null; queue 633 M4"
+  :arbace (not (all-of-fn (op-blocks-after op) (fn [b] (not= b self))))}
  {:pred "(\n    [&](){\n      auto srcVec = getSourceVectorType();\n      return srcVec.getDimSize(srcVec.getRank() - 1) % 2 == 0;\n    }()\n  )"
   :vars {} :shape :lambda :uses 1 :by :hand :ops ["vector.deinterleave"]
   :source "include/mlir/Dialect/Vector/IR/VectorOps.td:606-614 (SourceVectorEvenElementCount) and :616-666 (Vector_DeinterleaveOp: getSourceVectorType, getSource()'s type)"
@@ -68,13 +69,37 @@
  {:pred "(!getDest() || !getResult() || std::equal_to<>()($dest.getType(), $result.getType()))"
   :vars {"$dest" "ods", "$result" "ods"} :shape :op-level :uses 2 :by :translator
   :arbace (or (not (some? (ods-value op "dest"))) (not (some? (ods-value op "result"))) (= (ods-value op "dest") (ods-value op "result")))}
+ {:pred "(!getLhs() || !getAcc() || std::equal_to<>()([&]{  auto vectorType = ::llvm::cast<mlir::VectorType>($lhs.getType());  int64_t size = vectorType.getDimSize(0);  return VectorType::get(    { size, size }, vectorType.getElementType(), { true, true });}(), $acc.getType()))"
+  :vars {"$acc" "ods", "$lhs" "ods"} :shape :unparsed :uses 1 :refused :parse
+  :why "expected '(', got [:p \"{\"]"}
+ {:pred "(!getLhs() || !getLhsMask() || std::equal_to<>()(::llvm::cast<mlir::VectorType>($lhs.getType()).cloneWith({}, IntegerType::get($_ctxt, 1)), $lhsMask.getType()))"
+  :vars {"$_ctxt" "ods", "$lhs" "ods", "$lhsMask" "ods"} :shape :op-level :uses 15 :refused :unknown-method
+  :why "mlir::VectorType::cloneWith/2"}
+ {:pred "(!getLhs() || !getResult() || std::equal_to<>()([&]{  auto vectorType = ::llvm::cast<mlir::VectorType>($lhs.getType());  int64_t size = vectorType.getDimSize(0);  return VectorType::get(    { size, size }, vectorType.getElementType(), { true, true });}(), $result.getType()))"
+  :vars {"$lhs" "ods", "$result" "ods"} :shape :unparsed :uses 1 :refused :parse
+  :why "expected '(', got [:p \"{\"]"}
+ {:pred "(!getResult() || !getAcc() || std::equal_to<>()(::llvm::cast<Type>($result.getType()), $acc.getType()))"
+  :vars {"$acc" "ods", "$result" "ods"} :shape :op-level :uses 14 :by :translator
+  :arbace (or (not (some? (ods-value op "result"))) (not (some? (ods-value op "acc"))) (= (ods-value op "result") (ods-value op "acc")))}
+ {:pred "(!getResult() || !getMask() || std::equal_to<>()(::llvm::cast<mlir::VectorType>($result.getType()).cloneWith({}, IntegerType::get($_ctxt, 1)), $mask.getType()))"
+  :vars {"$_ctxt" "ods", "$mask" "ods", "$result" "ods"} :shape :op-level :uses 1 :refused :unknown-method
+  :why "mlir::VectorType::cloneWith/2"}
  {:pred "(!getResult() || !getOptional() || std::equal_to<>()($result.getType(), $optional.getType()))"
   :vars {"$optional" "ods", "$result" "ods"} :shape :op-level :uses 1 :by :translator
   :arbace (or (not (some? (ods-value op "result"))) (not (some? (ods-value op "optional"))) (= (ods-value op "result") (ods-value op "optional")))}
+ {:pred "(!getResult() || !getPadding() || std::equal_to<>()(::llvm::cast<VectorType>($result.getType()).getElementType(), $padding.getType()))"
+  :vars {"$padding" "ods", "$result" "ods"} :shape :op-level :uses 1 :by :translator
+  :arbace (or (not (some? (ods-value op "result"))) (not (some? (ods-value op "padding"))) (= (get-element-type (ods-value op "result")) (ods-value op "padding")))}
+ {:pred "(!getRhs() || !getRhsMask() || std::equal_to<>()(::llvm::cast<mlir::VectorType>($rhs.getType()).cloneWith({}, IntegerType::get($_ctxt, 1)), $rhsMask.getType()))"
+  :vars {"$_ctxt" "ods", "$rhs" "ods", "$rhsMask" "ods"} :shape :op-level :uses 15 :refused :unknown-method
+  :why "mlir::VectorType::cloneWith/2"}
  {:pred "(!getStringLiteral() || (!getSource() && getPunctuation() == PrintPunctuation::NewLine))"
   :vars {} :shape :op-level :uses 1 :by :hand :ops ["vector.print"]
   :source "include/mlir/Dialect/Vector/IR/VectorOps.td:2855-2868 (Vector_PrintOp: the trait; Optional $source, DefaultValuedAttr<Vector_PrintPunctuation, NewLine> $punctuation, OptionalAttr<Builtin_StringAttr> $stringLiteral: absent, getStringLiteral() is null and getPunctuation() the default); include/mlir/Dialect/Vector/IR/VectorAttributes.td:69-83 (PrintPunctuation's cases, NewLine \"newline\"; its attribute `#vector.punctuation<newline>`)"
   :arbace (let [s (ods-attr op "stringLiteral") src (ods-value op "source") p (ods-attr op "punctuation")] (or (not (some? s)) (and (not (some? src)) (= "newline" (if (some? p) (enum-attr-keyword p) "newline")))))}
+ {:pred "(!getValueToStore() || !getMask() || std::equal_to<>()(::llvm::cast<mlir::VectorType>($valueToStore.getType()).cloneWith({}, IntegerType::get($_ctxt, 1)), $mask.getType()))"
+  :vars {"$_ctxt" "ods", "$mask" "ods", "$valueToStore" "ods"} :shape :op-level :uses 1 :refused :unknown-method
+  :why "mlir::VectorType::cloneWith/2"}
  {:pred "(!isScalableVectorType($res.getType()) || isScalableVectorType($srcvec.getType()))"
   :vars {"$res" "ods", "$srcvec" "ods"} :shape :op-level :uses 1 :by :translator
   :arbace (or (not (llvm-is-scalable-vector-type (ods-value op "res"))) (llvm-is-scalable-vector-type (ods-value op "srcvec")))}
@@ -91,8 +116,9 @@
   :vars {"$_self" "int64_t"} :shape :compare :uses 1 :by :translator
   :arbace (<= self 5)}
  {:pred "($_self == ($_op).getBlock()->getNextNode())"
-  :vars {"$_self" "mlir::Block"} :shape :unparsed :uses 1 :refused :parse
-  :why "a member access through a pointer"}
+  :vars {"$_self" "mlir::Block"} :shape :unparsed :uses 1 :by :hand
+  :source "test/lib/Dialect/Test/TestOps.td:1133-1136 (FallthroughSuccessor, used by TestFallthroughBranchOp); include/mlir/IR/Block.h (Operation::getBlock, the block's ilist node: getNextNode, null after the last); queue 633 M4"
+  :arbace (= self (op-block-next-node op))}
  {:pred "($_self == ::test::SimpleEnum16::a)"
   :vars {"$_self" "test::SimpleEnum16"} :shape :compare :uses 1 :by :translator
   :arbace (= self 65534)}
@@ -166,10 +192,10 @@
   :vars {"$_self" "mlir::Type"} :shape :method-test :uses 15 :by :translator
   :arbace (is-signless-int-or-index self)}
  {:pred "($_self.isSignlessInteger())"
-  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 249 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 251 :by :translator
   :arbace (is-signless-integer self)}
  {:pred "($_self.isSignlessInteger(1))"
-  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 53 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 86 :by :translator
   :arbace (is-signless-integer self 1)}
  {:pred "($_self.isSignlessInteger(128))"
   :vars {"$_self" "mlir::Type"} :shape :method-test :uses 1 :by :translator
@@ -178,13 +204,13 @@
   :vars {"$_self" "mlir::Type"} :shape :method-test :uses 34 :by :translator
   :arbace (is-signless-integer self 16)}
  {:pred "($_self.isSignlessInteger(32))"
-  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 767 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 793 :by :translator
   :arbace (is-signless-integer self 32)}
  {:pred "($_self.isSignlessInteger(4))"
   :vars {"$_self" "mlir::Type"} :shape :method-test :uses 2 :by :translator
   :arbace (is-signless-integer self 4)}
  {:pred "($_self.isSignlessInteger(64))"
-  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 132 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 137 :by :translator
   :arbace (is-signless-integer self 64)}
  {:pred "($_self.isSignlessInteger(8))"
   :vars {"$_self" "mlir::Type"} :shape :method-test :uses 15 :by :translator
@@ -198,9 +224,21 @@
  {:pred "($condition.getType().isSignlessInteger(1))"
   :vars {"$condition" "ods"} :shape :op-level :uses 1 :by :translator
   :arbace (is-signless-integer (ods-value op "condition") 1)}
+ {:pred "($res.getType().isSignlessInteger(64))"
+  :vars {"$res" "ods"} :shape :op-level :uses 1 :by :translator
+  :arbace (is-signless-integer (ods-value op "res") 64)}
  {:pred "((!::mlir::isa<::mlir::ShapedType>($x.getType()) || !::llvm::cast<::mlir::ShapedType>($x.getType()).hasStaticShape()) || (!::mlir::isa<::mlir::ShapedType>($res.getType()) || !::llvm::cast<::mlir::ShapedType>($res.getType()).hasStaticShape()))"
   :vars {"$res" "ods", "$x" "ods"} :shape :op-level :uses 2 :by :translator
   :arbace (or (not (or (cpp-isa? (ods-value op "x") "mlir::ShapedType") (dialect-type? (ods-value op "x") "emitc" "array") (dialect-type? (ods-value op "x") "test" "test_memref") (dialect-type? (ods-value op "x") "test" "test_tensor") (dialect-type? (ods-value op "x") "x86" "amx.tile") (dialect-type? (ods-value op "x") "xegpu" "mem_desc") (dialect-type? (ods-value op "x") "xegpu" "tensor_desc"))) (not (has-static-shape (ods-value op "x"))) (not (or (cpp-isa? (ods-value op "res") "mlir::ShapedType") (dialect-type? (ods-value op "res") "emitc" "array") (dialect-type? (ods-value op "res") "test" "test_memref") (dialect-type? (ods-value op "res") "test" "test_tensor") (dialect-type? (ods-value op "res") "x86" "amx.tile") (dialect-type? (ods-value op "res") "xegpu" "mem_desc") (dialect-type? (ods-value op "res") "xegpu" "tensor_desc"))) (not (has-static-shape (ods-value op "res"))))}
+ {:pred "(($a.getType()) == ($b.getType()) && ($b.getType()) == ($a.getType()))"
+  :vars {"$a" "ods", "$b" "ods"} :shape :types-match :uses 1 :by :translator
+  :arbace (and (= (ods-value op "a") (ods-value op "b")) (= (ods-value op "b") (ods-value op "a")))}
+ {:pred "(($a.getType()) == ($res.getType()) && ($res.getType()) == ($a.getType()))"
+  :vars {"$a" "ods", "$res" "ods"} :shape :types-match :uses 2 :by :translator
+  :arbace (and (= (ods-value op "a") (ods-value op "res")) (= (ods-value op "res") (ods-value op "a")))}
+ {:pred "(($acc.getType()) == ($res.getType()) && ($res.getType()) == ($acc.getType()))"
+  :vars {"$acc" "ods", "$res" "ods"} :shape :types-match :uses 4 :by :translator
+  :arbace (and (= (ods-value op "acc") (ods-value op "res")) (= (ods-value op "res") (ods-value op "acc")))}
  {:pred "(($annotation.getType()) == ($fileName.getType()) && ($fileName.getType()) == ($annotation.getType()))"
   :vars {"$annotation" "ods", "$fileName" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (ods-value op "annotation") (ods-value op "fileName")) (= (ods-value op "fileName") (ods-value op "annotation")))}
@@ -210,6 +248,9 @@
  {:pred "(($attr.getType()) == ($result.getType()) && ($result.getType()) == ($attr.getType()))"
   :vars {"$attr" "mlir::TypedAttr", "$result" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (attr-type (ods-attr op "attr")) (ods-value op "result")) (= (ods-value op "result") (attr-type (ods-attr op "attr"))))}
+ {:pred "(($b.getType()) == ($c.getType()) && ($c.getType()) == ($b.getType()))"
+  :vars {"$b" "ods", "$c" "ods"} :shape :types-match :uses 2 :by :translator
+  :arbace (and (= (ods-value op "b") (ods-value op "c")) (= (ods-value op "c") (ods-value op "b")))}
  {:pred "(($container.getType()) == ($res.getType()) && ($res.getType()) == ($container.getType()))"
   :vars {"$container" "ods", "$res" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (ods-value op "container") (ods-value op "res")) (= (ods-value op "res") (ods-value op "container")))}
@@ -241,7 +282,7 @@
   :vars {"$diff" "ods", "$lhs" "ods", "$rhs" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (ods-value op "lhs") (ods-value op "rhs")) (= (ods-value op "rhs") (ods-value op "diff")) (= (ods-value op "diff") (ods-value op "lhs")))}
  {:pred "(($lhs.getType()) == ($rhs.getType()) && ($rhs.getType()) == ($lhs.getType()))"
-  :vars {"$lhs" "ods", "$rhs" "ods"} :shape :types-match :uses 3 :by :translator
+  :vars {"$lhs" "ods", "$rhs" "ods"} :shape :types-match :uses 18 :by :translator
   :arbace (and (= (ods-value op "lhs") (ods-value op "rhs")) (= (ods-value op "rhs") (ods-value op "lhs")))}
  {:pred "(($lhs.getType()) == ($rhs.getType()) && ($rhs.getType()) == ($low.getType()) && ($low.getType()) == ($high.getType()) && ($high.getType()) == ($lhs.getType()))"
   :vars {"$high" "ods", "$lhs" "ods", "$low" "ods", "$rhs" "ods"} :shape :types-match :uses 2 :by :translator
@@ -249,6 +290,9 @@
  {:pred "(($lhs.getType()) == ($rhs.getType()) && ($rhs.getType()) == ($sum.getType()) && ($sum.getType()) == ($lhs.getType()))"
   :vars {"$lhs" "ods", "$rhs" "ods", "$sum" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (ods-value op "lhs") (ods-value op "rhs")) (= (ods-value op "rhs") (ods-value op "sum")) (= (ods-value op "sum") (ods-value op "lhs")))}
+ {:pred "(($loop_lower_bounds.getType()) == ($loop_upper_bounds.getType()) && ($loop_upper_bounds.getType()) == ($loop_steps.getType()) && ($loop_steps.getType()) == ($loop_lower_bounds.getType()))"
+  :vars {"$loop_lower_bounds" "ods", "$loop_steps" "ods", "$loop_upper_bounds" "ods"} :shape :types-match :uses 2 :by :translator
+  :arbace (and (= (ods-value op "loop_lower_bounds") (ods-value op "loop_upper_bounds")) (= (ods-value op "loop_upper_bounds") (ods-value op "loop_steps")) (= (ods-value op "loop_steps") (ods-value op "loop_lower_bounds")))}
  {:pred "(($lowerBound.getType()) == ($upperBound.getType()) && ($upperBound.getType()) == ($step.getType()) && ($step.getType()) == ($lowerBound.getType()))"
   :vars {"$lowerBound" "ods", "$step" "ods", "$upperBound" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (ods-value op "lowerBound") (ods-value op "upperBound")) (= (ods-value op "upperBound") (ods-value op "step")) (= (ods-value op "step") (ods-value op "lowerBound")))}
@@ -298,14 +342,20 @@
   :vars {"$res1" "ods", "$res2" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (ods-value op "res1") (ods-value op "res2")) (= (ods-value op "res2") (ods-value op "res1")))}
  {:pred "(($result.getType()) == ($src.getType()) && ($src.getType()) == ($result.getType()))"
-  :vars {"$result" "ods", "$src" "ods"} :shape :types-match :uses 1 :by :translator
+  :vars {"$result" "ods", "$src" "ods"} :shape :types-match :uses 2 :by :translator
   :arbace (and (= (ods-value op "result") (ods-value op "src")) (= (ods-value op "src") (ods-value op "result")))}
  {:pred "(($source.getType()) == ($dest.getType()) && ($dest.getType()) == ($source.getType()))"
   :vars {"$dest" "ods", "$source" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (ods-value op "source") (ods-value op "dest")) (= (ods-value op "dest") (ods-value op "source")))}
  {:pred "(($src1.getType()) == ($src2.getType()) && ($src2.getType()) == ($src1.getType()))"
-  :vars {"$src1" "ods", "$src2" "ods"} :shape :types-match :uses 1 :by :translator
+  :vars {"$src1" "ods", "$src2" "ods"} :shape :types-match :uses 5 :by :translator
   :arbace (and (= (ods-value op "src1") (ods-value op "src2")) (= (ods-value op "src2") (ods-value op "src1")))}
+ {:pred "(($sym_addr.getType()) == ($tls_addr.getType()) && ($tls_addr.getType()) == ($sym_addr.getType()))"
+  :vars {"$sym_addr" "ods", "$tls_addr" "ods"} :shape :types-match :uses 1 :by :translator
+  :arbace (and (= (ods-value op "sym_addr") (ods-value op "tls_addr")) (= (ods-value op "tls_addr") (ods-value op "sym_addr")))}
+ {:pred "(($tile.getType()) == ($result.getType()) && ($result.getType()) == ($tile.getType()))"
+  :vars {"$result" "ods", "$tile" "ods"} :shape :types-match :uses 3 :by :translator
+  :arbace (and (= (ods-value op "tile") (ods-value op "result")) (= (ods-value op "result") (ods-value op "tile")))}
  {:pred "(($trueValue.getType()) == ($falseValue.getType()) && ($falseValue.getType()) == ($res.getType()) && ($res.getType()) == ($trueValue.getType()))"
   :vars {"$falseValue" "ods", "$res" "ods", "$trueValue" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (ods-value op "trueValue") (ods-value op "falseValue")) (= (ods-value op "falseValue") (ods-value op "res")) (= (ods-value op "res") (ods-value op "trueValue")))}
@@ -360,12 +410,24 @@
  {:pred "((::llvm::cast<::mlir::ShapedType>($condition.getType()).getShape()) == (::llvm::cast<::mlir::ShapedType>($result.getType()).getShape()) && (::llvm::cast<::mlir::ShapedType>($result.getType()).getShape()) == (::llvm::cast<::mlir::ShapedType>($condition.getType()).getShape()))"
   :vars {"$condition" "ods", "$result" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (get-shape (ods-value op "condition")) (get-shape (ods-value op "result"))) (= (get-shape (ods-value op "result")) (get-shape (ods-value op "condition"))))}
+ {:pred "((::llvm::cast<::mlir::ShapedType>($input.getType()).getRank()) == (::llvm::cast<::mlir::ShapedType>($result.getType()).getRank()) && (::llvm::cast<::mlir::ShapedType>($result.getType()).getRank()) == (::llvm::cast<::mlir::ShapedType>($input.getType()).getRank()))"
+  :vars {"$input" "ods", "$result" "ods"} :shape :types-match :uses 2 :by :translator
+  :arbace (and (= (get-rank (ods-value op "input")) (get-rank (ods-value op "result"))) (= (get-rank (ods-value op "result")) (get-rank (ods-value op "input"))))}
+ {:pred "((::llvm::cast<::mlir::ShapedType>($input.getType()).getShape()) == (::llvm::cast<::mlir::ShapedType>($result.getType()).getShape()) && (::llvm::cast<::mlir::ShapedType>($result.getType()).getShape()) == (::llvm::cast<::mlir::ShapedType>($input.getType()).getShape()))"
+  :vars {"$input" "ods", "$result" "ods"} :shape :types-match :uses 4 :by :translator
+  :arbace (and (= (get-shape (ods-value op "input")) (get-shape (ods-value op "result"))) (= (get-shape (ods-value op "result")) (get-shape (ods-value op "input"))))}
  {:pred "((::llvm::cast<::mlir::ShapedType>($operand.getType()).getRank()) == (llvm::cast<::mlir::ShapedType>($result.getType()).getNumElements()) && (llvm::cast<::mlir::ShapedType>($result.getType()).getNumElements()) == (::llvm::cast<::mlir::ShapedType>($operand.getType()).getRank()))"
   :vars {"$operand" "ods", "$result" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (get-rank (ods-value op "operand")) (get-num-elements (ods-value op "result"))) (= (get-num-elements (ods-value op "result")) (get-rank (ods-value op "operand"))))}
+ {:pred "((::llvm::cast<::mlir::ShapedType>($predicate.getType()).getShape()) == (::llvm::cast<::mlir::ShapedType>($vector.getType()).getShape()) && (::llvm::cast<::mlir::ShapedType>($vector.getType()).getShape()) == (::llvm::cast<::mlir::ShapedType>($predicate.getType()).getShape()))"
+  :vars {"$predicate" "ods", "$vector" "ods"} :shape :types-match :uses 2 :by :translator
+  :arbace (and (= (get-shape (ods-value op "predicate")) (get-shape (ods-value op "vector"))) (= (get-shape (ods-value op "vector")) (get-shape (ods-value op "predicate"))))}
  {:pred "((::llvm::cast<::mlir::ShapedType>($source.getType()).getRank()) == (::llvm::cast<::mlir::ShapedType>($result.getType()).getRank()) && (::llvm::cast<::mlir::ShapedType>($result.getType()).getRank()) == (::llvm::cast<::mlir::ShapedType>($source.getType()).getRank()))"
   :vars {"$result" "ods", "$source" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (get-rank (ods-value op "source")) (get-rank (ods-value op "result"))) (= (get-rank (ods-value op "result")) (get-rank (ods-value op "source"))))}
+ {:pred "((::llvm::cast<::mlir::ShapedType>($vector.getType()).getShape()) == (::llvm::cast<::mlir::ShapedType>($predicate.getType()).getShape()) && (::llvm::cast<::mlir::ShapedType>($predicate.getType()).getShape()) == (::llvm::cast<::mlir::ShapedType>($res.getType()).getShape()) && (::llvm::cast<::mlir::ShapedType>($res.getType()).getShape()) == (::llvm::cast<::mlir::ShapedType>($vector.getType()).getShape()))"
+  :vars {"$predicate" "ods", "$res" "ods", "$vector" "ods"} :shape :types-match :uses 2 :by :translator
+  :arbace (and (= (get-shape (ods-value op "vector")) (get-shape (ods-value op "predicate"))) (= (get-shape (ods-value op "predicate")) (get-shape (ods-value op "res"))) (= (get-shape (ods-value op "res")) (get-shape (ods-value op "vector"))))}
  {:pred "((::llvm::cast<::mlir::ShapedType>($x.getType()).getRank()) == (::llvm::cast<::mlir::ShapedType>($res.getType()).getRank()) && (::llvm::cast<::mlir::ShapedType>($res.getType()).getRank()) == (::llvm::cast<::mlir::ShapedType>($x.getType()).getRank()))"
   :vars {"$res" "ods", "$x" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (get-rank (ods-value op "x")) (get-rank (ods-value op "res"))) (= (get-rank (ods-value op "res")) (get-rank (ods-value op "x"))))}
@@ -387,18 +449,33 @@
  {:pred "((getElementTypeOrSelf($input)) == (getElementTypeOrSelf($output)) && (getElementTypeOrSelf($output)) == (getElementTypeOrSelf($input)))"
   :vars {"$input" "ods", "$output" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (element-type-or-self (ods-value op "input")) (element-type-or-self (ods-value op "output"))) (= (element-type-or-self (ods-value op "output")) (element-type-or-self (ods-value op "input"))))}
+ {:pred "((getElementTypeOrSelf($input)) == (getElementTypeOrSelf($result)) && (getElementTypeOrSelf($result)) == (getElementTypeOrSelf($input)))"
+  :vars {"$input" "ods", "$result" "ods"} :shape :types-match :uses 5 :by :translator
+  :arbace (and (= (element-type-or-self (ods-value op "input")) (element-type-or-self (ods-value op "result"))) (= (element-type-or-self (ods-value op "result")) (element-type-or-self (ods-value op "input"))))}
+ {:pred "((getElementTypeOrSelf($result)) == (getElementTypeOrSelf($base)) && (getElementTypeOrSelf($base)) == (getElementTypeOrSelf($result)))"
+  :vars {"$base" "ods", "$result" "ods"} :shape :types-match :uses 1 :by :translator
+  :arbace (and (= (element-type-or-self (ods-value op "result")) (element-type-or-self (ods-value op "base"))) (= (element-type-or-self (ods-value op "base")) (element-type-or-self (ods-value op "result"))))}
  {:pred "((getElementTypeOrSelf($source)) == (getElementTypeOrSelf($dest)) && (getElementTypeOrSelf($dest)) == (getElementTypeOrSelf($source)))"
   :vars {"$dest" "ods", "$source" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (element-type-or-self (ods-value op "source")) (element-type-or-self (ods-value op "dest"))) (= (element-type-or-self (ods-value op "dest")) (element-type-or-self (ods-value op "source"))))}
  {:pred "((getElementTypeOrSelf($source)) == (getElementTypeOrSelf($result)) && (getElementTypeOrSelf($result)) == (getElementTypeOrSelf($source)))"
   :vars {"$result" "ods", "$source" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (element-type-or-self (ods-value op "source")) (element-type-or-self (ods-value op "result"))) (= (element-type-or-self (ods-value op "result")) (element-type-or-self (ods-value op "source"))))}
+ {:pred "((getElementTypeOrSelf($tile)) == (getElementTypeOrSelf($base)) && (getElementTypeOrSelf($base)) == (getElementTypeOrSelf($tile)))"
+  :vars {"$base" "ods", "$tile" "ods"} :shape :types-match :uses 2 :by :translator
+  :arbace (and (= (element-type-or-self (ods-value op "tile")) (element-type-or-self (ods-value op "base"))) (= (element-type-or-self (ods-value op "base")) (element-type-or-self (ods-value op "tile"))))}
  {:pred "((getElementTypeOrSelf($value)) == (getElementTypeOrSelf($output)) && (getElementTypeOrSelf($output)) == (getElementTypeOrSelf($value)))"
   :vars {"$output" "ods", "$value" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (element-type-or-self (ods-value op "value")) (element-type-or-self (ods-value op "output"))) (= (element-type-or-self (ods-value op "output")) (element-type-or-self (ods-value op "value"))))}
+ {:pred "((getElementTypeOrSelf($valueToStore)) == (getElementTypeOrSelf($base)) && (getElementTypeOrSelf($base)) == (getElementTypeOrSelf($valueToStore)))"
+  :vars {"$base" "ods", "$valueToStore" "ods"} :shape :types-match :uses 1 :by :translator
+  :arbace (and (= (element-type-or-self (ods-value op "valueToStore")) (element-type-or-self (ods-value op "base"))) (= (element-type-or-self (ods-value op "base")) (element-type-or-self (ods-value op "valueToStore"))))}
  {:pred "((getElementTypeOrSelf($valueToStore)) == (getElementTypeOrSelf($dest)) && (getElementTypeOrSelf($dest)) == (getElementTypeOrSelf($valueToStore)))"
   :vars {"$dest" "ods", "$valueToStore" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (element-type-or-self (ods-value op "valueToStore")) (element-type-or-self (ods-value op "dest"))) (= (element-type-or-self (ods-value op "dest")) (element-type-or-self (ods-value op "valueToStore"))))}
+ {:pred "((getElementTypeOrSelf($vector)) == (getElementTypeOrSelf($res)) && (getElementTypeOrSelf($res)) == (getElementTypeOrSelf($vector)))"
+  :vars {"$res" "ods", "$vector" "ods"} :shape :types-match :uses 2 :by :translator
+  :arbace (and (= (element-type-or-self (ods-value op "vector")) (element-type-or-self (ods-value op "res"))) (= (element-type-or-self (ods-value op "res")) (element-type-or-self (ods-value op "vector"))))}
  {:pred "((getElementTypeOrSelf($x)) == (getElementTypeOrSelf($res)) && (getElementTypeOrSelf($res)) == (getElementTypeOrSelf($x)))"
   :vars {"$res" "ods", "$x" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (and (= (element-type-or-self (ods-value op "x")) (element-type-or-self (ods-value op "res"))) (= (element-type-or-self (ods-value op "res")) (element-type-or-self (ods-value op "x"))))}
@@ -519,8 +596,11 @@
   :vars {"$_self" "mlir::Attribute"} :shape :compare :uses 1 :by :translator
   :arbace (<= (int-attr-get-int self) 4)}
  {:pred "(::llvm::cast<::mlir::IntegerAttr>($_self).getInt() >= 0)"
-  :vars {"$_self" "mlir::Attribute"} :shape :compare :uses 16 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :compare :uses 18 :by :translator
   :arbace (>= (int-attr-get-int self) 0)}
+ {:pred "(::llvm::cast<::mlir::IntegerAttr>($_self).getInt() >= 1)"
+  :vars {"$_self" "mlir::Attribute"} :shape :compare :uses 1 :by :translator
+  :arbace (>= (int-attr-get-int self) 1)}
  {:pred "(::llvm::cast<::mlir::IntegerAttr>($_self).getType().isInteger(32))"
   :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 3 :by :translator
   :arbace (is-integer (attr-type self) 32)}
@@ -537,10 +617,10 @@
   :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 13 :by :translator
   :arbace (is-signless-integer (attr-type self) 16)}
  {:pred "(::llvm::cast<::mlir::IntegerAttr>($_self).getType().isSignlessInteger(32))"
-  :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 340 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 381 :by :translator
   :arbace (is-signless-integer (attr-type self) 32)}
  {:pred "(::llvm::cast<::mlir::IntegerAttr>($_self).getType().isSignlessInteger(64))"
-  :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 111 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 134 :by :translator
   :arbace (is-signless-integer (attr-type self) 64)}
  {:pred "(::llvm::cast<::mlir::IntegerAttr>($_self).getType().isSignlessInteger(8))"
   :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 1 :by :translator
@@ -552,13 +632,13 @@
   :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 15 :by :translator
   :arbace (apint-is-power-of-2 (int-attr-get-value self))}
  {:pred "(::llvm::cast<::mlir::IntegerAttr>($_self).getValue().isStrictlyPositive())"
-  :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 21 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 28 :by :translator
   :arbace (apint-is-strictly-positive (int-attr-get-value self))}
  {:pred "(::llvm::cast<::mlir::IntegerAttr>(attr).getType().isSignlessInteger(32))"
   :vars {"attr" "mlir::Attribute"} :shape :method-test :uses 2 :by :translator
   :arbace (is-signless-integer (attr-type attr) 32)}
  {:pred "(::llvm::cast<::mlir::IntegerAttr>(attr).getType().isSignlessInteger(64))"
-  :vars {"attr" "mlir::Attribute"} :shape :method-test :uses 29 :by :translator
+  :vars {"attr" "mlir::Attribute"} :shape :method-test :uses 34 :by :translator
   :arbace (is-signless-integer (attr-type attr) 64)}
  {:pred "(::llvm::cast<::mlir::LLVM::LLVMPointerType>($_self).getAddressSpace() == 0)"
   :vars {"$_self" "mlir::Type"} :shape :compare :uses 23 :by :translator
@@ -666,7 +746,7 @@
   :vars {"$_self" "mlir::Type"} :shape :compare :uses 9 :by :translator
   :arbace (= (get-rank self) 1)}
  {:pred "(::llvm::cast<::mlir::ShapedType>($_self).getRank()\n                         == 2)"
-  :vars {"$_self" "mlir::Type"} :shape :compare :uses 7 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 9 :by :translator
   :arbace (= (get-rank self) 2)}
  {:pred "(::llvm::cast<::mlir::ShapedType>($_self).getRank()\n                         == 3)"
   :vars {"$_self" "mlir::Type"} :shape :compare :uses 1 :by :translator
@@ -678,10 +758,10 @@
   :vars {"$_self" "mlir::Type"} :shape :compare :uses 3 :by :translator
   :arbace (= (get-rank self) 6)}
  {:pred "(::llvm::cast<::mlir::ShapedType>($_self).getRank() >= 1)"
-  :vars {"$_self" "mlir::Type"} :shape :compare :uses 2 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 14 :by :translator
   :arbace (>= (get-rank self) 1)}
  {:pred "(::llvm::cast<::mlir::ShapedType>($_self).hasRank())"
-  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 31 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 45 :by :translator
   :arbace (has-rank self)}
  {:pred "(::llvm::cast<::mlir::ShapedType>($_self).hasStaticShape())"
   :vars {"$_self" "mlir::Type"} :shape :method-test :uses 4 :by :translator
@@ -689,6 +769,9 @@
  {:pred "(::llvm::cast<::mlir::TypeAttr>($_self).getValue().isSignlessInteger(64))"
   :vars {"$_self" "mlir::Attribute"} :shape :method-test :uses 1 :by :translator
   :arbace (is-signless-integer (type-attr-get-value self) 64)}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).allDimsScalable())"
+  :vars {"$_self" "mlir::Type"} :shape :method-test :uses 28 :refused :unknown-method
+  :why "mlir::VectorType::allDimsScalable/0"}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getElementType().isF16())"
   :vars {"$_self" "mlir::Type"} :shape :method-test :uses 48 :by :translator
   :arbace (is-f16 (get-element-type self))}
@@ -705,16 +788,16 @@
   :vars {"$_self" "mlir::Type"} :shape :method-test :uses 4 :by :translator
   :arbace (is-signless-integer (get-element-type self) 32)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getNumElements()\n                           == 1)"
-  :vars {"$_self" "mlir::Type"} :shape :compare :uses 2 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 38 :by :translator
   :arbace (= (get-num-elements self) 1)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getNumElements()\n                           == 128)"
   :vars {"$_self" "mlir::Type"} :shape :compare :uses 3 :by :translator
   :arbace (= (get-num-elements self) 128)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getNumElements()\n                           == 16)"
-  :vars {"$_self" "mlir::Type"} :shape :compare :uses 95 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 207 :by :translator
   :arbace (= (get-num-elements self) 16)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getNumElements()\n                           == 2)"
-  :vars {"$_self" "mlir::Type"} :shape :compare :uses 131 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 238 :by :translator
   :arbace (= (get-num-elements self) 2)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getNumElements()\n                           == 3)"
   :vars {"$_self" "mlir::Type"} :shape :compare :uses 18 :by :translator
@@ -723,7 +806,7 @@
   :vars {"$_self" "mlir::Type"} :shape :compare :uses 29 :by :translator
   :arbace (= (get-num-elements self) 32)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getNumElements()\n                           == 4)"
-  :vars {"$_self" "mlir::Type"} :shape :compare :uses 142 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 249 :by :translator
   :arbace (= (get-num-elements self) 4)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getNumElements()\n                           == 6)"
   :vars {"$_self" "mlir::Type"} :shape :compare :uses 18 :by :translator
@@ -732,14 +815,41 @@
   :vars {"$_self" "mlir::Type"} :shape :compare :uses 3 :by :translator
   :arbace (= (get-num-elements self) 64)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getNumElements()\n                           == 8)"
-  :vars {"$_self" "mlir::Type"} :shape :compare :uses 62 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 183 :by :translator
   :arbace (= (get-num-elements self) 8)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getRank()\n                           == 1)"
-  :vars {"$_self" "mlir::Type"} :shape :compare :uses 30 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 144 :by :translator
   :arbace (= (get-rank self) 1)}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).getRank()\n                           == 2)"
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 28 :by :translator
+  :arbace (= (get-rank self) 2)}
  {:pred "(::llvm::cast<::mlir::VectorType>($_self).getRank() > 0)"
-  :vars {"$_self" "mlir::Type"} :shape :compare :uses 124 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 221 :by :translator
   :arbace (> (get-rank self) 0)}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).getShape() == ::llvm::ArrayRef<int64_t>({1, 1}))"
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 14 :by :translator
+  :arbace (= (get-shape self) [1 1])}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).getShape() == ::llvm::ArrayRef<int64_t>({16, 16}))"
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 14 :by :translator
+  :arbace (= (get-shape self) [16 16])}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).getShape() == ::llvm::ArrayRef<int64_t>({16}))"
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 6 :by :translator
+  :arbace (= (get-shape self) [16])}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).getShape() == ::llvm::ArrayRef<int64_t>({2, 2}))"
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 22 :by :translator
+  :arbace (= (get-shape self) [2 2])}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).getShape() == ::llvm::ArrayRef<int64_t>({4, 4}))"
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 28 :by :translator
+  :arbace (= (get-shape self) [4 4])}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).getShape() == ::llvm::ArrayRef<int64_t>({4}))"
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 8 :by :translator
+  :arbace (= (get-shape self) [4])}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).getShape() == ::llvm::ArrayRef<int64_t>({8, 8}))"
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 14 :by :translator
+  :arbace (= (get-shape self) [8 8])}
+ {:pred "(::llvm::cast<::mlir::VectorType>($_self).getShape() == ::llvm::ArrayRef<int64_t>({8}))"
+  :vars {"$_self" "mlir::Type"} :shape :compare :uses 2 :by :translator
+  :arbace (= (get-shape self) [8])}
  {:pred "(::llvm::cast<::mlir::VectorType>(elementType).getRank()\n                           == 1)"
   :vars {"elementType" "mlir::Type"} :shape :compare :uses 2 :by :translator
   :arbace (= (get-rank elementType) 1)}
@@ -806,14 +916,30 @@
  {:pred "(::llvm::cast<VectorType>($vec1.getType()).getElementType() == ::llvm::cast<VectorType>($res.getType()).getElementType())"
   :vars {"$res" "ods", "$vec1" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (= (get-element-type (ods-value op "vec1")) (get-element-type (ods-value op "res")))}
+ {:pred "(::llvm::cast<VectorType>(getA().getType()).getShape().size() == 1)"
+  :vars {} :shape :compare :uses 1 :by :hand :ops ["arm_neon.2d.sdot"]
+  :source "include/mlir/Dialect/ArmNeon/ArmNeon.td:258-276 (Sdot2dOp: the trait at :263-264; $a); queue 633 M4"
+  :arbace (= (count (get-shape (ods-value op "a"))) 1)}
+ {:pred "(::llvm::cast<VectorType>(getB().getType()).getShape().size() == 2)"
+  :vars {} :shape :compare :uses 1 :by :hand :ops ["arm_neon.2d.sdot"]
+  :source "include/mlir/Dialect/ArmNeon/ArmNeon.td:258-276 (Sdot2dOp: the trait at :267-268; $b); queue 633 M4"
+  :arbace (= (count (get-shape (ods-value op "b"))) 2)}
+ {:pred "(::llvm::cast<VectorType>(getB().getType()).getShape()[0] == ::llvm::cast<VectorType>(getA().getType()).getShape()[0])"
+  :vars {} :shape :compare :uses 1 :by :hand :ops ["arm_neon.2d.sdot"]
+  :source "include/mlir/Dialect/ArmNeon/ArmNeon.td:258-276 (Sdot2dOp: the trait at :275-276; $a, $b); queue 633 M4"
+  :arbace (= (nth (get-shape (ods-value op "b")) 0) (nth (get-shape (ods-value op "a")) 0))}
+ {:pred "(::llvm::cast<VectorType>(getB().getType()).getShape()[1] == 4)"
+  :vars {} :shape :compare :uses 1 :by :hand :ops ["arm_neon.2d.sdot"]
+  :source "include/mlir/Dialect/ArmNeon/ArmNeon.td:258-276 (Sdot2dOp: the trait at :271-272; $b); queue 633 M4"
+  :arbace (= (nth (get-shape (ods-value op "b")) 1) 4)}
  {:pred "(::llvm::hasNItems($_self, 1))"
-  :vars {"$_self" "mlir::Region"} :shape :function :uses 67 :by :translator
+  :vars {"$_self" "mlir::Region"} :shape :function :uses 75 :by :translator
   :arbace (has-n-items (region-blocks self) 1)}
  {:pred "(::llvm::hasNItems($_self, 2))"
   :vars {"$_self" "mlir::Region"} :shape :function :uses 1 :by :translator
   :arbace (has-n-items (region-blocks self) 2)}
  {:pred "(::llvm::hasNItemsOrLess($_self, 1))"
-  :vars {"$_self" "mlir::Region"} :shape :function :uses 6 :by :translator
+  :vars {"$_self" "mlir::Region"} :shape :function :uses 8 :by :translator
   :arbace (has-n-items-or-less (region-blocks self) 1)}
  {:pred "(::llvm::isa<::MultiResultOpEnumAttr>($_self))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 6 :by :translator
@@ -831,10 +957,10 @@
   :vars {"attr" "mlir::Attribute"} :shape :isa :uses 6 :by :translator
   :arbace (cpp-isa? attr "mlir::AffineMapAttr")}
  {:pred "(::llvm::isa<::mlir::ArrayAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 309 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 451 :by :translator
   :arbace (cpp-isa? self "mlir::ArrayAttr")}
  {:pred "(::llvm::isa<::mlir::ArrayAttr>(attr))"
-  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 5 :by :translator
+  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 6 :by :translator
   :arbace (cpp-isa? attr "mlir::ArrayAttr")}
  {:pred "(::llvm::isa<::mlir::BFloat16Type>($_self))"
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 35 :by :translator
@@ -843,25 +969,25 @@
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 19 :by :translator
   :arbace (cpp-isa? (get-element-type self) "mlir::BFloat16Type")}
  {:pred "(::llvm::isa<::mlir::BFloat16Type>(elementType))"
-  :vars {"elementType" "mlir::Type"} :shape :isa :uses 71 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :isa :uses 129 :by :translator
   :arbace (cpp-isa? elementType "mlir::BFloat16Type")}
  {:pred "(::llvm::isa<::mlir::BaseMemRefType>($_self))"
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 25 :by :translator
   :arbace (cpp-isa? self "mlir::BaseMemRefType")}
  {:pred "(::llvm::isa<::mlir::BoolAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 101 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 144 :by :translator
   :arbace (cpp-isa? self "mlir::BoolAttr")}
  {:pred "(::llvm::isa<::mlir::BoolAttr>(attr))"
-  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 3 :by :translator
+  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 8 :by :translator
   :arbace (cpp-isa? attr "mlir::BoolAttr")}
  {:pred "(::llvm::isa<::mlir::ComplexType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 57 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 58 :by :translator
   :arbace (cpp-isa? self "mlir::ComplexType")}
  {:pred "(::llvm::isa<::mlir::ComplexType>(elementType))"
   :vars {"elementType" "mlir::Type"} :shape :isa :uses 1 :by :translator
   :arbace (cpp-isa? elementType "mlir::ComplexType")}
  {:pred "(::llvm::isa<::mlir::DenseBoolArrayAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 3 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 16 :by :translator
   :arbace (cpp-isa? self "mlir::DenseBoolArrayAttr")}
  {:pred "(::llvm::isa<::mlir::DenseF32ArrayAttr>($_self))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 3 :by :translator
@@ -876,13 +1002,13 @@
   :vars {"$_self" "mlir::Attribute"} :shape :logical :uses 1 :by :translator
   :arbace (and (cpp-isa? self "mlir::DenseFPElementsAttr") (is-f64 (get-element-type (attr-type self))) (has-rank (attr-type self)) (= (get-shape (attr-type self)) [4 8]))}
  {:pred "(::llvm::isa<::mlir::DenseI16ArrayAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 6 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 21 :by :translator
   :arbace (cpp-isa? self "mlir::DenseI16ArrayAttr")}
  {:pred "(::llvm::isa<::mlir::DenseI32ArrayAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 32 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 41 :by :translator
   :arbace (cpp-isa? self "mlir::DenseI32ArrayAttr")}
  {:pred "(::llvm::isa<::mlir::DenseI64ArrayAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 96 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 110 :by :translator
   :arbace (cpp-isa? self "mlir::DenseI64ArrayAttr")}
  {:pred "(::llvm::isa<::mlir::DenseI8ArrayAttr>($_self))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 3 :by :translator
@@ -906,10 +1032,10 @@
   :vars {"attr" "mlir::Attribute"} :shape :isa :uses 50 :by :translator
   :arbace (cpp-isa? attr "mlir::DictionaryAttr")}
  {:pred "(::llvm::isa<::mlir::FixedVectorType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 459 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 475 :by :translator
   :arbace (cpp-isa? self "mlir::FixedVectorType")}
  {:pred "(::llvm::isa<::mlir::FlatSymbolRefAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 15 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 38 :by :translator
   :arbace (cpp-isa? self "mlir::FlatSymbolRefAttr")}
  {:pred "(::llvm::isa<::mlir::FlatSymbolRefAttr>(attr))"
   :vars {"attr" "mlir::Attribute"} :shape :isa :uses 2 :by :translator
@@ -939,7 +1065,7 @@
   :vars {"elementType" "mlir::Type"} :shape :isa :uses 10 :by :translator
   :arbace (cpp-isa? elementType "mlir::FloatTF32Type")}
  {:pred "(::llvm::isa<::mlir::FloatType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 164 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 165 :by :translator
   :arbace (or (cpp-isa? self "mlir::FloatType") (dialect-type? self "llvm" "ppc_fp128"))}
  {:pred "(::llvm::isa<::mlir::FloatType>(::llvm::cast<::mlir::ComplexType>($_self).getElementType()))"
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 55 :by :translator
@@ -957,10 +1083,10 @@
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 4 :by :translator
   :arbace (cpp-isa? (type-attr-get-value self) "mlir::FunctionType")}
  {:pred "(::llvm::isa<::mlir::IndexType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 324 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 447 :by :translator
   :arbace (cpp-isa? self "mlir::IndexType")}
  {:pred "(::llvm::isa<::mlir::IndexType>(::llvm::cast<::mlir::IntegerAttr>($_self).getType()))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 20 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 28 :by :translator
   :arbace (cpp-isa? (attr-type self) "mlir::IndexType")}
  {:pred "(::llvm::isa<::mlir::IndexType>(elementType) || (elementType.isSignlessInteger() && elementType.getIntOrFloatBitWidth() >= 8))"
   :vars {"elementType" "mlir::Type"} :shape :logical :uses 1 :by :translator
@@ -969,16 +1095,16 @@
   :vars {"elementType" "mlir::Type"} :shape :isa :uses 94 :by :translator
   :arbace (cpp-isa? elementType "mlir::IndexType")}
  {:pred "(::llvm::isa<::mlir::IntegerAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 682 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 754 :by :translator
   :arbace (cpp-isa? self "mlir::IntegerAttr")}
  {:pred "(::llvm::isa<::mlir::IntegerAttr>(attr))"
-  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 31 :by :translator
+  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 36 :by :translator
   :arbace (cpp-isa? attr "mlir::IntegerAttr")}
  {:pred "(::llvm::isa<::mlir::IntegerSetAttr>($_self))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
   :arbace (cpp-isa? self "mlir::IntegerSetAttr")}
  {:pred "(::llvm::isa<::mlir::IntegerType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 150 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 257 :by :translator
   :arbace (cpp-isa? self "mlir::IntegerType")}
  {:pred "(::llvm::isa<::mlir::IntegerType>(::llvm::cast<::mlir::TypeAttr>($_self).getValue()))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
@@ -1065,7 +1191,7 @@
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 1 :by :translator
   :arbace (dialect-type? self "llvm" "metadata")}
  {:pred "(::llvm::isa<::mlir::LLVM::LLVMPointerType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 227 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 248 :by :translator
   :arbace (dialect-type? self "llvm" "ptr")}
  {:pred "(::llvm::isa<::mlir::LLVM::LLVMPointerType>($a.getType()))"
   :vars {"$a" "ods"} :shape :op-level :uses 1 :by :translator
@@ -1140,7 +1266,7 @@
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
   :arbace (cpp-isa? self "mlir::LocationAttr")}
  {:pred "(::llvm::isa<::mlir::MemRefType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 128 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 141 :by :translator
   :arbace (cpp-isa? self "mlir::MemRefType")}
  {:pred "(::llvm::isa<::mlir::MemRefType>(::llvm::cast<::mlir::TypeAttr>($_self).getValue()))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
@@ -1347,10 +1473,10 @@
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 8 :by :translator
   :arbace (dialect-attr? self "rocdl" "wmma_matrix_scale_format")}
  {:pred "(::llvm::isa<::mlir::RankedTensorType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 181 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 198 :by :translator
   :arbace (cpp-isa? self "mlir::RankedTensorType")}
  {:pred "(::llvm::isa<::mlir::ScalableVectorType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 3 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 117 :by :translator
   :arbace (cpp-isa? self "mlir::ScalableVectorType")}
  {:pred "(::llvm::isa<::mlir::ShapedType>($_op.getOperand(0).getType()))"
   :vars {"$_op" "mlir::Operation"} :shape :op-level :uses 2 :by :translator
@@ -1377,25 +1503,28 @@
   :vars {"$y" "ods"} :shape :op-level :uses 1 :by :translator
   :arbace (or (cpp-isa? (ods-value op "y") "mlir::ShapedType") (dialect-type? (ods-value op "y") "emitc" "array") (dialect-type? (ods-value op "y") "test" "test_memref") (dialect-type? (ods-value op "y") "test" "test_tensor") (dialect-type? (ods-value op "y") "x86" "amx.tile") (dialect-type? (ods-value op "y") "xegpu" "mem_desc") (dialect-type? (ods-value op "y") "xegpu" "tensor_desc"))}
  {:pred "(::llvm::isa<::mlir::StringAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 99 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 134 :by :translator
   :arbace (cpp-isa? self "mlir::StringAttr")}
  {:pred "(::llvm::isa<::mlir::StringAttr>(attr))"
-  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 10 :by :translator
+  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 11 :by :translator
   :arbace (cpp-isa? attr "mlir::StringAttr")}
  {:pred "(::llvm::isa<::mlir::SymbolRefAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 15 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 32 :by :translator
   :arbace (cpp-isa? self "mlir::SymbolRefAttr")}
  {:pred "(::llvm::isa<::mlir::SymbolRefAttr>(attr))"
-  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 2 :by :translator
+  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 28 :by :translator
   :arbace (cpp-isa? attr "mlir::SymbolRefAttr")}
  {:pred "(::llvm::isa<::mlir::TensorType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 62 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 74 :by :translator
   :arbace (cpp-isa? self "mlir::TensorType")}
  {:pred "(::llvm::isa<::mlir::TokenType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 399 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 455 :by :translator
   :arbace (cpp-isa? self "mlir::TokenType")}
+ {:pred "(::llvm::isa<::mlir::TokenType>(::llvm::cast<::mlir::TypeAttr>($_self).getValue()))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (cpp-isa? (type-attr-get-value self) "mlir::TokenType")}
  {:pred "(::llvm::isa<::mlir::TokenType>(elementType))"
-  :vars {"elementType" "mlir::Type"} :shape :isa :uses 487 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :isa :uses 579 :by :translator
   :arbace (cpp-isa? elementType "mlir::TokenType")}
  {:pred "(::llvm::isa<::mlir::TokenType>(t))"
   :vars {"t" "mlir::Type"} :shape :isa :uses 2 :by :translator
@@ -1404,13 +1533,13 @@
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 4 :by :translator
   :arbace (cpp-isa? self "mlir::TupleType")}
  {:pred "(::llvm::isa<::mlir::Type>(::llvm::cast<::mlir::TypeAttr>($_self).getValue()))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 35 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 67 :by :translator
   :arbace (cpp-isa? (type-attr-get-value self) "mlir::Type")}
  {:pred "(::llvm::isa<::mlir::Type>(::llvm::cast<::mlir::TypeAttr>(attr).getValue()))"
   :vars {"attr" "mlir::Attribute"} :shape :isa :uses 3 :by :translator
   :arbace (cpp-isa? (type-attr-get-value attr) "mlir::Type")}
  {:pred "(::llvm::isa<::mlir::TypeAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 44 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 76 :by :translator
   :arbace (cpp-isa? self "mlir::TypeAttr")}
  {:pred "(::llvm::isa<::mlir::TypeAttr>(attr))"
   :vars {"attr" "mlir::Attribute"} :shape :isa :uses 3 :by :translator
@@ -1419,7 +1548,7 @@
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 4 :by :translator
   :arbace (or (cpp-isa? self "mlir::TypedAttr") (dialect-attr? self "complex" "number") (dialect-attr? self "ml_program" "extern") (dialect-attr? self "ptr" "address") (dialect-attr? self "ptr" "null") (dialect-attr? self "smt" "bv") (dialect-attr? self "test" "attr_self_type_format") (dialect-attr? self "test" "attr_self_type_struct_format") (dialect-attr? self "test" "attr_with_self_type_param") (dialect-attr? self "test" "attr_with_type_builder") (dialect-attr? self "test" "e1di64_elements") (dialect-attr? self "test" "i64_elements"))}
  {:pred "(::llvm::isa<::mlir::UnitAttr>($_self))"
-  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 217 :by :translator
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 273 :by :translator
   :arbace (cpp-isa? self "mlir::UnitAttr")}
  {:pred "(::llvm::isa<::mlir::UnrankedMemRefType>($_self))"
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 3 :by :translator
@@ -1431,11 +1560,56 @@
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 1 :by :translator
   :arbace (or (cpp-isa? self "mlir::VectorElementTypeInterface") (dialect-type? self "llvm" "byte") (dialect-type? self "llvm" "ppc_fp128") (dialect-type? self "llvm" "ptr") (dialect-type? self "ptr" "ptr"))}
  {:pred "(::llvm::isa<::mlir::VectorType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 165 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 262 :by :translator
   :arbace (cpp-isa? self "mlir::VectorType")}
  {:pred "(::llvm::isa<::mlir::VectorType>(elementType))"
   :vars {"elementType" "mlir::Type"} :shape :isa :uses 2 :by :translator
   :arbace (cpp-isa? elementType "mlir::VectorType")}
+ {:pred "(::llvm::isa<::mlir::acc::ClauseDefaultValueAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 4 :by :translator
+  :arbace (dialect-attr? self "acc" "defaultvalue")}
+ {:pred "(::llvm::isa<::mlir::acc::CombinedConstructsTypeAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "acc" "combined_constructs")}
+ {:pred "(::llvm::isa<::mlir::acc::DataBoundsType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 26 :by :translator
+  :arbace (dialect-type? self "acc" "data_bounds_ty")}
+ {:pred "(::llvm::isa<::mlir::acc::DataClauseAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 20 :by :translator
+  :arbace (dialect-attr? self "acc" "data_clause")}
+ {:pred "(::llvm::isa<::mlir::acc::DataClauseModifierAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 20 :by :translator
+  :arbace (dialect-attr? self "acc" "data_clause_modifier")}
+ {:pred "(::llvm::isa<::mlir::acc::DeclareTokenType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 2 :by :translator
+  :arbace (dialect-type? self "acc" "declare_token")}
+ {:pred "(::llvm::isa<::mlir::acc::DeviceTypeAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "acc" "device_type")}
+ {:pred "(::llvm::isa<::mlir::acc::DeviceTypeAttr>(attr))"
+  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 86 :by :translator
+  :arbace (dialect-attr? attr "acc" "device_type")}
+ {:pred "(::llvm::isa<::mlir::acc::GPUParallelDimAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "acc" "par_dim")}
+ {:pred "(::llvm::isa<::mlir::acc::GPUParallelDimsAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 3 :by :translator
+  :arbace (dialect-attr? self "acc" "par_dims")}
+ {:pred "(::llvm::isa<::mlir::acc::GangArgTypeAttr>(attr))"
+  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? attr "acc" "gang_arg_type")}
+ {:pred "(::llvm::isa<::mlir::acc::MappableType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 67 :by :translator
+  :arbace false}
+ {:pred "(::llvm::isa<::mlir::acc::PointerLikeType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 90 :by :translator
+  :arbace (or (cpp-isa? self "mlir::MemRefType") (cpp-isa? self "mlir::UnrankedMemRefType") (dialect-type? self "llvm" "ptr") (dialect-type? self "acc" "private_type"))}
+ {:pred "(::llvm::isa<::mlir::acc::PrivateType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 3 :by :translator
+  :arbace (dialect-type? self "acc" "private_type")}
+ {:pred "(::llvm::isa<::mlir::acc::ReductionOperatorAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 5 :by :translator
+  :arbace (dialect-attr? self "acc" "reduction_operator")}
  {:pred "(::llvm::isa<::mlir::arith::AtomicRMWKindAttr>($_self))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
   :arbace (int-enum-attr? self 64 [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15])}
@@ -1457,6 +1631,15 @@
  {:pred "(::llvm::isa<::mlir::arith::RoundingModeAttr>($_self))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 8 :by :translator
   :arbace (int-enum-attr? self 32 [0 1 2 3 4])}
+ {:pred "(::llvm::isa<::mlir::arm_sme::CombiningKindAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "arm_sme" "kind")}
+ {:pred "(::llvm::isa<::mlir::arm_sme::TileSliceLayoutAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 6 :by :translator
+  :arbace (dialect-attr? self "arm_sme" "layout")}
+ {:pred "(::llvm::isa<::mlir::arm_sme::TypeSizeAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "arm_sme" "type_size")}
  {:pred "(::llvm::isa<::mlir::bufferization::BufferLikeType>($_self))"
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 7 :by :translator
   :arbace (or (cpp-isa? self "mlir::MemRefType") (cpp-isa? self "mlir::UnrankedMemRefType") (dialect-type? self "test" "test_memref"))}
@@ -1473,7 +1656,7 @@
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 2 :by :translator
   :arbace (dialect-attr? self "gpu" "all_reduce_op")}
  {:pred "(::llvm::isa<::mlir::gpu::AsyncTokenType>($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :isa :uses 56 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 57 :by :translator
   :arbace (dialect-type? self "gpu" "async.token")}
  {:pred "(::llvm::isa<::mlir::gpu::BarrierScopeAttr>($_self))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
@@ -1520,6 +1703,93 @@
  {:pred "(::llvm::isa<::mlir::linalg::TypeFnAttr>($_self))"
   :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 5 :by :translator
   :arbace (dialect-attr? self "linalg" "type_fn")}
+ {:pred "(::llvm::isa<::mlir::omp::AccessGroupModifierAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 2 :by :translator
+  :arbace (dialect-attr? self "omp" "access_group_modifier")}
+ {:pred "(::llvm::isa<::mlir::omp::AffinityEntryType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 2 :by :translator
+  :arbace (dialect-type? self "omp" "affinity_entry_ty")}
+ {:pred "(::llvm::isa<::mlir::omp::AtomicControlAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "atomic_control")}
+ {:pred "(::llvm::isa<::mlir::omp::CanonicalLoopInfoType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 8 :by :translator
+  :arbace (dialect-type? self "omp" "cli")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseBindKindAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "bindkind")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseCancellationConstructTypeAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 2 :by :translator
+  :arbace (dialect-attr? self "omp" "cancellationconstructtype")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseDependAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "clause_depend")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseGrainsizeTypeAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "grainsizetype")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseMapFlagsAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "clause_map_flags")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseMemoryOrderKindAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 5 :by :translator
+  :arbace (dialect-attr? self "omp" "memoryorderkind")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseNumTasksTypeAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "numtaskstype")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseOrderKindAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 4 :by :translator
+  :arbace (dialect-attr? self "omp" "orderkind")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseProcBindKindAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "procbindkind")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseScheduleKindAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "schedulekind")}
+ {:pred "(::llvm::isa<::mlir::omp::ClauseTaskDependAttr>(attr))"
+  :vars {"attr" "mlir::Attribute"} :shape :isa :uses 12 :by :translator
+  :arbace (dialect-attr? attr "omp" "clause_task_depend")}
+ {:pred "(::llvm::isa<::mlir::omp::DataSharingClauseTypeAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "data_sharing_type")}
+ {:pred "(::llvm::isa<::mlir::omp::DeclareTargetDeviceTypeAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "device_type")}
+ {:pred "(::llvm::isa<::mlir::omp::FallbackModifierAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 2 :by :translator
+  :arbace (dialect-attr? self "omp" "fallback_modifier")}
+ {:pred "(::llvm::isa<::mlir::omp::IteratedType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 14 :by :translator
+  :arbace (dialect-type? self "omp" "iterated")}
+ {:pred "(::llvm::isa<::mlir::omp::MapBoundsType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 2 :by :translator
+  :arbace (dialect-type? self "omp" "map_bounds_ty")}
+ {:pred "(::llvm::isa<::mlir::omp::OrderModifierAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 4 :by :translator
+  :arbace (dialect-attr? self "omp" "order_mod")}
+ {:pred "(::llvm::isa<::mlir::omp::PointerLikeType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 49 :by :translator
+  :arbace (or (cpp-isa? self "mlir::MemRefType") (dialect-type? self "llvm" "ptr"))}
+ {:pred "(::llvm::isa<::mlir::omp::ReductionModifierAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 8 :by :translator
+  :arbace (dialect-attr? self "omp" "reduction_modifier")}
+ {:pred "(::llvm::isa<::mlir::omp::ScheduleModifierAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "sched_mod")}
+ {:pred "(::llvm::isa<::mlir::omp::TargetExecModeAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "kernel_type")}
+ {:pred "(::llvm::isa<::mlir::omp::VariableCaptureKindAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 1 :by :translator
+  :arbace (dialect-attr? self "omp" "variable_capture_kind")}
+ {:pred "(::llvm::isa<::mlir::shard::GridAxesArrayAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 2 :by :translator
+  :arbace (dialect-attr? self "shard" "axisarray")}
+ {:pred "(::llvm::isa<::mlir::shard::ReductionKindAttr>($_self))"
+  :vars {"$_self" "mlir::Attribute"} :shape :isa :uses 3 :by :translator
+  :arbace (dialect-attr? self "shard" "partial")}
+ {:pred "(::llvm::isa<::mlir::shard::ShardingType>($_self))"
+  :vars {"$_self" "mlir::Type"} :shape :isa :uses 4 :by :translator
+  :arbace (dialect-type? self "shard" "sharding")}
  {:pred "(::llvm::isa<::mlir::transform::AffineMapParamType>($_self))"
   :vars {"$_self" "mlir::Type"} :shape :isa :uses 2 :by :translator
   :arbace (dialect-type? self "transform" "affine_map")}
@@ -1677,7 +1947,7 @@
   :vars {"$_self" "mlir::Type"} :shape :function :uses 84 :by :translator
   :arbace (llvm-is-compatible-floating-point-type (get-element-type self))}
  {:pred "(::mlir::LLVM::isCompatibleOuterType($_self))"
-  :vars {"$_self" "mlir::Type"} :shape :function :uses 313 :by :translator
+  :vars {"$_self" "mlir::Type"} :shape :function :uses 316 :by :translator
   :arbace (llvm-is-compatible-outer-type self)}
  {:pred "(::mlir::LLVM::isCompatibleVectorType($_self))"
   :vars {"$_self" "mlir::Type"} :shape :function :uses 651 :by :translator
@@ -1706,14 +1976,20 @@
  {:pred "(baseIface >= 0)"
   :vars {"baseIface" "int64_t"} :shape :compare :uses 3 :by :translator
   :arbace (>= baseIface 0)}
+ {:pred "(bool(getLhsMask()) == bool(getRhsMask()))"
+  :vars {} :shape :compare :uses 15 :refused :op-method
+  :why "bool(): a method of the op class"}
+ {:pred "(bool(getPadding()) == bool(getMask()))"
+  :vars {} :shape :compare :uses 1 :refused :op-method
+  :why "bool(): a method of the op class"}
  {:pred "(elementType.isF16())"
-  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 89 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 145 :by :translator
   :arbace (is-f16 elementType)}
  {:pred "(elementType.isF32())"
-  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 182 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 240 :by :translator
   :arbace (is-f32 elementType)}
  {:pred "(elementType.isF64())"
-  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 14 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 68 :by :translator
   :arbace (is-f64 elementType)}
  {:pred "(elementType.isInteger(16))"
   :vars {"elementType" "mlir::Type"} :shape :method-test :uses 10 :by :translator
@@ -1737,22 +2013,25 @@
   :vars {"elementType" "mlir::Type"} :shape :method-test :uses 105 :by :translator
   :arbace (is-signless-integer elementType)}
  {:pred "(elementType.isSignlessInteger(1))"
-  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 21 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 81 :by :translator
   :arbace (is-signless-integer elementType 1)}
+ {:pred "(elementType.isSignlessInteger(128))"
+  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 22 :by :translator
+  :arbace (is-signless-integer elementType 128)}
  {:pred "(elementType.isSignlessInteger(16))"
-  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 46 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 115 :by :translator
   :arbace (is-signless-integer elementType 16)}
  {:pred "(elementType.isSignlessInteger(32))"
-  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 158 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 205 :by :translator
   :arbace (is-signless-integer elementType 32)}
  {:pred "(elementType.isSignlessInteger(4))"
   :vars {"elementType" "mlir::Type"} :shape :method-test :uses 2 :by :translator
   :arbace (is-signless-integer elementType 4)}
  {:pred "(elementType.isSignlessInteger(64))"
-  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 2 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 33 :by :translator
   :arbace (is-signless-integer elementType 64)}
  {:pred "(elementType.isSignlessInteger(8))"
-  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 30 :by :translator
+  :vars {"elementType" "mlir::Type"} :shape :method-test :uses 104 :by :translator
   :arbace (is-signless-integer elementType 8)}
  {:pred "(elementType.isUnsignedInteger())"
   :vars {"elementType" "mlir::Type"} :shape :method-test :uses 2 :by :translator
@@ -1790,6 +2069,12 @@
   :vars {} :shape :op-level :uses 2 :by :hand :ops ["llvm.intr.vector.extract" "llvm.intr.vector.insert"]
   :source "include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td:1310-1339 (LLVM_vector_insert: $srcvec; getVectorBitWidth: getVectorNumElements(v).getKnownMinValue() * the element type's getIntOrFloatBitWidth(); getSrcVectorBitWidth: getSrcvec()'s) and :1344-1372 (LLVM_vector_extract, the same methods)"
   :arbace (let [v (ods-value op "srcvec")] (<= (* (nth (llvm-get-vector-num-elements v) 0) (get-int-or-float-bit-width (get-element-type v))) 131072))}
+ {:pred "(getTileType().getElementTypeBitWidth() == (getLhsType().getElementTypeBitWidth() * 2))"
+  :vars {} :shape :op-level :uses 6 :refused :op-method
+  :why "getTileType(): a method of the op class"}
+ {:pred "(getTileType().getElementTypeBitWidth() == (getLhsType().getElementTypeBitWidth() * 4))"
+  :vars {} :shape :op-level :uses 8 :refused :op-method
+  :why "getTileType(): a method of the op class"}
  {:pred "(getVectorNumElements($res.getType()) == getVectorNumElements($vec1.getType()) * 2)"
   :vars {"$res" "ods", "$vec1" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (= (llvm-get-vector-num-elements (ods-value op "res")) (element-count-mul (llvm-get-vector-num-elements (ods-value op "vec1")) 2))}
@@ -1837,6 +2122,9 @@
  {:pred "(std::equal_to<>()($multi_index.getType()[0], $linear_index.getType()))"
   :vars {"$linear_index" "ods", "$multi_index" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (= (nth (ods-value op "multi_index") 0) (ods-value op "linear_index"))}
+ {:pred "(std::equal_to<>()($result.getType(), $destination.getType()))"
+  :vars {"$destination" "ods", "$result" "ods"} :shape :types-match :uses 1 :by :translator
+  :arbace (= (ods-value op "result") (ods-value op "destination"))}
  {:pred "(std::equal_to<>()($val.getType(), $cmp.getType()))"
   :vars {"$cmp" "ods", "$val" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (= (ods-value op "val") (ods-value op "cmp"))}
@@ -1894,6 +2182,10 @@
  {:pred "(std::equal_to<>()(::llvm::cast<TensorType>($tensor.getType()).getElementType(), $result.getType()))"
   :vars {"$result" "ods", "$tensor" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (= (get-element-type (ods-value op "tensor")) (ods-value op "result"))}
+ {:pred "(std::equal_to<>()(::llvm::cast<VectorType>($a.getType()).scaleElementBitwidth(2), $res.getType()))"
+  :vars {"$a" "ods", "$res" "ods"} :shape :types-match :uses 1 :by :hand
+  :source "include/mlir/Dialect/ArmNeon/ArmNeon.td:75-81 (SMullOp: TypesMatchWith a -> res); lib/IR/BuiltinTypes.cpp:362-372 (VectorType::scaleElementBitwidth: an integer element's width times the scale, its signedness kept, the shape and scalable dims kept; a float element is not reached: $a is VectorOfLengthAndType<[8, 4, 2], [I8, I16, I32]>, checked before the traits); queue 633 M4"
+  :arbace (let [a (ods-value op "a") r (ods-value op "res") ea (get-element-type a)] (and (is-integer ea) (cpp-isa? r "mlir::VectorType") (= (get-shape r) (get-shape a)) (= (get-scalable-dims r) (get-scalable-dims a)) (is-integer (get-element-type r)) (= (int-is-signless (get-element-type r)) (int-is-signless ea)) (= (int-is-signed (get-element-type r)) (int-is-signed ea)) (= (int-get-width (get-element-type r)) (* 2 (int-get-width ea)))))}
  {:pred "(std::equal_to<>()(::llvm::cast<gpu::MMAMatrixType>($matrix.getType()).getElementType(), $res.getType()))"
   :vars {"$matrix" "ods", "$res" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (= (gpu-mma-element-type (ods-value op "matrix")) (ods-value op "res"))}
@@ -1909,6 +2201,22 @@
  {:pred "(std::equal_to<>()(SmallVector<Type, 2>(::llvm::cast<RankedTensorType>($result.getType()).getNumElements(), ::llvm::cast<RankedTensorType>($result.getType()).getElementType()), $elements.getType()))"
   :vars {"$elements" "ods", "$result" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (= (small-vector (get-num-elements (ods-value op "result")) (get-element-type (ods-value op "result"))) (ods-value op "elements"))}
+ {:pred "(std::equal_to<>()(VectorType(VectorType::Builder(::llvm::cast<mlir::VectorType>($result.getType())).dropDim(0).setElementType(IntegerType::get($result.getType().getContext(), 1))), $mask.getType()))"
+  :vars {"$mask" "ods", "$result" "ods"} :shape :types-match :uses 1 :refused :op-method
+  :why "VectorType(): a method of the op class"}
+ {:pred "(std::equal_to<>()(VectorType(VectorType::Builder(::llvm::cast<mlir::VectorType>($tile.getType())).dropDim(0)), $result.getType()))"
+  :vars {"$result" "ods", "$tile" "ods"} :shape :types-match :uses 1 :refused :op-method
+  :why "VectorType(): a method of the op class"}
+ {:pred "(std::equal_to<>()(VectorType(VectorType::Builder(::llvm::cast<mlir::VectorType>($tile.getType())).dropDim(0).setElementType(IntegerType::get($tile.getType().getContext(), 1))), $mask.getType()))"
+  :vars {"$mask" "ods", "$tile" "ods"} :shape :types-match :uses 1 :refused :op-method
+  :why "VectorType(): a method of the op class"}
+ {:pred "(std::equal_to<>()(VectorType::get(::llvm::cast<mlir::VectorType>($tile.getType()).getShape().drop_front(),::llvm::cast<mlir::VectorType>($tile.getType()).getElementType(),/*scalableDims=*/{true}), $vector.getType()))"
+  :vars {"$tile" "ods", "$vector" "ods"} :shape :unparsed :uses 1 :refused :parse
+  :why "a comment"}
+ {:pred "(std::equal_to<>()(VectorType::get({::llvm::cast<VectorType>($b.getType()).getShape()[0] / 4},IntegerType::get($b.getType().getContext(), 32)), $res.getType()))"
+  :vars {"$b" "ods", "$res" "ods"} :shape :types-match :uses 1 :by :hand
+  :source "include/mlir/Dialect/ArmNeon/ArmNeon.td:104-112 (SdotOp: TypesMatchWith b -> res, a fixed vector<N/4 x i32>); queue 633 M4"
+  :arbace (let [r (ods-value op "res")] (and (cpp-isa? r "mlir::VectorType") (= (get-shape r) (vector (quot (nth (get-shape (ods-value op "b")) 0) 4))) (not (is-scalable r)) (is-signless-integer (get-element-type r) 32)))}
  {:pred "(std::equal_to<>()(getValAndBoolStructType($val.getType()), $res.getType()))"
   :vars {"$_dialect" "llvm", "$res" "ods", "$val" "ods"} :shape :types-match :uses 1 :by :translator
   :arbace (= (llvm-val-and-bool-struct-type (ods-value op "val")) (ods-value op "res"))}
@@ -1919,5 +2227,5 @@
   :vars {"t" "mlir::Type"} :shape :method-test :uses 2 :by :translator
   :arbace (is-signless-integer t 32)}
  {:pred "(true)"
-  :vars {} :shape :true :uses 209 :by :translator
+  :vars {} :shape :true :uses 293 :by :translator
   :arbace true}]}

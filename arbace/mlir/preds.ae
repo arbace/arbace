@@ -41,9 +41,13 @@
   tier in the core tier's test sections (doc/mlir/VERIFY.md: 144 sections at M2; nvvm, test, transform, gpu, xevm, rocdl)."
   ["gpu" "nvvm" "rocdl" "xevm" "transform" "test"])
 
+(def m4-dialects
+  "The dialects queue 633's M4 adds (doc/mlir/VERIFY.md, M4): arm_sme, arm_neon, shard and acc, then omp."
+  ["arm_sme" "arm_neon" "shard" "acc" "omp"])
+
 (def table-dialects
-  "The dialects whose predicates mlir/preds.edn maps: the core tier and M3's."
-  (into core-dialects m3-dialects))
+  "The dialects whose predicates mlir/preds.edn maps: the core tier, M3's and M4's."
+  (into (into core-dialects m3-dialects) m4-dialects))
 
 ;; =====================================================================================================================
 ;; 1. The C++ subset: a lexer and a parser (ODS's CPred bodies, Concat's prefixes and suffixes)
@@ -649,6 +653,13 @@
 ;; Region (mlir/include/mlir/IR/Region.h): its blocks
 (defn region-blocks [r] (if (= 'region (head r)) (vec (rest r)) (bad! "not a region" r)))
 
+;; mlir/include/mlir/IR/Operation.h (getBlock) and Block.h (an ilist node: getNextNode, null after the region's last
+;; block) at the pin: a successor predicate's `($_op).getBlock()->getNextNode()` and the blocks after it, as labels. The
+;; op view's :blocks-after is what the caller found in the section's forms (queue 633 M4); without it the use is refused.
+(defn op-blocks-after [op]
+  (let [b (:blocks-after op)] (if (vector? b) b (bad! "the op's block is not known (no section's forms)" (:name op)))))
+(defn op-block-next-node [op] (first (op-blocks-after op)))
+
 ;; llvm/include/llvm/ADT/STLExtras.h (llvm at the pin): hasNItems, hasNItemsOrLess, all_of, is_sorted
 (defn has-n-items [xs n] (= n (count xs)))
 (defn has-n-items-or-less [xs n] (<= (count xs) n))
@@ -951,7 +962,7 @@
    'apint-sext apint-sext 'apint-zext apint-zext 'apint-is-negative apint-is-negative
    'apint-is-strictly-positive apint-is-strictly-positive 'apint-is-power-of-2 apint-is-power-of-2 'apint-is-zero apint-is-zero
    'array-attr-get-value array-attr-get-value 'dense-array-as-array-ref dense-array-as-array-ref
-   'string-attr-get-value string-attr-get-value 'region-blocks region-blocks
+   'string-attr-get-value string-attr-get-value 'region-blocks region-blocks 'op-blocks-after op-blocks-after 'op-block-next-node op-block-next-node
    'has-n-items has-n-items 'has-n-items-or-less has-n-items-or-less 'all-of-fn all-of-fn 'is-sorted is-sorted
    'no-adjacent-equal no-adjacent-equal 'small-vector small-vector 'static-cast-int static-cast-int
    'llvm-is-compatible-outer-type llvm-is-compatible-outer-type
@@ -1035,8 +1046,16 @@
   (str (get (:dialect-ns ctx) (:dialect at)) "::" (:cpp-class at)))
 
 (def ^:private external-models
-  "Interfaces attached to builtin classes in C++ (attachInterface), not in ODS's traits: interface -> builtin classes."
-  {;; mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp:80-87
+  "Interfaces attached to classes in C++ (attachInterface), not in ODS's traits: interface -> classes (a builtin one, or a
+  dialect's definition, tested as class-test tests it: M4's omp and acc models attach to llvm.ptr and acc.private_type)."
+  {;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp:324-326 (OpenMPDialect::initialize; queue 633 M4)
+   "mlir::omp::PointerLikeType" ["mlir::MemRefType" "mlir::LLVM::LLVMPointerType"]
+   ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp:502-508 (OpenACCDialect::initialize; queue 633 M4)
+   "mlir::acc::PointerLikeType" ["mlir::MemRefType" "mlir::UnrankedMemRefType" "mlir::LLVM::LLVMPointerType" "mlir::acc::PrivateType"]
+   ;; no definition declares it and nothing of mlir/lib or mlir/test/lib attaches it at the pin (OpenACCUtils.cpp and the
+   ;; transforms only ask it; flang's FIR types implement it, outside mlir-opt): no type is one (queue 633 M4)
+   "mlir::acc::MappableType" []
+   ;; mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp:80-87
    "mlir::bufferization::TensorLikeType" ["mlir::RankedTensorType" "mlir::UnrankedTensorType"]
    "mlir::bufferization::BufferLikeType" ["mlir::MemRefType" "mlir::UnrankedMemRefType"]
    ;; no definition declares it and no external model of mlir/lib attaches it; the only one at the pin is the test dialect's
@@ -1096,7 +1115,7 @@
             dialect (sort-by (juxt :dialect :mnemonic) (remove #(or (= "builtin" (:dialect %)) (nil? (:mnemonic %))) impl))
             kind (or (:kind b) (:kind iface) :type)
             parts (concat (cond b [(list 'cpp-isa? x cls)]
-                                ext (map #(list 'cpp-isa? x %) ext)
+                                ext (map #(if (builtin-classes %) (list 'cpp-isa? x %) (first (class-test ctx % x))) ext)
                                 (seq builtin) (map #(list 'cpp-isa? x (def-class ctx %)) builtin))
                           (map #(dialect-test ctx % x) dialect))]
         (when (and (empty? parts) (not ext)) (refuse! :unknown-class (str cls ": an interface no definition implements")))
@@ -2059,7 +2078,16 @@
    "(!$_self)"
    "no positive: true only of a null attribute (IsNullAttr, CommonAttrConstraints.td:908; GPU_OptionalDimSizeHintAttr, GPUOps.td:338), which is no value: ODS tests an attribute's constraint only when the attribute is present"
    "((5) == (4) && (4) == (5))"
-   "no positive: constant false, test.four_equals_five's AllMatch<[\"5\", \"4\"]> (test/lib/Dialect/Test/TestOps.td:911), a trait made to fail"})
+   "no positive: constant false, test.four_equals_five's AllMatch<[\"5\", \"4\"]> (test/lib/Dialect/Test/TestOps.td:911), a trait made to fail"
+   ;; queue 633, M4
+   "($_self == ($_op).getBlock()->getNextNode())"
+   "no value: a successor's predicate (test.fallthrough_br's FallthroughSuccessor, test/lib/Dialect/Test/TestOps.td:1134) reads the op's block and the blocks after it, which no pooled value (a type, attribute, region or op alone) carries; judged by diag check and verify-ods check on IR/test-successor-verifier.mlir #0-#3 (both answers)"
+   "( [&] { for (::mlir::Block *block = ($_op).getBlock()->getNextNode(); block; block = block->getNextNode()) if (block == $_self) return true; return false; }() )"
+   "no value: the same for ForwardSuccessor (test/lib/Dialect/Test/TestOps.td:1139), judged on IR/test-successor-verifier.mlir #1 and #3"
+   "(::llvm::isa<::mlir::acc::GPUParallelDimAttr>($_self))"
+   "no positive: #acc.par_dim<...> has a C++ parser (mlir/lib/Dialect/OpenACC/IR/OpenACCCG.cpp) the reader does not port: it reads as opaque-attr, which the test does not take for the dialect's attribute"
+   "(::llvm::isa<::mlir::acc::GPUParallelDimsAttr>($_self))"
+   "no positive: #acc<par_dims[...]> likewise (OpenACCCG.cpp's parser), read as opaque-attr"})
 
 (defn find-cases
   "For every mapped leaf of the built table `tbl`, a value making it true and one making it false: the first of the pool
