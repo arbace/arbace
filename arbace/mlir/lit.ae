@@ -219,9 +219,44 @@
                                        (.mkdirs (.getParentFile f))
                                        (spit f (str/replace-first text from to))
                                        (run-test suite src-root ex subject {:s-path (str f) :script-path (str f)}))))
-                         :positive (run-test suite src-root ex subject {}))]]
+                         :positive (run-test suite src-root ex subject {})
+                         ;; the reference comparison itself: a lit-self test judged against a reference that claims another status
+                         ;; (:claim) must show a difference, else the comparison cannot fail
+                         :wrong-reference
+                         (let [r (run-test suite (self-root) ex subject {})
+                               [sd _] (compare-reference [r] {subject {:status (:claim c) :runs (vec (:runs r))}} (self-root) ex)]
+                           {:result (if (seq sd) :detected :undetected) :reason (pr-str sd)}))]]
            {:id (:id c) :kind (:kind c) :subject subject :result (:result r) :reason (:reason r)
-            :ok? (if (= :positive (:kind c)) (= :pass (:result r)) (not (#{:pass :invalid :xpass :flaky-pass} (:result r))))}))))
+            :ok? (case (:kind c)
+                   :positive (= :pass (:result r))
+                   :wrong-reference (= :detected (:result r))
+                   (not (#{:pass :invalid :xpass :flaky-pass} (:result r))))}))))
+
+(defn run-units
+  "The unit cases of test/mlir/lit-unit.edn (lit's ShUtil.py and BooleanExpression.py's own tests): the failures, each [kind case got]."
+  []
+  (let [u (cfg/read-edn-file (str (root) "/test/mlir/lit-unit.edn"))
+        vars (fn [v] (if (= v :variables) (:variables u) v))
+        bad (atom [])
+        fail! (fn [k c got] (swap! bad conj [k c got]))
+        n (atom 0)]
+    (doseq [[in want] (:lex u)]
+      (swap! n inc)
+      (let [got (try (sh/lex in) (catch Throwable e (str "threw " (ex-message e))))] (when-not (= got want) (fail! :lex in got))))
+    (doseq [[in want] (:parse u)]
+      (swap! n inc)
+      (let [got (try (sh/parse in false) (catch Throwable e (str "threw " (ex-message e))))] (when-not (= got want) (fail! :parse in got))))
+    (doseq [[e v] (:true u)]
+      (swap! n inc)
+      (let [got (try (sc/evaluate e (vars v)) (catch Throwable ex (str "threw " (ex-message ex))))] (when-not (= got true) (fail! :true e got))))
+    (doseq [[e v] (:false u)]
+      (swap! n inc)
+      (let [got (try (sc/evaluate e (vars v)) (catch Throwable ex (str "threw " (ex-message ex))))] (when-not (= got false) (fail! :false e got))))
+    (doseq [[e msg] (:errors u)]
+      (swap! n inc)
+      (let [got (try (sc/evaluate e #{}) :no-error (catch arbace.lang.ExceptionInfo ex (if (value-error? ex) (ex-message ex) (str "other " (ex-message ex)))))]
+        (when-not (and (string? got) (.contains ^String got ^String msg)) (fail! :errors e got))))
+    [@n @bad]))
 
 (defn- parse-args [args]
   (loop [as args o {:filecheck :arbace}]
@@ -282,6 +317,7 @@
         recorded (when (.exists (File. ^String (results-file))) (into {} (map (juxt first identity) (cfg/read-edn-file (results-file)))))
         regressions (vec (for [[id res _] rows :let [rr (get recorded id)] :when (and rr (= :pass (second rr)) (not= :pass res))] id))
         unrecorded (vec (for [[id] rows :when (and recorded (not (contains? recorded id)))] id))
+        [unit-n unit-bad] (run-units)
         controls (when-not (:only o) (run-controls suite src-root work))
         bad-controls (vec (remove :ok? controls))]
     (doseq [r results :when (and (:verbose o) (not= :pass (:result r)))]
@@ -293,6 +329,8 @@
     (doseq [d (take 8 text-diffs)] (println "  text" (pr-str d)))
     (println " non-pass rows classed:" (pr-str classed) "; unclassed:" (count unclassed))
     (doseq [u (take 20 unclassed)] (println "  unclassed" (pr-str u)))
+    (println " lit's unit cases (ShUtil.py, BooleanExpression.py):" unit-n "cases," (count unit-bad) "failing")
+    (doseq [b (take 10 unit-bad)] (println "  unit" (pr-str b)))
     (when recorded (println " recorded passes now failing:" (count regressions) (pr-str (take 10 regressions)) "; tests not recorded:" (count unrecorded)))
     (when controls
       (println " negative controls:" (count (filter #(not= :positive (:kind %)) controls)) "of which failing as they must:"
@@ -308,7 +346,7 @@
                    ";; :unresolved, :unsupported, :xfail, :xpass. Read with the Clojure reader.\n[\n"
                    (str/join (for [r (sort-by first all-rows)] (str (pr-str (vec r)) "\n"))) "]\n"))
         (println " recorded" (count all-rows) "rows in" (results-file))))
-    (let [fail? (or (seq unclassed) (seq regressions) (seq text-diffs) (seq bad-controls)
+    (let [fail? (or (seq unclassed) (seq unit-bad) (seq regressions) (seq text-diffs) (seq bad-controls)
                     (and host? (seq status-diffs)))]
       (println (if fail? "self-check: FAIL" "self-check: ok"))
       (if fail? 1 0))))
