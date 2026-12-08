@@ -34,7 +34,7 @@
   expression with their operands swapped), :distinct-successors (ensureDistinctSuccessors not run)."
   #{})
 
-(defn- resolve-alias
+(defn resolve-alias
   [x]
   (if (seq? x)
     (case (first x)
@@ -71,7 +71,7 @@
 
 (defn attr [f k] (get (op-attrs f) k))
 
-(defn- int-value
+(defn int-value
   "An integer attribute's value: (int N T), (int \"0x..\" T), a number, true/false."
   [a]
   (let [a (resolve-alias a)]
@@ -86,12 +86,12 @@
                                             v))
       :else (fail (str "expected an integer attribute: " (pr-str a))))))
 
-(defn- unit? [a] (= a 'unit))
-(defn- flag? [f k] (let [v (attr f k)] (and (some? v) (not= v false))))
+(defn unit? [a] (= a 'unit))
+(defn flag? [f k] (let [v (attr f k)] (and (some? v) (not= v false))))
 
-(defn- dense-i32 [a] (let [a (resolve-alias a)] (if (and (seq? a) (= 'array (first a))) (vec (nth a 2)) [])))
+(defn dense-i32 [a] (let [a (resolve-alias a)] (if (and (seq? a) (= 'array (first a))) (vec (nth a 2)) [])))
 
-(defn- enum-str
+(defn enum-str
   "A dialect enum attribute's case name: (dialect-attr \"llvm\" \"linkage\" {:linkage \"internal\"}) is \"internal\"."
   [a]
   (let [a (resolve-alias a)]
@@ -887,11 +887,11 @@
 
 (declare convert-op! branch-weights)
 
-(defn- operand-values [f] (mapv value-of (op-operands f)))
+(defn operand-values [f] (mapv value-of (op-operands f)))
 
-(defn- result-type [f] (ltype (first (op-result-types f))))
+(defn result-type [f] (ltype (first (op-result-types f))))
 
-(defn- set-result! [f v]
+(defn set-result! [f v]
   (when-let [r (first (op-results f))] (map-value! r v))
   v)
 
@@ -923,7 +923,7 @@
                                                     [(contains? vs "nuw") (contains? vs "nsw")])
       :else (let [n (long (int-value a))] [(pos? (bit-and n 2)) (pos? (bit-and n 1))]))))
 
-(defn- binop!
+(defn binop!
   "IRBuilder's CreateBinOp with TargetFolder: two constants fold (ir/fold-binop), else (or when the fold gives nil) the
   instruction."
   [op t a b flags]
@@ -1166,7 +1166,7 @@
                  :else (refuse (str "an immarg attribute " (pr-str a))))]
     (constant-of (ltype at) a)))
 
-(defn- intrinsic-call!
+(defn intrinsic-call!
   "builder.CreateCall of the intrinsic `[name entry]`: the declaration for the overload types, the call (the builder's fast-math
   flags when it is an FPMathOperator), its value. Options: :arg-attrs :ret-attrs :fn-attrs (the call's) :bundles :md, :fname
   (the declaration's name when the caller has it)."
@@ -1182,6 +1182,51 @@
             :arg-comments (arg-comments callee args)
             :form (fn [w] (call-form w 'call ret fty callee args (or arg-attrs []) (or ret-attrs []) (vec fn-attrs)
                                      (concat (when (seq fmf) [:fmf fmf]) (bundles-opt w bundles))))})))
+
+(def ^:private dialect-namespaces
+  "The dialects whose LLVMTranslationDialectInterface's convertOperation is ported, each in a namespace of its own whose
+  `convert-op!` converts one op of the dialect (or refuses it). Their ops' base builders (LLVM_IntrOpBase's, in
+  mlir/llvm-intrinsics.edn) are converted here first."
+  {"nvvm" 'arbace.mlir.llvm.nvvm "vcix" 'arbace.mlir.llvm.vcix})
+
+(defn cast!
+  "IRBuilder<TargetFolder>'s CreateCast: a constant folded (ConstantFoldCastOperand), else the instruction."
+  [op a rt]
+  (cond (= (:t a) rt) a
+        (ir/constant? a) (ir/fold-cast op a rt)
+        :else (emit! {:t rt :form (fn [w] (list op (:t a) ((:v w) a) rt))})))
+
+(defn extract-value!
+  "IRBuilder<TargetFolder>'s CreateExtractValue: a constant aggregate folded, else the instruction; `rt` the element's type."
+  [a pos rt]
+  (or (when (ir/constant? a) (fold-extractvalue a pos))
+      (emit! {:t rt :form (fn [w] (apply list 'extractvalue (tv w a) pos))})))
+
+(defn insert-value!
+  "IRBuilder<TargetFolder>'s CreateInsertValue."
+  [a v pos]
+  (or (when (and (ir/constant? a) (ir/constant? v)) (fold-insertvalue a v pos))
+      (emit! {:t (:t a) :form (fn [w] (apply list 'insertvalue (tv w a) (tv w v) pos))})))
+
+(defn zext-or-trunc!
+  "IRBuilder's CreateZExtOrTrunc."
+  [a rt]
+  (let [w0 (long (ir/int-width (ir/scalar-type (:t a)))) w1 (long (ir/int-width (ir/scalar-type rt)))]
+    (cond (= w0 w1) a (< w0 w1) (cast! 'zext a rt) :else (cast! 'trunc a rt))))
+
+(defn call-intrinsic!
+  "ModuleTranslation's createIntrinsicCall(builder, id, retTy, args) (IRBuilder's CreateIntrinsicWithoutFolding): the
+  intrinsic of the enum `enum` declared for the call's type (an overloaded one's overload types matched from it, as
+  getOverloadedDeclaration's name gives them), the call; `ret` nil takes the intrinsic's own return type (Intrinsic::getType,
+  a non-overloaded intrinsic). Options as intrinsic-call!'s."
+  [enum ret args & opts]
+  (let [[nm e :as ie] (intr/intrinsic enum)
+        ret (or ret (if (:overloaded e) (fail (str "the overloaded intrinsic " nm " needs its return type")) (second (intr/fixed-type nm))))
+        fty (list 'fn ret (mapv :t args))
+        fname (if (:overloaded e)
+                (or (intr/overload-name nm fty) (refuse (str "the intrinsic " nm " called as " (pr-str fty) " (not its signature)")))
+                nm)]
+    (apply intrinsic-call! ie [] ret args :fname fname opts)))
 
 (defn- convert-intrinsic-op!
   "The base llvmBuilder of LLVM_IntrOpBase (LLVMOpBase.td): createIntrinsicCall (the operand bundles, the immargs from their
@@ -1599,7 +1644,9 @@
         (= nm "llvm.call_intrinsic") (convert-call-intrinsic! f)
         :else (if-let [e (intr/op-entry nm)]
                 (if (= :base (:builder e)) (convert-intrinsic-op! f e) (convert-custom-intrinsic! f e))
-                (refuse (str "the operation " nm)))))))
+                (if-let [ns (dialect-namespaces (first (str/split nm #"\." 2)))]
+                  ((requiring-resolve (symbol (name ns) "convert-op!")) f)
+                  (refuse (str "the operation " nm))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Dialect attributes (convertDialectAttributes: each dialect's amendOperation)

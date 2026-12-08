@@ -1,0 +1,117 @@
+(ns arbace.mlir.llvm.nvvm
+  "The NVVM dialect's translation to LLVM IR (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other dialects\"): ports at
+  llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.cpp, of the llvmBuilders of
+  mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td and of the helpers they call in mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp
+  (getIntrinsicIDAndArgs, getIntrinsicID and the like), op by op. The ops of NVVM_IntrOp (the base llvmBuilder) are converted
+  by arbace.mlir.llvm from mlir/llvm-intrinsics.edn; an op whose builder is not ported here is refused (DECISION 633-Q1).
+
+  An intrinsic is named by its enum (llvm::Intrinsic::ENUM), as the C++ does; mlir/llvm-intrinsics.edn holds every nvvm_*
+  intrinsic (arbace.mlir.llvm.intrinsics-td's builder-enum-prefixes)."
+  (:require [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; helpers
+
+(defn- call!
+  "createIntrinsicCall(builder, id, args) (ret nil: the intrinsic's own type) or (builder, id, retTy, args)."
+  ([enum args] (l/call-intrinsic! enum nil args))
+  ([enum ret args] (l/call-intrinsic! enum ret args)))
+
+(defn- enum
+  "An enum attribute's case name, `dflt` when the attribute is absent (DefaultValuedAttr)."
+  [f k dflt]
+  (if-let [a (l/attr f k)] (l/enum-str a) dflt))
+
+(defn- flag [f k] (l/flag? f k))
+
+(defn- opd
+  "The operands by their names, from the op's ODS operand list `names` (an optional one nil when absent): the operands
+  segment sizes when the op has them, else in order."
+  [f names]
+  (let [vs (l/operand-values f)
+        seg (l/dense-i32 (l/attr f :operandSegmentSizes))]
+    (if (seq seg)
+      (loop [ns names ss seg i 0 out {}]
+        (if-let [n (first ns)]
+          (let [k (long (first ss))]
+            (recur (rest ns) (rest ss) (+ i k) (assoc out n (if (= k 1) (nth vs i) (when (pos? k) (subvec vs i (+ i k)))))))
+          out))
+      (zipmap names (concat vs (repeat nil))))))
+
+(defn- ptr-as ^long [v] (long (if (ir/ptr-type? (:t v)) (ir/ptr-as (:t v)) 0)))
+
+(def ^:private shared-as 3)
+
+(defn- i32 [n] (ir/c-int 'i32 n))
+(defn- i16 [n] (ir/c-int 'i16 n))
+(defn- i64 [n] (ir/c-int 'i64 n))
+(defn- i1 [b] (ir/c-int 'i1 (if b 1 0)))
+
+(defn- zext-or-bitcast!
+  "IRBuilder's CreateZExtOrBitCast."
+  [v t]
+  (let [w0 (ir/int-width (:t v)) w1 (ir/int-width t)]
+    (cond (= (:t v) t) v
+          (and w0 w1 (< (long w0) (long w1))) (l/cast! 'zext v t)
+          :else (l/cast! 'bitcast v t))))
+
+(defn- pack-into-64!
+  "packValInto64Bits: the field zero-extended to i32, masked, zero-extended to i64, shifted to `start`, or'ed into `result`."
+  [result field size start]
+  (let [field (zext-or-bitcast! field 'i32)
+        mask (if (< (long size) 32) (dec (bit-shift-left 1 (long size))) 0xffffffff)
+        field (if (not= mask 0xffffffff) (l/binop! 'and 'i32 field (i32 mask) []) field)
+        field (zext-or-bitcast! field 'i64)
+        field (l/binop! 'shl 'i64 field (i64 start) [])]
+    (l/binop! 'or 'i64 result field [])))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the ops
+
+(defn- cg [f] (if (= "cta_2" (enum f :group "cta_1")) "cg2" "cg1"))
+
+(defn convert-op!
+  "convertOperation: the op's llvmBuilder (NVVMConversions.inc)."
+  [f]
+  (let [nm (l/op-name f)
+        res! #(l/set-result! f %)]
+    (case nm
+      "nvvm.tcgen05.shift"
+      (call! (str "nvvm_tcgen05_shift_down_" (cg f)) (l/operand-values f))
+      "nvvm.elect.sync"
+      (let [[m] (l/operand-values f)
+            t (call! "nvvm_elect_sync" [(or m (i32 0xFFFFFFFF))])]
+        (res! (l/extract-value! t [1] 'i1)))
+      "nvvm.pmevent"
+      (call! "nvvm_pm_event_mask"
+             [(if-let [e (l/attr f :eventId)]
+                (i16 (bit-and 0xFFFF (bit-shift-left 1 (long (l/int-value e)))))
+                (i16 (l/int-value (l/attr f :maskedEventId))))])
+      "nvvm.tcgen05.fence"
+      (call! (if (= "before" (enum f :kind nil)) "nvvm_tcgen05_fence_before_thread_sync" "nvvm_tcgen05_fence_after_thread_sync") [])
+      "nvvm.tcgen05.wait"
+      (call! (if (= "load" (enum f :kind nil)) "nvvm_tcgen05_wait_ld" "nvvm_tcgen05_wait_st") [])
+      "nvvm.tcgen05.mma_smem_desc"
+      (let [[sa ldo sdo bo ldm sw] (l/operand-values f)]
+        (res! (-> (i64 0)
+                  (pack-into-64! sa 14 0) (pack-into-64! ldo 14 16) (pack-into-64! sdo 14 32)
+                  (pack-into-64! (i32 1) 3 46) (pack-into-64! bo 3 49) (pack-into-64! ldm 1 52) (pack-into-64! sw 3 61))))
+      "nvvm.rsqrt"
+      (let [[s] (l/operand-values f) rt (l/result-type f) ftz (flag f :ftz)]
+        (res! (call! (str "nvvm_rsqrt_approx_" (when ftz "ftz_") (if (= rt 'float) "f" "d")) rt [s])))
+      "nvvm.tcgen05.commit"
+      (let [{a :addr m :multicastMask} (opd f [:addr :multicastMask])]
+        (call! (str "nvvm_tcgen05_commit" (when m "_mc") (when (= shared-as (ptr-as a)) "_shared") "_" (cg f))
+               (if m [a m] [a])))
+      "nvvm.tcgen05.alloc"
+      (let [[a n] (l/operand-values f)]
+        (call! (str "nvvm_tcgen05_alloc" (when (= shared-as (ptr-as a)) "_shared") "_" (cg f)) [a n]))
+      "nvvm.tcgen05.dealloc"
+      (call! (str "nvvm_tcgen05_dealloc_" (cg f)) (l/operand-values f))
+      "nvvm.tcgen05.relinquish_alloc_permit"
+      (call! (str "nvvm_tcgen05_relinq_alloc_permit_" (cg f)) [])
+      (refuse (str "the NVVM operation " nm " (its llvmBuilder not ported)")))))
