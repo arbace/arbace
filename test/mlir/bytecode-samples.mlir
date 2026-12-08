@@ -54,3 +54,72 @@ func.func @ptr_load(%p: !ptr.ptr<#ptr.generic_space>) -> i32 {
   %2 = "ptr.load"(%p) : (!ptr.ptr<#ptr.generic_space>) -> i32
   return %0 : i32
 }
+
+// -----
+
+// Use-list orders (L7, DECISION 633-L16): a value used inside an op's region and by the op itself and after it; the parse
+// makes the nested use first, so its in-memory order is not the descending use IDs and mlir-opt writes an order.
+func.func @uselist_nested(%n: index, %x: i32) -> i32 {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %x) -> (i32) {
+    %y = arith.addi %acc, %x : i32
+    scf.yield %y : i32
+  }
+  %z = arith.addi %r, %x : i32
+  return %z : i32
+}
+
+// -----
+
+// Use-list orders: forward references (uses of %v before its block): replaceAllUsesWith leaves them in their own order.
+func.func @uselist_forward(%a: i32) -> i32 {
+  cf.br ^bb2
+^bb1:
+  %u = arith.addi %v, %v : i32
+  %w = arith.muli %v, %u : i32
+  return %w : i32
+^bb2:
+  %v = arith.addi %a, %a : i32
+  cf.br ^bb1
+}
+
+// -----
+
+// Use-list orders: an op of two results, both with an order (the count of values written), and a block argument's order
+// (the block's use-list orders after its arguments).
+"foo.region"() ({
+^bb0(%x: i32):
+  %a:2 = "foo.two"() : () -> (i32, i32)
+  "foo.outer"(%a#0, %a#1, %x) ({
+    "foo.use"(%a#1, %a#0, %x) : (i32, i32, i32) -> ()
+  }) : (i32, i32, i32) -> ()
+  "foo.use"(%a#0, %a#1, %x, %x) : (i32, i32, i32, i32) -> ()
+}) : () -> ()
+
+// -----
+
+// Use-list orders: six uses, two of them out of place (index pairs, fewer than half the uses moved).
+"foo.region"() ({
+^bb0(%x: i32):
+  "foo.outer"(%x) ({
+    "foo.use"(%x) : (i32) -> ()
+  }) : (i32) -> ()
+  "foo.use"(%x, %x) : (i32, i32) -> ()
+  "foo.use"(%x, %x) : (i32, i32) -> ()
+}) : () -> ()
+
+// -----
+
+// Use-list orders: eight uses, three of them in a cycle (index pairs that are not a swap, as fewer than 8 / 2 move: the two
+// uses inside foo.outer's region are made before it, in their order).
+"foo.region"() ({
+^bb0(%x: i32):
+  "foo.outer"(%x) ({
+    "foo.use"(%x) : (i32) -> ()
+    "foo.use"(%x) : (i32) -> ()
+  }) : (i32) -> ()
+  "foo.use"(%x, %x) : (i32, i32) -> ()
+  "foo.use"(%x, %x) : (i32, i32) -> ()
+  "foo.use"(%x) : (i32) -> ()
+}) : () -> ()
