@@ -142,10 +142,18 @@
 (def ^:dynamic *closure-tys* {})
 (def ^:dynamic *closure-kinds* {})   ; a closure type's text -> its kind   ; a closure type's text -> its upvars' types (the root's closure_analyze)
 
+(declare crate-closure-upvars)
+
 (defn closure-upvar-tys
-  "A closure type's upvars' types: a library closure's from its data (queue 464), a local one's by its text (*closure-tys*)"
+  "A closure type's upvars' types: a library closure's from its data (queue 464), a local one's by its text (*closure-tys*);
+  queue 600e follow-up (the 12-08 gate's opaque1): else another body's of the crate by its defining body's closure analysis
+  (crate-closure-upvars), at the closure's parent arguments when it carries them (`[:closure TEXT SIG ARGS]`, a generic
+  definer's revealed hidden type)"
   [t]
-  (if (c/lib-closure? t) (vec (rest (nth t 4))) (get *closure-tys* (second t))))
+  (cond (c/lib-closure? t) (vec (rest (nth t 4)))
+        (contains? *closure-tys* (second t)) (get *closure-tys* (second t))
+        :else (when-let [ups (crate-closure-upvars (second t))]
+                (if-let [as (nth t 3 nil)] (mapv #(c/subst % as) ups) ups))))
 
 (defn unknown-closure?
   "queue 600e (the host's review batch F, 7): T a local closure whose upvars are unknown here, its text absent from *closure-tys*
@@ -153,7 +161,10 @@
   opaque type. Neither Copy nor free of drop until its upvars are known: no copy of a closure that owns a String, and its drop
   kept for ElaborateDrops and the glue to judge, as an unknown std ADT's (needs-drop?, *needs-drop-unknown*)"
   [t]
-  (and (= :closure (first t)) (nil? (tc/coroutine-sig t)) (not (c/lib-closure? t)) (not (contains? *closure-tys* (second t)))))
+  (and (= :closure (first t)) (nil? (tc/coroutine-sig t)) (not (c/lib-closure? t)) (not (contains? *closure-tys* (second t)))
+       ;; (queue 600e follow-up, the 12-08 gate's opaque1: known when a body of the crate defines it, as rustc's closure type
+       ;; carries its upvars crate-wide: `adder`'s `move |x| x + n` revealed in `main`, an i32 captured, Copy, no drop)
+       (nil? (crate-closure-upvars (second t)))))
 
 (def ^:dynamic *needs-drop-unknown*
   "C1 (the drop glue's second bug): when bound, an atom collecting what needs-drop? assumed needs drop without knowing (a std ADT
@@ -3505,6 +3516,11 @@
 (defn typeck-root [d]
   (loop [d d] (if (#{"Closure" "InlineConst"} (:kind d)) (recur (c/def-of (:parent d))) d)))
 
+(def ^:dynamic *analyzing-roots*
+  "queue 600e follow-up (the 12-08 gate's opaque1): the typeck roots whose closure_analyze runs: crate-closure-upvars asks
+  none of them again (a closure captured by another of its own root, its upvars still being decided, stays unknown)"
+  #{})
+
 (defn root-analysis
   "A typeck root's results and closure_analyze's captures, kept in CACHE (an atom, or nil): {:res RES :closures INFO}"
   [root edition & [cache]]
@@ -3513,10 +3529,57 @@
             n (:node root)
             fn? (#{"Fn" "AssocFn"} (:kind root))
             body-expr (if fn? {:node :expr :kind :block :block (:body n) :span (:span (:body n)) :hir-id [(first (:hir-id n)) :body]} (:expr n))
-            info (tc/with-solver root (fn [] (closure-analyze (when fn? (map :pat (:params n))) body-expr res edition)))
+            info (binding [*analyzing-roots* (conj *analyzing-roots* (:id root))]
+                   (tc/with-solver root (fn [] (closure-analyze (when fn? (map :pat (:params n))) body-expr res edition))))
             v {:res res :closures info}]
         (when cache (swap! cache assoc (:id root) v))
         v)))
+
+(def ^:dynamic *root-cache*
+  "queue 600e follow-up (the 12-08 gate's opaque1): build-body's root-analysis cache (its OPTS' :root-cache), for
+  crate-closure-upvars within its passes"
+  nil)
+
+(def ^:private closure-span-index-cache (atom nil))
+
+(defn- closure-span-index
+  "queue 600e follow-up (the 12-08 gate's opaque1): the crate's closures by their fn_decl_span's [L1 C1 L2 C2] (their type's
+  text, typeck's), the first in the collector's order, kept while the crate's definitions and root source are the same"
+  []
+  (let [ds (c/defs) src c/*src* [ds0 src0 m] @closure-span-index-cache]
+    (if (and (identical? ds ds0) (identical? src src0))
+      m
+      (let [m (reduce (fn [m x] (if-let [k (when (= "Closure" (:kind x))
+                                              (some->> (try (#'tc/closure-decl-span (:node x)) (catch Throwable _ nil)) (take 4) (mapv long)))]
+                                  (if (contains? m k) m (assoc m k x))
+                                  m))
+                      {} ds)]
+        (reset! closure-span-index-cache [ds src m])
+        m))))
+
+(defn crate-closure-upvars
+  "queue 600e follow-up (the 12-08 gate's opaque1): the upvars' types of the crate's closure whose type's text (typeck's
+  `{closure@FILE:L:C: L:C}`) is TEXT, from its defining body's closure analysis, as rustc's closure type carries them from its
+  typeck root's results crate-wide: a closure of another body revealed through an opaque type in ElaborateDrops' post-analysis
+  env (opaque1's `adder`, `scaler`, `twice` in `main`, their `impl Fn(i32) -> i32`); nil when no closure of the crate has that
+  text (another crate's without facts: unknown-closure?, failing closed). Kept in *root-cache* by the text, outside a
+  closure_analyze"
+  [text]
+  (when-let [[_ a b c d] (and (string? text) (str/starts-with? text "{closure@") (re-find #":(\d+):(\d+): (\d+):(\d+)\}$" text))]
+    (let [k [::closure-upvars text]]
+      (if (and *root-cache* (contains? @*root-cache* k))
+        (get @*root-cache* k)
+        (let [want (mapv parse-long [a b c d])
+              ups (try (when-let [cd (get (closure-span-index) want)]
+                         (let [root (typeck-root cd)
+                               ci (when-not (contains? *analyzing-roots* (:id root))
+                                    (get (:closures (root-analysis root *edition* *root-cache*)) (:hir-id (:node cd))))]
+                           (when (and ci (= :closure (first (:ty ci))) (= text (second (:ty ci))))
+                             (mapv :ty (:captures ci)))))
+                       (catch Throwable e (when (System/getenv "BUILD_TRACE") (.printStackTrace e)) nil))]
+          ;; (not kept within a closure_analyze: an answer refused there by *analyzing-roots* is no answer)
+          (when (and *root-cache* (empty? *analyzing-roots*)) (swap! *root-cache* assoc k ups))
+          ups)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Bodies (mod.rs: construct_fn, args_and_body)
@@ -3929,6 +3992,7 @@
                   *closure-info* closures
                   *closure-tys* (into {} (for [[_ ci] closures :when (= :closure (first (:ty ci)))] [(second (:ty ci)) (mapv :ty (:captures ci))]))
                   *closure-kinds* (into {} (for [[_ ci] closures :when (= :closure (first (:ty ci)))] [(second (:ty ci)) (:kind ci)]))
+                  *root-cache* (:root-cache opts)   ; queue 600e follow-up (the 12-08 gate's opaque1): crate-closure-upvars'
                   *upvars* (if closure? (set (:upvars info)) #{})
                   *captures* (or captures [])
                   *tree* (binding [*edition* ed] (scope-tree pats body-expr))
