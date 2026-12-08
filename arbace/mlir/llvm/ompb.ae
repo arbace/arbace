@@ -1000,9 +1000,10 @@
 
 (defn schedule-type
   "computeOpenMPScheduleType: the base schedule of the clause's kind, its ordering and monotonicity modifiers."
-  ^long [kind chunk? simd? monotonic? nonmonotonic? ordered?]
+  ^long [kind chunk? simd? monotonic? nonmonotonic? ordered? & [dist-chunk?]]
   (let [base (case kind
                ("static" nil) (if chunk? (sched :static-chunked) (sched :static))
+               "distribute" (if dist-chunk? (sched :distribute-chunked) (sched :distribute))
                "dynamic" (sched :dynamic-chunked)
                "guided" (if simd? (sched :guided-simd) (sched :guided-chunked))
                "auto" (sched :auto)
@@ -1039,16 +1040,24 @@
     [(alloca! 'i32 "p.lastiter") (alloca! t "p.lowerbound") (alloca! t "p.upperbound") (alloca! t "p.stride")]))
 
 (defn- apply-static!
-  "applyStaticWorkshareLoop: __kmpc_for_static_init_{4u,8u} in the preheader on the bounds 0 and trip count - 1, the loop's trip
-  count and induction variable rebased on the bounds it gives, __kmpc_for_static_fini in the exit, then the loop's barrier."
-  [dl cli alloca-ip needs-barrier?]
-  (let [_ (cfg/restore-ip! (cli-preheader-ip cli))
+  "applyStaticWorkshareLoop: __kmpc_for_static_init_{4u,8u} (a distribute's: the schedule OrderedDistribute; a loop in a
+  distribute's, `:distribute-for`: __kmpc_dist_for_static_init_{4u,8u} with a p.distupperbound, a second call for the
+  dist_schedule) in the preheader on the bounds 0 and trip count - 1, the loop's trip count and induction variable rebased on
+  the bounds it gives, __kmpc_for_static_fini in the exit, then the loop's barrier."
+  [dl cli alloca-ip needs-barrier? & [loop-type has-dist-schedule?]]
+  (let [loop-type (or loop-type :for)
+        _ (cfg/restore-ip! (cli-preheader-ip cli))
         _ (set! l/*cur-loc* dl)
         src (srcloc-dl! dl nil)
-        loc (ident! src (ident-flag "WORK_LOOP") 0)
+        loc (ident! src (case loop-type
+                          :for (ident-flag "WORK_LOOP")
+                          :distribute (ident-flag "WORK_DISTRIBUTE")
+                          :distribute-for (bit-or (ident-flag "WORK_DISTRIBUTE") (ident-flag "WORK_LOOP")))
+                    0)
         iv (cli-indvar cli)
         t (:t iv)
-        init-nm (str "__kmpc_for_static_init_" (width-suffix t))
+        init-nm (str (if (= loop-type :distribute-for) "__kmpc_dist_for_static_init_" "__kmpc_for_static_init_")
+                     (width-suffix t))
         _ (runtime-function! init-nm)
         _ (runtime-function! "__kmpc_for_static_fini")
         [plast plb pub pstride] (bound-allocas! alloca-ip t)
@@ -1058,8 +1067,15 @@
     (store! zero plb)
     (store! (bin! 'sub (cli-trip-count cli) one nil []) pub)
     (store! one pstride)
-    (let [tid (thread-id! (ident! src 0 0))]
-      (runtime-call! init-nm [loc tid (ir/c-int 'i32 (bit-or (long (sched :static)) (long (sched :unordered)))) plast plb pub pstride one zero] nil)
+    (let [tid (thread-id! (ident! src 0 0))
+          ordered-distribute (bit-or (long (sched :distribute)) (long (sched :ordered)))
+          init! (fn [st]
+                  (runtime-call! init-nm (-> [loc tid (ir/c-int 'i32 st) plast plb pub]
+                                             (cond-> (= loop-type :distribute-for) (conj (alloca! t "p.distupperbound")))
+                                             (into [pstride one zero]))
+                                 nil))]
+      (init! (if (= loop-type :distribute) ordered-distribute (bit-or (long (sched :static)) (long (sched :unordered)))))
+      (when (and has-dist-schedule? (not= loop-type :distribute)) (init! ordered-distribute))
       (let [lb (load! t plb nil)
             iub (load! t pub nil)
             tc (bin! 'add (bin! 'sub iub lb nil []) one nil [])]
@@ -1134,21 +1150,43 @@
       after-ip)))
 
 (defn apply-workshare-loop!
-  "applyWorkshareLoop on the host: the effective schedule's static or dynamic scheme (a chunked static one, and distribute's,
-  refused: O3b/O4). The point after the loop."
-  [dl cli alloca-ip needs-barrier? kind chunk simd? monotonic? nonmonotonic? ordered?]
+  "applyWorkshareLoop on the host: the effective schedule's static or dynamic scheme (a chunked static one refused: O3b); the
+  loop type :for, :distribute or :distribute-for, the distribute's dist_schedule and its chunk. The point after the loop."
+  [dl cli alloca-ip needs-barrier? kind chunk simd? monotonic? nonmonotonic? ordered? & [loop-type has-dist-schedule? dist-chunk]]
   (when (target-device?) (orefuse "a worksharing loop on the target device (O5)"))
-  (let [st (schedule-type kind (some? chunk) simd? monotonic? nonmonotonic? ordered?)
+  (let [st (schedule-type kind (some? chunk) simd? monotonic? nonmonotonic? ordered? (some? dist-chunk))
         is-ordered? (= (bit-and st (long (sched :ordered))) (long (sched :ordered)))
-        base (bit-and st 31)]
+        base (bit-and st 31)
+        chunked! #(orefuse "a static schedule with a chunk (applyStaticChunkedWorkshareLoop's loop metadata, O3b)")]
     (cfg/with-guard
       (cond
-        (= base (sched :static))
-        (if is-ordered? (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk) (apply-static! dl cli alloca-ip needs-barrier?))
-        (= base (sched :static-chunked))
-        (if is-ordered? (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk)
-            (orefuse "a static schedule with a chunk (applyStaticChunkedWorkshareLoop's loop metadata, O3b)"))
+        (#{(sched :static) (sched :distribute)} base)
+        (cond (and is-ordered? (not has-dist-schedule?)) (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk)
+              dist-chunk (chunked!)
+              :else (apply-static! dl cli alloca-ip needs-barrier? loop-type has-dist-schedule?))
+        (#{(sched :static-chunked) (sched :distribute-chunked)} base)
+        (if (and is-ordered? (not has-dist-schedule?)) (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk) (chunked!))
         :else (apply-dynamic! dl cli alloca-ip st needs-barrier? chunk)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; createDistribute (O4)
+
+(defn create-distribute!
+  "createDistribute on the host: at the outer alloca block a split (distribute.entry); the block split into distribute.alloca,
+  distribute.body and distribute.exit; the body by `body-gen` (alloca point, code point, the exit block); nothing outlined.
+  The point at distribute.exit's end."
+  [outer-alloca-ip body-gen]
+  (when (target-device?) (orefuse "createDistribute on the target device (O5)"))
+  (let [fnrec l/*fn*]
+    (when (cfg/same? (first outer-alloca-ip) l/*insert*)
+      (let [body (cfg/split-bb! fnrec true "distribute.entry")]
+        (cfg/restore-ip! [body (cfg/first-id body)])))
+    (let [exit (cfg/split-bb! fnrec true "distribute.exit")
+          body (cfg/split-bb! fnrec true "distribute.body")
+          dalloca (cfg/split-bb! fnrec true "distribute.alloca")]
+      (body-gen [dalloca (cfg/first-id dalloca)] [body (cfg/first-id body)] [exit])
+      (cfg/set-ip-end! exit)
+      (cfg/ip))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Reductions (createReductions on the host, populateReductionFunction, getOMPCriticalRegionLock)
@@ -2009,7 +2047,7 @@
   lower bound the upper one; the if's selects numTeamsUpper and numTeamsLower); the body by `body-gen` (alloca point, code
   point, the exit block); the modeling allocas gid.addr and tid.addr at the start of the function's entry block, their loads
   gid.use and tid.use at the alloca point, excluded from the shareds; the region registered for finalize() with the
-  post-outline callback. The point at teams.exit's start."
+  post-outline callback. The point at teams.exit's end."
   [{:keys [body-gen num-teams-lower num-teams-upper thread-limit if-expr]}]
   (when (target-device?) (orefuse "createTeams on the target device"))
   (let [outer-fn l/*fn*
@@ -2050,5 +2088,6 @@
                 :ident ident :to-be-deleted [gid gid-use tid tid-use]}]
         (cfg/restore-ip! saved)
         (add-outline! (assoc oi :post-outline (fn [nf x] (teams-post-outline! oi nf x))))
-        (cfg/restore-ip! [exit (cfg/first-id exit)])
+        ;; Builder.SetInsertPoint(ExitBB): its end
+        (cfg/set-ip-end! exit)
         (cfg/ip)))))

@@ -37,6 +37,7 @@
    "omp.task" [:iterated :affinity_vars :allocate_vars :allocator_vars :depend_vars :depend_iterated :final :if_expr
                :in_reduction_vars :priority :private_vars :event_handle]
    "omp.taskgroup" [:allocate_vars :allocator_vars :task_reduction_vars]
+   "omp.distribute" [:allocate_vars :allocator_vars :dist_schedule_chunk_size :private_vars]
    "omp.teams" [:allocate_vars :allocator_vars :dyn_groupprivate_size :if_expr :num_teams_lower :num_teams_upper_vars
                 :private_vars :reduction_vars :thread_limit_vars]})
 
@@ -517,6 +518,8 @@
   made."
   nil)
 
+(def ^:dynamic *distribute-op* "The omp.distribute whose region is being converted (a nested wsloop's parent)." nil)
+
 (defn- direct-parent "The omp op around the current one (its parent op, as far as omp ops nest)." []
   (let [ps *omp-parents*] (when (> (count ps) 1) (nth ps (- (count ps) 2)))))
 
@@ -547,7 +550,6 @@
   (let [s (segs f)
         _ (check-wsloop! f s)
         _ (when (seq (:linear_vars s)) (ompb/orefuse "omp.wsloop's linear clause (O3b)"))
-        _ (when (= "omp.distribute" (direct-parent)) (ompb/orefuse "omp.wsloop in omp.distribute (O4)"))
         _ (when (construct-cancellable? f) (ompb/orefuse "a cancellable worksharing loop (O4)"))
         region (first (l/op-regions f))
         loop-op (first (l/mlir-block-ops (first (l/region-blocks region))))
@@ -556,6 +558,10 @@
         iv-t (:t step)
         kind (some-> (l/attr f :schedule_kind) l/enum-str)
         chunk (when-let [c (first (:schedule_chunk s))] (sext-or-trunc! (l/value-of c) iv-t))
+        ;; the direct parent a distribute: 'distribute parallel do', its dist_schedule
+        dist (when (= "omp.distribute" (direct-parent)) (or *distribute-op* (fail "the omp.distribute around omp.wsloop")))
+        has-dist? (and dist (l/flag? dist :dist_schedule_static))
+        dist-chunk (when dist (when-let [c (first (:dist_schedule_chunk_size (segs dist)))] (sext-or-trunc! (l/value-of c) iv-t)))
         info (private-vars-info f (:private_vars s) 0)
         ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
         [alloca-ip _] (find-alloc-insert-points!)
@@ -574,7 +580,8 @@
         [cont _] (convert-omp-op-regions! region "omp.wsloop.region" false true)
         cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
     (cfg/restore-ip! [cont (cfg/first-id cont)])
-    (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic") (= mod "nonmonotonic") ordered?)
+    (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic") (= mod "nonmonotonic") ordered?
+                                (if dist :distribute-for :for) has-dist? dist-chunk)
     (ompb/pop-fini!)
     (create-reductions-and-cleanup! ri alloca-ip (l/flag? f :nowait))
     (cleanup-private-vars! info)))
@@ -972,6 +979,38 @@
     (cfg/restore-ip! after)
     (create-reductions-and-cleanup! ri alloca-ip false true)))
 
+(defn- convert-distribute!
+  "convertOmpDistribute on the host: createDistribute with the body (an alloca frame, the private variables allocated,
+  initialized and copied, the region converted as omp.distribute.region, then, unless a wsloop is the nested wrapper,
+  applyWorkshareLoop as a distribute's static loop: the dist_schedule ordered, no barrier; the private variables cleaned up).
+  A teams reduction it captures was refused with the teams."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (when (or (l/attr f :order) (l/attr f :order_mod)) (todo! f "order"))
+        region (first (l/op-regions f))
+        nested (first (l/mlir-block-ops (first (l/region-blocks region))))
+        has-dist? (l/flag? f :dist_schedule_static)
+        chunk (when-let [c (first (:dist_schedule_chunk_size s))] (l/value-of c))
+        body-gen (fn [d-alloca-ip code-ip d-dealloc]
+                   (binding [*alloc-stack* (conj *alloc-stack* {:ip d-alloca-ip :dealloc d-dealloc})
+                             *distribute-op* f]
+                     (cfg/restore-ip! code-ip)
+                     (let [info (private-vars-info f (:private_vars s) 0)
+                           _ (allocate-private-vars! info d-alloca-ip)
+                           _ (init-private-vars! info)
+                           _ (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
+                           dl l/*cur-loc*
+                           [cont _] (convert-omp-op-regions! region "omp.distribute.region" false true)]
+                       (cfg/restore-ip! [cont (cfg/first-id cont)])
+                       (when-not (= "omp.wsloop" (l/op-name nested))
+                         (let [cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
+                           (ompb/apply-workshare-loop! dl cli d-alloca-ip false (if has-dist? "distribute" "static") chunk false
+                                                       false false has-dist? :distribute has-dist? chunk)))
+                       (cleanup-private-vars! info))))
+        [alloca-ip _] (find-alloc-insert-points!)]
+    (cfg/restore-ip! (ompb/create-distribute! alloca-ip body-gen))))
+
 (def ^:private compare-pattern-ops #{"llvm.icmp" "llvm.fcmp" "llvm.select" "llvm.and" "llvm.or"})
 
 (defn- convert-atomic-compare!
@@ -1093,6 +1132,9 @@
                        (binding [*loop-info* (atom nil)] (convert-wsloop! f))
                        (convert-wsloop! f))
         "omp.loop_nest" (convert-loop-nest! f)
+        "omp.distribute" (if (not (loop-wrappers (direct-parent)))
+                           (binding [*loop-info* (atom nil)] (convert-distribute! f))
+                           (convert-distribute! f))
         "omp.master" (convert-master! f)
         "omp.masked" (convert-masked! f)
         "omp.critical" (convert-critical! f)
