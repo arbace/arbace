@@ -637,6 +637,15 @@ mlir-bytecode-record: ## the bytecode level's rows recorded into test/mlir/bytec
 	bin/repr-mlir bytecode roundtrip --record
 	bin/repr-mlir bytecode check --record runs samples bytecode-tests core-tier
 	for v in 0 1 2 3 4 5; do bin/repr-mlir bytecode check --record --version $$v samples bytecode-tests || exit 1; done
+
+## MLIR's verifiers (ML6, doc/mlir/VERIFY.md; bin/repr-mlir diag)
+.PHONY: mlir-diag-test mlir-diag-check mlir-diag-record
+mlir-diag-test: ## the diagnostic verifier's unit cases (expected-* placed, matched and reported as -verify-diagnostics does), MLIR's own tests of it by their CHECK lines, the structural verifier's cases (test/mlir/verify_unit.ae), the negative controls (bin/repr-mlir diag test)
+	bin/repr-mlir diag test
+mlir-diag-check: ## the core tier's sections that expect errors and the valid ones: the reader's error and the structural verifier's diagnostics judged against their expected-* lines (a valid one: none), against test/mlir/diag-results.edn, its classes and controls (bin/repr-mlir diag check --verify expects valid)
+	bin/repr-mlir diag check --verify expects valid
+mlir-diag-record: ## the same, its rows recorded into test/mlir/diag-results.edn (bin/repr-mlir diag check --verify --record expects valid)
+	bin/repr-mlir diag check --verify --record expects valid
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)
@@ -784,6 +793,17 @@ mlir-eval-record: ## mliri's rows recorded into test/mlir/eval-results.edn and t
 	bin/repr-mlir eval --record
 mlir-eval-build: ## mliri's light driver built by TamaGo's go into .tmp/mliri/mliridriver, unless current (bin/repr-mlir eval build)
 	bin/repr-mlir eval build
+.PHONY: mlir-eval-aot mlir-eval-aot-essential mlir-eval-aot-record mlir-m2g-check mlir-m2g-gen
+mlir-eval-aot: ## ML10, m2g: the eval programs compiled to Go (each module's regions written, every other op its case from mliri's generated table) and built by TamaGo's go, each run judged by its CHECK lines and held equal to eval's, against test/mlir/eval-aot-results.edn, the classes and the controls (doc/mlir/MLIRI.md §9; bin/repr-mlir eval --aot)
+	bin/repr-mlir eval --aot
+mlir-eval-aot-essential: ## m2g's essential subset, test/mlir/eval-aot-essential.txt (bin/repr-mlir eval --aot --essential)
+	bin/repr-mlir eval --aot --essential
+mlir-eval-aot-record: ## m2g's rows recorded into test/mlir/eval-aot-results.edn (bin/repr-mlir eval --aot --record)
+	bin/repr-mlir eval --aot --record
+mlir-m2g-check: ## m2g's case table go/arbace/mliri/m2gcases.ae made again from mliri's sources and compared, with its negative controls (bin/repr-mlir eval m2g check)
+	bin/repr-mlir eval m2g check
+mlir-m2g-gen: ## m2g's case table made from mliri's sources and written into go/arbace/mliri/m2gcases.ae (bin/repr-mlir eval m2g gen)
+	bin/repr-mlir eval m2g gen
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)
