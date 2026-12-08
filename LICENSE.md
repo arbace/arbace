@@ -2120,6 +2120,15 @@ covers what.
   and C++ snippets are the LLVM Project's text) and is under the same licence: the Apache License 2.0 with the LLVM Exceptions
   (section "LLVM (clang)" below). `test/mlir/ods_oracle.py` (by hand only), `test/mlir/controls-ods.edn` and
   `test/mlir/ods-oracle-results.edn` are Arbace's own.
+- `arbace/mlir/directive.ae` (`arbace.mlir.directive`, MLIR's crop, ML2, doc/mlir/ODS.md, queue 633 track H): a port of
+  `mlir/tools/mlir-tblgen/DirectiveCommonGen.cpp` (`emitDecls`, `--gen-directive-decl`) from `llvm-project-23.1.5.src.tar.xz`
+  (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), with the wrappers it uses from `llvm/include/llvm/TableGen/DirectiveEmitter.h`
+  (`Clause`, `EnumVal`, `BaseRecord`), `llvm/lib/TableGen/Record.cpp`'s `RecordKeeper::getAllDerivedDefinitions` order and
+  `llvm/lib/Support/StringRef.cpp`'s `compare_numeric`, written again in Arbace; its inputs
+  `llvm/include/llvm/Frontend/{OpenMP/OMP.td,OpenACC/ACC.td,Directive/DirectiveBase.td}` and its outputs (`OmpCommon.td`,
+  `AccCommon.td`, generated into `.tmp/`, recorded by digest in `test/mlir/directive-gen.sha256`, never committed) are the LLVM
+  Project's text, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
+  `test/mlir/directive_oracle.py` (by hand only) is Arbace's own.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
