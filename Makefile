@@ -1624,3 +1624,6 @@ mlir-oracle-judge: ## the record alone, no mlir-opt: our generic print against m
 	bin/repr-mlir oracle judge $(if $(RECORD),--record)
 mlir-oracle-selftest: ## the whole oracle chain without a Mac: run.sh under busybox sh with a stub mlir-opt, synthetic results ingested and judged, LABELLED a self-test, with the controls (bin/repr-mlir oracle selftest [--full])
 	bin/repr-mlir oracle selftest $(if $(FULL),--full)
+.PHONY: mlir-translate-check
+mlir-translate-check: ## ML9: the llvm dialect translated to LLVM IR (arbace.mlir.llvm), Target/LLVMIR's sections judged by their own CHECK lines and its files by lit, against test/mlir/translate-results.edn, the classes and the negative controls (bin/repr-mlir translate check [--record]; RECORD=1)
+	bin/repr-mlir translate check $(if $(RECORD),--record)
