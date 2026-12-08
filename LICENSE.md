@@ -2282,6 +2282,21 @@ covers what.
   values of `llvm/include/llvm/BinaryFormat/Dwarf.def` and `llvm/lib/BinaryFormat/Dwarf.cpp`, extracted from the same tarball.
   These, `test/mlir/controls-attrs.edn` and `test/mlir/attrs-results.edn` (texts and symbol names from `mlir/test`) are under the
   Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `bin/lib/repr-mlir/attrs.bash` is Arbace's own.
+- `go/arbace/mliri.ae` and `go/arbace/mliri/` (mliri, MLIR's interpreter at the program's own level, doc/mlir/MLIRI.md; ML8,
+  queue 633, track N): written after the LLVM Project's `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`):
+  `runtime.go`'s runtime utilities port `mlir/lib/ExecutionEngine/CRunnerUtils.cpp`, `RunnerUtils.cpp` and their headers
+  `mlir/include/mlir/ExecutionEngine/CRunnerUtils.h` and `RunnerUtils.h` (printMemref's layout, MemRefDataPrinter, verifyMemRef,
+  the print functions) and `mlir/lib/ExecutionEngine/Float16bits.cpp`'s printing of f16 and bf16; `ops_vector.go`'s vector.print
+  follows `mlir/lib/Conversion/VectorToSCF/VectorToSCF.cpp` (DecomposePrintOpConversion) and
+  `mlir/lib/Conversion/VectorToLLVM/ConvertVectorToLLVM.cpp` (VectorPrintOpConversion); `ops_math.go`'s complex.pow ports
+  `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`'s powOpConversionImpl; `ops_linalg.go` restates the indexing maps
+  and index attributes of `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`'s mmt4d and convolutions and follows
+  `LinalgRelayoutOps.td`'s pack and unpack; `interp.go`'s entry and its result's print
+  follow `mlir/lib/ExecutionEngine/JitRunner.cpp`; `parse.go` and `print.go` follow repr/mlir's generic print
+  (`arbace/repr/mlir/print.ae`, Arbace's own after `mlir/lib/IR/AsmPrinter.cpp`); no code copied. These are under the Apache License
+  2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `test/mlir/mliri-driver/`, `arbace/mlir/mliri.ae`,
+  `bin/lib/repr-mlir/eval.bash` and `test/mlir/{mliri-files.txt,divergences-eval.edn,controls-eval.edn}` are Arbace's own, and
+  `test/mlir/eval-results.edn` and `eval-beside.edn` name files of `mlir/test` (data).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
