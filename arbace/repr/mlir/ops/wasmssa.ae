@@ -1,0 +1,152 @@
+(ns arbace.repr.mlir.ops.wasmssa
+  "WasmSSA's C++ custom syntax the parse-and-print files use (ML7's print cell, queue 633 track P; doc/mlir/OPS-P.md): hand
+  ports at llvmorg-23.1.5 of mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp's parseElseRegion and printElseRegion, parseImportOp,
+  FuncOp::parse and print (over function_interface_impl, arbace.repr.mlir.ops.function), GlobalOp::parse and print,
+  GlobalImportOp::parse and print, over the custom-syntax API of arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it
+  registers them. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.function :as f]))
+
+(set! *warn-on-reflection* true)
+
+(defn- local-ref-element
+  "LocalRefType::getElementType of `!wasmssa<local ref to T>`, nil for another type."
+  [t]
+  (when (and (seq? t) (= 'dialect-type (first t)) (= "wasmssa" (nth t 1)) (= "local" (nth t 2)))
+    (:elementType (nth t 3))))
+
+(defn- present? [v] (and (some? v) (not= false v)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<ElseRegion>($elseRegion) (wasmssa.if)
+
+(defn- parse-else-region
+  ;; mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp: parseElseRegion
+  [p & _]
+  (let [kw (a/parse-optional-keyword-or-string p)]
+    [(if (= "else" kw) (a/parse-region p []) c/empty-region)]))
+
+(defn- print-else-region
+  ;; mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp: printElseRegion
+  [q _op else-region]
+  (when-not (c/region-empty? else-region)
+    (a/print-keyword-or-string q "else ")
+    (a/print-region q else-region)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; wasmssa.func
+
+(defn- parse-exported
+  "FuncOp::parse's and GlobalOp::parse's leading `exported`: true when written; any other keyword or string an error at the
+  op's name."
+  [p]
+  (let [loc (a/get-name-loc p)
+        v (a/parse-optional-keyword-or-string p)]
+    (when (and (some? v) (not= "exported" v))
+      (c/emit-error! p loc (str "expecting either `exported` or symbol name. got " v)))
+    (some? v)))
+
+(defn- parse-func
+  ;; mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp: FuncOp::parse
+  [p state]
+  (let [exported (parse-exported p)
+        build-func-type
+        (fn [arg-types results _variadic]
+          ;; the arguments' types without their LocalRefType (an argument of another type: `invalid type for wasm.func
+          ;; argument. Expecting !wasm<local T>, got T`, mlir::emitError's, here the builder's message)
+          (if-let [bad (first (remove local-ref-element arg-types))]
+            [nil (str "invalid type for wasm.func argument. Expecting !wasm<local T>, got " (a/type-text bad))]
+            (c/fn-type (mapv local-ref-element arg-types) results)))]
+    (f/parse-function-op p state false "functionType" build-func-type "arg_attrs" "res_attrs")
+    (when exported (a/add-attribute! state "exported" 'unit))))
+
+(defn- print-func
+  ;; mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp: FuncOp::print
+  ;; If exported, print it before and mask it before printing using generic interface: printFunctionOp with `exported`
+  ;; elided (removeExportedAttr, setExported(true) after).
+  [q op]
+  (when (present? (c/get-attr op "exported")) (a/print-string q " exported"))
+  (let [t (c/get-attr op "functionType")
+        func-name (c/get-attr op "sym_name")]
+    ;; function_interface_impl::printFunctionOp(p, *this, /*isVariadic=*/false, getFunctionTypeAttrName(),
+    ;; getArgAttrsAttrName(), getResAttrsAttrName())
+    (a/print-string q " ")
+    (when-let [visibility (c/get-attr op "sym_visibility")]
+      (a/print-string q (str visibility " ")))
+    (a/print-symbol-name q func-name)
+    (f/print-function-signature-of q op (c/fn-inputs t) false (c/fn-results t))
+    (f/print-function-attributes q op ["sym_visibility" "functionType" "arg_attrs" "res_attrs" "exported"])
+    (let [body (first (a/op-regions op))]
+      (when-not (c/region-empty? body)
+        (a/print-string q " ")
+        (a/print-region q body false true false)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; wasmssa.global
+
+(defn- parse-global
+  ;; mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp: GlobalOp::parse
+  [p state]
+  (when (parse-exported p) (a/add-attribute! state "exported" 'unit))
+  (a/add-attribute! state "sym_name" (a/parse-symbol-name p))
+  (a/add-attribute! state "type" (a/parse-type p))
+  ;; any keyword or string read here, `mutable` alone kept
+  (when (= "mutable" (a/parse-optional-keyword-or-string p))
+    (a/add-attribute! state "isMutable" 'unit))
+  (a/parse-colon p)
+  (a/add-region! state (a/parse-region p [])))
+
+(defn- print-global
+  ;; mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp: GlobalOp::print (the symbol's name raw: `" @" << getSymName().str()`)
+  [q op]
+  (when (present? (c/get-attr op "exported")) (a/print-string q " exported"))
+  (a/print-string q (str " @" (c/get-attr op "sym_name") " "))
+  (a/print-type q (c/get-attr op "type"))
+  (when (present? (c/get-attr op "isMutable")) (a/print-string q " mutable"))
+  (a/print-string q " :")
+  (let [body (first (a/op-regions op))]
+    (when-not (c/region-empty? body)
+      (a/print-string q " ")
+      (a/print-region q body false true))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; wasmssa.import_global
+
+(defn- parse-import-op
+  ;; mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp: parseImportOp (a `from` or `as` missing fails with no message in C++;
+  ;; here `expected 'from'`, `expected 'as'`)
+  [p state]
+  (a/add-attribute! state "importName" (a/parse-string p))
+  (let [loc (a/get-current-location p)]
+    (when-not (= "from" (a/parse-keyword-or-string p)) (c/emit-error! p loc "expected 'from'")))
+  (a/add-attribute! state "moduleName" (a/parse-string p))
+  (let [loc (a/get-current-location p)]
+    (when-not (= "as" (a/parse-keyword-or-string p)) (c/emit-error! p loc "expected 'as'")))
+  (a/add-attribute! state "sym_name" (a/parse-symbol-name p)))
+
+(defn- parse-global-import
+  ;; mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp: GlobalImportOp::parse
+  [p state]
+  (parse-import-op p state)
+  (when (= "mutable" (a/parse-optional-keyword-or-string p))
+    (a/add-attribute! state "isMutable" 'unit))
+  (a/parse-colon p)
+  (a/add-attribute! state "type" (a/parse-type p)))
+
+(defn- print-global-import
+  ;; mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp: GlobalImportOp::print (the names raw between the quotes)
+  [q op]
+  (a/print-string q (str " \"" (c/get-attr op "importName") "\" from \"" (c/get-attr op "moduleName") "\" as @"
+                         (c/get-attr op "sym_name")))
+  (when (present? (c/get-attr op "isMutable")) (a/print-string q " mutable"))
+  (a/print-string q " : ")
+  (a/print-type q (c/get-attr op "type")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(a/register-directive! "wasmssa.ElseRegion" {:parse parse-else-region :print print-else-region})
+(a/register-op! "wasmssa.func" {:parse parse-func :print print-func})
+(a/register-op! "wasmssa.global" {:parse parse-global :print print-global})
+(a/register-op! "wasmssa.import_global" {:parse parse-global-import :print print-global-import})
