@@ -134,16 +134,32 @@ divergences M classed `:reader-diverges` and `:structural-in-reader` (board, 10:
 | SparseElementsAttr::verify, BuiltinAttributes.cpp:1594 | builtin.ae's `sparse<...>` (a static builtin type, integer indices) |
 | the typed parses: parseType<T>, parseCustomTypeWithFallback<T> (OpImplementation.h:1300-1360), parseAttribute<A>, parseCustomAttributeWithFallback<A> (:1015-1135), parseOptionalAttribute<A> (:1167) | format.ae's `type-isa`, `attr-isa`, `check-type-kind!`, `check-attr-kind!`; the functional-type directive's `expected builtin.function, but found 'T'` at the type's start |
 | OpFormatGen.cpp:1630 attr-dict's `loc`, LinalgOps.cpp's attrsLoc; parseCustomOperation's setPropertiesFromAttribute after a parser set propertiesAttr (Parser.cpp:2199) | `:mlir/attr-dict AT`, `:mlir/prop-dict AT` on the op form (633-K9) |
+| CustomOpAsmParser::emitError's `custom op 'NAME' ` on what an attribute or type emits when it parses itself through the op's parser (parseCustomAttributeWithFallback, parseCustomTypeWithFallback), none through a dialect symbol's CustomDialectAsmParser | `l/*op-asm-parser*` bound by the format engine around a class parser, unbound by parse-extended; attrs.ae's emitError and chained errors |
 | OpAsmParser::parseCustomOperationName, parseGenericOperationAfterOpName (P's request) | `asm/parse-custom-operation-name`, `asm/parse-generic-operation-after-op-name` |
 
 The kind checks decide only where the forms tell: a builtin form against a builtin class, any builtin form against a dialect's
 class and any dialect form against a builtin one, a dialect symbol against its dialect's class by its mnemonic; an unported
 symbol against its own dialect's class, or an interface a dialect type may implement, is not checked (DECISION 633-D6).
 
-The unit cases (asm-test, test/mlir/asm_unit.ae): 22 errors (the message, line, column, notes and chained errors of each), 5 reads
+The unit cases (asm-test, test/mlir/asm_unit.ae): 24 errors (the message, line, column, notes and chained errors of each), 5 reads
 (a terminator's successors, the opaque symbol with the option, the custom name with and without a prefix, the generic tail), 4
 metadata cases (633-K9), and 4 controls: case 0's error against case 3's expectation, case 4 read with the option, case 6 without
 its notes, the attr-dict's place against the op's (each must fail).
+
+Measured (through the guard; the diag check on a scratch merge of this branch and `mlir2-M-verify` 45ff636c6, `bin/repr-mlir
+diag check --verify expects`, 2,723 sections): before D3 618 pass, 57 `:reader-diverges`, 3 `:structural-in-reader`; with D3's
+reader 647 pass, 44 and 2; with M's check also taking D3's options (DECISION 633-D5: `*allow-unregistered-dialect*` from the RUN
+lines, `:mlir/more` emitted after the first error, verify-ods' three parse-time checks as `g/op-parsed-hook`; a scratch patch,
+M's to adopt) 713 pass, 20 and 0 (`:ods-invariants` 275 to 237). The 20 left: LLVMIR/invalid#33, #35 (E1's chained error is
+`:mlir/also`), Vector/invalid#174, #175 (verify-inherent-attrs at the op, `:mlir/attr-dict` is MLIR's place: K's), test dialect
+ops not ported (eight transform tests, invalid-custom-print-parse#0, #2), Linalg/elementwise#4, #5 and
+transform-ops-invalid#9 (their ops' parsers), Linalg/invalid#181 (a warning), invalid-builtin-attributes#69 (the split: the
+marker in the middle of line 532 ends #69 and starts #70, the expectation on 533 is #70's), and Vector/invalid#136, which the
+prefix row above takes (after that measure). The roundtrip core tier gives 8,800 pass, 0 unclassed, samples 10 of 10: the 12
+sections that leave `pass` (Dialect/Func/invalid#0, Tensor/invalid#50, #74, #75, Vector/invalid#0, #18, #130,
+Target/LLVMIR/llvmir-invalid#22, #24-#26, #31) expect errors and are now read errors with mlir-opt's message, which M's check
+passes. `test/mlir/read-samples.mlir#3`'s `dense<tensor<2xi32> : [1, 2]>` was invalid (IntegerType::convertFromAttribute
+takes an IntegerAttr of its own type, an untyped literal is i64): written `[1 : i32, 2 : i32]`.
 
 **DECISION 633-D5 (the reader's options and the parse-time checks; taken by D in D3, the user may revisit).** Two of MLIR's
 parse-time diagnostics depend on what the run loads: OpaqueAttr/OpaqueType::verify on mlir-opt's -allow-unregistered-dialect,
@@ -330,3 +346,9 @@ bufferization.dealloc's result inference). Wall time 25 s on D's branch, 55 to 8
    block's arguments are named apart from the CHECK lines' `%argN`, and the canonical print (no comments) reads them again under
    other names: Dialect/Linalg/transform-op-peel-and-vectorize.mlir#0 and vectorization/convolution-with-patterns.mlir#14 (the two
    unclassed failures of the merged measure); the names taken from the tokens alone would agree.
+6. The reader's diagnostics after D3 (DECISION 633-D5): M's check to take the reader's options (`*allow-unregistered-dialect*`,
+   `:mlir/more`, `g/op-parsed-hook` with verify-ods' parse-time checks); E1's `chain-error!` to give `:mlir/more` (through
+   `asm/more-errors`) in place of `:mlir/also`; K's verify-inherent-attrs at `:mlir/attr-dict` for a custom op (Vector#174, #175).
+7. P's request of 11:40:11Z (1): mlir/ods.edn's `:enums` lacks TOSA's anonymous EnumParameter enums (Tosa_I32Enum's
+   NanPropagationMode, RoundingMode, ResizeMode, BlockSize, Extension, Level, Profile), so a DefaultValuedAttr of them has no
+   default (P's stand-in, DECISION 633-P5); the generator's to extend.
