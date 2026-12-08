@@ -190,6 +190,13 @@ gate-costs: ## each step's cost from the store of passes (the last 5: wall, CPU,
 	bin/gate --full --costs
 gate-why: ## why STEP=... runs: its key's inputs, its passes, what changed since the latest (bin/gate --why STEP)
 	bin/gate --why $(STEP)
+.PHONY: filecheck filecheck-oracle filecheck-oracle-record
+filecheck: ## FileCheck's command line on arbace.filecheck, Arbace's port of LLVM's FileCheck (doc/mlir/FILECHECK.md; ARGS=..., INPUT=file; bin/filecheck)
+	bin/filecheck $(ARGS) < $(or $(INPUT),/dev/null)
+filecheck-oracle: ## by hand: arbace.filecheck against the host's FileCheck on the oracle pairs, byte for byte, against test/mlir/filecheck-oracle.edn and the negative controls (bin/filecheck oracle)
+	bin/filecheck oracle
+filecheck-oracle-record: ## the oracle pairs' agreement recorded into test/mlir/filecheck-oracle.edn (bin/filecheck oracle --record)
+	bin/filecheck oracle --record
 .PHONY: filecheck-self-check filecheck-self-check-host filecheck-self-check-record
 filecheck-self-check: ## llvm/test/FileCheck's tests by their lit verdicts through arbace.mlir.lit over arbace.filecheck, against lit's own, the classes and the negative controls (doc/mlir/LIT.md; bin/filecheck self-check)
 	bin/filecheck self-check

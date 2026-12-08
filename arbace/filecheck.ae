@@ -299,6 +299,8 @@
 ;; main
 
 (defn- latin1 ^String [^bytes b] (String. b StandardCharsets/ISO_8859_1))
+(defn- utf8 ^String [^String s] (String. (.getBytes s StandardCharsets/ISO_8859_1) StandardCharsets/UTF_8))
+(defn- l1 ^String [^String s] (when s (String. (.getBytes s StandardCharsets/UTF_8) StandardCharsets/ISO_8859_1)))
 (defn- bytes-of ^bytes [x] (if (string? x) (.getBytes ^String x StandardCharsets/UTF_8) (or x (byte-array 0))))
 
 (defn- read-file-or-stdin
@@ -306,7 +308,7 @@
   [^String name cwd stdin]
   (if (= name "-")
     (let [s @stdin] (vreset! stdin "") ["<stdin>" s])
-    (let [f (let [f (java.io.File. name)] (if (or (.isAbsolute f) (nil? cwd)) f (java.io.File. (str cwd) name)))]
+    (let [f (let [f (java.io.File. (utf8 name))] (if (or (.isAbsolute f) (nil? cwd)) f (java.io.File. (str cwd) (utf8 name))))]
       (cond
         (not (.exists f)) [nil "No such file or directory"]
         (.isDirectory f) [nil "Is a directory"]
@@ -382,12 +384,13 @@
                                       code)))))))))))))))))))
 
 (defn run-bytes
-  "run, with :stdout and :stderr as byte strings (one char per byte)."
+  "run, with :stdout and :stderr as byte strings (one char per byte); argv, :argv0 and FILECHECK_OPTS are encoded as UTF-8
+  into byte strings as the C++ tool sees its arguments, and a file name decoded back when a file is opened."
   [argv opts]
   (let [errs (sm/ostream true) outs (sm/ostream true)
         stdin (volatile! (latin1 (bytes-of (:stdin opts))))
         code (try
-               (main* (or (:argv0 opts) "FileCheck") (vec argv) (get (:env opts) "FILECHECK_OPTS") (:cwd opts) stdin errs outs)
+               (main* (l1 (or (:argv0 opts) "FileCheck")) (mapv l1 argv) (l1 (get (:env opts) "FILECHECK_OPTS")) (:cwd opts) stdin errs outs)
                (catch arbace.lang.ExceptionInfo e
                  (let [d (ex-data e)]
                    (cond
@@ -396,11 +399,11 @@
                                                                  :help-list help/help-list :help-list-hidden help/help-list-hidden))
                                                        0)
                      (:arbace.filecheck.cl/version d) (do (w outs help/version) 0)
+                     (:arbace.filecheck.core/crash d) (do (w errs (str "FileCheck: crash: " (:arbace.filecheck.core/crash d) "\n"))
+                                                          (:arbace.filecheck.core/exit d))
                      (:arbace.filecheck.core/exit d) (:arbace.filecheck.core/exit d)
                      :else (throw e)))))]
     {:exit code :stdout (sm/os-str outs) :stderr (sm/os-str errs)}))
-
-(defn- utf8 ^String [^String s] (String. (.getBytes s StandardCharsets/ISO_8859_1) StandardCharsets/UTF_8))
 
 (defn run
   "FileCheck on argv (without the program's name) with opts {:stdin :env :cwd :argv0}: {:exit :stdout :stderr}."
