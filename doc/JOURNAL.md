@@ -36008,3 +36008,178 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
 - **Tests:** `bin/j2g-unit`'s `test-clinit-chain` (fixture test/j2g/unit/clinit; 11 checks, 3 failing on 5838bac15's reach);
   `bin/j2g-unit` 474 passed, 0 failed. J2G-SPEC: "A root initializer is its class's initialization". Keys: the gate key
   fdede70d... -> 3ac2e4a6..., `arbace_javac_key` 86878f5f... -> c4b4ce0a..., `arbace_runtime_key` unchanged.
+
+## 2026-12-07: JB0, java.base's API and natives measured; the survey and plan to complete java.base
+
+- **The user's decisions (2026-12-07):** the plan to complete java.base in jrt targets API complete first (JB1-JB5: every
+  public member of java.base's 58 exported packages provided or in a recorded by-design class), then behaviourally complete
+  (JB6-JB7: every java.base-area jtreg test the JDK passes passes on Arbace or is classed). Only JB0 starts now; JB1 onward waits
+  until the current goal and RISC-V's RV9 land. Recorded at the top of doc/go/JAVA-BASE-SURVEY.md.
+- **What was done** (branch `jb0-1207` from `mac/n3-1206` `0968371e5`; no code under `arbace/`, `go/`, `overlay/`, `jdk/`
+  changed): the API read from jdk26u's class files without a JVM (`test/jrt/jb0/classfiles.py`: the build tree's exploded
+  java.base at the platform's pin `baf63fbe42b8`, the exports of `src/java.base/share/classes/module-info.java`): 1,636 API
+  classes (1,392 top-level), the same set `test/jrt/jrt_coverage.ae` reflects; a whole-java.base program
+  (`test/jrt/jb0/program.py`: entry `jb0.Main`, a native-image `reflect-config.json` rooting every API class's public members and,
+  by name, its protected ones) translated by `bin/j2g --program` over the jrt world (without the base's compiled namespaces, which
+  reach java.base only through the public members every `--program` roots anyway): 8,832 classes analyzed, 74,175 methods reached,
+  104 with missing parts, no analysis failure, 8 minutes, 8.1 GiB peak, under `bin/heavy-lock` (`HEAVY_MEM_GIB=10`, after an hour
+  in the queue at 16); `bin/jrt-coverage` on the frozen JVM twice, on the gate's build at n3's key
+  (`.tmp/gate-exe/5a068f151ea39a525a78/amd64/j2g`) and on the program's output; the 696 natives classified
+  (`test/jrt/jb0/natives.py`); `test/jrt/jb0/gaps.py` lists the gaps of a coverage run. The program's Go was not built: the disk
+  was at 93% with a gate and four other heavy jobs running (JBS4 makes the build JB8's weekly step).
+- **Numbers:** 1,556 classes in Go, 80 not (12 cut names, 68 absent); members provided 16,724 of 17,546 (95.3%) in the shipped
+  build, 16,744 (95.4%) in the program (the 20 protected stubs translated), 98.9% of the classes in Go; 802 not provided (614 of
+  classes not in Go, 168 absent, 20 outside type, 10 partial), about 45 by design. The October record (55.9%) is superseded:
+  `doc/go/java-base-coverage.edn` regenerated on the same terms (the shipped build), `doc/go/java-base-coverage-program.edn` added;
+  doc/go/JAVA-BASE.md points to them. Natives: 49 jrt's, 92 given Java bodies, 191 in hand-written classes, 192 replaced with
+  their class (jrt's `Host*` bridges), 12 cut by variants, 4 unreachable (CDS's dump side), 156 of absent classes (31
+  `VarHandle`'s); every API native of a class in Go provided but `System.mapLibraryName`. Tests: about 4,800 java.base-area jtreg
+  tests (java/{io,lang,math,net,nio,security,text,time,util}, javax/{crypto,net,security}); 1,607 in the check today, 1,591 pass
+  interpreted and 1,594 compiled; about 2,450 wait for TestNG, JUnit and `/test/lib` (JB6).
+- **The plan** (the main session's draft refined): JB1 closed-world trivia 1.5-2 days, JB2 the calendars 1-2, JB3 the module
+  system's API 3-5, JB4 VarHandle and the rest of java.lang.invoke 4-6, JB5 members and natives 4-7 (13.5-22 to API complete);
+  JB6 the frameworks 3-5, JB7 the remaining tests 10-20, JB8 gate and records 1. Proposals JBS1-JBS12 with recommendations
+  (the exported API alone; six by-design classes as data; VarHandle over jrt's Go atomics with j2g translating access modes; the
+  boot layer as data from the platform's descriptors; three runtime merges and one re-seed).
+- **Alternatives considered:** the whole program through `bin/arbace-go --build-program` (a gate build's 20 GiB and the same jrt:
+  rejected for the measurement, JBS4); roots by Java source calling every member (overload casts, protected access from
+  subclasses: the metadata roots do it as data); natives by reflection on the JVM (the class files say the same without one).
+- **Naming:** the milestones JB0-JB8 are the new plan's; the amendments "JB1"-"JB5" of 2026-10-10 (doc/go/JAVA-BASE.md, "java.util
+  completed") are an older series, named with their date where meant.
+
+## 2026-12-07: JB5, the members java.base's classes in Go lacked (queue 621, VM)
+
+- **What:** JB5 of doc/go/JAVA-BASE-SURVEY.md's plan (the user's decisions of 2026-12-07: JBS1-JBS9, JBS11, JBS12 as recommended,
+  JBS6 (c), JBS10), on the branch `621-jb5-members` from `origin/jb0-1207` (`126ac68cb`): of the program record's 198 members
+  not provided in classes already in Go (168 absent, 10 partial, 20 outside type), the 178 absent and partial, concurrency
+  first, reflection's annotations second, the rest last. Out of it, as the brief says: StructuredTaskScope, the module system
+  (JB3), VarHandle and java.lang.invoke (JB4, queue 620), the calendars (JB2). Report: reports/621.
+- **How, by place** (each member's choice in its doc string and in the survey's "As built: JB5"):
+  - jrt's hand-written Go (`go/arbace/jrt`), jdk26u's behaviour ported: the locks' monitoring (a list of queued threads beside
+    each lock and condition: `ReentrantLock`, `ReentrantReadWriteLock` with conditions of its write lock, `Semaphore`,
+    `Condition.awaitUntil`, the `ReadLock`/`WriteLock` constructors), the fork-join pool's and tasks' members (JBS6 (c): shims
+    over jrt's pool, jdk26u's own pool a measured follow-up), reflection's (`AccessibleObject`'s constructor and annotation
+    members, its class interface an `AnnotatedElement`; `Executable`'s abstract members; `Member.PUBLIC`/`DECLARED`; `Class`'s
+    nests and signers), `ClassLoader`'s (`ClassLoader(String, ClassLoader)`, `findClass(String, String)`, `findLibrary`,
+    `getClassLoadingLock`, `setSigners`), `Package.isCompatibleWith`, `System.load`, `Runtime.load` (no library loads:
+    jdk26u's `load0` errors), `System.mapLibraryName`, `Runtime.runFinalization`, `Enum.finalize`, `Thread`'s `checkAccess`,
+    the Duration overloads' cores and the builders' setters, `ThreadGroup.list`, `Date`'s deprecated setters (the survey's
+    "retire Date for jdk26u's" left for a measured follow-up, JBS6 (c)'s way), `String`'s fold-case comparison (jdk26u's
+    `StringLatin1`/`StringUTF16.compareToFC*` over `CaseFolding.fold`).
+  - j2g's support functions (`arbace/j2g/model.ae`'s `jb5-support-calls`, `out.ae`'s `jb5-support-forms`): a member of a
+    hand-written class whose signature names a translated class (a `Collection`, a `Duration`, a `URL`...) is a function j2g
+    writes when its classes are translated, a call of it `J2g_F(receiver, args)`, with the owner's REPL table entry.
+  - the manifest's generator (`test/jrt/manifest.ae`): an interface's methods include its embedded interfaces' (Annotation's
+    `equals`, `hashCode`, `toString`), an abstract class's member its class interface declares counts (`Record.toString`,
+    `ForkJoinTask.exec`); `manifest.edn`, `manifest_test.ae` and `reflect_tables.ae` regenerated.
+  - the coverage record: `test/jrt/java-base-by-design.edn` (JBS2 (a)), read by `test/jrt/jrt_coverage.ae` as the status
+    `:by-design`; `bin/jrt-coverage --api FILE` measures on the tools' host from `test/jrt/jb0/api_edn.py`'s data.
+- **Measured:** the program record before and after (`bin/j2g --program` over the jrt world as JB0 ran it, 3 min 25 s,
+  19.8 GiB peak, under `bin/heavy-lock`; `bin/jrt-coverage --api` on the tools' host, 97 s): of the 178 absent and partial
+  members of classes in Go, 116 provided (52 in `java.util.concurrent{,.locks}`, 36 in `java.lang`, 17 in `java.lang.reflect`,
+  7 `Date`'s, 3 `Annotation`'s, `Reference.clone`), 4 by design (`System.load`, `Runtime.load`, `Proxy`'s constructor and
+  `h`; `System.loadLibrary` and `Runtime.loadLibrary`, provided before, by design too: 6 in all), 58 left (48 absent, 10
+  partial): 14 JB3's (`Module`'s 11, `Class.forName(Module, String)`, `ResourceBundle`'s two module overloads), 10 JB4's
+  (`MethodHandles`' combinators and class data), 12 JB1's (the 10 partial, `Enum.describeConstable`, whose support function
+  waits for `Enum$EnumDesc` in the closure, `System.getLogger(String, ResourceBundle)`), 22 JB5's own, each with a proposal
+  (JBS51-JBS58: the pool's factory family and four members over translated types, `getPermittedSubclasses`,
+  `invokeDefault`, `RecordComponent.getAnnotatedType`, `UNICODE_CASEFOLD_ORDER`, `URLClassLoader`'s 3 and `ResourceBundle`'s
+  7 in jrt's overlay Java). java.base's members provided 16,744 to 16,858 of 17,546 (96.1%); in the classes in Go 16,858 of
+  16,932 (99.6%), 6 by design; cross-check mismatches 0. `doc/go/java-base-coverage-program.edn` regenerated; the shipped
+  build's record (`java-base-coverage.edn`) needs an amd64 gate build's j2g output: the host's, at the merge.
+- **Proof on the VM** (arm64; no javac platform, no frozen JVM): jrt's Go tests on jrt printed alone (`bin/build-go --print-only --tests`, TamaGo's go1.27.1): `go vet` clean; of 182 tests, 169 pass, `TestSerialProg` skips (jrt's package alone), the 12 others the 11 that read the frozen JVM's testdata (not on the VM) and `TestRuntimeErrorMessages`, which fails at the base too on arm64 (an `ArrayIndexOutOfBoundsException`'s index 0 for -1); `TestEvents`, timing-bound, failed once under the VM's load and passes alone (3 of 3); the 11 `TestJB5*` (`go/arbace/jrt/jb5_test.ae`) pass. j2g's unit test (`bin/j2g-unit`): 408 pass, the 2 failures and 2 skips the families that need the platform's class files (`J2G_UNIT_PLATFORM`, `J2G_UNIT_OUTSIDE_CLASSES`: not on the VM, the host's); its new family `jb5` 8 of 8. The arm64 build (`bin/arbace-go --build`, `ARBACE_AOT=0`: j2g over the whole program, JB5's support functions written and compiled by `go build`, then the image): it builds (35 min 14 s, 38.1 GiB peak RSS, under `bin/heavy-lock`), 20 of JB5's 21 support functions written in it and compiled, all but `Enum.describeConstable`'s, which waits for `Enum$EnumDesc`. `bin/java-check --essential` on its executable (the touched areas among them: `String`, `Thread`, reflection, the locks, `Date`): 428 of 428 pass, as `test/java/check-interp.edn` records, no regression (4 min 35 s, 0.75 GiB); against the JDK's record 427 agree and `t05384` (`Bug4736959`, a `Date.toString`) differs on the zone's name alone, the VM's `UTC` for the host's `GMT` (the reference's digest is the same text with `GMT`). The five programs (`test/java/jls/JB5{Locks,ForkJoin,Threads,Reflection,Lang}.java`) need the JDK's runs (`bin/java-check --record-ref --only`) and javac on Arbace's read: the host's, at the merge.
+- **Alternatives considered:** jdk26u's AQS locks and ForkJoinPool translated in place of jrt's (JBS6 (b): rejected by the
+  user's JBS6 (c) for now); members over translated types as jrt's Go (jrt cannot name a translated type: the support
+  functions instead, as j2g's other support calls); regenerating the manifest on the frozen JVM (none on the VM: a port of
+  the generator reading `classfiles.py`'s data, which gives the committed files at the base but for the new rule's lines;
+  JBS56 proposes it as `bin/jrt manifest --api`); `:by-design` only for members not in Go (JBS50 (b)); golden files for the
+  programs (the JDK's runs are the reference; the host records them).
+- **Sources:** jdk26u at the platform's pin `baf63fbe42b8` (the VM's `.tmp/jdk26u/`, sources only):
+  `java/util/concurrent/locks/{ReentrantLock,ReentrantReadWriteLock,AbstractQueuedSynchronizer}.java`,
+  `java/util/concurrent/{ForkJoinPool,ForkJoinTask,Semaphore}.java`, `java/lang/{Thread,ThreadGroup,ClassLoader,Class,Package,
+  Runtime,System,String,StringLatin1,StringUTF16,Enum}.java`, `java/lang/reflect/{AccessibleObject,Executable,Member,
+  Proxy}.java`, `java/util/Date.java`, `share/native/libjava/System.c` (`mapLibraryName`).
+
+## 2026-12-07: JB5's second round: JBS51, JBS54, JBS55, JBS56 (queue 621, VM)
+
+- **What:** the user's decisions on JB5's proposals (through the host, 2026-12-07): JBS50 to JBS58 as recommended, JBS57 (b).
+  This round builds the four whose window is now, on the branch `621-jb5-members` (after `ceab4e26c`): JBS56 (a), `bin/jrt
+  manifest --api` (`6a743702c`); JBS55 (a)'s four pool members (`97fbb39dc`); JBS54 (a), `Class.isSealed` and
+  `getPermittedSubclasses` (`49fb308e3`); JBS51 (a), `String.UNICODE_CASEFOLD_ORDER` (`ee12fdeed`). JBS52 waits for JB4,
+  JBS57 for JB3, JBS58 and the pool's factory family for JB1. java.base's merges are held: the branch grows.
+- **How:**
+  - JBS56: `test/jrt/manifest.ae` and `tables.ae` take class data from a source: `test/jrt/manifest_jvm.ae` (reflection on
+    the frozen JVM, `bin/jrt manifest`, which also writes HotSpot's `getMethods` order of the overloads the tables list more
+    than once, `test/jrt/manifest-order.edn`) or `test/jrt/manifest_api.ae` (java.base's class files from
+    `jdk/platform/java.base.decls`, read by `arbace.repr.java.classfile`, with the recorded order; `bin/jrt manifest --api`,
+    the tools' host, about 5 s). The order file was bootstrapped from the base's `reflect_tables.ae` (the frozen JVM's).
+    Proof: at `126ac68cb` with JB5's two manifest rules off, the three files byte for byte; with them on, the 13 members
+    they add; on the branch, the committed files byte for byte. CLAUDE.md names `--api` beside the JVM's generators.
+  - JBS55: j2g's support functions (`m/jb5-support-calls`, `out/jb5-support-forms`) for `newTaskFor` 2 (jrt's
+    `NewTaskFor_*`; the adapted tasks are `RunnableFuture`s now, as jdk26u's), `submitWithTimeout` (the `Consumer`'s
+    `accept` as jrt's action) and `invokeAllUninterruptibly` (jrt's new `InvokeAllUninterruptibly`, jdk26u's code: adapt and
+    execute each, join last to first, cancel all on a throw; an `ArrayList`). jrt's timeout action follows jdk26u's
+    `TimeoutAction` now (the action, then the runner interrupted). LICENSE.md: those follow `ForkJoinPool.java`.
+  - JBS54: `ClassInfo.Sealed`, `Permits`, `PermitNames`. j2g's `out/permits` in a class's registration (a permits clause's
+    classes of the world in order; none: the direct subtypes in definition order, javac's inference of the compilation unit
+    by position; an enum with a constant's class body, JLS 8.9); the interpreter's `interp/permitted` over its compilation,
+    handed to the host by binary name (`Compiler$CF$Host.permits`, the native `CFGo.setPermitted` in `arbace.j2g.dyncf`),
+    resolved by `ForName` at each call; jrt's own sealed classes from java.base's class files (`Executable`,
+    `Thread.Builder`, `OfPlatform`, `OfVirtual`, `Reference` without `FinalReference`, which jrt lacks).
+  - JBS51: `overlay/jdk/java.base/jdk/internal/jrt/FoldCaseComparator.java` (compare = `compareToFoldCase`, not
+    Serializable as jdk26u's), read without javac on the tools' host as queue 620 read its overlay classes
+    (`arbace.repr.java read-jdk --check --no-javac --origins` against `jdk/platform`, `REPR_JAVA_PACK=1`; the control
+    `CaseInsensitiveComparator.java` read the same way equals its committed forms byte for byte) into `jdk/forms`
+    (`jdk/sources.txt`, the package file, `jdk/provenance.edn`'s counts 4024 and 4284); j2g wires it as
+    `CASE_INSENSITIVE_ORDER` (main's `<clinit>` root, `String_UNICODE_CASEFOLD_ORDER` in `j2g_support`, String's REPL table's
+    field, `java-names`' `java.lang.String$FoldCaseComparator`).
+- **Not run (the user's plan of the evening, the VM suspended once the last Rust measure ended):** the program record
+  again (`bin/j2g --program`, `bin/jrt-coverage --api`) for the coverage delta, the arm64 build that compiles this round's Go
+  (`bin/arbace-go --build`, `ARBACE_AOT=0`) and `bin/java-check --essential` on it, the two programs' interpreted runs: the
+  next window's, on the VM or the host.
+- **Proof (VM, arm64):** jrt's Go tests (jrt printed alone, TamaGo's go1.27.1): 171 of 184 pass and one skips, the 12 others
+  as at the base (the 11 that read the frozen JVM's testdata, `TestRuntimeErrorMessages`); the 13 `TestJB5*` pass, two new
+  (`TestJB5PoolTasks`, `TestJB5Sealed`). `TestProcessHandles` failed in one run of the branch and in one of ten at the base:
+  it reads a child's `/proc` command line before `sh -c "exec sleep 10"` has exec'd, a race of its own. `bin/j2g-unit`: 420
+  pass (408 before; `sealed` 9 and `fold-order` 3 new, `jb5` amended), its 2 failures and 2 skips the families that need
+  the platform's class files, as before. The JB5 programs grew: `JB5Lang` (`UNICODE_CASEFOLD_ORDER`, JDK 26's: the VM's JDK
+  25 cannot compile it) and `JB5Reflection` (`sealed()`: the VM's JDK 25 prints what its lines expect). On the host:
+  `bin/jrt-convert update` and `verify`, `bin/jrt manifest` on the frozen JVM (the same files), the programs' references
+  (`bin/java-check --record-ref --only`) and levels, `bin/jrt test`, `bin/j2g-unit`, the gate.
+- **Alternatives considered:** JBS51 converted on the host by javac on Arbace, as the first round proposed (the native read
+  needs no javac, queue 620's way: done on the VM); the interpreter's classes left unsealed (a program's own sealed class
+  would answer differently at the interp level than compiled); its permits resolved at definition (a later compilation's
+  class would be missing: by name at each call instead, as the JVM resolves the attribute); `getPermittedSubclasses` also
+  filtering non-direct subtypes as `Class.isDirectSubType` does (javac refuses such a clause: no forms have one); the pool's
+  members overridable through j2g's virtual dispatch (jdk26u's pool calls none of them on itself).
+- **Sources:** jdk26u at `baf63fbe42b8` (the VM's `.tmp/jdk26u/`): `java/lang/String.java` (`UNICODE_CASEFOLD_ORDER`,
+  `FoldCaseComparator`), `java/lang/Class.java` (`isSealed`, `getPermittedSubclasses`, `isDirectSubType`),
+  `java/util/concurrent/ForkJoinPool.java` (`newTaskFor`, `submitWithTimeout`, `TimeoutAction`,
+  `invokeAllUninterruptibly`), `java/util/concurrent/ForkJoinTask.java` (the adapters); JLS 8.1.1.2, 8.9; java.base's class
+  files of the platform pin (`jdk/platform/java.base.decls`: the `PermittedSubclasses` attributes).
+
+## 2026-12-08: JB5's own members (queue 622, VM)
+
+- **What:** JB5's own 22 members (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5's own"): 6 built in 621's second round, 12
+  now: `InvocationHandler.invokeDefault` (JBS52 (a)), `RecordComponent.getAnnotatedType` (JBS58 (a)), `URLClassLoader`'s
+  `findClass`, `definePackage(String, Manifest, URL)`, `getPermissions` and `ResourceBundle`'s 7 (JBS57, built now rather
+  than with JB3: the module overloads stay JB3's); the pool's factory family (4) left with JBS60. Nothing added to
+  `test/jrt/java-base-by-design.edn`. Program `test/java/jls/JB5Own.java`.
+- **How:** jrt's `InvocationHandler_InvokeDefault_O_Method_O1__O` (jdk26u's checks, `Proxy.findProxyInterfaceOrElseThrow`
+  ported), its body through the hook `jrt.DefaultMethodFor`, set by j2g's dyn forms (`dynDefaultMethod`: an interpreted
+  interface's default from `dynCfDefaults`, which dyncf's `setMethod` fills, else `dynIfaceDefaults`); the overlay
+  `URLClassLoader.java` and `ResourceBundle.java` (jdk26u's code, no bundle cache), read without javac on the tools' host
+  (`read-jdk --check --no-javac`); `TypeAnnotationData`/`TypeAnnotationSupport` for record components, wired by j2g's
+  `type-annotation-calls`; `ResourceBundle$Control` among j2g's class supers (an interpreted `Control` subclass); a
+  record's implicit fields carry their components' type annotations (`arbace.classes.analyze`); jrt's `definePackage`
+  stores a null seal base as nil. `bin/jrt manifest --api` regenerated the manifest and the reflect tables.
+- **Measured (VM, arm64):** java.base 16,864 to 16,876 of 17,546 members provided (96.2%), the classes in Go 16,876 of
+  16,932 (99.7%), by `bin/j2g --program` and `jrt.jrt-coverage` at the base (1a51a3228) and the branch. jrt's Go tests 172
+  of 185 (the 12 known failures, one skip); `bin/j2g-unit` 421 pass, the 2 platform failures and 2 skips as before;
+  `bin/java-check --essential` 428 of 428.
+- **Alternatives considered:** declaring `defineClass`/`definePackage` in `ClassLoader_I` (an interpreted subclass's
+  DynSub override takes `*URL` where jrt's takes `any`: super calls instead); a factory family that the pool never calls
+  (a stub that lies: JBS60); the bundle cache (no expiry or loader to key it in the Go build: none, and the program clears
+  the JDK's where its answer would depend on it).
+- **Sources:** jdk26u at `baf63fbe42b8`: `java/lang/reflect/InvocationHandler.java`, `Proxy.java`, `java/net/URLClassLoader.java`,
+  `java/util/ResourceBundle.java`, `sun/util/resources/Bundles.java`, `java/util/concurrent/ForkJoinPool.java`; JLS 8.10.3.

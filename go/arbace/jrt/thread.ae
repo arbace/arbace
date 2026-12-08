@@ -101,6 +101,8 @@ arbace_local.go): the box's vCPUs.\n"
     (Join__V [])
     (Join_J__V [^int64 millis])
     (Join_J_I__V [^int64 millis ^int32 nanos])
+    ;; JB5: checkAccess (final), so that the member table's entry calls it on any Thread
+    (CheckAccess__V [])
     (GetName__String ^{:tag (* String)} [])
     (SetName_String__V [^{:tag (* String)} name])
     (IsDaemon__Z ^bool [])
@@ -287,6 +289,8 @@ group for a virtual thread, else its group (JCS322 (a)).\n"
   (.-group t))
 (go/method GetThreadGroup__ThreadGroup ^{:tag (* ThreadGroup)} [^{:tag (* Thread)} t]
   (.Impl_GetThreadGroup__ThreadGroup t t))
+(go/method CheckAccess__V "CheckAccess__V is Thread.checkAccess (final; JB5): nothing, jdk26u's (no security manager).\n"
+  [^{:tag (* Thread)} t])
 
 (go/func Thread_ActiveCount__I
   "Thread_ActiveCount__I is Thread.activeCount(): the current thread's group's activeCount().\n" ^int32 []
@@ -750,6 +754,32 @@ interrupted before or during the sleep (the status cleared).\n"
     (panic (IllegalArgumentException_New_String (Str "nanosecond timeout value out of range"))))
   (sleepFor (durationOf millis nanos)))
 
+;; JB5: Thread.join(Duration) and Thread.sleep(Duration) once the duration is nanoseconds (j2g's support functions
+;; J2g_ThreadJoinDuration and J2g_ThreadSleepDuration convert it, java.time.Duration being translated)
+
+(go/method JoinNanos
+  "JoinNanos is Thread.join(Duration) of nanos, TimeUnit.NANOSECONDS.convert(duration) (saturated; jdk26u's):
+IllegalThreadStateException(\"Thread not started\") for a thread not started, true for one that ended, false for nanos
+<= 0, else join for at most nanos and whether it ended; InterruptedException as join's.\n"
+  ^bool [^{:tag (* Thread)} t ^int64 nanos]
+  (let [st (.Load (.-state t))]
+    (when (== st threadNew)
+      (panic (IllegalThreadStateException_New_String (Str "Thread not started"))))
+    (when (!= st threadAlive)
+      (return true))
+    (when (<= nanos 0)
+      (return false))
+    (.join t (conv time/Duration nanos))
+    (!= (.Load (.-state t)) threadAlive)))
+
+(go/func Thread_SleepNanos
+  "Thread_SleepNanos is Thread.sleep(Duration) of nanos, TimeUnit.NANOSECONDS.convert(duration) (saturated; jdk26u's):
+nothing for a negative duration, else sleepFor's.\n"
+  [^int64 nanos]
+  (when (< nanos 0)
+    (return))
+  (sleepFor (conv time/Duration nanos)))
+
 (go/const
   [^{:tag int32 :val 1 :doc "Thread_MIN_PRIORITY is Thread.MIN_PRIORITY.\n"} Thread_MIN_PRIORITY 1]
   [^{:tag int32 :val 5} Thread_NORM_PRIORITY 5]
@@ -908,7 +938,12 @@ factory and threads; Executors.newVirtualThreadPerTaskExecutor calls factory() o
     (Is_Thread_Builder [])
     (Factory__ThreadFactory ^ThreadFactory [])
     (Unstarted_Runnable__Thread ^Thread_I [^Runnable task])
-    (Start_Runnable__Thread ^Thread_I [^Runnable task])))
+    (Start_Runnable__Thread ^Thread_I [^Runnable task])
+    ;; JB5: Builder's own setters, which OfPlatform and OfVirtual narrow (their builders' bridges)
+    (Name_String__Thread_Builder ^Thread_Builder [^{:tag (* String)} name])
+    (Name_String_J__Thread_Builder ^Thread_Builder [^{:tag (* String)} prefix ^int64 start])
+    (InheritInheritableThreadLocals_Z__Thread_Builder ^Thread_Builder [^bool inherit])
+    (UncaughtExceptionHandler_Thread_UncaughtExceptionHandler__Thread_Builder ^Thread_Builder [^Thread_UncaughtExceptionHandler ueh])))
 
 (go/var Thread_Builder_class
   (Define (addr (lit ClassInfo :Name "java.lang.Thread$Builder" :Kind KindInterface
@@ -926,7 +961,10 @@ factory and threads; Executors.newVirtualThreadPerTaskExecutor calls factory() o
   (interface Thread_Builder
     (Is_Thread_Builder_OfVirtual [])
     (Name_String__Thread_Builder_OfVirtual ^Thread_Builder_OfVirtual [^{:tag (* String)} name])
-    (Name_String_J__Thread_Builder_OfVirtual ^Thread_Builder_OfVirtual [^{:tag (* String)} prefix ^int64 start])))
+    (Name_String_J__Thread_Builder_OfVirtual ^Thread_Builder_OfVirtual [^{:tag (* String)} prefix ^int64 start])
+    (InheritInheritableThreadLocals_Z__Thread_Builder_OfVirtual ^Thread_Builder_OfVirtual [^bool inherit])
+    (UncaughtExceptionHandler_Thread_UncaughtExceptionHandler__Thread_Builder_OfVirtual
+      ^Thread_Builder_OfVirtual [^Thread_UncaughtExceptionHandler ueh])))
 
 (go/var Thread_Builder_OfVirtual_class
   (Define (addr (lit ClassInfo :Name "java.lang.Thread$Builder$OfVirtual" :Kind KindInterface
@@ -935,11 +973,14 @@ factory and threads; Executors.newVirtualThreadPerTaskExecutor calls factory() o
                      :Simple "OfVirtual" :Go "arbace/jrt.Thread_Builder_OfVirtual"))))
 
 (go/type virtualBuilder
-  "virtualBuilder is the builder of Thread.ofVirtual(): a name or a counted name prefix.\n"
+  "virtualBuilder is the builder of Thread.ofVirtual(): a name or a counted name prefix, whether the inheritable
+thread locals are not inherited and the uncaught-exception handler (JB5).\n"
   (struct Object
           ^{:tag (* String)} name
           ^bool counted
-          ^{:tag (* atomic/Int64)} next))
+          ^{:tag (* atomic/Int64)} next
+          ^bool noInherit
+          ^Thread_UncaughtExceptionHandler ueh))
 
 (go/var virtualBuilder_class
   (Define (addr (lit ClassInfo :Name "java.lang.ThreadBuilders$VirtualThreadBuilder" :Kind KindClass
@@ -972,11 +1013,44 @@ factory and threads; Executors.newVirtualThreadPerTaskExecutor calls factory() o
     (return (Concat (.-name b) (StrOfLong (- (.Add (.-next b) 1) 1)))))
   (.-name b))
 
+(go/method InheritInheritableThreadLocals_Z__Thread_Builder_OfVirtual
+  "InheritInheritableThreadLocals_Z__Thread_Builder_OfVirtual is OfVirtual.inheritInheritableThreadLocals (JB5):
+false starts the builder's threads without the inheritable thread locals' values (Thread's noInherit).\n"
+  ^Thread_Builder_OfVirtual [^{:tag (* virtualBuilder)} b ^bool inherit]
+  (set! (.-noInherit b) (not inherit))
+  b)
+
+(go/method UncaughtExceptionHandler_Thread_UncaughtExceptionHandler__Thread_Builder_OfVirtual
+  "UncaughtExceptionHandler_Thread_UncaughtExceptionHandler__Thread_Builder_OfVirtual is
+OfVirtual.uncaughtExceptionHandler (JB5): the handler of the builder's threads; NullPointerException for null.\n"
+  ^Thread_Builder_OfVirtual [^{:tag (* virtualBuilder)} b ^Thread_UncaughtExceptionHandler ueh]
+  (set! (.-ueh b) (nnIface ueh))
+  b)
+
+(go/method Name_String__Thread_Builder ^Thread_Builder [^{:tag (* virtualBuilder)} b ^{:tag (* String)} name]
+  (.Name_String__Thread_Builder_OfVirtual b name))
+(go/method Name_String_J__Thread_Builder ^Thread_Builder [^{:tag (* virtualBuilder)} b ^{:tag (* String)} prefix ^int64 start]
+  (.Name_String_J__Thread_Builder_OfVirtual b prefix start))
+(go/method InheritInheritableThreadLocals_Z__Thread_Builder ^Thread_Builder [^{:tag (* virtualBuilder)} b ^bool inherit]
+  (.InheritInheritableThreadLocals_Z__Thread_Builder_OfVirtual b inherit))
+(go/method UncaughtExceptionHandler_Thread_UncaughtExceptionHandler__Thread_Builder ^Thread_Builder
+  [^{:tag (* virtualBuilder)} b ^Thread_UncaughtExceptionHandler ueh]
+  (.UncaughtExceptionHandler_Thread_UncaughtExceptionHandler__Thread_Builder_OfVirtual b ueh))
+
+(go/method newThread "newThread is VirtualThreadBuilder.unstarted's thread: newVirtualThread's, then the builder's
+inheritance and handler (JB5).\n"
+  ^{:tag (* Thread)} [^{:tag (* virtualBuilder)} b ^Runnable task]
+  (let [t (newVirtualThread (.nextName b) (nnIface task))]
+    (set! (.-noInherit t) (.-noInherit b))
+    (when (!= (.-ueh b) nil)
+      (.SetUncaughtExceptionHandler_Thread_UncaughtExceptionHandler__V t (.-ueh b)))
+    t))
+
 (go/method Unstarted_Runnable__Thread ^Thread_I [^{:tag (* virtualBuilder)} b ^Runnable task]
-  (newVirtualThread (.nextName b) (nnIface task)))
+  (.newThread b task))
 
 (go/method Start_Runnable__Thread ^Thread_I [^{:tag (* virtualBuilder)} b ^Runnable task]
-  (let [t (newVirtualThread (.nextName b) (nnIface task))]
+  (let [t (.newThread b task)]
     (.Start__V t)
     t))
 
@@ -991,7 +1065,8 @@ factory and threads; Executors.newVirtualThreadPerTaskExecutor calls factory() o
     t))
 
 (go/method Factory__ThreadFactory ^ThreadFactory [^{:tag (* virtualBuilder)} b]
-  (let [f (addr (lit virtualBuilder :name (.-name b) :counted (.-counted b) :next (.-next b)))]
+  (let [f (addr (lit virtualBuilder :name (.-name b) :counted (.-counted b) :next (.-next b)
+                     :noInherit (.-noInherit b) :ueh (.-ueh b)))]
     (addr (lit virtualFactory :b f))))
 
 (go/method Is_Thread_Builder_OfVirtual [^{:tag (* virtualBuilder)} b])
@@ -1011,7 +1086,7 @@ factory and threads; Executors.newVirtualThreadPerTaskExecutor calls factory() o
                      :Go "arbace/jrt.virtualFactory"))))
 
 (go/method NewThread_Runnable__Thread ^Thread_I [^{:tag (* virtualFactory)} f ^Runnable task]
-  (newVirtualThread (.nextName (.-b f)) (nnIface task)))
+  (.newThread (.-b f) task))
 (go/method Is_ThreadFactory [^{:tag (* virtualFactory)} f])
 (go/method Ref ^any [^{:tag (* virtualFactory)} t] (when (== t nil) (return nil)) t)
 (go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* virtualFactory)} t] virtualFactory_class)
@@ -1143,6 +1218,16 @@ current thread's), then the daemon status, the priority and the handler when set
     (when (!= (.-ueh b) nil)
       (.SetUncaughtExceptionHandler_Thread_UncaughtExceptionHandler__V t (.-ueh b)))
     t))
+
+(go/method Name_String__Thread_Builder ^Thread_Builder [^{:tag (* platformBuilder)} b ^{:tag (* String)} name]
+  (.Name_String__Thread_Builder_OfPlatform b name))
+(go/method Name_String_J__Thread_Builder ^Thread_Builder [^{:tag (* platformBuilder)} b ^{:tag (* String)} prefix ^int64 start]
+  (.Name_String_J__Thread_Builder_OfPlatform b prefix start))
+(go/method InheritInheritableThreadLocals_Z__Thread_Builder ^Thread_Builder [^{:tag (* platformBuilder)} b ^bool inherit]
+  (.InheritInheritableThreadLocals_Z__Thread_Builder_OfPlatform b inherit))
+(go/method UncaughtExceptionHandler_Thread_UncaughtExceptionHandler__Thread_Builder ^Thread_Builder
+  [^{:tag (* platformBuilder)} b ^Thread_UncaughtExceptionHandler ueh]
+  (.UncaughtExceptionHandler_Thread_UncaughtExceptionHandler__Thread_Builder_OfPlatform b ueh))
 
 (go/method Unstarted_Runnable__Thread ^Thread_I [^{:tag (* platformBuilder)} b ^Runnable task]
   (.newThread b task))

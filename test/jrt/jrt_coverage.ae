@@ -32,6 +32,8 @@
     :cut           a member of a cut class (named, throws)
     :absent        not in the build (a class's member jrt does not implement, or of an absent
                    class)
+    :by-design     not provided, by design (JBS2 (a), doc/go/JAVA-BASE-SURVEY.md): a member
+                   test/jrt/java-base-by-design.edn lists, with its reason; counted apart
 
   Arbace's use of the API is read from doc/go/java-surface.edn (bin/java-surface): the members
   the runtime and the namespaces loaded at a REPL's start reference (groups :runtime and :repl).
@@ -211,6 +213,19 @@
              (str/replace rel #"\.java$" "")))
       #{})))
 
+(defn by-design-members
+  "The members test/jrt/java-base-by-design.edn records as not provided by design (JBS2 (a), JB5): {[internal kind name
+  desc] gap} of its :members, {class [[kind name desc gap throws] ...]}; none when the file does not exist."
+  [f]
+  (if (.exists (io/file f))
+    (let [{:keys [gaps members]} (read-string (slurp f))]
+      (into {} (for [[c ms] members
+                     [kind name desc gap] ms]
+                 (do (when-not (contains? gaps gap)
+                       (throw (ex-info (str f ": " c "." name ": no gap " gap) {})))
+                     [[(str/replace c "." "/") kind name desc] gap]))))
+    {}))
+
 (defn go-build
   "What the Go build provides, from j2g's output directory j2g-out, jrt's forms jrt-dir and
   bin/jrt-convert's sources.txt."
@@ -252,6 +267,8 @@
      :prog-funcs (:funcs prog-scan)
      :prog-vars (set/union (:vars prog-scan) (:consts prog-scan))
      :tables (table-members (str prog "/jrt") var->class)
+     ;; JBS2 (a): the members not provided by design, #{[internal kind name desc]} (test/jrt/java-base-by-design.edn)
+     :by-design (by-design-members (str jrt-dir "/../../../test/jrt/java-base-by-design.edn"))
      :report-counts (select-keys report [:classes :reached :world :methods-with-missing-parts])}))
 
 ;; ---------------------------------------------------------------------------------------
@@ -296,10 +313,21 @@
       :field (when static? (contains? (:prog-vars b) (nm/static-field-name g name))))))
 
 (def ^:private object-members
-  "Object's members jrt implements (J2G-SPEC §5.8; finalize is not used, V8)."
-  #{"<init>" "getClass" "hashCode" "equals" "clone" "toString" "notify" "notifyAll" "wait"})
+  "Object's members jrt implements (J2G-SPEC §5.8), finalize too: j2g's (JMS1 (a), java-misc-1124: J2g_Finalize, Object's
+  table's entry; this list had it out since V8, JB5)."
+  #{"<init>" "getClass" "hashCode" "equals" "clone" "toString" "notify" "notifyAll" "wait" "finalize"})
 
-(defn member-status [b n cstatus [kind name desc :as m] static?]
+(declare provided member-status*)
+
+(defn member-status
+  "A member's status: :by-design for one the by-design file lists (JBS2 (a): whatever Go has for it, a name that fails as
+  the JDK documents or none; by-design-status says which), else member-status*'s."
+  [b n cstatus [kind name desc :as m] static?]
+  (if (contains? (:by-design b) [n kind name desc])
+    :by-design
+    (member-status* b n cstatus m static?)))
+
+(defn member-status* [b n cstatus [kind name desc :as m] static?]
   (let [k [kind name desc]
         mk [n name desc]]
     (case cstatus
@@ -327,14 +355,18 @@
   [api b]
   (into (sorted-map)
         (for [[p classes] api]
-          [p (vec (for [{:keys [name internal kind members]} classes
-                        :let [c (Class/forName name false nil)
-                              cs (class-status b internal)
-                              statics (set (concat
-                                             (for [^Method m (.getDeclaredMethods c) :when (Modifier/isStatic (.getModifiers m))]
-                                               [:method (.getName m) (mdesc (.getParameterTypes m) (.getReturnType m))])
-                                             (for [^Field f (.getDeclaredFields c) :when (Modifier/isStatic (.getModifiers f))]
-                                               [:field (.getName f) (.descriptorString (.getType f))])))]]
+          [p (vec (for [{:keys [name internal kind members] :as cl} classes
+                        :let [cs (class-status b internal)
+                              ;; the static members: from the API's data when it gives them (bin/jrt-coverage --api,
+                              ;; test/jrt/jb0/api_edn.py: the class files' flags, JB5), else by reflection
+                              statics (if (contains? cl :statics)
+                                        (set (:statics cl))
+                                        (let [c (Class/forName name false nil)]
+                                          (set (concat
+                                                 (for [^Method m (.getDeclaredMethods c) :when (Modifier/isStatic (.getModifiers m))]
+                                                   [:method (.getName m) (mdesc (.getParameterTypes m) (.getReturnType m))])
+                                                 (for [^Field f (.getDeclaredFields c) :when (Modifier/isStatic (.getModifiers f))]
+                                                   [:field (.getName f) (.descriptorString (.getType f))])))))]]
                     {:name name :kind kind :status cs
                      :overlay (and (= cs :translated)
                                    (contains? (:overlay b) (first (str/split internal #"\$"))))
@@ -342,6 +374,8 @@
                                          :let [static? (contains? statics [kind mname desc])
                                                st (member-status b internal cs m static?)]]
                                      (cond-> {:kind kind :name mname :desc desc :status st}
+                                       ;; a by-design member's status without the file (a name in Go that fails, or none)
+                                       (= st :by-design) (assoc :in-go (member-status* b internal cs m static?))
                                        abstract (assoc :abstract true)
                                        static? (assoc :static true)
                                        ;; the cross-check: j2g's Go name exists exactly when the
@@ -373,7 +407,7 @@
 ;; ---------------------------------------------------------------------------------------
 ;; counting
 
-(def member-statuses [:translated :partial :hand-written :stub :outside-type :cut :absent])
+(def member-statuses [:translated :partial :hand-written :stub :outside-type :cut :absent :by-design])
 (def class-statuses [:translated :declared :hand-written :cut :absent])
 (def provided #{:translated :partial :hand-written})
 
@@ -394,7 +428,8 @@
      :in-go (let [cs (filter #(#{:translated :declared :hand-written} (:status %)) classes)
                   ims (mapcat :members cs)]
               {:classes (count cs) :members (count ims)
-               :provided (count (filter #(provided (:status %)) ims))})}))
+               :provided (count (filter #(provided (:status %)) ims))
+               :by-design (count (filter #(= :by-design (:status %)) ims))})}))
 
 (defn- top-package
   "The family a package is counted in for the headline table."
@@ -418,7 +453,7 @@
                           member-rows)
         mismatch (for [[c m] member-rows
                        :when (contains? m :go-defined)
-                       :let [in-go (#{:translated :partial :stub} (:status m))
+                       :let [in-go (#{:translated :partial :stub} (or (:in-go m) (:status m)))
                              gd (:go-defined m)]
                        :when (and (some? gd) (not= (boolean in-go) gd))]
                    [(:name c) (:name m) (:desc m) (:status m)])]
@@ -457,12 +492,12 @@
          (fmt (:members s))
          (fmt (:provided s)) (pct (:provided s) (:members s))
          (fmt (:translated ms)) (fmt (:partial ms)) (fmt (:hand-written ms))
-         (fmt (:stub ms)) (fmt (:outside-type ms)) (fmt (+ (:cut ms) (:absent ms))))))
+         (fmt (:stub ms)) (fmt (:outside-type ms)) (fmt (+ (:cut ms) (:absent ms))) (fmt (:by-design ms)))))
 
 (def ^:private summary-head
   (str (row "" "classes" "in Go" "cut" "members" "provided" "%" "translated" "partial"
-            "hand-written" "stub" "outside type" "cut or absent") "\n"
-       "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"))
+            "hand-written" "stub" "outside type" "cut or absent" "by design") "\n"
+       "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"))
 
 (defn summary
   "Markdown tables of the result r."
@@ -479,7 +514,8 @@
     (p (summary-row "**java.base**" (:total r)))
     (let [g (:in-go (:total r))]
       (p "\nThe " (fmt (:classes g)) " classes in Go have " (fmt (:members g)) " API members, of which "
-         (fmt (:provided g)) " (" (pct (:provided g) (:members g)) ") are provided."))
+         (fmt (:provided g)) " (" (pct (:provided g) (:members g)) ") are provided and "
+         (fmt (:by-design g)) " are not by design (test/jrt/java-base-by-design.edn)."))
     (p "\nOf the translated classes, " (count (:overlay-classes r)) " are jrt's own Java (overlay/, "
        "bin/jrt-convert's KIND overlay), not jdk26u's: "
        (str/join ", " (for [[c m pv] (:overlay-classes r)] (str "`" c "` " pv "/" m))) ".")
@@ -498,10 +534,10 @@
       (p (summary-row (str "`" pk "`") s)))
     (let [u (:used r) ms (:members-by-status u)]
       (p "\n## Arbace's use (java-surface.edn: the runtime and the REPL's namespaces)\n")
-      (p (row "members used" "translated" "partial" "hand-written" "stub" "outside type" "cut" "absent"))
-      (p "|---:|---:|---:|---:|---:|---:|---:|---:|")
+      (p (row "members used" "translated" "partial" "hand-written" "stub" "outside type" "cut" "absent" "by design"))
+      (p "|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
       (p (row (fmt (:members u)) (fmt (:translated ms)) (fmt (:partial ms)) (fmt (:hand-written ms))
-              (fmt (:stub ms)) (fmt (:outside-type ms)) (fmt (:cut ms)) (fmt (:absent ms))))
+              (fmt (:stub ms)) (fmt (:outside-type ms)) (fmt (:cut ms)) (fmt (:absent ms)) (fmt (:by-design ms))))
       (p "\nUsed and not provided:\n")
       (doseq [[c m st] (:not-provided u)]
         (p "- `" c "." m "` " (name st))))
@@ -521,12 +557,17 @@
 (defn run
   "Measures and writes out-edn (the result), details-edn (every class and member) and
   summary-md. Returns the result."
-  [root j2g-out sources-txt surface-file out-edn details-edn summary-md]
-  (let [a (api)
+  ([root j2g-out sources-txt surface-file out-edn details-edn summary-md]
+   (run root j2g-out sources-txt surface-file out-edn details-edn summary-md nil))
+  ([root j2g-out sources-txt surface-file out-edn details-edn summary-md api-file]
+  (let [;; the API: by reflection on the running JDK, or (bin/jrt-coverage --api FILE, JB5) as data,
+        ;; test/jrt/jb0/api_edn.py's {:jdk :api} from the class files, measured on the tools' host
+        af (when api-file (read-string (slurp api-file)))
+        a (if af (into (sorted-map) (:api af)) (api))
         b (go-build j2g-out (str root "/go/arbace/jrt") sources-txt)
         cov (measure a b)
         used (used-members (read-string (slurp surface-file)))
-        r (result cov used)
+        r (cond-> (result cov used) af (assoc :jdk (:jdk af)))
         header ";; Generated by bin/jrt-coverage; do not edit. Read with arbace.core/read.\n"]
     ;; one map; its tables (:families, :packages, :classes) last, an entry per line
     (io/make-parents out-edn)
@@ -535,7 +576,8 @@
                             (binding [*print-length* nil *print-level* nil]
                               (pp/pprint (assoc (apply dissoc r tables)
                                                 :class-columns [:status :members :translated :partial
-                                                                :hand-written :stub :outside-type :cut :absent])))))]
+                                                                :hand-written :stub :outside-type :cut :absent
+                                                                :by-design])))))]
       (spit out-edn
             (str header
                  (subs head 0 (dec (count head)))
@@ -550,6 +592,7 @@
                        [p (vec (for [c cs]
                                  [(:name c) (:status c)
                                   (vec (for [m (:members c)]
-                                         [(:kind m) (:name m) (:desc m) (:status m)]))]))])))
+                                         (cond-> [(:kind m) (:name m) (:desc m) (:status m)]
+                                           (:in-go m) (conj (:in-go m)))))]))])))
     (spit summary-md (summary r))
-    r))
+    r)))

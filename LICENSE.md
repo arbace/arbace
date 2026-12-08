@@ -805,13 +805,15 @@ covers what.
   `arrangeTimeout` of `overlay/jdk/variants/CompletableFuture.ae`, `doInvokeAny` of
   `overlay/jdk/java.base/jdk/internal/jrt/ForkJoinPools.java`, and the default methods of
   `Future` in `go/arbace/jrt/executor.ae` (`Future_ResultNow__O`, `Future_ExceptionNow__Throwable`,
-  `Future_State__Future_State`) follow the code of https://github.com/openjdk/jdk26u at `baf63fb`
+  `Future_State__Future_State`), and `ForkJoinPool`'s `InvokeAllUninterruptibly` and `SubmitWithTimeout`'s timeout
+  action in `go/arbace/jrt/forkjoin.ae` (JBS55 (a), doc/go/JAVA-BASE-SURVEY.md, "As built: JB5") follow the code of
+  https://github.com/openjdk/jdk26u at `baf63fb`
   (`src/java.base/share/classes/java/util/concurrent/ThreadPerTaskExecutor.java`,
-  `Executors.java`, `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java`):
+  `Executors.java`, `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java`, `ForkJoinPool.java`):
   Copyright (c) Oracle and/or
   its affiliates, under the GNU General Public License version 2 with the Classpath Exception
   (text below); recorded as ports to be safe, by the rule of B7. `Executors.java`,
-  `CompletableFuture.java`, `AbstractExecutorService.java` and `Future.java` also carry the notice
+  `CompletableFuture.java`, `AbstractExecutorService.java`, `Future.java` and `ForkJoinPool.java` also carry the notice
   of their original version: "Written by Doug Lea with assistance from members of JCP JSR-166
   Expert Group and released to the public domain, as explained at
   http://creativecommons.org/publicdomain/zero/1.0/". The rest of the concurrency
@@ -1122,6 +1124,15 @@ covers what.
   records and `go/arbace/jrt/classdata.ae`'s natives are Arbace's own, under the Eclipse Public License 1.0. F13's
   overlays `LockInfo.java`, `MonitorInfo.java`, `MemoryUsage.java`, `javax/management/ObjectName.java` and
   `openmbean/CompositeData.java` are removed (jdk26u's in their place).
+- JB5's own members (queue 622, doc/go/JAVA-BASE-SURVEY.md, "As built: JB5's own"; recorded by the rule of B7):
+  `overlay/jdk/java.base/java/net/URLClassLoader.java`'s `findClass`, `getAndVerifyPackage`, `defineClass(String, URL)`,
+  `definePackage(String, Manifest, URL)`, `isSealed` and `getPermissions`, and `go/arbace/jrt/reflect.ae`'s
+  `InvocationHandler_InvokeDefault_O_Method_O1__O` and `findProxyInterface` follow the code of
+  https://github.com/openjdk/jdk26u at `baf63fb` (`src/java.base/share/classes/java/net/URLClassLoader.java`,
+  `java/lang/reflect/InvocationHandler.java`, `java/lang/reflect/Proxy.java`'s `findProxyInterfaceOrElseThrow`): Copyright
+  (c) Oracle and/or its affiliates, under the GNU General Public License version 2 with the Classpath Exception (text
+  below); the rest of those files, `arbace/j2g/dyn.ae`'s `dynDefaultMethod` and the tests are Arbace's own.
+  (`ResourceBundle.java`'s new parts are covered with it above, by its header.)
 - java.lang.invoke (F15, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F15 (java.lang.invoke)"; recorded by the rule of
   B7): the derived overlays `overlay/jdk/java.base/java/lang/invoke/{MethodType,MethodTypeForm,LambdaMetafactory}.java` and
   `sun/invoke/util/VerifyAccess.java` are jdk26u's files of the same paths (https://github.com/openjdk/jdk26u at `baf63fb`,

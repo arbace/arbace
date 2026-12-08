@@ -302,6 +302,49 @@ library).\n"
   [^{:tag (* Runtime)} r ^{:tag (* String)} libname]
   (loadLibrary0 libname))
 
+;; JB5: System.load, Runtime.load and System.mapLibraryName; Runtime.runFinalization
+
+(go/func load0
+  "load0 is jdk26u's Runtime.load0(fromClass, filename) where no library loads (jrt has no JNI): NullPointerException
+for null, UnsatisfiedLinkError(\"Expecting an absolute path of the library: \" + filename) for a relative path (File's
+isAbsolute: a leading /), else ClassLoader.loadLibrary's UnsatisfiedLinkError(\"Can't load library: \" + file), the
+path as File normalizes it (repeated separators one, no trailing one): the JDK's answer for a file that does not
+exist; for one that does, where the JDK loads it, jrt fails the same way (doc/go/JAVA-BASE-SURVEY.md, §5.7, native
+libraries by design).\n"
+  [^{:tag (* String)} filename]
+  (let [name (.String (NN filename))]
+    (when (not (strings/HasPrefix name "/"))
+      (panic (UnsatisfiedLinkError_New_String (Str (+ "Expecting an absolute path of the library: " name)))))
+    (let [b (lit strings/Builder)]
+      (range [i r name]
+        (when (not (and (== r \/) (> i 0) (== (aget name (- i 1)) \/)))
+          (.WriteRune (addr b) r)))
+      (let [p (.String (addr b))]
+        (when (and (> (len p) 1) (strings/HasSuffix p "/"))
+          (set! p (subslice p 0 (- (len p) 1))))
+        (panic (UnsatisfiedLinkError_New_String (Str (+ "Can't load library: " p))))))))
+
+(go/func System_Load_String__V "System_Load_String__V is System.load: load0's UnsatisfiedLinkError.\n"
+  [^{:tag (* String)} filename]
+  (load0 filename))
+
+(go/method Load_String__V "Load_String__V is Runtime.load: load0's UnsatisfiedLinkError.\n"
+  [^{:tag (* Runtime)} r ^{:tag (* String)} filename]
+  (load0 filename))
+
+(go/func System_MapLibraryName_String__String
+  "System_MapLibraryName_String__String is System.mapLibraryName on Linux: \"lib\" + libname + \".so\" (the JVM's
+JNI_LIB_PREFIX and JNI_LIB_SUFFIX); NullPointerException for null, IllegalArgumentException \"name too long\" past 240
+characters (jdk26u's System.c).\n"
+  ^{:tag (* String)} [^{:tag (* String)} libname]
+  (when (> (.Length__I (NN libname)) 240)
+    (panic (IllegalArgumentException_New_String (Str "name too long"))))
+  (Str (+ "lib" (.String libname) ".so")))
+
+(go/method RunFinalization__V "RunFinalization__V is Runtime.runFinalization: System.runFinalization's.\n"
+  [^{:tag (* Runtime)} r]
+  (runFinalization))
+
 (go/method Ref ^any [^{:tag (* Runtime)} t] (when (== t nil) (return nil)) t)
 (go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Runtime)} t] Runtime_class)
 (go/method Clone__O ^any [^{:tag (* Runtime)} t] (panic (CloneNotSupported t)))
