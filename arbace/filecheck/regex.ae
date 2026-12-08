@@ -604,9 +604,34 @@
               (recur (.nextSetBit aft (int nx))))
             :else (recur (.nextSetBit aft (int nx)))))))))
 
-;; A lazy DFA over step for one (startst, stopst): its interned state sets and memoized transitions.
+;; A lazy DFA over step for one (startst, stopst): its interned state sets and memoized transitions; first: the chars
+;; that take the fresh set elsewhere (fresh-first), or nil.
 (deftype Dfa [^Re g ^long startst ^long stopst ^HashMap ids ^ArrayList sets ^ArrayList chf ^ArrayList chs
-              ^ArrayList flg ^long fresh ^long empty])
+              ^ArrayList flg ^long fresh ^long empty first])
+
+(defn- fresh-first
+  "The chars that a state of the fresh set (the start state's closure) takes, as a String of at most 4, or nil when fresh
+  holds an anchor or word boundary (a flag step could move it), the stop state, OANY or more chars. Any other char
+  steps fresh to fresh (no state takes it, and fresh is closed), and so do the flag steps, so while fast's set is fresh
+  it may pass over the chars outside these unread: its state and coldp are what reading them would make."
+  [^Re g ^BitSet fresh ^long startst ^long stopst]
+  (when-not (.get fresh (int stopst))
+    (let [^longs strip (.-strip g) ^objects sets (.-sets g) sb (StringBuilder.)]
+      (loop [x (.nextSetBit fresh (int startst))]
+        (if (or (< x 0) (>= x stopst))
+          (.toString sb)
+          (let [s (aget strip x) op (OP s)]
+            (cond
+              (== op OCHAR) (let [c (char (OPND s))]
+                              (when (neg? (.indexOf sb (str c))) (.append sb c))
+                              (when (<= (.length sb) 4) (recur (.nextSetBit fresh (int (inc x))))))
+              (== op OANYOF) (let [^longs cs (aget sets (OPND s))]
+                               (when (<= (+ (.length sb) (nch cs)) 4)
+                                 (dotimes [c 256]
+                                   (when (and (ch-in? cs c) (neg? (.indexOf sb (str (char c))))) (.append sb (char c))))
+                                 (recur (.nextSetBit fresh (int (inc x))))))
+              (or (== op OANY) (== op OBOL) (== op OEOL) (== op OBOW) (== op OEOW)) nil
+              :else (recur (.nextSetBit fresh (int (inc x)))))))))))
 
 (defn- intern-set ^long [^Dfa d ^BitSet b]
   (let [^HashMap ids (.-ids d)]
@@ -623,12 +648,13 @@
 (defn- dfa ^Dfa [^Re g ^long startst ^long stopst]
   (let [k (+ (* startst 1000003) stopst) ^HashMap dfas (.-dfas g)]
     (or (.get dfas k)
-        (let [d0 (Dfa. g startst stopst (HashMap.) (ArrayList.) (ArrayList.) (ArrayList.) (ArrayList.) 0 0)
+        (let [d0 (Dfa. g startst stopst (HashMap.) (ArrayList.) (ArrayList.) (ArrayList.) (ArrayList.) 0 0 nil)
               b (doto (BitSet.) (.set (int startst)))
               b (step! g startst stopst b NOTHING b)
               fresh (intern-set d0 b)
               empty (intern-set d0 (BitSet.))
-              d (Dfa. g startst stopst (.-ids d0) (.-sets d0) (.-chf d0) (.-chs d0) (.-flg d0) fresh empty)]
+              d (Dfa. g startst stopst (.-ids d0) (.-sets d0) (.-chf d0) (.-chs d0) (.-flg d0) fresh empty
+                      (fresh-first g b startst stopst))]
           (.put dfas k d)
           d))))
 
@@ -680,16 +706,27 @@
 (defn- at ^long [^M m ^long p] (if (== p (.-endp m)) OUT (int (.charAt ^String (.-s m) (int p)))))
 (defn- before ^long [^M m ^long p] (if (== p (.-beginp m)) OUT (int (.charAt ^String (.-s m) (int (dec p))))))
 
+(defn- next-first
+  "The first position in [p, stop) whose char is one of first's, or stop."
+  ^long [^String s ^String first ^long p ^long stop]
+  (loop [k 0 best stop]
+    (if (== k (.length first))
+      best
+      (let [i (long (.indexOf s (int (.charAt first k)) (int p) (int best)))]
+        (recur (inc k) (if (neg? i) best i))))))
+
 (defn- fast ^long [^M m ^long start ^long stop ^long startst ^long stopst]
-  (let [^Re g (.-g m) d (dfa g startst stopst) fresh (.-fresh d)]
+  (let [^Re g (.-g m) d (dfa g startst stopst) fresh (.-fresh d) ^String first (.-first d) ^String s (.-s m)]
     (loop [p start c (before m start) st fresh coldp -1]
-      (let [lastc c c (at m p)
-            coldp (if (== st fresh) p coldp)
-            st (flag-step d st (flag-code g lastc c))]
-        (if (or (has? d st stopst) (== p stop))
-          (do (aset ^longs (.-regs m) 0 coldp)
-              (if (has? d st stopst) (inc p) -1))
-          (recur (inc p) c (char-step d st c true) coldp))))))
+      (if (and first (== st fresh) (< p stop) (neg? (.indexOf first (int (.charAt s (int p))))))
+        (let [q (next-first s first p stop)] (recur q (before m q) st coldp))   ;; fresh-first: fresh stays fresh
+        (let [lastc c c (at m p)
+              coldp (if (== st fresh) p coldp)
+              st (flag-step d st (flag-code g lastc c))]
+          (if (or (has? d st stopst) (== p stop))
+            (do (aset ^longs (.-regs m) 0 coldp)
+                (if (has? d st stopst) (inc p) -1))
+            (recur (inc p) c (char-step d st c true) coldp)))))))
 
 (defn- slow ^long [^M m ^long start ^long stop ^long startst ^long stopst]
   (let [^Re g (.-g m) ^longs strip (.-strip g) ^String s (.-s m)
