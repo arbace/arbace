@@ -337,6 +337,101 @@ After merging mlir2-1208 546ba85e5 (D5, the records after M2 and N6; 546bb3fa5):
 | attrs | equals the record (26,560 symbols), controls hold | 15:30:58-15:31:27 |
 | `oracle selftest` (SELF-TEST) | the stub's timeout `timeout`; G's judge 7,523 pass; canonical judge 7,499 pass (413 both reject, all at the same line:col), 24 expected-error, 0 not-read (7,086 printed); the 26 controls of both judges behave; 8 min, peak 1.7 GB | 15:31:31-15:39:30 |
 
+## P4 (the coordinator's message of 2026-12-08: the user's oracle record; on mlir2-1208 a734cb112)
+
+The record: Homebrew's mlir-opt 23.1.7 (the pin is 23.1.5) on Darwin 25.6.0 arm64, bundle v2 (`f17ae327`), 7,523 cases,
+2026-12-08T18:01:35Z-18:04:55Z, `.tmp/mlir-oracle-out/mlir-oracle-results.tar.xz` (SHA-256 `13995614...`, 9,351,640 B; read in
+place, its location 633-G1's); `oracle pack` here gave v2 `f17ae327`, `oracle ingest` the pin mlir2-1208 a734cb112 commits.
+
+### The first judging, and what it showed
+
+At c80d119b1: the generic judge (G's) 3,433 pass, 2,456 fail, 1,634 expected-error, its `_check/same-cfg` failing; the canonical
+judge (P3's) 5,739 pass, 152 fail, 1,632 expected-error. The generic judge compared G's read-level print
+(`arbace.repr.mlir.print/section-text`, which keeps the source's spellings so that the read level round-trips) with mlir-opt's
+`--mlir-print-op-generic`, modulo an alpha-renaming and the implicit module. Its 2,456 failures were mostly AsmPrinter's own
+choices that G's print does not make: the aliases mlir-opt hoists (`#map = ...`), the entry block's label it leaves out
+(printRegion's `shouldAlwaysPrintBlockHeader`), the blank line before `{-#`, the `// pred:` comments, APFloat's spellings
+(`1.000000e+00` for `1.0`), one result group per op (`%0:4` for `%a, %b, %c, %d`). A prototype of the normalisations the
+coordinator named (aliases expanded in both texts, blank lines dropped, an entry label without arguments dropped, each licensed
+by AsmPrinter.cpp) passed 903 of the 2,456 and left 1,553, most of them floats (about 400), comments and groups, each needing a
+normalisation that reaches past layout into values. ML7's generic print (the port of AsmPrinter.cpp's printGenericOp, P1-P3)
+equalled mlir-opt's byte for byte on 1,858 of the 2,456 with none. DECISION 633-P9.
+
+The second finding was the registry: 110 or so failures in both judges were test-dialect ops (IR/attribute.mlir, IR/traits.mlir,
+test.constant, test.producing_br, test.custom_result_name, test.polyfor, ...) that ML7 printed as registered (properties
+`<{...}>`, custom forms, getAsmResultNames' names) and Homebrew's mlir-opt, which has no mlir/test/lib, as unregistered
+(`{...}`, generic, `%0:4`); 16 sections with custom-form transform test ops (`transform.test_consume_operand`, the census's
+misses, L7's "stock-unknown-custom") were not read here and rejected there. DECISION 633-P10.
+
+### The judges after P4
+
+- `oracle judge` (generic, `arbace/mlir/oracle.ae`): ML7's generic print (`arbace.mlir.oracle-canonical/our-print` with
+  `generic?`) against `g.out`, byte for byte, with the canonical judge's verdicts (`oracle-canonical/judge-case`). G's
+  `rename`, `unwrap` and `normal` are gone (in git); its self-test stub is the canonical one's, which now writes both modes'
+  outputs (ML7's own prints); `synthetic-rename` and `wrap-module` stay for the bytecode self-test (L's prep).
+- Both judges read and print with the oracle's registry: `asm/*stock*` (asm.ae, D's file, announced; default false, nothing
+  else changes): `op-def` and the new `op-entry` (the registry's `.get`) return nil for an op of the test dialect or of a
+  `Test*.td` file; op-parser, op-printer, resolve-op-name, default-dialect-of and asmprinter's hooks go through them;
+  `unknown-op!` rejects such an op's custom form (`custom op 'X' is unknown`; the test dialect's `Dialect `test' not found`).
+- mlir-opt's diagnostics name the case by the Mac's absolute path: `first-error` (both judges, and L's bytecode judge through
+  `arbace.mlir.oracle/first-error`) keeps `L:C: message`; both judges refuse to record a reason that names a case's path.
+- No normalisation in either judge. The classes are by root cause, each argued from the pin's sources; none is a 23.1.7
+  difference (`:version-23.1.7` stays empty: every difference the record shows is the pin's behaviour).
+
+### The record's classes
+
+`test/mlir/oracle-results.edn` (generic) and `test/mlir/oracle-canonical-results.edn`, classes `divergences-oracle.edn` and
+`divergences-oracle-canonical.edn` (goi's format, `:ids` by root cause, the first difference of each case):
+
+| class | kind | generic | canonical | whose |
+|---|---|---|---|---|
+| `:printer-generic-alias-order`: DummyAliasOperationPrinter::printGenericOp visits regions, then types, then attributes (AsmPrinter.cpp:747-768); ML7 in print order | deferred | 345 | - | P |
+| `:printer-alias-uniquing`: two forms of one affine map, two aliases | deferred | 4 | - | P |
+| `:printer-region-arg-attr-alias`: printRegionArgument visits no argument attribute (AsmPrinter.cpp:816-824); ML7 aliases a func.func argument's attribute | deferred | - | 36 | P |
+| `:verifier-memoized-maps`: the YAML named ops' getIndexingMaps sets `linalg.memoized_indexing_maps` when the verifier calls it (mlir-linalg-ods-yaml-gen.cpp:623-637), called by verifyStructuredOpInterface (LinalgInterfaces.cpp:1323-1343); 55 ops | deferred | 187 | - | D, E1 or E2 |
+| `:reader-unregistered-op`: VCIX ops (registerAllDialects has no VCIX; mlir-translate registers it), read without --allow-unregistered-dialect | deferred | 17 | 17 | D |
+| `:reader-undeclared-value`: a use never defined (read-samples.mlir#9) | deferred | 1 | 1 | D |
+| `:inherent-attr-kind`: setInherentAttr's dyn_cast drops `function_entry_count = 42 : i64` (LLVMOps.td:2042) | deferred | 1 | 1 | D, P |
+| `:printer-attr-default-param`: `isOptimized = false`, an OptionalParameter at its default (AttrOrTypeFormatGen.cpp:55-70) | deferred | 6 | 6 | D's attribute engine |
+| `:printer-llvm-nested-type`: dispatchPrint (LLVMTypeSyntax.cpp:25-32): `!llvm.ppc_fp128` a FloatType, a struct of `!ptr.ptr` compatible | deferred | 3 | - | the LLVM type port |
+| `:printer-dense-literal`: hexadecimal and typed elements literals printed as written | deferred | 2 | 2 | P |
+| `:printer-segment-sizes`: an AttrSizedOperandSegments op's operandSegmentSizes, zeros, when the generic text omits it | deferred | 4 | - | P |
+| `:unverified-ir`: `<<NULL VALUE>>` and the generic fallback (verifyOpAndAdjustFlags, AsmPrinter.cpp:2094) | deferred | 1 | 1 | P |
+| `:printer-switch-cases`: printSwitchOpCases' last printNewline (ControlFlowOps.cpp:681-702) | deferred | - | 1 | the cf port |
+| `:printer-default-valued`: a DefaultValuedAttr at its default elided (OpFormatGen.cpp:2051-2058) | deferred | - | 5 | D's format engine |
+| `:printer-increase-indent`: linalg.map/reduce's region after increaseIndent (LinalgOps.cpp:1697-1705) | deferred | - | 5 | P |
+| `:default-dialect-foreach`: transform.foreach is no OpAsmOpInterface (TransformOps.td:624-630); asm.ae's table gives it `transform` | deferred | - | 2 | D |
+| `:printer-forall-normalized`: scf.forall's `in` when the bounds are constants 0 and 1 (SCF.cpp:1102-1106, 1309-1317) | deferred | - | 2 | the scf port |
+| fails in all | | **571** | **79** | |
+
+The overlap: 55 cases fail in both judges. 28 of them fail for the same root cause in both (`:reader-unregistered-op` 17,
+`:printer-attr-default-param` 6, `:printer-dense-literal` 2, `:inherent-attr-kind`, `:reader-undeclared-value`,
+`:unverified-ir`). In the other 27 the first difference differs: 26 are `:printer-region-arg-attr-alias` in canonical mode and
+`:printer-generic-alias-order` in generic mode (two alias bugs of the same pass), and 1 is a Linalg region's indentation
+(canonical) where the generic print's first difference is the memoized maps. 516 fail in generic mode only (the alias order 345,
+the memoized maps 186, ...): a custom print elides what the generic one shows. 24 fail in canonical mode only, all custom
+printers' (`:printer-default-valued` 5, `:printer-increase-indent` 4, `:printer-region-arg-attr-alias` 10, foreach 2, forall 2,
+switch 1).
+
+### P4's measure
+
+On mlir2-P-print at mlir2-1208 a734cb112 (fast-forward), through the guard, times from `date -u` (2026-12-08):
+
+| check | result | UTC |
+|---|---|---|
+| `oracle pack`, `oracle ingest` | v2 `f17ae327`; the pin equal to a734cb112's `test/mlir/oracle-pin.edn` (not committed here) | 18:24:15 (the manifest), 18:24:42 (the results unpacked): the files' times |
+| `oracle judge --record`, then plain | 5,325 pass, 571 fail, 1,627 expected-error, 0 unclassed; 20 controls and checks hold; ok (four runs 5 min 23 s, peak 1.74 GB) | 18:54:31-18:59:54 |
+| `oracle judge --canonical --record`, then plain | 5,817 pass (494 both reject, 484 at the same line and column), 79 fail, 1,627 expected-error, 0 unclassed; 15 hold; ok | (same run) |
+| `oracle judge` (plain, final classes) | ok (58 s, peak 1.48 GB) | 19:00:43-19:01:41 |
+| `oracle judge --canonical` (plain) | ok (65 s, peak 1.74 GB) | 19:01:41-19:02:46 |
+| format-test | 218 ok | 19:02:46-19:02:52 |
+| ops-test-p | 105 ok, 0 failing | 19:02:52-19:02:59 |
+| attrs | equals the record (26,560 symbols), controls hold | 19:02:59-19:03:25 |
+| print-check | 178 of 184 pass, 6 refused, controls 24 of 24, OK (unchanged: `*stock*` is false outside the oracle) | 19:03:25-19:04:45 |
+| roundtrip | exit 0: core tier 8,814 pass, 527 expects-errors, 2 empty-entry-block; core-conversion 782 of 785; samples 10 of 10 (peak 2.49 GB) | 19:04:45-19:07:39 |
+| `oracle selftest` (SELF-TEST) | the stub writes ML7's prints in both modes (7,005 cases printed, 113.9 s); generic judge 7,523 pass; canonical judge 7,499 pass (494 both reject, all at the same line:col), 24 expected-error; both judges' controls behave; the bytecode part (L6's) ok, its controls behave (peak 2.42 GiB) | 19:07:39-19:12:27 |
+| `oracle judge --record`, both, again (the records' headers name 633-P10), then plain | the same rows; ok | 19:12:40-19:16:48 |
+
 ## Decisions
 
 - DECISION 633-P1 (a): a location the C++ takes from the source position (`getEncodedSourceLoc`: `parseOptionalLoc` without a
@@ -384,10 +479,38 @@ After merging mlir2-1208 546ba85e5 (D5, the records after M2 and N6; 546bb3fa5):
   `keyword =` (`expected valid keyword`); and the WasmSSA builder's message (`mlir::emitError`'s, here the parser's). The
   pinned tests check none of them.
 
+- DECISION 633-P9 (a): the generic judge prints with ML7 (asmprinter's `-mlir-print-op-generic`, the port of
+  AsmPrinter.cpp's printGenericOp) and compares byte for byte, as the canonical judge does (633-P7). Options: (a) that; (b) G's
+  read-level print with normalisations licensed by AsmPrinter.cpp (aliases expanded, the entry label, blank lines, the `// pred:`
+  comments, APFloat's spellings, result groups); (c) both, one judge each. (a): the read-level print keeps the source's spellings
+  by design (it round-trips the text), so judging it against mlir-opt means undoing AsmPrinter's choices one by one, and the
+  normalisations past layout (a float's value, a result group's split) are where a real difference could be swallowed; on the
+  record the prototype of (b)'s layout normalisations left 1,553 of 2,456 failing, while ML7's print equalled mlir-opt's on 1,858
+  of them with none. The generic print shows an op's whole state (properties, discardable attributes, every type, every region),
+  so the generic judge still sees the reader's forms in full, through the faithful printer; a printer gap is then a class like
+  any other (work owed). G's controls stay (`:mutate-use`, `:cross`, `:same`), `_check/same-cfg` passes now, and P4 adds
+  `:token` and `:full-registry` controls and checks on aliases, a resource blob and a test op.
+- DECISION 633-P10 (a): the text judges read and print with the oracle's registry, Homebrew's: no mlir/test/lib
+  (mlir/tools/mlir-opt/mlir-opt.cpp:339-344 at the pin registers the test dialect and the test transform extension only under
+  MLIR_INCLUDE_TESTS), so the test dialect's ops and those of a `Test*.td` file are unregistered (`asm/*stock*`), as L6's bytecode
+  judge already writes them (`bytecode-dialects/*stock*`). Options: (a) that; (b) class the test ops' differences; (c) take the
+  sections out of the bundle. (a): the judge's job is to model the oracle; (b) would class as a gap what is the judge's own
+  misreading of mlir-opt, and (c) would lose 110 or so sections that the stock mlir-opt reads (their generic forms with
+  --allow-unregistered-dialect). Controls: `:full-registry` (the same case printed with the pin's registry, its test library)
+  must fail and does: IR/attribute.mlir#0 (generic and canonical) and IR/traits.mlir#58 (canonical, getAsmResultNames' `%a, %b, %c,
+  %d` against `%0:4`).
+
 ## What is left
 
 After P3 and D5's merge, print-check's 6 non-passes (178 of 184 pass), each in an argued class
 (DECISION 633-P8): `:irdl-dynamic` (IRDL's loading and its verifiers, a later item), `:unverified-ir` (by design),
-`:pass-pipeline`, `:tool-cli` and `:other-tools` (outside the parse-and-print set's sense). The canonical judge waits for the
-user's record (`oracle judge --canonical` exits 3 until one is ingested); its first real run classes every printed difference
-or fixes it. L may take `arbace.mlir.lit.tools`' cmp and llvm-strings for its bytecode check's own two.
+`:pass-pipeline`, `:tool-cli` and `:other-tools` (outside the parse-and-print set's sense). `:unverified-ir` is by design there
+(633-P8) and `:deferred` at the oracle (P4): decided before the main session's rule that a gap is never by design, it is the
+same file and is for the coordinator to re-class.
+
+After P4 (the user's record), the oracle's printer gaps are P's next print work, by count over both judges' cases: the generic
+alias order (345 generic), argument attributes aliased (36 canonical, 26 of them also generic), alias uniquing (4), segment
+sizes (4), dense literals (2 + 2), increaseIndent (5), unverified IR (1 + 1); the format engine's and the dialect ports': default
+parameters (6 + 6), DefaultValued attributes (5), the LLVM nested types (3), cf.switch (1), scf.forall's `in` (2). The reader's:
+the memoized Linalg maps (187), VCIX's registration (17), the undeclared value (1), the inherent attribute's kind (1), the
+default dialect of transform.foreach (2). L may take `arbace.mlir.lit.tools`' cmp and llvm-strings for its bytecode check's own two.

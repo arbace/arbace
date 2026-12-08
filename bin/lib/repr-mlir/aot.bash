@@ -14,7 +14,7 @@
 #       test/mlir/eval-aot-results.edn (--record writes it), every non-pass eval's in eval's classes or in a class of
 #       test/mlir/divergences-eval-aot.edn, eval's controls (test/mlir/controls-eval.edn) at the AOT level and m2g's
 #       (test/mlir/controls-eval-aot.edn) as they must be; the table checked first (m2g check). Work in .tmp/mliri/aot/work, each
-#       build's wall seconds and peak RSS in its builds.tsv; a full run keeps only its own programs in the cache.
+#       build's wall seconds and peak RSS in its builds.tsv; a full run prunes the cache (aot_prune).
 #   bin/repr-mlir eval m2g gen      the case table made from mliri's printed sources (mliridriver m2g-cases: their lines are the ones the
 #       driver and the programs are built from) and from mlir/linalg-named-maps.edn (the Linalg YAML ops' cases, N7: their maps and
 #       index attributes Go literals, each run only when the run's table, prepare's from the pin's YAML, has the same), and
@@ -26,6 +26,10 @@
 #
 # Each Go build under MLIRI_AOT_GOMEMLIMIT (default 1500MiB; one build at a time, -p 1).
 aot_dir=$mliri_dir/aot
+# the programs' cache, one for every entry point that sources this file (queue 633, N8): eval --aot's, and the synthetic corpus's
+# (bin/repr-mlir synth eval --aot, bin/lib/repr-mlir/synth.bash, whose aot_dir is its own: its module copy and work apart, its
+# programs here, built and found by aot_prog's key); each program's directory holds its key and its owner (the aot_dir's name)
+aot_progs=$mliri_dir/aot/progs
 aot_results=$root/test/mlir/eval-aot-results.edn
 aot_classes=$root/test/mlir/divergences-eval-aot.edn
 aot_controls=$root/test/mlir/controls-eval-aot.edn
@@ -119,14 +123,16 @@ aot_prog() {
   local name=$1; shift
   local pk p rc=0 t0 t1 rss
   pk=$({ echo "$aot_key"; sha256sum < "$aot_work/gen/$name.mlir"; printf '%s\n' "$@"; } | sha256sum | cut -c1-32)
-  p=$aot_dir/progs/$pk
+  p=$aot_progs/$pk
   echo "$pk" >> "$aot_work/progs.used"
   if [ -x "$p/prog" ]; then
+    [ -e "$p/key" ] || { echo "$aot_key" > "$p/key"; echo "${aot_dir##*/}" > "$p/owner"; }
     printf '%s\t%s\tcached\t-\t0\t%s\n' "$name" "$pk" "$*" >> "$aot_work/builds.tsv"
     echo "$p/prog"; return 0
   fi
   [ ! -e "$aot_work/failed/$pk" ] || return 1
   rm -rf "$p.new"; mkdir -p "$p.new"
+  echo "$aot_key" > "$p.new/key"; echo "${aot_dir##*/}" > "$p.new/owner"
   if ! "$mliri_exe" m2g "$@" "$aot_work/gen/$name.mlir" "$aot_dir/mod/mliri/zz_m2g.go" > "$p.new/m2g.txt" 2> "$p.new/m2g.err"; then
     mkdir -p "$aot_work/failed"; cp "$p.new/m2g.err" "$aot_work/failed/$pk"; rm -rf "$p.new"
     printf '%s\t%s\tm2g\t-\t1\t%s\n' "$name" "$pk" "$*" >> "$aot_work/builds.tsv"
@@ -146,6 +152,18 @@ aot_prog() {
   fi
   rm -rf "$p"; mv "$p.new" "$p"
   echo "$p/prog"
+}
+
+# aot_prune: after a whole run, the cache's programs it did not use that another mliri made (another key) or that its own entry
+# point owns (aot_dir's name); another entry point's at this key stay, and a program being built (PK.new)
+aot_prune() {
+  local p owner=${aot_dir##*/}
+  for p in "$aot_progs/"*; do
+    [ -d "$p" ] || continue
+    case ${p##*/} in *.new) continue ;; esac
+    grep -qx "${p##*/}" "$aot_work/progs.used" && continue
+    if [ "$(cat "$p/key" 2>/dev/null)" != "$aot_key" ] || [ "$(cat "$p/owner" 2>/dev/null)" = "$owner" ]; then rm -rf "$p"; fi
+  done
 }
 
 # aot_run B PROG [ARGS...]: a run into aot/B.{out,err,code,stats}
@@ -175,7 +193,7 @@ aot_eval() {
   fi
   rm -f "$aot_dir/mod/mliri/zz_m2g.go"
   [ -n "$keep" ] || rm -rf "$aot_work"
-  mkdir -p "$aot_work/gen" "$aot_work/out" "$aot_work/aot" "$aot_work/rt" "$aot_dir/progs"
+  mkdir -p "$aot_work/gen" "$aot_work/out" "$aot_work/aot" "$aot_work/rt" "$aot_progs"
   : > "$aot_work/builds.tsv"; : > "$aot_work/progs.used"
   grep -v '^#' "$list" | sed '/^$/d' > "$aot_work/files.list"
   (cd "$root" && arbace_tool -m arbace.mlir.mliri prepare "$aot_work/files.list" "$mlir_test" "$aot_work" "$eval_controls" "$aot_controls")
@@ -203,12 +221,7 @@ aot_eval() {
               $3 == "cached" {c++}
               END {printf "mliri eval --aot: %d programs built (%d failed), %d cached; build wall %.1f s in all, %.2f s mean, %.2f s max; peak RSS %d MiB\n",
                    n, f, c, s / 1000, (n ? s / n / 1000 : 0), mx / 1000, r / 1024}' "$aot_work/builds.tsv"
-  if [ -n "$full" ]; then
-    for p in "$aot_dir/progs/"*; do
-      [ -d "$p" ] || continue
-      grep -qx "${p##*/}" "$aot_work/progs.used" || rm -rf "$p"
-    done
-  fi
+  [ -z "$full" ] || aot_prune
   (cd "$root" && arbace_tool -m arbace.mlir.mliri judge-aot "$aot_work" "$mlir_test" "$aot_results" "$aot_classes" "$eval_classes" \
      "$eval_controls" "$aot_controls" "$record")
 }
