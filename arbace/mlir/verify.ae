@@ -179,7 +179,28 @@
 
 (def ^:private T "::mlir::OpTrait::")
 
-(defn- trait-list [^String n] (or (:traits (asm/op-def n)) (:traits (dynamic-ops n))))
+(defn- static-token?
+  "A declared operand or result whose constraint's C++ type is ::mlir::TokenType (Variadic, Optional and VariadicOfVariadic
+  keep their type's cppType, CommonTypeConstraints.td:126-147)."
+  [v]
+  (let [inner (loop [^String c (str (:constraint v))]
+                (if-let [[_ x] (re-matches #"(?:VariadicOfVariadic|Variadic|Optional)<(.*)>" c)]
+                  (recur (.replaceAll ^String x ",\\s*\"[^\"]*\"\\s*$" ""))
+                  c))]
+    (= "::mlir::TokenType" (:cpp-type (asm/constraint inner)))))
+
+(def ^:private derived-traits
+  "The traits OpDefinitionsGen adds to an op's class beyond its record's (OpDefinitionsGen.cpp:4167-4178): TokenConsumerTrait
+  when an operand is statically a token, TokenProducerTrait when a result is (`test.token.produce`'s `Token` result)."
+  (memoize
+   (fn [^String n]
+     (when-let [d (asm/op-def n)]
+       (cond-> []
+         (some static-token? (:operands d)) (conj {:name (str T "TokenConsumerTrait")})
+         (some static-token? (:results d)) (conj {:name (str T "TokenProducerTrait")}))))))
+
+(defn- trait-list [^String n]
+  (concat (or (:traits (asm/op-def n)) (:traits (dynamic-ops n))) (derived-traits n)))
 
 (defn has-trait?
   "Operation::hasTrait for the trait whose C++ name starts with `prefix`; false for an unregistered op."
