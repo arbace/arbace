@@ -91,3 +91,167 @@
           (if ok (recur (rest ts)) {:error tok}))
         {:spec (list 'dialect-attr "dlti" "dl_spec" {:entries (vec (concat (vals type-entries) (vals key-entries)))})
          :unhandled (vec unhandled)}))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; DataLayout::parse's validation (queue 633, R2, 633-R4; llvm-project 23.1.5's llvm/lib/IR/DataLayout.cpp, by hand; Apache
+;; License 2.0 with LLVM Exceptions, LICENSE.md): LLParser::parseTargetDefinitions parses the layout string with it before any
+;; other entity, and its error is the parser's, at the string constant (arbace.mlir.llvm-import's datalayout-error)
+
+(defn- dl-fail [^String m] (throw (ex-info m {:dl/error m})))
+
+(defn- u32
+  "to_integer(S, V, 10) for an unsigned V (StringRef::getAsInteger): S's value when S is decimal digits alone and fits 32 bits,
+  else nil."
+  [^String s]
+  (when (and (re-matches #"[0-9]+" s) (or (< (count s) 10) (and (= (count s) 10) (<= (compare s "4294967295") 0))))
+    (Long/parseLong s)))
+
+(defn- spec-format [f] (str "malformed specification, must be of the form \"" f "\""))
+
+(defn- addr-space
+  "parseAddrSpace."
+  [^String s]
+  (when (= "" s) (dl-fail "address space component cannot be empty"))
+  (let [v (u32 s)]
+    (when (or (nil? v) (>= (long v) 16777216)) (dl-fail "address space must be a 24-bit integer"))
+    v))
+
+(defn- addr-space-and-name
+  "parseAddrSpaceAndName: [ADDRESS-SPACE NAME-or-nil]."
+  [^String s]
+  (when (= "" s) (dl-fail "address space component cannot be empty"))
+  (let [d (re-find #"^[0-9]*" s)
+        as (if (seq d)
+             (let [v (u32 d)] (when (or (nil? v) (>= (long v) 16777216)) (dl-fail "address space must be a 24-bit integer")) v)
+             0)
+        r (subs s (count d))]
+    (cond
+      (= "" r) [as nil]
+      (not= \( (.charAt r 0)) (dl-fail "address space must be a 24-bit integer")
+      (or (not= \) (.charAt r (dec (count r)))) (= 2 (count r))) (dl-fail "Expected `( address space name )`")
+      :else (let [nm (subs r 1 (dec (count r)))]
+              (when (#{"P" "G" "A"} nm) (dl-fail "Cannot use predefined address space names P/G/A in data layout"))
+              [as nm]))))
+
+(defn- size-of
+  "parseSize: a non-zero 24-bit width."
+  [^String s ^String nm]
+  (when (= "" s) (dl-fail (str nm " component cannot be empty")))
+  (let [v (u32 s)]
+    (when (or (nil? v) (zero? (long v)) (>= (long v) 16777216)) (dl-fail (str nm " must be a non-zero 24-bit integer")))
+    v))
+
+(defn- alignment
+  "parseAlignment: the alignment in bytes (a zero, when ALLOW-ZERO, 1)."
+  [^String s ^String nm allow-zero]
+  (when (= "" s) (dl-fail (str nm " alignment component cannot be empty")))
+  (let [v (u32 s)]
+    (when (or (nil? v) (>= (long v) 65536)) (dl-fail (str nm " alignment must be a 16-bit integer")))
+    (if (zero? (long v))
+      (if allow-zero 1 (dl-fail (str nm " alignment must be non-zero")))
+      (let [b (quot (long v) 8)]
+        (when (or (pos? (rem (long v) 8)) (not (zero? (bit-and b (dec b)))))
+          (dl-fail (str nm " alignment must be a power of two times the byte width")))
+        b))))
+
+(defn- components [^String spec] (str/split (subs spec 1) #":" -1))
+
+(defn- primitive-spec
+  "parsePrimitiveSpec: [ifv]<size>:<abi>[:<pref>]."
+  [^String spec]
+  (let [c (.charAt spec 0)
+        cs (components spec)]
+    (when-not (<= 2 (count cs) 3) (dl-fail (spec-format (str c "<size>:<abi>[:<pref>]"))))
+    (let [w (size-of (nth cs 0) "size")
+          abi (alignment (nth cs 1) "ABI" false)]
+      (when (and (= c \i) (= 8 (long w)) (not= 1 (long abi))) (dl-fail "i8 must be 8-bit aligned"))
+      (let [pref (if (> (count cs) 2) (alignment (nth cs 2) "preferred" false) abi)]
+        (when (< (long pref) (long abi)) (dl-fail "preferred alignment cannot be less than the ABI alignment"))))))
+
+(defn- aggregate-spec
+  "parseAggregateSpec: a<size>:<abi>[:<pref>], the size absent or zero."
+  [^String spec]
+  (let [cs (components spec)]
+    (when-not (<= 2 (count cs) 3) (dl-fail (spec-format "a:<abi>[:<pref>]")))
+    (when-not (= "" (nth cs 0))
+      (let [v (u32 (nth cs 0))] (when-not (and v (zero? (long v))) (dl-fail "size must be zero"))))
+    (let [abi (alignment (nth cs 1) "ABI" true)
+          pref (if (> (count cs) 2) (alignment (nth cs 2) "preferred" false) abi)]
+      (when (< (long pref) (long abi)) (dl-fail "preferred alignment cannot be less than the ABI alignment")))))
+
+(defn- pointer-spec
+  "parsePointerSpec: p[<flags>][<n>][(<name>)]:<size>:<abi>[:<pref>[:<idx>]]; NAMES the address space names seen (an atom)."
+  [^String spec names]
+  (let [cs (components spec)]
+    (when-not (<= 3 (count cs) 5) (dl-fail (spec-format "p[<n>]:<size>:<abi>[:<pref>[:<idx>]]")))
+    (let [[ext unstable ^String s]
+          (loop [^String s (nth cs 0) ext false unstable false null-flag nil]
+            (if (= "" s)
+              [ext unstable s]
+              (let [c (.charAt s 0)]
+                (cond
+                  (= c \e) (recur (subs s 1) true unstable null-flag)
+                  (= c \u) (recur (subs s 1) ext true null-flag)
+                  (or (= c \z) (= c \o)) (if null-flag
+                                           (dl-fail "only one of 'z' or 'o' may be specified")
+                                           (recur (subs s 1) ext unstable c))
+                  (or (<= (int \a) (int c) (int \z)) (<= (int \A) (int c) (int \Z)))
+                  (dl-fail (str "'" c "' is not a valid pointer specification flag"))
+                  :else [ext unstable s]))))
+          [as nm] (if (= "" s) [0 nil] (addr-space-and-name s))]
+      (when (and (zero? (long as)) (or ext unstable)) (dl-fail "address space 0 cannot be unstable or have external state"))
+      (when nm
+        (when (contains? @names nm) (dl-fail (str "address space name `" nm "` already used")))
+        (swap! names conj nm))
+      (let [w (size-of (nth cs 1) "pointer size")
+            abi (alignment (nth cs 2) "ABI" false)
+            pref (if (> (count cs) 3) (alignment (nth cs 3) "preferred" false) abi)]
+        (when (< (long pref) (long abi)) (dl-fail "preferred alignment cannot be less than the ABI alignment"))
+        (let [idx (if (> (count cs) 4) (size-of (nth cs 4) "index size") w)]
+          (when (> (long idx) (long w)) (dl-fail "index size cannot be larger than the pointer size")))))))
+
+(defn- specification
+  "parseSpecification: one specification of the layout string."
+  [^String spec names]
+  (cond
+    (str/starts-with? spec "ni")
+    (let [r (subs spec 2)]
+      (when-not (str/starts-with? r ":") (dl-fail (spec-format "ni:<address space>[:<address space>]...")))
+      (doseq [x (str/split (subs r 1) #":" -1)]
+        (when (zero? (long (addr-space x))) (dl-fail "address space 0 cannot be non-integral"))))
+    (= spec "ve") nil
+    :else
+    (let [c (.charAt spec 0)
+          r (subs spec 1)]
+      (cond
+        (#{\i \f \v} c) (primitive-spec spec)
+        (= c \a) (aggregate-spec spec)
+        (= c \p) (pointer-spec spec names)
+        (= c \s) nil
+        (#{\e \E} c) (when (seq r) (dl-fail "malformed specification, must be just 'e' or 'E'"))
+        (= c \n) (doseq [x (str/split r #":" -1)] (size-of x "size"))
+        (= c \S) (if (= "" r) (dl-fail (spec-format "S<size>")) (alignment r "stack natural" false))
+        (= c \F) (if (= "" r)
+                   (dl-fail (spec-format "F<type><abi>"))
+                   (let [t (.charAt r 0)]
+                     (when-not (#{\i \n} t) (dl-fail (str "unknown function pointer alignment type '" t "'")))
+                     (alignment (subs r 1) "ABI" false)))
+        (#{\P \A \G} c) (if (= "" r) (dl-fail (spec-format (str c "<address space>"))) (addr-space r))
+        (= c \m) (do (when (or (not (str/starts-with? r ":")) (= ":" r)) (dl-fail (spec-format "m:<mangling>")))
+                     (let [m (subs r 1)]
+                       (when (or (> (count m) 1) (not (#{\e \l \o \m \w \x \a} (.charAt m 0))))
+                         (dl-fail "unknown mangling mode"))))
+        :else (dl-fail (str "unknown specifier '" c "'"))))))
+
+(defn parse-error
+  "DataLayout::parse's validation of the layout string DL (parseLayoutString): nil, or its error's message."
+  [^String dl]
+  (when (seq dl)
+    (try
+      (let [names (atom #{})]
+        (doseq [spec (str/split dl #"-" -1)]
+          (when (= "" spec) (dl-fail "empty specification is not allowed"))
+          (specification spec names))
+        nil)
+      (catch arbace.lang.ExceptionInfo e
+        (or (:dl/error (ex-data e)) (throw e))))))
