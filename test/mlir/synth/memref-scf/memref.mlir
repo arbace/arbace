@@ -2,8 +2,8 @@
 // MLIR's synthetic corpus, family memref-scf: memref.alloc, alloca, store, load, cast, subview, copy and printMemref, ranked and unranked, ranks 0 to 3
 // The CHECK lines are computed from the ops' definitions at llvmorg-23.1.5, not from a run:
 //   MemRefOps.td at llvmorg-23.1.5: alloc, alloca, store, load (the element at the indices), cast (ranked to unranked, static to dynamic), subview (offsets, sizes, strides into the source's layout: offset = sum offsets[k] * stride[k], strides[k] = source stride[k] * step[k]), copy (the source's elements into the target's)
-//   RunnerUtils.h:44-63 (printMemRefMetaData), 143-203 (MemRefDataPrinter), 220-245 (printMemRef): `Unranked Memref ` or `Memref `, the metadata, ` data = `, then the elements: `[` before a dimension, `, ` between, a newline after a row's `, ` when the dimension is above 1, rank - dim + 1 spaces before each but the first, `]` after; a float as std::ostream writes it (%g, precision 6)
-//   RunnerUtils.cpp:80-220: printMemrefI32, printMemrefI64, printMemrefF32, printMemrefF64, printMemrefInd (unranked), printMemref0dF32 ... printMemref4dF32, printMemref1dI32, printMemref1dI64, printMemref1dF64, printMemref1dInd (ranked)
+//   RunnerUtils.h:44-63 (printMemRefMetaData), 143-203 (MemRefDataPrinter), 218-240 (printMemRef): `Unranked Memref ` or `Memref `, the metadata, ` data = `, then the elements: `[` before a dimension, `, ` between, a newline after a row's `, ` when the dimension is above 1, rank - dim + 1 spaces before each but the first, `]` after; a float as std::ostream writes it (%g, precision 6)
+//   RunnerUtils.cpp:88-220: printMemrefI32, printMemrefI64, printMemrefF32, printMemrefF64, printMemrefInd (unranked), printMemref0dF32 ... printMemref4dF32, printMemref1dI32, printMemref1dI64, printMemref1dF64, printMemref1dInd (ranked)
 //
 // RUN: mlir-opt %s -test-lower-to-llvm | \
 // RUN: mlir-runner -e main -entry-point-result=void \

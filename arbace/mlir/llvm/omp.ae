@@ -1,20 +1,1623 @@
 (ns arbace.mlir.llvm.omp
-  "The OpenMP dialect's translation to LLVM IR, its stage O1 (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other
-  dialects\", \"O1\"): a port at llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp's
+  "The OpenMP dialect's translation to LLVM IR, its stages O1 (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other
+  dialects\", \"O1\") and O2 (track Q4, \"Q4: OpenMP\": convertOperation's barrier, taskyield, flush, taskwait and
+  parallel on arbace.mlir.llvm.ompb, OpenMPIRBuilder's port): a port at llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp's
   amendOperation, the configuration of OpenMPIRBuilder (ModuleTranslation::getOpenMPBuilder's defaults, then omp.is_target_device,
   omp.is_gpu, omp.requires, omp.target_triples), convertFlagsAttr (the openmp-device module flag, OpenMPIRBuilder::createGlobalFlag's
   __omp_rtl_* globals), omp.version's openmp module flag, and convertDeclareTargetAttr on functions (on the device a host
   function erased, another definition of default visibility made hidden). Every omp operation is refused (stages O2-O6), and so
   are omp.declare_target on a global (its offload entries, O5) and omp.host_ir_filepath (a file's offload metadata)."
   (:require [arbace.mlir.llvm :as l]
-            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]))
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
+            [arbace.mlir.llvm.cfg :as cfg]
+            [arbace.mlir.llvm.ompb :as ompb]
+            [arbace.mlir.llvm.debug :as dbg]))
 
 (set! *warn-on-reflection* true)
 
-(defn convert-op!
-  "OpenMPDialectLLVMIRTranslationInterface::convertOperation: not ported (O2-O6)."
+;; ---------------------------------------------------------------------------------------------------------------
+;; The translation's helpers (OpenMPToLLVMIRTranslation.cpp)
+
+(def ^:dynamic *alloc-stack*
+  "ModuleTranslation's OpenMPAllocStackFrame stack: {:ip [block before-id] :dealloc [blocks]} frames, the innermost last."
+  [])
+
+(defn- todo!
+  "checkImplementationStatus's error: an unhandled clause of the op."
+  [f clause]
+  (fail (str "not yet implemented: Unhandled clause " clause " in " (l/op-name f) " operation")))
+
+(def ^:private operand-names
+  {"omp.parallel" [:allocate_vars :allocator_vars :if_expr :num_threads_vars :private_vars :reduction_vars]
+   "omp.taskwait" [:depend_vars :depend_iterated]
+   "omp.wsloop" [:allocate_vars :allocator_vars :linear_vars :linear_step_vars :private_vars :reduction_vars :schedule_chunk]
+   "omp.single" [:allocate_vars :allocator_vars :copyprivate_vars :private_vars]
+   "omp.sections" [:allocate_vars :allocator_vars :private_vars :reduction_vars]
+   "omp.scope" [:allocate_vars :allocator_vars :private_vars :reduction_vars]
+   "omp.task" [:iterated :affinity_vars :allocate_vars :allocator_vars :depend_vars :depend_iterated :final :if_expr
+               :in_reduction_vars :priority :private_vars :event_handle]
+   "omp.taskgroup" [:allocate_vars :allocator_vars :task_reduction_vars]
+   "omp.taskloop.context" [:allocate_vars :allocator_vars :final :grainsize :if_expr :in_reduction_vars :num_tasks :priority
+                           :private_vars :reduction_vars]
+   "omp.simd" [:aligned_vars :if_expr :linear_vars :linear_step_vars :nontemporal_vars :private_vars :reduction_vars]
+   "omp.distribute" [:allocate_vars :allocator_vars :dist_schedule_chunk_size :private_vars]
+   "omp.teams" [:allocate_vars :allocator_vars :dyn_groupprivate_size :if_expr :num_teams_lower :num_teams_upper_vars
+                :private_vars :reduction_vars :thread_limit_vars]})
+
+(defn- segs
+  "The op's operands by their ODS names (AttrSizedOperandSegments' sizes), each a vector of the MLIR values."
   [f]
-  (refuse (str "the operation " (l/op-name f))))
+  (let [names (or (operand-names (l/op-name f)) (fail (str "the operands of " (l/op-name f))))
+        opds (vec (l/op-operands f))
+        seg (l/dense-i32 (l/attr f :operandSegmentSizes))
+        ;; absent: one group takes every operand; with no operand (a property left at its default) every group is empty
+        seg (cond (seq seg) seg
+                  (= 1 (count names)) [(count opds)]
+                  (empty? opds) (vec (repeat (count names) 0))
+                  :else (fail (str (l/op-name f) "'s operand segments")))]
+    (when-not (= (count seg) (count names)) (fail (str (l/op-name f) "'s operand segments " (pr-str seg))))
+    (loop [ns names ss seg i 0 out {}]
+      (if-let [n (first ns)]
+        (let [k (long (first ss))] (recur (rest ns) (rest ss) (+ i k) (assoc out n (subvec opds i (+ i k)))))
+        out))))
+
+(defn- block-of-fn? [fnrec b] (some #(cfg/same? b %) (:blocks @fnrec)))
+
+(defn- find-alloc-insert-points!
+  "findAllocInsertPoints: the innermost frame's point when it is in the builder's function; else (the builder in the function's
+  entry: a block \"entry\" after it, branched to, the builder there) the function entry's first insertion point, the blocks
+  ending in a return the deallocation blocks. [alloca-ip dealloc-blocks]."
+  []
+  (let [frame (peek *alloc-stack*)]
+    (if (and frame (block-of-fn? l/*fn* (first (:ip frame))))
+      [(:ip frame) (:dealloc frame)]
+      (do
+        (when (cfg/same? l/*insert* (first (:blocks @l/*fn*)))
+          (when l/*insert-before* (fail "findAllocInsertPoints: the builder not at the end of the entry block"))
+          (let [e (cfg/create-block! l/*fn* "entry" (cfg/next-block l/*fn* l/*insert*))]
+            (cfg/emit-br! e true)
+            (cfg/set-ip-end! e)))
+        (let [dealloc (vec (filter #(= 'ret (:head (some-> (cfg/terminator %) cfg/inst-info))) (:blocks @l/*fn*)))
+              entry (first (:blocks @l/*fn*))]
+          [[entry (cfg/first-non-phi-id entry)] dealloc])))))
+
+(defn- omp-terminator? [o] (#{"omp.terminator" "omp.yield"} (l/op-name o)))
+
+(defn- convert-omp-op-regions!
+  "convertOmpOpRegions: the builder's block split at its point (\"omp.region.cont\", the continuation), the region's blocks
+  made after it (named `block-name`), its branch retargeted to the region's entry, the blocks converted, each omp.terminator
+  and omp.yield a branch to the continuation (its operands the continuation's phis' incoming values from the block, `phis?`),
+  each block of a loop wrapper's region (`wrapper?`) a branch to it; the branch at the location of the block's last op.
+  [continuation phis]."
+  ([region block-name phis?] (convert-omp-op-regions! region block-name phis? false))
+  ([region block-name phis? wrapper?]
+  (let [fnrec l/*fn*
+        cont (cfg/split-bb! fnrec true "omp.region.cont")
+        source l/*insert*
+        blocks (l/region-blocks region)
+        bmap (reduce (fn [m b] (assoc m (l/mlir-block-name b) (cfg/create-block! fnrec block-name (cfg/next-block fnrec source))))
+                     {} blocks)
+        source-term (cfg/term-id source)
+        yields (when-not wrapper? (keep (fn [b] (let [t (last (l/mlir-block-ops b))] (when (= "omp.yield" (l/op-name t)) t))) blocks))
+        types (when (seq yields) (mapv l/ltype (l/op-operand-types (first yields))))
+        _ (when (and (seq types) (not phis?)) (fail "expected continuation block PHIs if converted regions yield values"))
+        phis (when phis?
+               (cfg/with-guard
+                 (set! l/*insert* cont) (set! l/*insert-before* (cfg/first-id cont))
+                 (set! l/*cur-loc* (cfg/loc-at cont (cfg/first-id cont)))
+                 (mapv (fn [t] (let [incoming (java.util.ArrayList.)]
+                                 [(l/emit! {:t t :phi incoming
+                                            :form (fn [w] (apply list 'phi t (map (fn [[x blk]] [((:v w) x) ((:v w) blk)]) incoming)))})
+                                  incoming]))
+                       types)))]
+    ;; the entry block first in dominance order: the source's branch to it
+    (cfg/replace-uses-in! source source-term cont (bmap (l/mlir-block-name (first blocks))))
+    (l/convert-blocks! blocks bmap
+                       (fn [b]
+                         (let [t (last (l/mlir-block-ops b))]
+                           (binding [l/*cur-loc* (dbg/translate-loc (l/op-loc t) (:sp @fnrec))]
+                             (cond
+                               wrapper? (cfg/emit-br! cont true)
+                               (omp-terminator? t)
+                               (let [llbb (bmap (l/mlir-block-name b))]
+                                 (cfg/emit-br! cont true)
+                                 (doseq [[[_ ^java.util.ArrayList incoming] v] (map vector phis (l/operand-values t))]
+                                   (.add incoming [v llbb]))))))))
+    [cont (mapv first phis)])))
+
+(defn- construct-cancellable?
+  "constructIsCancellable: an omp.cancel or omp.cancellation_point nested in the op."
+  [f]
+  (some #(and (seq? %) (= 'op (first %)) (#{"omp.cancel" "omp.cancellation_point"} (l/op-name %)))
+        (tree-seq coll? seq (l/op-regions f))))
+
+(def ^:dynamic *omp-parents*
+  "The omp ops being converted around the current one, the outermost first (Operation::getParentOp's chain, as far as
+  opIsInSingleThread looks)."
+  [])
+
+(defn- in-single-thread?
+  "opIsInSingleThread: an omp.single or omp.critical around the op before any omp.parallel."
+  []
+  (boolean (some (fn [nm] (cond (#{"omp.single" "omp.critical"} nm) true (= "omp.parallel" nm) false :else nil))
+                 (reverse (butlast *omp-parents*)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Regions inlined (inlineConvertOmpRegions) and the scope of an isolated region's values
+
+(defmacro ^:private with-isolated-values
+  "The value mapping of an isolated region (omp.private's, omp.declare_reduction's) undone afterwards: its names may repeat the
+  function's (ModuleTranslation::forgetMapping)."
+  [& body]
+  `(let [saved# (java.util.HashMap. ^java.util.HashMap l/*vals*)]
+     (try ~@body
+          (finally (.clear ^java.util.HashMap l/*vals*) (.putAll ^java.util.HashMap l/*vals* saved#)))))
+
+(defn- set-ip-possibly-empty!
+  "setInsertPointForPossiblyEmptyBlock: before the block's terminator, else at its end (the builder's block by default)."
+  ([] (set-ip-possibly-empty! l/*insert*))
+  ([b] (if-let [t (cfg/terminator b)]
+         (cfg/restore-ip! [b (:id t)])
+         (cfg/set-ip-end! b))))
+
+(defn- convert-block-ops!
+  "ModuleTranslation::convertBlock of a block's operations at the end of the builder's block (its arguments ignored)."
+  [b]
+  (cfg/set-ip-end! l/*insert*)
+  (let [fnrec l/*fn*]
+    (doseq [o (l/mlir-block-ops b)]
+      (binding [l/*cur-loc* (dbg/translate-loc (l/op-loc o) (:sp @fnrec))] (l/convert-op! o)))))
+
+(defn- inline-convert-regions!
+  "inlineConvertOmpRegions: a region of one block converted into the builder's block (its terminator taken off and put back
+  after), else by convertOmpOpRegions (the builder then at the continuation's first insertion point). The values the region
+  yields (its terminator's operands, or the continuation's phis)."
+  [region block-name]
+  (let [blocks (l/region-blocks region)]
+    (cond
+      (empty? blocks) []
+      (= 1 (count blocks))
+      (let [b l/*insert*
+            t (cfg/terminator b)
+            trec (when t (cfg/take-inst! b (:id t)))]
+        (convert-block-ops! (first blocks))
+        (let [yielded (vec (l/operand-values (last (l/mlir-block-ops (first blocks)))))]
+          (when trec (cfg/put-inst-end! b trec l/*insert*))
+          yielded))
+      :else
+      (let [[cont phis] (convert-omp-op-regions! region block-name true)]
+        (cfg/restore-ip! [cont (cfg/first-non-phi-id cont)])
+        phis))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Private variables (PrivateVarsInfo, allocatePrivateVars, initPrivateVars, copyFirstPrivateVars, cleanupPrivateVars)
+
+(defn- sym-name [a] (let [a (l/resolve-alias a)] (if (and (seq? a) (= 'sym (first a))) (second a) (fail (str "a symbol reference " (pr-str a))))))
+
+(defn- lookup-symbol
+  "SymbolTable::lookupNearestSymbolFrom of a top-level op of the kind."
+  [kind nm]
+  (or (some #(when (and (= kind (l/op-name %)) (= nm (l/attr % :sym_name))) %) (:ops @l/*m*))
+      (fail (str "the symbol " nm " (" kind ")"))))
+
+(defn- region-entry-args [region] (mapv first (l/mlir-block-args (first (l/region-blocks region)))))
+
+(defn- private-vars-info
+  "PrivateVarsInfo: the private clause's block arguments (from `start`), the variables and their omp.private ops."
+  [f vars start]
+  (let [args (region-entry-args (first (l/op-regions f)))
+        syms (let [a (l/resolve-alias (l/attr f :private_syms))] (if (sequential? a) a []))]
+    {:args (subvec args start (+ start (count vars)))
+     :vars vars
+     :decls (mapv #(lookup-symbol "omp.private" (sym-name %)) syms)
+     :llvm (atom [])}))
+
+(defn- region-n [decl k] (nth (l/op-regions decl) k))
+(defn- firstprivate? [decl] (= "firstprivate" (l/enum-str (l/attr decl :data_sharing_type))))
+
+(defn- allocate-private-vars!
+  "allocatePrivateVars: the alloca block split at its terminator (omp.region.after_alloca), an alloca omp.private.alloc of
+  each private type before the alloca block's new terminator. The block after the allocas."
+  [info [ab _]]
+  (let [after (cfg/with-ip [ab (cfg/term-id ab)]
+                (cfg/split-bb! l/*fn* true "omp.region.after_alloca"))]
+    (cfg/with-guard
+      (doseq [d (:decls info)]
+        (cfg/restore-ip! [ab (cfg/term-id ab)])
+        (when (not= (ompb/alloca-as) (ompb/default-target-as))
+          (ompb/orefuse "a private variable's addrspacecast (the alloca address space not the program's)"))
+        (swap! (:llvm info) conj (ompb/alloca! (l/ltype (l/attr d :type)) "omp.private.alloc"))))
+    after))
+
+(defn- init-private-vars!
+  "initPrivateVars: a block omp.private.init split off at the builder, each init region inlined there with its mold and private
+  arguments, the clause's block argument mapped to the value it yields."
+  [info]
+  (when (seq (:args info))
+    (let [init-b (cfg/split-bb! l/*fn* true "omp.private.init")]
+      (set-ip-possibly-empty! init-b)
+      (doseq [[i d] (map-indexed vector (:decls info))]
+        (let [region (region-n d 0)
+              pv (nth @(:llvm info) i)
+              v (if (empty? (l/region-blocks region))
+                  pv
+                  (with-isolated-values
+                    (let [[mold priv] (region-entry-args region)]
+                      (l/map-value! mold (l/value-of (nth (:vars info) i)))
+                      (l/map-value! priv pv)
+                      (let [ys (inline-convert-regions! region "omp.private.init")]
+                        (when-not (= 1 (count ys)) (fail "expected one allocation to be yielded"))
+                        (first ys)))))]
+          (swap! (:llvm info) assoc i v)
+          (l/map-value! (nth (:args info) i) v)
+          (set-ip-possibly-empty!))))))
+
+(defn- copy-first-private-vars!
+  "copyFirstPrivateVars: when a firstprivate is among them, a block omp.private.copy split off at the builder, each
+  firstprivate's copy region inlined with the original and the private variable, then (`barrier?` and not in a single
+  thread) an explicit barrier."
+  [info barrier?]
+  (when (some firstprivate? (:decls info))
+    (let [copy-b (cfg/split-bb! l/*fn* true "omp.private.copy")]
+      (set-ip-possibly-empty! copy-b)
+      (doseq [[i d] (map-indexed vector (:decls info)) :when (firstprivate? d)]
+        (let [region (region-n d 1)
+              [mold priv] (region-entry-args region)
+              [mt pt] (map second (l/mlir-block-args (first (l/region-blocks region))))
+              ;; materializeRegionArgValue: a by-value argument loaded from the pointer
+              materialize (fn [t v] (if (or (ir/ptr-type? (l/ltype t)) (not (ir/ptr-type? (:t v)))) v
+                                        (ompb/load! (l/ltype t) v nil)))]
+          (with-isolated-values
+            (l/map-value! mold (materialize mt (if-let [ms (:llvm-molds info)] (nth ms i) (l/value-of (nth (:vars info) i)))))
+            (l/map-value! priv (materialize pt (nth @(:llvm info) i)))
+            (inline-convert-regions! region "omp.private.copy"))
+          (set-ip-possibly-empty!)))
+      (when (and barrier? (not (in-single-thread?)))
+        (cfg/restore-ip! (ompb/create-barrier! :barrier false true))))))
+
+(defn- inline-cleanup!
+  "inlineOmpRegionCleanup: each non-empty cleanup region inlined at the builder (before its block's terminator), its argument
+  the variable (loaded first when `load?`)."
+  [regions vars region-name load?]
+  (doseq [[region v] (map vector regions vars) :when (seq (l/region-blocks region))]
+    (when-let [t (cfg/terminator l/*insert*)] (cfg/restore-ip! [l/*insert* (:id t)]))
+    (with-isolated-values
+      (let [[a] (l/mlir-block-args (first (l/region-blocks region)))
+            v (if load? (ompb/load! (l/ltype (second a)) v nil) v)]
+        (l/map-value! (first a) v)
+        (inline-convert-regions! region region-name)))))
+
+(defn- cleanup-private-vars!
+  "cleanupPrivateVars: the dealloc regions inlined (omp.private.dealloc) on the private variables."
+  [info]
+  (inline-cleanup! (mapv #(region-n % 2) (:decls info)) @(:llvm info) "omp.private.dealloc" false))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Reductions (collectReductionDecls, allocReductionVars, initReductionVars, collectReductionInfo, the generators)
+
+(defn- reduction-info
+  "The reduction clause: its block arguments (from `start`), variables, omp.declare_reduction ops (regions alloc, init, combiner,
+  atomic, cleanup, data_ptr_ptr), by-reference flags, and the private variables (privateReductionVariables), the
+  reductionVariableMap and the deferred stores as they are made."
+  [f vars start]
+  (let [args (region-entry-args (first (l/op-regions f)))
+        syms (let [a (l/resolve-alias (l/attr f :reduction_syms))] (if (sequential? a) a []))
+        byref (let [b (l/resolve-alias (l/attr f :reduction_byref))] (if (seq? b) (mapv true? (nth b 2 [])) []))
+        decls (mapv #(lookup-symbol "omp.declare_reduction" (sym-name %)) syms)]
+    (doseq [d decls] (when-not (= 6 (count (l/op-regions d))) (fail "omp.declare_reduction's regions")))
+    {:args (subvec args start (+ start (count vars)))
+     :vars vars
+     :decls decls
+     :byref (if (seq byref) byref (vec (repeat (count vars) false)))
+     :priv (atom (vec (repeat (count vars) nil)))
+     :map (atom {})
+     :deferred (atom [])}))
+
+(defn- has-region? [d k] (seq (l/region-blocks (region-n d k))))
+(defn- decl-type [d] (l/ltype (l/attr d :type)))
+(defn- note-var! [ri i v] (swap! (:map ri) (fn [m] (let [k (nth (:vars ri) i)] (if (contains? m k) m (assoc m k v))))))
+
+(defn- reduction-alloca!
+  "The private copy of a reduction: CreateAlloca of its type, then CreatePointerBitCastOrAddrSpaceCast to ptr."
+  [t]
+  (when (not= (ompb/alloca-as) 0) (ompb/orefuse "a reduction variable's addrspacecast (the alloca address space not 0)"))
+  (ompb/alloca! t nil))
+
+(defn- alloc-reduction-vars!
+  "allocReductionVars: at the alloca block's terminator, each reduction's private copy: by value an alloca of its type (the
+  block argument); by reference with an alloc region, the region inlined (omp.reduction.alloc), an alloca of the type to hold
+  what it yields (stored later: the deferred stores), the block argument what it yields; by reference without one, nothing yet."
+  [ri [ab _]]
+  (cfg/with-guard
+    (cfg/restore-ip! [ab (cfg/term-id ab)])
+    (doseq [[i d] (map-indexed vector (:decls ri))]
+      (if (nth (:byref ri) i)
+        (when (has-region? d 0)
+          (let [ys (with-isolated-values (inline-convert-regions! (region-n d 0) "omp.reduction.alloc"))
+                _ (when-not (= 1 (count ys)) (fail "expected one allocation to be yielded"))
+                _ (cfg/restore-ip! [ab (cfg/term-id ab)])
+                var (reduction-alloca! (decl-type d))
+                y (first ys)
+                _ (when-not (= 'ptr (:t y)) (ompb/orefuse "an alloc region's yield in another address space (an addrspacecast)"))]
+            (swap! (:deferred ri) conj [y var])
+            (swap! (:priv ri) assoc i var)
+            (l/map-value! (nth (:args ri) i) y)
+            (note-var! ri i y)))
+        (let [var (reduction-alloca! (decl-type d))]
+          (l/map-value! (nth (:args ri) i) var)
+          (swap! (:priv ri) assoc i var)
+          (note-var! ri i var))))))
+
+(defn- map-init-args!
+  "mapInitializationArgs: the init region's mold argument the variable (loaded as omp_orig when the mold is no pointer and the
+  variable is one), its allocation argument (when it has two) the reductionVariableMap's value."
+  [ri d i]
+  (let [args (l/mlir-block-args (first (l/region-blocks (region-n d 1))))
+        [mold mt] (first args)
+        src (l/value-of (nth (:vars ri) i))
+        orig (if (and (not (ir/ptr-type? (l/ltype mt))) (ir/ptr-type? (:t src))) (ompb/load! (l/ltype mt) src "omp_orig") src)]
+    (l/map-value! mold orig)
+    (when (> (count args) 1) (l/map-value! (first (second args)) (get @(:map ri) (nth (:vars ri) i))))))
+
+(defn- init-reduction-vars!
+  "initReductionVars: a block omp.reduction.init split off at the builder; the by-reference copies without an alloc region
+  allocated at the latest alloca block's terminator; at the init block the deferred stores, then each init region inlined
+  (omp.reduction.neutral) and what it yields stored: by value into the private copy, by reference (no alloc region) into the
+  new alloca, which becomes the private variable (the block argument the yield)."
+  [ri ab]
+  (when (seq (:vars ri))
+    (let [init-b (cfg/split-bb! l/*fn* true "omp.reduction.init")
+          _ (cfg/restore-ip! [ab (cfg/term-id ab)])
+          byref-vars (vec (for [[i d] (map-indexed vector (:decls ri))]
+                            (when (and (nth (:byref ri) i) (not (has-region? d 0))) (reduction-alloca! (decl-type d)))))]
+      (set-ip-possibly-empty! init-b)
+      (doseq [[v a] @(:deferred ri)] (ompb/store! v a))
+      (doseq [[i d] (map-indexed vector (:decls ri))]
+        (let [ys (with-isolated-values
+                   (map-init-args! ri d i)
+                   (inline-convert-regions! (region-n d 1) "omp.reduction.neutral"))]
+          (when-not (= 1 (count ys))
+            (fail "expected one value to be yielded from the reduction neutral element declaration region"))
+          (set-ip-possibly-empty!)
+          (cond
+            (and (nth (:byref ri) i) (has-region? d 0)) nil
+            (nth (:byref ri) i) (let [bv (nth byref-vars i)]
+                                  (ompb/store! (first ys) bv)
+                                  (swap! (:priv ri) assoc i bv)
+                                  (l/map-value! (nth (:args ri) i) (first ys))
+                                  (note-var! ri i (first ys)))
+            :else (ompb/store! (first ys) (nth @(:priv ri) i))))))))
+
+(defn- region-gen
+  "A generator inlining the decl's region `k` at the point (MLIR's builder restored there), its two arguments `a` and `b`; what it
+  yields."
+  [d k block-name]
+  (fn [ip a b]
+    (cfg/restore-ip! ip)
+    (with-isolated-values
+      (let [region (region-n d k)
+            [[x] [y]] (l/mlir-block-args (first (l/region-blocks region)))]
+        (l/map-value! x a)
+        (l/map-value! y b)
+        (inline-convert-regions! region block-name)))))
+
+(defn- reduction-infos
+  "collectReductionInfo: each reduction's element type (the decl's type), variable, private copy, combiner (makeReductionGen:
+  omp.reduction.nonatomic.body, its one yield) and atomic generator (makeAtomicReductionGen: omp.reduction.atomic.body, none
+  yielded; nil without an atomic region)."
+  [ri]
+  (vec (for [[i d] (map-indexed vector (:decls ri))]
+         (let [gen (region-gen d 2 "omp.reduction.nonatomic.body")
+               agen (region-gen d 3 "omp.reduction.atomic.body")]
+           {:et (decl-type d)
+            :var (l/value-of (nth (:vars ri) i))
+            :priv (nth @(:priv ri) i)
+            :gen (fn [ip a b] (let [ys (gen ip a b)]
+                                (when-not (= 1 (count ys)) (fail "expected a single element"))
+                                (first ys)))
+            :atomic-gen (when (has-region? d 3)
+                          (fn [ip _ a b] (let [ys (agen ip a b)] (when (seq ys) (fail "an atomic region's yield")))))}))))
+
+(defn- reduction-cleanup!
+  "inlineOmpRegionCleanup of the decls' cleanup regions (omp.reduction.cleanup) on the private copies, loaded."
+  [ri]
+  (inline-cleanup! (mapv #(region-n % 4) (:decls ri)) @(:priv ri) "omp.reduction.cleanup" true))
+
+(defn- task-reduction-mod?
+  "isTaskReductionMod: the reduction clause's task modifier with reductions (emitTaskReductionInitCall's scope)."
+  [f ri]
+  (and (seq (:vars ri)) (= "task" (some-> (l/attr f :reduction_mod) l/enum-str))))
+
+(declare task-reduction-init-call! task-reduction-modifier-fini!)
+
+(defn- create-reductions-and-cleanup!
+  "createReductionsAndCleanup: an unreachable at the builder as createReductions' point, then (not teams) the barrier of a
+  worksharing loop at its continuation (a location of no debug location), the unreachable erased, the cleanup regions inlined."
+  ([ri alloca-ip nowait?] (create-reductions-and-cleanup! ri alloca-ip nowait? false))
+  ([ri alloca-ip nowait? teams?]
+   (when (seq (:vars ri))
+     (let [infos (reduction-infos ri)
+           tmp (cfg/emit-unreachable!)
+           tb l/*insert*]
+       (cfg/restore-ip! [tb (:id tmp)])
+       (let [cont-ip (ompb/create-reductions! alloca-ip infos (:byref ri) nowait?)]
+         (if teams?
+           (do (cfg/erase! (cfg/block-containing l/*fn* (:id tmp)) (:id tmp))
+               (cfg/restore-ip! cont-ip))
+           (do (cfg/restore-ip! cont-ip)
+               (set! l/*cur-loc* nil)
+               (let [after (ompb/create-barrier! :for false true)]
+                 (cfg/erase! (cfg/block-containing l/*fn* (:id tmp)) (:id tmp))
+                 (cfg/restore-ip! after)))))
+       (reduction-cleanup! ri)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The constructs
+
+(defn- check-parallel!
+  "checkImplementationStatus of omp.parallel: allocate, a reduction modifier other than task (and task with a by-ref reduction),
+  num_threads with more than one value."
+  [f s]
+  (when (or (seq (:allocate_vars s)) (seq (:allocator_vars s))) (todo! f "allocate"))
+  (when-let [m (l/attr f :reduction_mod)]
+    (let [m (l/enum-str m)]
+      (when (not= m "defaultmod")
+        (if (not= m "task")
+          (todo! f "reduction with modifier")
+          (when (some true? (map l/resolve-alias (let [b (l/resolve-alias (l/attr f :reduction_byref))] (if (seq? b) (nth b 2 []) []))))
+            (todo! f "task reduction modifier with by-ref reduction"))))))
+  (when (> (count (:num_threads_vars s)) 1) (todo! f "num_threads with multi-dimensional values")))
+
+(defn- convert-parallel!
+  "convertOmpParallel: createParallel with the body (allocatePrivateVars, initPrivateVars, copyFirstPrivateVars, the region
+  converted as omp.par.region under an alloca frame), the privatization callback (the value itself), the finalization callback
+  (the private variables' dealloc regions; a cancellation barrier when cancellable)."
+  [f]
+  (let [s (segs f)
+        _ (check-parallel! f s)
+        info (private-vars-info f (:private_vars s) 0)
+        ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
+        task-mod? (task-reduction-mod? f ri)
+        cancellable? (construct-cancellable? f)
+        region (first (l/op-regions f))
+        if-cond (when-let [c (first (:if_expr s))] (l/value-of c))
+        num-threads (when-let [n (first (:num_threads_vars s))] (l/value-of n))
+        pb (when-let [a (l/attr f :proc_bind_kind)] (l/enum-str a))
+        [alloca-ip dealloc] (find-alloc-insert-points!)
+        body-gen (fn [alloca-ip code-ip _exit]
+                   (allocate-private-vars! info alloca-ip)
+                   (let [ab (first alloca-ip)
+                         alloca-ip [ab (cfg/term-id ab)]]
+                     (alloc-reduction-vars! ri alloca-ip)
+                     (cfg/restore-ip! code-ip)
+                     (init-private-vars! info)
+                     (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
+                     (init-reduction-vars! ri ab)
+                     (when task-mod?
+                       (task-reduction-init-call! (:decls ri) @(:priv ri) "__omp_taskred_mod_" alloca-ip true false))
+                     (let [[cont _] (binding [*alloc-stack* (conj *alloc-stack* {:ip alloca-ip :dealloc dealloc})]
+                                      (convert-omp-op-regions! region "omp.par.region" false))]
+                       ;; the reductions at the continuation's terminator, an unreachable their point
+                       (when (seq (:vars ri))
+                         (let [infos (reduction-infos ri)]
+                           (cfg/restore-ip! [cont (cfg/term-id cont)])
+                           (when task-mod? (task-reduction-modifier-fini! false))
+                           (let [tmp (cfg/emit-unreachable!)]
+                             (cfg/restore-ip! [cont (:id tmp)])
+                             (let [after (ompb/create-reductions! alloca-ip infos (:byref ri) false)]
+                               (cfg/erase! (cfg/block-containing l/*fn* (:id tmp)) (:id tmp))
+                               (cfg/restore-ip! after))))))))
+        fini (fn [code-ip]
+               (let [old (cfg/ip)]
+                 (cfg/restore-ip! code-ip)
+                 (reduction-cleanup! ri)
+                 (cleanup-private-vars! info)
+                 (when cancellable? (ompb/create-barrier! :unknown false false))
+                 (cfg/restore-ip! old)))
+        priv (fn [_alloca-ip code-ip _v inner] [code-ip inner])
+        after (ompb/create-parallel! {:outer-alloc-ip alloca-ip :dealloc-blocks dealloc :body-gen body-gen :priv priv :fini fini
+                                      :if-cond if-cond :num-threads num-threads :proc-bind pb :cancellable? cancellable?})]
+    (cfg/restore-ip! after)))
+
+(def ^:private loop-wrappers "LoopWrapperInterface's ops." #{"omp.wsloop" "omp.simd" "omp.distribute" "omp.loop" "omp.taskloop.wrapper"})
+
+(def ^:dynamic *loop-info*
+  "The OpenMPLoopInfoStackFrame of the outermost loop wrapper being converted: an atom of the CanonicalLoopInfo its loop nest
+  made."
+  nil)
+
+(def ^:dynamic *distribute-op* "The omp.distribute whose region is being converted (a nested wsloop's parent)." nil)
+
+(defn- direct-parent "The omp op around the current one (its parent op, as far as omp ops nest)." []
+  (let [ps *omp-parents*] (when (> (count ps) 1) (nth ps (- (count ps) 2)))))
+
+(defn- check-wsloop!
+  "checkImplementationStatus of omp.wsloop: allocate, order, a reduction modifier other than task."
+  [f s]
+  (when (or (seq (:allocate_vars s)) (seq (:allocator_vars s))) (todo! f "allocate"))
+  (when (or (l/attr f :order) (l/attr f :order_mod)) (todo! f "order"))
+  (when-let [m (l/attr f :reduction_mod)]
+    (let [m (l/enum-str m)]
+      (when (not= m "defaultmod")
+        (if (not= m "task")
+          (todo! f "reduction with modifier")
+          (when (some true? (let [b (l/resolve-alias (l/attr f :reduction_byref))] (if (seq? b) (nth b 2 []) [])))
+            (todo! f "task reduction modifier with by-ref reduction")))))))
+
+(defn- sext-or-trunc!
+  "IRBuilder<TargetFolder>::CreateSExtOrTrunc."
+  [v t]
+  (let [a (long (ir/int-width (:t v))) b (long (ir/int-width t))]
+    (cond (= a b) v (> a b) (l/cast! 'trunc v t) :else (l/cast! 'sext v t))))
+
+(defn- linear-processor!
+  "LinearClauseProcessor's registerType, createLinearVar and initLinearStep: each linear variable's type
+  (linear_var_types), its .linear_var and .linear_result allocas at the builder, its original (a private variable's own when
+  it is one: `info`'s), its step."
+  [f s info]
+  (when (seq (:linear_vars s))
+    (let [types (mapv l/ltype (let [a (l/resolve-alias (l/attr f :linear_var_types))] (if (sequential? a) a [])))
+          vars (:linear_vars s)]
+      (when-not (= (count types) (count vars)) (fail "linear_var_types"))
+      (let [xs (vec (for [[i v] (map-indexed vector vars)]
+                      (let [k (when info (first (keep-indexed #(when (= v %2) %1) (:vars info))))
+                            orig (if k (nth @(:llvm info) k) (l/value-of v))
+                            pre (ompb/alloca! (types i) ".linear_var")
+                            tmp (ompb/alloca! (types i) ".linear_result")]
+                        {:t (types i) :pre pre :tmp tmp :orig orig})))]
+        {:vars (mapv (fn [x st] (assoc x :step (l/value-of st))) xs (:linear_step_vars s))
+         :fini (atom nil)}))))
+
+(defn- init-linear-vars!
+  "initLinearVar: at the preheader's terminator each original loaded and stored to its .linear_var."
+  [lp pre]
+  (cfg/restore-ip! [pre (cfg/term-id pre)])
+  (doseq [{:keys [t pre orig]} (:vars lp)] (ompb/store! (ompb/load! t orig nil) pre)))
+
+(defn- update-linear-vars!
+  "updateLinearVar: at the body's terminator each variable's start plus the induction variable times the step (integers in its
+  type; floats: the product in the induction variable's, then sitofp and fadd) stored to its .linear_result."
+  [lp body iv]
+  (cfg/restore-ip! [body (cfg/term-id body)])
+  (doseq [{:keys [t pre tmp step]} (:vars lp)]
+    (cond
+      (ir/int-width t) (let [iv (sext-or-trunc! iv t)
+                             step (sext-or-trunc! step t)
+                             start (ompb/load! t pre nil)
+                             m (ompb/bin! 'mul iv step nil [])]
+                         ;; the control's broken rule :omp: the start and the product exchanged
+                         (ompb/store! (if (ir/*broken* :omp) (ompb/bin! 'add m start nil []) (ompb/bin! 'add start m nil [])) tmp))
+      (ir/fp-type? t) (let [step (sext-or-trunc! step (:t iv))
+                               m (ompb/bin! 'mul iv step nil [])
+                               start (ompb/load! t pre nil)
+                               fm (l/cast! 'sitofp m t)]
+                           (ompb/store! (ompb/bin! 'fadd start fm nil []) tmp))
+      :else (fail "Linear variable must be of integer or floating-point type"))))
+
+(defn- split-linear-fini!
+  "splitLinearFiniBB: the loop's exit split at its terminator (omp_loop.linear_finalization), that block split twice
+  (omp_loop.linear_exit, then omp_loop.linear_lastiter_exit between)."
+  [lp exit]
+  (let [fnrec l/*fn*
+        fin (cfg/split-block! fnrec exit (cfg/term-id exit) "omp_loop.linear_finalization")
+        lexit (cfg/split-block! fnrec fin (cfg/term-id fin) "omp_loop.linear_exit")
+        last-exit (cfg/split-block! fnrec fin (cfg/term-id fin) "omp_loop.linear_lastiter_exit")]
+    (reset! (:fini lp) {:fin fin :exit lexit :last-exit last-exit})))
+
+(defn- finalize-linear-vars!
+  "finalizeLinearVar: at the finalization block whether p.lastiter is not 0, at the last iteration's block each
+  .linear_result stored to its original, the finalization block's branch made conditional on it, an explicit barrier at the
+  exit's terminator."
+  [lp last-iter]
+  (let [{:keys [fin exit last-exit]} @(:fini lp)]
+    (cfg/restore-ip! [fin (cfg/term-id fin)])
+    (let [last? (ompb/icmp! "ne" (ompb/load! 'i32 last-iter nil) (ir/c-int 'i32 0) nil)]
+      (cfg/restore-ip! [last-exit (cfg/term-id last-exit)])
+      (doseq [{:keys [t tmp orig]} (:vars lp)] (ompb/store! (ompb/load! t tmp nil) orig))
+      (let [old (cfg/term-id fin)]
+        (cfg/restore-ip! [fin old])
+        (cfg/emit-condbr! last? last-exit exit)
+        (cfg/erase! fin old))
+      (cfg/restore-ip! [exit (cfg/term-id exit)])
+      (ompb/create-barrier! :barrier false true))))
+
+(defn- emit-linear-stores!
+  "emitStoresForLinearVar: at the builder each .linear_result stored to its original."
+  [lp]
+  (doseq [{:keys [t tmp orig]} (:vars lp)] (ompb/store! (ompb/load! t tmp nil) orig)))
+
+(defn- rewrite-in-place!
+  "rewriteInPlace: the uses of each original in the blocks from the body to the latch (successors, not past the latch) made
+  its .linear_result's."
+  [lp body latch]
+  (let [seen (java.util.IdentityHashMap.)
+        _ (loop [work [body]]
+            (when-let [b (peek work)]
+              (let [work (pop work)]
+                (.put seen (:id b) true)
+                (recur (if (cfg/same? b latch)
+                         work
+                         (into work (remove #(.containsKey seen (:id %)) (cfg/distinct-blocks (cfg/successors b)))))))))]
+    (doseq [{:keys [orig tmp]} (:vars lp)
+            [b id] (vec (cfg/users l/*fn* orig)) :when (.containsKey seen (:id b))]
+      (cfg/replace-uses-in! b id orig tmp))))
+
+(defn- convert-wsloop!
+  "convertOmpWsloop on the host: the private variables (allocatePrivateVars, initPrivateVars, copyFirstPrivateVars), the
+  region converted as omp.wsloop.region (its loop nest a canonical loop), then applyWorkshareLoop with the schedule, the
+  private variables' dealloc regions after the loop."
+  [f]
+  (let [s (segs f)
+        _ (check-wsloop! f s)
+        _ (when (construct-cancellable? f) (ompb/orefuse "a cancellable worksharing loop (O4)"))
+        region (first (l/op-regions f))
+        ;; getWrappedLoop: the loop nest inside the nested wrappers
+        loop-op (loop [o (first (l/mlir-block-ops (first (l/region-blocks region))))]
+                  (cond (= "omp.loop_nest" (l/op-name o)) o
+                        (loop-wrappers (l/op-name o)) (recur (first (l/mlir-block-ops (first (l/region-blocks (first (l/op-regions o)))))))
+                        :else (fail (str "omp.wsloop around " (l/op-name o)))))
+        step (l/value-of (nth (l/op-operands loop-op) (* 2 (quot (count (l/op-operands loop-op)) 3))))
+        iv-t (:t step)
+        kind (some-> (l/attr f :schedule_kind) l/enum-str)
+        chunk (when-let [c (first (:schedule_chunk s))] (sext-or-trunc! (l/value-of c) iv-t))
+        ;; the direct parent a distribute: 'distribute parallel do', its dist_schedule
+        dist (when (= "omp.distribute" (direct-parent)) (or *distribute-op* (fail "the omp.distribute around omp.wsloop")))
+        has-dist? (and dist (l/flag? dist :dist_schedule_static))
+        dist-chunk (when dist (when-let [c (first (:dist_schedule_chunk_size (segs dist)))] (sext-or-trunc! (l/value-of c) iv-t)))
+        info (private-vars-info f (:private_vars s) 0)
+        ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
+        [alloca-ip _] (find-alloc-insert-points!)
+        _ (allocate-private-vars! info alloca-ip)
+        _ (alloc-reduction-vars! ri alloca-ip)
+        _ (init-private-vars! info)
+        _ (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
+        _ (init-reduction-vars! ri (first alloca-ip))
+        task-mod? (task-reduction-mod? f ri)
+        _ (when task-mod? (task-reduction-init-call! (:decls ri) @(:priv ri) "__omp_taskred_mod_" alloca-ip true true))
+        ordered? (some? (l/attr f :ordered))
+        mod (some-> (l/attr f :schedule_mod) l/enum-str)
+        simd? (l/flag? f :schedule_simd)
+        needs-barrier? (not (l/flag? f :nowait))
+        _ (ompb/push-fini! (fn [_] nil) :for false)
+        dl l/*cur-loc*
+        lp (linear-processor! f s nil)
+        [cont _] (convert-omp-op-regions! region "omp.wsloop.region" false true)
+        cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
+    (when lp
+      (init-linear-vars! lp (ompb/cli-preheader cli))
+      (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
+      (update-linear-vars! lp (ompb/cli-body cli) (ompb/cli-indvar cli))
+      (split-linear-fini! lp (:exit cli)))
+    (cfg/restore-ip! [cont (cfg/first-id cont)])
+    (when lp (rewrite-in-place! lp (ompb/cli-body cli) (:latch cli)))
+    (ompb/apply-workshare-loop! dl cli alloca-ip needs-barrier? kind chunk simd? (= mod "monotonic") (= mod "nonmonotonic") ordered?
+                                (if dist :distribute-for :for) has-dist? dist-chunk)
+    (when lp
+      (let [old (cfg/ip)]
+        (finalize-linear-vars! lp (or (ompb/last-iter) (fail "`lastiter` in CanonicalLoopInfo is nullptr")))
+        (cfg/restore-ip! old)))
+    (ompb/pop-fini!)
+    (when task-mod? (task-reduction-modifier-fini! true))
+    (create-reductions-and-cleanup! ri alloca-ip (l/flag? f :nowait))
+    (cleanup-private-vars! info)))
+
+(defn- convert-loop-nest!
+  "convertOmpLoopNest: a canonical loop per induction variable (signed, the trip counts computed before the outermost), the
+  region converted in the innermost body as omp.loop_nest.region; the first collapse_num_loops loops collapsed (collapseLoops),
+  the loop wrapper's loop (tiling: O3b). The builder after the original outermost loop."
+  [f]
+  (let [opds (vec (l/op-operands f))
+        n (quot (count opds) 3)
+        lbs (subvec opds 0 n) ubs (subvec opds n (* 2 n)) steps (subvec opds (* 2 n))
+        region (first (l/op-regions f))
+        ivs (region-entry-args region)
+        inclusive? (l/flag? f :loop_inclusive)
+        dl l/*cur-loc*
+        omp-ip (cfg/ip)
+        clis (atom [])
+        body-ips (atom [])
+        body-gen (fn [ip iv]
+                   (l/map-value! (nth ivs (count @clis)) iv)
+                   (swap! body-ips conj ip)
+                   (when (= (count @clis) (dec n))
+                     (cfg/restore-ip! ip)
+                     (let [[cont _] (convert-omp-op-regions! region "omp.loop_nest.region" false)]
+                       (cfg/restore-ip! [cont (cfg/first-id cont)]))))]
+    (when (l/attr f :tile_sizes) (ompb/orefuse "omp.loop_nest's tile sizes (O3b)"))
+    (dotimes [i n]
+      (let [[loc compute] (if (zero? i) [omp-ip omp-ip] [(peek @body-ips) (ompb/cli-preheader-ip (first @clis))])
+            cli (binding [l/*cur-loc* dl]
+                  (ompb/create-canonical-loop! loc body-gen (l/value-of (lbs i)) (l/value-of (ubs i)) (l/value-of (steps i))
+                                               true inclusive? compute "loop"))]
+        (swap! clis conj cli)))
+    ;; collapseLoops of the first collapse_num_loops loops; the builder after the original outermost loop
+    (let [after (ompb/cli-after-ip (first @clis))
+          k (long (or (some-> (l/attr f :collapse_num_loops) l/int-value) 1))
+          top (ompb/collapse-loops! (subvec @clis 0 (max 1 (min k n))) dl)]
+      (when *loop-info* (reset! *loop-info* top))
+      (cfg/restore-ip! after))))
+
+(defn- inlined-body-gen
+  "The body callback of an inlined construct: its region converted at the point (named `block-name`)."
+  [region block-name]
+  (fn [_ code-ip _]
+    (cfg/restore-ip! code-ip)
+    (convert-omp-op-regions! region block-name false)))
+
+(defn- no-fini "A finalization callback doing nothing (the constructs' TODO for variables with finalizers)." [_] nil)
+
+(defn- check-allocate! [f s] (when (or (seq (:allocate_vars s)) (seq (:allocator_vars s))) (todo! f "allocate")))
+(defn- check-private! [f s] (when (or (seq (:private_vars s)) (l/attr f :private_syms)) (todo! f "privatization")))
+(defn- check-reduction-modifier!
+  "checkReduction: a modifier other than the default (task supported on parallel, wsloop and sections, by value)."
+  [f task-ok?]
+  (when-let [m (some-> (l/attr f :reduction_mod) l/enum-str)]
+    (when (not= m "defaultmod")
+      (if (not (and task-ok? (= m "task")))
+        (todo! f "reduction with modifier")
+        (when (some true? (let [b (l/resolve-alias (l/attr f :reduction_byref))] (if (seq? b) (nth b 2 []) [])))
+          (todo! f "task reduction modifier with by-ref reduction"))))))
+
+(defn- convert-master! [f]
+  (cfg/restore-ip! (ompb/create-master! (inlined-body-gen (first (l/op-regions f)) "omp.master.region") no-fini)))
+
+(defn- convert-masked! [f]
+  (let [filter (if-let [v (first (l/op-operands f))] (l/value-of v) (ir/c-int 'i32 0))]
+    (cfg/restore-ip! (ompb/create-masked! (inlined-body-gen (first (l/op-regions f)) "omp.masked.region") no-fini filter))))
+
+(defn- convert-critical!
+  "convertOmpCritical: createCritical with the name's lock (\"\" unnamed) and, named, the hint of its omp.critical.declare."
+  [f]
+  (let [nm (when-let [a (l/attr f :name)] (sym-name a))
+        hint (when nm
+               (let [d (lookup-symbol "omp.critical.declare" nm)]
+                 (ir/c-int 'i32 (long (or (some-> (l/attr d :hint) l/int-value) 0)))))]
+    (cfg/restore-ip! (ompb/create-critical! (inlined-body-gen (first (l/op-regions f)) "omp.critical.region") no-fini
+                                            (or nm "") hint))))
+
+(defn- convert-ordered-region! [f]
+  (cfg/restore-ip! (ompb/create-ordered-threads-simd! (inlined-body-gen (first (l/op-regions f)) "omp.ordered.region") no-fini
+                                                      (not (l/flag? f :par_level_simd)))))
+
+(defn- convert-ordered!
+  "convertOmpOrdered: createOrderedDepend for each group of doacross_num_loops values (.cnt.addr), a dependence source or sink."
+  [f]
+  (let [source? (= "dependsource" (l/enum-str (l/attr f :doacross_depend_type)))
+        n (long (l/int-value (l/attr f :doacross_num_loops)))
+        vals (mapv l/value-of (l/op-operands f))]
+    (doseq [group (partition n vals)]
+      (let [[alloca-ip _] (find-alloc-insert-points!)]
+        (cfg/restore-ip! (ompb/create-ordered-depend! alloca-ip (vec group) ".cnt.addr" source?))))))
+
+(defn- convert-single!
+  "convertOmpSingle: createSingle with the copyprivate variables and their functions."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (check-private! f s)
+        syms (let [a (l/resolve-alias (l/attr f :copyprivate_syms))] (if (sequential? a) a []))
+        fns (mapv #(or (l/lookup-global (sym-name %)) (fail (str "the copyprivate function " (sym-name %)))) syms)]
+    (cfg/restore-ip! (ompb/create-single! (inlined-body-gen (first (l/op-regions f)) "omp.single.region") no-fini (l/flag? f :nowait)
+                                          (mapv l/value-of (:copyprivate_vars s)) fns))))
+
+(defn- convert-scope!
+  "convertOmpScope: the private variables allocated and the reductions allocated and initialized before createScope, whose body
+  initializes and copies the private variables and converts the region (omp.scope.region), the finalization their dealloc
+  regions; then createReductionsAndCleanup."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (check-reduction-modifier! f false)
+        info (private-vars-info f (:private_vars s) 0)
+        ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
+        [alloca-ip _] (find-alloc-insert-points!)
+        _ (allocate-private-vars! info alloca-ip)
+        _ (alloc-reduction-vars! ri alloca-ip)
+        _ (init-reduction-vars! ri (first alloca-ip))
+        body (fn [_ code-ip _]
+               (cfg/restore-ip! code-ip)
+               (init-private-vars! info)
+               (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
+               (convert-omp-op-regions! (first (l/op-regions f)) "omp.scope.region" false))
+        fini (fn [code-ip] (let [old (cfg/ip)] (cfg/restore-ip! code-ip) (cleanup-private-vars! info) (cfg/restore-ip! old)))]
+    (cfg/restore-ip! (ompb/create-scope! body fini (l/flag? f :nowait)))
+    (create-reductions-and-cleanup! ri alloca-ip (l/flag? f :nowait))))
+
+(defn- convert-sections!
+  "convertOmpSections: the reductions allocated and initialized, a generator per omp.section (its block arguments the
+  sections' reduction arguments, its region omp.section.region), createSections (none: nothing), createReductionsAndCleanup."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (check-private! f s)
+        _ (check-reduction-modifier! f true)
+        ri (reduction-info f (:reduction_vars s) 0)
+        [alloca-ip _] (find-alloc-insert-points!)
+        _ (alloc-reduction-vars! ri alloca-ip)
+        _ (init-reduction-vars! ri (first alloca-ip))
+        region (first (l/op-regions f))
+        outer-args (region-entry-args region)
+        secs (filter #(= "omp.section" (l/op-name %)) (l/mlir-block-ops (first (l/region-blocks region))))
+        gens (vec (for [sec secs]
+                    (fn [_ code-ip _]
+                      (cfg/restore-ip! code-ip)
+                      (let [sr (first (l/op-regions sec))]
+                        (doseq [[a b] (map vector outer-args (region-entry-args sr))] (l/map-value! b (l/value-of a)))
+                        (convert-omp-op-regions! sr "omp.section.region" false)))))]
+    (when (seq gens)
+      (when (task-reduction-mod? f ri)
+        (task-reduction-init-call! (:decls ri) @(:priv ri) "__omp_taskred_mod_" alloca-ip true true))
+      (let [[aip _] (find-alloc-insert-points!)
+            after (ompb/create-sections! aip gens no-fini (construct-cancellable? f) (l/flag? f :nowait))]
+        (cfg/restore-ip! after)
+        (when (task-reduction-mod? f ri) (task-reduction-modifier-fini! true))
+        (create-reductions-and-cleanup! ri aip (l/flag? f :nowait))))))
+
+(defn- atomic-ordering
+  "convertAtomicOrdering: the memory_order clause's ordering (monotonic without one, or relaxed)."
+  [f]
+  (case (some-> (l/attr f :memory_order) l/enum-str)
+    "seq_cst" :seq_cst "acq_rel" :acq_rel "acquire" :acquire "release" :release
+    :monotonic))
+
+(def ^:private rmw-binops
+  "convertBinOpToAtomic: the LLVM dialect ops an atomicrmw does (others: BAD_BINOP, a compare-exchange loop)."
+  {"llvm.add" :add "llvm.sub" :sub "llvm.and" :and "llvm.or" :or "llvm.xor" :xor "llvm.intr.umax" :umax "llvm.intr.umin" :umin
+   "llvm.fadd" :fadd "llvm.fsub" :fsub})
+
+(defn- update-binop
+  "An omp.atomic.update's region of two ops: [binop x-binop? expr-value] of its first op (the region argument among its
+  operands, else the error); else [:bad false nil]."
+  [u]
+  (let [b (first (l/region-blocks (first (l/op-regions u))))
+        ops (l/mlir-block-ops b)
+        arg (ffirst (l/mlir-block-args b))]
+    (if (= 2 (count ops))
+      (let [inner (first ops)
+            opds (vec (l/op-operands inner))]
+        (when-not (some #(= arg %) opds)
+          (fail "no atomic update operation with region argument as operand found inside atomic.update region"))
+        (let [xb? (= arg (first opds))
+              e (if xb? (second opds) (first opds))]
+          [(get rmw-binops (l/op-name inner) :bad) xb? (l/value-of e)]))
+      [:bad false nil])))
+
+(defn- update-fn
+  "The update callback: the region's block converted at the end of the builder's block, its argument the old value; what its
+  omp.yield yields (the builder's location left at its last op's)."
+  [u]
+  (fn [old]
+    (let [b (first (l/region-blocks (first (l/op-regions u))))]
+      (l/map-value! (ffirst (l/mlir-block-args b)) old)
+      (convert-block-ops! b)
+      (set! l/*cur-loc* (dbg/translate-loc (l/op-loc (last (l/mlir-block-ops b))) (:sp @l/*fn*)))
+      (let [ys (l/operand-values (last (l/mlir-block-ops b)))]
+        (when-not (= 1 (count ys)) (fail "terminator must be omp.yield op and it must have exactly one argument"))
+        (first ys)))))
+
+(defn- convert-atomic-read! [f]
+  (let [[alloca-ip _] (find-alloc-insert-points!)
+        [x v] (l/operand-values f)]
+    (cfg/restore-ip! (ompb/create-atomic-read! alloca-ip x (l/ltype (l/attr f :element_type)) v (atomic-ordering f)))))
+
+(defn- convert-atomic-write! [f]
+  (let [[alloca-ip _] (find-alloc-insert-points!)
+        [x e] (l/operand-values f)]
+    (cfg/restore-ip! (ompb/create-atomic-write! alloca-ip x (:t e) e (atomic-ordering f)))))
+
+(defn- convert-atomic-update! [f]
+  (let [[op x-binop? e] (update-binop f)
+        x (first (l/operand-values f))
+        xt (l/ltype (second (first (l/mlir-block-args (first (l/region-blocks (first (l/op-regions f))))))))
+        [alloca-ip _] (find-alloc-insert-points!)]
+    (cfg/restore-ip! (ompb/create-atomic-update! alloca-ip x xt e (atomic-ordering f) op (update-fn f) x-binop?))))
+
+(defn- convert-atomic-capture!
+  "convertOmpAtomicCapture: the region's omp.atomic.read and its omp.atomic.update (postfix when second) or omp.atomic.write
+  (postfix, its expression the update)."
+  [f]
+  (let [ops (l/mlir-block-ops (first (l/region-blocks (first (l/op-regions f)))))
+        by (fn [nm] (first (filter #(= nm (l/op-name %)) ops)))
+        rd (by "omp.atomic.read") u (by "omp.atomic.update") wr (by "omp.atomic.write")
+        [op x-binop? e postfix?] (if wr
+                                   [:bad false (second (l/operand-values wr)) true]
+                                   (let [[op xb? e] (update-binop u)] [op xb? e (identical? (second ops) u)]))
+        [x v] (l/operand-values rd)
+        xt (l/ltype (l/attr rd :element_type))
+        upd (if wr (fn [_] (second (l/operand-values wr))) (update-fn u))
+        [alloca-ip _] (find-alloc-insert-points!)]
+    (cfg/restore-ip! (ompb/create-atomic-capture! alloca-ip x xt v e (atomic-ordering f) op upd (some? u) postfix? x-binop?))))
+
+(defn- bool-array
+  "A DenseBoolArrayAttr's values ((array i1 [...]))."
+  [a]
+  (let [b (l/resolve-alias a)] (if (seq? b) (mapv true? (nth b 2 [])) [])))
+
+(defn- region-ops
+  "Every op of the region, nested ones too."
+  [region]
+  (for [b (l/region-blocks region), o (l/mlir-block-ops b), x (cons o (mapcat region-ops (l/op-regions o)))] x))
+
+(defn- reads-from-mold?
+  "PrivateClauseOp::readsFromMold: the init region's mold argument used, or a copy region."
+  [d]
+  (let [init (region-n d 0)]
+    (boolean (or (when (seq (l/region-blocks init))
+                   (let [mold (first (region-entry-args init))]
+                     (some (fn [o] (or (some #(= mold %) (l/op-operands o))
+                                       (some #(= mold %) (flatten (seq (l/op-succ o))))))
+                           (region-ops init))))
+                 (seq (l/region-blocks (region-n d 1)))))))
+
+(defn- init-private-var!
+  "initPrivateVar: the private variable itself when the init region is empty, else the region inlined at the builder
+  (omp.private.init) with the mold (the variable's value; `llvm-mold?`: `mlir-var` is the LLVM value already) and the private
+  storage, what it yields."
+  [d mlir-var llvm-priv & [llvm-mold?]]
+  (let [region (region-n d 0)]
+    (if (empty? (l/region-blocks region))
+      llvm-priv
+      (with-isolated-values
+        (let [[mold priv] (region-entry-args region)]
+          (l/map-value! mold (if llvm-mold? mlir-var (l/value-of mlir-var)))
+          (l/map-value! priv llvm-priv)
+          (let [ys (inline-convert-regions! region "omp.private.init")]
+            (when-not (= 1 (count ys)) (fail "expected one allocation to be yielded"))
+            (first ys)))))))
+
+(def ^:private depend-kinds
+  "convertDependKind: the clause's kinds as RTLDependenceKindTy."
+  {"taskdependin" 1 "taskdependout" 3 "taskdependinout" 3 "taskdependmutexinoutset" 4 "taskdependinoutset" 8})
+
+(defn- depend-data
+  "buildDependDataLocator: each dependence's kind, its value's type and value."
+  [f vars]
+  (let [kinds (let [a (l/resolve-alias (l/attr f :depend_kinds))] (if (sequential? a) a []))]
+    (vec (for [[v k] (map vector vars kinds)]
+           (let [lv (l/value-of v)]
+             {:kind (or (depend-kinds (l/enum-str k)) (fail (str "the depend kind " (pr-str k)))) :t (:t lv) :v lv})))))
+
+(defn- taskred-decls
+  "collectAndValidateTaskloopRedDecls: the clause's omp.declare_reduction ops, a non-byref scalar's shape (one initializer
+  argument, no cleanup region, a combiner)."
+  [f syms-key clause op-name]
+  (let [syms (let [a (l/resolve-alias (l/attr f syms-key))] (if (sequential? a) a []))]
+    (vec (for [sym syms]
+           (let [d (lookup-symbol "omp.declare_reduction" (sym-name sym))]
+             (when-not (= 1 (count (l/mlir-block-args (first (l/region-blocks (region-n d 1))))))
+               (ompb/orefuse (str clause " with two-argument initializer in " op-name)))
+             (when (has-region? d 4) (ompb/orefuse (str clause " with cleanup region in " op-name)))
+             (when-not (has-region? d 2) (fail (str clause " declare_reduction is missing a combiner region")))
+             d)))))
+
+(defn- taskred-init-fn!
+  "emitTaskReductionInitFn: BASE.red.init(ptr %priv, ptr %orig), norecurse: the mold the original (loaded as omp.orig unless a
+  pointer), the initializer inlined (omp.taskred.init), what it yields stored to %priv."
+  [d base]
+  (let [nf (ompb/internal-fn! (str base ".red.init") '[ptr ptr] ["priv" "orig"] [:norecurse])
+        [priv orig] (:args @nf)
+        region (region-n d 1)]
+    (binding [l/*fn* nf l/*insert* (first (:blocks @nf)) l/*insert-before* nil l/*cur-loc* nil *alloc-stack* []]
+      (with-isolated-values
+        (let [[[mold mt]] (l/mlir-block-args (first (l/region-blocks region)))
+              ov (if (ir/ptr-type? (l/ltype mt)) orig (ompb/load! (l/ltype mt) orig "omp.orig"))]
+          (l/map-value! mold ov)
+          (let [ys (inline-convert-regions! region "omp.taskred.init")]
+            (when-not (= 1 (count ys)) (fail "expected one value yielded from reduction initializer"))
+            (ompb/store! (first ys) priv)
+            (cfg/emit-ret-void!)))))
+    nf))
+
+(defn- taskred-comb-fn!
+  "emitTaskReductionCombFn: BASE.red.comb(ptr %lhs, ptr %rhs), norecurse: both loaded (omp.lhs, omp.rhs), the combiner inlined
+  (omp.taskred.comb), what it yields stored to %lhs."
+  [d base]
+  (let [nf (ompb/internal-fn! (str base ".red.comb") '[ptr ptr] ["lhs" "rhs"] [:norecurse])
+        [lhs rhs] (:args @nf)
+        region (region-n d 2)
+        t (decl-type d)]
+    (binding [l/*fn* nf l/*insert* (first (:blocks @nf)) l/*insert-before* nil l/*cur-loc* nil *alloc-stack* []]
+      (with-isolated-values
+        (let [[[a] [b]] (l/mlir-block-args (first (l/region-blocks region)))
+              lv (ompb/load! t lhs "omp.lhs")
+              rv (ompb/load! t rhs "omp.rhs")]
+          (l/map-value! a lv)
+          (l/map-value! b rv)
+          (let [ys (inline-convert-regions! region "omp.taskred.comb")]
+            (when-not (= 1 (count ys)) (fail "expected one value yielded from reduction combiner"))
+            (ompb/store! (first ys) lhs)
+            (cfg/emit-ret-void!)))))
+    nf))
+
+(defn- task-reduction-init-call!
+  "emitTaskReductionInitCall: the kmp_taskred_input_t array .taskred.input at the alloca point, each entry (.taskred.elem) its
+  shared and original pointer, size, init and combiner functions (PREFIX + the decl's name), a null fini and flags 0; then
+  __kmpc_taskred_init(gtid, n, array) or (`modifier?`) __kmpc_taskred_modifier_init(ident, gtid, is_ws, n, array), named
+  .taskred.desc."
+  [decls origs prefix alloca-ip modifier? ws?]
+  (let [size-t (symbol (str "i" (ir/size-in-bits 'ptr)))
+        redt (ompb/named-struct-type! "kmp_taskred_input_t" ['ptr 'ptr size-t 'ptr 'ptr 'ptr 'i32])
+        n (count decls)
+        arrt (list 'array n redt)
+        arr (cfg/with-guard (cfg/restore-ip! alloca-ip) (ompb/alloca! arrt ".taskred.input"))]
+    (doseq [[i d] (map-indexed vector decls)]
+      (let [orig (nth origs i)
+            ;; a pointer of another address space cast to the generic one
+            orig (if (and (ir/ptr-type? (:t orig)) (pos? (long (ir/ptr-as (:t orig))))) (l/cast! 'addrspacecast orig 'ptr) orig)
+            et (decl-type d)
+            base (str prefix (l/attr d :sym_name))
+            init-fn (taskred-init-fn! d base)
+            comb-fn (taskred-comb-fn! d base)
+            elem (ompb/inbounds-gep2! arrt arr 0 i ".taskred.elem")
+            field! (fn [k v] (ompb/store! v (ompb/struct-gep-ib! redt elem k nil)))]
+        (field! 0 orig)
+        (field! 1 orig)
+        (field! 2 (ir/c-int size-t (ir/alloc-size et)))
+        (field! 3 (ir/c-global 'ptr (:name @init-fn)))
+        (field! 4 (ir/c-null 'ptr))
+        (field! 5 (ir/c-global 'ptr (:name @comb-fn)))
+        ;; the control's broken rule :omp: the entry's flags 1
+        (field! 6 (ir/c-int 'i32 (if (ir/*broken* :omp) 1 0)))))
+    (let [ident (ompb/ident-here!)
+          gtid (ompb/thread-id! ident)]
+      (if modifier?
+        (ompb/runtime-call! "__kmpc_taskred_modifier_init" [ident gtid (ir/c-int 'i32 (if ws? 1 0)) (ir/c-int 'i32 n) arr] ".taskred.desc")
+        (ompb/runtime-call! "__kmpc_taskred_init" [gtid (ir/c-int 'i32 n) arr] ".taskred.desc")))))
+
+(defn- task-reduction-modifier-fini!
+  "emitTaskReductionModifierFini: __kmpc_task_reduction_modifier_fini(ident, gtid, is_ws) at the builder."
+  [ws?]
+  (let [ident (ompb/ident-here!)
+        gtid (ompb/thread-id! ident)]
+    (ompb/runtime-call! "__kmpc_task_reduction_modifier_fini" [ident gtid (ir/c-int 'i32 (if ws? 1 0))] nil)))
+
+(defn- convert-task!
+  "convertOmpTaskOp: the private variables that read their mold allocated in a heap context struct (omp.task.context_ptr),
+  initialized in omp.private.init and copied in omp.private.copy before omp.task.start; createTask with the body (the other
+  private variables allocated and initialized in the task's alloca block, the context's fields mapped, the region converted
+  as omp.task.region, the private variables cleaned up, the context freed), the dependences, final, if, mergeable, untied,
+  detach and priority."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (when (some true? (bool-array (l/attr f :in_reduction_byref))) (todo! f "in_reduction with byref modifier"))
+        _ (when (seq (:affinity_vars s)) (ompb/orefuse "omp.task's affinity clause (__kmpc_omp_reg_task_with_affinity, O4b)"))
+        _ (when (or (seq (:iterated s)) (seq (:depend_iterated s))) (ompb/orefuse "omp.task's iterated dependences (O4b)"))
+        fnrec l/*fn*
+        region (first (l/op-regions f))
+        info (private-vars-info f (:private_vars s) (count (:in_reduction_vars s)))
+        decls (:decls info)
+        n (count decls)
+        mold? (mapv reads-from-mold? decls)
+        arg-types (let [as (l/mlir-block-args (first (l/region-blocks region)))
+                        k (count (:in_reduction_vars s))]
+                    (mapv #(l/ltype (second (nth as (+ k %)))) (range n)))
+        [alloca-ip dealloc] (find-alloc-insert-points!)
+        in-red-decls (taskred-decls f :in_reduction_syms "in_reduction" "omp.task")
+        in-red-origs (mapv l/value-of (:in_reduction_vars s))
+        _ (when l/*insert-before* (fail "convertOmpTaskOp: the builder not at its block's end"))
+        start (cfg/create-block! fnrec "omp.task.start" nil)
+        br (cfg/emit-br! start true)
+        _ (cfg/restore-ip! [l/*insert* (:id br)])
+        copy-b (cfg/split-bb! fnrec true "omp.private.copy")
+        init-b (cfg/split-bb! fnrec true "omp.private.init")]
+    (binding [*alloc-stack* (conj *alloc-stack* {:ip alloca-ip :dealloc dealloc})]
+      (cfg/restore-ip! [init-b (cfg/term-id init-b)])
+      (let [types (vec (keep-indexed (fn [i d] (when (mold? i) (l/ltype (l/attr d :type)))) decls))
+            st (when (seq types) (apply list 'struct types))
+            sptr (when st (ompb/create-malloc! (ompb/size-of st) "omp.task.context_ptr"))
+            geps! (fn [] (let [k (atom -1)]
+                           (mapv (fn [m] (when m (ompb/struct-gep! st sptr (swap! k inc) nil))) mold?)))
+            geps (geps!)]
+        (doseq [i (range n) :when (mold? i)]
+          (let [g (nth geps i)
+                v (init-private-var! (nth decls i) (nth (:vars info) i) g)]
+            (set-ip-possibly-empty!)
+            (when (and (not (identical? (:id v) (:id g))) (not (ir/ptr-type? (nth arg-types i))))
+              (ompb/store! v g)
+              (ompb/load! (:t v) g nil))))
+        (set-ip-possibly-empty! copy-b)
+        (copy-first-private-vars! (assoc info :llvm (atom geps)) (l/flag? f :private_needs_barrier))
+        (cfg/set-ip-end! start)
+        (let [body-gen (fn [t-alloca-ip code-ip t-dealloc]
+                         (binding [*alloc-stack* (conj *alloc-stack* {:ip t-alloca-ip :dealloc t-dealloc})]
+                           (cfg/restore-ip! code-ip)
+                           (let [llvm (atom (vec (repeat n nil)))]
+                             (doseq [i (range n) :when (not (mold? i))]
+                               (cfg/with-guard
+                                 (let [ab (first t-alloca-ip)]
+                                   (cfg/restore-ip! [ab (cfg/term-id ab)])
+                                   (let [p (ompb/alloca! (l/ltype (l/attr (nth decls i) :type)) "omp.private.alloc")
+                                         v (init-private-var! (nth decls i) (nth (:vars info) i) p)]
+                                     (l/map-value! (nth (:args info) i) v)
+                                     (swap! llvm assoc i v)))))
+                             (doseq [[i g] (map-indexed vector (geps!)) :when g] (swap! llvm assoc i g))
+                             (doseq [i (range n) :when (mold? i)]
+                               (let [v (nth @llvm i)
+                                     v (if (ir/ptr-type? (nth arg-types i)) v (ompb/load! (nth arg-types i) v nil))]
+                                 (l/map-value! (nth (:args info) i) v)))
+                             ;; in_reduction: the executing thread's private copy, __kmpc_task_reduction_get_th_data
+                             (when (seq in-red-decls)
+                               (let [ident (ompb/ident-here!)
+                                     gtid (ompb/thread-id! ident)
+                                     args (region-entry-args region)]
+                                 (doseq [[i o] (map-indexed vector in-red-origs)]
+                                   (let [o (if (and (ir/ptr-type? (:t o)) (pos? (long (ir/ptr-as (:t o))))) (l/cast! 'addrspacecast o 'ptr) o)
+                                         priv (ompb/runtime-call! "__kmpc_task_reduction_get_th_data" [gtid (ir/c-null 'ptr) o]
+                                                                  "omp.inred.priv")
+                                         at (l/ltype (second (nth (l/mlir-block-args (first (l/region-blocks region))) i)))
+                                         priv (if (and (ir/ptr-type? at) (pos? (long (ir/ptr-as at)))) (l/cast! 'addrspacecast priv at) priv)]
+                                     (l/map-value! (nth args i) priv)))))
+                             (let [[cont _] (convert-omp-op-regions! region "omp.task.region" false)]
+                               (cfg/restore-ip! [cont (cfg/term-id cont)])
+                               (cleanup-private-vars! (assoc info :llvm llvm))
+                               (when sptr
+                                 (cfg/with-guard
+                                   (cfg/restore-ip! [l/*insert* (cfg/term-id l/*insert*)])
+                                   (ompb/create-free! sptr)))))))
+              one (fn [k] (when-let [v (first (get s k))] (l/value-of v)))
+              _ (ompb/push-fini! (fn [_] (ompb/orefuse "a task's cancellation")) :taskgroup (construct-cancellable? f))
+              after (ompb/create-task! {:alloca-ip alloca-ip :body-gen body-gen :tied? (not (l/flag? f :untied))
+                                        :final (one :final) :if-cond (one :if_expr) :deps (depend-data f (:depend_vars s))
+                                        :mergeable? (l/flag? f :mergeable) :event (one :event_handle) :priority (one :priority)})]
+          (ompb/pop-fini!)
+          (cfg/restore-ip! after))))))
+
+(def ^:private pure-ops
+  "The regionless ops isPure holds of that a taskloop's bound may be defined by (lookupOrTranslatePureValue)."
+  #{"llvm.mlir.constant" "llvm.mlir.zero" "llvm.mlir.undef" "llvm.mlir.poison" "llvm.add" "llvm.sub" "llvm.mul" "llvm.and"
+    "llvm.or" "llvm.xor" "llvm.shl" "llvm.lshr" "llvm.ashr" "llvm.sext" "llvm.zext" "llvm.trunc" "llvm.icmp" "llvm.select"})
+
+(defn- lookup-or-translate-pure!
+  "lookupOrTranslatePureValue: the value's mapping, else its defining op among `ops` (pure and regionless) translated at the
+  builder, its operands first, the mappings made forgotten again (the op is translated again in the task's body)."
+  [v ops]
+  (or (.get ^java.util.HashMap l/*vals* v)
+      (let [d (or (some #(when (some #{v} (l/op-results %)) %) ops)
+                  (fail "value is a block argument and is not mapped"))
+            _ (when (or (seq (l/op-regions d)) (not (pure-ops (l/op-name d))))
+                (ompb/orefuse (str "a taskloop bound defined by " (l/op-name d) " (lookupOrTranslatePureValue's isPure)")))
+            made (atom [])]
+        (doseq [o (l/op-operands d) :when (nil? (.get ^java.util.HashMap l/*vals* o))]
+          (l/map-value! o (lookup-or-translate-pure! o ops))
+          (swap! made conj o))
+        (l/convert-op! d)
+        (let [r (l/value-of v)]
+          (doseq [x (l/op-results d) :when (.get ^java.util.HashMap l/*vals* x)] (swap! made conj x))
+          (doseq [x @made] (.remove ^java.util.HashMap l/*vals* x))
+          r))))
+
+(defn- convert-taskloop-context!
+  "convertOmpTaskloopContextOp: like a task's, the private variables that read their mold in a heap context struct initialized
+  and copied before omp.taskloop.wrapper.start; there an implicit taskgroup with the task_reduction descriptor
+  (__omp_taskloop_taskred_) when the reductions are given, the bounds (lookupOrTranslatePureValue), and createTaskloop with the
+  body (the other private variables, the context's fields, the reductions' and in_reductions' private copies, the region
+  converted as omp.taskloop.context.region, the cleanups, the context freed), the duplication callback (the context struct
+  copied: allocated, the init regions, the firstprivate copies), if, grainsize or num_tasks, final, mergeable, untied,
+  priority and nogroup; the implicit taskgroup ended."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (when (some true? (bool-array (l/attr f :in_reduction_byref))) (todo! f "in_reduction with byref modifier"))
+        _ (check-reduction-modifier! f false)
+        _ (when (some true? (bool-array (l/attr f :reduction_byref))) (todo! f "reduction with byref modifier"))
+        fnrec l/*fn*
+        region (first (l/op-regions f))
+        wrapper (or (some #(when (= "omp.taskloop.wrapper" (l/op-name %)) %) (l/mlir-block-ops (first (l/region-blocks region))))
+                    (fail "omp.taskloop.context without its omp.taskloop.wrapper"))
+        loop-op (let [o (first (l/mlir-block-ops (first (l/region-blocks (first (l/op-regions wrapper))))))]
+                  (if (= "omp.loop_nest" (l/op-name o)) o (ompb/orefuse (str "a taskloop wrapping " (l/op-name o)))))
+        nir (count (:in_reduction_vars s))
+        np (count (:private_vars s))
+        info (private-vars-info f (:private_vars s) nir)
+        decls (:decls info)
+        n (count decls)
+        mold? (mapv reads-from-mold? decls)
+        block-args (l/mlir-block-args (first (l/region-blocks region)))
+        arg-types (mapv #(l/ltype (second (nth block-args (+ nir %)))) (range n))
+        [alloca-ip dealloc] (find-alloc-insert-points!)
+        _ (when l/*insert-before* (fail "convertOmpTaskloopContextOp: the builder not at its block's end"))
+        start (cfg/create-block! fnrec "omp.taskloop.wrapper.start" nil)
+        br (cfg/emit-br! start true)
+        _ (cfg/restore-ip! [l/*insert* (:id br)])
+        copy-b (cfg/split-bb! fnrec true "omp.private.copy")
+        init-b (cfg/split-bb! fnrec true "omp.private.init")]
+    (binding [*alloc-stack* (conj *alloc-stack* {:ip alloca-ip :dealloc dealloc})]
+      (cfg/restore-ip! [init-b (cfg/term-id init-b)])
+      (let [types (vec (keep-indexed (fn [i d] (when (mold? i) (l/ltype (l/attr d :type)))) decls))
+            st (when (seq types) (apply list 'struct types))
+            ;; TaskContextStructManager: the struct, its pointer, the GEPs to its fields
+            new-struct! (fn [nm] (when st (ompb/create-malloc! (ompb/size-of st) nm)))
+            geps-of (fn [p] (let [k (atom -1)] (mapv (fn [m] (when m (ompb/struct-gep! st p (swap! k inc) nil))) mold?)))
+            sptr (new-struct! "omp.task.context_ptr")
+            geps (when sptr (geps-of sptr))]
+        (doseq [i (range n) :when (mold? i)]
+          (let [g (nth geps i)
+                v (init-private-var! (nth decls i) (nth (:vars info) i) g)]
+            (cfg/with-guard
+              (cfg/restore-ip! [l/*insert* (cfg/term-id l/*insert*)])
+              (when (and (not (identical? (:id v) (:id g))) (not (ir/ptr-type? (nth arg-types i))))
+                (ompb/store! v g)
+                (ompb/load! (:t v) g nil)))))
+        (set-ip-possibly-empty! copy-b)
+        (copy-first-private-vars! (assoc info :llvm (atom (or geps (vec (repeat n nil))))) (l/flag? f :private_needs_barrier))
+        (let [red-decls (taskred-decls f :reduction_syms "reduction" "omp.taskloop.context")
+              in-red-decls (taskred-decls f :in_reduction_syms "in_reduction" "omp.taskloop.context")
+              red-origs (mapv l/value-of (:reduction_vars s))
+              in-red-origs (mapv l/value-of (:in_reduction_vars s))
+              _ (cfg/set-ip-end! start)
+              implicit-tg? (seq red-decls)
+              red-desc (when implicit-tg?
+                         (let [ident (ompb/ident-here!)
+                               gtid (ompb/thread-id! ident)]
+                           (ompb/runtime-call! "__kmpc_taskgroup" [ident gtid] nil)
+                           (task-reduction-init-call! red-decls red-origs "__omp_taskloop_taskred_" alloca-ip false false)))
+              ;; computeTaskloopBounds (collapse refused by createTaskloop)
+              ctx-ops (region-ops region)
+              lopds (vec (l/op-operands loop-op))
+              nl (quot (count lopds) 3)
+              collapse (long (or (some-> (l/attr loop-op :collapse_num_loops) l/int-value) 1))
+              _ (when (> collapse 1) (ompb/orefuse "a taskloop's collapse (computeTaskloopBounds' collapsed trip count, O3b)"))
+              lb (lookup-or-translate-pure! (lopds 0) ctx-ops)
+              ub (lookup-or-translate-pure! (lopds nl) ctx-ops)
+              step (lookup-or-translate-pure! (lopds (* 2 nl)) ctx-ops)
+              remap! (fn [arg desc orig nm]
+                       (let [orig (if (and (ir/ptr-type? (:t orig)) (pos? (long (ir/ptr-as (:t orig))))) (l/cast! 'addrspacecast orig 'ptr) orig)
+                             gtid (:gtid (meta desc))
+                             priv (ompb/runtime-call! "__kmpc_task_reduction_get_th_data" [gtid (:desc desc) orig] nm)
+                             at (l/ltype (second (first (filter #(= arg (first %)) block-args))))
+                             priv (if (and (ir/ptr-type? at) (pos? (long (ir/ptr-as at)))) (l/cast! 'addrspacecast priv at) priv)]
+                         (l/map-value! arg priv)))
+              body-gen (fn [t-alloca-ip code-ip t-dealloc]
+                         (binding [*alloc-stack* (conj *alloc-stack* {:ip t-alloca-ip :dealloc t-dealloc})]
+                           (cfg/restore-ip! code-ip)
+                           (let [llvm (atom (vec (repeat n nil)))]
+                             (doseq [i (range n) :when (not (mold? i))]
+                               (cfg/with-guard
+                                 (let [ab (first t-alloca-ip)]
+                                   (cfg/restore-ip! [ab (cfg/term-id ab)])
+                                   (let [p (ompb/alloca! (l/ltype (l/attr (nth decls i) :type)) "omp.private.alloc")
+                                         v (init-private-var! (nth decls i) (nth (:vars info) i) p)]
+                                     (l/map-value! (nth (:args info) i) v)
+                                     (swap! llvm assoc i v)))))
+                             (when sptr (doseq [[i g] (map-indexed vector (geps-of sptr)) :when g] (swap! llvm assoc i g)))
+                             ;; a by-value (character box) one loaded, the load also the variable its cleanup takes
+                             (doseq [i (range n) :when (mold? i)]
+                               (let [v (nth @llvm i)
+                                     v (if (ir/ptr-type? (nth arg-types i)) v (ompb/load! (nth arg-types i) v nil))]
+                                 (swap! llvm assoc i v)
+                                 (l/map-value! (nth (:args info) i) v)))
+                             ;; the reductions' and in_reductions' private copies of the executing thread
+                             (when (or (seq red-decls) (seq in-red-decls))
+                               (let [ident (ompb/ident-here!)
+                                     gtid (ompb/thread-id! ident)
+                                     args (mapv first block-args)]
+                                 (doseq [[i o] (map-indexed vector red-origs)]
+                                   (remap! (nth args (+ nir np i)) (with-meta {:desc red-desc} {:gtid gtid}) o "omp.taskred.priv"))
+                                 (doseq [[i o] (map-indexed vector in-red-origs)]
+                                   (remap! (nth args i) (with-meta {:desc (ir/c-null 'ptr)} {:gtid gtid}) o "omp.inred.priv"))))
+                             (let [[cont _] (convert-omp-op-regions! region "omp.taskloop.context.region" false)]
+                               (cfg/restore-ip! [cont (cfg/term-id cont)])
+                               (cleanup-private-vars! (assoc info :llvm llvm))
+                               (when sptr
+                                 (cfg/with-guard
+                                   (cfg/restore-ip! [l/*insert* (cfg/term-id l/*insert*)])
+                                   (ompb/create-free! sptr)))))))
+              dup-cb (fn [_ code-ip dest-ptr src-ptr]
+                       (cfg/with-guard
+                         (cfg/restore-ip! code-ip)
+                         (let [src (ompb/load! 'ptr src-ptr "omp.taskloop.context.src")
+                               dest (new-struct! "omp.taskloop.context.dest")
+                               _ (ompb/store! dest dest-ptr)
+                               src-geps (geps-of src)
+                               dest-geps (geps-of dest)]
+                           (doseq [i (range n) :when (mold? i)]
+                             (let [d (nth decls i)
+                                   init (region-n d 0)
+                                   mold (nth src-geps i)
+                                   ;; materializeRegionArgValue: a by-value mold argument loaded from the pointer
+                                   mt (when-let [ib (first (l/region-blocks init))] (l/ltype (second (first (l/mlir-block-args ib)))))
+                                   mold (if (or (nil? mt) (ir/ptr-type? mt) (not (ir/ptr-type? (:t mold)))) mold (ompb/load! mt mold nil))
+                                   dg (nth dest-geps i)
+                                   v (init-private-var! d mold dg true)]
+                               (set-ip-possibly-empty!)
+                               (when (and (not (identical? (:id v) (:id dg))) (not (ir/ptr-type? (nth arg-types i))))
+                                 (ompb/store! v dg)
+                                 (ompb/load! (:t v) dg nil))))
+                           (copy-first-private-vars! (assoc info :llvm (atom dest-geps) :llvm-molds src-geps)
+                                                     (l/flag? f :private_needs_barrier))
+                           (cfg/ip))))
+              one (fn [k] (when-let [v (first (get s k))] (l/value-of v)))
+              [grainsize sched] (cond (one :grainsize) [(one :grainsize) 1]
+                                      (one :num_tasks) [(one :num_tasks) 2]
+                                      :else [nil 0])
+              _ (ompb/push-fini! (fn [_] (ompb/orefuse "a taskloop's cancellation")) :taskgroup (construct-cancellable? f))
+              after (ompb/create-taskloop! {:alloca-ip alloca-ip :body-gen body-gen :loop-info (fn [] @*loop-info*)
+                                            :lb lb :ub ub :step step :untied? (l/flag? f :untied) :if-cond (one :if_expr)
+                                            :grainsize grainsize :nogroup? (or (l/flag? f :nogroup) (boolean implicit-tg?))
+                                            :sched sched :final (one :final) :mergeable? (l/flag? f :mergeable)
+                                            :priority (one :priority) :collapse collapse :dup-cb (when sptr dup-cb) :ctx-ptr sptr})]
+          (ompb/pop-fini!)
+          (cfg/restore-ip! after)
+          (when implicit-tg?
+            (let [ident (ompb/ident-here!)
+                  gtid (ompb/thread-id! ident)]
+              (ompb/runtime-call! "__kmpc_end_taskgroup" [ident gtid] nil))))))))
+
+(defn- convert-taskloop-wrapper!
+  "convertOmpTaskloopWrapperOp: its region converted (omp.taskloop.wrapper.region), the builder at the continuation's end."
+  [f]
+  (let [[cont _] (convert-omp-op-regions! (first (l/op-regions f)) "omp.taskloop.wrapper.region" false true)]
+    (cfg/set-ip-end! cont)))
+
+(defn- convert-taskgroup!
+  "convertOmpTaskgroupOp: createTaskgroup with the body: the task_reduction descriptor and __kmpc_taskred_init
+  (emitTaskReductionInitCall), the block arguments the originals, the region converted as omp.taskgroup.region."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (when (some true? (bool-array (l/attr f :task_reduction_byref))) (todo! f "task_reduction with byref modifier"))
+        decls (taskred-decls f :task_reduction_syms "task_reduction" "omp.taskgroup")
+        region (first (l/op-regions f))
+        body-gen (fn [alloca-ip code-ip _]
+                   (cfg/restore-ip! code-ip)
+                   (when (seq decls)
+                     (task-reduction-init-call! decls (mapv l/value-of (:task_reduction_vars s)) "__omp_taskred_" alloca-ip false false))
+                   (doseq [[a v] (map vector (region-entry-args region) (:task_reduction_vars s))]
+                     (l/map-value! a (l/value-of v)))
+                   (convert-omp-op-regions! region "omp.taskgroup.region" false))
+        [alloca-ip dealloc] (find-alloc-insert-points!)]
+    (cfg/restore-ip! (ompb/create-taskgroup! alloca-ip dealloc body-gen))))
+
+(defn- convert-teams!
+  "convertOmpTeams: the reductions allocated and initialized before createTeams (a reduction a distribute captures refused with
+  distribute, O4), the body converting the region as omp.teams.region under an alloca frame, num_teams' bounds, thread_limit
+  and if; then createReductionsAndCleanup without the barrier."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (check-private! f s)
+        _ (when (> (count (:num_teams_upper_vars s)) 1) (todo! f "num_teams with multi-dimensional values"))
+        _ (when (> (count (:thread_limit_vars s)) 1) (todo! f "thread_limit with multi-dimensional values"))
+        _ (when (seq (:dyn_groupprivate_size s)) (todo! f "dyn_groupprivate"))
+        region (first (l/op-regions f))
+        _ (when (and (seq (:reduction_vars s)) (some #(= "omp.distribute" (l/op-name %)) (region-ops region)))
+            (ompb/orefuse "a teams reduction a distribute may capture (getDistributeCapturingTeamsReduction, O4)"))
+        ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
+        [alloca-ip _] (find-alloc-insert-points!)
+        _ (alloc-reduction-vars! ri alloca-ip)
+        _ (init-reduction-vars! ri (first alloca-ip))
+        body-gen (fn [t-alloca-ip code-ip t-dealloc]
+                   (binding [*alloc-stack* (conj *alloc-stack* {:ip t-alloca-ip :dealloc t-dealloc})]
+                     (cfg/restore-ip! code-ip)
+                     (convert-omp-op-regions! region "omp.teams.region" false)))
+        one (fn [k] (when-let [v (first (get s k))] (l/value-of v)))
+        after (ompb/create-teams! {:body-gen body-gen :num-teams-lower (one :num_teams_lower)
+                                   :num-teams-upper (one :num_teams_upper_vars) :thread-limit (one :thread_limit_vars)
+                                   :if-expr (one :if_expr)})]
+    (cfg/restore-ip! after)
+    (create-reductions-and-cleanup! ri alloca-ip false true)))
+
+(defn- convert-distribute!
+  "convertOmpDistribute on the host: createDistribute with the body (an alloca frame, the private variables allocated,
+  initialized and copied, the region converted as omp.distribute.region, then, unless a wsloop is the nested wrapper,
+  applyWorkshareLoop as a distribute's static loop: the dist_schedule ordered, no barrier; the private variables cleaned up).
+  A teams reduction it captures was refused with the teams."
+  [f]
+  (let [s (segs f)
+        _ (check-allocate! f s)
+        _ (when (or (l/attr f :order) (l/attr f :order_mod)) (todo! f "order"))
+        region (first (l/op-regions f))
+        nested (first (l/mlir-block-ops (first (l/region-blocks region))))
+        has-dist? (l/flag? f :dist_schedule_static)
+        chunk (when-let [c (first (:dist_schedule_chunk_size s))] (l/value-of c))
+        body-gen (fn [d-alloca-ip code-ip d-dealloc]
+                   (binding [*alloc-stack* (conj *alloc-stack* {:ip d-alloca-ip :dealloc d-dealloc})
+                             *distribute-op* f]
+                     (cfg/restore-ip! code-ip)
+                     (let [info (private-vars-info f (:private_vars s) 0)
+                           _ (allocate-private-vars! info d-alloca-ip)
+                           _ (init-private-vars! info)
+                           _ (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
+                           dl l/*cur-loc*
+                           [cont _] (convert-omp-op-regions! region "omp.distribute.region" false true)]
+                       (cfg/restore-ip! [cont (cfg/first-id cont)])
+                       (when-not (= "omp.wsloop" (l/op-name nested))
+                         (let [cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
+                           (ompb/apply-workshare-loop! dl cli d-alloca-ip false (if has-dist? "distribute" "static") chunk false
+                                                       false false has-dist? :distribute has-dist? chunk)))
+                       (cleanup-private-vars! info))))
+        [alloca-ip _] (find-alloc-insert-points!)]
+    (cfg/restore-ip! (ompb/create-distribute! alloca-ip body-gen))))
+
+(defn- convert-simd!
+  "convertOmpSimd: the private variables allocated, the reductions allocated, the private variables initialized, the reductions
+  initialized, the linear variables (LinearClauseProcessor), the region converted as omp.simd.region (its loop nest a canonical loop), applySimd
+  (simdlen, safelen, order(concurrent); aligned and if refused, O4b); each reduction combined in place into its variable
+  (red.value.N, red.private.value.N), the cleanup regions."
+  [f]
+  (let [s (segs f)
+        _ (check-reduction-modifier! f false)
+        info (private-vars-info f (:private_vars s) 0)
+        ri (reduction-info f (:reduction_vars s) (count (:private_vars s)))
+        [alloca-ip _] (find-alloc-insert-points!)
+        _ (allocate-private-vars! info alloca-ip)
+        lp (linear-processor! f s info)
+        _ (alloc-reduction-vars! ri alloca-ip)
+        _ (init-private-vars! info)
+        _ (init-reduction-vars! ri (first alloca-ip))
+        simdlen (some-> (l/attr f :simdlen) l/int-value)
+        safelen (some-> (l/attr f :safelen) l/int-value)
+        concurrent? (= "concurrent" (some-> (l/attr f :order) l/enum-str))
+        region (first (l/op-regions f))
+        [cont _] (convert-omp-op-regions! region "omp.simd.region" false true)
+        cli (or @*loop-info* (fail "the loop nest's CanonicalLoopInfo"))]
+    (when lp
+      (init-linear-vars! lp (ompb/cli-preheader cli))
+      (update-linear-vars! lp (ompb/cli-body cli) (ompb/cli-indvar cli)))
+    (cfg/restore-ip! [cont (cfg/first-id cont)])
+    (when lp (rewrite-in-place! lp (ompb/cli-body cli) (:latch cli)))
+    (ompb/apply-simd! cli (:aligned_vars s) (first (:if_expr s)) concurrent? simdlen safelen)
+    (when lp (emit-linear-stores! lp))
+    (doseq [[i d] (map-indexed vector (:decls ri))]
+      (let [byref? (nth (:byref ri) i)
+            orig (l/value-of (nth (:vars ri) i))
+            t (decl-type d)
+            red (if byref? orig (ompb/load! t orig (str "red.value." i)))
+            priv (ompb/load! t (nth @(:priv ri) i) (str "red.private.value." i))
+            ys ((region-gen d 2 "omp.reduction.nonatomic.body") (cfg/ip) red priv)]
+        (when-not (= 1 (count ys)) (fail "expected a single element"))
+        (when-not byref? (ompb/store! (first ys) orig))))
+    (reduction-cleanup! ri)
+    (cleanup-private-vars! info)))
+
+(def ^:private compare-pattern-ops #{"llvm.icmp" "llvm.fcmp" "llvm.select" "llvm.and" "llvm.or"})
+
+(defn- convert-atomic-compare!
+  "convertOmpAtomicCompare: the region's ops that are not the compare pattern's (icmp, fcmp, select, and, or) and use only mapped
+  values translated first; e from the compare (a complex's: an and of two fcmps of extractvalues of x and of e, done here by
+  allocas cmplx.e and cmplx.d, their integers' cmpxchg and the flush), d from the select's true value or the yield; then
+  createAtomicCompare (HandleFPNegZero set)."
+  [f]
+  (let [b (first (l/region-blocks (first (l/op-regions f))))
+        [arg arg-t] (first (l/mlir-block-args b))
+        xt (l/ltype arg-t)
+        x (first (l/operand-values f))
+        ao (atomic-ordering f)
+        ops (vec (l/mlir-block-ops b))
+        body (pop ops)
+        ^java.util.HashMap vals l/*vals*
+        mapped? (fn [v] (some? (.get vals v)))
+        def-of (into {} (for [o ops r (l/op-results o)] [r o]))
+        _ (doseq [o body]
+            (when (and (not (compare-pattern-ops (l/op-name o))) (every? mapped? (l/op-operands o)))
+              (l/convert-op! o)))
+        materialize (fn [v]
+                      (or (.get vals v)
+                          (when-let [o (def-of v)]
+                            (when (= "llvm.load" (l/op-name o))
+                              (let [p (.get vals (first (l/op-operands o)))]
+                                (when p (ompb/load! (l/ltype (first (l/op-result-types o))) p nil)))))))
+        agg (fn [v] (let [o (def-of v)] (when (and o (= "llvm.extractvalue" (l/op-name o))) (first (l/op-operands o)))))
+        select-d (fn [] (some (fn [o] (when (= "llvm.select" (l/op-name o)) [(materialize (nth (l/op-operands o) 1))])) ops))
+        yield-d (fn [] (let [ys (l/op-operands (peek ops))]
+                         (when (empty? ys) (fail "failed to extract desired value (d) from atomic compare region"))
+                         (materialize (first ys))))
+        complex (some (fn [o]
+                        (when (#{"llvm.and" "llvm.or"} (l/op-name o))
+                          (let [[l r] (map def-of (l/op-operands o))]
+                            (when (and l r (= "llvm.fcmp" (l/op-name l)) (= "llvm.fcmp" (l/op-name r)))
+                              (let [[a0 a1] (map agg (l/op-operands l))
+                                    x0? (= a0 arg) x1? (= a1 arg)]
+                                (when (or x0? x1?)
+                                  (when-let [ea (if x0? a1 a0)]
+                                    (when (= "llvm.or" (l/op-name o))
+                                      (fail "unsupported comparison predicate (NE) for complex atomic compare"))
+                                    {:e (materialize ea)})))))))
+                      ops)]
+    (if complex
+      (let [d (or (first (select-d)) (yield-d))
+            bits (* 8 (ir/store-size xt))
+            it (symbol (str "i" bits))
+            al (max (ir/abi-align xt) (ir/abi-align it))
+            as (ompb/alloca-as)
+            mk (fn [nm] (l/emit! {:t (ompb/ptr-of as) :name nm :alloca {:t xt :align al}
+                                  :form (fn [_] (apply list 'alloca xt :align al (when (pos? as) [:addrspace as])))}))
+            ea (mk "cmplx.e")
+            da (mk "cmplx.d")
+            st (fn [v p] (l/emit! {:t 'void :void? true :form (fn [w] (list 'store (l/tv w v) (l/tv w p) :align al))}))
+            ld (fn [p nm] (l/emit! {:t it :name nm :form (fn [w] (list 'load it (l/tv w p) :align al))}))
+            _ (st (:e complex) ea)
+            ei (ld ea "cmplx.e.int")
+            _ (st d da)
+            di (ld da "cmplx.d.int")
+            fo ({:release :monotonic :monotonic :monotonic :acq_rel :acquire :acquire :acquire :seq_cst :seq_cst} ao)
+            weak? (l/flag? f :weak)]
+        (l/emit! {:t (list 'struct it 'i1)
+                  :form (fn [w] (apply list 'cmpxchg (l/tv w x) (l/tv w ei) (l/tv w di) ao fo
+                                       (concat (when weak? [:weak true]) [:align al])))})
+        (when (#{:release :acq_rel :seq_cst} ao) (ompb/create-flush!)))
+      (let [st (volatile! {:op :eq :signed? false :xb? false :e nil :d nil})]
+        (doseq [o ops]
+          (case (l/op-name o)
+            "llvm.icmp" (let [p (l/icmp-preds (long (l/int-value (l/attr o :predicate))))
+                              cop (case p "eq" :eq ("slt" "ult") :min ("sgt" "ugt") :max
+                                    (fail "unsupported comparison predicate in atomic compare"))
+                              [o0 o1] (l/op-operands o)
+                              xb? (= o0 arg)]
+                          (vswap! st assoc :op cop :signed? (contains? #{"slt" "sgt" "sle" "sge"} p) :xb? xb?
+                                  :e (materialize (if xb? o1 o0))))
+            "llvm.fcmp" (let [p (l/fcmp-preds (long (l/int-value (l/attr o :predicate))))
+                              cop (case p ("oeq" "ueq") :eq ("olt" "ult") :min ("ogt" "ugt") :max
+                                    (fail "unsupported comparison predicate in atomic compare"))
+                              [o0 o1] (l/op-operands o)
+                              xb? (= o0 arg)]
+                          (vswap! st assoc :op cop :xb? xb? :e (materialize (if xb? o1 o0))))
+            "llvm.select" (when-not (:d @st) (vswap! st assoc :d (materialize (nth (l/op-operands o) 1))))
+            nil))
+        (let [{:keys [op signed? xb? e d]} @st
+              d (or d (first (select-d)))]
+          (when-not e (fail "failed to extract expected value (e) from atomic compare region"))
+          (let [d (or d (yield-d))]
+            (cfg/restore-ip! (ompb/create-atomic-compare! x xt e d ao op xb? signed? (l/flag? f :weak)))))))))
+
+(def ^:private no-op-ops
+  "convertOperation's ops that translate to nothing: their owners use them."
+  #{"omp.yield" "omp.terminator" "omp.declare_mapper" "omp.declare_mapper.info" "omp.declare_reduction" "omp.critical.declare"
+    "omp.map.info" "omp.map.bounds" "omp.private" "omp.affinity_entry" "omp.iterator" "omp.new_cli" "omp.declare_simd"})
+
+(defn convert-op!
+  "OpenMPDialectLLVMIRTranslationInterface::convertOperation: barrier, taskyield, flush, taskwait and parallel (stage O2), the
+  ops that translate to nothing; the rest not ported (O3-O6). At the module's level (no insertion point) only the latter."
+  [f]
+  (let [nm (l/op-name f)]
+    (ompb/ensure!)
+    (cond
+      (no-op-ops nm) nil
+      (nil? l/*insert*) (refuse (str "the top-level operation " nm))
+      (ompb/target-device?) (ompb/orefuse (str "the operation " nm " on the target device (O5)"))
+      :else
+      (binding [*omp-parents* (conj *omp-parents* nm)]
+       (case nm
+        "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
+        "omp.taskyield" (ompb/create-taskyield!)
+        ;; the list is ignored (__kmpc_flush takes none)
+        "omp.flush" (ompb/create-flush!)
+        "omp.taskwait" (let [s (segs f)]
+                         (when (or (seq (:depend_vars s)) (seq (:depend_iterated s)) (l/attr f :depend_kinds)) (todo! f "depend"))
+                         (when (l/flag? f :nowait) (todo! f "nowait"))
+                         (ompb/create-taskwait!))
+        "omp.parallel" (convert-parallel! f)
+        "omp.wsloop" (if (and (loop-wrappers nm) (not (loop-wrappers (direct-parent))))
+                       (binding [*loop-info* (atom nil)] (convert-wsloop! f))
+                       (convert-wsloop! f))
+        "omp.loop_nest" (convert-loop-nest! f)
+        "omp.simd" (if (not (loop-wrappers (direct-parent)))
+                     (binding [*loop-info* (atom nil)] (convert-simd! f))
+                     (convert-simd! f))
+        "omp.distribute" (if (not (loop-wrappers (direct-parent)))
+                           (binding [*loop-info* (atom nil)] (convert-distribute! f))
+                           (convert-distribute! f))
+        "omp.master" (convert-master! f)
+        "omp.masked" (convert-masked! f)
+        "omp.critical" (convert-critical! f)
+        "omp.ordered.region" (convert-ordered-region! f)
+        "omp.ordered" (convert-ordered! f)
+        "omp.atomic.read" (convert-atomic-read! f)
+        "omp.atomic.write" (convert-atomic-write! f)
+        "omp.atomic.update" (convert-atomic-update! f)
+        "omp.atomic.capture" (convert-atomic-capture! f)
+        "omp.atomic.compare" (convert-atomic-compare! f)
+        "omp.task" (convert-task! f)
+        "omp.taskgroup" (convert-taskgroup! f)
+        ;; the loop information's frame around the context, not the wrapper
+        "omp.taskloop.context" (binding [*loop-info* (atom nil)] (convert-taskloop-context! f))
+        "omp.taskloop.wrapper" (convert-taskloop-wrapper! f)
+        "omp.teams" (convert-teams! f)
+        "omp.single" (convert-single! f)
+        "omp.scope" (convert-scope! f)
+        "omp.sections" (convert-sections! f)
+        (refuse (str "the operation " nm)))))))
 
 (defn- bool-attr
   "A BoolAttr's value; another attribute is amendOperation's failure."
