@@ -398,6 +398,29 @@ stage. Options:
 (a) until then. Not (c): it lowers independence for evidence (b) shows as well, and the cell would go stale between the user's
 runs.
 
+**Wired as (b) at 9b3c69451 (write-ahead; the coordinator's word, 2026-12-08).** P4's records are in the tree
+(`test/mlir/oracle-results.edn`, `oracle-canonical-results.edn`, pinned by `oracle-pin.edn`): both are `:role :beside` sources
+of the print cell in `test/reap/cells.edn`, after its counted ones, each with its judge's classes and D's
+`test/mlir/divergences-oracle-expected.edn` after them (DECISION 633-D19). The print cell's counts did not move (17,152 / 100 /
+19, 537 n/a). The pin's facts argue for beside, not against it: mlir-opt 23.1.7 against the pinned 23.1.5 sources, the user's
+Mac as the host, a record no gate step makes again. The bytecode oracle's record is not in the tree yet; it goes beside the
+bytecode source the same way when L commits it.
+
+**DECISION 633-D19 (the oracle records' `:expected-error` rows).** The judges (`arbace.mlir.oracle`, `oracle-canonical`) give
+no verdict on `:pass`, `:not-read` and `:expected-error` rows and classify none of them. `bin/reap`'s `:results` reader needs a
+class for every row that is not `:pass`, so the 1,621 `:expected-error` rows of each record (sections with expected-error
+directives that the user's mlir-opt rejects, as they expect) are classed in D's file, `:by-design`, as 633-D16 classes
+bytecode's `:rejected-by-both`. The record has no `:not-read` row; such a row would need a class there too. These sections are
+the read level's `:expects-errors`, which D633-11 (a) ruled n/a. Whether the ruling reaches them is the user's call. Either way
+nothing changes, because the sources are not counted. If the coordinator prefers it, track P can take the class into its own
+files (as it asked of L for 633-D16).
+
+**The oracle judges' record gap (the coordinator, 2026-12-08).** Before P5, the plain `bin/repr-mlir oracle judge` and `oracle
+judge --canonical` did not compare their output with their records. As a result, six of E1g's rows (the sections E1g rejects at
+the read) passed against stale records. Both records were made again at ce2a145dd (generic 5,331 pass, 571 fail, 1,621
+expected-error; canonical 5,823 / 79 / 1,621). P5 makes the plain runs hold their record byte for byte, with a control. P5's
+commit is to be cited when its merge is posted.
+
 ## 6. Scores (write-ahead)
 
 `bin/crops-score --crop mlir` at the merged head cdb8790bd (d59b4c229) with this branch's changes:
