@@ -23,6 +23,10 @@
 
 (def ^:dynamic *aliases* "{:attr {name A} :type {name T}}" {:attr {} :type {}})
 
+(def ^:dynamic *resources*
+  "The section's builtin dialect resources (its file metadata's dialect_resources: builtin): {name \"0x...\"}."
+  {})
+
 (def ^:dynamic *broken*
   "The negative controls' broken rules (test/mlir/controls-translate.edn): :instruction-mapping (llvm.add made a sub, llvm.sub an
   add, llvm.and an or), :linkage (internal made private, private internal, external weak)."
@@ -140,6 +144,7 @@
               "metadata" 'metadata
               "token" 'token
               "x86_amx" 'x86_amx
+              "byte" (symbol (str "b" (int-value (:bitWidth m))))
               "ppc_fp128" 'ppc_fp128
               "target" (apply list 'target (:extTypeName m) (concat (map ltype (:typeParams m)) (:intParams m)))
               (refuse (str "the LLVM type " (nth t 2)))))
@@ -323,6 +328,57 @@
           (let [inner (innermost lt)]
             (when (not= (count flat) (total-count lt)) (fail "dense attribute's element count does not match the type"))
             (shaped lt (mapv #(elem-constant % inner et) flat)))))
+      ;; the ElementsAttr fallback of a SparseElementsAttr: each element its value (getFlattenedSparseIndices, the first
+      ;; listed index's) or the element type's zero, built by buildSequentialConstant
+      (and (seq? a) (= 'sparse (first a)))
+      (let [[_ idx vals t] a
+            [flat-i _ _] (dense-elements (list 'dense idx t))
+            [flat-v dims et] (dense-elements (list 'dense vals t))
+            rank (count dims)
+            n (reduce * 1 dims)
+            flat-index (fn [is] (reduce (fn [acc [i d]] (+ (* acc (long d)) (long i))) 0 (map vector is dims)))
+            indices (if (and (seq flat-i) (apply = flat-i))
+                      [(flat-index (repeat rank (first flat-i)))]
+                      (mapv flat-index (partition rank flat-i)))
+            pos (reduce (fn [m [k i]] (if (contains? m i) m (assoc m i k))) {} (map-indexed vector indices))
+            inner (innermost lt)
+            zero (cond (ir/int-width inner) 0 (ir/fp-type? inner) 0 :else (refuse (str "a sparse constant of " (pr-str inner))))]
+        (when (not= n (total-count lt)) (fail "sparse attribute's element count does not match the type"))
+        (shaped lt (mapv (fn [i] (elem-constant (if-let [k (pos i)] (nth flat-v (if (= 1 (count flat-v)) 0 k)) zero) inner et))
+                         (range n))))
+      ;; convertDenseResourceElementsAttr: the builtin blob's data (after its 4-byte alignment) as ConstantDataArray or
+      ;; ConstantDataVector of the innermost dimension, then buildSequentialConstant over the outer shape
+      (and (seq? a) (= 'dense-resource (first a)))
+      (let [[_ nm t] a
+            t (resolve-alias t)
+            inner (innermost lt)
+            _ (when-not (or (#{8 16 32 64} (ir/int-width inner)) ('#{half bfloat float double} inner))
+                (fail "no known conversion for innermost element type"))
+            blob (or (get *resources* nm) (fail "resource does not exist"))
+            ^String hex (subs blob 2)
+            bytes (vec (for [i (range 8 (count hex) 2)] (Integer/parseInt (subs hex i (+ i 2)) 16)))
+            [kind dims et] [(first t) (vec (second t)) (nth t 2)]
+            _ (when (and (seq? et) (= 'vector (first et))) (refuse "dense_resource of a tensor of vectors"))
+            n (reduce * 1 dims)
+            ebytes (quot (count bytes) (max 1 n))
+            bits (or (ir/int-width inner) (ir/size-in-bits inner))]
+        (when (not= (* 8 ebytes) bits) (fail "raw data size does not match element type size"))
+        (let [elems (vec (for [k (range n)]
+                           (let [v (reduce (fn [acc j] (.or (.shiftLeft ^java.math.BigInteger acc 8) (biginteger (nth bytes (+ (* k ebytes) j)))))
+                                           java.math.BigInteger/ZERO (range (dec ebytes) -1 -1))]
+                             (if (ir/int-width inner) (ir/c-int inner v) (ir/c-fp inner v)))))
+              inner-n (peek dims)
+              leaf (fn [es] (if (= kind 'vector) (ir/c-vector (list 'vector inner-n inner) es) (ir/c-array (list 'array inner-n inner) es)))
+              leaves (mapv leaf (partition inner-n elems))
+              build (fn build [cs shape t]
+                      (if (empty? shape)
+                        [(first cs) (rest cs)]
+                        (let [e (ir/elem-type t)
+                              [nested rest-cs] (reduce (fn [[acc cs] _] (let [[c cs] (build cs (rest shape) e)] [(conj acc c) cs]))
+                                                       [[] cs] (range (first shape)))]
+                          [(if (and (= 1 (count shape)) (ir/vec-type? t)) (ir/c-vector t nested) (ir/c-array (list 'array (first shape) e) nested))
+                           rest-cs])))]
+          (first (build leaves (pop dims) lt))))
       (string? a)
       (if (and (ir/array-type? lt) (= 'i8 (ir/elem-type lt)))
         (ir/c-array lt (map #(ir/c-int 'i8 (int %)) a))
@@ -384,6 +440,21 @@
 
 (def ^:private type-attrs #{"byval" "byref" "elementtype" "inalloca" "preallocated" "sret"})
 
+(def ^:private fp-class-names
+  "FloatingPointMode.cpp's NoFPClassName, in its order."
+  [[0x3ff "all"] [0x3 "nan"] [0x1 "snan"] [0x2 "qnan"] [0x204 "inf"] [0x4 "ninf"] [0x200 "pinf"] [0x60 "zero"] [0x20 "nzero"]
+   [0x40 "pzero"] [0x90 "sub"] [0x10 "nsub"] [0x80 "psub"] [0x108 "norm"] [0x8 "nnorm"] [0x100 "pnorm"]])
+
+(defn- fp-class-text
+  "operator<<(raw_ostream, FPClassTest) inside its parentheses: each name whose bits remain, the bits then cleared."
+  [^long mask]
+  (if (zero? mask)
+    "none"
+    (loop [ns fp-class-names m mask out []]
+      (if-let [[b nm] (first ns)]
+        (let [b (long b)] (if (= b (bit-and m b)) (recur (rest ns) (bit-and m (bit-not b)) (conj out nm)) (recur (rest ns) m out)))
+        (str/join " " out)))))
+
 (defn- param-attr
   "One MLIR parameter attribute (key, value) as an attribute value: :kw, (:kw v), [\"k\" \"v\"]."
   [k v]
@@ -394,6 +465,7 @@
           (= nm "captures") (when (unit? v) '(:captures "none"))
           (type-attrs nm) (list (keyword nm) (list 'type (ltype v)))
           (unit? v) (keyword nm)
+          (and (= nm "nofpclass") (or (integer? v) (and (seq? v) (= 'int (first v))))) (list :nofpclass (fp-class-text (long (int-value v))))
           (and (seq? v) (= 'int (first v))) (list (keyword nm) (int-value v))
           (integer? v) (list (keyword nm) v)
           (and (seq? v) (= 'dialect-attr (first v)) (= "constant_range" (nth v 2)))
@@ -815,11 +887,11 @@
       :else (let [n (long (int-value a))] [(pos? (bit-and n 2)) (pos? (bit-and n 1))]))))
 
 (defn- binop!
-  "IRBuilder's CreateBinOp with TargetFolder: two constants fold, else the instruction."
+  "IRBuilder's CreateBinOp with TargetFolder: two constants fold (ir/fold-binop), else (or when the fold gives nil) the
+  instruction."
   [op t a b flags]
-  (if (and (ir/constant? a) (ir/constant? b))
-    (ir/fold-binop op a b flags)
-    (emit! {:t t :form (fn [w] (list* op (concat flags [t ((:v w) a) ((:v w) b)])))})))
+  (or (when (and (ir/constant? a) (ir/constant? b)) (ir/fold-binop op a b flags))
+      (emit! {:t t :form (fn [w] (list* op (concat flags [t ((:v w) a) ((:v w) b)])))})))
 
 (def ^:private int-binops
   {"llvm.add" 'add "llvm.sub" 'sub "llvm.mul" 'mul "llvm.udiv" 'udiv "llvm.sdiv" 'sdiv "llvm.urem" 'urem "llvm.srem" 'srem
@@ -955,6 +1027,10 @@
                                                              (if (= :md (:k a)) ((:mdop w) (:node a)) ((:v w) a)))))
                              args))
            (concat (when (seq ret-attrs) [:ret-attrs (mapv #(w/attr-form % false) ret-attrs)])
+                   ;; maybePrintCallAddrSpace: the callee's address space when it is not 0 (the program address space)
+                   (let [as (long (if (ir/ptr-type? (:t callee)) (ir/ptr-as (:t callee)) 0))
+                         pas (long (:program-as ir/*dl* 0))]
+                     (when (or (not= 0 as) (not= 0 pas)) [:addrspace as]))
                    (when (seq fn-attrs) [:attrs [((:group w) fn-attrs)]])
                    extra))))
 
@@ -1411,9 +1487,10 @@
               nw (long (int-value (or (attr f :noWrapFlags) 0)))
               flags (vec (concat (cond (pos? (bit-and nw 1)) [:inbounds] (pos? (bit-and nw 2)) [:nusw]) (when (pos? (bit-and nw 4)) [:nuw])))
               rt (result-type f)]
-          (set-result! f (if (and (ir/constant? base) (every? ir/constant? idxs))
-                           (refuse "folding getelementptr")
-                           (emit! {:t rt :form (fn [w] (apply list 'getelementptr (concat flags [et (tv w base)] (map #(tv w %) idxs))))}))))
+          ;; TargetFolder::FoldGEP: a constant base with constant indices folds (ir/fold-gep), but a scalable element type's
+          (set-result! f (or (when (and (ir/constant? base) (every? ir/constant? idxs) (not (ir/scalable? et)))
+                               (ir/fold-gep et base idxs flags rt))
+                             (emit! {:t rt :form (fn [w] (apply list 'getelementptr (concat flags [et (tv w base)] (map #(tv w %) idxs))))}))))
         (= nm "llvm.va_arg") (let [[a] (operand-values f) rt (result-type f)]
                                (set-result! f (emit! {:t rt :form (fn [w] (list 'va_arg (tv w a) rt))})))
         ;; convertOperationImpl's InlineAsmOp: InlineAsm::get of (result, operands) and a call of it, its tail call kind, the
@@ -1573,18 +1650,48 @@
         k (first (keep-indexed (fn [j s] (when (= s nm) j)) succ))]
     (nth (nth groups k) i)))
 
+(defn- with-succ
+  "The op form with its successors replaced."
+  [t succ]
+  (apply list (concat (take 4 t) (mapcat (fn [[k v]] [k (if (= k :succ) succ v)]) (partition 2 (drop 4 t))))))
+
 (defn- ensure-distinct-successors
-  "ensureDistinctSuccessors: a terminator that names one block twice gets a new block for each repeated use; refused here."
+  "LLVM::ensureDistinctSuccessors (Dialect/LLVMIR/Transforms/LegalizeForExport.cpp): a terminator that names a block with
+  arguments more than once branches, at each use after the first, to a new block at the region's end that takes the same
+  arguments and branches to the block with them (llvm.br at the terminator's location); a block without arguments may repeat.
+  The new blocks of a terminator with two or more such repeated blocks are made in a SmallDenseMap's order (by the blocks'
+  addresses): refused."
   [blocks]
-  (doseq [b blocks :let [t (terminator b)] :when t]
-    (let [s (op-succ t)]
-      (when (and s (not= (count s) (count (distinct s)))) (refuse "repeated successors (ensureDistinctSuccessors)")))))
+  (let [by-name (into {} (map (fn [b] [(block-name b) b]) blocks))
+        extra (java.util.ArrayList.)
+        blocks* (mapv (fn [b]
+                        (let [t (terminator b) s (when t (op-succ t))
+                              rep (when s (keys (filter #(> (long (val %)) 1) (frequencies (filter #(seq (block-args (by-name %))) s)))))]
+                          (cond
+                            (empty? rep) b
+                            (next rep) (refuse "repeated successors of two blocks with arguments (ensureDistinctSuccessors' order)")
+                            :else
+                            (let [target (first rep)
+                                  targs (block-args (by-name target))
+                                  loc (:loc (op-opts t))
+                                  s* (reduce (fn [s* p]
+                                               (let [k (.size extra)
+                                                     nm (symbol (str "__distinct" k))
+                                                     args (vec (map-indexed (fn [i a] [(symbol (str "%__distinct" k "_" i)) (second a)]) targs))]
+                                                 (.add extra (list 'block nm args
+                                                                   (apply list 'op [] 'llvm.br (mapv first args) :succ [target]
+                                                                          :type (list 'fn (mapv second args) [])
+                                                                          (when loc [:loc loc]))))
+                                                 (assoc s* p nm)))
+                                             (vec s) (rest (keep-indexed #(when (= %2 target) %1) s)))]
+                              (apply list (concat (butlast b) [(with-succ t s*)]))))))
+                      blocks)]
+    (into blocks* extra)))
 
 (defn convert-function-body!
   "convertOneFunction's body: the blocks created in region order, converted in dominance order, the phis connected."
   [fnrec region]
-  (let [blocks (vec (rest region))
-        _ (ensure-distinct-successors blocks)
+  (let [blocks (ensure-distinct-successors (vec (rest region)))
         llbs (mapv (fn [_] (new-block)) blocks)
         bmap (zipmap (map block-name blocks) llbs)]
     (swap! fnrec assoc :blocks llbs :branches (java.util.IdentityHashMap.))
@@ -1847,7 +1954,9 @@
               (dbg/finish-globals! (vec gves))
               (swap! *m* assoc :globals globals))
             (swap! *m* assoc :aliases aliases* :ifuncs ifuncs :functions fns
-                   :by-name (merge (into {} (for [g globals] [(:name g) (ir/c-global (gv-ptr (:as g)) (:name g))]))
+                   ;; a variable's constant keeps its value type and extern_weak linkage for getPointerDereferenceableBytes
+                   :by-name (merge (into {} (for [g globals] [(:name g) (assoc (ir/c-global (gv-ptr (:as g)) (:name g))
+                                                                               :var {:vt (:t g) :extern-weak (= :extern_weak (:linkage g))})]))
                                    (into {} (for [a aliases*] [(:name a) (ir/c-global (gv-ptr (:as a)) (:name a))]))
                                    (into {} (for [i ifuncs] [(:name i) (ir/c-global (gv-ptr (:as i)) (:name i))]))
                                    (into {} (for [f fns] [(:name @f) (ir/c-global 'ptr (:name @f))]))))
@@ -1931,7 +2040,12 @@
   "A section's forms to the text mlir-translate -mlir-to-llvmir prints; `text` the section's text (the ops' implicit locations)."
   ^String [forms & [text]]
   (binding [ir/*named-types* (atom {})
-            *chunk-lines* (when text (line-starts text))]
+            *chunk-lines* (when text (line-starts text))
+            *resources* (into {} (for [f forms :when (and (seq? f) (= 'file-metadata (first f)))
+                                       [k v] (second f) :when (= :dialect_resources k)
+                                       [d rs] v :when (= :builtin d)
+                                       [nm blob] rs]
+                                   [nm blob]))]
     (let [m (translate-module forms)]
       (binding [ir/*named-types* (atom (:named-types m))]
         (w/module-text m)))))

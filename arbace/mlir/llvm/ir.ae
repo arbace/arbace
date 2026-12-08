@@ -493,33 +493,235 @@
 
 (defn- ci ^java.math.BigInteger [c] (big (:n c)))
 
+(defn- int-c? [c] (and (= :int (:k c)) (not (vec-type? (:t c)))))
+(defn- int-is? [c n] (and (int-c? c) (= (unsigned-of (ci c) (int-width (:t c))) (unsigned-of n (int-width (:t c))))))
+
+(defn- identity-c
+  "ConstantExpr::getBinOpIdentity's value for `op` on the type, nil when none: [value rhs-only?]."
+  [op]
+  (case op
+    (add or xor) [0 false]
+    mul [1 false]
+    and [-1 false]
+    (sub shl lshr ashr) [0 true]
+    (sdiv udiv) [1 true]
+    nil))
+
+(defn- absorber
+  "ConstantExpr::getBinOpAbsorber's value (AllowLHSConstant: the left operand's absorbers too), nil when none."
+  [op lhs?]
+  (case op
+    or -1
+    (and mul) 0
+    (shl lshr ashr sdiv udiv urem srem) (when lhs? 0)
+    nil))
+
+(defn- int-binop-fold
+  "ConstantFoldBinaryInstruction's arithmetic of two ConstantInts."
+  [op a b]
+  (let [t (:t a)
+        w (long (int-width t))
+        x (ci a) y (ci b)
+        ux (unsigned-of x w) uy (unsigned-of y w)
+        min? (fn [v] (= (unsigned-of v w) (.shiftLeft java.math.BigInteger/ONE (int (dec w)))))
+        all-ones? (fn [v] (= (unsigned-of v w) (unsigned-of -1 w)))]
+    (case op
+      add (c-int t (.add x y))
+      sub (c-int t (.subtract x y))
+      mul (c-int t (.multiply x y))
+      and (c-int t (.and x y))
+      or (c-int t (.or x y))
+      xor (c-int t (.xor x y))
+      shl (if (>= (.compareTo uy (biginteger w)) 0) (c-poison t) (c-int t (.shiftLeft x (int (.longValue uy)))))
+      lshr (if (>= (.compareTo uy (biginteger w)) 0) (c-poison t) (c-int t (.shiftRight ux (int (.longValue uy)))))
+      ashr (if (>= (.compareTo uy (biginteger w)) 0) (c-poison t) (c-int t (.shiftRight x (int (.longValue uy)))))
+      udiv (if (zero? (.signum uy)) (c-poison t) (c-int t (.divide ux uy)))
+      urem (if (zero? (.signum uy)) (c-poison t) (c-int t (.remainder ux uy)))
+      sdiv (cond (zero? (.signum y)) (c-poison t) (and (all-ones? y) (min? x)) (c-poison t) :else (c-int t (.divide x y)))
+      srem (cond (zero? (.signum y)) (c-poison t) (and (all-ones? y) (min? x)) (c-poison t) :else (c-int t (.remainder x y)))
+      (refuse (str "folding " op)))))
+
+(declare const-offset-from-global fold-cast)
+
+(def ^:private desirable-binop? '#{add sub xor})
+(def ^:private commutative-binop? '#{add mul and or xor})
+
+(defn- cfbi
+  "ConstantFoldBinaryInstruction (llvm/lib/IR/ConstantFold.cpp) of scalar integer constants: the value, nil when it does not
+  fold; a constant expression operand only through the identities, poison and the absorbers."
+  [op a b]
+  (let [t (:t a)
+        [idv rhs-only?] (identity-c op)]
+    (cond
+      (and idv (not rhs-only?) (int-is? a idv)) b
+      (and idv (int-is? b idv)) a
+      (or (= :poison (:k a)) (= :poison (:k b))) (c-poison t)
+      (or (= :undef (:k a)) (= :undef (:k b))) (refuse (str "folding " op " of undef"))
+      (and (int-c? b) (some->> (absorber op false) (int-is? b))) b
+      (and (int-c? b) (#{'udiv 'sdiv 'urem 'srem} op) (zero? (.signum (ci b)))) (c-poison t)
+      (and (int-c? b) (#{'urem 'srem} op) (int-is? b 1)) (c-int t 0)
+      (and (int-c? a) (int-c? b)) (int-binop-fold op a b)
+      (and (int-c? a) (commutative-binop? op)) (if (desirable-binop? op) {:k :expr :t t :op op :args [b a] :flags []} (cfbi op b a))
+      (and (int-c? a) (some->> (absorber op true) (int-is? a))) a
+      :else nil)))
+
 (defn fold-binop
-  "ConstantFoldBinaryInstruction of two constants, or nil when LLVM keeps the instruction (TargetFolder folds only when
-  both are constants; what it would make a ConstantExpr of is refused)."
+  "IRBuilder's TargetFolder of a binary operator of two constants (FoldBinOp, FoldExactBinOp, FoldNoWrapBinOp): add, sub
+  and xor (ConstantExpr::isDesirableBinOp) through ConstantExpr::get, a constant expression when they do not fold, then
+  ConstantFoldConstant (SymbolicallyEvaluateBinop: the difference of two offsets from one global; the flags dropped, as
+  ConstantFoldBinaryOpOperands' ConstantExpr::get drops them); the other operators through ConstantFoldBinaryOpOperands, nil
+  when they do not fold (IRBuilder then makes the instruction). Vectors and the known bits of `and` with a constant expression
+  refused."
   [op a b flags]
   (let [t (:t a)]
     (cond
-      (or (= :poison (:k a)) (= :poison (:k b))) (c-poison t)
-      (and (= :int (:k a)) (= :int (:k b)) (not (vec-type? t)))
-      (let [w (long (int-width t))
-            x (ci a) y (ci b)
-            ux (unsigned-of x w) uy (unsigned-of y w)]
-        (case op
-          add (c-int t (.add x y))
-          sub (c-int t (.subtract x y))
-          mul (c-int t (.multiply x y))
-          and (c-int t (.and x y))
-          or (c-int t (.or x y))
-          xor (c-int t (.xor x y))
-          shl (if (>= (.longValue uy) w) (c-poison t) (c-int t (.shiftLeft x (int (.longValue uy)))))
-          lshr (if (>= (.longValue uy) w) (c-poison t) (c-int t (.shiftRight ux (int (.longValue uy)))))
-          ashr (if (>= (.longValue uy) w) (c-poison t) (c-int t (.shiftRight x (int (.longValue uy)))))
-          udiv (if (zero? (.signum uy)) (c-poison t) (c-int t (.divide ux uy)))
-          urem (if (zero? (.signum uy)) (c-poison t) (c-int t (.remainder ux uy)))
-          sdiv (if (zero? (.signum y)) (c-poison t) (c-int t (.divide x y)))
-          srem (if (zero? (.signum y)) (c-poison t) (c-int t (.remainder x y)))
-          (refuse (str "folding " op))))
-      :else (refuse (str "folding " op " of the constants " (:k a) " and " (:k b))))))
+      (or (vec-type? t) (not (int-width t))) (if (or (= :poison (:k a)) (= :poison (:k b))) (c-poison t)
+                                                 (refuse (str "folding " op " of the constants " (:k a) " and " (:k b))))
+      (not (and (#{:int :poison :undef :expr} (:k a)) (#{:int :poison :undef :expr} (:k b))))
+      (refuse (str "folding " op " of the constants " (:k a) " and " (:k b)))
+      (and (= op 'and) (or (= :expr (:k a)) (= :expr (:k b)))) (refuse "folding and of a constant expression (its known bits)")
+      ;; SymbolicallyEvaluateBinop's sub: (&GV+C1) - (&GV+C2) is C1-C2
+      (and (= op 'sub) (or (= :expr (:k a)) (= :expr (:k b))) (= (first (const-offset-from-global a)) (first (const-offset-from-global b)))
+           (some? (first (const-offset-from-global a))))
+      (let [w (long (int-width t))]
+        (c-int t (.subtract (unsigned-of (second (const-offset-from-global a)) w) (unsigned-of (second (const-offset-from-global b)) w))))
+      :else (let [r (cfbi op a b)]
+              (cond
+                r r
+                (desirable-binop? op) {:k :expr :t t :op op :args [a b] :flags []}
+                :else nil)))))
+
+;; GEPs of constants (ConstantFolding.cpp's SymbolicallyEvaluateGEP over ConstantExpr::getGetElementPtr)
+
+(defn scalable?
+  "Type::isScalableTy: a scalable vector, or an array, struct or target type holding one."
+  [t]
+  (cond
+    (and (seq? t) (= 'vscale (first t))) true
+    (array-type? t) (scalable? (elem-type t))
+    (literal-struct? t) (boolean (some scalable? (rest t)))
+    (named-type? t) (boolean (some scalable? (first (struct-body t))))
+    (and (seq? t) (= 'target (first t))) (contains? #{"aarch64.svcount" "riscv.vector.tuple"} (second t))
+    :else false))
+
+(defn- sized?
+  "Type::isSized."
+  [t]
+  (cond
+    (or (int-width t) (fp-type? t) (ptr-type? t) (= t 'x86_amx)) true
+    (vec-type? t) true
+    (array-type? t) (sized? (elem-type t))
+    (literal-struct? t) (every? sized? (rest t))
+    (named-type? t) (let [d (get @*named-types* t)] (and (some? (:body d)) (not (:opaque d)) (every? sized? (:body d))))
+    :else false))
+
+(defn- indexed-offset
+  "DataLayout::getIndexedOffsetInType: the byte offset of the constant integer indices into `src`."
+  [src idxs]
+  (loop [t src is (rest idxs) off (* (long (num-form (ci (first idxs)))) (alloc-size src))]
+    (if-let [i (first is)]
+      (let [n (long (num-form (ci i)))]
+        (if (struct-type? t)
+          (recur (nth (first (struct-body t)) n) (rest is) (+ off (long (nth (struct-offsets t) n))))
+          (let [e (elem-type t)] (recur e (rest is) (+ off (* n (alloc-size e)))))))
+      off)))
+
+(defn- indexed-types
+  "GetElementPtrInst::getIndexedType of each prefix: the type the i-th index (from 1) indexes into."
+  [src idxs]
+  (reductions (fn [t i] (if (struct-type? t) (nth (first (struct-body t)) (long (num-form (ci i)))) (elem-type t)))
+              src (rest idxs)))
+
+(defn- const-offset-from-global
+  "IsConstantOffsetFromGlobal: [global-name offset] of a global (or its dso_local_equivalent), through ptrtoint and GEPs of
+  constant integers; nil for another constant."
+  [c]
+  (case (:k c)
+    (:global :dso-equiv) [(:name c) 0]
+    :expr (case (:op c)
+            ptrtoint (const-offset-from-global (first (:args c)))
+            getelementptr (let [[base & idxs] (:args c)]
+                            (when (every? int-c? idxs)
+                              (when-let [[g off] (const-offset-from-global base)]
+                                [g (+ (long off) (indexed-offset (:src c) idxs))])))
+            nil)
+    nil))
+
+(defn- flag-order
+  "GEPNoWrapFlags as the AsmWriter prints them: inbounds (which implies nusw), else nusw; then nuw."
+  [nw] (let [nw (set nw)] (vec (concat (if (nw :inbounds) [:inbounds] (when (nw :nusw) [:nusw])) (when (nw :nuw) [:nuw])))))
+
+(defn- nw-set
+  "Printed GEP flags as GEPNoWrapFlags (inbounds with its nusw)."
+  [flags] (let [s (set flags)] (if (s :inbounds) (conj s :nusw) s)))
+
+(defn- gep-expr [src base idxs nw t] {:k :expr :t t :op 'getelementptr :src src :args (vec (cons base idxs)) :flags (flag-order nw)})
+
+(defn- deref-bytes
+  "Value::getPointerDereferenceableBytes of a constant: a global variable's value type's store size when it is sized and not
+  extern_weak (never null), else 0."
+  ^long [c]
+  (if-let [v (and (= :global (:k c)) (:var c))]
+    (if (and (sized? (:vt v)) (not (:extern-weak v))) (store-size (:vt v)) 0)
+    0))
+
+(defn- evaluate-gep
+  "ConstantFoldConstant of a GEP expression: SymbolicallyEvaluateGEP, else the expression."
+  [{:keys [src args flags t] :as e}]
+  (let [[base & idxs] args
+        it (index-type (if (vec-type? t) (elem-type t) t))]
+    (cond
+      (or (not (sized? src)) (scalable? src)) e
+      ;; CastGEPIndices: an index into a sequential type not of the index type sign-extended (or truncated), then again
+      (some (fn [[i ty k]] (and (or (zero? (long k)) (not (struct-type? ty))) (not= (scalar-type (:t i)) it)))
+            (map vector idxs (cons src (indexed-types src idxs)) (range)))
+      (if (some #(not (int-c? %)) idxs)
+        (refuse "folding getelementptr: casting an index that is not a ConstantInt")
+        (let [idxs* (map (fn [i ty k] (if (and (or (zero? (long k)) (not (struct-type? ty))) (not= (:t i) it)) (c-int it (ci i)) i))
+                         idxs (cons src (indexed-types src idxs)) (range))]
+          (evaluate-gep (gep-expr src base idxs* (nw-set flags) t))))
+      (not (ptr-type? (:t base))) e
+      (some #(not (int-c? %)) idxs) e
+      :else
+      (let [bw (long (int-width it))
+            off0 (wrap-signed (indexed-offset src idxs) bw)
+            ;; a GEP of a GEP of constant integers folded into one
+            [ptr off nw overflow?]
+            (loop [ptr base off off0 nw (nw-set flags) ov false]
+              (if (and (= :expr (:k ptr)) (= 'getelementptr (:op ptr)) (every? int-c? (rest (:args ptr))))
+                (let [s (.add (big off) (wrap-signed (indexed-offset (:src ptr) (rest (:args ptr))) bw))
+                      ws (wrap-signed s bw)]
+                  (recur (first (:args ptr)) ws (into #{} (filter (nw-set (:flags ptr)) nw)) (or ov (not= s ws))))
+                [ptr off nw ov]))
+            nw (if (and (nw :nusw) (not (nw :inbounds)) overflow?) (disj nw :nusw) nw)
+            base-int (when (and (= :expr (:k ptr)) (= 'inttoptr (:op ptr)) (int-c? (first (:args ptr)))) (ci (first (:args ptr))))]
+        (cond
+          (or (= :null (:k ptr)) (and base-int (not (zero? (.signum (unsigned-of base-int (size-in-bits (:t ptr))))))))
+          (let [pbits (size-in-bits (:t ptr))]
+            (fold-cast 'inttoptr (c-int (symbol (str "i" pbits)) (.add (unsigned-of (or base-int 0) pbits) (biginteger off))) t))
+          :else
+          (let [nonneg? (not (neg? (.signum (biginteger off))))
+                db (deref-bytes ptr)
+                nw (if (and (not (nw :inbounds)) nonneg? (pos? db) (<= (.compareTo (biginteger off) (biginteger db)) 0)) (conj nw :inbounds :nusw) nw)
+                nw (if (and (nw :nusw) nonneg?) (conj nw :nuw) nw)]
+            ;; ConstantExpr::getPtrAdd: getelementptr i8 of the offset, the pointer itself for a zero offset
+            (if (zero? (.signum (biginteger off)))
+              ptr
+              (gep-expr 'i8 ptr [(c-int it off)] nw t))))))))
+
+(defn fold-gep
+  "TargetFolder::FoldGEP of a constant base and constant indices: ConstantExpr::getGetElementPtr (ConstantFoldGetElementPtr:
+  poison and undef bases, indices all null or undef give the base) then ConstantFoldConstant (SymbolicallyEvaluateGEP:
+  the indices cast to the index type, GEPs of GEPs merged, a null or integer base an inttoptr, else one `getelementptr i8`
+  with inbounds inferred from a global's size and nuw from nusw over a non-negative offset). A vector GEP refused."
+  [src base idxs flags t]
+  (cond
+    (or (vec-type? t) (some #(vec-type? (:t %)) idxs)) (refuse "folding a vector getelementptr")
+    (empty? idxs) base
+    (= :poison (:k base)) (c-poison t)
+    (= :undef (:k base)) (c-undef t)
+    (every? #(or (null-value? %) (= :undef (:k %)) (= :zero (:k %))) idxs) base
+    :else (evaluate-gep (gep-expr src base idxs (nw-set flags) t))))
 
 (defn fold-cast
   "A cast of a constant: an integer's trunc, zext and sext computed; a pointer's ptrtoint, inttoptr, bitcast and
