@@ -1,0 +1,220 @@
+(ns arbace.repr.mlir.print
+  "repr/mlir's generic print (doc/mlir/SPEC.md §6; ML3): MLIR forms written as MLIR's generic text, mlir-opt's
+  `-mlir-print-op-generic` layout (two spaces an indentation level, a block label at its operation's level, properties
+  as `<{...}>`, dictionaries' keys sorted, `printEscapedString`'s escapes) without its canonicalisations (no alias
+  hoisting, no renumbering, no elided types: the forms say what is written). The print is made of items, mode :full's
+  (doc/mlir/SPEC.md §6): `section-items` gives each item's depth and canonical text, in the order the reader records
+  their spans; `section-text` joins them with the canonical gaps."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.affine :as affine]))
+
+(set! *warn-on-reflection* true)
+
+(declare type-str attr-str loc-str)
+
+(def ^:private hexdig "0123456789ABCDEF")
+
+(defn quoted
+  "llvm::printEscapedString between quotes."
+  ^String [^String s]
+  (let [sb (StringBuilder. "\"")]
+    (dotimes [i (.length s)]
+      (let [c (.charAt s i) v (int c)]
+        (cond (= c \\) (.append sb "\\\\")
+              (and (<= 0x20 v 0x7e) (not= c \")) (.append sb c)
+              :else (do (.append sb \\) (.append sb (.charAt ^String hexdig (bit-and (bit-shift-right v 4) 15)))
+                        (.append sb (.charAt ^String hexdig (bit-and v 15)))))))
+    (.append sb "\"")
+    (.toString sb)))
+
+(defn keyword-or-string ^String [k]
+  (let [n (if (keyword? k) (name k) (str k))]
+    (if (l/bare-identifier? n) n (quoted n))))
+
+(defn- join ^String [sep xs] (apply str (interpose sep xs)))
+
+(defn simple-pretty?
+  "AsmPrinter's isDialectSymbolSimpleEnoughForPrettyForm."
+  [^String d]
+  (and (pos? (.length d))
+       (let [c (int (.charAt d 0))] (or (<= 0x41 c 0x5a) (<= 0x61 c 0x7a)))
+       (let [r (loop [i 0] (if (and (< i (.length d)) (let [c (.charAt d i)] (or (Character/isLetterOrDigit c) (= c \.) (= c \_))) (< (int (.charAt d i)) 128)) (recur (inc i)) i))
+             rest (subs d r)]
+         (or (= "" rest) (and (.startsWith rest "<") (.endsWith rest ">"))))))
+
+(defn dialect-symbol ^String [prefix d data]
+  (if (simple-pretty? data) (str prefix d "." data) (str prefix d "<" data ">")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types
+
+(defn- dims-str ^String [dims] (apply str (map #(str (if (vector? %) (str "[" (first %) "]") %) "x") dims)))
+
+(defn type-str ^String [t]
+  (cond
+    (symbol? t) (name t)
+    :else
+    (case (first t)
+      complex (str "complex<" (type-str (second t)) ">")
+      tuple (str "tuple<" (join ", " (map type-str (rest t))) ">")
+      vector (str "vector<" (dims-str (second t)) (type-str (nth t 2)) ">")
+      tensor (let [[_ dims elt enc] t]
+               (str "tensor<" (if (= '* dims) "*x" (dims-str dims)) (type-str elt) (when (> (count t) 3) (str ", " (attr-str enc))) ">"))
+      memref (let [[_ dims elt & attrs] t]
+               (str "memref<" (if (= '* dims) "*x" (dims-str dims)) (type-str elt) (apply str (map #(str ", " (attr-str %)) attrs)) ">"))
+      fn (let [[_ ins outs] t]
+           (str "(" (join ", " (map type-str ins)) ") -> "
+                (if (and (= 1 (count outs)) (not (and (seq? (first outs)) (= 'fn (ffirst outs)))))
+                  (type-str (first outs))
+                  (str "(" (join ", " (map type-str outs)) ")"))))
+      type-alias (str "!" (second t))
+      opaque-type (dialect-symbol "!" (second t) (nth t 2))
+      (throw (ex-info (str "repr/mlir print: not a type form: " (pr-str t)) {:form t})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes
+
+(defn- typed-str ^String [v t more?] (if more? (str v " : " (type-str t)) (str v)))
+
+(defn- element-str ^String [e]
+  (cond (vector? e) (str "[" (join ", " (map element-str e)) "]")
+        (string? e) (quoted e)
+        (or (number? e) (true? e) (false? e)) (str e)
+        :else (case (first e)
+                (int float) (str (second e))
+                cplx (str "(" (element-str (second e)) ", " (element-str (nth e 2)) ")")
+                (attr-str e))))
+
+(defn- typed-elements-str ^String [e]
+  (if (vector? e) (str "[" (join ", " (map typed-elements-str e)) "]") (attr-str e)))
+
+(defn dict-str ^String [m]
+  (str "{" (join ", " (for [[k v] (sort-by (fn [[k]] (if (keyword? k) (name k) k)) m)]
+                        (if (= v 'unit) (keyword-or-string k) (str (keyword-or-string k) " = " (attr-str v)))))
+       "}"))
+
+(def ^:private type-heads '#{complex tuple vector tensor memref fn type-alias opaque-type})
+
+(defn attr-str ^String [a]
+  (cond
+    (string? a) (quoted a)
+    (true? a) "true"
+    (false? a) "false"
+    (= a 'unit) "unit"
+    (symbol? a) (type-str a)
+    (vector? a) (str "[" (join ", " (map attr-str a)) "]")
+    (map? a) (dict-str a)
+    :else
+    (let [h (first a)]
+      (if (contains? type-heads h)
+        (type-str a)
+        (case h
+          (int float) (typed-str (second a) (nth a 2 nil) (> (count a) 2))
+          str (str (quoted (second a)) " : " (type-str (nth a 2)))
+          dense (let [[_ lit t] a] (str "dense<" (when-not (nil? lit) (element-str lit)) "> : " (type-str t)))
+          dense-typed (let [[_ t e] a] (str "dense<" (type-str t) " : " (typed-elements-str e) ">"))
+          dense-resource (str "dense_resource<" (keyword-or-string (second a)) "> : " (type-str (nth a 2)))
+          sparse (let [[_ i v t] a] (str "sparse<" (when-not (nil? i) (str (element-str i) ", " (element-str v))) "> : " (type-str t)))
+          array (let [[_ t xs] a] (str "array<" (type-str t) (when (seq xs) (str ": " (join ", " (map element-str xs)))) ">"))
+          (affine-map affine-set) (str (if (= h 'affine-map) "affine_map<" "affine_set<") (affine/print-map-or-set a) ">")
+          strided (let [[_ xs o] a] (str "strided<[" (join ", " xs) "]" (when (> (count a) 2) (str ", offset: " o)) ">"))
+          distinct (str "distinct[" (second a) "]<" (when (> (count a) 2) (attr-str (nth a 2))) ">")
+          loc (str "loc(" (loc-str (second a)) ")")
+          sym (join "::" (map #(str "@" (keyword-or-string %)) (rest a)))
+          attr-alias (str "#" (second a))
+          opaque-attr (let [[_ d data t] a] (str (dialect-symbol "#" d data) (when (> (count a) 3) (str " : " (type-str t)))))
+          (throw (ex-info (str "repr/mlir print: not an attribute form: " (pr-str a)) {:form a})))))))
+
+(defn loc-str ^String [x]
+  (if (= x 'unknown-loc)
+    "unknown"
+    (case (first x)
+      file-loc (let [[_ f ln c el ec] x]
+                 (str (quoted f) ":" ln (when (> (count x) 3) (str ":" c)) (when (> (count x) 4) (str " to " (when el el) ":" ec))))
+      name-loc (str (quoted (second x)) (when (> (count x) 2) (str "(" (loc-str (nth x 2)) ")")))
+      callsite-loc (str "callsite(" (loc-str (second x)) " at " (loc-str (nth x 2)) ")")
+      fused-loc (str "fused" (when (> (count x) 2) (str "<" (attr-str (nth x 2)) ">")) "[" (join ", " (map loc-str (second x))) "]")
+      (attr-str x))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; operations and the top level: items [depth text]
+
+(defn op-opts [op] (apply hash-map (drop 4 op)))
+
+(defn- block-ref ^String [n] (str "^" (if (symbol? n) (name n) n)))
+
+(defn- ssa-str ^String [v] (name v))
+
+(defn- label-str ^String [[_ n args]]
+  (str (block-ref n)
+       (when (seq args)
+         (str "(" (join ", " (map (fn [[v t lc]] (str (ssa-str v) ": " (type-str t) (when lc (str " loc(" (loc-str lc) ")")))) args)) ")"))
+       ":"))
+
+(defn- tail-str ^String [{:keys [attrs type loc]}]
+  (str (when (seq attrs) (str " " (dict-str attrs)))
+       " : " (type-str type)
+       (when loc (str " loc(" (loc-str loc) ")"))))
+
+(defn- head-str ^String [[_ results nm operands] {:keys [succ props] :as o}]
+  (str (when (seq results) (str (join ", " (map ssa-str results)) " = "))
+       (quoted (if (symbol? nm) (name nm) nm))
+       "(" (join ", " (map ssa-str operands)) ")"
+       (when succ (str "[" (join ", " (map block-ref succ)) "]"))
+       (when (contains? o :props) (str " <" (attr-str props) ">"))))
+
+(defn op-items
+  "An operation's items [depth text] at `depth`."
+  [op ^long depth]
+  (let [o (op-opts op)
+        rs (:regions o)]
+    (if (nil? rs)
+      [[depth (str (head-str op o) (tail-str o))]]
+      (let [out (java.util.ArrayList.)]
+        (.add out [depth (str (head-str op o) " ({")])
+        (doseq [[i r] (map-indexed vector rs)]
+          (when (pos? i) (.add out [depth "}, {"]))
+          (doseq [[j blk] (map-indexed vector (rest r))]
+            (when (or (pos? j) (some? (second blk))) (.add out [depth (label-str blk)]))
+            (doseq [x (drop 3 blk)] (.addAll out (op-items x (inc depth))))))
+        (.add out [depth (str "})" (tail-str o))])
+        (vec out)))))
+
+(defn- metadata-str ^String [[_ entries]]
+  (str "{-#\n"
+       (join ",\n" (for [[k groups] entries]
+                     (str "  " (keyword-or-string k) ": {\n"
+                          (join ",\n" (for [[n kvs] groups]
+                                        (str "    " (keyword-or-string n) ": {\n"
+                                             (join ",\n" (for [[key v] kvs]
+                                                           (str "      " (keyword-or-string key) ": "
+                                                                (cond (string? v) (quoted v) (seq? v) (second v) :else (str v)))))
+                                             (when (seq kvs) "\n") "    }")))
+                          (when (seq groups) "\n") "  }")))
+       (when (seq entries) "\n") "#-}"))
+
+(defn top-items
+  "A top-level form's items."
+  [x]
+  (case (first x)
+    attr-alias-def [[0 (str "#" (second x) " = " (attr-str (nth x 2)))]]
+    type-alias-def [[0 (str "!" (second x) " = " (type-str (nth x 2)))]]
+    file-metadata [[0 (metadata-str x)]]
+    op (op-items x 0)))
+
+(defn section-items [forms] (vec (mapcat top-items forms)))
+
+(defn indent ^String [^long depth] (apply str (repeat (* 2 depth) \space)))
+
+(defn canonical-gap ^String [^long i ^long depth] (if (zero? i) "" (str "\n" (indent depth))))
+
+(defn canonical-end ^String [items] (if (seq items) "\n" ""))
+
+(defn section-text
+  "The section's canonical generic text."
+  ^String [forms]
+  (let [items (section-items forms) sb (StringBuilder.)]
+    (doseq [[i [d t]] (map-indexed vector items)]
+      (.append sb (canonical-gap i d)) (.append sb ^String t))
+    (.append sb (canonical-end items))
+    (.toString sb)))

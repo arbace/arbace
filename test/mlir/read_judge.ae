@@ -1,0 +1,75 @@
+(ns mlir.read-judge
+  "bin/repr-mlir roundtrip's and check's judgments (doc/mlir/SPEC.md §7): a run's rows (ID RESULT REASON, the tab-separated
+  output of arbace.repr.mlir's check) as [ID RESULT REASON] against a record (every recorded :pass of the run's corpora passes,
+  every case of the run is recorded, every recorded case of a corpus run whole was run) and every non-pass against the
+  classes (goi's format: a row is in the first class that names its id in :ids, else the first whose :match finds its
+  REASON); with RECORD the run's corpora's rows are rewritten. A case's corpus: `samples` for an id under samples/, else
+  `core-tier`. wasm.judge's shape (test/wasm/judge.ae)."
+  (:require [arbace.string :as str]))
+
+(defn- read-rows [path]
+  (let [r (java.io.PushbackReader. (java.io.StringReader. (slurp path)))
+        eof (Object.)]
+    (loop [out []] (let [x (read r false eof)] (if (identical? x eof) (if (and (= 1 (count out)) (vector? (first out)) (or (empty? (first out)) (vector? (ffirst out)))) (first out) out) (recur (conj out x)))))))
+
+(defn classify [classes [id result reason]]
+  (when-not (= result :pass)
+    (or (some (fn [c] (when (some #{id} (:ids c)) (:id c))) classes)
+        (some (fn [c] (when (some #(re-find % (str reason)) (:match c)) (:id c))) classes))))
+
+(defn corpus-of [^String id] (if (.startsWith id "samples/") "samples" "core-tier"))
+
+(def headers
+  {"roundtrip"
+   (str ";; repr/mlir's read level (bin/repr-mlir roundtrip; doc/mlir/SPEC.md §7; ML3): each section of the core tier (test/mlir/corpus-tier.tsv)\n"
+        ";; and of repr/mlir's own samples (test/mlir/read-samples.mlir) read in mode :full, its .ae text read back to the same forms and\n"
+        ";; layer, printed back byte for byte, its generic print read again to the same forms and printed the same: :pass, else :fail with\n"
+        ";; the reason (`custom: OP (dialect D) at line L:C`, the section's first operation in a custom form, ML4's; `read error at line\n"
+        ";; L:C: MESSAGE`, the reader's rejection, `(the section expects errors)` when it is an invalid case; else the judge that failed),\n"
+        ";; classed in test/mlir/divergences-read.edn. Lines are the file's. Written by `bin/repr-mlir roundtrip --record`. Read with the\n"
+        ";; Clojure reader.\n")
+   "lex"
+   (str ";; repr/mlir's lexical level (bin/repr-mlir check; doc/mlir/SPEC.md §7.3): each section of the core tier and of the samples lexed by\n"
+        ";; the port of Lexer.cpp (a dialect symbol's body taken whole, as the parser takes it), its tokens and the trivia between them\n"
+        ";; printed back byte for byte, whatever its operations' syntax: :pass, else :fail with the lexer's message, classed in\n"
+        ";; test/mlir/divergences-read.edn. Written by `bin/repr-mlir check --record`. Read with the Clojure reader.\n")})
+
+(defn- q [s] (pr-str (str s)))
+
+(defn- run-rows [path]
+  (vec (for [line (str/split-lines (slurp path)) :when (not (str/blank? line))
+             :let [[id r why] (str/split line #"\t")]]
+         [id (if (= r "pass") :pass :fail) (if (= r "pass") "" (str why))])))
+
+(defn main [label kind results run-path classes-path record only]
+  (let [run (run-rows run-path)
+        old (if (.exists (java.io.File. ^String results)) (read-rows results) [])
+        classes (read-string (slurp classes-path))
+        ran-corpora (set (map (comp corpus-of first) run))
+        runm (into {} (map (fn [[i r]] [i r]) run))
+        in-run? (fn [[id]] (if (seq only) (contains? runm id) (contains? ran-corpora (corpus-of id))))
+        old-run (filter in-run? old)
+        oldm (into {} (map (fn [[i r]] [i r]) old-run))
+        problems (atom [])]
+    (doseq [[c rs] (sort (group-by (comp corpus-of first) run))]
+      (let [by (frequencies (map #(or (classify classes %) (when (= :pass (second %)) :pass) :unclassed) rs))]
+        (println (str label " " c ": " (count rs) " sections, " (get by :pass 0) " pass"
+                      (apply str (for [[k n] (sort-by str (dissoc by :pass))] (str ", " n " " (name k))))))))
+    (doseq [r run :when (and (not= :pass (second r)) (not (classify classes r)))]
+      (swap! problems conj (str "unclassed: " (first r) " " (nth r 2))))
+    (if (seq record)
+      (let [rows (sort-by first (concat (remove in-run? old) run))]
+        (spit results (str (headers kind) "[\n" (apply str (map (fn [[i r why]] (str "[" (q i) " " r " " (q why) "]\n")) rows)) "]\n"))
+        (println (str label ": recorded " (count run) " rows into " results)))
+      (do
+        (doseq [[i r] oldm :when (and (= r :pass) (not= (runm i) :pass))]
+          (swap! problems conj (str "was :pass, now " (runm i) ": " i)))
+        (let [better (count (filter (fn [[i r]] (and (not= r :pass) (= (runm i) :pass))) oldm))]
+          (when (pos? better) (println (str label ": " better " recorded non-passes pass now (--record to keep them)"))))
+        (doseq [[i] run :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i)))
+        (doseq [[i] old-run :when (not (contains? runm i))] (swap! problems conj (str "recorded, not run: " i)))))
+    (doseq [p (take 40 @problems)] (println (str "FAIL: " p)))
+    (when (> (count @problems) 40) (println (str "FAIL: ... " (- (count @problems) 40) " more")))
+    (if (empty? @problems)
+      (println (str label ": ok"))
+      (do (println (str label ": " (count @problems) " problems")) (System/exit 1)))))

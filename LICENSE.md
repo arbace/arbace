@@ -2071,6 +2071,28 @@ covers what.
   `llvm/tools/llvm-objdump/{llvm-objdump,ELFDump}.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`, rule for rule (all extracted
   into `.tmp/`, never committed); works derived from them, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM
   (clang)" below); written by hand; no code is copied.
+- `arbace/mlir/corpus.ae` and `arbace/mlir/corpus/` (`arbace.mlir.corpus`, `arbace.mlir.corpus.split`, `arbace.mlir.corpus.runs`,
+  MLIR's corpus, doc/mlir/CORPUS.md, ML1) and `test/mlir/` (`split-cases.edn`): `split.ae` follows `mlir/lib/Support/ToolUtilities.cpp`'s
+  `splitAndProcessBuffer` (the section splitter of `mlir-opt -split-input-file`), `runs.ae` the keyword and continuation rules of
+  `llvm/utils/lit/lit/TestRunner.py` (`parseIntegratedTestScriptCommands`, `CommandDirective.add_continuation`, `_parseKeywords`),
+  `corpus.ae` the expected-diagnostics pattern of `mlir/lib/IR/Diagnostics.cpp` (`SourceMgrDiagnosticVerifierHandlerImpl::expected`)
+  and the option names of `mlir/lib/Tools/mlir-opt/MlirOptMain.cpp`; the table of registered passes `test/mlir/corpus-passes.edn` is
+  scanned from `mlir/include/**/*.td`, `mlir/lib/**` and `mlir/test/lib/**` (the names only), and the case file
+  `test/mlir/split-cases.edn` states what the pinned `mlir/test/mlir-opt/split-markers.mlir` expects; all from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn` and `test/mlir/corpora.edn`), rule for rule, under the Apache
+  License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); the test corpus itself (`mlir/test`, extracted into `.tmp/`,
+  never committed) is under the same licence; no code is copied.
+- `arbace/repr/mlir.ae` and `arbace/repr/mlir/` (`arbace.repr.mlir`, `.lex`, `.affine`, `.builtin`, `.generic`, `.print`, `.full`: repr/mlir's
+  reader and printer, doc/mlir/SPEC.md, ML3), `test/mlir/read_judge.ae` and `test/mlir/read-samples.mlir`: `lex.ae` follows
+  `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and
+  `DialectSymbolParser.cpp`'s `parseDialectSymbolBody`; `generic.ae` `mlir/lib/AsmParser/Parser.cpp` (the generic operation,
+  regions, blocks, block arguments, successors, properties, the top level's aliases and file metadata) and `LocationParser.cpp`;
+  `builtin.ae` `TypeParser.cpp`, `AttributeParser.cpp` and `DialectSymbolParser.cpp` (the builtin types and attributes, dialect
+  symbols kept opaque); `affine.ae` `AffineParser.cpp`; `print.ae` `mlir/lib/IR/AsmPrinter.cpp`'s generic form (`printGenericOp`,
+  `printEscapedString`'s escapes, `isDialectSymbolSimpleEnoughForPrettyForm`) and the affine expressions' precedence of
+  `mlir/lib/IR/AffineExpr.cpp`'s printer; the samples are Arbace's own; all from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below);
+  written by hand; no code is copied.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s

@@ -1,0 +1,406 @@
+(ns arbace.repr.mlir
+  "repr/mlir, MLIR's bridge (doc/mlir/SPEC.md; doc/mlir/MLIR-SURVEY.md §4, §5, ML3): MLIR's text as MLIR forms and back.
+  A file is split into sections at its marker as mlir-opt's `-split-input-file` splits it (`split`, a port of
+  mlir/lib/Support/ToolUtilities.cpp's splitAndProcessBuffer); each section is read by arbace.repr.mlir.generic (the
+  generic syntax, the builtin types and attributes, the dialects' kept opaque), with mode :full's layer
+  (arbace.repr.mlir.full), and printed back by arbace.repr.mlir.print. This namespace writes and reads the `.ae` text
+  (a header form, a section marker, a top-level form a line, an operation with regions over its lines; the layer in the
+  last line) and judges a section's round trip by its own verdicts (`check-section`): the forms printed with the layer
+  are the section's text byte for byte, the `.ae` text read back gives the same forms and layer, the generic print reads
+  again to the same forms and prints the same. `-main` is bin/repr-mlir's read, print and the Arbace half of its round
+  trip, lexical level and census (bin/lib/repr-mlir/read.bash)."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.full :as full]
+            [arbace.mlir.corpus.split :as split]
+            [arbace.string :as str])
+  (:import [java.util.concurrent Executors Callable Future TimeUnit]))
+
+(set! *warn-on-reflection* true)
+
+(def default-marker "// -----")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; files: bytes as Latin-1 characters
+
+(defn slurp-latin1 ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/ISO_8859_1))
+
+(defn spit-latin1 [^String path ^String s]
+  (let [f (java.io.File. path)]
+    (when-let [d (.getParentFile f)] (.mkdirs d))
+    (java.nio.file.Files/write (.toPath f) (.getBytes s java.nio.charset.StandardCharsets/ISO_8859_1)
+                               ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the splitter (ToolUtilities.cpp)
+
+(defn split
+  "splitAndProcessBuffer's sections of `s` at `marker` (nil: the whole text): {:sections [[start end] ...] :near-misses
+  [offset ...]}, by C1's port (arbace.mlir.corpus.split, the corpus's own splitter: the same windows as
+  test/mlir/corpus-tier.tsv)."
+  [^String s marker]
+  (let [r (split/split-sections s (or marker ""))]
+    {:sections (mapv (juxt :start :end) (:sections r)) :near-misses (:near-misses r)}))
+
+(defn split-marker
+  "The marker a file's RUN lines split at: `-split-input-file` (its default, or its `=\"...\"` value), else nil."
+  [^String s]
+  (let [runs (re-seq #"(?m)RUN:.*$" s)
+        txt (apply str (interpose "\n" runs))]
+    (when-let [[_ v] (re-find #"-split-input-file(=\S+)?" txt)]
+      (if v (let [^String x (subs v 1)] (str/replace (if (.startsWith x "\"") (subs x 1 (dec (.length x))) x) "\"\"" "")) default-marker))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading a section
+
+(defn read-section
+  "A section's text read: {:forms F :layer L}, or {:custom {...}} at its first operation in a custom form, or {:error {...}}."
+  [^String s]
+  (try
+    (let [[forms spans] (g/parse-section s)]
+      {:forms forms :layer (full/layer s forms spans)})
+    (catch arbace.lang.ExceptionInfo e
+      (let [d (ex-data e)]
+        (cond (:mlir/custom d) {:custom (:mlir/custom d)}
+              (:mlir/error d) {:error (assoc (select-keys d [:line :col]) :msg (:mlir/error d))}
+              :else (throw e))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the .ae text
+
+(defn- emit-op [^StringBuilder sb op ^long depth]
+  (let [ind (p/indent (inc depth))
+        o (p/op-opts op)]
+    (if-not (:regions o)
+      (do (.append sb ind) (.append sb (pr-str op)) (.append sb "\n"))
+      (let [[h results nm operands & opts] op
+            before (take-while #(not= :regions (first %)) (partition 2 opts))
+            after (rest (drop-while #(not= :regions (first %)) (partition 2 opts)))]
+        (.append sb ind)
+        (.append sb (str "(op " (pr-str results) " " (pr-str nm) " " (pr-str operands)))
+        (doseq [[k v] before] (.append sb (str " " k " " (pr-str v))))
+        (.append sb " :regions [\n")
+        (doseq [r (:regions o)]
+          (.append sb (p/indent (+ depth 2))) (.append sb "(region\n")
+          (doseq [[_ n args & ops] (rest r)]
+            (.append sb (p/indent (+ depth 3))) (.append sb (str "(block " (pr-str n) " " (pr-str args) "\n"))
+            (doseq [x ops] (emit-op sb x (+ depth 3)))
+            (.append sb (p/indent (+ depth 3))) (.append sb ")\n"))
+          (.append sb (p/indent (+ depth 2))) (.append sb ")\n"))
+        (.append sb ind) (.append sb "]")
+        (doseq [[k v] after] (.append sb (str " " k " " (pr-str v))))
+        (.append sb ")\n")))))
+
+(defn ae-text
+  "A file's `.ae` text: the header, each section's marker and forms, and (mode :full) the file's layer in the last line."
+  ^String [sections file-layer]
+  (let [sb (StringBuilder.)]
+    (.append sb (pr-str (list 'mlir/unit {:format :text :sections (count sections)}))) (.append sb "\n")
+    (doseq [[i forms] (map-indexed vector sections)]
+      (.append sb (pr-str (list 'mlir/section i))) (.append sb "\n")
+      (doseq [x forms]
+        (if (= 'op (first x)) (emit-op sb x -1) (do (.append sb (pr-str x)) (.append sb "\n")))))
+    (when file-layer (.append sb "#_") (.append sb (pr-str (list 'mlir/layer file-layer))) (.append sb "\n"))
+    (.toString sb)))
+
+(defn read-ae
+  "An `.ae` text's sections (a vector of form vectors) and its file layer (nil without one)."
+  [^String s]
+  (let [r (java.io.PushbackReader. (java.io.StringReader. s))
+        eof (Object.)
+        xs (binding [*read-eval* false]
+             (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x))))))
+        sections (reduce (fn [acc x]
+                           (cond (and (seq? x) (= 'mlir/unit (first x))) acc
+                                 (and (seq? x) (= 'mlir/section (first x))) (conj acc [])
+                                 :else (conj (pop acc) (conj (peek acc) x))))
+                         [] xs)
+        lines (str/split-lines s)
+        last-line (last lines)
+        lay (when (and last-line (.startsWith ^String last-line "#_(mlir/layer "))
+              (second (binding [*read-eval* false] (read-string (subs last-line 2)))))]
+    [sections lay]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; whole files: read and print
+
+(defn file-layer
+  "The file layer the `.ae` keeps: the sections' layers and the text between them."
+  [^String s sections layers]
+  (let []
+    {:sections layers
+     :head (subs s 0 (long (ffirst sections)))
+     :seps (vec (map (fn [[_ b] [a _]] (subs s b a)) sections (rest sections)))
+     :tail (subs s (long (second (last sections))))}))
+
+(defn print-file
+  "A file's text from its sections' forms and the file layer (nil: the canonical generic print, sections joined by the marker)."
+  ^String [sections lay marker]
+  (if (nil? lay)
+    (apply str (interpose (str "\n" (or marker default-marker) "\n") (map p/section-text sections)))
+    (let [sb (StringBuilder. ^String (:head lay ""))]
+      (doseq [[i forms] (map-indexed vector sections)]
+        (when (pos? i) (.append sb ^String (nth (:seps lay) (dec i))))
+        (.append sb (full/print-full forms (nth (:sections lay) i nil))))
+      (.append sb ^String (:tail lay ""))
+      (.toString sb))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the round trip of a section (bin/repr-mlir roundtrip)
+
+(defn- custom-reason [{:keys [op line col]} ^long base]
+  (let [d (let [i (.indexOf ^String op ".")] (if (neg? i) "(no dialect prefix)" (subs op 0 i)))]
+    (str "custom: " op " (dialect " d ") at line " (+ base (dec (long line))) ":" col)))
+
+(defn check-section
+  "A section's round trip at the read level: [RESULT REASON stats] with RESULT :pass, :custom (an operation in a custom
+  form: the reason names it, its dialect and its line in the section), :error (the reader rejects it: its message, and
+  whether the section expects errors) or :fail (a judge failed: which)."
+  ([^String s] (check-section s false 1))
+  ([^String s expects ^long base]
+  (let [r (read-section s)]
+    (cond
+      (:custom r) [:custom (custom-reason (:custom r) base)]
+      (:error r) (let [{:keys [line col msg]} (:error r)]
+                   [:error (str "read error at line " (+ base (dec (long line))) ":" col ": " msg
+                                (when expects " (the section expects errors)"))])
+      :else
+      (let [{:keys [forms layer]} r
+            ae (ae-text [forms] {:sections [layer] :head "" :seps [] :tail ""})
+            [[forms2] lay2] (read-ae ae)
+            back (full/print-full forms layer)
+            canon (p/section-text forms)
+            r2 (read-section canon)]
+        (cond
+          (not= forms forms2) [:fail "ae: the .ae text read back gives other forms"]
+          (not= layer (first (:sections lay2))) [:fail "ae: the .ae text read back gives another layer"]
+          (not= back s) [:fail (str "full: printed back differs at char " (first (filter #(not= (get back %) (get s %)) (range (inc (max (count s) (count back)))))))]
+          (not (:forms r2)) [:fail (str "generic: the generic print does not read again: " (pr-str (or (:error r2) (:custom r2))))]
+          (not= forms (:forms r2)) [:fail "generic: the generic print reads again to other forms"]
+          (not= canon (p/section-text (:forms r2))) [:fail "generic: the generic print's print differs"]
+          (not= {:items []} (:layer r2)) [:fail "generic: the generic print's layer is not empty"]
+          :else [:pass "" (full/stats layer)]))))))
+
+(defn lex-print
+  "The lexical level's print: the section's tokens and the trivia between them, joined; throws at a lexer error or a gap
+  that is not trivia."
+  ^String [^String s]
+  (let [ts (l/tokens s) sb (StringBuilder.)]
+    (loop [prev 0 [t & more] ts]
+      (let [a (if t (long (t 1)) (.length s))]
+        (when-not (l/trivia? s prev a)
+          (throw (ex-info (str "lex: not trivia at char " prev) {:mlir/error "not trivia" :at prev})))
+        (.append sb (subs s prev a))
+        (when t (.append sb (subs s (long (t 1)) (long (t 2)))) (recur (long (t 2)) more))))
+    (.toString sb)))
+
+(defn lex-section
+  "The lexical level of a section: [:pass \"\" ntokens] when its tokens and trivia print it back byte for byte, else
+  [:error MSG] (the lexer's message) or [:fail MSG]."
+  [^String s expects]
+  (try
+    (let [back (lex-print s)]
+      (if (= back s) [:pass "" (count (l/tokens s))] [:fail "lex: printed back differs"]))
+    (catch arbace.lang.ExceptionInfo e
+      [:error (str "lex error: " (.getMessage e) (when expects " (the section expects errors)"))])))
+
+(def ^:private unprefixed-ops #{"module" "return" "unrealized_conversion_cast"})
+
+(defn census-section
+  "A lexical census of a section (bin/repr-mlir census): the custom-form operation names met (a bare identifier or keyword
+  first on its line or after `%r... =` at a line's start, with a dialect prefix or one of builtin's and func's unprefixed
+  names) and the dialect attributes and types (`#d.x`, `!d.x`, `#d<...>`, `!d<...>`, by their prefix and name)."
+  [^String s]
+  (try
+    (let [ts (l/tokens s)
+          n (count ts)
+          line-first? (fn [^long i] (or (zero? i) (let [[_ _ pe] (ts (dec i)) [_ st] (ts i)]
+                                                    (.contains (subs s pe st) "\n"))))
+          ops (java.util.HashSet.)
+          syms (java.util.HashSet.)]
+      (dotimes [i n]
+        (let [[k a b] (ts i)]
+          (case k
+            (:bare :kw) (let [nm (subs s a b)]
+                          (when (and (or (> (.indexOf nm ".") 0) (unprefixed-ops nm))
+                                     (or (line-first? i)
+                                         (and (> i 1) (= :equal ((ts (dec i)) 0))
+                                              ;; the statement's first token a %result
+                                              (loop [j (dec i)] (cond (neg? j) false (line-first? j) (= :percent ((ts j) 0)) :else (recur (dec j)))))))
+                            (.add ops nm)))
+            (:hash :bang) (let [txt (subs s a b)
+                                lt (.indexOf txt "<")
+                                head (if (neg? lt) txt (subs txt 0 lt))]
+                            (when (or (> (.indexOf head ".") 0) (>= lt 0))
+                              (.add syms (if (and (neg? (.indexOf head ".")) (>= lt 0)) (str head "<>") head))))
+            nil)))
+      {:ops (sort ops) :syms (sort syms)})
+    (catch arbace.lang.ExceptionInfo _ {:ops [] :syms [] :lex-error true})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the corpus run: a list of sections (ID<tab>FILE<tab>START<tab>END) judged in parallel
+
+(defn expects-errors?
+  "A section is an invalid case: it has an `expected-error`, or its file's RUN line runs a tool under `not`."
+  [^String file-text ^String s]
+  (or (.contains s "expected-error")
+      (boolean (re-find #"(?m)RUN:\s*not\s" file-text))))
+
+(defn- line-of
+  "The 1-based line of offset `pos`."
+  ^long [^String s ^long pos]
+  (loop [i 0 n 1] (let [j (.indexOf s "\n" (int i))] (if (or (neg? j) (>= j pos)) n (recur (inc j) (inc n))))))
+
+(defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n]" " "))
+
+(defn check-list
+  "Each section of LIST (lines ID FILE START END) judged at LEVEL (roundtrip, lex or census), `threads` at once; the
+  rows into OUT (ID RESULT REASON STATS)."
+  [list-path out-path level threads]
+  (let [lines (vec (remove str/blank? (str/split-lines (slurp list-path))))
+        cache (java.util.concurrent.ConcurrentHashMap.)
+        text-of (fn [^String f] (or (.get cache f) (let [t (slurp-latin1 f)] (.put cache f t) t)))
+        pool (Executors/newFixedThreadPool (int threads))
+        t0 (System/currentTimeMillis)
+        job (fn [^String line]
+              (let [[id f a b ex] (str/split line #"\t")
+                    ^String txt (text-of f)
+                    a (Long/parseLong a)
+                    s (subs txt a (Long/parseLong b))
+                    expects (or (= ex "y") (expects-errors? txt s))
+                    base (line-of txt a)
+                    t (System/nanoTime)
+                    r (try (case level
+                             "roundtrip" (check-section s expects base)
+                             "lex" (lex-section s expects)
+                             "census" (let [c (census-section s)] [:pass "" c]))
+                           (catch Throwable e [:fail (str "internal: " (.getMessage e))]))]
+                (str id "\t" (name (r 0)) "\t" (tsv-esc (r 1)) "\t" (pr-str (nth r 2 nil)) "\t" (quot (- (System/nanoTime) t) 1000000))))
+        futs (mapv (fn [line] (.submit pool ^Callable (fn [] (job line)))) lines)
+        rows (mapv (fn [^Future f] (.get f)) futs)]
+    (.shutdown pool)
+    (spit-latin1 out-path (apply str (map #(str % "\n") rows)))
+    (println (str "repr-mlir " level ": " (count rows) " sections in " (quot (- (System/currentTimeMillis) t0) 1000) " s"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the negative controls (bin/repr-mlir roundtrip, check; test/mlir/controls-read.txt)
+
+(defn- change-one-attr
+  "The forms with one attribute changed: the first operation's first attribute (or property) value replaced by a string,
+  else the first alias definition's value."
+  [forms]
+  (let [done (volatile! false)
+        ch-op (fn ch-op [op]
+                (if @done op
+                    (let [v (vec op) o (p/op-opts op)
+                          k (cond (seq (:attrs o)) :attrs (map? (:props o)) :props)]
+                      (if (and k (seq (o k)))
+                        (let [i (.indexOf ^java.util.List v k) m (o k) k1 (first (sort-by str (keys m)))]
+                          (vreset! done true)
+                          (seq (assoc v (inc i) (assoc m k1 "repr-mlir control"))))
+                        (if-let [rs (:regions o)]
+                          (let [i (.indexOf ^java.util.List v :regions)]
+                            (seq (assoc v (inc i) (mapv (fn [r] (apply list 'region (map (fn [blk] (let [[h n args & ops] blk] (apply list h n args (map ch-op ops)))) (rest r)))) rs))))
+                          op)))))
+        out (mapv #(if (= 'op (first %)) (ch-op %) %) forms)]
+    (if @done out
+        (let [i (first (keep-indexed (fn [i x] (when (#{'attr-alias-def} (first x)) i)) forms))]
+          (when i (assoc forms i (list 'attr-alias-def (second (forms i)) "repr-mlir control")))))))
+
+(defn control
+  "A control's verdict: \"same\" or \"differs\" (\"left\" when the subject does not read). MODE full: the subject's :full print
+  against the reference's bytes; lex: the subject's lexical print against the reference's bytes; attr: the subject's
+  forms with one attribute changed, printed generic and read again, against the subject's forms."
+  [mode ^String subj ^String ref]
+  (case mode
+    "full" (let [r (read-section subj)] (if (:forms r) (if (= ref (full/print-full (:forms r) (:layer r))) "same" "differs") "left"))
+    "lex" (if (= ref (lex-print subj)) "same" "differs")
+    "attr" (let [r (read-section subj)]
+             (if-let [f2 (when (:forms r) (change-one-attr (:forms r)))]
+               (if (= (:forms r) (:forms (read-section (p/section-text f2)))) "same" "differs")
+               "left"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the census (bin/repr-mlir check --census)
+
+(defn census-summary
+  "The census of the sections the read level lists as custom: each custom operation and dialect symbol with the number of
+  such sections that use it, the dialects likewise, and a greedy order of operations by the sections each unlocks
+  (a section unlocked when every custom operation it uses is taken)."
+  [census-rows rt-rows]
+  (let [custom (set (keep (fn [[id r]] (when (= r "custom") id)) rt-rows))
+        cs (keep (fn [[id _ _ c]] (when (custom id) (read-string c))) census-rows)
+        freq (fn [xs] (vec (sort-by (fn [[k n]] [(- (long n)) k]) (frequencies xs))))
+        sets (mapv (comp set :ops) cs)
+        greedy (loop [chosen #{} out [] k 0]
+                 (if (= k 40) out
+                     (let [needs (keep (fn [st] (let [need (remove chosen st)] (when (<= 1 (count need) 3) need))) sets)
+                           gain (frequencies (keep (fn [n] (when (= 1 (count n)) (first n))) needs))
+                           near (frequencies (apply concat needs))
+                           best (first (sort-by (fn [op] [(- (long (gain op 0))) (- (long (near op 0))) op]) (keys near)))]
+                       (if-not best out
+                               (let [c2 (conj chosen best)]
+                                 (recur c2 (conj out [best (count (filter #(every? c2 %) sets))]) (inc k)))))))]
+    {:sections (count cs)
+     :ops (freq (mapcat :ops cs))
+     :dialects (freq (mapcat (fn [c] (distinct (map #(let [i (.indexOf ^String % ".")] (if (neg? i) "builtin/func" (subs % 0 i))) (:ops c)))) cs))
+     :syms (freq (mapcat :syms cs))
+     :unlock greedy}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the command
+
+(defn- arg-val [args flag] (second (drop-while #(not= flag %) args)))
+
+(defn -main [& args]
+  (let [[verb & more] args
+        flags (set (filter #(.startsWith ^String % "--") more))
+        out (arg-val more "-o")
+        files (remove #(or (.startsWith ^String % "-") (= % out)) more)]
+    (case verb
+      "read" (let [f (first files)
+                   s (slurp-latin1 f)
+                   marker (if (flags "--whole") nil (or (arg-val more "--marker") (split-marker s)))
+                   {:keys [sections]} (split s marker)
+                   rs (mapv (fn [[a b]] (read-section (subs s a b))) sections)
+                   bad (keep-indexed (fn [i r] (when-not (:forms r) [i r])) rs)]
+               (if (seq bad)
+                 (do (doseq [[i r] bad]
+                       (binding [*out* *err*]
+                         (println (str f ": section " i ": " (if (:custom r) (custom-reason (:custom r) 1)
+                                                                (let [{:keys [line col msg]} (:error r)] (str "line " line ":" col ": " msg)))))))
+                     (System/exit 1))
+                 (let [txt (ae-text (mapv :forms rs) (when (flags "--full") (file-layer s sections (mapv :layer rs))))]
+                   (if out (spit-latin1 out txt) (print txt)) (flush))))
+      "print" (let [[sections lay] (read-ae (slurp-latin1 (first files)))
+                    txt (print-file sections (when (and (flags "--full") (not (flags "--generic"))) lay) (arg-val more "--marker"))]
+                (if out (spit-latin1 out txt) (print txt)) (flush))
+      "sections" (let [[lst root outp] files
+                       rows (for [f (remove str/blank? (str/split-lines (slurp lst)))
+                                  :let [s (slurp-latin1 (str root "/" f))
+                                        {:keys [sections]} (split s (split-marker s))]
+                                  [i [a b]] (map-indexed vector sections)]
+                              (str f "#" i "\t" root "/" f "\t" a "\t" b "\n"))]
+                   (spit-latin1 outp (apply str rows)))
+      "control" (let [[mode sf sa sb rf ra rb] (rest args)
+                      sub (fn [f a b] (subs (slurp-latin1 f) (Long/parseLong a) (Long/parseLong b)))]
+                  (println (control mode (sub sf sa sb) (sub rf ra rb))))
+      "census" (let [[crows rtrows outp] files
+                     rd (fn [f] (map #(str/split % #"\t") (remove str/blank? (str/split-lines (slurp f)))))
+                     c (census-summary (rd crows) (rd rtrows))]
+                 (spit outp (str ";; repr/mlir's census of the core tier's custom forms (bin/repr-mlir check --census; doc/mlir/SPEC.md §7.4): over the\n"
+                                 ";; sections the read level lists as custom (an operation in a custom form, ML4's), a lexical count (arbace.repr.mlir/census-section's\n"
+                                 ";; rule) of the sections that use each custom operation (:ops), each dialect (:dialects) and each dialect attribute or type\n"
+                                 ";; (:syms), and :unlock, a greedy order of operations by the sections every custom operation of which is taken (cumulative).\n"
+                                 ";; Generated; read with the Clojure reader.\n"
+                                 "{:sections " (:sections c) "\n :unlock [" (str/join "\n          " (map pr-str (:unlock c))) "]\n"
+                                 " :dialects [" (str/join "\n            " (map pr-str (:dialects c))) "]\n"
+                                 " :ops [" (str/join "\n       " (map pr-str (:ops c))) "]\n"
+                                 " :syms [" (str/join "\n        " (map pr-str (:syms c))) "]}\n")))
+      "check" (check-list (nth files 0) (nth files 1) (or (arg-val more "--level") "roundtrip")
+                          (Long/parseLong (or (arg-val more "--threads") "4")))
+      (do (println "arbace.repr.mlir read [--full] [--whole|--marker M] FILE [-o OUT.ae] | print [--full|--generic] FILE.ae [-o OUT]"
+                   "| check LIST OUT [--level roundtrip|lex|census] [--threads N]")
+          (System/exit 2)))))
