@@ -33,7 +33,8 @@
   further), :intrinsic-overload (an intrinsic's overload types joined to its name by _, not .), :folding (add, sub and xor of a constant
   expression with their operands swapped), :distinct-successors (ensureDistinctSuccessors not run), :vcix (vcix.v.sv's scalar
   intrinsics exchanged, arbace.mlir.llvm.vcix), :nvvm (the tcgen05 ops' CTA groups exchanged, arbace.mlir.llvm.nvvm), :gpu (a synchronous launch's stream destroyed before
-  it is synchronized, arbace.mlir.llvm.gpu)."
+  it is synchronized, arbace.mlir.llvm.gpu), :omp (the __omp_rtl_* globals of the teams' and the threads' oversubscription exchanged,
+  arbace.mlir.llvm.omp)."
   #{})
 
 (defn resolve-alias
@@ -1286,7 +1287,7 @@
   "The dialects whose LLVMTranslationDialectInterface's convertOperation is ported, each in a namespace of its own whose
   `convert-op!` converts one op of the dialect (or refuses it). Their ops' base builders (LLVM_IntrOpBase's, in
   mlir/llvm-intrinsics.edn) are converted here first."
-  {"nvvm" 'arbace.mlir.llvm.nvvm "vcix" 'arbace.mlir.llvm.vcix "gpu" 'arbace.mlir.llvm.gpu})
+  {"nvvm" 'arbace.mlir.llvm.nvvm "vcix" 'arbace.mlir.llvm.vcix "gpu" 'arbace.mlir.llvm.gpu "omp" 'arbace.mlir.llvm.omp})
 
 (def ^:private top-level-dialects
   "The ported dialects whose ops translateModuleToLLVMIR's loop over the module's other operations converts (convertOperation
@@ -1833,10 +1834,12 @@
               (cond
                 (= d "llvm") acc
                 (and (amending-dialects d) (dialect-namespaces d))
-                (let [r ((dialect-fn d "amend-function") nm v)]
+                (let [r ((dialect-fn d "amend-function") nm v f)]
                   (cond-> acc
                     (:fn-attrs r) (update :fn-attrs merge-attrs (:fn-attrs r))
-                    (contains? r :cconv) (assoc :cconv (:cconv r))))
+                    (contains? r :cconv) (assoc :cconv (:cconv r))
+                    (contains? r :visibility) (assoc :visibility (:visibility r))
+                    (:erase r) (assoc :erase true)))
                 (amending-dialects d) (refuse (str "the dialect attribute " nm))
                 :else acc)))
           {:fn-attrs []} (dialect-attrs f)))
@@ -2020,6 +2023,12 @@
   (when-not (some #(= nm (first %)) (:named-md @*m*))
     (swap! *m* update :named-md conj [nm []])))
 
+(defn add-module-flag!
+  "Module::addModuleFlag(behavior, key, uint32_t): an i32 value; the named node llvm.module.flags made when new."
+  [beh k v]
+  (named-md-touch! "llvm.module.flags")
+  (swap! *m* update :flags conj [beh k (md-const (ir/c-int 'i32 v))]))
+
 (defn named-md-add!
   "NamedMDNode::addOperand."
   [nm node]
@@ -2177,10 +2186,14 @@
   (when-let [t (get mattrs :llvm.target_triple)] (swap! *m* assoc :triple t))
   (when-let [a (get mattrs :llvm.module_asm)] (swap! *m* assoc :asm (vec a)))
   ;; convertOperation(*module): the module's dialect attributes through their dialects' amendOperation (llvm's ignores them)
+  (swap! *m* assoc :module-attrs mattrs)
   (doseq [k (sort-by name (filter #(and (keyword? %) (.contains (name %) ".")) (keys mattrs)))
           :let [d (subs (name k) 0 (.indexOf (name k) "."))]]
     (when (and (amending-dialects d) (not= d "llvm"))
-      (refuse (str "the dialect attribute " (name k)))))
+      ;; a ported dialect's amendOperation of the module (its namespace's amend-module!)
+      (if-let [am (when (dialect-namespaces d) (dialect-fn d "amend-module!"))]
+        (am (name k) (get mattrs k) mattrs)
+        (refuse (str "the dialect attribute " (name k))))))
   ;; Function::Create puts every function in the data layout's program address space
   (when-not (zero? (long (:program-as ir/*dl*))) (refuse (str "functions in the program address space " (:program-as ir/*dl*))))
   nil)
@@ -2207,7 +2220,10 @@
                (when (intr/signature-valid? (first ie) (list 'fn ret (if var? (conj params '&) params)))
                  (intrinsic-attrs (second ie) ret params)))]
       {:kind :function :name nm :ret ret :params params :varargs var?
-       :linkage (linkage-of f) :cconv (if (contains? am :cconv) (:cconv am) (cconv-of (attr f :CConv))) :visibility (visibility-of f)
+       :linkage (linkage-of f) :cconv (if (contains? am :cconv) (:cconv am) (cconv-of (attr f :CConv)))
+       :visibility (if (contains? am :visibility) (:visibility am) (visibility-of f))
+       ;; an amendOperation's eraseFromParent (omp.declare_target's host function on the device), after its body's conversion
+       :erase (boolean (:erase am))
        :unnamed-addr (unnamed-addr-of f) :dso-local (flag? f :dso_local)
        :fn-attrs (ir/attr-sort (merge-attrs (merge-attrs (:fn ia) (fn-attributes f (let [r (first (op-regions f))] (and r (> (count r) 1)))))
                                             (:fn-attrs am)))
@@ -2245,7 +2261,7 @@
                               [(if (> (count r) 1) (block-ops (second r)) []) (op-attrs m)])
                             (do (when (some #(= "builtin.module" (op-name %)) ops) (refuse "nested modules"))
                                 [ops {}]))]
-        (binding [*m* (atom {:globals [] :aliases [] :ifuncs [] :functions [] :by-name {} :comdats [] :named-md [] :flags []})
+        (binding [*m* (atom {:globals [] :aliases [] :ifuncs [] :functions [] :by-name {} :comdats [] :named-md [] :flags [] :ops body})
                   ir/*dl* (if-let [d (module-datalayout mattrs)] (ir/parse-datalayout d) ir/*dl*)
                   ir/*named-types* (atom {})
                   dbg/*dt* (dbg/new-state (debug-enabled? ops (= 1 (count ops))))
@@ -2278,7 +2294,6 @@
                                      "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)
                               (top-level-dialects (first (str/split n #"\." 2))))
                   (refuse (str "the top-level operation " n)))))
-            (swap! *m* assoc :ops body)
             ;; convertFunctionSignatures' DebugTranslation::translate(func): the subprogram of the function's location
             (when (:enabled @dbg/*dt*)
               (doseq [fr fns]
@@ -2295,10 +2310,12 @@
                                      (assoc g :md (mapv (fn [x] ["!dbg" x]) xs)))
                                    g)))]
               (dbg/finish-globals! (vec gves))
-              (swap! *m* assoc :globals globals))
+              ;; the globals amendOperation of the module created (createGlobalFlag's) come first
+              (swap! *m* update :globals #(vec (concat % globals))))
             (swap! *m* assoc :aliases aliases* :ifuncs ifuncs :functions fns
                    ;; a variable's constant keeps its value type and extern_weak linkage for getPointerDereferenceableBytes
-                   :by-name (merge (into {} (for [g globals] [(:name g) (assoc (ir/c-global (gv-ptr (:as g)) (:name g))
+                   :by-name (merge (:by-name @*m*)
+                                   (into {} (for [g globals] [(:name g) (assoc (ir/c-global (gv-ptr (:as g)) (:name g))
                                                                                :var {:vt (:t g) :extern-weak (= :extern_weak (:linkage g))})]))
                                    (into {} (for [a aliases*] [(:name a) (ir/c-global (gv-ptr (:as a)) (:name a))]))
                                    (into {} (for [i ifuncs] [(:name i) (ir/c-global (gv-ptr (:as i)) (:name i))]))
@@ -2309,6 +2326,7 @@
             (swap! *m* assoc :globals
                    (vec (for [g (:globals @*m*)]
                           (let [init (cond
+                                       (contains? g :init) (:init g)
                                        (:str-init g) (:str-init g)
                                        (:region g) (initializer-value (:region g))
                                        (some? (:value g)) (constant-of (:t g) (:value g))
@@ -2377,6 +2395,11 @@
                 (when (and region (> (count region) 1))
                   (binding [*vals* (java.util.HashMap.)]
                     (convert-function-body! fr region)))))
+            ;; the functions an amendOperation erased
+            (when-let [gone (seq (filter #(:erase @%) fns))]
+              (let [names (set (map #(:name @%) gone))]
+                (swap! *m* (fn [m] (-> m (update :functions #(vec (remove (fn [fr] (:erase @fr)) %)))
+                                       (update :by-name #(apply dissoc % names)))))))
             ;; addModuleFlagsIfNotPresent
             (named-md-touch! "llvm.module.flags")
             (when-not (some #(= "Debug Info Version" (second %)) (:flags @*m*))
