@@ -646,6 +646,16 @@
   (cfg/restore-ip! (ompb/create-ordered-threads-simd! (inlined-body-gen (first (l/op-regions f)) "omp.ordered.region") no-fini
                                                       (not (l/flag? f :par_level_simd)))))
 
+(defn- convert-ordered!
+  "convertOmpOrdered: createOrderedDepend for each group of doacross_num_loops values (.cnt.addr), a dependence source or sink."
+  [f]
+  (let [source? (= "dependsource" (l/enum-str (l/attr f :doacross_depend_type)))
+        n (long (l/int-value (l/attr f :doacross_num_loops)))
+        vals (mapv l/value-of (l/op-operands f))]
+    (doseq [group (partition n vals)]
+      (let [[alloca-ip _] (find-alloc-insert-points!)]
+        (cfg/restore-ip! (ompb/create-ordered-depend! alloca-ip (vec group) ".cnt.addr" source?))))))
+
 (defn- convert-single!
   "convertOmpSingle: createSingle with the copyprivate variables and their functions."
   [f]
@@ -708,6 +718,81 @@
         (cfg/restore-ip! after)
         (create-reductions-and-cleanup! ri aip (l/flag? f :nowait))))))
 
+(defn- atomic-ordering
+  "convertAtomicOrdering: the memory_order clause's ordering (monotonic without one, or relaxed)."
+  [f]
+  (case (some-> (l/attr f :memory_order) l/enum-str)
+    "seq_cst" :seq_cst "acq_rel" :acq_rel "acquire" :acquire "release" :release
+    :monotonic))
+
+(def ^:private rmw-binops
+  "convertBinOpToAtomic: the LLVM dialect ops an atomicrmw does (others: BAD_BINOP, a compare-exchange loop)."
+  {"llvm.add" :add "llvm.sub" :sub "llvm.and" :and "llvm.or" :or "llvm.xor" :xor "llvm.intr.umax" :umax "llvm.intr.umin" :umin
+   "llvm.fadd" :fadd "llvm.fsub" :fsub})
+
+(defn- update-binop
+  "An omp.atomic.update's region of two ops: [binop x-binop? expr-value] of its first op (the region argument among its
+  operands, else the error); else [:bad false nil]."
+  [u]
+  (let [b (first (l/region-blocks (first (l/op-regions u))))
+        ops (l/mlir-block-ops b)
+        arg (ffirst (l/mlir-block-args b))]
+    (if (= 2 (count ops))
+      (let [inner (first ops)
+            opds (vec (l/op-operands inner))]
+        (when-not (some #(= arg %) opds)
+          (fail "no atomic update operation with region argument as operand found inside atomic.update region"))
+        (let [xb? (= arg (first opds))
+              e (if xb? (second opds) (first opds))]
+          [(get rmw-binops (l/op-name inner) :bad) xb? (l/value-of e)]))
+      [:bad false nil])))
+
+(defn- update-fn
+  "The update callback: the region's block converted at the end of the builder's block, its argument the old value; what its
+  omp.yield yields (the builder's location left at its last op's)."
+  [u]
+  (fn [old]
+    (let [b (first (l/region-blocks (first (l/op-regions u))))]
+      (l/map-value! (ffirst (l/mlir-block-args b)) old)
+      (convert-block-ops! b)
+      (set! l/*cur-loc* (dbg/translate-loc (l/op-loc (last (l/mlir-block-ops b))) (:sp @l/*fn*)))
+      (let [ys (l/operand-values (last (l/mlir-block-ops b)))]
+        (when-not (= 1 (count ys)) (fail "terminator must be omp.yield op and it must have exactly one argument"))
+        (first ys)))))
+
+(defn- convert-atomic-read! [f]
+  (let [[alloca-ip _] (find-alloc-insert-points!)
+        [x v] (l/operand-values f)]
+    (cfg/restore-ip! (ompb/create-atomic-read! x (l/ltype (l/attr f :element_type)) v (atomic-ordering f)))))
+
+(defn- convert-atomic-write! [f]
+  (let [_ (find-alloc-insert-points!)
+        [x e] (l/operand-values f)]
+    (cfg/restore-ip! (ompb/create-atomic-write! x (:t e) e (atomic-ordering f)))))
+
+(defn- convert-atomic-update! [f]
+  (let [[op x-binop? e] (update-binop f)
+        x (first (l/operand-values f))
+        xt (l/ltype (second (first (l/mlir-block-args (first (l/region-blocks (first (l/op-regions f))))))))
+        [alloca-ip _] (find-alloc-insert-points!)]
+    (cfg/restore-ip! (ompb/create-atomic-update! alloca-ip x xt e (atomic-ordering f) op (update-fn f) x-binop?))))
+
+(defn- convert-atomic-capture!
+  "convertOmpAtomicCapture: the region's omp.atomic.read and its omp.atomic.update (postfix when second) or omp.atomic.write
+  (postfix, its expression the update)."
+  [f]
+  (let [ops (l/mlir-block-ops (first (l/region-blocks (first (l/op-regions f)))))
+        by (fn [nm] (first (filter #(= nm (l/op-name %)) ops)))
+        rd (by "omp.atomic.read") u (by "omp.atomic.update") wr (by "omp.atomic.write")
+        [op x-binop? e postfix?] (if wr
+                                   [:bad false (second (l/operand-values wr)) true]
+                                   (let [[op xb? e] (update-binop u)] [op xb? e (identical? (second ops) u)]))
+        [x v] (l/operand-values rd)
+        xt (l/ltype (l/attr rd :element_type))
+        upd (if wr (fn [_] (second (l/operand-values wr))) (update-fn u))
+        [alloca-ip _] (find-alloc-insert-points!)]
+    (cfg/restore-ip! (ompb/create-atomic-capture! alloca-ip x xt v e (atomic-ordering f) op upd (some? u) postfix? x-binop?))))
+
 (def ^:private no-op-ops
   "convertOperation's ops that translate to nothing: their owners use them."
   #{"omp.yield" "omp.terminator" "omp.declare_mapper" "omp.declare_mapper.info" "omp.declare_reduction" "omp.critical.declare"
@@ -743,6 +828,11 @@
         "omp.masked" (convert-masked! f)
         "omp.critical" (convert-critical! f)
         "omp.ordered.region" (convert-ordered-region! f)
+        "omp.ordered" (convert-ordered! f)
+        "omp.atomic.read" (convert-atomic-read! f)
+        "omp.atomic.write" (convert-atomic-write! f)
+        "omp.atomic.update" (convert-atomic-update! f)
+        "omp.atomic.capture" (convert-atomic-capture! f)
         "omp.single" (convert-single! f)
         "omp.scope" (convert-scope! f)
         "omp.sections" (convert-sections! f)

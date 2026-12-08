@@ -1430,3 +1430,170 @@
                     (if (= 1 (count ps)) (first ps) (fail "Bad structure of static workshare loop finalization")))]
     (merge-fini-bb! (pop-fini!) loop-fini)
     after))
+
+(defn create-ordered-depend!
+  "createOrderedDepend: an alloca [N x i64] `nm` (align 8) at the alloca point, the values stored into it (inbounds GEPs, align 8),
+  then __kmpc_doacross_post (source) or __kmpc_doacross_wait (sink) on its first element."
+  [alloca-ip values nm source?]
+  (let [dl l/*cur-loc*
+        ip (cfg/ip)
+        at (list 'array (count values) 'i64)
+        base (cfg/with-ip alloca-ip
+               (l/emit! {:t (ptr-of (alloca-as)) :name nm :alloca {:t at :align 8}
+                         :form (fn [_] (apply list 'alloca at :align 8 (when (pos? (alloca-as)) [:addrspace (alloca-as)])))}))]
+    (cfg/restore-ip! ip)
+    (set! l/*cur-loc* dl)
+    (doseq [[i v] (map-indexed vector values)]
+      (let [p (gep2-64! at base 0 i nil)]
+        (l/emit! {:t 'void :void? true :form (fn [w] (list 'store (l/tv w v) (l/tv w p) :align 8))})))
+    (let [g (gep2-64! at base 0 0 nil)
+          ident (ident! (srcloc!) 0 0)
+          tid (thread-id! ident)]
+      (runtime-call! (if source? "__kmpc_doacross_post" "__kmpc_doacross_wait") [ident tid g] nil)
+      (cfg/ip))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Atomics (createAtomicRead, createAtomicWrite, createAtomicUpdate, createAtomicCapture, emitAtomicUpdate)
+
+(defn- value-name
+  "Value::getName: a global's name, a named instruction's, else \"\"."
+  [v]
+  (cond (= :global (:k v)) (str (:name v))
+        (= :local (:k v)) (or (l/value-name l/*fn* (:id v)) "")
+        :else ""))
+
+(defn- atomic-load! [t p ao nm]
+  (l/emit! {:t t :name nm :form (fn [w] (list 'load t (l/tv w p) :atomic ao :align (ir/abi-align t)))}))
+
+(defn- atomic-store! [v p ao]
+  (l/emit! {:t 'void :void? true :form (fn [w] (list 'store (l/tv w v) (l/tv w p) :atomic ao :align (ir/abi-align (:t v))))}))
+
+(defn- named-cast!
+  "IRBuilder<>::CreateCast(op, V, T, Name): V when it has the type, a constant folded, else the instruction named `nm`."
+  [op v t nm]
+  (cond (= (:t v) t) v
+        (ir/constant? v) (l/cast! op v t)
+        :else (l/emit! {:t t :name nm :form (fn [w] (list op (:t v) ((:v w) v) t))})))
+
+(defn- scalar-int-type
+  "IntegerType::get(XElemTy->getScalarSizeInBits()): a pointer's is 0 bits (refused: LLVM asserts)."
+  [t]
+  (cond (ir/int-width t) t
+        (ir/fp-type? t) (symbol (str "i" (ir/size-in-bits t)))
+        :else (orefuse (str "an atomic operation on " (pr-str t) " (OpenMPIRBuilder's integer of its scalar size)"))))
+
+(defn- check-atomic-type! [t what]
+  (when (ir/struct-type? t) (orefuse (str "an atomic " what " of a struct (AtomicInfo's __atomic libcalls, O4b)"))))
+
+(defn- flush-after-atomic!
+  "checkAndEmitFlushAfterAtomic: a flush (emitFlush: the location's ident, at the builder) after an acquiring read, a releasing
+  write, update or compare, a capture with any ordering but relaxed."
+  [dl ao kind]
+  (when (case kind
+          :read (#{:acquire :acq_rel :seq_cst} ao)
+          (:write :update :compare) (#{:release :acq_rel :seq_cst} ao)
+          :capture (#{:acquire :release :acq_rel :seq_cst} ao))
+    (runtime-call! "__kmpc_flush" [(ident! (srcloc-dl! dl (:name @l/*fn*)) 0 0)] nil)))
+
+(defn create-atomic-read!
+  "createAtomicRead: an atomic load of x (an integer type's own, else its integer of the same size, then bitcast), the flush, the
+  store into v."
+  [x xt v ao]
+  (check-atomic-type! xt "read")
+  (let [dl l/*cur-loc*
+        xr (if (ir/int-width xt)
+             (atomic-load! xt x ao "omp.atomic.read")
+             (let [ld (atomic-load! (scalar-int-type xt) x ao "omp.atomic.load")]
+               (named-cast! 'bitcast ld xt "atomic.flt.cast")))]
+    (flush-after-atomic! dl ao :read)
+    (store! xr v)
+    (cfg/ip)))
+
+(defn create-atomic-write!
+  "createAtomicWrite: an atomic store of the expression into x (bitcast to the integer of its size when not an integer), the
+  flush."
+  [x xt e ao]
+  (check-atomic-type! xt "write")
+  (let [dl l/*cur-loc*]
+    (if (ir/int-width xt)
+      (atomic-store! e x ao)
+      (atomic-store! (named-cast! 'bitcast e (scalar-int-type xt) "atomic.src.int.cast") x ao))
+    (flush-after-atomic! dl ao :write)
+    (cfg/ip)))
+
+(def ^:private failure-ordering {:release :monotonic :monotonic :monotonic :acq_rel :acquire :acquire :acquire :seq_cst :seq_cst})
+(def ^:private load-ordering {:release :monotonic :acq_rel :acquire})
+
+(defn- rmw-as-instruction!
+  "emitRMWOpAsInstruction: the binary operation of the atomicrmw's result and the expression."
+  [a b op]
+  (case op
+    :add (bin! 'add a b nil [])
+    :sub (bin! 'sub a b nil [])
+    :and (bin! 'and a b nil [])
+    :nand (bin! 'sub (ir/c-int (:t a) 0) (bin! 'and a b nil []) nil [])
+    :or (bin! 'or a b nil [])
+    :xor (bin! 'xor a b nil [])
+    (fail "Unsupported atomic update operation")))
+
+(defn emit-atomic-update!
+  "emitAtomicUpdate (not a struct): an atomicrmw for add, and, nand, or, xor, xchg (sub when x is the left operand) of an integer
+  (its result, and the operation done again: [old new]); else a compare-exchange loop: the atomic load X.atomic.load, the block
+  split into X.atomic.cont (the loop: a phi of the old value, the update callback, stored to Xx.new.val at the alloca point, a
+  cmpxchg) and X.atomic.exit. [old new]."
+  [alloca-ip x xt e ao op update x-binop?]
+  (when (str/starts-with? (arch) "amdgcn") (orefuse "an atomic update on AMDGPU (its atomicrmw metadata)"))
+  (if (and (ir/int-width xt) (or (#{:add :and :nand :or :xor :xchg} op) (and (= op :sub) x-binop?)))
+    (let [r (l/emit! {:t (:t e)
+                      :form (fn [w] (list 'atomicrmw (symbol (name op)) (l/tv w x) (l/tv w e) ao :align (ir/store-size (:t e))))})]
+      [r (if (= op :xchg) r (rmw-as-instruction! r e op))])
+    (let [fnrec l/*fn*
+          xname (value-name x)
+          it (scalar-int-type xt)
+          old (atomic-load! it x (get load-ordering ao ao) (str xname ".atomic.load"))
+          cur l/*insert*
+          t (cfg/terminator cur)
+          made? (nil? t)
+          cur-ti (or t (cfg/emit-unreachable!))
+          exit (cfg/split-block! fnrec cur (:id cur-ti) (str xname ".atomic.exit"))
+          cont (cfg/split-block! fnrec cur (cfg/term-id cur) (str xname ".atomic.cont"))
+          _ (cfg/erase! cont (cfg/term-id cont))
+          _ (cfg/restore-ip! alloca-ip)
+          nv (alloca! xt (str xname "x.new.val"))
+          _ (cfg/set-ip-end! cont)
+          [phi ^java.util.ArrayList incoming] (phi! it nil)
+          _ (.add incoming [old cur])
+          oldx (if (ir/int-width xt) phi (named-cast! 'bitcast phi xt (str xname ".atomic.fltCast")))
+          upd (update oldx)
+          _ (store! upd nv)
+          desired (load! it nv nil)
+          res (l/emit! {:t (list 'struct it 'i1)
+                        :form (fn [w] (list 'cmpxchg (l/tv w x) (l/tv w phi) (l/tv w desired) ao (failure-ordering ao) :align (ir/store-size it)))})
+          prev (l/extract-value! res [0] it)
+          ok (l/extract-value! res [1] 'i1)]
+      (.add incoming [prev l/*insert*])
+      (cfg/emit-condbr! ok exit cont)
+      (if made?
+        (do (cfg/erase! exit (:id cur-ti)) (cfg/set-ip-end! exit))
+        (cfg/restore-ip! [exit (cfg/term-id exit)]))
+      [oldx upd])))
+
+(defn create-atomic-update!
+  "createAtomicUpdate: emitAtomicUpdate, the flush."
+  [alloca-ip x xt e ao op update x-binop?]
+  (check-atomic-type! xt "update")
+  (let [dl l/*cur-loc*]
+    (emit-atomic-update! alloca-ip x xt e ao op update x-binop?)
+    (flush-after-atomic! dl ao :update)
+    (cfg/ip)))
+
+(defn create-atomic-capture!
+  "createAtomicCapture: emitAtomicUpdate with the operation (xchg when the capture writes), the old (postfix) or new value stored
+  into v, the flush."
+  [alloca-ip x xt v e ao op update update-expr? postfix? x-binop?]
+  (check-atomic-type! xt "capture")
+  (let [dl l/*cur-loc*
+        [old new] (emit-atomic-update! alloca-ip x xt e ao (if update-expr? op :xchg) update x-binop?)]
+    (store! (if postfix? old new) v)
+    (flush-after-atomic! dl ao :capture)
+    (cfg/ip)))
