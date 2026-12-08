@@ -2373,6 +2373,15 @@ covers what.
   MaxPool2dConverter, and `go/arbace/mliri/ops_async.ae` (N4) `mlir/lib/Dialect/Async/Transforms/AsyncToAsyncRuntime.cpp` and
   `mlir/lib/ExecutionEngine/AsyncRuntime.cpp`'s semantics; no code copied. Under the Apache License 2.0 with the LLVM Exceptions
   (section "LLVM (clang)" below); `test/mlir/mliri-own/complex.mlir` is Arbace's own.
+- `go/arbace/mliri/sparse.ae`, `ops_sparse.ae`, `sparse_io.ae` and `sparse_kernel.ae` (queue 633, N5: SparseTensor, doc/mlir/MLIRI.md
+  §4) port, at the same pin, `mlir/include/mlir/ExecutionEngine/SparseTensor/Storage.h`'s fromCOO, appendCrd and
+  finalizeSegment, `mlir/lib/Dialect/SparseTensor/Transforms/SparseTensorRewriting.cpp`'s PrintRewriter and the
+  pre-sparsification rewrites (FoldInvariantYield, GenSemiRingSelect, GenSemiRingReduction),
+  `mlir/lib/Dialect/SparseTensor/Transforms/SparseBufferRewriting.cpp`'s sorting algorithms,
+  `mlir/lib/ExecutionEngine/SparseTensor/File.cpp` and `mlir/include/mlir/ExecutionEngine/SparseTensor/File.h`'s readers, and
+  follow `mlir/lib/Dialect/SparseTensor/Utils/Merger.cpp`'s lattices and `mlir/lib/ExecutionEngine/CRunnerUtils.cpp`'s
+  rtsrand, rtrand and shuffle; no code copied. Under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)"
+  below).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
