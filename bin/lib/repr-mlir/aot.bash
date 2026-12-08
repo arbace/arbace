@@ -8,17 +8,21 @@
 #       from the table go/arbace/mliri/m2gcases.ae with its slots made constants) and built with the driver by TamaGo's go into its
 #       AOT program (its runs share it), cached by the module's text and mliri's key in .tmp/mliri/aot/progs; each run run by the
 #       program and by the interpreter (eval's driver), the AOT run judged by the test's CHECK lines, required compiled (every region
-#       run compiled: MLIRI_AOT_STATS) and equal to eval's (the same verdict, the same stdout digest; both runs on the driver's step
-#       clock, --step-clock: rtclock and nanoTime read the op count, so a program that prints the time prints alike), against
+#       run compiled: MLIRI_AOT_STATS) and equal to eval's (the same verdict, the same stdout digest, the same count of each op
+#       name executed, N7: both runs write their MLIRI_AOT_STATS; both runs on the driver's step clock, --step-clock: rtclock and
+#       nanoTime read the op count, so a program that prints the time prints alike), against
 #       test/mlir/eval-aot-results.edn (--record writes it), every non-pass eval's in eval's classes or in a class of
 #       test/mlir/divergences-eval-aot.edn, eval's controls (test/mlir/controls-eval.edn) at the AOT level and m2g's
 #       (test/mlir/controls-eval-aot.edn) as they must be; the table checked first (m2g check). Work in .tmp/mliri/aot/work, each
 #       build's wall seconds and peak RSS in its builds.tsv; a full run keeps only its own programs in the cache.
 #   bin/repr-mlir eval m2g gen      the case table made from mliri's printed sources (mliridriver m2g-cases: their lines are the ones the
-#       driver and the programs are built from) and installed: the file read by repr/go in mode :full into go/arbace/mliri/m2gcases.ae
-#   bin/repr-mlir eval m2g check    the table made again from mliri's printed sources and compared with the committed one, entry by
-#       entry, then the negative controls of test/mlir/controls-m2g.tsv (a table's entry changed, a mliri source changed: each must
-#       make the check fail)
+#       driver and the programs are built from) and from mlir/linalg-named-maps.edn (the Linalg YAML ops' cases, N7: their maps and
+#       index attributes Go literals, each run only when the run's table, prepare's from the pin's YAML, has the same), and
+#       installed: the file read by repr/go in mode :full into go/arbace/mliri/m2gcases.ae
+#   bin/repr-mlir eval m2g check    the edn's YAML ops required the pin's YAML's (as the driver reads them), the table made again
+#       from mliri's printed sources and the edn and compared with the committed one, entry by entry, then the negative controls of
+#       test/mlir/controls-m2g.tsv (a table's entry changed, a mliri source changed, the YAML ops' table changed: each must make
+#       the check fail)
 #
 # Each Go build under MLIRI_AOT_GOMEMLIMIT (default 1500MiB; one build at a time, -p 1).
 aot_dir=$mliri_dir/aot
@@ -29,10 +33,31 @@ aot_essential=$root/test/mlir/eval-aot-essential.txt
 m2g_controls=$root/test/mlir/controls-m2g.tsv
 
 m2g_print=$mliri_dir/print/mod/mliri
+m2g_yaml_dir=$aot_dir/yaml
+
+# m2g's Linalg YAML cases' table (queue 633, N7): made from mlir/linalg-named-maps.edn (E1e's table of the pin's
+# LinalgNamedStructuredOps.yaml) into $m2g_yaml_dir/m2g-yaml.tsv, and with the pin's sources beside it the run's table from the
+# YAML itself (E2's port, prepare's), which must be the same as the driver reads them (mliridriver linalg-yaml)
+m2g_yaml() {
+  rm -rf "$m2g_yaml_dir"; mkdir -p "$m2g_yaml_dir"
+  (cd "$root" && arbace_tool -m arbace.mlir.mliri yaml-tables "$m2g_yaml_dir" "$mlir_test") || return 1
+  if [ ! -f "$m2g_yaml_dir/m2g-yaml.pin.tsv" ]; then
+    echo "m2g: the YAML ops' table from mlir/linalg-named-maps.edn alone (the pin's YAML not found)"; return 0
+  fi
+  "$mliri_exe" linalg-yaml "$m2g_yaml_dir/m2g-yaml.tsv" > "$m2g_yaml_dir/edn.txt" || return 1
+  "$mliri_exe" linalg-yaml "$m2g_yaml_dir/m2g-yaml.pin.tsv" > "$m2g_yaml_dir/pin.txt" || return 1
+  if ! cmp -s "$m2g_yaml_dir/edn.txt" "$m2g_yaml_dir/pin.txt"; then
+    echo "m2g: the YAML ops of mlir/linalg-named-maps.edn are not the pin's YAML's (bin/repr-mlir linalg-named check-maps):" >&2
+    diff "$m2g_yaml_dir/edn.txt" "$m2g_yaml_dir/pin.txt" | head -6 >&2
+    return 1
+  fi
+  echo "m2g: the YAML ops' table: $(grep -c . "$m2g_yaml_dir/m2g-yaml.tsv") ops, mlir/linalg-named-maps.edn's equal to the pin's YAML's"
+}
 
 m2g_check() {
   mliri_build
-  "$mliri_exe" m2g-check "$m2g_print" "$m2g_print/m2gcases.go"
+  m2g_yaml || return 1
+  "$mliri_exe" m2g-check "$m2g_print" "$m2g_print/m2gcases.go" --linalg-yaml "$m2g_yaml_dir/m2g-yaml.tsv"
 }
 
 # the check's negative controls: each mutation must make it fail (exit status 1)
@@ -42,8 +67,25 @@ m2g_check_controls() {
     case $id in ''|'#'*) continue ;; esac
     rc=0
     case $kind in
-      table-mutate) "$mliri_exe" m2g-check "$m2g_print" "$m2g_print/m2gcases.go" --mutate-table "$from" "$to" > "$TMPDIR/m2g-control.out" 2>&1 || rc=$? ;;
-      source-mutate) "$mliri_exe" m2g-check "$m2g_print" "$m2g_print/m2gcases.go" --mutate-source "$file" "$from" "$to" > "$TMPDIR/m2g-control.out" 2>&1 || rc=$? ;;
+      table-mutate) "$mliri_exe" m2g-check "$m2g_print" "$m2g_print/m2gcases.go" --linalg-yaml "$m2g_yaml_dir/m2g-yaml.tsv" \
+                      --mutate-table "$from" "$to" > "$TMPDIR/m2g-control.out" 2>&1 || rc=$? ;;
+      source-mutate) "$mliri_exe" m2g-check "$m2g_print" "$m2g_print/m2gcases.go" --linalg-yaml "$m2g_yaml_dir/m2g-yaml.tsv" \
+                       --mutate-source "$file" "$from" "$to" > "$TMPDIR/m2g-control.out" 2>&1 || rc=$? ;;
+      yaml-mutate) "$mliri_exe" m2g-check "$m2g_print" "$m2g_print/m2gcases.go" --linalg-yaml "$m2g_yaml_dir/m2g-yaml.tsv" \
+                     --mutate-yaml "$from" "$to" > "$TMPDIR/m2g-control.out" 2>&1 || rc=$? ;;
+      edn-mutate)
+        # the edn's table (mlir/linalg-named-maps.edn's YAML ops) with its first FROM made TO must differ from the pin's YAML's
+        local t; t=$(cat "$m2g_yaml_dir/m2g-yaml.tsv")
+        [ "${t/"$from"/"$to"}" != "$t" ] || { echo "  control $id: wrong ($kind: \"$from\" not in the table)"; bad=1; continue; }
+        printf '%s\n' "${t/"$from"/"$to"}" > "$TMPDIR/m2g-control.tsv"
+        "$mliri_exe" linalg-yaml "$TMPDIR/m2g-control.tsv" > "$TMPDIR/m2g-control.txt" || rc=2
+        [ "$rc" != 0 ] || cmp -s "$TMPDIR/m2g-control.txt" "$m2g_yaml_dir/pin.txt" || rc=1
+        if [ "$rc" = 1 ]; then
+          echo "  control $id: ok ($kind: the edn's table no longer the pin's YAML's: $(diff "$TMPDIR/m2g-control.txt" "$m2g_yaml_dir/pin.txt" | grep -c '^<') lines differ)"
+        else
+          echo "  control $id: wrong ($kind: exit $rc, the tables equal)"; bad=1
+        fi
+        continue ;;
       *) echo "  control $id: wrong (unknown kind $kind)"; bad=1; continue ;;
     esac
     if [ "$rc" = 1 ]; then
@@ -60,7 +102,8 @@ m2g_gen() {
   mliri_build
   rm -rf "$scr"; mkdir -p "$scr"
   cp -r "$mliri_dir/print/mod" "$scr/mod"
-  "$mliri_exe" m2g-cases "$m2g_print" "$scr/mod/mliri/m2gcases.go"
+  m2g_yaml || return 1
+  "$mliri_exe" m2g-cases "$m2g_print" "$scr/mod/mliri/m2gcases.go" --linalg-yaml "$m2g_yaml_dir/m2g-yaml.tsv"
   (cd "$scr/mod" && "$root/bin/repr-go" read --full --goos linux --goarch amd64 --out "$scr/forms" ./mliri) > "$scr/read.log" 2>&1 ||
     { tail -20 "$scr/read.log" >&2; return 1; }
   # the table's file alone (the package's other files read from the print are not their committed forms, which keep their
@@ -139,7 +182,8 @@ aot_eval() {
   while IFS=$'\t' read -r id name args; do
     b=$(printf '%s' "$id" | tr '/#:' '___') rc=0
     # shellcheck disable=SC2086
-    timeout "${MLIRI_TIMEOUT:-60}" "$mliri_exe" run --step-clock $args "$aot_work/gen/$name.mlir" > "$aot_work/out/$b.out" 2> "$aot_work/out/$b.err" || rc=$?
+    MLIRI_AOT_STATS=$aot_work/out/$b.stats timeout "${MLIRI_TIMEOUT:-60}" "$mliri_exe" run --step-clock $args "$aot_work/gen/$name.mlir" \
+      > "$aot_work/out/$b.out" 2> "$aot_work/out/$b.err" || rc=$?
     echo "$rc" > "$aot_work/out/$b.code"
     # shellcheck disable=SC2086
     if prog=$(aot_prog "$name"); then aot_run "$b" "$prog" $args "$aot_work/gen/$name.mlir"
@@ -168,6 +212,8 @@ aot_eval() {
   (cd "$root" && arbace_tool -m arbace.mlir.mliri judge-aot "$aot_work" "$mlir_test" "$aot_results" "$aot_classes" "$eval_classes" \
      "$eval_controls" "$aot_controls" "$record")
 }
+
+[ -z "${aot_library:-}" ] || return 0   # sourced for its functions alone (bin/lib/repr-mlir/synth.bash, track S2)
 
 case ${1:-} in
   m2g)
