@@ -1,0 +1,112 @@
+(ns mlir.verify-unit
+  "bin/repr-mlir diag test's cases of arbace.mlir.verify (doc/mlir/VERIFY.md): small sections read by repr/mlir and verified,
+  their diagnostics [severity line col message] against MLIR's (the messages of Parser.cpp, Verifier.cpp, Dominance.cpp's
+  users, Operation.cpp's traits and SymbolTable.cpp at llvmorg-23.1.5, at MLIR's places); a valid section verifies with none.
+  The negative controls (each must fail): a case judged against another case's diagnostics."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.generic :as g]
+            [arbace.mlir.verify :as v]))
+
+(def U {:allow-unregistered true})
+
+(def cases
+  [{:name "valid-func" :text "func.func @f(%a: i32) -> i32 {\n  %0 = arith.addi %a, %a : i32\n  return %0 : i32\n}\n" :want []}
+   {:name "valid-cfg" :opts U
+    :text "func.func @f(%c: i1) {\n  cf.cond_br %c, ^bb1, ^bb2\n^bb1:\n  %0 = \"test.d\"() : () -> i32\n  cf.br ^bb3(%0 : i32)\n^bb2:\n  %1 = \"test.d\"() : () -> i32\n  cf.br ^bb3(%1 : i32)\n^bb3(%2: i32):\n  \"test.u\"(%2) : (i32) -> ()\n  return\n}\n"
+    :want []}
+   {:name "valid-graph-forward" :opts U
+    :text "\"test.u\"(%0) : (i32) -> ()\n%0 = \"test.d\"() : () -> i32\n" :want []}
+   {:name "no-terminator"
+    :text "func.func @f() {\n  %x = arith.constant 0 : i32\n  %y = arith.constant 1 : i32\n}\n"
+    :want [[:error 3 8 "block with no terminator, has %1 = \"arith.constant\"() <{value = 1 : i32}> : () -> i32"]]}
+   {:name "unregistered-dialect"
+    :text "func.func @f(%a: i32) {\n  \"foo.bar\"(%a) : (i32) -> ()\n  return\n}\n"
+    :want [[:error 2 12 "operation being parsed with an unregistered dialect. If this is intended, please use -allow-unregistered-dialect with the MLIR tool used"]]}
+   {:name "unknown-op-in-dialect"
+    :text "func.func @f() {\n  %0 = \"arith.foo\"() : () -> i32\n  return\n}\n"
+    :want [[:error 2 8 "unregistered operation 'arith.foo' found in dialect ('arith') that does not allow unknown operations"]]}
+   {:name "use-before-def" :opts U
+    :text "func.func @f() {\n  \"test.use\"(%b) : (i32) -> ()\n  %b = \"test.def\"() : () -> i32\n  return\n}\n"
+    :want [[:error 2 3 "operand #0 does not dominate this use"] [:note 3 8 "operand defined here (op in the same block)"]]}
+   {:name "use-across-blocks" :opts U
+    :text "func.func @f(%c: i1) {\n  cf.cond_br %c, ^bb1, ^bb2\n^bb1:\n  %0 = arith.constant 0 : i32\n  cf.br ^bb3\n^bb2:\n  cf.br ^bb3\n^bb3:\n  \"test.u\"(%0) : (i32) -> ()\n  return\n}\n"
+    :want [[:error 9 3 "operand #0 does not dominate this use"] [:note 4 8 "operand defined here (op in the same region)"]]}
+   {:name "redefinition-of-symbol"
+    :text "func.func @f() {\n  return\n}\nfunc.func @f() {\n  return\n}\n"
+    :want [[:error 4 1 "redefinition of symbol named 'f'"] [:note 1 1 "see existing symbol definition here"]]}
+   {:name "expects-parent"
+    :text "\"scf.yield\"() : () -> ()\n"
+    :want [[:error 1 1 "'scf.yield' op expects parent op to be one of 'scf.execute_region, scf.for, scf.if, scf.index_switch, scf.while'"]]}
+   {:name "type-mismatch" :opts U
+    :text "func.func @f(%a: i32, %b: i64) {\n  \"test.x\"(%a) : (i64) -> ()\n  return\n}\n"
+    :want [[:error 2 12 "use of value '%a' expects different type than prior uses: 'i64' vs 'i32'"] [:note 1 14 "prior use here"]]}
+   {:name "isolated" :opts U
+    :text "%0 = \"test.def\"() : () -> i32\nfunc.func @f() {\n  \"test.use\"(%0) : (i32) -> ()\n  return\n}\n"
+    :want [[:error 3 3 "'test.use' op using value defined outside the region"] [:note 2 1 "required by region isolation constraints"]]}
+   {:name "undefined-block"
+    :text "func.func @f() {\n  cf.br ^bb2\n^bb1:\n  return\n}\n"
+    :want [[:error 2 9 "reference to an undefined block"]]}
+   {:name "undeclared" :opts U
+    :text "func.func @f() {\n  \"test.r\"() ({\n    %0 = \"test.d\"() : () -> i32\n    \"test.t\"() : () -> ()\n  }) : () -> ()\n  \"test.u\"(%0) : (i32) -> ()\n  return\n}\n"
+    :want [[:error 6 12 "use of undeclared SSA value name"]]}
+   {:name "redefinition-of-value" :opts U
+    :text "%0 = \"test.d\"() : () -> i32\n%0 = \"test.d\"() : () -> i32\n"
+    :want [[:error 2 1 "redefinition of SSA value '%0'"] [:note 1 1 "previously defined here"]]}
+   {:name "successors-in-non-terminator"
+    :text "func.func @f() {\n  \"arith.constant\"() [^bb1] {value = 0 : i32} : () -> i32\n^bb1:\n  return\n}\n"
+    :want [[:error 2 22 "successors in non-terminator"]]}
+   {:name "terminator-not-last"
+    :text "func.func @f() {\n  return\n  return\n}\n"
+    :want [[:error 2 3 "'func.return' op must be the last operation in the parent block"]]}
+   {:name "operand-count"
+    :text "func.func @f(%a: i32) {\n  %0 = \"arith.addi\"(%a) : (i32) -> i32\n  return\n}\n"
+    :want [[:error 2 8 "'arith.addi' op expected 2 operands, but found 1"]]}
+   {:name "empty-block" :opts U
+    :text "\"test.r\"() ({\n^bb0:\n}) : () -> ()\n"
+    :want []}
+   {:name "entry-block-predecessor" :opts U
+    :text "func.func @f() {\n^bb0:\n  cf.br ^bb0\n}\n"
+    :want [[:error 1 1 "entry block of region may not have predecessors"]]}
+   {:name "unregistered-terminator" :opts U
+    :text "func.func @f() {\n  cf.br ^bb1\n^bb1:\n  \"foo.op\"() : () -> ()\n}\n"
+    :want []}
+   {:name "no-implicit-module" :opts {:no-implicit-module true}
+    :text "func.func private @a()\nfunc.func private @b()\n"
+    :want [[:error 0 0 "source must contain a single top-level operation, found: 2"]]}
+   {:name "loc-alias-never-defined"
+    :text "func.func @f() {\n  return loc(#nope)\n}\n"
+    :want [[:error 2 14 "operation location alias was never defined"]]}
+   {:name "loc-alias-not-a-location"
+    :text "func.func @f() {\n  return loc(#non_loc)\n}\n#non_loc = true\n"
+    :want [[:error 2 14 "expected location, but found 'true'"]]}
+   {:name "dynamic-op"
+    :text "func.func @f(%a: f32) {\n  \"test.dynamic_one_operand_two_results\"(%a) : (f32) -> ()\n  return\n}\n"
+    :want [[:error 2 3 "'test.dynamic_one_operand_two_results' op expected 2 results, but had 0"]]}
+   {:name "dynamic-empty-block"
+    :text "func.func @f() {\n  \"test.dynamic_generic\"() ({\n  ^bb1:\n  }) : () -> ()\n  return\n}\n"
+    :want [[:error 2 3 "empty block: expect at least a terminator"]]}
+   {:name "optional-symbol"
+    :text "module {\n}\n\"test.symbol\"() : () -> ()\n"
+    :want [[:error 3 1 "'test.symbol' op requires attribute 'sym_name'"]]}
+   {:name "public-declaration"
+    :text "func.func @f()\nllvm.func @g()\n"
+    :want [[:error 1 1 "'func.func' op symbol declaration cannot have public visibility"]]}
+   {:name "segment-sizes-property" :opts U
+    :text "func.func @f(%a: i32) {\n  \"test.attr_sized_operands\"(%a, %a, %a, %a) {operandSegmentSizes = 10} : (i32, i32, i32, i32) -> ()\n  return\n}\n"
+    :want [[:error 2 3 "'test.attr_sized_operands' op operand count (4) does not match with the total size (0) specified in attribute 'operandSegmentSizes'"]]}
+   {:name "trailing-loc"
+    :text "func.func @f() {\n  %x = arith.constant 0 : i32 loc(\"t.mlir\":9:4)\n}\n"
+    :want [[:error 9 4 "block with no terminator, has %0 = \"arith.constant\"() <{value = 0 : i32}> : () -> i32"]]}])
+
+(defn- run-case [{:keys [text opts]}]
+  (let [[forms] (g/parse-section text)
+        r (v/verify-forms (v/context "t.mlir" text 0 text forms (or opts {})) forms)]
+    (mapv (fn [d] [(:severity d) (:line d) (:col d) (:message d)]) (:diags r))))
+
+(defn results []
+  (concat
+   (for [c cases]
+     (let [got (try (run-case c) (catch Throwable e [[:exception (.getMessage e)]]))]
+       [(str "verify " (:name c)) (if (= got (:want c)) [] [(str "got  " (pr-str got)) (str "want " (pr-str (:want c)))])]))
+   ;; the negative control: the use-before-def case's diagnostics are not the isolated case's
+   [["verify control-swap" (if (= (run-case (nth cases 6)) (:want (nth cases 11))) ["passed"] [])]]))

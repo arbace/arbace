@@ -1,0 +1,106 @@
+# Track M: the diagnostic verifier and the structural verifier (queue 633, ML6)
+
+As built on `mlir2-M-verify` (base `mlir2-1208` at `031e7afc4`, track D's `mlir2-D-asm` merged through `4d9ed0850`). ML6 of
+doc/mlir/MLIR-SURVEY.md (§4.3, §6.3): MLIR's `-verify-diagnostics` and the verification `mlir-opt` runs after the parse, over
+repr/mlir's forms. Every port cites its source, paths under `mlir/` at the pin, llvmorg-23.1.5 (`llvm-project-23.1.5.src.tar.xz`,
+the pin of `test/mlir/corpora.edn`), and follows it: the same decisions in the same order, MLIR's messages at MLIR's places.
+The ODS half of the invariants (the constraints' predicates) is track K's `arbace.mlir.verify-ods` (633-K2); the dialects' own
+`verify()`s are the ports' (E1, E2: a registration's `:verify`).
+
+## The diagnostic verifier: `arbace.mlir.diag`
+
+A port of `lib/IR/Diagnostics.cpp`'s `SourceMgrDiagnosticVerifierHandler` (`computeExpectedDiags`, `computeRegex`, `process`,
+`verify`) and of the parts of `SourceMgrDiagnosticHandler` it prints through (`emitDiagnostic`, `convertLocToSMLoc`), over
+`llvm/lib/Support/SourceMgr.cpp`'s printing as `arbace.filecheck.sm` ports it, with `arbace.filecheck.regex` (the port of LLVM's
+`Regex`, Henry Spencer's engine) for the directives and the `-re` patterns.
+
+- `(diag/compute-expected TEXT)`: the expected diagnostics of a buffer, `{:diags :unknown :errors}`, each `{:kind :line :pos
+  :substring :re}`; `@above`, `@below`, `@+N`, `@-N`, `@unknown`; a `-re` whose pattern does not compile is an error at its
+  directive (`computeRegex`'s message).
+- `(diag/verify-buffer NAME TEXT EMITTED {:level :all|:only-expected})`: the whole run, `{:ok :output :expected :unmatched}`,
+  `:output` what mlir-opt prints on stderr (`unexpected error: MSG`, the near miss `'note' diagnostic emitted when expecting
+  a 'error'`, then `expected error "TEXT" was not produced` in the file's order, the `@unknown` ones last, each through
+  `SourceMgr::PrintMessage` with the source line and the caret).
+- `(diag/judge-section NAME TEXT START END EMITTED {:level})`: the same for one section of a split file (the file's
+  expected diagnostics whose line is the section's: MlirOptMain's one handler over the file, the chunks keeping the file's
+  lines and columns), plus `:first-matched` (whether the first emitted diagnostic matched one, at its line, kind and text)
+  and `:texts` (the expected texts).
+- `(diag/error-at TEXT POS MSG [SEVERITY])`: an emitted diagnostic at a file offset.
+
+An emitted diagnostic is `{:severity :error|:warning|:note|:remark :line L :col C :message M}`, the file's line and column; a
+note follows its diagnostic. The reader's first error ends the parse, as MLIR's parser does; MlirOptMain verifies on the
+parse unless `--mlir-very-unsafe-disable-verifier-on-parsing`.
+
+## The structural verifier: `arbace.mlir.verify`
+
+Two phases over the forms, as mlir-opt runs them:
+
+1. **The parse's resolution** (`lib/AsmParser/Parser.cpp`, `Parser.h`: `OperationParser`): the SSA name scopes
+   (`pushSSANameScope`, `popSSANameScope`; an isolated scope at the top only: generic regions never isolate, and a custom
+   region's name shadowing is not modelled), `resolveSSAUse` (`use of value '%x' expects different type than prior uses: 'T'
+   vs 'U'` with its note `prior use here`, `reference to invalid result number`, the forward placeholders), `addDefinition`
+   (`redefinition of SSA value` with `previously defined here`, `definition of SSA value '%x#N' has type 'T'` with
+   `previously used here with type 'U'`), `getReferenceLoc`'s `region entry argument '%x' is already in use`, the blocks'
+   forward references (`reference to an undefined block`, sorted), `parseGenericOperation`'s order (the unregistered dialect
+   at the token after the name, `successors in non-terminator` at the `[`, the results defined at their names), then
+   `finalize` (`use of undeclared SSA value name` sorted, the deferred location aliases: `operation location alias was never
+   defined`, `expected location, but found 'X'`). The first error ends it.
+2. **The verification** (`lib/IR/Verifier.cpp`'s `OperationVerifier`) of the parse's temporary `builtin.module`:
+   - the walk: an op's entrance (its invariants, the token checks, its regions: `expects graph region #i to have 0 or 1
+     blocks`, `entry block of region may not have predecessors`), a block's entrance (`empty block: expect at least a
+     terminator` unless it may be valid without one; `operation with block successors must terminate its parent block`), the
+     ops, a block's exit (`branching to block of a different region`, `block with no terminator, has OP`, OP printed generic
+     in local scope as `adjustPrintingFlags` makes it, with `SSANameState`'s local numbering from the nearest isolated
+     ancestor), an op's exit (its IsolatedFromAbove children verified, all of them, then its region invariants; an
+     unregistered op's `created with unregistered dialect...` or `unregistered operation 'X' found in dialect ('d') that does
+     not allow unknown operations`, the dialects that allow them llvm, nvvm, rocdl, shape, spirv and test);
+   - dominance (`lib/IR/Dominance.cpp`: `properlyDominatesImpl`, the blocks' tree of each multi-block SSACFG region by Cooper,
+     Harvey and Kennedy's algorithm, the tree LLVM's Semi-NCA gives): `operand #N does not dominate this use` with its note
+     (`operand defined here (op in the same block|same region|a parent region|a child region|is neither...)`, or `operand
+     defined as a block argument (block #i in ...)`);
+   - a registered op's invariants in `OpDefinitionsGen`'s `genTraits` order: the size traits (`lib/IR/Operation.cpp`'s
+     `verifyZeroOperands` and the rest), the structural traits (`SingleBlock`, `HasParent`, `ParentOneOf`, `HasAncestor`,
+     `NoRegionArguments`, `AttrSizedOperandSegments` and `AttrSizedResultSegments` with the properties' semantics: a size
+     attribute that is not a dense i32 array of the op's ODS group count is dropped by the generated `setInherentAttr`, so
+     the trait reads zeros), `OpInvariants` (the required attributes in sorted order; `op-invariants-hook` for the
+     constraints: K's), the other traits that verify (`IsTerminator`, the `Same*` type traits, `ResultsAreFloatLike`, the
+     Symbol interface's `verify`), then the op's `verify()` (`builtin.module`'s, `lib/IR/BuiltinDialect.cpp`, and a
+     registration's `:verify`); at exit the region traits `SingleBlockImplicitTerminator`, `IsIsolatedFromAbove` (`using value
+     defined outside the region` with `required by region isolation constraints`) and `SymbolTable` (`lib/IR/SymbolTable.cpp`:
+     `redefinition of symbol named 'X'` with `see existing symbol definition here`);
+   - `--no-implicit-module`'s container: `source must contain a single top-level operation, found: N` at the chunk's start
+     (`0:0` for the first).
+
+The API (for D's canonical text, E2's printer and K's ODS half):
+- `(v/context NAME FILE-TEXT START SECTION-TEXT FORMS OPTS)`, OPTS `{:allow-unregistered :no-implicit-module}`; `(v/verify-forms
+  CONTEXT FORMS)` → `{:diags [...] :stage :resolve|:verify|:container|nil :port-errors [...]}`, the diagnostics in diag's shape;
+- `(v/verify-section TEXT FORMS [OPTS])`: a section alone;
+- `(v/first-failure FORMS)`: the first error's message or nil, asm's `verify-hook` shape; `(v/install-verify-hook!)` sets
+  `asm/verify-hook` to it (opt-in: loading the namespace changes nothing);
+- `v/op-invariants-hook`: an atom, `(fn [op-form def] -> nil or message)`, where K's `verify-op` plugs in;
+- `v/structural-messages`, `(v/structural-message? TEXT)`: the messages this namespace gives.
+
+## The check: `bin/repr-mlir diag test|check` (`make mlir-diag-test`, `make mlir-diag-check`)
+
+- `diag test`: `test/mlir/diag_unit.ae` (the directives' placement, the matching rules, MLIR's messages and places; MLIR's own
+  tests of `-verify-diagnostics` judged by their CHECK lines through `arbace.filecheck`) and `test/mlir/verify_unit.ae` (small
+  sections and MLIR's diagnostics for them), with their negative controls.
+- `diag check [--verify] [--record] [--only LIST] [expects] [valid]`: the core tier's sections (`test/mlir/corpus-tier.tsv`):
+  `expects`, those with an expected-* line; `valid`, those of kinds pass, parse-print and execution with none. Each read as the
+  read level reads it (the dialects' ports loaded); its reader error, else (with `--verify`) the verifier's diagnostics, judged
+  by `diag/judge-section` against its own expected-* lines with the options of its file's RUN lines (`-allow-unregistered-dialect`,
+  `--no-implicit-module`, `-verify-diagnostics=only-expected`, `--mlir-very-unsafe-disable-verifier-on-parsing`). Rows `[ID
+  RESULT REASON CORPUS]` against `test/mlir/diag-results.edn` (`--record` rewrites the run corpora's rows), every non-pass in a
+  class of `test/mlir/divergences-diag.edn`, the controls of `test/mlir/controls-diag.edn` failing as they must. A section of
+  kind pass-diagnostics or translation that reads and verifies with no diagnostic is `:left` (its diagnostics are its
+  passes', ML7's); a custom op the reader has no port of is `:custom`.
+
+MEASURED
+
+## Decisions
+
+DECISIONS
+
+## 23.1.7 against the pin
+
+PIN

@@ -2164,6 +2164,24 @@ covers what.
   `test/mlir/preds-results.edn` and `test/mlir/controls-preds.edn` hold the predicates' C++ text from `mlir/ods.edn`: these five
   are under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/preds-values.mlir` is
   Arbace's own.
+- `arbace/mlir/diag.ae`, `arbace/mlir/verify.ae` and `arbace/mlir/diag/check.ae` (`arbace.mlir.diag`, `arbace.mlir.verify`,
+  `arbace.mlir.diag.check`, MLIR's crop, ML6, doc/mlir/VERIFY.md; queue 633, track M): ports of parts of the LLVM Project from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), function for function, each citing its
+  file: `mlir/lib/IR/Diagnostics.cpp` (`SourceMgrDiagnosticVerifierHandler`: the expected-* directives, their placement, the
+  `-re` patterns, `process`, `verify`; `SourceMgrDiagnosticHandler::emitDiagnostic`; `adjustPrintingFlags`),
+  `mlir/lib/Tools/mlir-opt/MlirOptMain.cpp` (the split input's handler and its options), `mlir/lib/IR/Verifier.cpp`
+  (`OperationVerifier`: the worklist, the blocks' and terminators' checks, the unregistered operations, the dominance check and
+  its note), `mlir/lib/IR/Dominance.cpp` (dominance between operations and values; the blocks' tree computed by Cooper, Harvey and
+  Kennedy's published algorithm, the tree LLVM's Semi-NCA gives), `mlir/lib/IR/Operation.cpp` and `mlir/include/mlir/IR/OpDefinition.h` (the structural traits' `verifyTrait`s,
+  `verifyInvariants`), `mlir/lib/IR/SymbolTable.cpp` and `mlir/include/mlir/IR/SymbolInterfaces.td` (the symbol tables' and the
+  symbols' verification), `mlir/lib/IR/BuiltinDialect.cpp` (`ModuleOp::verify`), `mlir/lib/IR/RegionKindInterface.cpp`,
+  `mlir/lib/AsmParser/Parser.cpp` and `Parser.h` (the SSA scopes: `resolveSSAUse`, `addDefinition`, `popSSANameScope`, the
+  forward references, `finalize`, the deferred location aliases, the custom operations' dialect messages) and
+  `mlir/lib/IR/AsmPrinter.cpp` (`SSANameState`'s local numbering, for the generic print in a diagnostic); no code copied; their
+  messages are MLIR's. `test/mlir/diag_unit.ae` and `test/mlir/verify_unit.ae` hold small MLIR sections and MLIR's messages for
+  them, and the MLIR test files the check reads (`mlir/test` of the same tarball) are read in place and not stored;
+  `test/mlir/diag-results.edn`, `divergences-diag.edn` and `controls-diag.edn` quote their messages: all under the Apache License
+  2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s

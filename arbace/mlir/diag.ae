@@ -36,7 +36,9 @@
   "SourceMgrDiagnosticVerifierHandlerImpl::expected's pattern, as Diagnostics.cpp writes it."
   "expected-(error|note|remark|warning)(-re)? *(@([+-][0-9]+|above|below|unknown))? *{{(.*)}}$")
 
-(def ^:private directive-re (delay (rx/regex directive-pattern 0)))
+(def ^:private ^ThreadLocal directive-re
+  ;; one compiled pattern a thread: arbace.filecheck.regex's matcher builds its states into the pattern as it runs
+  (ThreadLocal/withInitial (reify java.util.function.Supplier (get [_] (rx/regex directive-pattern 0)))))
 
 (defn- rtrim-end
   "StringRef::rtrim(\" \\t\\n\\v\\f\\r\"): the end of s[from, to) without its trailing white space."
@@ -95,7 +97,7 @@
   offset of its `expected-`, nil for an `@unknown` one; R the regex of a `-re` one), :errors the `-re` directives whose
   regex does not compile (computeRegex's message, printed at P with the text's length as its range; the directive dropped)."
   [^String text]
-  (let [re @directive-re
+  (let [re (.get directive-re)
         spans (line-spans text)
         e (count spans)
         diags (java.util.ArrayList.)
@@ -199,7 +201,7 @@
 
 (defn- process!
   "SourceMgrDiagnosticVerifierHandler::process(loc, msg, kind) over the expected ones `diags` (a vector of volatiles holding
-  E's, :matched set when matched) and `unknown`."
+  E's, :matched set when matched) and `unknown`: true when the diagnostic matched one."
   [ctx diags unknown d]
   (let [{:keys [severity line file ^String message]} d
         here (and line (= (or file (:name ctx)) (:name ctx)))
@@ -211,14 +213,15 @@
             (recur more near)
             (if (match-expected? e message)
               (if (= severity (:kind e))
-                (vswap! v assoc :matched true)
+                (do (vswap! v assoc :matched true) true)
                 (recur more e))
               (recur more near))))
-        (when-not (= :only-expected (:level ctx))
-          (if near
-            (print-at ctx (:pos near) :error (str "'" (kind-str severity) "' diagnostic emitted when expecting a '" (kind-str (:kind near)) "'"))
-            (emit-diagnostic ctx d (str "unexpected " (kind-str severity) ": " message) :error))
-          (vreset! (:status ctx) false))))))
+        (do (when-not (= :only-expected (:level ctx))
+              (if near
+                (print-at ctx (:pos near) :error (str "'" (kind-str severity) "' diagnostic emitted when expecting a '" (kind-str (:kind near)) "'"))
+                (emit-diagnostic ctx d (str "unexpected " (kind-str severity) ": " message) :error))
+              (vreset! (:status ctx) false))
+            false)))))
 
 (defn- verify!
   "SourceMgrDiagnosticVerifierHandler::verify: `expected K \"TEXT\" was not produced` for each expected one left."
@@ -263,7 +266,9 @@
   "The verifier restricted to one section [start, end) of `text`, the split file `name`: the expected diagnostics are the
   file's (computed on the whole buffer, as mlir-opt does) whose line is the section's, and its `@unknown` ones written in
   the section; `emitted` the section's diagnostics. The same result as verify-buffer, its output what mlir-opt prints for
-  this section (the regex errors of its directives, its messages, then its expected diagnostics not produced)."
+  this section (the regex errors of its directives, its messages, then its expected diagnostics not produced), and
+  :first-matched, whether the first emitted diagnostic matched an expected one (its line, kind and text), and :texts, the
+  expected diagnostics' texts."
   ([name text start end emitted] (judge-section name text start end emitted nil))
   ([^String name ^String text start end emitted {:keys [level]}]
    (let [start (long start) end (long end)
@@ -276,9 +281,10 @@
          diags (mine diags)
          unknown (mine unknown)]
      (report-regex-errors! ctx (filter (fn [[p]] (in? p)) errors))
-     (doseq [d emitted] (process! ctx diags unknown d))
-     (verify! ctx (concat diags unknown))
-     (result ctx (into diags unknown)))))
+     (let [ms (mapv #(process! ctx diags unknown %) emitted)]
+       (verify! ctx (concat diags unknown))
+       (assoc (result ctx (into diags unknown)) :first-matched (boolean (first ms))
+              :texts (mapv (comp :substring deref) (into diags unknown)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; helpers for the emitters

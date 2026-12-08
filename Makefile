@@ -585,12 +585,12 @@ mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferizati
 
 ## MLIR's verifiers (ML6, doc/mlir/VERIFY.md; bin/repr-mlir diag)
 .PHONY: mlir-diag-test mlir-diag-check mlir-diag-record
-mlir-diag-test: ## the diagnostic verifier's unit cases (expected-* placed, matched and reported as -verify-diagnostics does), MLIR's own tests of it by their CHECK lines, the negative controls (bin/repr-mlir diag test)
+mlir-diag-test: ## the diagnostic verifier's unit cases (expected-* placed, matched and reported as -verify-diagnostics does), MLIR's own tests of it by their CHECK lines, the structural verifier's cases (test/mlir/verify_unit.ae), the negative controls (bin/repr-mlir diag test)
 	bin/repr-mlir diag test
-mlir-diag-check: ## the core tier's sections that expect errors: the reader's error and the structural verifier's diagnostics judged against their expected-* lines, against test/mlir/diag-results.edn, its classes and controls (bin/repr-mlir diag check --verify)
-	bin/repr-mlir diag check --verify
-mlir-diag-record: ## the same, its rows recorded into test/mlir/diag-results.edn (bin/repr-mlir diag check --verify --record)
-	bin/repr-mlir diag check --verify --record
+mlir-diag-check: ## the core tier's sections that expect errors and the valid ones: the reader's error and the structural verifier's diagnostics judged against their expected-* lines (a valid one: none), against test/mlir/diag-results.edn, its classes and controls (bin/repr-mlir diag check --verify expects valid)
+	bin/repr-mlir diag check --verify expects valid
+mlir-diag-record: ## the same, its rows recorded into test/mlir/diag-results.edn (bin/repr-mlir diag check --verify --record expects valid)
+	bin/repr-mlir diag check --verify --record expects valid
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)
