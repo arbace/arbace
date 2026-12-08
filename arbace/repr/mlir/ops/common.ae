@@ -1,0 +1,366 @@
+(ns arbace.repr.mlir.ops.common
+  "What track E1's hand ports of MLIR's C++ parsers and printers share (doc/mlir/OPS-E1.md): the values MLIR's Builder makes
+  (IntegerAttr, the dense arrays, BoolArrayAttr, DenseIntElementsAttr with its splat, UnitAttr, TypeAttr) as the forms the
+  generic text reads to (doc/mlir/SPEC.md §3-§4), an operation's attributes as Operation::getAttrs gives them (the
+  properties and the discardable attributes merged, sorted by name), the builtin types' shapes (ShapedType, VectorType,
+  getI1SameShape), the affine maps the vector ports build (AffineMap::getMinorIdentityMap, isMinorIdentity,
+  inversePermutation, compressUnusedDims) and the positions and errors of the parser (OpAsmParser::getCurrentLocation,
+  getNameLoc, emitError). Every port cites its source as `;; FILE: Class::method`, paths under mlir/ at llvmorg-23.1.5."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.asm :as asm]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the parser's positions and errors
+
+(defn current-location
+  "OpAsmParser::getCurrentLocation: the current token's offset."
+  ^long [p]
+  (l/tstart p))
+
+(defn name-loc
+  "OpAsmParser::getNameLoc: the offset of the operation's name."
+  ^long [p]
+  (long (asm/get-name-loc p)))
+
+(defn emit-error!
+  "OpAsmParser::emitError(loc, msg) for a custom operation's parser (CustomOpAsmParser::emitError: the message prefixed
+  `custom op 'NAME' `): fails with MLIR's message at `loc`."
+  [p ^long loc msg]
+  (asm/emit-error p loc msg))
+
+(defn chain-error!
+  "A failure `e` that the C++ code follows with a second diagnostic (`return parser.emitError(loc) << msg` after a failed
+  call): rethrows `e` with the second diagnostic (emitError's, at `loc`) appended to its :mlir/also, both reported as
+  mlir-opt reports both."
+  [p e ^long loc msg]
+  (let [second-e (try (emit-error! p loc msg) nil (catch arbace.lang.ExceptionInfo x x))
+        d (ex-data e)
+        d2 (ex-data second-e)]
+    (throw (ex-info (.getMessage ^Throwable e)
+                    (update d :mlir/also (fnil conj []) (select-keys d2 [:mlir/error :at :line :col]))))))
+
+(defn silent-failure!
+  "`return failure();` with no diagnostic: a failure the caller reports (or-chain-error), else one without a message."
+  [p]
+  (throw (ex-info "repr/mlir: a parse failure without a diagnostic" {:mlir/silent true :at (current-location p)})))
+
+(defmacro or-chain-error
+  "Runs `body`; a parse failure in it is followed by emitError(loc) << msg (chain-error!), a silent one (silent-failure!)
+  reported by that diagnostic alone."
+  [p loc msg & body]
+  `(try (do ~@body)
+        (catch arbace.lang.ExceptionInfo e#
+          (let [d# (ex-data e#)]
+            (cond (:mlir/error d#) (chain-error! ~p e# ~loc ~msg)
+                  (:mlir/silent d#) (emit-error! ~p ~loc ~msg)
+                  :else (throw e#))))))
+
+(defn type-text
+  "A type printed to its canonical text (AsmPrinter's `<< type`)."
+  ^String [t]
+  (asm/type-text t))
+
+(defn attribute-text
+  "An attribute printed to its canonical text (AsmPrinter's `<< attr`)."
+  ^String [a]
+  (asm/attribute-text a))
+
+(defn parse-attribute-text
+  "An attribute's text parsed in `p`'s context (its alias definitions): the form the generic text reads it to, whatever the
+  dialect's registration (a Builder's attribute made by its canonical spelling)."
+  [p ^String s]
+  (asm/parse-attribute-text p s))
+
+(defn parse-type-text
+  "A type's text parsed in `p`'s context: the form the generic text reads it to."
+  [p ^String s]
+  (asm/parse-type-text p s))
+
+(defn enum-keyword
+  "An enum attribute's keyword, the text between its `<` and `>` (#vector.iterator_type<parallel> -> \"parallel\")."
+  [a]
+  (let [s (attribute-text a) i (.indexOf s "<") j (.lastIndexOf s ">")]
+    (when (and (>= i 0) (> j i)) (subs s (inc i) j))))
+
+(defn op-form-result-types
+  "An operation form's result types, from its :type (the function type of its generic form)."
+  [o]
+  (let [t (:type (apply hash-map (drop 4 o)))] (if (and (seq? t) (= 'fn (first t))) (vec (nth t 2)) [])))
+
+(defn parse-symbol-ref-attr
+  "OpAsmParser::parseAttribute(SymbolRefAttr&) (FlatSymbolRefAttr's included): a symbol reference, else MLIR's error."
+  [p]
+  (let [loc (current-location p)
+        a (asm/parse-attribute p)]
+    (when-not (and (seq? a) (= 'sym (first a)))
+      (emit-error! p loc "invalid kind of attribute specified"))
+    a))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the ODS table's enums (mlir/ods.edn's :enums), for the C++ ports' stringifyX/symbolizeX
+
+(def ^:private ods-enums
+  (delay
+    (let [path (or (System/getenv "ARBACE_MLIR_ODS") "mlir/ods.edn")
+          t (binding [*read-eval* false] (read-string (slurp path)))]
+      (into {} (map (fn [e] [(:def e) e])) (:enums t)))))
+
+(defn ods-enum
+  "The ODS enum `def-name` (EnumAttrInfo's def, e.g. \"LinkageEnum\") of mlir/ods.edn: {:cases [{:symbol :string :value}]}."
+  [^String def-name]
+  (or (get @ods-enums def-name)
+      (throw (ex-info (str "repr/mlir: no enum " def-name " in mlir/ods.edn") {:enum def-name}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attribute names and dictionaries
+
+(defn attr-name
+  "An attribute's name as MLIR spells it: a dictionary key's form (a keyword or a string) or a string."
+  ^String [k]
+  (if (keyword? k) (name k) (str k)))
+
+(defn dict
+  "A DictionaryAttr's form from named attributes [[name value] ...] (NamedAttrList::getDictionary): the reader's map."
+  [pairs]
+  (into {} (map (fn [[k v]] [(b/key-form (attr-name k)) v])) pairs))
+
+(defn sorted-pairs
+  "A dictionary's named attributes sorted by name, as DictionaryAttr holds them: [[name-string value] ...]."
+  [m]
+  (sort-by first (map (fn [[k v]] [(attr-name k) v]) m)))
+
+(defn op-props [op] (let [o (apply hash-map (drop 4 op))] (:props o)))
+
+(defn op-discardable [op] (let [o (apply hash-map (drop 4 op))] (:attrs o)))
+
+(defn get-attrs
+  "Operation::getAttrs: the inherent attributes (the properties) and the discardable ones merged, sorted by name, as
+  [[name-string value] ...] (getAttrDictionary populates the inherent attributes and builds a sorted dictionary)."
+  [op]
+  (let [p (op-props op) a (op-discardable op)]
+    (sorted-pairs (merge (when (map? p) p) a))))
+
+(defn get-attr
+  "Operation::getAttr(name) (the inherent attribute first, then the discardable one), nil when absent."
+  [op ^String nm]
+  (let [p (op-props op) a (op-discardable op)
+        look (fn [m] (when (map? m) (let [k (b/key-form nm)] (if (contains? m k) [true (get m k)] nil))))]
+    (second (or (look p) (look a)))))
+
+(defn has-attr? [op ^String nm]
+  (let [p (op-props op) a (op-discardable op) k (b/key-form nm)]
+    (or (and (map? p) (contains? p k)) (and (map? a) (contains? a k)))))
+
+(defn pairs-get
+  "NamedAttrList::get(name) over parsed named attributes [[name value] ...]: the value, nil when absent."
+  [pairs ^String nm]
+  (some (fn [[k v]] (when (= nm (attr-name k)) v)) pairs))
+
+(defn pairs-has? [pairs ^String nm] (boolean (some (fn [[k]] (= nm (attr-name k))) pairs)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the values MLIR's Builder makes, as the generic text reads them
+
+(defn i64-attr "Builder::getI64IntegerAttr." [v] (list 'int (long v) 'i64))
+(defn i32-attr "Builder::getI32IntegerAttr." [v] (list 'int (long v) 'i32))
+(def unit-attr "UnitAttr." 'unit)
+(defn dense-i64-array "Builder::getDenseI64ArrayAttr: `array<i64: ...>`." [xs] (list 'array 'i64 (mapv long xs)))
+(defn dense-i32-array "Builder::getDenseI32ArrayAttr: `array<i32: ...>`." [xs] (list 'array 'i32 (mapv long xs)))
+(defn dense-bool-array "Builder::getDenseBoolArrayAttr: `array<i1: true, false>`." [xs] (list 'array 'i1 (mapv boolean xs)))
+(defn bool-array-attr "Builder::getBoolArrayAttr: an ArrayAttr of BoolAttr." [xs] (mapv boolean xs))
+
+(defn array-values
+  "A dense array attribute's elements (`(array T [x ...])`), nil when the form is not one."
+  [a]
+  (when (and (seq? a) (= 'array (first a))) (vec (nth a 2))))
+
+(defn int-value
+  "An IntegerAttr's value (`(int V T)`), nil when not one (or its spelling hexadecimal: parsed)."
+  [a]
+  (when (and (seq? a) (= 'int (first a)))
+    (let [v (second a)]
+      (cond (number? v) v
+            (string? v) (let [s ^String v neg (.startsWith s "-") s (if neg (subs s 1) s)
+                              x (java.math.BigInteger. (subs s 2) 16)]
+                          (if neg (.negate x) x))))))
+
+(def ^:const k-dynamic
+  "ShapedType::kDynamic: INT64_MIN."
+  Long/MIN_VALUE)
+
+(defn sign-extend
+  "APInt(bitWidth, value, isSigned=true) read back signed: the value truncated to `width` bits."
+  [^long v ^long width]
+  (if (>= width 64) v
+      (let [m (bit-shift-left 1 width) x (mod v m)]
+        (if (>= x (bit-shift-left 1 (dec width))) (- x m) x))))
+
+(defn zero-extend
+  "APInt::getLimitedValue of a `width`-bit value: unsigned."
+  [^long v ^long width]
+  (if (>= width 64) (if (neg? v) (.add (java.math.BigInteger/valueOf v) (.shiftLeft java.math.BigInteger/ONE 64)) v)
+      (mod v (bit-shift-left 1 width))))
+
+(defn dense-int-elements
+  "DenseIntElementsAttr::get(type, values) as AsmPrinter prints it and the reader reads it back: `dense<v>` when every
+  element is equal (a splat), else `dense<[...]>`; i1 elements as booleans."
+  [type xs]
+  (let [i1 (= 'i1 (if (seq? type) (last type) type))
+        el (fn [v] (if i1 (not (zero? (long v))) v))]
+    (if (and (seq xs) (apply = xs))
+      (list 'dense (el (first xs)) type)
+      (list 'dense (mapv el xs) type))))
+
+(defn dense-elements-values
+  "The elements of a `(dense LIT T)` form as a flat vector (a splat repeated `n` times when given)."
+  ([a] (dense-elements-values a nil))
+  ([a n]
+   (when (and (seq? a) (= 'dense (first a)))
+     (let [lit (second a)
+           v (fn [x] (cond (true? x) 1 (false? x) 0 (number? x) x (seq? x) (int-value x) :else x))]
+       (cond (vector? lit) (mapv v (flatten lit))
+             (nil? lit) []
+             :else (vec (repeat (or n 1) (v lit))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; builtin types
+
+(defn type-head [t] (when (seq? t) (first t)))
+(defn vector-type? [t] (= 'vector (type-head t)))
+(defn tensor-type? [t] (= 'tensor (type-head t)))
+(defn memref-type? [t] (= 'memref (type-head t)))
+(defn ranked-tensor-type? [t] (and (tensor-type? t) (vector? (second t))))
+(defn ranked-memref-type? [t] (and (memref-type? t) (vector? (second t))))
+(defn shaped-type? [t] (contains? #{'vector 'tensor 'memref} (type-head t)))
+(defn fn-type? [t] (= 'fn (type-head t)))
+(defn fn-inputs [t] (second t))
+(defn fn-results [t] (nth t 2))
+(defn fn-type "FunctionType::get." [ins outs] (list 'fn (vec ins) (vec outs)))
+
+(defn shape
+  "ShapedType::getShape: the dimensions (a dynamic one `?`, kDynamic as `?`), nil when unranked."
+  [t]
+  (let [d (second t)] (when (vector? d) (mapv #(if (vector? %) (first %) %) d))))
+
+(defn scalable-dims [t] (mapv vector? (second t)))
+(defn rank ^long [t] (count (second t)))
+(defn element-type [t] (nth t 2))
+
+(defn vector-type
+  "VectorType::get(shape, elt, scalableDims)."
+  ([dims elt] (list 'vector (vec dims) elt))
+  ([dims elt scalable] (list 'vector (mapv (fn [d s] (if s [d] d)) dims (concat scalable (repeat false))) elt)))
+
+(defn int-type-width
+  "Type::getIntOrFloatBitWidth of an integer type's form (`i32`, `si8`, `ui16`), nil otherwise."
+  [t]
+  (when (symbol? t)
+    (let [n (name t)]
+      (cond (re-matches #"i[0-9]+" n) (Long/parseLong (subs n 1))
+            (re-matches #"[su]i[0-9]+" n) (Long/parseLong (subs n 2))))))
+
+(def ^:private float-widths
+  {"bf16" 16 "f16" 16 "tf32" 19 "f32" 32 "f64" 64 "f80" 80 "f128" 128 "f8E5M2" 8 "f8E4M3" 8 "f8E4M3FN" 8 "f8E5M2FNUZ" 8
+   "f8E4M3FNUZ" 8 "f8E4M3B11FNUZ" 8 "f8E3M4" 8 "f4E2M1FN" 4 "f6E2M3FN" 6 "f6E3M2FN" 6 "f8E8M0FNU" 8})
+
+(defn int-or-float-bit-width [t] (or (int-type-width t) (when (symbol? t) (float-widths (name t)))))
+
+(defn i1-same-shape
+  "arith's getI1SameShape: i1, or the shaped type's shape with i1 elements (a tensor keeps its encoding out)."
+  [t]
+  (case (type-head t)
+    vector (list 'vector (second t) 'i1)
+    tensor (if (vector? (second t)) (list 'tensor (second t) 'i1) (list 'tensor '* 'i1))
+    'i1))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine maps (mlir/lib/IR/AffineMap.cpp), on the forms (affine-map NDIMS NSYMS [EXPR ...])
+
+(defn affine-map? [a] (= 'affine-map (type-head a)))
+(defn map-num-dims ^long [m] (long (nth m 1)))
+(defn map-num-symbols ^long [m] (long (nth m 2)))
+(defn map-results [m] (vec (nth m 3)))
+(defn dim [^long i] (symbol (str "d" i)))
+(defn dim-position
+  "The position of a dimension expression `dN`, nil for any other expression."
+  [e]
+  (when (and (symbol? e) (= \d (.charAt (name e) 0))) (Long/parseLong (subs (name e) 1))))
+
+(defn minor-identity-map
+  "AffineMap::getMinorIdentityMap(dims, results)."
+  [^long dims ^long results]
+  (list 'affine-map dims 0 (mapv dim (range (- dims results) dims))))
+
+(defn minor-identity?
+  "AffineMap::isMinorIdentity: as many dimensions as results at least, the map equal to the minor identity's."
+  [m]
+  (and (affine-map? m) (>= (map-num-dims m) (count (map-results m)))
+       (= m (minor-identity-map (map-num-dims m) (count (map-results m))))))
+
+(defn constant-map "AffineMap::get(0, 0, constant)." [c] (list 'affine-map 0 0 [c]))
+
+(defn- dims-used [e] (cond (dim-position e) #{(dim-position e)} (seq? e) (reduce into #{} (map dims-used (rest e))) :else #{}))
+
+(defn compress-unused-dims
+  "mlir::compressUnusedDims: the dimensions no result uses dropped, the rest renumbered in order."
+  [m]
+  (let [used (reduce into #{} (map dims-used (map-results m)))
+        keep (vec (filter used (range (map-num-dims m))))
+        renum (into {} (map-indexed (fn [i d] [d i]) keep))
+        re (fn re [e] (cond (dim-position e) (dim (renum (dim-position e))) (seq? e) (apply list (first e) (map re (rest e))) :else e))]
+    (list 'affine-map (count keep) (map-num-symbols m) (mapv re (map-results m)))))
+
+(defn inverse-permutation
+  "mlir::inversePermutation: for each dimension the first result that is that dimension alone; nil when a dimension has none."
+  [m]
+  (let [rs (map-results m) n (map-num-dims m)
+        firsts (reduce (fn [acc [i e]] (let [d (dim-position e)] (if (and d (not (contains? acc d))) (assoc acc d i) acc)))
+                       {} (map-indexed vector rs))]
+    (when (= n (count firsts))
+      (list 'affine-map (count rs) 0 (mapv (fn [d] (dim (firsts d))) (range n))))))
+
+(defn compose-shape
+  "AffineMap::compose(ArrayRef<int64_t>) of a permutation map (results dimensions or constants): the values at the positions."
+  [m xs]
+  (mapv (fn [e] (if-let [d (dim-position e)] (nth xs d) e)) (map-results m)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; regions
+
+(defn region-empty? "Region::empty: no block." [r] (empty? (rest r)))
+
+(defn entry-block-args
+  "The entry block's arguments of a region form, [[%a T] or [%a T L] ...]."
+  [r]
+  (let [blk (second r)] (if blk (vec (nth blk 2)) [])))
+
+(def empty-region (list 'region))
+
+(defn ensure-region-terminator
+  ;; mlir/lib/IR/OpDefinition.cpp: impl::ensureRegionTerminator (SingleBlockImplicitTerminator::ensureTerminator)
+  "The region with `terminator` (an operation form, made with D's implicit-op: not written) appended to its last block
+  unless that block ends with an operation of the IsTerminator trait; a block made first when the region has none."
+  [region terminator]
+  (let [blocks (vec (rest region))]
+    (if (empty? blocks)
+      (list 'region (list 'block nil [] terminator))
+      (let [blk (peek blocks)
+            ops (drop 3 blk)
+            lst (last ops)]
+        (if (and (seq ops) (seq? lst) (= 'op (first lst))
+                 (asm/op-has-trait? (str (nth lst 2)) "::mlir::OpTrait::IsTerminator"))
+          region
+          (apply list 'region (conj (pop blocks) (concat blk [terminator]))))))))
+
+(defn result-values
+  "An operation form's result values one by one: a group `%r:2` as `%r#0` `%r#1` (Operation::getResults)."
+  [o]
+  (vec (mapcat (fn [r]
+                 (let [x (name r) i (.indexOf x ":")]
+                   (if (neg? i) [r]
+                       (let [base (subs x 0 i) n (Long/parseLong (subs x (inc i)))]
+                         (if (= 1 n) [(symbol base)] (map #(symbol (str base "#" %)) (range n)))))))
+               (nth o 1))))

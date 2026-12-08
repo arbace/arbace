@@ -1,0 +1,213 @@
+(ns arbace.repr.mlir.ops.memref
+  "memref's custom operations (doc/mlir/OPS-E1.md): hand ports of mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp's parsers and
+  printers at llvmorg-23.1.5: memref.alloca_scope (AllocaScopeOp, with SingleBlockImplicitTerminator's ensureTerminator),
+  memref.dma_start (DmaStartOp), memref.generic_atomic_rmw (GenericAtomicRMWOp), memref.prefetch (PrefetchOp) and
+  memref.transpose (TransposeOp). memref.global's custom<GlobalMemrefOpTypeAndInitialValue> is in
+  arbace.repr.mlir.ops.directives. Loading it registers the operations."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+(defn- print-types
+  "`<< TypeRange`: the types interleaved with commas."
+  [q ts]
+  (let [ts (vec ts)]
+    (dotimes [i (count ts)]
+      (when (pos? i) (asm/print-string q ", "))
+      (asm/print-type q (nth ts i)))))
+
+(defn- add-attrs! [state attrs] (doseq [[k v] attrs] (asm/add-attribute! state (c/attr-name k) v)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; alloca_scope
+
+(defn- print-alloca-scope
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: AllocaScopeOp::print
+  [q op]
+  (let [results (asm/op-results op)
+        print-block-terminators (boolean (seq results))]
+    (asm/print-string q " ")
+    (when (seq results)
+      (asm/print-string q " -> (") (print-types q (asm/op-result-types op)) (asm/print-string q ")"))
+    (asm/print-string q " ")
+    (asm/print-region q (first (asm/op-regions op)) false print-block-terminators false)
+    (asm/print-optional-attr-dict q (c/get-attrs op) [])))
+
+(defn- parse-alloca-scope
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: AllocaScopeOp::parse
+  [p state]
+  ;; Parse optional results type list.
+  (asm/add-types! state (vec (or (asm/parse-optional-arrow-type-list p) [])))
+  ;; Parse the body region; AllocaScopeOp::ensureTerminator (SingleBlockImplicitTerminator<AllocaScopeReturnOp>).
+  (asm/add-region! state (c/ensure-region-terminator
+                          (asm/parse-region p [])
+                          (asm/implicit-op (list 'op [] 'memref.alloca_scope.return [] :type (c/fn-type [] []))))
+  ;; Parse the optional attribute list.
+  (add-attrs! state (asm/parse-optional-attr-dict p)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; dma_start
+
+(defn- print-dma-start
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: DmaStartOp::print (the accessors' operand positions by the memrefs' ranks)
+  [q op]
+  (let [os (vec (asm/op-operands op)) ts (vec (asm/op-operand-types op))
+        src-rank (c/rank (nth ts 0))
+        dst-at (+ 1 src-rank)
+        dst-rank (c/rank (nth ts dst-at))
+        n-at (+ dst-at 1 dst-rank)
+        tag-at (inc n-at)
+        tag-rank (c/rank (nth ts tag-at))
+        strided (not= (count os) (+ tag-at 1 tag-rank))]
+    (asm/print-string q " ") (asm/print-operand q (nth os 0))
+    (asm/print-string q "[") (asm/print-operands q (subvec os 1 dst-at)) (asm/print-string q "], ")
+    (asm/print-operand q (nth os dst-at))
+    (asm/print-string q "[") (asm/print-operands q (subvec os (inc dst-at) n-at)) (asm/print-string q "], ")
+    (asm/print-operand q (nth os n-at))
+    (asm/print-string q ", ") (asm/print-operand q (nth os tag-at))
+    (asm/print-string q "[") (asm/print-operands q (subvec os (inc tag-at) (+ tag-at 1 tag-rank))) (asm/print-string q "]")
+    (when strided
+      (asm/print-string q ", ") (asm/print-operand q (nth os (- (count os) 2)))
+      (asm/print-string q ", ") (asm/print-operand q (nth os (- (count os) 1))))
+    (asm/print-optional-attr-dict q (c/get-attrs op) [])
+    (asm/print-string q " : ") (asm/print-type q (nth ts 0))
+    (asm/print-string q ", ") (asm/print-type q (nth ts dst-at))
+    (asm/print-string q ", ") (asm/print-type q (nth ts tag-at))))
+
+(defn- indices [xs] (vec (repeat (count xs) 'index)))
+
+(defn- parse-dma-start
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: DmaStartOp::parse (no attribute dictionary: the C++ parses none)
+  [p state]
+  (let [src-mem-ref-info (asm/parse-operand p)
+        src-index-infos (asm/parse-operand-list p :square)
+        _ (asm/parse-comma p)
+        dst-mem-ref-info (asm/parse-operand p)
+        dst-index-infos (asm/parse-operand-list p :square)
+        _ (asm/parse-comma p)
+        num-elements-info (asm/parse-operand p)
+        _ (asm/parse-comma p)
+        tag-memref-info (asm/parse-operand p)
+        tag-index-infos (asm/parse-operand-list p :square)
+        ;; Parse optional stride and elements per stride.
+        stride-info (vec (asm/parse-trailing-operand-list p))
+        is-strided (= 2 (count stride-info))]
+    (when (and (seq stride-info) (not is-strided))
+      (c/emit-error! p (c/name-loc p) "expected two stride related operands"))
+    (let [types (vec (asm/parse-colon-type-list p))]
+      (when-not (= 3 (count types)) (c/emit-error! p (c/name-loc p) "fewer/more types expected"))
+      (asm/resolve-operand p src-mem-ref-info (nth types 0) state)
+      (asm/resolve-operands p src-index-infos (indices src-index-infos) state)
+      (asm/resolve-operand p dst-mem-ref-info (nth types 1) state)
+      (asm/resolve-operands p dst-index-infos (indices dst-index-infos) state)
+      ;; size should be an index.
+      (asm/resolve-operand p num-elements-info 'index state)
+      (asm/resolve-operand p tag-memref-info (nth types 2) state)
+      ;; tag indices should be index.
+      (asm/resolve-operands p tag-index-infos (indices tag-index-infos) state)
+      (when is-strided (asm/resolve-operands p stride-info (indices stride-info) state)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; generic_atomic_rmw
+
+(defn- parse-generic-atomic-rmw
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: GenericAtomicRMWOp::parse
+  [p state]
+  (let [memref (asm/parse-operand p)
+        ivs (asm/parse-operand-list p :square)
+        memref-type (asm/parse-colon-type p)]
+    (asm/resolve-operand p memref memref-type state)
+    (asm/resolve-operands p ivs (indices ivs) state)
+    (asm/add-region! state (asm/parse-region p []))
+    (add-attrs! state (asm/parse-optional-attr-dict p))
+    (asm/add-types! state [(c/element-type memref-type)])))
+
+(defn- print-generic-atomic-rmw
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: GenericAtomicRMWOp::print
+  [q op]
+  (let [os (vec (asm/op-operands op))]
+    (asm/print-string q " ") (asm/print-operand q (nth os 0))
+    (asm/print-string q "[") (asm/print-operands q (subvec os 1)) (asm/print-string q "] : ")
+    (asm/print-type q (first (asm/op-operand-types op))) (asm/print-string q " ")
+    ;; printRegion's defaults: entry block arguments and terminators printed
+    (asm/print-region q (first (asm/op-regions op)) true true false)
+    (asm/print-optional-attr-dict q (c/get-attrs op) [])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; prefetch
+
+(defn- bool-value [a] (true? a))
+
+(defn- print-prefetch
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: PrefetchOp::print
+  [q op]
+  (let [os (vec (asm/op-operands op))]
+    (asm/print-string q " ") (asm/print-operand q (nth os 0)) (asm/print-string q "[")
+    (asm/print-operands q (subvec os 1))
+    (asm/print-string q (str "], " (if (bool-value (c/get-attr op "isWrite")) "write" "read")))
+    (asm/print-string q (str ", locality<" (c/int-value (c/get-attr op "localityHint"))))
+    (asm/print-string q (str ">, " (if (bool-value (c/get-attr op "isDataCache")) "data" "instr")))
+    (asm/print-optional-attr-dict q (c/get-attrs op) ["localityHint" "isWrite" "isDataCache"])
+    (asm/print-string q " : ") (asm/print-type q (first (asm/op-operand-types op)))))
+
+(defn- parse-prefetch
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: PrefetchOp::parse
+  [p state]
+  (let [memref-info (asm/parse-operand p)
+        index-info (asm/parse-operand-list p :square)
+        _ (asm/parse-comma p)
+        read-or-write (asm/parse-keyword p)
+        _ (asm/parse-comma p)
+        _ (asm/parse-keyword p "locality")
+        _ (asm/parse-less p)
+        hint-loc (c/current-location p)
+        locality-hint (asm/parse-attribute p 'i32)
+        _ (when-not (and (seq? locality-hint) (= 'int (first locality-hint)))
+            (c/emit-error! p hint-loc "invalid kind of attribute specified"))
+        _ (asm/add-attribute! state "localityHint" locality-hint)
+        _ (asm/parse-greater p)
+        _ (asm/parse-comma p)
+        cache-type (asm/parse-keyword p)
+        type (asm/parse-colon-type p)]
+    (asm/resolve-operand p memref-info type state)
+    (asm/resolve-operands p index-info (indices index-info) state)
+    (when-not (contains? #{"read" "write"} read-or-write)
+      (c/emit-error! p (c/name-loc p) "rw specifier has to be 'read' or 'write'"))
+    (asm/add-attribute! state "isWrite" (= "write" read-or-write))
+    (when-not (contains? #{"data" "instr"} cache-type)
+      (c/emit-error! p (c/name-loc p) "cache type has to be 'data' or 'instr'"))
+    (asm/add-attribute! state "isDataCache" (= "data" cache-type))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; transpose
+
+(defn- print-transpose
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: TransposeOp::print
+  [q op]
+  (asm/print-string q " ") (asm/print-operand q (first (asm/op-operands op)))
+  (asm/print-string q " ") (asm/print-attribute q (c/get-attr op "permutation"))
+  (asm/print-optional-attr-dict q (c/get-attrs op) ["permutation"])
+  (asm/print-string q " : ") (asm/print-type q (first (asm/op-operand-types op)))
+  (asm/print-string q " to ") (asm/print-type q (first (asm/op-result-types op))))
+
+(defn- parse-transpose
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: TransposeOp::parse
+  [p state]
+  (let [in (asm/parse-operand p)
+        permutation (asm/parse-affine-map p)]
+    (add-attrs! state (asm/parse-optional-attr-dict p))
+    (let [src-type (asm/parse-colon-type p)]
+      (asm/resolve-operand p in src-type state)
+      (asm/parse-keyword p "to")
+      (asm/add-types! state [(asm/parse-type p)])
+      (asm/add-attribute! state "permutation" permutation))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations
+
+(asm/register-op! "memref.alloca_scope" {:parse parse-alloca-scope :print print-alloca-scope})
+(asm/register-op! "memref.dma_start" {:parse parse-dma-start :print print-dma-start})
+(asm/register-op! "memref.generic_atomic_rmw" {:parse parse-generic-atomic-rmw :print print-generic-atomic-rmw})
+(asm/register-op! "memref.prefetch" {:parse parse-prefetch :print print-prefetch})
+(asm/register-op! "memref.transpose" {:parse parse-transpose :print print-transpose})

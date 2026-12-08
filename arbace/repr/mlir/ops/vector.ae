@@ -1,0 +1,358 @@
+(ns arbace.repr.mlir.ops.vector
+  "vector's custom operations (doc/mlir/OPS-E1.md): hand ports of mlir/lib/Dialect/Vector/IR/VectorOps.cpp's parsers and
+  printers at llvmorg-23.1.5: vector.transfer_read and vector.transfer_write (TransferReadOp, TransferWriteOp, with
+  printTransferAttrs, getTransferMinorIdentityMap, inferTransferOpMaskType), vector.contract (ContractionOp),
+  vector.outerproduct (OuterProductOp) and vector.mask (MaskOp, with ensureTerminator). An attribute written as an alias
+  (#map) is looked through for the parser's decisions (attr-alias-value) and printed as written: the printers elide a
+  default (the minor identity permutation_map) only when the form is the literal map, so the print reads back to the same
+  forms. Loading it registers the operations."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+(defn- alias-value
+  "An attribute's value seen through an alias (#map): the alias's definition in `p`'s section."
+  [p a]
+  (if (and (seq? a) (= 'attr-alias (first a))) (alias-value p (asm/attr-alias-value p (second a))) a))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; transfer_read, transfer_write
+
+(defn- effective-vector-rank-for-xfer-op
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: getEffectiveVectorRankForXferOp
+  ^long [shaped-type vector-type]
+  (let [elt (c/element-type shaped-type)
+        element-vector-rank (if (c/vector-type? elt) (c/rank elt) 0)]
+    (- (c/rank vector-type) element-vector-rank)))
+
+(defn transfer-minor-identity-map
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: vector::getTransferMinorIdentityMap
+  [shaped-type vector-type]
+  ;; 0-d transfers are to/from tensor<t>/memref<t> and vector<1xt>.
+  (if (and (zero? (c/rank shaped-type)) (= [1] (c/shape vector-type)))
+    (c/constant-map 0)
+    (c/minor-identity-map (c/rank shaped-type) (effective-vector-rank-for-xfer-op shaped-type vector-type))))
+
+(defn infer-transfer-op-mask-type
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: vector::inferTransferOpMaskType
+  [vec-type perm-map]
+  (let [inv-perm-map (c/inverse-permutation (c/compress-unused-dims perm-map))
+        mask-shape (c/compose-shape inv-perm-map (c/shape vec-type))
+        ;; The MaskOp specification doesn't support 0-D vectors at the moment. Turn a 0-D mask into a single-element 1-D
+        ;; mask.
+        mask-shape (if (empty? mask-shape) [1] mask-shape)
+        scalable (c/scalable-dims vec-type)
+        ;; applyPermutationMap(invPermMap, scalableDims): a dimension's flag, false for a constant
+        scalable-dims (mapv (fn [e] (if-let [d (c/dim-position e)] (nth scalable d) false)) (c/map-results inv-perm-map))]
+    (c/vector-type mask-shape 'i1 scalable-dims)))
+
+(defn- in-bounds-values [a] (if (vector? a) a (or (c/array-values a) [])))
+
+(defn- print-transfer-attrs
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: printTransferAttrs
+  [q op]
+  (let [perm (c/get-attr op "permutation_map")
+        elided (cond-> ["operandSegmentSizes"]
+                 (c/minor-identity? perm) (conj "permutation_map")
+                 ;; Elide in_bounds attribute if all dims are out-of-bounds.
+                 (not-any? true? (in-bounds-values (c/get-attr op "in_bounds"))) (conj "in_bounds"))]
+    (asm/print-optional-attr-dict q (c/get-attrs op) elided)))
+
+(defn- segments [op] (or (c/array-values (c/get-attr op "operandSegmentSizes")) []))
+
+(defn- print-transfer-read
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: TransferReadOp::print
+  [q op]
+  (let [[_ n-indices _ n-mask] (segments op)
+        os (vec (asm/op-operands op)) ts (vec (asm/op-operand-types op))
+        base (nth os 0) indices (subvec os 1 (+ 1 n-indices)) padding (nth os (+ 1 n-indices))]
+    (asm/print-string q " ") (asm/print-operand q base)
+    (asm/print-string q "[") (asm/print-operands q indices) (asm/print-string q "], ")
+    (asm/print-operand q padding)
+    (when (= 1 n-mask) (asm/print-string q ", ") (asm/print-operand q (nth os (+ 2 n-indices))))
+    (print-transfer-attrs q op)
+    (asm/print-string q " : ") (asm/print-type q (nth ts 0))
+    (asm/print-string q ", ") (asm/print-type q (first (asm/op-result-types op)))))
+
+;; the parts TransferReadOp::parse and TransferWriteOp::parse share after their types
+
+(defn- transfer-permutation-map
+  "The permutation map written (seen through an alias), or the minor identity's, set as the attribute; in_bounds' default
+  (all false) set when not written."
+  [p state attrs types-loc shaped-type vector-type]
+  (let [perm-attr (c/pairs-get attrs "permutation_map")
+        perm-map (if (nil? perm-attr)
+                   (do (when (< (c/rank shaped-type) (effective-vector-rank-for-xfer-op shaped-type vector-type))
+                         (c/emit-error! p types-loc "expected a custom permutation_map when rank(source) != rank(destination)"))
+                       (let [m (transfer-minor-identity-map shaped-type vector-type)]
+                         (asm/add-attribute! state "permutation_map" m)
+                         m))
+                   (alias-value p perm-attr))]
+    (when-not (c/pairs-has? attrs "in_bounds")
+      (asm/add-attribute! state "in_bounds" (c/bool-array-attr (repeat (count (c/map-results perm-map)) false))))
+    perm-map))
+
+(defn- transfer-mask-type
+  [p types-loc shaped-type vector-type perm-map mask-loc]
+  (when (c/vector-type? (c/element-type shaped-type))
+    (c/emit-error! p mask-loc "does not support masks with vector element type"))
+  (when-not (= (c/rank vector-type) (count (c/map-results perm-map)))
+    (c/emit-error! p types-loc "expected the same rank for the vector and the results of the permutation map"))
+  ;; Instead of adding the mask type as an op type, compute it based on the vector type and the permutation map (to keep
+  ;; the type signature small).
+  (infer-transfer-op-mask-type vector-type perm-map))
+
+(defn- memref-or-ranked-tensor? [t] (or (c/memref-type? t) (c/ranked-tensor-type? t)))
+
+(defn- parse-attrs-and-types
+  "parseOptionalAttrDict(result.attributes), getCurrentLocation(&typesLoc), parseColonTypeList(types): [attrs types-loc types]."
+  [p state]
+  (let [attrs (mapv (fn [[k v]] [(c/attr-name k) v]) (asm/parse-optional-attr-dict p))]
+    (doseq [[k v] attrs] (asm/add-attribute! state k v))
+    (let [types-loc (c/current-location p)
+          types (asm/parse-colon-type-list p)]
+      (when-not (= 2 (count types)) (c/emit-error! p types-loc "requires two types"))
+      [attrs types-loc types])))
+
+(defn- parse-transfer-read
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: TransferReadOp::parse
+  [p state]
+  (let [source-info (asm/parse-operand p)
+        index-info (asm/parse-operand-list p :square)
+        _ (asm/parse-comma p)
+        padding-info (asm/parse-operand p)
+        has-mask (boolean (asm/parse-optional-comma p))
+        mask-loc (c/current-location p)
+        mask-info (when has-mask (asm/parse-operand p))
+        [attrs types-loc [shaped-type vector-type]] (parse-attrs-and-types p state)]
+    (when-not (memref-or-ranked-tensor? shaped-type) (c/emit-error! p types-loc "requires memref or ranked tensor type"))
+    (when-not (c/vector-type? vector-type) (c/emit-error! p types-loc "requires vector type"))
+    (let [perm-map (transfer-permutation-map p state attrs types-loc shaped-type vector-type)]
+      (asm/resolve-operand p source-info shaped-type state)
+      (asm/resolve-operands p index-info (vec (repeat (count index-info) 'index)) state)
+      (asm/resolve-operand p padding-info (c/element-type shaped-type) state)
+      (when has-mask
+        (asm/resolve-operand p mask-info (transfer-mask-type p types-loc shaped-type vector-type perm-map mask-loc) state))
+      (asm/add-attribute! state "operandSegmentSizes" (c/dense-i32-array [1 (count index-info) 1 (if has-mask 1 0)]))
+      (asm/add-types! state [vector-type]))))
+
+(defn- parse-transfer-write
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: TransferWriteOp::parse
+  [p state]
+  (let [vector-info (asm/parse-operand p)
+        _ (asm/parse-comma p)
+        source-info (asm/parse-operand p)
+        index-info (asm/parse-operand-list p :square)
+        has-mask (boolean (asm/parse-optional-comma p))
+        mask-loc (c/current-location p)
+        mask-info (when has-mask (asm/parse-operand p))
+        [attrs types-loc [vector-type shaped-type]] (parse-attrs-and-types p state)]
+    (when-not (c/vector-type? vector-type) (c/emit-error! p types-loc "requires vector type"))
+    (when-not (memref-or-ranked-tensor? shaped-type) (c/emit-error! p types-loc "requires memref or ranked tensor type"))
+    (let [perm-map (transfer-permutation-map p state attrs types-loc shaped-type vector-type)]
+      (asm/resolve-operand p vector-info vector-type state)
+      (asm/resolve-operand p source-info shaped-type state)
+      (asm/resolve-operands p index-info (vec (repeat (count index-info) 'index)) state)
+      (when has-mask
+        (asm/resolve-operand p mask-info (transfer-mask-type p types-loc shaped-type vector-type perm-map mask-loc) state))
+      (asm/add-attribute! state "operandSegmentSizes" (c/dense-i32-array [1 1 (count index-info) (if has-mask 1 0)]))
+      (when (c/ranked-tensor-type? shaped-type) (asm/add-types! state [shaped-type])))))
+
+(defn- print-transfer-write
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: TransferWriteOp::print
+  [q op]
+  (let [[_ _ n-indices n-mask] (segments op)
+        os (vec (asm/op-operands op)) ts (vec (asm/op-operand-types op))]
+    (asm/print-string q " ") (asm/print-operand q (nth os 0))
+    (asm/print-string q ", ") (asm/print-operand q (nth os 1))
+    (asm/print-string q "[") (asm/print-operands q (subvec os 2 (+ 2 n-indices))) (asm/print-string q "]")
+    (when (= 1 n-mask) (asm/print-string q ", ") (asm/print-operand q (nth os (+ 2 n-indices))))
+    (print-transfer-attrs q op)
+    (asm/print-string q " : ") (asm/print-type q (nth ts 0))
+    (asm/print-string q ", ") (asm/print-type q (nth ts 1))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; contract
+
+(def ^:private trait-attr-names
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ContractionOp::getTraitAttrNames
+  ["indexing_maps" "iterator_types" "kind" "fastmath"])
+
+(defn- iterator-type-attr [p ^String s] (c/parse-attribute-text p (str "#vector.iterator_type<" s ">")))
+
+(def ^:private iterator-types #{"parallel" "reduction"})
+
+(defn- parse-contract
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ContractionOp::parse
+  [p state]
+  (let [loc (c/current-location p)
+        dict-loc (c/current-location p)
+        dict-attr (asm/parse-attribute p)
+        _ (when-not (map? dict-attr) (c/emit-error! p dict-loc "invalid kind of attribute specified"))
+        lhs-info (asm/parse-operand p)
+        _ (asm/parse-comma p)
+        rhs-info (asm/parse-operand p)
+        _ (asm/parse-comma p)
+        acc-info (asm/parse-operand p)
+        masks-info (vec (asm/parse-trailing-operand-list p))
+        attrs (mapv (fn [[k v]] [(c/attr-name k) v]) (asm/parse-optional-attr-dict p))
+        types (vec (asm/parse-colon-type-list p))
+        _ (asm/parse-keyword p "into")
+        result-type (asm/parse-type p)]
+    (asm/resolve-operand p lhs-info (nth types 0) state)
+    (asm/resolve-operand p rhs-info (nth types 1) state)
+    (asm/resolve-operand p acc-info result-type state)
+    (asm/add-types! state [result-type])
+    (let [all (into attrs (c/sorted-pairs dict-attr))
+          ;; Convert array of string into an array of IteratyType enums.
+          iter (c/pairs-get all "iterator_types")]
+      (when-not (vector? iter) (c/emit-error! p loc "expected iterator_types array attribute"))
+      (let [converted (mapv (fn [s]
+                              (when-not (and (string? s) (contains? iterator-types s))
+                                (c/emit-error! p loc (str "unexpected iterator_type (" s ")")))
+                              (iterator-type-attr p s))
+                            iter)]
+        (doseq [[k v] all :when (not= "iterator_types" k)] (asm/add-attribute! state k v))
+        (asm/add-attribute! state "iterator_types" converted)
+        (when-not (c/pairs-has? all "kind")
+          (asm/add-attribute! state "kind" (c/parse-attribute-text p "#vector.kind<add>")))))
+    (when (seq masks-info)
+      (when-not (= 2 (count masks-info))
+        (c/emit-error! p (c/name-loc p) "expected zero or exactly 2 vector mask operands"))
+      (let [mask-type (fn [t] (list 'vector (second t) 'i1))]
+        (asm/resolve-operands p masks-info [(mask-type (nth types 0)) (mask-type (nth types 1))] state)))))
+
+(defn- print-contract
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ContractionOp::print
+  [q op]
+  (let [trait (set trait-attr-names)
+        attrs (keep (fn [[k v]]
+                      (cond (= "iterator_types" k) [k (mapv c/enum-keyword v)]
+                            (contains? trait k)
+                            ;; Omit fastmath when it equals the default (none) to keep output clean.
+                            (when-not (and (= "fastmath" k) (= "#arith.fastmath<none>" (c/attribute-text v))) [k v])))
+                    (c/get-attrs op))
+        [lhs rhs acc] (asm/op-operands op)
+        [lt rt] (asm/op-operand-types op)]
+    (asm/print-string q " ")
+    (asm/print-attribute q (c/dict attrs))
+    (asm/print-string q " ") (asm/print-operand q lhs) (asm/print-string q ", ")
+    (asm/print-operand q rhs) (asm/print-string q ", ") (asm/print-operand q acc)
+    (asm/print-optional-attr-dict q (c/get-attrs op) trait-attr-names)
+    (asm/print-string q " : ") (asm/print-type q lt) (asm/print-string q ", ") (asm/print-type q rt)
+    (asm/print-string q " into ") (asm/print-type q (first (asm/op-result-types op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; outerproduct
+
+(defn- print-outerproduct
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: OuterProductOp::print
+  [q op]
+  (let [[lhs rhs acc] (asm/op-operands op)
+        [lt rt] (asm/op-operand-types op)]
+    (asm/print-string q " ") (asm/print-operand q lhs) (asm/print-string q ", ") (asm/print-operand q rhs)
+    (when acc
+      (asm/print-string q ", ") (asm/print-operand q acc)
+      (asm/print-optional-attr-dict q (c/get-attrs op) []))
+    (asm/print-string q " : ") (asm/print-type q lt) (asm/print-string q ", ") (asm/print-type q rt)))
+
+(defn- parse-outerproduct
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: OuterProductOp::parse
+  [p state]
+  (let [operands-info (vec (asm/parse-operand-list p))
+        attrs (mapv (fn [[k v]] [(c/attr-name k) v]) (asm/parse-optional-attr-dict p))
+        _ (doseq [[k v] attrs] (asm/add-attribute! state k v))
+        t-lhs (asm/parse-colon-type p)
+        _ (asm/parse-comma p)
+        t-rhs (asm/parse-type p)]
+    (when (< (count operands-info) 2) (c/emit-error! p (c/name-loc p) "expected at least 2 operands"))
+    (when-not (c/vector-type? t-lhs) (c/emit-error! p (c/name-loc p) "expected vector type for operand #1"))
+    (let [res-type (if (c/vector-type? t-rhs)
+                     (c/vector-type [(first (c/shape t-lhs)) (first (c/shape t-rhs))] (c/element-type t-lhs)
+                                    [(first (c/scalable-dims t-lhs)) (first (c/scalable-dims t-rhs))])
+                     ;; Scalar RHS operand
+                     (c/vector-type [(first (c/shape t-lhs))] (c/element-type t-lhs) [(first (c/scalable-dims t-lhs))]))]
+      (when-not (c/pairs-has? attrs "kind")
+        (asm/add-attribute! state "kind" (c/parse-attribute-text p "#vector.kind<add>")))
+      (asm/resolve-operand p (nth operands-info 0) t-lhs state)
+      (asm/resolve-operand p (nth operands-info 1) t-rhs state)
+      (when (> (count operands-info) 2) (asm/resolve-operand p (nth operands-info 2) res-type state))
+      (asm/add-types! state [res-type]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; mask
+
+(defn- op-form-name [o] (when (and (seq? o) (= 'op (first o))) (str (nth o 2))))
+
+(defn- implicit-yield
+  "vector.yield of `values` (their types `types`), an operation not written (D's implicit-op)."
+  [values types]
+  (asm/implicit-op (list 'op [] 'vector.yield (vec values) :type (c/fn-type types []))))
+
+(defn- ensure-terminator
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskOp::ensureTerminator
+  [region]
+  (let [blk (second region)
+        ops (when blk (drop 3 blk))]
+    (cond
+      ;; 1. For an empty `vector.mask`, create a default terminator.
+      (or (nil? blk) (empty? ops)) (c/ensure-region-terminator region (implicit-yield [] []))
+      ;; 2. For a non-empty `vector.mask` with an explicit terminator, do nothing.
+      (= "vector.yield" (op-form-name (last ops))) region
+      ;; 3. Create default terminator if the number of masked operations is not one. This case will trigger a
+      ;; verification failure.
+      (not= 1 (count ops)) (c/ensure-region-terminator region (implicit-yield [] []))
+      ;; Create a terminator that yields the results from the masked operation.
+      :else (let [masked (first ops)]
+              (apply list 'region (concat blk [(implicit-yield (c/result-values masked) (c/op-form-result-types masked))])
+                     (drop 2 region))))))
+
+(defn- parse-mask
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskOp::parse
+  [p state]
+  (let [mask (asm/parse-operand p)
+        parse-passthru (boolean (asm/parse-optional-comma p))
+        passthru (when parse-passthru (asm/parse-operand p))
+        mask-region (ensure-terminator (asm/parse-region p []))]
+    (asm/add-region! state mask-region)
+    (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+    (let [mask-type (asm/parse-colon-type p)
+          result-types (vec (or (asm/parse-optional-arrow-type-list p) []))]
+      (asm/add-types! state result-types)
+      (asm/resolve-operand p mask mask-type state)
+      (when parse-passthru
+        (when (empty? result-types)
+          (c/emit-error! p (c/name-loc p) "expects a result if passthru operand is provided"))
+        (asm/resolve-operand p passthru (first result-types) state)))))
+
+(defn- print-mask
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskOp::print
+  [q op]
+  (let [[mask passthru] (asm/op-operands op)
+        single-block (second (first (asm/op-regions op)))
+        ops (when single-block (drop 3 single-block))]
+    (asm/print-string q " ") (asm/print-operand q mask)
+    (when passthru (asm/print-string q ", ") (asm/print-operand q passthru))
+    ;; Print single masked operation and skip terminator.
+    (asm/print-string q " { ")
+    (when (seq ops) (asm/print-custom-or-generic-op q (first ops)))
+    (asm/print-string q " }")
+    (asm/print-optional-attr-dict q (c/get-attrs op) [])
+    (asm/print-string q " : ") (asm/print-type q (first (asm/op-operand-types op)))
+    (when (seq (asm/op-results op))
+      (asm/print-string q " -> ")
+      ;; `<< getResultTypes()`: the types interleaved with commas
+      (let [ts (vec (asm/op-result-types op))]
+        (dotimes [i (count ts)]
+          (when (pos? i) (asm/print-string q ", "))
+          (asm/print-type q (nth ts i)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations
+
+(asm/register-op! "vector.transfer_read" {:parse parse-transfer-read :print print-transfer-read})
+(asm/register-op! "vector.transfer_write" {:parse parse-transfer-write :print print-transfer-write})
+(asm/register-op! "vector.contract" {:parse parse-contract :print print-contract})
+(asm/register-op! "vector.outerproduct" {:parse parse-outerproduct :print print-outerproduct})
+(asm/register-op! "vector.mask" {:parse parse-mask :print print-mask})

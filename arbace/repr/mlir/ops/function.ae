@@ -1,0 +1,226 @@
+(ns arbace.repr.mlir.ops.function
+  "MLIR's function-like operations' syntax (doc/mlir/OPS-E1.md): hand ports of mlir/lib/Interfaces/FunctionImplementation.cpp
+  (function_interface_impl: parseFunctionArgumentList, parseFunctionSignatureWithArguments, parseFunctionOp,
+  printFunctionAttributes, printFunctionOp; the header's printFunctionSignature) and mlir/lib/Interfaces/CallInterfaces.cpp
+  (call_interface_impl: parseTypeAndAttrList, parseFunctionResultList, parseFunctionSignature, printFunctionResultList,
+  printFunctionSignature, addArgAndResultAttrs) at llvmorg-23.1.5, line by line, over the parser and printer API of
+  arbace.repr.mlir.asm (ASM-API.md). func.func, llvm.func and the call operations use them."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; CallInterfaces.cpp
+
+(defn- parse-type-and-attr-list
+  ;; mlir/lib/Interfaces/CallInterfaces.cpp: parseTypeAndAttrList
+  "Each element a type and an optional attribute dictionary: [[types] [dicts]] (a dictionary nil when not written)."
+  [p]
+  (let [types (java.util.ArrayList.) attrs (java.util.ArrayList.)]
+    (asm/parse-comma-separated-list p :none
+                                    (fn []
+                                      (.add types (asm/parse-type p))
+                                      (let [d (asm/parse-optional-attr-dict p)]
+                                        ;; NamedAttrList::getDictionary: always a dictionary, empty when nothing was written
+                                        (.add attrs (c/dict d)))))
+    [(vec types) (vec attrs)]))
+
+(defn parse-function-result-list
+  ;; mlir/lib/Interfaces/CallInterfaces.cpp: call_interface_impl::parseFunctionResultList
+  "The result list after `->`: [result-types result-attrs]."
+  [p]
+  (if-not (asm/parse-optional-lparen p)
+    ;; We already know that there is no `(`, so parse a type. Because there is no `(`, it cannot be a function type.
+    [[(asm/parse-type p)] [nil]]
+    (if (asm/parse-optional-rparen p)
+      [[] []]
+      (let [r (parse-type-and-attr-list p)]
+        (asm/parse-rparen p)
+        r))))
+
+(defn parse-function-signature
+  ;; mlir/lib/Interfaces/CallInterfaces.cpp: call_interface_impl::parseFunctionSignature
+  "`(` types and attributes `)` (`->` results)?: {:arg-types :arg-attrs :result-types :result-attrs}, or nil when
+  `must-parse-empty-result` and no `->` follows (the C++ failure without a message: the caller reports it)."
+  ([p] (parse-function-signature p true))
+  ([p must-parse-empty-result]
+   (asm/parse-lparen p)
+   (let [[ats aas] (if (asm/parse-optional-rparen p)
+                     [[] []]
+                     (let [r (parse-type-and-attr-list p)] (asm/parse-rparen p) r))]
+     (if (asm/parse-optional-arrow p)
+       (let [[rts ras] (parse-function-result-list p)]
+         {:arg-types ats :arg-attrs aas :result-types rts :result-attrs ras})
+       (when-not must-parse-empty-result
+         {:arg-types ats :arg-attrs aas :result-types [] :result-attrs []})))))
+
+(defn- function-type? [t] (c/fn-type? t))
+
+(defn print-function-result-list
+  ;; mlir/lib/Interfaces/CallInterfaces.cpp: printFunctionResultList
+  [q types attrs]
+  (let [needs-parens (or (> (count types) 1) (function-type? (first types))
+                         (and attrs (seq (nth attrs 0))))]
+    (when needs-parens (asm/print-string q "("))
+    (dotimes [i (count types)]
+      (when (pos? i) (asm/print-string q ", "))
+      (asm/print-type q (nth types i))
+      (when attrs (asm/print-optional-attr-dict q (c/sorted-pairs (nth attrs i)) [])))
+    (when needs-parens (asm/print-string q ")"))))
+
+(defn print-function-signature
+  ;; mlir/lib/Interfaces/CallInterfaces.cpp: call_interface_impl::printFunctionSignature
+  "`arg-attrs` and `result-attrs` the ArrayAttrs (vectors of dictionaries) or nil; `body` the region form or nil."
+  ([q arg-types arg-attrs is-variadic result-types result-attrs]
+   (print-function-signature q arg-types arg-attrs is-variadic result-types result-attrs nil true))
+  ([q arg-types arg-attrs is-variadic result-types result-attrs body print-empty-result]
+   (let [is-external (or (nil? body) (c/region-empty? body))]
+     (if (and (not is-external) (not is-variadic) (nil? arg-attrs) (nil? result-attrs) print-empty-result)
+       (asm/print-functional-type q arg-types result-types)
+       (let [args (when-not is-external (c/entry-block-args body))]
+         (asm/print-string q "(")
+         (dotimes [i (count arg-types)]
+           (when (pos? i) (asm/print-string q ", "))
+           (if-not is-external
+             (let [attrs (if arg-attrs (c/sorted-pairs (nth arg-attrs i)) [])]
+               (asm/print-region-argument q (nth args i) attrs false))
+             (do (asm/print-type q (nth arg-types i))
+                 (when arg-attrs (asm/print-optional-attr-dict q (c/sorted-pairs (nth arg-attrs i)) [])))))
+         (when is-variadic
+           (when (seq arg-types) (asm/print-string q ", "))
+           (asm/print-string q "..."))
+         (asm/print-string q ")")
+         (cond (seq result-types) (do (asm/print-string q " -> ") (print-function-result-list q result-types result-attrs))
+               print-empty-result (asm/print-string q " -> ()")))))))
+
+(defn add-arg-and-result-attrs
+  ;; mlir/lib/Interfaces/CallInterfaces.cpp: call_interface_impl::addArgAndResultAttrs (both overloads: an Argument's
+  ;; attributes are its :attrs)
+  "Adds `arg-attrs-name` and `res-attrs-name` (ArrayAttrs of dictionaries) to `state` when any dictionary is non-empty;
+  `arg-attrs` and `result-attrs` hold a dictionary (a map) or nil each."
+  [state arg-attrs result-attrs ^String arg-attrs-name ^String res-attrs-name]
+  (let [non-empty (fn [d] (and d (seq d)))
+        array (fn [ds] (mapv #(or % {}) ds))]
+    (when (some non-empty arg-attrs) (asm/add-attribute! state arg-attrs-name (array arg-attrs)))
+    (when (some non-empty result-attrs) (asm/add-attribute! state res-attrs-name (array result-attrs)))))
+
+(defn argument-attrs
+  "An OpAsmParser::Argument's attribute dictionary (its :attrs, named attributes), nil when it has none."
+  [arg]
+  (when (contains? arg :attrs) (c/dict (:attrs arg))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; FunctionImplementation.cpp
+
+(defn- parse-function-argument-list
+  ;; mlir/lib/Interfaces/FunctionImplementation.cpp: parseFunctionArgumentList
+  "The argument list in parentheses: [arguments is-variadic]; each argument an Argument map ({:ssa :type :attrs :loc},
+  :ssa absent when the list is a type list)."
+  [p allow-variadic]
+  (let [arguments (java.util.ArrayList.)
+        variadic (volatile! false)]
+    (asm/parse-comma-separated-list
+     p :paren
+     (fn []
+       ;; Ellipsis must be at end of the list.
+       (when @variadic
+         (c/emit-error! p (c/current-location p) "variadic arguments must be in the end of the argument list"))
+       (if (and allow-variadic (asm/parse-optional-ellipsis p))
+         (vreset! variadic true)
+         (let [loc (c/current-location p)
+               present (asm/parse-optional-argument p true true)
+               last-named (fn [] (contains? (.get arguments (dec (.size arguments))) :ssa))]
+           (if present
+             (do
+               ;; Reject this if the preceding argument was missing a name.
+               (when (and (pos? (.size arguments)) (not (last-named)))
+                 (c/emit-error! p loc "expected type instead of SSA identifier"))
+               (.add arguments present))
+             (do
+               ;; Otherwise we just have a type list without SSA names. Reject this if the preceding argument had a name.
+               (when (and (pos? (.size arguments)) (last-named))
+                 (c/emit-error! p loc "expected SSA identifier"))
+               (let [t (asm/parse-type p)
+                     attrs (asm/parse-optional-attr-dict p)
+                     sloc (asm/parse-optional-location-specifier p)]
+                 (.add arguments (cond-> {:type t :attrs (vec attrs) :ssa-loc loc}
+                                   sloc (assoc :loc sloc))))))))))
+    [(vec arguments) @variadic]))
+
+(defn parse-function-signature-with-arguments
+  ;; mlir/lib/Interfaces/FunctionImplementation.cpp: function_interface_impl::parseFunctionSignatureWithArguments
+  "{:arguments :is-variadic :result-types :result-attrs}."
+  [p allow-variadic]
+  (let [[args variadic] (parse-function-argument-list p allow-variadic)]
+    (if (asm/parse-optional-arrow p)
+      (let [[rts ras] (parse-function-result-list p)]
+        {:arguments args :is-variadic variadic :result-types rts :result-attrs ras})
+      {:arguments args :is-variadic variadic :result-types [] :result-attrs []})))
+
+(defn parse-function-op
+  ;; mlir/lib/Interfaces/FunctionImplementation.cpp: function_interface_impl::parseFunctionOp
+  "`func-type-builder` is (f arg-types result-types is-variadic) -> the function type's form, or [nil message] when it
+  cannot be built (FuncTypeBuilder's null type and error message)."
+  [p state allow-variadic ^String type-attr-name func-type-builder ^String arg-attrs-name ^String res-attrs-name]
+  ;; Parse visibility.
+  (when-let [v (asm/parse-optional-keyword p ["public" "private" "nested"])]
+    (asm/add-attribute! state "sym_visibility" v))
+  ;; Parse the name as a symbol.
+  (asm/add-attribute! state "sym_name" (asm/parse-symbol-name p))
+  ;; Parse the function signature.
+  (let [signature-location (c/current-location p)
+        {:keys [arguments is-variadic result-types result-attrs]} (parse-function-signature-with-arguments p allow-variadic)
+        arg-types (mapv :type arguments)
+        type (func-type-builder arg-types result-types is-variadic)]
+    (when (vector? type)
+      (let [msg (second type)]
+        (c/emit-error! p signature-location (str "failed to construct function type" (if (empty? msg) "" ": ") msg))))
+    (asm/add-attribute! state type-attr-name type)
+    ;; If function attributes are present, parse them.
+    (let [attribute-dict-location (c/current-location p)
+          parsed (asm/parse-optional-attr-dict-with-keyword p)]
+      ;; Disallow attributes that are inferred from elsewhere in the attribute dictionary.
+      (doseq [disallowed ["sym_visibility" "sym_name" type-attr-name]]
+        (when (c/pairs-has? parsed disallowed)
+          (c/emit-error! p attribute-dict-location
+                         (str "'" disallowed "' is an inferred attribute and should not be specified in the explicit attribute dictionary"))))
+      (doseq [[k v] parsed] (asm/add-attribute! state (c/attr-name k) v)))
+    ;; Add the attributes to the function arguments.
+    (add-arg-and-result-attrs state (mapv argument-attrs arguments) result-attrs arg-attrs-name res-attrs-name)
+    ;; Parse the optional function body. The printer will not print the body if its empty, so disallow parsing of
+    ;; empty body in the parser.
+    (let [loc (c/current-location p)
+          body (asm/parse-optional-region p arguments false)]
+      (when (and body (c/region-empty? body))
+        (c/emit-error! p loc "expected non-empty function body"))
+      (asm/add-region! state (or body c/empty-region)))))
+
+(defn print-function-attributes
+  ;; mlir/lib/Interfaces/FunctionImplementation.cpp: function_interface_impl::printFunctionAttributes
+  [q op elided]
+  (asm/print-optional-attr-dict-with-keyword q (c/get-attrs op) (into ["sym_name"] elided)))
+
+(defn print-function-signature-of
+  ;; mlir/include/mlir/Interfaces/FunctionImplementation.h: function_interface_impl::printFunctionSignature
+  [q op arg-types is-variadic result-types]
+  (print-function-signature q arg-types (c/get-attr op "arg_attrs") is-variadic result-types (c/get-attr op "res_attrs")
+                            (first (asm/op-regions op)) false))
+
+(defn print-function-op
+  ;; mlir/lib/Interfaces/FunctionImplementation.cpp: function_interface_impl::printFunctionOp
+  "`arg-types` and `result-types`: the function type's (FunctionOpInterface::getArgumentTypes, getResultTypes)."
+  [q op arg-types result-types is-variadic ^String type-attr-name ^String arg-attrs-name ^String res-attrs-name]
+  ;; Print the operation and the function name.
+  (let [func-name (c/get-attr op "sym_name")]
+    (asm/print-string q " ")
+    (when-let [visibility (c/get-attr op "sym_visibility")]
+      (asm/print-string q (str visibility " ")))
+    (asm/print-symbol-name q func-name)
+    (print-function-signature-of q op arg-types is-variadic result-types)
+    (print-function-attributes q op ["sym_visibility" type-attr-name arg-attrs-name res-attrs-name])
+    ;; Print the body if this is not an external function.
+    (let [body (first (asm/op-regions op))]
+      (when-not (c/region-empty? body)
+        (asm/print-string q " ")
+        (asm/print-region q body false true false)))))
