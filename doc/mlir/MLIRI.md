@@ -168,11 +168,21 @@ merge, the printer's and the bytecode's one table): 18 of 18. Beside it the valu
 (11 types) `mliridriver floats TYPE` prints every bit pattern as a double and a set of probes (each value, its neighbours,
 the midpoints and theirs, zeros, the far ranges, infinities and NaNs where the type has them) converted to the type, and
 `floats:TYPE` passes when each line is apfloat's `convert-bits`'s, a NaN against a NaN: 11 of 11. The NaNs' own bits
-are rows of their own (`floats-nan:TYPE`): 4 pass, 7 are the class `:arbace-apfloat-nan` (Arbace's `convert` makes every NaN
-the canonical quiet one with the source's sign, where APFloat keeps the payload and makes the FNUZ NaN positive: the driver
-follows APFloat; L2's unification to take it). Two bugs of the driver's first table the check found: the all-ones overflow
-rule applied at a precision of one (f8E8M0FNU's 2^127 made a NaN), and the finite-only types' NaN and infinity probes
-(APFloat's `llvm_unreachable`: taken out of the probes).
+are rows of their own (`floats-nan:TYPE`): 11 of 11 since N3. Until N3, 7 were the class `:arbace-apfloat-nan`: Arbace's
+`convert` made every NaN the canonical quiet one with the source's sign, where APFloat keeps the payload and makes the FNUZ NaN
+positive. N3 fixed it at the source, `arbace.repr.mlir.apfloat`'s `convert-nan` (IEEEFloat::convert, APFloat.cpp:2450-2560 at
+the pin): the payload shifted by the precisions' difference (`shiftRight` on a narrowing, not from a NaN-only type;
+`tcShiftLeft` on an extension), to a NaN-only type `makeNaN(false, sign)`, from the negative-zero encoding to another
+`makeNaN(false, false)`, x87's integer bit set, a signaling NaN made quiet (`makeQuiet`), the trailing significand masked as
+`convertIEEEFloatToAPInt` does; the class is gone. Its only other caller, `parse-literal`, converts a double read from a
+decimal, never a NaN, so the printer's and the bytecode's results cannot move (§5). The driver's `d` lines are now
+`convertToDouble`'s bits (`toF64Bits`), which `printApFloat` prints too: f8E8M0FNU's NaN, whose significand is the integer
+bit alone (initFromIEEEAPInt sets it, APFloat.cpp:3746-3751), lands on double's integer bit and is cleared by the bit
+layout, so it converts to +Inf's bits at the pin, as both sides now give (the row `floats:f8E8M0FNU` passes on that line
+either way; before, both gave the quiet NaN). The negative control `floats-nan-canonical-rule` (§6) judges the same lines
+with the old rule (`canonical-nan-convert`, kept in mliri for it): 7 types' rows must fail, and do. Two bugs of the driver's
+first table the check found: the all-ones overflow rule applied at a precision of one (f8E8M0FNU's 2^127 made a NaN), and
+the finite-only types' NaN and infinity probes (APFloat's `llvm_unreachable`: taken out of the probes).
 
 The six runs pass: Arith's and Math's `test-apfloat-emulation*.mlir` (`--convert-arith-to-apfloat`,
 `--convert-math-to-apfloat`: the pipeline skipped, the ops run with APFloat's semantics at the program's own level) and
@@ -199,14 +209,38 @@ hand. Controls: `:no-yaml` (a convolution's run without the table must fail), `:
 fail), `:break` on pooling_nhwc_max and quantized_matmul, `:yaml-echo-mutate` (mmt4d's map in the driver's print changed must
 differ).
 
-## 5. Results (2026-12-08, N2: the runtime verification, the floats and the YAML ops, on mlir2-1208 at c70058c23, D2 merged)
+### fma, and the ArmSVE tests at a fixed vscale (N3)
 
-`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 119 files of
+`vector.fma` rounds once, as `math.fma` does since N2: each lane's a*b+c computed exactly and rounded to the element type
+(`fmaExact`: f64's by Go's `math.FMA`, correctly rounded; a narrower type's the exact rational rounded once). Before N3 the
+lanes were float64's FMA rounded again to the type, which is double rounding: mliri's own `test/mlir/mliri-own/fma.mlir`
+holds an f32 case computed by hand where it is wrong (a = 2^-8 (1 + 2^-15), b = 2^-8 (1 - 2^-15), c = 256 + 2^-15: a*b + c =
+256 + 3*2^-16 - 2^-46, once rounded 256 + 2^-15; through float64 the midpoint 256 + 3*2^-16, then a tie to even, 256 +
+2^-14) and an f64 case whose fused result differs from the product rounded first (a = 1 + 2^-30, b = 1 - 2^-30, c = -1:
+-2^-60, not 0). Its negative control `fma-twice` runs it with `--fma-twice` (the old rule) and must fail.
+
+`Integration/Dialect/Linalg/CPU/ArmSVE` (8 files, 13 runs) joins the list. Their runner is `%mcr_aarch64_cmd`, which
+mliri's `runner-substitutions` takes as the pin's mlir/test/Integration/lit.local.cfg makes it (configure_aarch64_mcr_cmd:
+`mlir-runner`, an emulator before it only when the build names one). Their pipelines (`-transform-interpreter` with
+scalable `vector_sizes`, `-arm-sve-legalize-vector-storage`, `-convert-vector-to-llvm="enable-arm-sve"`) are skipped as
+every pipeline is; the programs themselves hold no scalable vector type, only `vector.vscale`, which the driver gives a fixed
+value: 1 at the start (`--vscale N` another; SVE's minimum, 128-bit vectors), changed by `setArmVLBits` as
+ArmRunnerUtils.cpp's setArmVectorLength does at the pin (a power of two from 128 to 2048 bits, else its message and abort;
+vscale = bits / 128): pack-scalable-inner-tile.mlir and pack-unpack-scalable-inner-tile.mlir set 256 bits and print tiles
+of 2 x 8 rows. The negative control `break-vscale` breaks `vector.vscale` on the first and must fail. Two driver bugs the
+files found: `linalg.reduce`, `linalg.map`, `linalg.transpose` and `linalg.broadcast` carry no operandSegmentSizes (reduce
+is SameVariadicOperandSize; the others have one init), and the driver took all their operands as inputs (reduce_1d's and
+reduce_2d's crash); now `unsegmented` splits them after LinalgStructuredOps.td. 12 of the 13 runs pass; 1d-depthwise-conv.mlir
+reads a tensor.empty's undefined contents (the class `:undefined-contents`, by design, §5).
+
+## 5. Results (2026-12-08, N3: the NaN rules, vector.fma, Linalg/CPU/ArmSVE, on mlir2-1208 at 6e7641191)
+
+`bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 128 files of
 `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU, Linalg/CPU,
-Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; mliri's own yaml-ops.mlir), 118 read by repr/mlir, 162
-runs, **160 pass**, 2 fail, every non-pass in a class; the :beside check 118 of 118 (its walks too); beside it 34 of 41: the
-Linalg YAML table 1 of 1, the float semantics 18 of 18, values 11 of 11, NaN bits 4 of 11 (the other 7 in
-`:arbace-apfloat-nan`). By family (runs passing / runs; files unread):
+Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU: 118; Linalg/CPU/ArmSVE: 8; mliri's own yaml-ops.mlir and
+fma.mlir), 127 read by repr/mlir, 176 runs, **173 pass**, 3 fail, every non-pass in a class (all three by design); the :beside
+check 127 of 127 (its walks too); beside it 41 of 41: the Linalg YAML table 1 of 1, the float semantics 18 of 18, values 11 of
+11, NaN bits 11 of 11. By family (runs passing / runs; files unread):
 
 | family | runs | unread files |
 |---|---|---|
@@ -215,33 +249,45 @@ Linalg YAML table 1 of 1, the float semantics 18 of 18, values 11 of 11, NaN bit
 | ControlFlow | 1 / 1 | 0 |
 | LLVMIR/CPU | 3 / 3 | 0 |
 | Linalg/CPU | 29 / 30 | 0 |
+| Linalg/CPU/ArmSVE | 12 / 13 | 0 |
 | Math/CPU | 5 / 5 | 0 |
 | MemRef | 20 / 20 | 0 |
 | Standard/CPU | 3 / 3 | 0 |
 | Tensor | 8 / 8 | 0 |
 | Tosa/CPU | 0 / 0 | 1 |
 | Vector/CPU | 59 / 59 | 0 |
-| mliri-own | 1 / 1 | 0 |
+| mliri-own | 2 / 2 | 0 |
 
 History: at the foundation's base (7d6e45986) 98 files were read and 100 of 134 runs passed; with the integration head f841552a7
 merged (E1b's transform ops, E1's alias fix, E2's linalg regions: 17 more files read) and the convolutions, mmt4d, pack and unpack,
 124 of 159 (track N); with the runtime verification (§4), 151 of 159; with the floats (§4), 157 of 159; with the YAML ops'
 table (§4) the same, and mliri's own test of them, 158 of 160; with D2's merge (vector.shuffle's inferReturnTypes: shuffle.mlir
 and 0-d-vectors.mlir read) and the 0-d masks (`vector.constant_mask [0]` and `vector.create_mask` of 0 on `vector<i1>`: the
-element is the one size's, 0 or 1; mliri gave 1), 160 of 162 (N2).
+element is the one size's, 0 or 1; mliri gave 1), 160 of 162 (N2). N3 on 6e7641191: Arbace's APFloat NaN rules fixed at the
+source (§4, the floats; the class `:arbace-apfloat-nan` gone, 41 of 41 beside), vector.fma rounded once and mliri's own fma.mlir,
+Linalg/CPU/ArmSVE (§4: 12 of 13, reduce's operand split fixed): 173 of 176. The rows that changed: the 7 `floats-nan:` rows
+fail to pass; 13 ArmSVE runs, 8 ArmSVE files and fma.mlir's run and file new; the two FileCheck reasons that named the host's
+source path now name the file under mlir/test (`unhost`). `bin/repr-mlir bytecode check`, `bytecode check core-tier`,
+`print-check` and `attrs` print the same bytes with and without N3's change to `arbace.repr.mlir.apfloat` (run both ways on
+6e7641191; their differences from their records, D2's ODS properties among them, are the merge's, not N3's): `convert-nan` is
+reached only through `convert-bits` of a NaN, and `parse-literal`, its one caller outside mliri, converts a double read from a
+decimal, never a NaN.
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
 | class | kind | rows |
 |---|---|---|
-| `:arbace-apfloat-nan` | deferred (Arbace's side) | 7 floats-nan rows of the :beside check |
 | `:unread-custom` | deferred | 3 files |
 | `:pipeline-representation` | by design | 1 run |
 | `:transform-not-preserving` | by design | 1 run |
+| `:undefined-contents` | by design | 1 run |
 | `:unread-error` | deferred | none (kept for the reader's regressions) |
 
 `:transform-not-preserving`: test-matmul-masked-vec.mlir's transform script vectorizes an 8x4 matmul with vector sizes [4, 4, 2], so
 the transformed program computes four rows and the CHECK lines expect zeros in the other four; the program itself computes eight.
+`:undefined-contents`: ArmSVE/1d-depthwise-conv.mlir casts `%input_init`, a tensor.empty, into the convolution's input, not
+`%input`, the linalg.fill of 5 into it; at the program's level the convolution reads undefined contents (mliri's tensor.empty
+holds zeros), and one-shot-bufferize writes the fill in place into tensor.empty's buffer, so the compiled program reads 5s.
 
 ## 6. The negative controls
 
@@ -253,8 +299,11 @@ vector.transfer_read, scf.for, linalg.conv_2d_nhwc_hwcf, linalg.mmt4d, linalg.pa
 program), `:beside-mutate` (the driver's print with one token changed must read to other forms); since N2 the runtime verification's
 `:no-rv`, `:rv-mutate` and `:walk-mutate` (§4), and the floats' `:semantics-mutate` (the driver's table with one field of a
 type changed must differ from Arbace's: f8E4M3FN's maximum exponent, f8E5M2FNUZ's NaN encoding, f4E2M1FN's non-finite
-behaviour) and `:floats-mutate` (a decoded pattern changed must differ), and the YAML ops' (§4). 36 controls, all as they must
-be.
+behaviour) and `:floats-mutate` (a decoded pattern changed must differ), and the YAML ops' (§4); since N3 `:floats-nan-rule`
+(`floats-nan-canonical-rule`: the floats-nan rows judged with the canonical-NaN rule Arbace's APFloat port had before N3 must
+fail: 7 types' do) and `:driver-flags` (`fma-twice`: mliri's own fma.mlir run with `--fma-twice`, fma rounded through float64
+as before N3, must fail: its f32 lane is 256 + 2^-14, not 256 + 2^-15) and the `:break` of `vector.vscale` on
+pack-scalable-inner-tile.mlir (`break-vscale`). 39 controls, all as they must be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -264,7 +313,10 @@ operand is a memref): the rule for such ops above came from it.
 - Out-of-range shifts, `fptosi`/`fptoui` out of range and the like are poison in MLIR; mliri gives a fixed value (the
   mathematical shift; saturation; NaN to 0). A program whose output depends on poison has no defined output.
 - `vector.contract` and `vector.fma`-free contractions multiply then add, each rounded (no fused multiply-add: the JIT may fuse
-  `llvm.fmuladd` on a host with FMA).
+  `llvm.fmuladd` on a host with FMA). `vector.fma` and `math.fma` are fused (rounded once) for every type since N3, as an
+  aarch64 or x86-64-with-FMA host runs `llvm.intr.fmuladd` and `llvm.intr.fma`; a host without FMA unfuses `fmuladd`.
+- `vector.vscale` is 1 unless the program calls `setArmVLBits` (§4); a program whose output depends on the vector length
+  prints SVE's minimum's.
 - The f32 math functions without an f32 port in libm are computed in f64 and rounded once.
 - `base@` addresses are mliri's own.
 - `arith.fptosi`/`fptoui` of any float type truncate toward zero (the op's semantics); `--convert-arith-to-apfloat`'s
@@ -277,5 +329,5 @@ operand is a memref): the rule for such ops above came from it.
 
 The next burst starts from: tosa's
 reader (ML4: Tosa/CPU's test-maxpool-dynamic.mlir at tosa.max_pool2d, P's; vector.shuffle's landed with D2); ComplexToStandard's formulas for the other complex ops; the
-Integration subdirectories (Linalg/CPU/ArmSVE and Vector/CPU/ArmSVE, AMX, X86: scalable vectors and target intrinsics, their
-runner `%mcr_aarch64_cmd`), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.
+Integration subdirectories (Vector/CPU/ArmSVE and ArmSME, AMX, X86: scalable vector types in the programs themselves and
+target intrinsics; Linalg/CPU/ArmSVE runs since N3), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.

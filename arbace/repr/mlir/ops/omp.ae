@@ -1,7 +1,8 @@
 (ns arbace.repr.mlir.ops.omp
   "omp's custom syntax (doc/mlir/OPS-E1.md, E1b): hand ports of mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp at
   llvmorg-23.1.5: LoopNestOp's and CanonicalLoopOp's parse, print and verify, UnrollHeuristicOp's and UnrollPartialOp's
-  parse and print, and the custom directives of the OpenMP
+  parse and print, NewCliOp's getAsmResultNames and CanonicalLoopOp's getAsmBlockArgumentNames (with decodeCli and
+  generateLoopNestingName), and the custom directives of the OpenMP
   clauses' declarative formats (the allocate, linear, aligned, schedule, order, grainsize, num_tasks, heap allocation,
   dyn_groupprivate, copyprivate, depend, affinity, hint and map clauses, the clause attributes, the block argument clauses
   of the regions (parseBlockArgRegion's family) and omp.iterator's header), each with its printer.
@@ -13,7 +14,9 @@
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.ops.build :as b]
-            [arbace.repr.mlir.ops.common :as c]))
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.names :as names])
+  (:import [java.util ArrayList IdentityHashMap]))
 
 (set! *warn-on-reflection* true)
 
@@ -873,13 +876,173 @@
   (asm/print-optional-attr-dict q (c/get-attrs op)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; the name hooks (OpAsmOpInterface): omp.canonical_loop's induction variable, omp.new_cli's value (since E1c). They see
+;; the op's parents and the value's uses through the canonical printer's tables (names/*parent-of*, names/*uses-of*).
+
+(defn- form-op-name ^String [o] (let [n (nth o 2)] (if (symbol? n) (name n) (str n))))
+
+(defn- rpo-blocks
+  ;; llvm::ReversePostOrderTraversal<Block *> from the region's front block: the blocks a depth-first walk of the
+  ;; terminators' successors (in their order) reaches, in reverse post order
+  [region]
+  (let [blocks (vec (rest region))
+        by-name (into {} (keep (fn [blk] (when (some? (second blk)) [(second blk) blk])) blocks))
+        seen (IdentityHashMap.)
+        post (ArrayList.)]
+    (letfn [(dfs [blk]
+              (.put seen blk true)
+              (let [t (last (drop 3 blk))]
+                (when (and (seq? t) (= 'op (first t)))
+                  (doseq [sname (asm/op-successors t)
+                          :let [sb (get by-name (if (seq? sname) (first sname) sname))]
+                          :when (and sb (not (.containsKey seen sb)))]
+                    (dfs sb))))
+              (.add post blk))]
+      (when (seq blocks) (dfs (first blocks)))
+      (reverse (vec post)))))
+
+(defn- container-position
+  ;; generateLoopNestingName's walk of the op's region: [sequentialIdx isOnlyContainerOp], the ops with regions before it in
+  ;; reverse post order, and whether it is the region's only one (the scan stops at a second)
+  [region o]
+  (let [idx (long-array 1) found (boolean-array 1) seq-idx (long-array [-1]) only (boolean-array [true])]
+    (doseq [blk (rpo-blocks region)]
+      (loop [ops (drop 3 blk)]
+        (when-let [x (first ops)]
+          (when (and (identical? x o) (not (aget found 0)))
+            (aset seq-idx 0 (aget idx 0))
+            (aset found 0 true))
+          (when (seq (asm/op-regions x))
+            (aset idx 0 (inc (aget idx 0)))
+            (when (> (aget idx 0) 1) (aset only 0 false)))
+          (when-not (and (aget found 0) (not (aget only 0)))
+            (recur (rest ops))))))
+    [(aget seq-idx 0) (aget only 0)]))
+
+(defn- loop-op? [o] (= "omp.canonical_loop" (form-op-name o)))
+
+(defn generate-loop-nesting-name
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: generateLoopNestingName. The components, inner to outer, alternate an
+  ;; op in a region ({:arg? false}) and the region argument of the region's parent ({:arg? true}).
+  ^String [^String prefix op]
+  (let [comps (loop [o op comps []]
+                (if-let [[parent ri] (names/*parent-of* o)]
+                  (let [region (nth (asm/op-regions parent) ri)
+                        [seq-idx only?] (container-position region o)
+                        comps (conj comps {:arg? false :unique only? :op o :idx seq-idx :skip false})
+                        isolated (asm/op-has-trait? (form-op-name parent) "::mlir::OpTrait::IsIsolatedFromAbove")]
+                    (if isolated
+                      (conj comps {:arg? true :unique true :op parent :idx 0 :skip false})
+                      (let [multi (> (count (asm/op-regions parent)) 1)]
+                        (recur parent (conj comps {:arg? true :unique (not multi) :op parent :idx (if multi ri 0) :skip false})))))
+                  comps))
+        n (count comps)
+        skip-if (fn [c v] (assoc c :skip (or (:skip c) (boolean v))))
+        ;; Determine whether a region-argument component is not needed
+        comps (mapv #(skip-if % (and (:arg? %) (:unique %))) comps)
+        ;; Find runs of nested loops and determine each loop's depth in the loop nest
+        comps (loop [i (dec n) nsl 0 comps comps]
+                (if (neg? i)
+                  comps
+                  (let [c (nth comps i)]
+                    (cond
+                      (:skip c) (recur (dec i) nsl comps)
+                      (:arg? c) (recur (dec i) 0 comps)
+                      :else (let [nsl (if (:unique c) nsl 0)]
+                              (recur (dec i) (if (loop-op? (:op c)) (inc nsl) nsl) (assoc-in comps [i :depth] nsl)))))))
+        ;; In loop nests, skip all but the innermost loop that contains the depth number
+        comps (loop [i 0 nest? false comps comps]
+                (if (>= i n)
+                  comps
+                  (let [c (nth comps i)]
+                    (cond
+                      (or (:skip c) (:arg? c)) (recur (inc i) nest? comps)
+                      (and (not nest?) (>= (long (:depth c)) 1)) (recur (inc i) true comps)
+                      nest? (recur (inc i) (if (zero? (long (:depth c))) false true) (assoc comps i (skip-if c (:unique c))))
+                      :else (recur (inc i) nest? comps)))))
+        ;; Skip non-loop unambiguous regions
+        comps (mapv #(skip-if % (and (not (:arg? %)) (:unique %) (not (loop-op? (:op %))))) comps)
+        ;; Components can be skipped if they are already disambiguated by their parent
+        comps (loop [i (dec n) new-region true comps comps]
+                (if (neg? i)
+                  comps
+                  (let [c (skip-if (nth comps i) (and new-region (:unique (nth comps i))))
+                        new-region (if (:skip c) new-region true)
+                        new-region (if (and (not (:arg? c)) (:op c)) false new-region)]
+                    (recur (dec i) new-region (assoc comps i c)))))]
+    ;; Compile the nesting name string
+    (apply str prefix
+           (for [c (rseq comps) :when (not (:skip c))]
+             (cond (:arg? c) (str "_r" (:idx c))
+                   (>= (long (:depth c)) 1) (str "_d" (:depth c))
+                   :else (str "_s" (:idx c)))))))
+
+(defn- segment-range
+  ;; getODSOperandIndexAndLength under AttrSizedOperandSegments: group `g`'s [start length]
+  [o ^long g]
+  (let [seg (asm/op-attr o "operandSegmentSizes")
+        sizes (if (and (seq? seg) (= 'array (first seg))) (vec (nth seg 2)) [])]
+    [(reduce + 0 (map long (take g sizes))) (long (nth sizes g 0))]))
+
+(defn- generatees-range
+  ;; LoopTransformationInterface::getGenerateesODSOperandIndexAndLength of each loop transformation
+  [o]
+  (case (form-op-name o)
+    "omp.canonical_loop" [1 (max 0 (dec (count (asm/op-operands o))))]
+    ("omp.tile" "omp.fuse") (segment-range o 0)
+    [0 0]))
+
+(defn- applyees-range
+  ;; LoopTransformationInterface::getApplyeesODSOperandIndexAndLength of each loop transformation
+  [o]
+  (case (form-op-name o)
+    ("omp.unroll_heuristic" "omp.unroll_partial") [0 1]
+    ("omp.tile" "omp.fuse") (segment-range o 1)
+    [0 0]))
+
+(defn- in-range? [[^long start ^long len] ^long opnum] (and (<= start opnum) (< opnum (+ start len))))
+
+(defn- new-cli-names
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: NewCliOp::getAsmResultNames (the generator by decodeCli: the use
+  ;; whose owner takes the CLI as a generatee)
+  [op]
+  (let [gen (first (filter (fn [[owner opnum]] (in-range? (generatees-range owner) opnum)) (names/*uses-of* op 0)))
+        cli-name (if-let [[owner opnum] gen]
+                   (case (form-op-name owner)
+                     "omp.canonical_loop" (generate-loop-nesting-name "canonloop" owner)
+                     "omp.fuse" (let [fst (asm/op-attr owner "first")
+                                      fst (if (and (seq? fst) (= 'int (first fst))) (second fst) fst)]
+                                  ;; The position of the first loop to be fused is the same position as the resulting fused loop
+                                  (if (and (some? fst) (not= (long opnum) (long fst))) "canonloop_fuse" "fused"))
+                     "omp.tile" (let [[gfirst gcount] (generatees-range owner)
+                                      first-grid (long gfirst)
+                                      first-intratile (+ first-grid (quot (long gcount) 2))
+                                      end (+ first-grid (long gcount))
+                                      opnum (long opnum)]
+                                  ;; In the OpenMP apply and looprange clauses, indices are 1-based
+                                  (cond (and (<= first-grid opnum) (< opnum first-intratile)) (str "grid" (inc (- opnum first-grid)))
+                                        (and (<= first-intratile opnum) (< opnum end)) (str "intratile" (inc (- opnum first-intratile)))
+                                        :else "cli"))
+                     ;; llvm_unreachable / DefaultUnreachable
+                     "cli")
+                   "cli")]
+    [[0 cli-name]]))
+
+(defn- canonical-loop-block-argument-names
+  ;; mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp: CanonicalLoopOp::getAsmBlockArgumentNames
+  [op _region-index]
+  [[0 (generate-loop-nesting-name "iv" op)]])
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the registrations (omp's directives, looked up as omp.Name first)
 
 (asm/register-op! "omp.loop_nest" {:parse parse-loop-nest :print print-loop-nest :verify (c/with-ods-verify verify-loop-nest)})
 (asm/register-op! "omp.unroll_heuristic" {:parse (partial parse-unroll true) :print print-unroll :verify (c/with-ods-verify nil)})
 (asm/register-op! "omp.unroll_partial" {:parse (partial parse-unroll false) :print print-unroll :verify (c/with-ods-verify nil)})
 (asm/register-op! "omp.canonical_loop" {:parse parse-canonical-loop :print print-canonical-loop
-                                        :verify (c/with-ods-verify verify-canonical-loop)})
+                                        :verify (c/with-ods-verify verify-canonical-loop)
+                                        :asm-block-argument-names canonical-loop-block-argument-names})
+(asm/register-op! "omp.new_cli" {:asm-result-names new-cli-names})
 
 (doseq [[nm d]
         {"AllocateAndAllocator" {:parse parse-allocate-and-allocator :print print-allocate-and-allocator}
