@@ -1,6 +1,7 @@
 # Track M: the diagnostic verifier and the structural verifier (queue 633, ML6)
 
-As built on `mlir2-M-verify` (base `mlir2-1208` at `031e7afc4`, track D's `mlir2-D-asm` merged through `4d9ed0850`). ML6 of
+As built on `mlir2-M-verify` (base `mlir2-1208` at `031e7afc4`, track D's `mlir2-D-asm` merged through `4d9ed0850`, then
+`mlir2-1208` at `235bb4fa0`: D, E1, E2, F, G, H, J and K's work as the coordinator merged it). ML6 of
 doc/mlir/MLIR-SURVEY.md (§4.3, §6.3): MLIR's `-verify-diagnostics` and the verification `mlir-opt` runs after the parse, over
 repr/mlir's forms. Every port cites its source, paths under `mlir/` at the pin, llvmorg-23.1.5 (`llvm-project-23.1.5.src.tar.xz`,
 the pin of `test/mlir/corpora.edn`), and follows it: the same decisions in the same order, MLIR's messages at MLIR's places.
@@ -42,7 +43,8 @@ Two phases over the forms, as mlir-opt runs them:
    (`redefinition of SSA value` with `previously defined here`, `definition of SSA value '%x#N' has type 'T'` with
    `previously used here with type 'U'`), `getReferenceLoc`'s `region entry argument '%x' is already in use`, the blocks'
    forward references (`reference to an undefined block`, sorted), `parseGenericOperation`'s order (the unregistered dialect
-   at the token after the name, `successors in non-terminator` at the `[`, the results defined at their names), then
+   at the token after the name, `successors in non-terminator` at the `[`, the results defined at their names), the operands
+   resolved in their parser's order (DECISION 633-M6), then
    `finalize` (`use of undeclared SSA value name` sorted, the deferred location aliases: `operation location alias was never
    defined`, `expected location, but found 'X'`). The first error ends it.
 2. **The verification** (`lib/IR/Verifier.cpp`'s `OperationVerifier`) of the parse's temporary `builtin.module`:
@@ -93,9 +95,41 @@ The API (for D's canonical text, E2's printer and K's ODS half):
   RESULT REASON CORPUS]` against `test/mlir/diag-results.edn` (`--record` rewrites the run corpora's rows), every non-pass in a
   class of `test/mlir/divergences-diag.edn`, the controls of `test/mlir/controls-diag.edn` failing as they must. A section of
   kind pass-diagnostics or translation that reads and verifies with no diagnostic is `:left` (its diagnostics are its
-  passes', ML7's); a custom op the reader has no port of is `:custom`.
+  passes', ML7's); a custom op the reader has no port of is `:custom`. A section whose expected diagnostics all are the
+  structural verifier's (`v/structural-message?`) and that does not pass fails the check unless its class is marked
+  `:structural true` (`:structural-in-reader`, the three the reader owes). The reader's error is emitted with its notes: Parser.cpp's
+  `Available dialects: ...` after `Dialect `d' not found for custom op`, and a reader's own `:mlir/notes` (`[[AT MSG] ...]`, AT a
+  section offset).
 
-MEASURED
+## Measured (2026-12-08, on the tools' host through the guard, 4 threads; rows in `test/mlir/diag-results.edn`)
+
+The core tier (`test/mlir/corpus-tier.tsv`): `expects`, its 2,723 sections with an expected-* line; `valid`, its 4,707 sections
+of kinds pass, parse-print and execution with none.
+
+| | before the merge (`e7886448b`: `mlir2-1208` 031e7afc4 with D through 4d9ed0850) | with D, E1, E2 and F merged (`mlir2-1208` 235bb4fa0, recorded) |
+|---|---|---|
+| expects: pass / fail / custom / left | 460 / 1,098 / 813 / 352 | 603 / 1,301 / 314 / 505 |
+| the reader's error: sections; its first error matched at its line with its text | 270; 252 (248 pass whole) | 412; 396 |
+| the verifier's diagnostics: sections (resolution, verification, container); all matched | 482 (25, 455, 2); 212 | 535 (30, 503, 2); 230 |
+| no diagnostic where some is expected (the ports' and K's checks) | 1,158 | 1,462 |
+| the sections whose expected diagnostics all are structural; pass | 149; 146 | 169; 166 |
+| valid: pass (no diagnostic) / fail / custom | 2,094 / 0 / 2,613 | 3,910 / 0 / 797 |
+| wall, peak RSS (both corpora, one process) | 276 s, 1.51 GB | 381 s, 1.82 GB |
+
+The three structural sections that do not pass are the reader's to give (class `:structural-in-reader`). The classes of the
+recorded run: 1,111 custom-not-ported, 505 left-to-passes, 793 not-ported, 268 ods-invariants, 199 op-verifier, 39
+reader-diverges, 3 structural-in-reader, 2 verifier-self-test. `bin/repr-mlir diag test`: 51 cases (diag's 18 with MLIR's own
+tests of the handler, verify's 32 and its control), 3.5 s, peak 1.0 GB.
+
+The negative controls (`test/mlir/controls-diag.edn`, each subject passing first, each control failing):
+- `swap-no-terminator`, `swap-dominance`, `swap-dominance-graph`, `swap-valid-invalid`: a section's expected-* lines judged
+  against another section's emitted diagnostics;
+- `drop-terminator`: `Dialect/Arith/canonicalize.mlir#0` with its first block's terminator removed gives `block with no
+  terminator, has %0 = "arith.select"(...)`;
+- `use-before-def`, `use-before-def-2`: `Dialect/Arith/canonicalize.mlir#0` and `#5` with a use moved before its definition give
+  `operand #0 does not dominate this use`;
+- `bin/repr-mlir diag test`'s `verify control-swap` (one case's diagnostics as another's) and diag's own.
+
 
 ## Decisions
 
@@ -135,13 +169,18 @@ The `Same*` traits and the uses compare types by their forms after the aliases a
 in the valid corpus, `Dialect/MemRef/subview.mlir#0`, now known).
 
 
-**DECISION 633-M6 (when a custom op's operands resolve).** The forms do not say when a custom parser called
-`resolveOperands`; the build resolves a custom op's operands before its regions (the parsers of the tier's region ops resolve
-their operands first: `AffineForOp::parse`'s `parseBound`, `scf.for`'s, `linalg`'s `parseCommonStructuredOpParts`), a generic
-op's after its regions and its type, as `parseGenericOperation` does. The difference shows only when an operand names a value
-its own region defines: `region entry argument '%x' is already in use` (custom, `Dialect/Affine/invalid.mlir#44`) against a
-forward reference resolved by the region (generic). Alternative considered: a per-op table of the parsers' order, for a parser
-that resolves after its region (none met in the tier).
+**DECISION 633-M6 (when an op's operands resolve).** The forms do not say when a parser called `resolveOperands`; the build
+follows the parser's kind at the pin (`early-operands`): `parseGenericOperation` and every generated parser (OpFormatGen.cpp:
+1416-1431, the type resolution after every element) resolve after the regions; a hand-written parser (`hasCustomAssemblyFormat`)
+before them (`AffineForOp::parse`'s `parseBound`, `scf.if`, `scf.while`, `scf.forall`, `gpu.launch`, linalg's
+`parseCommonStructuredOpParts`, ...), except the five a survey of `mlir/lib/Dialect` and `test/lib/Dialect` finds resolving after
+`parseRegion`: `scf.for` (SCF.cpp:583-598, "This should be done after parsing the region to catch invalid IR where operands were
+defined inside of the region"), `omp.loop_nest`, `vector.mask`, `test.region_if`, `acc.compute_region`, and `scf.parallel` its bounds
+and steps before, its init values after (SCF.cpp:2879-2925). The order shows only when an operand names a value of its own region:
+`region entry argument '%x' is already in use` (resolved first, `Dialect/Affine/invalid.mlir#44`), `use of undeclared SSA value
+name` (resolved after, the region's scope gone, `Dialect/SCF/invalid.mlir#64`), else a dominance error. The survey reads direct
+calls; a parser that resolves through a helper after its region would be missed (none met). Alternative considered: one order
+for every custom op (first written so, it gave `SCF/invalid.mlir#64` a dominance error in place of MLIR's).
 
 **DECISION 633-M7 (the classes).** A non-pass is classed by the stage that emitted the section's first diagnostic and the
 first expected diagnostic left unproduced (the reason `STAGE: MESSAGE (at L:C) / not produced: TEXT`): `:reader-diverges` the
