@@ -2173,8 +2173,32 @@ covers what.
   `parseNamedValueList(WithVariadicity)` and `parseAttributesOp` with their printers; `mlir/test/lit.cfg.py`'s configuration as
   data; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+- `arbace/repr/mlir/ops/test_syntax.ae`, `pdl.ae`, `smt.ae`, `wasmssa.ae`, `tosa.ae`, `omp_cli.ae`, `amdgpu.ae`,
+  `ml_program.ae`, `sparse_tensor.ae`, `shape.ae`, `async.ae`, `spirv.ae` and `openacc.ae` (`arbace.repr.mlir.ops.test-syntax`,
+  `.pdl`, `.smt`, `.wasmssa`, `.tosa`, `.omp-cli`, `.amdgpu`, `.ml-program`, `.sparse-tensor`, `.shape`, `.async`, `.spirv`,
+  `.openacc`: the C++ custom syntax
+  of ML7's print cell, queue 633 track P, doc/mlir/OPS-P.md), P's additions to `arbace/repr/mlir/asm.ae` (the custom op's
+  results and location: `get-num-results`, `get-result-name`, `set-location!`; the print of a custom op without a printer),
+  `test/mlir/ops_p.ae` and
+  `test/mlir/controls-ops-p.edn`: hand ports of the custom parsers, printers, directives and name hooks of
+  `mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp`, `TestOpDefs.cpp`, `TestFormatUtils.cpp`, `TestDialect.cpp` and `TestOps.td`,
+  `mlir/lib/Dialect/PDL/IR/PDL.cpp`, `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp`, `mlir/lib/Dialect/SMT/IR/SMTOps.cpp`,
+  `mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp`, `mlir/lib/Dialect/Tosa/IR/TosaOps.cpp`,
+  `mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp` (`parseLoopTransformClis`, `parseUniformClause`),
+  `mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp` (its custom directives) and `OpenACCCG.cpp` (`ComputeRegionOp`),
+  `mlir/lib/Dialect/AMDGPU/IR/AMDGPUOps.cpp`
+  (`parseMNKDimensionList`), `mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp` (`parseTypedInitialValue`, `parseTokenOrdering`),
+  `mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp` (`parseLevelRange`, the iterate and coiterate loops),
+  `mlir/lib/Dialect/Shape/IR/Shape.cpp` (`AssumingOp`, `ConstShapeOp`, `ReduceOp`), `mlir/lib/Dialect/Async/IR/Async.cpp`
+  (`ExecuteOp`, `FuncOp`, `parseAwaitResultType`), `mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp`, `ArmGraphOps.cpp`,
+  `SPIRVTosaOps.cpp`, `SPIRVParsingUtils.{h,cpp}` and `SPIRVTypes.cpp` (`CompositeType`), with `mlir/lib/AsmParser/Parser.cpp`'s
+  `parseOptionalInteger`, `mlir/lib/AsmParser/AsmParserImpl.h`'s `parseBase64Bytes` and `llvm/lib/Support/StringRef.cpp`'s
+  `consumeInteger` (the APInt widths) and `APInt.cpp`'s signed print; the enums' cases are the pinned `.td` files' (cited where
+  used); the test texts are Arbace's own and the pinned tests' (each cites its file); all from `llvm-project-23.1.5.src.tar.xz`
+  (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM
+  (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/bytecode.ae`, `bytecode_io.ae`, `bytecode_td.ae`, `bytecode_builtin.ae`, `bytecode_read.ae`,
-  `bytecode_write.ae`, `bytecode_dialects.ae` and `bytecode_llvm.ae` (L2), and `apfloat.ae` (shared with the printer's entry above since queue 633's
+  `bytecode_write.ae`, `bytecode_dialects.ae`, `bytecode_llvm.ae` (L2) and `bytecode_props.ae` (L3), and `apfloat.ae` (shared with the printer's entry above since queue 633's
   L2) (`arbace.repr.mlir.bytecode` and its parts: MLIR's bytecode, ML7, queue 633 track L, doc/mlir/BYTECODE.md),
   `bin/lib/repr-mlir/bytecode.bash`, `test/mlir/controls-bytecode.edn`,
   `test/mlir/divergences-bytecode.edn` and `test/mlir/bytecode-results.edn`: ports of `mlir/include/mlir/Bytecode/Encoding.h`
@@ -2184,13 +2208,17 @@ covers what.
   (`UnregisteredOpModel::populateInherentAttrs`), `mlir/lib/IR/AsmPrinter.cpp` (`printDenseElementsAttrImpl`,
   `printDenseIntElement`, `printDenseArrayAttr`, `printFloatValue`, `FallbackAsmResourceMap`), `mlir/lib/AsmParser/Parser.cpp`
   (`ParsedResourceEntry::getKind`), `mlir/tools/mlir-tblgen/BytecodeDialectGen.cpp` (its reading of the records) and
-  `OpDefinitionsGen.cpp` (`genPropertiesSupportForBytecode`, `populateInherentAttrs`' segment sizes),
+  `OpDefinitionsGen.cpp` (`genPropertiesSupport`'s order, `genPropertiesSupportForBytecode`, `populateInherentAttrs`' segment
+  sizes), the native properties' families of `mlir/include/mlir/IR/Properties.td` and `EnumAttr.td` (`writeToMlirBytecode`,
+  `readFromMlirBytecode`) with `mlir/lib/IR/ODSSupport.cpp`'s conversions (L3),
   `mlir/test/lib/Dialect/Test/TestDialectInterfaces.cpp`, `TestOpDefs.cpp` and `TestDialect.cpp` (the test dialect's bytecode
   interface and versioned properties), `mlir/lib/Dialect/LLVMIR/IR/LLVMDialectBytecode.cpp` (`readOptionalArrayRef`,
   `writeOptionalArrayRef`, `readOptionalInt`, `writeOptionalInt`; L2), `llvm/lib/Support/APFloat.cpp` and `APInt.cpp` (the float semantics, bit patterns,
   `toString`, rounding) and of lit's RUN-line semantics (`llvm/utils/lit`); `mlir/bytecode-builtin.edn` and `mlir/bytecode-llvm.edn`
   are generated from the pinned `mlir/include/mlir/IR/BuiltinDialectBytecode.td` and
-  `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td` (their C++ snippets are the LLVM Project's text); all from
+  `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td`, and `mlir/bytecode-props.edn` (L3) from the op records of
+  `mlir/include/mlir/Dialect/Affine/IR/AffineOps.td`, `LLVMIR/LLVMOps.td`, `Ptr/IR/PtrOps.td` and
+  `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (their C++ snippets are the LLVM Project's text); all from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the
   LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
@@ -2272,6 +2300,27 @@ covers what.
   `test/mlir/verify-ods-results.edn` and `test/mlir/controls-verify-ods.edn` quote the MLIR tests' expected diagnostics and
   ODS's summaries: these two are under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
   `test/mlir/verify_ods_check.ae` is Arbace's own.
+- `arbace/mlir/llvm.ae` and `arbace/mlir/llvm/{ir,writer,tool}.ae` (`arbace.mlir.llvm`, `.ir`, `.writer`, `.tool`, MLIR's crop, ML9,
+  doc/mlir/TRANSLATE.md; queue 633, track Q): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/mlir/corpora.edn`), function for function: `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp` (`translateModuleToLLVMIR`,
+  `prepareLLVMModule`, `getLLVMConstant`, `convertDenseElementsAttr`, `buildSequentialConstant`, the globals, aliases, ifuncs and
+  comdats, `convertFunctionSignatures`, `convertOneFunction`'s attributes, `convertArgAndResultAttrs`, `convertMLIRAttributeToLLVM`,
+  the blocks in dominance order and `connectPHINodes`, `convertDialectAttributes`, `setLoopMetadata`, the branch weights, the
+  ident, command line and dependent libraries' metadata), `TypeToLLVM.cpp`, `LoopAnnotationTranslation.cpp`,
+  `Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp` (the ops whose builder is C++, `convertMetadataAttr`, `convertModuleFlagsOp`,
+  `convertLinkerOptionsOp`, `amendOperationImpl`'s `llvm.mmra`) and the `llvmBuilder`s of `mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td`;
+  `mlir/lib/Tools/mlir-translate/MlirTranslateMain.cpp` and `mlir/lib/Support/ToolUtilities.cpp` (the driver and its split);
+  `llvm/lib/IR/AsmWriter.cpp` (the module's print: `printModule`, `SlotTracker`'s numbering, `writeConstantInternal`,
+  `writeAPFloatInternal`, the attribute groups, the comdats' order), `Attributes.cpp` (`getAsString`, the sort of the attributes,
+  `MemoryEffects`' print), `ConstantFold.cpp` (the folds of the binary operators, casts, compares, `insertvalue` and
+  `extractvalue`), `Constants.cpp` (`ConstantArray::get`, `ConstantStruct::get`, `ConstantVector::get`), `DataLayout.cpp`,
+  `MDBuilder.cpp`, `MemoryModelRelaxationAnnotations.cpp`, `llvm/include/llvm/IR/FixedMetadataKinds.def` (the kinds' order),
+  `llvm/include/llvm/Analysis/TargetFolder.h` and `llvm/include/llvm/IR/IRBuilder.h` (what the builder folds),
+  `llvm/lib/Support/ModRef.cpp` and `llvm/lib/TargetParser/Triple.cpp` (the MSVC environment); no code copied. Its records
+  `test/mlir/translate-results.edn`, `test/mlir/divergences-translate.edn` and `test/mlir/controls-translate.edn` quote the pinned
+  `mlir/test/Target/LLVMIR`'s file names and FileCheck's messages over their CHECK lines: these three are under the Apache License
+  2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/translate_check.ae` and
+  `bin/lib/repr-mlir/translate.bash` are Arbace's own.
 - `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
   `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:
@@ -2311,6 +2360,10 @@ covers what.
 - `test/mlir/mliri-own/` (mliri's own tests, doc/mlir/MLIRI.md §4; queue 633, N2) is Arbace's own; mliri's Linalg YAML table
   (`arbace.mlir.mliri/linalg-yaml-table`) is made at each run from the pinned `LinalgNamedStructuredOps.yaml` (Apache License 2.0
   with the LLVM Exceptions), nothing of it committed.
+- `go/arbace/mliri/runtime.ae`'s setArmVLBits (queue 633, N3) follows `mlir/lib/ExecutionEngine/ArmRunnerUtils.cpp` at the same
+  pin (setArmVectorLength's length check and message), and `arbace/repr/mlir/apfloat.ae`'s `convert-nan` (N3) follows
+  `llvm/lib/Support/APFloat.cpp`'s IEEEFloat::convert, makeQuiet and isSignaling; no code copied. Under the Apache License 2.0
+  with the LLVM Exceptions (section "LLVM (clang)" below).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s

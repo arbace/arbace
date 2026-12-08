@@ -26,6 +26,25 @@
   hook: the op as written."}
   populate-hook (atom nil))
 
+(defonce ^{:doc "OperationName::mightHaveTrait<OpTrait::IsTerminator> for the op `name` (arbace.repr.mlir.asm sets it when it
+  loads): (f name) -> false when a registered op is no terminator; nil: any op might be one."}
+  terminator-hook (atom nil))
+
+(defonce ^{:doc "The checks MLIR's parser makes on an op once it is parsed (the generated parse's verifyInherentAttrs and
+  genParserTypeResolution's type constraints, setPropertiesFromAttribute after Parser.cpp's parseGenericOperation and
+  parseCustomOperation; track K's arbace.mlir.verify-ods ports them): (f st op-form) -> nil, or {:at OFFSET :message MSG}
+  (an error: the read stops there), anything else (a refusal) letting the read go on. nil (the default): none run."}
+  op-parsed-hook (atom nil))
+
+(defn check-parsed!
+  "Runs op-parsed-hook on an op just read: its error is the read's."
+  [st op]
+  (when-let [h @op-parsed-hook]
+    (let [r (h st op)]
+      (when (and (map? r) (string? (:message r)) (number? (:at r)))
+        (l/fail! st (:message r) (long (:at r))))))
+  nil)
+
 (defn name-form
   "An operation's name in the forms: a symbol when it prints bare and reads back as one, else the string."
   [^String n]
@@ -118,11 +137,14 @@
     (let [operands (if (l/is? st :percent) (l/comma-list st nil nil "" #(ssa-use st)) [])
           _ (l/expect! st :rparen "expected ')' to end operand list")
           succ (when (l/is? st :lsquare)
+                 ;; Parser.cpp:1438: at the `[`, before the op's type is read
+                 (when-let [h @terminator-hook] (when-not (h nm) (l/fail! st "successors in non-terminator")))
                  (l/consume! st)
                  (l/comma-list-until st :rsquare
                                      #(do (when-not (l/is? st :caret) (l/wrong-token! st "expected block name"))
                                           (let [n (subs (l/spelling st) 1)] (l/consume! st) (block-name-form n)))
                                      false))
+          prop-at (when (l/is? st :less) (l/tstart st))
           props (when (l/consume-if! st :less)
                   (let [p (b/parse-attr st)] (l/expect! st :greater "expected '>' to close properties") p))
           regions (when (l/consume-if! st :lparen)
@@ -157,15 +179,20 @@
             h @populate-hook
             [props populated] (if (and h (or (nil? props) (map? props))) (h nm props attrs) [props nil])]
         (if rs (l/push-item! st close (l/prev-end st)) (l/push-item! st start (l/prev-end st)))
-        (with-meta
-          (apply list (cond-> ['op (vec results) (name-form nm) operands]
-                        succ (conj :succ succ)
-                        props (conj :props props)
-                        rs (conj :regions rs)
-                        (seq attrs) (conj :attrs attrs)
-                        true (conj :type t)
-                        lc (conj :loc lc)))
-          (cond-> {:mlir/at name-loc} (seq populated) (assoc :mlir/populated populated)))))))
+        (let [op (with-meta
+                   (apply list (cond-> ['op (vec results) (name-form nm) operands]
+                                 succ (conj :succ succ)
+                                 props (conj :props props)
+                                 rs (conj :regions rs)
+                                 (seq attrs) (conj :attrs attrs)
+                                 true (conj :type t)
+                                 lc (conj :loc lc)))
+                   (cond-> {:mlir/at name-loc}
+                     (seq populated) (assoc :mlir/populated populated)
+                     ;; the properties written `<...>` (633-K9: populated ones are not)
+                     prop-at (assoc :mlir/prop-dict prop-at)))]
+          (check-parsed! st op)
+          op)))))
 
 (defn parse-operation
   "OperationParser::parseOperation: the result list, then a generic operation; a custom one throws {:mlir/custom ...}."
