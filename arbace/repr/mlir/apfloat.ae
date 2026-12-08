@@ -60,6 +60,7 @@
 (defn sem-of [t] (or (sems (name t)) (throw (ex-info (str "not a float type: " t) {}))))
 (defn width ^long [t] (long (:bits (sem-of t))))
 (def f64 (sems "f64"))
+(def table "Every builtin float type's semantics by its name (the table mliri's :beside check reads; queue 633, the coordinator at N2's merge)." sems)
 
 (defn- exp-nan ^long [s]
   (if (= :nan-only (:nonfinite s))
@@ -202,6 +203,31 @@
       (round-rational s neg d (.pow TEN (int (- e10))))
       (round-rational s neg (.multiply d (.pow TEN (int e10))) ONE))))
 
+(defn- convert-nan
+  "IEEEFloat::convert of a NaN (llvm/lib/Support/APFloat.cpp:2450-2560 at llvmorg-23.1.5): the payload shifted by the
+  precisions' difference (a narrowing shiftRight, but not from a NanOnly type; an extension tcShiftLeft), then: to a NanOnly
+  type makeNaN(false, sign); from the negative-zero encoding to another makeNaN(false, false); else the payload kept, x87's
+  integer bit set (but for x87's special NaNs converted out of it), a signaling NaN (isSignaling: an IEEE type's NaN with its
+  top trailing bit clear) made quiet (makeQuiet), the bits below the trailing significand's dropped (convertIEEEFloatToAPInt's
+  significand mask). queue 633, N3."
+  ^java.math.BigInteger [from to v]
+  (let [neg (:neg v)
+        ^java.math.BigInteger sig (:sig v)
+        fp (long (:prec from)) tp (long (:prec to))
+        shift (- tp fp)
+        signaling (and (= :ieee (:nonfinite from)) (>= fp 2) (not (.testBit sig (int (- fp 2)))))
+        x86-special (and (:explicit from) (not (:explicit to)) (or (not (.testBit sig 63)) (not (.testBit sig 62))))
+        sig (cond (and (neg? shift) (not= :nan-only (:nonfinite from))) (.shiftRight sig (int (- shift)))
+                  (pos? shift) (.shiftLeft sig (int shift))
+                  :else sig)]
+    (cond
+      (= :nan-only (:nonfinite to)) (nan-bits to neg)
+      (and (= :negative-zero (:nan from)) (not= :negative-zero (:nan to))) (nan-bits to false)
+      :else (let [[tsb _ bias] (layout to) tsb (long tsb)
+                  sig (if (and (:explicit to) (not x86-special)) (.setBit sig (int (dec tp))) sig)
+                  sig (if (and signaling (>= tp 2)) (.setBit sig (int (- tp 2))) sig)]
+              (encode-parts to neg (+ (exp-nan to) (long bias)) (.and sig (.subtract (pow2 tsb) ONE)))))))
+
 (defn convert-bits
   "APFloat::convert of a float's bits from semantics `from` to `to` (rmNearestTiesToEven)."
   ^java.math.BigInteger [from to bits]
@@ -209,7 +235,7 @@
     (case (:cat v)
       :zero (zero-bits to (:neg v))
       :inf (inf-bits to (:neg v))
-      :nan (nan-bits to (:neg v))
+      :nan (convert-nan from to v)
       (let [sh (- (long (:exp v)) (dec (long (:prec from))))
             [n d] (if (neg? sh) [(:sig v) (pow2 (- sh))] [(.shiftLeft ^java.math.BigInteger (:sig v) (int sh)) ONE])]
         (round-rational to (:neg v) n d)))))
