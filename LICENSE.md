@@ -2251,7 +2251,11 @@ covers what.
   `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td`, `mlir/bytecode-quant.edn` (L4) from
   `mlir/include/mlir/Dialect/Quant/IR/QuantDialectBytecode.td`, and `mlir/bytecode-props.edn` (L3) from the op records of
   `mlir/include/mlir/Dialect/Affine/IR/AffineOps.td`, `LLVMIR/LLVMOps.td`, `Ptr/IR/PtrOps.td` and
-  `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (their C++ snippets are the LLVM Project's text); all from
+  `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (their C++ snippets are the LLVM Project's text); since L6 the
+  oracle's bytecode level, `arbace/mlir/oracle_bytecode.ae`, `bin/lib/repr-mlir/oracle-bytecode.bash`, `oracle-run-v2.sh`,
+  `oracle-README-v2.txt`, `test/mlir/controls-oracle-bytecode.edn` and `divergences-oracle-bytecode.edn`
+  (`mlir/lib/Tools/mlir-opt/MlirOptMain.cpp`'s bytecode options and default producer, `BytecodeWriter.cpp`'s rule below
+  version 5, `mlir/lib/Parser/Parser.cpp`'s `parseSourceFile`: the implicit module's location); all from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the
   LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
@@ -2394,6 +2398,73 @@ covers what.
   `llvm/lib/Transforms/Utils/ModuleUtils.cpp` (`appendToGlobalArray`), `llvm/lib/IR/Module.cpp` (`addModuleFlag`,
   `getOrInsertFunction`), `llvm/lib/Analysis/ConstantFolding.cpp`'s `ConstantFoldCastOperand` and `llvm/lib/IR/Instructions.cpp`'s
   `isEliminableCastPair` (in `arbace/mlir/llvm/ir.ae`); no code copied.
+- `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
+  (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
+  `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function, each file citing its sources:
+  `mlir/lib/Target/LLVMIR/ModuleImport.cpp` (`translateLLVMIRToModule`, the data layout, comdats, globals, aliases, ifuncs,
+  constants and constant expressions, the functions, blocks, instructions and their attributes, the metadata: TBAA, alias scopes,
+  access groups, dereferenceable, the module flags, linker options, dependent libraries, ident and command line), `TypeFromLLVM.cpp`,
+  `DataLayoutImporter.cpp`, `LoopAnnotationImporter.cpp`, `ConvertFromLLVMIR.cpp`, `Dialect/LLVMIR/LLVMIRToLLVMTranslation.cpp`
+  (the metadata kinds and their attributes) and the `mlirBuilder`s of `mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td`;
+  `mlir/test/lib/Dialect/Test/TestFromLLVMIRTranslation.cpp` (`-test-import-llvmir`); `mlir/lib/Tools/mlir-translate/` and
+  `mlir/lib/Support/ToolUtilities.cpp` (the driver and its split), `mlir/lib/IR/Diagnostics.cpp` (the diagnostics' printing and the
+  verifier's matching); `llvm/lib/AsmParser/LLParser.cpp` (the module as the parser builds it, the attributes' values, the legacy
+  memory attributes), `llvm/lib/IR/DataLayout.cpp`, `Constants.cpp`, `ConstantFold.cpp`, `Type.cpp` (`getTargetTypeInfo`),
+  `llvm/lib/IR/AsmWriter.cpp` (`SlotTracker`'s metadata numbering, a node's text as `diagMD` prints it) and
+  `llvm/include/llvm/IR/FixedMetadataKinds.def` (the kinds' order); no code copied. Its records `test/mlir/import-results.edn`,
+  `test/mlir/divergences-import.edn` and `test/mlir/controls-import.edn` quote the pinned `mlir/test/Target/LLVMIR/Import`'s file
+  names and FileCheck's messages over their CHECK lines: these three are under the Apache License 2.0 with the LLVM Exceptions
+  (section "LLVM (clang)" below). `test/mlir/import_check.ae` and `bin/lib/repr-mlir/import.bash` are Arbace's own.
+- `arbace/mlir/llvm_import/intrinsics.ae` and `arbace/mlir/llvm_import/intrinsics_gen.ae` (`arbace.mlir.llvm-import.intrinsics` and
+  `.intrinsics-gen`, ML9's import's intrinsics, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function, each file citing its sources:
+  `mlir/lib/Target/LLVMIR/LLVMImportInterface.cpp` (`convertIntrinsic`, `convertUnregisteredIntrinsic`), `ModuleImport.cpp`
+  (`convertIntrinsic`, `convertIntrinsicArguments`, `convertValue`'s `MetadataAsValue`, `convertMetadataToAttr`, `matchIntegerAttr`,
+  `matchFPExceptionBehaviorAttr`, `matchRoundingModeAttr`), `Dialect/LLVMIR/LLVMIRToLLVMTranslation.cpp` and
+  `Dialect/NVVM/LLVMIRToNVVMTranslation.cpp` (`isConvertibleIntrinsic`), `mlir/tools/mlir-tblgen/LLVMIRConversionGen.cpp`
+  (`emitConvertibleIntrinsics`, the mlirBuilders' substitutions), the mlirBuilders of `mlir/include/mlir/Dialect/LLVMIR/LLVMOpBase.td`
+  (`LLVM_IntrOpBase`) and `LLVMIntrinsicOps.td` (`LLVM_ConstrainedIntr`, the matrix, masked and `noalias.scope.decl` ops) with
+  `LLVMEnums.td`'s cases; `llvm/utils/TableGen/Basic/CodeGenIntrinsics.cpp` and `IntrinsicEmitter.cpp` (an intrinsic's properties,
+  `Intrinsic::getAttributes`), `llvm/lib/IR/AutoUpgrade.cpp` (`UpgradeIntrinsicFunction`, `UpgradeCallsToIntrinsic`, the masked
+  intrinsics' upgrade), `llvm/lib/IR/Intrinsics.cpp` (`remangleIntrinsicFunction`), `llvm/lib/IR/IRBuilder.cpp` (`CreateMaskedLoad`,
+  `CreateMaskedStore`, `CreateMaskedGather`, `CreateMaskedScatter`), `llvm/lib/IR/FPEnv.cpp` and `llvm/lib/AsmParser/LLParser.cpp`
+  (`validateEndOfModule`'s declarations of the intrinsics called undeclared, `parseMemoryAttr`); no code copied. The table it
+  generates, `mlir/llvm-import-intrinsics.edn`, made by Arbace's TableGen from `llvm/include/llvm/IR/Intrinsics*.td`,
+  `llvm/include/llvm/CodeGen/ValueTypes.td`, `mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td` and `NVVMOps.td`, holds their
+  names, ops and attributes: it is under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
+  Its NVVM part (ML9's import's third part) also ports `mlir/lib/Target/LLVMIR/Dialect/NVVM/LLVMIRToNVVMTranslation.cpp`
+  (`convertBarrierSyncIntrinsic`), the mlirBuilder of `NVVMOps.td`'s `NVVM_SpecialRangeableRegisterOp` and `llvm/lib/IR/AutoUpgrade.cpp`'s
+  NVVM barriers (`upgradeIntrinsicFunction1`'s case 'n', `upgradeNVVMIntrinsicCall`); no code copied.
+- `arbace/mlir/llvm_import/debug.ae` (`arbace.mlir.llvm-import.debug`, ML9's import's debug info, doc/mlir/IMPORT.md; queue 633,
+  track R): a port of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function
+  for function, citing its sources: `mlir/lib/Target/LLVMIR/DebugImporter.cpp` (every node's `translateImpl`, `translate`,
+  `createRecSelf`, `translateLoc`, `translateFuncLocation`, `translateExpression`, `translateGlobalVariableExpression`),
+  `mlir/include/mlir/Support/CyclicReplacerCache.h` (`lookupOrInit`, `finalizeReplacement`, `wasRepeated`), `ModuleImport.cpp`
+  (`processDebugRecord`, `processDebugRecords`, `processDebugOpArgumentsAndInsertionPt`, `setDebugIntrinsicBuilderInsertionPoint`,
+  `matchLocalVariableAttr`, processInstruction's debug label records), `mlir/lib/IR/Diagnostics.cpp` (`findLocToShow` and the
+  call stack's notes), `llvm/lib/AsmParser/LLParser.cpp` (the specialized nodes' fields and their defaults),
+  `llvm/lib/IR/DebugInfoMetadata.cpp` (`DIExpression::ExprOperand::getSize`, `DIScope::getFilename`, `DISubprogram::toSPFlags`),
+  `llvm/include/llvm/IR/DebugInfoFlags.def` (the flags' values), `llvm/include/llvm/Support/GenericDomTreeConstruction.h`
+  (SemiNCA's preorder, the order of a node's children); with it `insts.ae`, `loops.ae` and `intrinsics.ae` port
+  `LoopAnnotationImporter.cpp`'s `convertStartLoc` and `convertEndLoc` and `llvm/lib/IR/AutoUpgrade.cpp`'s debug intrinsics
+  (`upgradeIntrinsicFunction1`'s case 'd', `upgradeDbgIntrinsicToDbgRecord`); no code copied.
+- `arbace/mlir/runner.ae`, `arbace/mlir/runner/utils.c.ae` and `arbace/mlir/runner/jit.c.ae` (`arbace.mlir.runner`,
+  `c.mlir.runner.utils`, `c.mlir.runner.jit`: Arbace's mlir-runner for a module in the llvm dialect, ML9's runner programs,
+  doc/mlir/RUNNER.md; queue 633, R2): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/mlir/corpora.edn`), function for function, citing their sources: `mlir/lib/ExecutionEngine/JitRunner.cpp` (the options,
+  `parseMLIRInput`, the entry's checks of `compileAndExecuteVoidFunction` and `compileAndExecuteSingleReturnFunction`, the result's
+  print), `mlir/lib/ExecutionEngine/ExecutionEngine.cpp` (`initialize`, the destructors run at its end),
+  `llvm/lib/ExecutionEngine/Orc/LLJIT.cpp` (`GlobalCtorDtorScraper`), `mlir/lib/ExecutionEngine/CRunnerUtils.cpp` (the C ABI
+  functions of mlir_c_runner_utils, as C forms), `llvm/lib/Support/raw_ostream.cpp` and `NativeFormatting.cpp` (`write_double`'s
+  exponent style); no code copied. With it (633-R4) `arbace/mlir/llvm_import/datalayout.ae` and `arbace/mlir/llvm_import.ae` port
+  `llvm/lib/IR/DataLayout.cpp`'s `DataLayout::parse` (`parseLayoutString`, `parseSpecification` and its parsers, their messages),
+  `llvm/lib/AsmParser/LLParser.cpp`'s `parseTargetDefinitions` and `llvm/lib/Support/SourceMgr.cpp`'s `SMDiagnostic::print` (the
+  error's text, source line and caret); no code copied. Its records `test/mlir/runner-results.edn`,
+  `test/mlir/divergences-runner.edn`, `test/mlir/controls-runner.edn` and `test/mlir/runner-files.txt` quote the pinned
+  `mlir/test/mlir-runner`'s file names and FileCheck's messages over their CHECK lines: these four are under the Apache License 2.0
+  with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/runner_check.ae` and `bin/lib/repr-mlir/runner.bash` are
+  Arbace's own.
 - `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
   `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:

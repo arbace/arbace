@@ -219,6 +219,124 @@ the guard `.tmp/mlir2/run.sh`, times from `date -u` (2026-12-08):
 | `bin/repr-mlir ods check` (after the D4 merge; the table unchanged since) | the table the generator's, byte for byte; 4 table controls as they must | 13:54:38Z-13:56:21Z |
 | `bin/repr-mlir bytecode check runs samples bytecode-tests core-tier` | runs 66 of 84 (L4's record 57), samples 27 of 28, bytecode-tests 74 of 74, core tier 6,608 of 6,609 (L4's 6,585 of 6,586); no row from pass to fail, 0 unclassed; 9 run rows fail to pass (versioned_op_with_native_properties.mlir:15 and :27, Builtin/Bytecode/attrs.mlir:1, LLVMIR/debuginfo.mlir:1, LLVMIR/roundtrip.mlir:1, Ptr/ops.mlir:1, SMT/{array, basic, bitvectors}.mlir:1) and 28 new rows pass (the files D4's engine reads now); the controls and checks as they must | 14:24:21Z-14:27:09Z |
 
+## P3 (the coordinator's message of 2026-12-08, after P2's merge at af4e1f11f; on mlir2-1208 e3bde2a86)
+
+### The canonical judge (`bin/repr-mlir oracle judge --canonical`)
+
+G's oracle bundle (doc/mlir/ORACLE.md) records two runs of Homebrew's mlir-opt 23.1.7 a case: `--mlir-print-op-generic` (mode
+`g`, judged by G's `oracle judge`) and the canonical print (mode `c`, `cNNNNN.c.{out,err,rc}`), which was recorded but not judged.
+P3 judges it, in files of its own: the namespace `arbace.mlir.oracle-canonical` (`arbace/mlir/oracle_canonical.ae`) and
+`bin/lib/repr-mlir/oracle-canonical.bash`, which `oracle.bash` sources (one line), dispatches to on `judge --canonical` (one
+line) and calls from `oracle selftest` (two lines: the stub's mode `c`, then the judge). The bundle's owner is L6 (pack,
+`run.sh`, ingest, the manifest; the board, 2026-12-08T14:56:34Z): the judge reads `manifest.tsv` by its header's column names
+(`id`, `case`, `flags`, `expects-errors`) and the results as `cNNNNN.c.*`, so a bundle v2 that adds columns or modes leaves it
+as it is.
+
+- Our print: the case's text read by `arbace.repr.mlir.generic/parse-section` with every dialect registered
+  (`arbace.repr.mlir.dialects`) and printed by `arbace.repr.mlir.asmprinter/print-forms` as mlir-opt prints with no pass and the
+  case's parse flags (`no-implicit-module` the only one that changes the print): the implicit module, SSANameState's names,
+  the aliases, the custom forms.
+- The verdicts, per case: an op in a custom form no port reads, `:not-read` (no verdict); no result, or `timeout`, `:fail`;
+  mlir-opt exits non-zero: both reject `:pass` (the reason names both first errors, `L:C: message`, and a census line counts
+  how many agree at line and column), the section expects errors `:expected-error`, else `:fail` (`mlir-opt rejects, we print
+  it`, or `... our printer fails`); mlir-opt prints: we reject `:fail` (`we reject what mlir-opt prints`), our printer throws
+  `:fail` (`our printer fails on what mlir-opt prints`), else the two prints compared byte for byte, `:pass` or `:fail` with
+  the first differing line (`line N: ours ... | theirs ...`, `(the final newlines alone)` when only they differ).
+- Rows: `test/mlir/oracle-canonical-results.edn` (`--record`; the real record's only), the self-test's in
+  `.tmp/mlir-oracle/selftest/oracle-canonical-results.edn`, labelled SELF-TEST in its header. A plain run compares with the
+  record (a recorded `:pass` that fails now, a case not recorded) and fails on a `:fail` outside the classes.
+- Classes, `test/mlir/divergences-oracle-canonical.edn`: those of the judge's rules (`:oracle-rejects`, `:oracle-timeout`,
+  `:version-23.1.7` empty until the record, `:reader-rejects`, `:printer-fails`). A printed difference is in none: each one the
+  first record shows is unclassed until fixed or classed by a DECISION.
+- Controls, `test/mlir/controls-oracle-canonical.edn`, judged from the same record: 3 `:cross` (a case's print against another
+  case's mlir-opt print), 5 `:token` (the print with one token changed against its own reference: the name of a value without
+  uses, an alias's name, an integer, a keyword, a block label: each what a normalisation would hide), 4 `:same`.
+- The self-test (`bin/repr-mlir oracle selftest`): G's chain (run.sh under busybox with the stub, ingest, synthetic results), the
+  synthetic mode `c` being ML7's own canonical print (`arbace.mlir.oracle-canonical selftest`: a stub mlir-opt returning our
+  print; a case we do not print exits 1), ingested with `--self-test`, then G's judge and the canonical judge with `--record`.
+  `oracle.bash`'s timeout check read `results/c00007.g.rc`, which run.sh does not write (`mlir-oracle-results/`): fixed, it
+  prints `timeout`.
+
+DECISION 633-P7 (a): the canonical judge normalises nothing: our canonical print and mlir-opt's stdout are compared byte for
+byte, both read as Latin-1 (a byte a character, as the reader reads). Each candidate, and why it is not one:
+- SSA value and block names: ML7 prints SSANameState's names (getAsmResultNames, getAsmBlockArgumentNames, getAsmBlockNames,
+  the numbering and the conflicts' `_N`), checked by print-check's CHECK lines; a renaming would hide a wrong name (the
+  `:token` control on `%cast_0`, a value without uses, is exactly what an alpha-renaming hides).
+- The implicit module: printed by ML7 as parseSourceFileForTool makes it (`module-of`), not unwrapped.
+- The final newlines: performActions prints the op, printTopLevelOperation's newline, then `os << '\n'`; ML7 prints the same
+  two (`print-forms`). The judge names a difference in them alone, it does not hide it.
+- Aliases (`#map`, `!tuple`, the dialects' getAlias): AliasInitializer and AliasState are ported, names and order; the
+  `:token` control on `#map` checks the judge sees an alias's name.
+- Locations: mlir-opt prints none without `--mlir-print-debuginfo`, and neither does ML7; nothing to normalise.
+- Float spellings, `dense<...>`, elided resources: ported (printFloatValue, the dense printers); differences are findings.
+- The case file's path: mlir-opt's canonical stdout has none (the location is not printed). It appears only in mlir-opt's
+  diagnostics on stderr, which the judge never compares: the path is taken off for the reason's `L:C: message` alone (the
+  run's, not the print's).
+Options: (a) byte for byte; (b) G's generic judge's normalisations (trailing newlines, unwrap, alpha-renaming), which would
+hide the differences ML7 claims to have ported; (c) a per-class normalisation decided after the record. (a): the printer's
+claims are byte claims (print-check's CHECK lines, ops-test-p's round trips), and a difference the record shows is classed, not
+hidden.
+
+### print-check's last rows
+
+- `cmp` and `llvm-strings` (`arbace.mlir.lit.tools`'s `tool-cmp` and `tool-llvm-strings`, not in lit's default table so no
+  other suite's refusals change; print_check's suite names them): `cmp -s` (the only form the corpora use) compares bytes,
+  exit 0, 1, or 2 for a missing file; llvm-strings is `llvm/tools/llvm-strings/llvm-strings.cpp` at the pin (runs of at least
+  `--bytes` isPrint-or-tab characters, `-f`, `-t o|d|x`, `-a` ignored; `--help`, `--version` refused).
+  Dialect/Builtin/Bytecode/builtin_fixed.mlir passes (L's writer's bytes equal `builtin_fixed_0.mlirbc`), and
+  Bytecode/bytecode_producer.mlir. L's bytecode check keeps its own two in its pipeline runner (`bytecode.ae`'s `run-stage`):
+  L may take these instead.
+- `-mlir-print-value-users` (IR/AsmPrinter.cpp: `OperationPrinter::printUsersComment` of an op and of a block argument,
+  `printValueUsers`, `printUserIDs`; `SSANameState::numberValuesInOp`'s `operationIDs` for an op with no result, taken from
+  the value counter; `printOperationID`): `asmprinter`'s `use-lists` builds each value's uses in MLIR's use-list order (a new
+  use at the head; an op's operands become uses when the op is created, after its regions, so in post-order; a block's
+  arguments are defined at its header and an op's results when it is created; a use before the definition is the placeholder's,
+  whose uses `replaceAllUsesWith` moves head first, ending in their own order), and `users-comments` the texts, keyed by the
+  renamed forms; asm.ae's `*op-comment*` (after the op's location, not for an op printed inline) and `*block-comments*` (at a
+  block's start, at its ops' indent) print them. test.custom_result_name's `getAsmResultNames` registered
+  (`TestOpDefs.cpp:654`). IR/print-value-users.mlir passes.
+- IR/properties.mlir: D5's (`custom<...>` with property parameters, `ops/test_props.ae`; the coordinator, 2026-12-08), not P's.
+- The other six, classed (`test/mlir/divergences-print.edn`), DECISION 633-P8 (a): Dialect/IRDL/test-cmath.mlir
+  `:irdl-dynamic` (`--irdl-file` loads IRDL dialects as dynamic dialects with their constraints' verifiers: a loader and a
+  verifier, not a print; reading cmath's ops as unregistered would print the same text and check nothing the option asks),
+  IR/print-unsafe-null-operand.mlir `:unverified-ir` by design (the `<<NULL VALUE>>` is a dropped forward reference's
+  placeholder captured in scf.if's OperationState: a pointer's state, which forms named by text cannot hold),
+  Pass/run-reproducer.mlir `:pass-pipeline` (the reproducer's cse and canonicalize pipeline), mlir-opt/commandline.mlir
+  `:tool-cli` (`--show-dialects` and `--help-hidden`, the tool's interface; the second needs every registered option's help),
+  mlir-rewrite/simple.mlir and Examples/transform-opt/external-decl.mlir `:other-tools`. Options: (a) these classes; (b) accept
+  the flags and print what a parse alone prints (stand-ins that check nothing the options ask); (c) keep them `:options`
+  unargued. Controls (`test/mlir/controls-print.edn`, 24 hold): `:positive-cmp`, `:broken-producer-cmp` and
+  `:broken-producer-llvm-strings` (`-emit-bytecode-producer` ignored: cmp exits 1, llvm-strings has no `MyCustomProducer`),
+  `:broken-use-order` (the uses in the text's order: `// users: %r, %s, %p, %p_0, %q` prints otherwise).
+
+### P3's measure
+
+On mlir2-P-print after merging mlir2-1208 e3bde2a86 (698dd5a50), through the guard, times from `date -u` (2026-12-08):
+
+| check | result | UTC |
+|---|---|---|
+| `oracle pack` (to stage the bundle here) | 7,523 cases, manifest SHA-256 `04b7ca89...` (G's ORACLE.md names `86a81731...`: the manifest moved with the reader's `expects-errors` since; L6's) | 14:56:23-14:56:48 |
+| our canonical print over the bundle | 7,077 of 7,523 printed in 95.6 s (peak RSS 1.6 GB): 412 reader errors (all `expects-errors` sections), 10 custom forms not read, 24 printer exceptions (all `expects-errors`: invalid IR MLIR's verifier rejects) | 14:56:55-14:58:40 |
+| `oracle selftest` (SELF-TEST) | G's judge 7,513 pass, 10 not-read, ok; canonical judge 7,489 pass (412 both reject, all at the same line:col), 24 expected-error, 10 not-read, ok; 12 canonical controls behave (3 cross and 5 token fail, 4 same pass); G's 14 too; 4 min 40 s, peak 1.7 GB | 14:59:50-15:04:30 |
+| the judge's negative test | one token of Dialect/Tensor/ops.mlir#0's `c.out` changed (`tensor.kast`): `was :pass, now :fail`, `_check/same-tensor` fails, unclassed, exit 1 (restored after) | 15:04:54-15:06:09 |
+| `oracle judge --canonical` with no record | exit 3 | 15:06 |
+| print-check `--record` | 177 of 184 pass, 6 refused, 1 fail (IR/properties.mlir, D5's), 0 unclassified; controls 24 of 24; 3 rows pass now (bytecode_producer, builtin_fixed, print-value-users) | 15:15:58-15:17:39 |
+| roundtrip | core tier 8,874 pass, 454 expects-errors, 10 custom-syntax, 2 format-engine, 2 empty-entry-block, 1 custom-directive; samples 10 of 10; exit 1 on the one known row, IR/invalid-custom-print-parse.mlir#5 pass -> expects-errors (P2's, the coordinator's re-record) | 15:17:52-15:21:46 |
+| format-test | 186 ok | 15:21:57-15:22:06 |
+| ops-test-p | 105 ok, 0 failing | 15:22:06-15:22:14 |
+| attrs | equals the record (26,560 symbols), controls hold | 15:22:20-15:22:42 |
+
+After merging mlir2-1208 546ba85e5 (D5, the records after M2 and N6; 546bb3fa5):
+
+| check | result | UTC |
+|---|---|---|
+| roundtrip | exit 0: core tier 8,886 pass, 455 expects-errors, 2 empty-entry-block; core-conversion 782 of 785; samples 10 of 10 | 15:23:36-15:28:29 |
+| print-check `--record` | **178 of 184 pass**, 6 refused, 0 fail, 0 unclassified; controls 24 of 24; IR/properties.mlir passes (D5's) | 15:28:34-15:30:27 |
+| format-test | 218 ok | 15:30:31-15:30:45 |
+| ops-test-p | 105 ok, 0 failing | 15:30:45-15:30:58 |
+| attrs | equals the record (26,560 symbols), controls hold | 15:30:58-15:31:27 |
+| `oracle selftest` (SELF-TEST) | the stub's timeout `timeout`; G's judge 7,523 pass; canonical judge 7,499 pass (413 both reject, all at the same line:col), 24 expected-error, 0 not-read (7,086 printed); the 26 controls of both judges behave; 8 min, peak 1.7 GB | 15:31:31-15:39:30 |
+
 ## Decisions
 
 - DECISION 633-P1 (a): a location the C++ takes from the source position (`getEncodedSourceLoc`: `parseOptionalLoc` without a
@@ -268,15 +386,8 @@ the guard `.tmp/mlir2/run.sh`, times from `date -u` (2026-12-08):
 
 ## What is left
 
-After P2 the 10 non-passes of print-check, by what blocks them:
-
-- IR/properties.mlir (class custom-directive): test.using_property_in_custom's `custom<UsingPropertyInCustom>($prop)` and
-  test.using_property_ref_in_custom's `custom<IntProperty>`/`custom<SumProperty>`: a property passed to a custom directive as
-  its storage (genCustomDirectiveParser) is not in the format engine's directive contract (format.ae refuses it; D's).
-- Tools and options outside print-check's table (9): `cmp` and `llvm-strings` after the writer (L's bytecode check runs them),
-  mlir-rewrite, mlir-transform-opt, and five mlir-opt options (`--irdl-file`, `--mlir-very-unsafe-disable-verifier-on-parsing`,
-  `-mlir-print-value-users`, `--run-reproducer`, `--show-dialects`).
-
-The classes `:format-refusal` and `:bytecode` of `test/mlir/divergences-print.edn` hold no row now; they stay for the refusals
-they describe. The roundtrip's IR/invalid-custom-print-parse.mlir#5 (pass to expects-errors) and its 41 rows that pass now
-are the coordinator's to record in `read-results.edn`; L4's `bytecode-results.edn` likewise (its 9 rows that pass now and 28 new passing rows; no row from pass to fail).
+After P3 and D5's merge, print-check's 6 non-passes (178 of 184 pass), each in an argued class
+(DECISION 633-P8): `:irdl-dynamic` (IRDL's loading and its verifiers, a later item), `:unverified-ir` (by design),
+`:pass-pipeline`, `:tool-cli` and `:other-tools` (outside the parse-and-print set's sense). The canonical judge waits for the
+user's record (`oracle judge --canonical` exits 3 until one is ingested); its first real run classes every printed difference
+or fixes it. L may take `arbace.mlir.lit.tools`' cmp and llvm-strings for its bytecode check's own two.

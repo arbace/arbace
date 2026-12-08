@@ -1,0 +1,388 @@
+(ns arbace.mlir.synth.vector
+  "The synthetic corpus's vector family (doc/mlir/SYNTH.md): splat constants and broadcast, extract, insert, shuffle, transpose,
+  reduction (every integer kind; the float kinds whose result no order changes), fma, outerproduct, contract, maskedload and
+  maskedstore over a memref, gather and scatter, step, and vector.print's n-D and 0-d layouts. Every expectation computed from
+  the ops' definitions (VectorOps.td at llvmorg-23.1.5) with arbace.mlir.synth.num."
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.prog :as p]
+            [arbace.mlir.synth.arith :as a]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def td "VectorOps.td at llvmorg-23.1.5")
+
+(defn- ilits [w xs] (map #(n/int-lit w %) xs))
+(defn- itexts [w xs] (map #(n/int-print w %) xs))
+(defn- flits [t xs] (map #(n/float-lit t %) xs))
+(defn- ftexts [xs] (map n/float-print xs))
+(defn- f [r] (n/fin r))
+
+(defn- prog [name title rules body & [decls run]]
+  {:path (str "vector/" name ".mlir")
+   :text (p/program {:family "vector" :title title :rules rules :body body :decls decls :run (or run :llvm)})})
+
+(defn- broadcast-program []
+  (prog "broadcast" "splat constants and vector.broadcast of scalars and vectors, 0-d to 3-D"
+        [(str td ":379 (broadcast): the source's elements repeated along the new leading dimensions and the dimensions of size 1 stretched")
+         "a splat constant dense<X>: every element X (BuiltinAttributes.td's DenseElementsAttr); vector.splat is not in the pin (VectorOps.td holds no splat op: broadcast of a scalar is its form)"
+         a/print-rule-int a/print-rule-float "a 0-d vector printed as a vector of one element (VectorToSCF.cpp's DecomposePrintOpConversion)"]
+        (concat
+         ["%s0 = arith.constant dense<7> : vector<4xi32>"]
+         (p/label-print "splat i32: " "%s0" "vector<4xi32>" (p/vec-text 4 (repeat 4 "7")))
+         ["%s1 = arith.constant dense<-1.5> : vector<2x3xf32>"]
+         (p/label-print "splat 2x3 f32: " "%s1" "vector<2x3xf32>" (p/vec-text [2 3] (repeat 6 "-1.5")))
+         ["%s2 = arith.constant dense<true> : vector<3xi1>"]
+         (p/label-print "splat i1: " "%s2" "vector<3xi1>" (p/vec-text 3 (repeat 3 "1")))
+         ["%x = arith.constant 2.5 : f64"
+          "%b0 = vector.broadcast %x : f64 to vector<3xf64>"]
+         (p/label-print "broadcast f64 to 3: " "%b0" "vector<3xf64>" (p/vec-text 3 (repeat 3 "2.5")))
+         ["%b1 = vector.broadcast %x : f64 to vector<2x2xf64>"]
+         (p/label-print "broadcast f64 to 2x2: " "%b1" "vector<2x2xf64>" (p/vec-text [2 2] (repeat 4 "2.5")))
+         ["%b2 = vector.broadcast %x : f64 to vector<f64>"]
+         (p/label-print "broadcast f64 to 0-d: " "%b2" "vector<f64>" (p/vec-text [] ["2.5"]))
+         ["%r = arith.constant dense<[1, -2, 3]> : vector<3xi32>"
+          "%b3 = vector.broadcast %r : vector<3xi32> to vector<2x3xi32>"]
+         (p/label-print "broadcast 3 to 2x3: " "%b3" "vector<2x3xi32>" (p/vec-text [2 3] (map str [1 -2 3 1 -2 3])))
+         ["%c = arith.constant dense<[[4], [-5]]> : vector<2x1xi32>"
+          "%b4 = vector.broadcast %c : vector<2x1xi32> to vector<2x3xi32>"]
+         (p/label-print "broadcast 2x1 to 2x3: " "%b4" "vector<2x3xi32>" (p/vec-text [2 3] (map str [4 4 4 -5 -5 -5])))
+         ["%b5 = vector.broadcast %c : vector<2x1xi32> to vector<2x2x3xi32>"]
+         (p/label-print "broadcast 2x1 to 2x2x3: " "%b5" "vector<2x2x3xi32>" (p/vec-text [2 2 3] (map str (concat [4 4 4 -5 -5 -5] [4 4 4 -5 -5 -5]))))
+         ["%k = arith.constant 9 : i8"
+          "%b6 = vector.broadcast %k : i8 to vector<1x2xi8>"]
+         (p/label-print "broadcast i8 to 1x2: " "%b6" "vector<1x2xi8>" (p/vec-text [1 2] ["9" "9"])))))
+
+(defn- extract-insert-program []
+  (let [xs [10 -20 30 -40] ys [[1 2 3] [4 5 6]]]
+    (prog "extract-insert" "vector.extract and vector.insert at static and dynamic positions in range"
+          [(str td ":671 (extract): the element or sub-vector at the position; " td ":867 (insert): the vector with it replaced; a position out of range poison, not generated")
+           a/print-rule-int]
+          (concat
+           [(str "%v = arith.constant " (p/dense 4 xs) " : vector<4xi32>")
+            (str "%m = arith.constant " (p/dense [2 3] (flatten ys)) " : vector<2x3xi32>")
+            "%i1 = arith.constant 1 : index" "%i2 = arith.constant 2 : index"]
+           (apply concat
+                  (for [i (range 4)]
+                    (concat [(str "%e" i " = vector.extract %v[" i "] : i32 from vector<4xi32>")]
+                            (p/label-print (str "extract " i ": ") (str "%e" i) "i32" (str (nth xs i))))))
+           ["%ed = vector.extract %v[%i2] : i32 from vector<4xi32>"]
+           (p/label-print "extract dynamic 2: " "%ed" "i32" "30")
+           ["%row = vector.extract %m[1] : vector<3xi32> from vector<2x3xi32>"]
+           (p/label-print "extract row 1: " "%row" "vector<3xi32>" (p/vec-text 3 (map str (ys 1))))
+           ["%el = vector.extract %m[0, 2] : i32 from vector<2x3xi32>"]
+           (p/label-print "extract 0,2: " "%el" "i32" "3")
+           ["%eld = vector.extract %m[%i1, %i1] : i32 from vector<2x3xi32>"]
+           (p/label-print "extract dynamic 1,1: " "%eld" "i32" "5")
+           ["%s = arith.constant 99 : i32"]
+           (apply concat
+                  (for [i (range 4)]
+                    (concat [(str "%n" i " = vector.insert %s, %v [" i "] : i32 into vector<4xi32>")]
+                            (p/label-print (str "insert at " i ": ") (str "%n" i) "vector<4xi32>"
+                                           (p/vec-text 4 (map str (assoc xs i 99)))))))
+           ["%nd = vector.insert %s, %v [%i1] : i32 into vector<4xi32>"]
+           (p/label-print "insert dynamic at 1: " "%nd" "vector<4xi32>" (p/vec-text 4 (map str (assoc xs 1 99))))
+           ["%nr = arith.constant dense<[7, 8, 9]> : vector<3xi32>"
+            "%nm = vector.insert %nr, %m [0] : vector<3xi32> into vector<2x3xi32>"]
+           (p/label-print "insert row 0: " "%nm" "vector<2x3xi32>" (p/vec-text [2 3] (map str [7 8 9 4 5 6])))
+           ["%ne = vector.insert %s, %m [1, 0] : i32 into vector<2x3xi32>"]
+           (p/label-print "insert at 1,0: " "%ne" "vector<2x3xi32>" (p/vec-text [2 3] (map str [1 2 3 99 5 6])))
+           ["%fv = arith.constant dense<[1.5, -0.0, 0x7F800000]> : vector<3xf32>"
+            "%fe = vector.extract %fv[1] : f32 from vector<3xf32>"]
+           (p/label-print "extract f32 1: " "%fe" "f32" "-0")))))
+
+(defn- shuffle-program []
+  (let [a [1 2 3] b [-4 -5 -6] ab (vec (concat a b))
+        masks [[0 1 2 3 4 5] [5 4 3 2 1 0] [0 3 1 4] [2 2 2] [4]]
+        fa [(f 1/2) (n/zero true)] fb [(n/inf false) (f -3) (n/qnan false)] fab (vec (concat fa fb))]
+    (prog "shuffle" "vector.shuffle of 1-D vectors by masks, and of 2-D vectors by rows"
+          [(str td ":453 (shuffle): the result's elements the operands' concatenation's at the mask's positions; a poison position (-1) not generated")
+           a/print-rule-int a/print-rule-float]
+          (concat
+           [(str "%a = arith.constant " (p/dense 3 a) " : vector<3xi32>") (str "%b = arith.constant " (p/dense 3 b) " : vector<3xi32>")]
+           (apply concat
+                  (for [[i m] (map-indexed vector masks)]
+                    (concat [(str "%s" i " = vector.shuffle %a, %b [" (str/join ", " m) "] : vector<3xi32>, vector<3xi32>")]
+                            (p/label-print (str "shuffle " (str/join "," m) ": ") (str "%s" i) (p/vty (count m) "i32")
+                                           (p/vec-text (count m) (map #(str (ab %)) m))))))
+           [(str "%fa = arith.constant " (p/dense 2 (flits :f32 fa)) " : vector<2xf32>")
+            (str "%fb = arith.constant " (p/dense 3 (flits :f32 fb)) " : vector<3xf32>")
+            "%fs = vector.shuffle %fa, %fb [4, 1, 2, 0, 3] : vector<2xf32>, vector<3xf32>"]
+           (p/label-print "shuffle f32: " "%fs" "vector<5xf32>" (p/vec-text 5 (ftexts (map fab [4 1 2 0 3]))))
+           ["%ra = arith.constant dense<[[1, 2], [3, 4]]> : vector<2x2xi16>"
+            "%rb = arith.constant dense<[[5, 6]]> : vector<1x2xi16>"
+            "%rs = vector.shuffle %ra, %rb [2, 0, 1, 2] : vector<2x2xi16>, vector<1x2xi16>"]
+           (p/label-print "shuffle rows: " "%rs" "vector<4x2xi16>" (p/vec-text [4 2] (map str [5 6 1 2 3 4 5 6])))))))
+
+(defn- transpose-program []
+  (let [xs (vec (range 1 25))
+        at (fn [dims idx] (reduce (fn [acc [d i]] (+ (* acc d) i)) 0 (map vector dims idx)))
+        tr (fn [dims perm]
+             (let [rdims (mapv dims perm)
+                   idxs (reduce (fn [acc d] (for [x acc i (range d)] (conj x i))) [[]] rdims)]
+               (for [ridx idxs]
+                 (let [src (reduce (fn [v [k p]] (assoc v p (ridx k))) (vec (repeat (count dims) 0)) (map-indexed vector perm))]
+                   (xs (at dims src))))))]
+    (prog "transpose" "vector.transpose of 2-D and 3-D vectors by permutations"
+          [(str td ":2799 (transpose): result[i_perm(0), ...] = source[i_0, ...], the result's dimension k the source's perm[k]")
+           a/print-rule-int]
+          (concat
+           [(str "%m = arith.constant " (p/dense [2 3] (take 6 xs)) " : vector<2x3xi32>")
+            "%t = vector.transpose %m, [1, 0] : vector<2x3xi32> to vector<3x2xi32>"]
+           (p/label-print "transpose 2x3: " "%t" "vector<3x2xi32>" (p/vec-text [3 2] (map str (tr [2 3] [1 0]))))
+           [(str "%c = arith.constant " (p/dense [2 3 4] xs) " : vector<2x3x4xi32>")]
+           (apply concat
+                  (for [[i perm] (map-indexed vector [[2 0 1] [1 0 2] [0 2 1] [2 1 0]])
+                        :let [rd (mapv [2 3 4] perm)]]
+                    (concat [(str "%c" i " = vector.transpose %c, [" (str/join ", " perm) "] : vector<2x3x4xi32> to " (p/vty rd "i32"))]
+                            (p/label-print (str "transpose " (str/join "," perm) ": ") (str "%c" i) (p/vty rd "i32")
+                                           (p/vec-text rd (map str (tr [2 3 4] perm)))))))))))
+
+(def int-kinds [:add :mul :and :or :xor :minsi :maxsi :minui :maxui])
+
+(defn- ireduce [w kind xs]
+  (reduce (fn [acc x]
+            (case kind
+              :add (n/s w (+ acc x)) :mul (n/s w (* acc x))
+              (:and :or :xor) (n/int-op ({:and :andi :or :ori :xor :xori} kind) w acc x)
+              (n/int-op kind w acc x)))
+          xs))
+
+(defn- int-reduction-program [w]
+  (let [t (a/ity w)
+        vs [(n/int-edges w) [(n/s w 3) (n/s w -5) (n/s w 7) (n/s w 2)] [(n/smax w) (n/smax w)] [(n/s w -1)]]]
+    (prog (str "reduction-i" w) (str "vector.reduction's integer kinds on i" w ", with and without an accumulator")
+          [(str td ":248 (reduction): the vector reduced by the kind, the accumulator (when given) first; the integer kinds' results the same in any order (add and mul modulo 2^n)")
+           "LangRef.md's llvm.vector.reduce.add, .mul, .and, .or, .xor, .smin, .smax, .umin, .umax" a/print-rule-int]
+          (concat
+           (apply concat
+                  (for [[i xs] (map-indexed vector vs)
+                        :let [nn (count xs) vt (p/vty nn t)]]
+                    (concat
+                     [(str "%v" i " = arith.constant " (p/dense nn (ilits w xs)) " : " vt)]
+                     (apply concat
+                            (for [k int-kinds]
+                              (concat [(str "%r" i (name k) " = vector.reduction <" (name k) ">, %v" i " : " vt " into " t)]
+                                      (p/label-print (str (name k) " " i ": ") (str "%r" i (name k)) t (n/int-print w (ireduce w k xs)))))))))
+           [(str "%acc = " (a/scst w (n/s w 5)))]
+           (apply concat
+                  (for [k int-kinds
+                        :let [xs (nth vs 1) vt (p/vty 4 t)]]
+                    (concat [(str "%ra" (name k) " = vector.reduction <" (name k) ">, %v1, %acc : " vt " into " t)]
+                            (p/label-print (str (name k) " acc 5: ") (str "%ra" (name k)) t (n/int-print w (ireduce w k (cons (n/s w 5) xs)))))))))))
+
+(defn- float-reduction-program [t]
+  (let [vs [[(f 1) (f -3) (f 1/2) (f 2)] [(n/zero false) (n/zero true) (f 1)] [(n/zero true) (n/zero false)] [(f 2) (n/qnan false) (f -1)]
+            [(n/inf true) (f 3) (n/inf false)] [(n/smallest t) (n/fneg (n/smallest t))]]
+        kinds [:minimumf :maximumf :minnumf :maxnumf]
+        exact [[(f 1) (f 2) (f 3) (f -1/2)] [(f 3/2) (f 4) (f -2)]]]
+    (prog (str "reduction-" (name t)) (str "vector.reduction's float kinds on " (name t) ": the min/max kinds, add and mul of exact values")
+          [(str td ":248 (reduction): minimumf and maximumf propagate a NaN and order -0 below +0, minnumf and maxnumf skip a NaN; their results the same in any order (+0 against -0 under minnumf either: {{-?}}0)")
+           "add and mul only of values whose partial sums and products are exact in any order (a reduction's float order is not given: SYNTH.md DECISION 6)"
+           a/print-rule-float]
+          (concat
+           (apply concat
+                  (for [[i xs] (map-indexed vector vs)
+                        :let [nn (count xs) vt (p/vty nn t)]]
+                    (concat
+                     [(str "%v" i " = arith.constant " (p/dense nn (flits t xs)) " : " vt)]
+                     (apply concat
+                            (for [k kinds]
+                              (concat [(str "%r" i (name k) " = vector.reduction <" (name k) ">, %v" i " : " vt " into " (name t))]
+                                      (p/label-print (str (name k) " " i ": ") (str "%r" i (name k)) (name t)
+                                                     (n/float-print (reduce #(n/fmin-op k %1 %2) xs)))))))))
+           (apply concat
+                  (for [[i xs] (map-indexed vector exact)
+                        :let [nn (count xs) vt (p/vty nn t)]]
+                    (concat
+                     [(str "%x" i " = arith.constant " (p/dense nn (flits t xs)) " : " vt)
+                      (str "%xa" i " = vector.reduction <add>, %x" i " : " vt " into " (name t))]
+                     (p/label-print (str "add " i ": ") (str "%xa" i) (name t) (n/float-print (reduce #(n/add t %1 %2) xs)))
+                     [(str "%xm" i " = vector.reduction <mul>, %x" i " : " vt " into " (name t))]
+                     (p/label-print (str "mul " i ": ") (str "%xm" i) (name t) (n/float-print (reduce #(n/mul t %1 %2) xs))))))))))
+
+(defn- fma-program [t]
+  (let [p (long (:prec (n/sem t)))
+        u (/ 1 (n/pow2 (dec p)))
+        cases [[(f (+ 1 u)) (f (- 1 u)) (f -1)] [(f 3) (f 1/3) (f -1)] [(f 2) (f 3) (f 4)] [(n/largest t) (f 2) (n/fneg (n/largest t))]
+               [(n/zero true) (f 1) (n/zero false)] [(f 1) (n/inf false) (n/inf true)] [(n/smallest t) (f 1/2) (n/zero false)]
+               [(f -1/3) (f 3) (f 1)]]
+        cases (vec (for [[x y z] cases] [(n/round t x) (n/round t y) (n/round t z)]))
+        nn (count cases) vt (p/vty nn t)]
+    (prog (str "fma-" (name t)) (str "vector.fma on " (name t) ": a*b+c rounded once")
+          [(str td ":747 (fma); LangRef.md's llvm.fma: the exact a*b+c rounded once (the cases where two roundings differ among them)")
+           a/nan-rule a/print-rule-float]
+          (concat
+           [(str "%a = arith.constant " (p/dense nn (flits t (map first cases))) " : " vt)
+            (str "%b = arith.constant " (p/dense nn (flits t (map second cases))) " : " vt)
+            (str "%c = arith.constant " (p/dense nn (flits t (map #(nth % 2) cases))) " : " vt)
+            (str "%r = vector.fma %a, %b, %c : " vt)]
+           (p/label-print "fma: " "%r" vt (p/vec-text nn (ftexts (for [[x y z] cases] (n/fma t x y z)))))
+           [(str "%m = arith.mulf %a, %b : " vt) (str "%s = arith.addf %m, %c : " vt)]
+           (p/label-print "mulf then addf: " "%s" vt (p/vec-text nn (ftexts (for [[x y z] cases] (n/add t (n/mul t x y) z)))))))))
+
+(defn- outer-program []
+  (let [fa [(f 1/2) (f -3) (n/round :f32 (f 1/3))] fb [(f 2) (f 3) (n/zero true) (f 3)]
+        acc (for [i (range 3) j (range 4)] (n/round :f32 (f (- (* (inc i) 1/10) j))))
+        ia [3 -2 100000] ib [7 -1 0 65536]
+        iacc (for [i (range 3) j (range 4)] (- (* 10 i) j))]
+    (prog "outerproduct" "vector.outerproduct of f32 and i32 vectors, without and with an accumulator, kinds add and maxsi"
+          [(str td ":1110 (outerproduct): result[i][j] = lhs[i] * rhs[j], with an accumulator combined by the kind (add: lowered to llvm.intr.fma for floats, one rounding)")
+           "i32's products and sums modulo 2^32" a/print-rule-int a/print-rule-float]
+          (concat
+           [(str "%fa = arith.constant " (p/dense 3 (flits :f32 fa)) " : vector<3xf32>")
+            (str "%fb = arith.constant " (p/dense 4 (flits :f32 fb)) " : vector<4xf32>")
+            (str "%facc = arith.constant " (p/dense [3 4] (flits :f32 acc)) " : vector<3x4xf32>")
+            "%fo = vector.outerproduct %fa, %fb : vector<3xf32>, vector<4xf32>"]
+           (p/label-print "outer f32: " "%fo" "vector<3x4xf32>" (p/vec-text [3 4] (ftexts (for [x fa y fb] (n/mul :f32 x y)))))
+           ["%foa = vector.outerproduct %fa, %fb, %facc : vector<3xf32>, vector<4xf32>"]
+           (p/label-print "outer f32 acc: " "%foa" "vector<3x4xf32>"
+                          (p/vec-text [3 4] (ftexts (map (fn [[x y] z] (n/fma :f32 x y z)) (for [x fa y fb] [x y]) acc))))
+           [(str "%ia = arith.constant " (p/dense 3 ia) " : vector<3xi32>")
+            (str "%ib = arith.constant " (p/dense 4 ib) " : vector<4xi32>")
+            (str "%iacc = arith.constant " (p/dense [3 4] iacc) " : vector<3x4xi32>")
+            "%io = vector.outerproduct %ia, %ib, %iacc : vector<3xi32>, vector<4xi32>"]
+           (p/label-print "outer i32 acc: " "%io" "vector<3x4xi32>"
+                          (p/vec-text [3 4] (map (fn [[x y] z] (str (n/s 32 (+ (* x y) z)))) (for [x ia y ib] [x y]) iacc)))
+           ["%im = vector.outerproduct %ia, %ib, %iacc {kind = #vector.kind<maxsi>} : vector<3xi32>, vector<4xi32>"]
+           (p/label-print "outer i32 maxsi: " "%im" "vector<3x4xi32>"
+                          (p/vec-text [3 4] (map (fn [[x y] z] (str (max (n/s 32 (* x y)) z))) (for [x ia y ib] [x y]) iacc)))))))
+
+(defn- contract-program []
+  (let [A [[1 2 3] [-4 5 -6]] B [[7 -8] [9 10] [-11 12]] C [[100 200] [300 400]]
+        mm (vec (for [i (range 2) j (range 2)] (+ (get-in C [i j]) (reduce + (for [k (range 3)] (* (get-in A [i k]) (get-in B [k j])))))))
+        u [3 -1 4 1] v [5 9 -2 6] dot (+ 7 (reduce + (map * u v)))
+        big [2147483647 2] big2 [3 2147483647]
+        fa [[1/2 2] [-3 1/4]] fb [[4 -1] [2 8]]
+        fmm (vec (for [i (range 2) j (range 2)] (reduce + (for [k (range 2)] (* (get-in fa [i k]) (get-in fb [k j]))))))]
+    (prog "contract" "vector.contract: a matmul and a dot product of i32 (modulo 2^32), a matmul of exact f32 values"
+          [(str td ":48 (contract): result = acc + the sum over the reduction dimensions of lhs * rhs at the indexing maps; i32's sums modulo 2^32 in any order")
+           "the f32 matmul of values whose products and sums are exact (the order of a contraction's sum is not given: SYNTH.md DECISION 6)"
+           a/print-rule-int a/print-rule-float]
+          (concat
+           [(str "%a = arith.constant " (p/dense [2 3] (flatten A)) " : vector<2x3xi32>")
+            (str "%b = arith.constant " (p/dense [3 2] (flatten B)) " : vector<3x2xi32>")
+            (str "%c = arith.constant " (p/dense [2 2] (flatten C)) " : vector<2x2xi32>")
+            "%mm = vector.contract {indexing_maps = [#mk, #kn, #mn], iterator_types = [\"parallel\", \"parallel\", \"reduction\"], kind = #vector.kind<add>} %a, %b, %c : vector<2x3xi32>, vector<3x2xi32> into vector<2x2xi32>"]
+           (p/label-print "matmul i32: " "%mm" "vector<2x2xi32>" (p/vec-text [2 2] (map str mm)))
+           [(str "%u = arith.constant " (p/dense 4 u) " : vector<4xi32>")
+            (str "%v = arith.constant " (p/dense 4 v) " : vector<4xi32>")
+            "%d0 = arith.constant 7 : i32"
+            "%dot = vector.contract {indexing_maps = [#i, #i, #s], iterator_types = [\"reduction\"], kind = #vector.kind<add>} %u, %v, %d0 : vector<4xi32>, vector<4xi32> into i32"]
+           (p/label-print "dot i32: " "%dot" "i32" (str dot))
+           [(str "%g = arith.constant " (p/dense 2 big) " : vector<2xi32>")
+            (str "%h = arith.constant " (p/dense 2 big2) " : vector<2xi32>")
+            "%z0 = arith.constant 0 : i32"
+            "%wrap = vector.contract {indexing_maps = [#i, #i, #s], iterator_types = [\"reduction\"], kind = #vector.kind<add>} %g, %h, %z0 : vector<2xi32>, vector<2xi32> into i32"]
+           (p/label-print "dot i32 wrapping: " "%wrap" "i32" (str (n/s 32 (reduce + (map * big big2)))))
+           [(str "%fa = arith.constant " (p/dense [2 2] (map #(n/float-lit :f32 (f %)) (flatten fa))) " : vector<2x2xf32>")
+            (str "%fb = arith.constant " (p/dense [2 2] (map #(n/float-lit :f32 (f %)) (flatten fb))) " : vector<2x2xf32>")
+            "%fc = arith.constant dense<0.0> : vector<2x2xf32>"
+            "%fm = vector.contract {indexing_maps = [#mk2, #kn2, #mn2], iterator_types = [\"parallel\", \"parallel\", \"reduction\"], kind = #vector.kind<add>} %fa, %fb, %fc : vector<2x2xf32>, vector<2x2xf32> into vector<2x2xf32>"]
+           (p/label-print "matmul f32: " "%fm" "vector<2x2xf32>" (p/vec-text [2 2] (ftexts (map f fmm)))))
+          ["#mk = affine_map<(m, n, k) -> (m, k)>" "#kn = affine_map<(m, n, k) -> (k, n)>" "#mn = affine_map<(m, n, k) -> (m, n)>"
+           "#mk2 = affine_map<(m, n, k) -> (m, k)>" "#kn2 = affine_map<(m, n, k) -> (k, n)>" "#mn2 = affine_map<(m, n, k) -> (m, n)>"
+           "#i = affine_map<(i) -> (i)>" "#s = affine_map<(i) -> ()>"])))
+
+(defn- masked-program []
+  (let [mem [10 11 12 13 14 15] mask [true false true true false false false false] pass [-1 -2 -3 -4 -5 -6 -7 -8]
+        at2 (fn [i] (when (< (+ 2 i) 6) (mem (+ 2 i))))
+        loaded (for [i (range 8)] (if (nth mask i) (at2 i) (nth pass i)))
+        st [70 71 72 73 74 75 76 77] smask [false true false true false false false false]
+        stored (reduce (fn [m i] (if (nth smask i) (assoc m (+ 1 i) (nth st i)) m)) mem (range 8))
+        b2 (fn [b] (if b "true" "false"))]
+    (prog "masked" "vector.maskedload and vector.maskedstore over a memref<6xi32>, masked-off lanes out of bounds"
+          [(str td ":1903 (maskedload): a set lane the memory's element, a clear lane the pass-through's; a clear lane may be out of bounds, a set one not (not generated)")
+           (str td ":2002 (maskedstore): only the set lanes written")
+           a/print-rule-int]
+          (concat
+           ["%c0 = arith.constant 0 : index" "%c1 = arith.constant 1 : index" "%c2 = arith.constant 2 : index"
+            "%m = memref.alloc() : memref<6xi32>"
+            (str "%init = arith.constant " (p/dense 6 mem) " : vector<6xi32>")
+            "vector.store %init, %m[%c0] : memref<6xi32>, vector<6xi32>"
+            (str "%mask = arith.constant " (p/dense 8 (map b2 mask)) " : vector<8xi1>")
+            (str "%pass = arith.constant " (p/dense 8 pass) " : vector<8xi32>")
+            "%l = vector.maskedload %m[%c2], %mask, %pass : memref<6xi32>, vector<8xi1>, vector<8xi32> into vector<8xi32>"]
+           (p/label-print "maskedload at 2: " "%l" "vector<8xi32>" (p/vec-text 8 (map str loaded)))
+           [(str "%st = arith.constant " (p/dense 8 st) " : vector<8xi32>")
+            (str "%smask = arith.constant " (p/dense 8 (map b2 smask)) " : vector<8xi1>")
+            "vector.maskedstore %m[%c1], %smask, %st : memref<6xi32>, vector<8xi1>, vector<8xi32>"
+            "%back = vector.load %m[%c0] : memref<6xi32>, vector<6xi32>"]
+           (p/label-print "after maskedstore at 1: " "%back" "vector<6xi32>" (p/vec-text 6 (map str stored)))
+           ["%allf = arith.constant dense<false> : vector<8xi1>"
+            "%none = vector.maskedload %m[%c0], %allf, %pass : memref<6xi32>, vector<8xi1>, vector<8xi32> into vector<8xi32>"]
+           (p/label-print "maskedload no lane: " "%none" "vector<8xi32>" (p/vec-text 8 (map str pass)))
+           ["memref.dealloc %m : memref<6xi32>"]))))
+
+(defn- gather-scatter-program []
+  (let [mem (mapv #(n/round :f32 (f (- (/ % 2) 1))) (range 8))
+        idx [6 0 3 2 5 1] mask [true true false true true true] pass (mapv #(f (* -10 (inc %))) (range 6))
+        g (for [i (range 6)] (if (nth mask i) (when (< (+ 1 (idx i)) 8) (mem (+ 1 (idx i)))) (pass i)))
+        sidx [6 2 4 0] smask [true false true true] sval [(f 100) (f 200) (n/inf true) (n/zero true)]
+        sc (reduce (fn [m i] (if (nth smask i) (assoc m (sidx i) (sval i)) m)) mem (range 4))
+        b2 (fn [b] (if b "true" "false"))]
+    (when (some nil? g) (throw (ex-info "synth: gather out of bounds" {})))
+    (prog "gather-scatter" "vector.gather and vector.scatter over a memref<8xf32> by i32 indices and a mask"
+          [(str td ":2086 (gather): a set lane the element at base + offset + index, a clear lane the pass-through's; an out-of-bounds set lane undefined, not generated")
+           (str td ":2196 (scatter): the set lanes written at base + offset + index; duplicate indices undefined, not generated")
+           a/print-rule-float]
+          (concat
+           ["%c0 = arith.constant 0 : index" "%c1 = arith.constant 1 : index"
+            "%m = memref.alloc() : memref<8xf32>"
+            (str "%init = arith.constant " (p/dense 8 (flits :f32 mem)) " : vector<8xf32>")
+            "vector.store %init, %m[%c0] : memref<8xf32>, vector<8xf32>"
+            (str "%idx = arith.constant " (p/dense 6 idx) " : vector<6xi32>")
+            (str "%mask = arith.constant " (p/dense 6 (map b2 mask)) " : vector<6xi1>")
+            (str "%pass = arith.constant " (p/dense 6 (flits :f32 pass)) " : vector<6xf32>")
+            "%g = vector.gather %m[%c0][%idx], %mask, %pass : memref<8xf32>, vector<6xi32>, vector<6xi1>, vector<6xf32> into vector<6xf32>"
+            "%g1 = vector.gather %m[%c1][%idx], %mask, %pass : memref<8xf32>, vector<6xi32>, vector<6xi1>, vector<6xf32> into vector<6xf32>"]
+           (p/label-print "gather at 0: " "%g" "vector<6xf32>"
+                          (p/vec-text 6 (ftexts (for [i (range 6)] (if (nth mask i) (mem (idx i)) (pass i))))))
+           (p/label-print "gather at 1: " "%g1" "vector<6xf32>"
+                          (p/vec-text 6 (ftexts (for [i (range 6)] (if (nth mask i) (mem (+ 1 (idx i))) (pass i))))))
+           [(str "%sidx = arith.constant " (p/dense 4 sidx) " : vector<4xi32>")
+            (str "%smask = arith.constant " (p/dense 4 (map b2 smask)) " : vector<4xi1>")
+            (str "%sval = arith.constant " (p/dense 4 (flits :f32 sval)) " : vector<4xf32>")
+            "vector.scatter %m[%c0][%sidx], %smask, %sval : memref<8xf32>, vector<4xi32>, vector<4xi1>, vector<4xf32>"
+            "%back = vector.load %m[%c0] : memref<8xf32>, vector<8xf32>"]
+           (p/label-print "after scatter: " "%back" "vector<8xf32>" (p/vec-text 8 (ftexts sc)))
+           ["memref.dealloc %m : memref<8xf32>"]))))
+
+(defn- print-program []
+  (prog "print" "vector.print's layouts: 1-D to 4-D, 0-d, one element, i1, i8, index, f16, bf16, f64, vector.step"
+        [(str td ":2855 (print): VectorToSCF.cpp's DecomposePrintOpConversion: `( ` before each dimension's elements, `, ` between, ` )` after, then a newline")
+         "ConvertVectorToLLVM.cpp:1650-1720: the element prints (i1 zero-extended, narrower integers sign-extended to printI64, index printU64, f16 printF16, bf16 printBF16)"
+         (str td ":3044 (step): the vector of 0, 1, 2, ...")]
+        (concat
+         ["%a = arith.constant dense<[[1, -2, 3], [4, 5, -6]]> : vector<2x3xi32>"]
+         (p/label-print "2x3 i32: " "%a" "vector<2x3xi32>" (p/vec-text [2 3] (map str [1 -2 3 4 5 -6])))
+         ["%b = arith.constant dense<[[[1, 2], [3, 4]], [[-1, -2], [-3, -128]]]> : vector<2x2x2xi8>"]
+         (p/label-print "2x2x2 i8: " "%b" "vector<2x2x2xi8>" (p/vec-text [2 2 2] (map str [1 2 3 4 -1 -2 -3 -128])))
+         ["%c = arith.constant dense<1.25> : vector<1x1x1x2xf64>"]
+         (p/label-print "1x1x1x2 f64: " "%c" "vector<1x1x1x2xf64>" (p/vec-text [1 1 1 2] ["1.25" "1.25"]))
+         ["%d = arith.constant dense<3.5> : vector<f32>"]
+         (p/label-print "0-d f32: " "%d" "vector<f32>" (p/vec-text [] ["3.5"]))
+         ["%e = arith.constant dense<[true, false, true]> : vector<3xi1>"]
+         (p/label-print "i1: " "%e" "vector<3xi1>" "( 1, 0, 1 )")
+         ["%g = arith.constant dense<[0, 1, -1]> : vector<3xindex>"]
+         (p/label-print "index: " "%g" "vector<3xindex>" "( 0, 1, 18446744073709551615 )")
+         ["%h = arith.constant dense<[0.5, -65504.0, 0x7C00, 0x0001]> : vector<4xf16>"]
+         (p/label-print "f16: " "%h" "vector<4xf16>" (p/vec-text 4 ["0.5" "-65504" "inf" "5.96046e-08"]))
+         (let [ks [(f 1) (n/round :bf16 (f 300000000000000000000000000000000000000)) (f -1/128)]]
+           (concat
+            [(str "%k = arith.constant " (p/dense 3 (flits :bf16 ks)) " : vector<3xbf16>")]
+            (p/label-print "bf16: " "%k" "vector<3xbf16>" (p/vec-text 3 (ftexts ks)))))
+         ["%s = vector.step : vector<5xindex>"]
+         (p/label-print "step: " "%s" "vector<5xindex>" "( 0, 1, 2, 3, 4 )")
+         ["%one = arith.constant dense<42> : vector<1xi64>"]
+         (p/label-print "one element: " "%one" "vector<1xi64>" "( 42 )")
+         ["%x = arith.constant -7 : i16"]
+         (p/label-print "scalar i16: " "%x" "i16" "-7"))))
+
+(defn programs []
+  (vec (concat
+        [(broadcast-program) (extract-insert-program) (shuffle-program) (transpose-program)]
+        (for [w [8 16 32 64 1]] (int-reduction-program w))
+        (for [t [:f16 :f32 :f64]] (float-reduction-program t))
+        (for [t [:f32 :f64]] (fma-program t))
+        [(outer-program) (contract-program) (masked-program) (gather-scatter-program) (print-program)])))

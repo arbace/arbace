@@ -1,0 +1,109 @@
+(in-ns 'c.mlir.runner.utils) (c/file "c_runner_utils.c" :std :gnu23)
+;; mlir_c_runner_utils for llvmi (queue 633, R2; doc/mlir/RUNNER.md): a port of the C ABI functions of
+;; mlir/lib/ExecutionEngine/CRunnerUtils.cpp at llvmorg-23.1.5 (Apache-2.0 WITH LLVM-exception, LICENSE.md), the library
+;; mlir-runner's -shared-libs=%mlir_c_runner_utils names. Arbace's mlir-runner (arbace.mlir.runner) links this unit with the
+;; module's C, which llvmi's lowering (arbace.llvm.run) makes from the LLVM IR the llvm dialect translates to, into one ci
+;; program: the module's calls of printI64, printNewline, ... resolve here. The parameters are spelled as the lowering spells
+;; an IR type (i64 unsigned long, i32 unsigned, ptr void *), so the two units' declarations agree; each function's body is
+;; the C++ one's. Not ported: rtsrand, rtrand, rtdrand, _mlir_ciface_shuffle and the stdSort family (std::mt19937 and
+;; std::sort, C++'s library). C forms written by hand, printed by repr/c.
+
+(c/var ^:extern ^{:tag (const (* (struct _IO_FILE)))} stdout)
+(c/var ^:extern ^{:tag (const (* (struct _IO_FILE)))} stderr)
+(c/declare fprintf ^int [^{:tag (* (struct _IO_FILE))} f ^{:tag (* (const char))} fmt &])
+(c/declare fputs ^int [^{:tag (* (const char))} s ^{:tag (* (struct _IO_FILE))} f])
+(c/declare fputc ^int [^int c ^{:tag (* (struct _IO_FILE))} f])
+(c/declare malloc ^{:tag (* void)} [^unsigned-long n])
+(c/declare aligned_alloc ^{:tag (* void)} [^unsigned-long al ^unsigned-long n])
+(c/declare free ^void [^{:tag (* void)} p])
+(c/declare memcpy ^{:tag (* void)} [^{:tag (* void)} d ^{:tag (* (const void))} s ^unsigned-long n])
+(c/struct timeval [^long tv_sec ^long tv_usec])
+(c/declare gettimeofday ^int [^{:tag (* (struct timeval))} tv ^{:tag (* void)} tz])
+
+;; UnrankedMemRefType<T> and StridedMemRefType<T, N> (CRunnerUtils.h): {rank, descriptor}; {basePtr, data, offset, sizes[N],
+;; strides[N]}, the strides after the sizes
+(c/struct unranked [^long rank ^{:tag (* void)} descriptor])
+(c/struct strided [^{:tag (* char)} basePtr ^{:tag (* char)} data ^long offset ^{:tag (array long)} sizes])
+
+;; std::isnan(x) && std::signbit(x), on the bits
+(c/defn ^:static neg_nan32 ^int [^float f]
+  (let [(c/var ^unsigned b)]
+    (memcpy (addr b) (addr f) 4)
+    (return (and (> (bit-and b 2147483647) 2139095040) (!= (>> b 31) 0)))))
+
+(c/defn ^:static neg_nan64 ^int [^double d]
+  (let [(c/var ^unsigned-long b)]
+    (memcpy (addr b) (addr d) 8)
+    (return (and (> (bit-and b 9223372036854775807) 9218868437227405312) (!= (>> b 63) 0)))))
+
+(c/defn printI64 ^void [^unsigned-long i] (fprintf stdout "%ld" (conv long i)))
+(c/defn printU64 ^void [^unsigned-long u] (fprintf stdout "%lu" u))
+(c/defn printF32 ^void [^float f]
+  (if (neg_nan32 f)
+    (fprintf stdout "-nan")
+    (fprintf stdout "%g" (conv double f))))
+(c/defn printF64 ^void [^double d]
+  (if (neg_nan64 d)
+    (fprintf stdout "-nan")
+    (fprintf stdout "%lg" d)))
+(c/defn printString ^void [^{:tag (* (const char))} s] (fputs s stdout))
+(c/defn printOpen ^void [void] (fputs "( " stdout))
+(c/defn printClose ^void [void] (fputs " )" stdout))
+(c/defn printComma ^void [void] (fputs ", " stdout))
+(c/defn printNewline ^void [void] (fputc \newline stdout))
+
+;; memrefCopy: the element-by-element copy of a strided memref into another of the same shape (alloca's scratch from malloc)
+(c/defn memrefCopy ^void [^unsigned-long elemSize ^{:tag (* void)} srcArg ^{:tag (* void)} dstArg]
+  (let [^{:tag (* (struct unranked))} src srcArg
+        ^{:tag (* (struct unranked))} dst dstArg
+        ^long size elemSize
+        ^long rank (-> src rank)
+        ^{:tag (* (struct strided))} s (-> src descriptor)
+        ^{:tag (* (struct strided))} d (-> dst descriptor)
+        ^{:tag (* long)} ssizes (-> s sizes)
+        ^{:tag (* long)} sstrides (+ (-> s sizes) rank)
+        ^{:tag (* long)} dsizes (-> d sizes)
+        ^{:tag (* long)} dstrides (+ (-> d sizes) rank)]
+    ;; empty shapes: nothing to copy
+    (for [^long rankp 0] (< rankp rank) (pre-inc! rankp)
+      (when (== (aget ssizes rankp) 0) (return)))
+    (let [^{:tag (* char)} srcPtr (+ (-> s data) (* (-> s offset) size))
+          ^{:tag (* char)} dstPtr (+ (-> d data) (* (-> d offset) size))]
+      (when (== rank 0)
+        (memcpy dstPtr srcPtr size)
+        (return))
+      (let [^{:tag (* long)} indices (malloc (* (sizeof-type long) 3 rank))
+            ^{:tag (* long)} srcStrides (+ indices rank)
+            ^{:tag (* long)} dstStrides (+ indices rank rank)
+            ^long readIndex 0
+            ^long writeIndex 0]
+        (for [^long rankp 0] (< rankp rank) (pre-inc! rankp)
+          (aset indices rankp 0)
+          (aset srcStrides rankp (* (aget sstrides rankp) size))
+          (aset dstStrides rankp (* (aget dstrides rankp) size)))
+        (for [] _ _
+          (memcpy (+ dstPtr writeIndex) (+ srcPtr readIndex) size)
+          (for [^long axis (- rank 1)] (>= axis 0) (pre-dec! axis)
+            (let [^long newIndex (pre-inc! (aget indices axis))]
+              (set! readIndex + (aget srcStrides axis))
+              (set! writeIndex + (aget dstStrides axis))
+              (when (!= (aget ssizes axis) newIndex) (break))
+              (when (== axis 0)
+                (free indices)
+                (return))
+              (aset indices axis 0)
+              (set! readIndex - (* (aget ssizes axis) (aget srcStrides axis)))
+              (set! writeIndex - (* (aget dsizes axis) (aget dstStrides axis))))))))))
+
+(c/defn printFlops ^void [^double flops] (fprintf stderr "%lf GFLOPS\n" (/ flops 1.0E9)))
+
+(c/defn rtclock ^double [void]
+  (let [(c/var ^{:tag (struct timeval)} tp)
+        ^int stat (gettimeofday (addr tp) 0)]
+    (when (!= stat 0) (fprintf stderr "Error returning time from gettimeofday: %d\n" stat))
+    (return (+ (.-tv_sec tp) (* (.-tv_usec tp) 1.0E-6)))))
+
+(c/defn mlirAlloc ^{:tag (* void)} [^unsigned-long size] (return (malloc size)))
+(c/defn mlirAlignedAlloc ^{:tag (* void)} [^unsigned-long alignment ^unsigned-long size] (return (aligned_alloc alignment size)))
+(c/defn mlirFree ^void [^{:tag (* void)} ptr] (free ptr))
+(c/defn mlirAlignedFree ^void [^{:tag (* void)} ptr] (free ptr))

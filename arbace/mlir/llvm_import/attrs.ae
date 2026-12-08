@@ -1,0 +1,295 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/Target/LLVMIR/ModuleImport.cpp (the
+;; function, argument, result and call attributes) and llvm/lib/AsmParser/LLParser.cpp (the attributes' values), by hand;
+;; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.attrs
+  "Attributes (queue 633, track R; doc/mlir/IMPORT.md): a function's attribute set as LLParser builds it (the legacy memory
+  words upgraded into `memory`: upgradeMemoryAttr), and ModuleImport's processFunctionAttributes, convertArgOrResultAttrSet,
+  convertArgAndResultAttrs (a function's, a call's), convertCallAttributes, convertLLVMAttributesToMLIR."
+  (:require [arbace.mlir.llvm-import.ir :as ir :refer [refuse]]
+            [arbace.mlir.llvm-import.types :as ty]
+            [arbace.mlir.llvm-import.build :as b]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; values (LLParser)
+
+(defn- int-value ^long [v] (if (string? v) (Long/parseLong (str/trim v)) (long v)))
+
+(def ^:private locations [:other :argMem :inaccessibleMem :errnoMem :targetMem0 :targetMem1])
+(def ^:private modref {"none" 0 "read" 1 "write" 2 "readwrite" 3})
+(def ^:private modref-name ["none" "read" "write" "readwrite"])
+
+(defn- unknown-memory [] (zipmap locations (repeat 3)))
+
+(defn parse-memory
+  "LLParser::parseMemoryAttr of the text inside memory(...): {location modref}, from MemoryEffects::none() (a location not
+  named and no default access: none)."
+  [^String s]
+  (reduce (fn [m part]
+            (let [part (str/trim part)
+                  [loc acc] (if (str/includes? part ":") (map str/trim (str/split part #":")) [nil part])
+                  v (or (modref acc) (refuse (str "the memory access " acc)))]
+              (case loc
+                nil (zipmap locations (repeat v))
+                "argmem" (assoc m :argMem v)
+                "inaccessiblemem" (assoc m :inaccessibleMem v)
+                "errnomem" (assoc m :errnoMem v)
+                "target_mem0" (assoc m :targetMem0 v)
+                "target_mem1" (assoc m :targetMem1 v)
+                "target_mem" (assoc m :targetMem0 v :targetMem1 v)
+                (refuse (str "the memory location " loc)))))
+          (zipmap locations (repeat 0)) (str/split s #",")))
+
+(defn- mem-and [a b] (merge-with bit-and a b))
+
+(def ^:private location-bits
+  ;; llvm/Support/ModRef.h: IRMemLocation (ArgMem 0, InaccessibleMem 1, ErrnoMem 2, Other 3, TargetMem0 4, TargetMem1 5),
+  ;; two bits a location
+  {:argMem 0 :inaccessibleMem 1 :errnoMem 2 :other 3 :targetMem0 4 :targetMem1 5})
+
+(defn memory-raw
+  "MemoryEffects::toIntValue."
+  ^long [me]
+  (reduce (fn [acc [l sh]] (bit-or acc (bit-shift-left (long (get me l 3)) (* 2 (long sh))))) 0 location-bits))
+
+(def ^:private memory-upgrades
+  ;; LLParser.cpp: upgradeMemoryAttr
+  {"readnone" (zipmap locations (repeat 0))
+   "readonly" (zipmap locations (repeat 1))
+   "writeonly" (zipmap locations (repeat 2))
+   "argmemonly" (assoc (zipmap locations (repeat 0)) :argMem 3)
+   "inaccessiblememonly" (assoc (zipmap locations (repeat 0)) :inaccessibleMem 3)
+   "inaccessiblemem_or_argmemonly" (assoc (zipmap locations (repeat 0)) :argMem 3 :inaccessibleMem 3)})
+
+(defn fn-attr-set
+  "A function's (or a call's function) attribute set as LLParser makes it: the legacy memory words folded into `memory`
+  (parseFnAttributeValuePairs's upgradeMemoryAttr; an attribute group's are the group's own)."
+  [xs]
+  (let [as (ir/expand-attrs xs)
+        ups (filter #(and (= :enum (:class %)) (memory-upgrades (:kind %))) as)
+        mem (some #(when (= "memory" (:kind %)) %) as)
+        rest-as (remove #(or (and (= :enum (:class %)) (memory-upgrades (:kind %))) (= "memory" (:kind %))) as)]
+    ;; the words' MemoryEffects (unknown ANDed with each) replaces an explicit memory(...) when it is not unknown
+    ;; (B.addMemoryAttr(ME) after the loop)
+    (if (seq ups)
+      (let [me (reduce mem-and (unknown-memory) (map #(memory-upgrades (:kind %)) ups))
+            as (ir/attr-sort (concat rest-as [{:kind "memory" :class :int :value me}]))]
+        {:order (vec as) :by (into {} (map (fn [a] [(:kind a) a]) as))})
+      (ir/attr-set xs))))
+
+(defn memory-effects
+  "An attribute set's MemoryEffects: {location modref}, unknown (readwrite everywhere) when it has no `memory`."
+  [s]
+  (if-let [a (ir/get-attr s "memory")]
+    (let [v (:value a)] (if (map? v) v (parse-memory v)))
+    (unknown-memory)))
+
+(defn memory-effects-attr
+  "MemoryEffectsAttr of a MemoryEffects, nil when it is readwrite everywhere (isReadWrite)."
+  [me]
+  (when-not (every? #(= 3 (long (me %))) locations)
+    (list 'dialect-attr "llvm" "memory_effects" (into (array-map) (map (fn [l] [l (modref-name (me l))]) locations)))))
+
+(def ^:private fp-classes
+  {"all" 1023 "nan" 3 "snan" 1 "qnan" 2 "inf" 516 "ninf" 4 "pinf" 512 "norm" 264 "nnorm" 8 "pnorm" 256 "sub" 144
+   "nsub" 16 "psub" 128 "zero" 96 "nzero" 32 "pzero" 64})
+
+(defn- nofpclass-value ^long [v]
+  (if (integer? v) v
+      (reduce (fn [m w] (bit-or m (long (or (fp-classes w) (if (re-matches #"[0-9]+" w) (Long/parseLong w) (refuse (str "nofpclass " w)))))))
+              0 (remove str/blank? (str/split (str v) #"\s+")))))
+
+(defn- int-attr-value
+  "Attribute::getValueAsInt of an integer attribute."
+  ^long [a]
+  (case (:kind a)
+    "nofpclass" (nofpclass-value (:value a))
+    "uwtable" (case (str (:value a)) ("sync" "") 1 "async" 2 (int-value (:value a)))
+    "memory" (memory-raw (let [v (:value a)] (if (map? v) v (parse-memory v))))
+    (int-value (:value a))))
+
+(defn range-value
+  "A range attribute's (T lower, upper) as [T lower upper]."
+  [v]
+  (let [[_ t lo hi] (re-matches #"\s*(i[0-9]+)\s+(-?[0-9]+)\s*,\s*(-?[0-9]+)\s*" (str v))]
+    (when-not t (refuse (str "the range " (pr-str v))))
+    [(symbol t) (java.math.BigInteger. ^String lo) (java.math.BigInteger. ^String hi)]))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; convertLLVMAttributesToMLIR
+
+(def explicit-func-attributes
+  ;; ModuleImport.cpp: kExplicitLLVMFuncOpAttributes
+  #{"aarch64_in_za" "aarch64_inout_za" "aarch64_new_za" "aarch64_out_za" "aarch64_preserves_za" "aarch64_pstate_sm_body"
+    "aarch64_pstate_sm_compatible" "aarch64_pstate_sm_enabled" "allocsize" "alwaysinline" "cold" "convergent" "fp-contract"
+    "frame-pointer" "hot" "inlinehint" "instrument-function-entry" "instrument-function-exit" "modular-format" "memory"
+    "minsize" "no_caller_saved_registers" "no-signed-zeros-fp-math" "no-builtins" "nocallback" "noduplicate" "noinline"
+    "noreturn" "nounwind" "optnone" "optsize" "returns_twice" "save-reg-params" "target-features" "trap-func-name" "tune-cpu"
+    "uwtable" "vscale_range" "willreturn" "zero-call-used-regs" "denormal_fpenv"})
+
+(defn llvm-attributes
+  "ModuleImport.cpp: convertLLVMAttributesToMLIR: a string attribute its name or [name value], an integer one [name value],
+  an enum one its name; another (a type or range attribute) warned about at `loc` and skipped."
+  [loc s skip prefixes]
+  (vec (for [a (:order s)
+             :let [k (:kind a)]
+             :when (not (contains? skip k))
+             :when (not (some #(str/starts-with? k %) prefixes))
+             :let [v (case (:class a)
+                       :string (if (= "" (:value a)) k [k (:value a)])
+                       :int [k (str (int-attr-value a))]
+                       :enum k
+                       (do (b/warn! loc (str "'" k "' attribute is invalid on current operation, skipping it")) nil))]
+             :when v]
+         v)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; arguments and results
+
+(def attr-kind-to-name
+  ;; LLVMIRToLLVMTranslation / ModuleImport: getAttrKindToNameMapping's order
+  [["align" "llvm.align"] ["allocalign" "llvm.allocalign"] ["allocptr" "llvm.allocptr"] ["byval" "llvm.byval"]
+   ["byref" "llvm.byref"] ["noundef" "llvm.noundef"] ["dereferenceable" "llvm.dereferenceable"]
+   ["dereferenceable_or_null" "llvm.dereferenceable_or_null"] ["elementtype" "llvm.elementtype"] ["inalloca" "llvm.inalloca"]
+   ["inreg" "llvm.inreg"] ["nest" "llvm.nest"] ["noalias" "llvm.noalias"] ["captures" "llvm.nocapture"] ["nofree" "llvm.nofree"]
+   ["nonnull" "llvm.nonnull"] ["preallocated" "llvm.preallocated"] ["range" "llvm.range"] ["readonly" "llvm.readonly"]
+   ["readnone" "llvm.readnone"] ["returned" "llvm.returned"] ["signext" "llvm.signext"] ["alignstack" "llvm.alignstack"]
+   ["sret" "llvm.sret"] ["writable" "llvm.writable"] ["writeonly" "llvm.writeonly"] ["dead_on_unwind" "llvm.dead_on_unwind"]
+   ["dead_on_return" "llvm.dead_on_return"] ["nofpclass" "llvm.nofpclass"] ["zeroext" "llvm.zeroext"]])
+
+(defn sorted-dict
+  "A DictionaryAttr's entries sorted by name."
+  [entries]
+  (into (sorted-map-by (fn [x y] (compare (name x) (name y)))) entries))
+
+(defn arg-or-result-attrs
+  "ModuleImport::convertArgOrResultAttrSet."
+  [s]
+  (sorted-dict
+   (for [[k n] attr-kind-to-name
+         :let [a (ir/get-attr s k)]
+         :when a
+         :when (or (not= k "captures") (= "none" (str/trim (str (:value a)))))
+         :let [v (cond
+                   (= k "captures") 'unit
+                   (= :type (:class a)) (ty/convert-type (:value a))
+                   (= :int (:class a)) (list 'int (int-attr-value a) 'i64)
+                   (= :enum (:class a)) 'unit
+                   (= :range (:class a)) (let [[t lo hi] (range-value (:value a))]
+                                           (let [w (ir/int-width t)
+                                                 sgn (fn [^java.math.BigInteger x] (ir/signed-value (ir/int-const t x)))]
+                                             (list 'dialect-attr "llvm" "constant_range" {:width w :lower (sgn lo) :upper (sgn hi)})))
+                   :else (refuse (str "the parameter attribute " k)))]]
+     [(keyword n) v])))
+
+(defn param-attr-sets
+  "A parameter list's (a definition's or declaration's [T attr... name]; a call's arguments [T attr... v]) attribute sets."
+  [params]
+  (mapv (fn [p] (ir/attr-set (filter #(or (keyword? %) (and (seq? %) (keyword? (first %))) (vector? %) (integer? %))
+                                     (if (vector? p) (subvec p 1) []))))
+        params))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; a function's
+
+(defn- str-attr [s k] (when-let [a (ir/get-attr s k)] (when (= :string (:class a)) (:value a))))
+
+(defn- denormal-kind [w] (case w "ieee" "ieee" "preservesign" "preservesign" "positivezero" "positivezero" "dynamic" "dynamic"
+                          (refuse (str "the denormal mode " w))))
+
+(defn- denormal-fpenv
+  "The denormal_fpenv attribute's text as [default-output default-input f32-output f32-input], nil when it is the default."
+  [v]
+  (let [parts (map str/trim (str/split (str v) #","))
+        mode (fn [^String t] (let [[o i] (map str/trim (str/split t #"\|"))] [(denormal-kind o) (denormal-kind (or i o))]))
+        [d f] (reduce (fn [[d f] p] (if (str/starts-with? p "float:") [d (mode (subs p 6))] (let [m (mode p)] [m m]))) [["ieee" "ieee"] nil] parts)
+        f (or f d)]
+    (when-not (= [d f] [["ieee" "ieee"] ["ieee" "ieee"]])
+      (list 'dialect-attr "llvm" "denormal_fpenv" {:default_output_mode (first d) :default_input_mode (second d)
+                                                   :float_output_mode (first f) :float_input_mode (second f)}))))
+
+(defn- nobuiltins [s]
+  (if (ir/has-attr? s "no-builtins")
+    []
+    (let [xs (distinct (for [a (:order s) :when (= :string (:class a)) :when (str/starts-with? (:kind a) "no-builtin-")]
+                         (subs (:kind a) 11)))]
+      (when (seq xs) (vec xs)))))
+
+(defn- allocsize [s]
+  (when-let [a (ir/get-attr s "allocsize")]
+    (list 'array 'i32 (mapv int-value (str/split (str (:value a)) #",")))))
+
+(defn process-function-attributes!
+  "ModuleImport::processFunctionAttributes."
+  [op s loc]
+  (let [put! (fn [k v] (b/set-prop! op k v))
+        has? (fn [k] (ir/has-attr? s k))]
+    (when-let [m (memory-effects-attr (memory-effects s))] (put! :memory_effects m))
+    (when-let [a (ir/get-attr s "denormal_fpenv")] (when-let [d (denormal-fpenv (:value a))] (put! :denormal_fpenv d)))
+    (let [p (llvm-attributes loc s explicit-func-attributes ["no-builtin-"])] (when (seq p) (put! :passthrough p)))
+    (doseq [[k n] [["noinline" :no_inline] ["alwaysinline" :always_inline] ["inlinehint" :inline_hint] ["optnone" :optimize_none]
+                   ["convergent" :convergent] ["nounwind" :no_unwind] ["willreturn" :will_return] ["noreturn" :noreturn]
+                   ["optsize" :optsize] ["save-reg-params" :save_reg_params] ["minsize" :minsize] ["returns_twice" :returns_twice]
+                   ["cold" :cold] ["hot" :hot] ["noduplicate" :noduplicate] ["no_caller_saved_registers" :no_caller_saved_registers]
+                   ["nocallback" :nocallback]]]
+      (when (has? k) (put! n 'unit)))
+    (when-let [v (str-attr s "modular-format")] (put! :modular_format v))
+    (when-let [v (str-attr s "zero-call-used-regs")] (put! :zero_call_used_regs v))
+    (cond (has? "aarch64_pstate_sm_enabled") (put! :arm_streaming 'unit)
+          (has? "aarch64_pstate_sm_body") (put! :arm_locally_streaming 'unit)
+          (has? "aarch64_pstate_sm_compatible") (put! :arm_streaming_compatible 'unit))
+    (cond (has? "aarch64_new_za") (put! :arm_new_za 'unit)
+          (has? "aarch64_in_za") (put! :arm_in_za 'unit)
+          (has? "aarch64_out_za") (put! :arm_out_za 'unit)
+          (has? "aarch64_inout_za") (put! :arm_inout_za 'unit)
+          (has? "aarch64_preserves_za") (put! :arm_preserves_za 'unit))
+    (when-let [nb (nobuiltins s)] (put! :nobuiltins nb))
+    (when-let [as (allocsize s)] (put! :allocsize as))
+    (when-let [a (ir/get-attr s "vscale_range")]
+      (let [[mn mx] (map int-value (str/split (str (:value a)) #","))]
+        (put! :vscale_range (list 'dialect-attr "llvm" "vscale_range" {:minRange (list 'int mn) :maxRange (list 'int (or mx mn))}))))
+    (when-let [v (str-attr s "frame-pointer")]
+      (put! :frame_pointer (list 'dialect-attr "llvm" "framePointerKind" {:framePointerKind v})))
+    (when (has? "use-sample-profile") (put! :use_sample_profile true))
+    (when-let [v (str-attr s "target-cpu")] (put! :target_cpu v))
+    (when-let [v (str-attr s "tune-cpu")] (put! :tune_cpu v))
+    (when-let [v (str-attr s "target-features")]
+      (put! :target_features (list 'dialect-attr "llvm" "target_features"
+                                   {:features (vec (remove str/blank? (str/split v #",")))})))
+    (when-let [v (str-attr s "reciprocal-estimates")] (put! :reciprocal_estimates v))
+    (when-let [v (str-attr s "prefer-vector-width")] (put! :prefer_vector_width v))
+    (when-let [v (str-attr s "instrument-function-entry")] (put! :instrument_function_entry v))
+    (when-let [v (str-attr s "instrument-function-exit")] (put! :instrument_function_exit v))
+    (when-let [v (str-attr s "no-signed-zeros-fp-math")] (put! :no_signed_zeros_fp_math (if (= v "true") true false)))
+    (when-let [v (str-attr s "fp-contract")] (put! :fp_contract v))
+    (when-let [a (ir/get-attr s "uwtable")]
+      (when (pos? (int-attr-value a))
+        (put! :uwtable_kind (list 'dialect-attr "llvm" "uwtableKind" {:uwtableKind (case (int-attr-value a) 1 "sync" 2 "async" "none")}))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; a call's
+
+(defn convert-call-attributes!
+  "ModuleImport::convertCallAttributes (its fastmath flags set by the caller): the call site's function attributes `s`,
+  the MemoryEffects of the call (the call site's and the callee's: CallBase::getMemoryEffects)."
+  [op s me cconv tail]
+  (let [put! (fn [k v] (b/set-prop! op k v))
+        has? (fn [k] (ir/has-attr? s k))]
+    (put! :TailCallKind (list 'dialect-attr "llvm" "tailcallkind" {:tailCallKind tail}))
+    (doseq [[k n] [["convergent" :convergent] ["nounwind" :no_unwind] ["willreturn" :will_return] ["noreturn" :noreturn]
+                   ["optsize" :optsize] ["save-reg-params" :save_reg_params] ["builtin" :builtin] ["nobuiltin" :nobuiltin]
+                   ["minsize" :minsize] ["returns_twice" :returns_twice] ["hot" :hot] ["cold" :cold]
+                   ["noduplicate" :noduplicate] ["no_caller_saved_registers" :no_caller_saved_registers]
+                   ["nocallback" :nocallback]]]
+      (when (has? k) (put! n 'unit)))
+    (when-let [v (str-attr s "modular-format")] (put! :modular_format v))
+    (when-let [v (str-attr s "zero-call-used-regs")] (put! :zero_call_used_regs v))
+    (when-let [v (str-attr s "trap-func-name")] (put! :trap_func_name v))
+    (doseq [[k n] [["noinline" :no_inline] ["alwaysinline" :always_inline] ["inlinehint" :inline_hint]]]
+      (when (has? k) (put! n 'unit)))
+    (when-let [m (memory-effects-attr me)] (put! :memory_effects m))
+    (when-let [nb (nobuiltins s)] (put! :nobuiltins nb))
+    (when-let [as (allocsize s)] (put! :allocsize as))
+    (put! :CConv cconv)))
