@@ -663,6 +663,24 @@ cppi-divergences: ## the recorded C++ run check judged against its classes (bin/
 	bin/cppi divergences
 cppi-divergences-aot: ## the recorded C++ AOT check judged against its classes (bin/cppi divergences --aot)
 	bin/cppi divergences --aot
+.PHONY: repr-mlir-linalg-yaml repr-mlir-linalg-yaml-check repr-mlir-linalg-yaml-record repr-mlir-linalg-yaml-lit repr-mlir-linalg-yaml-oracle
+repr-mlir-linalg-yaml: ## Linalg's named ops' ODS text from their YAML, the port of mlir-linalg-ods-yaml-gen (bin/repr-mlir ods linalg-yaml [-o FILE]; OUT=...)
+	bin/repr-mlir ods linalg-yaml $(if $(OUT),-o $(OUT))
+repr-mlir-linalg-yaml-check: ## the generated .td and .cpp.inc against test/mlir/linalg-yamlgen.sha256, the ops, the templates and the negative controls (bin/repr-mlir ods linalg-yaml --check)
+	bin/repr-mlir ods linalg-yaml --check
+repr-mlir-linalg-yaml-record: ## the generated outputs' digests and op names recorded into test/mlir/ (bin/repr-mlir ods linalg-yaml --record)
+	bin/repr-mlir ods linalg-yaml --record
+repr-mlir-linalg-yaml-lit: ## the generator's lit test by its own CHECK lines, with its controls (bin/repr-mlir ods linalg-yaml --lit; LINALG_YAML_FILECHECK=...)
+	bin/repr-mlir ods linalg-yaml --lit
+repr-mlir-linalg-yaml-oracle: ## by hand: llvm-tblgen reads LinalgStructuredOps.td with the generated .td, judged against the OpDSL's definitions (bin/repr-mlir ods linalg-yaml --oracle)
+	bin/repr-mlir ods linalg-yaml --oracle
+.PHONY: mlir-ods-gen mlir-ods-check mlir-ods-oracle
+mlir-ods-gen: ## MLIR's ODS table mlir/ods.edn made afresh from the pinned mlir/include and the test dialect (bin/repr-mlir ods gen)
+	bin/repr-mlir ods gen
+mlir-ods-check: ## mlir/ods.edn regenerated, byte for byte, and its negative controls (bin/repr-mlir ods check)
+	bin/repr-mlir ods check
+mlir-ods-oracle: ## by hand: every .td read alone by llvm-tblgen --dump-json and by Arbace's TableGen, field for field, against test/mlir/ods-oracle-results.edn, with its control (bin/repr-mlir ods oracle [--record]; RECORD=1)
+	bin/repr-mlir ods oracle $(if $(RECORD),--record)
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)
