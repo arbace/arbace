@@ -603,6 +603,11 @@ mlir-linalg-named: ## Linalg's named ops' table mlir/linalg-named-ops.edn genera
 	bin/repr-mlir linalg-named gen
 mlir-linalg-named-check: ## the table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check)
 	bin/repr-mlir linalg-named check
+.PHONY: mlir-print-check mlir-print-check-record
+mlir-print-check: ## ML7: the canonical printer as mlir-opt, the parse-and-print files' lit verdicts against test/mlir/print-results.edn, their classes, the negative controls (bin/repr-mlir print-check)
+	bin/repr-mlir print-check
+mlir-print-check-record: ## the parse-and-print files' lit verdicts recorded into test/mlir/print-results.edn (bin/repr-mlir print-check --record)
+	bin/repr-mlir print-check --record
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)

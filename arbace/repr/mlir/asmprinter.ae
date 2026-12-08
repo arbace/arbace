@@ -863,7 +863,8 @@
 (defn dense-text
   "A `(dense LITERAL TYPE)`'s canonical text, `dense<...> : TYPE`, or nil when its element type is not ported (the form's
   own print then)."
-  [[_ lit t] type-text]
+  ([d type-text] (dense-text d type-text nil))
+  ([[_ lit t] type-text elide]
   (let [et (shaped-element-type t)
         dims (shape-of t)
         n (when dims (reduce * 1 dims))]
@@ -876,6 +877,8 @@
         (when elts
           (let [splat? (or scalar? (= 1 (count elts)) (and (seq elts) (apply = (map :bits elts))))
                 body (cond
+                       ;; OpPrintingFlags::shouldElideElementsAttr (-mlir-elide-elementsattrs-if-larger): printElidedElementsAttr
+                       (and elide (not splat?) (< (long elide) (long n))) :elided
                        (and splat? (seq elts)) (:text (first elts))
                        (zero? (long n)) ""
                        (not= (count elts) n) nil
@@ -886,7 +889,8 @@
                                   (let [inner (reduce * 1 (rest ds))]
                                     (str "[" (str/join ", " (map #(fmt % (rest ds)) (partition (max 1 inner) xs))) "]"))))
                               elts dims))]
-            (when body (str "dense<" body "> : " (type-text t)))))))))
+            (cond (= body :elided) (str "dense_resource<__elided__> : " (type-text t))
+                  body (str "dense<" body "> : " (type-text t))))))))))
 
 (defn- elided-text
   "printAttribute(attr, AttrTypeElision::May): an i64 integer's and a non-hexadecimal f64 float's type left out."
@@ -921,7 +925,15 @@
                       (and (seq? x) (= 'loc (first x)) (.get aliases [:attr (second x)])) (:text (.get aliases [:attr (second x)]))
                       (and (seq? x) (#{'affine-map 'affine-set} (first x)))
                       (str (if (= 'affine-map (first x)) "affine_map<" "affine_set<") (ks/print-map-or-set x) ">")
-                      (and (seq? x) (= 'dense (first x)) (= 3 (count x))) (or (dense-text x pr/type-str) (print x))
+                      (and (seq? x) (= 'dense (first x)) (= 3 (count x))) (or (dense-text x pr/type-str (.get ps :elide)) (print x))
+                      ;; a sparse attribute elided when its indices or its values are (shouldElideElementsAttr)
+                      (and (.get ps :elide) (seq? x) (= 'sparse (first x)) (= 4 (count x))
+                           (let [[_ idx vals t] x
+                                 cnt (fn [l] (cond (vector? l) (count (flatten l)) :else 1))
+                                 splat (fn [l] (or (not (vector? l)) (apply = (flatten l))))
+                                 lim (long (.get ps :elide))]
+                             (or (and (not (splat idx)) (< lim (long (cnt idx)))) (and (not (splat vals)) (< lim (long (cnt vals)))))))
+                      (str "dense_resource<__elided__> : " (pr/type-str (nth x 3)))
                       (and (seq? x) (= 'distinct (first x)))
                       (let [^HashMap ids (.get ps :distinct) id (second x)
                             n (or (.get ids id) (let [n (.size ids)] (.put ids id n) n))]
@@ -962,6 +974,7 @@
     (.put ps :comments comments)
     (.put ps :printed-types (HashSet.))
     (.put ps :distinct (HashMap.))
+    (.put ps :elide (:elide-elements opts))
     (binding [pr/*print-hook* (print-hook ps)
               af/*built-print* built-expr-printer
               pr/*mlir-opt* true]
@@ -1018,7 +1031,9 @@
    "-mlir-print-local-scope" :local-scope? "--mlir-print-local-scope" :local-scope?
    "-mlir-print-unique-ssa-ids" :unique-ids? "--mlir-print-unique-ssa-ids" :unique-ids?
    "-no-implicit-module" :no-implicit-module? "--no-implicit-module" :no-implicit-module?
-   "-mlir-print-debuginfo" :debuginfo? "--mlir-print-debuginfo" :debuginfo?})
+   "-mlir-print-debuginfo" :debuginfo? "--mlir-print-debuginfo" :debuginfo?
+   ;; the pass manager's: with no pass named, nothing to verify after
+   "-verify-each" :verify-each "--verify-each" :verify-each})
 
 (defn parse-args
   "mlir-opt's command line, the options the parse-and-print RUN lines use: {:opts :input :output} or {:refused OPTION}."
@@ -1031,6 +1046,8 @@
           (contains? accepted-flags a) (recur (next as) (assoc opts (accepted-flags a) true) input output)
           (re-matches #"--?split-input-file=.*" a) (let [v (subs a (inc (.indexOf a "=")))]
                                                      (recur (next as) (assoc opts :split true :marker (if (and (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v)) input output))
+          (re-matches #"--?mlir-elide-elementsattrs-if-larger=[0-9]+" a)
+          (recur (next as) (assoc opts :elide-elements (Long/parseLong (subs a (inc (.indexOf a "="))))) input output)
           (= a "-o") (recur (nnext as) opts input (second as))
           (.startsWith a "-o") (recur (next as) opts input (subs a 2))
           (and (.startsWith a "-") (not= a "-")) {:refused a}

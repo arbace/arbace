@@ -16,7 +16,7 @@
   (:import (java.io File)
            (java.nio.charset StandardCharsets)))
 
-(defn- root [] (or (System/getenv "ARBACE_ROOT") "."))
+(defn- root [] (.getCanonicalPath (java.io.File. ^String (or (System/getenv "ARBACE_ROOT") "."))))
 
 (defn- rm-rf! [^File f]
   (when (.exists f)
@@ -30,6 +30,19 @@
   "lit.llvm.subst.ToolSubst's pattern for NAME (not after . - ^ / \\ <, not before - .), replaced by its path in DIR."
   [nm dir]
   {:pat (str "(?<!(\\.|\\-|\\^|/|\\\\|<))\\b" nm "\\b(?!(\\-|\\.))") :to (str dir "/" nm)})
+
+(defn- test-tool
+  "coreutils' test as the RUN lines use it (mlir-opt/outputfile.mlir: `test -f %t`): -e, -f, -d and -s of one file; any
+  other expression refuses."
+  [ctx args]
+  (let [[op f & more] (rest args)
+        refuse (requiring-resolve 'arbace.mlir.lit.shell/refuse)
+        abs (requiring-resolve 'arbace.mlir.lit.shell/abs-path)
+        empty (byte-array 0)]
+    (when (or more (nil? f) (not (#{"-e" "-f" "-d" "-s"} op))) (refuse (str "test " (str/join " " (rest args)))))
+    (let [^File file (File. ^String (abs (:cwd ctx) f))
+          ok (case op "-e" (.exists file) "-f" (.isFile file) "-d" (.isDirectory file) "-s" (and (.isFile file) (pos? (.length file))))]
+      {:exit (if ok 0 1) :stdout empty :stderr empty})))
 
 (defn suite
   "mlir/test/lit.cfg.py's configuration as data (the lit shell, its suffixes and excludes, %PATH%, %shlibext,
@@ -63,7 +76,7 @@
       {:pat "%errc_EACCES" :to "'Permission denied'" :lit? true}
       (tool-subst "mlir-opt" td)]
      :local {}
-     :tools {"mlir-opt" ap/mlir-opt}
+     :tools {"mlir-opt" ap/mlir-opt "test" test-tool}
      :filecheck :arbace}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
