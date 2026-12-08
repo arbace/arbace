@@ -16,6 +16,10 @@
 
 (declare parse-operation)
 
+(defonce ^{:doc "ML4's dispatch of an operation in a custom form (arbace.repr.mlir.asm sets it when it loads): (f st results start
+  depth) parses it from its name and returns its form; nil: the custom form throws {:mlir/custom ...}, as ML3 did."}
+  custom-op-hook (atom nil))
+
 (defn name-form
   "An operation's name in the forms: a symbol when it prints bare and reads back as one, else the string."
   [^String n]
@@ -23,18 +27,21 @@
 
 (def block-name-form name-form)
 
-(defn- ssa-use
-  "Parser::parseSSAUse: `%x` or `%x#N`, a symbol spelled so."
-  [st]
+(defn ssa-use
+  "Parser::parseSSAUse: `%x` or `%x#N`, a symbol spelled so (`allow-result-number` false: no `#N`)."
+  ([st] (ssa-use st true))
+  ([st allow-result-number]
   (when-not (l/is? st :percent) (l/wrong-token! st "expected SSA operand"))
-  (let [n (l/spelling st)]
+  (let [n (l/spelling st) at {:mlir/at (l/tstart st)}]
     (l/consume! st)
+    (when (and (not allow-result-number) (l/is? st :hash))
+      (l/fail! st "result number not allowed in argument list"))
     (if (l/is? st :hash)
       (let [d (subs (l/spelling st) 1)]
         (when-not (re-matches #"[0-9]+" d) (l/fail! st "invalid SSA value result number"))
         (l/consume! st)
-        (symbol (str n "#" (Long/parseLong d))))
-      (symbol n))))
+        (with-meta (symbol (str n "#" (Long/parseLong d))) at))
+      (with-meta (symbol n) at)))))
 
 (defn parse-trailing-loc
   "OperationParser::parseTrailingLocationSpecifier: the location after `loc(`, or nil when no `loc` follows."
@@ -47,7 +54,7 @@
       (l/expect! st :rparen "expected ')' in location")
       x)))
 
-(defn- parse-block-args [st]
+(defn parse-block-args [st]
   (l/comma-list st :lparen :rparen ""
                 (fn []
                   (let [v (ssa-use st)]
@@ -55,13 +62,13 @@
                     (let [t (b/parse-type st) lc (parse-trailing-loc st)]
                       (if lc [v t lc] [v t]))))))
 
-(defn- parse-block-body [st depth]
+(defn parse-block-body [st depth]
   (loop [ops []]
     (if (or (l/is? st :caret) (l/is? st :rbrace))
       ops
       (recur (conj ops (parse-operation st depth))))))
 
-(defn- parse-labeled-block [st depth ^java.util.HashSet names]
+(defn parse-labeled-block [st depth ^java.util.HashSet names]
   (let [start (l/tstart st)]
     (when-not (l/is? st :caret) (l/wrong-token! st "expected block name"))
     (let [n (subs (l/spelling st) 1)]
@@ -72,24 +79,31 @@
         (l/push-item! st start (l/prev-end st))
         (apply list 'block (block-name-form n) args (parse-block-body st depth))))))
 
-(defn- parse-region-body
-  "OperationParser::parseRegion after its `{`: the blocks to the `}` (not consumed)."
-  [st depth]
-  (if (l/is? st :rbrace)
+(defn parse-region-body
+  "OperationParser::parseRegion after its `{`: the blocks to the `}` (not consumed). `entry-args` (a custom operation's
+  region, OperationParser::parseRegionBody): the entry block's arguments [[%a T] or [%a T L] ...], named, so the entry
+  block takes no label."
+  ([st depth] (parse-region-body st depth nil))
+  ([st depth entry-args]
+  (if (and (empty? entry-args) (l/is? st :rbrace))
     (list 'region)
     (let [names (java.util.HashSet.)
-          first-block (if (l/is? st :caret)
-                        (parse-labeled-block st depth names)
-                        (apply list 'block nil [] (parse-block-body st depth)))]
+          first-block (cond
+                        (seq entry-args)
+                        (do (when (l/is? st :caret) (l/fail! st "invalid block name in region with named arguments"))
+                            (apply list 'block nil (vec entry-args) (parse-block-body st depth)))
+                        (l/is? st :caret) (parse-labeled-block st depth names)
+                        :else (apply list 'block nil [] (parse-block-body st depth)))]
       (loop [blocks [first-block]]
         (if (l/is? st :rbrace)
           (apply list 'region blocks)
-          (recur (conj blocks (parse-labeled-block st depth names))))))))
+          (recur (conj blocks (parse-labeled-block st depth names)))))))))
 
 (defn- generic-operation
   "OperationParser::parseGenericOperation and parseGenericOperationAfterOpName, from the name (a string token)."
   [st results ^long start ^long depth]
   (let [s (l/text st)
+        name-loc (l/tstart st)
         nm (l/string-value s (l/tstart st) (l/tend st))]
     (when (= "" nm) (l/fail! st "empty operation name is invalid"))
     (when (>= (.indexOf nm "\u0000") 0) (l/fail! st "null character not allowed in operation name"))
@@ -133,13 +147,15 @@
       (let [lc (parse-trailing-loc st)
             [rs close] regions]
         (if rs (l/push-item! st close (l/prev-end st)) (l/push-item! st start (l/prev-end st)))
-        (apply list (cond-> ['op (vec results) (name-form nm) operands]
-                      succ (conj :succ succ)
-                      props (conj :props props)
-                      rs (conj :regions rs)
-                      (seq attrs) (conj :attrs attrs)
-                      true (conj :type t)
-                      lc (conj :loc lc)))))))
+        (with-meta
+          (apply list (cond-> ['op (vec results) (name-form nm) operands]
+                        succ (conj :succ succ)
+                        props (conj :props props)
+                        rs (conj :regions rs)
+                        (seq attrs) (conj :attrs attrs)
+                        true (conj :type t)
+                        lc (conj :loc lc)))
+          {:mlir/at name-loc})))))
 
 (defn parse-operation
   "OperationParser::parseOperation: the result list, then a generic operation; a custom one throws {:mlir/custom ...}."
@@ -149,7 +165,7 @@
                   (let [rs (l/comma-list st nil nil ""
                                          (fn []
                                            (when-not (l/is? st :percent) (l/wrong-token! st "expected valid ssa identifier"))
-                                           (let [n (l/spelling st)]
+                                           (let [n (l/spelling st) at {:mlir/at (l/tstart st)}]
                                              (l/consume! st)
                                              (if (l/consume-if! st :colon)
                                                (do (when-not (l/is? st :int) (l/wrong-token! st "expected integer number of results"))
@@ -157,15 +173,17 @@
                                                      (when (or (nil? v) (zero? (.signum ^java.math.BigInteger v)) (> (.bitLength ^java.math.BigInteger v) 63))
                                                        (l/fail! st "expected named operation to have at least 1 result"))
                                                      (l/consume! st)
-                                                     (if (= 1 (.longValue ^java.math.BigInteger v)) (symbol n) (symbol (str n ":" v)))))
-                                               (symbol n)))))]
+                                                     (with-meta (if (= 1 (.longValue ^java.math.BigInteger v)) (symbol n) (symbol (str n ":" v))) at)))
+                                               (with-meta (symbol n) at)))))]
                     (l/expect! st :equal "expected '=' after SSA name")
                     rs))]
     (case (l/kind st)
       :string (generic-operation st results start depth)
-      (:bare :kw) (let [[ln c] (l/line-col (l/text st) (l/tstart st))]
-                    (throw (ex-info (str ln ":" c ": an operation in a custom form: " (l/spelling st))
-                                    {:mlir/custom {:op (l/spelling st) :line ln :col c :at (l/tstart st)}})))
+      (:bare :kw) (if-let [f @custom-op-hook]
+                    (f st results start depth)
+                    (let [[ln c] (l/line-col (l/text st) (l/tstart st))]
+                      (throw (ex-info (str ln ":" c ": an operation in a custom form: " (l/spelling st))
+                                      {:mlir/custom {:op (l/spelling st) :line ln :col c :at (l/tstart st)}}))))
       (l/wrong-token! st "expected operation name in quotes"))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -228,6 +246,7 @@
     (l/expect! st :equal (str "expected '=' in " (if (= what :attr) "attribute" "type") " alias definition"))
     (let [v (if (= what :attr) (b/parse-attr st) (b/parse-type st))]
       (.add as n)
+      (.put (if (= what :attr) (l/attr-alias-values st) (l/type-alias-values st)) n v)
       (l/push-item! st start (l/prev-end st))
       (list (if (= what :attr) 'attr-alias-def 'type-alias-def) n v))))
 

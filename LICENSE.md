@@ -2093,6 +2093,37 @@ covers what.
   `mlir/lib/IR/AffineExpr.cpp`'s printer; the samples are Arbace's own; all from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below);
   written by hand; no code is copied.
+- `arbace/repr/mlir/ops/` (`arbace.repr.mlir.ops.common`, `.function`, `.func`, `.builtin`, `.llvm`, `.memref`, `.vector`,
+  `.bufferization`, `.arith`, `.directives`: track E1's hand ports of the core dialects' C++ custom syntax, doc/mlir/OPS-E1.md, ML4),
+  `test/mlir/ops_e1.ae` and `test/mlir/controls-ops-e1.edn`: ports of `mlir/lib/Interfaces/FunctionImplementation.cpp`,
+  `CallInterfaces.cpp`, `ViewLikeInterface.cpp` (`parseDynamicIndexList`, `printDynamicIndexList`),
+  `mlir/include/mlir/Interfaces/FunctionImplementation.h` and `FunctionInterfaces.h` (`verifyTrait`),
+  `mlir/lib/Dialect/Func/IR/FuncOps.cpp`, `mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp` (the C++ parsers, printers and custom
+  directives of llvm's ops, `GlobalOp::verify`), `LLVMTypes.cpp` (`isCompatibleImpl`, `isCompatiblePtrType`,
+  `isCompatibleVectorType`) and `LLVMTypeSyntax.cpp` (`dispatchParse`'s keywords), `mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp`,
+  `mlir/lib/Dialect/Vector/IR/VectorOps.cpp` (with the verifiers of the transfer ops, `OuterProductOp` and `MaskOp`),
+  `mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp`, `mlir/lib/Dialect/Arith/IR/ArithOps.cpp` (`SelectOp`),
+  `mlir/lib/Dialect/ControlFlow/IR/ControlFlowOps.cpp` (`parseSwitchOpCases`, `printSwitchOpCases`), `mlir/lib/IR/OpDefinition.cpp`
+  (`ensureRegionTerminator`), `mlir/lib/IR/Operation.cpp`'s trait messages and `mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp`'s
+  `addSizeCountTrait`; the MLIR messages they emit are the LLVM Project's text, and the test sections are Arbace's own, written in
+  the syntax of the pinned `mlir/test`; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by
+  line, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+- `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
+  `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
+  `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated
+  `mlir/linalg-named-ops.edn`: hand ports of the custom parsers and printers of `mlir/lib/Dialect/SCF/IR/SCF.cpp`,
+  `mlir/lib/Dialect/Affine/IR/AffineOps.cpp` and `mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp` (with its `RegionBuilderHelper` and
+  the ODS ops' region builders), of `mlir/lib/Dialect/Arith/Utils/Utils.cpp`'s `convertScalarToDtype`,
+  `mlir/lib/Dialect/Arith/IR/ArithOps.cpp`'s `ConstantOp::getAsmResultNames`, `mlir/lib/AsmParser/AffineParser.cpp`'s SSA-id
+  mode and `mlir/lib/IR/AffineExpr.cpp`'s printer callback, `mlir/lib/AsmParser/Parser.cpp`'s `parseCustomOperationName`,
+  `mlir/lib/IR/AsmPrinter.cpp`'s `SSANameState::uniqueValueName` and `printFunctionalType`, `mlir/lib/IR/Builders.cpp`'s
+  attribute builders, `mlir/include/mlir/IR/OpDefinition.h`'s `ensureRegionTerminator`, `BuiltinAttributes.cpp`'s
+  `DenseArrayAttr` parse, and of the region builder `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` generates
+  (`structuredOpRegionBuilderFormat`, `findTypeValue`, `generateExpression`, evaluated over an op's config); the table
+  `mlir/linalg-named-ops.edn` is derived from the pinned `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`; the
+  test texts are Arbace's own and the pinned tests' (`mlir/test/Dialect/{SCF,Affine,Linalg}`); all from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM
+  Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
   MLIR's `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), its 22 format templates copied verbatim, with the parts of the LLVM Project it
@@ -2120,6 +2151,59 @@ covers what.
   and C++ snippets are the LLVM Project's text) and is under the same licence: the Apache License 2.0 with the LLVM Exceptions
   (section "LLVM (clang)" below). `test/mlir/ods_oracle.py` (by hand only), `test/mlir/controls-ods.edn` and
   `test/mlir/ods-oracle-results.edn` are Arbace's own.
+- `arbace/mlir/directive.ae` (`arbace.mlir.directive`, MLIR's crop, ML2, doc/mlir/ODS.md, queue 633 track H): a port of
+  `mlir/tools/mlir-tblgen/DirectiveCommonGen.cpp` (`emitDecls`, `--gen-directive-decl`) from `llvm-project-23.1.5.src.tar.xz`
+  (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), with the wrappers it uses from `llvm/include/llvm/TableGen/DirectiveEmitter.h`
+  (`Clause`, `EnumVal`, `BaseRecord`), `llvm/lib/TableGen/Record.cpp`'s `RecordKeeper::getAllDerivedDefinitions` order and
+  `llvm/lib/Support/StringRef.cpp`'s `compare_numeric`, written again in Arbace; its inputs
+  `llvm/include/llvm/Frontend/{OpenMP/OMP.td,OpenACC/ACC.td,Directive/DirectiveBase.td}` and its outputs (`OmpCommon.td`,
+  `AccCommon.td`, generated into `.tmp/`, recorded by digest in `test/mlir/directive-gen.sha256`, never committed) are the LLVM
+  Project's text, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
+  `test/mlir/directive_oracle.py` (by hand only) is Arbace's own.
+- `arbace/mlir/preds.ae` (`arbace.mlir.preds`, MLIR's crop, MLS7 (a), doc/mlir/PREDS.md; queue 633, track K): ports of the
+  LLVM Project's C++ that ODS's predicates call, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s
+  `:llvmorg-23.1.5`), function for function, each citing its file and line: `mlir/lib/IR/Types.cpp` (the `Type::is*` tests),
+  `TypeUtilities.cpp` (`getElementTypeOrSelf`), `BuiltinTypes.cpp` and `mlir/include/mlir/IR/BuiltinTypes.h` (the shaped
+  types' accessors, `isStrided`, the vector classes' `classof`, `VectorType::Builder`), `BuiltinAttributes.cpp` (the
+  attributes' `classof`, `IntegerAttr::getInt`, `StridedLayoutAttr::getStridesAndOffset`), `BuiltinAttributeInterfaces.cpp`
+  (`getStridesAndOffset`, `extractStrides`), `mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp` (`isCompatibleOuterType`,
+  `isLoadableType`, `isCompatibleVectorType`, `getVectorNumElements`, `isScalableVectorType`, `LLVMStructType::isOpaque`,
+  `LLVMTargetExtType::supportsMemOps`), `LLVMDialect.cpp`'s, `Arith/IR/ArithOps.cpp`'s and `Math/IR/MathOps.cpp`'s
+  `getI1SameShape` and `getValAndBoolStructType`, `Bufferization/IR/BufferizableOpInterface.cpp` and `BufferizationDialect.cpp`
+  (`typesMatchAfterBufferization`, the builtin tensors' `verifyCompatibleBufferType`), `mlir/tools/mlir-tblgen/EnumsGen.cpp`'s
+  enum attributes' `classof`, `OpDefinitionsGen.cpp`'s substitutions (`populateSubstitutions`, `getOperand`),
+  `mlir/lib/TableGen/Operator.cpp`'s `getGetterName` with `llvm/lib/Support/StringExtras.cpp`'s
+  `convertToCamelFromSnakeCase`, and `llvm/include/llvm/ADT/STLExtras.h`'s `hasNItems`, `hasNItemsOrLess`, `is_sorted`; no code
+  copied. `mlir/preds-hand.edn` maps ten predicates by hand, quoting the LLVM Project's C++ (the `:pred` texts) and citing
+  `mlir/include/mlir/Dialect/Vector/IR/VectorOps.td`, `VectorAttributes.td`, `mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td`,
+  `mlir/include/mlir/IR/CommonAttrConstraints.td` and `BuiltinTypes.h`; `mlir/preds.edn`, `test/mlir/preds-cases.edn`,
+  `test/mlir/preds-results.edn` and `test/mlir/controls-preds.edn` hold the predicates' C++ text from `mlir/ods.edn`: these five
+  are under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/preds-values.mlir` is
+  Arbace's own.
+- `arbace/repr/mlir/affine_simplify.ae` (`arbace.repr.mlir.affine-simplify`, MLIR's crop, doc/mlir/AFFINE.md; queue 633,
+  track K's follow-up): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s
+  `:llvmorg-23.1.5`), function for function, each citing its file and line: `mlir/lib/IR/AffineExpr.cpp` (the constructors'
+  simplification, `simplifyAffineExpr`, `simplifySemiAffine`, the flat forms), `mlir/include/mlir/IR/AffineExprVisitor.h`
+  (`SimpleAffineExprFlattener`), `mlir/lib/IR/AffineMap.cpp` (`isIdentity`, `simplifyAffineMap`), `mlir/lib/IR/AsmPrinter.cpp`
+  (the print of an expression, a map and a set), `mlir/lib/IR/BuiltinAttributeInterfaces.cpp` (`getStridesAndOffset`,
+  `extractStrides`), `mlir/lib/IR/BuiltinTypes.cpp` (`makeCanonicalStridedLayoutExpr`) and `llvm/include/llvm/Support/MathExtras.h`
+  (`divideFloorSigned`, `divideCeilSigned`, `mod`, `AddOverflow`, `MulOverflow`); no code copied. `test/mlir/affine-units.edn`
+  restates `mlir/unittests/IR/AffineExprTest.cpp`'s assertions, and `test/mlir/controls-affine.edn` and
+  `test/mlir/affine-results.edn` quote the MLIR tests' CHECK lines and maps: these three are under the Apache License 2.0 with the
+  LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/affine_check.ae` is Arbace's own.
+- `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
+  `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
+  track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:
+  `mlir/tools/mlir-tblgen/AttrOrTypeFormatGen.cpp`, `AttrOrTypeDefGen.cpp`, `FormatGen.cpp` and `EnumsGen.cpp` (the generated
+  parsers and printers, interpreted from `mlir/ods.edn`), `mlir/include/mlir/IR/EnumAttr.td`, `DialectImplementation.h`
+  (FieldParser) and `OpImplementation.h` (printStrippedAttrOrType, KeywordSwitch), `mlir/lib/IR/ExtensibleDialect.cpp` (the
+  dynamic definitions); `mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp`,
+  `LLVMTypes.cpp`, `LLVMAttrs.cpp` and `mlir/include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td`; `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`;
+  `mlir/lib/Dialect/X86/IR/X86Dialect.cpp`; `mlir/lib/Dialect/DLTI/DLTI.cpp`; `mlir/lib/Dialect/Transform/IR/TransformDialect.cpp`;
+  `mlir/test/lib/Dialect/Test/TestTypes.cpp` and `TestAttributes.cpp`; no code copied. `attrs/dwarf.ae` holds the DWARF names and
+  values of `llvm/include/llvm/BinaryFormat/Dwarf.def` and `llvm/lib/BinaryFormat/Dwarf.cpp`, extracted from the same tarball.
+  These, `test/mlir/controls-attrs.edn` and `test/mlir/attrs-results.edn` (texts and symbol names from `mlir/test`) are under the
+  Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `bin/lib/repr-mlir/attrs.bash` is Arbace's own.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s

@@ -572,6 +572,32 @@ mlir-lex: ## the lexical level: every section's tokens and trivia printed back b
 	bin/repr-mlir check --census
 mlir-lex-record: ## the lexical level's rows recorded into test/mlir/lex-results.edn (bin/repr-mlir check --record --census)
 	bin/repr-mlir check --record --census
+
+## MLIR's custom syntax (ML4, doc/mlir/FORMAT.md, doc/mlir/ASM-API.md; bin/repr-mlir asm-test)
+.PHONY: mlir-asm-test
+mlir-asm-test: ## the custom syntax API's unit cases: a toy dialect read, judged and printed, the errors' messages and the negative controls (bin/repr-mlir asm-test)
+	bin/repr-mlir asm-test
+
+## MLIR's dialect attributes and types (ML4, doc/mlir/ATTRS.md; bin/repr-mlir attrs)
+.PHONY: mlir-attrs mlir-attrs-record
+mlir-attrs: ## every dialect attribute and type of the core tier read by the dialects' parsers, printed and read again, against test/mlir/attrs-results.edn, with the controls of test/mlir/controls-attrs.edn (bin/repr-mlir attrs)
+	bin/repr-mlir attrs
+mlir-attrs-record: ## the attribute and type level recorded into test/mlir/attrs-results.edn (bin/repr-mlir attrs --record)
+	bin/repr-mlir attrs --record
+
+.PHONY: mlir-format-test
+mlir-format-test: ## the declarative op format engine's unit cases: canonical prints against the tests' CHECK lines, custom and generic texts to the same forms, MLIR's messages, and the negative controls of test/mlir/controls-format.edn (bin/repr-mlir format-test)
+	bin/repr-mlir format-test
+.PHONY: mlir-ops-test
+mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
+	bin/repr-mlir ops-test
+.PHONY: mlir-ops-test-e2 mlir-linalg-named mlir-linalg-named-check
+mlir-ops-test-e2: ## track E2's ported ops (scf, affine, linalg): sections read and judged, the built regions, the parsers' messages, the negative controls (bin/repr-mlir ops-test-e2)
+	bin/repr-mlir ops-test-e2
+mlir-linalg-named: ## Linalg's named ops' table mlir/linalg-named-ops.edn generated from the pinned YAML (bin/repr-mlir linalg-named gen)
+	bin/repr-mlir linalg-named gen
+mlir-linalg-named-check: ## the table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check)
+	bin/repr-mlir linalg-named check
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)
@@ -688,13 +714,27 @@ repr-mlir-linalg-yaml-lit: ## the generator's lit test by its own CHECK lines, w
 	bin/repr-mlir ods linalg-yaml --lit
 repr-mlir-linalg-yaml-oracle: ## by hand: llvm-tblgen reads LinalgStructuredOps.td with the generated .td, judged against the OpDSL's definitions (bin/repr-mlir ods linalg-yaml --oracle)
 	bin/repr-mlir ods linalg-yaml --oracle
-.PHONY: mlir-ods-gen mlir-ods-check mlir-ods-oracle
+.PHONY: mlir-ods-gen mlir-ods-check mlir-ods-oracle mlir-ods-directive
 mlir-ods-gen: ## MLIR's ODS table mlir/ods.edn made afresh from the pinned mlir/include and the test dialect (bin/repr-mlir ods gen)
 	bin/repr-mlir ods gen
 mlir-ods-check: ## mlir/ods.edn regenerated, byte for byte, and its negative controls (bin/repr-mlir ods check)
 	bin/repr-mlir ods check
 mlir-ods-oracle: ## by hand: every .td read alone by llvm-tblgen --dump-json and by Arbace's TableGen, field for field, against test/mlir/ods-oracle-results.edn, with its control (bin/repr-mlir ods oracle [--record]; RECORD=1)
 	bin/repr-mlir ods oracle $(if $(RECORD),--record)
+mlir-ods-directive: ## OpenMP's and OpenACC's common .td (mlir-tblgen --gen-directive-decl, arbace.mlir.directive) against test/mlir/directive-gen.sha256, with its negative controls (bin/repr-mlir ods directive --check [--record])
+	bin/repr-mlir ods directive $(if $(RECORD),--record,--check)
+.PHONY: mlir-preds-gen mlir-preds-check mlir-preds-cases mlir-preds-test
+mlir-preds-gen: ## MLS7's predicate table mlir/preds.edn made afresh from mlir/ods.edn and the hand table mlir/preds-hand.edn (bin/repr-mlir preds gen)
+	bin/repr-mlir preds gen
+mlir-preds-check: ## mlir/preds.edn regenerated, byte for byte, and its table controls (bin/repr-mlir preds check)
+	bin/repr-mlir preds check
+mlir-preds-cases: ## each mapped predicate's positive and negative value found among the reader's forms, against test/mlir/preds-cases.edn (bin/repr-mlir preds cases [--record]; RECORD=1)
+	bin/repr-mlir preds cases $(if $(RECORD),--record)
+mlir-preds-test: ## the cases judged on the table, each swapped as its negative control, and the controls, against test/mlir/preds-results.edn (bin/repr-mlir preds test [--record]; RECORD=1)
+	bin/repr-mlir preds test $(if $(RECORD),--record)
+.PHONY: mlir-affine-check
+mlir-affine-check: ## AffineExpr's simplification (arbace.repr.mlir.affine-simplify) judged by the tests' CHECK lines, AffineExprTest.cpp's assertions and the stride test, with its negative controls, against test/mlir/affine-results.edn (bin/repr-mlir affine check [--record]; RECORD=1)
+	bin/repr-mlir affine check $(if $(RECORD),--record)
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)

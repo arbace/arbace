@@ -1,0 +1,145 @@
+(ns arbace.repr.mlir.attrs.test
+  "The test dialect's C++ type syntax (doc/mlir/ATTRS.md; ML4, queue 633 track F), a port at llvmorg-23.1.5 of
+  mlir/test/lib/Dialect/Test/TestTypes.cpp: TestDialect::parseType/printType (the generated dispatch, then the recursive
+  `test_rec<NAME, BODY>`, its body a test type without the prefix; the dynamic types are C++'s, not ported),
+  TestRecursiveAliasType::parse/print (`test_rec_alias<NAME, TYPE>`) and TestAttributes.cpp's custom directives
+  ConditionalAlias, CustomStructAttr, CustomOptStructFieldAttr and CustomFloatAttr (the value's spelling kept, as builtin's
+  float forms keep it), TestTypes.cpp's TestIntegerType::parse/print (`!test.int<signed, 8>`), SlashAttr::parse/print, and
+  the dialect's dynamic attributes and types (ExtensibleDialect's, defined in TestAttributes.cpp and TestTypes.cpp)."
+  (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as pr]))
+
+(set! *warn-on-reflection* true)
+
+(declare parse-test-type)
+
+(defn- parse-rec
+  "The cyclic `<NAME>` or `<NAME, BODY>` of test_rec (BODY by `body`) and test_rec_alias."
+  [p mn body]
+  (a/parse-punct p :less)
+  (let [nm (a/parse-keyword p)
+        k [mn nm]]
+    (if-not (a/try-start-cyclic-parse! p k)
+      (do (a/parse-punct p :greater) (list 'dialect-type "test" mn {:name nm}))
+      (try
+        (a/parse-punct p :comma)
+        (let [t (body p)]
+          (a/parse-punct p :greater)
+          (list 'dialect-type "test" mn {:name nm :body t}))
+        (finally (a/end-cyclic-parse! p k))))))
+
+(defn parse-test-type
+  "TestDialect::parseType: the generated parser, then the dynamic types (parseOptionalDynamicType), then test_rec, else
+  `unknown type!` at the name."
+  [p]
+  (let [loc (a/cur p)
+        [st v] (a/generated-parse p "test" :type nil)]
+    (cond
+      (= st :arbace.repr.mlir.attrs/ok) v
+      ;; generatedTypeParser's KeywordSwitch: parseKeyword's error
+      (= st :arbace.repr.mlir.attrs/no-keyword) (a/emit-error! p "expected valid keyword" loc)
+      (a/dynamic-def "test" :type v) (a/parse-dynamic p "test" :type v loc)
+      (= v "test_rec") (parse-rec p "test_rec" parse-test-type)
+      :else (a/emit-error! p "unknown type!" loc))))
+
+(defn print-test-type
+  "TestDialect::printType: the generated printer, then printIfDynamicType, else test_rec."
+  ^String [t]
+  (let [m (nth t 3)
+        mn (nth t 2)]
+    (cond
+      (= "test_rec" mn)
+      (str "test_rec<" (:name m) (when (contains? m :body) (str ", " (print-test-type (:body m)))) ">")
+      (a/def-of "test" :type mn) (a/print-def-body (a/def-of "test" :type mn) mn m)
+      :else (or (a/dynamic-text "test" :type mn m) (a/unported! (str "no printer for test type " mn))))))
+
+(a/register-def! "test" :type "test_rec_alias"
+                 {:parse (fn [p _] (parse-rec p "test_rec_alias" a/parse-type))
+                  :print (fn [t] (let [m (nth t 3)]
+                                   (str "<" (:name m) (when (contains? m :body) (str ", " (a/type-text (:body m)))) ">")))})
+
+(a/register-dialect! "test" {:parse-type parse-test-type :print-type print-test-type :dynamic-ported true})
+
+(a/register-directive!
+ "test.ConditionalAlias"
+ ;; parseConditionalAlias / printConditionalAlias: a keyword or string, else an attribute (an alias's use kept, printed so)
+ {:parse (fn [p _] [(or (a/parse-optional-keyword-or-string p) (a/parse-attribute p))])
+  :print (fn [^StringBuilder sb [v]] (.append sb (if (string? v) (pr/keyword-or-string v) (a/attr-text v))))})
+
+(a/register-directive!
+ "test.CustomStructAttr"
+ ;; `?` (ShapedType::kDynamic) or an integer
+ {:parse (fn [p _] [(if (l/consume-if! p :question) Long/MIN_VALUE (a/parse-integer p "int64_t"))])
+  :print (fn [^StringBuilder sb [v]] (.append sb (if (= v Long/MIN_VALUE) "?" (str v))))})
+
+(a/register-directive!
+ "test.CustomOptStructFieldAttr"
+ ;; an integer (an array of one i64), else an array attribute
+ {:parse (fn [p _] [(if-let [v (a/parse-optional-integer p "int64_t")] [(list 'int v 'i64)] (a/parse-attribute p))])
+  :print (fn [^StringBuilder sb [v]]
+           (.append sb (if (and (vector? v) (= 1 (count v)) (seq? (first v)) (= 'int (ffirst v)))
+                         (str (second (first v)))
+                         (a/attr-text v))))})
+
+(a/register-directive!
+ "test.CustomFloatAttr"
+ ;; parseCustomFloatAttr / printCustomFloatAttr: `"float" : 2.0`, the type string float, double or fp80
+ {:parse (fn [p _]
+           (let [ts (a/parse-string p)]
+             (a/parse-punct p :colon)
+             (when-not (#{"float" "double" "fp80"} ts)
+               (a/emit-error! p "unknown float type, expected 'float', 'double' or 'fp80'" (a/cur p)))
+             [ts (list 'float (asm/parse-float p ({"float" 'f32 "double" 'f64 "fp80" 'f80} ts)))]))
+  :print (fn [^StringBuilder sb [ts v]] (.append sb (str (pr/quoted ts) " : " (second v))))})
+
+(def ^:private signedness
+  ;; parseSignedness (equals_insensitive) / printSignedness
+  {"u" "unsigned" "unsigned" "unsigned" "s" "signed" "signed" "signed" "n" "none" "none" "none"})
+
+(a/register-def!
+ "test" :type "int"
+ {:parse (fn [p _]
+           (a/parse-punct p :less)
+           (let [loc (a/cur p)
+                 s (get signedness (.toLowerCase ^String (a/parse-keyword p)))]
+             (when-not s (a/emit-error! p "expected signed, unsigned, or none" loc))
+             (a/parse-punct p :comma)
+             (let [w (a/parse-integer p "int")]
+               (a/parse-punct p :greater)
+               ;; getChecked: TestIntegerType::verify fails past 8 bits, without a message of its own
+               (when (> w 8) (a/emit-error! p "TestIntegerType::verify: width over 8" loc))
+               (list 'dialect-type "test" "int" {:signedness s :width w}))))
+  :print (fn [t] (let [m (nth t 3)] (str "<" (:signedness m) ", " (:width m) ">")))})
+
+;; TestAttributes.cpp: SlashAttr::parse/print (`#test.slash_attr<1 / 2>`)
+(a/register-def!
+ "test" :attr "slash_attr"
+ {:parse (fn [p _]
+           (a/parse-punct p :less)
+           (let [l (a/parse-integer p "int")]
+             (a/parse-punct p :slash)
+             (let [r (a/parse-integer p "int")]
+               (a/parse-punct p :greater)
+               (list 'dialect-attr "test" "slash_attr" {:lhs l :rhs r}))))
+  :print (fn [t] (let [m (nth t 3)] (str "<" (:lhs m) " / " (:rhs m) ">")))})
+
+;; The dynamic definitions, TestAttributes.cpp's getDynamicSingletonAttr, getDynamicPairAttr,
+;; getDynamicCustomAssemblyFormatAttr and TestTypes.cpp's getSingletonDynamicType, getPairDynamicType,
+;; getCustomAssemblyFormatDynamicType: their verifiers' messages, the custom one's `<A : B>` printed `<A:B>`
+(defn- arity [n what] (fn [params] (when (not= n (count params)) (str "expected " n " " what " arguments, but had " (count params)))))
+
+(def ^:private custom-dynamic
+  {:parse (fn [p] (a/parse-punct p :less)
+            (let [l (a/parse-attribute p)]
+              (a/parse-punct p :colon)
+              (let [r (a/parse-attribute p)] (a/parse-punct p :greater) [l r])))
+   :print (fn [[l r]] (str "<" (a/attr-text l) ":" (a/attr-text r) ">"))})
+
+(a/register-dynamic! "test" :attr "dynamic_singleton" {:verify (arity 0 "attribute")})
+(a/register-dynamic! "test" :attr "dynamic_pair" {:verify (arity 2 "attribute")})
+(a/register-dynamic! "test" :attr "dynamic_custom_assembly_format" (assoc custom-dynamic :verify (arity 2 "attribute")))
+(a/register-dynamic! "test" :type "dynamic_singleton" {:verify (arity 0 "type")})
+(a/register-dynamic! "test" :type "dynamic_pair" {:verify (arity 2 "type")})
+(a/register-dynamic! "test" :type "dynamic_custom_assembly_format" (assoc custom-dynamic :verify (arity 2 "type")))

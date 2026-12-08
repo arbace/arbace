@@ -180,18 +180,19 @@
 (defn parse-script
   "_parseKeywords over a test file's bytes: {:script [directive...] :xfails [...] :requires [...] :unsupported [...]
   :allow-retries [n...]} or throws a ValueError (the test is UNRESOLVED). A directive: {:kind :run :command STRING :start :end
-  :keyword} or {:kind :subst :name :value :new? ...}. A script with no RUN: is an error unless :require-script? is false."
-  [^"[B" data {:keys [require-script?] :or {require-script? true}}]
+  :keyword} or {:kind :subst :name :value :new? ...}. A script with no RUN: is an error unless :require-script? is false; an unterminated continuation (a trailing backslash on
+  the last line of a directive) is one unless :unterminated-ok? (the corpus' classifier, which reads what lit would refuse)."
+  [^"[B" data {:keys [require-script? unterminated-ok?] :or {require-script? true}}]
   (let [st (loop [ls (script-lines data) st {:script []}]
              (if (empty? ls) st
                  (let [st (directive-step st (first ls))]
                    (if (:end st) st (recur (rest ls) st)))))
         script (:script st)]
     (when (and require-script? (not-any? #(= :run (:kind %)) script)) (bad "Test has no 'RUN:' line"))
-    (doseq [d script]
+    (doseq [d script :when (not unterminated-ok?)]
       (when (needs-continuation? d)
         (bad (str "Test has unterminated '" (:keyword d) "' directive (with '\\') " (location d)))))
-    (doseq [k [:xfails :requires :unsupported]]
+    (doseq [k [:xfails :requires :unsupported] :when (not unterminated-ok?)]
       (let [v (get st k)]
         (when (and (seq v) (= \\ (last (last v))))
           (bad (str "Test has unterminated '" ({:xfails "XFAIL:" :requires "REQUIRES:" :unsupported "UNSUPPORTED:"} k) "' lines (with '\\')")))))
@@ -244,7 +245,7 @@
                                                     (when-not f (bad "'%}' is missing for %else substitution"))
                                                     [b l2])
                                                   ["" ln5])]
-                          (recur ln6 (str result (if (evaluate cond conditions) branch-if branch-else))))
+                          (recur ln6 (str result (if (or (= conditions :first-branch) (evaluate cond conditions)) branch-if branch-else))))
                         (let [[text ln3] (parse-text ln nested?)] (recur ln3 (str result text)))))))))]
       (first (parse-rec ln false)))))
 
@@ -255,7 +256,7 @@
   "applySubstitutions over a script (the directives parse-script returns): the commands, one string a RUN line, in order, each
   paired with its start line: [[line command]...]. SUBSTITUTIONS a vector of {:pat :to :lit?} (:pat a Java regular expression, or
   literal text when :lit?; a DEFINE's name is literal), applied in order; DEFINE inserts at the front, REDEFINE replaces the one
-  whose pattern contains its name. CONDITIONS the features for %if. RECURSION-LIMIT nil: one pass as lit's default."
+  whose pattern contains its name. CONDITIONS the features for %if (:first-branch: no feature is asked, every %if takes its first branch, as the corpus' classifier reads a line). RECURSION-LIMIT nil: one pass as lit's default."
   [script substitutions conditions recursion-limit]
   (let [substs (atom (vec substitutions))
         esc (fn [^String ln] (str/replace ln "%%" "#_MARKER_#"))
