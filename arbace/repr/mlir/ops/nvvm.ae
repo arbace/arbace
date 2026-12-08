@@ -2,9 +2,11 @@
   "nvvm's custom syntax (doc/mlir/OPS-E1.md, E1b): hand ports of mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp at
   llvmorg-23.1.5: MmaOp::inferOperandMMAType, MmaOp::parse and ::print (nvvm.mma.sync), MmaSpOp's (nvvm.mma.sp.sync),
   MmaBlockScaleOp's (nvvm.mma.block_scale) and MmaSpBlockScaleOp's (nvvm.mma.sp.block_scale) with their shared helpers
-  (parseMmaOperand, printOperandList, processOperandFragments, parseMmaTypeSignature, inferAndSetMultiplicandTypes). The
-  ops' verify() are not ported. Loading it registers them."
+  (parseMmaOperand, printOperandList, processOperandFragments, parseMmaTypeSignature, inferAndSetMultiplicandTypes); since
+  queue 633's E1d their verify(): MmaOp::verify, MmaSpOp::verify, MmaBlockScaleOp::verify, MmaSpBlockScaleOp::verify. Loading
+  it registers them."
   (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.print :as pr]
             [arbace.repr.mlir.ops.build :as b]
             [arbace.repr.mlir.ops.common :as c]))
 
@@ -274,11 +276,219 @@
     (print-arrow-type q (first (asm/op-result-types op)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; the verifiers (E1d, queue 633): ports of NVVMDialect.cpp's MmaOp::verify, MmaSpOp::verify, MmaBlockScaleOp::verify and
+;; MmaSpBlockScaleOp::verify. They see the op's form (no aliases: c/with-ods-verify skips an op written through one).
+
+;; NVVMOps.td: MMATypes' cases and their values (I32EnumAttrCase)
+(def ^:private mma-type-value
+  {"f16" 0 "f32" 1 "tf32" 2 "u8" 3 "s8" 4 "s32" 5 "b1" 6 "u4" 7 "s4" 8 "bf16" 9 "f64" 10
+   "e4m3" 11 "e5m2" 12 "e3m2" 13 "e2m3" 14 "e2m1" 15})
+
+(defn- enum-attr-value
+  "An NVVM EnumAttr's case (`(dialect-attr \"nvvm\" M {:value \"c\"})`), nil when absent."
+  [a]
+  (when (and (seq? a) (= 'dialect-attr (first a))) (:value (nth a 3 nil))))
+
+(defn- int4-ptx-type? [t] (contains? #{"u4" "s4"} t))
+(defn- int8-ptx-type? [t] (contains? #{"u8" "s8"} t))
+(defn- integer-ptx-type? [t] (or (int4-ptx-type? t) (int8-ptx-type? t) (= "b1" t) (= "s32" t)))
+
+(defn- struct-literal "LLVM::LLVMStructType::getLiteral(ctx, body)." [body] (list 'dialect-type "llvm" "struct" {:body (vec body)}))
+
+(def ^:private f16x2 '(vector [2] f16))
+
+(defn- verify-segments
+  "getODSOperandIndexAndLength over the op's operandSegmentSizes: each segment's operand types."
+  [op]
+  (let [sizes (map long (c/array-values (c/get-attr op "operandSegmentSizes")))
+        types (vec (asm/op-operand-types op))]
+    (loop [sizes sizes start 0 out []]
+      (if-let [n (first sizes)]
+        (recur (rest sizes) (+ start (long n)) (conj out (subvec types (min start (count types)) (min (+ start (long n)) (count types)))))
+        out))))
+
+(defn- shape-of [op] (let [a (c/get-attr op "shape") m (when (seq? a) (nth a 3 nil))] [(:m m) (:n m) (:k m)]))
+
+(defn- interleave-comma [xs] (apply str (interpose ", " xs)))
+
+(defn- verify-mma-common
+  ;; the shared tail of MmaOp::verify and MmaSpOp::verify: the shape and dtype combination matched, the A, B and C operand
+  ;; segments' types, the result type
+  [op mma-shape expected-a expected-b expected-c allowed-shapes expected-result]
+  (let [segs (verify-segments op)
+        result (first (asm/op-result-types op))]
+    (or
+     ;; Check that we matched an existing shape/dtype combination.
+     (when (or (empty? expected-a) (empty? expected-b) (empty? expected-c) (not (some #(= mma-shape %) allowed-shapes)))
+       (c/op-error op (str "unimplemented variant for MMA shape <" (interleave-comma mma-shape) ">")))
+     ;; Verify the operand types for segments of A, B, and C operands.
+     (some (fn [[idx allowed]]
+             (let [seg (get segs idx [])]
+               (when-not (some #(= (vec %) seg) allowed)
+                 (c/op-error op (str "Could not match types for the " (["A" "B" "C"] idx) " operands; expected one of "
+                                     (apply str (map #(str (count %) "x" (pr/type-str (first %)) " ") allowed))
+                                     "but got " (interleave-comma (map pr/type-str seg)))))))
+           (map-indexed vector [expected-a expected-b expected-c]))
+     ;; Check the result type
+     (when-not (some #(= % result) expected-result)
+       (c/op-error op (str "Could not match allowed types for the result; expected one of "
+                           (interleave-comma (map pr/type-str expected-result)) " but got " (pr/type-str result)))))))
+
+(defn- m8-expectations
+  ;; MmaOp::verify's and MmaSpOp::verify's `mmaShape[0] == 8` branch; `b1-shape?` MmaOp's {8, 8, 128} for b1
+  [a-type b1-shape?]
+  (let [f32x8 (struct-literal (repeat 8 'f32))]
+    (cond-> {:a [] :b [] :c [] :shapes [] :result []}
+      (= "f16" a-type) (-> (update :a conj (repeat 2 f16x2)) (update :b conj (repeat 2 f16x2))
+                           (update :result conj (struct-literal (repeat 4 f16x2)) f32x8)
+                           (update :c conj (repeat 4 f16x2) (repeat 8 'f32)) (update :shapes conj [8 8 4]))
+      (= "f64" a-type) (-> (update :a conj ['f64]) (update :b conj ['f64]) (update :c conj ['f64 'f64])
+                           (update :result conj (struct-literal ['f64 'f64])) (update :shapes conj [8 8 4]))
+      (integer-ptx-type? a-type) (-> (update :a conj ['i32]) (update :b conj ['i32]) (update :c conj ['i32 'i32])
+                                     (update :result conj (struct-literal ['i32 'i32]))
+                                     (cond-> (int4-ptx-type? a-type) (update :shapes conj [8 8 32])
+                                             (int8-ptx-type? a-type) (update :shapes conj [8 8 16])
+                                             (and b1-shape? (= "b1" a-type)) (update :shapes conj [8 8 128]))))))
+
+(defn- ptx-types-of
+  "accumPtxType and resultPtxType: the PTX types C's first type and the result infer to (as accumulators)."
+  [op]
+  (let [segs (verify-segments op)]
+    [(infer-operand-mma-type identity (first (get segs 2)) true) (infer-operand-mma-type identity (first (asm/op-result-types op)) true)]))
+
+(defn- verify-mma
+  ;; mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: MmaOp::verify
+  [op]
+  (let [mma-shape (shape-of op)
+        a-type (enum-attr-value (c/get-attr op "multiplicandAPtxType"))
+        b-type (enum-attr-value (c/get-attr op "multiplicandBPtxType"))
+        f16x2x2 (struct-literal [f16x2 f16x2]) f32x4 (struct-literal (repeat 4 'f32)) s32x4 (struct-literal (repeat 4 'i32))]
+    ;; the PTX type is set by the parser whenever it is inferable; the C++ dereferences it unchecked
+    (when a-type
+      (let [m16 (when (= 16 (first mma-shape))
+                  (let [[k-factor frag result]
+                        (case a-type
+                          "tf32" [4 'i32 [f32x4]]
+                          "bf16" [8 'i32 [f32x4]]
+                          "f16" [8 f16x2 [f16x2x2 f32x4]]
+                          ;; FP8 (m16n8k16 / m16n8k32) packs 4 values per 32-bit register, same as s8/u8, but the accumulator
+                          ;; is f16 or f32 (not integer).
+                          ("e4m3" "e5m2") [16 'i32 [f16x2x2 f32x4]]
+                          ("s4" "u4") [32 nil []]
+                          "b1" [128 nil []]
+                          ("s8" "u8") [16 nil []]
+                          nil)]
+                    (if-not k-factor
+                      {:error (str "invalid shape or multiplicand type: " a-type)}
+                      (let [int? (integer-ptx-type? a-type)
+                            frag (if int? 'i32 frag)
+                            k (long k-factor)
+                            unit-a (* (quot 16 8) (quot (long (nth mma-shape 2)) k))
+                            unit-b (* (quot (long (nth mma-shape 1)) 8) (quot (long (nth mma-shape 2)) k))]
+                        {:a [(repeat unit-a frag)] :b [(repeat unit-b frag)]
+                         :c (if int? [(repeat 4 'i32)] [(repeat 2 f16x2) (repeat 4 'f32)])
+                         :result (if int? (conj result s32x4) result)
+                         :shapes [[16 8 k] [16 8 (* 2 k)]]
+                         :ctype (let [[accum res] (ptx-types-of op)] (when (not= res accum) (c/op-error op "ctype does not match dtype")))}))))
+            m8 (when (= 8 (first mma-shape)) (m8-expectations a-type true))
+            e (merge-with into {:a [] :b [] :c [] :shapes [] :result []} (dissoc m16 :error :ctype) m8)]
+        (or (:error m16)
+            (:ctype m16)
+            (verify-mma-common op mma-shape (:a e) (:b e) (:c e) (:shapes e) (:result e))
+            ;; Ensure that binary MMA variants have a b1 MMA operation defined.
+            (when (and (= "b1" a-type) (nil? (c/get-attr op "b1Op"))) (c/op-error op "op requires b1Op attribute"))
+            ;; Ensure int4/int8 MMA variants specify the accum overflow behavior attribute.
+            (when (and (or (int4-ptx-type? a-type) (int8-ptx-type? a-type)) (nil? (c/get-attr op "intOverflowBehavior")))
+              (c/op-error op "op requires intOverflowBehavior attribute"))
+            ;; Validate layout combinations: only m8n8k4 with f16 can use other layout combinations.
+            (when-not (and (= [8 8 4] mma-shape) (= "f16" a-type))
+              (when (or (not= "row" (enum-attr-value (c/get-attr op "layoutA"))) (not= "col" (enum-attr-value (c/get-attr op "layoutB"))))
+                (c/op-error op (str "requires layoutA = #nvvm.mma_layout<row> and layoutB = #nvvm.mma_layout<col> for shape <"
+                                    (interleave-comma mma-shape) "> with element types " a-type " and " b-type
+                                    ". Only m8n8k4 with f16 supports other layouts.")))))))))
+
+(defn- verify-mma-sp
+  ;; mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: MmaSpOp::verify
+  [op]
+  (let [mma-shape (shape-of op)
+        a-type (enum-attr-value (c/get-attr op "multiplicandAPtxType"))
+        f16x2x2 (struct-literal [f16x2 f16x2]) f32x4 (struct-literal (repeat 4 'f32)) s32x4 (struct-literal (repeat 4 'i32))]
+    (when a-type
+      (let [m16 (when (= 16 (first mma-shape))
+                  (let [[k-factor frag result shapes]
+                        (case a-type
+                          "tf32" [4 'i32 [f32x4] [[16 8 8] [16 8 16]]]
+                          "bf16" [8 'i32 [f32x4] [[16 8 16] [16 8 32]]]
+                          "f16" [8 f16x2 [f16x2x2 f32x4] [[16 8 16] [16 8 32]]]
+                          ("s4" "u4") [32 nil [] [[16 8 64] [16 8 128]]]
+                          ("s8" "u8") [16 nil [] [[16 8 32] [16 8 64]]]
+                          ("e4m3" "e5m2" "e3m2" "e2m3" "e2m1") [16 'i32 [f16x2x2 f32x4] [[16 8 64]]]
+                          nil)]
+                    (if-not k-factor
+                      {:error (str "invalid shape or multiplicand type: " a-type)}
+                      (let [int? (integer-ptx-type? a-type)
+                            frag (if int? 'i32 frag)
+                            k (long k-factor)
+                            ;; For sparse MMA, A operand is compressed (2:4 sparsity means half the elements)
+                            unit-a (quot (* (quot 16 8) (quot (long (nth mma-shape 2)) k)) 2)
+                            unit-b (* (quot (long (nth mma-shape 1)) 8) (quot (long (nth mma-shape 2)) k))]
+                        {:a [(repeat unit-a frag)] :b [(repeat unit-b frag)]
+                         ;; integer: 4xi32; the FP8 types and the others: 2xf16x2 or 4xf32
+                         :c (if int? [(repeat 4 'i32)] [(repeat 2 f16x2) (repeat 4 'f32)])
+                         :result (if int? (conj result s32x4) result)
+                         :shapes shapes
+                         :ctype (let [[accum res] (ptx-types-of op)] (when (not= res accum) (c/op-error op "ctype does not match dtype")))}))))
+            m8 (when (= 8 (first mma-shape)) (m8-expectations a-type false))
+            e (merge-with into {:a [] :b [] :c [] :shapes [] :result []} (dissoc m16 :error :ctype) m8)
+            segs (verify-segments op)]
+        (or (:error m16)
+            (:ctype m16)
+            (verify-mma-common op mma-shape (:a e) (:b e) (:c e) (:shapes e) (:result e))
+            (when (and (or (int4-ptx-type? a-type) (int8-ptx-type? a-type)) (nil? (c/get-attr op "intOverflowBehavior")))
+              (c/op-error op "op requires intOverflowBehavior attribute"))
+            ;; Validate sparse metadata type (should be i32)
+            (when (not= 'i32 (first (get segs 3))) (c/op-error op "sparse metadata must be i32 type"))
+            ;; Validate sparsity selector type (should be i32)
+            (when (not= 'i32 (first (get segs 4))) (c/op-error op "sparsity selector must be i32 type")))))))
+
+(defn- verify-block-scale
+  ;; mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: MmaBlockScaleOp::verify (`sparse` false) and MmaSpBlockScaleOp::verify
+  ;; (true): each failing check emits its error and the next runs on; the first emitted is the op's failure
+  [sparse op]
+  (if (and sparse (nil? (c/get-attr op "orderedMetadata")))
+    (c/op-error op "'orderedMetadata' attribute is mandatory")
+    (let [[m n k] (shape-of op)
+          a (enum-attr-value (c/get-attr op "multiplicandAPtxType"))
+          b (enum-attr-value (c/get-attr op "multiplicandBPtxType"))
+          kind (enum-attr-value (c/get-attr op "kind"))
+          svs (enum-attr-value (c/get-attr op "scaleVecSize"))
+          fmt (enum-attr-value (c/get-attr op "blockScaleFormat"))
+          [k4 k8] (if sparse [128 64] [64 32])
+          geom (str "mma.m16n8k" k4)
+          errors (cond
+                   (and (= 16 m) (= 8 n) (= k4 k))
+                   (concat
+                    (when (or (not= "e2m1" a) (not= "e2m1" b))
+                      [(str "unsupported MMATypes attribute for " geom ".(mxf4nvf4|mxf4)")])
+                    (case kind
+                      "mxf4" (concat (when (not= "x2" svs) [(str "unsupported ScaleVecSize attribute for " geom ".mxf4")])
+                                     (when (not= "ue8m0" fmt) [(str "unsupported BlockScaleFormat attribute for " geom ".mxf4")]))
+                      "mxf4nvf4" (when-not (or (and (= "x2" svs) (= "ue8m0" fmt))
+                                               (and (= "x4" svs) (or (= "ue4m3" fmt) (= "ue8m0" fmt))))
+                                   [(str "unsupported ScaleVecSize and BlockScaleFormat attributes for " geom ".mxf4nvf4")])
+                      [(str "unsupported Kind attribute for " geom)]))
+                   (and (= 16 m) (= 8 n) (= k8 k))
+                   (when-not (and (= "mxf8f6f4" kind) (= "x1" svs) (= "ue8m0" fmt))
+                     [(str "unsupported Kind, ScaleVecSize and BlockScaleFormat attributes for mma.m16n8k" k8)])
+                   :else [(if sparse "unsupported Geom for sparse mma with block scaling" "unsupported Geom for mma with block scaling")])]
+      (when-let [e (first errors)] (c/op-error op e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the registrations
 
-(asm/register-op! "nvvm.mma.sync" {:parse parse-mma :print print-mma :verify (c/with-ods-verify nil)})
-(asm/register-op! "nvvm.mma.sp.sync" {:parse parse-mma-sp :print print-mma-sp :verify (c/with-ods-verify nil)})
+(asm/register-op! "nvvm.mma.sync" {:parse parse-mma :print print-mma :verify (c/with-ods-verify verify-mma)})
+(asm/register-op! "nvvm.mma.sp.sync" {:parse parse-mma-sp :print print-mma-sp :verify (c/with-ods-verify verify-mma-sp)})
 (asm/register-op! "nvvm.mma.block_scale" {:parse (partial parse-block-scale false) :print (partial print-block-scale false)
-                                          :verify (c/with-ods-verify nil)})
+                                          :verify (c/with-ods-verify (partial verify-block-scale false))})
 (asm/register-op! "nvvm.mma.sp.block_scale" {:parse (partial parse-block-scale true) :print (partial print-block-scale true)
-                                             :verify (c/with-ods-verify nil)})
+                                             :verify (c/with-ods-verify (partial verify-block-scale true))})
