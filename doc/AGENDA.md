@@ -1,6 +1,6 @@
 # Agenda
 
-Where the work stands, as of 2026-12-08, 20:15 UTC. This file is rewritten as things change. The history is in
+Where the work stands, as of 2026-12-08, 23:00 UTC. This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md) and in the journals at the tags (list at the end). The agenda before this rewrite (272 lines, as of
 2026-12-06) is at commit `e1b520659`: `git show e1b520659:doc/AGENDA.md`.
 
@@ -16,11 +16,15 @@ deferred or pending; n/a and budget classes outside the denominator, each citing
   classed), the Rust records (`rust-records-1208`), queue 622 (JB5: java.base 96.1% of its API's members; JB5Own's golden review),
   the alliin harvest (`alliin-harvest-1208`) and the core survey (doc/CORE-SURVEY.md).
 - **The gate build** at key `be3d7933` (2026-12-08, 13,179 s), in `.tmp/gate-exe/be3d7933e0b62a1d2e18`.
-- **Tonight:** 622's compiled rows recorded on the gate build (t05627 and t08762 pass; t05627 leaves `:util-classes`), the
-  matrix and the scores re-recorded (`3aa1334c2`: `bin/reap` 60 of 60 cells, 0 problems; `bin/crops-score --judge --strict` 0
-  problems; `bin/records-check` 0 problems), then `next` fast-forwarded to the line and the essential gate. On a pass: main
-  fast-forwarded and pushed to origin, the tag pushed, the journal started over, all without waiting for the user (the user,
-  2026-12-08). On a failure: nothing pushed, the faults fixed in the next cycle.
+- **Done (2026-12-08):** the tag `arbace-reaps-15-crops-v1` on `cc380a1e7`, pushed to origin with main; the journal started
+  over. Before that, 622's compiled rows were recorded on the gate build (t05627 and t08762 pass; t05627 leaves `:util-classes`)
+  and the matrix and scores re-recorded (`3aa1334c2`: `bin/reap` 60 of 60 cells, `bin/crops-score --judge --strict` and
+  `bin/records-check` 0 problems).
+- **The essential gate:**
+  - its first run (150 min) failed two RISC-V steps on the shared asm corpus, whose stamp was current while llvm's RISC-V
+    members were missing; nothing was pushed then;
+  - the corpus was extracted again and the gate run again on the same commit: passed (the two steps and the canary);
+  - the code fault is fixed on `asm-ensure-1208` (`64857dacf`), to merge after the tag (JOURNAL.md, 2026-12-08).
 - The milestone's record: doc/FULL-SUPPORT-SURVEY.md, "REAP v4's divergences".
 
 ## The crops' scores
@@ -36,6 +40,9 @@ JavaScript (surveyed).
 ## Next, in rough order
 
 1. **After the tag (12-09).**
+   - `asm-ensure-1208` (`64857dacf`): `bin/repr-asm corpus ensure` checks the members, not just the stamp, and `extract` fails
+     on any pin's failed tar.
+   - The user: retire /root/alliin and /root/jdk26slim (main is pushed with the harvest).
    - MLIR's row (ML11, `mac/mlir2-row`, doc/mlir/ROW.md §7's hand edits): lands as the sixteenth row, its gate fragment
      `test/gate/crops/mlir.edn` spliced (13 steps), its budget measured on this host (the VM's `mlir-essential` 140 s against the
      120 s chain target; `mlir-full` 919 s against its 864 s half share: 633-D14's fallbacks). Before it: N8 (the AOT digests hash
@@ -113,8 +120,9 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 
 ## History (pointers)
 
-- [JOURNAL.md](JOURNAL.md): everything since 2026-11-07, append-only.
+- [JOURNAL.md](JOURNAL.md): everything since 2026-12-08, append-only.
 - Journals at the tags:
+  - [`arbace-reaps-15-crops-v1`](https://github.com/arbace/arbace/blob/arbace-reaps-15-crops-v1/doc/JOURNAL.md): 2026-11-07 to 12-08;
   - [`arbace-reaps-4-crops-v1`](https://github.com/arbace/arbace/blob/arbace-reaps-4-crops-v1/doc/JOURNAL.md): 2026-11-01 to 11-07;
   - [`arbace-reaps-3-crops-v2`](https://github.com/arbace/arbace/blob/arbace-reaps-3-crops-v2/doc/JOURNAL.md): 2026-10-27 to 11-01;
   - [`arbace-reaps-3-crops-v1`](https://github.com/arbace/arbace/blob/arbace-reaps-3-crops-v1/doc/JOURNAL.md): 2026-10-20 to 10-27;
@@ -122,7 +130,7 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
     2026-10-15 to 10-20;
   - [`arbace-inside-itself-v1`](https://github.com/arbace/arbace/blob/arbace-inside-itself-v1/doc/JOURNAL.md): 2026-10-11 to 10-15;
   - the frozen branches `arbace-for-golang` and `arbace-for-java-26`, before that.
-- Milestones since the last tag (`arbace-reaps-4-crops-v1`, 2026-11-07), with no tag of their own: eleven more REAP rows (fifteen
+- Milestones between the tags `arbace-reaps-4-crops-v1` (2026-11-07) and `arbace-reaps-15-crops-v1` (2026-12-08), with no tag of their own: eleven more REAP rows (fifteen
   in all); every crop at 100 completeness (2026-11-30); the JVM-free essential gate (2026-12-01); the seeds `3c48859d` (11-17) and
   `c8aea390` (11-30); every crop at 100/100/100 (2026-12-08).
 - Older agenda sections are in git history: `e1b520659` (2026-12-06, the goal's Rust and Ghidra phases, the branches' states) and
