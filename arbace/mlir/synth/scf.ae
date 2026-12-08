@@ -1,0 +1,570 @@
+(ns arbace.mlir.synth.scf
+  "The synthetic corpus's scf family (doc/mlir/SYNTH.md): scf.for's trip counts signed and unsigned at every width (SCFOps.td's
+  rules: the trip count max(0, ceil((UB - LB) / Step)), the induction variable LB + j*Step, LB + n*Step representable, else
+  undefined and not generated), loops with several iter_args, nested scf.if with results, scf.while (do-while form too) for
+  gcd, popcount, bit length, digit sums and Collatz, scf.index_switch, nested loops with carried values, scf.parallel with
+  scf.reduce (associative and commutative combiners: the result is the same in every order) and scf.if inside loops. Every
+  expectation computed by running the program's definition here on arbace.mlir.synth.num's integers (arith's ops wrap modulo
+  2^n), not by a run."
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.prog :as p]
+            [arbace.mlir.synth.arith :as a]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def for-rule
+  "SCFOps.td:154-332 (for): LB, UB, Step signed, or unsigned with unsignedCmp; the step strictly positive; the trip count n =
+  max(0, ceil((UB - LB) / Step)) in arbitrary precision, the induction variable LB + j*Step for j < n; LB + n*Step not
+  representable in the type undefined (not generated); iter_args carried, the results the last yield's")
+
+(def while-rule
+  "SCFOps.td:1000-1152 (while): the before region run first, scf.condition's flag ends the loop (its other operands the
+  results) or passes them to the after region, whose scf.yield feeds the before region again")
+
+(def if-rule "SCFOps.td:713-814 (if): the then region when the condition is true, else the else region; the results the region's yield")
+
+(defn- prog [name title rules body & [decls]]
+  {:path (str "scf/" name ".mlir")
+   :text (p/program {:family "scf" :title title :rules rules :body body :decls decls :run :llvm})})
+
+(def widths [8 16 32 64 7 33])
+
+(defn- ity [w] (a/ity w))
+(defn- lit [w x] (n/int-lit w x))
+(defn- ipr [w x] (n/int-print w x))
+
+(defn- indent [k ls] (let [sp (apply str (repeat k " "))] (map #(if (map? %) % (str sp %)) ls)))
+
+(defn- print-vec
+  "Lines gathering the scalar values NAMES (of type TY) into a vector and printing it after LABEL, the expected texts EXPECT."
+  [vname names ty label expect]
+  (let [nn (count names)]
+    (concat [(str "%" vname " = vector.from_elements " (str/join ", " names) " : " (p/vty nn ty))]
+            (p/label-print label (str "%" vname) (p/vty nn ty) (p/vec-text nn expect)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.for's trip counts
+
+(defn- trip
+  "The induction variable's values of scf.for (signed or unsigned) at width w from lb to ub by st (each given as its value in
+  that reading), or nil when the loop is undefined (a step not positive, LB + n*Step not representable)."
+  [signed w lb ub st]
+  (let [ok? (if signed #(n/fits-s? w %) #(n/fits-u? w %))]
+    (when (and (pos? st) (ok? lb) (ok? ub) (ok? st))
+      (let [nt (max 0 (n/ceil-div (- ub lb) st))]
+        (when (and (ok? (+ lb (* nt st))) (<= nt 4096))
+          (vec (for [j (range nt)] (+ lb (* j st)))))))))
+
+(defn- for-cases [signed w]
+  (let [mx (if signed (n/smax w) (n/umax w))
+        mn (if signed (n/smin w) 0)
+        h (n/pow2 (dec w))
+        q (n/pow2 (- w 2))
+        cands (concat
+               [[0 10 1] [0 10 3] [0 10 10] [0 10 11] [5 5 1] [10 0 1] [0 1 1] [3 40 7]
+                [(- mx 9) mx 3] [(- mx 10) mx 3] [(- mx 6) mx 2] [mn (+ mn 9) 4] [mn (+ mn 25) 8] [(- mx 3) (- mx 1) 5]
+                [0 mx (quot mx 3)] [1 mx (quot mx 2)] [0 (inc (quot mx 2)) (quot mx 2)]]
+               (if signed
+                 [[-5 5 2] [-10 -1 4] [-3 3 1] [mn mx (- h 1)] [(- q) q (dec q)] [-1 0 1] [5 -5 1] [mn (- mn) h]]
+                 [[1 (inc h) (dec h)] [(- h 2) (+ h 3) 1] [(dec h) (inc h) 1] [0 mx h] [(- mx 1) mx 1]]))]
+    (vec (distinct (filter (fn [[lb ub st]] (trip signed w lb ub st)) cands)))))
+
+(defn- for-program [signed w]
+  (let [cs (for-cases signed w) t (ity w)]
+    (prog (str "for-" (if signed "signed" "unsigned") "-i" w)
+          (str "scf.for" (if signed "" " unsigned") " over i" w ": trip counts, the sum, xor and last value of the induction variable")
+          [for-rule
+           (str "each case LB UB Step (" (if signed "signed" "unsigned") "): the count, the sum and xor of the induction variable's values and the last one, in i" w " (wrapped)")
+           "cases whose LB + n*Step is not representable (e.g. LB = max - 10, Step 3) are not generated"
+           a/print-rule-int]
+          (concat
+           [(str "%zero = arith.constant 0 : " t) (str "%one = arith.constant 1 : " t)]
+           (apply concat
+                  (for [[k [lb ub st]] (map-indexed vector cs)
+                        :let [ivs (trip signed w lb ub st)
+                              cnt (n/s w (count ivs))
+                              sum (n/s w (reduce + 0 ivs))
+                              x (n/s w (reduce (fn [acc v] (n/int-op :xori w acc v)) 0 ivs))
+                              last (if (seq ivs) (n/s w (peek ivs)) 0)]]
+                    (concat
+                     [(str "%lb" k " = arith.constant " (lit w lb) " : " t)
+                      (str "%ub" k " = arith.constant " (lit w ub) " : " t)
+                      (str "%st" k " = arith.constant " (lit w st) " : " t)
+                      (str "%n" k ", %s" k ", %x" k ", %l" k " = scf.for " (if signed "" "unsigned ") "%iv" k " = %lb" k " to %ub" k
+                           " step %st" k " iter_args(%a" k " = %zero, %b" k " = %zero, %c" k " = %zero, %d" k " = %zero) -> ("
+                           (str/join ", " (repeat 4 t)) ") : " t " {")
+                      (str "  %a2_" k " = arith.addi %a" k ", %one : " t)
+                      (str "  %b2_" k " = arith.addi %b" k ", %iv" k " : " t)
+                      (str "  %c2_" k " = arith.xori %c" k ", %iv" k " : " t)
+                      (str "  scf.yield %a2_" k ", %b2_" k ", %c2_" k ", %iv" k " : " (str/join ", " (repeat 4 t)))
+                      "}"]
+                     (print-vec (str "v" k) [(str "%n" k) (str "%s" k) (str "%x" k) (str "%l" k)] t
+                                (str "for " (ipr w lb) " " (ipr w ub) " " (ipr w st) ": ") (map #(ipr w %) [cnt sum x last])))))))))
+
+(defn- for-index-program []
+  (let [cs (for-cases true 64)]
+    (prog "for-index" "scf.for over index (64 bits, signed): trip counts, the sum, xor and last value of the induction variable"
+          [for-rule "index is 64 bits; ConvertVectorToLLVM.cpp:1674: index printed by printU64" a/print-rule-int]
+          (concat
+           ["%zero = arith.constant 0 : index" "%one = arith.constant 1 : index"]
+           (apply concat
+                  (for [[k [lb ub st]] (map-indexed vector cs)
+                        :let [ivs (trip true 64 lb ub st)
+                              vals [(count ivs) (reduce + 0 ivs) (reduce (fn [acc v] (n/int-op :xori 64 acc v)) 0 ivs)
+                                    (if (seq ivs) (peek ivs) 0)]]]
+                    (concat
+                     [(str "%lb" k " = arith.constant " lb " : index")
+                      (str "%ub" k " = arith.constant " ub " : index")
+                      (str "%st" k " = arith.constant " st " : index")
+                      (str "%n" k ", %s" k ", %x" k ", %l" k " = scf.for %iv" k " = %lb" k " to %ub" k " step %st" k
+                           " iter_args(%a" k " = %zero, %b" k " = %zero, %c" k " = %zero, %d" k " = %zero) -> (index, index, index, index) {")
+                      (str "  %a2_" k " = arith.addi %a" k ", %one : index")
+                      (str "  %b2_" k " = arith.addi %b" k ", %iv" k " : index")
+                      (str "  %c2_" k " = arith.xori %c" k ", %iv" k " : index")
+                      (str "  scf.yield %a2_" k ", %b2_" k ", %c2_" k ", %iv" k " : index, index, index, index")
+                      "}"]
+                     (print-vec (str "v" k) [(str "%n" k) (str "%s" k) (str "%x" k) (str "%l" k)] "index"
+                                (str "for " lb " " ub " " st ": ") (map #(ipr :index %) vals)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; nested scf.if
+
+(defn- classify
+  "The nested ifs' definition: [class value] of x at width w."
+  [w x t]
+  (cond (n/cmpi :slt w x 0) (if (n/cmpi :slt w x t) [0 (n/int-op :subi w 0 x)] [1 (n/int-op :addi w x x)])
+        (= x 0) [2 0]
+        (not= 0 (n/int-op :andi w x 1)) [4 (n/int-op :addi w (n/int-op :muli w x 3) 1)]
+        :else [3 (n/int-op :shrsi w x 1)]))
+
+(defn- nested-if-program [w]
+  (let [t (ity w) xs (vec (distinct (concat (n/int-edges w) (map #(n/s w %) [-7 6 9 -100 100 12]))))
+        thr (- (min 100 (quot (n/smax w) 2)))
+        rs (map #(classify w % thr) xs)]
+    (prog (str "nested-if-i" w) (str "nested scf.if with two results each over i" w)
+          [if-rule
+           (str "x < 0: (x < " thr ": class 0, -x; else class 1, x + x); x = 0: class 2, 0; x odd: class 4, 3x + 1; else class 3, x >> 1 (arithmetic), wrapped in i" w)
+           a/print-rule-int]
+          (concat
+           [(str "%zero = arith.constant 0 : " t) (str "%one = arith.constant 1 : " t) (str "%three = arith.constant 3 : " t)
+            (str "%thr = arith.constant " thr " : " t)]
+           (for [c (range 5)] (str "%k" c " = arith.constant " c " : " t))
+           (apply concat
+                  (for [[k x] (map-indexed vector xs)]
+                    [(str "%x" k " = arith.constant " (lit w x) " : " t)
+                     (str "%neg" k " = arith.cmpi slt, %x" k ", %zero : " t)
+                     (str "%cl" k ", %y" k " = scf.if %neg" k " -> (" t ", " t ") {")
+                     (str "  %big" k " = arith.cmpi slt, %x" k ", %thr : " t)
+                     (str "  %r" k ":2 = scf.if %big" k " -> (" t ", " t ") {")
+                     (str "    %ng" k " = arith.subi %zero, %x" k " : " t)
+                     (str "    scf.yield %k0, %ng" k " : " t ", " t)
+                     "  } else {"
+                     (str "    %db" k " = arith.addi %x" k ", %x" k " : " t)
+                     (str "    scf.yield %k1, %db" k " : " t ", " t)
+                     "  }"
+                     (str "  scf.yield %r" k "#0, %r" k "#1 : " t ", " t)
+                     "} else {"
+                     (str "  %isz" k " = arith.cmpi eq, %x" k ", %zero : " t)
+                     (str "  %q" k ":2 = scf.if %isz" k " -> (" t ", " t ") {")
+                     (str "    scf.yield %k2, %zero : " t ", " t)
+                     "  } else {"
+                     (str "    %low" k " = arith.andi %x" k ", %one : " t)
+                     (str "    %odd" k " = arith.cmpi ne, %low" k ", %zero : " t)
+                     (str "    %o" k ":2 = scf.if %odd" k " -> (" t ", " t ") {")
+                     (str "      %m" k " = arith.muli %x" k ", %three : " t)
+                     (str "      %m1_" k " = arith.addi %m" k ", %one : " t)
+                     (str "      scf.yield %k4, %m1_" k " : " t ", " t)
+                     "    } else {"
+                     (str "      %h" k " = arith.shrsi %x" k ", %one : " t)
+                     (str "      scf.yield %k3, %h" k " : " t ", " t)
+                     "    }"
+                     (str "    scf.yield %o" k "#0, %o" k "#1 : " t ", " t)
+                     "  }"
+                     (str "  scf.yield %q" k "#0, %q" k "#1 : " t ", " t)
+                     "}"]))
+           (print-vec "cls" (for [k (range (count xs))] (str "%cl" k)) t "classes: " (map #(ipr w (first %)) rs))
+           (print-vec "ys" (for [k (range (count xs))] (str "%y" k)) t "values: " (map #(ipr w (second %)) rs))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.while
+
+(defn- gcd-steps
+  "Euclid on the unsigned values of a and b at width w: [gcd steps]."
+  [w a b]
+  (loop [x (n/u w a) y (n/u w b) k 0]
+    (if (zero? y) [x k] (recur y (rem x y) (inc k)))))
+
+(defn- gcd-program [w]
+  (let [t (ity w) es (n/int-edges w)
+        pairs (vec (distinct (concat (for [x (take 6 es) y (take 6 es)] [x y])
+                                     (map (fn [[x y]] [(n/s w x) (n/s w y)]) [[48 18] [17 5] [1071 462] [(n/smax w) 6] [(n/umax w) 15]
+                                                                         [(n/pow2 (dec w)) (n/pow2 (- w 2))]]))))]
+    (prog (str "while-gcd-i" w) (str "scf.while: Euclid's gcd of unsigned i" w " pairs and its step count")
+          [while-rule "the before region: b != 0 (arith.cmpi ne); the after region: (a, b) := (b, a remui b), the steps counted; remui by 0 never reached (ArithOps.td:774)"
+           a/print-rule-int]
+          (concat
+           [(str "%zero = arith.constant 0 : " t) (str "%one = arith.constant 1 : " t)]
+           (apply concat
+                  (for [[k [x y]] (map-indexed vector pairs)]
+                    [(str "%a" k " = arith.constant " (lit w x) " : " t)
+                     (str "%b" k " = arith.constant " (lit w y) " : " t)
+                     (str "%g" k ", %gb" k ", %gs" k " = scf.while (%p" k " = %a" k ", %q" k " = %b" k ", %s" k " = %zero) : ("
+                          t ", " t ", " t ") -> (" t ", " t ", " t ") {")
+                     (str "  %nz" k " = arith.cmpi ne, %q" k ", %zero : " t)
+                     (str "  scf.condition(%nz" k ") %p" k ", %q" k ", %s" k " : " t ", " t ", " t)
+                     "} do {"
+                     (str "^bb0(%pp" k ": " t ", %qq" k ": " t ", %ss" k ": " t "):")
+                     (str "  %r" k " = arith.remui %pp" k ", %qq" k " : " t)
+                     (str "  %s1_" k " = arith.addi %ss" k ", %one : " t)
+                     (str "  scf.yield %qq" k ", %r" k ", %s1_" k " : " t ", " t ", " t)
+                     "}"]))
+           (print-vec "gs" (for [k (range (count pairs))] (str "%g" k)) t "gcd: "
+                      (for [[x y] pairs] (ipr w (first (gcd-steps w x y)))))
+           (print-vec "ss" (for [k (range (count pairs))] (str "%gs" k)) t "steps: "
+                      (for [[x y] pairs] (ipr w (second (gcd-steps w x y)))))))))
+
+(defn- bits-loop
+  "The loop's definition: :popcount (x &= x - 1 until 0) or :bitlen (x >>= 1 unsigned until 0), the count."
+  [kind w x]
+  (loop [v (n/u w x) c 0]
+    (if (zero? v) c (recur (if (= kind :popcount) (n/u w (n/int-op :andi w v (n/int-op :subi w v 1))) (quot v 2)) (inc c)))))
+
+(defn- bits-program [kind w]
+  (let [t (ity w) xs (vec (distinct (concat (n/int-edges w) (map #(n/s w %) [3 5 12 255 256 1000]))))]
+    (prog (str "while-" (name kind) "-i" w)
+          (str "scf.while: " (if (= kind :popcount) "the population count by x & (x - 1)" "the bit length by unsigned shifts") " over i" w)
+          [while-rule
+           (if (= kind :popcount) "x := x andi (x subi 1) until x = 0, the steps counted" "x := x shrui 1 until x = 0, the steps counted")
+           a/print-rule-int]
+          (concat
+           [(str "%zero = arith.constant 0 : " t) (str "%one = arith.constant 1 : " t)]
+           (apply concat
+                  (for [[k x] (map-indexed vector xs)]
+                    (remove #{""}
+                    [(str "%x" k " = arith.constant " (lit w x) " : " t)
+                     (str "%c" k ":2 = scf.while (%v" k " = %x" k ", %n" k " = %zero) : (" t ", " t ") -> (" t ", " t ") {")
+                     (str "  %nz" k " = arith.cmpi ne, %v" k ", %zero : " t)
+                     (str "  scf.condition(%nz" k ") %v" k ", %n" k " : " t ", " t)
+                     "} do {"
+                     (str "^bb0(%vv" k ": " t ", %nn" k ": " t "):")
+                     (if (= kind :popcount)
+                       (str "  %d" k " = arith.subi %vv" k ", %one : " t)
+                       (str "  %w" k " = arith.shrui %vv" k ", %one : " t))
+                     (if (= kind :popcount) (str "  %w" k " = arith.andi %vv" k ", %d" k " : " t) "")
+                     (str "  %n1_" k " = arith.addi %nn" k ", %one : " t)
+                     (str "  scf.yield %w" k ", %n1_" k " : " t ", " t)
+                     "}"])))
+           (print-vec "cs" (for [k (range (count xs))] (str "%c" k "#1")) t (str (name kind) ": ")
+                      (for [x xs] (ipr w (bits-loop kind w x))))))))
+
+(defn- digit-sum [w x] (loop [v (n/u w x) s 0N] (if (zero? v) s (recur (quot v 10) (+ s (rem v 10))))))
+
+(defn- digits-program [w]
+  (let [t (ity w) xs (vec (distinct (concat (n/int-edges w) (map #(n/s w %) [9 10 99 100 12345 (n/umax w)]))))]
+    (prog (str "while-digits-i" w) (str "scf.while: the decimal digit sum of unsigned i" w " values")
+          [while-rule "s := s + x remui 10, x := x divui 10 until x = 0 (ArithOps.td:597, 774)" a/print-rule-int]
+          (concat
+           [(str "%zero = arith.constant 0 : " t) (str "%ten = arith.constant 10 : " t)]
+           (apply concat
+                  (for [[k x] (map-indexed vector xs)]
+                    [(str "%x" k " = arith.constant " (lit w x) " : " t)
+                     (str "%r" k ":2 = scf.while (%v" k " = %x" k ", %s" k " = %zero) : (" t ", " t ") -> (" t ", " t ") {")
+                     (str "  %nz" k " = arith.cmpi ne, %v" k ", %zero : " t)
+                     (str "  scf.condition(%nz" k ") %v" k ", %s" k " : " t ", " t)
+                     "} do {"
+                     (str "^bb0(%vv" k ": " t ", %ss" k ": " t "):")
+                     (str "  %dg" k " = arith.remui %vv" k ", %ten : " t)
+                     (str "  %q" k " = arith.divui %vv" k ", %ten : " t)
+                     (str "  %s1_" k " = arith.addi %ss" k ", %dg" k " : " t)
+                     (str "  scf.yield %q" k ", %s1_" k " : " t ", " t)
+                     "}"]))
+           (print-vec "ds" (for [k (range (count xs))] (str "%r" k "#1")) t "digit sums: " (for [x xs] (ipr w (digit-sum w x))))))))
+
+(defn- collatz
+  "The steps of Collatz's map (n even: n >> 1 unsigned; odd: 3n + 1, wrapped) from x until 1, at most 1000: [steps last]."
+  [w x]
+  (loop [v (n/s w x) k 0]
+    (if (or (= v 1) (>= k 1000)) [k v]
+        (recur (if (zero? (n/int-op :andi w v 1)) (n/int-op :shrui w v 1) (n/int-op :addi w (n/int-op :muli w v 3) 1)) (inc k)))))
+
+(defn- collatz-program [w]
+  (let [t (ity w) xs (vec (distinct (map #(n/s w %) (concat (range 1 16) [27 97 871 (n/smax w) (n/umax w) (n/pow2 (dec w))]))))]
+    (prog (str "while-collatz-i" w) (str "scf.while with scf.if in its after region: Collatz's steps over i" w ", at most 1000")
+          [while-rule if-rule "n even (andi 1 = 0): n shrui 1; odd: n muli 3 addi 1 (wrapped); until n = 1 or 1000 steps; the step count and the last n"
+           a/print-rule-int]
+          (concat
+           [(str "%zero = arith.constant 0 : " t) (str "%one = arith.constant 1 : " t) (str "%three = arith.constant 3 : " t)
+            (str "%cap = arith.constant 1000 : " t)]
+           (apply concat
+                  (for [[k x] (map-indexed vector xs)]
+                    [(str "%x" k " = arith.constant " (lit w x) " : " t)
+                     (str "%r" k ":2 = scf.while (%v" k " = %x" k ", %s" k " = %zero) : (" t ", " t ") -> (" t ", " t ") {")
+                     (str "  %ne" k " = arith.cmpi ne, %v" k ", %one : " t)
+                     (str "  %lt" k " = arith.cmpi slt, %s" k ", %cap : " t)
+                     (str "  %go" k " = arith.andi %ne" k ", %lt" k " : i1")
+                     (str "  scf.condition(%go" k ") %v" k ", %s" k " : " t ", " t)
+                     "} do {"
+                     (str "^bb0(%vv" k ": " t ", %ss" k ": " t "):")
+                     (str "  %lo" k " = arith.andi %vv" k ", %one : " t)
+                     (str "  %ev" k " = arith.cmpi eq, %lo" k ", %zero : " t)
+                     (str "  %nx" k " = scf.if %ev" k " -> (" t ") {")
+                     (str "    %h" k " = arith.shrui %vv" k ", %one : " t)
+                     (str "    scf.yield %h" k " : " t)
+                     "  } else {"
+                     (str "    %m" k " = arith.muli %vv" k ", %three : " t)
+                     (str "    %m1_" k " = arith.addi %m" k ", %one : " t)
+                     (str "    scf.yield %m1_" k " : " t)
+                     "  }"
+                     (str "  %s1_" k " = arith.addi %ss" k ", %one : " t)
+                     (str "  scf.yield %nx" k ", %s1_" k " : " t ", " t)
+                     "}"]))
+           (print-vec "st" (for [k (range (count xs))] (str "%r" k "#1")) t "steps: " (for [x xs] (ipr w (first (collatz w x)))))
+           (print-vec "ls" (for [k (range (count xs))] (str "%r" k "#0")) t "last: " (for [x xs] (ipr w (second (collatz w x)))))))))
+
+(defn- do-while-program [w]
+  (let [t (ity w)
+        f (fn [x] (n/int-op :addi w (n/int-op :muli w x 5) 3))
+        thr (n/s w (quot (n/smax w) 4))
+        run (fn [x0] (loop [x x0 k 0] (let [y (f x) k1 (inc k)] (if (and (n/cmpi :sge w y thr) (< k1 50)) (recur y k1) [y k1]))))
+        xs (vec (distinct (concat (take 8 (n/int-edges w)) (map #(n/s w %) [7 100 -100 (quot (n/smax w) 3)]))))]
+    (prog (str "do-while-i" w) (str "scf.while in do-while form (the body in the before region) over i" w)
+          [while-rule "the before region: y := x muli 5 addi 3 (wrapped), k := k + 1, continue while y >= max/4 (signed) and k < 50; the results y and k"
+           a/print-rule-int]
+          (concat
+           [(str "%zero = arith.constant 0 : " t) (str "%one = arith.constant 1 : " t) (str "%five = arith.constant 5 : " t)
+            (str "%three = arith.constant 3 : " t) (str "%thr = arith.constant " (lit w thr) " : " t) (str "%cap = arith.constant 50 : " t)]
+           (apply concat
+                  (for [[k x] (map-indexed vector xs)]
+                    [(str "%x" k " = arith.constant " (lit w x) " : " t)
+                     (str "%r" k ":2 = scf.while (%v" k " = %x" k ", %s" k " = %zero) : (" t ", " t ") -> (" t ", " t ") {")
+                     (str "  %m" k " = arith.muli %v" k ", %five : " t)
+                     (str "  %y" k " = arith.addi %m" k ", %three : " t)
+                     (str "  %s1_" k " = arith.addi %s" k ", %one : " t)
+                     (str "  %ge" k " = arith.cmpi sge, %y" k ", %thr : " t)
+                     (str "  %lt" k " = arith.cmpi slt, %s1_" k ", %cap : " t)
+                     (str "  %go" k " = arith.andi %ge" k ", %lt" k " : i1")
+                     (str "  scf.condition(%go" k ") %y" k ", %s1_" k " : " t ", " t)
+                     "} do {"
+                     (str "^bb0(%yy" k ": " t ", %kk" k ": " t "):")
+                     (str "  scf.yield %yy" k ", %kk" k " : " t ", " t)
+                     "}"]))
+           (print-vec "ys" (for [k (range (count xs))] (str "%r" k "#0")) t "y: " (for [x xs] (ipr w (first (run x)))))
+           (print-vec "ks" (for [k (range (count xs))] (str "%r" k "#1")) t "k: " (for [x xs] (ipr w (second (run x)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.index_switch
+
+(defn- index-switch-program []
+  (let [vals [0 1 2 3 4 5 6 7 8 99 100 101 -1 1000000007]
+        f (fn [v] (condp = v 0 10 2 (* v 3) 5 -5 7 (n/s 32 (* v v)) 100 (n/s 32 (+ v 1)) (n/s 32 (n/s 64 (- v)))))]
+    (prog "index-switch" "scf.index_switch over index values: cases 0, 2, 5, 7, 100 and the default"
+          ["SCFOps.td:1153-1220 (index_switch): the region of the case equal to the argument, else the default region; the results its yield"
+           "case 0: 10; case 2: v * 3; case 5: -5; case 7: v * v; case 100: v + 1; default: index_cast (0 - v) to i32 (ArithOps.td:1785: truncated)"
+           a/print-rule-int]
+          (concat
+           ["%c3 = arith.constant 3 : i32" "%c10 = arith.constant 10 : i32" "%cm5 = arith.constant -5 : i32" "%one = arith.constant 1 : i32"
+            "%z = arith.constant 0 : index"]
+           (apply concat
+                  (for [[k v] (map-indexed vector vals)]
+                    [(str "%v" k " = arith.constant " v " : index")
+                     (str "%vi" k " = arith.index_cast %v" k " : index to i32")
+                     (str "%r" k " = scf.index_switch %v" k " -> i32")
+                     "case 0 {" "  scf.yield %c10 : i32" "}"
+                     "case 2 {" (str "  %t" k " = arith.muli %vi" k ", %c3 : i32") (str "  scf.yield %t" k " : i32") "}"
+                     "case 5 {" "  scf.yield %cm5 : i32" "}"
+                     "case 7 {" (str "  %q" k " = arith.muli %vi" k ", %vi" k " : i32") (str "  scf.yield %q" k " : i32") "}"
+                     "case 100 {" (str "  %p" k " = arith.addi %vi" k ", %one : i32") (str "  scf.yield %p" k " : i32") "}"
+                     "default {" (str "  %ng" k " = arith.subi %z, %v" k " : index") (str "  %d" k " = arith.index_cast %ng" k " : index to i32")
+                     (str "  scf.yield %d" k " : i32") "}"]))
+           (print-vec "rs" (for [k (range (count vals))] (str "%r" k)) "i32" "switch: " (for [v vals] (ipr 32 (f v))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; nested loops with carried values
+
+(defn- nested-program [w]
+  (let [t (ity w)
+        tri (fn [nn] (reduce (fn [acc [i j]] (n/int-op :addi w acc (n/int-op :xori w (n/int-op :muli w i j) (+ i j)))) 0
+                             (for [i (range nn) j (range (inc i))] [i j])))
+        deep (fn [] (reduce (fn [acc [i j k]] (n/int-op :addi w (n/int-op :muli w acc 3) (+ i (* 2 j) (* 5 k)))) 1
+                            (for [i (range 0 7 2) j (range 1 10 3) k (range 4)] [i j k])))
+        cnt (fn [nn] (reduce (fn [acc [i j]] (if (zero? (rem (+ i j) 3)) (inc acc) acc)) 0 (for [i (range nn) j (range i nn)] [i j])))
+        ns [0 1 5 17 40]]
+    (prog (str "for-nested-i" w) (str "nested scf.for with values carried through both levels over i" w)
+          [for-rule if-rule
+           "triangle N: the sum over i < N, j <= i of (i muli j) xori (i addi j); deep: acc := acc * 3 + i + 2j + 5k over i in [0,7) step 2, j in [1,10) step 3, k in [0,4), from 1; count N: the pairs i <= j < N with (i + j) remui 3 = 0, by scf.if; all wrapped"
+           a/print-rule-int]
+          (concat
+           [(str "%zero = arith.constant 0 : " t) (str "%one = arith.constant 1 : " t) (str "%two = arith.constant 2 : " t)
+            (str "%three = arith.constant 3 : " t) (str "%five = arith.constant 5 : " t)
+            "%i0 = arith.constant 0 : index" "%i1 = arith.constant 1 : index" "%i2 = arith.constant 2 : index"
+            "%i3 = arith.constant 3 : index" "%i4 = arith.constant 4 : index" "%i7 = arith.constant 7 : index" "%i10 = arith.constant 10 : index"]
+           (apply concat
+                  (for [[k nn] (map-indexed vector ns)]
+                    [(str "%n" k " = arith.constant " nn " : index")
+                     (str "%tr" k " = scf.for %i = %i0 to %n" k " step %i1 iter_args(%acc = %zero) -> (" t ") {")
+                     "  %ip1 = arith.addi %i, %i1 : index"
+                     "  %iw = arith.index_cast %i : index to " t
+                     (str "  %in = scf.for %j = %i0 to %ip1 step %i1 iter_args(%acc2 = %acc) -> (" t ") {")
+                     (str "    %jw = arith.index_cast %j : index to " t)
+                     (str "    %p = arith.muli %iw, %jw : " t)
+                     (str "    %s = arith.addi %iw, %jw : " t)
+                     (str "    %x = arith.xori %p, %s : " t)
+                     (str "    %a = arith.addi %acc2, %x : " t)
+                     (str "    scf.yield %a : " t)
+                     "  }"
+                     (str "  scf.yield %in : " t)
+                     "}"
+                     (str "%ct" k " = scf.for %i = %i0 to %n" k " step %i1 iter_args(%acc = %zero) -> (" t ") {")
+                     (str "  %in = scf.for %j = %i to %n" k " step %i1 iter_args(%acc2 = %acc) -> (" t ") {")
+                     "    %s = arith.addi %i, %j : index"
+                     "    %r = arith.remui %s, %i3 : index"
+                     "    %z = arith.cmpi eq, %r, %i0 : index"
+                     (str "    %a = scf.if %z -> (" t ") {")
+                     (str "      %a1 = arith.addi %acc2, %one : " t)
+                     (str "      scf.yield %a1 : " t)
+                     "    } else {"
+                     (str "      scf.yield %acc2 : " t)
+                     "    }"
+                     (str "    scf.yield %a : " t)
+                     "  }"
+                     (str "  scf.yield %in : " t)
+                     "}"]))
+           (print-vec "trv" (for [k (range (count ns))] (str "%tr" k)) t "triangle: " (for [nn ns] (ipr w (tri nn))))
+           (print-vec "ctv" (for [k (range (count ns))] (str "%ct" k)) t "count: " (for [nn ns] (ipr w (cnt nn))))
+           [(str "%dp = scf.for %i = %i0 to %i7 step %i2 iter_args(%acc = %one) -> (" t ") {")
+            (str "  %iw = arith.index_cast %i : index to " t)
+            (str "  %r1 = scf.for %j = %i1 to %i10 step %i3 iter_args(%acc2 = %acc) -> (" t ") {")
+            (str "    %jw = arith.index_cast %j : index to " t)
+            (str "    %j2 = arith.muli %jw, %two : " t)
+            (str "    %r2 = scf.for %k = %i0 to %i4 step %i1 iter_args(%acc3 = %acc2) -> (" t ") {")
+            (str "      %kw = arith.index_cast %k : index to " t)
+            (str "      %k5 = arith.muli %kw, %five : " t)
+            (str "      %m = arith.muli %acc3, %three : " t)
+            (str "      %s1 = arith.addi %m, %iw : " t)
+            (str "      %s2 = arith.addi %s1, %j2 : " t)
+            (str "      %s3 = arith.addi %s2, %k5 : " t)
+            (str "      scf.yield %s3 : " t)
+            "    }"
+            (str "    scf.yield %r2 : " t)
+            "  }"
+            (str "  scf.yield %r1 : " t)
+            "}"]
+           (p/label-print "deep: " "%dp" t (ipr w (deep)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.parallel with scf.reduce
+
+(defn- parallel-program [w]
+  (let [t (ity w)
+        f (fn [i j] (n/int-op :xori w (n/int-op :muli w (+ (* 7 i) 3) (+ (* 13 j) 1)) (* i j)))
+        pts (for [i (range 0 9 2) j (range 1 12 3)] [i j])
+        vs (map (fn [[i j]] (f i j)) pts)
+        sum (reduce #(n/int-op :addi w %1 %2) 0 vs)
+        mx (reduce #(n/int-op :maxsi w %1 %2) (n/smin w) vs)
+        xr (reduce #(n/int-op :xori w %1 %2) 0 vs)
+        mnu (reduce #(n/int-op :minui w %1 %2) (n/s w (n/umax w)) vs)]
+    (prog (str "parallel-reduce-i" w) (str "scf.parallel over a 2-D range with scf.reduce: addi, maxsi, xori, minui over i" w)
+          ["SCFOps.td:815-918 (parallel), 919-975 (reduce): the reductions' combiners applied in an unspecified order; addi, maxsi, xori and minui are associative and commutative, so the result is the same in every order"
+           "the value at (i, j), i in [0, 9) step 2, j in [1, 12) step 3: ((7i + 3) muli (13j + 1)) xori (i * j), wrapped"
+           a/print-rule-int]
+          (concat
+           ["%i0 = arith.constant 0 : index" "%i1 = arith.constant 1 : index" "%i2 = arith.constant 2 : index"
+            "%i3 = arith.constant 3 : index" "%i9 = arith.constant 9 : index" "%i12 = arith.constant 12 : index"
+            (str "%zero = arith.constant 0 : " t) (str "%one = arith.constant 1 : " t) (str "%seven = arith.constant 7 : " t)
+            (str "%thirteen = arith.constant 13 : " t) (str "%three = arith.constant 3 : " t)
+            (str "%min = arith.constant " (lit w (n/smin w)) " : " t) (str "%umax = arith.constant -1 : " t)
+            (str "%r:4 = scf.parallel (%i, %j) = (%i0, %i1) to (%i9, %i12) step (%i2, %i3) init (%zero, %min, %zero, %umax) -> ("
+                 (str/join ", " (repeat 4 t)) ") {")
+            (str "  %iw = arith.index_cast %i : index to " t)
+            (str "  %jw = arith.index_cast %j : index to " t)
+            (str "  %a = arith.muli %iw, %seven : " t)
+            (str "  %a1 = arith.addi %a, %three : " t)
+            (str "  %b = arith.muli %jw, %thirteen : " t)
+            (str "  %b1 = arith.addi %b, %one : " t)
+            (str "  %p = arith.muli %a1, %b1 : " t)
+            (str "  %ij = arith.muli %iw, %jw : " t)
+            (str "  %v = arith.xori %p, %ij : " t)
+            (str "  scf.reduce(%v, %v, %v, %v : " (str/join ", " (repeat 4 t)) ") {")
+            (str "  ^bb0(%l: " t ", %rr: " t "):")
+            (str "    %s = arith.addi %l, %rr : " t)
+            (str "    scf.reduce.return %s : " t)
+            "  }, {"
+            (str "  ^bb0(%l: " t ", %rr: " t "):")
+            (str "    %s = arith.maxsi %l, %rr : " t)
+            (str "    scf.reduce.return %s : " t)
+            "  }, {"
+            (str "  ^bb0(%l: " t ", %rr: " t "):")
+            (str "    %s = arith.xori %l, %rr : " t)
+            (str "    scf.reduce.return %s : " t)
+            "  }, {"
+            (str "  ^bb0(%l: " t ", %rr: " t "):")
+            (str "    %s = arith.minui %l, %rr : " t)
+            (str "    scf.reduce.return %s : " t)
+            "  }"
+            "}"]
+           (print-vec "rv" ["%r#0" "%r#1" "%r#2" "%r#3"] t "add, maxsi, xori, minui: " (map #(ipr w %) [sum mx xr mnu]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.if inside loops
+
+(defn- if-in-for-program [w]
+  (let [t (ity w)
+        f (fn [i] (n/int-op :xori w (n/int-op :addi w (n/int-op :muli w i 37) 11) (n/int-op :shrui w (n/s w i) 1)))
+        run (fn [nn] (reduce (fn [[ev mx lo] i] (let [v (f i)]
+                                                  [(if (zero? (n/int-op :andi w v 1)) (n/int-op :addi w ev 1) ev)
+                                                   (if (n/cmpi :sgt w v mx) v mx)
+                                                   (if (zero? (n/int-op :andi w v 1)) lo v)]))
+                             [0 (n/smin w) 0] (range nn)))
+        ns [0 1 2 10 33 100]]
+    (prog (str "if-in-for-i" w) (str "scf.if inside scf.for updating iter_args conditionally over i" w)
+          [for-rule if-rule
+           "f(i) = ((i muli 37) addi 11) xori (i shrui 1), wrapped; over i < N: the count of even f(i), their signed maximum (from the minimum), the last odd f(i) (0 when none)"
+           a/print-rule-int]
+          (concat
+           ["%i0 = arith.constant 0 : index" "%i1 = arith.constant 1 : index"
+            (str "%zero = arith.constant 0 : " t) (str "%one = arith.constant 1 : " t) (str "%c37 = arith.constant 37 : " t)
+            (str "%c11 = arith.constant 11 : " t) (str "%min = arith.constant " (lit w (n/smin w)) " : " t)]
+           (apply concat
+                  (for [[k nn] (map-indexed vector ns)]
+                    [(str "%n" k " = arith.constant " nn " : index")
+                     (str "%r" k ":3 = scf.for %i = %i0 to %n" k " step %i1 iter_args(%ev = %zero, %mx = %min, %lo = %zero) -> ("
+                          t ", " t ", " t ") {")
+                     (str "  %iw = arith.index_cast %i : index to " t)
+                     (str "  %m = arith.muli %iw, %c37 : " t)
+                     (str "  %a = arith.addi %m, %c11 : " t)
+                     (str "  %h = arith.shrui %iw, %one : " t)
+                     (str "  %v = arith.xori %a, %h : " t)
+                     (str "  %b = arith.andi %v, %one : " t)
+                     (str "  %even = arith.cmpi eq, %b, %zero : " t)
+                     (str "  %e2, %l2 = scf.if %even -> (" t ", " t ") {")
+                     (str "    %e1 = arith.addi %ev, %one : " t)
+                     (str "    scf.yield %e1, %lo : " t ", " t)
+                     "  } else {"
+                     (str "    scf.yield %ev, %v : " t ", " t)
+                     "  }"
+                     (str "  %gt = arith.cmpi sgt, %v, %mx : " t)
+                     (str "  %m2 = arith.select %gt, %v, %mx : " t)
+                     (str "  scf.yield %e2, %m2, %l2 : " t ", " t ", " t)
+                     "}"]))
+           (apply concat
+                  (for [[label j] [["evens: " 0] ["max: " 1] ["last odd: " 2]]]
+                    (print-vec (str "p" j) (for [k (range (count ns))] (str "%r" k "#" j)) t label
+                               (for [nn ns] (ipr w (nth (run nn) j))))))))))
+
+(defn programs []
+  (vec (concat
+        (for [w widths] (for-program true w))
+        (for [w widths] (for-program false w))
+        [(for-index-program)]
+        (for [w widths] (nested-if-program w))
+        (for [w widths] (gcd-program w))
+        (for [w widths] (bits-program :popcount w))
+        (for [w widths] (bits-program :bitlen w))
+        (for [w [8 16 32 64]] (digits-program w))
+        (for [w [32 64 16]] (collatz-program w))
+        (for [w [8 16 32 64]] (do-while-program w))
+        [(index-switch-program)]
+        (for [w [32 64 8]] (nested-program w))
+        (for [w [32 64 16]] (parallel-program w))
+        (for [w [8 16 32 64]] (if-in-for-program w)))))
