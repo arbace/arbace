@@ -1,0 +1,223 @@
+(ns mlir.print-check
+  "bin/repr-mlir print-check: ML7's printer judged by the parse-and-print files' own CHECK lines (queue 633, track E2b;
+  doc/mlir/ASMPRINTER.md; doc/mlir/MLIR-SURVEY.md §5, \"Judges\" (3)). The files are the corpus's parse-and-print files
+  (test/mlir/corpus-files.tsv's kind parse-print, arbace.mlir.corpus's classifier: every RUN line mlir-opt without a pass,
+  `mlir-opt %s | FileCheck %s`, `| mlir-opt |`, -mlir-print-op-generic, -verify-roundtrip and -split-input-file alike);
+  each is run by arbace.mlir.lit as mlir/test/lit.cfg.py configures lit (the suite below), with
+  arbace.repr.mlir.asmprinter/mlir-opt as mlir-opt and arbace.filecheck as FileCheck: lit's verdict a file, against
+  test/mlir/print-results.edn (`--record` writes it), every non-pass in a class of test/mlir/divergences-print.edn, and the
+  negative controls of test/mlir/controls-print.edn (each must fail: a file's output against another file's CHECK lines,
+  the printer with one rule broken), the positive ones (the subject as it is) must pass."
+  (:require [arbace.string :as str]
+            [arbace.mlir.lit :as lit]
+            [arbace.mlir.lit.config :as cfg]
+            [arbace.repr.mlir.asmprinter :as ap]
+            [arbace.repr.mlir.dialects])
+  (:import (java.io File)
+           (java.nio.charset StandardCharsets)))
+
+(defn- root [] (or (System/getenv "ARBACE_ROOT") "."))
+
+(defn- rm-rf! [^File f]
+  (when (.exists f)
+    (when (.isDirectory f) (doseq [^File c (.listFiles f)] (rm-rf! c)))
+    (.delete f)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the suite: mlir/test/lit.cfg.py at llvmorg-23.1.5
+
+(defn- tool-subst
+  "lit.llvm.subst.ToolSubst's pattern for NAME (not after . - ^ / \\ <, not before - .), replaced by its path in DIR."
+  [nm dir]
+  {:pat (str "(?<!(\\.|\\-|\\^|/|\\\\|<))\\b" nm "\\b(?!(\\-|\\.))") :to (str dir "/" nm)})
+
+(defn suite
+  "mlir/test/lit.cfg.py's configuration as data (the lit shell, its suffixes and excludes, %PATH%, %shlibext,
+  %llvm_src_root, %mlir_src_root, LLVMConfig.use_default_substitutions, FILECHECK_OPTS, the tools' substitution of
+  mlir-opt; Dialect/Linalg's and Dialect/Vector's lit.local.cfg exclude `td`), mlir-opt the canonical printer's tool."
+  [root ^String mlir-dir]
+  (let [hf (cfg/host-features root)
+        td cfg/tools-dir
+        path (str "/usr/local/bin:/usr/bin:/bin:" td)
+        llvm-src (subs mlir-dir 0 (.lastIndexOf mlir-dir "/"))]
+    {:name "MLIR"
+     :suffixes [".td" ".mlir" ".toy" ".ll" ".tc" ".py" ".yaml" ".test" ".pdll" ".c" ".spvasm"]
+     :excludes ["Inputs" "CMakeLists.txt" "README.txt" "LICENSE.txt" "lit.cfg.py" "lit.site.cfg.py" "get_darwin_real_python.py"]
+     :features (:base hf)
+     :tools-dir td :tool-dirs [td]
+     :environment {"PATH" path "HOME" "/root" "FILECHECK_OPTS" "-enable-var-scope --allow-unused-prefixes=false"}
+     :pipefail true
+     :recursion-limit nil
+     :substitutions
+     [{:pat "%PATH%" :to path :lit? true}
+      {:pat "%shlibext" :to ".so" :lit? true}
+      {:pat "%llvm_src_root" :to (str llvm-src "/llvm") :lit? true}
+      {:pat "%mlir_src_root" :to mlir-dir :lit? true}
+      {:pat "%python" :to "\"/usr/bin/python3\"" :lit? true}
+      (tool-subst "FileCheck" td)
+      {:pat "\\| \\bcount\\b" :to (str "| " td "/count")}
+      {:pat "\\| \\bnot\\b" :to (str "| " td "/not")}
+      {:pat "%errc_ENOENT" :to "'No such file or directory'" :lit? true}
+      {:pat "%errc_EISDIR" :to "'Is a directory'" :lit? true}
+      {:pat "%errc_EINVAL" :to "'Invalid argument'" :lit? true}
+      {:pat "%errc_EACCES" :to "'Permission denied'" :lit? true}
+      (tool-subst "mlir-opt" td)]
+     :local {}
+     :tools {"mlir-opt" ap/mlir-opt}
+     :filecheck :arbace}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the files
+
+(defn files
+  "The parse-and-print files of the corpus (test/mlir/corpus-files.tsv's kind parse-print), their ids under mlir/test."
+  [root]
+  (let [lines (rest (str/split-lines (slurp (str root "/test/mlir/corpus-files.tsv"))))]
+    (vec (for [l lines :let [cols (str/split l #"\t")] :when (= "parse-print" (nth cols 3 nil))] (first cols)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a verdict and its reason
+
+(defn- ->str ^String [b] (cond (nil? b) "" (string? b) b :else (String. ^bytes b StandardCharsets/UTF_8)))
+
+(defn- first-error-line
+  "The first line of a stage's stderr that says what failed (FileCheck's `error:` line, mlir-opt's diagnostic), the
+  paths of the sources and of the exec directory made short."
+  ^String [^String err src-root exec-root]
+  (let [l (or (first (filter #(.contains ^String % "error:") (str/split-lines err))) (first (str/split-lines err)) "")]
+    (-> l (str/replace (str src-root "/") "") (str/replace (str exec-root "/") "") (str/replace cfg/tools-dir "TOOLS"))))
+
+(defn- reason-of
+  "A failing verdict's reason: the first failing stage (its program's name) and its first error line."
+  [r src-root exec-root]
+  (if-let [bad (first (filter #(not= 0 (:exit %)) (:log r)))]
+    (let [cmd (first (:command bad))
+          tool (if (string? cmd) (subs cmd (inc (.lastIndexOf ^String cmd "/"))) (str cmd))]
+      (str tool ": " (first-error-line (->str (:stderr bad)) src-root exec-root)))
+    (:reason r)))
+
+(defn- save-log!
+  "A failing file's stages (command, status, stderr, stdout's head) into DIR/ID.txt, for the reader of the results."
+  [dir id r]
+  (let [f (File. (str dir "/" id ".txt"))]
+    (.mkdirs (.getParentFile f))
+    (spit f (apply str (for [e (:log r)]
+                         (let [out (->str (:stdout e))]
+                           (str "$ " (str/join " " (map str (:command e))) "\n# exit " (:exit e) "\n# stderr:\n" (->str (:stderr e))
+                                "\n# stdout (" (count out) " chars):\n" (subs out 0 (min (count out) 60000)) "\n\n")))))))
+
+(defn run-file
+  "One file's lit verdict: {:id :result :reason}; a failing file's stages saved under LOGS when given."
+  [suite src-root exec-root id logs]
+  (let [r (try (lit/run-test suite src-root exec-root id {})
+               (catch Throwable e {:id id :result :unresolved :reason (str "exception: " (ex-message e))}))
+        reason (case (:result r) :fail (reason-of r src-root exec-root) (:reason r))]
+    (when (and logs (not= :pass (:result r))) (save-log! logs id r))
+    {:id id :result (:result r) :reason (str reason)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; classes, results, controls
+
+(defn- read-file [^String p] (read-string (slurp p)))
+
+(defn class-of
+  "The first class naming a row: its :ids holding the row's id, else one of its :match regexps finding \"RESULT REASON\"."
+  [classes [id result reason]]
+  (let [s (str (name result) " " reason)]
+    (first (filter (fn [c] (or (some #{id} (:ids c)) (some #(re-find % s) (:match c)))) classes))))
+
+(defn- row [r] [(:id r) (:result r) (:reason r)])
+
+(defn results-text
+  "test/mlir/print-results.edn's text."
+  ^String [rows]
+  (str ";; ML7's printer judged by the parse-and-print files' CHECK lines (bin/repr-mlir print-check --record; doc/mlir/ASMPRINTER.md):\n"
+       ";; [FILE RESULT REASON] a file of mlir/test at llvmorg-23.1.5 whose RUN lines name mlir-opt without a pass, its lit verdict with\n"
+       ";; arbace.repr.mlir.asmprinter as mlir-opt and arbace.filecheck as FileCheck (:refused: an option or a tool outside the table, no\n"
+       ";; verdict of its own). Read with the Clojure reader.\n[\n"
+       (apply str (map #(str (pr-str %) "\n") rows))
+       "]\n"))
+
+(def ^:dynamic *controls-file* nil)
+
+(defn- check-lines? [^String l] (re-find #"^\s*//.*\b[A-Z][A-Z0-9_-]*(-[A-Z]+)?:" l))
+
+(defn run-controls
+  "The controls of test/mlir/controls-print.edn: {:id :kind :subject ...}, :kind :positive (the subject as it is: must
+  pass), :foreign-checks (the subject's text without its check lines, then :other's check lines: must fail), :broken (the
+  subject run with the printer's rule :rule broken, arbace.repr.mlir.asmprinter/*broken*: must fail). [{:id :result :ok?} ...]."
+  [suite src-root work]
+  (let [controls (read-file (or *controls-file* (str (root) "/test/mlir/controls-print.edn")))]
+    (rm-rf! (File. (str work "/controls")))
+    (vec (for [c controls
+               :let [subject (:subject c)
+                     ex (str work "/controls/" (name (:id c)))
+                     r (case (:kind c)
+                         :positive (lit/run-test suite src-root ex subject {})
+                         :foreign-checks
+                         (let [own (remove check-lines? (str/split-lines (slurp (str src-root "/" subject))))
+                               runs (filter #(.contains ^String % "RUN:") (str/split-lines (slurp (str src-root "/" subject))))
+                               theirs (filter check-lines? (remove #(.contains ^String % "RUN:") (str/split-lines (slurp (str src-root "/" (:other c))))))
+                               f (File. (str ex "/foreign/" (.getName (File. ^String subject))))]
+                           (.mkdirs (.getParentFile f))
+                           (spit f (str (str/join "\n" (concat runs (remove #(.contains ^String % "RUN:") own) theirs)) "\n"))
+                           (lit/run-test suite src-root ex subject {:s-path (str f) :script-path (str f)}))
+                         :broken (binding [ap/*broken* #{(:rule c)}] (lit/run-test suite src-root ex subject {})))]]
+           {:id (:id c) :kind (:kind c) :subject subject :result (:result r)
+            :ok? (if (= :positive (:kind c)) (= :pass (:result r)) (not (#{:pass :xpass :flaky-pass :refused :unresolved} (:result r))))}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the command
+
+(defn- summary [rows ids-of]
+  (let [by (frequencies (map second rows))]
+    (str (count rows) " files: " (str/join ", " (for [[k n] (sort-by (comp - val) by)] (str n " " (name k))))
+         (when ids-of (str "")))))
+
+(defn main
+  "bin/repr-mlir print-check [--record] [--only ID,...] [--no-controls] [--logs DIR]: see the namespace's doc. Exit
+  status 0 when the results equal the recorded ones (or were recorded), every non-pass is classified and every control
+  holds."
+  [^String mlir-dir & args]
+  (let [args (vec args)
+        record? (some #{"--record"} args)
+        only (some (fn [[a b]] (when (= a "--only") (set (str/split b #",")))) (partition 2 1 args))
+        logs (or (some (fn [[a b]] (when (= a "--logs") b)) (partition 2 1 args)) (str (root) "/.tmp/mlir-print-check/logs"))
+        no-controls? (some #{"--no-controls"} args)
+        src-root (str mlir-dir "/test")
+        work (str (root) "/.tmp/mlir-print-check")
+        exec-root (str work "/exec")
+        st (suite (root) mlir-dir)
+        ids (cond->> (files (root)) only (filterv only))
+        _ (rm-rf! (File. ^String logs))
+        t0 (System/nanoTime)
+        rows (mapv (fn [id] (row (run-file st src-root exec-root id logs))) ids)
+        secs (/ (- (System/nanoTime) t0) 1e9)
+        classes (read-file (str (root) "/test/mlir/divergences-print.edn"))
+        unclassified (vec (for [r rows :when (not= :pass (second r)) :when (nil? (class-of classes r))] r))
+        ir-rows (filter #(.startsWith ^String (first %) "IR/") rows)
+        results-path (str (root) "/test/mlir/print-results.edn")
+        recorded (when (and (not record?) (.exists (File. results-path))) (read-file results-path))
+        diffs (when (and recorded (not only))
+                (let [old (into {} (map (fn [[i r s]] [i [r s]]) recorded)) new (into {} (map (fn [[i r s]] [i [r s]]) rows))]
+                  (vec (for [i (sort (distinct (concat (keys old) (keys new)))) :when (not= (old i) (new i))] [i (old i) (new i)]))))
+        controls (when-not no-controls? (run-controls st src-root work))
+        bad-controls (filterv (complement :ok?) controls)]
+    (println (str "print-check: " (summary rows nil) " (" (format "%.1f" secs) " s)"))
+    (println (str "  of them mlir/test/IR: " (summary ir-rows nil)))
+    (println "  non-passes by class:")
+    (doseq [[k n] (sort-by (comp - val) (frequencies (for [r rows :when (not= :pass (second r))] (or (:id (class-of classes r)) :unclassified))))]
+      (println (str "    " n " " (name k))))
+    (doseq [r unclassified] (println (str "  unclassified: " (pr-str r))))
+    (when record?
+      (spit results-path (results-text rows))
+      (println (str "  recorded " (count rows) " rows into test/mlir/print-results.edn")))
+    (when (seq diffs)
+      (println (str "  " (count diffs) " rows differ from test/mlir/print-results.edn:"))
+      (doseq [d (take 40 diffs)] (println (str "    " (pr-str d)))))
+    (when controls
+      (println (str "  controls: " (count (filter :ok? controls)) " of " (count controls) " hold"))
+      (doseq [c bad-controls] (println (str "    FAILED control " (pr-str c)))))
+    (let [ok (and (empty? unclassified) (empty? diffs) (empty? bad-controls))]
+      (println (if ok "print-check: OK" "print-check: FAILED"))
+      (when-not ok (System/exit 1)))))

@@ -25,6 +25,13 @@
 
 (set! *warn-on-reflection* true)
 
+(def ^:dynamic *broken*
+  "The negative controls' knob (test/mlir/controls-print.edn): a set of the rules to break, each of which must make its
+  files fail: :alias-hoisting (no alias: every attribute and type printed in place), :result-names (no getAsmResultNames
+  nor getAsmBlockArgumentNames), :float-print (a float printed as written), :pred-comments (no predecessor comment).
+  Empty but in the controls."
+  #{})
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; forms
 
@@ -129,7 +136,7 @@
   "[text type]: a float literal of type `t` as printFloatValue prints its value (the original text when the type's
   semantics are not ported)."
   [text t]
-  (if-let [[s _] (when (and (string? text) (float-type? t)) (apf/canonical-text text (name t)))] s text))
+  (if-let [[s _] (when (and (string? text) (float-type? t) (not (contains? *broken* :float-print))) (apf/canonical-text text (name t)))] s text))
 
 (defn- norm-int-attr [[_ v t]]
   (let [t (if (nil? t) 'i64 (norm-type t))]
@@ -311,8 +318,9 @@
       f)))
 
 (defn- hook [nm k]
-  (or (get (.get ^java.util.Map asm/op-registry nm) k)
-      (when (= k :asm-result-names) (ods-result-names nm))))
+  (when-not (contains? *broken* :result-names)
+   (or (get (.get ^java.util.Map asm/op-registry nm) k)
+      (when (= k :asm-result-names) (ods-result-names nm)))))
 
 (defn- set-name!
   "SSANameState::setValueName: \"\" the default numbering, else the name uniqued in the scope (uniqueValueName)."
@@ -629,7 +637,7 @@
   (fn [kind x print]
     (let [^HashMap aliases (.get ps :aliases)]
       (case kind
-        :label (str (print x) (or (.get ^IdentityHashMap (.get ps :comments) x) ""))
+        :label (str (print x) (or (when-not (contains? *broken* :pred-comments) (.get ^IdentityHashMap (.get ps :comments) x)) ""))
         :type (if (= [kind x] (.get ps :skip))
                 (do (.put ps :skip nil) (print x))
                 (let [a (.get aliases [:type x])]
@@ -668,7 +676,7 @@
                                               :else (do (visit! as kind x false) (binding [*nested* true] (print x)))))
                       af/*built-print* built-expr-printer]
               (asm/section-items [top] flags :canonical)))
-        aliases (if (:local-scope? opts) [] (initialize-aliases as))
+        aliases (if (or (:local-scope? opts) (contains? *broken* :alias-hoisting)) [] (initialize-aliases as))
         ps (HashMap.)]
     (.put ps :aliases (let [m (HashMap.)] (doseq [a aliases] (.put m (:key a) a)) m))
     (.put ps :comments comments)
