@@ -19,7 +19,6 @@
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.apfloat :as af]
-            [arbace.repr.mlir.bytecode-apfloat :as bf]
             [arbace.mlir.linalg-yaml :as ly]
             [arbace.mlir.corpus.runs :as runs]
             [arbace.filecheck :as fc]
@@ -339,9 +338,9 @@
   ";; mliri's parser held to Arbace's reader (bin/repr-mlir eval --record; doc/mlir/MLIRI.md, \"The :beside check\"): [FILE RESULT
 ;; REASON], the driver's print of each module it read (the generic print repr/mlir handed it) read again by repr/mlir: :pass when
 ;; the forms are equal (asm/normalize), the text the same bytes and the driver's walk of the ops Arbace's; then
-;; [\"semantics:TYPE\" ...], the driver's float semantics against APFloat's as Arbace has them (arbace.repr.mlir.bytecode-apfloat,
+;; [\"semantics:TYPE\" ...], the driver's float semantics against APFloat's as Arbace has them (arbace.repr.mlir.apfloat,
 ;; arbace.repr.mlir.apfloat), and [\"floats:TYPE\" ...], each type of at most 8 bits: every bit pattern as a double and the
-;; probes converted to it, against bytecode-apfloat's convert, a NaN against a NaN; [\"floats-nan:TYPE\" ...] the NaNs'
+;; probes converted to it, against apfloat's convert, a NaN against a NaN; [\"floats-nan:TYPE\" ...] the NaNs'
 ;; bits (payload, sign); [\"linalg-yaml\" ...] the Linalg YAML ops' table as the driver reads it, printed back, against the
 ;; table Arbace wrote. Read with the Clojure reader.
 ")
@@ -364,14 +363,14 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the floats held to Arbace's: the driver's semantics table (`mliridriver semantics`) against APFloat's as Arbace has it
-;; (arbace.repr.mlir.bytecode-apfloat/semantics, every builtin float type; arbace.repr.mlir.apfloat/semantics, the IEEE
-;; ones), and the driver's conversions of each type of at most 8 bits (`mliridriver floats`) against bytecode-apfloat's
+;; (arbace.repr.mlir.apfloat/table, every builtin float type; arbace.repr.mlir.apfloat/semantics, the IEEE
+;; ones), and the driver's conversions of each type of at most 8 bits (`mliridriver floats`) against apfloat's
 ;; convert
 
 (def ^:private go-fields [:max :min :prec :bits :nonfinite :nan :zero :signed :msb :denormals :explicit])
 
 (defn go-semantics
-  "The driver's semantics table's text as {name {field value}} (the fields of bytecode-apfloat's `sem`, :msb beside)."
+  "The driver's semantics table's text as {name {field value}} (the fields of apfloat's `sem`, :msb beside)."
   [^String text]
   (into (sorted-map)
         (for [l (str/split-lines text) :when (seq l)
@@ -381,30 +380,24 @@
                                           (= v "true")))
                           go-fields fs))])))
 
-(defn- boolean-or-value [v k] (if (= k :explicit) (boolean v) v))
-
 (defn semantics-diffs
   "The fields where the driver's semantics of float type `n` (go: {field value} or nil) differ from Arbace's: [[field go
   arbace] ...]."
   [n go]
-  (let [b (get bf/semantics n)
-        a (af/semantics n)]
+  ;; one table since queue 633's L2 (arbace.repr.mlir.apfloat, the printer's and the bytecode's port unified): the second
+  ;; comparison against the printer's own table left with it
+  (let [b (get af/table n)]
     (cond
       (nil? go) [[:type nil n]]
       (nil? b) [[:type n nil]]
-      :else (vec (concat
-                  (for [k [:max :min :prec :bits :nonfinite :nan :zero :signed :denormals :explicit]
-                        :when (not= (get go k) (get b k))]
-                    [k (get go k) (get b k)])
-                  (when a
-                    (for [[k ak] [[:max :emax] [:min :emin] [:prec :p] [:bits :bits] [:explicit :explicit]]
-                          :when (not= (get go k) (boolean-or-value (get a ak) k))]
-                      [k (get go k) (get a ak)])))))))
+      :else (vec (for [k [:max :min :prec :bits :nonfinite :nan :zero :signed :denormals :explicit]
+                       :when (not= (get go k) (get b k))]
+                   [k (get go k) (get b k)])))))
 
 (defn- semantics-rows [work]
   (let [t (slurp-or (str work "/rt/semantics.tsv") nil)
         go (when t (go-semantics t))
-        names (sort (distinct (concat (keys bf/semantics) (keys go))))]
+        names (sort (distinct (concat (keys af/table) (keys go))))]
     (if (nil? go)
       [["semantics" :fail "the driver did not print its semantics table"]]
       (vec (for [n names :let [d (semantics-diffs n (get go n))]]
@@ -416,23 +409,23 @@
        (pos? (.signum (.and b (.subtract (.shiftLeft java.math.BigInteger/ONE 52) java.math.BigInteger/ONE))))))
 
 (defn floats-diffs
-  "The driver's conversions of float type `n` (`mliridriver floats`' text) against bytecode-apfloat's convert: [values
+  "The driver's conversions of float type `n` (`mliridriver floats`' text) against apfloat's convert: [values
   nans], each the first differing lines, [[line arbace] ...] (an `e` line's probe converted, a `d` line's pattern as a
   double); `values` where a side's result is not a NaN, `nans` where both are NaNs of other bits (the payload, the sign)."
   [n ^String text]
-  (let [s (get bf/semantics n)
-        f64 (get bf/semantics "f64")
+  (let [s (get af/table n)
+        f64 (get af/table "f64")
         rows (for [l (str/split-lines text) :when (seq l)
                    :let [[k a b] (str/split l #"\t")]
                    :when (#{"d" "e"} k)]
                (if (= k "d")
-                 (let [w (bf/convert s f64 (java.math.BigInteger. ^String a))
+                 (let [w (af/convert-bits s f64 (java.math.BigInteger. ^String a))
                        g (java.math.BigInteger. ^String b 16)]
                    {:line l :want (format "%016x" w) :same (= w g) :nans (and (f64-nan? w) (f64-nan? g))})
-                 (let [w (bf/convert f64 s (java.math.BigInteger. ^String a 16))
+                 (let [w (af/convert-bits f64 s (java.math.BigInteger. ^String a 16))
                        g (java.math.BigInteger. ^String b)]
                    {:line l :want (str w) :same (= w g)
-                    :nans (and (= :nan (:cat (bf/decode s w))) (= :nan (:cat (bf/decode s g))))})))
+                    :nans (and (= :nan (:cat (af/decode s w))) (= :nan (:cat (af/decode s g))))})))
         bad (remove :same rows)]
     [(vec (take 8 (for [r bad :when (not (:nans r))] [(:line r) (:want r)])))
      (vec (take 8 (for [r bad :when (:nans r)] [(:line r) (:want r)])))]))
@@ -440,7 +433,7 @@
 (defn- floats-rows [work]
   (let [go (go-semantics (slurp-or (str work "/rt/semantics.tsv") ""))]
     (vec (apply concat
-                (for [[n s] (sort-by key bf/semantics) :when (<= (long (:bits s)) 8)
+                (for [[n s] (sort-by key af/table) :when (<= (long (:bits s)) 8)
                       :let [t (slurp-or (str work "/rt/floats-" n ".tsv") nil)]]
                   (cond
                     (not (contains? go n)) [[(str "floats:" n) :fail "not in the driver's table"]]

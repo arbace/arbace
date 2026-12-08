@@ -163,11 +163,11 @@ as MLIR's parser reads it (`parseFloatFromLiteral`: the text as a double, then c
 f32 was read correctly rounded from the decimal: the same values on the corpus).
 
 The :beside check holds the table to Arbace's: `mliridriver semantics` prints it, and each type's row (`semantics:TYPE`)
-passes when its fields are `arbace.repr.mlir.bytecode-apfloat/semantics`' (every builtin type) and, for the IEEE types,
-`arbace.repr.mlir.apfloat/semantics`' (E2b's printer's): 18 of 18. Beside it the values: for each type of at most 8 bits
+passes when its fields are `arbace.repr.mlir.apfloat/table`' (every builtin type; since L2's unification at the
+merge, the printer's and the bytecode's one table): 18 of 18. Beside it the values: for each type of at most 8 bits
 (11 types) `mliridriver floats TYPE` prints every bit pattern as a double and a set of probes (each value, its neighbours,
 the midpoints and theirs, zeros, the far ranges, infinities and NaNs where the type has them) converted to the type, and
-`floats:TYPE` passes when each line is bytecode-apfloat's `convert`'s, a NaN against a NaN: 11 of 11. The NaNs' own bits
+`floats:TYPE` passes when each line is apfloat's `convert-bits`'s, a NaN against a NaN: 11 of 11. The NaNs' own bits
 are rows of their own (`floats-nan:TYPE`): 4 pass, 7 are the class `:arbace-apfloat-nan` (Arbace's `convert` makes every NaN
 the canonical quiet one with the source's sign, where APFloat keeps the payload and makes the FNUZ NaN positive: the driver
 follows APFloat; L2's unification to take it). Two bugs of the driver's first table the check found: the all-ones overflow
