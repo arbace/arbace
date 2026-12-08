@@ -1,0 +1,50 @@
+(ns arbace.repr.mlir.attrs.test
+  "The test dialect's C++ type syntax (doc/mlir/ATTRS.md; ML4, queue 633 track F), a port at llvmorg-23.1.5 of
+  mlir/test/lib/Dialect/Test/TestTypes.cpp: TestDialect::parseType/printType (the generated dispatch, then the recursive
+  `test_rec<NAME, BODY>`, its body a test type without the prefix; the dynamic types are C++'s, not ported) and
+  TestRecursiveAliasType::parse/print (`test_rec_alias<NAME, TYPE>`)."
+  (:require [arbace.repr.mlir.attrs :as a]))
+
+(set! *warn-on-reflection* true)
+
+(declare parse-test-type)
+
+(defn- parse-rec
+  "The cyclic `<NAME>` or `<NAME, BODY>` of test_rec (BODY by `body`) and test_rec_alias."
+  [p mn body]
+  (a/parse-punct p :less)
+  (let [nm (a/parse-keyword p)
+        k [mn nm]]
+    (if-not (a/try-start-cyclic-parse! p k)
+      (do (a/parse-punct p :greater) (list 'dialect-type "test" mn {:name nm}))
+      (try
+        (a/parse-punct p :comma)
+        (let [t (body p)]
+          (a/parse-punct p :greater)
+          (list 'dialect-type "test" mn {:name nm :body t}))
+        (finally (a/end-cyclic-parse! p k))))))
+
+(defn parse-test-type
+  "TestDialect::parseType."
+  [p]
+  (let [loc (a/cur p)
+        [st v] (a/generated-parse p "test" :type nil)]
+    (cond
+      (= st :arbace.repr.mlir.attrs/ok) v
+      (= v "test_rec") (parse-rec p "test_rec" parse-test-type)
+      :else (a/unported! (str "a dynamic type of test (else MLIR's \"unknown type!\"): " v)))))
+
+(defn print-test-type
+  "TestDialect::printType: the generated printer, else test_rec."
+  ^String [t]
+  (let [m (nth t 3)]
+    (if (= "test_rec" (nth t 2))
+      (str "test_rec<" (:name m) (when (contains? m :body) (str ", " (print-test-type (:body m)))) ">")
+      (a/print-def-body (a/def-of "test" :type (nth t 2)) (nth t 2) m))))
+
+(a/register-def! "test" :type "test_rec_alias"
+                 {:parse (fn [p _] (parse-rec p "test_rec_alias" a/parse-type))
+                  :print (fn [t] (let [m (nth t 3)]
+                                   (str "<" (:name m) (when (contains? m :body) (str ", " (a/type-text (:body m)))) ">")))})
+
+(a/register-dialect! "test" {:parse-type parse-test-type :print-type print-test-type})
