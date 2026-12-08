@@ -37,14 +37,16 @@ parse unless `--mlir-very-unsafe-disable-verifier-on-parsing`.
 Two phases over the forms, as mlir-opt runs them:
 
 1. **The parse's resolution** (`lib/AsmParser/Parser.cpp`, `Parser.h`: `OperationParser`): the SSA name scopes
-   (`pushSSANameScope`, `popSSANameScope`; an isolated scope at the top only: generic regions never isolate, and a custom
-   region's name shadowing is not modelled), `resolveSSAUse` (`use of value '%x' expects different type than prior uses: 'T'
+   (`pushSSANameScope`, `popSSANameScope`; an isolated scope at the top, and a custom region parsed with
+   `enableNameShadowing`, Parser.cpp:2310-2314: `test.isolated_region`'s, the only one at the pin, DECISION 633-M9; generic
+   regions never isolate), `resolveSSAUse` (`use of value '%x' expects different type than prior uses: 'T'
    vs 'U'` with its note `prior use here`, `reference to invalid result number`, the forward placeholders), `addDefinition`
    (`redefinition of SSA value` with `previously defined here`, `definition of SSA value '%x#N' has type 'T'` with
    `previously used here with type 'U'`), `getReferenceLoc`'s `region entry argument '%x' is already in use`, the blocks'
    forward references (`reference to an undefined block`, sorted), `parseGenericOperation`'s order (the unregistered dialect
    at the token after the name, `successors in non-terminator` at the `[`, the results defined at their names), the operands
-   resolved in their parser's order (DECISION 633-M6), then
+   resolved in their parser's order (DECISION 633-M6), each op's parse-time ODS checks as its parser makes it (DECISION
+   633-M8: K's `vo/verify-properties-conversion`, `vo/verify-inherent-attrs`, `vo/verify-format-types`), then
    `finalize` (`use of undeclared SSA value name` sorted, the deferred location aliases: `operation location alias was never
    defined`, `expected location, but found 'X'`). The first error ends it.
 2. **The verification** (`lib/IR/Verifier.cpp`'s `OperationVerifier`) of the parse's temporary `builtin.module`:
@@ -64,9 +66,9 @@ Two phases over the forms, as mlir-opt runs them:
      `verifyZeroOperands` and the rest), the structural traits (`SingleBlock`, `HasParent`, `ParentOneOf`, `HasAncestor`,
      `NoRegionArguments`, `AttrSizedOperandSegments` and `AttrSizedResultSegments` with the properties' semantics: a size
      attribute that is not a dense i32 array of the op's ODS group count is dropped by the generated `setInherentAttr`, so
-     the trait reads zeros), `OpInvariants` (the required attributes in sorted order; `op-invariants-hook` for the
-     constraints: K's), the other traits that verify (`IsTerminator`, the `Same*` type traits, `ResultsAreFloatLike`, the
-     Symbol interface's `verify`), then the op's `verify()` (`builtin.module`'s, `lib/IR/BuiltinDialect.cpp`, and a
+     the trait reads zeros), `OpInvariants` (`op-invariants-hook`: K's `vo/verify-op`, the generated
+     `verifyInvariantsImpl`; where it refuses, the required attributes in sorted order, DECISION 633-M8), the other traits that
+     verify (`IsTerminator`, the `Same*` type traits, `Elementwise`, `ResultsAreFloatLike`, the Symbol interface's `verify`), then the op's `verify()` (`builtin.module`'s, `lib/IR/BuiltinDialect.cpp`, and a
      registration's `:verify`); at exit the region traits `SingleBlockImplicitTerminator`, `IsIsolatedFromAbove` (`using value
      defined outside the region` with `required by region isolation constraints`) and `SymbolTable` (`lib/IR/SymbolTable.cpp`:
      `redefinition of symbol named 'X'` with `see existing symbol definition here`);
@@ -74,12 +76,15 @@ Two phases over the forms, as mlir-opt runs them:
      (`0:0` for the first).
 
 The API (for D's canonical text, E2's printer and K's ODS half):
-- `(v/context NAME FILE-TEXT START SECTION-TEXT FORMS OPTS)`, OPTS `{:allow-unregistered :no-implicit-module}`; `(v/verify-forms
-  CONTEXT FORMS)` → `{:diags [...] :stage :resolve|:verify|:container|nil :port-errors [...]}`, the diagnostics in diag's shape;
+- `(v/context NAME FILE-TEXT START SECTION-TEXT FORMS OPTS)`, OPTS `{:allow-unregistered :no-implicit-module :ods}` (`:ods
+  false`: without K's ODS half); `(v/verify-forms CONTEXT FORMS)` → `{:diags [...] :stage :resolve|:verify|:container|nil
+  :port-errors [...] :refusals [...]}`, the diagnostics in diag's shape (one emitted after a refusal marked `:after-refusal
+  true`), the refusals `{:refused CLASS :why TEXT :op NAME :stage :parse|:verify}`;
 - `(v/verify-section TEXT FORMS [OPTS])`: a section alone;
 - `(v/first-failure FORMS)`: the first error's message or nil, asm's `verify-hook` shape; `(v/install-verify-hook!)` sets
   `asm/verify-hook` to it (opt-in: loading the namespace changes nothing);
-- `v/op-invariants-hook`: an atom, `(fn [op-form def] -> nil or message)`, where K's `verify-op` plugs in;
+- `v/op-invariants-hook`: an atom, `(fn [op-form aliases] -> nil, a message, {:message :at} or {:refused ...})`, K's
+  `vo/verify-op` by default;
 - `v/structural-messages`, `(v/structural-message? TEXT)`: the messages this namespace gives.
 
 ## The check: `bin/repr-mlir diag test|check` (`make mlir-diag-test`, `make mlir-diag-check`)
@@ -95,7 +100,9 @@ The API (for D's canonical text, E2's printer and K's ODS half):
   RESULT REASON CORPUS]` against `test/mlir/diag-results.edn` (`--record` rewrites the run corpora's rows), every non-pass in a
   class of `test/mlir/divergences-diag.edn`, the controls of `test/mlir/controls-diag.edn` failing as they must. A section of
   kind pass-diagnostics or translation that reads and verifies with no diagnostic is `:left` (its diagnostics are its
-  passes', ML7's); a custom op the reader has no port of is `:custom`. A section whose expected diagnostics all are the
+  passes', ML7's); a custom op the reader has no port of is `:custom`; a section that does not pass, where K's ODS half
+  refused an op and no diagnostic was emitted before that refusal, is `:refused` (DECISION 633-M8, class `:ods-refused`).
+  `--no-ods` runs the verifier without the ODS half (a measurement: the record is neither compared nor written). A section whose expected diagnostics all are the
   structural verifier's (`v/structural-message?`) and that does not pass fails the check unless its class is marked
   `:structural true` (`:structural-in-reader`, the three the reader owes). The reader's error is emitted with its notes: Parser.cpp's
   `Available dialects: ...` after `Dialect `d' not found for custom op`, and a reader's own `:mlir/notes` (`[[AT MSG] ...]`, AT a
@@ -165,8 +172,7 @@ with it is missing.
 **DECISION 633-M5 (what the verifier does not model).** The asm result names (`OpAsmOpInterface::getAsmResultNames`): an op
 printed in a diagnostic (`block with no terminator, has OP`) numbers its results `%N` where MLIR may write `%c1_i32` (E2's
 printer, ML7's `SSANameState`); the tests quote that message's prefix. A custom region's name shadowing (`parseRegion`'s
-`enableNameShadowing`, the custom parsers of a few test ops): the forms do not record it, and no section of the tier needs it.
-The `Same*` traits and the uses compare types by their forms after the aliases and the uniquing of the default spellings
+`enableNameShadowing`) was listed here until M2; it is modelled from a table since (DECISION 633-M9). The `Same*` traits and the uses compare types by their forms after the aliases and the uniquing of the default spellings
 (`unique-form`); a spelling the uniquing makes one that `unique-form` does not know would give a false type mismatch (one met
 in the valid corpus, `Dialect/MemRef/subview.mlir#0`, now known).
 
@@ -183,6 +189,26 @@ and steps before, its init values after (SCF.cpp:2879-2925). The order shows onl
 name` (resolved after, the region's scope gone, `Dialect/SCF/invalid.mlir#64`), else a dominance error. The survey reads direct
 calls; a parser that resolves through a helper after its region would be missed (none met). Alternative considered: one order
 for every custom op (first written so, it gave `SCF/invalid.mlir#64` a dominance error in place of MLIR's).
+
+**DECISION 633-M8 (K's ODS half in the verifier; queue 633's M2).** K's `arbace.mlir.verify-ods` runs where MLIR runs its
+generated code: `vo/verify-op` is `op-invariants-hook`'s default, at `OpInvariants`' place in the `genTraits` order
+(`verifyInvariantsImpl`: the attributes, the operands', results', regions' and successors' constraints, the PredOpTraits); the
+parse-time checks run as each op is made, before its results are defined (in this order: `setPropertiesFromAttr`'s conversion
+for a generic op's `<{...}>`, `verifyInherentAttrs`, a format's type resolution: K's three, each reporting at the op's name).
+A refusal (K's classes: `:out-of-tier`, `:not-in-table`, `:eval`, `:alias`, `:property`, `:storage`, `:structural`) is recorded
+with its stage and is never a pass (633-K11): at `OpInvariants` the walk goes on with the required attributes checked as before;
+a diagnostic emitted after a refusal is marked `:after-refusal`, since MLIR's walk might have stopped at the refused op. A
+section that does not pass, with a refusal and no diagnostic before it, is `:refused` (class `:ods-refused`); a valid section
+with refusals and no diagnostic still passes (nothing was emitted; the summary counts them apart, "with an op the ODS half
+refused"). Alternatives considered: a refusal as a skip (a silent pass, against 633-K11), and `:refused` for every section with
+a refusal (it would hide the passes and the failures the refused op cannot have caused).
+
+**DECISION 633-M9 (name shadowing from the parsers, not from the printer).** `parseRegion(..., enableNameShadowing=true)` pushes
+an isolated name scope (Parser.cpp:2310-2314); at the pin only `test.isolated_region`'s parser asks for it (TestOpDefs.cpp:131,
+region 0), so the build keeps a table, `name-shadowing-parsers`, read when the op is in custom form. E2b's `:shadow-region-args`
+registrations are the printer's (`SSANameState::shadowRegionArgs`, `emitc.expression`'s printer): its parser does not shadow, so
+they are not the parse's data. Alternative considered: deriving the scopes from `:shadow-region-args` (wrong for
+`emitc.expression`, and silent for `test.isolated_region`).
 
 **DECISION 633-M7 (the classes).** A non-pass is classed by the stage that emitted the section's first diagnostic and the
 first expected diagnostic left unproduced (the reason `STAGE: MESSAGE (at L:C) / not produced: TEXT`): `:reader-diverges` the
@@ -202,14 +228,15 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
 
 ## What is left
 
-- The ODS half of `OpInvariants`: K's `arbace.mlir.verify-ods` (633-K2, `(vo/verify-op OP [ALIASES])`) plugged into
-  `v/op-invariants-hook` once merged (268 sections of class `:ods-invariants`; with it, the walk stops where MLIR's does, and
-  part of `:not-ported` and of the `block with no terminator` firsts go).
+- K's refusals (the sections of `:ods-refused`): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
+  transform, gpu, xevm, rocdl), K's to extend.
+- The positions the forms do not give (633-K9, asked of D): the attr-dict's offset, where `verifyInherentAttrs` reports
+  (`parser.getCurrentLocation()` before `parseOptionalAttrDict`; `Dialect/Vector/invalid.mlir#174`, `#175`: the right text one
+  line up), and `:mlir/prop-dict`.
 - The dialects' own `verify()`s and `verifyRegions()`s (199 sections of `:op-verifier`): the ports' `:verify` registrations.
 - The reader's divergences (38 `:reader-diverges`, 3 `:structural-in-reader`), reported to D and F on the board at 10:46:19Z:
   Parser::emitError's step back at EOF, `successors in non-terminator` at the `[`, OpaqueAttr/OpaqueType's verify, the notes a
   reader error carries (`:mlir/notes`), AttrOrTypeFormatGen's `failed to parse X parameter`.
-- The asm result names in `block with no terminator, has OP` (DECISION 633-M5); a custom region's name shadowing (E2's
-  `:shadow-region-args`, on `mlir2-E2-ops` since a65f470a0, is the data the scopes would need).
+- The asm result names in `block with no terminator, has OP` (DECISION 633-M5).
 - The custom ops the reader has no port of (1,111 sections `:custom`); a pass or translation section's diagnostics (505
   `:left`, ML7).
