@@ -1,0 +1,452 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/Target/LLVMIR/ModuleImport.cpp (the
+;; constants and the module's globals), by hand; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.constants
+  "Constants and globals (queue 633, track R; doc/mlir/IMPORT.md): ModuleImport's getConstantAsAttr, getConstantsToConvert,
+  convertConstant, convertConstantExpr, convertValue's constant half, and the module's global values: convertComdats,
+  convertGlobal, convertGlobalCtorsAndDtors, convertAlias, convertIFunc."
+  (:require [arbace.mlir.llvm-import.ir :as ir :refer [refuse]]
+            [arbace.mlir.llvm-import.types :as ty]
+            [arbace.mlir.llvm-import.build :as b]
+            [arbace.mlir.llvm-import.attrs :as at]
+            [arbace.string :as str])
+  (:import (java.util ArrayList HashMap LinkedHashSet)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *process-instruction*
+  "ModuleImport::processInstruction (arbace.mlir.llvm-import.insts binds it): (f inst-form) converting one instruction (a
+  constant expression's getAsInstruction) at the builder's insertion point, its value mapped under the form."
+  nil)
+
+(defn convert-type [t] (ty/convert-type t))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; constants as attributes
+
+(defn- hex-text ^String [^java.math.BigInteger bits ^long width]
+  (let [s (.toUpperCase (.toString bits 16)) n (quot (+ width 3) 4)]
+    (str "0x" (apply str (repeat (max 0 (- n (count s))) \0)) s)))
+
+(defn- float-type
+  ;; LLVM::detail::getFloatType by width, bf16 by its type (getScalarConstantAsAttr)
+  [t]
+  (case t bfloat 'bf16 half 'f16 float 'f32 double 'f64 x86_fp80 'f80 fp128 'f128
+        ppc_fp128 (refuse "a ppc_fp128 constant (getFloatType's f128 for its 128 bits)")
+        nil))
+
+(defn- scalar-attr
+  ;; ModuleImport.cpp: getScalarConstantAsAttr: an integer or float constant of a scalar type as an attribute, else nil
+  [c]
+  (case (:c c)
+    :int (when (ir/int-type? (:t c))
+           (let [w (ir/int-width (:t c))]
+             (if (= 1 w)
+               (= 1 (.intValue ^java.math.BigInteger (:v c)))
+               (list 'int (ir/signed-value c) (:t c)))))
+    :fp (let [ft (float-type (:t c))]
+          (list 'int (hex-text (:bits c) (ir/fp-bits (:t c))) ft))
+    nil))
+
+(defn- element-value
+  "A scalar attribute's value as a dense literal's element."
+  [a]
+  (cond (boolean? a) a
+        (and (seq? a) (string? (second a))) (list 'float (second a))
+        :else (second a)))
+
+(defn- vector-type-for-attr
+  ;; ModuleImport.cpp: getVectorTypeForAttr: a builtin vector of the array shape and the vector's length, nil when the
+  ;; type is no vector of integers or floats; a scalable one an error
+  [t shape]
+  (when (and (seq? t) (= 'vector (first t)))
+    (when (= 2 (count (second t))) nil)
+    (let [n (first (second t))]
+      (when (vector? n) (b/error! nil "scalable vectors not supported"))
+      (when (ty/int-or-float? (nth t 2))
+        (list 'vector (conj (vec shape) n) (nth t 2))))))
+
+(defn builtin-type-for-attr
+  "ModuleImport::getBuiltinTypeForAttr of an MLIR type."
+  [t]
+  (cond
+    (ty/int-or-float? t) t
+    (vector-type-for-attr t []) (vector-type-for-attr t [])
+    :else (loop [t t shape []]
+            (if (= "array" (ty/kind t))
+              (let [m (nth t 3)] (recur (:elementType m) (conj shape (:numElements m))))
+              (if (ty/int-or-float? t)
+                (list 'tensor shape t)
+                (vector-type-for-attr t shape))))))
+
+(defn- shape-of [c] (let [s (builtin-type-for-attr (convert-type (:t c)))] (when (and (seq? s) ('#{vector tensor} (first s))) s)))
+
+(defn- nest
+  "The flat elements as the nested literal of `shape` (a tensor's or vector's dimensions)."
+  [xs dims]
+  (if (<= (count dims) 1)
+    (vec xs)
+    (let [n (quot (count xs) (long (first dims)))]
+      (mapv #(nest % (rest dims)) (partition n xs)))))
+
+(defn- dense [shape elems] (list 'dense (nest (map element-value elems) (second shape)) shape))
+
+(defn constant-attr
+  "ModuleImport::getConstantAsAttr: the constant as an attribute, or nil."
+  [c]
+  (let [sa (scalar-attr c)]
+    (if (some? sa)
+      sa
+      (case (:c c)
+        :int-splat (when-let [s (shape-of c)]
+                     (list 'dense (element-value (scalar-attr (ir/int-const (:et c) (:v c)))) s))
+        :cds (if (and (ir/array-type? (:t c)) (= 'i8 (ir/elem-type (:t c))))
+               (apply str (map #(char (.intValue ^java.math.BigInteger (:v %))) (:elems c)))
+               (when-let [s (shape-of c)] (dense s (map scalar-attr (:elems c)))))
+        :agg (when-let [s (shape-of c)]
+               (let [xs (ArrayList.)
+                     ok (loop [work (list c)]
+                          (if-let [cur (first work)]
+                            (case (:c cur)
+                              :agg (recur (concat (:elems cur) (rest work)))
+                              :cds (do (doseq [e (:elems cur)] (.add xs (scalar-attr e))) (recur (rest work)))
+                              (let [a (scalar-attr cur)] (if (some? a) (do (.add xs a) (recur (rest work))) false)))
+                            true))]
+                 (when ok (dense s (vec xs)))))
+        :caz (when-let [s (shape-of c)]
+               (let [et (nth s 2)]
+                 (list 'dense (if (= et 'i1) false 0) s)))
+        nil))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; constants as ops
+
+(defn- operands
+  "The constant's operands (getConstantsToConvert's adjacency: a zero aggregate's elements by getElementValue)."
+  [c]
+  (case (:c c)
+    (:agg) (:elems c)
+    :cds []
+    :expr (if (= 'shufflevector (:op c)) (vec (take 2 (:ops c))) (:ops c))
+    :dso-equiv [(:gv c)]
+    :no-cfi [(:gv c)]
+    :blockaddress [(ir/gv-ref (list 'g (:fn c)))]
+    :caz (let [t (:t c)]
+           (cond
+             (ir/vec-type? t) (repeat (nth t 1) (ir/zero-of (nth t 2)))
+             (ir/array-type? t) (repeat (nth t 1) (ir/zero-of (nth t 2)))
+             (ir/struct-type? t) (map ir/zero-of (first (ir/struct-body t)))
+             :else []))
+    []))
+
+(defn constants-to-convert
+  "ModuleImport::getConstantsToConvert: the constant and its dependencies not converted yet, in post order (a constant's
+  operands visited from its last)."
+  [c]
+  (if (b/lookup-value c)
+    []
+    (let [ordered (LinkedHashSet.)
+          work (ArrayList.)
+          adj (HashMap.)]
+      (.add work c)
+      (while (pos? (.size work))
+        (let [cur (.get work (dec (.size work)))]
+          (if (= :gv (:c cur))
+            (do (.add ordered cur) (.remove work (int (dec (.size work)))))
+            (let [deps (or (.get adj cur) (let [d (ArrayList. ^java.util.Collection (vec (operands cur)))] (.put adj cur d) d))
+                  ^ArrayList deps deps]
+              (if (zero? (.size deps))
+                (do (.add ordered cur) (.remove work (int (dec (.size work)))))
+                (let [d (.remove deps (int (dec (.size deps))))]
+                  (when-not (or (b/lookup-value d) (.contains work d) (.contains ordered d))
+                    (.add work d))))))))
+      (vec ordered))))
+
+(defn nameless-name
+  "ModuleImport::getOrCreateNamelessSymbolName: SymbolTable::generateSymbolName's mlir.llvm.nameless_global_N."
+  [k]
+  (let [^HashMap m (:nameless b/*st*)]
+    (or (.get m k)
+        (let [n (loop []
+                  (let [i @(:nameless-id b/*st*)
+                        cand (str "mlir.llvm.nameless_global_" i)]
+                    (swap! (:nameless-id b/*st*) inc)
+                    (if (get-in ir/*m* [:gv cand]) (recur) cand)))]
+          (.put m k n)
+          n))))
+
+(defn symbol-name
+  "A global value's symbol: its name, a nameless global's generated one."
+  [k]
+  (if (map? k) (nameless-name k) k))
+
+(defn- addressof [t name] (b/result (b/create! "llvm.mlir.addressof" [] [t] :props {:global_name (list 'sym name)})))
+
+(defn convert-constant
+  "ModuleImport::convertConstant: one constant whose dependencies are converted, as ops at the insertion point."
+  [c]
+  (let [t (convert-type (:t c))]
+    (if-some [attr (constant-attr c)]
+      (b/result (b/create! "llvm.mlir.constant" [] [t] :props {:value attr}))
+      (case (:c c)
+        :null (b/result (b/create! "llvm.mlir.zero" [] [t]))
+        :none (b/result (b/create! "llvm.mlir.none" [] [(ty/llvm-type "token" {})]))
+        :poison (b/result (b/create! "llvm.mlir.poison" [] [t]))
+        :undef (b/result (b/create! "llvm.mlir.undef" [] [t]))
+        :dso-equiv (b/result (b/create! "llvm.dso_local_equivalent" [] [t] :props {:function_name (list 'sym (symbol-name (:name (:gv c))))}))
+        :gv (addressof t (symbol-name (:name c)))
+        :expr (do (*process-instruction* c)
+                  (or (b/lookup-value c) (refuse "a constant expression without a value")))
+        :caz (b/result (b/create! "llvm.mlir.zero" [] [t]))
+        :agg (let [vals (mapv #(or (b/lookup-value %) (refuse "an aggregate element not converted")) (:elems c))
+                   struct-or-array? (contains? #{"array" "struct"} (ty/kind t))
+                   root (b/result (b/create! "llvm.mlir.undef" [] [t]))]
+               (reduce (fn [root [i v]]
+                         (if struct-or-array?
+                           (b/result (b/create! "llvm.insertvalue" [root v] [t] :props {:position (list 'array 'i64 [i])}))
+                           (let [idx (b/result (b/create! "llvm.mlir.constant" [] ['i32] :props {:value (list 'int i 'i32)}))]
+                             (b/result (b/create! "llvm.insertelement" [root v idx] [t])))))
+                       root (map-indexed vector vals)))
+        :cds (refuse "a constant data sequence without an attribute")
+        :tnone (b/result (b/create! "llvm.mlir.zero" [] [t]))
+        :blockaddress (let [f (:fn c) tag (ir/block-number f (:block c))]
+                        (b/result (b/create! "llvm.blockaddress" [] [t]
+                                             :props {:block_addr (list 'dialect-attr "llvm" "blockaddress"
+                                                                       {:function (list 'sym f)
+                                                                        :tag (list 'dialect-attr "llvm" "blocktag" {:id tag})})})))
+        :ptrauth (b/error! nil (str "unhandled constant: " (ir/const-diag c) " since ptrauth(...) is unsupported"))
+        :no-cfi (b/error! nil (str "unhandled constant: " (ir/const-diag c) " since no_cfi is unsupported"))
+        :int-splat (refuse "a ConstantInt splat without a shape")
+        (b/error! nil (str "unhandled constant: " (ir/const-diag c)))))))
+
+(defn convert-constant-expr
+  "ModuleImport::convertConstantExpr: the constant and its dependencies converted after the last constant (or at the start
+  of the constant block), the insertion point after it updated."
+  [c]
+  (b/with-ip
+    (if-let [op @(:const-op b/*st*)]
+      (b/ip-after! @(:const-block b/*st*) op)
+      (b/ip-start! @(:const-block b/*st*)))
+    (doseq [d (constants-to-convert c)]
+      (b/map-value! d (convert-constant d)))
+    (let [v (b/lookup-value c)]
+      (reset! (:const-op b/*st*) (b/defining-op v))
+      v)))
+
+(defn set-constant-block!
+  "ModuleImport::setConstantInsertionPointToStart."
+  [blk]
+  (reset! (:const-block b/*st*) blk)
+  (reset! (:const-op b/*st*) nil))
+
+(defn clear-region-state!
+  "ModuleImport::clearRegionState."
+  []
+  (.clear ^HashMap (:value-map b/*st*))
+  (.clear ^HashMap (:no-result b/*st*))
+  (.clear ^HashMap (:block-map b/*st*))
+  (.clear ^ArrayList (:debug-records b/*st*)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the module's global values
+
+(defn- linkage
+  ;; convertLinkageFromLLVM; a control's broken mapping (test/mlir/controls-import.edn :linkage): internal imported as private
+  [o]
+  (let [l (name (or (:linkage o) :external))
+        l (if (and (contains? b/*broken* :linkage) (= l "internal")) "private" l)]
+    (list 'dialect-attr "llvm" "linkage" {:linkage l})))
+
+(defn- local-linkage? [o] (#{:internal :private} (:linkage o)))
+
+(defn dso-local?
+  "GlobalValue::isDSOLocal: dso_local written, or implied (a local linkage, a hidden or protected visibility but extern_weak:
+  LLParser's isValidVisibilityForLinkage/maybeSetDSOLocal)."
+  [o]
+  (boolean (or (= :dso_local (:preemption o))
+               (local-linkage? o)
+               (and (#{:hidden :protected} (:visibility o)) (not= :extern_weak (:linkage o))))))
+
+(defn unnamed-addr [o] (case (:unnamed-addr o) :unnamed_addr (b/enum-int "UnnamedAddr" "unnamed_addr")
+                         :local_unnamed_addr (b/enum-int "UnnamedAddr" "local_unnamed_addr") nil))
+
+(defn visibility [o] (b/enum-int "Visibility" (case (:visibility o) :hidden "hidden" :protected "protected" "Default")))
+
+(defn global-insertion!
+  "ModuleImport::setGlobalInsertionPoint: after the last global op, else the module's start."
+  []
+  (if-let [op @(:global-insertion b/*st*)]
+    (b/ip-after! (:module b/*st*) op)
+    (b/ip-start! (:module b/*st*))))
+
+(defn comdat-op
+  "ModuleImport::getGlobalComdatOp: the module's llvm.comdat @__llvm_global_comdat at its end, the global insertion op."
+  []
+  (or @(:comdat-op b/*st*)
+      (let [r (b/new-region) blk (b/add-block! r (atom {:label nil :args [] :ops (ArrayList.)}))]
+        (b/with-ip
+          (b/ip-end! (:module b/*st*))
+          (let [op (b/create! "llvm.comdat" [] [] :props {:sym_name "__llvm_global_comdat"} :regions [r])]
+            (swap! op assoc :body blk)
+            (reset! (:comdat-op b/*st*) op)
+            (reset! (:global-insertion b/*st*) op)
+            op)))))
+
+(defn process-comdat!
+  "ModuleImport::processComdat."
+  [^String nm]
+  (when-not (.containsKey ^HashMap (:comdat-map b/*st*) nm)
+    (let [op (comdat-op)
+          kind (or (second (first (filter #(= nm (first %)) (:comdats ir/*m*)))) :any)]
+      (b/with-ip
+        (b/ip-end! (:body @op))
+        (b/create! "llvm.comdat_selector" [] [] :props {:sym_name nm :comdat (b/enum-int "comdat::Comdat" (name kind))}))
+      (.put ^HashMap (:comdat-map b/*st*) nm (list 'sym "__llvm_global_comdat" nm)))))
+
+(defn comdat-name
+  "A global object's comdat: `comdat` alone is its own name's."
+  [o k]
+  (let [c (:comdat o)] (cond (true? c) k (nil? c) nil (string? c) c :else (ir/global-key c))))
+
+(defn convert-comdats!
+  "ModuleImport::convertComdats: the globals' comdats, then the functions'."
+  []
+  (doseq [g (:globals ir/*m*)] (let [k (ir/global-key (second g))] (when-let [c (comdat-name (ir/opts g 3) k)] (process-comdat! c))))
+  (doseq [f (:functions ir/*m*)] (let [k (ir/global-key (second f))] (when-let [c (comdat-name (ir/opts f 4) k)] (process-comdat! c)))))
+
+(defn- initializer-region!
+  "A global's initializer region: a block, the constant's value converted in it and returned."
+  [c]
+  (clear-region-state!)
+  (let [r (b/new-region)
+        blk (b/add-block! r (atom {:label nil :args [] :ops (ArrayList.)}))]
+    (b/with-ip
+      (b/ip-start! blk)
+      (set-constant-block! blk)
+      (let [v (convert-constant-expr c)]
+        (b/ip-end! blk)
+        (b/create! "llvm.return" [v] [])))
+    r))
+
+(defn global-parts
+  "A global form's [name type init opts]."
+  [g]
+  (let [k (ir/global-key (second g))
+        t (nth g 2)
+        has-init (and (> (count g) 3) (not (keyword? (nth g 3))))
+        init (when has-init (nth g 3))
+        o (ir/opts g (if has-init 4 3))]
+    [k t init o]))
+
+(defn convert-target-attrs
+  "convertLLVMAttributesToMLIR of a global's attributes (processTargetSpecificAttrs)."
+  [loc attrs]
+  (at/llvm-attributes loc (at/fn-attr-set (or attrs [])) #{} []))
+
+(defn convert-global!
+  "ModuleImport::convertGlobal."
+  [g]
+  (let [[k t init o] (global-parts g)]
+    ;; getDebugInfo's DIGlobalVariableExpressions become dbg_exprs through DebugImporter, not ported yet
+    (when (some #(= "!dbg" (str %)) (take-nth 2 (:md o))) (refuse "a global's !dbg (DebugImporter's dbg_exprs)"))
+    (b/with-ip
+      (global-insertion!)
+      (let [c (when init (ir/const-of t init))
+            attr (when c (constant-attr c))
+            mt (convert-type t)
+            nm (symbol-name k)
+            align (:align o)
+            as (or (:addrspace o) 0)
+            props (cond-> {:sym_name nm :global_type mt :linkage (linkage o) :addr_space (list 'int as 'i32)}
+                    (:constant o) (assoc :constant 'unit)
+                    (some? attr) (assoc :value attr)
+                    (and align (pos? (long align))) (assoc :alignment (list 'int align 'i64))
+                    (dso-local? o) (assoc :dso_local 'unit)
+                    (:thread-local o) (assoc :thread_local_ 'unit))
+            op (b/create! "llvm.mlir.global" [] [] :props props :regions [(b/new-region)])]
+        (reset! (:global-insertion b/*st*) op)
+        (when (and c (nil? attr))
+          (swap! op assoc :regions [(initializer-region! c)]))
+        (when-let [u (unnamed-addr o)] (b/set-prop! op :unnamed_addr u))
+        (when-let [s (:section o)] (b/set-prop! op :section s))
+        (b/set-prop! op :visibility_ (visibility o))
+        (when-let [cd (comdat-name o k)] (b/set-prop! op :comdat (.get ^HashMap (:comdat-map b/*st*) cd)))
+        (let [ta (convert-target-attrs (b/module-loc) (:attrs o))]
+          (when (seq ta) (b/set-prop! op :target_specific_attrs ta)))
+        op))))
+
+(defn convert-ctors-dtors!
+  "ModuleImport::convertGlobalCtorsAndDtors: false when the global is not one this converts."
+  [g]
+  (let [[k t init o] (global-parts g)]
+    (when (and init (= :appending (:linkage o)))
+      (let [c (ir/const-of t init)]
+        (when (or (= :agg (:c c)) (and (= :caz (:c c)) (zero? (long (nth (:t c) 1 0)))))
+          (let [entries (for [e (:elems c)]
+                          (when (and (= :agg (:c e)) (= 3 (count (:elems e))))
+                            (let [[p f d] (:elems e)]
+                              (when (and (= :int (:c p)) (= :gv (:c f)) (= :function (:kind f)))
+                                (let [da (cond (= :gv (:c d)) (list 'sym (:name d))
+                                               (ir/null-value? d) (list 'dialect-attr "llvm" "zero" {})
+                                               :else nil)]
+                                  (when da [(list 'sym (:name f)) (list 'int (.longValue ^java.math.BigInteger (:v p)) 'i32) da]))))))]
+            (when (every? some? entries)
+              (b/with-ip
+                (global-insertion!)
+                (let [ctor? (= k "llvm.global_ctors")
+                      op (b/create! (if ctor? "llvm.mlir.global_ctors" "llvm.mlir.global_dtors") [] []
+                                    :props (if ctor?
+                                             {:ctors (mapv first entries) :priorities (mapv second entries) :data (mapv #(nth % 2) entries)}
+                                             {:dtors (mapv first entries) :priorities (mapv second entries) :data (mapv #(nth % 2) entries)}))]
+                  (reset! (:global-insertion b/*st*) op)
+                  true)))))))))
+
+(defn convert-globals!
+  "ModuleImport::convertGlobals."
+  []
+  (doseq [g (:globals ir/*m*)]
+    (let [k (ir/global-key (second g))]
+      (if (#{"llvm.global_ctors" "llvm.global_dtors"} k)
+        (when-not (convert-ctors-dtors! g)
+          (b/error! nil (str "unhandled global variable: " (ir/global-diag g))))
+        (convert-global! g)))))
+
+(defn convert-alias!
+  "ModuleImport::convertAlias."
+  [f]
+  (let [k (ir/global-key (second f))
+        t (nth f 2)
+        aliasee (nth f 3)
+        o (ir/opts f 4)]
+    (b/with-ip
+      (global-insertion!)
+      (let [op (b/create! "llvm.mlir.alias" [] []
+                          :props (cond-> {:alias_type (convert-type t) :linkage (linkage o) :sym_name k}
+                                   (dso-local? o) (assoc :dso_local 'unit)
+                                   (:thread-local o) (assoc :thread_local_ 'unit)))]
+        (reset! (:global-insertion b/*st*) op)
+        (let [pt (if-let [as (:addrspace o)] (list 'ptr as) 'ptr)
+              c (if (and (vector? aliasee) (= 2 (count aliasee))) (ir/const-of (first aliasee) (second aliasee)) (ir/const-of pt aliasee))]
+          (swap! op assoc :regions [(initializer-region! c)]))
+        (when-let [u (unnamed-addr o)] (b/set-prop! op :unnamed_addr u))
+        (b/set-prop! op :visibility_ (visibility o))
+        op))))
+
+(defn convert-ifunc!
+  "ModuleImport::convertIFunc."
+  [f]
+  (let [k (ir/global-key (second f))
+        t (nth f 2)
+        resolver (nth f 3)
+        o (ir/opts f 4)
+        rc (if (vector? resolver) (ir/const-of (first resolver) (second resolver)) (ir/const-of 'ptr resolver))]
+    (b/with-ip
+      (global-insertion!)
+      (b/create! "llvm.mlir.ifunc" [] []
+                 :props (cond-> {:sym_name k :i_func_type (convert-type t)
+                                 :resolver (list 'sym (or (:name rc) (refuse "an ifunc's resolver that is no global")))
+                                 :resolver_type (convert-type (:t rc))
+                                 :linkage (linkage o)
+                                 :address_space (list 'int (or (:addrspace o) 0) 'i32)
+                                 :unnamed_addr (or (unnamed-addr o) (b/enum-int "UnnamedAddr" "None"))
+                                 :visibility_ (visibility o)}
+                          (dso-local? o) (assoc :dso_local 'unit))))))

@@ -1,0 +1,208 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/Target/LLVMIR/LoopAnnotationImporter.cpp
+;; (LoopMetadataConversion, LoopAnnotationImporter::translateLoopAnnotation, translateAccessGroup, lookupAccessGroupAttrs), by
+;; hand; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.loops
+  "Loop annotations and access groups (queue 633, track R; doc/mlir/IMPORT.md): an !llvm.loop node as a
+  #llvm.loop_annotation, the access group nodes as distinct #llvm.access_group attributes. A loop node's DILocations (its
+  start and end locations, DebugImporter's) are refused until the debug port."
+  (:require [arbace.mlir.llvm-import.ir :as ir]
+            [arbace.mlir.llvm-import.build :as b]
+            [arbace.mlir.llvm-import.mdnode :as mn :refer [node tuple-ops md-string const-int]]
+            [arbace.string :as str])
+  (:import (java.util HashMap LinkedHashMap)))
+
+(set! *warn-on-reflection* true)
+
+(defn- attr [mnemonic kvs] (list 'dialect-attr "llvm" mnemonic (apply array-map kvs)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; access groups
+
+(defn translate-access-group!
+  "LoopAnnotationImporter::translateAccessGroup: a distinct #llvm.access_group a node of the list (or the node itself when
+  empty); false when an operand is no node, a warning at `loc` and false when a group is not empty and distinct."
+  [n loc]
+  (let [ops (tuple-ops n)
+        groups (if (empty? ops) [n] (mapv node ops))]
+    (cond
+      (some nil? groups) false
+      :else
+      (loop [gs groups]
+        (if-let [g (first gs)]
+          (cond (.containsKey ^HashMap (:access-groups b/*st*) (:id g)) (recur (rest gs))
+                (or (not (empty? (tuple-ops g))) (not (mn/tuple? g)) (not (:distinct g)))
+                (do (b/warn! loc "expected an access group node to be empty and distinct") false)
+                :else (do (.put ^HashMap (:access-groups b/*st*) (:id g) (attr "access_group" [:id (b/distinct-attr nil)]))
+                          (recur (rest gs))))
+          true)))))
+
+(defn lookup-access-groups
+  "LoopAnnotationImporter::lookupAccessGroupAttrs: the attributes of a group or a list of groups, nil when one is unknown."
+  [n]
+  (let [ops (tuple-ops n)
+        gs (if (empty? ops) [(.get ^HashMap (:access-groups b/*st*) (:id n))]
+               (mapv #(when-let [g (node %)] (.get ^HashMap (:access-groups b/*st*) (:id g))) ops))]
+    (when-not (some nil? gs) gs)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LoopMetadataConversion
+
+(declare translate-loop-annotation)
+
+(defn- di-location? [x] (and (seq? x) (= '!DILocation (first x))))
+
+(defn- conversion-state
+  "initConversionState: {:props LinkedHashMap NAME -> property node, :locations [...]} or nil (and a warning)."
+  [n loc]
+  (let [ops (tuple-ops n)]
+    (if (or (empty? ops) (not= (:id (node (first ops))) (:id n)))
+      (do (b/warn! loc "invalid loop node") nil)
+      (let [props (LinkedHashMap.)]
+        (loop [xs (rest ops) locs []]
+          (if-let [x (first xs)]
+            (let [p (node x)]
+              (cond
+                (and p (di-location? (:form p))) (recur (rest xs) (conj locs p))
+                (or (nil? p) (not (mn/tuple? p)))
+                (do (b/warn! loc "expected all loop properties to be either debug locations or metadata nodes") nil)
+                (empty? (tuple-ops p)) (do (b/warn! loc "cannot import empty loop property") nil)
+                (nil? (md-string (first (tuple-ops p)))) (do (b/warn! loc "cannot import loop property without a name") nil)
+                :else (let [nm (md-string (first (tuple-ops p)))]
+                        (if (.containsKey props nm)
+                          (do (b/warn! loc (str "cannot import loop properties with duplicated names " nm)) nil)
+                          (do (.put props nm p) (recur (rest xs) locs))))))
+            {:props props :locations locs}))))))
+
+(defn- take-prop! [st ^String nm] (.remove ^LinkedHashMap (:props st) nm))
+
+;; each lookup: nil (no property), ::failed (a warning), or the value
+
+(defn- unit-node [st loc nm]
+  (when-let [p (take-prop! st nm)]
+    (if (not= 1 (count (tuple-ops p)))
+      (do (b/warn! loc (str "expected metadata node " nm " to hold no value")) ::failed)
+      true)))
+
+(defn- boolean-unit-node [st loc en dis negated]
+  (let [e (unit-node st loc en) d (unit-node st loc dis)]
+    (cond (or (= e ::failed) (= d ::failed)) ::failed
+          (and e d) (do (b/warn! loc (str "expected metadata nodes " en " and " dis " to be mutually exclusive.")) ::failed)
+          e (not negated)
+          d (boolean negated)
+          :else nil)))
+
+(defn- int-prop
+  "The property's ConstantInt operand of `width` bits, else ::failed with `what`'s warning."
+  [st loc nm width what]
+  (when-let [p (take-prop! st nm)]
+    (let [ops (tuple-ops p)
+          c (when (= 2 (count ops)) (const-int (second ops)))]
+      (if (and c (= width (ir/int-width (:t c))))
+        (:v c)
+        (do (b/warn! loc (str "expected metadata node " nm " to hold " what)) ::failed)))))
+
+(defn- bool-node [st loc nm negated]
+  (let [v (int-prop st loc nm 1 "a boolean value")]
+    (if (or (nil? v) (= v ::failed)) v (not= (boolean (pos? (long v))) (boolean negated)))))
+
+(defn- int-node-as-bool [st loc nm]
+  (let [v (int-prop st loc nm 32 "an integer value")]
+    (if (or (nil? v) (= v ::failed)) v (pos? (long v)))))
+
+(defn- int-node [st loc nm]
+  (let [v (int-prop st loc nm 32 "an i32 value")]
+    (if (or (nil? v) (= v ::failed)) v (list 'int v 'i32))))
+
+(defn- md-node-prop [st loc nm]
+  (when-let [p (take-prop! st nm)]
+    (let [ops (tuple-ops p) n (when (= 2 (count ops)) (node (second ops)))]
+      (or n (do (b/warn! loc (str "expected metadata node " nm " to hold an MDNode")) ::failed)))))
+
+(defn- md-nodes-prop [st loc nm]
+  (if-let [p (take-prop! st nm)]
+    (let [ops (tuple-ops p) ns (mapv node (rest ops))]
+      (if (or (< (count ops) 2) (some nil? ns))
+        (do (b/warn! loc (str "expected metadata node " nm " to hold one or multiple MDNodes")) ::failed)
+        ns))
+    []))
+
+(defn- followup [st loc nm]
+  (let [n (md-node-prop st loc nm)]
+    (if (or (nil? n) (= n ::failed)) n (translate-loop-annotation n loc))))
+
+(defn- create-if-non-null
+  "createIfNonNull: ::failed when a part failed, nil when every part is empty, else the attribute."
+  [mnemonic kvs]
+  (let [vs (take-nth 2 (rest kvs))]
+    (cond (some #(= ::failed %) vs) ::failed
+          (every? #(or (nil? %) (and (vector? %) (empty? %))) vs) nil
+          :else (attr mnemonic (mapcat (fn [[k v]] (when-not (or (nil? v) (and (vector? v) (empty? v))) [k v])) (partition 2 kvs))))))
+
+(defn- convert-loop
+  "LoopMetadataConversion::convert."
+  [n loc]
+  (when-let [st (conversion-state n loc)]
+    (let [p "llvm.loop."
+          dnf (unit-node st loc (str p "disable_nonforced"))
+          vz (create-if-non-null "loop_vectorize"
+                                  [:disable (bool-node st loc (str p "vectorize.enable") true)
+                                   :predicateEnable (bool-node st loc (str p "vectorize.predicate.enable") false)
+                                   :scalableEnable (bool-node st loc (str p "vectorize.scalable.enable") false)
+                                   :width (int-node st loc (str p "vectorize.width"))
+                                   :followupVectorized (followup st loc (str p "vectorize.followup_vectorized"))
+                                   :followupEpilogue (followup st loc (str p "vectorize.followup_epilogue"))
+                                   :followupAll (followup st loc (str p "vectorize.followup_all"))])
+          il (create-if-non-null "loop_interleave" [:count (int-node st loc (str p "interleave.count"))])
+          un (create-if-non-null "loop_unroll"
+                                 [:disable (boolean-unit-node st loc (str p "unroll.enable") (str p "unroll.disable") true)
+                                  :count (int-node st loc (str p "unroll.count"))
+                                  :runtimeDisable (unit-node st loc (str p "unroll.runtime.disable"))
+                                  :full (unit-node st loc (str p "unroll.full"))
+                                  :followupUnrolled (followup st loc (str p "unroll.followup_unrolled"))
+                                  :followupRemainder (followup st loc (str p "unroll.followup_remainder"))
+                                  :followupAll (followup st loc (str p "unroll.followup_all"))])
+          uj (create-if-non-null "loop_unroll_and_jam"
+                                 [:disable (boolean-unit-node st loc (str p "unroll_and_jam.enable") (str p "unroll_and_jam.disable") true)
+                                  :count (int-node st loc (str p "unroll_and_jam.count"))
+                                  :followupOuter (followup st loc (str p "unroll_and_jam.followup_outer"))
+                                  :followupInner (followup st loc (str p "unroll_and_jam.followup_inner"))
+                                  :followupRemainderOuter (followup st loc (str p "unroll_and_jam.followup_remainder_outer"))
+                                  :followupRemainderInner (followup st loc (str p "unroll_and_jam.followup_remainder_inner"))
+                                  :followupAll (followup st loc (str p "unroll_and_jam.followup_all"))])
+          licm (create-if-non-null "loop_licm"
+                                   [:disable (unit-node st loc "llvm.licm.disable")
+                                    :versioningDisable (unit-node st loc (str p "licm_versioning.disable"))])
+          dist (create-if-non-null "loop_distribute"
+                                   [:disable (bool-node st loc (str p "distribute.enable") true)
+                                    :followupCoincident (followup st loc (str p "distribute.followup_coincident"))
+                                    :followupSequential (followup st loc (str p "distribute.followup_sequential"))
+                                    :followupFallback (followup st loc (str p "distribute.followup_fallback"))
+                                    :followupAll (followup st loc (str p "distribute.followup_all"))])
+          pipe (create-if-non-null "loop_pipeline"
+                                   [:disable (bool-node st loc (str p "pipeline.disable") false)
+                                    :initiationinterval (int-node st loc (str p "pipeline.initiationinterval"))])
+          peel (create-if-non-null "loop_peeled" [:count (int-node st loc (str p "peeled.count"))])
+          unsw (create-if-non-null "loop_unswitch" [:partialDisable (unit-node st loc (str p "unswitch.partial.disable"))])
+          mp (unit-node st loc (str p "mustprogress"))
+          isv (int-node-as-bool st loc (str p "isvectorized"))
+          pa (let [ns (md-nodes-prop st loc (str p "parallel_accesses"))]
+               (if (= ns ::failed) ::failed
+                   (vec (mapcat (fn [x] (or (lookup-access-groups x) (do (b/warn! loc "could not lookup access group") nil))) ns))))]
+      (if (pos? (.size ^LinkedHashMap (:props st)))
+        (do (doseq [k (.keySet ^LinkedHashMap (:props st))] (b/warn! loc (str "unknown loop annotation " k))) nil)
+        (do
+          (when (seq (:locations st)) (ir/refuse "a loop's DILocations (DebugImporter's locations)"))
+          (let [r (create-if-non-null "loop_annotation"
+                                      [:disableNonforced dnf :vectorize vz :interleave il :unroll un :unrollAndJam uj
+                                       :licm licm :distribute dist :pipeline pipe :peeled peel :unswitch unsw
+                                       :mustProgress mp :isVectorized isv :parallelAccesses pa])]
+            (when-not (= r ::failed) r)))))))
+
+(defn translate-loop-annotation
+  "LoopAnnotationImporter::translateLoopAnnotation: the node's #llvm.loop_annotation (memoized, a failed one nil)."
+  [n loc]
+  (when n
+    (let [^HashMap m (:loops b/*st*)]
+      (if (.containsKey m (:id n))
+        (.get m (:id n))
+        (let [a (convert-loop n loc)] (.put m (:id n) a) a)))))

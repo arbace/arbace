@@ -2321,6 +2321,24 @@ covers what.
   `mlir/test/Target/LLVMIR`'s file names and FileCheck's messages over their CHECK lines: these three are under the Apache License
   2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/translate_check.ae` and
   `bin/lib/repr-mlir/translate.bash` are Arbace's own.
+- `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
+  (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
+  `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function, each file citing its sources:
+  `mlir/lib/Target/LLVMIR/ModuleImport.cpp` (`translateLLVMIRToModule`, the data layout, comdats, globals, aliases, ifuncs,
+  constants and constant expressions, the functions, blocks, instructions and their attributes, the metadata: TBAA, alias scopes,
+  access groups, dereferenceable, the module flags, linker options, dependent libraries, ident and command line), `TypeFromLLVM.cpp`,
+  `DataLayoutImporter.cpp`, `LoopAnnotationImporter.cpp`, `ConvertFromLLVMIR.cpp`, `Dialect/LLVMIR/LLVMIRToLLVMTranslation.cpp`
+  (the metadata kinds and their attributes) and the `mlirBuilder`s of `mlir/include/mlir/Dialect/LLVMIR/LLVMOps.td`;
+  `mlir/test/lib/Dialect/Test/TestFromLLVMIRTranslation.cpp` (`-test-import-llvmir`); `mlir/lib/Tools/mlir-translate/` and
+  `mlir/lib/Support/ToolUtilities.cpp` (the driver and its split), `mlir/lib/IR/Diagnostics.cpp` (the diagnostics' printing and the
+  verifier's matching); `llvm/lib/AsmParser/LLParser.cpp` (the module as the parser builds it, the attributes' values, the legacy
+  memory attributes), `llvm/lib/IR/DataLayout.cpp`, `Constants.cpp`, `ConstantFold.cpp`, `Type.cpp` (`getTargetTypeInfo`),
+  `llvm/lib/IR/AsmWriter.cpp` (`SlotTracker`'s metadata numbering, a node's text as `diagMD` prints it) and
+  `llvm/include/llvm/IR/FixedMetadataKinds.def` (the kinds' order); no code copied. Its records `test/mlir/import-results.edn`,
+  `test/mlir/divergences-import.edn` and `test/mlir/controls-import.edn` quote the pinned `mlir/test/Target/LLVMIR/Import`'s file
+  names and FileCheck's messages over their CHECK lines: these three are under the Apache License 2.0 with the LLVM Exceptions
+  (section "LLVM (clang)" below). `test/mlir/import_check.ae` and `bin/lib/repr-mlir/import.bash` are Arbace's own.
 - `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
   `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:

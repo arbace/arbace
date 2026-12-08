@@ -1,0 +1,356 @@
+(ns mlir.import-check
+  "bin/repr-mlir import check: ML9's import, LLVM IR to the llvm dialect (arbace.mlir.llvm-import), judged by
+  mlir/test/Target/LLVMIR/Import's own CHECK lines (queue 633, track R; doc/mlir/IMPORT.md). Its 67 files are all judged: their
+  RUN lines run `mlir-translate -import-llvm %s` (with its options; one `not ... 2>&1 -o /dev/null`; test.ll's
+  -test-import-llvmir) and pipe it into FileCheck.
+
+  Two verdicts are recorded in test/mlir/import-results.edn (`--record` writes it; a plain run compares):
+  - a section's (FILE#N, N from 0: the file split at its RUN lines' marker by arbace.repr.mlir/split, else one section): the
+    section imported as mlir-translate imports a chunk (its buffer `within split at PATH:LINE offset `), its output (and its
+    diagnostics, with 2>&1) judged by arbace.filecheck against the section's own CHECK lines (the file with every other line
+    blanked, the RUN line's FileCheck options, --allow-unused-prefixes), its -verify-diagnostics expectations by the verifier:
+    :pass, :fail (FileCheck's first error, the verifier's, or an exit MLIR's RUN line does not expect), :unchecked (imported,
+    no CHECK line of the RUN's prefixes in the section and no expectation), :refused (what the port does not take yet);
+  - a file's (FILE): arbace.mlir.lit's run of the file as mlir/test/lit.cfg.py configures lit, with arbace.mlir.llvm-import as
+    mlir-translate and arbace.filecheck as FileCheck: lit's verdict.
+  Every non-pass is in a class of test/mlir/divergences-import.edn (goi's format); the negative controls of
+  test/mlir/controls-import.edn must fail (a section's output against another section's CHECK lines; the import with one of
+  its rules broken, arbace.mlir.llvm-import.build/*broken*), the positive ones pass."
+  (:require [arbace.string :as str]
+            [arbace.filecheck :as fc]
+            [arbace.mlir.corpus.runs :as runs]
+            [arbace.mlir.lit :as lit]
+            [arbace.mlir.lit.config :as cfg]
+            [arbace.mlir.llvm-import :as imp]
+            [arbace.mlir.llvm-import.build :as b]
+            [arbace.repr.mlir :as m])
+  (:import (java.io File)
+           (java.nio.charset StandardCharsets)))
+
+(defn- root [] (.getCanonicalPath (java.io.File. ^String (or (System/getenv "ARBACE_ROOT") "."))))
+
+(defn- read-file [^String p] (read-string (slurp p)))
+
+(def dir "Target/LLVMIR/Import")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the RUN lines
+
+(defn- check-file-arg [args] (first (remove #(.startsWith ^String % "-") args)))
+
+(defn- err-to-out? [redirs] (boolean (some (fn [[op to]] (and (.contains ^String (str op) ">&") (.contains ^String (str op) "2") (= "1" (str to)))) redirs)))
+
+(defn import-runs
+  "A file's RUN lines: [{:line :opts {...} :not N :err-to-out bool :output O :filecheck [OPTS...] or nil}] or, for a RUN line
+  outside the level, {:line :outside REASON}."
+  [^String text]
+  (vec (for [r (runs/run-lines (:script (runs/script text)))
+             :let [cmds (runs/commands (:text r))
+                   stages (mapv #(runs/unwrap (:words %)) cmds)
+                   [a bb & more] stages
+                   p (when a (imp/parse-args (:args a)))]]
+         (cond
+           (not (and a (= "mlir-translate" (:tool a)) (empty? more)
+                     (every? #(or (nil? (:sep %)) (= "|" (:sep %))) cmds)
+                     (empty? (:redirs (second cmds)))))
+           {:line (:line r) :outside "a pipeline other than mlir-translate | FileCheck"}
+           (:refused p) {:line (:line r) :outside (str "mlir-translate's option " (:refused p))}
+           (not= "%s" (:input p)) {:line (:line r) :outside "an input other than %s"}
+           (and bb (not (and (= "FileCheck" (:tool bb)) (zero? (:not bb)) (= "%s" (check-file-arg (:args bb))))))
+           {:line (:line r) :outside "a FileCheck stage other than FileCheck %s"}
+           :else
+           {:line (:line r) :opts (:opts p) :not (:not a)
+            :err-to-out (err-to-out? (:redirs (first cmds))) :output (:output p)
+            :filecheck (when bb (let [as (:args bb) i (.indexOf ^java.util.List as "%s")] (vec (concat (subvec as 0 i) (subvec as (inc i))))))}))))
+
+(defn- prefixes [opts]
+  (let [ps (mapcat (fn [[a b]]
+                     (cond
+                       (re-matches #"--?check-prefix(es)?=.*" a) (str/split (subs a (inc (.indexOf ^String a "="))) #",")
+                       (#{"--check-prefix" "-check-prefix" "--check-prefixes" "-check-prefixes"} a) (str/split b #",")
+                       :else nil))
+                   (partition 2 1 (concat opts [nil])))]
+    (if (seq ps) (vec ps) ["CHECK"])))
+
+(defn- has-checks? [^String text ps]
+  (boolean (re-find (re-pattern (str "(?<![A-Za-z0-9_-])(" (str/join "|" (map #(java.util.regex.Pattern/quote %) ps))
+                                     ")(-NEXT|-SAME|-NOT|-DAG|-LABEL|-EMPTY|-COUNT-[0-9]+)?:"))
+                    text)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the files and their sections
+
+(defn file-sections
+  "A file's sections: [[N start end] ...], split at its RUN lines' marker (arbace.repr.mlir/split-marker), else the whole."
+  [^String text]
+  (if-let [mk (m/split-marker text)]
+    (vec (map-indexed (fn [i [s e]] [i s e]) (:sections (m/split text mk))))
+    [[0 0 (count text)]]))
+
+(defn level-files
+  "Every file of mlir/test/Target/LLVMIR/Import: {ID {:runs [...] :sections [...]}}, ID relative to the suite's root."
+  [src-root]
+  (into (sorted-map)
+        (for [^File f (sort-by #(.getName ^File %) (.listFiles (File. (str src-root "/" dir))))
+              :when (.endsWith (.getName f) ".ll")
+              :let [id (str dir "/" (.getName f))
+                    text (m/slurp-latin1 (.getPath f))]]
+          [id {:runs (import-runs text) :sections (file-sections text)}])))
+
+(defn- ->str ^String [b] (cond (nil? b) "" (string? b) b :else (String. ^bytes b StandardCharsets/ISO_8859_1)))
+
+(defn- blank-outside ^String [^String text start end]
+  (let [sb (StringBuilder.)]
+    (loop [i 0]
+      (if (< i (count text))
+        (let [j (let [k (.indexOf text "\n" (int i))] (if (neg? k) (count text) k))
+              keep? (and (>= i (long start)) (<= j (long end)))]
+          (when keep? (.append sb (subs text i j)))
+          (when (< j (count text)) (.append sb "\n"))
+          (recur (inc j)))
+        (str sb)))))
+
+(defn- first-error-line ^String [^String err ^String path]
+  (let [l (or (first (filter #(.contains ^String % "error:") (str/split-lines err))) (first (str/split-lines err)) "")]
+    (str/replace l (str path ":") "CHECKS:")))
+
+(defn- line-at ^long [^String text ^long off]
+  (loop [i 0 n 1] (if (>= i off) n (recur (inc i) (if (= \newline (.charAt text (int i))) (inc n) n)))))
+
+(def ^:dynamic *keep-outputs* "A directory to write each section's output into, or nil." nil)
+
+(defn import-section
+  "One section of a file run as mlir-translate runs a chunk: {:out :err :ok} or {:refused WHAT}."
+  [^String text [n start end] path rn]
+  (let [opts (:opts rn)
+        split? (:split opts)
+        buffer (if split? (str "within split at " path ":" (line-at text start) " offset ") path)]
+    (try (imp/translate-chunk (subs text start end) buffer opts)
+         (catch arbace.lang.ExceptionInfo e
+           (if-let [w (:mlir/import-refused (ex-data e))] {:refused w} {:refused (str "an exception: " (ex-message e))}))
+         (catch Throwable e {:refused (str "an exception: " (or (ex-message e) (str e)))}))))
+
+(defn- fc-input
+  "What the RUN line's FileCheck reads of a chunk's run."
+  ^String [r rn]
+  (str (when (:err-to-out rn) (:err r)) (when-not (:output rn) (:out r))))
+
+(defn judge-section
+  "One section: [ID RESULT REASON MS]."
+  [f text [n start end :as s] runs path work]
+  (let [id (str f "#" n)
+        part (subs text start end)
+        rs (filter :opts runs)
+        outside (first (keep :outside runs))]
+    (if (empty? rs)
+      [id :refused (str "the RUN line: " outside) 0]
+      (let [t0 (System/nanoTime)
+            results (vec (for [rn rs] [rn (import-section text s path rn)]))
+            ms (quot (- (System/nanoTime) t0) 1000000)]
+        (when *keep-outputs*
+          (doseq [[k [rn r]] (map-indexed vector results) :when (:out r)]
+            (let [o (File. (str *keep-outputs* "/" f "." n "." k ".mlir"))] (.mkdirs (.getParentFile o)) (spit o (fc-input r rn)))))
+        (if-let [[_ r] (first (filter #(:refused (second %)) results))]
+          [id :refused (str (:refused r)) ms]
+          (let [verdicts
+                (vec (for [[k [rn r]] (map-indexed vector results)
+                           :let [ps (prefixes (:filecheck rn))
+                                 checks? (and (:filecheck rn) (has-checks? part ps))
+                                 verify? (get-in rn [:opts :verify])]]
+                       (cond
+                         (and (not (:ok r)) (zero? (long (:not rn))))
+                         [:fail (str "mlir-translate: " (first (str/split-lines (str (:err r) " "))))]
+                         (and (:ok r) (pos? (long (:not rn))) (not (:split (:opts rn))))
+                         [:fail "mlir-translate: exit 0 where `not` expects a failure"]
+                         (not checks?)
+                         (if verify? [:pass ""] [:unchecked (str "no " (str/join "/" ps) " line in the section")])
+                         :else
+                         (let [cpath (str work "/sections/" f "." n "." k ".ll")
+                               _ (.mkdirs (.getParentFile (File. cpath)))
+                               _ (spit cpath (blank-outside text start end))
+                               res (fc/run (vec (concat [cpath] (:filecheck rn) ["--allow-unused-prefixes"]))
+                                           {:stdin (.getBytes (fc-input r rn) StandardCharsets/ISO_8859_1)
+                                            :env {"FILECHECK_OPTS" "-enable-var-scope"} :cwd work})]
+                           (if (zero? (long (:exit res)))
+                             [:pass ""]
+                             [:fail (str "FileCheck: " (first-error-line (->str (:stderr res)) cpath))])))))]
+            (cond
+              (some #(= :fail (first %)) verdicts) (into [id] (conj (first (filter #(= :fail (first %)) verdicts)) ms))
+              (some #(= :pass (first %)) verdicts) [id :pass "" ms]
+              :else (into [id] (conj (first verdicts) ms)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the file level: lit
+
+(defn- tool-subst [nm dir] {:pat (str "(?<!(\\.|\\-|\\^|/|\\\\|<))\\b" nm "\\b(?!(\\-|\\.))") :to (str dir "/" nm)})
+
+(defn suite
+  "mlir/test/lit.cfg.py's configuration as data (test/mlir/translate_check.ae's), mlir-translate the import's tool."
+  [root ^String mlir-dir]
+  (let [hf (cfg/host-features root)
+        td cfg/tools-dir
+        path (str "/usr/local/bin:/usr/bin:/bin:" td)
+        llvm-src (subs mlir-dir 0 (.lastIndexOf mlir-dir "/"))]
+    {:name "MLIR"
+     :suffixes [".td" ".mlir" ".toy" ".ll" ".tc" ".py" ".yaml" ".test" ".pdll" ".c" ".spvasm"]
+     :excludes ["Inputs" "CMakeLists.txt" "README.txt" "LICENSE.txt" "lit.cfg.py" "lit.site.cfg.py" "get_darwin_real_python.py"]
+     :features (:base hf)
+     :tools-dir td :tool-dirs [td]
+     :environment {"PATH" path "HOME" "/root" "FILECHECK_OPTS" "-enable-var-scope --allow-unused-prefixes=false"}
+     :pipefail true
+     :recursion-limit nil
+     :substitutions
+     [{:pat "%PATH%" :to path :lit? true}
+      {:pat "%shlibext" :to ".so" :lit? true}
+      {:pat "%llvm_src_root" :to (str llvm-src "/llvm") :lit? true}
+      {:pat "%mlir_src_root" :to mlir-dir :lit? true}
+      {:pat "%python" :to "\"/usr/bin/python3\"" :lit? true}
+      (tool-subst "FileCheck" td)
+      {:pat "\\| \\bcount\\b" :to (str "| " td "/count")}
+      {:pat "\\| \\bnot\\b" :to (str "| " td "/not")}
+      {:pat "%errc_ENOENT" :to "'No such file or directory'" :lit? true}
+      {:pat "%errc_EISDIR" :to "'Is a directory'" :lit? true}
+      {:pat "%errc_EINVAL" :to "'Invalid argument'" :lit? true}
+      {:pat "%errc_EACCES" :to "'Permission denied'" :lit? true}
+      (tool-subst "mlir-translate" td)]
+     :local {}
+     :tools {"mlir-translate" imp/mlir-translate}
+     :filecheck :arbace}))
+
+(defn- reason-of [r src-root exec-root]
+  (if-let [bad (first (filter #(not= 0 (:exit %)) (:log r)))]
+    (let [cmd (first (:command bad))
+          t (if (string? cmd) (subs cmd (inc (.lastIndexOf ^String cmd "/"))) (str cmd))
+          err (->str (:stderr bad))
+          l (or (first (filter #(.contains ^String % "error:") (str/split-lines err))) (first (str/split-lines err)) "")]
+      (str t ": " (-> l (str/replace (str src-root "/") "") (str/replace (str exec-root "/") "") (str/replace cfg/tools-dir "TOOLS"))))
+    (:reason r)))
+
+(defn judge-file
+  "One file's lit verdict: [ID RESULT REASON]."
+  [st src-root exec-root id]
+  (let [r (try (lit/run-test st src-root exec-root id {})
+               (catch Throwable e {:id id :result :unresolved :reason (str "exception: " (ex-message e))}))
+        reason (case (:result r) :fail (reason-of r src-root exec-root) (some-> (:reason r) str (str/replace (str src-root "/") "")))]
+    [id (:result r) (str reason)]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; classes, controls
+
+(defn class-of
+  "The first class naming a row: its :ids holding the row's id, else one of its :match regexps finding \"RESULT REASON\"."
+  [classes [id result reason]]
+  (let [s (str (name result) " " reason)]
+    (first (filter (fn [c] (or (some #{id} (:ids c)) (some #(re-find % s) (:match c)))) classes))))
+
+(def ^:private non-pass? #(not (#{:pass} (second %))))
+
+(defn run-controls
+  "test/mlir/controls-import.edn: :positive (the section as it is must pass), :foreign-checks (the subject's output against
+  :other's CHECK lines must fail), :broken (the subject with arbace.mlir.llvm-import.build/*broken* holding :rule must fail)."
+  [files src-root work]
+  (let [controls (read-file (str (root) "/test/mlir/controls-import.edn"))
+        sec (fn [id] (let [[f n] (str/split id #"#") n (Long/parseLong n) info (get files f)]
+                       [f (first (filter #(= n (first %)) (:sections info))) (:runs info)]))]
+    (vec (for [c controls
+               :let [[f s rs] (sec (:subject c))
+                     path (str src-root "/" f)
+                     text (m/slurp-latin1 path)
+                     r (case (:kind c)
+                         :positive (judge-section f text s rs path work)
+                         :broken (binding [b/*broken* #{(:rule c)}] (judge-section f text s rs path work))
+                         :foreign-checks
+                         (let [[of os ors] (sec (:other c))
+                               otext (m/slurp-latin1 (str src-root "/" of))
+                               rn (first (filter :opts rs))
+                               orn (first (filter :filecheck ors))
+                               out (import-section text s path rn)
+                               cpath (str work "/controls/" (name (:id c)) ".ll")]
+                           (.mkdirs (.getParentFile (File. cpath)))
+                           (spit cpath (blank-outside otext (second os) (nth os 2)))
+                           (if (:refused out)
+                             [(:subject c) :refused "the subject does not import"]
+                             (let [res (fc/run (vec (concat [cpath] (:filecheck orn) ["--allow-unused-prefixes"]))
+                                               {:stdin (.getBytes (fc-input out rn) StandardCharsets/ISO_8859_1)
+                                                :env {"FILECHECK_OPTS" "-enable-var-scope"} :cwd work})]
+                               [(:subject c) (if (zero? (long (:exit res))) :pass :fail) ""]))))]]
+           {:id (:id c) :kind (:kind c) :subject (:subject c) :result (second r)
+            :ok? (if (= :positive (:kind c)) (= :pass (second r)) (= :fail (second r)))}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the record
+
+(defn results-text ^String [sections files]
+  (str ";; ML9's import judged by mlir/test/Target/LLVMIR/Import's own CHECK lines (bin/repr-mlir import check --record;\n"
+       ";; doc/mlir/IMPORT.md). :sections [FILE#N RESULT REASON]: a section imported by arbace.mlir.llvm-import as mlir-translate\n"
+       ";; -import-llvm imports a chunk and judged by arbace.filecheck against its own CHECK lines (and its -verify-diagnostics\n"
+       ";; expectations); :files [FILE RESULT REASON]: lit's verdict of the file with arbace.mlir.llvm-import as mlir-translate.\n"
+       ";; Read with the Clojure reader.\n{:sections\n[\n"
+       (apply str (map #(str (pr-str (vec (take 3 %))) "\n") sections))
+       "]\n:files\n[\n"
+       (apply str (map #(str (pr-str (vec (take 3 %))) "\n") files))
+       "]}\n"))
+
+(defn- arg [args k] (some (fn [[a b]] (when (= a k) b)) (partition 2 1 args)))
+
+(defn- summary [rows]
+  (str (count rows) ": " (str/join ", " (for [[k n] (sort-by (comp - val) (frequencies (map second rows)))] (str n " " (name k))))))
+
+(defn main
+  "bin/repr-mlir import check [--record] [--only FILE,...] [--no-files] [--no-controls] [--outputs DIR] [--refusals]: see the
+  namespace's doc."
+  [^String mlir-dir & args]
+  (let [args (vec args)
+        record? (some #{"--record"} args)
+        only (some-> (arg args "--only") (str/split #",") (->> (map #(if (.contains ^String % "/") % (str dir "/" %)))) set)
+        no-files? (some #{"--no-files"} args)
+        no-controls? (some #{"--no-controls"} args)
+        src-root (str mlir-dir "/test")
+        work (str (root) "/.tmp/mlir-import-check")
+        exec-root (str work "/exec")
+        files (level-files src-root)
+        ids (cond->> (vec (keys files)) only (filterv only))
+        t0 (System/nanoTime)
+        [sections file-rows]
+        (binding [*keep-outputs* (arg args "--outputs")]
+          (let [st (suite (root) mlir-dir)]
+            [(vec (for [f ids :let [{:keys [runs sections]} (files f) path (str src-root "/" f) text (m/slurp-latin1 path)], s sections]
+                    (judge-section f text s runs path work)))
+             (if no-files? [] (vec (for [f ids] (judge-file st src-root exec-root f))))]))
+        secs (/ (- (System/nanoTime) t0) 1e9)
+        classes (read-file (str (root) "/test/mlir/divergences-import.edn"))
+        unclassified (vec (sort-by #(if (= :refused (second %)) 1 0)
+                                   (for [r (concat sections file-rows) :when (non-pass? r) :when (nil? (class-of classes r))] r)))
+        results-path (str (root) "/test/mlir/import-results.edn")
+        whole? (and (not only) (not no-files?))
+        recorded (when (and whole? (not record?) (.exists (File. results-path))) (read-file results-path))
+        diffs (when recorded
+                (let [was (into {} (map (fn [[i r s]] [i [r s]]) (concat (:sections recorded) (:files recorded))))
+                      now (into {} (map (fn [[i r s]] [i [r s]]) (concat sections file-rows)))]
+                  (vec (for [i (sort (distinct (concat (keys was) (keys now)))) :when (not= (was i) (now i))] [i (was i) (now i)]))))
+        controls (when-not no-controls? (run-controls files src-root work))
+        bad-controls (filterv (complement :ok?) controls)]
+    (println (str "import check: " (count ids) " files (" (format "%.1f" secs) " s)"))
+    (println (str "  sections " (summary sections)))
+    (println (str "  files " (summary file-rows)))
+    (println "  non-passes by class:")
+    (doseq [[k n] (sort-by (comp - val) (frequencies (for [r (concat sections file-rows) :when (non-pass? r)] (or (:id (class-of classes r)) :unclassified))))]
+      (println (str "    " n " " (name k))))
+    (when (some #{"--refusals"} args)
+      (println "  refusals by reason:")
+      (doseq [[k n] (sort-by (comp - val) (frequencies (for [r sections :when (= :refused (second r))] (nth r 2))))]
+        (println (str "    " n " " k))))
+    (doseq [r (take 80 unclassified)] (println (str "  unclassified: " (pr-str (vec (take 3 r))))))
+    (when (> (count unclassified) 80) (println (str "  ... " (- (count unclassified) 80) " more unclassified")))
+    (when (and record? whole?)
+      (spit results-path (results-text sections file-rows))
+      (println (str "  recorded " (count sections) " sections and " (count file-rows) " files into test/mlir/import-results.edn")))
+    (when (seq diffs)
+      (println (str "  " (count diffs) " rows differ from test/mlir/import-results.edn:"))
+      (doseq [d (take 60 diffs)] (println (str "    " (pr-str d)))))
+    (when controls
+      (println (str "  controls: " (count (filter :ok? controls)) " of " (count controls) " hold"))
+      (doseq [c bad-controls] (println (str "    FAILED control " (pr-str c)))))
+    (let [ok (and (empty? unclassified) (empty? diffs) (empty? bad-controls))]
+      (println (if ok "import check: OK" "import check: FAILED"))
+      (when-not ok (System/exit 1)))))
