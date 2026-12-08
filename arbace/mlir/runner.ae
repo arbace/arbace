@@ -1,0 +1,285 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/ExecutionEngine/JitRunner.cpp,
+;; ExecutionEngine.cpp and llvm/lib/ExecutionEngine/Orc/LLJIT.cpp, by hand; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.runner
+  "Arbace's mlir-runner for a module in the llvm dialect (queue 633, R2; doc/mlir/RUNNER.md; MLIR survey §14, ML9's exit item):
+  mlir/lib/ExecutionEngine/JitRunner.cpp's JitRunnerMain and the part of ExecutionEngine.cpp and LLVM's ORC it relies on, at
+  llvmorg-23.1.5, ported over Arbace's pieces in place of the JIT:
+
+  - the input read by repr/mlir (`arbace.repr.mlir/read-section`), with or without the implicit module (parseMLIRInput:
+    `--no-implicit-module` and the top-level op that is no symbol table);
+  - the entry's checks of compileAndExecuteVoidFunction and compileAndExecuteSingleReturnFunction<int32_t|int64_t|float> (the
+    entry found and defined, no arguments, the result type `-entry-point-result` names), their errors printed as JitRunnerMain
+    prints them (`Error: ` and the message, status 1);
+  - the run: ORC's GlobalCtorDtorScraper (llvm/lib/ExecutionEngine/Orc/LLJIT.cpp: llvm.global_ctors and llvm.global_dtors each
+    made one function calling them in priority order, stable; ExecutionEngine::initialize runs the constructors, its destructor
+    the destructors, when compileAndExecute returns, before the result is printed) and the result's print are a wrapper `main`
+    added to the module in the llvm dialect (the module's own `main`, if any, renamed), which calls the constructors, the
+    entry, the destructors, then `_mlir_runner_print_T` (arbace/mlir/runner/jit.c.ae: `llvm::outs() << res << '\\n'`);
+  - the module translated to LLVM IR by Q's port of ModuleTranslation (`arbace.mlir.llvm/translate-section`), lowered to C by
+    llvmi's lowering (`arbace.llvm.run/lower-one`, the LLVM crop's: used, not changed), and run by ci with the runner
+    utilities (arbace/mlir/runner/utils.c.ae, mlir_c_runner_utils's C ABI) as a second translation unit: the module's calls of
+    printI64, printNewline, ... resolve there, its calls of libc's (malloc, logbf) to musl's, as the JIT's resolve to the
+    -shared-libs and the process.
+
+  `prepare` writes a run's C (or its result, when the runner stops before running); the check (test/mlir/runner_check.ae) runs
+  it with `bin/ci run`. -O0..-O3 change nothing an interpreter prints; -dump-object-file, -object-filename, -march, -mattr and
+  --debug-only (the JIT's object code, target machine and debug output) are refused by name, as -link-nested-modules."
+  (:require [arbace.string :as str]
+            [arbace.walk :as walk]
+            [arbace.repr.mlir :as m]
+            [arbace.mlir.llvm :as ml]
+            [arbace.llvm.run :as lrun]
+            [arbace.cpp.lower :as lower])
+  (:import (java.io File)))
+
+(set! *warn-on-reflection* true)
+
+(def utils-path "arbace/mlir/runner/utils.c.ae")
+(def jit-path "arbace/mlir/runner/jit.c.ae")
+
+(def ^:dynamic *broken*
+  "The negative controls' broken rules (test/mlir/controls-runner.edn): :dtor-order (the destructors called before the entry, not
+  after it), :entry-checks (the entry's result type not checked)."
+  #{})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; mlir-runner's options (JitRunner.cpp's Options; the value options as arbace.mlir.mliri's runner-options reads them)
+
+(def value-options #{"e" "entry-point-result" "shared-libs" "march" "mcpu" "mattr" "object-filename" "debug-only"})
+
+(defn options
+  "mlir-runner's ARGS as {name value}: `-x v`, `-x=v`, `--x=v`; a flag's value true; the input file under :input."
+  [args]
+  (loop [as (seq args) out {}]
+    (if-not as
+      out
+      (let [^String a (first as)]
+        (if (and (.startsWith a "-") (> (.length a) 1))
+          (let [body (if (.startsWith a "--") (subs a 2) (subs a 1))
+                eq (.indexOf body "=")
+                nm (if (neg? eq) body (subs body 0 eq))]
+            (cond
+              (not (neg? eq)) (recur (next as) (assoc out nm (subs body (inc eq))))
+              (and (contains? value-options nm) (next as)) (recur (nnext as) (assoc out nm (second as)))
+              :else (recur (next as) (assoc out nm true))))
+          (recur (next as) (assoc out :input a)))))))
+
+(def refused-options
+  "The options whose effect is the JIT's own (object code, the target machine, debug output): a run that gives one is refused
+  with its name."
+  ["dump-object-file" "object-filename" "march" "mcpu" "mattr" "debug-only" "link-nested-modules" "host-supports-jit"])
+
+(def ignored-options
+  "The options an interpreter of the module takes without effect: the optimization levels (makeOptimizingTransformer: the same
+  output), the shared libraries (the runner utilities are always linked: every run that calls them names them),
+  --no-implicit-module is read by parse."
+  #{"O0" "O1" "O2" "O3" "shared-libs" "e" "entry-point-result" "no-implicit-module" :input "argext-abi-check"})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the module
+
+(defn- op? [x] (and (seq? x) (= 'op (first x))))
+(defn- op-name ^String [op] (let [n (nth op 2)] (if (symbol? n) (name n) (str n))))
+(defn- op-opts [op] (apply hash-map (drop 4 op)))
+(defn- props [op] (let [o (op-opts op)] (merge (:attrs o) (:props o))))
+(defn- block-ops [blk] (drop 3 blk))
+
+(defn module-ops
+  "The ops of the module mlir-runner runs: a single top-level builtin.module's body, else the top-level ops (the implicit
+  module)."
+  [forms]
+  (let [ops (filter op? forms)]
+    (if (and (= 1 (count ops)) (= "builtin.module" (op-name (first ops))))
+      (let [[_ blk] (first (:regions (op-opts (first ops))))] (if blk (vec (block-ops blk)) []))
+      (vec ops))))
+
+(defn- with-module-ops
+  "FORMS with the module's ops replaced by OPS."
+  [forms ops]
+  (let [tops (filter op? forms)]
+    (if (and (= 1 (count tops)) (= "builtin.module" (op-name (first tops))))
+      (let [mod (first tops)
+            [_ [b lbl args & _]] (first (:regions (op-opts mod)))
+            blk (apply list b lbl args ops)
+            head (take 4 mod)
+            kvs (apply concat (for [[k v] (partition 2 (drop 4 mod))] [k (if (= k :regions) [(list 'region blk)] v)]))]
+        (map #(if (identical? % mod) (apply list (concat head kvs)) %) forms))
+      (concat (remove op? forms) ops))))
+
+(defn- sym-name [op] (let [s (:sym_name (props op))] (when (string? s) s)))
+
+(defn- func-type [op] (let [t (:function_type (props op))] (when (and (seq? t) (= 'dialect-type (first t))) (nth t 3))))
+
+(defn- external? [op]
+  (let [[r] (:regions (op-opts op))] (or (nil? r) (empty? (rest r)))))
+
+(defn- void-type? [t] (and (seq? t) (= 'dialect-type (first t)) (= "void" (nth t 2))))
+(defn- int-width [t] (when (symbol? t) (when-let [[_ w] (re-matches #"[su]?i(\d+)" (name t))] (Long/parseLong w))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; JitRunnerMain's checks
+
+(defn- runner-error [msg] {:stdout "" :stderr (str "Error: " msg "\n") :exit 1})
+
+(defn entry-check
+  "compileAndExecute{VoidFunction,SingleReturnFunction<T>}'s checks of the entry ENTRY in the module's OPS for the result
+  type RESULT (-entry-point-result): nil when it may run, else the runner's result {:stdout :stderr :exit}."
+  [ops ^String entry ^String result]
+  (let [f (first (filter #(= entry (sym-name %)) ops))
+        fn? (and f (= "llvm.func" (op-name f)))
+        ft (when fn? (func-type f))
+        rt (:returnType ft)]
+    (cond
+      (not (#{"void" "i32" "i64" "f32"} result)) (runner-error "unsupported function type")
+      (or (not fn?) (external? f)) (runner-error "entry point not found")
+      (seq (:params ft)) (runner-error "JIT can't invoke a main function expecting arguments")
+      (:entry-checks *broken*) nil
+      (and (= result "void") (not (void-type? rt))) (runner-error "expected void function")
+      (and (= result "i32") (not= 32 (int-width rt))) (runner-error "only single i32 function result supported")
+      (and (= result "i64") (not= 64 (int-width rt))) (runner-error "only single i64 function result supported")
+      (and (= result "f32") (not= 'f32 rt)) (runner-error "only single f32 function result supported")
+      :else nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the wrapper: ORC's constructors and destructors, the entry, the result's print
+
+(def ^:private entry-main "_mlir_runner_main")
+
+(defn- rename-main
+  "The module's symbol `main` renamed (its definition and every reference), so that the wrapper may be the C program's main."
+  [ops]
+  (walk/postwalk (fn [x]
+                   (cond
+                     (and (seq? x) (= 'sym (first x)) (= "main" (second x)) (= 2 (count x))) (list 'sym entry-main)
+                     (and (map? x) (= "main" (:sym_name x))) (assoc x :sym_name entry-main)
+                     :else x))
+                 ops))
+
+(defn- int-value [a] (cond (integer? a) (long a) (and (seq? a) (= 'int (first a))) (long (second a)) :else 0))
+
+(defn- ctor-dtor-lists
+  "The functions of the module's llvm.mlir.global_ctors and global_dtors in GlobalCtorDtorScraper's order (by priority, stable):
+  {:ctors [name ...] :dtors [name ...]}."
+  [ops]
+  (let [order (fn [k]
+                (let [entries (for [o ops :when (= (str "llvm.mlir.global_" (name k)) (op-name o))
+                                    :let [p (props o)]
+                                    [s prio] (map vector (get p k) (:priorities p))]
+                                [(second s) (int-value prio)])]
+                  (mapv first (sort-by second entries))))]
+    {:ctors (order :ctors) :dtors (order :dtors)}))
+
+(defn- sym-text ^String [^String s]
+  (if (re-matches #"[A-Za-z_][A-Za-z0-9_$.]*" s) (str "@" s) (str "@\"" s "\"")))
+
+(defn wrapper-text
+  "The wrapper `main` in the llvm dialect's text: the constructors, the entry ENTRY (its MLIR result type RESULT, nil for void),
+  the destructors, the result's print."
+  ^String [ctors dtors ^String entry result]
+  (let [calls (fn [fs] (apply str (for [f fs] (str "  llvm.call " (sym-text f) "() : () -> ()\n"))))
+        dtor-first? (:dtor-order *broken*)]
+    (str (when result (str "llvm.func @_mlir_runner_print_" result "(" result ")\n"))
+         "llvm.func @main() -> i32 {\n"
+         (calls ctors)
+         (when dtor-first? (calls dtors))
+         (if result
+           (str "  %0 = llvm.call " (sym-text entry) "() : () -> " result "\n")
+           (str "  llvm.call " (sym-text entry) "() : () -> ()\n"))
+         (when-not dtor-first? (calls dtors))
+         (when result (str "  llvm.call @_mlir_runner_print_" result "(%0) : (" result ") -> ()\n"))
+         "  %1 = llvm.mlir.constant(0 : i32) : i32\n"
+         "  llvm.return %1 : i32\n"
+         "}\n")))
+
+(defn wrap
+  "FORMS with the wrapper: the module's `main` renamed, its global_ctors and global_dtors taken out (the wrapper calls them),
+  the wrapper's ops added."
+  [forms ^String entry ^String result]
+  (let [ops (module-ops forms)
+        {:keys [ctors dtors]} (ctor-dtor-lists ops)
+        rename? (some #(= "main" (sym-name %)) ops)
+        kept (remove #(#{"llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} (op-name %)) ops)
+        kept (if rename? (rename-main kept) kept)
+        fix (fn [s] (if (and rename? (= s "main")) entry-main s))
+        res (case result "void" nil result)
+        w (m/read-section (wrapper-text (map fix ctors) (map fix dtors) (fix entry) res))]
+    (when-not (:forms w) (throw (ex-info (str "the runner's wrapper did not read: " (pr-str w)) {})))
+    (with-module-ops forms (concat kept (filter op? (:forms w))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a run
+
+(defn runtime-c
+  "The runner utilities' C units, printed by repr/c: {:utils TEXT :jit TEXT}."
+  []
+  {:utils (lower/runtime-c utils-path) :jit (lower/runtime-c jit-path)})
+
+(defn prepare
+  "One run of mlir-runner on TEXT (the test file's, at PATH) with ARGS (its options, the input file left out): {:result R} when
+  the runner stops before running (R {:stdout :stderr :exit}), {:refused MSG} for what the port does not take, else {:c TEXT}
+  (the module's C, llvmi's lowering of its translation, to run with the runner utilities), its LLVM IR written into LL-PATH."
+  [^String text ^String path args ^String ll-path]
+  (let [o (options args)
+        refused (first (filter #(contains? o %) refused-options))
+        unknown (first (remove #(or (ignored-options %) (some #{%} refused-options)) (keys o)))]
+    (cond
+      refused {:refused (str "mlir-runner's option -" refused ": the JIT's own (object code, target machine, debug output)")}
+      unknown {:refused (str "mlir-runner's option -" unknown)}
+      :else
+      (let [r (m/read-section text)]
+        (cond
+          (:custom r) {:refused (str "the reader: " (pr-str (:custom r)))}
+          (:error r) {:result {:stdout "" :stderr (str path ":" (:line (:error r)) ":" (:col (:error r)) ": error: " (:msg (:error r))
+                                                        "\ncould not parse the input IR\n")
+                               :exit 1}}
+          :else
+          (let [forms (:forms r)
+                tops (filter op? forms)]
+            (cond
+              (and (get o "no-implicit-module") (not= 1 (count tops)))
+              {:refused (str "--no-implicit-module with " (count tops) " top-level ops")}
+              ;; parseMLIRInput: the top-level op must have the SymbolTable trait (of the runner's ops, builtin.module)
+              (and (get o "no-implicit-module") (not= "builtin.module" (op-name (first tops))))
+              {:result {:stdout "" :stderr "Error: top-level op must be a symbol table.\ncould not parse the input IR\n" :exit 1}}
+              :else
+              (let [entry (let [e (get o "e")] (if (string? e) e "main"))
+                    result (let [e (get o "entry-point-result")] (if (string? e) e "f32"))
+                    ops (module-ops forms)]
+                (if-let [err (entry-check ops entry result)]
+                  {:result err}
+                  (let [wrapped (wrap forms entry result)
+                        ll (try {:ll (ml/translate-section wrapped)}
+                                (catch arbace.lang.ExceptionInfo e
+                                  (let [d (ex-data e)]
+                                    (cond (:mlir/translate-refused d) {:refused (str "the translation: " (:mlir/translate-refused d))}
+                                          (:mlir/translate d) {:result {:stdout ""
+                                                                        :stderr (str (:mlir/translate d) "\nError: could not convert to LLVM IR\n")
+                                                                        :exit 1}}
+                                          :else {:refused (str "the translation: " (ex-message e))}))))]
+                    (if-not (:ll ll)
+                      ll
+                      (do (spit ll-path (:ll ll))
+                          (let [c (lrun/lower-one ll-path (str (.getName (File. ll-path)) ".c") (lower/runtime-c lrun/layer-path))]
+                            (cond
+                              (:refused c) {:refused (str "llvmi's lowering (" (name (:refused c)) "): " (:message c))}
+                              (:eh c) {:refused "llvmi's lowering: the module unwinds (C++'s runtime)"}
+                              :else {:c (:c c)}))))))))))))))
+
+(defn -main
+  "prepare FILE OUTDIR [ARG...]: one run of FILE with mlir-runner's ARGS into OUTDIR: run.c, utils.c and jit.c to run with
+  `bin/ci run` (status 0), or result.out, result.err and result.code (status 4), or the refusal on stderr (status 3)."
+  [verb & args]
+  (case verb
+    "prepare" (let [[f out & more] args
+                    _ (.mkdirs (File. ^String out))
+                    text (m/slurp-latin1 f)
+                    r (prepare text f more (str out "/module.ll"))]
+                (cond
+                  (:refused r) (do (binding [*out* *err*] (println (str "mlir-runner: refused: " (:refused r)))) (System/exit 3))
+                  (:result r) (let [{:keys [stdout stderr exit]} (:result r)]
+                                (spit (str out "/result.out") stdout) (spit (str out "/result.err") stderr)
+                                (spit (str out "/result.code") (str exit "\n")) (System/exit 4))
+                  :else (let [{:keys [utils jit]} (runtime-c)]
+                          (m/spit-latin1 (str out "/run.c") (:c r))
+                          (spit (str out "/utils.c") utils) (spit (str out "/jit.c") jit))))
+    (do (println "arbace.mlir.runner: prepare FILE OUTDIR [ARG...]") (System/exit 2))))

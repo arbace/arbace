@@ -56,9 +56,9 @@
       (try
         (let [loc (b/module-loc)
               spec (dl/data-layout-spec (:dl ir/*m*))]
-          ;; LLParser parses the layout string by DataLayout::parse first, and its errors are the parser's: a string the
-          ;; importer cannot translate is refused, as DataLayout::parse's validation is not ported (doc/mlir/IMPORT.md)
-          (when (:error spec) (ir/refuse (str "a data layout string the importer cannot translate (" (:error spec) "): DataLayout::parse's errors")))
+          ;; convertDataLayout: LLParser has parsed the layout string by DataLayout::parse (translate-chunk's
+          ;; datalayout-error); a string it accepts that DataLayoutImporter cannot translate fails here
+          (when (:error spec) (b/error! loc (str "cannot translate data layout: " (:error spec))))
           (doseq [t (:unhandled spec)] (b/warn! loc (str "unhandled data layout token: " t)))
           (c/convert-comdats!)
           (md/convert-metadata!)
@@ -161,15 +161,55 @@
           (and (.startsWith a "-") (not= a "-")) {:refused a}
           :else (recur (next as) (assoc o :input a)))))))
 
+(defn- expand-tabs
+  "SMDiagnostic::print's tab expansion (TabStop 8) of TEXT under the source LINE: printSourceLine's (TEXT the line: a tab as the
+  spaces to the next stop) or the caret line's (a character under a tab repeated to the next stop)."
+  ^String [^String line ^String text source?]
+  (let [sb (StringBuilder.)]
+    (dotimes [i (count text)]
+      (if (and (< i (count line)) (= \tab (.charAt line i)))
+        (let [ch (if source? \space (.charAt text i))]
+          (loop [] (.append sb ch) (when-not (zero? (rem (.length sb) 8)) (recur))))
+        (.append sb (.charAt text i))))
+    (.toString sb)))
+
+(defn- datalayout-error
+  "LLParser::parseTargetDefinitions' error when DataLayout::parse rejects the layout string (queue 633, R2, 633-R4): the text
+  SMDiagnostic::print gives it with no program name (BUFFER:LINE:COL: error: MSG, the source line, the caret at the string
+  constant, DLStrLoc), or nil. The target definitions come first in the module (a later `target datalayout` replaces an earlier
+  one); the string constant is LLLexer's (no escaped quote; UnEscapeLexed's \\\\ and \\HH)."
+  [^String text ^String buffer]
+  (let [m (re-matcher #"(?m)^[ \t]*target[ \t]+datalayout[ \t]*=[ \t]*(\"[^\"]*\")" text)
+        last-at (loop [at nil] (if (.find m) (recur [(.start m 1) (.group m 1)]) at))]
+    (when-let [[off ^String lit] last-at]
+      (let [dl (str/replace (subs lit 1 (dec (count lit))) #"\\(\\|[0-9A-Fa-f]{2})"
+                            (fn [[_ x]] (if (= x "\\") "\\" (str (char (Integer/parseInt x 16))))))]
+        (when-let [msg (dl/parse-error dl)]
+          (let [ls (inc (.lastIndexOf text "\n" (int (dec off))))
+                le (let [i (.indexOf text "\n" (int off))] (if (neg? i) (count text) i))
+                line (let [l (subs text ls le)] (if (str/ends-with? l "\r") (subs l 0 (dec (count l))) l))
+                col (- (long off) ls)
+                lineno (inc (count (filter #(= \newline %) (subs text 0 ls))))
+                head (str (if (= buffer "-") "<stdin>" buffer) ":" lineno ":" (inc col) ": error: " msg "\n")]
+            (if (some #(> (int %) 127) line)
+              (str head line "\n")
+              (let [caret (str (apply str (repeat col \space)) "^")]
+                (str head (expand-tabs line line true) "\n" (expand-tabs line caret false) "\n")))))))))
+
 (defn translate-chunk
-  "One buffer (BUFFER its name) through the import-llvm translation: {:out TEXT :err TEXT :ok bool}; a refusal throws."
+  "One buffer (BUFFER its name) through the import-llvm translation: {:out TEXT :err TEXT :ok bool}; a refusal throws. parseIR's
+  error (here DataLayout::parse's, LLParser's first) is emitError(UnknownLoc) of its printed text."
   [^String text ^String buffer opts]
-  (let [rd (try {:forms (rd/read-module text)}
-                (catch arbace.lang.ExceptionInfo e
-                  (if (= :llparser (:llvm/refused (ex-data e)))
-                    (ir/refuse (str "an input LLParser rejects (" (ex-message e) ")"))
-                    (ir/refuse (str "repr/llvm's reader: " (ex-message e))))))
-        r (translate-module (:forms rd) buffer opts)
+  (let [dle (datalayout-error text buffer)
+        rd (when-not dle
+             (try {:forms (rd/read-module text)}
+                  (catch arbace.lang.ExceptionInfo e
+                    (if (= :llparser (:llvm/refused (ex-data e)))
+                      (ir/refuse (str "an input LLParser rejects (" (ex-message e) ")"))
+                      (ir/refuse (str "repr/llvm's reader: " (ex-message e)))))))
+        r (if dle
+            {:failed true :diags [{:severity :error :loc 'unknown-loc :msg dle}]}
+            (translate-module (:forms rd) buffer opts))
         out (when-let [mod (:module r)]
               (let [top (#'ap/norm-op mod)]
                 (ap/print-top top {:generic? (boolean (:generic opts))})))]

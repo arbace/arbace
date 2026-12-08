@@ -2307,8 +2307,15 @@ covers what.
   (`typesMatchAfterBufferization`, the builtin tensors' `verifyCompatibleBufferType`), `mlir/tools/mlir-tblgen/EnumsGen.cpp`'s
   enum attributes' `classof`, `OpDefinitionsGen.cpp`'s substitutions (`populateSubstitutions`, `getOperand`),
   `mlir/lib/TableGen/Operator.cpp`'s `getGetterName` with `llvm/lib/Support/StringExtras.cpp`'s
-  `convertToCamelFromSnakeCase`, and `llvm/include/llvm/ADT/STLExtras.h`'s `hasNItems`, `hasNItemsOrLess`, `is_sorted`; no code
-  copied. `mlir/preds-hand.edn` maps ten predicates by hand, quoting the LLVM Project's C++ (the `:pred` texts) and citing
+  `convertToCamelFromSnakeCase`, and `llvm/include/llvm/ADT/STLExtras.h`'s `hasNItems`, `hasNItemsOrLess`, `is_sorted`; since
+  queue 633's M3 (the table beyond the core tier, doc/mlir/PREDS.md §8) also `mlir/lib/TableGen/AttrOrTypeDef.cpp`'s
+  `getAccessorName`, `mlir/include/mlir/IR/Attributes.h`'s `hasPromiseOrImplementsInterface` with the `declarePromisedInterface`
+  calls of `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp`, `ROCDLDialect.cpp`, `XeVMDialect.cpp` and
+  `mlir/lib/Dialect/SPIRV/IR/SPIRVDialect.cpp`, `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp` (the C++ types' keywords,
+  `MMAMatrixType::getElementType`), `mlir/include/mlir/IR/Properties.td`, `EnumAttr.td` and `mlir/lib/IR/ODSSupport.cpp` (the
+  properties' predicates and their conversion from attributes), `TypeUtilities.cpp`'s `getFlattenedTypes`, `TupleType::getTypes`,
+  and `mlir/include/mlir/Support/LLVM.h`'s using-declarations; no code copied. `mlir/preds-hand.edn` maps nine predicates by hand
+  (ten until M3), quoting the LLVM Project's C++ (the `:pred` texts) and citing
   `mlir/include/mlir/Dialect/Vector/IR/VectorOps.td`, `VectorAttributes.td`, `mlir/include/mlir/Dialect/LLVMIR/LLVMIntrinsicOps.td`,
   `mlir/include/mlir/IR/CommonAttrConstraints.td` and `BuiltinTypes.h`; `mlir/preds.edn`, `test/mlir/preds-cases.edn`,
   `test/mlir/preds-results.edn` and `test/mlir/controls-preds.edn` hold the predicates' C++ text from `mlir/ods.edn`: these five
@@ -2449,6 +2456,22 @@ covers what.
   (SemiNCA's preorder, the order of a node's children); with it `insts.ae`, `loops.ae` and `intrinsics.ae` port
   `LoopAnnotationImporter.cpp`'s `convertStartLoc` and `convertEndLoc` and `llvm/lib/IR/AutoUpgrade.cpp`'s debug intrinsics
   (`upgradeIntrinsicFunction1`'s case 'd', `upgradeDbgIntrinsicToDbgRecord`); no code copied.
+- `arbace/mlir/runner.ae`, `arbace/mlir/runner/utils.c.ae` and `arbace/mlir/runner/jit.c.ae` (`arbace.mlir.runner`,
+  `c.mlir.runner.utils`, `c.mlir.runner.jit`: Arbace's mlir-runner for a module in the llvm dialect, ML9's runner programs,
+  doc/mlir/RUNNER.md; queue 633, R2): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/mlir/corpora.edn`), function for function, citing their sources: `mlir/lib/ExecutionEngine/JitRunner.cpp` (the options,
+  `parseMLIRInput`, the entry's checks of `compileAndExecuteVoidFunction` and `compileAndExecuteSingleReturnFunction`, the result's
+  print), `mlir/lib/ExecutionEngine/ExecutionEngine.cpp` (`initialize`, the destructors run at its end),
+  `llvm/lib/ExecutionEngine/Orc/LLJIT.cpp` (`GlobalCtorDtorScraper`), `mlir/lib/ExecutionEngine/CRunnerUtils.cpp` (the C ABI
+  functions of mlir_c_runner_utils, as C forms), `llvm/lib/Support/raw_ostream.cpp` and `NativeFormatting.cpp` (`write_double`'s
+  exponent style); no code copied. With it (633-R4) `arbace/mlir/llvm_import/datalayout.ae` and `arbace/mlir/llvm_import.ae` port
+  `llvm/lib/IR/DataLayout.cpp`'s `DataLayout::parse` (`parseLayoutString`, `parseSpecification` and its parsers, their messages),
+  `llvm/lib/AsmParser/LLParser.cpp`'s `parseTargetDefinitions` and `llvm/lib/Support/SourceMgr.cpp`'s `SMDiagnostic::print` (the
+  error's text, source line and caret); no code copied. Its records `test/mlir/runner-results.edn`,
+  `test/mlir/divergences-runner.edn`, `test/mlir/controls-runner.edn` and `test/mlir/runner-files.txt` quote the pinned
+  `mlir/test/mlir-runner`'s file names and FileCheck's messages over their CHECK lines: these four are under the Apache License 2.0
+  with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/runner_check.ae` and `bin/lib/repr-mlir/runner.bash` are
+  Arbace's own.
 - `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
   `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
   track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:
