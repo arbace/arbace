@@ -92,7 +92,7 @@ See "Log" at the end, newest last.
   RF11_GOMEMLIMIT 16GiB, GOGC 200, RF11_PROCS 12, RF11_BATCH 1). After the build: the same with `comp` (RF_EXE=compiled), then
   `.tmp/val/cmp.sh SAMPLE` (every file of the two work dirs byte for byte; a file that differs again with each run's work path
   replaced). .tmp/val/ is scratch (gitignored); copy it before removing the worktree.
-- 08:50 UTC (the coordinator): both queued jobs withdrawn (their heavy-lock waiters killed by PID, before admission): a base build at
+- 08:33 UTC (the coordinator): both queued jobs withdrawn (their heavy-lock waiters killed by PID, before admission): a base build at
   this branch's key would cost 26 GiB and 28 GB of disk the milestone path needs. Merged `jb5-host-1208` (fe751bc2e, the milestone
   line: next + 622 + RISC-V) into the branch (928735935; doc/JOURNAL.md's conflict: both sides' entries kept, this branch's first; the
   merge changes no file of arbace/rust or arbace/repr/rust, only bin/rust-front's and front-records.bash's lines from jb5). Checks:
