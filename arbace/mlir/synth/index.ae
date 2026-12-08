@@ -1,0 +1,104 @@
+(ns arbace.mlir.synth.index
+  "The synthetic corpus's index family (doc/mlir/SYNTH.md): the index dialect's binary ops, cmp's ten predicates and the casts at
+  index's 64 bits, each edge value against each, the results gathered by vector.from_elements and printed (index unsigned:
+  printU64). Every expectation from arbace.mlir.synth.num; the undefined cases not generated (SYNTH.md DECISION 1)."
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.prog :as p]
+            [arbace.mlir.synth.arith :as a]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ops
+  "index's binary ops: [name the op of arbace.mlir.synth.num/int-op at width 64, IndexOps.td's line]."
+  [["add" :addi 47] ["sub" :subi 67] ["mul" :muli 86] ["divs" :divsi 106] ["divu" :divui 128] ["ceildivs" :ceildivsi 150]
+   ["ceildivu" :ceildivui 172] ["floordivs" :floordivsi 194] ["rems" :remsi 216] ["remu" :remui 235] ["maxs" :maxsi 255]
+   ["maxu" :maxui 276] ["mins" :minsi 298] ["minu" :minui 319] ["shl" :shli 341] ["shrs" :shrsi 362] ["shru" :shrui 383]
+   ["and" :andi 404] ["or" :ori 425] ["xor" :xori 446]])
+
+(def print-rule-index
+  "vector.print of index: ConvertVectorToLLVM.cpp:1674 (printU64, the 64 bits unsigned), CRunnerUtils.cpp:53 (%lu)")
+
+(defn- edges [] (n/int-edges 64))
+
+(defn- consts [xs]
+  (for [[i x] (map-indexed vector xs)] (str "%c" i " = index.constant " x)))
+
+(defn- binop-program [[opn k line]]
+  (let [xs (edges)
+        amounts [0 1 2 31 32 63]
+        rhs (if (#{"shl" "shrs" "shru"} opn) amounts xs)
+        all (vec (distinct (concat xs rhs)))
+        idx (into {} (map-indexed (fn [i x] [x i]) all))]
+    {:path (str "index/" opn ".mlir")
+     :text (p/program
+            {:family "index" :title (str "index." opn " at 64 bits, each edge value against each")
+             :rules [(str "IndexOps.td:" line " (" opn ")"
+                          (case opn
+                            ("divs" "ceildivs" "floordivs") ": x/0 and the signed overflow undefined, not generated"
+                            ("divu" "ceildivu") ": x/0 undefined, not generated"
+                            "rems" "; IndexToLLVM.cpp: llvm.srem, x%0 and min%-1 undefined (LangRef.md:11040), not generated"
+                            "remu" "; IndexToLLVM.cpp: llvm.urem, x%0 undefined, not generated"
+                            ("shl" "shrs" "shru") ": an amount of 64 or more poison, not generated"
+                            ""))
+                     "the value as arith's op of the same name at i64 (arbace.mlir.synth.num/int-op)"
+                     print-rule-index]
+             :body (concat
+                    (consts all)
+                    (apply concat
+                           (for [[i x] (map-indexed vector xs)
+                                 :let [ys (filterv #(some? (n/int-op k 64 x %)) rhs) nn (count ys)]
+                                 :when (pos? nn)]
+                             (concat
+                              (for [[j y] (map-indexed vector ys)]
+                                (str "%r" i "_" j " = index." opn " %c" (idx x) ", %c" (idx y)))
+                              [(str "%v" i " = vector.from_elements " (str/join ", " (for [j (range nn)] (str "%r" i "_" j)))
+                                    " : " (p/vty nn "index"))]
+                              (p/label-print (str opn " " x ": ") (str "%v" i) (p/vty nn "index")
+                                             (p/vec-text nn (map #(n/int-print :index (n/int-op k 64 x %)) ys)))))))})}))
+
+(defn- cmp-program []
+  (let [xs (edges) nn (count xs)]
+    {:path "index/cmp.mlir"
+     :text (p/program
+            {:family "index" :title "index.cmp's ten predicates at 64 bits, each edge value against each"
+             :rules ["IndexOps.td:527 (cmp; IndexCmpPredicate: eq, ne, slt, sle, sgt, sge, ult, ule, ugt, uge)" a/print-rule-int]
+             :body (concat
+                    (consts xs)
+                    (apply concat
+                           (for [pr a/cmpi-preds [i x] (map-indexed vector xs)]
+                             (concat
+                              (for [j (range nn)] (str "%" (name pr) i "_" j " = index.cmp " (name pr) "(%c" i ", %c" j ")"))
+                              [(str "%v" (name pr) i " = vector.from_elements "
+                                    (str/join ", " (for [j (range nn)] (str "%" (name pr) i "_" j))) " : " (p/vty nn "i1"))]
+                              (p/label-print (str "cmp " (name pr) " " x ": ") (str "%v" (name pr) i) (p/vty nn "i1")
+                                             (p/vec-text nn (for [y xs] (if (n/cmpi pr 64 x y) "1" "0"))))))))})}))
+
+(defn- casts-program [op]
+  (let [xs (edges) nn (count xs)
+        ext (fn [w x] (if (= op "casts") (n/s w x) (n/u w x)))]
+    {:path (str "index/" op ".mlir")
+     :text (p/program
+            {:family "index" :title (str "index." op " between index and i1, i8, i32, i64")
+             :rules [(if (= op "casts") "IndexOps.td:467 (casts): sign-extended to a wider type, truncated to a narrower"
+                         "IndexOps.td:497 (castu): zero-extended to a wider type, truncated to a narrower")
+                     print-rule-index a/print-rule-int]
+             :body (concat
+                    (consts xs)
+                    (apply concat
+                           (for [w [1 8 32 64]]
+                             (concat
+                              (for [[j _] (map-indexed vector xs)] (str "%t" w "_" j " = index." op " %c" j " : index to i" w))
+                              [(str "%vt" w " = vector.from_elements " (str/join ", " (for [j (range nn)] (str "%t" w "_" j)))
+                                    " : " (p/vty nn (a/ity w)))]
+                              (p/label-print (str op " index to i" w ": ") (str "%vt" w) (p/vty nn (a/ity w))
+                                             (p/vec-text nn (for [x xs] (n/int-print w (n/s w x)))))
+                              ;; and back: the truncated value extended to index
+                              (for [[j _] (map-indexed vector xs)] (str "%e" w "_" j " = index." op " %t" w "_" j " : i" w " to index"))
+                              [(str "%ve" w " = vector.from_elements " (str/join ", " (for [j (range nn)] (str "%e" w "_" j)))
+                                    " : " (p/vty nn "index"))]
+                              (p/label-print (str op " i" w " to index: ") (str "%ve" w) (p/vty nn "index")
+                                             (p/vec-text nn (for [x xs] (n/int-print :index (ext w (n/s w x))))))))))})}))
+
+(defn programs []
+  (vec (concat (map binop-program ops) [(cmp-program) (casts-program "casts") (casts-program "castu")])))

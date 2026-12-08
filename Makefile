@@ -784,6 +784,15 @@ mlir-eval-record: ## mliri's rows recorded into test/mlir/eval-results.edn and t
 	bin/repr-mlir eval --record
 mlir-eval-build: ## mliri's light driver built by TamaGo's go into .tmp/mliri/mliridriver, unless current (bin/repr-mlir eval build)
 	bin/repr-mlir eval build
+.PHONY: mlir-synth-gen mlir-synth-check mlir-synth-eval mlir-synth-eval-record
+mlir-synth-gen: ## ML8, MLIR's synthetic corpus: test/mlir/synth/FAMILY/*.mlir written by its generator, every CHECK line computed from the ops' definitions at llvmorg-23.1.5, not from a run (doc/mlir/SYNTH.md; bin/repr-mlir synth gen)
+	bin/repr-mlir synth gen
+mlir-synth-check: ## the synthetic corpus generated afresh into .tmp/mlir-synth/gen and compared with the committed one byte for byte (bin/repr-mlir synth gen --check)
+	bin/repr-mlir synth gen --check
+mlir-synth-eval: ## the synthetic corpus run by mliri's light driver, judged by its CHECK lines, against test/mlir/synth-results.edn, the classes of test/mlir/divergences-synth.edn and the negative controls of test/mlir/controls-synth.edn (bin/repr-mlir synth eval)
+	bin/repr-mlir synth eval
+mlir-synth-eval-record: ## the synthetic corpus's rows recorded into test/mlir/synth-results.edn (bin/repr-mlir synth eval --record)
+	bin/repr-mlir synth eval --record
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)

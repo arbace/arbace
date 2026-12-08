@@ -1,0 +1,174 @@
+(ns arbace.mlir.synth.complex
+  "The synthetic corpus's complex family (doc/mlir/SYNTH.md): complex.create, re, im, add, sub, mul, div (ComplexToStandard's
+  range-reduction division, its default 'improved' range, with its corner cases), eq, neq, and abs where its every step is
+  exact, on complex<f32> and complex<f64>. The values computed as ComplexToStandard.cpp and DivisionConverter.cpp at
+  llvmorg-23.1.5 lower each op, every step an IEEE 754 operation rounded by arbace.mlir.synth.num."
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.prog :as p]
+            [arbace.mlir.synth.arith :as a]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- one? [x y] (= true (n/cmpf :one x y)))
+(defn- oeq? [x y] (= true (n/cmpf :oeq x y)))
+(defn- olt? [x y] (= true (n/cmpf :olt x y)))
+(defn- ord? [x y] (= true (n/cmpf :ord x y)))
+(defn- uno? [x y] (= true (n/cmpf :uno x y)))
+
+(defn mul
+  "complex.mul as ComplexToStandard.cpp:537-580 lowers it without the contract flag: (ac - bd, bc + ad)."
+  [t [a b] [c d]]
+  [(n/sub t (n/mul t a c) (n/mul t b d)) (n/add t (n/mul t b c) (n/mul t a d))])
+
+(defn div
+  "complex.div as DivisionConverter.cpp:280-470 (convertDivToStandardUsingRangeReduction, the pass's default 'improved' range,
+  Passes.td:370) lowers it: Smith's two quotients chosen by |c| < |d|, then its three corner cases where both are NaN."
+  [t [a b] [c d]]
+  (let [M #(n/mul t %1 %2) D #(n/div t %1 %2) A #(n/add t %1 %2) S #(n/sub t %1 %2)
+        zero (n/zero false) one (n/fin 1) inf (n/inf false)
+        r1 (D c d) den1 (A d (M r1 c))
+        re1 (D (A (M a r1) b) den1) im1 (D (S (M b r1) a) den1)
+        r2 (D d c) den2 (A c (M r2 d))
+        re2 (D (A a (M b r2)) den2) im2 (D (S b (M a r2)) den2)
+        ac (n/fabs c) ad (n/fabs d) aa (n/fabs a) ab (n/fabs b)
+        ;; case 1: a zero denominator, the numerator not all NaN
+        c1 (and (or (ord? a zero) (ord? b zero)) (oeq? ac zero) (oeq? ad zero))
+        infc (n/copysign inf c)
+        [re-c1 im-c1] [(M infc a) (M infc b)]
+        ;; case 2: an infinite numerator, a finite denominator
+        c2 (and (or (oeq? aa inf) (oeq? ab inf)) (one? ac inf) (one? ad inf))
+        la (n/copysign (if (oeq? aa inf) one zero) a) lb (n/copysign (if (oeq? ab inf) one zero) b)
+        [re-c2 im-c2] [(M inf (A (M la c) (M lb d))) (M inf (S (M lb c) (M la d)))]
+        ;; case 3: a finite numerator, an infinite denominator
+        c3 (and (one? aa inf) (one? ab inf) (or (oeq? ac inf) (oeq? ad inf)))
+        rc (n/copysign (if (oeq? ac inf) one zero) c) rd (n/copysign (if (oeq? ad inf) one zero) d)
+        [re-c3 im-c3] [(M zero (A (M a rc) (M b rd))) (M zero (S (M b rc) (M a rd)))]
+        [re5 im5] (if (olt? ac ad) [re1 im1] [re2 im2])
+        s3 (if c3 [re-c3 im-c3] [re5 im5])
+        s2 (if c2 [re-c2 im-c2] s3)
+        s1 (if c1 [re-c1 im-c1] s2)]
+    (if (and (uno? re5 zero) (uno? im5 zero)) s1 [re5 im5])))
+
+(defn abs-steps
+  "complex.abs as ComplexToStandard.cpp:31-72 (computeAbs) lowers it: max * sqrt(1 + (min/max)^2), min where that is NaN; nil
+  when a step rounds (abs is generated only where every step is exact: SYNTH.md DECISION 4)."
+  [t [a b]]
+  (let [ok (fn [exact] (let [r (n/round t exact)] (when (or (not= :fin (:k exact)) (= r exact)) r)))
+        mx (n/fmin-op :maximumf (n/fabs a) (n/fabs b)) mn (n/fmin-op :minimumf (n/fabs a) (n/fabs b))
+        ratio (ok (n/div-exact mn mx))
+        rsq (when ratio (ok (n/mul-exact ratio ratio)))
+        rsq1 (when rsq (ok (n/add-exact rsq (n/fin 1))))
+        sq (when rsq1 (let [s (n/sqrt t rsq1)] (when (or (not= :fin (:k s)) (= (n/mul-exact s s) rsq1)) s)))
+        res (when sq (ok (n/mul-exact mx sq)))]
+    (when res (if (n/nan? res) mn res))))
+
+(defn- cvals [t]
+  (let [L (n/largest t) H (n/round t (n/fin (/ (:r L) 2))) s (n/smallest t)
+        f #(n/fin %) inf (n/inf false) ninf (n/inf true) nan (n/qnan false)]
+    [[(f 1) (f 2)] [(f 3) (f -4)] [(f -1/2) (f 1/4)] [(n/zero false) (n/zero false)] [(n/zero true) (n/zero true)]
+     [(n/zero false) (f 1)] [(f -1) (n/zero false)] [inf (f 1)] [(f 1) ninf] [nan (f 1)] [nan nan] [L H] [s s]]))
+
+(defn- ctext [[re im]] (str "(" (n/float-print re) "," (n/float-print im) ")"))
+
+(def print-rule-complex
+  "a complex value printed as complex.re and complex.im gathered by vector.from_elements: ( re, im ), or a row's re and im parts")
+
+(defn- setup
+  "The values' constants and complex.create lines: %fK the float constants, %zI the complex values."
+  [t vals]
+  (let [fl (vec (distinct (mapcat identity vals)))
+        fi (into {} (map-indexed (fn [i v] [v i]) fl))
+        ct (str "complex<" (name t) ">")]
+    [(concat
+      (for [[i v] (map-indexed vector fl)] (str "%f" i " = arith.constant " (n/float-lit t v) " : " (name t)))
+      (for [[i [re im]] (map-indexed vector vals)] (str "%z" i " = complex.create %f" (fi re) ", %f" (fi im) " : " ct)))
+     ct]))
+
+(defn- binop-program [op t]
+  (let [vals (cvals t) nn (count vals)
+        [lines ct] (setup t vals)
+        f (case op :add (fn [[a b] [c d]] [(n/add t a c) (n/add t b d)]) :sub (fn [[a b] [c d]] [(n/sub t a c) (n/sub t b d)])
+                :mul #(mul t %1 %2) :div #(div t %1 %2))
+        vt (p/vty nn t)]
+    {:path (str "complex/" (name op) "-" (name t) ".mlir")
+     :text (p/program
+            {:family "complex" :title (str "complex." (name op) " on complex<" (name t) ">, each value against each")
+             :run :complex
+             :rules [(case op
+                       :add "ComplexOps.td:69 (add); ComplexToStandard.cpp:1125: re and im added apart (arith.addf)"
+                       :sub "ComplexOps.td:582 (sub); ComplexToStandard.cpp:1126: re and im subtracted apart (arith.subf)"
+                       :mul "ComplexOps.td:370 (mul); ComplexToStandard.cpp:537-580: (ac - bd, bc + ad), each step rounded, no fma without the contract flag"
+                       :div "ComplexOps.td:218 (div); DivisionConverter.cpp:280-470: Smith's range reduction (the pass's default range 'improved', Passes.td:370) with its three corner cases")
+                     a/nan-rule a/print-rule-float print-rule-complex
+                     (str "the values: " (str/join ", " (map ctext vals)))]
+             :body (concat
+                    lines
+                    (apply concat
+                           (for [[i z] (map-indexed vector vals)
+                                 :let [rs (map #(f z %) vals)]]
+                             (concat
+                              (apply concat
+                                     (for [j (range nn)]
+                                       [(str "%q" i "_" j " = complex." (name op) " %z" i ", %z" j " : " ct)
+                                        (str "%qr" i "_" j " = complex.re %q" i "_" j " : " ct)
+                                        (str "%qi" i "_" j " = complex.im %q" i "_" j " : " ct)]))
+                              [(str "%vr" i " = vector.from_elements " (str/join ", " (for [j (range nn)] (str "%qr" i "_" j))) " : " vt)
+                               (str "%vi" i " = vector.from_elements " (str/join ", " (for [j (range nn)] (str "%qi" i "_" j))) " : " vt)]
+                              (p/label-print (str (name op) " " (ctext z) " re: ") (str "%vr" i) vt (p/vec-text nn (map #(n/float-print (first %)) rs)))
+                              (p/label-print (str (name op) " " (ctext z) " im: ") (str "%vi" i) vt (p/vec-text nn (map #(n/float-print (second %)) rs)))))))})}))
+
+(defn- cmp-program [t]
+  (let [vals (cvals t) vals (conj vals [(n/fin 1) (n/fin 2)] [(n/zero true) (n/zero false)]) nn (count vals)
+        [lines ct] (setup t vals)
+        bt (p/vty nn "i1")]
+    {:path (str "complex/eq-neq-" (name t) ".mlir")
+     :text (p/program
+            {:family "complex" :title (str "complex.eq and complex.neq on complex<" (name t) ">, each value against each")
+             :run :complex
+             :rules ["ComplexOps.td:236 (eq), 408 (neq); ComplexToStandard.cpp:1127-1128: eq the re parts oeq and the im parts oeq, neq une or une"
+                     a/print-rule-int (str "the values: " (str/join ", " (map ctext vals)))]
+             :body (concat
+                    lines
+                    (apply concat
+                           (for [[op pr comb] [["eq" :oeq every?] ["neq" :une some]] [i [a b]] (map-indexed vector vals)]
+                             (concat
+                              (for [j (range nn)] (str "%" op i "_" j " = complex." op " %z" i ", %z" j " : " ct))
+                              [(str "%v" op i " = vector.from_elements " (str/join ", " (for [j (range nn)] (str "%" op i "_" j))) " : " bt)]
+                              (p/label-print (str op " " (ctext [a b]) ": ") (str "%v" op i) bt
+                                             (p/vec-text nn (for [[c d] vals] (if (comb true? [(n/cmpf pr a c) (n/cmpf pr b d)]) "1" "0"))))))))})}))
+
+(defn- create-abs-program [t]
+  (let [f #(n/fin %) vals [[(f 3) (f 4)] [(f -3) (f 4)] [(n/zero false) (f 5)] [(f -5) (n/zero true)] [(n/zero false) (n/zero false)]
+                           [(n/zero true) (n/zero true)] [(f 6) (f -8)] [(f 1/2) (n/zero false)] [(f 15) (f 8)] [(f 1) (f 1)]
+                           [(n/largest t) (n/zero false)] [(n/smallest t) (n/zero false)] [(n/inf false) (f 1)] [(f 1) (n/inf true)]
+                           [(n/inf false) (n/inf true)] [(n/qnan false) (f 1)] [(f 2) (n/qnan false)] [(n/inf false) (n/qnan false)]]
+        cases (vec (for [z vals :let [r (abs-steps t z)] :when r] [z r]))
+        vals (mapv first cases) nn (count vals)
+        [lines ct] (setup t vals)
+        vt (p/vty nn t)]
+    {:path (str "complex/create-abs-" (name t) ".mlir")
+     :text (p/program
+            {:family "complex" :title (str "complex.create, re, im and abs on complex<" (name t) ">, abs where every step is exact")
+             :run :complex
+             :rules ["ComplexOps.td:185 (create), 480 (re), 301 (im): the parts kept bit for bit"
+                     "ComplexOps.td:48 (abs); ComplexToStandard.cpp:31-72 (computeAbs): max * sqrt(1 + (min/max)^2), min where that is NaN (maximumf and minimumf: a NaN part gives a NaN)"
+                     a/nan-rule a/print-rule-float]
+             :body (concat
+                    lines
+                    (apply concat
+                           (for [[i z] (map-indexed vector vals)]
+                             (concat
+                              [(str "%r" i " = complex.re %z" i " : " ct) (str "%i" i " = complex.im %z" i " : " ct)
+                               (str "%v" i " = vector.from_elements %r" i ", %i" i " : " (p/vty 2 t))]
+                              (p/label-print (str "create " (ctext z) ": ") (str "%v" i) (p/vty 2 t)
+                                             (p/vec-text 2 (map n/float-print z))))))
+                    (for [i (range nn)] (str "%a" i " = complex.abs %z" i " : " ct))
+                    [(str "%va = vector.from_elements " (str/join ", " (for [i (range nn)] (str "%a" i))) " : " vt)]
+                    (p/label-print "abs: " "%va" vt (p/vec-text nn (map #(n/float-print (second %)) cases))))})}))
+
+(defn programs []
+  (vec (concat
+        (for [op [:add :sub :mul :div] t [:f32 :f64]] (binop-program op t))
+        (for [t [:f32 :f64]] (cmp-program t))
+        (for [t [:f32 :f64]] (create-abs-program t)))))
