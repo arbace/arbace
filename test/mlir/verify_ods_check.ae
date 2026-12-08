@@ -10,8 +10,8 @@
     trait order), its non-isolated ops in pre-order, the first failure ending the op's scope, and at its exit every op of
     its blocks that is IsolatedFromAbove, each a scope of its own.
   - Each emitted diagnostic is matched with the section's directives as SourceMgrDiagnosticVerifierHandler matches them
-    (the line, the kind, the text a substring or `-re`'s regex; a directive may match several). A minimal matcher of the
-    track's own, until track M's arbace.mlir.diag lands (decision 633-K8).
+    (the line, the kind, the text a substring or `-re`'s regex; a directive may match several): track M's arbace.mlir.diag
+    (its computeExpectedDiags and ExpectedDiag::match), which replaced the track's own minimal matcher (decision 633-K8).
   - The sets: A, the sections whose expected errors include ODS's (the texts of genVerifier's and verifyValueSizeAttr's
     messages, or a fragment of an ODS constraint's summary): each such directive must be produced and nothing produced
     unexpected; B, the sections with no directive whose RUN lines need the input valid (pass, parse-print, translation):
@@ -23,7 +23,8 @@
             [arbace.repr.mlir :as m]
             [arbace.repr.mlir.dialects]
             [arbace.repr.mlir.asm :as asm]
-            [arbace.mlir.verify-ods :as vo]))
+            [arbace.mlir.verify-ods :as vo]
+            [arbace.mlir.diag :as d]))
 
 (set! *warn-on-reflection* true)
 
@@ -56,56 +57,41 @@
     (if (neg? i) (- (- i) 1) (inc i))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; The directives (mlir/lib/IR/Diagnostics.cpp, SourceMgrDiagnosticVerifierHandlerImpl::computeExpectedDiags)
+;; The directives (mlir/lib/IR/Diagnostics.cpp, SourceMgrDiagnosticVerifierHandlerImpl::computeExpectedDiags and process):
+;; track M's arbace.mlir.diag, which replaced this check's own minimal matcher (decision 633-K8, at the merge of queue
+;; 633's M2)
 
-(def ^:private expected-re
-  #"expected-(error|note|remark|warning)(-re)? *(@([+-][0-9]+|above|below|unknown))? *\{\{(.*)\}\}$")
+(defn file-lines
+  "A file's text split into its lines, its expected diagnostics (diag's computeExpectedDiags over the whole file) computed
+  once, when first asked, and carried as the lines' metadata."
+  [^String ftext]
+  (let [lines (vec (.split ftext "\n" -1))]
+    (with-meta lines {::expected (delay (d/compute-expected ftext))})))
 
-(defn- rtrim ^String [^String s] (str/replace s #"\s+$" ""))
+(defn- file-expected [lines]
+  (if-let [e (::expected (meta lines))] @e (d/compute-expected (str/join "\n" lines))))
 
 (defn directives
-  "The directives of the file's lines [first-line, last-line] (1-based): [{:kind :re :line L-or-:unknown :text :at-line}],
-  their lines as the handler computes them: `@+N`/`@-N` relative, `@above` the last line before that is no directive,
-  `@below` the next line that is none."
+  "The directives of the section whose lines are the file's [first-line, last-line] (1-based), as arbace.mlir.diag's
+  judge-section takes them: computeExpectedDiags over the whole file, those whose line is the section's, and its `@unknown`
+  ones written in it (the line they are written on): [{:kind :re :line L-or-:unknown :text :e E}], E diag's own."
   [lines ^long first-line ^long last-line]
-  (loop [n first-line last-plain nil pending [] out []]
-    (if (> n last-line)
-      out
-      (let [^String l (rtrim (nth lines (dec n) ""))
-            mt (re-find expected-re l)]
-        (if-not mt
-          (recur (inc n) n [] (into out (map #(assoc % :line n) pending)))
-          (let [[_ kind re _ off text] mt
-                d {:kind kind :re (boolean re) :text text :at-line n}]
-            (cond
-              (nil? off) (recur (inc n) last-plain pending (conj out (assoc d :line n)))
-              (= "unknown" off) (recur (inc n) last-plain pending (conj out (assoc d :line :unknown)))
-              (= "above" off) (recur (inc n) last-plain pending (conj out (assoc d :line last-plain)))
-              (= "below" off) (recur (inc n) last-plain (conj pending d) out)
-              :else (recur (inc n) last-plain pending
-                           (conj out (assoc d :line (+ n (Long/parseLong (str/replace off "+" "")))))))))))))
+  (let [{:keys [diags unknown]} (file-expected lines)
+        in? (fn [e] (<= first-line (long (:line e)) last-line))
+        conv (fn [e line] {:kind (name (:kind e)) :re (some? (:re e)) :text (:substring e) :line line :e e})]
+    (vec (concat (for [e diags :when (in? e)] (conv e (:line e)))
+                 (for [e unknown :when (in? e)] (conv e :unknown))))))
 
-(defn- regex-of
-  "An `-re` directive's text as a regex: its literal parts quoted, its `{{...}}` parts as written (Diagnostics.cpp's
-  ExpectedDiag::computeRegex)."
-  [^String text]
-  (loop [s text out ""]
-    (let [i (.indexOf s "{{")]
-      (if (neg? i)
-        (re-pattern (str out (java.util.regex.Pattern/quote s)))
-        (let [j (.indexOf s "}}" (+ i 2))]
-          (if (neg? j)
-            (re-pattern (str out (java.util.regex.Pattern/quote s)))
-            (recur (subs s (+ j 2)) (str out (if (pos? i) (java.util.regex.Pattern/quote (subs s 0 i)) "") "(" (subs s (+ i 2) j) ")"))))))))
-
-(defn text-matches? [d ^String msg]
-  (if (:re d)
-    (boolean (re-find (regex-of (:text d)) msg))
-    (str/includes? msg (:text d))))
+(defn text-matches?
+  "ExpectedDiag::match (arbace.mlir.diag/match-expected?): the `-re` regex (LLVM's Regex, diag's port) found in `msg`, else
+  the text contained in it."
+  [d ^String msg]
+  (d/match-expected? (:e d) msg))
 
 (defn match
-  "The handler's process: each emitted {:kind :line :message} matched by the first directive of its line whose text
-  matches and whose kind is its own (a directive may match several). {:matched #{directive-index} :unexpected [e ...]}."
+  "The handler's process (arbace.mlir.diag's process!): each emitted {:kind :line :message} matched by the first directive
+  of its line whose text matches and whose kind is its own (a directive may match several). {:matched #{directive-index}
+  :unexpected [e ...]}."
   [ds emitted]
   (let [ds (vec ds)]
     (reduce (fn [acc e]
@@ -331,7 +317,7 @@
     (vec (mapcat (fn [[f rs]]
                    (let [ftext (m/slurp-latin1 (str test-dir "/" f))
                          starts (line-starts ftext)
-                         lines (vec (.split ^String ftext "\n" -1))
+                         lines (file-lines ftext)
                          not? (not-run? lines)]
                      (map #(judge-section % ftext starts lines not?) rs)))
                  (sort-by key by-file)))))
@@ -359,11 +345,12 @@
   "A control judged: {:name :failed BOOL :judgments N :detail ...}; a control fails when every judgment it makes fails."
   [c js by-id test-dir]
   (let [a-match (sort-by :id (filter #(= [:A :match] [(:set %) (:verdict %)]) js))
-        dir-of (fn [j] (let [row (by-id (:id j))
-                             ftext (m/slurp-latin1 (str test-dir "/" (:file row)))
-                             starts (line-starts ftext)
-                             lines (vec (.split ^String ftext "\n" -1))]
-                         (directives lines (line-of starts (:start row)) (line-of starts (max (:start row) (dec (:end row)))))))]
+        ;; each file read and its directives computed once (the :cross control pairs sections of different files)
+        file-of (memoize (fn [f] (let [ftext (m/slurp-latin1 (str test-dir "/" f))] [(line-starts ftext) (file-lines ftext)])))
+        dir-of (memoize
+                (fn [j] (let [row (by-id (:id j))
+                              [starts lines] (file-of (:file row))]
+                          (directives lines (line-of starts (:start row)) (line-of starts (max (:start row) (dec (:end row))))))))]
     (case (:kind c)
       ;; each matched section's diagnostics, put at the lines of the next matched section's ODS directives, against them
       :cross
