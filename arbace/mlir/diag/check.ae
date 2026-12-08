@@ -202,15 +202,30 @@
                                                     (nth v (inc i)))))))))]
     (mapv walk-op forms)))
 
+(defn- structural-problems
+  "The rows that fail with expected diagnostics all the structural verifier's, in no class marked :structural."
+  [classes rows]
+  (let [structural-ok (set (keep #(when (:structural %) (:id %)) classes))]
+    (for [r rows :when (and (= :fail (second r)) (:structural (nth r 4)) (not (structural-ok (classify classes r))))]
+      (str "structural, not given: " (first r) " " (nth r 2)))))
+
 (defn- run-control
   "A negative control: [nil NOTE] when its subject passes and the control fails, as it must (NOTE the judge's first message);
-  else [WHY]."
-  [{:keys [kind section other]} sections]
-  (let [{fname :name :keys [text start end opts]} (sections section)
+  else [WHY]. Kind :structural-rule: the subject's row (a section the structural rule excuses by its class) gives no problem,
+  and with the classes' :structural marks removed it must give one."
+  [{:keys [kind section other]} sections classes]
+  (let [{fname :name :keys [text start end opts kind-of corpus]} (sections section)
         judge (fn [em] (d/judge-section fname text start end em {:level (:level opts)}))
         own (section-diags fname text start end opts true)
         note (fn [r] [nil (reason-of (:output r))])]
     (cond
+      (= kind :structural-rule)
+      (let [r (judge-one fname text start end (if (= corpus "valid") :valid kind-of) opts true)
+            row [section (r 0) (r 1) corpus (r 2)]
+            unmarked (mapv #(dissoc % :structural) classes)]
+        (cond (seq (structural-problems classes [row])) [(str "its subject " section " is not excused: " (first (structural-problems classes [row])))]
+              (empty? (structural-problems unmarked [row])) [(str section " without the :structural marks passes the rule (" (r 0) ")")]
+              :else [nil (first (structural-problems unmarked [row]))]))
       (not (:ok (judge (:emitted own)))) [(str "its subject " section " does not pass")]
       (= kind :swap)
       (let [o (sections other)
@@ -244,7 +259,7 @@
         file-of (fn [^String f] (or (.get cache f)
                                     (let [t (m/slurp-latin1 f) x {:text t :opts (run-options t)}] (.put cache f x) x)))
         section (fn [id] (let [{:keys [file start end kind]} (all id) {:keys [text opts]} (file-of file)]
-                           {:name file :text text :start start :end end :opts opts :kind-of kind}))
+                           {:name file :text text :start start :end end :opts opts :kind-of kind :corpus (:corpus (all id))}))
         pool (Executors/newFixedThreadPool (int (Long/parseLong (or (System/getenv "REPR_MLIR_DIAG_THREADS") "4"))))
         t0 (System/currentTimeMillis)
         job (fn [{:keys [id file start end kind corpus]}]
@@ -284,9 +299,7 @@
     (doseq [r rows :when (and (not= :pass (second r)) (not (classify classes r)))]
       (swap! problems conj (str "unclassed: " (first r) " " (second r) " " (nth r 2))))
     ;; a section whose expected diagnostics all are the structural verifier's passes, or its class says why not
-    (let [structural-ok (set (keep #(when (:structural %) (:id %)) classes))]
-      (doseq [r rows :when (and (= :fail (second r)) (:structural (nth r 4)) (not (structural-ok (classify classes r))))]
-        (swap! problems conj (str "structural, not given: " (first r) " " (nth r 2)))))
+    (swap! problems into (structural-problems classes rows))
     (let [by (frequencies (keep #(classify classes %) rows))]
       (println (str "  classes: " (apply str (interpose ", " (for [[k n] (sort-by str by)] (str n " " (name k))))))))
     ;; the record
@@ -310,7 +323,7 @@
     ;; the controls
     (do
       (doseq [ctl controls]
-        (let [[why note] (try (run-control ctl section) (catch Throwable e [(str "internal: " (.getMessage e))]))]
+        (let [[why note] (try (run-control ctl section classes) (catch Throwable e [(str "internal: " (.getMessage e))]))]
           (println (str "  control " (:id ctl) " (" (name (:kind ctl)) "): " (or why (str "fails, as it must: " note))))
           (when why (swap! problems conj (str "control " (:id ctl) ": " why))))))
     (doseq [p (take 40 @problems)] (println (str "FAIL: " p)))

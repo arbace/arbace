@@ -106,20 +106,20 @@ The API (for D's canonical text, E2's printer and K's ODS half):
 The core tier (`test/mlir/corpus-tier.tsv`): `expects`, its 2,723 sections with an expected-* line; `valid`, its 4,707 sections
 of kinds pass, parse-print and execution with none.
 
-| | before the merge (`e7886448b`: `mlir2-1208` 031e7afc4 with D through 4d9ed0850) | with D, E1, E2 and F merged (`mlir2-1208` 235bb4fa0, recorded) |
+| | before the merge (`e7886448b`: `mlir2-1208` 031e7afc4 with D through 4d9ed0850) | with D, E1, E2 and F merged (`mlir2-1208` 235bb4fa0; recorded at `c2747c400`, the plain run at `4a90dcd30`) |
 |---|---|---|
-| expects: pass / fail / custom / left | 460 / 1,098 / 813 / 352 | 603 / 1,301 / 314 / 505 |
+| expects: pass / fail / custom / left | 460 / 1,098 / 813 / 352 | 604 / 1,300 / 314 / 505 |
 | the reader's error: sections; its first error matched at its line with its text | 270; 252 (248 pass whole) | 412; 396 |
-| the verifier's diagnostics: sections (resolution, verification, container); all matched | 482 (25, 455, 2); 212 | 535 (30, 503, 2); 230 |
+| the verifier's diagnostics: sections (resolution, verification, container); all matched | 482 (25, 455, 2); 212 | 535 (31, 502, 2); 231 |
 | no diagnostic where some is expected (the ports' and K's checks) | 1,158 | 1,462 |
 | the sections whose expected diagnostics all are structural; pass | 149; 146 | 169; 166 |
 | valid: pass (no diagnostic) / fail / custom | 2,094 / 0 / 2,613 | 3,910 / 0 / 797 |
-| wall, peak RSS (both corpora, one process) | 276 s, 1.51 GB | 381 s, 1.82 GB |
+| wall, peak RSS (both corpora, one process) | 276 s, 1.51 GB | 335-419 s, 1.76-1.91 GB (four runs) |
 
 The three structural sections that do not pass are the reader's to give (class `:structural-in-reader`). The classes of the
-recorded run: 1,111 custom-not-ported, 505 left-to-passes, 793 not-ported, 268 ods-invariants, 199 op-verifier, 39
-reader-diverges, 3 structural-in-reader, 2 verifier-self-test. `bin/repr-mlir diag test`: 51 cases (diag's 18 with MLIR's own
-tests of the handler, verify's 32 and its control), 3.5 s, peak 1.0 GB.
+recorded run: 1,111 custom-not-ported, 505 left-to-passes, 790 not-ported, 268 ods-invariants, 199 op-verifier, 38
+reader-diverges, 3 structural-in-reader, 2 verifier-self-test. `bin/repr-mlir diag test`: 52 cases (diag's 18 with MLIR's own
+tests of the handler, verify's 33 and its control), 3.5 s, peak 1.0 GB.
 
 The negative controls (`test/mlir/controls-diag.edn`, each subject passing first, each control failing):
 - `swap-no-terminator`, `swap-dominance`, `swap-dominance-graph`, `swap-valid-invalid`: a section's expected-* lines judged
@@ -128,6 +128,8 @@ The negative controls (`test/mlir/controls-diag.edn`, each subject passing first
   terminator, has %0 = "arith.select"(...)`;
 - `use-before-def`, `use-before-def-2`: `Dialect/Arith/canonicalize.mlir#0` and `#5` with a use moved before its definition give
   `operand #0 does not dominate this use`;
+- `structural-rule`, `structural-rule-2`: `IR/invalid.mlir#26` and `IR/invalid-unregistered.mlir#1` judged against the classes
+  without their `:structural` marks: the check's structural rule must report them;
 - `bin/repr-mlir diag test`'s `verify control-swap` (one case's diagnostics as another's) and diag's own.
 
 
@@ -197,3 +199,17 @@ None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR to
 against 23.1.7; every message and rule here is the pin's source (llvmorg-23.1.5), and the expected diagnostics are the pin's
 tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`, `lib/IR/SymbolTable.cpp` and
 `lib/AsmParser/Parser.cpp` are what the 23.1.x point releases would have to change for a case to appear.
+
+## What is left
+
+- The ODS half of `OpInvariants`: K's `arbace.mlir.verify-ods` (633-K2, `(vo/verify-op OP [ALIASES])`) plugged into
+  `v/op-invariants-hook` once merged (268 sections of class `:ods-invariants`; with it, the walk stops where MLIR's does, and
+  part of `:not-ported` and of the `block with no terminator` firsts go).
+- The dialects' own `verify()`s and `verifyRegions()`s (199 sections of `:op-verifier`): the ports' `:verify` registrations.
+- The reader's divergences (38 `:reader-diverges`, 3 `:structural-in-reader`), reported to D and F on the board at 10:46:19Z:
+  Parser::emitError's step back at EOF, `successors in non-terminator` at the `[`, OpaqueAttr/OpaqueType's verify, the notes a
+  reader error carries (`:mlir/notes`), AttrOrTypeFormatGen's `failed to parse X parameter`.
+- The asm result names in `block with no terminator, has OP` (DECISION 633-M5); a custom region's name shadowing (E2's
+  `:shadow-region-args`, on `mlir2-E2-ops` since a65f470a0, is the data the scopes would need).
+- The custom ops the reader has no port of (1,111 sections `:custom`); a pass or translation section's diagnostics (505
+  `:left`, ML7).
