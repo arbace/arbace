@@ -1,0 +1,1301 @@
+(ns arbace.repr.mlir.attrs
+  "repr/mlir's dialect attributes and types (doc/mlir/ATTRS.md; ML4, queue 633 track F): the declarative attribute and
+  type format engine, ports of mlir/tools/mlir-tblgen/AttrOrTypeFormatGen.cpp (the parser and printer a format gives),
+  AttrOrTypeDefGen.cpp (the dialect's dispatch on the mnemonic), FormatGen.cpp (the format's lexer and parser) and
+  EnumsGen.cpp with mlir/include/mlir/IR/EnumAttr.td (the enums' keywords, bit enums and their separators), at
+  llvmorg-23.1.5, interpreted from mlir/ods.edn's definitions rather than generated; mlir/include/mlir/IR/
+  DialectImplementation.h's FieldParser and OpImplementation.h's printStrippedAttrOrType choose a parameter's parser and
+  printer by its C++ type. A dialect symbol reads to `(dialect-attr \"D\" \"MNEMONIC\" PARAMS)` (and a trailing written
+  type, for an attribute with a self type) or `(dialect-type \"D\" \"MNEMONIC\" PARAMS)`, PARAMS a map from the ODS
+  parameters' names (keywords) to their values, an optional parameter absent or equal to its default left out (MLIR's
+  value is the same). The dialects' C++ syntax (LLVM's types, ...) is in arbace.repr.mlir.attrs.<dialect>, registered
+  here with `register-dialect!` and `register-directive!`, which register them with arbace.repr.mlir.asm's registries too:
+  builtin's parseExtendedAttr/parseExtendedType call the dialects' hooks there, and the two heads print through
+  register-form-printer!, so a dialect symbol reads and prints wherever builtin's reader and printer meet one."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.print :as pr]
+            [arbace.repr.mlir.affine :as affine]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(declare parse-attribute parse-type parse-optional-attribute parse-optional-type attr-text type-text print-def-body
+         print-stripped def-for-class enum-by-name parse-def parse-stripped parser-context dialect-symbol-text
+         dynamic-text)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; failures: MLIR's errors through lex's fail!, a part not ported as {:mlir/unported WHAT} (the symbol then stays opaque)
+
+(defn unported!
+  "A part of the syntax this port does not cover yet: the reader keeps the symbol opaque."
+  [what]
+  (throw (ex-info (str "repr/mlir attrs: not ported: " what) {:mlir/unported (str what)})))
+
+(defn unported? [e] (boolean (and (instance? arbace.lang.ExceptionInfo e) (:mlir/unported (ex-data e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the ODS table (mlir/ods.edn; REPR_MLIR_ODS names another one)
+
+(def ^:dynamic *ods-path* nil)
+
+(defonce ^:private table (atom nil))
+
+(defn ods
+  "The ODS table, read once."
+  []
+  (or @table
+      (let [f (or *ods-path* (System/getenv "REPR_MLIR_ODS") "mlir/ods.edn")
+            t (binding [*read-eval* false] (read-string (slurp f)))]
+        (reset! table t))))
+
+(defn- strip-colons ^String [^String s] (if (.startsWith s "::") (subs s 2) s))
+
+(defn- index
+  "The table's indexes: defs by [dialect kind mnemonic], by full C++ class, enums by full C++ class and by def."
+  []
+  (let [t (ods)
+        dns (into {} (for [d (:dialects t)] [(:name d) (strip-colons (or (:cpp-namespace d) ""))]))
+        defs (:attrs-types t)]
+    {:by-mnemonic (into {} (for [d defs :when (and (:dialect d) (:mnemonic d))] [[(:dialect d) (:kind d) (:mnemonic d)] d]))
+     :by-dialect (group-by (juxt :dialect :kind) (filter :mnemonic defs))
+     :classes (vec (for [d defs :when (:cpp-class d)]
+                     [(let [ns (get dns (:dialect d) "mlir")] (str ns (when (seq ns) "::") (:cpp-class d))) d]))
+     :enums (vec (for [e (:enums t)] [(str (strip-colons (or (:cpp-namespace e) "")) "::" (:class-name e)) e]))
+     :enum-defs (into {} (for [e (:enums t)] [(:def e) e]))
+     :dialect-ns dns
+     :dialects (into {} (for [d (:dialects t)] [(:name d) d]))}))
+
+(defonce ^:private idx (atom nil))
+(defn ix [] (or @idx (reset! idx (index))))
+
+(defn with-empty-format
+  "A def with a mnemonic, parameters, no format and no C++ syntax had `assemblyFormat = \"\"` (the table leaves an empty
+  format out; AttrOrTypeDefGen.cpp's dispatch calls get() only for a def without parameters): the def with the empty format.
+  (The builtin defs have no mnemonic: builtin's parser reads them.)"
+  [d]
+  (if (and d (:mnemonic d) (nil? (:assembly-format d)) (not (:has-custom-assembly-format d)) (seq (:parameters d)))
+    (assoc d :assembly-format "")
+    d))
+
+(defn def-of "The ODS def of DIALECT's attribute (:attr) or type (:type) MNEMONIC." [d kind mn] (get (:by-mnemonic (ix)) [d kind mn]))
+
+(defn- class-match?
+  "The C++ type `cpp` (as a parameter spells it: qualified or not) names the full class `full`."
+  [^String cpp ^String full]
+  (let [c (strip-colons cpp)]
+    (or (= c full) (.endsWith full (str "::" c)))))
+
+(defn def-for-class
+  "The ODS def whose C++ class the type `cpp` names, the one of dialect `d` first; nil when none."
+  [^String cpp d]
+  (let [ms (filter (fn [[full _]] (class-match? cpp full)) (:classes (ix)))]
+    (or (some (fn [[_ e]] (when (= d (:dialect e)) e)) ms) (second (first ms)))))
+
+(defn enum-by-name
+  "The enum (EnumInfo) whose C++ class the type `cpp` names, the one of namespace `ns` first; nil when none."
+  [^String cpp ^String ns]
+  (let [ms (filter (fn [[full _]] (class-match? cpp full)) (:enums (ix)))]
+    (or (some (fn [[full e]] (when (and ns (.startsWith ^String full (str (strip-colons ns) "::"))) e)) ms) (second (first ms)))))
+
+(defn enum-by-def [k] (get (:enum-defs (ix)) k))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; FormatGen.cpp: the format's lexer and parser, into elements
+;;   {:el :literal :v S} {:el :ws :v S} {:el :param :p PARAM :qualified B} {:el :params :ps [PARAM...]}
+;;   {:el :struct :items [EL...]} {:el :custom :name S :args [EL...]} {:el :ref :p PARAM} {:el :string :v S}
+;;   {:el :optional :then [EL...] :else [EL...] :then-start N :else-start N :anchor EL :inverted B}
+
+(def ^:private fmt-keywords
+  {"attr-dict" :attr-dict "attr-dict-with-keyword" :attr-dict-with-keyword "prop-dict" :prop-dict "custom" :custom
+   "functional-type" :functional-type "oilist" :oilist "operands" :operands "params" :params "ref" :ref
+   "regions" :regions "results" :results "struct" :struct "successors" :successors "type" :type "qualified" :qualified})
+
+(defn- fmt-alpha? [c] (let [c (int c)] (or (<= 0x61 c 0x7a) (<= 0x41 c 0x5a))))
+(defn- fmt-alnum? [c] (or (fmt-alpha? c) (<= 0x30 (int c) 0x39)))
+
+(defn format-tokens
+  "FormatLexer: the format's tokens [KIND SPELLING]."
+  [^String s]
+  (let [n (.length s)]
+    (loop [i 0 out []]
+      (if (>= i n)
+        out
+        (let [c (.charAt s i)]
+          (case c
+            (\space \tab \newline \u0000 \return) (recur (inc i) out)
+            \^ (recur (inc i) (conj out [:caret "^"]))
+            \: (recur (inc i) (conj out [:colon ":"]))
+            \, (recur (inc i) (conj out [:comma ","]))
+            \= (recur (inc i) (conj out [:equal "="]))
+            \< (recur (inc i) (conj out [:less "<"]))
+            \> (recur (inc i) (conj out [:greater ">"]))
+            \? (recur (inc i) (conj out [:question "?"]))
+            \( (recur (inc i) (conj out [:lparen "("]))
+            \) (recur (inc i) (conj out [:rparen ")"]))
+            \* (recur (inc i) (conj out [:star "*"]))
+            \| (recur (inc i) (conj out [:pipe "|"]))
+            \` (let [e (.indexOf s "`" (int (inc i)))]
+                 (when (neg? e) (throw (ex-info "format: unexpected end of file in literal" {:format s})))
+                 (recur (inc e) (conj out [:literal (subs s i (inc e))])))
+            \$ (let [e (loop [j (inc i)] (if (and (< j n) (or (fmt-alnum? (.charAt s j)) (= \_ (.charAt s j)))) (recur (inc j)) j))]
+                 (recur e (conj out [:variable (subs s i e)])))
+            \" (let [e (loop [j (inc i) esc false]
+                         (cond (>= j n) (throw (ex-info "format: unexpected end of file in string" {:format s}))
+                               (and (not esc) (= \" (.charAt s j))) j
+                               :else (recur (inc j) (= \\ (.charAt s j)))))]
+                 (recur (inc e) (conj out [:string (subs s i (inc e))])))
+            (if (or (fmt-alpha? c) (= c \_))
+              (let [e (loop [j (inc i)] (if (and (< j n) (let [d (.charAt s j)] (or (fmt-alnum? d) (= d \_) (= d \-)))) (recur (inc j)) j))
+                    w (subs s i e)]
+                (recur e (conj out [(get fmt-keywords w :ident) w])))
+              (throw (ex-info (str "format: unexpected character " c) {:format s})))))))))
+
+(defn parse-format
+  "FormatParser and DefFormatParser: the def's assembly format as elements."
+  [d]
+  (let [toks (format-tokens (:assembly-format d))
+        params (:parameters d)
+        pos (atom 0)
+        peek (fn [] (get toks @pos [:eof ""]))
+        next! (fn [] (let [t (peek)] (swap! pos inc) t))
+        expect! (fn [k] (let [t (next!)] (when-not (= k (first t)) (throw (ex-info (str "format: expected " k " got " t) {:format (:assembly-format d)}))) t))
+        param (fn [nm] (or (some #(when (= nm (:name %)) %) params)
+                           (throw (ex-info (str "format: " (:def d) " has no parameter named '" nm "'") {}))))]
+    (letfn [(element [ctx]
+              (let [[k sp] (peek)]
+                (case k
+                  :literal (do (next!)
+                               (let [v (subs sp 1 (dec (count sp)))]
+                                 (if (or (= v "") (= v " ") (= v "\\n")) {:el :ws :v v} {:el :literal :v v})))
+                  :string (do (next!)
+                              (let [c (subs sp 1 (dec (count sp)))]
+                                {:el :string :v (apply str (remove #(= % \\) c))}))
+                  :variable (do (next!) {:el :param :p (param (subs sp 1))})
+                  :custom (do (next!)
+                              (expect! :less)
+                              (let [nm (second (expect! :ident))]
+                                (expect! :greater) (expect! :lparen)
+                                (let [args (loop [args [(element :custom)]]
+                                             (if (= :comma (first (peek))) (do (next!) (recur (conj args (element :custom)))) args))]
+                                  (expect! :rparen)
+                                  {:el :custom :name nm :args args})))
+                  :ref (do (next!) (expect! :lparen) (let [a (element :ref)] (expect! :rparen) {:el :ref :p (:p a)}))
+                  :qualified (do (next!) (expect! :lparen) (let [a (element ctx)] (expect! :rparen) (assoc a :qualified true)))
+                  :params (do (next!) {:el :params :ps (vec (remove :self-type params))})
+                  :struct (do (next!) (expect! :lparen)
+                              (let [first-el (element :struct)
+                                    items (if (= :params (:el first-el))
+                                            (mapv (fn [p] {:el :param :p p}) (:ps first-el))
+                                            (loop [items [first-el]]
+                                              (if (= :comma (first (peek))) (do (next!) (recur (conj items (element :struct)))) items)))]
+                                (expect! :rparen)
+                                {:el :struct :items items}))
+                  :lparen (do (next!)
+                              (let [anchor (atom nil)
+                                    children (fn [] (loop [els []]
+                                                      (let [e (element :top)]
+                                                        (when (= :caret (first (peek))) (next!) (reset! anchor e))
+                                                        (let [els (conj els e)]
+                                                          (if (= :rparen (first (peek))) (do (next!) els) (recur els))))))
+                                    then (children)
+                                    inverted (nil? @anchor)
+                                    else (if (= :colon (first (peek))) (do (next!) (expect! :lparen) (children)) [])
+                                    _ (expect! :question)
+                                    start (fn [els] (count (take-while #(= :ws (:el %)) els)))]
+                                {:el :optional :then then :else else :then-start (start then) :else-start (start else)
+                                 :anchor @anchor :inverted inverted}))
+                  (throw (ex-info (str "format: unexpected token " sp " in " (:def d)) {:format (:assembly-format d)})))))]
+      (loop [els []]
+        (if (= :eof (first (peek))) els (recur (conj els (element :top))))))))
+
+(def ^:private ^java.util.concurrent.ConcurrentHashMap formats (java.util.concurrent.ConcurrentHashMap.))
+(defn format-of "The def's parsed format, memoized." [d]
+  (or (.get formats (:def d)) (let [f (parse-format d)] (.put formats (:def d) f) f)))
+
+(defn needs-leading-space?
+  "AttrOrTypeDefGen.cpp's needsLeadingSpace: the generated printer puts a space between the mnemonic and the body."
+  [d]
+  (let [f (str/trim (:assembly-format d))]
+    (cond (empty? f) false
+          (= \( (.charAt f 0)) false
+          (or (not= \` (.charAt f 0)) (< (count f) 2)) true
+          :else (not (contains? #{\< \{ \( \[ \`} (.charAt f 1))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; AsmParserImpl's methods on lex's state (the subset the formats and the dialect ports use; arbace.repr.mlir.asm has the
+;; whole contract)
+
+(defn cur [p] (l/tstart p))
+
+(defonce ^:private ^java.util.WeakHashMap contexts (java.util.WeakHashMap.))
+
+(defn parser-context
+  "The state a C++ port keeps for one parse (the MLIRContext's identified types, AsmParser's cyclic parse stack): a
+  HashMap per parser state and key."
+  ^java.util.HashMap [p k]
+  (locking contexts
+    (let [^java.util.HashMap m (or (.get contexts p) (let [m (java.util.HashMap.)] (.put contexts p m) m))]
+      (or (.get m k) (let [v (java.util.HashMap.)] (.put m k v) v)))))
+
+(defn try-start-cyclic-parse!
+  "AsmParser::tryStartCyclicParse: false when the value `k` is already being parsed, else true with `k` pushed; the
+  caller pops it (end-cyclic-parse!)."
+  [p k]
+  (let [m (parser-context p ::cyclic)]
+    (if (.containsKey m k) false (do (.put m k true) true))))
+
+(defn end-cyclic-parse! [p k] (.remove (parser-context p ::cyclic) k))
+(defn emit-error! "AsmParser::emitError at `pos`." [p msg pos] (l/fail! p msg pos))
+
+(def ^:private punct-msgs
+  {:arrow "'->'" :colon "':'" :comma "','" :equal "'='" :less "'<'" :greater "'>'" :lparen "'('" :rparen "')'"
+   :lsquare "'['" :rsquare "']'" :lbrace "'{'" :rbrace "'}'" :question "'?'" :plus "'+'" :star "'*'" :bar "'|'" :minus "'-'"
+   :ellipsis "'...'" :slash "'/'"})
+
+(defn parse-punct "AsmParserImpl::parseLess and its kin." [p k] (l/expect! p k (str "expected " (punct-msgs k))) true)
+(defn parse-optional-punct "AsmParserImpl::parseOptionalLess and its kin: true when consumed." [p k] (l/consume-if! p k))
+
+(defn parse-optional-keyword
+  "AsmParserImpl::parseOptionalKeyword: the keyword's spelling (consumed), or nil; with `kw`, true when it is that one."
+  ([p] (when (l/keyword-like? p) (let [s (l/spelling p)] (l/consume! p) s)))
+  ([p kw] (when (and (l/keyword-like? p) (= kw (l/spelling p))) (l/consume! p) true)))
+
+(defn parse-keyword
+  "AsmParserImpl::parseKeyword: the keyword `kw` (\"expected 'kw'\" at the token), or any keyword (\"expected valid
+  keyword\")."
+  ([p] (or (parse-optional-keyword p) (emit-error! p "expected valid keyword" (cur p))))
+  ([p kw] (or (parse-optional-keyword p kw) (emit-error! p (str "expected '" kw "'") (cur p)))))
+
+(defn parse-optional-string "AsmParserImpl::parseOptionalString." [p]
+  (when (l/is? p :string) (let [v (l/string-value (l/text p) (l/tstart p) (l/tend p))] (l/consume! p) v)))
+
+(defn parse-string "AsmParserImpl::parseString." [p]
+  (let [loc (cur p)] (or (parse-optional-string p) (emit-error! p "expected string" loc))))
+
+(defn parse-optional-keyword-or-string [p] (or (parse-optional-keyword p) (parse-optional-string p)))
+(defn parse-keyword-or-string [p]
+  (or (parse-optional-keyword-or-string p) (emit-error! p "expected valid keyword or string" (cur p))))
+
+(defn- big->num [^java.math.BigInteger v] (if (< (.bitLength v) 64) (.longValue v) (bigint v)))
+
+(defn parse-optional-apint
+  "Parser::parseOptionalInteger: a BigInteger (true and false as 1 and 0), nil when no integer starts here."
+  [p]
+  (cond (l/kw? p "false") (do (l/consume! p) java.math.BigInteger/ZERO)
+        (l/kw? p "true") (do (l/consume! p) java.math.BigInteger/ONE)
+        (or (l/is? p :int) (l/is? p :minus))
+        (let [neg (l/consume-if! p :minus)
+              loc (cur p)]
+          (when-not (l/is? p :int) (l/wrong-token! p "expected integer value"))
+          (let [v (l/parse-uint (l/spelling p))]
+            (when (nil? v) (emit-error! p "integer value too large" loc))
+            (l/consume! p)
+            (if neg (.negate ^java.math.BigInteger v) v)))
+        :else nil))
+
+(def int-types
+  "The C++ integer types a FieldParser takes, as [bits signed?]."
+  {"int" [32 true] "unsigned" [32 false] "unsigned int" [32 false] "int64_t" [64 true] "uint64_t" [64 false]
+   "int32_t" [32 true] "uint32_t" [32 false] "int16_t" [16 true] "uint16_t" [16 false] "int8_t" [8 true]
+   "uint8_t" [8 false] "size_t" [64 false] "bool" [1 false] "char" [8 true] "unsigned long" [64 false] "long" [64 true]
+   "uint8_t " [8 false] "::std::size_t" [64 false] "std::size_t" [64 false] "unsigned char" [8 false]
+   "::llvm::APInt" [nil nil] "llvm::APInt" [nil nil] "APInt" [nil nil]})
+
+(defn- fits?
+  "AsmParser::parseOptionalInteger<IntT>'s check: the value round-trips through the type."
+  [^java.math.BigInteger v bits signed]
+  (if (nil? bits) true
+      (let [bits (long bits)]
+        (if signed
+          (and (>= (.bitLength v) 0) (< (.bitLength v) bits))
+          ;; unsigned: the APInt of the value's width zero-extended; negative values wrap as two's complement
+          (if (neg? (.signum v)) (< (.bitLength v) bits) (<= (.bitLength v) bits))))))
+
+(defn parse-optional-integer
+  "AsmParser::parseOptionalInteger<T> for the C++ type `cpp`: the value (a number, a boolean for bool), nil when absent."
+  [p cpp]
+  (let [loc (cur p)
+        v (parse-optional-apint p)]
+    (when v
+      (let [[bits signed] (get int-types cpp [64 true])]
+        (when-not (fits? v bits signed) (emit-error! p "integer value too large" loc))
+        (cond (= cpp "bool") (not (zero? (.signum ^java.math.BigInteger v)))
+              (and bits (not signed) (neg? (.signum ^java.math.BigInteger v)))
+              (big->num (.add ^java.math.BigInteger v (.shiftLeft java.math.BigInteger/ONE (int bits))))
+              :else (big->num v))))))
+
+(defn parse-integer "AsmParser::parseInteger<T>." [p cpp]
+  (let [loc (cur p) v (parse-optional-integer p cpp)]
+    (if (nil? v) (emit-error! p "expected integer value" loc) v)))
+
+(defn parse-dimension-list
+  "Parser::parseDimensionListRanked: the dimensions (`?` a dynamic one), an `x` after each when `with-trailing-x`."
+  [p allow-dynamic with-trailing-x]
+  (let [int-in @#'b/int-in-dims! x-in @#'b/x-in-dims!
+        dim (fn [] (let [loc (cur p)]
+                     (if (l/consume-if! p :question)
+                       (if allow-dynamic '? (emit-error! p "expected static shape" loc))
+                       (int-in p))))
+        at-dim? (fn [] (or (l/is? p :int) (l/is? p :question)))]
+    (if with-trailing-x
+      (loop [out []] (if (at-dim?) (let [d (dim)] (x-in p) (recur (conj out d))) out))
+      (if (at-dim?)
+        (loop [out [(dim)]]
+          (if (and (l/is? p :bare) (= \x (.charAt ^String (l/text p) (int (l/tstart p)))))
+            (do (x-in p) (recur (conj out (dim))))
+            out))
+        []))))
+
+(defn dimension-list-text "AsmPrinter::printDimensionList." ^String [dims] (str/join "x" (map str dims)))
+
+(defn parse-comma-separated-list
+  "AsmParser::parseCommaSeparatedList with Delimiter::None (one element at least), or :paren :square :lt :brace and their
+  :optional- forms (nil when the delimiter is absent)."
+  [p delim f]
+  (let [[open close opt] (case delim
+                           :none [nil nil false] :paren [:lparen :rparen false] :square [:lsquare :rsquare false]
+                           :lt [:less :greater false] :brace [:lbrace :rbrace false]
+                           :optional-paren [:lparen :rparen true] :optional-square [:lsquare :rsquare true]
+                           :optional-lt [:less :greater true] :optional-brace [:lbrace :rbrace true])]
+    (cond (nil? open) (l/comma-list p nil nil "" f)
+          (and opt (not (l/is? p open))) nil
+          :else (do (l/expect! p open (str "expected " (punct-msgs open)))
+                    (if (l/consume-if! p close)
+                      []
+                      (let [xs (l/comma-list p nil nil "" f)]
+                        (l/expect! p close (str "expected " (punct-msgs close)))
+                        xs))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; dialect symbols: DialectSymbolParser.cpp's parseExtendedAttr/parseExtendedType with the registries' dialects (the
+;; reader's own path once arbace.repr.mlir.asm dispatches to the same hooks); every other attribute and type builtin's
+
+(defonce ^java.util.concurrent.ConcurrentHashMap dialects (java.util.concurrent.ConcurrentHashMap.))
+(defonce ^java.util.concurrent.ConcurrentHashMap directives (java.util.concurrent.ConcurrentHashMap.))
+
+
+(defn note-unported!
+  "A symbol left opaque because a part of its syntax is not ported: `what` noted for the parse (unported-notes)."
+  [p what]
+  (let [m (parser-context p ::unported)] (.put m (long (.size m)) what)))
+
+(defn unported-notes "The parts not ported met by the parse `p`, in order." [p]
+  (let [m (parser-context p ::unported)] (vec (for [i (range (.size m))] (.get m i)))))
+
+(defn- guarded
+  "A dialect hook for asm's registry: a part not ported ({:mlir/unported WHAT}) noted and the symbol left opaque (nil)."
+  [f]
+  (fn [p & args]
+    (try (apply f p args)
+         (catch arbace.lang.ExceptionInfo e
+           (if-let [w (:mlir/unported (ex-data e))] (do (note-unported! p w) nil) (throw e))))))
+
+(defn register-dialect!
+  "A dialect's C++ hooks: {:parse-attribute (fn [p type]) :parse-type (fn [p]) :print-attribute (fn [form]) :print-type
+  (fn [form]) :param-parsers {PARAM-DEF (fn [p prm])} :param-printers {PARAM-DEF (fn [v])} :defs {[KIND MNEMONIC] {:parse
+  :print}}}, merged into the dialect's; the parsers registered with arbace.repr.mlir.asm (a part not ported leaves the
+  symbol opaque)."
+  [d m]
+  (.put dialects d (merge (.get dialects d) m))
+  (asm/register-dialect! d (into {} (for [[k f] (select-keys m [:parse-attribute :parse-type])] [k (guarded f)])))
+  d)
+
+(defn register-directive!
+  "A custom<NAME> directive of the attribute and type formats: {:parse (fn [p & args]) -> [bound values ...]
+  :print (fn [^StringBuilder sb & values])}, looked up as \"DIALECT.NAME\" first, then \"NAME\"."
+  [nm m]
+  (.put directives nm m) nm)
+
+(defn parse-type "Parser::parseType (builtin's, a dialect type through asm's registry)." [p] (b/parse-type p))
+
+(defn parse-optional-type [p] (when (or (l/is? p :bang) (b/type-start? p)) (parse-type p)))
+
+(defn parse-attribute
+  "Parser::parseAttribute (builtin's, a dialect attribute through asm's registry)."
+  ([p] (b/parse-attr p))
+  ([p type] (b/parse-attr p type)))
+
+(defn parse-optional-attribute "Parser::parseOptionalAttribute." [p] (b/parse-optional-attr p))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; printing: a form's text (builtin's printers for builtin forms; these heads' printers for the dialects')
+
+(defn dialect-form? [x] (and (seq? x) (or (= 'dialect-attr (first x)) (= 'dialect-type (first x)))))
+
+(defn dialect-symbol-text
+  "AsmPrinter's printDialectSymbol of a form of these heads: `#d.sym`/`#d<sym>` (and ` : T` for an attribute's self type)."
+  ^String [form]
+  (let [[h d mn params t] form
+        hook (.get dialects d)
+        sym (if-let [f (if (= h 'dialect-attr) (:print-attribute hook) (:print-type hook))]
+              (f form)
+              (let [kind (if (= h 'dialect-attr) :attr :type)
+                    df (def-of d kind mn)]
+                (or (when-not df (dynamic-text d kind mn params))
+                    (do (when-not df (unported! (str "no printer for " h " " d "." mn)))
+                        (print-def-body df mn params)))))]
+    (str (pr/dialect-symbol (if (= h 'dialect-attr) "#" "!") d sym)
+         (when (and (= h 'dialect-attr) (> (count form) 4)) (str " : " (type-text t))))))
+
+(defn type-text "A type form's text (builtin's printer; the dialect forms by their form printer)." ^String [t] (pr/type-str t))
+
+(defn attr-text "An attribute form's text (builtin's printer; the dialect forms by their form printer)." ^String [a] (pr/attr-str a))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; enums (EnumsGen.cpp, EnumAttr.td): a case's string, a bit enum's cases as strings, stringified as MLIR does
+
+(defn enum-cases [e] (:cases e))
+(defn- case-value ^long [c] (long (or (:value c) 0)))
+(defn- single-bit? [^long v] (and (pos? v) (zero? (bit-and v (dec v)))))
+(defn- case-kind "A bit enum case's kind (a table without :case-kind: by its value)." [c]
+  (or (:case-kind c) (if (single-bit? (case-value c)) :bit :group)))
+
+(defn symbolize-int
+  "EnumsGen's stringToSymbol for an int enum: the case of string `s`, nil when none."
+  [e ^String s]
+  (some #(when (= s (:string %)) %) (enum-cases e)))
+
+(defn symbolize-bits
+  "EnumsGen's stringToSymbol for a bit enum: the value of `s` (its parts split at the separator, trimmed), nil when a part
+  names no case."
+  [e ^String s]
+  (let [cases (enum-cases e)
+        unset (some #(when (zero? (case-value %)) %) cases)]
+    (if (and unset (= s (:string unset)))
+      0
+      (let [sep (str/trim (or (:separator e) "|"))
+            parts (str/split s (re-pattern (java.util.regex.Pattern/quote sep)) -1)]
+        (reduce (fn [acc ^String part]
+                  (let [part (str/trim part)
+                        c (some #(when (and (not (zero? (case-value %))) (= part (:string %))) %) cases)]
+                    (if c (bit-or (long acc) (case-value c)) (reduced nil))))
+                0 parts)))))
+
+(defn stringify-bits
+  "EnumsGen's symbolToString for a bit enum's value: the strings it joins (the all-unset case's alone for 0)."
+  [e ^long v]
+  (let [cases (enum-cases e)
+        unset (some #(when (zero? (case-value %)) %) cases)]
+    (if (and (zero? v) unset)
+      [(:string unset)]
+      (if (:print-primary-groups e)
+        (let [groups (filter #(and (not (zero? (case-value %))) (= :group (case-kind %))) (reverse cases))
+              [strs v] (reduce (fn [[strs v] c] (let [cv (case-value c)]
+                                                  (if (= cv (bit-and cv (long v))) [(conj strs (:string c)) (bit-and (long v) (bit-not cv))] [strs v])))
+                               [[] v] groups)]
+          (into strs (for [c cases :let [cv (case-value c)] :when (and (not (zero? cv)) (= :bit (case-kind c)) (= cv (bit-and cv (long v))))] (:string c))))
+        (vec (for [c cases :let [cv (case-value c)] :when (and (not (zero? cv)) (= cv (bit-and cv v)))] (:string c)))))))
+
+(defn bits-value
+  "The value of a bit enum's form (its strings)."
+  ^long [e strs]
+  (reduce (fn [acc s] (bit-or (long acc) (long (or (symbolize-bits e s) 0)))) 0 strs))
+
+(defn bits-text
+  "The stringified text of a bit enum's form: the strings joined by the separator."
+  ^String [e strs]
+  (str/join (or (:separator e) "|") strs))
+
+(defn keyword-string? "canFormatStringAsKeyword." [^String s]
+  (and (pos? (count s))
+       (let [c (.charAt s 0)] (or (fmt-alpha? c) (= c \_)))
+       (every? #(or (fmt-alnum? %) (= % \_) (= % \$) (= % \.)) (subs s 1))))
+
+(defn enum-operator-text
+  "EnumsGen's operator<< for an enum value's form (a case's string, a bit enum's strings): its string quoted when it
+  cannot be a keyword (and, for an old-style bit enum, when it is more than one bit that no keyword case names)."
+  ^String [e v]
+  (let [cases (enum-cases e)
+        bit (= :bit (:kind e))
+        new-style (and bit (not (:print-quoted e)))
+        s (if bit (bits-text e v) v)
+        non-kw (set (remove #(keyword-string? (:string %)) cases))]
+    (cond
+      (and (seq cases) (= (count non-kw) (count cases))) (pr/quoted s)
+      (seq non-kw) (let [c (if bit (let [bv (bits-value e v)] (some #(when (= bv (case-value %)) %) cases)) (symbolize-int e s))]
+                     (if (and c (not (contains? non-kw c))) s (pr/quoted s)))
+      (and bit (not new-style))
+      (let [bv (bits-value e v)
+            multi (some #(when (and (= bv (case-value %)) (not (zero? bv)) (not (single-bit? bv))) %) cases)]
+        (cond multi s
+              (and (not (zero? bv)) (not (single-bit? bv))) (pr/quoted s)
+              :else s))
+      :else s)))
+
+(defn parse-enum-field
+  "EnumsGen's FieldParser<Enum>: an int enum's keyword or string, a new-style bit enum's keywords at its separator, an
+  old-style one's keyword or string; the form's value (a case's string, a bit enum's strings). `optional`: the
+  std::optional FieldParser (nil when absent)."
+  [p e optional]
+  (let [what (or (:summary e) (:class-name e))
+        one-of (str "[" (str/join ", " (map #(let [s (:string %)] (if (keyword-string? s) s (str "\"" s "\"" s))) (enum-cases e))) "]")
+        bit (= :bit (:kind e))
+        new-style (and bit (not (:print-quoted e)))]
+    (if new-style
+      (let [sep (str/trim (or (:separator e) "|"))
+            sep-k (if (= sep ",") :comma :bar)]
+        (loop [acc 0 first-iter true]
+          (let [loc (cur p)
+                kw (parse-optional-keyword p)]
+            (if (nil? kw)
+              (cond (and optional first-iter) nil
+                    optional (emit-error! p (str "expected keyword for " what " after '" (:separator e) "'") loc)
+                    :else (emit-error! p (str "expected keyword for " what) loc))
+              (let [v (symbolize-bits e kw)]
+                (when (nil? v) (emit-error! p (str "expected one of " one-of " for " what ", got: " kw) loc))
+                (let [acc (bit-or (long acc) (long v))]
+                  (if (l/consume-if! p sep-k) (recur acc false) (stringify-bits e acc))))))))
+      (let [loc (cur p)
+            kw (parse-optional-keyword-or-string p)]
+        (if (nil? kw)
+          (if optional nil (emit-error! p (str "expected keyword for " what) loc))
+          (if bit
+            (let [v (symbolize-bits e kw)]
+              (when (nil? v) (emit-error! p (str "expected one of " one-of " for " what ", got: " kw) loc))
+              (stringify-bits e v))
+            (let [c (symbolize-int e kw)]
+              (when (nil? c) (emit-error! p (str "expected one of " one-of " for " what ", got: " kw) loc))
+              (:string c))))))))
+
+(defn parse-enum-attr-param
+  "EnumAttrInfo's parameterParser (EnumAttr.td: IntEnumAttr's keyword or string, BitEnumAttr's at its separator, the
+  parser text's own choice of parseOptionalComma or parseOptionalVerticalBar)."
+  [p e ^String parser-text]
+  (let [bit (= :bit (:kind e))
+        cpp (str (:cpp-namespace e) "::" (:class-name e))
+        expected (fn [] (str "expected " cpp " to be one of: " (str/join ", " (map :string (enum-cases e)))))]
+    (if bit
+      (let [sep-k (if (str/includes? parser-text "parseOptionalVerticalBar") :bar :comma)]
+        (loop [acc 0]
+          (let [loc (cur p)
+                kw (parse-keyword-or-string p)
+                v (symbolize-bits e kw)]
+            (when (nil? v) (emit-error! p (expected) loc))
+            (let [acc (bit-or (long acc) (long v))]
+              (if (l/consume-if! p sep-k) (recur acc) (stringify-bits e acc))))))
+      (let [loc (cur p)
+            kw (parse-keyword-or-string p)
+            c (symbolize-int e kw)]
+        (when (nil? c) (emit-error! p (expected) loc))
+        (:string c)))))
+
+(defn enum-attr-param-text
+  "EnumAttrInfo's parameterPrinter: `$_printer << stringifyX($_self)`, the string as it is."
+  ^String [e v]
+  (if (= :bit (:kind e)) (bits-text e v) v))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; FieldParser and printStrippedAttrOrType: a parameter's parser and printer by its C++ type (DialectImplementation.h)
+
+(def ^:private dense-arrays
+  {"DenseI1ArrayAttr" 'i1 "DenseBoolArrayAttr" 'i1 "DenseI8ArrayAttr" 'i8 "DenseI16ArrayAttr" 'i16 "DenseI32ArrayAttr" 'i32
+   "DenseI64ArrayAttr" 'i64 "DenseF32ArrayAttr" 'f32 "DenseF64ArrayAttr" 'f64})
+
+(def ^:private builtin-attr-classes
+  #{"Attribute" "StringAttr" "IntegerAttr" "FloatAttr" "ArrayAttr" "DictionaryAttr" "BoolAttr" "UnitAttr" "TypeAttr"
+    "SymbolRefAttr" "FlatSymbolRefAttr" "AffineMapAttr" "IntegerSetAttr" "DenseElementsAttr" "DenseIntElementsAttr"
+    "DenseFPElementsAttr" "ElementsAttr" "TypedAttr" "LocationAttr" "Location" "StridedLayoutAttr" "OpaqueAttr"
+    "DistinctAttr" "SparseElementsAttr" "DenseResourceElementsAttr" "MemRefLayoutAttrInterface" "TypedAttrInterface"
+    "FusedLoc" "NameLoc" "CallSiteLoc" "FileLineColLoc" "FileLineColRange" "OpaqueLoc" "UnknownLoc"})
+
+(def ^:private builtin-type-classes
+  #{"Type" "IntegerType" "FloatType" "IndexType" "VectorType" "TensorType" "RankedTensorType" "UnrankedTensorType"
+    "MemRefType" "BaseMemRefType" "UnrankedMemRefType" "ShapedType" "FunctionType" "ComplexType" "TupleType" "NoneType"
+    "TypedValue" "BFloat16Type" "Float16Type" "Float32Type" "Float64Type"})
+
+(defn- base-name ^String [^String cpp]
+  (let [c (str/trim (strip-colons cpp))
+        i (.lastIndexOf c "::")]
+    (if (neg? i) c (subs c (+ i 2)))))
+
+(defn- template-arg ^String [^String cpp ^String template]
+  (let [c (str/trim (strip-colons cpp))
+        i (.indexOf c (str template "<"))]
+    (when (and (>= i 0) (or (zero? i) (= \: (.charAt c (dec i)))) (.endsWith c ">"))
+      (str/trim (subs c (+ i (count template) 1) (dec (count c)))))))
+
+(defn field-of
+  "The field a parameter's C++ storage type (or type) parses and prints as: {:f KIND ...}. `d` the def's dialect."
+  [^String cpp d]
+  (let [cpp (str/trim cpp)
+        bn (base-name cpp)
+        ns (get (:dialect-ns (ix)) d)]
+    (cond
+      (contains? int-types cpp) {:f :int :cpp cpp}
+      (contains? int-types (strip-colons cpp)) {:f :int :cpp (strip-colons cpp)}
+      (#{"std::string" "::std::string"} cpp) {:f :string}
+      (template-arg cpp "std::optional")
+      (let [a (template-arg cpp "std::optional")]
+        (cond (or (contains? int-types a) (contains? int-types (strip-colons a))) {:f :opt-int :cpp (strip-colons a)}
+              (enum-by-name a ns) {:f :enum :enum (enum-by-name a ns) :optional true}
+              :else {:f :opt-attr :elem (field-of a d)}))
+      (or (template-arg cpp "SmallVector") (template-arg cpp "llvm::SmallVector") (template-arg cpp "ArrayRef"))
+      (let [a (or (template-arg cpp "SmallVector") (template-arg cpp "llvm::SmallVector") (template-arg cpp "ArrayRef"))
+            a (first (str/split a #","))]
+        {:f :list :elem (field-of a d)})
+      (#{"AffineMap" "mlir::AffineMap"} (strip-colons cpp)) {:f :affine-map}
+      (dense-arrays bn) {:f :dense-array :elt (dense-arrays bn)}
+      (enum-by-name cpp ns) {:f :enum :enum (enum-by-name cpp ns)}
+      (def-for-class cpp d) (let [df (def-for-class cpp d)]
+                              {:f (if (= :attr (:kind df)) :attr :type) :def df :class bn})
+      (or (builtin-attr-classes bn) (.endsWith bn "Attr") (.endsWith bn "AttrInterface") (.endsWith bn "Loc")) {:f :attr :class bn}
+      (or (builtin-type-classes bn) (.endsWith bn "Type") (.endsWith bn "TypeInterface")) {:f :type :class bn}
+      :else {:f :unported :cpp cpp})))
+
+(defn- has-parse? "The def has a static parse (a format, an empty one, or a custom one)." [df]
+  (let [df (with-empty-format df)] (boolean (and df (or (:assembly-format df) (:has-custom-assembly-format df))))))
+
+(defn- class-check!
+  "parseCustomAttributeWithFallback's dyn_cast: the value is of the parameter's class, else \"invalid kind of attribute
+  specified\" (only checked for a dialect class: the builtin ones' kinds are the verifier's)."
+  [p fld v loc]
+  (when-let [df (:def fld)]
+    ;; an alias's use is its value (the aliases defined so far, as MLIR's parser resolves them)
+    (let [w (if (and (seq? v) (#{'attr-alias 'type-alias} (first v)))
+              (if (= 'attr-alias (first v)) (asm/attr-alias-value p (second v)) (asm/type-alias-value p (second v)))
+              v)]
+      (when (and (:mnemonic df) (not= "builtin" (:dialect df))
+                 (dialect-form? w) (not (and (= (second w) (:dialect df)) (= (nth w 2) (:mnemonic df)))))
+        (emit-error! p (if (= :attr (:kind df)) "invalid kind of attribute specified" "invalid kind of type specified") loc))))
+  v)
+
+(defn parse-stripped
+  "AttrType::parse(parser, type) of a dialect def: the def's body after its mnemonic, its form."
+  [p df type]
+  (let [df (with-empty-format df)
+        hook (.get dialects (:dialect df))
+        f (get-in hook [:defs [(:kind df) (:mnemonic df)] :parse])]
+    (cond f (f p type)
+          (:assembly-format df) (parse-def p df type)
+          :else (unported! (str "the C++ parser of " (:def df))))))
+
+(defn parse-field
+  "FieldParser<T>::parse for the field `fld`: the value's form; nil for an optional field that is absent."
+  [p fld]
+  (let [loc (cur p)]
+    (case (:f fld)
+      :int (parse-integer p (:cpp fld))
+      :opt-int (parse-optional-integer p (:cpp fld))
+      :string (parse-string p)
+      :enum (parse-enum-field p (:enum fld) (:optional fld))
+      :affine-map (let [a (parse-attribute p)]
+                    (when-not (or (and (seq? a) (#{'affine-map 'attr-alias} (first a))))
+                      (emit-error! p "invalid kind of attribute specified" loc))
+                    a)
+      :dense-array (if (l/is? p :hash)
+                     (parse-attribute p)
+                     (do (parse-punct p :lsquare)
+                         (if (l/consume-if! p :rsquare)
+                           (list 'array (:elt fld) [])
+                           (let [xs (l/comma-list p nil nil ""
+                                                  #(let [neg (l/consume-if! p :minus)]
+                                                     (case (l/kind p)
+                                                       :int (let [v (l/parse-uint (l/spelling p))] (l/consume! p) (big->num (if neg (.negate ^java.math.BigInteger v) v)))
+                                                       :float (let [v (str (when neg "-") (l/spelling p))] (l/consume! p) (list 'float v))
+                                                       :kw (cond (l/kw? p "true") (do (l/consume! p) true)
+                                                                 (l/kw? p "false") (do (l/consume! p) false)
+                                                                 :else (l/wrong-token! p "expected integer literal"))
+                                                       (l/wrong-token! p "expected integer literal"))))]
+                             (parse-punct p :rsquare)
+                             (list 'array (:elt fld) xs)))))
+      :attr (if (and (l/is? p :hash) (not= "#" (l/spelling p)))
+              (class-check! p fld (parse-attribute p) loc)
+              (if (has-parse? (:def fld))
+                (parse-stripped p (:def fld) nil)
+                (class-check! p fld (parse-attribute p) loc)))
+      :type (if (and (l/is? p :bang) (not= "!" (l/spelling p)))
+              (class-check! p fld (parse-type p) loc)
+              (if (has-parse? (:def fld))
+                (parse-stripped p (:def fld) nil)
+                (parse-type p)))
+      :opt-attr (parse-optional-attribute p)
+      :list (vec (parse-comma-separated-list p :none #(parse-field p (:elem fld))))
+      :unported (unported! (str "FieldParser<" (:cpp fld) ">")))))
+
+(defn print-field
+  "printStrippedAttrOrType (or the operator<<) of the value `v` of field `fld`: its text."
+  ^String [fld v]
+  (case (:f fld)
+    (:int :opt-int) (str v)
+    :string (str v)
+    :enum (enum-operator-text (:enum fld) v)
+    :affine-map (attr-text v)
+    :dense-array (if (and (seq? v) (= 'array (first v)))
+                   (str "[" (str/join ", " (map #(if (seq? %) (str (second %)) (str %)) (nth v 2))) "]")
+                   (attr-text v))
+    :attr (print-stripped (:def fld) v)
+    :type (print-stripped (:def fld) v)
+    :opt-attr (attr-text v)
+    :list (str/join ", " (map #(print-field (:elem fld) %) v))
+    (unported! (str "printer of " (:cpp fld)))))
+
+(defn print-stripped
+  "AsmPrinter::printStrippedAttrOrType: an alias's name, a dialect def's body after its mnemonic when it has a printer
+  (the class's print), else the value printed whole."
+  ^String [df v]
+  (cond (and (seq? v) (= 'attr-alias (first v))) (str "#" (second v))
+        (and (seq? v) (= 'type-alias (first v))) (str "!" (second v))
+        (and df (has-parse? df) (dialect-form? v) (= (second v) (:dialect df)) (= (nth v 2) (:mnemonic df)))
+        (let [df (with-empty-format df)
+              hook (.get dialects (:dialect df))
+              f (get-in hook [:defs [(:kind df) (:mnemonic df)] :print])
+              body (cond f (f v)
+                         (:assembly-format df) (print-def-body df nil (nth v 3))
+                         :else (unported! (str "the C++ printer of " (:def df))))]
+          (if (= "" body) (if (= 'dialect-type (first v)) (type-text v) (attr-text v)) body))
+        (dialect-form? v) (if (= 'dialect-type (first v)) (type-text v) (attr-text v))
+        (and (seq? v) (#{'complex 'tuple 'vector 'tensor 'memref 'fn 'opaque-type 'type-alias} (first v))) (type-text v)
+        (symbol? v) (if (= v 'unit) "unit" (type-text v))
+        :else (attr-text v)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; a parameter: its field, its parser and printer (the def's custom ones recognized), its default
+
+(def ^:private ^java.util.concurrent.ConcurrentHashMap param-cache (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- custom-printer-kind [^String pt]
+  (cond (nil? pt) nil
+        (re-matches #"(?s)\s*\$_printer\s*\.\s*printString\(\s*\$_self\s*\)\s*;?\s*" pt) :print-string
+        (re-matches #"(?s)\s*\$_printer\s*<<\s*stringify\w+\(\s*\$_self\s*\)\s*;?\s*" pt) :stringify
+        (re-matches #"(?s)\s*\$_printer\s*<<\s*\$_self\s*;?\s*" pt) :self
+        (re-matches #"(?s)\s*\$_printer\.printStrippedAttrOrType\(\s*\$_self\s*\)\s*;?\s*" pt) :stripped
+        :else :other))
+
+(defn- enum-from-parser-text
+  "An int enum the table does not hold (an anonymous instantiation, SPIR-V's SPIRV_I32Enum<...> inside its EnumAttr) read
+  back from its EnumAttrInfo parameterParser's text: the C++ class and the cases in the error message's order (a case's
+  string its symbol; the value is the string either way). nil for a bit enum's parser or another text."
+  [^String pt]
+  (when (and pt (str/includes? pt " to be one of: ") (not (str/includes? pt "parseOptionalVerticalBar"))
+             (not (str/includes? pt "parseOptionalComma")))
+    (let [[_ cpp] (re-find #"\"expected \" << \"([^\"]+)\" << \" to be one of: \"" pt)
+          tail (subs pt (+ (.indexOf pt " to be one of: ") 16))
+          cases (vec (for [[_ c] (re-seq #"<< \"([^\"]+)\"" tail) :when (not= c ", ")] c))]
+      (when (and cpp (seq cases))
+        {:kind :int :class-name (subs cpp (+ 2 (.lastIndexOf ^String cpp "::"))) :cpp-namespace (subs cpp 0 (.lastIndexOf ^String cpp "::"))
+         :cases (vec (map-indexed (fn [i c] {:string c :symbol c :value i}) cases))}))))
+
+(defn param-info
+  "A parameter's parse and print kinds: {:field FLD :parser KIND :printer KIND :enum E}."
+  [d prm]
+  (let [k [(:def d) (:name prm)]]
+    (or (.get param-cache k)
+        (let [cpp (or (:storage-type prm) (:cpp-type prm))
+              pt (:parser prm)
+              e (or (when-let [ek (:enum prm)] (enum-by-def ek)) (when (:enum prm) (enum-from-parser-text pt)))
+              parser (cond (nil? pt) :field
+                           (and e (str/includes? pt "symbolize")) :enum-attr-param
+                           (re-matches #"(?s)\s*::mlir::FieldParser<.*>::parse\(\$_parser\)\s*" pt) :field
+                           :else :other)
+              info {:field (field-of cpp (:dialect d)) :parser parser :parser-text pt
+                    :printer (or (custom-printer-kind (:printer prm)) :default) :printer-text (:printer prm) :enum e
+                    :print-field (field-of (:cpp-type prm) (:dialect d))}]
+          (.put param-cache k info)
+          info))))
+
+(defn default-form
+  "A parameter's default value (its C++ expression) as a form: ::absent for an empty one (nullopt, a default-constructed
+  value), ::unknown when the expression is not one of the shapes evaluated."
+  [d prm]
+  (let [dv (some-> (:default-value prm) str/trim)
+        info (param-info d prm)]
+    (cond
+      (nil? dv) ::absent
+      (re-matches #"-?\d+[uUlL]*" dv) (Long/parseLong (str/replace dv #"[uUlL]" ""))
+      (= dv "true") true
+      (= dv "false") false
+      (re-matches #"\"(?:[^\"\\]|\\.)*\"" dv) (subs dv 1 (dec (count dv)))
+      (or (#{"std::nullopt" "::std::nullopt" "{}" "nullptr" "std::nullopt_t()"} dv)
+          (re-matches #"(?s)[\w:<>,\s\*]*\(\s*\)" dv)
+          (re-matches #"(?s)[\w:<>,\s\*]*\{\s*\}" dv)) ::absent
+      (re-matches #"[\w:]+::\w+" dv)
+      (let [e (or (:enum info) (get-in info [:field :enum]))
+            sym (subs dv (+ 2 (.lastIndexOf ^String dv "::")))
+            c (when e (some #(when (or (= sym (:symbol %)) (= sym (str "_" (:symbol %)))) %) (enum-cases e)))]
+        (cond (nil? c) ::unknown
+              (= :bit (:kind e)) (stringify-bits e (case-value c))
+              :else (:string c)))
+      :else ::unknown)))
+
+(defn- default? [d prm v]
+  (let [df (default-form d prm)]
+    (cond (nil? v) true
+          (= df ::absent) (and (vector? v) (empty? v))
+          (= df ::unknown) false
+          :else (= df v))))
+
+(defn parse-param
+  "A parameter's value as the def's parser reads it (its custom parser, an enum's, else FieldParser)."
+  [p d prm]
+  (let [info (param-info d prm)]
+    (case (:parser info)
+      :field (parse-field p (:field info))
+      :enum-attr-param (parse-enum-attr-param p (:enum info) (:parser-text info))
+      (if-let [f (get-in (.get dialects (:dialect d)) [:param-parsers (:def prm)])]
+        (f p prm)
+        (unported! (str "the parser of " (:def d) "'s " (:name prm)))))))
+
+(defn print-param
+  "A parameter's text as the def's printer writes it."
+  ^String [d prm v qualified]
+  (let [info (param-info d prm)]
+    (cond
+      qualified (if (= :type (get-in info [:print-field :f])) (type-text v) (attr-text v))
+      :else
+      (case (:printer info)
+        :print-string (pr/quoted v)
+        :stringify (if-let [e (:enum info)] (enum-attr-param-text e v) (unported! (str "stringify of " (:def d))))
+        :self (if (#{:attr :type :opt-attr} (get-in info [:print-field :f])) (if (= :type (get-in info [:print-field :f])) (type-text v) (attr-text v)) (print-field (:print-field info) v))
+        (:default :stripped) (print-field (:print-field info) v)
+        (if-let [f (get-in (.get dialects (:dialect d)) [:param-printers (:def prm)])]
+          (f v)
+          (unported! (str "the printer of " (:def d) "'s " (:name prm))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; AttrOrTypeFormatGen.cpp's parser, interpreted: the def's format read into its parameters
+
+(defn- present? "The optional group's guard on a parameter: parsed, and true as C++ tests it." [res prm]
+  (let [v (get @res (:name prm) ::none)]
+    (and (not= v ::none) (some? v) (not (false? v)) (not (and (number? v) (zero? (long v)))))))
+
+(defn- literal-kind [^String v]
+  (case v "->" :arrow ":" :colon "," :comma "=" :equal "<" :less ">" :greater "{" :lbrace "}" :rbrace "(" :lparen
+        ")" :rparen "[" :lsquare "]" :rsquare "?" :question "+" :plus "-" :minus "*" :star "..." :ellipsis nil))
+
+(defn- parse-literal!
+  "genLiteralParser: a keyword or punctuation; `optional` its parseOptional form (true when present)."
+  [p ^String v optional]
+  (if (or (= \_ (.charAt v 0)) (fmt-alpha? (.charAt v 0)))
+    (if optional (parse-optional-keyword p v) (parse-keyword p v))
+    (let [k (or (literal-kind v) (throw (ex-info (str "format literal " v) {})))]
+      (if optional (parse-optional-punct p k) (parse-punct p k)))))
+
+(declare parse-elements)
+
+(defn- parse-var! [p d res prm]
+  (let [loc (cur p)
+        ;; a parameter's parser that fails emits its own message first (the format's "failed to parse ..." after it):
+        ;; the first is reported
+        v (parse-param p d prm)]
+    (swap! res assoc (:name prm) v)
+    v))
+
+(defn- parse-params-el! [p d res ps]
+  (let [last-req (last (keep-indexed (fn [i prm] (when-not (:optional prm) i)) ps))
+        last-req (or last-req 0)]
+    (when (seq ps)
+      (parse-var! p d res (first ps))
+      (loop [i 1]
+        (when (< i (count ps))
+          (let [prev (nth ps (dec i))
+                guarded (:optional prev)
+                take-comma (or (not guarded)
+                               (let [v (get @res (:name prev) ::none)] (and (not= v ::none) (not (default? d prev v)))))]
+            (if take-comma
+              (if (<= i last-req)
+                (do (parse-punct p :comma) (parse-var! p d res (nth ps i)) (recur (inc i)))
+                (when (parse-optional-punct p :comma) (parse-var! p d res (nth ps i)) (recur (inc i))))
+              (do (parse-var! p d res (nth ps i)) (recur (inc i))))))))))
+
+(defn- struct-param [el] (if (= :custom (:el el)) (:p (first (:args el))) (:p el)))
+
+(defn- undelimited-array-ref? [d prm]
+  (and (:array-ref prm) (nil? (:parser prm)) (nil? (:printer prm))))
+
+(defn- parse-custom! [p d res el optional]
+  (let [dn (str (:dialect d) "." (:name el))
+        dir (or (.get directives dn) (.get directives (:name el)) (unported! (str "custom<" (:name el) ">")))
+        args (for [a (:args el)]
+               (case (:el a)
+                 :param nil
+                 :ref (get @res (:name (:p a)))
+                 :string (:v a)))
+        r ((:parse dir) p (vec args))]
+    (if (and optional (nil? r))
+      nil
+      (do (doseq [[a v] (map vector (:args el) r) :when (= :param (:el a))]
+            (swap! res assoc (:name (:p a)) v))
+          true))))
+
+(defn- parse-struct! [p d res items]
+  (let [names (mapv struct-param items)
+        seen (atom #{})
+        body (fn [k]
+               (parse-punct p :equal)
+               (let [idx (first (keep-indexed (fn [i prm] (when (and (= k (:name prm)) (not (@seen k))) i)) names))]
+                 (when (nil? idx) (emit-error! p (str "duplicate or unknown struct parameter name: " k) (cur p)))
+                 (swap! seen conj k)
+                 (let [el (nth items idx)
+                       brackets (and (= :param (:el el)) (undelimited-array-ref? d (:p el)) (not= idx (dec (count items))))]
+                   (when brackets (parse-punct p :lsquare))
+                   (if (= :param (:el el)) (parse-var! p d res (:p el)) (parse-custom! p d res el false))
+                   (when brackets (parse-punct p :rsquare)))))
+        key! (fn [] (let [loc (cur p)]
+                      (or (parse-optional-keyword p) (emit-error! p "expected valid keyword" loc))))
+        n-opt (count (filter :optional names))]
+    (cond
+      (zero? n-opt)
+      (dotimes [i (count items)]
+        (body (key!))
+        (when (not= i (dec (count items))) (parse-punct p :comma)))
+      (= n-opt (count items))
+      (when-let [k (parse-optional-keyword p)]
+        (body k)
+        (loop [] (when (parse-optional-punct p :comma) (body (key!)) (recur))))
+      :else
+      (do (loop [] (body (key!)) (when (parse-optional-punct p :comma) (recur)))
+          (doseq [prm names :when (and (not (:optional prm)) (not (@seen (:name prm))))]
+            (emit-error! p (str "struct is missing required parameter: " (:name prm)) (cur p)))))))
+
+(defn- parse-element! [p d res el]
+  (case (:el el)
+    :literal (parse-literal! p (:v el) false)
+    :ws nil
+    :param (parse-var! p d res (:p el))
+    :params (parse-params-el! p d res (:ps el))
+    :struct (parse-struct! p d res (:items el))
+    :custom (parse-custom! p d res el false)
+    :optional
+    (let [then (subvec (vec (:then el)) (:then-start el))
+          else (subvec (vec (:else el)) (:else-start el))
+          first-el (first then)
+          taken (case (:el first-el)
+                  :literal (parse-literal! p (:v first-el) true)
+                  :param (do (parse-var! p d res (:p first-el)) (present? res (:p first-el)))
+                  :params (do (parse-params-el! p d res (:ps first-el)) (some #(present? res %) (:ps first-el)))
+                  :custom (parse-custom! p d res first-el true)
+                  (throw (ex-info (str "optional group starting with " (:el first-el)) {})))]
+      (if taken (parse-elements p d res (rest then)) (parse-elements p d res else)))))
+
+(defn parse-elements [p d res els] (doseq [el els] (parse-element! p d res el)))
+
+(defn register-verify!
+  "A def's C++ verify (genVerifyDecl): (f PARAMS) -> nil or its message, PARAMS the form's map (an optional parameter at its
+  default absent). The generated parse's getChecked reports the message at odsLoc, the body's start."
+  [dialect kind mnemonic f]
+  (.put dialects dialect (assoc-in (or (.get dialects dialect) {}) [:verify [kind mnemonic]] f)) mnemonic)
+
+(defn parse-def
+  "The def's generated parse(parser[, type]) from its format: its parameters as the form's map (and the self type), then
+  getChecked: the def's registered C++ verify (register-verify!)."
+  [p d type]
+  (let [res (atom {})
+        loc (cur p)
+        self (some #(when (:self-type %) %) (:parameters d))]
+    (when self
+      (if type
+        (swap! res assoc (:name self) type)
+        (when-not (:optional self) (emit-error! p "expected a trailing type" loc))))
+    (parse-elements p d res (format-of d))
+    (let [m (reduce (fn [m prm]
+                      (let [v (get @res (:name prm) ::none)]
+                        (if (or (:self-type prm) (= v ::none) (nil? v) (and (:optional prm) (default? d prm v)))
+                          m
+                          (assoc m (keyword (:name prm)) v))))
+                    {} (:parameters d))]
+      (when-let [v (get-in (.get dialects (:dialect d)) [:verify [(:kind d) (:mnemonic d)]])]
+        (when-let [msg (v m)] (emit-error! p msg loc)))
+      (if (and self type)
+        (list (if (= :attr (:kind d)) 'dialect-attr 'dialect-type) (:dialect d) (:mnemonic d) m type)
+        (list (if (= :attr (:kind d)) 'dialect-attr 'dialect-type) (:dialect d) (:mnemonic d) m)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; AttrOrTypeFormatGen.cpp's printer, interpreted
+
+(defn should-emit-space-before? "FormatGen.cpp's shouldEmitSpaceBefore." [^String v last-punct]
+  (cond (and (not= 1 (count v)) (not= v "->")) true
+        last-punct (not (str/includes? ">)}]," (subs v 0 1)))
+        :else (not (str/includes? "<>(){}[]," (subs v 0 1)))))
+
+(defn- printed? "genPrintGuard: an optional parameter is printed when present and not its default." [d prm params]
+  (if-not (:optional prm)
+    true
+    (let [k (keyword (:name prm))]
+      (and (contains? params k) (not (default? d prm (get params k)))))))
+
+;; The flags (shouldEmitSpace, lastWasPunctuation) are the generator's: they follow the format's elements as the C++ was
+;; generated (both branches of an optional group, a guarded parameter's update whether it prints or not); `run` says
+;; whether the generated code at that place runs for this value.
+
+(declare print-elements)
+
+(defn- print-var [^StringBuilder sb d params prm qualified flags run]
+  (let [run (and run (printed? d prm params))
+        [sp lp] @flags]
+    (when (and run (or sp (not lp))) (.append sb " "))
+    (reset! flags [true false])
+    (when run
+      (let [k (keyword (:name prm))]
+        (when-not (contains? params k) (throw (ex-info (str "repr/mlir attrs: " (:def d) " without its parameter " (:name prm)) {:params params})))
+        (.append sb (print-param d prm (get params k) qualified))))))
+
+(defn- print-custom [^StringBuilder sb d params el flags run]
+  (let [[sp lp] @flags]
+    (when (and run (or sp (not lp))) (.append sb " "))
+    (reset! flags [true false])
+    (when run
+      (let [dir (or (.get directives (str (:dialect d) "." (:name el))) (.get directives (:name el)) (unported! (str "custom<" (:name el) ">")))
+            vals (for [a (:args el)]
+                   (case (:el a) (:param :ref) (get params (keyword (:name (:p a)))) :string (:v a)))]
+        ((:print dir) sb (vec vals))))))
+
+(defn- print-comma-separated [^StringBuilder sb d params items flags run extra extra-post]
+  (let [[sp lp] @flags
+        prms (map struct-param items)]
+    (when (and run (or sp (not lp))
+               (or (not (every? :optional prms)) (some #(printed? d % params) prms)))
+      (.append sb " "))
+    (let [first-printed (atom true)]
+      (doseq [[i el] (map-indexed vector items)]
+        (let [prm (struct-param el)
+              r (and run (printed? d prm params))]
+          (when r
+            (when-not @first-printed (.append sb ", "))
+            (reset! first-printed false)
+            (extra i el))
+          (reset! flags [false true])
+          (if (= :param (:el el))
+            (print-var sb d params (:p el) (:qualified el) flags r)
+            (print-custom sb d params el flags r))
+          (when r (extra-post i el)))))))
+
+(defn- print-element [^StringBuilder sb d params el flags run]
+  (case (:el el)
+    :literal (let [v ^String (:v el) [sp lp] @flags]
+               (when run
+                 (when (and sp (should-emit-space-before? v lp)) (.append sb " "))
+                 (.append sb v))
+               (reset! flags [(or (not= 1 (count v)) (not (str/includes? "<({[" (subs v 0 1))))
+                              (and (not= \_ (.charAt v 0)) (not (fmt-alpha? (.charAt v 0))))]))
+    :ws (do (when run
+              (cond (= "\\n" (:v el)) (.append sb "\n")
+                    (seq (:v el)) (.append sb ^String (:v el))))
+            (when (empty? (:v el)) (swap! flags assoc 1 true))
+            (swap! flags assoc 0 false))
+    :param (print-var sb d params (:p el) (:qualified el) flags run)
+    :params (print-comma-separated sb d params (mapv (fn [prm] {:el :param :p prm}) (:ps el)) flags run (fn [_ _]) (fn [_ _]))
+    :struct (let [items (:items el) n (count items)]
+              (print-comma-separated sb d params items flags run
+                                     (fn [i e] (.append sb (str (:name (struct-param e)) " = "))
+                                       (when (and (= :param (:el e)) (undelimited-array-ref? d (:p e)) (< (inc i) n)) (.append sb "[")))
+                                     (fn [i e] (when (and (= :param (:el e)) (undelimited-array-ref? d (:p e)) (< (inc i) n)) (.append sb "]")))))
+    :custom (print-custom sb d params el flags run)
+    :optional
+    (let [anchor (:anchor el)
+          prms (case (:el anchor)
+                 :param [(:p anchor)]
+                 :params (:ps anchor)
+                 :struct (filter :optional (map struct-param (:items anchor)))
+                 :custom (filter :optional (keep #(when (= :param (:el %)) (:p %)) (:args anchor))))
+          on (boolean (some #(printed? d % params) prms))
+          on (if (:inverted el) (not on) on)
+          saved @flags]
+      (print-elements sb d params (:then el) flags (and run on))
+      (reset! flags saved)
+      (print-elements sb d params (:else el) flags (and run (not on))))))
+
+(defn print-elements [sb d params els flags run] (doseq [el els] (print-element sb d params el flags run)))
+
+(defn print-def-body
+  "The generated printer's text of a def's form: with `mnemonic`, the dialect's dispatch (the mnemonic, a space when the
+  format needs one, the body); without, the def's print (printStrippedAttrOrType's)."
+  ^String [d mnemonic params]
+  (let [d (with-empty-format d)
+        sb (StringBuilder.)
+        hook (.get dialects (:dialect d))
+        custom (get-in hook [:defs [(:kind d) (:mnemonic d)] :print])]
+    (when mnemonic (.append sb ^String mnemonic))
+    (cond
+      custom (.append sb ^String (custom (list (if (= :attr (:kind d)) 'dialect-attr 'dialect-type) (:dialect d) (:mnemonic d) params)))
+      (:assembly-format d)
+      (do (when (and mnemonic (needs-leading-space? d)) (.append sb " "))
+          (print-elements sb d params (format-of d) (atom [false true]) true))
+      (:has-custom-assembly-format d) (unported! (str "the C++ printer of " (:def d)))
+      :else nil)
+    (.toString sb)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; ExtensibleDialect's dynamic attributes and types (mlir/lib/IR/ExtensibleDialect.cpp): defined in C++ at run time, their
+;; parameters a list of attributes; registered by a port with register-dynamic!, read to {:params [A ...]} ({} for none)
+
+(def ^:private ^java.util.concurrent.ConcurrentHashMap dynamic-defs (java.util.concurrent.ConcurrentHashMap.))
+
+(defn register-dynamic!
+  "DynamicAttrDefinition::get / DynamicTypeDefinition::get of DIALECT's NAME (`kind` :attr or :type): {:verify (fn [params]
+  -> nil or the verifier's message) :parse (fn [p] -> params) :print (fn [params] -> the text after the name)}, :parse and
+  :print by default typeOrAttrParser and typeOrAttrPrinter."
+  [dialect kind nm m]
+  (.put dynamic-defs [dialect kind nm] m) nm)
+
+(defn dynamic-def [dialect kind nm] (.get dynamic-defs [dialect kind nm]))
+
+(defn parse-dynamic-params
+  "ExtensibleDialect.cpp's typeOrAttrParser: `(<>)?` or `<attr (, attr)*>`."
+  [p]
+  (if (or (not (parse-optional-punct p :less)) (parse-optional-punct p :greater))
+    []
+    (loop [v [(parse-attribute p)]]
+      (if (parse-optional-punct p :greater)
+        v
+        (do (parse-punct p :comma) (recur (conj v (parse-attribute p))))))))
+
+(defn dynamic-params-text "ExtensibleDialect.cpp's typeOrAttrPrinter: nothing for none, else `<a, b>`." ^String [params]
+  (if (empty? params) "" (str "<" (str/join ", " (map #(attr-text %) params)) ">")))
+
+(defn parse-dynamic
+  "ExtensibleDialect::parseOptionalDynamicAttr/Type after the name: DynamicAttr::parse (the definition's parser, then
+  getChecked: the verifier's message at the parser's name location `loc`)."
+  [p dialect kind nm loc]
+  (let [df (dynamic-def dialect kind nm)
+        params ((or (:parse df) parse-dynamic-params) p)]
+    (when-let [msg (when-let [v (:verify df)] (v params))] (emit-error! p msg loc))
+    (list (if (= kind :attr) 'dialect-attr 'dialect-type) dialect nm (if (seq params) {:params params} {}))))
+
+(defn dynamic-text
+  "DynamicAttr::print / DynamicType::print: the name, then the definition's printer; nil when NAME is no dynamic definition."
+  [dialect kind nm m]
+  (when-let [df (dynamic-def dialect kind nm)]
+    (str nm ((or (:print df) dynamic-params-text) (vec (:params m))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the dialects' dispatch (AttrOrTypeDefGen.cpp's generatedAttributeParser/Printer and the default dialect hooks)
+
+(defn generated-parse
+  "generatedAttributeParser/generatedTypeParser: KeywordSwitch on the mnemonic, the def's parse (or get); nil (with the
+  mnemonic read) when no def has it."
+  [p dialect kind type]
+  (let [loc (cur p)
+        kw (when (l/keyword-like? p) (l/spelling p))]
+    (if (nil? kw)
+      [::no-keyword nil]
+      (let [df (with-empty-format (def-of dialect kind kw))]
+        (if (nil? df)
+          (do (l/consume! p) [::unknown kw])
+          (do (l/consume! p)
+              [::ok (let [custom (get-in (.get dialects dialect) [:defs [kind kw] :parse])]
+                      (cond custom (custom p type)
+                            (:assembly-format df) (parse-def p df type)
+                            (:has-custom-assembly-format df) (unported! (str "the C++ parser of " (:def df)))
+                            :else (list (if (= kind :attr) 'dialect-attr 'dialect-type) dialect kw {})))]))))))
+
+(defn- extensible? "The dialect is extensible (its dynamic attributes and types are C++'s, at run time)." [d]
+  (boolean (some #{:is-extensible} (:flags (get (:dialects (ix)) d)))))
+
+(defn default-parse-attribute
+  "The dialect's generated parseAttribute (useDefaultAttributePrinterParser)."
+  [dialect]
+  (fn [p type]
+    (let [loc (cur p)
+          [st v] (generated-parse p dialect :attr type)]
+      (case st
+        ::ok v
+        ::unknown (cond
+                    ;; AttrOrTypeDefGen.cpp's dispatch of an extensible dialect: parseOptionalDynamicAttr
+                    (dynamic-def dialect :attr v) (parse-dynamic p dialect :attr v loc)
+                    (and (extensible? dialect) (not (:dynamic-ported (.get dialects dialect))))
+                    (unported! (str "a dynamic attribute of " dialect ": " v))
+                    :else (emit-error! p (str "unknown attribute `" v "` in dialect `" dialect "`") loc))
+        ;; KeywordSwitch's parseKeywordOrCompletion: OpImplementation.h's parseKeyword
+        ::no-keyword (emit-error! p "expected valid keyword" loc)))))
+
+(defn default-parse-type
+  "The dialect's generated parseType (useDefaultTypePrinterParser)."
+  [dialect]
+  (fn [p]
+    (let [loc (cur p)
+          [st v] (generated-parse p dialect :type nil)]
+      (case st
+        ::ok v
+        ::unknown (cond
+                    (dynamic-def dialect :type v) (parse-dynamic p dialect :type v loc)
+                    (and (extensible? dialect) (not (:dynamic-ported (.get dialects dialect))))
+                    (unported! (str "a dynamic type of " dialect ": " v))
+                    :else (emit-error! p (str "unknown  type `" v "` in dialect `" dialect "`") loc))
+        ::no-keyword (emit-error! p "expected valid keyword" loc)))))
+
+(defn register-defaults!
+  "Every dialect of the table whose attributes (types) use the generated parser and printer, registered: one that asks for
+  them (useDefaultAttributePrinterParser, useDefaultTypePrinterParser) and has definitions of that kind (AttrOrTypeDefGen.cpp's
+  emitDefs emits the dispatch only then; else the dialect's parser is C++, a hand port's)."
+  []
+  (let [kinds (set (for [df (:attrs-types (ods))] [(:dialect df) (:kind df)]))]
+    (doseq [d (vals (:dialects (ix)))]
+      (let [flags (set (:flags d))
+            m (cond-> {}
+                (and (flags :use-default-attribute-printer-parser) (kinds [(:name d) :attr]))
+                (assoc :parse-attribute (default-parse-attribute (:name d)))
+                (and (flags :use-default-type-printer-parser) (kinds [(:name d) :type]))
+                (assoc :parse-type (default-parse-type (:name d))))]
+        (when (seq m) (register-dialect! (:name d) m))))))
+
+(defn register-def!
+  "A def's hand-ported parse (fn [p type]) / print (fn [form] -> its body after the mnemonic) for a C++ custom format (asm's
+  entries for the def, made by register-asm!, call it through parse-stripped and print-stripped)."
+  [dialect kind mnemonic m]
+  (.put dialects dialect (assoc-in (or (.get dialects dialect) {}) [:defs [kind mnemonic]] m)))
+
+(defn register-asm!
+  "The two heads' printer (register-form-printer!) and every def with a mnemonic by its mnemonic and by its C++ class
+  (short when no other def has it, and qualified), for the op formats' parseCustomAttributeWithFallback and stripped print,
+  with arbace.repr.mlir.asm."
+  []
+  (asm/register-form-printer! 'dialect-attr dialect-symbol-text)
+  (asm/register-form-printer! 'dialect-type dialect-symbol-text)
+  (let [defs (filter #(and (:mnemonic %) (:cpp-class %) (:dialect %)) (:attrs-types (ods)))
+        shorts (frequencies (map :cpp-class defs))]
+    (doseq [df defs]
+      (let [attr (= :attr (:kind df))
+            ns (get (:dialect-ns (ix)) (:dialect df))
+            q (str (when (seq ns) (str ns "::")) (:cpp-class df))
+            m (if attr
+                {:parse (fn [p type] (parse-stripped p df type)) :print-stripped (fn [form] (print-stripped df form)) :cpp-class q}
+                {:parse (fn [p] (parse-stripped p df nil)) :print-stripped (fn [form] (print-stripped df form)) :cpp-class q})]
+        (if attr (asm/register-attr-def! (:dialect df) (:mnemonic df) m) (asm/register-type-def! (:dialect df) (:mnemonic df) m))
+        (doseq [c (cond-> [q (str "::" q)] (= 1 (shorts (:cpp-class df))) (conj (:cpp-class df)))]
+          (if attr (asm/register-attr-class! c m) (asm/register-type-class! c m)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the stripped forms of the op formats: an EnumAttrInfo attribute (OpFormatGen.cpp's genEnumAttrParser/Printer), a
+;; dialect attribute or type without its prefix (parseCustomAttributeWithFallback)
+
+(defn enum-by-attr-def
+  "The enum of an EnumAttrInfo attribute constraint's def (an op's argument), nil when it names none."
+  [k]
+  (or (enum-by-def k)
+      (some (fn [e] (when (= k (:def e)) e)) (:enums (ods)))))
+
+(defn parse-op-enum-attr
+  "OpFormatGen's genEnumAttrParser: a keyword among the cases that can be keywords, else a string attribute; the case's
+  value as the IntegerAttr EnumAttrInfo builds, `(int V iW)` (W the enum's bitwidth). `attr-name` the op's attribute."
+  [p e attr-name]
+  (let [cases (enum-cases e)
+        kws (filter #(keyword-string? (:string %)) cases)
+        loc (cur p)
+        s (or (some (fn [c] (when (and (l/keyword-like? p) (= (:string c) (l/spelling p))) (l/consume! p) (:string c))) kws)
+              (let [a (when (l/is? p :string) (parse-attribute p))]
+                (when (string? a) a)))
+        one-of (str "[" (str/join ", " (map :string cases)) "]")]
+    (when (nil? s)
+      (emit-error! p (str "expected string or keyword containing one of the following enum values for attribute '" attr-name "' " one-of) loc))
+    (let [v (if (= :bit (:kind e)) (symbolize-bits e s) (some-> (symbolize-int e s) case-value))]
+      (when (nil? v) (emit-error! p (str "invalid " attr-name " attribute specification: " (pr/quoted s)) loc))
+      (list 'int (long v) (symbol (str "i" (or (:bitwidth e) 32)))))))
+
+(defn print-op-enum-attr
+  "OpFormatGen's genEnumAttrPrinter: the stringified case, quoted when it cannot be a keyword."
+  ^String [e a]
+  (let [v (long (second a))
+        cases (enum-cases e)
+        s (if (= :bit (:kind e)) (bits-text e (stringify-bits e v)) (:string (some #(when (= v (case-value %)) %) cases)))
+        non-kw (fn [c] (or (not (keyword-string? (:string c)))
+                           (and (= :bit (:kind e)) (let [cv (case-value c)] (or (neg? cv) (not (single-bit? cv)))))))]
+    (if (some non-kw cases)
+      (let [c (some #(when (= v (case-value %)) %) cases)]
+        (if (and c (not (non-kw c))) s (pr/quoted s)))
+      s)))
+
+;; the dialects of the table with the generated parsers, registered at load (the hand ports, loaded after, override)
+(register-defaults!)
+(register-asm!)

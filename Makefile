@@ -577,6 +577,17 @@ mlir-lex-record: ## the lexical level's rows recorded into test/mlir/lex-results
 .PHONY: mlir-asm-test
 mlir-asm-test: ## the custom syntax API's unit cases: a toy dialect read, judged and printed, the errors' messages and the negative controls (bin/repr-mlir asm-test)
 	bin/repr-mlir asm-test
+
+## MLIR's dialect attributes and types (ML4, doc/mlir/ATTRS.md; bin/repr-mlir attrs)
+.PHONY: mlir-attrs mlir-attrs-record
+mlir-attrs: ## every dialect attribute and type of the core tier read by the dialects' parsers, printed and read again, against test/mlir/attrs-results.edn, with the controls of test/mlir/controls-attrs.edn (bin/repr-mlir attrs)
+	bin/repr-mlir attrs
+mlir-attrs-record: ## the attribute and type level recorded into test/mlir/attrs-results.edn (bin/repr-mlir attrs --record)
+	bin/repr-mlir attrs --record
+
+.PHONY: mlir-format-test
+mlir-format-test: ## the declarative op format engine's unit cases: canonical prints against the tests' CHECK lines, custom and generic texts to the same forms, MLIR's messages, and the negative controls of test/mlir/controls-format.edn (bin/repr-mlir format-test)
+	bin/repr-mlir format-test
 .PHONY: mlir-ops-test
 mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
 	bin/repr-mlir ops-test
