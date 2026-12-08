@@ -773,6 +773,17 @@ mlir-eval-record: ## mliri's rows recorded into test/mlir/eval-results.edn and t
 	bin/repr-mlir eval --record
 mlir-eval-build: ## mliri's light driver built by TamaGo's go into .tmp/mliri/mliridriver, unless current (bin/repr-mlir eval build)
 	bin/repr-mlir eval build
+.PHONY: mlir-eval-aot mlir-eval-aot-essential mlir-eval-aot-record mlir-m2g-check mlir-m2g-gen
+mlir-eval-aot: ## ML10, m2g: the eval programs compiled to Go (each module's regions written, every other op its case from mliri's generated table) and built by TamaGo's go, each run judged by its CHECK lines and held equal to eval's, against test/mlir/eval-aot-results.edn, the classes and the controls (doc/mlir/MLIRI.md §9; bin/repr-mlir eval --aot)
+	bin/repr-mlir eval --aot
+mlir-eval-aot-essential: ## m2g's essential subset, test/mlir/eval-aot-essential.txt (bin/repr-mlir eval --aot --essential)
+	bin/repr-mlir eval --aot --essential
+mlir-eval-aot-record: ## m2g's rows recorded into test/mlir/eval-aot-results.edn (bin/repr-mlir eval --aot --record)
+	bin/repr-mlir eval --aot --record
+mlir-m2g-check: ## m2g's case table go/arbace/mliri/m2gcases.ae made again from mliri's sources and compared, with its negative controls (bin/repr-mlir eval m2g check)
+	bin/repr-mlir eval m2g check
+mlir-m2g-gen: ## m2g's case table made from mliri's sources and written into go/arbace/mliri/m2gcases.ae (bin/repr-mlir eval m2g gen)
+	bin/repr-mlir eval m2g gen
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)
