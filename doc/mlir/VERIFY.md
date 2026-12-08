@@ -234,6 +234,32 @@ at `630fa8294`); the check keeps 633-M12 for an attribute written in a structure
 move there, and `preds test` holds. The classes: 756 not-ported, 693 left-to-passes, 178 op-verifier, 144 ods-refused, 13
 custom-not-ported, 10 ods-invariants, 3 reader-diverges, 2 verifier-self-test; the 268 as above.
 
+### At M2 with E1e's hand verifiers: on `mlir2-1208` 94eed29a9 (E1e and Q2, merged at `d1530cb47`)
+
+E1e ports the 160 core ops' `verify()`, `verifyRegions()` and `verifySymbolUses()` (`:verify`, `:verify-regions`,
+`:verify-symbol-uses` registrations); the verifier runs them in MLIR's places (DECISION 633-M13, `1081c4d90`). Recorded at `f5bcb2586`,
+the plain run on it:
+
+| | before (D4's merge, `f2eb33647`) | with E1e's verifiers |
+|---|---|---|
+| expects: pass / fail / refused / custom / left | 928 / 949 / 144 / 9 / 693 | 1,743 / 150 / 144 / 9 / 677 |
+| the verifier's diagnostics: sections (resolution, verification, container); all matched | 738 (74, 662, 2); 481 | 1,370 (74, 1,294, 2); 1,296 |
+| no diagnostic where some is expected | 1,526 | 894 |
+| the sections whose expected diagnostics all are structural; pass | 185; 185 | 185; 185 |
+| valid: pass / fail / custom (pass with a refusal) | 4,703 / 0 / 4 (514) | 4,703 / 0 / 4 (514) |
+| wall, peak RSS (both corpora, one process, the host shared) | 341 s, 2.21 GB | 427 s, 2.54 GB (record); 419 s, 2.48 GB (plain: ok, the 9 controls failing) |
+
+815 expects sections pass that did not (626 of `:not-ported`, 172 of `:op-verifier`, 15 `:left`, 1 `:ods-invariants`, 1
+`:refused`); none passes less, and valid has no failure: 0 false positives over 4,703 sections. The classes: 677 left-to-passes,
+144 ods-refused, 132 not-ported, 13 custom-not-ported, 9 ods-invariants, 4 op-verifier, 3 reader-diverges, 2 verifier-self-test.
+The 268: 227 pass, 25 `:refused`, 9 `:ods-invariants`, 7 `:not-ported`. The four `:op-verifier`: `Dialect/Func/invalid.mlir#2`
+and `IR/diagnostic-handler-verify-regex.mlir#2` (FuncOp::verifyRegions emits at the return, `returnOp->emitOpError`,
+FuncOps.cpp:304; a port returns its message alone, so the verifier gives it at the func: the port's API needs the op it
+emits at), `Dialect/Vector/invalid.mlir#24`, `#25` (`failed to infer returned types`, InferTypeOpInterface's verification).
+The 132 `:not-ported`: 83 with no diagnostic (37 of `IR/invalid-builtin-attributes.mlir`, 12 of
+`IR/invalid-builtin-types.mlir`: the builtin attributes' and types' verifiers, F's), 49 another diagnostic first. K's check holds
+its record there; the preds cases re-recorded (`b2b6d21a5`: 12 leaves, the read re-record at E1e).
+
 K's check on the merged tree (re-recorded at `3cb1dbbb9`; 88 s, 1.57 GB): A 236 match, 67 refused, 15 unread, 2 wrong-line;
 false positives 0; its control failing; against the head's record the move of `37106678e` again (C/none 1,441 → 1,439, N/clean
 58 → 60: `IR/diagnostic-handler-verify-regex.mlir#0`, `#1` under diag's matcher). K's preds picker (`find-cases`) takes a value
@@ -355,6 +381,16 @@ the reader's `:mlir/attr-dict`; K's `written-dict` takes all of a structured op'
 keeps the dictionary's place; a generic op's stays at its name. `Dialect/Linalg/invalid.mlir#71`, `#72`. Alternative considered:
 narrowing K's `written-dict` for parseDstStyleOp's ops (the dictionary's own names are still not in the forms).
 
+**DECISION 633-M13 (the ports' verifiers in MLIR's places).** The verifier runs E1e's registrations where OperationVerifier
+does: an op's `:verify` at its entry after the traits (`run-port`, as before), its `:verify-regions` at its exit after the region
+traits (the generated verifyRegionInvariants: verifyRegionTraits, then verifyRegions()), and the symbol users'
+`:verify-symbol-uses` at the end of the SymbolTable trait's check of their table (detail::verifySymbolTable, SymbolTable.cpp:507-524,
+walkSymbolTable's worklist, a nested table not entered; the temporary module of the parse included), all with
+`asm/*verify-forms*` bound to the section's forms (E1e's verify-util asks of the IR around the op through it).
+`asm/verify-failure`, the canonical print's, runs the symbol uses after every op instead; the verifier keeps MLIR's order, the
+first error being what a section expects. SymbolUserAttrInterface's uses are not ported. Alternative considered: calling
+`asm/verify-failure` once per section (its order differs, and it gives a message without a place).
+
 **DECISION 633-M7 (the classes).** A non-pass is classed by the stage that emitted the section's first diagnostic and the
 first expected diagnostic left unproduced (the reason `STAGE: MESSAGE (at L:C) / not produced: TEXT`): `:reader-diverges` the
 reader's errors that are not MLIR's (D's, F's: reported on the board), `:ods-invariants` an ODS invariant's message left (K's
@@ -373,22 +409,20 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
 
 ## What is left
 
-- K's refusals (144 sections of `:ods-refused` at ec0f2933c): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
+- K's refusals (144 sections of `:ods-refused`): the predicates of the dialects outside K's tier (`:out-of-tier`: nvvm, test,
   transform, gpu, xevm, rocdl), K's to extend (633-K10); the predicates' helpers that emit their own errors
   (`Dialect/Bufferization/invalid.mlir#18`-`#23`: `verifyCompatibleBufferType`'s `shapes do not match`, BufferizationDialect.cpp:42-60).
-- A type's generated verifier (`IR/test-verifiers-type.mlir#6`, `#9`, `#12`, F's) and an interface's verifier with ODS's words
-  (`Dialect/Linalg/invalid.mlir#24`, IndexingMapOpInterface.cpp:39).
-- The dialects' own `verify()`s and `verifyRegions()`s (178 sections of `:op-verifier`): the ports' registrations. The verifier
-  runs a port's `:verify` at the op's entry (`run-port`); E1e (`mlir2-1208` 9862acad8, not merged here) ports 160 of the 160 core
-  ops' and asks (board, 13:48:46Z) for `:verify` with `asm/*verify-forms*` bound to the section's forms, `:verify-regions` at the
-  op's exit after its regions' ops, and `:verify-symbol-uses` after the module's ops: the next step, with the record re-recorded
-  after it.
+- The builtin attributes' and types' verifiers and a type's generated verifier (most of the 132 `:not-ported`:
+  `IR/invalid-builtin-attributes.mlir`, `IR/invalid-builtin-types.mlir`, `Dialect/LLVMIR/types-invalid.mlir`;
+  `IR/test-verifiers-type.mlir#6`, `#9`, `#12`; F's).
+- The ports' messages emitted at another op (E1e's API returns the message alone: `Dialect/Func/invalid.mlir#2`,
+  `IR/diagnostic-handler-verify-regex.mlir#2`), InferTypeOpInterface's `failed to infer returned types`
+  (`Dialect/Vector/invalid.mlir#24`, `#25`), SymbolUserAttrInterface's symbol uses.
 - 633-M12 against D4's `verify-inherent-attrs` (board, 13:08:38Z: "take :at from the result as it is"): the two agree on a
   declarative op's dictionary and on a structured op's attribute read after its dictionary; for an attribute written in a
   structured op's first dictionary MLIR reports at attrsLoc (LinalgOps.cpp:326), where 633-M12 puts it and K's puts the op.
-- The reader's divergences (3 `:reader-diverges` after D3, the Linalg port's second diagnostic): `Dialect/Linalg/elementwise/invalid.mlir#4`,
+- The reader's divergences (3 `:reader-diverges`, the Linalg port's second diagnostic): `Dialect/Linalg/elementwise/invalid.mlir#4`,
   `#5` (`custom op 'linalg.elementwise' unable to parse elemwise op` after the region's error: `:mlir/more`) and
   `Dialect/Linalg/invalid.mlir#181` (the warning at an unknown place before `Cannot build binary Linalg operation`).
 - The asm result names in `block with no terminator, has OP` (DECISION 633-M5).
-- The custom ops the reader has no port of (13 sections `:custom` after D4); a pass or translation section's diagnostics (693
-  `:left` at 5ef230404, ML7).
+- The custom ops the reader has no port of (13 sections `:custom`); a pass or translation section's diagnostics (677 `:left`, ML7).
