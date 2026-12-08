@@ -1,0 +1,140 @@
+(ns arbace.mlir.llvm.ptr
+  "The Ptr dialect's translation to LLVM IR (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other dialects\"): a port at
+  llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/Ptr/PtrToLLVMIRTranslation.cpp: ptr.constant, ptr_add, ptr_diff, load, store,
+  type_offset, gather, masked_load, masked_store and scatter through IRBuilder<TargetFolder>; its amendOperation accepts every
+  attribute. The type !ptr.ptr is TypeToLLVM's (arbace.mlir.llvm/ltype)."
+  (:require [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
+            [arbace.mlir.llvm.intrinsics :as intr]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private orderings
+  "translateAtomicOrdering of ptr::AtomicOrdering (mlir/include/mlir/Dialect/Ptr/IR/PtrEnums.td)."
+  {0 nil 1 :unordered 2 :monotonic 3 :acquire 4 :release 5 :acq_rel 6 :seq_cst})
+
+(defn- alignment
+  "The optional alignment property: its value, nil when absent (MaybeAlign(0))."
+  [f]
+  (let [a (l/resolve-alias (l/attr f :alignment))
+        a (if (vector? a) (first a) a)]
+    (when (some? a) (let [n (long (l/int-value a))] (when (pos? n) n)))))
+
+(defn- mem-md
+  "The load's and store's metadata: nontemporal (!{i32 1}), invariant.load and invariant.group (empty nodes)."
+  [f load?]
+  (cond-> []
+    (l/flag? f :nontemporal) (conj ["!nontemporal" (l/md-tuple [(l/md-const (ir/c-int 'i32 1))])])
+    (and load? (l/flag? f :invariant)) (conj ["!invariant.load" (l/md-tuple [])])
+    (l/flag? f :invariantGroup) (conj ["!invariant.group" (l/md-tuple [])])))
+
+(defn- mem-opts
+  "CreateAlignedLoad/Store (an absent alignment the type's ABI alignment), setAtomic, setSyncScopeID."
+  [f t]
+  (let [ord (long (l/int-value (or (l/attr f :ordering) 0)))
+        ss (l/attr f :syncscope)]
+    (when-not (contains? orderings ord) (fail (str "a ptr atomic ordering " ord)))
+    (vec (concat (when-let [o (orderings ord)] [:atomic o])
+                 (when (l/flag? f :volatile_) [:volatile true])
+                 (when (and (string? ss) (not= "" ss)) [:syncscope ss])
+                 [:align (or (alignment f) (ir/abi-align t))]))))
+
+(defn- address-type
+  "DataLayout::getAddressType: the integer of the address (index) size, a vector of them for a vector of pointers."
+  [t]
+  (if (ir/vec-type? t)
+    (list (first t) (second t) (ir/index-type (ir/elem-type t)))
+    (ir/index-type t)))
+
+(defn- int-cast!
+  "IRBuilder's CreateIntCast, signed: the same type itself, else sext or trunc (CastInst::getCastOpcode)."
+  [v rt]
+  (let [w0 (long (ir/int-width (ir/scalar-type (:t v)))) w1 (long (ir/int-width (ir/scalar-type rt)))]
+    (cond (= (:t v) rt) v
+          (< w0 w1) (l/cast! 'sext v rt)
+          (> w0 w1) (l/cast! 'trunc v rt)
+          :else (l/cast! 'bitcast v rt))))
+
+(defn- gep!
+  "IRBuilder<TargetFolder>'s CreateGEP(i8 or the element type, base, {index}, flags)."
+  [et base idx flags rt]
+  (or (when (and (ir/constant? base) (ir/constant? idx) (not (ir/scalable? et)))
+        (ir/fold-gep et base [idx] flags rt))
+      (l/emit! {:t rt :form (fn [w] (apply list 'getelementptr (concat flags [et (l/tv w base) (l/tv w idx)])))})))
+
+(defn- constant-value
+  "translateConstantOp: #ptr.null a null pointer, #ptr.address<N> N zero-extended or truncated to the address space's pointer
+  size and cast by CreateIntToPtr."
+  [f rt]
+  (when-not (ir/ptr-type? rt) (fail "ptr.constant: expected a valid pointer type"))
+  (let [v (l/resolve-alias (l/attr f :value))
+        kind (when (and (seq? v) (= 'dialect-attr (first v)) (= "ptr" (second v))) (nth v 2))]
+    (case kind
+      "null" (ir/c-null rt)
+      "address" (let [n (l/int-value (:value (nth v 3)))
+                      bits (ir/size-in-bits rt)]
+                  ;; the attribute's APInt width is not in the form: a negative value's zero extension is unknown
+                  (when (neg? (.signum (biginteger n))) (refuse "a negative #ptr.address"))
+                  (when (>= (.bitLength (biginteger n)) bits) (refuse "a #ptr.address truncated to the pointer size"))
+                  (l/cast! 'inttoptr (ir/c-int (symbol (str "i" bits)) n) rt))
+      (fail (str "ptr.constant: unsupported constant attribute " (pr-str v))))))
+
+(def ^:private gep-flags
+  "PtrAddFlags: none, nusw, nuw, inbounds (GEPNoWrapFlags::inBounds implies nusw, printed inbounds)."
+  {0 [] 1 [:nusw] 2 [:nuw] 3 [:inbounds]})
+
+(defn convert-op!
+  [f]
+  (let [nm (l/op-name f)]
+    (case nm
+      "ptr.constant" (let [rt (l/result-type f)] (l/set-result! f (constant-value f rt)))
+      "ptr.ptr_add"
+      (let [[base off] (l/operand-values f)
+            fl (long (l/int-value (or (l/attr f :flags) 0)))]
+        (when-not (contains? gep-flags fl) (fail (str "ptr.ptr_add flags " fl)))
+        (l/set-result! f (gep! 'i8 base off (gep-flags fl) (l/result-type f))))
+      "ptr.ptr_diff"
+      (let [[a b] (cond-> (l/operand-values f)
+                    ;; the control's broken rule :ptr: the difference's operands exchanged
+                    (ir/*broken* :ptr) reverse)
+            rt (l/result-type f)
+            fl (long (l/int-value (or (l/attr f :flags) 0)))
+            at (address-type (:t a))
+            la (l/cast! 'ptrtoaddr a at)
+            lb (l/cast! 'ptrtoaddr b at)
+            ;; CreateSub(lhs, rhs, "", HasNUW, HasNSW)
+            d (l/binop! 'sub at la lb (vec (concat (when (pos? (bit-and fl 1)) [:nuw]) (when (pos? (bit-and fl 2)) [:nsw]))))]
+        (l/set-result! f (int-cast! d rt)))
+      "ptr.load"
+      (let [[p] (l/operand-values f) rt (l/result-type f) o (mem-opts f rt)]
+        (l/set-result! f (l/emit! {:t rt :md (mem-md f true) :form (fn [w] (apply list 'load rt (l/tv w p) o))})))
+      "ptr.store"
+      (let [[v p] (l/operand-values f) o (mem-opts f (:t v))]
+        (l/emit! {:t 'void :void? true :md (mem-md f false) :form (fn [w] (apply list 'store (l/tv w v) (l/tv w p) o))}))
+      "ptr.type_offset"
+      ;; CreatePtrToInt(CreateGEP(elementType, null, {i32 1}), resultType): folded
+      (let [et (l/ltype (l/attr f :elementType)) rt (l/result-type f)
+            g (gep! et (ir/c-null 'ptr) (ir/c-int 'i32 1) [] 'ptr)]
+        (l/set-result! f (l/cast! 'ptrtoint g rt)))
+      ;; CreateMaskedGather, CreateMaskedLoad (the data's and pointers' types overloaded, the alignment, else 1, a parameter attribute)
+      ("ptr.gather" "ptr.masked_load")
+      (let [[p mask pt] (l/operand-values f) rt (l/result-type f)
+            enum (if (= nm "ptr.gather") "masked_gather" "masked_load")]
+        (l/set-result! f (l/intrinsic-call! (intr/intrinsic enum) [rt (:t p)] rt [p mask pt]
+                                            :arg-attrs [[(list :align (or (alignment f) 1))]])))
+      ("ptr.scatter" "ptr.masked_store")
+      (let [[v p mask] (l/operand-values f)
+            enum (if (= nm "ptr.scatter") "masked_scatter" "masked_store")]
+        (l/intrinsic-call! (intr/intrinsic enum) [(:t v) (:t p)] 'void [v p mask]
+                           :arg-attrs [[] [(list :align (or (alignment f) 1))]]))
+      (refuse (str "the operation " nm)))))
+
+(defn amend-module!
+  "amendOperation: success for every attribute."
+  [_nm _v _mattrs]
+  nil)
+
+(defn amend-function [_nm _v & _] {})
+(defn amend-global! [_gname _nm _v] nil)
+(defn amend-op! [_f _nm _v] nil)
+(defn param-attr [_nm _v] nil)

@@ -244,13 +244,107 @@ CHECK of `#alias_scope`) and SMT/basic.mlir:10 (`%a = smt.declare_fun`), which p
 bytecode run's own; Ptr/ops.mlir (ptr.gather's AlignmentProp has no bytecode code yet: L4); SMT/bitvectors.mlir:5 (as in
 print-check); the text rows D4 adds pass but Ptr/ops.mlir#0's (the same AlignmentProp refusal).
 
+## The core conversions' inputs and the core tier's last refusals (queue 633, D5): as built
+
+**The core conversions' inputs at the read level.** `test/mlir/corpora.edn`'s `:core-conversion` (70 files under `Conversion/`,
+785 sections) is a corpus of `bin/repr-mlir roundtrip`, named `core-conversion`. `bin/repr-mlir corpus classify --record` writes
+its sections into `test/mlir/corpus-conversion.tsv` as it writes the core tier's into `corpus-tier.tsv` (`arbace.mlir.corpus`'s
+`conversion-id`; J's lit RUN-line reader gives each file's kind and each section's expected errors; the other records unchanged),
+`bin/lib/repr-mlir/read.bash`'s `read_list core-conversion` takes the section list from it, and `test/mlir/read_judge.ae` gives the
+ids under `Conversion/` their corpus. Measured (through the guard): 785 sections, 782 pass, the corpus alone 8 s with its process
+start; the three others classed in `test/mlir/divergences-read.edn`: `:printer-elides` (Conversion/FuncToLLVM/convert-funcs.mlir#4:
+`func.func ... attributes {res_attrs = []}`, which MLIR's own printFunctionOp leaves out, FunctionImplementation.cpp:176, and
+addArgAndResultAttrs never writes back empty, CallInterfaces.cpp:146: the canonical print reads again without it, as `mlir-opt |
+mlir-opt` does) and `:tier-2-op` (Conversion/ControlFlowToSCF/invalid.mlir#0 and unknown-cf-op.mlir#0, the pass's negative cases
+written with SPIR-V's spirv.mlir.loop and spirv.Variable: SPIR-V is tier 2, MLS3 (a)). No core op of the conversions' inputs is
+refused: they are the core dialects' IR the core tier's ports read. Controls (`test/mlir/controls-read.txt`): two conversion
+sections against each other and one against a core-tier section must differ, a section against itself must not, an attribute
+taken out of a conversion section must be seen. `bin/repr-mlir verifier-scan --corpus core-conversion` (E1e's scan over the
+conversion list; `bin/lib/repr-mlir/verifiers.bash`, `test/mlir/verifiers.ae`): 0 match, 0 other, 9 none, 0 false positives,
+its 6 controls holding; the 9 sections expecting errors no verifier gives are the passes' own diagnostics (BufferizationToMemRef#4,
+ControlFlowToSCF/unreachable-blocks#0, FuncToLLVM/convert-funcs#2 and #3, MemRefToLLVM/invalid#0-#4: `-verify-diagnostics` on the
+conversion's output), not the verifier's.
+
+**DECISION 633-D8 (the conversions' corpus in the default roundtrip; taken by D in D5, the user may revisit).** Options: (a) as
+built: `core-conversion` joins `bin/repr-mlir roundtrip`'s default corpora (core-tier, core-conversion, samples; the lexical level,
+`bin/repr-mlir check`, keeps core-tier and samples), its rows in `test/mlir/read-results.edn` beside the others (one level, one
+judge, one record: a row's corpus is its id's prefix, and `--record CORPUS` rewrites that corpus's rows alone); (b) a named corpus
+only, outside the default: every merge's proof would miss a regression of the core dialects' IR it holds; (c) a record of its own
+(`read-conversion-results.edn`): a second file for the same level and judge, which the samples, also a corpus of their own, do not
+have. Recommended (a): 785 of the default run's 10,138 sections, about 8 s of its 140 s (the cost of every merge's proof), for IR
+of the core dialects the core tier's merges should see.
+
+**print-check over the conversions' inputs is not owed.** Their RUN lines run a conversion pass (`-convert-func-to-llvm`,
+`-finalize-memref-to-llvm`, ...) and their CHECK lines are the pass's output, which no reader-printer level produces; print-check
+judges the files whose RUN lines print their input back. Not measured.
+
+**The core tier's last refusals.** At the merge of mlir2-1208 bfd0ce972 (P2's and L5's merges) the core tier had 8,875 passes and,
+besides the sections that expect errors, 9 `:custom-syntax` rows, 1 `:custom-directive`, 2 `:format-engine` and 2
+`:empty-entry-block` (P2's TestTransformDialectExtension.td had taken 8 of the brief's 18 custom-syntax rows, the test_* transform
+ops, and D5's first commit IR/dynamic.mlir#11). Each:
+
+- IR/dynamic.mlir#11, `test.dynamic_custom_parser_printer custom_keyword`: TestDialect.cpp's getDynamicCustomParserPrinterOp (a
+  DynamicOpDefinition, no ODS), ported: `arbace/repr/mlir/ops/test_dynamic.ae`, its parser, printer and verifier.
+- Dialect/Linalg's 9 transform.test.fuse_consumer and fuse_consumer_using_slice sections: the ops are in
+  `mlir/test/lib/Interfaces/TilingInterface/TestTilingInterfaceTransformOps.td`, which `bin/lib/repr-mlir/ods.bash` now reads (after
+  P2's TestTransformDialectExtension.td, the same way; `mlir/ods.edn` regenerated: 9 ops; the file read alone by llvm-tblgen 23.1.7
+  `--dump-json` and by Arbace's TableGen is `equal` record for record, as P2's file is). Their formats are the engine's,
+  `custom<InnerTileAlignmentArray>` E1's; TestFuseConsumerOp::verify (TilingInterface.cpp's verifyInnerTileAlignments) is ported in
+  `ops/test_tiling.ae`. 8 pass; Linalg/transform-ops-invalid.mlir#14 is a read error with MLIR's message (`expected one of
+  'Unknown', 'Multiple' or 'Equal', but got 'Xyz'`), `:expects-errors`.
+- IR/properties.mlir#0, `custom<UsingPropertyInCustom>($prop)` and `custom<SumProperty>($second, ref($first))`: a property as a
+  custom directive's parameter. The engine passes its storage and binds the value the parser returns (OpFormatGen.cpp:1030, the
+  storage by reference), the printer gets the storage (:2200); `can-print?` no longer excludes such a directive. The test
+  dialect's three directives are ported in `ops/test_props.ae` (TestFormatUtils.cpp). The section passes (its other ops are P2's).
+- IR/enum-attr-roundtrip.mlir#0, `test.op_with_enum_prop_attr_form <{value = #test<enum second>}>`: EnumPropWithAttrForm's
+  convertFromAttribute takes its attribute form before the IntegerAttr (EnumAttr.td:626). `arbace.repr.mlir.props` reads the form
+  (the EnumAttr def of the record's `:attr-form`: dialect, mnemonic, parameter; a bit enum's list of cases OR-ed) and, for
+  storeInCustomAttribute (test.op_with_enum_prop_attr_form_always), writes it; the enum families' convertFromAttribute and
+  convertToAttribute are now compared text for text with EnumAttr.td's (all 16 enum properties of the table keep their family,
+  TestEnumPropAttrFormAlways gains one). LLVM_IntegerOverflowFlagsProp, a NamedEnumPropWithAttrForm, gains its attribute form too
+  (`#llvm.overflow<nsw>` in a generic llvm op's properties reads as its storage); no row changed by it.
+- Dialect/Vector/invalid.mlir#234, `vector.from_elements %a, %b : vector<[2]xf32>`: ShapedTypeMatchesElementCountAndTypes'
+  transformer, `ShapedType::getNumElements`, counts a scalable dimension by its size (VectorType::getShape holds `2` for `[2]`,
+  the scalability apart); the engine refused it. The section now reads: the reader resolves no use's type against its definition
+  (M's resolve stage, `arbace.mlir.verify`, does), and MLIR's error, genParserTypeResolution's `'dest' must be fixed-length vector
+  of any non-token type values, but got 'vector<[2]xf32>'` before the operands resolve, is verify-ods' `verify-format-types`,
+  which the checks that know the run set as `g/op-parsed-hook` (DECISION 633-D5): it runs once the op is read, before M's resolve
+  stage, so MLIR's message comes first there too. At the read level the section passes.
+- IR/test-region-branch-op-verifier.mlir#1 and IR/region.mlir#7, `:empty-entry-block` (by design, DECISION 633-P6): `case 0 {
+  ^bb: }` holds an entry block without arguments or ops; OperationPrinter::printRegion prints the entry block's header only with
+  printEmptyBlock or printed arguments, so MLIR prints `case 0 {\n}`, and OperationParser::parseRegion reads `{}` as a region with
+  no block: `mlir-opt | mlir-opt` changes the IR the same way. Our canonical print is MLIR's, so it reads back as MLIR's does;
+  porting the section would mean printing what MLIR does not. The class stands.
+
+After D5 the core tier has no refusal left: 8,886 of 9,343 pass, 455 expect errors and are rejected as mlir-opt rejects them, 2 are
+`:empty-entry-block`. Controls of D5's features (`test/mlir/controls-format.edn`, `bin/repr-mlir format-test`): the property
+parameters not bound (`:no-prop-params`), the families without the attribute form (`:no-attr-form`, with a `_check/` on the
+IntegerAttr form), getNumElements on static integers only (`:no-scalable-count`), and each hand port taken away (`:without-port`:
+the dynamic op's parse and its verifier, two directives, the tiling op's verifier, with a `_check/` on an op that has none); new
+cases in `test/mlir/format-cases.edn` (:canonical 4, :generic 5, :errors 2, :transformer 3, and `:verify`, a new list: a section's
+asm/verify-failure, 4).
+
+**Proofs (D5 at `d7ebec12c`, mlir2-1208 e3bde2a86 merged; each through the guard, one process at a time, 2026-12-08 15:02-15:13Z
+and 15:15-15:18Z).** `bin/repr-mlir roundtrip` (its default corpora) exit 0: core-tier 8,886 pass, 2 `:empty-entry-block`, 455
+`:expects-errors`; core-conversion 782 pass, 1 `:printer-elides`, 2 `:tier-2-op`; samples 10 of 10; 10,138 sections in 102 s (108 s
+with the process's start). `format-test` ok (218 cases and checks, 76 controls failing as they must), `asm-test` ok, `ops-test` 0
+failing (and its E2 and P sets). `verify-ods check`: 0 false positives; its record (made at D4's merge, `630fa8294`, before P2's)
+differs only by sections it has `:unread` that read now, D5's 12 (each probed) and 7 the head reads since P2's merge (A:
+Vector/invalid.mlir#234 `:unread` to `:match`, MLIR's message from verify-format-types; B, B2, C and N: 18 read, their refusals
+`:out-of-tier`, and IR/enum-attr-roundtrip.mlir#0 a `:property` refusal: verify-ods' check-properties takes an enum property's
+interface value from an IntegerAttr only, not from its attribute form `#test<enum ...>`), left to M's re-record at the merge as
+before. `verifier-scan`: the core tier 1,024 match, 18 other, 1,150 none, 0 false; the conversions 0 match, 0 other, 9 none,
+0 false; 6 controls each. `print-check`: 175 of 184 (P2's record 174), IR/properties.mlir `:fail` to `:pass`, the one row differing,
+20 controls holding; the record left to P. `bytecode`: ok, as recorded. `ods check`: `mlir/ods.edn` the generator's byte for byte,
+the five table controls differing as they must, D5's `tiling-fuse-consumer-format` at the edited format (line 53,132).
+
 ## What the engine refuses (each a `custom format: OP: DETAIL` row, never a guess)
 
 - **ODS properties** (`the ODS property NAME: ...`, `the prop-dict's ...`): since D2 (below, "Properties") the engine reads and
   prints the families of Properties.td and EnumAttr.td whose code is the family's own, since D4 ArrayProp, IntArrayProp and
-  OptionalProp too; it refuses the rest, each by name: a property stored in its custom attribute, a property whose code is its own
-  (IR/properties.mlir#0's test.with_nice_properties, PropertiesWithCustomPrint, 1), a prop-dict value whose convertFromAttribute
-  fails (test.op_with_enum_prop_attr_form's `#test<enum second>`, an EnumPropWithAttrForm's attribute form, 1).
+  OptionalProp too; it refuses the rest, each by name: a bit enum property stored in its custom attribute, a property whose code is
+  its own, a prop-dict value whose convertFromAttribute fails. None in the core tier since D5 (EnumPropWithAttrForm's attribute form
+  and a directive's property parameter, above; P2's test.with_nice_properties).
 - **C++ result inference** (`the result types (inferReturnTypes in C++)`): vector.shuffle and bufferization.dealloc are ported
   (`ops/infer.ae`, D2), memref.distinct_objects, ptr.ptr_add, smt.bv.constant, smt.bv.concat and wasmssa's local, local_get and
   local_tee since D4; none left in the core tier. A port registers it with `(format/register-infer-return-types! "OP" f)`.
@@ -388,6 +482,8 @@ canonical, 32 generic, 24 errors, 1 inherent-at, 2 class-default, 2 transformer 
 | D2 whole with `1a673549a` merged (the setInherentAttr rule too) | 8,811 | 9 | 435 | 1 | 87 |
 | `mlir2-1208` at `6d621e8ff` (D3, Q, P, L3 merged), D4's base | 8,824 | 9 | 453 | 1 | 56 |
 | D4 on `6d621e8ff` | 8,857 | 9 | 453 | 1 | 23 (format engine 3, directives 2, C++ syntax 18) |
+| `mlir2-1208` at `bfd0ce972` (D4, E1e, Q2, P2, L5 merged) with D5's first commit (`9dc525fb7`), D5's base | 8,875 | 2 | 454 | 0 | 12 (format engine 2, directive 1, custom syntax 9) |
+| D5 (`e55287036`) | 8,886 | 2 | 455 | 0 | 0 |
 
 With `1a673549a` merged, E2b's print check (`bin/repr-mlir print-check`) goes from 95 to 102 of 184 files (Bufferization/ops,
 LLVMIR's alias, dynamic-gep-index, indirectbr, opaque-ptr and tbaa-roundtrip, IR/core-ops); of the 14 rows that differ from its
@@ -419,10 +515,9 @@ bufferization.dealloc's result inference). Wall time 25 s on D's branch, 55 to 8
 
 ## Left, and where the next burst starts
 
-1. ODS properties: done in D2, ArrayProp, IntArrayProp and OptionalProp in D4; left the test dialect's properties with C++ of their
-   own (PropertiesWithCustomPrint, MyStructProperty, VersionedProperties, IntPropertyWithWorseBytecode: IR/properties.mlir#0), the
-   custom directives that take a property (`custom<UsingPropertyInCustom>($prop)`, `custom<SumProperty>`), not in the directive
-   contract, and an EnumPropWithAttrForm's attribute form in a prop-dict (IR/enum-attr-roundtrip.mlir#0).
+1. ODS properties: done in D2, ArrayProp, IntArrayProp and OptionalProp in D4, the directives that take a property and
+   EnumPropWithAttrForm's attribute form in D5 (P2 the test dialect's properties with C++ of their own). The core tier has no
+   refusal left (D5, above); the next reach is tier 2 (MLS3 (a)), after the row.
 2. Operation::create's defaults in the generic read: done in D2 (DECISION 633-D4).
 3. The OpenMP clauses' directives (`OpenMPDialect.cpp`), transform.named_sequence and transform.sequence, gpu.warp_execute_on_lane_0.
 4. The own-verdict level (the tests that run `mlir-opt -mlir-print-op-generic` with no pass, their CHECK lines against our generic

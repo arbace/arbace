@@ -1,0 +1,55 @@
+(ns arbace.repr.mlir.ops.test-props
+  "The test dialect's custom directives whose parameters are properties (queue 633, D5; doc/mlir/FORMAT.md, \"D5\"): hand
+  ports at llvmorg-23.1.5 of mlir/test/lib/Dialect/Test/TestFormatUtils.cpp's parseUsingPropertyInCustom and its printer
+  (test.using_property_in_custom: an IntArrayProp<I64Prop>), parseIntProperty and parseSumProperty with their printers
+  (test.using_property_ref_in_custom: two IntProp<\"int64_t\">, the second's directive given the first through ref()). The
+  format engine passes a property parameter as its storage (arbace.repr.mlir.props' value: a long, a vector of longs) and binds
+  the value the parser returns for it (OpFormatGen.cpp's genCustomDirectiveParser, the storage by reference); the printer gets
+  the storage too (convertFromStorage, the identity for these). Loading it registers them. Apache-2.0 WITH LLVM-exception
+  (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.props :as props]))
+
+(set! *warn-on-reflection* true)
+
+(defn- parse-i64
+  ";; AsmParser::parseInteger(int64_t&): parseOptionalInteger's value checked for 64 bits (`integer value too large`), or
+  `expected integer value` at the current token."
+  [p]
+  (let [loc (asm/get-current-location p)]
+    (or (props/parse-optional-int p 64 true) (asm/emit-error p loc "expected integer value"))))
+
+;; bool test::parseUsingPropertyInCustom(OpAsmParser &parser, SmallVector<int64_t> &value): each integer of a `[...]` list
+;; pushed onto the storage
+(defn- parse-using-property-in-custom [p value]
+  [(into (vec value) (asm/parse-comma-separated-list p :square #(parse-i64 p)))])
+
+;; void test::printUsingPropertyInCustom(OpAsmPrinter &printer, Operation *op, ArrayRef<int64_t> value):
+;;   printer << '[' << value << ']';   (an ArrayRef's operator<<: interleaveComma, `, ` between)
+(defn- print-using-property-in-custom [q _op value]
+  (asm/print-string q (str "[" (apply str (interpose ", " value)) "]")))
+
+;; bool test::parseIntProperty(OpAsmParser &parser, int64_t &value) { return failed(parser.parseInteger(value)); }
+(defn- parse-int-property [p _value] [(parse-i64 p)])
+
+;; void test::printIntProperty(OpAsmPrinter &printer, Operation *op, int64_t value) { printer << value; }
+(defn- print-int-property [q _op value] (asm/print-string q (str value)))
+
+;; bool test::parseSumProperty(OpAsmParser &parser, int64_t &second, int64_t first): `SECOND = SUM`, the sum checked
+(defn- parse-sum-property [p _second first]
+  (let [loc (asm/get-current-location p)
+        second (parse-i64 p)
+        _ (asm/parse-equal p)
+        sum (parse-i64 p)]
+    (when-not (= sum (unchecked-add (long second) (long first)))
+      (asm/emit-error p loc "Expected sum to equal first + second"))
+    [second first]))
+
+;; void test::printSumProperty(OpAsmPrinter &printer, Operation *op, int64_t second, int64_t first):
+;;   printer << second << " = " << (second + first);
+(defn- print-sum-property [q _op second first]
+  (asm/print-string q (str second " = " (unchecked-add (long second) (long first)))))
+
+(asm/register-directive! "test.UsingPropertyInCustom" {:parse parse-using-property-in-custom :print print-using-property-in-custom})
+(asm/register-directive! "test.IntProperty" {:parse parse-int-property :print print-int-property})
+(asm/register-directive! "test.SumProperty" {:parse parse-sum-property :print print-sum-property})
