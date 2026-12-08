@@ -420,10 +420,49 @@
         (when (and (more? p) (rep-op? p))
           (seterr! p REG_BADRPT))))))
 
+(defn- plain-char?
+  "Whether c, outside a bracket, is an ERE atom that p-ere-exp makes ordinary! at once: not ( ) ^ $ | * + ? . [ \\ {."
+  [^long c]
+  (not (or (== c 40) (== c 41) (== c 94) (== c 36) (== c 124) (== c 42) (== c 43) (== c 63) (== c 46) (== c 91)
+           (== c 92) (== c 123))))
+
+(defn- rep-at?
+  "rep-op? at s[i] (end the parse's end): * + ? or { before a digit."
+  [^String s ^long i ^long end]
+  (let [c (int (.charAt s (int i)))]
+    (or (== c 42) (== c 43) (== c 63)
+        (and (== c 123) (< (inc i) end) (isdigit? (int (.charAt s (int (inc i)))))))))
+
+(defn- p-literals!
+  "A run of literal atoms parsed at once: a plain char, or a backslash before a char other than 1-9 and g, each not
+  followed by a repetition operator, is p-ere-exp's (ordinary! p c) with no operator after it, which emits OCHAR c (not
+  under REG_ICASE, where ordinary! makes a letter a bracket: the caller asks only without it). The atom before an
+  operator is left to p-ere-exp, and so is a char of OUT or more (p-ere's stop at the top). True when it took at least
+  one atom."
+  [^Parse p]
+  (let [^String s (aget ^objects (.-src p) 0) end (reg p 1) i0 (reg p 0) h0 (here p)]
+    (ensure-cap! p (+ h0 (- end i0)))
+    (let [^longs st (strip p)
+          h (loop [i i0 h h0]
+              (if (>= i end)
+                (do (reg! p 0 i) h)
+                (let [c (int (.charAt s (int i)))
+                      esc (and (== c 92) (< (inc i) end)
+                               (let [d (int (.charAt s (int (inc i))))] (not (or (and (>= d 49) (<= d 57)) (== d 103)))))
+                      nxt (if esc (+ i 2) (inc i))]
+                  (if (and (or esc (and (< c OUT) (plain-char? c))) (not (and (< nxt end) (rep-at? s nxt end))))
+                    (do (aset st h (bit-or OCHAR (bit-and (if esc (int (.charAt s (int (inc i)))) c) 0xff)))
+                        (recur nxt (inc h)))
+                    (do (reg! p 0 i) h)))))]
+      (reg! p 3 h)
+      (> h h0))))
+
 (defn- p-ere [p ^long stop]
   (loop [first? true prevback 0 prevfwd 0]
     (let [conc (here p)]
-      (while (and (more? p) (let [c (peek1 p)] (and (not= c 124) (not= c stop)))) (p-ere-exp p))
+      (while (and (more? p) (let [c (peek1 p)] (and (not= c 124) (not= c stop))))
+        (when-not (and (zero? (bit-and (reg p 4) REG_ICASE)) (zero? (reg p 2)) (p-literals! p))
+          (p-ere-exp p)))
       (require! p (not= (here p) conc) REG_EMPTY)
       (if-not (eat? p 124)
         (when-not first? (ahead! p prevfwd) (astern! p O_CH prevback))
