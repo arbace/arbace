@@ -20,6 +20,7 @@
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-dialects :as bd]
             [arbace.repr.mlir.bytecode-io :as io]
+            [arbace.repr.mlir.bytecode-llvm :as bl]
             [arbace.repr.mlir.print :as p]
             [arbace.repr.mlir.affine-simplify :as as]
             [arbace.string :as str]))
@@ -240,16 +241,48 @@
       (flat-e (first names))
       (battr "SymbolRefAttr" [[:a (attr-e (first names))] [:v (dec (count names))]] (map #(vector :a (flat-e %)) (rest names))))))
 
+(declare attr-e)
+
+(defn- llvm-attr-e
+  "LLVMDialectBytecodeInterface::writeAttribute (the generated ::writeAttribute of mlir/bytecode-llvm.edn's entry): the
+  code, then the members in order, LLVMDialectBytecode.cpp's helpers for the optional ones (writeOptionalArrayRef: a
+  bool, then the list; writeOptionalInt: a varint with a flag)."
+  [entry params]
+  (let [vs (bl/member-values entry params)
+        opt-a (fn [v] [:oa (when (some? v) (attr-e v))])]
+    {:k :attr :d "llvm"
+     :w (into [[:v (:index entry)]]
+              (mapcat (fn [m]
+                        (let [v (get vs (:name m)) ps (:parser m)]
+                          (case ps
+                            "succeeded($_reader.readVarInt($_var))" [[:v (long v)]]
+                            "succeeded($_reader.readString($_var))" [[:str (or v "")]]
+                            "succeeded($_reader.readBool($_var))" [[:b (if v 1 0)]]
+                            "succeeded($_reader.readOptionalAttribute($_var))" [(opt-a v)]
+                            "succeeded($_reader.readAttribute($_var))"
+                            (if (some? v) [[:a (attr-e v)]] (refuse! (str "#llvm." (bl/mnemonic-of entry) " without its " (:name m)) {:what :llvm-attr}))
+                            "succeeded(readOptionalInt($_reader, $_var))" [[:v (if (some? v) (bit-or (bit-shift-left (long v) 1) 1) 0)]]
+                            (if-let [[_ t] (re-matches #"succeeded\(readOptionalArrayRef<(.*)>\(\$_reader, \$_var\)\)" ps)]
+                              (if (empty? v)
+                                [[:b 0]]
+                                (into (if (bl/*broken* :array-ref-flag) [[:v (count v)]] [[:b 1] [:v (count v)]])
+                                      (map (if (#{"uint64_t" "int64_t" "unsigned"} t) #(vector :v (long %)) opt-a) v)))
+                              (refuse! (str "the bytecode table's parser " ps " is not ported") {:what :table})))))
+                      (filter #(contains? vs (:name %)) (:members entry))))}))
+
 (defn- dialect-attr-e
   "An attribute of another dialect: the test dialect's `#test.attr_params<v0, v1>` its code 0 in the new encoding
-  (TestBytecodeDialectInterface::writeAttribute), else its print as an asm entry."
+  (TestBytecodeDialectInterface::writeAttribute), LLVM's debug-info attributes and loop_annotation their encodings
+  (arbace.repr.mlir.bytecode-llvm), else its print as an asm entry."
   [a]
   (let [d (second a) text (p/attr-str a)]
+    (if-let [e (when (and (= "llvm" d) (= 'dialect-attr (first a))) (bl/entry-of-mnemonic (nth a 2)))]
+      (llvm-attr-e e (nth a 3))
     (if (= "builtin" d)
       (refuse! (str "a builtin attribute kept opaque: " (pr-str a)) {:what :attr :form a})
       (if-let [[_ v0 v1] (when (= "test" d) (re-matches #"#test\.attr_params<(-?[0-9]+), (-?[0-9]+)>" text))]
         {:k :attr :d "test" :w [[:v 0] [:v (Long/parseLong v0)] [:v (Long/parseLong v1)]]}
-        {:k :attr :d d :asm text}))))
+        {:k :attr :d d :asm text})))))
 
 (defn attr-e
   "An attribute's entry."
