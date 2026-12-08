@@ -2250,6 +2250,18 @@ covers what.
   `junit-4.13.2-jdk18.patch`, of JUnit 4.13.2 (`junit:junit:4.13.2`'s sources jar, https://github.com/junit-team/junit4
   at `r4.13.2`), under the Eclipse Public License 1.0 (text below). The artifacts themselves are fetched by pin
   (`test/java/project/maven-pins.edn`) into `.tmp/maven`, never committed.
+- `jvm/alliin/` (the archive `alliin-decompiler-6b82f937.tar.xz`, its `.sha256` and `provenance.edn`): alliin's decompiler,
+  `src/alliin.decompiler` of alliin (https://github.com/arbace/alliin, private) at `6b82f937bb728f197f90b6e16c66774d126f4c80`,
+  byte for byte, a reduced derivative of Vineflower (https://github.com/Vineflower/vineflower; its revision inferred as 1.12.0,
+  `jvm/alliin/provenance.edn`), itself a descendant of Quiltflower and of JetBrains' Fernflower: under the Apache License 2.0
+  with the JetBrains and Vineflower attribution (section "alliin's decompiler (Vineflower, Fernflower): Apache License 2.0"
+  below). Its Java forms, when made (JV5), are under the same. `doc/jvm/alliin/`, `test/jvm/alliin/corpus/`, `repros/` and the
+  data of `test/jvm/alliin/` derived from alliin (`ambiguity.edn`, `corpus.edn`, `results.edn`): alliin's text, its
+  harness (`alliin-harness-6b82f937.tar.xz`) and its records as of that commit, alliin's own work under its licence, the
+  Apache License 2.0 (`doc/jvm/alliin/ALLIIN-LICENSE`, its first half); `doc/jvm/alliin/README.md` is Arbace's. That text also
+  describes alliin's recompiler (javac, GPLv2 with the Classpath Exception) and Cloiure (Clojure, EPL 1.0, with ASM), whose
+  code is not vendored: `ALLIIN-LICENSE`'s claim that its Apache licence "covers the decompiler and the recompiler" does not
+  hold for the recompiler, which is jdk26u's javac, and is not Arbace's statement.
 
 ## Arbace, Clojure, spec.alpha and core.specs.alpha: Eclipse Public License 1.0
 
@@ -2739,6 +2751,42 @@ is given in full in the section "Murmur3 (Guava): Apache License 2.0" above. Cov
 from `interpreter/binary/decode.ml` and `interpreter/text/lexer.mll`), the decoder's and the text reader's rules and messages
 after the reference interpreter (`arbace/repr/wasm/binary.ae`, `lex.ae`, `text.ae`), and the testsuite's scripts as test data
 (read from `.tmp/`, not distributed; any later committed copy of an essential subset is under this license).
+
+## alliin's decompiler (Vineflower, Fernflower): Apache License 2.0
+
+alliin's `LICENSE` at `6b82f937` is the Apache License, Version 2.0, January 2004, whose text is given in full in the section
+"Murmur3 (Guava): Apache License 2.0" above, followed by its attribution. Its lines 207-230, verbatim:
+
+```
+alliin is a reduced, restructured derivative of Vineflower, itself a
+descendant of Quiltflower and of JetBrains' Fernflower. The upstream names
+have been retired from the sources -- the entry point is `Alliin`, not
+`Fernflower` -- but the attribution below is not, and the license requires it
+to stand however the classes are spelled.
+
+    Copyright 2000-2021 JetBrains s.r.o.
+    Copyright the Vineflower contributors
+
+Licensed under the Apache License, Version 2.0, reproduced above.
+
+The sources under src/ carry no per-file notice, and cannot: they are this
+decompiler's own output at a fixpoint, and a decompiler does not reproduce
+comments. Every source file here was emitted by the program the same sources
+build. Apache-2.0 section 4(c) provides for exactly that case, and this half of
+this file is where the attribution the sources cannot carry is kept.
+
+The 181 files that carried
+
+    // Copyright 2000-2021 JetBrains s.r.o. Use of this source code is governed
+    // by the Apache 2.0 license that can be found in the LICENSE file.
+
+before the tree was replaced by converged decompiler output are in this
+repository's history, at commit 8a6f8da.
+```
+
+alliin's commit `8a6f8da` is `8a6f8dad39b090226b1c4ce0b1802caec89e9b81` (2026-08-16, "Baseline: stripped-down vineflower decompiler
+sources"). The file's further sections (Cloiure's Clojure, ASM and Guava parts) cover code Arbace does not vendor; the whole file is
+kept as `doc/jvm/alliin/ALLIIN-LICENSE`.
 
 ## Mozilla NSS's root certificates: Mozilla Public License 2.0
 
