@@ -12,6 +12,15 @@
 
 (declare type-str attr-str loc-str)
 
+(defonce ^{:doc "ML4: the printers of the forms that are not builtin's (a dialect's attributes and types, arbace.repr.mlir.asm's
+  register-form-printer!): the form's head -> (f form), the form's whole text (`#llvm.linkage<internal>`, `!llvm.ptr`)."}
+  form-printers (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- registered-form-str ^String [x what]
+  (if-let [f (when (and (seq? x) (some? (first x))) (.get ^java.util.concurrent.ConcurrentHashMap form-printers (first x)))]
+    (f x)
+    (throw (ex-info (str "repr/mlir print: not " what " form: " (pr-str x)) {:form x}))))
+
 (def ^:private hexdig "0123456789ABCDEF")
 
 (defn quoted
@@ -69,7 +78,7 @@
                   (str "(" (join ", " (map type-str outs)) ")"))))
       type-alias (str "!" (second t))
       opaque-type (dialect-symbol "!" (second t) (nth t 2))
-      (throw (ex-info (str "repr/mlir print: not a type form: " (pr-str t)) {:form t})))))
+      (registered-form-str t "a type"))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; attributes
@@ -123,7 +132,7 @@
           sym (join "::" (map #(str "@" (keyword-or-string %)) (rest a)))
           attr-alias (str "#" (second a))
           opaque-attr (let [[_ d data t] a] (str (dialect-symbol "#" d data) (when (> (count a) 3) (str " : " (type-str t)))))
-          (throw (ex-info (str "repr/mlir print: not an attribute form: " (pr-str a)) {:form a})))))))
+          (registered-form-str a "an attribute"))))))
 
 (defn loc-str ^String [x]
   (if (= x 'unknown-loc)
@@ -141,27 +150,36 @@
 
 (defn op-opts [op] (apply hash-map (drop 4 op)))
 
-(defn- block-ref ^String [n] (str "^" (if (symbol? n) (name n) n)))
+(defn block-ref ^String [n] (str "^" (if (symbol? n) (name n) n)))
 
-(defn- ssa-str ^String [v] (name v))
+(defn ssa-str ^String [v] (name v))
 
-(defn- label-str ^String [[_ n args]]
+(defn label-str ^String [[_ n args]]
   (str (block-ref n)
        (when (seq args)
          (str "(" (join ", " (map (fn [[v t lc]] (str (ssa-str v) ": " (type-str t) (when lc (str " loc(" (loc-str lc) ")")))) args)) ")"))
        ":"))
 
-(defn- tail-str ^String [{:keys [attrs type loc]}]
+(defn tail-str ^String [{:keys [attrs type loc]}]
   (str (when (seq attrs) (str " " (dict-str attrs)))
        " : " (type-str type)
        (when loc (str " loc(" (loc-str loc) ")"))))
 
-(defn- head-str ^String [[_ results nm operands] {:keys [succ props] :as o}]
+(defn head-str ^String [[_ results nm operands] {:keys [succ props] :as o}]
   (str (when (seq results) (str (join ", " (map ssa-str results)) " = "))
        (quoted (if (symbol? nm) (name nm) nm))
        "(" (join ", " (map ssa-str operands)) ")"
        (when succ (str "[" (join ", " (map block-ref succ)) "]"))
        (when (contains? o :props) (str " <" (attr-str props) ">"))))
+
+(defn fresh-block-name
+  "The name the generic print gives an unnamed entry block: bb0, else the first bbN no block of the region `r` has."
+  [r]
+  (let [used (set (map second (rest r)))]
+    (first (remove used (map #(symbol (str "bb" %)) (range))))))
+
+(defn entry-label-block "The entry block `blk` of region `r` with its printed name." [r blk]
+  (if (some? (second blk)) blk (apply list 'block (fresh-block-name r) (drop 2 blk))))
 
 (defn op-items
   "An operation's items [depth text] at `depth`."
@@ -175,7 +193,10 @@
         (doseq [[i r] (map-indexed vector rs)]
           (when (pos? i) (.add out [depth "}, {"]))
           (doseq [[j blk] (map-indexed vector (rest r))]
-            (when (or (pos? j) (some? (second blk))) (.add out [depth (label-str blk)]))
+            (cond (or (pos? j) (some? (second blk))) (.add out [depth (label-str blk)])
+                  ;; an unnamed entry block (a custom form's, ML4) with arguments or no operation: the generic form needs its
+                  ;; label (printRegion's printEntryBlockArgs and printEmptyBlock), named as no other block of the region is
+                  (or (seq (nth blk 2)) (= 3 (count blk))) (.add out [depth (label-str (entry-label-block r blk))]))
             (doseq [x (drop 3 blk)] (.addAll out (op-items x (inc depth))))))
         (.add out [depth (str "})" (tail-str o))])
         (vec out)))))
