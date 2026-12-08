@@ -254,8 +254,7 @@ reap: ## the REAP matrix: read, eval, AOT, print for Clojure, Java, Go, C, C++, 
 	bin/reap
 records-check: ## the records against their known files, judge-only: a :known row no known file lists, a stale entry, an unclassed row (bin/records-check; GD4, seconds)
 	bin/records-check
-markers-check: ## no git conflict marker ("<<<<<<< " or ">>>>>>> " at a line's start) in a tracked file, with its negative control (bin/markers-check; seconds)
-	bin/markers-check
+markers-check: ## no git conflict marker ("	bin/markers-check
 hooks: ## the opt-in pre-commit hook: bin/records-check when a commit touches a known, results or divergences file (bin/records-check --install-hook; the user's choice)
 	bin/records-check --install-hook
 crops-score: ## each crop's completeness, maturity and independence as percentages, from the recorded results (bin/crops-score [ARGS="--newest|--ref REF|--crop C|--tsv"]; doc/CROPS-SCORE.md; no runs, seconds)
@@ -577,6 +576,12 @@ mlir-lex-record: ## the lexical level's rows recorded into test/mlir/lex-results
 .PHONY: mlir-asm-test
 mlir-asm-test: ## the custom syntax API's unit cases: a toy dialect read, judged and printed, the errors' messages and the negative controls (bin/repr-mlir asm-test)
 	bin/repr-mlir asm-test
+.PHONY: mlir-format-test
+mlir-format-test: ## the declarative op format engine's unit cases: canonical prints against the tests' CHECK lines, custom and generic texts to the same forms, MLIR's messages, and the negative controls of test/mlir/controls-format.edn (bin/repr-mlir format-test)
+	bin/repr-mlir format-test
+.PHONY: mlir-ops-test
+mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
+	bin/repr-mlir ops-test
 
 ## MLIR's verifiers (ML6, doc/mlir/VERIFY.md; bin/repr-mlir diag)
 .PHONY: mlir-diag-test mlir-diag-check mlir-diag-record
@@ -711,6 +716,15 @@ mlir-ods-oracle: ## by hand: every .td read alone by llvm-tblgen --dump-json and
 	bin/repr-mlir ods oracle $(if $(RECORD),--record)
 mlir-ods-directive: ## OpenMP's and OpenACC's common .td (mlir-tblgen --gen-directive-decl, arbace.mlir.directive) against test/mlir/directive-gen.sha256, with its negative controls (bin/repr-mlir ods directive --check [--record])
 	bin/repr-mlir ods directive $(if $(RECORD),--record,--check)
+.PHONY: mlir-preds-gen mlir-preds-check mlir-preds-cases mlir-preds-test
+mlir-preds-gen: ## MLS7's predicate table mlir/preds.edn made afresh from mlir/ods.edn and the hand table mlir/preds-hand.edn (bin/repr-mlir preds gen)
+	bin/repr-mlir preds gen
+mlir-preds-check: ## mlir/preds.edn regenerated, byte for byte, and its table controls (bin/repr-mlir preds check)
+	bin/repr-mlir preds check
+mlir-preds-cases: ## each mapped predicate's positive and negative value found among the reader's forms, against test/mlir/preds-cases.edn (bin/repr-mlir preds cases [--record]; RECORD=1)
+	bin/repr-mlir preds cases $(if $(RECORD),--record)
+mlir-preds-test: ## the cases judged on the table, each swapped as its negative control, and the controls, against test/mlir/preds-results.edn (bin/repr-mlir preds test [--record]; RECORD=1)
+	bin/repr-mlir preds test $(if $(RECORD),--record)
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)

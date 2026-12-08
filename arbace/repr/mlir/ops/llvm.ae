@@ -1,0 +1,896 @@
+(ns arbace.repr.mlir.ops.llvm
+  "llvm's custom operations (doc/mlir/OPS-E1.md): hand ports of mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp's parsers and
+  printers at llvmorg-23.1.5: llvm.func (LLVMFuncOp), llvm.mlir.global (GlobalOp), llvm.mlir.alias (AliasOp), llvm.call
+  (CallOp), llvm.invoke (InvokeOp), llvm.call_intrinsic (CallIntrinsicOp), llvm.icmp and llvm.fcmp (parseCmpOp), llvm.alloca
+  (AllocaOp), llvm.landingpad (LandingpadOp), with their helpers (parseOptionalLLVMKeyword over the enums of mlir/ods.edn,
+  the operand bundles, processFMFAttr, buildLLVMFunctionType). The LLVM dialect's attributes and types these build
+  (#llvm.linkage<..>, #llvm.cconv<..>, #llvm.tailcallkind<..>, !llvm.func<..>, !llvm.array<..>) are made from their
+  canonical text by the registry's parser, so the form is the one the generic text reads to whatever the dialect's
+  registration (track F's forms, or the opaque ones); their parts are read back through F's accessors when loaded
+  (arbace.repr.mlir.attrs.llvm), else from the text. Loading it registers the operations."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.function :as f]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the dialect's values, through the registry
+
+(defn- f-fn
+  "Track F's accessor `nm` of arbace.repr.mlir.attrs.llvm when that namespace is loaded, else nil."
+  [nm]
+  (when-let [ns (find-ns 'arbace.repr.mlir.attrs.llvm)] (when-let [v (ns-resolve ns nm)] @v)))
+
+(defn llvm-attr
+  "The form of `#llvm.TEXT` as the generic text reads it."
+  [p ^String text]
+  (c/parse-attribute-text p (str "#llvm." text)))
+
+(defn llvm-type
+  "The form of `!llvm.TEXT` as the generic text reads it."
+  [p ^String text]
+  (c/parse-type-text p (str "!llvm." text)))
+
+(defn- angle-body
+  "The text between the first `<` and the last `>` of `s` (an enum attribute's keyword), nil when none."
+  [^String s]
+  (let [i (.indexOf s "<") j (.lastIndexOf s ">")] (when (and (>= i 0) (> j i)) (subs s (inc i) j))))
+
+(defn enum-attr-string
+  "The keyword of an LLVM enum attribute (#llvm.linkage<internal> -> \"internal\")."
+  [a]
+  (if-let [g (f-fn 'llvm-enum-attr-value)] (g a) (angle-body (c/attribute-text a))))
+
+(defn pretty-type-text
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp: dispatchPrint (printPrettyLLVMType): an LLVM dialect type without
+  ;; its `!llvm.` prefix, any other type in full
+  ^String [t]
+  (let [s (c/type-text t)] (if (.startsWith s "!llvm.") (subs s 6) s)))
+
+(defn llvm-function-type
+  "LLVMFunctionType::get(result, params, isVarArg) as `!llvm.func<RET (PARAMS)>` reads (LLVMTypes.td's format:
+  `<` custom<PrettyLLVMType>($returnType) ` ` `(` custom<FunctionTypes>($params, $varArg) `>`)."
+  [p ret params var-arg]
+  (if-let [g (f-fn 'llvm-function-type)]
+    (g ret params var-arg)
+    (llvm-type p (str "func<" (pretty-type-text ret) " ("
+                      (str/join ", " (map pretty-type-text params))
+                      (when var-arg (if (seq params) ", ..." "..."))
+                      ")>"))))
+
+(defn llvm-void-type [p] (llvm-type p "void"))
+
+(defn llvm-type-kind
+  "The LLVM dialect type's keyword (LLVMTypeSyntax.cpp's getTypeKeyword: void, ptr, struct, array, func, ...), nil for a
+  type of another dialect."
+  [t]
+  (if-let [g (f-fn 'llvm-type-kind)]
+    (g t)
+    (let [s (c/type-text t)]
+      (when (.startsWith s "!llvm.") (second (re-find #"^!llvm\.([A-Za-z0-9_]+)" s))))))
+
+(defn void-type? [t] (= "void" (llvm-type-kind t)))
+
+;; Without track F's accessors, an LLVM type's parts are read from its canonical text (LLVMTypeSyntax.cpp's pretty syntax:
+;; `!llvm.func<RET (PARAMS)>`, `!llvm.struct<["name", ][packed ](BODY)>`, `!llvm.array<N x T>`), each part parsed by the
+;; registry as the generic text reads it (an LLVM type's keyword given back its `!llvm.` prefix, LLVMTypeSyntax.cpp's
+;; dispatchParse), in `p`'s context when given (its aliases), else in an empty one.
+
+(def ^:private llvm-type-keywords
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp: dispatchParse's keywords
+  #{"void" "ppc_fp128" "label" "metadata" "func" "ptr" "array" "byte" "struct" "target" "x86_amx"})
+
+(defn- string-end
+  "The index after the string literal whose characters start at `i` (past its closing quote; the text's end when none)."
+  ^long [^String s ^long i]
+  (let [n (.length s)]
+    (loop [j i] (cond (>= j n) j (= \\ (.charAt s j)) (recur (+ j 2)) (= \" (.charAt s j)) (inc j) :else (recur (inc j))))))
+
+(defn- split-top
+  "`s` split at its top-level commas (brackets <>, (), [], {} and string literals nest; `->` is no bracket), trimmed; []
+  for blank text."
+  [^String s]
+  (let [n (.length s) out (java.util.ArrayList.)]
+    (loop [i 0 depth 0 from 0]
+      (if (>= i n)
+        (do (.add out (.trim (subs s from))) (if (and (= 1 (.size out)) (= "" (.get out 0))) [] (vec out)))
+        (let [ch (.charAt s i)]
+          (cond
+            (= ch \") (recur (string-end s (inc i))
+                             depth from)
+            (and (= ch \-) (< (inc i) n) (= \> (.charAt s (inc i)))) (recur (+ i 2) depth from)
+            (contains? #{\< \( \[ \{} ch) (recur (inc i) (inc depth) from)
+            (contains? #{\> \) \] \}} ch) (recur (inc i) (dec depth) from)
+            (and (= ch \,) (zero? depth)) (do (.add out (.trim (subs s from i))) (recur (inc i) depth (inc i)))
+            :else (recur (inc i) depth from)))))))
+
+(defn- last-top-group
+  "[start end] of the last top-level parenthesized group of `s` (the indices of its `(` and its `)`), nil when none."
+  [^String s]
+  (let [n (.length s)]
+    (loop [i 0 depth 0 open -1 found nil]
+      (if (>= i n)
+        found
+        (let [ch (.charAt s i)]
+          (cond
+            (= ch \") (recur (string-end s (inc i))
+                             depth open found)
+            (and (= ch \-) (< (inc i) n) (= \> (.charAt s (inc i)))) (recur (+ i 2) depth open found)
+            (contains? #{\< \( \[ \{} ch) (recur (inc i) (inc depth) (if (and (zero? depth) (= ch \()) i open) found)
+            (contains? #{\> \) \] \}} ch) (recur (inc i) (dec depth) open (if (and (= 1 depth) (= ch \))) [open i] found))
+            :else (recur (inc i) depth open found)))))))
+
+(defn- text-context [p] (or p (l/state "")))
+
+(defn- pretty-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp: dispatchParse (parsePrettyLLVMType): an LLVM type's keyword without its
+  ;; prefix, any other type in full
+  [p ^String s]
+  (let [kw (re-find #"^[a-z_0-9]+" s)]
+    (c/parse-type-text (text-context p) (if (contains? llvm-type-keywords kw) (str "!llvm." s) s))))
+
+(defn- llvm-body
+  "The text between `!llvm.KIND<` and the last `>` of the type's text, nil when the type is not an LLVM `KIND` with a body."
+  [t ^String kind]
+  (let [s (c/type-text t) pre (str "!llvm." kind "<")]
+    (when (and (.startsWith s pre) (.endsWith s ">")) (subs s (.length pre) (dec (.length s))))))
+
+(defn llvm-function-type-parts
+  "[result params var-arg] of an LLVMFunctionType."
+  ([t] (llvm-function-type-parts nil t))
+  ([p t]
+   (if-let [g (f-fn 'llvm-function-type-parts)]
+     (g t)
+     (let [body (llvm-body t "func")
+           [a b] (last-top-group body)
+           params (split-top (subs body (inc (long a)) b))
+           var-arg (= "..." (peek params))]
+       [(pretty-type p (.trim (subs body 0 a)))
+        (mapv #(pretty-type p %) (if var-arg (pop params) params))
+        var-arg]))))
+
+(defn llvm-struct-body
+  "LLVMStructType::getBody: the element types ([] for an opaque or a recursive reference)."
+  ([t] (llvm-struct-body nil t))
+  ([p t]
+   (if-let [g (f-fn 'llvm-struct-body)]
+     (g t)
+     (let [body (llvm-body t "struct")]
+       (if-let [[a b] (when body (last-top-group body))]
+         (mapv #(pretty-type p %) (split-top (subs body (inc (long a)) b)))
+         [])))))
+
+(defn- array-parts [p t]
+  (let [[_ n e] (re-matches #"(?s)\s*([0-9]+)\s*x\s*(.*)" (llvm-body t "array"))]
+    [(Long/parseLong n) (pretty-type p (.trim ^String e))]))
+
+(defn llvm-array-element-type
+  ([t] (llvm-array-element-type nil t))
+  ([p t] (if-let [g (f-fn 'llvm-array-element-type)] (g t) (second (array-parts p t)))))
+
+(defn llvm-array-num-elements
+  ([t] (llvm-array-num-elements nil t))
+  ([p t] (if-let [g (f-fn 'llvm-array-num-elements)] (g t) (first (array-parts p t)))))
+
+(def ^:private float-type-names #{"bf16" "f16" "f32" "f64" "f80" "f128"})
+
+(defn- signless-int? [t] (and (symbol? t) (re-matches #"i[0-9]+" (name t))))
+
+(defn- compatible-ptr-type?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatiblePtrType: a PtrLikeTypeInterface without metadata or element type
+  ;; whose memory space is an LLVMAddrSpaceAttrInterface (#llvm.address_space, #nvvm.memory_space): ptr.ptr's
+  [t]
+  (let [s (c/type-text t)]
+    (or (.startsWith s "!ptr.ptr<#llvm.address_space<") (.startsWith s "!ptr.ptr<#nvvm.memory_space<"))))
+
+(defn compatible-type?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleImpl (LLVMDialect::isCompatibleType)
+  ([t] (compatible-type? nil t))
+  ([p t]
+   (cond
+     (signless-int? t) true
+     (and (symbol? t) (contains? (conj float-type-names "token") (name t))) true
+     (c/vector-type? t) (and (= 1 (c/rank t)) (compatible-type? p (c/element-type t)))
+     :else
+     (case (llvm-type-kind t)
+       ("ptr" "byte" "label" "metadata" "ppc_fp128" "void" "x86_amx") true
+       "struct" (every? #(compatible-type? p %) (llvm-struct-body p t))
+       "func" (let [[r ps] (llvm-function-type-parts p t)] (and (compatible-type? p r) (every? #(compatible-type? p %) ps)))
+       "array" (compatible-type? p (llvm-array-element-type p t))
+       "target" true
+       (compatible-ptr-type? t)))))
+
+(defn compatible-vector-type?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleVectorType
+  [t]
+  (and (c/vector-type? t) (= 1 (c/rank t))
+       (let [e (c/element-type t)]
+         (or (signless-int? e)
+             (and (symbol? e) (contains? float-type-names (name e)))
+             (contains? #{"byte" "ptr"} (llvm-type-kind e))))))
+
+(defn vector-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: getVectorType(elementType, numElements, isScalable)
+  [elt n scalable]
+  (c/vector-type [n] elt [scalable]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the enums (EnumsGen's stringify, symbolize and getMaxEnumValFor over mlir/ods.edn's :enums)
+
+(defn stringify-enum
+  "stringifyX(value): the case's string, \"\" when no case has the value."
+  ^String [def-name v]
+  (or (some (fn [cs] (when (= (long v) (long (:value cs))) (or (:string cs) ""))) (:cases (c/ods-enum def-name))) ""))
+
+(defn symbolize-enum
+  "symbolizeX(str): the value of the case spelled `s`, nil when none."
+  [def-name ^String s]
+  (some (fn [cs] (when (= s (or (:string cs) "")) (:value cs))) (:cases (c/ods-enum def-name))))
+
+(defn max-enum-val [def-name] (reduce max 0 (map :value (:cases (c/ods-enum def-name)))))
+
+(defn parse-optional-keyword-alternative
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseOptionalKeywordAlternative
+  "The position in `keywords` of the keyword parsed, -1 when none."
+  ^long [p keywords]
+  (loop [i 0]
+    (cond (>= i (count keywords)) -1
+          (let [k ^String (nth keywords i)] (and (pos? (.length k)) (asm/parse-optional-keyword p k))) i
+          :else (recur (inc i)))))
+
+(defn parse-optional-llvm-keyword
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseOptionalLLVMKeyword
+  "The enum's value of the keyword parsed (the enum's strings for 0..max, in that order), else `default`."
+  ^long [p def-name ^long default]
+  (let [names (mapv #(stringify-enum def-name %) (range (inc (long (max-enum-val def-name)))))
+        index (parse-optional-keyword-alternative p names)]
+    (if (= -1 index) default index)))
+
+(defn linkage-attr [p v] (llvm-attr p (str "linkage<" (stringify-enum "LinkageEnum" v) ">")))
+(defn cconv-attr [p v] (llvm-attr p (str "cconv<" (stringify-enum "CConvEnum" v) ">")))
+(defn tailcallkind-attr [p v] (llvm-attr p (str "tailcallkind<" (stringify-enum "TailCallKindEnum" v) ">")))
+
+(defn enum-value
+  "An LLVM enum attribute's value (its keyword symbolized), `default` when the attribute is absent."
+  [def-name a default]
+  (if (nil? a) default (or (symbolize-enum def-name (enum-attr-string a)) default)))
+
+(defn- i64-value [a default] (if (nil? a) default (or (c/int-value a) default)))
+
+(defn process-fmf-attr
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: processFMFAttr: fastmathFlags dropped when it is the default (none)
+  [attrs]
+  (vec (remove (fn [[k v]] (and (= "fastmathFlags" k) (= "#llvm.fastmath<none>" (c/attribute-text v)))) attrs)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; operand bundles
+
+(defn- print-one-op-bundle
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printOneOpBundle
+  [q operands operand-types ^String tag]
+  ;; OpAsmPrinter::printString: the quoted, escaped string, as a StringAttr prints
+  (asm/print-attribute q tag)
+  (asm/print-string q "(")
+  (when (seq operands)
+    (asm/print-operands q operands)
+    (asm/print-string q " : ")
+    (dotimes [i (count operand-types)]
+      (when (pos? i) (asm/print-string q ", "))
+      (asm/print-type q (nth operand-types i))))
+  (asm/print-string q ")"))
+
+(defn print-op-bundles
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printOpBundles
+  "`operands` and `types` grouped by bundle; `tags` the op_bundle_tags ArrayAttr."
+  [q _op operands types tags]
+  (when (seq operands)
+    (asm/print-string q "[")
+    (dotimes [i (count operands)]
+      (when (pos? i) (asm/print-string q ", "))
+      (print-one-op-bundle q (nth operands i) (nth types i) (nth tags i)))
+    (asm/print-string q "]")))
+
+(defn- parse-one-op-bundle
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseOneOpBundle
+  [p ^java.util.ArrayList operands ^java.util.ArrayList types ^java.util.ArrayList tags]
+  (let [current-parser-loc (c/current-location p)
+        tag (or (asm/parse-optional-string p) (c/emit-error! p current-parser-loc "expect operand bundle tag"))]
+    (asm/parse-lparen p)
+    (let [[os ts] (if-not (asm/parse-optional-rparen p)
+                    (let [os (asm/parse-operand-list p)]
+                      (asm/parse-colon p)
+                      (let [ts (asm/parse-type-list p)] (asm/parse-rparen p) [os ts]))
+                    [[] []])]
+      (.add operands (vec os)) (.add types (vec ts)) (.add tags tag))))
+
+(defn parse-op-bundles
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseOpBundles
+  "nil when no `[` follows (std::nullopt), else [operand-groups type-groups tags] (tags nil for `[]`)."
+  [p]
+  (when (asm/parse-optional-lsquare p)
+    (if (asm/parse-optional-rsquare p)
+      [[] [] nil]
+      (let [operands (java.util.ArrayList.) types (java.util.ArrayList.) tags (java.util.ArrayList.)]
+        (asm/parse-comma-separated-list p :none #(parse-one-op-bundle p operands types tags))
+        (asm/parse-rsquare p)
+        [(vec operands) (vec types) (vec tags)]))))
+
+(defn- resolve-op-bundle-operands
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: resolveOpBundleOperands
+  [p ^long loc state operands types ^String sizes-name]
+  (dotimes [i (count operands)]
+    (let [os (nth operands i) ts (nth types i)]
+      (when-not (= (count os) (count ts))
+        (c/emit-error! p loc (str "expected " (count os) " types for operand bundle operands for operand bundle #0"
+                                  ", but actually got " (count ts))))
+      (asm/resolve-operands p os ts loc state)))
+  (asm/add-attribute! state sizes-name (c/dense-i32-array (map count operands))))
+
+(defn- op-bundle-groups
+  "An operation's op_bundle_operands grouped by op_bundle_sizes, with their types: [groups type-groups]."
+  [op ^long start]
+  (let [sizes (or (c/array-values (c/get-attr op "op_bundle_sizes")) [])
+        os (vec (drop start (asm/op-operands op)))
+        ts (vec (drop start (asm/op-operand-types op)))]
+    (loop [i 0 at 0 gs [] tgs []]
+      (if (>= i (count sizes)) [gs tgs]
+          (let [n (long (nth sizes i))]
+            (recur (inc i) (+ at n) (conj gs (subvec os at (+ at n))) (conj tgs (subvec ts at (+ at n)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.icmp, llvm.fcmp
+
+(defn- print-cmp
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: ICmpOp::print, FCmpOp::print
+  [q op ^String enum fcmp]
+  (let [[lhs rhs] (asm/op-operands op)]
+    (asm/print-string q (str " \"" (stringify-enum enum (i64-value (c/get-attr op "predicate") 0)) "\" "))
+    (asm/print-operand q lhs) (asm/print-string q ", ") (asm/print-operand q rhs)
+    (asm/print-optional-attr-dict q (if fcmp (process-fmf-attr (c/get-attrs op)) (c/get-attrs op)) ["predicate"])
+    (asm/print-string q " : ")
+    (asm/print-type q (first (asm/op-operand-types op)))))
+
+(defn- parse-cmp
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseCmpOp
+  [p state ^String enum]
+  (let [predicate-loc (c/current-location p)
+        predicate-attr (asm/parse-attribute p)
+        _ (when-not (string? predicate-attr)
+            (c/emit-error! p predicate-loc "invalid kind of attribute specified"))
+        lhs (asm/parse-operand p)
+        _ (asm/parse-comma p)
+        rhs (asm/parse-operand p)
+        attrs (asm/parse-optional-attr-dict p)
+        _ (asm/parse-colon p)
+        trailing-type-loc (c/current-location p)
+        type (asm/parse-type p)]
+    (asm/resolve-operand p lhs type state)
+    (asm/resolve-operand p rhs type state)
+    (doseq [[k v] attrs] (asm/add-attribute! state (c/attr-name k) v))
+    ;; Replace the string attribute `predicate` with an integer attribute.
+    (let [predicate (symbolize-enum enum predicate-attr)]
+      (when-not predicate
+        (c/emit-error! p predicate-loc (str "'" predicate-attr "' is an incorrect value of the 'predicate' attribute")))
+      (asm/add-attribute! state "predicate" (c/i64-attr predicate)))
+    ;; The result type is either i1 or a vector type <? x i1> if the inputs are vectors.
+    (when-not (compatible-type? p type)
+      (c/emit-error! p trailing-type-loc "expected LLVM dialect-compatible type"))
+    (asm/add-types! state [(if (compatible-vector-type? type) (c/vector-type (c/shape type) 'i1 (c/scalable-dims type)) 'i1)])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.alloca
+
+(defn- print-alloca
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AllocaOp::print
+  [q op]
+  (let [fun-ty (c/fn-type [(first (asm/op-operand-types op))] [(first (asm/op-result-types op))])
+        alignment (c/get-attr op "alignment")]
+    (when (c/has-attr? op "inalloca") (asm/print-string q " inalloca"))
+    (asm/print-string q " ") (asm/print-operand q (first (asm/op-operands op)))
+    (asm/print-string q " x ") (asm/print-type q (c/get-attr op "elem_type"))
+    (if (and alignment (not= 0 (c/int-value alignment)))
+      (asm/print-optional-attr-dict q (c/get-attrs op) ["elem_type" "inalloca"])
+      (asm/print-optional-attr-dict q (c/get-attrs op) ["alignment" "elem_type" "inalloca"]))
+    (asm/print-string q " : ")
+    (asm/print-type q fun-ty)))
+
+(defn- parse-alloca
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AllocaOp::parse
+  [p state]
+  (when (asm/parse-optional-keyword p "inalloca") (asm/add-attribute! state "inalloca" c/unit-attr))
+  (let [array-size (asm/parse-operand p)
+        _ (asm/parse-keyword p "x")
+        elem-type (asm/parse-type p)
+        attrs (vec (asm/parse-optional-attr-dict p))
+        _ (asm/parse-colon p)
+        trailing-type-loc (c/current-location p)
+        type (asm/parse-type p)
+        alignment (c/pairs-get attrs "alignment")
+        attrs (if (c/pairs-has? attrs "alignment")
+                (let [v (c/int-value alignment)]
+                  (when (nil? v) (c/emit-error! p (c/name-loc p) "expected integer alignment"))
+                  (if (zero? v) (vec (remove #(= "alignment" (c/attr-name (first %))) attrs)) attrs))
+                attrs)]
+    (doseq [[k v] attrs] (asm/add-attribute! state (c/attr-name k) v))
+    ;; Extract the result type from the trailing function type.
+    (when-not (and (c/fn-type? type) (= 1 (count (c/fn-inputs type))) (= 1 (count (c/fn-results type))))
+      (c/emit-error! p trailing-type-loc "expected trailing function type with one argument and one result"))
+    (asm/resolve-operand p array-size (first (c/fn-inputs type)) state)
+    (let [result-type (first (c/fn-results type))]
+      (when (= "ptr" (llvm-type-kind result-type)) (asm/add-attribute! state "elem_type" elem-type))
+      (asm/add-types! state [result-type]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.call, llvm.invoke, llvm.call_intrinsic
+
+(defn- parse-call-type-and-resolve-operands
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseCallTypeAndResolveOperands
+  "[arg-attrs result-attrs]."
+  [p state is-direct operands]
+  (let [trailing-types-loc (c/current-location p)
+        _ (asm/parse-colon p)
+        types (if is-direct
+                []
+                (let [t (asm/parse-type p)]
+                  (when-not (asm/parse-optional-comma p)
+                    (c/emit-error! p trailing-types-loc "expected indirect call to have 2 trailing types"))
+                  [t]))
+        msg (if is-direct "expected direct call to have 1 trailing types" "expected trailing function type")
+        ;; a failure that emitted its own diagnostic is followed by this one (chain-error!); parseFunctionSignature's
+        ;; silent failure (no `->`) by this one alone
+        sig (c/or-chain-error p trailing-types-loc msg (f/parse-function-signature p))]
+    (when (nil? sig) (c/emit-error! p trailing-types-loc msg))
+    (let [{:keys [arg-types arg-attrs result-types result-attrs]} sig]
+      (when (> (count result-types) 1)
+        (c/emit-error! p trailing-types-loc "expected function with 0 or 1 result"))
+      (when (and (= 1 (count result-types)) (void-type? (first result-types)))
+        (c/emit-error! p trailing-types-loc "expected a non-void result type"))
+      ;; The head element of the types list matches the callee type for indirect calls, while the types list is empty
+      ;; for direct calls. Append the function input types to resolve the call operation operands.
+      (asm/resolve-operands p operands (into types arg-types) (c/name-loc p) state)
+      (when (seq result-types) (asm/add-types! state result-types))
+      [arg-attrs result-attrs])))
+
+(defn- parse-optional-call-func-ptr
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseOptionalCallFuncPtr
+  [p]
+  (when-let [o (asm/parse-optional-operand p)] [o]))
+
+(defn- parse-var-callee-type [p state]
+  (when (asm/parse-optional-keyword p "vararg")
+    (asm/parse-lparen p)
+    (asm/add-attribute! state "var_callee_type" (asm/parse-attribute p))
+    (asm/parse-rparen p)))
+
+(defn- parse-call
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: CallOp::parse
+  [p state]
+  ;; Default to C Calling Convention if no keyword is provided.
+  (asm/add-attribute! state "CConv" (cconv-attr p (parse-optional-llvm-keyword p "CConvEnum" 0)))
+  (asm/add-attribute! state "TailCallKind" (tailcallkind-attr p (parse-optional-llvm-keyword p "TailCallKindEnum" 0)))
+  ;; Parse a function pointer for indirect calls.
+  (let [fptr (parse-optional-call-func-ptr p)
+        is-direct (nil? fptr)]
+    ;; Parse a function identifier for direct calls.
+    (when is-direct (asm/add-attribute! state "callee" (c/parse-symbol-ref-attr p)))
+    (let [operands (into (vec fptr) (asm/parse-operand-list p :paren))]
+      (parse-var-callee-type p state)
+      (let [op-bundles-loc (c/current-location p)
+            [b-operands b-types b-tags] (or (parse-op-bundles p) [[] [] nil])]
+        (when (seq b-tags) (asm/add-attribute! state "op_bundle_tags" b-tags))
+        (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+        ;; Parse the trailing type list and resolve the operands.
+        (let [[arg-attrs result-attrs] (parse-call-type-and-resolve-operands p state is-direct operands)]
+          (f/add-arg-and-result-attrs state arg-attrs result-attrs "arg_attrs" "res_attrs"))
+        (resolve-op-bundle-operands p op-bundles-loc state b-operands b-types "op_bundle_sizes")
+        (asm/add-attribute! state "operandSegmentSizes"
+                            (c/dense-i32-array [(count operands) (reduce + 0 (map count b-operands))]))))))
+
+(defn- callee-name [op] (let [s (c/get-attr op "callee")] (when s (second s))))
+
+(defn- print-call
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: CallOp::print
+  [q op]
+  (let [callee (callee-name op)
+        is-direct (some? callee)
+        segs (or (c/array-values (c/get-attr op "operandSegmentSizes")) [(count (asm/op-operands op)) 0])
+        callee-operands (subvec (vec (asm/op-operands op)) 0 (first segs))
+        callee-types (subvec (vec (asm/op-operand-types op)) 0 (first segs))
+        args (vec (drop (if is-direct 0 1) callee-operands))
+        arg-types (vec (drop (if is-direct 0 1) callee-types))
+        cconv (enum-value "CConvEnum" (c/get-attr op "CConv") 0)
+        tck (enum-value "TailCallKindEnum" (c/get-attr op "TailCallKind") 0)]
+    (asm/print-string q " ")
+    ;; Print calling convention.
+    (when (not= 0 cconv) (asm/print-string q (str (stringify-enum "CConvEnum" cconv) " ")))
+    (when (not= 0 tck) (asm/print-string q (str (stringify-enum "TailCallKindEnum" tck) " ")))
+    ;; Print the direct callee if present as a function attribute, or an indirect callee (first operand) otherwise.
+    (if is-direct (asm/print-symbol-name q callee) (asm/print-operand q (first callee-operands)))
+    (asm/print-string q "(") (asm/print-operands q args) (asm/print-string q ")")
+    ;; Print the variadic callee type if the call is variadic.
+    (when-let [v (c/get-attr op "var_callee_type")]
+      (asm/print-string q " vararg(") (asm/print-type q v) (asm/print-string q ")"))
+    (let [[gs tgs] (op-bundle-groups op (first segs))]
+      (when (seq gs)
+        (asm/print-string q " ")
+        (print-op-bundles q op gs tgs (c/get-attr op "op_bundle_tags"))))
+    (asm/print-optional-attr-dict q (process-fmf-attr (c/get-attrs op))
+                                  ["callee" "TailCallKind" "var_callee_type" "CConv" "operandSegmentSizes" "op_bundle_sizes"
+                                   "op_bundle_tags" "arg_attrs" "res_attrs"])
+    (asm/print-string q " : ")
+    (when-not is-direct (asm/print-type q (first callee-types)) (asm/print-string q ", "))
+    ;; Reconstruct the MLIR function type from operand and result types.
+    (f/print-function-signature q arg-types (c/get-attr op "arg_attrs") false (vec (asm/op-result-types op))
+                                (c/get-attr op "res_attrs"))))
+
+(defn- parse-invoke
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: InvokeOp::parse
+  [p state]
+  (asm/add-attribute! state "CConv" (cconv-attr p (parse-optional-llvm-keyword p "CConvEnum" 0)))
+  (let [fptr (parse-optional-call-func-ptr p)
+        is-direct (nil? fptr)]
+    (when is-direct (asm/add-attribute! state "callee" (c/parse-symbol-ref-attr p)))
+    (let [operands (into (vec fptr) (asm/parse-operand-list p :paren))
+          _ (asm/parse-keyword p "to")
+          [normal-dest normal-operands normal-types] (asm/parse-successor-and-use-list p)
+          _ (asm/parse-keyword p "unwind")
+          [unwind-dest unwind-operands unwind-types] (asm/parse-successor-and-use-list p)]
+      (parse-var-callee-type p state)
+      (let [op-bundles-loc (c/current-location p)
+            [b-operands b-types b-tags] (or (parse-op-bundles p) [[] [] nil])]
+        (when (seq b-tags) (asm/add-attribute! state "op_bundle_tags" b-tags))
+        (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+        (let [[arg-attrs result-attrs] (parse-call-type-and-resolve-operands p state is-direct operands)]
+          (f/add-arg-and-result-attrs state arg-attrs result-attrs "arg_attrs" "res_attrs"))
+        (resolve-op-bundle-operands p op-bundles-loc state b-operands b-types "op_bundle_sizes")
+        (asm/add-successors! state [normal-dest unwind-dest])
+        (asm/resolve-operands p normal-operands normal-types state)
+        (asm/resolve-operands p unwind-operands unwind-types state)
+        (asm/add-attribute! state "operandSegmentSizes"
+                            (c/dense-i32-array [(count operands) (count normal-operands) (count unwind-operands)
+                                                (reduce + 0 (map count b-operands))]))))))
+
+(defn- print-invoke
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: InvokeOp::print
+  [q op]
+  (let [callee (callee-name op)
+        is-direct (some? callee)
+        [n-callee n-normal n-unwind] (c/array-values (c/get-attr op "operandSegmentSizes"))
+        os (vec (asm/op-operands op)) ts (vec (asm/op-operand-types op))
+        callee-operands (subvec os 0 n-callee)
+        callee-types (subvec ts 0 n-callee)
+        normal (subvec os n-callee (+ n-callee n-normal))
+        normal-types (subvec ts n-callee (+ n-callee n-normal))
+        unwind (subvec os (+ n-callee n-normal) (+ n-callee n-normal n-unwind))
+        unwind-types (subvec ts (+ n-callee n-normal) (+ n-callee n-normal n-unwind))
+        [normal-dest unwind-dest] (asm/op-successors op)
+        cconv (enum-value "CConvEnum" (c/get-attr op "CConv") 0)]
+    (asm/print-string q " ")
+    (when (not= 0 cconv) (asm/print-string q (str (stringify-enum "CConvEnum" cconv) " ")))
+    (if is-direct (asm/print-symbol-name q callee) (asm/print-operand q (first callee-operands)))
+    (asm/print-string q "(") (asm/print-operands q (drop (if is-direct 0 1) callee-operands)) (asm/print-string q ")")
+    (asm/print-string q " to ")
+    (asm/print-successor-and-use-list q normal-dest normal normal-types)
+    (asm/print-string q " unwind ")
+    (asm/print-successor-and-use-list q unwind-dest unwind unwind-types)
+    (when-let [v (c/get-attr op "var_callee_type")]
+      (asm/print-string q " vararg(") (asm/print-type q v) (asm/print-string q ")"))
+    (let [[gs tgs] (op-bundle-groups op (+ n-callee n-normal n-unwind))]
+      (when (seq gs)
+        (asm/print-string q " ")
+        (print-op-bundles q op gs tgs (c/get-attr op "op_bundle_tags"))))
+    (asm/print-optional-attr-dict q (c/get-attrs op)
+                                  ["callee" "operandSegmentSizes" "CConv" "var_callee_type" "op_bundle_sizes" "op_bundle_tags"
+                                   "arg_attrs" "res_attrs"])
+    (asm/print-string q " : ")
+    (when-not is-direct (asm/print-type q (first callee-types)) (asm/print-string q ", "))
+    (f/print-function-signature q (vec (drop (if is-direct 0 1) callee-types)) (c/get-attr op "arg_attrs") false
+                                (vec (asm/op-result-types op)) (c/get-attr op "res_attrs"))))
+
+(defn- parse-call-intrinsic
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: CallIntrinsicOp::parse
+  [p state]
+  ;; Parse intrinsic name.
+  (asm/add-attribute! state "intrin" (asm/parse-custom-attribute-with-fallback p nil "StringAttr"))
+  (asm/parse-lparen p)
+  (let [operands (asm/parse-operand-list p)]
+    (asm/parse-rparen p)
+    (let [op-bundles-loc (c/current-location p)
+          [b-operands b-types b-tags] (or (parse-op-bundles p) [[] [] nil])]
+      (when (seq b-tags) (asm/add-attribute! state "op_bundle_tags" b-tags))
+      (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+      (let [[arg-attrs result-attrs] (parse-call-type-and-resolve-operands p state true operands)]
+        (f/add-arg-and-result-attrs state arg-attrs result-attrs "arg_attrs" "res_attrs"))
+      (resolve-op-bundle-operands p op-bundles-loc state b-operands b-types "op_bundle_sizes")
+      (asm/add-attribute! state "operandSegmentSizes"
+                          (c/dense-i32-array [(count operands) (reduce + 0 (map count b-operands))])))))
+
+(defn- print-call-intrinsic
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: CallIntrinsicOp::print
+  [q op]
+  (let [segs (or (c/array-values (c/get-attr op "operandSegmentSizes")) [(count (asm/op-operands op)) 0])
+        args (subvec (vec (asm/op-operands op)) 0 (first segs))
+        arg-types (subvec (vec (asm/op-operand-types op)) 0 (first segs))]
+    (asm/print-string q " ")
+    (asm/print-attribute-without-type q (c/get-attr op "intrin"))
+    (asm/print-string q "(") (asm/print-operands q args) (asm/print-string q ")")
+    (let [[gs tgs] (op-bundle-groups op (first segs))]
+      (when (seq gs)
+        (asm/print-string q " ")
+        (print-op-bundles q op gs tgs (c/get-attr op "op_bundle_tags"))))
+    (asm/print-optional-attr-dict q (process-fmf-attr (c/get-attrs op))
+                                  ["operandSegmentSizes" "op_bundle_sizes" "intrin" "op_bundle_tags" "arg_attrs" "res_attrs"])
+    (asm/print-string q " : ")
+    (f/print-function-signature q arg-types (c/get-attr op "arg_attrs") false (vec (asm/op-result-types op))
+                                (c/get-attr op "res_attrs"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.landingpad
+
+(defn- print-landingpad
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LandingpadOp::print
+  [q op]
+  (asm/print-string q (if (c/has-attr? op "cleanup") " cleanup " " "))
+  ;; Clauses: similar to llvm - if clause is an array type then it is filter clause else catch clause
+  (doseq [[v t] (map vector (asm/op-operands op) (asm/op-operand-types op))]
+    (asm/print-string q (str "(" (if (= "array" (llvm-type-kind t)) "filter " "catch ")))
+    (asm/print-operand q v) (asm/print-string q " : ") (asm/print-type q t) (asm/print-string q ") "))
+  (asm/print-optional-attr-dict q (c/get-attrs op) ["cleanup"])
+  (asm/print-string q ": ")
+  (asm/print-type q (first (asm/op-result-types op))))
+
+(defn- parse-landingpad
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LandingpadOp::parse
+  [p state]
+  ;; Check for cleanup
+  (when (asm/parse-optional-keyword p "cleanup") (asm/add-attribute! state "cleanup" c/unit-attr))
+  ;; Parse clauses with types
+  (while (and (asm/parse-optional-lparen p)
+              (or (asm/parse-optional-keyword p "filter") (asm/parse-optional-keyword p "catch")))
+    (let [operand (asm/parse-operand p)]
+      (asm/parse-colon p)
+      (asm/resolve-operand p operand (asm/parse-type p) state)
+      (asm/parse-rparen p)))
+  (asm/parse-colon p)
+  (asm/add-types! state [(asm/parse-type p)]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.mlir.global, llvm.mlir.alias
+
+(defn- string-attr? "A StringAttr's form: a string, or `(str S T)` with its type." [a]
+  (or (string? a) (and (seq? a) (= 'str (first a)))))
+
+(defn- string-attr-value ^String [a] (if (string? a) a (second a)))
+
+(defn- print-common-global-and-alias
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printCommonGlobalAndAlias
+  [q op]
+  (asm/print-string q (str " " (stringify-enum "LinkageEnum" (enum-value "LinkageEnum" (c/get-attr op "linkage") 0)) " "))
+  (let [visibility (stringify-enum "Visibility" (i64-value (c/get-attr op "visibility_") 0))]
+    (when (seq visibility) (asm/print-string q (str visibility " "))))
+  (when (c/has-attr? op "thread_local_") (asm/print-string q "thread_local "))
+  (when-let [u (c/get-attr op "unnamed_addr")]
+    (let [s (stringify-enum "UnnamedAddr" (c/int-value u))]
+      (when (seq s) (asm/print-string q (str s " "))))))
+
+(defn- parse-common-global-and-alias
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: parseCommonGlobalAndAlias
+  [p state]
+  ;; Parse optional linkage, default to External.
+  (asm/add-attribute! state "linkage" (linkage-attr p (parse-optional-llvm-keyword p "LinkageEnum" 0)))
+  ;; Parse optional visibility, default to Default.
+  (asm/add-attribute! state "visibility_" (c/i64-attr (parse-optional-llvm-keyword p "Visibility" 0)))
+  (when (asm/parse-optional-keyword p "thread_local") (asm/add-attribute! state "thread_local_" c/unit-attr))
+  ;; Parse optional UnnamedAddr, default to None.
+  (asm/add-attribute! state "unnamed_addr" (c/i64-attr (parse-optional-llvm-keyword p "UnnamedAddr" 0))))
+
+(defn- print-global
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: GlobalOp::print
+  [q op]
+  (print-common-global-and-alias q op)
+  (when (c/has-attr? op "constant") (asm/print-string q "constant "))
+  (asm/print-symbol-name q (c/get-attr op "sym_name"))
+  (asm/print-string q "(")
+  (let [value (c/get-attr op "value")]
+    (when (some? value) (asm/print-attribute q value))
+    (asm/print-string q ")")
+    (when-let [comdat (c/get-attr op "comdat")]
+      (asm/print-string q " comdat(") (asm/print-attribute q comdat) (asm/print-string q ")"))
+    ;; Note that the alignment attribute is printed using the default syntax here, even though it is an inherent attribute
+    (asm/print-optional-attr-dict q (c/get-attrs op)
+                                  ["sym_name" "global_type" "constant" "value" "linkage" "unnamed_addr" "thread_local_"
+                                   "visibility_" "comdat"])
+    ;; Print the trailing type unless it's a string global.
+    (when-not (string-attr? value)
+      (asm/print-string q " : ")
+      (asm/print-type q (c/get-attr op "global_type"))
+      (let [initializer (first (asm/op-regions op))]
+        (when-not (c/region-empty? initializer)
+          (asm/print-string q " ")
+          (asm/print-region q initializer false true false))))))
+
+(defn- parse-global
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: GlobalOp::parse
+  [p state]
+  (parse-common-global-and-alias p state)
+  (when (asm/parse-optional-keyword p "constant") (asm/add-attribute! state "constant" c/unit-attr))
+  (asm/add-attribute! state "sym_name" (asm/parse-symbol-name p))
+  (asm/parse-lparen p)
+  (let [value (when-not (asm/parse-optional-rparen p)
+                (let [v (asm/parse-attribute p)]
+                  (asm/add-attribute! state "value" v)
+                  (asm/parse-rparen p)
+                  v))]
+    (when (asm/parse-optional-keyword p "comdat")
+      (asm/parse-lparen p)
+      (let [comdat (c/parse-symbol-ref-attr p)]
+        (asm/parse-rparen p)
+        (asm/add-attribute! state "comdat" comdat)))
+    (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+    (let [types (or (asm/parse-optional-colon-type-list p) [])]
+      (when (> (count types) 1) (c/emit-error! p (c/name-loc p) "expected zero or one type"))
+      (let [type (if (empty? types)
+                   (if (string-attr? value)
+                     (llvm-type p (str "array<" (c/string-byte-length (string-attr-value value)) " x i8>"))
+                     (c/emit-error! p (c/name-loc p) "type can only be omitted for string globals"))
+                   (first types))
+            region (when (seq types) (asm/parse-optional-region p [] false))]
+        (asm/add-region! state (or region c/empty-region))
+        (asm/add-attribute! state "global_type" type)))))
+
+(defn- print-alias
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AliasOp::print
+  [q op]
+  (print-common-global-and-alias q op)
+  (asm/print-symbol-name q (c/get-attr op "sym_name"))
+  (asm/print-optional-attr-dict q (c/get-attrs op)
+                                ["sym_name" "alias_type" "linkage" "unnamed_addr" "thread_local_" "visibility_"])
+  ;; Print the trailing type.
+  (asm/print-string q " : ") (asm/print-type q (c/get-attr op "alias_type")) (asm/print-string q " ")
+  ;; Print the initializer region.
+  (asm/print-region q (first (asm/op-regions op)) false true false))
+
+(defn- parse-alias
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: AliasOp::parse
+  [p state]
+  (parse-common-global-and-alias p state)
+  (asm/add-attribute! state "sym_name" (asm/parse-symbol-name p))
+  (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+  (let [types (or (asm/parse-optional-colon-type-list p) [])]
+    (when (> (count types) 1) (c/emit-error! p (c/name-loc p) "expected zero or one type"))
+    (asm/add-region! state (asm/parse-region p []))
+    (asm/add-attribute! state "alias_type" (first types))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.func
+
+(defn- build-llvm-function-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: buildLLVMFunctionType
+  [p ^long loc inputs outputs variadic]
+  (when (> (count outputs) 1)
+    (c/emit-error! p loc "failed to construct function type: expected zero or one function result"))
+  ;; Convert inputs to LLVM types, exit early on error.
+  (doseq [t inputs]
+    (when-not (compatible-type? p t)
+      (c/emit-error! p loc "failed to construct function type: expected LLVM type for function arguments")))
+  ;; No output is denoted as "void" in LLVM type system.
+  (let [llvm-output (if (empty? outputs) (llvm-void-type p) (first outputs))]
+    (when-not (compatible-type? p llvm-output)
+      (c/emit-error! p loc (str "failed to construct function type: expected LLVM type for function results"
+                                (c/type-text llvm-output))))
+    (llvm-function-type p llvm-output inputs variadic)))
+
+(defn- parse-llvm-func
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LLVMFuncOp::parse
+  [p state]
+  ;; Default to external linkage if no keyword is provided.
+  (asm/add-attribute! state "linkage" (linkage-attr p (parse-optional-llvm-keyword p "LinkageEnum" 0)))
+  ;; Parse optional visibility, default to Default.
+  (asm/add-attribute! state "visibility_" (c/i64-attr (parse-optional-llvm-keyword p "Visibility" 0)))
+  ;; Parse optional UnnamedAddr, default to None.
+  (asm/add-attribute! state "unnamed_addr" (c/i64-attr (parse-optional-llvm-keyword p "UnnamedAddr" 0)))
+  ;; Default to C Calling Convention if no keyword is provided.
+  (asm/add-attribute! state "CConv" (cconv-attr p (parse-optional-llvm-keyword p "CConvEnum" 0)))
+  (let [signature-location (c/current-location p)
+        _ (asm/add-attribute! state "sym_name" (asm/parse-symbol-name p))
+        {:keys [arguments is-variadic result-types result-attrs]} (f/parse-function-signature-with-arguments p true)
+        type (build-llvm-function-type p signature-location (mapv :type arguments) result-types is-variadic)]
+    (asm/add-attribute! state "function_type" type)
+    (when (asm/parse-optional-keyword p "vscale_range")
+      (asm/parse-lparen p)
+      (let [min-range (asm/parse-integer p)
+            _ (asm/parse-comma p)
+            max-range (asm/parse-integer p)]
+        (asm/parse-rparen p)
+        (asm/add-attribute! state "vscale_range"
+                            (llvm-attr p (str "vscale_range<minRange = " min-range " : i32, maxRange = " max-range " : i32>")))))
+    ;; Parse the optional comdat selector.
+    (when (asm/parse-optional-keyword p "comdat")
+      (asm/parse-lparen p)
+      (let [comdat (c/parse-symbol-ref-attr p)]
+        (asm/parse-rparen p)
+        (asm/add-attribute! state "comdat" comdat)))
+    (doseq [[k v] (asm/parse-optional-attr-dict-with-keyword p)] (asm/add-attribute! state (c/attr-name k) v))
+    (f/add-arg-and-result-attrs state (mapv f/argument-attrs arguments) result-attrs "arg_attrs" "res_attrs")
+    (asm/add-region! state (or (asm/parse-optional-region p arguments false) c/empty-region))))
+
+(defn- print-llvm-func
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: LLVMFuncOp::print
+  [q op]
+  (asm/print-string q " ")
+  (let [linkage (enum-value "LinkageEnum" (c/get-attr op "linkage") 0)]
+    (when (not= 0 linkage) (asm/print-string q (str (stringify-enum "LinkageEnum" linkage) " "))))
+  (let [visibility (stringify-enum "Visibility" (i64-value (c/get-attr op "visibility_") 0))]
+    (when (seq visibility) (asm/print-string q (str visibility " "))))
+  (when-let [u (c/get-attr op "unnamed_addr")]
+    (let [s (stringify-enum "UnnamedAddr" (c/int-value u))]
+      (when (seq s) (asm/print-string q (str s " ")))))
+  (let [cconv (enum-value "CConvEnum" (c/get-attr op "CConv") 0)]
+    (when (not= 0 cconv) (asm/print-string q (str (stringify-enum "CConvEnum" cconv) " "))))
+  (asm/print-symbol-name q (c/get-attr op "sym_name"))
+  (let [[return-type params var-arg] (llvm-function-type-parts (c/get-attr op "function_type"))
+        res-types (if (void-type? return-type) [] [return-type])]
+    (f/print-function-signature-of q op (vec params) var-arg res-types))
+  ;; Print vscale range if present
+  (when-let [vscale (c/get-attr op "vscale_range")]
+    (let [[_ mn mx] (re-find #"minRange = (-?[0-9]+)[^,]*, maxRange = (-?[0-9]+)" (c/attribute-text vscale))]
+      (asm/print-string q (str " vscale_range(" mn ", " mx ")"))))
+  ;; Print the optional comdat selector.
+  (when-let [comdat (c/get-attr op "comdat")]
+    (asm/print-string q " comdat(") (asm/print-attribute q comdat) (asm/print-string q ")"))
+  (f/print-function-attributes q op ["function_type" "arg_attrs" "res_attrs" "linkage" "CConv" "visibility_" "comdat"
+                                     "unnamed_addr" "vscale_range"])
+  ;; Print the body if this is not an external function.
+  (let [body (first (asm/op-regions op))]
+    (when-not (c/region-empty? body)
+      (asm/print-string q " ")
+      (asm/print-region q body false true false))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; verifiers
+
+(defn- verify-global
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: GlobalOp::verify, the conditions on the op alone: the string value's
+  ;; type, appending linkage's array type, the alignment. Not ported: the type's validity (PointerElementTypeInterface),
+  ;; the module-level parent, the target extension types' properties, common linkage's zero value, the comdat (symbols).
+  [op]
+  (let [value (c/get-attr op "value")
+        t (c/get-attr op "global_type")
+        linkage (some-> (c/get-attr op "linkage") enum-attr-string)
+        align (c/int-value (c/get-attr op "alignment"))]
+    (cond
+      (and (string-attr? value)
+           (not (and (= "array" (llvm-type-kind t))
+                     (= 'i8 (llvm-array-element-type t))
+                     (= (c/string-byte-length (string-attr-value value)) (long (llvm-array-num-elements t))))))
+      (c/op-error op "requires an i8 array type of the length equal to that of the string attribute")
+      (and (= "appending" linkage) (not= "array" (llvm-type-kind t)))
+      (c/op-error op "expected array type for 'appending' linkage")
+      (and align (not (and (pos? (long align)) (zero? (bit-and (long align) (dec (long align)))))))
+      "alignment attribute is not a power of 2")))
+
+(defn- verify-llvm-func
+  ;; FunctionOpInterface's trait (function_interface_impl::verifyTrait) with LLVMFuncOp's getArgumentTypes and
+  ;; getResultTypes (a void result none). LLVMFuncOp::verify (linkage, variadic and body rules) not ported.
+  [op]
+  (let [t (c/get-attr op "function_type")]
+    (when (= "func" (llvm-type-kind t))
+      (let [[ret params] (llvm-function-type-parts t)]
+        (f/verify-function-trait op params (if (void-type? ret) [] [ret]))))))
+
+(asm/register-op! "llvm.func" {:parse parse-llvm-func :print print-llvm-func :verify (c/with-ods-verify verify-llvm-func)})
+(asm/register-op! "llvm.mlir.global" {:parse parse-global :print print-global :verify (c/with-ods-verify verify-global)})
+(asm/register-op! "llvm.mlir.alias" {:parse parse-alias :print print-alias :verify (c/with-ods-verify nil)})
+(asm/register-op! "llvm.call" {:parse parse-call :print print-call :verify (c/with-ods-verify nil)})
+(asm/register-op! "llvm.invoke" {:parse parse-invoke :print print-invoke :verify (c/with-ods-verify nil)})
+(asm/register-op! "llvm.call_intrinsic" {:parse parse-call-intrinsic :print print-call-intrinsic :verify (c/with-ods-verify nil)})
+(asm/register-op! "llvm.icmp" {:parse #(parse-cmp %1 %2 "ICmpPredicate") :print #(print-cmp %1 %2 "ICmpPredicate" false) :verify (c/with-ods-verify nil)})
+(asm/register-op! "llvm.fcmp" {:parse #(parse-cmp %1 %2 "FCmpPredicate") :print #(print-cmp %1 %2 "FCmpPredicate" true) :verify (c/with-ods-verify nil)})
+(asm/register-op! "llvm.alloca" {:parse parse-alloca :print print-alloca :verify (c/with-ods-verify nil)})
+(asm/register-op! "llvm.landingpad" {:parse parse-landingpad :print print-landingpad :verify (c/with-ods-verify nil)})

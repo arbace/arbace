@@ -1,0 +1,93 @@
+(ns mlir.format-unit
+  "bin/repr-mlir format-test: the declarative op format engine's unit cases (ML4; doc/mlir/FORMAT.md), arbace.repr.mlir.format
+  on ops whose formats need no hand port: test/mlir/format-cases.edn's canonical cases (read custom, every judge of the section
+  passing, the canonical print the CHECK line's own text), generic equivalences (the custom and the generic text read to the
+  same forms: the defaults populated, the enums stored as MLIR stores them) and errors (MLIR's message), then
+  test/mlir/controls-format.edn's negative controls (GTS81 (a)): a case judged against another case's reference, or with a
+  piece of the engine's semantics taken away (populateDefaultAttrs, shouldEmitSpaceBefore, a trait the types are resolved by,
+  an enum's stringify), must fail; each `_check/` must pass. Any other outcome fails the verb."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.format]
+            [arbace.repr.mlir.generic]))
+
+(defn- read-ok [^String text]
+  (let [r (m/read-section text)] (when (:forms r) r)))
+
+(defn- canonical [^String text]
+  (when-let [r (read-ok text)] (asm/canonical-text (:forms r) (or (:ops (:layer r)) ""))))
+
+(defn- forms-of [^String text] (:forms (read-ok text)))
+
+(defn- raw-forms "The forms of the reader alone (no :full layer: a control's forms may not print)." [^String text]
+  (try (first (arbace.repr.mlir.generic/parse-section text)) (catch Exception e (str "threw: " (.getMessage e)))))
+
+(defn- passes? [^String text] (= :pass (first (m/check-section text))))
+
+(defn- clear-op! [^String op]
+  (.remove ^java.util.concurrent.ConcurrentHashMap @#'arbace.repr.mlir.format/compiled op)
+  (.remove ^java.util.concurrent.ConcurrentHashMap @#'arbace.repr.mlir.format/plans op))
+
+(defn- op-of "The op name a case's text holds (its first custom op's name)." ^String [^String text]
+  (let [fs (forms-of text)] (asm/op-name (first (filter #(and (seq? %) (= 'op (first %))) fs)))))
+
+(defn- judge-control
+  "A control's judgment: true when it holds (a `_check/` must hold, a `_control/` must not)."
+  [c cases]
+  (let [canon (into {} (map (fn [[id t]] [id t]) (:canonical cases)))
+        gen (into {} (map (fn [[id cu ge]] [id [cu ge]]) (:generic cases)))
+        text-of (fn [id] (or (canon id) (first (gen id))))]
+    (case (:kind c)
+      :canonical-vs (= (canonical (canon (:subject c))) (canon (:reference c)))
+      :forms-vs (let [f (forms-of (first (gen (:subject c))))]
+                  (and (some? f) (= f (forms-of (second (gen (:reference c)))))))
+      :no-defaults (let [saved @asm/default-populator]
+                     (try (reset! asm/default-populator nil)
+                          (= (raw-forms (first (gen (:subject c)))) (raw-forms (second (gen (:subject c)))))
+                          (finally (reset! asm/default-populator saved))))
+      :spacing (let [t (text-of (:subject c)) op (op-of t) ans (:answer c)]
+                 (clear-op! op)
+                 (try (with-redefs-fn {#'arbace.repr.mlir.format/should-emit-space-before (fn [_ _] ans)}
+                        #(= (canonical t) t))
+                      (finally (clear-op! op))))
+      :strip-trait (let [t (text-of (:subject c)) op (op-of t)
+                         orig asm/op-def
+                         d (update (orig op) :traits (fn [ts] (vec (remove #(= (:trait c) (:name %)) ts))))]
+                     (clear-op! op)
+                     (try (with-redefs-fn {#'arbace.repr.mlir.asm/op-def (fn [n] (if (= n op) d (orig n)))}
+                            #(passes? t))
+                          (finally (clear-op! op))))
+      :enum-swap (let [t (text-of (:subject c))
+                       orig @#'arbace.repr.mlir.format/stringify
+                       sw {(:a c) (:b c) (:b c) (:a c)}]
+                   (with-redefs-fn {#'arbace.repr.mlir.format/stringify (fn [e v] (let [s (orig e v)] (if (= (:enum c) (:class-name e)) (get sw s s) s)))}
+                     #(and (= (canonical t) t) (passes? t)))))))
+
+(defn main []
+  (let [cases (read-string (slurp "test/mlir/format-cases.edn"))
+        controls (read-string (slurp "test/mlir/controls-format.edn"))
+        fails (atom 0)
+        ok (fn [label good? detail]
+             (if good? (println (str "ok   " label))
+                 (do (swap! fails inc) (println (str "FAIL " label ": " detail)))))]
+    (doseq [[id text src want] (:canonical cases)]
+      (let [want (or want text)
+            r (m/read-section text)
+            v (m/check-section text)
+            c (when (:forms r) (asm/canonical-text (:forms r) (or (:ops (:layer r)) "")))]
+        (ok (str "canonical: " id " (" src ")")
+            (and (= :pass (first v)) (= "c" (str (:ops (:layer r)))) (= want c))
+            (str "judge " (pr-str v) ", flags " (pr-str (:ops (:layer r))) ", canonical " (pr-str c)))))
+    (doseq [[id cu ge src] (:generic cases)]
+      (let [a (forms-of cu) b (forms-of ge)]
+        (ok (str "generic: " id " (" src ")") (and (some? a) (= a b)) (str (pr-str a) " against " (pr-str b)))))
+    (doseq [[id text msg src] (:errors cases)]
+      (let [r (m/read-section text) got (:msg (:error r))]
+        (ok (str "error: " id " (" src ")") (and got (.contains ^String got ^String msg)) (pr-str r))))
+    (doseq [c controls]
+      (let [holds (try (judge-control c cases) (catch Exception e (println (str "     " (:id c) " threw: " (.getMessage e))) false))
+            must (if (.startsWith ^String (:id c) "_check/") true (= :pass (:must c)))]
+        (ok (str (if must "check " "control ") (:id c) (if must ": holds, as it must" ": fails, as it must"))
+            (= holds must) (if must "does not hold" "holds (left)"))))
+    (println (str "format-test: " (if (zero? @fails) "ok" (str @fails " failures"))))
+    (when (pos? @fails) (System/exit 1))))
