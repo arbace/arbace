@@ -406,7 +406,31 @@
       (let [m (re-matcher (re-pattern (str "\\^" (java.util.regex.Pattern/quote (block-key n)) "(?![\\w$.-])")) s)]
         (when (.find m (int p)) (.start m))))))
 
-(declare build-op!)
+(declare build-op! dense-i32-array)
+
+(def ^:private late-resolving-parsers
+  "The hand-written parsers (`hasCustomAssemblyFormat`) that resolve operands after their `parseRegion`, at llvmorg-23.1.5:
+  NAME -> (fn [C PROPS N] the count of the first operands resolved before the regions). The others resolve theirs first
+  (AffineForOp::parse, scf.if, scf.while, scf.forall, gpu.launch, linalg's parseCommonStructuredOpParts, ...); a generated
+  parser (OpFormatGen.cpp:1416-1431, genParserTypeResolution after every element) and parseGenericOperation resolve them last."
+  {"scf.for" (fn [_ _ _] 0)              ; SCF.cpp:583-598: \"This should be done after parsing the region\"
+   "omp.loop_nest" (fn [_ _ _] 0)        ; OpenMPDialect.cpp:3817-3823
+   "vector.mask" (fn [_ _ _] 0)          ; VectorOps.cpp:7845-7874
+   "test.region_if" (fn [_ _ _] 0)       ; TestOpDefs.cpp:754-759
+   "acc.compute_region" (fn [_ _ _] 0)   ; OpenACCCG.cpp:758-786
+   ;; SCF.cpp:2879-2925: the bounds and steps before parseRegion, the init values after
+   "scf.parallel" (fn [c props n] (if-let [[l u st] (when (map? props) (dense-i32-array c (:operandSegmentSizes props)))]
+                                     (+ (long l) (long u) (long st))
+                                     n))})
+
+(defn- early-operands
+  "How many of an op's operands its parser resolves before its regions (OperationParser's order: a forward reference meets a
+  region's definitions only when resolved first; `region entry argument ... is already in use` only then)."
+  ^long [c ^String nm generic? props ^long n]
+  (cond generic? 0
+        (late-resolving-parsers nm) ((late-resolving-parsers nm) c props n)
+        (some #{:has-custom-assembly-format} (:flags (asm/op-def nm))) n
+        :else 0))
 
 (defn- build-region!
   "OperationParser::parseRegion: the region's blocks in a new name scope (none for `{}`); the entry block's named arguments
@@ -458,15 +482,17 @@
       (when (and generic? (seq (:succ opts)) registered (not (has-trait? nm (str T "IsTerminator"))))
         (perror! c (pos-loc c (when (seq sp) (when-let [^String s (:text c)] (let [q (long (first sp))] (.lastIndexOf s "[" (int q))))))
                  "successors in non-terminator"))
-      ;; the operands' resolution: parseGenericOperation's resolveOperands after the regions and the type; a custom
-      ;; parser's resolveOperands (AffineForOp::parse's parseBound, scf.for's, linalg's parseCommonStructuredOpParts...)
-      ;; before its parseRegion, so a region entry argument meets the forward reference of its own name
+      ;; the operands' resolution in the parser's order (early-operands): those resolved before the regions, the regions,
+      ;; the rest; a region entry argument meets the forward reference of its own name only when resolved first
       (let [succ (vec (map-indexed (fn [i n] (block-named! st ir n (or (nth sp i nil) (block-ref-pos c p n) p))) (:succ opts)))
             [ins outs] (fn-parts c (:type opts))
-            resolve (fn [] (mapv (fn [u t] (resolve-use! c st ir u t)) (asm/op-operands form) (concat ins (repeat nil))))
-            early (when-not generic? (resolve))
+            us (vec (asm/op-operands form))
+            ts (vec (take (count us) (concat ins (repeat nil))))
+            k (min (count us) (early-operands c nm generic? (:props opts) (count us)))
+            resolve (fn [a b] (mapv (fn [u t] (resolve-use! c st ir u t)) (subvec us a b) (subvec ts a b)))
+            early (resolve 0 k)
             rids (mapv #(build-region! c st ir oid %) (:regions opts))
-            operands (if generic? (resolve) early)
+            operands (into early (resolve k (count us)))
             rvals (vec (for [[i t] (map-indexed vector outs)] (add! (:vals ir) {:result true :op oid :idx i :type t})))
             props (:props opts)]
         (updx! (:ops ir) oid assoc :succ succ :regions rids :operands operands :results rvals :props props
