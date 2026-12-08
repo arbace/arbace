@@ -2452,6 +2452,29 @@ covers what.
   pin (setArmVectorLength's length check and message), and `arbace/repr/mlir/apfloat.ae`'s `convert-nan` (N3) follows
   `llvm/lib/Support/APFloat.cpp`'s IEEEFloat::convert, makeQuiet and isSignaling; no code copied. Under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below).
+- `arbace/mlir/diag.ae`, `arbace/mlir/verify.ae` and `arbace/mlir/diag/check.ae` (`arbace.mlir.diag`, `arbace.mlir.verify`,
+  `arbace.mlir.diag.check`, MLIR's crop, ML6, doc/mlir/VERIFY.md; queue 633, track M): ports of parts of the LLVM Project from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), function for function, each citing its
+  file: `mlir/lib/IR/Diagnostics.cpp` (`SourceMgrDiagnosticVerifierHandler`: the expected-* directives, their placement, the
+  `-re` patterns, `process`, `verify`; `SourceMgrDiagnosticHandler::emitDiagnostic`; `adjustPrintingFlags`),
+  `mlir/lib/Tools/mlir-opt/MlirOptMain.cpp` (the split input's handler and its options; the split itself, `splitAndProcessBuffer`
+  in `mlir/lib/Support/ToolUtilities.cpp`, read as a fact), `mlir/lib/IR/Verifier.cpp`
+  (`OperationVerifier`: the worklist, the blocks' and terminators' checks, the unregistered operations, the dominance check and
+  its note), `mlir/lib/IR/Dominance.cpp` (dominance between operations and values; the blocks' tree computed by Cooper, Harvey and
+  Kennedy's published algorithm, the tree LLVM's Semi-NCA gives), `mlir/lib/IR/Operation.cpp` and `mlir/include/mlir/IR/OpDefinition.h` (the structural traits' `verifyTrait`s,
+  `verifyElementwise`, `verifyInvariants`), `mlir/lib/IR/SymbolTable.cpp` and `mlir/include/mlir/IR/SymbolInterfaces.td` (the symbol tables' and the
+  symbols' verification), `mlir/lib/IR/BuiltinDialect.cpp` (`ModuleOp::verify`), `mlir/lib/IR/RegionKindInterface.cpp`,
+  `mlir/lib/AsmParser/Parser.cpp` and `Parser.h` (the SSA scopes: `resolveSSAUse`, `addDefinition`, `popSSANameScope`, the
+  forward references, `finalize`, the deferred location aliases, the custom operations' dialect messages; when the dialects' parsers resolve their operands and which isolate a region's
+  names, read from `mlir/lib/Dialect/SCF/IR/SCF.cpp`, `OpenMPDialect.cpp`, `VectorOps.cpp`, `OpenACCCG.cpp` and
+  `mlir/test/lib/Dialect/Test/TestOpDefs.cpp` as facts; where a parse-time verifyInherentAttrs reports, from
+  `mlir/tools/mlir-tblgen/OpFormatGen.cpp` and `mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp`, an op name's dialect from
+  `mlir/lib/IR/MLIRContext.cpp`'s `StringAttrStorage::initialize`, as facts) and
+  `mlir/lib/IR/AsmPrinter.cpp` (`SSANameState`'s local numbering, for the generic print in a diagnostic); no code copied; their
+  messages are MLIR's. `test/mlir/diag_unit.ae` and `test/mlir/verify_unit.ae` hold small MLIR sections and MLIR's messages for
+  them, and the MLIR test files the check reads (`mlir/test` of the same tarball) are read in place and not stored;
+  `test/mlir/diag-results.edn`, `divergences-diag.edn` and `controls-diag.edn` quote their messages: all under the Apache License
+  2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
 - `go/arbace/mliri/ops_complex.ae` (queue 633, N4) ports, at the same pin, `mlir/lib/Conversion/ComplexToStandard/ComplexToStandard.cpp`
   (every complex op's pattern: computeAbs, the trigonometric building blocks, exp, expm1 with cephes' cosm1 coefficients, log,
   log1p, mul, sqrt, rsqrt, sign, tan and tanh, atan2, pow and powi) and `mlir/lib/Conversion/ComplexCommon/DivisionConverter.cpp`
@@ -2470,6 +2493,11 @@ covers what.
   follow `mlir/lib/Dialect/SparseTensor/Utils/Merger.cpp`'s lattices and `mlir/lib/ExecutionEngine/CRunnerUtils.cpp`'s
   rtsrand, rtrand and shuffle; no code copied. Under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)"
   below).
+- m2g, mliri's AOT level (queue 633, N6, ML10; doc/mlir/MLIRI.md §9): `go/arbace/mliri/m2g.ae`,
+  `test/mlir/mliri-driver/go/arbace/mliridriver/m2gcases.ae`, `bin/lib/repr-mlir/aot.bash`, `test/mlir/mliri-own/branches.mlir`
+  and `test/mlir/{controls-eval-aot.edn,controls-m2g.tsv,divergences-eval-aot.edn,eval-aot-essential.txt}` are Arbace's own;
+  `go/arbace/mliri/m2gcases.ae` is generated from mliri's sources (each op's case as `go/arbace/mliri/` registers it, under that
+  file's terms above), and `test/mlir/eval-aot-results.edn` names files of `mlir/test` (data).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
