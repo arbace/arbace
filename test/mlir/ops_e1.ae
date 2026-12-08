@@ -70,7 +70,23 @@
    ["llvm.mlir.global string" "llvm.mlir.global internal constant @s(\"abc\")\n" nil nil]
    ["llvm.icmp" "func.func @c(%a: i32, %b: i32) {\n  %0 = llvm.icmp \"slt\" %a, %b : i32\n  \"func.return\"() : () -> ()\n}\n" nil nil]
    ["llvm.call direct" "func.func @c(%a: i32) {\n  %0 = llvm.call @f(%a) : (i32) -> i32\n  \"func.return\"() : () -> ()\n}\n" nil :llvm-attrs]
-   ["llvm.alloca" "func.func @c(%n: i64) {\n  %0 = llvm.alloca %n x i32 : (i64) -> !llvm.ptr\n  \"func.return\"() : () -> ()\n}\n" nil nil]])
+   ["llvm.alloca" "func.func @c(%n: i64) {\n  %0 = llvm.alloca %n x i32 : (i64) -> !llvm.ptr\n  \"func.return\"() : () -> ()\n}\n" nil nil]
+   ;; E1b: transform, gpu
+   ["transform.named_sequence" "transform.named_sequence @s(%a: !transform.any_op {transform.readonly}) {\n  \"transform.yield\"() : () -> ()\n}\n"
+    '[(op [] transform.named_sequence [] :props {:arg_attrs [{:transform.readonly unit}] :function_type (fn [(opaque-type "transform" "any_op")] []) :sym_name "s"}
+          :regions [(region (block nil [[%a (opaque-type "transform" "any_op")]] (op [] transform.yield [] :type (fn [] []))))] :type (fn [] []))]
+    nil]
+   ["transform.named_sequence external" "transform.named_sequence @e(!transform.any_op {transform.consumed}) -> !transform.any_op\n" nil nil]
+   ["transform.sequence extra bindings, parenthesized" "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op, %arg1: !transform.any_op, %arg2: !transform.any_op):\n  transform.sequence %arg0, %arg1, %arg2 : (!transform.any_op, !transform.any_op, !transform.any_op) failures(propagate) {\n  ^bb0(%arg3: !transform.any_op, %arg4: !transform.any_op, %arg5: !transform.any_op):\n  }\n}\n"
+    nil :engine]
+   ["transform.sequence extra bindings, bare" "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op, %arg1: !transform.any_op):\n  transform.sequence %arg0, %arg1 : !transform.any_op, !transform.any_op failures(propagate) {\n  ^bb0(%arg3: !transform.any_op, %arg4: !transform.any_op):\n  }\n}\n"
+    nil :engine]
+   ["gpu.warp_execute_on_lane_0 empty" "func.func @w(%laneid: index) {\n  gpu.warp_execute_on_lane_0(%laneid)[32] {\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["gpu.warp_execute_on_lane_0 args and results" "func.func @w(%laneid: index, %v0: vector<4xi32>) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32]\n  args(%v0 : vector<4xi32>) -> (vector<4xi32>) {\n   ^bb0(%arg0 : vector<128xi32>) :\n    \"gpu.yield\"(%arg0) : (vector<128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    nil nil]
+   ["gpu.binary default handler" "gpu.binary @b [#gpu.object<#nvvm.target, \"\">]\n" nil :engine]
+   ["gpu.binary handler" "gpu.binary @b <#gpu.select_object<1>> [#gpu.object<#nvvm.target, \"\">]\n" nil :engine]])
 
 ;; [label TEXT message]: the parsers' own diagnostics, MLIR's words
 (def error-cases
@@ -88,7 +104,10 @@
    ["vector.transfer_read rank" "%0 = vector.transfer_read %m[%i], %p : memref<4xf32>, vector<2x4xf32>\n"
     "expected a custom permutation_map when rank(source) != rank(destination)"]
    ["vector.outerproduct operands" "%0 = vector.outerproduct %a : vector<4xf32>, vector<8xf32>\n" "expected at least 2 operands"]
-   ["llvm.icmp predicate" "%0 = llvm.icmp \"foo\" %a, %b : i32\n" "'foo' is an incorrect value of the 'predicate' attribute"]])
+   ["llvm.icmp predicate" "%0 = llvm.icmp \"foo\" %a, %b : i32\n" "'foo' is an incorrect value of the 'predicate' attribute"]
+   ["transform.sequence types for all operands" "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op, %arg1: !transform.any_op, %arg2: !transform.any_op):\n  transform.sequence %arg0, %arg1, %arg2 : (!transform.any_op, !transform.any_op) failures(propagate) {\n  ^bb0(%arg3: !transform.any_op, %arg4: !transform.any_op, %arg5: !transform.any_op):\n  }\n}\n"
+    "expected types to be provided for all operands"]
+   ["gpu.warp_execute_on_lane_0 warp size" "gpu.warp_execute_on_lane_0(%laneid) {\n}\n" "expected '['"]])
 
 ;; [label TEXT op-name message-or-nil]: a registration's :verify (the C++ verify() ported) on the section's first op of that
 ;; name: nil when it verifies, else the message MLIR's -verify-diagnostics tests expect (contained)
@@ -118,7 +137,33 @@
    ["verify: mask two ops" "func.func @k(%m: memref<16xf32>, %i: index, %p: f32, %k: vector<16xi1>) {\n  vector.mask %k {\n    %0 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n    %1 = vector.transfer_read %m[%i], %p : memref<16xf32>, vector<16xf32>\n  } : vector<16xi1>\n  \"func.return\"() : () -> ()\n}\n"
     "vector.mask" "expects only one operation to mask"]
    ["verify: outerproduct kind" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>) {\n  %0 = vector.outerproduct %a, %b {kind = \"invalid\"} : vector<4xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
-    "vector.outerproduct" "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')"]])
+    "vector.outerproduct" "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')"]
+   ;; E1b: transform, gpu (mlir/test/Dialect/Transform/ops-invalid.mlir, mlir/test/Dialect/GPU/invalid.mlir)
+   ["verify: named_sequence valid" "transform.named_sequence @s(%a: !transform.any_op {transform.readonly}) -> !transform.any_op {\n  \"transform.yield\"(%a) : (!transform.any_op) -> ()\n}\n"
+    "transform.named_sequence" nil]
+   ["verify: named_sequence empty block" "\"transform.named_sequence\"() ({\n^bb0:\n}) { sym_name = \"external_named_sequence\", function_type = () -> () } : () -> ()\n"
+    "transform.named_sequence" "expected a non-empty body block"]
+   ["verify: named_sequence terminator" "transform.named_sequence @nested() {\n  \"func.return\"() : () -> ()\n}\n"
+    "transform.named_sequence" "expected 'transform.yield' as terminator"]
+   ["verify: named_sequence terminator operands" "transform.named_sequence @nested(%arg0: !transform.any_op) {\n  \"transform.yield\"(%arg0) : (!transform.any_op) -> ()\n}\n"
+    "transform.named_sequence" "expected terminator to have as many operands as the parent op has results"]
+   ["verify: named_sequence terminator types" "transform.named_sequence @nested(%arg0: !transform.any_op) -> !transform.op<\"builtin.module\"> {\n  \"transform.yield\"(%arg0) : (!transform.any_op) -> ()\n}\n"
+    "transform.named_sequence" "the type of the terminator operand #0 must match the type of the corresponding parent op result"]
+   ["verify: warp valid" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (vector<1x4xi32>) {\n    %0 = \"test.v\"() : () -> vector<4x32xi32>\n    \"gpu.yield\"(%0) : (vector<4x32xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0" nil]
+   ["verify: warp yield operands" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[64] -> (vector<4xi32>) {\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "gpu.warp_execute_on_lane_0" "'gpu.warp_execute_on_lane_0' op expected same number of yield operands and return values."]
+   ["verify: warp block arguments" "func.func @w(%laneid: index) {\n  gpu.warp_execute_on_lane_0(%laneid)[64] {\n  ^bb0(%arg0 : vector<128xi32>) :\n  }\n  \"func.return\"() : () -> ()\n}\n"
+    "gpu.warp_execute_on_lane_0" "'gpu.warp_execute_on_lane_0' op expected same number op arguments and block arguments."]
+   ["verify: warp distribution" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[64] -> (vector<4xi32>) {\n    %0 = \"test.v\"() : () -> vector<128xi32>\n    \"gpu.yield\"(%0) : (vector<128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "'gpu.warp_execute_on_lane_0' op incompatible distribution dimensions from 'vector<128xi32>' to 'vector<4xi32>'"]
+   ["verify: warp 2-d distribution" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (vector<4x4xi32>) {\n    %0 = \"test.v\"() : () -> vector<128x128xi32>\n    \"gpu.yield\"(%0) : (vector<128x128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "incompatible distribution dimensions from 'vector<128x128xi32>' to 'vector<4x4xi32>' with warp size = 32"]
+   ["verify: warp multiple" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (vector<1x3xi32>) {\n    %0 = \"test.v\"() : () -> vector<4x8xi32>\n    \"gpu.yield\"(%0) : (vector<4x8xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "expected expanded vector dimension #1 (8) to be a multipler of the distributed vector dimension (3)"]
+   ["verify: warp rank" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (vector<4x4xi32>) {\n    %0 = \"test.v\"() : () -> vector<128xi32>\n    \"gpu.yield\"(%0) : (vector<128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "'gpu.warp_execute_on_lane_0' op expected distributed vectors to have same rank and element type."]
+   ["verify: warp vector type" "func.func @w(%laneid: index) {\n  %2 = gpu.warp_execute_on_lane_0(%laneid)[32] -> (i32) {\n    %0 = \"test.v\"() : () -> vector<128xi32>\n    \"gpu.yield\"(%0) : (vector<128xi32>) -> ()\n  }\n  \"func.return\"() : () -> ()\n}\n" "gpu.warp_execute_on_lane_0"
+    "'gpu.warp_execute_on_lane_0' op expected vector type for distributed operands."]])
 
 (defn- first-op-named [forms nm]
   (first (filter #(= nm (asm/op-name %))
