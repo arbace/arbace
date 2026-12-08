@@ -717,7 +717,7 @@
           (merge-artificial-entry! nf (:entry oi))
           (when-let [cb (:post-outline oi)] (cb nf x))
           (when (:fixup-allocas oi) (hoist-non-entry-allocas! nf))))))
-  (when (seq (:offload-entries (state)))
+  (when (or (seq (:offload-entries (state))) (seq (:offload-globals (state))))
     (create-offload-entries-and-info-metadata!)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -2915,6 +2915,69 @@
                                (update :offload-n (fnil inc 0))
                                (update-in [:offload-counts (entry-key info)] (fnil inc 0))))))))
 
+(def ^:private global-var-flags {:to 0 :link 1 :enter 2 :none 3})
+
+(defn- global-rec [nm] (some #(when (= nm (:name %)) %) (:globals @l/*m*)))
+
+(defn update-global-rec!
+  "A module global's record (by name) changed by `f` (GlobalValue::setLinkage, setInitializer)."
+  [nm f]
+  (swap! l/*m* update :globals (fn [gs] (mapv #(if (= nm (:name %)) (f %) %) gs))))
+
+(defn set-global-linkage!
+  "GlobalValue::setLinkage: a local linkage's visibility default; the implicit dso_local flag of a local linkage kept set."
+  [nm linkage]
+  (update-global-rec! nm (fn [g] (cond-> (assoc g :linkage linkage)
+                                   (#{:internal :private} (:linkage g)) (assoc :dso-local true)
+                                   (#{:internal :private} linkage) (assoc :visibility nil :dso-local true)))))
+
+(defn- requires-usm? [] (boolean (:requires-unified-shared-memory (:omp @l/*m*))))
+
+(defn- register-device-global-var!
+  "OffloadEntriesInfoManager::registerDeviceGlobalVarEntryInfo on the host: a new name's entry at the entries' number so far
+  (the target regions' count shared); a known one's size and linkage set when its size is 0."
+  [nm addr size flags linkage]
+  (if-let [e (get-in (state) [:offload-globals nm])]
+    (when (zero? (long (:size e)))
+      (swap-state! update-in [:offload-globals nm] assoc :size size :linkage linkage))
+    (swap-state! (fn [s] (-> s
+                             (assoc-in [:offload-globals nm] {:name nm :order (long (:offload-n s 0)) :addr addr :size size
+                                                             :flags flags :linkage linkage})
+                             (update :offload-global-names (fnil conj []) nm)
+                             (update :offload-n (fnil inc 0)))))))
+
+(declare register-target-global-variable!)
+
+(defn- addr-of-declare-target-var!
+  "getAddrOfDeclareTargetVar on the host: for a link variable (a to or enter one under unified shared memory) the reference
+  pointer NAME[_FILEID]_decl_tgt_ref_ptr (the file's ID for a variable not externally visible), made when new by
+  getOrCreateInternalVariable of the pointer's type, weak, its initializer the variable, and registered; else nil."
+  [{:keys [capture external? entry-info mangled ptr-t] :as o}]
+  (when (or (= capture :link) (and (#{:to :enter} capture) (requires-usm?)))
+    (let [pname (str mangled (when-not external? (str "_" (hex32 (:file entry-info)))) "_decl_tgt_ref_ptr")]
+      (or (l/lookup-global pname)
+          (let [p (internal-variable! ptr-t pname)]
+            (update-global-rec! pname #(assoc % :linkage :weak :init (ir/c-global ptr-t mangled)))
+            (register-target-global-variable! (assoc o :addr p))
+            p)))))
+
+(defn register-target-global-variable!
+  "registerTargetGlobalVariable on the host (with the module's target triple, for device_type(any)): a to or enter variable
+  (no unified shared memory) registered by its name with its size and linkage (flags To); else its reference pointer's
+  (getAddrOfDeclareTargetVar) by the pointer's name, the pointer's size, weak (flags Link for link, else To)."
+  [{:keys [capture device declaration? mangled triple? addr] :as o}]
+  (when (target-device?) (orefuse "registerTargetGlobalVariable on the target device"))
+  (when (and (= device :any) triple?)
+    (if (and (#{:to :enter} capture) (not (requires-usm?)))
+      (let [g (or (global-rec mangled) (fail (str "no global " mangled)))
+            size (if declaration? 0 (quot (+ (long (ir/size-in-bits (:t g))) 7) 8))]
+        (register-device-global-var! mangled addr size (global-var-flags :to) (:linkage g)))
+      ;; the control's broken rule :omp: a link variable's entry flagged To
+      (let [flags (global-var-flags (if (and (= capture :link) (not (ir/*broken* :omp))) :link :to))
+            a (addr-of-declare-target-var! o)]
+        (when-not a (orefuse "a declare target variable without an address (EMIT_MD_DECLARE_TARGET_ERROR)"))
+        (register-device-global-var! (:name a) a (quot (long (ir/size-in-bits 'ptr)) 8) flags :weak)))))
+
 (defn- string-fn-attrs
   "A function's string attributes of the names (target-cpu, target-features)."
   [fnrec names]
@@ -3193,10 +3256,13 @@
 
 (defn- create-offload-entries-and-info-metadata!
   "createOffloadEntriesAndInfoMetadata on the host: omp_offload.info's node per target region in the entries' key order
-  (kind 0, device, file, parent, line, count, order), then by order each region's offload entry (its ID, its function's name,
-  size 0); the requires flags' .requires entry when there are any."
+  (kind 0, device, file, parent, line, count, order), then per device global variable in its StringMap's order (kind 1, name,
+  flags, order); then by order each region's offload entry (its ID, its function's name, size 0) and each variable's (to and
+  enter ones of a size, link ones; none of a local linkage or hidden visibility): its address, size and flags; the requires
+  flags' .requires entry when there are any."
   []
   (let [es (:offload-entries (state))
+        gs (:offload-globals (state))
         i32 #(l/md-const (ir/c-int 'i32 (long (unchecked-int (long %)))))
         cmp (fn [a b]
               (let [[pa da fa la ca] (:key a) [pb db fb lb cb] (:key b)]
@@ -3206,8 +3272,19 @@
     (doseq [e (sort cmp es)]
       (let [[p d f ln c] (:key e)]
         (l/named-md-add! "omp_offload.info" (l/md-tuple [(i32 0) (i32 d) (i32 f) (l/md-string p) (i32 ln) (i32 c) (i32 (:order e))]))))
-    (doseq [e (sort-by :order es)]
-      (emit-offloading-entry! (ir/c-global 'ptr (:id e)) (:addr e) 0 (:flags e) 0))
+    (doseq [nm (xxh/string-map-order (:offload-global-names (state)))]
+      (let [e (get gs nm)]
+        (l/named-md-add! "omp_offload.info" (l/md-tuple [(i32 1) (l/md-string nm) (i32 (:flags e)) (i32 (:order e))]))))
+    (doseq [e (sort-by :order (concat es (vals gs)))]
+      (if (= :target-region (:kind e))
+        (emit-offloading-entry! (ir/c-global 'ptr (:id e)) (:addr e) 0 (:flags e) 0)
+        (let [flags (long (:flags e))
+              a (:addr e)]
+          (when-not a (orefuse "a declare target variable without an address (EMIT_MD_DECLARE_TARGET_ERROR)"))
+          (when-not (and (#{0 2} flags) (zero? (long (:size e))))
+            (let [g (global-rec (:name a))]
+              (when-not (or (#{:internal :private} (:linkage g)) (= :hidden (:visibility g)))
+                (emit-offloading-entry! a (:name a) (:size e) flags 0)))))))
     (let [rf (requires-flags)]
       (when (pos? (long rf))
         (emit-offloading-entry! (ir/c-null 'ptr) ".requires" 0 0x10 rf)))))

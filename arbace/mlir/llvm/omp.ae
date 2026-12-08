@@ -2425,11 +2425,35 @@
         :else {}))
     :else {}))
 
+(defn- declare-target-global!
+  "convertDeclareTargetAttr of a global on the host: a to or enter variable of a local linkage made external (not for
+  device_type(host), nor under unified shared memory), then registerTargetGlobalVariable (the module's target triple, the
+  location's file and line for a variable not externally visible)."
+  [gname v]
+  (ompb/ensure!)
+  (when (ompb/target-device?) (ompb/orefuse "omp.declare_target on a global on the target device (O5's device side)"))
+  (let [p (params-of v "omp.declare_target" "declaretarget")
+        op (or (some #(when (and (= "llvm.mlir.global" (l/op-name %)) (= gname (l/attr % :sym_name))) %) (:ops @l/*m*))
+               (fail (str "no llvm.mlir.global " gname)))
+        capture (keyword (enum-value (:capture_clause p)))
+        device (keyword (enum-value (:device_type p)))
+        external? (not= "private" (l/attr op :sym_visibility))
+        g (some #(when (= gname (:name %)) %) (:globals @l/*m*))
+        usm (boolean (:requires-unified-shared-memory (:omp @l/*m*)))
+        promote? (and (#{:to :enter} capture) (not= :host device) (not usm) (#{:internal :private} (:linkage g)))
+        _ (when promote? (ompb/set-global-linkage! gname :external))
+        loc (find-file-loc (l/op-loc op))]
+    (when-not (zero? (long (or (:as g) 0))) (ompb/orefuse "a declare target variable in another address space"))
+    (ompb/register-target-global-variable!
+     {:capture capture :device device :declaration? false :external? (or external? promote?)
+      :entry-info (ompb/target-entry-info (if loc (nth loc 1) "") (if loc (nth loc 2) 0) "")
+      :mangled gname :triple? (some? (:triple @l/*m*)) :ptr-t 'ptr :addr (l/lookup-global gname)})))
+
 (defn amend-global!
-  "amendOperation of a global's attribute: omp.declare_target's offload entries are stage O5's (refused)."
-  [_gname nm _v]
+  "amendOperation of a global's attribute: omp.declare_target's convertDeclareTargetAttr (the host's offload entries)."
+  [gname nm v]
   (cond
-    (= nm "omp.declare_target") (refuse "the dialect attribute omp.declare_target on a global (its offload entries, O5)")
+    (= nm "omp.declare_target") (declare-target-global! gname v)
     (#{"omp.is_target_device" "omp.is_gpu" "omp.flags" "omp.version" "omp.requires" "omp.target_triples" "omp.host_ir_filepath"} nm)
     (refuse (str "the dialect attribute " nm " on a global"))
     :else nil))
