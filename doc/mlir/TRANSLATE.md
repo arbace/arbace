@@ -1,7 +1,8 @@
-# ML9: the llvm dialect translated to LLVM IR (as built, first part)
+# ML9: the llvm dialect translated to LLVM IR (as built, first and second parts)
 
-Queue 633, track Q (MLIR burst 2), 2026-12-08, branch `mlir2-Q-translate`. Plan: doc/mlir/MLIR-SURVEY.md §9, §14 ML9,
-MLS12 (a). This note covers what is built. The survey is the plan and is not edited here.
+Queue 633, tracks Q and Q2 (MLIR burst 2), 2026-12-08, branch `mlir2-Q-translate`. Plan: doc/mlir/MLIR-SURVEY.md §9, §14 ML9,
+MLS12 (a). This note covers what is built, and ends with a plan for the OpenMP translation (a survey, nothing built). The survey
+is the plan and is not edited here.
 
 ## What it is
 
@@ -20,6 +21,9 @@ repr/llvm (`arbace.repr.llvm`, another crop's code) is used and not changed. Not
 | `arbace.mlir.llvm.ir` | `arbace/mlir/llvm/ir.ae` | The types and constants. See "arbace.mlir.llvm.ir" below. |
 | `arbace.mlir.llvm.writer` | `arbace/mlir/llvm/writer.ae` | `llvm/lib/IR/AsmWriter.cpp`. See "arbace.mlir.llvm.writer" below. |
 | `arbace.mlir.llvm.tool` | `arbace/mlir/llvm/tool.ae` | The mlir-translate driver of `arbace.mlir.lit`'s tool table. See "arbace.mlir.llvm.tool" below. |
+| `arbace.mlir.llvm.debug` | `arbace/mlir/llvm/debug.ae` | `DebugTranslation.cpp` (Q2). See "Debug info" below. |
+| `arbace.mlir.llvm.intrinsics` | `arbace/mlir/llvm/intrinsics.ae` | The intrinsics' names and attributes (Q2). See "Intrinsics" below. |
+| `arbace.mlir.llvm.intrinsics-td` | `arbace/mlir/llvm/intrinsics_td.ae` | The generator of `mlir/llvm-intrinsics.edn` (Q2). See "Intrinsics" below. |
 
 ### arbace.mlir.llvm
 
@@ -58,10 +62,12 @@ From `mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.cpp` and the
 
 - Types and the default DataLayout's sizes and alignments, from `llvm/lib/IR/DataLayout.cpp`.
 - Constants uniqued as in `llvm/lib/IR/Constants.cpp`.
+- Types and the module's DataLayout (Q2: the pointers' index widths, the non-integral address spaces, the program address space).
 - IRBuilder<TargetFolder>'s folds, from `llvm/include/llvm/Analysis/TargetFolder.h` and `llvm/lib/IR/ConstantFold.cpp`:
   - the binary operators, casts, compares and select of simple constants;
   - insertvalue and extractvalue;
-  - freeze is never folded.
+  - freeze is never folded;
+  - Q2: GEPs of constants and the binary operators of constant expressions. See "Folding" below.
 - The attribute order: `llvm/lib/IR/Attributes.cpp`'s `AttributeImpl::cmp`.
 - Constant spelling: `AsmWriter.cpp`'s `writeConstantInternal`.
 
@@ -87,6 +93,8 @@ From `llvm/lib/IR/AsmWriter.cpp`:
   with status 3.
 - `bin/repr-mlir translate check [--record] [--only F,...] [--no-files] [--no-controls] [--outputs DIR] [--part K/N --save OUT]
   [--judge OUT...]`: the check, `test/mlir/translate_check.ae`. Make target: `make mlir-translate-check` (with `RECORD=1`).
+- `bin/repr-mlir translate intrinsics [--record]` (Q2): `mlir/llvm-intrinsics.edn` made again from the pin and compared, with
+  its control. Make target: `make mlir-translate-intrinsics` (with `RECORD=1`).
 
 The check's level is the files of `test/Target/LLVMIR` whose RUN lines pipe `mlir-translate -mlir-to-llvmir %s` (with or without
 `-split-input-file`) into FileCheck: 285 files. Two verdicts go to `test/mlir/translate-results.edn`:
@@ -99,17 +107,18 @@ Every non-pass is in a class of `test/mlir/divergences-translate.edn` (goi's for
 
 When a construct is not ported, the translation refuses with no verdict. Each refusal is classed by what blocks it:
 
-| Class | Kind |
-|---|---|
-| `:reader` | deferred |
-| `:other-dialects` | deferred |
-| `:data-layout` | deferred |
-| `:debug-info` | deferred |
-| `:folding` | deferred |
-| `:intrinsics` | deferred |
-| `:llvm-constructs` | deferred |
-| `:cross-section-checks` | design |
-| `:no-check-lines` | na |
+| Class | Kind | Rows now |
+|---|---|---|
+| `:reader` | deferred | 0 |
+| `:other-dialects` | deferred | 690 |
+| `:llvm-constructs` | deferred | 0 |
+| `:cross-section-checks` | design | 5 |
+| `:no-check-lines` | na | 5 |
+
+Q2 removed the classes `:data-layout`, `:debug-info`, `:folding` and `:intrinsics`: what they held is ported, and no row is left
+in them. `:llvm-constructs` stays, with no row, for what the port still refuses in the llvm dialect (an intrinsic op with a
+builder of its own not ported, a target intrinsic outside the table, the folding of vectors and floats, functions in a program
+address space other than 0, and the like): a new section that meets one is classed, not lost.
 
 The alternative was to print what is translated and let FileCheck fail. That would mix "wrong" with "not done" and hide real
 failures.
@@ -118,96 +127,277 @@ failures.
 
 A section's verdict is judged against its own lines. The file's verdict is lit's. openmp-llvm.mlir#81-84 split one test's
 CHECK lines across five chunks, with `// -----` inside comments, so their section verdicts are the `:design` class
-`:cross-section-checks`.
+`:cross-section-checks`. attribute-tbaa.mlir#1 joins it in Q2: its CHECK-DAG names `[[I64T]]`, which only section 0's lines
+define; the file passes under lit.
+
+The check reads FileCheck's `{LITERAL}` modifier (`CHECK{LITERAL}:`) as a directive (Q2: llvmir-le-specific.mlir).
 
 ### The negative controls
 
-The controls are data, in `test/mlir/controls-translate.edn`. There are ten, and all ten hold.
+The controls are data, in `test/mlir/controls-translate.edn`. There are twenty, and all twenty hold.
 
-Five positive controls must pass: nsw_nuw#0, comdat#0, llvmir#1, ifunc#0, loop-metadata#0.
+Ten positive controls must pass: nsw_nuw#0, comdat#0, llvmir#1, ifunc#0, loop-metadata#0, and since Q2 llvmir-debug#0,
+arm-neon#0, alias#2, llvmir#41, llvmir-le-specific#0.
 
-Five negative controls must fail:
+Ten negative controls must fail:
 
 | Control | Kind | What it does |
 |---|---|---|
 | `:wrong-instruction` | broken rule | `arbace.mlir.llvm/*broken*` `:instruction-mapping`: add↔sub, and→or |
 | `:wrong-linkage` | broken rule | `:linkage`: internal↔private, external→weak |
+| `:wrong-debug-line` (Q2) | broken rule | `:debug-line`: every DILocation a line further (llvmir-debug#0) |
+| `:wrong-intrinsic-name` (Q2) | broken rule | `:intrinsic-overload`: the overload types joined by `_`, not `.` (arm-neon#0) |
+| `:wrong-folding` (Q2) | broken rule | `:folding`: add, sub and xor of a constant expression with their operands swapped (alias#2) |
+| `:no-distinct-successors` (Q2) | broken rule | `:distinct-successors`: ensureDistinctSuccessors not run (llvmir#41) |
 | foreign checks | a section's output against another's CHECK lines | llvmir#1 against #2 |
 | foreign checks | same | ifunc#0 against alias#0 |
 | foreign checks | same | loop-metadata#0 against #1 |
+| foreign checks (Q2) | same | llvmir-debug#0 against #1 |
 
-## Measured (2026-12-08, mlir2-Q-translate after merging mlir2-1208 c561349be)
+The rules live in `arbace.mlir.llvm/*broken*`; the translation binds `arbace.mlir.llvm.ir/*broken*` to it, so that the debug,
+intrinsics and folding namespaces see them. A broken rule must make the subject fail, not refuse: the first intrinsic rule
+(the last overload type dropped) made two overloads one name and the port refused, so the rule became the `_` join.
+
+The data layout has no control here: `data-layout.mlir` runs with `-verify-diagnostics`, outside the check's level, and every
+other section with a `dlti.dl_spec` is blocked by omp. Its proof is by hand (see "Measured").
+
+## Q2: as built
+
+### Debug info
+
+`arbace.mlir.llvm.debug` ports `mlir/lib/Target/LLVMIR/DebugTranslation.cpp`:
+- each DI attribute's node, the recursive types' placeholders, the distinct nodes by their `DistinctAttr`;
+- `translateLoc` of every location kind, with `FusedLoc::get` (`mlir/lib/IR/Location.cpp`) and `DILocation::getMergedLocation`
+  (`llvm/lib/IR/DebugInfoMetadata.cpp`; scopes in different files are refused);
+- `translateExpression`, with `DIExpressionLegalization.cpp`'s MergeFragments applied as each expression is translated;
+- the functions' subprograms, every instruction's and phi's `!dbg`, the globals' DIGlobalVariableExpressions with the compile
+  units' globals and the subprograms' static locals;
+- `llvm.intr.dbg.value`, `dbg.declare` and `dbg.label` as `#dbg` records; the loop annotations' start and end locations.
+
+The writer prints DI nodes with AsmWriter's `writeDI*` (the fields of each kind, in their order, with their defaults) and
+numbers them in SlotTracker's operand order. A uniqued node is data and equal when its fields are; a distinct node lives in a
+registry and is referenced by id, so fields set after its creation (a compile unit's globals, a subprogram's retained nodes)
+reach every use.
+
+### Intrinsics
+
+The choice (the coordinator offered two): a table of the translation's own, `mlir/llvm-intrinsics.edn`, read from the .td files
+by `arbace.mlir.llvm.intrinsics-td` with `arbace.asm.tablegen`'s evaluator, the way `mlir/bytecode-llvm.edn` is made. Not
+`mlir/ods.edn`. The reasons:
+- the LLVM side (Intrinsics.td's names, properties and parameter attributes, which `Intrinsic::getAttributes` turns into the
+  declaration's attributes) is not ODS. It needed a table either way.
+- the MLIR side (each `LLVM_IntrOpBase` op's enum, overloaded results and operands, immargs, and whether its `llvmBuilder` is the
+  base one) comes from the same records, read in the same 25 s pass.
+- `arbace/mlir/ods.ae` and `mlir/ods.edn` stay untouched, so P2's and D4's changes there do not meet this one.
+
+The table has 735 ops (665 with the base builder, 70 with a builder of their own) and the intrinsics they name, plus every
+target-independent one. `bin/repr-mlir translate intrinsics` makes it again from the pin and compares it byte for byte, with a
+negative control: a copy with one intrinsic's memory effects changed must differ. `--record` writes it. `REPR_MLIR_LLVM_INCLUDE`
+names another `llvm/include`. `test/mlir/corpora.edn`'s `:extract` gains `llvm/include/llvm/IR/Intrinsics*.td` and the two
+CodeGen .td files they include.
+
+`arbace.mlir.llvm.intrinsics` ports, over the table:
+- `getMangledTypeStr` and `getIntrinsicNameImpl` (the overloaded names);
+- `Intrinsic::getAttributes` (IntrinsicEmitter's emitted code: the default properties, nounwind unless Throws, the memory
+  effects, the argument attributes);
+- `getOrInsertDeclaration`: declarations appended at the module's end, a function of an intrinsic's name given the
+  intrinsic's attributes under its own, as `Function`'s constructor does;
+- `Intrinsic::printImmArg` (IntrinsicEmitter's `EmitPrettyPrintArguments`, from the table's `:pretty`, each intrinsic's
+  `ArgInfo`): AsmWriter prints a comment before a constant argument of such a call, `/* (none) */ i32 0` for
+  `llvm.is.fpclass`'s mask (`printFPClassMask`). Only `is.fpclass` has one among the table's intrinsics; another printer is
+  refused. The writer puts the comment into the call's text as an item override.
+
+`arbace.mlir.llvm` ports `createIntrinsicCall` (the base builder, with immargs, access groups, alias analysis, argument and
+result attributes, fast-math flags and operand bundles), `llvm.call_intrinsic`, and by hand the builders of their own that the
+level meets: `noalias.scope.decl`, `masked.load`, `masked.gather`, `masked.store`, `masked.scatter`, the matrix intrinsics
+(`MatrixBuilder.h`), and the constrained FP intrinsics (`CreateConstrainedFPCall`: the rounding and exception MDStrings and
+`strictfp`). Any other builder of its own is refused. An intrinsic call's metadata operands are numbered before its attachments,
+as `processInstructionMetadata` does. Operand bundles are ported on calls and invokes.
+
+### Folding
+
+IRBuilder<TargetFolder>, as LLVM folds:
+- `FoldGEP`: a constant base with constant indices goes through `ConstantExpr::getGetElementPtr`'s `ConstantFoldGetElementPtr`
+  (poison and undef bases; all indices null gives the base), then `ConstantFoldConstant`'s `SymbolicallyEvaluateGEP`:
+  - the indices cast to the index type (`CastGEPIndices`);
+  - a GEP of a GEP merged;
+  - a null or integer base becomes an `inttoptr` (not for a non-integral address space);
+  - otherwise one `getelementptr i8` of the offset, inbounds inferred from a global variable's size
+    (`getPointerDereferenceableBytes`) and nuw from nusw over a non-negative offset.
+- The binary operators: `ConstantFoldBinaryInstruction`'s identities, poison, absorbers and commuting. add, sub and xor
+  (`isDesirableBinOp`) of a constant expression become a constant expression; `ConstantFoldBinaryOpOperands` drops its flags, and
+  `SymbolicallyEvaluateBinop` folds the difference of two offsets from one global. The other operators keep the instruction.
+- Refused: vector GEPs, `and` with a constant expression (its known bits), a GEP index cast that is not a ConstantInt.
+
+The oracle is by hand: `test/mlir/translate-fold.mlir` (15 GEPs, 6 operators) and `test/mlir/translate-fold.ll`, the same
+function in LLVM IR. `opt -passes=instsimplify` folds the .ll as the TargetFolder does, and its 21 store and instruction lines equal
+the translation's.
+
+### The llvm constructs
+
+- Operand bundles on `llvm.call`, `llvm.invoke` and the intrinsic calls.
+- `dense_resource` constants (`convertDenseResourceElementsAttr`): the section's builtin blob after its 4-byte alignment, as
+  ConstantDataArray or ConstantDataVector, then `buildSequentialConstant`.
+- Sparse constants, the `ElementsAttr` fallback: each element is its value or the zero.
+- The byte type (`!llvm.byte<N>` as `bN`).
+- `ensureDistinctSuccessors` (`LegalizeForExport.cpp`): a block with arguments named twice by one terminator gets a new block
+  for each later use. Two such blocks in one terminator are refused, because their order is a SmallDenseMap's.
+- A call's `addrspace(N)` (`maybePrintCallAddrSpace`), and `nofpclass` printed by its names (`FPClassTest`'s print).
+- `TypeToLLVM.cpp`'s `translate(PtrLikeTypeInterface)`: `!ptr.ptr` whose memory space is an `LLVMAddrSpaceAttrInterface`,
+  `#llvm.address_space<N>` or `#nvvm.memory_space<...>` (its enum's value, NVVMOps.td), is `ptr addrspace(N)`. ptr.mlir
+  then refuses at its first ptr op, `:other-dialects`, not with the type's error.
+
+### The data layout
+
+`translateDataLayout` (ModuleTranslation.cpp) of the module's `dlti.dl_spec`, when `llvm.data_layout` is absent:
+- the string keys in order: endianness, mangling, `P`, `G`, `A`, `S` (0 skipped), `F`, `n`;
+- the type entries in order, through MLIR's DataLayout queries:
+  - an integer's ABI and preferred alignment from `findEntryForIntegerType`'s entry (its first and last values);
+  - a float's from its own entry;
+  - a pointer's size, ABI, preferred and index from `getPointerDataLayoutEntry` (the index is the size when absent);
+- the index type skipped.
+
+The errors are MLIR's: a non-signless integer, a type outside the list, an unknown key. The module's data layout is now bound
+while the module is converted, not only while it is written, so that the folds see it.
+
+A program address space other than 0 is refused: `Function::Create` would put every function there. That refusal comes after
+the dialect attributes, so openmp-target-default-as.mlir refuses on omp first.
+
+## Measured (2026-12-08, mlir2-Q-translate with mlir2-1208 927aa2bf5 merged)
 
 **Sections: 707.**
 
 | Result | Count |
 |---|---|
-| pass | 185 |
-| fail | 4 (openmp-llvm#81-84, `:cross-section-checks`) |
+| pass | 247 |
+| fail | 5 (openmp-llvm#81-84 and attribute-tbaa#1, `:cross-section-checks`) |
 | unchecked | 5 |
-| refused | 513 |
+| refused | 450, all by other dialects (by the first refusal: omp 346, nvvm 68, vcix 17, gpu 10, acc 4, a module flag of another dialect 3, ptr 1, rocdl 1); none by the reader |
 
-Of the 707, 235 are not blocked by another dialect, the reader or DLTI. Of those 235, 185 pass.
+Every section that no other dialect blocks now translates: 257 of them. 247 pass, and the other 10 are the judge's classes
+(`:cross-section-checks`, `:no-check-lines`).
 
-**Files: 285.**
+**Files: 285.** 45 pass, 240 refused.
 
-| Result | Count |
-|---|---|
-| pass | 31 |
-| refused | 254 |
+**Rows changed by Q2: 141** (from the record at mlir2-1208 6d621e8ff, before the merge of 927aa2bf5):
 
-**Non-passes by class**, rows of sections and files together:
+| Change | Sections | Files |
+|---|---|---|
+| refused → pass | 61 | 13 |
+| refused → refused, the data layout's 66 rows now blocked by omp alone | 33 | 33 |
+| refused → fail (attribute-tbaa#1, `:cross-section-checks`) | 1 | 0 |
 
-| Class | Rows |
-|---|---|
-| other-dialects | 626 |
-| data-layout | 66 |
-| debug-info | 27 |
-| reader | 25 |
-| intrinsics | 12 |
-| folding | 6 |
-| llvm-constructs | 5 |
-| no-check-lines | 5 |
-| cross-section-checks | 4 |
+The passes by feature, sections and files together: debug info 27, intrinsics 36 (with mmra.mlir's rocdl intrinsic), folding 6,
+dense_resource 2, operand bundles 1, the byte type 1, ensureDistinctSuccessors 1. The rows blocked only by the data layout: 0.
 
-**Time and memory.** A plain run (files and controls) takes 21-22 s inside the check and 28 s wall, plus the guard's wait for
-a slot. `--record` takes 25.9 s. Peak RSS is 1.37 GB (1,371,000 KB), under GOMEMLIMIT=2500MiB on stage 0.
+**Rows changed by the merge of mlir2-1208 927aa2bf5** (its reader reads `llvm.intr.coro.suspend`, `gpu.launch_func` and
+`ptr.ptr_add`), 10 against Q2's record:
+- llvmir-intrinsics.mlir#0 and its file: refused (the reader) → pass;
+- gpu.mlir#0, #4-#7 and its file: the reader's refusal → `the top-level operation gpu.binary`, `:other-dialects`;
+- ptr.mlir#0 and its file: the reader's refusal → `the operation ptr.ptr_add`, `:other-dialects`. At the merge's own record it
+  was an error of the ptr type (`:error`, `:fail`), which `translate(PtrLikeTypeInterface)` removes.
 
-**The oracle, by hand.** Host LLVM 23.1.7, /usr/lib/llvm23/bin. Pinned sources win.
-- `llvm-as` accepted all 194 outputs of the run (the pass, fail and unchecked sections).
-- `llvm-dis` printed all 194 back identical, apart from the ModuleID and source_filename lines.
-- An earlier run found one difference, the comdats' order (StringMap order assumed), now fixed to AsmWriter's SetVector.
-- `llvm-as` adds a triple's default datalayout (amdgcn) to an output that has none. That is llvm-as, not a divergence.
-- No 23.1.7-vs-pin difference was met.
+**Time and memory.** `--record` with files and controls: 26.3 s wall (20.2 s inside the check), peak RSS 1.57 GB
+(1,568,232 KB), under GOMEMLIMIT=2500MiB on stage 0. `bin/repr-mlir translate intrinsics`: 21 s, peak 1.32 GB.
+
+**The oracle, by hand.** Host LLVM 23.1.7, /usr/lib/llvm23/bin. The pinned sources win.
+- `llvm-as` accepted all 257 outputs of the record run, and `llvm-dis` printed all 257 back byte for byte (the ModuleID apart).
+  llvmir-intrinsics.mlir's output is what found `printImmArg`'s comment, which FileCheck's lines do not check.
+- Intrinsic declarations: in the 32 outputs that declare intrinsics, the 473 declarations equal those `llvm-as` makes itself
+  when they are removed (LLParser declares a called intrinsic with `Intrinsic::getAttributes`).
+- `printImmArg`: a hand file of four `is.fpclass` calls (masks 3, 519, 1023, 144, one through `llvm.call`) printed back by
+  `llvm-dis` byte for byte.
+- Folding: `test/mlir/translate-fold.{mlir,ll}` against `opt -passes=instsimplify`, 21 of 21 lines.
+- Data layout: data-layout.mlir's sections 0 and 1 pass the host FileCheck, and its three errors are the ones it expects. The
+  35 data layout strings that test/Target/LLVMIR's `dlti.dl_spec`s translate to are accepted by `llvm-as` and printed back
+  unchanged.
 
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. A custom kind
   registered at first use in LLVM sorts after them here, in the table's place. No test met a difference.
-- The data layout is LLVM's default unless the module's `llvm.data_layout` string names one. `dlti.dl_spec` is refused
-  (`translateDataLayout` is not ported).
 - No verifier runs on the produced module. MLIR's own verifier errors come from `arbace.mlir.verify` (track M), not here.
+- The data layout's effects reach sizes, alignments, index widths and the folds. A program address space other than 0 is
+  refused. The alloca and global address spaces (`A`, `G`) only matter to the OpenMP translation, which is not ported.
 
 ## What is left (where the next part starts)
 
-1. Debug info, `DebugTranslation.cpp`: 27 rows.
-   - DISubprogram and DILocation on functions and instructions;
-   - DIGlobalVariableExpression on globals;
-   - the `#dbg` records of `llvm.intr.dbg.*`;
-   - loop annotation locations.
-2. Intrinsics: 12 rows.
-   - The covered ones include noalias.scope.decl, memcpy, copysign, vastart and matrix.column.major.load.
-   - What is needed: the intrinsic declarations with Intrinsics.td's attributes and overload mangling, generated from
-     mlir/ods.edn (track H) when it carries the intrinsic names and overload positions.
-3. Folding: 6 rows.
-   - GEP over constants (ConstantFolding.cpp's canonicalisation to i8);
-   - binary operators over constant expressions.
-4. llvm-constructs: 5 rows.
-   - operand bundles;
-   - dense_resource;
-   - the byte type;
-   - `ensureDistinctSuccessors`.
-5. `translateDataLayout`: 66 rows. Every one is also blocked by omp.
-6. The other dialects' `LLVMTranslationDialectInterface`s: OpenMP with OpenMPIRBuilder, NVVM, ROCDL, Arm*, AMX, X86, VCIX,
-   XeVM, GPU, Ptr. The bulk of the rows.
-7. The import direction (`--import-llvm`) is later work.
+1. The other dialects' `LLVMTranslationDialectInterface`s: OpenMP with OpenMPIRBuilder (see the plan below), NVVM (68
+   sections by the first refusal), VCIX (17), GPU (10), ACC (4), Ptr, ROCDL, and the rest of Arm*, AMX, X86, XeVM.
+2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
+   vectors and floats, functions in a non-zero program address space.
+3. The import direction (`--import-llvm`) is track R's.
+
+## The OpenMP translation: a plan (survey only, Q2 item 5)
+
+**What it blocks.** A section is blocked by omp alone when its ops and dialect attributes, besides llvm's and builtin's, are only
+omp's. fir's and adapt's module attributes are ignored, because no translation interface reads them. Counted over the
+record's refused sections, by walking their forms:
+- **346 sections** and **164 files** are blocked by omp alone. For 4 of those files, their other non-passing sections are the
+  judge's classes.
+- 104 sections are blocked by other dialects (nvvm, vcix, gpu, acc, ptr, rocdl); none by the reader (the census again at
+  the merge of mlir2-1208 927aa2bf5: the same 346 and 164).
+
+The 346, by family:
+
+| Family | Sections |
+|---|---|
+| target offloading and device code | 104 |
+| loops (wsloop, loop_nest, simd, distribute, the loop transformations) | 94 |
+| other host constructs (parallel, sections, single, critical, ...) | 59 |
+| tasks and taskloop | 56 |
+| atomics | 24 |
+| module attributes only | 9 |
+
+The 57 omp ops these sections use, with the number of sections using each: terminator 243, yield 188, loop_nest 129,
+parallel 82, map.info 79, wsloop 79, target 76, private 67, declare_reduction 54, teams 34, task 27, simd 26, distribute 24,
+taskloop.context 24, taskloop.wrapper 24, atomic.update 15, taskgroup 14, map.bounds 13, atomic.read 12, target_data 12, sections 11, canonical_loop 10,
+new_cli 10, and 34 more under 10.
+
+**What is to port.** All at the pin:
+
+| Source | Lines |
+|---|---|
+| `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` | 9,775 |
+| `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` | 12,943 |
+| `OMPIRBuilder.h` | 4,577 |
+| `OMPKinds.def` (370 runtime entries: types, functions, attributes) | 1,435 |
+| `llvm/lib/Transforms/Utils/CodeExtractor.cpp` | 2,167 |
+
+Beyond those come parts of `BasicBlockUtils`, `Cloning`, `UnrollLoop` and `LoopPeel`, and the analyses they ask for:
+DominatorTree, LoopInfo, ScalarEvolution, CodeMetrics.
+
+**What the port needs that the llvm dialect's did not.**
+1. **A mutable IR.** OpenMPIRBuilder builds with insertion points. It splits blocks, moves instructions and blocks, replaces
+   uses, and in `finalize()` outlines regions into new functions with CodeExtractor (inputs, outputs, aggregate arguments). The
+   translation's module-as-data needs LLVM's API: blocks with parents, `splitBasicBlock`, `moveBefore`,
+   `replaceAllUsesWith`, use lists and predecessors. Then OMPIRBuilder can be ported function for function.
+2. **Names.** OpenMPIRBuilder names its values and blocks (`omp.par.entry`, `omp_loop.header`, `.omp_par`, ...), and the CHECK
+   lines read them. The writer needs LLVM's ValueSymbolTable uniquing (`name1`, `name2`, ...) beside today's numbered slots.
+3. **The runtime's table.** `__kmpc_*` and `__tgt_*` declarations with their types and attributes, generated from
+   `OMPKinds.def` by a reader of its macros, the way `mlir/llvm-intrinsics.edn` is made: `mlir/omp-runtime.edn`, with a
+   `--record` verb and a control. The oracle: host clang 23 `-fopenmp` declares the same runtime functions through
+   OpenMPIRBuilder's `getOrCreateRuntimeFunction`.
+4. **The configuration.** `amendOperation` for `omp.flags`, `omp.is_target_device`, `omp.is_gpu`, `omp.requires`,
+   `omp.version`, `omp.target_triples` and `omp.declare_target`: OpenMPIRBuilderConfig, the module flags, the `__omp_rtl_*`
+   globals, and the ident strings and `%struct.ident_t` globals of every runtime call.
+
+**Stages.** Each stage is a track of this burst's size, judged by the same check and record, with its controls and the host
+`llvm-as`/`llvm-dis`:
+- **O1. The base.** The mutable IR, names, the runtime table, the configuration, and the simple runtime calls (barrier, flush,
+  taskwait, taskyield). Rows: the 9 attribute-only sections, a handful more.
+- **O2. Parallel.** CodeExtractor and `finalize()`, then `createParallel` with privatization (`omp.private`) and reductions
+  (`createReductions`). It is the first big unlock (parallel is in 82 sections).
+- **O3. Loops and the host constructs.** `createCanonicalLoop`, `applyWorkshareLoop` (static, dynamic and ordered schedules),
+  simd (its loop metadata), distribute, sections, single, critical, masked, master, ordered, scope, cancel. Rows: about 150.
+- **O4. Atomics and tasks.** `createAtomicRead`, `Write`, `Update`, `Capture` and `Compare` (atomicrmw, or a cmpxchg loop), then
+  `createTask` and taskloop with depend clauses and affinity. Rows: about 80.
+- **O5. Target offloading.** The host's offload arrays, kernel arguments, offload entries and `omp_offload.info`; the device's
+  kernels (`__kmpc_target_init` and `deinit`, the kernel environment, the AMDGPU and NVPTX conventions), GPU reductions, and
+  `target_data`, `enter`, `exit` and `update`. Rows: about 104.
+- **O6. The loop transformations.** tile, fuse and unroll, through ScalarEvolution and UnrollLoop. Rows: about 7.
+
+**Risks.**
+- CodeExtractor's argument order and the outlined functions' names must match LLVM's exactly.
+- The target stages need the AMDGPU and NVPTX data layouts and conventions, which today pass only as strings.
+- The omp tests run with `-verify-diagnostics` (`openmp-llvm-invalid.mlir`) are outside this level.

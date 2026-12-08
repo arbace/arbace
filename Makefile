@@ -596,6 +596,17 @@ mlir-format-test: ## the declarative op format engine's unit cases: canonical pr
 .PHONY: mlir-ops-test
 mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
 	bin/repr-mlir ops-test
+.PHONY: mlir-verifier-census mlir-verifier-scan mlir-verifier-cases mlir-linalg-maps mlir-linalg-maps-check
+mlir-verifier-census: ## ML6: the core tier's ops with a hand C++ verifier and the ports, against test/mlir/verifier-census.edn (bin/repr-mlir verifier-census)
+	bin/repr-mlir verifier-census
+mlir-verifier-scan: ## ML6: the core tier's sections judged by the ported verifiers against their expected errors, per dialect; a false positive fails (bin/repr-mlir verifier-scan)
+	bin/repr-mlir verifier-scan
+mlir-verifier-cases: ## ML6: the ported verifiers' cases and negative controls, test/mlir/ops-e1e/*.edn (bin/repr-mlir verifier-cases)
+	bin/repr-mlir verifier-cases test/mlir/ops-e1e/*.edn
+mlir-linalg-maps: ## the YAML named ops' indexing maps table mlir/linalg-named-maps.edn for the linalg verifiers (bin/repr-mlir linalg-named gen-maps)
+	bin/repr-mlir linalg-named gen-maps
+mlir-linalg-maps-check: ## the maps table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check-maps)
+	bin/repr-mlir linalg-named check-maps
 .PHONY: mlir-ops-test-e2 mlir-linalg-named mlir-linalg-named-check
 mlir-ops-test-e2: ## track E2's ported ops (scf, affine, linalg): sections read and judged, the built regions, the parsers' messages, the negative controls (bin/repr-mlir ops-test-e2)
 	bin/repr-mlir ops-test-e2
@@ -614,7 +625,7 @@ mlir-print-check-record: ## the parse-and-print files' lit verdicts recorded int
 
 ## MLIR's bytecode (ML7, doc/mlir/BYTECODE.md; bin/repr-mlir bytecode)
 .PHONY: mlir-bytecode-roundtrip mlir-bytecode-check mlir-bytecode-core mlir-bytecode-record mlir-bytecode-td
-mlir-bytecode-td: ## mlir/bytecode-builtin.edn and mlir/bytecode-llvm.edn regenerated from the pin's BuiltinDialectBytecode.td and LLVMDialectBytecode.td, and mlir/bytecode-props.edn (the native properties' bytecode code) from its op records, compared byte for byte, each with its negative control (bin/repr-mlir bytecode td)
+mlir-bytecode-td: ## mlir/bytecode-builtin.edn, mlir/bytecode-llvm.edn and mlir/bytecode-quant.edn regenerated from the pin's BuiltinDialectBytecode.td, LLVMDialectBytecode.td and QuantDialectBytecode.td, and mlir/bytecode-props.edn (the native properties' bytecode code) from its op records, compared byte for byte, each with its negative control (bin/repr-mlir bytecode td)
 	bin/repr-mlir bytecode td
 mlir-bytecode-roundtrip: ## the 34 .mlirbc of the pin read, written back byte for byte, their generic print read again to the same forms, against test/mlir/bytecode-results.edn, its classes and controls (bin/repr-mlir bytecode roundtrip)
 	bin/repr-mlir bytecode roundtrip
@@ -1639,3 +1650,6 @@ mlir-oracle-selftest: ## the whole oracle chain without a Mac: run.sh under busy
 .PHONY: mlir-translate-check
 mlir-translate-check: ## ML9: the llvm dialect translated to LLVM IR (arbace.mlir.llvm), Target/LLVMIR's sections judged by their own CHECK lines and its files by lit, against test/mlir/translate-results.edn, the classes and the negative controls (bin/repr-mlir translate check [--record]; RECORD=1)
 	bin/repr-mlir translate check $(if $(RECORD),--record)
+.PHONY: mlir-translate-intrinsics
+mlir-translate-intrinsics: ## ML9: mlir/llvm-intrinsics.edn (the intrinsic ops' builders, the intrinsics' attributes) made again from the pin's .td files and compared byte for byte, with its negative control (bin/repr-mlir translate intrinsics [--record]; RECORD=1)
+	bin/repr-mlir translate intrinsics $(if $(RECORD),--record)
