@@ -98,3 +98,26 @@
     {:fn (cond-> (vec (:fn e)) (:memory e) (conj (memory (:memory e))))
      :ret (vec (on 0))
      :params (vec (for [i (range (count params))] (vec (on (inc i)))))}))
+
+(def ^:private iit-vectors {25 1 9 2 44 3 10 4 50 6 11 8 51 10 12 16 13 32 16 64 39 128 41 256 31 512 32 1024 52 2048 53 4096})
+
+(defn fixed-type
+  "Intrinsic::getType of a non-overloaded intrinsic, decoded from its IIT signature in repr/llvm's table (DecodeIITType's fixed
+  descriptors, llvm/lib/IR/Intrinsics.cpp): (fn R [P...]), `&` last for a variadic one; an overloaded descriptor refused."
+  [^String nm]
+  (let [e (or (rintr/lookup nm) (ir/refuse (str "the intrinsic " nm " (not in repr/llvm's table)")))
+        sig (vec (:sig e)) n (count sig) pos (long-array 1)
+        nxt (fn [] (let [i (aget pos 0)] (aset pos 0 (inc i)) (if (< i n) (nth sig i) 0)))
+        pk (fn [] (let [i (aget pos 0)] (if (< i n) (nth sig i) 0)))]
+    (letfn [(one []
+              (let [c (long (nxt))]
+                (if-let [k (iit-vectors c)]
+                  (let [sc (when (= 35 (pk)) (nxt) true)] (list (if sc 'vscale 'vector) k (one)))
+                  (case (int c)
+                    0 'void 26 '& 18 'token 19 'metadata 6 'half 40 'bfloat 7 'float 8 'double 33 'fp128 43 'ppc_fp128 42 'x86_amx
+                    1 'i1 47 'i2 48 'i4 2 'i8 3 'i16 4 'i32 5 'i64 30 'i128
+                    14 'ptr 24 (let [as (long (nxt))] (if (zero? as) 'ptr (list 'ptr as)))
+                    21 (let [k (+ 2 (long (nxt)))] (apply list 'struct (doall (repeatedly k one))))
+                    (ir/refuse (str "the intrinsic " nm "'s type (IIT descriptor " c ", overloaded or not decoded)"))))))]
+      (let [r (one) ps (loop [out []] (if (< (aget pos 0) n) (recur (conj out (one))) out))]
+        (list 'fn r ps)))))

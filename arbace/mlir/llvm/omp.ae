@@ -1,0 +1,129 @@
+(ns arbace.mlir.llvm.omp
+  "The OpenMP dialect's translation to LLVM IR, its stage O1 (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other
+  dialects\", \"O1\"): a port at llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp's
+  amendOperation, the configuration of OpenMPIRBuilder (ModuleTranslation::getOpenMPBuilder's defaults, then omp.is_target_device,
+  omp.is_gpu, omp.requires, omp.target_triples), convertFlagsAttr (the openmp-device module flag, OpenMPIRBuilder::createGlobalFlag's
+  __omp_rtl_* globals), omp.version's openmp module flag, and convertDeclareTargetAttr on functions (on the device a host
+  function erased, another definition of default visibility made hidden). Every omp operation is refused (stages O2-O6), and so
+  are omp.declare_target on a global (its offload entries, O5) and omp.host_ir_filepath (a file's offload metadata)."
+  (:require [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]))
+
+(set! *warn-on-reflection* true)
+
+(defn convert-op!
+  "OpenMPDialectLLVMIRTranslationInterface::convertOperation: not ported (O2-O6)."
+  [f]
+  (refuse (str "the operation " (l/op-name f))))
+
+(defn- bool-attr
+  "A BoolAttr's value; another attribute is amendOperation's failure."
+  [nm v]
+  (let [v (l/resolve-alias v)]
+    (if (boolean? v) v (fail (str nm " is not a boolean")))))
+
+(defn- module-bool
+  "OffloadModuleInterface's getIsTargetDevice and getIsGPU: the module's attribute when it is a BoolAttr, else false."
+  [mattrs k]
+  (true? (l/resolve-alias (get mattrs k))))
+
+(defn- params-of [v d n]
+  (let [v (l/resolve-alias v)]
+    (if (and (seq? v) (= 'dialect-attr (first v)) (= "omp" (second v)) (= n (nth v 2)))
+      (nth v 3)
+      (fail (str d " is not an #omp." n)))))
+
+(defn- create-global-flag!
+  "OpenMPIRBuilder::createGlobalFlag: a weak_odr hidden constant i32."
+  [value nm]
+  (l/add-global! {:name nm :t 'i32 :linkage :weak_odr :constant true :visibility :hidden :init (ir/c-int 'i32 value)}))
+
+(defn- convert-flags!
+  "convertFlagsAttr: the openmp-device module flag on the device, then on a GPU (without no_gpu_lib) the five __omp_rtl_* globals."
+  [v mattrs]
+  (let [p (params-of v "omp.flags" "flags")
+        num (fn [k dflt] (let [x (get p k)] (if (nil? x) dflt (long (l/int-value x)))))
+        flag (fn [k] (if (true? (l/resolve-alias (get p k))) 1 0))]
+    (when (module-bool mattrs :omp.is_target_device)
+      (l/add-module-flag! 7 "openmp-device" (num :openmp_device_version 50)))
+    (when (and (module-bool mattrs :omp.is_gpu) (not (true? (l/resolve-alias (get p :no_gpu_lib)))))
+      (create-global-flag! (num :debug_kind 0) "__omp_rtl_debug_kind")
+      ;; the control's broken rule :omp: the teams' and the threads' oversubscription exchanged
+      (let [[teams threads] (cond-> [:assume_teams_oversubscription :assume_threads_oversubscription] (ir/*broken* :omp) rseq)]
+        (create-global-flag! (flag teams) "__omp_rtl_assume_teams_oversubscription")
+        (create-global-flag! (flag threads) "__omp_rtl_assume_threads_oversubscription"))
+      (create-global-flag! (flag :assume_no_thread_state) "__omp_rtl_assume_no_thread_state")
+      (create-global-flag! (flag :assume_no_nested_parallelism) "__omp_rtl_assume_no_nested_parallelism"))))
+
+(defn- configure!
+  "OpenMPIRBuilderConfig's setters, kept in the module's :omp (ModuleTranslation::getOpenMPBuilder's defaults: false)."
+  [k v]
+  (swap! l/*m* assoc-in [:omp k] v))
+
+(defn amend-module!
+  "amendOperation of the module's attribute `nm`."
+  [nm v mattrs]
+  (case nm
+    "omp.is_target_device" (configure! :is-target-device (bool-attr nm v))
+    "omp.is_gpu" (configure! :is-gpu (bool-attr nm v))
+    "omp.host_ir_filepath" (refuse "the dialect attribute omp.host_ir_filepath (loadOffloadInfoMetadata of a file)")
+    "omp.flags" (convert-flags! v mattrs)
+    "omp.version" (l/add-module-flag! 7 "openmp" (long (l/int-value (:version (params-of v nm "version")))))
+    ;; convertDeclareTargetAttr of the module: neither a function nor a global
+    "omp.declare_target" (params-of v nm "declaretarget")
+    "omp.requires" (let [p (params-of v nm "clause_requires")
+                         fs (set (let [x (l/resolve-alias (:value p))] (if (string? x) [x] x)))]
+                     (doseq [[k c] {:requires-reverse-offload "reverse_offload" :requires-unified-address "unified_address"
+                                    :requires-unified-shared-memory "unified_shared_memory"
+                                    :requires-dynamic-allocators "dynamic_allocators"}]
+                       (configure! k (contains? fs c))))
+    "omp.target_triples" (let [ts (l/resolve-alias v)]
+                           (when-not (and (vector? ts) (every? string? (map l/resolve-alias ts))) (fail "omp.target_triples"))
+                           (configure! :target-triples (mapv l/resolve-alias ts)))
+    nil))
+
+(defn amend-function
+  "amendOperation of a function's attribute: convertDeclareTargetAttr on the device (the module's omp.is_target_device): a host
+  function erased ({:erase true}), a definition of external linkage and default visibility made hidden; the rest nothing."
+  [nm v f]
+  (cond
+    (#{"omp.is_target_device" "omp.is_gpu" "omp.flags" "omp.version" "omp.requires" "omp.target_triples" "omp.host_ir_filepath"} nm)
+    (refuse (str "the dialect attribute " nm " on a function"))
+    (= nm "omp.declare_target")
+    (let [p (params-of v nm "declaretarget")
+          mattrs (:module-attrs @l/*m*)]
+      (cond
+        (not (module-bool mattrs :omp.is_target_device)) {}
+        (= "host" (l/enum-str (:device_type p)))
+        ;; eraseFromParent of a function still used leaves its uses dangling: refused
+        (let [nm (l/attr f :sym_name)]
+          (when (some #(and (seq? %) (= 'sym (first %)) (= nm (second %))) (tree-seq coll? seq (:ops @l/*m*)))
+            (refuse (str "the dialect attribute omp.declare_target erasing the used function " nm)))
+          {:erase true})
+        (and (let [r (first (l/op-regions f))] (and r (> (count r) 1)))
+             (= "external" (or (l/enum-str (l/attr f :linkage)) "external"))
+             (zero? (long (l/int-value (or (l/attr f :visibility_) 0)))))
+        {:visibility :hidden}
+        :else {}))
+    :else {}))
+
+(defn amend-global!
+  "amendOperation of a global's attribute: omp.declare_target's offload entries are stage O5's (refused)."
+  [_gname nm _v]
+  (cond
+    (= nm "omp.declare_target") (refuse "the dialect attribute omp.declare_target on a global (its offload entries, O5)")
+    (#{"omp.is_target_device" "omp.is_gpu" "omp.flags" "omp.version" "omp.requires" "omp.target_triples" "omp.host_ir_filepath"} nm)
+    (refuse (str "the dialect attribute " nm " on a global"))
+    :else nil))
+
+(defn amend-op!
+  "amendOperation of another operation's attribute: the configuration's attributes refused there, the rest nothing (the
+  interface's Default)."
+  [_f nm _v]
+  (when (#{"omp.is_target_device" "omp.is_gpu" "omp.flags" "omp.version" "omp.requires" "omp.target_triples" "omp.host_ir_filepath"} nm)
+    (refuse (str "the dialect attribute " nm " on an operation"))))
+
+(defn param-attr
+  "convertParameterAttr: the OpenMP dialect has none."
+  [_nm _v]
+  nil)

@@ -1,0 +1,56 @@
+(ns arbace.mlir.llvm.vcix
+  "The VCIX dialect's translation to LLVM IR (queue 633, track Q3; doc/mlir/TRANSLATE.md, \"Q3: the other dialects\"): a port at
+  llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/VCIX/VCIXToLLVMIRTranslation.cpp (getXlenType, createVL) and of the
+  llvmBuilders of mlir/include/mlir/Dialect/LLVMIR/VCIXOps.td (vcix.v.iv, vcix.v.sv): the riscv_sf_vc_* intrinsics, their
+  overload types given."
+  (:require [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [refuse]]
+            [arbace.mlir.llvm.intrinsics :as intr]))
+
+(set! *warn-on-reflection* true)
+
+(defn- xlen-type
+  "getXlenType: the integer type of the opcode attribute's width."
+  [a]
+  (let [a (l/resolve-alias a)]
+    (if (and (seq? a) (= 'int (first a)) (ir/int-width (nth a 2 nil)))
+      (nth a 2)
+      (refuse (str "a VCIX opcode " (pr-str a))))))
+
+(defn- vl-value
+  "createVL: the vl operand zero-extended or truncated to xlen, else (a fixed vector) its length as an xlen constant."
+  [vl rt xlen]
+  (cond
+    vl (l/zext-or-trunc! vl xlen)
+    (and (ir/vec-type? rt) (not= 'vscale (first rt))) (ir/c-int xlen (nth rt 1))
+    :else (refuse "a VCIX op on a scalable vector without vl")))
+
+(defn- call!
+  "createIntrinsicCall(builder, id, args, tys): the declaration for the overload types `tys`."
+  [enum rt args tys]
+  (l/intrinsic-call! (intr/intrinsic enum) tys rt args))
+
+(defn convert-op!
+  [f]
+  (let [nm (l/op-name f)
+        rt (l/result-type f)]
+    (case nm
+      "vcix.v.iv"
+      (let [[vs2 vl] (l/operand-values f)
+            xlen (xlen-type (l/attr f :opcode))
+            opc (l/constant-of xlen (l/attr f :opcode))
+            imm (l/constant-of xlen (l/attr f :imm))
+            vl (vl-value vl rt xlen)]
+        (l/set-result! f (call! "riscv_sf_vc_v_iv_se" rt [opc vs2 imm vl] [rt xlen (:t vs2) xlen xlen])))
+      "vcix.v.sv"
+      (let [[vs2 o vl] (l/operand-values f)
+            xlen (xlen-type (l/attr f :opcode))
+            opc (l/constant-of xlen (l/attr f :opcode))
+            ot (:t o)
+            enum (cond (ir/vec-type? ot) "riscv_sf_vc_v_vv_se"
+                       ;; the control's broken rule :vcix: a scalar operand's float and integer intrinsics exchanged
+                       (if (ir/*broken* :vcix) (not (ir/int-width ot)) (ir/int-width ot)) "riscv_sf_vc_v_xv_se"
+                       :else "riscv_sf_vc_v_fv_se")
+            vl (vl-value vl rt xlen)]
+        (l/set-result! f (call! enum rt [opc vs2 o vl] [rt xlen (:t vs2) ot xlen])))
+      (refuse (str "the VCIX operation " nm)))))

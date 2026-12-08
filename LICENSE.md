@@ -2251,7 +2251,11 @@ covers what.
   `mlir/include/mlir/Dialect/LLVMIR/LLVMDialectBytecode.td`, `mlir/bytecode-quant.edn` (L4) from
   `mlir/include/mlir/Dialect/Quant/IR/QuantDialectBytecode.td`, and `mlir/bytecode-props.edn` (L3) from the op records of
   `mlir/include/mlir/Dialect/Affine/IR/AffineOps.td`, `LLVMIR/LLVMOps.td`, `Ptr/IR/PtrOps.td` and
-  `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (their C++ snippets are the LLVM Project's text); all from
+  `mlir/test/lib/Dialect/Test/TestOps.td`, `TestOpsSyntax.td` (their C++ snippets are the LLVM Project's text); since L6 the
+  oracle's bytecode level, `arbace/mlir/oracle_bytecode.ae`, `bin/lib/repr-mlir/oracle-bytecode.bash`, `oracle-run-v2.sh`,
+  `oracle-README-v2.txt`, `test/mlir/controls-oracle-bytecode.edn` and `divergences-oracle-bytecode.edn`
+  (`mlir/lib/Tools/mlir-opt/MlirOptMain.cpp`'s bytecode options and default producer, `BytecodeWriter.cpp`'s rule below
+  version 5, `mlir/lib/Parser/Parser.cpp`'s `parseSourceFile`: the implicit module's location); all from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the
   LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
@@ -2379,6 +2383,21 @@ covers what.
   `mlir/test/Target/LLVMIR`'s file names and FileCheck's messages over their CHECK lines: these three are under the Apache License
   2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/translate_check.ae`,
   `bin/lib/repr-mlir/translate.bash` and `test/mlir/translate-fold.{mlir,ll}` (written by hand) are Arbace's own.
+- `arbace/mlir/llvm/{vcix,nvvm,gpu,omp,ptr}.ae` (`arbace.mlir.llvm.vcix`, `.nvvm`, `.gpu`, `.omp`, `.ptr`: the other dialects'
+  translations to LLVM IR, MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q3: the other dialects"; queue 633, track Q3): ports of the
+  LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/VCIX/VCIXToLLVMIRTranslation.cpp` and the `llvmBuilder`s of
+  `mlir/include/mlir/Dialect/LLVMIR/VCIXOps.td`; `mlir/lib/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.cpp`, the
+  `llvmBuilder`s of `mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td`, `mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp`
+  (`getIntrinsicIDAndArgs`, `inferOperandMMAType`, the tcgen05 and TMA tables) and `NVVMIntrinsicUtils.cpp` (the ImmArgPrinters);
+  `mlir/lib/Target/LLVMIR/Dialect/GPU/GPUToLLVMIRTranslation.cpp` and `SelectObjectAttr.cpp`;
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (`amendOperation`, `convertFlagsAttr`,
+  `convertDeclareTargetAttr` on functions) with `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (`createGlobalFlag`);
+  `mlir/lib/Target/LLVMIR/Dialect/Ptr/PtrToLLVMIRTranslation.cpp`; `mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp`'s module flag
+  and intrinsic integer attributes; `ModuleTranslation.cpp`'s `convertDialectAttributes` over globals and the module's ops,
+  `llvm/lib/Transforms/Utils/ModuleUtils.cpp` (`appendToGlobalArray`), `llvm/lib/IR/Module.cpp` (`addModuleFlag`,
+  `getOrInsertFunction`), `llvm/lib/Analysis/ConstantFolding.cpp`'s `ConstantFoldCastOperand` and `llvm/lib/IR/Instructions.cpp`'s
+  `isEliminableCastPair` (in `arbace/mlir/llvm/ir.ae`); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from

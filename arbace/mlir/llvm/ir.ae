@@ -55,6 +55,17 @@
   "The module's identified struct types: an atom of {%name {:body [T ...] :packed bool} or {:opaque true}}."
   nil)
 
+(defn anonymous-struct!
+  "StructType::create(Context, Elements): an identified struct without a name, printed by its number (%N). The module's are
+  numbered in the order they are created, which is TypePrinting's (TypeFinder's: the globals, then each function's
+  instructions in order) when each is first used in the function that creates it, as gpu.launch_func's allocas are."
+  [elems]
+  (let [n (count (filter #(:anon (val %)) (dissoc @*named-types* :order)))
+        nm (symbol (str "%" n))]
+    (when (contains? @*named-types* nm) (refuse (str "an unnamed struct numbered " nm " beside an identified struct named " (subs (name nm) 1))))
+    (swap! *named-types* #(-> % (assoc nm {:body (vec elems) :packed false :anon true}) (update :order (fnil conj []) nm)))
+    nm))
+
 (defn struct-body
   "A struct type's elements and packedness: [[T ...] packed?] (an identified one through *named-types*)."
   [t]
@@ -754,6 +765,19 @@
       sext (c-int to (ci c)))
     (and (= op 'inttoptr) (= :int (:k c)) (zero? (.signum (ci c)))) (c-null to)
     (and (= op 'ptrtoint) (= :null (:k c))) (c-int to 0)
+    ;; ConstantFoldCastOperand: ptrtoint or ptrtoaddr of an inttoptr of an integer, the pair eliminated
+    ;; (isEliminableCastPair's case 11: an integer cast, the middle the pointer's size, ptrtoaddr's the address size), else
+    ;; (the middle narrower than both) the integer cast to the middle (ptrtoint's the address size, ptrtoaddr's the pointer's), then to the destination
+    (and (#{'ptrtoint 'ptrtoaddr} op) (= :expr (:k c)) (= 'inttoptr (:op c)) (= :int (:k (first (:args c))))
+         (not (vec-type? to)) (not (vec-type? (:t c))))
+    (let [x (first (:args c))
+          s (long (int-width (:t x))) d (long (int-width to))
+          psize (size-in-bits (:t c)) asize (long (int-width (index-type (:t c))))
+          m (if (= op 'ptrtoaddr) asize psize)]
+      (if (and (< m s) (< m d))
+        (c-int to (unsigned-of (ci x) (if (= op 'ptrtoint) asize psize)))
+        (c-int to (if (< d s) (ci x) (unsigned-of (ci x) s)))))
+    (and (= op 'ptrtoaddr) (= :null (:k c))) (c-int to 0)
     (#{'ptrtoint 'inttoptr 'bitcast 'addrspacecast} op)
     (cond
       (and (= op 'addrspacecast) (= :null (:k c))) (refuse "addrspacecast of null")
