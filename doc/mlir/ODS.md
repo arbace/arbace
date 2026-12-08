@@ -297,17 +297,18 @@ To prove asm's tables unchanged, after the last change to `tablegen.ae`, asm's t
 
 The oracle compares llvm-tblgen 23.1.7 with Arbace's TableGen on all 343 files, each read alone:
 
-- 323 files are equal, byte for byte, `!locs` included (queue 633, track H: 317 before OpenMP and OpenACC):
-  - 316 of `mlir/include`'s 336: the 308 that read alone, `LinalgStructuredOps.td` and `LinalgDoc.td` with the generated
-    `.td` on the path, and six of OpenMP's and OpenACC's eight with `OmpCommon.td` and `AccCommon.td` on it (see "OpenMP and
-    OpenACC" below);
+- 325 files are equal, byte for byte, `!locs` included (323 before ArmSME's two; 317 before OpenMP and OpenACC, queue 633 track H):
+  - 318 of `mlir/include`'s 336: the 308 that read alone, `LinalgStructuredOps.td` and `LinalgDoc.td` with the generated
+    `.td` on the path, six of OpenMP's and OpenACC's eight with `OmpCommon.td` and `AccCommon.td` on it (see "OpenMP and
+    OpenACC" below), and ArmSME's two;
   - the test dialect's 7.
-- 20 are `both-fail`: llvm-tblgen does not read them alone either, and Arbace fails at the same statement:
-  - ArmSME, 2 files: `include "ArmSME.td"` is relative to the file's own directory (so ArmSME's ops, `ArmSMEOps.td` and
-    `ArmSMEIntrinsicOps.td`, are not in the table: `arm_sme` has 0 ops; a follow-up, the file's own directory on its
-    include path).
+- 18 are `both-fail`: llvm-tblgen does not read them alone either, and Arbace fails at the same statement:
   - OpenACC, 2 files: `OpenACCCGAttributes.td` and `OpenACCCGOps.td`, fragments that `OpenACCOps.td` includes at its end.
   - SMT, 3 files, and SPIR-V, 13: fragments that read only through `SMTOps.td` and `SPIRVOps.td`.
+- Each file's own directory is on its include path, after the root (`ods.bash`): mlir_tablegen's CMake passes `-I ${CMAKE_CURRENT_SOURCE_DIR}`
+  (`mlir/cmake/modules/AddMLIR.cmake`), the directory of the CMakeLists beside the `.td`, which is how `ArmSMEOps.td`'s and
+  `ArmSMEIntrinsicOps.td`'s `include "ArmSME.td"` is found (`mlir/include/mlir/Dialect/ArmSME/IR/CMakeLists.txt`). It is general: no other file
+  needed it, and the 325 equal files include every one that read before.
 - None differs, and no file fails on one side only. The record is `test/mlir/ods-oracle-results.edn`.
 
 llvm-tblgen 23.1.7 against the pin 23.1.5: every file that reads gives the same records. That is equal JSON, which includes
@@ -332,14 +333,13 @@ The slowest file is `SPIRVOps.td`, at 4.6 s.
 | Section | Entries |
 | --- | --- |
 | dialects | 49 |
-| ops | 3,339 |
-| attribute and type definitions | 585 |
-| interfaces | 210 |
-| enums | 222 |
-| constraints | 4,356 |
+| ops | 3,407 |
+| attribute and type definitions | 588 |
+| interfaces | 211 |
+| enums | 226 |
+| constraints | 4,385 |
 
-The file is 8.1 MB. The ops cover every dialect that reads, the test dialect's and (since track H) OpenACC's (67 ops) and
-OpenMP's (66) included, except ArmSME's (see above).
+The file is 8.4 MB. The ops cover every dialect, the test dialect's and (since track H) OpenACC's (67 ops), OpenMP's (66) and ArmSME's (68) included.
 
 ### OpenMP and OpenACC (queue 633, track H)
 
@@ -439,8 +439,8 @@ Over all dialects, for comparison:
 
 | | Total | Declarative | Custom | Generic |
 | --- | --- | --- | --- | --- |
-| Ops | 3,339 | 2,686 | 240 | 413 |
-| Attributes and types | 585 | 433 | 32 | 120 |
+| Ops | 3,407 | 2,711 | 240 | 456 |
+| Attributes and types | 588 | 436 | 32 | 120 |
 
 Across all dialects the ops use 112 custom directives. The most used are `DynamicIndexList` (39), `CachePolicy` (36),
 `AsyncDependencies` (27), `DeviceTypeOperandsWithKeywordOnly` (26), `Var` and `VarPtrType` (18 each), `RecipeSym` (16)

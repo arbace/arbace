@@ -26,7 +26,7 @@
 # Work, logs and outputs in .tmp/repr-mlir/ods/. At most 4 processes at once, each under GOMEMLIMIT.
 ods_work=$root/.tmp/repr-mlir/ods
 ods_table=$root/mlir/ods.edn
-ods_record=$root/test/mlir/ods-oracle-results.edn
+ods_record=${ODS_RECORD:-$root/test/mlir/ods-oracle-results.edn}
 ods_controls=$root/test/mlir/controls-ods.edn
 ods_inc=$mlir_dir/include
 ods_testd=$mlir_dir/test/lib/Dialect/Test
@@ -48,7 +48,11 @@ ods_prepare() {
   ods_tool_gen OpenACC llvm/Frontend/OpenACC/ACC.td "$ods_gen/mlir/Dialect/OpenACC/AccCommon.td" || exit 1
   # the files: LABEL (relative to mlir/) TAB REL (relative to the first include directory) TAB the include directories
   { (cd "$ods_inc" && find . -name '*.td' | sed 's|^\./||' | LC_ALL=C sort) |
-      awk -v d="$ods_inc:$ods_gen" '{ print "include/" $0 "\t" $0 "\t" d }'
+      # each file's own directory too, after the include root (the first directory is the root the oracle takes the file from):
+      # mlir_tablegen's CMake passes `-I ${CMAKE_CURRENT_SOURCE_DIR}` (mlir/cmake/modules/AddMLIR.cmake, tablegen), the directory
+      # of the CMakeLists beside the .td, which is how ArmSMEOps.td's `include "ArmSME.td"` is found
+      awk -v d="$ods_inc" -v g="$ods_gen" '{ own = $0; sub(/[^\/]*$/, "", own); sub(/\/$/, "", own)
+                                              print "include/" $0 "\t" $0 "\t" d ":" d "/" own ":" g }'
     (cd "$ods_testd" && ls *.td | LC_ALL=C sort) |
       awk -v d="$ods_testd:$ods_inc:$ods_gen" '{ print "test/lib/Dialect/Test/" $0 "\t" $0 "\t" d }'
   } > "$ods_work/files.tsv"
@@ -144,7 +148,8 @@ case ${1:-} in
     elif cmp -s "$o/results.edn" "$ods_record"; then
       echo "repr-mlir ods oracle: the results are the record's ($ods_record)"
     else
-      echo "repr-mlir ods oracle: the results differ from the record's:"; diff "$ods_record" "$o/results.edn" | head -20; st=1
+      echo "repr-mlir ods oracle: the results differ from the record's:"
+      d=$(diff "$ods_record" "$o/results.edn" || true); printf '%s\n' "$d" | head -20; st=1
     fi
     # the controls: one JSON field changed must be reported at that record and field
     ods_tool oracle-controls "$ods_controls" "$o/mine" "$o/controls" > "$o/controls.tsv" || st=1
