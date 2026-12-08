@@ -1,0 +1,421 @@
+(ns mlir.ops-e2
+  "bin/repr-mlir ops-test-e2: track E2's unit cases (queue 633, ML4; doc/mlir/OPS-E2.md): small sections in the custom syntax
+  of the ops E2 ports (scf's, affine's and linalg's C++ parsers and printers), each read into the forms its generic text gives
+  and judged by the read level's judges (arbace.repr.mlir/check-section: mode :full byte for byte, the .ae, the generic print
+  read again, the canonical print read again), the expected forms where given (the regions linalg's parsers build, as
+  RegionBuilderHelper and convertScalarToDtype build them); the parsers' own diagnostics against MLIR's messages (the pinned
+  tests' expected-error lines where they come from one); and the negative controls of test/mlir/controls-ops-e2.edn, each of
+  which must fail. The texts are E2's own and the pinned sources' (mlir/test at llvmorg-23.1.5, by file). And the GENERIC
+  verdict: Dialect/Affine/ops.mlir's `-mlir-print-op-generic | FileCheck -check-prefix=GENERIC` RUN line judged by
+  arbace.filecheck on the output mlir-opt's printer would give for the sections read (generic-output)."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.full :as full]
+            [arbace.repr.mlir.dialects]))
+
+(defn- fn-section
+  "The body's lines inside `func.func @f(ARGS) { ... \"func.return\"() : () -> () }` (E1's func.func; the return generic)."
+  [args & lines]
+  (str "func.func @f(" args ") {\n" (apply str (map #(str "  " % "\n") lines)) "  \"func.return\"() : () -> ()\n}\n"))
+
+;; the expected value of a case: the generic text mlir-opt -mlir-print-op-generic prints for the section (the custom read's forms
+;; must equal its forms, up to the entry blocks' names: asm/normalize, DECISION 633-D1); MLS4 (a)
+(defn- generic [& lines] (apply str (map #(str % "\n") lines)))
+
+;; [label TEXT expected-generic-text-or-nil]
+(def section-cases
+  [;; scf (SCF.cpp)
+   ["scf.for, implicit yield" (fn-section "%lb: index, %ub: index, %s: index" "scf.for %i = %lb to %ub step %s {" "  \"test.x\"(%i) : (index) -> ()" "}")
+    (generic
+     "\"func.func\"() <{function_type = (index, index, index) -> (), sym_name = \"f\"}> ({",
+     "^bb0(%lb: index, %ub: index, %s: index):",
+     "  \"scf.for\"(%lb, %ub, %s) ({",
+     "  ^bb0(%i: index):",
+     "    \"test.x\"(%i) : (index) -> ()",
+     "    \"scf.yield\"() : () -> ()",
+     "  }) : (index, index, index) -> ()",
+     "  \"func.return\"() : () -> ()",
+     "}) : () -> ()")
+    nil]
+   ["scf.for, iter_args" (fn-section "%lb: index, %ub: index, %s: index, %x: f32"
+                                     "%r = scf.for %i = %lb to %ub step %s iter_args(%a = %x) -> (f32) {"
+                                     "  \"scf.yield\"(%a) : (f32) -> ()" "}")
+    nil nil]
+   ["scf.for, unsigned, i32" (fn-section "%lb: i32, %ub: i32, %s: i32" "scf.for unsigned %i = %lb to %ub step %s : i32 {" "}") nil nil]
+   ["scf.if, else, results" (fn-section "%c: i1, %x: f32"
+                                        "%r = scf.if %c -> (f32) {" "  \"scf.yield\"(%x) : (f32) -> ()" "} else {"
+                                        "  \"scf.yield\"(%x) : (f32) -> ()" "}")
+    nil nil]
+   ["scf.if, implicit yield" (fn-section "%c: i1" "scf.if %c {" "  \"test.x\"() : () -> ()" "}") nil nil]
+   ["scf.while" (fn-section "%x: i32"
+                            "%r = scf.while (%a = %x) : (i32) -> i32 {" "  %c = \"test.c\"(%a) : (i32) -> i1"
+                            "  \"scf.condition\"(%c, %a) : (i1, i32) -> ()" "} do {" "^bb0(%b: i32):"
+                            "  \"scf.yield\"(%b) : (i32) -> ()" "}")
+    nil nil]
+   ["scf.parallel" (fn-section "%a: index, %b: index, %s: index"
+                               "scf.parallel (%i, %j) = (%a, %a) to (%b, %b) step (%s, %s) {" "  \"test.x\"(%i, %j) : (index, index) -> ()" "}")
+    nil nil]
+   ["scf.execute_region" (fn-section "" "%r = scf.execute_region -> i32 {" "  %v = \"test.v\"() : () -> i32"
+                                     "  \"scf.yield\"(%v) : (i32) -> ()" "}")
+    nil nil]
+   ["scf.forall, normalized" (fn-section "%n: index" "scf.forall (%i, %j) in (4, %n) {" "}") nil nil]
+   ["scf.forall, bounds and steps" (fn-section "%n: index" "scf.forall (%i) = (0) to (%n) step (2) {" "}") nil nil]
+   ;; affine (AffineOps.cpp, AffineParser.cpp's SSA-id mode)
+   ["affine.for, constant bounds" (fn-section "" "affine.for %i = 0 to 10 step 2 {" "}")
+    (generic
+     "\"func.func\"() <{function_type = () -> (), sym_name = \"f\"}> ({",
+     "  \"affine.for\"() <{lowerBoundMap = affine_map<() -> (0)>, operandSegmentSizes = array<i32: 0, 0, 0>, step = 2 : index, upperBoundMap = affine_map<() -> (10)>}> ({",
+     "  ^bb0(%i: index):",
+     "    \"affine.yield\"() : () -> ()",
+     "  }) : () -> ()",
+     "  \"func.return\"() : () -> ()",
+     "}) : () -> ()")
+    nil]
+   ["affine.for, negative bound, attributes" (fn-section "" "affine.for %i = -10 to 10 {" "} {some_attr = true}") nil nil]
+   ["affine.for, max and min maps" (fn-section "%a: index, %b: index"
+                                               "affine.for %i = max affine_map<(d0)[s0] -> (d0, s0)>(%a)[%b] to min affine_map<(d0)[s0] -> (d0 + 10, s0)>(%a)[%b] {" "}")
+    nil nil]
+   ["affine.for, symbol bound, iter_args" (fn-section "%n: index, %x: f32"
+                                                      "%r = affine.for %i = 0 to %n iter_args(%a = %x) -> (f32) {"
+                                                      "  \"affine.yield\"(%a) : (f32) -> ()" "}")
+    nil nil]
+   ["affine.if, else" (fn-section "%a: index, %b: index"
+                                  "affine.if affine_set<(d0)[s0] : (d0 - 10 >= 0, s0 - d0 == 0)>(%a)[%b] {" "  \"test.x\"() : () -> ()"
+                                  "} else {" "  \"test.y\"() : () -> ()" "}")
+    nil nil]
+   ["affine.apply, min, max" (fn-section "%a: index, %b: index"
+                                         "%0 = affine.apply affine_map<(d0)[s0] -> (d0 + s0 * 2)>(%a)[%b]"
+                                         "%1 = affine.min affine_map<(d0) -> (d0, 100)>(%a)"
+                                         "%2 = affine.max affine_map<(d0)[s0] -> (d0 floordiv 4, s0 mod 3)>(%a)[%b]")
+    nil nil]
+   ["affine.load, affine.store" (fn-section "%m: memref<10x20xf32>, %i: index, %j: index, %n: index"
+                                            "%v = affine.load %m[%i + 1, %j * 2 + symbol(%n)] : memref<10x20xf32>"
+                                            "affine.store %v, %m[%i, -%j + 19] : memref<10x20xf32>")
+    nil nil]
+   ["affine.prefetch" (fn-section "%m: memref<400x400xi32>, %i: index" "affine.prefetch %m[%i, %i + 5], read, locality<3>, data : memref<400x400xi32>") nil nil]
+   ["affine.vector_load, vector_store" (fn-section "%m: memref<40xf32>, %i: index"
+                                                   "%v = affine.vector_load %m[%i * 4] : memref<40xf32>, vector<4xf32>"
+                                                   "affine.vector_store %v, %m[%i * 4 + 8] : memref<40xf32>, vector<4xf32>")
+    nil nil]
+   ["affine.dma_start, dma_wait" (fn-section "%a: memref<100x100xf32>, %b: memref<100x100xf32, 2>, %t: memref<1xi32>, %i: index, %n: index"
+                                             "affine.dma_start %a[%i, %i], %b[%i, %i + 1], %t[%i], %n : memref<100x100xf32>, memref<100x100xf32, 2>, memref<1xi32>"
+                                             "affine.dma_wait %t[%i], %n : memref<1xi32>")
+    nil nil]
+   ["affine.parallel, reduce, steps" (fn-section "%n: index"
+                                                 "affine.parallel (%i, %j) = (0, 0) to (symbol(%n), 100) step (10, 10) {"
+                                                 "  %r:2 = affine.parallel (%k, %l) = (%i, %j) to (%i + 10, %j + 10) reduce (\"minimumf\", \"maximumf\") -> (f32, f32) {"
+                                                 "    %v = \"test.v\"() : () -> f32" "    \"affine.yield\"(%v, %v) : (f32, f32) -> ()" "  }" "}")
+    nil nil]
+   ;; linalg (LinalgOps.cpp; the YAML ops' bodies from mlir/linalg-named-ops.edn)
+   ["linalg.matmul, default maps" (fn-section "%a: memref<4x8xf32>, %b: memref<8x16xf32>, %c: memref<4x16xf32>"
+                                              "linalg.matmul ins(%a, %b : memref<4x8xf32>, memref<8x16xf32>) outs(%c : memref<4x16xf32>)")
+    (generic
+     "\"func.func\"() <{function_type = (memref<4x8xf32>, memref<8x16xf32>, memref<4x16xf32>) -> (), sym_name = \"f\"}> ({",
+     "^bb0(%a: memref<4x8xf32>, %b: memref<8x16xf32>, %c: memref<4x16xf32>):",
+     "  \"linalg.matmul\"(%a, %b, %c) <{indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>], operandSegmentSizes = array<i32: 2, 1>}> ({",
+     "  ^bb0(%arg0: f32, %arg1: f32, %arg2: f32):",
+     "    %0 = \"arith.mulf\"(%arg0, %arg1) <{fastmath = #arith.fastmath<none>}> : (f32, f32) -> f32",
+     "    %1 = \"arith.addf\"(%arg2, %0) <{fastmath = #arith.fastmath<none>}> : (f32, f32) -> f32",
+     "    \"linalg.yield\"(%1) : (f32) -> ()",
+     "  }) : (memref<4x8xf32>, memref<8x16xf32>, memref<4x16xf32>) -> ()",
+     "  \"func.return\"() : () -> ()",
+     "}) : () -> ()")
+    ]
+   ["linalg.matvec, i8 to i32" (fn-section "%a: tensor<4x8xi8>, %b: tensor<8xi8>, %c: tensor<4xi32>"
+                                           "%0 = linalg.matvec ins(%a, %b : tensor<4x8xi8>, tensor<8xi8>) outs(%c : tensor<4xi32>) -> tensor<4xi32>")
+    (generic
+     "\"func.func\"() <{function_type = (tensor<4x8xi8>, tensor<8xi8>, tensor<4xi32>) -> (), sym_name = \"f\"}> ({",
+     "^bb0(%a: tensor<4x8xi8>, %b: tensor<8xi8>, %c: tensor<4xi32>):",
+     "  %0 = \"linalg.matvec\"(%a, %b, %c) <{operandSegmentSizes = array<i32: 2, 1>}> ({",
+     "  ^bb0(%arg0: i8, %arg1: i8, %arg2: i32):",
+     "    %1 = \"arith.extsi\"(%arg0) : (i8) -> i32",
+     "    %2 = \"arith.extsi\"(%arg1) : (i8) -> i32",
+     "    %3 = \"arith.muli\"(%1, %2) <{overflowFlags = #arith.overflow<none>}> : (i32, i32) -> i32",
+     "    %4 = \"arith.addi\"(%arg2, %3) <{overflowFlags = #arith.overflow<none>}> : (i32, i32) -> i32",
+     "    \"linalg.yield\"(%4) : (i32) -> ()",
+     "  }) : (tensor<4x8xi8>, tensor<8xi8>, tensor<4xi32>) -> tensor<4xi32>",
+     "  \"func.return\"() : () -> ()",
+     "}) : () -> ()")
+    ]
+   ["linalg.copy, cast_unsigned, f32 to f64" (fn-section "%a: tensor<4x8xf32>, %c: tensor<4x8xf64>"
+                                                         "%0 = linalg.copy {cast = #linalg.type_fn<cast_unsigned>} ins(%a : tensor<4x8xf32>) outs(%c : tensor<4x8xf64>) -> tensor<4x8xf64>")
+    nil]
+   ["linalg.fill" (fn-section "%a: memref<?x?xf32>, %v: f32" "linalg.fill ins(%v : f32) outs(%a : memref<?x?xf32>)") nil]
+   ["linalg.fill_rng_2d: constants, index" (fn-section "%min: f64, %max: f64, %seed: i32, %o: tensor<16x32xf32>"
+                                                       "%0 = linalg.fill_rng_2d ins(%min, %max, %seed : f64, f64, i32) outs(%o : tensor<16x32xf32>) -> tensor<16x32xf32>")
+    (generic
+     "\"func.func\"() <{function_type = (f64, f64, i32, tensor<16x32xf32>) -> (), sym_name = \"f\"}> ({",
+     "^bb0(%min: f64, %max: f64, %seed: i32, %o: tensor<16x32xf32>):",
+     "  %0 = \"linalg.fill_rng_2d\"(%min, %max, %seed, %o) <{operandSegmentSizes = array<i32: 3, 1>}> ({",
+     "  ^bb0(%arg0: f64, %arg1: f64, %arg2: i32, %arg3: f32):",
+     "    %c2147483647_i64 = \"arith.constant\"() <{value = 2147483647 : i64}> : () -> i64",
+     "    %1 = \"arith.sitofp\"(%c2147483647_i64) : (i64) -> f64",
+     "    %2 = \"linalg.index\"() <{dim = 1 : i64}> : () -> index",
+     "    %3 = \"arith.index_cast\"(%2) : (index) -> i32",
+     "    %4 = \"linalg.index\"() <{dim = 0 : i64}> : () -> index",
+     "    %5 = \"arith.index_cast\"(%4) : (index) -> i32",
+     "    %6 = \"arith.addi\"(%5, %arg2) <{overflowFlags = #arith.overflow<none>}> : (i32, i32) -> i32",
+     "    %c1103515245_i64 = \"arith.constant\"() <{value = 1103515245 : i64}> : () -> i64",
+     "    %7 = \"arith.trunci\"(%c1103515245_i64) <{overflowFlags = #arith.overflow<none>}> : (i64) -> i32",
+     "    %8 = \"arith.muli\"(%6, %7) <{overflowFlags = #arith.overflow<none>}> : (i32, i32) -> i32",
+     "    %c12345_i64 = \"arith.constant\"() <{value = 12345 : i64}> : () -> i64",
+     "    %9 = \"arith.trunci\"(%c12345_i64) <{overflowFlags = #arith.overflow<none>}> : (i64) -> i32",
+     "    %10 = \"arith.addi\"(%8, %9) <{overflowFlags = #arith.overflow<none>}> : (i32, i32) -> i32",
+     "    %11 = \"arith.addi\"(%3, %10) <{overflowFlags = #arith.overflow<none>}> : (i32, i32) -> i32",
+     "    %c1103515245_i64_0 = \"arith.constant\"() <{value = 1103515245 : i64}> : () -> i64",
+     "    %12 = \"arith.trunci\"(%c1103515245_i64_0) <{overflowFlags = #arith.overflow<none>}> : (i64) -> i32",
+     "    %13 = \"arith.muli\"(%11, %12) <{overflowFlags = #arith.overflow<none>}> : (i32, i32) -> i32",
+     "    %c12345_i64_1 = \"arith.constant\"() <{value = 12345 : i64}> : () -> i64",
+     "    %14 = \"arith.trunci\"(%c12345_i64_1) <{overflowFlags = #arith.overflow<none>}> : (i64) -> i32",
+     "    %15 = \"arith.addi\"(%13, %14) <{overflowFlags = #arith.overflow<none>}> : (i32, i32) -> i32",
+     "    %16 = \"arith.sitofp\"(%15) : (i32) -> f64",
+     "    %17 = \"arith.addf\"(%1, %16) <{fastmath = #arith.fastmath<none>}> : (f64, f64) -> f64",
+     "    %18 = \"arith.subf\"(%arg1, %arg0) <{fastmath = #arith.fastmath<none>}> : (f64, f64) -> f64",
+     "    %cst = \"arith.constant\"() <{value = 2.3283063999999999E-10 : f64}> : () -> f64",
+     "    %19 = \"arith.mulf\"(%18, %cst) <{fastmath = #arith.fastmath<none>}> : (f64, f64) -> f64",
+     "    %20 = \"arith.mulf\"(%17, %19) <{fastmath = #arith.fastmath<none>}> : (f64, f64) -> f64",
+     "    %21 = \"arith.addf\"(%20, %arg0) <{fastmath = #arith.fastmath<none>}> : (f64, f64) -> f64",
+     "    %22 = \"arith.truncf\"(%21) : (f64) -> f32",
+     "    \"linalg.yield\"(%22) : (f32) -> ()",
+     "  }) : (f64, f64, i32, tensor<16x32xf32>) -> tensor<16x32xf32>",
+     "  \"func.return\"() : () -> ()",
+     "}) : () -> ()")
+    nil]
+   ["linalg.conv_2d_nhwc_hwcf, strides" (fn-section "%a: tensor<1x4x4x1xf32>, %f: tensor<2x2x1x1xf32>, %o: tensor<1x3x3x1xf32>"
+                                                    "%0 = linalg.conv_2d_nhwc_hwcf {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>} ins(%a, %f : tensor<1x4x4x1xf32>, tensor<2x2x1x1xf32>) outs(%o : tensor<1x3x3x1xf32>) -> tensor<1x3x3x1xf32>")
+    nil]
+   ["linalg.pooling_nhwc_max_unsigned, i32" (fn-section "%a: tensor<1x4x4x1xi32>, %f: tensor<2x2xi32>, %o: tensor<1x2x2x1xi32>"
+                                                        "%0 = linalg.pooling_nhwc_max_unsigned {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>} ins(%a, %f : tensor<1x4x4x1xi32>, tensor<2x2xi32>) outs(%o : tensor<1x2x2x1xi32>) -> tensor<1x2x2x1xi32>")
+    nil]
+   ["linalg.generic, attrs" (fn-section "%a: tensor<16x8xf32>, %b: tensor<8x32xf32>, %c: tensor<16x32xf32>"
+                                        "%0 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>], iterator_types = [\"parallel\", \"parallel\", \"reduction\"], library_call = \"mm\"} ins(%a, %b : tensor<16x8xf32>, tensor<8x32xf32>) outs(%c : tensor<16x32xf32>) attrs = {foo = 1 : i32} {"
+                                        "^bb0(%x: f32, %y: f32, %z: f32):" "  %1 = \"arith.mulf\"(%x, %y) : (f32, f32) -> f32"
+                                        "  \"linalg.yield\"(%1) : (f32) -> ()" "} -> tensor<16x32xf32>")
+    nil nil]
+   ["linalg.map, reduce: short forms" (fn-section "%a: tensor<8xf32>, %b: tensor<8xf32>, %c: tensor<8xf32>, %d: tensor<16x8xf32>, %e: tensor<16xf32>"
+                                                  "%0 = linalg.map { arith.addf } ins(%a, %b : tensor<8xf32>, tensor<8xf32>) outs(%c : tensor<8xf32>)"
+                                                  "%1 = linalg.reduce { arith.maximumf } ins(%d : tensor<16x8xf32>) outs(%e : tensor<16xf32>) dimensions = [1]")
+    nil]
+   ["linalg.map, long form" (fn-section "%a: tensor<8xf32>, %c: tensor<8xf32>"
+                                        "%0 = linalg.map ins(%a : tensor<8xf32>) outs(%c : tensor<8xf32>)"
+                                        "  (%in: f32, %init: f32) {" "    %1 = \"math.absf\"(%in) : (f32) -> f32"
+                                        "    \"linalg.yield\"(%1) : (f32) -> ()" "  }")
+    nil nil]
+   ["linalg.transpose, broadcast" (fn-section "%d: tensor<16x8xf32>, %t: tensor<8x16xf32>, %e: tensor<16xf32>"
+                                              "%0 = linalg.transpose ins(%d : tensor<16x8xf32>) outs(%t : tensor<8x16xf32>) permutation = [1, 0]"
+                                              "%1 = linalg.broadcast ins(%e : tensor<16xf32>) outs(%d : tensor<16x8xf32>) dimensions = [1]")
+    nil]
+   ["linalg.batch_matmul, batch_reduce_matmul, contract, elementwise"
+    (fn-section "%a: tensor<2x4x8xf32>, %b: tensor<2x8x16xf32>, %c: tensor<2x4x16xf32>, %d: tensor<4x16xf32>, %e: tensor<4x16xf32>"
+                "%0 = linalg.batch_matmul ins(%a, %b : tensor<2x4x8xf32>, tensor<2x8x16xf32>) outs(%c : tensor<2x4x16xf32>) -> tensor<2x4x16xf32>"
+                "%1 = linalg.batch_reduce_matmul ins(%a, %b : tensor<2x4x8xf32>, tensor<2x8x16xf32>) outs(%d : tensor<4x16xf32>) -> tensor<4x16xf32>"
+                "%2 = linalg.contract indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d2)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>] ins(%d, %e : tensor<4x16xf32>, tensor<4x16xf32>) outs(%d : tensor<4x16xf32>) -> tensor<4x16xf32>"
+                "%3 = linalg.elementwise kind=#linalg.elementwise_kind<sub> ins(%d, %e : tensor<4x16xf32>, tensor<4x16xf32>) outs(%d : tensor<4x16xf32>) -> tensor<4x16xf32>"
+                "%4 = linalg.elementwise kind=#linalg.elementwise_kind<exp> ins(%d : tensor<4x16xf32>) outs(%d : tensor<4x16xf32>) -> tensor<4x16xf32>"
+                "%5 = linalg.matmul indexing_maps = [affine_map<(d0, d1, d2) -> (d2, d0)>, affine_map<(d0, d1, d2) -> (d2, d1)>, affine_map<(d0, d1, d2) -> (d0, d1)>] ins(%d, %e : tensor<4x16xf32>, tensor<4x16xf32>) outs(%d : tensor<4x16xf32>) -> tensor<4x16xf32>")
+    nil]
+   ["linalg.pack, unpack" (fn-section "%s: tensor<128x256xf32>, %d: tensor<8x16x16x16xf32>, %p: f32, %n: index, %u: tensor<?x?x16x16xf32>, %w: tensor<128x256xf32>"
+                                      "%0 = linalg.pack %s padding_value(%p : f32) outer_dims_perm = [1, 0] inner_dims_pos = [0, 1] inner_tiles = [16, 16] into %d : tensor<128x256xf32> -> tensor<8x16x16x16xf32>"
+                                      "%1 = linalg.unpack %u inner_dims_pos = [0, 1] inner_tiles = [%n, 16] into %w : tensor<?x?x16x16xf32> -> tensor<128x256xf32>")
+    nil nil]
+   ["linalg.pack, empty outer_dims_perm" (fn-section "%x: tensor<4x4xf32>, %y: tensor<4x4xf32>"
+                                                     "%0 = linalg.pack %x outer_dims_perm = [] inner_dims_pos = [] inner_tiles = [] into %y : tensor<4x4xf32> -> tensor<4x4xf32>")
+    nil nil]])
+
+;; [label TEXT message]: the parsers' own diagnostics, MLIR's words
+(def error-cases
+  [["affine.for 'to'" (fn-section "" "affine.for %i = 1 too 10 {" "}") "custom op 'affine.for' expected 'to' between bounds"]
+   ["affine.for step" (fn-section "" "affine.for %i = 1 to 10 step -1 {" "}")
+    "custom op 'affine.for' expected step to be representable as a positive signed integer"]
+   ["affine.for max prefix" (fn-section "%a: index" "affine.for %i = affine_map<(d0) -> (d0, 2)>(%a) to 10 {" "}")
+    "custom op 'affine.for' lower loop bound affine map with multiple results requires 'max' prefix"]
+   ["affine.prefetch rw" (fn-section "%m: memref<4xf32>, %i: index" "affine.prefetch %m[%i], rw, locality<3>, data : memref<4xf32>")
+    "custom op 'affine.prefetch' rw specifier has to be 'read' or 'write'"]
+   ["scf.forall shared_outs types" (fn-section "%t: tensor<4xf32>" "%r:2 = scf.forall (%i) in (4) shared_outs(%o = %t) -> (tensor<4xf32>, tensor<4xf32>) {" "}")
+    "custom op 'scf.forall' number of operands and types do not match: got 1 operands and 2 types"]
+   ["scf.parallel bounds" (fn-section "%a: index, %b: index" "scf.parallel (%i) = (%a) to (%a, %b) step () {" "}")
+    "custom op 'scf.parallel' expected 1 operands"]
+   ["linalg.generic iterator type" (fn-section "%m: memref<1xi32>"
+                                               "linalg.generic {indexing_maps = [affine_map<(i) -> (i)>], iterator_types = [\"random\"]} outs(%m : memref<1xi32>) {"
+                                               "^bb(%i: i32):" "  \"linalg.yield\"(%i) : (i32) -> ()" "}")
+    "custom op 'linalg.generic' unexpected iterator_type (random)"]
+   ["linalg.generic iterator_types" (fn-section "%m: memref<1xi32>"
+                                                "linalg.generic {indexing_maps = [affine_map<(i) -> (i)>]} outs(%m : memref<1xi32>) {" "}")
+    "custom op 'linalg.generic' expected \"iterator_types\" array attribute"]
+   ["linalg.matmul region arguments" (fn-section "%m: memref<?x?xf32>" "linalg.matmul ins(%m, %m : memref<?x?xf32>, memref<?x?xf32>)")
+    "custom op 'linalg.matmul' [parseNamedStructuredOpRegion] ods-gen generated region expects 3 args, got 2"]
+   ["linalg.matmul types" (fn-section "%a: memref<4xvector<4xf16>>, %b: memref<4xf16>"
+                                      "linalg.matmul ins(%a, %b : memref<4xvector<4xf16>>, memref<4xf16>) outs(%b : memref<4xf16>)")
+    "Cannot build binary Linalg operation: expects allComplex, allFloatingPoint, or allInteger, got 'vector<4xf16>' and 'f16'"]
+   ["linalg.pooling_nhwc_max_unsigned on floats"
+    (fn-section "%a: tensor<1x4x4x1xf32>, %f: tensor<2x2xf32>, %o: tensor<1x2x2x1xf32>"
+                "%0 = linalg.pooling_nhwc_max_unsigned {dilations = dense<1> : tensor<2xi64>, strides = dense<1> : tensor<2xi64>} ins(%a, %f : tensor<1x4x4x1xf32>, tensor<2x2xf32>) outs(%o : tensor<1x2x2x1xf32>) -> tensor<1x2x2x1xf32>")
+    "custom op 'linalg.pooling_nhwc_max_unsigned' unsupported operation: unsigned max not on uint"]
+   ["linalg.contract maps" (fn-section "%a: tensor<4xf32>" "%0 = linalg.contract ins(%a, %a : tensor<4xf32>, tensor<4xf32>) outs(%a : tensor<4xf32>) -> tensor<4xf32>")
+    "custom op 'linalg.contract' expected 'indexing_maps' attribute"]
+   ["linalg.reduce payload name" (fn-section "%a: tensor<4xf32>, %b: tensor<f32>"
+                                             "%0 = linalg.reduce {@f} ins(%a : tensor<4xf32>) outs(%b : tensor<f32>) dimensions = [0]")
+    "expected bare identifier or keyword"]
+   ["linalg.pack arrow" (fn-section "%x: tensor<4x4xf32>, %y: tensor<1x1x4x4xf32>"
+                                    "%0 = linalg.pack %x inner_dims_pos = [0, 1] inner_tiles = [4, 4] into %y : tensor<4x4xf32>")
+    "custom op 'linalg.pack' pack/unpack requires '->' and destination type"]])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the GENERIC verdict: Dialect/Affine/ops.mlir's second RUN line, `mlir-opt -allow-unregistered-dialect -split-input-file %s
+;; -mlir-print-op-generic | FileCheck -check-prefix=GENERIC %s`: the tests' own CHECK lines of the generic form of custom
+;; input, judged by arbace.filecheck
+
+(def affine-ops-test "Dialect/Affine/ops.mlir")
+
+(defn- attr-alias-name
+  "BuiltinOpAsmDialectInterface::getAlias (mlir/lib/IR/BuiltinDialect.cpp): `map` for an AffineMapAttr, `set` for an
+  IntegerSetAttr; the other attributes and types of these sections have none."
+  [x]
+  (when (seq? x) (case (first x) affine-map "map" affine-set "set" nil)))
+
+(defn- visit-value [x seen]
+  (cond (attr-alias-name x) (when-not (some #(= x %) @seen) (swap! seen conj x))
+        (map? x) (doseq [k (sort-by name (keys x))] (visit-value (get x k) seen))
+        (or (seq? x) (vector? x)) (doseq [y x] (visit-value y seen))
+        :else nil))
+
+(defn- visit-op
+  "AsmPrinter.cpp's DummyAliasOperationPrinter::printGenericOp: the regions first (each block's arguments' types, then its
+  ops), then the operands' and the results' types, then the attributes (Operation::getAttrs: the properties and the
+  attributes, sorted by name)."
+  [op seen]
+  (let [o (apply hash-map (drop 4 op))]
+    (doseq [r (:regions o) blk (rest r)]
+      (doseq [[_ t] (nth blk 2)] (visit-value t seen))
+      (doseq [x (drop 3 blk)] (visit-op x seen)))
+    (let [[_ ins outs] (:type o)] (visit-value ins seen) (visit-value outs seen))
+    (doseq [[_ v] (sort-by (comp name key) (merge (:props o) (:attrs o)))] (visit-value v seen))))
+
+(defn- resolve-aliases
+  "The section's own aliases replaced by their values (the parser's), their definitions dropped."
+  [forms]
+  (let [defs (into {} (for [x forms :when (and (seq? x) (= 'attr-alias-def (first x)))] [(second x) (nth x 2)]))
+        tdefs (into {} (for [x forms :when (and (seq? x) (= 'type-alias-def (first x)))] [(second x) (nth x 2)]))
+        sub (fn sub [x]
+              (cond (and (seq? x) (= 'attr-alias (first x)) (contains? defs (second x))) (sub (defs (second x)))
+                    (and (seq? x) (= 'type-alias (first x)) (contains? tdefs (second x))) (sub (tdefs (second x)))
+                    (seq? x) (with-meta (apply list (map sub x)) (meta x))
+                    (vector? x) (mapv sub x)
+                    (map? x) (into {} (map (fn [[k v]] [k (sub v)])) x)
+                    :else x))]
+    (vec (for [x forms :when (not (and (seq? x) (#{'attr-alias-def 'type-alias-def} (first x))))] (sub x)))))
+
+(defn generic-output
+  "mlir-opt's -mlir-print-op-generic output of one section's forms: the ops in a builtin.module (unless the section is one),
+  its affine maps and integer sets as aliases (AliasInitializer: first visited first, stable-sorted by depth, attributes
+  before types, then name; named `map`, `map1`, ... by uniqueAliasNameIndex), the alias definitions first."
+  [forms]
+  (let [forms (resolve-aliases forms)
+        ops (filter #(and (seq? %) (= 'op (first %))) forms)
+        module (if (and (= 1 (count ops)) (= 'builtin.module (nth (first ops) 2)))
+                 (first ops)
+                 (list 'op [] 'builtin.module [] :regions [(list 'region (apply list 'block nil [] ops))] :type '(fn [] [])))
+        seen (atom [])
+        _ (visit-op module seen)
+        sorted (sort-by attr-alias-name @seen)
+        counts (atom {})
+        names (into {} (for [x sorted]
+                         (let [n (attr-alias-name x) i (get @counts n 0)]
+                           (swap! counts assoc n (inc i))
+                           [x (if (zero? i) n (str n i))])))
+        sub (fn sub [x]
+              (cond (contains? names x) (list 'attr-alias (names x))
+                    (seq? x) (apply list (map sub x))
+                    (vector? x) (mapv sub x)
+                    (map? x) (into {} (map (fn [[k v]] [k (sub v)])) x)
+                    :else x))
+        defs (for [x sorted] (list 'attr-alias-def (names x) x))]
+    ((requiring-resolve 'arbace.repr.mlir.print/section-text) (vec (concat defs [(sub module)])))))
+
+(defn generic-verdict
+  "The GENERIC prefix of `affine-ops-test` judged on the generic output of its sections (joined as -split-input-file joins
+  them); `mutate` a function of the output text (the negative control's). {:exit :read :unread :stderr}."
+  [^String mlir-test-dir mutate]
+  (let [path (str mlir-test-dir "/" affine-ops-test)
+        text (slurp path)
+        secs (map (fn [[a e]] (subs text a e)) (:sections (m/split text (m/split-marker text))))
+        outs (for [s secs] (let [r (m/read-section s)] (if (:forms r) [:read (generic-output (:forms r))] [:unread (str "// not read: " (pr-str (or (:custom r) (:error r))) "\n")])))
+        out (mutate (apply str (interpose "// -----\n" (map second outs))))
+        r ((requiring-resolve 'arbace.filecheck/run) ["-check-prefix=GENERIC" path] {:stdin (.getBytes ^String out "UTF-8")})]
+    {:exit (:exit r) :read (count (filter #(= :read (first %)) outs)) :unread (count (filter #(= :unread (first %)) outs))
+     :stderr (:stderr r) :output out}))
+
+(defn- case-of [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))))
+
+(defn- control-run
+  "A negative control (test/mlir/controls-ops-e2.edn), by the cases' labels. Mode :forms: the subject's forms against the
+  reference's; :full: the subject's forms printed with the reference's layer against the subject's bytes; :error: the
+  subject's error against the reference's message; :mute-printer: the subject judged with OP's printer replaced by one that
+  prints nothing after the name; :builder: the subject's forms against its own with OP's region builder fed the other
+  op's config (the named op's YAML config `with`). Returns :differs or :same."
+  [{:keys [mode subject reference] :as c} mlir-test-dir]
+  (let [[_ st swant] (case-of subject) [_ rt rmsg] (case-of reference)]
+    (case mode
+      :generic-edit (let [edited (.replaceFirst ^String swant ^String (java.util.regex.Pattern/quote (:from c))
+                                                (java.util.regex.Matcher/quoteReplacement (:to c)))
+                          g (m/read-section edited)]
+                      (when (= edited swant) (throw (ex-info (str "the edit " (pr-str (:from c)) " changes nothing") {})))
+                      (if (= (asm/normalize (:forms g)) (asm/normalize (:forms (m/read-section st)))) :same :differs))
+      :generic-verdict (let [v (generic-verdict mlir-test-dir
+                                                (fn [^String out]
+                                                  (let [e (.replaceFirst out (java.util.regex.Pattern/quote (:from c))
+                                                                         (java.util.regex.Matcher/quoteReplacement (:to c)))]
+                                                    (when (= e out) (throw (ex-info (str "the edit " (pr-str (:from c)) " changes nothing") {})))
+                                                    e)))]
+                         (if (zero? (long (:exit v))) :same :differs))
+      :forms (if (= (:forms (m/read-section st)) (:forms (m/read-section rt))) :same :differs)
+      :full (let [rs (m/read-section st) rr (m/read-section rt)]
+              (if (= st (try (full/print-full (:forms rs) (:layer rr)) (catch Exception e (.getMessage e)))) :same :differs))
+      :error (let [r (m/read-section st)]
+               (if (and (:error r) (.contains ^String (:msg (:error r)) ^String rmsg)) :same :differs))
+      :mute-printer (let [^java.util.Map reg asm/op-registry
+                          nm (:op c)
+                          orig (.get reg nm)]
+                      (try
+                        (asm/register-op! nm (assoc orig :print (fn [q op] nil)))
+                        (if (= :pass (first (try (m/check-section st) (catch Exception e [:threw])))) :same :differs)
+                        (finally (.put reg nm orig))))
+      :builder (let [^java.util.Map reg asm/op-registry
+                     nm (:op c)
+                     orig (.get reg nm)
+                     want (:forms (m/read-section st))
+                     other ((requiring-resolve 'arbace.repr.mlir.ops.linalg/named-config) (:with c))
+                     builder ((requiring-resolve 'arbace.repr.mlir.ops.linalg/yaml-region-builder) other)
+                     parse-named (requiring-resolve 'arbace.repr.mlir.ops.linalg/parse-named-structured-op)]
+                 (try
+                   (asm/register-op! nm (assoc orig :parse (fn [p state] (parse-named p state 3 builder))))
+                   (if (= want (:forms (m/read-section st))) :same :differs)
+                   (finally (.put reg nm orig)))))))
+
+(defn main
+  "The cases, the GENERIC verdict over `mlir-test-dir` (the pinned mlir/test), the controls; exit 1 on a failure."
+  [mlir-test-dir]
+  (let [fails (atom 0)
+        ok (fn [label good? detail]
+             (if good? (println (str "ok   " label))
+                 (do (swap! fails inc) (println (str "FAIL " label ": " detail)))))]
+    (doseq [[label text want] section-cases]
+      (let [r (m/read-section text)
+            v (try (m/check-section text) (catch Exception e [:threw (.getMessage e)]))]
+        (when want
+          (let [g (m/read-section want)]
+            (ok (str "forms = the generic text's: " label)
+                (and (:forms g) (= (asm/normalize (:forms g)) (asm/normalize (:forms r))))
+                (str "got " (pr-str (or (:forms r) r)) "\n     the generic text's " (pr-str (or (:forms g) g))))))
+        (ok (str "judges: " label) (= :pass (first v)) (pr-str v))))
+    (doseq [[label text msg] error-cases]
+      (let [r (m/read-section text)]
+        (ok (str "error: " label) (and (:error r) (.contains ^String (:msg (:error r)) ^String msg)) (pr-str r))))
+    (let [v (generic-verdict mlir-test-dir identity)]
+      (ok (str "GENERIC verdict of " affine-ops-test " (" (:read v) " sections read, " (:unread v) " not)")
+          (zero? (long (:exit v))) (:stderr v)))
+    (doseq [c (binding [*read-eval* false] (read-string (slurp "test/mlir/controls-ops-e2.edn")))]
+      (let [v (try (control-run c mlir-test-dir) (catch Exception e (str "threw: " (.getMessage e))))]
+        (ok (str "control " (:id c) ": must differ") (= :differs v) (pr-str v))))
+    (println (str "ops-test-e2: " @fails " failing"))
+    (when (pos? @fails) (System/exit 1))))

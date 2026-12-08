@@ -204,6 +204,11 @@ filecheck-self-check-host: ## the same with the host's FileCheck in arbace.filec
 	bin/filecheck self-check --filecheck host
 filecheck-self-check-record: ## the self-check's rows recorded into test/mlir/filecheck-results.edn (bin/filecheck self-check --record)
 	bin/filecheck self-check --record
+.PHONY: filecheck-bench filecheck-bench-record
+filecheck-bench: ## arbace.filecheck's speed: workloads made from MLIR's tests timed in one process, their outputs' digests against test/mlir/filecheck-bench.edn with the negative controls of test/mlir/controls-filecheck-bench.edn (doc/mlir/FILECHECK.md, "Speed: as built"; bin/filecheck bench)
+	bin/filecheck bench
+filecheck-bench-record: ## the bench's output digests recorded into test/mlir/filecheck-bench.edn (bin/filecheck bench --record)
+	bin/filecheck bench --record
 gate-audit: ## audit STEP=... (every check without): the files a step reads under strace against its declared inputs in test/gate/steps.edn; an undeclared read fails (bin/gate --audit)
 	bin/gate --audit $(STEP)
 gate-prune: ## the gate's store, executables and every cache of test/gate/caches.edn by its rule (GD4): the last 5 passes and 30 days per step, the newest 3 executables, Go's cache to 8 GiB, ... (bin/gate --prune; DRY=--dry-run, CHEAP=--cheap)
@@ -254,7 +259,8 @@ reap: ## the REAP matrix: read, eval, AOT, print for Clojure, Java, Go, C, C++, 
 	bin/reap
 records-check: ## the records against their known files, judge-only: a :known row no known file lists, a stale entry, an unclassed row (bin/records-check; GD4, seconds)
 	bin/records-check
-markers-check: ## no git conflict marker ("	bin/markers-check
+markers-check: ## no git conflict marker ("<<<<<<< " or ">>>>>>> " at a line's start) in a tracked file, with its negative control (bin/markers-check; seconds)
+	bin/markers-check
 hooks: ## the opt-in pre-commit hook: bin/records-check when a commit touches a known, results or divergences file (bin/records-check --install-hook; the user's choice)
 	bin/records-check --install-hook
 crops-score: ## each crop's completeness, maturity and independence as percentages, from the recorded results (bin/crops-score [ARGS="--newest|--ref REF|--crop C|--tsv"]; doc/CROPS-SCORE.md; no runs, seconds)
@@ -576,12 +582,27 @@ mlir-lex-record: ## the lexical level's rows recorded into test/mlir/lex-results
 .PHONY: mlir-asm-test
 mlir-asm-test: ## the custom syntax API's unit cases: a toy dialect read, judged and printed, the errors' messages and the negative controls (bin/repr-mlir asm-test)
 	bin/repr-mlir asm-test
+
+## MLIR's dialect attributes and types (ML4, doc/mlir/ATTRS.md; bin/repr-mlir attrs)
+.PHONY: mlir-attrs mlir-attrs-record
+mlir-attrs: ## every dialect attribute and type of the core tier read by the dialects' parsers, printed and read again, against test/mlir/attrs-results.edn, with the controls of test/mlir/controls-attrs.edn (bin/repr-mlir attrs)
+	bin/repr-mlir attrs
+mlir-attrs-record: ## the attribute and type level recorded into test/mlir/attrs-results.edn (bin/repr-mlir attrs --record)
+	bin/repr-mlir attrs --record
+
 .PHONY: mlir-format-test
 mlir-format-test: ## the declarative op format engine's unit cases: canonical prints against the tests' CHECK lines, custom and generic texts to the same forms, MLIR's messages, and the negative controls of test/mlir/controls-format.edn (bin/repr-mlir format-test)
 	bin/repr-mlir format-test
 .PHONY: mlir-ops-test
 mlir-ops-test: ## track E1's ported ops (func, llvm, memref, vector, bufferization, arith.select): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test)
 	bin/repr-mlir ops-test
+.PHONY: mlir-ops-test-e2 mlir-linalg-named mlir-linalg-named-check
+mlir-ops-test-e2: ## track E2's ported ops (scf, affine, linalg): sections read and judged, the built regions, the parsers' messages, the negative controls (bin/repr-mlir ops-test-e2)
+	bin/repr-mlir ops-test-e2
+mlir-linalg-named: ## Linalg's named ops' table mlir/linalg-named-ops.edn generated from the pinned YAML (bin/repr-mlir linalg-named gen)
+	bin/repr-mlir linalg-named gen
+mlir-linalg-named-check: ## the table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check)
+	bin/repr-mlir linalg-named check
 
 ## MLIR's verifiers (ML6, doc/mlir/VERIFY.md; bin/repr-mlir diag)
 .PHONY: mlir-diag-test mlir-diag-check mlir-diag-record
@@ -725,6 +746,9 @@ mlir-preds-cases: ## each mapped predicate's positive and negative value found a
 	bin/repr-mlir preds cases $(if $(RECORD),--record)
 mlir-preds-test: ## the cases judged on the table, each swapped as its negative control, and the controls, against test/mlir/preds-results.edn (bin/repr-mlir preds test [--record]; RECORD=1)
 	bin/repr-mlir preds test $(if $(RECORD),--record)
+.PHONY: mlir-affine-check
+mlir-affine-check: ## AffineExpr's simplification (arbace.repr.mlir.affine-simplify) judged by the tests' CHECK lines, AffineExprTest.cpp's assertions and the stride test, with its negative controls, against test/mlir/affine-results.edn (bin/repr-mlir affine check [--record]; RECORD=1)
+	bin/repr-mlir affine check $(if $(RECORD),--record)
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)

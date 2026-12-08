@@ -133,14 +133,17 @@ data's text:
 When track F gives these attributes and types forms of their own, `dialect-type`, `dialect-attr` and these helpers are
 the only functions to change (DECISION 633-K2).
 
-**`isStrided` is ported partly.** MemRefType::isStrided means getStridesAndOffset succeeds (BuiltinTypes.cpp:867-886,
+**`isStrided`.** MemRefType::isStrided means getStridesAndOffset succeeds (BuiltinTypes.cpp:867-886,
 BuiltinAttributeInterfaces.cpp:161):
 
 - The identity layout succeeds, and so does a strided layout.
 - An affine map of several results fails, unless it is the identity.
-- A map of one result succeeds when it has no floordiv, ceildiv or mod.
-- A map of one result with any of those three needs simplifyAffineExpr, which is not ported. `is-strided` throws there, an
-  evaluation refusal (DECISION 633-K3).
+- A map of one result succeeds when extractStrides does on it simplified by simplifyAffineExpr: it fails on a floordiv,
+  ceildiv or mod left after the simplification.
+
+Since the follow-up of 633-K3 the affine map's case is `arbace.repr.mlir.affine-simplify`'s port (doc/mlir/AFFINE.md);
+before it, `is-strided` threw on a floordiv, ceildiv or mod. A layout the reader kept as an alias use is refused: whether
+the alias names a layout or a memory space is its definition's, which the value lacks.
 
 ## 3. The hand table
 
@@ -246,7 +249,7 @@ trait, `$_op` with the op's attributes. Evaluate it with `eval-expr`:
 - `{'self value}` for a constraint, with each element of a variadic group in turn, as ODS does;
 - `{'op (op-view form ods-op)}` for a trait.
 
-A `:refused` result, or an evaluation that throws (the `isStrided` case), is the verifier's classed refusal, never a
+A `:refused` result, or an evaluation that throws (`isStrided` of an alias layout), is the verifier's classed refusal, never a
 verdict. The order of the checks and their messages are ML6's.
 
 ## 7. Decisions
@@ -254,7 +257,8 @@ verdict. The order of the checks and their messages are ML6's.
 - **633-K1, an SSA value is its type** (taken). The predicates see only types, attributes and the op's shape.
 - **633-K2, dialect attributes and types are opaque today** (taken, pending track F). The helpers that read opaque data are
   listed in §2.
-- **633-K3, `isStrided` with floordiv, ceildiv or mod throws** (taken, open for the user). The alternatives are to port
-  simplifyAffineExpr, or to refuse those layouts by class in ML6.
+- **633-K3, `isStrided` with floordiv, ceildiv or mod** (settled by option (a), the coordinator's follow-up): first it
+  threw; now simplifyAffineExpr is ported (doc/mlir/AFFINE.md) and `is-strided` answers. The core tier has 2 sections
+  with such a layout, and no op whose constraints call `isStrided` sees one, so no recorded verdict changed.
 - **633-K4, enum property values** (taken). They come from their attribute as EnumProp converts it. The opaque custom form
   of EnumPropWithAttrForm (`#llvm.overflow<nsw>`) is not converted yet.

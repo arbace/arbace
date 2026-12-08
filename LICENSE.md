@@ -2082,6 +2082,22 @@ covers what.
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn` and `test/mlir/corpora.edn`), rule for rule, under the Apache
   License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); the test corpus itself (`mlir/test`, extracted into `.tmp/`,
   never committed) is under the same licence; no code is copied.
+- `arbace/repr/mlir/asm.ae`, `arbace/repr/mlir/format.ae` and `arbace/repr/mlir/dialects.ae` (`arbace.repr.mlir.asm`, `.format`,
+  `.dialects`: track D's custom syntax API and declarative op format engine, doc/mlir/ASM-API.md and doc/mlir/FORMAT.md, ML4),
+  `test/mlir/asm_unit.ae`, `test/mlir/format_unit.ae`, `test/mlir/format-cases.edn` and `test/mlir/controls-format.edn`: `asm.ae`
+  follows `mlir/lib/AsmParser/Parser.cpp` (`OperationParser::parseCustomOperation`, `parseCustomOperationName`, `parseSSAUse`,
+  `parseFloatFromLiteral`, `parseFloatFromIntegerLiteral`, `CustomOpAsmParser`'s methods), `AsmParserImpl.h`, `AffineParser.cpp`
+  (`parseAffineMapReference`, `parseIntegerSetReference`), `mlir/include/mlir/IR/OpImplementation.h` (the `AsmParser` and
+  `OpAsmParser` interfaces, `Delimiter`), `mlir/lib/IR/AsmPrinter.cpp` (`OperationPrinter`'s regions, blocks, entry headers,
+  `printCustomOrGenericOp`, `printFunctionalType`, `verifyOpAndAdjustFlags`), `mlir/include/mlir/IR/OpDefinition.h`
+  (`OpState::printOpName`) and `mlir/lib/IR/Operation.cpp` (`Operation::create`'s defaults); `format.ae` follows
+  `mlir/tools/mlir-tblgen/FormatGen.cpp` (the format lexer and parser, `shouldEmitSpaceBefore`), `mlir/tools/mlir-tblgen/OpFormatGen.cpp`
+  (`OpFormatParser`'s verification and type resolution, `OperationFormat::genParser` and `genPrinter`, `canFormatEnumAttr`),
+  `mlir/tools/mlir-tblgen/EnumsGen.cpp` (the `symbolize` and `stringify` functions) and `mlir/tools/mlir-tblgen/OpDefinitionsGen.cpp`
+  (`genPopulateDefaultAttributes`); the MLIR messages they emit and the short texts of `test/mlir/format-cases.edn` (CHECK lines and
+  `expected-error` lines of the pinned `mlir/test`, each cited) are the LLVM Project's text; all from `llvm-project-23.1.5.src.tar.xz`
+  (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)"
+  below); written by hand; no code is copied.
 - `arbace/repr/mlir.ae` and `arbace/repr/mlir/` (`arbace.repr.mlir`, `.lex`, `.affine`, `.builtin`, `.generic`, `.print`, `.full`: repr/mlir's
   reader and printer, doc/mlir/SPEC.md, ML3), `test/mlir/read_judge.ae` and `test/mlir/read-samples.mlir`: `lex.ae` follows
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and
@@ -2108,6 +2124,22 @@ covers what.
   `addSizeCountTrait`; the MLIR messages they emit are the LLVM Project's text, and the test sections are Arbace's own, written in
   the syntax of the pinned `mlir/test`; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by
   line, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+- `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
+  `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
+  `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated
+  `mlir/linalg-named-ops.edn`: hand ports of the custom parsers and printers of `mlir/lib/Dialect/SCF/IR/SCF.cpp`,
+  `mlir/lib/Dialect/Affine/IR/AffineOps.cpp` and `mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp` (with its `RegionBuilderHelper` and
+  the ODS ops' region builders), of `mlir/lib/Dialect/Arith/Utils/Utils.cpp`'s `convertScalarToDtype`,
+  `mlir/lib/Dialect/Arith/IR/ArithOps.cpp`'s `ConstantOp::getAsmResultNames`, `mlir/lib/AsmParser/AffineParser.cpp`'s SSA-id
+  mode and `mlir/lib/IR/AffineExpr.cpp`'s printer callback, `mlir/lib/AsmParser/Parser.cpp`'s `parseCustomOperationName`,
+  `mlir/lib/IR/AsmPrinter.cpp`'s `SSANameState::uniqueValueName` and `printFunctionalType`, `mlir/lib/IR/Builders.cpp`'s
+  attribute builders, `mlir/include/mlir/IR/OpDefinition.h`'s `ensureRegionTerminator`, `BuiltinAttributes.cpp`'s
+  `DenseArrayAttr` parse, and of the region builder `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` generates
+  (`structuredOpRegionBuilderFormat`, `findTypeValue`, `generateExpression`, evaluated over an op's config); the table
+  `mlir/linalg-named-ops.edn` is derived from the pinned `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`; the
+  test texts are Arbace's own and the pinned tests' (`mlir/test/Dialect/{SCF,Affine,Linalg}`); all from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM
+  Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
   MLIR's `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` from `llvm-project-23.1.5.src.tar.xz` (the pin of
   `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), its 22 format templates copied verbatim, with the parts of the LLVM Project it
@@ -2164,6 +2196,30 @@ covers what.
   `test/mlir/preds-results.edn` and `test/mlir/controls-preds.edn` hold the predicates' C++ text from `mlir/ods.edn`: these five
   are under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/preds-values.mlir` is
   Arbace's own.
+- `arbace/repr/mlir/affine_simplify.ae` (`arbace.repr.mlir.affine-simplify`, MLIR's crop, doc/mlir/AFFINE.md; queue 633,
+  track K's follow-up): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s
+  `:llvmorg-23.1.5`), function for function, each citing its file and line: `mlir/lib/IR/AffineExpr.cpp` (the constructors'
+  simplification, `simplifyAffineExpr`, `simplifySemiAffine`, the flat forms), `mlir/include/mlir/IR/AffineExprVisitor.h`
+  (`SimpleAffineExprFlattener`), `mlir/lib/IR/AffineMap.cpp` (`isIdentity`, `simplifyAffineMap`), `mlir/lib/IR/AsmPrinter.cpp`
+  (the print of an expression, a map and a set), `mlir/lib/IR/BuiltinAttributeInterfaces.cpp` (`getStridesAndOffset`,
+  `extractStrides`), `mlir/lib/IR/BuiltinTypes.cpp` (`makeCanonicalStridedLayoutExpr`) and `llvm/include/llvm/Support/MathExtras.h`
+  (`divideFloorSigned`, `divideCeilSigned`, `mod`, `AddOverflow`, `MulOverflow`); no code copied. `test/mlir/affine-units.edn`
+  restates `mlir/unittests/IR/AffineExprTest.cpp`'s assertions, and `test/mlir/controls-affine.edn` and
+  `test/mlir/affine-results.edn` quote the MLIR tests' CHECK lines and maps: these three are under the Apache License 2.0 with the
+  LLVM Exceptions (section "LLVM (clang)" below). `test/mlir/affine_check.ae` is Arbace's own.
+- `arbace/repr/mlir/attrs.ae` and `arbace/repr/mlir/attrs/` (`arbace.repr.mlir.attrs` and `.llvm`, `.dwarf`, `.gpu`, `.x86`,
+  `.dlti`, `.transform`, `.test`, `.all`, `.check`: repr/mlir's dialect attributes and types, doc/mlir/ATTRS.md; ML4, queue 633,
+  track F): ports of the LLVM Project from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), rule for rule:
+  `mlir/tools/mlir-tblgen/AttrOrTypeFormatGen.cpp`, `AttrOrTypeDefGen.cpp`, `FormatGen.cpp` and `EnumsGen.cpp` (the generated
+  parsers and printers, interpreted from `mlir/ods.edn`), `mlir/include/mlir/IR/EnumAttr.td`, `DialectImplementation.h`
+  (FieldParser) and `OpImplementation.h` (printStrippedAttrOrType, KeywordSwitch), `mlir/lib/IR/ExtensibleDialect.cpp` (the
+  dynamic definitions); `mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp`,
+  `LLVMTypes.cpp`, `LLVMAttrs.cpp` and `mlir/include/mlir/Dialect/LLVMIR/LLVMAttrDefs.td`; `mlir/lib/Dialect/GPU/IR/GPUDialect.cpp`;
+  `mlir/lib/Dialect/X86/IR/X86Dialect.cpp`; `mlir/lib/Dialect/DLTI/DLTI.cpp`; `mlir/lib/Dialect/Transform/IR/TransformDialect.cpp`;
+  `mlir/test/lib/Dialect/Test/TestTypes.cpp` and `TestAttributes.cpp`; no code copied. `attrs/dwarf.ae` holds the DWARF names and
+  values of `llvm/include/llvm/BinaryFormat/Dwarf.def` and `llvm/lib/BinaryFormat/Dwarf.cpp`, extracted from the same tarball.
+  These, `test/mlir/controls-attrs.edn` and `test/mlir/attrs-results.edn` (texts and symbol names from `mlir/test`) are under the
+  Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); `bin/lib/repr-mlir/attrs.bash` is Arbace's own.
 - `arbace/mlir/diag.ae`, `arbace/mlir/verify.ae` and `arbace/mlir/diag/check.ae` (`arbace.mlir.diag`, `arbace.mlir.verify`,
   `arbace.mlir.diag.check`, MLIR's crop, ML6, doc/mlir/VERIFY.md; queue 633, track M): ports of parts of the LLVM Project from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), function for function, each citing its
