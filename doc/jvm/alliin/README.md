@@ -16,8 +16,8 @@ with `jvm/alliin/provenance.edn`. The recompiler and Cloiure are not vendored; t
 them, and their deviations from javac and Clojure are recorded in Arbace's journal (2026-12-08).
 
 alliin's paths map here as: `doc/X` is `X`; `CLAUDE.md` is `ALLIIN-CLAUDE.md`; `README.md` is
-`ALLIIN-README.md`; `LICENSE` is `ALLIIN-LICENSE`; `test/ambiguity.py` is `ambiguity.py`. Line
-numbers are alliin's.
+`ALLIIN-README.md`; `LICENSE` is `ALLIIN-LICENSE`; `test/ambiguity.py` is `ambiguity.py`; the rest of
+`test/` and the build's text are in `alliin-harness-6b82f937.tar.xz`. Line numbers are alliin's.
 
 | file | what it is |
 | --- | --- |
@@ -38,6 +38,7 @@ numbers are alliin's.
 | `tables/` | 138 per-cause censuses of a population at a date (2026-09-06..09-14), as an agent left each |
 | `parked/` | five refused patches and a probe script (`directcmp.sh`), kept by alliin for what they showed |
 | `filter-repo/` | alliin's `.git/filter-repo/` (local, never on GitHub): `commit-map` maps the history before the rewrite of 2026-09-14 13:14 to after it (the docs cite old hashes such as `2c558dc6`, `9d524ebf`, `981c78b6`), `ref-map`, `first-changed-commits`, `changed-refs`, `already_ran`, `suboptimal-issues` |
+| `alliin-harness-6b82f937.tar.xz` | alliin's `test/` (101 files: the shell and Python harness, `classify/`, `battery/`, `CljCause.java`, `corpus/`, `repros/`), `Makefile`, `make/make.sh`, `make/conf/` and `.gitignore`, unchanged, as a deterministic archive (members under `alliin-6b82f937/`, their SHA-256 in `alliin-harness-6b82f937.sha256`): the methods, to be read. Not run in Arbace: it needs a JVM, javap, sh and Python. Its measures become Arbace's checks (JV5, JV6, JV11) |
 
 Beside it in `test/jvm/alliin/`: `ambiguity.edn` (the pairs and alliin's verdicts), `repros/` (the
 known `DomHelper.parseGraph` failures, fixtures for negative controls), `corpus/` and `corpus.edn` (the
