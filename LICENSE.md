@@ -2135,6 +2135,25 @@ covers what.
   (`RegionIfOp`) and `mlir/lib/IR/AsmPrinter.cpp` (`parseDimensionList`, `printDimensionList`); the MLIR messages they emit are the LLVM Project's text, and the test sections are Arbace's own, written
   in the syntax of the pinned `mlir/test`, or taken from it (each case cites its file); all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by
   line, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+- `arbace/repr/mlir/ops/omp_verify.ae`, `verify_util.ae`, `verify_tm.ae`, `verify_vector.ae`, `verify_aac.ae`, `verify_scf.ae`,
+  `verify_llvm.ae` and `verify_linalg.ae` (`arbace.repr.mlir.ops.omp-verify`, `.verify-util`, `.verify-tm`, `.verify-vector`,
+  `.verify-aac`, `.verify-scf`, `.verify-llvm`, `.verify-linalg`: track E1's hand ports of MLIR's C++ verifiers, E1d and E1e,
+  doc/mlir/OPS-E1.md, ML6), `test/mlir/verifiers.ae`, `test/mlir/ops-e1e/*.edn`, `test/mlir/controls-verifiers.edn`,
+  `test/mlir/verifier-census.edn`, `test/mlir/linalg_maps.ae` and the generated `mlir/linalg-named-maps.edn`: ports of the
+  `verify()`, `verifyRegions()` and `verifySymbolUses()` of `mlir/lib/Dialect/{Tensor,MemRef,Vector,Affine,Arith,Complex,SCF,
+  ControlFlow,Func,Bufferization,LLVMIR,Linalg,OpenMP}/IR/*.cpp` and of the helpers and interface and trait verifiers they
+  call, each function citing its file: `mlir/lib/Dialect/Utils/` (`ReshapeOpsUtils.cpp`, `StaticValueUtils.cpp`,
+  `VerificationUtils.cpp`, `IndexingUtils.cpp`), `mlir/lib/Dialect/MemRef/` (`IR/MemoryAccessOpInterfaces.cpp`,
+  `Utils/MemRefUtils.cpp`), `mlir/lib/Dialect/Linalg/IR/LinalgInterfaces.cpp`, `mlir/lib/Interfaces/` (`ViewLikeInterface.cpp`,
+  `ControlFlowInterfaces.cpp`, `LoopLikeInterface.cpp`, `DestinationStyleOpInterface.cpp`, `CastInterfaces.cpp`,
+  `SideEffectInterfaces.cpp`, `InferTypeOpInterface.cpp`, `IndexingMapOpInterface.cpp`, `DataLayoutInterfaces.cpp`),
+  `mlir/lib/IR/` (`Operation.cpp`'s trait verifiers, `BuiltinDialect.cpp`, `BuiltinTypes.cpp`, `BuiltinAttributeInterfaces.cpp`,
+  `TypeUtilities.cpp`, `AffineMap.cpp`, `AffineExpr.cpp`, `SymbolTable.cpp`, `Verifier.cpp`), `mlir/include/mlir/` (`IR/OpDefinition.h`,
+  `IR/SymbolInterfaces.td`, the interfaces' `.td`) and `mlir/test/lib/Dialect/Test/` (`TestOps.td`, `TestOpDefs.cpp`); the table
+  `mlir/linalg-named-maps.edn` is derived from the pinned `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`; the
+  MLIR messages they emit are the LLVM Project's text, and the test sections are taken from the pinned `mlir/test` (each case
+  cites its file) or written in its syntax; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line
+  by line, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
 - `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
   `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
   `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated

@@ -1,0 +1,892 @@
+(ns arbace.repr.mlir.ops.verify-vector
+  "E1e (queue 633, ML6): hand ports of the vector dialect's verify() at llvmorg-23.1.5 (mlir/lib/Dialect/Vector/IR/VectorOps.cpp,
+  with its static helpers and mlir/lib/Dialect/Utils/VerificationUtils.cpp's verifyElementTypesMatch), registered by
+  verify-util/port!. vector.transfer_read, transfer_write, outerproduct and mask are E1's (ops/vector.ae).
+
+  MLIR verifies an op's ODS invariants (operand and result type constraints, PredOpTrait, AllTypesMatch, AllRanksMatch)
+  before its verify(). Those are track K's and M's, not run here: where an invariant the C++ relies on does not hold, a port
+  answers nil (ODS's error comes first in MLIR) rather than a message of its own. DataLayout's sizes are the builtin types'
+  defaults (an integer or float its width, index 64 bits); a check over another element type is skipped."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.affine-simplify :as as]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.vector :as vops]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; shared
+
+(defn- vt? [t] (c/vector-type? t))
+(defn- vec-nz? "ODS's AnyVectorOfNonZeroRank." [t] (and (vt? t) (pos? (c/rank t))))
+(defn- mask-nz? "ODS's VectorOfNonZeroRankOf<[I1]>." [t] (and (vec-nz? t) (= 'i1 (c/element-type t))))
+(defn- operand-type "The type of the ODS operand `nm` (its first value)." [op ^String nm] (second (first (get (vu/operand-groups op) nm))))
+(defn- operand-count ^long [op ^String nm] (count (get (vu/operand-groups op) nm)))
+(defn- result-type [op] (first (asm/op-result-types op)))
+(defn- scalable? "VectorType::isScalable." [t] (boolean (some true? (c/scalable-dims t))))
+(defn- num-elements "ShapedType::getNumElements." ^long [t] (reduce * 1 (c/shape t)))
+(defn- elt-or-self [t] (vu/element-type-or-self t))
+
+(defn- i64-array
+  "An I64ArrayAttr's values (an ArrayAttr of i64 IntegerAttrs), nil when the form is not one (ODS's constraint)."
+  [a]
+  (when (vector? a)
+    (let [vs (mapv (fn [x] (when (and (seq? x) (= 'int (first x)) (contains? #{nil 'i64} (nth x 2 nil))) (c/int-value x))) a)]
+      (when (every? integer? vs) vs))))
+
+(defn- dense-i64 "A DenseI64ArrayAttr's values, nil when the form is not one." [a]
+  (when (and (seq? a) (= 'array (first a)) (= 'i64 (second a))) (c/array-values a)))
+
+(defn- combining-kind
+  "A CombiningKindAttr's keyword (`#vector.kind<add>` -> \"add\"), nil when the attribute is not one (ODS's constraint)."
+  [a]
+  (when (and a (.startsWith (c/attribute-text a) "#vector.kind<")) (c/enum-keyword a)))
+
+(defn- supported-combining-kind?
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: isSupportedCombiningKind (ops/vector.ae's port)
+  [kind elt]
+  (@#'vops/supported-combining-kind? kind elt))
+
+(defn- valid-positive-index-or-poison?
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: isValidPositiveIndexOrPoison (kPoisonIndex -1)
+  [^long index ^long max-index]
+  (or (= index -1) (and (>= index 0) (< index max-index))))
+
+(defn- verify-element-types-match
+  ;; mlir/lib/Dialect/Utils/VerificationUtils.cpp: verifyElementTypesMatch
+  [op lhs rhs ^String lhs-name ^String rhs-name]
+  (let [le (c/element-type lhs) re (c/element-type rhs)]
+    (when (not= le re)
+      (c/op-error op (str lhs-name " element type (" (vu/quoted le) ") does not match " rhs-name " element type (" (vu/quoted re) ")")))))
+
+(defn- valid-alignment?
+  "ODS's OptionalAttr<IntValidAlignment<I64Attr>> holds: absent, or a positive power of two (else ODS's error comes first)."
+  [op]
+  (let [a (c/get-attr op "alignment")]
+    (or (nil? a)
+        (let [v (c/int-value a)]
+          (and (integer? v) (contains? #{nil 'i64} (nth a 2 nil)) (pos? (long v)) (zero? (bit-and (long v) (dec (long v)))))))))
+
+(defn- non-i0? "ODS's ...NonI0Elem: a vector whose element type is not i0." [t] (and (vt? t) (not= 'i0 (c/element-type t))))
+
+(defn- type-size-in-bits
+  "DataLayout::getTypeSizeInBits with the default layout: an integer or float its width, index 64; nil for another type."
+  [t]
+  (if (c/index-type? t) 64 (c/int-or-float-bit-width t)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; memref layouts: getStridesAndOffset (mlir/lib/IR/BuiltinAttributeInterfaces.cpp, StridedLayoutAttr's in
+;; BuiltinAttributes.cpp), the identity layout's canonical strides (MemRefType's default layout)
+
+(defn- memref-layout
+  "The memref form's layout attribute (`strided` or an affine map), nil for the identity layout (none written; a memory
+  space in the layout's place is no layout)."
+  [t]
+  (let [a (nth t 3 nil)] (when (and (seq? a) (contains? #{'strided 'affine-map} (first a))) a)))
+
+(defn- memref-memory-space
+  "MemRefType::getMemorySpace: the attribute after the layout (or in its place), nil for the default (none, or the integer 0
+  that MemRefType::get drops: skipDefaultMemorySpace)."
+  [t]
+  (let [a (nth t 3 nil) s (if (and (seq? a) (contains? #{'strided 'affine-map} (first a))) (nth t 4 nil) a)]
+    (when-not (and (seq? s) (= 'int (first s)) (= 0 (c/int-value s)) (contains? #{nil 'i64} (nth s 2 nil))) s)))
+
+(defn- dyn->k [x] (if (= '? x) as/dynamic x))
+
+(defn- memref-strides
+  "MemRefType::getStridesAndOffset's strides (kDynamic as as/dynamic), :identity for the identity layout (its canonical
+  strides: each positive or dynamic, the last 1), nil when the layout has none (failure)."
+  [t]
+  (let [l (memref-layout t)]
+    (cond
+      (nil? l) :identity
+      (= 'strided (first l)) (mapv dyn->k (second l))
+      :else (first (as/int-strides-and-offset (as/build-map l) (mapv dyn->k (c/shape t)))))))
+
+(defn- has-negative-static-stride?
+  ;; mlir/lib/Dialect/MemRef/Utils/MemRefUtils.cpp: memref::hasNegativeStaticStride (a layout without strides: none)
+  [t]
+  (let [ss (memref-strides t)]
+    (and (sequential? ss) (boolean (some #(and (not= % as/dynamic) (neg? (long %))) ss)))))
+
+(defn- last-dim-unit-stride?
+  ;; mlir/lib/IR/BuiltinTypes.cpp: MemRefType::isLastDimUnitStride
+  [t]
+  (let [ss (memref-strides t)]
+    (cond (= :identity ss) true
+          (nil? ss) false
+          :else (or (empty? ss) (= 1 (peek ss))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reductions
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MultiDimReductionOp::verify
+(defn- verify-multi-reduction [op]
+  (let [src (operand-type op "source") acc (operand-type op "acc") dest (result-type op)
+        dims (dense-i64 (c/get-attr op "reduction_dims"))]
+    ;; ODS first: AnyVectorOfNonZeroRank source, AllTypesMatch dest and acc, the same element type
+    (when (and (non-i0? src) (pos? (c/rank src)) dims (= dest acc) (= (elt-or-self dest) (c/element-type src)))
+      (let [shape (c/shape src) sc (c/scalable-dims src)
+            kept (remove (fn [i] (some #(= % i) dims)) (range (count shape)))
+            target (mapv #(nth shape %) kept)
+            scal (mapv #(nth sc %) kept)
+            ;; TODO: update to also allow 0-d vectors when available.
+            inferred (if (empty? target) (c/element-type src) (c/vector-type target (c/element-type src) scal))]
+        (when (not= dest inferred)
+          (c/op-error op (str "destination type " (vu/quoted dest) " is incompatible with source type " (vu/quoted src))))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ReductionOp::verify
+(defn- verify-reduction [op]
+  (let [src (operand-type op "vector") dest (result-type op) kind (combining-kind (c/get-attr op "kind"))]
+    ;; ODS first: the source a vector, its element type the result's, a CombiningKindAttr
+    (when (and (non-i0? src) kind (= (elt-or-self dest) (c/element-type src)))
+      (cond
+        ;; Verify for 0-D and 1-D vector.
+        (> (c/rank src) 1) (c/op-error op (str "unsupported reduction rank: " (c/rank src)))
+        ;; Verify supported reduction kind. (The literal quotes around a streamed, so quoted, Type: ''f32'', kept.)
+        (not (supported-combining-kind? kind dest))
+        (c/op-error op (str "unsupported reduction type '" (vu/quoted dest) "' for kind '" kind "'"))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ScanOp::verify
+(defn- verify-scan [op]
+  (let [src (operand-type op "source") init (operand-type op "initial_value")
+        [dest acc] (asm/op-result-types op)
+        kind (combining-kind (c/get-attr op "kind"))
+        rdim (c/int-value (c/get-attr op "reduction_dim"))]
+    ;; ODS first: vectors, AllTypesMatch source and dest, initial_value and accumulated_value
+    (when (and (non-i0? src) (non-i0? init) kind (integer? rdim) (= src dest) (= init acc))
+      (let [src-rank (c/rank src) init-rank (c/rank init)
+            expected (vec (keep-indexed (fn [i d] (when (not= i rdim) d)) (c/shape src)))]
+        (cond
+          ;; Check reduction dimension < rank.
+          (>= (long rdim) src-rank) (c/op-error op (str "reduction dimension " rdim " has to be less than " src-rank))
+          ;; Check that rank(initial_value) = rank(src) - 1.
+          (not= init-rank (dec src-rank))
+          (c/op-error op (str "initial value rank " init-rank " has to be equal to " (dec src-rank)))
+          ;; Check shapes of initial value and src.
+          (not= (c/shape init) expected) (c/op-error op "incompatible input/initial value shapes")
+          ;; Verify supported reduction kind.
+          (not (supported-combining-kind? kind (c/element-type dest)))
+          (c/op-error op (str "unsupported reduction type " (vu/quoted (c/element-type dest)) " for kind '" kind "'")))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; contract
+
+(defn- affine-maps "An ArrayAttr of AffineMapAttrs as built maps, nil when not one." [a]
+  (when (and (vector? a) (every? c/affine-map? a)) (mapv as/build-map a)))
+
+(defn- dim-pos [e] (when (as/dim? e) (as/position e)))
+
+(defn- projected-permutation?
+  ;; mlir/lib/IR/AffineMap.cpp: AffineMap::isProjectedPermutation (allowZeroInResults false)
+  [m]
+  (and (zero? (c/map-num-symbols m))
+       (<= (count (c/map-results m)) (c/map-num-dims m))
+       (loop [es (c/map-results m) seen #{}]
+         (if-let [e (first es)]
+           (let [p (dim-pos e)] (if (and p (not (seen p))) (recur (rest es) (conj seen p)) false))
+           true))))
+
+(defn- result-index
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: getResultIndex
+  ^long [m target]
+  (or (first (keep-indexed (fn [i e] (when (= e target) i)) (c/map-results m))) -1))
+
+(defn- dim-map
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: getDimMap
+  [maps iterators ^String target]
+  (vec (keep-indexed (fn [i it]
+                       (when (= it target)
+                         (let [l (result-index (nth maps 0) (as/dim-expr i)) r (result-index (nth maps 1) (as/dim-expr i))]
+                           (when (and (>= l 0) (>= r 0)) [l r]))))
+                     iterators)))
+
+(defn- verify-dim-map?
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: verifyDimMap
+  [lhs rhs pairs]
+  (every? (fn [[a b]] (and (>= a 0) (< a (c/rank lhs)) (>= b 0) (< b (c/rank rhs))
+                           (= (nth (c/shape lhs) a) (nth (c/shape rhs) b))))
+          pairs))
+
+(defn- verify-output-shape
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: verifyOutputShape
+  [op maps lhs rhs acc res contracting batch]
+  (let [lhs-c (set (map first contracting)) rhs-c (set (map second contracting)) rhs-b (set (map second batch))
+        expected-dims (concat (keep-indexed (fn [i d] (when-not (lhs-c i) d)) (c/shape lhs))
+                              (keep-indexed (fn [i d] (when-not (or (rhs-c i) (rhs-b i)) d)) (c/shape rhs)))]
+    (if (empty? expected-dims)
+      ;; No batch or free dimension implies a scalar result.
+      (when (or (vt? res) (vt? acc)) (c/op-error op "invalid accumulator/result vector shape"))
+      ;; At least one batch or free dimension implies a vector result.
+      (if-not (and (vt? res) (vt? acc))
+        (c/op-error op "invalid accumulator/result vector shape")
+        (let [[lm rm rsm] maps
+              n (c/map-num-dims lm)
+              used (into (set (keep dim-pos (c/map-results lm))) (keep dim-pos (c/map-results rm)))]
+          (if (some #(not (used %)) (range n))
+            (c/op-error op "expected all dimensions to be either a LHS or a RHS dimension")
+            (let [extents (reduce (fn [ex [v m]]
+                                    (reduce (fn [ex idx] (let [p (dim-pos (nth (c/map-results m) idx))]
+                                                           (if (and p (nil? (get ex p))) (assoc ex p (nth (c/shape v) idx)) ex)))
+                                            ex (range (c/rank v))))
+                                  {} [[lhs lm] [rhs rm]])]
+              (if-not (every? #(some? (get extents %)) (range n))
+                (c/op-error op "expected all dimensions to get an extent as either a LHS or a RHS dimension")
+                ;; resMap.compose(extentsMap): the result map's dimensions (a projected permutation, checked) replaced by
+                ;; their extents
+                (let [shape (mapv #(get extents (dim-pos %)) (c/map-results rsm))
+                      expected (c/vector-type shape (c/element-type res) (c/scalable-dims res))]
+                  (when (and (every? some? shape) (or (not= res expected) (not= acc expected)))
+                    (c/op-error op (str "invalid accumulator/result vector shape, expected: " (vu/quoted expected)))))))))))))
+
+(defn- iterator-types
+  "The iterator_types ArrayAttr's values (`#vector.iterator_type<parallel>` -> \"parallel\"), nil when not one."
+  [a]
+  (when (vector? a)
+    (let [vs (mapv (fn [x] (when (and (seq? x) (.startsWith (c/attribute-text x) "#vector.iterator_type<")) (c/enum-keyword x))) a)]
+      (when (every? some? vs) vs))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ContractionOp::verify (IndexingMapOpInterface::verifyImpl, called last, not
+;; ported: getStaticLoopRanges' checks)
+(defn- verify-contract [op]
+  (let [[lhs rhs acc] (asm/op-operand-types op)
+        res (result-type op)
+        maps (affine-maps (c/get-attr op "indexing_maps"))
+        iters (iterator-types (c/get-attr op "iterator_types"))
+        kind-attr (c/get-attr op "kind")]
+    ;; ODS first: lhs and rhs non-0-d vectors of one element type, acc's and the result's element type the same
+    (when (and (non-i0? lhs) (non-i0? rhs) (pos? (c/rank lhs)) (pos? (c/rank rhs)) maps iters
+               (= (c/element-type lhs) (c/element-type rhs)) (= (elt-or-self res) (elt-or-self acc)))
+      (let [elt (c/element-type lhs) operand-types [lhs rhs acc]]
+        (or
+          (when (and (c/int-type-width elt) (not (re-matches #"i[0-9]+" (name elt))))
+            (c/op-error op "only supports signless integer types"))
+          ;; Verify that an indexing map was specified for each vector operand.
+          (when (not= 3 (count maps)) (c/op-error op "expected an indexing map for each vector operand"))
+          ;; Verify that each index map has 'numIterators' inputs, no symbols, and that the number of map outputs equals
+          ;; the rank of its associated vector operand.
+          (some (fn [[i m]]
+                  (let [t (nth operand-types i nil) rank (if (vt? t) (c/rank t) 0)]
+                    (cond
+                      (not= 0 (c/map-num-symbols m)) (c/op-error op (str "expected indexing map " i " to have no symbols"))
+                      (not= (c/map-num-dims m) (count iters))
+                      (c/op-error op (str "expected indexing map " i " to have " (count iters) " number of inputs"))
+                      (not= (count (c/map-results m)) rank)
+                      (c/op-error op (str "expected indexing map " i " to have " rank " number of outputs"))
+                      (not (projected-permutation? m))
+                      (c/op-error op (str "expected indexing map " i " to be a projected permutation of its inputs")))))
+                (map-indexed vector maps))
+          (let [contracting (dim-map maps iters "reduction") batch (dim-map maps iters "parallel")]
+            (cond
+              ;; Verify at least one contracting dimension pair was specified.
+              (empty? contracting) (c/op-error op "expected at least one contracting dimension pair")
+              ;; Verify contracting dimension map was properly constructed.
+              (not (verify-dim-map? lhs rhs contracting)) (c/op-error op "invalid contracting dimension map")
+              ;; Verify batch dimension map was properly constructed.
+              (not (verify-dim-map? lhs rhs batch)) (c/op-error op "invalid batch dimension map")
+              :else
+              (or (verify-output-shape op maps lhs rhs acc res contracting batch)
+                  (let [kind (combining-kind kind-attr)]
+                    (cond
+                      ;; getKindAttr(): null when absent or not a CombiningKindAttr
+                      (nil? kind) (c/op-error op "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')")
+                      ;; Verify supported combining kind.
+                      (not (supported-combining-kind? kind (elt-or-self res))) (c/op-error op "unsupported contraction type")))))))))))
+
+(defn contract-expected-mask-type
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ContractionOp::getExpectedMaskType (nil when the maps are not literal)
+  [op]
+  (let [[lhs rhs] (asm/op-operand-types op)
+        maps (affine-maps (c/get-attr op "indexing_maps"))]
+    (when (and maps (>= (count maps) 2) (vt? lhs) (vt? rhs))
+      (let [[lm rm] maps n (c/map-num-dims lm)
+            fill (fn [[shape sc] v m]
+                   (reduce (fn [[shape sc] idx]
+                             (let [p (dim-pos (nth (c/map-results m) idx nil))]
+                               (if p [(assoc shape p (nth (c/shape v) idx)) (assoc sc p (nth (c/scalable-dims v) idx))] [shape sc])))
+                           [shape sc] (range (c/rank v))))
+            [shape sc] (-> [(vec (repeat n nil)) (vec (repeat n false))] (fill lhs lm) (fill rhs rm))]
+        (when (every? some? shape) (c/vector-type shape 'i1 sc))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; broadcast, shuffle, extract, insert
+
+(defn- broadcastable-to
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: vector::isBroadcastableTo: [result src-dim src-scalable dst-dim dst-scalable]
+  [src dst]
+  (cond
+    ;; Broadcast scalar to vector of the same element type (a vector's element type is a VectorElementTypeInterface).
+    (and (not (vt? src)) (= src (elt-or-self dst))) [:success]
+    ;; From now on, only vectors broadcast.
+    (not (vt? src)) [:source-type-not-a-vector]
+    (> (c/rank src) (c/rank dst)) [:source-rank-higher]
+    :else
+    (let [lead (- (c/rank dst) (c/rank src)) ss (c/shape src) ds (c/shape dst) sf (c/scalable-dims src) df (c/scalable-dims dst)]
+      (or (some (fn [i]
+                  (let [s (nth ss i) d (nth ds (+ lead i)) sfl (nth sf i) dfl (nth df (+ lead i))]
+                    (when (or (and (not= s 1) (not= s d))
+                              (and (= s 1) sfl (not= d 1))
+                              ;; 1 -> [N] is fine, everything else should be rejected when mixing fixed-width and scalable dims
+                              (and (not= sfl dfl) (or (not= s 1) sfl)))
+                      [:dimension-mismatch s sfl d dfl])))
+                (range (c/rank src)))
+          [:success]))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: BroadcastOp::verify
+(defn- verify-broadcast [op]
+  (let [src (first (asm/op-operand-types op)) dst (result-type op)]
+    ;; ODS first: the result a vector, the source's element type (or itself) the result's
+    (when (and (vt? dst) (= (elt-or-self src) (c/element-type dst)))
+      (let [[r s sfl d dfl] (broadcastable-to src dst)
+            dim (fn [x scal] (if scal (str "[" x "]") (str x)))]
+        (case r
+          :success nil
+          :source-rank-higher (c/op-error op "source rank higher than destination rank")
+          :dimension-mismatch (c/op-error op (str "dimension mismatch (" (dim s sfl) " vs. " (dim d dfl) ")"))
+          :source-type-not-a-vector (c/op-error op "source type is not a vector"))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ShuffleOp::verify
+(defn- verify-shuffle [op]
+  (let [[v1 v2] (asm/op-operand-types op) res (result-type op) mask (dense-i64 (c/get-attr op "mask"))]
+    ;; ODS first: fixed-length vectors, a non-0-d result, the element types the result's
+    (when (and (vt? v1) (vt? v2) (vt? res) mask (not (scalable? v1)) (not (scalable? v2)) (pos? (c/rank res))
+               (= (c/element-type res) (c/element-type v1)) (= (c/element-type res) (c/element-type v2)))
+      (let [rr (c/rank res) r1 (c/rank v1) r2 (c/rank v2)
+            well-formed-0d (and (zero? r1) (zero? r2) (= 1 rr))
+            well-formed-nd (and (= r1 rr) (= r2 rr))]
+        (if-not (or well-formed-0d well-formed-nd)
+          (c/op-error op "rank mismatch")
+          (or
+            ;; Verify all but leading dimension sizes.
+            (some (fn [r] (let [a (nth (c/shape res) r) b (nth (c/shape v1) r) d (nth (c/shape v2) r)]
+                            (when (or (not= a b) (not= b d)) (c/op-error op "dimension mismatch"))))
+                  (range 1 r1))
+            ;; Verify mask length.
+            (let [n (count mask)]
+              (cond
+                (<= n 0) (c/op-error op "invalid mask length")
+                (not= n (first (c/shape res))) (c/op-error op "mask length mismatch")
+                :else
+                ;; Verify all indices.
+                (let [size (+ (if (zero? r1) 1 (first (c/shape v1))) (if (zero? r2) 1 (first (c/shape v2))))]
+                  (some (fn [[i p]] (when-not (valid-positive-index-or-poison? p size)
+                                      (c/op-error op (str "mask index #" (inc i) " out of range"))))
+                        (map-indexed vector mask)))))))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: vector::ExtractOp::verify
+(defn- verify-extract [op]
+  (let [src (operand-type op "source") res (result-type op)
+        pos (dense-i64 (c/get-attr op "static_position"))
+        n-dynamic (operand-count op "dynamic_position")]
+    ;; ODS first: the source a vector, the result's element type (or itself) the source's
+    (when (and (vt? src) pos (= (elt-or-self res) (c/element-type src)))
+      (cond
+        (and (vt? res) (zero? (c/rank res))) "expected a scalar instead of a 0-d vector as the result type"
+        ;; Note: This check must come before getMixedPosition() to prevent a crash.
+        (not= (count (filter #(= % c/k-dynamic) pos)) n-dynamic)
+        (c/op-error op (str "mismatch between dynamic and static positions (kDynamic marker but no corresponding dynamic "
+                            "position) -- this can only happen due to an incorrect fold/rewrite"))
+        (> (count pos) (c/rank src)) (c/op-error op "expected position attribute of rank no greater than vector rank")
+        :else
+        (some (fn [[i p]]
+                (when (and (not= p c/k-dynamic) (not (valid-positive-index-or-poison? p (nth (c/shape src) i))))
+                  (c/op-error op (str "expected position attribute #" (inc i) " to be a non-negative integer smaller than the "
+                                      "corresponding vector dimension or poison (-1)"))))
+              (map-indexed vector pos))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: InsertOp::verify
+(defn- verify-insert [op]
+  (let [src (operand-type op "valueToStore") dst (operand-type op "dest") res (result-type op)
+        pos (dense-i64 (c/get-attr op "static_position"))]
+    ;; ODS first: dest and the result the same vector type, the source's element type (or itself) the result's
+    (when (and (vt? dst) pos (= dst res) (= (elt-or-self src) (c/element-type res)))
+      (cond
+        (and (vt? src) (zero? (c/rank src))) "expected a scalar instead of a 0-d vector as the source operand"
+        (> (count pos) (c/rank dst)) (c/op-error op "expected position attribute of rank no greater than dest vector rank")
+        (and (vt? src) (not= (+ (c/rank src) (count pos)) (c/rank dst)))
+        (c/op-error op "expected position attribute rank + source rank to match dest vector rank")
+        (and (not (vt? src)) (not= (count pos) (c/rank dst)))
+        (c/op-error op "expected position attribute rank to match the dest vector rank")
+        :else
+        (some (fn [[i p]]
+                (when (and (not= p c/k-dynamic) (not (valid-positive-index-or-poison? p (nth (c/shape dst) i))))
+                  (c/op-error op (str "expected position attribute #" (inc i) " to be a non-negative integer smaller than the "
+                                      "corresponding dest vector dimension"))))
+              (map-indexed vector pos))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; strided slices: the array attribute checks (mlir/lib/Dialect/Vector/IR/VectorOps.cpp)
+
+(defn- smaller-than-shape
+  ;; isIntegerArrayAttrSmallerThanShape
+  [op vals shape ^String nm]
+  (when (> (count vals) (count shape)) (c/op-error op (str "expected " nm " attribute of rank no greater than vector rank"))))
+
+(defn- confined-to-range
+  ;; isIntegerArrayAttrConfinedToRange
+  [op vals ^long mn ^long mx ^String nm half-open]
+  (let [upper (if half-open mx (inc mx))]
+    (some (fn [v] (when (or (< (long v) mn) (>= (long v) upper))
+                    (c/op-error op (str "expected " nm " to be confined to [" mn ", " upper ")"))))
+          vals)))
+
+(defn- confined-to-shape
+  ;; isIntegerArrayAttrConfinedToShape (zip_first: the array's length)
+  [op vals shape ^String nm half-open ^long mn]
+  (some (fn [[i v]] (let [mx (nth shape i) mx (if half-open mx (inc (long mx)))]
+                      (when (or (< (long v) mn) (>= (long v) (long mx)))
+                        (c/op-error op (str "expected " nm " dimension " i " to be confined to [" mn ", " mx ")")))))
+        (map-indexed vector (take (count shape) vals))))
+
+(defn- sum-confined-to-shape
+  ;; isSumOfIntegerArrayAttrConfinedToShape (zip: the shortest; the lower bound checked is 0, the message's `min`)
+  [op vals1 vals2 shape ^String nm1 ^String nm2 half-open ^long mn]
+  (some (fn [[i v1 v2 d]] (let [mx (if half-open d (inc (long d))) s (+ (long v1) (long v2))]
+                            (when (or (< s 0) (>= s (long mx)))
+                              (c/op-error op (str "expected sum(" nm1 ", " nm2 ") dimension " i " to be confined to [" mn ", " mx ")")))))
+        (map vector (range) vals1 vals2 shape)))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: InsertStridedSliceOp::verify
+(defn- verify-insert-strided-slice [op]
+  (let [src (operand-type op "valueToStore") dst (operand-type op "dest") res (result-type op)
+        offsets (i64-array (c/get-attr op "offsets")) strides (i64-array (c/get-attr op "strides"))]
+    ;; ODS first: non-0-d vectors, AllTypesMatch dest and result, the source's element type the result's, I64ArrayAttrs
+    (when (and (vt? src) (vt? dst) (pos? (c/rank src)) (pos? (c/rank dst)) offsets strides (= dst res)
+               (= (c/element-type src) (c/element-type res)))
+      (cond
+        (not= (count offsets) (c/rank dst)) (c/op-error op "expected offsets of same size as destination vector rank")
+        (not= (count strides) (c/rank src)) (c/op-error op "expected strides of same size as source vector rank")
+        (> (c/rank src) (c/rank dst)) (c/op-error op "expected source rank to be no greater than destination rank")
+        :else
+        (let [src-shape (c/shape src) dst-shape (c/shape dst)
+              as-dest (vec (concat (repeat (- (count dst-shape) (count src-shape)) 0) src-shape))
+              rank-diff (- (count dst-shape) (count src-shape))
+              ssc (c/scalable-dims src) dsc (c/scalable-dims dst)]
+          (or (confined-to-shape op offsets dst-shape "offsets" true 0)
+              (confined-to-range op strides 1 1 "strides" false)
+              (sum-confined-to-shape op offsets as-dest dst-shape "offsets" "source vector shape" false 1)
+              (some (fn [idx]
+                      (cond
+                        (not= (nth ssc idx) (nth dsc (+ idx rank-diff)))
+                        (c/op-error op (str "mismatching scalable flags (at source vector idx=" idx ")"))
+                        (and (nth ssc idx) (not= (nth src-shape idx) (nth dst-shape (+ idx rank-diff))))
+                        (c/op-error op (str "expected size at idx=" idx " to match the corresponding base size from the input vector ("
+                                            (nth src-shape idx) " vs " (nth dst-shape (+ idx rank-diff)) ")"))))
+                    (range (count src-shape)))))))))
+
+(defn- infer-strided-slice-op-result-type
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: inferStridedSliceOpResultType
+  [vector-type offsets sizes]
+  (let [shape (vec (concat (take (count offsets) sizes) (drop (count offsets) (c/shape vector-type))))]
+    (c/vector-type shape (c/element-type vector-type) (c/scalable-dims vector-type))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ExtractStridedSliceOp::verify
+(defn- verify-extract-strided-slice [op]
+  (let [t (operand-type op "source") res (result-type op)
+        offsets (i64-array (c/get-attr op "offsets")) sizes (i64-array (c/get-attr op "sizes"))
+        strides (i64-array (c/get-attr op "strides"))]
+    ;; ODS first: non-0-d vectors of one element type, I64ArrayAttrs
+    (when (and (vt? t) (vt? res) (pos? (c/rank t)) (pos? (c/rank res)) offsets sizes strides
+               (= (c/element-type t) (c/element-type res)))
+      (if (or (not= (count offsets) (count sizes)) (not= (count offsets) (count strides)))
+        (c/op-error op "expected offsets, sizes and strides attributes of same size")
+        (let [shape (c/shape t)]
+          (or (smaller-than-shape op offsets shape "offsets")
+              (smaller-than-shape op sizes shape "sizes")
+              (smaller-than-shape op strides shape "strides")
+              (confined-to-shape op offsets shape "offsets" true 0)
+              (confined-to-shape op sizes shape "sizes" false 1)
+              (confined-to-range op strides 1 1 "strides" false)
+              (sum-confined-to-shape op offsets sizes shape "offsets" "sizes" false 1)
+              (let [rt (infer-strided-slice-op-result-type t offsets sizes)]
+                (when (not= res rt) (c/op-error op (str "expected result type to be " (vu/quoted rt)))))
+              (some (fn [idx]
+                      (when (nth (c/scalable-dims t) idx)
+                        (let [input-dim (nth shape idx) input-size (nth sizes idx)]
+                          (when (not= input-dim input-size)
+                            (c/op-error op (str "expected size at idx=" idx " to match the corresponding base size from the input vector ("
+                                                input-size " vs " input-dim ")"))))))
+                    (range (count sizes)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; loads and stores
+
+(defn- verify-load-store-memref-layout
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: verifyLoadStoreMemRefLayout
+  [op vec-ty memref-ty]
+  ;; If rank==0 or size==1 it's equivalent to scalar load/store, so we don't need any strides limitations.
+  (when-not (and (not (scalable? vec-ty)) (or (zero? (c/rank vec-ty)) (= 1 (num-elements vec-ty))))
+    (when-not (last-dim-unit-stride? memref-ty) (c/op-error op "most minor memref dim must have unit stride"))))
+
+(defn- verify-load-or-store
+  ;; vector::LoadOp::verify and vector::StoreOp::verify, one text but their names
+  [op vec-ty memref-ty load?]
+  (let [mem-elt (c/element-type memref-ty)]
+    (or (verify-load-store-memref-layout op vec-ty memref-ty)
+        ;; Negative strides are not supported.
+        (when (has-negative-static-stride? memref-ty) (c/op-error op "memref strides must be non-negative"))
+        (when (< (c/rank memref-ty) (c/rank vec-ty))
+          (c/op-error op (if load? "destination memref has lower rank than the result vector"
+                             "source memref has lower rank than the vector to store")))
+        ;; Checks for vector memrefs.
+        (when (and (vt? mem-elt) (not= mem-elt vec-ty))
+          (c/op-error op (if load? "base memref and result vector types should match"
+                             "base memref and valueToStore vector types should match")))
+        (let [mem-elt (if (vt? mem-elt) (c/element-type mem-elt) mem-elt)]
+          (when (not= (c/element-type vec-ty) mem-elt)
+            (c/op-error op (if load? "base and result element types should match" "base and valueToStore element type should match"))))
+        (when (not= (operand-count op "indices") (c/rank memref-ty))
+          (c/op-error op (str "requires " (c/rank memref-ty) " indices"))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: vector::LoadOp::verify
+(defn- verify-load [op]
+  (let [res (result-type op) base (operand-type op "base")]
+    ;; ODS first: a ranked memref, a vector result
+    (when (and (vt? res) (c/ranked-memref-type? base) (valid-alignment? op))
+      (verify-load-or-store op res base true))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: vector::StoreOp::verify
+(defn- verify-store [op]
+  (let [v (operand-type op "valueToStore") base (operand-type op "base")]
+    (when (and (vt? v) (c/ranked-memref-type? base) (valid-alignment? op))
+      (verify-load-or-store op v base false))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskedLoadOp::verify
+(defn- verify-maskedload [op]
+  (let [mask (operand-type op "mask") pass (operand-type op "pass_thru") res (result-type op) mem (operand-type op "base")]
+    (when (and (mask-nz? mask) (vec-nz? pass) (vec-nz? res) (c/ranked-memref-type? mem) (valid-alignment? op))
+      (or (when (has-negative-static-stride? mem) (c/op-error op "memref strides must be non-negative"))
+          (verify-element-types-match op mem res "base" "result")
+          (when (not= (operand-count op "indices") (c/rank mem)) (c/op-error op (str "requires " (c/rank mem) " indices")))
+          (when (not= (c/shape res) (c/shape mask)) (c/op-error op "expected result shape to match mask shape"))
+          (when (not= res pass) (c/op-error op "expected pass_thru of same type as result type"))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskedStoreOp::verify
+(defn- verify-maskedstore [op]
+  (let [mask (operand-type op "mask") v (operand-type op "valueToStore") mem (operand-type op "base")]
+    (when (and (mask-nz? mask) (vec-nz? v) (c/ranked-memref-type? mem) (valid-alignment? op))
+      (or (when (has-negative-static-stride? mem) (c/op-error op "memref strides must be non-negative"))
+          (verify-element-types-match op mem v "base" "valueToStore")
+          (when (not= (operand-count op "indices") (c/rank mem)) (c/op-error op (str "requires " (c/rank mem) " indices")))
+          (when (not= (c/shape v) (c/shape mask)) (c/op-error op "expected valueToStore shape to match mask shape"))))))
+
+(defn- tensor-or-memref? [t] (or (c/tensor-type? t) (c/memref-type? t)))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: GatherOp::verify
+(defn- verify-gather [op]
+  (let [ind (operand-type op "indices") mask (operand-type op "mask") res (result-type op) base (operand-type op "base")
+        pass (operand-type op "pass_thru")]
+    ;; ODS first: the base a tensor or memref (TensorOrMemRef), the others vectors
+    (when (and (vec-nz? ind) (mask-nz? mask) (vec-nz? res) (vec-nz? pass) (tensor-or-memref? base) (valid-alignment? op))
+      (cond
+        (not (or (c/ranked-memref-type? base) (c/ranked-tensor-type? base)))
+        (c/op-error op "requires base to be a memref or ranked tensor type")
+        :else
+        (or (when (and (c/memref-type? base) (has-negative-static-stride? base)) (c/op-error op "memref strides must be non-negative"))
+            (verify-element-types-match op base res "base" "result")
+            (when (not= (operand-count op "offsets") (c/rank base)) (c/op-error op (str "requires " (c/rank base) " indices")))
+            (when (not= (c/shape res) (c/shape ind)) (c/op-error op "expected result dim to match indices dim"))
+            (when (not= (c/shape res) (c/shape mask)) (c/op-error op "expected result dim to match mask dim"))
+            (when (not= res pass) (c/op-error op "expected pass_thru of same type as result type"))
+            (when (and (c/has-attr? op "alignment") (not (c/memref-type? base)))
+              (c/op-error op "alignment is only supported for memref bases, not tensor bases")))))))
+
+(defn gather-expected-mask-type
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: GatherOp::getExpectedMaskType
+  [op]
+  (let [t (operand-type op "indices")] (when (vt? t) (c/vector-type (c/shape t) 'i1 (c/scalable-dims t)))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ScatterOp::verify
+(defn- verify-scatter [op]
+  (let [ind (operand-type op "indices") mask (operand-type op "mask") v (operand-type op "valueToStore")
+        base (operand-type op "base")]
+    (when (and (vec-nz? ind) (mask-nz? mask) (vec-nz? v) (tensor-or-memref? base) (valid-alignment? op))
+      (cond
+        (not (or (c/ranked-memref-type? base) (c/ranked-tensor-type? base)))
+        (c/op-error op "requires base to be a memref or ranked tensor type")
+        :else
+        (or (when (and (c/memref-type? base) (has-negative-static-stride? base)) (c/op-error op "memref strides must be non-negative"))
+            (verify-element-types-match op base v "base" "valueToStore")
+            (when (not= (operand-count op "offsets") (c/rank base)) (c/op-error op (str "requires " (c/rank base) " indices")))
+            (when (not= (c/shape v) (c/shape ind)) (c/op-error op "expected valueToStore dim to match indices dim"))
+            (when (not= (c/shape v) (c/shape mask)) (c/op-error op "expected valueToStore dim to match mask dim"))
+            (when (and (c/has-attr? op "alignment") (not (c/memref-type? base)))
+              (c/op-error op "alignment is only supported for memref bases, not tensor bases")))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ExpandLoadOp::verify
+(defn- verify-expandload [op]
+  (let [mask (operand-type op "mask") pass (operand-type op "pass_thru") res (result-type op) mem (operand-type op "base")]
+    (when (and (mask-nz? mask) (not (scalable? mask)) (vec-nz? pass) (vec-nz? res) (c/ranked-memref-type? mem) (valid-alignment? op))
+      (or (verify-element-types-match op mem res "base" "result")
+          (when (not= (operand-count op "indices") (c/rank mem)) (c/op-error op (str "requires " (c/rank mem) " indices")))
+          (when (not= (c/shape res) (c/shape mask)) (c/op-error op "expected result shape to match mask shape"))
+          (when (not= res pass) (c/op-error op "expected pass_thru of same type as result type"))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: CompressStoreOp::verify
+(defn- verify-compressstore [op]
+  (let [mask (operand-type op "mask") v (operand-type op "valueToStore") mem (operand-type op "base")]
+    (when (and (mask-nz? mask) (not (scalable? mask)) (vec-nz? v) (c/ranked-memref-type? mem) (valid-alignment? op))
+      (or (verify-element-types-match op mem v "base" "valueToStore")
+          (when (not= (operand-count op "indices") (c/rank mem)) (c/op-error op (str "requires " (c/rank mem) " indices")))
+          (when (not= (c/shape v) (c/shape mask)) (c/op-error op "expected valueToStore shape to match mask shape"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; casts, transpose, masks
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ShapeCastOp::verify
+(defn- verify-shape-cast [op]
+  (let [src (operand-type op "source") res (result-type op)]
+    (when (and (vt? src) (vt? res))
+      (or
+        ;; Check that element type is preserved
+        (verify-element-types-match op src res "source" "result")
+        ;; Check that number of elements is preserved
+        (let [sn (num-elements src) rn (num-elements res)]
+          (when (not= sn rn)
+            (c/op-error op (str "has different number of elements at source (" sn ") and result (" rn ")"))))
+        ;; Check that (non-)scalability is preserved
+        (let [sn (count (filter true? (c/scalable-dims src))) rn (count (filter true? (c/scalable-dims res)))]
+          (when (not= sn rn)
+            (c/op-error op (str "has different number of scalable dims at source (" sn ") and result (" rn ")"))))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: BitCastOp::verify (DataLayout::closest: the default layout; under an ancestor
+;; with a DLTI spec (`dlti.dl_spec`), or for an element type of no default size, the bit widths' check is skipped)
+(defn- verify-bitcast [op]
+  (let [src (operand-type op "source") res (result-type op)]
+    ;; ODS first: vectors, AllRanksMatch
+    (when (and (non-i0? src) (non-i0? res) (= (c/rank src) (c/rank res)))
+      (or (some (fn [i] (when (not= (nth (c/shape src) i) (nth (c/shape res) i))
+                          (c/op-error op (str "dimension size mismatch at: " i))))
+                (range (dec (c/rank src))))
+          (let [sb (type-size-in-bits (c/element-type src)) rb (type-size-in-bits (c/element-type res))
+                ;; DataLayout::closest: an ancestor with a DLTI spec gives other sizes, not ported
+                dlti (some #(c/has-attr? % "dlti.dl_spec") (vu/ancestors-of op))]
+            (when (and sb rb (not dlti))
+              (if (zero? (c/rank src))
+                (when (not= sb rb)
+                  (c/op-error op "source/result bitwidth of the 0-D vector element types must be equal"))
+                (when (not= (* (long sb) (long (peek (c/shape src)))) (* (long rb) (long (peek (c/shape res)))))
+                  (c/op-error op "source/result bitwidth of the minor 1-D vectors must be equal")))))))))
+
+(defn- extract-shape
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: extractShape
+  [memref-type]
+  (let [v (c/element-type memref-type)] (vec (concat (c/shape memref-type) (when (vt? v) (c/shape v))))))
+
+(defn- strided-linear-layout-map
+  ;; mlir/lib/IR/BuiltinTypes.cpp: makeStridedLinearLayoutMap (a `(strided [S ...] O)` layout's map)
+  [l]
+  (let [strides (second l) offset (nth l 2 0)
+        [e nsym] (if (= '? offset) [(as/sym-expr 0) 1] [(long offset) 0])
+        [e nsym] (reduce (fn [[e nsym] [i s]]
+                           (if (= '? s)
+                             [(as/add e (as/mul (as/dim-expr i) (as/sym-expr nsym))) (inc nsym)]
+                             [(as/add e (as/mul (as/dim-expr i) (long s))) nsym]))
+                         [e nsym] (map-indexed vector strides))]
+    (list 'affine-map (count strides) nsym [e])))
+
+(defn- canonical-layout-identity?
+  ;; MemRefType::canonicalizeStridedLayout (mlir/lib/IR/BuiltinTypes.cpp) followed by getLayout().isIdentity()
+  [t]
+  (let [l (memref-layout t)]
+    (if (nil? l)
+      true
+      (let [m (if (= 'strided (first l)) (strided-linear-layout-map l) (as/build-map l))
+            [_ nd ns xs] m]
+        (cond
+          ;; Already in canonical form.
+          (as/identity-map? m) (= 'affine-map (first l))
+          ;; Can't reduce to canonical identity form, return in canonical form.
+          (> (count xs) 1) false
+          ;; Corner-case for 0-D affine maps.
+          (and (zero? nd) (zero? ns)) (= 0 (first xs))
+          ;; 0-D corner case for empty shape that still have an affine map.
+          (empty? (c/shape t)) false
+          :else (= (as/canonical-strided-layout-expr (mapv dyn->k (c/shape t))) (as/simplify-affine-expr (first xs) nd ns)))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: TypeCastOp::verify (a strided layout of the result: its isIdentity not
+;; ported, the check skipped)
+(defn- verify-type-cast [op]
+  (let [src (operand-type op "memref") res (result-type op)]
+    ;; ODS first: a statically shaped memref, a ranked memref result
+    (when (and (c/ranked-memref-type? src) (vu/static-shape? src) (c/ranked-memref-type? res))
+      (let [res-layout (memref-layout res)]
+        (cond
+          (not (canonical-layout-identity? src)) (c/op-error op "expects operand to be a memref with identity layout")
+          (and res-layout (= 'strided (first res-layout))) nil
+          (and res-layout (not (as/identity-map? (as/build-map res-layout))))
+          (c/op-error op "expects result to be a memref with identity layout")
+          (not= (memref-memory-space res) (memref-memory-space src)) (c/op-error op "expects result in same memory space")
+          (not= (elt-or-self (elt-or-self src)) (elt-or-self (elt-or-self res)))
+          (c/op-error op (str "expects result and operand with same underlying scalar type: " (vu/quoted res)))
+          (not= (extract-shape src) (extract-shape res))
+          (c/op-error op (str "expects concatenated result and operand shapes to be equal: " (vu/quoted res))))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: vector::TransposeOp::verify
+(defn- verify-transpose [op]
+  (let [vt (operand-type op "vector") res (result-type op) perm (dense-i64 (c/get-attr op "permutation"))]
+    ;; ODS first: vectors of one element type
+    (when (and (vt? vt) (vt? res) perm (= (c/element-type vt) (c/element-type res)))
+      (let [rank (c/rank res)]
+        (cond
+          (not= (c/rank vt) rank) (c/op-error op (str "vector result rank mismatch: " rank))
+          ;; Verify transposition array.
+          (not= rank (count perm)) (c/op-error op (str "transposition length mismatch: " (count perm)))
+          :else
+          (loop [ps (map-indexed vector perm) seen #{}]
+            (when-let [[i p] (first ps)]
+              (cond
+                (or (neg? (long p)) (>= (long p) rank)) (c/op-error op (str "transposition index out of range: " p))
+                (seen p) (c/op-error op (str "duplicate position index: " p))
+                (not= (nth (c/shape res) i) (nth (c/shape vt) p)) (c/op-error op (str "dimension size mismatch at: " p))
+                :else (recur (rest ps) (conj seen p))))))))))
+
+(defn- i1-vector? [t] (and (vt? t) (= 'i1 (c/element-type t))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ConstantMaskOp::verify
+(defn- verify-constant-mask [op]
+  (let [res (result-type op) sizes (dense-i64 (c/get-attr op "mask_dim_sizes"))]
+    (when (and (i1-vector? res) sizes)
+      (if (zero? (c/rank res))
+        ;; Check the corner case of 0-D vectors first (emitError: no op prefix).
+        (cond (not= 1 (count sizes)) "array attr must have length 1 for 0-D vectors"
+              (not (contains? #{0 1} (first sizes))) "mask dim size must be either 0 or 1 for 0-D vectors")
+        (if (not= (count sizes) (c/rank res))
+          (c/op-error op "must specify array attr of size equal vector result rank")
+          (let [shape (c/shape res) sc (c/scalable-dims res)]
+            (or (some (fn [[i s]]
+                        (cond
+                          (or (neg? (long s)) (> (long s) (long (nth shape i))))
+                          (c/op-error op "array attr of size out of bounds of vector result dimension size")
+                          (and (nth sc i) (not= s 0) (not= s (nth shape i)))
+                          (c/op-error op "only supports 'none set' or 'all set' scalable dimensions")))
+                      (map-indexed vector sizes))
+                ;; Verify that if one mask dim size is zero, they all should be zero.
+                (when (and (some zero? sizes) (not (every? zero? sizes)))
+                  (c/op-error op "expected all mask dim sizes to be zeros, as a result of conjunction with zero mask dim")))))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: CreateMaskOp::verify
+(defn- verify-create-mask [op]
+  (let [res (result-type op) n (count (asm/op-operands op))]
+    (when (i1-vector? res)
+      (if (zero? (c/rank res))
+        (when (not= 1 n) (c/op-error op "must specify exactly one operand for 0-D create_mask"))
+        (when (not= n (c/rank res)) (c/op-error op "must specify an operand for each result vector dimension"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; InferTypeOpInterface's verifier (mlir/lib/Interfaces/InferTypeOpInterface.cpp: detail::verifyInferredResultTypes, with
+;; the interface's default refineReturnTypes and isCompatibleReturnTypes, the types equal): verifyWithRegions, so after
+;; the op's verify() (port!'s :verify-regions); its first diagnostic, refineReturnTypes', is given ("failed to infer
+;; returned types" follows it)
+
+(defn- incompatible-return-types [op inferred]
+  (let [actual (vec (asm/op-result-types op))
+        types (fn [ts] (apply str (interpose ", " (map vu/quoted ts))))]
+    (when (not= (vec inferred) actual)
+      (c/op-error op (str "inferred type(s) " (types inferred) " are incompatible with return type(s) of operation " (types actual))))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ExtractOp::inferReturnTypes
+(defn- verify-extract-inferred [op]
+  (let [src (operand-type op "source") pos (dense-i64 (c/get-attr op "static_position"))]
+    (when (and (vt? src) pos (= 1 (count (asm/op-result-types op))))
+      (incompatible-return-types
+        op [(if (= (count pos) (c/rank src))
+              (c/element-type src)
+              (let [n (min (count pos) (c/rank src))]
+                (c/vector-type (vec (drop n (c/shape src))) (c/element-type src) (vec (drop n (c/scalable-dims src))))))]))))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: ShuffleOp::inferReturnTypes
+(defn- verify-shuffle-inferred [op]
+  (let [v1 (operand-type op "v1") mask (dense-i64 (c/get-attr op "mask"))]
+    (when (and mask (= 1 (count (asm/op-result-types op))))
+      ;; a v1 that is not a vector: "expected vector type", after ODS's AnyFixedVectorOfAnyRank failed first (left to it)
+      (when (vt? v1)
+        ;; Construct resulting type: leading dimension matches mask length, all trailing dimensions match the operands.
+        (incompatible-return-types
+          op [(c/vector-type (vec (cons (max 1 (count mask)) (when (pos? (c/rank v1)) (rest (c/shape v1)))))
+                             (c/element-type v1))])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; vector.mask: the rest of MaskOp::verify, after ops/vector.ae's verify-mask (E1's: the structural, terminator and result
+;; checks), chained by port!: the mask's type against the maskable op's getExpectedMaskType, then the passthru's checks
+
+(defn- maskable-expected-mask-type
+  ;; MaskableOpInterface::getExpectedMaskType of the seven vector ops that implement it (VectorOps.cpp: ReductionOp,
+  ;; MultiDimReductionOp, ContractionOp, OuterProductOp, TransferReadOp, TransferWriteOp, GatherOp); nil when unknown
+  [o]
+  (let [i1-like (fn [t] (when (vt? t) (c/vector-type (c/shape t) 'i1 (c/scalable-dims t))))
+        ts (vec (asm/op-operand-types o))]
+    (case (asm/op-name o)
+      "vector.reduction" (i1-like (nth ts 0 nil))
+      "vector.multi_reduction" (i1-like (nth ts 0 nil))
+      "vector.outerproduct" (i1-like (result-type o))
+      "vector.gather" (gather-expected-mask-type o)
+      "vector.contract" (contract-expected-mask-type o)
+      ;; inferTransferOpMaskType(getVectorType(), getPermutationMap())
+      ("vector.transfer_read" "vector.transfer_write")
+      (let [v (if (= "vector.transfer_read" (asm/op-name o)) (result-type o) (nth ts 0 nil))
+            m (c/get-attr o "permutation_map")]
+        (when (and (vt? v) (c/affine-map? m)) (vops/infer-transfer-op-mask-type v m)))
+      nil)))
+
+;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskOp::verify (its mask and passthru checks)
+(defn- verify-mask-rest [op]
+  (let [blk (second (first (asm/op-regions op)))
+        ops (vec (when blk (drop 3 blk)))]
+    ;; Empty vector.mask: nothing else to check (nor before ODS's VectorOfNonZeroRankOf<[I1]> mask holds).
+    (when (and (= 2 (count ops)) (i1-vector? (operand-type op "mask")) (pos? (c/rank (operand-type op "mask"))))
+      (let [masked (first ops)
+            mask-type (operand-type op "mask")
+            passthru (operand-type op "passthru")
+            expected (maskable-expected-mask-type masked)]
+        (cond
+          ;; Mask checks.
+          (and expected (not= mask-type expected))
+          (c/op-error op (str "expects a " (vu/quoted expected) " mask for the maskable operation"))
+          ;; Passthru checks (supportsPassthru: transfer_read's alone).
+          (and passthru (not= "vector.transfer_read" (asm/op-name masked)))
+          (c/op-error op "doesn't expect a passthru argument for this maskable operation")
+          (and passthru (not= 1 (count (asm/op-result-types masked))))
+          (c/op-error op "expects result when passthru argument is provided")
+          (and passthru (not= passthru (first (asm/op-result-types masked))))
+          (c/op-error op "expects passthru type to match result type"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations
+
+(defn- port [nm f cpp] (vu/port! (str "vector." nm) {:verify f :cpp [(str "mlir/lib/Dialect/Vector/IR/VectorOps.cpp: " cpp)] :by "E1e"}))
+(defn- port-inferred [nm g cpp]
+  (vu/port! (str "vector." nm) {:verify-regions g :by "E1e"
+                                :cpp [(str "mlir/lib/Interfaces/InferTypeOpInterface.cpp: verifyInferredResultTypes ("
+                                           "mlir/lib/Dialect/Vector/IR/VectorOps.cpp: " cpp ")")]}))
+
+(port "bitcast" verify-bitcast "BitCastOp::verify")
+(port "broadcast" verify-broadcast "BroadcastOp::verify (isBroadcastableTo)")
+(port "compressstore" verify-compressstore "CompressStoreOp::verify")
+(port "constant_mask" verify-constant-mask "ConstantMaskOp::verify")
+(port "contract" verify-contract "ContractionOp::verify (verifyOutputShape, verifyDimMap; not IndexingMapOpInterface::verifyImpl)")
+(port "create_mask" verify-create-mask "CreateMaskOp::verify")
+(port "expandload" verify-expandload "ExpandLoadOp::verify")
+(port "extract" verify-extract "vector::ExtractOp::verify")
+(port "extract_strided_slice" verify-extract-strided-slice "ExtractStridedSliceOp::verify")
+(port "gather" verify-gather "GatherOp::verify")
+(port "insert" verify-insert "InsertOp::verify")
+(port "insert_strided_slice" verify-insert-strided-slice "InsertStridedSliceOp::verify")
+(port "load" verify-load "vector::LoadOp::verify (verifyLoadStoreMemRefLayout)")
+(port "maskedload" verify-maskedload "MaskedLoadOp::verify")
+(port "maskedstore" verify-maskedstore "MaskedStoreOp::verify")
+(port "multi_reduction" verify-multi-reduction "MultiDimReductionOp::verify")
+(port "reduction" verify-reduction "ReductionOp::verify")
+(port "scan" verify-scan "ScanOp::verify")
+(port "scatter" verify-scatter "ScatterOp::verify")
+(port "shape_cast" verify-shape-cast "ShapeCastOp::verify")
+(port "shuffle" verify-shuffle "ShuffleOp::verify")
+(port "store" verify-store "vector::StoreOp::verify (verifyLoadStoreMemRefLayout)")
+(port "transpose" verify-transpose "vector::TransposeOp::verify")
+(port "type_cast" verify-type-cast "TypeCastOp::verify")
+;; vector.mask keeps E1's attribution (its first checks E1's), the C++ cited twice
+(vu/port! "vector.mask" {:verify verify-mask-rest
+                         :cpp ["mlir/lib/Dialect/Vector/IR/VectorOps.cpp: MaskOp::verify (the rest, E1e: the mask's expected type (getExpectedMaskType), the passthru's checks)"]})
+(port-inferred "extract" verify-extract-inferred "ExtractOp::inferReturnTypes")
+(port-inferred "shuffle" verify-shuffle-inferred "ShuffleOp::inferReturnTypes")

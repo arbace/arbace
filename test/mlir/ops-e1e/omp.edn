@@ -1,0 +1,190 @@
+; E1e (queue 633): the Left items of E1d ported in arbace/repr/mlir/ops/omp_verify.ae: ComposableOpInterface::verifyImpl's
+; dominance checks of a combined op and TaskloopContextOp::verifyRegions' bounds (mlir/lib/Dialect/OpenMP/IR/OpenMPDialect.cpp
+; at llvmorg-23.1.5). Cases: test/Dialect/OpenMP/invalid-interface.mlir #5, #6 and invalid.mlir #303 as pinned; the valid ones
+; are those sections edited (the edge or the operand named in the label) and two written here (ops.mlir's
+; @omp_taskloop_cancel_taskgroup's shape; a memref.load, MemRead: not pure). Run by bin/repr-mlir ops-test and verifier-cases.
+{:cases
+ [
+  ["omp combined: nested op in a loop"
+   "
+
+func.func @composable_loop_combined(%x : i32) {
+  // expected-error @below {{op nested combined child op is part of a loop}}
+  omp.parallel {
+  ^bb0:
+    llvm.br ^bb1
+  ^bb1:
+    omp.wsloop {
+      omp.loop_nest (%iv) : i32 = (%x) to (%x) step (%x) {
+        omp.yield
+      }
+    }
+    %0 = arith.constant 0 : i1
+    llvm.cond_br %0, ^bb1, ^bb2
+  ^bb2:
+    omp.terminator
+  } {omp.combined}
+  return
+}
+
+"
+   :section "nested combined child op is part of a loop"]
+  ["omp combined: nested op not unconditionally executed"
+   "
+
+func.func @composable_conditional_combined(%x : i32) {
+  // expected-error @below {{op nested combined child op doesn't unconditionally execute}}
+  omp.parallel {
+  ^bb0:
+    %0 = arith.constant 0 : i1
+    llvm.cond_br %0, ^bb1, ^bb2
+  ^bb1:
+    omp.wsloop {
+      omp.loop_nest (%iv) : i32 = (%x) to (%x) step (%x) {
+        omp.yield
+      }
+    }
+    llvm.br ^bb2
+  ^bb2:
+    omp.terminator
+  } {omp.combined}
+  return
+}
+"
+   :section "nested combined child op doesn't unconditionally execute"]
+  ["omp combined: no back edge (valid)"
+   "
+
+func.func @composable_loop_combined(%x : i32) {
+  // (was) expected @below {{op nested combined child op is part of a loop}}
+  omp.parallel {
+  ^bb0:
+    llvm.br ^bb1
+  ^bb1:
+    omp.wsloop {
+      omp.loop_nest (%iv) : i32 = (%x) to (%x) step (%x) {
+        omp.yield
+      }
+    }
+    %0 = arith.constant 0 : i1
+    llvm.cond_br %0, ^bb2, ^bb2
+  ^bb2:
+    omp.terminator
+  } {omp.combined}
+  return
+}
+
+"
+   :section nil]
+  ["omp combined: nested op on every path (valid)"
+   "
+
+func.func @composable_conditional_combined(%x : i32) {
+  // (was) expected @below {{op nested combined child op doesn't unconditionally execute}}
+  omp.parallel {
+  ^bb0:
+    llvm.br ^bb1
+  ^bb1:
+    omp.wsloop {
+      omp.loop_nest (%iv) : i32 = (%x) to (%x) step (%x) {
+        omp.yield
+      }
+    }
+    llvm.br ^bb2
+  ^bb2:
+    omp.terminator
+  } {omp.combined}
+  return
+}
+"
+   :section nil]
+  ["omp taskloop.context: bound from a block argument"
+   "
+omp.private {type = private} @taskloop.bound.local.privatizer : index init {
+^bb0(%arg0: index, %arg1: index):
+  omp.yield(%arg0 : index)
+}
+
+func.func @omp_taskloop_local_loop_bounds_from_block_arg(%arg0: index) {
+  %c1 = arith.constant 1 : index
+  // expected-error @below {{'omp.taskloop.context' op expects loop bounds and steps to be defined outside of the taskloop.context region or by pure, regionless operations that do not depend on block arguments}}
+  omp.taskloop.context private(@taskloop.bound.local.privatizer %arg0 -> %arg1 : index) {
+    %lb = arith.addi %arg1, %c1 : index
+    %ub = arith.constant 10 : index
+    %step = arith.constant 1 : index
+    omp.taskloop.wrapper {
+      omp.loop_nest (%i) : index = (%lb) to (%ub) step (%step) {
+        omp.yield
+      }
+    }
+    omp.terminator
+  } {omp.combined}
+  return
+}
+
+"
+   :section "expects loop bounds and steps to be defined outside of the taskloop.context region"]
+  ["omp taskloop.context: bound by a pure op of outside values (valid)"
+   "
+omp.private {type = private} @taskloop.bound.local.privatizer : index init {
+^bb0(%arg0: index, %arg1: index):
+  omp.yield(%arg0 : index)
+}
+
+func.func @omp_taskloop_local_loop_bounds_from_block_arg(%arg0: index) {
+  %c1 = arith.constant 1 : index
+  // (was) expected @below {{'omp.taskloop.context' op expects loop bounds and steps to be defined outside of the taskloop.context region or by pure, regionless operations that do not depend on block arguments}}
+  omp.taskloop.context private(@taskloop.bound.local.privatizer %arg0 -> %arg1 : index) {
+    %lb = arith.addi %c1, %c1 : index
+    %ub = arith.constant 10 : index
+    %step = arith.constant 1 : index
+    omp.taskloop.wrapper {
+      omp.loop_nest (%i) : index = (%lb) to (%ub) step (%step) {
+        omp.yield
+      }
+    }
+    omp.terminator
+  } {omp.combined}
+  return
+}
+
+"
+   :section nil]
+  ["omp taskloop.context: bounds from outside (valid)"
+   "
+func.func @taskloop_bounds_outside(%lb : index, %ub : index, %step : index) {
+  omp.taskloop.context {
+    omp.taskloop.wrapper {
+      omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {
+        omp.yield
+      }
+    }
+    omp.terminator
+  } {omp.combined}
+  return
+}
+"
+   :section nil]
+  ["omp taskloop.context: bound by a load"
+   "
+func.func @taskloop_bound_by_load(%m : memref<index>, %ub : index, %step : index) {
+  omp.taskloop.context {
+    %lb = memref.load %m[] : memref<index>
+    omp.taskloop.wrapper {
+      omp.loop_nest (%iv) : index = (%lb) to (%ub) step (%step) {
+        omp.yield
+      }
+    }
+    omp.terminator
+  } {omp.combined}
+  return
+}
+"
+   :section "expects loop bounds and steps to be defined outside of the taskloop.context region"]
+ ]
+ :controls
+ [{:id "e1e-omp-cross" :mode :verify :subject "omp combined: nested op in a loop" :reference "omp combined: nested op not unconditionally executed"}
+  {:id "e1e-omp-valid-vs-loop" :mode :verify :subject "omp combined: no back edge (valid)" :reference "omp combined: nested op in a loop"}
+  {:id "e1e-omp-mute-parallel" :mode :mute-verify :op "omp.parallel" :subject "omp combined: nested op not unconditionally executed"}
+  {:id "e1e-omp-mute-taskloop" :mode :mute-verify :op "omp.taskloop.context" :subject "omp taskloop.context: bound from a block argument"}
+  {:id "e1e-omp-pure-vs-block-arg" :mode :verify :subject "omp taskloop.context: bound by a pure op of outside values (valid)" :reference "omp taskloop.context: bound from a block argument"}]}

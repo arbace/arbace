@@ -394,6 +394,222 @@ print-check's rows in E1's dialects that still fail stop at other tracks' work: 
 `memref.distinct_objects`' `inferReturnTypes` (`Dialect/MemRef/ops.mlir`): D's engine; the test transform extension's ops
 absent from `mlir/ods.edn` (`Dialect/Transform/test-dialect-injection.mlir` and the two `include/` files): H's.
 
+## E1e: the core's hand verifiers (ML6, 2026-12-08)
+
+On `mlir2-E1-ops` after `mlir2-1208` at `d7173be60`. The task: MLIR-SURVEY.md's ML6 hand verifiers of the core tier's dialects,
+each ported from the pin with the pinned `invalid*.mlir` sections as cases.
+
+**The frame** (`a9b0d2354`):
+- `bin/repr-mlir verifier-census [--record]` (`make mlir-verifier-census`; `test/mlir/verifiers.ae`): every op of the core
+  tier's 16 dialects whose ODS record has `hasVerifier` or `hasRegionVerifier` (`mlir/ods.edn`'s `:flags`), with the C++ its
+  registration ports (`:verify-cpp`, `:verify-by`, which `arbace.repr.mlir.ops.verify-util/port!` sets) or a port outside the
+  registry (`builtin.module`'s `ModuleOp::verify`, M's `arbace.mlir.verify`); `test/mlir/verifier-census.edn` holds the record,
+  a plain run compares (exit 1 on a difference).
+- `bin/repr-mlir verifier-scan [DIALECT...] [--load FILE]` (`make mlir-verifier-scan`): every section of the core tier
+  (`.tmp/repr-mlir/lists/core-tier.tsv`, 9,343) read and judged whole by `asm/verify-failure` (the registrations' `:verify` and
+  `:verify-regions` in IR/Verifier.cpp's order, the section's forms bound) against its `expected-error` texts: `match`, `other`
+  (a failure none of them contains), `none`, and for a section that expects no error `false` (a false positive: exit 1) or
+  `valid-ok`, per dialect (the expected error's op's dialect; a valid section under each dialect it holds). About 50 s, peak
+  1.4 GB.
+- Their negative controls, `test/mlir/controls-verifiers.edn`: the census without one op's port must differ from the record
+  (2); a section judged by the scan's own judge with a verifier that fails everything must be `false`, with every
+  registration's verifiers taken away `none`, with its expected texts replaced `other`, and as it is `match` or `ok` (6).
+- `bin/repr-mlir verifier-cases FILE... [--load FILE]`: a group's cases and controls, `test/mlir/ops-e1e/GROUP.edn` (`ops-test`
+  runs every such file): each case a whole section judged by `asm/verify-failure` (nil or a message containing the expected
+  text); the controls `:verify` (a case judged against another's expectation) and `:mute-verify` (a case judged with the op's
+  port taken away: ODS's checks alone), each of which must fail.
+- `arbace.repr.mlir.ops.verify-util` (`ops/verify_util.ae`): the section's context moved out of `omp-verify` (parents,
+  defining ops, users, block arguments, symbols, operand groups), `port!` (a registration's `:verify` composed after the one
+  there, `:verify-regions` likewise, ODS's checks first, an alias-written op skipped, `:verify-cpp` cited) and the shaped
+  types' queries.
+- `FunctionOpInterface`'s "type of entry block argument" message quotes its types as the pin's diagnostic prints them
+  (`Dialect/LLVMIR/func.mlir#6` was `other`, now `match`).
+
+**The census before E1e:** 160 ops, 7 ported (E1's `vector.transfer_read`, `transfer_write`, `outerproduct`, `mask` (part),
+`memref.dma_start`, `llvm.mlir.global` (part); M's `builtin.module`). By dialect (ported of total): affine 0/16, arith 0/10,
+bufferization 0/3, builtin 1/2, cf 0/1, complex 0/2, func 0/1, linalg 0/16, llvm 1/37, memref 1/19, scf 0/10, tensor 0/15,
+vector 4/28. The survey's 148 (§4, §14) counts the C++ definitions otherwise; the census counts ODS's flags (156 `hasVerifier`,
+10 `hasRegionVerifier`, 6 ops with both), DECISION 633-E1-17.
+
+**The scan before E1e** (13:09:30Z to 13:10:18Z, peak 1.41 GB): 74 match, 4 other, 2,095 none, 0 false over the core tier; of
+the core dialects: vector 37 match / 190 none, memref 13 / 132, tensor 0 / 76, linalg 0 / 191, affine 0 / 69, scf 0 / 68,
+arith 0 / 154, llvm 9 / 301 / 1 other, func 4 / 43 / 3 other, bufferization 0 / 25, cf 0 / 7, complex 0 / 4, builtin 0 / 3.
+Many `none` rows are ODS constraints (K's predicate table and M's verifier, not run by `asm/verify-failure`), parser errors
+and, for llvm, the LLVM IR translation's.
+
+**E1d's Left items** (`ops/omp_verify.ae`): `ComposableOpInterface::verifyImpl`'s two dominance checks of a combined op, over
+the region's blocks and their terminators' successors (`Block::isReachable` from the nested op's block's successors; dominance
+as "every path from the entry to an exit block passes the nested op's block"), and `TaskloopContextOp::verifyRegions`' bounds
+(`isValidBoundValue`: a value defined outside the region, else a regionless pure op with valid operands; `isPure` from the
+op's ODS traits, `ConditionallySpeculatable` with `AlwaysSpeculatableImplTrait` and `NoMemoryEffect` or
+`RecursiveMemoryEffects`; an op whose purity rests on its C++ (`getSpeculatability`, `getEffects`) taken as pure, so that no
+valid op fails, DECISION 633-E1-18). The omp sections' scan: 317 to 320 matched (`invalid-interface.mlir#5`, `#6`,
+`invalid.mlir#303`), the 382 valid sections still verify; `test/mlir/ops-e1e/omp.edn`: 8 cases (the three pinned sections,
+five valid or invalid edits of them), 5 controls.
+
+**The ports** (`9c6a19bbd`, then linalg's in the next commit): six groups, each ported by a sub-agent of E1 from the pin with the
+brief `.tmp/e1/e1e-brief.md` (not committed: the rules of the work, the API, the judge), reviewed and wired by E1
+(`arbace/repr/mlir/dialects.ae` requires them last, so that each port composes after the registration there). Every function
+cites its C++ (file and function) above it; every op's registration names it (`:verify-cpp`), read by the census.
+- `ops/verify_tm.ae` (tensor, memref): every op's `verify()`/`verifyRegions()`; OffsetSizeAndStrideOpInterface
+  (`verifyOffsetSizeAndStrideOp`), ReshapeOpsUtils (`verifyReshapeLikeTypes`, `isReassociationValid`), `isRankReducedType`,
+  `computeMemRefRankReductionMask`, the strided layouts' strides (`getStridesAndOffset` by a polynomial linearization of the
+  affine layout; a layout with floordiv, ceildiv or mod unknown: its checks skipped), IndexedAccessOpInterface, CastOpInterface's
+  `areCastCompatible`, `memref.global`'s Symbol visibility, `memref.copy`'s SameOperands traits; `memref.get_global`'s
+  `verifySymbolUses`. Skipped: `memref.transpose`'s canonical-type comparison (needs `simplifyAffineExpr` on semi-affine
+  expressions). Types in messages printed as MLIR uniques them (an identity layout, `offset: 0`, memory space 0 dropped).
+- `ops/verify_vector.ae` (vector): the 24 ops' `verify()`, `isBroadcastableTo`, `inferStridedSliceOpResultType` and the
+  integer-array helpers, contract's `verifyOutputShape` and dimension maps, the InferTypeOpInterface check of `vector.extract`
+  and `vector.shuffle` (after `verify()`), `vector.mask`'s rest (`getExpectedMaskType` for the seven maskable ops, the
+  passthru checks), `verifyLoadStoreMemRefLayout`. In E1's `ops/vector.ae`: the transfer ops' mask message quotes its types,
+  `verify-outerproduct` leaves the non-vector operand to ODS. Skipped: IndexingMapOpInterface's `verifyImpl` on contract (no
+  pinned expectation), DLTI sizes in `vector.bitcast` (the builtin defaults only), `StridedLayoutAttr::isIdentity`.
+- `ops/verify_aac.ae` (affine, arith, complex): affine's ops with `isValidDim`/`isValidSymbol` and their helpers
+  (`isTopLevelValue`, `getAffineScope`, `isDimOpValidSymbol`, `isMemRefSizeValidSymbol`; true, false or unknown, only a definite
+  false fails), `verifyMemoryOpIndexing`, `AffineForOp::verifyRegions`, `AffineParallelOp`'s reductions; arith's `verify()`s
+  (`verifyExtOp`, `verifyTruncateOp`, `ConstantOp`), CastOpInterface with each cast's `areCastCompatible`, and the traits
+  `SameOperandsAndResultShape`/`Type`, `SameTypeOperands`, `Elementwise` on every arith op; complex's two.
+- `ops/verify_scf.ae` (scf, cf, func, builtin, bufferization): scf's ten, RegionBranchOpInterface's
+  `verifyTypesAlongControlFlowEdges` (scf.for, while, if, execute_region, index_switch), LoopLikeOpInterface,
+  DestinationStyleOpInterface on forall, the structural traits of these ops (SingleBlock, SingleBlockImplicitTerminator,
+  NoRegionArguments, HasParent/ParentOneOf, also of scf.yield, scf.condition, func.return); `cf.switch`, BranchOpInterface's
+  `verifyBranchSuccessorOperands` (cf.br, cond_br, switch), cond_br's branch weights; `FuncOp::verifyRegions` with
+  Bufferization's region-argument attributes, `func.call`'s and `func.constant`'s `verifySymbolUses`;
+  `builtin.unrealized_conversion_cast`; bufferization's three. Not ported: BufferizationDialect::verifyOperationAttribute (a
+  dialect attribute on any op).
+- `ops/verify_llvm.ae` (llvm): the 37 ops' `verify()`/`verifyRegions()` and their helpers (`verifyAtomicMemOp`,
+  `verifyStructIndices`, `verifyCallOpVarCalleeType`, `verifyOperandBundles`, `verifyComdat`, `verifyBlockTags`,
+  `checkGlobalXtorData`, `verifyStructArrayConstant`, `verifyModuleFlagValue`), the symbol uses of call, invoke, addressof,
+  dso_local_equivalent, blockaddress, ifunc, global_ctors/dtors, the dialect hooks of `llvm.func`'s arguments and results
+  (LLVM's and NVVM's), the SymbolOpInterface parent check on llvm's symbol ops; E1's `verify-global` takes any 8-bit integer
+  element. Not ported: `verifyCallOpDebugInfo` (the forms keep no locations), AccessGroup/AliasAnalysis interfaces (ODS fails
+  first in the tests), `LLVMDialect::verifyOperationAttribute` (`llvm.data_layout`, needs `llvm::DataLayout::parse`).
+- `ops/verify_linalg.ae` (linalg): the 16 ops' `verify()` (matmul and batch variants' broadcast maps, contract, map, reduce,
+  transpose, broadcast, softmax, the winograd transforms, pack/unpack's common checker, index, yield) and, on the 91 ops with
+  `LinalgOp::Trait`, `verifyStructuredOpInterface` (with IndexingMapOpInterface and the YAML ops'
+  `verifyIndexingMapRequiredAttributes`), DestinationStyleOpInterface, the convolution, fill and contraction interfaces, in
+  ODS's trait order. The YAML ops' indexing maps, iterators, interfaces and index attributes from `mlir/linalg-named-maps.edn`,
+  generated from the pinned YAML (`bin/repr-mlir linalg-named gen-maps|check-maps`, `test/mlir/linalg_maps.ae`, through
+  `arbace.mlir.linalg-yaml`'s reader; DECISION 633-E1-23). Not ported: the contraction interface's `isContractionBody` (no
+  pinned expectation; it asks MemoryEffectOpInterface).
+
+**The census after** (`test/mlir/verifier-census.edn`, recorded): 160 of 160 ported, by E1 5 (the earlier ports of the vector transfer ops, `outerproduct`, `mask` and
+`memref.dma_start`, completed or fixed by E1e where noted), E1e 154, M 1. Every
+dialect complete: affine 16, arith 10, bufferization 3, builtin 2, cf 1, complex 2, func 1, linalg 16, llvm 37, memref 19, scf
+10, tensor 15, vector 28.
+
+**The scan after** (14:02:56Z to 14:04:15Z, 79 s, peak 1.55 GB): 1,024 match, 18 other, 1,131 none, **0 false**; its 6
+controls as they must be. Per dialect (match / other / none / false; valid sections that verify):
+
+| dialect | before | after | valid |
+|---|---|---|---|
+| affine | 0 / 0 / 69 / 0 | 58 / 0 / 11 / 0 | 782 |
+| arith | 0 / 0 / 154 / 0 | 72 / 0 / 89 / 0 | 3,139 |
+| bufferization | 0 / 0 / 25 / 0 | 12 / 0 / 13 / 0 | 155 |
+| builtin | 0 / 0 / 3 / 0 | 1 / 0 / 2 / 0 | 1,027 |
+| cf | 0 / 0 / 7 / 0 | 4 / 0 / 3 / 0 | 108 |
+| complex | 0 / 0 / 4 / 0 | 4 / 0 / 0 / 0 | 14 |
+| func | 4 / 3 / 43 / 0 | 16 / 3 / 39 / 0 | 5,416 |
+| linalg | 0 / 0 / 191 / 0 | 187 / 7 / 32 / 0 | 1,555 |
+| llvm | 9 / 1 / 301 / 0 | 243 / 4 / 68 / 0 | 1,087 |
+| memref | 13 / 0 / 132 / 0 | 114 / 2 / 29 / 0 | 1,097 |
+| scf | 0 / 0 / 68 / 0 | 50 / 2 / 17 / 0 | 737 |
+| tensor | 0 / 0 / 76 / 0 | 67 / 0 / 9 / 0 | 1,272 |
+| vector | 37 / 0 / 190 / 0 | 168 / 0 / 59 / 0 | 1,085 |
+| all | 74 / 4 / 2,095 / 0 | 1,024 / 18 / 1,131 / 0 | |
+
+The 18 other, each a check MLIR emits first that is not a hand verifier (ODS's, K's table and M's verifier, or the core
+verifier's): `Dialect/LLVMIR/invalid.mlir#39`, `#96`, `#98` (operand and type constraints), `Target/LLVMIR/arm-sme-invalid.mlir#2`
+(arm_sme's PredOpTrait), `Dialect/MemRef/invalid.mlir#105` (IntPositive), `#124` (TypesMatchWith), `Dialect/SCF/invalid.mlir#28`
+(Verifier.cpp's "empty block: expect at least a terminator"), `#44` (SizedRegion), `IR/invalid-func-op.mlir#4`, `#5` (the
+Symbol interface's parent check, M's), `IR/invalid.mlir#20` (a parser error, redefinition), `Dialect/Linalg/invalid.mlir#32`,
+`#38`, `#71`, `named-ops.mlir#6`, `#7` (ODS constraints), `named-ops.mlir#5` (property conversion at parse time),
+`named-ops-fail.mlir#42` (arith.select's AllTypesMatch). The none rows left: ODS's constraints and traits, parser errors,
+Verifier.cpp's structural errors, LLVM IR translation's and passes' errors; the groups' scans list them by section
+(`.tmp/e1/*/scan*.txt`).
+
+**The cases** (`test/mlir/ops-e1e/`; `bin/repr-mlir verifier-cases test/mlir/ops-e1e/*.edn`, 924 checks, 0 failing; also run
+by `ops-test`, 1,214 checks, 0 failing): tm 245 cases (170 error, 75 valid), 43 controls (4 `:verify`, 39 `:mute-verify`);
+vector 119 (94, 25), 30 (4, 26); aac 98 (71, 27), 17 (5, 12); scf 89 (78, 11), 28 (6, 22); llvm 125 (118, 7), 13 (4, 9); linalg
+95 (88, 7), 9 (3, 6); omp 8 (4, 4), 5 (3, 2). The cases are the pinned sections (each label or comment names its file and
+section) but for 36 written ones, each for a check no pinned test reaches or a valid variant (tm 8, llvm 3, linalg 20, omp 5:
+edits of the pinned sections named in their labels).
+
+**The other checks at E1e's head:**
+- `bin/repr-mlir roundtrip core-tier samples` (13:53:30Z to 13:55:35Z, peak 2.30 GB): exits 0; core tier 8,834 pass of 9,343
+  (8,825 at `d7173be60`), 0 unclassed; 9 recorded non-passes pass now (sections whose expected error the verifiers now give:
+  `Dialect/Affine/invalid.mlir#26`, `#36`, `#37`, `Dialect/Func/invalid.mlir#4`, `Dialect/Linalg/invalid.mlir#18`, `#66`, `#182`,
+  `Dialect/SCF/invalid.mlir#45`, `#56`), for the coordinator's re-record.
+- `bin/repr-mlir print-check` (13:55:52Z, 59 s, peak 1.74 GB): 134 of 184, the same rows as at `d7173be60`; its 4 unclassified
+  rows are P2's.
+- `bin/repr-mlir bytecode check runs samples bytecode-tests core-tier` (13:57:03Z to 13:59:15Z, peak 2.49 GB): every count and
+  every failure line as at E1e's start (runs 55 of 84, samples 15 of 16, bytecode-tests 68 of 69, core tier 6,580 of 6,588);
+  its exit 1 is the record's (31 passing rows not in `test/mlir/bytecode-results.edn`, last recorded at L3, and SMT's 3 rows).
+- `bin/repr-mlir verify-ods check` (13:59:22Z, 77 s, peak 1.68 GB): 0 false positives, the controls failing as they must; the
+  results differ from `test/mlir/verify-ods-results.edn` (recorded at `6d621e8ff`) by two sections of B2 read now (unread 12 to
+  10, clean 711 to 713), reading not verifying (likely E1d's `test.oilist_custom` and `DummyRegionRef` syntax, merged after the
+  record); K's file, not re-recorded.
+- omp's and gpu's section scans (E1d's): omp 320 matched, 382 valid verify; gpu 11 and 396, as at E1d's end.
+
+**DECISION 633-E1-17 (the census's count).** The census counts the core tier's ops whose ODS record sets `hasVerifier` or
+`hasRegionVerifier` (`mlir/ods.edn`'s flags: 156 and 10, 6 ops with both: 160). The survey's 148 (§4, §14) counted otherwise
+(its rule is not recorded); the C++ definitions at the pin agree with the flags (`grep '^LogicalResult .*::verify\(Regions\)\?()'`
+over the core dialects' `IR/*.cpp`). The census is the command's, recorded, so the count is reproducible.
+
+**DECISION 633-E1-18 (purity and effects from ODS traits).** `isPure` (TaskloopContextOp's bounds, affine's `isValidSymbol`) and
+`isMemoryEffectFree` (`memref.generic_atomic_rmw`) are read from the op's ODS traits: `ConditionallySpeculatable` with
+`AlwaysSpeculatableImplTrait` (or `RecursivelySpeculatableImplTrait`) and `NoMemoryEffect` (or `RecursiveMemoryEffects`) pure,
+no `ConditionallySpeculatable` or no memory-effect trait impure. An op whose answer rests on its C++ (`getSpeculatability`,
+`getEffects`) is unknown, and an unknown never fails an op (taken as pure; in affine's three-valued rules it ends the check).
+llvm's global initializers ask `hasNoEffect`, where an op with C++ effects counts as having them, as the C++ answers for the
+ops of the pinned tests (0 false in the scan). Alternative considered: a table of each op's C++ effects (no source to derive it
+from mechanically).
+
+**DECISION 633-E1-19 (ops written through aliases, extending 633-E1-9).** A port of an op that writes a type or attribute
+through an alias (`!name`, `#name`) runs on the op's copy with the section's alias definitions applied (verify-util's
+`with-aliases-resolved`, through `port!`'s guard and `c/with-ods-verify`, `c/run-resolved`), when `asm/*verify-forms*` holds
+the section; without it the port is skipped as before. The copy keeps every form that holds no alias identical, and the
+context's questions translate copies and forms (`form-of`, `copy-of`), so a port sees the resolved op among its resolved
+neighbours. It moved 11 vector.contract, 7 affine, 4 memref sections from none to match (and one affine false positive found
+and fixed on the way, aac's own index now keyed by `form-of`), with 0 false. Alternative considered: passing the aliases to
+`:verify` as an argument (a change to D's registration API).
+
+**DECISION 633-E1-20 (symbol uses after the ops).** `asm/verify-failure` (D's, additive, board 13:49Z) runs a registration's
+`:verify-symbol-uses` after every op of the section, in pre-order: SymbolUserOpInterface's `verifySymbolUses`, which MLIR's
+SymbolTable trait runs in its region verification, after the table's ops (`detail::verifySymbolTable`). A nested symbol
+table's uses are run with the module's, not at the nested table's exit: the order differs only when a section fails twice.
+Found by E1d's omp cases (`llvm.call @foo` inside a wrapper that fails first in MLIR).
+
+**DECISION 633-E1-21 (a port is silent where ODS fails first).** Where the ported C++ relies on an ODS invariant that MLIR
+checks before `verify()` (an operand's type constraint, AllTypesMatch, a PredOpTrait, a region's size), the port evaluates that
+condition and returns nil when it fails, without ODS's message (K's predicate table and M's verifier own it): the scan's
+`other` rows stay the ones where ODS's own message is expected and not yet given by `asm/verify-failure`.
+
+**DECISION 633-E1-22 (interface and trait verifiers in the groups).** The groups port the interface and trait verifiers the
+pinned tests expect next to their ops' (OffsetSizeAndStride, RegionBranch, BranchOp, LoopLike, DestinationStyle, CastOp,
+IndexedAccess, the LinalgStructured family; and SymbolOpInterface's parent and visibility checks, HasParent/ParentOneOf,
+SingleBlock(ImplicitTerminator), NoRegionArguments, SameOperandsAndResultType/Shape, SameTypeOperands, Elementwise,
+SameOperandsElementType/Shape on the groups' ops), in ODS's trait order. The last list overlaps M's `arbace.mlir.verify`
+(same messages; under M's verifier its own run first). Alternative considered: leaving them to M (the scan could not judge
+the ops' own verifiers behind them).
+
+**DECISION 633-E1-23 (Linalg's YAML maps as a generated table).** The YAML named ops' indexing maps, iterator types,
+interfaces and index attributes are a table of their own, `mlir/linalg-named-maps.edn`, generated from the pinned YAML through
+`arbace.mlir.linalg-yaml`'s reader, each map read by repr/mlir (`bin/repr-mlir linalg-named gen-maps|check-maps`, with its
+negative control), beside E2's `mlir/linalg-named-ops.edn`. Alternative considered: extending E2's table (E2's generator and
+file).
+
+**DECISION 633-E1-24 (the scan's expectations).** A section that expects its failure through FileCheck (`not mlir-opt ...`,
+`Dialect/Linalg/named-ops-fail.mlir`) and has no `expected-error` is judged against its `CHECK` texts; an `expected-error-re` is
+a pattern (its `{{...}}` parts regular expressions, ExpectedDiag's rule; one that is no valid pattern, the regex test's own
+error cases, its text).
+
+**Left.** The scan's 18 other and the none rows are ODS's, the core verifier's, parsers' and passes' (above); the ports'
+skipped checks are listed per group above (strided layouts with floordiv/ceildiv/mod, `memref.transpose`'s canonical type,
+DLTI sizes, `StridedLayoutAttr::isIdentity`, IndexingMapOpInterface on contract, `isContractionBody`, `verifyCallOpDebugInfo`,
+`llvm.data_layout`, BufferizationDialect's operation attribute). M2's diag check is the judge of record: it needs to call the
+three phases with the section's forms bound (board, 13:13Z and 13:49Z).
+
 ## 23.1.7 against the pin
 
 None found. The VM's LLVM 23.1.7 (`/usr/lib/llvm23`) has no MLIR (no `mlir-opt`, no headers, no library), so no oracle run was
@@ -401,4 +617,5 @@ possible; every port was read from the pinned 23.1.5 sources alone (`.tmp/mlir/s
 written from memory was corrected to the pin: `MaskOp::print` prints the block's front op whenever the block has one (not
 `getMaskableOp`'s, which needs two). E1b the same: none found, every port read from the pinned sources; the messages of its error cases are
 the pinned tests' `expected-error` texts. E1d the same: every verifier read from the pin; the cases' messages are the
-pinned tests' `expected-error` texts, or, where the pin has no invalid test (DECISION 633-E1-16), the C++'s `emitOpError` text.
+pinned tests' `expected-error` texts, or, where the pin has no invalid test (DECISION 633-E1-16), the C++'s `emitOpError` text. E1e
+the same: every verifier read from the pin by E1 and its six sub-agents; no case's message comes from 23.1.7.
