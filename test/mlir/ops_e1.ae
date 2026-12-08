@@ -11,7 +11,8 @@
             [arbace.repr.mlir.full :as full]
             [arbace.repr.mlir.dialects]))
 
-;; [label TEXT expected-forms-or-nil needs]: needs :engine (the declarative format engine), :llvm-types (F's LLVM forms)
+;; [label TEXT expected-forms-or-nil needs]: needs :engine (the declarative format engine), :llvm-types (F's LLVM forms),
+;; :inline-affine-map (D's parse-affine-map reading the bare map of AsmParser::parseAffineMap, asked 2026-12-08T08:59:10Z)
 (def section-cases
   [["func.func external, private" "func.func private @ext(i32, f32) -> i64\n"
     '[(op [] func.func [] :props {:function_type (fn [i32 f32] [i64]) :sym_name "ext" :sym_visibility "private"}
@@ -36,7 +37,7 @@
    ["memref.prefetch" "func.func @p(%m: memref<4x8xf32>, %i: index) {\n  memref.prefetch %m[%i, %i], read, locality<3>, data : memref<4x8xf32>\n  \"func.return\"() : () -> ()\n}\n"
     nil nil]
    ["memref.transpose" "func.func @t(%m: memref<4x8xf32>) {\n  %0 = memref.transpose %m (d0, d1) -> (d1, d0) : memref<4x8xf32> to memref<8x4xf32, strided<[1, 8]>>\n  \"func.return\"() : () -> ()\n}\n"
-    nil nil]
+    nil :inline-affine-map]
    ["memref.dma_start" "func.func @d(%a: memref<16xf32>, %b: memref<16xf32, 1>, %t: memref<1xi32>, %i: index) {\n  memref.dma_start %a[%i], %b[%i], %i, %t[%i] : memref<16xf32>, memref<16xf32, 1>, memref<1xi32>\n  \"func.return\"() : () -> ()\n}\n"
     nil nil]
    ["memref.dma_start strided" "func.func @d(%a: memref<16xf32>, %b: memref<16xf32, 1>, %t: memref<1xi32>, %i: index) {\n  memref.dma_start %a[%i], %b[%i], %i, %t[%i], %i, %i : memref<16xf32>, memref<16xf32, 1>, memref<1xi32>\n  \"func.return\"() : () -> ()\n}\n"
@@ -58,12 +59,12 @@
     nil nil]
    ["bufferization.alloc_tensor" "func.func @b(%n: index, %t: tensor<?xf32>) {\n  %0 = bufferization.alloc_tensor(%n) : tensor<?xf32>\n  %1 = bufferization.alloc_tensor() copy(%t) : tensor<?xf32>\n  \"func.return\"() : () -> ()\n}\n"
     nil nil]
-   ["llvm.func" "llvm.func @h(%a: i32) -> i32 {\n  \"llvm.return\"(%a) : (i32) -> ()\n}\n" nil :llvm-types]
-   ["llvm.func external, linkage, variadic" "llvm.func internal @v(i32, ...) -> i64\n" nil :llvm-types]
-   ["llvm.mlir.global string" "llvm.mlir.global internal constant @s(\"abc\")\n" nil :llvm-types]
+   ["llvm.func" "llvm.func @h(%a: i32) -> i32 {\n  \"llvm.return\"(%a) : (i32) -> ()\n}\n" nil nil]
+   ["llvm.func external, linkage, variadic" "llvm.func internal @v(i32, ...) -> i64\n" nil nil]
+   ["llvm.mlir.global string" "llvm.mlir.global internal constant @s(\"abc\")\n" nil nil]
    ["llvm.icmp" "func.func @c(%a: i32, %b: i32) {\n  %0 = llvm.icmp \"slt\" %a, %b : i32\n  \"func.return\"() : () -> ()\n}\n" nil nil]
-   ["llvm.call direct" "func.func @c(%a: i32) {\n  %0 = llvm.call @f(%a) : (i32) -> i32\n  \"func.return\"() : () -> ()\n}\n" nil :llvm-types]
-   ["llvm.alloca" "func.func @c(%n: i64) {\n  %0 = llvm.alloca %n x i32 : (i64) -> !llvm.ptr\n  \"func.return\"() : () -> ()\n}\n" nil :llvm-types]])
+   ["llvm.call direct" "func.func @c(%a: i32) {\n  %0 = llvm.call @f(%a) : (i32) -> i32\n  \"func.return\"() : () -> ()\n}\n" nil nil]
+   ["llvm.alloca" "func.func @c(%n: i64) {\n  %0 = llvm.alloca %n x i32 : (i64) -> !llvm.ptr\n  \"func.return\"() : () -> ()\n}\n" nil nil]])
 
 ;; [label TEXT message]: the parsers' own diagnostics, MLIR's words
 (def error-cases
@@ -83,11 +84,45 @@
    ["vector.outerproduct operands" "%0 = vector.outerproduct %a : vector<4xf32>, vector<8xf32>\n" "expected at least 2 operands"]
    ["llvm.icmp predicate" "%0 = llvm.icmp \"foo\" %a, %b : i32\n" "'foo' is an incorrect value of the 'predicate' attribute"]])
 
+;; [label TEXT op-name message-or-nil]: a registration's :verify (the C++ verify() ported) on the section's first op of that
+;; name: nil when it verifies, else the message MLIR's -verify-diagnostics tests expect (contained)
+(def verify-cases
+  [["verify: dma_start valid" "func.func @d(%a: memref<16xf32>, %b: memref<16xf32>, %t: memref<1xi32>, %i: index) {\n  memref.dma_start %a[%i], %b[%i], %i, %t[%i] : memref<16xf32>, memref<16xf32>, memref<1xi32>\n  \"func.return\"() : () -> ()\n}\n"
+    "memref.dma_start" nil]
+   ["verify: dma_start operands" "func.func @d() {\n  \"memref.dma_start\"() : () -> ()\n  \"func.return\"() : () -> ()\n}\n"
+    "memref.dma_start" "expected at least 4 operands"]
+   ["verify: dma_start num elements" "func.func @d(%s: memref<2x2xf32>, %i: index, %d: memref<2xf32,1>, %t: memref<i32,2>, %f: f32) {\n  \"memref.dma_start\"(%s, %i, %i, %d, %i, %f, %t) : (memref<2x2xf32>, index, index, memref<2xf32,1>, index, f32, memref<i32,2>) -> ()\n  \"func.return\"() : () -> ()\n}\n"
+    "memref.dma_start" "expected num elements to be of index type"]
+   ["verify: outerproduct valid" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>) {\n  %0 = vector.outerproduct %a, %b : vector<4xf32>, vector<8xf32>\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.outerproduct" nil]
+   ["verify: outerproduct result rank" "func.func @o(%a: vector<4xf32>, %b: vector<8xf32>) {\n  %1 = \"vector.outerproduct\" (%a, %b) <{kind = #vector.kind<add>}> : (vector<4xf32>, vector<8xf32>) -> (vector<8xf32>)\n  \"func.return\"() : () -> ()\n}\n"
+    "vector.outerproduct" "expected 2-d vector result"]
+   ["verify: func arg_attrs count" "func.func private @f() attributes { arg_attrs = [{}] }\n"
+    "func.func" "expects argument attribute array to have the same number of elements as the number of function arguments, got 1, but expected 0"]
+   ["verify: func entry block" "func.func @f(%a: i32) {\n  \"func.return\"() : () -> ()\n}\n" "func.func" nil]
+   ["verify: global string length" "llvm.mlir.global internal constant @s(\"foobar\") : !llvm.array<42 x i8>\n"
+    "llvm.mlir.global" "requires an i8 array type of the length equal to that of the string attribute"]
+   ["verify: global string" "llvm.mlir.global internal constant @s(\"foo\\00\")\n" "llvm.mlir.global" nil]])
+
+(defn- first-op-named [forms nm]
+  (first (filter #(= nm (asm/op-name %))
+                 ((fn walk [xs] (mapcat (fn [x] (when (and (seq? x) (= 'op (first x)))
+                                                  (cons x (walk (for [r (asm/op-regions x) blk (rest r) o (drop 3 blk)] o)))))
+                                        xs))
+                  forms))))
+
+(defn- verify-of [text nm]
+  (let [r (m/read-section text) op (first-op-named (:forms r) nm)
+        v (:verify (.get ^java.util.Map asm/op-registry nm))]
+    (if (and op v) (v op) [:no-op-or-verifier (pr-str (or (:error r) (:custom r)))])))
+
 (defn- loaded? [need]
   (case need
     nil true
     :engine (some? (ns-resolve 'arbace.repr.mlir.format 'parse-op))
-    :llvm-types (some? (find-ns 'arbace.repr.mlir.attrs.llvm))))
+    :llvm-types (some? (find-ns 'arbace.repr.mlir.attrs.llvm))
+    :inline-affine-map (let [r (m/read-section "func.func @t(%m: memref<4xf32>) {\n  %0 = memref.transpose %m (d0) -> (d0) : memref<4xf32> to memref<4xf32>\n  \"func.return\"() : () -> ()\n}\n")]
+                         (not (and (:error r) (.contains ^String (:msg (:error r)) "expected non-function type"))))))
 
 (defn- control-run
   "A negative control (test/mlir/controls-ops-e1.edn): {:id :mode :subject :reference}, by the cases' labels. Mode :forms:
@@ -95,7 +130,8 @@
   against the subject's bytes; :error: the subject's error case's text judged against the reference's message. Returns
   :differs or :same."
   [{:keys [mode subject reference] :as c}]
-  (let [case-of (fn [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))))
+  (let [case-of (fn [l] (or (first (filter #(= l (first %)) section-cases)) (first (filter #(= l (first %)) error-cases))
+                            (first (filter #(= l (first %)) verify-cases))))
         [_ st] (case-of subject) [_ rt rmsg] (case-of reference)]
     (case mode
       :forms (if (= (:forms (m/read-section st)) (:forms (m/read-section rt))) :same :differs)
@@ -103,6 +139,8 @@
               (if (= st (try (full/print-full (:forms rs) (:layer rr)) (catch Exception e (.getMessage e)))) :same :differs))
       :error (let [r (m/read-section st)]
                (if (and (:error r) (.contains ^String (:msg (:error r)) ^String rmsg)) :same :differs))
+      :verify (let [[_ st nm] (case-of subject) [_ _ _ rmsg] (case-of reference) v (verify-of st nm)]
+                (if (if rmsg (and (string? v) (.contains ^String v ^String rmsg)) (nil? v)) :same :differs))
       :mute-printer (let [^java.util.Map reg asm/op-registry
                           nm (:op c)
                           orig (.get reg nm)]
@@ -123,6 +161,9 @@
               v (try (m/check-section text) (catch Exception e [:threw (.getMessage e)]))]
           (when want (ok (str "forms: " label) (= want (:forms r)) (str "got " (pr-str (or (:forms r) r)))))
           (ok (str "judges: " label) (= :pass (first v)) (pr-str v)))))
+    (doseq [[label text nm msg] verify-cases]
+      (let [v (try (verify-of text nm) (catch Exception e [:threw (.getMessage e)]))]
+        (ok label (if msg (and (string? v) (.contains ^String v ^String msg)) (nil? v)) (pr-str v))))
     (doseq [[label text msg] error-cases]
       (let [r (m/read-section text)]
         (ok (str "error: " label) (and (:error r) (.contains ^String (:msg (:error r)) ^String msg)) (pr-str r))))

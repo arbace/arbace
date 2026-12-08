@@ -224,3 +224,45 @@
       (when-not (c/region-empty? body)
         (asm/print-string q " ")
         (asm/print-region q body false true false)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verifier (FunctionOpInterface's trait)
+
+(defn- verify-attr-dicts
+  ;; the half of function_interface_impl::verifyTrait over one attribute array (arguments or results)
+  [op all n ^String what ^String plural]
+  (when (some? all)
+    (cond
+      (not= (count all) n)
+      (c/op-error op (str "expects " what " attribute array to have the same number of elements as the number of function "
+                          plural ", got " (count all) ", but expected " n))
+      :else
+      (some (fn [a]
+              (cond
+                (not (map? a))
+                (c/op-error op (str "expects " what " attribute dictionary to be a DictionaryAttr, but got `" (c/attribute-text a) "`"))
+                ;; dialect->verifyRegionArgAttribute / verifyRegionResultAttribute: the dialects' checks, not ported
+                (some #(not (.contains ^String (c/attr-name %) ".")) (keys a))
+                (c/op-error op (str plural " may only have dialect attributes"))))
+            all))))
+
+(defn verify-function-trait
+  ;; mlir/include/mlir/Interfaces/FunctionInterfaces.h: function_interface_impl::verifyTrait, with
+  ;; FunctionInterfaces.td's default verifyBody (verifyType's default succeeds)
+  "nil when the function op verifies, else the first message; `arg-types` and `result-types` the op's
+  getArgumentTypes/getResultTypes."
+  [op arg-types result-types]
+  (or (verify-attr-dicts op (c/get-attr op "arg_attrs") (count arg-types) "argument" "arguments")
+      (verify-attr-dicts op (c/get-attr op "res_attrs") (count result-types) "result" "results")
+      (when (not= 1 (count (asm/op-regions op))) (c/op-error op "expects one region"))
+      ;; verifyBody: an external function (no block) has nothing to check
+      (let [r (first (asm/op-regions op))]
+        (when-not (c/region-empty? r)
+          (let [args (c/entry-block-args r)]
+            (if (not= (count args) (count arg-types))
+              (c/op-error op (str "entry block must have " (count arg-types) " arguments to match function signature"))
+              (some (fn [[i [_ t] ft]]
+                      (when (not= t ft)
+                        (c/op-error op (str "type of entry block argument #" i "(" (c/type-text t) ") must match the type of "
+                                            "the corresponding argument in function signature(" (c/type-text ft) ")"))))
+                    (map vector (range) args arg-types))))))))

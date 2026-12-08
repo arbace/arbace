@@ -188,7 +188,8 @@
   [p state]
   (let [loc (c/current-location p)
         dict-loc (c/current-location p)
-        dict-attr (asm/parse-attribute p)
+        ;; parseAttribute(DictionaryAttr&): an alias stands for its value
+        dict-attr (c/resolve-attr-alias p (asm/parse-attribute p))
         _ (when-not (map? dict-attr) (c/emit-error! p dict-loc "invalid kind of attribute specified"))
         lhs-info (asm/parse-operand p)
         _ (asm/parse-comma p)
@@ -207,7 +208,8 @@
     (let [all (into attrs (c/sorted-pairs dict-attr))
           ;; Convert array of string into an array of IteratyType enums.
           iter (c/pairs-get all "iterator_types")]
-      (when-not (vector? iter) (c/emit-error! p loc "expected iterator_types array attribute"))
+      ;; `<< getIteratorTypesAttrName(...)`: a StringAttr, printed quoted
+      (when-not (vector? iter) (c/emit-error! p loc "expected \"iterator_types\" array attribute"))
       (let [converted (mapv (fn [s]
                               (when-not (and (string? s) (contains? iterator-types s))
                                 (c/emit-error! p loc (str "unexpected iterator_type (" s ")")))
@@ -355,8 +357,44 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the registrations
 
+(defn- supported-combining-kind?
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: isSupportedCombiningKind
+  [^String kind elt]
+  (let [int-or-index (or (= 'index elt) (some? (c/int-type-width elt)))
+        ;; FloatType: the builtin float types (bf16, tf32, f16 ... f128 and the f8/f6/f4 formats)
+        float (and (symbol? elt) (some? (re-matches #"bf16|tf32|f16|f32|f64|f80|f128|f[468]E[0-9A-Za-z]+" (name elt))))]
+    (case kind
+      ("add" "mul") (or int-or-index float)
+      ("minui" "minsi" "maxui" "maxsi" "and" "or" "xor") int-or-index
+      ("minnumf" "maxnumf" "minimumf" "maximumf") float
+      false)))
+
+(defn- verify-outerproduct
+  ;; mlir/lib/Dialect/Vector/IR/VectorOps.cpp: OuterProductOp::verify (the ODS invariants before it: lhs and the result
+  ;; vectors, VectorOps.td's AnyVectorOfNonZeroRank, said as such)
+  [op]
+  (let [[t-lhs t-rhs t-acc] (asm/op-operand-types op)
+        v-res (first (asm/op-result-types op))
+        dim0 (fn [t] (first (c/shape t)))
+        scalable? (fn [t] (boolean (some true? (c/scalable-dims t))))]
+    (cond
+      (not (and (c/vector-type? t-lhs) (c/vector-type? v-res))) (c/op-error op "(ODS) operand #0 and the result must be vectors")
+      (not= 1 (c/rank t-lhs)) (c/op-error op "expected 1-d vector for operand #1")
+      (and (c/vector-type? t-rhs) (not= 1 (c/rank t-rhs))) (c/op-error op "expected 1-d vector for operand #2")
+      (and (c/vector-type? t-rhs) (not= 2 (c/rank v-res))) (c/op-error op "expected 2-d vector result")
+      (and (c/vector-type? t-rhs) (not= (dim0 t-lhs) (dim0 v-res))) (c/op-error op "expected #1 operand dim to match result dim #1")
+      (and (c/vector-type? t-rhs) (not= (dim0 t-rhs) (second (c/shape v-res)))) (c/op-error op "expected #2 operand dim to match result dim #2")
+      (and (c/vector-type? t-rhs) (scalable? t-lhs) (not (scalable? t-rhs)))
+      (c/op-error op "expected either both or only #2 operand dim to be scalable")
+      (and (not (c/vector-type? t-rhs)) (not= 1 (c/rank v-res))) (c/op-error op "expected 1-d vector result")
+      (and (not (c/vector-type? t-rhs)) (not= (dim0 t-lhs) (dim0 v-res))) (c/op-error op "expected #1 operand dim to match result dim #1")
+      (and (some? t-acc) (not= t-acc v-res)) (c/op-error op "expected operand #3 of same type as result type")
+      (nil? (c/get-attr op "kind")) (c/op-error op "expected 'kind' attribute of type CombiningKind (e.g. 'vector.kind<add>')")
+      (not (supported-combining-kind? (c/enum-keyword (c/get-attr op "kind")) (c/element-type v-res)))
+      (c/op-error op "unsupported outerproduct type"))))
+
 (asm/register-op! "vector.transfer_read" {:parse parse-transfer-read :print print-transfer-read})
 (asm/register-op! "vector.transfer_write" {:parse parse-transfer-write :print print-transfer-write})
 (asm/register-op! "vector.contract" {:parse parse-contract :print print-contract})
-(asm/register-op! "vector.outerproduct" {:parse parse-outerproduct :print print-outerproduct})
+(asm/register-op! "vector.outerproduct" {:parse parse-outerproduct :print print-outerproduct :verify verify-outerproduct})
 (asm/register-op! "vector.mask" {:parse parse-mask :print print-mask})

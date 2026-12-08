@@ -9,6 +9,7 @@
   registration (track F's forms, or the opaque ones); their parts are read back through F's accessors when loaded
   (arbace.repr.mlir.attrs.llvm), else from the text. Loading it registers the operations."
   (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.ops.common :as c]
             [arbace.repr.mlir.ops.function :as f]
             [arbace.string :as str]))
@@ -73,40 +74,134 @@
 
 (defn void-type? [t] (= "void" (llvm-type-kind t)))
 
-(defn- needs-f [what]
-  (throw (ex-info (str "repr/mlir: " what " needs the LLVM dialect's type forms (track F's arbace.repr.mlir.attrs.llvm)")
-                  {:mlir/needs :llvm-types})))
+;; Without track F's accessors, an LLVM type's parts are read from its canonical text (LLVMTypeSyntax.cpp's pretty syntax:
+;; `!llvm.func<RET (PARAMS)>`, `!llvm.struct<["name", ][packed ](BODY)>`, `!llvm.array<N x T>`), each part parsed by the
+;; registry as the generic text reads it (an LLVM type's keyword given back its `!llvm.` prefix, LLVMTypeSyntax.cpp's
+;; dispatchParse), in `p`'s context when given (its aliases), else in an empty one.
+
+(def ^:private llvm-type-keywords
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp: dispatchParse's keywords
+  #{"void" "ppc_fp128" "label" "metadata" "func" "ptr" "array" "byte" "struct" "target" "x86_amx"})
+
+(defn- string-end
+  "The index after the string literal whose characters start at `i` (past its closing quote; the text's end when none)."
+  ^long [^String s ^long i]
+  (let [n (.length s)]
+    (loop [j i] (cond (>= j n) j (= \\ (.charAt s j)) (recur (+ j 2)) (= \" (.charAt s j)) (inc j) :else (recur (inc j))))))
+
+(defn- split-top
+  "`s` split at its top-level commas (brackets <>, (), [], {} and string literals nest; `->` is no bracket), trimmed; []
+  for blank text."
+  [^String s]
+  (let [n (.length s) out (java.util.ArrayList.)]
+    (loop [i 0 depth 0 from 0]
+      (if (>= i n)
+        (do (.add out (.trim (subs s from))) (if (and (= 1 (.size out)) (= "" (.get out 0))) [] (vec out)))
+        (let [ch (.charAt s i)]
+          (cond
+            (= ch \") (recur (string-end s (inc i))
+                             depth from)
+            (and (= ch \-) (< (inc i) n) (= \> (.charAt s (inc i)))) (recur (+ i 2) depth from)
+            (contains? #{\< \( \[ \{} ch) (recur (inc i) (inc depth) from)
+            (contains? #{\> \) \] \}} ch) (recur (inc i) (dec depth) from)
+            (and (= ch \,) (zero? depth)) (do (.add out (.trim (subs s from i))) (recur (inc i) depth (inc i)))
+            :else (recur (inc i) depth from)))))))
+
+(defn- last-top-group
+  "[start end] of the last top-level parenthesized group of `s` (the indices of its `(` and its `)`), nil when none."
+  [^String s]
+  (let [n (.length s)]
+    (loop [i 0 depth 0 open -1 found nil]
+      (if (>= i n)
+        found
+        (let [ch (.charAt s i)]
+          (cond
+            (= ch \") (recur (string-end s (inc i))
+                             depth open found)
+            (and (= ch \-) (< (inc i) n) (= \> (.charAt s (inc i)))) (recur (+ i 2) depth open found)
+            (contains? #{\< \( \[ \{} ch) (recur (inc i) (inc depth) (if (and (zero? depth) (= ch \()) i open) found)
+            (contains? #{\> \) \] \}} ch) (recur (inc i) (dec depth) open (if (and (= 1 depth) (= ch \))) [open i] found))
+            :else (recur (inc i) depth open found)))))))
+
+(defn- text-context [p] (or p (l/state "")))
+
+(defn- pretty-type
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp: dispatchParse (parsePrettyLLVMType): an LLVM type's keyword without its
+  ;; prefix, any other type in full
+  [p ^String s]
+  (let [kw (re-find #"^[a-z_0-9]+" s)]
+    (c/parse-type-text (text-context p) (if (contains? llvm-type-keywords kw) (str "!llvm." s) s))))
+
+(defn- llvm-body
+  "The text between `!llvm.KIND<` and the last `>` of the type's text, nil when the type is not an LLVM `KIND` with a body."
+  [t ^String kind]
+  (let [s (c/type-text t) pre (str "!llvm." kind "<")]
+    (when (and (.startsWith s pre) (.endsWith s ">")) (subs s (.length pre) (dec (.length s))))))
 
 (defn llvm-function-type-parts
   "[result params var-arg] of an LLVMFunctionType."
-  [t]
-  (if-let [g (f-fn 'llvm-function-type-parts)] (g t) (needs-f "an LLVM function type's parts")))
+  ([t] (llvm-function-type-parts nil t))
+  ([p t]
+   (if-let [g (f-fn 'llvm-function-type-parts)]
+     (g t)
+     (let [body (llvm-body t "func")
+           [a b] (last-top-group body)
+           params (split-top (subs body (inc (long a)) b))
+           var-arg (= "..." (peek params))]
+       [(pretty-type p (.trim (subs body 0 a)))
+        (mapv #(pretty-type p %) (if var-arg (pop params) params))
+        var-arg]))))
 
-(defn llvm-struct-body [t] (if-let [g (f-fn 'llvm-struct-body)] (g t) (needs-f "an LLVM structure's body")))
-(defn llvm-array-element-type [t] (if-let [g (f-fn 'llvm-array-element-type)] (g t) (needs-f "an LLVM array's element type")))
-(defn llvm-array-num-elements [t] (if-let [g (f-fn 'llvm-array-num-elements)] (g t) (needs-f "an LLVM array's size")))
+(defn llvm-struct-body
+  "LLVMStructType::getBody: the element types ([] for an opaque or a recursive reference)."
+  ([t] (llvm-struct-body nil t))
+  ([p t]
+   (if-let [g (f-fn 'llvm-struct-body)]
+     (g t)
+     (let [body (llvm-body t "struct")]
+       (if-let [[a b] (when body (last-top-group body))]
+         (mapv #(pretty-type p %) (split-top (subs body (inc (long a)) b)))
+         [])))))
+
+(defn- array-parts [p t]
+  (let [[_ n e] (re-matches #"(?s)\s*([0-9]+)\s*x\s*(.*)" (llvm-body t "array"))]
+    [(Long/parseLong n) (pretty-type p (.trim ^String e))]))
+
+(defn llvm-array-element-type
+  ([t] (llvm-array-element-type nil t))
+  ([p t] (if-let [g (f-fn 'llvm-array-element-type)] (g t) (second (array-parts p t)))))
+
+(defn llvm-array-num-elements
+  ([t] (llvm-array-num-elements nil t))
+  ([p t] (if-let [g (f-fn 'llvm-array-num-elements)] (g t) (first (array-parts p t)))))
 
 (def ^:private float-type-names #{"bf16" "f16" "f32" "f64" "f80" "f128"})
 
 (defn- signless-int? [t] (and (symbol? t) (re-matches #"i[0-9]+" (name t))))
 
+(defn- compatible-ptr-type?
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatiblePtrType: a PtrLikeTypeInterface without metadata or element type
+  ;; whose memory space is an LLVMAddrSpaceAttrInterface (#llvm.address_space, #nvvm.memory_space): ptr.ptr's
+  [t]
+  (let [s (c/type-text t)]
+    (or (.startsWith s "!ptr.ptr<#llvm.address_space<") (.startsWith s "!ptr.ptr<#nvvm.memory_space<"))))
+
 (defn compatible-type?
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleImpl (LLVMDialect::isCompatibleType)
-  [t]
-  (cond
-    (signless-int? t) true
-    (and (symbol? t) (contains? (conj float-type-names "token") (name t))) true
-    (c/vector-type? t) (and (= 1 (c/rank t)) (compatible-type? (c/element-type t)))
-    :else
-    (case (llvm-type-kind t)
-      ("ptr" "byte" "label" "metadata" "ppc_fp128" "void" "x86_amx") true
-      "struct" (if (f-fn 'llvm-struct-body) (every? compatible-type? (llvm-struct-body t)) true)
-      "func" (if (f-fn 'llvm-function-type-parts)
-               (let [[r ps] (llvm-function-type-parts t)] (and (compatible-type? r) (every? compatible-type? ps)))
-               true)
-      "array" (if (f-fn 'llvm-array-element-type) (compatible-type? (llvm-array-element-type t)) true)
-      "target" true
-      false)))
+  ([t] (compatible-type? nil t))
+  ([p t]
+   (cond
+     (signless-int? t) true
+     (and (symbol? t) (contains? (conj float-type-names "token") (name t))) true
+     (c/vector-type? t) (and (= 1 (c/rank t)) (compatible-type? p (c/element-type t)))
+     :else
+     (case (llvm-type-kind t)
+       ("ptr" "byte" "label" "metadata" "ppc_fp128" "void" "x86_amx") true
+       "struct" (every? #(compatible-type? p %) (llvm-struct-body p t))
+       "func" (let [[r ps] (llvm-function-type-parts p t)] (and (compatible-type? p r) (every? #(compatible-type? p %) ps)))
+       "array" (compatible-type? p (llvm-array-element-type p t))
+       "target" true
+       (compatible-ptr-type? t)))))
 
 (defn compatible-vector-type?
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp: isCompatibleVectorType
@@ -281,7 +376,7 @@
         (c/emit-error! p predicate-loc (str "'" predicate-attr "' is an incorrect value of the 'predicate' attribute")))
       (asm/add-attribute! state "predicate" (c/i64-attr predicate)))
     ;; The result type is either i1 or a vector type <? x i1> if the inputs are vectors.
-    (when-not (compatible-type? type)
+    (when-not (compatible-type? p type)
       (c/emit-error! p trailing-type-loc "expected LLVM dialect-compatible type"))
     (asm/add-types! state [(if (compatible-vector-type? type) (c/vector-type (c/shape type) 'i1 (c/scalable-dims type)) 'i1)])))
 
@@ -565,6 +660,11 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; llvm.mlir.global, llvm.mlir.alias
 
+(defn- string-attr? "A StringAttr's form: a string, or `(str S T)` with its type." [a]
+  (or (string? a) (and (seq? a) (= 'str (first a)))))
+
+(defn- string-attr-value ^String [a] (if (string? a) a (second a)))
+
 (defn- print-common-global-and-alias
   ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: printCommonGlobalAndAlias
   [q op]
@@ -604,7 +704,7 @@
                                   ["sym_name" "global_type" "constant" "value" "linkage" "unnamed_addr" "thread_local_"
                                    "visibility_" "comdat"])
     ;; Print the trailing type unless it's a string global.
-    (when-not (string? value)
+    (when-not (string-attr? value)
       (asm/print-string q " : ")
       (asm/print-type q (c/get-attr op "global_type"))
       (let [initializer (first (asm/op-regions op))]
@@ -633,8 +733,8 @@
     (let [types (or (asm/parse-optional-colon-type-list p) [])]
       (when (> (count types) 1) (c/emit-error! p (c/name-loc p) "expected zero or one type"))
       (let [type (if (empty? types)
-                   (if (string? value)
-                     (llvm-type p (str "array<" (.length ^String value) " x i8>"))
+                   (if (string-attr? value)
+                     (llvm-type p (str "array<" (c/string-byte-length (string-attr-value value)) " x i8>"))
                      (c/emit-error! p (c/name-loc p) "type can only be omitted for string globals"))
                    (first types))
             region (when (seq types) (asm/parse-optional-region p [] false))]
@@ -674,11 +774,11 @@
     (c/emit-error! p loc "failed to construct function type: expected zero or one function result"))
   ;; Convert inputs to LLVM types, exit early on error.
   (doseq [t inputs]
-    (when-not (compatible-type? t)
+    (when-not (compatible-type? p t)
       (c/emit-error! p loc "failed to construct function type: expected LLVM type for function arguments")))
   ;; No output is denoted as "void" in LLVM type system.
   (let [llvm-output (if (empty? outputs) (llvm-void-type p) (first outputs))]
-    (when-not (compatible-type? llvm-output)
+    (when-not (compatible-type? p llvm-output)
       (c/emit-error! p loc (str "failed to construct function type: expected LLVM type for function results"
                                 (c/type-text llvm-output))))
     (llvm-function-type p llvm-output inputs variadic)))
@@ -752,8 +852,40 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the registrations
 
-(asm/register-op! "llvm.func" {:parse parse-llvm-func :print print-llvm-func})
-(asm/register-op! "llvm.mlir.global" {:parse parse-global :print print-global})
+;; ---------------------------------------------------------------------------------------------------------------
+;; verifiers
+
+(defn- verify-global
+  ;; mlir/lib/Dialect/LLVMIR/IR/LLVMDialect.cpp: GlobalOp::verify, the conditions on the op alone: the string value's
+  ;; type, appending linkage's array type, the alignment. Not ported: the type's validity (PointerElementTypeInterface),
+  ;; the module-level parent, the target extension types' properties, common linkage's zero value, the comdat (symbols).
+  [op]
+  (let [value (c/get-attr op "value")
+        t (c/get-attr op "global_type")
+        linkage (some-> (c/get-attr op "linkage") enum-attr-string)
+        align (c/int-value (c/get-attr op "alignment"))]
+    (cond
+      (and (string-attr? value)
+           (not (and (= "array" (llvm-type-kind t))
+                     (= 'i8 (llvm-array-element-type t))
+                     (= (c/string-byte-length (string-attr-value value)) (long (llvm-array-num-elements t))))))
+      (c/op-error op "requires an i8 array type of the length equal to that of the string attribute")
+      (and (= "appending" linkage) (not= "array" (llvm-type-kind t)))
+      (c/op-error op "expected array type for 'appending' linkage")
+      (and align (not (and (pos? (long align)) (zero? (bit-and (long align) (dec (long align)))))))
+      "alignment attribute is not a power of 2")))
+
+(defn- verify-llvm-func
+  ;; FunctionOpInterface's trait (function_interface_impl::verifyTrait) with LLVMFuncOp's getArgumentTypes and
+  ;; getResultTypes (a void result none). LLVMFuncOp::verify (linkage, variadic and body rules) not ported.
+  [op]
+  (let [t (c/get-attr op "function_type")]
+    (when (= "func" (llvm-type-kind t))
+      (let [[ret params] (llvm-function-type-parts t)]
+        (f/verify-function-trait op params (if (void-type? ret) [] [ret]))))))
+
+(asm/register-op! "llvm.func" {:parse parse-llvm-func :print print-llvm-func :verify verify-llvm-func})
+(asm/register-op! "llvm.mlir.global" {:parse parse-global :print print-global :verify verify-global})
 (asm/register-op! "llvm.mlir.alias" {:parse parse-alias :print print-alias})
 (asm/register-op! "llvm.call" {:parse parse-call :print print-call})
 (asm/register-op! "llvm.invoke" {:parse parse-invoke :print print-invoke})

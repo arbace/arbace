@@ -108,6 +108,48 @@
       (asm/resolve-operands p tag-index-infos (indices tag-index-infos) state)
       (when is-strided (asm/resolve-operands p stride-info (indices stride-info) state)))))
 
+(defn- verify-dma-start
+  ;; mlir/lib/Dialect/MemRef/IR/MemRefOps.cpp: DmaStartOp::verify (the operands' positions by the memrefs' ranks)
+  [op]
+  (let [ts (vec (asm/op-operand-types op))
+        n (count ts)
+        memref? c/ranked-memref-type?
+        all-index? (fn [a b] (every? c/index-type? (subvec ts (min a n) (min b n))))]
+    (if (< n 4)
+      (c/op-error op "expected at least 4 operands")
+      ;; Check types of operands. The order of these calls is important: the later calls rely on some type properties
+      ;; to compute the operand position.
+      (let [src (nth ts 0)]
+        (cond
+          ;; 1. Source memref.
+          (not (memref? src)) (c/op-error op "expected source to be of memref type")
+          (< n (+ (c/rank src) 4)) (c/op-error op (str "expected at least " (+ (c/rank src) 4) " operands"))
+          (not (all-index? 1 (inc (c/rank src)))) (c/op-error op "expected source indices to be of index type")
+          :else
+          (let [r1 (c/rank src) dst (nth ts (inc r1))]
+            (cond
+              ;; 2. Destination memref.
+              (not (memref? dst)) (c/op-error op "expected destination to be of memref type")
+              (< n (+ r1 (c/rank dst) 4)) (c/op-error op (str "expected at least " (+ r1 (c/rank dst) 4) " operands"))
+              (not (all-index? (+ r1 2) (+ r1 2 (c/rank dst)))) (c/op-error op "expected destination indices to be of index type")
+              :else
+              (let [r2 (c/rank dst) at (+ r1 r2 2) expected (+ r1 r2 4)]
+                (cond
+                  ;; 3. Number of elements.
+                  (not (c/index-type? (nth ts at))) (c/op-error op "expected num elements to be of index type")
+                  ;; 4. Tag memref.
+                  (not (memref? (nth ts (inc at)))) (c/op-error op "expected tag to be of memref type")
+                  :else
+                  (let [r3 (c/rank (nth ts (inc at))) expected (+ expected r3)]
+                    (cond
+                      (< n expected) (c/op-error op (str "expected at least " expected " operands"))
+                      (not (all-index? (+ at 2) (+ at 2 r3))) (c/op-error op "expected tag indices to be of index type")
+                      ;; Optional stride-related operands must be either both present or both absent.
+                      (and (not= n expected) (not= n (+ expected 2))) (c/op-error op "incorrect number of operands")
+                      ;; 5. Strides.
+                      (and (= n (+ expected 2)) (not (all-index? expected n)))
+                      (c/op-error op "expected stride and num elements per stride to be of type index"))))))))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; generic_atomic_rmw
 
@@ -208,7 +250,7 @@
 ;; the registrations
 
 (asm/register-op! "memref.alloca_scope" {:parse parse-alloca-scope :print print-alloca-scope})
-(asm/register-op! "memref.dma_start" {:parse parse-dma-start :print print-dma-start})
+(asm/register-op! "memref.dma_start" {:parse parse-dma-start :print print-dma-start :verify verify-dma-start})
 (asm/register-op! "memref.generic_atomic_rmw" {:parse parse-generic-atomic-rmw :print print-generic-atomic-rmw})
 (asm/register-op! "memref.prefetch" {:parse parse-prefetch :print print-prefetch})
 (asm/register-op! "memref.transpose" {:parse parse-transpose :print print-transpose})
