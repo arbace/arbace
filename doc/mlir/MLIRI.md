@@ -991,3 +991,27 @@ other's at this key nor one being built. S2's side: synth.bash's prune loop (ove
 `aot_prune`.
 Rejected: a cache an entry point (S2's first shape): the same key and build in two places, and a whole run of one could not
 see the other's programs; one prune for both by "used by this run" (a whole eval run would remove every synthetic program).
+
+### 11.1 Results
+
+2026-12-08, N8, each command one guarded process. The driver first in the dev module: the ArmSME files with SVL 128 as the
+default, 27 of 29 runs passing (vector-load-store.mlir#11 failing at its second tile, load-store-128-bit-tile.mlir#8 at
+memref.view), then at 256, 28 of 29 (633-N8 (b)). Then cold, before the merge (mliri changed, every program built again):
+`bin/repr-mlir eval --aot` 17:39:50Z to 17:49:07Z, 293 programs built, 445.9 s in all, mean 1.52 s, at most 2.83 s, peak RSS 347
+MiB, 0 failed; the programs' cache 1.8 GB. On 2cfd60c6a (mlir2-1208 92848aa8b merged; N8's work c008e3681):
+`bin/repr-mlir eval --record` 17:52:57Z to 17:53:58Z: 294 files, 294 read, **624 runs, 618 pass**, 6 fail; beside 294 of 294;
+floats 41 of 41; every non-pass in a class (`:target-intrinsics` 16 rows: 3 runs, load-store-128-bit-tile.mlir#8 and
+LLVMIR/CPU/X86's 2, and 13 files without a run; `:pipeline-representation`, `:undefined-contents`, `:transform-not-preserving`
+1 run each); 80 controls ok (N7's 76 and the four of §11). The rows that changed: the 16 ArmSME runs, fail to pass, and
+sme.mlir#9, new and passing. `bin/repr-mlir eval --aot --record` 17:54:06Z to 17:55:31Z (700 programs cached, none built):
+**624 runs at AOT, 618 pass, equal to eval**, every run's verdict, stdout digest and op counts eval's; 89 controls ok (71 of
+eval's that run at AOT, 18 of m2g's); the rows that changed: the 16 runs and sme.mlir#9, and ten passing rows whose digest or
+counts follow the SVL of 256 bits (outerproduct-f32.mlir and outerproduct-f64.mlir #11, #14, #17, #20 and tile-fill.mlir#1
+print 8 x 8 tiles, ssve.mlir#10 copies in half the steps). In the programs 26,444 ops in compiled regions over the runs, 26,306
+running their case compiled, 138 their own exec, all of them the runtime verification's wrappers but `llvm.inline_asm` 4 and
+`memref.view` 2 in failing runs (§11, 633-N8 (d)); N7's 312 held the sparse ops' 155 and `arm_sme.streaming_vl`'s 15. Plain
+again: eval 17:55:41Z to 17:56:40Z and eval --aot 17:56:40Z to 17:58:03Z, exit 0, every row as recorded. `--essential` (the
+list made again by its rule: 85 files, 160 runs, load-vertical.mlir, vector-load-store.mlir and sme.mlir added as control
+subjects) 17:58:15Z to 17:58:57Z, exit 0, 157 pass, 3 as eval, every one of the 89 controls run. `bin/repr-mlir eval m2g check`
+17:59:02Z to 17:59:08Z, exit 0: 464 cases, 0 refused, its 8 controls ok. `bin/repr-mlir synth eval` 17:59:08Z to 18:00:15Z,
+exit 0: 459 of 459 pass, as recorded, its 17 controls ok.
