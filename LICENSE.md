@@ -2154,6 +2154,13 @@ covers what.
   MLIR messages they emit are the LLVM Project's text, and the test sections are taken from the pinned `mlir/test` (each case
   cites its file) or written in its syntax; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line
   by line, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+  Since E1f also `arbace/repr/mlir/builtin_checked.ae` (`arbace.repr.mlir.builtin-checked`: the builtin types' and attributes'
+  checks of `mlir/lib/AsmParser/TypeParser.cpp`, `AttributeParser.cpp` and `Parser.cpp` and the `verify()` of
+  `mlir/lib/IR/BuiltinTypes.cpp`, `BuiltinAttributes.cpp` and `BuiltinAttributeInterfaces.cpp`), `arbace/mlir/def_invariants.ae`
+  (`arbace.mlir.def-invariants`: the defs' `verifyInvariantsImpl` as `mlir/tools/mlir-tblgen/AttrOrTypeDefGen.cpp` generates it), and
+  E1f's lines in track F's `arbace/repr/mlir/attrs.ae`, `attrs/llvm.ae` (`mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp`'s array, function
+  and struct checks, `LLVMAttrs.cpp`'s `DIDerivedTypeAttr::verify`) and `attrs/test.ae` (`mlir/test/lib/Dialect/Test/TestAttributes.cpp`'s
+  `TestSymbolRefAttr::verifySymbolUses`), and `mlir/lib/IR/SymbolTable.cpp`'s attribute walk in `arbace/repr/mlir/asm.ae`, the same way.
 - `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
   `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
   `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated

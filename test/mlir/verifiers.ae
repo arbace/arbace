@@ -17,6 +17,8 @@
   first: a verifier being written)."
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs]
+            [arbace.repr.mlir.builtin-checked]
             [arbace.repr.mlir.dialects]
             [arbace.string :as str]))
 
@@ -213,30 +215,85 @@
 
 (defn- expected? [v msg] (if msg (and (string? v) (.contains ^String v ^String msg)) (nil? v)))
 
+;; E1f's kinds: :read (the section's read error, nil when it reads; the builtin types' and attributes' checks and the defs'
+;; getChecked are the reader's), :read-more (the errors the reader emits after its first) and :result (the first failure as its port gives it with asm/port-results-at set: its
+;; message, the op it is emitted at by name, its notes' and further errors' messages)
+
+(defn- section-read [text] (some-> (:error (m/read-section text)) :msg))
+
+(defn- section-read-more
+  "The reader's further errors after its first (:mlir/more's messages), nil when it reads."
+  [text]
+  (try (arbace.repr.mlir.generic/parse-section text) nil
+       (catch arbace.lang.ExceptionInfo e (mapv second (:mlir/more (ex-data e))))))
+
+(defn- section-result [text]
+  (let [r (m/read-section text)]
+    (if-let [fs (:forms r)]
+      (let [was @asm/port-results-at]
+        (try (reset! asm/port-results-at true)
+             (let [x (asm/verify-result fs)]
+               (if (map? x)
+                 (cond-> {:message (:message x)}
+                   (:at x) (assoc :at (asm/op-name (:at x)))
+                   (:notes x) (assoc :notes (mapv second (:notes x)))
+                   (:more x) (assoc :more (vec (:more x))))
+                 x))
+             (finally (reset! asm/port-results-at was))))
+      [:no-forms (pr-str (or (:error r) (:custom r)))])))
+
+(defn- judge-case
+  "A case's verdict: its kind's value and whether it is the expected one (`want` a message part or nil; for :result the map
+  of section-result, its :message a part)."
+  [kind text want]
+  (case kind
+    :section (let [v (section-verify text)] [v (expected? v want)])
+    :read (let [v (section-read text)] [v (expected? v want)])
+    ;; :read-more: the further errors' messages, `want` a vector of message parts
+    :read-more (let [v (section-read-more text)]
+                 [v (and (= (count v) (count want)) (every? true? (map #(expected? %1 %2) v want)))])
+    :result (let [v (section-result text)]
+              [v (if (map? want)
+                   (and (map? v) (expected? (:message v) (:message want)) (= (dissoc v :message) (dissoc want :message)))
+                   (expected? v want))])))
+
 (defn run-cases
-  "A group's cases file, {:cases [[label TEXT :section MSG-or-nil] ...] :controls [{:id :mode :subject ...} ...]}: each case's
-  section judged whole by asm/verify-failure (nil when MSG is nil, else a message containing MSG); each control must differ:
+  "A group's cases file, {:cases [[label TEXT KIND MSG-or-nil] ...] :controls [{:id :mode :subject ...} ...]}: each case's
+  section judged whole, KIND :section by asm/verify-failure (nil when MSG is nil, else a message containing MSG), :read by
+  its read error, :result by its first failure's result map (judge-case); each control must differ:
   :verify (the subject's section judged against the reference's expectation), :mute-verify (the subject judged with the op
   :op's ported verifier taken away, its :verify ODS's checks alone and no :verify-regions nor :verify-symbol-uses: the port
-  is what catches it).
+  is what catches it), and E1f's :expect (the subject against the control's :want), :mute-read, :mute-def-verify and
+  :mute-attr-symbol-user (:attr [DIALECT MNEMONIC]).
   `ok` is called (ok label good? detail)."
   [file ok]
   (let [{:keys [cases controls]} (binding [*read-eval* false] (read-string (slurp file)))
         case-of (fn [l] (first (filter #(= l (first %)) cases)))]
-    (doseq [[label text _ msg] cases]
-      (let [v (try (section-verify text) (catch Exception e [:threw (.getMessage e)]))]
-        (ok (str "verify: " label) (expected? v msg) (pr-str v))))
-    (doseq [{:keys [id mode subject reference op]} controls]
-      (let [[_ st _ smsg] (case-of subject)
+    (doseq [[label text kind msg] cases]
+      (let [[v good?] (try (judge-case kind text msg) (catch Exception e [[:threw (.getMessage e)] false]))]
+        (ok (str (if (= :section kind) "verify" (name kind)) ": " label) good? (pr-str v))))
+    (doseq [{:keys [id mode subject reference op attr want]} controls]
+      (let [[_ st skind smsg] (case-of subject)
+            same? (fn [] (if (second (judge-case skind st smsg)) :same :differs))
             v (try
                 (case mode
                   :verify (let [[_ _ _ rmsg] (case-of reference)]
-                            (if (expected? (section-verify st) rmsg) :same :differs))
+                            (if (second (judge-case skind st rmsg)) :same :differs))
+                  ;; E1f: the subject judged against the control's own expectation (a :result map with another :at, notes
+                  ;; or further errors)
+                  :expect (if (second (judge-case skind st want)) :same :differs)
                   :mute-verify (let [^java.util.Map reg asm/op-registry orig (.get reg op)]
                                  (try (.put reg op (-> orig (assoc :verify (arbace.repr.mlir.ops.common/with-ods-verify nil))
                                                        (dissoc :verify-regions :verify-symbol-uses)))
-                                      (if (expected? (section-verify st) smsg) :same :differs)
-                                      (finally (.put reg op orig)))))
+                                      (same?)
+                                      (finally (.put reg op orig))))
+                  ;; E1f: the builtin checks off (arbace.repr.mlir.builtin-checked/*checked*), the defs' getChecked off
+                  ;; (arbace.repr.mlir.attrs/*verify-defs*), a dialect attribute's verifySymbolUses taken away
+                  :mute-read (binding [arbace.repr.mlir.builtin-checked/*checked* false] (same?))
+                  :mute-def-verify (binding [arbace.repr.mlir.attrs/*verify-defs* false] (same?))
+                  :mute-attr-symbol-user (let [[d mn] attr f (asm/attr-symbol-user d mn)]
+                                           (try (asm/register-attr-symbol-user! d mn nil) (same?)
+                                                (finally (asm/register-attr-symbol-user! d mn f)))))
                 (catch Exception e (str "threw: " (.getMessage e))))]
         (ok (str "control " id ": must differ") (= :differs v) (pr-str v))))))
 
