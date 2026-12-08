@@ -114,20 +114,43 @@
 ;; properties: reading (BytecodeOpInterface::readProperties as ODS generates it, or the test ops' own)
 
 (defn read-sparse-array
-  "DialectBytecodeReader::readSparseArray into `n` int32s: `(size<<1)|sparse`, dense: the values; sparse: the bit size of
-  an index, then (value<<bits)|index for each nonzero."
+  "DialectBytecodeReader::readSparseArray into `n` int32s (BytecodeImplementation.h): `(count<<1)|sparse`, none when the
+  count is 0; dense: the values; sparse: the bit size of an index (at most 8), then (value<<bits)|index for each nonzero."
   [r ^long n]
-  (let [[sz sparse] (io/varint-flag! r)
+  (let [[cnt sparse] (io/varint-flag! r)
         out (long-array n)]
-    (when (> sz n) (io/fail! "size mismatch for sparse array"))
-    (if-not sparse
-      (dotimes [i sz] (aset out i (io/varint! r)))
-      (let [bits (io/varint! r)]
-        (dotimes [_ sz]
-          (let [v (io/varint! r) idx (bit-and v (dec (bit-shift-left 1 bits)))]
-            (when (>= idx n) (io/fail! "invalid sparse array index"))
-            (aset out idx (unsigned-bit-shift-right v bits))))))
+    (cond
+      (zero? (long cnt)) nil
+      (not sparse) (do (when (> (long cnt) n)
+                         (io/fail! (str "trying to read an array of " cnt " but only " n " storage available.")))
+                       (dotimes [i cnt] (aset out i (long (unchecked-int (io/varint! r))))))
+      :else (let [bits (io/varint! r)]
+              (when (> bits 8) (io/fail! (str "reading sparse array with indexing above 8 bits: " bits)))
+              (dotimes [_ cnt]
+                (let [v (io/varint! r) idx (bit-and v (dec (bit-shift-left 1 bits)))]
+                  (when (>= idx n) (io/fail! (str "reading a sparse array found index " idx " but only " n " storage available.")))
+                  (aset out idx (long (unchecked-int (unsigned-bit-shift-right v bits))))))))
     (vec out)))
+
+(defn write-sparse-array
+  "DialectBytecodeWriter::writeSparseArray's varints: dense when the last nonzero index is above 256 or more than half
+  are nonzero, else sparse."
+  [xs]
+  (let [n (count xs)
+        nz (count (remove zero? xs))
+        last-i (or (last (keep-indexed (fn [i x] (when-not (zero? (long x)) i)) xs)) 0)]
+    (if (or (> (long last-i) 256) (> nz (quot n 2)))
+      (into [(bit-shift-left n 1)] (map long xs))
+      (let [bits (if (zero? (long last-i)) 0 (- 64 (Long/numberOfLeadingZeros (long last-i))))]
+        (if (zero? nz)
+          [1]
+          (into [(bit-or (bit-shift-left nz 1) 1) bits]
+                (keep-indexed (fn [i x] (when-not (zero? (long x)) (bit-or (bit-shift-left (long x) bits) (long i)))) (take (inc (long last-i)) xs))))))))
+
+(defn isolated-trait?
+  "Whether ODS gives the operation the IsolatedFromAbove trait."
+  [^String name]
+  (boolean (some-> (ods-op name) (trait? "IsolatedFromAbove"))))
 
 (defn dense-i32-array [xs] (list 'array 'i32 (vec xs)))
 
