@@ -318,7 +318,8 @@ On `mlir2-E1-ops` after `mlir2-1208` at `6e7641191`, then `f4838db3c` (D3, L3, P
      reader's). Before the merge (P's `omp.tile` and `omp.fuse` formats not yet in) the same scan gave 302, 0, 374, 56.
 
 The scans are scratch (`.tmp/e1/verify-scan.ae`'s `scan-sections`, `.tmp/e1/vsec-omp.ae`, `vsec-gpu.ae`, through the guard,
-about 11 s each, peak RSS below 1.3 GB); the cases they found are in `ops-test`.
+about 13 s each by `date -u`, under `GOMEMLIMIT=2500MiB`; their peak RSS was not measured); the cases they found are in
+`ops-test`.
 
 **D's ask** (board, 12:33:15Z): `ops/common.ae`'s `chain-error!` (a C++ parser's `return parser.emitError(loc) << msg` after a
 callee's failure) now throws `asm/more-errors`, the second diagnostic in the error's `:mlir/more [[AT MSG]]` (D3's contract;
@@ -337,6 +338,15 @@ gpu.launch cases moved to `:section`, and the chained cases. New controls: `:ver
 case's message), `:verify-preorder` (the subject's section verified with each op's `:verify-regions` before its nested ops,
 which must not give MLIR's message: `Dialect/OpenMP/invalid.mlir`'s `@omp_loop_invalid_nesting2`, whose `omp.simd` is
 verified by its region's `omp.loop` first) and `:chained`.
+
+**Proofs** (through the guard, at the head with `mlir2-1208` `6d621e8ff` merged; times from `date -u`): `bin/repr-mlir roundtrip
+core-tier samples` 8,825 pass of 9,343, 0 unclassed (9 canonical-invalid, 18 custom-syntax, 2 empty-entry-block, 453
+expects-errors, 36 format-engine), samples 10 of 10 (12:52:52Z-12:54:30Z, peak RSS 2.11 GB); its 12 "was :pass, now :fail" are
+D3's (the same at `f4838db3c` alone: sections that expect errors, now read errors with mlir-opt's message, K's gap list, for
+the record's re-recording); `ops-test` 290, 0 failing (peak 1.18 GB), `ops-test-e2` 73, `asm-test` 106; print-check 134 of 184
+(12:51:46Z-12:52:45Z, peak 1.69 GB), every row as at `f4838db3c` itself (its 6 unclassified rows there too, none E1's), so
+`test/mlir/print-results.edn` is not re-recorded by E1d (no row improves over the base; the 39 rows that differ from the record
+are the merged tracks').
 
 **DECISION 633-E1-13 (`verifyRegions` after the nested ops).** `IR/Verifier.cpp` verifies an op's invariants (the size traits,
 OpInvariants, the traits' `verifyTrait`, `verify()`), then its regions' ops, then `verifyRegionInvariants` (the region traits,
@@ -379,6 +389,10 @@ regionless ops (`invalid.mlir#303`; it needs the ops' memory effects), ODS's gen
 an op's own, M's verifier), and `#91`'s "invalid kind of type specified" (`omp.atomic.update %x : i32`: the format's
 `type($x)` parsed against the type interface `PointerLikeType`, `parseCustomTypeWithFallback`, a typed parse of the format
 engine, D's; D3's typed parses cover the builtin classes). The LLVM IR translation's errors (49) are mlir-translate's.
+print-check's rows in E1's dialects that still fail stop at other tracks' work: `gpu.wait`'s buildable type
+(`Dialect/GPU/ops.mlir`, `sparse-roundtrip.mlir`) and `llvm.mlir.metadata_as_value`'s (`Dialect/LLVMIR/roundtrip.mlir`), and
+`memref.distinct_objects`' `inferReturnTypes` (`Dialect/MemRef/ops.mlir`): D's engine; the test transform extension's ops
+absent from `mlir/ods.edn` (`Dialect/Transform/test-dialect-injection.mlir` and the two `include/` files): H's.
 
 ## 23.1.7 against the pin
 
