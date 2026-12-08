@@ -360,6 +360,133 @@
                            [(i32 (enum-value mma-kinds f :kind nil)) (i32 (enum-value b-buffers f :collectorBBuffer "b0"))
                             (i32 (enum-value collector-ops f :collectorOp "discard"))])))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; mma.sp.sync, mma.block_scale, mma.sp.block_scale (NVVMOps.td's MMA_SP_SYNC_INTR, MMA_BLOCK_SCALE_INTR and
+;; MMA_SP_BLOCK_SCALE_INTR: the getIntrinsicID their TableGen generates, an if per supported combination)
+
+(def ^:private fp8-types #{"e4m3" "e5m2" "e3m2" "e2m3" "e2m1"})
+
+(defn- mma-signature
+  "MMA_SIGNATURE: the fragments' PTX types that end the intrinsic's name."
+  [a b c d]
+  (apply str (map #(str "_" %) (cond (fp8-types a) [d a b c] (= a "f16") [d c] (not= a b) [a b] :else [a]))))
+
+(defn- mma-ops
+  "MMA_OPS: [geom A B C D] for each geometry and type (B A's when none are given, D C's)."
+  [geoms as bs cs ds]
+  (for [g geoms a as b (if (seq bs) bs [a]) c cs d (if (seq ds) ds [c])] [g a b c d]))
+
+(def ^:private mma-sp-sync-ops
+  "NVVM_MMA_OPS.all_mma_sp_sync_ops."
+  (let [f8 ["e4m3" "e5m2" "e3m2" "e2m3" "e2m1"]]
+    (vec (concat (mma-ops ["m16n8k16" "m16n8k32"] ["bf16"] [] ["f32"] [])
+                 (mma-ops ["m16n8k8" "m16n8k16"] ["tf32"] [] ["f32"] [])
+                 (mma-ops ["m16n8k16" "m16n8k32"] ["f16"] [] ["f16" "f32"] ["f16" "f32"])
+                 (mma-ops ["m16n8k64"] f8 f8 ["f16" "f32"] ["f16" "f32"])
+                 (mma-ops ["m16n8k64" "m16n8k128"] ["s4" "u4"] ["s4" "u4"] ["s32"] [])
+                 (mma-ops ["m16n8k32" "m16n8k64"] ["s8" "u8"] ["s8" "u8"] ["s32"] [])))))
+
+(def ^:private mma-block-scale-ops
+  "NVVM_MMA_OPS.all_mma_block_scale_ops."
+  (let [f8 ["e2m1" "e2m3" "e3m2" "e5m2" "e4m3"]]
+    (vec (concat (mma-ops ["m16n8k64"] ["e2m1"] ["e2m1"] ["f32"] []) (mma-ops ["m16n8k32"] f8 f8 ["f32"] [])))))
+
+(def ^:private mma-sp-block-scale-ops
+  "NVVM_MMA_OPS.all_mma_sp_block_scale_ops."
+  (let [f8 ["e4m3" "e5m2" "e3m2" "e2m3" "e2m1"]]
+    (vec (concat (mma-ops ["m16n8k128"] ["e2m1"] ["e2m1"] ["f32"] []) (mma-ops ["m16n8k64"] f8 f8 ["f32"] [])))))
+
+(defn- mma-sp-supported?
+  "NVVM_MMA_SP_SUPPORTED."
+  [[geom a b c d] metadata kind satf]
+  (let [int? (contains? #{"s8" "u8" "s4" "u4"} a)
+        narrow #{"e3m2" "e2m3" "e2m1"}]
+    (cond
+      (and (= satf 1) (not int?)) false
+      (and (#{"f16" "bf16" "tf32"} a) (not= a b)) false
+      (and (#{"m16n8k16" "m16n8k32" "m16n8k64"} geom) (not= c d)) false
+      (and (= kind "") (or (narrow a) (narrow b))) false
+      (and (= kind "") (= geom "m16n8k64") (or (= c "f16") (= d "f16"))) false
+      (and (not= kind "") (or (= metadata "sp") (not= geom "m16n8k64") int?)) false
+      :else true)))
+
+(defn- mma-block-scale-supported?
+  "NVVM_MMA_BLOCK_SCALE_SUPPORTED (`sp?` false) and NVVM_MMA_SP_BLOCK_SCALE_SUPPORTED: the sparse ops' geometries are twice as deep."
+  [sp? geom kind stype svs]
+  (let [k4 (if sp? "m16n8k128" "m16n8k64") k8 (if sp? "m16n8k64" "m16n8k32")]
+    (boolean
+     (or (and (= geom k4) (= kind "mxf4") (#{"" ".scale_2x"} svs) (= stype "ue8m0"))
+         (and (= geom k4) (= kind "mxf4nvf4") (= svs ".scale_2x") (= stype "ue8m0"))
+         (and (= geom k4) (= kind "mxf4nvf4") (= svs ".scale_4x") (#{"ue4m3" "ue8m0"} stype))
+         (and (= geom k8) (= kind "mxf8f6f4") (#{"" ".scale_1x"} svs) (= stype "ue8m0"))))))
+
+(defn- infer-mma-type
+  "MmaOp::inferOperandMMAType of an MLIR type's form (nil where it is std::nullopt)."
+  [t acc?]
+  (cond
+    (= t 'f64) "f64"
+    (or (= t 'f16) (= t '(vector [2] f16))) "f16"
+    (= t 'f32) (if acc? "f32" "tf32")
+    (and (symbol? t) (re-matches #"[su]?i[0-9]+" (name t))) (when acc? "s32")
+    (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t)) (= "struct" (nth t 2)))
+    (when-let [b (seq (:body (nth t 3)))] (infer-mma-type (first b) acc?))
+    :else nil))
+
+(defn- mma-geom
+  "The shape attribute's geometry, m16n8k16."
+  [f]
+  (let [m (nth (l/resolve-alias (l/attr f :shape)) 3)]
+    (str "m" (l/int-value (:m m)) "n" (l/int-value (:n m)) "k" (l/int-value (:k m)))))
+
+(defn- mma-types
+  "The A and B PTX types (the attributes, which the parser infers) and C's and D's inferred."
+  [f c-type d-type]
+  (let [a (enum f :multiplicandAPtxType nil) b (enum f :multiplicandBPtxType nil)
+        c (infer-mma-type c-type true) d (infer-mma-type d-type true)]
+    (when-not (and a b c d) (refuse (str "an NVVM " (subs (l/op-name f) 5) " whose PTX types are not inferred (" (pr-str [a b c d]) ")")))
+    [a b c d]))
+
+(defn- mma-sp-sync!
+  "MmaSpOp::getIntrinsicIDAndArgs: every operand; MMA_SP_SYNC_INTR's first supported combination of the op's geometry and
+  types, its metadata (orderedMetadata), then the kinds (\"\" before kind::f8f6f4: the op's kind is not compared) and the
+  saturations (the attribute's when given, else wrapped before satfinite); none, not_intrinsic (refused)."
+  [f]
+  (let [segs (l/dense-i32 (l/attr f :operandSegmentSizes))
+        geom (mma-geom f)
+        [a b c d] (mma-types f (nth (l/op-operand-types f) (+ (long (first segs)) (long (second segs))))
+                             (first (l/op-result-types f)))
+        metadata (if (flag f :orderedMetadata) "sp::ordered_metadata" "sp")
+        satf (when-let [x (l/attr f :intOverflowBehavior)]
+               (or ({"wrapped" 0 "satfinite" 1} (l/enum-str x)) (refuse (str "an NVVM mma.sp.sync overflow " (pr-str x)))))
+        op [geom a b c d]
+        [kind s] (when (some #{op} mma-sp-sync-ops)
+                   (first (for [kind ["" "kind::f8f6f4"] s [0 1]
+                                :when (and (mma-sp-supported? op metadata kind s) (or (nil? satf) (= satf s)))]
+                            [kind s])))]
+    (when-not kind (refuse (str "an NVVM mma.sp.sync of " (pr-str [op metadata satf]) " (not_intrinsic)")))
+    (res-of f (call! (str "nvvm_mma_" (str/replace metadata "::" "_") "_" geom "_row_col"
+                          (when (seq kind) (str "_" (str/replace kind "::" "_"))) (when (= s 1) "_satfinite")
+                          (mma-signature a b c d))
+                     (l/operand-values f)))))
+
+(defn- mma-block-scale!
+  "MmaBlockScaleOp and MmaSpBlockScaleOp::getIntrinsicIDAndArgs: every operand; MMA_BLOCK_SCALE_INTR's (MMA_SP_BLOCK_SCALE_INTR's)
+  combination of the geometry, A, B, C (the result's first element's type), the kind, the block scale format and the scale
+  vector size (getScaleVecSizeStr: .scale_1x, _2x, _4x); none, not_intrinsic (refused)."
+  [f sp?]
+  (let [rt (first (l/op-result-types f))
+        geom (mma-geom f)
+        [a b c] (mma-types f (first (:body (nth rt 3))) rt)
+        kind (enum f :kind nil)
+        stype (enum f :blockScaleFormat nil)
+        svs ({"x1" ".scale_1x" "x2" ".scale_2x" "x4" ".scale_4x"} (enum f :scaleVecSize nil))
+        op (first (filter #(= (take 4 %) [geom a b c]) (if sp? mma-sp-block-scale-ops mma-block-scale-ops)))]
+    (when-not (and op svs (mma-block-scale-supported? sp? geom kind stype svs))
+      (refuse (str "an NVVM " (subs (l/op-name f) 5) " of " (pr-str [geom a b c kind stype svs]) " (not_intrinsic)")))
+    (res-of f (call! (str (if sp? "nvvm_mma_sp_ordered_metadata_block_scale_" "nvvm_mma_block_scale_") geom "_row_col_" kind
+                          (str/replace svs "." "_") (apply mma-signature (rest op)) "_" stype)
+                     (l/operand-values f)))))
+
 (defn convert-op!
   "convertOperation: the op's llvmBuilder (NVVMConversions.inc)."
   [f]
@@ -458,6 +585,9 @@
             cta? (= shared-as (ptr-as d))]
         (call! (if cta? "nvvm_cp_async_bulk_global_to_shared_cta" "nvvm_cp_async_bulk_global_to_shared_cluster")
                (vec (concat [d mb sm n] (when-not cta? [(or mc (i16 0))]) [(or h (i64 0))] (when-not cta? [(i1 mc)]) [(i1 h)]))))
+      "nvvm.mma.sp.sync" (mma-sp-sync! f)
+      "nvvm.mma.block_scale" (mma-block-scale! f false)
+      "nvvm.mma.sp.block_scale" (mma-block-scale! f true)
       "nvvm.tcgen05.mma" (tcgen05-mma! f false)
       "nvvm.tcgen05.mma.sp" (tcgen05-mma! f true)
       "nvvm.tcgen05.mma.block_scale" (tcgen05-mma-block-scale! f false)
