@@ -522,17 +522,28 @@
   generated parser's end), setPropertiesFromAttr on a `<{...}>` once the op is made (verify-properties-conversion,
   Parser.cpp:1604 and parseCustomOperation's); the first failure ends
   the parse at the op's name, verifyInherentAttrs' where inherent-attrs-place puts it (the dictionary a custom parser read,
-  when the attribute is written there; a generic op's name); a refusal recorded and passed."
-  [c form]
+  when the attribute is written there; a generic op's name); a refusal recorded and passed. `fs` the checks to run (all
+  three by default; a declarative format's first two run before its operands resolve: format-pre-checks)."
+  ([c form] (parse-time-ods! c form [vo/verify-inherent-attrs vo/verify-format-types vo/verify-properties-conversion]))
+  ([c form fs]
   (let [al (force (:ods-aliases c))]
-    (doseq [f [vo/verify-inherent-attrs vo/verify-format-types vo/verify-properties-conversion]]
+    (doseq [f fs]
       (let [r (f form al)]
         (cond (nil? r) nil
               (:refused r) (refused! c r :parse)
               :else (when-let [{:keys [at]} (if (identical? f vo/verify-inherent-attrs)
                                               (inherent-attrs-place (:text c) form r)
                                               {:at (:at r)})]
-                      (perror! c (pos-loc c at) (:message r))))))))
+                      (perror! c (pos-loc c at) (:message r)))))))))
+
+(defn- declarative-format?
+  "An op read by its declarative format (a custom form of an op with an assemblyFormat, no hand-written parser): its
+  generated parser checks the attr-dict's inherent attributes as it reads it and the types it resolves through a
+  transformer (genParserTypeResolution) before it resolves its operands, at its end (OpFormatGen.cpp:1416-1431, :1700)."
+  [nm form-kind]
+  (and (= :custom form-kind)
+       (let [d (asm/op-def nm)]
+         (and (:assembly-format d) (not (some #{:has-custom-assembly-format} (:flags d)))))))
 
 (def ^:private late-resolving-parsers
   "The hand-written parsers (`hasCustomAssemblyFormat`) that resolve operands after their `parseRegion`, at llvmorg-23.1.5:
@@ -628,13 +639,19 @@
             early (resolve 0 k)
             shadow (when (= :custom form-kind) (name-shadowing-parsers nm))
             rids (vec (map-indexed (fn [i r] (build-region! c st ir oid r (and shadow (shadow i)))) (:regions opts)))
+            ;; a declarative format's attr-dict and type resolution checks come before its operands resolve (queue 633 M3:
+            ;; Dialect/Vector/invalid.mlir#234, vector.from_elements' `'dest' must be fixed-length vector ...` before
+            ;; `use of value '%b' expects different type than prior uses`)
+            fmt? (and (:ods c) (declarative-format? nm form-kind))
+            _ (when fmt? (parse-time-ods! c form [vo/verify-inherent-attrs vo/verify-format-types]))
             operands (into early (resolve k (count us)))
             rvals (vec (for [[i t] (map-indexed vector outs)] (add! (:vals ir) {:result true :op oid :idx i :type t})))
             props (:props opts)]
         (updx! (:ops ir) oid assoc :succ succ :regions rids :operands operands :results rvals :props props
                :attrs (merge (when (map? props) props) (:attrs opts)))
         ;; the op made: the parse-time ODS checks (track K's), before its results are defined
-        (when (and (:ods c) (not= :implicit form-kind)) (parse-time-ods! c form))
+        (when (and (:ods c) (not= :implicit form-kind))
+          (if fmt? (parse-time-ods! c form [vo/verify-properties-conversion]) (parse-time-ods! c form)))
         ;; parseOperation: the results' definitions, at their names
         (loop [[[n k rp] & more] (result-groups (asm/op-results form)) i 0]
           (when n
@@ -1143,14 +1160,40 @@
         (cond (nil? r) true
               (string? r) (emit! c (op-loc c (:ir V) o) r)
               (:refused r) (do (refused! c r :verify) (required-attrs V o def))
-              :else (emit! c (op-loc c (:ir V) o) (:message r)))))))
+              ;; a helper's own errors through the op first (verify-ods's :before, queue 633 M3)
+              :else (do (doseq [m (:before r)] (emit! c (op-loc c (:ir V) o) m))
+                        (emit! c (op-loc c (:ir V) o) (:message r))))))))
+
+(defn- asm-var
+  "A var of arbace.repr.mlir.asm by name, or nil when asm has none (E1f's hooks, merged in either order)."
+  [sym]
+  (ns-resolve (the-ns 'arbace.repr.mlir.asm) sym))
+
+;; E1f's port results as maps (the board, 2026-12-08T14:56:09Z and 15:12:15Z; queue 633 M3 agreed): run-port takes them, so
+;; asm's switch is on wherever this namespace is loaded
+(when-let [v (asm-var 'port-results-at)] (reset! @v true))
+
+(defn- form-op
+  "The op of the IR whose form is `form` (identical?), else nil."
+  [ir form]
+  (first (filter #(identical? form (:form (op ir %))) (range (count (:ops ir))))))
 
 (defn- run-port
-  "A port's verify (f form) -> nil or the message; a port's exception counts as no message (counted)."
+  "A port's verify (f form) -> nil, a message (an error at the op), or E1f's map {:message MSG :at FORM :notes [[FORM-or-nil
+  MSG] ...] :more [MSG ...]} (the board, 2026-12-08T15:12:15Z): the error at the op whose form is :at (identical?; absent or
+  not an op of the IR: the op itself, e.g. FuncOp::verifyRegions' returnOp->emitOpError), its notes at their ops' places (nil:
+  the error's), then :more's errors at the op. A port's exception counts as no message (counted)."
   [V o f]
-  (let [msg (try (f (:form (op (:ir V) o)))
-                 (catch Exception e (.add ^ArrayList (:port-errors V) [(op-name* (:ir V) o) (.getMessage e)]) nil))]
-    (if msg (emit! (:c V) (op-loc (:c V) (:ir V) o) msg) true)))
+  (let [ir (:ir V) c (:c V)
+        r (try (f (:form (op ir o)))
+               (catch Exception e (.add ^ArrayList (:port-errors V) [(op-name* ir o) (.getMessage e)]) nil))
+        loc-of (fn [form dflt] (if-let [o2 (when form (form-op ir form))] (op-loc c ir o2) dflt))]
+    (cond (nil? r) true
+          (map? r) (do (apply emit! c (loc-of (:at r) (op-loc c ir o)) (:message r)
+                              (for [[nf nm] (:notes r)] [(loc-of nf nil) nm]))
+                       (doseq [m (:more r)] (emit! c (op-loc c ir o) m))
+                       false)
+          :else (emit! c (op-loc c ir o) r))))
 
 (defn- verify-dynamic
   "A dynamic op's verifyFn (TestDialect.cpp:266-300)."
@@ -1220,10 +1263,12 @@
 (defn- verify-symbol-users!
   "detail::verifySymbolTable's last part (SymbolTable.cpp:507-524): walkSymbolTable over the table's region (SymbolTable.cpp:80-100:
   a worklist of regions, the last pushed taken first, each region's ops in order, a nested symbol table's regions not entered),
-  each op's registered :verify-symbol-uses (SymbolUserOpInterface::verifySymbolUses; E1e's ports), the first failure ending the
-  walk. SymbolUserAttrInterface's verifySymbolUses on the discardable attributes is not ported."
+  each op's registered :verify-symbol-uses (SymbolUserOpInterface::verifySymbolUses; E1e's ports), then SymbolUserAttrInterface's
+  verifySymbolUses on its discardable attributes (SymbolTable.cpp:513-518: E1f's asm/attr-symbol-uses, when asm has it), the
+  first failure ending the walk."
   [V o]
-  (let [ir (:ir V)]
+  (let [ir (:ir V)
+        attr-uses (some-> (asm-var 'attr-symbol-uses) deref)]
     (loop [wl (vec (:regions (op ir o)))]
       (if (empty? wl)
         true
@@ -1231,7 +1276,8 @@
               [ok wl] (reduce (fn [[_ wl] o2]
                                 (let [x (op ir o2)
                                       f (when-not (:tmp x) (:verify-symbol-uses (.get ^java.util.Map asm/op-registry (:name x))))]
-                                  (if (and f (not (run-port V o2 f)))
+                                  (if (or (and f (not (run-port V o2 f)))
+                                          (and attr-uses (not (:tmp x)) (not (run-port V o2 attr-uses))))
                                     (reduced [false wl])
                                     [true (if (trait? ir o2 (str T "SymbolTable")) wl (into wl (:regions x)))])))
                               [true (pop wl)]

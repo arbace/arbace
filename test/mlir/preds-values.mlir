@@ -4,7 +4,9 @@
 // palette's types, printed and read again). Values need not verify: a predicate's negative value is often invalid IR.
 // RUN: mlir-opt %s -split-input-file -allow-unregistered-dialect
 
-// Types: builtin scalars, shaped and function types; the LLVM dialect's; other dialects' implementing builtin interfaces.
+// Types: builtin scalars, shaped and function types; the LLVM dialect's; other dialects' implementing builtin interfaces;
+// queue 633 M3's dialects' (gpu's C++ types, transform's and test's ODS types; spellings of mlir/test's GPU, Transform and
+// IR tests).
 "preds.types"() {t = [i1, i8, i16, i32, i64, si32, ui32, i0, index, f16, bf16, f32, f64, f80, f128, tf32, f8E5M2, none,
   complex<f32>, complex<i32>, tuple<i32, f32>, (i32) -> f32, (i32, f32) -> (i1),
   vector<4xf32>, vector<8xf32>, vector<4xi1>, vector<4xi32>, vector<8xi32>, vector<4xi8>, vector<2xf32>, vector<1xf32>,
@@ -17,12 +19,17 @@
   !llvm.ptr, !llvm.ptr<1>, !llvm.void, !llvm.func<void ()>, !llvm.func<i32 (i32)>, !llvm.struct<(i32, i1)>,
   !llvm.struct<(f32, i1)>, !llvm.struct<"opaque_s", opaque>, !llvm.struct<(i32)>, !llvm.array<4 x i32>, !llvm.metadata,
   !llvm.label, !llvm.ppc_fp128, !llvm.x86_amx, !llvm.target<"spirv.Image">, !llvm.target<"other.ext">,
-  !ptr.ptr<#llvm.address_space<0>>, !test.smpla, !gpu.async.token]} : () -> ()
+  !ptr.ptr<#llvm.address_space<0>>, !test.smpla, !gpu.async.token,
+  !gpu.mma_matrix<16x16xf16, "AOp">, !gpu.mma_matrix<16x16xf32, "COp">, !gpu.mma_matrix<16x16xf64, "COp">,
+  !gpu.mma_matrix<16x16xsi8, "AOp">, !gpu.mma_matrix<16x16xi32, "COp">, !gpu.mma_matrix<16x16xui8, "AOp">, !gpu.named_barrier,
+  !gpu.sparse.dntensor_handle, !gpu.sparse.spmat_handle, !gpu.sparse.spgemmop_handle, !transform.test_dialect_param,
+  !test.cmpnd_a<1, !test.smpla, [5, 6]>, !test.cmpnd_inner<42 <1, !test.smpla, [5, 6]>>,
+  !test.cmpnd_nested_outer<i <42 <1, !test.smpla, [5, 6]>>>, tuple<i32>]} : () -> ()
 
 // -----
 
 // Attributes: builtin integers, floats, strings, symbols, arrays, dictionaries, elements, dense arrays, maps; enum
-// attributes as their integers; the core dialects' attributes.
+// attributes as their integers; the core dialects' attributes; queue 633 M3's dialects' (nvvm, gpu, transform, xevm, test).
 "preds.attrs"() {a = 0 : i64, b = 1 : i64, c = 3 : i64, d = 4 : i64, e = -1 : i64, f = 7 : i64, g = 8 : i64, h = 0 : i32, i = 2 : i32,
   j = 5 : i32, k = 1 : i1, l = 0 : i8, m = 16 : i64, n = 3 : index, o = 1 : si32, p = 1.5 : f32, q = 2.0 : f64, r = 0x7FC00000 : f32,
   s = "s", t = @sym, u = @a::@b, v = unit, w = [], x = [1 : i32, 2 : i32], y = [1 : i64, 2 : i64], z = [@a, @b], aa = ["a", "b"],
@@ -49,7 +56,14 @@
   ee = [#linalg.iterator_type<parallel>], ef = #linalg.type_fn<cast_signed>, eg = #ub.poison, eh = #vector.kind<add>,
   ei = [#vector.iterator_type<parallel>], ej = #vector.punctuation<newline>, ek = #vector.punctuation<comma>,
   el = [#gpu.block<x>], em = [#gpu.mask<0>], en = #complex.number<:f32 1.0, 0.0> : complex<f32>, eo = #ptr.address<0> : !ptr.ptr<#llvm.address_space<0>>,
-  fa = [#gpu.thread<x>], fb = [i32]} : () -> ()
+  fa = [#gpu.thread<x>], fb = [i32],
+  ga = #nvvm.wgmma_scale_in<one>, gb = #nvvm.wgmma_scale_out<one>, gc = #nvvm.wgmma_type<f16>, gd = #gpu<all_reduce_op add>,
+  ge = #gpu<broadcast first_active_lane>, gf = #gpu<mma_element_wise addf>, gg = #gpu<prune_2to4_spmat_flag PRUNE_ONLY>,
+  gh = #gpu<shuffle_mode xor>, gi = #gpu<spgemm_work_estimation_or_compute_kind COMPUTE>, gj = #gpu<mat_transpose_mode TRANSPOSE>,
+  gk = #transform.test_counting_normal_form, gl = #xevm.store_cache_control<L1uc_L2uc_L3uc>,
+  gm = #test.cmpnd_a<1, !test.smpla, [5, 6]>, gn = #test.cmpnd_nested<nested = <1, !test.smpla, [5, 6]>>,
+  go = #test.cmpnd_nested_inner<42 <1, !test.smpla, [5, 6]>>, gp = #test.cmpnd_nested_outer<i <42 <1, !test.smpla, [5, 6]>>>,
+  gq = #test<enum first>, gr = #test.memref_layout<"hello">} : () -> ()
 
 // -----
 
