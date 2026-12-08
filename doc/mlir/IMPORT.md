@@ -1,4 +1,4 @@
-# ML9's import: LLVM IR to the llvm dialect (as built, first to fourth parts)
+# ML9's import: LLVM IR to the llvm dialect (as built, first to fourth parts, and R2's 633-R4)
 
 Queue 633, track R. `mlir-translate -import-llvm` as a hand port of MLIR's importer at the pin llvmorg-23.1.5
 (`llvm-project-23.1.5.src.tar.xz`, `test/mlir/corpora.edn`), judged by `mlir/test/Target/LLVMIR/Import`'s own CHECK lines.
@@ -87,6 +87,20 @@ since the fourth part (633-R6).
 (recommended, as built). (b) Port `llvm/lib/IR/DataLayout.cpp`'s validation and its messages. One section needs (b)
 (`import-failure.ll#19`). Class `:datalayout-parse`, deferred.
 
+As built in R2 (queue 633, R2): (b). `arbace.mlir.llvm-import.datalayout/parse-error` ports `DataLayout::parse`
+(`parseLayoutString`, `parseSpecification`, `parsePrimitiveSpec`, `parseAggregateSpec`, `parsePointerSpec`, `parseAddrSpace`,
+`parseAddrSpaceAndName`, `parseSize`, `parseAlignment`: every check and message, `to_integer`'s 32-bit bound before the 24- and
+16-bit ones). LLParser's `parseTargetDefinitions` runs it first, on the last `target datalayout` string (LLLexer's string
+constant, `UnEscapeLexed`'s escapes), before any other entity is read; its error is the parser's at the string's first
+character (`DLStrLoc`), and `mlir-translate -import-llvm` prints `parseIR`'s error as `emitError(UnknownLoc) << errStr`:
+`<unknown>:0: error: BUFFER:LINE:COL: error: MSG`, the source line and its caret (`SMDiagnostic::print`, tabs expanded, a
+line with a byte above 127 without its caret), status 1 (`translate-chunk`'s `datalayout-error`). A string
+`DataLayout::parse` accepts that `DataLayoutImporter` cannot translate is no longer refused: `convertDataLayout`'s own error,
+`cannot translate data layout: TOKEN` at the module's location, fails the translation. Class `:datalayout-parse` removed (no
+row). By hand, against the host's `llvm-as` 23.1.7 (never a judge): 37 layout strings (`.tmp/r2/dlcases.txt`: each error of
+the port and seven valid strings, x86-64's and AArch64's among them), the same message or none for each; and the file's
+line, column, caret and tab expansion for four of them.
+
 ### DECISION 633-R5: AutoUpgrade, the part the corpus needs
 
 LLParser's `validateEndOfModule` runs `UpgradeCallsToIntrinsic` over every function. (a) Port its attributes
@@ -117,11 +131,10 @@ a DICompileUnit's `sourceLanguageName`, a DWARF name or flag the tables lack, th
 
 ## Classes
 
-At the record (15:13:06Z): 5 non-passes, 0 unclassed.
+At the record (16:12:48Z, R2): 3 non-passes, 0 unclassed (15:13:06Z: 5, `:datalayout-parse`'s two passing since 633-R4's port).
 
 | Class | Kind | Rows | Where |
 |---|---|---|---|
-| `:datalayout-parse` | deferred (633-R4) | 2 | import-failure.ll#19 and its file |
 | `:cross-section-checks` | design (as 633-Q2) | 1 | debug-info.ll#5: its CHECK-DAG for `#di_file`, then a CHECK for `#di_basic_type`; AsmPrinter orders aliases of one depth by name, so the section prints `#di_basic_type` first, and upstream's FileCheck, over the whole file's output, meets the CHECK-DAG in the previous section's `#di_file` (same name); the file passes |
 | `:asserts` | n/a | 1 | incorrect-constexpr-inst-caching.ll: lit's feature `asserts` |
 | `:no-checks` | n/a | 1 | global-variables.ll#13: no CHECK line |
@@ -215,8 +228,10 @@ No difference between 23.1.7 and the pin was seen.
 
 ## What is left (where the next part starts)
 
-1. `DataLayout::parse`'s validation (633-R4): import-failure.ll#19 and its file, 2 rows. Port `llvm/lib/IR/DataLayout.cpp`'s
-   `parseSpecification` errors in LLParser's words (`error: ...` at the string's position).
-2. The rest of AutoUpgrade by name (633-R5) and the NVVM intrinsics it expands: no row of the corpus; outside the corpus.
-3. debug-info.ll#5 (`:cross-section-checks`) is the harness's: a section's row could be judged as lit judges the file, its
-   CHECK lines over the outputs of the sections before it, if a later part wants the row (its file passes).
+1. The rest of AutoUpgrade by name (633-R5) and the NVVM intrinsics it expands: no row of the corpus; outside the corpus.
+2. debug-info.ll#5 (`:cross-section-checks`) is the harness's: a section's row could be judged as lit judges the file, its
+   CHECK lines over the outputs of the sections before it, if a later part wants the row (its file passes). Left in R2 (the
+   coordinator's optional item): the file's row already judges it as lit does and passes, and a section rule that takes the
+   file's verdict would also pass a section whose own output is wrong whenever another section's output meets its lines; a
+   faithful per-section rule needs FileCheck's match positions over the joined output (which CHECK line matched where, as
+   `arbace.filecheck`'s `-vv` trace prints them) read back section by section: not small.
