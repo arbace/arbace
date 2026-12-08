@@ -16,6 +16,18 @@ gorun_results=$root/test/wasm/go-results.edn
 gorun_aot_results=$root/test/wasm/go-aot-results.edn
 gorun_classes=$root/test/wasm/divergences-go.edn
 gorun_controls=$root/test/wasm/controls-go.txt
+# D625-3 (a) (the user, 2026-12-08): the measured budgets, RISC-V's form (test/asm/rv64i-goroot/budget.edn, RVS110 (a)): `"PROGRAM"
+# SECONDS` a line, the CPU seconds a listed program's run may take on wai (its measured time doubled, rounded up to a minute);
+# test/wasm/divergences-go.edn's :go-speed takes a timeout of a listed program only
+gorun_budget=$root/test/wasm/go-budget.edn
+
+# gorun_limit: limited's argument for the run of $p (gorun_one's) at $tmo: WAI_GO_SLOW times the action's limit when WAI_GO_SLOW is
+# set or $p has no budget, else its budget's CPU seconds (limited's CPU limit is five times its argument)
+gorun_limit() {
+  local b=
+  [ -n "${WAI_GO_SLOW:-}" ] || b=$(awk -v k="\"${p:-}\"" '$1 == k || $1 == "{" k { gsub(/[^0-9]/, "", $2); print $2; exit }' "$gorun_budget" 2>"$TMPDIR/wai-budget.err")
+  if [ -n "$b" ]; then echo $(( (b + 4) / 5 )); else echo $((tmo * ${WAI_GO_SLOW:-3})); fi
+}
 
 # goi's definitions of stderr_head and run_env, taken from bin/goi's text: they are in goi's reference key (declare -f), so the
 # keys made here are goi's
@@ -121,7 +133,7 @@ gorun_wai() {
   scratch=$o.tmpdir; rm -rf "$scratch"; mkdir -p "$scratch"
   local gcwork=$main/.tmp/goi-check env=() kv
   for kv in $(run_env); do env+=(--env "$kv"); done
-  (cd "$goroot/test" && GOMEMLIMIT=${WAI_GOMEMLIMIT:-1200MiB} ARBACE_MEM_GIB=0 WAI_AOT_STATS=${gorun_aot:+$o.aot} limited "$((tmo * ${WAI_GO_SLOW:-3}))" "${aexe:-$wai_exe}" run \
+  (cd "$goroot/test" && GOMEMLIMIT=${WAI_GOMEMLIMIT:-1200MiB} ARBACE_MEM_GIB=0 WAI_AOT_STATS=${gorun_aot:+$o.aot} limited "$(gorun_limit)" "${aexe:-$wai_exe}" run \
      --dir "$goroot=$goroot:ro" --dir "/tmp=$scratch" --env "PWD=$goroot/test" --env TMPDIR=/tmp ${env[@]+"${env[@]}"} \
      "$w" "$@" > "$o.out" 2> "$o.err.raw" < "$gorun_dir/empty") || st=$?
   rm -rf "$scratch"

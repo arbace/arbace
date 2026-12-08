@@ -37217,3 +37217,21 @@ number, RVS122 being taken; recorded in doc/asm/RISCV64-SURVEY.md). Left refused
 SCS3 (b) was the main session's recommendation, 2026-11-08) and WebAssembly's `:go-action` (2 rows; goi's check's rule), and
 WebAssembly's `:go-speed` until D625-3 (a)'s commit. `--judge --strict`: 4 problems (those three classes), no completeness changed.
 doc/CROPS-SCORE.md, "Decided (the user, 2026-12-08): D625-2 (a)". Alternative: (b) keep the check to three crops (not taken).
+
+## 2026-12-08 - queue 629: D625-3 (a), WebAssembly's go-speed by measured programs (branch 629-d625-prepared)
+
+The user's decision D625-3 (a) (2026-12-08, queue 625's finding 8): eval's `:go-speed` (`:budget`) took every "timeout: " row, so a
+hang would have left the denominator. As RISC-V's budget list (RVS110 (a), RVS118's rule): test/wasm/go-budget.edn holds each
+program's CPU budget, its measured CPU seconds doubled and rounded up to a minute; bin/lib/wai/go-run.bash's `gorun_limit` gives a
+listed program that CPU limit (WAI_GO_SLOW, when set, overrides it); the class lists its programs (`:programs`) with their measured
+`:seconds` and names the budget file; test/wasm/judge.ae's classify and reap's `asm-class :rows` restrict a class's `:match` to its
+`:programs` when it has them; crops.score's `budget-class-problems` refuses a `:budget` class that takes timeouts without
+`:programs`, a program without measured seconds, or one missing from its budget file (self-test controls for the first two). The
+measures, on this VM (Alpine aarch64 on an M2, GOMAXPROCS=2, two at once; wai's light driver built from the checkout by `bin/wai
+go --list`, each program built for wasip1/wasm by TamaGo's go1.27.1 as gorun_build does and run as gorun_wai does, to its end,
+busybox time's user + system): finprofiled.go 147.7 s (budget 300), fixedbugs/issue78081.go 82.3 s (180), fixedbugs/issue79186.go
+111.3 s (240); each exits 0 with empty stdout and stderr (no golden .out). `bin/wai go --list` itself could not judge them here: gc's
+reference is a linux/amd64 executable (status 126 on arm64), so the three were `go-gc-skip` in that run, and the main host's next
+`bin/wai go --record` judges them at the budgets (the class empties if they pass; the host's CPU may be slower than the M2's).
+Mutant: a timeout row put on helloworld.go is unclassed (reap: a problem), where before the change it was taken as a fourth budget
+row. test/wasm/go-results.edn is not re-recorded. Alternative: (b) keep `:match "^timeout: "` (not taken, the user).
