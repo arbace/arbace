@@ -2098,7 +2098,7 @@ covers what.
   its driver `llvm/utils/FileCheck/FileCheck.cpp` (`arbace/filecheck.ae`), and of `llvm/lib/Support/`: `Regex.cpp`
   (`arbace/filecheck/regex.ae`), `SourceMgr.cpp`, `raw_ostream.cpp`, `WithColor.cpp`, `Process.cpp` with `Unix/Process.inc`
   (the colour escapes), `Error.cpp`, `StringRef.cpp` (integer parsing) and `llvm/include/llvm/ADT/edit_distance.h`
-  (`arbace/filecheck/sm.ae`, `core.ae`), and `CommandLine.cpp` (`arbace/filecheck/cl.ae`); `arbace/filecheck/help.ae` holds the
+  (`arbace/filecheck/sm.ae`, `core.ae`), `xxhash.cpp` (`xxh3_64bits`) and `StringMap.cpp` (`arbace/filecheck/xxhash.ae`), and `CommandLine.cpp` (`arbace/filecheck/cl.ae`); `arbace/filecheck/help.ae` holds the
   texts of the tool's `--help`, `--help-hidden`, `--help-list`, `--help-list-hidden` and `--version` as LLVM's CommandLine prints
   them; all under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (llvm/test files in test/llvm/essential/,
   repr/llvm's verifier and tables)" below). `arbace/filecheck/regex.ae` also ports `llvm/lib/Support/regcomp.c`,
