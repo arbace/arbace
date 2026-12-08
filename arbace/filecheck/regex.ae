@@ -436,9 +436,51 @@
               (emit! p OOR2 0)
               (recur false prevback prevfwd))))))))
 
-;; the compiled regex (re_guts) and its memoized automata
+;; the compiled regex (re_guts) and its memoized automata; fixed: a Fixed plan or nil
 (deftype Re [^longs strip ^long nstates ^long firststate ^long laststate ^long cflags ^long nbol ^long neol
-             ^long nsub ^boolean backrefs ^long nplus ^String must ^objects sets ^long error ^HashMap dfas])
+             ^long nsub ^boolean backrefs ^long nplus ^String must ^objects sets ^long error ^HashMap dfas fixed])
+
+;; A strip that is a concatenation of single-character pieces (OCHAR, OANY, OANYOF), anchors (OBOL, OEOL) and
+;; parentheses, with no alternation, repetition, word boundary or back-reference, matches strings of one length only:
+;; its leftmost match is the first position at which every piece matches and every anchor holds. That is the match the
+;; engine finds (fast's first match end is the first match's, slow then finds that start, and dissect puts each paren
+;; at its offset, the last of a duplicated one winning), so the plan finds it by searching its longest run of OCHARs
+;; natively and checking the rest at each occurrence. kinds: a char (0-255), -1 any char, -2-i the set i.
+(deftype Fixed [^long len ^longs kinds ^String run ^long runoff ^longs bols ^longs eols ^longs gs ^longs ge])
+
+(defn- fixed-plan
+  "The Fixed plan of a strip, or nil when it is not a fixed-length concatenation or holds no OCHAR."
+  [^longs st ^long firststate ^long laststate ^long nsub]
+  (let [kinds (ArrayList.) bols (ArrayList.) eols (ArrayList.) gs (long-array (inc nsub) -1) ge (long-array (inc nsub) -1)
+        ok (loop [pc (inc firststate)]
+             (if (>= pc laststate)
+               true
+               (let [s (aget st pc) op (OP s) n (.size kinds)]
+                 (cond
+                   (== op OCHAR) (do (.add kinds (OPND s)) (recur (inc pc)))
+                   (== op OANY) (do (.add kinds -1) (recur (inc pc)))
+                   (== op OANYOF) (do (.add kinds (- -2 (OPND s))) (recur (inc pc)))
+                   (== op OBOL) (do (.add bols n) (recur (inc pc)))
+                   (== op OEOL) (do (.add eols n) (recur (inc pc)))
+                   (== op OLPAREN) (do (aset gs (OPND s) n) (recur (inc pc)))
+                   (== op ORPAREN) (do (aset ge (OPND s) n) (recur (inc pc)))
+                   :else false))))]
+    (when ok
+      (let [len (.size kinds)
+            ks (long-array len)
+            _ (dotimes [j len] (aset ks j (long (.get kinds j))))
+            [rs rl] (loop [j 0 cs 0 cl 0 bs 0 bl 0]          ;; the first longest run of chars
+                      (if (== j len)
+                        (if (> cl bl) [cs cl] [bs bl])
+                        (if (>= (aget ks j) 0)
+                          (let [cs (if (zero? cl) j cs) cl (inc cl)]
+                            (recur (inc j) cs cl bs bl))
+                          (if (> cl bl) (recur (inc j) 0 0 cs cl) (recur (inc j) 0 0 bs bl)))))
+            rs (long rs) rl (long rl)]
+        (when (pos? rl)
+          (let [sb (StringBuilder.)]
+            (loop [j rs] (when (< j (+ rs rl)) (.append sb (char (aget ks j))) (recur (inc j))))
+            (Fixed. len ks (.toString sb) rs (long-array (map long bols)) (long-array (map long eols)) gs ge)))))))
 
 (defn- findmust [^longs st ^long slen]
   ;; returns [must-or-nil bad?]
@@ -497,7 +539,8 @@
             _ (when (or bad1 bad2) (seterr! p REG_ASSERT))
             ^ArrayList sets (.-sets p)]
         (Re. st (alength st) firststate laststate cflags (reg p 6) (reg p 7) (reg p 5) (== 1 (reg p 8)) (long nplus)
-             must (.toArray sets) (reg p 2) (HashMap.))))))
+             must (.toArray sets) (reg p 2) (HashMap.)
+             (when (and (zero? (reg p 2)) (not (== 1 (reg p 8)))) (fixed-plan st firststate laststate (reg p 5))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; regengine.inc: the matcher
@@ -810,13 +853,60 @@
     -1
     (.indexOf s needle (int from) (int to))))
 
+(defn- fixed-match
+  "matcher's result for a Fixed plan on s[start, stop): the first p at which every piece matches and every anchor holds
+  (BOL at start or after a newline, EOL at stop or before one, as the engine's flags have them), with each
+  subexpression at its offset; nil when there is none."
+  [^Re g ^Fixed f ^String s ^long nmatch ^long start ^long stop]
+  (let [len (long (.-len f)) ^longs kinds (.-kinds f) ^String run (.-run f) runoff (long (.-runoff f))
+        ^longs bols (.-bols f) ^longs eols (.-eols f) ^objects sets (.-sets g)
+        nl (not (zero? (bit-and (.-cflags g) REG_NEWLINE)))
+        last (- stop len)
+        to (+ last runoff (.length run))
+        at? (fn [^long p]
+              (and (loop [j 0]
+                     (if (== j len)
+                       true
+                       (let [c (int (.charAt s (int (+ p j)))) k (aget kinds j)]
+                         (if (cond (>= k 0) (== c k)
+                                   (== k -1) (<= c 255)
+                                   :else (and (<= c 255) (ch-in? (aget sets (- -2 k)) c)))
+                           (recur (inc j))
+                           false))))
+                   (loop [i 0]
+                     (if (== i (alength bols))
+                       true
+                       (let [q (+ p (aget bols i))]
+                         (if (or (== q start) (and nl (== (int (.charAt s (int (dec q)))) 10))) (recur (inc i)) false))))
+                   (loop [i 0]
+                     (if (== i (alength eols))
+                       true
+                       (let [q (+ p (aget eols i))]
+                         (if (or (== q stop) (and nl (== (int (.charAt s (int q))) 10))) (recur (inc i)) false))))))]
+    (when (<= start last)
+      (loop [from (+ start runoff)]
+        (let [i (long (index-of s run from to))]
+          (when (>= i 0)
+            (let [p (- i runoff)]
+              (if (at? p)
+                (let [r (long-array (* 2 (max nmatch 1)) -1) ^longs gs (.-gs f) ^longs ge (.-ge f)]
+                  (aset r 0 p) (aset r 1 (+ p len))
+                  (loop [i 1] (when (and (< i nmatch) (< i (alength gs)))
+                                (when (>= (aget gs i) 0) (aset r (* 2 i) (+ p (aget gs i))))
+                                (when (>= (aget ge i) 0) (aset r (inc (* 2 i)) (+ p (aget ge i))))
+                                (recur (inc i))))
+                  r)
+                (recur (inc i))))))))))
+
 (defn- matcher
   "matcher(g, s, nmatch, pmatch, REG_STARTEND) on s[start, stop): nil (REG_NOMATCH) or a long[2*nmatch] of offsets
   into s (-1 for a subexpression that did not take part)."
   [^Re g ^String s ^long nmatch ^long start ^long stop]
   (let [must (.-must g)]
-    (if (and must (< (index-of s must start stop) 0))
-      nil
+    (cond
+      (.-fixed g) (fixed-match g (.-fixed g) s nmatch start stop)
+      (and must (< (index-of s must start stop) 0)) nil
+      :else
       (let [nsub (.-nsub g) gf (inc (.-firststate g)) gl (.-laststate g)
             pm (long-array (* 2 (inc nsub)) -1)
             m (M. g s start stop (long-array 1) pm (long-array (inc (.-nplus g))))
