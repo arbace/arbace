@@ -1245,6 +1245,45 @@
       (:default-value c) (not= v (first (default-of c)))
       :else true)))
 
+(defn- drop-opt-key
+  "The op form `v` (a vector) without the attribute `nm` in `:props` and `:attrs`, an emptied map's key and map removed."
+  [v ^String nm]
+  (let [k (b/key-form nm)]
+    (reduce (fn [v which]
+              (let [i (.indexOf ^java.util.List v which)]
+                (if (or (neg? i) (not (map? (nth v (inc i))))) v
+                    (let [m (dissoc (nth v (inc i)) k nm)]
+                      (if (empty? m)
+                        (into (subvec v 0 i) (subvec v (+ i 2)))
+                        (assoc v (inc i) m))))))
+            v [:props :attrs])))
+
+(defn drop-elided-defaults
+  "The forms with every attribute removed that OpFormatGen's printer elides as a default (genNonDefaultValueCheck): a
+  DefaultValuedOptionalAttr equal to its default, of an op the format engine prints. The custom print of such an op leaves it
+  out and the read of that print does not make it (an optional attribute is not populated), so MLIR's own op read again from
+  its print lacks it too (`transform.structured.vectorize %0 vector_sizes []`): the canonical judge's equality is taken up to
+  these (doc/mlir/FORMAT.md, DECISION 633-D2)."
+  [forms]
+  (letfn [(op [x]
+            (if-not (and (seq? x) (= 'op (first x)))
+              x
+              (let [nm (asm/op-name x)
+                    d (when (= :format (first (asm/op-parser nm))) (asm/op-def nm))
+                    drops (when d
+                            (for [a (:attributes d)
+                                  :let [c (attr-constraint a)]
+                                  :when (and (attr-optional? a) (:default-value c))
+                                  :let [dv (default-of c) val (asm/op-attr x (:name a))]
+                                  :when (and dv (some? val) (= val (first dv)))]
+                              (:name a)))
+                    v (reduce drop-opt-key (vec x) drops)
+                    i (.indexOf ^java.util.List v :regions)]
+                (with-meta (apply list (if (neg? i) v (assoc v (inc i) (mapv region (nth v (inc i)))))) (meta x)))))
+          (region [r]
+            (apply list 'region (map (fn [[h n args & ops]] (apply list h n args (map op ops))) (rest r))))]
+    (mapv op forms)))
+
 (defn- anchor-present?
   ";; genOptionalGroupPrinterAnchor."
   [ctx e]
