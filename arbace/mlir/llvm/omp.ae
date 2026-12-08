@@ -10,7 +10,8 @@
   (:require [arbace.mlir.llvm :as l]
             [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
             [arbace.mlir.llvm.cfg :as cfg]
-            [arbace.mlir.llvm.ompb :as ompb]))
+            [arbace.mlir.llvm.ompb :as ompb]
+            [arbace.mlir.llvm.debug :as dbg]))
 
 (set! *warn-on-reflection* true)
 
@@ -108,6 +109,166 @@
   (some #(and (seq? %) (= 'op (first %)) (#{"omp.cancel" "omp.cancellation_point"} (l/op-name %)))
         (tree-seq coll? seq (l/op-regions f))))
 
+(def ^:dynamic *omp-parents*
+  "The omp ops being converted around the current one, the outermost first (Operation::getParentOp's chain, as far as
+  opIsInSingleThread looks)."
+  [])
+
+(defn- in-single-thread?
+  "opIsInSingleThread: an omp.single or omp.critical around the op before any omp.parallel."
+  []
+  (boolean (some (fn [nm] (cond (#{"omp.single" "omp.critical"} nm) true (= "omp.parallel" nm) false :else nil))
+                 (reverse (butlast *omp-parents*)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Regions inlined (inlineConvertOmpRegions) and the scope of an isolated region's values
+
+(defmacro ^:private with-isolated-values
+  "The value mapping of an isolated region (omp.private's, omp.declare_reduction's) undone afterwards: its names may repeat the
+  function's (ModuleTranslation::forgetMapping)."
+  [& body]
+  `(let [saved# (java.util.HashMap. ^java.util.HashMap l/*vals*)]
+     (try ~@body
+          (finally (.clear ^java.util.HashMap l/*vals*) (.putAll ^java.util.HashMap l/*vals* saved#)))))
+
+(defn- set-ip-possibly-empty!
+  "setInsertPointForPossiblyEmptyBlock: before the block's terminator, else at its end (the builder's block by default)."
+  ([] (set-ip-possibly-empty! l/*insert*))
+  ([b] (if-let [t (cfg/terminator b)]
+         (cfg/restore-ip! [b (:id t)])
+         (cfg/set-ip-end! b))))
+
+(defn- convert-block-ops!
+  "ModuleTranslation::convertBlock of a block's operations at the end of the builder's block (its arguments ignored)."
+  [b]
+  (cfg/set-ip-end! l/*insert*)
+  (let [fnrec l/*fn*]
+    (doseq [o (l/mlir-block-ops b)]
+      (binding [l/*cur-loc* (dbg/translate-loc (l/op-loc o) (:sp @fnrec))] (l/convert-op! o)))))
+
+(defn- inline-convert-regions!
+  "inlineConvertOmpRegions: a region of one block converted into the builder's block (its terminator taken off and put back
+  after), else by convertOmpOpRegions (the builder then at the continuation's first insertion point). The values the region
+  yields (its terminator's operands, or the continuation's phis)."
+  [region block-name]
+  (let [blocks (l/region-blocks region)]
+    (cond
+      (empty? blocks) []
+      (= 1 (count blocks))
+      (let [b l/*insert*
+            t (cfg/terminator b)
+            trec (when t (cfg/take-inst! b (:id t)))]
+        (convert-block-ops! (first blocks))
+        (let [yielded (vec (l/operand-values (last (l/mlir-block-ops (first blocks)))))]
+          (when trec (cfg/put-inst-end! b trec l/*insert*))
+          yielded))
+      :else
+      (let [[cont phis] (convert-omp-op-regions! region block-name true)]
+        (cfg/restore-ip! [cont (cfg/first-non-phi-id cont)])
+        phis))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Private variables (PrivateVarsInfo, allocatePrivateVars, initPrivateVars, copyFirstPrivateVars, cleanupPrivateVars)
+
+(defn- sym-name [a] (let [a (l/resolve-alias a)] (if (and (seq? a) (= 'sym (first a))) (second a) (fail (str "a symbol reference " (pr-str a))))))
+
+(defn- lookup-symbol
+  "SymbolTable::lookupNearestSymbolFrom of a top-level op of the kind."
+  [kind nm]
+  (or (some #(when (and (= kind (l/op-name %)) (= nm (l/attr % :sym_name))) %) (:ops @l/*m*))
+      (fail (str "the symbol " nm " (" kind ")"))))
+
+(defn- region-entry-args [region] (mapv first (l/mlir-block-args (first (l/region-blocks region)))))
+
+(defn- private-vars-info
+  "PrivateVarsInfo: the private clause's block arguments (from `start`), the variables and their omp.private ops."
+  [f vars start]
+  (let [args (region-entry-args (first (l/op-regions f)))
+        syms (let [a (l/resolve-alias (l/attr f :private_syms))] (if (sequential? a) a []))]
+    {:args (subvec args start (+ start (count vars)))
+     :vars vars
+     :decls (mapv #(lookup-symbol "omp.private" (sym-name %)) syms)
+     :llvm (atom [])}))
+
+(defn- region-n [decl k] (nth (l/op-regions decl) k))
+(defn- firstprivate? [decl] (= "firstprivate" (l/enum-str (l/attr decl :data_sharing_type))))
+
+(defn- allocate-private-vars!
+  "allocatePrivateVars: the alloca block split at its terminator (omp.region.after_alloca), an alloca omp.private.alloc of
+  each private type before the alloca block's new terminator. The block after the allocas."
+  [info [ab _]]
+  (let [after (cfg/with-ip [ab (cfg/term-id ab)]
+                (cfg/split-bb! l/*fn* true "omp.region.after_alloca"))]
+    (cfg/with-guard
+      (doseq [d (:decls info)]
+        (cfg/restore-ip! [ab (cfg/term-id ab)])
+        (when (not= (ompb/alloca-as) (ompb/default-target-as))
+          (ompb/orefuse "a private variable's addrspacecast (the alloca address space not the program's)"))
+        (swap! (:llvm info) conj (ompb/alloca! (l/ltype (l/attr d :type)) "omp.private.alloc"))))
+    after))
+
+(defn- init-private-vars!
+  "initPrivateVars: a block omp.private.init split off at the builder, each init region inlined there with its mold and private
+  arguments, the clause's block argument mapped to the value it yields."
+  [info]
+  (when (seq (:args info))
+    (let [init-b (cfg/split-bb! l/*fn* true "omp.private.init")]
+      (set-ip-possibly-empty! init-b)
+      (doseq [[i d] (map-indexed vector (:decls info))]
+        (let [region (region-n d 0)
+              pv (nth @(:llvm info) i)
+              v (if (empty? (l/region-blocks region))
+                  pv
+                  (with-isolated-values
+                    (let [[mold priv] (region-entry-args region)]
+                      (l/map-value! mold (l/value-of (nth (:vars info) i)))
+                      (l/map-value! priv pv)
+                      (let [ys (inline-convert-regions! region "omp.private.init")]
+                        (when-not (= 1 (count ys)) (fail "expected one allocation to be yielded"))
+                        (first ys)))))]
+          (swap! (:llvm info) assoc i v)
+          (l/map-value! (nth (:args info) i) v)
+          (set-ip-possibly-empty!))))))
+
+(defn- copy-first-private-vars!
+  "copyFirstPrivateVars: when a firstprivate is among them, a block omp.private.copy split off at the builder, each
+  firstprivate's copy region inlined with the original and the private variable, then (`barrier?` and not in a single
+  thread) an explicit barrier."
+  [info barrier?]
+  (when (some firstprivate? (:decls info))
+    (let [copy-b (cfg/split-bb! l/*fn* true "omp.private.copy")]
+      (set-ip-possibly-empty! copy-b)
+      (doseq [[i d] (map-indexed vector (:decls info)) :when (firstprivate? d)]
+        (let [region (region-n d 1)
+              [mold priv] (region-entry-args region)
+              [mt pt] (map second (l/mlir-block-args (first (l/region-blocks region))))
+              materialize (fn [t v] (if (or (ir/ptr-type? (l/ltype t)) (not (ir/ptr-type? (:t v)))) v
+                                        (ompb/orefuse "a copy region's by-value argument (materializeRegionArgValue's load)")))]
+          (with-isolated-values
+            (l/map-value! mold (materialize mt (l/value-of (nth (:vars info) i))))
+            (l/map-value! priv (materialize pt (nth @(:llvm info) i)))
+            (inline-convert-regions! region "omp.private.copy"))
+          (set-ip-possibly-empty!)))
+      (when (and barrier? (not (in-single-thread?)))
+        (cfg/restore-ip! (ompb/create-barrier! :barrier false true))))))
+
+(defn- inline-cleanup!
+  "inlineOmpRegionCleanup: each non-empty cleanup region inlined at the builder (before its block's terminator), its argument
+  the variable (loaded first when `load?`)."
+  [regions vars region-name load?]
+  (doseq [[region v] (map vector regions vars) :when (seq (l/region-blocks region))]
+    (when-let [t (cfg/terminator l/*insert*)] (cfg/restore-ip! [l/*insert* (:id t)]))
+    (with-isolated-values
+      (let [[a] (l/mlir-block-args (first (l/region-blocks region)))
+            v (if load? (ompb/load! (l/ltype (second a)) v nil) v)]
+        (l/map-value! (first a) v)
+        (inline-convert-regions! region region-name)))))
+
+(defn- cleanup-private-vars!
+  "cleanupPrivateVars: the dealloc regions inlined (omp.private.dealloc) on the private variables."
+  [info]
+  (inline-cleanup! (mapv #(region-n % 2) (:decls info)) @(:llvm info) "omp.private.dealloc" false))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; The constructs
 
@@ -126,14 +287,14 @@
   (when (> (count (:num_threads_vars s)) 1) (todo! f "num_threads with multi-dimensional values")))
 
 (defn- convert-parallel!
-  "convertOmpParallel: createParallel with the body (allocatePrivateVars' split, the region converted as omp.par.region under
-  an alloca frame), the privatization callback (the value itself), the finalization callback (a cancellation barrier when
-  cancellable)."
+  "convertOmpParallel: createParallel with the body (allocatePrivateVars, initPrivateVars, copyFirstPrivateVars, the region
+  converted as omp.par.region under an alloca frame), the privatization callback (the value itself), the finalization callback
+  (the private variables' dealloc regions; a cancellation barrier when cancellable)."
   [f]
   (let [s (segs f)
         _ (check-parallel! f s)
-        _ (when (seq (:private_vars s)) (ompb/orefuse "omp.parallel's private clause (O2b)"))
         _ (when (seq (:reduction_vars s)) (ompb/orefuse "omp.parallel's reduction clause (O2b)"))
+        info (private-vars-info f (:private_vars s) 0)
         cancellable? (construct-cancellable? f)
         region (first (l/op-regions f))
         if-cond (when-let [c (first (:if_expr s))] (l/value-of c))
@@ -141,17 +302,18 @@
         pb (when-let [a (l/attr f :proc_bind_kind)] (l/enum-str a))
         [alloca-ip dealloc] (find-alloc-insert-points!)
         body-gen (fn [alloca-ip code-ip _exit]
-                   ;; allocatePrivateVars: the alloca block split at its terminator (the builder kept)
-                   (let [[ab _] alloca-ip]
-                     (cfg/with-ip [ab (cfg/term-id ab)] (cfg/split-bb! l/*fn* true "omp.region.after_alloca")))
+                   (allocate-private-vars! info alloca-ip)
                    (let [ab (first alloca-ip)
                          alloca-ip [ab (cfg/term-id ab)]]
                      (cfg/restore-ip! code-ip)
+                     (init-private-vars! info)
+                     (copy-first-private-vars! info (l/flag? f :private_needs_barrier))
                      (binding [*alloc-stack* (conj *alloc-stack* {:ip alloca-ip :dealloc dealloc})]
                        (convert-omp-op-regions! region "omp.par.region" false))))
         fini (fn [code-ip]
                (let [old (cfg/ip)]
                  (cfg/restore-ip! code-ip)
+                 (cleanup-private-vars! info)
                  (when cancellable? (ompb/create-barrier! :unknown false false))
                  (cfg/restore-ip! old)))
         priv (fn [_alloca-ip code-ip _v inner] [code-ip inner])
@@ -175,7 +337,8 @@
       (nil? l/*insert*) (refuse (str "the top-level operation " nm))
       (ompb/target-device?) (ompb/orefuse (str "the operation " nm " on the target device (O5)"))
       :else
-      (case nm
+      (binding [*omp-parents* (conj *omp-parents* nm)]
+       (case nm
         "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
         "omp.taskyield" (ompb/create-taskyield!)
         ;; the list is ignored (__kmpc_flush takes none)
@@ -185,7 +348,7 @@
                          (when (l/flag? f :nowait) (todo! f "nowait"))
                          (ompb/create-taskwait!))
         "omp.parallel" (convert-parallel! f)
-        (refuse (str "the operation " nm))))))
+        (refuse (str "the operation " nm)))))))
 
 (defn- bool-attr
   "A BoolAttr's value; another attribute is amendOperation's failure."
