@@ -5,7 +5,7 @@
   same forms: the defaults populated, the enums stored as MLIR stores them) and errors (MLIR's message), then
   test/mlir/controls-format.edn's negative controls (GTS81 (a)): a case judged against another case's reference, or with a
   piece of the engine's semantics taken away (populateDefaultAttrs, shouldEmitSpaceBefore, a trait the types are resolved by,
-  an enum's stringify), or an error case against another's message or a boundary value the range check must take, must
+  an enum's stringify, a property's printer), or an error case against another's message or a boundary value the range check must take, must
   fail; each `_check/` must pass. Any other outcome fails the verb."
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
@@ -65,6 +65,25 @@
       :error-text (let [got (:msg (:error (m/read-section (:text c))))
                         want (nth (first (filter #(= (:reference c) (first %)) (:errors cases))) 2)]
                     (boolean (and got (.contains ^String got ^String want))))
+      ;; a property's printer forced wrong (queue 633, D2): the canonical case must no longer pass
+      :prop-printer (let [[_ t _ want] (first (filter #(= (:subject c) (first %)) (:canonical cases)))
+                          want (or want t)
+                          orig @#'arbace.repr.mlir.props/print-text
+                          wrong (case (:wrong c)
+                                  :none orig
+                                  :drop-mnemonic (fn [fam v] (orig (dissoc fam :mnemonic) v))
+                                  :flip-unit (fn [fam v] (orig fam (if (= :unit (:kind fam)) (not v) v)))
+                                  :int-plus-one (fn [fam v] (orig fam (if (= :int (:kind fam)) (inc (long v)) v))))]
+                      (with-redefs-fn {#'arbace.repr.mlir.props/print-text wrong}
+                        #(and (= (canonical t) want) (passes? t))))
+      ;; an inferReturnTypes port replaced by a wrong one (queue 633, D2): the custom text's forms must differ from the generic's
+      :infer-wrong (let [^java.util.Map fns @#'arbace.repr.mlir.format/infer-fns
+                         op (:op c) saved (.get fns op)
+                         [cu ge] (gen (:subject c))]
+                     (try (when (= :first-operand (:wrong c))
+                            (.put fns op (fn [p state] [(first (asm/state-operand-types state))])))
+                          (let [f (forms-of cu)] (and (some? f) (= f (forms-of ge))))
+                          (finally (.put fns op saved))))
       :enum-swap (let [t (text-of (:subject c))
                        orig @#'arbace.repr.mlir.format/stringify
                        sw {(:a c) (:b c) (:b c) (:a c)}]
