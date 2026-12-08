@@ -172,7 +172,7 @@ non-passes by class:
 | `:options` | 5 | an mlir-opt option the printer does not map (above) |
 | `:op-unknown` | 3 | a test extension's transform op not in the ODS table |
 | `:printed-generic` | 2 | written generic, its custom printer not ported (test.polyfor) or refused (llvm.getelementptr's property) |
-| `:name-hooks-uses` | 2 | omp.new_cli's and omp.canonical_loop's name hooks walk the values' uses |
+| `:name-hooks-uses` | 2 | omp.new_cli's and omp.canonical_loop's name hooks walk the values' uses (since E1c: ported, the class gone) |
 | `:other-tools` | 2 | mlir-rewrite, mlir-transform-opt |
 | `:defaults` | 1 | `IR/core-ops.mlir`: the generic read does not populate ODS defaults (arith's fastmath): D's follow-up |
 
@@ -182,9 +182,17 @@ bytecode, a dialect's syntax or a tool. The measure moved from 56 (the first ful
 aliases, ports of the reader blockers), 91 (E1b's ports merged) to 95 (the file metadata, the skip-regions, pretty
 debug-info and resource-limit options).
 
+Since queue 633's E1c (2026-12-08, on `mlir2-E1-ops` after `mlir2-1208` `c70058c23`): `rename` builds the ops' parents and
+their results' uses (`value-uses`: an operand is the value its name has in the innermost region defining it) and binds them for
+the hooks as `names/*parent-of*` and `names/*uses-of*`; omp's hooks (OpenMPDialect.cpp's `NewCliOp::getAsmResultNames` with
+`decodeCli`, `CanonicalLoopOp::getAsmBlockArgumentNames`, both through `generateLoopNestingName`) are in
+`arbace.repr.mlir.ops.omp`, and `:name-hooks-uses` is gone (its two files and `cli-canonical_loop.mlir` pass; the control
+`:broken-result-names-omp`). `vector.mask` prints its masked op by its identity, custom as read, without results
+(`asm/print-custom-or-generic-op`'s `results?`). The measure with D2 merged: 107 of 184 pass, 57 fail, 20 refused, 12 controls.
+
 ## What is left
 
-- The printer: `-mlir-print-value-users` and the omp name hooks (both need the values' uses: a use table in `rename`, and
-  the op ids SSANameState gives ops without results under that flag).
+- The printer: `-mlir-print-value-users` (it needs the op ids SSANameState gives ops without results under that flag; the
+  use table is there since E1c).
 - The reader blockers (`:custom-cpp`, `:custom-directive`): track P, measured by this check.
 - `:format-refusal`, `:defaults`: D2. `:bytecode`: L. `:dialect-attr-type`: F's follow-up.
