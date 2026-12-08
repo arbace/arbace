@@ -569,6 +569,37 @@
             (contains? o :regions) (update :regions (fn [rs] (mapv #(rename-region st % scopes comments) rs))))]
     (rebuild op (result-defs st op) (mapv resolve (nth op 3)) o)))
 
+(defn- value-uses
+  "The ops' parents and their results' uses, for the name hooks that need them (names/*parent-of*, names/*uses-of*):
+  [parents uses], parents op -> [parent-op region-index block], uses op -> {result-index [[owner-op operand-index] ...]}.
+  An operand is the value its name has in the innermost region that defines it (the regions' scopes, as the parser
+  resolves names), the uses in the text's order."
+  [top]
+  (let [parents (IdentityHashMap.)
+        uses (IdentityHashMap.)]
+    ((fn walk-op [op scopes]
+       (doseq [[i v] (map-indexed vector (nth op 3)) :when (symbol? v)]
+         (when-let [[d r] (some #(.get ^HashMap % (use-key v)) scopes)]
+           (when d
+             (let [^HashMap m (or (.get uses d) (let [m (HashMap.)] (.put uses d m) m))
+                   ^ArrayList l (or (.get m r) (let [l (ArrayList.)] (.put m r l) l))]
+               (.add l [op i])))))
+       (doseq [[ri r] (map-indexed vector (op-regions op))]
+         (let [defs (HashMap.)]
+           ;; a block's arguments shadow an outer value of their name (no op defines them)
+           (doseq [blk (rest r) a (nth blk 2)] (.put defs [(name (first a)) 0] [nil nil]))
+           (doseq [blk (rest r) o (drop 3 blk)]
+             (let [start (atom 0)]
+               (doseq [[base cnt] (result-groups (nth o 1))]
+                 (dotimes [k cnt] (.put defs [base k] [o (Long/valueOf (+ (long @start) k))]))
+                 (swap! start + (long cnt)))))
+           (let [scopes (cons defs scopes)]
+             (doseq [blk (rest r) o (drop 3 blk)]
+               (.put parents o [op ri blk])
+               (walk-op o scopes))))))
+     top ())
+    [parents uses]))
+
 (defn rename
   "The top op with its values and blocks named as SSANameState names them: [op comments], `comments` the labels'
   predecessor comments by block (an IdentityHashMap)."
@@ -577,7 +608,12 @@
         _ ((fn walk [op] (doseq [[base _] (result-groups (nth op 1))] (.put defs base op))
              (doseq [r (op-regions op) blk (rest r) o (drop 3 blk)] (walk o)))
            top)
-        st (binding [names/*defining-op* (fn [v] (.get defs (first (use-key v))))] (number-values top opts))
+        [^IdentityHashMap parents ^IdentityHashMap uses] (value-uses top)
+        st (binding [names/*defining-op* (fn [v] (.get defs (first (use-key v))))
+                     names/*parent-of* (fn [op] (.get parents op))
+                     names/*uses-of* (fn [op r] (let [^HashMap m (.get uses op)]
+                                                  (if m (vec (or (.get m (Long/valueOf (long r))) [])) [])))]
+             (number-values top opts))
         comments (IdentityHashMap.)]
     [(rename-op st top () (HashMap.) comments) comments]))
 
