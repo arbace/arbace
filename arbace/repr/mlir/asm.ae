@@ -54,27 +54,37 @@
 
 (defn strip-ns "A C++ class's name without its namespaces." ^String [^String c] (let [i (.lastIndexOf c "::")] (if (neg? i) c (subs c (+ i 2)))))
 
+(defn- class-key
+  "A class's key in the registries: its full name without the leading `::` (two dialects' classes may share a name:
+  mlir::arith::IntegerOverflowFlagsAttr, mlir::LLVM::IntegerOverflowFlagsAttr); a name given without namespace its own key."
+  ^String [^String c]
+  (let [c (.trim c) c (if (.startsWith c "::") (subs c 2) c)]
+    (if (neg? (.indexOf c "::")) (str "classbare:" c) (str "class:" c))))
+
+(defn- class-entry-of "The registration of the class `c`: by its full name, else by its bare name." [^ConcurrentHashMap reg ^String c]
+  (or (.get reg (class-key c)) (.get reg (str "classbare:" (strip-ns (.trim c))))))
+
 (defn register-attr-def!
   "An AttrDef's parser (after its mnemonic, (f p type)) and printer; with :cpp-class also its class's (the op formats'
   parseCustomAttributeWithFallback)."
   [^String dialect ^String mnemonic m]
   (.put attr-def-registry (str dialect "." mnemonic) m)
-  (when-let [c (:cpp-class m)] (.put attr-def-registry (str "class:" (strip-ns c)) m)))
+  (when-let [c (:cpp-class m)] (.put attr-def-registry (class-key c) m)))
 
 (defn register-type-def! "A TypeDef's parser (after its mnemonic, (f p)) and printer; with :cpp-class also its class's." [^String dialect ^String mnemonic m]
   (.put type-def-registry (str dialect "." mnemonic) m)
-  (when-let [c (:cpp-class m)] (.put type-def-registry (str "class:" (strip-ns c)) m)))
+  (when-let [c (:cpp-class m)] (.put type-def-registry (class-key c) m)))
 
 (defn attr-class-parser "The registered parser of the attribute class `cpp-class` (with or without namespace), or nil." [^String cpp-class]
-  (:parse (.get attr-def-registry (str "class:" (strip-ns cpp-class)))))
+  (:parse (class-entry-of attr-def-registry cpp-class)))
 (defn attr-class-printer
   "The registered printStrippedAttrOrType of the attribute class `cpp-class`: (f form) -> the text after the mnemonic, or nil."
   [^String cpp-class]
-  (:print-stripped (.get attr-def-registry (str "class:" (strip-ns cpp-class)))))
+  (:print-stripped (class-entry-of attr-def-registry cpp-class)))
 (defn type-class-printer "The registered stripped printer of the type class `cpp-class`, or nil." [^String cpp-class]
-  (:print-stripped (.get type-def-registry (str "class:" (strip-ns cpp-class)))))
+  (:print-stripped (class-entry-of type-def-registry cpp-class)))
 (defn type-class-parser "The registered parser of the type class `cpp-class`, or nil." [^String cpp-class]
-  (:parse (.get type-def-registry (str "class:" (strip-ns cpp-class)))))
+  (:parse (class-entry-of type-def-registry cpp-class)))
 
 (defn register-form-printer!
   "The printer of a form that is not builtin's: its head -> (f form), the form's whole text (`#llvm.linkage<internal>`);
@@ -309,7 +319,7 @@
   ([p type cpp-class]
    (if (l/is? p :hash)
      (b/parse-attr p type)
-     (if-let [f (when cpp-class (:parse (.get attr-def-registry (str "class:" (strip-ns cpp-class)))))]
+     (if-let [f (when cpp-class (:parse (class-entry-of attr-def-registry cpp-class)))]
        (f p type)
        (b/parse-attr p type)))))
 
@@ -320,19 +330,19 @@
   ([p cpp-class]
    (if (l/is? p :bang)
      (b/parse-type p)
-     (if-let [f (when cpp-class (:parse (.get type-def-registry (str "class:" (strip-ns cpp-class)))))]
+     (if-let [f (when cpp-class (:parse (class-entry-of type-def-registry cpp-class)))]
        (f p)
        (b/parse-type p)))))
 
 (defn register-attr-class!
   "The parser of an attribute def by its C++ class (for parseCustomAttributeWithFallback in op formats): (f p type). The class
-  is named with or without its namespace (`::mlir::LLVM::LinkageAttr` or `LinkageAttr`); register-attr-def! with a :cpp-class
-  registers it too."
+  is named with its namespaces (`::mlir::LLVM::LinkageAttr`, looked up by them) or without (`LinkageAttr`, the fallback for
+  any namespace); register-attr-def! with a :cpp-class registers it too."
   [^String cpp-class m]
-  (.put attr-def-registry (str "class:" (strip-ns cpp-class)) m))
+  (.put attr-def-registry (class-key cpp-class) m))
 
 (defn register-type-class! "The parser of a type def by its C++ class: (f p)." [^String cpp-class m]
-  (.put type-def-registry (str "class:" (strip-ns cpp-class)) m))
+  (.put type-def-registry (class-key cpp-class) m))
 
 (defn- named-attr-list
   ";; AsmParser/Parser.cpp: Parser::parseAttributeDict into a NamedAttrList: [[NAME VALUE] ...] in written order, NAME a
