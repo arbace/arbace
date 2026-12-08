@@ -141,7 +141,9 @@
   (or (:default-dialect (.get op-registry name)) (get default-dialect-table name) ""))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the custom operation's frame (on the parser state's op-frames stack): [name name-loc item-start depth results]
+;; the custom operation's frame (on the parser state's op-frames stack): [name name-loc item-start depth empties], empties
+;; the regions read without blocks with the index of the item their `{` ended (parse-region; queue 633 D2)
+;; P (queue 633): and at index 5 the results as written (get-num-results, get-result-name)
 
 (defn- frame ^objects [p] (let [^ArrayList fs (l/op-frames p)] (when-not (.isEmpty fs) (.get fs (dec (.size fs))))))
 
@@ -160,13 +162,13 @@
   ";; AsmParser/Parser.cpp: CustomOpAsmParser::getNumResults: the number of results the text binds to the op (a group `%q:3`
   counts 3; queue 633, track P)."
   ^long [p]
-  (count (result-entries (aget (frame p) 4))))
+  (count (result-entries (aget (frame p) 5))))
 
 (defn get-result-name
   ";; AsmParser/Parser.cpp: CustomOpAsmParser::getResultName(resultNo): [name number] of the result, the name without its
   `%`, the number its index in its group (`%q:3`'s second is [\"q\" 1]); nil past the end (queue 633, track P)."
   [p ^long i]
-  (get (result-entries (aget (frame p) 4)) i))
+  (get (result-entries (aget (frame p) 5)) i))
 
 (defn emit-error
   ";; AsmParser/AsmParserImpl.h: CustomOpAsmParser::emitError: MLIR's message at `loc` (an offset; the current token by
@@ -275,11 +277,13 @@
     (if (< (.bitLength v) 64) (.longValue v) (bigint v))))
 
 (defn parse-optional-integer
-  ";; AsmParser/Parser.cpp: Parser::parseOptionalInteger: `-`? an integer token (hexadecimal too), its value (a long, a bigint
-  past 64 bits), or nil."
+  ";; AsmParser/Parser.cpp: Parser::parseOptionalInteger: the keywords `false` and `true` (0 and 1; queue 633, D2), `-`? an
+  integer token (hexadecimal too), its value (a long, a bigint past 64 bits), or nil."
   [p]
   (let [k (l/kind p)]
     (cond
+      (l/consume-kw-if! p "false") 0
+      (l/consume-kw-if! p "true") 1
       (identical? k :int) (let [v (int-token-value (l/spelling p) false)] (l/consume! p) v)
       (and (identical? k :minus) (= :int (first (l/next-token (l/text p) (l/tend p)))))
       (do (l/consume! p) (let [v (int-token-value (l/spelling p) true)] (l/consume! p) v))
@@ -594,17 +598,21 @@
 (defn parse-region
   ";; AsmParser/Parser.cpp: OperationParser::parseRegion and parseRegionBody: a region form (doc/mlir/SPEC.md §5), its entry
   block's arguments `arguments` (Argument maps with their types; named, so the entry block takes no label). The region's
-  `{` closes the op's current item for mode :full and its `}` starts the next."
+  `{` closes the op's current item for mode :full and its `}` starts the next. A region read without blocks (`{}`) is
+  noted in the frame: when the op's form keeps it so (a printer may leave it out: LLVMFuncOp's declaration), the two
+  items are one again (parse-custom-operation), as print-region prints it in :full (queue 633 D2)."
   ([p arguments] (parse-region p arguments false))
   ([p arguments enable-name-shadowing]
    (let [^objects f (frame p)
          _ (l/expect! p :lbrace "expected '{' to begin a region")
+         i (.size (l/items p))
          _ (l/push-item! p (long (aget f 2)) (l/prev-end p))
          named (filter :ssa arguments)
          r (g/parse-region-body p (inc (long (aget f 3))) (when (seq named) (mapv argument->block-arg arguments)))
          close (l/tstart p)]
      (l/expect! p :rbrace "expected '}'")
      (aset f 2 (Long/valueOf close))
+     (when (empty? (rest r)) (.add ^ArrayList (aget f 4) (object-array [r (Long/valueOf i)])))
      r)))
 
 (defn parse-optional-region ";; CustomOpAsmParser::parseOptionalRegion: nil when no `{`." ([p arguments] (parse-optional-region p arguments false))
@@ -687,7 +695,7 @@
   -> [props-map missing]: the props map with the ODS attributes' default values the text left out, `missing` the name of an
   attribute whose default value the engine cannot make (the op is then refused, never guessed), else nil."} default-populator (atom nil))
 
-(declare custom-throw)
+(declare custom-throw op-regions)
 
 (defn- key-of [^String n] (b/key-form n))
 
@@ -701,11 +709,26 @@
         attrs (vec (st-list state "attrs"))
         props (vec (st-list state "props"))
         seen (java.util.HashSet.)]
-    (doseq [[k] (concat props attrs)]
+    ;; Parser.cpp:1659: opState.attributes.findDuplicate(), the attributes alone: an inherent attribute the attribute
+    ;; dictionary writes beside the properties a parser set (the segment sizes) is no duplicate, its value wins
+    ;; (Operation::setAttrs' setInherentAttr; pm below)
+    (doseq [[k] attrs]
       (when-not (.add seen k)
         (l/fail! p (str "attribute '" k "' occurs more than once in the attribute list") name-loc)))
     (let [inh (if def (inherent-attr-names def) #{})
-          pm (into {} (map (fn [[k v]] [(key-of k) v])) (concat props (filter (fn [[k]] (inh k)) attrs)))
+          pm (into {} (map (fn [[k v]] [(key-of k) v])) props)
+          ;; Operation::setAttrs: an inherent attribute of the dictionary set through setInherentAttr over the properties
+          ;; the parser set; the segment sizes' setInherentAttr ignores an array that is no DenseI32ArrayAttr of the
+          ;; properties' length (OpDefinitionsGen's genPropertiesSupport), so the computed sizes stay (queue 633, D2)
+          pm (reduce (fn [pm [k v]]
+                       (let [kk (key-of k) cur (get pm kk)
+                             n-of (fn [a] (when (and (seq? a) (= 'array (first a)) (= 'i32 (second a)) (vector? (nth a 2 nil)))
+                                            (count (nth a 2))))]
+                         (if (and cur (#{"operandSegmentSizes" "resultSegmentSizes"} k)
+                                  (not (and (n-of v) (= (n-of v) (n-of cur)))))
+                           pm
+                           (assoc pm kk v))))
+                     pm (filter (fn [[k]] (inh k)) attrs))
           am (into {} (map (fn [[k v]] [(key-of k) v])) (remove (fn [[k]] (inh k)) attrs))
           pm (if-let [f (and def @default-populator)]
                (let [[pm2 missing] (f def pm)]
@@ -839,7 +862,7 @@
     (let [state (new-state nm)
           ^ArrayList frames (l/op-frames p)
           ^ArrayList dd (l/default-dialects p)
-          fr (object-array [nm (Long/valueOf name-loc) (Long/valueOf start) (Long/valueOf depth) (vec results)])]
+          fr (object-array [nm (Long/valueOf name-loc) (Long/valueOf start) (Long/valueOf depth) (ArrayList.) (vec results)])]
       (.add frames fr)
       (.add dd (default-dialect-of nm))
       (try (f p state)
@@ -852,6 +875,17 @@
             (when (zero? nres) (l/fail! p "cannot name an operation with no results" start))
             (when-not (= nres want) (l/fail! p (str "operation defines " nres " results but was provided " want " to bind") start))))
         (l/push-item! p (long (aget fr 2)) (l/prev-end p))
+        ;; a region read as `{}` and kept without blocks in the op's form: its `{` and `}` in the op's item (parse-region),
+        ;; the last first so the indices hold
+        (let [^ArrayList empties (aget fr 4)]
+          (when-not (.isEmpty empties)
+            (let [rs (op-regions op) ^ArrayList its (l/items p)]
+              (doseq [^objects e (reverse (vec empties))
+                      :let [r (aget e 0) i (long (aget e 1))]
+                      :when (and (empty? (rest r)) (some #(identical? r %) rs) (< (inc i) (.size its)))]
+                (let [^longs a (.get its (int i)) ^longs b (.get its (int (inc i)))]
+                  (aset b 0 (aget a 0))
+                  (.remove its (int i)))))))
         (with-meta op {:mlir/form :custom :mlir/at name-loc})))))
 
 (reset! g/custom-op-hook parse-custom-operation)
@@ -1054,20 +1088,25 @@
 
 (defn print-region
   ";; IR/AsmPrinter.cpp: OperationPrinter::printRegion: `{`, the blocks (the default dialect of the region's op pushed), `}`;
-  the `{` ends the op's current item and the `}` starts its next."
+  the `{` ends the op's current item and the `}` starts its next. In mode :full a region without blocks is `{}` in the op's
+  item, as parse-region reads it."
   ([q r] (print-region q r true true false))
   ([q r print-entry-block-args] (print-region q r print-entry-block-args true false))
   ([q r print-entry-block-args print-block-terminators] (print-region q r print-entry-block-args print-block-terminators false))
   ([q r print-entry-block-args print-block-terminators print-empty-block]
-   (if pr/*skip-regions*
-     (print-string q "{...}")
-   (let [^objects f (q-frame q) depth (long (aget f 1)) dd (q-dd q)]
-     (print-string q "{")
-     (flush-item! q depth)
-     (.add dd (default-dialect-of (op-name (aget f 0))))
-     (print-blocks q r depth print-entry-block-args print-block-terminators print-empty-block)
-     (.remove dd (int (dec (.size dd))))
-     (print-string q "}")))))
+   (cond
+     ;; --mlir-print-skip-regions (E2b)
+     pr/*skip-regions* (print-string q "{...}")
+     ;; a region without blocks in mode :full (D2)
+     (and (q-full? q) (empty? (rest r))) (print-string q "{}")
+     :else
+     (let [^objects f (q-frame q) depth (long (aget f 1)) dd (q-dd q)]
+       (print-string q "{")
+       (flush-item! q depth)
+       (.add dd (default-dialect-of (op-name (aget f 0))))
+       (print-blocks q r depth print-entry-block-args print-block-terminators print-empty-block)
+       (.remove dd (int (dec (.size dd))))
+       (print-string q "}")))))
 
 (defn op-printer "The printer of the op `nm`: the registry's, else the format engine's, else nil (generic)." [^String nm]
   (let [entry (.get op-registry nm)

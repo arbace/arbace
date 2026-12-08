@@ -76,11 +76,25 @@
     (asm/print-string q ", ")
     (asm/print-successor-and-use-list q b2 (drop k1 vs) (drop k1 ts))))
 
+(defn- decl-parse
+  "asmunit.decl {...}?  (an optional region, printed only when it has blocks: LLVMFuncOp's declaration; queue 633 D2)"
+  [p st]
+  (asm/add-region! st (or (asm/parse-optional-region p []) (list 'region))))
+
+(defn- decl-print [q op]
+  (let [r (first (asm/op-regions op))]
+    (when (seq (rest r)) (asm/print-string q " ") (asm/print-region q r))))
+
+(defn- body-parse "asmunit.body {...}  (a region always printed)" [p st] (asm/add-region! st (asm/parse-region p [])))
+(defn- body-print [q op] (asm/print-string q " ") (asm/print-region q (first (asm/op-regions op))))
+
 (defn register-toys! []
   (asm/register-op! "asmunit.toy" {:parse toy-parse :print toy-print})
   (asm/register-op! "asmunit.loop" {:parse loop-parse :print loop-print :default-dialect "asmunit"})
   (asm/register-op! "asmunit.end" {:parse (fn [p st] nil) :print (fn [q op] nil)})
-  (asm/register-op! "asmunit.br" {:parse br-parse :print br-print}))
+  (asm/register-op! "asmunit.br" {:parse br-parse :print br-print})
+  (asm/register-op! "asmunit.decl" {:parse decl-parse :print decl-print})
+  (asm/register-op! "asmunit.body" {:parse body-parse :print body-print}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the parser functions: [label TEXT (fn [p] value) expected]
@@ -155,7 +169,16 @@
                                                      (op [] asmunit.end [] :type (fn [] []))))]
           :type (fn [index] []))]]
    ["full name and trailing location" "%0 = asmunit.toy %a : f32 loc(\"x\":3:4)\n"
-    '[(op [%0] asmunit.toy [%a] :type (fn [f32] [f32]) :loc (file-loc "x" 3 4))]]])
+    '[(op [%0] asmunit.toy [%a] :type (fn [f32] [f32]) :loc (file-loc "x" 3 4))]]
+   ;; a region without blocks, `{}`, in the op's :full item (asm/parse-region, asm/print-region; queue 633 D2)
+   ["empty region a printer leaves out" "asmunit.decl {}\n" '[(op [] asmunit.decl [] :regions [(region)] :type (fn [] []))]]
+   ["no region written" "asmunit.decl\n" '[(op [] asmunit.decl [] :regions [(region)] :type (fn [] []))]]
+   ["empty region a printer leaves out, two lines" "asmunit.decl {\n}\nasmunit.decl {}\n"
+    '[(op [] asmunit.decl [] :regions [(region)] :type (fn [] [])) (op [] asmunit.decl [] :regions [(region)] :type (fn [] []))]]
+   ["region with a block" "asmunit.decl {\n  \"test.t\"() : () -> ()\n}\n"
+    '[(op [] asmunit.decl [] :regions [(region (block nil [] (op [] test.t [] :type (fn [] []))))] :type (fn [] []))]]
+   ["empty region printed" "asmunit.body {}\nasmunit.body {\n}\n"
+    '[(op [] asmunit.body [] :regions [(region)] :type (fn [] [])) (op [] asmunit.body [] :regions [(region)] :type (fn [] []))]]])
 
 (def section-error-cases
   "[label TEXT message-substring]"
@@ -206,6 +229,11 @@
       (ok "control: without its default dialect the loop's `toy` is not asmunit.toy"
           (not= (nth (section-cases 1) 2) (:forms (m/read-section (second (section-cases 1))))) "resolved")
       (asm/register-op! "asmunit.loop" {:default-dialect "asmunit"})
+      ;; the empty region's `{}` is the layer's: printed with the bodiless text's layer, the forms give no braces
+      (let [[_ te] (section-cases 6) [_ tn] (section-cases 7)
+            re (m/read-section te) rn (m/read-section tn)]
+        (ok "control: the empty region's forms with the bodiless text's layer printed against `asmunit.decl {}`"
+            (not= te (arbace.repr.mlir.full/print-full (:forms re) (:layer rn))) "the same"))
       (ok "check: the default dialect restored, the loop reads again" (= (nth (section-cases 1) 2) (:forms (m/read-section (second (section-cases 1))))) "differs"))
     (println (str "asm-test: " (if (zero? @fails) "ok" (str @fails " failures"))))
     (when (pos? @fails) (System/exit 1))))
