@@ -18,6 +18,8 @@
             [arbace.repr.mlir.print :as p]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.asmprinter :as ap]
+            [arbace.repr.mlir.apfloat :as af]
+            [arbace.repr.mlir.bytecode-apfloat :as bf]
             [arbace.mlir.corpus.runs :as runs]
             [arbace.filecheck :as fc]
             [arbace.string :as str])
@@ -276,7 +278,11 @@
 (def beside-header
   ";; mliri's parser held to Arbace's reader (bin/repr-mlir eval --record; doc/mlir/MLIRI.md, \"The :beside check\"): [FILE RESULT
 ;; REASON], the driver's print of each module it read (the generic print repr/mlir handed it) read again by repr/mlir: :pass when
-;; the forms are equal (asm/normalize) and the text the same bytes. Read with the Clojure reader.
+;; the forms are equal (asm/normalize), the text the same bytes and the driver's walk of the ops Arbace's; then
+;; [\"semantics:TYPE\" ...], the driver's float semantics against APFloat's as Arbace has them (arbace.repr.mlir.bytecode-apfloat,
+;; arbace.repr.mlir.apfloat), and [\"floats:TYPE\" ...], each type of at most 8 bits: every bit pattern as a double and the
+;; probes converted to it, against bytecode-apfloat's convert, a NaN against a NaN; [\"floats-nan:TYPE\" ...] the NaNs'
+;; bits (payload, sign). Read with the Clojure reader.
 ")
 
 (defn- beside-row [x work]
@@ -294,6 +300,96 @@
           (not= (slurp-or (str work "/gen/" (:name x) ".walk") "") (slurp-or (str work "/rt/" (:name x) ".walk") nil))
           [(:file x) :fail "the forms and the text are equal, the walks differ"]
           :else [(:file x) :pass ""])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the floats held to Arbace's: the driver's semantics table (`mliridriver semantics`) against APFloat's as Arbace has it
+;; (arbace.repr.mlir.bytecode-apfloat/semantics, every builtin float type; arbace.repr.mlir.apfloat/semantics, the IEEE
+;; ones), and the driver's conversions of each type of at most 8 bits (`mliridriver floats`) against bytecode-apfloat's
+;; convert
+
+(def ^:private go-fields [:max :min :prec :bits :nonfinite :nan :zero :signed :msb :denormals :explicit])
+
+(defn go-semantics
+  "The driver's semantics table's text as {name {field value}} (the fields of bytecode-apfloat's `sem`, :msb beside)."
+  [^String text]
+  (into (sorted-map)
+        (for [l (str/split-lines text) :when (seq l)
+              :let [[n & fs] (str/split l #"\t")]]
+          [n (zipmap go-fields
+                     (map (fn [k v] (case k (:max :min :prec :bits) (Long/parseLong v) (:nonfinite :nan) (keyword v)
+                                          (= v "true")))
+                          go-fields fs))])))
+
+(defn- boolean-or-value [v k] (if (= k :explicit) (boolean v) v))
+
+(defn semantics-diffs
+  "The fields where the driver's semantics of float type `n` (go: {field value} or nil) differ from Arbace's: [[field go
+  arbace] ...]."
+  [n go]
+  (let [b (get bf/semantics n)
+        a (af/semantics n)]
+    (cond
+      (nil? go) [[:type nil n]]
+      (nil? b) [[:type n nil]]
+      :else (vec (concat
+                  (for [k [:max :min :prec :bits :nonfinite :nan :zero :signed :denormals :explicit]
+                        :when (not= (get go k) (get b k))]
+                    [k (get go k) (get b k)])
+                  (when a
+                    (for [[k ak] [[:max :emax] [:min :emin] [:prec :p] [:bits :bits] [:explicit :explicit]]
+                          :when (not= (get go k) (boolean-or-value (get a ak) k))]
+                      [k (get go k) (get a ak)])))))))
+
+(defn- semantics-rows [work]
+  (let [t (slurp-or (str work "/rt/semantics.tsv") nil)
+        go (when t (go-semantics t))
+        names (sort (distinct (concat (keys bf/semantics) (keys go))))]
+    (if (nil? go)
+      [["semantics" :fail "the driver did not print its semantics table"]]
+      (vec (for [n names :let [d (semantics-diffs n (get go n))]]
+             [(str "semantics:" n) (if (empty? d) :pass :fail)
+              (if (empty? d) "" (clip (str "differ (field driver arbace): " (pr-str d)) 300))])))))
+
+(defn- f64-nan? [^java.math.BigInteger b]
+  (and (= 0x7ff (.longValue (.and (.shiftRight b 52) (java.math.BigInteger/valueOf 0x7ff))))
+       (pos? (.signum (.and b (.subtract (.shiftLeft java.math.BigInteger/ONE 52) java.math.BigInteger/ONE))))))
+
+(defn floats-diffs
+  "The driver's conversions of float type `n` (`mliridriver floats`' text) against bytecode-apfloat's convert: [values
+  nans], each the first differing lines, [[line arbace] ...] (an `e` line's probe converted, a `d` line's pattern as a
+  double); `values` where a side's result is not a NaN, `nans` where both are NaNs of other bits (the payload, the sign)."
+  [n ^String text]
+  (let [s (get bf/semantics n)
+        f64 (get bf/semantics "f64")
+        rows (for [l (str/split-lines text) :when (seq l)
+                   :let [[k a b] (str/split l #"\t")]
+                   :when (#{"d" "e"} k)]
+               (if (= k "d")
+                 (let [w (bf/convert s f64 (java.math.BigInteger. ^String a))
+                       g (java.math.BigInteger. ^String b 16)]
+                   {:line l :want (format "%016x" w) :same (= w g) :nans (and (f64-nan? w) (f64-nan? g))})
+                 (let [w (bf/convert f64 s (java.math.BigInteger. ^String a 16))
+                       g (java.math.BigInteger. ^String b)]
+                   {:line l :want (str w) :same (= w g)
+                    :nans (and (= :nan (:cat (bf/decode s w))) (= :nan (:cat (bf/decode s g))))})))
+        bad (remove :same rows)]
+    [(vec (take 8 (for [r bad :when (not (:nans r))] [(:line r) (:want r)])))
+     (vec (take 8 (for [r bad :when (:nans r)] [(:line r) (:want r)])))]))
+
+(defn- floats-rows [work]
+  (let [go (go-semantics (slurp-or (str work "/rt/semantics.tsv") ""))]
+    (vec (apply concat
+                (for [[n s] (sort-by key bf/semantics) :when (<= (long (:bits s)) 8)
+                      :let [t (slurp-or (str work "/rt/floats-" n ".tsv") nil)]]
+                  (cond
+                    (not (contains? go n)) [[(str "floats:" n) :fail "not in the driver's table"]]
+                    (nil? t) [[(str "floats:" n) :fail (clip (str "the driver did not print: "
+                                                                 (first-line (slurp-or (str work "/rt/floats-" n ".err") ""))) 300)]]
+                    :else (let [[d dn] (floats-diffs n t)]
+                            [[(str "floats:" n) (if (empty? d) :pass :fail)
+                              (if (empty? d) "" (clip (str "differ ([driver's line, arbace's]): " (pr-str d)) 300))]
+                             [(str "floats-nan:" n) (if (empty? dn) :pass :fail)
+                              (if (empty? dn) "" (clip (str "NaNs of other bits ([driver's line, arbace's]): " (pr-str dn)) 300))]])))))))
 
 (defn- compare-record [label ^String path rows]
   (let [old (when (.exists (File. path)) (read-string (slurp path)))
@@ -328,14 +424,15 @@
                                     (into [id] (judge-run r (str src "/" (:file x)) o e c)))))]
                 row))
         brows (vec (for [x plan :when (= :read (:read x))] (beside-row x work)))
+        frows (into (semantics-rows work) (floats-rows work))
         by-id (into {} (for [x plan r (:runs x)] [(run-id (:file x) r) [x r]]))
         unclassed (vec (for [r rows :when (not= :pass (second r)) :when (not (class-of classes r))] r))
-        bunclassed (vec (for [r brows :when (not= :pass (second r)) :when (not (class-of classes r))] r))
+        bunclassed (vec (for [r (concat brows frows) :when (not= :pass (second r)) :when (not (class-of classes r))] r))
         ;; the controls
         cres (vec
               (for [c controls
                     :let [[x r] (by-id (:subject c))]]
-                (if-not (and x (= :read (:read x)))
+                (if-not (or (#{:semantics-mutate :floats-mutate} (:kind c)) (and x (= :read (:read x))))
                   [(:id c) :left "its subject is not in this run"]
                   (case (:kind c)
                     :positive (let [[o e cd] (outs (:subject c))
@@ -364,6 +461,19 @@
                                        same (= mut (slurp-or (str work "/gen/" (:name x) ".walk") ""))]
                                    [(:id c) (if same :wrong :ok) (str "the driver's walk with op #" i " named as #" (inc i) ": "
                                                                        (if same "the same as Arbace's" "differs"))])
+                    :semantics-mutate (let [go (go-semantics (slurp-or (str work "/rt/semantics.tsv") ""))
+                                            row (get go (:type c))
+                                            d (when row (semantics-diffs (:type c) (assoc row (:field c) (:to c))))]
+                                        [(:id c) (if (seq d) :ok :wrong)
+                                         (str "the driver's " (:type c) " with " (:field c) " " (pr-str (:to c)) ": "
+                                              (if (seq d) "differs" "the same as Arbace's"))])
+                    :floats-mutate (let [t (slurp-or (str work "/rt/floats-" (:type c) ".tsv") "")
+                                         i (.indexOf ^String t ^String (:from c))
+                                         d (when-not (neg? i)
+                                             (first (floats-diffs (:type c) (str (subs t 0 i) (:to c) (subs t (+ i (count (:from c))))))))]
+                                     [(:id c) (if (seq d) :ok :wrong)
+                                      (str "the driver's " (:type c) " conversions with " (pr-str (:from c)) " made " (pr-str (:to c)) ": "
+                                           (if (seq d) "differ" "the same as Arbace's"))])
                     :beside-mutate (let [rt (str work "/rt/" (:name x) ".mlir")
                                          t (m/slurp-latin1 rt)
                                          i (.indexOf ^String t ^String (:from c))]
@@ -377,9 +487,10 @@
         npass (count (filter #(= :pass (second %)) rows))
         nruns (count (filter #(#{:pass :fail} (second %)) rows))
         nread (count (filter #(= :read (:read %)) plan))
-        bpass (count (filter #(= :pass (second %)) brows))]
+        bpass (count (filter #(= :pass (second %)) brows))
+        fpass (count (filter #(= :pass (second %)) frows))]
     (println (str "mliri eval: " (count plan) " files, " nread " read; " nruns " runs, " npass " pass, "
-                  (- nruns npass) " fail; beside " bpass " of " (count brows) " pass"))
+                  (- nruns npass) " fail; beside " bpass " of " (count brows) " pass; floats " fpass " of " (count frows) " pass"))
     (doseq [[k v] (sort-by (comp - val) (frequencies (for [r rows :when (not= :pass (second r))] (or (class-of classes r) :unclassed))))]
       (println (str "  " (name k) ": " v)))
     (doseq [r (take 200 unclassed)] (println (str "  UNCLASSED " (pr-str r))))
@@ -388,10 +499,10 @@
     (let [cok (every? #(#{:ok :left} (second %)) cres)
           same (if (= record "record")
                  (do (spit results (rows-text results-header rows))
-                     (spit beside (rows-text beside-header brows))
+                     (spit beside (rows-text beside-header (into brows frows)))
                      (println (str "mliri eval: recorded " results " and " beside))
                      true)
-                 (and (compare-record "mliri eval" results rows) (compare-record "mliri eval (beside)" beside brows)))]
+                 (and (compare-record "mliri eval" results rows) (compare-record "mliri eval (beside)" beside (into brows frows))))]
       (when-not cok (println "mliri eval: a control is not as it must be"))
       (when (seq unclassed) (println (str "mliri eval: " (count unclassed) " non-passes in no class")))
       (when-not (and cok same (empty? unclassed) (empty? bunclassed)) (System/exit 1)))))

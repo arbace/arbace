@@ -2301,6 +2301,10 @@ covers what.
   ports `mlir/lib/Dialect/MemRef/Transforms/RuntimeOpVerification.cpp`, `mlir/lib/Dialect/Tensor/Transforms/RuntimeOpVerification.cpp`
   and `mlir/lib/Dialect/Linalg/Transforms/RuntimeOpVerification.cpp` and follows `mlir/lib/Transforms/GenerateRuntimeVerification.cpp`'s
   messages; no code copied. Under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
+- `go/arbace/mliri/apfloat.ae` (mliri's floats, doc/mlir/MLIRI.md §4; queue 633, N2): written after the same pin, it follows
+  `llvm/lib/Support/APFloat.cpp` (the fltSemantics table, initFromIEEEAPInt, convert, normalize, handleOverflow, makeNaN,
+  isDenormal) and `mlir/lib/ExecutionEngine/APFloatWrappers.cpp` (printApFloat's `%lg`); no code copied. Under the Apache License
+  2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s

@@ -143,21 +143,58 @@ Its controls: `:no-rv` (the run without the checks must fail: load's and Linalg'
 changed must fail: subview's sizes, tensor.cast's name), a `:swap-check` (load's output against store's CHECK lines) and
 `:walk-mutate` (the driver's walk with one op's name changed must differ from Arbace's).
 
-## 5. Results (2026-12-08, N2: the runtime verification, on mlir2-1208 at 1a673549a)
+### The floats (N2)
+
+Every builtin float type runs: the driver's table `Semantics` (`go/arbace/mliri/apfloat.ae`) is APFloat's `fltSemantics`
+(llvm/lib/Support/APFloat.cpp:71-118 at the pin, extracted from the pinned tarball): the exponent range, the precision, the
+width, the non-finite behaviour (IEEE, NaN only, finite only), the NaN encoding (IEEE, all ones, negative zero), and whether
+the type has a zero, a sign, denormals, an explicit integer bit. A value is a float64 (exact for every type but f80 and
+f128, which are not run); its bits decode as `initFromIEEEAPInt` does, and a value converts to a type as
+`IEEEFloat::convert` with `rmNearestTiesToEven` does (`normalize`'s rounding, `handleOverflow`: an infinity, a NaN where the
+type has none, the largest finite value where it has neither; the all-ones NaN pattern an overflow, but at a precision of one,
+`isSignificandAllOnes`; zeros canonicalized, `makeSmallestNormalized` where there is no zero; a NaN's payload kept, a
+signaling one made quiet, the negative-zero encoding's NaN converted to a positive one). An operation on a type narrower than
+f64 runs in float64 and rounds once: for +, -, *, /, sqrt and the remainder that is the correctly rounded result (53 bits are
+at least 2p+2 for every such type); `math.fma` is computed exactly (a rational) and rounded once, as `fusedMultiplyAdd`;
+`arith.sitofp`/`uitofp` round the integer once (`convertFromAPInt`). `vector.print` of a type other than f16, bf16, f32 and f64
+is `printApFloat` (mlir/lib/ExecutionEngine/APFloatWrappers.cpp:83: the value as a double, `%lg`), as VectorToLLVM's
+`emitScalarPrint` lowers it. `arith.flush_denormals` and `math.isnormal` ask the table (`isDenormal`). A float literal is read
+as MLIR's parser reads it (`parseFloatFromLiteral`: the text as a double, then converted to the type), for f32 too (before N2
+f32 was read correctly rounded from the decimal: the same values on the corpus).
+
+The :beside check holds the table to Arbace's: `mliridriver semantics` prints it, and each type's row (`semantics:TYPE`)
+passes when its fields are `arbace.repr.mlir.bytecode-apfloat/semantics`' (every builtin type) and, for the IEEE types,
+`arbace.repr.mlir.apfloat/semantics`' (E2b's printer's): 18 of 18. Beside it the values: for each type of at most 8 bits
+(11 types) `mliridriver floats TYPE` prints every bit pattern as a double and a set of probes (each value, its neighbours,
+the midpoints and theirs, zeros, the far ranges, infinities and NaNs where the type has them) converted to the type, and
+`floats:TYPE` passes when each line is bytecode-apfloat's `convert`'s, a NaN against a NaN: 11 of 11. The NaNs' own bits
+are rows of their own (`floats-nan:TYPE`): 4 pass, 7 are the class `:arbace-apfloat-nan` (Arbace's `convert` makes every NaN
+the canonical quiet one with the source's sign, where APFloat keeps the payload and makes the FNUZ NaN positive: the driver
+follows APFloat; L2's unification to take it). Two bugs of the driver's first table the check found: the all-ones overflow
+rule applied at a precision of one (f8E8M0FNU's 2^127 made a NaN), and the finite-only types' NaN and infinity probes
+(APFloat's `llvm_unreachable`: taken out of the probes).
+
+The six runs pass: Arith's and Math's `test-apfloat-emulation*.mlir` (`--convert-arith-to-apfloat`,
+`--convert-math-to-apfloat`: the pipeline skipped, the ops run with APFloat's semantics at the program's own level) and
+`test-arith-expand-truncf-extf.mlir` (f4E2M1FN's truncf and extf; `--arith-expand="include-f4e2m1=true"`'s lowering
+gives APFloat's conversion on its cases).
+
+## 5. Results (2026-12-08, N2: the runtime verification and the floats, on mlir2-1208 at 1a673549a)
 
 `bin/repr-mlir eval` (`make mlir-eval`; one guarded process; the driver's light build 1.4 s warm): the 118 files of
 `test/mlir/mliri-files.txt` (the top level of Integration/Dialect's Arith/CPU, Complex/CPU, ControlFlow, LLVMIR/CPU, Linalg/CPU,
-Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU), 115 read by repr/mlir, 159 runs, **151 pass**, 8 fail, every
-non-pass in a class; the :beside check 115 of 115 (its walks too). By family (runs passing / runs; files unread):
+Math/CPU, MemRef, Standard/CPU, Tensor, Tosa/CPU and Vector/CPU), 115 read by repr/mlir, 159 runs, **157 pass**, 2 fail, every
+non-pass in a class; the :beside check 115 of 115 (its walks too); the floats 33 of 40 (semantics 18 of 18, values 11 of 11,
+NaN bits 4 of 11, the other 7 in `:arbace-apfloat-nan`). By family (runs passing / runs; files unread):
 
 | family | runs | unread files |
 |---|---|---|
-| Arith/CPU | 26 / 31 | 0 |
+| Arith/CPU | 30 / 31 | 0 |
 | Complex/CPU | 1 / 1 | 0 |
 | ControlFlow | 1 / 1 | 0 |
 | LLVMIR/CPU | 3 / 3 | 0 |
 | Linalg/CPU | 29 / 30 | 0 |
-| Math/CPU | 3 / 5 | 0 |
+| Math/CPU | 5 / 5 | 0 |
 | MemRef | 20 / 20 | 0 |
 | Standard/CPU | 3 / 3 | 0 |
 | Tensor | 8 / 8 | 0 |
@@ -166,13 +203,13 @@ non-pass in a class; the :beside check 115 of 115 (its walks too). By family (ru
 
 History: at the foundation's base (7d6e45986) 98 files were read and 100 of 134 runs passed; with the integration head f841552a7
 merged (E1b's transform ops, E1's alias fix, E2's linalg regions: 17 more files read) and the convolutions, mmt4d, pack and unpack,
-124 of 159 (track N); with the runtime verification (§4), 151 of 159 (N2).
+124 of 159 (track N); with the runtime verification (§4), 151 of 159; with the floats (§4), 157 of 159 (N2).
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
 | class | kind | rows |
 |---|---|---|
-| `:apfloat` | deferred | 6 runs |
+| `:arbace-apfloat-nan` | deferred (Arbace's side) | 7 floats-nan rows of the :beside check |
 | `:unread-custom` | deferred | 3 files |
 | `:pipeline-representation` | by design | 1 run |
 | `:transform-not-preserving` | by design | 1 run |
@@ -189,7 +226,9 @@ made wrong, a tensor's first element too; for an op without results its first op
 of its last memref operand after it ran; arith.addi, arith.mulf, vector.contract, vector.print, vector.reduction,
 vector.transfer_read, scf.for, linalg.conv_2d_nhwc_hwcf, linalg.mmt4d, linalg.pack, linalg.matmul on tensors: each must fail its
 program), `:beside-mutate` (the driver's print with one token changed must read to other forms); since N2 the runtime verification's
-`:no-rv`, `:rv-mutate` and `:walk-mutate` (§4). 27 controls, all as they must be.
+`:no-rv`, `:rv-mutate` and `:walk-mutate` (§4), and the floats' `:semantics-mutate` (the driver's table with one field of a
+type changed must differ from Arbace's: f8E4M3FN's maximum exponent, f8E5M2FNUZ's NaN encoding, f4E2M1FN's non-finite
+behaviour) and `:floats-mutate` (a decoded pattern changed must differ). 31 controls, all as they must be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -202,10 +241,15 @@ operand is a memref): the rule for such ops above came from it.
   `llvm.fmuladd` on a host with FMA).
 - The f32 math functions without an f32 port in libm are computed in f64 and rounded once.
 - `base@` addresses are mliri's own.
+- `arith.fptosi`/`fptoui` of any float type truncate toward zero (the op's semantics); `--convert-arith-to-apfloat`'s
+  runtime (`_mlir_apfloat_convert_to_int`) rounds to nearest, ties to even: a program whose output depends on the difference
+  has another output after that pass (none in the corpus).
+- A NaN or an infinity converted to a finite-only type (f4E2M1FN, f6E2M3FN, f6E3M2FN) is APFloat's `llvm_unreachable`:
+  mliri gives zero for a NaN and the largest finite value for an infinity.
 
 ## 8. Next
 
-The next burst starts from: the minifloats and the APFloat runtime (6 runs); vector.shuffle's and tosa's
+The next burst starts from: vector.shuffle's and tosa's
 readers (ML4: 3 files); ComplexToStandard's formulas for the other complex ops; the rest of the YAML's named ops (pooling,
 depthwise and quantized convolutions) as data generated from the YAML; the Integration subdirectories (Vector/CPU/ArmSVE, AMX,
 X86: scalable vectors and target intrinsics), SparseTensor, Async, GPU's CPU paths; then §7.3's later rows.
