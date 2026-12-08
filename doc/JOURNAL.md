@@ -37489,3 +37489,1242 @@ The user's decision of 2026-12-08 on queue 625's three rows: "classify each hone
 bin/reap (judged; the matrix not re-recorded): Java eval 3,256 / 0 / 2 (1 pending), 67 n/a; AOT 3,272 / 0 / 2 (1 pending), 51 n/a.
 crops.score over those cells (a scratch `--input` file): 99.91% each, Java 99.95%; found: crops.score's `cases` counts a pending row
 twice (reap's pending rows are among its deferred ones). doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: queue 629".
+
+## 2026-12-06 — Rust C2: a revealed function constant keeps its call's location (vectors' locs 2798/2801) (queue 600k, VM)
+
+What: 600i's whole vectors probe fin1 (.tmp/q600i/pw-fin1/vectors/build-run.log) gave locs 2798/2801. Three calls in core's
+native instances had no call location: `<Map<Range<u32>, ..> as Iterator>::fold` and `<Range<u32> as Iterator>::fold` in two
+Map::fold instances, and `<Map<Map<..>> as Iterator>::fold` in Iterator::for_each, over HashSet::extend's closure.
+
+Mechanism, from the exports (600i's .tmp/q600i/lu-s31d):
+- In core's export of Map::fold (`iter-adapters-map-{impl#2}-fold`), the call `map_fold(self.f, g)` carries its `:call-loc`
+  (map.rs 128:30). `self.iter.fold(init, map_fold(self.f, g))` has none. Its function constant names map_fold's return type,
+  `impl FnMut(Acc, T) -> Acc`.
+- Iterator::for_each is the same: `call(f)` has its location, and `self.fold((), call(f))` does not.
+- PostAnalysisNormalize's reveal-consts (arbace/rust/front/passes.ae) prints a function constant whose type names an opaque type
+  again from the revealed type. It rebuilt the operand without its metadata, so the call's `:call-span` was lost.
+  core_check's externalize makes that `:call-span` the export's `:call-loc`, and build_run's native-call reads the `:call-loc`
+  as the call's location fact.
+- Every call naming a revealed closure in 600i's exports lacks its location: core 25, hashbrown 8, addr2line 2, object 2,
+  rustc_demangle 1. The other calls without one (alloc 7, std 5, rustc_demangle 10, panic_unwind 1) name no closure; they are
+  another matter, not looked into.
+
+Fix: reveal-consts keeps the operand's metadata (`with-meta ... (meta x)`). The program's own bodies take the same pass, so
+their calls with an opaque type argument keep their `:call-span` too.
+
+Checked:
+- test/rust/front/pack_compare_test.ae (`bin/rust-front pack-compare-test`), a new case: post-analysis-normalize of a call whose
+  function constant names an opaque type (hidden type u8 through *opaque-cache*) reveals it and keeps its `:call-span`. Before
+  the fix the operand's metadata was nil, reproduced by hand.
+- `lib-unit export hashbrown` (.tmp/q600k/lu-t, the same keys as b2af07649): 142 bodies, 0 refused. Its 8 calls without a
+  location now carry one (512 of 512). Every body is equal as data to the export before the fix; only the metadata differs.
+- No probe: the vectors calls are in core's exported bodies, so their check needs core's export made again with the fix. core's
+  pass cache is keyed by arbace/rust's sources, so that is a cold export (45 to 51 minutes) before the probe.
+
+Expected export changes: the exported bodies' calls whose function constant names a revealed opaque type gain their
+`:call-loc`: core 25 (Map::fold's and Iterator::for_each's fold among them), hashbrown 8, addr2line 2, object 2,
+rustc_demangle 1. Nothing else changes in the bodies. vectors' locs should then be N/N once core is exported again.
+
+## 2026-12-06 — Rust C2: std in the record configuration, N 313, its classes; std's keys and two run-side fixes (queue 600c, VM)
+
+What: std's C2 (front.tsv's "core's bodies from the pack N", arbace/rust/check.ae) measured once whole in the record
+configuration (600g's kit README `.tmp/q600g/kit/s29-c2-inputs.README`: RF_NATIVE_IFACE=1, RF_NATIVE_NAMES np5's std-names.edn
+md5 633beb6b, RF_EXTRA_IFACE `.tmp/shared/std-iface-native-len.edn` ec8891a9 with the hashbrown, libc and unwind deps
+interfaces), then the core/alloc classes fixed, each checked alone.
+
+Measure: `bin/rust-front rsi-probe std .` with RF_PROBE_CODEGEN=1 at 600e-76 b8fd2cab1 (core-attrs `.tmp/shared/core-attrs-e76`,
+key a9d38dc2), exports slice 29's (`.tmp/shared/s29-lib-unit-exports`, root rewritten) with the VM's later bodies (core to_array,
+bitand_assign, driftsort_main, call_once; alloc stable_sort; 4,875 bodies), hashbrown slice 29's alone. 6 h 38 min at
+RF11_GOMEMLIMIT 7000MiB and GOGC 50 (the live heap 8-12 GB above the limit: the GC back to back; 600k's gomem rule came after
+the start). Result: N 313, M 2,314; facts callees 3839/3839, closure-shims 2/2, consts 30/30, entry 1/1, fn-symbols
+2196/2196, langsyms 17/17, layouts 4697/4697, locs 3870/3875, symbols 2326/2326, tlsrefs 1/1, vslots 4/4, vtables 30/30.
+The record bodies attributed to their entries over the record graph (a scratch-only `record-sym` line beside each record line,
+`.tmp/q600c/s56/cascade.py`: calls, allocations' function pointers, drops to the record's drop_glue by type):
+- hashbrown, about 200: no native body (slice 29's hashbrown export, before 600i's keys and my 15 std ones, 600i a2834b67b).
+- driftsort_main record-kept, 48: its char instance judged against the String one (`local 1: &mut [char] against &mut
+  [String]`) and `use against use-noretag` (600h's sort chain, two-phase).
+- drop_glue, 31 (600e); FnOnce::call_once from RandomState::new, 9 (thread_local's KEYS: 600e-83 e2697020b).
+- iter::range::{impl#15}::fold, 15: no export key (bf571d463).
+- Map::try_fold record-kept, 6: map_try_fold's opaque return printed without `+ '_` (600k's opaque print).
+- alloc's five no-export defs, 5 (75324027d); stdarch's as_i8x16/as_m128i, 2 (5fe0c3b05).
+- sort_by::{closure#0}, 1 (2fe826b7a); white_space::lookup at run time, 1 (620e8ad6f).
+- locs 3870/3875: five calls in native Map::fold (2), Iterator::for_each (2) and Iterator::find (1) whose callee's arguments
+  hold the revealed closure of map_fold, call or check (`impl FnMut`): the export's call has no :call-loc, 600k's class
+  (passes.ae reveal-consts rebuilt the constant without its metadata, 600k-loc 9dc4b9939).
+
+Keys (each exported alone first, 0 refused):
+- fa6111ad6 alloc `boxed-{impl#25}-fmt` (panics' census), at a561c4caf: 1 body.
+- 5fe0c3b05 core `core_arch-x86-{impl#110}-as_i8x16`, `-{impl#115}-as_m128i` (vectors, 600i's handoff), at b8fd2cab1: 2 bodies.
+- 75324027d alloc `collections-btree-map-{impl#97}-fmt`, `collections-vec_deque-{impl#23}-fmt`,
+  `collections-vec_deque-spec_from_iter-{impl#0}-spec_from_iter`, `rc-{impl#82}-strong_ref`, `rc-{impl#83}-weak_ref`: std.record.edn's
+  alloc defs no export holds, found statically (the record's defs against the exports' :def set), at 54f65922a: 5 bodies.
+- 4799a0c4d core `slice-sort-stable-quicksort-stable_partition-{constant#0}` (its inline `const { size_of::<T>() <= 16 }`): 600h's
+  export alone and targeted probe.
+- bf571d463 core `iter-range-{impl#15}-fold` (impl_fold_via_try_fold!'s fold), at b8fd2cab1: 1 body, equal to rustc's built MIR.
+- To 600i: std's 15 hashbrown defs beyond its 139 bodies (`.tmp/q600c/s56/k-std-hashbrown.keys`), committed by 600i as a2834b67b.
+
+Fixes (branch 600c-s31b on 600-s31-b c9b4bc291; run-side, no re-export; pack-compare-test 273 ok, 0 FAIL):
+- 2fe826b7a build_run.ae promoted-text: a promoted constant in a library closure's instance printed as def_path_str_with_args
+  prints the closure, its enclosing function at the instance's arguments (a closure has no generics of its own, lib-closure-print's
+  rule) and its `{closure#N}` segments: std's sort_by::{closure#0} had `const slice::<impl at ..>::sort_by::{closure#0}::promoted[0]`
+  against the record's `const slice::<impl [String]>::sort_by::<{closure@std.rs:42:19: 42:25}>::{closure#0}::promoted[0]`. The test's
+  512 control ("a closure's body keeps its text") became the case, with a closure in a closure and a control. Targeted probe
+  (s56/probe-t1): sort_by::{closure#0} equal-o0.
+- 620e8ad6f build_run.ae runtime-body: a native library body's pointer to another crate's static the program's statics lack
+  (white_space::lookup's WHITESPACE_MAP, "no static unicode::unicode_data::white_space::WHITESPACE_MAP in the record") declared
+  from the record's allocation of it (record-lib-statics over every record body's :alloc-data, by crate-qualified path and path
+  in its crate, the body's crate first; lib-static), its symbol and DefId and no bytes. A first version looked in the record
+  instance's own :alloc-data, but a native core body's runtime-body gets the instance's header, not the record body. Targeted
+  codegen probe of the second (s56/probe-t2): white_space::lookup native, WHITESPACE_MAP `external global [0 x i8], align 1`, the
+  line the record's own body gives.
+
+Alternatives considered: a final whole std probe at 600-s31-b with mixed exports (6 h): left to 600g's std measure on kit s31b
+(s31b's exports, 600i's interface rebuilt at c9b4bc291), the coordinator's choice. For the static: giving the global our
+allocation's bytes (a second definition of core's symbol); rustc declares it.
+
+## 2026-12-07 — Rust C2: threads' ten "no export holds the def" keys for slice 32 (queue 600c, VM)
+
+At the coordinator's request, f1a31720e on 600c-core-alloc (after 15e05a932) adds the keys of the ten defs 600j's threads
+baseline (N 236) finds in no export: std +6 (mpmc's Context::with, counter's Sender::release and Receiver::release, mpsc's
+SendError Debug::fmt, PoisonError's Debug::fmt, lazy's `<() as DestroyedState>::register_dtor`), alloc +3 (Box<[I]>'s
+from_iter, in_place_collect's from_iter, IntoIter's fold), core +1 (`<usize as Sum<&usize>>::sum::{closure#0}`, accum's
+{impl#50}). Made by `bin/rust-front lib-unit keys --from-census .tmp/q600j/p2/base/c2-census.tsv` against this branch's
+lists: 12 rows of the class, all mapped by their def through the interface, none ambiguous; the other two already keyed on
+this branch (fa6111ad6's boxed-{impl#25}-fmt, bf571d463's iter-range-{impl#15}-fold). Each def checked in rust-src 1.99.1's
+library. The accum closure is the only key under an existing key's prefix (its parent iter-traits-accum-{impl#50}-sum);
+no export was run for it, because its macro siblings' closures ({impl#28}, {impl#48}, {impl#132}) are already keyed and
+exported as items of their own (s56/lu-p's native-core-items.edn).
+
+Alternative considered: a targeted core export of the closure alone (about 17 minutes, one heavy process). It was not run:
+the siblings' exports already show that this kind of key exports.
+
+## 2026-12-07 — Rust C2: closure drop glue, the glue worklist's first drain under the program's closures (queue 600e, VM)
+
+600j's threads probe in the record configuration (at b8fd2cab1, .tmp/q600j/600j-report.md) kept 24 drop glues from the record by
+one mechanism. Seven were a program closure's own glue ("blocks 1 against 2": the record drops the Sender<i32> it captures, ours
+dropped nothing). Thirteen were spawn_unchecked::{closure#1} over a program closure: "blocks 5 against 7" where the closure owns a
+Sender (the MaybeDangling<closure> field's drop missing), "local 1" where it captures only integers. The rest were map_fold's
+closures and Map<IntoIter<JoinHandle>, closure> ("local 1"). In each, ours wrote the program closure `(other ":closure")` where the
+record writes `(closure "main::{closure#N}" [kind sig upvars])`. In 600j's log every glue line comes before the plan's lines, so
+all 24 came from the glue worklist's first drain (glue-shims in native-run). That drain ran outside the bindings that plan-run and
+the rounds give the program's closures. build/*closure-form* was unbound, so ty-form fell back to `(other ":closure")`.
+build/*closure-tys* lacked the facts' :closure-upvars, so the closure counted as an unknown closure (batch F 7): its open drop
+had no upvars to drop, and the drop of a field holding it was missing. The rounds already had the bindings when they called the
+worklist's `:more`.
+
+3957730d5 (build_run.ae): closure-run-bindings, one map for with-bindings, holds the record's closure forms and the facts'
+:closure-upvars, :closure-kinds and :coroutine-layouts. It binds the first drain and the rounds alike; the rounds' values are the
+same as before. pack_compare_test: one positive case (under the bindings, a program closure's upvars, its drop and the record's
+form) and two controls (outside them the upvars unknown and the form `(other ":closure")`; a closure known to hold only an i32
+needs no drop); all 276 pass. One targeted codegen probe, threads, on the s31b kit (600g's s31b-c2-inputs, .tmp/q600e/p84): the
+first drain judged 83 glues, all equal, 0 record-kept. Among them are the seven closures' own glues and both
+Map<IntoIter<JoinHandle>, closure> glues that 600j's run kept. The probe's plan does not reach spawn_unchecked's and map_fold's
+glues (their library roots stay the record's), so those 16 wait for slice 32's whole run. In the probe, main,
+main::{closure#0}::{closure#0} and main::{closure#11} stayed the record's ("promoted: an unevaluated constant", the thread-local
+LOCAL). That is the probe's truncated plan; 600g's h25 run of 12-02 showed the same refusal, and 600j's whole run built main.
+std's 31 drop_glue rows (600c's s56) are not this mechanism: its glue worklist judged 69 equal and kept none. Its 18 record glues
+are "reached through core's bodies" below other roots (driftsort's MergeState, hashbrown's ScopeGuard, the iterator folds'
+closures, array::IntoIter, OsString) and follow those roots. Run-side only: no export reads native-run's glue worklist, so no
+re-export is needed.
+
+Alternatives considered: binding *closure-form* and *closure-tys* inside drop-shim-instance (its other callers already have them,
+and a closure's form also reaches the instance texts and pack-compare); keeping two copies of the binding list (one list cannot
+drift).
+
+## 2026-12-07 — Rust C2: an instance-judged callee's refusal named against its own instance's body (std's driftsort_main; queue 600h, VM)
+
+Commit 36d141084, branch 600h-s32 on origin/600-s31-b 620e8ad6f: a slice 32 item from 600c's std measure (record configuration
+at b8fd2cab1, N 313; .tmp/q600c/s56/pw-std-e76rec). Its class "driftsort_main kept", 48 bodies, had two parts: "the char instance
+judged against the String one", and `use against use-noretag`.
+
+std's record has two instances of core::slice::sort::stable::driftsort_main: char's, reached from `v.sort()` on a Vec<char> with
+`<char as PartialOrd>::lt`, and String's, reached from `words.sort_by(..)` with main's closure. native-core-plan judges an
+instance-judged callee (alloc's, std's, core's under --native-lib) against rec-by-path, every record body of its def. It takes
+the first body that pack-compare finds equal. On a refusal it reported the difference from the first body listed, String's. So
+the char instance's refusal read `local 1: (ty "&mut [char]" ..) against (ty "&mut [std::string::String]" ..)` (build-run.log
+lines 1833 and 34692). The same instance compared with its own body would have read `use against use-noretag`, the two-phase
+class c132ebe02 fixed. That is the class's second part: the other lines of the same def, a root judged against its own instance
+by symbol (33708, 35998), and String's callee (2674, 39622).
+
+So it was a report problem in the judge, not a pairing problem and not a real difference in the built body. Acceptance was
+already right: a body equal to any of its def's record instances is taken, and ours at char is never equal to String's body,
+whose local types differ. The fix:
+- build_run.ae: judge-at-instance, factored out of the plan, tries the record's bodies at the callee's own instance first. Those
+  are the bodies whose locals 0 to their :args (the return's and the arguments' types) print as ours, by the `(ty TEXT ..)` text
+  that pack-compare itself compares. A refusal then names its own instance's difference. Every body is still tried, so which
+  body is taken does not change, and a callee with no body at its signature reports the first body's difference, as before.
+- Run side only: no export, interface or record changes.
+
+Alternatives considered:
+- Judging a callee only against the bodies at its own signature. That is cheaper, but it changes acceptance wherever the texts
+  differ only by printing (a path printed another way would make every body "another instance"), so it was left out.
+- Ranking by the reason's shape (a `local N:` difference last). That would pick the wrong body when the own instance's real
+  difference is itself a local type.
+
+Checks:
+- pack-compare-test, 5 new cases, 278 ok: ours equal to the record's second body is taken; a refusal against its own body,
+  listed second and then first, names the call's difference, not local 0's type; the controls are no body at the signature (the
+  first body's difference) and no body equal (not taken).
+- One targeted std probe: rsi-probe std, roots `\[T\]>::sort(_by)?$|::driftsort_main$`, plan only, on 36d141084 with slice 31b's
+  kit installed in the record configuration (600g's README: LIB_UNIT_DIR, RF_NATIVE_IFACE=1, RF_NATIVE_NAMES, RF_EXTRA_IFACE,
+  core-attrs current at ac2b4f91), RF11_GOMEMLIMIT=4500MiB, GOGC 200, 1 h 53 min under the 4-core pin. The regex matched 2 of 2218
+  roots, `<[char]>::sort` and `<[String]>::sort_by` (driftsort_main is no root, only a callee). Both are native, equal-o0, with
+  3575 and 2893 bodies below them. Both driftsort_main instances are equal-o0 callees, so is stable_partition (12 lines), and none
+  of the 3785 callee lines differs. The crossed controls differ, as they must.
+
+The 48 bodies are driftsort_main and the 47 reached only through it. Slice 31b's exports re-export core's 71 slice-sort-* keys
+with the two-phase marks (600l's core-drop-keys.txt). With those exports, both sort chains are native at 620e8ad6f with this
+commit, which itself changes only the refusal's message. So the class should be 0 in slice 32's whole-std measure, which this line
+did not run.
+
+## 2026-12-07: queue 600k, two printing classes of slice 31b's vectors measure: an opaque output's elided lifetime, a thread-local static's path
+
+600g's slice 31b vectors measure (record configuration, kit s31b; .tmp/q600g/s31b-record-config/vectors.c2-census.tsv) left N 34,
+its 38 record lines cascading from 4 roots. Two of the roots are printing classes:
+
+1. hashbrown::map::HashMap::reserve, 2 instances, statement 2 (call/text): the fn item type of make_hasher printed `for<'a>
+   fn(&'a std::hash::RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + '_ {..}` where rustc prints `.. + 'a {..}`.
+   hashbrown's `make_hasher<Q, V, S>(hash_builder: &S) -> impl Fn(&(Q, V)) -> u64 + '_`: the interface (std/deps/hashbrown-iface.edn)
+   writes the opaque type's arguments `[Q V S '^#0]`, the captured elided lifetime the signature's anonymous `'^#0`, and its bounds'
+   outlives region `'_` (core_check's item bounds lower an elided region erased). collect's :ext-opaque took `'_` as an erased
+   region. rustc's region is the opaque type's own lifetime parameter, at its argument, the signature's late-bound region, named
+   'a by the signature's binder. Then the Fn bound's own binder: rustc's name_all_regions takes its names past
+   used_region_names, which prepare_region_info collects at the outermost binder alone (the signature's named regions, not the
+   names given to its anonymous ones), so the bound's region is 'a again. Once `'_` became 'a, print-opaque's names in use (the
+   clauses' region names) would have named it 'b.
+   - collect.ae: ext-opaque-elided, the region an elided `'_` of another crate's opaque type's bounds stands for: the defining
+     function's input elision (its inputs' one region, else the first input's, `&self`'s), found among the opaque type's
+     arguments in the function's output, at the printed arguments; nil when it is not one of them (`'_` as before). :ext-opaque
+     replaces the bounds' `'_` by it before substituting.
+   - collect.ae: *binder-names*, bound by :fndef to the region names of its signature before naming its binder, print-opaque's
+     names in use within it (elsewhere the clauses' names, as before). 9c32d7158's prepare_resize (`for<'b, 'a> fn(&'b
+     RawTableInner, &'a Global, ..) -> .. impl for<'b> FnMut(&'b mut RawTableInner) + 'a ..`) keeps its text: its 'a is a named
+     region of the signature.
+2. std::hash::RandomState::new::KEYS::{constant#0}::{closure#1}, statement 0 (assign/text): thread_local!'s static printed
+   `hash::random::RandomState::new::KEYS::{constant#0}::{closure#1}::__RUST_STD_INTERNAL_VAL` where rustc prints
+   `std::hash::RandomState::new::KEYS::..`. build.ae writes `(tlsref MUT PATH)` with print-def-path in the crate being exported
+   (std, its local path), and the run's reprint did not touch it, while the record's text is def_path_str in the program (the
+   helper's mirdata.rs `self.path`): the crate's name and RandomState's visible path. The function constants beside it were
+   already reprinted from their :tc.
+   - build_run.ae: tlsref-at, reprint's case for a tlsref whose path is under the body's own name (the export's :name; a static
+     nested in the body's item): its def path the body's def path (*instance-def*) with the rest of the path, printed by
+     print-def-path in value form as the program prints another crate's (visible path, else the default path from the crate:
+     `std::io::stdio::OUTPUT_CAPTURE::..`); core-instance binds *instance-name*. Not in the crate's own unit (mono/*lib-crate*
+     equal to the body's crate), whose MIR prints the local path as the export does and whose tls-sym takes the static's symbol
+     from that text (`crate::` + PATH through inherent-def-path). In the program run the static's symbol already came from the
+     record's :def and :def-id (the tls fn), so the symbol does not depend on the text.
+   - Reached only where std's thread_local! closure is instantiated in the program (RandomState::new is #[inline]); the other
+     thread-locals (LOCAL_PANIC_COUNT's) are upstream instances, never compared, so no body equal before can change.
+
+Both are run side only: neither changes an export or an interface. The run reprints the exported bodies' fn constants and types
+from their :tc with the interfaces' :fns and :opaques (1) and the bodies' tlsrefs (2), so kit s32's exports serve as they are.
+collect.ae is in core-attrs' key, but the attributes do not depend on printing: the key is recomputed, the attributes not.
+
+Alternatives considered:
+- Writing the elided region at export time (core_check's item bounds resolving `'_` by elision, `'^#N`): it changes
+  hashbrown's interface, which std's deps pass makes, so std's export with it; the run can find the region from what the
+  interface holds.
+- Mapping `'_` after substitution: the instance's erased arguments would be taken for it too.
+- Writing the static's def path into the export's tlsref: it changes std's export (slice 32's are running); the run has the def
+  path from the entry.
+
+Checks: pack-compare-test, 10 new cases, 292 ok: make_hasher's fn item type at rustc's text from an interface with hashbrown's
+entries (the base's collect.ae prints the census's `+ '_`, by experiment), the elided region at the opaque type's argument,
+9c32d7158's named case unchanged, an opaque type whose arguments lack the region giving none, the old text not rustc's; KEYS'
+static at rustc's text, a module's static with the crate's default path, reprint at a program's instance, and the negatives:
+std's own unit keeps the export's text, a static not nested in the body's item stays. The run's facts used were read from kit
+s31b's files: the export's KEYS closure body (:def, :name, its tlsref), hashbrown's interface's make_hasher and its opaque's
+bounds, std's interface's `std::hash::random::{impl#0}`. No probe was run.
+
+## 2026-12-07 — Rust C2: another root's closure revealed through an opaque type, its upvars from that root's analysis (queue 600i, VM)
+
+Vectors on kit s31b (600g's measure, N 34) has four roots. This entry covers one of them, `hashbrown::map::HashMap::insert` at
+its one instance, refused with "blocks 21 against 19". It also covers the class of the 9 missing call locations (3760 of 3769).
+
+The two blocks. The s31b hashbrown export (`.tmp/shared/s31b-lib-unit-exports/native-hashbrown-items.edn`, key
+`map-{impl#3}-insert`) has 21 blocks. Two of them are not in rustc's body: `bb16 (drop (place 9) 19 (terminate "cleanup"))` and
+`bb17 (switch (copy (place 39)) [[0 19]] 16)`, its drop flag's test. Local 9 is `equivalent`, the value of
+`equivalent_key(&k)`. Its type is that function's opaque `impl Fn(&(K, V)) -> bool`, and ElaborateDrops reveals it to
+equivalent_key's closure `{closure@library/vendor/hashbrown-0.17.1/src/map.rs:221:5: 221:13}`, whose one upvar is `&K`. That
+closure needs no drop, so rustc's ElaborateDrops (which runs in the post-analysis typing env, where opaque types are revealed)
+removes the drop and its flag. Fin1's export (before slice 31b) had 19 blocks. The drop came back with 600e's 0df10992d (batch F,
+7), merged in slice 31b. That commit made a local closure missing from `*closure-tys*` count as unknown, so it needs drop and is
+not Copy, failing closed. `*closure-tys*` is bound per body from that body's own typeck root, so it never holds a closure of
+another root revealed through an opaque type, and every such closure became unknown.
+
+The fix (arbace/rust/front/build.ae, `other-closure-upvars`): when a local closure is not in `*closure-tys*`, its upvars come
+from its own typeck root's closure_analyze (`root-analysis`). That root is found as core-check's foreign-closure finds it: by
+the closure definitions at the text's line, then the closure whose type's text is the same. The upvars are in the root's identity
+parameters. The revealed type carries ARGS, the definer's identity at the use (passes' close-definer-closures, substituted by
+hidden-type), so the upvars are substituted with ARGS: equivalent_key's `&Q` becomes insert's `&K`. A type without ARGS is
+taken only when every upvar is a reference or names no parameter, since then neither its Copy nor its drop depends on the
+parameters. Otherwise it stays unknown, as do a closure not found, a root already being analyzed (a cycle guard), and anything
+outside a crate. The answers are cached per crate, keyed by collect's `*defs*` atom (one crate kept). closure-upvar-tys falls
+back to the same function, so the drop glue (passes' open-drop-for-tuple) sees the upvars too. 600e's fail-closed rule stays for
+everything this does not resolve.
+
+Alternatives considered: reverting 0df10992d (no: it would again copy a closure that owns a String); recording the upvars where
+passes' hidden-type reveals the opaque (it does not run for every needs-drop? question, and the drop glue asks too); carrying
+the upvars on the revealed type (close-definer-closures appends only ARGS, and the closure form's printing depends on its arity).
+
+What the exports change: a scan of the s31b exports (`.tmp/q600i/scripts/foreigncl.py`) lists every local whose type holds a
+closure of another root and that the body drops:
+- hashbrown: `map-{impl#3}-insert`'s local 9 (this class). `raw-{impl#12}-resize_inner`'s local 7 is the ScopeGuard, which
+  implements Drop, so it keeps its drops.
+- object: `read-elf-section-{impl#1}-section_by_name` (local 5, 2 drops) and `-symbols` (local 18, 3 drops). Each is a
+  Map over SectionTable::enumerate's closure, which captures nothing. Their s31c export (`.tmp/q600i/lu-s31c`, before 0df10992d)
+  has no drop of that local.
+- core, alloc, std, addr2line, gimli, rustc_demangle, memchr, miniz_oxide, adler2, libc, panic_unwind, panic_abort: no dropped
+  local holds another root's closure. 600l's slice 32 exports of alloc, addr2line, object and rustc_demangle give the same
+  result: object's two bodies still drop the local.
+So the fix changes exports: hashbrown's and object's. Vectors' census names no object body.
+
+Checks:
+- pack-compare-test, 7 new cases, all ok. The main case is another root's closure capturing `&Q`, at the use's ARGS: `&K`,
+  no drop, Copy. The same without ARGS is taken as it is. The controls are an upvar `Q` by value without ARGS (unknown as
+  before: drop kept, no Copy, recorded in *needs-drop-unknown*), an i32 by value (known: no drop, Copy), a closure the root's
+  analysis does not hold, no closure definition at the line, and outside a crate (all three unknown as before).
+- hashbrown re-exported at this code (`bin/rust-front lib-unit export hashbrown`, LIB_UNIT_GOMEMLIMIT 4500MiB, in a copy of
+  600l's s32 lib-unit dir, `.tmp/q600i/lu-s32`, LIB_CORE_NATIVE 600l's core-arch-x86). It exported 158 bodies, 0 refused.
+  Against 600l's s32 export, with the reader's line metadata and the anon region numbers erased (`.tmp/q600i/scripts/hbdiff.py`),
+  only `map-{impl#3}-insert` differs: 19 blocks, no drop of local 9, one drop flag fewer. Its terminators are the record's, block
+  for block (vectors.record.edn's u32 instance).
+- object re-exported likewise (32 min, its dependencies' interfaces made again at this code): 112 bodies, 0 refused. Against
+  600l's s32 object export, the two predicted bodies alone differ, `read-elf-section-{impl#1}-section_by_name` and `-symbols`,
+  each without its drops of the Map over enumerate's closure (2 and 3 drops before).
+- The one targeted probe: rsi-probe vectors `HashMap::<K, V, S, A>::insert$`, plan only, at kit s31b's record configuration
+  (600g's run.sh: the kit's lu with this hashbrown export in place of its own, RF_NATIVE_IFACE=1, RF_NATIVE_NAMES, RF_EXTRA_IFACE,
+  LIB_CORE_NATIVE, core-attrs current), 600g's kit-s31b collection state reused (RF_PROBE_STATE=reuse), RF11_GOMEMLIMIT=4500MiB,
+  3 min 40 s. Insert's blocks are no longer its difference. Its first difference is now statement 1's call text:
+  `impl for<'a> Fn(&'a (u32, ())) -> bool + '_` against the record's `+ 'a`, equivalent_key's opaque type printed with `'_`. That
+  is the class 600k claimed for HashMap::reserve (make_hasher's opaque type, `'_` against `'a`). The crossed controls differ, as
+  they must. A callee in the probe, `hashbrown::raw::{impl#8}::reserve_rehash`, is now refused at its own instance with
+  local 8's type: the closure's signature in its ClosureArgs, ours `extern "rust-call" fn((&mut RawTableInner, usize)) -> u64`
+  against the record's `for<'a> extern "rust-call" fn((&'a mut RawTableInner, usize)) -> u64`. That is a printing difference
+  (the late-bound region's binder). Kit s31b's measure named it "locals 12 against 13", which is the (String, usize) instance's
+  body: 600h's slice 32 judge now names the instance's own difference.
+
+The 9 missing call locations are 600k-loc's class (9dc4b9939, merged in slice 32: reveal-consts keeps the call operand's
+metadata). Six are in `raw-{impl#12}-resize_inner`: the ScopeGuard<RawTableInner, {closure@prepare_resize}>'s deref, deref_mut
+four times, and prepare_resize's Try::branch. Each is "none" in the s31b export and carries `:call-loc` in 600l's slice 32
+hashbrown export (`.tmp/worktrees/q600s31m/.tmp/rust-front/lib-unit/native-hashbrown-items.edn`, 03:44). The other three are
+HashSet::extend's Map/Range fold calls. They are core's `iter-adapters-map-{impl#2}-fold` call
+`<I as Iterator>::fold::<Acc, {closure@library/core/src/iter/adapters/map.rs:88:5: 88:20}>` and
+`iter-traits-iterator-Iterator-for_each`'s `<Self as Iterator>::fold::<(), {closure@...iterator.rs:884:13: 884:28}>`, both
+without a call location in the s31b core export, the class 600k fixed. 600l's slice 32 core export
+(`.tmp/q600l/s32/lu-core/native-core-items.edn`, 2443 bodies, 04:29) carries `:call-loc` on both of them. The three refused
+facts are the outer Map's fold called by for_each and the two Map::fold instances' `self.iter.fold`, all under those two keys.
+So all 9 are 600k-loc's class, and none is a different class.
+
+## 2026-12-07: queue 600k, slice 32b: a closure's signature deduced from a trait object keeps the object's binder (vectors' reserve_rehash); vectors' roots probed at 26ca76330
+
+600i's targeted probe (.tmp/q600i/ins32.out, kit s31b's configuration with 600i's hashbrown export) refused
+`hashbrown::raw::{impl#8}::reserve_rehash` at its own instance on local 8's type, the closure `&|table, index|
+hasher(table.bucket::<T>(index).as_ref())` it passes to `reserve_rehash_inner`'s `hasher: &dyn Fn(&mut Self, usize) -> u64`:
+ours printed its ClosureArgs' signature `extern "rust-call" fn((&mut hashbrown::raw::RawTableInner, usize)) -> u64`, the record
+`for<'a> extern "rust-call" fn((&'a mut hashbrown::raw::RawTableInner, usize)) -> u64`.
+
+- Not 7f8735ee0's class (*binder-names* names an fn item type's binder at print time). The exported closure data already has the
+  region erased: `[:closure "hashbrown::raw::{impl#8}::reserve_rehash::{closure#0}" [:fnsig [[:ref [:re-erased] true [:adt
+  "hashbrown::raw::RawTableInner" []]] [:uint "usize"]] [:uint "u64"]] ..]` (.tmp/q600i/lu-s32/native-hashbrown-items.edn),
+  where make_hasher's and equivalent_key's closures, deduced from their opaque types' bounds, carry `[:re-bound nil :inner 0]`
+  and print `for<'a>` (build.ae's lib-closure-form prints the signature as a fn pointer, 600g's 51g). So typeck's signature.
+- rustc: deduce_closure_signature on a trait object (deduce_sig_from_dyn) takes the principal's Fn arguments with the object's
+  own bound variables, which the closure's signature then binds (its late-bound regions; check_closure's bound_sig).
+  typeck.ae's deduce-closure-sig, :dyn branch, took the principal's tuple as it found it. For a trait object written in the
+  crate being checked, collect lowers the Fn sugar's elided lifetime as `[:re-bound nil N]` (the :binder elision mode, 1-based),
+  which erase takes for a free region (only `[:re-bound .. :inner]` survives it) once it is out of the object; dyn-binder makes
+  it `[:re-bound nil :inner N-1]` only while it stays inside a `:dyn`.
+- typeck.ae: deduce-closure-sig reads the principal and projections of `(dyn-binder identity ex)`: the object's own regions as
+  the interface writes them (`'^^#N`, `[:re-bound nil :inner N]`; a `for<'a>`'s `[:re-bound "'a" :inner]`), its free regions
+  untouched. An object whose regions already are `:inner` (another crate's, from the interface, or one that passed through
+  erase) deduces as before.
+- pack_compare_test.ae: five cases: the local object's elided region deduced as `[:re-bound nil :inner 0]`; that closure's type
+  printed by lib-closure-form as rustc's `for<'a> extern "rust-call" fn((&'a mut h::raw::Inner, usize)) -> u64`; an object
+  already `:inner` as before; negatives: a free region of the object stays free (no binder), and the old erased signature prints
+  no binder. 304 ok.
+
+Export side: typeck runs when lib-unit exports a crate, and the closure's data is written in the export.
+- hashbrown re-exported on this branch as 600i's hbexport-s32.sh (lib-unit export hashbrown in a copy of 600i's s32 lib-unit
+  dir, `.tmp/q600k/lu-s32b`, LIB_CORE_NATIVE 600l's core-arch-x86, kit s32-2's interfaces; its dependencies' interfaces made
+  again at this code, 18 min 29 s): 158 bodies, 0 refused, md5 c33fd38eb5b74bf4fb8087c86b53595d. Against 600i's export
+  (40571d999, md5 fb91f54f), with the reader's line metadata and the anon region numbers erased (600i's hbdiff.py), two bodies
+  differ, `raw-{impl#8}-reserve_rehash` and `raw-{impl#8}-reserve_rehash-{closure#0}`: the closure's signature in its type
+  `[:fnsig [[:ref [:re-bound nil :inner 0] true [:adt "hashbrown::raw::RawTableInner" []]] [:uint "usize"]] [:uint "u64"]]`, and
+  in the closure's own body the `table` parameter's type the same (text `&mut raw::RawTableInner`), as make_hasher's and
+  equivalent_key's closure bodies already carry theirs (`&(Q, V)`, judged equal in the run). So the object reached
+  deduce-closure-sig with its Fn sugar's region still in the local form for this call; why std's like calls already had it
+  `:inner` (below) is not traced further.
+- core, alloc and std: not re-exported, unchanged by scan. The change acts only on a closure deduced from a trait object whose
+  regions are bound but not `:inner`, and such a closure's data would carry an erased region (a named one for `for<'a>`). In
+  kit s32-2's 14 exports, the closures whose signature's first input has an erased region and whose source coerces them to a
+  trait object: hashbrown's reserve_rehash alone. The sources' borrowed closures (`&|..|`, `&mut |..|`) in core, alloc and std:
+  core's sort sites pass `&mut F` (a type variable with Fn obligations, not an object); std's Once::call_once and
+  call_once_force (`self.inner.call(.., &mut |p| ..)`, `&mut dyn FnMut(&OnceState)`) and run_with_cstr's and
+  run_path_with_cstr's `&|p| ..` (getenv, File::open's) already carry `[:re-bound nil :inner 0]` in std's export; vectors.rs
+  coerces no closure to an object.
+
+The targeted probe asked for (rsi-probe vectors, plan only, at 26ca76330 = 7f8735ee0 + 600i-s32, kit s32-2 installed in a
+worktree of its own as its README, RF11_GOMEMLIMIT=4500MiB GOGC 200, MemAvailable 48 GB at the start, 17 min, peak 5.2 GB),
+roots `HashMap::<K, V, S, A>::insert$|reserve$|RawTable.*reserve_rehash|RandomState::new::KEYS`: 11 of 1457 roots matched.
+- HashMap::insert (u32, ()): equal-o0, with its 392 callees built natively. 600i's `+ '_` against `+ 'a` in its call text is gone:
+  equivalent_key's opaque type is 7f8735ee0's class (`impl Fn(&(K, V)) -> bool + '_`, the opaque type's arguments ending with the
+  signature's `'^#0`, as make_hasher's).
+- HashMap::reserve (2 instances): equal-o0. Vec::reserve, RawVec::reserve (3 instances each) and RawVecInner::reserve: equal.
+  RawTableInner::reserve_rehash_inner: equal-o0 with 893 callees.
+- RawTable::reserve_rehash, a callee of those roots (its (u32, ()) instance under HashMap::reserve and insert, its (String,
+  usize) instance under the other reserve): record-kept, local 8's type, the class above (the kit's hashbrown export is 600i's,
+  without this fix).
+- RandomState::new::KEYS: no root of the native plan matched. The record holds `std::hash::RandomState::new::KEYS::{constant#0}::
+  {closure#1}`, but the plan reaches the thread-local's accessor closure only through the LocalKey's fn pointer, not as a root or
+  as a callee of a probed root (HashMap::new, the crossed control, is equal with its 25 callees). Its text (7f8735ee0's tlsref) is
+  judged only by a whole run: 600g's vectors measure at 26ca76330.
+- The crossed controls differ, as they must; upstream-check 0 of 12.
+
+With this branch's hashbrown export in place of the kit's (the probe's worktree, the kit's file put back after), two more plan-only
+probes in the same configuration: roots `RawTable.*reserve_rehash` (8 min 49 s, the kept collection state; it matches only
+RawTableInner::reserve_rehash_inner, equal-o0: reserve_rehash is no root of the plan) and `HashMap::<K, V, S, A>::(reserve|insert)$`
+(17 min 27 s, peak 5.2 GB): the three roots equal-o0, with 1078, 1454 and 1208 callees built natively, among them
+`hashbrown::raw::{impl#8}::reserve_rehash` and its `{closure#0}`, each instance equal-o0; no record-kept line, the controls
+differ. At these roots vectors has no difference left. RandomState::new::KEYS's closure waits for the whole measure.
+
+## 2026-12-07: queue 600j, slice 32: threads on kit s32 (N 113 from 236) and its two regressions fixed
+
+Measured threads on kit s32 (`.tmp/q600g/kit/s32-c2-inputs.tar.xz`, sha256 815761e6..., core-attrs current at key 4a2b0c3d) at
+origin/600-s32 7f8735ee0: `bin/rust-front rsi-build --native-lib threads`, 7000MiB, GOGC 200, RF11_PROCS 4, one process, 13,506 s,
+peak 20.5 GB. Core's bodies from the pack N 113 (s31b's baseline at b8fd2cab1: 236), M 3149; front PACK; facts not N/N:
+callees 5506/5507, consts 10/13, fn-symbols 3060/3061, tls-inits 2/3, tlsrefs 3/4. Gone since the baseline: the statics
+(620e8ad6f), try_fold's opaque (600k), most closure glue (600e-84), the ten no-export keys (600c), locs. Two regressions made the
+front PACK, each by itself:
+
+1. Codegen refused the module, "unsupported a thread-local static without its symbol": std's
+   `sync::mpmc::waker::current_thread_id::DUMMY::{constant#0}::{closure#1}`, now built natively (7f8735ee0 reprints its tlsref
+   by its def path), carries mono's core-facts header `:def-id "native core DEF"`, which native-run's tls did not read as a def,
+   so it took the body for the program's own and found no local static. tls reads the header's DEF (build_run.ae), and the
+   static takes std's symbol as a record body's does.
+2. main, main::{closure#0}::{closure#0} and main::{closure#11} were the record's, "promoted: an unevaluated constant" (`&LOCAL`,
+   `&NOISY`): LOCAL's CTFE went through LOCAL::{constant#0}, thread_local!'s `const { |init| .. }`, whose built body kept a drop
+   of its closure temporary. build-inline-const bound the root's closures in *closure-info* only; since 600e's 0df10992d a
+   closure absent from *closure-tys* is unknown, needs drop and is no Copy. build-inline-const binds *closure-tys* and
+   *closure-kinds* from the root's analysis as the const item builder and build-body do (build.ae).
+
+Alternatives considered: for 1, writing the def path into mono's header as a DefId text (other readers parse it); for 2,
+making the promoted evaluator skip a drop of a moved temporary (it would hide a real drop, and the built MIR would still differ
+from rustc's). Not changed: back/check.ae's fallback replaces a body codegen refuses with its raw record body, which never
+passed through tls (its tlsref has no symbol): latent, reached only after another refusal.
+
+Checks: warm and cold rsi-probes of threads on kit s32 (`.tmp/q600j/s32p/`): t3 (cold, codegen) front own, consts 4/4, tls-inits
+2/2, tlsrefs 4/4, main ours; t4 (IntoIter::next and the in-place collect, codegen) front own, std's
+DUMMY::{constant#0}::{closure#1} built natively (equal to the record's instance) and its module through codegen, tlsrefs 4/4,
+tls-inits 2/2, consts 5/5, callees 1010/1010. pack-compare-test on origin/600-s32 61f2d5560 with both: 304 ok.
+
+What is left of threads' N, by owner: Context::with's closure local typed differently (5 instances, and their cascade: try_with,
+with::{closure#2}, LocalKey::try_with; the probe's dumps show two typeck causes, both export side (std's export): {closure#0}
+`|cx: &Context| -> R` has no late-bound region for its annotated `&Context` (ours `extern "rust-call" fn((&Context,))`, rustc's
+`for<'a> .. fn((&'a Context,))`), and {closure#1}, {closure#2} capture {closure#0} by `&` where rustc captures `&mut`: typeck's
+closure-kinds! drops an upvar that one of the closure's own bindings shadows by name (`let f = f.take().unwrap();`), so
+{closure#0} is taken for Fn and the calls `f(..)` keep Fn's autoref (build.ae's own analysis kinds it FnMut, i16, as rustc does));
+in_place_collect's from_iter `const { .. }` evaluated to a fn pointer, ours left unevaluated against the record's whole (600e's
+whole constants: eval-inline-const-at gives scalars only); no export: core `cell-{impl#61}-get_mut` (6), std
+`sys-thread_local-native-lazy-destroy`, core `iter-traits-accum-{impl#40}-sum-{closure#0}` (600c's keys); spawn_unchecked's
+{closure#1} glue "blocks 5 against 7" (7, 600e); alloc::sync drop_slow (2) paired with another T's record instance.
+
+## 2026-12-07 — Rust C2: a closure's Copy in an ADT's Copy clauses; in_place_collect's fn-pointer inline const evaluated whole (queue 600e, VM)
+
+Threads on kit s32 (600j, N 113 from 236: .tmp/q600j/s32/analysis.txt) left two rows here.
+
+**spawn_unchecked::{closure#1}'s drop glue, "blocks 5 against 7", ×7.** These are the glues 600e-84's probe did not reach. With the
+program's closures bound (600e-84), ours still lacked the record's drop of field 0, `MaybeDangling<C>`, where C is the program
+closure owning a `Sender`. The cause:
+- build/needs-drop? asks copy? first, and for an ADT copy? asks tc/copy-type?.
+- tc/copy-type?'s impl search proves MaybeDangling's derived `impl<P: ?Sized + Copy> Copy` through holds? [Copy C].
+- holds?'s builtin arm holds every closure Clone and Copy, typeck's assumption about an accepted program.
+
+So MaybeDangling<C> counted as Copy and its drop was elaborated away. rustc's builtin candidate (builtin_copy_clone_conditions)
+makes a closure Copy only when every upvar is Copy. The fix adds tc/*closure-copy*: when bound, holds? asks it for a closure's Copy,
+and build's copy? binds it to itself. A closure is then Copy only when its upvars are known and Copy (F7's unknown closure is not).
+Typeck's own solving leaves the var unbound and is unchanged, and Clone stays builtin. The "local 1" spawn_unchecked glues, whose
+closures capture only integers, keep MaybeDangling<C> Copy and need no drop, as before.
+
+**in_place_collect's from_iter.** Its code is `let fun: fn(I) -> Vec<T> = const { if in_place_collectible::<T, I::Src>(I::MERGE_BY,
+I::EXPAND_BY) { from_iter_in_place } else { SpecFromIterNested::<T, I>::from_iter } }`. The record holds the constant evaluated,
+`(ptr allocN 0 8)`, an allocation of the function `<Vec<u32> as SpecFromIterNested<u32, Map<IntoIter<JoinHandle<u32>>, {closure}>>>::from_iter`;
+ours stayed unevaluated, for three reasons:
+- the export held neither the inline const's body nor in_place_collectible;
+- slice 16's path for an inline const of function pointer type (inline-fn-item, whose function item becomes a function constant)
+  fits a call's callee, quicksort's partition, but not a value stored in a local;
+- eval-const-whole's constants did not resolve a trait's associated constant (`I::MERGE_BY`).
+
+The changes in 2660acd8d:
+- reprint marks a call's function operand (*reprint-callee*). The fn-item arm now applies to a callee alone. Elsewhere, a generic
+  inline const of function pointer type at concrete arguments keeps :inline-def and :inline-args.
+- The plan's trial evaluates such a constant whole at those arguments and marks it :whole; it now binds *fn-ptr-symbol* to give the
+  reified function's symbol. pack-compare compares its tree with the record's pointer.
+- The run's :const-whole evaluates the constant at its :inline-args.
+- const-whole-body takes a generic inline const at the instance's arguments.
+- eval-const-whole's constants resolve a trait's associated constant through eval-assoc-const: from_iter's `I::MERGE_BY` to Map's,
+  then Map's to vec::IntoIter's `NonZero::new(1)`.
+- eval-promoted runs intrinsics::transmute_unchecked (NonZero::new's body): the same bytes at the destination's type, sizes equal.
+- New lib-unit keys:
+  - alloc: `vec-in_place_collect-{impl#1}-from_iter-{constant#0}`, `vec-in_place_collect-in_place_collectible` with its
+    `{constant#0}`, and `vec-into_iter-{impl#17}-EXPAND_BY` and `-MERGE_BY`;
+  - core: `iter-adapters-map-{impl#11}-EXPAND_BY` and `-MERGE_BY`.
+
+The first row is run-side only. The second needs alloc's and core's next export (slice 33's) before it can be judged.
+
+pack_compare_test: seven new cases, 311 ok.
+- MaybeDangling<C> is not Copy when C captures a `&mut i32`. Controls: it is Copy when C captures an i32; with the hook unbound
+  typeck still holds a closure Copy; Clone holds under the hook.
+- A value's fn-pointer inline const carries :inline-def and :inline-args; a callee's carries neither.
+- transmute_unchecked of 1usize gives Option<NonZero<usize>>'s bytes; sizes that differ are refused.
+
+One targeted codegen probe on threads with kit s32, at 2660acd8d (.tmp/q600e/p84/glue2*). Its roots were std::thread::spawn,
+Builder::spawn_unchecked and lifecycle::spawn_unchecked; the plan built all of them natively, and every one was equal-o0.
+- The glue worklist judged 141 glues: all equal, 0 record-kept. Among them are all 13 spawn_unchecked::{closure#1} glues,
+  including the seven of kit s32's "blocks 5 against 7".
+- Codegen: own, every fact N/N.
+- The one record-kept body is alloc::sync::{impl#25}::drop_slow at Arc<SpawnHook> ("local 1"), already in 600j's list.
+
+Alternatives considered:
+- Ask needs-drop? before copy? for ADTs. That leaves copy? wrong for the MIR builder's moves.
+- Bind *closure-copy* in typeck itself. During inference a closure's upvars are not known yet.
+- Evaluate from_iter's constant through inline-fn-item and write a function constant. Its local `fun` has function pointer type,
+  so a fndef constant stored there is no value codegen can write.
+
+## 2026-12-07 — Rust C2: other-closure-upvars finds a closure by its declaration span and answers only from its one holder (queue 600i, VM)
+
+The host's review batch H (`.tmp/q600/batch-H.md`, at mac/600-s32 0041e5bdb) found two faults in 40571d999's
+other-closure-upvars (build.ae). This line fixes both for slice 33 on branch 600i-s33 (on 0041e5bdb), in 98494576a.
+
+1, fails open. The function knew a closure by its type's text alone. rustc prints a macro_rules closure at the macro body's span,
+so two invocations in two functions give one closure text. The function collected every root with a closure on the text's line,
+took the first root's analysis that held the text, and cached that answer by the text for every later use. In the host's
+rvh4, `macro_rules! mk { ($k:expr) => { move |x: &D| $k == *x } }` is invoked as `mk!(*k)` in eka (upvar `&D`, no drop) and
+`mk!(k)` in ekb (upvar `D`, which implements Drop). userb's `drop(_3)` of ekb's closure became `goto`: eka's upvars were taken,
+so D's Drop would never run. The definers there have no type parameters. With generic definers (rvh3), passes' definer-closure?
+also took the first closure with the declaration span, and its walk up the parents threw an NPE at the crate's root
+(`(c/def-of (:parent x))` on a nil parent): ekb and userb were refused at PostAnalysisNormalize.
+
+2, fails closed. The definition was found by the first line of its node's `:span`, while typeck's text is closure-decl-span's,
+which skips the parentheses and outer attributes the node's span may hold. rvh1's ek3, `(` then `move |x| *k == *x` then `)` over
+three lines, was never found, so user3 kept a drop rustc removes. The `try` around the whole search also let one root's exception
+(an unrelated closure on the same line included) end it, and cached the nil.
+
+The fix:
+- `closure-defs-at` (build.ae, public): the closure definitions whose closure-decl-span four numbers are the text's, as
+  definer-closure? already matched. Both functions now use it.
+- other-closure-upvars analyzes every root that holds such a definition. Each root's analysis is caught apart. A root being
+  analyzed is `:blocked`, a failing one `:failed`. It answers only when exactly one closure across all of them has the text, and
+  no root was blocked or failed. Otherwise the closure stays unknown: its drop is kept and it is not Copy, 600e's fail-closed
+  rule. When typeck's `*root-file*` is bound, a text not of that file is not answered (the export binds it per module, as
+  typeck printed the text). The cache stays keyed by the text, its value now the answer over every holder; a blocked search is
+  not cached.
+- passes' definer-closure? asks whether any of the closures with the span lies under DEF, walking the parents with
+  `(some-> (:parent x) c/def-of)`. Its result differs from before only where the old one threw.
+
+Alternatives: the host's other suggestion, identifying the closure by its definer (close-definer-closures appending the
+definer's id to the closure type beside ARGS), would have answered rvh4's userb with ekb's own upvars rather than unknown. It
+was not taken because it changes the closure type's form, which mono, the printers and the run read in many places. A macro
+closure behind an opaque type in two roots now keeps its drop, which is fail-closed (usera's extra drop, as before 788d6f282).
+
+Checks:
+- pack-compare-test, 314 ok. The 600i cases are rebuilt over a real source, so typeck's own closure-decl-span gives the texts
+  (c/*src*): a macro closure invoked in eka and ekb, ek3's parenthesized closure, equivalent_key's shape, two functions on one
+  line. New cases are the macro closure in two roots, both ways round, unknown; two closures of the text in one root, unknown;
+  definer-closure? true for both definers, false for a third, with no exception; ek3's closure known (`&K`, no drop, Copy); and
+  ek4's closure answered while ek2's closure on the same line has a failing root. The controls are one holder (known), the
+  holder's own analysis failing (unknown), and a text of another file (unknown). With 0041e5bdb's build.ae and passes.ae the same
+  test fails 7 cases, among them the fail-open one: `[[&D] false true []]` where unknown was expected.
+- Library bodies. A scan of slice 32's 14 exports (`.tmp/shared/s32-lib-unit-exports`, `.tmp/q600i/scripts/foreigncl.py`, now
+  counting projected drops too) finds four bodies that drop a local holding another root's closure: hashbrown's insert and
+  resize_inner (the ScopeGuard, a Drop), and object's section_by_name and symbols. Their closures are equivalent_key's
+  `move |x| k.equivalent(&x.0)` and SectionTable::enumerate's `.map(|(i, section)| ..)`: neither is a macro closure nor
+  parenthesized, and each is the one holder of its text. No export refuses a body (core's 6 unexported keys are trait items and
+  a constructor), so no library body reached definer-closure?'s NPE. So no library body should change against 40571d999's
+  exports. The re-exports that would confirm it (hashbrown then object at 98494576a, `.tmp/q600i/export-s33.sh` in
+  `.tmp/q600i/lu-s33`, against `hb-s32-mine.edn` and `obj-s32-mine.edn` with `scripts/hbdiff.py`) were queued through
+  `.tmp/600-probe-gate.sh`. They were withdrawn unstarted at 10:37, with MemAvailable at 15-17 GB under the gate's 20 GB and slice
+  33's premerge waiting for this branch.
+- Merging with 600e-85 (7802597f6, in slice 33's premerge): build.ae merges cleanly. Its copy? asks typeck's Copy through
+  `tc/*closure-copy*`, which is copy? itself, so it reads these upvars. pack_compare_test.ae conflicts only where both branches
+  append cases at the end: keep both.
+- Run-side: the same functions serve a run's native builds (a program's own closure revealed through an opaque type that the
+  facts do not hold), with the same rules.
+
+## 2026-12-07 — Rust C2: an upstream crate's exported instance stays external at its own arguments (threads' Arc::drop_slow; queue 600h, VM)
+
+Commit a4bd0cfba, branch 600h-s33 on origin/600-s32 0041e5bdb: a slice 33 item from threads on kit s32 (N 113; 600j's analysis
+.tmp/q600j/s32/analysis.txt). Two record-kept lines, alloc::sync::{impl#25}::drop_slow, our instances at Arc<std::thread::thread::
+Inner, System> and Arc<SpawnHook>, each "differs from the record's instance: local 1: .. against (ty "&mut std::sync::Arc<std::
+thread::lifecycle::Packet<'_, std::option::Option<std::string::String>>>" ..)". The coordinator asked whether that was the instance
+judge's pairing (judge-at-instance, 36d141084), or the instances absent from the record or keyed otherwise.
+
+They are absent from the record, and the fault is that they were entered at all, not the judge:
+- threads' record holds twelve drop_slow instances, all at types the program instantiates: Packet<'_, T> at six T (Option<String>,
+  &str, bool, u32, (), u64), AtomicBool, Mutex<u64>, Barrier, ScopeData, mpmc::context::Inner and (Mutex<bool>, Condvar). None is
+  at thread::Inner or SpawnHook. (mpmc::context::Inner's is exported by the `test` crate alone, no upstream crate of a sample.)
+- std's IR exports both: upstream-defs.txt has `_RNvMsn_NtCs7CppTae75M1_5alloc4syncINtB5_3ArcNtNtNtCsddYV2PBJW9h_3std6thread6thread5
+  InnerNtNtBM_5alloc6SystemE9drop_slowBM_` and `.._3ArcNtNtNtCsddYV2PBJW9h_3std6thread9spawnhook9SpawnHookE9drop_slowBM_`, std the
+  instantiating crate. drop_slow is `#[inline(never)]`, so rustc's upstream_monomorphization links std's instance (the records are
+  built without share-generics, mono/upstream-symbol's rule), and the program has none.
+- judge-at-instance found no record body at the callee's signature and so named the first body's difference, Packet's. That is
+  its documented fallback, so the pairing was a symptom, not the cause.
+- The cause: closure-callee?'s upstream rule (600-14 (C) extended, 1b86bc938) leaves a callee whose instance an upstream crate
+  exports external "unless the record has an instance of CD (then rustc codegened it here)", and it tested that by def (rec-has?).
+  The record instantiates drop_slow at the program's types, so std's exported instances were entered, built and refused. The
+  1b86bc938 entry already found that "no def needs leaving entered": a per-def guard is right only for a def with one instance.
+
+The fix (build_run.ae, run side only):
+- *rec-instance?* (rec-instance-fn), bound in the run beside *upstream-of*: whether the record's bodies hold the symbol the
+  program's crate would give the generic instance [DEF ARGS]. That is mono/v0-mangle with the program's crate as the instantiating
+  crate, in mono's bindings of the program's crate, as upstream-of-fn's. It is nil when the symbol cannot be made. It is not
+  mono/instance-symbol, whose first branch names an upstream-exported instance by the upstream crate's symbol.
+- closure-callee? takes REC-INST, the answer at the callee's own arguments. An upstream instance the record does not hold is an
+  external call, and its upstream-call line names the symbol. One it holds is entered, as the rule meant. With REC-INST nil (no
+  answer, or a caller that gives none) the per-def test stays.
+
+A first version (committed as c05a3f5a6, then replaced by amending, unpushed) keyed the record's instances on the facts'
+:ext-items and :rec-items. The targeted probe showed that set is incomplete, see below.
+
+Alternatives considered:
+- Dropping the guard and trusting the upstream crate's export alone. Wrong under the record configuration's crate set, as the
+  probe shows below.
+- The facts' items as the record's instances: incomplete (the first version).
+- Matching the record's bodies by signature text (judge-at-instance's sig-texts) before entering: that needs the instance's body
+  built first, the cost the rule exists to avoid.
+
+Checks:
+- pack-compare-test: 5 new cases, 309 ok. drop_slow at Arc<Inner, System>, exported by std with its def recorded at other
+  arguments, is not entered, with and without a native body. The controls: the record's own instance of an exported one is
+  entered; no answer falls back to the per-def test; drop_slow at a program's type, not exported, is entered whatever the record
+  has.
+- One targeted threads probe, of the first version: rsi-probe threads with roots `Arc<T, A> as std::ops::Drop>::drop`, plan only,
+  kit s32 in the record configuration (600g's s32 README), RF11_GOMEMLIMIT=4500MiB, GOGC 200, 931 s (.tmp/q600h/t1). 14 roots
+  matched, all native, equal-o0. 9 drop_slow callees were equal-o0, and no callee line differed. Five drop_slow instances became
+  upstream-calls:
+  - Two were right: Inner/System and SpawnHook, named by std's symbols.
+  - Three were wrong: ScopeData, mpmc::context::Inner and Packet<'_, ()>. The record holds all three, but the items lack them,
+    and *upstream-of* named them by the `test` crate's symbols (`..E9drop_slowCsjpc93UbQXXZ_4test`). That led to the
+    symbol-keyed version. With it, the three are entered as before; the probe that would show it was not run (the coordinator's
+    one-probe limit).
+
+Found on the way, not fixed here (mono.ae, whose change would move core-attrs' key):
+- Under RF_NATIVE_IFACE=1, mono's *crates* is std-crates-native.edn: the library build's 26 crates. Six of them are outside std's
+  dependency closure (test/rust/front/std-build-units.edn's :deps from std's lib unit, 20 crates): test, getopts, proc_macro,
+  rustc_literal_escaper, rustc_std_workspace_std and sysroot. None of the six is in a sample's crate graph.
+- mono/upstream-symbol's program branch takes any of those crates as upstream when std's IR exports the instance there. So
+  threads' drop_slow at ScopeData, mpmc::context::Inner and Packet<'_, ()> resolve to the `test` crate's instances, which rustc
+  cannot see.
+- 1b86bc938's analysis held for the default configuration's three crates (std-crates-rsi.edn). The per-def guard hid this for
+  drop_slow, and REC-INST hides it wherever the record holds the instance. An instance the record lacks and only such a crate
+  exports would still be called by a symbol the program does not link.
+- The fix belongs in upstream-symbol: the program's upstream crates are std's dependency closure (test/rust/front/
+  std-build-units.edn's :deps), not every unit.
+
+## 2026-12-07: queue 600j, slice 33: the host's review batch H, items 3, 5 and 6 (tls-body, tlsref-at's non-nested static, ext-opaque-elided)
+
+From the host's review batch H (`.tmp/q600/batch-H.md`, at 600-s32 0041e5bdb), which agreed with f22762fd6 and bae2ade44:
+
+1. Findings 5 and 6 (4179f4b49, build_run.ae): native-run's tls is now `tls-body`, a function of the body and its helpers
+   (std-sym, local-sym, tls-init, fact), with pure cases. Finding 5: a thread-local static not nested in a native std body's
+   item (local_pointer!'s `thread::current::CURRENT`, `current::id::ID`, `sys::thread_local::destructors::list::DTORS`) kept the
+   export's local text and, since f22762fd6, got no symbol from either branch. tlsref-at now takes the export crate's def path,
+   `(str *export-crate* "::" p)` as lib-unit's tls-sym builds fp, through the same printer, and keeps it only when the printer
+   gives that def path itself (else the export's text stays: the body differs and the record's is taken). tls-body mangles a
+   native body's text of its own crate. A tlsref with a DID that no branch takes is now a false :tlsrefs fact. Run side only:
+   exports never call tlsref-at, and a lib-unit build's reprint skips the crate's own bodies. Latent today: those generics are
+   instantiated upstream.
+2. Finding 3 (3547e7bf8, collect.ae): ext-opaque-elided as rustc_resolve's resolve_fn_params (late.rs): per parameter, the
+   distinct regions at a reference or a lifetime argument, `'static` counted (late.rs:2389), a trait object's own region and
+   regions bound inside the type not; the first parameter with candidates decides when it has one, a later one fails elision; a
+   `self` receiver (the first input holding the impl's self type or Self) by find_lifetime_for_self (late.rs:2590); `'static`
+   taken whether or not the opaque type captures it. Over kit s32's exports and interfaces, the 7 of 39 opaque types whose
+   bounds hold an elided `'_` give the same region before and after (`.tmp/q600j/s33/elscan.log`): no export or run text moves.
+   collect.ae is in core-attrs' key, which moves (4a2b0c3d to 1241ac6a); the attributes do
+   not: core-check --attrs at this tree wrote kit s32's core-attrs.edn byte for byte (sha256 0e730da0...).
+
+Alternatives considered: for 1, carrying the static's def path in the tlsref's metadata (the module's walks rebuild forms
+without it), or mangling the record body's text too (a visible path would mangle a wrong symbol; record bodies keep failing
+closed); for 2, discounting regions of the impl's self type that the interface expands from a written `Self` (it cannot tell
+`Self` from `Foo<'x>`; counting them can only fail elision, which fails closed).
+
+Checks: pack-compare-test, 325 ok (21 new: 13 for 1, 8 for 2). The elision scan (`q600j.elscan`, the old and new function over
+every opaque type of the kit's exports' :opaque-bounds and hashbrown's :opaques) and core-check --attrs above. No probe: the probe
+gate's queue (20 GB free) waited behind the std and vectors runs, and was cancelled before it started. Nothing the kit's runs
+reach changes: the elided regions are the same, and tls-body keeps tls's branches for every tlsref they hold (t4's on kit s32:
+tlsrefs 4/4).
+
+## 2026-12-07 — Rust C2: the exports without the Clojure reader's positions of the front end's own literals (queue 600l, VM)
+
+On 600-s32 61f2d5560 (branch 600l-meta, slice 33). The exported bodies (`native-CRATE-items.edn`, lib-unit's exports, printed
+with `*print-meta*` true by core_check.ae for core and alloc_check.ae for every other crate) carried `^{:line N, :column M}`
+before some forms: the Clojure reader's position, which it attaches to every list read from source, kept by a quoted literal
+of the front end and printed with the body. They pointed into arbace/rust/front, never into a Rust source, and any edit above
+such a literal moved nearly every exported body.
+
+Every site, from slice 32's exports (.tmp/shared/s32-lib-unit-exports, the 14 crates' files): a scan
+(.tmp/q600l/meta/sites.py) resolved each `^{:line N, :column M} (HEAD` to the line of the source the export was made at
+(788d6f282, or 710d668d2 for the crates 31b exported) whose text at that column opens `(HEAD`: 69,454 spans, every one
+resolved, none ambiguous, at 17 positions of 15 literals, all in build.ae and passes.ae:
+- build.ae: arg-form's `'(lt)` (80:24, 12,449), ty-form's `'(fnptr)` (123:19, 333) and `'(dyn)` (127:17, 980), place-form's
+  `'(deref)` (1156:22, 15,812), unit-const's `'(zst)` (1199:55, 4,463), fn-const's `'(zst)` (1523:32, 18,160),
+  build-drop-tree-mir!'s `'(terminate "cleanup")` (1615:109, 3), as-rvalue's `'(tuple)` (2090:36, 1,602);
+- passes.ae: promote-temps' `'(continue)` (672:114, 556), remove-noop-landing-pads' `'(continue)` (786:67, 13,232),
+  abort-unwinding-calls' `'(unreachable)` (950:88, 474) and `'(terminate "abi")` (952:78, 129), elaborate-box-derefs'
+  `'(other "adt")` (985:195, 57), drop-fn-operand's `'(zst)` (1643:111 at 788d6f282, 1640:111 at 710d668d2: 4 and 1),
+  into-action's `'(terminate "cleanup")` (1645:47 at 788d6f282, 1642:47 at 710d668d2: 785 and 414).
+Bodies carrying one: core 2,124, std 1,001, alloc 548, gimli 326, hashbrown 148, object 105, addr2line 87, rustc_demangle 84,
+miniz_oxide 61, memchr 47, adler2 7, panic_unwind 5, libc 2, panic_abort 2. In every one the metadata map held exactly
+:line and :column, nothing else.
+
+Nothing reads them: no code of arbace/rust (nor the lib-unit and rust-front scripts) looks up :line or :column of a form; a
+body's places are :call-span (core_check's call-span to :call-loc), :call-loc and :assert-span (build_run), separate keys;
+the metadata the readers of an export use is :tc, :nc, :two-phase and :mono-const, and the wholesale uses of a form's
+metadata copy it (`(with-meta y (meta x))`). No measured fact depends on them: the locs facts never see them.
+
+The fix, in the writers: core_check.ae's strip-reader-meta takes :line and :column out of every metadata map within an
+entry (the map dropped when nothing else is left; a structure that holds none returned itself, so a map's entries keep their
+order), and export-line, `(core/body E)` printed with the rest of the metadata, is both writers' printer (alloc_check.ae's
+writer calls it). Alternatives: each literal built with `list` (155 quoted lists in the front end's sources, 79 in build.ae and passes.ae, 15 of them in the
+exports today, and the next quoted literal would leak again), or the metadata stripped where the literals are made (the
+same: a convention to keep). The writer's strip holds whatever literal a later change adds. The guard,
+pack-compare-test's 600l cases: a control (build/arg-form's `'(lt)` holds its position, which a plain print writes),
+export-line writes no `:line ` or `:column `, keeps the other metadata (`^{:scope 0} (nop)`) and reads back equal, a body
+without positions comes back itself and an array map's entries keep their order. pack-compare-test passed, 308 ok.
+
+The check that bodies are otherwise equal: alloc and hashbrown exported at 61f2d5560 without the fix (the patch reversed in
+the worktree) and with it, one export process at a time (LIB_UNIT_GOMEMLIMIT=4500MiB, LIB_CORE_NATIVE slice 32's, each started
+at MemAvailable >= 12 GB, then >= 20 GB after the coordinator's memory note), the before text less `^{:line N, :column M} `
+against the after text (.tmp/q600l/meta/cmp.py): alloc 573 bodies, 7,533 spans in 548 of them, the stripped before equal to
+the after byte for byte, the after holding no `:line ` or `:column `; hashbrown 158 bodies, 1,829 spans in 148 of them, equal likewise (std's deps pass rerun on each side, its key
+moved: 20 minutes each). (Against slice 32's alloc,
+exported at 788d6f282 beside s31b's core file, the base's alloc differs beyond these spans in 98 bodies, by anon region
+numbers only: the base's own commits, not this change.)
+
+Which exports change: every crate's, in these spans only, at its next export. The keys that move: std's deps cache
+(deps-key covers core_check.ae and alloc_check.ae: one miss, the deps pass reruns) and core-attrs' (core_attrs_key covers
+core_check.ae; its content does not depend on the writer: re-keyed, 4a2b0c3d (the base's, kit s32-3's) to 55abe4f9, the
+attributes kept, `bin/rust-front core-attrs` current). The CORE_RAW debug dump (core_check.ae, by hand only)
+still prints the raw bodies with their metadata.
+
+## 2026-12-07: queue 600j, slice 33: the host's review batch I, items 3, 4 and 8 (ext-opaque-elided's has_self and a trait object's written region, tls-body's record bodies)
+
+The host's review batch I (`.tmp/q600/batch-I.md`, slice 33 at 0041e5bdb) judged the rest of 1dc25058d's elision and
+tls-body correct and left three items, fixed on 600j-s33b from origin/600-s33 11827907b (the slice's premerge):
+
+1. Finding 3 (collect.ae, ext-opaque-elided): the receiver rule fired for every impl fn whose first input held the impl's self
+   type, where rustc applies find_lifetime_for_self only `if index == 0 && has_self` (late.rs:2559), has_self the fn's own
+   `self` parameter (fn_has_self_parameter). So `fn mk(a: Foo<'_>)` and `fn mk3(a: Box<Foo<'_>>)` of `impl<'x> Foo<'x>`
+   (`-> impl Fn() -> u8 + '_`, rustc's `+ 'a`, the host's rvi3.rs and rvi4.rs) gave none. has_self is now the interface's
+   :self-param where it says false. No new field: core-check's native writer has written `:self-param false` for an impl's
+   associated function without a `self` parameter since queue 472 (typeck's has-self-param? reads it for method lookup;
+   alloc-check's compare skips it where the helper has none), and kit s32's native interfaces carry it (std-iface-native.edn
+   4,011 times, core-whole-iface-native.edn 2,918, the lib-unit crates' native items and hashbrown's deps interface).
+   std's interface is unaffected: the helper's std-iface.edn writes none and keeps its pin. Where the interface says nothing
+   (the helper's facts, and a trait's functions, for which the native writer writes no :self-param) the old guard stays:
+   the first input holding the impl's self type or the trait's Self.
+2. Finding 4 (collect.ae, the candidates): a trait object's own region is now a candidate when written (`+ '_`, `+ 'b`: a
+   `[:re-bound ..]` not bound inside), not its default (Box's `'static`, which a written `+ 'static` cannot be told from; an
+   erased one). A default behind a reference is the reference's region (sty->ty), already a candidate. `Box<dyn Fn() + '_>`
+   gives rustc's `+ 'a`, `g3<'b>(b: Box<dyn Fn() + 'b>)` `+ 'b`.
+3. Finding 8 (build_run.ae, tls-body): the non-nested branch no longer requires a native body. A record body's text is rustc's
+   def_path_str, a private static's def path (`std::thread::current::CURRENT`), so it gets the symbol too; a static of another
+   crate than the body's stays a false :tlsrefs fact. What remains: a record body naming a re-exported static by a visible
+   path that differs from its def path would mangle that path, a symbol nothing defines (it fails at link, not as a refused
+   body). The run's interface cannot guard it: with-extra-iface merges no statics, and the helper's interface lacks private
+   ones. No measured run has met such a body.
+
+Alternatives considered: for 1, a new `:self-param true` field (the native writer's false already decides every impl fn it
+writes; true would only change the helper's and the trait functions' cases, an interface change for nothing measured), or
+writing :self-param for a trait's functions too (it would also change typeck's method lookup for them, beyond this item).
+
+Checks: pack-compare-test, 362 ok (11 new: 4 for 1, 6 for 2, 1 for 3, and 3's record-body case now expecting the symbol); with
+11827907b's collect.ae and build_run.ae, 8 fail, the fixed cases, and the controls pass (`.tmp/q600j/s33m/pct-oldcode.log`). The
+elided-opaque scan at this tree (`.tmp/q600j/s33m/elscan2.log`, the helper's std-iface first and the native interfaces and
+lib-unit items over it, as a run merges them): the 7 of 39 opaque types whose bounds hold an elided `'_` give the same region as
+kit s32's code, so no export or run text moves. collect.ae is in core-attrs' key and deps-key: both move again, and their
+content does not change (the function only replaces an elided bound's region, and every one answers the same).
+
+## 2026-12-07: queue 600j, slice 33: tls-body's record-body static guarded by the upstream definitions
+
+The coordinator's follow-up to 78863f2f8's item 8: a record body naming a re-exported static by a visible path would be mangled
+into a symbol nothing defines, and the whole program would fail at link, the wrong trade for one body that failed closed.
+tls-body's non-nested branch now takes a record body's symbol only when DEFINED? holds for it, native-run's
+`mono/*upstream-defs*` (RF_UPSTREAM_DEFS, the set upstream-symbol reads); otherwise a false :tlsrefs fact, as before 78863f2f8.
+A native body's text needs no such check (tlsref-at keeps only a def path the printer gives itself).
+
+What that set holds today: rsi-build's upstream-defs.txt lists the std IR's `define`s outside internal and private linkage,
+functions alone. A static is a global (`@_RNvNtNtCs.._3std6thread7current7CURRENT = thread_local global [8 x i8] ..` in
+`.tmp/rsi/std-sgn/ir`), never a `define`, so no record body's static is in it yet: such bodies fail closed as before 78863f2f8,
+and the host's nit stays a known gap. Closing it means listing the IR's exported globals too (the `^@SYM = ` lines without
+internal or private linkage) in bin/rust-front's two derivations (rsi-build's and lib-unit's); that changes RF_UPSTREAM_DEFS's
+content, which rsi-probe's state pin hashes, so every probe state would miss once. Left for the coordinator.
+
+Checks: pack-compare-test's tls-body block: the record body's case with CURRENT's symbol defined upstream, a new negative (a
+record body's static whose symbol no upstream crate defines stays, a false fact) and a control (a native body's static needs no
+upstream definition).
+
+## 2026-12-07 — Rust C2: a program's upstream crates are std's dependency closure; the upstream rule decides alone (queue 600h, VM)
+
+Commits 8c8df6f99 and a10ef015b, branch 600h-s33 after a4bd0cfba and its journal 0d10709eb (not on origin/600-s33 11827907b,
+which has 0d10709eb but not 8c8df6f99). 8c8df6f99 takes the fault 0d10709eb's entry left for mono's owner, by the coordinator's
+decision. a10ef015b follows the host's review batch I, finding 2 (.tmp/q600/batch-I.md).
+
+Under RF_NATIVE_IFACE=1, mono's *crates* is the native crates' file, rsi-build's std-crates-native.edn (cargo-meta's crates-file
+over test/rust/front/std-build-units.edn): the library build's 26 crates. mono/upstream-symbol's program branch
+(upstream_monomorphizations_provider: every upstream crate that exports the instance, the lowest StableCrateId when several do)
+took each of them as the program's upstream crate. Six are in no program's graph: test, getopts, proc_macro,
+rustc_literal_escaper, rustc_std_workspace_std and sysroot. Std's IR (rsi's std-sgn/ir) defines their instances too, so threads'
+drop_slow at Arc<ScopeData>, Arc<mpmc::context::Inner> and Arc<Packet<'_, ()>> resolved to the `test` crate's
+(`..E9drop_slowCsjpc93UbQXXZ_4test`), though the record codegens all three in the program. The default configuration's
+std-crates-rsi.edn holds core, alloc and std alone, which 1b86bc938's analysis took.
+
+The fix:
+- cargo_meta.ae: std-closure, std's library unit and the library units its :deps reach, a build script's unit neither counted
+  nor followed, by target name. crates-file writes it as `:std-closure`: addr2line, adler2, alloc, cfg_if, compiler_builtins,
+  core, gimli, hashbrown, libc, memchr, miniz_oxide, object, panic_abort, panic_unwind, rustc_demangle,
+  rustc_std_workspace_alloc, rustc_std_workspace_core, std, std_detect and unwind (20). The file's other lines are unchanged
+  (checked against the s32 kit run's).
+- mono.ae: program-upstream-crates, the crates file's :std-closure when it names one, else every crate it holds (the rsi file,
+  as before). upstream-symbol's program branch iterates those. The library branch (*lib-crate*) is untouched. Since
+  instance-symbol's first branch is upstream-symbol, codegen's names of those three instances change with it.
+
+Then a10ef015b, the review's step 2. By rustc's rule a correct upstream symbol and a recorded local instance never coexist:
+should_codegen_locally is false whenever upstream_monomorphization is Some (rustc_monomorphize, instance.rs:214-239, an
+`#[inline(never)]` item without share-generics), and a local instance's symbol takes LOCAL_CRATE (rustc_symbol_mangling lib.rs,
+symbol_name_provider: `upstream_monomorphization(tcx).unwrap_or(LOCAL_CRATE)`). So a4bd0cfba's REC-INST (*rec-instance?*: the
+record's bodies hold the symbol the program's crate gives the instance) was true only where the upstream symbol was wrong, the
+three instances above, and as a decision input it fails open: with no record, or one that lacks the instance, the call went to a
+symbol nothing links.
+- closure-callee?: any callee instance an upstream crate exports is an external call to that symbol, whatever the record holds.
+  REC-INST and the per-def guard before it ("unless the record has an instance of CD") are gone from the decision.
+- native-core-plan: the upstream calls that *rec-instance?* answers true for are collected, and upstream-callee-check prints
+  "upstream-check: N of the plan's M upstream calls are instances the record codegens itself (must be 0)", naming them.
+  probe-exit's filter prints it. It sits beside the roots' line, "upstream-check: N of the record's M instances with generic
+  arguments an upstream crate exports (must be 0)", which covers the record's own instances. In a whole run under RF_NATIVE_IFACE=1
+  that line would name the three before 8c8df6f99 (by reading). A probe narrows the roots, so t2 showed 0 of 15 there; the callees' line covers a
+  probe too. Before 8c8df6f99 it would name the three called as `test`'s. After it, by reading, 0.
+
+Run side only: no export, interface or record changes. The run's std-crates-native.edn gains its :std-closure line (rsi-build
+writes the file each run).
+
+Keys that move:
+- core-attrs' (core_attrs_key, bin/lib/repr-rust/core-build.bash, hashes mono.ae): 4a2b0c3d91ebcf9f (the s32 kit's) to
+  50b855b97882 at 8c8df6f99, and a10ef015b leaves it there (build_run.ae is not in it). The content does not change:
+  recomputed at 8c8df6f99 (`bin/rust-front core-attrs`, through the probe gate, 737 s, 10,598 functions), core-attrs.edn is
+  byte-identical to the kit's. core-check --attrs binds no *crates* and does not reach upstream-symbol.
+- the deps cache's (alloc-check's deps-key-sources lists mono.ae). Its passes are library passes, which reach only
+  upstream-symbol's library branch, so its contents should not change either; not recomputed here.
+- the probe state's (it hashes all of arbace/rust and the crates file).
+
+Alternatives considered:
+- Excluding the six by name in mono: a list that the build's units already imply.
+- Filtering *upstream-of*'s answer in build_run: too late. When `test` and a std-closure crate both export an instance, the
+  lowest StableCrateId is chosen among all of them before the filter could see it, and instance-symbol would still name it
+  by `test`.
+- Adding the program's `extern crate` declarations to the set: the one in rsi's samples and synthetic corpus,
+  sample/edition2015.rs's `extern crate core;`, names a crate already in the closure.
+
+Checks: pack-compare-test, 314 ok at each commit. 8c8df6f99 adds 5 cases. An instance only `test` exports is no upstream instance. A std-closure crate's
+export stays upstream, with `test`'s beside it ignored. Without :std-closure every crate counts, as before. program-upstream-crates
+is tested with and without the key. std-closure keeps out test, getopts and a build script's dependency. a10ef015b flips the per-def control (an
+exported instance whose def the record instantiates) to not entered. It replaces the REC-INST cases with two of
+upstream-callee-check's: none recorded, and one called as `test`'s.
+
+The a4bd0cfba probe (t2, the coordinator's): at 0d10709eb, through the probe gate, 917 s, on the s32 kit. It ran in the kit's
+record configuration, RF_NATIVE_IFACE=1, so the native crates file was in use, before 8c8df6f99: `test` counted.
+- 14 roots match Arc's Drop::drop. All 14 are native and equal-o0.
+- All 12 recorded drop_slow callees are entered and equal-o0. Three of them were entered only through REC-INST, their `up` being
+  `test`'s.
+- The two exported instances are external, called by std's symbols: drop_slow at Arc<thread::Inner, System> and at
+  Arc<SpawnHook>.
+- No callee differs: 26 alloc callees equal-o0, 85 core callees equal-o0, 28 equal-but-storage.
+- The roots' upstream-check is 0 of 15, and both controls differ as they must.
+
+a10ef015b is not probed. By reading, at a10ef015b alone the three would be external calls to `test`'s symbols, named by the
+callees' upstream-check. On 8c8df6f99 their `up` is nil, since `test` is not in std's closure, and the generic rule enters them.
+So the plan is t2's: 12 entered, 2 upstream, and the callees' line reads 0 of 2.
+
+## 2026-12-07: queue 600k, slice 33: std's Context::with, an annotated closure's late-bound regions and a shadowed capture (threads' Context::with x5); a reborrowed `&mut` capture FnMut (the host's batch H, rvh7)
+
+600j's threads measure on kit s32 (N 113; .tmp/q600j/s32/analysis.txt) left `std::sync::mpmc::context::Context::with` as a
+root five times (`local 3`'s type, the closure {closure#0}), with its cascade: LocalKey::try_with (`local 2`),
+with::{closure#1}, {closure#2} (`local 1`), Option::take, unwrap, mem::replace. std's source
+(library/std/src/sync/mpmc/context.rs):
+
+    let mut f = Some(f);
+    let mut f = |cx: &Context| -> R {
+        let f = f.take().unwrap();
+        f(cx)
+    };
+    CONTEXT.try_with(|cell| match cell.take() { None => f(&Context::new()), Some(cx) => { .. let res = f(&cx); .. } })
+           .unwrap_or_else(|_| f(&Context::new()))
+
+The record (threads.record.edn) writes {closure#0} as kind i16 (FnMut), signature `for<'a> extern "rust-call"
+fn((&'a std::sync::mpmc::context::Context,)) -> R`, upvars `(&mut Option<F>,)`, and {closure#1} with upvars `(&mut
+{closure#0},)`. Kit s32's std export (`[:closure "std::sync::mpmc::context::{impl#0}::with::{closure#0}" [:fnsig [[:ref
+[:re-erased] false [:adt "std::sync::mpmc::context::Context" []]]] [:param 1 "R"]] .. :fn-mut]`) had the kind and the upvars, but
+two typeck differences:
+
+- (a) The signature's region erased. rustc: a closure without an expected signature takes the signature it supplies
+  (sig_of_closure_no_expectation), whose elided lifetimes in the parameters' annotations are the closure's own late-bound
+  regions (resolve_lifetime's AnonymousCreateParameter on the closure's binder). typeck.ae's check-closure lowered an annotated
+  parameter with body-ty, where an elided lifetime is erased. Now, when deduce-closure-sig gives no signature, an annotated
+  parameter is lowered with collect's `:fn-binder` elision on one counter for the closure (as a fn pointer type's inputs are):
+  `[:re-bound nil :inner N]` in the parameters' order, kept by erasure. With a deduced signature nothing changes (rustc's
+  bound signature is then the expectation's, the annotation only unified with it).
+- (b) {closure#1} and {closure#2} capture {closure#0} by `&`, where rustc captures it by `&mut`. closure-kinds! (typeck's
+  closure_analyze for the closures no expectation gives a kind, the autoref of their calls) dropped from the captured names
+  every name the closure binds anywhere, its parameters' and its lets'. {closure#0} binds `f`, so `f.take()`, the captured
+  `f` mutably borrowed in that `let`'s own initializer, was not a use: kind Fn, the calls `f(..)` in {closure#1} and
+  {closure#2} autoref'd with `&`, and the capture of `f` by `&`. Now closure-uses resolves by scope as rustc does: a `let`'s
+  pattern shadows from the next statement on, a match arm's within its guard and body, an `if let`'s within its then branch, a
+  nested closure's parameters within its body; only the closure's own parameters are left out of the captured names for the
+  whole body (pat-names, the names a pattern binds). {closure#0} is FnMut, the calls `&mut`.
+- (c) From the host's review batch H (rvh7, "Noted in passing"), in the same function: a non-move closure that passes its
+  captured `r: &mut Inner` to a `&mut Inner` parameter (`let mut g = || bump(r, i); g()`) was kinded FnOnce, where rustc kinds
+  it FnMut and calls `g` through `&mut` (`let mut _6: &mut {closure@..}`). The argument's coercion is a reborrow (Deref,
+  Borrow(&mut)), and ExprUseVisitor's walk_adjustment takes it as a mutable borrow of `*r`, not a consume
+  (expr_use_visitor.rs, walk_adjustment). closure-uses took a place with no method or call around it for a consume, and the
+  consume of a `&mut` (not Copy) made the closure FnOnce. Now a place whose recorded adjustments hold a Borrow is a borrow,
+  mutable when the Borrow is (`&mut`, or `*mut` as build's euv-walk-adjustment takes it).
+- (d) Seen while rewriting closure-uses: its default branch walked a loop's body (a block map, no `:kind`) by its tail alone,
+  and a let-else's `else` not at all, so `|| loop { v.push(1); }` was Fn. Both are walked as blocks now, statements included.
+
+pack_compare_test: 12 cases (the closure's inputs with and without a deduced signature; closure-uses' shadowed use; the caller's
+autoref for the shadowing and the non-shadowing body and for a `let f = 1` that uses no capture; rvh7's `&mut`, `&` and moved
+argument; a capture mutated in a loop's statement and in a let-else's else, an empty loop), the negatives holding before and
+after; 316 ok. (a)'s and (b)'s cases, run as an experiment namespace against 0041e5bdb's typeck.ae, gave the old answers
+(erased inputs; the shadowing body's call through `&`).
+
+Which exports change (scans of kit s32-2's exports against the library's sources, .tmp/q600k/py/scan_{a,b,c2,d}.py):
+- std: re-exported on 600k-s33 (`.tmp/q600k/lu-s33`, a copy of 600l's s32 lib-unit directory with kit s32-2's hashbrown and
+  object; LIB_CORE_NATIVE 600l's core-arch-x86, LIB_UNIT_GOMEMLIMIT 4500MiB, through the probe gate, alone; 24 min, peak 4.5 GB).
+  Against kit s32-2's std export (made at 788d6f282), the bodies that differ: Context::with and its three closures ({closure#0}'s
+  signature `[:re-bound nil :inner 0]`; {closure#1} and {closure#2} capture `&mut {closure#0}`, their calls of it and
+  with's own `:mut` borrows, `&mut {closure@context.rs:47:21: 47:40}` where kit s32-2 has `&`); (a)'s other let-bound closures
+  with annotated parameters and their parents: backtrace's gimli::resolve and its {closure#0} (`|sym: Symbol<'_>|`) and
+  {closure#1}, default_hook and its {closure#0} (`|err: &mut dyn Write|`, the call signature `for<'a, 'b> extern "rust-call"
+  fn(&'a {closure}, (&'b mut (dyn std::io::Write + 'b),))`), {closure#0}::{closure#0} with its write_msg
+  ::{closure#0}, sys::backtrace::_print_fmt and its print_path (`&mut fmt::Formatter<'_>, BytesOrWideString<'_>`: three
+  late-bound regions); and 7f8735ee0's two (gimli's find_frames and mapping_for_lib, an opaque output's `'_`, between the kit's
+  code and 0041e5bdb). Nothing else of the 1054 bodies differs. A first run refused sys::fs::unix's get_access_mode and
+  get_creation_mode ("a path io::Error::new"): q-next lacked `.tmp/rust-front/alloc/native-iface-nodebug.edn`, alloc's
+  incoherent impls of io::Error (environment, not the change); with 600l's copy in place (a57df998) the second run exported all
+  1054 bodies, 0 refused (8 min), the 1052 others byte for byte the first run's.
+- core (by scan, not re-exported: 54 min): (a)'s two let-bound closures with annotated parameters,
+  slice::sort::unstable::quicksort::partition_lomuto_branchless_cyclic::{closure#0} (`|state: &mut PartitionState<T>|`) and
+  time's fmt_decimal::{closure#1} (`|f: &mut fmt::Formatter<'_>|`), with their parents' calls of them.
+- rustc_demangle: (a)'s v0 print_const::{closure#0} (`|this: &mut Self|`). Re-exported after std (1 min, 93 bodies): print_const
+  and its {closure#0} differ as (a) says; print_const_str_literal lost a drop flag of `chars`, try_parse_str_chars' opaque
+  iterator of closures, which 40571d999 (600i, another root's closure revealed through an opaque type, its upvars from that
+  root's analysis) explains, not this change (no closure of that body is let-bound or called).
+- addr2line: dwarf_and_unit's `move |dwo: &'unit Result<..>|` names its lifetime: unchanged. alloc, hashbrown, object, gimli,
+  memchr, miniz_oxide: no let-bound closure with an annotated reference or `'_` parameter in their exports.
+- (b) changes only std's Context::with (the scan of let-bound closures for a body's `let` shadowing a capture it uses: std's
+  thread spawn_unchecked's `move || { let f = f.into_inner(); .. }` too, but nothing calls that closure (boxed as `dyn FnOnce`),
+  so no call's autoref changes); (c) and (d) change no export: no exported let-bound closure passes a
+  captured `&mut` to a reborrowing parameter or uses a capture in a loop's statement or a let-else's else.
+
+Not re-probed: rvh7 and rvh6's rehash::{closure#0} (the host's probe files are not on the Mac); rvh6's closure is deduced from
+a trait object, so its kind comes from deduced-kind, not closure-kinds!, and this change reaches it only through a let-bound
+closure inside it, if it has one. Not touched: the call and method cases' autoref, which read the Borrow as before.
+
+Exports and logs: `.tmp/q600k/lu-s33/native-{std,rustc_demangle}-items.edn`, `.tmp/q600k/x-{std,rustc_demangle}-s33b.log`;
+diffs by `.tmp/q600k/py/bodydiff.py`.
+
+## 2026-12-07 — Rust C2: one answer for a closure's Copy, and the host's review batch I's findings 5-7 (queue 600e, 600e-86, VM)
+
+The host's review batch I (.tmp/q600/batch-I.md, findings 1, 5, 6 and 7) found a regression in 600e-85 (2660acd8d). This entry
+fixes it on 600-s33's premerge 11827907b.
+
+**Finding 1: a closure's Copy had three answers.** 600e-85 bound tc/*closure-copy* only around build's copy?. Three places then
+judged a closure's Copy differently:
+- (a) typeck's closure-kinds! (its closure-uses and the kind's autoref of a closure call) asked copy-ty? without the hook. There a
+  closure is always Copy inside an ADT (holds?'s builtin arm), so `W<C>: Copy` held through `#[derive(Copy)]`'s `F: Copy`.
+- (b) build's capture analysis (consume-or-copy!) asked copy? with the hook while *closure-tys* held only the finished analyses
+  of earlier bodies. A sibling closure of the same root came from other-closure-upvars, a second analysis of the root matched by
+  the closure's declaration span; batch H's parenthesized shape (`let c = ( move || n );`) was not found at all.
+- (c) build's operand lowering asked copy? with the finished analysis.
+
+The mix gave ill-typed MIR. rvi1's a3 (`let g = || { let w3 = w; (w3.0)() }; g()`, W<C> not Copy because C owns a String) got
+`_6 = &_5; call_once(move _6, ..)`: (b) made g FnOnce, (a) kept typeck's Fn autoref. a7 (W<C> Copy, C in parentheses) was equal
+at 0041e5bdb and regressed.
+
+The fix, in three parts:
+- build's closure-analyze rebinds *closure-tys*, and analyze-closure! adds each analyzed closure's upvar types to it. Nested and
+  earlier closures are analyzed first (children before the closure, statements in order), so a later closure's consume-or-copy!
+  knows a sibling's upvars, as rustc's InferBorrowKindVisitor has them when ExprUseVisitor asks type_is_copy_modulo_regions.
+  other-closure-upvars is no longer reached for the root's own closures; it stays for another root's closure revealed through an
+  opaque type.
+- typeck's closure-kinds! binds *closure-copy* to a judgment over typeck's own closures. A move closure is Copy when the types of
+  the upvars it uses are Copy. Another closure is Copy when every use is a shared borrow. A closure of another body, or a text two
+  closures share, keeps typeck's old assumption, Copy. copy-ty? of a closure itself asks the same hook (unbound: not Copy, as
+  before). So the kind typeck gives the call's autoref is judged by the same rule as build's copy?.
+- build's lowering of a closure call takes the callee's autoref from build's kind, the one that names the callee (call, call_mut,
+  call_once): closure-callee-adjs keeps typeck's adjustments when they agree, else drops or adds the trailing autoref. This is
+  rustc's deferred call resolution, which adjusts the callee once the closure's kind is known. Where typeck's approximation and
+  build's analysis still disagree, the MIR is now well typed: no `call_once(&closure)`.
+
+This corrects 600e-85's entry, which rejected binding *closure-copy* in typeck because the upvars are unknown during inference.
+closure-kinds! runs after inference, so it can bind it there. The judgment is by variable (closure-uses), not by precise capture
+path, so a move closure capturing one Copy field of a non-Copy struct is judged not Copy in typeck. Build's analysis is precise,
+and the lowering's autoref follows it.
+
+**Finding 5.** eval-const-whole's generic branch tried eval-local-const before eval-assoc-const, so an impl's override of a trait
+default evaluated as the default. eval-assoc-const now comes first.
+
+**Finding 6.** The plan's closure did not follow a function named by a `:whole` constant's allocation (rustc's collect_alloc,
+GlobalAlloc::Function). The trial records each [function item, symbol] its *fn-ptr-symbol* reifies and keeps, in the value's
+metadata :fns, those whose symbol the value's tree holds as `[:fn SYMBOL]` (whole-held-fns). The plan's closure adds the reached
+blocks' :fns to `more` (whole-fn-items), so in_place_collect's `fun` target is entered even when no call reaches it.
+
+**Finding 7.** transmute_unchecked in eval-promoted is refused when the destination's layout is unknown (CTFE's
+copy_op_allow_transmute needs equal sizes). reprint binds *reprint-callee* false on entering a body (a map with :local-tys): the
+callee constant's own body, core-instance's, const-whole-body's and a promoted body.
+
+One targeted build probe through .tmp/600-probe-gate.sh (4500MiB, GOMAXPROCS 2; .tmp/q600e/p86/): rvi1.rs rebuilt from the
+review's snippets (a1, a3, a4 with a sibling closure, a6, a7), our built MIR (build-check's BUILD_DUMP, the records' std data)
+against the VM's rustc 1.100.1's `-Zdump-mir=built` with build-oracles' flags (no pinned helper here), file paths, trimmed std
+paths and DefId text normalized. All 14 bodies are equal, the derived clone included:
+- a3: `_6 = move _5; <{closure} as FnOnce<()>>::call_once(move _6, move _7)`, as rustc; a3::{closure#1} takes the closure by value.
+- a7: g captures `&W<C>` (`let mut _6: &W<{closure}>; _6 = &_3;`) and is called by `<{closure} as Fn<()>>::call`, as rustc.
+- The controls a1 and a6 keep `move` of W<C> and Option<C> (600e-85's fix), and a4's sibling closure is equal.
+The only lines that differ are `FakeRead(ForLet(Some(DefId(..))))`'s DefId text, build-check's "but for the crate hash" class.
+
+pack_compare_test: eleven new cases, 362 ok (351 at the base).
+- closure-callee-adjs: a3's shape (typeck's Fn autoref, build's FnOnce: none); FnMut made mutable; Fn added to an unadjusted
+  callee. Control: agreeing kinds keep typeck's adjustments.
+- typeck's copy-ty? of a closure under *closure-copy* (no, yes), and not Copy unbound.
+- eval-const-whole: the impl's override (2), not the default (1); control: no impl value gives the default.
+- whole-held-fns keeps only the function the value's tree holds; whole-fn-items names it to the plan; controls: a whole constant
+  holding no function, and a constant not whole, give nothing.
+- A body entered under a callee: its fn-pointer value sees no callee and carries :inline-def and :inline-args.
+- transmute_unchecked: an unknown layout refuses it; control: a known layout of the same size takes it.
+
+Run-side or export: finding 1 touches the front (typeck.ae, build.ae), so it changes exported library bodies wherever a closure's
+kind or captures depended on a closure's Copy (next export); findings 5-7 are run-side (build_run.ae: CTFE and the plan).
+
+Alternatives considered:
+- Take typeck's autoref from build's analysis alone (no typeck change). Build runs after typeck, and typeck's adjustment also
+  feeds build's capture analysis of an enclosing closure that calls the closure; the typeck judgment keeps those in step in the
+  common case, and the lowering's rule keeps the call itself well typed in every case.
+- Keep other-closure-upvars for siblings. It is a second analysis per text and cannot find a parenthesized closure.
+
+## 2026-12-07 — Rust C2: 600e-86 merged onto slice 33's premerge with 600k-s33 (queue 600e, VM)
+
+600e-86 (8a120b30d) merged onto origin/600-s33 266fdafc5, the premerge that holds 600k-s33 (60c43a9f7). 600k rewrote typeck's
+closure-uses by scope: a `let` shadows from the next statement on, match arms, `if let` and nested closures' parameters
+within their scopes. Its place-mode makes a place a Borrow adjustment borrows a borrow (a `&mut` or `*mut` Borrow a mutable
+one) before the Copy test, and loop bodies and let-else's `else` are walked. closure-kinds!'s `own` is the parameters' names
+alone. Both sides changed closure-kinds!. The resolution keeps 600e-86's structure (each closure's uses by index, the Copy
+judgment, the kinds computed under *closure-copy*) with 600k's `own (pat-names (:params node))`. closure-uses runs inside
+that binding, so both places where 600j's note says typeck asks Copy in closure kinding see the hook: place-mode's
+`copy-ty?` and closure-kinds!' FnOnce test. copy-ty? of a bare closure asks the hook; an ADT's derived `F: Copy` reaches it
+through holds?'s arm. The non-move rule, "every use a shared borrow", now reads 600k's scoped uses with its Borrow rule.
+The journal's conflict keeps both sides, 266fdafc5's entries first.
+
+Checks on the merged tree (its code byte for byte the trial merge's, .tmp/q600e/p86/resolve.py and journal-union.py):
+pack-compare-test passed, 392 ok (266fdafc5's 381 plus 600e-86's 11). The rvi1 probe again through the v2 gate
+(.tmp/q600e/p86/probe2.log, cmp2/): all 14 bodies equal to rustc 1.100.1's built MIR but for DefId text, as on 8a120b30d (a3's
+`_6 = move _5; call_once(move _6, ..)`, a7's `_6 = &_3` and `Fn::call`, a1 and a6 moving W<C> and Option<C>, a4 equal).
+
+## 2026-12-07 — Rust C2: strip-reader-meta through a map entry held in a seq; an export's whole-file check (queue 600l, VM)
+
+On 600l-meta b0ad0afeb (slice 33b), the host's review batch H, finding 4: strip-reader-meta returned a map entry untouched
+(`(map-entry? x) x`), so a front-end literal inside a map entry held in a seq or a vector (`(seq m)`, `(vec m)`, `(sort-by key
+m)`) kept its `^{:line N, :column M}`; a map's own entries were stripped (reduce-kv). No export holds such an entry today (the
+re-exported alloc and hashbrown had none left). The clause is gone: a map entry is a vector, and when something in it changes
+mapv gives a vector, printed alike. pack-compare-test's case (slice 33b): `(seq (array-map :a lit))`, `(sort-by key {:b [lit]
+:a 1})` and `[lit]`, each literal without metadata after the strip, export-line's text without a position, the plain print
+unchanged; pack-compare-test passed, 309 ok.
+
+The whole-file check the review suggested: bin/lib/repr-rust/core-build.bash's rf_export_positions FILE TAG counts the lines
+that hold `:line N, :column M` and fails (status 1, the count on the standard error) when one does, after lib-export's and
+core-export's two writes and lib-unit's `export core` (bin/rust-front); for `export core --add` the added bodies' file before
+it is appended (the export's earlier bodies may predate export-line: an export from before b0ad0afeb holds them, slice 32's
+alloc 548 lines). No export text changes.
+
+## 2026-12-07 — Rust C2: Fn sugar's binders printed by rustc's rules: a trait object's output, an opaque type's bound, a local's opaque type (queue 600l, VM)
+
+On 600l-meta b8dd509a7 (slice 33b), the host's review batch H's two older print differences ("noted in passing"), both
+fail-closed through the judge: (a) a local of an opaque type printed without its Fn bound's binder (rvh1: rustc's `let _3: impl
+for<'a> Fn(&'a K) -> bool + '_;`, ours `impl Fn(&K) -> bool + '_` until PostAnalysisNormalize reveals the type); (b) a trait
+object's Fn sugar output printed with the principal's names (rvh5's first and use_first: rustc's `&dyn for<'a>
+core::ops::Fn(&'a u8) -> &u8`, ours `-> &'a u8`).
+
+rustc's rules, from pretty.rs and from the MIR text of two probe programs (.tmp/q600l/printer/src/pa1.rs, pa2.rs) compiled by the
+host's rustc 1.100.1 with RUSTC_BOOTSTRAP=1 -Zdump-mir=built (the pinned 1.99.1 helper is not on the VM; these printing rules
+are unchanged between the two):
+- pretty_print_dyn_existential prints the Fn sugar's output as `proj.skip_binder().term`, outside the principal's binder: its
+  bound regions are not renamed, an anonymous one prints elided (`-> &u8`, `-> Iter<'_, u8>`), a named one by its name
+  (`&dyn for<'q> Fn(&'q u8) -> &'q u8`; `for<'a> Fn(&'a u8, &u16) -> (&'a u8, u8)` prints `for<'a, 'b> .. -> (&'a u8, u8)`).
+- pretty_print_opaque_impl_type prints an Fn bound's inputs in the trait ref's binder and its output `return_ty`, a Binder of its
+  own, whose names start from 'a again: `impl for<'a> Fn(&'a u8) -> for<'a> &'a u8 + '_` (pa2's ek3), `impl for<'y, 'a> Fn(&'y u8,
+  &'a u8) -> for<'y> &'y u8 + '_` (pa1's ek2); with no region in the output no second binder (`-> bool`).
+- erase_regions keeps bound regions: a local's opaque type keeps its bounds' binders (pa1's user1 `let _3: impl for<'a> Fn(&'a u8)
+  -> bool + '_;`), and the names a binder takes are past the named regions the erased value shows (none of its free ones).
+
+The changes:
+- collect.ae, print-dyn: the Fn sugar's output printed from the object's own projection term (fn-sugar-output: a named bound
+  region `:late` so that an erased print keeps its name, an anonymous one as it is, printed elided), not from name-binder's
+  renamed one.
+- collect.ae, print-opaque: an Fn bound's inputs bound by one binder, its output by another (bind each).
+- collect.ae, binder-regions: an opaque type's bounds bind their own regions; an enclosing signature's binder does not take them
+  (a local fn's item type: hashbrown's prepare_resize `for<'b, 'a, 'c> fn(..) -> ..impl FnMut(&'c mut RawTableInner) + 'a`, rustc's
+  `for<'b, 'a> fn(..) -> ..impl for<'b> FnMut(&'b mut RawTableInner) + 'a`; core's clone_try_fold `for<'a> fn(F) -> impl FnMut(B,
+  &'a T) -> R`, rustc's `fn(F) -> impl for<'a> FnMut(B, &'a T) -> R`). The signature's late-bound regions appear in its inputs,
+  outside the opaque type, so none is lost.
+- collect.ae, print-opaque's names in use: in an erased print the names the printed value shows (printed-region-names), not its
+  free named regions, which print `'_`: a local of another module's opaque type (an export's :tc reprinted at an instance) printed
+  `impl for<'b> FnMut(&'b mut ..) + '_`, past the bounds' `+ 'a`; rustc's `for<'a>`.
+- typeck.ae, erase: an opaque type's Fn bounds keep their binder, fn-sugar-binder's `[:re-bound nil :inner N-1]`, as the defining
+  body's raw-bounds already did and as dyn-binder keeps a trait object's (a `for<'y>` the bound writes, collect's `[:re-bound "'y"
+  :for]`, kept `:inner` by its name, not collapsed to a bare `'y`); calls through the bound read the clauses as the trait
+  object's are read (unify takes any region), so `f(&v)` is typed as before, the local's type printed rustc's.
+- collect.ae, print-opaque's binder: a `for<'y>` the bound writes (`:for`, erased `:inner`) bound by its name with the anonymous
+  ones (pa1's ek2), a signature's own named regions (`:late`, bare) not.
+
+Checks: pack-compare-test's batch H cases (each printed text above as rustc 1.100.1 printed it, typeck's erase keeping the
+binder, the signature's binder leaving the bound's regions, another module's opaque type at an instance, a bound's `for<'y>`;
+negatives: the erased bound's text without a binder, the object's output named), pack-compare-test passed, 317 ok; auto-test
+and rind-test (12/12) passed.
+
+Which export texts change (slice 32's exports scanned for every printed type with an opaque type's Fn bound or a trait object's
+Fn output holding a region): no trait object's output holds a bound region in any export, nor an opaque type's Fn output; the
+fn item types of local functions whose opaque output's Fn bound takes a reference change (the signature's binder no longer takes
+the bound's region): core's five call texts in cloned's and copied's try_fold and try_rfold, flatten's try_fold and skip_while's
+next (`for<'a> fn(F) -> impl FnMut(B, &'a T) -> R {clone_try_fold..}` to `fn(F) -> impl for<'a> FnMut(B, &'a T) -> R {..}`; the five
+bodies `:equal false` at the export, judged at the instance, where the text is reprinted from the externalized :tc) and
+hashbrown's five (make_hasher's and equivalent_key's in HashMap::reserve, get and insert, prepare_resize's in resize_inner),
+and hashbrown's resize_inner's local of prepare_resize's opaque type (`impl FnMut(&mut raw::RawTableInner) + '_` to `impl for<'a>
+FnMut(&'a mut raw::RawTableInner) + '_`); the `impl FnMut(&T) -> bool` texts in core and hashbrown are argument-position impl
+Trait parameters' names, unchanged. Neither class is among threads' remaining rows (0041e5bdb's journal entry; 600j's s32p dumps
+hold no such text); the core and hashbrown bodies are judged at the program's instance, where their texts are reprinted from the
+externalized types, which the interface printer already printed with the bound's binder.
+Alternatives: printing a local opaque type from its item bounds by its id (as :ext-opaque prints from the interface) instead of
+keeping the binder through erasure: it would bypass the fn item printer's renaming (by-index, late) and differs from the type's
+own value; keeping erasure as is and naming `[:re-erased]` in the bound: an erased region cannot be told from the bound's.
+
+## 2026-12-07 — Rust C2: a call's instantiated signature keeps an opaque type's bound binder (queue 600l, VM)
+
+A correction to the entry above. hashbrown was exported again at cebaa7bb5 (`bin/rust-front export hashbrown`, through the probe
+gate, 15.5 minutes, 158 bodies; rf_export_positions found no reader position). Compared with the export at b0ad0afeb, four bodies'
+texts changed, exactly as that entry said: make_hasher's and equivalent_key's fn item texts in HashMap::reserve, get and insert
+(`for<'a, 'b> fn(&'a S) -> impl Fn(&'b (K, V)) -> u64 + 'a {..}` became `for<'a> fn(&'a S) -> impl for<'a> Fn(&'a (K, V)) -> u64
++ 'a {..}`), and prepare_resize's in resize_inner (`for<'b, 'a, 'c> .. impl FnMut(&'c mut raw::RawTableInner) + 'a ..` became
+`for<'b, 'a> .. impl for<'b> FnMut(&'b mut raw::RawTableInner) + 'a ..`). Nothing else changed. The entry was wrong about
+resize_inner's local of prepare_resize's opaque type: its text was still `impl FnMut(&mut raw::RawTableInner) + '_`, and so was
+the ScopeGuard around it.
+
+The cause: the local's type comes from the call's signature, and typeck's instantiate-late (rustc's
+instantiate_binder_with_fresh_vars) made every bound region a fresh region variable, the opaque type's bound's own regions too
+(collect's Fn sugar `[:re-bound nil N]`, a written `for<'y>`'s `[:re-bound "'y" :for]`). Erasure then erased them, so the bound
+printed no binder. The fix, in typeck.ae's instantiate-late: inside an opaque type's clauses, the bound's own regions are left
+to the bound, and typeck's erase keeps them (`:inner`) as the entry above made it do. The signature's late-bound regions the
+clauses capture, such as `+ 'a`, are still instantiated together with the rest of the signature, the same region as the same
+variable. A signature's own anonymous regions (`[:re-bound nil :anon N]`) and named ones are not affected.
+Alternative: instantiate everything and then rebuild the bound's binder from the item's clauses by the opaque type's id. Rejected:
+that would print a value that differs from the type it was typed with.
+
+Checks: a pack-compare-test case (instantiate-late on a signature `&'a u8 -> impl for<'a, 'y> Fn(&'a u8, &'y u8) -> bool + 'a`:
+the input's 'a and the bound's `+ 'a` the same variable, the bound's own two regions kept, printed `impl for<'a, 'y> Fn(&'a u8,
+&'y u8) -> bool + '_` after erase); pack-compare-test passed, 318 ok; auto-test (48) and rind-test (12/12) passed.
+
+## 2026-12-07 — Rust C2: writeback keeps an opaque type's bound binder (queue 600l, VM)
+
+A correction to the two entries above. The probes at 29819d525 (pa1.rs and pa2.rs, our built MIR against rustc 1.100.1's
+`-Zdump-mir=built`) show that the fn signatures' texts now match rustc's: the trait objects' outputs (first, use_first, boxed, dit,
+dmut, dnest) and the opaque types' bounds with the output's own binder (ek2, ek3, ek4). The locals of an opaque type still do
+not: user1, user1g, user2, user3 and user4 print `impl Fn(&u8) -> bool + '_` where rustc prints `impl for<'a> Fn(&'a u8) -> bool
++ '_`. The hashbrown export at 29819d525 is equal to cebaa7bb5's once the anonymous region ids are renumbered (collect's anon-ids
+counter starts where the deps pass left it: a fresh deps pass at cebaa7bb5, a cached one at 29819d525), so resize_inner's local
+did not change either.
+
+The entries above were wrong about the path. sig-of applies typeck's erase to the signature map, `{:inputs .. :output ..}`, and
+erase has no case for a map: it returns the map as it is. So a call's signature reaches the body's facts with its regions as
+instantiate-late left them. These regions are erased only at writeback, by erase-all (print-fact-ty, resolve-extra!), which
+erased every region but `:inner` ones. That was where the bound's regions were lost: as variables before 29819d525, and as
+collect's `[:re-bound nil 1]` since. The case cebaa7bb5 added to erase is right for the types erase does see, but a call's
+output is not one of them. A debug run of typeck on pa1 and pa2 (`.tmp/q600l/printer/dbg/`, through the probe gate) showed it:
+`c/fn-sig`'s output holds `[:re-bound nil 1]`, and the facts of `let f = ek1(&k)` hold `[:re-erased]`.
+
+The fix, in typeck.ae: one function, opaque-bound-binder (a bound's `for<'y>` by its name, then fn-sugar-binder), used by erase
+and by writeback's erase-all, which now keeps an opaque type's Fn bound's binder as it already kept a trait object's. 29819d525's
+instantiate-late is still needed: without it the regions reaching writeback are variables, which cannot be told from the other
+erased ones. erase-all serves only writeback (print-fact-ty, resolve-extra!), so no typing decision changes.
+Alternative: make sig-of's erase apply to the inputs and the output. Rejected: that would erase every call's regions during
+typeck, where they are variables today, and changes typing beyond printing.
+
+Checks: pack-compare-test's new case (erase-all over collect's form keeps `[:re-bound nil :inner 0]` and prints `impl for<'a>
+Fn(&'a u8) -> for<'a> &'a u8 + '_`; erase returns a signature map unchanged), and the instantiate-late case printed through
+erase-all as well; pack-compare-test passed, 319 ok; auto-test (48) and rind-test (12/12) passed.
+
+## 2026-12-07 — Rust C2: generalization keeps an opaque type's bound's own regions; batch H's prints checked against rustc (queue 600l, VM)
+
+A third correction, after the probe at 0946c59dc: the locals of an opaque type still printed no binder. A traced debug run of
+typeck on pa1 and pa2 (TYPECK_TRACE; `.tmp/q600l/printer/dbg/`) showed that the call's own fact `ek1(&k)` [3 10] now holds
+`[:re-bound nil :inner 0]`, while the binding `f` [3 12] and its use [3 6] hold `[:re-erased]`. The local's type is a type
+variable bound by generalization (typeck.ae's generalize, rustc's generalize.rs, `(bind! t (generalize f))`). It made every
+region a fresh variable unless it was `:inner`, including collect's `[:re-bound nil N]` inside an opaque type's bound, and
+writeback then erased them. rustc's generalization relates an opaque type's arguments only; its bounds are not part of the type.
+The fix, in typeck.ae: generalize keeps an opaque type's bound's own regions and generalizes the rest (the `+ '_`, the
+arguments). A new predicate, opaque-own-region? (collect's Fn sugar `[:re-bound nil N]`, a written `for<'y>`'s `[:re-bound "'y"
+:for]`), is shared with instantiate-late. So all three steps were needed: instantiate-late (29819d525) and generalize leave
+the bound's regions to the bound, and writeback's erase-all (0946c59dc) gives them the bound's binder.
+
+Results (pa1.rs and pa2.rs, 27 bodies, our MIR against rustc 1.100.1's `-Zdump-mir`, the texts normalized for the dump's trimmed
+paths and the closures' worktree paths; `.tmp/q600l/printer/tools/cmp.py`):
+- built: base b8dd509a7 12 equal, 15 differing; now 26 equal. The one left is ptr, a fn pointer `fn(&u8) -> &u8`, which rustc
+  prints `for<'a> fn(&'a u8) -> &'a u8` and we print `-> &u8`. This is older than this work and a lowering difference, not a
+  printing one: collect lowers a fn pointer's output with `*elided* :erased`, where Fn sugar takes the inputs' one region
+  (resolve_fn_signature's elision). Fixing it also needs typeck's `:fnptr` call branch to instantiate the pointer's binder,
+  since `(erase output)` keeps `:inner` regions and the bound region would escape into the call's type. No fn pointer type in
+  core's, core-arch's, alloc's or hashbrown's exports, nor in 600j's s32p dumps, has an elided output region. Not fixed here.
+- ElaborateDrops (at 0946c59dc, before generalize; the opaque types are revealed there, so the locals are closures): base 17
+  equal, 10 differing; then 23 equal. The four left are ptr, and named, two and dtwo: after analysis rustc anonymizes a trait
+  object's bound regions (`for<'q> Fn(&'q u8) -> &'q u8` prints `for<'a> Fn(&'a u8) -> &u8`, and `(&'a u8, u8)` prints `(&u8,
+  u8)`), where we keep the names, as at built, where rustc keeps them too. This is older than this work: the base probe has the
+  same rows. No export holds a trait object with bound-region names other than 'a, 'b, 'c in order, nor an output with a bound
+  region. Not fixed here.
+- hashbrown exported at 0946c59dc plus generalize (158 bodies, none refused, no reader position): against cebaa7bb5's, one
+  body differs once the anonymous region ids are renumbered. In resize_inner, the local of prepare_resize's opaque type becomes
+  `impl for<'a> FnMut(&'a mut raw::RawTableInner) + '_`, and so does the ScopeGuard around it, which were the entry above
+  cebaa7bb5's prediction; its `:equal` stays nil.
+Checks: pack-compare-test's new case (generalize keeps the bound's `[:re-bound nil 1]` and `[:re-bound "'y" :for]`, its `+ '_`
+a variable, erase-all printing `impl for<'a, 'y> Fn(&'a u8, &'y u8) -> for<'y> &'y u8 + '_`); pack-compare-test passed, 320 ok;
+auto-test (48) and rind-test (12/12) passed.
+
+## 2026-12-07 — Rust C2: InPlaceIterable's constants given their type, so in_place_collect's from_iter inline const exports (queue 600e, VM)
+
+Kit s33's alloc export (600m's, at origin/600-s33 64700aef6) refused the key 600e-85 (f6ab75bee) added,
+`vec-in_place_collect-{impl#1}-from_iter-{constant#0}`, with `the build: a path "[nil [\"I\" \"MERGE_BY\"] false :unknown]"`;
+alloc ended at 577 bodies, 1 refused. The inline const is `const { if in_place_collectible::<T, I::Src>(I::MERGE_BY,
+I::EXPAND_BY) { .. } else { .. } }` in `impl<T, I> SpecFromIter<T, I> for Vec<T> where I: Iterator<Item = T> + InPlaceCollect, ..`
+(library/alloc/src/vec/in_place_collect.rs, rust-src 1.99.1). MERGE_BY and EXPAND_BY are core's, `InPlaceIterable`'s
+(library/core/src/iter/traits/marker.rs), reached through InPlaceCollect's supertrait.
+
+The cause was not in typeck's resolution. path-ty's branch for a parameter's bounds (`T::default()` under `T: Default`) walks
+param-env, which elaborates InPlaceCollect's supertraits (trait-supers), and finds InPlaceIterable's MERGE_BY. For another crate's
+trait constant (queue 600c), that branch takes the type from the interface's :consts, or else from the trait item's fourth
+element. std's interface lists InPlaceIterable's items as `["MERGE_BY" "AssocConst { is_type_const: false }" PATH]`, with no type
+and no :consts entry. So the branch gave nil, typeck noted no :named-const, the path's type stayed :unknown, and build's
+mirror-path refused it. This is the gap queue 443's core-consts fills for SizedTypeProperties (`T::IS_ZST`): core's interface
+pass runs over the files LIB_CORE_CONSTS names, and their trait constants' types are kept in :consts.
+
+The change: lib-export's default LIB_CORE_CONSTS (bin/lib/repr-rust/core-build.bash) is `mem/mod.rs iter/traits/marker.rs`, up
+from `mem/mod.rs`, so MERGE_BY and EXPAND_BY get their type, `Option<NonZero<usize>>`. The whole exports (lib-unit export) use
+the same function, so the next alloc export takes it. typeck and build are unchanged. core's export is not needed: kit s33's core
+already holds Map's MERGE_BY and EXPAND_BY (`iter-adapters-map-{impl#11}-*`), as alloc's holds vec::IntoIter's
+(`vec-into_iter-{impl#17}-*`). The survey's lib-export section names the new default (doc/rust/FRONTEND-SURVEY.md).
+
+Proof: a targeted alloc export of the one key (`bin/rust-front lib-export --keys`), at this commit, with kit s33's core and
+alloc caches and its other crates' exports beside the output (.tmp/q600e/p87/, run.sh and export.log; LIB_UNIT_GOMEMLIMIT
+4500MiB, LIB_CORE_NATIVE 600i's x86 core pass as kit s33's). core-consts read core::mem (6 constants) and
+core::iter::traits::marker (2). alloc::vec::in_place_collect built 1 of 1 bodies, none refused: the key's body, whose operands
+are `const <I as core::iter::InPlaceIterable>::MERGE_BY` and `::EXPAND_BY`, typed `Option<NonZero<usize>>`, with NamedConst
+`["core::iter::traits::marker::InPlaceIterable::MERGE_BY" [[:param 1 "I"]]]` left unevaluated, as a generic body's. The
+copied caches' module lists first named the finisher's worktree; core-consts matches core's module files by canonical path, so
+it found neither file and the key was refused as before. With the lists rewritten to this worktree's paths, it exported. Kit
+s33's own run, at 64700aef6 with `mem/mod.rs` alone, is the control: it refused the key. Not rerun: pack-compare-test, rind-test
+and auto-test, which neither read core-build.bash nor run lib-export; no unit test covers lib_export.
