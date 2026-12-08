@@ -491,6 +491,30 @@
 (defn- record! [ctx cmd exit out err]
   (swap! (:results ctx) conj {:command (:args cmd) :exit exit :stdout out :stderr err}))
 
+(defn strip-prefix
+  "The `env`, `not` and `!` that _executeShCmd takes off the front of a command's ARGS (CMD for its errors), with ENV the shell's
+  environment: {:args the rest, :not-args the `not` and `!` words taken, :not-count N, :not-crash bool, :env the environment
+  `env` made or nil when none did}; or {:env-only ENV} for an `env` with no command after it. The runner's and the corpus'
+  classifier's (arbace.mlir.corpus.runs) one reading of what a command is."
+  [cmd args env]
+  (loop [args args not-args [] not-count 0 not-crash false env env copied? false]
+    (let [a (first args)]
+      (cond
+        (= a "env")
+        (let [[rest-args env2] (update-env env args)]
+          (if (empty? rest-args)
+            {:env-only env2}
+            (recur rest-args not-args not-count not-crash env2 true)))
+        (= a "not")
+        (let [args (vec (rest args)) [args crash?] (if (= (first args) "--crash") [(vec (rest args)) true] [args false])]
+          (when (empty? args) (internal-error cmd "Error: 'not' requires a subcommand"))
+          (recur args (cond-> (conj not-args "not") crash? (conj "--crash")) (inc not-count) (or not-crash crash?) env copied?))
+        (= a "!")
+        (let [args (vec (rest args))]
+          (when (empty? args) (internal-error cmd "Error: '!' requires a subcommand"))
+          (recur args (conj not-args "!") (inc not-count) not-crash env copied?))
+        :else {:args args :not-args not-args :not-count not-count :not-crash not-crash :env (when copied? env)}))))
+
 (defn- run-pipeline
   "The exit status of a pipeline, or an ex-info. CTX: {:shenv (atom {:cwd :env :dir-stack}) :results (atom []) :resolve
   (fn [ctx name]) -> tool fn or nil}."
@@ -509,26 +533,12 @@
               cmd-env (atom nil)             ; this command's own environment once an `env` copies it
               args0 (expand-late j (vec (:args j)) (:cwd @shenv))
               ;; env, not and ! off the front
-              [args not-args not-count not-crash env]
-              (loop [args args0 not-args [] not-count 0 not-crash false env (:env @shenv) copied? false]
-                (let [a (first args)]
-                  (cond
-                    (= a "env")
-                    (let [[rest-args env2] (update-env env args)]
-                      (when (empty? rest-args)
-                        ;; `env` alone: the environment printed, the whole command done
-                        (record! ctx j 0 (str/join "\n" (map (fn [[k v]] (str k "=" v)) (sort-by key env2))) "")
-                        (throw (ex-info "env-only" {:lit :env-only})))
-                      (recur rest-args not-args not-count not-crash env2 true))
-                    (= a "not")
-                    (let [args (vec (rest args)) [args crash?] (if (= (first args) "--crash") [(vec (rest args)) true] [args false])]
-                      (when (empty? args) (internal-error j "Error: 'not' requires a subcommand"))
-                      (recur args (cond-> (conj not-args "not") crash? (conj "--crash")) (inc not-count) (or not-crash crash?) env copied?))
-                    (= a "!")
-                    (let [args (vec (rest args))]
-                      (when (empty? args) (internal-error j "Error: '!' requires a subcommand"))
-                      (recur args (conj not-args "!") (inc not-count) not-crash env copied?))
-                    :else [args not-args not-count not-crash (when copied? env)])))
+              {:keys [env-only] :as pre} (strip-prefix j args0 (:env @shenv))
+              _ (when env-only
+                  ;; `env` alone: the environment printed, the whole command done
+                  (record! ctx j 0 (str/join "\n" (map (fn [[k v]] (str k "=" v)) (sort-by key env-only))) "")
+                  (throw (ex-info "env-only" {:lit :env-only})))
+              {args :args not-args :not-args not-count :not-count not-crash :not-crash env :env} pre
               env-copied? (some? env)
               env (or env (:env @shenv))
               args (assoc (vec args) 0 (first (expand-glob (first args) (:cwd @shenv))))

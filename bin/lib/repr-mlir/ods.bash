@@ -16,27 +16,43 @@
 #                               first differing record and field; against test/mlir/ods-oracle-results.edn (--record
 #                               writes it); then its controls (:check :oracle): a JSON with one field changed must be
 #                               reported differing at that record and field
+#   ods directive DIALECT TD OUT  OmpCommon.td / AccCommon.td (mlir-tblgen --gen-directive-decl, arbace.mlir.directive), also made
+#                               into the generated directory by every run
+#   ods directive --check|--record  the two texts' SHA-256 against test/mlir/directive-gen.sha256 (--record writes it), then the
+#                               negative controls (test/mlir/controls-directive.edn): an edited OMP.td/ACC.td must change
+#                               the text, and each text against the other's record must differ
 #   ods linalg-yaml ...         Linalg's named ops from their YAML (bin/lib/repr-mlir/linalg-yaml.bash)
 #
 # Work, logs and outputs in .tmp/repr-mlir/ods/. At most 4 processes at once, each under GOMEMLIMIT.
 ods_work=$root/.tmp/repr-mlir/ods
 ods_table=$root/mlir/ods.edn
-ods_record=$root/test/mlir/ods-oracle-results.edn
+ods_record=${ODS_RECORD:-$root/test/mlir/ods-oracle-results.edn}
 ods_controls=$root/test/mlir/controls-ods.edn
 ods_inc=$mlir_dir/include
 ods_testd=$mlir_dir/test/lib/Dialect/Test
 ods_gen=$ods_work/gen
-ods_jobs=4
+ods_jobs=${ODS_JOBS:-4}
 ods_tool() { arbace_tool -m arbace.mlir.ods "$@"; }
+# ods_tool_gen DIALECT TD OUT: arbace.mlir.directive (DirectiveCommonGen.cpp's port) over llvm/include's TD into OUT
+ods_tool_gen() { arbace_tool -m arbace.mlir.directive "$1" "$2" "$3" "$llvm_project/llvm/include"; }
 
 ods_prepare() {
   [ -d "$ods_inc" ] || { echo "repr-mlir ods: no $ods_inc (the pinned sources, \$REPR_MLIR_SRC)" >&2; exit 2; }
-  mkdir -p "$ods_work" "$ods_gen/mlir/Dialect/Linalg/IR"
+  mkdir -p "$ods_work" "$ods_gen/mlir/Dialect/Linalg/IR" "$ods_gen/mlir/Dialect/OpenMP" "$ods_gen/mlir/Dialect/OpenACC"
   # Linalg's generated .td (LinalgStructuredOps.td includes it): mlir-linalg-ods-yaml-gen's port
   "$root/bin/repr-mlir" ods linalg-yaml -o "$ods_gen/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yamlgen.td" > /dev/null
+  # OpenMP's and OpenACC's common .td (OpenMPEnums.td and OpenACCOps.td include them): mlir-tblgen --gen-directive-decl's port
+  [ -f "$llvm_project/llvm/include/llvm/Frontend/OpenMP/OMP.td" ] ||
+    { echo "repr-mlir ods: no llvm/include/llvm/Frontend (the pinned sources: bin/repr-mlir corpus src)" >&2; exit 2; }
+  ods_tool_gen OpenMP llvm/Frontend/OpenMP/OMP.td "$ods_gen/mlir/Dialect/OpenMP/OmpCommon.td" || exit 1
+  ods_tool_gen OpenACC llvm/Frontend/OpenACC/ACC.td "$ods_gen/mlir/Dialect/OpenACC/AccCommon.td" || exit 1
   # the files: LABEL (relative to mlir/) TAB REL (relative to the first include directory) TAB the include directories
   { (cd "$ods_inc" && find . -name '*.td' | sed 's|^\./||' | LC_ALL=C sort) |
-      awk -v d="$ods_inc:$ods_gen" '{ print "include/" $0 "\t" $0 "\t" d }'
+      # each file's own directory too, after the include root (the first directory is the root the oracle takes the file from):
+      # mlir_tablegen's CMake passes `-I ${CMAKE_CURRENT_SOURCE_DIR}` (mlir/cmake/modules/AddMLIR.cmake, tablegen), the directory
+      # of the CMakeLists beside the .td, which is how ArmSMEOps.td's `include "ArmSME.td"` is found
+      awk -v d="$ods_inc" -v g="$ods_gen" '{ own = $0; sub(/[^\/]*$/, "", own); sub(/\/$/, "", own)
+                                              print "include/" $0 "\t" $0 "\t" d ":" d "/" own ":" g }'
     (cd "$ods_testd" && ls *.td | LC_ALL=C sort) |
       awk -v d="$ods_testd:$ods_inc:$ods_gen" '{ print "test/lib/Dialect/Test/" $0 "\t" $0 "\t" d }'
   } > "$ods_work/files.tsv"
@@ -73,6 +89,14 @@ ods_make() {
 
 case ${1:-} in
   linalg-yaml) shift; . "$root/bin/lib/repr-mlir/linalg-yaml.bash" "$@" ;;
+  directive)
+    shift
+    dr=$root/test/mlir/directive-gen.sha256; dc=$root/test/mlir/controls-directive.edn
+    case ${1:-} in
+      --check) arbace_tool -m arbace.mlir.directive check "$dr" "$dc" "$ods_work/directive-controls" "$llvm_project/llvm/include" ;;
+      --record) arbace_tool -m arbace.mlir.directive record "$dr" "$llvm_project/llvm/include" ;;
+      *) ods_tool_gen "$@" ;;
+    esac ;;
   gen) ods_make "$ods_table" ;;
   check)
     ods_make "$ods_work/ods.edn" || exit 1
@@ -124,7 +148,8 @@ case ${1:-} in
     elif cmp -s "$o/results.edn" "$ods_record"; then
       echo "repr-mlir ods oracle: the results are the record's ($ods_record)"
     else
-      echo "repr-mlir ods oracle: the results differ from the record's:"; diff "$ods_record" "$o/results.edn" | head -20; st=1
+      echo "repr-mlir ods oracle: the results differ from the record's:"
+      d=$(diff "$ods_record" "$o/results.edn" || true); printf '%s\n' "$d" | head -20; st=1
     fi
     # the controls: one JSON field changed must be reported at that record and field
     ods_tool oracle-controls "$ods_controls" "$o/mine" "$o/controls" > "$o/controls.tsv" || st=1

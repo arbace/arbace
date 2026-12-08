@@ -25,6 +25,8 @@ lit that the suites use, in Arbace. Its first suite is `llvm/test/FileCheck` at 
 An unmapped tool, or an option of a mapped one that is not ported, raises `{:refused NAME}`: the test gets the result `:refused`
 and no verdict of its own (never a pass, never a fail). `bin/filecheck self-check` is the only entry point so far.
 
+`arbace.mlir.corpus.runs` (the corpus' RUN-line classifier, queue 633 track J) reads through this layer: `script/parse-script` (option `:unterminated-ok?`), `apply-substitutions` (conditions `:first-branch`: every `%if` takes its first branch), `shell/parse` and `shell/strip-prefix` (the `env`, `not` and `!` taken off the front, which `run-pipeline` uses too).
+
 ## The tool contract
 
 A tool is `(fn [ctx args]) -> {:exit int :stdout bytes :stderr bytes}` over byte arrays, `args` the whole argv with the name first,

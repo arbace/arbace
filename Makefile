@@ -693,13 +693,15 @@ repr-mlir-linalg-yaml-lit: ## the generator's lit test by its own CHECK lines, w
 	bin/repr-mlir ods linalg-yaml --lit
 repr-mlir-linalg-yaml-oracle: ## by hand: llvm-tblgen reads LinalgStructuredOps.td with the generated .td, judged against the OpDSL's definitions (bin/repr-mlir ods linalg-yaml --oracle)
 	bin/repr-mlir ods linalg-yaml --oracle
-.PHONY: mlir-ods-gen mlir-ods-check mlir-ods-oracle
+.PHONY: mlir-ods-gen mlir-ods-check mlir-ods-oracle mlir-ods-directive
 mlir-ods-gen: ## MLIR's ODS table mlir/ods.edn made afresh from the pinned mlir/include and the test dialect (bin/repr-mlir ods gen)
 	bin/repr-mlir ods gen
 mlir-ods-check: ## mlir/ods.edn regenerated, byte for byte, and its negative controls (bin/repr-mlir ods check)
 	bin/repr-mlir ods check
 mlir-ods-oracle: ## by hand: every .td read alone by llvm-tblgen --dump-json and by Arbace's TableGen, field for field, against test/mlir/ods-oracle-results.edn, with its control (bin/repr-mlir ods oracle [--record]; RECORD=1)
 	bin/repr-mlir ods oracle $(if $(RECORD),--record)
+mlir-ods-directive: ## OpenMP's and OpenACC's common .td (mlir-tblgen --gen-directive-decl, arbace.mlir.directive) against test/mlir/directive-gen.sha256, with its negative controls (bin/repr-mlir ods directive --check [--record])
+	bin/repr-mlir ods directive $(if $(RECORD),--record,--check)
 repr-asm-extract: ## repr/asm's corpora (musl 1.2.6's x86-64 and aarch64 .s, llvm/test's MC/AsmParser, MC/X86 and MC/AArch64, libgcc's aarch64 .S) out of their pinned tarballs (bin/repr-asm corpus extract)
 	bin/repr-asm corpus extract
 repr-asm-pins: ## the assembly crops' pins: each tarball of test/asm/corpora.edn against its SHA-256, nothing extracted (bin/repr-asm corpus check; bin/gate --pins)
@@ -1543,3 +1545,14 @@ wai-js-record: ## the js/wasm corpus recorded into test/wasm/js-results.edn and 
 	bin/wai js --record
 wasm-shim-check: ## the shim's gojs imports against Go's, wasm_exec.js's and wai's, its WebGPU operation table against wai's (bin/wasm check)
 	bin/wasm check
+
+## MLIR's by-hand oracle: Homebrew's mlir-opt 23.1.7 on the user's Mac, run as a bundle (queue 633 G; doc/mlir/ORACLE.md; bin/repr-mlir oracle)
+.PHONY: mlir-oracle-pack mlir-oracle-ingest mlir-oracle-judge mlir-oracle-selftest
+mlir-oracle-pack: ## the oracle's bundle .tmp/mlir-oracle/mlir-oracle-bundle.tar.xz (7,507 cases and Arbace's samples, run.sh for macOS), deterministic, its SHA-256 printed (bin/repr-mlir oracle pack)
+	bin/repr-mlir oracle pack
+mlir-oracle-ingest: ## the Mac's results FILE=mlir-oracle-results.tar.xz checked against the bundle's manifest, unpacked and pinned in test/mlir/oracle-pin.edn (bin/repr-mlir oracle ingest FILE)
+	bin/repr-mlir oracle ingest $(FILE)
+mlir-oracle-judge: ## the record alone, no mlir-opt: our generic print against mlir-opt's modulo SSA names and the implicit module, classes and controls (bin/repr-mlir oracle judge [--record]; exit 3 while no record is ingested)
+	bin/repr-mlir oracle judge $(if $(RECORD),--record)
+mlir-oracle-selftest: ## the whole oracle chain without a Mac: run.sh under busybox sh with a stub mlir-opt, synthetic results ingested and judged, LABELLED a self-test, with the controls (bin/repr-mlir oracle selftest [--full])
+	bin/repr-mlir oracle selftest $(if $(FULL),--full)
