@@ -1,0 +1,681 @@
+(ns arbace.repr.mlir.ops.openacc
+  "OpenACC's custom syntax (ML7's print cell, queue 633 track P; doc/mlir/OPS-P.md): hand ports at llvmorg-23.1.5 of
+  mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp's custom directives (Var, AccVar, VarPtrType, RecipeSym, NumGangs,
+  DeviceTypeOperandsWithSegment, WaitClause, DeviceTypeOperands, DeviceTypeOperandsWithKeywordOnly, OperandWithKeywordOnly,
+  OperandsWithKeywordOnly, CombinedConstructsLoop, GangClause, LoopControl, BindName, RoutineGangClause, DeviceTypeArrayAttr)
+  and of OpenACCCG.cpp's ComputeRegionOp, over the custom-syntax API of arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it
+  registers them. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.build :as b]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; what the directives share
+
+(defn- device-type-none
+  "mlir::acc::DeviceTypeAttr::get(ctx, DeviceType::None)."
+  [p]
+  (a/parse-attribute-text p "#acc.device_type<none>"))
+
+(defn- device-type-none? [x] (= "none" (b/enum-case x "acc" "device_type")))
+
+(defn- has-device-type-values?
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: hasDeviceTypeValues
+  [xs] (boolean (and xs (pos? (count xs)))))
+
+(defn- has-only-device-type-none?
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: hasOnlyDeviceTypeNone
+  [xs] (and (has-device-type-values? xs) (= 1 (count xs)) (device-type-none? (first xs))))
+
+(defn- print-comma [q i] (when (pos? (long i)) (a/print-string q ", ")))
+
+(defn- print-device-types
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printDeviceTypes
+  [q xs]
+  (when (has-device-type-values? xs)
+    (a/print-string q "[")
+    (doseq [[i x] (map-indexed vector xs)] (print-comma q i) (a/print-attribute q x))
+    (a/print-string q "]")))
+
+(defn- print-single-device-type
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printSingleDeviceType
+  [q x]
+  (when-not (device-type-none? x)
+    (a/print-string q " [")
+    (a/print-attribute q x)
+    (a/print-string q "]")))
+
+(defn- parse-optional-device-type
+  "The `[ATTR]` after a value, else DeviceType::None."
+  [p]
+  (if (a/parse-optional-lsquare p)
+    (let [x (a/parse-attribute p)] (a/parse-rsquare p) x)
+    (device-type-none p)))
+
+(defn- pointer-like?
+  "isa<acc::PointerLikeType>: the types OpenACCDialect::initialize attaches it to (MemRefType, UnrankedMemRefType,
+  LLVM::LLVMPointerType, PrivateType)."
+  [t]
+  (or (and (seq? t) (= 'memref (first t)))
+      (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t)) (= "ptr" (nth t 2)))
+      (and (seq? t) (= 'dialect-type (first t)) (= "acc" (second t)) (= "private" (nth t 2)))
+      (and (seq? t) (= 'opaque-type (first t)) (= "acc" (second t)) (.startsWith ^String (nth t 2) "private<"))))
+
+(defn- pointer-element-type
+  "PointerLikeType::getElementType: a memref's element type; nil for an opaque pointer (!llvm.ptr) and for the types whose
+  element the forms do not hold."
+  [t]
+  (when (and (seq? t) (= 'memref (first t))) (nth t 2 nil)))
+
+(defn- value-type "The type of the op's operand `v`." [op v]
+  (some (fn [[x t]] (when (= x v) t)) (map vector (a/op-operands op) (a/op-operand-types op))))
+
+(defn- parse-operand-type-groups
+  "The `{%a : T, ...} [ATTR], ...` groups of parseNumGangs and parseDeviceTypeOperandsWithSegment: [operands types
+  device-types segments]."
+  [p]
+  (loop [operands [] types [] attrs [] seg []]
+    (a/parse-lbrace p)
+    (let [xs (java.util.ArrayList.)]
+      (a/parse-comma-separated-list p :none (fn [] (.add xs [(a/parse-operand p) (a/parse-colon-type p)])))
+      (a/parse-rbrace p)
+      (let [operands (into operands (map first xs)) types (into types (map second xs))
+            seg (conj seg (count xs))
+            attrs (conj attrs (parse-optional-device-type p))]
+        (if (a/parse-optional-comma p)
+          (recur operands types attrs seg)
+          [operands types attrs (b/dense-i32-array seg)])))))
+
+(defn- print-operand-type-groups
+  ;; printNumGangs, printDeviceTypeOperandsWithSegment: `{%a : T, ...} [ATTR]` a device type
+  ([q operands types device-types segments] (print-operand-type-groups q operands types device-types segments nil))
+  ([q operands types device-types segments has-dev-num]
+   (let [seg (vec (c/array-values segments)) i (volatile! 0)]
+     (doseq [[k dt] (map-indexed vector device-types)]
+       (print-comma q k)
+       (a/print-string q "{")
+       (when (and has-dev-num (true? (nth has-dev-num k nil))) (a/print-string q "devnum: "))
+       (dotimes [j (long (nth seg k))]
+         (print-comma q j)
+         (a/print-operand q (nth operands @i))
+         (a/print-string q " : ")
+         (a/print-type q (nth types @i))
+         (vswap! i inc))
+       (a/print-string q "}")
+       (print-single-device-type q dt)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<Var>, custom<AccVar>, custom<VarPtrType>, custom<RecipeSym>
+
+(defn- parse-var
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseVar
+  [p & _]
+  ;; Either `var` or `varPtr` keyword is required.
+  (when-not (a/parse-optional-keyword p "varPtr")
+    (a/parse-keyword p "var"))
+  (a/parse-lparen p)
+  [(a/parse-operand p)])
+
+(defn- print-var
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printVar
+  [q op var]
+  (a/print-string q (if (pointer-like? (value-type op var)) "varPtr(" "var("))
+  (a/print-operand q var))
+
+(defn- parse-acc-var
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseAccVar
+  [p & _]
+  ;; Either `accVar` or `accPtr` keyword is required.
+  (when-not (a/parse-optional-keyword p "accPtr")
+    (a/parse-keyword p "accVar"))
+  (a/parse-lparen p)
+  (let [v (a/parse-operand p)
+        _ (a/parse-colon p)
+        t (a/parse-type p)]
+    (a/parse-rparen p)
+    [v t]))
+
+(defn- print-acc-var
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printAccVar
+  [q op acc-var acc-var-type]
+  (a/print-string q (if (pointer-like? (or (value-type op acc-var) acc-var-type)) "accPtr(" "accVar("))
+  (a/print-operand q acc-var)
+  (a/print-string q " : ")
+  (a/print-type q acc-var-type)
+  (a/print-string q ")"))
+
+(defn- parse-var-ptr-type
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseVarPtrType
+  [p & _]
+  (let [var-ptr-type (a/parse-type p)]
+    (a/parse-rparen p)
+    (if (a/parse-optional-keyword p "varType")
+      (do (a/parse-lparen p)
+          (let [var-type (a/parse-type p)]
+            (a/parse-rparen p)
+            [var-ptr-type var-type]))
+      ;; Set `varType` from the element type of the type of `varPtr`; an opaque pointer (!llvm.ptr) has none: varPtrType
+      ;; itself, so that the attribute is always valid.
+      [var-ptr-type (if (pointer-like? var-ptr-type) (or (pointer-element-type var-ptr-type) var-ptr-type) var-ptr-type)])))
+
+(defn- print-var-ptr-type
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printVarPtrType
+  [q _op var-ptr-type var-type]
+  (a/print-type q var-ptr-type)
+  (a/print-string q ")")
+  ;; Print the `varType` only if it differs from the element type of `varPtr`'s type.
+  (let [against (if (pointer-like? var-ptr-type) (pointer-element-type var-ptr-type) var-ptr-type)
+        against (or against var-ptr-type)]
+    (when (not= against var-type)
+      (a/print-string q " varType(")
+      (a/print-type q var-type)
+      (a/print-string q ")"))))
+
+(defn- parse-recipe-sym
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseRecipeSym
+  [p & _] [(a/parse-attribute p)])
+
+(defn- print-recipe-sym
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printRecipeSym
+  [q _op recipe] (a/print-attribute q recipe))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<NumGangs>, custom<DeviceTypeOperandsWithSegment>, custom<WaitClause>
+
+(defn- parse-num-gangs
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseNumGangs (and parseDeviceTypeOperandsWithSegment, the same)
+  [p & _] (parse-operand-type-groups p))
+
+(defn- print-num-gangs
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printNumGangs (and printDeviceTypeOperandsWithSegment, the same)
+  [q _op operands types device-types segments]
+  (print-operand-type-groups q operands types device-types segments))
+
+(defn- parse-wait-clause
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseWaitClause: [operands types deviceTypes segments hasDevNum keywordOnly]
+  [p & _]
+  (if-not (a/parse-optional-lparen p)
+    ;; Keyword only
+    [[] [] nil nil nil [(device-type-none p)]]
+    (let [;; Parse keyword only attributes
+          keyword-attrs (if (a/parse-optional-lsquare p)
+                          (let [xs (vec (a/parse-comma-separated-list p :none #(a/parse-attribute p)))]
+                            (a/parse-rsquare p)
+                            (a/parse-comma p)
+                            xs)
+                          [])]
+      (loop [operands [] types [] device-types [] seg [] devnum []]
+        (a/parse-lbrace p)
+        (let [dn (boolean (when (a/parse-optional-keyword p "devnum") (a/parse-colon p) true))
+              xs (java.util.ArrayList.)]
+          (a/parse-comma-separated-list p :none (fn [] (.add xs [(a/parse-operand p) (a/parse-colon-type p)])))
+          (a/parse-rbrace p)
+          (let [operands (into operands (map first xs)) types (into types (map second xs))
+                seg (conj seg (count xs)) devnum (conj devnum dn)
+                device-types (conj device-types (parse-optional-device-type p))]
+            (if (a/parse-optional-comma p)
+              (recur operands types device-types seg devnum)
+              (do (a/parse-rparen p)
+                  [operands types device-types (b/dense-i32-array seg) devnum keyword-attrs]))))))))
+
+(defn- print-wait-clause
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printWaitClause
+  [q _op operands types device-types segments has-dev-num keyword-only]
+  (when-not (and (empty? operands) (has-only-device-type-none? keyword-only))
+    (a/print-string q "(")
+    (print-device-types q keyword-only)
+    (when (and (has-device-type-values? keyword-only) (has-device-type-values? device-types))
+      (a/print-string q ", "))
+    (when (has-device-type-values? device-types)
+      (print-operand-type-groups q operands types device-types segments (vec has-dev-num)))
+    (a/print-string q ")")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<DeviceTypeOperands>, custom<DeviceTypeOperandsWithKeywordOnly>
+
+(defn- parse-device-type-operand-list
+  "parseDeviceTypeOperands' list: [operands types device-types]."
+  [p]
+  (let [xs (java.util.ArrayList.)]
+    (a/parse-comma-separated-list p :none (fn [] (let [v (a/parse-operand p) t (a/parse-colon-type p)]
+                                                   (.add xs [v t (parse-optional-device-type p)]))))
+    [(mapv first xs) (mapv second xs) (mapv #(nth % 2) xs)]))
+
+(defn- parse-device-type-operands
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseDeviceTypeOperands
+  [p & _] (parse-device-type-operand-list p))
+
+(defn- print-device-type-operands
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printDeviceTypeOperands
+  [q _op operands types device-types]
+  (when (has-device-type-values? device-types)
+    (doseq [[i [dt v]] (map-indexed vector (map vector device-types operands))]
+      (print-comma q i)
+      (a/print-operand q v)
+      (a/print-string q " : ")
+      (a/print-type q (nth types i))
+      (print-single-device-type q dt))))
+
+(defn- parse-device-type-operands-with-keyword-only
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseDeviceTypeOperandsWithKeywordOnly: [operands types deviceTypes
+  ;; keywordOnly]; the keyword-only attributes of `([..], ...)` are parsed and dropped (the C++ assigns
+  ;; keywordOnlyDeviceType only in the keyword-only case)
+  [p & _]
+  (if-not (a/parse-optional-lparen p)
+    ;; Keyword only
+    [[] [] nil [(device-type-none p)]]
+    (do (when (a/parse-optional-lsquare p)
+          (a/parse-comma-separated-list p :none #(a/parse-attribute p))
+          (a/parse-rsquare p)
+          (a/parse-comma p))
+        (let [[operands types device-types] (parse-device-type-operand-list p)]
+          (a/parse-rparen p)
+          [operands types device-types nil]))))
+
+(defn- print-device-type-operands-with-keyword-only
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printDeviceTypeOperandsWithKeywordOnly
+  [q op operands types device-types keyword-only]
+  (when-not (and (empty? operands) (has-only-device-type-none? keyword-only))
+    (a/print-string q "(")
+    (print-device-types q keyword-only)
+    (when (and (has-device-type-values? keyword-only) (has-device-type-values? device-types))
+      (a/print-string q ", "))
+    (print-device-type-operands q op operands types device-types)
+    (a/print-string q ")")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<OperandWithKeywordOnly>, custom<OperandsWithKeywordOnly>
+
+(defn- parse-operand-with-keyword-only
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseOperandWithKeywordOnly: [operand type unit]
+  [p & _]
+  (if-not (a/parse-optional-lparen p)
+    [nil nil (b/unit-attr)]
+    (let [v (a/parse-operand p) _ (a/parse-colon p) t (a/parse-type p)]
+      (a/parse-rparen p)
+      [v t nil])))
+
+(defn- print-operand-with-keyword-only
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printOperandWithKeywordOnly
+  [q _op operand operand-type attr]
+  (when-not attr
+    (a/print-string q "(")
+    (a/print-operand q operand)
+    (a/print-string q " : ")
+    (a/print-type q operand-type)
+    (a/print-string q ")")))
+
+(defn- parse-operands-with-keyword-only
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseOperandsWithKeywordOnly: [operands types unit]
+  [p & _]
+  (if-not (a/parse-optional-lparen p)
+    [[] [] (b/unit-attr)]
+    (let [vs (vec (a/parse-comma-separated-list p :none #(a/parse-operand p)))
+          _ (a/parse-colon p)
+          ts (vec (a/parse-comma-separated-list p :none #(a/parse-type p)))]
+      (a/parse-rparen p)
+      [vs ts nil])))
+
+(defn- print-operands-with-keyword-only
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printOperandsWithKeywordOnly
+  [q _op operands types attr]
+  (when-not attr
+    (a/print-string q "(")
+    (a/print-operands q operands)
+    (a/print-string q " : ")
+    (doseq [[i t] (map-indexed vector types)] (print-comma q i) (a/print-type q t))
+    (a/print-string q ")")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<CombinedConstructsLoop>
+
+(defn- parse-combined-constructs-loop
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseCombinedConstructsLoop
+  [p & _]
+  (let [kw (some #(when (a/parse-optional-keyword p %) %) ["kernels" "parallel" "serial"])]
+    (when-not kw
+      (a/emit-error p (a/get-current-location p) "expected compute construct name"))
+    [(a/parse-attribute-text p (str "#acc.combined_constructs<" kw "_loop>"))]))
+
+(defn- print-combined-constructs-loop
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printCombinedConstructsLoop
+  [q _op attr]
+  (when attr
+    (a/print-string q (case (b/enum-case attr "acc" "combined_constructs")
+                        "kernels_loop" "kernels" "parallel_loop" "parallel" "serial_loop" "serial" ""))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<GangClause> (acc.loop)
+
+;; mlir/include/mlir/Dialect/OpenACC/OpenACCOps.td:2697-2699: LoopOp::getGangNumKeyword, getGangDimKeyword, getGangStaticKeyword
+(def ^:private gang-keywords [["num" "Num"] ["dim" "Dim"] ["static" "Static"]])
+
+(defn- parse-gang-clause
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseGangClause (with parseGangValue): [gangOperands gangOperandsType
+  ;; gangArgType deviceType segments gangOnlyDeviceType]. needCommaBetweenValues, set by the first value, is not reset
+  ;; between the `{...}` groups, as in the C++.
+  [p & _]
+  (if-not (a/parse-optional-lparen p)
+    ;; Gang only keyword
+    [[] [] nil nil nil [(device-type-none p)]]
+    (let [;; Parse gang only attributes
+          gang-only (when (a/parse-optional-lsquare p)
+                      (let [xs (vec (a/parse-comma-separated-list p :none #(a/parse-attribute p)))]
+                        (a/parse-rsquare p)
+                        xs))
+          need-comma-between (volatile! false)
+          operands (java.util.ArrayList.) types (java.util.ArrayList.) arg-types (java.util.ArrayList.)
+          device-types (java.util.ArrayList.) seg (java.util.ArrayList.)]
+      (loop [need-comma-before (some? gang-only)]
+        (if need-comma-before
+          ;; `continue` in the do-while: the condition (a comma) next
+          (when (a/parse-optional-comma p) (recur false))
+          (do
+            (a/parse-lbrace p)
+            (let [crt (.size operands)]
+              (loop []
+                (let [need-value (when @need-comma-between (if (a/parse-optional-comma p) true ::break))]
+                  (when-not (= need-value ::break)
+                    (let [new-value (volatile! false)]
+                      (doseq [[kw case-name] gang-keywords]
+                        (when (a/parse-optional-keyword p kw)
+                          (a/parse-equal p)
+                          (.add operands (a/parse-operand p))
+                          (.add types (a/parse-colon-type p))
+                          (.add arg-types (a/parse-attribute-text p (str "#acc.gang_arg_type<" case-name ">")))
+                          (vreset! need-comma-between true)
+                          (vreset! new-value true)))
+                      (when (and (not @new-value) need-value)
+                        (a/emit-error p (a/get-current-location p) "new value expected after comma"))
+                      (when @new-value (recur))))))
+              (when (.isEmpty operands)
+                (a/emit-error p (a/get-current-location p) "expect at least one of num, dim or static values"))
+              (a/parse-rbrace p)
+              (.add device-types (parse-optional-device-type p))
+              (.add seg (- (.size operands) crt)))
+            (when (a/parse-optional-comma p) (recur false)))))
+      (a/parse-rparen p)
+      [(vec operands) (vec types) (vec arg-types) (vec device-types) (b/dense-i32-array (vec seg)) (or gang-only [])])))
+
+(defn- print-gang-clause
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printGangClause
+  [q _op operands types gang-arg-types device-types segments gang-only]
+  (when-not (and (empty? operands) (has-only-device-type-none? gang-only))
+    (a/print-string q "(")
+    (print-device-types q gang-only)
+    (when (and (has-device-type-values? gang-only) (has-device-type-values? device-types))
+      (a/print-string q ", "))
+    (when (has-device-type-values? device-types)
+      (let [seg (vec (c/array-values segments)) i (volatile! 0)]
+        (doseq [[k dt] (map-indexed vector device-types)]
+          (print-comma q k)
+          (a/print-string q "{")
+          (dotimes [j (long (nth seg k))]
+            (print-comma q j)
+            (a/print-string q (case (b/enum-case (nth gang-arg-types @i) "acc" "gang_arg_type")
+                                "Num" "num" "Dim" "dim" "Static" "static" ""))
+            (a/print-string q "=")
+            (a/print-operand q (nth operands @i))
+            (a/print-string q " : ")
+            (a/print-type q (nth types @i))
+            (vswap! i inc))
+          (a/print-string q "}")
+          (print-single-device-type q dt))))
+    (a/print-string q ")")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<LoopControl> (acc.loop)
+
+(defn- parse-loop-control
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseLoopControl: [region lowerbound lowerboundType upperbound
+  ;; upperboundType step stepType]
+  [p & _]
+  (let [[ivs lb lbt ub ubt st stt]
+        (if (a/parse-optional-keyword p "control")
+          (let [_ (a/parse-lparen p)
+                ivs (a/parse-argument-list p :none true false)
+                _ (a/parse-rparen p) _ (a/parse-equal p) _ (a/parse-lparen p)
+                lb (vec (a/parse-operand-list p (count ivs) :none))
+                lbt (vec (a/parse-colon-type-list p))
+                _ (a/parse-rparen p) _ (a/parse-keyword p "to") _ (a/parse-lparen p)
+                ub (vec (a/parse-operand-list p (count ivs) :none))
+                ubt (vec (a/parse-colon-type-list p))
+                _ (a/parse-rparen p) _ (a/parse-keyword p "step") _ (a/parse-lparen p)
+                st (vec (a/parse-operand-list p (count ivs) :none))
+                stt (vec (a/parse-colon-type-list p))]
+            (a/parse-rparen p)
+            [ivs lb lbt ub ubt st stt])
+          [[] [] [] [] [] [] []])]
+    [(a/parse-region p ivs) lb lbt ub ubt st stt]))
+
+(defn- print-values-and-types [q vs ts]
+  (a/print-operands q vs)
+  (a/print-string q " : ")
+  (doseq [[i t] (map-indexed vector ts)] (print-comma q i) (a/print-type q t)))
+
+(defn- print-loop-control
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printLoopControl
+  [q _op region lb lbt ub ubt st stt]
+  (let [region-args (c/entry-block-args region)]
+    (when (seq region-args)
+      (a/print-string q "control(")
+      (doseq [[i [v t]] (map-indexed vector region-args)]
+        (print-comma q i)
+        (a/print-operand q v)
+        (a/print-string q " : ")
+        (a/print-type q t))
+      (a/print-string q ") = (")
+      (print-values-and-types q lb lbt)
+      (a/print-string q ") to (")
+      (print-values-and-types q ub ubt)
+      (a/print-string q ") ")
+      (a/print-string q " step (")
+      (print-values-and-types q st stt)
+      (a/print-string q ") "))
+    (a/print-region q region false)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<BindName>, custom<RoutineGangClause>, custom<DeviceTypeArrayAttr> (acc.routine)
+
+(defn- string-attr? [x] (or (string? x) (and (seq? x) (= 'str (first x)))))
+(defn- symbol-ref-attr? [x] (and (seq? x) (= 'sym (first x))))
+
+(defn- parse-bind-name
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseBindName: [bindIdName bindStrName deviceIdTypes deviceStrTypes]
+  [p & _]
+  (let [ids (java.util.ArrayList.) strs (java.util.ArrayList.) id-types (java.util.ArrayList.) str-types (java.util.ArrayList.)]
+    (a/parse-comma-separated-list
+     p :none
+     (fn []
+       (let [x (a/parse-attribute p)
+             sym? (symbol-ref-attr? x)]
+         (cond sym? (.add ids x) (string-attr? x) (.add strs x))
+         (if-not (a/parse-optional-lsquare p)
+           (.add (if sym? id-types str-types) (device-type-none p))
+           (let [dt (a/parse-attribute p)]
+             (.add (if sym? id-types str-types) dt)
+             (a/parse-rsquare p))))))
+    [(vec ids) (vec strs) (vec id-types) (vec str-types)]))
+
+(defn- print-bind-name
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printBindName
+  [q _op bind-id-name bind-str-name device-id-types device-str-types]
+  (let [names (concat (when (has-device-type-values? device-id-types) bind-id-name)
+                      (when (has-device-type-values? device-str-types) bind-str-name))
+        dts (concat (when (has-device-type-values? device-id-types) device-id-types)
+                    (when (has-device-type-values? device-str-types) device-str-types))]
+    (doseq [[i [n dt]] (map-indexed vector (map vector names dts))]
+      (print-comma q i)
+      (a/print-attribute q n)
+      (print-single-device-type q dt))))
+
+(defn- parse-routine-gang-clause
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseRoutineGangClause: [gang gangDim gangDimDeviceTypes]
+  [p & _]
+  (if-not (a/parse-optional-lparen p)
+    ;; Gang keyword only
+    [[(device-type-none p)] nil nil]
+    (let [gang (if (a/parse-optional-lsquare p)
+                 (let [xs (vec (a/parse-comma-separated-list p :none #(a/parse-attribute p)))]
+                   (a/parse-rsquare p)
+                   (a/parse-comma p)
+                   xs)
+                 [])
+          xs (java.util.ArrayList.)]
+      ;; acc::RoutineOp::getGangDimKeyword: "dim"
+      (a/parse-comma-separated-list p :none (fn []
+                                              (a/parse-keyword p "dim")
+                                              (a/parse-colon p)
+                                              (let [d (a/parse-attribute p)]
+                                                (.add xs [d (parse-optional-device-type p)]))))
+      (a/parse-rparen p)
+      [gang (mapv first xs) (mapv second xs)])))
+
+(defn- print-routine-gang-clause
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printRoutineGangClause
+  [q _op gang gang-dim gang-dim-device-types]
+  (when-not (and (not (has-device-type-values? gang-dim-device-types)) (has-device-type-values? gang)
+                 (= 1 (count gang)) (device-type-none? (first gang)))
+    (a/print-string q "(")
+    (print-device-types q gang)
+    (when (and (has-device-type-values? gang) (has-device-type-values? gang-dim-device-types))
+      (a/print-string q ", "))
+    (when (has-device-type-values? gang-dim-device-types)
+      (doseq [[i [d dt]] (map-indexed vector (map vector gang-dim gang-dim-device-types))]
+        (print-comma q i)
+        (a/print-string q "dim: ")
+        (a/print-attribute q d)
+        (print-single-device-type q dt)))
+    (a/print-string q ")")))
+
+(defn- parse-device-type-array-attr
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: parseDeviceTypeArrayAttr (`(` without `[` reads no `)`, as in the C++)
+  [p & _]
+  (if-not (a/parse-optional-lparen p)
+    ;; Keyword only
+    [[(device-type-none p)]]
+    (if (a/parse-optional-lsquare p)
+      (let [xs (vec (a/parse-comma-separated-list p :none #(a/parse-attribute p)))]
+        (a/parse-rsquare p)
+        (a/parse-rparen p)
+        [xs])
+      [[]])))
+
+(defn- print-device-type-array-attr
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACC.cpp: printDeviceTypeArrayAttr
+  [q _op device-types]
+  (when (and (has-device-type-values? device-types)
+             (not (and (= 1 (count device-types)) (device-type-none? (first device-types)))))
+    (a/print-string q "([")
+    (doseq [[i x] (map-indexed vector device-types)] (print-comma q i) (a/print-attribute q x))
+    (a/print-string q "])")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; acc.compute_region (OpenACCCG.cpp)
+
+(def ^:private implicit-yield
+  ;; SingleBlockImplicitTerminator<"YieldOp">: acc.yield built with no operands
+  '(op [] acc.yield [] :type (fn [] [])))
+
+(defn- parse-assignment-list
+  "OpAsmParser::parseAssignmentList: parseOptionalAssignmentList, `expected '('` when absent."
+  [p]
+  (or (a/parse-optional-assignment-list p)
+      (a/emit-error p (a/get-current-location p) "expected '('")))
+
+(defn- compute-region-parse
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACCCG.cpp: ComputeRegionOp::parse
+  [p state]
+  (let [[stream stream-type] (when (a/parse-optional-keyword p "stream")
+                               (a/parse-lparen p)
+                               (let [v (a/parse-operand p) _ (a/parse-colon p) t (a/parse-type p)]
+                                 (a/parse-rparen p)
+                                 [v t]))
+        launch (when (a/parse-optional-keyword p "launch") (parse-assignment-list p))
+        launch-types (mapv (constantly 'index) launch)
+        ins (when (a/parse-optional-keyword p "ins")
+              (let [xs (parse-assignment-list p)]
+                (a/parse-colon p)
+                (a/parse-lparen p)
+                (let [ts (vec (a/parse-type-list p))]
+                  (a/parse-rparen p)
+                  [xs ts])))
+        [ins-pairs ins-types] ins
+        pairs (into (vec launch) ins-pairs)
+        types (into launch-types ins-types)
+        _ (a/add-types! state (vec (a/parse-optional-arrow-type-list p)))
+        region-args (mapv (fn [[arg _] t] (assoc arg :type t)) pairs types)
+        body (b/ensure-terminator (a/parse-region p region-args) implicit-yield)]
+    (a/add-region! state body)
+    (a/add-attribute! state "operandSegmentSizes"
+                      (b/dense-i32-array [(count launch) (count ins-pairs) (if stream 1 0)]))
+    (doseq [[[_ v] t] (map vector pairs types)] (a/resolve-operand p v t state))
+    (when stream (a/resolve-operand p stream stream-type state))
+    (a/add-attributes! state (a/parse-optional-attr-dict p))))
+
+(defn- compute-region-print
+  ;; mlir/lib/Dialect/OpenACC/IR/OpenACCCG.cpp: ComputeRegionOp::print
+  [q op]
+  (let [r (first (a/op-regions op))
+        region-args (mapv first (c/entry-block-args r))
+        [n-launch n-ins n-stream] (vec (c/array-values (a/op-attr op "operandSegmentSizes")))
+        operands (vec (a/op-operands op))
+        types (vec (a/op-operand-types op))
+        launch (subvec operands 0 n-launch)
+        ins (subvec operands n-launch (+ n-launch n-ins))
+        ins-types (subvec types n-launch (+ n-launch n-ins))]
+    (when (pos? (long n-stream))
+      (a/print-string q " stream(")
+      (a/print-operand q (nth operands (+ n-launch n-ins)))
+      (a/print-string q " : ")
+      (a/print-type q (nth types (+ n-launch n-ins)))
+      (a/print-string q ")"))
+    (when (seq launch)
+      (a/print-string q " launch(")
+      (doseq [[j v] (map-indexed vector launch)]
+        (print-comma q j)
+        (a/print-operand q (nth region-args j))
+        (a/print-string q " = ")
+        (a/print-operand q v))
+      (a/print-string q ")"))
+    (when (seq ins)
+      (a/print-string q " ins(")
+      (doseq [[j v] (map-indexed vector ins)]
+        (print-comma q j)
+        (a/print-operand q (nth region-args (+ n-launch j)))
+        (a/print-string q " = ")
+        (a/print-operand q v))
+      (a/print-string q ") : (")
+      (doseq [[j t] (map-indexed vector ins-types)] (print-comma q j) (a/print-type q t))
+      (a/print-string q ")"))
+    (a/print-optional-arrow-type-list q (a/op-result-types op))
+    (a/print-string q " ")
+    (a/print-region q r false)
+    (a/print-optional-attr-dict q (a/op-attrs op) ["operandSegmentSizes"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(doseq [[nm d] {"Var" {:parse parse-var :print print-var}
+                "AccVar" {:parse parse-acc-var :print print-acc-var}
+                "VarPtrType" {:parse parse-var-ptr-type :print print-var-ptr-type}
+                "RecipeSym" {:parse parse-recipe-sym :print print-recipe-sym}
+                "NumGangs" {:parse parse-num-gangs :print print-num-gangs}
+                "DeviceTypeOperandsWithSegment" {:parse parse-num-gangs :print print-num-gangs}
+                "WaitClause" {:parse parse-wait-clause :print print-wait-clause}
+                "DeviceTypeOperands" {:parse parse-device-type-operands :print print-device-type-operands}
+                "DeviceTypeOperandsWithKeywordOnly" {:parse parse-device-type-operands-with-keyword-only
+                                                     :print print-device-type-operands-with-keyword-only}
+                "OperandWithKeywordOnly" {:parse parse-operand-with-keyword-only :print print-operand-with-keyword-only}
+                "OperandsWithKeywordOnly" {:parse parse-operands-with-keyword-only :print print-operands-with-keyword-only}
+                "CombinedConstructsLoop" {:parse parse-combined-constructs-loop :print print-combined-constructs-loop}
+                "GangClause" {:parse parse-gang-clause :print print-gang-clause}
+                "LoopControl" {:parse parse-loop-control :print print-loop-control}
+                "BindName" {:parse parse-bind-name :print print-bind-name}
+                "RoutineGangClause" {:parse parse-routine-gang-clause :print print-routine-gang-clause}
+                "DeviceTypeArrayAttr" {:parse parse-device-type-array-attr :print print-device-type-array-attr}}]
+  (a/register-directive! (str "acc." nm) d))
+
+(a/register-op! "acc.compute_region" {:parse compute-region-parse :print compute-region-print})

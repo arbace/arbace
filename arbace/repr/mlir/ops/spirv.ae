@@ -1,0 +1,508 @@
+(ns arbace.repr.mlir.ops.spirv
+  "SPIR-V's C++ custom syntax the parse-and-print files use (ML7's print cell, queue 633 track P; doc/mlir/OPS-P.md): hand
+  ports at llvmorg-23.1.5 of mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp's ConstantOp (parse, print, getAsmResultNames),
+  AddressOfOp::getAsmResultNames, CompositeExtractOp (parse, print, getElementType), FuncOp, GlobalVariableOp and ModuleOp
+  (parse, print; printVariableDecorations), SPIRVParsingUtils.{h,cpp}'s parseEnumStrAttr, parseEnumKeywordAttr and
+  parseVariableDecorations, ArmGraphOps.cpp's GraphARMOp and GraphEntryPointARMOp (parse, print), SPIRVTosaOps.cpp's
+  parseSPIRV_I32_1DArmTensor and printSPIRV_I32_1DArmTensor, and SPIRVTypes.cpp's CompositeType (getElementType,
+  getNumElements over the types' text: the forms hold SPIR-V's types opaque), over the custom-syntax API of
+  arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it registers them. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.function :as f]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- tt ^String [t] (a/type-text t))
+(defn- spirv-type? "The type's text names the SPIR-V type `!spirv.MNEMONIC<`." [t ^String mnemonic]
+  (.startsWith (tt t) (str "!spirv." mnemonic "<")))
+(defn- int-of [x] (when (and (seq? x) (= 'int (first x))) (second x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the composite types (SPIRVTypes.cpp: CompositeType::classof, getElementType, getNumElements,
+;; hasCompileTimeKnownNumElements), from their text
+
+(defn- top-level-split
+  "`s` split at the commas outside of <>, (), [] and {}; each part trimmed."
+  [^String s]
+  (loop [i 0 depth 0 start 0 out []]
+    (if (= i (.length s))
+      (let [last-part (str/trim (subs s start))] (if (and (empty? out) (= "" last-part)) [] (conj out last-part)))
+      (let [ch (.charAt s i)]
+        (cond (#{\< \( \[ \{} ch) (recur (inc i) (inc depth) start out)
+              (#{\> \) \] \}} ch) (recur (inc i) (dec depth) start out)
+              (and (= ch \,) (zero? depth)) (recur (inc i) depth (inc i) (conj out (str/trim (subs s start i))))
+              :else (recur (inc i) depth start out))))))
+
+(defn- inner "The text between `!spirv.MNEMONIC<` and the last `>`." ^String [t ^String mnemonic]
+  (let [s (tt t)] (subs s (+ (count "!spirv.") (count mnemonic) 1) (dec (count s)))))
+
+(defn- drop-stride "An array's `T, stride=N`: T." ^String [^String s]
+  (let [parts (top-level-split s)]
+    (if (and (= 2 (count parts)) (.startsWith ^String (second parts) "stride")) (first parts) s)))
+
+(defn- struct-members
+  "StructType's member types' texts: the parenthesized list (after an identified struct's name), each member's offset and
+  decorations (` [..]`) dropped."
+  [t]
+  (let [s (inner t "struct")
+        open (.indexOf s "(")
+        close (loop [i (inc open) depth 1]
+                (let [ch (.charAt s i)]
+                  (cond (= ch \() (recur (inc i) (inc depth))
+                        (= ch \)) (if (= 1 depth) i (recur (inc i) (dec depth)))
+                        :else (recur (inc i) depth))))]
+    (mapv (fn [^String m]
+            (let [m (str/trim m)]
+              (if (.endsWith m "]")
+                ;; the member's ` [offset, decorations]`: the last top-level `[`
+                (loop [i (dec (count m)) depth 0]
+                  (let [ch (.charAt m i)]
+                    (cond (= ch \]) (recur (dec i) (inc depth))
+                          (= ch \[) (if (= 1 depth) (str/trim (subs m 0 i)) (recur (dec i) (dec depth)))
+                          :else (recur (dec i) depth))))
+                m)))
+          (top-level-split (subs s (inc open) close)))))
+
+(defn- valid-composite-vector?
+  ;; SPIRVTypes.cpp: CompositeType::isValid(VectorType): rank 1, 2/3/4/8/16 elements, scalar or pointer elements
+  [t]
+  (and (seq? t) (= 'vector (first t)) (= 3 (count t))
+       (let [[_ dims elt] t]
+         (and (vector? dims) (= 1 (count dims)) (#{2 3 4 8 16} (second t) (first dims))
+              (or (b/integer-type? elt) (b/float-type? elt) (and (not (symbol? elt)) (spirv-type? elt "ptr")))))))
+
+(defn- composite
+  "CompositeType's view of `t`: {:element (fn [index] type-form) :count n-or-nil}, nil for a type that is not composite."
+  [p t]
+  (let [text (fn [^String s] (a/parse-type-text p s))]
+    (cond
+      (valid-composite-vector? t) {:element (constantly (nth t 2)) :count (first (second t))}
+      (spirv-type? t "array")
+      (let [[_ n rest] (re-matches #"(?s)\s*(\d+)\s*x\s*(.*)" (inner t "array"))]
+        {:element (fn [_] (text (drop-stride rest))) :count (Long/parseLong n)})
+      (spirv-type? t "rtarray") {:element (fn [_] (text (drop-stride (inner t "rtarray")))) :count nil}
+      (spirv-type? t "struct")
+      (let [ms (struct-members t)] {:element (fn [^long i] (text (nth ms i))) :count (count ms)})
+      (spirv-type? t "matrix")
+      (let [[_ n col] (re-matches #"(?s)\s*(\d+)\s*x\s*(.*)" (inner t "matrix"))]
+        {:element (fn [_] (text col)) :count (Long/parseLong n)})
+      (spirv-type? t "arm.tensor")
+      (let [parts (str/split (first (top-level-split (inner t "arm.tensor"))) #"x")
+            dims (butlast parts)]
+        {:element (fn [_] (text (str/join "x" (drop (count dims) parts))))
+         :count (reduce * 1 (map #(Long/parseLong %) dims))})
+      (spirv-type? t "coopmatrix")
+      (let [shape-and-type (first (top-level-split (inner t "coopmatrix")))]
+        {:element (fn [_] (text (last (str/split shape-and-type #"x")))) :count nil})
+      :else nil)))
+
+(defn- get-element-type
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: getElementType(Type, Attribute, OpAsmParser&, SMLoc) and the overloads it
+  ;; calls (a Type streamed into a diagnostic is quoted: DiagnosticArgument::print)
+  [p t indices ^long loc]
+  (let [err (fn [msg] (c/emit-error! p loc msg))]
+    (when-not (vector? indices) (err "expected a 32-bit integer array attribute for 'indices'"))
+    (when (empty? indices) (err "expected at least one index for spirv.CompositeExtract"))
+    (let [index-vals (mapv (fn [x] (or (int-of x) (err (str "expected an 32-bit integer for index, but found '"
+                                                            (a/attribute-text x) "'"))))
+                           indices)]
+      (reduce (fn [t ^long index]
+                (if-let [{:keys [element count]} (composite p t)]
+                  (do (when (and count (or (neg? index) (>= index (long count))))
+                        (err (str "index " index " out of bounds for '" (tt t) "'")))
+                      (element index))
+                  (err (str "cannot extract from non-composite type '" (tt t) "' with index " index))))
+              t index-vals))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.Constant
+
+(defn- typed-attr-type "dyn_cast<TypedAttr>(value).getType(), 'none for an untyped attribute." [x]
+  (try (b/typed-attr-type x) (catch Exception _ 'none)))
+
+(defn- tensor-type? "isa<TensorType>: a builtin tensor, ranked or not." [t] (and (seq? t) (= 'tensor (first t))))
+
+(defn- parse-constant
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ConstantOp::parse
+  [p state]
+  (let [value (a/parse-attribute p)
+        _ (a/add-attribute! state "value" value)
+        t0 (typed-attr-type value)
+        t1 (if (or (= 'none t0) (tensor-type? t0)) (do (a/parse-colon p) (a/parse-type p)) t0)
+        t2 (if (and (spirv-type? t1 "arm.tensor") (a/parse-optional-colon p)) (a/parse-type p) t1)]
+    (a/add-type! state t2)))
+
+(defn- print-constant
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ConstantOp::print
+  [q op]
+  (let [t (first (a/op-result-types op))]
+    (a/print-string q " ")
+    (a/print-attribute q (a/op-attr op "value"))
+    (when (or (spirv-type? t "array") (spirv-type? t "struct"))
+      (a/print-string q " : ")
+      (a/print-type q t))))
+
+(defn- int-type-info "An IntegerType's [signedness width] from its form (`i32`, `si8`, `ui8`), nil for another type." [t]
+  (when (symbol? t)
+    (when-let [[_ s w] (re-matches #"(i|si|ui)(\d+)" (name t))] [s (Long/parseLong w)])))
+
+(defn- num-str [x] (let [s (str x)] (if (.endsWith s "N") (subs s 0 (dec (count s))) s)))
+
+(defn- constant-result-names
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ConstantOp::getAsmResultNames
+  [op]
+  (let [t (first (a/op-result-types op))
+        v (a/op-attr op "value")
+        [signedness width] (int-type-info t)
+        int-cst (cond (or (true? v) (false? v)) (if v 1 0) :else (int-of v))]
+    (if (and int-cst width (= 1 (long width)))
+      [[0 (if (zero? (long int-cst)) "false" "true")]]
+      (let [sb (StringBuilder. "cst")]
+        (when (and int-cst width)
+          (let [m (.shiftLeft java.math.BigInteger/ONE (int width))
+                u (.mod (biginteger int-cst) m)
+                s (if (.testBit u (int (dec (long width)))) (.subtract u m) u)]
+            ;; signless getInt, unsigned getUInt, signed getSInt
+            (.append sb (num-str (if (= "ui" signedness) u s)))))
+        (when (or width (b/float-type? t))
+          (.append sb (str "_" (tt t))))
+        (when (and (seq? t) (= 'vector (first t)))
+          (let [[_ dims elt] t]
+            (.append sb (str "_vec_" (first dims)))
+            (when (or (int-type-info elt) (b/float-type? elt))
+              (.append sb (str "x" (tt elt))))))
+        [[0 (str sb)]]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.mlir.addressof
+
+(defn- addressof-result-names
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::AddressOfOp::getAsmResultNames: getVariable() << "_addr"
+  [op]
+  (let [v (a/op-attr op "variable")]
+    [[0 (str (if (and (seq? v) (= 'sym (first v))) (second v) v) "_addr")]]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.CompositeExtract
+
+(defn- parse-composite-extract
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::CompositeExtractOp::parse
+  [p state]
+  (let [composite-info (a/parse-operand p)
+        attr-location (a/get-current-location p)
+        indices (a/parse-attribute p)]
+    (a/add-attribute! state "indices" indices)
+    (a/parse-colon p)
+    (let [composite-type (a/parse-type p)]
+      (a/resolve-operand p composite-info composite-type state)
+      (a/add-type! state (get-element-type p composite-type indices attr-location)))))
+
+(defn- print-composite-extract
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::CompositeExtractOp::print
+  [q op]
+  (a/print-string q " ")
+  (a/print-operand q (first (a/op-operands op)))
+  (a/print-attribute q (a/op-attr op "indices"))
+  (a/print-string q " : ")
+  (a/print-type q (first (a/op-operand-types op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the enums (SPIRVBase.td at the pin) and SPIRVParsingUtils.h's parsers
+
+;; SPIRVBase.td:1620-1631 (SPIRV_AM_*), 3881-3896 (SPIRV_MM_*), 3341-3346 (SPIRV_FC_*: a bit enum, None the unset case)
+(def ^:private addressing-models ["Logical" "Physical32" "Physical64" "PhysicalStorageBuffer64"])
+(def ^:private memory-models ["Simple" "GLSL450" "OpenCL" "Vulkan"])
+(def ^:private function-control-bits [["Inline" 0] ["DontInline" 1] ["Pure" 2] ["Const" 3] ["OptNoneINTEL" 16]])
+
+(defn- symbolize-function-control
+  "symbolizeFunctionControl: the bit value of `s` (`|`-separated cases, `None` 0), nil when a part names no case."
+  [^String s]
+  (if (= "None" s)
+    0
+    (reduce (fn [acc part]
+              (if-let [[_ bit] (some #(when (= (str/trim part) (first %)) %) function-control-bits)]
+                (bit-or (long acc) (bit-shift-left 1 (long bit)))
+                (reduced nil)))
+            0 (str/split s #"\|" -1))))
+
+(defn- stringify-function-control
+  "stringifyFunctionControl: `None` for 0, else the set cases in declaration order joined by `|`."
+  ^String [^long v]
+  (if (zero? v) "None" (str/join "|" (keep (fn [[nm bit]] (when (bit-test v bit) nm)) function-control-bits))))
+
+(defn- parse-enum-keyword-attr
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVParsingUtils.h: parseEnumKeywordAttr (the keyword, symbolizeEnum, the attribute
+  ;; `#spirv.ATTR<case>` added under its snake-case name)
+  [p state ^String attr-name cases]
+  (let [loc (a/get-current-location p)
+        kw (a/parse-keyword p)]
+    (when-not (some #(= kw %) cases)
+      (c/emit-error! p loc (str "invalid " attr-name " attribute specification: " kw)))
+    (a/add-attribute! state attr-name (a/parse-attribute-text p (str "#spirv." attr-name "<" kw ">")))))
+
+(defn- parse-function-control
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVParsingUtils.h: parseEnumStrAttr<FunctionControlAttr> (a StringAttr symbolized)
+  [p state]
+  (let [loc (a/get-current-location p)
+        attr-val (a/parse-attribute p 'none)]
+    (when-not (string? attr-val)
+      (c/emit-error! p loc "expected function_control attribute specified as string"))
+    (let [v (symbolize-function-control attr-val)]
+      (when-not v
+        (c/emit-error! p loc (str "invalid function_control attribute specification: " (a/attribute-text attr-val))))
+      (a/add-attribute! state "function_control"
+                        (a/parse-attribute-text p (str "#spirv.function_control<" (stringify-function-control v) ">"))))))
+
+(defn- function-control-text
+  "getFunctionControl() stringified, from the attribute's form (F's dialect-attr or the opaque one)."
+  ^String [x]
+  (cond (and (seq? x) (= 'dialect-attr (first x))) (let [v (:value (nth x 3))] (if (string? v) v (str/join "|" v)))
+        (and (seq? x) (= 'opaque-attr (first x))) (second (re-matches #"function_control<\s*(.*?)\s*>" (nth x 2)))
+        :else "None"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.func, spirv.ARM.Graph
+
+(defn- parse-function-like
+  "spirv::FuncOp::parse and spirv::GraphARMOp::parse: the symbol, the signature, the type (`type-of`), `control` between the
+  type and the attributes, the attributes' dictionary, the argument and result attributes, the optional body."
+  [p state control]
+  ;; Parse the name as a symbol.
+  (a/add-attribute! state "sym_name" (a/parse-symbol-name p))
+  ;; Parse the function signature.
+  (let [{:keys [arguments result-types result-attrs]} (f/parse-function-signature-with-arguments p false)]
+    (a/add-attribute! state "function_type" (c/fn-type (mapv :type arguments) result-types))
+    (control p state)
+    ;; If additional attributes are present, parse them.
+    (b/add-attrs! state (a/parse-optional-attr-dict-with-keyword p))
+    ;; Add the attributes to the function arguments.
+    (f/add-arg-and-result-attrs state (mapv f/argument-attrs arguments) result-attrs "arg_attrs" "res_attrs")
+    ;; Parse the optional function body.
+    (a/add-region! state (or (a/parse-optional-region p arguments false) c/empty-region))))
+
+(defn- print-function-like
+  "spirv::FuncOp::print and spirv::GraphARMOp::print: `control` printed after the signature, `elided` beside sym_name."
+  [q op control elided]
+  ;; Print function name, signature, and control.
+  (a/print-string q " ")
+  (a/print-symbol-name q (c/get-attr op "sym_name"))
+  (let [t (c/get-attr op "function_type")]
+    (f/print-function-signature-of q op (c/fn-inputs t) false (c/fn-results t)))
+  (control q op)
+  (f/print-function-attributes q op elided)
+  ;; Print the body if this is not an external function.
+  (let [body (first (a/op-regions op))]
+    (when-not (c/region-empty? body)
+      (a/print-string q " ")
+      (a/print-region q body false true))))
+
+(defn- parse-func
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::FuncOp::parse
+  [p state]
+  (parse-function-like p state parse-function-control))
+
+(defn- print-func
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::FuncOp::print
+  [q op]
+  (print-function-like q op
+                       (fn [q op] (a/print-string q (str " \"" (function-control-text (c/get-attr op "function_control")) "\"")))
+                       ["function_control" "function_type" "arg_attrs" "res_attrs" "function_control"]))
+
+(defn- parse-graph
+  ;; mlir/lib/Dialect/SPIRV/IR/ArmGraphOps.cpp: spirv::GraphARMOp::parse (Builder::getGraphType: a GraphType prints as a
+  ;; FunctionType does and reads back as one; DECISION 633-P4: held as the function type's form)
+  [p state]
+  (parse-function-like p state (fn [_ _] nil)))
+
+(defn- print-graph
+  ;; mlir/lib/Dialect/SPIRV/IR/ArmGraphOps.cpp: spirv::GraphARMOp::print
+  [q op]
+  (print-function-like q op (fn [_ _] nil) ["function_type" "arg_attrs" "res_attrs"]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.ARM.GraphEntryPoint
+
+(defn- parse-graph-entry-point
+  ;; mlir/lib/Dialect/SPIRV/IR/ArmGraphOps.cpp: spirv::GraphEntryPointARMOp::parse (FlatSymbolRefAttrs: a symbol
+  ;; reference of one name, else `invalid kind of attribute specified`)
+  [p state]
+  (let [flat (fn []
+               (let [loc (a/get-current-location p)
+                     x (a/parse-attribute p)]
+                 (when-not (and (seq? x) (= 'sym (first x)) (= 2 (count x)))
+                   (c/emit-error! p loc "invalid kind of attribute specified"))
+                 x))]
+    (a/add-attribute! state "fn" (flat))
+    (let [interface-vars (if (a/parse-optional-comma p) (a/parse-comma-separated-list p :none flat) [])]
+      (a/add-attribute! state "interface" interface-vars))))
+
+(defn- print-graph-entry-point
+  ;; mlir/lib/Dialect/SPIRV/IR/ArmGraphOps.cpp: spirv::GraphEntryPointARMOp::print
+  [q op]
+  (a/print-string q " ")
+  (a/print-symbol-name q (second (a/op-attr op "fn")))
+  (let [vars (a/op-attr op "interface")]
+    (when (seq vars)
+      (a/print-string q ", ")
+      (a/print-string q (str/join ", " (map a/attribute-text vars))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.GlobalVariable
+
+(defn- parse-variable-decorations
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVParsingUtils.cpp: parseVariableDecorations
+  [p state]
+  (cond
+    (a/parse-optional-keyword p "bind")
+    ;; Parse optional descriptor binding
+    (do (a/parse-lparen p)
+        (a/add-attribute! state "descriptor_set" (a/parse-attribute p 'i32))
+        (a/parse-comma p)
+        (a/add-attribute! state "binding" (a/parse-attribute p 'i32))
+        (a/parse-rparen p))
+    (a/parse-optional-keyword p "built_in")
+    (do (a/parse-lparen p)
+        (let [loc (a/get-current-location p)
+              built-in (a/parse-attribute p)]
+          (when-not (string? built-in) (c/emit-error! p loc "invalid kind of attribute specified"))
+          (a/add-attribute! state "built_in" built-in))
+        (a/parse-rparen p)))
+  ;; Parse other attributes
+  (b/add-attrs! state (a/parse-optional-attr-dict p)))
+
+(defn- print-variable-decorations
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::printVariableDecorations
+  [q op elided]
+  (let [descriptor-set (int-of (c/get-attr op "descriptor_set"))
+        binding (int-of (c/get-attr op "binding"))
+        built-in (c/get-attr op "built_in")
+        elided (cond-> elided
+                 (and descriptor-set binding) (into ["descriptor_set" "binding"])
+                 (string? built-in) (conj "built_in"))]
+    ;; Print optional descriptor binding
+    (when (and descriptor-set binding)
+      (a/print-string q (str " bind(" (num-str descriptor-set) ", " (num-str binding) ")")))
+    ;; Print BuiltIn attribute if present
+    (when (string? built-in)
+      (a/print-string q (str " built_in(\"" built-in "\")")))
+    (a/print-optional-attr-dict q (a/op-attrs op) elided)))
+
+(defn- parse-global-variable
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::GlobalVariableOp::parse
+  [p state]
+  ;; Parse variable name.
+  (a/add-attribute! state "sym_name" (a/parse-symbol-name p))
+  ;; Parse optional initializer
+  (when (a/parse-optional-keyword p "initializer")
+    (a/parse-lparen p)
+    (let [loc (a/get-current-location p)
+          init-symbol (a/parse-attribute p)]
+      (when-not (and (seq? init-symbol) (= 'sym (first init-symbol)) (= 2 (count init-symbol)))
+        (c/emit-error! p loc "invalid kind of attribute specified"))
+      (a/add-attribute! state "initializer" init-symbol))
+    (a/parse-rparen p))
+  (parse-variable-decorations p state)
+  (a/parse-colon p)
+  (let [loc (a/get-current-location p)
+        t (a/parse-type p)]
+    (when-not (spirv-type? t "ptr") (c/emit-error! p loc "expected spirv.ptr type"))
+    (a/add-attribute! state "type" t)))
+
+(defn- print-global-variable
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::GlobalVariableOp::print
+  [q op]
+  (let [initializer (c/get-attr op "initializer")]
+    ;; Print variable name.
+    (a/print-string q " ")
+    (a/print-symbol-name q (c/get-attr op "sym_name"))
+    ;; Print optional initializer
+    (when initializer
+      (a/print-string q " initializer(")
+      (a/print-symbol-name q (second initializer))
+      (a/print-string q ")"))
+    (print-variable-decorations q op (cond-> ["storage_class" "sym_name"] initializer (conj "initializer") true (conj "type")))
+    (a/print-string q " : ")
+    (a/print-type q (c/get-attr op "type"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.module
+
+(defn- parse-module
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ModuleOp::parse
+  [p state]
+  ;; If the name is present, parse it.
+  (when-let [nm (a/parse-optional-symbol-name p)] (a/add-attribute! state "sym_name" nm))
+  ;; Parse attributes
+  (parse-enum-keyword-attr p state "addressing_model" addressing-models)
+  (parse-enum-keyword-attr p state "memory_model" memory-models)
+  (when (a/parse-optional-keyword p "requires")
+    (let [loc (a/get-current-location p)
+          vce-triple (a/parse-attribute p)]
+      (when-not (and (seq? vce-triple) (#{'dialect-attr 'opaque-attr} (first vce-triple)) (= "spirv" (nth vce-triple 1))
+                     (.startsWith ^String (str (nth vce-triple 2)) "vce"))
+        (c/emit-error! p loc "invalid kind of attribute specified"))
+      (a/add-attribute! state "vce_triple" vce-triple)))
+  (b/add-attrs! state (a/parse-optional-attr-dict-with-keyword p))
+  (let [body (a/parse-region p [])]
+    ;; Make sure we have at least one block.
+    (a/add-region! state (if (c/region-empty? body) (list 'region (b/new-block [])) body))))
+
+(defn- enum-text "An EnumAttr's case from its form." ^String [x ^String mnemonic]
+  (or (b/enum-case x "spirv" mnemonic) (a/attribute-text x)))
+
+(defn- print-module
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ModuleOp::print
+  [q op]
+  (when-let [nm (c/get-attr op "sym_name")]
+    (a/print-string q " ")
+    (a/print-symbol-name q nm))
+  (a/print-string q (str " " (enum-text (c/get-attr op "addressing_model") "addressing_model")
+                         " " (enum-text (c/get-attr op "memory_model") "memory_model")))
+  (let [triple (c/get-attr op "vce_triple")]
+    (when triple
+      (a/print-string q " requires ")
+      (a/print-attribute q triple))
+    (a/print-optional-attr-dict-with-keyword q (a/op-attrs op)
+                                             (cond-> ["addressing_model" "memory_model" "sym_name"] triple (conj "vce_triple"))))
+  (a/print-string q " ")
+  (a/print-region q (first (a/op-regions op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<SPIRV_I32_1DArmTensor>($attr) (spirv.Tosa.*)
+
+(defn- parse-i32-1d-arm-tensor
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVTosaOps.cpp: parseSPIRV_I32_1DArmTensor (parseInteger(int32_t): `integer value too
+  ;; large` outside of int32_t)
+  [p & _]
+  (let [elements (a/parse-comma-separated-list
+                  p :square
+                  (fn []
+                    (let [loc (a/get-current-location p)
+                          v (a/parse-integer p)]
+                      (when-not (<= Integer/MIN_VALUE v Integer/MAX_VALUE) (c/emit-error! p loc "integer value too large"))
+                      (long v)))
+                  " parsing values in integer list attribute")
+        t (a/parse-type-text p (str "!spirv.arm.tensor<" (count elements) "xi32>"))]
+    [(if (empty? elements) (list 'dense nil t) (c/dense-int-elements t elements))]))
+
+(defn- print-i32-1d-arm-tensor
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVTosaOps.cpp: printSPIRV_I32_1DArmTensor
+  [q _op attr]
+  (let [n (:count (composite nil (last attr)))]
+    (a/print-string q (str "[" (str/join ", " (map num-str (c/dense-elements-values attr n))) "]"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(a/register-op! "spirv.Constant" {:parse parse-constant :print print-constant :asm-result-names constant-result-names})
+(a/register-op! "spirv.mlir.addressof" {:asm-result-names addressof-result-names})
+(a/register-op! "spirv.CompositeExtract" {:parse parse-composite-extract :print print-composite-extract})
+(a/register-op! "spirv.func" {:parse parse-func :print print-func})
+(a/register-op! "spirv.GlobalVariable" {:parse parse-global-variable :print print-global-variable})
+(a/register-op! "spirv.module" {:parse parse-module :print print-module})
+(a/register-op! "spirv.ARM.Graph" {:parse parse-graph :print print-graph})
+(a/register-op! "spirv.ARM.GraphEntryPoint" {:parse parse-graph-entry-point :print print-graph-entry-point})
+(a/register-directive! "spirv.SPIRV_I32_1DArmTensor" {:parse parse-i32-1d-arm-tensor :print print-i32-1d-arm-tensor})

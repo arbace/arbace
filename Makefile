@@ -603,6 +603,9 @@ mlir-linalg-named: ## Linalg's named ops' table mlir/linalg-named-ops.edn genera
 	bin/repr-mlir linalg-named gen
 mlir-linalg-named-check: ## the table generated again and compared byte for byte, with its negative control (bin/repr-mlir linalg-named check)
 	bin/repr-mlir linalg-named check
+.PHONY: mlir-ops-test-p
+mlir-ops-test-p: ## track P's ported ops (the test dialect's, pdl, smt, wasmssa, tosa, omp, amdgpu, ml_program, sparse_tensor, shape, async, spirv C++ syntax): sections read and judged, the parsers' messages, the negative controls (bin/repr-mlir ops-test-p)
+	bin/repr-mlir ops-test-p
 .PHONY: mlir-print-check mlir-print-check-record
 mlir-print-check: ## ML7: the canonical printer as mlir-opt, the parse-and-print files' lit verdicts against test/mlir/print-results.edn, their classes, the negative controls (bin/repr-mlir print-check)
 	bin/repr-mlir print-check

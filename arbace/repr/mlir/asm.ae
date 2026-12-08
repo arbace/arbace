@@ -143,11 +143,32 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the custom operation's frame (on the parser state's op-frames stack): [name name-loc item-start depth empties], empties
 ;; the regions read without blocks with the index of the item their `{` ended (parse-region; queue 633 D2)
+;; P (queue 633): and at index 5 the results as written (get-num-results, get-result-name)
 
 (defn- frame ^objects [p] (let [^ArrayList fs (l/op-frames p)] (when-not (.isEmpty fs) (.get fs (dec (.size fs))))))
 
 (defn get-name-loc "AsmParser::getNameLoc: the offset of the op's name." ^long [p] (long (aget (frame p) 1)))
 (defn get-current-location "AsmParser::getCurrentLocation: the offset of the current token." ^long [p] (l/tstart p))
+
+(defn- result-entries
+  "The results written before the op (`%a`, `%q:3`) one entry a result: [name number-in-its-group]."
+  [results]
+  (vec (mapcat (fn [r] (let [x (name r) i (.indexOf x ":") base (subs (if (neg? i) x (subs x 0 i)) 1)
+                             n (if (neg? i) 1 (Long/parseLong (subs x (inc i))))]
+                         (map (fn [k] [base k]) (range n))))
+               results)))
+
+(defn get-num-results
+  ";; AsmParser/Parser.cpp: CustomOpAsmParser::getNumResults: the number of results the text binds to the op (a group `%q:3`
+  counts 3; queue 633, track P)."
+  ^long [p]
+  (count (result-entries (aget (frame p) 5))))
+
+(defn get-result-name
+  ";; AsmParser/Parser.cpp: CustomOpAsmParser::getResultName(resultNo): [name number] of the result, the name without its
+  `%`, the number its index in its group (`%q:3`'s second is [\"q\" 1]); nil past the end (queue 633, track P)."
+  [p ^long i]
+  (get (result-entries (aget (frame p) 5)) i))
 
 (defn emit-error
   ";; AsmParser/AsmParserImpl.h: CustomOpAsmParser::emitError: MLIR's message at `loc` (an offset; the current token by
@@ -625,6 +646,11 @@
 (defn add-region! "OperationState::addRegion with the region's form." [state r] (.add (st-list state "regions") r) nil)
 (defn add-successors! "OperationState::addSuccessors." [state bs] (.addAll (st-list state "succ") (vec bs)) nil)
 (defn add-successor! [state b] (.add (st-list state "succ") b) nil)
+(defn set-location!
+  "OperationState::location set by the parser (WrappingRegionOp::parse: result.location = wrappedOp->getLoc()): the op's
+  location when no trailing `loc(...)` follows it (queue 633, track P)."
+  [^HashMap state loc]
+  (.put state "location" loc) nil)
 (defn state-operands "The operands resolved so far." [state] (vec (st-list state "operands")))
 (defn state-operand-types "The resolved operands' types." [state] (vec (st-list state "operand-types")))
 (defn state-attrs "The attributes added so far, [[name value] ...]." [state] (vec (st-list state "attrs")))
@@ -836,12 +862,12 @@
     (let [state (new-state nm)
           ^ArrayList frames (l/op-frames p)
           ^ArrayList dd (l/default-dialects p)
-          fr (object-array [nm (Long/valueOf name-loc) (Long/valueOf start) (Long/valueOf depth) (ArrayList.)])]
+          fr (object-array [nm (Long/valueOf name-loc) (Long/valueOf start) (Long/valueOf depth) (ArrayList.) (vec results)])]
       (.add frames fr)
       (.add dd (default-dialect-of nm))
       (try (f p state)
            (finally (.remove dd (int (dec (.size dd)))) (.remove frames (int (dec (.size frames))))))
-      (let [lc (g/parse-trailing-loc p)
+      (let [lc (or (g/parse-trailing-loc p) (.get ^HashMap state "location"))
             op (state->op p state results lc name-loc)
             nres (count (state-types state))]
         (when (seq results)
@@ -1148,10 +1174,14 @@
   (let [full? (q-full? q)
         nm (op-name op)
         flag (flag-of q op)
-        flag (if (and (= flag \i) (not full?)) (if (op-printer nm) \c \g) flag)]
+        flag (if (and (= flag \i) (not full?)) (if (op-printer nm) \c \g) flag)
+        ;; P (queue 633): an op read custom with no printer (a dialect's parse hook without its printer) is printed generic,
+        ;; as OperationPrinter falls back to printGenericOp; in mode :full its name alone (its parser read nothing more)
+        flag (if (and (= flag \c) (not full?) (nil? (op-printer nm))) \g flag)]
     (case flag
       \i nil
-      \c (let [printer (or (op-printer nm) (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
+      \c (let [printer (or (op-printer nm) (when full? (fn [_ _] nil))
+                          (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
                dd (q-dd q)]
            (.add (q-frames q) (object-array [op (Long/valueOf depth) (Long/valueOf (op-index q op))]))
            (print-string q (results-prefix op))
@@ -1194,6 +1224,8 @@
   (let [nm (op-name op)
         flag (flag-of q op)
         flag (if (and (= flag \i) (not (q-full? q))) (if (op-printer nm) \c \g) flag)
+        ;; P (queue 633): read custom, no printer: generic (printGenericOp's fallback)
+        flag (if (and (= flag \c) (nil? (op-printer nm))) \g flag)
         ^objects f (q-frame q) depth (long (aget f 1))]
     (if (= flag \c)
       (let [printer (or (op-printer nm) (throw (ex-info (str "repr/mlir print: no custom printer for " nm) {:op nm})))
