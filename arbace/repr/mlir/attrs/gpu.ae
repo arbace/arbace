@@ -1,0 +1,58 @@
+(ns arbace.repr.mlir.attrs.gpu
+  "The GPU dialect's C++ type syntax and its attributes' custom directive (doc/mlir/ATTRS.md; ML4, queue 633 track F),
+  ports at llvmorg-23.1.5 of mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: GPUDialect::parseType/printType (async.token,
+  mma_matrix, named_barrier, the sparse handles; the dialect has no ODS types, so no generated dispatch) and
+  custom<Object> (parseObject/printObject, GPU_ObjectAttr's format and object). The attributes are the format engine's."
+  (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.print :as pr]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private plain #{"async.token" "named_barrier" "sparse.dntensor_handle" "sparse.spmat_handle" "sparse.spgemmop_handle"})
+
+(defn parse-gpu-type
+  "GPUDialect::parseType."
+  [p]
+  (let [loc (a/cur p)
+        kw (a/parse-keyword p)]
+    (cond
+      (plain kw) (list 'dialect-type "gpu" kw {})
+      (= kw "mma_matrix")
+      (do (a/parse-punct p :less)
+          (let [shape (a/parse-dimension-list p false true)
+                elt (a/parse-type p)
+                _ (a/parse-punct p :comma)
+                operand (or (a/parse-optional-string p) (a/emit-error! p "expected string (mma_matrix's operand)" (a/cur p)))]
+            (a/parse-punct p :greater)
+            (list 'dialect-type "gpu" "mma_matrix" {:shape shape :elementType elt :operand operand})))
+      :else (a/emit-error! p (str "unknown gpu type: " kw) loc))))
+
+(defn print-gpu-type
+  "GPUDialect::printType."
+  ^String [t]
+  (let [kw (nth t 2) m (nth t 3)]
+    (if (= kw "mma_matrix")
+      (str "mma_matrix<" (a/dimension-list-text (:shape m)) "x" (a/type-text (:elementType m)) ", \"" (:operand m) "\">")
+      kw)))
+
+(defn- compilation-target [] (a/enum-by-name "CompilationTarget" "mlir::gpu"))
+
+(a/register-directive!
+ "gpu.Object"
+ ;; parseObject / printObject: `FORMAT = "object"`, the format fatbin when absent and not printed then
+ {:parse (fn [p _]
+           (let [loc (a/cur p)
+                 kw (a/parse-optional-keyword p)
+                 c (when kw (a/symbolize-int (compilation-target) kw))]
+             (when (and kw (nil? c)) (a/emit-error! p "expected keyword for GPU object format" loc))
+             (when c (a/parse-punct p :equal))
+             (let [obj (a/parse-attribute p)]
+               (when-not (string? obj)
+                 (a/emit-error! p "failed to parse GPU_ObjectAttr parameter 'object' which is to be a `StringAttr`" (a/cur p)))
+               [(if c (:string c) "fatbin") obj])))
+  :print (fn [^StringBuilder sb [fmt obj]]
+           (when (and fmt (not= fmt "fatbin")) (.append sb (str fmt " = ")))
+           (.append sb (a/attr-text obj)))})
+
+(a/register-dialect! "gpu" {:parse-type parse-gpu-type :print-type print-gpu-type})

@@ -1,0 +1,70 @@
+(ns arbace.repr.mlir.attrs.dlti
+  "The DLTI dialect's C++ attribute syntax (doc/mlir/ATTRS.md; ML4, queue 633 track F), ports at llvmorg-23.1.5 of
+  mlir/lib/Dialect/DLTI/DLTI.cpp: DataLayoutEntryAttr (`#dlti.dl_entry<KEY, VALUE>`), and the entry lists of MapAttr,
+  DataLayoutSpecAttr, TargetDeviceSpecAttr and TargetSystemSpecAttr (parseKeyValuePair, parseAngleBracketedEntries,
+  printAngleBracketedEntries). An entry's form is the dl_entry attribute, {:key K :value V}: K a string (a StringAttr
+  key) or a type form."
+  (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as pr]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- entry [k v] (list 'dialect-attr "dlti" "dl_entry" {:key k :value v}))
+
+(defn- key-text ^String [k] (if (string? k) (pr/quoted k) (a/type-text k)))
+
+(defn- parse-key-value-pair
+  "parseKeyValuePair: `TYPE = ATTR` (when `try-type`), `\"STRING\" = ATTR`, else an attribute (a dl_entry)."
+  [p try-type]
+  (let [t (when try-type (a/parse-optional-type p))]
+    (if t
+      (do (a/parse-punct p :equal) (entry t (a/parse-attribute p)))
+      (if-let [s (a/parse-optional-string p)]
+        (do (a/parse-punct p :equal) (entry s (a/parse-attribute p)))
+        (let [loc (a/cur p) e (a/parse-attribute p)]
+          (when-not (or (and (seq? e) (= 'attr-alias (first e)))
+                        (and (seq? e) (= 'dialect-attr (first e)) (= "dlti" (second e)) (= "dl_entry" (nth e 2))))
+            (a/emit-error! p "invalid kind of attribute specified" loc))
+          e)))))
+
+(defn- entries-def
+  "parseAngleBracketedEntries<Attr> and printAngleBracketedEntries for the mnemonic `mn`."
+  [mn try-type allow-empty]
+  {:parse (fn [p _]
+            (let [loc (a/cur p)
+                  es (do (a/parse-punct p :less)
+                         (if (a/parse-optional-punct p :greater)
+                           []
+                           (let [xs (loop [xs [(parse-key-value-pair p try-type)]]
+                                      (if (a/parse-optional-punct p :comma) (recur (conj xs (parse-key-value-pair p try-type))) xs))]
+                             (a/parse-punct p :greater)
+                             xs)))]
+              (when (and (empty? es) (not allow-empty)) (a/emit-error! p "no DLTI entries provided" loc))
+              (list 'dialect-attr "dlti" mn {:entries es})))
+   :print (fn [form]
+            (str "<" (str/join ", " (for [e (:entries (nth form 3))]
+                                      (if (and (seq? e) (= 'dialect-attr (first e)) (= "dl_entry" (nth e 2)))
+                                        (let [m (nth e 3)] (str (key-text (:key m)) " = " (a/attr-text (:value m))))
+                                        (a/attr-text e))))
+                 ">"))})
+
+(a/register-def!
+ "dlti" :attr "dl_entry"
+ ;; DataLayoutEntryAttr::parse/print
+ {:parse (fn [p _]
+           (a/parse-punct p :less)
+           (let [loc (a/cur p)
+                 k (or (a/parse-optional-type p) (a/parse-optional-string p)
+                       (a/emit-error! p "expected a type or a quoted string" loc))]
+             (a/parse-punct p :comma)
+             (let [v (a/parse-attribute p)]
+               (a/parse-punct p :greater)
+               (entry k v))))
+  :print (fn [form] (let [m (nth form 3)] (str "<" (key-text (:key m)) ", " (a/attr-text (:value m)) ">")))})
+
+(a/register-def! "dlti" :attr "map" (entries-def "map" true true))
+(a/register-def! "dlti" :attr "dl_spec" (entries-def "dl_spec" true true))
+(a/register-def! "dlti" :attr "target_device_spec" (entries-def "target_device_spec" false false))
+(a/register-def! "dlti" :attr "target_system_spec" (entries-def "target_system_spec" false false))

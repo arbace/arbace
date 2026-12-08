@@ -1,0 +1,142 @@
+(ns mlir.filecheck-bench
+  "bin/filecheck bench (doc/mlir/FILECHECK.md, \"Speed: as built\"): arbace.filecheck's workloads, timed from the clock.
+  The check files are made from MLIR's tests at the pin into the work directory (.tmp/filecheck-bench/ by default), so
+  that the same files can be given to `bin/filecheck` or to the host's FileCheck by hand; each workload is then run in
+  this process by arbace.filecheck/run-bytes (its namespaces already loaded) and its wall time, exit status and the
+  digest of its output printed. The digests are the outputs' identity: a change to the port's speed must leave them
+  unchanged. A plain run compares them with test/mlir/filecheck-bench.edn (--record rewrites it) and judges the
+  negative controls of test/mlir/controls-filecheck-bench.edn, which must fail.
+
+    anchored      Vector/canonicalize.mlir (4,424 lines), every line as an anchored CHECK-NEXT: {{^}}LINE{{$}} (an empty
+                  one CHECK-EMPTY:)
+    ssa-not       the same lines with their SSA names as {{%[[:alnum:]_]+}}, a CHECK-NOT of an absent alternation
+                  every third line
+    own           the same file's own CHECK lines over the file itself (its failures with their fuzzy matches)
+    typical-pass  SCF/trip_count.mlir (104 CHECK lines) over itself: passes
+    typical-vars  Builtin/Bytecode/attrs.mlir (126 CHECK lines, 38 CHECK-DAG, variables) over itself: passes
+    dag-pass      Analysis/test-alias-analysis.mlir (117 CHECK lines, 108 CHECK-DAG) over itself: passes
+    typical-strip Tensor/tiling.mlir's CHECK lines (102, 35 CHECK-DAG) over the file without its directive lines (the
+                  checks fail: the diagnostics, the fuzzy matches and the input dump)
+    dag-fail      Math/polynomial-approximation.mlir (740 CHECK lines, 356 CHECK-DAG) over itself: fails
+    ignore-case   canonicalize.mlir's lines upper-cased as fixed strings, CHECK: LINE, with --ignore-case
+
+  Options: --work DIR, --only NAME[,NAME...], --repeat N (each workload N times, every time printed)."
+  (:require [arbace.filecheck :as fc]
+            [arbace.string :as str])
+  (:import [java.io File]
+           [java.nio.file Files]
+           [java.nio.charset StandardCharsets]
+           [java.security MessageDigest]))
+
+(defn- root ^String [] (or (System/getenv "ARBACE_ROOT") (System/getProperty "user.dir")))
+(defn- pin-tree ^String [] (or (System/getenv "LIT_PIN_TREE") (str (root) "/.tmp/mlir/src/llvm-project-23.1.5.src")))
+(defn- slurp-l1 ^String [path] (String. (Files/readAllBytes (.toPath (File. (str path)))) StandardCharsets/ISO_8859_1))
+(defn- spit-l1 [path ^String s] (with-open [o (java.io.FileOutputStream. (str path))] (.write o (.getBytes s StandardCharsets/ISO_8859_1))))
+
+(def ^:private directive-re #"(?m)^.*\b[A-Z][A-Z0-9_-]*(-NEXT|-SAME|-NOT|-DAG|-LABEL|-EMPTY|-COUNT-\d+)?(\{LITERAL\})?:.*\n?")
+
+(defn- lines [^String text] (str/split text #"\n" -1))
+
+(defn- lit-escape
+  "A line as FileCheck literal text: its [[ and {{ (which open a substitution or a regex) as regexes of their own."
+  ^String [^String l]
+  (-> l (str/replace "[[" "\u0001") (str/replace "{{" "\u0002")
+      (str/replace "\u0001" "{{\\[\\[}}") (str/replace "\u0002" "{{\\{\\{}}")))
+
+(defn- drop-last-empty [ls] (if (= "" (peek ls)) (pop ls) ls))
+
+(defn- gen-anchored [^String text]
+  (apply str (map-indexed (fn [i ^String l] (cond (zero? i) (str "CHECK: {{^}}" (lit-escape l) "{{$}}\n")
+                                                   (empty? l) "CHECK-EMPTY:\n"
+                                                   :else (str "CHECK-NEXT: {{^}}" (lit-escape l) "{{$}}\n")))
+                          (drop-last-empty (vec (lines text))))))
+
+(defn- gen-ssa-not [^String text]
+  (apply str (map-indexed
+               (fn [i ^String l]
+                 (let [t (str/trim l)]
+                   (str (when (zero? (rem i 3)) "CHECK-NOT: {{xyzzy|plugh[0-9]+|frotz_[a-f]+}}\n")
+                        (when-not (or (empty? t) (str/includes? t "CHECK"))
+                          (str "CHECK: " (str/replace (lit-escape t) #"%[A-Za-z0-9_]+" "{{%[[:alnum:]_]+}}") "\n")))))
+               (drop-last-empty (vec (lines text))))))
+
+(defn- gen-fixed [^String text]
+  (apply str (map-indexed (fn [i ^String l]
+                            (let [t (str/trim l)]
+                              (when-not (or (empty? t) (str/includes? t "[[") (str/includes? t "{{") (str/includes? t "CHECK"))
+                                (str "CHECK: " (str/upper-case t) "\n"))))
+                          (drop-last-empty (vec (lines text))))))
+
+(defn- workloads [^File work]
+  (let [mt (str (pin-tree) "/mlir/test/")
+        canon (str mt "Dialect/Vector/canonicalize.mlir")
+        tiling (str mt "Dialect/Tensor/tiling.mlir")
+        poly (str mt "Dialect/Math/polynomial-approximation.mlir")
+        trip (str mt "Dialect/SCF/trip_count.mlir")
+        attrs (str mt "Dialect/Builtin/Bytecode/attrs.mlir")
+        alias (str mt "Analysis/test-alias-analysis.mlir")
+        f (fn [n] (str (File. work n)))
+        made (fn [n gen src] (let [p (f n)] (when-not (.exists (File. p)) (spit-l1 p (gen (slurp-l1 src)))) p))
+        self (fn [n src] {:name n :args ["--allow-unused-prefixes" src] :input src})]
+    (.mkdirs work)
+    [{:name "anchored" :args [(made "anchored.check" gen-anchored canon)] :input canon}
+     {:name "ssa-not" :args [(made "ssa-not.check" gen-ssa-not canon)] :input canon}
+     {:name "own" :args [canon] :input canon}
+     (self "typical-pass" trip)
+     (self "typical-vars" attrs)
+     (self "dag-pass" alias)
+     {:name "typical-strip" :args ["--allow-unused-prefixes" tiling]
+      :input (made "tiling-stripped.mlir" #(str/replace % directive-re "") tiling)}
+     (self "dag-fail" poly)
+     {:name "ignore-case" :args ["--ignore-case" (made "fixed.check" gen-fixed canon)] :input canon}]))
+
+(defn- sha ^String [^String s]
+  (let [d (.digest (MessageDigest/getInstance "SHA-256") (.getBytes s StandardCharsets/ISO_8859_1))]
+    (subs (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d)) 0 16)))
+
+(defn- record-file ^String [] (str (root) "/test/mlir/filecheck-bench.edn"))
+(defn- controls-file ^String [] (str (root) "/test/mlir/controls-filecheck-bench.edn"))
+
+(defn -main [& args]
+  (let [args (vec args)
+        opt (fn [k] (some (fn [[a b]] (when (= a k) b)) (partition 2 1 args)))
+        record (some #{"--record"} args)
+        work (File. (or (opt "--work") (str (root) "/.tmp/filecheck-bench")))
+        only (when-let [o (opt "--only")] (set (str/split o #",")))
+        repeat (Long/parseLong (or (opt "--repeat") "1"))
+        ws (cond->> (workloads work) only (filter #(only (:name %))))
+        t-all (System/nanoTime)
+        _ (println (format "%-14s %9s %5s %8s %8s  %s" "workload" "seconds" "exit" "stdout" "stderr" "digest(stdout+stderr)"))
+        results (vec (for [w ws, _ (range repeat)]
+                       (let [input (Files/readAllBytes (.toPath (File. (str (:input w)))))
+                             t0 (System/nanoTime)
+                             r (fc/run-bytes (:args w) {:stdin input :env {} :cwd (str work) :argv0 "FileCheck"})
+                             secs (/ (- (System/nanoTime) t0) 1e9)
+                             row [(:name w) (long (:exit r)) (sha (str (:stdout r) "\u0000" (:stderr r)))]]
+                         (println (format "%-14s %9.3f %5d %8d %8d  %s" (:name w) secs (long (:exit r)) (count (:stdout r))
+                                          (count (:stderr r)) (peek row)))
+                         (flush)
+                         row)))]
+    (println (format "total %.3f s" (/ (- (System/nanoTime) t-all) 1e9)))
+    (if record
+      (let [prior (if (.exists (File. (record-file))) (into {} (map (juxt first identity) (read-string (slurp-l1 (record-file))))) {})
+            ran (into {} (map (juxt first identity) results))
+            rows (keep #(or (ran (:name %)) (prior (:name %))) (workloads work))]
+        (spit-l1 (record-file)
+                 (str ";; bin/filecheck bench --record (test/mlir/filecheck_bench.ae; doc/mlir/FILECHECK.md, \"Speed: as built\"): [WORKLOAD EXIT DIGEST],\n"
+                      ";; DIGEST the first 16 hex digits of the SHA-256 of stdout, a NUL and stderr. A plain run requires them unchanged.\n[\n"
+                      (apply str (map #(str (pr-str %) "\n") rows)) "]\n"))
+        (println "recorded" (count rows) "rows in" (record-file)))
+      (let [rec (into {} (map (fn [[n e d]] [n [e d]]) (read-string (slurp-l1 (record-file)))))
+            judge (fn [[n e d] ref] (= [e d] ref))
+            bad (remove #(judge % (rec (first %))) results)
+            ;; negative controls (test/mlir/controls-filecheck-bench.edn): a run judged against another workload's record, or
+            ;; against its own with the digest's first digit changed: each must fail
+            ran (into {} (map (juxt first identity) results))
+            flip (fn [[e ^String d]] [e (str (if (= (first d) \0) "1" "0") (subs d 1))])
+            controls (vec (for [[kind n other] (read-string (slurp-l1 (controls-file))) :let [r (ran n)] :when (and r (rec n))]
+                            (judge r (if (= kind :flip) (flip (rec n)) (rec other)))))]
+        (println "outputs as recorded:" (- (count results) (count bad)) "of" (count results)
+                 (if (seq bad) (str "; differing: " (pr-str (vec bad))) ""))
+        (println "negative controls:" (count controls) "of which failing as they must:" (count (remove true? controls)))
+        (System/exit (if (and (empty? bad) (every? false? controls)) 0 1))))))
