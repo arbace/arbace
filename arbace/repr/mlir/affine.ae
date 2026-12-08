@@ -1,0 +1,168 @@
+(ns arbace.repr.mlir.affine
+  "repr/mlir's affine expressions, maps and integer sets (doc/mlir/SPEC.md §4.6; ML3): a port of
+  mlir/lib/AsmParser/AffineParser.cpp at llvmorg-23.1.5, the inline forms `(d0, d1)[s0] -> (exprs)` and
+  `(d0)[s0] : (constraints)` that `affine_map<...>` and `affine_set<...>` hold. The parse keeps the expression as written
+  (AffineParser builds and simplifies MLIR's AffineExpr; the forms keep the tree, MLIR's simplification is the canonical
+  print's, a later level): a dimension is `dN`, a symbol `sN` by position, whatever name the text gave it; a constant a
+  number; `(+ a b)`, `(- a b)`, `(* a b)`, `(floordiv a b)`, `(ceildiv a b)`, `(mod a b)`, `(neg a)`; a constraint
+  `(>= a b)`, `(<= a b)`, `(== a b)`. The checks AffineParser makes while it builds (a product of two non-symbolic
+  operands, a non-symbolic divisor) are made on the tree. `print-expr` writes an expression back with the parentheses
+  its precedence needs."
+  (:require [arbace.repr.mlir.lex :as l]))
+
+(set! *warn-on-reflection* true)
+
+(defn- identifier? [st] (l/keyword-like? st))
+
+(defn symbolic-or-constant?
+  "AffineExpr::isSymbolicOrConstant of a tree: no dimension in it."
+  [e]
+  (cond (number? e) true
+        (symbol? e) (= \s (.charAt (name e) 0))
+        :else (every? symbolic-or-constant? (rest e))))
+
+(defn- binary-high [st op lhs rhs ^long op-pos]
+  (case op
+    * (when-not (or (symbolic-or-constant? lhs) (symbolic-or-constant? rhs))
+        (l/fail! st "non-affine expression: at least one of the multiply operands has to be either a constant or symbolic" op-pos))
+    floordiv (when-not (symbolic-or-constant? rhs)
+               (l/fail! st "non-affine expression: right operand of floordiv has to be either a constant or symbolic" op-pos))
+    ceildiv (when-not (symbolic-or-constant? rhs)
+              (l/fail! st "non-affine expression: right operand of ceildiv has to be either a constant or symbolic" op-pos))
+    mod (when-not (symbolic-or-constant? rhs)
+          (l/fail! st "non-affine expression: right operand of mod has to be either a constant or symbolic" op-pos)))
+  (list op lhs rhs))
+
+(defn- consume-low! [st]
+  (cond (l/consume-if! st :plus) '+
+        (l/consume-if! st :minus) '-))
+
+(defn- consume-high! [st]
+  (cond (l/consume-if! st :star) '*
+        (l/consume-kw-if! st "floordiv") 'floordiv
+        (l/consume-kw-if! st "ceildiv") 'ceildiv
+        (l/consume-kw-if! st "mod") 'mod))
+
+(declare parse-expr parse-operand)
+
+(defn- parse-bare-id [st ^java.util.HashMap names]
+  (when-not (identifier? st) (l/wrong-token! st "expected bare identifier"))
+  (let [e (.get names (l/spelling st))]
+    (if e (do (l/consume! st) e) (l/wrong-token! st "use of undeclared identifier"))))
+
+(defn- parse-operand [st names lhs]
+  (case (l/kind st)
+    :kw (cond (l/kw? st "symbol") (l/wrong-token! st "unexpected ssa identifier")
+              :else (parse-bare-id st names))
+    :percent (l/wrong-token! st "unexpected ssa identifier")
+    :int (let [v (l/parse-uint (l/spelling st))]
+           (when (or (nil? v) (>= (.bitLength ^java.math.BigInteger v) 64)) (l/fail! st "constant too large for index"))
+           (l/consume! st)
+           (.longValue ^java.math.BigInteger v))
+    :lparen (do (l/consume! st)
+                (when (l/is? st :rparen) (l/fail! st "no expression inside parentheses"))
+                (let [e (parse-expr st names)]
+                  (l/expect! st :rparen "expected ')'")
+                  e))
+    :minus (do (l/consume! st)
+               (list (quote neg) (parse-operand st names lhs)))
+    (:plus :star) (l/fail! st (if lhs "missing right operand of binary operator" "missing left operand of binary operator"))
+    (if (identifier? st)
+      (parse-bare-id st names)
+      (l/fail! st (if lhs "missing right operand of binary operator" "expected affine expression")))))
+
+(defn- parse-high [st names llhs llhs-op ^long llhs-pos]
+  (let [lhs (parse-operand st names llhs)
+        op-pos (l/tstart st)]
+    (if-let [op (consume-high! st)]
+      (if llhs
+        (parse-high st names (binary-high st llhs-op llhs lhs llhs-pos) op op-pos)
+        (parse-high st names lhs op op-pos))
+      (if llhs (binary-high st llhs-op llhs lhs llhs-pos) lhs))))
+
+(defn- parse-low [st names llhs llhs-op]
+  (let [lhs (parse-operand st names llhs)]
+    (if-let [op (consume-low! st)]
+      (if llhs
+        (parse-low st names (list llhs-op llhs lhs) op)
+        (parse-low st names lhs op))
+      (let [op-pos (l/tstart st)]
+        (if-let [hop (consume-high! st)]
+          (let [high (parse-high st names lhs hop op-pos)
+                e (if llhs (list llhs-op llhs high) high)]
+            (if-let [nop (consume-low! st)] (parse-low st names e nop) e))
+          (if llhs (list llhs-op llhs lhs) lhs))))))
+
+(defn parse-expr "AffineParser::parseAffineExpr." [st names] (parse-low st names nil nil))
+
+(defn- comma-list
+  "Parser::parseCommaSeparatedList with delimiters `open`/`close` (keywords), the elements by `f`."
+  [st open close open-msg close-msg f]
+  (l/expect! st open open-msg)
+  (if (l/consume-if! st close)
+    []
+    (loop [out [(f)]]
+      (if (l/consume-if! st :comma)
+        (recur (conj out (f)))
+        (do (l/expect! st close close-msg) out)))))
+
+(defn- define-ids [st ^java.util.HashMap names open close what prefix]
+  (let [n (long-array 1)]
+    (comma-list st open close (str "expected '" (l/token-spelling open) "'" what) (str "expected '" (l/token-spelling close) "'" what)
+                (fn []
+                  (when-not (identifier? st) (l/wrong-token! st "expected bare identifier"))
+                  (let [nm (l/spelling st)]
+                    (when (.containsKey names nm) (l/fail! st (str "redefinition of identifier '" nm "'")))
+                    (l/consume! st)
+                    (.put names nm (symbol (str prefix (aget n 0))))
+                    (aset n 0 (inc (aget n 0))))))
+    (aget n 0)))
+
+(defn- parse-constraint [st names]
+  (let [lhs (parse-expr st names)]
+    (cond
+      (and (l/consume-if! st :greater) (l/consume-if! st :equal)) (list '>= lhs (parse-expr st names))
+      (and (l/consume-if! st :less) (l/consume-if! st :equal)) (list '<= lhs (parse-expr st names))
+      (and (l/consume-if! st :equal) (l/consume-if! st :equal)) (list '== lhs (parse-expr st names))
+      :else (l/fail! st "expected '== affine-expr' or '>= affine-expr' at end of affine constraint"))))
+
+(defn parse-map-or-set
+  "AffineParser::parseAffineMapOrIntegerSetInline: `(affine-map ND NS [exprs])` or `(affine-set ND NS [constraints])`."
+  [st]
+  (let [names (java.util.HashMap.)
+        nd (define-ids st names :lparen :rparen " in dimensional identifier list" "d")
+        ns (if (l/is? st :lsquare) (define-ids st names :lsquare :rsquare " in symbol list" "s") 0)]
+    (if (l/consume-if! st :arrow)
+      (list 'affine-map nd ns (comma-list st :lparen :rparen "expected '(' in affine map range" "expected ')' in affine map range"
+                                          #(parse-expr st names)))
+      (do (l/expect! st :colon "expected '->' or ':'")
+          (list 'affine-set nd ns (comma-list st :lparen :rparen "expected '(' in integer set constraint list"
+                                              "expected ')' in integer set constraint list" #(parse-constraint st names)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; print
+
+(defn- prec ^long [e] (if (seq? e) (case (first e) (+ -) 1 (* floordiv ceildiv mod) 2 neg 3) 4))
+
+(defn print-expr
+  "An expression's text, parenthesised where the grammar's precedence needs it (left associative)."
+  ^String [e]
+  (cond
+    (number? e) (str e)
+    (symbol? e) (name e)
+    :else
+    (let [op (first e)]
+      (if (= op 'neg)
+        (let [a (second e)] (str "-" (if (< (prec a) 3) (str "(" (print-expr a) ")") (print-expr a))))
+        (let [[_ a b] e p (prec e)
+              ;; the right operand of a binary operator is an operand (parse-operand) after a low one and a high one's operand
+              sa (if (< (prec a) p) (str "(" (print-expr a) ")") (print-expr a))
+              sb (if (<= (prec b) p) (str "(" (print-expr b) ")") (print-expr b))]
+          (str sa " " (name op) " " sb))))))
+
+(defn print-map-or-set ^String [[k nd ns xs]]
+  (str "(" (apply str (interpose ", " (map #(str "d" %) (range nd)))) ")"
+       (when (pos? ns) (str "[" (apply str (interpose ", " (map #(str "s" %) (range ns)))) "]"))
+       (if (= k 'affine-map)
+         (str " -> (" (apply str (interpose ", " (map print-expr xs))) ")")
+         (str " : (" (apply str (interpose ", " (map (fn [[o a b]] (str (print-expr a) " " o " " (print-expr b))) xs))) ")"))))
