@@ -2071,6 +2071,20 @@ covers what.
   `llvm/tools/llvm-objdump/{llvm-objdump,ELFDump}.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`, rule for rule (all extracted
   into `.tmp/`, never committed); works derived from them, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM
   (clang)" below); written by hand; no code is copied.
+- `arbace/mlir/linalg_yaml.ae` (`arbace.mlir.linalg-yaml`, MLIR's crop, doc/mlir/LINALG-YAML.md, MLS17 (a)): a port of
+  MLIR's `mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp` from `llvm-project-23.1.5.src.tar.xz` (the pin of
+  `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), its 22 format templates copied verbatim, with the parts of the LLVM Project it
+  relies on written again in Arbace: `llvm/lib/Support/FormatVariadic.cpp` (formatv's parse), `YAMLTraits.cpp` and
+  `include/llvm/Support/YAMLTraits.h` (the mapping of documents into structs), `StringRef.cpp` (`getAsSignedInteger`),
+  `mlir/lib/AsmParser/AffineParser.cpp`, `mlir/lib/IR/AffineExpr.cpp` (`simplifyAdd`, `simplifyMul`, `orderCommutativeArgs`) and
+  `mlir/lib/IR/AsmPrinter.cpp` (`printAffineMap`, `printAffineExprInternal`); and `arbace/mlir/yaml.ae` (`arbace.mlir.yaml`), the
+  YAML subset of its input read as `llvm/lib/Support/YAMLParser.cpp` reads it (`scanPlainScalar`, `scanBlockScalar`,
+  `getPlainValue`, `getSingleQuotedValue`); under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)"
+  below). Its outputs (`LinalgNamedStructuredOps.yamlgen.td` and `.cpp.inc`, generated into `.tmp/`, recorded by digest in
+  `test/mlir/linalg-yamlgen.sha256`, never committed) are works derived from the generator and from the pinned
+  `mlir/include/mlir/Dialect/Linalg/IR/LinalgNamedStructuredOps.yaml`, under the same licence; `test/mlir/linalg-yamlgen-ops.txt`
+  lists the YAML's op names. `test/mlir/linalg_yaml_oracle.py` (by hand only) reads the pinned
+  `mlir/python/mlir/dialects/linalg/opdsl/ops/core_named_ops.py` and `lang/dsl.py`'s naming rule, and is Arbace's own.
 - `test/cpp/clang.ae` (`cpp.clang`, the clang half of Arbace's C++ target, doc/cpp/CPP-SURVEY.md, "As built: CP248 (a)"):
   a port of parts of clang, the LLVM Project, from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`,
   SHA-256 `fb50b1eac93ddeb3aa8dab4cfe324dff74f4a9c2bdee6160c9e36188f8d06a6e`): `clang/lib/Frontend/InitPreprocessor.cpp`'s
