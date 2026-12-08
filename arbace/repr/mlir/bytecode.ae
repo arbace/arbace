@@ -15,6 +15,7 @@
   (:require [arbace.repr.mlir :as m]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.apfloat :as fp]
             [arbace.repr.mlir.bytecode-io :as io]
             [arbace.repr.mlir.bytecode-builtin :as bb]
             [arbace.repr.mlir.bytecode-read :as br]
@@ -653,7 +654,8 @@
   reference file's bytes), :print (the subject's generic print read back, against the reference's forms), :text (the
   subject section's text written (at :version, default 6) and read back, against the reference section's normal form), :filecheck (the reference
   input through `not? mlir-opt FILE 2>&1 | FileCheck CHECK-FILE --check-prefix=P`: :same when it passes), :version (the
-  writer at :version: :same when it writes)."
+  writer at :version: :same when it writes), :run (the RUN lines of the test :test as the check runs them: :same when
+  every one passes). Any kind with :rounding runs with arbace.repr.mlir.apfloat/*rounding* bound to it."
   [^String root c]
   (case (:kind c)
     :bytes (let [r (read-bc (slurp-bytes (str root "/" (:subject c))) {:allow-unregistered true})
@@ -681,14 +683,16 @@
                  (if (and (not (:unsupported r)) (zero? (long (:exit r)))) :same :differs))
     :version (let [r (read-bc (slurp-bytes (str root "/" (:subject c))) {:allow-unregistered true})
                    w (write-bc (:forms r) (:layer r) {:version (:version c)})]
-               (if (:bytes w) :same :differs))))
+               (if (:bytes w) :same :differs))
+    :run (if (every? #(= :pass (second %)) (run-file-rows root (:test c))) :same :differs)))
 
 (defn run-controls
   "Each control (an ID starting `_control/`) must differ, each check (`_check/`) be the same: the lines and the failures."
   [^String root controls]
   (let [fails (java.util.ArrayList.) lines (java.util.ArrayList.)]
     (doseq [c controls]
-      (let [v (try (control-result root c) (catch Throwable e (keyword (str "error: " (.getMessage e)))))
+      (let [v (try (binding [fp/*rounding* (or (:rounding c) fp/*rounding*)] (control-result root c))
+                   (catch Throwable e (keyword (str "error: " (.getMessage e)))))
             check (.startsWith ^String (:id c) "_check/")
             ok (if check (= v :same) (= v :differs))]
         (.add lines (str (if ok "" "FAIL: ") (if check "check " "control ") (:id c) ": " (name v)
@@ -770,7 +774,7 @@
                (doseq [[id r why] rows] (println (str id "\t" (name r) (when (seq why) (str "\t" why)))))
                (finish! rows {:record (flags "--record") :results results :classes classes :kinds ["run/"]
                               :root test-root
-                              :controls (filter #(= :filecheck (:kind %)) (read-edn controls-path))}))
+                              :controls (filter #(#{:filecheck :run} (:kind %)) (read-edn controls-path))}))
       "text" (let [;; the corpora: samples (test/mlir/*-samples.mlir), bytecode-tests (the RUN files' sections), core-tier (a list)
                    corpus (or (first files) "samples")
                    v (long (if (arg-val more "--version") (Long/parseLong (arg-val more "--version")) 6))
