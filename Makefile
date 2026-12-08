@@ -545,6 +545,19 @@ mlir-corpus-classify: ## every corpus's files split into sections and classified
 	bin/repr-mlir corpus classify
 mlir-corpus-record: ## the classification recorded into test/mlir/corpus-{tier.tsv,files.tsv,counts.edn} (bin/repr-mlir corpus classify --record)
 	bin/repr-mlir corpus classify --record
+
+## MLIR's reader and printer (ML3, doc/mlir/SPEC.md; bin/repr-mlir read|print|roundtrip|check)
+.PHONY: mlir-read mlir-roundtrip mlir-roundtrip-record mlir-lex mlir-lex-record
+mlir-read: ## one MLIR file read into MLIR forms in mode :full, FILE=PATH OUT=PATH.ae (bin/repr-mlir read --full FILE -o OUT)
+	bin/repr-mlir read --full $(FILE) -o $(OUT)
+mlir-roundtrip: ## the read level: every section of the core tier and the samples read in :full, printed back byte for byte, its generic print read again to the same forms, against test/mlir/read-results.edn, its classes and controls (bin/repr-mlir roundtrip)
+	bin/repr-mlir roundtrip
+mlir-roundtrip-record: ## the read level's rows recorded into test/mlir/read-results.edn (bin/repr-mlir roundtrip --record)
+	bin/repr-mlir roundtrip --record
+mlir-lex: ## the lexical level: every section's tokens and trivia printed back byte for byte, against test/mlir/lex-results.edn, with the census of the custom forms, test/mlir/custom-census.edn (bin/repr-mlir check --census)
+	bin/repr-mlir check --census
+mlir-lex-record: ## the lexical level's rows recorded into test/mlir/lex-results.edn (bin/repr-mlir check --record --census)
+	bin/repr-mlir check --record --census
 rsi-samples: ## Rust's eval, RE3: rsi's samples (test/rust/eval/) lowered with std's lowered IR and run as the originals (bin/rsi lower-check on bin/rsi list --set samples)
 	bin/rsi list --set samples -o .tmp/rsi/samples.tsv && bin/rsi lower-check .tmp/rsi/samples.tsv .tmp/rsi/samples
 rsi-lower-check: ## Rust's eval, RE3: every 10th UI program built from its lowered IR with the lowered std (gcc -O0) and run as the original, against test/rust/divergences-lower.edn (bin/rsi lower-check)

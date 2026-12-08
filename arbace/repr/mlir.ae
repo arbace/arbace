@@ -13,6 +13,7 @@
             [arbace.repr.mlir.generic :as g]
             [arbace.repr.mlir.print :as p]
             [arbace.repr.mlir.full :as full]
+            [arbace.mlir.corpus.split :as split]
             [arbace.string :as str])
   (:import [java.util.concurrent Executors Callable Future TimeUnit]))
 
@@ -36,28 +37,12 @@
 ;; the splitter (ToolUtilities.cpp)
 
 (defn split
-  "splitAndProcessBuffer's sections of `s` at `marker` (nil: the whole text): [[start end] ...], and its near misses' offsets."
+  "splitAndProcessBuffer's sections of `s` at `marker` (nil: the whole text): {:sections [[start end] ...] :near-misses
+  [offset ...]}, by C1's port (arbace.mlir.corpus.split, the corpus's own splitter: the same windows as
+  test/mlir/corpus-tier.tsv)."
   [^String s marker]
-  (if (nil? marker)
-    {:sections [[0 (.length s)]] :near-misses []}
-    (let [^String m marker
-          pre (subs m 0 (- (.length m) 2))
-          suf (subs m (- (.length m) 2))
-          ;; StringRef::split(SmallVector, Separator): every piece, empty ones kept
-          raw (loop [from 0 out []]
-                (let [i (.indexOf s pre (int from))]
-                  (if (neg? i) (conj out [from (.length s)]) (recur (+ i (.length pre)) (conj out [from i])))))
-          piece (fn [[a b]] (subs s a b))]
-      (loop [bs raw prev nil out [] near []]
-        (if (empty? bs)
-          {:sections (if (and prev (< (long (first prev)) (long (second prev)))) (conj out prev) out) :near-misses near}
-          (let [[a b :as buf] (first bs)
-                ^String bstr (piece buf)]
-            (if (or (nil? prev) (= (first prev) (second prev)))
-              (recur (rest bs) buf out near)
-              (if (and (.startsWith bstr suf) (> (.length bstr) 2) (not= \0 (.charAt bstr 2)))
-                (recur (rest bs) [(+ a 2) b] (conj out prev) near)
-                (recur (rest bs) [(first prev) b] out (conj near a))))))))))
+  (let [r (split/split-sections s (or marker ""))]
+    {:sections (mapv (juxt :start :end) (:sections r)) :near-misses (:near-misses r)}))
 
 (defn split-marker
   "The marker a file's RUN lines split at: `-split-input-file` (its default, or its `=\"...\"` value), else nil."
@@ -263,6 +248,11 @@
   (or (.contains s "expected-error")
       (boolean (re-find #"(?m)RUN:\s*not\s" file-text))))
 
+(defn- line-of
+  "The 1-based line of offset `pos`."
+  ^long [^String s ^long pos]
+  (loop [i 0 n 1] (let [j (.indexOf s "\n" (int i))] (if (or (neg? j) (>= j pos)) n (recur (inc j) (inc n))))))
+
 (defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n]" " "))
 
 (defn check-list
@@ -275,12 +265,12 @@
         pool (Executors/newFixedThreadPool (int threads))
         t0 (System/currentTimeMillis)
         job (fn [^String line]
-              (let [[id f a b] (str/split line #"\t")
+              (let [[id f a b ex] (str/split line #"\t")
                     ^String txt (text-of f)
                     a (Long/parseLong a)
                     s (subs txt a (Long/parseLong b))
-                    expects (expects-errors? txt s)
-                    base (inc (long (count (filter #(= \newline %) (subs txt 0 a)))))
+                    expects (or (= ex "y") (expects-errors? txt s))
+                    base (line-of txt a)
                     t (System/nanoTime)
                     r (try (case level
                              "roundtrip" (check-section s expects base)
@@ -307,7 +297,7 @@
                     (let [v (vec op) o (p/op-opts op)
                           k (cond (seq (:attrs o)) :attrs (map? (:props o)) :props)]
                       (if (and k (seq (o k)))
-                        (let [i (.indexOf ^java.util.List v k) m (o k) [k1] (first (sort-by str (keys m)))]
+                        (let [i (.indexOf ^java.util.List v k) m (o k) k1 (first (sort-by str (keys m)))]
                           (vreset! done true)
                           (seq (assoc v (inc i) (assoc m k1 "repr-mlir control"))))
                         (if-let [rs (:regions o)]
@@ -346,12 +336,13 @@
         sets (mapv (comp set :ops) cs)
         greedy (loop [chosen #{} out [] k 0]
                  (if (= k 40) out
-                     (let [cands (frequencies (mapcat (fn [st] (let [need (remove chosen st)] (when (<= (count need) 3) need))) sets))
-                           best (first (sort-by (fn [[op _]] [(- (count (filter #(every? (conj chosen op) %) sets))) op])
-                                                (take 80 (sort-by (fn [[k n]] [(- (long n)) k]) cands))))]
+                     (let [needs (keep (fn [st] (let [need (remove chosen st)] (when (<= 1 (count need) 3) need))) sets)
+                           gain (frequencies (keep (fn [n] (when (= 1 (count n)) (first n))) needs))
+                           near (frequencies (apply concat needs))
+                           best (first (sort-by (fn [op] [(- (long (gain op 0))) (- (long (near op 0))) op]) (keys near)))]
                        (if-not best out
-                               (let [c2 (conj chosen (first best))]
-                                 (recur c2 (conj out [(first best) (count (filter #(every? c2 %) sets))]) (inc k)))))))]
+                               (let [c2 (conj chosen best)]
+                                 (recur c2 (conj out [best (count (filter #(every? c2 %) sets))]) (inc k)))))))]
     {:sections (count cs)
      :ops (freq (mapcat :ops cs))
      :dialects (freq (mapcat (fn [c] (distinct (map #(let [i (.indexOf ^String % ".")] (if (neg? i) "builtin/func" (subs % 0 i))) (:ops c)))) cs))
