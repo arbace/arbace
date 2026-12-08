@@ -38841,3 +38841,53 @@ cat-file, log, show; cp of .git/filter-repo):
   probe: repr/java `read --full` on 6 files (the two largest among them) printed back byte for byte; the 281 as forms are JV5
   proper, about 12-14 MB. No key moves (jvm/, doc/ and test/jvm/ are under no key's roots). The earlier entries saying jdk26u
   stays on the host "for /root/alliin" are superseded: it stays for Arbace's own reasons.
+
+## 2026-12-08: the milestone's last records and docs; the Mac's oracle record, 633-S9; kernel-demo K1 done
+
+**622's compiled rows** (`3aa1334c2`): `bin/java-check --levels compiled --only 't05627 |t08762 ' --record` on the line's gate
+build (`ARBACE_GATE_CACHE` at `be3d7933e0b62a1d2e18`, the jdk26u platform's own javac tool; 3,374 s, j2g over the whole world
+2,494 s): both pass, each by its own verdict and agreeing with the JDK's record. t05627 (ResourceBundle/Control/BadControlsTest),
+which queue 629 moved from `:classloading` to `:util-classes` on 622's promise, now passes at every level and leaves that class
+too. Then `bin/reap --record` (Java's AOT cell 3,274 / 0 / 0, was 3,272 / 0 / 1; print 3,326; 60 of 60 cells, 0 problems),
+`bin/crops-score --record` and `--judge --strict` (15 crops at 100/100/100, 0 problems), `bin/records-check` (9 pairs, 0
+problems). Java's four strict problems of the afternoon (t08762's missing compiled row, the stale counts) are gone.
+
+**The milestone's docs**, on the line: doc/AGENDA.md rewritten (272 lines of 12-06 to the milestone's state: the goal held, the
+scores, what comes after the tag with dates, the pending decisions, the standing rules with the user's authorization to push the
+tag and start the journal over on a pass); doc/FULL-SUPPORT-SURVEY.md's "REAP v4's divergences" (the matrix's counts, every n/a
+and budget ruling with its date, the caveats: Rust's six samples, MLIR, class files and JavaScript not in the matrix, no clean
+run); README's "Fifteen crops" section above the four crops'; CLAUDE.md's Direction names the tag. The tag's text is written for
+the gate's commit: on a pass, main fast-forwards to it.
+
+**The Mac, queue 633** (its report at about 19:40Z, `mlir2-1208` 9b3c69451): the user's MLIR oracle record (the pack
+`mlir-oracle-results-llvm-23.1.7`, 7,523 cases; Homebrew mlir-opt 23.1.7 on Darwin arm64) judged in two modes, 0 unclassed:
+generic 5,331 pass / 571 fail / 1,621 expected-error, canonical 5,823 / 79 / 1,621; every class `:deferred` by root cause (the
+printer's gaps owed to P5, the reader's to E1i, 17 VCIX ops mlir-opt does not register), `:version-23.1.7` empty (nothing from
+23.1.7 against the 23.1.5 pin). Its decisions 633-P9 (the generic judge byte for byte on ML7's AsmPrinter port, no
+normalization) and 633-P10 (the stock registry: Homebrew's mlir-opt is built without mlir/test/lib). A judge gap it found and
+fixed: the plain judges did not hold their record, so six E1g rows had passed against a stale one; P5 holds them byte for byte,
+with a control. N8 (a landing blocker: the AOT digests' absolute paths) and E1h (no host path in any MLIR record) landed.
+**The user ruled 633-S9 (a)** (2026-12-08, asked by the host): arith.fptosi/fptoui on the small floats generated on integral
+inputs only, where ArithOps.td's toward zero (LangRef, ArithOps.td:1751, :1765) and the pin's lowering's nearest-even
+(ArithToAPFloat.cpp:166-297, APFloatWrappers.cpp:107-122's TODO) agree; the same shape as 633-S5 (a). MLIR's row is not in the
+milestone; ML11 lands after the tag.
+
+**Kernel-demo K1 done** (its agent's report; /root/kernel-demo, Linux 7.3.8): all 539 vmlinux units, each from gcc -E with its
+own Kbuild command, read by repr/c, printed back byte for byte in mode `:full`, and their `:lines` print compiled by the unit's own
+command and objtool step to the reference's object byte for byte; with the 539 printed objects in place Kbuild's link gives
+vmlinux, bzImage and System.map byte for byte; two boots in the reference VMM, 128 of 129 lines equal, the 129th the kvm-clock
+sched offset (KDS6's timing class), `bin/judge-boot` passing; controls: lib/bcd.c's print reproduces lib/bcd.o, a changed
+constant (`* 10` to `* 11`) and bcd's print in ctype.o's place both differ. The last differences and their fixes: an anonymous
+`const struct` printed as `int` (ebda.c), `for (__auto_type p = ...)` refused (fs/readdir.c, file_table.c, select.c), and
+`c == '\377'` on a u8 printed as `c == -1` (drivers/tty/n_tty.c: repr/c ignored `-funsigned-char`, and the driver did not pass
+it). A caveat: units were read at different states of the branch; only n_tty was read again under `-funsigned-char`, all 539
+objects equal. About 14 hours, 80-180 s a unit on stage 0, one at a time under the heavy lock at 8 GiB. Arbace's fixes on
+`mac/kernel-k1-1207` (15c013bc3: `__typeof_unqual__`, `__auto_type` with qualifiers and as a for's declaration, extended asm read
+into SPEC §7.9's `c/asm` and read by ci's builder and checker, an empty member declaration, line markers as cpp spells them,
+`bin/repr-c reprint`, directives placed by binary search (a large `.i`'s convert 96 s to 30 s), a qualified anonymous member,
+`-funsigned-char`; each with a fixture in `test/c/c23/gnu_*.c` that gcc accepts; C's essential checks pass) touch repr/c, in
+`gate_key`: merged after the tag, its journal entry into the new journal. The demo's branch `k1-print-proof` (b148736) waits.
+Not done: the level-1 reread at scale; refused by the safety check and not run: a detached rerun of limits-externdecl.c at a
+12 GiB read budget. Its proposals, K2's budget, for the user: KDS20 (a compiled host for kernel-scale reads), KDS21 (headers
+parsed once across units: each unit reads about 2 MB of headers again), KDS22 (ci's checker over the units), KDS23 (stage 0's
+stack for deep nesting: torture-compile's limits-*.c overflow it), KDS24 (a boot-level mutant control).

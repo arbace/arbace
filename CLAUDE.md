@@ -42,7 +42,12 @@ Direction:
   milestone on main (tag `arbace-reaps-4-crops-v1`, 2026-11-07): the matrix's 16 of 16 cells checked, none
   failing, every non-pass in a recorded class (doc/FULL-SUPPORT-SURVEY.md, "REAP v3's divergences"), on the seed that
   embeds C (`d5548e72`, verified 2026-11-05) and an audited clean run of the four crops over GT8's compressed corpora
-  within its budget (doc/GATE-SURVEY.md, GT8), recorded in `test/gate/clean-arbace-reaps-4-crops-v1.edn`. Parked (the user,
+  within its budget (doc/GATE-SURVEY.md, GT8), recorded in `test/gate/clean-arbace-reaps-4-crops-v1.edn`. Then REAP for
+  fifteen crops, a milestone on main (tag `arbace-reaps-15-crops-v1`, 2026-12-08): the matrix's 60 of 60 cells at 100%
+  completeness, none failing, none by design, deferred or pending, the n/a and budget classes outside the denominator on the
+  user's rulings (doc/FULL-SUPPORT-SURVEY.md, "REAP v4's divergences"), every crop at 100 completeness, maturity and independence
+  (`bin/crops-score`, `test/crops/scores.edn`); no re-seed and no clean run, by the user's decision (2026-12-07): one essential
+  gate. Parked (the user,
   2026-10-26): the box, the macOS UI, the iOS app (repr/haskell and repr/rust parked then too, unparked by the user
   2026-11-03: crops in progress again, as OCaml, Scheme and C++; Python surveyed). Now: doc/AGENDA.md.
 - Long term: Arbace is a standalone ecosystem, not binary compatible with Java. Java stays
