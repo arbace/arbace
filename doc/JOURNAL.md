@@ -29800,6 +29800,294 @@ tonight's Ghidra proofs. Then this host's session moves to the Mac's side. Two l
 - **Ghidra's stage (c) designed now**: the split of a program's classes along the class graph's strongly connected components, needed
   before junitg1. It is built after tonight's SleighCompile proof of stages (a) and (b).
 
+## 2026-12-02 — RISC-V RV0 and RV1: the riscv64 spec and corpora, and its text read and printed `:full` (branch asm-rv01-1202)
+
+The first two milestones of the RISC-V crop (doc/asm/RISCV64-SURVEY.md §14; the user's day plan above, RVS21 (b), RVS1-RVS20 as
+recommended), built on the branch `asm-rv01-1202` from `mac/next` `a8b0a0073`, beside RV2 (the table, branch `asm-rv2-1202`). Light
+lane only: stage 0, under 1.5 GiB, no lock, nothing fetched (RVS13 (b)), no assembler run; the corpora extracted from the pinned
+tarballs into the worktree's `.tmp/asm/src`.
+
+- **RV0** (commit `73290e582`): doc/asm/SPEC.md §13, riscv64's part of the forms; `test/asm/corpora.edn`'s table source `:riscv-td`
+  (llvm-project 23.1.5's `lib/Target/RISCV/*.td`) and six corpora on the existing pins: `rv-musl` (musl 1.2.6's 12 riscv64 files),
+  `mc-riscv` (`llvm/test/MC/RISCV`, 604 files), `mc-riscv-dis` (`MC/Disassembler/RISCV`, 17), `lld-riscv` (`lld/test/ELF/riscv*`, 53),
+  `rv-go` and `rv-go-testdata` (TamaGo's go1.27.1, 47 and 3, read in place); `bin/repr-asm --arch riscv64`, its lists' flags from the
+  RUN lines (`apple` for Mach-O triples, `dis` for an llvm-mc run that disassembles the file). `corpus lists` lists 604 + 17 + 53 + 12 +
+  50 files (606 + 17 + 122 + 12 + 50 cases, split-file tests as their parts), the plan's exit.
+- **RV1** (commit `702dcf220`): `arbace.repr.asm.riscv64.gnu`, RISC-V's GNU syntax after `RISCVAsmParser.cpp` (llvm-project 23.1.5,
+  Apache-2.0 WITH LLVM-exception, read for the grammar, not ported line by line): registers by number from `RISCVRegisterInfo.td`'s
+  names, `vN.t`, memory operands, register lists, `%SPEC(E)`, `.option` as text, `.insn` by format; Mach-O's spelling
+  (`RISCVMCAsmInfoDarwin`); `arbace.repr.asm.dis`, llvm-mc's disassembler input (`llvm/tools/llvm-mc/Disassembler.cpp`); Go's riscv64
+  text through the existing lexical Plan 9 reader (RVS17 (a)); RV32's files under the same header (RVS16 (a)). The round trip: **807 of
+  807 cases pass** (`:full` byte for byte, the `.ae` read back equal, the canonical print read again to the same forms with no layer),
+  none classed: musl 12, MC/RISCV 606, Disassembler/RISCV 17, lld 122, Go 47 + 3; 64 syntax-level refusals in 17 error tests, each at
+  a stated error line. Seven negative controls and three error controls fail as they must. Records
+  `test/asm/roundtrip-results-riscv64.edn`, `divergences-read-riscv64.edn`, `controls-riscv64.txt`, `controls-error-riscv64.txt`;
+  the Makefile's `repr-asm-roundtrip-riscv64` and `repr-asm-record-riscv64`.
+- **The shared files**: `arbace/repr/asm.ae` (the dispatch on `{:arch :riscv64}`), `arbace/repr/asm/gnu.ae` (the dialect keys `:pct` and
+  `:dollar`, read-items' `:dirs` with `*arch-dirs*`, a section type `@N`), `bin/repr-asm`, `test/asm/corpora.edn`, doc/asm/SPEC.md,
+  the Makefile, and `test/gate/gate-key-crops-test.bash` (the new namespaces named: no key moves, RVS20 (a); they fall under the
+  existing `arbace/repr/asm/*` entry of `arbace_crop_paths`). amd64's and arm64's round trips were rerun: 810 and 444 rows, all as
+  recorded.
+- **Alternatives**: registers as written (arm64's ARS17) rather than by number (RVS22); §4.1's `(hi sym)` rather than the shell's
+  `(pct hi sym)` (RVS23); machine-level words (`(rm ...)`, `(vtype ...)`) now rather than at RV3 (RVS24); the byte files as a decode
+  corpus only, as amd64's (RVS25); gcc's check-function-bodies and TamaGo's module's `.s` now (RVS26). Each is proposed in the survey's
+  "As built: RV0, RV1", taken provisionally as (a). Not built: the gate step and the REAP row (RV9, RVS2 (a): `cells.edn` and `crops.edn`
+  untouched), and every judge of encodings, errors, CHECK texts and bytes (RV3, RV4).
+## 2026-12-02 — RISC-V's RV2: the instruction table from LLVM's RISCV.td by Arbace's TableGen
+
+Done on branch `asm-rv2-1202` (from `mac/next` `a8b0a0073`), under the user's day plan (RVS21 (b), RVS1-RVS20 as recommended).
+doc/asm/RISCV64-SURVEY.md, "As built: RV2", has the details.
+- **Source.** `llvm-project-23.1.5.src.tar.xz`'s `llvm/lib/Target/RISCV/*.td` (93 files), at the existing pin `:llvmorg-23.1.5`
+  (SHA-256 `fb50b1ea...`). It is a new `:tables` entry, `:riscv-td`, in `test/asm/corpora.edn`. Nothing was fetched.
+- **Arbace's TableGen** (`arbace/asm/tablegen.ae`, `993ed8481`). RISCV.td needed four additions, each after `llvm/lib/TableGen/TGParser.cpp`
+  and `llvm/docs/TableGen/ProgRef.rst`:
+  - `let append` and `let prepend`;
+  - `!range`'s step;
+  - an identifier resolved where it is written: a class's or def's body fields are invisible to its superclasses' arguments,
+    and every field to a template argument's default;
+  - a dropped class's records registered without their fields.
+
+  amd64's two tables and arm64's table still regenerate byte for byte.
+- **The table** (`5058a7526`). `arbace.asm.riscv64.gen` writes `asm/riscv64/table.edn` (1.08 MB). It holds the instructions with
+  their encodings over 16, 32 or 48 bits, the pseudo-instructions, aliases, compress patterns, operands, registers, predicates,
+  extensions, features, profiles, processors and CSRs.
+  - `bin/repr-asm --arch riscv64 table gen|check` takes about 1 minute at 1.9 GiB.
+  - `table oracle` runs by hand: llvm-tblgen 23.1.6 `-print-records` (10 s, 0.7 GiB), read by `test/asm/table_oracle_riscv64.ae`
+    with six negative controls.
+  - The exit criterion holds: 3,122 instructions, 415 aliases, 147 compress patterns and 268 extensions are equal to llvm-tblgen's.
+    So are 72 pseudo-instructions, 100 other features, 11 profiles, 157 predicates, 399 registers and 579 CSR names: 0 differences.
+  - The aliases and patterns are in llvm-tblgen's creation order, which is also its name order wherever order decides a match.
+  - Three Makefile targets were added.
+- **Alternatives.**
+  - Restricting the include set, the survey's fallback in §17: not needed. Laziness and the dropped vector pseudos keep the load
+    under 2 GiB.
+  - llvm-tblgen's JSON as the oracle: §11's 11.7 GB. `-print-records` is light.
+  - Keeping the lazy evaluator's late resolution and special-casing dag operands: rejected for TGParser's parse-time rule.
+  - Reading RISCVAsmParser.cpp's computed messages into the table, as arm64's literal ones were: left to RV3, which ports them.
+- **Keys and scope.**
+  - No key moved: gate_key, gate_rest_key, arbace_runtime_key and arbace_javac_key are `a8b0a0073`'s, and
+    gate-key-crops-test passes.
+  - Not in `cells.edn` or `crops.edn` (RVS2 (a)), and no gate step: those come at RV9.
+- **Not done in RV2.** The operand predicates and the matcher's messages (RV3). The oracle does not compare the operand types,
+  classes, register-class members or processors.
+
+## 2026-12-02 — RISC-V RV3 and RV4's Go side: Go's Plan 9 encoded by obj/riscv's forms, riscv64asm as forms (branch asm-rvgo-1202)
+
+The part of RV3 and RV4 that needs no LLVM table (RVS17 (a), RVS8 (a); the user's day plan above, RVS21 (b)), on the branch
+`asm-rvgo-1202` from `mac/asm-rv01-1202` `9bac1a949`, beside RV2 (`asm-rv2-1202`). Light lane: stage 0 (the main checkout's), no lock,
+nothing fetched (RVS13 (b)); TamaGo's go1.27.1 (`/root/tamago-go`, pinned by `seed/goroot.sha256`) builds; no LLVM, GNU or QEMU tool.
+Details, counts and proposals RVS41-RVS43 in doc/asm/RISCV64-SURVEY.md, "As built: RV3 and RV4's Go side".
+
+- **Vendored**: golang.org/x/arch's `riscv64/riscv64asm` (https://go.googlesource.com/arch, BSD-3-Clause) at
+  `v0.27.1-0.20260521044007-9c1a596a2c97`, the copy TamaGo's go1.27.1 vendors at `src/cmd/vendor/golang.org/x/arch/riscv64/riscv64asm/`
+  (8 files, 7,040 lines), converted unchanged by `bin/repr-go read --goos linux --goarch amd64
+  cmd/vendor/golang.org/x/arch/riscv64/riscv64asm` (native reader, run in GOROOT/src/cmd; 79 s, 3.0 GiB peak with 32 threads) into
+  `asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm{.ae,/}`; origin in asm/riscv64/go/README.md, licence in LICENSE.md.
+  Studied, not copied: Go 1.27.1's `src/cmd/asm/internal/asm/endtoend_test.go` (testEndToEnd, testErrors, testRISCV64AllProfiles),
+  whose reading of the testdata `arbace.repr.asm.riscv64.goasm` restates.
+- **The light driver `rvgo`** (`test/asm/rvgo-driver/go/cmd/asm/rvgo`, Arbace's own, written as Go and converted by repr/go in a
+  scratch GOROOT that held it under `src/cmd/asm/rvgo`): cmd/asm's closure (26 packages of `tamago/cmd/go`, obj/riscv among them),
+  riscv64asm and the driver printed by `bin/build-go --print-only --module std` into a GOROOT of its own and built by TamaGo's go with
+  cmd/asm's own command (`bin/repr-asm --arch riscv64 rvgo light`). Its first shape printed one TEXT's machine code only and read
+  several TEXTs' instructions quadratically (obj keeps the instructions linked across functions; a 535 MB facts file and a 6 GB judge,
+  killed); then obj stopped assembling after a function's error (a re-assembly of 1,158 passes): the driver now assembles each file
+  alone, many files a run, and stops a function's listing at the next TEXT.
+- **RV3's Go side** (`go-encode-check`): riscv64.s, riscv64error.s and riscv64validation.s under rva20u64, rva22u64 and rva23u64,
+  judged by their own words: **5,559 of 5,559 stated encodings** (1,853 a profile; the survey's 1,802 was a grep's count), **5,565 of
+  5,565 printed forms**, **3,090 of 3,090 errors** (447 + 583 a profile); five negative controls; no class needed. Go's own `go test
+  -run RISCV64 cmd/asm/internal/asm` passes on the originals, and the driver built from the originals prints the same facts.
+  `go-std-check`: rv-go's 47 files in Go's builds of their packages (`go build -a -toolexec`, six GOOS/tag sets), cmd/asm from the forms
+  beside Go's: **45 objects identical byte for byte**, the two cgo files not built.
+- **RV4's Go side** (`go-decode-check`; data for the cross-check): Disassembler/RISCV's 4,083 byte strings, 119 GNU texts agreeing
+  with the CHECK texts after folding blanks, ABI names and radixes, 3,843 compressed words printed as their base instructions (the tests
+  ask `-M no-aliases`), 99 undecoded, 21 other mnemonics, 1 reserved rounding mode decoded; riscv64.s's 1,886 met encodings, 1,845
+  decoded (40 vector-crypto words and one compressed half not); 5,885 decoded instructions' Plan 9 texts assembled again by obj/riscv,
+  4,668 giving the word back, the rest classed (911 unsigned U-immediates obj refuses, 256 `X4`/`X27` where Go writes `TP`/`g`, 33
+  rounding modes the printer drops, 9 unknown mnemonics, 4 other errors, 3 compressed `(PC)` branches unwritable, 1 compressed `c.jr`
+  assembled long). Four controls.
+- **Shared files**: `bin/repr-asm` (four verbs), `bin/lib/version.bash` (`asm/riscv64/go/*` in `arbace_crop_paths`, RVS20 (a)),
+  `test/gate/audit.ae` (`crop-rules`), `test/gate/gate-key-crops-test.bash` (passes), `test/gate/caches.edn` (`.tmp/rvgo`), the
+  Makefile (`repr-asm-go-riscv64`), LICENSE.md. No key moves; `cells.edn` and `crops.edn` untouched (RVS2 (a)).
+- **Alternatives**: riscv64asm run by goi from its forms instead of a built driver (slower, and goi's table lists no cmd package);
+  the asm command itself with `-S` listings parsed instead of a driver (no per-line facts for the errors); the judge in Go, as Go's test
+  is, instead of Arbace (kept in Arbace, the crop's rule: the tests' words judged by Arbace); riscv64asm under `tamago/cmd/` (its
+  `verify` would then convert it too: RVS42). Not built: the gate steps (RV9, RVS41), rv-go's object words through the decoder, LLVM's
+  side of RV3 and RV4 (after RV2).
+
+## 2026-12-02 — RISC-V RV3, LLVM's side: the encoder and the assembler's acceptance (branch asm-rv3-1202)
+
+Built on the light lane (stage 0, under 1.1 GiB, no lock, nothing fetched), from `mac/asm-rv-1202` `153f7cecc` with the Go side
+(`7641b73b8`) merged. Sources read, all from `llvm-project-23.1.5.src.tar.xz` (`test/asm/corpora.edn`'s `:llvmorg-23.1.5`, SHA-256
+`fb50b1ea...`), extracted into the worktree's `.tmp/rv3/llvm/` and never committed: `llvm/lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp`,
+`MCTargetDesc/{RISCVMCCodeEmitter,RISCVMatInt,RISCVAsmBackend,RISCVMCTargetDesc,RISCVBaseInfo,RISCVMCExpr}.cpp`,
+`llvm/lib/TargetParser/RISCVISAInfo.cpp`, `llvm/utils/TableGen/AsmMatcherEmitter.cpp`, and the MCOperandPredicates and
+DirectiveInsn* classes of `llvm/lib/Target/RISCV/RISCVInstrInfo{,C,Zc}.td` and `RISCVInstrFormats{,C}.td`. Written by hand, no code
+copied (LICENSE.md, doc/ARBACE.md).
+
+- **What**: `arbace.repr.asm.riscv64.enc` (the operands' custom parsers, the matcher with LLVM 23's near-miss report, compression by the
+  CompressPats, the pseudo-instructions, the code emitter's expansions, the ISA string's state: `-mattr`, `.option`, `.attribute`),
+  `matint` (RISCVMatInt for li), `relax` (branch relaxation over a section's layout), `encheck` (the check); `bin/repr-asm --arch
+  riscv64 encode-check` and `relax-check`; the record `test/asm/encode-results-riscv64.edn`, classes and controls.
+- **Result**: MC/RISCV's 450 standard files (153 vendor files left for RVS4 (a)), **5,103 of 5,103 stated encodings equal** and **3,675 of
+  3,735 stated errors matched** (the 1,573 vector `CHECK-ERROR: instruction requires ...` lines counted with the `error:` lines), the
+  60 others classed: 41 object-level (RV5), 6 Y base, 4 unchecked prefix, 3 reader syntax, 3 unanchored fuzz checks, 2 RVV overlap
+  constraints, 1 spell suggestion. Branch relaxation: 82 of 82 stated targets of the four relaxation tests. Five plus one negative
+  controls fail as they must. Per file group in doc/asm/RISCV64-SURVEY.md, "As built: RV3, LLVM's side".
+- **How the work went**: the first run met 4,442 encodings by pairing each encoding line with the statement next to it; pairing a run's
+  blocks of CHECK lines with the statements between them, position by position, made it 4,877; the C and Zce implications
+  (`updateCZceFeatureImplications`: Zcd from C and D) 5,015; `zero_reg` alias operands, `--defsym`, the Y registers, Zvvm's tile
+  lambdas and `v0.scale` the rest. The errors went from 1,839 to 3,675 by reading AsmMatcherEmitter.cpp's own text rather than
+  memory: the formals padded with InvalidMatchClass, MultiMismatchFallback, too-few against an earlier mismatch, the register classes'
+  diagnostics for non-register operands; then `.option`/`.attribute` messages, the predicates' order (record names, sorted), the
+  bare-symbol rule of SImm12LO/UImm20LUI/UImm20AUIPC (a specifier required), and the operands' text where the forms keep no spelling.
+- **Alternatives**: llvm-mc's output as the reference (refused: RVS9 (a)'s own verdicts, no host toolchain at check time); FileCheck's
+  order search for every stated line (more lenient: a wrong instruction could be skipped; kept only as the fallback idea, the check ties
+  each line to its statement); the reader changed to keep parentheses and register spellings (RV1's forms, RVS22-RVS24, left as they are:
+  the text is read again only where a parser's message depends on it).
+- **Not done**: the vendor extensions, the object-level errors and fixups (RV5; the table needs the instructions' format for the fixup
+  kinds), the RVV overlap constraints, the Y base, spell suggestions, the errors' columns, the cross-check with Go's agreed words (RV4),
+  a gate step (RV9). `cells.edn` and `crops.edn` untouched (RVS2 (a)); no key moves (`test/gate/gate-key-crops-test.bash` passes).
+## 2026-12-02 — RISC-V RV4: the decoder from the table, the canonical printer and the cross-check against riscv64asm (branch asm-rv4-1202)
+
+The user's day plan (RVS21 (b)): RV4 on `asm-rv4-1202` from `mac/asm-rv-1202` `153f7cecc` (RV0-RV2), merged with `7641b73b8` (RV3 and
+RV4's Go side) for the cross-check. doc/asm/RISCV64-SURVEY.md, "As built: RV4", holds the whole account.
+
+- **Sources read** (llvm-project 23.1.5, `test/asm/corpora.edn`'s `:llvmorg-23.1.5`, the tarball in the main checkout's `.tmp/llvm/`,
+  parts extracted into the worktree's `.tmp/llvm/` for reading; Apache-2.0 WITH LLVM-exception, already in LICENSE.md):
+  `llvm/lib/Target/RISCV/Disassembler/RISCVDisassembler.cpp`, `MCTargetDesc/RISCVInstPrinter.cpp`, `RISCVBaseInfo.{h,cpp}`,
+  `RISCVMCTargetDesc.cpp` (updateCZceFeatureImplications), `llvm/utils/TableGen/{DecoderEmitter,AsmWriterEmitter,CompressInstEmitter}.cpp`,
+  `Common/InstructionEncoding.cpp`, `llvm/lib/MC/MCInstPrinter.cpp`, `llvm/lib/TargetParser/RISCVTargetParser.cpp`. Written again in
+  Arbace over RV2's table, nothing vendored.
+- **Built**: `arbace.asm.riscv64.decode` (getInstruction's lengths, the decoder tables in RISCVDisassembler.cpp's order under their
+  feature groups, the more specific encoding first, the operand decoders; -triple, -mattr, -mcpu as features),
+  `arbace.asm.riscv64.print` (uncompress, aliases by priority with AsmWriterEmitter's conditions, the print methods; -M no-aliases,
+  numeric, emit-x8-as-fp; hex immediates; --cdis's colours), `arbace.asm.riscv64.decode-check` (`bin/repr-asm --arch riscv64 decode`,
+  `decode-check`, `decode-cross`; three Makefile targets).
+- **Results**: Disassembler/RISCV, 8,216 of 8,258 CHECK lines met over its 4,083 byte strings (all of them; the survey's 1,565 was a
+  heuristic count), the 42 left the four tests that assemble first (`:assembler`, RV3/RV5); MC/RISCV's stated encodings, 10,237 of 10,520
+  met against the texts their runs state (standard files 7,292 of 7,553, vendor files 2,945 of 2,967, RVS4 (a)), the rest classed
+  `:fixup` 111, `:insn` 107, `:same-bits` 24, `:option-state` 21, `:reloc-text` 15, `:no-text` 5; none failing; five negative controls.
+  Records `test/asm/decode-results-riscv64.edn`, classes `divergences-decode-riscv64.edn`, controls `controls-decode-riscv64.txt`.
+- **The cross-check** (RVS8 (a)): the same 11,557 cases decoded by riscv64asm through the rvgo driver (built in the worktree with
+  `GOMAXPROCS=4 REPR_GO_JOBS=2`, 1.2 GiB): dis 2,920 agree, 960 operands spelled otherwise, 160 Arbace only, 34 both undecoded, 5
+  mnemonics, 4 Go only; enc 2,653 agree, 2,192 vendor, 1,221 Arbace only (extensions riscv64asm lacks), 846 operands, 377 RV32-only,
+  151 mnemonics, 19 Go only, 15 both undecoded. Data, not a verdict: `test/asm/decode-cross-riscv64.edn`.
+- **Decisions and alternatives**: the six operand types whose field is a constant are a list in the decoder (the table's runs hold
+  variable bits only), rather than regenerating RV2's table with the constants, which RV3 changes beside; the operands'
+  MCOperandPredicates (C++) read from the operand types' names (`imm-ok?`), needed by `qc.pcoredump` and `sf.vsettnt`, rather than
+  porting each predicate's C++; the encodings' texts taken from the run that states the encoding (the parser's MCInst printed by the same
+  printer), with llvm-objdump's runs only as a fallback, since their addresses and relocations need RV5's objects; the decode check
+  judged in Arbace by amd64's FileCheck subset. The RV32/RV64 and vendor differences with riscv64asm are classed by the instruction's
+  predicates and namespace rather than hidden.
+- **Keys** (RVS20 (a)): the three namespaces are under `arbace_crop_paths`' `arbace/asm/*`, named in
+  `test/gate/gate-key-crops-test.bash` (PASS); `cells.edn` and `crops.edn` untouched (RVS2 (a)); no gate step (RV9).
+- **A slip**: the first `decode-check` ran `bin/repr-asm`'s `ensure` against `REPR_ASM_SRC` (RV1's worktree's extraction, given as
+  read-only), whose stamp predated RV2's `:riscv-td`: it re-extracted the corpora's 26 member patterns from the pinned tarballs there and rewrote its stamp
+  (the same bytes for the files present; the stamp now the current `corpora.edn`'s). Nothing else of that worktree was touched.
+- **Not built**: the llvm-objdump views of MC/RISCV's object runs (RV5), the decoded instructions read back as RV1's forms, rv64i's
+  decoder (RV7).
+
+## 2026-12-02 — RISC-V RV6: riscv64's static linker with relaxation, judged by lld's riscv tests (branch asm-rv6-1202)
+
+The user's extension of the day's plan to RV5 and RV6 (RVS10 (a): Arbace's static linker relaxes, lld's semantics read, judged by
+lld's tests' CHECK lines). RV6 on `asm-rv6-1202` from `mac/asm-rv-1202` `efdaf0e0e` (RV0-RV4), beside RV5's objects on
+`asm-rv5-1202`. doc/asm/RISCV64-SURVEY.md, "As built: RV6", holds the whole account.
+
+- **Sources read** (llvm-project 23.1.5, `test/asm/corpora.edn`'s `:llvmorg-23.1.5`, the tarball in the main checkout's `.tmp/llvm/`,
+  parts extracted into the worktree's `.tmp/rv6/ref/` for reading; Apache-2.0 WITH LLVM-exception, LICENSE.md): `lld/ELF/Arch/RISCV.cpp`,
+  `lld/ELF/{InputSection,Relocations,Writer,LinkerScript,ScriptParser,OutputSections,Driver,Symbols,SyntheticSections,InputFiles,
+  Target}.cpp`, `Target.h`, `RelocScan.h`; `llvm/tools/llvm-objdump/llvm-objdump.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`,
+  `llvm/tools/llvm-nm/llvm-nm.cpp`, `llvm/lib/Object/ELFObjectFile.cpp`, `llvm/include/llvm/MC/MCDisassembler/MCDisassembler.h`,
+  `llvm/lib/Target/RISCV/MCTargetDesc/RISCVMCTargetDesc.cpp`, `llvm/include/llvm/BinaryFormat/ELFRelocs/RISCV.def`. Written again in
+  Arbace; nothing vendored, no code copied.
+- **Built**: `arbace.asm.riscv64.link` (relocate, the TLSDESC rewrites, e_flags, the attributes' merge with RISCVISAInfo's order and
+  implications, the relaxation passes to a fixed point and finalizeRelax, `-r` with synthesized R_RISCV_ALIGN, ld.lld's command line),
+  `arbace.asm.riscv64.linkview` (llvm-objdump, llvm-readelf, llvm-readobj and llvm-nm views of a linked file), `arbace.asm.riscv64.lldcheck`
+  (lit's RUN lines, FileCheck, the record, the classes, the controls); in the shared `arbace.asm.link`: the riscv64 target, `--defsym`,
+  `-Ttext`/`--section-start`, numeric `-e`, `--undefined`, `-z separate-code`, `--gc-sections`, `--wrap`, `--emit-relocs`, a linker
+  script's subset, `:probe` (the layout alone, for the passes), objects given as data; amd64's and arm64's links checked byte for byte
+  unchanged on their 36 run programs before each commit. `bin/repr-asm --arch riscv64 lld-check` and `lld-objects`, three Makefile
+  targets, `test/asm/lld-riscv64/p4.s` (the probe P4: 26 bytes relaxed, 30 not), `test/asm/divergences-lld-riscv64.edn`,
+  `test/asm/controls-lld-riscv64.txt`, `test/asm/lld_objects.py`; corpora.edn's lld-riscv extracts `Inputs/abs256.s` too (riscv-reloc-plt32's
+  input).
+- **Results** on llvm-mc's objects (the development inputs, by hand; the oracle tier's tool never at check time): 812 of 1,527 CHECK lines
+  met, none failing, 19 tests met whole with P4 and 3 more on their RV64 runs; the rest classed: `:ld-shared` 593 (dynamic linking not
+  built), `:rv32` 44 (by design, RVS16 (a)), `:view-readobj-option` 30, `:ld-z-zicfi` 19, `:ld-crel` 12, `:ld-ifunc` 11,
+  `:ld-gnu-property` 4, `:ld-binary` 2. Four negative controls fail as they must.
+- **Decisions and alternatives**: the relaxation as an outer loop over `arbace.asm.link`'s layout (the objects' sizes and symbols
+  rewritten each pass, the link run in `:probe` mode) rather than a second linker for RISC-V, so amd64's and arm64's layout stays the one
+  code; the symbols' values moved as lld moves them (in place during a pass) so that the oscillation test's states are lld's; a command
+  that cannot run (an option or input not built) classes the lines its output reaches instead of failing them, and an unknown view option
+  classes rather than printing nothing (`count 0` would otherwise pass vacuously); `-r` written through `arbace.asm.elf/write-object`
+  (MC's layout of sections, which the tests do not state) rather than lld's; the GOT in postScanRelocations' order for RISC-V only.
+- **Keys** (RVS20 (a)): the three namespaces under `arbace_crop_paths`' `arbace/asm/*`, named in `test/gate/gate-key-crops-test.bash`
+  (PASS); `cells.edn` and `crops.edn` untouched (RVS2 (a)); no gate step (RV9).
+- **Not done**: dynamic linking (`-shared`, `-pie`, `.so` inputs: 593 lines, the largest piece of lld's tests left), IFUNC, CREL,
+  Zicfilp/Zicfiss properties, `-b binary`, RV32 output (by design), relocations of non-allocated sections; the record
+  `test/asm/lld-results-riscv64.edn` on Arbace's own objects waits for RV5's assembler in this tree.
+
+## 2026-12-02 — RISC-V RV5: riscv64's objects and their verdict by MC/RISCV's own CHECK lines (branch asm-rv5-1202)
+
+From `mac/asm-rv-1202` `efdaf0e0e` (RV0-RV4 merged), the user's day plan extended to RV5 and RV6 ("Three more light lines"); RV6
+(the static linker's relaxation, branch `asm-rv6-1202`) built beside it on these objects. Light lane: stage 0 (`ARBACE_HOST_EXE`),
+every process under 2.6 GiB (the verdict 2.1 GiB at `GOMEMLIMIT=1800MiB`), no lock, nothing fetched; llvm-mc and llvm-objdump 23.1.6
+by hand only as the oracle on samples, never in a check. Sources read (no code copied, Apache-2.0 WITH LLVM-exception, extracted from
+the pinned `llvm-project-23.1.5.src.tar.xz` into the worktree's `.tmp/`): `llvm/lib/Target/RISCV/MCTargetDesc/{RISCVMCCodeEmitter,
+RISCVAsmBackend,RISCVELFObjectWriter,RISCVELFStreamer,RISCVTargetStreamer,RISCVMCTargetDesc,RISCVMCObjectFileInfo,RISCVBaseInfo,
+RISCVMCExpr}.cpp`, `RISCVFixupKinds.h`, `llvm/lib/MC/{MCAssembler,MCExpr,MCObjectStreamer,MCELFStreamer,ELFObjectWriter,MCContext}.cpp`,
+`llvm/lib/Support/RISCVISAUtils.cpp`, `llvm/lib/TargetParser/RISCVISAInfo.cpp`, `llvm/lib/Object/{ELF,ELFObjectFile}.cpp`,
+`llvm/tools/llvm-objdump/{llvm-objdump,ELFDump}.cpp`, `llvm/tools/llvm-readobj/ELFDumper.cpp`,
+`llvm/include/llvm/BinaryFormat/ELFRelocs/RISCV{,_nonstandard}.def`.
+
+- **The object assembler** (`arbace/asm/riscv64/obj.ae`, RISC-V's `*arch*` of the shared `arbace.asm.obj`): RV3's instructions with
+  their MCInsts, the fixups by getImmOpValue (RV2's generator gains each instruction's `:format`, TSFlags' InstFormat; the table
+  regenerated, 3,122 instructions, nothing else changed), linker relaxation (R_RISCV_RELAX, the folding rule across
+  linker-relaxable fragments, ADD/SUB and SET/SUB_ULEB128 pairs, R_RISCV_ALIGN), branch relaxation, `%pcrel_lo`, the mapping
+  symbols with the ISA string, `.riscv.attributes`, e_flags, `.reloc`, vendor relocations. The interface was committed first
+  (`2aaaa4988`) and described in the survey for RV6. On RV6's trial (lld's relax-align tests) `-riscv-align-rvc=0` was added
+  (`16602cf0e`).
+- **The verdict** (`arbace/asm/riscv64/objcheck.ae`, `bin/repr-asm --arch riscv64 object-verdict`): 398 MC/RISCV files with an
+  object run, 16,395 CHECK lines, **15,679 met, none failing**, 368 files met whole; the standard files 300 of 307 whole (12,856 of
+  12,939 lines), their 83 unmet lines classed (`--symbolize-operands`, `-debug-only=mc-dump`, relaxDwarfCFA, subsections, big-endian,
+  llvm-dwarfdump, `.prefalign`); vendor lines `:vendor` (RVS4 (a)), Mach-O's `:mach-o`. Five negative controls. RV3's 41 deferred
+  `:object-level` errors met by the object assembler's diagnostics, 41 of 41. Records `test/asm/objverdict-results-riscv64.edn`,
+  classes `divergences-objverdict-riscv64.edn`, controls `controls-objverdict-riscv64.txt`; Makefile `repr-asm-objverdict-riscv64`.
+- **Found on the way** (fixed): RV3 lacked seven mnemonic aliases, expanded `lla rd, imm` into x0, and ordered tied matchables
+  without MatchableInfo's predicate rule (`zext.w` under Zba); its `.Lpcrel_hiN` counter was shared by assemblies run side by side;
+  RV4 printed negative branch targets signed. The plan's "316 object tests" was a grep's; the verdict's set is every file with an
+  object run (398).
+- **Shared files**: `arbace/asm/obj.ae` (inert hooks), `arbace/asm/elf.ae` (e_flags), `arbace/asm/arm64/objcheck.ae` (the views'
+  machine names, ELF32 columns), `arbace/asm/amd64/decode_check.ae` (POSIX bracket classes in FileCheck patterns); amd64's and
+  arm64's object checks and object verdicts, RV3's encode check and RV4's decode and relax checks rerun and pass.
+- **Alternatives considered**: a RISC-V writer of its own over RV3's `assemble-items` and `relax/layout` (rejected: the brief and
+  amd64's and arm64's precedent put objects on the shared assembler, whose sections, symbols, frames and errors RISC-V needs too);
+  the instruction format guessed from the opcode bits (rejected for the table's own field); arm64's objdump view of bytes only
+  (rejected: RV4's decoder prints the text, so the disassembly lines are judged whole).
+- **Keys** (RVS20 (a)): the two namespaces under `arbace_crop_paths`' `arbace/asm/*`, named in `test/gate/gate-key-crops-test.bash`
+  (PASS); `cells.edn` and `crops.edn` untouched (RVS2 (a)); no gate step (RV9; RVS45 proposes the subset).
+- **Not built**: the vendor extensions' objects, Mach-O, big-endian, subsections, relaxDwarfCFA, `.prefalign`, the
+  `--symbolize-operands` and llvm-dwarfdump views.
+- **/dev/null**: the coordinator reported the host's /dev/null replaced by a regular file. Nothing of RV5 wrote, moved or edited it;
+  its commands only redirected stderr to it (`2>/dev/null`) before the warning and read RUN lines that name it as text.
+
+## 2026-12-02 — RISC-V RV6 on RV5's objects: the record on Arbace's own objects (branch asm-rv6-1202)
+
+The coordinator's go-ahead: `mac/asm-rv5-1202` at `0e8956dfd` (RV5's objects, `-riscv-align-rvc=0` honoured, RV3's encoder fixes)
+merged into `asm-rv6-1202`; conflicts only where both lines appended (the survey's As built sections, the journal, LICENSE.md,
+doc/ARBACE.md, the crop paths' test) and print.ae's branch target, which both had fixed alike (RV5's taken).
+
+- **A fault of mine, found and fixed before the merge**: lld-check's ld.lld, on a link that failed, removed its output file, and
+  riscv-flags' RUN line names `-o /dev/null`: run as root, the check removed `/dev/null` (the device was recreated outside this
+  session). lld-check now writes, truncates and removes only files inside the test's own directory (`own?`: an output elsewhere is
+  dropped), commit `c15e6f265`.
+- **Fixes the new inputs showed**: llvm-mc's input word was taken one word off after a valued option (`--defsym PAD=0` read as the
+  input); llvm-objdump's branch target in a relocatable object now looks in the instruction's own section only, as llvm-objdump does;
+  the arch merge adds updateImplication's conditional extensions (Zcd from C and D, Zcf from C and F on RV32), which RV5's arch strings
+  omit. The development record on llvm-mc's objects still holds (812 met).
+- **Result** (`bin/repr-asm --arch riscv64 lld-check --record`, `test/asm/lld-results-riscv64.edn`): 663 of 1,527 CHECK lines met on
+  Arbace's own objects, none failing, 17 tests whole with P4; new classes, all RV5's: `:mc-section-type` 73 (`.section ...,@0x70000003`),
+  `:mc-directive` 82 (`.tbss`), `:mc-la-got` 5 (`la` written as `lla`, five lines of riscv-tls-ld by ID). `:ld-crel` has no lines on
+  RV5's objects (RV5 writes RELA for `--crel`). amd64's and arm64's 36 run programs link byte for byte as before.
 ## 2026-12-02 — jdk26u fully optional: a survey (jdk-optional-survey-1202)
 
 The user's day plan (the entry above, its second line): measure what still needs the jdk26u checkout (`/root/jdk26u` at
@@ -36158,6 +36446,887 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
   `invokeAllUninterruptibly`), `java/util/concurrent/ForkJoinTask.java` (the adapters); JLS 8.1.1.2, 8.9; java.base's class
   files of the platform pin (`jdk/platform/java.base.decls`: the `PermittedSubclasses` attributes).
 
+## 2026-12-07: RV7, rv64i's synthetic programs (branch rv7-synth)
+
+Built doc/asm/RISCV64-SURVEY.md §7.3's first bullet (the survey's "As built: RV7, the synthetic programs"), mirroring arm64's
+`test/asm/a64i/gen.ae`: `test/asm/rv64i/gen.ae` (seed 0x52563634) writes 19 RV64GC programs, 3,571 cases (I with the W forms,
+branches, jumps, loads and stores; M with division's edges; A in one thread, LR/SC's success and failure paths and every AMO;
+C, the forms the encoder compresses; Zicsr over fflags, frm and fcsr; F and D in RNE and every directed mode with the flags,
+the saturating conversions, fcvt.s.d/fcvt.d.s, fmin/fmax, compares, fclass, sign injection, NaN-boxing), each a self-checking
+program with no libc whose exit status is its verdict. The FP model is exact (BigInteger rationals; tininess after rounding;
+the canonical NaN), judged before every generation by 85 hand-derived answers, the host's IEEE results in RNE only, and a
+bracket of each result in every mode against the exact value; host doubles decide nothing. Alternatives considered: a64i's
+table-driven loops (a data row a case) were left for straight-line cases, which exercise `li`'s expansions and keep each case's
+text readable in the program; tininess before rounding (Arm's) rejected, RISC-V's ISA manual detecting it after.
+
+`test/asm/rv64i/synth_check.ae` proves each program with Arbace's tools alone: RV5's assembler (C on) and RV6's linker build it,
+RV4's decoder reads `.text` back to exactly the instructions RV3's encoder emitted and, printed and assembled under `.option
+exact`, to the same bytes; repr/asm's `:full` round trip holds. All 19 hold. `test/asm/rv64i/synth.bash DIR [--record]
+[--no-build] [--run]` is the entry point (digests in `test/asm/rv64i/synth-digests.edn`); its controls
+(`test/asm/controls-rv64i-synth.txt`: a wrong digest, an altered known answer, a changed register field, foreign forms, and a
+wrong expectation run on rv64i) all fail as they must.
+
+Merged `mac/rv7-core` (5cb572bfd) and `mac/rv7-fp` (9ded09ff8) and ran `--run`: the 10 non-FP programs pass on both routes
+(AOT, the bytes decoded; eval, `bin/rv64i run --forms`), the control exits 5 on both; the 9 FP programs stop at rv64i's `fp.go`
+stubs (`fpTodo`), rv7-fp's arithmetic not yet in rv64i. Proposals RVS58-RVS61 (the gate, the SC's failure code and reservation
+set, a second FP judge, the relaxation differential) wait for the user.
+
+## 2026-12-07: rv64i's floating point (RV7, branch rv7-fp)
+
+RISC-V's F and D for rv64i, on rv7-core's interface (mac/rv7-core e0c7d2d57: `go/arbace/rv64i/fp.ae`'s stubs, `fpexec.ae` the
+caller). Done from `mac/asm-rv-1207` df0101ed3, merged with rv7-core at e0c7d2d57 and 5cb572bfd.
+- `go/arbace/rv64i/fp.ae`: written as Go in a scratch module and converted by repr/go's native reader. a64i's technique
+  (`go/arbace/a64i/fp.ae`: exact values in math/big, one rounding by `big.Float`'s modes, the subnormal range by integer rounding)
+  adapted to RISC-V: the canonical NaN always, tininess after rounding, no flush to zero, RMM, minimumNumber/maximumNumber for
+  fmin/fmax, the conversions' table. The quotient and root by integer division and square root with a sticky bit, in place of
+  a64i's 3,328-bit `Quo` and nudged `Sqrt`. Source: the RISC-V ISA manual, volume I (Unprivileged), the F and D chapters; no code
+  copied.
+- The reference `test/asm/rv64i-fp/ref` (fpref): written apart from fp.ae on `big.Rat` and integer rounding, never `big.Float`, never
+  host floats. 122,016 vectors over 58 operations, every one met; the vectors' digest is the record `test/asm/rv64i-fp/results.edn`.
+  Ten deliberate mutations of fp.ae were each caught (doc/asm/RISCV64-SURVEY.md, "As built: RV7, floating point"). The two controls
+  (an altered expected result, an altered flag) fail.
+- The programs `test/asm/rv64i/fp-*.s`: seven written by `fpref -asm`, four by hand (the CSRs, NaN-boxing, the two illegal rounding
+  modes). All 11 pass by their exit status on eval and AOT, and two control programs fail on both routes. `bin/rv64i fp-check` runs
+  all of it.
+- Alternatives considered: a soft-float of uint64 significands (faster, more code to get right; RVS52 leaves it for RV8's
+  measurements); Berkeley TestFloat as the reference (an outside oracle and a fetch; RVS51 (b)); generating the programs at check
+  time (RVS53 (b)). Proposals RVS50-RVS53, each with a recommendation; nothing decided here.
+
+## 2026-12-07: RISC-V's RV5 and RV6 closed (branch `rv56-close`, from `mac/asm-rv-1207` `df0101ed3`)
+
+The user's decisions of 2026-12-02 applied to the records through their writers, and RV5's and RV6's gaps closed but seven
+mechanisms (doc/asm/RISCV64-SURVEY.md, "As built: RV5 and RV6 closed"; sources lld 23.1.5's Driver.cpp, InputFiles.cpp,
+SyntheticSections.cpp, Writer.cpp, llvm-project 23.1.5's ELFAsmParser, RISCVAsmParser, llvm-objdump.cpp, ELFDumper.cpp, all from
+the pinned tarball of test/asm/corpora.edn).
+- **Records:** lld's classes moved to `:kind`, `:ld-shared` and `:rv32` `:na`; the object verdict's `:mach-o` `:na` and the vendor
+  extensions' 539 unmet lines left out of the record by `objcheck/file-row` (RVS4 (a)); each judge prints STATED = met + n/a + by
+  design + deferred. lld-check 1,527 = 882 met + 634 n/a + 11 deferred (663 met before); object-verdict 15,856 = 15,706 met + 94
+  n/a + 15 by design + 41 deferred (+539 not recorded); encode-check's reject level 3,716 of 3,735 (RV3's 41 object-level rows
+  judged by the object assembler in the encode check itself, with a new control).
+- **Built:** RV5's `.tbss`/`.tdata`/`.rodata`, a section type by number, `-position-independent`'s `la`, `.reloc` merged by offset;
+  the linker's `-b binary`, GNU properties with `-z zicfilp=`/`zicfiss=` and their reports, PT_GNU_PROPERTY and PT_NOTE (RISC-V
+  only in arbace.asm.link); the views `llvm-readobj -h`/`-x`, `llvm-readelf -n`, `llvm-objdump --symbolize-operands`,
+  `llvm-dwarfdump --debug-frame`. Alternatives: the vendor lines kept as `:na` rows (rejected: the decision says not recorded),
+  RV3's 41 left in RV3's class beside the verdict's verb (rejected: the encode check can judge them itself).
+- **Left, proposed:** RVS70 (the essential step's 4 minutes), RVS71 (IFUNC, 11 lines), RVS72 (big-endian, 8: `:na` recommended),
+  RVS73 (relaxDwarfCFA, subsections, `.prefalign`: 33 lines).
+- **Gate:** RV9's riscv64 steps drafted in `test/gate/crops/asm.edn`, not spliced (RVS2 (a)); `gate.crops check` over a scratch
+  splice of them: 0 problems, and 1 with a control removed.
+- Commits `e01113c00`, `d5db092fa` and this record's.
+
+## 2026-12-07: RV7, rv64i's Linux layer (branch rv7-emu)
+
+Built rv64i's Linux layer, RISC-V's counterpart to emu's arm64 part and to a64i's signals and threads. It follows
+doc/asm/RISCV64-SURVEY.md §6.2 and RVS11 (a). The section "As built: RV7, the Linux layer" gives every fact with its source line.
+The branch was made from mac/asm-rv-1207 df0101ed3. rv7-core's skeleton (e0c7d2d57, then fbff432ee) and rv7-fp's floating point
+(ab6cfd374, then f0c7822f0) were merged in as they came.
+
+- **Sources.** No riscv64 Linux exists here, and the kernel's source was not read. Two pinned permissive sources were used,
+  nothing was fetched, and what neither states is written as a choice:
+  - musl 1.2.6's tree, from the tarball C's sysroot pins (`.tmp/c1/musl/musl-1.2.6.tar.gz`, sha256 d585fd3b...):
+    `arch/riscv64/bits/signal.h`, `syscall.h.in`, `syscall_arch.h`, `kstat.h`, `pthread_arch.h`, `crt_arch.h`,
+    `src/internal/ksigaction.h`, `src/signal/riscv64/restore.s`, `src/thread/riscv64/clone.s` and `__set_thread_area.s`,
+    `arch/generic/bits/fcntl.h` and `include/alltypes.h.in`;
+  - TamaGo's go1.27.1 GOROOT, read only: `runtime/defs_linux_riscv64.go`, `signal_linux_riscv64.go`, `os_linux_riscv64.go`,
+    `vdso_linux_riscv64.go`, `sys_linux_riscv64.s`, `os_linux.go`, `malloc.go`, `internal/cpu/cpu_riscv64_linux.go`,
+    `syscall/zsysnum_linux_riscv64.go`, `zerrors_linux_{riscv64,amd64,arm64}.go` and `syscall_linux_riscv64.go`, x/sys's
+    `cpu_linux_riscv64.go` and `ztypes_linux_riscv64.go`, and `debug/elf/elf.go`.
+- **emu.** `go/arbace/emu/riscv64.ae` holds:
+  - EM_RISCV;
+  - Sv48's 47-bit layout with ASLR off (a choice);
+  - the auxiliary vector: AT_HWCAP is I, M, A, F, D, C as bit ('x' - 'a'), 0x112d; AT_PLATFORM "riscv64" is a choice; there is
+    no AT_SYSINFO_EHDR, so Go and musl fall back to system calls;
+  - SyscallRV64: arm64's table less renameat, with riscv_hwprobe 258, riscv_flush_icache 259 and renameat2;
+  - riscv_hwprobe answered as RVA20U64: base behaviour IMA, IMA_EXT_0 FD|C, misaligned access unknown (a choice), other keys -1.
+
+  emu's SyscallByName answers the two riscv64 calls. The open flags are asm-generic's, which are x86-64's, so there is no mapping.
+- **rv64i.** `signal.ae` holds the rt_sigframe: siginfo, then the ucontext with uc_mcontext at 176 (gregs: pc and x1-x31), the D
+  state's f0-f31 at 432 and fcsr at 688, 1,088 bytes in all. It also holds delivery, synchronous faults and rt_sigreturn. The
+  handler returns through a trampoline page holding musl's `__restore_rt`: riscv64 has no SA_RESTORER, and Linux's return is its
+  vdso's.
+
+  `thread.ae` holds riscv64's sigaction struct (handler, flags, mask), sigprocmask, sigaltstack, kill, tkill and tgkill. It also
+  holds clone in the order (flags, stack, ptid, tls, ctid), with CLONE_SETTLS setting tp, plus the threads on crt's scheduler and
+  the poller. The core's `sysCall`, `statGeneric` and `CPU` fields were kept. My first draft had its own dispatch and an embedded
+  state struct; both were dropped at the merge in favour of the core's.
+- **Checks.**
+  - `bin/rv64i linux-check` recomputes every number of the layer from the sources. The ucontext is laid out from Go's structs and
+    again from musl's C, and the two agree. It checks 85 system calls by name, the open flags, AT_HWCAP and hwprobe's constants.
+    All hold, and 6 of 6 controls fail as they must. It then runs `test/asm/rv64i/linux-signal.s` (7 steps) and `linux-clone.s`
+    (3 steps), built by Arbace's assembler and linker: 2 of 2 by their stated status, and 2 of 2 controls under
+    `RV64I_LINUX_INJECT` (nodeliver, notls).
+  - rv64i check, with both programs added (34 programs, eval and AOT equal, 19 controls), was recorded into
+    `test/asm/rv64i/known.edn`.
+  - `bin/rv64i go-check` builds Go programs for linux/riscv64 with TamaGo's go and runs them on rv64i. 5 of 5 run to their end with
+    the wanted output: hello, goroutines, preempt (SIGURG), ossignal and timers. 4 of 4 controls fail. The wanted output was
+    written by `--record` from the same programs' linux/amd64 runs, since there is no riscv64 machine.
+- **Faults found in the core or the floating point.** None that needed a change. A note for the core: the ecall trace prints
+  PC - 4, which after rt_sigreturn is not the call's address.
+- **Alternatives.**
+  - Embedding the layer's state in CPU: dropped, because the core had placed the fields itself.
+  - Reading the layout from an emulated Linux: RVS11 (b), only with RV12.
+  - Adding renameat2 to the shared table: RVS54.
+- **Proposals.** RVS54-RVS57 are in the section: renameat2 in the shared table, the auxiliary vector's choices, the layer in the
+  gate, and the wanted outputs' provenance.
+
+## 2026-12-07: RV7's synthetic programs on rv64i with its floating point (branch rv7-synth)
+
+After `mac/rv7-fp` (f0c7822f0) wrote rv64i's `fp.ae` and `mac/rv7-core` (fbff432ee) its check, both merged into rv7-synth:
+`test/asm/rv64i/synth.bash .tmp/synth --run` passes whole: the 19 synthetic programs on both routes (AOT, the executable's bytes
+decoded; eval, the forms lowered), 38 runs, 3,571 cases a route, none failing; the wrong-expectation control exits 5 on both.
+rv64i's floating point and the generator's exact model, written apart, agree on all 1,722 FP cases (results, boxing, flags, five
+rounding modes). The earlier entry's FP stops were rv64i's stubs, not faults. No rv64i fault to report.
+
+## 2026-12-07: rv64i's core (RV7, branch rv7-core)
+
+RISC-V's machine for the RV7 burst (doc/asm/RISCV64-SURVEY.md §6, §14; "As built: RV7, the core"), from `mac/asm-rv-1207`
+df0101ed3; rv7-fp's and rv7-emu's branches merged in as they pushed (mac/rv7-emu 129fd6b42, mac/rv7-fp f0c7822f0).
+- The skeleton first (e0c7d2d57, within the hour): `go/arbace/rv64i` (the CPU state, the decoder's interface, the dispatch),
+  `fp.ae`'s interface as stubs for rv7-fp (binary32 as uint32 bits, unboxed and boxed by the caller; rm resolved 0-4; the flags
+  returned), `emu/riscv64.ae`, `signal.ae` and `thread.ae` as stubs with a64i's hooks for rv7-emu. The interface did not change
+  after.
+- The decoder generated from `asm/riscv64/table.edn` (RV2) by `arbace.asm.riscv64.dgen` into `go/arbace/rv64i/dectab.ae` (Go
+  forms of two strings, x86i's dgen's way): RV64GC's 271 records, each compressed one decoded to its 32-bit expansion through
+  its CompressPat; the operand decoders RISCVDisassembler.cpp's by name, as RV4's. Held to RV4's decoder over 77,191 words
+  (`bin/rv64i decode-check`): 0 differ, 394 compressed HINTs counted apart.
+- The semantics of I, M, A, Zicsr, Zifencei and F/D's moves from the ISA manual's Volume I (20250508), no code copied (the
+  choices: the reservation broken at every exception return, as Linux's trap return; the atomics' alignment SIGBUS; cycle,
+  instret and a 10 MHz time readable from user mode, RVS47). Go written in a scratch module, converted by repr/go's native reader
+  for linux/amd64 (AXS68 (a)); the light driver `test/asm/rv64i-driver`, `bin/rv64i`.
+- eval: `arbace.asm.riscv64.eval`, the machine instructions RV3's assembler chose laid out by RV5's assembler and RV6's linker as
+  zero placeholders and written as their records' forms (RVS46); `arbace.asm.link build` takes riscv64 (RV64GC). hello, world
+  (`test/asm/rv64i/hello.s`) first on both routes, then `bin/rv64i check`: 22 hand-written self-checking programs of I, M, A
+  (with two threads), C, Zicsr, the faults, with rv7-fp's 11 FP programs and rv7-emu's linux-signal.s and linux-clone.s 35: all 35 pass
+  on both routes, eval and AOT equal, the forms check whole (8,732 forms). 19 controls fail as they must.
+- Alternatives considered: the eval lowering source forms with its own pseudo expansion and compression (RVS46 (b): a second
+  port of RISCVMatInt and the CompressPats); a hand-written decoder (a64i's way; the brief and §6.1 ask for the generated one, and
+  the generated one meets RV4's on every word); linker relaxation in the builds (RVS48 (b), at RV9). Proposals RVS46-RVS49,
+  nothing decided here. Keys: `go/arbace/rv64i` in `arbace_crop_paths` (RVS20 (a)); gate-key-crops-test passes.
+
+## 2026-12-07: RV8, Go on rv64i (branch rv8-go, from mac/asm-rv-1207 df0101ed3; RISC-V burst, proposals RVS66-RVS69)
+
+Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RV8, the preparation"; a64i's goroot-check and go-check --tools, AR19-AR24, the model):
+- **The corpus for linux/riscv64**: goi's 1,179 run/rundir/buildrundir/runindir programs built by TamaGo's go (`/root/tamago-go`, CGO off,
+  rva20u64) as the test driver builds them (`test/asm/rv64i-goroot/one.bash`): 1,174 built, 5 excluded by `//go:build amd64`; 1.5 GB in
+  `.tmp/`, out of git; deterministic (cold second Go cache and a copy of the checkout at another path gave the same 1,174 digests after
+  `-trimpath` on the runindir builds), pinned in `test/asm/rv64i-goroot/built.sha256` (`--build-only --record|--verify`).
+- **References** (RVS66 (a)): there is no riscv64 CPU, so rv64i's run is held to the test's own standard (status 0, the `.out` or no
+  output), else to gc's amd64 run of the same program on this host; arch-dependent outputs would be classed by reason in `known.edn`.
+  Considered: QEMU user mode (not allowed, RV12), goi's amd64 run alone (no per-program check of the build). The runner's plumbing tested
+  with no rv64i by building for amd64 and a plain runner (1,172 of 1,179 pass natively), and with a faulty runner (status 7: fails).
+- **Go's tools**: gofmt, vet, compile, asm, link, pack built for riscv64 (digests pinned in `want/tools.sha256`), the wants the same tools
+  built for amd64 run natively with `GOOS=linux GOARCH=riscv64` (the compiler, assembler and linker pick the target at run time), 42 runs;
+  `test/asm/rv64i-go/{compile,gofmt,vet}`, the programs maps, nilderef, osroot, selectpanic and a riscv64 `smc`; controls.
+- **Runners**: `bin/lib/rv64i/{go-check,goroot-check,env}.bash` (in `arbace_crop_paths`), dispatched from `bin/rv64i`; merged `mac/rv7-emu`
+  (its Go programs, kept; its `go-check` line replaced) and `mac/rv7-core` (bin/rv64i by union).
+- **First runs, once rv64i ran Go** (rv7-core 5cb572bfd + rv7-emu 129fd6b42 merged): goroot-check whole: 1,144 pass, 5 not-riscv64, 19
+  one-process (a64i's same 19), 11 speed (over or within a third of the 120 s CPU budget), none failing, recorded, held on a second whole
+  run; go-check programs 10 of 10; `--tools` 42 of 42 byte for byte the amd64 runs. No arch-dependent row and no rv64i fault found.
+- Left: the gate steps (RVS69), the budget (RVS67), the oracle-tier riscv64 confirmation (RVS66 (b), RV12). Open proposals RVS66-RVS69
+  in the survey. Scratch: `.tmp/rv64i/` of the worktree (built programs 1.5 GB: delete with `rm -rf .tmp/rv64i/goroot/built`, rebuilt in
+  23 s by `bin/rv64i goroot-check --build-only`).
+
+## 2026-12-07: RV9's IFUNC in riscv64's static link (branch rv9-ifunc, from mac/asm-rv-1207 1e502c98c; RISC-V burst, RVS74-RVS75)
+
+The user's decision of 2026-12-07 took RVS71 (a): STT_GNU_IFUNC in the static link before RV9. Built from llvm-project 23.1.5's
+lld/ELF (the corpus tarball `.tmp/llvm/llvm-project-23.1.5.src.tar.xz`, pinned by `test/asm/corpora.edn`; Relocations.cpp's
+handleNonPreemptibleIfunc and its scan, SyntheticSections.cpp's IpltSection/IgotPltSection/RelocationSection, Writer.cpp's
+addRelIpltSymbols, LinkerScript.cpp's assignOffsets, Arch/RISCV.cpp's writePlt and relaxCall; Apache-2.0 WITH LLVM-exception, no code
+copied). Survey: doc/asm/RISCV64-SURVEY.md, "As built: RV9's IFUNC".
+
+- `arbace/asm/link.ae` (behind `riscv?`, inert without an IFUNC): each referenced IFUNC an IPLT entry, a `.got.plt` slot and an
+  R_RISCV_IRELATIVE in `.rela.dyn` (lld 23's choice in a static executable, getIRelativeSection; not `.rela.iplt`), `__rela_iplt_start`
+  and `_end`; calls through the entry, a directly referenced IFUNC canonical (STT_FUNC at its entry, its GOT entry the entry's address),
+  the others' GOT relocations on the slot. `.relro_padding` no longer advances the location counter on riscv64 (lld's
+  expandOutputSection; amd64 and arm64 left: RVS74). `arbace/asm/riscv64/link.ae`: `write-iplt!`, the call's `:plt-pc`, the
+  relaxation's target through `:iplt-va`, the refusal gone. `arbace/asm/riscv64/eval.ae`: the instructions' references named to the
+  linker, an IFUNC's call rendered at its entry, the IPLT's forms. `linkview`: a symbol-less RELA row's addend column.
+- Checks: `bin/repr-asm --arch riscv64 lld-check --record`: 951 of 951 applicable lines met (riscv-relax-call2's 11 `:ld-ifunc` lines
+  and the new own/ifunc-static.s's 58; every other row unchanged), the five controls failing (`_control/no-relax-ifunc` new).
+  `bin/rv64i check --record`: `ifunc` passes both ways (exit 42), every other row unchanged, controls c20, c21 new and failing. amd64's
+  and arm64's `run-check` and `bin/a64i check --essential` unchanged.
+- own/ifunc-static.s's CHECK lines were taken by hand from the host's ld.lld 23.1.7 (llvm-mc 23.1.6, the oracle tier's) and pass under
+  the host's FileCheck against ld.lld's own output; the check itself runs no LLVM tool.
+- rv64i unchanged: the brief expected its loader to apply IRELATIVE as musl's static startup does, but musl 1.2.6 has no IFUNC support
+  (read in its tarball, `.tmp/c1/musl/musl-1.2.6.tar.gz`: nothing in `ldso/`, `src/env/`, `arch/riscv64/`) and Linux applies no
+  relocation; glibc's csu/libc-start.c (`apply_irel`) is where a static program's IRELATIVEs are applied, so `test/asm/rv64i/ifunc.s`
+  walks `__rela_iplt_start..__rela_iplt_end` itself. Considered: an rv64i loader option (rejected: no kernel does it).
+- Open: RVS74 (the `.relro_padding` rule for amd64 and arm64; recommended (a)), RVS75 (IFUNC on amd64 and arm64; recommended (b), a
+  refusal there). Nothing refused.
+
+## 2026-12-07: RV9's CFA relaxation, subsections and .prefalign (branch rv9-mech, from mac/asm-rv-1207 1e502c98c; RVS73 (a), proposals RVS76-RVS77)
+
+Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RV9's CFA relaxation, subsections and .prefalign"), the user's RVS73 (a) of
+2026-12-07: the 33 lines RV5's closing classed `:cfi-relax`, `:subsection` and `:unsupported-directive` (.prefalign) are met.
+- Sources: llvm-project 23.1.5 (the pinned tarball `.tmp/llvm/llvm-project-23.1.5.src.tar.xz`): llvm/lib/MC/MCObjectStreamer.cpp,
+  MCAssembler.cpp, MCStreamer.cpp, MCExpr.cpp, MCParser/{ELFAsmParser,AsmParser,MCTargetAsmParser}.cpp, include/llvm/MC/MCSection.h,
+  lib/Target/RISCV/MCTargetDesc/RISCVAsmBackend.cpp, lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp; lld/ELF/Arch/RISCV.cpp. Written
+  again in Arbace (Apache-2.0 WITH LLVM-exception, LICENSE.md's existing entry for llvm-project).
+- `arbace/asm/obj.ae` (shared): numbered subsections behind the arch's `:subsections` (lists by number, joined at the layout;
+  `.text/.data/.bss N`, `.subsection`, `.pushsection NAME, N`, `.previous`/`.popsection` by pair); MC's fragment layout order per
+  chunk (`:lorder`: variable tails one order, special fragments two, newFragment counted) for RISCVAsmBackend::relaxAlign's
+  comparison across subsections; `.prefalign` (relaxPrefAlign); relaxDwarfCFA's relocated advances and the FDE range as a fixup
+  behind `:cfi-relax`; the last FDE's padding by `:code-ptr-size`. `arbace/asm/riscv64/obj.ae`: the hooks, copySTI's new fragments
+  per `.option`/`.attribute arch`, the CIE data alignment -8 on RV64 and the RV32 padding 4 (both RISCVMCAsmInfo's, found by the
+  comparison below). `arbace/asm/riscv64/link.ae` untouched (it relocates SET/SUB already; rv9-ifunc works there).
+- How MC numbers fragments was measured with the host's llvm-mc 23.1.7 by hand (the oracle tier's tool; no check runs it): reading
+  the code alone gave a model that missed MCTargetAsmParser::copySTI's newFragment on `.option norelax`, which align-after-relax's
+  run without LATE depends on. Then differential probes by hand: 77 subsection files, 90 frame objects (RV64 +relax/-relax, RV32
+  +c,+relax) and 12 `.prefalign` files byte for byte against llvm-mc but 7 (a `.uleb128` forward reference's symbol order, RVS77).
+- Checks (each with its controls failing as they must): riscv64 object-verdict whole 15,739 of 15,856 met (15,706 before; only
+  align-after-relax, cfi-advance, prefalign moved, each whole), recorded; encode-check 5,103 and 3,716 of 3,735, lld-check 882 of
+  1,527, relax-check whole: records unchanged under `--record`. amd64 object-check musl/synthetic/mc-x86-obj and object-verdict,
+  arm64 object-check, mc-aarch64-obj and object-verdict rerun with `--record`: records unchanged. The classes `:subsection` and
+  `:cfi-relax` removed with their marks in arbace.asm.riscv64.objcheck.
+- Alternatives considered: the chunk order as the layout order (RV5's; fails the run without LATE); subsections for every arch
+  (moves amd64's and arm64's results: RVS76); exact copySTI counts for a whole ISA string (approximated by the features cleared and
+  set). Open: RVS76 (subsections for amd64 and arm64), RVS77 (the `.uleb128` symbol order and the static link's .eh_frame
+  terminator found by the probes). Scratch in the worktree's `.tmp/` (`pr*`, `probe`, `lk`, `llvmsrc`: small).
+
+## 2026-12-07: RV9, the riscv64 row and crop (branch `rv9-row`, from `mac/asm-rv-1207` `1e502c98c`; RISC-V burst, proposals RVS78-RVS81)
+
+Done (survey: doc/asm/RISCV64-SURVEY.md, "Decided 2026-12-07: RVS46-RVS73 as recommended" and "As built: RV9, the row"; AX10 the model,
+doc/asm/AMD64-SURVEY.md "As built: AX10"):
+- **The user's decision of 2026-12-07**: RVS46-RVS73 as each recommends, recorded one line a proposal (RVS62-RVS65, the torture line's
+  block, not yet in the survey at the base). Applied: RVS72 (a) (`:big-endian` `:na` in `test/asm/divergences-objverdict-riscv64.edn`);
+  RVS70 (b), RVS49 (a), RVS50 (a), RVS56 (a), RVS58 (a), RVS69 (a) as gate steps; RVS61 (a) built (the relaxation differential:
+  each synthetic program's calls relaxable, linked relaxed and with `--no-relax`, both run on rv64i). RVS48 (b) not built (estimate 1 to
+  1.5 days: the eval's placeholders would need the relaxation pass; RVS80).
+- **The row** `:asm-riscv64` in `test/reap/cells.edn` (fifteen rows, 60 cells): read the round trip, encode-check's encode and reject
+  levels, decode-check dis; eval rv64i's check and synthetic programs on the forms, go-check, go-check --tools, goroot-check (the forms
+  check and fp-check's vectors beside); AOT the same programs on the bytes, the relaxation differential, the torture packs' AOT path and
+  runs (`mac/rv7-torture` `c36c2d970` merged for its records), the object verdict, lld-check; print decode-check enc and the round trip's
+  `:full`. New readers in `test/reap/main.ae` (`:rv64i-fp`; `:asm-rows`'s `:class-of :third`, `:rows-key`, `:forms`; `:id-match`; a class's
+  `:status` as its kind). rv64i's records by route written by its checks (`rv64i-results-riscv64.edn`, `rv64i-synth-results-riscv64.edn`,
+  `rv64i-go-results-riscv64.edn`, fp-check's `:met`).
+- **The crop** in `test/crops/crops.edn` (18 check families, each a control rule) and `independence.edn` (five stages at 1: no host
+  toolchain or emulator at check time, RVS6 (a); the torture packs inputs in the crop's language, LLS27 (a)).
+- **The gate**: `test/gate/crops/asm.edn`'s riscv64 part (rv56-close's draft, revised, with rv64i's and the torture packs' steps) spliced
+  into `test/gate/steps.edn` with `gate.crops splice` (a fragment of the riscv64 part alone: amd64's and arm64's are spliced since AX10);
+  `gate.crops check` 0 problems; half a share, `:crops` 12; `:crop-paths`, `:crop-pins`; `bin/lib/rv64i-torture/` into `arbace_crop_paths`
+  and the audit's crop rules (gate-key-crops-test passes). The essential object verdict is a chain of its own so that
+  `asm-riscv64-essential` stays under 120 s; `rv64i-synth-essential` does not (RVS78).
+- **The Makefile**: `asm-riscv64-essential` and `rv64i-*` targets; `make check-makefile` passes.
+- Considered: the torture packs in eval (they have no forms route; AOT only); Go's programs in AOT (their bytes are Go's toolchain's,
+  not Arbace's assembler's: eval only); writing the relaxation differential on the programs as written (they use `jal`: nothing to relax,
+  the first try's sizes were equal); a `:status`-to-`:kind` copy in the encode classes file (replaced by the reader's fallback). Proposals
+  RVS78-RVS81 (the synthetic step's length, the torture step's tier, the relaxed eval, the oracle-tier steps).
+- Later the same session: RV8's `test/asm/rv64i-goroot/built.sha256` held 6 `runindir` programs with the checkout's commit stamped in
+  (go build's VCS stamping: their copies are built inside the checkout's git tree); `one.bash` builds them with `-buildvcs=false`, the pin
+  re-recorded (those 6 digests changed alone), the 6 run again on rv64i and passed. After merging `mac/rv7-torture`, the whole object
+  verdict, `rv64i check` and `goroot-check` were run again and hold. Scores recorded (`test/crops/scores.edn`): riscv64 assembly 98.6%
+  completeness (99.4% without by design), maturity 100.0%, independence 100.0%.
+
+## 2026-12-07: RVS74, RVS75, RVS77 and review 613's F1 and L2 for the three assembly crops (branch `asm-follow-1207`, from `mac/asm-rv-1207` `7dd78c2e4`; proposals RVS90-RVS91)
+
+Done (doc/asm/RISCV64-SURVEY.md, "As built: RVS74, RVS75, RVS77"; pointers at the ends of AMD64-SURVEY.md and ARM64-SURVEY.md), the
+user's decisions of 2026-12-07, in the shared `arbace/asm/link.ae` and `arbace/asm/obj.ae` and RISC-V's `arbace/asm/riscv64/obj.ae`:
+- RVS74 (a): `.relro_padding` leaves the location counter on every architecture (lld's LinkerScript::expandOutputSection); an amd64
+  object with a GOT entry and `.data` now lays out as ld.lld 23.1.7 (`.data` at 0x2031e0), by hand.
+- RVS75 (b): a defined STT_GNU_IFUNC is refused on x86-64 and AArch64 (`:ifunc`), not linked as a plain function.
+- RVS77 (a): the static link's `.eh_frame` keeps lld's ZERO terminator (EhFrameSection::finalizeContents) on all three; `.uleb128`'s
+  symbols are no longer registered when written (MCObjectStreamer::emitULEB128Value), a probe now llvm-mc's object byte for byte.
+- Review 613's F1 (a) (the Mac's report `queue:reports/613-review-rv-link-obj.md`; the user, 13:10 UTC): the relocations of
+  non-allocated sections applied as lld 23.1.5's InputSection::relocateNonAlloc (lld/ELF/InputSection.cpp), the tombstones 0, 1 and -1
+  included, per architecture by its getRelExpr; the probe `test/asm/link-nonalloc/` (the oracle tier's, by hand) 42 of 42 comparisons
+  equal to ld.lld 23.1.7 on three architectures, its control (the base's linker) differing. L2 (a): `__rela_iplt_end` alone kept,
+  the class `:rela-iplt-end-alone` with lld's line (Writer.cpp's updateRelIpltSymbols). `bin/repr-asm --arch riscv64 link` added.
+- Checks at `4615066f3`, each with its controls failing: amd64 run-check 19/19, object-check 32+8+49, object-verdict 1,224/1,243,
+  x86i-check 46/46; arm64 object-check 16+110, object-verdict 2,890/2,890, run-check 17/17, a64i check --essential 113/113; riscv64
+  lld-check 951/951 applicable, object-verdict 15,739/15,754, relax-check, rv64i check 36. No record moved (none states a linked
+  address, an .eh_frame size or a debug section's bytes); `bin/reap` and `bin/crops-score --judge --strict` unchanged.
+- Considered: refusing non-alloc relocations (F1 (b)); a new run test for the IFUNC refusal (it would be a classed non-pass, not a
+  pass); registering an LEB's symbols at the relocation alone (MC's ELF writer takes only registered symbols: an LEB-only undefined
+  symbol is registered there as the safe case). Open: RVS90 (AArch64's GOT relaxation), RVS91 (the probe as an oracle-tier step).
+  The worktree's lld corpus came from `asm-rv-1207`'s extraction (`REPR_ASM_SRC`): the main checkout's `.tmp/asm/src` lacks
+  `lld/test/ELF` though its stamp is current.
+
+## 2026-12-07: RV7, the Linux layer's fixes of review 612 (branch `rv7-crt`, from `mac/asm-rv-1207` `7dd78c2e4`; proposals RVS86-RVS89)
+
+- **Why**: the Mac's review 612 (`/root/arbace-mac.git`, `queue:reports/612-review-rv64i-linux.md`, of `45646a0d9`) found three faults
+  in the Linux layer rv64i shares with a64i and x86i (`go/arbace/emu`, `go/arbace/crt`) and with ci (crt is its runtime): F1, a blocking
+  read or write of a pipe or stdin holds crt's scheduler's baton, so every other thread stops; F2, a signal sent to a thread blocked in
+  futex, nanosleep, clock_nanosleep or epoll_pwait waits for the wait's end, and Go's AllThreadsSyscall hangs; F3, fchmod, fchown,
+  fchdir, truncate, statfs, fstatfs and the timers missing (ENOSYS; empty CPU profiles). The user decided on 2026-12-07 each as 612
+  recommends: F1 (a) a helper goroutine and a Yield loop in crt's read and write of non-regular files; F2 (a) a crt Interrupt hook
+  called by rv64i's and a64i's kill, tkill and tgkill, the call returning EINTR or restarting per SA_RESTART as Linux does; F3 (a) the
+  calls in emu's shared table and crt; the lows fixed where small and clearly right. crt's change moves `gate_key` (accepted).
+- **What**: crt's `doRead`/`doWrite` of a description `mayBlock` says may block, with several threads, on a goroutine of its own per op,
+  ordered per host object, the thread waiting as the poller's waits do; a read's op kept for its restart. crt's `Sched.Interrupt` and
+  `Task.Intr`; `futexWait` EINTR (timed) or -ERESTARTSYS (untimed), `sleep` interrupted (nanosleep, clock_nanosleep with rem, pselect6:
+  EINTR). rv64i and a64i: `pend` (the target's wait interrupted), `restartable`/`restartCall` (pc back at the ecall or svc, the first
+  argument register restored, rt_sigreturn never restarted), `deliver` choosing restart or EINTR by SA_RESTART, `epollWait` EINTR, a
+  signal sent while a thread waited its turn delivered before its next instruction. crt's fchmod, fchown, fchdir, truncate, statfs,
+  fstatfs (`hostStatfs`); emu's table's 13 new rows (statfs to timer_delete, riscv64's and arm64's numbers; `bin/rv64i linux-check` holds
+  all 98 to musl 1.2.6's and Go's); emu's `Timers` (`go/arbace/emu/timers.ae`: setitimer, getitimer, timer_create with SIGEV_SIGNAL,
+  SIGEV_NONE and SIGEV_THREAD_ID, timer_settime with TIMER_ABSTIME, timer_gettime, timer_getoverrun, timer_delete), the CPU clocks
+  counting instructions at a nanosecond each (a choice), looked at every quantum. Lows: L1 SS_AUTODISARM (and SS_ONSTACK as mode 0),
+  L2 rv64i's doc, L3 eventfd's blocking read and EFD_SEMAPHORE fixed; L4 left (RVS86).
+- **Probes** (the review's were on the Mac; written again as Go programs): `test/asm/rv64i-go/` and `test/asm/a64i-go/` `pipewait` (F1),
+  `sigwait` and `allthreads` (F2), `fileops` and `cpuprof` (F3), their wants from their linux/amd64 runs (`bin/rv64i go-check
+  --native-only --record`). On the drivers of `7dd78c2e4` all five fail on rv64i and on a64i (pipewait and allthreads killed at the 40 s
+  timeout, sigwait late with no EINTR, fileops ENOSYS, cpuprof empty); after, all pass. Controls under injected faults that undo each fix
+  (`RV64I_LINUX_INJECT=syncio|nointr|nof3`, `A64I_INJECT=sys:y|sys:i|sys:3`): go-5 to go-9 and u612-go-1 to -5, all failing as they must.
+- **Alternatives considered**: F1 (b), the poller accepting crt's pipes (Go's netpoll only; stdin and musl's reads would still stall);
+  serialising every host op of the program on one helper (a blocked pipe read would then block stdout's writes: the per-object order
+  instead); an EINTR for the untimed futex wait too (simpler, but not Linux's SA_RESTART behaviour, which the user's decision names);
+  wall time for the CPU clocks (nondeterministic sample counts).
+- **Checks**: `bin/rv64i go-check` 15 of 15 and its 13 controls; `linux-check` (98 calls) and its 8 controls; `check`; `synth --run` (80
+  runs); `goroot-check --jobs 8` whole (1,144 of 1,179, the rest in their recorded classes); `bin/a64i go-check` 15 of 15 and 13 controls,
+  `check --essential` (113 of 113 both ways), `table-check`; `bin/repr-asm x86i-check` whole (46 of 46); ci's light path, `bin/ci check
+  --only test/c/essential-check.txt` (every program but `compcert/fft.c`, a timeout at a load of 118, passing alone after at a load of 50
+  as on the base) and `check --aot --only test/c/essential-aot.txt` (10 of 10). No gate build: ci's essential steps run on `tools/cirun`
+  and stage 0 alone. Records: `test/asm/rv64i-go-results-riscv64.edn` (`go-check --record-results`), `test/reap/matrix.edn` (`bin/reap
+  --record`), `test/crops/scores.edn` (`bin/crops-score --record`).
+
+## 2026-12-07: 613's fixes in riscv64's object assembler: the line table under relaxation, Zcd, EI_OSABI, CFA folding (branch `rv9-dwarf`, from `mac/asm-rv-1207` `7dd78c2e4`; RISC-V burst, proposals RVS94-RVS97)
+
+The Mac's review 613 (`queue:reports/613-review-rv-link-obj.md`) and the user's decisions of 2026-12-07 (F2 (a); the three mediums
+fixed with regression probes; the small lows fixed; L2 (a), asm-follow's). Sources: llvm-project 23.1.5 (`.tmp/llvm/` tarball,
+pinned): RISCVAsmBackend.cpp's relaxDwarfLineAddr and relaxDwarfCFA, MCAssembler.cpp, MCExpr.cpp's
+attemptToFoldSymbolOffsetDifference, MCObjectStreamer.cpp, MCStreamer.cpp's endSection, MCDwarf.cpp, MCELFStreamer.cpp,
+ELFObjectWriter.cpp, RISCVELFStreamer.cpp, RISCVAsmParser.cpp, RISCVMCTargetDesc.cpp, RISCVISAInfo.cpp; lld's Driver.cpp
+(inferMachineType) and Arch/RISCV.cpp. Oracle: the host's llvm-mc and ld.lld 23.1.7, by hand.
+
+- F2 (`arbace/asm/obj.ae` `emit-debug-line!`, RISC-V's `:line-relax`): relaxDwarfLineAddr's encoding (advance_line, fixed_advance_pc
+  over ADD16/SUB16, set_address over ADD64/SUB64 above 60,000, copy or end_sequence) when the difference does not fold while
+  relaxing; the end at endSection's label (subsection 0's end); a negative delta unsigned; RISC-V's line labels registered after the
+  mapping symbol and the operands' symbols, `.fill` without `$d` (found by the probes: the symbol tables differed). With asm-follow's
+  F1 (`4615066f3`) merged in a scratch worktree, the line probes linked by Arbace give ld.lld's rows; without it, zeros.
+- F5: `relaxed-diff?` (shared) decides before the final layout (`*final-layout*`): riscv64's `foldable?` stops at alignments, nops and
+  relaxable instructions; a `:cfa` fixup is never resolved. F3: `reset-to-arch` applies RISCVISAInfo's and setFeatureBits' C rules.
+  F4: ELFOSABI_GNU after an IFUNC `.type` or a SHF_GNU_RETAIN section (generic), the linker's first non-NONE input's without `-m`
+  (one line of `arbace/asm/link.ae`, asm-follow's file: told in the report). L1: copySTI's count replayed. L7: lld's vendor errors.
+- Not fixed: L3-L6 (the shared linker, every arch's `.symtab`; RVS95); L2 (a) asm-follow's class.
+- Checks: riscv64 object-verdict whole 15,739 of 15,754 applicable, encode-check, relax-check, lld-check 951 of 951, `bin/rv64i check`,
+  all holding with their controls failing; amd64's and arm64's object checks re-recorded unchanged. The oracle probe
+  `test/asm/obj-613/oracle.bash`: 51 comparisons `same`, "obj-613: ok"; on `7dd78c2e4` 41 differ (its control). L1 by hand: 77 of 77 R_RISCV_ALIGN
+  decisions equal to MC's.
+- Considered: building F2 behind an `:unsupported` refusal (the review's (b), not chosen by the user); the end label at the section's
+  last byte (MC's TODO puts it at subsection 0's end; probe dl4/dl5 confirm MC's); applying the C rules once at the end (the old XLEN
+  matters: probe z8 on riscv64). Proposals RVS94 (the streamer order for arm64), RVS95 (L3-L6), RVS96 (RISCVISAInfo's strings),
+  RVS97 (own MC-form tests so a non-oracle check sees these fixes).
+## 2026-12-07: RV7, the torture packs (RVS12 (a); branch rv7-torture)
+
+gcc's torture programs as riscv64 assembly for rv64i (doc/asm/RISCV64-SURVEY.md, "As built: RV7, the torture packs"), from
+`mac/asm-rv-1207` df0101ed3, with `mac/rv7-core` 2acfed5e0 merged for the run level.
+- **Sources** (pinned, nothing fetched): the C crop's `:torture-execute` (gcc 9.1.0's gcc.c-torture/execute, ieee/ and builtins/ from
+  modernc.org/ccorpus2 v1.6.0 in TamaGo's go's module cache, ziphash against `test/c/corpora.edn`), musl 1.2.6's tarball (`:musl-1.2.6`),
+  llvm-project 23.1.5's `compiler-rt/lib/builtins` (`test/asm/corpora.edn`'s `:llvmorg-23.1.5`, from the main checkout's
+  `.tmp/llvm/`). Compilers (the host's, by hand, the oracle tier's): clang 23.1.7 (`/usr/bin/clang-23`, `--target=riscv64-linux-musl`) and
+  riscv-none-elf-gcc 16.2.0 (`-march=rv64gc -mabi=lp64d`), both against musl's riscv64 headers (a riscv64 sysroot in `bin/rv64i-torture`: the
+  tarball's include/, arch/generic/bits, arch/riscv64/bits and the three generated headers by musl's Makefile rules).
+- **Built**: `bin/rv64i-torture make` (musl by its own Makefile through a wrapper compiler that writes assembly, so its file choices and flags
+  are musl's; the torture programs at -O0 and -O2; compiler-rt's list for riscv64), eight deterministic tar.xz packs with pins and manifests
+  (2.3 MB and 1.1 MB), `check` (assemble every unit by RV5, link every program with the objects it needs from musl and compiler-rt by RV6's
+  linker, an archive's rule done on symbols since the linker takes no `.a`), `run` (each ELF on rv64i, exit 0 the verdict), `controls`
+  (eight), judges in `arbace.asm.riscv64.torture{,-run}`. Results: 9,524 of 9,524 units assembled, 6,278 of 6,332 programs linked (the 54 are
+  undefined symbols of the corpus or the producer, none a gap), 6,183 of those 6,278 exit 0 on rv64i; the 95 others classed by symptom.
+- **Gaps found in Arbace's assembler and closed** (`arbace/asm/riscv64/obj.ae`): the FP registers' ABI names in `.cfi_offset` (clang),
+  gcc 16's `.base64` directive. **Left**: clang's `.addrsig` (the clang packs are made with `-fno-addrsig`; RVS63). One reproducer for rv64i's
+  owners: `malloc(24); free(p)` faults on musl's mallocng (exit 139).
+- **Decisions of mine, as proposals RVS62-RVS65** (not decided): the packs' shape, the producers' flags, the two shared-file changes with
+  compiler-rt for the support library, the check's 33 minutes and the licenses (an entry in LICENSE.md; the torture-derived assembly is GPL
+  as the IR in test/llvm/ir/tx.tar.xz already is).
+- **Alternatives considered**: one archive per producer; committing the `.s` files (about 40 MB); libgcc's soft-fp from the gcc tarball for
+  the binary128 routines (GPL, a fourth pack) against compiler-rt's (Apache-2.0, the same names); compiling with Arbace's `.S` preprocessing
+  against the compiler's `-E` (the object assembler reads no macros); clang default flags against `-fno-addrsig`; every producer at -O0, -O1,
+  -O2, -O3, -Os (the C crop's pair kept).
+- Keys: `bin/lib/rv64i-torture/*` in `arbace_crop_paths` (RVS20 (a)); `bin/lib/version.bash` itself is edited once. Nothing run
+  under the gate; peak memory under 2 GiB.
+
+## 2026-12-07: rv64i's eval route over relaxed links (queue 614, VM; branch 614-rv64i-eval-relaxed, from mac/asm-rv-1207 9870988ea; RVS48 (b), RVS80 (a), proposals RVS82-RVS84)
+
+Done (survey: doc/asm/RISCV64-SURVEY.md, "As built: RVS80, the eval route over relaxed links"), the user's RVS48 (b) of 2026-12-07:
+the eval route (rv7-core's `arbace/asm/riscv64/eval.ae`) linked only unrelaxed; now its layout follows RV6's relaxation pass, the
+same deletions and the same final addresses, so eval and AOT agree on relaxed links.
+- The narrowest interface, chosen over a second relaxation in the eval: `arbace.asm.riscv64.link/link` hands its pass's result to the
+  layout (`:relax`: each relaxed section's relocations, cumulative deletions and new types) and takes relaxCall's link register from
+  the caller (`:call-rd`, the jalr's rd, which the eval's zero placeholder does not hold). The eval's object under `+relax` keeps
+  RV5's instruction fixups as relocations on its placeholders (no bits made, AR5's rule), so the pass sees AOT's relocations; its
+  layout places each instruction and local symbol by the deletions before it (lld's anchors) and rewrites what the pass rewrote (a
+  call's jal or c.j, the removed lui and jalr dropped, a %lo rebased on x0 or gp). Considered: relaxing the eval's placeholder layout
+  itself (rv9-row's estimate, a second relaxCall/relaxHi20Lo12 to keep in step), and reading the relaxed AOT executable back (the
+  eval would then depend on AOT's bytes).
+- Sources: RV6's own `relax-pass` (lld 23.1.5's `lld/ELF/Arch/RISCV.cpp` as ported: relax, relaxCall, relaxHi20Lo12,
+  initSymbolAnchors), RV5's emit-one! (MCObjectStreamer::emitInstToData's newFragment after a linker-relaxable instruction). ld.lld
+  23.1.7 and llvm-objdump 23 run by hand once, for F1 below.
+- Checks: `bin/rv64i check --relax` 36 of 36 on both routes, forms whole (8,771), controls.txt's 21 and controls-relax.txt's r1-r3
+  failing (r1, r2: the eval laid out blind to the relaxation against the relaxed executable; r3: its run against AOT's); `--no-relax`
+  36 of 36 (8,775 forms); the default route unchanged (its forms byte for byte the base's). `bin/rv64i synth DIR --run`: rv9-row's
+  relaxation differential taken (`synth_check.ae`'s `build-relaxed` as is) with the eval of both links, 120 runs on six routes, none
+  failing, every eval's forms whole, the new control `relax-blind` failing. `bin/rv64i-torture eval` (main/rv7-torture 54c480693
+  merged for its packs; survey and journal conflicts kept both sides, `bin/lib/version.bash` both lines): the committed sample of
+  126 programs, both links, the forms whole but crt1's gp pair (F1), the eval's runs the AOT's, relaxed and unrelaxed AOT exits alike,
+  the control `relax-blind` failing; by hand a disjoint sample of 618 (every 10th passing program from the 6th), the same.
+- Found: F1, RV6's `undef-weak?` resolves a PC-relative reference to a weak undefined symbol the linker defines (crt1's
+  `__global_pointer$`) to 0 where ld.lld defines it (.sdata + 0x800; RVS83); F2, the torture packs' AOT path assembles without
+  `+relax`, so its relaxed link relaxes nothing (RVS82). Open: RVS82-RVS84; the merge of rv7-triage (its `code-as-data` goes in
+  `build-one`; `known-relax.edn` and `known-no-relax.edn` recorded again with its new programs).
+## 2026-12-07: RV7, the torture triage (branch rv7-triage)
+
+The 95 failing runs of RV7's torture packs triaged (doc/asm/RISCV64-SURVEY.md, "As built: RV7, the torture triage"), from
+`mac/asm-rv-1207` 9870988ea with `mac/rv7-torture` 54c480693 merged (its JOURNAL and survey conflicts both sides kept, version.bash as
+the RISC-V line resolved it).
+- **The fault** was Arbace's riscv64 object assembler, not rv64i: a fixup through a weak alias (`.weak a; a = b`) was resolved to b, so
+  musl 1.2.6's `src/malloc/lite_malloc.c` (`weak_alias(__simple_malloc, __libc_malloc_impl)`) kept its bump allocator beside mallocng's
+  `free`, which crashed in `get_meta` (the packs' reproducer `malloc(24); free(p)`, exit 139). Found with `RV64I_STRACE`, the ELF's symbols
+  and the object's relocations. Fixed by llvm-mc's rule (llvm-project 23.1.5, `llvm/lib/MC/MCExpr.cpp`, `canExpand`: a variable whose value
+  is in a section is kept outside a set), `arbace.asm.riscv64.obj/keep-var?`, also the eval's; probes byte for byte llvm-mc 23.1.7's.
+  Regression program `test/asm/rv64i/weak-alias.s`. 26 runs fixed: 6,209 of 6,278 exit 0 (6,183 before). The amd64 and arm64 object
+  assemblers have the same fault (RVS98, not changed).
+- **The rest** (69): classed by reason in `test/asm/rv64i/torture-run-triage.edn` and seven new `:by-design` classes (dg-options not applied,
+  .x flags not applied, GCC-only behaviour, gcc 9.1's expectations, musl's vsprintf over the test's vsnprintf, a producer's use of undefined
+  behaviour, the exec stack of nested functions, frame pointers); none is rv64i's. Evidence: `bin/rv64i-torture native --record`
+  (`test/asm/rv64i/torture-native-results.edn`: the same programs by the host's clang 23.1.7 and gcc 15.2.0 for x86-64, static musl 1.2.6,
+  52 of 63 failing natively with rv64i's status; the 11 others read in their assembly). The one timeout is a real hang (clang -O2's
+  930529-1 without -fwrapv), natively too. A call trace for such work: `RV64I_CALLTRACE`.
+- **Review 611's lows** (queue `reports/611-review-rv64i-fp.md`): the eval route now lowers code as data (`(.word W)`, `(.half H)`) by
+  decoding it, as AOT runs it (the coordinator's first option); `fp-rm-static-legal.s` and controls c22-c24 (a new kind, `eval-verdict`)
+  show the reserved rounding mode's SIGILL on both routes; fpexec.ae's wording; the moves' vectors noted.
+- **Alternatives considered**: marking `.word` programs AOT-only (the coordinator's second option: it would leave the eval blind to code
+  as data); fixing the alias rule in the shared `arbace.asm.obj` for every ELF arch (left to the asm crop's owner, RVS98); applying the
+  tests' dg-options in the packs now (a re-make of the packs: RVS100); an exec stack (RVS99); a computed `:native-same` class (RVS101).
+- Checks: `bin/rv64i check` 38 of 38 with 24 controls, `synth --run`, `fp-check`, `go-check`, the riscv64 object verdict (15,739 of 15,762
+  applicable, unchanged) and lld-check (951 of 951), the packs' `check --record` and `run --record`. Light lane, no gate. A mistake of
+  mine: `bin/rv64i-torture` was edited while its 35-minute `check --record` ran; bash read the grown file after the run's last command and
+  stopped on a syntax error, after the record was written (the run level then found every recorded ELF's digest, 6,278 of 6,278).
+
+## 2026-12-07: RV7, the torture triage, second part (branch rv7-triage)
+
+After the entry above, by the coordinator's messages (the user's "fix both" for the last two):
+- **The guest's /tmp confined** (the Mac's review 615: the torture runs' tmpnam and tmpfile files were in the host's /tmp, which the
+  coordinator emptied of them): `RV64I_TMPDIR` and `emu.MapTmp` (go/arbace/emu/riscv64.ae), rv64i's `mapTmp` putting a mapped name below
+  the stack pointer for the call alone; set by bin/rv64i, check.bash (a directory a run) and bin/rv64i-torture run (a directory a
+  program); `test/asm/rv64i/linux-tmp.s` with its confinement check and control c25. Kept in emu and rv64i: crt untouched (the rv7-crt
+  line changes crt's read and write paths). Alternative considered: a hook in crt's `resolve` (smaller, but crt is in gate_key).
+- **`mac/614-rv64i-eval-relaxed` 28530bbfa merged** (the eval route over relaxed links), code as data put in its `build-one`.
+- **Report 614's F1 (the Mac's RVS83 (a))**: `arbace.asm.riscv64.link`'s `undef-weak?` false for a linker-defined name, so crt1's gp is
+  `.sdata + 0x800` (ld.lld's), not 0; `test/asm/rv64i/gp-init.s`. The torture eval sample is whole without its gp exception.
+- **Report 614's F2 (the Mac's RVS82 (a))**: the packs assembled with `+relax`. It exposed one linker gap: a mergeable section with
+  relocations (clang -O2's pr70460, label differences in `.rodata.cst8`), linked now as a regular section for riscv64 as lld does
+  (llvm-project 23.1.5, `lld/ELF/InputFiles.cpp`, initializeSections: "We simply handle mergeable sections with relocations as
+  non-mergeable"); `test/asm/rv64i/merge-relocs.s`. After both, the AOT record re-recorded (every ELF's digest new) and the run record
+  held unchanged: 6,209 of 6,278, the same 69 failures. A relaxed/--no-relax sample (298 programs): the same statuses, every relaxed ELF
+  smaller, `test/asm/rv64i/torture-relax-sample.edn`.
+- My proposals renumbered RVS98-RVS101 (the Mac's report 614 took RVS82-RVS84); RVS98 now also covers the mergeable-section rule for
+  amd64 and arm64.
+
+## 2026-12-07: RVS63 (b), clang's `.addrsig` in the assembler and the clang packs with clang's default flags (queue 615, branch 615-asm-addrsig)
+
+From `mac/asm-rv-1207` 9870988ea with `mac/rv7-torture` 54c480693 merged (b24bccd12; the survey's and the journal's RV7 torture sections
+put before RV8's and RV9's, their proposals' order, RVS62-RVS65 before RVS66; `bin/lib/version.bash`'s crop paths both sides). Survey:
+doc/asm/RISCV64-SURVEY.md, "As built: RVS63, clang's `.addrsig`". Sources: llvm-project 23.1.5 (the tarball pinned by
+`test/asm/corpora.edn`), llvm/lib/MC/MCParser/AsmParser.cpp, MCObjectStreamer.cpp, ELFObjectWriter.cpp, BinaryFormat/ELF.h, and
+lld/ELF/InputFiles.cpp; Apache-2.0 WITH LLVM-exception, no code copied.
+- **Merge fix**: rv7-torture added `'bin/lib/rv64i-torture/*'` to `arbace_crop_paths` but not to `test/gate/audit.ae`'s crop rules, so
+  `test/gate/gate-key-crops-test.bash` failed (on rv7-torture alone too); the rule added (dde89139f), the test passes.
+- **The assembler** (`arbace/asm/obj.ae`, `arbace/asm/elf.ae`): `.addrsig` and `.addrsig_sym` as MC's, for every ELF arch (MC's are
+  target-independent); `.llvm_addrsig` (SHT_LLVM_ADDRSIG, SHF_EXCLUDE) before `.symtab` in the table, after the relocations in the file, the
+  symbols' indexes as ULEB128, a `.L` symbol in a section as its section's symbol, every listed symbol in `.symtab`. Mach-O and COFF
+  (x86-objs) refuse them as before. `arbace.asm.arm64.objcheck`'s view had SHT_LLVM_ADDRSIG's number wrong (0x6fffff4c for ELF.h's
+  0x6fff4c03): fixed. The linker already drops SHF_EXCLUDE sections as lld does without `-r` (probe: the same ELF with and without
+  `.addrsig`, Arbace's and ld.lld 23.1.7's).
+- **Checks**: probes byte for byte against the VM's llvm-mc 23.1.7 (hand oracle): MC/ELF/addrsig.s for riscv64, riscv32, x86-64 and
+  AArch64 and eight riscv files (groups, two-byte indexes, duplicates, `.L` symbols, no `.addrsig`, an empty table). No corpus file has
+  `.addrsig`, so the object verdicts do not move: riscv64 15,739 of 15,762 before and after (rows identical, `--record` leaves the
+  record), amd64 1,224 of 1,243, arm64 2,890 of 2,890; amd64's object-check musl 32/32, synthetic 8/8, mc-x86-obj 49/49; arm64's
+  object-check 13 + 3 by round trip, mc-aarch64-obj 110/110.
+- **The packs**: the VM's clang-23 is the packs' Alpine clang 23.1.7; with the committed flags it made the four clang packs with the
+  committed SHA-256s, so they were made again on the VM without `-fno-addrsig` (`bin/rv64i-torture make clang23`, one job, 10.5 minutes
+  under load). The new members differ by added `.addrsig` and `.addrsig_sym` lines alone. `make`'s failure reasons now drop the corpus's
+  directory before the 200-character cut (they depended on the module cache's path). `verify` passes; `check --record` 9,524 of 9,524
+  units, 6,278 of 6,332 programs, controls failing, the AOT record's 3,070 clang23 digests rewritten (the merge's: rv9-mech's CIE data
+  alignment factor -8 for -4, shown at 54c480693 and at the merge with the old packs; the old and new packs link to the same bytes);
+  `run --record` 6,183 of 6,278, the record unchanged.
+- Alternatives considered: the directives in riscv64's own hook (MC's are target-independent; amd64's and arm64's corpora have none, so
+  sharing moves nothing); ignoring them with no table (the object would not be llvm-mc's); Mach-O's and COFF's addrsig (no test needs
+  them); leaving the packs to the host (the digests showed the VM's clang equal); gcc16's manifests made again for the reason fix (not
+  this task's producer; only their reasons' length would change).
+## 2026-12-07: rv64i's records on an arm64 host (queue 610, branch 610-rv64i-arm64 from mac/asm-rv-1207 45646a0d9)
+
+Every check of rv64i at 45646a0d9 run on the arm64 VM (Alpine aarch64; TamaGo's go1.27.1 at `/root/tamago-go`, its src/ and test/
+at the pins of seed/goroot.sha256 and seed/goroot-test.sha256; stage 0 of seed 3c48859d as the tools' host), none with `--record`, to
+learn whether rv64i's verdicts and records (all made on the amd64 host) depend on the host. They do not: `bin/rv64i check` 36 of 36,
+the 21 controls, the 204 executed instructions of known.edn; `synth` the 19 digests of synth-digests.edn, 40 runs; `fp-check` the
+122,016 vectors of results.edn; `linux-check`; `decode-check` 77,191 words, 0 differ; `goroot-check` (3 jobs, about a minute) 1,144 of
+1,179 pass with the record's class on every row (nosplit.go's detail "(differs)" where the record has "(skip)": its amd64 reference
+timed out on the host, cannot run here); `go-check` rv64i's side 10 of 10 and `--tools` 42 of 42 byte for byte the wants, the
+riscv64 tools' digests the pinned ones. Three faults of the harness, none of rv64i's or emu's:
+- `bin/lib/rv64i/go-check.bash` built and ran the native side as linux/amd64 executables on any host (on arm64 every native run
+  "Exec format error", the check failing while rv64i's side was as wanted). Fixed as a64i's go-check does for its own host: the native
+  side only on an amd64 host; elsewhere rv64i's side alone against the amd64-recorded wants, `--record` and `--native-only` refused.
+- `test/asm/rv64i-goroot/one.bash`'s runindir `go build` stamped the checkout's commit (`vcs.revision`, `vcs.time`, `vcs.modified`)
+  into the six runindir programs, their module copy being inside the checkout's git tree: `built.sha256` (recorded before c69939a10)
+  failed `--build-only --verify` at 45646a0d9 on exactly those six lines, as it would on amd64 at any later commit (RV8's check with a
+  copy of the checkout at another path kept the commit). Fixed by `-buildvcs=false` (cmd/internal/testdir builds in a temporary
+  directory, in no repository); the 1,168 other digests were already the VM's. The six lines need `bin/rv64i goroot-check --build-only
+  --record` on the main host (one.bash's change also moves the built programs' key); the VM's digests are the expected ones.
+- one.bash took the amd64 run, which cannot execute off amd64 (status 126), as the reference of a run meeting no standard: now no
+  reference there (`differs`, "no amd64 reference on this host"), and test/asm/rv64i-goroot/check.bash refuses a whole run's `--record`
+  off an amd64 host. Considered: building the reference for the host's own architecture (rejected: its output may be arch-dependent,
+  and the record's `:gc-amd64` rows are amd64's).
+Checks on the branch (arm64): `go-check` 10 of 10, `--tools` 3 of 3 (42 runs), `goroot-check` ok with the same numbers; three tests in
+the queue report (each fails at 45646a0d9 and passes on the branch). Survey: doc/asm/RISCV64-SURVEY.md, "On the arm64 host".
+
+## 2026-12-07: the RISC-V line takes rv7-triage, 615-asm-addrsig and 610-rv64i-arm64 (branch asm-rv-1207, from c385fce52)
+
+Merged in that order: `mac/rv7-triage` 5e64e31fe (fcf7ac540), `mac/615-asm-addrsig` 6b49cf19c (49b62ca61), `mac/610-rv64i-arm64`
+df70b92df (0ed0f48d2). Code conflicts resolved by both sides: emu.ae keeps timers.go with TmpPathArgs in the init order; rv64i's
+cpu.ae runs the nof3 control before the /tmp mapping; synth.bash keeps the line's rows record and the triage's eval-relax and
+eval-norelax routes; obj.ae's context holds 613's :gnu-abi and 615's :addrsig; version.bash and audit.ae the line's (both name
+bin/lib/rv64i-torture/); go-check.bash the line's --record-results with 610's amd64-only native side; one.bash one -buildvcs=false (the
+line's, RV9), built.sha256's six runindir digests already those report 610 lists. One fault the merge made, fixed (2238ec8e1):
+test/asm/rv64i/judge.ae held --relax's and --no-relax's runs to the default mode's routes record and would have written them over
+it; the record is now the default mode's alone. Docs: each parent's lines kept in order, but 615's own merge (b24bccd12) had put
+rv7-torture's survey section and journal entry before RV8's where the line has them after RV9's: that block keeps the line's place,
+615's own text (6b49cf19c's) appended. Records re-recorded by their checks, none by hand: test/asm/rv64i-results-riscv64.edn (the
+triage's five programs, 41), test/asm/rv64i-synth-results-riscv64.edn (120 runs, the two eval routes), the torture AOT record
+(6,278 of 6,332 linked; gcc16's rows the triage's, clang23's from 615's packs), test/reap/matrix.edn and test/crops/scores.edn; the
+torture run record held unchanged (6,209 of 6,278, the 69 others in the triage's classes). Checks, controls failing as they must:
+repr-asm riscv64 encode-check, relax-check, object-verdict 15,739 of 15,754, lld-check 951 of 951; amd64's object-verdict and
+object-check musl and synthetic, arm64's object-check, mc-aarch64-obj and object-verdict, their records unmoved; bin/rv64i check
+(plain, --relax, --no-relax), synth --run, fp-check, linux-check, go-check and --tools, goroot-check --build-only --verify (1,174
+digests) and --jobs 8 (1,144 of 1,179); bin/rv64i-torture verify, check, run, controls; bin/a64i check --essential; reap, crops-score
+--judge --strict, records-check, the crops and gate-key tests, check-makefile. asm-riscv64: completeness 98.68% to 98.71% (meant
+99.43% to 99.50%), maturity and independence 100%. A host restart at 15:32 UTC cut the first synth run; it was run again.
+
+## 2026-12-07: the plan to 100% for asm-riscv64, RVS102-RVS111 decided as recommended (branch rv100-plan-1207, from mac/asm-rv-1207 daefce80e)
+
+The user's goal of the day: `asm-riscv64` at 100% completeness in `bin/crops-score` (98.71% at `daefce80e`, 99.50% without by
+design). The plan was written read-only, with nothing built, as doc/asm/RISCV64-SURVEY.md's "Plan to 100% completeness (2026-12-07)".
+Each non-passing class has a recommendation (build, `:na` by a keyed rule, or by design), its precedent among the other crops and
+an estimate. Sources read:
+- `test/crops/score.ae` (`cases`, `cell-score`, `completeness`), `test/reap/main.ae`, `test/reap/cells.edn`, `test/reap/matrix.edn`;
+- the class files `test/asm/divergences*.edn`, `test/asm/rv64i/torture-*.edn`, `test/c/divergences*.edn`, `test/c/ref-gcc15.edn`,
+  `test/c/selfref.ae`, `bin/lib/ci/check`;
+- doc/CROPS-SCORE.md's decisions of 2026-11-10 and 2026-11-22, doc/asm/ARM64-SURVEY.md's AR24 and ARS94/ARS95;
+- from the pinned llvm-project 23.1.5 tarball, the headers of `llvm/test/MC/RISCV/Relocations/mc-dump.s` (`REQUIRES: asserts`) and
+  `rv32c-fuzzed-invalid.s`;
+- the clang23 -O0 pack's `930702-1.s`.
+
+Findings:
+- **crops.score leaves `:budget` out of completeness.** Its `cases` sums pass, design, deferred and pending alone, so rv64i's 11
+  `:speed` and WebAssembly's 3 do not move the score. bin/reap printed them "in the denominator".
+- **arm64's eval cell never counted a64i's goroot check.** The check is recorded at AR24 (1,141 of 1,178: 5 `:not-arm64`, 19
+  `:one-process`, 13 `:speed`), but only `bin/a64i check`'s record is a source. RISC-V's row counts rv64i's, so the two rows are
+  inconsistent.
+- **`930702-1`'s two `:undefined-support` rows are an assembler fault.** The function `fp` is read as the register s0 in `call fp`
+  and `%hi(fp)`; gcc 15.2 builds and passes the program.
+- **The other row mismatches:** arm64's reject level is beside, amd64's object verdict is beside, and RISC-V's print cell counts
+  the decoder where arm64 and amd64 count the forms' print.
+
+Projection: 99.80% after the builds, 100.00% with the `:na` rules R1-R5. The rules cover 117 cases, each keyed on a record or on
+the test itself: the RUN lines, `//go:build`, `dg-skip-if`, `REQUIRES:`, `ref-gcc15.edn`'s `:no-build`, the native records,
+`selfref-out.edn`. They are checked by `crops.edn`'s `:na-rules`, with negative controls that must fail.
+
+The user's decisions, all as recommended: RVS102 (a) (count the goroot check in both rows, arm64's with the process work), RVS103-RVS106
+(a) (the five `:na` rules), RVS107 (a) (the print level, decode rows passing by its verdict), RVS108 (a) (trampolines, RVS99 (b)),
+RVS109 (a) (the `fp` fault, `:unanchored-fuzz`, `:same-bits`), RVS110 (a), RVS111 (a). Alternatives offered and not taken:
+- for the goroot check, RISC-V's made beside, as arm64's is by omission;
+- `:mc-dump` built by porting MCFragment's debug dump;
+- R3's programs dropped from the program list, as C's check does;
+- R4 as passes by the native verdict (RVS101 (b)'s form), or kept by design (99.97);
+- the print classes as `:na` with the print level counted, or `decode-check enc` beside;
+- RVS99 (a) kept;
+- `crops.score` counting `:budget` for every crop (a separate question).
+
+Built on the branch (RVS110 (a)): `test/reap/main.ae`'s docstring and its cell text now say that a `:budget` case is outside
+completeness's denominator, as `crops.score` computes it, and doc/CROPS-SCORE.md's definition says the same. `bin/reap`: 60 of 60
+cells, 0 problems, the matrix unchanged. `bin/crops-score --judge --strict`: 0 problems, the scores unchanged (riscv64 assembly
+98.7 / 99.5 / 100.0 / 100.0).
+
+The work is split four ways:
+- the torture agent: R3-R5, `:frame-pointer`, `:exec-stack` and the `fp` fault;
+- the read/print agent: R1, `:mc-dump`, `:same-bits`, `:unanchored-fuzz` and the vendor lines;
+- the exec agent: `:one-process`, `:speed`, `:not-riscv64` and arm64's goroot source;
+- a new agent: RVS107's print level.
+
+The other row mismatches stay open.
+
+## 2026-12-07: RV9+, the read and print deferred (branch rv100-readprint, from mac/asm-rv-1207 daefce80e)
+
+The user's goal, asm-riscv64 at 100% completeness, the read and print cells' deferred classes. Built (doc/asm/RISCV64-SURVEY.md, "As
+built: RV9+, the read and print deferred"): RISCVMnemonicSpellCheck's suggestions (LLVM 23.1.5's AsmMatcherEmitter and
+StringRef::edit_distance, studied in llvm-project-23.1.5.src/llvm/utils/TableGen/AsmMatcherEmitter.cpp, llvm/lib/Support/StringRef.cpp),
+validateInstruction's RVV overlap rules over the table's new `:vconstraint`/`:vm-constraint` (RISCVInstrFormats.td's VS1VS2Constraint
+and VMConstraint; lib/Target/RISCV/AsmParser/RISCVAsmParser.cpp), the Y base and checkDependency (lib/TargetParser/RISCVISAInfo.cpp),
+MCAsmParser's "unknown token in expression" for `.insn`'s raw form and a jump's `%`, FileCheck's order rule for unanchored error lines
+(RVS109 (a): rv32c-fuzzed-invalid), the decode check's `:assembler` runs judged by the object verdict's assembler and view (all 42,
+the 14 vendor lines of RVS111 (a) among them), the `.option` state at an encoding's line (`:option-state` 21), and `:same-bits` 24 held
+to the file's own disassembly text (RVS109 (a)). Not applicable by the user's decisions of this date: `:unchecked-prefix` 4 and
+`:no-text` 1 (RVS103 (a), R1), `:mc-dump` 15 keyed on `REQUIRES: asserts` (RVS104 (a), R2), the rules in test/crops/crops.edn's
+`:na-rules` and checked by crops.score. Considered and left: passing the stale fuzz texts by any rule of Arbace's own (FileCheck's own
+search is what LLVM's run relies on, so the stream it searches was built instead); `:unchecked-prefix` as a pass (no run reads it).
+Proposals RVS122 (judging the 493 unjudged text lines of error-only prefixes), RVS123 (`:no-text`'s last case). Records re-recorded by
+their checks: encode, decode, test/reap/matrix.edn, test/crops/scores.edn; the table regenerated by `table gen`. asm-riscv64's
+completeness 98.71% to 98.91% (meant 99.50% to 99.63%); maturity and independence 100%. The print level's `:fixup`, `:insn` and
+`:reloc-text` are left to RVS107's agent.
+
+## 2026-12-07: RV9+, the print level from the forms, RVS107 (a) (branch rv100-print, from mac/asm-rv-1207 6e06df77f; bc5f795f3 merged)
+
+What was built: `arbace.asm.riscv64.print-check`, with `bin/repr-asm --arch riscv64 print-check [--record]`. Its cases are
+decode-check enc's, MC/RISCV's stated encodings (id `LINE/RUN`). For each case:
+1. the run's CHECK text is read into forms;
+2. the forms are printed back under the run's options and held to the text;
+3. the printed line is read again and assembled by Arbace's encoder under the `.option` state at that line;
+4. the result is held to the stated bytes, a fixup byte known only in its set bits.
+
+Parts of a line (`-SAME` pieces, `.insn` forms) are judged through the statement paired by place. A run with no text but a
+fixup line is judged by the fixup's value. With that, a fixup's spelling, a `%qc.access` specifier and a `.insn` form pass only
+as the source states them.
+
+The printer gained register options (`*reg-names*`: -M numeric, emit-x8-as-fp) and prints `.insn 0xN, V`.
+
+The encoder gaps the level found were filled from LLVM 23.1.5's RISCV sources (llvm-project-23.1.5.src.tar.xz,
+`llvm/lib/Target/RISCV`: RISCVInstrInfoXqci.td, RISCVInstrInfoC.td, AsmParser/RISCVAsmParser.cpp,
+MCTargetDesc/RISCVMCCodeEmitter.cpp, RISCVAsmBackend.cpp, RISCVELFObjectWriter.cpp; Apache-2.0 WITH LLVM-exception, already in
+LICENSE.md):
+- PseudoQCAccess* and its R_RISCV_QC_ACCESS_16/32 in the object;
+- Xqci's six `.insn` formats;
+- CVrr's complex operand;
+- parseXSfmmVType and parseSMTVType;
+- TH_L*D's overlap check on the table's operand names;
+- a compress pattern's tied input.
+
+Records:
+- decode-check enc's record now names its unmet cases by class.
+- test/reap/main.ae gained `:own-elsewhere-cases`, CR1 (a)'s rule by case: a case of a class marked `:elsewhere` (`:fixup`,
+  `:insn`, `:reloc-text`) passes where the print level's record states the file's same count and leaves the id unmet.
+- crops.score gained a self-test with five controls.
+
+The print cell counts both sources:
+- the print level, as arm64's and amd64's print cells count theirs;
+- decode-check enc, which RVS107 (a) keeps counted, with the 233 cases passing by CR1.
+
+Alternatives considered: the decoder beside, as amd64's `rt` is (RVS107 (c), not chosen), and the print level beside alone
+(the decision's word, put to the user as RVS126).
+
+The `mac/asm-rv-1207` merge (`bc5f795f3`, with rv100-readprint) came before the records were rewritten.
+
+Proof:
+- print level 10,519 of 10,520, the last case rv32p-valid:376 `:no-text`, `:na` under R1;
+- decode enc 10,286 of 10,520, its 233 `:elsewhere` cases all met at the print level;
+- eight negative controls, each failing as it must: tampered printed lines (`%hi` to `%lo`, a fixup statement, a `.insn`
+  register, a `%qc.access` line), a tampered CHECK text, two crossed byte references and a crossed text;
+- encode-check 5,103/5,103 and reject 3,740/3,744 hold; lld-check's record holds;
+- object-verdict re-recorded: 15,957 of 15,957 applicable, 218 lines newly assembled;
+- `bin/reap --record`, then `bin/crops-score --record` and `--judge --strict` with 0 problems, then `--self-test` passing.
+
+asm-riscv64: print cell 100%, completeness 98.91% to 99.43% (meant 99.63%); maturity and independence 100%.
+
+Proposals: RVS126 (the print level counted or beside), RVS127 (case ids for amd64's and arm64's print levels), RVS128 (the
+level in the gate's `:full` tier), RVS129 (keep the encoder's vendor fills on this branch). Survey: doc/asm/RISCV64-SURVEY.md,
+"As built: RV9+, the print level".
+
+## 2026-12-07: RVS122 (a), the error tests' text lines judged (branch rv100-readprint, from mac/asm-rv-1207 bc5f795f3)
+
+The user's decisions RVS122 (a) and RVS123 (a). encheck judges every CHECK line of an error-only prefix by FileCheck's reading
+(order, -NEXT, -SAME, -EMPTY, line anchors) of the run's stream as llvm-mc writes it: -target-abi's lines and fatal errors
+(computeTargetABI, llvm-project 23.1.5 lib/Target/RISCV/MCTargetDesc/RISCVBaseInfo.cpp, ported as enc/target-abi-messages), each
+diagnostic with its notes and warnings, the statement echoed, a caret. 718 new lines, all pass: reject 3,740 to 4,458 of 4,462. The
+encoder's fixes the lines asked for: `.option`'s unknown-option warning, parseVScaleReg's "expected '.scale' suffix" for `v0.t`, and
+the matcher's user classes ordered by record name (AsmMatcherEmitter's ClassInfo::operator< compares ValueName, the record's name,
+not Name; llvm/utils/TableGen/AsmMatcherEmitter.cpp), which puts `li`'s ADDI alias before PseudoLI as LLVM's table has it and gives
+LLVM's order of near-miss notes; no other mnemonic's order moved. Considered: judging the text lines unanchored without -NEXT (the
+trial of RV9+): it passes lines LLVM's FileCheck could fail, so the order rules were built. Three new negative controls (note order,
+echo order, a fatal line). rv32p-valid:376 `:na` (RVS123 (a)). encode record, test/reap/matrix.edn and test/crops/scores.edn
+re-recorded by their scripts; decode, relax, lld, rv64i and object checks unchanged. asm-riscv64: read 18,626 / 0 / 0, completeness
+98.91% (meant 99.63%).
+
+## 2026-12-07: RVS126-RVS129 decided; RVS127, case ids in amd64's and arm64's print records; RVS128, print-check in the `:full` tier (branch rv100-print, from mac/asm-rv-1207 e7c185e51)
+
+The user decided all four of RV9+'s proposals as recommended (relayed by the coordinator, 2026-12-07):
+- RVS126 (a): the print level stays counted, as built;
+- RVS127: add case ids to amd64's and arm64's print records;
+- RVS128: print-check becomes a step of the gate's `:full` tier;
+- RVS129 (a): the encoder fills stay on the RISC-V line.
+
+RVS127, amd64:
+- `arbace.asm.amd64.check` now writes each print level's unmet cases by class, `:unmet {CLASS [LINE ...]}`, under `:text` and
+  `:cross`. LINE is the CHECK line for `:text` and the statement's line for `:cross`, named once per case.
+- `test/asm/encode_judge.ae` (`newly-unmet`) now fails a run that leaves unmet a line the record met. This applies to a record
+  that names its cases, or one that met all of them.
+- Re-recorded by `bin/repr-asm encode-check --record`: 29 files gained 723 ids, the sum of the cross classes, and no count moved.
+  A tampered record (one id removed) made the judge fail as it must.
+
+RVS127, arm64:
+- Its record already listed every non-pass by id and level (`:non-pass [[FILE:LINE LEVEL REASON] ...]`), and the `:asm-arm64`
+  reader judges them by id. The proposal's premise was wrong there, and the format needed no change.
+- Its print level is 12,227 of 12,227. `bin/repr-asm --arch arm64 encode-check --record` rewrote the record unchanged.
+- Alternative considered: duplicating the ids per file in `:files`. Not done: it would only repeat `:non-pass`.
+
+RVS128:
+- `asm-riscv64-print` (`bin/repr-asm --arch riscv64 print-check`) joins the chain `asm-riscv64-full` in the `:full` tier:
+  on stage 0, `:mem-gib 3` (measured by hand: 4 min 57 s, 1.8 GiB peak), the asm inputs, the corpora's pin, and
+  `:never-loads [arbace.j2g]`.
+- Its controls are `test/asm/controls-print-riscv64.txt`.
+- It is written in `test/gate/crops/asm.edn` and at the same place in `test/gate/steps.edn`, as RV9 spliced the riscv64 steps.
+
+Proof:
+- `gate.crops check` reports 0 problems, and `test/gate/crops-test.bash` is ok;
+- `bin/gate --full --plan`, the plan only, plans it as never passed; `bin/gate` itself was not run;
+- `bin/reap` reports 60/60 and 0 problems, and `--record` leaves the matrix unchanged;
+- `bin/crops-score --judge --strict` reports 0 problems, with the scores unchanged.
+
+Survey: doc/asm/RISCV64-SURVEY.md, "Decided (the user, 2026-12-07)" and "As built: RVS127 and RVS128".
+
+## 2026-12-07: RV9+, the torture's own flags, Arbace's own __clrsb, the `fp` symbol, the executable stack and the keyed n/a classes (branch rv100-torture, from mac/asm-rv-1207 daefce80e)
+
+This entry carries out the user's decisions RVS100 (a), RVS104-RVS106 (a), RVS108 (b) and RVS109; the details are in
+doc/asm/RISCV64-SURVEY.md, "As built: RV9+, the torture's flags and libgcc".
+
+**Packs.**
+- `bin/rv64i-torture make` now gives each program its dg-options, dg-additional-options and `.x` additional_flags
+  (`bin/lib/rv64i-torture/test-flags`). clang 23 drops five GCC pass knobs it refuses; the manifests record them.
+- The four torture packs were re-made and re-pinned. The musl and rtlib packs are unchanged, and so is every manifest's
+  `:failed` list.
+
+**Fixes.**
+- `__clrsbdi2` and `__clrsbsi2` are Arbace's own assembly, written clean-room from GCC's manual's contract: compiler-rt 23 has
+  neither. No licence entry is needed.
+- repr/asm's riscv64 matcher keeps a register-named symbol in call, jump and address operands (`call fp`), as llvm-mc does.
+- `arbace.asm.link` follows GNU ld's executable-stack rule for riscv64. emu maps such a stack executable, and rv64i's eval route
+  decodes code that a program writes at run time.
+- Regression programs: reg-named-symbol, libgcc-own and exec-stack. rv64i check's three records were re-recorded.
+
+**Records.** All were re-recorded by their scripts.
+- AOT: 6,315 of 6,332 linked (was 6,278).
+- Run: 6,277 of 6,315 (was 6,209 of 6,278). The dg-options, x-flags and exec-stack rows pass; their triage rows and classes are
+  gone.
+- The native record now carries `:no-link` rows.
+
+**n/a by key.**
+- R2, R3, R4 and R5 are `:na-key`s on the classes. `crops.score` checks each of them row by row against the native record, the
+  triage, C's `selfref-out.edn`, the new `test/asm/rv64i/torture-ub.edn` (pr79286) and the manifests' dg-skip-if.
+- Each class has negative controls (930702-1 under R3, nestfunc-3 under R4). Both were seen to fail when a control was altered.
+- `crops.edn :na-rules :asm-riscv64` names the rule.
+
+**Checks.** All pass:
+- `bin/rv64i-torture verify`, `check --record` and `run --record`, with their controls;
+- `bin/rv64i check` in all three modes;
+- repr-asm riscv64 object-verdict, lld-check and encode-check, unchanged;
+- `bin/reap --record`, `bin/crops-score --record` and `--judge --strict`.
+
+**Score.** asm-riscv64 completeness went from 98.71% to 98.81% (meant 99.50% to 99.51%); maturity and independence stay at 100%.
+
+**Proposals RVS114-RVS117** are open for the user's decision.
+
+## 2026-12-07: RVS114-RVS117 decided (branch rv100-torture)
+
+The user decided RVS114 (a), RVS115 (a), RVS116 (a) and RVS117 (a), all as built:
+- clang's link_error rows are n/a under R3;
+- the libc-interposition runs are n/a under R4;
+- clang's dropped flags and the `{ target fpic }` rule stay recorded in the manifests;
+- R3 is keyed on the native link record.
+
+The survey section "As built: RV9+, the torture's flags and libgcc" records the decision.
+## 2026-12-07: RV9+, processes and speed (branch rv100-exec, from mac/asm-rv-1207 daefce80e)
+
+The eval side's gaps of the plan to 100% (doc/asm/RISCV64-SURVEY.md, "As built: RV9+, processes and speed"): `:one-process` (19
+`$GOROOT/test` programs that run the go command) and `:speed` (11 over rv64i's 120 s), with RVS102 (a), RVS104 (a) and RVS110 (a).
+
+Child processes on rv64i and a64i (shared frame go/arbace/emu and go/arbace/crt): `clone(CLONE_VM|CLONE_VFORK)` makes a vfork child
+run on the parent's goroutine until `execve`, which starts a host process of the same driver (`run --exec PATH`, os.StartProcess,
+Pdeathsig SIGKILL) for the new program on a machine of its own; `wait4`, `waitid`, `kill`, `setpgid`, `setsid`, `getpgid`,
+`getsid` on the host child; descriptors with a host file inherited, close-on-exec honoured; ignored signals passed (`--sigign`);
+a host signal relayed to the child's machine and its fatal signal made the driver's death; `flock` (crt, polled, interruptible);
+`/proc/self/exe` the guest's executable; RV64I_TMPDIR's confinement passed on. A plain fork stays ENOSYS (RVS119). The safety rule:
+an `execve` of anything but an ELF64 executable of the machine itself is ENOEXEC, never run on the host (emu/proc.go's `Runnable`),
+checked by go-check's guard runs (`/bin/true`, a `#!` script, a file of no format) with the machine's own executable as control.
+The corpus's go command is a guest GOROOT's (bin/lib/rv64i/guest-goroot.bash: go, gofmt and the tools built for linux/ARCH by TamaGo's
+go), PATH its bin/ alone (RVS120), Go's telemetry off in a directory of the check's. Fixed on the way: emu's shared mappings' host
+descriptors close-on-exec (a descriptor at 1<<30 made `ExecFiles` huge). Probes: test/asm/{rv64i,a64i}-go/procs (pipe, statuses,
+SIGTERM to a child, environment, directory, inherited SIG_IGN, a panic), controls go-10 (`noproc`) and rv9-go-1 (`sys:p`).
+
+A fault found and fixed: rv64i's restart check after rt_sigreturn read a7 after the call (the frame's), so a thread async-preempted
+with -512 (-ERESTARTSYS) in a0 had its pc taken back 4 bytes and a0 clobbered: divmod.go crashed in about one run in ten, on
+daefce80e's driver too. Now the call's number before the call (as a64i's `LastSys`). Probe preemptrestart (-512 in a0 across
+preemptions; the old driver hangs 3 of 3), control go-11 (`a7restart`).
+
+Speed: profiled with pprof (the driver's RV64I_CPUPROFILE); the time is dispatch and memory access. Built `burst` (the fetched page in
+locals, a cached entry whose word still holds run inline, `Done`/`Pending` tested once an instruction; RV64I_NOBURST turns it off)
+and emu's single little-endian loads and stores. A CPU-bound program 18.7-21.8 to 31.7-39.0 M/s; the 11 at 0.61-0.70 of their CPU time.
+Superblocks and threaded dispatch considered and left (no hot spot left that a block translation would remove beyond dispatch).
+Per-program budgets (RVS110 (a), C's CS216 form): test/asm/rv64i-goroot/budget.edn, 12 programs, each measured CPU time doubled and
+rounded up to a minute (RVS118); a64i's one.bash reads the same form. known.edn's `:speed` and `:one-process` rows removed.
+
+R2 for the goroot rows (RVS104 (a)): `:not-riscv64` and `:not-arm64` are `:na` under `:go-build-excludes` (test/crops/crops.edn's
+`:na-rules`, a new asm-arm64 entry), keyed by the judges' `key-problem` (the row's `//go:build` line the source's own, excluding
+the target under the check's tags), controls goroot-5 and goroot-4 and a crops.score self-test control.
+
+Not done: arm64's goroot record as a source of its eval cell (RVS102 (a)) needs the M2's re-record (RVS121): here 17 of the 19 end
+with status 0 on a64i, issue16037_run.go and nosplit.go not within 900 s (`:speed` in a64i's known.edn). crt's changes move gate_key
+(crt is not a crop path). Checks: goroot-check whole 1,174 of 1,179 (5 `:na`), recorded; rv64i check, synth --run, go-check (17 of 17, tools), a64i check
+--essential, a64i go-check (16 of 16), x86i-check (46 of 46); bin/reap --record (60 cells, 0 problems), crops-score --record and
+--judge --strict (0 problems). asm-riscv64's completeness 98.91% to 99.38% (meant 100.0%); arm64 100.0% unchanged. Proposals RVS118-RVS121.
+
+## 2026-12-07: RVS118-RVS121 decided (branch rv100-exec)
+
+The user decided the proposals of "As built: RV9+, processes and speed" (doc/asm/RISCV64-SURVEY.md): RVS118 (a), the per-program
+budget rule as built (measured CPU time alone, doubled, rounded up to a minute, listed over 120 s); RVS119 (a), plain fork stays
+ENOSYS; RVS120 (a), the guest's PATH the guest GOROOT's bin/ alone; RVS121 (a), arm64's goroot record re-recorded on the M2 as a Mac
+queue task naming rv100-exec at `89f454309`, after which it joins arm64's eval cell (RVS102 (a)). Recorded in the survey's
+"Decided 2026-12-07: RVS118-RVS121".
+
+## 2026-12-07: the RISC-V line's head merged into rv100-exec; R2 on $GOROOT/test keyed; asm-riscv64 at 100% (branch rv100-exec)
+
+I merged mac/asm-rv-1207 at 079b5a4c4 into rv100-exec. That head is the torture agent's integration of the plan, readprint, print and
+torture branches. Its records were not merged by hand: test/reap/matrix.edn and test/crops/scores.edn were taken from the line and
+recorded again. The journal's and the survey's appends were both kept, the line's first.
+
+R2's goroot rule now has the line's keyed shape (doc/asm/RISCV64-SURVEY.md, "As built: the line's head merged, R2 on $GOROOT/test
+keyed"):
+- **crops.edn.** `:go-build-excludes` is one entry of asm-riscv64's `:na-rules` `:rules` map, marked `:keyed true`. asm-arm64's
+  entry has the same shape.
+- **The classes.** `:not-riscv64` and `:not-arm64` now carry `:na-key :go-build-excludes`, each with its `:record`, the target's
+  `:tags` and a made-up control row.
+- **crops.score.** `na-key-holds?` implements the key: the row's `//go:build` line must be false under the tags (`go-build-value`).
+  `na-keyed-problems` reads a goroot record's three-field rows. `na-class-problems` refuses a `:rule` class that names a keyed rule.
+- **The self-test.** It has one made-up row per keyed rule that must be refused (`:dg-skip`, `:native-no-link`,
+  `:native-same-status`, `:ub`, `:go-build-excludes`). Each is beside a row that holds, so no refusal is vacuous. The go-build case
+  catches the evaluator with `||` read as `&&` and with `!` dropped.
+
+Checks on the merged tree, with the drivers rebuilt light:
+- the riscv64 asm checks, all ok: roundtrip, encode-check, relax-check, go-encode-check (5,559, 3,090 and 5,565 pass) and the
+  essential object-verdict (1,127 of 1,127 met);
+- rv64i check, fp-check and linux-check;
+- synth --run, 120 runs with 0 failing;
+- go-check, 17 of 17, with the safety controls; the tools with gofmt;
+- the torture verify, check and run, equal to the line's numbers (6,315 of 6,332 linked, 6,277 of 6,315 run pass), every control
+  failing;
+- a64i check --essential, 113 of 113;
+- goroot-check over all 1,179 programs against its record: 1,174 pass and 5 `:not-riscv64`, in 1,684 s, controls goroot-1 to
+  goroot-5 failing.
+
+The asm checks ran on a corpus of their own (REPR_ASM_SRC in the worktree's .tmp). The shared .tmp/asm/src was stamped current but
+had lost llvm/test/MC/RISCV to another branch's extraction; it was left untouched.
+
+Then `bin/reap --record` (60 of 60 cells, 0 problems), `bin/crops-score --record` and `--judge --strict` (0 problems), the
+self-test, and records-check (0 problems). asm-riscv64 is at completeness 99.53% → 100.0%: read 18,626, eval 1,296, AOT 29,601 and
+print 21,845, each pass with 0 by design, deferred or pending. Maturity and independence are 100%, and asm-arm64 stays at 100%.
+
+## 2026-12-07 - queue 623: a64i's $GOROOT/test record re-recorded on the VM, with processes (RVS121)
+
+Base: rv100-exec at 481435156 (process emulation: vfork, execve into a new run of the driver, wait4, waitid, kill, descriptor
+inheritance; an execve of anything but the machine's own ELF64 is ENOEXEC). Host: the Alpine aarch64 VM on an M2 Mac (the arm64
+reference CPU), pinned to 4 CPUs, three programs at once, GOMAXPROCS=1, TamaGo go1.27.1 (/root/tamago-go), tools' host a sibling
+worktree's stage 0. The guest GOROOT, `bin/lib/rv64i/guest-goroot.bash ROOT arm64`, built go and gofmt and the tools asm, buildid,
+cgo, compile, cover, fix, link, pack, preprofile and vet for linux/arm64 into .tmp/guest-goroot/arm64.
+
+What was done. A first whole `bin/a64i goroot-check --record` (the old known.edn): 1,157 of 1,179 pass, 5 `:not-arm64`, 17 `:speed`
+(not run: known.edn's rows and the CPU-time cut-off). Those 17 were then run on a64i by one.bash with a budget of 6,000 s of CPU time and
+no cut-off (.tmp/q623/measure.sh); all 17 pass. Measured CPU seconds (user+sys, doubled, rounded up to a minute) gave
+test/asm/a64i-goroot/budget.edn (10 programs listed; the rest are 120 s or less doubled): fibish 60.4, fibish_closure 63.9,
+uglyfib 168.3, finprofiled 120.6, issue13169 87.5, issue78081 403.4, issue79186 928.2, issue16037_run 289.9, issue19658 134.6,
+nosplit 443.0; not listed: divmod 47.7, issue22781 23.5, issue39541 32.2, issue59680 9.1, issue80188 36.2, heapsampling 40.9,
+linkmain_run 54.1. known.edn's `:speed` rows removed (all pass). A second whole run, with A64I_GOROOT_CPU_MAX raised (programs with
+no recorded pass are cut at 1,000 ms of the CPU's run; issue19658, linkmain_run, issue78081, issue16037_run, nosplit were not yet
+recorded as passes), 24 min wall: 1,174 of 1,179 pass, 5 `:not-arm64`, controls goroot-1 to goroot-5 failing as they must. The
+safety rule's ENOEXEC probe (`bin/a64i go-check procs`): guard.sh and guard.txt ENOEXEC and never run; the control (procs itself,
+an arm64 executable) runs, its child's exit 7. (On an arm64 host there is no x86-64 binary to probe; the amd64 branch of the probe
+is not exercised here.) Not added to test/reap/cells.edn (the main host's).
+
 ## 2026-12-08: JB5's own members (queue 622, VM)
 
 - **What:** JB5's own 22 members (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5's own"): 6 built in 621's second round, 12
@@ -36183,3 +37352,7 @@ summary drift 8bfb48cba has since re-recorded; so no run was needed).
   the JDK's where its answer would depend on it).
 - **Sources:** jdk26u at `baf63fbe42b8`: `java/lang/reflect/InvocationHandler.java`, `Proxy.java`, `java/net/URLClassLoader.java`,
   `java/util/ResourceBundle.java`, `sun/util/resources/Bundles.java`, `java/util/concurrent/ForkJoinPool.java`; JLS 8.10.3.
+
+## 2026-12-08: asm-rv-1207 takes 625-na-audit and 623-a64i-goroot; a64i's goroot record joins arm64's eval cell
+
+Merged mac/625-na-audit (b3f797c9c, fast-forward: goexperiment.* tags in the goroot classes, `keyed-record-problem`, self-test controls) and mac/623-a64i-goroot (29faefd1d: a64i's $GOROOT/test record re-recorded on the M2, 1,174 of 1,179 pass, 5 :not-arm64; budget.edn; 14 :speed rows removed from known.edn), no conflicts. By the user's decision (RVS102 (a), 2026-12-07) arm64 stayed at 100%, so test/reap/cells.edn's asm-arm64 :eval gained the goroot source (as riscv64's), with a control rule in test/crops/crops.edn (a64i-goroot/controls.txt). arm64 eval: 560 pass before, 1,734 pass + 5 na after. Records re-recorded (reap 60 of 60, 0 problems; crops-score self-test, judge --strict 0 problems; records-check, markers-check, gate/crops-test ok); asm-arm64 and asm-riscv64 1.0000 in all three scores, other crops unchanged.

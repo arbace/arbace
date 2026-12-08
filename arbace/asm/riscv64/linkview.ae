@@ -1,0 +1,601 @@
+(ns arbace.asm.riscv64.linkview
+  "The views lld's riscv tests read of a linked riscv64 executable (RV6, doc/asm/RISCV64-SURVEY.md, \"As built: RV6\"): the
+  text llvm-objdump (-d, -t, -h, -s, --no-show-raw-insn, -M no-aliases, --section) and llvm-readelf (-h, -S, -s, -r, -l, -x),
+  llvm-readobj (-r) and llvm-nm print, made by Arbace's own readers (arbace.asm.elf's reader, RV4's decoder and printer,
+  arbace.asm.riscv64.decode and print), written again from llvm-project 23.1.5 (Apache-2.0 WITH LLVM-exception):
+  llvm-objdump.cpp (dumpObject's order, disassembleObject: the symbols by section sorted as SymbolInfoTy sorts them, the
+  label shown at an address, the mapping symbols' ISA strings (RISCVISATargetCache), countSkippableZeroBytes,
+  RISCVPrettyPrinter, AlignToInstStartColumn, the branch target's symbol; printSectionHeaders, printSectionContents,
+  printSymbol), lib/Object/ELFObjectFile.cpp (getRISCVFeatures), RISCVMCTargetDesc.cpp (RISCVMCInstrAnalysis: evaluateBranch
+  and the auipc state), llvm-readobj's ELFDumper.cpp (GNUELFDumper's file header, section headers, symbols, relocations,
+  program headers, hex dumps) and llvm-nm.cpp."
+  (:require [arbace.asm.elf :as elf]
+            [arbace.asm.riscv64.decode :as d]
+            [arbace.asm.riscv64.print :as p]
+            [arbace.asm.riscv64.link :as rl]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- u ^long [^bytes b ^long at ^long n]
+  (loop [i (dec n) v 0] (if (neg? i) v (recur (dec i) (bit-or (bit-shift-left v 8) (bit-and (long (aget b (+ at i))) 0xff))))))
+
+(defn read-elf
+  "The file's bytes read (arbace.asm.elf/read-object) with each section's address and the program headers."
+  [^bytes b]
+  (let [o (elf/read-object b)
+        c32 (= 1 (long (aget b 4)))
+        shoff (long (get-in o [:header :shoff]))
+        secs (vec (for [s (:sections o)]
+                    (assoc s :addr (if c32 (u b (+ shoff (* 40 (long (:index s))) 12) 4) (u b (+ shoff (* 64 (long (:index s))) 16) 8)))))
+        phoff (if c32 (u b 28 4) (u b 32 8)) phnum (if c32 (u b 44 2) (u b 56 2))]
+    (assoc o :sections secs :c32 c32 :bytes b
+           :entry (if c32 (u b 24 4) (u b 24 8))
+           :phdrs (vec (for [i (range phnum) :let [h (+ phoff (* 56 (long i)))]]
+                         {:type (u b h 4) :flags (u b (+ h 4) 4) :offset (u b (+ h 8) 8) :vaddr (u b (+ h 16) 8) :paddr (u b (+ h 24) 8)
+                          :filesz (u b (+ h 32) 8) :memsz (u b (+ h 40) 8) :align (u b (+ h 48) 8)})))))
+
+(defn- hex ^String [^long v] (Long/toHexString v))
+(defn- pad-right ^String [^String s ^long w] (if (< (count s) w) (str s (apply str (repeat (- w (count s)) \space))) s))
+(defn- pad-left ^String [^String s ^long w] (if (< (count s) w) (str (apply str (repeat (- w (count s)) \space)) s) s))
+(defn- zpad ^String [^String s ^long w] (if (< (count s) w) (str (apply str (repeat (- w (count s)) \0)) s) s))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the subtarget (getRISCVFeatures, RISCVISATargetCache)
+
+(defn- arch-mattr
+  "A normalized ISA string (rv64i2p1_m2p0_c2p0...) as -mattr flags."
+  [^String isa]
+  (let [ps (str/split isa #"_")
+        base (str/replace (first ps) #"^rv(32|64)" "")]
+    (vec (for [x (concat [(str/replace base #"\d+p\d+$" "")] (rest ps))
+               :let [n (str/replace x #"\d+p\d+$" "")]
+               :when (and (seq n) (not= n "i") (not= n "e"))]
+           (str "+" n)))))
+
+(defn- attr-arch
+  "Tag_RISCV_arch of .riscv.attributes (the first 'riscv' subsection's file attributes), or nil."
+  [o]
+  (when-let [s (first (filter #(= 0x70000003 (long (:type %))) (:sections o)))]
+    (let [^bytes b (:data s)]
+      (when (and (pos? (alength b)) (= 0x41 (aget b 0)))
+        (let [s (String. b "ISO-8859-1") i (.indexOf s "rv")]
+          (when (pos? i) (let [e (.indexOf s "\u0000" i)] (subs s i (if (neg? e) (count s) e)))))))))
+
+(defn base-features
+  "The disassembler's features: the triple's generic CPU, Zca when e_flags has RVC, the arch attribute, -mattr."
+  [t o mattr]
+  (let [rv (if (:c32 o) 32 64)
+        aa (attr-arch o)]
+    (d/features t rv (vec (concat (when (pos? (bit-and (long (get-in o [:header :flags])) 1)) ["+zca"])
+                                  (when aa (arch-mattr aa)) mattr)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; llvm-objdump
+
+(defn- sec-name [o ^long i] (:name (nth (:sections o) i)))
+
+(defn- mapping? [s] (re-matches #"\$[adtx].*" (:name s)))
+
+(defn- objdump-t
+  [o]
+  (concat
+   ["" "SYMBOL TABLE:"]
+   (for [y (rest (:symbols o))
+         :let [sh (long (:shndx y)) und (zero? sh) abs (= sh 0xfff1) com (= sh 0xfff2)
+               weak (= 2 (long (:bind y))) t (long (:type y))
+               gl (if (and (or (not und) abs) (not weak)) (if (zero? (long (:bind y))) \l \g) \space)
+               gl (if (= 10 (long (:bind y))) \u gl)
+               dbg (if (#{3 4} t) \d \space)
+               ff (case t 4 \f 2 \F (1 5) \O \space)
+               sec (cond und "*UND*" abs "*ABS*" com "*COM*" :else (sec-name o sh))
+               fmt (if (:c32 o) "%08x" "%016x")
+               vis (long (:other y))]]
+     (str (format fmt (:value y)) " " gl (if weak \w \space) "  " (if (= 10 t) \i \space) dbg ff " " sec "\t" (format fmt (if com 0 (:size y)))
+          (case vis 0 "" 1 " .internal" 2 " .hidden" 3 " .protected" (format " 0x%02x" vis))
+          " " (if (= 3 t) (sec-name o sh) (:name y))))))
+
+(defn- objdump-h
+  [o]
+  (let [secs (filter #(:shown? % true) (:sections o))
+        w (max 4 (reduce max 0 (map #(count (:name %)) (:sections o))))
+        aw (if (:c32 o) 8 16)]
+    (concat
+     ["" "Sections:" (str "Idx " (pad-right "Name" w) " Size     " (pad-right "VMA" aw) " Type")]
+     (for [s secs
+           :let [fl (long (:flags s)) ty (long (:type s))
+                 types (remove nil? [(when (pos? (bit-and fl 4)) "TEXT")
+                                     (when (and (pos? (bit-and fl 2)) (zero? (bit-and fl 4)) (not= ty 8)) "DATA")
+                                     (when (and (pos? (bit-and fl 2)) (= ty 8)) "BSS")
+                                     (when (or (str/starts-with? (:name s) ".debug") (str/starts-with? (:name s) ".zdebug")) "DEBUG")])]]
+       (str (format "%3d %s %08x " (:index s) (pad-right (:name s) w) (:size s)) (zpad (hex (:addr s)) aw) " " (str/join ", " types))))))
+
+(defn- objdump-s
+  [o only]
+  (mapcat
+   (fn [s]
+     (let [^bytes d (:data s) base (long (:addr s)) n (long (:size s))]
+       (when (pos? n)
+         (concat
+          [(str "Contents of section " (:name s) ":")]
+          (if (and (= 8 (long (:type s))) (pos? (bit-and (long (:flags s)) 2)))
+            [(format "<skipping contents of bss section at [%04x, %04x)>" base (+ base n))]
+            (for [a (range 0 (alength d) 16)]
+              (str (format " %04x " (+ base a))
+                   (apply str (for [i (range 16)] (str (when (and (pos? i) (zero? (rem i 4))) " ")
+                                                       (if (< (+ a i) (alength d)) (format "%02x" (bit-and (long (aget d (+ a i))) 0xff)) "  "))))
+                   "  "
+                   (apply str (for [i (range 16) :while (< (+ a i) (alength d))]
+                                (let [c (bit-and (long (aget d (+ a i))) 0xff)] (if (<= 32 c 126) (char c) \.)))))))))))
+   (filter #(or (nil? only) (contains? only (:name %))) (:sections o))))
+
+(defn- sym-sort-key [s] [(unchecked-add (long (:addr s)) Long/MIN_VALUE) (if (:map s) 0 1) (:name s) (long (:type s))])
+(defn- ule? [^long a ^long b] (<= (Long/compareUnsigned a b) 0))
+
+(defn- branch-target
+  "RISCVMCInstrAnalysis::evaluateBranch: the target of a decoded instruction at `addr`, or nil; `state` the auipc values."
+  [t mi ^long addr ^long size state]
+  (let [inst (:inst mi) ops (:ops mi) rec (get (:insns t) inst)
+        imm (fn [i] (long (:imm (nth ops i))))]
+    (cond
+      (#{"BEQ" "BNE" "BLT" "BGE" "BLTU" "BGEU"} inst) (+ addr (imm 2))
+      (#{"C_BEQZ" "C_BNEZ"} inst) (+ addr (imm 1))
+      (#{"C_J" "C_JAL"} inst) (+ addr (imm 0))
+      (= "JAL" inst) (+ addr (imm 1))
+      (= "JALR" inst) (let [r (:reg (nth ops 1))] (if (= r "X0") (imm 2) (when-let [v (get @state r)] (+ (long v) (imm 2)))))
+      (and rec (:branch rec) (= 3 (count ops)) (:imm (nth ops 2))) (+ addr (imm 2))
+      :else nil)))
+
+(defn- update-state!
+  "RISCVMCInstrAnalysis::updateState: a terminator or call resets, auipc records its value, another instruction's GPR
+  destinations become unknown."
+  [mi ^long addr state]
+  (let [inst (:inst mi) ops (:ops mi)]
+    (cond
+      (or (#{"JAL" "JALR"} inst) (#{"C_J" "C_JR" "C_JALR" "C_JAL" "C_EBREAK" "EBREAK" "ECALL" "MRET" "SRET"} inst)
+          (#{"BEQ" "BNE" "BLT" "BGE" "BLTU" "BGEU" "C_BEQZ" "C_BNEZ"} inst))
+      (reset! state {})
+      (= "AUIPC" inst) (swap! state assoc (:reg (nth ops 0)) (+ addr (let [v (bit-shift-left (long (:imm (nth ops 1))) 12)] (bit-shift-right (bit-shift-left v 32) 32))))
+      :else (when-let [r (:reg (first ops))] (swap! state dissoc r)))))
+
+(defn- objdump-d
+  "disassembleObject for the executable sections: each section's labels, instructions (or `...` for skippable zeros) and
+  branch targets' symbols."
+  [o opts]
+  (let [t (d/table)
+        base (base-features t o (:mattr opts))
+        raw (not (:no-raw opts))
+        aliases (not (:no-aliases opts))
+        stop (if raw 24 16)
+        secs (:sections o)
+        syms (rest (:symbols o))
+        all-syms (into {} (for [[i ss] (group-by :shndx (for [y syms :let [sh (long (:shndx y))]
+                                                               :when (and (< 0 sh 0xff00) (not= "" (:name y)) (not (#{3 4} (long (:type y))))
+                                                                          (or (not (str/starts-with? (:name y) "$")) (mapping? y)))]
+                                                           {:addr (:value y) :name (:name y) :type (:type y) :map (boolean (mapping? y)) :shndx sh}))]
+                            [i (vec (sort-by sym-sort-key ss))]))
+        abs-syms (vec (sort-by sym-sort-key (for [y syms :when (and (= 0xfff1 (long (:shndx y))) (not= "" (:name y)) (not (#{3 4} (long (:type y)))))]
+                                              {:addr (:value y) :name (:name y) :type (:type y) :map false})))
+        sec-addrs (sort-by (juxt :addr :size) (filter #(pos? (long (:index %))) secs))
+        ;; (a relocatable object: the instruction's own section's symbols, then the absolute ones)
+        target-sym (fn [^long tg cur]
+                     (let [cands (if (= 1 (u (:bytes o) 16 2)) [cur]
+                                   (let [before (filter #(ule? (:addr %) tg) sec-addrs)
+                                       a (when (seq before) (:addr (last before)))]
+                                   (if a (reverse (filter #(= a (:addr %)) before)) [])))]
+                       (or (some (fn [s] (last (filter #(and (ule? (:addr %) tg) (not (:map %))) (get all-syms (:index s))))) cands)
+                           (last (filter #(and (ule? (:addr %) tg) (not (:map %))) abs-syms)))))
+        out (java.util.ArrayList.)]
+    (doseq [s secs :when (and (pos? (bit-and (long (:flags s)) 4)) (or (nil? (:only opts)) (contains? (:only opts) (:name s))))]
+      (let [^bytes b (:data s) sa (long (:addr s)) n (alength b)
+            ss (get all-syms (:index s) [])
+            ss (if (or (empty? ss) (not (some #(and (= sa (long (:addr %))) (not (:map %))) ss)))
+                 (vec (sort-by sym-sort-key (conj ss {:addr sa :name (:name s) :type 2 :map false})))
+                 ss)
+            maps (sort-by :addr (filter :map ss))
+            isa-at (fn [^long a] (let [m (last (filter #(<= (long (:addr %)) a) maps))] m))
+            feats (memoize (fn [nm] (if (and nm (re-matches #"\$x.+" nm))
+                                      (into base (d/features t (if (str/starts-with? (subs nm 2) "rv32") 32 64) (arch-mattr (subs nm 2))))
+                                      base)))
+            groups (partition-by :addr ss)
+            ;; -r: the section's relocations, printed after the instruction they fall in (printRelocation); an executable's by
+            ;; address, an object's by offset
+            rels (when (:relocs? opts)
+                   (let [rs (first (filter #(and (#{4 9} (long (:type %))) (= (long (:info %)) (long (:index s)))) secs))]
+                     (when rs (vec (sort-by :offset (filter #(= (long (:target %)) (long (:index s))) (:relocs o)))))))
+            rel-adj (if (= 1 (u (:bytes o) 16 2)) 0 sa)
+            rel-lines (fn [^long from ^long to]
+                        (for [r rels :let [ro (- (long (:offset r)) rel-adj)] :when (and (>= ro from) (< ro to))]
+                          (let [y (when (pos? (long (:sym r))) (nth (:symbols o) (:sym r) nil))
+                                nm (cond (nil? y) "*ABS*" (= 3 (long (:type y))) (sec-name o (:shndx y)) :else (:name y))
+                                a (long (:addend r))]
+                            (str "\t\t" (format (if (:c32 o) "%08x" "%016x") (:offset r)) ":  " (rl/reloc-name (:type r)) "\t"
+                                 nm (cond (pos? a) (str "+0x" (hex a)) (neg? a) (str "-0x" (hex (- a))) :else "")))))
+            state (atom {})
+            printed (volatile! false)]
+        (doseq [[gi grp] (map-indexed vector groups)]
+          (let [start (long (:addr (first grp)))
+                end (min (+ sa n) (if-let [nx (nth groups (inc gi) nil)] (long (:addr (first nx))) Long/MAX_VALUE))]
+            (when (and (< start end) (>= start sa))
+              (when-not @printed (vreset! printed true) (.add out "") (.add out (str "Disassembly of section " (:name s) ":")))
+              (let [code (some #(not (#{1 5} (long (:type %)))) grp)
+                    disp (if code (last (filter #(not (#{1 5} (long (:type %)))) grp)) (last grp))]
+                (when-not (:map disp)
+                  (.add out "")
+                  (.add out (str (format (if (:c32 o) "%08x " "%016x ") start) "<" (:name disp) ">:")))
+                (reset! state {})
+                (loop [i (- start sa)]
+                  (when (< i (- end sa))
+                    (let [z (loop [k i] (if (and (< k (- end sa)) (zero? (aget b k))) (recur (inc k)) (- k i)))
+                          z (if-let [r (first (filter #(>= (- (long (:offset %)) rel-adj) i) rels))] (min z (- (- (long (:offset r)) rel-adj) i)) z)]
+                      (if (>= z 8)
+                        (do (.add out "\t\t...") (recur (+ i (bit-and z (bit-not 3)))))
+                        (let [m (isa-at (+ sa i))
+                              data? (and m (str/starts-with? (:name m) "$d"))
+                              fs (feats (when m (:name m)))
+                              e (if data? {:fail true :size (min 4 (- end sa i))} (d/decode t fs b i))
+                              size (long (max 1 (min (- end sa i) (if (pos? (long (:size e))) (:size e) 2))))
+                              addr (+ sa i)
+                              head (format "%8x:" addr)
+                              rawt (when raw
+                                     (cond (zero? (rem size 4)) (apply str (for [k (range 0 size 4)] (str " " (zpad (hex (u b (+ i k) 4)) 8))))
+                                           (zero? (rem size 2)) (apply str (for [k (range 0 size 2)] (str " " (zpad (hex (u b (+ i k) 2)) 4))))
+                                           :else (str " " (str/join " " (for [k (range size)] (format "%02x" (bit-and (long (aget b (+ i k))) 0xff)))))))
+                              col (+ (count head) (count (or rawt "")))
+                              padn (if (< col (dec stop)) (- (dec stop) col) (- 7 (rem col 8)))
+                              txt (if (:fail e)
+                                    "\t<unknown>"
+                                    (binding [p/*opts* {:aliases aliases :objdump true :address addr :imm-hex (not (:no-imm-hex opts))
+                                                        :numeric (:numeric opts)}]
+                                      (p/print-inst t fs e)))
+                              tg (when-not (:fail e) (branch-target t e addr size state))
+                              ts (when tg (let [tg (long tg) y (target-sym tg s)]
+                                            (when y (let [disp (- tg (long (:addr y)))] (str " <" (:name y) (when-not (zero? disp) (str "+0x" (hex disp))) ">")))))]
+                          (.add out (str head rawt (apply str (repeat padn \space)) txt ts))
+                          (doseq [l (rel-lines i (+ i size))] (.add out l))
+                          (if (:fail e) (reset! state {}) (update-state! e addr state))
+                          (recur (+ i size)))))))))))))
+    (vec out)))
+
+(defn objdump
+  "llvm-objdump's lines for the file NAME (its bytes `b`) under the options `args` (the command's words after the tool)."
+  [^String nm ^bytes b args]
+  (let [o (read-elf b)
+        flags (set (mapcat (fn [^String a] (if (re-matches #"-[a-zA-Z]+" a) (map #(str "-" %) (subs a 1)) [a])) args))
+        has (fn [& ks] (some flags ks))
+        mopts (set (concat (map second (re-seq #"(?:^|\s)-M\s+(\S+)" (str/join " " args))) (map second (re-seq #"--disassembler-options=(\S+)" (str/join " " args)))))
+        only (let [xs (concat (map second (re-seq #"(?:^|\s)(?:-j|--section)\s+(\S+)" (str/join " " args))) (map second (re-seq #"--section=(\S+)" (str/join " " args))))]
+               (when (seq xs) (set xs)))
+        o (if only (assoc o :sections (vec (for [s (:sections o)] (assoc s :shown? (contains? only (:name s)))))) o)
+        dopts {:no-raw (has "--no-show-raw-insn") :relocs? (has "-r" "--reloc") :no-aliases (contains? mopts "no-aliases") :numeric (contains? mopts "numeric")
+               :no-imm-hex (has "--no-print-imm-hex") :only only
+               :mattr (vec (mapcat #(str/split % #",") (map second (re-seq #"--?mattr=(\S+)" (str/join " " args)))))}]
+    (vec (concat ["" (str nm ":\tfile format " (if (:c32 o) "elf32-littleriscv" "elf64-littleriscv"))]
+                 (when (has "-h" "--section-headers" "--headers") (objdump-h o))
+                 (when (has "-t" "--syms") (objdump-t o))
+                 (when (has "-s" "--full-contents") (objdump-s o only))
+                 (when (has "-d" "--disassemble" "-D") (objdump-d o dopts))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; llvm-readelf (GNUELFDumper) and llvm-readobj (LLVMELFDumper)
+
+(def ^:private sht-names
+  {0 "NULL" 1 "PROGBITS" 2 "SYMTAB" 3 "STRTAB" 4 "RELA" 5 "HASH" 6 "DYNAMIC" 7 "NOTE" 8 "NOBITS" 9 "REL" 11 "DYNSYM"
+   14 "INIT_ARRAY" 15 "FINI_ARRAY" 16 "PREINIT_ARRAY" 17 "GROUP" 18 "SYMTAB_SHNDX" 0x6ffffff6 "GNU_HASH" 0x70000003 "RISCV_ATTRIBUTES"
+   0x6fff4c03 "LLVM_ADDRSIG"})
+
+(defn- gnu-flags ^String [^long fl]
+  (let [known [[0x1 "W"] [0x2 "A"] [0x4 "X"] [0x10 "M"] [0x20 "S"] [0x40 "I"] [0x80 "L"] [0x100 "O"] [0x200 "G"] [0x400 "T"] [0x800 "C"]
+               [0x80000000 "E"] [0x200000 "R"]]]
+    (str (apply str (for [[b l] known :when (pos? (bit-and fl (long b)))] l))
+         (when (pos? (bit-and fl 0x0ff00000)) "o")
+         (when (pos? (bit-and fl 0x70000000)) "p")
+         (when (pos? (bit-and fl (bit-not (reduce bit-or 0x7ff00000 (map first known))))) "x"))))
+
+(defn- col-line ^String [cols+fields]
+  (let [sb (StringBuilder.)]
+    (doseq [[c f] cols+fields]
+      (if (< (.length sb) (long c)) (dotimes [_ (- (long c) (.length sb))] (.append sb \space)) (when (pos? (.length sb)) (.append sb \space)))
+      (.append sb ^String f))
+    (str sb)))
+
+(def ^:private et-names {0 "NONE (None)" 1 "REL (Relocatable file)" 2 "EXEC (Executable file)" 3 "DYN (Shared object file)" 4 "CORE (Core file)"})
+
+(defn- readelf-h [o]
+  (let [^bytes b (:bytes o) c32 (:c32 o) u16 #(u b % 2)]
+    ["ELF Header:"
+     (str "  Magic:   " (str/join " " (for [i (range 16)] (format "%02x" (bit-and (long (aget b i)) 0xff)))))
+     (str "  Class:                             " (if c32 "ELF32" "ELF64"))
+     "  Data:                              2's complement, little endian"
+     "  Version:                           1 (current)"
+     "  OS/ABI:                            UNIX - System V"
+     "  ABI Version:                       0"
+     (str "  Type:                              " (et-names (u16 16)))
+     "  Machine:                           RISC-V"
+     "  Version:                           0x1"
+     (str "  Entry point address:               0x" (hex (:entry o)))
+     (str "  Start of program headers:          " (if c32 (u b 28 4) (u b 32 8)) " (bytes into file)")
+     (str "  Start of section headers:          " (get-in o [:header :shoff]) " (bytes into file)")
+     (str "  Flags:                             0x" (hex (get-in o [:header :flags]))
+          (let [f (long (get-in o [:header :flags]))]
+            (str (when (pos? (bit-and f 1)) ", RVC")
+                 (case (bit-and f 6) 0 ", soft-float ABI" 2 ", single-float ABI" 4 ", double-float ABI" 6 ", quad-float ABI")
+                 (when (pos? (bit-and f 8)) ", RVE") (when (pos? (bit-and f 16)) ", TSO"))))
+     (str "  Size of this header:               " (if c32 52 64) " (bytes)")
+     (str "  Size of program headers:           " (if c32 32 56) " (bytes)")
+     (str "  Number of program headers:         " (count (:phdrs o)))
+     (str "  Size of section headers:           " (if c32 40 64) " (bytes)")
+     (str "  Number of section headers:         " (count (:sections o)))
+     (str "  Section header string table index: " (get-in o [:header :shstrndx]))]))
+
+(defn- readelf-S [o]
+  (concat
+   [(str "There are " (count (:sections o)) " section headers, starting at offset 0x" (hex (get-in o [:header :shoff])) ":")
+    "" "Section Headers:"
+    "  [Nr] Name              Type            Address          Off    Size   ES Flg Lk Inf Al"]
+   (for [s (:sections o)]
+     (col-line [[2 (str "[" (pad-left (str (:index s)) 2) "]")] [7 (:name s)]
+                [25 (or (sht-names (:type s)) (str "0x" (hex (:type s)) ": <unknown>"))]
+                [41 (zpad (hex (:addr s)) 16)] [58 (zpad (hex (:offset s)) 6)] [65 (zpad (hex (:size s)) 6)] [72 (zpad (hex (:entsize s)) 2)]
+                [75 (pad-left (gnu-flags (:flags s)) 3)] [79 (pad-left (str (:link s)) 2)] [82 (pad-left (str (:info s)) 3)] [86 (pad-left (str (:align s)) 2)]]))
+   ["Key to Flags:"
+    "  W (write), A (alloc), X (execute), M (merge), S (strings), I (info),"
+    "  L (link order), O (extra OS processing required), G (group), T (TLS),"
+    "  C (compressed), x (unknown), o (OS specific), E (exclude),"
+    "  R (retain), p (processor specific)"]))
+
+(def ^:private pt-names {0 "NULL" 1 "LOAD" 2 "DYNAMIC" 3 "INTERP" 4 "NOTE" 6 "PHDR" 7 "TLS" 0x6474e550 "GNU_EH_FRAME" 0x6474e551 "GNU_STACK"
+                         0x6474e552 "GNU_RELRO" 0x6474e553 "GNU_PROPERTY" 0x70000003 "ATTRIBUTES"})
+
+(defn- in-segment? [p s]
+  (let [tls (pos? (bit-and (long (:flags s)) 0x400)) nob (= 8 (long (:type s))) alloc (pos? (bit-and (long (:flags s)) 2))
+        t (long (:type p))]
+    (and (not (and tls nob (not= t 7)))
+         (if (= t 7) tls true)
+         (if alloc
+           (and (<= (long (:vaddr p)) (long (:addr s)))
+                (if (zero? (long (:size s))) (< (long (:addr s)) (+ (long (:vaddr p)) (long (:memsz p))))
+                    (<= (+ (long (:addr s)) (long (:size s))) (+ (long (:vaddr p)) (long (:memsz p)))))
+                (or (pos? (long (:memsz p))) false))
+           (and (not nob) (<= (long (:offset p)) (long (:offset s))) (< (long (:offset s)) (+ (long (:offset p)) (long (:filesz p)))))))))
+
+(defn- readelf-l [o]
+  (concat
+   [(str "Elf file type is " (et-names (u (:bytes o) 16 2))) (str "Entry point 0x" (hex (:entry o)))
+    (str "There are " (count (:phdrs o)) " program headers, starting at offset " (u (:bytes o) 32 8)) "" "Program Headers:"
+    "  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align"]
+   (for [p (:phdrs o) :let [f (long (:flags p))]]
+     (str "  " (pad-right (get pt-names (:type p) (str "0x" (hex (:type p)))) 14) " "
+          (str "0x" (zpad (hex (:offset p)) 6)) " 0x" (zpad (hex (:vaddr p)) 16) " 0x" (zpad (hex (:paddr p)) 16) " 0x" (zpad (hex (:filesz p)) 6)
+          " 0x" (zpad (hex (:memsz p)) 6) " " (if (pos? (bit-and f 4)) "R" " ") (if (pos? (bit-and f 2)) "W" " ") (if (pos? (bit-and f 1)) "E" " ")
+          " 0x" (hex (:align p))))
+   ["" " Section to Segment mapping:" "  Segment Sections..."]
+   (for [[i p] (map-indexed vector (:phdrs o))]
+     (str "   " (zpad (str i) 2) "     " (apply str (for [s (rest (:sections o)) :when (in-segment? p s)] (str (:name s) " ")))))
+   [(str "   None   " (apply str (for [s (rest (:sections o)) :when (not (some #(in-segment? % s) (:phdrs o)))] (str (:name s) " "))))]))
+
+(defn- sym-name [o y] (if (= 3 (long (:type y))) (:name (nth (:sections o) (:shndx y))) (:name y)))
+
+(defn- readelf-s [o]
+  (let [syms (:symbols o)
+        tab (first (filter #(= 2 (long (:type %))) (:sections o)))]
+    (when tab
+      (concat
+       ["" (str "Symbol table '" (:name tab) "' contains " (count syms) " entries:")
+        "   Num:    Value          Size Type    Bind   Vis       Ndx Name"]
+       (for [y syms :let [sh (long (:shndx y))]]
+         (col-line [[0 (str (format "%6d" (:index y)) ":")] [8 (zpad (hex (:value y)) 16)] [25 (format "%5d" (:size y))]
+                    [31 (get {0 "NOTYPE" 1 "OBJECT" 2 "FUNC" 3 "SECTION" 4 "FILE" 5 "COMMON" 6 "TLS" 10 "IFUNC"} (:type y) (str (:type y)))]
+                    [39 (get {0 "LOCAL" 1 "GLOBAL" 2 "WEAK" 10 "UNIQUE"} (:bind y) (str (:bind y)))]
+                    [46 (get ["DEFAULT" "INTERNAL" "HIDDEN" "PROTECTED"] (bit-and (long (:other y)) 3))]
+                    [56 (cond (zero? sh) "UND" (= sh 0xfff1) "ABS" (= sh 0xfff2) "COM" :else (pad-left (str sh) 3))]
+                    [60 (sym-name o y)]]))))))
+
+(defn- readelf-r [o]
+  (let [rss (filter #(#{4 9} (long (:type %))) (:sections o))]
+    (if (empty? rss)
+      ["" "There are no relocations in this file."]
+      (mapcat (fn [rs]
+                (let [r (filter #(= (:target %) (:info rs)) (:relocs o))]
+                  (concat ["" (str "Relocation section '" (:name rs) "' at offset 0x" (hex (:offset rs)) " contains " (count r) " entries:")
+                           "    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend"]
+                          (for [x r :let [y (when (pos? (long (:sym x))) (nth (:symbols o) (:sym x) nil)) nm (when y (sym-name o y)) a (long (:addend x))]]
+                            (str (col-line [[0 (zpad (hex (:offset x)) 16)] [18 (zpad (hex (bit-or (bit-shift-left (long (:sym x)) 32) (long (:type x)))) 16)]
+                                            [35 (rl/reloc-name (:type x))] [58 (if y (zpad (hex (:value y)) 16) "")] [69 (or nm "")]])
+                                 (if (seq nm) (if (neg? a) (str " - " (hex (- a))) (str " + " (hex a))) (hex a)))))))
+              rss))))
+
+(defn- readelf-x [o nm]
+  (if-let [s (first (filter #(= nm (:name %)) (:sections o)))]
+    (let [^bytes d (:data s) n (alength d) base (long (:addr s))]
+      (concat ["" (str "Hex dump of section '" nm "':")]
+              (for [off (range 0 n 16)
+                    :let [bs (for [i (range off (min n (+ off 16)))] (bit-and (long (aget d i)) 0xff))
+                          hx (str/join " " (map #(apply str (map (fn [x] (format "%02x" x)) %)) (partition-all 4 bs)))]]
+                (str (format "0x%08x " (+ base off)) hx (apply str (repeat (- 36 (count hx)) \space))
+                     (apply str (map #(if (<= 32 (long %) 126) (char %) \.) bs))))
+              [""]))
+    []))
+
+;; the RISC-V build attributes (ELFAttributeParser with RISCVAttributeParser's tags), as both styles print them
+(def ^:private attr-tags {4 "stack_align" 5 "arch" 6 "unaligned_access" 8 "priv_spec" 10 "priv_spec_minor" 12 "priv_spec_revision"
+                          14 "atomic_abi" 16 "x3_reg_usage"})
+
+(defn- uleb [^bytes b ^long i] (loop [i i v 0 sh 0] (let [x (bit-and (long (aget b i)) 0xff) v (bit-or v (bit-shift-left (bit-and x 0x7f) sh))]
+                                                     (if (bit-test x 7) (recur (inc i) v (+ sh 7)) [v (inc i)]))))
+(defn- cstr [^bytes b ^long i] (let [e (loop [j i] (if (zero? (aget b j)) j (recur (inc j))))] [(String. b (int i) (int (- e i)) "ISO-8859-1") (inc e)]))
+
+(defn attributes-view
+  "printAttributes for .riscv.attributes: BuildAttributes { FormatVersion, each section's vendor, tag, size, attributes }."
+  [o]
+  (if-let [s (first (filter #(= 0x70000003 (long (:type %))) (:sections o)))]
+    (let [^bytes b (:data s) n (alength b)]
+      (concat
+       ["BuildAttributes {" (str "  FormatVersion: 0x" (str/upper-case (hex (bit-and (long (aget b 0)) 0xff))))]
+       (loop [i 1 k 1 out []]
+         (if (>= i n)
+           out
+           (let [len (u b i 4) end (+ i len) [vendor j] (cstr b (+ i 4))
+                 tag (bit-and (long (aget b j)) 0xff) size (u b (inc j) 4)
+                 attrs (loop [j (+ j 5) acc []]
+                         (if (>= j end) acc
+                             (let [[t j] (uleb b j) nm (attr-tags t)]
+                               (if (or (= 5 t) (and (odd? (long t)) (nil? nm)))
+                                 (let [[v j] (cstr b j)] (recur (long j) (conj acc (vec (concat ["Attribute {" (str "  Tag: " t)] (when nm [(str "  TagName: " nm)]) [(str "  Value: " v) "}"])))))
+                                 (let [[v j] (uleb b j)
+                                       desc (case (long t)
+                                              4 (str "Stack alignment is " v "-bytes")
+                                              6 (if (zero? (long v)) "No unaligned access" "Unaligned access")
+                                              14 (str "Atomic ABI is " v)
+                                              nil)]
+                                   (recur (long j) (conj acc (vec (concat ["Attribute {" (str "  Tag: " t)]
+                                                                          (if desc [(str "  Value: " v) (str "  TagName: " nm) (str "  Description: " desc)]
+                                                                              (concat (when nm [(str "  TagName: " nm)]) [(str "  Value: " v)]))
+                                                                          ["}"])))))))))]
+             (recur (long end) (inc k)
+                    (into out (concat [(str "  Section " k " {") (str "    SectionLength: " len) (str "    Vendor: " vendor)
+                                       (str "    Tag: Tag_File (0x" (hex tag) ")") (str "    Size: " size) "    FileAttributes {"]
+                                      (mapcat (fn [a] (map #(str "      " %) a)) attrs)
+                                      ["    }" "  }"]))))))
+       ["}"]))
+    []))
+
+(defn- readelf-n
+  "llvm-readelf -n (GNUELFDumper::printNotes, by section): each allocated SHT_NOTE section's notes, NT_GNU_PROPERTY_TYPE_0's
+  properties as getGNUPropertyList prints RISC-V's (its feature bits in DumpBit's order); nothing when there is no note."
+  [o]
+  (vec (for [s (:sections o) :when (and (= 7 (long (:type s))) (pos? (bit-and (long (:flags s)) 2)))
+             :let [^bytes b (:data s) n (alength b) w (if (:c32 o) 4 8)
+                   g (fn [^long at] (if (<= (+ at 4) n) (u b at 4) 0))]
+             l (concat
+                ["" (str "Displaying notes found in: " (:name s)) "  Owner                Data size \tDescription"]
+                (loop [at 0 out []]
+                  (if (> (+ at 12) n)
+                    out
+                    (let [namesz (g at) descsz (g (+ at 4)) type (g (+ at 8))
+                          own (String. b (int (+ at 12)) (int (max 0 (dec namesz))) "ISO-8859-1")
+                          d0 (+ at 12 (* 4 (quot (+ namesz 3) 4))) dend (+ d0 descsz)
+                          props (when (and (= own "GNU") (= type 5))
+                                  (loop [p d0 acc []]
+                                    (if (> (+ p 8) dend)
+                                      acc
+                                      (let [pt (g p) sz (g (+ p 4)) v (g (+ p 8))]
+                                        (recur (+ p 8 (* w (quot (+ sz (dec w)) w)))
+                                               (conj acc (if (= pt 0xc0000000)
+                                                           (str "RISC-V feature: "
+                                                                (str/join ", " (for [[bit nm] [[1 "ZICFILP-unlabeled"] [2 "ZICFISS"] [4 "ZICFILP-func-sig"]]
+                                                                                     :when (pos? (bit-and v bit))] nm))
+                                                                (let [r (bit-and v (bit-not 7))] (when (pos? r) (str ", <unknown flags: 0x" (hex r) ">"))))
+                                                           (str "<application-specific type 0x" (hex pt) ">"))))))))
+                          lines (concat [(str "  " (pad-right own 20) " " (format "0x%08x" descsz) "\t"
+                                              (if (= type 5) "NT_GNU_PROPERTY_TYPE_0 (property note)" (str "Unknown note type: (0x" (format "%08x" type) ")")))]
+                                        (map-indexed (fn [i x] (str (if (zero? i) "    Properties:    " "        ") x)) props))]
+                      (recur (* w (quot (+ dend (dec w)) w)) (into out lines))))))]
+         l)))
+
+(defn view-readelf
+  "llvm-readelf's lines: -h, -S, -l, -r, -s, -x NAME, --arch-specific, in the tool's order."
+  [^String nm ^bytes b args]
+  (let [o (read-elf b)
+        flags (set (mapcat (fn [^String a] (if (re-matches #"-[a-zA-Z]+" a) (map #(str "-" %) (subs a 1)) [a])) args))
+        has (fn [& ks] (some flags ks))
+        hex-names (concat (map second (re-seq #"(?:^|\s)-x\s+(\S+)" (str/join " " args))) (map second (re-seq #"--hex-dump=(\S+)" (str/join " " args))))
+        miss (remove (fn [n] (some #(= n (:name %)) (:sections o))) hex-names)
+        known #{"-h" "-S" "-l" "-r" "-s" "-x" "-A" "--file-header" "--section-headers" "--sections" "--headers" "--program-headers"
+                "--segments" "--relocs" "--relocations" "--symbols" "--syms" "--arch-specific" "-n" "--notes"}
+        values (set hex-names)]
+    (if-let [bad (first (remove #(or (known %) (values %) (= % nm) (str/starts-with? % "--hex-dump=")) flags))]
+      (keyword (str "view-readelf" (str/replace bad #"^-+" "-")))
+    (vec (concat
+          (for [n miss] (str "llvm-readelf: warning: '" nm "': could not find section '" n "'"))
+          (when (has "-h" "--file-header" "--headers") (readelf-h o))
+          (when (has "-S" "--section-headers" "--sections" "--headers") (readelf-S o))
+          (when (has "-l" "--program-headers" "--segments" "--headers") (concat (when (has "-S" "--section-headers" "--sections") [""]) (readelf-l o)))
+          (when (has "-r" "--relocs" "--relocations") (readelf-r o))
+          (when (has "-s" "--symbols" "--syms") (readelf-s o))
+          (when (has "-n" "--notes") (readelf-n o))
+          (mapcat #(readelf-x o %) (remove (set miss) hex-names))
+          (when (has "-A" "--arch-specific") (attributes-view o)))))))
+
+(defn- readobj-h
+  "llvm-readobj -h (ELFDumper's LLVMELFDumper::printFileHeaders) of any ELF file: the header's fields as written."
+  [o]
+  (let [^bytes b (:bytes o) c32 (:c32 o)
+        f (fn [o32 o64 n32 n64] (if c32 (u b o32 n32) (u b o64 n64)))
+        hx (fn [v] (str "0x" (str/upper-case (hex v))))
+        ty (u b 16 2) fl (f 36 48 4 4)]
+    (vec (concat
+          ["ElfHeader {" "  Ident {" "    Magic: (7F 45 4C 46)"
+           (str "    Class: " (if c32 "32-bit (0x1)" "64-bit (0x2)")) "    DataEncoding: LittleEndian (0x1)" "    FileVersion: 1"
+           "    OS/ABI: SystemV (0x0)" "    ABIVersion: 0" "    Unused: (00 00 00 00 00 00 00)" "  }"
+           (str "  Type: " (case (long ty) 1 "Relocatable" 2 "Executable" 3 "SharedObject" 4 "Core" "None") " (" (hx ty) ")")
+           "  Machine: EM_RISCV (0xF3)" "  Version: 1" (str "  Entry: " (hx (f 24 24 4 8)))
+           (str "  ProgramHeaderOffset: " (hx (f 28 32 4 8))) (str "  SectionHeaderOffset: " (hx (f 32 40 4 8)))
+           (str "  Flags [ (" (hx fl) ")")]
+          (for [[n v m] [["EF_RISCV_FLOAT_ABI_DOUBLE" 4 6] ["EF_RISCV_FLOAT_ABI_QUAD" 6 6] ["EF_RISCV_FLOAT_ABI_SINGLE" 2 6]
+                         ["EF_RISCV_RVC" 1 1] ["EF_RISCV_RVE" 8 8] ["EF_RISCV_TSO" 0x10 0x10]]
+                :when (= (long v) (bit-and (long fl) (long m)))]
+            (str "    " n " (" (hx v) ")"))
+          ["  ]" (str "  HeaderSize: " (f 40 52 2 2)) (str "  ProgramHeaderEntrySize: " (f 42 54 2 2))
+           (str "  ProgramHeaderCount: " (f 44 56 2 2)) (str "  SectionHeaderEntrySize: " (f 46 58 2 2))
+           (str "  SectionHeaderCount: " (f 48 60 2 2)) (str "  StringTableSectionIndex: " (f 50 62 2 2)) "}"]))))
+
+(defn view-readobj
+  "llvm-readobj's lines: the file summary, -h, -r, -x NAME (ObjDumper's printSectionsAsHex, the same lines as llvm-readelf's, after the
+  relocations as llvm-readobj.cpp's dumpObject orders them), --arch-specific (-A)."
+  [^String nm ^bytes b args]
+  (let [o (read-elf b)
+        flags (set args)
+        has (fn [& ks] (some flags ks))
+        hex-names (concat (map second (re-seq #"(?:^|\s)-x\s+(\S+)" (str/join " " args))) (map second (re-seq #"--hex-dump=(\S+)" (str/join " " args))))
+        miss (remove (fn [n] (some #(= n (:name %)) (:sections o))) hex-names)]
+    (if (some #(and (str/starts-with? % "-") (not (#{"-h" "--file-headers" "-r" "--relocs" "--relocations" "-A" "--arch-specific" "-x"} %))
+                    (not (str/starts-with? % "--hex-dump="))) args)
+      :view-readobj-option
+      (vec (concat
+            ["" (str "File: " nm) (str "Format: " (if (:c32 o) "elf32-littleriscv" "elf64-littleriscv")) (str "Arch: " (if (:c32 o) "riscv32" "riscv64"))
+             (str "AddressSize: " (if (:c32 o) "32" "64") "bit") "LoadName: <Not found>"]
+            (when (has "-h" "--file-headers") (readobj-h o))
+            (when (has "-r" "--relocs" "--relocations")
+              (concat ["Relocations ["]
+                      (mapcat (fn [rs]
+                                (let [r (filter #(= (:target %) (:info rs)) (:relocs o))]
+                                  (concat [(str "  Section (" (:index rs) ") " (:name rs) " {")]
+                                          (for [x r :let [y (when (pos? (long (:sym x))) (nth (:symbols o) (:sym x) nil))]]
+                                            (str "    0x" (str/upper-case (hex (:offset x))) " " (rl/reloc-name (:type x)) " "
+                                                 (if y (let [n (sym-name o y)] (if (= "" n) "-" n)) "-") " 0x" (str/upper-case (hex (:addend x)))))
+                                          ["  }"])))
+                              (filter #(#{4 9} (long (:type %))) (:sections o)))
+                      ["]"]))
+            (for [n miss] (str "llvm-readobj: warning: '" nm "': could not find section '" n "'"))
+            (mapcat #(readelf-x o %) (remove (set miss) hex-names))
+            (when (has "-A" "--arch-specific") (attributes-view o)))))))
+
+(defn view-nm
+  "llvm-nm's lines: each symbol but the null, section and file ones, sorted by name, its value, letter and name."
+  [^String nm ^bytes b args]
+  (let [o (read-elf b)]
+    (if (some #(and (str/starts-with? % "-") (not= "-p" %)) args)
+      :view-nm-option
+      (vec (for [y ((if (some #{"-p"} args) identity #(sort-by :name %)) (remove #(or (= "" (:name %)) (#{3 4} (long (:type %)))) (rest (:symbols o))))
+                 :let [sh (long (:shndx y)) sec (when (< 0 sh 0xff00) (nth (:sections o) sh))
+                       fl (when sec (long (:flags sec)))
+                       c (cond (zero? sh) (if (= 2 (long (:bind y))) "w" "U")
+                               (= sh 0xfff1) "a"
+                               (= sh 0xfff2) "C"
+                               (= 8 (long (:type sec))) "b"
+                               (pos? (bit-and fl 4)) "t"
+                               (pos? (bit-and fl 1)) "d"
+                               (pos? (bit-and fl 2)) "r"
+                               :else "n")
+                       c (cond (and (= 2 (long (:bind y))) (not (zero? sh))) (if (= 1 (long (:type y))) "V" "W")
+                               (and (not= 0 (long (:bind y))) (not= c "U")) (str/upper-case c)
+                               :else c)]]
+             (str (if (and (zero? sh) ) (apply str (repeat 16 \space)) (zpad (hex (:value y)) 16)) " " c " " (:name y)))))))
+
+(defn -main
+  "objdump FILE ARGS...: llvm-objdump's view of FILE."
+  [verb f & args]
+  (case verb
+    "objdump" (doseq [l (objdump f (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String f))) args)] (println l)))
+  (shutdown-agents))

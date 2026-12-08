@@ -17,6 +17,9 @@
 # and the javac key (the audit's :gate and :javac name none of them), the Go forms left out of arbace_runtime_key alone
 # (arbace_runtime_not, W-P3 (a)); C++'s oracle check tools (ncheck, tcheck, mutate and its expect, D341-1 (a); W-P4 (a)), rsi's and llvmi's tools (W-P5 (a),
 # W-D4 (a)), repr/ocaml (W-D5 (a)) and oicapi, hs, expat, pyexpat and pyi's lazy modules (W-P6 (a)) stay out of every key.
+# RV4 (2026-12-02): riscv64's decoder, printer and decode check (arbace/asm/riscv64/{decode,print,decode_check}.ae) out of every key.
+# RV6 (2026-12-02): riscv64's linker, its views and lld's tests' runner (arbace/asm/riscv64/{link,linkview,lldcheck}.ae) likewise.
+# RV5 (2026-12-02): riscv64's object assembler and object verdict (arbace/asm/riscv64/{obj,objcheck}.ae) out of every key.
 # By hand: test/gate/gate-key-crops-test.bash [ARBACE_GO [VERSION_BASH [AUDIT_AE [JAVAC_KEY_BASH]]]]   (older copies to test)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
@@ -41,8 +44,15 @@ go/arbace/hs.ae go/arbace/hs/machine.ae go/arbace/oicapi.ae go/arbace/oicapi/x.a
 jdk/ocaml/ocaml/rt.ae jdk/ocaml/ocaml/rt/NInt.ae
 arbace/repr/cpp/ncheck.ae arbace/repr/cpp/tcheck.ae arbace/repr/llvm/mutate.ae arbace/repr/llvm/expect.ae arbace/rust.ae arbace/rust/x.ae arbace/llvm/run.ae
 arbace/repr/ocaml.ae arbace/repr/ocaml/print.ae arbace/repr/haskell.ae arbace/repr/rust/x.ae
-go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/arbace/a64i.ae go/arbace/a64i/exec.ae go/arbace/cix86.ae go/arbace/cix86/call.ae
+go/arbace/x86i.ae go/arbace/x86i/cpu.ae go/arbace/emu.ae go/arbace/emu/as.ae go/arbace/a64i.ae go/arbace/a64i/exec.ae go/arbace/rv64i.ae go/arbace/rv64i/exec.ae go/arbace/cix86.ae go/arbace/cix86/call.ae
 arbace/repr/wasm.ae arbace/repr/wasm/x.ae arbace/wasm/x.ae go/arbace/wai.ae go/arbace/wai/x.ae bin/lib/repr-wasm/x bin/lib/wai/x
+bin/lib/rv64i/x bin/lib/rv64i/go-check.bash bin/lib/rv64i-torture/cc-wrap arbace/asm/riscv64/torture.ae arbace/asm/riscv64/torture_run.ae
+arbace/repr/asm.ae arbace/repr/asm/dis.ae arbace/repr/asm/riscv64/gnu.ae arbace/repr/asm/riscv64/goasm.ae
+arbace/repr/asm/riscv64/enc.ae arbace/repr/asm/riscv64/encheck.ae arbace/repr/asm/riscv64/matint.ae arbace/repr/asm/riscv64/relax.ae
+asm/riscv64/go/cmd/vendor/golang_org/x/arch/riscv64/riscv64asm.ae
+arbace/asm/riscv64/decode.ae arbace/asm/riscv64/print.ae arbace/asm/riscv64/decode_check.ae
+arbace/asm/riscv64/link.ae arbace/asm/riscv64/linkview.ae arbace/asm/riscv64/lldcheck.ae
+arbace/asm/riscv64/obj.ae arbace/asm/riscv64/objcheck.ae arbace/asm/riscv64/dgen.ae arbace/asm/riscv64/eval.ae
 arbace/repr/jvm.ae arbace/repr/jvm/full.ae arbace/repr/jvm/symbolic.ae arbace/repr/jvm/assemble.ae arbace/repr/jvm/checks.ae arbace/repr/jvm/mutants.ae arbace/jvm/x.ae"
 kept="go/arbace/ci.ae go/arbace/ci/expr.ae go/arbace/cinterp.ae go/arbace/cinterp/natives.ae go/arbace/crt.ae go/arbace/crt/mem.ae
 arbace/c.ae arbace/c/build.ae arbace/c/cinterp.ae arbace/repr/c.ae arbace/repr/c/lex.ae arbace/lang/CInterp.ae

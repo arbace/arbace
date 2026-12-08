@@ -26,6 +26,11 @@ rm -rf "$t"; mkdir -p "$t" "$W/res"
 row() { printf '%s\t%s\t%s\t%s\n' "$p" "$1" "$2" "${3:-}" > "$W/res/$id.tsv"; rm -rf "$t"; exit 0; }
 genv=(GOROOT="$GOROOT" GOTOOLCHAIN=local GOFLAGS= GOENV=off GOPROXY=off GOEXPERIMENT= CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOCACHE="$GOCACHE")
 renv=(STDLIB_IMPORTCFG="$W/importcfg" GOENV=off GOFLAGS= GOROOT="$GOROOT" PATH="$GOROOT/bin:$PATH")
+# a64i's run (RV9+): as rv64i's (test/asm/rv64i-goroot/one.bash), the go command a program runs the guest's own (A64I_GUEST_GOROOT),
+# the configuration directory the check's (Go's telemetry off), PATH the guest's bin/ alone
+xenv=(STDLIB_IMPORTCFG="$W/importcfg" GOENV=off GOFLAGS= GOROOT="${A64I_GUEST_GOROOT:-$GOROOT}" PATH="${A64I_GUEST_GOROOT:-$GOROOT}/bin"
+      XDG_CONFIG_HOME="$W/guest-config")
+timeout_cmd=$(command -v timeout)
 
 # the action line (cmd/internal/testdir: the first non-empty line not a build constraint, its // dropped), split as splitQuoted
 act=$(awk 'NF==0{next} /^\/\/go:build/{next} /^\/\/ \+build/{next} {sub(/^\/\/ ?/, ""); print; exit}' "$g")
@@ -138,7 +143,11 @@ fi
 # load): fixedbugs/issue16249.go took 104 s of wall time at load 19 and timed out at 120 s beside three jobs, and takes 52 s of CPU
 # time with GOMAXPROCS=1
 s0=$(date +%s%N); ast=0
-{ TIMEFORMAT='%3U %3S'; time (cd "$rdir" && ulimit -t "${A64I_GOROOT_TMO:-120}" && env "${renv[@]}" PWD="$rdir" GOMAXPROCS=1 timeout -k 5 $(( ${A64I_GOROOT_TMO:-120} * 3 )) "$A64I" run --stats "$exe" ${args[@]+"${args[@]}"} > "$t/a.out" 2> "$t/a.raw" < /dev/null) ; } 2> "$t/a.time" || ast=$?
+# RV9+ (RVS110 (a), C's CS216): a program of test/asm/a64i-goroot/budget.edn ("PROGRAM" SECONDS a line, A64I_GOROOT_BUDGETS) has
+# its measured budget there, unless A64I_GOROOT_TMO is set (the rule's runs and the controls); no file, every program 120 s
+btmo=${A64I_GOROOT_TMO:-$(sed -n "s|^[{ ]*\"$p\" \([0-9]*\).*|\1|p" "${A64I_GOROOT_BUDGETS:-$(dirname "${BASH_SOURCE[0]}")/budget.edn}" 2>/dev/null | head -1)}
+btmo=${btmo:-120}
+{ TIMEFORMAT='%3U %3S'; time (cd "$rdir" && ulimit -t "$btmo" && env "${xenv[@]}" PWD="$rdir" GOMAXPROCS=1 "$timeout_cmd" -k 5 $(( btmo * 3 )) "$A64I" run --stats "$exe" ${args[@]+"${args[@]}"} > "$t/a.out" 2> "$t/a.raw" < /dev/null) ; } 2> "$t/a.time" || ast=$?
 as=$(( ($(date +%s%N) - s0) / 1000000 ))
 acs=$(awk 'END{printf "%d", ($1 + $2) * 1000 + 0.5}' "$t/a.time")
 # a64i's own line last on stderr (--stats): N instructions in ...
@@ -149,7 +158,7 @@ st="cpu ${cs}ms a64i ${as}ms (cpu ${acs}ms, the budget's measure) ${ins:-?} inst
 dg() { sha256sum | cut -c1-16; }
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ast" "$(dg < "$t/a.out")" "$(head_err "$t/a.err" | dg)" "$cst" "$(dg < "$t/c.out")" \
   "$(head_err "$t/c.err" | dg)" "$(cat "$t/c.out" "$t/c.err" | dg)" "$(if [ -f "$GOROOT/test/${p%.go}.out" ]; then dg < "$GOROOT/test/${p%.go}.out"; else printf '' | dg; fi)" > "$W/res/$id.dig"
-case $ast in 124|137|152) row timeout "a64i over its budget of ${A64I_GOROOT_TMO:-120} s of CPU time (a64i's ${acs} ms; the CPU's run ${cs} ms)" "$st" ;; esac
+case $ast in 124|137|152) row timeout "a64i over its budget of $btmo s of CPU time (a64i's ${acs} ms; the CPU's run ${cs} ms)" "$st" ;; esac
 why=
 if [ "$ast" != "$cst" ]; then why="status $ast, the CPU's $cst: $(head_err "$t/a.err" | grep . | tail -1 | cut -c1-160)"
 elif ! cmp -s "$t/a.out" "$t/c.out"; then why="stdout differs from the CPU's: $(diff "$t/c.out" "$t/a.out" | grep '^[<>]' | head -2 | tr '\n' ' ' | cut -c1-200)"

@@ -19,7 +19,7 @@ CLOJURE_TESTS_GO ?= target/arbace-go/amd64/arbace-tests
   rsi-samples rsi-lower-check rsi-lower-check-all rsi-lower-check-native-all rsi-std-build rsi-runtime-build rsi-runtime-ci rsi-aot-lib ci-aot-lib rsi-record-ref rsi-check rsi-check-aot rsi-check-all rsi-divergences rsi-synthetic rsi-synthetic-check rsi-judge-test rsi-shim-check rsi-check-essential \
   repr-llvm-record-opt repr-llvm-record-rt llvmi-ir-make llvmi-ir-make-rt repr-llvm-records-verify llvmi-run llvmi-check llvmi-check-aot llvmi-record-ref llvmi-divergences llvmi-derived-check cppi-codegen-check cppi-codegen-gen \
   repr-llvm-check repr-llvm-check-essential repr-llvm-probes-check repr-llvm-probes-oracle repr-llvm-reviewed-check repr-llvm-judge-out-check llvm-controls-test llvmi-check-essential \
-  repr-asm-extract repr-asm-pins repr-asm-ensure asm-essential asm-amd64-essential asm-arm64-essential repr-asm-lists repr-asm-read repr-asm-print repr-asm-roundtrip repr-asm-record repr-asm-roundtrip-arm64 repr-asm-record-arm64 repr-asm-divergences \
+  repr-asm-extract repr-asm-pins repr-asm-ensure asm-essential asm-amd64-essential asm-arm64-essential repr-asm-lists repr-asm-read repr-asm-print repr-asm-roundtrip repr-asm-record repr-asm-roundtrip-arm64 repr-asm-record-arm64 repr-asm-roundtrip-riscv64 repr-asm-record-riscv64 repr-asm-go-riscv64 repr-asm-divergences \
   repr-asm-table repr-asm-table-check repr-asm-encode-check repr-asm-encode-record repr-asm-print-oracle \
   repr-asm-object repr-asm-object-check repr-asm-object-record repr-asm-object-oracle repr-asm-object-verdict repr-asm-object-verdict-record repr-asm-backend-check \
   repr-asm-link repr-asm-link-dump repr-asm-run-check repr-asm-run-record repr-asm-link-oracle \
@@ -645,9 +645,9 @@ asm-amd64-essential: ## the x86-64 assembly crop's essential gate steps by hand 
 asm-arm64-essential: ## the arm64 assembly crop's essential gate steps by hand (AX10, AR4): the arm64 round trip, encode check, object checks, object verdict, run check, a64i's check and its table check (test/gate/crops/asm.edn)
 	bin/repr-asm corpus ensure && bin/repr-asm --arch arm64 roundtrip && bin/repr-asm --arch arm64 encode-check && bin/repr-asm --arch arm64 object-check && bin/repr-asm --arch arm64 object-check mc-aarch64-obj && bin/repr-asm --arch arm64 object-verdict && bin/repr-asm --arch arm64 run-check && bin/a64i check --essential && bin/a64i table-check
 asm-essential: asm-amd64-essential asm-arm64-essential ## both assembly crops' essential steps by hand (AX10)
-repr-asm-lists: ## repr/asm's corpus lists, split-file parts and RUN-line flags (bin/repr-asm [--arch ARCH] corpus lists; ARCH=amd64|arm64)
+repr-asm-lists: ## repr/asm's corpus lists, split-file parts and RUN-line flags (bin/repr-asm [--arch ARCH] corpus lists; ARCH=amd64|arm64|riscv64)
 	bin/repr-asm $(if $(ARCH),--arch $(ARCH)) corpus lists
-repr-asm-read: ## an assembly file's forms as .ae text, mode :full (bin/repr-asm read --full FILE; FILE=..., ARCH=amd64|arm64, SYNTAX=att|gnu|apple|plan9)
+repr-asm-read: ## an assembly file's forms as .ae text, mode :full (bin/repr-asm read --full FILE; FILE=..., ARCH=amd64|arm64|riscv64, SYNTAX=att|gnu|apple|plan9|dis)
 	bin/repr-asm $(if $(ARCH),--arch $(ARCH)) read $(if $(SYNTAX),--syntax $(SYNTAX)) --full $(FILE)
 repr-asm-print: ## an .ae text of assembly forms printed back, its layer kept (bin/repr-asm print --full FILE; FILE=...)
 	bin/repr-asm print --full $(FILE)
@@ -659,6 +659,12 @@ repr-asm-roundtrip-arm64: ## repr/asm's arm64 round trip (GNU, Apple's spelling,
 	bin/repr-asm --arch arm64 roundtrip $(CORPORA)
 repr-asm-record-arm64: ## repr/asm's arm64 round trip recorded into test/asm/roundtrip-results-arm64.edn (bin/repr-asm --arch arm64 roundtrip --record [CORPUS...]; CORPORA=...)
 	bin/repr-asm --arch arm64 roundtrip --record $(CORPORA)
+repr-asm-roundtrip-riscv64: ## repr/asm's riscv64 round trip (GNU, Mach-O's spelling, llvm-mc's disassembler input, Plan 9 lexically; RV1) against test/asm/roundtrip-results-riscv64.edn, its classes and controls (bin/repr-asm --arch riscv64 roundtrip [CORPUS...]; CORPORA=...)
+	bin/repr-asm --arch riscv64 roundtrip $(CORPORA)
+repr-asm-record-riscv64: ## repr/asm's riscv64 round trip recorded into test/asm/roundtrip-results-riscv64.edn (bin/repr-asm --arch riscv64 roundtrip --record [CORPUS...]; CORPORA=...)
+	bin/repr-asm --arch riscv64 roundtrip --record $(CORPORA)
+repr-asm-go-riscv64: ## riscv64's Go side (RV3, RV4): Go's testdata encoded by obj/riscv's forms, rv-go assembled beside Go's asm, riscv64asm's decoding and re-encoding (bin/repr-asm --arch riscv64 go-encode-check, go-std-check, go-decode-check)
+	bin/repr-asm --arch riscv64 go-encode-check && bin/repr-asm --arch riscv64 go-std-check && bin/repr-asm --arch riscv64 go-decode-check
 repr-asm-table: ## amd64's instruction table asm/amd64/table.edn generated from llvm-project 23.1.5's X86 .td files by Arbace's TableGen (bin/repr-asm table gen)
 	bin/repr-asm table gen
 repr-asm-table-check: ## amd64's instruction table regenerated and compared with asm/amd64/table.edn byte for byte (bin/repr-asm table check)
@@ -722,6 +728,43 @@ a64i-go-compile: ## cmd/compile, cmd/asm, cmd/pack and cmd/link (test/asm/a64i-g
 	bin/a64i go-check --tools compile
 a64i-goroot-check: ## goi's GOROOT/test corpus (its linux record's run, rundir, buildrundir and runindir programs) built for linux/arm64 and run on this arm64 CPU and on a64i, a64i's run equal to the CPU's and the CPU's the golden .out (bin/a64i goroot-check; AR24)
 	bin/a64i goroot-check
+.PHONY: asm-riscv64-essential rv64i-light rv64i-run rv64i-check rv64i-record rv64i-decode-check rv64i-gen rv64i-gen-check rv64i-linux-check rv64i-synth rv64i-synth-record rv64i-fp-check rv64i-fp-record rv64i-go-check rv64i-go-tools rv64i-go-record rv64i-goroot-check rv64i-goroot-record
+asm-riscv64-essential: ## the riscv64 assembly crop's essential gate steps by hand (RV9; test/gate/crops/asm.edn): the round trip, encode check, relax check, Go's testdata, the essential object verdict, then rv64i's check, its FP vectors, its Linux layer, the synthetic programs, the Go programs, the Go builds held to their pins
+	bin/repr-asm corpus ensure && bin/repr-asm --arch riscv64 roundtrip && bin/repr-asm --arch riscv64 encode-check && bin/repr-asm --arch riscv64 relax-check && bin/repr-asm --arch riscv64 go-encode-check && bin/repr-asm --arch riscv64 object-verdict --only test/asm/essential-objverdict-riscv64.txt && bin/rv64i check && bin/rv64i fp-check --no-programs && bin/rv64i linux-check && bin/rv64i synth .tmp/rv64i/synth --run && bin/rv64i go-check && bin/rv64i go-check --tools gofmt && bin/rv64i go-check --tools --native-only && bin/rv64i goroot-check --build-only --verify
+rv64i-light: ## rv64i, RISC-V's machine (RV7): its light driver built alone by TamaGo's go into .tmp/rv64i/rv64i (bin/rv64i light)
+	bin/rv64i light
+rv64i-run: ## a static riscv64 executable run on rv64i, its bytes decoded; FORMS=... runs an eval build's forms (bin/rv64i run [--forms FORMS] EXE [ARG...]; EXE=..., ARGS=...)
+	bin/rv64i run $(if $(FORMS),--forms $(FORMS)) $(EXE) $(ARGS)
+rv64i-check: ## test/asm/rv64i/'s programs on rv64i from their forms (eval) and bytes (AOT), each by its stated verdict, the forms against the decoded words, the controls, against test/asm/rv64i/known.edn and test/asm/rv64i-results-riscv64.edn (bin/rv64i check)
+	bin/rv64i check
+rv64i-record: ## rv64i's check recorded into test/asm/rv64i/known.edn and test/asm/rv64i-results-riscv64.edn (bin/rv64i check --record)
+	bin/rv64i check --record
+rv64i-decode-check: ## rv64i's generated decoder held to RV4's over every 16-bit word, RV64GC's records' words and seeded random words, with its control (bin/rv64i decode-check)
+	bin/rv64i decode-check
+rv64i-gen: ## rv64i's decode table go/arbace/rv64i/dectab.ae made from asm/riscv64/table.edn (bin/rv64i gen)
+	bin/rv64i gen
+rv64i-gen-check: ## rv64i's decode table made again and compared with the committed file (bin/rv64i gen-check)
+	bin/rv64i gen-check
+rv64i-linux-check: ## rv64i's Linux layer's numbers recomputed from musl 1.2.6's and Go's pinned sources, then its two Linux programs, with the controls (bin/rv64i linux-check)
+	bin/rv64i linux-check
+rv64i-synth: ## the 19 synthetic programs written into .tmp/rv64i/synth, proved, run on rv64i on both routes and relaxed and unrelaxed, against test/asm/rv64i-synth-results-riscv64.edn (bin/rv64i synth DIR --run)
+	bin/rv64i synth .tmp/rv64i/synth --run
+rv64i-synth-record: ## the synthetic programs' digests and runs recorded (bin/rv64i synth DIR --run --record)
+	bin/rv64i synth .tmp/rv64i/synth --run --record
+rv64i-fp-check: ## rv64i's F and D arithmetic over fpref's exact vectors, the generated FP programs current and run on both routes, with the controls (bin/rv64i fp-check; NOPROGRAMS=1: --no-programs)
+	bin/rv64i fp-check $(if $(NOPROGRAMS),--no-programs)
+rv64i-fp-record: ## rv64i's FP vectors' record test/asm/rv64i-fp/results.edn (bin/rv64i fp-check --record)
+	bin/rv64i fp-check --record
+rv64i-go-check: ## real Go programs (test/asm/rv64i-go/) built for linux/riscv64 by TamaGo's go and run on rv64i, judged by their own output (bin/rv64i go-check)
+	bin/rv64i go-check
+rv64i-go-tools: ## Go's tools built for linux/riscv64 and run on rv64i, each run byte for byte the amd64 builds' native run (bin/rv64i go-check --tools [TOOL...]; TOOLS=gofmt|vet|compile)
+	bin/rv64i go-check --tools $(TOOLS)
+rv64i-go-record: ## rv64i's Go programs' and tools' runs recorded into test/asm/rv64i-go-results-riscv64.edn (bin/rv64i go-check --record-results, go-check --tools --record-results)
+	bin/rv64i go-check --record-results && bin/rv64i go-check --tools --record-results
+rv64i-goroot-check: ## goi's $GOROOT/test corpus built for linux/riscv64 and run on rv64i, by each test's own standard, against test/asm/rv64i-goroot-results-riscv64.edn (bin/rv64i goroot-check; JOBS=...)
+	bin/rv64i goroot-check --jobs $(or $(JOBS),4)
+rv64i-goroot-record: ## rv64i's $GOROOT/test check recorded (bin/rv64i goroot-check --record)
+	bin/rv64i goroot-check --record --jobs $(or $(JOBS),4)
 a64i-arbace-check: ## Arbace's own linux/arm64 executable (stage 0) on a64i: -e '(+ 1 2)', a REPL session and a namespace load, each equal to this arm64 CPU's run byte for byte, its lockstep equal to the first thread (bin/a64i arbace-check; AR25)
 	bin/a64i arbace-check
 x86i-light: ## x86i, the x86-64 integer machine (AX5.2): its light driver built alone by TamaGo's go into .tmp/x86i/x86i (bin/repr-asm x86i light)
@@ -754,6 +797,49 @@ repr-asm-table-check-arm64: ## the committed A64 tables equal to a fresh generat
 	bin/repr-asm --arch arm64 table check
 repr-asm-table-oracle-arm64: ## the oracle tier's, by hand: the LLVM table's instructions, AsmStrings and encodings against the host's llvm-tblgen 23.1.5 (bin/repr-asm --arch arm64 table oracle)
 	bin/repr-asm --arch arm64 table oracle
+.PHONY: repr-asm-table-riscv64 repr-asm-table-check-riscv64 repr-asm-table-oracle-riscv64 repr-asm-encode-riscv64 repr-asm-relax-riscv64
+.PHONY: repr-asm-objverdict-riscv64 repr-asm-objverdict-record-riscv64
+repr-asm-objverdict-riscv64: ## RV5: MC/RISCV's object tests by their own CHECK lines over Arbace's objects and views, and RV3's object-level errors, against test/asm/objverdict-results-riscv64.edn (bin/repr-asm --arch riscv64 object-verdict)
+	bin/repr-asm --arch riscv64 object-verdict
+repr-asm-objverdict-record-riscv64: ## RV5's object verdict recorded into test/asm/objverdict-results-riscv64.edn (bin/repr-asm --arch riscv64 object-verdict --record)
+	bin/repr-asm --arch riscv64 object-verdict --record
+repr-asm-table-riscv64: ## RV2: the riscv64 table regenerated, LLVM's RISCV.td records by Arbace's TableGen (bin/repr-asm --arch riscv64 table gen)
+	bin/repr-asm --arch riscv64 table gen
+repr-asm-table-check-riscv64: ## the committed riscv64 table equal to a fresh generation from llvm-project 23.1.5's RISC-V .td (bin/repr-asm --arch riscv64 table check)
+	bin/repr-asm --arch riscv64 table check
+repr-asm-encode-riscv64: ## RV3: MC/RISCV's standard files, every stated encoding and error by arbace.repr.asm.riscv64.enc, against test/asm/encode-results-riscv64.edn (bin/repr-asm --arch riscv64 encode-check)
+	bin/repr-asm --arch riscv64 encode-check
+repr-asm-relax-riscv64: ## RV3: branch relaxation, the stated targets of MC/RISCV's relaxation tests against the layout's (bin/repr-asm --arch riscv64 relax-check)
+	bin/repr-asm --arch riscv64 relax-check
+.PHONY: repr-asm-lld-riscv64 repr-asm-lld-record-riscv64 repr-asm-lld-objects-riscv64
+repr-asm-lld-riscv64: ## RV6: lld's riscv tests and P4 by their CHECK lines, Arbace's assembler, linker with relaxation and views, against test/asm/lld-results-riscv64.edn, its classes and controls (bin/repr-asm --arch riscv64 lld-check)
+	bin/repr-asm --arch riscv64 lld-check
+repr-asm-lld-record-riscv64: ## RV6's check recorded into test/asm/lld-results-riscv64.edn (bin/repr-asm --arch riscv64 lld-check --record)
+	bin/repr-asm --arch riscv64 lld-check --record
+repr-asm-lld-objects-riscv64: ## the oracle tier's, by hand: llvm-mc's objects and ld.lld's outputs of lld's riscv tests' RUN lines in DIR (bin/repr-asm --arch riscv64 lld-objects DIR; DIR=...)
+	bin/repr-asm --arch riscv64 lld-objects $(DIR)
+.PHONY: rv64i-torture-verify rv64i-torture-check rv64i-torture-run rv64i-torture-eval rv64i-torture-make rv64i-torture-native
+rv64i-torture-verify: ## RV7: the torture packs' SHA-256 pins and manifests (bin/rv64i-torture verify)
+	bin/rv64i-torture verify
+rv64i-torture-check: ## RV7: the torture packs assembled and linked by Arbace's own tools into static ELFs, against test/asm/rv64i/torture-aot-results.edn, its classes and controls (bin/rv64i-torture check; 40 minutes)
+	bin/rv64i-torture check
+rv64i-torture-run: ## RV7: the packs' ELFs run on rv64i, exit 0 the verdict, against test/asm/rv64i/torture-run-results.edn (bin/rv64i-torture run; 2 minutes)
+	bin/rv64i-torture run
+rv64i-torture-native: ## the oracle tier's, by hand: the run record's failures built for x86-64 by the host's clang 23 and gcc and run natively, against test/asm/rv64i/torture-native-results.edn: the triage's evidence (bin/rv64i-torture native)
+	bin/rv64i-torture native
+rv64i-torture-eval: ## RVS48 (b): a sample of the packs (test/asm/rv64i/torture-eval-sample.txt) on rv64i's eval route over relaxed and --no-relax links, held to the AOT route (bin/rv64i-torture eval)
+	bin/rv64i-torture eval
+rv64i-torture-make: ## the oracle tier's, by hand: clang 23 and gcc 16.2 compile gcc's torture programs, musl and compiler-rt's builtins to the packs (bin/rv64i-torture make)
+	bin/rv64i-torture make
+repr-asm-table-oracle-riscv64: ## the oracle tier's, by hand: the riscv64 table's instructions, pseudo-instructions, aliases, compress patterns, extensions, ... against the host's llvm-tblgen (bin/repr-asm --arch riscv64 table oracle)
+	bin/repr-asm --arch riscv64 table oracle
+.PHONY: repr-asm-decode-riscv64 repr-asm-decode-record-riscv64 repr-asm-decode-cross-riscv64
+repr-asm-decode-cross-riscv64: ## RV4's cross-check: decode-check's cases decoded by Arbace and by Go's riscv64asm (the rvgo driver), agreement by class against test/asm/decode-cross-riscv64.edn (bin/repr-asm --arch riscv64 decode-cross)
+	bin/repr-asm --arch riscv64 decode-cross
+repr-asm-decode-riscv64: ## RV4: riscv64's decoder and canonical printer, Disassembler/RISCV's CHECK lines and MC/RISCV's stated encodings, against test/asm/decode-results-riscv64.edn (bin/repr-asm --arch riscv64 decode-check [dis|enc]; LEVELS=...)
+	bin/repr-asm --arch riscv64 decode-check $(LEVELS)
+repr-asm-decode-record-riscv64: ## RV4's decode check recorded into test/asm/decode-results-riscv64.edn (bin/repr-asm --arch riscv64 decode-check --record)
+	bin/repr-asm --arch riscv64 decode-check --record $(LEVELS)
 repr-asm-encode-check-arm64: ## AR2's encode check: MC/AArch64's stated encodings, CHECK texts and error lines against test/asm/encode-results-arm64.edn, its classes and controls (bin/repr-asm --arch arm64 encode-check [CORPUS...]; CORPORA=...)
 	bin/repr-asm --arch arm64 encode-check $(CORPORA)
 repr-asm-encode-record-arm64: ## AR2's encode check recorded into test/asm/encode-results-arm64.edn (bin/repr-asm --arch arm64 encode-check --record)

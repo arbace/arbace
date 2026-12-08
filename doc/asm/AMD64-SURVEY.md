@@ -2253,3 +2253,7 @@ x86-branch-relaxation 4 :view-llvm-objdump, views not built), 18 controls failin
 files with an i386 or 16-bit object run: 135 of 135 texts (abs8's 2 :elf32 rows met); object-check 89 of 89 byte for byte and arm64's
 16 of 16 (ELF64 unchanged). After: print 195,791 / 723 / 0, AOT 108 / 0 / 0. Left: x32 (7 beside lines), gnux32-dwarf-gen's -g, the two
 views.
+
+Since 2026-12-07 (branch `asm-follow-1207`) the shared linker lays out `.relro_padding` as lld does (RVS74 (a)), refuses an
+STT_GNU_IFUNC on this target (RVS75 (b)), keeps `.eh_frame`'s ZERO terminator (RVS77 (a)) and applies the relocations of non-allocated
+sections (review 613's F1): doc/asm/RISCV64-SURVEY.md, "As built: RVS74, RVS75, RVS77".

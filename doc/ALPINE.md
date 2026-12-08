@@ -17,18 +17,32 @@ cloud-utils-growpart, curl, e2fsprogs, file, ghc, git, linux-headers, make,
 openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67:
 
 ```sh
-apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bubblewrap cabal \
-  cargo chez-scheme chrony clang clojure cloud-init coreutils cpio cups-dev dhcpcd diffutils \
-  doas dosfstools e2fsprogs-extra fastfetch findutils fontconfig-dev gcc-cross-embedded gdb \
-  github-cli go grep grub-efi happy hdparm htop hyperfine joker linux-virt maven mosh mount \
-  newlib nvme-cli ocaml5-compiler-libs openjdk25-src openssh openssh-server-pam perf pigz procps proot py3-pip \
-  qemu-aarch64 qemu-guest-agent qemu-system-aarch64 reptyr rsync sed strace tmux tree ugrep util-linux-misc vim \
-  wget zellij zip
+apk add alex alpine-base alpine-sdk alsa-lib-dev atop autoconf automake bat bison bubblewrap cabal \
+  cargo chez-scheme chibi-scheme chrony clang clojure cloud-init coreutils cpio cups-dev dhcpcd \
+  diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex \
+  fontconfig-dev gcc-cross-embedded gdb github-cli go grep grub-efi happy hdparm htop hyperfine \
+  icu-data-en ifupdown-ng joker linux-virt lld23=23.1.5-r0 llvm23 llvm23-test-utils maven mkinitfs \
+  mosh mount newlib nodejs nvme-cli ocaml5-compiler-libs openjdk25-jdk openssh \
+  openssh-client-default openssh-server-pam perf pigz procps proot py3-pip qemu-aarch64 \
+  qemu-guest-agent qemu-system-aarch64 reptyr rsync sed strace tmux tree ugrep util-linux-misc vim \
+  wabt wasmtime wget zellij zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
 612-1 (b): its runs capped at `JAVA_CHECK_INTERP_CPUS` processors by their CPU affinity; the level refuses to run uncapped
 without taskset), so the line above holds 68.
+
+`bison`, `elfutils-dev` and `flex` were installed on 2026-12-07 for kernel-demo's reference kernel build (Linux 7.3.8's
+Kbuild: kconfig's parser, objtool's libelf; doc/KERNEL-DEMO-SURVEY.md, KDS3), and added to this line by the user's decision of the
+same day, so the line above holds 71. The same day the user decided to match the line to the host ("Match the host"): it gains the eight
+packages installed since without a place on it, chibi-scheme (Scheme's oracle tier, below), ffmpeg (the user's, below),
+lld23 at 23.1.5-r0 and llvm23 with llvm23-test-utils (the LLVM, C++ and assembly crops' oracle tiers, below), nodejs,
+wabt and wasmtime (WebAssembly's oracle tier, doc/wasm/WASM-SURVEY.md), and loses openjdk25-src, no longer installed.
+Without openjdk25-src's dependencies the line's closure no longer holds a provider of six names that have several
+(`/bin/sh`, `icu-data`, `ifupdown-any`, `initramfs-generator`, `java-jdk`, `openssh-client`), so the user put the
+installed ones in world (`apk add busybox-binsh icu-data-en ifupdown-ng mkinitfs openjdk25-jdk openssh-client-default`, all six
+installed already, by the rule `check` holds, below). busybox-binsh is then implied by the line's other names, so the line names
+the five others and holds 83; `check` confirms it (world 103 entries, the closure with `install_if` the 661 installed).
 
 None of the 67 is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 485 packages, and the other 75 come by
@@ -38,7 +52,8 @@ like. apk adds those on its own when what they name is present.
 Packages installed on the host after 2026-10-12 for the user's own use are outside Arbace's set
 and not in the line above: ffmpeg, installed to watch the user's screen recording about Moshi
 (the touch terminal, [IOS-REPL-SURVEY.md](IOS-REPL-SURVEY.md)), and kept by the user's choice
-(2026-10-16). With it world holds 85, `bin/alpine-env world` derives a line of 68 (the 67 and
+(2026-10-16). (Since 2026-12-07 the line above names it too, by the user's decision to match the line to the host:
+ffmpeg was installed to capture images from a short video the user recorded of the Moshi app's interface on the phone.) With it world holds 85, `bin/alpine-env world` derives a line of 68 (the 67 and
 ffmpeg), and 636 packages are installed; `check` confirms that line.
 
 `bin/alpine-env` derives and checks it:

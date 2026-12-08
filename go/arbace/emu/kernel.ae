@@ -15,7 +15,8 @@
     ^{:line 15 :tag uint64} MmapNext ; the top of mmap's area (topDown)
     ^{:tag uint64} StackLow ; the stack's area's bottom: mmap's hint is taken below it (queue 302: arm64's, not x86-64's)
     ^{:tag (slice (* sharedMap))} shared
-    ^{:tag (map uint64 bool)} anonShared)) ; the pages of shared anonymous mappings (AR24: madvise's MADV_DONTNEED keeps them)
+    ^{:tag (map uint64 bool)} anonShared ; the pages of shared anonymous mappings (AR24: madvise's MADV_DONTNEED keeps them)
+    ^{:tag (* Procs) :doc "Procs, when set (rv64i's and a64i's drivers, RV9+), is the process's children: vfork and execve run (proc.go); nil, they are ENOSYS.\n"} Procs))
 
 
 (go/type sharedMap "sharedMap is a shared file mapping (MAP_SHARED, AR23, queue 295): its pages [Base, Base+Size) hold the file's bytes from Off
@@ -144,7 +145,9 @@ failure not yet reported (msync's MS_SYNC reports it, as Linux's fsync of the ma
       (return 0 nil))
     (case [25] ; mremap
       (return (- eNOMEM) nil))
-    (case [56 57 58 59 435] ; clone, fork, vfork, execve, clone3: one thread, no exec (AX5)
+    (case [109 112 121 124] ; setpgid, setsid, getpgid, getsid (RV9+): the host process's, which is the guest's own
+      (return (hostProcCall n a1 a2) nil))
+    (case [56 57 58 59 435] ; clone, fork, vfork, execve, clone3: one thread, no exec (AX5); rv64i and a64i answer them first (proc.go)
       (return (- eNOSYS) nil))
     (case [0 1 17 18] ; read, write, pread64, pwrite64: a buffer over adjacent mappings (AR21)
       (let [oi -1]
@@ -272,11 +275,11 @@ highest 2 MiB-aligned address that holds size bytes: the gap's start rounded up 
 
 
 (go/method share "share records the shared file mapping [a, a+size) of fd from off (AR23, queue 295): when fd is open for writing, with a
-descriptor of its own (fcntl F_DUPFD from sharedFdBase: the program's numbers stay Linux's) and its bytes as read in.
+descriptor of its own (fcntl F_DUPFD_CLOEXEC from sharedFdBase: the program's numbers stay Linux's, and no execve passes it on, RV9+) and its bytes as read in.
 " [^{:tag (* Kernel)} k ^uint64 a ^uint64 size ^uint64 off ^uint64 fd ^bool mayWrite]
   (let [m (addr (lit sharedMap :Base a :Size size :Off off :Fd -1 :MayWrite mayWrite))]
     (when mayWrite
-      (let [(values d _) (.passthru k 72 fd 0 sharedFdBase 0 0 0)
+      (let [(values d _) (.passthru k 72 fd 1030 sharedFdBase 0 0 0)
             (values b _) (.ReadBytes (.-AS k) a (conv int size))]
         (set! (.-Fd m) d)
         (set! (.-Shadow m) b)))
@@ -412,7 +415,7 @@ descriptor of its own (m keeps its part on the left), else m's.
       (set! (.-Shadow r) (subslice (.-Shadow m) d)))
 
     (when (and dup (>= (.-Fd m) 0))
-      (let [(values fd _) (.passthru k 72 (conv uint64 (.-Fd m)) 0 sharedFdBase 0 0 0)]
+      (let [(values fd _) (.passthru k 72 (conv uint64 (.-Fd m)) 1030 sharedFdBase 0 0 0)]
         (set! (.-Fd r) fd)))
 
     r))

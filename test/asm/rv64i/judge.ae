@@ -1,0 +1,134 @@
+(ns asm.rv64i-judge
+  "rv64i's check's judge (RV7; test/asm/rv64i/check.bash): each program's two runs (AOT: its bytes decoded; eval: its forms
+  lowered) by its stated verdict (arbace.asm.link/verdict: `# exit:`, `# stdout:`), the two runs equal, its forms check whole;
+  the controls, each of which must fail; the coverage (the instructions the AOT runs executed among those rv64i claims).
+  Held to test/asm/rv64i/known.edn (written by --record; --relax's known-relax.edn, --no-relax's known-no-relax.edn): every
+  program's row as recorded, every instruction executed when recorded executed still."
+  (:require [arbace.asm.link :as link]
+            [arbace.string :as str]))
+
+(defn- slurp? [p] (let [f (java.io.File. ^String p)] (when (.exists f) (slurp f :encoding "ISO-8859-1"))))
+
+(defn- tsv [p] (into {} (for [l (str/split-lines (or (slurp? p) "")) :when (seq l) :let [[n c d] (str/split l #"\t" -1)]] [n [c d]])))
+
+(defn- run-of [work n tag]
+  (when-let [st (slurp? (str work "/" n "." tag ".status"))]
+    [(Long/parseLong (str/trim st)) (or (slurp? (str work "/" n "." tag ".out")) "")]))
+
+(defn- meets? [[st out] v] (and (= st (:exit v)) (= out (:stdout v))))
+
+(defn- forms-ok [^String fc]
+  (when-let [[_ a b] (and fc (re-find #"forms-check: (\d+) of (\d+) equal, 0 differ, 0 not lowered, 0 not decoded" fc))]
+    (when (= a b) (str "forms " a "/" b))))
+
+(defn row
+  "A program's [RESULT DETAIL]."
+  [work src n]
+  (let [v (link/verdict (slurp src))
+        [ca da] (get (tsv (str work "/build.tsv")) n)
+        [ce de] (get (tsv (str work "/build-eval.tsv")) n)
+        aot (run-of work n "aot") ev (run-of work n "eval")
+        fc (forms-ok (slurp? (str work "/" n ".fc")))]
+    (cond (not= ca "built") [:fail (str "AOT not built: " ca " " da)]
+          (not= ce "built") [:fail (str "eval not built: " ce " " de)]
+          (not (meets? aot v)) [:fail (str "AOT: status " (first aot) ", stdout " (pr-str (second aot)) "; stated " (:exit v) ", " (pr-str (:stdout v)))]
+          (not (meets? ev v)) [:fail (str "eval: status " (first ev) ", stdout " (pr-str (second ev)) "; stated " (:exit v) ", " (pr-str (:stdout v)))]
+          (not= aot ev) [:fail "eval and AOT differ"]
+          (nil? fc) [:fail (str "forms check: " (last (str/split-lines (or (slurp? (str work "/" n ".fc")) "none"))))]
+          :else [:pass fc])))
+
+(defn routes
+  "A program's rows by route, [[ID RESULT REASON]...] (RV9, the REAP cells: test/asm/rv64i-results-riscv64.edn): eval/NAME its
+  forms' run by its stated verdict, aot/NAME its bytes' run by it, forms/NAME its forms check whole and the two runs equal."
+  [work src n]
+  (let [v (link/verdict (slurp src))
+        [ca da] (get (tsv (str work "/build.tsv")) n)
+        [ce de] (get (tsv (str work "/build-eval.tsv")) n)
+        aot (run-of work n "aot") ev (run-of work n "eval")
+        fcs (slurp? (str work "/" n ".fc"))
+        fc (forms-ok fcs)
+        r (fn [ok why] (if ok [:pass ""] [:fail why]))
+        st (fn [[s o]] (str "status " s ", stdout " (pr-str o) "; stated " (:exit v) ", " (pr-str (:stdout v))))]
+    [(into [(str "eval/" n)] (r (and (= ce "built") (meets? ev v)) (if (= ce "built") (st ev) (str "not built: " ce " " de))))
+     (into [(str "aot/" n)] (r (and (= ca "built") (meets? aot v)) (if (= ca "built") (st aot) (str "not built: " ca " " da))))
+     (into [(str "forms/" n)] (r (and fc (= aot ev)) (if fc "eval and AOT differ" (str "forms check: " (last (str/split-lines (or fcs "none")))))))]))
+
+(def results-path "test/asm/rv64i-results-riscv64.edn")
+
+(defn results-text [rows]
+  (str ";; rv64i's check by route (bin/rv64i check --record; test/asm/rv64i/judge.ae; doc/asm/RISCV64-SURVEY.md, \"As built: RV9\"): each\n"
+       ";; program of test/asm/rv64i/ run on rv64i from its forms (eval/NAME: laid out by Arbace's assembler and linker, never encoded,\n"
+       ";; each form lowered by rv64i) and from its linked bytes (aot/NAME: decoded by rv64i), each by its header's stated verdict, and its\n"
+       ";; forms against its decoded words with the two runs equal (forms/NAME): :pass, else a class of test/asm/divergences-rv64i.edn.\n"
+       ";; Written with test/asm/rv64i/known.edn by the check, never by hand; read by bin/reap. Read with the Clojure reader.\n[\n"
+       (apply str (map #(str (pr-str %) "\n") (sort-by first rows))) "]\n"))
+
+(defn control
+  "A control's outcome: `differs` (it fails, as it must), `same` (it passed: the check is blind), `left` (it did not run)."
+  [work d [id kind subj ref]]
+  (let [src (str d "/" subj ".s")]
+    (case kind
+      ("inject" "tmp-missing") (if-let [r (run-of work subj (str "inject-" id))] (if (meets? r (link/verdict (slurp src))) "same" "differs") "left")
+      "eval-inject" (if-let [r (run-of work subj (str "inject-" id))] (if (= r (run-of work subj "aot")) "same" "differs") "left")
+      ("forms" "relax-blind-forms") (if-let [fc (slurp? (str work "/" subj ".forms-" id))] (if (forms-ok fc) "same" "differs") "left")
+      ;; (--relax: the eval laid out blind to the relaxation, its run held to the relaxed AOT run)
+      "relax-blind-run" (if-let [r (run-of work subj (str "blind-" id))] (if (= r (run-of work subj "aot")) "same" "differs") "left")
+      "verdict" (if-let [r (run-of work subj "aot")] (if (meets? r (link/verdict (slurp (str d "/" ref ".s")))) "same" "differs") "left")
+      "eval-verdict" (if-let [r (run-of work subj "eval")] (if (meets? r (link/verdict (slurp (str d "/" ref ".s")))) "same" "differs") "left"))))
+
+(defn main
+  "The judgment of WORK's runs (bin/rv64i check): `known-file` the record's file in `d` (known.edn; --relax's known-relax.edn,
+  --no-relax's known-no-relax.edn), `ctl-files` the controls' files (controls.txt; --relax's with controls-relax.txt)."
+  [work d record partial & [known-file ctl-files]]
+  (let [names (for [l (str/split-lines (slurp (str work "/list"))) :when (seq l)] (str/split l #"\t"))
+        rows (into (sorted-map) (for [[n src] names] [n (row work src n)]))
+        ran (set (keys rows))
+        ctls (for [cf (if (seq ctl-files) (str/split ctl-files #"\s+") ["controls.txt"])
+                   l (str/split-lines (slurp (str d "/" cf)))
+                   :let [t (str/split (str/trim l) #"\s+")]
+                   :when (and (= 4 (count t)) (not (str/starts-with? (first t) "#")))]
+               t)
+        ctls (if (seq partial) (filter (fn [[_ k s r]] (and (ran s) (or (not (#{"verdict" "eval-verdict" "forms"} k)) (ran r)))) ctls) ctls)
+        couts (into (sorted-map) (for [c ctls] [(first c) (control work d c)]))
+        claimed (set (map #(first (str/split % #" ")) (str/split-lines (slurp (str work "/claimed.txt")))))
+        executed (into (sorted-set) (for [l (str/split-lines (or (slurp? (str work "/executed.txt")) "")) :when (seq l)] (first (str/split l #" "))))
+        known-path (str d "/" (if (seq known-file) known-file "known.edn"))
+        known (when-let [s (slurp? known-path)] (read-string s))
+        fails (volatile! 0)
+        fail! (fn [& xs] (vswap! fails inc) (println (apply str "FAIL: rv64i check: " xs)))]
+    ;; a program whose row is a failure recorded as it is now is reported, not failed (the record names it; a program another
+    ;; line is still writing, as the Linux layer's linux-signal.s at the record)
+    (doseq [[n [r dt]] rows]
+      (let [known-fail (and (not= r :pass) (not (seq record)) (= [r dt] (get-in known [:programs n])))]
+        (println (str "rv64i check: " n ": " (name r) (when (seq dt) (str " (" dt ")")) (when known-fail " [recorded]")))
+        (when (and (not= r :pass) (not known-fail)) (fail! n ": " dt))))
+    (doseq [[id o] couts]
+      (println (str "rv64i check: control " id ": " (if (= o "differs") "fails as it must" o)))
+      (when (not= o "differs") (fail! "control " id " " o)))
+    (let [un (remove claimed executed)]
+      (when (seq un) (fail! "executed, not claimed: " (str/join " " un))))
+    (println (str "rv64i check: coverage: " (count executed) " of " (count claimed) " claimed instructions executed"))
+    (let [rr (vec (mapcat (fn [[n src]] (routes work src n)) names))
+          rp (str (.getParent (.getParentFile (.getParentFile (java.io.File. ^String d)))) "/" results-path)]
+      ;; (the routes' record is the default mode's alone: --relax and --no-relax hold their runs to their own known files)
+      (cond (contains? #{"known-relax.edn" "known-no-relax.edn"} known-file) nil
+            (seq record) (when (zero? @fails) (spit rp (results-text rr)) (println "rv64i check: recorded" results-path))
+            (empty? partial) (when (not= (slurp? rp) (results-text rr)) (fail! results-path " differs from this run's rows (--record)"))))
+    (if (seq record)
+      (do (spit known-path
+                (str ";; rv64i's check's record (bin/rv64i check" (case known-file "known-relax.edn" " --relax" "known-no-relax.edn" " --no-relax" "")
+                     " --record; test/asm/rv64i/judge.ae): each program's result, the controls'\n"
+                     ";; outcomes and the instructions (rv64i claimed's names) the AOT runs executed. Written by the check, never by hand.\n"
+                     (pr-str {:programs rows :controls couts :executed (vec executed)}) "\n"))
+          (println "rv64i check: recorded" known-path))
+      (if-not known
+        (fail! "no record " known-path " (--record)")
+        (do (doseq [[n r] (:programs known) :when (or (empty? partial) (ran n))]
+              (when (not= r (get rows n)) (fail! n ": recorded " (pr-str r) ", now " (pr-str (get rows n)))))
+            (doseq [n (keys rows)] (when-not (contains? (:programs known) n) (fail! n ": not in the record")))
+            (when (empty? partial)
+              (let [lost (remove executed (:executed known))]
+                (when (seq lost) (fail! "executed when recorded, not now: " (str/join " " lost))))))))
+    (println (if (zero? @fails) "rv64i check: ok" (str "FAIL: rv64i check: " @fails " failures")))
+    (shutdown-agents)
+    (System/exit (if (zero? @fails) 0 1))))

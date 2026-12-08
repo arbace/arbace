@@ -39,6 +39,9 @@ arbace_crop_paths=(
   arbace/repr/asm.ae 'arbace/repr/asm/*'
   # the assembler of the assembly crops: TableGen, amd64's table generator, matcher, encoder and check (AX2)
   'arbace/asm/*'
+  # riscv64's second decoder, Go's riscv64asm as Go forms (RV4's Go side, RVS8 (a), RVS20 (a)): built only into the light driver
+  # rvgo (bin/repr-asm --arch riscv64 rvgo light); no key hashes asm/, listed as the crop's own Go forms
+  'asm/riscv64/go/*'
   # repr/wasm, WebAssembly's bridge, and the Wasm crop's namespaces (arbace.wasm.*: the validator, w2g, the check; doc/wasm/WASM-SURVEY.md
   # §13.2, WAS24 (a), WA1)
   arbace/repr/wasm.ae 'arbace/repr/wasm/*' 'arbace/wasm/*'
@@ -58,6 +61,8 @@ arbace_crop_paths=(
   go/arbace/hs.ae 'go/arbace/hs/*'
   # x86i's (the x86-64 integer machine, AX5) and the frame of the machine emulators it runs on, a light driver (AXS51 (a))
   go/arbace/x86i.ae 'go/arbace/x86i/*' go/arbace/emu.ae 'go/arbace/emu/*' go/arbace/a64i.ae 'go/arbace/a64i/*'
+  # rv64i's (RISC-V's machine on the same frame, RV7; RVS20 (a))
+  go/arbace/rv64i.ae 'go/arbace/rv64i/*'
   # ci's functions of machine code on x86i (queue 522c): imported by tools/cirun and cf2g's programs, not by the executable's ci
   go/arbace/cix86.ae 'go/arbace/cix86/*'
   # wai's (the Wasm engine, a light driver; WAS6 (a), WA4)
@@ -73,6 +78,10 @@ arbace_crop_paths=(
   'bin/lib/oi/*' 'bin/lib/repr-cpp/*' 'bin/lib/cppi/*' 'bin/lib/rsi/*' 'bin/lib/hsi/*' 'bin/lib/si/*' 'bin/lib/pyi/*'
   'bin/lib/repr-haskell/*' 'bin/lib/repr-rust/*' 'bin/lib/repr-ocaml/*' 'bin/lib/repr-scheme/*' 'bin/lib/repr-python/*'
   'bin/lib/repr-llvm/*' 'bin/lib/crops/*' 'bin/lib/repr-wasm/*' 'bin/lib/wai/*'
+  # RV8 (RVS20 (a)): the riscv64 machine's script helpers (Go on rv64i: goroot-check, go-check)
+  'bin/lib/rv64i/*'
+  # RV7's torture packs (RVS20 (a)): bin/rv64i-torture's compiler wrapper, the oracle tier's (by hand)
+  'bin/lib/rv64i-torture/*'
 )
 # W-P3 (a) (doc/W-WINDOW.md, PYS30 (a)'s reason): the embedded crops' Go forms, which c2j's compilation of the namespaces never
 # depends on (it analyzes the runtime's classes, not their Go natives), stay out of arbace_runtime_key alone

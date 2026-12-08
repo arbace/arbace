@@ -15,9 +15,20 @@
        ";; (each CHECK line's text before an `encoding:`) held to the instructions printed in AT&T syntax: :stated, :met, the rest by class\n"
        ";; (:by, test/asm/divergences-print.edn), in Intel syntax for the runs that print Intel (AX3); the cross-syntax judge (AX3) under\n"
        ";; :cross, each AT&T instruction printed in Intel and read back to the same machine instruction: :stated, :met, the rest by class\n"
-       ";; (:by, test/asm/divergences-cross.edn). Written by `bin/repr-asm encode-check --record`. Read with the Clojure reader.\n"))
+       ";; (:by, test/asm/divergences-cross.edn); each level's unmet cases by class, :unmet {CLASS [LINE ...]} (RVS127, the user 2026-12-07:\n"
+       ";; the CHECK line's number, the statement's for :cross), a case met in the record unmet in a run a problem. Written by\n"
+       ";; `bin/repr-asm encode-check --record`. Read with the Clojure reader.\n"))
 
 (def failing #{:mismatch :rejected :crash :unpaired :intel-unread})
+
+(defn- newly-unmet
+  "RVS127 (the user, 2026-12-07): a level's cases by id, :unmet {CLASS [LINE ...]}; a recorded level that names its unmet cases (a
+  record made since, or one that met all) holds every case it met: a line the run leaves unmet that the record does not is a problem, whatever the counts."
+  [problems i what o r]
+  (when (or (contains? o :unmet) (= (:stated o) (:met o)))
+    (let [was (set (mapcat val (:unmet o)))]
+      (doseq [[c ls] (:unmet r) l ls :when (not (was l))]
+        (swap! problems conj (str i ": " what " line " l " met in the record, now " (name c)))))))
 
 (defn- read-run [work corpus]
   (vec (for [l (str/split-lines (slurp (str work "/encode.tsv"))) :when (seq l)
@@ -85,13 +96,15 @@
                     (when (not= (:stated ot) (:stated rt)) (swap! problems conj (str i ": print level stated " (:stated rt) ", recorded " (:stated ot))))
                     (when (< (long (or (:met rt) 0)) (long (:met ot))) (swap! problems conj (str i ": print level met " (:met rt) ", recorded " (:met ot))))
                     (doseq [c failing :when (> (long (get (:by rt) c 0)) (long (get (:by ot) c 0)))]
-                      (swap! problems conj (str i ": print level " (name c) " " (get (:by rt) c) ", recorded " (get (:by ot) c 0))))))
+                      (swap! problems conj (str i ": print level " (name c) " " (get (:by rt) c) ", recorded " (get (:by ot) c 0))))
+                    (newly-unmet problems i "print level" ot rt)))
                 (let [ox (:cross o) rx (:cross r)]
                   (when ox
                     (when (not= (:stated ox) (:stated rx)) (swap! problems conj (str i ": cross-syntax stated " (:stated rx) ", recorded " (:stated ox))))
                     (when (< (long (or (:met rx) 0)) (long (:met ox))) (swap! problems conj (str i ": cross-syntax met " (:met rx) ", recorded " (:met ox))))
                     (doseq [c failing :when (> (long (get (:by rx) c 0)) (long (get (:by ox) c 0)))]
-                      (swap! problems conj (str i ": cross-syntax " (name c) " " (get (:by rx) c) ", recorded " (get (:by ox) c 0))))))
+                      (swap! problems conj (str i ": cross-syntax " (name c) " " (get (:by rx) c) ", recorded " (get (:by ox) c 0))))
+                    (newly-unmet problems i "cross-syntax" ox rx)))
                 (when (and (:errors o) (< (long (first (:errors r [0 0]))) (long (first (:errors o)))))
                   (swap! problems conj (str i ": error lines met " (first (:errors r)) ", recorded " (first (:errors o))))))))
         (doseq [[i] oldm :when (and (not (seq partial)) (not (contains? runm i)))] (swap! problems conj (str "recorded, not run: " i)))))

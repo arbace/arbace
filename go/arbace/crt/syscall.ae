@@ -74,7 +74,23 @@
     ^{:line 60 :tag string} path
     ^{:line 61 :tag (slice sysDirent)} ents
     ^{:line 62 :tag bool} loaded
-    ^{:line 63 :tag int} pos))
+    ^{:line 63 :tag int} pos
+    ^{:tag int8 :doc "kind is whether a host read or write of the description may block (RV7, review 612 F1): 0 not known yet, 1 no (a regular
+file, a directory, a stream in memory), 2 yes (a pipe, a terminal, a socket: mayBlock); pend a read a signal interrupted, its bytes
+given to the next read.
+"} kind
+    ^{:tag (* ioOp)} pend))
+
+
+(go/type ioOp "ioOp is a host read or write that may block, done on a goroutine of its own while the thread that asked for it waits as
+the poller's waits do, the other threads running (RV7, review 612 F1: crt's host call held the scheduler's baton, and every other
+thread stopped): its bytes, the count done and the error, done closed at its end; off the bytes of a read already given.
+" (struct
+    ^{:tag (slice byte)} buf
+    ^int n
+    ^int off
+    ^error err
+    ^{:tag (chan bool)} done))
 
 
 (go/type sysDirent (struct
@@ -119,7 +135,13 @@
     ^{:tag string} Argv0
     ^{:tag (array 3 (* os/File))} StdFiles
     ^{:tag string :doc "Machine is uname's machine field (queue 311, review 306 F5: the emulated machine's, a64i's \"aarch64\"); empty, \"x86_64\".\n"} Machine
+    ^{:tag bool :doc "SyncIO makes every host read and write synchronous again, holding the baton (an injected fault: rv64i's control of\nRV7's fix, review 612 F1).\n"} SyncIO
+    ^{:tag (map any (chan bool)) :doc "ioTail is each host object's last ioOp's done (startIO): its ops run in the order the threads asked for them.\n"} ioTail
     ^{:tag bool} inChild
+    ^{:tag (chan bool) :doc "Wake, when not nil (rv64i's and a64i's child processes, RV9+), ends a thread's wait early as Interrupt does: a host
+signal for the machine (emu's WatchSignals) sends on it, so a sleep, a timed futex wait or a host I/O wait returns interrupted and
+the machine delivers the signal at the call's end. ci never sets it.
+"} Wake
     ^{:tag (map int (* childProc))} procs
     ^{:tag int} nextFake
     ^{:line 99 :tag time/Time} start))
@@ -513,7 +535,13 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (!= e 0)
             (return e))
 
-          (.sleep s d)
+          (let [(values left intr) (.sleep s d)]
+            ;; RV7 (review 612 F2): a signal that interrupted it: EINTR whatever SA_RESTART says, the time that remains in rem
+            (when intr
+              (when (!= a2 0)
+                (.Store64 m a2 (conv uint64 (/ left time/Second)))
+                (.Store64 m (+ a2 8) (conv uint64 (% left time/Second))))
+              (return (- eINTR))))
           (when (!= a2 0)
             (.Fill m a2 0 16))
 
@@ -563,6 +591,31 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (return 0)))
       (case [72]
         (return (.fcntl s (fdArg a1) (conv int (conv int32 a2)) a3)))
+      (case [73] ; flock (RV9+: the go command's cache locks its files): the host's flock on the file; a blocking lock tried without
+        ;; blocking, the other threads running and a short wait between tries, a signal ending the wait (-ERESTARTSYS)
+        (let [of (.getIO s (fdArg a1))]
+          (when (== of nil)
+            (return (- eBADF)))
+
+          (when (== (.-f of) nil)
+            (return (- eINVAL)))
+
+          (let [how (conv int (conv int32 a2))
+                fd (conv int (.Fd (.-f of)))]
+            (while true
+              (let [err (syscall/Flock fd (bit-or how syscall/LOCK_NB))]
+                (when (== err nil)
+                  (return 0))
+
+                (when (or (!= err syscall/EWOULDBLOCK) (!= (bit-and how syscall/LOCK_NB) 0))
+                  (return (eno err)))
+
+                (when (or (.interrupted s) (.woke s))
+                  (return (- ERestartSys)))
+
+                (.Yield s)
+                (when (.nap s (* 2 time/Millisecond))
+                  (return (- ERestartSys))))))))
       (case [74 75] ; fsync, fdatasync
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
@@ -583,6 +636,64 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return (- eINVAL)))
 
           (return (errOrZero (.Truncate (.-f of) (conv int64 a2))))))
+      ;; RV7 (review 612 F3): fchmod, fchown, fchdir, truncate, statfs and fstatfs (Go's os and syscall on riscv64 and arm64; emu's
+      ;; table gives them their generic numbers)
+      (case [91 93] ; fchmod, fchown: the description's host file (an O_PATH descriptor EBADF); a stream crt keeps in memory has none
+        (let [of (.getIO s (fdArg a1))]
+          (when (== of nil)
+            (return (- eBADF)))
+
+          (when (== (.-f of) nil)
+            (return 0))
+
+          (if (== n 91)
+            (return (errOrZero (.Chmod (.-f of) (conv os/FileMode (bit-and a2 07777)))))
+            (return (errOrZero (.Chown (.-f of) (conv int (conv int32 a2)) (conv int (conv int32 a3))))))))
+      (case [81] ; fchdir: the directory's path the cwd (an O_PATH descriptor's too, as Linux)
+        (let [of (.get s (fdArg a1))]
+          (when (== of nil)
+            (return (- eBADF)))
+
+          (when (not (.-dir of))
+            (return (- eNOTDIR)))
+
+          (set! (.-cwd s) (.-path of))
+          (return 0)))
+      (case [76] ; truncate: a negative length EINVAL, a directory EISDIR (Linux's vfs_truncate)
+        (let [(values p e) (.resolve s sysAtFDCWD (.CString m a1))]
+          (when (!= e 0)
+            (return e))
+
+          (when (< (conv int64 a2) 0)
+            (return (- eINVAL)))
+
+          (when [(values fi err) (os/Stat p)] (and (== err nil) (.IsDir fi))
+            (return (- eISDIR)))
+
+          (return (errOrZero (os/Truncate p (conv int64 a2))))))
+      (case [137 138] ; statfs, fstatfs: the host's struct statfs (120 bytes, x86-64's and the generic 64-bit layout alike)
+        (let [^string p ""
+              ^{:tag (* os/File)} f nil]
+          (if (== n 137)
+            (let [(values q e) (.resolve s sysAtFDCWD (.CString m a1))]
+              (when (!= e 0)
+                (return e))
+
+              (set! p q))
+            (let [of (.get s (fdArg a1))]
+              (when (== of nil)
+                (return (- eBADF)))
+
+              (set! (values p f) (values (.-path of) (.-f of)))
+              (when (and (== f nil) (== p ""))
+                (set! p (.-cwd s)))))
+
+          (let [(values b err) (hostStatfs p f)]
+            (when (!= err nil)
+              (return (eno err)))
+
+            (copy (.W m a2 120) b)
+            (return 0))))
       (case [79] ; getcwd
         (let [b (append (conv (slice byte) (.-cwd s)) 0)]
           (when (> (conv uint64 (len b)) a2)
@@ -750,7 +861,13 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
               (set! d - (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec))))
 
             (when (> d 0)
-              (.sleep s d))
+              (let [(values left intr) (.sleep s d)]
+                ;; RV7 (review 612 F2): interrupted, EINTR (as nanosleep), and a relative sleep's remaining time in rem
+                (when intr
+                  (when (and (== (bit-and a2 1) 0) (!= a4 0))
+                    (.Store64 m a4 (conv uint64 (/ left time/Second)))
+                    (.Store64 m (+ a4 8) (conv uint64 (% left time/Second))))
+                  (return (- eINTR)))))
 
             (return 0))))
       (case [318] ; getrandom
@@ -781,6 +898,13 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
     (return (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec)) 0)))
 
 
+(go/method ClockNs "ClockNs is clock id's time in nanoseconds as clock_gettime gives it to the program (RV7, review 612 F3: emu's timers'
+wall clocks), false for a clock crt does not know.
+" [^{:tag (* Sys)} s ^int id] :results [int64 bool]
+  (let [(values sec nsec ok) (.clockNow s id)]
+    (return (+ (* sec 1000000000) nsec) ok)))
+
+
 ^{:go/end 652} (go/method clockNow [^{:tag (* Sys)} s ^int id] :results [^int64 sec ^int64 nsec ^bool ok]
   (when (or (< id 0) (> id 11))
     (return 0 0 false))
@@ -793,7 +917,16 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
     (return (/ d 1.0E9) (% d 1.0E9) true)))
 
 
-^{:go/end 663} (go/method doRead ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b]
+^{:go/end 663} (go/method doRead "doRead reads b from the description: with several threads and a description whose host read may block, on a
+goroutine of its own (startIO) while the thread waits (takeRead); else the host's read, as before.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b]
+  (when (!= (.-pend of) nil)
+    (return (.takeRead s of b)))
+
+  (when (and (.threaded s) (.mayBlock of))
+    (set! (.-pend of) (.startIO s of true (make (slice byte) (len b))))
+    (return (.takeRead s of b)))
+
   ^{:go/breaks [[4 662]]} (let [(values k err) (.read of b)]
     (when (> k 0)
       (return (conv int64 k)))
@@ -804,12 +937,152 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
     0))
 
 
-^{:go/end 671} (go/method doWrite ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b]
+^{:go/end 671} (go/method doWrite "doWrite writes b to the description: with several threads and a description whose host write may block, b copied and
+written on a goroutine of its own while the thread waits (not interrupted: a signal waits for its end, a choice); else the host's
+write, as before.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b]
+  (when (and (.threaded s) (.mayBlock of))
+    (let [c (make (slice byte) (len b))]
+      (copy c b)
+      (let [op (.startIO s of false c)]
+        (.awaitIO s op false)
+        (when (and (!= (.-err op) nil) (== (.-n op) 0))
+          (return (eno (.-err op))))
+
+        (return (conv int64 (.-n op))))))
+
   (let [(values k err) (.write of b)]
     (when (and (!= err nil) (== k 0))
       (return (eno err)))
 
     (conv int64 k)))
+
+
+(go/method threaded "threaded is whether the program runs several threads (crt's scheduler with more than one live).\n" ^bool [^{:tag (* Sys)} s]
+  (and (!= (.-Sched s) nil) (> (.-live (.-Sched s)) 1) (not (.-SyncIO s))))
+
+
+(go/method mayBlock "mayBlock is whether a host read or write of the description may block (RV7, review 612 F1): its host file (a standard
+stream's when it is one) neither regular nor a directory: a pipe, a terminal, a socket. A stream in memory never blocks.
+" ^bool [^{:tag (* sysFile)} of]
+  (when (== (.-kind of) 0)
+    (set! (.-kind of) 1)
+    (let [f (.-f of)]
+      (when (== f nil)
+        (when [(values x ok) (assert (* os/File) (.-rd of))] ok
+          (set! f x))
+        (when [(values x ok) (assert (* os/File) (.-wr of))] ok
+          (set! f x)))
+      (when (and (!= f nil) (not (.-dir of)))
+        (when [(values fi err) (.Stat f)] (and (== err nil) (not (.IsRegular (.Mode fi))) (not (.IsDir fi)))
+          (set! (.-kind of) 2)))))
+
+  (== (.-kind of) 2))
+
+
+(go/method startIO "startIO starts a host read (into buf) or write (of buf) of the description on a goroutine of its own, after the last op
+on the same host object (ioTail), so the host sees them in the order the threads asked.
+" ^{:tag (* ioOp)} [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^bool read ^{:tag (slice byte)} buf]
+  (let [op (addr (lit ioOp :buf buf :done (make (chan bool))))
+        ^any key (.-wr of)]
+    (cond
+      (!= (.-f of) nil)
+      (set! key (.-f of))
+      read
+      (set! key (.-rd of)))
+
+    (when (== (.-ioTail s) nil)
+      (set! (.-ioTail s) (lit (map any (chan bool)))))
+
+    (let [prev (aget (.-ioTail s) key)]
+      (aset (.-ioTail s) key (.-done op))
+      (go ((fn []
+             (when (!= prev nil)
+               (<! prev))
+
+             (if read
+               (set! (values (.-n op) (.-err op)) (.read of (.-buf op)))
+               (set! (values (.-n op) (.-err op)) (.write of (.-buf op))))
+
+             (close (.-done op)))))
+      op)))
+
+
+(go/const ^{:tag time/Duration :val 200000 :doc "ioSlice is a waiting host op's real wait between two looks, when no other thread is runnable.\n"} ioSlice (* 200 time/Microsecond))
+
+
+(go/method nap "nap is a real wait of d, ended early by Wake (RV9+): true when Wake ended it.\n" ^bool [^{:tag (* Sys)} s ^time/Duration d]
+  (when (== (.-Wake s) nil)
+    (time/Sleep d)
+    (return false))
+
+  (when (<= d 0)
+    (return false))
+
+  (let [tm (time/NewTimer d)]
+    (defer (.Stop tm))
+    (select
+      (case (<! (.-C tm))
+        (return false))
+      (case (<! (.-Wake s))
+        (return true)))))
+
+
+(go/method woke "woke is whether Wake has fired since the last look (RV9+), consumed.\n" ^bool [^{:tag (* Sys)} s]
+  (when (== (.-Wake s) nil)
+    (return false))
+
+  (select
+    (case (<! (.-Wake s))
+      (return true))
+    (default
+      (return false))))
+
+
+(go/method awaitIO "awaitIO waits for op as epollWait waits (rv64i's and a64i's poller): the other runnable threads run (Yield), else a real
+wait of ioSlice; true at op's end, false when intr and a signal interrupted the wait (Interrupt's mark consumed).
+" ^bool [^{:tag (* Sys)} s ^{:tag (* ioOp)} op ^bool intr]
+  (let [tm (time/NewTimer ioSlice)]
+    (defer (.Stop tm))
+    (while true
+      (select
+        (case (<! (.-done op))
+          (return true))
+        (default))
+
+      (when (and intr (or (.interrupted s) (.woke s)))
+        (return false))
+
+      (.Yield s)
+      (.Reset tm ioSlice)
+      (select
+        (case (<! (.-done op))
+          (return true))
+        (case (<! (.-C tm))
+          (continue))))
+
+    true))
+
+
+(go/method takeRead "takeRead is a read's bytes from the description's pending op (pend), waited for (awaitIO): as many as b holds, the rest
+kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op kept: the restarted read, or the next, takes its bytes).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b]
+  (let [op (.-pend of)]
+    (when (not (.awaitIO s op true))
+      (return (- ERestartSys)))
+
+    (let [k (copy b (subslice (.-buf op) (.-off op) (.-n op)))]
+      (set! (.-off op) + k)
+      (when (>= (.-off op) (.-n op))
+        (set! (.-pend of) nil))
+
+      (when (> k 0)
+        (return (conv int64 k)))
+
+      (when (and (!= (.-err op) nil) (!= (.-err op) io/EOF))
+        (return (eno (.-err op))))
+
+      0)))
 
 
 
@@ -1103,8 +1376,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
               (.Store64 m (+ p (conv uint64 (* 8 w))) v)))))
 
-      (when (and (== cnt 0) (> d 0))
-        (.sleep s d))
+      (let [intr false]
+        (when (and (== cnt 0) (> d 0))
+          (let [(values _ i) (.sleep s d)]
+            (set! intr i)))
 
       (when (> d 0)
         (let [left (- d (time/Since start))]
@@ -1115,6 +1390,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (if tv
             (.Store64 m (+ tp 8) (conv uint64 (/ (% left time/Second) time/Microsecond)))
             (.Store64 m (+ tp 8) (conv uint64 (% left time/Second))))))
+
+        ;; RV7 (review 612 F2): a signal that interrupted the wait: EINTR (ERESTARTNOHAND: no restart after a handler)
+        (when intr
+          (return (- eINTR))))
 
       cnt)))
 

@@ -20,6 +20,12 @@
   [^{:val 110} eTIMEDOUT 110]
   [^{:val 4} eINTR 4])
 
+(go/const "ERestartSys is Linux's ERESTARTSYS (include/linux/errno.h): a wait a signal interrupted, the result -ERESTARTSYS, which
+the machine that delivers the signal turns into a restart of the call (the handler's SA_RESTART, or no handler run) or -EINTR (RV7,
+review 612 F2). Only a machine that calls Interrupt ever sees it.
+"
+  [^{:val 512} ERestartSys 512])
+
 (go/type Task
   "Task is one thread for the scheduler: its id, its thread pointer while it does not run, the address\nthe kernel clears and wakes at its exit (CLONE_CHILD_CLEARTID), its baton, what it waits for, and its\nthread-local storage while it does not run (ci's OnSwitch).\n"
   (struct
@@ -34,6 +40,9 @@
     ^{:tag bool} timed
     ^{:tag time/Time} deadline
     ^{:tag bool} woken
+    ^{:tag bool :doc "Intr is a signal for the task that interrupts its wait (Interrupt; RV7, review 612 F2): its futex wait, sleep or host I/O
+returns (-EINTR, -ERESTARTSYS), which consumes it; the machine clears it when it delivers the task's signals.
+"} Intr
     ^{:tag bool} exited
     ^{:tag int} code))
 
@@ -69,6 +78,42 @@
 (go/method Ready "Ready makes t runnable, last in the order.\n" [^{:tag (* Sys)} s ^{:tag (* Task)} t]
   (let [q (.Threads s)]
     (set! (.-run q) (append (.-run q) t))))
+
+(go/method Interrupt "Interrupt is a signal sent to t that t does not block (RV7, review 612 F2: rv64i's and a64i's kill, tkill and tgkill): t
+marked interrupted and, when it waits in blocked (a futex wait, a sleep), made runnable last, as Linux's signal_wake_up wakes an
+interruptible sleep; a wait or a host I/O call then returns its EINTR or ERESTARTSYS. A task that runs, or is runnable, finds the mark
+at its next wait (the machine delivers the signal at the instruction's end and clears it: ClearInterrupt).
+" [^{:tag (* Sys)} s ^{:tag (* Task)} t]
+  (let [q (.-Sched s)]
+    (when (or (== q nil) (== t nil) (.-exited t))
+      (return))
+    (set! (.-Intr t) true)
+    (range [i b (.-blocked q)]
+      (when (== b t)
+        (set! (.-blocked q) (append (subslice (.-blocked q) _ i) (spread (subslice (.-blocked q) (+ i 1)))))
+        (set! (.-woken t) false)
+        (set! (.-run q) (append (.-run q) t))
+        (return)))))
+
+(go/method ClearInterrupt "ClearInterrupt drops t's mark (the machine delivered its signals).
+" [^{:tag (* Sys)} s ^{:tag (* Task)} t]
+  (when (!= t nil)
+    (set! (.-Intr t) false)))
+
+(go/method interrupted "interrupted is whether the running thread was interrupted, the mark consumed.
+" ^bool [^{:tag (* Sys)} s]
+  (let [q (.-Sched s)]
+    (when (or (== q nil) (not (.-Intr (.-Cur q))))
+      (return false))
+    (set! (.-Intr (.-Cur q)) false)
+    (return true)))
+
+(go/func intrResult "intrResult is an interrupted wait's result: -EINTR for one Linux never restarts after a handler (timed: a timed futex
+wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
+" ^int64 [^bool timed]
+  (when timed
+    (return (- eINTR)))
+  (- ERestartSys))
 
 (go/method Start "Start is a new thread's first wait for its turn (on its goroutine, before it runs).\n" [^{:tag (* Sys)} s ^{:tag (* Task)} t]
   (.wait s t))
@@ -117,7 +162,9 @@
       (when (< best 0)
         (return nil))
       (let [t (aget (.-blocked q) best)]
-        (time/Sleep (time/Until (.-deadline t)))
+        ;; RV9+: Wake (a host signal for the machine) ends the sleep early, the task's wait then interrupted
+        (when (.nap s (time/Until (.-deadline t)))
+          (set! (.-Intr t) true))
         (set! (.-blocked q) (append (subslice (.-blocked q) _ best) (spread (subslice (.-blocked q) (+ best 1)))))
         (set! (.-woken t) false)
         (return t)))))
@@ -156,6 +203,8 @@
 (go/method futexWait "futexWait is FUTEX_WAIT and FUTEX_WAIT_BITSET with several threads: -EAGAIN when the word is not\nval, else the thread waits until a wake matching mask (0) or the deadline (-ETIMEDOUT).\n" ^int64 [^{:tag (* Sys)} s ^uint64 addr ^uint32 val ^bool timed ^time/Time deadline ^uint32 mask]
   (when (!= (.Load32 (.-M s) addr) val)
     (return (- eAGAIN)))
+  (when (.interrupted s)
+    (return (intrResult timed)))
   (let [q (.-Sched s)
         cur (.-Cur q)]
     (set! (.-futex cur) true)
@@ -169,6 +218,8 @@
     (set! (.-timed cur) false)
     (when (.-woken cur)
       (return 0))
+    (when (.interrupted s)
+      (return (intrResult timed)))
     (return (- eTIMEDOUT))))
 
 (go/method futexWake "futexWake wakes at most n threads waiting on addr whose mask meets mask, in the order they began to\nwait; to (when not 0) takes at most requeue more of them, moved to wait on to. It gives the number woken\nand the number moved.\n" [^{:tag (* Sys)} s ^uint64 addr ^int64 n ^uint32 mask ^uint64 to ^int64 requeue] :results [int64 int64]
@@ -227,7 +278,8 @@
             (when (!= (.Load32 m a1) (conv uint32 a3))
               (return (- eAGAIN)))
             (when timed
-              (time/Sleep (time/Until deadline))
+              (when (.nap s (time/Until deadline))
+                (return (- eINTR)))
               (return (- eTIMEDOUT)))
             (return 0))
           (return (.futexWait s a1 (conv uint32 a3) timed deadline mask))))
@@ -275,16 +327,33 @@
               (return w))))))
     (return (- eNOSYS))))
 
-(go/method sleep "sleep is nanosleep's wait: with several threads the others run meanwhile.\n" [^{:tag (* Sys)} s ^time/Duration d]
+(go/method sleep "sleep is nanosleep's wait: with several threads the others run meanwhile. An interrupted sleep (Interrupt) ends early:
+the time that remains and true.
+" [^{:tag (* Sys)} s ^time/Duration d] :results [time/Duration bool]
   (let [q (.-Sched s)]
     (when (or (== q nil) (== (.-live q) 1))
-      (time/Sleep d)
-      (return))
-    (let [cur (.-Cur q)]
+      (let [end (.Add (time/Now) d)]
+        (when (.nap s d)
+          (let [r (time/Until end)]
+            (when (< r 0)
+              (set! r 0))
+            (return r true))))
+      (return 0 false))
+    (when (.interrupted s)
+      (return d true))
+    (let [cur (.-Cur q)
+          end (.Add (time/Now) d)]
       (set! (.-timed cur) true)
-      (set! (.-deadline cur) (.Add (time/Now) d))
+      (set! (.-deadline cur) end)
       (.block s)
-      (set! (.-timed cur) false))))
+      (set! (.-timed cur) false)
+      (when (.interrupted s)
+        (let [r (time/Until end)]
+          (when (< r 0)
+            (set! r 0))
+          (return r true)))
+      (return 0 false))))
+
 
 (go/method ExitTask "ExitTask ends the running thread (not the main one): its CLONE_CHILD_CLEARTID word cleared and woken,\nthe baton passed on; its goroutine then returns. When it was the last thread but a main thread that\ncalled exit(2), the program ends with code.\n" [^{:tag (* Sys)} s ^int code]
   (let [q (.-Sched s)

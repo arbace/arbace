@@ -1,0 +1,416 @@
+(ns arbace.asm.riscv64.lldcheck
+  "RV6's check (doc/asm/RISCV64-SURVEY.md §5.3, §14's RV6, \"As built: RV6\"): lld's riscv tests (the corpus lld-riscv,
+  lld/test/ELF/riscv* of llvm-project 23.1.5) judged by their own CHECK lines, no LLVM tool at check time. Each test's RUN
+  lines (continuations joined) run as lit runs them, in a directory of the test's own: the shell's part (rm, mkdir, cd,
+  split-file, echo, count, not, pipes, `2>&1`, `>`) by this namespace; llvm-mc by Arbace's assembler (RV5's riscv64 objects;
+  until they land, the objects llvm-mc 23.1.6 made by hand from the same RUN lines, a development input named by
+  REPR_ASM_LLD_OBJS, never made at check time); ld.lld by Arbace's linker (arbace.asm.riscv64.link, ld.lld's options as it
+  parses them); llvm-objdump, llvm-readelf, llvm-readobj and llvm-nm by Arbace's views (arbace.asm.riscv64.linkview); FileCheck
+  by arbace.asm.amd64.decode-check's FileCheck (its string and numeric variables, -D, --implicit-check-not). Every CHECK line
+  a FileCheck of the test judges is a case: met, failing, or classed by the cause that kept it from being judged (an
+  option or input the linker does not take yet, RV32's ELF32, a view not built), the class of the first command that could
+  not run. A line several runs judge fails when one fails, else passes when one passes, else takes the first run's class."
+  (:require [arbace.asm.amd64.decode-check :as dc]
+            [arbace.asm.riscv64.link :as rl]
+            [arbace.asm.riscv64.linkview :as v]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the shell (lit's: words, quotes, &&, ;, |, redirections)
+
+(defn- tokens
+  "The words and operators of a RUN line: strings, or the keywords :and :semi :pipe, or [:redirect OP]."
+  [^String s]
+  (let [n (count s) out (java.util.ArrayList.) cur (StringBuilder.)
+        flush! (fn [] (when (pos? (.length cur)) (.add out (str cur)) (.setLength cur 0)))]
+    (loop [i 0 q nil started false]
+      (if (>= i n)
+        (do (when (or started (pos? (.length cur))) (.add out (str cur))) (vec out))
+        (let [c (.charAt s i)]
+          (cond
+            q (if (= c (char q)) (recur (inc i) nil true)
+                  (if (and (= q \") (= c \\) (< (inc i) n)) (do (.append cur (.charAt s (inc i))) (recur (+ i 2) q true))
+                      (do (.append cur c) (recur (inc i) q true))))
+            (or (= c \') (= c \")) (recur (inc i) c true)
+            (= c \\) (do (when (< (inc i) n) (.append cur (.charAt s (inc i)))) (recur (+ i 2) nil true))
+            (Character/isWhitespace c) (do (when (or started (pos? (.length cur))) (.add out (str cur)) (.setLength cur 0)) (recur (inc i) nil false))
+            (and (= c \&) (< (inc i) n) (= \& (.charAt s (inc i)))) (do (flush!) (.add out :and) (recur (+ i 2) nil false))
+            (= c \;) (do (flush!) (.add out :semi) (recur (inc i) nil false))
+            (and (= c \|) (not (and (< (inc i) n) (= \| (.charAt s (inc i)))))) (do (flush!) (.add out :pipe) (recur (inc i) nil false))
+            (and (= c \2) (str/starts-with? (subs s i) "2>&1") (zero? (.length cur))) (do (.add out [:redirect "2>&1"]) (recur (+ i 4) nil false))
+            (and (= c \2) (str/starts-with? (subs s i) "2>") (zero? (.length cur))) (do (.add out [:redirect "2>"]) (recur (+ i 2) nil false))
+            (= c \>) (do (flush!) (.add out [:redirect ">"]) (recur (inc i) nil false))
+            (= c \<) (do (flush!) (.add out [:redirect "<"]) (recur (inc i) nil false))
+            :else (do (.append cur c) (recur (inc i) nil true))))))))
+
+(defn- commands
+  "A RUN line's commands, each a pipeline of stages {:words [...] :not N :out FILE :in FILE :err2out}."
+  [^String line]
+  (let [ts (tokens line)]
+    (vec (for [cmd (remove empty? (partition-by #(#{:and :semi} %) ts)) :when (not (#{:and :semi} (first cmd)))]
+           (vec (for [st (remove #(= [:pipe] %) (partition-by #(= :pipe %) cmd))]
+                  (loop [ws (seq st) m {:words [] :not 0}]
+                    (if-not ws
+                      m
+                      (let [w (first ws)]
+                        (cond
+                          (and (vector? w) (= "2>&1" (second w))) (recur (next ws) (assoc m :err2out true))
+                          (and (vector? w) (= ">" (second w))) (recur (nnext ws) (assoc m :out (second ws)))
+                          (and (vector? w) (= "2>" (second w))) (recur (nnext ws) m)
+                          (and (vector? w) (= "<" (second w))) (recur (nnext ws) (assoc m :in (second ws)))
+                          (and (= "not" w) (empty? (:words m))) (recur (next ws) (update m :not inc))
+                          :else (recur (next ws) (update m :words conj w))))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the tools
+
+(defn- file ^java.io.File [cwd ^String p] (let [f (java.io.File. ^String p)] (if (.isAbsolute f) f (java.io.File. ^String cwd p))))
+(defn- slurp-bytes ^bytes [^java.io.File f] (java.nio.file.Files/readAllBytes (.toPath f)))
+(declare ^:dynamic *ctx*)
+
+(defn- own?
+  "Whether the file is the run's own, inside the test's directory: no other path (/dev/null, a path a RUN line names outside
+  %t) is ever written, truncated or removed; such an output is dropped."
+  [^java.io.File f]
+  (let [w (:work *ctx*)]
+    (boolean (and w (.startsWith (.toPath (.getCanonicalFile f)) (.toPath (.getCanonicalFile (java.io.File. ^String w))))))))
+
+(defn- spit-bytes [^java.io.File f ^bytes b]
+  (when (own? f)
+    (.mkdirs (.getParentFile f))
+    (java.nio.file.Files/write (.toPath f) b ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))
+(defn- rm-rf* [^java.io.File f]
+  (when (and (.isDirectory f) (not (java.nio.file.Files/isSymbolicLink (.toPath f)))) (doseq [c (.listFiles f)] (rm-rf* c)))
+  (.delete f))
+(defn- rm-rf [^java.io.File f] (when (own? f) (rm-rf* f)))
+
+;; (the RUN lines and CHECK lines as arbace.asm.arm64.objcheck reads them; split-file's parts as arbace.asm.amd64.objcheck
+;; splits them)
+
+(defn run-lines
+  "The test's RUN lines, continuations joined."
+  [^String src]
+  (loop [ls (str/split-lines src) cur nil out []]
+    (if (empty? ls)
+      (if cur (conj out cur) out)
+      (let [l (first ls)]
+        (if-let [[_ r] (re-find #"RUN:\s*(.*)$" l)]
+          (let [c (if cur (str cur " " r) r)]
+            (if (re-find #"\\\s*$" c)
+              (recur (rest ls) (str/replace c #"\\\s*$" "") out)
+              (recur (rest ls) nil (conj out c))))
+          (recur (rest ls) cur out))))))
+
+(defn check-lines
+  "The CHECK lines of `prefixes`: [[LINE KIND CONTENT]] in order."
+  [^String src prefixes]
+  (let [alt (str/join "|" (map #(java.util.regex.Pattern/quote %) prefixes))
+        re (re-pattern (str "(?:^|[^A-Za-z0-9_-])(" alt ")(-NEXT|-SAME|-NOT|-EMPTY|-LABEL|-DAG|-COUNT-\\d+)?:(.*)$"))]
+    (vec (keep-indexed (fn [i l] (when-let [[_ _ k c] (re-find re l)] [(inc i) (or k "") c])) (str/split-lines src)))))
+
+(defn split-parts
+  "split-file's parts: NAME -> its text, preceded by blank lines so that its line numbers are the test's."
+  [^String src]
+  (let [ls (vec (str/split-lines src))
+        marks (keep-indexed (fn [i l] (when-let [[_ n] (re-matches #"^(?:#|//|;|!|@)\s*--- (\S+)\s*$" l)] [i n])) ls)]
+    (into {} (for [[[i n] [j]] (partition 2 1 [[(count ls)]] marks)]
+               [n (str (str/join "\n" (concat (repeat (inc (long i)) "") (subvec ls (inc (long i)) j))) "\n")]))))
+
+(defn- split-file!
+  "split-file's parts written into DIR (each `#--- NAME` part, preceded by blank lines so its line numbers are the test's)."
+  [^String src ^java.io.File dir]
+  (when (own? dir) (.mkdirs dir))
+  (doseq [[n t] (split-parts src)]
+    (spit-bytes (java.io.File. dir ^String n) (.getBytes ^String t "ISO-8859-1"))))
+
+(def ^:dynamic *ctx*
+  "The run's context: {:work the test's directory :dev the development objects' directory :taint (atom {FILE CLASS})}."
+  nil)
+
+(defn- rel-key [^java.io.File f]
+  (str (.relativize (.toPath (java.io.File. ^String (:work *ctx*))) (.toPath (.getAbsoluteFile f)))))
+
+(defn- taint-of [f] (get @(:taint *ctx*) (.getCanonicalPath ^java.io.File f)))
+(defn- taint! [^java.io.File f cls] (swap! (:taint *ctx*) assoc (.getCanonicalPath f) cls))
+(defn- untaint! [^java.io.File f] (swap! (:taint *ctx*) dissoc (.getCanonicalPath f)))
+
+(defn- llvm-mc
+  "llvm-mc -filetype=obj: Arbace's assembler's object (RV5's arbace.asm.riscv64.obj, llvm-mc's options as its options-of
+  reads them), or with the development directory (REPR_ASM_LLD_OBJS, by hand) the object llvm-mc made there for the same
+  output; RV32 classed (:rv32, RVS16 (a): AOT is RV64's)."
+  [cwd words stdin]
+  (let [pairs (partition 2 1 (concat words [nil]))
+        out (some (fn [[a b]] (when (= a "-o") b)) pairs)
+        triple (or (some #(second (re-matches #"--?(?:m)?triple=(\S+)" %)) words)
+                   (some (fn [[a b]] (when (#{"-triple" "--triple" "-mtriple"} a) b)) pairs))
+        valued #{"-o" "-triple" "--triple" "-mtriple" "-mattr" "--mattr" "-target-abi" "--target-abi" "-mcpu" "--mcpu" "-defsym" "--defsym"}
+        input (first (for [[prev w] (map vector words (rest words))
+                           :when (and (not (contains? valued prev)) (or (= w "-") (not (str/starts-with? w "-"))))]
+                       w))
+        f (when out (file cwd out))]
+    (cond
+      (nil? f) {:class :mc-no-output}
+      (and triple (str/starts-with? triple "riscv32")) (do (taint! f :rv32) {:status 0})
+      (not (some #(re-matches #"--?filetype=obj" %) words)) (do (taint! f :mc-text) {:status 0})
+      (:dev *ctx*)
+      (let [dev (java.io.File. ^String (:dev *ctx*) ^String (rel-key f))]
+        (if (.exists dev)
+          (do (spit-bytes f (slurp-bytes dev)) (untaint! f) {:status 0})
+          (do (taint! f :no-object) {:status 0})))
+      :else
+      (let [af (try (requiring-resolve 'arbace.asm.riscv64.obj/assemble-file) (catch Throwable _ nil))
+            of (try (requiring-resolve 'arbace.asm.riscv64.obj/options-of) (catch Throwable _ nil))]
+        (if-not (and af of)
+          (do (taint! f :no-assembler) {:status 0})
+          (let [src (if (or (nil? input) (= "-" input))
+                      (let [tf (java.io.File. ^String (:work *ctx*) "stdin.s")] (spit-bytes tf (.getBytes (str (str/join "\n" stdin) "\n") "ISO-8859-1")) tf)
+                      (file cwd input))
+                r (try (af (.getPath ^java.io.File src) (of (str/join " " words))) (catch Throwable e {:unsupported :crash :what (str e)}))]
+            (cond
+              (:bytes r) (do (spit-bytes f (:bytes r)) (untaint! f) {:status 0})
+              (:unsupported r) (do (taint! f (keyword (str "mc-" (name (:unsupported r))))) {:status 1 :err [(str "llvm-mc: " (:what r))]})
+              :else (do (taint! f :mc-error) {:status 1 :err [(str "llvm-mc: error: " (:error r))]}))))))))
+
+(defn- ld-lld
+  "ld.lld: Arbace's linker (arbace.asm.riscv64.link) on the command line; an unsupported option or input classes the output.
+  (A control's :no-relax links every command without relaxation.)"
+  [cwd words]
+  (let [m (rl/parse-args (if (:no-relax *ctx*) (concat words ["--no-relax"]) words))
+        out (when-not (:unsupported m) (or (:out m) "a.out"))
+        outf (when out (file cwd out))
+        ;; an output named among the options when the parse stopped (an unsupported option)
+        outf (or outf (some (fn [[a b]] (when (= a "-o") (file cwd b))) (partition 2 1 words)))]
+    (if (:unsupported m)
+      (do (when outf (taint! outf (keyword (str "ld-" (name (:unsupported m)))))) {:class (keyword (str "ld-" (name (:unsupported m)))) :status 1})
+      (let [ins (mapv #(file cwd %) (:inputs m))
+            bad (first (keep #(or (taint-of %) (when-not (.exists ^java.io.File %) :missing-input)) ins))]
+        (if bad
+          (do (when outf (taint! outf bad)) {:class bad :status 1})
+          (let [opts (cond-> (:opts m) (:script-files (:opts m)) (assoc :script-texts (mapv #(slurp (file cwd %) :encoding "ISO-8859-1") (:script-files (:opts m)))))
+                r (try (rl/link (vec (for [[w f] (map vector (:inputs m) ins)] [w (slurp-bytes f)])) opts)
+                       (catch Throwable e {:unsupported :crash :what (str e)}))]
+            (cond
+              (:bytes r) (do (spit-bytes outf (:bytes r)) (untaint! outf) {:status 0 :err (vec (map #(str "ld.lld: warning: " %) (:warnings r)))})
+              (:error r) (do (when (and outf (own? outf)) (.delete ^java.io.File outf)) {:status 1 :err (vec (map #(str "ld.lld: error: " %) (str/split-lines (:error r))))})
+              :else (let [c (keyword (str "ld-" (name (:unsupported r))))] (when outf (taint! outf c)) {:class c :status 1 :what (:what r)}))))))))
+
+(defn- viewer
+  "llvm-objdump, llvm-readelf, llvm-readobj, llvm-nm: Arbace's view of the file the words name."
+  [cwd tool words]
+  (let [ins (remove #(str/starts-with? % "-") (rest words))
+        ;; the operands of options that take one
+        skip (set (keep (fn [[x y]] (when (contains? (case tool "llvm-objdump" #{"-M" "-j" "--section"} ("llvm-readelf" "llvm-readobj") #{"-x" "--hex-dump" "-p" "--string-dump"} #{}) x) y))
+                        (partition 2 1 words)))
+        ins (remove skip ins)
+        fs (map #(file cwd %) ins)
+        bad (first (keep #(or (taint-of %) (when-not (.exists ^java.io.File %) :missing-input)) fs))]
+    (if bad
+      {:class bad :status 1}
+      (let [f (first fs)
+            r (try (case tool
+                     "llvm-objdump" (v/objdump (first ins) (slurp-bytes f) (rest words))
+                     (let [vf (try (requiring-resolve (symbol "arbace.asm.riscv64.linkview" (str "view-" (subs tool 5)))) (catch Throwable _ nil))]
+                       (if vf (vf (first ins) (slurp-bytes f) (rest words)) (keyword (str "view-" (subs tool 5))))))
+                   (catch Throwable e (binding [*out* *err*] (println "lldcheck: view crash" tool words e)) :view-crash))]
+        (if (keyword? r) {:class r :status 1} {:out r :status 0})))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; FileCheck
+
+(defn- fc-opts [words]
+  (let [s (str/join " " words)]
+    {:prefixes (let [ps (mapcat #(str/split % #",") (map second (re-seq #"--?check-prefix(?:es)?[= ](\S+)" s)))] (if (seq ps) (vec ps) ["CHECK"]))
+     :implicit-not (mapv second (re-seq #"--?implicit-check-not[= ](\S+)" s))
+     :defines (into {} (map (fn [[_ k v]] [k v]) (re-seq #"(?:^|\s)-D(\w+)=(\S+)" s)))
+     :full-lines (boolean (re-find #"--match-full-lines" s))
+     :file (first (for [[prev w] (map vector (cons nil (butlast words)) words)
+                        :when (and (not= w "FileCheck") (not (str/starts-with? w "-"))
+                                   (not (#{"--check-prefix" "--check-prefixes" "-check-prefix" "-check-prefixes" "--implicit-check-not"} prev)))]
+                    w))}))
+
+(defn- filecheck
+  "FileCheck's judgment of the input lines (or its class): [[LINE RESULT]]."
+  [cwd words input-class lines]
+  (let [{:keys [prefixes implicit-not defines full-lines] check-file :file} (fc-opts words)
+        src (if-let [c (:check-src *ctx*)] c (slurp (file cwd check-file) :encoding "ISO-8859-1"))
+        cs (check-lines src prefixes)
+        cs (mapv (fn [[l k c]] [l k (-> (reduce (fn [^String c [n x]] (.replace c (str "[[" n "]]") ^String x)) c defines)
+                                        ;; an anonymous numeric match in a format (`[[#%x,]]`): its digits
+                                        (str/replace #"\[\[#%([xX]),\]\]" (fn [[_ f]] (if (= f "x") "{{[0-9a-f]+}}" "{{[0-9A-F]+}}")))
+                                        (str/replace #"\[\[#%[ud],\]\]" "{{[0-9]+}}"))]) cs)
+        ;; -LABEL and -DAG held in order, as the subset does
+        cs (mapv (fn [[l k c]] [l (if (#{"-LABEL" "-DAG"} k) "" k) c]) cs)
+        ;; CHECK-COUNT-N: N CHECK lines
+        cs (vec (mapcat (fn [[l k c]] (if-let [[_ n] (re-matches #"-COUNT-(\d+)" k)] (repeat (Long/parseLong n) [l "" c]) [[l k c]])) cs))]
+    (cond
+      (and (empty? cs) (empty? implicit-not)) []
+      input-class (mapv (fn [[l]] [l input-class]) cs)
+      :else (let [res (into {} (map (fn [[l r]] [l r])
+                                    (binding [dc/*vars* true dc/*full-lines* full-lines]
+                                      (dc/filecheck cs (mapv (fn [x] {:text x}) lines) implicit-not))))]
+              (mapv (fn [[l]] [l (case (get res l :fail) :pass :pass :var :filecheck-var :fail)]) cs)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; a test
+
+(defn- subst [^String s ^String test ^String t]
+  (-> s (str/replace "%s" test) (str/replace "%S" (.getParent (java.io.File. test))) (str/replace "%p" (.getParent (java.io.File. test)))
+      (str/replace "%t" t)))
+
+(defn run-test
+  "The test at PATH run in WORK (its own directory, emptied first): {:lines {LINE RESULT} :per-run [[LINE RESULT]...]}.
+  `control` (a negative control): {:check-src TEXT} judges every FileCheck by another test's CHECK lines, {:no-relax true}
+  links without relaxation."
+  [^String path ^String work dev & [control]]
+  (let [src (slurp path :encoding "ISO-8859-1")
+        tname (.getName (java.io.File. path))
+        w (java.io.File. ^String work tname)
+        _ (binding [*ctx* {:work (.getPath w)}] (rm-rf w)) _ (.mkdirs w)
+        t (str (.getPath w) "/t")
+        cwd (volatile! (.getPath w))
+        results (java.util.ArrayList.)]
+    (binding [*ctx* (merge {:work (.getPath w) :dev (when dev (str dev "/" tname)) :taint (atom {})} control)]
+      (doseq [[ri line] (map-indexed vector (run-lines src))
+              :let [line (subst line path t)]]
+        (loop [cmds (commands line)]
+          (when-let [pipe (first cmds)]
+            (let [r (reduce
+                     (fn [{:keys [out class]} st]
+                       (let [ws (:words st) tool (first ws)
+                             in-lines (if (:in st) (str/split-lines (slurp (file @cwd (:in st)))) out)
+                             res (case tool
+                                   "rm" (do (doseq [x (remove #(str/starts-with? % "-") (rest ws))] (rm-rf (file @cwd x))) {:status 0})
+                                   "mkdir" (do (doseq [x (remove #(str/starts-with? % "-") (rest ws)) :let [d (file @cwd x)] :when (own? d)] (.mkdirs d)) {:status 0})
+                                   "cd" (do (vreset! cwd (.getPath (file @cwd (second ws)))) {:status 0})
+                                   "split-file" (do (split-file! (slurp (file @cwd (nth ws 1)) :encoding "ISO-8859-1") (file @cwd (nth ws 2))) {:status 0})
+                                   "echo" (let [n? (= "-n" (second ws)) txt (str/join " " (if n? (nnext ws) (next ws)))] {:status 0 :out [txt] :raw (if n? txt (str txt "\n"))})
+                                   "llvm-mc" (llvm-mc @cwd ws in-lines)
+                                   "yaml2obj" (let [o (some (fn [[x y]] (when (= x "-o") y)) (partition 2 1 ws))] (when o (taint! (file @cwd o) :yaml2obj)) {:status 0})
+                                   "ld.lld" (ld-lld @cwd (rest ws))
+                                   ("llvm-objdump" "llvm-readelf" "llvm-readobj" "llvm-nm") (viewer @cwd tool ws)
+                                   "FileCheck" (do (.addAll results (filecheck @cwd ws class (or in-lines []))) {:status 0})
+                                   "count" (do (.add results [[:count (inc (long ri))] (cond class class (= (count (remove empty? (or in-lines []))) (Long/parseLong (second ws))) :pass :else :fail)]) {:status 0})
+                                   {:class (keyword (str "tool-" tool)) :status 1})
+                             res (if (and (:out st) (:raw res)) (do (spit-bytes (file @cwd (:out st)) (.getBytes ^String (:raw res) "ISO-8859-1")) (assoc res :out nil)) res)
+                             res (if (and (:out st) (:out res)) (do (spit-bytes (file @cwd (:out st)) (.getBytes (str (str/join "\n" (:out res)) "\n") "ISO-8859-1")) (assoc res :out nil)) res)]
+                         {:out (vec (concat (:out res) (when (:err2out st) (:err res)))) :class (or (:class res) (when (and class (not (#{"FileCheck" "count"} tool))) class))}))
+                     {:out nil :class nil}
+                     pipe)]
+              (recur (rest cmds))))))
+      (let [res (vec results)]
+        {:per-run res
+         :lines (into {}
+                      (for [[l g] (group-by first res) :let [vs (map second g)]]
+                        [l (or (first (filter #{:fail} vs)) (when (some #{:pass} vs) :pass) (first vs))]))}))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the corpus, the record, the classes and the controls
+
+(defn row
+  "A test's row: {:stated N :met N :by {CLASS N}} over its judged lines (a line once)."
+  [r]
+  (let [f (frequencies (vals (:lines r)))]
+    {:stated (reduce + 0 (vals f)) :met (get f :pass 0) :by (into (sorted-map) (dissoc f :pass))}))
+
+(defn- line-id [corpus path l] (str corpus "/" (.getName (java.io.File. ^String path)) ":" (if (vector? l) (str "count@" (second l)) l)))
+
+(defn- classify
+  "A run's unmet lines by the classes file: a :fail line whose ID a class's :ids names takes that class."
+  [r corpus path classes]
+  (let [by-id (into {} (for [c classes id (:ids c)] [id (:id c)]))]
+    (update r :lines (fn [m] (into {} (for [[l x] m] [l (if (= x :fail) (get by-id (line-id corpus path l) :fail) x)]))))))
+
+(defn check
+  "Each NAME<tab>PATH<tab>CORPUS of LIST run in WORK (DEV the development objects, by hand, else Arbace's assembler): WORK/lld.edn,
+  rows [CORPUS/NAME ROW]; the unmet lines in WORK/fails.txt."
+  [lst work dev classes-path]
+  (let [classes (read-string (slurp classes-path))
+        rows (vec (for [l (str/split-lines (slurp lst)) :when (seq l) :let [[n p corpus] (str/split l #"\t")]]
+                    (let [r (try (classify (run-test p work (when dev (if (= corpus "lld-riscv") dev (str dev "-own")))) corpus p classes)
+                                 (catch Throwable e (binding [*out* *err*] (println "lld-check:" p e)) {:lines {0 :crash}}))]
+                      [(str corpus "/" n) (row r) (sort-by str (for [[l x] (:lines r) :when (= x :fail)] (line-id corpus p l)))])))]
+    (spit (str work "/lld.edn") (pr-str (mapv (fn [[n r]] [n r]) rows)))
+    (spit (str work "/fails.txt") (apply str (for [[_ _ fs] rows f fs] (str f "\n"))))
+    (let [tot (fn [k] (reduce + 0 (map (comp k second) rows)))
+          whole (count (filter #(and (pos? (long (:stated (second %)))) (= (:stated (second %)) (:met (second %)))) rows))]
+      (println (str "repr-asm lld-check: " (count rows) " tests, " (tot :stated) " CHECK lines judged, " (tot :met) " met; " whole
+                    " tests met whole; " (pr-str (apply merge-with + (map (comp :by second) rows))))))
+    rows))
+
+(def header
+  (str ";; RV6's check (bin/repr-asm --arch riscv64 lld-check; doc/asm/RISCV64-SURVEY.md, \"As built: RV6\"): lld's riscv tests (the corpus\n"
+       ";; lld-riscv) and RV6's own (test/asm/lld-riscv64/), their RUN lines run with Arbace's assembler, Arbace's linker\n"
+       ";; (arbace.asm.riscv64.link) and Arbace's views (arbace.asm.riscv64.linkview), no LLVM tool, each CHECK line judged by its\n"
+       ";; FileCheck: [CORPUS/NAME {:stated :met :by}], :by the unmet lines by class (test/asm/divergences-lld-riscv64.edn). Written by\n"
+       ";; `bin/repr-asm --arch riscv64 lld-check --record`. Read with the Clojure reader.\n"))
+
+(def dev-header
+  (str ";; RV6's development record (bin/repr-asm --arch riscv64 lld-check with REPR_ASM_LLD_OBJS, by hand; doc/asm/RISCV64-SURVEY.md,\n"
+       ";; \"As built: RV6\"): lld's riscv tests and RV6's own judged as lld-check judges them, the objects llvm-mc 23.1.6 made by hand\n"
+       ";; from the same RUN lines (bin/repr-asm --arch riscv64 lld-objects, the oracle tier's) in place of Arbace's assembler's; the\n"
+       ";; linker and the views Arbace's: [CORPUS/NAME {:stated :met :by}] (classes test/asm/divergences-lld-riscv64.edn). Written by\n"
+       ";; `REPR_ASM_LLD_OBJS=DIR bin/repr-asm --arch riscv64 lld-check --record`. Read with the Clojure reader.\n"))
+
+(defn judge
+  "The run's rows (WORK/lld.edn) against RESULTS: every class known to CLASSES, no failing line, the rows equal to the record's;
+  RECORD rewrites RESULTS. Exit status 1 on a problem."
+  [results work classes-path record]
+  (let [run (read-string (slurp (str work "/lld.edn")))
+        cls (read-string (slurp classes-path))
+        classes (set (map :id cls))
+        kind (into {} (map (juxt :id :kind) cls))
+        old (if (.exists (java.io.File. ^String results)) (into {} (read-string (slurp results))) {})
+        problems (atom [])]
+    (doseq [[n r] run [c k] (:by r)]
+      (cond (#{:fail :crash :view-crash} c) (swap! problems conj (str n ": " k " line(s) " (name c)))
+            (not (contains? classes c)) (swap! problems conj (str n ": class " c " not in " classes-path))))
+    ;; the numbers: every stated line met, or in a class of kind :na (outside both denominators), :design or :deferred
+    (let [tot (fn [f] (reduce + 0 (for [[_ r] run [c k] (:by r) :when (f c)] k)))
+          stated (reduce + 0 (map (comp :stated second) run)) met (reduce + 0 (map (comp :met second) run))
+          na (tot #(= :na (kind %))) design (tot #(#{:design :by-design} (kind %))) deferred (tot #(= :deferred (kind %)))]
+      (println (str "repr-asm lld-check: " stated " CHECK lines = " met " met + " na " n/a + " design " by design + " deferred " deferred"
+                    (when (not= stated (+ met na design deferred)) " (they do not add up)")
+                    "; " met " of " (- stated na) " applicable met")))
+    (if record
+      (if (seq @problems)
+        (do (doseq [p @problems] (println "  " p)) (println "repr-asm lld-check: not recorded (problems above)") 1)
+        (do (spit results (str (if (str/includes? results "lld-dev-") dev-header header) "[\n" (apply str (for [[n r] run] (str (pr-str [n r]) "\n"))) "]\n"))
+            (println (str "repr-asm lld-check: recorded " results)) 0))
+      (do (doseq [[n r] run :when (not= r (get old n))] (swap! problems conj (str n ": " (pr-str r) ", recorded " (pr-str (get old n)))))
+          (doseq [n (keys old) :when (not (some #(= n (first %)) run))] (swap! problems conj (str n ": recorded, not run")))
+          (doseq [p @problems] (println "  " p))
+          (println (str "repr-asm lld-check: " (if (seq @problems) (str (count @problems) " problem(s)") "the record holds")))
+          (if (seq @problems) 1 0)))))
+
+(defn controls
+  "Each CONTROL SUBJECT REFERENCE line of FILE (SUBJECT and REFERENCE paths from LIST's names; REFERENCE `no-relax`: the subject
+  linked without relaxation, judged by its own lines; else the subject's runs judged by REFERENCE's CHECK lines): each must
+  fail (a judged line fails), never pass vacuously (no line judged). Exit status 1 on a control that does not fail."
+  [lst work dev file]
+  (let [paths (into {} (for [l (str/split-lines (slurp lst)) :when (seq l) :let [[n p corpus] (str/split l #"\t")]] [(str corpus "/" n) [p corpus]]))
+        bad (atom 0)]
+    (doseq [l (str/split-lines (slurp file)) :when (and (seq (str/trim l)) (not (str/starts-with? l "#")))
+            :let [[c subj ref] (str/split (str/trim l) #"\s+")
+                  [sp corpus] (paths subj)]]
+      (let [ctl (if (= ref "no-relax") {:no-relax true} {:check-src (slurp (first (paths ref)) :encoding "ISO-8859-1")})
+            r (when sp (run-test sp (str work "/controls") (when dev (if (= corpus "lld-riscv") dev (str dev "-own"))) ctl))
+            vs (vals (:lines r))
+            v (cond (nil? r) "left" (some #{:fail} vs) "differs" (some #{:pass} vs) "same" :else "left")]
+        (println (str c " " v))
+        (when-not (= v "differs") (swap! bad inc))))
+    (if (pos? (long @bad)) 1 0)))
+
+(defn -main [verb & args]
+  (let [st (case verb
+             "check" (let [[lst work dev classes] args] (check lst work (when (seq dev) dev) classes) 0)
+             "judge" (let [[results work classes record] args] (judge results work classes (= record "--record")))
+             "controls" (let [[lst work dev file] args] (controls lst work (when (seq dev) dev) file))
+             "run" (let [[work dev & paths] args]
+                     (doseq [p paths] (let [r (run-test p work (when (seq dev) dev))]
+                                        (println (.getName (java.io.File. ^String p)) (pr-str (row r))
+                                                 (pr-str (sort-by str (for [[l x] (:lines r) :when (= x :fail)] l))))))
+                     0))]
+    (shutdown-agents)
+    (System/exit st)))
