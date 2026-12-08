@@ -37235,3 +37235,24 @@ reference is a linux/amd64 executable (status 126 on arm64), so the three were `
 `bin/wai go --record` judges them at the budgets (the class empties if they pass; the host's CPU may be slower than the M2's).
 Mutant: a timeout row put on helloworld.go is unclassed (reap: a problem), where before the change it was taken as a fourth budget
 row. test/wasm/go-results.edn is not re-recorded. Alternative: (b) keep `:match "^timeout: "` (not taken, the user).
+
+## 2026-12-08 - queue 629: the three Java :classloading rows classed by their causes (branch 629-d625-prepared)
+
+The user's decision of 2026-12-08 on queue 625's three rows: "classify each honestly". test/java/divergences.edn:
+- t05627 (BadControlsTest): ResourceBundle.Control's members jrt lacked, not class loading; into `:util-classes`' `:tests` (world,
+  deferred, JCS96 (b), the user 2026-10-26). `:classloading`'s `:match` drops `ResourceBundle\$Control` and its `ClassLoader` becomes
+  `ClassLoader(?!;)` (the compiled row's refusal lists `getBundle(String, Locale, ClassLoader)` as a candidate, `Ljava/lang/ClassLoader;`;
+  no other non-pass reason of any Java record holds `ClassLoader;`). Queue 622's JB5 (622-jb5-own ab9dcb4f2, its executable b6) runs
+  it at the interp level: exit 0, stdout 541 bytes, digest 2a52490ab00ff83c, as test/java/ref-jdk26.edn's JDK run (the coordinator's
+  run, .tmp/q622/probe3/bc.run; compared here with the reference); test/java/check-interp.edn's row (load-failed) is stale and the
+  host re-records it at 622's merge, the compiled row (refused: getBundle(String, Control) absent) with the host's compiled run.
+- t05787 (ToolProviderTest): a provider registered by a services file the test writes at run time; jrt's ServiceLoader is GH4 (ii)'s
+  closed-world registry. No decision of the user's puts it out of scope (GH4 (ii) took ServiceLoader out of the by-design list), so a
+  new class `:services-at-run-time` (world, `:decided :pending`, `:proposal "D629-1"`): counted, pending the user's D629-1 ((a) build a
+  run-time read of the class path's services files; (b) n/a, outside the closed world).
+- t04681 (System/Versions): class loading from a class file through URLClassLoader; it fits `:classloading`'s letter and the user's
+  decisions (J2G-SPEC §12, 2026-10-10; n/a 2026-11-26, with the test in the class then; JT2-2 (a)'s same cause); its comment states the
+  cause and cites them in place of 513-2 (a) (the main session's).
+bin/reap (judged; the matrix not re-recorded): Java eval 3,256 / 0 / 2 (1 pending), 67 n/a; AOT 3,272 / 0 / 2 (1 pending), 51 n/a.
+crops.score over those cells (a scratch `--input` file): 99.91% each, Java 99.95%; found: crops.score's `cases` counts a pending row
+twice (reap's pending rows are among its deferred ones). doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: queue 629".

@@ -6213,3 +6213,23 @@ this one, which carries it). Checked: the runtime's and the JDK world's Java for
 interp subset (`bin/java-check --levels interp --essential`: 428 of 428 pass, its controls as they must) and a Clojure smoke test (the CF evaluator's nodes are the
 Java forms', Clojure's evaluator shares the build). No record changed but `test/java/members-speed-1129.txt`'s row; the
 broad checks are the Java train's.
+
+## As built: queue 629, the three `:classloading` rows classed by their causes (2026-12-08, branch `629-d625-prepared`)
+
+Queue 625's audit (finding 5) found three rows in `:classloading` (n/a since the user's by-design review of 2026-11-26: "no class
+loader") outside its letter. The user, 2026-12-08: "classify each honestly", each row the class that fits its cause; a class that
+would need a decision of the user's that does not exist is not invented.
+
+| row | cause | class | decision | Java's cells |
+|---|---|---|---|---|
+| t05627 ResourceBundle/Control/BadControlsTest | jrt lacked ResourceBundle.Control's constructor (interp: load-failed) and `getBundle(String, Control)` (compiled: j2g refused); taken by `:classloading`'s `ResourceBundle\$Control` and, at compiled, by `ClassLoader` in the refusal's candidate list (`Ljava/lang/ClassLoader;`) | `:util-classes` (`:tests`; world, deferred) until queue 622's JB5 merges; then it passes | JCS96 (b), the user 2026-10-26 (the members jrt lacks, deferred) | eval and AOT: n/a -1, deferred +1, until the host re-records with 622 (interp on 622's b6: exit 0, stdout's digest `2a52490ab00ff83c` and length 541, the JDK's recorded run); compiled needs the host's compiled run |
+| t05787 util/spi/ToolProviderTest | the test writes `META-INF/services/java.util.spi.ToolProvider` at run time, naming its own nested TestProvider; jrt's ServiceLoader is GH4 (ii)'s closed-world registry made at build time and reads no services file at run time: `findFirst("test")` is empty. Not class loading (the class's title: "not ServiceLoader since GH4 (ii)") | `:services-at-run-time` (new, world, `:decided :pending`, `:proposal "D629-1"`): counted | none exists: D629-1, (a) build: ServiceLoader reads the class path's services files at run time and finds a named provider among the program's classes; (b) n/a: a provider registered at run time is outside GH4 (ii)'s closed world | eval and AOT: n/a -1, deferred +1 (1 pending) |
+| t04681 lang/System/Versions | class loading from a class file: checkClassVersion writes ClassVersionTest.class and loads it by `Class.forName` through a `URLClassLoader`, expecting UnsupportedClassVersionError above java.class.version; Arbace loads no class file, so the load never fails | `:classloading` (n/a), its cause stated beside its id | J2G-SPEC §12 (the user, 2026-10-10); n/a, the user 2026-11-26 (the test in the class then); the same cause as JT2-2 (a)'s t05050 and t04444 (the user, 2026-11-26). Admitted by 513-2 (a), the main session's | none |
+
+`:classloading`'s `:match` loses `ResourceBundle\$Control` and its `ClassLoader` no longer takes a JVM descriptor (`ClassLoader(?!;)`:
+in every record the only reason with `ClassLoader;` is t05627's candidate list). By bin/reap (judged, not recorded): Java eval
+3,256 / 0 / 2 (1 pending), 67 n/a (was 3,256 / 0 / 0, 69 n/a); AOT 3,272 / 0 / 2 (1 pending), 51 n/a (was 53). crops.score over those
+cells (`--input`): eval 3,256 / 3,259 = 99.91%, AOT 3,272 / 3,275 = 99.91%, Java's completeness 99.95% (shown 100.0%); its `cases`
+adds `:pending` to `:deferred`, though reap's pending rows are among its deferred ones, so t05787 counts twice (without that 99.94%
+per cell, 99.97% the crop). After 622's merge and the host's re-record, t05627 passes at interp (eval 3,257 / 0 / 1) and, if the
+compiled run passes, at AOT; t05787 stays pending until D629-1.
