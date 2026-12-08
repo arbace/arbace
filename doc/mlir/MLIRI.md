@@ -458,7 +458,7 @@ non-pass in a class (28 runs and 10 files without a run `:target-intrinsics`, de
 | LLVMIR/CPU/X86 (N4) | 0 / 2 | 0 |
 | mlir-runner's async files (N4) | 5 / 5 | 0 |
 | SparseTensor/CPU (N5) | 380 / 380 | 0 |
-| mliri-own | 3 / 3 | 0 |
+| mliri-own | 4 / 4 | 0 |
 
 History: at the foundation's base (7d6e45986) 98 files were read and 100 of 134 runs passed; with the integration head f841552a7
 merged (E1b's transform ops, E1's alias fix, E2's linalg regions: 17 more files read) and the convolutions, mmt4d, pack and unpack,
@@ -483,7 +483,10 @@ mlir2-1208 at f4838db3c (P's reader: tosa's and async's C++ syntax): Tosa/CPU's 
 async files join the list (5 rows, all pass): 208 of 239; `eval-beside.edn` 6 rows more. N5 on c188b9418 (mlir2-1208 after N4's
 merge): SparseTensor/CPU (§4): 588 of 619. The rows that changed: 380 new rows in `eval-results.edn` (SparseTensor/CPU's runs,
 all `:pass`) and 104 in `eval-beside.edn` (its files, all `:pass`); none of the 239 earlier rows changed. A plain run after
-the record (13:32:21Z to 13:34:00Z) exits 0: every row as recorded, 65 of 65 controls ok, no non-pass outside a class.
+the record (13:32:21Z to 13:34:00Z) exits 0: every row as recorded, 65 of 65 controls ok, no non-pass outside a class. N6 on
+5ef230404 (mlir2-1208 after N5's merge): mliri's own branches.mlir (§9), the 290th file: **589 of 620**, beside 287 of 287; the
+rows that changed: its run and its :beside row, new and passing, none other (the record 14:21:20Z to 14:22:43Z); 66 controls
+(`break-cond-br`), all ok.
 
 The non-passes by class (`test/mlir/divergences-eval.edn`):
 
@@ -528,7 +531,8 @@ lattice a disjunction: each side alone stored); a `:break` per op family, `spars
 its present result perturbed) and the pre-sparsification rewrites' `arith.select` (GenSemiRingSelect) and `arith.minsi`
 (GenSemiRingReduction); the break perturbs a sparse tensor's first stored value. `disassemble` and `push_back` have none: the
 break perturbs the first result, which no test at the pin checks (disassemble's positions; push_back's buffer, whose values
-line in sparse_rewrite_push_back.mlir is `// CHECK (`, without the colon, no directive). 65 controls, all as they must be.
+line in sparse_rewrite_push_back.mlir is `// CHECK (`, without the colon, no directive). Since N6 `break-cond-br` (branches.mlir,
+§9: cf.cond_br's condition perturbed). 66 controls, all as they must be.
 A first choice of swap pair, reductions-i32 against reductions-i64's CHECK lines, passed: the two tests print the same values; the
 control uses reductions-f32's. A first `:break` on a linalg op over memrefs changed nothing (the op has no result and its first
 operand is a memref): the rule for such ops above came from it.
@@ -606,3 +610,108 @@ an encoding is not enough; the stored set must follow the sparsifier's iteration
   convert stops move to their next piece), then SP3; each measured by the runs it brings before the next. Out of scope: the
   sparsifier's code options (vector lengths, parallelization, OpenMP), which change the code, not the stored set; a reduction
   the pipeline reassociates can differ in its last bits, beyond `%g`'s six digits.
+
+## 9. m2g, the AOT level (N6, ML10)
+
+MLS13 (a) (doc/mlir/MLIR-SURVEY.md §8): the eval programs compiled to Go and built by TamaGo's go, in the way of w2g (doc/wasm/WAI.md
+§9, `bin/lib/wai/aot.bash`). The unit is the module mliri runs, the generic print repr/mlir hands the driver (§1). `mliridriver m2g
+FILE OUT` (`go/arbace/mliri/m2g.ae`, `M2GTranslate`) writes a file of package mliri that registers, under the SHA-256 of the module's
+text, one Go function for each region of the module's functions (a function's body and every region nested in it, in a walk's
+order). An AOT program is the driver built with that file beside mliri's printed sources; it runs a file as the driver does
+(`run [OPTIONS] FILE`): it parses the text, and when the text's hash names a compiled module it attaches the functions
+(`Region.native`, run by `runRegion` in place of the interpreter's block loop) after checking that the module's regions have the
+compiled shape (blocks, arguments, ops, slots, successors).
+
+**What is written and what is generated** (DECISION 633-N6 (a)):
+
+1. **written by m2g**: a region's blocks as labels, each op's step (the step count and its limit, `--max-steps`, the current op
+   for the faults), the choice between the op's inlined case and its own `exec`, the region's exits (a yield's or a return's flow
+   returned, a branch's flow, cf.switch's or a branch op's that runs its own exec, taken by a `switch` over the blocks to their
+   label), and `cf.br` and `cf.cond_br` as the moves of their operands into the successor's arguments, one parallel assignment,
+   and a `goto`;
+2. **every other op** its case, the interpreter's own semantics, as `M2GCases` (`go/arbace/mliri/m2gcases.ae`) holds it, called in
+   place with its operand and result slots made constants (the placeholders `M2G_ARG_N`, `M2G_RES_N`, `M2G_NARGS`, `M2G_NRES`).
+   mliri's semantics are not one switch, as wai's are, but closures registered by the package's init functions (`reg(NAME, CASE)`),
+   many made by helpers (`elementwise`, `intBin`, `floatBin`, `floatUn`; the ArmSVE masked ops by a loop over a literal;
+   `wrapSparse`'s wrappers over an earlier registration read back from `ops`). So the table is generated by `mliridriver m2g-cases`
+   (`test/mlir/mliri-driver/.../m2gcases.ae`), which runs the init functions symbolically, as Go would (files in name order,
+   statements in order, the last registration of a name the one that holds): a helper's call runs its body with its parameters
+   bound to the call's arguments, a range over a composite literal runs once per element, `ops[NAME]` reads the table as it
+   stands; a case is the registered function literal with the helpers it went through expanded, each parameter replaced by its
+   argument converted to the parameter's type, `(T)(ARG)`, when the argument is pure (a function literal, a function, a constant
+   that is not a float, a call of a function returning a function literal with pure arguments), a captured snapshot of `ops[NAME]`
+   by the case it held. A registration it cannot express is listed as refused (`M2GRefused`) and its op runs its own exec: **402
+   cases, 0 refused.** The alternatives: calling the registered closures from the compiled code (no generation, but then the
+   compiled program differs from the interpreter only by its block loop); hand-written Go for each op (the second semantics the
+   brief rules out); the closures' text copied without expanding their helpers (their captured parameters unbound).
+
+**The runtime's guard** (DECISION 633-N6 (b)). An op runs its inlined case only when its semantics at run time are the table's:
+its name has an entry, its registration was made by the entry's statement (`Init`, FILE:LINE of the init function's call, as
+`runtime.Callers` reports it at registration: `regAt`) and the function it runs is the registered one (the same code pointer), not
+a wrapper. `--break OP` (eval's controls), the runtime verification's checks (`-generate-runtime-verification`, §4) and a Linalg YAML
+op's table are wrappers composed at run time: such an op runs its own exec in the compiled region and is counted (`own exec`).
+Rejected: the name alone (a wrapper or a stale table's case would run silently: eval's `:break` controls would pass at AOT); the
+closure's entry line from `runtime.FuncForPC` (not reliable for a closure: 58 against 57 measured in a probe).
+
+**The table's check.** `bin/repr-mlir eval m2g gen` writes the table from mliri's printed sources (their lines are the ones the
+driver and the programs are built from) into `go/arbace/mliri/m2gcases.ae`; `bin/repr-mlir eval m2g check` makes it again and
+compares it with the committed one as data, entry by entry (the file is printed from its forms, so its layout is the printer's),
+and runs its negative controls, `test/mlir/controls-m2g.tsv`, each of which must make the check fail: a generated case changed in
+the table (vector.fma's operands exchanged), a registration's line changed, an entry's imports changed, a case's body changed in
+mliri's source (vector.print's), a line added above the registrations of a file (62 entries move). `eval --aot` runs the check first
+and refuses to build from a stale table.
+
+**The programs and the cache** (DECISION 633-N6 (c)). `bin/repr-mlir eval --aot` (`bin/repr-mlir aot`, `bin/lib/repr-mlir/aot.bash`)
+prepares the files as eval does (`arbace.mlir.mliri prepare`, the same list, plan and runs), then for each run builds its module's
+program unless cached and runs it beside the interpreter's run. A program is kept in `.tmp/mliri/aot/progs/KEY`, KEY the SHA-256 of
+mliri's key (`mliri_key`: the forms' digest of `go/arbace/mliri`, `go/arbace/libm` and the driver, with Go's `VERSION`), the
+module's text and m2g's options (the controls'), so a file's RUN lines, which run one module, share one program, and any change
+to mliri or the module builds again; the build module (`.tmp/mliri/aot/mod`, the printed one) is kept by mliri's key. Each build
+is `go build -p 1 -trimpath` by TamaGo's go under `MLIRI_AOT_GOMEMLIMIT` (1500MiB), timed, its peak RSS from `/usr/bin/time -v`
+(`.tmp/mliri/aot/work/builds.tsv`); a run of the whole set keeps only its own programs. Rejected: one program for all modules
+(w2g's sharing by shape: not needed at a build's 2 s); a program per RUN line (the same program built again for each of a file's
+variants: 620 builds for 290).
+
+**The judge.** `arbace.mlir.mliri/judge-aot`: a run passes when its test's CHECK lines and lit's exit status pass it (the same
+judge as eval's), its module ran compiled (`MLIRI_AOT_STATS`: a compiled module attached and no region run by the interpreter),
+and it is eval's run: the same verdict and the same stdout (its digest, the first 16 hex digits of its SHA-256, kept in the row).
+A run that fails as eval's does is `"as eval: REASON"`, classed by eval's classes (`:as-eval/CLASS`); a difference between the
+levels or a run not compiled is `"m2g: ..."`, classed by `test/mlir/divergences-eval-aot.edn` or a failure. Rows in
+`test/mlir/eval-aot-results.edn` (`[ID RESULT REASON DIGEST]`); `--only LIST` and `--essential` judge their rows against the
+record.
+
+**The subset** (DECISION 633-N6 (d)). The whole set is run by hand (`bin/repr-mlir eval --aot`) and recorded; the essential subset
+`test/mlir/eval-aot-essential.txt` (`--essential`, `make mlir-eval-aot-essential`) is fixed by a rule: every file a control of eval
+or of m2g names (subject or other), then for each family (a file's directory) its files in the list's order until it has at least
+4 runs or none is left: 80 files, 149 runs, every family with a run, SparseTensor/CPU (16 files, 61 runs), Async/CPU, the ArmSVE
+families, complex and mliri's own branches.mlir among them.
+
+**branches.mlir** (`test/mlir/mliri-own/branches.mlir`, N6). No file of the list has a cf branch (their loops are scf's until the
+pipeline lowers them), so the written branches had no test: mliri's own test runs loops of blocks (a sum, Euclid's gcd, Fibonacci
+with the arguments shifted, Collatz with one block reached from both sides of a cond_br with other operands, exchanges of a block's
+arguments passed back to it), a recursion with two returns, cf.switch with a default and case operands, and scf.execute_region's
+blocks; its CHECK lines are computed by hand. It is eval's 290th file (its row and its :beside row pass; eval's control
+`break-cond-br`), and m2g writes 15 branches in it.
+
+### 9.1 Results
+
+⟨RESULTS⟩
+
+### 9.2 The controls
+
+`test/mlir/controls-eval-aot.edn` (each must come out :ok), with eval's own (`test/mlir/controls-eval.edn`) run again at the AOT level
+(`eval:ID`: the `:positive` and `:swap-check` ones on the AOT runs, the `:break`, `:driver-flags`, `:no-rv`, `:rv-mutate`, `:no-yaml`
+and `:yaml-mutate` ones by the AOT program with the driver's flags; the print and table ones are the interpreter's alone):
+
+- `:m2g-swap`, a program built with an op running another op's case (m2g `--swap OP=OTHER`): `arith.addi` running `arith.subi`'s
+  (test-wide-int-emulation-addi-i16.mlir), `arm_sve.masked.subi` running `arm_sve.masked.addi`'s (ArmSVE's sve.mlir);
+- `:m2g-mutate`, a program built with an op's generated case changed (m2g `--mutate OP FROM TO`): arith.mulf's product made a sum
+  and scf.for's step doubled (transfer-read-3d.mlir), complex.div's operands exchanged (complex.mlir), vector.vscale doubled
+  (pack-scalable-inner-tile.mlir), sparse_tensor.convert's result type made its operand's (sparse_out_mult_elt.mlir), async.await
+  made a no-op (mlir-runner/async.mlir);
+- `:m2g-flags`, the written control flow broken (m2g `--flip-branches`: each written cond_br jumps to its other successor;
+  `--sequential-moves`: a branch's moves one after another, which breaks the exchanges), on branches.mlir;
+
+each of which must fail its subject's CHECK lines with the op compiled; `:m2g-uncompiled`, the subject run by the interpreter and
+judged as an AOT run, which must fail (no compiled region ran); `:m2g-differ`, the subject's AOT stdout changed where its CHECK
+lines do not look (print-memref.mlir's `rank = `), which must fail as differing from eval's.

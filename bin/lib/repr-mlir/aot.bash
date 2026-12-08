@@ -8,7 +8,8 @@
 #       from the table go/arbace/mliri/m2gcases.ae with its slots made constants) and built with the driver by TamaGo's go into its
 #       AOT program (its runs share it), cached by the module's text and mliri's key in .tmp/mliri/aot/progs; each run run by the
 #       program and by the interpreter (eval's driver), the AOT run judged by the test's CHECK lines, required compiled (every region
-#       run compiled: MLIRI_AOT_STATS) and equal to eval's (the same verdict, the same stdout digest), against
+#       run compiled: MLIRI_AOT_STATS) and equal to eval's (the same verdict, the same stdout digest; both runs on the driver's step
+#       clock, --step-clock: rtclock and nanoTime read the op count, so a program that prints the time prints alike), against
 #       test/mlir/eval-aot-results.edn (--record writes it), every non-pass eval's in eval's classes or in a class of
 #       test/mlir/divergences-eval-aot.edn, eval's controls (test/mlir/controls-eval.edn) at the AOT level and m2g's
 #       (test/mlir/controls-eval-aot.edn) as they must be; the table checked first (m2g check). Work in .tmp/mliri/aot/work, each
@@ -107,7 +108,7 @@ aot_prog() {
 # aot_run B PROG [ARGS...]: a run into aot/B.{out,err,code,stats}
 aot_run() {
   local b=$1 prog=$2 rc=0; shift 2
-  MLIRI_AOT_STATS=$aot_work/aot/$b.stats timeout "${MLIRI_TIMEOUT:-60}" "$prog" run "$@" > "$aot_work/aot/$b.out" 2> "$aot_work/aot/$b.err" || rc=$?
+  MLIRI_AOT_STATS=$aot_work/aot/$b.stats timeout "${MLIRI_TIMEOUT:-60}" "$prog" run --step-clock "$@" > "$aot_work/aot/$b.out" 2> "$aot_work/aot/$b.err" || rc=$?
   echo "$rc" > "$aot_work/aot/$b.code"
 }
 
@@ -138,7 +139,7 @@ aot_eval() {
   while IFS=$'\t' read -r id name args; do
     b=$(printf '%s' "$id" | tr '/#:' '___') rc=0
     # shellcheck disable=SC2086
-    timeout "${MLIRI_TIMEOUT:-60}" "$mliri_exe" run $args "$aot_work/gen/$name.mlir" > "$aot_work/out/$b.out" 2> "$aot_work/out/$b.err" || rc=$?
+    timeout "${MLIRI_TIMEOUT:-60}" "$mliri_exe" run --step-clock $args "$aot_work/gen/$name.mlir" > "$aot_work/out/$b.out" 2> "$aot_work/out/$b.err" || rc=$?
     echo "$rc" > "$aot_work/out/$b.code"
     # shellcheck disable=SC2086
     if prog=$(aot_prog "$name"); then aot_run "$b" "$prog" $args "$aot_work/gen/$name.mlir"
