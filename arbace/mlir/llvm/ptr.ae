@@ -62,9 +62,31 @@
         (ir/fold-gep et base [idx] flags rt))
       (l/emit! {:t rt :form (fn [w] (apply list 'getelementptr (concat flags [et (l/tv w base) (l/tv w idx)])))})))
 
+(defn- address-apint
+  "The APInt Parser::parseOptionalInteger reads for the integer n spelled in `radix` (16 after 0x, else 10), as
+  [width unsigned-value]: StringRef::getAsInteger's width, Log2Radix (4 for both) times the digits without leading zeros
+  (APInt(64, 0) for zero), one bit more when the top bit is set, then negated when n is negative (Parser.cpp:324-357,
+  llvm/lib/Support/StringRef.cpp:502-590)."
+  [n radix]
+  (let [b (biginteger n) m (.abs b)]
+    (if (zero? (.signum m))
+      [64 java.math.BigInteger/ZERO]
+      (let [w (* 4 (count (.toString m (int radix))))
+            w (if (.testBit m (int (dec w))) (inc w) w)
+            u (if (neg? (.signum b)) (.mod (.negate m) (.shiftLeft java.math.BigInteger/ONE (int w))) m)]
+        [(long w) u]))))
+
+(defn- address-value
+  "translateConstantOp's #ptr.address<N> on a pointer of `bits` bits, by the APInt's width: truncated with the warning
+  (PtrToLLVMIRTranslation.cpp:327-339) when wider, zero-extended when narrower; [unsigned-value warn?]."
+  [n ^long bits radix]
+  (let [[w u] (address-apint n radix)
+        m (.shiftLeft java.math.BigInteger/ONE (int bits))]
+    (if (> (long w) bits) [(.mod ^java.math.BigInteger u m) true] [u false])))
+
 (defn- constant-value
-  "translateConstantOp: #ptr.null a null pointer, #ptr.address<N> N zero-extended or truncated to the address space's pointer
-  size and cast by CreateIntToPtr."
+  "translateConstantOp: #ptr.null a null pointer, #ptr.address<N> N zero-extended or truncated (with its warning) to the address
+  space's pointer size and cast by CreateIntToPtr."
   [f rt]
   (when-not (ir/ptr-type? rt) (fail "ptr.constant: expected a valid pointer type"))
   (let [v (l/resolve-alias (l/attr f :value))
@@ -72,11 +94,15 @@
     (case kind
       "null" (ir/c-null rt)
       "address" (let [n (l/int-value (:value (nth v 3)))
-                      bits (ir/size-in-bits rt)]
-                  ;; the attribute's APInt width is not in the form: a negative value's zero extension is unknown
-                  (when (neg? (.signum (biginteger n))) (refuse "a negative #ptr.address"))
-                  (when (>= (.bitLength (biginteger n)) bits) (refuse "a #ptr.address truncated to the pointer size"))
-                  (l/cast! 'inttoptr (ir/c-int (symbol (str "i" bits)) n) rt))
+                      bits (long (ir/size-in-bits rt))
+                      dec (address-value n bits 10)
+                      hex (address-value n bits 16)
+                      _ (when (not= dec hex)
+                          ;; the forms keep N, not its spelling: refused only where the radix changes the value or the warning
+                          (refuse "a #ptr.address whose spelling's radix (not in the forms) decides its value or the warning"))
+                      [u warn?] dec]
+                  (when warn? (l/emit-warning! f "Truncating address value to fit pointer size"))
+                  (l/cast! 'inttoptr (ir/c-int (symbol (str "i" bits)) u) rt))
       (fail (str "ptr.constant: unsupported constant attribute " (pr-str v))))))
 
 (def ^:private gep-flags

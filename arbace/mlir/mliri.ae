@@ -243,6 +243,7 @@
       (into (remove #{"--runtime-verification"}) (:options r))
       (into (when (:rv-verbose r) ["--runtime-verification" rv-path "--rv-verbose" (str (:rv-verbose r))]))
       (into (when *yaml-table* ["--linalg-yaml" *yaml-table*]))
+      (into (when (:inline-asm r) ["--inline-asm" (:inline-asm r)]))
       (into (mapcat (fn [[k v]] ["--env" (str k "=" (cond-> (str v) *mlir-src-dir* (str/replace "%mlir_src_dir" *mlir-src-dir*)))])
                     (sort (:env r))))))
 
@@ -304,6 +305,221 @@
                (let [loc (:loc (p/op-opts op))
                      t (str/trim (ap/print-top (#'ap/strip-locs op) {:local-scope? true :skip-regions? true :elide-elements 16}))]
                  (str i "\t" (op-name op) "\t" (tsv-escape t) "\t" (tsv-escape (str "loc(" (p/loc-str loc) ")")) "\n")))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; llvm.inline_asm (queue 633, N13; doc/mlir/MLIRI.md §16): the snippet assembled at prepare by repr/asm's assembler, its
+;; operands bound to registers as LLVM's backend binds them, the bytes and the bindings a side table the driver runs on x86i
+
+(def ^:private gpr-order
+  "x86-64's general registers in GR64's allocation order (llvm/lib/Target/X86/X86RegisterInfo.td:585-588 at the pin: RAX, RCX,
+  RDX, RSI, RDI, R8-R11, RBX, R14, R15, R12, R13, RBP; APX's R16-R31 left out), by their numbers (rax 0, rcx 1, rdx 2, rbx 3,
+  rsp 4, rbp 5, rsi 6, rdi 7, r8-r15 8-15)."
+  [0 1 2 6 7 8 9 10 11 3 14 15 12 13 5])
+
+(def ^:private gpr-names
+  "The general registers' names by size in bytes, as X86ATTInstPrinter::getRegisterName spells them."
+  {8 ["rax" "rcx" "rdx" "rbx" "rsp" "rbp" "rsi" "rdi" "r8" "r9" "r10" "r11" "r12" "r13" "r14" "r15"]
+   4 ["eax" "ecx" "edx" "ebx" "esp" "ebp" "esi" "edi" "r8d" "r9d" "r10d" "r11d" "r12d" "r13d" "r14d" "r15d"]
+   2 ["ax" "cx" "dx" "bx" "sp" "bp" "si" "di" "r8w" "r9w" "r10w" "r11w" "r12w" "r13w" "r14w" "r15w"]
+   1 ["al" "cl" "dl" "bl" "spl" "bpl" "sil" "dil" "r8b" "r9b" "r10b" "r11b" "r12b" "r13b" "r14b" "r15b"]})
+
+(def ^:private fixed-gprs
+  "X86's single-letter register constraints (X86ISelLowering.cpp's getRegForInlineAsmConstraint: a b c d S D) by register."
+  {\a 0 \b 3 \c 1 \d 2 \S 6 \D 7})
+
+(defn- refuse-asm [& xs] (throw (ex-info (apply str xs) {:inline-asm true})))
+
+(defn- type-bytes
+  "A type's size in bytes as a register operand holds it (iN, the floats, index, vectors of them, !llvm.ptr), else nil."
+  [t]
+  (let [s (p/type-str t)]
+    (or (when-let [[_ n] (re-matches #"i(\d+)" s)] (quot (+ (Long/parseLong n) 7) 8))
+        ({"f16" 2 "bf16" 2 "f32" 4 "f64" 8 "index" 8 "!llvm.ptr" 8} s)
+        (when-let [[_ dims e] (re-matches #"vector<((?:\d+x)+)(.+)>" s)]
+          (when-let [eb (or (when-let [[_ n] (re-matches #"i(\d+)" e)] (let [n (Long/parseLong n)] (when (zero? (mod n 8)) (quot n 8))))
+                            ({"f16" 2 "bf16" 2 "f32" 4 "f64" 8} e))]
+            (* eb (reduce * (map #(Long/parseLong %) (re-seq #"\d+" dims)))))))))
+
+(defn- parse-constraint
+  "One constraint of the string (InlineAsm::ConstraintInfo::Parse): {:out :indirect :early :codes [CODE ...]} or {:clobber}."
+  [^String c]
+  (if (str/starts-with? c "~")
+    {:clobber true}
+    (let [out (str/starts-with? c "=") c (if out (subs c 1) c)
+          early (str/starts-with? c "&") c (if early (subs c 1) c)
+          ind (str/starts-with? c "*") c (if ind (subs c 1) c)
+          c (str/replace c "%" "")
+          ;; the first alternative of a multi-alternative constraint (`|`)
+          ^String c (first (str/split c #"\|"))
+          n (count c)
+          codes (loop [i 0 out []]
+                  (if (>= i n)
+                    out
+                    (let [ch (.charAt c (int i))]
+                      (cond (= ch \{) (let [j (.indexOf c "}" (int i))]
+                                        (when (neg? j) (refuse-asm "an unterminated {register} constraint: " c))
+                                        (recur (long (inc j)) (conj out (subs c i (inc j)))))
+                            (Character/isDigit ch) (let [j (long (loop [j i] (if (and (< j n) (Character/isDigit (.charAt c (int j)))) (recur (inc j)) j)))]
+                                                     (recur j (conj out (subs c i j))))
+                            :else (recur (inc i) (conj out (str ch)))))))]
+      {:out out :early early :indirect ind :codes codes})))
+
+(def ^:private named-regs
+  "A {register} constraint's register: [CLASS NUMBER]."
+  (merge (into {} (for [[sz names] gpr-names [i n] (map-indexed vector names)] [n [:r i]]))
+         (into {} (for [k ["xmm" "ymm" "zmm"] i (range 32)] [(str k i) [:x i]]))))
+
+(defn- operand-class
+  "The class of a constraint's codes for an operand of `bytes` bytes: :r (a general register), :x (a vector register),
+  :m (memory, indirect), [:tied N], [:fixed CLASS REG], else a refusal."
+  [{:keys [codes indirect]}]
+  (or (some (fn [^String c]
+              (cond (re-matches #"\d+" c) [:tied (Long/parseLong c)]
+                    (str/starts-with? c "{") (if-let [[k r] (named-regs (subs c 1 (dec (count c))))]
+                                               [:fixed k r]
+                                               (refuse-asm "the register constraint " c " (not built)"))
+                    (and indirect (#{"m" "o" "V" "p"} c)) :m
+                    (#{"r" "q" "R" "l"} c) :r
+                    (contains? fixed-gprs (.charAt c 0)) (when (= 1 (count c)) [:fixed :r (fixed-gprs (.charAt c 0))])
+                    (#{"x" "v" "Y"} c) :x))
+            codes)
+      (refuse-asm "the constraint " (str/join codes) (when indirect " (indirect)") " (not built)")))
+
+(defn- reg-name [cls reg bytes modifier]
+  (case cls
+    :r (let [sz (case modifier nil bytes \b 1 \w 2 \k 4 \q 8 (refuse-asm "the operand modifier " modifier " (not built)"))]
+         (or (get-in gpr-names [(if (#{1 2 4 8} sz) sz 8) reg]) (refuse-asm "general register " reg)))
+    :x (let [k (case modifier nil (cond (<= bytes 16) "xmm" (<= bytes 32) "ymm" :else "zmm") \x "xmm" \t "ymm" \g "zmm"
+                     (refuse-asm "the operand modifier " modifier " (not built)"))]
+         (str k reg))))
+
+(defn- emit-asm-str
+  "AsmPrinter's EmitInlineAsmStr (llvm/lib/CodeGen/AsmPrinter/AsmPrinterInlineAsm.cpp:140-334 at the pin) for x86-64: the
+  Intel dialect's text after `\t.intel_syntax\n\t`, AT&T's after a tab; `$$`, the variants `$(`, `$|`, `$)`, `$N` and
+  `${N:M}` (the operand printed by `operand`, the operand's number and the modifier); `${:foo}` refused."
+  [^String s intel? operand]
+  (let [sb (StringBuilder. (if intel? "\t.intel_syntax\n\t" "\t"))
+        variant (if intel? 1 0) n (count s)]
+    (loop [i 0 cur -1]
+      (if (>= i n)
+        (str sb "\n")
+        (let [ch (.charAt s i) emit? (or (= cur -1) (= cur variant))]
+          (cond
+            (= ch \newline) (do (.append sb "\n") (recur (inc i) cur))
+            (not= ch \$) (let [j (loop [j (inc i)] (if (and (< j n) (not (#{\{ \| \} \$ \newline} (.charAt s j)))) (recur (inc j)) j))]
+                           (when emit? (.append sb (subs s i j)))
+                           (recur (long j) cur))
+            :else
+            (let [i (inc i) c (when (< i n) (.charAt s i))]
+              (case c
+                \$ (do (when (and (not intel?) emit?) (.append sb "$")) (recur (inc i) cur))
+                \( (do (when (not= cur -1) (refuse-asm "nested variants in an inline asm string")) (recur (inc i) 0))
+                \| (if (= cur -1) (do (.append sb "|") (recur (inc i) cur)) (recur (inc i) (inc cur)))
+                \) (if (= cur -1) (do (.append sb "}") (recur (inc i) cur)) (recur (inc i) -1))
+                (let [curly (= c \{) i (if curly (inc i) i)]
+                  (when (and curly (< i n) (= \: (.charAt s i))) (refuse-asm "a ${:" (subs s (inc i)) " operand (not built)"))
+                  (let [j (loop [j i] (if (and (< j n) (Character/isDigit (.charAt s j))) (recur (inc j)) j))
+                        _ (when (= i j) (refuse-asm "a bad $ operand number in the inline asm string"))
+                        num (Long/parseLong (subs s i j))
+                        [mod j] (if (and curly (< j n) (= \: (.charAt s j)))
+                                  (if (< (inc j) n) [(.charAt s (inc j)) (+ j 2)] (refuse-asm "a bad ${:} expression"))
+                                  [nil j])
+                        j (if curly
+                            (if (and (< j n) (= \} (.charAt s j))) (inc j) (refuse-asm "a bad ${} expression"))
+                            j)]
+                    (when emit? (.append sb ^String (operand num mod)))
+                    (recur (long j) cur)))))))))))
+
+(defn- inline-asm-entry
+  "An llvm.inline_asm op's side-table entry: [HEX BINDINGS] (the snippet's machine code and its operands' bindings,
+  `res|argK:CLASS:REG:BYTES`, CLASS r, x, m (memory read) or M (memory written)), or a refusal (ex-info)."
+  [o]
+  (let [asm-str (asm/op-attr o "asm_string")
+        constraints (asm/op-attr o "constraints")
+        d (asm/op-attr o "asm_dialect")
+        intel? (and (seq? d) (= 1 (second d)))
+        _ (when-not (and (string? asm-str) (string? constraints)) (refuse-asm "no asm_string or constraints"))
+        cs (remove :clobber (map parse-constraint (if (= "" constraints) [] (str/split constraints #","))))
+        ins (asm/op-operand-types o)
+        outs (asm/op-result-types o)
+        ;; the direct outputs are the results (a struct of them when more than one), the indirect outputs and the inputs the
+        ;; operands, in the constraints' order
+        res-types (if (= 1 (count (filter #(and (:out %) (not (:indirect %))) cs)))
+                    outs
+                    (let [t (first outs)] (when t (refuse-asm "several outputs (a struct result: not built)"))))
+        ops (loop [cs cs k-res 0 k-arg 0 acc []]
+              (if-let [c (first cs)]
+                (if (and (:out c) (not (:indirect c)))
+                  (recur (rest cs) (inc k-res) k-arg (conj acc (assoc c :res k-res :type (nth res-types k-res))))
+                  (recur (rest cs) k-res (inc k-arg) (conj acc (assoc c :arg k-arg :type (nth ins k-arg nil)))))
+                acc))
+        _ (when (some #(and (:arg %) (nil? (:type %))) ops) (refuse-asm "more operand constraints than operands"))
+        ops (mapv (fn [x] (let [cls (operand-class x)]
+                            (assoc x :cls cls :bytes (if (= cls :m) 8 (or (type-bytes (:type x)) (refuse-asm "the operand type " (p/type-str (:type x))))))))
+                  ops)
+        ;; registers: the fixed ones first, then the outputs and the inputs in order from their classes' allocation orders,
+        ;; each distinct (a legal allocation: no output shares an input's register), a tied input its output's
+        fixed (set (for [x ops :let [c (:cls x)] :when (vector? c) :when (= :fixed (first c))] [(second c) (nth c 2)]))
+        assign (reduce (fn [[used acc] x]
+                         (let [c (:cls x)]
+                           (cond
+                             (and (vector? c) (= :fixed (first c))) [used (conj acc (assoc x :k (second c) :reg (nth c 2)))]
+                             (and (vector? c) (= :tied (first c))) [used (conj acc x)]
+                             :else (let [k (if (= c :x) :x :r)
+                                         pool (if (= k :x) (range 16) gpr-order)
+                                         r (first (remove #(or (used [k %]) (fixed [k %])) pool))]
+                                     (when-not r (refuse-asm "out of registers"))
+                                     [(conj used [k r]) (conj acc (assoc x :k k :reg r))]))))
+                       [#{} []] ops)
+        ops (second assign)
+        ops (mapv (fn [x] (let [c (:cls x)]
+                            (if (and (vector? c) (= :tied (first c)))
+                              (let [t (nth ops (second c) nil)]
+                                (when-not (and t (:out t)) (refuse-asm "a tied input to " (second c) ", not an output"))
+                                (assoc x :k (:k t) :reg (:reg t)))
+                              x)))
+                  ops)
+        operand (fn [num mod]
+                  (let [x (or (nth ops num nil) (refuse-asm "an invalid $ operand number " num))]
+                    (if (= :m (:cls x))
+                      (do (when mod (refuse-asm "the memory operand modifier " mod " (not built)"))
+                          (if intel? (str "[" (reg-name :r (:reg x) 8 nil) "]") (str "(%" (reg-name :r (:reg x) 8 nil) ")")))
+                      (str (when-not intel? "%") (reg-name (:k x) (:reg x) (:bytes x) mod)))))
+        text (emit-asm-str asm-str intel? operand)
+        read-items (requiring-resolve 'arbace.repr.asm/read-items)
+        amd64 @(requiring-resolve 'arbace.repr.asm/amd64)
+        assemble (requiring-resolve 'arbace.asm.amd64.obj/assemble)
+        read-object (requiring-resolve 'arbace.asm.elf/read-object)
+        r (assemble (read-items text amd64))
+        _ (when-not (:bytes r) (refuse-asm "repr/asm: " (or (:error r) (:what r) (pr-str r))))
+        obj (read-object (:bytes r))
+        secs (:sections obj)
+        tx (first (filter #(= ".text" (:name %)) secs))
+        _ (when (seq (:relocs obj)) (refuse-asm "a snippet with relocations (not built)"))
+        _ (when (some #(and (not= ".text" (:name %)) (pos? (bit-and (long (:flags %)) 2)) (pos? (long (:size %)))) secs)
+            (refuse-asm "a snippet with data sections (not built)"))
+        ^bytes code (:data tx)
+        hex (apply str (for [i (range (alength code))] (format "%02x" (bit-and 0xff (aget code i)))))]
+    [hex (str/join " " (for [x ops]
+                         (str (if (:res x) (str "res" (:res x)) (str "arg" (:arg x))) ":"
+                              (case (:cls x) :m (if (:out x) "M" "m") (name (:k x))) ":" (:reg x) ":"
+                              (if (= :m (:cls x))
+                                (let [ea (get-in (vec (asm/op-attr o "operand_attrs")) [(:arg x) :elementtype])]
+                                  (or (and ea (type-bytes ea)) (refuse-asm "an indirect operand without an elementtype")))
+                                (:bytes x)))))]))
+
+(defn inline-asm-table
+  "The side table of a section's llvm.inline_asm ops: `INDEX\tHEX\tBINDINGS` for each (INDEX its place in the pre-order walk of
+  the generic print, as rv-table's), `INDEX\t!REASON` for one not built; nil when the section has none."
+  [forms]
+  (let [lines (for [[i op] (map-indexed vector (mapcat op-walk (filter op? forms)))
+                    :when (= "llvm.inline_asm" (op-name op))]
+                (try (let [[hex b] (inline-asm-entry op)] (str i "\t" hex "\t" b "\n"))
+                     (catch arbace.lang.ExceptionInfo e
+                       (if (:inline-asm (ex-data e))
+                         (str i "\t!" (tsv-escape (.getMessage e)) "\n")
+                         (throw e)))))]
+    (when (seq lines) (apply str lines))))
 
 (defn- read-controls [path]
   (if (.exists (File. ^String path)) (read-string (slurp path)) []))
@@ -404,10 +620,14 @@
                       name (slug f)]
                   (if-let [forms (:forms r)]
                     (let [runs (plan-runs text)
-                          rv (when (some :rv-verbose runs) (rv-table forms text (src-path src f)))]
+                          rv (when (some :rv-verbose runs) (rv-table forms text (src-path src f)))
+                          ia (inline-asm-table forms)
+                          ia-path (str work "/gen/" name ".asm.tsv")
+                          runs (cond->> runs ia (mapv #(assoc % :inline-asm ia-path)))]
                       (m/spit-latin1 (str work "/gen/" name ".mlir") (p/section-text forms))
                       (spit (str work "/gen/" name ".walk") (walk-text forms))
                       (when rv (spit (str work "/gen/" name ".rv.tsv") rv))
+                      (when ia (spit ia-path ia))
                       {:file f :name name :read :read :runs (if (and (some :rv-verbose runs) (nil? rv))
                                                               (mapv #(assoc % :rv-refused true) runs)
                                                               runs)})
@@ -422,8 +642,8 @@
       (.append sb (str (run-id (:file x) r) "\t" (:name x) "\t"
                        (str/join "\t" (driver-args r (str work "/gen/" (:name x) ".rv.tsv"))) "\n")))
     ;; the controls that need runs of their own: a broken op's semantics; the runtime verification's side table mutated, or
-    ;; the checks left out
-    (doseq [c controls :when (#{:break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate :math-off} (:kind c))
+    ;; the checks left out; the inline assembly's side table mutated, or left out; the math passes left out
+    (doseq [c controls :when (#{:break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate :asm-mutate :no-asm :math-off} (:kind c))
             :let [[x r] (by-id (:subject c))]
             :when (and x (= :read (:read x)))
             :let [x (if (= :math-off (:kind c))
@@ -445,6 +665,12 @@
                                 (spit mt (if (neg? i) t (str (subs t 0 i) (:to c) (subs t (+ i (count (:from c)))))))
                                 (driver-args r mt))
                    :no-yaml (binding [*yaml-table* nil] (driver-args r table))
+                   :no-asm (driver-args (dissoc r :inline-asm) table)
+                   :asm-mutate (let [t (slurp-or (str (:inline-asm r)) "")
+                                     i (.indexOf ^String t ^String (:from c))
+                                     mt (str work "/gen/" (:name x) ".asm-" (:id c) ".tsv")]
+                                 (spit mt (if (neg? i) t (str (subs t 0 i) (:to c) (subs t (+ i (count (:from c)))))))
+                                 (driver-args (assoc r :inline-asm mt) table))
                    :yaml-mutate (let [t (slurp-or (str yaml-table) "")
                                       i (.indexOf ^String t ^String (:from c))
                                       mt (str work "/linalg-yaml-" (:id c) ".tsv")]
@@ -746,7 +972,7 @@
                                       [o e cd] (outs (:subject c))
                                       v (first (judge-run orr (src-path src (:file ox)) o e cd))]
                                   [(:id c) (if (= :fail v) :ok :wrong) (str "the subject's output against " (:other c) "'s CHECK lines: " (name v))])
-                    (:break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate)
+                    (:break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate :asm-mutate :no-asm)
                     (let [[o e cd] (outs (str "control:" (:id c)))
                           v (first (judge-run r (src-path src (:file x)) o e cd))]
                       [(:id c) (if (= :fail v) :ok :wrong)
@@ -756,7 +982,9 @@
                               :no-rv "without the runtime verification's checks"
                               :no-yaml "without the Linalg YAML table"
                               :yaml-mutate (str "with the YAML table's " (pr-str (:from c)) " made " (pr-str (:to c)))
-                              :rv-mutate (str "with the side table's " (pr-str (:from c)) " made " (pr-str (:to c))))
+                              :rv-mutate (str "with the side table's " (pr-str (:from c)) " made " (pr-str (:to c)))
+                              :no-asm "without the inline assembly's side table"
+                              :asm-mutate (str "with the inline assembly's table's " (pr-str (:from c)) " made " (pr-str (:to c))))
                             ": " (name v))])
                     :walk-mutate (let [w (slurp-or (str work "/rt/" (:name x) ".walk") "")
                                        ls (vec (str/split-lines w))
@@ -932,7 +1160,7 @@
         cres (vec
               (concat
                (for [c controls
-                     :when (#{:positive :swap-check :break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate} (:kind c))
+                     :when (#{:positive :swap-check :break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate :asm-mutate :no-asm} (:kind c))
                      :let [[x r] (by-id (:subject c))]]
                  (if-not (and x (= :read (:read x)) (or (not= :swap-check (:kind c)) (by-id (:other c))))
                    [(str "eval:" (:id c)) :left "its subject is not in this run"]
