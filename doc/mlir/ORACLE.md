@@ -276,15 +276,19 @@ directory after its move, so its host, times and run.sh fields were empty.)
 alone, a process a thousand cases of the record (at most 8, `ORACLE_BC_SHARDS`), one after another, each case once for each
 bytecode run of the record; rows `bc-default/ID`, `bc-v5/ID`, `bc-v0/ID`:
 
-- the case as mlir-opt holds it after the parse (`located`):
-  - our reader's forms, with aliases resolved;
+- the case as mlir-opt holds it after the parse (`held`, then `located`):
+  - our reader's forms as mlir-opt holds them, E1i's `arbace.mlir.held-ir/held` since L10 (under the stock registry): the
+    parse's resolution (its error a refusal: `:rejected` when mlir-opt rejects the text too, else a failure), the ops' creation
+    (setInherentAttr's `dyn_cast_or_null` drops an inherent attribute of another kind), the verifier's side effects (the YAML
+    Linalg ops' `linalg.memoized_indexing_maps`, mlir-linalg-ods-yaml-gen.cpp:621-636; L9's own model of them before);
+  - aliases resolved;
   - the implicit module, unless `--no-implicit-module` (then the op itself is the root, L9);
   - the parser's locations in the buffer `cases/cNNNNN.mlir` (`arbace.repr.mlir.asmprinter/add-locs`; Parser.cpp's
-    `parseSourceFile`): a block argument at its name, the implicit module at 0:0, and an op at its name's token since L9
-    (`at-op-name`: Parser.cpp:1529, :2085, :2181; the first result's token, :1263, places only errors);
-  - what parsers build elsewhere (L9, `built-locs`): linalg's built regions at UnknownLoc or at their operands' locations, by
-    the op that builds them (LinalgOps.cpp's fillStructuredOpRegion, buildIdentityRegion, addBodyWithPayloadOp);
-  - the verifier's `linalg.memoized_indexing_maps` on a named op with static maps (mlir-linalg-ods-yaml-gen.cpp:621-636);
+    `parseSourceFile`): a block argument at its name, the implicit module at 0:0, an op at its name's token (Parser.cpp:1529,
+    :2085, :2181; the first result's token, :1263, places only errors), and linalg's built regions at UnknownLoc or at their
+    operands' locations, by the op that builds them (LinalgOps.cpp's fillStructuredOpRegion, buildIdentityRegion,
+    addBodyWithPayloadOp). L9 found the two rules in the user's record and modelled them in the judge (`at-op-name`,
+    `built-locs`); L10 moved them into add-locs, P's, so that its other callers (the debuginfo print, mliri's rv-table) have them;
   - the file metadata;
   - mlir-opt's stock registry (`arbace.repr.mlir.bytecode-dialects/*stock*`): Homebrew's mlir-opt has no mlir/test/lib, so the
     ODS operations of its .td files are unregistered and the test dialect has no bytecode interface (doc/mlir/BYTECODE.md §16);
@@ -306,7 +310,7 @@ run that fails is `:pass` when our writer refuses too (`both refuse`). MLIR's ow
 text for text, is counted beside (no row). Classes `test/mlir/divergences-oracle-bytecode.edn`, matched on "ID REASON" so that a
 class can name a version: `:oracle-timeout`, `:props-below-v5` (by design, the `lost at version 0` reasons alone),
 `:version-23.1.7` (empty), and since L9, from the user's record, `:distinct-across-textual-entries` and `:unreadable-by-both` (by
-design) and `:inherent-attr-of-another-kind` (deferred; `:textual-print`, deferred to P's printer, closed by P6). L6's deferred `:use-list-orders`, 633-L5's
+design); the deferred `:textual-print` (P's printer) closed by P6 at L9's last step, `:inherent-attr-of-another-kind` by held-ir at L10. L6's deferred `:use-list-orders`, 633-L5's
 consequence, was dropped at L7: the orders are modelled (633-L16), and a difference is a row to look at. Controls `test/mlir/controls-oracle-bytecode.edn`, on Arbace's samples: `:flip-byte` (one byte of mlir-opt's
 file changed: the middle, in the producer string, the last), `:foreign-write` (a section's forms written against another's bytes,
 and the default version's against version 0's of the same section), `:foreign-read` (another section's bytes read against a
@@ -377,19 +381,18 @@ among them); the 2,033 rejected are the 2,022 cases that expect errors, the 10 t
 results from the user's machine should be of the same order: about 10 MB packed, 500 MB unpacked while run.sh runs.
 
 **The user's record, judged** (L9, 2026-12-08, recorded again 2026-12-09 on mlir2-1208 60981d63b merged, held byte for byte on
-3280daa76 merged, recorded again on b255e4f84 merged with P6's patch; doc/mlir/BYTECODE.md §16). The record is Homebrew's mlir-opt 23.1.7 on Darwin arm64, the bundle v2, 7,523 cases, pinned at a734cb112 (test/mlir/oracle-pin.edn; the pack `mlir-oracle-results-llvm-23.1.7` on
+3280daa76 merged, recorded again on b255e4f84 merged with P6's patch and at L10 on 64fe35cc6 merged; doc/mlir/BYTECODE.md §16, §17). The record is Homebrew's mlir-opt 23.1.7 on Darwin arm64, the bundle v2, 7,523 cases, pinned at a734cb112 (test/mlir/oracle-pin.edn; the pack `mlir-oracle-results-llvm-23.1.7` on
 oracle-packs, 633-G1). `oracle judge --bytecode --record` wrote `test/mlir/oracle-bytecode-results.edn`, 22,569 rows:
 
 | run | pass | fail (classed) | rejected | not read |
 |---|---|---|---|---|
-| `bc-default` | 5,380 | 4 | 1,653 | 486 |
-| `bc-v5` | 5,380 | 4 | 1,653 | 486 |
-| `bc-v0` | 5,306 | 78 | 1,653 | 486 |
+| `bc-default` | 5,381 | 3 | 1,653 | 486 |
+| `bc-v5` | 5,381 | 3 | 1,653 | 486 |
+| `bc-v0` | 5,307 | 77 | 1,653 | 486 |
 
-The 86 failing rows by class:
+The 83 failing rows by class:
 - `:props-below-v5`: 74.
 - `:distinct-across-textual-entries`: 6 (two cases).
-- `:inherent-attr-of-another-kind`: 3.
 - `:unreadable-by-both`: 3.
 - None unclassed, and none in `:version-23.1.7`.
 
@@ -397,15 +400,16 @@ The first record's `:textual-print` class (30 rows, ten cases: the textual fallb
 closed. P5's printer (mlir2-P-print f4e8d4d25, in 60981d63b) fixed three cases, nine rows; the `bc-v0` row of one of them,
 Target/LLVMIR/ptr.mlir#0, still fails as `:props-below-v5`. P6's `asmprinter/standalone-text` (bd3e0b1f0, in b255e4f84), which
 the writer's textual entry prints since L9's last step (P's patch), fixed the other seven cases' 21 rows. With M5 (in 7d8081b9b)
-our reader rejects Dialect/LLVMIR/nvvm-target-invalid.mlir#1 as mlir-opt does: 3 rows from rejected to not read. Six cases that mlir-opt rejects (they
+our reader rejects Dialect/LLVMIR/nvvm-target-invalid.mlir#1 as mlir-opt does: 3 rows from rejected to not read. At L10 the
+judge holds the IR as held-ir does: Dialect/LLVMIR/inlining.mlir#2's 3 rows pass, and `:inherent-attr-of-another-kind` is
+closed. Six cases that mlir-opt rejects (they
 expect errors) moved from rejected to not read with the merge of mlir2-1208 9b3c69451,
 whose reader now rejects them too: Dialect/LLVMIR/tbaa-invalid.mlir#2 and IR/invalid-file-metadata.mlir #6 to #10. Of the
 rejected rows, 45 (15 cases) write a test op in its custom form, and 51 (17 cases) write an op of VCIX, which the stock
 registry does not load, in a case without --allow-unregistered-dialect. MLIR's own round trip differs on 75 cases at `b0`, with 2 unread;
-on 2 at `b5` and `bd`, with 1 unread. Every control and check holds on the record: 47, the two whose subject expects errors among
+on 2 at `b5` and `bd`, with 1 unread. Every control and check holds on the record: 49 (L10's inherent-drop pair among them), the two whose subject expects errors among
 them, the VCIX pair and the textual fallback's two pairs (`:textual-raw`, P6's `:standalone-raw`) among them.
 
-**What is left (bytecode).** The deferred class `:inherent-attr-of-another-kind` is the ops' creation that E1i's
-`arbace.mlir.held-ir` now models (`created-forms`). L10, after L9: the bytecode judge takes held-ir's stages in place of its own
-memoized-maps model (and so the creation's drop), each with its control, and the location rules (the op's name, linalg's built
-regions) move into `asmprinter/add-locs`, P's. A record of a later mlir-opt is judged by the same verbs. A difference the 23.1.5 -> 23.1.7 diff of mlir/ explains goes into `:version-23.1.7`, and only then.
+**What is left (bytecode).** No deferred class: L10 closed `:inherent-attr-of-another-kind` (held-ir's `created-forms`, its 3
+rows pass). The failing rows are by design (`:props-below-v5`, `:distinct-across-textual-entries`, `:unreadable-by-both`). A
+record of a later mlir-opt is judged by the same verbs. A difference the 23.1.5 -> 23.1.7 diff of mlir/ explains goes into `:version-23.1.7`, and only then.
