@@ -1125,7 +1125,19 @@ differential's second way. Both want the whole java corpus recorded at eval firs
   at `System.gc` and live at `writeObject`; 401 methods of 60 java tests and 4,142 of the frozen jar with no liveness error.
   `:gc-reachability` (t04389) `:pending`.
 
-With them the batch moves `gate_key` to `a3ebf456a8dc...` (`a3ebf456a8dccbcb3e5e5048ea7d794a520de4327e59f250eec4296b4a1ef7e3`). Still
+**JVMS facts from b2j's fixtures** (JV8's, mac/jv8-fixtures 19b6a18d6, merged), in the batch, each its own commit:
+`764a10fd6` putfield and putstatic of a boolean field narrow by `& 1` (JVMS 6.5, SE 9 onward, every class version, as HotSpot;
+the loader's own `boxField`, `Compiler$CF$Rt/box` untouched); `0e4323b77` ireturn narrows by the method's return type (`& 1`,
+i2b, i2c, i2s: `BytecodeCode.rt`, `retNarrow`); `a00c56cd0` invokeinterface on a receiver that does not implement the interface
+throws IncompatibleClassChangeError before selection (HotSpot's "Class X does not implement the requested interface I"; a
+receiver checkcast's host takes is one); `191ae16ed` jsr and ret under type checking in HotSpot's words ("Bad instruction: a8").
+Returning with a monitor held stays as built (fixture monitor-held, `:unspecified`): JVMS 2.11.10 makes structured locking
+optional; HotSpot's IllegalMonitorStateException at the return would need each frame's count of monitors entered, kept on every
+monitorenter and monitorexit and checked at every return and unwind: not cheap enough for this batch, a note. The record's
+corpus `b2j` (`test/jvm/eval_b2j.ae`): each fixture judged by expected.edn's JVMS expectation, never its `:loader-differs`,
+with negative controls (18); 20 of 24 pass on mac/next's executable, the 4 the batch's (`:batch-unbuilt`).
+
+With them the batch moves `gate_key` to `a3ebf456a8dc...` (`a3ebf456a8dccbcb3e5e5048ea7d794a520de4327e59f250eec4296b4a1ef7e3`), and with the JVMS facts to `e1b2f8d66f4e...` (`e1b2f8d66f4e887be05508de4f130a0f348c045847fa1df18af7a63c44ee001b`). Still
 unbuilt: the batch joins the next key window, where `bin/jrt-convert verify`, the gate build, the re-record (`bin/jvmi check --record`)
 and the night's whole run are the coordinator's.
 
