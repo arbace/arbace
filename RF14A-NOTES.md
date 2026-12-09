@@ -159,3 +159,18 @@ See "Log" at the end, newest last.
   Against 632b: wall +6%, user CPU -8%, peak -17%, across two machines (the Mac VM's 8 cores against this host's EPYC 7763). On this
   host, evaluated against compiled at one configuration, the samples gained 1.5x to 3.4x in wall (panics 418/178 s, intrinsics
   1,535/1,008, unwind 358/207, core-attrs 2,000/589). threads' run is one batch process at 194% CPU, 2 h 18 m in build-run.
+- 16:41-16:47 UTC: why threads gained less than the samples: `perf record -F 99` of a compiled panics run (`.tmp/val/perf.sh comp
+  panics`, HEAVY_MEM_GIB=12; the executable is stripped, its functions resolved by `go tool addr2line` from the pclntab at
+  +0x400000; `.tmp/val/perf-comp-panics.summary`): **the evaluator's frames 0%** (Compiler_CodeOp, _Frame, _EvalFn; 81% of the
+  evaluated front's samples on 12-08); Go's runtime 42.9% (GC mark and scan 23.1%), arbace/lang 16.3% (the compiled functions' calls
+  `Compiler_AOTF*`, casts, `InstanceOf`, the persistent maps, seqs), arbace/jrt 13.0% (monitors, CurrentThread, String), the front's
+  own packages `aot_arbace_rust*` under 0.1% of self time. The compiled front is now bound by the runtime and the collector, which
+  threads' 34 GiB heap weighs more on.
+- No evaluated rerun of threads on this host: the result is ambiguous across machines (the Mac's 2 h 11 m against this host's
+  2 h 19 m), but the profile answers the question it would ask (the evaluator is gone; what is left is the runtime's and the GC's),
+  and it would hold a 40 GiB slot for about 3 to 5 hours into the night shift's gate build, gate and Ghidra re-judge. Left as an
+  option for a quiet day slot (`.tmp/p1c/measure-comp.sh` with RF_EXE unset and ARBACE_HOST_EXE the main checkout's stage 0).
+- Next: RF14's further steps (doc/rust/FRONTEND-SURVEY.md): the runtime's share (GC: the heap, the allocation rate; the reader's
+  EDN parsing of std-iface.edn and the record, lazy std data), not the front's code. The branch is ready to merge into next: its
+  changes are arbace/rust/front/build.ae (the boxed loop local), bin/lib/repr-rust/compiled.bash and bin/rust-front (opt-in, the
+  default unchanged), all `arbace_crop_paths`', and this file (to drop or move into doc/rust/ at the merge).
