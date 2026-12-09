@@ -989,3 +989,110 @@ mutant defined as its base's class; `test/jvm/checks_oracle.ae`; recorded in `te
   length, the Record, NestMembers, PermittedSubclasses and Module attributes' structure, LocalVariableTable's ranges,
   annotations' parsing), and the checks that need other classes.
 - The mutants are of bytecode-check's 24 class files only; the corpora are checked (above), not mutated.
+
+## As built: JV4 (2026-12-09)
+
+The eval level, on branch `jv4-1209` from mac/next (`30ed9abef`). The runs were on the gate's build at mac/next's key
+(`7ba746101d6c14baf188`), stage 0 the tools' host (`ARBACE_HOST_EXE`); every run light (2 jobs of at most 3 GiB, or one of 6), no lock.
+**The loader batch (below) was not built**: its Go-hosted build waited in the heavy lock's queue behind six jobs (two and a half hours
+at the head without memory to run) and was withdrawn; the cases it fixes are recorded as they fail today, in the class `:pending
+:batch-unbuilt`, and are re-recorded on its build.
+
+**The driver** (`bin/jvmi`, `arbace.jvm.run`; out of every key, `arbace_crop_paths`).
+
+- `bin/jvmi run [-cp CP] [-D...] MAIN ARG...`: `java -cp CP MAIN` on the executable's own loader. `arbace.jvm.run` defines the class
+  files through a `ClassLoader` of its own (jrt's `defineClass`, `Bytecode.define`), one class at a time under the loader's lock, an
+  array class `[L...;` by its element from the same loader; `--child-first` takes the jar's classes before the executable's but
+  `java.*` and the runtime's `arbace.lang.*`; `--init NS PRE...` loads a namespace's `__init` (and PRE's first) with
+  `Compiler/LOADER` bound to it and counts the namespace's fns whose class is the jar's.
+- `bin/jvmi make java`: java-check's 3,326 tests planned by `java.check` (their source sets, options, main actions, verdicts), each put in
+  its package and compiled by javac on Arbace into `.tmp/jvmi/corpora/java/ID`, kept by key: **3,326 of 3,326 compile**.
+- `bin/jvmi check [--corpus bytecode,format,java,frozen] [--list FILE] [--jobs N] [--record] [--save DIR]`, `judge`, `run-java`,
+  `three-ways`; `make jvmi-make`, `jvmi-check`, `jvmi-three-ways`.
+
+**The corpora and the judges** (`test/jvm/eval.ae`, the record `test/jvm/check-eval.edn`, the classes `test/jvm/divergences-eval.edn`).
+
+| corpus | cases | judge | pass | pending (the batch) | deferred | score |
+|---|---:|---|---:|---:|---:|---:|
+| bytecode | 911: the 4 programs, the 7 verifier cases, the 900 mutants (0.5 a case) | the stated outputs; HotSpot's recorded verdicts | 910 | 1 (t2) | 0 | 0.998 |
+| format | 1,342: arbace.repr.jvm.mutants (JV3) | the verdict the JVMS states; HotSpot's message a sub-level (526 pass with another) | 1,252 | 90 | 0 | 0.933 |
+| frozen | 50 namespaces of the v4 jar's 65 `__init` (15 are files a namespace loads, `(in-ns 'OWNER)`, run inside it) | its initializer returns and its fns are the class files' | 34 | 10 | 6 | 0.680 |
+| java | 428: java-check's essential subset | jtreg's status, the golden files, `:stdout` (java-check's judges, taken from `bin/java-check`) | 425 | 3 | 0 | 0.993 |
+| **all** | **2,731** | | **2,621** | **104** | **6** | |
+
+None fails; none is unclassed. On the batch's build the 104 pending are expected to pass (each traced to its fix below); the
+deferred six are `:frozen-core` (arbace.core's own initializer, out of memory), `:frozen-shadowed` (arbace.classes.native's aliases
+meet the executable's newer arbace.classes), `:load-class-files` (arbace.instant's `(load "instant_timestamp")`: RT.load reads no
+class file) and `:world-gap` three times (`ModuleLayer.boot`: arbace.inspector, arbace.xml, arbace.java.browse-ui).
+
+**The whole java corpus, measured, not recorded.** Its first 369 tests by id (jdk/java/io 235, jdk/java/lang 134) ran before the
+batch (at 2 jobs the corpus would take some 40 hours: jdk/java/lang's exhaustive tests run minutes each, interpreted): 314 pass, 55
+not; of those, 41 are fixed by the batch (serialization's "no valid constructor" 30, the array names, the frames, `invokeExact`, the
+loader's lock) and 14 classed: `:world-gap` 9, `:declared-classes` 3, `:world-override` 1, `:gc-reachability` 1, and 2 `:as-forms`
+(failing from their forms with the same result). Two were stopped by hand (t04620, t04656). JVS26 below.
+
+**The negative controls.** Java's (test/java/controls.edn's three, c00001, c00003, c00004: each subject's run judged against another
+test's verdict) fail as they must; the frozen corpus's (`control/frozen/arbace.string`: the namespace loaded parent-first, its 21 fns
+the executable's, none the class files') fails as it must; format's 1,252 (each passing case's verdict against another class's) all
+fail; bytecode's (each mutant's verdict against the next mutant's HotSpot verdict) fails 227 times of 900. The record's own check: a
+recorded pass made a failure by hand is named (`FAIL java t03209 now fail ... (recorded a pass)`). Two of Java's controls fail on
+the pooled frames' cycle (out of memory), the batch's t2; on its build they fail on their verdicts.
+
+**The differential** (`test/jvm/three_ways.ae`, classes `test/jvm/divergences-three-ways.edn`). The class files' verdicts against the
+forms' (Java's interp record): over the essential subset 425 of 428 agree, the 3 the batch's (`:batch-unbuilt`, pending); over the
+369 measured, 317 agree, of the 52 that differ the class files never pass alone. The decompiled way waits for JV5 (`--decompiled DIR`).
+Its negative control (each test's class files' result against the next test's forms') disagrees 3 times over the essential
+subset, 59 over the 369: weak where nearly everything passes both ways, a stronger one (each test against a test of another
+verdict) JV6's.
+
+**The loader batch (JVS8)**, every commit `arbace/lang` or `go/arbace/jrt` or `jdk/`, moving `gate_key` (mac/next's
+`7ba746101d6c...` to `49ae3566195c...`). None built or run (above); each made against the failure it fixes:
+
+- `41e9c3fdd` the shadow stack's top back at the catching frame (a handler's frame given back to the pool made a cycle: t2, t03208,
+  out of memory);
+- `9e8f8d690`, `7ff443323` JV3's departures taken and HotSpot's texts (the access flags before this_class, the name asked for at once,
+  a ConstantValue of a field that is not static ignored, a StackMapTable before version 50 not one, the version check's
+  UnsupportedClassVersionError), each loader error its own class (NoSuchFieldError, BootstrapMethodError, ClassCircularityError,
+  UnsupportedClassVersionError); `arbace.repr.jvm.checks`' `:loader-text` gone (`d3514d831`): the 90 format cases;
+- `0a539db9b`, `387441f06` jrt: UnsupportedClassVersionError, NoSuchFieldError, ClassCircularityError, BootstrapMethodError in the
+  world, ClassFormatError and MatchException translated (jdk26u's sources, `jdk/sources.txt`, `jdk/provenance.edn`); **not checked by
+  `bin/jrt-convert verify`** (a heavy run): the first gate build of the batch does;
+- `f83733a39` Object.clone by invokevirtual on an interpreted object; `910b69de8` an interface's Object methods (`getClass`,
+  `hashCode`) resolved through Object; `5bd223004` a world interface's default method on an interpreted object (t06392);
+- `13e7f0710` the frozen compiler's call sites: `KeywordInvokeSite.bootstrap` (775 classes: `RT.get`) and `ReflectorCallSite.bootstrap`
+  (30: the reflector's five kinds): the 10 frozen namespaces;
+- `de68b0af6` a class defined from bytes deserializable (the forms' `serialPlan`/`serialNew` hooks); `6dc7341dd` an array class of a
+  class defined from bytes by its name (jrt's weak registry); `050209e0c` the class files' interpreter's frames the interpreter's own
+  (stack traces, StackWalker, caller-sensitive methods); `089468e1d` MethodHandle.invokeExact and invoke, signature polymorphic.
+
+**What JV7 and JV8 need from JV4.** JV7 (the AOT level through the decompiler) takes the java corpus's class files as `bin/jvmi make
+java` keeps them, and the eval verdicts as the reference its runs must match (a class file's run is the behaviour the decompiled and
+recompiled program must keep). JV8 (b2j) takes the loader's verifier frames (`BytecodeVerifier`'s inference) and the bootstraps the
+loader resolves (the lambdas, string concatenation, records, switches, the frozen compiler's two), and the eval rows as its
+differential's second way. Both want the whole java corpus recorded at eval first (JVS26) and the batch built.
+
+**Proposals** (the user's rulings):
+
+- **JVS21 The frozen corpus's scope.** (a) as built: each namespace loaded into the running executable, judged by its initializer and
+  its fns' origin; (b) per-loader namespaces in jrt and the runtime (a frozen namespace alone, as the JVM loaded it), a design change
+  of `Namespace`; (c) the frozen corpus n/a at eval (its classes stay read and print cases). **Recommended (a).**
+- **JVS22 `:interpreted-speed`.** HotSpot's compiler tests that loop to reach C1/C2 time out interpreted. (a) a budget class; (b)
+  deferred to AOT (JV7/JV8 run them compiled); (c) longer limits for the class-file level (twice java-check's), then (a) for what still
+  times out. **Recommended (c) then (a).**
+- **JVS23 `:frozen-shadowed` and `:frozen-core` by design.** Both follow from loading a frozen namespace into a running executable
+  whose namespaces of the same name moved on (or are the core it runs on). (a) by design; (b) deferred until JVS21 (b). **Recommended
+  (a)**, with JVS21 (a).
+- **JVS24 The system class loader** (`:system-class-path`, t03295). (a) jrt's `ClassLoader.getSystemClassLoader` answering jvmi's
+  loader when one is installed (`-Djava.system.class.loader`'s way), a world change for a batch; (b) n/a. **Recommended (a).**
+- **JVS25 The differential's third way.** (a) `three-ways` passes on two ways until JV5's `bin/javad` gives the decompiled run; (b)
+  JV4 held open until then. **Recommended (a).**
+- **JVS26 The java corpus's breadth.** (a) the record holds the essential subset (as built); the whole corpus recorded once on the
+  batch's build under the heavy lock at 6 jobs (`HEAVY_MEM_GIB=18`, some 15 hours, a night), then a rotated subset nightly (GT8.4's
+  rule, `bin/gate-subsets`); (b) the whole corpus every week; (c) the essential subset only. **Recommended (a).**
+- **JVS27 `:gc-reachability`** (t04389: a local's slot keeps the loop's last object). (a) the interpreter clears a slot the verifier's
+  liveness shows dead at a safepoint (a loader change for a batch); (b) by design (HotSpot's liveness is a compiler's, not the
+  JVMS's). **Recommended (b)**: the JVMS does not require it, and (a) costs every frame.
+
+**Estimate.** JV4 took about 1.5 days of a planned 4-8 without its build; its batch's build and re-record are a day of queue. JV6
+5-10, JV7 3-6, JV8 6-12, JV9 2-3 days, unchanged: the builds pace them (each loader batch two Go-hosted builds, about 3.5 hours at
+the queue's head).
