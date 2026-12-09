@@ -438,3 +438,31 @@ citation, the rest indexed in `doc/ARBACE-2026.md`; the journal starting over at
 staying at `/root/arbace` with a remote `arbace-2026`; the Mac's bare repo at the same path, its `main` and `next` force-updated once
 with the user's word; branches ported by `git rebase --onto`; the proof `bin/gate --full --clean --from` the GitHub URL; the oracle
 packs staying on their mirror.
+
+## 2026-12-09: GG1 and GG2 built (branch gg12-1209), and the first seed published as a release asset
+
+GG1 and GG2 of the great-great milestone (doc/GREAT-GREAT-SURVEY.md §2-§3, "As built: GG1", "As built: GG2"; GGS3-GGS12 (a)) on
+`gg12-1209` (421eb8fc0, on 7e4142785; it moves `gate_key` to 53b97151..., so it lands in the key window with `window-1210`).
+GG1: `seed/arbace-seed-go.tar.xz` out of the tree and ignored, its places in `seed/arbace-seed-go.tar.xz.url` (the mac mirror's orphan
+branch `seeds`, then the release `seed-c8aea390` in arbace/arbace and in arbace-2026), the pin unchanged; `bin/seed` gains `--fetch`,
+`--check [--fetch]`, `--publish-commands`, `--mirror [--push]`, `--published`, `--verify --where` (the fetch order `ARBACE_SEED_GO`, the
+main checkout's `.tmp/seeds/SHA256.tar.xz`, the places; the SHA-256 checked; `ARBACE_SEED_OFFLINE=1` fetches nothing); `--make`
+prints the `gh release create` and mirror commands without running them; the describes take `--match 'arbace-*'`; `bin/gate --pins`
+fetches and checks the seed; `bin/night` runs `bin/seed --published` before a push to GitHub. GG2: `bin/lib/arbace2026.bash` and
+`bin/arbace-2026 fetch|check|show|path|worktree|ancestors|test`, three pins by commit and tree id (`arbace-for-java-26-v1` 38a652de /
+91a501a6, `-v4` d83d6284 / 6e74d8ce, the seed's printed-from a53c2f83 / 56e9040a) fetched shallow into the main checkout's
+`.tmp/arbace-2026.git` from this repository, the mac mirror or GitHub; `frozen_clojure`, `frozen_jar`, `bin/gate --pins`, `bin/seed
+--verify` and `seed-units` rewired; heavy-lock-test's old versions vendored as `test/gate/fixtures/heavy-lock-{903b053e4,f9374cfdf}`;
+`test/gate/ancestors-arbace-2026.txt` (15 commits) beside `git rev-list HEAD` for the rotations; `bin/gate --clean --from URL`; the
+resolver out of every key, as `jdk26u.bash`. Differently from the survey: the mirror's path `arbace-seed-go/SHA256.tar.xz` (§2.2's
+`NAME/SHA256.tar.xz`); the places of the old history this repository, mac, arbace-2026, then arbace/arbace. Proof in a `git clone
+--no-local --depth 1 --no-tags` of the branch (one commit, no tags, no alternates): `bin/seed --check`, the fetch from the mirror and
+the offline refusal, `frozen_clojure`, the pins' commands with a wrong tree id refused, `--verify --where` (23 s), `seed-units` of HEAD
+and of a53c2f83, the ancestors list, the describe, heavy-lock-test with its cases 6 and 14 from the fixtures; the new tests
+`seed-fetch-test` (19, a tampered archive the negative control) and `arbace2026-test` (15), with gate-key-crops-test, caches-test
+`--coverage`, claude-md-test, check-makefile, markers and records-check; the stage-0 build from a fetched seed and the v4 jar's build
+in the fresh clone queued under the heavy lock. Not exercised: `--clean --from URL` (a gate run).
+The user (asked by the host, 2026-12-09: "Create it now"): the current seed published. `gh release create seed-c8aea390` on
+arbace/arbace, target 8334716aa (the re-seed's commit, 2026-11-30), asset `arbace-seed-go.tar.xz` (46,786,924 bytes,
+https://github.com/arbace/arbace/releases/tag/seed-c8aea390); `bin/seed --published` on gg12-1209: the mirror holds it, the arbace/arbace
+URL answers (the arbace-2026 URL answers after the rename), "can be fetched"; the asset downloaded again: SHA-256 c8aea390..., the pin's.
