@@ -114,13 +114,26 @@
   (let [s (subs text (int start) (int end))
         pt (atom {:refusals []})
         mark (fn [ds] (if (seq (:refusals @pt)) (mapv #(assoc % :after-refusal true) ds) ds))
+        ;; E1g's reader warnings (asm/*reader-warnings*, [LOC-or-nil MSG]; queue 633 M5): emitted before what the read and
+        ;; the verifier give, a nil LOC unknown (mlir::emitWarning at an UnknownLoc: `expected-warning @unknown`), else a
+        ;; section offset
+        wl (java.util.ArrayList.)
+        warn (fn [r] (if (.isEmpty wl)
+                       r
+                       (update r :emitted #(into (mapv (fn [[loc m]] (if (number? loc)
+                                                                       (d/error-at text (+ start (long loc)) m :warning)
+                                                                       {:severity :warning :line nil :message m}))
+                                                       wl)
+                                                 %))))
         failure-diags (fn [] (when-let [{:keys [at message]} (:failure @pt)]
                                {:stage :resolve :emitted (mark [(d/error-at text (+ start (long at)) message)])
                                 :refusals (:refusals @pt)}))]
     (compare-and-set! g/op-parsed-hook nil parse-time-hook)
-    (try
+    (warn
+     (try
       (let [[forms] (binding [b/*allow-unregistered-dialect* (boolean (:allow-unregistered opts))
-                              *parse-time* (when @ods? pt)]
+                              *parse-time* (when @ods? pt)
+                              asm/*reader-warnings* wl]
                       (g/parse-section s))]
         (cond
           (not verify?) {:stage nil :emitted []}
@@ -153,7 +166,7 @@
                 (if-let [ds (custom-diags text start (:mlir/custom x))]
                   {:stage :read :emitted ds}
                   {:stage :custom :custom (:mlir/custom x)})
-                :else (throw e)))))))
+                :else (throw e))))))))
 
 (defn- reason-of
   "The judge output's first error message with its place, and when it is not an expected diagnostic left unproduced, the
@@ -180,6 +193,12 @@
   diagnostic marked :after-refusal, or none) is :refused, not a verdict (633-K11: MLIR may have stopped at the refused op)."
   [^String fname ^String text ^long start ^long end kind opts verify?]
   (let [{:keys [stage emitted custom port-errors refusals]} (section-diags fname text start end opts verify?)
+        ;; a valid section whose runs do not verify diagnostics (`mlir-opt %s | FileCheck %s`): mlir-opt prints its remarks
+        ;; and warnings and exits 0, so its errors alone judge it (queue 633 M5, E1's call of 2026-12-08T18:12:11Z:
+        ;; IR/test-verifiers-op.mlir#0's remarks)
+        emitted (if (and (= kind :valid) (not-any? #(re-find #"(^|\s)--?verify-diagnostics" %) (run-commands text)))
+                  (filterv #(= :error (:severity %)) emitted)
+                  emitted)
         st {:stage stage :emitted (count emitted)}
         st (if (seq port-errors) (assoc st :port-errors (count port-errors)) st)
         st (if (seq refusals) (assoc st :refusals (count refusals)) st)]
