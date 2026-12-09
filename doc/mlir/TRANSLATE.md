@@ -636,6 +636,157 @@ section.
 - acc is not ported (4 sections: acc.create, getdeviceptr, update_device, copyin). Its translation runs on OpenMPIRBuilder's
   target data mapping (createTargetData, the offload arrays and the mapper calls). That is O5's ground, not O2-O4's.
 
+## Q5: OpenMP's target offloading, and acc (as built, 2026-12-09)
+
+Queue 633, track Q5, branch `mlir2-Q-translate` (worktree `.tmp/worktrees/m2-q`). It ports O5 from the plan below: the target
+data mapping, target regions on the host, the declare_target globals, the user-defined mappers, and the kernel on the target
+device. It also ports OpenACC's four sections, which run on the same data mapping. Everything is ported at the pin:
+- `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp`: convertOmpTargetData, convertOmpTarget,
+  convertDeclareTargetAttr, the map helpers (collectMapDataFromMapOperands, genMapInfos), createDeviceArgumentAccessor,
+  initTargetDefaultAttrs and initTargetRuntimeAttrs, getOrCreateUserDefinedMapperFunc;
+- `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp`: createTargetData, emitOffloadingArrays, createTarget, emitTargetCall,
+  emitKernelLaunch, emitTargetTask, createOutlinedFunction, createTargetInit and createTargetDeinit,
+  registerTargetGlobalVariable, createOffloadEntriesAndInfoMetadata, emitUserDefinedMapper;
+- `mlir/lib/Target/LLVMIR/Dialect/OpenACC/OpenACCToLLVMIRTranslation.cpp`: acc.data, enter_data, exit_data and update.
+
+### The files
+
+| File | Lines (Q4's end) | What changed |
+|---|---|---|
+| `arbace/mlir/llvm/ompb.ae` | 3,767 (2,609) | the target data mapping, createTarget on the host and on the device, the offload entries, the mappers |
+| `arbace/mlir/llvm/omp.ae` | 2,657 (1,732) | omp.target, target_data, enter, exit, update, declare_target and declare_mapper |
+| `arbace/mlir/llvm/acc.ae` | 226 (new) | `arbace.mlir.llvm.acc`: the OpenACC dialect's interface |
+| `arbace/mlir/llvm/debug.ae` | 653 (626) | the kernel's `dyn_ptr` variable |
+| `arbace/mlir/llvm/omp_kinds.ae`, `mlir/omp-runtime.edn` | 261, 233 | AllocKindAttr written as `Attribute::getAsString` writes it, `allockind("alloc,uninitialized")`; the table made again |
+
+### The curve
+
+The omp files, 356 sections, before and after each step. No step lost a section that passed before.
+
+| Commit | Step | omp sections passing |
+|---|---|---|
+| aa22f3e55 | Q4's end | 215 |
+| 1917e860f | the target data mapping on the host: target_data, enter, exit, update | 228 |
+| 71da795c3, 6419a39c3 | acc (openacc-llvm #0-#3); target regions on the host (the outlined function, the kernel launch, the fallback, the if clause, the offload entries, `.requires`) | 251 |
+| b6b82b0a9 | a target region's private clause, host_eval, has_device_addr | 260 |
+| e7ced9a66 | emitTargetTask: nowait and depend | 264 |
+| f74e0d012 | target regions in functions with debug info | 267 |
+| 9613141f7 | omp.declare_target on the host's globals | 269 |
+| 49725fe44 | user-defined mappers (`.omp_mapper.NAME`) | 271 |
+| c67c66001 | the kernel on the target device | 278 |
+
+The whole check: 563 of 707 sections and 178 of 285 files at aa22f3e55. Now it is 626 sections and 226 files, at 911bde93a
+(c67c66001 with mlir2-1208 040da55e8 merged), recorded at 2657292df.
+
+### The device side
+
+`omp.target` on a target device (`omp.is_target_device`) builds the kernel as the pin does:
+- **The outlined function.** A non-pointer input becomes i64. `KERNEL_exec_mode` (weak protected i8) goes in
+  `llvm.compiler.used`. `createTargetInit` comes at the entry, then the splits to `user_code.entry`, `outlined.body` and
+  `target.exit`. `createTargetDeinit` comes before the return. The constant-count allocas are raised into the entry block at
+  finalize (raiseUserConstantDataAllocasToEntryBlock).
+- **createTargetInit.**
+  - The kernel and dynamic environments are `KERNEL_kernel_environment` and `KERNEL_dynamic_environment`, weak_odr protected.
+    The configuration holds the generic state machine, the mode and the thread and team bounds.
+  - The bounds' attributes: `omp_target_thread_limit`, `amdgpu-flat-work-group-size` or `nvvm.maxntid`, `omp_target_num_teams`
+    and the maximum number of workgroups or cluster rank. The grid's default workgroup size is AMDGPU's 256 or NVPTX's 128.
+  - `exec_user_code`'s branch to `user_code.entry` or `worker.exit`.
+- **The kernel itself.**
+  - Linkage weak_odr, visibility protected.
+  - Calling convention `amdgpu_kernel` or `ptx_kernel`.
+  - On a GPU (`omp.is_gpu`), the entry's attributes `kernel`, `uniform-work-group-size` (amdgcn) and `mustprogress`. A device
+    that is not a GPU writes `.offloading.entry` as the host does. `.requires` is the host's alone.
+- **createDeviceArgumentAccessor.** Each input is found by its map:
+  - by reference, an alloca in the alloca address space, cast to the program's, stored, then loaded at the preferred alignment
+    with `!align` for a pointer;
+  - by copy, the stored copy;
+  - the shared-memory path, `__kmpc_alloc_shared` and `__kmpc_free_shared`, when a generic kernel's use of the block argument
+    needs it (allocaUsesRequireSharedMem).
+- **initTargetDefaultAttrs on the device.** The teams' and parallel's clauses are read in the region. The kernel type sets the
+  exec flags: bare 0, generic 1, spmd 2, spmd_no_loop 6.
+- **FixupDebugInfoForOutlinedFunction.** On the device it adds the artificial `dyn_ptr` parameter variable, declared in the
+  entry block.
+
+**The address spaces.** A new OpenMP global takes the data layout's globals address space when it names none, as
+`new GlobalVariable(M, ...)` does (Globals.cpp:595-597). AMDGPU's `G1` puts it in addrspace(1). getOrCreateIdent casts the
+string's pointer inside the ident's initializer, and casts the ident to IdentPtr. The environments are cast likewise. emitUsed
+casts its values to `ptr`. All of these are `ptr addrspacecast (ptr addrspace(1) @N to ptr)` in the output, as the pin writes
+them.
+
+Every operation in a kernel other than the target region's own is refused on the device by name: omp.parallel, teams, wsloop,
+simd, groupprivate, alloc_shared_mem. So are a declare_target global on the device (handleDeclareTargetMapVar) and a target
+region's depend clause there.
+
+**The GPU reductions** are classed `:gpu-reductions` (`:deferred`, 10 sections by id). On a GPU, `createReductions` hands every
+reduction to `createReductionsGPU` (OMPIRBuilder.cpp:4968). That and its helpers are OMPIRBuilder.cpp:3173-4960, about 1,800
+lines of C++ from shuffleAndStore to createReductionsGPU. The sections are allocatable_gpu_reduction, allocatable_gpu_reduction_teams,
+omptarget-device-shared-memory, omptarget-multi-block-reduction, omptarget-multi-reduction,
+omptarget-teams-distribute-reduction-array-descriptor #0 and #1, omptarget-teams-distribute-reduction, omptarget-teams-reduction
+and openmp-target-private-shared-mem. Each kernel holds a reduction under `omp.is_gpu`. Five refuse at the reduction; the other
+five refuse earlier, at the device's parallel or teams, or at the private variable's address space.
+
+### The controls
+
+Each step has the three controls Q4's have. There are 27 new ones, 9 steps of three; all 104 controls of the check hold.
+
+| Step | Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|---|
+| target data | omptarget-llvm#0 | the mappers array's element by i32 indices | #1 |
+| acc | openacc-llvm#0 | acc's mapper call on device 0 | #1 |
+| target on the host | omptarget-region-llvm#0 | the kernel launch's branch arms exchanged | omptarget-if#0 |
+| host_eval | openmp-target-launch-host#0 | the teams' host-evaluated thread_limit dropped | openmp-teams-clauses-trunc-ext#0 |
+| target task | omptarget-depend-host-only#0 | the undeferred target task completed before its proxy's call | omptarget-nowait-host-only#0 |
+| debug info | omptarget-debug-var-2#0 | the outlined function's variables numbered from 0 | omptarget-debug2#0 |
+| declare_target | omptarget-declare-target-llvm-host#0 | a link variable's reference pointer registered as To | omptarget-declare-target-to-host#0 |
+| mappers | omptarget-llvm#9 | the mapper's alloc and to map types swapped | omptarget-mapper-combined-entry#0 |
+| device | omptarget-region-device-llvm#0 | `__kmpc_target_init`'s branch arms swapped | omptarget-byref-bycopy-generation-device#0 |
+
+### Measured (2026-12-09T07:43Z, mlir2-Q-translate 2657292df: 911bde93a's run)
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 626 |
+| fail | 6, all `:cross-section-checks` as before |
+| unchecked | 7, all `:no-check-lines`: omptarget-debug-record-pos#0 is new (its RUN line has no FileCheck) |
+| refused | 68: omp 67, rocdl 1 |
+
+**Files: 285.** 226 pass, 59 refused.
+
+**The proofs.**
+- Unclassed: 0. The whole run, saved, took 57.6 s under the guard. `--record --judge` recorded it, ran the controls on the
+  tree, exited 0, and all 104 controls hold.
+- Against aa22f3e55's record: 63 sections went from refused to pass and 1 from refused to unchecked; 48 files went from
+  refused to pass. None is worse.
+- The host's `llvm-as` (23.1.7) accepts all 639 outputs.
+- The host's FileCheck (23.1.7) was run by hand on every one of the 626 passing sections, against the pinned file's section,
+  and passes all 626. llvmir-debug's sections 1-21 were run with the file's prefixes, `CHECK,RECORDS`, with unused prefixes
+  allowed.
+- Each step's omp-files run was compared with the step before (no loss), checked by llvm-as, and FileChecked by hand.
+- `translate omp-runtime` makes the table again, equal, and its control differs.
+
+**What omp still refuses (67 sections).** Of the 100 sections Q4 counted for O5 and acc, 63 pass now, 1 is unchecked, and
+36 are refused:
+- **O5's device side: 33.**
+  - Operations inside a kernel: omp.teams 8, parallel 7, wsloop 2, groupprivate 2, simd 1, alloc_shared_mem 1.
+  - A teams reduction on a GPU: 5 (with the five above, the 10 of `:gpu-reductions`).
+  - omp.declare_target's globals on the device: 5.
+  - A private variable's addrspacecast: 1.
+  - A SPIR-V module's runtime calls: 1.
+- **Outlining a region of a function with debug info: 3.** These are fixupDebugInfoPostExtraction, CodeExtractor's part:
+  omptarget-debug-147063, omptarget-debug-nowait and omptarget-parallel-llvm-debug. Each is a parallel region inside a host
+  target region in a function with debug info.
+- **The rest, as Q4 left them: 31.**
+  - O6, omp.canonical_loop: 10.
+  - allocate_dir: 6.
+  - Cancellation: 6.
+  - O4b's rest: 5.
+  - The teams reduction a distribute may capture: 1.
+  - omp.threadprivate: 1.
+  - omp.groupprivate on the host: 1.
+  - The program address space 4 (openmp-target-default-as): 1.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. A custom kind
@@ -643,17 +794,23 @@ section.
 - No verifier runs on the produced module. MLIR's own verifier errors come from `arbace.mlir.verify` (track M), not here.
 - The data layout's effects reach sizes, alignments, index widths and the folds. A program address space other than 0 is
   refused. The alloca and global address spaces (`A`, `G`) only matter to the OpenMP translation. Q4 refuses an OpenMP value
-  that would need an addrspacecast, except task_reduction's and in_reduction's originals, which it casts as MLIR does.
+  that would need an addrspacecast, except task_reduction's and in_reduction's originals, which it casts as MLIR does. Q5
+  casts as the pin does: the kernel's arguments (alloca to program address space), the idents, the source location strings,
+  the kernel environments and `llvm.compiler.used`'s values (globals to the default target address space). It still refuses
+  a private variable's cast on the device.
 
 ## What is left (where the next part starts)
 
 1. The other dialects' `LLVMTranslationDialectInterface`s. Q3 ported NVVM, VCIX, GPU (target-independent), ROCDL's module flags,
-   Ptr and OpenMP's O1. Q4 ported OpenMP's O2-O4 and O3b's collapse and static chunked schedule. Still left:
-   - OpenMP's O5 (target offloading, 96 sections);
+   Ptr and OpenMP's O1. Q4 ported OpenMP's O2-O4 and O3b's collapse and static chunked schedule. Q5 ported O5's host side,
+   the kernel on the device and acc. Still left:
+   - O5's device side inside a kernel (33 sections): the device's parallel (targetParallelCallback, `__kmpc_parallel_60`),
+     teams, wsloop (applyWorkshareLoopTarget), simd, groupprivate and alloc_shared_mem, declare_target globals on the device;
+     then the GPU reductions (`:gpu-reductions`, 10, OMPIRBuilder.cpp:3173-4960);
+   - fixupDebugInfoPostExtraction (3);
    - O6 (canonical_loop and the loop transformations, 10);
-   - allocate_dir (6), cancellation (6), O4b's rest (6), threadprivate and groupprivate (2). See "Q4: OpenMP", "What omp
-     still refuses".
-   - ACC (4, on O5's data mapping).
+   - allocate_dir (6), cancellation (6), O4b's rest (6), threadprivate and groupprivate (2). See "Q5: OpenMP's target
+     offloading, and acc", "What omp still refuses".
    - rocdl.mlir's builders (1).
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
    vectors and floats, functions in a non-zero program address space.
