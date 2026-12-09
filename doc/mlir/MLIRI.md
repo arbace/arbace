@@ -586,7 +586,8 @@ only the points its outer loops visit (over a compressed level, the stored ones)
 reduction outputs are scalars).
 
 Since N11 (§14): the X86 runs (lli's) are planned; x86's dot, mask.compress and vp2intersect and
-memref.view's bytes are mliri's; load-store-128-bit-tile.mlir#8 is `:vl-below-svl` and AMX's seven `:pin-rejects`, by design;
+memref.view's bytes are mliri's; load-store-128-bit-tile.mlir#8 passes at VL 512 (633-N9 (b), settled) and AMX's seven are
+`:pin-rejects`, n/a (the user, 2026-12-09);
 `:target-intrinsics` keeps rsqrt (a CPU's approximation) and the three inline-asm runs (repr/asm's assembler at prepare, then
 AVX and AVX-512 in x86i: 633-N11 (f)). The next burst starts from those, GPU's CPU paths, then §7.3's later rows.
 
@@ -1125,6 +1126,10 @@ On `mlir2-1208` 9b3c69451 merged (c3bedce7c, 2026-12-09), each exit 0 on the rec
 07:27:06Z to 07:28:20Z (625 runs, 619 pass at both levels), `synth eval` 07:28:20Z to 07:30:05Z and `synth eval --aot` 07:30:05Z
 to 07:32:13Z (566 of 566 at both).
 
+**633-N9 (b) settled** (the user, 2026-12-09, as the coordinator relayed it: "633-N9 (b) settled: VL's default is 512 bits
+(QEMU's and Linux's default). This replaces 128."). mliri's VL at a run's start is 512 bits since N12 (§15): reading (2) above,
+the emulator's default, which mimics Linux's; `--vscale 1` runs at 128.
+
 ## 13. N10: the AOT programs' cache shared by the worktrees
 
 **DECISION 633-N10 (a): one cache of AOT programs for every worktree, `MAIN/.tmp/mliri-aot/KEY/PK/`** (the coordinator's,
@@ -1225,6 +1230,10 @@ the pin's own dialect tests write `!x86.amx.tile<16x64xi8>` (test/Dialect/X86/AM
 `MLIR_RUN_X86_AMX_TESTS`. Porting AMX's semantics would make mliri pass seven tests the pin rejects. Rejected: `:target-intrinsics`
 (deferred), the class N4 gave them before their runs were planned: nothing is deferred, the pin decides.
 
+**Ruled: 633-N11 (d) n/a** (the user, 2026-12-09, as the coordinator relayed it: "633-N11 (d) → n/a. The seven X86/AMX files
+the pin rejects leave the denominator, as 633-D19 (a) did for the cases mlir-opt rejects: the eval level cannot apply to a test
+the pin itself rejects."). `:pin-rejects` is `:kind :na` since N12 (§15).
+
 **DECISION 633-N11 (e): `:vl-below-svl`** (by design), load-store-128-bit-tile.mlir#8; it supersedes 633-N8 (c). With
 memref.view's bytes the run's only obstacle is the vector lengths: `test_load_store_zaq0` is not streaming
 (TestLowerToArmSME.cpp:75-77, `StreamingLocally` with `ifRequiredByOps`), sizes two 128-bit tiles by vector.vscale (VL / 128) and
@@ -1234,6 +1243,9 @@ behaviour at the pin, where mliri stops. By hand (2026-12-09, 08:33:08Z to 08:33
 output judged by FileCheck 23.1.5 against the test): VL 128 fails, VL 256, 512 and 1024 (`--vscale 2`, `4`, `8`) pass; and with
 `--svl-bits`, VL 256 at SVL 512 and VL 512 at SVL 1024 fail, VL 512 at SVL 512 passes: inside its buffers exactly when VL >= SVL.
 The defaults stay (633-N9 (b)); the row is classed by its cause.
+
+**Then 633-N9 (b) settled** (the user, 2026-12-09: VL's default 512 bits, §12): at VL 512 and SVL 256 #8 passes; since N12
+(§15) `:vl-below-svl` holds no row, and the control `vscale-128-tile` (#8 with the driver's `--vscale 1`) must fail.
 
 **DECISION 633-N11 (f): what `:target-intrinsics` keeps, and what each needs** (deferred, 4 runs):
 - rsqrt.mlir#1: `x86.avx.rsqrt`, `llvm.x86.avx.rsqrt.ps.256` (X86.td:427-441), VRSQRTPS, whose result is the CPU's
