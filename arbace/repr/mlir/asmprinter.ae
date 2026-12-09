@@ -36,7 +36,11 @@
   elements as bare texts, printed quoted; test/mlir/controls-bytecode.edn's :printer-broken), :bytecode-input (mlir-opt
   reads a .mlirbc input as text); queue 633, P3: :bytecode-producer (-emit-bytecode-producer ignored: the writer's default
   producer, which cmp -s and llvm-strings must see), :use-order (-mlir-print-value-users' uses in the text's order, not
-  the use lists' head-first order). Empty but in the controls."
+  the use lists' head-first order); queue 633, P5 (the oracle judges' controls of :kind :broken, and print-check's): :generic-alias-order
+  (a generic print's aliases collected in print order, not DummyAliasOperationPrinter's), :arg-attrs-visited (printRegionArgument's
+  attributes aliased), :alias-uniquing (an alias key's integers as held), :segment-sizes (no zero operandSegmentSizes),
+  :int-elements and :dense-typed (dense literals as written), :null-operands (IR with a null operand printed as read). Empty but
+  in the controls."
   #{})
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -230,6 +234,9 @@
   "A dense literal's element of element type `et`."
   [e et]
   (cond (vector? e) (mapv #(norm-element % et) e)
+        ;; an integer token's element as the reader keeps its spelling, `(int "0x7fffffffffffffff")`: its value (TensorLiteralParser's
+        ;; integer token; a hexadecimal one too, which only a string literal makes raw data) (queue 633, P5)
+        (and (seq? e) (= 'int (first e)) (= 2 (count e)) (not (contains? *broken* :int-elements))) (norm-element (second e) et)
         (and (seq? e) (= 'float (first e))) (if (float-type? et) (list 'float (norm-float-text (second e) et)) e)
         (and (seq? e) (= 'cplx (first e))) (let [ct (when (and (seq? et) (= 'complex (first et))) (second et))]
                                              (list 'cplx (norm-element (second e) ct) (norm-element (nth e 2) ct)))
@@ -252,6 +259,21 @@
           ;; DenseIntOrFPElementsAttrStorage::getKey: every element equal is a splat
           (list h (if (and (vector? lit) (seq xs) (apply = xs)) (first xs) lit) t))))))
 
+(defn- norm-dense-typed
+  "A type-first dense literal of a builtin element type, `dense<tensor<2xi32> : [1 : i32, 2 : i32]>`, is the
+  DenseTypedElementsAttr the literal-first text makes, and AsmPrinter prints it literal-first: `dense<[1, 2]> :
+  tensor<2xi32>` (AsmPrinter.cpp:2518-2530 at llvmorg-23.1.5: printDenseTypedElementsAttr for FloatType, IntegerType,
+  IndexType and ComplexType; queue 633, P5). An element type of another dialect stays type-first."
+  [[_ t elems :as a]]
+  (let [t (norm-type t) et (shaped-element-type t)
+        un (fn un [e] (cond (vector? e) (let [xs (mapv un e)] (when (every? some? xs) xs))
+                            (and (seq? e) (= 'int (first e))) (second e)
+                            (and (seq? e) (= 'float (first e))) (list 'float (second e))
+                            (boolean? e) e
+                            :else nil))
+        lit (when (and (or (int-type-info et) (float-type? et)) (not (contains? *broken* :dense-typed))) (un elems))]
+    (if (some? lit) (norm-dense (list 'dense lit t)) (list 'dense-typed t elems))))
+
 (defn- norm-array [[_ t xs :as a]]
   (if (< (count a) 3)
     a
@@ -259,7 +281,9 @@
                                                          ;; the element's form kept (P2: a bare text printed as a string)
                                                          (if (contains? *broken* :array-floats) (norm-float-text (second e) t) (list 'float (norm-float-text (second e) t)))
                                                          e)
-                                       (int-type-info t) (let [[w s] (int-type-info t)]
+                                       (int-type-info t) (let [[w s] (int-type-info t)
+                                                               ;; `array<i32: 0x3>`'s element, `(int "0x3")`: its value (P5)
+                                                               e (if (and (seq? e) (= 'int (first e)) (= 2 (count e)) (not (contains? *broken* :int-elements))) (second e) e)]
                                                            (if (or (integer? e) (string? e))
                                                              (let [c (canon-int e w s)] (if (= w 1) (not (zero? (long c))) c))
                                                              e))
@@ -283,6 +307,7 @@
                          float (norm-float-attr a)
                          (affine-map affine-set) (ks/build-map-or-set a)
                          (dense sparse) (if (= h 'dense) (norm-dense a) a)
+                         dense-typed (if (= 3 (count a)) (norm-dense-typed a) a)
                          array (norm-array a)
                          str (if (> (count a) 2) (list 'str (second a) (norm-type (nth a 2))) a)
                          distinct (if (> (count a) 2) (list 'distinct (second a) (norm-attr (nth a 2))) a)
@@ -356,6 +381,24 @@
             (cond-> (assoc o :props pm) (seq am) (assoc :attrs am) (empty? am) (dissoc :attrs)))))
       o)))
 
+(defn- default-segment-sizes
+  "The segment sizes an AttrSizedOperandSegments (AttrSizedResultSegments) op's properties always hold: OpDefinitionsGen
+  stores them as a native std::array<int32_t, N> (N the ODS operands, results), zeros until set (OpDefinitionsGen.cpp:527-545
+  at llvmorg-23.1.5), and getPropertiesAsAttr converts every property, this one too (:1535-1560): a generic op written
+  without them, its operands none, prints `<{operandSegmentSizes = array<i32: 0, ...>}>` (omp.wsloop's generic text in
+  Target/LLVMIR/openmp-llvm.mlir; queue 633, P5)."
+  [nm o]
+  (let [def (asm/op-def nm) props (:props o)]
+    (if (and def (or (nil? props) (map? props)) (not (contains? *broken* :segment-sizes)))
+      (let [has? (fn [^String k] (some (fn [[pk]] (= k (if (keyword? pk) (name pk) (str pk)))) props))]
+        (reduce (fn [o [trait ^String k n]]
+                  (if (and (asm/op-has-trait? nm trait) (not (has? k)))
+                    (assoc o :props (assoc (or (:props o) {}) (keyword k) (list 'array 'i32 (vec (repeat n 0)))))
+                    o))
+                o [["::mlir::OpTrait::AttrSizedOperandSegments" "operandSegmentSizes" (count (:operands def))]
+                   ["::mlir::OpTrait::AttrSizedResultSegments" "resultSegmentSizes" (count (:results def))]]))
+      o)))
+
 (def ^:private unnamed-results (java.util.concurrent.atomic.AtomicLong.))
 
 (defn- name-results
@@ -372,6 +415,7 @@
   "The op's attributes and types as MLIR holds them, its regions' too."
   [op]
   (let [o (split-inherent (op-name op) (op-opts op))
+        o (default-segment-sizes (op-name op) o)
         o (cond-> o
             (contains? o :props) (update :props norm-attr)
             (contains? o :attrs) (update :attrs norm-attr)
@@ -908,10 +952,35 @@
 
 (def ^:dynamic ^:private *nested* false)
 
+(defn- odd-int? [x] (and (integer? x) (not (instance? Long x))))
+
+(defn- needs-ukey? [x]
+  (cond (odd-int? x) true
+        (or (seq? x) (vector? x)) (boolean (some needs-ukey? x))
+        (map? x) (boolean (some (fn [[k v]] (or (needs-ukey? k) (needs-ukey? v))) x))
+        :else false))
+
+(defn- ukey*
+  [x]
+  (cond (odd-int? x) (if (<= Long/MIN_VALUE x Long/MAX_VALUE) (Long/valueOf (long x)) x)
+        (seq? x) (apply list (map ukey* x))
+        (vector? x) (mapv ukey* x)
+        (map? x) (into {} (map (fn [[k v]] [(ukey* k) (ukey* v)])) x)
+        :else x))
+
+(defn- ukey
+  "A form as a key of the alias table. MLIR uniques attributes and types in their context: one value is one attribute,
+  one alias (AliasInitializer keys its table by the storage's pointer, AsmPrinter.cpp:1194-1207 at llvmorg-23.1.5). The
+  forms' integers are Long, Integer or BigInt as their builders made them (a custom parser's affine map counts its dims
+  in an Integer), which Java's equals tells apart: two forms of one map were two aliases (`#map` and `#map3` both
+  `affine_map<(d0) -> (d0)>`; queue 633, P5). The key's integers are Long."
+  [x]
+  (if (and (needs-ukey? x) (not (contains? *broken* :alias-uniquing))) (ukey* x) x))
+
 (defn- visit!
   "AliasInitializer::visitImpl: [depth index]."
   [^java.util.Map st kind x can-defer]
-  (let [^HashMap index (.get st :index) ^ArrayList entries (.get st :entries) key [kind x]]
+  (let [^HashMap index (.get st :index) ^ArrayList entries (.get st :entries) key [kind (ukey x)]]
     (if-let [i (.get index key)]
       (let [e ^java.util.Map (.get entries (int i))]
         (when-not can-defer
@@ -1210,24 +1279,24 @@
     (let [^HashMap aliases (.get ps :aliases)]
       (case kind
         :label (str (print x) (or (when-not (contains? *broken* :pred-comments) (.get ^IdentityHashMap (.get ps :comments) x)) ""))
-        :alias (when-let [a (.get aliases [(if (type-form? x) :type :attr) x])]
+        :alias (when-let [a (.get aliases [(if (type-form? x) :type :attr) (ukey x)])]
                  (when (or (not (:type? a)) (.contains ^HashSet (.get ps :printed-types) (:text a))) (:text a)))
         :loc (cond (= [:attr x] (.get ps :skip)) (do (.put ps :skip nil) (print x))
                    ;; an argument's location: printLocation(loc, /*allowAlias=*/false), its nested ones by alias
                    (and pr/*arg-loc* (not (contains? *broken* :arg-loc-alias))) (binding [pr/*arg-loc* false] (print x))
-                   :else (if-let [a (.get aliases [:attr x])] (:text a) (print x)))
+                   :else (if-let [a (.get aliases [:attr (ukey x)])] (:text a) (print x)))
         :type (if (= [kind x] (.get ps :skip))
                 (do (.put ps :skip nil) (print x))
-                (let [a (.get aliases [:type x])]
+                (let [a (.get aliases [:type (ukey x)])]
                   (if (and a (.contains ^HashSet (.get ps :printed-types) (:text a))) (:text a) (print x))))
         :attr (if-let [a (do (record-resource! ps x)
                              (when-not (or (= [kind x] (.get ps :skip)) (and pr/*bare* (seq? x) (#{'affine-map 'affine-set} (first x))))
-                           (.get aliases [:attr x])))]
+                           (.get aliases [:attr (ukey x)])))]
                 (:text a)
                 (do (when (= [kind x] (.get ps :skip)) (.put ps :skip nil))
                     (cond
                       (vector? x) (str "[" (str/join ", " (map elided-text x)) "]")
-                      (and (seq? x) (= 'loc (first x)) (.get aliases [:attr (second x)])) (:text (.get aliases [:attr (second x)]))
+                      (and (seq? x) (= 'loc (first x)) (.get aliases [:attr (ukey (second x))])) (:text (.get aliases [:attr (ukey (second x))]))
                       (and (seq? x) (#{'affine-map 'affine-set} (first x)))
                       (str (if (= 'affine-map (first x)) "affine_map<" "affine_set<") (ks/print-map-or-set x) ">")
                       (and (seq? x) (= 'dense (first x)) (= 3 (count x))) (or (dense-text x pr/type-str (.get ps :elide)) (print x))
@@ -1253,18 +1322,60 @@
       (.append sb (pr/canonical-gap i d)) (.append sb ^String t))
     (.toString sb)))
 
+(defn- dummy-generic!
+  "DummyAliasOperationPrinter's walk of an op in generic mode (AsmPrinter.cpp at llvmorg-23.1.5: printCustomOrGenericOp
+  :729-742, printGenericOp :747-768, print(Block *) :773-797, printRegion :800-814): the op's location (printed only with
+  debuginfo: canBeDeferred), its regions (each block's argument types and locations, the latter not deferrable, then its ops),
+  its operands' and results' types, then Operation::getAttrs (the inherent attributes of its properties and the discardable
+  ones in one dictionary, sorted by name). The order decides which of two aliases of one name is `#map` and which `#map1`
+  (initializeAliases' stable sort); ML7's printing order (properties, regions, attributes, types) is not it (queue 633, P5)."
+  [as op]
+  (let [o (op-opts op)
+        kn (fn [[k]] (if (keyword? k) (name k) (str k)))]
+    (when-let [lc (:loc o)] (visit! as :attr lc true))
+    (when-not pr/*skip-regions*
+      (doseq [r (:regions o) blk (rest r)]
+        (doseq [a (nth blk 2)]
+          (visit! as :type (nth a 1) false)
+          (when (> (count a) 2) (visit! as :attr (nth a 2) false)))
+        (doseq [x (drop 3 blk)] (dummy-generic! as x))))
+    (let [t (:type o)]
+      (if (and (seq? t) (= 'fn (first t)))
+        (doseq [x (concat (second t) (nth t 2))] (visit! as :type x false))
+        (when t (visit! as :type t false))))
+    (doseq [[_ v] (sort-by kn (concat (when (map? (:props o)) (:props o)) (when (map? (:attrs o)) (:attrs o))))]
+      (visit! as :attr v false))))
+
+(declare print-top*)
+
 (defn print-top
   "Operation::print of the top op (printTopLevelOperation; with :local-scope printFullOpWithIndentAndLoc, no alias): the
   aliases that cannot be deferred, the op, a newline, the deferred aliases. `opts` {:generic? :local-scope? :unique-ids?}."
   ^String [top opts]
   (let [generic? (:generic? opts)
-        [top comments [user-ops user-blocks]] (rename top opts)
+        [top comments [user-ops user-blocks]] (rename top opts)]
+    ;; the IR around an op for the printers that ask it (Value::getDefiningOp: scf.forall's isNormalized), verify-util's
+    ;; context over the forms printed (queue 633, P5)
+    (binding [asm/*verify-forms* [top]]
+      (print-top* top opts comments user-ops user-blocks))))
+
+(defn- print-top*
+  ^String [top opts comments user-ops user-blocks]
+  (let [generic? (:generic? opts)
         flags (apply str (repeat (count-ops top) (if generic? \g \i)))
         as (alias-state)
-        _ (when-not (:local-scope? opts)
+        _ (when (and generic? (not (:local-scope? opts)) (not (contains? *broken* :generic-alias-order)))
+            (binding [af/*built-print* built-expr-printer
+                      pr/*mlir-opt* true
+                      pr/*skip-regions* (boolean (:skip-regions? opts))]
+              (dummy-generic! as top)))
+        _ (when-not (or (:local-scope? opts) (and generic? (not (contains? *broken* :generic-alias-order))))
             (binding [pr/*print-hook* (fn [kind x print]
                                         (cond (and *nested* (= kind :alias)) nil
                                               *nested* (print x)
+                                              ;; printRegionArgument's argument attributes: not visited (AsmPrinter.cpp:816-824)
+                                              (and asm/*alias-unvisited* (not (contains? *broken* :arg-attrs-visited)))
+                                              (if (= kind :alias) nil (binding [*nested* true] (print x)))
                                               (= kind :label) (print x)
                                               (and pr/*bare* (seq? x) (#{'affine-map 'affine-set} (first x))) (print x)
                                               ;; an op's or a block argument's location (printed with -mlir-print-debuginfo)
@@ -1320,6 +1431,8 @@
 (defn- latin1 ^String [^bytes b] (String. b StandardCharsets/ISO_8859_1))
 (defn- ->latin1 ^bytes [^String s] (.getBytes s StandardCharsets/ISO_8859_1))
 
+(declare unverified)
+
 (defn print-section
   "One buffer's processing (MlirOptMain.cpp's processBuffer and performActions without a pass): {:out TEXT} or {:error
   {:line :col :msg}} (the section's line and column)."
@@ -1339,8 +1452,65 @@
             implicit? (and top (not (some #(identical? top %) forms)))]
         (if (nil? top)
           {:error {:line 1 :col 1 :msg "source must contain a single top-level operation, found: more"}}
-          (let [top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
+          (let [[top opts] (unverified top opts)
+                top (norm-op (if (:debuginfo? opts) (add-locs top buffer text implicit?) (strip-locs top)))]
             {:out (str (print-top top opts) "\n")}))))))
+
+(defn- null-operands
+  "-mlir-very-unsafe-disable-verifier-on-parsing's IR (queue 633, P5): an operand that names no value of the regions around
+  its op but one its op's own regions define is a forward reference that the definition replaces before the op exists
+  (OperationParser::addDefinition's replaceAllUsesWith, AsmParser/Parser.cpp:1052-1056 at llvmorg-23.1.5, sees no use: the
+  op's operands are still the parser's state, the op created after its regions), so the op holds a null value, printed
+  `<<NULL VALUE>>` and its type `<<NULL TYPE>>` (AsmPrinter.cpp's printValueID and printType of a null). [top any-null?]"
+  [top]
+  (let [found (atom false)
+        keys-of (fn [o] (for [[base cnt] (result-groups (nth o 1)) k (range cnt)] [base k]))
+        subtree (fn subtree [op ^java.util.HashSet s]
+                  (doseq [r (op-regions op) blk (rest r)]
+                    (doseq [a (nth blk 2)] (.add s [(name (first a)) 0]))
+                    (doseq [o (drop 3 blk)] (doseq [k (keys-of o)] (.add s k)) (subtree o s)))
+                  s)
+        walk (fn walk [op scopes]
+               (let [own (delay (subtree op (java.util.HashSet.)))
+                     nulls (set (keep-indexed (fn [i v]
+                                                (let [k (when (symbol? v) (use-key v))]
+                                                  (when (and k (not (some #(.contains ^java.util.HashSet % k) scopes))
+                                                             (.contains ^java.util.HashSet @own k))
+                                                    i)))
+                                              (nth op 3)))
+                     o (op-opts op)
+                     o (if (contains? o :regions)
+                         (update o :regions
+                                 (fn [rs]
+                                   (mapv (fn [r]
+                                           (let [defs (java.util.HashSet.)]
+                                             (doseq [blk (rest r)]
+                                               (doseq [a (nth blk 2)] (.add defs [(name (first a)) 0]))
+                                               (doseq [x (drop 3 blk)] (doseq [k (keys-of x)] (.add defs k))))
+                                             (with-meta (apply list 'region
+                                                               (map (fn [blk] (with-meta (apply list (concat (take 3 blk) (map #(walk % (cons defs scopes)) (drop 3 blk))))
+                                                                                (meta blk)))
+                                                                    (rest r)))
+                                               (meta r))))
+                                         rs)))
+                         o)]
+                 (when (seq nulls) (reset! found true))
+                 (rebuild op (nth op 1)
+                          (vec (map-indexed (fn [i v] (if (contains? nulls i) (symbol "<<NULL VALUE>>") v)) (nth op 3)))
+                          (if (and (seq nulls) (seq? (:type o)) (= 'fn (first (:type o))))
+                            (let [[_ ins outs] (:type o)]
+                              (assoc o :type (list 'fn (vec (map-indexed (fn [i t] (if (contains? nulls i) (symbol "<<NULL TYPE>>") t)) ins)) outs)))
+                            o))))
+        top' (walk top ())]
+    [top' @found]))
+
+(defn- unverified
+  "[top opts] as the printer takes them under -mlir-very-unsafe-disable-verifier-on-parsing (opts' :verifier-off?): a null
+  operand (null-operands) fails the verifier (\"null operand found\", Verifier.cpp:290-292), so the whole print is generic
+  (verifyOpAndAdjustFlags, AsmPrinter.cpp:2094-2120); the verifier's other failures are not run here (queue 633, P5)."
+  [top opts]
+  (let [[top nulls?] (if (and (:verifier-off? opts) (not (contains? *broken* :null-operands))) (null-operands top) [top false])]
+    [top (if nulls? (assoc opts :generic? true) opts)]))
 
 (defn print-forms
   "A section's forms as read (the text reader's or the bytecode reader's) printed as print-section prints its text's,
@@ -1351,7 +1521,8 @@
         opts (if-let [md (first (filter #(and (seq? %) (= 'file-metadata (first %))) forms))] (assoc opts :file-metadata md) opts)
         top (module-of forms (not (:no-implicit-module? opts)))]
     (when (nil? top) (throw (ex-info "source must contain a single top-level operation, found: more" {})))
-    (str (print-top (norm-op (if (:debuginfo? opts) top (strip-locs top))) opts) "\n")))
+    (let [[top opts] (unverified top opts)]
+      (str (print-top (norm-op (if (:debuginfo? opts) top (strip-locs top))) opts) "\n"))))
 
 (defn- bc-write-opts
   "The bytecode writer's options from mlir-opt's (BytecodeWriterConfig: -emit-bytecode-version, -emit-bytecode-producer,
@@ -1395,7 +1566,9 @@
    "-mlir-print-value-users" :value-users? "--mlir-print-value-users" :value-users?
    ;; P2 (queue 633): the bytecode writer's (L's arbace.repr.mlir.bytecode/write-bc)
    "-emit-bytecode" :emit-bytecode "--emit-bytecode" :emit-bytecode
-   "-elide-resource-data-from-bytecode" :elide-resource-data "--elide-resource-data-from-bytecode" :elide-resource-data})
+   "-elide-resource-data-from-bytecode" :elide-resource-data "--elide-resource-data-from-bytecode" :elide-resource-data
+   ;; queue 633, P5: the parser's verifier off (print-forms' null-operands, the generic fallback)
+   "-mlir-very-unsafe-disable-verifier-on-parsing" :verifier-off? "--mlir-very-unsafe-disable-verifier-on-parsing" :verifier-off?})
 
 (defn- unquote-arg ^String [^String v] (if (and (> (count v) 1) (.startsWith v "\"") (.endsWith v "\"")) (subs v 1 (dec (count v))) v))
 

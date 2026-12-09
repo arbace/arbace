@@ -126,6 +126,16 @@ its root cause, argued from the pin's sources (`divergences-oracle.edn`, `diverg
 the pin registers the test dialect and the test transform extension only under MLIR_INCLUDE_TESTS), so both judges read and print
 with `arbace.repr.mlir.asm/*stock*` bound: an op of the test dialect or of a `Test*.td` file is unregistered (its generic form read
 as any unregistered op's, its custom form rejected: `custom op 'X' is unknown`), as the bytecode judge's `bytecode-dialects/*stock*`.
+Since P5 (2026-12-08) `*stock*` is mlir-opt's registry by dialect too (`asm/stock-dialects`, `dialect-registered?`): the 46
+dialects of registerAllDialects (mlir/lib/RegisterAllDialects.cpp:113-160 at the pin; mlir-opt.cpp:331 calls it) and builtin.
+Not among them: test, and vcix, which only mlir-translate registers (include/mlir/Target/LLVMIR/Dialect/All.h:31, 52). So an op
+of either is unregistered, `registered-dialect?` (a dialect resource section, an opaque symbol) refuses them (`dialect 'test' is
+unknown`, Parser.cpp:2844-2850: IR/invalid-file-metadata.mlir#8-#10 both reject at 6:5), and the case's
+`-allow-unregistered-dialect` is the reader's: without it a generic op of a dialect mlir-opt does not register is refused at the
+token after its name, as Parser.cpp:1541-1553 refuses it (`operation being parsed with an unregistered dialect. If this is
+intended, please use -allow-unregistered-dialect with the MLIR tool used`; `arbace.repr.mlir.generic/*allow-unregistered*`, bound
+by `our-print` from the case's flags). The 17 VCIX sections (Target/LLVMIR/vcix-rv32.mlir, written for mlir-translate) and
+IR/invalid-unregistered.mlir#0 now pass in both judges as both rejecting, at mlir-opt's line and column.
 
 **Paths**: mlir-opt's diagnostics name the case by the absolute path of the Mac's run (`/.../mlir-oracle/cases/c00042.mlir:3:5:
 error: ...`); `first-error` keeps `L:C: message`, and both judges refuse to record a reason that names a case's path (the bytecode
@@ -133,8 +143,11 @@ judge takes its reasons through the same function). The outputs `g.out` and `c.o
 location (`--mlir-print-debuginfo` is not among the flags).
 
 Rows go in `test/mlir/oracle-results.edn` (`[ID RESULT REASON]`, RESULT `:pass`, `:fail`, `:not-read` or `:expected-error`) with
-`--record`, and a plain run compares with it: a recorded `:pass` that does not pass now, a case not recorded, a `:fail` outside
-every class. The record exists only for the real oracle: the self-test writes `.tmp/mlir-oracle/selftest/oracle-results.edn`,
+`--record`, and a plain run compares with it: since P5 the run's rows, written as `--record` writes them
+(`oracle-canonical/record-text`), against the record **byte for byte**, header and all, as verify-ods and preds check theirs
+(`check-record!`: the first line that differs, by number and both texts), then a recorded `:pass` that does not pass now and a
+`:fail` outside every class by name. Before P5 a plain run compared only the recorded `:pass` rows, and six rows that went from
+`:expected-error` to `:pass` after E1g kept the stale record "ok" (the coordinator's finding, 2026-12-08). The record exists only for the real oracle: the self-test writes `.tmp/mlir-oracle/selftest/oracle-results.edn`,
 labelled SELF-TEST in its header.
 
 ### Controls
@@ -145,8 +158,14 @@ reference must fail; `:same` must pass. Since P4 also `:token` (one token of the
 an alias definition's integer, a resource blob's bytes) and `:full-registry` (the case printed with the pin's registry, its test
 library: IR/attribute.mlir#0's `<{attr = 3 : i32}>` against the stock `{attr = 3 : i32}`), which must fail, and checks on an alias
 case, a resource case and a test-dialect case, which pass: 20 controls and checks. The canonical judge's are
-`controls-oracle-canonical.edn` (15, P4's `:full-registry` on IR/traits.mlir#58's getAsmResultNames). On the user's record every
-control fails as it must and every check passes. A control whose cases are not read in a run is "left", with its reason.
+`controls-oracle-canonical.edn` (15, P4's `:full-registry` on IR/traits.mlir#58's getAsmResultNames). Since P5 two more kinds:
+`:broken` (the case, which passes, printed with RULES broken through `oracle-canonical/with-broken`: `ap/*broken*`,
+`asm/*broken*` and the judge's own `*broken*`, judged by `judge-case` against its own record: must fail), one for each of P5's
+printer fixes and for the registry (`:allow-unregistered` on Target/LLVMIR/vcix-rv32.mlir#0; generic also `:full-registry` on
+#1); and `:record` (the run's own record text with ROW's result swapped or a character added to its reason: the byte-for-byte
+comparison must find it different). Now 33 generic (10 `:broken`, 2 `:record`) and 29 canonical (12 `:broken`, 2 `:record`). On
+the user's record every control fails as it must and every check passes. A control whose cases are not read in a run is "left",
+with its reason.
 
 ## The self-test, without a Mac (`bin/repr-mlir oracle selftest [--full]`)
 
@@ -181,9 +200,11 @@ lines in both).
 ## What is left
 
 - The user's run is in (2026-12-08; its pack on oracle-packs, 633-G1) and both text judges are recorded (P4): generic 5,325 pass,
-  571 fail, 1,627 expected-error; canonical 5,817 pass, 79 fail, 1,627 expected-error; 0 unclassed. Every class is `:deferred`
-  (doc/mlir/OPS-P.md, "P4"): the printer's alias order and argument attributes, the memoized Linalg maps, the VCIX registration,
-  and the rest, each owed to a track.
+  571 fail, 1,627 expected-error; canonical 5,817 pass, 79 fail, 1,627 expected-error; 0 unclassed. After P5 (doc/mlir/OPS-P.md,
+  "P5": the printer's gaps and the VCIX registration closed) generic 5,714 pass, 189 fail, 1,620 expected-error; canonical 5,899
+  pass, 4 fail, 1,620 expected-error; 0 unclassed. What fails is the reader's, every class `:deferred` and E1i's: the memoized
+  Linalg maps (187 generic), transform.foreach's default dialect (2 canonical), the undeclared value (1 + 1), the inherent
+  attribute's kind (1 + 1).
 - Canonical mode's use: since queue 633's P3 `bin/repr-mlir oracle judge --canonical` judges ML7's canonical print against the
   `c.out` files, byte for byte (doc/mlir/OPS-P.md, "P3", DECISION 633-P7; its rows `test/mlir/oracle-canonical-results.edn`).
 - The 1,836 sections that need `mlir/test/lib`: a pinned build with the test library, a later DECISION as the census says.
