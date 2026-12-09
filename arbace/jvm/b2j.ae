@@ -34,14 +34,35 @@
     {:refused :internal :class cls :method (:method (ex-data e))
      :why (str (.getName (class e)) (when-let [m (.getMessage ^Throwable e)] (str ": " (str/replace m #"\s*\n\s*" " "))))}))
 
+(defn- world-check
+  "Refuses class c (symbolic) when the world cannot hold it: a superclass or interface in neither the classes lifted with it
+  nor the world, or a world superclass the Java forms cannot extend (the host's canExtend)."
+  [c]
+  (let [{:keys [super interfaces access]} (second c)
+        world (fn [n] (try (Class/forName (str/replace n "/" ".")) (catch Throwable _ nil)))]
+    (loop [s super]
+      (when s
+        (if-let [p (get code/*peers* s)]
+          (recur (:super (second p)))
+          (let [^Class w (world s)]
+            (cond
+              (nil? w) (t/refuse :world "its superclass " (str/replace s "/" ".") " is in neither the class path nor the world")
+              (or (= w Object) (pos? (bit-and (long access) 0x0200))) nil
+              (not (.canExtend (interp/host) w)) (t/refuse :world "the world's " (.getName w) " cannot be extended by the Java forms"))))))
+    (doseq [i interfaces]
+      (when-not (or (get code/*peers* i) (world i))
+        (t/refuse :world "its interface " (str/replace i "/" ".") " is in neither the class path nor the world")))))
+
 (defn lift-symbolic
   "Symbolic class c (arbace.repr.jvm.symbolic/lift's) as {:form defclass-form :info {...}}, or {:refused KIND :class C
   :method M :why S}."
   [c]
   (let [cls (:this (second c))]
-    (try (let [r (klass/lift-class c)]
-           (assoc r :data (try (attrs/class-data c) (catch Throwable _ nil))))
-         (catch Throwable e (refusal-of e cls)))))
+    (binding [code/*peers* (assoc code/*peers* cls c)]
+      (try (let [_ (world-check c)
+                 r (update (klass/lift-class c) :form code/realize)]
+             (assoc r :data (try (attrs/class-data c) (catch Throwable _ nil))))
+           (catch Throwable e (refusal-of e cls))))))
 
 (defn lift-class
   "Class file bytes b as its Java form (a defclass, its member classes not nested: assemble nests them), or {:refused KIND
@@ -97,20 +118,23 @@
   "The classes of class path reader find (path-bytes's) that roots need, lifted: {internal-name {:form :info} or
   {:refused ...}} over the closure of the names each mentions."
   [find roots]
-  (loop [todo (vec roots) out {}]
-    (if-let [n (peek todo)]
-      (let [todo (pop todo)]
-        (if (contains? out n)
-          (recur todo out)
-          (if-let [b (find n)]
-            (let [c (try (sym/lift (full/decode b)) (catch Throwable e e))]
-              (if (instance? Throwable c)
-                (recur todo (assoc out n {:refused :format :class n :why (str (.getMessage ^Throwable c))}))
-                (let [r (lift-symbolic c)
-                      more (remove #(contains? out %) (names-in c))]
-                  (recur (into todo (filter find more)) (assoc out n r)))))
-            (recur todo out))))
-      out)))
+  ;; first the closure's symbolic classes, then each lifted knowing the others (code/*peers*: a member none has is a
+  ;; linkage error at its instruction)
+  (let [syms (loop [todo (vec roots) out {}]
+               (if-let [n (peek todo)]
+                 (let [todo (pop todo)]
+                   (if (contains? out n)
+                     (recur todo out)
+                     (if-let [b (find n)]
+                       (let [c (try (sym/lift (full/decode b)) (catch Throwable e e))]
+                         (if (instance? Throwable c)
+                           (recur todo (assoc out n {:refused :format :class n :why (str (.getMessage ^Throwable c))}))
+                           (let [more (remove #(contains? out %) (names-in c))]
+                             (recur (into todo (filter find more)) (assoc out n c)))))
+                       (recur todo out))))
+                 out))]
+    (binding [code/*peers* (into {} (remove (comp map? val)) syms)]
+      (into {} (for [[n c] syms] [n (if (map? c) c (lift-symbolic c))])))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; defining

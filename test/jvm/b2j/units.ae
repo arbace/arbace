@@ -3,7 +3,9 @@
 ;; interpreter (arbace.jvm.b2j, bin/b2j run's), and judged:
 ;;
 ;; - the cases, test/jvm/b2j/cases/NAME.ae: classes as JVM forms (doc/jvm/SPEC.md §7, the symbolic layer), assembled by repr/jvm's
-;;   assembler, the first class's main run; the two runs' status, stdout and stderr equal (every line);
+;;   assembler, the first class's main run; the two runs' status, stdout and stderr equal (every line, the stack frames left
+;;   out); where the loader departs from the JVMS, NAME.jvms.edn states the JVMS's run ({:status :stdout :stderr :loader-differs
+;;   WHY}), which b2j's run is judged against (the loader's run printed beside, not judged);
 ;; - the fixtures track's, test/jvm/fixtures/b2j/NAME.ae (when present): b2j's run against expected.edn's plain expectation, the
 ;;   JVMS's (never :loader-differs; :unspecified either way); a fixture the JVMS rejects (:rejects) passes when b2j refuses it
 ;;   (kind verify); one whose bootstrap the loader does not resolve either (its expectation the loader's LinkageError) is
@@ -134,7 +136,9 @@
                          (let [cp (str dir "/" (if (= k :case) "cases" "fixtures") "/" nm)
                                main (if (= k :case) (mains nm) (get-in expected [(symbol nm) :main]))]
                            (run-one w cp main (str dir "/" (name k) "-" nm)))))
-        rc (fn [nm w] (runs [:case nm w]))
+        jvms (into {} (for [nm cases :let [f (java.io.File. (str case-dir "/" nm ".jvms.edn"))] :when (.exists f)]
+                        [nm (merge {:status 0 :stdout "" :stderr ""} (read-string (slurp f)))]))
+        rc (fn [nm w] (if (and (= w :loader) (jvms nm)) (jvms nm) (runs [:case nm w])))
         case-vs (for [nm cases] [nm (judge-both (rc nm :loader) (rc nm :b2j))])
         fix-vs (for [nm fixtures] [nm (judge-fixture (expected (symbol nm)) (runs [:fixture nm :b2j]))])
         controls (for [[a b] (map vector cases (rest cases))
@@ -148,7 +152,12 @@
         pending (filter #(= :pending (first (second %))) fix-vs)
         secs (fn [nm w] (format "%.2f" (double (:seconds (rc nm w)))))]
     (doseq [[nm why] case-vs]
-      (println (if why "FAIL" "pass") "case" nm (str "(loader " (secs nm :loader) " s, b2j " (secs nm :b2j) " s)") (if why (str "- " why) "")))
+      (println (if why "FAIL" "pass") "case" nm (str "(loader " (format "%.2f" (double (:seconds (runs [:case nm :loader])))) " s, b2j " (secs nm :b2j) " s)")
+               (if why (str "- " why) "")
+               (if-let [j (jvms nm)]
+                 (str "[judged against the JVMS's run, NAME.jvms.edn; the loader departs: " (:loader-differs j) "; its run: status "
+                      (:status (runs [:case nm :loader])) " " (pr-str (first-line (:stderr (runs [:case nm :loader])))) "]")
+                 "")))
     (doseq [[nm [k why]] fix-vs]
       (println (case k :pass "pass" :refused "REFUSED" :pending "PENDING" :fail "FAIL") "fixture" nm (if why (str "- " why) "")))
     (doseq [[a b] bad-controls] (println "FAIL control:" a "lifted, judged against" b "'s loader run, passes"))
