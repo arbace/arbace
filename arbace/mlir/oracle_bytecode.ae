@@ -567,6 +567,9 @@
             (cond (and (vector? res) self-test? (:expects (mtext (:subject c))))
                   ;; the stub writes no bytes for a case that expects errors (prep-main): the control runs on the user's record
                   (println (str (if check? "check " "control ") (:id c) ": skipped in the self-test (its subject expects errors: no stub bytes)"))
+                  (and (vector? res) self-test? (re-find #"^no bytes of mlir-opt" (str (second res))))
+                  ;; L11: the stub's bytes are our writer's, which refuses the subject (print-unsafe-null-operand#0): the user's record's
+                  (println (str (if check? "check " "control ") (:id c) ": skipped in the self-test (our writer refuses its subject: no stub bytes)"))
                   (vector? res) (do (swap! bad inc) (println (str "FAIL: " (if check? "check " "control ") (:id c) ": left (" (second res) "): a control that cannot run")))
                   (= res :holds) (println (str (if check? "check " "control ") (:id c) (if check? ": passes, as it must" ": fails, as it must")))
                   :else (do (swap! bad inc) (println (str "FAIL: " (if check? "check " "control ") (:id c) (if check? ": does not pass" ": passes"))))))))
@@ -623,6 +626,26 @@
                      (let [i (.indexOf n ".")]
                        (and (pos? i) (not (binding [bd/*stock* true] (bd/stock-registered-dialect? (subs n 0 i)))))))
                    names))))
+
+(defn- stub-read-back
+  "The stub's read-back of its own bytes (L11; the runs rd, r5, r0, `mlir-opt FLAGS --mlir-print-op-generic` on the bytecode
+  run's output): our reader's read of them printed as their-read prints ours (generic, the case's parse flags, the stock
+  registry), else our reader's error, exit 1. So a by-design row of the self-test has its evidence as the user's record gives
+  it, by construction (the stub is our own tools). No verifier after the read: a row whose evidence is the verifier's
+  (verify-after-read) has none in the self-test."
+  [^String base ^String mode ^bytes bs flags]
+  (let [unreg (contains? flags "allow-unregistered-dialect")
+        back (try (bc/read-bc bs {:allow-unregistered unreg}) (catch Throwable e {:error (str "internal: " (.getMessage e))}))
+        s (when (and (:forms back) (not (:error back)))
+            (try (binding [asm/*stock* true b/*allow-unregistered-dialect* unreg]
+                   (ap/print-forms (:forms back) (assoc (oc/opts-of flags) :generic? true)))
+                 (catch Throwable _ nil)))
+        f (str base "." mode ".back")]
+    (if s
+      (do (r/spit-latin1 (str f ".out") s) (r/spit-latin1 (str f ".err") "") (r/spit-latin1 (str f ".rc") "0\n"))
+      (do (r/spit-latin1 (str f ".out") "")
+          (r/spit-latin1 (str f ".err") (str "error: " (or (:error back) "SELFTEST: our print fails") "\n"))
+          (r/spit-latin1 (str f ".rc") "1\n")))))
 
 (defn prep-main
   "prep BUNDLE STUBDATA PRODUCER [--limit N] [--cases FILE] [--shard K/N] [--threads T]: for each case (the first N; those FILE
@@ -682,7 +705,8 @@
                           (doseq [{:keys [mode version]} modes]
                             (let [w (write-ours (:loc fs) version producer)]
                               (if (:bytes w)
-                                (bc/spit-bytes (str base "." mode ".mlirbc") (:bytes w))
+                                (do (bc/spit-bytes (str base "." mode ".mlirbc") (:bytes w))
+                                    (stub-read-back base mode (:bytes w) (:flags c)))
                                 (r/spit-latin1 (str base "." mode ".err") (str "error: SELFTEST: " (:error w) "\n"))))))
                         2)
                       :else
