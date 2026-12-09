@@ -467,3 +467,89 @@ Over all dialects, for comparison:
 Across all dialects the ops use 112 custom directives. The most used are `DynamicIndexList` (39), `CachePolicy` (36),
 `AsyncDependencies` (27), `DeviceTypeOperandsWithKeywordOnly` (26), `Var` and `VarPtrType` (18 each), `RecipeSym` (16)
 and `SemiFunctionType` (12). (Before OpenMP and OpenACC: 3,206 ops, 535 attributes and types, 68 custom directives.)
+
+## L13: the examples' own dialects (as built)
+
+Queue 633, track L13, branch `mlir2-L-examples`. The 22 sections of tier 2 under `Examples/Toy/Ch2`-`Ch7` and
+`Examples/transform/Ch2`-`Ch4` are not mlir-opt's: their RUN lines run the example's own tool (`toyc-chN`,
+`transform-opt-chN`), which registers dialects and ops mlir-opt does not. They now read under that tool's registry.
+
+### The tables
+
+    bin/repr-mlir ods-examples gen      mlir/ods-examples/NAME.edn made afresh, one table a chapter (make mlir-ods-examples-gen)
+    bin/repr-mlir ods-examples check    the same into .tmp/repr-mlir/ods-examples/, byte for byte against mlir/ods-examples/, the
+                                        keys each table shares with mlir/ods.edn equal to mlir/ods.edn's, then the negative
+                                        controls of test/mlir/controls-ods-examples.edn               (make mlir-ods-examples-check)
+
+- `mlir/ods-examples/tools.edn` names each table and the tool that uses it:
+  - `:tables` gives each table's file and its include directories (relative to the pin's `mlir/`).
+  - `:tools` gives each tool's table, dialects, ports and `:stock`, and cites the pin's lines.
+- `arbace.mlir.ods-examples` (`arbace/mlir/ods_examples.ae`) reads each chapter's `.td` alone with `arbace.asm.tablegen`'s
+  `read-td`. It then makes the table as `arbace.mlir.ods` makes `mlir/ods.edn` (`ods/parts`, `ods/merge-parts`).
+- There are nine tables, never one merged table: the chapters redefine the same ops differently.
+  - `toy-ch2`..`toy-ch7`: from `examples/toy/ChN/include/toy/Ops.td`, with `ShapeInferenceInterface.td` from Ch4. They hold
+    9, 9, 10, 10, 10 and 12 ops.
+  - `transform-ch2`..`transform-ch4`: from `examples/transform/ChN/include/MyExtension.td`, with Ch3's `MyExtensionTypes.td`. They
+    hold 1, 2 and 1 ops. Ch3 also defines the type `!transform.my.call_op_interface`.
+- Each table also holds what it includes from `mlir/include` (the builtin and interface definitions).
+  - `check` holds those shared entries equal to `mlir/ods.edn`'s.
+  - `mlir/ods.edn` and its generator's dialect list are unchanged.
+- The two controls each change one table's text and must be found to differ:
+  - Ch7's `PrintOp` format is edited.
+  - Ch3's `my.call_to_op` is renamed.
+
+### The registry of a section's tool
+
+- `arbace.repr.mlir.tools` (`arbace/repr/mlir/tools.ae`) takes the tool from the file's first RUN line, the first word after
+  `RUN:` with `not` skipped (`run-tool`).
+- `call-with-tool` binds `arbace.repr.mlir.asm/*tool*` to that tool's registry, built once. A tool that is not modelled is
+  mlir-opt's: nothing is bound, and the reader is unchanged.
+- The round trip's `check-list` (`arbace/repr/mlir.ae`) binds it for each section.
+- A registry is the chapter's table indexed (`:op-index`, `:constraint-index`, `:by-mnemonic`), the tool's dialects and
+  its ports (`:ops`, `:dialect-hooks`).
+- The reader's lookups consult `*tool*` first. They are `asm.ae`'s `op-def`, `op-entry`, `constraint`, `dialect-registered?`,
+  `registered-dialect?`, `unknown-op!` and `dialect-parse`, and `attrs.ae`'s `def-of` and dialect hooks.
+- The caches keyed by op name, which must not mix chapters, are handled as follows:
+  - `format.ae`'s compiled formats and printer plans are keyed by `asm/def-key`: `[TOOL NAME]` for a tool's own op.
+  - `asmprinter.ae`'s result-name cache is not used under a tool, as under `*stock*`.
+
+The tools' registries, as the pin builds them:
+
+- `toyc-chN` (`examples/toy/ChN/toyc.cpp`): its `MLIRContext` loads the toy dialect alone; the builtin dialect is always loaded.
+  - `func::registerAllExtensions` (Ch5-Ch7) and the inliner interface add no dialect.
+  - So a `func.func` under `toyc-ch7` is "Dialect `func' not found for custom op 'func.func' ", as `toyc` says.
+  - The chapter's table defines the toy ops.
+  - Their C++ syntax is ported in `arbace.repr.mlir.ops.toy` from `examples/toy/ChN/mlir/Dialect.cpp`. Ch7's lines are cited
+    below; Ch2-Ch6 have the same functions at their own lines.
+    - `parseBinaryOp`/`printBinaryOp` (110-154): `toy.add` and `toy.mul`.
+    - `ConstantOp::parse`/`print` (177-194), with `parseAttribute<DenseElementsAttr>`'s "invalid kind of attribute specified".
+    - `FuncOp::parse`/`print` (324-346) over `function_interface_impl`.
+    - Ch7's `ToyDialect::parseType`/`printType` (582-632): `!toy.struct<...>`, read as
+      `(dialect-type "toy" "struct" {:elementTypes [...]})`, with its message for an element that is neither a tensor nor a
+      struct.
+  - Ch2-Ch6 have no type or attribute hook. `mlir/lib/IR/Dialect.cpp:61-79`'s defaults give "dialect 'toy' provides no type
+    parsing hook" at the symbol's name location (`DialectSymbolParser.cpp:43-46`).
+- `transform-opt-chN` (`examples/transform/ChN/transform-opt/transform-opt.cpp`) is `registerAllDialects`,
+  `registerAllExtensions` and `registerMyExtension`.
+  - That is mlir-opt's registry without `mlir/test/lib` (`*stock*`) plus the chapter's extension.
+  - The extension's ops have declarative formats, read by the format engine from the chapter's table.
+  - Ch3's type is found by `TransformDialect::parseType`'s mnemonic lookup (`TransformDialect.cpp:143-157`) through
+    `attrs.ae`'s `def-of`.
+
+Known gap: the format engine's type-interface check reads the core's tables, so it does not see Ch3's type's interfaces. It
+accepts what the C++ accepts for the valid sections; an invalid use of that type would not get the interface's message.
+
+### Its check
+
+- `bin/repr-mlir tools-test` (`make mlir-tools-test`; `test/mlir/tools_unit.ae` on `test/mlir/tools-cases.edn`) checks:
+  - the tools detected from seven files;
+  - six files of the examples round-tripped under their own tool;
+  - the struct type and Ch3's type read as forms;
+  - three canonical prints of the ports;
+  - seven of MLIR's messages, each at MLIR's line and column.
+- Its negative controls must not pass. There are eleven:
+  - Six read a file under another tool's registry: Ch7's `struct-opt.mlir` under `toyc-ch6` ("custom op 'toy.struct_constant'
+    is unknown") and under mlir-opt ("Dialect `toy' not found"), and transform Ch2's, Ch3's and Ch4's files under another
+    chapter or under mlir-opt.
+  - Five read a file with one port taken away: the struct type hook, `toy.func`, `toy.mul` and `toy.constant`, and Ch3's type
+    definition.
