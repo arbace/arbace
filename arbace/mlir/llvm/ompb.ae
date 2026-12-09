@@ -693,6 +693,86 @@
         (doseq [r (vec (:insts b)) :let [ai (alloca-info r)] :when (and ai (not (:array ai)))]
           (cfg/move-inst! b (:id r) entry (cfg/term-id entry)))))))
 
+;; CodeExtractor's fixupDebugInfoPostExtraction
+
+(declare set-subprogram!)
+
+(defn- record-loc "A debug variable record's location as its replacements leave it." [r] (w/replaced (:repl r) (:v (:dbg r))))
+
+(defn- as-record [r id] (assoc r :record true :void? true :id id))
+
+(defn- local-of-fn?
+  "Whether a local value (an argument or an instruction) is the function's."
+  [fnrec v]
+  (boolean (or (some #(cfg/same? v %) (:args @fnrec)) (some #(cfg/index-of % (:id v)) (:blocks @fnrec)))))
+
+(defn- loop-md-replaced
+  "updateLoopMetadataDebugLocations: a new distinct self-referencing loop ID of the old one's operands, each DILocation through
+  `f`."
+  [node f]
+  (l/md-distinct (map (fn [o] (if (and (map? o) (#{:di :dref} (:md o)) (= "DILocation" (:kind (dbg/node o)))) (f o) o)) (rest (:ops node)))
+                 true))
+
+(defn- fixup-debug-info-post-extraction!
+  "fixupDebugInfoPostExtraction for an old function with a subprogram: the new function's subprogram (createFunction: its name,
+  line 0, Definition|Optimized|LocalToUnit); each input's debug records (findDbgUsers): one in the new function located at the
+  input's new value, one in the old function copied into the new function's entry before its terminator (insertDeclare,
+  insertDbgValueIntrinsic: an empty expression, its variable and location); the new function's records located at a value of
+  another function deleted, the others' variables (and labels) not inlined recreated in the new subprogram (createAutoVariable:
+  no argument number, no flags); every location of the new function, its instructions', records' and loop IDs', on the new
+  subprogram (replaceInlinedAtSubprogram); the old function's records located at an instruction of the new one erased
+  (eraseDebugIntrinsicsWithNonLocalRefs)."
+  [old nf inputs new-values]
+  (let [new-sp (dbg/extracted-subprogram (:sp @old) (:name @nf))
+        root (first (:blocks @nf))
+        users-of (fn [v] (vec (for [fr [old nf], b (:blocks @fr), r (:insts b)
+                                    :when (:dbg r) :let [x (record-loc r)] :when (and (= :local (:k x)) (cfg/same? v x))]
+                                [fr b r])))]
+    (set-subprogram! nf new-sp)
+    (doseq [[in nv] (map vector inputs new-values) :when (= :local (:k in))]
+      (let [users (users-of in)]
+        ;; findDbgUsers gives them in reverse creation order, which only matters for two in the old function
+        (when (> (count (filter #(identical? old (first %)) users)) 1)
+          (orefuse "two debug records of an extracted input in the outer function (findDbgUsers' reverse creation order)"))
+        (doseq [[fr b r] users :let [{:keys [k var ex dl]} (:dbg r)]]
+          (if (identical? fr nf)
+            (cfg/update-record! b (:id r) (fn [_] (as-record (l/dbg-variable-record k nv var ex dl) (:id r))))
+            (.add ^java.util.ArrayList (:insts root) (int (cfg/index-of root (cfg/term-id root)))
+                  (as-record (l/dbg-variable-record k nv var {:md :expr :ops []} dl) (Object.)))))))
+    ;; UpdateDbgRecordsOnInst
+    (let [dead (java.util.ArrayList.)]
+      (doseq [b (:blocks @nf), r (vec (:insts b)) :when (:record r)]
+        (cond
+          (:dbg-label r) (let [{:keys [label dl]} (:dbg-label r)]
+                           (when-not (dbg/inlined-at? dl)
+                             (cfg/update-record! b (:id r) (fn [_] (as-record (l/dbg-label-record (dbg/extracted-label label new-sp) dl) (:id r))))))
+          (:dbg r) (let [v (record-loc r) {:keys [k var ex dl]} (:dbg r)]
+                     (cond
+                       (or (nil? v) (and (= :local (:k v)) (not (local-of-fn? nf v)))) (.add dead [b (:id r)])
+                       (not (dbg/inlined-at? dl))
+                       ;; the control's broken rule :omp: the variable recreated in the old subprogram
+                       (let [nv (dbg/extracted-variable var (if (ir/*broken* :omp) (:sp @old) new-sp))]
+                         (cfg/update-record! b (:id r) (fn [_] (as-record (l/dbg-variable-record k v nv ex dl) (:id r)))))))
+          :else (orefuse "a debug record of another kind in an extracted region")))
+      (doseq [[b id] dead] (cfg/take-inst! b id)))
+    ;; the locations on the new subprogram
+    (let [rl #(dbg/replace-inlined-at-subprogram % new-sp)]
+      (doseq [b (:blocks @nf), r (vec (:insts b))]
+        (cfg/update-record!
+         b (:id r)
+         (fn [r]
+           (cond
+             (:dbg-label r) (let [{:keys [label dl]} (:dbg-label r)] (as-record (l/dbg-label-record label (rl dl)) (:id r)))
+             (:dbg r) (let [{:keys [k var ex dl]} (:dbg r)] (as-record (l/dbg-variable-record k (record-loc r) var ex (rl dl)) (:id r)))
+             (:md r) (update r :md (fn [m] (mapv (fn [[k x :as e]] (case k "!dbg" [k (rl x)] "!llvm.loop" [k (loop-md-replaced x rl)] e)) m)))
+             :else r)))))
+    ;; eraseDebugIntrinsicsWithNonLocalRefs
+    (let [ids (java.util.IdentityHashMap.)]
+      (doseq [b (:blocks @nf), r (:insts b) :when (not (:record r))] (.put ids (:id r) true))
+      (doseq [b (:blocks @old), r (vec (:insts b)) :when (:dbg r) :let [x (record-loc r)]]
+        (when (and (= :local (:k x)) (.containsKey ids (:id x)))
+          (cfg/take-inst! b (:id r)))))))
+
 (defn- extract!
   "CodeExtractor::extractCodeRegion (AggregateArgs, the allocation block `alloc-bb`, the suffix .omp_par) of the outline's
   blocks: the new function and the replacing call. Inputs not excluded go through a struct of the allocation block; the
@@ -736,7 +816,6 @@
                     :fn-attrs (inherited-fn-attrs old) :param-attrs (vec (repeat (count params) [])) :ret-attrs []
                     :args args :blocks [] :personality (:personality @old)})]
       (when (:varargs @old) (orefuse "an OpenMP region of a variadic function"))
-      (when (:sp @old) (orefuse "outlining an OpenMP region of a function with debug info (fixupDebugInfoPostExtraction)"))
       ;; Function::Create appends the function; the arguments named after their inputs
       (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name fname] (ir/c-global 'ptr fname)))))
       (doseq [[a v] (map vector args scalars)]
@@ -776,8 +855,11 @@
           (doseq [b blocks :let [t (cfg/terminator b)] :when t]
             (doseq [s (cfg/distinct-blocks (:succs (cfg/inst-info t))) :when (not (in-set? bs s))]
               (cfg/replace-uses-in! b (:id t) s (stubs (:id s))))))
-        ;; the root's branch to the header
-        (binding [l/*fn* nf l/*cur-loc* nil] (cfg/with-ip [root nil] (cfg/emit-br! header false)))
+        ;; the root's branch to the header, at the region's first debug location when the old function has a subprogram
+        ;; (applyFirstDebugLoc)
+        (binding [l/*fn* nf
+                  l/*cur-loc* (when (:sp @old) (some (fn [b] (some #(when-not (:record %) (cfg/dbg-loc %)) (:insts b))) blocks))]
+          (cfg/with-ip [root nil] (cfg/emit-br! header true)))
         (when (empty? exits)
           (when-not (some #(#{'ret 'resume} (:head (some-> (cfg/terminator %) cfg/inst-info))) blocks)
             (swap! nf update :fn-attrs #(ir/attr-sort (conj % :noreturn)))))
@@ -797,7 +879,11 @@
                              (store! v g)))
                          (let [callee (ir/c-global 'ptr fname)
                                fty (list 'fn 'void params)
-                               c (l/call-value! callee fty (cond-> (vec scalars) sarg (conj sarg)) {})]
+                               ;; the call at the root's branch's location, else (fixupDebugInfoPostExtraction) line 0 of the old
+                               ;; subprogram, when the old function has one
+                               c (binding [l/*cur-loc* (when-let [sp (:sp @old)]
+                                                         (or (cfg/dbg-loc (cfg/terminator root)) (dbg/location 0 0 sp nil)))]
+                                   (l/call-value! callee fty (cond-> (vec scalars) sarg (conj sarg)) {}))]
                            (case (count exits)
                              0 (if (some #{:noreturn} (:fn-attrs @nf))
                                  (cfg/emit-unreachable!)
@@ -810,14 +896,22 @@
           (doseq [b (:blocks @old) :let [t (cfg/terminator b)] :when t]
             (when (some #(cfg/same? header %) (:succs (cfg/inst-info t)))
               (cfg/replace-uses-in! b (:id t) header repl)))
+          (when (:sp @old) (fixup-debug-info-post-extraction! old nf inputs new-values))
           {:fn nf :call call :call-block repl :inputs inputs})))))
 
 (defn- merge-artificial-entry!
-  "finalize()'s removal of the extractor's root: its instructions (but the branch) moved to the start of the region's entry,
+  "finalize()'s removal of the extractor's root: its instructions (but the branch) moved to the start of the region's entry
+  (moveBeforePreserving, with their debug records), the branch's debug records to the entry's terminator (adoptDbgRecords),
   the entry made the function's first block, the root erased."
   [nf entry]
-  (let [root (first (:blocks @nf))]
-    (doseq [r (reverse (vec (:insts root))) :when (not (cfg/terminator? r))]
+  (let [root (first (:blocks @nf))
+        body (vec (remove cfg/terminator? (:insts root)))
+        ;; the records before the root's terminator are its own: adoptDbgRecords puts them after the entry's terminator's
+        n-trail (count (take-while :record (rseq body)))]
+    (when-let [t (cfg/terminator entry)]
+      (doseq [r (subvec body (- (count body) n-trail))]
+        (cfg/move-inst! root (:id r) entry (:id t))))
+    (doseq [r (reverse (subvec body 0 (- (count body) n-trail)))]
       (cfg/move-inst! root (:id r) entry (cfg/first-non-phi-id entry)))
     (swap! nf update :blocks (fn [bs] (into [entry] (remove #(cfg/same? entry %) bs))))
     (erase-block! nf root)))
@@ -3046,19 +3140,19 @@
             st (list 'array n 'i64)
             sizes-arr (cond
                         (every? true? runtime)
-                        (let [a (alloca! st ".offload_sizes")] (cfg/restore-ip! code-ip) a)
+                        (let [a (alloca! st ".offload_sizes")] (cfg/restore-ip-and-debug-loc! code-ip) a)
                         :else
                         (let [g (add-named-global! (platform-name ["offload_sizes"])
                                                    {:t st :linkage :private :unnamed-addr :unnamed_addr :constant true
                                                     :init (ir/c-array st (map (fn [s r] (if r (ir/c-int 'i64 0) s)) sizes runtime))})]
                           (if-not (some true? runtime)
-                            (do (cfg/restore-ip! code-ip) g)
+                            (do (cfg/restore-ip-and-debug-loc! code-ip) g)
                             (let [buf (l/emit! {:t (ptr-of (alloca-as)) :name ".offload_sizes" :alloca {:t st :align 8}
                                                 :form (fn [_] (list 'alloca st :align 8))})]
-                              (cfg/restore-ip! code-ip)
+                              (cfg/restore-ip-and-debug-loc! code-ip)
                               (l/call-intrinsic! "memcpy" 'void [buf g (ir/c-int 'i64 (ir/alloc-size st)) (ir/c-int 'i1 0)]
                                                  :arg-attrs [[(list :align (ir/pref-align 'ptr))] [(list :align 8)]])
-                              (cfg/restore-ip! code-ip)
+                              (cfg/restore-ip-and-debug-loc! code-ip)
                               buf))))
             mt-name (platform-name ["offload_maptypes"])
             mt (create-offload-maptypes! types mt-name)
@@ -3182,7 +3276,7 @@
         end-else (fn [] nil)]
     (if body-gen
       (do (if if-cond (emit-if-clause! if-cond begin-then begin-else) (begin-then))
-          (cfg/restore-ip! (body-gen (cfg/ip) :no-priv))
+          (cfg/restore-ip-and-debug-loc! (body-gen (cfg/ip) :no-priv))
           (if if-cond (emit-if-clause! if-cond end-then end-else) (end-then)))
       (if if-cond (emit-if-clause! if-cond begin-then end-else) (begin-then)))
     (cfg/ip)))
