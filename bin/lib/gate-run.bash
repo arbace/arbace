@@ -108,7 +108,7 @@ plan_inputs() {  # plan_inputs DIR: DIR/files.sha256, DIR/hosts.edn and DIR/ance
   # review 181 (the user's (a)): this commit's ancestors, the commits whose runs count toward the rotation's record
   git rev-list HEAD > "$d/ancestors.txt" 2>"$d/ancestors.err" || : > "$d/ancestors.txt"
   # GGS12 (a) (doc/GREAT-GREAT-SURVEY.md §3.1 H9): and arbace-2026's commits whose runs count after the cut, a committed list
-  grep -v '^#' test/gate/ancestors-arbace-2026.txt >> "$d/ancestors.txt" 2>>"$d/ancestors.err"
+  grep -v '^#' test/gate/ancestors-arbace-2026.txt >> "$d/ancestors.txt" 2>>"$d/ancestors.err" || :
   find . \( -path ./.git -o -path ./.tmp -o -path ./target -o -path ./.claude \) -prune -o -type f -printf '%P\n' \
     | LC_ALL=C sort | xargs -d '\n' sha256sum > "$d/files.sha256" || return 1
   # queue 023, report 022 finding 9: a symbolic link is keyed by its target's text (the SHA-256 of
