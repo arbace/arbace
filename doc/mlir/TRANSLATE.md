@@ -1844,6 +1844,24 @@ mlir-translate's own `verifyModule` would reject it too. Some step of the pin's 
 refusal stays rather than a row passing on a module the verifier rejects. The attempt is kept outside the tree. The rows stay
 refused in `:split-file-target-spmd`, owed.
 
+**The coordinator's lead, checked (2026-12-09, time-boxed; DECISION (b), owed).** The lead: does the pin's convertOmpTarget,
+on the device, leave the host_eval operands out of the kernel's inputs? If it did, `%x` would have no accessor and the ptr
+load would never arise. It does not hold. What I read in the pin:
+- OpenMPToLLVMIRTranslation.cpp:8765-8776, the one place kernelInput gets the host_eval operands, is not guarded by
+  isTargetDevice. For each pair of host_eval block argument and operand it maps the argument to the operand's LLVM value
+  (`mapValue(arg, lookupValue(var))`) and pushes every non-constant value. On the device that is @main's `%x`, three times.
+- Only `initTargetRuntimeAttrs` (8761) is host-only.
+- `initTargetDefaultAttrs` (8288-8300) skips extractHostEvalClauses on the device, but only for num_teams, thread_limit and
+  num_threads. It touches neither the inputs nor the loop bounds.
+- `extractHostEvalClauses` (8150) is the only other reader of getHostEvalVars.
+- No code replaces the host_eval block arguments inside the region on the device. The loop nest looks its bounds up through
+  that same mapping (5050-5054).
+- At the accessor's call site (8742-8749), the device branch calls createDeviceArgumentAccessor for every input.
+- One more fact: `mlir/lib/Dialect/OpenMP/Transforms/HostOpFiltering.cpp:208` asserts "unexpected host_eval in target device
+  module". So the pipeline never hands the device a target with host_eval, and this test's device.mlir is an input outside
+  it. What the pin does with that input is still the path described above, and where the verifier's objection goes away is
+  still not found.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
