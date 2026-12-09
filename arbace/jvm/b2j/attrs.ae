@@ -1,0 +1,105 @@
+;; b2j's reflected attributes (doc/jvm/B2J.md §4, "What reflection reads"): the class file's attributes that reflection reads,
+;; as the data jrt decodes for an interpreted class (go/arbace/jrt/annotation.ae's and classdata.ae's format, the one
+;; arbace.classes.annot writes for the forms' own classes): Signature (S, G), InnerClasses and EnclosingMethod (K, Q), Record's
+;; components (R, A), Exceptions (E), MethodParameters (W), the RUNTIME-visible annotations of the class, its members and
+;; parameters (T, M, C, F, P) and an annotation type's defaults (D). Taken from the class file itself, so a lifted class
+;; answers reflection as the loader's class of the same file does. A crop's namespace (arbace_crop_paths).
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.jvm.b2j.attrs
+  (:require [arbace.string :as str]
+            [arbace.classes.annot :as annot]
+            [arbace.jvm.b2j.types :as t]))
+
+(defn- bin "A descriptor with binary names." [d] (str/replace (str d) "/" "."))
+
+(defn- attr [items head] (some #(when (and (seq? %) (= head (first %))) (rest %)) items))
+
+(defn- component-desc
+  "The component descriptor of an annotation element's array value: its first element's, else the element's return type
+  by reflection on the annotation type (the world's or a class defined before), else Object."
+  [ann-desc elem xs]
+  (or (when-let [[t a] (first xs)]
+        (case t
+          ("B" "C" "I" "S" "Z" "J" "F" "D") t
+          "s" "Ljava/lang/String;"
+          "c" "Ljava/lang/Class;"
+          "e" a
+          "@" (first a)
+          nil))
+      (try (let [c (Class/forName (bin (t/desc->internal ann-desc)))
+                 r (.getReturnType (.getDeclaredMethod c ^String elem (make-array Class 0)))]
+             (.descriptorString (.getComponentType r)))
+           (catch Throwable _ nil))
+      "Ljava/lang/Object;"))
+
+(declare enc-ann)
+
+(defn- enc-value [ann-desc elem [t a & more :as v]]
+  (case t
+    "Z" (if (zero? (long a)) "Z0" "Z1")
+    ("B" "S" "C" "I") (str t (long a))
+    "J" (str "J" (long a))
+    "F" (str "F" (unchecked-int (Long/parseLong a 16)))
+    "D" (str "D" (.longValue (BigInteger. ^String a 16)))
+    "s" (annot/enc-string a)
+    "c" (str "c" (bin a))
+    "e" (str "e" (bin a) (first more))
+    "@" (enc-ann a)
+    "[" (let [xs (rest v)]
+          (apply str "[" (bin (component-desc ann-desc elem xs)) " " (count xs)
+                 (map #(str " " (enc-value ann-desc elem %)) xs)))))
+
+(defn enc-ann
+  "@DESC N NAME VALUE ... of a symbolic annotation [DESC [NAME VALUE] ...]."
+  [[d & pairs]]
+  (apply str "@" (bin d) " " (count pairs) (for [[n v] pairs] (str " " n " " (enc-value d n v)))))
+
+(defn- anns [items] (map enc-ann (attr items 'RuntimeVisibleAnnotations)))
+
+(defn class-data
+  "The data of symbolic class c (arbace.repr.jvm.symbolic/lift's), nil when there is none."
+  [[_ {:keys [this access]} [_ & fields] [_ & methods] [_ & attrs]]]
+  (let [ic (some (fn [[i o n a]] (when (= i this) [o n a])) (attr attrs 'InnerClasses))
+        [em-class em-nat] (attr attrs 'EnclosingMethod)
+        mname (fn [n] (if (#{"<init>" "<clinit>"} n) n (t/member-name n)))
+        head (fn [{:keys [name desc]}] (if (= name "<init>") (str "C " (bin desc)) (str "M " (mname name) " " (bin desc))))
+        lines
+        (concat
+          (when-let [s (first (attr attrs 'Signature))] [(str "S " s)])
+          (when ic
+            (let [[o n fl] ic
+                  kind (cond o "m" (nil? n) "a" :else "l")]
+              (concat
+                [(str "K " fl " " kind " " (bin (or o em-class "-")) " " (if (= kind "a") "-" (or n "-")))]
+                (when (and em-nat (not= kind "m"))
+                  (let [[_ n d] em-nat] (when-not (= n "<clinit>") [(str "Q " n " " (bin d))]))))))
+          (for [[_ {:keys [name desc]} & citems] (attr attrs 'Record)]
+            (str "R " (t/member-name name) " " (bin desc) (when-let [s (first (attr citems 'Signature))] (str " " s))))
+          (for [[_ {:keys [name]} & citems] (attr attrs 'Record)
+                a (anns citems)]
+            (str "A " (t/member-name name) " " a))
+          (for [a (anns attrs)] (str "T " a))
+          (for [[_ m & items] methods
+                :when (not= "<clinit>" (:name m))
+                line (concat
+                       (when-let [s (first (attr items 'Signature))]
+                         [(str "G " (head m) " " s)])
+                       (when-let [ex (seq (attr items 'Exceptions))]
+                         [(apply str "E " (head m) (map #(str " " (bin %)) ex))])
+                       (when-let [ps (seq (attr items 'MethodParameters))]
+                         [(apply str "W " (head m) " " (count ps)
+                                 (for [[n f] ps] (str " " (if n (annot/enc-string n) "-") " " f)))])
+                       (for [a (anns items)] (str (head m) " " a))
+                       (for [[i pas] (map-indexed vector (attr items 'RuntimeVisibleParameterAnnotations))
+                             a (map enc-ann pas)]
+                         (str "P " (if (= "<init>" (:name m)) "<init>" (mname (:name m))) " " (bin (:desc m)) " " i " " a))
+                       (when-let [dv (first (attr items 'AnnotationDefault))]
+                         [(str "D " (mname (:name m)) " " (enc-value (str "L" this ";") (:name m) dv))]))]
+            line)
+          (for [[_ f & items] fields
+                line (concat
+                       (when-let [s (first (attr items 'Signature))] [(str "G F " (t/member-name (:name f)) " " s)])
+                       (for [a (anns items)] (str "F " (t/member-name (:name f)) " " a)))]
+            line))]
+    (when (seq lines) (str/join "\n" lines))))
