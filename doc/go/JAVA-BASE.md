@@ -546,7 +546,7 @@ superclasses; a record pattern's MatchException), `BaseTypes` (the annotations' 
 absence at run time, RandomAccess's implementations, IO's print and println), `RuntimeBootstraps` (ObjectMethods'
 three bootstraps as call sites and handles, getter order, checks; typeSwitch and enumSwitch with restarts, null,
 primitive labels, checks), `SpiProviders` (ServiceLoader finding no provider of the four SPIs; a provider of each
-made and used directly; AbstractResourceBundleProvider's formats). Recorded on jdk26u's JDK (t08759-t08763). The
+made and used directly; AbstractResourceBundleProvider's formats). Recorded on jdk26u's JDK (t08759-t08761, t08763; RuntimeBootstraps t09162, recorded again at the merge into window-1210, its first id t08762 being JB5Own's). The
 overlays were first run on the JDK itself, patched into java.base over a JDK-side `Invokers.handle`: the same output
 for all five programs. Finding one provider through `ServiceLoader` cannot be expressed in this corpus (a jls program
 has no `META-INF/services` resource; jrt's registry is the build's); `test/programs/` can (JBS24).
@@ -592,7 +592,7 @@ letters.) The twelve public types of `java.time.chrono` the Go build lacked are 
   jobs): 4042 files, 7823 classes, 0 analysis failures, no refused method.
 - **The proof**: a new corpus of `bin/java-check`, `:jb` (`test/java/jb/`, `:root :checkout`; Arbace's own
   programs of java.base's API, each judged by the JDK's recorded stdout, no golden file), its first five programs
-  recorded on jdk26u's JDK (`--record-ref --only test/java/jb/`: t08759-t08763, all pass on the JDK):
+  recorded on jdk26u's JDK (`--record-ref --only test/java/jb/`: t09152-t09156, all pass on the JDK; the branch's t08759-t08763 were JB1's and JB5Own's, recorded again at the merge into window-1210):
   `JapaneseChrono` (ISO round trips at every era boundary from Meiji 6 to Reiwa, fields and ranges, plus/minus/
   until, periods, the errors of dates outside an era or before Meiji 6), `HijrahChrono` (Umm al-Qura: ISO round
   trips, month lengths, the range limits AH 1300-1600 and their errors), `MinguoThaiChrono` (both eras either
