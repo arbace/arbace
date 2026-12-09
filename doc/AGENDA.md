@@ -51,9 +51,13 @@ Beyond the fifteen: MLIR's row, landed on next on 2026-12-09 as the sixteenth (6
      measured on this host (`mlir-essential` at its first pass tonight against the 120 s chain target; `mlir-full` 933 s on the VM
      against its 864 s half share: 633-D14's fallbacks). Since, `mac/mlir2-row-3`'s heads fast-forwarded (L9, E1j, P7, N12 with the
      user's 633-N11 (d) and 633-N9 (b)); MLS6 (`mac/mlir2-M-tablegen` 100a0d6db) held for the next key window (`gate_key` to
-     `dc7ec7c8`). Before the user: D19 (a) for the bytecode oracle record's `:rejected` rows; rsqrt's VRSQRTPS table.
+     `dc7ec7c8`). The user's rulings of the afternoon: 633-D20 (a) (the by-design
+     rows where mlir-opt behaves as Arbace: n/a), 633-D21 (a) (the bytecode oracle record's `:rejected` rows n/a, the record wired
+     once its 1,458 `:not-read` rows are read), 633-D22 (a) (rsqrt: this host's VRSQRTPS recorded and ported); the Mac applies them.
+     Left for 100: the six portable rows (two math passes, the JIT's object file), pass-not-simulated's three (`-canonicalize`'s
+     driver), rsqrt and the three inline-asm runs; about 3 working days (2026-12-12), 12-14 with the bytecode record's reads.
      Outside MLIR, `bin/gate-subsets crops --check` finds LLVM's, C's dg and Scheme's subsets stale against their rule, on main too.
-   - JO5's masked gate (jdk26u fully optional), the Ghidra re-judge, D628-2 (`new C<T>()` falls back to javac), MLS6 (the TableGen
+   - JO5's masked gate (jdk26u fully optional; its `--full --clean` and `--weekly` nights not yet, the user 2026-12-09), the Ghidra re-judge, D628-2 (`new C<T>()` falls back to javac), MLS6 (the TableGen
      move, on the Mac).
    - RF14a phase 3: Rust's front compiled (branch `rf14a-compiled-front` 5790ad797, RF14A-NOTES.md): its build, then its time
      against the interpreted 1h53m.
