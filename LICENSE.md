@@ -2607,6 +2607,13 @@ covers what.
   pin (setArmVectorLength's length check and message), and `arbace/repr/mlir/apfloat.ae`'s `convert-nan` (N3) follows
   `llvm/lib/Support/APFloat.cpp`'s IEEEFloat::convert, makeQuiet and isSignaling; no code copied. Under the Apache License 2.0
   with the LLVM Exceptions (section "LLVM (clang)" below).
+- `go/arbace/mliri/ops_x86.ae` (x86's AVX and AVX-512 ops, doc/mlir/MLIRI.md §14; queue 633, N11) follows, at the same pin,
+  `mlir/include/mlir/Dialect/X86/X86.td` and `mlir/lib/Dialect/X86/IR/X86Dialect.cpp` (the ops and their intrinsics' operands),
+  `clang/lib/Headers/avxintrin.h`'s `_mm256_dp_ps`, `clang/lib/Headers/avx512vp2intersectintrin.h` and
+  `clang/lib/AST/ExprConstant.cpp`'s evaluation of the compress builtins; `go/arbace/mliri/ops_mem.ae`'s memref.view and
+  `value.ae`'s byte views follow `mlir/lib/Conversion/MemRefToLLVM/MemRefToLLVM.cpp`'s ViewOpLowering; `interp.go`'s lli result
+  and `arbace/mlir/mliri.ae`'s lli runs follow `llvm/tools/lli/lli.cpp` (the entry run as main, its result the exit status); no
+  code copied. Under the Apache License 2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
 - `arbace/mlir/diag.ae`, `arbace/mlir/verify.ae` and `arbace/mlir/diag/check.ae` (`arbace.mlir.diag`, `arbace.mlir.verify`,
   `arbace.mlir.diag.check`, MLIR's crop, ML6, doc/mlir/VERIFY.md; queue 633, track M): ports of parts of the LLVM Project from
   `llvm-project-23.1.5.src.tar.xz` (the pin of `test/cpp/corpora.edn`'s `:llvmorg-23.1.5`), function for function, each citing its
