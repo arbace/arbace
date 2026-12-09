@@ -1610,6 +1610,13 @@
 
 (def ^:dynamic *sig-static* false)   ; queue 474: within a function item type's signature, 'static is the declaration's, printed
 
+(def ^:dynamic *binder-names*
+  "queue 600k (s31b): within a function item type's signature, the region names its value uses, nil elsewhere: rustc's
+  used_region_names, which prepare_region_info collects at the outermost binder alone (the named regions, not the names
+  name_all_regions gives the anonymous ones), so that a binder within (an opaque type's bound) names its own regions from 'a
+  again past them alone: hashbrown's `for<'a> fn(&'a RandomState) -> impl for<'a> Fn(&'a (u32, ())) -> u64 + 'a`"
+  nil)
+
 (defn- print-optional-region? [r]
   (if (and *erased-regions* (not (and (= :re-bound (first r)) (#{:inner :late} (nth r 2 nil))))
            (not (and *sig-static* (= :re-static (first r)))))
@@ -1845,6 +1852,18 @@
 
 (defn- fn-trait? [d] (contains? #{(lang "fn") (lang "fn_mut") (lang "fn_once")} d))
 
+(defn- fn-sugar-output
+  "queue 600l (slice 33b, the host's review batch H): a trait object's Fn sugar output as pretty_print_dyn_existential prints
+  it, the projection's term outside the principal's binder (`proj.skip_binder().term`): its bound regions not renamed, an
+  anonymous one elided (`&dyn for<'a> Fn(&'a u8) -> &u8`, rustc's; `-> &'a u8` was printed), a named one (`for<'q>`) by its
+  name, `:late` so that an erased print keeps it (`&dyn for<'q> Fn(&'q u8) -> &'q u8`)"
+  [t]
+  (cond (and (vector? t) (= :re-bound (first t)) (string? (second t)) (>= (count t) 3) (not= :anon (nth t 2))) [:re-bound (second t) :late]
+        (and (vector? t) (#{:dyn :fnptr :closure} (first t))) t
+        (and (vector? t) (keyword? (first t))) (into [(first t)] (map #(if (map? %) (into {} (for [[k v] %] [k (fn-sugar-output v)])) (fn-sugar-output %)) (rest t)))
+        (vector? t) (mapv fn-sugar-output t)
+        :else t))
+
 (defn- print-dyn [data r]
   (let [[pre {:keys [principal projections autos]}] (name-binder (select-keys data [:principal :projections :autos]))
         print-r (print-optional-region? r)
@@ -1854,7 +1873,7 @@
                           (let [[d args] principal
                                 pre (str pre (print-def-path d []))]
                             [(if (and (fn-trait? d) (= :tuple (first (first args))) (= 1 (count projections)))
-                               (str pre (print-fn-sig-tail (second (first args)) (nth (first projections) 2)))
+                               (str pre (print-fn-sig-tail (second (first args)) (fn-sugar-output (nth (first (:projections data)) 2))))
                                (let [g (generics-any d)
                                      own (own-args-no-defaults d g (into [[:param -1 "Self"]] args))
                                      projs (sort-by #(path-name (if (number? (first %)) (data-sym (def-of (first %))) (first %))) projections)
@@ -1865,7 +1884,82 @@
 
 (defn- fn-trait-kind [d] (cond (= d (lang "fn")) 0 (= d (lang "fn_mut")) 1 (= d (lang "fn_once")) 2 :else nil))
 
-(declare region-names)
+(declare region-names printed-region-names)
+
+(defn ext-opaque-elided
+  "queue 600k (s31b): the region an elided `'_` of another crate's opaque type PATH's bounds stands for (the interface writes
+  the item bounds' elided regions `'_`, the opaque type's own lifetime parameter for the function's elided output lifetime),
+  as ARGS give it: the defining function's input lifetime elision picks, found among the opaque type's arguments in the
+  function's output; nil when it is not one of them, or elision picks none.
+  queue 600j (the host's review batch H, 3): elision as rustc_resolve's resolve_fn_params (late.rs) does it, parameter by
+  parameter: a parameter's candidates the distinct regions written at a reference or as a lifetime argument, `'static` among
+  them (record_lifetime_use, late.rs:2389), not one bound inside the type (a fn pointer's, Fn sugar's); the first parameter
+  with candidates gives the region when it has one, a later one with candidates makes elision fail; a `self` receiver decides
+  alone, by find_lifetime_for_self (late.rs:2590): the one region of its references to Self (`&self`, `&mut self`), none for
+  `self: Box<Self>` (the later parameters then decide), elision failing for two. `'static` is taken whether or not the opaque
+  type captures it.
+  queue 600j (the host's review batch I, 3 and 4): the receiver rule only for a function that has a `self` parameter (late.rs:2559,
+  `index == 0 && has_self`: fn_has_self_parameter), the interface's :self-param (core-check's writer makes it false for an
+  impl's associated function without one, as typeck's has-self-param? reads it; where the interface says nothing, the helper's
+  and a trait's functions, the first input holding the impl's self type or the trait's Self, as before): `fn mk(a: Foo<'_>)`
+  of `impl<'x> Foo<'x>` takes its parameter's region; a trait object's own region a candidate when written (`+ '_`, `+ 'b`:
+  a bound region not bound inside), not its default (Box's `'static`, which a written `+ 'static` cannot be told from, or an
+  erased one; a default behind a reference is the reference's region, already a candidate)"
+  [path args]
+  (when-let [fp (second (re-matches #"(.*)::\{opaque#\d+\}" (str path)))]
+    (when-let [f (get (:fns *si*) fp)]
+      (let [op (first (filter #(and (seq? %) (= 'opaque (first %)) (= path (second %))) (tree-seq coll? seq (:output f))))
+            ins (mapv sty->ty (:inputs f))
+            ;; the elision candidates of a type: its regions but those bound inside it and a trait object's default, in order
+            cands (fn [t]
+                    (let [acc (java.util.LinkedHashSet.)]
+                      (letfn [(w [x] (cond (and (vector? x) (= :dyn (first x)))
+                                           (do (w (second x))
+                                               ;; (batch I, 4: its own region when written, a bound one not bound inside)
+                                               (let [r (nth x 2 nil)]
+                                                 (when (and (vector? r) (= :re-bound (first r)) (not= :inner (nth r 2 nil))) (.add acc r))))
+                                           (region? x) (when-not (= :inner (nth x 2 nil)) (.add acc x))
+                                           (map? x) (run! w (vals x))
+                                           (coll? x) (run! w x)
+                                           :else nil))]
+                        (w t))
+                      (vec acc)))
+            ;; the receiver's Self: a trait's `Self`, or the impl's self type (by its ADT, as SelfVisitor's impl_self res)
+            ip (path-parent fp)
+            im (when ip (get (:impls *si*) ip))
+            ist (when im (sty->ty (:self im)))
+            self? (fn [x] (and (vector? x) (or (= x [:param 0 "Self"]) (= x ist)
+                                               (and (= :adt (first x)) (= :adt (first ist)) (= (second x) (second ist))))))
+            holds-self? (fn [t] (boolean (some self? (tree-seq coll? seq t))))
+            self-regions (fn [t]
+                           (let [acc (java.util.LinkedHashSet.)]
+                             (letfn [(w [x] (when (and (vector? x) (= :ref (first x)) (holds-self? (nth x 3 nil)))
+                                              (.add acc (second x)))
+                                       (cond (map? x) (run! w (vals x)) (coll? x) (run! w x) :else nil))]
+                               (w t))
+                             (vec acc)))
+            ;; (batch I, 3: has_self, the function's own `self` parameter, by the interface's :self-param where it says false;
+            ;; holds-self? only where it says nothing, the helper's interface and a trait's functions)
+            has-self? (and (or im (:has-self f)) (not (false? (:self-param f))))
+            receiver? (fn [t] (and has-self? (holds-self? t)))
+            elision (reduce (fn [el [i t]]
+                              (let [ds (cands t)
+                                    el (if (seq ds)
+                                         (cond (= :none el) (if (= 1 (count ds)) [:param (first ds)] :err)
+                                               (and (vector? el) (= :self (first el))) el
+                                               :else :err)
+                                         el)]
+                                (if (and (zero? i) (receiver? t))
+                                  (let [rs (self-regions t)] (case (count rs) 0 :none 1 [:self (first rs)] :err))
+                                  el)))
+                            :none (map-indexed vector ins))
+            target (when (vector? elision) (second elision))]
+        (cond
+          (nil? target) nil
+          (= [:re-static] target) [:re-static]
+          :else (let [oargs (when op (mapv sty->ty (nth op 2)))
+                      i (first (keep-indexed (fn [i a] (when (= a target) i)) oargs))]
+                  (when (and i (< (long i) (count args))) (nth args i))))))))
 
 (defn- print-opaque
   "pretty_print_opaque_impl_type: the item bounds, Fn traits resugared with their Output, the others by name with
@@ -1900,10 +1994,20 @@
         ;; ones the bound itself binds (the interface's `'^#N` in a clause, a Fn sugar's elided `&mut Self`), named 'a, 'b, ..
         ;; past the names the opaque type's bounds use, from 'a again for each bound: hashbrown's prepare_resize's `impl for<'b>
         ;; FnMut(&'b mut RawTableInner) + 'a`, where `impl FnMut(&mut RawTableInner)` was printed)
-        used (region-names clauses)
+        ;; (queue 600k (s31b): within a function item's signature, the names its value uses, *binder-names*)
+        ;; (queue 600l, slice 33b: in an erased print, the names the printed value shows: its free named regions print `'_`,
+        ;; and rustc's used_region_names, over the erased type, does not see them: a local of another module's
+        ;; prepare_resize opaque type, `impl for<'a> FnMut(&'a mut RawTableInner) + '_`, its bound's binder 'a past none, not
+        ;; 'b past the bounds' `+ 'a`)
+        used (or *binder-names* (if *erased-regions* (printed-region-names clauses) (region-names clauses)))
         bind (fn [x]
                (let [vars (let [acc (java.util.LinkedHashSet.)]
                             (letfn [(walk [y] (cond (and (vector? y) (= :re-bound (first y)) (nil? (second y)) (>= (count y) 3) (not= :anon (nth y 2))) (.add acc y)
+                                                    ;; (queue 600l, slice 33b: and a `for<'y>` the bound writes, collect's `:for`,
+                                                    ;; typeck's erased `:inner`, by its name: pa1's ek2 `impl for<'y, 'a> Fn(&'y u8,
+                                                    ;; &'a u8) -> for<'y> &'y u8 + '_`, rustc's; a signature's own named regions,
+                                                    ;; `:late` or bare, are not the bound's)
+                                                    (and (vector? y) (= :re-bound (first y)) (string? (second y)) (#{:for :inner} (nth y 2 nil))) (.add acc y)
                                                     (and (vector? y) (#{:dyn :fnptr :closure} (first y))) nil
                                                     (vector? y) (doseq [z y] (walk z))
                                                     (map? y) (doseq [z (vals y)] (walk z))
@@ -1914,7 +2018,7 @@
                    ["" x]
                    (let [u (atom used)
                          fresh (fn [] (let [n (first (remove @u (map #(str "'" (char (+ 97 %))) (range 26))))] (swap! u conj n) n))
-                         names (into {} (for [v vars] [v (fresh)]))
+                         names (into {} (for [v vars] [v (or (second v) (fresh))]))
                          ren (fn ren [y] (cond (and (vector? y) (contains? names y)) [:re-bound (names y) :late]
                                                (and (vector? y) (keyword? (first y))) (into [(first y)] (map ren (rest y)))
                                                (vector? y) (mapv ren y)
@@ -1923,9 +2027,13 @@
                      [(str "for<" (str/join ", " (map names vars)) "> ") (ren x)]))))
         fparts (for [[[ins _] e] fns]
                  (if (contains? e :ret)
-                   (let [[pre [ins ret]] (bind [ins (:ret e)])]
+                   ;; (queue 600l, slice 33b: the output in a binder of its own, the projection's, whose names start from 'a
+                   ;; again: pretty_print_opaque_impl_type prints `return_ty`, a Binder, so: `impl for<'a> Fn(&'a u8) -> for<'a>
+                   ;; &'a u8 + '_`, rustc 1.100.1's MIR text; `-> &'a u8` was printed)
+                   (let [[pre ins] (bind ins)
+                         [rpre ret] (bind (:ret e))]
                      (str (when paren "(") pre (get fn-names (:kind e)) "(" (str/join ", " (map print-ty ins)) ")"
-                          (when-not (= unit ret) (str " -> " (print-ty ret))) (when paren ")")))
+                          (when-not (= unit ret) (str " -> " rpre (print-ty ret))) (when paren ")")))
                    nil))
         tparts (for [[[d args] items] trs]
                  (let [[pre [args items]] (bind [args items])
@@ -1975,7 +2083,15 @@
                                                       (and (vector? x) (keyword? (first x))) (into [(first x)] (map by-name (rest x)))
                                                       (vector? x) (mapv by-name x)
                                                       (map? x) (into {} (for [[k v] x] [k (by-name v)]))
-                                                      :else x))]
+                                                      :else x))
+                        ;; (queue 600k (s31b): an elided `'_` of the bounds, which the interface writes so, the region elision
+                        ;; gives it, at its argument: hashbrown's make_hasher `impl Fn(&(Q, V)) -> u64 + '_` printed `+ 'a`)
+                        el (ext-opaque-elided (second t) (nth t 2))
+                        elide (fn elide [x] (cond (= [:re-erased] x) el
+                                                  (and (vector? x) (keyword? (first x))) (into [(first x)] (map elide (rest x)))
+                                                  (vector? x) (mapv elide x)
+                                                  (map? x) (into {} (for [[k v] x] [k (elide v)]))
+                                                  :else x))]
                     (print-opaque (vec (for [b ss
                                              :let [cl (case (head b)
                                                         trait [:trait [(nth b 1) (mapv sty->ty (nth b 2))]]
@@ -1983,7 +2099,7 @@
                                                         type-outlives [:type-outlives (sty->ty (nth b 1)) (sty->ty (list 'lt (nth b 2)))]
                                                         nil)]
                                              :when cl]
-                                         (by-name (subst cl (vec (nth t 2))))))))
+                                         (by-name (subst (if el (elide cl) cl) (vec (nth t 2))))))))
                   (str "{?" t "}"))
     ;; RF9's: a function item's type (its signature, then its value path), an inference variable
     :fndef (let [[_ d args] t
@@ -2013,13 +2129,15 @@
                                                     (map? x) (into {} (for [[k v] x] [k (f v)]))
                                                     :else x))]
                               (if (and (string? d) (seq named)) (f s) s)))
-                 [pre sig] (name-binder (late (by-index (subst* sig (vec args)))))]
+                 v (late (by-index (subst* sig (vec args))))
+                 [pre sig] (name-binder v)]
              ;; queue 474: the signature's own 'static kept (rustc's fn_sig instantiated at erased arguments:
              ;; `for<'a> fn(&'a (dyn Any + 'static)) -> bool {<(dyn Any + 'static)>::is::<u32>}`)
              ;; (queue 600c, board 600c-5: a safe function with #[target_feature] (codegen_fn_attrs' safe_target_features)
              ;; printed `#[target_feature(..)] ` first, as pretty_print_type's FnDef: stdarch's `_mm_undefined_si128`)
              (str (when (and *fn-attrs* (not= :unsafe (:safety sig)) (some #{"target_feature"} (*fn-attrs* d))) "#[target_feature(..)] ")
-                  pre (binding [*sig-static* true] (print-sig sig)) " {" (binding [*in-value* true *sig-static* false] (print-def-path d args)) "}"))
+                  pre (binding [*sig-static* true *binder-names* (region-names v)] (print-sig sig))
+                  " {" (binding [*in-value* true *sig-static* false *binder-names* nil] (print-def-path d args)) "}"))
     :infer (case (second t) :int "{integer}" :float "{float}" "_")
     :closure (if-let [[tp _ seg] (lib-closure-print t)]
                ;; queue 464: a library closure (the export's data) as rustc prints another crate's closure: its path at its
@@ -2043,7 +2161,12 @@
     (letfn [(walk [x] (cond (and (vector? x) (= :re-bound (first x)) (>= (count x) 3) (not= :anon (nth x 2))) (.add acc x)
                             ;; RF9b: a binder within (a trait object's, a fn pointer's) names its own; a closure's type
                             ;; prints by its span
-                            (and (vector? x) (#{:dyn :fnptr :closure} (first x))) nil
+                            ;; (queue 600l, slice 33b: and an opaque type's bounds, each bound its own binder, print-opaque's:
+                            ;; hashbrown's prepare_resize `for<'b, 'a> fn(&'b RawTableInner, &'a A, ..) -> Result<ScopeGuard<..,
+                            ;; impl for<'b> FnMut(&'b mut RawTableInner) + 'a>, ..>`, whose bound's region the signature's
+                            ;; binder took, `for<'b, 'a, 'c>` and `FnMut(&'c mut ..)`; the signature's late-bound regions appear
+                            ;; in its inputs, outside the opaque type)
+                            (and (vector? x) (#{:dyn :fnptr :closure :opaque} (first x))) nil
                             (vector? x) (doseq [y x] (walk y))
                             (map? x) (doseq [y (vals x)] (walk y))
                             :else nil))]
@@ -2053,6 +2176,17 @@
 (defn- region-names [x]
   (let [acc (java.util.HashSet.)]
     (letfn [(walk [x] (cond (and (vector? x) (#{:re-bound :re-early} (first x))) (when-let [n (if (= :re-early (first x)) (nth x 2) (second x))] (.add acc n))
+                            (vector? x) (doseq [y x] (walk y))
+                            (map? x) (doseq [y (vals x)] (walk y))
+                            :else nil))]
+      (walk x))
+    (set acc)))
+
+(defn- printed-region-names
+  "queue 600l (slice 33b): the region names X shows as print-region prints it (an erased print: the bound named ones alone)"
+  [x]
+  (let [acc (java.util.HashSet.)]
+    (letfn [(walk [x] (cond (and (vector? x) (#{:re-bound :re-early :re-static} (first x))) (when (print-optional-region? x) (.add acc (print-region x)))
                             (vector? x) (doseq [y x] (walk y))
                             (map? x) (doseq [y (vals x)] (walk y))
                             :else nil))]
