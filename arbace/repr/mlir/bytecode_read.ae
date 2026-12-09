@@ -222,7 +222,28 @@
 
 (declare attr-at type-at read-custom)
 
+(def ^:dynamic *broken*
+  "The negative controls' switches (test/mlir/controls-bytecode.edn; L8, 633-L18): :no-reset (a callback that falls through
+  leaves the entry's reader where it stopped, where parseCustomEntry resets it), :vector-element (VectorType's element type
+  not checked); L9: :shared-distincts (own-distincts off), :stock-props (an unregistered op's properties read by its ODS
+  layout, as if registered)."
+  #{})
+
 (def ^:private resolving (Object.))
+
+(defn- own-distincts
+  "A parsed entry's `(distinct N [A])` as the IR section's `(distinct* KEY A)`, KEY the entry's own (`entry` [kind index]) with N,
+  so that number-distincts numbers each entry's distinct attributes apart, in the print's order (*broken* :shared-distincts: the
+  text's N kept, two entries' distinct[0] one attribute)."
+  [x entry]
+  (letfn [(walk [x]
+            (cond (and (seq? x) (= 'distinct (first x)) (<= 2 (count x) 3) (integer? (second x)))
+                  (list 'distinct* [entry (second x)] (when (= 3 (count x)) (walk (nth x 2))))
+                  (seq? x) (with-meta (apply list (map walk x)) (meta x))
+                  (vector? x) (with-meta (mapv walk x) (meta x))
+                  (map? x) (with-meta (into (empty x) (map (fn [[k v]] [k (walk v)]) x)) (meta x))
+                  :else x))]
+    (if (contains? *broken* :shared-distincts) x (walk x))))
 
 (defn- resolve-entry [c kind ^long i]
   (let [v (cg c (if (= kind :attr) :attrs :types))
@@ -249,8 +270,12 @@
                                    (if-let [msg (:mlir/error (ex-data ex))] (io/fail! msg) (throw ex))))]
                       (when-not (= :eof (l/kind st))
                         (io/fail! (str "trailing characters found after " what " assembly format: " (subs txt (l/tstart st)))))
-                      ;; a dialect's LocationAttr is a location (the forms' `(loc L)` in an attribute's place; L4)
-                      (if (and (= kind :attr) (bd/location-attr? x) (not (contains? bd/*broken* :dialect-location))) (list 'loc x) x)))
+                      ;; each entry's text is parsed by a parser of its own (mlir::parseAttribute, parseType), whose
+                      ;; `distinct[N]` makes a new DistinctAttr (DistinctAttr::create in AttributeParser.cpp's
+                      ;; parseDistinctAttr, one per N in that parse): the same N in two entries is two attributes (L9)
+                      (let [x (own-distincts x [kind i])]
+                        ;; a dialect's LocationAttr is a location (the forms' `(loc L)` in an attribute's place; L4)
+                        (if (and (= kind :attr) (bd/location-attr? x) (not (contains? bd/*broken* :dialect-location))) (list 'loc x) x))))
                   (catch Throwable t (aset memo i nil) (throw t)))]
           (when-not (io/empty-r? r) (io/fail! (str "unexpected trailing bytes after " what " entry")))
           (aset memo i x)
@@ -523,7 +548,15 @@
       (let [ms (v "memorySpace")] (if ms (list 'memref '* (v "elementType") (io/elide ms)) (list 'memref '* (v "elementType"))))
       "UnrankedTensorType" (list 'tensor '* (v "elementType"))
       ("VectorType" "VectorTypeWithScalableDims")
-      (let [sc (v "scalableDims")]
+      (let [sc (v "scalableDims") et (v "elementType")]
+        ;; getChecked's verifyInvariantsImpl (BuiltinDialectBytecode.td's cBuilders; AttrOrTypeDefGen.cpp's parameter check):
+        ;; an element type that is no VectorElementTypeInterface (builtin integers, index and floats; llvm.byte, llvm.ptr,
+        ;; llvm.ppc_fp128 (a FloatTypeInterface), spirv's pointer, ptr.ptr: every implementer at the pin, LLVMTypes.td,
+        ;; SPIRVTypes.h, PtrDialect.td), VectorType's diagnostic begun by "invalid vector type" (L8, 633-L18)
+        (when-not (or (io/int-type? et) (= 'index et) (fp/float-type? et) (contains? *broken* :vector-element)
+                      (re-find #"^!(llvm\.(ptr|byte|ppc_fp128)|spirv\.ptr|ptr\.ptr)(<|$)" (p/type-str et)))
+          (io/fail! (str (when-not (= "VectorTypeWithScalableDims" nm) "invalid vector type")
+                         "failed to verify 'elementType': VectorElementTypeInterface instance")))
         (list 'vector (vec (map-indexed (fn [i d] (if (and sc (nth sc i false)) [d] d)) (v "shape"))) (v "elementType")))
       "TokenType" 'token
       (refuse! (str "the builtin " nm " is not read") {:what :builtin :name nm}))))
@@ -533,8 +566,10 @@
         code (io/varint! r)
         entries (if (= kind :attr) (:attributes t) (:types t))
         e (when (< code (count entries)) (nth entries code))]
+    ;; the generated readAttribute and readType alike (BytecodeDialectGen.cpp's emitParseDispatch): "unknown attribute
+    ;; code: N", a ReservedOrDead code too (its case skipped; L8 633-L18, "unknown builtin type code" before)
     (when (or (nil? e) (= "ReservedOrDead" (:name e)))
-      (io/fail! (str "unknown builtin " (if (= kind :attr) "attribute" "type") " code: " code)))
+      (io/fail! (str "unknown attribute code: " code)))
     (let [env (java.util.HashMap.)]
       (doseq [m (:members e)] (.put env (:name m) (read-member c r m env)))
       (build c (:name e) env idx))))
@@ -566,10 +601,46 @@
         (io/fail! (str "trailing characters found after type assembly format: " (subs txt (l/tstart st)))))
       t)))
 
+(def ^:dynamic *callbacks*
+  "BytecodeReaderConfig's attached callbacks (attachAttributeCallback, attachTypeCallback; L8 633-L18: the test pass
+  -test-bytecode-roundtrip, arbace.repr.mlir.bytecode): {:attr f :type f}, (f c r DIALECT idx) for a custom-encoded entry
+  of the group DIALECT once its dialect is loaded (AttrTypeReader::parseCustomEntry): a form, the entry; nil, the callback
+  fell through: the entry read by its dialect's reader from its start; a throw, the read fails."
+  nil)
+
+(defn read-builtin-entry
+  "The builtin dialect's readAttribute or readType (BuiltinDialectBytecode.td's generated reader) of `r`, whatever the
+  entry's group (a reader callback's iface->readAttribute)."
+  [c r kind idx]
+  (read-builtin c r kind idx))
+
+(defn read-blob
+  "DialectBytecodeReader::readBlob: the size, then the bytes."
+  ^bytes [r]
+  (blob! r))
+
+(defn dialect-version
+  "DialectReader::getDialectVersion: the version of dialect `nm` when the bytecode lists it with a version entry (the
+  dialect loaded first), else nil."
+  [c ^String nm]
+  (let [ds (cg c :dialects)
+        d (first (keep-indexed (fn [i x] (when (= nm (:name x)) i)) ds))]
+    (when d
+      (try (load-dialect! c d) (get (cg c :versions) nm)
+           (catch arbace.lang.ExceptionInfo _ nil)))))
+
 (defn- read-custom [c r kind d idx]
   (load-dialect! c d)
-  (let [nm (dialect-name c d)]
-    (case nm
+  (let [nm (dialect-name c d)
+        ^java.nio.ByteBuffer r r
+        cb (get *callbacks* kind)
+        at (.position r)
+        x (when cb (cb c r nm idx))]
+    (if (some? x)
+      x
+      (do
+      (when-not (contains? *broken* :no-reset) (.position r (int at)))
+      (case nm
       "builtin" (read-builtin c r kind idx)
       "test" (or (if (= kind :attr) (bd/read-test-attr r (get (cg c :versions) "test")) (bd/read-test-type r))
                  (io/fail! (str "failed to read a test dialect " (if (= kind :attr) "attribute" "type"))))
@@ -580,7 +651,7 @@
       "quant" (if (= kind :type) (read-quant-type c r) (io/fail! "unknown attribute"))
       (if (dialect-known? nm)
         (refuse! (str "the custom bytecode encoding of dialect '" nm "' is not ported") {:what :custom-encoding :dialect nm})
-        (io/fail! (str "dialect '" nm "' does not implement the bytecode interface"))))))
+        (io/fail! (str "dialect '" nm "' does not implement the bytecode interface"))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the IR section
@@ -659,7 +730,9 @@
         pr (props-blob c i full)
         registered (bd/registered? full)]
     (cond
-      (has-props-interface? full)
+      ;; an op mlir-opt does not register (*stock*: mlir/test/lib's) stores its properties as an attribute
+      ;; (BytecodeReader.cpp:1292-1300; L9, the user's record: test.symbol_with_result's `<{sym_name = ...}>`)
+      (and (or registered (contains? *broken* :stock-props)) (has-props-interface? full))
       (let [x (bd/read-props full pr {:attr #(read-attr c %) :opt-attr #(opt-attr c %) :string #(string! c %) :version (cg c :version)
                                       :dialect-version #(get (cg c :versions) %)})]
         {:props x :native true})

@@ -276,11 +276,18 @@ directory after its move, so its host, times and run.sh fields were empty.)
 alone, a process a thousand cases of the record (at most 8, `ORACLE_BC_SHARDS`), one after another, each case once for each
 bytecode run of the record; rows `bc-default/ID`, `bc-v5/ID`, `bc-v0/ID`:
 
-- the case as mlir-opt holds it after the parse: our reader's forms, aliases resolved, the implicit module unless
-  `--no-implicit-module`, the parser's locations in the buffer `cases/cNNNNN.mlir` (`arbace.repr.mlir.asmprinter/add-locs`: an op
-  at its first token, a block argument at its name, the implicit module at 0:0; Parser.cpp's `parseSourceFile`), the file
-  metadata, and mlir-opt's stock registry (`arbace.repr.mlir.bytecode-dialects/*stock*`: Homebrew's mlir-opt has no mlir/test/lib,
-  so the ODS operations of its .td files are unregistered and the test dialect has no bytecode interface);
+- the case as mlir-opt holds it after the parse (`located`):
+  - our reader's forms, with aliases resolved;
+  - the implicit module, unless `--no-implicit-module` (then the op itself is the root, L9);
+  - the parser's locations in the buffer `cases/cNNNNN.mlir` (`arbace.repr.mlir.asmprinter/add-locs`; Parser.cpp's
+    `parseSourceFile`): a block argument at its name, the implicit module at 0:0, and an op at its name's token since L9
+    (`at-op-name`: Parser.cpp:1529, :2085, :2181; the first result's token, :1263, places only errors);
+  - what parsers build elsewhere (L9, `built-locs`): linalg's built regions at UnknownLoc or at their operands' locations, by
+    the op that builds them (LinalgOps.cpp's fillStructuredOpRegion, buildIdentityRegion, addBodyWithPayloadOp);
+  - the verifier's `linalg.memoized_indexing_maps` on a named op with static maps (mlir-linalg-ods-yaml-gen.cpp:621-636);
+  - the file metadata;
+  - mlir-opt's stock registry (`arbace.repr.mlir.bytecode-dialects/*stock*`): Homebrew's mlir-opt has no mlir/test/lib, so the
+    ODS operations of its .td files are unregistered and the test dialect has no bytecode interface (doc/mlir/BYTECODE.md §16);
 - **write**: our writer's bytes of it at the run's version, the producer `MLIR` and mlir-opt's version (`env.txt`;
   `MlirOptMain.cpp`'s default `BytecodeWriterConfig`), against mlir-opt's, byte for byte (the reason names the offset); since L7
   our writer writes the use-list orders of the parse's in-memory order (doc/mlir/BYTECODE.md §14, DECISION 633-L16), and where the
@@ -298,15 +305,26 @@ reader does not read the case) and `:rejected` (mlir-opt rejects the text: no by
 run that fails is `:pass` when our writer refuses too (`both refuse`). MLIR's own round trip, each `r` print against the `g` print
 text for text, is counted beside (no row). Classes `test/mlir/divergences-oracle-bytecode.edn`, matched on "ID REASON" so that a
 class can name a version: `:oracle-timeout`, `:props-below-v5` (by design, the `lost at version 0` reasons alone),
-`:version-23.1.7` (empty); the others wait for the record (L6's deferred `:use-list-orders`, 633-L5's consequence, was dropped at
-L7: the orders are modelled, 633-L16, and a difference is a row to look at). Controls `test/mlir/controls-oracle-bytecode.edn`, on Arbace's samples: `:flip-byte` (one byte of mlir-opt's
+`:version-23.1.7` (empty), and since L9, from the user's record, `:distinct-across-textual-entries` and `:unreadable-by-both` (by
+design) and `:inherent-attr-of-another-kind` (deferred; `:textual-print`, deferred to P's printer, closed by P6). L6's deferred `:use-list-orders`, 633-L5's
+consequence, was dropped at L7: the orders are modelled (633-L16), and a difference is a row to look at. Controls `test/mlir/controls-oracle-bytecode.edn`, on Arbace's samples: `:flip-byte` (one byte of mlir-opt's
 file changed: the middle, in the producer string, the last), `:foreign-write` (a section's forms written against another's bytes,
 and the default version's against version 0's of the same section), `:foreign-read` (another section's bytes read against a
 section's forms) and, since L7, `:foreign-order` (in mlir-opt's place, our writer's bytes of `samples/oracle-samples.mlir#3` with
 `%outer`'s use-list reversed: the write check must fail and name the use-list orders) must fail; `:same` must pass; a control that cannot run (its subject not read, its bytes not in the record) is a
-problem too. Rows go to `test/mlir/oracle-bytecode-results.edn` with `--record` (the real oracle's only; the self-test's in
-`.tmp/mlir-oracle/selftest-bytecode/`), and a plain run compares with them as G's judge does. Without a record with bytecode runs
-it exits 3.
+problem too. Since L8, `:stock-reason`: a `:rejected` row whose text writes an op of mlir/test/lib in its custom form says why
+(`; why: `, Homebrew's mlir-opt does not register it), and the summary counts such rows apart with no verdict. Its check is on
+scalable-pack-consumer-fusion.mlir#0. Its control takes IR/invalid.mlir#3's rejection, a parser's error, and must not claim that
+cause. Since L9, `:broken`: a subject judged against its own bytes with switches of the judge's model, the writer, the reader and
+the dialects (`*broken*`), each undoing one of L9's findings. It must fail, and a `:same` check of its subject must pass (13
+controls and 12 checks; the table is in doc/mlir/BYTECODE.md §16). The control and check whose subject expects errors run on the
+user's record alone: the stub writes no bytes for such a case. Rows go to `test/mlir/oracle-bytecode-results.edn` with `--record` (the real oracle's only; the
+self-test's are in `.tmp/mlir-oracle/selftest-bytecode/`). A plain run holds every row to the record, its result and its reason
+(since L9, after the merge of mlir2-1208 9b3c69451 changed every rejected row's reason and the plain run still said ok: before,
+only a `:pass` that no longer passed and a row not recorded were problems). The self-test's step g2 is its control: one row of the
+self-test's record changed, the plain judge must report it. Without a record
+with bytecode runs it exits 3. `--only RE` (L9) judges the cases whose manifest id RE finds, held to their rows of the record
+alone. It refuses `--record`.
 
 **The self-test's bytecode part** (`oracle selftest`, after its run.sh part, before its synthetic part; LABELLED SELF-TEST in
 every line, the record's `kind: selftest`): the manifest's first 200 cases and Arbace's 16 samples (`--full`: all 7,523).
@@ -325,8 +343,13 @@ transform.test.fuse_consumer's and fuse_consumer_using_slice's native properties
 unregistered op's, as no mlir-opt writes them; with or without the use-list orders). Then, under busybox sh: run.sh v2 refuses
 a 23.0.4 stub; one `b5` run sleeping past a 2 s limit is recorded `timeout` and its read-back `skipped`; the resume (three cases'
 version-0 runs removed, run.sh again: the same `SHA256SUMS` but `env.txt`'s); `--text-only` (20 cases, 40 runs, `runs: g c`);
-ingest; `judge --bytecode --self-test --record` with its 14 controls and checks (11 at L6); and one byte (offset 40) of an unpacked `.bd.out` changed:
-its row must fail (`write: bytes differ at 40`).
+ingest; `judge --bytecode --self-test --record` with its controls and checks (11 at L6, 14 at L7, 16 at L8, 41 at L9, the two
+whose subject expects errors skipped); and one byte (offset 40) of an unpacked `.bd.out` changed: its row must fail (`write: bytes
+differ at 40`). Since L9 a last step runs the real record's path when the pinned record is unpacked (`.tmp/mlir-oracle/results`,
+`env.txt`'s `kind: oracle`): `oracle judge --bytecode --only '^samples/'`, not `--self-test`, so the pin's check, the work
+directory, the rows and the judgment against `test/mlir/oracle-bytecode-results.edn` all run. It must print `oracle judge
+--bytecode: ok`. Without the record it says so and goes on. (Before the coordinator's fix, line 37's `[ -n "$self" ] && ...`
+ended that path under `set -e`.)
 
 **Measured** (2026-12-08, L7: the worktree m2-l at f8b5de6b5 with the stub's custom-form rule, mlir2-1208 89a108b3f merged; the
 self-test on HOST's arm64, every process under `GOMEMLIMIT=2500MiB`; SELF-TEST figures, Arbace's own text and bytes in mlir-opt's
@@ -353,6 +376,36 @@ among them); the 2,033 rejected are the 2,022 cases that expect errors, the 10 t
 `IR/invalid-locations.mlir#14`, whose undefined location alias our writer refuses when it locates the forms. The bundle v2's
 results from the user's machine should be of the same order: about 10 MB packed, 500 MB unpacked while run.sh runs.
 
-**What is left (bytecode).** The user's run of the bundle v2 (or v1, the main session's choice), then `ingest`, `judge --bytecode
---record`, and the classes of what the record shows (23.1.7's own differences by the 23.1.5 -> 23.1.7 diff of mlir/lib/Bytecode;
-the use-list orders of a text input are modelled since L7, 633-L16: a row naming them is the model's to fix).
+**The user's record, judged** (L9, 2026-12-08, recorded again 2026-12-09 on mlir2-1208 60981d63b merged, held byte for byte on
+3280daa76 merged, recorded again on b255e4f84 merged with P6's patch; doc/mlir/BYTECODE.md §16). The record is Homebrew's mlir-opt 23.1.7 on Darwin arm64, the bundle v2, 7,523 cases, pinned at a734cb112 (test/mlir/oracle-pin.edn; the pack `mlir-oracle-results-llvm-23.1.7` on
+oracle-packs, 633-G1). `oracle judge --bytecode --record` wrote `test/mlir/oracle-bytecode-results.edn`, 22,569 rows:
+
+| run | pass | fail (classed) | rejected | not read |
+|---|---|---|---|---|
+| `bc-default` | 5,380 | 4 | 1,653 | 486 |
+| `bc-v5` | 5,380 | 4 | 1,653 | 486 |
+| `bc-v0` | 5,306 | 78 | 1,653 | 486 |
+
+The 86 failing rows by class:
+- `:props-below-v5`: 74.
+- `:distinct-across-textual-entries`: 6 (two cases).
+- `:inherent-attr-of-another-kind`: 3.
+- `:unreadable-by-both`: 3.
+- None unclassed, and none in `:version-23.1.7`.
+
+The first record's `:textual-print` class (30 rows, ten cases: the textual fallback's print of a dialect attribute or type) is
+closed. P5's printer (mlir2-P-print f4e8d4d25, in 60981d63b) fixed three cases, nine rows; the `bc-v0` row of one of them,
+Target/LLVMIR/ptr.mlir#0, still fails as `:props-below-v5`. P6's `asmprinter/standalone-text` (bd3e0b1f0, in b255e4f84), which
+the writer's textual entry prints since L9's last step (P's patch), fixed the other seven cases' 21 rows. With M5 (in 7d8081b9b)
+our reader rejects Dialect/LLVMIR/nvvm-target-invalid.mlir#1 as mlir-opt does: 3 rows from rejected to not read. Six cases that mlir-opt rejects (they
+expect errors) moved from rejected to not read with the merge of mlir2-1208 9b3c69451,
+whose reader now rejects them too: Dialect/LLVMIR/tbaa-invalid.mlir#2 and IR/invalid-file-metadata.mlir #6 to #10. Of the
+rejected rows, 45 (15 cases) write a test op in its custom form, and 51 (17 cases) write an op of VCIX, which the stock
+registry does not load, in a case without --allow-unregistered-dialect. MLIR's own round trip differs on 75 cases at `b0`, with 2 unread;
+on 2 at `b5` and `bd`, with 1 unread. Every control and check holds on the record: 47, the two whose subject expects errors among
+them, the VCIX pair and the textual fallback's two pairs (`:textual-raw`, P6's `:standalone-raw`) among them.
+
+**What is left (bytecode).** The deferred class `:inherent-attr-of-another-kind` is the ops' creation that E1i's
+`arbace.mlir.held-ir` now models (`created-forms`). L10, after L9: the bytecode judge takes held-ir's stages in place of its own
+memoized-maps model (and so the creation's drop), each with its control, and the location rules (the op's name, linalg's built
+regions) move into `asmprinter/add-locs`, P's. A record of a later mlir-opt is judged by the same verbs. A difference the 23.1.5 -> 23.1.7 diff of mlir/ explains goes into `:version-23.1.7`, and only then.
