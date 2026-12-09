@@ -9,7 +9,7 @@
 (in-ns 'go.arbace.jrt)
 
 (go/file "classloader.go"
-  :imports [[sort "sort"] [strings "strings"] [sync "sync"]])
+  :imports [[reflect "reflect"] [sort "sort"] [strconv "strconv"] [strings "strings"] [sync "sync"]])
 
 (go/type ClassLoader_I
   "ClassLoader_I is java.lang.ClassLoader's class interface.\n"
@@ -40,7 +40,8 @@ whose overrides loadClass calls; java-bytecode-1122, defineclass.ae).\n"
   (struct Object ^ClassLoader_I parent ^{:tag (* String)} name ^bool parallel ^ClassLoader_I self
           ^{:tag (map string (* Class)) :doc "the classes it defined from bytes, by binary name (under loaderMu; java-design-1123)\n"} classes
           ^{:tag (map string (* Package)) :doc "the packages its definePackage defined, by name (under packagesMu; definedPackages before java-design-1123)\n"} packages
-          ^{:tag (* Module) :doc "its unnamed module, made when first asked (under unnamedMu; queue 575, module.ae)\n"} unnamed))
+          ^{:tag (* Module) :doc "its unnamed module, made when first asked (under unnamedMu; queue 575, module.ae)\n"} unnamed
+          ^{:tag sync/Map :doc "getClassLoadingLock's lock objects by class name, for a parallel capable loader (JB5)\n"} locks))
 
 (go/var ClassLoader_class
   (Define (addr (lit ClassInfo :Name "java.lang.ClassLoader" :Kind KindClass
@@ -57,6 +58,70 @@ whose overrides loadClass calls; java-bytecode-1122, defineclass.ae).\n"
   (set! (.-self t) this)
   (set! (.-parent t) parent)
   (set! (.-parallel t) (parallelRegistered (.GetClass__Class this))))
+(go/method Ctor_String_ClassLoader
+  "Ctor_String_ClassLoader is ClassLoader(String name, ClassLoader parent) (protected; JB5): the name, null or not
+empty (IllegalArgumentException(\"name must be non-empty or null\"), jdk26u's checkCreateClassLoader), and the parent.\n"
+  [^{:tag (* ClassLoader)} t ^ClassLoader_I this ^{:tag (* String)} name ^ClassLoader_I parent]
+  (when (and (!= name nil) (== (len (.-value name)) 0))
+    (panic (IllegalArgumentException_New_String (Str "name must be non-empty or null"))))
+  (set! (.-self t) this)
+  (set! (.-name t) name)
+  (set! (.-parent t) parent)
+  (set! (.-parallel t) (parallelRegistered (.GetClass__Class this))))
+
+;; JB5: ClassLoader's protected findClass(moduleName, name), findLibrary, getClassLoadingLock and setSigners
+;; (jdk26u's bodies), Class.getSigners
+
+(go/method FindClass_String_String__Class
+  "FindClass_String_String__Class is ClassLoader.findClass(moduleName, name) (protected): for no module the loader
+object's findClass(name) (a subclass's override), null when it throws ClassNotFoundException; null for a module.\n"
+  ^{:tag (* Class)} [^{:tag (* ClassLoader)} t ^{:tag (* String)} moduleName ^{:tag (* String)} name]
+  (when (!= moduleName nil)
+    (return nil))
+  (findClassQuietly (.loader t) name))
+
+(go/func findClassQuietly "findClassQuietly is l.findClass(name), nil for its ClassNotFoundException.\n"
+  ^{:tag (* Class)} [^ClassLoader_I l ^{:tag (* String)} name]
+  (defer ((fn []
+            (let [r (recover)]
+              (when (and (!= r nil) (not (ClassNotFoundException_InstanceOf r)))
+                (panic r))))))
+  (.FindClass_String__Class l name))
+
+(go/method FindLibrary_String__String
+  "FindLibrary_String__String is ClassLoader.findLibrary (protected): null, the JVM's default search path.\n"
+  ^{:tag (* String)} [^{:tag (* ClassLoader)} t ^{:tag (* String)} libname]
+  nil)
+
+(go/method GetClassLoadingLock_String__O
+  "GetClassLoadingLock_String__O is ClassLoader.getClassLoadingLock (protected): the loader object, or for a parallel
+capable loader one new Object per class name (jdk26u's parallelLockMap, whose ConcurrentHashMap throws
+NullPointerException for a null name).\n"
+  ^any [^{:tag (* ClassLoader)} t ^{:tag (* String)} className]
+  (when (not (.-parallel t))
+    (return (.loader t)))
+  (let [(values l _) (.LoadOrStore (addr (.-locks t)) (.String (NN className)) (Object_New))]
+    l))
+
+(go/method SetSigners_Class_O1__V
+  "SetSigners_Class_O1__V is ClassLoader.setSigners (protected final): Class.setSigners, the array kept (not a
+copy) for a class that is no primitive or array class; NullPointerException for a null class.\n"
+  [^{:tag (* ClassLoader)} t ^{:tag (* Class)} c ^{:tag (* RefArray)} signers]
+  (let [k (NN c)]
+    (when (or (.IsPrimitive__Z k) (.IsArray__Z k))
+      (return))
+    (.Store (classCaches (.-info k)) "signers" signers)))
+
+(go/method GetSigners__O1
+  "GetSigners__O1 is Class.getSigners: a copy of the signers ClassLoader.setSigners set, else null.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (let [(values v ok) (.Load (classCaches (.-info c)) "signers")]
+    (when (not ok)
+      (return nil))
+    (let [a (assert (* RefArray) v)]
+      (when (== a nil)
+        (return nil))
+      (return (.Copy a)))))
 
 ;; parallel capable loaders (jdk26u's ClassLoader.ParallelLoaders, registerAsParallelCapable,
 ;; isRegisteredAsParallelCapable; java-design-1122): the registered loader classes, ClassLoader itself and the built-in
@@ -281,6 +346,12 @@ The seal base, a java.net.URL (translated), is held as a value.\n"
                        ^{:tag (* String)} specTitle ^{:tag (* String)} specVersion ^{:tag (* String)} specVendor
                        ^{:tag (* String)} implTitle ^{:tag (* String)} implVersion ^{:tag (* String)} implVendor
                        ^any sealBase]
+  ;; a null URL from translated code is a nil *URL in an any, which is not nil: Package.isSealed would answer true
+  ;; (queue 622: URLClassLoader.definePackage(String, Manifest, URL) of an unsealed package)
+  (when (!= sealBase nil)
+    (let [v (reflect/ValueOf sealBase)]
+      (when (and (== (.Kind v) reflect/Pointer) (.IsNil v))
+        (set! sealBase nil))))
   (let [n (.String (NN name))
         p (addr (lit Package :name name :specTitle specTitle :specVersion specVersion :specVendor specVendor
                      :implTitle implTitle :implVersion implVersion :implVendor implVendor :sealBase sealBase))]
@@ -419,6 +490,38 @@ the loader has no settings (the VM's answer then: false, no -ea).\n"
 (go/method GetImplementationVendor__String ^{:tag (* String)} [^{:tag (* Package)} p] (.-implVendor p))
 (go/method IsSealed__Z "IsSealed__Z is isSealed: whether a seal base was given.\n"
   ^bool [^{:tag (* Package)} p] (!= (.-sealBase p) nil))
+
+(go/func packageVersion
+  "packageVersion is a version string's numbers as Package.isCompatibleWith reads them: split at each . (empty parts
+kept), each Integer.parseInt's (versionParseInt), NumberFormatException for a negative one.\n"
+  ^{:tag (slice int32)} [^string v]
+  (let [^{:tag (slice int32)} ns nil]
+    (range [_ part (strings/Split v ".")]
+      (let [n (versionParseInt part)]
+        (when (< n 0)
+          (panic (NumberFormatException_New_String (Str (+ "For input string: \"" (strconv/Itoa (conv int n)) "\"")))))
+        (set! ns (append ns n))))
+    ns))
+
+(go/method IsCompatibleWith_String__Z
+  "IsCompatibleWith_String__Z is Package.isCompatibleWith (JB5; jdk26u's): NumberFormatException(\"Empty version
+string\") without a specification version; the specification version's numbers against desired's, the missing ones
+0, compatible when not lower.\n"
+  ^bool [^{:tag (* Package)} p ^{:tag (* String)} desired]
+  (when (or (== (.-specVersion p) nil) (== (len (.-value (.-specVersion p))) 0))
+    (panic (NumberFormatException_New_String (Str "Empty version string"))))
+  (let [si (packageVersion (.String (.-specVersion p)))
+        di (packageVersion (.String (NN desired)))
+        n (len si)]
+    (when (> (len di) n)
+      (set! n (len di)))
+    (for [i 0] (< i n) (inc! i)
+      (let [d (conv int32 0) s (conv int32 0)]
+        (when (< i (len di)) (set! d (aget di i)))
+        (when (< i (len si)) (set! s (aget si i)))
+        (when (< s d) (return false))
+        (when (> s d) (return true))))
+    true))
 (go/method HashCode__I "HashCode__I is Package.hashCode: the name's.\n"
   ^int32 [^{:tag (* Package)} p] (.HashCode__I (.-name p)))
 (go/method ToString__String

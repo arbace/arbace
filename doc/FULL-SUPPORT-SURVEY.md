@@ -4104,3 +4104,61 @@ stands: `print` in `bin/java-check`, and the type-argument files deferred until 
 - **The numbers.** Java print went from 2,600 / 616 / 109 to 3,182 / 34 / 109, which is 78.2% to 95.7%. Java's
   completeness went from 72.85% to 77.23%, and from 78.93% to 79.11% without by design. `bin/reap --record` and
   `bin/crops-score --record` were run; `bin/reap` and `bin/crops-score --judge --strict` report 0 problems.
+
+## REAP v4's divergences (2026-12-08; the tag `arbace-reaps-15-crops-v1`)
+
+The milestone's record at the tag: read, eval, AOT and print for fifteen crops (Clojure, Java 26 at jdk26u `baf63fbe`, Go 1.27.1,
+C, C++, Scheme, OCaml, Python, LLVM IR, Rust, Haskell, x86-64, arm64 and RISC-V assembly, WebAssembly), on the host (linux/amd64).
+The rule is v1's to v3's, tightened: none fails, and **no cell holds a non-pass by design, deferred or pending**: every cell is at
+100% completeness. A case a level cannot apply to is n/a, outside the denominator, and every n/a or budget class cites the user's
+decision with its date (D625-2 (a), the user 2026-12-08: `test/crops/crops.edn`'s `:na-rules`, one entry a crop, checked by
+`bin/crops-score --judge --strict`). The round is the fourth (the section's title numbers the rounds, not the crops).
+
+**How the tag stands** (the user, 2026-12-07): no re-seed (the seed stays `c8aea390`, 2026-11-30) and no clean run; one essential
+gate on the tagged commit. `bin/reap` judges the matrix from the checks' recorded results (`test/reap/cells.edn`,
+`test/reap/main.ae`, the record `test/reap/matrix.edn`); `bin/crops-score --judge --strict` holds every crop at 100 completeness,
+100 maturity and 100 independence (`test/crops/scores.edn`). Counts are cases, each in its check's unit, summed over the cell's
+checks; "+" marks a check that records only its non-passes.
+
+Every cell is at 100.0% completeness, and at 100.0% without by design too (no cell holds a by-design case). Passing cases per cell (`bin/reap` of 2026-12-08 on the line, `3aa1334c2`; by design, deferred and pending 0 in every cell; n/a and over budget outside the denominator):
+
+| crop | read | eval | AOT | print |
+|---|---|---|---|---|
+| Clojure | 909 | 21,124 (5 n/a) | 834 (4 n/a) | 1,031+ |
+| Java | 7,846 | 3,258 (68 n/a) | 3,274 (52 n/a) | 3,326 |
+| Go | 12,295 (67 n/a) | 1,818 (20 n/a) | 1,697 (141 n/a) | 2,593+ (129 n/a) |
+| C | 5,475 (8 n/a) | 2,355 (4 n/a) | 2,358 (1 n/a) | 4,854 (2 n/a) |
+| C++ | 6,266 (265 n/a) | 81 (1 n/a) | 81 (1 n/a) | 3,890+ |
+| Scheme | 1,371 | 2,837 (5 n/a) | 2,515 (3 n/a) | 1,364 |
+| OCaml | 3,162 | 607 (69 n/a) | 607 (69 n/a) | 3,082 |
+| Python | 3,736 | 43,882 (4,408 n/a) | 151 | 2,796 (4 n/a) |
+| LLVM | 4,049 | 562 | 562 | 556 |
+| Rust | 33,346 | 6 | 6 | 33,346 |
+| Haskell | 2,690 | 952 (18 n/a) | 139 | 1,345 |
+| x86-64 asm | 25,255 | 138 | 108 | 195,791 (723 n/a) |
+| arm64 asm | 6,656 | 1,734 (5 n/a) | 3,173 | 12,671 |
+| riscv64 asm | 18,626 (4 n/a) | 1,296 (5 n/a) | 29,601 (806 n/a) | 21,845 (2 n/a) |
+| WebAssembly | 8,294 | 63,059 (61 n/a, 3 over budget) | 63,062 (61 n/a) | 2,937 |
+
+**The n/a and budget rulings**, each crop's in `test/crops/crops.edn`:
+- every crop: D625-2 (a) (the user, 2026-12-08), the classes' wording checked against pending work, a real gap never n/a;
+- Rust: RFP53 (a) (2026-11-10); Haskell: HF10-P29 (a) (2026-11-11); OCaml: OC222 (a) (2026-11-10, ocamltest's skips); C++: CP333 (b)
+  (2026-11-09), CP356 (a), CP401 (a) on RFP53 (a)'s rule; Java: JOP13 (a) on RFP53 (a)'s rule, and D629-1 (a) (2026-12-08: t05787
+  ToolProviderTest's services at run time, outside GH4 (ii)'s closed registry);
+- RISC-V assembly: RVS103 (a)-RVS106 (a) (2026-12-07: dynamic linking, Mach-O, lld's RV32 runs, the programs whose own build line
+  excludes linux/riscv64); arm64 assembly: RVS104 (a) (2026-12-07);
+- Scheme: D629-2 (a) (2026-12-08, `:suite-ill-formed`); WebAssembly: D629-3 (a) (2026-12-08, `:go-action`) and D625-3 (a) (its
+  `:go-speed` by a list of measured programs: the 3 over budget, outside completeness's denominator);
+- the measure's own rule: RVS110 (a) (2026-12-07), n/a and budget outside the denominator.
+
+**Caveats.**
+- **Rust's eval and AOT cells count six samples** (intrinsics, unwind, panics, vectors, threads, std), each run four ways (eval and
+  AOT, with the pinned std and with the own std). Independence reached 100 on 2026-12-08: every sample's C1-C7 rows own (the front's
+  facts native, N 0; core's bodies from no pack; std's IR built by Arbace). The pinned-std rows keep rustc's std IR by design: they
+  are the reference the own rows are held to.
+- **Java's AOT cell** counts the compiled level's tests; 622's two new tests (t05627 BadControlsTest, t08762 JB5Own) were recorded
+  compiled on the tag's gate build (`be3d7933`) before the gate.
+- **Not in the matrix:** MLIR (its row lands after the tag, queue 633, the sixteenth), the JVM class files crop (JV0-JV3 built, no
+  row yet), JavaScript (surveyed). The Ghidra demo's results are its own repo's.
+- **The heavy checks' records** were recorded by hand (`--record`) at the commits their journal entries name; the essential gate
+  judges them, the full tier was not rerun for the tag (no clean run).

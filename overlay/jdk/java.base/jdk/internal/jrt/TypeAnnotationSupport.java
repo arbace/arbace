@@ -7,7 +7,7 @@
  * (getAnnotatedSuperclass, getAnnotatedInterfaces), java/lang/reflect/Executable.java (getAnnotatedReturnType0,
  * getAnnotatedReceiverType, parameterize, getAnnotatedParameterTypes, getAllGenericParameterTypes,
  * getAnnotatedExceptionTypes), Method.java and Constructor.java (getAnnotatedReturnType, Constructor's
- * getAnnotatedReceiverType) and Field.java (getAnnotatedType): Copyright (c) 1994, 2025, Oracle and/or its affiliates,
+ * getAnnotatedReceiverType), Field.java (getAnnotatedType) and RecordComponent.java (getAnnotatedType, queue 622): Copyright (c) 1994, 2025, Oracle and/or its affiliates,
  * under the GNU General Public License version 2 with the Classpath Exception (LICENSE.md). Their receiver is a
  * parameter here; the bytes and the pool are jdk.internal.jrt.TypeAnnotationData's (the closed world's records). The
  * closed world records no MethodParameters (javac's -parameters: JCS273's Parameter), so getAllGenericParameterTypes
@@ -164,6 +164,16 @@ public final class TypeAnnotationSupport {
                                                        f,
                                                        f.getDeclaringClass(),
                                                        f.getGenericType(),
+                                                       TypeAnnotation.TypeAnnotationTarget.FIELD);
+    }
+
+    /** RecordComponent.getAnnotatedType (queue 622, JB5): its type annotations TypeAnnotationData's. */
+    public static AnnotatedType annotatedType(java.lang.reflect.RecordComponent rc) {
+        return TypeAnnotationParser.buildAnnotatedType(TypeAnnotationData.rawRecordComponentTypeAnnotations(rc),
+                                                       TypeAnnotationData.constantPool(rc.getDeclaringRecord()),
+                                                       rc,
+                                                       rc.getDeclaringRecord(),
+                                                       rc.getGenericType(),
                                                        TypeAnnotation.TypeAnnotationTarget.FIELD);
     }
 }

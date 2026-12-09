@@ -338,7 +338,9 @@
                             (let [[_ base & fs] m
                                   [bs _] (split-type base "" nil)]
                               (str bs " " (str/join ", " (map (fn [f] (let [mm (meta f) [_ d] (split-type (:tag mm) (name f) bs)] d)) fs)) ";"))
-                            (and (seq? m) ('#{struct union enum} (first m)))
+                            ;; an anonymous member, also a qualified one (`const struct { ... };`, the kernel's struct vm_fault:
+                            ;; kernel-demo K1; it was printed as a member named by its member list)
+                            (and (seq? m) ('#{struct union enum} (first (loop [t m] (if (and (seq? t) (quals (first t))) (recur (second t)) t)))))
                             (let [mm (meta m)] (str (join-sp (decl-head (:c/spec mm)) (type-name (vary-meta m dissoc :c/spec :c/after-attrs)) (type-attrs-str (:c/spec mm)) (attrs-str (:c/after-attrs mm))) ";"))
                             :else
                             (let [mm (meta m)
@@ -572,6 +574,32 @@
 (defn- decl-tail ^String [m]
   (join-sp (:c/asm-label m) (attrs-str (:c/after-attrs m))))
 
+(defn asm-str
+  "An asm statement's text, without its `;` (SPEC §7.9, kernel-demo K1): `__asm__ __volatile__ __inline__ goto (\"template\" :
+  outputs : inputs : clobbers : labels)`, the sections up to the last the form holds, each operand `[name] \"constraint\" (expr)`;
+  the spellings GNU's, a keyword in every mode."
+  ^String [f]
+  (let [m (meta f)
+        [_ tmpl & kvs] f
+        kv (apply hash-map kvs)
+        ks (take-while #(contains? kv %) [:outputs :inputs :clobbers :goto])
+        _ (when (not= (count ks) (count kv)) (fail "asm sections" f))
+        op (fn [o]
+             (let [om (meta o)
+                   [nm c e] (if (vector? (first o)) o (cons nil o))
+                   i (if nm 1 0)]
+               (str (when nm (str "[" (first nm) "] ")) (expr-str c 16 om i) " (" (expr-str e 16 om (inc i)) ")")))
+        sec (fn [k]
+              (let [v (get kv k) vm (meta v)]
+                (str/join ", " (case k
+                                 (:outputs :inputs) (map op v)
+                                 :clobbers (map-indexed (fn [i c] (expr-str c 16 vm i)) v)
+                                 :goto (map name v)))))]
+    (str "__asm__" (when (:volatile m) " __volatile__") (when (:inline m) " __inline__") (when (:goto m) " goto")
+         " (" (expr-str tmpl 16 m 1)
+         (apply str (map (fn [k] (let [t (sec k)] (if (= "" t) " :" (str " : " t)))) ks))
+         ")")))
+
 (defn static-assert-str ^String [f]
   (let [[_ e msg] f m (meta f)]
     (str "_Static_assert(" (expr-str e 15 m 1) (when (some? msg) (str ", " (expr-str msg 15 m 2))) ");")))
@@ -584,7 +612,10 @@
       c/var (let [x (second f)
                   [s d] (declarator-str x base)
                   xm (meta x)
-                  s (if (:c/auto-type xm) "__auto_type" s)
+                  ;; kernel-demo K1: gcc's __auto_type with its declaration's words and qualifiers (`static const __auto_type x`)
+                  s (if (:c/auto-type xm)
+                      (join-sp (decl-head xm) (str/join " " (map #(if (= 'atomic %) "_Atomic" (name %)) (:c/auto-quals xm))) "__auto_type")
+                      s)
                   init (when (= 3 (count f)) (str " = " (expr-str (nth f 2) 15 m 2)))]
               [s (str (join-sp d (decl-tail xm)) init)])
       c/declare (let [[_ x ps] f]
@@ -615,7 +646,11 @@
       :else
       (case (first f)
         (c/var c/declare c/typedef) (let [[s d] (var-str f nil)] (str (join-sp s d) (end-attrs m) ";"))
-        (c/struct c/union c/enum) (str (join-sp (decl-head m) (type-name (with-meta (cons (symbol (name (first f))) (rest f)) m))) (end-attrs m) ";")
+        (c/struct c/union c/enum) (str (join-sp (decl-head m) (type-name (with-meta (cons (symbol (name (first f))) (rest f)) m))
+                                                 ;; kernel-demo K1: a tag's definition with attributes after its `}` that the declaration
+                                                 ;; holds (an enum's: `enum e { A } __attribute__((__packed__));`, :c/type-attrs)
+                                                 (type-attrs-str m))
+                                        (end-attrs m) ";")
         c/declare-specs (str (join-sp (decl-head (assoc m :typedef (:c/typedef m))) (implicit (let [qs (leading-quals (second f) (:c/atomic-qual m))
                                                                                                 ws (words-spec (:c/bad-specs m) (nth (iterate second (second f)) (count qs)))]
                                                                                             (if ws (join-sp (str/join " " (map #(if (= 'atomic %) "_Atomic" (name %)) qs)) ws) (type-name (second f)))) m) (type-attrs-str m)) (end-attrs m) ";")
@@ -625,7 +660,7 @@
                       head (join-sp (decl-head (merge (meta (second (first fs))) (when (= (first (first fs)) 'c/typedef) {:typedef true}))) bs)]
                   (str head " " (str/join ", " (map second parts)) (end-attrs m) ";"))
         c/static-assert (static-assert-str f)
-        c/asm (str (or (:c/asm-text (meta f)) (second f)) ";")
+        c/asm (str (asm-str f) ";")
         c/attr-decl (str (attrs-str (vec (rest f))) ";")
         c/local-labels (str "__label__ " (str/join ", " (map name (rest f))) ";")
         c/defn ((resolve 'arbace.repr.c.print/defn-str) f)
@@ -769,7 +804,7 @@
           continue (line b (if (seq args) (str "continue " (name (first args)) ";") "continue;"))
           return (line b (if (seq args) (str "return " (expr-str (first args) 16 m 1) ";") "return;"))
           c/expr (line b (str (expr-str (first args) 16 m 1) ";"))
-          c/asm (line b (str (or (:c/asm-text (meta s)) (first args)) ";"))
+          c/asm (line b (str (asm-str s) ";"))
           c/attr-decl (line b (decl-str s))
           (if (decl-heads h)
             (if (= h 'c/defn)

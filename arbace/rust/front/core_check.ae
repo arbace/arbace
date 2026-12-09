@@ -2036,6 +2036,40 @@
   (let [t (if (map? f) (:text f) (slurp f)) body (subs t (inc (str/index-of t "\n")))]
     (if (str/starts-with? body "\n") (subs body 1) body)))
 
+(defn strip-reader-meta
+  "queue 600l (slice 33): X with the reader's :line and :column taken out of every metadata map within it (and the map dropped
+  when nothing else is left). The front end's quoted literals, build.ae's '(lt) '(zst) '(deref) '(dyn) '(fnptr) '(tuple)
+  '(terminate ..) and passes.ae's '(continue) '(unreachable) '(terminate \"cleanup\") '(other \"adt\") '(zst), hold the position
+  of their own source text, which the exports printed as `^{:line N, :column M}` before the form: 69,454 of them in slice 32's,
+  in most bodies, all at those literals; any edit above one moved nearly every exported body. No body form has a real :line or
+  :column (a body's places are :call-span, :call-loc and :assert-span) and nothing reads them, so the writers take them out
+  whatever the literal. What holds none is returned itself (a map's entries keep their order, a body without one its identity)"
+  [x]
+  (let [same? (fn [xs ys] (every? true? (map identical? xs ys)))
+        y (cond (seq? x) (let [ys (doall (map strip-reader-meta x))] (if (same? x ys) x (apply list ys)))
+                ;; (a map entry, held in a seq or a vector of entries (`(seq m)`, `(vec m)`, `(sort-by key m)`), is a vector:
+                ;; changed, it comes back a vector, printed alike; review batch H, finding 4)
+                (vector? x) (let [ys (mapv strip-reader-meta x)] (if (same? x ys) x ys))
+                (map? x) (reduce-kv (fn [acc k v]
+                                      (let [k2 (strip-reader-meta k) v2 (strip-reader-meta v)]
+                                        (cond (and (identical? k k2) (identical? v v2)) acc
+                                              (identical? k k2) (assoc acc k v2)
+                                              :else (assoc (dissoc acc k) k2 v2))))
+                                    x x)
+                (set? x) (let [ys (doall (map strip-reader-meta x))] (if (same? x ys) x (into (empty x) ys)))
+                :else x)
+        m (meta x)]
+    (if m
+      (let [m2 (strip-reader-meta (dissoc m :line :column))]
+        (if (and (identical? y x) (identical? m2 m)) x (with-meta y (not-empty m2))))
+      y)))
+
+(defn export-line
+  "queue 600l (slice 33): an export's line for entry E, `(core/body E)` printed with its metadata (the :tc types, :scope,
+  :call-loc, :two-phase ..) less the reader's positions (strip-reader-meta), without the newline"
+  ^String [e]
+  (binding [*print-meta* true] (pr-str (list 'core/body (strip-reader-meta e)))))
+
 (defn -main [lib-dir & args]
   ;; queue 462: core-export --rsi-outside's bodies (CORE_EXPORT_KEYS: no oracle, each judged against rsi's record at the
   ;; instance) are built as rsi's std build builds core, without debug assertions; 479-2 (a): core-export --rsi's too
@@ -2329,7 +2363,7 @@
                                                (:fns e))]
                                  (cond-> e (seq fs) (assoc :fns fs) (seq is) (assoc :impls is) (seq ts) (assoc :traits ts)))))
                 all (concat (remove #(new-keys (:key %)) old) (map with-facts @exported))]
-            (spit ef (binding [*print-meta* true] (with-out-str (doseq [e all] (prn (list 'core/body e)))))))
+            (spit ef (with-out-str (doseq [e all] (println (export-line e))))))
           (println "core-check: exported" (count @exported) "bodies," (count (filter :equal @exported)) "equal to rustc's built MIR, to" ef))
         (spit native-file (pr-str @native-all))
         (println "core-check: native interface" (count (:fns @native-all)) "functions," (count (:adts @native-all)) "ADTs")

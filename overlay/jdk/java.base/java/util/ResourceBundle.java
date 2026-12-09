@@ -5,7 +5,10 @@
  * (createCandidateList, getDefaultList), fallback locale and bundle names, and the default
  * Control's newBundle0 for its two formats (the java.properties format's resource name,
  * toResourceName0's refusal of a name with "://", and the bundle read from the resource's stream
- * by PropertyResourceBundle) are transcribed from openjdk/jdk26u at baf63fb,
+ * by PropertyResourceBundle), and since queue 622 (JB5) getBundle's loading with a Control
+ * (getBundleImpl, findBundle, loadBundle, checkList, throwMissingResourceException, CacheKey's
+ * setCause), clearCache, Control's newBundle, newBundle0, needsReload and toResourceName0, and
+ * Bundles.toOtherBundleName (sun/util/resources/Bundles.java) are transcribed from openjdk/jdk26u at baf63fb,
  * src/java.base/share/classes/java/util/ResourceBundle.java, Copyright (c) Oracle and/or its
  * affiliates, under the GNU General Public License version 2 with the Classpath Exception
  * (LICENSE.md); the rest is Arbace's own.
@@ -25,11 +28,14 @@ package java.util;
  * path (its embedded resources, then ARBACE_PATH: Class.getResourceAsStream's absolute name, as
  * the JDK's newBundle asks the caller's loader for the resource) read by PropertyResourceBundle
  * (Xerces' messages, a library's or a program's own bundles); by the candidate and fallback
- * locales as the JDK's getBundle searches them, and chain them; their getLocale and
- * getBaseBundleName stay null. Not here: the cache, the other getBundle overloads and Control's
- * loading API (newBundle, needsReload: there are no class loaders or modules to load bundles
- * from; the legacy ISO language codes' other bundle names, Bundles.toOtherBundleName), and
- * clearCache.
+ * locales as the JDK's getBundle searches them, and chain them, each with its locale and base
+ * name (getLocale, getBaseBundleName). The getBundle overloads with a Control load through it as
+ * the JDK's (its formats, candidate and fallback locales, newBundle, time to live), from the
+ * loader (the caller's: the application loader, there being no modules); Control's newBundle and
+ * needsReload are the JDK's, from the loader's classes and resources (the module checks of a
+ * named module's bundle class left out: the Go build's classes are of no named module). There is
+ * no cache: every getBundle loads its bundles anew (the JDK's returns the cached instance until it
+ * expires), so clearCache has none to remove. Not here: the module overloads (JB3).
  */
 public abstract class ResourceBundle {
     /** The parent bundle, consulted by getObject when this bundle has no value for a key. */
@@ -37,13 +43,19 @@ public abstract class ResourceBundle {
 
     private volatile Set<String> handleKeys;
 
+    /** The locale of the bundle as getBundle loaded it, or null. */
+    private volatile Locale locale = null;
+
+    /** The base name of the bundle as getBundle loaded it, or null. */
+    private volatile String name;
+
     /** Sole constructor. */
     public ResourceBundle() {
     }
 
-    /** The base name of the bundle: null, as for a bundle not loaded by getBundle. */
+    /** The base name of the bundle: getBundle's, null for a bundle it did not load. */
     public String getBaseBundleName() {
-        return null;
+        return name;
     }
 
     public final String getString(String key) {
@@ -71,9 +83,9 @@ public abstract class ResourceBundle {
         return obj;
     }
 
-    /** The locale of the bundle: null, as for a bundle not loaded by getBundle. */
+    /** The locale of the bundle: the candidate locale getBundle loaded it for, null for a bundle it did not load. */
     public Locale getLocale() {
-        return null;
+        return locale;
     }
 
     protected void setParent(ResourceBundle parent) {
@@ -115,6 +127,8 @@ public abstract class ResourceBundle {
                 if (b == null) {
                     continue;
                 }
+                b.name = baseName;
+                b.locale = l;
                 if (bundle == null) {
                     bundle = b;
                     found = l;
@@ -140,6 +154,197 @@ public abstract class ResourceBundle {
                                                baseName + "_" + locale, "");
         }
         return baseBundle;
+    }
+
+    /** The bundle of baseName for the default locale, loaded through control (the caller's loader). */
+    public static final ResourceBundle getBundle(String baseName, Control control) {
+        return getBundleImpl(baseName, Locale.getDefault(), ClassLoader.getSystemClassLoader(), control);
+    }
+
+    /** The bundle of baseName for targetLocale, loaded through control (the caller's loader). */
+    public static final ResourceBundle getBundle(String baseName, Locale targetLocale, Control control) {
+        return getBundleImpl(baseName, targetLocale, ClassLoader.getSystemClassLoader(), control);
+    }
+
+    /** The bundle of baseName for targetLocale, loaded through control from loader. */
+    public static ResourceBundle getBundle(String baseName, Locale targetLocale,
+                                           ClassLoader loader, Control control) {
+        if (loader == null || control == null) {
+            throw new NullPointerException();
+        }
+        return getBundleImpl(baseName, targetLocale, loader, control);
+    }
+
+    /**
+     * jdk26u's getBundleImpl without its cache: for the target locale, then each fallback locale,
+     * the candidate locales' bundles (findBundle), the first found the result unless it is the
+     * base bundle of another locale, kept until no fallback finds more.
+     */
+    private static ResourceBundle getBundleImpl(String baseName, Locale locale,
+                                                ClassLoader loader, Control control) {
+        if (locale == null || control == null) {
+            throw new NullPointerException();
+        }
+        Objects.requireNonNull(baseName);
+        Throwable[] cause = new Throwable[1];
+        ResourceBundle bundle = null;
+
+        boolean isKnownControl = (control == Control.INSTANCE) ||
+                                   (control instanceof SingleFormatControl);
+        List<String> formats = control.getFormats(baseName);
+        if (!isKnownControl && !checkList(formats)) {
+            throw new IllegalArgumentException("Invalid Control: getFormats");
+        }
+
+        ResourceBundle baseBundle = null;
+        for (Locale targetLocale = locale;
+             targetLocale != null;
+             targetLocale = control.getFallbackLocale(baseName, targetLocale)) {
+            List<Locale> candidateLocales = control.getCandidateLocales(baseName, targetLocale);
+            if (!isKnownControl && !checkList(candidateLocales)) {
+                throw new IllegalArgumentException("Invalid Control: getCandidateLocales");
+            }
+
+            bundle = findBundle(baseName, loader, candidateLocales, formats, 0, control, baseBundle, cause);
+
+            // If the loaded bundle is the base bundle and exactly for the
+            // requested locale or the only candidate locale, then take the
+            // bundle as the resulting one. If the loaded bundle is the base
+            // bundle, it's put on hold until we finish processing all
+            // fallback locales.
+            if (bundle != null) {
+                boolean isBaseBundle = Locale.ROOT.equals(bundle.locale);
+                if (!isBaseBundle || bundle.locale.equals(locale)
+                    || (candidateLocales.size() == 1
+                        && bundle.locale.equals(candidateLocales.get(0)))) {
+                    break;
+                }
+
+                // If the base bundle has been loaded, keep the reference in
+                // baseBundle so that we can avoid any redundant loading in case
+                // the control specify not to cache bundles.
+                if (isBaseBundle && baseBundle == null) {
+                    baseBundle = bundle;
+                }
+            }
+        }
+
+        if (bundle == null) {
+            if (baseBundle == null) {
+                throwMissingResourceException(baseName, locale, cause[0]);
+            }
+            bundle = baseBundle;
+        }
+        return bundle;
+    }
+
+    /**
+     * Checks if the given {@code List} is not null, not empty,
+     * not having null in its elements.
+     */
+    private static boolean checkList(List<?> a) {
+        boolean valid = (a != null && !a.isEmpty());
+        if (valid) {
+            int size = a.size();
+            for (int i = 0; valid && i < size; i++) {
+                valid = (a.get(i) != null);
+            }
+        }
+        return valid;
+    }
+
+    /**
+     * jdk26u's findBundle without its cache: the bundle of candidate index, its parent the bundle of
+     * the candidates after it; the control's time to live asked of each, as the JDK's cache asks it
+     * (an invalid one IllegalArgumentException).
+     */
+    private static ResourceBundle findBundle(String baseName, ClassLoader loader,
+                                             List<Locale> candidateLocales,
+                                             List<String> formats,
+                                             int index,
+                                             Control control,
+                                             ResourceBundle baseBundle,
+                                             Throwable[] cause) {
+        Locale targetLocale = candidateLocales.get(index);
+        ResourceBundle parent = null;
+        if (index != candidateLocales.size() - 1) {
+            parent = findBundle(baseName, loader, candidateLocales, formats, index + 1,
+                                control, baseBundle, cause);
+        } else if (baseBundle != null && Locale.ROOT.equals(targetLocale)) {
+            return baseBundle;
+        }
+
+        ResourceBundle bundle = loadBundle(baseName, targetLocale, loader, formats, control, cause);
+        checkTimeToLive(control, baseName, targetLocale);
+        if (bundle != null) {
+            if (bundle.parent == null) {
+                bundle.setParent(parent);
+            }
+            bundle.locale = targetLocale;
+            return bundle;
+        }
+        return parent;
+    }
+
+    /** The bundle of the first format control.newBundle finds, or null; an exception it throws kept as the cause. */
+    private static ResourceBundle loadBundle(String baseName, Locale targetLocale, ClassLoader loader,
+                                             List<String> formats, Control control, Throwable[] cause) {
+        ResourceBundle bundle = null;
+        for (String format : formats) {
+            try {
+                // ResourceBundle.Control.newBundle may be overridden
+                bundle = control.newBundle(baseName, targetLocale, format, loader, false);
+            } catch (LinkageError | Exception error) {
+                // CacheKey.setCause: the first, unless a ClassNotFoundException
+                if (cause[0] == null || cause[0] instanceof ClassNotFoundException) {
+                    cause[0] = error;
+                }
+            }
+            if (bundle != null) {
+                bundle.name = baseName;
+                bundle.locale = targetLocale;
+                break;
+            }
+        }
+        return bundle;
+    }
+
+    /** setExpirationTime's check of the control's time to live (the cache's, which is not here). */
+    private static void checkTimeToLive(Control control, String baseName, Locale locale) {
+        long ttl = control.getTimeToLive(baseName, locale);
+        if (ttl < Control.TTL_NO_EXPIRATION_CONTROL) {
+            throw new IllegalArgumentException("Invalid Control: TTL=" + ttl);
+        }
+    }
+
+    private static void throwMissingResourceException(String baseName,
+                                                      Locale locale,
+                                                      Throwable cause) {
+        // If the cause is a MissingResourceException, avoid creating
+        // a long chain. (6355009)
+        if (cause instanceof MissingResourceException) {
+            cause = null;
+        }
+        throw new MissingResourceException("Can't find bundle for base name "
+                                           + baseName + ", locale " + locale,
+                                           baseName + "_" + locale, // className
+                                           "",                      // key
+                                           cause);
+    }
+
+    /**
+     * Removes the bundles the caller's module loaded from the cache: the Go build's getBundle
+     * caches none, so there is none to remove.
+     */
+    public static final void clearCache() {
+    }
+
+    /**
+     * Removes the bundles loader loaded from the cache: none, as for clearCache().
+     * NullPointerException for a null loader.
+     */
+    public static final void clearCache(ClassLoader loader) {
+        Objects.requireNonNull(loader);
     }
 
     /**
@@ -226,8 +431,8 @@ public abstract class ResourceBundle {
     }
 
     /**
-     * ResourceBundle.Control: the formats, the candidate locales, the fallback locale and the
-     * bundle names, as the JDK's; no loading (newBundle and needsReload are not here).
+     * ResourceBundle.Control: the formats, the candidate locales, the fallback locale, the
+     * bundle names and the loading (newBundle, needsReload), as the JDK's.
      */
     public static class Control {
         public static final List<String> FORMAT_DEFAULT
@@ -459,6 +664,187 @@ public abstract class ResourceBundle {
             sb.append(bundleName.replace('.', '/')).append('.').append(suffix);
             return sb.toString();
         }
+
+        private String toResourceName0(String bundleName, String suffix) {
+            // application protocol check
+            if (bundleName.contains("://")) {
+                return null;
+            } else {
+                return toResourceName(bundleName, suffix);
+            }
+        }
+
+        /**
+         * A new bundle of baseName and locale in format, from loader, as the JDK's: the bundle
+         * name's class for "java.class" (a ResourceBundle with a public no-argument constructor,
+         * else ClassCastException or InstantiationException, IllegalAccessException), its
+         * properties resource for "java.properties"; then the legacy ISO language's other bundle
+         * name; null when none is found; IllegalArgumentException for another format.
+         */
+        public ResourceBundle newBundle(String baseName, Locale locale, String format,
+                                        ClassLoader loader, boolean reload)
+                    throws IllegalAccessException, InstantiationException, java.io.IOException {
+            /*
+             * Legacy mechanism to locate resource bundle in unnamed module only
+             * that is visible to the given loader and accessible to the given caller.
+             */
+            String bundleName = toBundleName(baseName, locale);
+            var bundle = newBundle0(bundleName, format, loader, reload);
+            if (bundle == null) {
+                // Try loading legacy ISO language's other bundles
+                var otherBundleName = toOtherBundleName(baseName, bundleName, locale);
+                if (!bundleName.equals(otherBundleName)) {
+                    bundle = newBundle0(otherBundleName, format, loader, reload);
+                }
+            }
+
+            return bundle;
+        }
+
+        private ResourceBundle newBundle0(String bundleName, String format,
+                    ClassLoader loader, boolean reload)
+                    throws IllegalAccessException, InstantiationException, java.io.IOException {
+            ResourceBundle bundle = null;
+            if (format.equals("java.class")) {
+                try {
+                    Class<?> c = loader.loadClass(bundleName);
+                    // If the class isn't a ResourceBundle subclass, throw a
+                    // ClassCastException.
+                    if (ResourceBundle.class.isAssignableFrom(c)) {
+                        @SuppressWarnings("unchecked")
+                        Class<ResourceBundle> bundleClass = (Class<ResourceBundle>)c;
+                        try {
+                            java.lang.reflect.Constructor<ResourceBundle> ctor = bundleClass.getDeclaredConstructor();
+                            if (!java.lang.reflect.Modifier.isPublic(ctor.getModifiers())) {
+                                throw new IllegalAccessException("no-arg constructor in " +
+                                    bundleClass.getName() + " is not publicly accessible.");
+                            }
+
+                            // java.base may not be able to read the bundleClass's module.
+                            ctor.setAccessible(true);
+                            bundle = ctor.newInstance((Object[]) null);
+                        } catch (java.lang.reflect.InvocationTargetException e) {
+                            uncheckedThrow(e);
+                        } catch (NoSuchMethodException e) {
+                            throw new InstantiationException("public no-arg constructor " +
+                                    "does not exist in " + bundleClass.getName());
+                        }
+                    } else {
+                        throw new ClassCastException(c.getName()
+                                + " cannot be cast to ResourceBundle");
+                    }
+                } catch (ClassNotFoundException e) {
+                }
+            } else if (format.equals("java.properties")) {
+                final String resourceName = toResourceName0(bundleName, "properties");
+                if (resourceName == null) {
+                    return bundle;
+                }
+
+                java.net.URL url = loader.getResource(resourceName);
+                if (url == null) return null;
+
+                java.net.URLConnection connection = url.openConnection();
+                if (reload) {
+                    // Disable caches to get fresh data for
+                    // reloading.
+                    connection.setUseCaches(false);
+                }
+                java.io.InputStream stream = connection.getInputStream();
+                if (stream != null) {
+                    try {
+                        bundle = new PropertyResourceBundle(stream);
+                    } finally {
+                        stream.close();
+                    }
+                }
+            } else {
+                throw new IllegalArgumentException("unknown format: " + format);
+            }
+            return bundle;
+        }
+
+        /**
+         * Whether bundle, loaded at loadTime, needs reloading, as the JDK's: its resource
+         * (NAME.class or NAME.properties) found by loader modified at or after loadTime (a jar
+         * entry's time, another resource's last modified); false when there is no such resource or
+         * it does not answer. NullPointerException for a null bundle.
+         */
+        public boolean needsReload(String baseName, Locale locale,
+                                   String format, ClassLoader loader,
+                                   ResourceBundle bundle, long loadTime) {
+            if (bundle == null) {
+                throw new NullPointerException();
+            }
+            if (format.equals("java.class") || format.equals("java.properties")) {
+                format = format.substring(5);
+            }
+            boolean result = false;
+            try {
+                String resourceName = toResourceName0(toBundleName(baseName, locale), format);
+                if (resourceName == null) {
+                    return result;
+                }
+                java.net.URL url = loader.getResource(resourceName);
+                if (url != null) {
+                    long lastModified = 0;
+                    java.net.URLConnection connection = url.openConnection();
+                    if (connection != null) {
+                        // disable caches to get the correct data
+                        connection.setUseCaches(false);
+                        if (connection instanceof java.net.JarURLConnection) {
+                            java.util.jar.JarEntry ent = ((java.net.JarURLConnection)connection).getJarEntry();
+                            if (ent != null) {
+                                lastModified = ent.getTime();
+                                if (lastModified == -1) {
+                                    lastModified = 0;
+                                }
+                            }
+                        } else {
+                            lastModified = connection.getLastModified();
+                        }
+                    }
+                    result = lastModified >= loadTime;
+                }
+            } catch (NullPointerException npe) {
+                throw npe;
+            } catch (Exception e) {
+                // ignore other exceptions
+            }
+            return result;
+        }
+
+        /**
+         * Bundles.toOtherBundleName: the other bundle name for languages that have changed
+         * (he/iw, id/in, yi/ji), or the same name for the others.
+         */
+        private static String toOtherBundleName(String baseName, String bundleName, Locale locale) {
+            var simpleName= baseName.substring(baseName.lastIndexOf('.') + 1);
+            var suffix = bundleName.substring(bundleName.lastIndexOf(simpleName) + simpleName.length());
+            var otherSuffix = switch(locale.getLanguage()) {
+                case "he" -> suffix.replaceFirst("^_he(_.*)?$", "_iw$1");
+                case "id" -> suffix.replaceFirst("^_id(_.*)?$", "_in$1");
+                case "yi" -> suffix.replaceFirst("^_yi(_.*)?$", "_ji$1");
+                case "iw" -> suffix.replaceFirst("^_iw(_.*)?$", "_he$1");
+                case "in" -> suffix.replaceFirst("^_in(_.*)?$", "_id$1");
+                case "ji" -> suffix.replaceFirst("^_ji(_.*)?$", "_yi$1");
+                default -> suffix;
+            };
+
+            if (suffix.equals(otherSuffix)) {
+                return bundleName;
+            } else {
+                return bundleName.substring(0, bundleName.lastIndexOf(suffix)) + otherSuffix;
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void uncheckedThrow(Throwable t) throws T {
+        if (t != null)
+            throw (T)t;
+        else
+            throw new Error("Unknown Exception");
     }
 
     private static class SingleFormatControl extends Control {
