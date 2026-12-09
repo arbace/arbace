@@ -2209,7 +2209,12 @@ covers what.
   `SubgraphOp` and `parseSymbolVisibility`, and `mlir/lib/Dialect/IRDL/IR/IRDL.cpp`'s `parseSingleBlockRegion`,
   `parseNamedValueList(WithVariadicity)` and `parseAttributesOp` with their printers; `mlir/test/lit.cfg.py`'s configuration as
   data; all from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), line by line, under the Apache License 2.0
-  with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied.
+  with the LLVM Exceptions (section "LLVM (clang)" below); written by hand; no code is copied. Since queue 633's P6 also
+  `arbace/repr/mlir/rewrite.ae` (`arbace.repr.mlir.rewrite`, print-check's mlir-rewrite): a hand port of
+  `mlir/tools/mlir-rewrite/mlir-rewrite.cpp` (`RewritePad`, `getOpRange`, `simpleRename`, `markRanges`, the options), of
+  `mlir/lib/AsmParser/AsmParserState.cpp`'s operation definitions, of `llvm/lib/Support/RewriteBuffer.cpp`,
+  `llvm/include/llvm/ADT/RewriteBuffer.h` and `llvm/lib/Support/DeltaTree.cpp`'s offsets (`getMappedOffset`, `getDeltaAt`),
+  read from the same tarball, and of `llvm/lib/Support/Regex.cpp`'s `Regex::sub`, under the same license; no code is copied.
 - `arbace/repr/mlir/ops/test_syntax.ae`, `pdl.ae`, `smt.ae`, `wasmssa.ae`, `tosa.ae`, `omp_cli.ae`, `amdgpu.ae`,
   `ml_program.ae`, `sparse_tensor.ae`, `shape.ae`, `async.ae`, `spirv.ae` and `openacc.ae` (`arbace.repr.mlir.ops.test-syntax`,
   `.pdl`, `.smt`, `.wasmssa`, `.tosa`, `.omp-cli`, `.amdgpu`, `.ml-program`, `.sparse-tensor`, `.shape`, `.async`, `.spirv`,
