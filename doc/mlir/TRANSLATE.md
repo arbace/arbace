@@ -1786,6 +1786,23 @@ Those two are in the new deferred class `:split-file-target-spmd`, named for wha
   - `:foreign-split-file`: the host part against openmp-llvm#85's lines.
 - `.tmp/q7/hand.sh` reads `FILE.N.ll` alone, so the new rows were checked by hand as above.
 
+### 633-Q8-1 (a), port 1: the host's loop trip count (2026-12-09T12:40Z)
+
+initTargetRuntimeAttrs' host_eval trip count (OpenMPToLLVMIRTranslation.cpp:8466) calls `calculateCanonicalLoopTripCount`
+without a name, so it gets the header's default `"loop"` (OMPIRBuilder.h:913) and the value is `omp_loop.tripcount`. The port
+passed `""` (`omp_.tripcount`). The new broken rule `:host-trip-count` restores the old name.
+
+- Both target SPMD tests' host parts now pass HOST, checked by hand with the host's FileCheck (lit's `FILECHECK_OPTS`) and
+  llvm-as. Their section and file rows go from fail (the host's FileCheck) to refused (the device's refusals, which the fail had
+  covered). They stay in `:split-file-target-spmd`, whose host half is done.
+- Four outputs changed, by the name alone (each old output with `omp_.tripcount` renamed equals the new one): the two host parts,
+  openmp-teams-clauses-trunc-ext#0 and openmp-nested-task-target-parallel#0 (their rows still pass). The other 712 are byte for
+  byte the same.
+- `--record --judge` exited 0, with 0 unclassed and 158 of 158 controls holding.
+- This port's control waits for the device ports. No section of the level that passes reads the name, and the two subjects are
+  refused on their device parts until then. By hand, `:host-trip-count` stops openmp-target-spmd's host part at
+  `HOST: %[[TRIPCOUNT:.*]] = zext i32 %omp_loop.tripcount to i64`.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
