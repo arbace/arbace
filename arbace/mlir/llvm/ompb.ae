@@ -14,7 +14,9 @@
             [arbace.mlir.llvm :as l]
             [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
             [arbace.mlir.llvm.cfg :as cfg]
-            [arbace.mlir.llvm.debug :as dbg]))
+            [arbace.mlir.llvm.debug :as dbg]
+            [arbace.mlir.llvm.writer :as w]
+            [arbace.filecheck.xxhash :as xxh]))
 
 (set! *warn-on-reflection* true)
 
@@ -45,7 +47,7 @@
 (defn- state [] (:ompb @l/*m*))
 (defn- swap-state! [f & args] (swap! l/*m* (fn [m] (apply update m :ompb f args))))
 
-(declare finalize!)
+(declare finalize! create-offload-entries-and-info-metadata! raise-constant-allocas!)
 
 (defn ensure!
   "ModuleTranslation::getOpenMPBuilder: the builder made once per module (its configuration: no target device, the default
@@ -163,6 +165,26 @@
     (l/emit! {:t (ptr-of as) :name nm :alloca {:t t :align al}
               :form (fn [_] (apply list 'alloca t :align al (when (pos? as) [:addrspace as])))})))
 
+(defn alloca-in!
+  "IRBuilder::CreateAlloca(Ty, AddrSpace): unnamed, in the address space, at the type's preferred alignment."
+  [t as]
+  (let [al (ir/pref-align t)]
+    (l/emit! {:t (ptr-of as) :name nil :alloca {:t t :align al}
+              :form (fn [_] (apply list 'alloca t :align al (when (pos? (long as)) [:addrspace as])))})))
+
+(defn alloc-shared!
+  "createOMPAllocShared(Loc, VarType): __kmpc_alloc_shared of the type's allocation size (IRBuilder::CreateCall), its return
+  aligned as i64 prefers."
+  [t]
+  (let [[callee fty] (runtime-function! "__kmpc_alloc_shared")]
+    (l/call-value! callee fty [(ir/c-int 'i64 (ir/alloc-size t))] {:ret-attrs [(list :align (ir/pref-align 'i64))]})))
+
+(defn free-shared!
+  "createOMPFreeShared(Loc, Addr, VarType): __kmpc_free_shared of the address and the type's allocation size."
+  [p t]
+  (let [[callee fty] (runtime-function! "__kmpc_free_shared")]
+    (l/call-value! callee fty [p (ir/c-int 'i64 (ir/alloc-size t))] {})))
+
 (defn load! "IRBuilder::CreateLoad(Ty, Ptr, Name): the type's ABI alignment." [t p nm]
   (l/emit! {:t t :name nm :form (fn [w] (list 'load t (l/tv w p) :align (ir/abi-align t)))}))
 
@@ -207,16 +229,24 @@
     (swap! l/*m* update :globals conj (merge {:kind :global :as (dl-as :globals-as) :unnamed true :name nm} g))
     (ir/c-global (ptr-of (dl-as :globals-as)) nm)))
 
+(defn- to-target-as
+  "A pointer constant in the default target address space: an addrspacecast of one in another (ConstantExpr::getPointerCast,
+  getPointerBitCastOrAddrSpaceCast)."
+  [c]
+  (let [t (ptr-of (default-target-as))]
+    (if (= (:t c) t) c (ir/fold-cast 'addrspacecast c t))))
+
 (defn srcloc-str!
-  "getOrCreateSrcLocStr(LocStr): the cached constant, else a constant global of the module with that initializer, else
-  IRBuilder::CreateGlobalString's private unnamed_addr constant (align 1); [constant size]."
+  "getOrCreateSrcLocStr(LocStr): the cached constant, else a constant global of the module with that initializer (cast to
+  Int8Ptr), else IRBuilder::CreateGlobalString's private unnamed_addr constant (align 1) in the globals' address space;
+  [constant size]."
   [^String s]
   (ensure!)
   (let [size (utf8-count s)]
     (if-let [c (get-in (state) [:srclocs s])]
       [c size]
       (let [init (string-init s)
-            c (or (some (fn [g] (when (and (:constant g) (= init (:init g))) (ir/c-global (ptr-of (:as g)) (:name g))))
+            c (or (some (fn [g] (when (and (:constant g) (= init (:init g))) (to-target-as (ir/c-global (ptr-of (:as g)) (:name g)))))
                         (:globals @l/*m*))
                   (add-unnamed-global! {:t (:t init) :linkage :private :unnamed-addr :unnamed_addr :constant true
                                         :align (ir/pref-align 'i8) :init init}))]
@@ -267,11 +297,14 @@
     (or (get-in (state) [:idents k])
         (let [st (rt-type [:struct "struct.ident_t"])
               i32 #(ir/c-int 'i32 %)
+              ;; the string's pointer cast to the struct's Int8Ptr (the default target address space) when it is another
+              src (to-target-as src)
               init (ir/c-struct st [(i32 0) (i32 flags) (i32 reserve2) (i32 size) src])
               c (or (last (keep (fn [g] (when (and (= st (:t g)) (= init (:init g))) (ir/c-global (ptr-of (:as g)) (:name g))))
                                 (:globals @l/*m*)))
                     (add-unnamed-global! {:t st :linkage :private :unnamed-addr :unnamed_addr :constant true :align 8 :init init}))
-              c (if (= (:t c) (ptr-of (default-target-as))) c (orefuse "an ident_t global in another address space (an addrspacecast)"))]
+              ;; getPointerBitCastOrAddrSpaceCast(Ident, IdentPtr)
+              c (to-target-as c)]
           (swap-state! assoc-in [:idents k] c)
           c))))
 
@@ -714,7 +747,11 @@
                             (into (conj (subvec fs 0 k) nf) (subvec fs k)))))
           (merge-artificial-entry! nf (:entry oi))
           (when-let [cb (:post-outline oi)] (cb nf x))
-          (when (:fixup-allocas oi) (hoist-non-entry-allocas! nf)))))))
+          (when (:fixup-allocas oi) (hoist-non-entry-allocas! nf))))))
+  ;; ConstantAllocaRaiseCandidates: the device's kernels
+  (doseq [f (:alloca-raise (state))] (raise-constant-allocas! f))
+  (when (or (seq (:offload-entries (state))) (seq (:offload-globals (state))))
+    (create-offload-entries-and-info-metadata!)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; createParallel
@@ -2607,3 +2644,1124 @@
     (add-outline! (assoc oi :post-outline (fn [nf x] (taskloop-post-outline! oi nf x))))
     (cfg/restore-ip! [exit (cfg/first-id exit)])
     (cfg/ip)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Offloading (O5): the target data mapping (MapInfosTy, TargetDataInfo, emitOffloadingArrays, emitOffloadingArraysArgument,
+;; emitIfClause, createTargetData)
+
+(def map-flags
+  "llvm/Frontend/OpenMP/OMPConstants.h's OpenMPOffloadMappingFlags."
+  {:none 0 :to 0x1 :from 0x2 :always 0x4 :delete 0x8 :ptr-and-obj 0x10 :target-param 0x20 :return-param 0x40 :private 0x80
+   :literal 0x100 :implicit 0x200 :close 0x400 :present 0x1000 :ompx-hold 0x2000 :attach 0x4000 :fb-nullify 0x8000
+   :non-contig 0x100000000000 :member-of (bit-shift-left 0xffff 48)})
+
+(defn map-flag ^long [k] (long (or (map-flags k) (fail (str "the map flag " k)))))
+
+(defn member-of-flag
+  "getMemberOfFlag(Position): the position + 1 in MEMBER_OF's 16 bits."
+  ^long [^long position]
+  (bit-shift-left (inc position) 48))
+
+(defn set-correct-member-of
+  "setCorrectMemberOfFlag: the flags with MEMBER_OF set to `member-of`, unless PTR_AND_OBJ without the placeholder 0xFFFF, or
+  ATTACH."
+  ^long [^long flags ^long member-of]
+  (let [mo (map-flag :member-of)]
+    (cond
+      (and (not (zero? (bit-and flags (map-flag :ptr-and-obj)))) (not= mo (bit-and flags mo))) flags
+      (not (zero? (bit-and flags (map-flag :attach)))) flags
+      :else (bit-or (bit-and flags (bit-not mo)) member-of))))
+
+(defn platform-name
+  "createPlatformSpecificName: the parts after the configuration's first separator and between its separators (on a GPU _ and
+  $, else . and .)."
+  [parts]
+  (let [gpu? (get-in @l/*m* [:omp :is-gpu])]
+    (apply str (first (if gpu? ["_"] ["."])) (interpose (if gpu? "$" ".") parts))))
+
+(defn unique-global-name!
+  "A new global's name in the module (GlobalVariable's): the name, else (taken) the name, a dot and the module symbol table's
+  next count."
+  [nm]
+  (unique-function-name! nm))
+
+(defn- add-named-global!
+  "new GlobalVariable(M, ...) named `nm` (renamed when taken), in the data layout's globals address space unless `g` names
+  one (Globals.cpp's constructor): its pointer."
+  [nm g]
+  (let [as (long (get g :as (dl-as :globals-as)))
+        v (l/add-global! (assoc g :name (unique-global-name! nm) :as as))]
+    (ir/c-global (ptr-of as) (:name v))))
+
+(defn- const-gep0?
+  "A pointer CreateConstInBoundsGEP2_32(Ty, P, 0, 0) folds to: a global's (its first element at offset 0)."
+  [p]
+  (= :global (:k p)))
+
+(defn- const-inbounds-gep2-32!
+  "IRBuilder::CreateConstInBoundsGEP2_32(Ty, Ptr, i0, i1): folded to the pointer for a global and the indices 0 and 0, else an
+  inbounds getelementptr with i32 indices."
+  [t p i0 i1]
+  (if (and (const-gep0? p) (zero? (long i0)) (zero? (long i1)))
+    p
+    (if (const-gep0? p)
+      (orefuse "a constant getelementptr of an offloading array at a non-zero index")
+      (inbounds-gep2! t p i0 i1 nil))))
+
+(defn create-offload-maptypes!
+  "createOffloadMaptypes: a private unnamed_addr constant [N x i64] of the flags."
+  [flags nm]
+  (let [t (list 'array (count flags) 'i64)]
+    (add-named-global! nm {:t t :linkage :private :unnamed-addr :unnamed_addr :constant true
+                           :init (ir/c-array t (map #(ir/c-int 'i64 %) flags))})))
+
+(defn create-offload-mapnames!
+  "createOffloadMapnames: a private constant [N x ptr] of the names' strings."
+  [names nm]
+  (let [t (list 'array (count names) 'ptr)]
+    (add-named-global! nm {:t t :linkage :private :constant true :init (ir/c-array t names)})))
+
+(defn mapping-information!
+  "LLVM::createMappingInformation (OpenMPCommon.cpp): the source location string of a map's location for the offload map
+  (createSourceLocStrFromLocation's forOffloadMap: a NameLoc's name, else unknown; ;NAME;FILE;LINE;COLUMN;;)."
+  [loc]
+  (let [[nm loc] (if (and (seq? loc) (= 'name-loc (first loc))) [(second loc) (nth loc 2)] ["unknown" loc])]
+    (if (and (seq? loc) (= 'file-loc (first loc)))
+      (let [[_ file line col] loc] (first (srcloc-str! (str ";" nm ";" file ";" line ";" col ";;"))))
+      (orefuse (str "a map's location " (pr-str loc) " (createSourceLocStrFromLocation's printed location)")))))
+
+(defn new-target-data-info
+  "TargetDataInfo(RequiresDevicePointerInfo, SeparateBeginEndCalls): an atom."
+  [requires-dev-ptr-info? separate?]
+  (atom {:requires-dev-ptr-info requires-dev-ptr-info? :separate separate? :n 0 :rt {} :dev-ptr-info []
+         :has-mapper false :emit-debug false :has-nowait false}))
+
+(defn dev-ptr-info
+  "TargetDataInfo::DevicePtrInfoMap[bp]: the pair [bp-slot device-slot], nil when absent."
+  [info bp]
+  (some (fn [[k v]] (when (= k bp) v)) (:dev-ptr-info @info)))
+
+(defn- assoc-dev-ptr-info! [info bp pair]
+  (swap! info update :dev-ptr-info (fn [xs] (if (some #(= bp (first %)) xs)
+                                              (mapv (fn [[k v :as e]] (if (= k bp) [k pair] e)) xs)
+                                              (conj xs [bp pair])))))
+
+(defn- store-aligned! "IRBuilder::CreateAlignedStore(Val, Ptr, Align)." [v p al]
+  (l/emit! {:t 'void :void? true :form (fn [w] (list 'store (l/tv w v) (l/tv w p) :align al))}))
+
+(defn emit-offloading-arrays!
+  "emitOffloadingArrays: at the alloca point .offload_baseptrs, .offload_ptrs and .offload_mappers ([N x ptr]); the sizes a
+  private constant .offload_sizes when every size is a constant, an alloca when none is, else the constant copied into an alloca
+  (memcpy); .offload_maptypes, .offload_mapnames when the names are given (EmitDebug), a second .offload_maptypes without PRESENT
+  for the end call when the calls are separate; then per entry the base pointer, the device pointer's slot (a Pointer's an alloca
+  at the alloca point, an Address's the base pointer's slot), the pointer, a runtime size and the mapper (`custom-mapper`, called
+  with the index) stored. Non-contiguous entries refused."
+  [alloca-ip code-ip combined info custom-mapper]
+  (let [{:keys [base ptrs dev names types sizes]} combined
+        n (count base)]
+    (swap! info assoc :n n :rt {})
+    (when (pos? n)
+      (cfg/restore-ip! alloca-ip)
+      (let [pat (list 'array n 'ptr)
+            bpa (alloca! pat ".offload_baseptrs")
+            pa (alloca! pat ".offload_ptrs")
+            ma (alloca! pat ".offload_mappers")
+            const? (fn [s] (#{:int} (:k s)))
+            runtime (mapv (fn [s] (not (const? s))) sizes)
+            _ (when (some #(not (zero? (bit-and (long %) (map-flag :non-contig)))) types)
+                (orefuse "a non-contiguous map entry (emitNonContiguousDescriptor)"))
+            st (list 'array n 'i64)
+            sizes-arr (cond
+                        (every? true? runtime)
+                        (let [a (alloca! st ".offload_sizes")] (cfg/restore-ip! code-ip) a)
+                        :else
+                        (let [g (add-named-global! (platform-name ["offload_sizes"])
+                                                   {:t st :linkage :private :unnamed-addr :unnamed_addr :constant true
+                                                    :init (ir/c-array st (map (fn [s r] (if r (ir/c-int 'i64 0) s)) sizes runtime))})]
+                          (if-not (some true? runtime)
+                            (do (cfg/restore-ip! code-ip) g)
+                            (let [buf (l/emit! {:t (ptr-of (alloca-as)) :name ".offload_sizes" :alloca {:t st :align 8}
+                                                :form (fn [_] (list 'alloca st :align 8))})]
+                              (cfg/restore-ip! code-ip)
+                              (l/call-intrinsic! "memcpy" 'void [buf g (ir/c-int 'i64 (ir/alloc-size st)) (ir/c-int 'i1 0)]
+                                                 :arg-attrs [[(list :align (ir/pref-align 'ptr))] [(list :align 8)]])
+                              (cfg/restore-ip! code-ip)
+                              buf))))
+            mt-name (platform-name ["offload_maptypes"])
+            mt (create-offload-maptypes! types mt-name)
+            mn (when (seq names) (create-offload-mapnames! names (platform-name ["offload_mapnames"])))
+            present (map-flag :present)
+            mt-end (when (and (:separate @info) (some #(not (zero? (bit-and (long %) present))) types))
+                     (create-offload-maptypes! (mapv #(bit-and (long %) (bit-not present)) types) mt-name))]
+        (swap! info assoc :emit-debug (boolean (seq names))
+               :rt {:base bpa :ptrs pa :sizes sizes-arr :maptypes mt :maptypes-end mt-end
+                    :mapnames (or mn (ir/c-null 'ptr)) :mappers ma})
+        (dotimes [i n]
+          (let [bpv (nth base i)
+                bp (const-inbounds-gep2-32! pat bpa 0 i)]
+            (store-aligned! bpv bp (ir/pref-align 'ptr))
+            (when (:requires-dev-ptr-info @info)
+              (case (nth dev i)
+                :pointer (let [ip (cfg/ip)
+                               _ (cfg/restore-ip! alloca-ip)
+                               a (alloca! 'ptr nil)]
+                           (cfg/restore-ip! ip)
+                           (assoc-dev-ptr-info! info bpv [bp a]))
+                :address (assoc-dev-ptr-info! info bpv [bp bp])
+                nil))
+            (let [p (const-inbounds-gep2-32! pat pa 0 i)]
+              (store-aligned! (nth ptrs i) p (ir/pref-align 'ptr)))
+            (when (nth runtime i)
+              (let [s (const-inbounds-gep2-32! st sizes-arr 0 i)]
+                (store-aligned! (int-cast! (nth sizes i) 'i64 true) s (ir/pref-align 'ptr))))
+            ;; the callbacks' info.HasMapper = true with a mapper
+            (let [mf (or (when-let [m (custom-mapper i)] (swap! info assoc :has-mapper true) m) (ir/c-null 'ptr))
+                  ;; the control's broken rule :omp: the mappers' element by i32 indices
+                  maddr (if (ir/*broken* :omp) (inbounds-gep2! pat ma 0 i nil) (gep2-64! pat ma 0 i nil))]
+              (store-aligned! mf maddr (ir/pref-align 'ptr)))))))))
+
+(defn emit-offloading-arrays-argument!
+  "emitOffloadingArraysArgument: the runtime call's array arguments (`for-end?`: the end call's map types): each array's first
+  element (a global itself), the names' when EmitDebug, the mappers' array when a user-defined mapper is used; all null without
+  entries."
+  [info for-end?]
+  (let [{:keys [n rt emit-debug has-mapper]} @info]
+    (if (zero? (long n))
+      {:base (ir/c-null 'ptr) :ptrs (ir/c-null 'ptr) :sizes (ir/c-null 'ptr) :maptypes (ir/c-null 'ptr) :mapnames (ir/c-null 'ptr)
+       :mappers (ir/c-null 'ptr)}
+      (let [pat (list 'array n 'ptr) st (list 'array n 'i64)]
+        {:base (const-inbounds-gep2-32! pat (:base rt) 0 0)
+         :ptrs (const-inbounds-gep2-32! pat (:ptrs rt) 0 0)
+         :sizes (const-inbounds-gep2-32! st (:sizes rt) 0 0)
+         :maptypes (const-inbounds-gep2-32! st (if (and for-end? (:maptypes-end rt)) (:maptypes-end rt) (:maptypes rt)) 0 0)
+         :mapnames (if emit-debug (const-inbounds-gep2-32! pat (:mapnames rt) 0 0) (ir/c-null 'ptr))
+         :mappers (if has-mapper (:mappers rt) (ir/c-null 'ptr))}))))
+
+(defn- emit-branch!
+  "emitBranch: a branch to `target` from the builder's block unless it has a terminator; the insertion point cleared."
+  [target]
+  (when (and l/*insert* (not (cfg/terminator l/*insert*)))
+    (cfg/emit-br! target true))
+  (set! l/*insert* nil)
+  (set! l/*insert-before* nil))
+
+(defn- emit-block!
+  "emitBlock(BB, CurFn, IsFinished): the fall-through branch to the detached block `b`, then (unless finished and unused) the
+  block named `nm` put after the builder's block (else at the end), the builder at its end."
+  [b nm finished?]
+  (let [fnrec l/*fn* cur l/*insert*]
+    (emit-branch! b)
+    (if (and finished? (empty? (:preds b)))
+      nil
+      (do (cfg/insert-block! fnrec b (when cur (cfg/next-block fnrec cur)))
+          (when (seq nm) (l/set-name! fnrec (:id b) nm))
+          (cfg/set-ip-end! b)))))
+
+(defn emit-if-clause!
+  "emitIfClause: a constant condition's arm alone; else omp_if.then, omp_if.else and omp_if.end, the arms by `then-gen` and
+  `else-gen` (no arguments)."
+  [c then-gen else-gen]
+  (if (= :int (:k c))
+    (if (zero? (long (:n c))) (else-gen) (then-gen))
+    (let [fnrec l/*fn*
+          tb (l/new-block) eb (l/new-block) cb (l/new-block)]
+      (cfg/emit-condbr! c tb eb)
+      (emit-block! tb "omp_if.then" false)
+      (then-gen)
+      (emit-branch! cb)
+      (emit-block! eb "omp_if.else" false)
+      (else-gen)
+      (emit-branch! cb)
+      (emit-block! cb "omp_if.end" true)
+      fnrec)))
+
+(defn create-target-data!
+  "createTargetData on the host: with a body (target_data) the begin call (__tgt_target_data_begin_mapper, the arrays from
+  `gen-map-info`), the device pointers' slots filled, the body's Priv generation, the else arm's DupNoPriv one, the NoPriv
+  one, then the end call (__tgt_target_data_end_mapper, the end map types); standalone (enter, exit, update) the runtime
+  function `mapper-fn` alone (nowait: refused, emitTargetTask). The `if` clause by emitIfClause. The point after it."
+  [{:keys [alloca-ip device-id if-cond info gen-map-info custom-mapper mapper-fn body-gen]}]
+  (when (target-device?) (orefuse "createTargetData on the target device"))
+  (let [;; the LocationDescription's debug location and function; its string and ident made when first needed (SrcLocInfo
+        ;; null: after the offloading arrays, a mapper function among them)
+        dl l/*cur-loc* fname (:name @l/*fn*)
+        loc (atom nil)
+        ident (fn [] (or @loc (reset! loc (ident! (srcloc-dl! dl fname) 0 0))))
+        map-info (atom nil)
+        args (fn [rt] [(ident) device-id (ir/c-int 'i32 (:n @info)) (:base rt) (:ptrs rt) (:sizes rt) (:maptypes rt)
+                       (:mapnames rt) (:mappers rt)])
+        begin-then (fn []
+                     (reset! map-info (gen-map-info (cfg/ip)))
+                     (emit-offloading-arrays! alloca-ip (cfg/ip) @map-info info custom-mapper)
+                     (let [rt (emit-offloading-arrays-argument! info false)
+                           a (args rt)]
+                       (if-not body-gen
+                         (do (when (:has-nowait @info) (orefuse "a nowait target data construct (emitTargetTask)"))
+                             (runtime-call! mapper-fn a nil))
+                         (do (runtime-call! "__tgt_target_data_begin_mapper" a nil)
+                             (doseq [[_ [bp slot]] (:dev-ptr-info @info) :when (and slot (:alloca (:inst slot)))]
+                               (store! (load! 'ptr bp nil) slot))
+                             (cfg/restore-ip! (body-gen (cfg/ip) :priv))))))
+        begin-else (fn [] (cfg/restore-ip! (body-gen (cfg/ip) :dup-no-priv)))
+        end-then (fn []
+                   (swap! info assoc :emit-debug (boolean (seq (:names @map-info))))
+                   (runtime-call! "__tgt_target_data_end_mapper" (args (emit-offloading-arrays-argument! info true)) nil))
+        end-else (fn [] nil)]
+    (if body-gen
+      (do (if if-cond (emit-if-clause! if-cond begin-then begin-else) (begin-then))
+          (cfg/restore-ip! (body-gen (cfg/ip) :no-priv))
+          (if if-cond (emit-if-clause! if-cond end-then end-else) (end-then)))
+      (if if-cond (emit-if-clause! if-cond begin-then end-else) (begin-then)))
+    (cfg/ip)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Offloading (O5): target regions on the host (createTarget: emitTargetOutlinedFunction, emitTargetCall, emitKernelLaunch;
+;; finalize's createOffloadEntriesAndInfoMetadata)
+
+(def ^:private execution-seed
+  "hashing::detail::get_execution_seed without LLVM_ENABLE_ABI_BREAKING_CHECKS (a release build's)."
+  (.longValue (BigInteger. "ff51afd7ed558ccd" 16)))
+
+(defn target-entry-info
+  "getTargetEntryUniqueInfo: the parent function's name, the file's unique ID and the line. vfs::FileSystem::status fails for the
+  location's file names here (a section's own location names the file \"\"), so the device is 0xdeadf17e and the file
+  hash_value of its name (xxh3_64bits xor the execution seed)."
+  [^String file line parent]
+  {:parent parent :device 0xdeadf17e
+   :file (bit-xor (xxh/xxh3-64 (.getBytes file java.nio.charset.StandardCharsets/UTF_8)) (long execution-seed))
+   :line (long line)})
+
+(defn- entry-key [info] [(:parent info) (:device info) (:file info) (:line info)])
+(defn- entry-count ^long [info] (long (get-in (state) [:offload-counts (entry-key info)] 0)))
+(defn- hex32 [x] (Long/toHexString (bit-and (long x) 0xFFFFFFFF)))
+
+(defn target-entry-fn-name
+  "OffloadEntriesInfoManager::getTargetRegionEntryFnName: __omp_offloading_DEVICE_FILE_PARENT_lLINE (hexadecimal 32-bit IDs),
+  _COUNT after it for a later region at the same place."
+  [info]
+  (let [n (entry-count info)]
+    (str "__omp_offloading_" (hex32 (:device info)) "_" (hex32 (:file info)) "_" (:parent info) "_l" (:line info)
+         (when (pos? n) (str "_" n)))))
+
+(defn- register-target-region!
+  "registerTargetRegionEntryInfo on the host: the entry at the place's next count, its order the entries' number so far."
+  [info addr id flags]
+  (let [k (conj (entry-key info) (entry-count info))]
+    (when-not (some #(= k (:key %)) (:offload-entries (state)))
+      (swap-state! (fn [s] (-> s
+                               (update :offload-entries (fnil conj [])
+                                       {:key k :order (long (:offload-n s 0)) :addr addr :id id :flags flags :kind :target-region})
+                               (update :offload-n (fnil inc 0))
+                               (update-in [:offload-counts (entry-key info)] (fnil inc 0))))))))
+
+(def ^:private global-var-flags {:to 0 :link 1 :enter 2 :none 3})
+
+(defn- global-rec [nm] (some #(when (= nm (:name %)) %) (:globals @l/*m*)))
+
+(defn update-global-rec!
+  "A module global's record (by name) changed by `f` (GlobalValue::setLinkage, setInitializer)."
+  [nm f]
+  (swap! l/*m* update :globals (fn [gs] (mapv #(if (= nm (:name %)) (f %) %) gs))))
+
+(defn set-global-linkage!
+  "GlobalValue::setLinkage: a local linkage's visibility default; the implicit dso_local flag of a local linkage kept set."
+  [nm linkage]
+  (update-global-rec! nm (fn [g] (cond-> (assoc g :linkage linkage)
+                                   (#{:internal :private} (:linkage g)) (assoc :dso-local true)
+                                   (#{:internal :private} linkage) (assoc :visibility nil :dso-local true)))))
+
+(defn- requires-usm? [] (boolean (:requires-unified-shared-memory (:omp @l/*m*))))
+
+(defn- register-device-global-var!
+  "OffloadEntriesInfoManager::registerDeviceGlobalVarEntryInfo on the host: a new name's entry at the entries' number so far
+  (the target regions' count shared); a known one's size and linkage set when its size is 0."
+  [nm addr size flags linkage]
+  (if-let [e (get-in (state) [:offload-globals nm])]
+    (when (zero? (long (:size e)))
+      (swap-state! update-in [:offload-globals nm] assoc :size size :linkage linkage))
+    (swap-state! (fn [s] (-> s
+                             (assoc-in [:offload-globals nm] {:name nm :order (long (:offload-n s 0)) :addr addr :size size
+                                                             :flags flags :linkage linkage})
+                             (update :offload-global-names (fnil conj []) nm)
+                             (update :offload-n (fnil inc 0)))))))
+
+(declare register-target-global-variable!)
+
+(defn- addr-of-declare-target-var!
+  "getAddrOfDeclareTargetVar on the host: for a link variable (a to or enter one under unified shared memory) the reference
+  pointer NAME[_FILEID]_decl_tgt_ref_ptr (the file's ID for a variable not externally visible), made when new by
+  getOrCreateInternalVariable of the pointer's type, weak, its initializer the variable, and registered; else nil."
+  [{:keys [capture external? entry-info mangled ptr-t] :as o}]
+  (when (or (= capture :link) (and (#{:to :enter} capture) (requires-usm?)))
+    (let [pname (str mangled (when-not external? (str "_" (hex32 (:file entry-info)))) "_decl_tgt_ref_ptr")]
+      (or (l/lookup-global pname)
+          (let [p (internal-variable! ptr-t pname)]
+            (update-global-rec! pname #(assoc % :linkage :weak :init (ir/c-global ptr-t mangled)))
+            (register-target-global-variable! (assoc o :addr p))
+            p)))))
+
+(defn register-target-global-variable!
+  "registerTargetGlobalVariable on the host (with the module's target triple, for device_type(any)): a to or enter variable
+  (no unified shared memory) registered by its name with its size and linkage (flags To); else its reference pointer's
+  (getAddrOfDeclareTargetVar) by the pointer's name, the pointer's size, weak (flags Link for link, else To)."
+  [{:keys [capture device declaration? mangled triple? addr] :as o}]
+  (when (target-device?) (orefuse "registerTargetGlobalVariable on the target device"))
+  (when (and (= device :any) triple?)
+    (if (and (#{:to :enter} capture) (not (requires-usm?)))
+      (let [g (or (global-rec mangled) (fail (str "no global " mangled)))
+            size (if declaration? 0 (quot (+ (long (ir/size-in-bits (:t g))) 7) 8))]
+        (register-device-global-var! mangled addr size (global-var-flags :to) (:linkage g)))
+      ;; the control's broken rule :omp: a link variable's entry flagged To
+      (let [flags (global-var-flags (if (and (= capture :link) (not (ir/*broken* :omp))) :link :to))
+            a (addr-of-declare-target-var! o)]
+        (when-not a (orefuse "a declare target variable without an address (EMIT_MD_DECLARE_TARGET_ERROR)"))
+        (register-device-global-var! (:name a) a (quot (long (ir/size-in-bits 'ptr)) 8) flags :weak)))))
+
+(defn- string-fn-attrs
+  "A function's string attributes of the names (target-cpu, target-features)."
+  [fnrec names]
+  (vec (filter #(and (vector? %) (contains? names (first %))) (:fn-attrs @fnrec))))
+
+(defn- same-const? [x c] (if (= :global (:k c)) (and (= :global (:k x)) (= (:name x) (:name c))) (= x c)))
+
+(defn- mentions-const?
+  "A constant expression or aggregate that is the constant or uses it (transitively)."
+  [x c]
+  (cond (same-const? x c) true
+        (map? x) (boolean (some #(mentions-const? % c) (concat (:args x) (:elts x))))
+        :else false))
+
+(defn- expr-inst-form
+  "ConstantExpr::getAsInstruction's instruction: a getelementptr, cast or binary operator of the expression's operands."
+  [c]
+  (let [{:keys [op flags args to src]} c
+        [a b] args]
+    (case op
+      getelementptr (do (when-not (every? keyword? flags) (orefuse "a constant getelementptr's inrange as an instruction"))
+                        (fn [w] (apply list 'getelementptr (concat flags [src (l/tv w a)] (map #(l/tv w %) (rest args))))))
+      (trunc zext sext ptrtoint inttoptr bitcast addrspacecast)
+      (do (when (seq flags) (orefuse "a constant cast's flags as an instruction"))
+          (fn [w] (list op (:t a) ((:v w) a) to)))
+      (add sub xor mul) (fn [w] (list* op (concat flags [(:t a) ((:v w) a) ((:v w) b)])))
+      (orefuse (str "the constant expression " op " as an instruction")))))
+
+(defn- expand-constant-users!
+  "convertUsersOfConstantsToInstructions(G, F): each instruction of F using a constant expression that uses G (transitively)
+  has it as an instruction (getAsInstruction) inserted before it, shared by the later users in the block (one expansion per
+  expression and block while it comes first), itself expanded likewise. The instructions in their blocks' order."
+  [nf g]
+  (let [expandable? (fn [c] (and (map? c) (not= :global (:k c)) (ir/constant? c) (not (same-const? c g)) (mentions-const? c g)))
+        made (java.util.HashMap.)
+        process! (fn process! [b id]
+                   (let [r (cfg/record-of b id)]
+                     (doseq [c (distinct (filter expandable? (:operands (cfg/inst-info r))))]
+                       (when (:phi r) (orefuse "a phi's constant expression of a global mapped into a target region"))
+                       (when-not (= :expr (:k c))
+                         (orefuse "a constant aggregate of a global mapped into a target region (insertvalue expansion)"))
+                       (let [k [c (:id b)]
+                             prev (.get made k)
+                             v (if (and prev (< (long (cfg/index-of b (:id prev))) (long (cfg/index-of b id))))
+                                 prev
+                                 (let [v (cfg/with-ip [b id] (l/emit! {:t (:t c) :form (expr-inst-form c)}))]
+                                   (.put made k v)
+                                   (process! b (:id v))
+                                   v))]
+                         (cfg/replace-uses-in! b id c v)))))]
+    (doseq [b (:blocks @nf), r (vec (:insts b)) :when (not (:record r))]
+      (process! b (:id r)))))
+
+(defn- replace-constant-uses!
+  "createOutlinedFunction's ReplaceValue of a constant (a global, a constant expression): the constant expressions using it
+  made instructions (convertUsersOfConstantsToInstructions), then its uses by the function's instructions set to the argument."
+  [nf g a]
+  (expand-constant-users! nf g)
+  (doseq [b (:blocks @nf), r (vec (:insts b)) :when (not (:record r))]
+    (when (some #(same-const? % g) (:operands (cfg/inst-info r)))
+      (cfg/replace-uses-in! b (:id r) g a))))
+
+(defn set-subprogram!
+  "Function::setSubprogram: the function's subprogram, its !dbg attachment."
+  [fnrec sp]
+  (swap! fnrec (fn [f] (assoc f :sp sp :md (conj (vec (remove #(= "!dbg" (first %)) (:md f))) ["!dbg" sp])))))
+
+(defn- fixup-debug-info!
+  "FixupDebugInfoForOutlinedFunction on the host (a function with a subprogram): each variable record whose location is a
+  replaced input (`repl`, ValueReplacementMap: the input's key to [argument index]) set to the argument, its variable the same
+  with that argument's number from 1 (GetUpdatedDIVariable); then each record whose location is an instruction of another block,
+  or an argument outside the entry block, moved before that block's last instruction (MoveDebugRecordToCorrectBlock)."
+  [nf repl]
+  (when (:sp @nf)
+    (let [entry (first (:blocks @nf))
+          arg-ids (let [m (java.util.IdentityHashMap.)] (doseq [a (:args @nf)] (.put m (:id a) true)) m)
+          moves (java.util.ArrayList.)]
+      (doseq [b (:blocks @nf), r (vec (:insts b)) :when (:dbg r)]
+        (let [{:keys [k v var ex dl]} (:dbg r)
+              v (w/replaced (:repl r) v)
+              ;; the control's broken rule :omp: the argument numbered from 0 (an argument number 0 is none)
+              [v var] (if-let [[a n] (get repl (w/repl-key v))]
+                        [a (dbg/local-variable-with-arg var (if (ir/*broken* :omp) n (inc (long n))))]
+                        [v var])
+              nr (assoc (l/dbg-variable-record k v var ex dl) :record true :void? true :id (:id r))
+              need (when (= :local (:k v))
+                     (if (.containsKey arg-ids (:id v))
+                       entry
+                       (or (cfg/block-containing nf (:id v)) (orefuse "a debug record's location in another function"))))]
+          (cfg/update-record! b (:id r) (constantly nr))
+          (when (and need (not (identical? need b))) (.add moves [b (:id r) need]))))
+      (doseq [[b id need] moves]
+        (let [rec (cfg/take-inst! b id)
+              ^java.util.ArrayList is (:insts need)
+              ;; insertDbgRecordBefore(RequiredBB->back()): after the records the last instruction already has
+              i (loop [i (dec (.size is))] (if (and (>= i 0) (:record (.get is i))) (recur (dec i)) i))]
+          (when (neg? i) (fail "a debug record moved into a block without instructions"))
+          (.add is (int i) rec)))
+      ;; on the device the implicit dyn_ptr's variable, declared before the entry block's terminator
+      (when (target-device?)
+        (let [sp (:sp @nf)
+              n (count (:args @nf))
+              var (dbg/dyn-ptr-variable sp n)
+              rec (assoc (l/dbg-variable-record 'dbg_declare (peek (:args @nf)) var {:md :expr :ops []} (dbg/location 0 0 sp nil))
+                         :record true :void? true :id (Object.))
+              ^java.util.ArrayList is (:insts entry)]
+          (.add is (int (cfg/index-of entry (cfg/term-id entry))) rec))))))
+
+(defn- add-fn-attr!
+  "Function::addFnAttr: an enum attribute (a keyword) or a string one ([key value]) replacing the one of its key."
+  [fnrec a]
+  (swap! fnrec update :fn-attrs (fn [as] (ir/attr-sort (conj (vec (remove #(= (attr-key %) (attr-key a)) as)) a)))))
+
+(defn- fn-attr-int
+  "Function::getFnAttributeAsParsedInteger: a string attribute's value (StringRef::getAsInteger, radix 0) as an int32, 0
+  when it is absent."
+  ^long [fnrec k]
+  (if-let [a (some #(when (and (vector? %) (= k (first %))) %) (:fn-attrs @fnrec))]
+    (let [^String s (str (second a))
+          n (cond (re-matches #"0[xX][0-9a-fA-F]+" s) (Long/parseUnsignedLong (subs s 2) 16)
+                  (re-matches #"[0-9]+" s) (Long/parseUnsignedLong s)
+                  :else (orefuse (str "cannot parse integer attribute " k)))]
+      (long (unchecked-int n)))
+    0))
+
+(defn- utostr ^String [x] (Long/toUnsignedString (long x)))
+(defn- t-amdgpu? [] (boolean (#{"amdgcn" "r600"} (arch))))
+(defn- t-amdgcn? [] (= "amdgcn" (arch)))
+(defn- t-nvptx? [] (boolean (#{"nvptx" "nvptx64"} (arch))))
+(defn gpu? "OpenMPIRBuilderConfig::isGPU (omp.is_gpu)." [] (boolean (get-in @l/*m* [:omp :is-gpu])))
+
+(defn- update-nvptx-attr!
+  "updateNVPTXAttr: the attribute set to the value, the smaller (Min) or larger of it and the one already there."
+  [fnrec nm value min?]
+  (let [v (if (some #(and (vector? %) (= nm (first %))) (:fn-attrs @fnrec))
+            (let [old (fn-attr-int fnrec nm)] (if min? (min old (long value)) (max old (long value))))
+            value)]
+    (add-fn-attr! fnrec [nm (utostr v)])))
+
+(defn- write-thread-bounds!
+  "writeThreadBoundsForKernel: omp_target_thread_limit, then amdgpu-flat-work-group-size \"LB,UB\" on AMDGPU, else nvvm.maxntid
+  (updateNVPTXAttr, the smaller)."
+  [fnrec lb ub]
+  (add-fn-attr! fnrec ["omp_target_thread_limit" (str ub)])
+  (if (t-amdgpu?)
+    (add-fn-attr! fnrec ["amdgpu-flat-work-group-size" (str (utostr lb) "," (utostr ub))])
+    (update-nvptx-attr! fnrec "nvvm.maxntid" ub true)))
+
+(defn- write-teams!
+  "writeTeamsForKernel: for an upper bound above 0 nvvm.maxclusterrank on NVPTX, amdgpu-max-num-workgroups \"UB,1,1\" on AMDGPU;
+  then omp_target_num_teams, the lower bound."
+  [fnrec lb ub]
+  (when (pos? (long ub))
+    (when (t-nvptx?) (add-fn-attr! fnrec ["nvvm.maxclusterrank" (utostr ub)]))
+    (when (t-amdgpu?) (add-fn-attr! fnrec ["amdgpu-max-num-workgroups" (str (utostr ub) ",1,1")])))
+  (add-fn-attr! fnrec ["omp_target_num_teams" (str lb)]))
+
+(defn- default-wg-size
+  "getGridValue's GV_Default_WG_Size (hasGridValue: AMDGPU, NVPTX, SPIR-V): 256 on AMDGPU (wave 32 or 64), 128 on NVPTX;
+  nil for another triple."
+  []
+  (cond (t-amdgpu?) 256 (t-nvptx?) 128 :else nil))
+
+(defn- emit-used!
+  "emitUsed(Name, List): a new appending global of the list's pointers (named NAME, renamed when taken), section llvm.metadata."
+  [nm vals]
+  (when (seq vals)
+    ;; each value getPointerBitCastOrAddrSpaceCast to Builder.getPtrTy() (address space 0)
+    (let [at (list 'array (count vals) 'ptr)
+          vals (map #(if (= 'ptr (:t %)) % (ir/fold-cast 'addrspacecast % 'ptr)) vals)]
+      (add-named-global! nm {:t at :linkage :appending :constant false :section "llvm.metadata" :init (ir/c-array at vals)}))))
+
+(defn- create-target-init!
+  "createTargetInit at the builder (the kernel's entry): the ident of the location, the kernel's teams and threads attributes
+  (writeTeamsForKernel for a lower bound above 1 or an upper one above 0; the max threads, when unset, the grid's default
+  work-group size or else the min threads, then writeThreadBoundsForKernel when above 0), __kmpc_target_init declared, the
+  globals KERNEL_dynamic_environment (weak_odr protected, zero) and KERNEL_kernel_environment (weak_odr protected constant:
+  the configuration (generic state machine unless SPMD, nested parallelism, the exec mode, min and max threads, min and max
+  teams, the reduction data size), the ident, the dynamic environment), the call with the dyn_ptr argument, exec_user_code
+  (`icmp eq -1`), a branch to user_code.entry (after the entry) or worker.exit (at the end, a return). The builder at
+  user_code.entry's end."
+  [nf {:keys [exec-flags min-teams max-teams min-threads max-threads reduction-data-size]}]
+  (let [ident (ident! (srcloc!) 0 0)
+        mode (long exec-flags)
+        i8 #(ir/c-int 'i8 %) i32 #(ir/c-int 'i32 %)
+        max-teams0 (long (first max-teams))
+        _ (when (or (> (long min-teams) 1) (pos? max-teams0)) (write-teams! nf min-teams max-teams0))
+        mt (long (first max-threads))
+        mt (if (neg? mt) (if-let [wg (default-wg-size)] (max (long wg) (long min-threads)) (long min-threads)) mt)
+        _ (when (pos? mt) (write-thread-bounds! nf min-threads mt))
+        _ (runtime-function! "__kmpc_target_init")
+        kname (:name @nf)
+        denv-t (rt-type [:struct "struct.DynamicEnvironmentTy"])
+        denv (add-named-global! (str kname "_dynamic_environment")
+                                {:t denv-t :linkage :weak_odr :visibility :protected :constant false
+                                 :init (ir/c-struct denv-t [(ir/c-int 'i16 0)]) :as (dl-as :globals-as)})
+        ;; the environments as DynamicEnvironmentPtr and KernelEnvironmentPtr: addrspacecasts from the globals' address space
+        denv (to-target-as denv)
+        conf-t (rt-type [:struct "struct.ConfigurationEnvironmentTy"])
+        kenv-t (rt-type [:struct "struct.KernelEnvironmentTy"])
+        conf (ir/c-struct conf-t [(i8 (if (#{2 6} mode) 0 1)) (i8 1) (i8 mode) (i32 min-threads) (i32 mt) (i32 min-teams)
+                                  (i32 max-teams0) (i32 reduction-data-size)])
+        kenv (add-named-global! (str kname "_kernel_environment")
+                                {:t kenv-t :linkage :weak_odr :visibility :protected :constant true
+                                 :init (ir/c-struct kenv-t [conf ident denv]) :as (dl-as :globals-as)})
+        kenv (to-target-as kenv)
+        entry l/*insert*
+        call (runtime-call! "__kmpc_target_init" [kenv (peek (:args @nf))] nil)
+        c (icmp! "eq" call (ir/c-int 'i32 -1) "exec_user_code")
+        uce (cfg/create-block! nf "user_code.entry" (cfg/next-block nf entry))
+        we (cfg/create-block! nf "worker.exit" nil)]
+    (cfg/set-ip-end! we)
+    (cfg/emit-ret-void!)
+    (cfg/set-ip-end! entry)
+    ;; the :omp broken rule's device case: the branch's arms swapped (the workers run the user code)
+    (if (ir/*broken* :omp) (cfg/emit-condbr! c we uce) (cfg/emit-condbr! c uce we))
+    (cfg/set-ip-end! uce)))
+
+(defn- create-target-deinit!
+  "createTargetDeinit (no teams reduction data): __kmpc_target_deinit()."
+  []
+  (runtime-call! "__kmpc_target_deinit" [] nil))
+
+(defn- emit-kernel-execution-mode!
+  "emitKernelExecutionMode: KERNEL_exec_mode, a weak protected constant i8 of the mode."
+  [kname mode]
+  (add-named-global! (str kname "_exec_mode") {:t 'i8 :linkage :weak :visibility :protected :constant true
+                                               :init (ir/c-int 'i8 mode)}))
+
+(defn- first-non-phi-or-dbg-id
+  "BasicBlock::getFirstNonPHIOrDbg: the id of the block's first instruction neither a phi nor a debug record."
+  [b]
+  (some #(when-not (or (:phi %) (:record %)) (:id %)) (:insts b)))
+
+(defn- create-outlined-target-fn!
+  "createOutlinedFunction: an internal void function of the inputs' types (on the device a non-pointer passed as i64) and the
+  implicit dyn_ptr, the parent's target-cpu and target-features; on the device the kernel's exec mode global, in
+  llvm.compiler.used, and createTargetInit in its entry; then the blocks outlined.body and target.exit (branches), the body by
+  `body-cb` (the alloca point before the branch, the code point at outlined.body's start, the exit block), at target.exit (on
+  the device __kmpc_target_deinit) a return; each argument's accessor (`arg-accessor`, the device's: [the input's copy, the
+  code point after it]; the host's the argument) at the entry's first instruction and the user code's, and each input's uses
+  in the function replaced by its copy (a constant's left, the globals last); the debug records fixed up."
+  [fname inputs body-cb default-attrs arg-accessor]
+  (let [parent l/*fn*
+        device? (target-device?)
+        params (conj (mapv #(if (or (not device?) (ir/ptr-type? (:t %))) (:t %) 'i64) inputs) 'ptr)
+        nm (unique-function-name! fname)
+        args (vec (for [t params] {:k :local :t t :id (Object.)}))
+        nf (atom {:kind :function :name nm :ret 'void :params params :varargs false :linkage :internal
+                  :fn-attrs (string-fn-attrs parent #{"target-cpu" "target-features"})
+                  :param-attrs (vec (repeat (count params) [])) :ret-attrs [] :args args :blocks []
+                  :branches (java.util.IdentityHashMap.)})]
+    (swap! l/*m* (fn [m] (-> m (update :functions conj nf) (assoc-in [:by-name nm] (ir/c-global 'ptr nm)))))
+    (when device?
+      (emit-used! "llvm.compiler.used" [(emit-kernel-execution-mode! nm (:exec-flags default-attrs))]))
+    (let [entry (cfg/create-block! nf "entry" nil)]
+      (binding [l/*fn* nf l/*insert* entry l/*insert-before* nil l/*cur-loc* nil]
+        (when device?
+          (create-target-init! nf default-attrs)
+          (swap-state! update :alloca-raise (fnil conj []) nf))
+        (let [uce l/*insert*
+              exit (cfg/split-bb! nf true "target.exit")
+              body (cfg/split-bb! nf true "outlined.body")
+              alloca-ip (cfg/ip)]
+          (cfg/with-guard (body-cb alloca-ip [body (cfg/first-id body)] exit))
+          (cfg/set-ip-end! exit)
+          (set! l/*cur-loc* nil)
+          (when device? (create-target-deinit!))
+          (cfg/emit-ret-void!)
+          (let [a-ip [entry (cfg/first-non-phi-id entry)]
+                _ (cfg/restore-ip! [uce (first-non-phi-or-dbg-id uce)])
+                global? (fn [v] (or (= :global (:k v)) (and (= :expr (:k v)) (= 'addrspacecast (:op v)))))
+                replace! (fn [v a]
+                           (cond
+                             (= :expr (:k v)) (replace-constant-uses! nf v a)
+                             (#{:array :struct :vector} (:k v)) (orefuse "a constant aggregate mapped into a target region")
+                             (ir/constant? v) nil
+                             :else (doseq [[b id] (vec (cfg/users nf v))] (cfg/replace-uses-in! b id v a))))
+                copies (vec (for [[v a] (map vector inputs (butlast args))]
+                              (let [c (if arg-accessor
+                                        (let [[c ip] (arg-accessor a v a-ip (cfg/ip) [[exit (cfg/first-id exit)]])]
+                                          (cfg/restore-ip! ip)
+                                          c)
+                                        a)]
+                                (when-not (global? v) (replace! v c))
+                                c)))
+                pairs (map vector inputs copies)]
+            ;; DeferredReplacement: the globals last
+            (doseq [[v c] pairs :when (global? v)]
+              (replace-constant-uses! nf v c))
+            (fixup-debug-info! nf (into {} (map-indexed (fn [i [v c]] [(w/repl-key v) [c i]]) pairs)))))))
+    nf))
+
+(defn- raise-constant-allocas!
+  "raiseUserConstantDataAllocasToEntryBlock: the allocas of a constant count in the blocks after the entry, in order, moved
+  before the entry's first non-phi instruction."
+  [fnrec]
+  (let [blocks (:blocks @fnrec)
+        entry (first blocks)
+        at (cfg/first-non-phi-id entry)]
+    (when-not at (fail "a kernel's entry block without instructions"))
+    (doseq [b (rest blocks), r (vec (:insts b)) :let [ai (alloca-info r)] :when (and ai (or (:alloca r) (:static ai)))]
+      (cfg/move-inst! b (:id r) entry at))))
+
+(def ^:private kernel-arg-version 5)
+
+(defn- kernel-args-vector
+  "getKernelArgsVector: the version, the pointers' number, the runtime arrays, the trip count, the flags (nowait, the dynamic
+  groupprivate fallback at bit 2, strict blocks and threads at bit 6), the teams and threads as [3 x i32] (insertvalue into
+  zeroinitializer), the dynamic groupprivate size."
+  [{:keys [n rt trip-count num-teams num-threads dyn-mem nowait? fallback]}]
+  (let [i32 #(ir/c-int 'i32 %)
+        zero3 (ir/c-zero (list 'array 3 'i32))
+        flags (bit-or (if nowait? 1 0) (bit-shift-left (long fallback) 2))
+        dims (fn [vs] (reduce (fn [a [i v]] (l/insert-value! a v [i])) zero3 (map-indexed vector (take 3 vs))))]
+    [(i32 kernel-arg-version) (i32 n) (:base rt) (:ptrs rt) (:sizes rt) (:maptypes rt) (:mapnames rt) (:mappers rt)
+     trip-count (ir/c-int 'i64 flags) (dims num-teams) (dims num-threads) dyn-mem]))
+
+(defn- emit-target-kernel!
+  "emitTargetKernel: .kernel_args (struct.__tgt_kernel_arguments) allocated at the alloca point, each argument stored into it
+  (its preferred alignment), __tgt_target_kernel called with the ident, the device, the teams, the threads and the region's ID.
+  The call."
+  [alloca-ip ident device-id num-teams num-threads host-ptr kargs]
+  (let [kt (rt-type [:struct "struct.__tgt_kernel_arguments"])
+        ip (cfg/ip) loc l/*cur-loc*
+        _ (cfg/restore-ip! alloca-ip)
+        ka (alloca! kt "kernel_args")]
+    (cfg/restore-ip! ip)
+    (set! l/*cur-loc* loc)
+    (doseq [[i v] (map-indexed vector kargs)]
+      (store-aligned! v (struct-gep-ib! kt ka i nil) (ir/pref-align (:t v))))
+    (runtime-call! "__tgt_target_kernel" [ident device-id num-teams num-threads host-ptr ka] nil)))
+
+(defn- emit-kernel-launch!
+  "emitKernelLaunch: the kernel call, a branch on its result not 0 to omp_offload.failed (the host fallback, `fallback!`) or
+  omp_offload.cont, the builder there."
+  [id fallback! kargs device-id ident alloca-ip]
+  (let [ret (emit-target-kernel! alloca-ip ident device-id (first (:num-teams kargs)) (first (:num-threads kargs)) id
+                                 (kernel-args-vector kargs))
+        failed-b (l/new-block) cont-b (l/new-block)
+        failed (icmp! "ne" ret (ir/c-int (:t ret) 0) nil)]
+    (if (ir/*broken* :omp) (cfg/emit-condbr! failed cont-b failed-b) (cfg/emit-condbr! failed failed-b cont-b))
+    (emit-block! failed-b "omp_offload.failed" false)
+    (fallback!)
+    (emit-branch! cont-b)
+    (emit-block! cont-b "omp_offload.cont" true)))
+
+(declare emit-target-task! create-host-target!)
+
+(defn create-target!
+  "createTarget on the host: the region outlined (emitTargetRegionFunction: named by the entry, with an offload entry its
+  .region_id global, weak constant i8 0, registered), then emitTargetCall: without an ID the host fallback (the outlined
+  function called with the inputs and a null dyn_ptr); else the kernel launch (the offloading arrays of `gen-map-info`, the
+  teams and threads, the trip count), under the if clause's then arm with the fallback in its else arm. Nowait and depend
+  refused (emitTargetTask). The point after it. On the target device the kernel alone (the region outlined with `arg-accessor`,
+  registered with itself as its ID: setOutlinedTargetRegionFunctionAttributes' weak_odr, protected and the triple's kernel
+  calling convention), no call."
+  [{:keys [offload-entry? alloca-ip entry-info default-attrs runtime-attrs if-cond inputs gen-map-info body-cb custom-mapper
+           nowait? dyn-mem fallback deps arg-accessor]}]
+  (if (target-device?)
+    (let [ip (cfg/ip)
+          nf (create-outlined-target-fn! (target-entry-fn-name entry-info) inputs body-cb default-attrs arg-accessor)]
+      (when offload-entry?
+        (swap! nf assoc :linkage :weak_odr :visibility :protected)
+        (cond (t-amdgcn?) (swap! nf assoc :cconv "amdgpu_kernel")
+              (t-nvptx?) (swap! nf assoc :cconv "ptx_kernel"))
+        (register-target-region! entry-info (:name @nf) (:name @nf) 0))
+      ip)
+    (create-host-target! {:offload-entry? offload-entry? :alloca-ip alloca-ip :entry-info entry-info :default-attrs default-attrs
+                          :runtime-attrs runtime-attrs :if-cond if-cond :inputs inputs :gen-map-info gen-map-info
+                          :body-cb body-cb :custom-mapper custom-mapper :nowait? nowait? :dyn-mem dyn-mem :fallback fallback
+                          :deps deps})))
+
+(defn- create-host-target!
+  "createTarget on the host (create-target!'s)."
+  [{:keys [offload-entry? alloca-ip entry-info default-attrs runtime-attrs if-cond inputs gen-map-info body-cb custom-mapper
+           nowait? dyn-mem fallback deps]}]
+  (let [fname (target-entry-fn-name entry-info)
+        nf (create-outlined-target-fn! fname inputs body-cb default-attrs nil)
+        id (when offload-entry?
+             (let [g (add-named-global! (platform-name [fname "region_id"])
+                                        {:t 'i8 :linkage :weak :constant true :init (ir/c-int 'i8 0)})]
+               (register-target-region! entry-info (:name @nf) (:name g) 0)
+               g))
+        fallback! (fn []
+                    (l/call-value! (ir/c-global 'ptr (:name @nf)) (list 'fn 'void (:params @nf))
+                                   (conj (vec inputs) (ir/c-null 'ptr)) {}))
+        info (new-target-data-info false true)
+        ;; RequiresOuterTargetTask
+        task? (boolean (or nowait? (seq deps)))
+        then! (fn []
+                (swap! info assoc :has-nowait (boolean nowait?))
+                (let [mi (gen-map-info (cfg/ip))]
+                  (emit-offloading-arrays! alloca-ip (cfg/ip) mi info custom-mapper)
+                  (let [rt (emit-offloading-arrays-argument! info false)
+                        num-teams (mapv (fn [d r] (or r (ir/c-int 'i32 d))) (:max-teams default-attrs) (:max-teams runtime-attrs))
+                        cast32 #(when % (int-cast! % 'i32 false))
+                        max-threads (when (= 1 (count (:teams-thread-limit runtime-attrs))) (cast32 (:max-threads runtime-attrs)))
+                        combine (fn [c r] (if c (if r (select! (icmp! "ult" r c nil) r c nil) c) r))
+                        num-threads (mapv (fn [tv gv]
+                                            (let [t (cast32 tv) nt (cast32 gv)
+                                                  nt (combine t nt)
+                                                  nt (combine max-threads nt)]
+                                              (or nt (ir/c-int 'i32 0))))
+                                          (:teams-thread-limit runtime-attrs) (:target-thread-limit runtime-attrs))
+                        ident (ident! (srcloc-str! ";unknown;unknown;0;0;;") 0 0)
+                        trip (if-let [t (:trip-count runtime-attrs)] (int-cast! t 'i64 false) (ir/c-int 'i64 0))
+                        kargs {:n (:n @info) :rt rt :trip-count trip :num-teams num-teams :num-threads num-threads
+                               :dyn-mem (or dyn-mem (ir/c-int 'i32 0)) :nowait? (:has-nowait @info) :fallback fallback}]
+                    (if task?
+                      (emit-target-task! {:task-body (fn [dev rtloc talloca-ip]
+                                                       (if (and id dev) (emit-kernel-launch! id fallback! kargs dev rtloc talloca-ip)
+                                                           (fallback!)))
+                                          :device-id (:device-id runtime-attrs) :rtloc ident :alloca-ip alloca-ip :deps deps
+                                          :rt rt :nowait? (:has-nowait @info) :n (:n @info)})
+                      (emit-kernel-launch! id fallback! kargs (:device-id runtime-attrs) ident alloca-ip)))))
+        else! (fn []
+                (if task?
+                  (emit-target-task! {:task-body (fn [_ _ _] (fallback!)) :device-id nil :rtloc nil :alloca-ip alloca-ip
+                                      :deps deps :rt {} :nowait? nowait? :n 0})
+                  (fallback!)))]
+    (cond (nil? id) (else!)
+          (nil? if-cond) (then!)
+          :else (emit-if-clause! if-cond then! else!))
+    (cfg/ip)))
+
+(defn- offload-entry-type
+  "offloading::getEntryTy: struct.__tgt_offload_entry { i64, i16, i16, i32, ptr, ptr, i64, i64, ptr }."
+  []
+  (let [sym '%struct.__tgt_offload_entry]
+    (when-not (contains? @ir/*named-types* sym)
+      (swap! ir/*named-types* #(-> % (assoc sym {:body '[i64 i16 i16 i32 ptr ptr i64 i64 ptr] :packed false})
+                                   (update :order (fnil conj []) sym))))
+    sym))
+
+(defn- emit-offloading-entry!
+  "offloading::emitOffloadingEntry (OFK_OpenMP): the name's string .offloading.entry_name (internal unnamed_addr, section
+  .llvm.rodata.offloading, align 1) noted in llvm.offloading.symbols, the entry .offloading.entry.NAME (weak constant, section
+  llvm_offload_entries, align 8)."
+  [addr ^String nm size flags data]
+  (when (re-find #"(?i)nvptx|apple|darwin|macos|ios|windows|win32|mingw|cygwin|uefi" (or (:triple @l/*m*) ""))
+    (orefuse "an offloading entry for an NVPTX, Mach-O or COFF triple (its names and sections)"))
+  (let [init (string-init nm)
+        str-g (add-named-global! ".offloading.entry_name"
+                                 {:t (:t init) :linkage :internal :unnamed-addr :unnamed_addr :constant true
+                                  :section ".llvm.rodata.offloading" :align 1 :init init})
+        _ (l/named-md-add! "llvm.offloading.symbols" (l/md-tuple [(l/md-const str-g)]))
+        et (offload-entry-type)
+        entry (ir/c-struct et [(ir/c-int 'i64 0) (ir/c-int 'i16 1) (ir/c-int 'i16 1) (ir/c-int 'i32 flags) addr str-g
+                               (ir/c-int 'i64 size) (ir/c-int 'i64 data) (ir/c-null 'ptr)])]
+    (add-named-global! (str ".offloading.entry." nm)
+                       {:t et :linkage :weak :constant true :section "llvm_offload_entries" :align 8 :init entry
+                        :as (dl-as :globals-as)})))
+
+(defn- requires-flags
+  "OpenMPIRBuilderConfig's RequiresFlags as omp.requires set them: reverse_offload 0x2, unified_address 0x4,
+  unified_shared_memory 0x8, dynamic_allocators 0x10 (0, undefined, for none)."
+  ^long []
+  (let [o (:omp @l/*m*)]
+    (bit-or (if (:requires-reverse-offload o) 0x2 0) (if (:requires-unified-address o) 0x4 0)
+            (if (:requires-unified-shared-memory o) 0x8 0) (if (:requires-dynamic-allocators o) 0x10 0))))
+
+(defn- create-offload-entries-and-info-metadata!
+  "createOffloadEntriesAndInfoMetadata on the host: omp_offload.info's node per target region in the entries' key order
+  (kind 0, device, file, parent, line, count, order), then per device global variable in its StringMap's order (kind 1, name,
+  flags, order); then by order each region's offload entry (its ID, its function's name, size 0) and each variable's (to and
+  enter ones of a size, link ones; none of a local linkage or hidden visibility): its address, size and flags; the requires
+  flags' .requires entry when there are any."
+  []
+  (let [es (:offload-entries (state))
+        gs (:offload-globals (state))
+        i32 #(l/md-const (ir/c-int 'i32 (long (unchecked-int (long %)))))
+        cmp (fn [a b]
+              (let [[pa da fa la ca] (:key a) [pb db fb lb cb] (:key b)]
+                (or (first (remove zero? [(compare pa pb) (Long/compareUnsigned da db) (Long/compareUnsigned fa fb)
+                                          (Long/compareUnsigned la lb) (Long/compareUnsigned ca cb)]))
+                    0)))]
+    (doseq [e (sort cmp es)]
+      (let [[p d f ln c] (:key e)]
+        (l/named-md-add! "omp_offload.info" (l/md-tuple [(i32 0) (i32 d) (i32 f) (l/md-string p) (i32 ln) (i32 c) (i32 (:order e))]))))
+    (doseq [nm (xxh/string-map-order (:offload-global-names (state)))]
+      (let [e (get gs nm)]
+        (l/named-md-add! "omp_offload.info" (l/md-tuple [(i32 1) (l/md-string nm) (i32 (:flags e)) (i32 (:order e))]))))
+    (doseq [e (sort-by :order (concat es (vals gs)))]
+      (if (= :target-region (:kind e))
+        (if (gpu?)
+          ;; createOffloadEntry on a GPU: the kernel's attributes, no entry
+          (let [f (or (some #(when (= (:addr e) (:name @%)) %) (:functions @l/*m*)) (fail (str "the kernel " (:addr e))))]
+            (add-fn-attr! f ["kernel" ""])
+            (when (t-amdgcn?) (add-fn-attr! f ["uniform-work-group-size" ""]))
+            (add-fn-attr! f :mustprogress))
+          (emit-offloading-entry! (ir/c-global 'ptr (:id e)) (:addr e) 0 (:flags e) 0))
+        (let [flags (long (:flags e))
+              a (:addr e)]
+          (when-not a (orefuse "a declare target variable without an address (EMIT_MD_DECLARE_TARGET_ERROR)"))
+          (when-not (and (#{0 2} flags) (zero? (long (:size e))))
+            (let [g (global-rec (:name a))]
+              (when-not (or (#{:internal :private} (:linkage g)) (= :hidden (:visibility g)))
+                (emit-offloading-entry! a (:name a) (:size e) flags 0)))))))
+    (let [rf (requires-flags)]
+      (when (and (pos? (long rf)) (not (target-device?)))
+        (emit-offloading-entry! (ir/c-null 'ptr) ".requires" 0 0x10 rf)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; emitTargetTask (O5): a target region with nowait or depend clauses as a task around its kernel launch
+
+(defn- new-named-struct!
+  "StructType::create(BODY, NAME): a new named struct (a taken name, which LLVMContext uniquifies with its counter, refused)."
+  [nm body]
+  (let [sym (symbol (str "%" nm))]
+    (when (contains? @ir/*named-types* sym) (orefuse (str "a second struct type named " nm " (LLVMContext's unique suffix)")))
+    (named-struct-type! nm body)))
+
+(defn- struct-gep-ib-named! [st p k nm]
+  (l/emit! {:t 'ptr :name nm
+            :form (fn [w] (list 'getelementptr :inbounds :nuw st (l/tv w p) (l/tv w (ir/c-int 'i32 0)) (l/tv w (ir/c-int 'i32 k))))}))
+
+(defn- load-shared-data!
+  "loadSharedDataFromTaskDescriptor: the task's shareds pointer (its kmp_task_ompbuilder_t's first field), loaded."
+  [twp task-t task]
+  (let [tt (struct-gep-ib! twp task 0 nil)
+        sh (if (= twp task-t) tt (struct-gep-ib! task-t tt 0 nil))]
+    (load! 'ptr sh nil)))
+
+(defn- emit-target-task-proxy-fn!
+  "emitTargetTaskProxyFunction: the internal .omp_target_task_proxy_func(i32 %thread.id, ptr %task) calling the outlined
+  function with the thread id, each privatized offloading array's copy in the task (its privates' field) and, with shareds, a
+  structArg copy of the task's shareds (memcpy); then ret void."
+  [callee callee-params privates-t twp task-t n-arrays struct-t struct-size]
+  (let [pf (internal-fn! ".omp_target_task_proxy_func" '[i32 ptr] ["thread.id" "task"] [])
+        [tid task] (:args @pf)
+        entry (first (:blocks @pf))]
+    (binding [l/*fn* pf l/*insert* entry l/*insert-before* nil l/*cur-loc* nil]
+      (let [arrays (when (pos? (long n-arrays))
+                     (let [privs (struct-gep-ib! twp task 1 nil)]
+                       (mapv #(struct-gep-ib! privates-t privs % nil) (range n-arrays))))
+            sarg (when struct-t
+                   (let [a (alloca! struct-t "structArg")
+                         ls (load-shared-data! twp task-t task)]
+                     (l/call-intrinsic! "memcpy" 'void [a ls (ir/c-int 'i64 struct-size) (ir/c-int 'i1 0)]
+                                        :arg-attrs [[(list :align (ir/pref-align struct-t))] [(list :align 1)]])
+                     a))]
+        (l/call-value! callee (list 'fn 'void callee-params) (cond-> (into [tid] arrays) sarg (conj sarg)) {})
+        (cfg/emit-ret-void!)))
+    pf))
+
+(defn- target-task-post-outline!
+  "emitTargetTask's post-outline callback: the proxy function, then at the outlined function's call the ident, the thread id,
+  __kmpc_omp_task_alloc (__kmpc_omp_target_task_alloc with the device for a nowait kernel launch) of the task with its
+  privates, the shareds and the privatized offloading arrays copied in, the dependences; without a target task
+  __kmpc_omp_wait_deps (with dependences), begin_if0, the proxy called, complete_if0; else __kmpc_omp_task(_with_deps);
+  the call and the modeling instructions erased."
+  [{:keys [outer-fn arrays array-types needs-target-task? device-id deps to-be-deleted]} nf {:keys [call call-block]}]
+  (let [call-args (vec (butlast (:operands (cfg/inst-info (cfg/record-of call-block (:id call))))))
+        n (count arrays)
+        shareds? (> (count call-args) (inc n))
+        task-t (rt-type [:struct "struct.kmp_task_ompbuilder_t"])
+        privates-t (when (pos? n) (new-named-struct! "struct.privates" array-types))
+        twp (if privates-t (new-named-struct! "struct.task_with_privates" [task-t privates-t]) task-t)
+        sarg (when shareds? (nth call-args (inc n)))
+        sarg-rec (when sarg (cfg/record-of (cfg/block-containing outer-fn (:id sarg)) (:id sarg)))
+        struct-t (when sarg (or (:t (:alloca sarg-rec)) (fail "the shareds' argument is not an alloca")))
+        struct-size (when struct-t (ir/alloc-size struct-t))
+        pf (emit-target-task-proxy-fn! (ir/c-global 'ptr (:name @nf)) (:params @nf) privates-t twp task-t n struct-t struct-size)]
+    (binding [l/*fn* outer-fn]
+      (cfg/restore-ip! [call-block (:id call)])
+      (let [ident (ident! (srcloc!) 0 0)
+            tid (thread-id! ident)
+            task-size (ir/c-int 'i64 (quot (+ (long (ir/size-in-bits twp)) 7) 8))
+            shareds-size (ir/c-int 'i64 (if struct-size struct-size 0))
+            pfv (ir/c-global 'ptr (:name @pf))
+            td (if needs-target-task?
+                 (runtime-call! "__kmpc_omp_target_task_alloc" [ident tid (ir/c-int 'i32 0) task-size shareds-size pfv device-id] nil)
+                 (runtime-call! "__kmpc_omp_task_alloc" [ident tid (ir/c-int 'i32 0) task-size shareds-size pfv] nil))]
+        (when shareds?
+          (let [ts (load-shared-data! twp task-t td)]
+            (l/call-intrinsic! "memcpy" 'void [ts sarg shareds-size (ir/c-int 'i1 0)]
+                               :arg-attrs [[(list :align 1)] [(list :align 1)]])))
+        (when (pos? n)
+          (let [privs (struct-gep-ib! twp td 1 nil)]
+            (doseq [[i v t] (map vector (range n) arrays array-types)]
+              (let [dst (struct-gep-ib! privates-t privs i nil)]
+                (l/call-intrinsic! "memcpy" 'void [dst v (ir/c-int 'i64 (quot (+ (long (ir/size-in-bits t)) 7) 8)) (ir/c-int 'i1 0)]
+                                   :arg-attrs [[(list :align 1)] [(list :align 1)]])))))
+        (let [dep-arr (emit-task-dependencies! deps)
+              n-deps (ir/c-int 'i32 (count deps))]
+          (cond
+            (not needs-target-task?)
+            (do (when dep-arr
+                  (runtime-call! "__kmpc_omp_wait_deps" [ident tid n-deps dep-arr (ir/c-int 'i32 0) (ir/c-null 'ptr)] nil))
+                (runtime-call! "__kmpc_omp_task_begin_if0" [ident tid td] nil)
+                ;; the control's broken rule :omp: the task completed before the proxy's call
+                (when (ir/*broken* :omp) (runtime-call! "__kmpc_omp_task_complete_if0" [ident tid td] nil))
+                (binding [l/*cur-loc* (cfg/dbg-loc (cfg/record-of call-block (:id call)))]
+                  (l/call-value! pfv (list 'fn 'void (:params @pf)) [tid td] {}))
+                (when-not (ir/*broken* :omp) (runtime-call! "__kmpc_omp_task_complete_if0" [ident tid td] nil)))
+            dep-arr
+            (runtime-call! "__kmpc_omp_task_with_deps" [ident tid td n-deps dep-arr (ir/c-int 'i32 0) (ir/c-null 'ptr)] nil)
+            :else (runtime-call! "__kmpc_omp_task" [ident tid td] nil)))
+        (cfg/erase! (cfg/block-containing outer-fn (:id call)) (:id call))))
+    (doseq [v (reverse to-be-deleted)]
+      (let [[fr b] (or (some (fn [fr] (some (fn [b] (when (cfg/index-of b (:id v)) [fr b])) (:blocks @fr))) [outer-fn nf])
+                       (fail "an OpenMP modeling instruction not found"))]
+        (l/set-name! fr (:id v) "")
+        (cfg/erase! b (:id v))))))
+
+(defn- emit-target-task!
+  "emitTargetTask: the builder's block split (target.task.body, then target.task.alloca), the thread id's modeling value
+  global.tid, the body by `task-body` (the device, the ident, the task's alloca point) at target.task.body, target.task.cont
+  after it; for a nowait kernel launch (a device) the offloading arrays that are not globals privatized (excluded from the
+  shareds); the region registered for finalize() with the post-outline callback. The point after it."
+  [{:keys [task-body device-id rtloc alloca-ip deps rt nowait? n]}]
+  (when l/*insert-before* (orefuse "emitTargetTask with instructions after the builder's point"))
+  (let [outer-fn l/*fn*
+        body (cfg/split-bb! outer-fn true "target.task.body")
+        talloca (cfg/split-bb! outer-fn true "target.task.alloca")
+        talloca-ip [talloca (cfg/first-id talloca)]
+        [val to-del] (fake-int-val! alloca-ip talloca-ip "global.tid" false)
+        _ (cfg/restore-ip! [body (cfg/first-id body)])
+        _ (task-body device-id rtloc talloca-ip)
+        exit (l/new-block)
+        _ (emit-block! exit "target.task.cont" true)
+        needs-target-task? (boolean (and nowait? device-id))
+        pat (list 'array n 'ptr)
+        cands (when needs-target-task?
+                [[(:base rt) pat] [(:ptrs rt) pat] [(:mappers rt) pat] [(:mapnames rt) pat] [(:maptypes rt) (list 'array n 'i64)]
+                 [(:sizes rt) (list 'array n 'i64)]])
+        privatized (vec (for [[v t] cands :when (and v (not (#{:null :global} (:k v))))]
+                          (if (= :local (:k v)) [v t] (orefuse "an offloading array to privatize that is a constant expression"))))
+        oi {:outer-fn outer-fn :outer-alloc-bb (first alloca-ip) :entry talloca :exit exit
+            :exclude (into [val] (map first privatized))
+            :arrays (mapv first privatized) :array-types (mapv second privatized) :needs-target-task? needs-target-task?
+            :device-id device-id :deps deps :to-be-deleted to-del}]
+    (add-outline! (assoc oi :post-outline (fn [nf x] (target-task-post-outline! oi nf x))))
+    (cfg/ip)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; User-defined mappers (O5): emitUserDefinedMapper, emitUDMapperArrayInitOrDel
+
+(defn- flag-member-offset "getFlagMemberOffset: MEMBER_OF's lowest bit." ^long [] (Long/numberOfTrailingZeros (map-flag :member-of)))
+
+(defn- gep! "IRBuilder::CreateGEP(Ty, Ptr, Idx, Name) of a non-constant pointer: a getelementptr, not inbounds." [t p idx nm]
+  (l/emit! {:t 'ptr :name nm :form (fn [w] (list* 'getelementptr t (l/tv w p) (map #(l/tv w %) idx)))}))
+
+(defn- ud-mapper-array-init-or-del!
+  "emitUDMapperArrayInitOrDel: for an array (size above 1; at init also a base not the begin) the delete bit clear (init) or
+  set (del) branches to .omp.array..init (.del), where the whole array's component is pushed (its size in bytes, the map
+  type without TO and FROM, IMPLICIT), else to `exit`."
+  [handle base begin size map-type map-name esize exit init?]
+  (let [prefix (if init? ".init" ".del")
+        body (l/new-block)
+        i64 #(ir/c-int 'i64 %)
+        is-array (icmp! "sgt" size (i64 1) "omp.arrayinit.isarray")
+        del-bit (bin! 'and map-type (i64 (map-flag :delete)) nil [])
+        [c del-cond] (if init?
+                       (let [base-is-begin (icmp! "ne" base begin nil)
+                             c (bin! 'or is-array base-is-begin nil [])]
+                         [c (icmp! "eq" del-bit (i64 0) (platform-name ["omp.array" prefix ".delete"]))])
+                       [is-array (icmp! "ne" del-bit (i64 0) (platform-name ["omp.array" prefix ".delete"]))])
+        c (bin! 'and c del-cond nil [])]
+    (cfg/emit-condbr! c body exit)
+    (emit-block! body (platform-name ["omp.array" prefix]) false)
+    (let [asize (bin! 'mul size (i64 esize) nil [:nuw])
+          mt (bin! 'and map-type (i64 (bit-not (bit-or (map-flag :to) (map-flag :from)))) nil [])
+          mt (bin! 'or mt (i64 (map-flag :implicit)) nil [])]
+      (runtime-call! "__tgt_push_mapper_component" [handle base begin asize mt map-name] nil))))
+
+(defn emit-user-defined-mapper!
+  "emitUserDefinedMapper: the internal function `fname` (noinline nounwind, void(ptr handle, ptr base, ptr begin, i64 size, i64
+  type, ptr name), each parameter noundef): the size in elements (udiv exact), the array's init, then a loop over the elements
+  (omp.arraymap.head, body with the current element's phi) where `gen-map-info` (the point, the phi, the begin) gives the map
+  infos, each pushed (or passed to its own mapper, `custom-mapper` of its index) with its map type made from the caller's
+  (alloc, to, from or as is; a MEMBER_OF one shifted by the components so far), then the array's del and omp.done. The builder
+  back at its point. The function's pointer."
+  [gen-map-info elem-t fname custom-mapper preserve-member-of?]
+  (let [nf (internal-fn! fname '[ptr ptr ptr i64 i64 ptr] [] [])
+        _ (swap! nf assoc :fn-attrs (ir/attr-sort [:noinline :nounwind]) :param-attrs (vec (repeat 6 [:noundef])))
+        [handle base-in begin-in size-in map-type map-name] (:args @nf)
+        saved (cfg/ip)
+        i64 #(ir/c-int 'i64 %)]
+    (binding [l/*fn* nf l/*insert* (first (:blocks @nf)) l/*insert-before* nil]
+      (let [esize (ir/store-size elem-t)
+            size (bin! 'udiv size-in (i64 esize) nil [:exact])
+            ptr-end (gep! elem-t begin-in [size] nil)
+            head (l/new-block)]
+        (ud-mapper-array-init-or-del! handle base-in begin-in size map-type map-name esize head true)
+        (emit-block! head "omp.arraymap.head" false)
+        (let [body (l/new-block) done (l/new-block)
+              is-empty (icmp! "eq" begin-in ptr-end "omp.arraymap.isempty")]
+          (cfg/emit-condbr! is-empty done body)
+          (emit-block! body "omp.arraymap.body" false)
+          (let [[phi incoming] (phi! 'ptr "omp.arraymap.ptrcurrent")
+                _ (.add ^java.util.ArrayList incoming [begin-in head])
+                info (gen-map-info (cfg/ip) phi begin-in)
+                _ (cfg/set-ip-end! l/*insert*)
+                prev (runtime-call! "__tgt_mapper_num_components" [handle] nil)
+                shifted (bin! 'shl prev (i64 (flag-member-offset)) nil [])
+                last-b (atom body)
+                member-of-mask (unchecked-long 0xFFFF000000000000)]
+            (dotimes [i (count (:base info))]
+              (let [cur-base (nth (:base info) i) cur-begin (nth (:ptrs info) i) cur-size (nth (:sizes info) i)
+                    cur-name (if (seq (:names info)) (nth (:names info) i) (ir/c-null 'ptr))
+                    flags (long (nth (:types info) i))
+                    ori (i64 flags)
+                    member (if (and preserve-member-of? (zero? (bit-and flags member-of-mask)))
+                             ori
+                             (bin! 'add ori shifted nil [:nuw]))
+                    left (bin! 'and map-type (i64 (bit-or (map-flag :to) (map-flag :from))) nil [])
+                    [alloc-b alloc-else to-b to-else from-b end-b] (repeatedly 6 l/new-block)
+                    is-alloc (icmp! "eq" left (i64 0) nil)
+                    _ (cfg/emit-condbr! is-alloc alloc-b alloc-else)
+                    _ (emit-block! alloc-b "omp.type.alloc" false)
+                    alloc-mt (bin! 'and member (i64 (bit-not (bit-or (map-flag :to) (map-flag :from)))) nil [])
+                    _ (cfg/emit-br! end-b true)
+                    _ (emit-block! alloc-else "omp.type.alloc.else" false)
+                    is-to (icmp! "eq" left (i64 (map-flag :to)) nil)
+                    _ (cfg/emit-condbr! is-to to-b to-else)
+                    _ (emit-block! to-b "omp.type.to" false)
+                    to-mt (bin! 'and member (i64 (bit-not (map-flag :from))) nil [])
+                    _ (cfg/emit-br! end-b true)
+                    _ (emit-block! to-else "omp.type.to.else" false)
+                    is-from (icmp! "eq" left (i64 (map-flag :from)) nil)
+                    _ (cfg/emit-condbr! is-from from-b end-b)
+                    _ (emit-block! from-b "omp.type.from" false)
+                    from-mt (bin! 'and member (i64 (bit-not (map-flag :to))) nil [])
+                    _ (emit-block! end-b "omp.type.end" false)
+                    _ (reset! last-b end-b)
+                    [cur-mt mt-in] (phi! 'i64 "omp.maptype")
+                    ;; the control's broken rule :omp: the alloc and to arms' map types swapped
+                    _ (doseq [x (if (ir/*broken* :omp)
+                                  [[to-mt alloc-b] [alloc-mt to-b] [from-mt from-b] [member to-else]]
+                                  [[alloc-mt alloc-b] [to-mt to-b] [from-mt from-b] [member to-else]])]
+                        (.add ^java.util.ArrayList mt-in x))
+                    args [handle cur-base cur-begin cur-size cur-mt cur-name]]
+                (if-let [child (custom-mapper i)]
+                  (l/call-value! child (list 'fn 'void '[ptr ptr ptr i64 i64 ptr]) args {:fn-attrs [:nounwind]})
+                  (runtime-call! "__tgt_push_mapper_component" args nil))))
+            (let [nxt (gep! elem-t phi [(ir/c-int 'i32 1)] "omp.arraymap.next")
+                  _ (.add ^java.util.ArrayList incoming [nxt @last-b])
+                  is-done (icmp! "eq" nxt ptr-end "omp.arraymap.isdone")
+                  exit (l/new-block)]
+              (cfg/emit-condbr! is-done exit body)
+              (emit-block! exit "omp.arraymap.exit" false)
+              (ud-mapper-array-init-or-del! handle base-in begin-in size map-type map-name esize done false)
+              (emit-block! done "omp.done" true)
+              (cfg/emit-ret-void!))))))
+    (cfg/restore-ip! saved)
+    (ir/c-global 'ptr (:name @nf))))
