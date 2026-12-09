@@ -660,6 +660,14 @@ WB3c, and `auxiliary/WordBreakTest.txt` (298,862 bytes, SHA-256 `ad985d57...38e8
 21:48:43 GMT`): UAX #29's conformance cases, read (not copied) by si's unit test `go/arbace/scm/wordbreak_test.ae`; pinned by SHA-256 in
 `test/scheme/ucd.edn`); each file says so in its docstring or header.
 
+Outside `arbace/`, the same rule for one more vendored tree of Java forms: `jvm/alliin/java/` and `jvm/alliin/module-info.ae`
+(JV5, 2026-12-09; doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: JV5 (in progress)") are alliin's decompiler, `src/alliin.decompiler/share/classes`
+of https://github.com/arbace/alliin (private) at `6b82f937bb728f197f90b6e16c66774d126f4c80`, a reduced derivative of Vineflower
+(https://github.com/Vineflower/vineflower, inferred 1.12.0, `b8273988af850e8cfb234ca08d129058502b032f`), harvested byte for byte as
+`jvm/alliin/alliin-decompiler-6b82f937.tar.xz` (2026-12-08, `jvm/alliin/provenance.edn`) and read from that archive by repr/java
+(`bin/javad vendor convert`, `verify`; provenance `jvm/alliin/forms.edn`); each file's header names alliin's path. Built as an Arbace
+program (`jvm/alliin/program.edn`, `bin/javad build`).
+
 The converted files keep their Java file's notice as a comment; which license covers which file
 is stated only in [LICENSE.md](../LICENSE.md). Details, the renaming rules and how to build and
 run it: [VENDOR-NOTES.md](VENDOR-NOTES.md).

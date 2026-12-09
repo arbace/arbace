@@ -1,0 +1,224 @@
+#!/bin/bash
+# javad, alliin's decompiler on Arbace (doc/classes/CLASSFILE-CROP-SURVEY.md, JV5, JVS4 (a), JVS16 (a);
+# "As built: JV5 (in progress)"): alliin's src/alliin.decompiler at 6b82f937 (github.com/arbace/alliin, a
+# Vineflower 1.12.0 derivative; jvm/alliin/provenance.edn), harvested as jvm/alliin/alliin-decompiler-6b82f937.tar.xz,
+# read by repr/java into Java forms (jvm/alliin/java/), built as an Arbace program (jvm/alliin/program.edn, its
+# :main-class decompiler.main.decompiler.ConsoleDecompiler: bin/arbace-go --build-program jvm/alliin).
+#
+#   bin/javad vendor convert [OUT]
+#                       the archive extracted into .tmp/javad/src (every member checked by
+#                       jvm/alliin/alliin-decompiler-6b82f937.sha256), its 281 files read by bin/repr-java read
+#                       --check (on javac's tool executable, REPR_JAVA_EXE; the vendoring tools' read,
+#                       bin/lib/repr-java/host.bash's repr_java_vendor_read: without javac by default, a file
+#                       that meets what only javac answers read again by javac), the headers naming alliin's
+#                       paths (--origins), into OUT (default jvm/alliin/java), the read's report and the
+#                       no-javac report kept in .tmp/javad/convert/, module-info's form beside OUT
+#                       (jvm/alliin/module-info.ae: the program is built on the class path), and
+#                       jvm/alliin/forms.edn, the forms' provenance (written only when OUT is the default)
+#   bin/javad vendor verify
+#                       convert into .tmp/javad/verify/java and compare with jvm/alliin/java byte for byte,
+#                       and the provenance but its :host line
+#   bin/javad build     bin/arbace-go --build-program jvm/alliin (heavy: a whole-program j2g run; under the
+#                       big lock, bin/heavy-lock, unless ARBACE_HEAVY_HELD); prints the executable
+#   bin/javad run ARG...
+#                       the built executable (bin/arbace-go's programs/javad/ARCH/javad) with ARG...
+#   bin/javad check [p1] [self]
+#                       JV5's exit, against test/jvm/alliin/oracle-jv5.edn (alliin on the JVM, recorded once by hand):
+#                       p1, P1's 7 classes of the own platform's java.base decompiled by javad on Arbace, plain and -g,
+#                       each output byte for byte the JVM's; self, the decompiler's 281 sources compiled by javac on
+#                       Arbace (bin/repr-java javac, alliin's make/make.sh:40's options) into its 445 class files (their
+#                       manifest against the JVM javac's), decompiled -g by javad on Arbace (byte for byte the vendored
+#                       sources: the JVM's output) and compiled again, each class file equal (the self-decompilation
+#                       fixpoint on Arbace). Every run is javad's invocation of the record: --include-runtime= and
+#                       -e= the own platform's java.base (ARBACE_GATE_EXES/platform-PIN20). Work in .tmp/javad/check
+#
+# Environment: REPR_JAVA_EXE (bin/repr-java's), REPR_JAVA_STALE_OK=1 (a javac tool whose key is not the
+# checkout's, recorded in forms.edn's :host), REPR_JAVA_VENDOR_READ (native or javac).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+commit=6b82f937
+arch=$root/jvm/alliin/alliin-decompiler-$commit.tar.xz
+sums=$root/jvm/alliin/alliin-decompiler-$commit.sha256
+prefix=alliin-$commit/src/alliin.decompiler/share/classes
+work=$root/.tmp/javad
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+
+# extract DIR: the archive into DIR, every member checked against the pins
+extract() {
+  local d=$1
+  rm -rf "$d"; mkdir -p "$d"
+  (cd "$d" && grep -F " $(basename "$arch")" "$sums" | sed "s| .*| $arch|" | sha256sum -c --quiet -) \
+    || { echo "javad: $arch is not its pin" >&2; return 1; }
+  tar -xJf "$arch" -C "$d"
+  (cd "$d" && grep -v -F " $(basename "$arch")" "$sums" | sha256sum -c --quiet -) \
+    || { echo "javad: the extracted members are not their pins" >&2; return 1; }
+}
+
+# origins SRC: {path "origin"} for repr/java's --origins (each header names alliin's file at the commit)
+origins() {
+  echo "{"
+  (cd "$1" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort) | while read -r p; do
+    echo "\"$p\" \"github.com/arbace/alliin $commit src/alliin.decompiler/share/classes/$p (jvm/alliin/alliin-decompiler-$commit.tar.xz)\""
+  done
+  echo "}"
+}
+
+# convert OUT LOGDIR: the read into OUT
+convert() {
+  local out=$1 logs=$2 src ro n
+  src=$work/src/$prefix
+  extract "$work/src"
+  mkdir -p "$logs"
+  origins "$src" > "$logs/origins.edn"
+  . "$root/bin/lib/repr-java/host.bash"
+  ro=$(repr_java_vendor_read_opts)
+  n=$(find "$src" -name '*.java' | wc -l)
+  rm -rf "$out"
+  echo "== bin/repr-java read --check $ro (alliin's $n files) into ${out#$root/}" >&2
+  (cd "$root" && bin/repr-java read --check $ro --origins "$logs/origins.edn" "$out" "$src") > "$logs/read.log" 2>&1 \
+    || { tail -20 "$logs/read.log" >&2; echo "javad: the read failed ($logs/read.log)" >&2; return 1; }
+  repr_java_nojavac_take "$out" "$logs"
+  [ ! -f "$out/repr-java-report.edn" ] || mv "$out/repr-java-report.edn" "$logs/"
+  # module-info's form (defmodule, a no-op in Arbace) beside the program's java/, not in it: the program is built on
+  # the class path, as bin/java-project leaves module-info.java out
+  mv "$out/module-info.ae" "$(dirname "$out")/module-info.ae"
+  tail -1 "$logs/read.log" >&2
+  grep '^no javac: ' "$logs/read.log" >&2 || true
+  grep -q "^$n Java files, $n converted, 0 failed, 0 javac errors, .* 0 unreadable" "$logs/read.log" \
+    || { echo "javad: not every file converted ($logs/read.log)" >&2; return 1; }
+}
+
+# provenance: the forms' provenance, jvm/alliin/forms.edn
+provenance() {
+  local host forms
+  . "$root/bin/lib/repr-java/host.bash"
+  host=$(REPR_JAVA_STALE_OK=${REPR_JAVA_STALE_OK:-} repr_java_host 2>/dev/null || echo "arbace-javac stale")
+  forms=$(cd "$root/jvm/alliin" && find java module-info.ae -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64)
+  echo ";; The provenance of jvm/alliin/java/ (bin/javad vendor convert; doc/classes/CLASSFILE-CROP-SURVEY.md, JV5): alliin's"
+  echo ";; decompiler read by repr/java into Java forms. Written by bin/javad vendor convert; verify compares it but its :host line."
+  echo "{:alliin {:repo \"github.com/arbace/alliin\" :commit \"6b82f937bb728f197f90b6e16c66774d126f4c80\""
+  echo "          :archive \"jvm/alliin/alliin-decompiler-$commit.tar.xz\" :sha256 \"$(sha256sum < "$arch" | cut -c1-64)\""
+  echo "          :root \"$prefix\" :files $(find "$work/src/$prefix" -name '*.java' | wc -l)}"
+  echo " :jdk \"$(repr_java_platform)\""
+  echo " :converter {:repr-java \"$(repr_java_reader_hash)\""
+  echo "             :read :$(repr_java_vendor_read)"
+  echo "             :host \"$host\"}"
+  echo " :forms {:files $(cd "$root/jvm/alliin" && find java module-info.ae -type f | wc -l) :sha256 \"$forms\""
+  echo "         :manifest \"cd jvm/alliin && find java module-info.ae -type f | LC_ALL=C sort | xargs -d '\\\\n' sha256sum | sha256sum\"}}"
+}
+
+oracle=$root/test/jvm/alliin/oracle-jv5.edn
+manifest() { (cd "$1" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64); }
+# oracle_get FORM: the Clojure expression FORM over the record (bound to r), printed, on the tools' host
+oracle_get() { local h; h=$(. "$root/bin/lib/host.bash" && arbace_host_exe) || return 1
+  "$h" -e "(let [r (read-string (slurp \"$oracle\"))] (print $1))"; }
+platform_java_base() {
+  local d; d=$(. "$root/bin/lib/gate-cache.bash" && arbace_gate_exes "$root")/platform-$(sha256sum < "$root/jdk/javac/platform.sha256" | cut -c1-20)
+  [ -f "$d/ok" ] || { echo "javad: no own platform $d (bin/javac-vendor platform-cache)" >&2; return 1; }
+  echo "$d/modules/java.base"
+}
+javad_exe() {
+  local a; a=$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)
+  local e=${JAVAD_EXE:-$root/target/arbace-go/programs/javad/$a/javad}
+  [ -x "$e" ] || { echo "javad: no $e (bin/javad build)" >&2; return 1; }
+  echo "$e"
+}
+# timed LOG CMD...: CMD with its output in LOG, its wall seconds and peak RSS appended (busybox time -v)
+timed() { local log=$1; shift; /usr/bin/time -v "$@" > "$log" 2>&1; local st=$?
+  echo "   $(grep -E 'Elapsed' "$log" | sed 's/.*: //') wall, $(grep -E 'Maximum resident' "$log" | sed 's/.*: //') KB peak" >&2; return $st; }
+
+check_p1() {
+  local exe plat c=$work/check/p1 st=0 v f want got
+  exe=$(javad_exe) && plat=$(platform_java_base) || return 1
+  rm -rf "$c"; mkdir -p "$c/in1/java/util"
+  cp "$plat"/java/util/ArrayList*.class "$c/in1/java/util/"
+  oracle_get '(doseq [[k v] (sort (:inputs (second (:runs r))))] (println (str v "  " k)))' > "$c/inputs.sha256"
+  (cd "$c/in1" && sha256sum -c --quiet "$c/inputs.sha256") || { echo "javad: check p1: the platform's ArrayList classes are not the record's" >&2; return 1; }
+  for v in plain g; do
+    echo "== javad on Arbace: P1 ($v)" >&2
+    timed "$c/$v.log" "$exe" --include-runtime= $([ $v = g ] && echo -g) -s -e="$plat" "$c/in1" "$c/out-$v" || { tail "$c/$v.log" >&2; st=1; continue; }
+    want=$(oracle_get "(get-in (some #(when (= :p1-$v (:id %)) %) (:runs r)) [:outputs \"java/util/ArrayList.java\" :sha256])")
+    got=$(sha256sum < "$c/out-$v/java/util/ArrayList.java" 2>/dev/null | cut -c1-64)
+    n=$(find "$c/out-$v" -type f | wc -l)
+    if [ "$got" = "$want" ] && [ "$n" = 1 ]; then echo "ok   P1 $v: java/util/ArrayList.java byte for byte the JVM's ($want)" >&2
+    else echo "FAIL P1 $v: $n files, ArrayList.java ${got:-absent}, the JVM's $want" >&2; st=1; fi
+  done
+  return $st
+}
+
+check_self() {
+  local exe plat c=$work/check/self st=0 src want got nd
+  exe=$(javad_exe) && plat=$(platform_java_base) || return 1
+  rm -rf "$c"; mkdir -p "$c"
+  extract "$c/r0"
+  src=$c/r0/alliin-$commit/src
+  echo "== javac on Arbace: the decompiler's sources (round 0)" >&2
+  timed "$c/javac0.log" "$root/bin/repr-java" javac -g --module-version 0.1 --module-source-path "$src/*/share/classes" -d "$c/mods0" -m alliin.decompiler \
+    || { tail "$c/javac0.log" >&2; return 1; }
+  want=$(oracle_get '(:manifest (:build r))')
+  got=$(manifest "$c/mods0/alliin.decompiler")
+  echo "$([ "$got" = "$want" ] && echo 'ok  ' || echo 'note') round 0's $(find "$c/mods0" -name '*.class' | wc -l) class files ($got), the JVM javac's $want" >&2
+  echo "== javad on Arbace: the decompiler's class files, -g" >&2
+  mkdir -p "$c/r1/src/alliin.decompiler/share/classes"
+  timed "$c/self.log" "$exe" --include-runtime= -g -s -e="$plat" "$c/mods0/alliin.decompiler" "$c/r1/src/alliin.decompiler/share/classes" \
+    || { tail "$c/self.log" >&2; return 1; }
+  nd=$(diff -rq "$src/alliin.decompiler/share/classes" "$c/r1/src/alliin.decompiler/share/classes" | tee "$c/self.diff" | wc -l)
+  got=$(manifest "$c/r1/src/alliin.decompiler/share/classes")
+  want=$(oracle_get '(:manifest (first (:runs r)))')
+  if [ "$nd" = 0 ] && [ "$got" = "$want" ]; then echo "ok   self: 281 of 281 sources byte for byte the JVM's (the vendored sources, $want)" >&2
+  else echo "FAIL self: $nd files differ from the vendored sources ($c/self.diff)" >&2; st=1; fi
+  echo "== javac on Arbace: the decompiled sources (round 1)" >&2
+  timed "$c/javac1.log" "$root/bin/repr-java" javac -g --module-version 0.1 --module-source-path "$c/r1/src/*/share/classes" -d "$c/mods1" -m alliin.decompiler \
+    || { tail "$c/javac1.log" >&2; return 1; }
+  nd=$(diff -rq "$c/mods0" "$c/mods1" | tee "$c/fixpoint.diff" | wc -l)
+  if [ "$nd" = 0 ]; then echo "ok   fixpoint: $(find "$c/mods1" -name '*.class' | wc -l) class files of round 1 equal to round 0's, byte for byte" >&2
+  else echo "FAIL fixpoint: $nd differ ($c/fixpoint.diff)" >&2; st=1; fi
+  return $st
+}
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case $cmd in
+  vendor)
+    v=${1:-}; [ $# -gt 0 ] && shift
+    case $v in
+      convert)
+        out=${1:-$root/jvm/alliin/java}
+        convert "$out" "$work/convert"
+        if [ "$out" = "$root/jvm/alliin/java" ]; then
+          provenance > "$root/jvm/alliin/forms.edn"
+          echo "javad: jvm/alliin/java ($(find "$out" -type f | wc -l) files), jvm/alliin/forms.edn" >&2
+        fi ;;
+      verify)
+        convert "$work/verify/java" "$work/verify"
+        st=0
+        { diff -r "$root/jvm/alliin/java" "$work/verify/java"; diff "$root/jvm/alliin/module-info.ae" "$work/verify/module-info.ae"; } > "$work/verify/diff.txt" \
+          && echo "javad: verify: jvm/alliin/java equal to a fresh read, byte for byte" >&2 \
+          || { echo "javad: verify: jvm/alliin/java differs from a fresh read ($work/verify/diff.txt)" >&2; st=1; }
+        a=$(mktemp); b=$(mktemp)
+        grep -v '^ *:host ' "$root/jvm/alliin/forms.edn" > "$a"
+        provenance | grep -v '^ *:host ' > "$b"
+        cmp -s "$a" "$b" && echo "javad: verify: jvm/alliin/forms.edn is the read's" >&2 \
+          || { diff "$a" "$b" >&2 || true; echo "javad: verify: jvm/alliin/forms.edn differs" >&2; st=1; }
+        rm -f "$a" "$b"
+        exit $st ;;
+      *) usage ;;
+    esac ;;
+  build)
+    if [ -n "${ARBACE_HEAVY_HELD:-}" ]; then exec "$root/bin/arbace-go" --build-program "$root/jvm/alliin" "$@"
+    else HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-24} exec "$root/bin/heavy-lock" "$root/bin/arbace-go" --build-program "$root/jvm/alliin" "$@"; fi ;;
+  run)
+    a=$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)
+    exe=$root/target/arbace-go/programs/javad/$a/javad
+    [ -x "$exe" ] || { echo "javad: no $exe (bin/javad build)" >&2; exit 1; }
+    exec "$exe" "$@" ;;
+  check)
+    [ $# -gt 0 ] || set -- p1 self
+    st=0
+    for p in "$@"; do
+      case $p in p1) check_p1 || st=1 ;; self) check_self || st=1 ;; *) usage ;; esac
+    done
+    exit $st ;;
+  *) usage ;;
+esac
