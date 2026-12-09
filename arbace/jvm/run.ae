@@ -35,6 +35,21 @@
     (super. parent)
     (set! (.-roots this) roots)
     (set! (.-zips this) (java.util.HashMap.)))
+  ;; the system class loader's (java.system.class.loader names this class: JVS24 (a)): the class path java.class.path's,
+  ;; as the JVM's application class loader reads it
+  (constructor ^:public [this ^ClassLoader parent]
+    (super. parent)
+    (set! (.-roots this) (Loader/roots (System/getProperty "java.class.path" ".")))
+    (set! (.-zips this) (java.util.HashMap.)))
+
+  (method ^:public ^:static roots ^Object/1 [^String cp]
+    (let [es (.split cp ":")
+          l (java.util.ArrayList.)]
+      (loop [^int i 0]
+        (when (< i (alength es))
+          (when (not (.isEmpty (aget es i))) (.add l (File. (aget es i))))
+          (recur (unchecked-inc-int i))))
+      (.toArray l)))
 
   ;; one class at a time (the JVM's loader by its class loading lock: two threads asking for one class define it once,
   ;; java/lang/StackWalker/MultiThreadStackWalk)
@@ -88,6 +103,13 @@
   (method ^:public define ^Class [this ^String name ^byte/1 b]
     (.defineClass this name b 0 (alength b)))
 
+  ;; a resource the parent's first, else the class path's (ClassLoader.getResource's delegation; the world's ClassLoader
+  ;; asks no findResource of a subclass): a test's getSystemResourceAsStream of its class file when this is the system
+  ;; class loader
+  (method ^:public getResource ^java.net.URL [this ^String name]
+    (let [u (.getResource (.getParent this) name)]
+      (if (some? u) u (.findResource this name))))
+
   (method ^:protected findResource ^java.net.URL [this ^String name]
     (loop [^int i 0]
       (if (< i (alength roots))
@@ -106,6 +128,18 @@
   ^arbace.jvm.run.Loader [cp]
   (let [es (if (string? cp) (remove str/blank? (str/split cp #":")) cp)]
     (arbace.jvm.run.Loader. (ClassLoader/getSystemClassLoader) (object-array (map #(File. ^String %) es)))))
+
+(defn system-loader
+  "The system class loader a Loader over class path cp (':'-separated), as the JVM's application class loader is (JV4,
+  JVS24 (a)): java.class.path set to cp and java.system.class.loader naming Loader, which jrt's getSystemClassLoader makes
+  with the application loader as its parent; a test's ClassLoader() then has it as its parent, and its
+  getSystemResourceAsStream reads the class path (compiler/c1/TestClassConstantPatching). An executable whose
+  getSystemClassLoader does not honor the property (before JV4's batch): a Loader of its own, as loader makes it."
+  ^arbace.jvm.run.Loader [^String cp]
+  (System/setProperty "java.class.path" cp)
+  (System/setProperty "java.system.class.loader" "arbace.jvm.run.Loader")
+  (let [l (ClassLoader/getSystemClassLoader)]
+    (if (instance? arbace.jvm.run.Loader l) l (loader cp))))
 
 (defn- one-line [s] (str/replace (str s) #"\s*\n\s*" " "))
 
@@ -210,7 +244,7 @@
     (when-not main
       (.println System/err "usage: EXE -m arbace.jvm.run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...] | --init NS [PRE...]")
       (System/exit 2))
-    (let [l (loader cp)]
+    (let [l (if (or child (= main "--init")) (loader cp) (system-loader cp))]
       (set! (.-childFirst l) child)
       (if (= main "--init")
           (init-ns l (first args) (rest args))
