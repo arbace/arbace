@@ -329,6 +329,65 @@
       (catch LinkageError e (throw e))
       (catch Throwable _ nil))))
 
+;; the lifter's own world (doc/jvm/B2J.md, "The lifter's world"): b2j's lifter, the forms' analyzer and interpreter are the
+;; executable's namespaces, called through their vars; a lifted namespace (the frozen jar's arbace.core, arbace.core.protocols)
+;; rebinds those vars' roots to its lifted fns, whose classes the lifter would then need to define the classes they need. While
+;; the lifter runs, each var it found at its start takes back that root (the program's waits in loadClass, as the JVM's
+;; class loading is the VM's own), the program's put back after. Written in interop alone: the vars of arbace.core may be the
+;; program's when it starts.
+
+(def ^:private world-vars (object-array 0))
+(def ^:private world-roots (object-array 0))
+(def ^:private world-metas (object-array 0))
+
+(defn- snapshot-world!
+  "The executable's vars and their roots, once, before any class path's class is defined."
+  []
+  (when (zero? (alength ^objects world-vars))
+    (let [vs (vec (for [n (all-ns) v (vals (ns-interns n)) :when (.hasRoot ^arbace.lang.Var v)] v))]
+      (alter-var-root #'world-roots (constantly (object-array (map #(.getRawRoot ^arbace.lang.Var %) vs))))
+      (alter-var-root #'world-metas (constantly (object-array (map #(.meta ^arbace.lang.Var %) vs))))
+      (alter-var-root #'world-vars (constantly (object-array vs))))))
+
+(def ^:private in-lifter (java.lang.ThreadLocal.))
+
+(defn- in-world
+  "(f) with the executable's roots of its vars (nested calls run f alone)."
+  [^arbace.lang.IFn f]
+  ;; no fn of arbace.core here but those it inlines (nil?, identical?, aget, alength, <): the program may hold their vars
+  (if (nil? (.get ^java.lang.ThreadLocal in-lifter))
+    (let [^objects vs world-vars
+          ^objects ws world-roots
+          ^objects wm world-metas
+          n (alength vs)
+          ^objects cur (object-array n)
+          ^objects cm (object-array n)]
+      (loop [i 0]
+        (when (< i n)
+          (let [^arbace.lang.Var v (aget vs i)
+                r (.getRawRoot v)]
+            (aset cur i r)
+            (aset cm i (.meta v))
+            (when-not (identical? r (aget ws i)) (.bindRoot v (aget ws i)))
+            ;; its meta too: the program's initializer sets a var's meta before its macro flag (a macro's var then none)
+            (when-not (identical? (aget cm i) (aget wm i)) (.resetMeta v (aget wm i))))
+          (recur (unchecked-inc i))))
+      (.set ^java.lang.ThreadLocal in-lifter java.lang.Boolean/TRUE)
+      (try
+        (.invoke f)
+        (finally
+          (.set ^java.lang.ThreadLocal in-lifter nil)
+          ;; the program's roots back, but a var something set while the lifter ran keeps that root
+          (loop [i 0]
+            (when (< i n)
+              (let [^arbace.lang.Var v (aget vs i)]
+                (when-not (identical? (aget cur i) (aget ws i))
+                  (when (identical? (.getRawRoot v) (aget ws i)) (.bindRoot v (aget cur i))))
+                (when-not (identical? (aget cm i) (aget wm i))
+                  (when (identical? (.meta v) (aget wm i)) (.resetMeta v (aget cm i)))))
+              (recur (unchecked-inc i)))))))
+    (.invoke f)))
+
 (defn- lazy-bodies!
   "The bodies of the nest's classes (klasses: {internal-name Klass}) left to be built on their first call (those that name a
   class declared as a sibling) load, before that build, the class path's classes their class file names: the JVM resolves a
@@ -342,9 +401,11 @@
                          (let [^arbace.lang.IFn b (.-builder m)]
                            (set! (.-builder m)
                                  (fn [mt]
-                                   (doseq [t @names :when (not (contains? (:defined @(state l)) t))]
-                                     (try (.loadClass l (dotted t)) (catch ClassNotFoundException _ nil)))
-                                   (.invoke b mt))))))]]
+                                   (in-world
+                                     (fn []
+                                       (doseq [t @names :when (not (contains? (:defined @(state l)) t))]
+                                         (try (.loadClass l (dotted t)) (catch ClassNotFoundException _ nil)))
+                                       (.invoke b mt))))))))]]
     (doseq [[_ m] (concat (.-methods k) (.-ctors k))] (wrap m))
     (let [c (.-clinit k)]
       (when (instance? arbace.lang.Compiler$CF$CallI c) (wrap (.-m ^arbace.lang.Compiler$CF$CallI c))))))
@@ -412,12 +473,13 @@
                         (get classes n))))
                 (finally (swap! st update :loading #(reduce disj % nest))))))))))
 
-(set! arbace.jvm.b2j.Loader/definer (fn [l name] (let [c (define-on-demand l name)] (when (class? c) c))))
+(set! arbace.jvm.b2j.Loader/definer (fn [l name] (in-world (fn [] (let [c (define-on-demand l name)] (when (class? c) c))))))
 
 (defn loader
   "A b2j Loader over class path cp (':'-separated, or a seq of entries), its parent the system class loader; child-first
   when asked. Its classes are lifted and defined as they are first loaded."
   ^arbace.jvm.b2j.Loader [cp & {:keys [child-first]}]
+  (snapshot-world!)
   (let [l (arbace.jvm.b2j.Loader. (ClassLoader/getSystemClassLoader) (run/loader (entries cp)))]
     (set! (.-childFirst l) (boolean child-first))
     l))
