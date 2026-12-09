@@ -2248,6 +2248,14 @@ covers what.
   `mlir/lib/AsmParser/AsmParserState.cpp`'s operation definitions, of `llvm/lib/Support/RewriteBuffer.cpp`,
   `llvm/include/llvm/ADT/RewriteBuffer.h` and `llvm/lib/Support/DeltaTree.cpp`'s offsets (`getMappedOffset`, `getDeltaAt`),
   read from the same tarball, and of `llvm/lib/Support/Regex.cpp`'s `Regex::sub`, under the same license; no code is copied.
+  Since queue 633's P7 also `arbace/repr/mlir/irdl.ae` (`arbace.repr.mlir.irdl`, print-check's mlir-opt `--irdl-file`): a hand
+  port of `mlir/lib/Tools/mlir-opt/MlirOptMain.cpp`'s `loadIRDLDialects`, `mlir/lib/Dialect/IRDL/IRDLLoading.cpp`
+  (`loadDialects`, `createVerifier`, `irdlOpVerifier`, `irdlRegionVerifier`, `getSegmentSizes`, `getAttrOrTypeVerifier`,
+  `checkCorrectAnyOf`, `getBases`), `mlir/lib/Dialect/IRDL/IRDLVerifiers.cpp` (`ConstraintVerifier` and the constraints),
+  `mlir/lib/Dialect/IRDL/IR/IRDLOps.cpp`'s `getVerifier`s, `IRDLSymbols.cpp`'s `lookupSymbolNearDialect` and
+  `mlir/lib/IR/ExtensibleDialect.cpp`'s `typeOrAttrParser`, `typeOrAttrPrinter` and `DynamicDialect::parseType` and
+  `parseAttribute`, with the builtin types' and attributes' mnemonics of `BuiltinTypes.td` and `BuiltinAttributes.td`, read
+  from the same tarball, under the same license; no code is copied.
 - `arbace/repr/mlir/ops/test_syntax.ae`, `pdl.ae`, `smt.ae`, `wasmssa.ae`, `tosa.ae`, `omp_cli.ae`, `amdgpu.ae`,
   `ml_program.ae`, `sparse_tensor.ae`, `shape.ae`, `async.ae`, `spirv.ae` and `openacc.ae` (`arbace.repr.mlir.ops.test-syntax`,
   `.pdl`, `.smt`, `.wasmssa`, `.tosa`, `.omp-cli`, `.amdgpu`, `.ml-program`, `.sparse-tensor`, `.shape`, `.async`, `.spirv`,
