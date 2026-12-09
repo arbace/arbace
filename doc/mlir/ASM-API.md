@@ -258,7 +258,10 @@ included. `print-region`'s `{` ends the op's current mode :full item and its `}`
   `aliases` shape.
 - `arbace.repr.mlir.builtin/*allow-unregistered-dialect*` (true by default): bound to false, a dialect symbol of a dialect mlir-opt
   does not register (`asm/registered-dialect?`: builtin, the ODS table's, those registered outside it) fails as OpaqueAttr::verify
-  and OpaqueType::verify fail at parse time (`... attribute created with unregistered dialect ...`, at parseExtendedSymbol's loc).
+  and OpaqueType::verify fail at parse time (`... attribute created with unregistered dialect ...`, at parseExtendedSymbol's loc),
+  and since queue 633 P7, the reader's one flag as MLIRContext has one, a generic op neither registered nor of a registered
+  dialect is refused at the token after its name (`operation being parsed with an unregistered dialect ...`, Parser.cpp:1541-1553;
+  P5's `generic/*allow-unregistered*` before).
 - The reader's errors (`{:mlir/error MSG :at N :line L :col C}`) follow Parser::emitError: at the end of the text one character back;
   an error token current means the lexer's error is reported in place of the parser's (Parser.cpp:240's abandon); `l/wrong-token!`
   is emitWrongTokenError (back over blank lines and line comments). `:mlir/notes [[AT MSG] ...]` the notes attached to the error
