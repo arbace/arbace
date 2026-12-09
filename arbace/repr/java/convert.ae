@@ -2480,6 +2480,101 @@
   [env ctx t]
   (do-form (stmts env ctx [t])))
 
+;;; A repeated else branch emitted once (doc/classes/SPEC.md §5.8, "An else branch emitted once"; JV5's gap A).
+;; cond-form repeats a branch once per test that leads to it: the else of x instanceof T t && c twice,
+;; as (if-instance [t x] (if c THEN ELSE) ELSE). Nested in each other's else branches the copies multiply
+;; (alliin's AssignmentExprent.inferDefinitionGenerics: 2 KB of Java per branch became 372,665 lines of
+;; forms). An if statement whose else branch would add more than `once-bound` characters of Java text (its
+;; text, its own repetitions counted, times its copies less one) emits it once, after a label the then
+;; branch leaves:
+;;   (label :once-N TEST ELSE) FALL...
+;; TEST is cond-form's tests with each of the else's places (do) (it falls through to ELSE; a nil would
+;; simplify into a when) and the then branch as (do THEN... (break :once-N)) (the break when THEN can
+;; complete normally); THEN's jumps explicit, ELSE's that are ctx's normal completion elided (its end is
+;; the label's), neither in a value position; ctx's :fall after the label when the if can complete
+;; normally; N the label's depth among once labels. The printer unfolds the label into cond-form's shape
+;; (print.ae's unfold-once) and folds that into the source's && as before. Only the else (the && chains the
+;; printer folds); a repeated then (||) stays repeated. The measure is the source text's (positions are
+;; the same for javac's trees and the native parser's), so both fronts decide alike. The bound, 20,000, is
+;; nine times the largest such else in jdk26u's sources and tests and the repository's Java (2,208, Gen.java),
+;; so every committed corpus converts as before (2026-12-09, JV5); alliin's six largest are emitted once.
+
+(def ^:private once-bound
+  "The characters of Java text a repeated else branch may add before it is emitted once."
+  20000)
+
+(defn- pattern-copies
+  "[then else]: how many times cond-form emits each branch of condition `c`."
+  [c]
+  (let [c (tr/skip-parens c)
+        tg (tr/tag-name c)]
+    (cond
+      (pattern-instanceof? c) [1 1]
+      (and (= tg "NOT") (has-patterns? (tr/f c :arg)))
+      (let [[t e] (pattern-copies (tr/f c :arg))] [e t])
+      (and (= tg "AND") (has-patterns? c))
+      (let [[t1 e1] (pattern-copies (tr/f c :lhs)) [t2 e2] (pattern-copies (tr/f c :rhs))]
+        [(* t1 t2) (+ e1 (* t1 e2))])
+      (and (= tg "OR") (has-patterns? c))
+      (let [[t1 e1] (pattern-copies (tr/f c :lhs)) [t2 e2] (pattern-copies (tr/f c :rhs))]
+        [(+ t1 (* e1 t2)) (* e1 e2)])
+      :else [1 1])))
+
+(defn- text-len ^long [t] (if (some? t) (- (tr/end t) (tr/start t)) 0))
+
+(declare dup-extra)
+
+(defn- dup-info
+  "{:copies [then else] :size [then else] :once side}: for an if statement or conditional `t` whose
+  condition has patterns, how often cond-form emits each branch, each branch's text with its own
+  repetitions, and the branch an if statement emits once (:else, or nil)."
+  [t]
+  (let [[a b] (if (tr/is? t :IF) [(tr/f t :thenpart) (tr/f t :elsepart)] [(tr/f t :truepart) (tr/f t :falsepart)])
+        [ct ce] (pattern-copies (tr/f t :cond))
+        sa (+ (text-len a) (dup-extra a))
+        sb (+ (text-len b) (dup-extra b))
+        xe (* (dec ce) sb)]
+    {:copies [ct ce] :size [sa sb]
+     :once (when (and (tr/is? t :IF) (> xe once-bound)) :else)}))
+
+(defn- dup-extra
+  "The characters of Java text cond-form's repetitions add to tree `t` (nil allowed) beyond its own."
+  ^long [t]
+  (cond
+    (nil? t) 0
+    (and (#{:IF :CONDEXPR} (tr/tag t)) (has-patterns? (tr/f t :cond)))
+    (let [{[ct ce] :copies [sa sb] :size once :once} (dup-info t)
+          [a b] (if (tr/is? t :IF) [(tr/f t :thenpart) (tr/f t :elsepart)] [(tr/f t :truepart) (tr/f t :falsepart)])]
+      (+ (dup-extra (tr/f t :cond))
+         (- (* ct sa) (text-len a))
+         (- (* (if (= once :else) 1 ce) sb) (text-len b))))
+    :else (reduce + 0 (map dup-extra (tree-children t)))))
+
+(defn- once-kw
+  "The label of an if statement that emits a branch once: :once-N, N its depth among the once labels around
+  it (a label of its own for each nested one; a Java label has no hyphen)."
+  [env]
+  (keyword (str "once-" (inc (:once-depth env 0)))))
+
+(defn- once-if
+  "The forms of if statement `i` (its condition with patterns) that emit its else branch once (above)."
+  [env ctx i]
+  (let [kw (once-kw env)
+        env (assoc env :once-depth (inc (:once-depth env 0)))
+        ;; U, the other branch, leaves the label: its jumps explicit, (break kw) where it completes normally
+        ctx-u {:fall [] :jumps {} :vpos nil}
+        ;; R, after the label: the jumps that are ctx's normal completion complete it, as its end does
+        ctx-r {:fall [] :jumps (into {} (for [[k v] (:jumps ctx) :when (= v (:fall ctx))] [k []])) :vpos nil}
+        u (tr/f i :thenpart) r (tr/f i :elsepart)
+        leaf (fn [e] (apply list 'do (concat (when u (stmts e ctx-u [u]))
+                                             (when (or (nil? u) (cn? u)) [(list (h env 'break) kw)]))))
+        ;; each of R's places: (do), which the simplification keeps (a nil branch would make a when)
+        fall-through (fn [_] (list 'do))
+        test (cond-form env (tr/f i :cond) leaf fall-through)]
+    (note! :flow/pattern-once)
+    (into [(list (h env 'label) kw test (do-form (stmts env ctx-r [r])))]
+          (when (cn? i) (:fall ctx)))))
+
 (declare loop-stmt switch-stmt try-stmt switch-stmt-1)
 
 (defn stmt
@@ -2497,9 +2592,11 @@
     :IF (let [i t]
           (note! :form/if)
           (if (has-patterns? (tr/f i :cond))
+            (if (:once (dup-info i))
+              (once-if env ctx i)
             [(cond-form env (tr/f i :cond)
                         (fn [e] (stmt-body e ctx (tr/f i :thenpart)))
-                        (fn [e] (if (tr/f i :elsepart) (stmt-body e ctx (tr/f i :elsepart)) (do-form (:fall ctx)))))]
+                        (fn [e] (if (tr/f i :elsepart) (stmt-body e ctx (tr/f i :elsepart)) (do-form (:fall ctx)))))])
             (let [c (test-form env (ex env (tr/f i :cond)))
                   a (stmt-body env ctx (tr/f i :thenpart))
                   b (if (tr/f i :elsepart) (stmt-body env ctx (tr/f i :elsepart)) (do-form (:fall ctx)))]

@@ -1062,6 +1062,27 @@ hashing, which is why `switch` is a new form.
 The bindings are in scope in `then` only. `if (!(o instanceof String s)) return; ...` becomes
 `(if-instance [^String s o] (do ...) (return))`.
 
+**An else branch emitted once** (JV5, 2026-12-09). repr/java converts `x instanceof T t && c` as nested
+tests, the else branch at each test that fails: `if (x instanceof T t && c) A else B` is
+`(if-instance [^T t x] (if c A B) B)`. When such ifs nest in each other's else branches the copies
+multiply, so an if statement whose else branch would add more than 20,000 characters of Java text
+(the branch's text, its own repetitions counted, times its copies less one; measured on the source
+positions, so both of repr/java's fronts decide alike) emits it once, after a label the then branch
+leaves:
+
+```clojure
+(label :once-1
+  (if-instance [^T t x] (if c (do A (break :once-1)) (do)) (do))
+  B)
+```
+
+`(do)` stands at each place the else branch was (it falls through to `B`); the then branch's jumps are
+explicit and `(break :once-N)` ends it where it can complete normally; what follows the if statement
+(a loop's `recur`) comes after the label; `N` is the label's depth among such labels. Below the bound
+(every corpus Arbace commits: the largest such else in jdk26u's sources and tests is about a tenth of
+it) the form is the nested one. The printer folds the label back into the source's `if (x instanceof T
+t && c) A else B`.
+
 ### 5.9 Exceptions and monitors
 
 - `throw`, `try`, `catch` and `finally` are Clojure's and behave as Java's.
