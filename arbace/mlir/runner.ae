@@ -22,8 +22,12 @@
     -shared-libs and the process.
 
   `prepare` writes a run's C (or its result, when the runner stops before running); the check (test/mlir/runner_check.ae) runs
-  it with `bin/ci run`. -O0..-O3 change nothing an interpreter prints; -dump-object-file, -object-filename, -march, -mattr and
-  --debug-only (the JIT's object code, target machine and debug output) are refused by name, as -link-nested-modules."
+  it with `bin/ci run`. -O0..-O3 change nothing an interpreter prints; -march, -mattr and --debug-only (the JIT's target
+  machine and debug output) are refused by name, as -link-nested-modules. -dump-object-file (JitRunner.cpp:211-214:
+  ExecutionEngine::dumpToObjectFile, to -object-filename, else the input file's name and `.o`) is taken: `prepare` names the
+  object's path (:object), and the check writes there the module's real object code as Arbace compiles it, Go's: the run's C
+  translated by cf2g and compiled by TamaGo's go into the package's archive (633-D26 (a), the user 2026-12-09; doc/mlir/RUNNER.md,
+  \"The object file\")."
   (:require [arbace.string :as str]
             [arbace.walk :as walk]
             [arbace.repr.mlir :as m]
@@ -65,15 +69,23 @@
           (recur (next as) (assoc out :input a)))))))
 
 (def refused-options
-  "The options whose effect is the JIT's own (object code, the target machine, debug output): a run that gives one is refused
-  with its name."
-  ["dump-object-file" "object-filename" "march" "mcpu" "mattr" "debug-only" "link-nested-modules" "host-supports-jit"])
+  "The options whose effect is the JIT's own (the target machine, debug output): a run that gives one is refused with its name.
+  -dump-object-file and -object-filename are taken since 633-D26 (a) (the object Arbace compiles, Go's)."
+  ["march" "mcpu" "mattr" "debug-only" "link-nested-modules" "host-supports-jit"])
 
 (def ignored-options
   "The options an interpreter of the module takes without effect: the optimization levels (makeOptimizingTransformer: the same
   output), the shared libraries (the runner utilities are always linked: every run that calls them names them),
   --no-implicit-module is read by parse."
-  #{"O0" "O1" "O2" "O3" "shared-libs" "e" "entry-point-result" "no-implicit-module" :input "argext-abi-check"})
+  #{"O0" "O1" "O2" "O3" "shared-libs" "e" "entry-point-result" "no-implicit-module" :input "argext-abi-check"
+    "dump-object-file" "object-filename"})
+
+(defn object-path
+  "Where -dump-object-file writes the object (JitRunner.cpp:211-214: -object-filename, else the input file's name and `.o`), INPUT
+  the input file as the run names it; nil without -dump-object-file."
+  [o ^String input]
+  (when (get o "dump-object-file")
+    (let [f (get o "object-filename")] (if (and (string? f) (seq f)) f (str input ".o")))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the module
@@ -217,8 +229,9 @@
 (defn prepare
   "One run of mlir-runner on TEXT (the test file's, at PATH) with ARGS (its options, the input file left out): {:result R} when
   the runner stops before running (R {:stdout :stderr :exit}), {:refused MSG} for what the port does not take, else {:c TEXT}
-  (the module's C, llvmi's lowering of its translation, to run with the runner utilities), its LLVM IR written into LL-PATH."
-  [^String text ^String path args ^String ll-path]
+  (the module's C, llvmi's lowering of its translation, to run with the runner utilities; with -dump-object-file :object, the
+  object's path, INPUT the input file's name as the run gives it, PATH by default), its LLVM IR written into LL-PATH."
+  [^String text ^String path args ^String ll-path & [input]]
   (let [o (options args)
         refused (first (filter #(contains? o %) refused-options))
         unknown (first (remove #(or (ignored-options %) (some #{%} refused-options)) (keys o)))]
@@ -263,7 +276,8 @@
                             (cond
                               (:refused c) {:refused (str "llvmi's lowering (" (name (:refused c)) "): " (:message c))}
                               (:eh c) {:refused "llvmi's lowering: the module unwinds (C++'s runtime)"}
-                              :else {:c (:c c)}))))))))))))))
+                              :else (cond-> {:c (:c c)}
+                                      (object-path o (or input path)) (assoc :object (object-path o (or input path))))))))))))))))))
 
 (defn -main
   "prepare FILE OUTDIR [ARG...]: one run of FILE with mlir-runner's ARGS into OUTDIR: run.c, utils.c and jit.c to run with
@@ -281,5 +295,6 @@
                                 (spit (str out "/result.code") (str exit "\n")) (System/exit 4))
                   :else (let [{:keys [utils jit]} (runtime-c)]
                           (m/spit-latin1 (str out "/run.c") (:c r))
-                          (spit (str out "/utils.c") utils) (spit (str out "/jit.c") jit))))
+                          (spit (str out "/utils.c") utils) (spit (str out "/jit.c") jit)
+                          (when (:object r) (spit (str out "/object") (:object r))))))
     (do (println "arbace.mlir.runner: prepare FILE OUTDIR [ARG...]") (System/exit 2))))

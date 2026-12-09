@@ -2133,6 +2133,8 @@ covers what.
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and
   `DialectSymbolParser.cpp`'s `parseDialectSymbolBody`; `generic.ae` `mlir/lib/AsmParser/Parser.cpp` (the generic operation,
   regions, blocks, block arguments, successors, properties, the top level's aliases and file metadata) and `LocationParser.cpp`;
+  since queue 633's P9 `names.ae` (`arbace.repr.mlir.names`) `Parser.cpp`'s OperationParser value and block tables (the SSA name
+  scopes, addDefinition, resolveSSAUse, the blocks' forward references, finalize);
   `builtin.ae` `TypeParser.cpp`, `AttributeParser.cpp` and `DialectSymbolParser.cpp` (the builtin types and attributes, dialect
   symbols kept opaque); `affine.ae` `AffineParser.cpp`; `print.ae` `mlir/lib/IR/AsmPrinter.cpp`'s generic form (`printGenericOp`,
   `printEscapedString`'s escapes, `isDialectSymbolSimpleEnoughForPrettyForm`) and the affine expressions' precedence of
@@ -2626,6 +2628,13 @@ covers what.
   storeAffinityEntry, buildAffinityData, buildDependData, convertOmpTaskOp's and convertOmpTarget's free),
   `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (createIteratorLoop, createTask's and emitTargetTask's DepArray and NumDeps) and
   `llvm/lib/IR/IRBuilder.cpp` (CreateMalloc's array size); no code copied.
+- DECISION 633-Q8-1 (a)'s parts of `arbace/mlir/llvm/{ompb,omp}.ae` (the host_eval trip count's name, CodeExtractor's outputs;
+  MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "DECISION 633-Q8-1 (a): split-file's inputs in the level"; queue 633, track Q8): ports
+  of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (initTargetRuntimeAttrs' trip count),
+  `llvm/include/llvm/Frontend/OpenMP/OMPIRBuilder.h` (calculateCanonicalLoopTripCount's default Name) and
+  `llvm/lib/Transforms/Utils/CodeExtractor.cpp` (findInputsOutputs' outputs, constructFunctionDeclaration's aggregate,
+  emitFunctionBody's output stores, emitReplacerCall's reloads, insertReplacerCall's replacement); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
@@ -2730,7 +2739,7 @@ covers what.
   isDenormal) and `mlir/lib/ExecutionEngine/APFloatWrappers.cpp` (printApFloat's `%lg`); no code copied. Under the Apache License
   2.0 with the LLVM Exceptions (section "LLVM (clang)" below).
 - `arbace/mlir/greedy.ae`, `arbace/mlir/fold.ae`, `arbace/mlir/math_approx.ae` and `arbace/mlir/math_expand.ae` (the shared greedy
-  driver, the folds and the math passes, doc/mlir/MLIRI.md §16; queue 633, D-math, the driver built from track L's port of
+  driver, the folds and the math passes, doc/mlir/MLIRI.md §18; queue 633, D-math, the driver built from track L's port of
   7b83bcd66): written after the same pin, `greedy.ae` ports `mlir/lib/Transforms/Utils/GreedyPatternRewriteDriver.cpp`,
   `mlir/lib/Transforms/Utils/FoldUtils.cpp` (OperationFolder's tryToFold, insertKnownConstant), `mlir/lib/Rewrite/PatternApplicator.cpp`,
   `mlir/lib/Transforms/Utils/RegionUtils.cpp` (simplifyRegions' dead code erasure and block merging), `mlir/lib/IR/Operation.cpp`'s

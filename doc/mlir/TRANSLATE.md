@@ -1803,6 +1803,65 @@ passed `""` (`omp_.tripcount`). The new broken rule `:host-trip-count` restores 
   refused on their device parts until then. By hand, `:host-trip-count` stops openmp-target-spmd's host part at
   `HOST: %[[TRIPCOUNT:.*]] = zext i32 %omp_loop.tripcount to i64`.
 
+### 633-Q8-1 (a), port 2: the device side (2026-12-09T12:55Z)
+
+**openmp-target-generic-spmd: CodeExtractor's outputs, ported.** On a generic kernel, createParallel's device path gives a
+non-pointer input a `__kmpc_alloc_shared` at its outer allocation point and frees it at the outer deallocation blocks. Here
+those are distribute's: `distribute.alloca` (inside the distribute region) and `distribute.exit` (after it). When finalize
+extracts the distribute region, the allocation is defined inside it and used after it, which is a CodeExtractor output.
+`extract!` used to refuse that. It now follows CodeExtractor.cpp (AggregateArgs, no output excluded):
+- the outputs are the region's instructions used outside it, in block and instruction order;
+- each output gets a slot of the aggregate after the inputs;
+- in the new function, `gep_NAME` and a store follow each output's definition (a phi stores at its block's first insertion
+  point, an invoke at its normal destination's), with no debug location;
+- after the call in codeRepl come `gep_reload_NAME` and the load `NAME.reload`;
+- every use of an output left in the old function takes its reload.
+
+createParallel's own outputs are still refused: the pin asserts there are none.
+
+Results:
+- generic-spmd's device part passes DEVICE, and llvm-as accepts it.
+- The section and file rows go from refused to pass, and leave `:split-file-target-spmd`.
+- One output is new (the device part), byte for byte the hand translation. The other 716 are byte for byte unchanged.
+- `--record --judge` exited 0, with 0 unclassed and 162 of 162 controls holding. The new controls:
+  - `:generic-spmd-passes`, positive.
+  - `:wrong-host-trip-count`, rule `:host-trip-count`: port 1's control, stopped at the host part's zext line.
+  - `:no-outputs`, rule `:outputs`, expects `:refused`. No CHECK line reads the aggregate's output slots, so the break shows
+    only as the refusal. `run-controls` now takes a broken control's `:expect`.
+  - `:foreign-generic-spmd`: the host part against openmp-llvm#85's lines.
+
+**openmp-target-spmd: a host_eval value as a kernel input on the device, still refused.** On the device, the kernel's inputs
+are the host_eval values that are not constants: `%x`, an i32 argument of @main, three times. For such an input,
+createDeviceArgumentAccessor finds no map, so it keeps its defaults (ByRef, alignment 0, no block argument;
+OpenMPToLLVMIRTranslation.cpp:8029-8059):
+- an alloca of the i64 kernel argument;
+- a store of the argument;
+- a load of the alloca's own type, a `ptr addrspace(5)`, as the copy.
+
+createOutlinedFunction's ReplaceValue then puts that copy into the loop's i32 uses of `%x` (`icmp slt i32 %loadgep_, 0`).
+Ported as written, this passes DEVICE, whose lines only read the kernel's globals. llvm-as rejects the module, and
+mlir-translate's own `verifyModule` would reject it too. Some step of the pin's path is therefore not yet understood, so the
+refusal stays rather than a row passing on a module the verifier rejects. The attempt is kept outside the tree. The rows stay
+refused in `:split-file-target-spmd`, owed.
+
+**The coordinator's lead, checked (2026-12-09, time-boxed; DECISION (b), owed).** The lead: does the pin's convertOmpTarget,
+on the device, leave the host_eval operands out of the kernel's inputs? If it did, `%x` would have no accessor and the ptr
+load would never arise. It does not hold. What I read in the pin:
+- OpenMPToLLVMIRTranslation.cpp:8765-8776, the one place kernelInput gets the host_eval operands, is not guarded by
+  isTargetDevice. For each pair of host_eval block argument and operand it maps the argument to the operand's LLVM value
+  (`mapValue(arg, lookupValue(var))`) and pushes every non-constant value. On the device that is @main's `%x`, three times.
+- Only `initTargetRuntimeAttrs` (8761) is host-only.
+- `initTargetDefaultAttrs` (8288-8300) skips extractHostEvalClauses on the device, but only for num_teams, thread_limit and
+  num_threads. It touches neither the inputs nor the loop bounds.
+- `extractHostEvalClauses` (8150) is the only other reader of getHostEvalVars.
+- No code replaces the host_eval block arguments inside the region on the device. The loop nest looks its bounds up through
+  that same mapping (5050-5054).
+- At the accessor's call site (8742-8749), the device branch calls createDeviceArgumentAccessor for every input.
+- One more fact: `mlir/lib/Dialect/OpenMP/Transforms/HostOpFiltering.cpp:208` asserts "unexpected host_eval in target device
+  module". So the pipeline never hands the device a target with host_eval, and this test's device.mlir is an input outside
+  it. What the pin does with that input is still the path described above, and where the verifier's objection goes away is
+  still not found.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom

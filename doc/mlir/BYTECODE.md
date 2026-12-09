@@ -1112,3 +1112,58 @@ on the user's record alone.
 | `bin/repr-mlir oracle judge --bytecode --record`, then plain (2026-12-09T11:07:46Z to 11:24:33Z) | exit 0, held: `bc-default` 5,381 pass / 3 fail / 2,139 rejected, `bc-v5` the same, `bc-v0` 5,307 / 77 / 2,139; 0 not read; 73 `:props-below-v5`, 6 `:distinct-across-textual-entries`, 3 `:unreadable-by-both`, 1 `:verifier-after-read-unported`; 0 unclassed; every control and check as it must |
 | `bin/repr-mlir bytecode check --record runs samples bytecode-tests` | exit 0; the record unchanged: runs 81 of 84 (the 3 `:pass-not-simulated`), samples 32 of 33 and 1 rejected, bytecode-tests 74 of 74 |
 | `bin/repr-mlir oracle selftest` (the first run, in p1, failed 11 problems: the stub gave the by-design rows no evidence; then the stub fixed, p2, 2026-12-09T11:28:28Z to 11:36:07Z) | exit 0, 458.56 s, peak 2,585,980 KiB; the bytecode part ok, the controls whose subject the stub has no bytes for skipped, the text and canonical parts ok |
+
+### 18.1. Item 2: the print cell's last three `:pass-not-simulated` lines (L11's successor, L12; worktree m2-l at mlir2-1208 074c22a0f and mlir2-D-math 70e45b33c merged)
+
+The class held three RUN lines. All three pass now, run 84 of 84, and the class is closed (a comment in
+`test/mlir/divergences-bytecode.edn` names what closed it).
+
+**`run/Bytecode/bytecode-lazy-loading.mlir:1`: lazy loading** (commit 9c0685228, from the drafts `.tmp/l11/drafts/lazy_read.py`,
+`lazy_pass.py` and the lazy part of `controls.py`, applied by hand; one closing parenthesis of `read-bytes` was wrong in the draft).
+- The reader (bytecode_read.ae): `read-bytes` takes `{:lazy true}`. Lazy loading is off below kLazyLoading
+  (BytecodeReader.cpp:2034-2035). An isolated op whose regions are an IR section of their own (:2500-2519) gets a cell and a thunk:
+  the thunk is materialize (:1660-1672), its regions parsed later in a value scope of their own. Materializing an op can add the
+  isolated ops inside it to the list. The result carries `:lazy {:ops :render :remaining :materialize!}`. The op form carries the
+  cell as metadata, and `number-distincts` keeps it.
+- The pass (bytecode.ae's `lazy-loading`, TestLazyLoading.cpp:30-96): the module is written at the version (-1 the writer's default)
+  and read lazily, and every lazy op is taken in the reader's order. Then `Has N ops to materialize`, and for each op in turn:
+  Before Materializing, the op printed, Materializing, the op printed again, `Has N`. `print-in-top` is Operation::print
+  (AsmPrinter.cpp:4205-4219): an AsmState over the top (the module). It is verified first, and the print is generic while it
+  fails (verifyOpAndAdjustFlags, :2094-2120; track M's `first-failure`). Then printFullOpWithIndentAndLoc: no alias, indent 0, no
+  location, the names the top's SSANameState gives.
+- Checked from the run's output: the empty-region generic print is `({\n})`. The generic form holds while an empty SizedRegion<1>
+  or an empty func.func body fails to verify. The custom form returns once the second `test.isolated_region` is loaded and the top
+  verifies (`test.isolated_region %0#1 {`, with `arith.constant`'s `%c10` taking the custom print's name).
+- Controls: `_check/run-lazy-loading-v6`; `_control/run-lazy-loading-eager` (lazy loading asked and not done: `Has 0`);
+  `_control/run-lazy-loading-custom` (the custom form whatever the verifier says). The v1 pair's `:lazy-threshold` now moves the
+  writer's and the reader's threshold together.
+
+**`run/Bytecode/i1_roundtrip.mlir:2` and `:3`: `-canonicalize`** (commit afacb0546). This uses D-math's shared driver,
+`arbace.mlir.greedy` (built from the WIP port of 7b83bcd66 and checked against GreedyPatternRewriteDriver.cpp), not a second copy.
+- `canonicalize.ae` is now Canonicalizer.cpp's pass with its default options (Passes.td's CanonicalizerPass: top-down, region-simplify
+  normal, 10 iterations, no rewrite limit, no CSE between iterations), `applyPatternsGreedily` on the module, the folds and
+  materializeConstant of `arbace.mlir.fold`.
+- `arith.extui`'s fold was added to fold.ae: ArithOps.cpp:1617-1630, extui of extui in place, else constFoldCastOp's zext.
+- No canonicalization pattern is ported. An op whose ODS has a canonicalizer or canonicalize method is refused when the driver would
+  try its patterns, and so is a loaded dialect with patterns of its own. At the pin none of arith, func or builtin has a pattern
+  rooted at the ops of the test, or dialect-level patterns.
+- The wiring (bytecode.ae's `mlir-opt`): `-canonicalize` is a known option. It is refused with options, beside the test passes,
+  `-verify-roundtrip` or `-emit-bytecode`, and on a bytecode input with use-list orders. Each section's forms are canonicalized
+  before the print.
+- Result: test_in_memory_repr folds to `%cst = arith.constant dense<1> : tensor<32xi32>`, and test_i8_mixed's and test_i9_mixed's
+  unused constants are erased, from the text and from its bytecode.
+- Controls: `_check/run-i1-canonicalize`, `_check/run-i1-bytecode-canonicalize`, `_control/run-i1-canonicalize-no-fold` (the driver's
+  `:no-fold` through `arbace.repr.mlir.canonicalize/*broken*`).
+
+**Proofs** (every process under the guard, one at a time, 2026-12-09):
+
+| check | result |
+|---|---|
+| targeted runs of the two tests (`arbace.repr.mlir.bytecode runs --trace FILE`, 11:41Z and 12:44Z) | each line passes, the new controls as they must |
+| `bin/repr-mlir bytecode check --record runs` after the merge of 074c22a0f (12:22Z), then plain (12:23-12:24Z) | exit 0; the record: bytecode-lazy-loading.mlir:1 fail -> pass; runs 82 of 84, samples 32 of 33 and 1 rejected, bytecode-tests 74 of 74, 124 controls and checks as they must |
+| `bin/repr-mlir bytecode check --record runs` with `-canonicalize` (12:45Z), then plain (12:45-12:47Z) | exit 0; the record: i1_roundtrip.mlir:2 and :3 fail -> pass; runs 84 of 84, samples 32 of 33 and 1 rejected, bytecode-tests 74 of 74, 127 controls and checks as they must (77.03 s, peak 2,436,876 KiB) |
+| `bin/repr-mlir eval passes` (fold.ae changed; 12:47-12:48Z) | exit 0; D-math's math passes 5 of 5, 5 of 5 controls fail as they must |
+| `bin/repr-mlir oracle judge --bytecode` (12:48-12:55Z) | exit 0, unchanged: `bc-default` and `bc-v5` 5,381 pass / 3 fail / 2,139 rejected, `bc-v0` 5,307 / 77 / 2,139; every control as it must (436.75 s, peak 2,607,120 KiB) |
+| `bin/repr-mlir oracle selftest` (12:55-13:05Z) | exit 0, 570.14 s, peak 2,588,160 KiB; every part ok |
+
+Print-check was not run: nothing P-side changed (the asmprinter, the printer and the oracle's text judges are untouched).
