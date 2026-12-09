@@ -592,8 +592,9 @@ memref.view's bytes are mliri's; load-store-128-bit-tile.mlir#8 passes at VL 512
 AVX and AVX-512 in x86i: 633-N11 (f)). The next burst starts from those, GPU's CPU paths, then §7.3's later rows.
 
 Since N13 (§16): the three inline-asm runs pass at both levels (repr/asm's assembler at prepare, x86i's EVEX and AVX families);
-`:target-intrinsics` keeps rsqrt.mlir#1 alone, until the user rules on 633-N13-1. The next burst starts from rsqrt (by that
-ruling), GPU's CPU paths, then §7.3's later rows.
+`:target-intrinsics` keeps rsqrt.mlir#1 alone, until its port: the user's ruling **633-D22 (a)** (2026-12-09) has VRSQRTPS
+recorded on the main host's CPU (AMD EPYC 7763, Zen 3; the recorder `test/mlir/rsqrt/recorder/`, dbe142bf5) and that record
+ported into x86i, with mliri's and m2g's `x86.avx.rsqrt` through it (§17). Then GPU's CPU paths, then §7.3's later rows.
 
 ### SparseTensor: the survey (N4) and the plan (done in N5, §4)
 
@@ -1334,9 +1335,11 @@ the crops' scores are not N's to record (outside MLIR's crop paths).
 ## 16. N13: llvm.inline_asm on x86i, the eval and AOT cells' last deferred
 
 The coordinator's N13 (2026-12-09): the eval and AOT cells' last 4 deferred rows (§14, 633-N11 (f)). Three are `llvm.inline_asm`
-runs, done here; rsqrt.mlir#1 stays deferred (**633-N13-1 (a)**: VRSQRTPS's result is a CPU's approximation and no pinned source
-gives either vendor's; the coordinator puts (c), the main host's VRSQRTPS recorded as an oracle record then ported into x86i and
-checked against it, and (b) to the user). The scope posted first (the board, 09:55:25Z): the three runs need `xor` (AT&T), `vaddps`
+runs, done here; rsqrt.mlir#1 stays deferred in N13 (**633-N13-1 (a)**: VRSQRTPS's result is a CPU's approximation and no pinned
+source gives either vendor's). The user ruled **633-D22 (a)** (2026-12-09): rsqrt.mlir#1 is recorded on the main host's CPU (AMD
+EPYC 7763, Zen 3, VRSQRTPS) and ported. N13 wrote the recorder (`test/mlir/rsqrt/recorder/`, dbe142bf5: VRSQRTPS ymm over every
+float32 input under a stated MXCSR, the table or model it implies, the special rows and a 2^32 sweep of the model against the CPU;
+its doc comment the spec), run by main on the amd64 host; the port into x86i follows the record (§17). The scope posted first (the board, 09:55:25Z): the three runs need `xor` (AT&T), `vaddps`
 and `vblendps` (Intel, VEX.256) and `vmovdqu32` (Intel, EVEX.512): EVEX's decoding in x86i and the AVX families, those
 instructions with every VEX and EVEX form (the coordinator's rule for a scope above about 3 hours), not the ISA. The pin's sources
 cited are llvm-project 23.1.5's.
@@ -1389,3 +1392,24 @@ table), `asm-mutate-xor` (`:asm-mutate`: the snippet's bytes 4831c0, xor rax, ra
 RUN line has no FileCheck (the exit status judges it at the pin, and mliri's verdict is the same); its stdout holds the five vectors
 its CHECK lines name: by hand, the host's FileCheck (LLVM 23.1.7, `/usr/lib/llvm23/bin`) passes the run's stdout against the test's
 CHECK lines (2026-12-09, 11:02:00Z), though the pin's RUN line does not ask it.
+
+### 16.1 Results
+
+On 5c6770271 with dbe142bf5 (the recorder, outside every run below), the plain runs on the committed records, one at a time
+through the guard, each exit 0 (`.tmp/n/chain.tsv`, times from the clock):
+- x86i's AVX programs (11:05:25Z to 11:05:38Z): `avx.s` and `avx512.s` run by x86i exit 0, each made to fail by the injections
+  `avxfp:xmm` and `avxmov:xmm` (exit 1); decoded, avx 164 and avx512 128 instructions pass; the judge's `# cpu: none` row passes
+  and its verdict on a wrong status fails; the two judged controls differ.
+- `eval` (11:05:38Z to 11:08:26Z): 296 files, 639 runs, **628 pass**, 11 fail; beside 296 of 296; floats 41 of 41; 91 controls
+  ok (`no-asm-xor`, `no-asm-avx512`, `asm-mutate-xor`, `asm-mutate-avx512-reg` among them). The fails by class: `:pin-rejects` 7
+  (n/a), `:pipeline-representation` 1, `:undefined-contents` 1, `:transform-not-preserving` 1, `:target-intrinsics` 1
+  (rsqrt.mlir#1).
+- `eval --aot` (11:08:26Z to 11:13:33Z): 731 programs cached, 639 runs, **628 pass**, 11 fail, each as eval's; 27,011 ops in
+  compiled regions, 26,824 running their case compiled, 187 their own exec; 106 controls ok.
+- `eval --aot --essential` (11:13:33Z to 11:15:34Z): 161 runs, 160 pass, 1 fail (`:undefined-contents`, as eval); 95 controls ok,
+  11 left (their subjects outside the subset).
+- `synth eval` (11:15:34Z to 11:18:51Z): **566 of 566**, 25 controls ok.
+- `synth eval --aot` (11:18:51Z to 11:38:24Z): 570 programs built for the new key (0 failed), **566 of 566**, 54,595 ops all
+  running their case compiled, 18 controls ok.
+
+`:target-intrinsics` holds rsqrt.mlir#1 alone, at both levels, until §17's port.
