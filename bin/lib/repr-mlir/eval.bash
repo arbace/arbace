@@ -15,6 +15,10 @@
 #   bin/repr-mlir eval --aot [--record] [--only LIST | --essential] [--keep]   m2g, the AOT level (bin/repr-mlir aot; ML10, N6):
 #       bin/lib/repr-mlir/aot.bash
 #   bin/repr-mlir eval m2g gen|check                       m2g's case table, go/arbace/mliri/m2gcases.ae (bin/lib/repr-mlir/aot.bash)
+#   bin/repr-mlir eval passes                              the math passes' IR level (queue 633, D-math): the RUN lines of
+#       test/mlir/math-passes.edn's files (Dialect/Math's polynomial-approximation and expand-math) run through
+#       arbace.mlir.math-approx and arbace.mlir.math-expand on the shared greedy driver (arbace.mlir.greedy), printed by the
+#       asmprinter, judged by their FileCheck lines (arbace.filecheck); the negative controls must fail (test/mlir/math_passes_check.ae)
 #
 # The driver (MLIRI_EXE names another): .tmp/mliri/mliridriver, keyed by its Go forms' digest and Go's VERSION.
 set -euo pipefail
@@ -98,6 +102,10 @@ eval_record= eval_list=$eval_files eval_keep=
 case ${1:-} in
   build) mliri_build; echo "$mliri_exe" ;;
   run) shift; mliri_build; exec "$mliri_exe" run "$@" ;;
+  passes)
+    [ -d "$mlir_test" ] || { echo "repr-mlir eval passes: $mlir_test missing: bin/repr-mlir corpus src" >&2; exit 1; }
+    (cd "$root" && arbace_tool -p "$root" -e "(do (load-file \"$root/test/mlir/math_passes_check.ae\") nil)" \
+       -e "(mlir.math-passes-check/main \"$mlir_test\")") ;;
   *)
     while [ $# -gt 0 ]; do
       case $1 in
