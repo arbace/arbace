@@ -8,7 +8,9 @@
 #   bin/javad vendor convert [OUT]
 #                       the archive extracted into .tmp/javad/src (every member checked by
 #                       jvm/alliin/alliin-decompiler-6b82f937.sha256), its 281 files read by bin/repr-java read
-#                       --check (on javac's tool executable, REPR_JAVA_EXE; the vendoring tools' read,
+#                       --check in chunks of whole packages (JAVAD_READ_CHUNKS, default 8), each under bin/heavy-lock
+#                       (JAVAD_CHUNK_GIB, default 5; a chunk read before taken again, so a killed run resumes)
+#                       (on javac's tool executable, REPR_JAVA_EXE; the vendoring tools' read,
 #                       bin/lib/repr-java/host.bash's repr_java_vendor_read: without javac by default, a file
 #                       that meets what only javac answers read again by javac), the headers naming alliin's
 #                       paths (--origins), into OUT (default jvm/alliin/java), the read's report and the
@@ -78,19 +80,60 @@ convert() {
   . "$root/bin/lib/repr-java/host.bash"
   ro=$(repr_java_vendor_read_opts)
   n=$(find "$src" -name '*.java' | wc -l)
-  rm -rf "$out"
-  echo "== bin/repr-java read --check $ro (alliin's $n files) into ${out#$root/}" >&2
-  (cd "$root" && bin/repr-java read --check $ro --origins "$logs/origins.edn" "$out" "$src") > "$logs/read.log" 2>&1 \
-    || { tail -20 "$logs/read.log" >&2; echo "javad: the read failed ($logs/read.log)" >&2; return 1; }
-  repr_java_nojavac_take "$out" "$logs"
-  [ ! -f "$out/repr-java-report.edn" ] || mv "$out/repr-java-report.edn" "$logs/"
+  rm -rf "$out"; mkdir -p "$out"
+  # the read in chunks of whole packages (JAVAD_READ_CHUNKS, default 8): one process reading the 281 files peaked
+  # above 12 GiB; a file's forms do not depend on the other files of its run (javac and the native provider attribute
+  # against -sourcepath ROOT either way), and a package's namespace file lists the classes read with it, so a package
+  # is never split. The chunks: the packages by their bytes, largest first, each dealt to the chunk with the fewest so far
+  # a chunk read before by the same reader, options and files is taken again (LOGDIR/chunk-I.ok: a run killed by its
+  # memory cap resumes at the chunk it was reading)
+  local k=${JAVAD_READ_CHUNKS:-8} i m line stamp failed=
+  stamp="$(repr_java_reader_hash) $ro $(sha256sum < "$arch" | cut -c1-64)"
+  (cd "$src" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort | while read -r f; do echo "$f $(stat -c %s "$f")"; done) \
+    | awk -v k="$k" '
+        { d = $1; sub(/\/[^\/]*$/, "", d); if (d == $1) d = "."; files[d] = files[d] " " $1; bytes[d] += $2
+          if (!(d in seen)) { seen[d] = 1; order[++np] = d } }
+        END { for (j = 1; j <= np; j++) for (l = j + 1; l <= np; l++)
+                if (bytes[order[l]] > bytes[order[j]] || bytes[order[l]] == bytes[order[j]] && order[l] < order[j]) { t = order[j]; order[j] = order[l]; order[l] = t }
+              for (j = 1; j <= np; j++) { d = order[j]; best = 0
+                for (c = 1; c < k; c++) if (load[c] < load[best]) best = c
+                load[best] += bytes[d]; out[best] = out[best] files[d] }
+              for (c = 0; c < k; c++) print out[c] }' > "$logs/chunks.txt"
+  i=0
+  while read -r line; do
+    [ -n "$line" ] || continue
+    i=$((i + 1))
+    m=$(echo $line | wc -w)
+    if [ -d "$logs/chunk-$i" ] && [ "$(cat "$logs/chunk-$i.ok" 2>/dev/null)" = "$stamp $line" ]; then
+      echo "== chunk $i of $k ($m files) read before: taken again" >&2
+      cp -r "$logs/chunk-$i/." "$out/"
+      continue
+    fi
+    rm -rf "$logs/chunk-$i" "$logs/chunk-$i.ok" "$logs/chunk-$i.d"
+    echo "== bin/repr-java read --check $ro (chunk $i of $k: $m files) into ${out#$root/}" >&2
+    # shellcheck disable=SC2086
+    # each chunk under the big lock by itself (bin/heavy-lock, HEAVY_MEM_GIB=JAVAD_CHUNK_GIB, default 5; a chunk whose
+    # files fall back to javac needs more), unless the caller holds it: a chunk past its cap fails alone
+    local hl=()
+    [ -n "${ARBACE_HEAVY_HELD:-}" ] || hl=(env HEAVY_MEM_GIB="${JAVAD_CHUNK_GIB:-5}" "$root/bin/heavy-lock")
+    (cd "$root" && /usr/bin/time -v ${hl[@]+"${hl[@]}"} bin/repr-java read --check $ro --origins "$logs/origins.edn" "$logs/chunk-$i" "$src" $line) > "$logs/read-$i.log" 2>&1 \
+      || { tail -5 "$logs/read-$i.log" >&2; echo "javad: the read of chunk $i failed ($logs/read-$i.log)" >&2; failed+=" $i"; continue; }
+    echo "   $(grep 'Elapsed' "$logs/read-$i.log" | sed 's/.*: //') wall, $(grep 'Maximum resident' "$logs/read-$i.log" | sed 's/.*: //') KB peak" >&2
+    repr_java_nojavac_take "$logs/chunk-$i" "$logs/chunk-$i.d"
+    mkdir -p "$logs/chunk-$i.d"
+    [ ! -f "$logs/chunk-$i/repr-java-report.edn" ] || mv "$logs/chunk-$i/repr-java-report.edn" "$logs/chunk-$i.d/"
+    grep ' Java files, ' "$logs/read-$i.log" | tail -1 >&2
+    grep '^no javac: ' "$logs/read-$i.log" >&2 || true
+    grep -q "^$m Java files, $m converted, 0 failed, 0 javac errors, .* 0 unreadable" "$logs/read-$i.log" \
+      || { echo "javad: not every file of chunk $i converted ($logs/read-$i.log)" >&2; return 1; }
+    cp -r "$logs/chunk-$i/." "$out/"
+    echo "$stamp $line" > "$logs/chunk-$i.ok"
+  done < "$logs/chunks.txt"
+  [ -z "$failed" ] || { echo "javad: the chunks$failed failed (the others are kept: run it again)" >&2; return 1; }
   # module-info's form (defmodule, a no-op in Arbace) beside the program's java/, not in it: the program is built on
   # the class path, as bin/java-project leaves module-info.java out
   mv "$out/module-info.ae" "$(dirname "$out")/module-info.ae"
-  tail -1 "$logs/read.log" >&2
-  grep '^no javac: ' "$logs/read.log" >&2 || true
-  grep -q "^$n Java files, $n converted, 0 failed, 0 javac errors, .* 0 unreadable" "$logs/read.log" \
-    || { echo "javad: not every file converted ($logs/read.log)" >&2; return 1; }
+  [ "$(find "$out" -name '*.ae' | wc -l)" -gt "$n" ] || { echo "javad: the forms are not all written" >&2; return 1; }
 }
 
 # provenance: the forms' provenance, jvm/alliin/forms.edn
