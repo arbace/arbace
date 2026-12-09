@@ -129,7 +129,8 @@ failures.
 A section's verdict is judged against its own lines. The file's verdict is lit's. openmp-llvm.mlir#81-84 split one test's
 CHECK lines across five chunks, with `// -----` inside comments, so their section verdicts are the `:design` class
 `:cross-section-checks`. attribute-tbaa.mlir#1 joins it in Q2: its CHECK-DAG names `[[I64T]]`, which only section 0's lines
-define; the file passes under lit.
+define; the file passes under lit. (Revised by Q8: a section whose own lines fail takes lit's verdict, its file's CHECK lines
+over the whole output, and the class is gone: "Q8's fourth step".)
 
 The check reads FileCheck's `{LITERAL}` modifier (`CHECK{LITERAL}:`) as a directive (Q2: llvmir-le-specific.mlir).
 
@@ -1666,6 +1667,55 @@ Shared code, for faithfulness to ModuleTranslation's order:
   are byte for byte the previous run's; rocdl.mlir#0's is new.
 - `--record --judge` exited 0, 0 unclassed, 152 of 152 controls hold. llvm-as 712 of 712, FileCheck by hand 696 of 696, every
   type block equal to llvm-dis's (712).
+
+## Q8's fourth step: CHECK lines across sections, judged over the whole output (as built, 2026-12-09)
+
+Queue 633, track Q8, branch `mlir2-Q-translate`, on Q8's third step. The coordinator's item 4: the six `:cross-section-checks`
+rows (attribute-tbaa#1, openmp-llvm#81-#85), judged as lit plus FileCheck judge them. This revises DECISION 633-Q2 for the
+sections whose own CHECK lines cannot pass alone.
+
+### The rule
+
+`mlir.translate-check/judge-sections` judges a file's sections one by one, as before (`judge-section`: the section's own CHECK
+lines over its own output). When FileCheck fails a section that way, the section takes lit's verdict
+(`whole-output-verdict`): the whole file's CHECK lines over the file's whole output. That is FileCheck's stage of the RUN line,
+as lit runs it:
+
+- the output is what `mlir-translate -split-input-file` prints, each chunk's output joined by a newline
+  (`arbace.mlir.llvm.tool/mlir-translate`, splitAndProcessBuffer's);
+- the RUN line's FileCheck options apply, with lit.cfg.py's `FILECHECK_OPTS` (`-enable-var-scope --allow-unused-prefixes=false`);
+- every checked run must pass.
+
+A pass keeps the section's own failure as its reason (`its file's CHECK lines over the whole output; alone: ...`). A failure is
+the whole output's first error. No whole-output verdict is taken when lit's would differ, so the section keeps its own:
+- a section refused, or one with an error (the RUN line fails before FileCheck);
+- a `2>&1` run (stderr in the pipe);
+- a file without `-split-input-file`, or whose sections are not its chunks.
+
+A section that passes alone is not judged again. The controls judge their subject the same way (`judge-one`): the file's other
+sections are translated only when the subject fails alone.
+
+The class `:cross-section-checks` is gone: none of its rows is a non-pass now. A cross-section failure would show as an
+unclassed row.
+
+### Checked
+
+- The six rows: fail → pass. The other 706 sections' rows and all 288 files' rows are unchanged. The 712 outputs are byte for
+  byte the previous run's.
+- By hand, the host's FileCheck 23.1.7 with lit's `FILECHECK_OPTS`: the whole file's CHECK lines over the chunks' outputs joined
+  by a newline pass for openmp-llvm.mlir (116 chunks) and attribute-tbaa.mlir (2 chunks). Alone, the six still fail
+  (`hand.sh`: 702 pass, 6 fail, as expected).
+- The control triple:
+  - `:cross-section-passes` on openmp-llvm#85, positive.
+  - `:wrong-depend-kinds`, the new rule `:depend-kinds`: a depend clause's mutexinoutset and inoutset kinds exchanged
+    (`arbace.mlir.llvm.omp/depend-kinds`). The fourth chunk's `store i8 4` line, read only over the whole output, stops it.
+  - `:foreign-cross-section`, against attribute-tbaa#1's lines.
+
+### Measured (2026-12-09T12:01Z, mlir2-Q-translate's tree on Q8's third step)
+
+- The level: 712 sections, 702 pass, 10 unchecked (`:no-check-lines`), none failing or refused. 288 files, 287 pass, 1 refused
+  (nvvm/barrier.mlir, `:other-tools`).
+- `--record --judge` exited 0, with 0 unclassed and 155 of 155 controls holding. Every type block equals llvm-dis's (712).
 
 ## Limits known
 

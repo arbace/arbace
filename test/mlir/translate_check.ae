@@ -8,7 +8,9 @@
   Two verdicts are recorded in test/mlir/translate-results.edn (`--record` writes it; a plain run compares):
   - a section's (FILE#N, test/mlir/corpus-tier.tsv's windows): the section read (arbace.repr.mlir), translated (arbace.mlir.llvm)
     and printed (repr/llvm's print), its output judged by arbace.filecheck against the section's own CHECK lines (the file with
-    every other line blanked, the RUN line's FileCheck options, --allow-unused-prefixes): :pass, :fail (FileCheck's first error),
+    every other line blanked, the RUN line's FileCheck options, --allow-unused-prefixes); a section FileCheck fails that way takes
+    lit's view, the file's CHECK lines over the file's whole output as mlir-translate -split-input-file prints it (CHECK lines
+    that need another section's, judge-sections, Q8): :pass, :fail (FileCheck's first error),
     :unchecked (translated, no CHECK line of the RUN's prefixes in the section), :error (a translation error MLIR's tests do not
     expect), :refused (what the port, or the reader, does not take yet: no verdict);
   - a file's (FILE): arbace.mlir.lit's run of the file as mlir/test/lit.cfg.py configures lit, with arbace.mlir.llvm.tool as
@@ -145,7 +147,7 @@
     (if (:refused e) e {:err (str near (:err e))})))
 
 (defn judge-section
-  "One section: [ID RESULT REASON]."
+  "One section: [ID RESULT REASON MS], its translation's result {:out ..} as the row's metadata :r."
   [f text [n start end :as sec] runs work]
   (let [id (str f "#" n)
         part (subs text start end)
@@ -155,7 +157,8 @@
         ms (quot (- (System/nanoTime) t0) 1000000)]
     (when (and *keep-outputs* (:out r))
       (let [o (File. (str *keep-outputs* "/" f "." n ".ll"))] (.mkdirs (.getParentFile o)) (spit o (:out r))))
-    (cond
+    (with-meta
+     (cond
       (:refused r) [id :refused (str (:refused r)) ms]
       (:error r) [id :error (str (:msg (:error r))) ms]
       :else
@@ -183,7 +186,61 @@
           (some #(= :fail (first %)) vs) (into [id] (conj (first (filter #(= :fail (first %)) vs)) ms))
           (some #(= :refused (first %)) vs) (into [id] (conj (first (filter #(= :refused (first %)) vs)) ms))
           (some #(= :pass (first %)) vs) [id :pass "" ms]
-          :else (into [id] (conj (first vs) ms)))))))
+          :else (into [id] (conj (first vs) ms)))))
+     {:r r})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; CHECK lines across sections: lit's FileCheck over the file's whole output
+
+(defn- filecheck-fail? [row] (and (= :fail (second row)) (.startsWith ^String (nth row 2) "FileCheck:")))
+
+(defn- whole-output-verdict
+  "lit's FileCheck stage of the file: the whole file's CHECK lines over its whole output, the RUN line's FileCheck options and
+  lit.cfg.py's FILECHECK_OPTS, the output as mlir-translate -split-input-file prints it (each chunk's, joined by a newline; an
+  erroring chunk's nothing), for every checked run: [:pass \"\"] or [:fail REASON]; nil when lit's verdict is not this one (a
+  section refused, a `2>&1` run's stderr in the pipe, sections not the file's chunks)."
+  [f ^String text secs runs rows work]
+  (let [checked (filter :filecheck runs)
+        rs (map #(:r (meta %)) rows)
+        n-chunks (if-let [m (:split (first checked))] (count (:sections (split/split-sections text m))) 1)]
+    (when (and (seq checked) (> (count secs) 1) (= n-chunks (count secs))
+               (every? :split checked) (not-any? :merge checked) (not-any? :refused rs) (not-any? :error rs))
+      (let [out (str/join "\n" (map #(if (:error %) "" (:out %)) rs))
+            path (str work "/whole/" f ".mlir")]
+        (.mkdirs (.getParentFile (File. path)))
+        (spit path text)
+        (or (first (for [rn checked
+                         :let [res (fc/run (vec (concat [path] (:filecheck rn)))
+                                           {:stdin (.getBytes out StandardCharsets/ISO_8859_1)
+                                            :env {"FILECHECK_OPTS" "-enable-var-scope --allow-unused-prefixes=false"} :cwd work})]
+                         :when (not (zero? (long (:exit res))))]
+                     [:fail (str "FileCheck over the whole output: " (first-error-line (->str (:stderr res)) path))]))
+            [:pass ""])))))
+
+(defn judge-sections
+  "A file's sections, each judged by its own CHECK lines (judge-section); a section that FileCheck fails on its own takes lit's
+  verdict, its file's CHECK lines over the file's whole output (whole-output-verdict): a pass with its own failure as the reason,
+  or the whole output's failure (DECISION 633-Q2's cross-section rows, Q8)."
+  [f text secs runs work]
+  (let [rows (mapv #(judge-section f text % runs work) secs)]
+    (if-not (some filecheck-fail? rows)
+      rows
+      (let [whole (whole-output-verdict f text secs runs rows work)]
+        (mapv (fn [[id _ reason ms :as row]]
+                (cond
+                  (not (and whole (filecheck-fail? row))) row
+                  (= :pass (first whole)) [id :pass (str "its file's CHECK lines over the whole output; alone: " (subs reason 11)) ms]
+                  :else [id :fail (second whole) ms]))
+              rows)))))
+
+(defn judge-one
+  "One section as judge-sections judges it in its file: the file's other sections translated only when the section's own
+  CHECK lines fail (the controls)."
+  [f text [n :as s] secs runs work]
+  (let [row (judge-section f text s runs work)]
+    (if (filecheck-fail? row)
+      (first (filter #(= (str f "#" n) (first %)) (judge-sections f text secs runs work)))
+      row)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the file level: lit
@@ -263,8 +320,8 @@
                :let [[f s rs] (sec (:subject c))
                      text (m/slurp-latin1 (str src-root "/" f))
                      r (case (:kind c)
-                         :positive (judge-section f text s rs work)
-                         :broken (binding [ml/*broken* #{(:rule c)}] (judge-section f text s rs work))
+                         :positive (judge-one f text s (:sections (get files f)) rs work)
+                         :broken (binding [ml/*broken* #{(:rule c)}] (judge-one f text s (:sections (get files f)) rs work))
                          :foreign-checks
                          (let [[of os ors] (sec (:other c))
                                otext (m/slurp-latin1 (str src-root "/" of))
@@ -287,7 +344,8 @@
 (defn results-text ^String [sections files]
   (str ";; ML9's translation judged by test/Target/LLVMIR's own CHECK lines (bin/repr-mlir translate check --record;\n"
        ";; doc/mlir/TRANSLATE.md). :sections [FILE#N RESULT REASON]: a section read, translated by arbace.mlir.llvm, printed by\n"
-       ";; repr/llvm and judged by arbace.filecheck against its own CHECK lines; :files [FILE RESULT REASON]: lit's verdict of the\n"
+       ";; repr/llvm and judged by arbace.filecheck against its own CHECK lines (failing them, its file's over the whole output, as\n"
+       ";; lit's FileCheck reads them; the pass's reason its own failure); :files [FILE RESULT REASON]: lit's verdict of the\n"
        ";; file with arbace.mlir.llvm.tool as mlir-translate. Read with the Clojure reader.\n{:sections\n[\n"
        (apply str (map #(str (pr-str (vec (take 3 %))) "\n") sections))
        "]\n:files\n[\n"
@@ -323,8 +381,8 @@
           (let [ps (map read-file judge-files)] [(vec (sort-by first (mapcat :sections ps))) (vec (sort-by first (mapcat :files ps)))])
           (binding [*keep-outputs* (arg args "--outputs") *src-root* src-root]
             (let [st (suite (root) mlir-dir)]
-              [(vec (for [f ids :let [{:keys [runs sections]} (files f) text (m/slurp-latin1 (str src-root "/" f))], s sections]
-                      (judge-section f text s runs work)))
+              [(vec (for [f ids :let [{:keys [runs sections]} (files f) text (m/slurp-latin1 (str src-root "/" f))], row (judge-sections f text sections runs work)]
+                      row))
                (if no-files? [] (vec (for [f ids] (judge-file st src-root exec-root f))))])))
         secs (/ (- (System/nanoTime) t0) 1e9)
         classes (read-file (str (root) "/test/mlir/divergences-translate.edn"))
