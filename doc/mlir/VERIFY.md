@@ -108,7 +108,9 @@ The API (for D's canonical text, E2's printer and K's ODS half):
   structural verifier's (`v/structural-message?`) and that does not pass fails the check unless its class is marked
   `:structural true` (none since D3: `:structural-in-reader` held the three the reader owed until then). The reader's error is emitted with its notes: Parser.cpp's
   `Available dialects: ...` after `Dialect `d' not found for custom op`, and a reader's own `:mlir/notes` (`[[AT MSG] ...]`, AT a
-  section offset).
+  section offset). A section with check lines in a file whose run checks the handler's own output (`not mlir-opt ...
+  -verify-diagnostics ... 2>&1 | FileCheck ARGS`) is judged as that run judges it: the handler fails (`not`) and FileCheck
+  passes the section's check lines over what the handler printed for it (DECISION 633-M25).
 
 ## Measured (2026-12-08, on the tools' host through the guard, 4 threads; rows in `test/mlir/diag-results.edn`)
 
@@ -424,6 +426,36 @@ and E1's control `llvm-mute-func-nvvm` on the registry (633-M24): `diag check --
 byte for byte, `ops-test` 0 failing (1,678 checks, the 311 controls as they must, `dialect-attrs` and `llvm-mute-func-nvvm`
 among them), the roundtrip moving Dialect/LLVMIR/nvvm-target-invalid.mlir#1 alone.
 
+### At M6 (queue 633): the handler's own output, on `mlir2-1208` 64fe35cc6
+
+The two `:verifier-self-test` sections, IR/diagnostic-handler-verify-regex.mlir#0 and #1, are MLIR's test of
+`-verify-diagnostics` itself: their `-re` directives are malformed on purpose, and the file's run, `not mlir-opt
+-allow-unregistered-dialect %s -split-input-file -verify-diagnostics 2>&1 | FileCheck %s`, checks the handler's errors with
+FileCheck. The handler's messages were ported since ML6 (computeRegex's `found start of regex with no end '}}'` and `invalid
+regex: ` with llvm::Regex's error text through arbace.filecheck.regex, printed through SourceMgr::PrintMessage's port with
+the directive's range; `expected K "TEXT" was not produced`, `unexpected K: MSG`), and `diag test` judged the whole file by its
+CHECK lines; the check judged its sections by their expected-* lines alone, so they failed by design. M6 judges such a section
+as its run does (633-M25): the handler must fail, and FileCheck, the section's check lines as the check file, must pass over
+what the handler printed for the section. Recorded on `mlir2-M-verify` at 64fe35cc6 (09:47:20Z-09:57:18Z, 586 s):
+
+| | before (64fe35cc6's record) | M6 |
+|---|---|---|
+| expects: pass / fail / refused / custom / left | 2,263 / 2 / 0 / 0 / 458 | 2,265 / 0 / 0 / 0 / 458 |
+| valid: pass / fail | 4,707 / 0 | 4,707 / 0 |
+| classes | 458 left-to-passes, 2 verifier-self-test | 458 left-to-passes |
+
+The record differs from 64fe35cc6's in those two rows alone (`:fail` to `:pass`); the class `:verifier-self-test` is removed,
+empty. Two controls (`test/mlir/controls-diag.edn`, kind `:broken`): `handler-no-end-message` prints computeRegex's first
+message without its `'}}'` and `handler-regex-error-text` the second without llvm::Regex's text (arbace.mlir.diag's
+`*broken*`); each section then fails at its own CHECK line (`IR/diagnostic-handler-verify-regex.mlir:3:11` and `:8:11: error:
+CHECK: expected string not found in input`). The third section, #2, has no check line and is judged by its expected-* line as
+before (it passes). The core tier's other files whose run pipes the verifier's stderr into FileCheck are not such runs:
+IR/diagnostic-handler-metadata.mlir has no `not` (its CHECK lines check the printed IR; `:left`), and
+Dialect/Linalg/named-ops-fail.mlir's sections have no expected-* line (in neither corpus). `diag test` 90 of 90 (the new
+`handler-run`: the run found, a run without `not` not taken, the prefixes of `--check-prefix`/`--check-prefixes`, a section's
+check lines and its check text), `ops-test` 0 failing (1,710 ok, the controls as they must), `bin/filecheck self-check` ok
+(the port's `:files`, FILECHECK.md's DECISION 7).
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
@@ -688,6 +720,18 @@ of it, and E1's control `llvm-mute-func-nvvm` takes NVVM's hook off the registry
 with both, muting either left the other catching its subject (the coordinator's call, 2026-12-09). Alternative considered:
 keeping M's registry beside E1g's (two walks asking two lists, the roundtrip's canonical print blind to M's hooks).
 
+**DECISION 633-M25 (a section of a run that checks the handler's own output).** A file whose run is `not mlir-opt ...
+-verify-diagnostics ... 2>&1 | FileCheck ARGS` tests the handler: lit's verdict is the run's failure and FileCheck's pass over
+its stderr. Its sections with check lines (ARGS' prefixes, CHECK by default) are judged so, section by section as the check
+judges every split file: `judge-section`'s status must be false and FileCheck (arbace.filecheck, the RUN line's ARGS with `%s`
+the file) must pass over `judge-section`'s output, the check file being the file's text with the lines before the section
+empty and nothing after it (its lines keep their numbers, as mlir-opt's chunks keep theirs; arbace.filecheck's `:files`); a
+section without check lines keeps its expected-* judgment. A failure's reason is `STAGE: FileCheck: FIRST LINE` (the path
+under mlir/test) or `STAGE: the handler passed: its run is under `not``. Alternatives considered: keeping the class by design
+(the handler's messages were ported, so the check could give what mlir-opt gives); judging the whole file once (the rows are
+sections; #2's own directive judges it); matching the handler's message against the CHECK text by hand (FileCheck's own
+semantics, its prefixes and directives, would be re-implemented).
+
 ## 23.1.7 against the pin
 
 None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR tool (no `mlir-opt`), so nothing of ML6 was run
@@ -711,7 +755,7 @@ tests'. `lib/IR/Diagnostics.cpp`, `lib/IR/Verifier.cpp`, `lib/IR/Dominance.cpp`,
   row that moves at M5. E1's control `mute-match-dims`, which M4's port of verifyStructuredOpPredicateOpTrait made `:same`, has
   its subject nested in transform.match.structured since M4 (the coordinator's call).
 - No `:not-ported` and no `:reader-diverges` section at M5 (M3's 132, M4's 18: E1f's, F's and E1g's ports with M4's and
-  M5's); the expects sections that fail are the two `:verifier-self-test` (the -verify-diagnostics handler's own errors).
+  M5's); no expects section fails since M6 (the two `:verifier-self-test` judged by their run's FileCheck, 633-M25).
 - The ports' messages emitted at another op (E1e's API returns the message alone: `Dialect/Func/invalid.mlir#2`, `#3`, `#25`,
   `#26`, `IR/diagnostic-handler-verify-regex.mlir#2`; the check side takes E1f's maps since M3, 633-M15), InferTypeOpInterface's `failed to infer returned types`
   (`Dialect/Vector/invalid.mlir#24`, `#25`), SymbolUserAttrInterface's symbol uses.
