@@ -2577,6 +2577,13 @@ covers what.
   incorporateMDNode, incorporateAttributes), `llvm/lib/IR/AsmWriter.cpp` (TypePrinting::incorporateTypes),
   `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (emitOffloadingArrays' sizes buffer, createTargetData's TaskBodyCB and its
   emitTargetTask) and `mlir/lib/Support/ToolUtilities.cpp` (splitAndProcessBuffer's buffers and near misses); no code copied.
+- The Q8 second step's parts of `arbace/mlir/llvm/{ompb,omp}.ae` (omp.iterator's affinities and dependences; MLIR's crop, ML9,
+  doc/mlir/TRANSLATE.md, "Q8's second step: omp.iterator's affinities and dependences"; queue 633, track Q8): ports of the LLVM
+  Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (IteratorInfo, convertIteratorRegion, fillIteratorLoop,
+  storeAffinityEntry, buildAffinityData, buildDependData, convertOmpTaskOp's and convertOmpTarget's free),
+  `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (createIteratorLoop, createTask's and emitTargetTask's DepArray and NumDeps) and
+  `llvm/lib/IR/IRBuilder.cpp` (CreateMalloc's array size); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from

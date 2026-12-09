@@ -1556,6 +1556,60 @@ has nine arguments).
 - The host's `llvm-as` (23.1.7) accepts all 711 outputs without a warning, and each output's type block equals
   `llvm-as | llvm-dis`'s. The host's FileCheck (23.1.7), by hand on every one of the 695 passing sections, passes all 695.
 
+## Q8's second step: omp.iterator's affinities and dependences (as built, 2026-12-09)
+
+Queue 633, track Q8, branch `mlir2-Q-translate`, on Q8's first step. The coordinator's item 2: the iterated affinities
+(omp.task's `affinity` with an omp.iterator) and the iterated dependences (omp.task's and omp.target's `depend` with one), refused
+before ("omp.task's iterated dependences (O4b)", "a target region's iterated depend clause").
+
+### What each piece does
+
+- **IteratorInfo** (OpenMPToLLVMIRTranslation.cpp:2600-2667, `iterator-info`). For each dimension of the omp.iterator, its
+  lower bound, upper bound and step as i64 (lookUpAsI64: another integer width sign-extended or truncated), and its trip count
+  `(ub - lb) / step + 1` (sub, sdiv, add; the upper bound inclusive, the step assumed positive, `loop_inclusive` not read, as the
+  pin). The total is the product of the trip counts from 1 (`mul i64 1, %trips` when not constant). All at the builder,
+  constants folded.
+- **The iterator loop** (createIteratorLoop, OMPIRBuilder.cpp:12362-12410, `ompb/create-iterator-loop!`). The builder's block is
+  split at its point without a branch (`omp.it.cont`; at the block's end, before its terminator). A loop skeleton `omp_NAME`
+  (createLoopSkeleton) goes before it, entered from the block (redirectTo). The body's branch is erased, the body generated, then
+  ended by a branch to the latch, and the after block by a branch to `omp.it.cont`. The builder ends at its start.
+- **The body** (fillIteratorLoop and convertIteratorRegion, 2782-2859, `fill-iterator-loop!`). From the last dimension: `idx =
+  tmp urem trip`, `tmp = tmp udiv trip`, `omp.it.phys_iv = lb + idx * step`, mapped to the region's block argument. Then the
+  region's block is converted (omp.affinity_entry and omp.yield translate to nothing), the entry stored for the linear
+  induction variable and the omp.yield, and the region's mapping forgotten.
+- **The affinities** (buildAffinityData, 2862-2980, `build-affinity-data!`). The affinity_vars' list as before, then one list per
+  iterator of its total trip count, filled by its loop `omp_iterator` (storeAffinityEntry at the linear induction variable). A
+  list is allocated at the allocation point when its count is a constant or an argument, else at the builder (the dynamic trip
+  count's alloca after its computation). Each count is truncated to i32 and the total is their sum from 0. With more than one
+  list, one more list of the total is allocated, and each is copied into it at its offset (memcpy of count times the info's
+  allocation size, align 1). That list and the total go to createTask.
+- **The dependences** (buildDependData, 2983-3064, `build-depend-data!`). Without an iterated dependence, the locators as before.
+  Else one heap array of kmp_dep_info: its count is the locators' number plus each iterator's total, all computed first, then
+  `.dep.arr.addr = malloc(%mallocsize)` (IRBuilder::CreateMalloc with the array size: the count times sizeof, `mallocsize`).
+  The locators' entries go at 0.. (emitTaskDependency, an in-bounds GEP by an i64 index). Then each iterator's loop
+  `omp_dep_iterator` stores its yielded address at `offset + iv` with its kind (`depend_iterated_kinds`), the offset advanced
+  by its total. DependenciesInfo's DepArray is the array, and NumDeps the count truncated to i32. createTask and emitTargetTask
+  use them in place of emitTaskDependencies (`task-dep-array!`), and the array is freed (`tail call void @free`) after the task
+  (convertOmpTaskOp, 3370-3371) or the target construct (8848-8849).
+
+### The test, outside the level
+
+openmp-iterator.mlir is the only test with omp.iterator here. Its RUN lines are `split-file %s %t`, then `mlir-translate
+--mlir-to-llvmir %t/host.mlir | FileCheck %s --check-prefix=CHECK` and the same of `%t/target.mlir` with TARGET. The level takes
+only runs of `%s`, so the file is outside it (DECISION 633-Q8-1 asks whether to take split-file inputs into the level; two other
+files of that shape, openmp-target-generic-spmd and openmp-target-spmd, would enter failing). Checked by hand:
+
+- arbace.mlir.lit's run of the file (`judge-file`, with split-file and `arbace.mlir.llvm.tool` as mlir-translate): pass.
+- The host's FileCheck (23.1.7), `-enable-var-scope`, on both outputs with their prefixes: pass. The host's `llvm-as` accepts both.
+- The break point `:omp` (an iterated dependence stored at the linear induction variable, the offset not added) makes FileCheck
+  stop at `CHECK: %[[IDX:.*]] = add i64 0, %[[IV]]`. The host part's output against the TARGET lines stops at
+  `TARGET-LABEL: define void @omp_target_depend_iterator`.
+
+### Measured (2026-12-09T11:52Z, mlir2-Q-translate's tree on Q8's first step)
+
+- The level: the same 712 sections and 288 files as the first step, the same rows; all 711 outputs byte for byte the same.
+  `--record --judge` exited 0, 0 unclassed, 149 of 149 controls hold. llvm-as 711 of 711, FileCheck by hand 695 of 695.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
@@ -1584,8 +1638,9 @@ has nine arguments).
      ("Q7's third step: mlir-translate's warnings"), then O4b's rest, threadprivate, SPIR-V's runtime calls and the program
      address space ("Q7's fourth step: the omp refusals left"). Q6 ported allocate_dir, cancellation and the declare_target
      globals on the device, then O6 and fixupDebugInfoPostExtraction ("Q6's second group: O6's loop transformations, and
-     debug info in outlined regions"). Q8 took the nowait target data construct (emitTargetTask, "Q8's first step"). Outside the level:
-     the iterated affinities and dependences (omp.iterator), the cases the port refuses rather than guess.
+     debug info in outlined regions"). Q8 took the nowait target data construct (emitTargetTask, "Q8's first step"). Q8 ported the
+     iterated affinities and dependences (omp.iterator, "Q8's second step"; its test outside the level, DECISION 633-Q8-1).
+     Outside the level: the cases the port refuses rather than guess.
    - rocdl.mlir's builders (1).
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
    vectors and floats, the global ctors and dtors in a non-zero program address space.
