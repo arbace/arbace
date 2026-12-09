@@ -518,6 +518,19 @@ In order, after the milestone gate, on main with `mlir2-row` merged (through `ml
    `bin/records-check`, `bin/reap`, `bin/crops-score --judge --strict`, `test/docs/claude-md-test.bash`, `gate.crops check` on the
    table (`test/gate/crops-test.bash`), then `bin/gate --plan` (the crops tier: `mlir-essential` deferred unless its paths changed)
    and `bin/gate --costs` (MLIR "measuring" until two passes of each step, GTS222 (a)).
+   **The essential step `caches-table` (`test/gate/caches-test.bash --coverage`), a landing note** (the coordinator, 2026-12-09).
+   - On `mlir2-1208` it fails on ten names. Seven are MLIR's (`mlir`, `mlir-oracle`, `mlir-print-check`, `mlir-runner`,
+     `mlir-synth`, `mliri`, `repr-mlir`), because `mlir2-1208` does not carry this branch's rows. This branch has a row for each
+     in `test/gate/caches.edn`, all `:keep`: they are replaced by each run, or keyed by their tool, or (`mlir-oracle`) an
+     oracle's packs.
+   - `.tmp/mlir` is `:where :main`. It is the shared source tree, `REPR_MLIR_SRC`'s default, and no prune removes it under a
+     running track.
+   - N10's two rows reach this branch with the next `mlir2-1208` head: the shared `.tmp/mliri-aot`, and the per-checkout
+     `.tmp/mliri`, which replaces D6's row at that merge.
+   - The other three, `guest-goroot`, `rv64i` and `rv64i-torture`, are not MLIR's. They come with the RISC-V scripts that
+     `mlir2-1208`'s base carries (RV8, c69939a10, also on `610-rv64i-arm64` and other branches): `bin/rv64i` (`.tmp/rv64i`),
+     `bin/lib/rv64i/guest-goroot.bash` (`.tmp/guest-goroot`) and `bin/rv64i-torture` (`.tmp/rv64i-torture`). Their rows are
+     the main session's to add, with the RISC-V line or at this landing; this branch adds none.
 7. **CLAUDE.md** (not edited here), the exact text:
    - `fourteen rows, 56 cells since WA2,` becomes `sixteen rows, 64 cells since ML11, 2026-12-DD, doc/mlir/ROW.md; fifteen rows,
      60 cells since RV9, 2026-12-07; fourteen rows, 56 cells since WA2,` (the test wants `sixteen rows, 64 cells since`; RV9's row
@@ -568,6 +581,17 @@ acc1a0752, M3 and E1f, merged into `mlir2-D-asm` and D7's classes committed ther
   (--record to keep them)": `diag-results.edn` at acc1a0752 was behind its code by 112 sections; 92848aa8b's records commit (the
   same code) re-recorded it to exactly this run (expects 1,933 / 133 / 3, valid 4,707 / 0), so the measurement stands for
   92848aa8b.
+
+**The caches table (2026-12-09), at 607dd380c and the commit after it.** The coordinator found that `caches-table` fails on
+`mlir2-1208`. This branch already had the seven MLIR rows (D6's, bc57ce612). Their `:owner` and `:doc` are now sharpened:
+- `.tmp/mlir`'s owner is `bin/repr-mlir corpus src`. Its doc says it is never pruned, and that corpus src extracts over the
+  tree but never removes from it.
+- `repr-mlir` and `mlir-oracle` have their sizes and contents.
+- `.tmp/mliri` is left for N10's row.
+
+`test/gate/caches-test.bash --coverage` fails only on `guest-goroot rv64i rv64i-torture`, the RISC-V names (§7 step 6). Without
+`--coverage`, the rules on the scratch tree are 18 ok, exit 0. `bin/markers-check`, `make check-makefile`,
+`test/gate/gate-key-crops-test.bash` and `bin/records-check` are ok (logs `.tmp/row/n8e-*`).
 
 **9b3c69451's refresh, part one (2026-12-08 and 12-09), at 860a3df7c** (mlir2-1208's 9b3c69451: E1g, N8 with the digest fix
 dfb4c9fd7, P4, E1h, merged here). Logs are in `.tmp/row/n8*`; every run went through the guard, one process at a time.
