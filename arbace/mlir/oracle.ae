@@ -212,8 +212,20 @@
         mtext (into {} (map (fn [c] [(:id c) c]) (oc/read-manifest bundle)))
         ctrl-fails (atom 0)
         ctrls (read-string (slurp controls-path))
-        _ (doseq [{:keys [id kind subject reference token-kind token model]} ctrls]
+        _ (doseq [{:keys [id kind subject reference token-kind token rules model]} ctrls :when (not= kind :record)]
             (let [cs (mtext subject) cr (mtext reference)]
+              (cond
+                ;; :broken (queue 633, P5): SUBJECT judged with RULES broken (oracle-canonical/with-broken) against its own
+                ;; record: must fail, the subject passing unbroken
+                (= kind :broken)
+                (if (nil? cs)
+                  (do (println (str "FAIL: control " id ": a case not in the bundle")) (swap! ctrl-fails inc))
+                  (let [o (oc/with-broken rules #(oc/our-print (r/slurp-latin1 (str bundle "/" (:case cs))) (:flags cs) true))
+                        [rr why] (oc/judge-case o (:expects cs) (oc/result-of resdir (:case cs) "g"))]
+                    (cond (not= :pass (first (byid subject))) (do (println (str "FAIL: control " id ": " subject " does not pass unbroken (" (first (byid subject)) ")")) (swap! ctrl-fails inc))
+                          (= rr :fail) (println (str "control " id ": fails as it must (" (subs why 0 (min 160 (count why))) ")"))
+                          :else (do (println (str "FAIL: control " id ": " (name rr) " with " (pr-str rules) " broken")) (swap! ctrl-fails inc)))))
+                :else
               (if (or (nil? cs) (nil? cr) (= :not-read (first (byid subject))) (= :not-read (first (byid reference))))
                 (println (str "control " id ": left (not read in this run)"))
                 (let [pr1 #(oc/our-print (r/slurp-latin1 (str bundle "/" (:case cs))) (:flags cs) true (not= kind :full-registry))
@@ -228,21 +240,21 @@
                   (cond (nil? ours) (do (println (str "FAIL: control " id ": no print / no change")) (swap! ctrl-fails inc))
                         (= kind :same) (if d (do (println (str "FAIL: check " id ": " d)) (swap! ctrl-fails inc)) (println (str "check " id ": the same, as it must")))
                         d (println (str "control " id ": fails as it must (" d ")"))
-                        :else (do (println (str "FAIL: control " id ": the comparison passed")) (swap! ctrl-fails inc)))))))
+                        :else (do (println (str "FAIL: control " id ": the comparison passed")) (swap! ctrl-fails inc))))))))
         problems (atom (vec (concat (map #(str "unclassed: " (first %) " " (nth % 2)) (take 40 unclassed))
                                     (when (> (count unclassed) 40) [(str (count unclassed) " unclassed in all")])
                                     ;; a reason must not carry the run's path (the Mac's home directory)
                                     (map #(str "a reason names the run's path: " (first %)) (filter #(re-find #"/cases/c\d+\.mlir" (str (nth % 2))) rows))
                                     (when (pos? @ctrl-fails) [(str @ctrl-fails " controls did not behave")]))))]
     (when record?
-      (spit out (str (header self-test? version) "[\n" (apply str (map (fn [[i r w]] (str "[" (q i) " " r " " (q w) "]\n")) (sort-by first rows))) "]\n"))
+      (spit out (oc/record-text (header self-test? version) rows))
       (println (str label ": recorded " (count rows) " rows into " out)))
     (when-not record?
-      (if-let [old (slurp-opt out)]
-        (let [oldm (into {} (map (fn [[i r]] [i r]) (read-string (str/replace old #"(?m)^;;.*$" ""))))]
-          (doseq [[i r] (sort-by first oldm) :when (and (= r :pass) (not= :pass (first (byid i))))] (swap! problems conj (str "was :pass, now " (first (byid i)) ": " i)))
-          (doseq [[i] rows :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i))))
-        (swap! problems conj (str "no record " out " (judge --record first)"))))
+      ;; the rows are the record's, byte for byte (queue 633, P5), and the comparison's controls
+      (let [old (slurp-opt out)
+            oldm (when old (into {} (map (fn [[i r]] [i r]) (read-string (str/replace old #"(?m)^;;.*$" "")))))]
+        (doseq [[i r] (sort-by first oldm) :when (and (= r :pass) (not= :pass (first (byid i))))] (swap! problems conj (str "was :pass, now " (first (byid i)) ": " i)))
+        (oc/check-record! (oc/record-text (header self-test? version) rows) out ctrls problems "judge --record records the run")))
     (doseq [p (take 45 @problems)] (println (str "FAIL: " p)))
     (if (empty? @problems) (println (str label ": ok")) (do (println (str label ": " (count @problems) " problems")) (System/exit 1)))))
 

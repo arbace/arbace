@@ -432,6 +432,94 @@ On mlir2-P-print at mlir2-1208 a734cb112 (fast-forward), through the guard, time
 | `oracle selftest` (SELF-TEST) | the stub writes ML7's prints in both modes (7,005 cases printed, 113.9 s); generic judge 7,523 pass; canonical judge 7,499 pass (494 both reject, all at the same line:col), 24 expected-error; both judges' controls behave; the bytecode part (L6's) ok, its controls behave (peak 2.42 GiB) | 19:07:39-19:12:27 |
 | `oracle judge --record`, both, again (the records' headers name 633-P10), then plain | the same rows; ok | 19:12:40-19:16:48 |
 
+## P5 (the coordinator's message of 2026-12-08, after P4's merge; on mlir2-1208 bd207af75, then 9b3c69451 merged)
+
+The oracle's printer gaps by count, the engines' and ports' too, and VCIX's registration; then the coordinator's two findings from
+P4's merge (the plain judges did not hold their record; the test dialect's resources under the stock registry). Each fix sits
+behind a rule of a `*broken*` knob (`ap/*broken*` in asmprinter, the new `asm/*broken*` for the printers below it, the judge's own
+`oracle-canonical/*broken*`), and a control of `:kind :broken` breaks it on a case that passes, which must then fail.
+
+### The fixes
+
+| class (P4) | the fix | the pin (llvmorg-23.1.5) | rule | cases (generic + canonical) |
+|---|---|---|---|---|
+| `:printer-generic-alias-order` | asmprinter's `dummy-generic!`: DummyAliasOperationPrinter's walk of a generic print, the op's location, its regions (block arguments' types and locations, then the ops), then the operand and result types, then `getAttrs()` (properties' inherent attributes and the discardable ones, sorted by name); the alias numbering is the stable sort of AliasInitializer, so the visiting order decides `#map` against `#map1` | AsmPrinter.cpp:747-768, 773-797 | `:generic-alias-order` | 345 + 0 |
+| `:printer-region-arg-attr-alias` | `asm/*alias-unvisited*` around printRegionArgument's attribute dictionary: the attributes print, their aliases are not collected (an external function's argument attributes, printed by printOptionalAttrDict, still are) | AsmPrinter.cpp:816-824; CallInterfaces.cpp:100-145 | `:arg-attrs-visited` | 0 + 36 |
+| `:printer-alias-uniquing` | the alias keys uniqued as MLIR's storage pointers are: an integer of the forms is a Long wherever it is held (`(affine-map 0 0 [0])` held an Integer in one place and a Long in another, two keys for one map) | AsmPrinter.cpp's AliasInitializer (keys by pointer) | `:alias-uniquing` | 4 + 0 |
+| `:printer-segment-sizes` | norm-op's `default-segment-sizes`: an AttrSizedOperandSegments/ResultSegments op without the property holds zeros (`array<i32: 0, ...>`, as many as the ODS groups), printed by the generic form | OpDefinitionsGen.cpp:527-545, 1535-1560 | `:segment-sizes` | 4 + 0 |
+| `:printer-dense-literal` | an `(int X)` element (a hexadecimal literal) is its integer; `(dense-typed T ELEMS)` of an integer or float element type is a dense literal, printed literal first | AsmPrinter.cpp:2518-2530; TensorLiteralParser | `:int-elements`, `:dense-typed` | 2 + 2 |
+| `:printer-increase-indent` | `asm/increase-indent`, `decrease-indent` (currentIndent: the newlines and regions after it one level deeper, the op's own item where it began; printRegion's `}` at the item's depth), used by linalg.map/reduce's long form and transform.foreach_match's symbols instead of written spaces | AsmPrinter.cpp:431, 434; LinalgOps.cpp:1695-1706, 1904-1915; TransformOps.cpp:1391-1404 | `:increase-indent` | 0 + 5 |
+| `:printer-attr-default-param` | attrs.ae's `default-form`: an OptionalParameter's value-initialized scalar default, `bool()` false and `unsigned()`, `uint64_t()`, ... 0, so genPrintGuard leaves out `isOptimized = false`, `line = 0` (the parser drops them alike) | AttrTypeBase.td:370-372; AttrOrTypeFormatGen.cpp:59-70 | `:scalar-defaults` | 6 + 6 |
+| `:printer-llvm-nested-type` | attrs/llvm.ae: isCompatiblePtrType (a `!ptr.ptr` whose memory space is `#llvm.address_space` or `#nvvm.memory_space` is LLVM-compatible, so its struct prints without the prefix); `ppc_fp128` is a FloatType, which dispatchPrint prints whole (`!llvm.ppc_fp128`) | LLVMTypes.cpp:750-756; LLVMTypeSyntax.cpp:25-32; LLVMTypes.td:370-371; PtrDialect.td:82-98 | `:llvm-nested-types` | 3 + 0 |
+| `:printer-default-valued` | format.ae's integer default `{}` is 0 (DefaultValuedAttr<I64Attr, "{}">: split_reduction's `insert_split_dimension = 0` elided); linalg.pack/unpack leave out an empty `outer_dims_perm` in mlir-opt's print (`pr/*mlir-opt*`; the read level keeps DECISION E2-6) | OpFormatGen.cpp:2040-2060; LinalgOps.cpp:5531 | `:brace-zero`, `:empty-outer-dims` | 0 + 5 |
+| `:printer-forall-normalized` | scf.ae's isNormalized: getConstantIntValue of a dynamic bound, the ConstantLike op that defines it, through verify-util's context over the forms printed (print-top binds `asm/*verify-forms*`); before P5 a divergence by design in scf.ae's docstring | SCF.cpp:1102-1106, 1309-1317 | `:forall-constants` | 0 + 2 |
+| `:printer-switch-cases` | directives.ae: cf.switch's cases end with printNewline | ControlFlowOps.cpp:701 | `:switch-newline` | 0 + 1 |
+| `:unverified-ir` | asmprinter's `null-operands` under `-mlir-very-unsafe-disable-verifier-on-parsing` (opts-of's `:verifier-off?`): an operand that names no value of the regions around its op but one its op's own regions define is a forward reference the definition replaces before the op exists (the op's operands are the parser's state, the op made after its regions), so the op holds a null value, printed `<<NULL VALUE>>`, its type `<<NULL TYPE>>`; a null operand fails the verifier, so the whole print is generic. The verifier's other failures are not run (the flag is in one case of the bundle) | Parser.cpp:1052-1056; Verifier.cpp:290-292; AsmPrinter.cpp:2094-2120 | `:null-operands` | 1 + 1 |
+| `:reader-unregistered-op` | the registry below | RegisterAllDialects.cpp:113-160; Parser.cpp:1541-1553 | `:allow-unregistered` | 17 + 17 |
+
+### VCIX and the registry
+
+mlir-opt registers no VCIX: registerAllDialects (RegisterAllDialects.cpp:113-160, called by mlir-opt.cpp:331) lists 46 dialects,
+and vcix is registered only by mlir-translate (include/mlir/Target/LLVMIR/Dialect/All.h:31, 52). It is the oracle tool's registry,
+as the test library was under 633-P10, so it goes under `asm/*stock*`: asm.ae's `stock-dialects` (those 46 and builtin) and
+`dialect-registered?`; under `*stock*` op-def and op-entry give nil for an op of a dialect not among them, `unknown-op!` refuses its
+custom form, and `registered-dialect?` (dialect resource sections, opaque symbols) answers by it. The reader refuses a generic op of
+an unregistered dialect unless the case has `-allow-unregistered-dialect` (generic.ae's `*allow-unregistered*`, bound by
+`our-print` from the case's flags; `registered-op-hook`, set by asm.ae), with the parser's message at the token after the name.
+The 17 VCIX sections then pass in both judges as both rejecting, at mlir-opt's 8:19. Controls: `_control/broken-stock-registry-vcix`
+(the case read as with `-allow-unregistered-dialect`, `:allow-unregistered`: printed where mlir-opt rejects, must fail; both judges)
+and `_control/full-registry-vcix` (generic: printed with the pin's registry, must fail). `b/*allow-unregistered-dialect*` (builtin's,
+OpaqueAttr/OpaqueType's check, bound by the diag check) stays apart: unifying it with the new flag would change the diag check's
+reading of generic ops, E1's record.
+
+The coordinator's second finding: IR/invalid-file-metadata.mlir#8, #9 and #10 passed as both rejecting at different places
+(mlir-opt at 6:5 `dialect 'test' is unknown`, ours at 7:21 `expected hex string blob for key 'invalid_blob'`): under `*stock*`
+`registered-dialect?` still knew the test dialect for `{-# dialect_resources #-}` (Parser.cpp:2844-2850 asks getOrLoadDialect). A
+registry gap within 633-P10's scope: `registered-dialect?` now follows `*stock*`, and the three reject at 6:5 with mlir-opt's message.
+
+The one row that moved from `:expected-error` (1,621 at 9b3c69451's record, 1,620 now) is IR/invalid-unregistered.mlir#0
+(`"unregistered_dialect.op"() : () -> ()`, which expects `operation being parsed with an unregistered dialect`): now `:pass` in both
+judges, both rejecting at 4:26 with that message.
+
+### The record held byte for byte
+
+The coordinator's first finding: after E1g six sections went from `:expected-error` to `:pass` and the plain judges still said "ok"
+against the stale records, because a plain run compared only the recorded `:pass` rows. Now both write their rows as `--record`
+writes them (`oracle-canonical/record-text`) and compare that text with the record byte for byte, header and all (`check-record!`,
+the first line that differs named), as verify-ods and preds do; the recorded-`:pass` check and the classes' stay. Controls of
+`:kind :record` (both files): the run's own text with one row changed, its result swapped (IR/core-ops.mlir#0) or a character added
+to its reason (IR/print-unsafe-null-operand.mlir#0), must compare different, and does.
+
+### print-check's `:unverified-ir`
+
+Re-classed `:deferred` first (test/mlir/divergences-print.edn; the coordinator's call on DECISION 633-P8): a gap is work owed,
+never by design. Then closed: asmprinter's simulated mlir-opt maps `--mlir-very-unsafe-disable-verifier-on-parsing` to
+`:verifier-off?`, and `print-section` (print-check's) and `print-forms` (the oracle's) both apply `unverified` (null-operands, the
+generic fallback). IR/print-unsafe-null-operand.mlir's CHECK lines (`"scf.if"(<<NULL VALUE>>)`, `<<NULL TYPE>>`) pass, its print
+equal to the oracle's `c.out` byte for byte; the class is removed (a note in the file's header), print-results.edn re-recorded
+(one row, `:refused` to `:pass`), and `:broken-null-operands` (controls-print.edn) must fail and does.
+
+### P5's measure
+
+On mlir2-P-print, through the guard, times from `date -u`:
+
+| check | result | UTC |
+|---|---|---|
+| the classes' cases (`.tmp/p/p5`'s per-class judging, before the full runs) | each class's ids pass: alias order 345 + uniquing 4 (generic), argument attributes 36, increaseIndent 5, segment sizes 4, dense 2 + 2, default parameters 6 + 6, DefaultValued 5, forall 2, switch 1, LLVM types 3, unverified IR 1 + 1, VCIX 17 + 17 | 2026-12-08 |
+| both judges, plain, after the fixes (on bd207af75) | generic 5,714 pass, 189 fail, 1,620 expected-error; canonical 5,899 pass, 4 fail, 1,620 expected-error; every `:broken` control fails as it must | 19:44:15-19:46:18 (2026-12-08) |
+| after mlir2-1208 9b3c69451 merged: `oracle judge --record`, `--canonical --record`, then both plain | the same counts; 0 unclassed; canonical's 518 both reject, 508 at the same line and column (505 before: invalid-file-metadata #8-#10); the plain runs equal their records byte for byte; 33 generic and 29 canonical controls and checks behave | 19:47:27-19:51:28 (2026-12-08) |
+| format-test | 218 ok | 07:26:41-07:26:48 (2026-12-09) |
+| ops-test-p | 105 ok, 0 failing | 07:26:48-07:26:54 |
+| attrs | the run differed from the record, by P5's scalar defaults alone: `llvm # di_compile_unit` canonical 17 to 11, normalized 30 to 36 (a text that writes `isOptimized = false` is now normalized, as MLIR prints it without); `llvm # di_global_variable_expression` canonical 14 to 13, normalized 5 to 6; re-recorded (26,560 symbols), two controls added (`isOptimized = false` normalized, `= true` canonical), then plain: equal, the controls hold | 07:26:54-07:27:18; 07:39:44-07:40:34 |
+| print-check | first 178 of 184 pass, 6 refused (`:unverified-ir` refused for its option); after the option was mapped and print-section took `unverified`: 179 pass, 5 refused, one row moved (IR/print-unsafe-null-operand.mlir `:refused` to `:pass`), re-recorded, 25 of 25 controls hold (with `:broken-null-operands`), then plain: OK | 07:27:18-07:28:26; 07:40:34-07:43:02 |
+| roundtrip | exit 0, no row moves against read-results.edn: core tier 8,808 pass, 533 expects-errors, 2 empty-entry-block; core-conversion 782 of 785 (1 printer-elides, 2 tier-2-op); samples 10 of 10 | 07:28:26-07:31:21 |
+| `oracle selftest` (SELF-TEST) | the stub's 6,981 cases printed (114.5 s); generic judge 7,523 pass; canonical judge 7,499 pass (518 both reject, all at the same line and column), 24 expected-error; the bytecode part ok; 74 controls and checks behave, no FAIL | 07:31:21-07:36:21 |
+| both judges, plain, at the end | generic 5,714 / 189 / 1,620, canonical 5,899 / 4 / 1,620; equal to their records byte for byte; every control behaves | 07:43:02-07:45:00 |
+
+format-test, ops-test-p, roundtrip and the self-test ran before `print-section` took `unverified` and the simulated mlir-opt
+mapped the verifier's option (07:39); both are inert without `--mlir-very-unsafe-disable-verifier-on-parsing`, which only
+print-check's one file passes, and print-check and both judges ran again after them.
+
 ## Decisions
 
 - DECISION 633-P1 (a): a location the C++ takes from the source position (`getEncodedSourceLoc`: `parseOptionalLoc` without a
@@ -504,13 +592,15 @@ On mlir2-P-print at mlir2-1208 a734cb112 (fast-forward), through the guard, time
 
 After P3 and D5's merge, print-check's 6 non-passes (178 of 184 pass), each in an argued class
 (DECISION 633-P8): `:irdl-dynamic` (IRDL's loading and its verifiers, a later item), `:unverified-ir` (by design),
-`:pass-pipeline`, `:tool-cli` and `:other-tools` (outside the parse-and-print set's sense). `:unverified-ir` is by design there
-(633-P8) and `:deferred` at the oracle (P4): decided before the main session's rule that a gap is never by design, it is the
-same file and is for the coordinator to re-class.
+`:pass-pipeline`, `:tool-cli` and `:other-tools` (outside the parse-and-print set's sense). `:unverified-ir` was re-classed
+`:deferred` by the coordinator's call (P5) and then closed by P5's fix.
 
-After P4 (the user's record), the oracle's printer gaps are P's next print work, by count over both judges' cases: the generic
-alias order (345 generic), argument attributes aliased (36 canonical, 26 of them also generic), alias uniquing (4), segment
-sizes (4), dense literals (2 + 2), increaseIndent (5), unverified IR (1 + 1); the format engine's and the dialect ports': default
-parameters (6 + 6), DefaultValued attributes (5), the LLVM nested types (3), cf.switch (1), scf.forall's `in` (2). The reader's:
-the memoized Linalg maps (187), VCIX's registration (17), the undeclared value (1), the inherent attribute's kind (1), the
-default dialect of transform.foreach (2). L may take `arbace.mlir.lit.tools`' cmp and llvm-strings for its bytecode check's own two.
+After P4 (the user's record), the oracle's printer gaps were P's next print work; P5 closed them all, with VCIX's registration
+(doc "P5"). What the judges still fail is the reader's, E1i's (taken 2026-12-08T19:19:11Z): the memoized Linalg maps (187
+generic), the default dialect of transform.foreach (2 canonical), the undeclared value (1 + 1), the inherent attribute's kind (1 +
+1). print-check's `:unverified-ir` is closed (179 of 184 pass); its 5 non-passes are `:irdl-dynamic`, `:pass-pipeline`,
+`:tool-cli` and `:other-tools` (2). Open choices: the reader's two flags of unregistered dialects (`b/*allow-unregistered-dialect*`,
+OpaqueAttr's, bound by the diag check; P5's `g/*allow-unregistered*`, bound by the oracle) could be one, MLIR's one context flag,
+at the cost of moving the diag check's record (E1's); `null-operands` models the parser's dropped placeholder and the verifier's
+null-operand failure only, not the verifier at large under `--mlir-very-unsafe-disable-verifier-on-parsing`. L may take
+`arbace.mlir.lit.tools`' cmp and llvm-strings for its bytecode check's own two.
