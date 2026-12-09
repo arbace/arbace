@@ -774,6 +774,13 @@ mlir-ods-oracle: ## by hand: every .td read alone by llvm-tblgen --dump-json and
 	bin/repr-mlir ods oracle $(if $(RECORD),--record)
 mlir-ods-directive: ## OpenMP's and OpenACC's common .td (mlir-tblgen --gen-directive-decl, arbace.mlir.directive) against test/mlir/directive-gen.sha256, with its negative controls (bin/repr-mlir ods directive --check [--record])
 	bin/repr-mlir ods directive $(if $(RECORD),--record,--check)
+.PHONY: mlir-ods-examples-gen mlir-ods-examples-check mlir-tools-test
+mlir-ods-examples-gen: ## the ODS tables of mlir/examples' own dialects, mlir/ods-examples/NAME.edn, one a chapter (bin/repr-mlir ods-examples gen)
+	bin/repr-mlir ods-examples gen
+mlir-ods-examples-check: ## mlir/ods-examples/ regenerated, byte for byte, the keys shared with mlir/ods.edn the same, and its negative controls (bin/repr-mlir ods-examples check)
+	bin/repr-mlir ods-examples check
+mlir-tools-test: ## the registry of the tool a RUN line names (toyc-chN, transform-opt-chN): its cases and negative controls (bin/repr-mlir tools-test)
+	bin/repr-mlir tools-test
 .PHONY: mlir-preds-gen mlir-preds-check mlir-preds-cases mlir-preds-test
 mlir-preds-gen: ## MLS7's predicate table mlir/preds.edn made afresh from mlir/ods.edn and the hand table mlir/preds-hand.edn (bin/repr-mlir preds gen)
 	bin/repr-mlir preds gen

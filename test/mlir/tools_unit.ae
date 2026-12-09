@@ -1,0 +1,73 @@
+(ns mlir.tools-unit
+  "bin/repr-mlir tools-test (queue 633, L13; doc/mlir/ODS.md, \"L13: the examples' own dialects (as built)\"): the registry of the
+  tool a section's RUN line names (arbace.repr.mlir.tools) on test/mlir/tools-cases.edn: the tools detected, the examples' files
+  round-tripped under their own tool, the ports' canonical prints and MLIR's messages at MLIR's positions, and the negative
+  controls (a file read under another chapter's or mlir-opt's registry must not pass)."
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.tools :as tools]))
+
+(defn- test-dir ^String []
+  (str (or (System/getenv "REPR_MLIR_SRC") ".tmp/mlir/src") "/llvm-project-23.1.5.src/mlir/test/"))
+
+(defn- under [tool f] (tools/call-with-tool (when-not (= tool "mlir-opt") tool) f))
+
+(defn- line-col
+  "The 1-based line and column of offset `i` of `s`."
+  [^String s ^long i]
+  (let [pre (subs s 0 i) nl (.lastIndexOf pre "\n")]
+    [(inc (count (filter #(= \newline %) pre))) (inc (- i (inc nl)))]))
+
+(defn- holds? "FORM occurs in `forms` (any depth)." [forms form]
+  (boolean (some #(= form %) (tree-seq coll? seq forms))))
+
+(defn main []
+  (let [cases (read-string (slurp "test/mlir/tools-cases.edn"))
+        fails (atom 0)
+        ok (fn [label good? detail]
+             (if good? (println (str "ok   " label))
+                 (do (swap! fails inc) (println (str "FAIL " label ": " detail)))))
+        file-text (fn [f] (m/slurp-latin1 (str (test-dir) f)))]
+    (doseq [[f want modelled] (:detect cases)]
+      (let [got (tools/run-tool (file-text f))]
+        (ok (str "detect: " f) (and (= got want) (= modelled (some? (tools/registry got))))
+            (str "tool " (pr-str got) ", modelled " (some? (tools/registry got))))))
+    (doseq [[id f tool] (:roundtrip cases)]
+      (let [s (file-text f) v (under tool #(m/check-section s (m/expects-errors? s s) 1))]
+        (ok (str "roundtrip: " id " (" f " under " tool ")") (= :pass (first v)) (pr-str v))))
+    (doseq [[id f tool want] (:forms cases)]
+      (let [s (file-text f) forms (:forms (under tool #(m/read-section s)))]
+        (ok (str "forms: " id " (" f " under " tool ")") (holds? forms want) (str "not among " (pr-str forms)))))
+    (doseq [[id tool text want src] (:canonical cases)]
+      (let [want (or want text)
+            [v c] (under tool #(let [r (m/read-section text)]
+                                 [(m/check-section text)
+                                  (when (:forms r) (asm/canonical-text (:forms r) (or (:ops (:layer r)) "")))]))]
+        (ok (str "canonical: " id " (" src ")") (and (= :pass (first v)) (= want c))
+            (str "judge " (pr-str v) ", canonical " (pr-str c)))))
+    (doseq [[id tool text msg mark src] (:errors cases)]
+      (let [r (under tool #(m/read-section text))
+            {:keys [line col] got :msg} (:error r)
+            at (line-col text (.indexOf ^String text ^String mark))]
+        (ok (str "error: " id " (" src ")") (and got (= got msg) (= at [line col]))
+            (str (pr-str r) ", MLIR's at " at))))
+    (doseq [[id f tool] (:controls cases)]
+      (let [s (file-text f) v (under tool #(m/check-section s (m/expects-errors? s s) 1))]
+        (ok (str "_control/" id " (" f " under " tool ") must not pass") (not= :pass (first v))
+            (str "it passes: " (pr-str v)))
+        (println (str "     " (pr-str v)))))
+    (doseq [[id f tool [k nm] forms-case] (:without-port cases)]
+      (let [s (file-text f)
+            r (update (tools/registry tool) k dissoc nm)
+            [_ _ _ want] (some #(when (= forms-case (first %)) %) (:forms cases))
+            v (binding [asm/*tool* r]
+                (if forms-case
+                  (if (holds? (:forms (m/read-section s)) want) [:pass "the form is read"] [:fail "the form is not read"])
+                  (m/check-section s (m/expects-errors? s s) 1)))]
+        (ok (str "_control/" id " (" f " under " tool " without " k " " nm (when forms-case (str ", judged by " forms-case))
+                 ") must not pass")
+            (not= :pass (first v))
+            (str "it passes: " (pr-str v)))
+        (println (str "     " (pr-str v)))))
+    (println (str "mlir.tools-unit: " (if (zero? @fails) "ok" (str @fails " failing"))))
+    (System/exit (if (zero? @fails) 0 1))))
