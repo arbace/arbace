@@ -177,7 +177,7 @@ run_java() {
   tmo=$(test_limit "$tname")
   local lcmd=(limited); test_wall "$tname" && lcmd=(limited_cpu unlimited)
   # the way (JV8): the class files on the executable's loader, or b2j's lifted forms (bin/b2j run, B2J_EXE the executable)
-  local wcmd=("$exe" -m arbace.jvm.run); [ "${way:-classfiles}" != b2j ] || wcmd=(env B2J_EXE="$exe" "$root/bin/b2j" run)
+  local wcmd=("$exe" -m arbace.jvm.run); [ "${way:-classfiles}" != b2j ] || wcmd=(env B2J_EXE="$exe" "${JVMI_B2J:-$root/bin/b2j}" run)
   mapfile -t tprops <<< "$(jtreg_props "$work/no-jdk" "$tbase" "$tname" "$cls")"
   while [ -z "$res" ] && IFS=$'\t' read -r -a x; do
     [ "${x[0]}" = run ] || continue
@@ -256,7 +256,7 @@ check_java() { # LIST JOBS OUT
 cases_part() {
   local exe=$1 res=$2 id=$3 st=0 out; shift 3
   out=$work/part.out
-  (export ARBACE_PATH=$root; cd "$root" && limited 120 "$exe" test/jvm/eval_cases.ae "$@") > "$out" 2> "$work/part.err" || st=$?
+  (export ARBACE_PATH=$root; cd "$root" && limited 120 "$exe" "${cases_script:-test/jvm/eval_cases.ae}" "$@") > "$out" 2> "$work/part.err" || st=$?
   if [ -s "$out" ]; then cat "$out" >> "$res"
   else printf '%s\t%s\tfail\tstatus %s: %s\n' "$id" "${id%%/*}" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/part.err" | tr '\t' ' ' | cut -c1-200)" >> "$res"; fi
 }
@@ -270,6 +270,7 @@ frozen_jar() { # the frozen v4 jar (test/jvm/corpora.edn's :frozen-jar), the che
 
 check_frozen() { # EXE RES: each namespace of the frozen jar loaded from its class files in a process of its own, its own verdict
   local exe=$1 res=$2 jar ns line st sum
+  local fcmd=("$exe" -m arbace.jvm.run); [ "$way" = classfiles ] || fcmd=(env B2J_EXE="$exe" "${JVMI_B2J:-$root/bin/b2j}" run)
   jar=$(frozen_jar)
   sum=$(sha256sum "$jar" | cut -c1-64)
   grep -q "$sum" "$root/test/oracle/frozen-jar.sha256" || fail "$jar is not the pinned frozen jar"
@@ -289,7 +290,7 @@ check_frozen() { # EXE RES: each namespace of the frozen jar loaded from its cla
   for ns in $(sort "$work/frozen.ns"); do
     local pre=() miss n=0
     while :; do
-      st=0; line=$(cd "$root" && export ARBACE_PATH=$root && limited 300 "$exe" -m arbace.jvm.run --child-first -cp "$jar" --init "$ns" "${pre[@]}" 2> "$work/frozen.err") || st=$?
+      st=0; line=$(cd "$root" && export ARBACE_PATH=$root && limited 300 "${fcmd[@]}" --child-first -cp "$jar" --init "$ns" "${pre[@]}" 2> "$work/frozen.err") || st=$?
       line=$(printf '%s\n' "$line" | grep -m1 '^jvmi: init ' || true)
       # a namespace it requires that the executable does not hold, the jar does: loaded from the jar first, and run again
       miss=$(printf '%s' "$line" | sed -n 's|.*Could not locate \([^ ,]*\)__init\.class,.*|\1|p')
@@ -298,6 +299,11 @@ check_frozen() { # EXE RES: each namespace of the frozen jar loaded from its cla
       pre=("$(printf '%s' "$miss" | tr / . | tr _ -)" "${pre[@]}")
     done
     [ ${#pre[@]} -eq 0 ] || line="$line (after the jar's ${pre[*]})"
+    # b2j's refusal (JV8): its own result
+    if [ "$way" = b2j ] && [ -z "$line" ] && grep -q '^b2j: refused ' "$work/frozen.err"; then
+      printf 'frozen/%s\tfrozen\trefused\t%s\n' "$ns" "$(grep -m1 '^b2j: refused ' "$work/frozen.err" | sed 's/^b2j: refused //' | tr '\t' ' ' | cut -c1-300)" >> "$res"
+      continue
+    fi
     case $line in
       *": failed: "*) printf 'frozen/%s\tfrozen\tfail\t%s\n' "$ns" "$(printf '%s' "${line#*: failed: }" | tr '\t' ' ' | cut -c1-300)" ;;
       "") printf 'frozen/%s\tfrozen\tfail\tstatus %s: %s\n' "$ns" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal|timed out' "$work/frozen.err" | tr '\t' ' ' | cut -c1-200)" ;;
@@ -307,27 +313,70 @@ check_frozen() { # EXE RES: each namespace of the frozen jar loaded from its cla
   done
   # the negative control: a namespace the executable holds too (arbace.string) loaded parent-first, its classes the
   # executable's, not the jar's: its fns are none of the class files', a verdict that must fail
-  st=0; line=$(cd "$root" && export ARBACE_PATH=$root && limited 300 "$exe" -m arbace.jvm.run -cp "$jar" --init arbace.string 2> "$work/frozen.err") || st=$?
+  st=0; line=$(cd "$root" && export ARBACE_PATH=$root && limited 300 "${fcmd[@]}" -cp "$jar" --init arbace.string 2> "$work/frozen.err") || st=$?
   line=$(printf '%s\n' "$line" | grep -m1 '^jvmi: init ' || true)
   if [ "$st" = 0 ] && [ -n "$line" ]; then r=pass; else r=fail; fi
   printf 'control/frozen/arbace.string\tfrozen\t%s\tstatus %s: %s\n' "$r" "$st" "$(printf '%s' "${line:-none}" | tr '\t' ' ' | cut -c1-200)" >> "$res"
 }
 
+# the corpus jls (JV8): test/java/jls's programs as bin/repr-jvm corpus make java-jls compiles them (each alone, not renamed: its
+# directory NAME, its main class NAME; JVMI_JLS, default .tmp/repr-jvm/corpora/java-jls), each run by the way WAY and judged by
+# its own verdict as java-check judges it: its golden file test/java/jls/NAME.out (judge_golden), else jtreg's status
+# (judge_own); rows jls/NAME jls RESULT REASON; with each program's negative control, control/jls/NAME: its stdout against the
+# next program's golden file, which must fail
+jls_dir() { echo "${JVMI_JLS:-$root/.tmp/repr-jvm/corpora/java-jls}"; }
+check_jls() { # EXE WAY OUT
+  local exe=$1 wy=$2 out=$3 jd n w tmp dir=$root/test/java/jls st res gold next cres i
+  local -a names wcmd
+  jd=$(jls_dir); [ -d "$jd" ] || fail "no java-jls corpus at $jd (bin/repr-jvm corpus make java-jls, or JVMI_JLS)"
+  mapfile -t names < <(ls "$jd" | LC_ALL=C sort)
+  : > "$out"
+  for i in "${!names[@]}"; do
+    n=${names[$i]} w=$work/w/jls-$n tmp=$work/tmp/jls-$n
+    wcmd=("$exe" -m arbace.jvm.run); [ "$wy" != b2j ] || wcmd=(env B2J_EXE="$exe" "${JVMI_B2J:-$root/bin/b2j}" run)
+    rm -rf "$w" "$tmp"; mkdir -p "$w" "$tmp"
+    st=0; (cd "$w" && export TMPDIR="$tmp" ARBACE_PATH="$root:$jd/$n" && limited "$((120 * tmo_scale))" "${wcmd[@]}" -cp "$jd/$n" \
+             -Djava.io.tmpdir="$tmp" "$n" < /dev/null > "$w.out" 2> "$w.err") || st=$?
+    gold=$dir/$n.out
+    if [ "$wy" = b2j ] && grep -q '^b2j: refused ' "$w.err"; then
+      res="refused	$(grep -m1 '^b2j: refused ' "$w.err" | sed 's/^b2j: refused //' | tr '\t' ' ' | cut -c1-400)"
+    elif [ "$st" = 126 ] && grep -q '^jvmi: load-failed: ' "$w.err"; then
+      res="load-failed	$(grep -m1 '^jvmi: load-failed: ' "$w.err" | sed 's/^jvmi: load-failed: //' | tr '\t' ' ' | cut -c1-400)"
+    else
+      sed -i 's/^jvmi: uncaught: /java-check: uncaught: /' "$w.err"
+      if [ -f "$gold" ]; then res=$(judge_golden "$st" "$w.out" "$w.err" "$gold"); else res=$(judge_own "$st" "$w.err"); fi
+    fi
+    printf 'jls/%s\tjls\t%s\n' "$n" "${res:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$root|.|g" | tr -d '\r' | head -1 >> "$out"
+    # the control: this program's run against the next program (with a golden file)'s golden file
+    next=$(for k in "${names[@]:$((i + 1))}" "${names[@]:0:$i}"; do [ -f "$dir/$k.out" ] && { echo "$k"; break; }; done)
+    if [ -n "$next" ] && [ -f "$gold" ]; then
+      case $res in refused*|load-failed*|timeout*) cres=$res ;; *) cres=$(judge_golden "$st" "$w.out" "$w.err" "$dir/$next.out") ;; esac
+      printf 'control/jls/%s\tjls\t%s\n' "$n" "${cres:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$root|.|g" | tr -d '\r' | head -1 >> "$out"
+    fi
+    rm -rf "$w" "$tmp" "$w.out" "$w.err"
+  done
+}
+
 check() {
-  local corpora="bytecode,format,java,frozen" list="" jobs=6 record="" save="" c res
+  local corpora="" list="" jobs=6 record="" save="" c res
   while [ $# -gt 0 ]; do
     case $1 in
       --corpus) corpora=$2; shift 2 ;; --list) list=$2; shift 2 ;; --jobs) jobs=$2; shift 2 ;;
-      --record) record=--record; shift ;; --save) save=$2; shift 2 ;; *) fail "check: $1?" ;;
+      --record) record=--record; shift ;; --save) save=$2; shift 2 ;; --way) way=$2; shift 2 ;; *) fail "check: $1?" ;;
     esac
   done
+  case $way in classfiles) corpora=${corpora:-bytecode,format,java,frozen} ;; b2j) corpora=${corpora:-bytecode,format,java,jls,frozen} ;;
+    *) fail "check: no way $way (classfiles, b2j)" ;; esac
+  # b2j's runs (JV8) apart from the class files': WORK/b2j
+  [ "$way" = classfiles ] || work=$work/$way
   mkdir -p "$work"; res=$work/results.tsv; : > "$res"
-  local exe; exe=$(run_exe)
-  echo "== jvmi check: $corpora on $exe" >&2
+  local exe refs=(); exe=$(run_exe)
+  echo "== jvmi check: $corpora on $exe, way $way" >&2
   for c in ${corpora//,/ }; do
     case $c in
       bytecode|format)
         [ -d test/bytecode/classes ] || "$root/bin/repr-jvm" corpus make bytecode-check
+        cases_script=test/jvm/eval_cases.ae; [ "$way" = classfiles ] || cases_script=test/jvm/eval_b2j_cases.ae
         if [ "$c" = format ]; then
           rm -rf "$work/format"; arbace_tool test/jvm/eval_format.ae "$work/format" > /dev/null
           cases_part "$exe" "$res" format/ format "$work/format"
@@ -337,12 +386,16 @@ check() {
           cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants
         fi ;;
       java) check_java "$list" "$jobs" "$work/java.tsv"; cat "$work/java.tsv" >> "$res" ;;
+      jls) [ "$way" = b2j ] || fail "the corpus jls is b2j's (its class files' run is its reference)"
+           check_jls "$exe" b2j "$work/jls.tsv"; cat "$work/jls.tsv" >> "$res"
+           check_jls "$exe" classfiles "$work/jls-ref.tsv"; refs+=(--ref "$work/jls-ref.tsv") ;;
       frozen) check_frozen "$exe" "$res" ;;
       *) fail "no corpus $c" ;;
     esac
   done
-  [ -z "$save" ] || { mkdir -p "$save"; cp "$res" "$save/results.tsv"; }
-  arbace_tool test/jvm/eval.ae $record --corpora "$corpora" "$res"
+  [ -z "$save" ] || { mkdir -p "$save"; cp "$res" "$save/results.tsv"; [ ${#refs[@]} = 0 ] || cp "$work/jls-ref.tsv" "$save/"; }
+  if [ "$way" = classfiles ]; then arbace_tool test/jvm/eval.ae $record --corpora "$corpora" "$res"
+  else arbace_tool test/jvm/eval_b2j.ae $record --corpora "$corpora" ${refs[@]+"${refs[@]}"} "$res"; fi
 }
 
 # night whole [--record] | night rotate [K]: the java corpus's night runs under the heavy lock (JVS26 (a))
