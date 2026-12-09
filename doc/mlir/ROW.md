@@ -35,12 +35,13 @@ The main session's two conditions, kept:
 | `test/mlir/essential-read.txt`, `essential-diag.txt`, `essential-read-controls.txt` | the essential chain's subsets, each fixed by a rule written in its header (§4.2) |
 | `bin/lib/repr-mlir/read.bash` | `bin/repr-mlir roundtrip` and `check` take `--controls FILE` (`controls-read.txt`'s format; without it nothing changes) |
 | `bin/repr-mlir reap-rows [--check]` (`bin/lib/repr-mlir/reap-rows.bash`, `test/mlir/reap_rows.ae`, `test/mlir/controls-reap-rows.edn`) | the adapter: `test/mlir/runner-reap.edn` (derived, never edited) from R2's record with the class R2's own judge gives each run (DECISION 633-D15); `--check` holds the file to its regeneration and runs its two controls; one line in `bin/repr-mlir`'s dispatch |
-| `test/mlir/subsets.edn` | `mliri-aot`'s rotation subset, `:subset-aot`, 116 of 293 files at N7 (113 of 290 at D6), written by `bin/gate-subsets crops` on a scratch splice (DECISION 633-D14; the `crop-rotations` entry is the landing's, §7) |
+| `test/mlir/subsets.edn` | `mliri-aot`'s rotation subset, `:subset-aot`, 108 of 295 files at 9b3c69451 (116 of 293 at N7, 113 of 290 at D6), written by `bin/gate-subsets crops` on a scratch splice (DECISION 633-D14; the `crop-rotations` entry is the landing's, §7) |
 | `test/gate/caches.edn` | five rows: `.tmp/mlir` (main), `repr-mlir`, `mliri`, `mlir-print-check`, `mlir-oracle` |
 | `Makefile` | `mlir-essential` (the chain as the gate runs it), `mlir-print` (one file printed back, the one verb without a target), `mlir-bytecode-versions` (the weekly versions 0-5), `mlir-reap-rows` (`CHECK=1`); `make check-makefile` passes |
 | `test/mlir/divergences-{read,diag,print,runner}.edn` (D7, branch `mlir2-D-asm`, merged here) | the user's rulings in six classes' `:decided`: `:expects-errors` (read, D's) and `:left-to-passes` (diag, M's: its `:kind` and `:decided` lines only) `:kind :na` by D633-11 (a); print's `:other-tools`, `:pass-pipeline`, `:tool-cli` and the runner's `:asserts`, `:na` already, by D633-13 (a) (§5) |
 | S2's AOT level (`test/reap/cells.edn`, `test/crops/crops.edn`, `test/gate/crops/mlir.edn`) | the AOT cell's second source `bin/repr-mlir synth eval --aot` (`test/mlir/synth-aot-results.edn`, S2's), its control rule (`controls-synth-aot.edn`'s `:foreign`), the weekly step `mliri-synth-aot` (DECISION 633-D18) |
 | `test/mlir/divergences-bytecode-rejected.edn` | the print cell's class for 633-L17's `:rejected` bytecode rows, after L's classes (DECISION 633-D16) |
+| P4's oracle records beside the print cell (`test/reap/cells.edn`), `test/mlir/divergences-oracle-expected.edn` | `oracle-results.edn` and `oracle-canonical-results.edn` (pinned by `oracle-pin.edn`) as `:role :beside` sources: shown, not counted (DECISION 633-D17 (b)); D's class for their 1,621 `:expected-error` rows each, after the judges' classes (DECISION 633-D19) |
 | `test/reap/matrix.edn`, `test/crops/scores.edn` | MLIR's cells and scores recorded (§6) |
 
 ## 2. The cells (write-ahead)
@@ -63,6 +64,8 @@ it. A probe (`.tmp/row/p-cmp.ae`, D6's scratch) classified every non-pass row of
 | print | `bin/repr-mlir roundtrip`'s print side (check) | `test/mlir/read-results.edn` | `:asm-rows :class-of :reason` | `divergences-read.edn` |
 | print | `bin/repr-mlir print-check` (check) | `test/mlir/print-results.edn` | `:results` | `divergences-print.edn` |
 | print | `bin/repr-mlir bytecode roundtrip, check` (check) | `test/mlir/bytecode-results.edn` | `:results` (bytecode's classify: `:ids`, then "RESULT REASON"; its `:rejected` rows, which L's judge leaves unclassed, by the row's class: DECISION 633-D16) | `["divergences-bytecode.edn" "divergences-bytecode-rejected.edn"]` |
+| print | `bin/repr-mlir oracle judge --canonical`, the by-hand oracle (beside; DECISION 633-D17 (b)) | `test/mlir/oracle-canonical-results.edn` (P4's, pinned by `oracle-pin.edn`) | `:results` | `["divergences-oracle-canonical.edn" "divergences-oracle-expected.edn"]` (the judge's, then D's for `:expected-error`, DECISION 633-D19) |
+| print | `bin/repr-mlir oracle judge`, generic (beside; DECISION 633-D17 (b)) | `test/mlir/oracle-results.edn` (P4's) | `:results` | `["divergences-oracle.edn" "divergences-oracle-expected.edn"]` |
 
 The synthetic corpus and the runner joined the eval cell after the coordinator's question (2026-12-08): ML8 names "the synthetic
 programs" and ML9 "the test/mlir-runner programs", the survey's eval cell (§2) lists both and MLS10 (a) owes them, and rv64i's and
@@ -500,6 +503,9 @@ In order, after the milestone gate, on main with `mlir2-row` merged (through `ml
    156; `subview-runtime-verification.mlir#11`'s stdout with the private root replaced by `/root/arbace-mac/.tmp/mlir/src` hashes
    to the recorded `bf34d8da4ad1a69c` exactly). The fix: the digest over the stdout with the sources' root replaced by a fixed
    token (or the runs given paths relative to it), then `eval --aot --record`; until then the two steps pass only at that path.
+   **Fixed by N8** (633-N8 (h), dfb4c9fd7, in `mlir2-1208` since 9b3c69451, merged here at 860a3df7c): the digest is taken with
+   the source root as a fixed token, with a control. The re-measure against the private tree is held, at the coordinator's word
+   (2026-12-09), until the next batch's head (P5, E1i, N9, M5), which changes the readers and the verifiers.
    S2's `test/mlir/synth-aot-results.edn` is in since d59b4c229: MLIR's AOT cell takes it (DECISION 633-D12), its control rule is
    in `crops.edn` and its step is the weekly `mliri-synth-aot` (DECISION 633-D18). L's next head (633-D16): when L's
    `divergences-bytecode.edn` holds `:rejected-by-both`, this branch drops `test/mlir/divergences-bytecode-rejected.edn` and the
@@ -535,8 +541,8 @@ In order, after the milestone gate, on main with `mlir2-row` merged (through `ml
    - `test/docs/claude-md-test.bash`'s two count controls move with the text: `s/sixteen rows, 64 cells since/fifteen rows, 60
      cells since/` and `s/each of the sixteen crops'/each of the fifteen crops'/` in place of the fourteen/thirteen lines.
 8. **AGENDA and JOURNAL** (not edited here): AGENDA's MLIR line "ML11 the row: landed (doc/mlir/ROW.md), the budget measuring"; a
-   JOURNAL entry naming this branch's commits, the decisions taken (633-D9, D10, D12, D14, D15, D16), the recommendation 633-D17 (the
-   oracle's records), the user's rulings (D633-11 (a), D633-13 (a), 2026-12-08), the measured
+   JOURNAL entry naming this branch's commits, the decisions taken (633-D9, D10, D12, D14, D15, D16, D18, D19), the recommendation 633-D17 (the
+   oracle's records; wired as (b) at 9b3c69451, the coordinator's word), the user's rulings (D633-11 (a), D633-13 (a), 2026-12-08), the measured
    table (§4.1) and the landing's re-records.
 
 ## 8. Proofs (write-ahead)
@@ -562,6 +568,22 @@ acc1a0752, M3 and E1f, merged into `mlir2-D-asm` and D7's classes committed ther
   (--record to keep them)": `diag-results.edn` at acc1a0752 was behind its code by 112 sections; 92848aa8b's records commit (the
   same code) re-recorded it to exactly this run (expects 1,933 / 133 / 3, valid 4,707 / 0), so the measurement stands for
   92848aa8b.
+
+**9b3c69451's refresh, part one (2026-12-08 and 12-09), at 860a3df7c** (mlir2-1208's 9b3c69451: E1g, N8 with the digest fix
+dfb4c9fd7, P4, E1h, merged here). Logs are in `.tmp/row/n8*`; every run went through the guard, one process at a time.
+- `bin/reap` with P4's two records beside the print cell (DECISION 633-D17 (b)): before D's class file it reported 3,289
+  problems, 2 × 1,621 of them `:expected-error` rows in no class. With `divergences-oracle-expected.edn` (DECISION 633-D19) it
+  reported 47: Java's 10 and `test/reap/matrix.edn`'s MLIR lines, which are not re-recorded yet. The print cell's counted
+  totals are the same with and without the beside sources (17,152 / 100 / 19, 537 n/a). The beside lines read: canonical
+  5,823 cases pass, 79 classed in the judge's classes, 1,621 `expected-error`; generic 5,331 pass, 571 classed, 1,621.
+- N8's `:pin-print` (4 synth rows) has `:kind :by-design`, which the eval and AOT cells' `:kind-map` already map.
+- `bin/gate-subsets crops` on the scratch splice (`.tmp/row/subsets.sh`, the other crops' files put back): `test/mlir/subsets.edn`
+  108 of 295 files (always 47, classed 19, essential 86 overlapping, 19 strata, 36.6%). The night list for the re-measure is
+  `.tmp/row/aot-night-n8.txt`: the subset plus slice 5 (sha256 mod 7 over the rest), the largest at 33 files, 141 files in all.
+- The private `.tmp/mliri/gocache` (3.2 GB) was removed at the coordinator's question (the disk at 89%, 2026-12-09). The row's
+  runs now use the host's shared Go build cache.
+- Held (the coordinator, 2026-12-09) until the batch's head (P5, E1i, N9, M5): the `mliri-aot` night and `mlir-essential`
+  against the private tree, MLIR's matrix and scores re-recorded, `crops-score --judge --strict`.
 
 **S2's step (2026-12-08), at cdb8790bd** (mlir2-1208's d59b4c229: S2 93c3d2b0e, Q4 and the oracle pack's pin, merged here), the
 logs in `.tmp/row/s2*`:
