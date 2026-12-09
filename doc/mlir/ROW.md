@@ -134,7 +134,7 @@ user, 2026-12-09".
 |---|---|---|---|---|
 | `divergences-read.edn` | read, print | `:empty-entry-block`, `:printer-elides` | `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid`, `:tier-2-op` | `:expects-errors` (D633-11 (a)) |
 | `divergences-diag.edn` | read | `:verifier-self-test` | `:custom-not-ported`, `:ods-refused`, `:reader-diverges`, `:ods-invariants`, `:op-verifier`, `:not-ported`: no row since M5 (`:not-ported` 79, `:op-verifier` 37, `:ods-refused` 3 and `:reader-diverges` 1 at 8a4c9aaa3), kept as M's | `:left-to-passes` (D633-11 (a)) |
-| `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` | `:unread-custom`, `:unread-error`, `:target-intrinsics` | |
+| `divergences-eval.edn` | eval, AOT | `:pipeline-representation`, `:transform-not-preserving`, `:undefined-contents` | `:unread-custom`, `:unread-error`, `:target-intrinsics` (no row since 633-D22 (a)) | |
 | `divergences-synth.edn` | eval, AOT | `:pin-contradiction` (S2's, no row) | `:mliri-bug` (kind `:mliri-bug`, mapped), `:unread` | |
 | `divergences-synth-aot.edn` | AOT | (none: the AOT rows take eval's classes) | | |
 | `divergences-runner.edn` | eval | `:math-approximation`, `:math-expansion` (`:object-file` closed by 633-D26 (a)) | `:mliri-op`, `:mliri-runtime-function` | `:asserts` (D633-13 (a)) |
