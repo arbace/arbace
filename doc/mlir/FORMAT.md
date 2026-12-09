@@ -393,6 +393,22 @@ the fields (`:no-trait-fields`, 2: no resolver by a name is left), each directiv
 which also takes a `:generic` case now), a directive's message against another's (1), each with a `_check/` that holds (5). The
 `:canonical` judge takes a text whose every op is custom (an op with regions: emitc.switch, emitc.class), as before one op.
 
+**TestTransformsOps.td (E1's find; `mlir2-D-format3`).** Tier 2's 25 sections of Transforms/move-operation-deps.mlir (24) and
+Transforms/make-composed-folded-affine-apply.mlir (1) use three ops of `mlir/test/lib/Transforms/TestTransformsOps.td`,
+transform.test.move_operand_deps, transform.test.move_value_defns and transform.test.make_composed_folded_affine_apply, which
+mlir-opt registers (TestTransformsOps.cpp:92-112, tools/mlir-opt/mlir-opt.cpp:345) and the table did not read: they stopped as
+custom C++ (asm.ae's `ops-outside-the-table`). `bin/lib/repr-mlir/ods.bash` reads the file now, as P2's and D5's
+(doc/mlir/ODS.md); the table gains the three ops and one constraint, `ods check` holds byte for byte with its new control
+`transforms-move-operand-deps-format`, and the file read alone by llvm-tblgen 23.1.7 and by Arbace's TableGen is `equal`. Their
+formats are the engine's as they are (`functional-type(operands, results)`, a variadic's types in parentheses then an empty
+literal). `ops-outside-the-table` keeps only the three ops the table cannot hold (TestTransformDialectExtension.cpp's two C++ ops,
+TestDialect.h's ManualCppOpWithFold): the 53 others it listed have been in the table since P2, D5 and this file, and the parser
+asks it only for an op without an entry. **Measured** (through the guard, the private source tree): the 25 sections' round trip
+25 of 25 pass, every op custom; diag's judge reads and verifies each with no diagnostic (17 valid; the 8 with `expected-remark`
+lines expect the transform interpreter's remarks, a pass's: `:left-to-passes`'s kind). The core tier did not move:
+`bin/repr-mlir roundtrip` ok against its record (core-tier 8,807 pass / 2 / 534, conversion 784 of 785, samples 10; 172 s, peak
+2.48 GB), `format-test` (291), `asm-test`, `ops-test` and `preds check` (`mlir/preds.edn` regenerated) ok.
+
 ## What the engine refuses (each a `custom format: OP: DETAIL` row, never a guess)
 
 - **ODS properties** (`the ODS property NAME: ...`, `the prop-dict's ...`): since D2 (below, "Properties") the engine reads and
