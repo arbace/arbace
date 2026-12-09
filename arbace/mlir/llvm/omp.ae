@@ -2813,6 +2813,54 @@
         (doseq [i (range (inc nb) (count after))] (map-omp-loop! (nth gens i) (nth after i)))))
     (doseq [a (:applyees s)] (invalidate-omp-loop! a))))
 
+(defn- shared-mem-allocation-size!
+  "getAllocationSize of an omp.alloc_shared_mem or omp.free_shared_mem: the element type's store size aligned to mem_alignment
+  (else its ABI alignment), an i64 constant, times the array size cast to i64 (unsigned)."
+  [f]
+  (let [t (l/ltype (l/attr f :mem_elem_type))
+        al (if-let [a (l/attr f :mem_alignment)] (long (l/int-value a)) (long (ir/abi-align t)))
+        size (* al (quot (+ (ir/store-size t) (dec al)) al))]
+    (ompb/bin! 'mul (ir/c-int 'i64 size) (ompb/int-cast! (l/value-of (first (l/op-operands f))) 'i64 false) nil [])))
+
+(defn- convert-alloc-shared-mem!
+  "convertAllocSharedMemOp: createOMPAllocShared(builder, size), the op's result."
+  [f]
+  (l/map-value! (first (l/op-results f)) (ompb/alloc-shared-size! (shared-mem-allocation-size! f))))
+
+(defn- convert-free-shared-mem!
+  "convertFreeSharedMemOp: createOMPFreeShared(builder, heapref, size)."
+  [f]
+  (let [size (shared-mem-allocation-size! f)]
+    (ompb/free-shared-size! (l/value-of (second (l/op-operands f))) size)))
+
+(defn- convert-groupprivate!
+  "convertOmpGroupprivate: the global the symbol names (an llvm.mlir.global, else the error), allocated by device_type (any when
+  absent: both; host: on the host; nohost: on the device). Allocated on the device, a new internal global of its type and name
+  (renamed when taken), poison, in the shared address space (3 on AMDGCN and NVPTX, another target the error); otherwise the
+  original global. The host's allocation, which only warns (emitWarning) and uses the original, is refused: the tool prints no
+  warnings."
+  [f]
+  (let [device? (ompb/target-device?)
+        dt (or (some-> (l/attr f :device_type) l/enum-str) "any")
+        alloc? (case dt "host" (not device?) "nohost" device? true)
+        nm (sym-name (l/attr f :sym_name))
+        _ (when-not (some #(and (= "llvm.mlir.global" (l/op-name %)) (= nm (l/attr % :sym_name))) (:ops @l/*m*))
+            (fail (str "expected symbol '" nm "' to reference an LLVM global variable")))
+        gv (l/lookup-global nm)
+        g (some #(when (= nm (:name %)) %) (:globals @l/*m*))]
+    (l/map-value! (first (l/op-results f))
+                  (cond
+                    (and alloc? device?)
+                    (let [^String tr (or (:triple @l/*m*) "")
+                          arch (first (.split tr "-"))]
+                      (when-not (#{"amdgcn" "nvptx" "nvptx64"} arch)
+                        (fail (str "groupprivate is not supported for target: " tr)))
+                      ;; the control's broken rule :omp: the shared global in address space 0
+                      (ompb/add-named-global! nm {:t (:t g) :linkage :internal :constant false :init (ir/c-poison (:t g))
+                                                  :as (if (ir/*broken* :omp) 0 3)}))
+                    alloc? (ompb/orefuse "groupprivate on the host (convertOmpGroupprivate's emitWarning: the tool prints no warnings)")
+                    :else gv))))
+
 (defn convert-op!
   "OpenMPDialectLLVMIRTranslationInterface::convertOperation: barrier, taskyield, flush, taskwait and parallel (stage O2), the
   ops that translate to nothing; the rest not ported (O3-O6). At the module's level (no insertion point) only the latter."
@@ -2890,6 +2938,9 @@
         "omp.sections" (convert-sections! f)
         ("omp.target_data" "omp.target_enter_data" "omp.target_exit_data" "omp.target_update") (convert-target-data! f)
         "omp.target" (convert-target! f)
+        "omp.alloc_shared_mem" (convert-alloc-shared-mem! f)
+        "omp.free_shared_mem" (convert-free-shared-mem! f)
+        "omp.groupprivate" (convert-groupprivate! f)
         (refuse (str "the operation " nm)))))))
 
 (defn- bool-attr
@@ -2978,7 +3029,8 @@
   "The ops whose translation on the target device is ported (inside an omp.target or a declare target function); the rest refused
   (O5)."
   #{"omp.target" "omp.parallel" "omp.wsloop" "omp.loop_nest" "omp.teams" "omp.distribute" "omp.simd" "omp.atomic.read"
-    "omp.atomic.write" "omp.atomic.update" "omp.atomic.capture" "omp.atomic.compare"})
+    "omp.atomic.write" "omp.atomic.update" "omp.atomic.capture" "omp.atomic.compare" "omp.alloc_shared_mem" "omp.free_shared_mem"
+    "omp.groupprivate"})
 
 (defn amend-function
   "amendOperation of a function's attribute: convertDeclareTargetAttr on the device (the module's omp.is_target_device): a host
