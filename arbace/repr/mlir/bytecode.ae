@@ -146,6 +146,13 @@
       (doseq [x forms :when (op? x)] (walk x)))
     (.toString sb)))
 
+(def ^:dynamic *broken*
+  "The negative controls' switches of the simulated passes (test/mlir/controls-bytecode.edn; L8, 633-L18): :callback-group
+  (-test-bytecode-roundtrip's writer callbacks of tests 1 and 7 write their entry in the test dialect's group, not
+  builtin's), :no-version (tests 0 and 6 write no test dialect version of their own), :lazy-threshold (-test-lazy-loading
+  takes version 1 as kLazyLoading)."
+  #{})
+
 (def ^:dynamic *ssa-names*
   "The runs' print names the values and blocks as AsmPrinter's SSANameState does (arbace.repr.mlir.asmprinter/rename: `%0`,
   `%arg0`, `^bb1`, the ops' getAsmResultNames hooks; DECISION 633-L9). false in the control that prints the names read."
@@ -228,16 +235,18 @@
 
 (defn renumber-distincts
   "A normal form with its distinct attributes' ids renumbered by their first occurrence (a distinct attribute's id is the
-  printer's numbering, not its identity: the text's ids are the text's)."
+  printer's numbering, not its identity: the text's ids are the text's); a textual entry's :dids too (L9)."
   [nf]
   (let [m (java.util.HashMap.)]
     (letfn [(walk [x]
               (cond
                 ;; an entry (a hash map; the attributes' sorted maps have string keys, which a keyword does not compare with)
                 (and (map? x) (not (sorted? x)) (contains? x :k))
-                (let [x (if (contains? x :w) (assoc x :w (walk (:w x))) x)]
+                (let [x (if (contains? x :w) (assoc x :w (walk (:w x))) x)
+                      renum (fn [id] (or (.get m id) (let [i (.size m)] (.put m id i) i)))
+                      x (if (contains? x :dids) (assoc x :dids (mapv renum (:dids x))) x)]
                   (if (contains? x :id)
-                    (assoc x :id (or (.get m (:id x)) (let [i (.size m)] (.put m (:id x) i) i)))
+                    (assoc x :id (renum (:id x)))
                     x))
                 (map? x) (into (empty x) (map (fn [[k v]] [k (walk v)]) x))
                 (vector? x) (mapv walk x)
@@ -282,12 +291,47 @@
     (let [ir (bw/build-ir (bw/root-form (bw/resolve-aliases forms)))]
       (bw/orders-by-key ir (if layer (bw/file-orders ir (:uselists layer)) (bw/parse-orders ir))))))
 
+(defn- region-at
+  "Where the text writes a region: its first block argument's or operation's position (bytecode-write's build-region)."
+  [r]
+  (some (fn [[_ _ args & ops]]
+          (some identity (concat (map #(:mlir/at (meta (first %))) args) (map #(:mlir/at (meta %)) ops))))
+        (rest r)))
+
+(defn- text-ordered
+  "OP with every operation's regions in the order the parser reads them, by their place in the text when the text places
+  each (L9: scf.index_switch writes its case regions before its default region, its region 0; SCFOps.td:1195-1199, the
+  user's record's bytes), each rebuilt operation and block mapped to its original in BACK: asmprinter's use-lists walks the
+  regions as the operation holds them. The rule is bytecode-write's text-order, here on the forms and not switched by the
+  writer's :region-order control, so that the control's writer disagrees with this derivation."
+  [op ^java.util.IdentityHashMap back]
+  (let [o (apply hash-map (drop 4 op))
+        o (if-let [rs (seq (:regions o))]
+            (let [rs2 (mapv (fn [r]
+                              (apply list (first r)
+                                     (map (fn [blk] (let [[h n args & ops] blk
+                                                          nb (apply list h n args (map #(text-ordered % back) ops))]
+                                                      (.put back nb blk)
+                                                      nb))
+                                          (rest r))))
+                            rs)
+                  ats (map region-at rs)]
+              (assoc o :regions (if (and (next rs) (every? some? ats)) (mapv second (sort-by first (map vector ats rs2))) rs2)))
+            o)
+        no (@#'ap/rebuild op (nth op 1) (nth op 3) o)]
+    (.put back no op)
+    no))
+
 (defn printer-orders
   "The same use-lists as P3's -mlir-print-value-users prints them (arbace.repr.mlir.asmprinter's use-lists: the parser's rule
-  applied to the forms, names resolved by scope), keyed as use-orders keys them (ops and blocks numbered in pre-order as the
-  writer numbers them): a second derivation of the parse's order, the writer's model checked against it value for value."
+  applied to the forms, names resolved by scope; the regions in the text's order, text-ordered), keyed as use-orders keys them
+  (ops and blocks numbered in pre-order as the writer numbers them): a second derivation of the parse's order, the writer's
+  model checked against it value for value."
   [forms]
   (let [root (bw/root-form (bw/resolve-aliases forms))
+        back (java.util.IdentityHashMap.)
+        parsed (text-ordered root back)
+        orig (fn [x] (or (.get back x) x))
         oids (java.util.IdentityHashMap.) bids (java.util.IdentityHashMap.)
         n (long-array 2)
         regions (fn [op] (:regions (apply hash-map (drop 4 op))))]
@@ -297,10 +341,10 @@
          (.put bids blk (aget n 1)) (aset n 1 (inc (aget n 1)))
          (doseq [o (drop 3 blk)] (walk o))))
      root)
-    (let [[^java.util.IdentityHashMap res ^java.util.IdentityHashMap args] (@#'ap/use-lists root)
+    (let [[^java.util.IdentityHashMap res ^java.util.IdentityHashMap args] (@#'ap/use-lists parsed)
           out (fn [kind ^java.util.IdentityHashMap ids ^java.util.IdentityHashMap m]
                 (for [[obj ^java.util.HashMap h] m [idx l] h :when (> (count l) 1)]
-                  [[kind (.get ids obj) (long idx)] (mapv (fn [[u i]] [(.get oids u) (long i)]) l)]))]
+                  [[kind (.get ids (orig obj)) (long idx)] (mapv (fn [[u i]] [(.get oids (orig u)) (long i)]) l)]))]
       (into (sorted-map) (concat (out :op oids res) (out :block bids args))))))
 
 (def ^:private orders-seen
@@ -324,8 +368,8 @@
   (let [a (long-array (range n))]
     (loop [i (dec n)]
       (when (pos? i)
-        (aset st 0 (mod (* 16807 (aget st 0)) 2147483647))
-        (let [j (mod (aget st 0) (inc i)) t (aget a i)]
+        (aset st 0 (long (mod (* 16807 (aget st 0)) 2147483647)))
+        (let [j (long (mod (aget st 0) (inc i))) t (aget a i)]
           (aset a i (aget a (int j))) (aset a (int j) t))
         (recur (dec i))))
     (vec a)))
@@ -478,7 +522,9 @@
   #{"allow-unregistered-dialect" "emit-bytecode" "emit-bytecode-version" "emit-bytecode-producer" "mlir-print-local-scope"
     "o" "split-input-file" "elide-resource-data-from-bytecode" "verify-roundtrip" "mlir-print-op-generic"
     ;; L7 (633-L16): the use-list orders' test pass, and -verify-diagnostics over a text that expects none
-    "test-verify-uselistorder" "verify-diagnostics"})
+    "test-verify-uselistorder" "verify-diagnostics"
+    ;; L8 (633-L18): the bytecode callbacks' test pass; -test-lazy-loading's pipeline, below kLazyLoading
+    "test-bytecode-roundtrip" "pass-pipeline"})
 
 (defn- read-input
   "mlir-opt's input: the bytes (a file of the pin, or one the pipeline wrote) or stdin."
@@ -494,6 +540,230 @@
       (str file ":" (+ base-line (long (or line 0))) ":" (or col 0) ": error: " msg "\n"))))
 
 (declare verify-roundtrip unnamed)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; -test-bytecode-roundtrip (test/lib/IR/TestBytecodeRoundtrip.cpp; L8, DECISION 633-L18)
+
+(defn- roundtrip-options
+  "The pass's options: test-kind (default 0) and test-dialect-version (TestDialectVersionParser: MAJOR.MINOR, default
+  TestDialectVersion's 2.0)."
+  [^String v]
+  (let [kv (into {} (keep #(let [[k x] (str/split % #"=" 2)] (when x [k x])) (str/split (str/trim (or v "")) #"\s+")))
+        [a b] (str/split (get kv "test-dialect-version" "2.0") #"\." 2)]
+    {:kind (Long/parseLong (get kv "test-kind" "0"))
+     :version [(Long/parseLong a) (Long/parseLong (or b ""))]}))
+
+(def ^:private test-i32-text "!test.i32")
+(def ^:private test-i32-form "The form our readers give TestI32Type (arbace.repr.mlir.bytecode-dialects/read-test-type)." '(opaque-type "test" "i32"))
+
+(defn- attr-params
+  "TestAttrParamsAttr's [v0 v1] when `a` prints as `#test.attr_params<v0, v1>`."
+  [a]
+  (when (= "test" (when (seq? a) (str (second a))))
+    (when-let [[_ v0 v1] (re-matches #"#test\.attr_params<(-?[0-9]+), (-?[0-9]+)>" (p/attr-str a))]
+      [(Long/parseLong v0) (Long/parseLong v1)])))
+
+(defn- int-type-code
+  "An IntegerType's width << 2 | signedness (Signless 0, Signed 1, Unsigned 2), nil for another type."
+  [t]
+  (when-let [[_ pre w] (and (symbol? t) (re-matches #"(i|si|ui)([0-9]+)" (name t)))]
+    (bit-or (bit-shift-left (Long/parseLong w) 2) (case pre "i" 0 "si" 1 "ui" 2))))
+
+(defn- dense-int-2xi32
+  "dyn_cast<DenseIntElementsAttr> of a read attribute whose type's shape is [2] (`ArrayRef<int64_t>(2)`, one element) and
+  element type i32: [v0 v1], its values as getValues<IntegerAttr>()[i].getInt() gives them (sign-extended), else nil."
+  [a]
+  (when (and (seq? a) (= 'dense (first a)) (io/shaped? (nth a 2 nil))
+             (= [2] (vec (io/shape (nth a 2)))) (= 'i32 (io/element-type (nth a 2))))
+    (when-let [^bytes raw (:bc/raw (meta a))]
+      (let [at (fn [^long i] (let [o (if (= 4 (alength raw)) 0 (* 4 i))]
+                               (.getInt (.order (java.nio.ByteBuffer/wrap raw (int o) 4) java.nio.ByteOrder/LITTLE_ENDIAN))))]
+        [(long (at 0)) (long (at 1))]))))
+
+(defn- writer-callbacks
+  "The writer's callbacks of each test kind (runTest0..7): {:type f :attr f} for bytecode-write/*callbacks*. Test 5's
+  (iface->writeAttribute and writeType of the builtin dialect for every entry) writes each builtin entry as builtin's own
+  writer does and fails on every other, which its dialect then writes: the bytes of no callback, so none here."
+  [kind [major]]
+  (case (long kind)
+    0 {:type (fn [t] (when-let [code (when (< (long major) 2) (int-type-code t))]
+                       {:group "funky" :w [[:v 999] [:v code]] :msg "Overriding IntegerType encoding..."}))}
+    1 {:type (fn [t] (when (= test-i32-text (p/type-str t))
+                       {:group (if (contains? *broken* :callback-group) "test" "builtin") :w (:w (bw/type-e 'i32))
+                        :msg "Overriding TestI32Type encoding..."}))}
+    3 {:attr (fn [a] (when-let [[v0 v1] (attr-params a)]
+                       {:group "builtin" :w (:w (bw/attr-e (list 'dense [v0 v1] '(tensor [2] i32))))
+                        :msg "Overriding TestAttrParamsAttr encoding..."}))}
+    7 {:type (fn [t] (when (= test-i32-text (p/type-str t))
+                       {:group (if (contains? *broken* :callback-group) "test" "builtin")
+                        :w (conj (vec (:w (bw/type-e 'i32))) [:blob (bb/hex-string (.getBytes "test_blob" "ISO-8859-1"))])
+                        :msg "Writing unowned blob..."}))}
+    nil))
+
+(defn- attempt
+  "A dialect reader's call inside a callback: its value, or nil when it fails, its error then emitted (the reader's
+  diagnostic at the buffer's location, `:0:0`, with the note BytecodeReader attaches) into `events`."
+  [^java.util.List events c f]
+  (try (f)
+       (catch arbace.lang.ExceptionInfo e
+         (if-let [msg (:bc/error (ex-data e))]
+           (do (.add events [:err (str ":0:0: error: " msg "\n"
+                                       (when-let [pr (.get ^java.util.Map c :producer)]
+                                         (str ":0:0: note: in bytecode version " (.get ^java.util.Map c :version) " produced by: " pr "\n")))])
+               nil)
+           (throw e)))))
+
+(defn- reader-callbacks
+  "The reader's callbacks of each test kind (runTest0..7): {:type f :attr f} for bytecode-read/*callbacks*, `events` the
+  pass's llvm::outs() lines and emitted diagnostics in order."
+  [kind ^java.util.List events]
+  (let [out! (fn [^String s] (.add events [:outs (str s "\n")]))]
+    (case (long kind)
+      0 {:type (fn [c r nm _]
+                 (let [v (br/dialect-version c "test")]
+                   (when (and v (< (long (first v)) 2) (= "funky" nm))
+                     (when (= 999 (attempt events c #(io/varint! r)))
+                       (out! "Overriding parsing of IntegerType encoding...")
+                       (when-let [ws (attempt events c #(io/varint! r))]
+                         (symbol (str (case (long (bit-and (long ws) 3)) 0 "i" 1 "si" 2 "ui"
+                                        (throw (ex-info "unsupported" {::unsupported "test-kind=0: an IntegerType of signedness 3"})))
+                                      (unsigned-bit-shift-right (long ws) 2))))))))}
+      2 {:type (fn [c r nm idx]
+                 (when (= "builtin" nm)
+                   (when (= 'i32 (attempt events c #(br/read-builtin-entry c r :type idx)))
+                     (out! "Overriding parsing of TestI32Type encoding...")
+                     test-i32-form)))}
+      4 {:attr (fn [c r _ idx]
+                 (when-let [[v0 v1] (dense-int-2xi32 (attempt events c #(br/read-builtin-entry c r :attr idx)))]
+                   (out! "Overriding parsing of TestAttrParamsAttr encoding...")
+                   (list 'opaque-attr "test" (str "attr_params<" (unchecked-int v0) ", " (unchecked-int v1) ">"))))}
+      ;; the builtin reader for every entry: its failure the read's (its error emitted, as the reader's own)
+      5 {:attr (fn [c r _ idx] (br/read-builtin-entry c r :attr idx))
+         :type (fn [c r _ idx] (br/read-builtin-entry c r :type idx))}
+      ;; a group other than builtin fails with no diagnostic (`return failure()`)
+      7 {:type (fn [c r nm idx]
+                 (if-not (= "builtin" nm)
+                   (throw (ex-info "the callback fails" {:bc/error ""}))
+                   (when (= 'i32 (attempt events c #(br/read-builtin-entry c r :type idx)))
+                     (let [^bytes blob (attempt events c #(br/read-blob r))]
+                       (when (and blob (= "test_blob" (String. blob "ISO-8859-1")))
+                         (out! "Successfully read the unowned blob.")
+                         test-i32-form)))))}
+      nil)))
+
+(defn- post-order-ops
+  "The operations nested in `root` (not itself) in Operation::walk's post-order."
+  [root]
+  (let [out (java.util.ArrayList.)]
+    (letfn [(walk [op] (doseq [r (:regions (apply hash-map (drop 4 op))) blk (rest r) o (drop 3 blk)] (walk o) (.add out o)))]
+      (walk root))
+    (vec out)))
+
+(defn- root-loc
+  "The location mlir-opt's diagnostic of the section's module prints: an explicit module's line and column (its name in the
+  section, the section's first line `base`), the implicit module's 0:0 (constructContainerOpForParserIfNecessary)."
+  ^String [^String fname ^String text forms ^long base]
+  (let [ops (filter #(and (seq? %) (= 'op (first %))) forms)
+        at (when (and (= 1 (count ops)) (= "builtin.module" (str (nth (first ops) 2)))) (:mlir/at (meta (first ops))))]
+    (if (and at text)
+      (let [pre (subs text 0 (min (count text) (long at)))
+            line (count (re-seq #"\n" pre))
+            col (- (count pre) (inc (.lastIndexOf ^String pre "\n")))]
+        (str fname ":" (+ base line 1) ":" (inc col)))
+      (str fname ":0:0"))))
+
+(defn- lazy-loading-version
+  "-pass-pipeline's -test-lazy-loading (test/lib/IR/TestLazyLoading.cpp, on the module: `builtin.module(test-lazy-loading)`
+  or with `{bytecode-version=N}`): its bytecode-version (-1, the writer's default, when not given); any other pipeline
+  refused."
+  [^String v]
+  (if-let [[_ o] (re-matches #"builtin\.module\(test-lazy-loading(?:\{(.*)\})?\)" (str v))]
+    (if-let [[_ n] (re-matches #"bytecode-version=(-?[0-9]+)" (or o "bytecode-version=-1"))]
+      (Long/parseLong n)
+      (throw (ex-info "unsupported" {::unsupported (str "-pass-pipeline " v)})))
+    (throw (ex-info "unsupported" {::unsupported (str "-pass-pipeline " v)}))))
+
+(defn lazy-loading
+  "The pass -test-lazy-loading on a section's forms (LazyLoadingPass::runOnOperation on the module): the module written at
+  `version` (-1 the default), read back by BytecodeReader with lazyLoad, the number of operations left to materialize
+  printed, then each materialized in turn and printed before and after. Ported as far as a bytecode below version 2
+  (kLazyLoading) takes it: the reader then loads everything (BytecodeReader.cpp:2034), `Has 0 ops to materialize`. From
+  version 2 the module itself (IsolatedFromAbove, its regions an IR section) is left to materialize and the pass prints
+  nested operations with their top-level ancestor's AsmState: refused (:pass-not-simulated). {:events :failed}."
+  [forms ^long version unreg ^String loc]
+  (let [v (if (neg? version) io/k-version version)]
+    (if (>= v (if (contains? *broken* :lazy-threshold) 1 io/k-lazy-loading))
+      (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading at bytecode version " v " (the materialization's prints)")}))
+      (let [w (write-bc forms nil {:version version})]
+        (cond
+          (:refuse w) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the writer refuses: " (:error w))}))
+          (:error w) {:events [[:err (str loc ": error: " (:error w) "\n")]
+                               [:err (str loc ": error: failed to write bytecode at version " version "\n")]]
+                      :failed true}
+          :else
+          (let [back (read-bc (:bytes w) {:allow-unregistered unreg})]
+            (cond
+              (:refuse back) (throw (ex-info "unsupported" {::unsupported (str "-test-lazy-loading: the reader refuses: " (:error back))}))
+              ;; the pass emits the error and returns, no failure signalled
+              (:error back) {:events [[:err (str "test-lazy-loading:0:0: error: " (:error back) "\n"
+                                                 (when (:note back) (str "test-lazy-loading:0:0: note: " (:note back) "\n")))]
+                                      [:err (str loc ": error: failed to read bytecode\n")]]
+                             :failed false}
+              :else {:events [[:outs "Has 0 ops to materialize\n"]] :failed false})))))))
+
+(defn bytecode-roundtrip
+  "The pass -test-bytecode-roundtrip on a section's forms (TestBytecodeRoundtripPass::runOnOperation on the module): test
+  6's downgrade, the module written with the kind's writer callbacks (and the test dialect's version for tests 0 and 6),
+  read back by parseSourceString with the kind's reader callbacks (a context that allows unregistered dialects for test 0,
+  `unreg` else), verified after the parse (tests 0, 1, 2, 6, 7: arbace.mlir.verify/first-failure, track M's), printed to
+  llvm::outs(). Returns {:events [[:outs TEXT] or [:err TEXT] ...] :failed bool}; throws ::unsupported where the pass
+  asserts (a downgrade that fails) or a part is not ported."
+  [forms {:keys [kind version]} unreg ^String loc generic popts]
+  (let [events (java.util.ArrayList.)
+        out! (fn [^String s] (.add events [:outs s]))
+        fail (fn [^String msg] (.add events [:err (str loc ": error: " msg "\n")]) {:events (vec events) :failed true})
+        _ (when-not (<= 0 (long kind) 7)
+            (throw (ex-info "unsupported" {::unsupported (str "-test-bytecode-roundtrip's test-kind=" kind " (llvm_unreachable)")})))
+        root (bw/root-form (bw/resolve-aliases forms))
+        [major minor] version
+        ;; test 6: downgradeToVersion, asserted to succeed
+        _ (when (= 6 kind)
+            (cond
+              (and (= 2 major) (= 0 minor)) nil
+              (or (> (long major) 2) (and (= 2 major) (pos? (long minor))))
+              (throw (ex-info "unsupported" {::unsupported "test-kind=6 above the test dialect's version 2.0 (the pass asserts the downgrade)"}))
+              :else (doseq [op (post-order-ops root) :when (= "test.versionedA" (str (nth op 2)))]
+                      (let [m (get (:props (apply hash-map (drop 4 op))) (keyword "modifier"))]
+                        (when (and (some? m) (not (false? m)) (not= m 'false))
+                          (throw (ex-info "unsupported" {::unsupported "test-kind=6: a modifier the downgrade refuses (the pass asserts it)"})))
+                        (out! "downgrading op...\n")))))
+        wouts (java.util.ArrayList.)
+        w (binding [bw/*callbacks* (writer-callbacks kind version) bw/*outs* wouts]
+            (write-bc forms nil (if (and (#{0 6} kind) (not (contains? *broken* :no-version))) {:dialect-versions {"test" version}} {})))
+        _ (doseq [x wouts] (out! (str x "\n")))]
+    (cond
+      (:refuse w) (throw (ex-info "unsupported" {::unsupported (str "-test-bytecode-roundtrip: the writer refuses: " (:error w))}))
+      (:error w) (do (.add events [:err (str loc ": error: " (:error w) "\n")]) (fail "failed to write bytecode\n"))
+      :else
+      (let [back (binding [br/*callbacks* (reader-callbacks kind events)]
+                   (read-bc (:bytes w) {:allow-unregistered (or unreg (= 0 kind))}))]
+        (cond
+          (:refuse back) (throw (ex-info "unsupported" {::unsupported (str "-test-bytecode-roundtrip: the reader refuses: " (:error back))}))
+          (:error back) (do (when (seq (:error back))
+                              (.add events [:err (str ":0:0: error: " (:error back) "\n"
+                                                      (when (:note back) (str ":0:0: note: " (:note back) "\n")))]))
+                            (fail "failed to read bytecode\n"))
+          :else
+          (let [vmsg (when (#{0 1 2 6 7} kind)
+                       ((requiring-resolve 'arbace.mlir.verify/first-failure) (:forms back)))]
+            (if vmsg
+              ;; BytecodeReader.cpp:2445's verify, inside the read: its error at the failing operation's location with the
+              ;; producer's note, neither modelled (first-failure gives the message alone)
+              (throw (ex-info "unsupported" {::unsupported (str "-test-bytecode-roundtrip: the parse's verifier fails (" vmsg ")")}))
+              (let [s (opt-print (:forms back) generic popts)]
+                ;; Operation::print: the op and a newline (opt-print's, mlir-opt's output, adds one more)
+                (out! (if (.endsWith ^String s "\n\n") (subs s 0 (dec (count s))) s))
+                {:events (vec events) :failed false}))))))))
 
 (defn mlir-opt
   "mlir-opt simulated for test/Bytecode's RUN lines: the input (bytecode by its magic, else MLIR text, split with
@@ -514,6 +784,10 @@
                 (throw (ex-info "unsupported" {::unsupported "-verify-diagnostics (a text with expected diagnostics)"})))
             uv (when (some #(re-find #"^--?test-verify-uselistorder" %) args)
                  (Long/parseLong (or (second (re-find #"rng-seed=(\d+)" (or (arg-of args "test-verify-uselistorder") ""))) "1")))
+            rt (when (some #(re-find #"^--?test-bytecode-roundtrip" %) args)
+                 (roundtrip-options (arg-of args "test-bytecode-roundtrip")))
+            ll (when (some #(re-find #"^--?pass-pipeline" %) args) (lazy-loading-version (arg-of args "pass-pipeline")))
+            vd (has-flag? args "verify-diagnostics")
             unreg (has-flag? args "allow-unregistered-dialect")
             emit (has-flag? args "emit-bytecode")
             wopts (cond-> {}
@@ -530,35 +804,62 @@
                          (mapv (fn [[a b]]
                                  (let [r (m/read-section (subs s a b))
                                        base (count (re-seq #"\n" (subs s 0 a)))]
-                                   (if (:forms r) r {:diag (text-diag fname r base)})))
+                                   (if (:forms r) (assoc r :text (subs s a b) :base base) {:diag (text-diag fname r base)})))
                                secs)))
             results (mapv (fn [sec]
                             ;; MlirOptMain.cpp's performActions: the round trip verified after the parse, then the output as
                             ;; without it (L2: it printed nothing before, the RUN lines checked then not reading it)
                             (let [v (when (and (not (:diag sec)) (has-flag? args "verify-roundtrip")) (verify-roundtrip (:forms sec)))
-                                  ue (when (and uv (not (:diag sec))) (verify-uselistorder (:forms sec) uv))]
+                                  ue (when (and uv (not (:diag sec))) (verify-uselistorder (:forms sec) uv))
+                                  ;; L8: the pass's llvm::outs() and diagnostics, before mlir-opt's print of the section
+                                  loc (when-not (:diag sec)
+                                        (if (bytecode? bs) (str fname ":0:0") (root-loc fname (:text sec) (:forms sec) (long (:base sec 0)))))
+                                  pr (cond
+                                       (:diag sec) nil
+                                       rt (bytecode-roundtrip (:forms sec) rt unreg loc
+                                                              (has-flag? args "mlir-print-op-generic")
+                                                              {:local-scope? (has-flag? args "mlir-print-local-scope")})
+                                       ll (lazy-loading (:forms sec) ll unreg loc))
+                                  _ (when (and vd (some #(= :err (first %)) (:events pr)))
+                                      (throw (ex-info "unsupported" {::unsupported "-verify-diagnostics with a diagnostic the pass emits (unexpected)"})))]
                             (cond
                               (:diag sec) sec
+                              (:failed pr) {:events (:events pr) :failed true}
                               (and v (not (:ok v))) {:diag (str fname ":0:0: error: " (:why v) "\n")}
                               ue {:diag (str fname ":0:0: error: " ue "\n")}
                               ;; what mlir-opt holds in memory of a bytecode input: its use-list orders and its ranges; the
                               ;; version, the producer and the dialects' versions are the writer's config, not the input's
                               emit (let [w (write-bc (:forms sec) (when (bytecode? bs) (select-keys (:layer sec) [:uselists :ranges])) wopts)]
-                                     (if (:bytes w) {:bytes (:bytes w)} {:diag (str "<stdin>:0:0: error: " (:error w) "\n")}))
+                                     (if (:bytes w) {:bytes (:bytes w) :events (:events pr)} {:diag (str "<stdin>:0:0: error: " (:error w) "\n") :events (:events pr)}))
                               ;; mlir-opt prints the IR it holds, which keeps no value or block name of a text input
                               ;; (the printer numbers them): a text section's forms printed as read back from their
                               ;; bytecode, which carries none (L3)
                               :else {:text (opt-print (if (bytecode? bs) (:forms sec) (unnamed (:forms sec)))
                                                       (has-flag? args "mlir-print-op-generic")
-                                                      {:local-scope? (has-flag? args "mlir-print-local-scope")})})))
+                                                      {:local-scope? (has-flag? args "mlir-print-local-scope")})
+                                     :events (:events pr)})))
                           sections)
-            err (apply str (keep :diag results))
+            ;; the streams (L8): the pass's llvm::outs() is buffered and flushed before each write to llvm::errs() (tied to
+            ;; outs) and at exit; mlir-opt's output stream (the prints, the bytes) at MlirOptMain's end, before exit
+            fd1 (StringBuilder.) errs (StringBuilder.) merged (StringBuilder.) outs (StringBuilder.)
+            _ (doseq [r results]
+                (doseq [[k ^String t] (concat (:events r) (when (:diag r) [[:err (:diag r)]]))]
+                  (if (= :outs k)
+                    (.append outs t)
+                    (do (.append fd1 outs) (.append merged outs) (.setLength outs 0)
+                        (.append errs t) (.append merged t)))))
+            failed (some #(or (:diag %) (:failed %)) results)
+            err (.toString errs)
+            ;; splitAndProcessBuffer's interleave: the marker between the chunks' outputs, a failed chunk's empty
             out (if emit
                   (let [b (java.io.ByteArrayOutputStream.)] (doseq [r results :when (:bytes r)] (.write b ^bytes (:bytes r) 0 (alength ^bytes (:bytes r)))) (.toByteArray b))
-                  (latin1-bytes (str/join (str m/default-marker "\n") (keep :text results))))]
-        (if (and o-val (empty? err))
-          {:exit 0 :out (byte-array 0) :err "" :fs (assoc fs o-val out)}
-          {:exit (if (seq err) 1 0) :out out :err err :fs fs})))))
+                  (latin1-bytes (str/join (str m/default-marker "\n") (map #(or (:text %) "") results))))
+            tail (.toString outs)
+            stdout (fn [^bytes o] (latin1-bytes (str fd1 (when o (latin1 o)) tail)))
+            both (fn [^bytes o] (latin1-bytes (str merged (when o (latin1 o)) tail)))]
+        (if o-val
+          {:exit (if failed 1 0) :out (stdout nil) :merged (both nil) :err err :fs (if failed fs (assoc fs o-val out))}
+          {:exit (if failed 1 0) :out (stdout out) :merged (both out) :err err :fs fs})))))
 
 (defn- unnamed
   "A text section's forms without the text's value and block names: written to bytecode and read back, its resources
@@ -665,8 +966,10 @@
                           {:unsupported (:unsupported r)}
                           (let [ok (if neg (not (zero? (long (:exit r)))) (zero? (long (:exit r))))
                                 out (if merge-err
-                                      (let [b (java.io.ByteArrayOutputStream.) e (latin1-bytes (:err r)) o ^bytes (:out r)]
-                                        (.write b e 0 (alength e)) (.write b o 0 (alength o)) (.toByteArray b))
+                                      ;; a stage that orders its two streams (mlir-opt, L8) gives them merged
+                                      (or (:merged r)
+                                          (let [b (java.io.ByteArrayOutputStream.) e (latin1-bytes (:err r)) o ^bytes (:out r)]
+                                            (.write b e 0 (alength e)) (.write b o 0 (alength o)) (.toByteArray b)))
                                       (:out r))
                                 why (when-not ok
                                       (str (first w) (if neg " succeeded" " failed")
@@ -946,7 +1249,10 @@
     :version (let [r (read-bc (slurp-bytes (str root "/" (:subject c))) {:allow-unregistered true})
                    w (write-bc (:forms r) (:layer r) {:version (:version c)})]
                (if (:bytes w) :same :differs))
-    :run (if (every? #(= :pass (second %)) (run-file-rows root (:test c))) :same :differs)))
+    ;; :line N (L8): the RUN line N alone
+    :run (if (every? #(= :pass (second %))
+                     (filter #(or (nil? (:line c)) (.endsWith ^String (first %) (str ":" (:line c)))) (run-file-rows root (:test c))))
+           :same :differs)))
 
 (defn run-controls
   "Each control (an ID starting `_control/`) must differ, each check (`_check/`) be the same: the lines and the failures."
@@ -959,6 +1265,8 @@
                                      bd/*broken* (if (:broken c) #{(:broken c)} bd/*broken*)
                                      bq/*broken* (if (:broken c) #{(:broken c)} bq/*broken*)
                                      bw/*broken* (if (:broken c) #{(:broken c)} bw/*broken*)
+                                     br/*broken* (if (:broken c) #{(:broken c)} br/*broken*)
+                                     *broken* (if (:broken c) #{(:broken c)} *broken*)
                                      ap/*broken* (if (:printer-broken c) #{(:printer-broken c)} ap/*broken*)
                                      *ssa-names* (if (= :read (:names c)) false *ssa-names*)
                                      ap/*broken* (if (:printer-broken c) #{(:printer-broken c)} ap/*broken*)]

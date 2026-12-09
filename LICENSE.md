@@ -2272,6 +2272,10 @@ covers what.
   used); the test texts are Arbace's own and the pinned tests' (each cites its file); all from `llvm-project-23.1.5.src.tar.xz`
   (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM
   (clang)" below); written by hand; no code is copied.
+  Since queue 633's E1j (track E1, doc/mlir/OPS-E1.md) `spirv.ae`'s E1j section also ports `mlir/lib/Dialect/SPIRV/IR/ControlFlowOps.cpp`
+  (`parseControlAttribute`, `LoopOp`, `BranchConditionalOp`), `MemoryOps.cpp` (`VariableOp`, `LoadOp`, `StoreOp`, the memory
+  access attributes), `SPIRVDialect.cpp`'s `print(PointerType)` and `SPIRVBase.td`'s StorageClass, LoopControl and MemoryAccess,
+  with E1's cases in `test/mlir/ops_e1.ae` and `test/mlir/controls-ops-e1.edn`; the same pin and license, by hand, no code copied.
 - `arbace/repr/mlir/bytecode.ae`, `bytecode_io.ae`, `bytecode_td.ae`, `bytecode_builtin.ae`, `bytecode_read.ae`,
   `bytecode_write.ae`, `bytecode_dialects.ae`, `bytecode_llvm.ae` (L2), `bytecode_props.ae` (L3) and `bytecode_quant.ae` (L4), and `apfloat.ae` (shared with the printer's entry above since queue 633's
   L2) (`arbace.repr.mlir.bytecode` and its parts: MLIR's bytecode, ML7, queue 633 track L, doc/mlir/BYTECODE.md),
@@ -2504,6 +2508,19 @@ covers what.
   `llvm/lib/IR/DebugInfoMetadata.cpp` (DILocalScope::cloneScopeForSubprogram, cloneAndReplaceParentScope),
   `llvm/lib/IR/DebugLoc.cpp` (replaceInlinedAtSubprogram), `llvm/lib/IR/DebugInfo.cpp` (updateLoopMetadataDebugLocations) and
   `llvm/lib/IR/BasicBlock.cpp` (splitBasicBlockBefore); no code copied.
+- The Q7 parts of `arbace/mlir/llvm/{ompb,omp}.ae`, `arbace/mlir/llvm.ae`'s registered metadata kinds and
+  `arbace/mlir/llvm/writer.ae`'s order of them (omp.parallel, teams, wsloop, distribute, simd and the atomics inside a kernel
+  on the device; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q7: the kernels' regions on the device"; queue 633, track Q7): ports
+  of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (convertOperation's isHostDeviceOp check,
+  extractAtomicControlFlags, convertOmpWsloop's no-loop kernel), `mlir/lib/Dialect/OpenMP/Utils/Utils.cpp`
+  (opInSharedDeviceContext, in full), `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (createParallel's device
+  path, targetParallelCallback, createTargetParallelWrapper, the DeviceSharedMem outline info, getTargetKernelExecMode,
+  isGenericKernel, applyWorkshareLoopTarget, workshareLoopTargetCallback, createTargetLoopWorkshareCall,
+  getKmpcForStaticLoopForType, createTeams' and createDistribute's device paths, emitAtomicUpdate's AMDGPU metadata,
+  OffloadEntriesInfoManager::registerTargetRegionEntryInfo on the device), `llvm/lib/Transforms/Utils/CodeExtractor.cpp`
+  (ArgsInZeroAddressSpace's argument struct, isAlignmentPreservedForAddrCast), `llvm/lib/IR/Value.cpp`
+  (stripPointerCasts' walk) and `llvm/lib/IR/LLVMContext.cpp` (getMDKindID's registration order); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from

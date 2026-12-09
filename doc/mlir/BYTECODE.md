@@ -738,3 +738,246 @@ the same with and without the use-list orders, a probe): no mlir-opt writes thos
 | `bin/repr-mlir oracle selftest --full` | exit 0, 860.38 s, peak 2,587,708 KiB (doc/mlir/ORACLE.md, "Measured"); the first run after the merge failed 15 rows, fixed in the stub (below) |
 | `bin/repr-mlir oracle pack`, twice (at f8b5de6b5) | equal bytes, unchanged by L7: v2 `f17ae3276b4ea44e0a331960be1eae40d1e8ebcfa7a4d4e144ad401e00d6cb33` (1,174,020 bytes), v1 `c1faa335ed97ba4b4a99eca90236a490deca67301bec3951573980f03c91c68a` (1,172,840 bytes); 44.15 s for both packs, peak 1,619,768 KiB |
 | `make check-makefile` | exit 0 |
+
+## 15. L8 (queue 633, 2026-12-08, worktree m2-l, commit b1a1b9bb6)
+
+**DECISION 633-L18: the small, pin-exact test passes are simulated; the others are classed with their C++** (the coordinator's L8
+item 1). The 16 `:pass-not-simulated` RUN lines of L7 named three passes. Two are small and their C++ is the test's whole
+behaviour, so they are ported:
+- `-test-bytecode-roundtrip` (test/lib/IR/TestBytecodeRoundtrip.cpp, its eight tests `test-kind=0..7` and its option
+  `test-dialect-version=MAJOR.MINOR`, default 2.0). The writer's callbacks (BytecodeWriterConfig's attachTypeCallback and
+  attachAttributeCallback, `bytecode-write/*callbacks*`): test 0's IntegerType in the group "funky" below version 2.0, test 1's
+  and test 7's TestI32Type in builtin's encoding (7 with an unowned blob), test 3's TestAttrParamsAttr as a 2xi32 dense. The
+  reader's callbacks (BytecodeReaderConfig's, `bytecode-read`): each reads through a dialect reader and falls through on failure,
+  and the entry's reader is reset to its start after a failure (parseCustomEntry's `reader = EncodingReader(entry.data,
+  fileLoc)`). Test 6 downgrades the native properties (writeProperties' `downgrading op properties...`). The test dialect's version
+  is written by the writer.
+- `-test-lazy-loading` below kLazyLoading: at version 1 nothing is lazy (BytecodeReader.cpp:2034), so it prints `Has 0 ops to
+  materialize`.
+
+The third pass is `-canonicalize` (i1_roundtrip.mlir:2 and :3: lib/Transforms/Canonicalizer.cpp over GreedyPatternRewriteDriver.cpp
+and every dialect's patterns and fold hooks). It stays classed `:pass-not-simulated`, with `-test-lazy-loading` at version 6 (the
+lazy-loadable IR sections and Operation::print of a partly loaded op, bytecode-lazy-loading.mlir:1): folding one operation would not
+be the pass. The class now cites their C++.
+
+Two more fixes go with it:
+- **VectorType's getChecked.** BuiltinDialectBytecode.td's cBuilder makes the reader check a vector's element type:
+  invalid-type-remapping.mlir's `!test.i32` in a vector is refused with "invalid vector type".
+- **mlir-opt's two streams in order.** A pass's llvm::outs() is buffered and flushed before each write to llvm::errs() (tied to
+  outs) and at exit. mlir-opt's own output (the prints, the bytes) is written at MlirOptMain's end. A RUN line's `2>&1` sees them
+  merged in that order (`:merged`).
+
+Alternatives:
+- (b) Class every test-pass line, as L7 did. Rejected: these passes are short and pin-exact, and their lines test the bytecode's
+  callbacks.
+- (c) Port -canonicalize's greedy driver. Rejected: it is a pass framework, not the bytecode's level.
+
+**Classes.** 13 of the 16 lines pass (run 81 of 84). The three left are `:pass-not-simulated`, with their C++ cited. Five classes
+that no row named any more were removed: `:prop-custom-print`, `:complex-dense-print`, `:run-print-aliases`, `:run-print-p2` and
+`:read-level-type`.
+
+**Controls** (test/mlir/controls-bytecode.edn), each with its check:
+- `:no-version`: the test dialect's version is not written, so test 0's reader leaves the "funky" group to a dialect it cannot load.
+- `:callback-group`: TestI32Type is written in the test dialect's group.
+- `:no-reset`: the entry's reader is not reset after a callback fails.
+- `:vector-element`: VectorType is not checked.
+- `:lazy-threshold`: the lazy threshold is taken as 1.
+
+**The oracle judge's rejection reason.** A `:rejected` row whose text writes an operation of mlir/test/lib in its custom form says
+so (`; why: `): Homebrew's stock mlir-opt does not register these ops. The summary counts such rows apart, with no verdict. The
+`:stock-reason` check and its control (another rejection, IR/invalid.mlir#3's parser error, must not claim it) are in
+test/mlir/controls-oracle-bytecode.edn.
+
+## 16. L9 (queue 633, 2026-12-08 and 2026-12-09, worktree m2-l at mlir2-1208 d59b4c229, then 9b3c69451, then 063184d1c, merged): the user's record judged
+
+**The record.** It is the user's run of the bundle v2: Homebrew's mlir-opt 23.1.7 on Darwin arm64, 7,523 cases, pinned at a734cb112
+(test/mlir/oracle-pin.edn; since 633-G1 the pack `mlir-oracle-results-llvm-23.1.7` on oracle-packs). It is read in place. Each case's
+`bd`, `b5` and `b0` bytes were judged three ways:
+- **write**: our writer's bytes of the case as mlir-opt holds it must equal mlir-opt's bytes.
+- **read**: our reader's forms of mlir-opt's bytes must equal the case's.
+- **again**: our writer must reproduce the bytes it read.
+
+Before L9's fixes, 687 of the `bc-default` rows passed. With the op-name rule alone, 4,513 passed. Each cause was found from the bytes (a decoder of the sections, the
+first differing entry, mlir-opt's own read-backs rd, r5 and r0 and its generic print g). It was then fixed in the judge's model or
+in the writer where the pin's source says how, or classed.
+
+**The judge's model: the case as mlir-opt holds it after parsing** (`arbace.mlir.oracle-bytecode/located`):
+- **An op's location is its name's token**, not its first result's: OperationParser::parseGenericOperation sets `srcLocation` at
+  the op name's string (mlir/lib/AsmParser/Parser.cpp:1529), and parseCustomOperation sets it at the custom name's token (:2085,
+  :2181). parseOperation's `loc` at the first result (:1263) only places its errors. asmprinter/add-locs used the first result's
+  token, so every op with a result was off by its `%x = `. The judge strips the results' positions before add-locs (`at-op-name`).
+  This is posted to P, whose add-locs it is.
+- **linalg's built regions** (`built-locs`, LinalgOps.cpp):
+  - A named op's region is built by fillStructuredOpRegion (:138-165): its arguments are at getUnknownLoc() (:151), and every op
+    built in it by an ImplicitLocOpBuilder is at getUnknownLoc() (:161).
+  - linalg.transpose and linalg.broadcast build their region by buildIdentityRegion (:2023, buildGenericRegion :1116-1134): each
+    argument at its operand's location, the yield at the op's.
+  - linalg.map's and linalg.reduce's short form uses addBodyWithPayloadOp (:1546-1580): the arguments at getUnknownLoc(), the
+    payload op and the yield at the op's location.
+- **The verifier's memoized maps.** mlir-opt verifies the parse. A named op of LinalgNamedStructuredOps.yaml with static maps
+  answers getIndexingMapsArray (LinalgInterfaces.cpp:1337) by structuredOpIndexingMapsFormat
+  (mlir-linalg-ods-yaml-gen.cpp:621-636). That caches the maps on the op as the discardable attribute
+  `linalg.memoized_indexing_maps`, so mlir-opt's bytes hold it. The maps are those of M's verifier model (ops/verify-linalg).
+- **`--no-implicit-module`**: the root is the op itself (bytecode-write's write-forms, `:implicit-module false`).
+
+**The writer and reader, fixed where the pin says how:**
+- **The textual fallback** (BytecodeWriter.cpp:890: an attribute or type of a dialect without an encoding of its own is written as
+  its print, `RawEmitterOstream(attrTypeEmitter) << entryValue`, with an AsmState of its own):
+  - Each entry's distinct attributes are numbered from 0 in that print's order (AsmPrinter.cpp's DistinctState):
+    `bytecode-write/standalone-print`. Their identity is kept apart with `:dids`, so two entries that print alike but hold
+    different distinct attributes stay two (they had merged into one in the first fix).
+  - A dense literal whose elements are one value is printed as its splat (`uniqued-splats`): MLIR holds it so,
+    DenseIntOrFPElementsAttrStorage::getKey.
+  - The reader parses each textual entry's `distinct[N]` as that entry's own (`bytecode-read/own-distincts`):
+    mlir::parseAttribute's ParserState starts with no distinct attributes (AttributeParser.cpp's parseDistinctAttr).
+- **Fused locations** as FusedLoc::get makes them (mlir/lib/IR/Location.cpp:208-243, called by parseFusedLocation; `uniqued-loc`):
+  a fused location of the same metadata is flattened, unknown ones dropped, each location kept once, and a single location
+  without metadata becomes itself.
+- **An unregistered op's properties** are read as an attribute (BytecodeReader.cpp:1292-1300). Only a registered op with a
+  properties interface reads them natively.
+- **ROCDL's cache policy** (`ROCDL_DefaultCachePolicyAttr`) derives from DefaultValuedAttr (ROCDLAttrs.td:113-114), so it is
+  written by writeOptionalAttribute. This is not a 23.1.7 change: the 23.1.5 source says the same.
+- **The parse's region order** (`bytecode-write/text-order`): scf.index_switch's format writes its case regions before its default
+  region, which is its region 0 (SCFOps.td:1195-1199). The parser makes the use-lists in the text's order, so the use-list model
+  takes the regions by their place in the text. The text check's second derivation (`bytecode/printer-orders`, over P3's
+  use-lists) now orders the regions the same way. Three core-tier sections (SCF canonicalize#89, mem2reg#32, #33) had disagreed
+  until it did.
+
+**What is left, classed:**
+- test/mlir/divergences-oracle-bytecode.edn:
+  - `:distinct-across-textual-entries` (by design): a distinct attribute that a textual entry shares with another entry is two
+    attributes once read. mlir-opt's own round trip does the same on both cases (Target/LLVMIR/attribute-alias-scopes.mlir#0,
+    Dialect/LLVMIR/loop-metadata.mlir#1).
+  - `:unreadable-by-both` (by design): IR/print-unsafe-null-operand.mlir#0. mlir-opt's own read of its bytes fails with
+    `invalid value index: 0`, and ours fails alike.
+  - `:textual-print` (deferred to P's printer, closed at L9's last step): MLIR's attribute or type printed differently from
+    ours. An untyped integer parameter gets `: i64` (DLTI's `index = 32 : i64` among them), complex parts print as APFloat
+    prints them, a nested `!llvm.struct` loses its prefix, and a nested `!llvm.ppc_fp128` keeps it (LLVMTypeSyntax.cpp:25-32's
+    dispatchPrint). Ten cases at the first record: P5's printer (f4e8d4d25, in mlir2-1208 60981d63b) fixed three, and P6's
+    `asmprinter/standalone-text` (bd3e0b1f0, in b255e4f84), which the writer's textual entry prints since, the other seven.
+  - `:inherent-attr-of-another-kind` (deferred): Dialect/LLVMIR/inlining.mlir#2's `function_entry_count = 42 : i64`, which
+    setInherentAttr's dyn_cast_or_null drops (LLVMOps.td:2042).
+  - `:props-below-v5` (by design, L6): the native properties lost below version 5. Each of its 74 rows is a case on which
+    mlir-opt's own read-back of its `b0` bytes differs from its print (below). The first record had 73: Target/LLVMIR/ptr.mlir#0's
+    `bc-v0` row joined once P5 fixed its print.
+  - `:version-23.1.7` stays empty: no cause the record shows is a 23.1.7 difference. Every one is in the 23.1.5 sources.
+- test/mlir/divergences-bytecode.edn:
+  - `:distinct-across-textual-entries` (by design): the text check's eight core-tier sections that now differ from their text
+    by that identity alone (each row's normal forms equal once the distinct ids are dropped).
+  - `:rejected-by-both`: D's class (633-D16, test/mlir/divergences-bytecode-rejected.edn on mlir2-row), moved here at the
+    coordinator's request, so that D can drop the extra file.
+
+**MLIR's own b0 round trip** differs on 75 cases: mlir-opt reading back its own `b0` bytes (`r0`) against its generic print
+(`g`). The cases mostly lose native properties below version 5:
+- 34 affine.linearize_index (`disjoint` read back as `disjoint = false`);
+- 27 llvm.getelementptr (`noWrapFlags` read back as 0);
+- 14 with llvm's integer ops' `overflowFlags` read back as 0 (llvm.add in 9, llvm.sub and llvm.mul in 8 each, llvm.trunc and
+  llvm.shl in 2 each; some cases also have a getelementptr);
+- four of the test dialect: test.symbol_with_result's and test.symbol's properties, test.two's and test.top's.
+
+Below kNativePropertiesEncoding (5), no properties section is written: an op's attributes are its getAttrDictionary(), with the
+inherent attributes merged in (BytecodeWriter.cpp:1019-1040). A native property that is not an attribute is lost: a UnitProp, an
+IntProp, an enum property such as the overflow flags, or an unregistered op's `<{...}>`. mlir-opt's own bytes lack it. Each such row
+of ours is in the class `:props-below-v5` (L6): our own bytes at that version read back alike, and are kept at version 5.
+
+Two cases are the distinct identity above: loop-metadata.mlir#1 and attribute-alias-scopes.mlir#0, which also differ at `b5`
+and `bd`.
+
+Two more are unread:
+- IR/print-unsafe-null-operand.mlir#0: `invalid value index: 0` at every version.
+- Target/LLVMIR/ptr.mlir#0 at `r0`: version 0 lost ptr.load's atomic ordering and kept its syncscope, so its verifier rejects the
+  op (`expected syncscope to be null for non-atomic access`).
+
+The judge prints these counts in its summary ("MLIR's own round trip").
+
+**VCIX under the stock registry** (L9, after the resume; P5 does the same in asm's `*stock*`). mlir/lib/RegisterAllDialects.cpp:112-160
+at the pin, registerAllDialects' `registry.insert`, names neither the test dialect nor VCIX, so Homebrew's mlir-opt loads neither:
+- `bytecode-dialects/stock-absent-dialects` and `stock-registered-dialect?`: under `*stock*`, an op of VCIX is unregistered, as an
+  op of mlir/test/lib already was.
+- The judge's `:rejected` reason says why for such an op in a case without `--allow-unregistered-dialect`
+  (`stock-unloaded-op`): AsmParser/Parser.cpp:1541-1553, `operation being parsed with an unregistered dialect`. These are the
+  record's 17 VCIX cases, Target/LLVMIR/vcix-rv32.mlir and vcix-rv64.mlir, 51 rows counted apart.
+- The self-test's stub rejects such a case with the parser's words.
+- Check `_check/stock-reason-vcix`, and its control `_control/stock-reason-vcix-loaded` (`:vcix-registered`: VCIX taken as
+  loaded, so the reason must not claim the cause).
+
+**The judge's `--only RE`** (`oracle judge --bytecode --only RE`) judges the cases whose manifest id RE finds, held to their rows of
+the record alone, and refuses `--record`. **The non-self-test path is tested**: `oracle selftest`'s step h runs it on the pinned
+record when it is unpacked (`env.txt`'s `kind: oracle`), with `--only '^samples/'`. It goes through the pin's check, the work
+directory, the rows and the judgment against test/mlir/oracle-bytecode-results.edn, and it must print `oracle judge --bytecode: ok`.
+
+**Controls** (test/mlir/controls-oracle-bytecode.edn, kind `:broken`, L9). Each undoes one finding with a switch of
+`*broken*`, on a case of the record that it explains, and must fail; each has a `:same` check of the subject, which must pass:
+
+| switch | what it undoes | subject |
+|---|---|---|
+| `:first-result-loc` | an op at its name's token | samples/oracle-samples.mlir#0 |
+| `:no-built-locs` | fillStructuredOpRegion's unknown locations | dealloc-memoryeffect-interface.mlir#6 |
+| `:no-built-locs` | buildIdentityRegion | one-shot-bufferize.mlir#13, `b5` |
+| `:no-built-locs` | addBodyWithPayloadOp | transform-pack-greedily.mlir#5, `b0` |
+| `:no-memo-maps` | the memoized maps | generalize-named-ops.mlir#7 |
+| `:wrap-root` | --no-implicit-module | print-skip-regions.mlir#0 |
+| `:region-order` | scf.index_switch's text order | SCF canonicalize.mlir#89 |
+| `:text-distinct-ids` | each entry's ids from 0 | LLVMIR loop-metadata.mlir#0 |
+| `:shared-distincts` | each entry's own distincts | the same, `b5` |
+| `:no-splats` | the splat | mem2reg.mlir#45 |
+| `:no-fused-uniquing` | FusedLoc::get | samples/read-samples.mlir#5, `b0` |
+| `:stock-props` | the unregistered op's properties | IR/invalid-ops.mlir#16 |
+| `:rocdl-policy-required` | ROCDL's optional policy | mmra.mlir#1 |
+
+invalid-ops.mlir#16 expects errors, and the self-test's stub writes no bytes for such a case, so its pair runs on the user's record
+alone and is skipped in the self-test. In the text check (test/mlir/controls-bytecode.edn, `:row`):
+- `_control/row-index-switch-held-order`: the writer's `:region-order` must disagree with the printer's derivation.
+- `_check/row-distinct-across-entries`: loop-metadata.mlir#1 must fail, by design.
+
+**Measures** (2026-12-09, L8 and L9 together: the worktree m2-l at mlir2-1208 9b3c69451 merged, the record at 60981d63b merged; every process under the guard,
+`GOMEMLIMIT=2500MiB`):
+
+| check | result |
+|---|---|
+| the user's record (`oracle judge --bytecode`), at L9's last step | `bc-default` 5,380 pass, `bc-v5` 5,380, `bc-v0` 5,306; 4, 4 and 78 fail, all classed (74 `:props-below-v5`, 6 `:distinct-across-textual-entries`, 3 `:inherent-attr-of-another-kind`, 3 `:unreadable-by-both`); 1,653 rejected (45 a test op's custom form, 51 VCIX's) and 486 not read in each run; 0 unclassed |
+| text/core-tier | 6,610 of 6,619 pass, 8 by design (`:distinct-across-textual-entries`) and 1 `:rejected`; 304 sections with use-list orders in their bytes, 534 values ordered; every section's model equal to P3's, its regions in the text's order |
+| text/bytecode-tests | 74 of 74 at 6; versions 0-5 as recorded |
+| text/samples | 32 of 33 and 1 `:rejected` at 6; versions 0-5 as recorded |
+| run | 81 of 84 (68 at L7): the 13 `-test-bytecode-roundtrip` and `-test-lazy-loading` lines of L8 pass; 3 `:pass-not-simulated` |
+| mlirbc | 6 of 34, as before |
+
+**After the merge of mlir2-1208 9b3c69451** (at 55f5fb304, 2026-12-09): the plain judge said ok while every `:rejected` row's
+reason differed from the record (the merged `oracle/first-error` drops the case's path and `error: `), and six cases that expect
+errors went from `:rejected` to `:not-read`: the merged reader rejects them too (Dialect/LLVMIR/tbaa-invalid.mlir#2,
+IR/invalid-file-metadata.mlir #6 to #10). Both changes are recorded. The plain judge then held only a `:pass` to the record, so
+now it holds every row, result and reason (doc/mlir/ORACLE.md), with the self-test's step g2 as its control.
+
+**L9's last step** (2026-12-09, the coordinator's: mlir2-1208 b255e4f84 merged, with P6 bd3e0b1f0). P's patch
+(`m2-p/.tmp/p/p6/l-writer.patch`, applied as written) makes the writer's textual entry `asmprinter/standalone-text` of the
+attribute or type, the attribute as MLIR holds it printed with an AsmState of its own (BytecodeWriter.cpp:890), in place of the
+forms' print: the `:textual-print` class closed, its 21 rows pass. The writer's knobs map onto P's: `:text-distinct-ids` its
+`:distinct-ids`, `:no-splats` its `:dense-splat`, and a new one, `:textual-raw`, its `:standalone-raw` (the forms as read), with
+two pairs in test/mlir/controls-oracle-bytecode.edn: `_check/same-textual-i64` and `_control/broken-textual-raw-i64` on
+Target/LLVMIR/gpu.mlir#1 (`bd`, `#gpu.select_object<1 : i64>`), `_check/same-textual-apfloat` and
+`_control/broken-textual-raw-apfloat` on Dialect/Complex/attribute.mlir#0 (`b5`). Between, the merges of 60981d63b (P5), 3280daa76
+(E1i) and 7d8081b9b (M5): P5 fixed three cases' nine rows, E1i moved none, M5's reader rejects
+Dialect/LLVMIR/nvvm-target-invalid.mlir#1 as mlir-opt does (3 rows from rejected to not read).
+
+**Proofs** (2026-12-09, the worktree m2-l at 55f5fb304 with L9's changes; every process under the guard, `GOMEMLIMIT=2500MiB`, one
+at a time):
+
+| check | result |
+|---|---|
+| `bin/repr-mlir oracle judge --bytecode --record` | exit 0, 251.32 s, peak 2,589,352 KiB; 22,569 rows, 0 unclassed, 43 control and check outcomes as they must (the VCIX pair among them); the record free of the Mac's paths |
+| `bin/repr-mlir bytecode check`, then `core-tier` | exit 0, 194.21 s together, peak 2,586,544 KiB; run 81 of 84, text 32 of 33 and 1 rejected, 74 of 74; the core tier 6,610 of 6,619 as recorded, 304 sections with use-list orders, 534 values; 436 outcomes as they must |
+| `bin/repr-mlir bytecode check --version V samples bytecode-tests`, V 0 to 5, then `bytecode roundtrip` | exit 0 (in 154.59 s with the packs and check-makefile, peak 2,190,908 KiB); `mlirbc` 6 of 34 |
+| `bin/repr-mlir oracle selftest` | exit 0, 363.31 s, peak 2,482,404 KiB; 80 outcomes as they must, among them step g2 (a changed row of the record reported), step h (the real record's path: `bc-default` 16 rows, 15 pass, ok) and the VCIX pair |
+| `bin/repr-mlir oracle selftest --full` | exit 0, 944.65 s, peak 2,590,524 KiB; `bc-default` 5,058 pass, 2 fail, 1,978 rejected (51 VCIX's), 485 not read, all classed |
+| `bin/repr-mlir oracle pack`, twice | equal bytes, unchanged by L9: v2 `f17ae3276b4ea44e0a331960be1eae40d1e8ebcfa7a4d4e144ad401e00d6cb33` (1,174,020 bytes), v1 `c1faa335ed97ba4b4a99eca90236a490deca67301bec3951573980f03c91c68a` (1,172,840 bytes) |
+| `make check-makefile` | exit 0 |
+
+**Proofs of the merges and the last step** (2026-12-09; every process under the guard, `GOMEMLIMIT=2500MiB`, one at a time):
+
+| tree | check | result |
+|---|---|---|
+| 60981d63b merged (477aa4012) | `oracle judge --bytecode` | 9 rows reported against the record (P5's three cases), the classes updated, `--record`: exit 0, 230.49 s, peak 2,595,336 KiB |
+| 3280daa76 merged (2f0c70c49) | `oracle judge --bytecode` | exit 0, held byte for byte, 361.84 s, peak 2,601,748 KiB |
+| 3280daa76 merged | `bytecode check`, `core-tier`, `oracle selftest --full` | exit 0, 1,615.46 s together, peak 2,600,912 KiB; as before |
+| b255e4f84 merged, P's patch (c6f8a65c0) | `oracle judge --bytecode --record`, then plain, `bytecode check`, `core-tier`, `bytecode roundtrip`, `oracle selftest` | exit 0, 1,248.25 s together, peak 2,612,408 KiB; the record 5,380 / 5,380 / 5,306 pass, 0 unclassed, 47 outcomes as they must at each judge; run 81 of 84, text 32 of 33 and 1 rejected, 74 of 74, the core tier 6,610 of 6,619 as recorded (436 outcomes as they must); `mlirbc` 6 of 34; the self-test's 118 outcomes as they must |
+| 063184d1c merged (9ee8af978) | `oracle judge --bytecode` | exit 0, held byte for byte, 376.34 s, peak 2,599,364 KiB, 47 outcomes as they must; the merge changes no file the bytecode level reads |
