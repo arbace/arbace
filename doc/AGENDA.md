@@ -37,7 +37,7 @@ WebAssembly. Their REAP cells: 60 of 60 at 100% (none by design, deferred or pen
 denominator, each on the user's ruling). The matrix's counts are in doc/FULL-SUPPORT-SURVEY.md, "REAP v4's divergences".
 
 Beyond the fifteen: MLIR's row, landed on next on 2026-12-09 as the sixteenth (64 of 64 cells checked, 0 problems; MLIR at
-99.0 / 100 / 100, 99.3% without by design), the class files crop (no row yet), JavaScript (surveyed).
+99.5 / 100 / 100, 99.8% without by design, at 969b330a3), the class files crop (no row yet), JavaScript (surveyed).
 
 ## Next, in rough order
 
@@ -49,7 +49,9 @@ Beyond the fifteen: MLIR's row, landed on next on 2026-12-09 as the sixteenth (6
    - MLIR's row (ML11): landed on next (`cb9ccfac8` the merge of `mac/mlir2-row` bd8258eb7, `7a4afac4f` doc/mlir/ROW.md §7's
      splice and hand edits, `4797827e7` the follow-up `mac/mlir2-row-2` e6f44a606 with M5's read 16,569 / 5 / 2). Left: its budget
      measured on this host (`mlir-essential` at its first pass tonight against the 120 s chain target; `mlir-full` 933 s on the VM
-     against its 864 s half share: 633-D14's fallbacks), L9 (the oracle judges classed) as a further head on `mac/mlir2-row-2`.
+     against its 864 s half share: 633-D14's fallbacks). Since, `mac/mlir2-row-3`'s heads fast-forwarded (L9, E1j, P7, N12 with the
+     user's 633-N11 (d) and 633-N9 (b)); MLS6 (`mac/mlir2-M-tablegen` 100a0d6db) held for the next key window (`gate_key` to
+     `dc7ec7c8`). Before the user: D19 (a) for the bytecode oracle record's `:rejected` rows; rsqrt's VRSQRTPS table.
      Outside MLIR, `bin/gate-subsets crops --check` finds LLVM's, C's dg and Scheme's subsets stale against their rule, on main too.
    - JO5's masked gate (jdk26u fully optional), the Ghidra re-judge, D628-2 (`new C<T>()` falls back to javac), MLS6 (the TableGen
      move, on the Mac).
