@@ -11,6 +11,7 @@
             [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
             [arbace.mlir.llvm.cfg :as cfg]
             [arbace.mlir.llvm.ompb :as ompb]
+            [arbace.mlir.llvm.intrinsics :as intr]
             [arbace.mlir.llvm.debug :as dbg]))
 
 (set! *warn-on-reflection* true)
@@ -1358,6 +1359,52 @@
           (pop-cancel-fini! terms after)
           (cfg/restore-ip! after))))))
 
+(defn- abs!
+  "IRBuilder<TargetFolder>::CreateBinaryIntrinsic(Intrinsic::abs, v, false): the declaration llvm.abs.iN inserted, an integer
+  constant folded (ConstantFoldIntrinsic: its absolute value, the minimum its own), else the call."
+  [v]
+  (let [ie (intr/intrinsic "abs")
+        t (:t v)]
+    (cond
+      (= :int (:k v)) (do ((deref #'l/intrinsic-declaration!) ie (intr/intrinsic-name (first ie) [t]) t [t 'i1])
+                          (ir/c-int t (.abs (biginteger (:n v)))))
+      (ir/constant? v) (ompb/orefuse "a collapsed taskloop's bound of a constant other than an integer (the abs folded)")
+      :else (l/intrinsic-call! ie [t] t [v (ir/c-int 'i1 0)]))))
+
+(declare lookup-or-translate-pure!)
+
+(defn- taskloop-bounds!
+  "computeTaskloopBounds (OpenMPToLLVMIRTranslation.cpp:3451-3560): [lb ub step] of the taskloop's loop nest, each translated by
+  lookupOrTranslatePureValue among `ops`; with collapse_num_loops > 1 lb and step 1 and ub the product of the collapsed loops'
+  trip counts (|(lb < ub ? ub - (lb - 1) : lb - (ub - 1))|, divided by the step, rounded up by the remainder's sign), at the
+  builder (constants folded)."
+  [loop-op ops]
+  (let [lopds (vec (l/op-operands loop-op))
+        nl (quot (count lopds) 3)
+        collapse (long (or (some-> (l/attr loop-op :collapse_num_loops) l/int-value) 1))
+        lb0 (lookup-or-translate-pure! (lopds 0) ops)
+        t (:t lb0)
+        one (ir/c-int t 1)]
+    (if (> collapse 1)
+      [one
+       (reduce (fn [ubv i]
+                 (let [lb (if (zero? i) lb0 (lookup-or-translate-pure! (lopds i) ops))
+                       ub (lookup-or-translate-pure! (lopds (+ nl i)) ops)
+                       step (lookup-or-translate-pure! (lopds (+ (* 2 nl) i)) ops)
+                       lbm1 (ompb/bin! 'sub lb one nil [])
+                       ubm1 (ompb/bin! 'sub ub one nil [])
+                       cmp (ompb/icmp! "slt" lb ub nil)
+                       uml (ompb/bin! 'sub ub lbm1 nil [])
+                       lmu (ompb/bin! 'sub lb ubm1 nil [])
+                       tc (abs! (ompb/select! cmp uml lmu nil))
+                       q (abs! (ompb/bin! 'sdiv tc step nil []))
+                       r (abs! (ompb/bin! 'srem tc step nil []))
+                       up (ompb/icmp! "ne" r (ir/c-int (:t r) 0) nil)]
+                   (ompb/bin! 'mul ubv (ompb/bin! 'add q (ompb/int-cast! up (:t q) false) nil []) nil [])))
+               one (range collapse))
+       one]
+      [lb0 (lookup-or-translate-pure! (lopds nl) ops) (lookup-or-translate-pure! (lopds (* 2 nl)) ops)])))
+
 (def ^:private pure-ops
   "The regionless ops isPure holds of that a taskloop's bound may be defined by (lookupOrTranslatePureValue)."
   #{"llvm.mlir.constant" "llvm.mlir.zero" "llvm.mlir.undef" "llvm.mlir.poison" "llvm.add" "llvm.sub" "llvm.mul" "llvm.and"
@@ -1447,15 +1494,9 @@
                                gtid (ompb/thread-id! ident)]
                            (ompb/runtime-call! "__kmpc_taskgroup" [ident gtid] nil)
                            (task-reduction-init-call! red-decls red-origs "__omp_taskloop_taskred_" alloca-ip false false)))
-              ;; computeTaskloopBounds (collapse refused by createTaskloop)
               ctx-ops (region-ops region)
-              lopds (vec (l/op-operands loop-op))
-              nl (quot (count lopds) 3)
               collapse (long (or (some-> (l/attr loop-op :collapse_num_loops) l/int-value) 1))
-              _ (when (> collapse 1) (ompb/orefuse "a taskloop's collapse (computeTaskloopBounds' collapsed trip count, O3b)"))
-              lb (lookup-or-translate-pure! (lopds 0) ctx-ops)
-              ub (lookup-or-translate-pure! (lopds nl) ctx-ops)
-              step (lookup-or-translate-pure! (lopds (* 2 nl)) ctx-ops)
+              [lb ub step] (taskloop-bounds! loop-op ctx-ops)
               remap! (fn [arg desc orig nm]
                        (let [orig (if (and (ir/ptr-type? (:t orig)) (pos? (long (ir/ptr-as (:t orig))))) (l/cast! 'addrspacecast orig 'ptr) orig)
                              gtid (:gtid (meta desc))

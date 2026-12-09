@@ -3295,9 +3295,10 @@
   __kmpc_omp_task_alloc, the shareds copied, the bounds' fields of the task's shareds, __kmpc_taskloop (nogroup 1, the
   schedule, the grainsize, the duplication function), __kmpc_end_taskgroup; the call erased. In the task: the shareds loaded at
   its entry's start, the bounds' loads the extractor made found, the loop's trip count from them at the preheader, the user
-  index's add taking the task's lower bound; the modeling values' uses the casts, the modeling instructions erased."
+  index's add taking the task's lower bound (collapsed: iv + (lb - 1) at the body's start, taken by the iv's urem and udiv);
+  the modeling values' uses the casts, the modeling instructions erased."
   [{:keys [outer-fn ident lb ub step untied? talloca cli dup-fn to-be-deleted if-cond grainsize nogroup? sched flb fub fstep
-           fake-shareds final mergeable? priority]} nf {:keys [call call-block]}]
+           fake-shareds final mergeable? priority collapse]} nf {:keys [call call-block]}]
   (let [call-args (vec (butlast (:operands (cfg/inst-info (cfg/record-of call-block (:id call))))))
         [lb64 ub64 step64]
         (binding [l/*fn* outer-fn]
@@ -3371,6 +3372,14 @@
                                 tc (bin! 'add tcm1 (ir/c-int 'i64 1) "trip_cnt" [])]
                             [(int-cast-named! tc ivt true nil) (int-cast-named! llb ivt true nil)]))]
           (cli-set-trip-count! cli ctc)
+          (if (> (long (or collapse 1)) 1)
+            ;; collapsed: iv + (lb - 1) at the body's first insertion point, the iv's urem and udiv users taking it
+            (let [b (cli-body cli)
+                  ivlb (cfg/with-ip [b (cfg/first-non-phi-id b)]
+                         (bin! 'add iv (bin! 'sub clb (ir/c-int ivt 1) nil []) nil []))]
+              (doseq [[ub id] (vec (cfg/users nf iv))
+                      :when (#{'urem 'udiv} (:head (cfg/inst-info (cfg/record-of ub id))))]
+                (cfg/replace-uses-in! ub id iv ivlb)))
           ;; the user index's add (the canonical loop's iv * step + lb) takes the task's lower bound
           (let [users (vec (cfg/users nf iv))]
             (when-not (= 3 (count users)) (fail "Canonical loop should have exactly three uses of the ind var"))
@@ -3378,7 +3387,7 @@
               (doseq [[b2 id2] (vec (cfg/users nf (rec-value r)))
                       :let [info (cfg/inst-info (cfg/record-of b2 id2))]
                       :when (= 'add (:head info))]
-                (cfg/replace-uses-in! b2 id2 (second (:operands info)) clb)))))))
+                (cfg/replace-uses-in! b2 id2 (second (:operands info)) clb))))))))
     ;; the modeling values' uses replaced by the casts
     (doseq [[fv nv] [[flb lb64] [fub ub64] [fstep step64]]]
       (doseq [[b id] (vec (cfg/users outer-fn fv))] (cfg/replace-uses-in! b id fv nv)))
@@ -3397,7 +3406,6 @@
   [{:keys [alloca-ip body-gen loop-info lb ub step untied? if-cond grainsize nogroup? sched final mergeable? priority
            collapse dup-cb ctx-ptr]}]
   (when (target-device?) (orefuse "createTaskloop on the target device"))
-  (when (> (long (or collapse 1)) 1) (orefuse "a taskloop's collapse (createTaskloop's collapsed bounds, O3b)"))
   (let [outer-fn l/*fn*
         ident (ident! (srcloc!) 0 0)
         exit (cfg/split-bb! outer-fn true "taskloop.exit")
@@ -3417,7 +3425,7 @@
             :ident ident :lb lb :ub ub :step step :untied? untied? :talloca talloca :cli cli :dup-fn dup-fn
             :to-be-deleted (vec (concat tid-del lb-del ub-del step-del)) :if-cond if-cond :grainsize grainsize
             :nogroup? nogroup? :sched sched :flb flb :fub fub :fstep fstep :fake-shareds fake-shareds :final final
-            :mergeable? mergeable? :priority priority}]
+            :mergeable? mergeable? :priority priority :collapse collapse}]
     (add-outline! (assoc oi :post-outline (fn [nf x] (taskloop-post-outline! oi nf x))))
     (cfg/restore-ip! [exit (cfg/first-id exit)])
     (cfg/ip)))
