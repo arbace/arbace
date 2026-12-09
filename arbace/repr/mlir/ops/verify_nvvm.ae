@@ -1,0 +1,847 @@
+(ns arbace.repr.mlir.ops.verify-nvvm
+  "NVVM's hand verifiers (queue 633, track M4; doc/mlir/VERIFY.md, M4): ports of mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp at
+  llvmorg-23.1.5, the ops' verify() (the four mma ops' are E1d's, arbace/repr/mlir/ops/nvvm.ae), their helpers
+  (cpAsyncBulkTensorCommonVerifier, verifyTMALoadParams, verifyMBarrierArriveLikeOp, verifyConvertF32x2ToFP16x2Op,
+  inferMMAType and inferMMATypeFromMNK, isAllowedWGMMADataType, getAllowedSizeK, isAllowedSizeN, verifyAddSubFOp,
+  isValidVectorLength, verifyConstantRangeAttr, verifyTcgen05MMAOp, verifyTcgen05MMABlockScaleOp), the WMMA intrinsics' table
+  the verifiers ask (getIntrinsicID's combinations, mlir/include/mlir/Dialect/LLVMIR/NVVMOps.td's NVVM_MMA_OPS: a combination
+  with no intrinsic is an `invalid attribute combination`), the special registers' range check (NVVMOps.td's
+  NVVM_SpecialRangeableRegisterOp), and the target: NVVMTargetAttr::verify (getChecked's, registered with the attribute
+  parser) and verifyTarget, which mlir/lib/Dialect/GPU/IR/GPUDialect.cpp's GPUModuleOp::verify calls for the module's
+  targets (the ops with the NVVMRequiresSM traits, mlir/include/mlir/Dialect/LLVMIR/NVVMRequiresSMTraits.h's
+  NVVMCheckSMVersion, walked in post-order: `is not supported on sm_NN` at the first one the chip cannot run). The types
+  are track F's forms; two types are equal when their canonical texts are. Loading it registers the ports
+  (verify-util/port!)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp: ")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the op's attributes, operands and types
+
+(defn- ev
+  "An EnumAttr's case string (`(dialect-attr D M {:value \"c\"})`), `default` when the attribute is absent (a
+  DefaultValuedAttr's default) or not an enum attribute."
+  ([op nm] (ev op nm nil))
+  ([op ^String nm default]
+   (let [x (c/get-attr op nm)]
+     (or (when (and (seq? x) (= 'dialect-attr (first x))) (let [m (nth x 3 nil)] (when (map? m) (:value m)))) default))))
+
+(defn- iv "An IntegerAttr's value, `default` when absent." ([op nm] (iv op nm nil))
+  ([op ^String nm default] (let [x (c/get-attr op nm)] (if (some? x) (c/int-value x) default))))
+
+(defn- flag? "A BoolAttr true or a UnitAttr present." [op ^String nm] (let [v (c/get-attr op nm)] (or (true? v) (= 'unit v))))
+(defn- present? "An optional attribute present." [op ^String nm] (some? (c/get-attr op nm)))
+
+(defn- type-attr "A TypeAttr's type." [x] (if (and (seq? x) (= 'type (first x))) (second x) x))
+
+(defn- group [op ^String nm] (get (vu/operand-groups op) nm))
+(defn- otype "The type of the ODS operand `nm` (its first value), nil when absent." [op ^String nm] (second (first (group op nm))))
+(defn- result-type [op] (first (asm/op-result-types op)))
+(defn- result-types [op] (vec (asm/op-result-types op)))
+
+(defn- llvm-kind [t] (when (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t))) (nth t 2)))
+(defn- tparams [t] (let [m (when (and (seq? t) (> (count t) 3)) (nth t 3))] (if (map? m) m {})))
+(defn- ptr? [t] (= "ptr" (llvm-kind t)))
+(defn- addr-space "LLVMPointerType::getAddressSpace." ^long [t] (long (or (:addressSpace (tparams t)) 0)))
+(defn- struct? [t] (= "struct" (llvm-kind t)))
+(defn- struct-body "LLVMStructType::getBody." [t] (vec (:body (tparams t))))
+(defn- struct-literal "LLVMStructType::getLiteral." [body] (list 'dialect-type "llvm" "struct" {:body (vec body)}))
+
+(defn- same-type? [x y] (= (c/type-text x) (c/type-text y)))
+(defn- q "A Type streamed into a diagnostic: quoted." [t] (vu/quoted t))
+(defn- vector-elements "VectorType::getNumElements." [t] (reduce * 1 (map long (c/shape t))))
+
+(defn- err "Operation::emitOpError." [op & parts] (c/op-error op (apply str parts)))
+
+;; NVVMMemorySpace (NVVMOps.td)
+(def ^:private as-generic 0)
+(def ^:private as-global 1)
+(def ^:private as-shared 3)
+(def ^:private as-constant 4)
+(def ^:private as-local 5)
+(def ^:private as-shared-cluster 7)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the TMA copies (cp.async.bulk.tensor.*), cp.async, cp.async.bulk
+
+(defn- cp-async-bulk-tensor-common
+  ;; cpAsyncBulkTensorCommonVerifier: emitError(loc, ...), the op's location without its name
+  [dims im2col n-off]
+  (cond (or (< dims 1) (> dims 5)) "expects coordinates between 1 to 5 dimension"
+        (and im2col (< dims 3)) "to use im2col mode, the tensor has to be at least 3-dimensional"
+        (and im2col (pos? n-off) (not= dims (+ n-off 2))) "im2col offsets must be 2 less than number of coordinates"))
+
+(defn- verify-tma-store
+  ;; CpAsyncBulkTensorSharedCTAToGlobalOp::verify
+  [op]
+  (let [mode (ev op "mode" "tile") dims (count (group op "coordinates"))]
+    (or (when (seq (group op "predicate"))
+          (cond (not= "tile" mode) "Inline-ptx lowering supported only for Tile mode."
+                (seq (group op "l2CacheHint")) "Inline-ptx lowering unsupported with L2 cache-hint."))
+        (case mode
+          "tile" (cp-async-bulk-tensor-common dims false 0)
+          "im2col" (cp-async-bulk-tensor-common dims true 0)
+          "tile_scatter4" (when (not= 5 dims) "Scatter4 mode expects 5 coordinates")
+          nil))))
+
+(defn- verify-cp-async
+  ;; CpAsyncOp::verify
+  [op]
+  (let [m (ev op "modifier") size (iv op "size")]
+    (cond (not (contains? #{"cg" "ca"} m)) "Only CG and CA cache modifiers are supported."
+          (not (contains? #{4 8 16} size)) "expected byte size to be either 4, 8 or 16."
+          (and (= "cg" m) (not= 16 size)) "CG cache modifier is only support for 16 bytes copy.")))
+
+(defn- verify-tma-load-params
+  ;; verifyTMALoadParams
+  [dims n-off mode]
+  (if (or (< dims 1) (> dims 5))
+    "expects coordinates between 1 to 5 dimension"
+    (let [check (fn [im2col expected]
+                  (cond (and im2col (< dims 3)) (str "to use " mode " mode, the tensor has to be at least 3-dimensional")
+                        (not= n-off expected) (str " im2col offsets expected " expected " (provided " n-off ")")))]
+      (case mode
+        "tile" (check false 0)
+        "im2col" (check true (- dims 2))
+        ("im2col_w" "im2col_w_128") (check true 2)
+        "tile_gather4" (if (= 5 dims) (check false 0) "Gather4 mode expects 5 coordinates")
+        nil))))
+
+(defn- verify-tma-prefetch
+  ;; CpAsyncBulkTensorPrefetchOp::verify
+  [op]
+  (verify-tma-load-params (count (group op "coordinates")) (count (group op "im2colOffsets")) (ev op "mode" "tile")))
+
+(defn- verify-tma-load
+  ;; CpAsyncBulkTensorGlobalToSharedClusterOp::verify
+  [op]
+  (let [mode (ev op "mode" "tile") cta-only (flag? op "isCTAOnly")]
+    (or (if (seq (group op "predicate"))
+          (cond cta-only "Predicate is supported only for shared::cluster mode."
+                (not (contains? #{"tile" "im2col"} mode)) "Predicate is supported only for Tile and Im2col modes.")
+          (let [as (addr-space (otype op "dstMem"))]
+            (cond (not= as (if cta-only as-shared as-shared-cluster))
+                  (if cta-only "Shared::cta destination requires address-space 3."
+                      "Shared::cluster destination requires address-space 7.")
+                  (and cta-only (seq (group op "multicastMask"))) "Multicast is not supported with shared::cta mode."
+                  (and cta-only (present? op "group")) "CTAGroup is not supported with shared::cta mode.")))
+        (verify-tma-load-params (count (group op "coordinates")) (count (group op "im2colOffsets")) mode))))
+
+(defn- verify-tma-reduce
+  ;; CpAsyncBulkTensorReduceOp::verify
+  [op]
+  (let [dims (count (group op "coordinates"))]
+    (case (ev op "mode" "tile")
+      "tile" (cp-async-bulk-tensor-common dims false 0)
+      "im2col" (cp-async-bulk-tensor-common dims true 0)
+      "tile_scatter4" "Scatter mode unsupported for CpAsyncBulkTensorReduceOp"
+      nil)))
+
+(defn- verify-cp-async-bulk
+  ;; CpAsyncBulkGlobalToSharedClusterOp::verify
+  [op]
+  (when (and (= as-shared (addr-space (otype op "dstMem"))) (seq (group op "multicastMask")))
+    "Multicast is not supported with shared::cta mode."))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; mbarrier
+
+(defn- verify-mbarrier-arrive-like
+  ;; verifyMBarrierArriveLikeOp: op->emitError, no name
+  [op ret?]
+  (cond (not (contains? #{"cta" "cluster"} (ev op "scope" "cta"))) "mbarrier scope must be either CTA or Cluster"
+        (and (= as-shared-cluster (addr-space (otype op "addr"))) ret? (seq (asm/op-result-types op)))
+        "mbarrier in shared_cluster space cannot return any value"))
+
+(defn- verify-mbarrier-arrive-expect-tx
+  ;; MBarrierArriveExpectTxOp::verify
+  [op]
+  (or (when (seq (group op "predicate"))
+        (cond (not= "cta" (ev op "scope" "cta")) "mbarrier scope must be CTA when using predicate"
+              (= as-shared-cluster (addr-space (otype op "addr")))
+              "mbarrier in shared_cluster space is not supported when using predicate"
+              (seq (asm/op-result-types op)) "return-value is not supported when using predicate"
+              (flag? op "relaxed") "mbarrier with relaxed semantics is not supported when using predicate"))
+      (verify-mbarrier-arrive-like op true)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the conversions
+
+(defn- verify-float-to-tf32
+  ;; ConvertFloatToTF32Op::verify
+  [op]
+  (case (ev op "rnd" "none")
+    "rna" (when (flag? op "relu") "Relu not supported with rna rounding mode.")
+    ("rn" "rz") nil
+    "Only {rn,rz,rna} rounding modes supported for ConvertFloatToTF32Op."))
+
+(defn- dst-ty [op] (type-attr (c/get-attr op "dstTy")))
+
+(defn- verify-f32x2-to-f6x2
+  ;; ConvertF32x2ToF6x2Op::verify
+  [op]
+  (when-not (contains? '#{f6E2M3FN f6E3M2FN} (dst-ty op))
+    (err op "Only " (q 'f6E2M3FN) " and " (q 'f6E3M2FN) " types are supported for conversions from f32x2 to f6x2.")))
+
+(defn- verify-to-f8x2
+  ;; ConvertF32x2ToF8x2Op::verify (from "f32x2", with the default case) and ConvertBF16x2ToF8x2Op::verify (from "bf16x2",
+  ;; whose default is unreachable: the attribute's constraint admits the three types alone)
+  [from op]
+  (let [rnd (ev op "rnd" "none") sat (ev op "sat" "none") t (dst-ty op)]
+    (cond
+      (contains? '#{f8E4M3FN f8E5M2} t)
+      (cond (not= "rn" rnd) (err op "Only RN rounding mode is supported for conversions from " from " to " (q 'f8E4M3FN)
+                                 " and " (q 'f8E5M2) " types")
+            (not= "satfinite" sat) (err op "Only SATFINITE saturation mode is supported for conversions from " from " to "
+                                        (q 'f8E4M3FN) " and " (q 'f8E5M2) " types"))
+      (= 'f8E8M0FNU t)
+      (cond (not (contains? #{"rz" "rp"} rnd)) (err op "Only RZ and RP rounding modes are supported for conversions from "
+                                                    from " to " (q 'f8E8M0FNU) " type")
+            (flag? op "relu") (err op "relu not supported for conversions to " (q 'f8E8M0FNU) " type"))
+      (= "f32x2" from)
+      (err op "Only " (q 'f8E4M3FN) ", " (q 'f8E5M2) ", and " (q 'f8E8M0FNU) " types are supported for conversions from f32x2 to f8x2"))))
+
+(defn- verify-f16x2-to-f8x2
+  ;; ConvertF16x2ToF8x2Op::verify
+  [op]
+  (when-not (contains? '#{f8E4M3FN f8E5M2} (dst-ty op))
+    (err op "Only " (q 'f8E4M3FN) " and " (q 'f8E5M2) " types are supported for conversions from f16x2 to f8x2.")))
+
+(defn- verify-f32x2-to-f4x2
+  ;; ConvertF32x2ToF4x2Op::verify
+  [op]
+  (when-not (= 'f4E2M1FN (dst-ty op))
+    (err op "Only " (q 'f4E2M1FN) " type is supported for conversions from f32x2 to f4x2.")))
+
+(defn- verify-f8x2-to-bf16x2
+  ;; ConvertF8x2ToBF16x2Op::verify
+  [op]
+  (when (= 'f8E8M0FNU (type-attr (c/get-attr op "srcType")))
+    (cond (not= "none" (ev op "sat" "none"))
+          (err op "Only NONE saturation mode is supported for conversions from " (q 'f8E8M0FNU) " type")
+          (seq (group op "scaleFactor")) (err op "scaleFactor not supported for conversions from " (q 'f8E8M0FNU) " type")
+          (flag? op "relu") (err op "relu not supported for conversions from " (q 'f8E8M0FNU) " type"))))
+
+(defn- verify-permute
+  ;; PermuteOp::verify: emitError, no name
+  [op]
+  (let [mode (ev op "mode") hi (seq (group op "hi"))]
+    (cond (and (contains? #{"default" "f4e" "b4e"} mode) (not hi)) (str "mode '" mode "' requires 'hi' operand.")
+          (and (contains? #{"rc8" "ecl" "ecr" "rc16"} mode) hi) (str "mode '" mode "' does not accept 'hi' operand."))))
+
+(defn- verify-f32x2-to-fp16x2
+  ;; verifyConvertF32x2ToFP16x2Op
+  [dst op]
+  (let [rnd (ev op "rnd" "none") bits (seq (group op "random_bits"))]
+    (cond (not (contains? #{"rn" "rz" "rs"} rnd))
+          (err op "Only RN, RZ, and RS rounding modes are supported for conversions from f32x2 to " dst ".")
+          (and (= "rs" rnd) (not bits)) (err op "random_bits is required for RS rounding mode.")
+          (and (not= "rs" rnd) bits) (err op "random_bits not supported for RN and RZ rounding modes."))))
+
+(defn- verify-f32x4-to
+  ;; ConvertF32x4ToF8x4Op::verify, ConvertF32x4ToF6x4Op::verify, ConvertF32x4ToF4x4Op::verify
+  [kind op]
+  (let [t (dst-ty op)]
+    (case kind
+      :f8 (when-not (contains? '#{f8E4M3FN f8E5M2} t)
+            (err op "Only " (q 'f8E4M3FN) " and " (q 'f8E5M2) " types are supported for conversions from f32x4 to f8x4."))
+      :f6 (when-not (contains? '#{f6E2M3FN f6E3M2FN} t)
+            (err op "Only " (q 'f6E2M3FN) " and " (q 'f6E3M2FN) " types are supported for conversions from f32x4 to f6x4."))
+      :f4 (when-not (= 'f4E2M1FN t)
+            (err op "Only " (q 'f4E2M1FN) " type is supported for conversions from f32x4 to f4x4.")))))
+
+(defn- verify-bulk-store
+  ;; BulkStoreOp::verify
+  [op]
+  (let [v (iv op "initVal" 0)] (when (not= 0 v) (err op "only 0 is supported for initVal, got " v))))
+
+(defn- verify-pmevent
+  ;; PMEventOp::verify
+  [op]
+  (let [id (iv op "eventId") mask (iv op "maskedEventId")]
+    (cond (and (nil? mask) (nil? id)) (err op "either `id` or `mask` must be set")
+          (and mask id) (err op "`id` and `mask` cannot be set at the same time")
+          (and id (or (neg? (long id)) (> (long id) 15))) (err op "`id` must be between 0 and 15"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; shfl.sync, the WMMA ops, ldmatrix, stmatrix, movmatrix
+
+(defn- verify-shfl
+  ;; ShflOp::verify
+  [op]
+  (let [res (result-type op) val (otype op "val") rv (present? op "return_value_and_is_valid")
+        type-error (fn [desc expected actual] (err op "expected " desc " to be of type " (q expected) " but got " (q actual) " instead"))]
+    (if (struct? res)
+      (let [body (struct-body res)]
+        (cond (not rv) (err op "\"return_value_and_is_valid\" attribute must be specified when the return type is a struct type")
+              (not= 2 (count body)) (err op "expected return type to be a two-element struct")
+              (not (same-type? (body 0) val)) (type-error "first element in the returned struct" val (body 0))
+              (not= 'i1 (body 1)) (type-error "second element in the returned struct" 'i1 (body 1))))
+      (cond rv (err op "expected return type to be a two-element struct")
+            (not (same-type? res val)) (type-error "return type" val res)))))
+
+;; NVVMOps.td's NVVM_MMA_OPS: the WMMA combinations getIntrinsicID knows, [m n k eltype frag] for the loads, [m n k eltype]
+;; for the stores, [m n k eltypeA eltypeB] for wmma.mma (eltypeB the accumulator's: op[3]'s ptx_elt_type)
+(def ^:private wmma-geoms [[16 16 16] [32 8 16] [8 32 16]])
+(def ^:private wmma-ldst
+  (concat (for [g wmma-geoms f ["a" "b"] t ["f16" "s8" "u8"]] (conj g t f))
+          (for [g wmma-geoms f ["c" "d"] t ["f16" "f32" "s32"]] (conj g t f))
+          (for [f ["a" "b"]] [16 16 8 "tf32" f]) (for [f ["c" "d"]] [16 16 8 "f32" f])
+          (for [f ["a" "b"]] [8 8 4 "f64" f]) (for [f ["c" "d"]] [8 8 4 "f64" f])))
+(def ^:private wmma-ld (set (remove #(= "d" (peek %)) wmma-ldst)))
+(def ^:private wmma-st (set (map pop (filter #(= "d" (peek %)) wmma-ldst))))
+(def ^:private wmma-mma
+  (set (concat [[8 8 4 "f64" "f64"] [16 16 8 "tf32" "f32"]]
+               (for [g wmma-geoms d ["f16" "f32"]] (conj g "f16" d))
+               (for [g wmma-geoms a ["s8" "u8"]] (conj g a "s32")))))
+
+(def ^:private f16x2 '(vector [2] f16))
+
+(defn- infer-mma-type
+  ;; NVVM::inferMMAType: [element type, number of elements]
+  [type frag n-row n-col]
+  (case type
+    "f16" [f16x2 (if (contains? #{"a" "b"} frag) 8 4)]
+    "f32" ['f32 8]
+    "f64" ['f64 (if (contains? #{"a" "b"} frag) 1 2)]
+    "tf32" ['i32 4]
+    ("s8" "u8") ['i32 (case (long (case frag "a" n-row "b" n-col 0)) 16 2 8 1 32 4 0)]
+    "s32" ['i32 8]
+    [nil 0]))
+
+(defn- infer-mma-type-from-mnk
+  ;; inferMMATypeFromMNK
+  [type frag m n k]
+  (case frag
+    "a" (infer-mma-type type frag m k)
+    "b" (infer-mma-type type frag k n)
+    (infer-mma-type type frag m n)))
+
+(defn- mnk [op] [(iv op "m") (iv op "n") (iv op "k")])
+
+(defn- verify-wmma-load
+  ;; WMMALoadOp::verify
+  [op]
+  (let [as (addr-space (otype op "ptr")) [m n k] (mnk op) t (ev op "eltype") frag (ev op "frag")]
+    (cond (not (contains? #{0 as-global as-shared} as)) (err op "expected source pointer in memory space 0, 1, 3")
+          (not (wmma-ld [m n k t frag])) (err op "invalid attribute combination")
+          :else
+          (let [[et ne] (infer-mma-type-from-mnk t frag m n k) res (result-type op)]
+            (if (and (= 'f64 et) (= 1 ne))
+              (when-not (= 'f64 res) (err op "expected destination type to be f64"))
+              (when-not (same-type? res (struct-literal (repeat ne et)))
+                (err op "expected destination type is a structure of " ne " elements of type " (q et))))))))
+
+(defn- verify-wmma-store
+  ;; WMMAStoreOp::verify
+  [op]
+  (let [as (addr-space (otype op "ptr")) [m n k] (mnk op) t (ev op "eltype")]
+    (cond (not (contains? #{0 as-global as-shared} as)) (err op "expected operands to be a source pointer in memory space 0, 1, 3")
+          (not (wmma-st [m n k t])) (err op "invalid attribute combination")
+          :else
+          (let [[et ne] (infer-mma-type-from-mnk t "c" m n k) args (map second (group op "args"))]
+            (cond (not= ne (count args)) (err op "expected " ne " data operands")
+                  (some #(not (same-type? % et)) args) (err op "expected data operands of type " (q et)))))))
+
+(defn- verify-wmma-mma
+  ;; WMMAMmaOp::verify
+  [op]
+  (let [[m n k] (mnk op) ta (ev op "eltypeA") tb (ev op "eltypeB")]
+    (if-not (wmma-mma [m n k ta tb])
+      (err op "invalid attribute combination")
+      (let [[ea na] (infer-mma-type-from-mnk ta "a" m n k)
+            [eb nb] (infer-mma-type-from-mnk ta "b" m n k)
+            [ec nc] (infer-mma-type-from-mnk tb "c" m n k)
+            want (vec (concat (repeat na ea) (repeat nb eb) (repeat nc ec)))
+            args (mapv second (group op "args"))]
+        (cond (not= (count want) (count args)) (err op "expected " (count want) " arguments")
+              :else (or (some (fn [i] (when-not (same-type? (args i) (want i))
+                                        (err op "expected argument " i " to be of type " (q (want i)))))
+                              (range (count want)))
+                        (when-not (same-type? (result-type op) (struct-literal (repeat nc ec)))
+                          (err op "expected destination type is a structure of " nc " elements of type " (q ec)))))))))
+
+(defn- shape-mn [op] (let [a (c/get-attr op "shape") m (when (seq? a) (nth a 3 nil))] [(:m m) (:n m) (:k m)]))
+
+(defn- verify-ldmatrix
+  ;; LdMatrixOp::verify
+  [op]
+  (let [num (iv op "num") [m n] (shape-mn op) et (ev op "eltType") layout (ev op "layout")]
+    (or (cond
+          (and (= 8 m) (= 8 n))
+          (cond (not (contains? #{1 2 4} num)) (err op "expected num attribute to be 1, 2 or 4 for 8x8 matrix")
+                (not= "b16" et) (err op "expected element type to be b16 for 8x8 matrix"))
+          (and (= 8 m) (= 16 n))
+          (cond (not (contains? #{1 2 4} num)) (err op "expected num attribute to be 1, 2 or 4 for 8x16 matrix")
+                (not= "row" layout) (err op "expected layout to be row for 8x16 matrix")
+                (not (contains? #{"b8x16.b4x16_p64" "b8x16.b6x16_p32"} et))
+                (err op "expected element type to be b8x16.b4x16_p64 or b8x16.b6x16_p32 for 8x16 matrix"))
+          (and (= 16 m) (= 16 n))
+          (cond (not (contains? #{1 2} num)) (err op "expected num attribute to be 1 or 2 for 16x16 matrix")
+                (not= "col" layout) (err op "expected layout to be col for 16x16 matrix")
+                (not (contains? #{"b8" "b8x16.b4x16_p64" "b8x16.b6x16_p32"} et))
+                (err op "expected element type to be b8, b8x16.b4x16_p64 or b8x16.b6x16_p32 for 16x16 matrix"))
+          :else (err op "expected shape to be 8x8, 8x16 or 16x16"))
+        (let [ne (if (and (= 16 m) (= 16 n)) (* 2 num) num) res (result-type op)]
+          (cond (and (= 1 ne) (not= 'i32 res)) (err op "expected destination type is i32")
+                (and (contains? #{2 4} ne) (not (same-type? res (struct-literal (repeat ne 'i32)))))
+                (err op "expected destination type is a structure of " ne " elements of type i32"))))))
+
+(defn- verify-stmatrix
+  ;; StMatrixOp::verify
+  [op]
+  (let [num (count (group op "sources")) [m n] (shape-mn op) et (ev op "eltType")]
+    (cond (not (contains? #{1 2 4} num)) (err op "expected num attribute to be 1, 2 or 4")
+          (and (= 8 m) (= 8 n)) (when (not= "b16" et) (err op "expected element type to be B16 for 8x8 matrix"))
+          (and (= 16 m) (= 8 n)) (cond (not= "b8" et) (err op "expected element type to be B8 for 16x8 matrix")
+                                       (not= "col" (ev op "layout")) (err op "expected layout to be col for 16x8 matrix"))
+          :else (err op "expected shape to be 8x8 or 16x8"))))
+
+(defn- verify-movmatrix
+  ;; MovMatrixOp::verify
+  [op]
+  (let [[m n] (shape-mn op)]
+    (cond (or (not= 8 m) (not= 8 n)) (err op "expected shape to be 8x8")
+          (not= "col" (ev op "layout" "col")) (err op "expected layout to be col")
+          (not= "b16" (ev op "eltType")) (err op "expected element type to be b16"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; wgmma.mma_async
+
+(defn- wgmma-data-type-ok?
+  ;; isAllowedWGMMADataType
+  [d a b]
+  (case a
+    "f16" (and (contains? #{"f32" "f16"} d) (= "f16" b))
+    "tf32" (and (= "f32" d) (= "tf32" b))
+    ("u8" "s8") (and (= "s32" d) (contains? #{"u8" "s8"} b))
+    "b1" (and (= "s32" d) (= "b1" b))
+    "bf16" (and (contains? #{"f32" "f16"} d) (= "bf16" b))
+    ("e4m3" "e5m2") (and (contains? #{"f32" "f16"} d) (contains? #{"e5m2" "e4m3"} b))
+    false))
+
+(defn- wgmma-size-k "getAllowedSizeK" [a]
+  (case a "tf32" 8 ("f16" "bf16") 16 ("s8" "u8" "e4m3" "e5m2") 32 "b1" 256 nil))
+
+(def ^:private wgmma-n (set (range 8 257 8)))
+(def ^:private wgmma-n-short #{8 16 24 32 48 64 80 96 112 128 144 160 176 192 208 224 240 256})
+
+(defn- verify-wgmma
+  ;; WgmmaMmaAsyncOp::verify
+  [op]
+  (let [st (result-type op)]
+    (if-not (struct? st)
+      (err op "expected results to be struct")
+      (let [body (struct-body st) d (ev op "typeD") a (ev op "typeA") b (ev op "typeB") [m n k] (shape-mn op)]
+        (or (some (fn [t] (when-not (same-type? t (first body)) (err op "all elements in struct must be same type but there is " (q t))))
+                  body)
+            (cond
+              (not (contains? #{"f32" "f16" "s32"} d)) (err op "does not support the given output type " d)
+              (and (= "s32" d) (or (= "neg" (ev op "scaleA")) (= "neg" (ev op "scaleB"))))
+              (err op "has s32 output, scaleA and scaleB cannot be neg")
+              (not (wgmma-data-type-ok? d a b)) (err op d " += " a " * " b ", it is not supported.")
+              (not= 64 m) (err op "shape 'm' must be 64")
+              (not= (wgmma-size-k a) k) (err op "shape 'k' must be " (wgmma-size-k a) " for input type " a)
+              (not (contains? (if (contains? #{"u8" "s8" "b1"} a) wgmma-n-short wgmma-n) n))
+              (err op "has input type " a " n is set to " n ", it is not supported.")
+              (and (not (contains? #{"f16" "bf16"} a)) (or (= "col" (ev op "layoutA")) (= "row" (ev op "layoutB"))))
+              (err op "given layouts layout_a = " (ev op "layoutA") " and layout_b = " (ev op "layoutB") " for input types " a
+                   " and " b " requires transpose. However, this is only supported for: f16 and bf16")
+              :else
+              (let [expected (case d ("f32" "s32") (quot n 2) "f16" (quot n 4) 0)]
+                (cond (not= expected (count body))
+                      (err op "results " expected ", however output struct has " (count body) " elements")
+                      (and (not= "s32" d) (= "satfinite" (ev op "satfinite" "wrapped")))
+                      (err op " `satfinite` can be only used with s32 accumulator, however the current accumulator is " d)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; fences, setmaxregister, tcgen05.cp, match.sync, vote.sync, prefetch, clusterlaunchcontrol, redux.sync, tensormap.replace
+
+(defn- verify-fence-proxy
+  ;; FenceProxyOp::verify
+  [op]
+  (let [async-shared (= "async.shared" (ev op "kind")) space (present? op "space")]
+    (cond (and async-shared (not space)) (err op "async_shared fence requires space attribute")
+          (and (not async-shared) space) (err op "only async_shared fence can have space attribute"))))
+
+(defn- verify-fence-proxy-uni
+  ;; FenceProxyAcquireOp::verify, FenceProxyReleaseOp::verify
+  [op]
+  (cond (not= "generic" (ev op "fromProxy" "generic")) (err op "uni-directional proxies only support generic for from_proxy attribute")
+        (not= "tensormap" (ev op "toProxy" "tensormap")) (err op "uni-directional proxies only support tensormap for to_proxy attribute")))
+
+(defn- verify-fence-proxy-sync-restrict
+  ;; FenceProxySyncRestrictOp::verify
+  [op]
+  (cond (not= "generic" (ev op "fromProxy" "generic")) (err op "only generic is support for from_proxy attribute")
+        (not= "async" (ev op "toProxy" "async")) (err op "only async is supported for to_proxy attribute")))
+
+(defn- verify-setmaxregister
+  ;; SetMaxRegisterOp::verify
+  [op]
+  (let [r (long (iv op "regCount" 0))]
+    (cond (not (zero? (mod r 8))) (err op "new register size must be multiple of 8")
+          (or (< r 24) (> r 256)) (err op "new register size must be in between 24 to 256"))))
+
+(defn- verify-tcgen05-cp
+  ;; Tcgen05CpOp::verify: emitError, no name
+  [op]
+  (let [mc (ev op "multicast" "none")]
+    (case (ev op "shape")
+      ("shape_128x256b" "shape_128x128b" "shape_4x256b") (when (not= "none" mc) "Invalid multicast type for tcgen05.cp Op")
+      "shape_64x128b" (when-not (contains? #{"warpx2_01_23" "warpx2_02_13"} mc)
+                        "Shape 64x128b requires multicast warpx2_01_23 or warpx2_02_13 for tcgen05.cp Op")
+      "shape_32x128b" (when (not= "warpx4" mc) "Shape 32x128b requires multicast warpx4 for tcgen05.cp Op")
+      nil)))
+
+(defn- verify-match-sync
+  ;; MatchSyncOp::verify
+  [op]
+  (let [t (result-type op)]
+    (if (= "all" (ev op "kind"))
+      (let [b (when (struct? t) (struct-body t))]
+        (when-not (and b (= 2 (count b)) (= 'i32 (b 0)) (= 'i1 (b 1)))
+          (err op "match.sync 'all' returns a two element struct with first element as i32 and second element as i1")))
+      (when-not (= 'i32 t) (err op "match.sync 'any' returns an i32")))))
+
+(defn- verify-vote-sync
+  ;; VoteSyncOp::verify
+  [op]
+  (let [t (result-type op)]
+    (if (= "ballot" (ev op "kind"))
+      (when-not (= 'i32 t) (err op "vote.sync 'ballot' returns an i32"))
+      (when-not (= 'i1 t) (err op "vote.sync 'any', 'all' and 'uni' returns an i1")))))
+
+(defn- verify-prefetch
+  ;; PrefetchOp::verify
+  [op]
+  (let [as (addr-space (otype op "addr")) evict (ev op "evictPriority") level (ev op "cacheLevel")
+        tmap (present? op "tensormap")]
+    (cond
+      (and tmap level) (err op "cannot specify both tensormap and cache level")
+      tmap (cond (not (contains? #{as-generic as-constant} as)) (err op "prefetch tensormap requires a generic or constant pointer")
+                 evict (err op "prefetch tensormap does not support eviction priority")
+                 (and (present? op "in_param_space") (not= as-generic as))
+                 (err op "in_param_space can only be specified for a generic pointer"))
+      level (cond (not (contains? #{as-generic as-global as-local} as))
+                  (err op "prefetch to cache level requires a generic, global, or local pointer")
+                  (and (present? op "uniform") (not= "L1" level))
+                  (err op "unsupported cache level, the only supported uniform cache level is L1")
+                  (and (present? op "uniform") (not= as-generic as)) (err op "prefetch to uniform cache requires a generic pointer")
+                  (and evict (not= "L2" level)) (err op "cache eviction priority supported only for cache level L2")
+                  (and evict (not= as-global as)) (err op "cache eviction priority requires a global pointer")
+                  (and evict (not (contains? #{"evict_normal" "evict_last"} evict)))
+                  (err op "unsupported cache eviction priority, only evict_last and evict_normal are supported")
+                  (seq (group op "predicate")) (err op "predicate supported only on prefetch tensormap"))
+      :else (err op "requires specification of either cache level or tensormap"))))
+
+(defn- verify-cluster-launch-control-query
+  ;; ClusterLaunchControlQueryCancelOp::verify
+  [op]
+  (let [t (result-type op)]
+    (case (ev op "query_type")
+      "is_canceled" (when-not (= 'i1 t) (err op "is_canceled query type returns an i1"))
+      ("get_first_cta_id_x" "get_first_cta_id_y" "get_first_cta_id_z")
+      (when-not (= 'i32 t) (err op "get_first_cta_id_x, get_first_cta_id_y, get_first_cta_id_z query types return an i32"))
+      nil)))
+
+(defn- verify-redux
+  ;; ReduxOp::verify
+  [op]
+  (let [t (result-type op) kind (ev op "kind")]
+    (or (when-not (= 'f32 t)
+          (cond (flag? op "abs") (err op "abs attribute is supported only for f32 type")
+                (flag? op "nan") (err op "nan attribute is supported only for f32 type")))
+        (cond (and (contains? #{"add" "and" "or" "xor" "max" "min" "umax" "umin"} kind) (not= 'i32 t))
+              (err op "'" kind "' reduction kind unsupported with " (q t) " type. Only supported type is 'i32'.")
+              (and (contains? #{"fmin" "fmax"} kind) (not= 'f32 t))
+              (err op "'" kind "' reduction kind unsupported with " (q t) " type. Only supported type is 'f32'.")))))
+
+;; the field's TensormapFieldValueAttr cases (NVVMOps.td: TensormapElemtypeAttr and the rest, by mnemonic)
+(def ^:private tensormap-field-attr
+  {"elemtype" "tensormap_elemtype" "interleave_layout" "tensormap_interleave_layout" "swizzle_mode" "tensormap_swizzle_mode"
+   "swizzle_atomicity" "tensormap_swizzle_atomicity" "fill_mode" "tensormap_fill_mode"})
+
+(defn- verify-tensormap-replace
+  ;; TensormapReplaceOp::verify
+  [op]
+  (let [field (ev op "field") ord (present? op "ord") nv (otype op "new_value") nva (c/get-attr op "new_value_attr")
+        bad-val (fn [t] (err op "new_value must be specified and must be an " t " for " field " field"))
+        bad-attr #(err op "new_value_attr must be specified and must be a valid " field " attribute for " field " field")]
+    (cond
+      (and ord (not (contains? #{"box_dim" "global_dim" "global_stride" "element_stride"} field)))
+      (err op "ordinal is not supported for " field " field")
+      :else
+      (case field
+        "global_address" (when-not (= 'i64 nv) (bad-val "i64"))
+        "rank" (when-not (= 'i32 nv) (bad-val "i32"))
+        "global_stride" (cond (not ord) (err op "ordinal is required for global_stride field")
+                              (not= 'i64 nv) (bad-val "i64"))
+        ("box_dim" "global_dim" "element_stride") (cond (not ord) (err op "ordinal is required for " field " field")
+                                                        (not= 'i32 nv) (bad-val "i32"))
+        (when-let [mn (tensormap-field-attr field)]
+          (when-not (and (seq? nva) (= 'dialect-attr (first nva)) (= "nvvm" (second nva)) (= mn (nth nva 2 nil)))
+            (bad-attr)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; addf, subf, fma, sqrt, divf
+
+(defn- base-type [t] (if (c/vector-type? t) (c/element-type t) t))
+
+(defn- otype* "The result's type (getRes().getType())." [op] (result-type op))
+
+(defn- verify-add-sub-f
+  ;; verifyAddSubFOp
+  [op]
+  (let [rnd (ev op "rnd" "none") sat (ev op "sat" "none") ftz (flag? op "ftz") t (base-type (otype* op))]
+    (cond (and (= 'f64 t) (or (not= "none" sat) ftz))
+          (err op "FTZ and saturation are not supported for additions/subtractions involving f64 type")
+          (and (= 'f16 t) (not (contains? #{"rn" "none"} rnd)))
+          (err op "only RN rounding mode is supported for f16 and vector<2xf16> additions/subtractions")
+          (and (= 'bf16 t) (not (contains? #{"rn" "none"} rnd)))
+          (err op "only RN rounding mode is supported for bf16 and vector<2xbf16> additions/subtractions")
+          (and (= 'bf16 t) (or (not= "none" sat) ftz))
+          (err op "FTZ and saturation are not supported for bf16 and vector<2xbf16> additions/subtractions")
+          (and (= 'f16 t) ftz (= "none" sat))
+          (err op "FTZ with no saturation is not supported for f16 and vector<2xf16> additions/subtractions"))))
+
+(defn- verify-fma
+  ;; FmaOp::verify
+  [op]
+  (let [t (base-type (result-type op)) rnd (ev op "rnd" "none") sat (ev op "sat" "none") ftz (flag? op "ftz")
+        relu (flag? op "relu") oob (flag? op "oob")]
+    (cond (= "none" rnd) (err op "rounding mode must be specified")
+          (and relu (= "sat" sat)) (err op "relu and saturation are not supported together")
+          (and oob (or (= "sat" sat) ftz)) (err op "oob is not supported with saturation or FTZ")
+          (and (not (contains? '#{f16 bf16} t)) (or relu oob)) (err op "relu and oob are only supported for f16 and bf16")
+          (and (= 'f64 t) (or (not= "none" sat) ftz)) (err op "FTZ and saturation are not supported for f64 type")
+          (and (= 'f16 t) (not= "rn" rnd)) (err op "only RN rounding mode is supported for f16 and vector<2xf16>")
+          (and (= 'bf16 t) (not= "rn" rnd)) (err op "only RN rounding mode is supported for bf16 and vector<2xbf16>")
+          (and (= 'bf16 t) (or (not= "none" sat) ftz)) (err op "FTZ and saturation are not supported for bf16 and vector<2xbf16>"))))
+
+(defn- verify-sqrt
+  ;; SqrtOp::verify
+  [op]
+  (cond (= "none" (ev op "rnd" "none")) (err op "rounding mode cannot be None")
+        (and (= 'f64 (result-type op)) (flag? op "ftz")) (err op "FTZ is not supported for f64")))
+
+(defn- verify-divf
+  ;; DivFOp::verify
+  [op]
+  (let [approx (flag? op "approx") full (flag? op "full") f64 (= 'f64 (result-type op)) rnd (ev op "rnd" "none")]
+    (cond (and approx full) (err op "'approx' and 'full' are mutually exclusive")
+          (or approx full) (cond f64 (err op "'approx' and 'full' forms are f32-only")
+                                 (not= "none" rnd) (err op "'approx' and 'full' forms do not accept a rounding mode"))
+          (= "none" rnd) (err op "rounding mode cannot be None for the rounded divide")
+          (and f64 (flag? op "ftz")) (err op "FTZ is not supported for f64"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; tcgen05
+
+(defn- valid-vector-length?
+  ;; isValidVectorLength
+  [shape n]
+  (case shape "shape_16x128b" (>= n 2) "shape_16x256b" (>= n 4) true))
+
+(defn- errors "Several emitError calls in one verify(): the first the error, the others the further ones (E1f's :more)." [ms]
+  (when-let [ms (seq (remove nil? ms))] (if (next ms) {:message (first ms) :more (vec (rest ms))} (first ms))))
+
+(defn- verify-tcgen05-ld
+  ;; Tcgen05LdOp::verify: every failed check emits (emitError, no name), the last one's result returned
+  [op]
+  (let [shape (ev op "shape") off (seq (group op "offset")) t (result-type op) n (if (c/vector-type? t) (vector-elements t) 1)]
+    (errors [(when (and (= "shape_16x32bx2" shape) (not off)) "shape 16x32bx2 requires offset argument")
+             (when (and (not= "shape_16x32bx2" shape) off) "offset argument is only supported for shape 16x32bx2")
+             (when-not (valid-vector-length? shape n) (str "invalid result type length " n " for shape " shape " in tcgen05.ld Op"))])))
+
+(defn- verify-tcgen05-st
+  ;; Tcgen05StOp::verify
+  [op]
+  (let [shape (ev op "shape") off (seq (group op "offset")) t (otype op "val") n (if (c/vector-type? t) (vector-elements t) 1)]
+    (errors [(when (and (= "shape_16x32bx2" shape) (not off)) "shape 16x32bx2 requires offset argument")
+             (when-not (valid-vector-length? shape n) (str "invalid input length " n " for shape " shape " in tcgen05.st Op"))])))
+
+(defn- verify-tcgen05-mma
+  ;; verifyTcgen05MMAOp (Tcgen05MMAOp::verify, Tcgen05MMASparseOp::verify): emitError(loc), no name
+  [op]
+  (let [dol (otype op "disableOutputLane") cta (ev op "ctaGroup") ashift (present? op "aShift")
+        a-tensor (ptr? (otype op "matrixA")) coll (ev op "collectorOp" "discard")]
+    (cond (and dol (or (and (= "cta_1" cta) (not= 4 (vector-elements dol))) (and (= "cta_2" cta) (not= 8 (vector-elements dol)))))
+          (str "Disable Output Lane of length " (vector-elements dol) " is incompatible with CtaGroupAttr")
+          (and ashift (not a-tensor)) "A-shift can be applied only when matrix A is in tensor memory"
+          (and ashift (contains? #{"fill" "use"} coll)) "Cannot use collector buffer operation fill or use with ashift")))
+
+(defn- verify-tcgen05-mma-block-scale
+  ;; verifyTcgen05MMABlockScaleOp (Tcgen05MMABlockScaleOp::verify, Tcgen05MMASparseBlockScaleOp::verify)
+  [op]
+  (let [bs (ev op "blockScale" "default") kind (ev op "kind")]
+    (cond (and (= "default" bs) (= "mxf4nvf4" kind)) "mxf4nvf4 requires block scale attribute"
+          (and (= "block16" bs) (not= "mxf4nvf4" kind)) (str kind " kind does not support block16 attribute"))))
+
+(defn- verify-tcgen05-ld-red
+  ;; Tcgen05LdRedOp::verify
+  [op]
+  (let [[data red] (result-types op)]
+    (cond (not (same-type? (c/element-type data) red)) "type of reduction value and element type of vector data should match"
+          (not (contains? #{"min" "max"} (ev op "op"))) "only min and max reduction kinds are supported"
+          (and (c/int-type-width red) (or (present? op "abs") (present? op "nan"))) "abs or nan is only applicable for f32 type")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the special registers' range (NVVMOps.td: NVVM_SpecialRangeableRegisterOp's verify, verifyConstantRangeAttr)
+
+(defn- verify-sreg-range
+  [op]
+  (let [r (c/get-attr op "range")]
+    (when (and (seq? r) (= 'dialect-attr (first r)) (= "llvm" (second r)) (= "constant_range" (nth r 2 nil)))
+      (let [{:keys [width lower upper]} (nth r 3 nil)]
+        ;; the bounds held sign-extended: APInt's min value 0, its max value all ones (-1)
+        (when (and (number? lower) (= lower upper) (not (contains? #{0 -1} (long lower))))
+          (err op "invalid range attribute: Lower == Upper, but they aren't min (0) or max ("
+               (.subtract (.shiftLeft java.math.BigInteger/ONE (int width)) java.math.BigInteger/ONE)
+               ") value! This is an invalid constant range."))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the target: NVVMTargetAttr::verify (getChecked's) and ::verifyTarget, GPUModuleOp::verify
+
+(a/register-verify!
+ "nvvm" :attr "target"
+ ;; NVVMTargetAttr::verify, the parameters at their defaults when absent (O 2, triple "nvptx64-nvidia-cuda", chip "sm_75")
+ (fn [m]
+   (let [o (:O m 2) triple (:triple m "nvptx64-nvidia-cuda") chip (:chip m "sm_75") files (:link m)
+         o (if (seq? o) (c/int-value o) o)]
+     (cond (or (< (long o) 0) (> (long o) 3)) "The optimization level must be a number between 0 and 3."
+           (= "" triple) "The target triple cannot be empty."
+           (= "" chip) "The target chip cannot be empty."
+           (and (vector? files) (not-every? string? files)) "All the elements in the `link` array must be strings."))))
+
+(defn- full-sm-version
+  ;; NVVMCheckSMVersion::getTargetFullSmVersionFromStr
+  ^long [^String s]
+  (let [digits (apply str (take-while #(Character/isDigit (char %)) (drop 3 s)))
+        v (if (seq digits) (Long/parseLong digits) 0)]
+    (+ (* 10 v) (if (.endsWith s "a") 3 0) (if (.endsWith s "f") 2 0))))
+
+(defn- sm-compatible?
+  ;; NVVMCheckSMVersion::isCompatibleWith
+  [required ^long target]
+  (some (fn [^long r]
+          (cond (= 3 (mod r 10)) (and (= 3 (mod target 10)) (= (quot target 10) (quot r 10)))
+                (>= (mod r 10) 2) (and (>= (mod target 10) 2) (= (quot target 100) (quot r 100)) (>= (quot target 10) (quot r 10)))
+                :else (>= target r)))
+        required))
+
+(defn- required-sm
+  ;; RequiresSMInterface::getRequiredMinSMVersion: the NVVMRequiresSM trait's full versions (ODS's
+  ;; `::mlir::OpTrait::NVVMRequiresSM<V,...>::Impl`), nil for an op without it
+  [^String nm]
+  (some (fn [t] (when-let [[_ vs] (re-matches #"::mlir::OpTrait::NVVMRequiresSM<([0-9,]+)>::Impl" (str (:name t)))]
+                  (mapv #(Long/parseLong %) (.split ^String vs ","))))
+        (:traits (asm/op-def nm))))
+
+(defn- walk-post "Operation::walk (post-order): the ops nested in `op`, each after its own nested ones, then `op`." [op]
+  (concat (for [r (asm/op-regions op) blk (rest r) o (drop 3 blk) x (walk-post o)] x) [op]))
+
+(defn- nvvm-target? [t] (and (seq? t) (= 'dialect-attr (first t)) (= "nvvm" (second t)) (= "target" (nth t 2 nil))))
+
+(defn- verify-target
+  ;; NVVMTargetAttr::verifyTarget(gpuModule)
+  [t gpu-module]
+  (let [m (let [x (nth t 3 nil)] (if (map? x) x {}))]
+    (when-not (false? (:verifyTarget m))
+      (let [chip (:chip m "sm_75") target (full-sm-version chip)]
+        (if (< (quot target 10) 20)
+          "Minimum NVVM target SM version is sm_20"
+          (some (fn [o] (when-let [req (required-sm (asm/op-name o))]
+                          (when-not (sm-compatible? req target)
+                            {:at (vu/form-of o) :message (c/op-error o (str "is not supported on " chip))})))
+                (walk-post gpu-module)))))))
+
+(defn- verify-gpu-module
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: GPUModuleOp::verify, each target with TargetAttrVerifyInterface (NVVM's alone)
+  [op]
+  (let [ts (c/get-attr op "targets")]
+    (when (vector? ts) (some (fn [t] (when (nvvm-target? t) (verify-target t op))) ts))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; registration
+
+(defn- reg [nm f cls]
+  (vu/port! nm {:verify f :cpp [(str cpp cls "::verify")] :by "M4"}))
+
+(reg "nvvm.cp.async.bulk.tensor.global.shared.cta" verify-tma-store "CpAsyncBulkTensorSharedCTAToGlobalOp")
+(reg "nvvm.cp.async.shared.global" verify-cp-async "CpAsyncOp")
+(reg "nvvm.cp.async.bulk.tensor.prefetch" verify-tma-prefetch "CpAsyncBulkTensorPrefetchOp")
+(reg "nvvm.cp.async.bulk.tensor.shared.cluster.global" verify-tma-load "CpAsyncBulkTensorGlobalToSharedClusterOp")
+(reg "nvvm.cp.async.bulk.tensor.reduce" verify-tma-reduce "CpAsyncBulkTensorReduceOp")
+(reg "nvvm.cp.async.bulk.shared.cluster.global" verify-cp-async-bulk "CpAsyncBulkGlobalToSharedClusterOp")
+(reg "nvvm.mbarrier.arrive" #(verify-mbarrier-arrive-like % true) "MBarrierArriveOp")
+(reg "nvvm.mbarrier.arrive_drop" #(verify-mbarrier-arrive-like % true) "MBarrierArriveDropOp")
+(reg "nvvm.mbarrier.arrive.expect_tx" verify-mbarrier-arrive-expect-tx "MBarrierArriveExpectTxOp")
+(reg "nvvm.mbarrier.arrive_drop.expect_tx" #(verify-mbarrier-arrive-like % true) "MBarrierArriveDropExpectTxOp")
+(reg "nvvm.mbarrier.expect_tx" #(verify-mbarrier-arrive-like % false) "MBarrierExpectTxOp")
+(reg "nvvm.mbarrier.complete_tx" #(verify-mbarrier-arrive-like % false) "MBarrierCompleteTxOp")
+(reg "nvvm.mbarrier.test.wait" #(verify-mbarrier-arrive-like % false) "MBarrierTestWaitOp")
+(reg "nvvm.mbarrier.try_wait" #(verify-mbarrier-arrive-like % false) "MBarrierTryWaitOp")
+(reg "nvvm.convert.float.to.tf32" verify-float-to-tf32 "ConvertFloatToTF32Op")
+(reg "nvvm.convert.f32x2.to.f6x2" verify-f32x2-to-f6x2 "ConvertF32x2ToF6x2Op")
+(reg "nvvm.convert.f32x2.to.f8x2" (partial verify-to-f8x2 "f32x2") "ConvertF32x2ToF8x2Op")
+(reg "nvvm.convert.f16x2.to.f8x2" verify-f16x2-to-f8x2 "ConvertF16x2ToF8x2Op")
+(reg "nvvm.convert.bf16x2.to.f8x2" (partial verify-to-f8x2 "bf16x2") "ConvertBF16x2ToF8x2Op")
+(reg "nvvm.convert.f32x2.to.f4x2" verify-f32x2-to-f4x2 "ConvertF32x2ToF4x2Op")
+(reg "nvvm.convert.f8x2.to.bf16x2" verify-f8x2-to-bf16x2 "ConvertF8x2ToBF16x2Op")
+(reg "nvvm.prmt" verify-permute "PermuteOp")
+(reg "nvvm.convert.f32x2.to.f16x2" (partial verify-f32x2-to-fp16x2 "f16x2") "ConvertF32x2ToF16x2Op")
+(reg "nvvm.convert.f32x2.to.bf16x2" (partial verify-f32x2-to-fp16x2 "bf16x2") "ConvertF32x2ToBF16x2Op")
+(reg "nvvm.convert.f32x4.to.f8x4" (partial verify-f32x4-to :f8) "ConvertF32x4ToF8x4Op")
+(reg "nvvm.convert.f32x4.to.f6x4" (partial verify-f32x4-to :f6) "ConvertF32x4ToF6x4Op")
+(reg "nvvm.convert.f32x4.to.f4x4" (partial verify-f32x4-to :f4) "ConvertF32x4ToF4x4Op")
+(reg "nvvm.st.bulk" verify-bulk-store "BulkStoreOp")
+(reg "nvvm.pmevent" verify-pmevent "PMEventOp")
+(reg "nvvm.shfl.sync" verify-shfl "ShflOp")
+(reg "nvvm.wmma.load" verify-wmma-load "WMMALoadOp")
+(reg "nvvm.wmma.store" verify-wmma-store "WMMAStoreOp")
+(reg "nvvm.wmma.mma" verify-wmma-mma "WMMAMmaOp")
+(reg "nvvm.ldmatrix" verify-ldmatrix "LdMatrixOp")
+(reg "nvvm.stmatrix" verify-stmatrix "StMatrixOp")
+(reg "nvvm.movmatrix" verify-movmatrix "MovMatrixOp")
+(reg "nvvm.wgmma.mma_async" verify-wgmma "WgmmaMmaAsyncOp")
+(reg "nvvm.fence.proxy" verify-fence-proxy "FenceProxyOp")
+(reg "nvvm.fence.proxy.acquire" verify-fence-proxy-uni "FenceProxyAcquireOp")
+(reg "nvvm.fence.proxy.release" verify-fence-proxy-uni "FenceProxyReleaseOp")
+(reg "nvvm.fence.proxy.sync_restrict" verify-fence-proxy-sync-restrict "FenceProxySyncRestrictOp")
+(reg "nvvm.setmaxregister" verify-setmaxregister "SetMaxRegisterOp")
+(reg "nvvm.tcgen05.cp" verify-tcgen05-cp "Tcgen05CpOp")
+(reg "nvvm.match.sync" verify-match-sync "MatchSyncOp")
+(reg "nvvm.vote.sync" verify-vote-sync "VoteSyncOp")
+(reg "nvvm.prefetch" verify-prefetch "PrefetchOp")
+(reg "nvvm.clusterlaunchcontrol.query.cancel" verify-cluster-launch-control-query "ClusterLaunchControlQueryCancelOp")
+(reg "nvvm.redux.sync" verify-redux "ReduxOp")
+(reg "nvvm.tensormap.replace" verify-tensormap-replace "TensormapReplaceOp")
+(reg "nvvm.addf" verify-add-sub-f "AddFOp")
+(reg "nvvm.subf" verify-add-sub-f "SubFOp")
+(reg "nvvm.fma" verify-fma "FmaOp")
+(reg "nvvm.sqrt" verify-sqrt "SqrtOp")
+(reg "nvvm.divf" verify-divf "DivFOp")
+(reg "nvvm.tcgen05.ld" verify-tcgen05-ld "Tcgen05LdOp")
+(reg "nvvm.tcgen05.st" verify-tcgen05-st "Tcgen05StOp")
+(reg "nvvm.tcgen05.mma" verify-tcgen05-mma "Tcgen05MMAOp")
+(reg "nvvm.tcgen05.mma.sp" verify-tcgen05-mma "Tcgen05MMASparseOp")
+(reg "nvvm.tcgen05.mma.block_scale" verify-tcgen05-mma-block-scale "Tcgen05MMABlockScaleOp")
+(reg "nvvm.tcgen05.mma.sp.block_scale" verify-tcgen05-mma-block-scale "Tcgen05MMASparseBlockScaleOp")
+(reg "nvvm.tcgen05.ld.red" verify-tcgen05-ld-red "Tcgen05LdRedOp")
+
+;; the special registers with NVVM_SpecialRangeableRegisterOp's verify (NVVMOps.td:285)
+(doseq [[nm d] (sort-by key (:op-index (asm/ods)))
+        :when (and (.startsWith ^String nm "nvvm.read.ptx.sreg.") (some #{:has-verifier} (:flags d)))]
+  (vu/port! nm {:verify verify-sreg-range :by "M4"
+                :cpp [(str cpp "verifyConstantRangeAttr (NVVMOps.td: NVVM_SpecialRangeableRegisterOp's verify, " (:cpp-class d) ")")]}))
+
+(vu/port! "gpu.module" {:verify verify-gpu-module :by "M4"
+                        :cpp ["mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: GPUModuleOp::verify"
+                              (str cpp "NVVMTargetAttr::verifyTarget")]})

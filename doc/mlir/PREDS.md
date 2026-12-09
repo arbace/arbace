@@ -373,3 +373,55 @@ Since D5 (633-D8) test/mlir/read-results.edn also holds the core-conversion corp
 corpus-tier.tsv); the pool stays the tier's files and the samples (`corpus-sections` leaves a file the tier does not list
 out, and still fails on a tier file's section without a window).
 
+## 9. Five dialects more (queue 633, M4)
+
+`m4-dialects` adds arm_sme, arm_neon, shard, acc and omp to the table (`table-dialects` the core tier, M3's and M4's). Each
+dialect measured by `preds gen` in turn (leaves / by the translator / refused, the hand entries apart), from M3's 628 / 617 / 0
+(the successor predicates by hand, below):
+
+| Added | Leaves | By the translator | Refused |
+|---|---|---|---|
+| arm_sme | 663 (+35) | 637 (+20) | 15 |
+| arm_neon | 676 (+13) | 644 (+7) | 21 (+6) |
+| shard | 683 (+7) | 651 (+7) | 21 |
+| acc | 698 (+15) | 664 (+13) | 23 (+2) |
+| omp | 728 (+30) | 693 (+29) | 24 (+1) |
+
+**External models.** acc's two and omp's one refusals were `isa<I>` of an interface no ODS definition implements, attached
+in C++ (`external-models`): omp::PointerLikeType to MemRefType and LLVMPointerType (OpenMPDialect.cpp:324-326),
+acc::PointerLikeType to MemRefType, UnrankedMemRefType, LLVMPointerType and acc::PrivateType (OpenACC.cpp:502-508),
+acc::MappableType to none (no model attached at the pin in mlir-opt's dialects: false). A model's class of a dialect
+(acc::PrivateType) is tested as class-test tests it. 696 by the translator, 21 refused.
+
+**By hand** (arm_neon's 6 entries; 17 hand leaves before arm_sme's below): ArmNeon.td's Sdot2dOp traits (the four getA/getB
+shape constraints, `:ops ["arm_neon.2d.sdot"]`), SMullOp's `TypesMatchWith` through `VectorType::scaleElementBitwidth(2)`
+(BuiltinTypes.cpp: an integer element of twice the width; the op's operands are integer vectors) and SdotOp's
+`VectorType::get({b[0]/4}, i32)`. Two successor predicates of TestOps.td, `$_self == ($_op).getBlock()->getNextNode()` and
+the `for` over the blocks after the op's, over two new vocabulary functions, `op-block-next-node` and `op-blocks-after`, of
+an op view whose `:blocks-after` the ODS half fills from the section's forms (none: the use is refused, never judged false).
+
+**arm_sme's 15**, refused at first (`:op-method` 7, `:unknown-method` 5, `:parse` 3), are mapped: `VectorType::allDimsScalable`
+joins the method table (`all-dims-scalable`, BuiltinTypes.td:1550-1555: a 0-d vector fixed, else no fixed dimension; the
+leaf `IsVectorTypeWithAllDimsScalablePred`'s, CommonTypeConstraints.td:55-57, 28 uses), and 14 entries by hand over the
+vocabulary and `drop-front` (ArrayRef::drop_front, VectorType::Builder's dropDim(0)), each comparing the built type's
+shape, scalable dims and element type with the operand's: the masks' `cloneWith({}, IntegerType::get($_ctxt, 1))`
+(ArmSMEOps.td:146-150; BuiltinTypes.cpp:374-378), the tile slices' `VectorType::Builder(..).dropDim(0)` with and without
+`setElementType(i1)` (:152-159, :648-654; BuiltinTypes.h:287-330), insert_tile_slice's `VectorType::get(shape.drop_front(),
+elt, {true})` (:599-607), the outer product's result-tile lambda (:694-702), the optional operands' presence
+(`bool(getLhsMask()) == bool(getRhsMask())`, tile_load's padding and mask) and the widening ops' `getTileType()` element
+widths (:798-802, :820-826; `:ops` the 14 ops). The table: 728 leaves, 697 by the translator, 31 by hand, none refused; the
+operand, result and attribute uses of the 27 dialects 8,720 of 8,720 mapped.
+
+**The cases.** The tier's read corpus holds no section of the five dialects' attributes' or acc's types, so the palette
+(test/mlir/preds-values.mlir) gains a section `"preds.m4"()` with them, spelled as mlir/test writes them, and a section
+`"preds.m4_ops"()` of three arm_sme ops in generic form for the hand leaves `op-candidates` does not reach (its cap of 20,000
+spends on the attributes' combinations before the one-off types, and it writes a group of optional operands all present or
+all absent): an outer product whose result is a tile (the result-tile constraint's positive), one with `lhsMask` and no
+`rhsMask` and a tile_load with padding and no mask (the presence leaves' negatives). Four leaves more are reviewed exemptions
+(`case-exemptions`): the two successor leaves (a block is not a value of the pool) and acc's GPUParallelDimAttr and
+GPUParallelDimsAttr, which the reader reads as opaque attributes. Recorded on `mlir2-M-verify` at the merge of mlir2-1208
+c80d119b1 (pool 102,533 values; 265 s, 2.53 GiB): 728 leaves, 714 with both values, 10 without a positive, 6 without a
+negative, each `:constant` or `:exempt`. `preds test`: 718 positives and 722 negatives as they must, the 722 + 718 swapped
+judgments failing, the five negated and swapped controls failing and `cases-positive` passing, as they must. The peak is
+the guard's `GOMEMLIMIT` (2,500 MiB) more than the pool's need, under the coordinator's 3 GiB: the pool did not need
+sharding.

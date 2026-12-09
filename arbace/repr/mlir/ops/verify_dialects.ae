@@ -1,0 +1,75 @@
+(ns arbace.repr.mlir.ops.verify-dialects
+  "The dialects' verifyOperationAttribute (queue 633, track M4, on E1g's registry since M5; doc/mlir/VERIFY.md, 633-M19,
+  633-M24): mlir/lib/IR/Verifier.cpp's OperationVerifier::verifyOnEntrance(Operation&) asks, for each attribute of an op's
+  discardable dictionary (in its order, by name) whose name's prefix names a loaded dialect (NamedAttribute::getNameDialect),
+  that dialect's Dialect::verifyOperationAttribute, before the op's own invariants: asm/verify-op-attributes over
+  asm/register-op-attribute-verifier!'s registry (E1g), which arbace.mlir.verify (track M's verifier) and asm/verify-failure
+  both call. The ports at llvmorg-23.1.5 of mlir/lib/Dialect/LLVMIR/IR/NVVMDialect.cpp's
+  NVVMDialect::verifyOperationAttribute, ROCDLDialect.cpp's ROCDLDialect::verifyOperationAttribute and
+  mlir/lib/Dialect/Bufferization/IR/BufferizationDialect.cpp's BufferizationDialect::verifyOperationAttribute, each judging
+  the op as MLIR holds it (the section's aliases applied, verify-util/with-aliases-resolved)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(defn- register!
+  "DIALECT's verifyOperationAttribute (f op attr-name value) -> nil, a message (an error at the op) or a port's result map,
+  registered with asm/register-op-attribute-verifier! on the op's copy with the section's aliases applied, the value read
+  from the copy."
+  [^String dialect f]
+  (asm/register-op-attribute-verifier!
+   dialect (fn [op ^String nm _] (vu/with-aliases-resolved (fn [o] (f o nm (c/get-attr o nm))) op))))
+
+(defn- int-attr? [v] (and (seq? v) (= 'int (first v))))
+
+(register!
+ "nvvm"
+ ;; NVVMDialect::verifyOperationAttribute: op->emitError (no name); getKernelFuncAttrName() a StringRef (unquoted), the
+ ;; others the attribute's name, a StringAttr (quoted)
+ (fn [op ^String nm v]
+   (cond
+     (and (= "nvvm.kernel" nm) (not= "llvm.func" (str (nth op 2))))
+     "'nvvm.kernel' attribute attached to unexpected op"
+     (and (contains? #{"nvvm.maxntid" "nvvm.reqntid" "nvvm.cluster_dim"} nm)
+          (not (and (seq? v) (= 'array (first v)) (= 'i32 (second v)) (<= 1 (count (nth v 2)) 3))))
+     (str "'\"" nm "\"' attribute must be integer array with maximum 3 index")
+     (and (contains? #{"nvvm.minctasm" "nvvm.maxnreg" "nvvm.cluster_max_blocks"} nm) (not (int-attr? v)))
+     (str "'\"" nm "\"' attribute must be integer constant")
+     (and (= "nvvm.blocksareclusters" nm) (not (and (c/has-attr? op "nvvm.reqntid") (c/has-attr? op "nvvm.cluster_dim"))))
+     "'\"nvvm.blocksareclusters\"' attribute must be used along with 'nvvm.reqntid' and 'nvvm.cluster_dim'")))
+
+(register!
+ "rocdl"
+ ;; ROCDLDialect::verifyOperationAttribute: the kernel attribute's helper name, a StringAttr (quoted)
+ (fn [op ^String nm _]
+   (when (and (= "rocdl.kernel" nm) (not= "llvm.func" (str (nth op 2))))
+     "'\"rocdl.kernel\"' attribute attached to unexpected op")))
+
+(defn- alloc-or-free-effect?
+  ;; mlir::hasEffect<MemoryEffects::Allocate>(op) || hasEffect<MemoryEffects::Free>(op) (mlir/lib/Interfaces/
+  ;; SideEffectInterfaces.cpp:216-228: false without MemoryEffectOpInterface) from the op's ODS record: an operand's or
+  ;; result's MemAlloc or MemFree decorator, or a MemoryEffects<[...]> trait naming one, true; an op whose effects its C++
+  ;; computes (DeclareOpInterfaceMethods<MemoryEffectsOpInterface>) or one not in the table, unknown (nil: not judged); any
+  ;; other (Pure, NoMemoryEffect, MemoryEffects<[]>, RecursiveMemoryEffects, effects of other kinds, none), false
+  [op]
+  (when-let [d (asm/op-def (asm/op-name op))]
+    (let [;; SideEffectInterfaces.td:53-70: MemAlloc, MemAllocAt, MemFree, MemFreeAt
+          mem? (fn [^String x] (boolean (re-find #"\bMem(Alloc|Free)(At)?\b" x)))
+          defs (keep :def (:traits d))]
+      (cond (some mem? (mapcat :decorators (concat (:operands d) (:results d)))) true
+            (some #(and (.startsWith ^String % "MemoryEffects<") (mem? %)) defs) true
+            (some #(.contains ^String % "MemoryEffectsOpInterface") defs) nil
+            :else false))))
+
+(register!
+ "bufferization"
+ ;; BufferizationDialect::verifyOperationAttribute (BufferizationDialect.cpp:135-153): kManualDeallocation
+ ;; (BufferizationBase.td:73, a StringLiteral: unquoted) on an op without an allocation or free effect, emitOpError; any
+ ;; other attribute of the dialect, emitError with its name (a StringAttr: quoted)
+ (fn [op ^String nm _]
+   (if (= "bufferization.manual_deallocation" nm)
+     (when (false? (alloc-or-free-effect? op))
+       (c/op-error op "attribute 'bufferization.manual_deallocation' can be used only on ops that have an allocation and/or free side effect"))
+     (str "attribute '\"" nm "\"' not supported as an op attribute by the bufferization dialect"))))
