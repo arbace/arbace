@@ -5,6 +5,10 @@
 //   APFloat.cpp:88-97 (semFloat8E8M0FNU: maxExponent 127, minExponent -127, precision 1, 8 bits, NaN-only, the NaN all ones, no zero, no sign); 3716 (initFromIEEEAPInt)
 //   a negative input not generated (no sign: no rule)
 //   LangRef.md:4222-4245: a NaN result's sign is not determined ({{-?}}nan); fneg, fabs, copysign act on the sign bit
+//   vector.print of f8E8M0FNU's NaN prints inf (APFloatWrappers.cpp:83-90, printApFloat: APFloat(sem, bits).convertToDouble() with
+//   %lg; APFloat.cpp:3720-3830, initFromIEEEAPInt: no trailing significand bits, the significand 1, the NaN's too; 2450-2560, convert
+//   to IEEEdouble: shifted left 52, kept a NaN, unquieted, isSignaling false for a NaN-only type, 4392-4402; 3443-3500,
+//   convertIEEEFloatToAPInt: the integer bit cleared, the exponent all ones over a zero fraction, +inf's bits)
 //   vector.print of a float: ConvertVectorToLLVM.cpp:1664-1673 (printF32, printF64; f16 and bf16 through printF16, printBF16),
 //   1705-1719 (other types: printApFloat); CRunnerUtils.cpp:54-66 (%g, a NaN with its sign bit -nan), Float16bits.cpp:142-150, 199-209
 //   (std::ostream's float: %g), APFloatWrappers.cpp:83 (%lg of convertToDouble)
@@ -20,6 +24,6 @@ func.func @main() {
   // the inputs: 0, -0, inf, nan, 1, 1.5, 1.25, 1.75, 3, 0.75, 0.625, 6, 7, 12, 100, 1000, 1.17549e-38, 5.87747e-39, 8.81621e-39, 7.34684e-39, 2.93874e-39, 4.4081e-39, 1.4013e-45, 1.70141e+38, 2.12676e+38, 2.55212e+38, 3.40282e+38
   vector.print str "truncf: "
   vector.print %r : vector<27xf8E8M0FNU>
-  // CHECK: truncf: ( 5.87747e-39, 5.87747e-39, nan, nan, 1, 2, 1, 2, 4, 1, 0.5, 8, 8, 16, 128, 1024, 1.17549e-38, 5.87747e-39, 1.17549e-38, 5.87747e-39, 5.87747e-39, 5.87747e-39, 5.87747e-39, 1.70141e+38, 1.70141e+38, {{-?}}nan, {{-?}}nan )
+  // CHECK: truncf: ( 5.87747e-39, 5.87747e-39, inf, inf, 1, 2, 1, 2, 4, 1, 0.5, 8, 8, 16, 128, 1024, 1.17549e-38, 5.87747e-39, 1.17549e-38, 5.87747e-39, 5.87747e-39, 5.87747e-39, 5.87747e-39, 1.70141e+38, 1.70141e+38, inf, inf )
   return
 }
