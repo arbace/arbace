@@ -1,0 +1,133 @@
+(ns arbace.mlir.llvm.rocdl
+  "The ROCDL dialect's translation to LLVM IR (queue 633, track Q8; doc/mlir/TRANSLATE.md, \"Q8's third step: rocdl.mlir\"):
+  ports at llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.cpp (amendOperation) and of the
+  llvmBuilders of mlir/include/mlir/Dialect/LLVMIR/ROCDLOps.td that are not the base one (ROCDL_SpecialIdRegisterOp's range,
+  ROCDL_BarrierOp). The ops of the base llvmBuilder are converted by arbace.mlir.llvm from mlir/llvm-intrinsics.edn."
+  (:require [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [refuse fail]]
+            [arbace.mlir.llvm.intrinsics :as intr]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; convertOperation: ROCDLConversions.inc's custom builders
+
+(defn convert-op!
+  "convertOperation: the op's llvmBuilder (ROCDLConversions.inc) when it is not the base one."
+  [f]
+  (let [nm (l/op-name f) e (intr/op-entry nm)]
+    (cond
+      ;; ROCDL_BarrierOp: a workgroup release fence, amdgcn_s_barrier, a workgroup acquire fence
+      (= nm "rocdl.barrier")
+      (do (l/emit! {:t 'void :void? true :form (fn [_] (list 'fence :release :syncscope "workgroup"))})
+          (l/call-intrinsic! "amdgcn_s_barrier" nil [])
+          (l/emit! {:t 'void :void? true :form (fn [_] (list 'fence :acquire :syncscope "workgroup"))}))
+      ;; ROCDL_SpecialIdRegisterOp: baseLlvmBuilder, setRangeRetAttrCode, baseLlvmBuilderCoda
+      (and e (some? (l/attr f :range)))
+      (l/convert-intrinsic-op! f e [(l/range-attr (l/attr f :range))])
+      e (l/convert-intrinsic-op! f e [])
+      :else (refuse (str "the ROCDL operation " nm " (its llvmBuilder not ported)")))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; ROCDLDialectLLVMIRTranslationInterface's amendOperation
+
+(def ^:private function-attrs
+  "The attributes amendOperation takes on an llvm.func alone (the others' op is any)."
+  #{"rocdl.kernel" "rocdl.max_flat_work_group_size" "rocdl.waves_per_eu" "rocdl.flat_work_group_size"
+    "rocdl.uniform_work_group_size" "rocdl.unsafe_fp_atomics" "rocdl.reqd_work_group_size"})
+
+(def ^:private instruction-md
+  "The attributes whose amendOperation sets an empty node of a kind on every instruction of the op."
+  {"rocdl.last_use" "!amdgpu.last.use" "rocdl.no_remote_memory" "!amdgpu.no.remote.memory"
+   "rocdl.no_fine_grained_memory" "!amdgpu.no.fine.grained.memory" "rocdl.ignore_denormal_mode" "!amdgpu.ignore.denormal.mode"})
+
+(defn- op-error [f nm what]
+  (fail (str "'" (l/op-name f) "' op " nm " " what)))
+
+(defn- int-attr?
+  "dyn_cast<IntegerAttr>: an integer (a BoolAttr is one of i1)."
+  [v]
+  (let [v (l/resolve-alias v)] (or (integer? v) (boolean? v) (and (seq? v) (= 'int (first v))))))
+
+(defn- has? [attrs k] (some #(= k (ir/attr-key %)) attrs))
+
+(defn amend-function
+  "amendOperation of an llvm.func's ROCDL attribute, given its function attributes so far: the changes to its record
+  ({:fn-attrs [...] :remove-fn-attrs [...] :cconv TEXT :md [[KIND NODE]]})."
+  [nm v f attrs]
+  (let [v (l/resolve-alias v)
+        int-of #(long (l/int-value v))]
+    (case nm
+      ;; AMDGPU_KERNEL, the flat work group size 1,256 and the uniform work group size unless the function has them
+      "rocdl.kernel"
+      {:cconv "amdgpu_kernel"
+       :fn-attrs (vec (concat (when-not (has? attrs "amdgpu-flat-work-group-size") [["amdgpu-flat-work-group-size" "1,256"]])
+                              ;; the control's broken rule :rocdl: the uniform work group size not added
+                              (when-not (or (has? attrs "uniform-work-group-size") (ir/*broken* :rocdl)) [["uniform-work-group-size"]])))}
+      "rocdl.max_flat_work_group_size"
+      (if (int-attr? v)
+        {:fn-attrs [["amdgpu-flat-work-group-size" (str "1," (int-of))]]}
+        (op-error f nm "must be an integer"))
+      "rocdl.waves_per_eu"
+      (if (int-attr? v) {:fn-attrs [["amdgpu-waves-per-eu" (str (int-of))]]} (op-error f nm "must be an integer"))
+      "rocdl.flat_work_group_size"
+      (if (string? v) {:fn-attrs [["amdgpu-flat-work-group-size" v]]} (op-error f nm "must be a string"))
+      "rocdl.uniform_work_group_size"
+      (cond (true? v) {:fn-attrs [["uniform-work-group-size"]]}
+            (false? v) {:remove-fn-attrs ["uniform-work-group-size"]}
+            :else (op-error f nm "must be a boolean"))
+      "rocdl.unsafe_fp_atomics"
+      (if (boolean? v) {:fn-attrs [["amdgpu-unsafe-fp-atomics" (if v "true" "false")]]} (op-error f nm "must be a boolean"))
+      ;; reqd_work_group_size's metadata, the flat work group size their product twice, checked against the flat and max ones
+      "rocdl.reqd_work_group_size"
+      (let [xs (when (and (seq? v) (= 'array (first v)) (= 'i32 (l/resolve-alias (second v)))) (l/dense-i32 v))]
+        (cond
+          (nil? xs) (op-error f nm "must be a dense i32 array attribute")
+          (not= 3 (count xs)) (op-error f nm "must contain exactly three values")
+          :else
+          (let [;; uint64_t's product of the uint32_t casts
+                flat (reduce (fn [^java.math.BigInteger p i]
+                               (.mod (.multiply p (biginteger (bit-and (long i) 0xFFFFFFFF))) (.shiftLeft java.math.BigInteger/ONE 64)))
+                             java.math.BigInteger/ONE xs)
+                expected (str flat "," flat)
+                fa (l/resolve-alias (l/attr f :rocdl.flat_work_group_size))
+                ma (l/resolve-alias (l/attr f :rocdl.max_flat_work_group_size))]
+            (when (and (string? fa) (not= fa expected))
+              (op-error f "rocdl.flat_work_group_size" "must match rocdl.reqd_work_group_size"))
+            (when (and (int-attr? ma) (not= (str "1," (long (l/int-value ma))) expected))
+              (op-error f "rocdl.max_flat_work_group_size" "must match rocdl.reqd_work_group_size"))
+            {:fn-attrs [["amdgpu-flat-work-group-size" expected]]
+             :md [["!reqd_work_group_size" (l/md-tuple (map #(l/md-const (ir/c-int 'i32 %)) xs))]]})))
+      {})))
+
+(defn amend-op!
+  "amendOperation of another op than a function or a global: the function attributes an error, the atomic and nontemporal
+  ones an empty node on each instruction the op's conversion inserted (indices [from, to) of `insts`)."
+  [f nm _v & [^java.util.ArrayList insts from]]
+  (cond
+    (function-attrs nm) (op-error f nm "is only supported on `llvm.func` operations")
+    (instruction-md nm)
+    (let [kind (instruction-md nm)
+          node (l/md-tuple [])]
+      (doseq [i (range (or from 0) (if insts (.size insts) 0))]
+        (let [inst (.get insts (int i))]
+          (when-not (:record inst)
+            (.set insts (int i) (update inst :md (fn [md] (conj (vec (remove #(= kind (first %)) md)) [kind node]))))))))
+    :else nil))
+
+(defn amend-global!
+  "amendOperation of an llvm.mlir.global's ROCDL attribute: the function attributes an error, the rest nothing."
+  [_gname nm _v]
+  (when (function-attrs nm)
+    (fail (str "'llvm.mlir.global' op " nm " is only supported on `llvm.func` operations"))))
+
+(defn amend-module!
+  "amendOperation of the module's ROCDL attribute: the function attributes an error, the rest nothing."
+  [nm _v _mattrs]
+  (when (function-attrs nm)
+    (fail (str "'builtin.module' op " nm " is only supported on `llvm.func` operations"))))
+
+(defn param-attr
+  "convertParameterAttr: the ROCDL dialect has none (the interface's default)."
+  [_nm _v]
+  nil)

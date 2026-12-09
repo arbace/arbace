@@ -34,7 +34,10 @@
   expression with their operands swapped), :distinct-successors (ensureDistinctSuccessors not run), :vcix (vcix.v.sv's scalar
   intrinsics exchanged, arbace.mlir.llvm.vcix), :nvvm (the tcgen05 ops' CTA groups exchanged, arbace.mlir.llvm.nvvm), :gpu (a synchronous launch's stream destroyed before
   it is synchronized, arbace.mlir.llvm.gpu), :omp (the __omp_rtl_* globals of the teams' and the threads' oversubscription exchanged,
-  arbace.mlir.llvm.omp), :ptr (ptr.ptr_diff's operands exchanged, arbace.mlir.llvm.ptr)."
+  arbace.mlir.llvm.omp), :ptr (ptr.ptr_diff's operands exchanged, arbace.mlir.llvm.ptr), :type-order (the struct types printed in
+  their creation order, the unused ones too, not TypeFinder's, arbace.mlir.llvm.writer), :rocdl (rocdl.kernel's
+  \"uniform-work-group-size\" not added, arbace.mlir.llvm.rocdl), :depend-kinds (a depend clause's mutexinoutset and inoutset
+  kinds exchanged, arbace.mlir.llvm.omp)."
   #{})
 
 (defn resolve-alias
@@ -1271,16 +1274,21 @@
 (defn- bundles-opt [w bundles]
   (when (seq bundles) [:bundles (mapv (fn [[tag vs]] (into [tag] (map #(tv w %) vs))) bundles)]))
 
+(declare intrinsic-integer-value)
+
 (defn- immarg-constant
-  "createIntrinsicCall's immarg: getLLVMConstant of the attribute (an IntegerAttr or FloatAttr) in its own type."
+  "createIntrinsicCall's immarg: getLLVMConstant of the attribute (an IntegerAttr or FloatAttr) in its own type; an
+  IntrinsicIntegerAttrInterface's attribute its getIntegerAttr."
   [a]
   (let [a (resolve-alias a)
-        at (cond (boolean? a) 'i1
+        ii (intrinsic-integer-value a)
+        at (cond ii (symbol (str "i" (first ii)))
+                 (boolean? a) 'i1
                  (integer? a) 'i64
                  (and (seq? a) (= 'int (first a))) (or (attr-type a) 'i64)
                  (and (seq? a) (= 'float (first a))) (or (attr-type a) 'f64)
                  :else (refuse (str "an immarg attribute " (pr-str a))))]
-    (constant-of (ltype at) a)))
+    (if ii (ir/c-int at (ir/wrap-signed (second ii) (first ii))) (constant-of (ltype at) a))))
 
 (defn intrinsic-call!
   "builder.CreateCall of the intrinsic `[name entry]`: the declaration for the overload types, the call (the builder's fast-math
@@ -1379,7 +1387,7 @@
   `convert-op!` converts one op of the dialect (or refuses it). Their ops' base builders (LLVM_IntrOpBase's, in
   mlir/llvm-intrinsics.edn) are converted here first."
   {"nvvm" 'arbace.mlir.llvm.nvvm "vcix" 'arbace.mlir.llvm.vcix "gpu" 'arbace.mlir.llvm.gpu "omp" 'arbace.mlir.llvm.omp "ptr" 'arbace.mlir.llvm.ptr
-   "acc" 'arbace.mlir.llvm.acc})
+   "acc" 'arbace.mlir.llvm.acc "rocdl" 'arbace.mlir.llvm.rocdl})
 
 (def ^:private top-level-dialects
   "The ported dialects whose ops translateModuleToLLVMIR's loop over the module's other operations converts (convertOperation
@@ -1909,8 +1917,8 @@
                                  (when-not (:record inst)
                                    (.set insts (int i) (update inst :md (fnil conj []) ["!mmra" node]))))))
         (= d "llvm") nil
-        ;; a ported dialect's amendOperation (its namespace's amend-op!)
-        (and (amending-dialects d) (dialect-namespaces d)) ((dialect-fn d "amend-op!") f nm v)
+        ;; a ported dialect's amendOperation (its namespace's amend-op!, given the instructions the op's conversion inserted)
+        (and (amending-dialects d) (dialect-namespaces d)) ((dialect-fn d "amend-op!") f nm v insts from)
         (amending-dialects d) (refuse (str "the dialect attribute " nm))
         :else nil))))
 
@@ -1928,24 +1936,33 @@
                (sort-by #(str (key %)) d)))))
 
 (defn- function-amendments
-  "convertDialectAttributes(function): each dialect attribute of the function through its dialect's amendOperation, as the
-  changes to the function's record ({:fn-attrs [...] :cconv TEXT}, the later over the earlier): a ported dialect's
-  amend-function, another amending dialect's refused, llvm's and the rest's none."
-  [f]
+  "convertDialectAttributes(function), after the function's own attributes `base`: each dialect attribute of the function
+  through its dialect's amendOperation, as the changes to the function's record ({:fn-attrs [...] :cconv TEXT :md [...]}, the
+  later over the earlier; :fn-attrs the whole set, base's with the amendments'): a ported dialect's amend-function (given the
+  attributes so far, as hasFnAttribute sees them), another amending dialect's refused, llvm's and the rest's none."
+  [f base]
   (reduce (fn [acc [k v]]
             (let [nm (name k) d (subs nm 0 (.indexOf nm "."))]
               (cond
                 (= d "llvm") acc
                 (and (amending-dialects d) (dialect-namespaces d))
-                (let [r ((dialect-fn d "amend-function") nm v f)]
+                (let [r ((dialect-fn d "amend-function") nm v f (:fn-attrs acc))]
                   (cond-> acc
                     (:fn-attrs r) (update :fn-attrs merge-attrs (:fn-attrs r))
+                    ;; removeFnAttr
+                    (:remove-fn-attrs r) (update :fn-attrs (fn [as] (vec (remove #((set (:remove-fn-attrs r)) (ir/attr-key %)) as))))
+                    ;; setMetadata: a kind's node replaced, else added
+                    (:md r) (update :md (fn [md] (reduce (fn [md [kind node]]
+                                                           (if (some #(= kind (first %)) md)
+                                                             (mapv #(if (= kind (first %)) [kind node] %) md)
+                                                             (conj md [kind node])))
+                                                         (vec md) (:md r))))
                     (contains? r :cconv) (assoc :cconv (:cconv r))
                     (contains? r :visibility) (assoc :visibility (:visibility r))
                     (:erase r) (assoc :erase true)))
                 (amending-dialects d) (refuse (str "the dialect attribute " nm))
                 :else acc)))
-          {:fn-attrs []} (dialect-attrs f)))
+          {:fn-attrs (vec base)} (dialect-attrs f)))
 
 (defn- global-amendments!
   "convertGlobalsAndAliases' last step: each global's dialect attributes through their dialects' amendOperation (a ported
@@ -2184,9 +2201,40 @@
           nil)))))
 
 (def ^:private intrinsic-integer-attrs
-  "The attributes with LLVM_IntrinsicIntegerAttrInterface (ROCDLAttrs.td's ROCDL_IntrinsicIntegerEnumAttr): [dialect name] -> their
-  enum's cases' values (ROCDLEnums.td)."
-  {["rocdl" "buffer_oob_mode"] {"any" 0 "relaxed" 1 "strict" 2}})
+  "The attributes with LLVM_IntrinsicIntegerAttrInterface (ROCDLAttrs.td's ROCDL_IntrinsicIntegerEnumAttr): [dialect name] ->
+  their enum's storage width and its cases' values, a bit enum's groups their bits' union (ROCDLEnums.td)."
+  (let [v31 (bit-shift-left 1 31)]
+    {["rocdl" "buffer_oob_mode"] [32 {"any" 0 "relaxed" 1 "strict" 2}]
+     ["rocdl" "mfma_perm_b"] [32 {"none" 0 "bcast_first_32" 1 "bcast_second_32" 2 "rotate_16_right" 3 "bcast_first_16" 4
+                                  "bcast_second_16" 5 "bcast_third_16" 6 "bcast_fourth_16" 7}]
+     ["rocdl" "mfma_neg_modifier"] [32 {"none" 0 "neg_a" 1 "neg_b" 2 "neg_c" 4}]
+     ["rocdl" "matrix_format"] [32 {"fp8_e4m3" 0 "fp8_e5m2" 1 "fp6_e2m3" 2 "fp6_e3m2" 3 "fp4_e2m1" 4}]
+     ["rocdl" "wmma_matrix_scale"] [32 {"row0" 0 "row1" 1}]
+     ["rocdl" "wmma_matrix_scale_format"] [32 {"e8" 0 "e5m3" 1 "e4m3" 2}]
+     ["rocdl" "wmma_c_modifier"] [16 {"none" 0 "neg" 1 "abs" 2 "neg_abs" 3}]
+     ["rocdl" "sched_group_mask"] [32 {"none" 0 "non_mem_non_sideeffect" 1 "valu" 2 "salu" 4 "mfma_wmma" 8 "all_vmem" 16
+                                       "vmem_read" 32 "vmem_write" 64 "all_ds" 128 "ds_read" 256 "ds_write" 512
+                                       "transcendental" 1024 "ldsdma" 2048 "all" 4095}]
+     ["rocdl" "pre_gfx12_cache_policy"] [32 {"none" 0 "glc" 1 "slc" 2 "dlc" 4 "swz" 8 "scc" 16 "all" 23 "volatile" v31}]
+     ["rocdl" "gfx942_cache_policy"] [32 {"none" 0 "sc0" 1 "nt" 2 "swz" 8 "sc1" 16 "volatile" v31}]
+     ["rocdl" "gfx12_cache_policy"] [32 {"none" 0 "nt" 1 "ht" 2 "lu" 3 "nt_rt" 4 "rt_nt" 5 "nt_ht" 6 "nt_wb" 7 "scope_se" 8
+                                         "scope_dev" 16 "scope_sys" 24 "nv" 32 "swz" 64 "scal" 2048 "volatile" v31}]
+     ["rocdl" "gfx12_atomic_cache_policy"] [32 {"none" 0 "return" 1 "nt" 2 "cascade" 4 "scope_se" 8 "scope_dev" 16
+                                                "scope_sys" 24 "nv" 32 "volatile" v31}]}))
+
+(defn- intrinsic-integer-value
+  "IntrinsicIntegerAttrInterface's getIntegerAttr (its default: the enum's value at its storage's width): [width value] of a
+  dialect attribute in intrinsic-integer-attrs, nil for another attribute; a bit enum's cases or'ed."
+  [v]
+  (let [v (resolve-alias v)]
+    (when (and (seq? v) (= 'dialect-attr (first v)))
+      (when-let [[w cases] (intrinsic-integer-attrs [(second v) (nth v 2)])]
+        (let [x (:value (nth v 3))
+              case-of #(let [n (cases %)] (if (some? n) n (fail (str "#" (second v) "." (nth v 2) "'s value " (pr-str x)))))
+              n (cond (vector? x) (reduce bit-or 0 (map case-of x))
+                      (string? x) (reduce bit-or 0 (map case-of (str/split x #"\|")))
+                      :else (case-of (enum-str x)))]
+          [w n])))))
 
 (def ^:private module-flag-attrs
   "The dialect attributes with LLVM_ModuleFlagAttrInterface besides llvm.mlir.module_flag: [dialect name] -> [behavior key the
@@ -2223,10 +2271,8 @@
                                       (md-tuple (for [d (resolve-alias (:detailed_summary m)) :let [dm (nth (resolve-alias d) 3)]]
                                                   (md-tuple [(i64 (:cut_off dm)) (i64 (:min_count dm)) (i64 (:num_counts dm))])))])])))
       ;; IntrinsicIntegerAttrInterface's getIntegerAttr (its default: the enum's value at its storage's width), as an i32
-      (and (seq? v) (= 'dialect-attr (first v)) (intrinsic-integer-attrs [(second v) (nth v 2)]))
-      (let [cases (intrinsic-integer-attrs [(second v) (nth v 2)])
-            n (cases (enum-str (:value (nth v 3))))]
-        (if (some? n) (md-const (ir/c-int 'i32 n)) (fail (str "#" (second v) "." (nth v 2) "'s value " (pr-str (nth v 3))))))
+      (intrinsic-integer-value v)
+      (md-const (ir/c-int 'i32 (second (intrinsic-integer-value v))))
       (and (seq? v) (= 'dialect-attr (first v)))
       (refuse (str "a module flag's value of another dialect (IntrinsicIntegerAttrInterface): #" (second v) "." (nth v 2)))
       :else (refuse "a module flag's value"))))
@@ -2387,21 +2433,26 @@
         [ret params var?] (let [ft (resolve-alias (attr f :function_type)) m (nth ft 3)] [(ltype (:returnType m)) (mapv ltype (:params m)) (boolean (:varArg m))])
         aa (resolve-alias (attr f :arg_attrs))
         ra (resolve-alias (attr f :res_attrs))
-        am (function-amendments f)]
-    ;; Function's constructor: a function named as an intrinsic, of its signature, starts with Intrinsic::getAttributes'
-    ;; attributes, which convertFunctionSignatures' then add to
-    (let [ia (when-let [ie (intr/lookup nm)]
-               (when (intr/signature-valid? (first ie) (list 'fn ret (if var? (conj params '&) params)))
-                 (intrinsic-attrs (second ie) ret params)))]
+        ;; Function's constructor: a function named as an intrinsic, of its signature, starts with Intrinsic::getAttributes'
+        ;; attributes, which convertFunctionSignatures' then add to
+        ia (when-let [ie (intr/lookup nm)]
+             (when (intr/signature-valid? (first ie) (list 'fn ret (if var? (conj params '&) params)))
+               (intrinsic-attrs (second ie) ret params)))
+        ;; the function's attributes before its dialect attributes' amendOperation (convertDialectAttributes comes last)
+        base (merge-attrs (:fn ia) (fn-attributes f (let [r (first (op-regions f))] (and r (> (count r) 1)))))
+        am (function-amendments f base)]
+    (do
       {:kind :function :name nm :ret ret :params params :varargs var?
        :linkage (linkage-of f) :cconv (if (contains? am :cconv) (:cconv am) (cconv-of (attr f :CConv)))
        :visibility (if (contains? am :visibility) (:visibility am) (visibility-of f))
        ;; an amendOperation's eraseFromParent (omp.declare_target's host function on the device), after its body's conversion
        :erase (boolean (:erase am))
        :unnamed-addr (unnamed-addr-of f) :dso-local (flag? f :dso_local)
-       :fn-attrs (ir/attr-sort (merge-attrs (merge-attrs (:fn ia) (fn-attributes f (let [r (first (op-regions f))] (and r (> (count r) 1)))))
-                                            (:fn-attrs am)))
-       :md (function-md f)
+       :fn-attrs (ir/attr-sort (:fn-attrs am))
+       ;; the function's own attachments, then the amendments' setMetadata (a kind's node replaced)
+       :md (reduce (fn [md [kind node]]
+                     (if (some #(= kind (first %)) md) (mapv #(if (= kind (first %)) [kind node] %) md) (conj md [kind node])))
+                   (function-md f) (:md am))
        :param-attrs (vec (for [i (range (count params))]
                            (ir/attr-sort (merge-attrs (nth (:params ia) i [])
                                                       (when (and aa (< i (count aa))) (concat (param-attrs (nth aa i)) (dialect-param-attrs (nth aa i))))))))

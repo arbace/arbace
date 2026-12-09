@@ -1392,6 +1392,36 @@
     (body-gen (cli-body-ip cli) (cli-indvar cli))
     cli))
 
+(declare redirect-to!)
+
+(defn create-iterator-loop!
+  "createIteratorLoop (OMPIRBuilder.cpp:12362-12410): the builder's block split at its point (before its terminator when the
+  point is its end) without a branch, the rest omp.it.cont; a loop skeleton omp_NAME before it, entered from the block (redirectTo);
+  the body's branch erased, `body-gen` called with the body's point and the induction variable, then the body ended by a branch
+  to the latch (or already by one) and the after block by a branch to omp.it.cont. The point at omp.it.cont's start."
+  [tc body-gen nm]
+  (let [fnrec l/*fn*
+        dl l/*cur-loc*
+        cur l/*insert*
+        _ (when (and (nil? l/*insert-before*) (cfg/terminator cur)) (set! l/*insert-before* (cfg/term-id cur)))
+        cont (cfg/split-bb! fnrec false "omp.it.cont")
+        cli (loop-skeleton! fnrec tc cont cont nm dl)
+        body (cli-body cli)
+        latch (:latch cli)]
+    (redirect-to! fnrec cur (cli-preheader cli) dl)
+    (cfg/erase! body (cfg/term-id body))
+    (cfg/with-guard (body-gen (cli-body-ip cli) (cli-indvar cli)))
+    (if-let [t (cfg/terminator body)]
+      (let [{:keys [head succs]} (cfg/inst-info t)]
+        (when-not (and (= 'br head) (= 1 (count succs)) (cfg/same? (first succs) latch))
+          (fail "iterator bodygen must terminate the canonical body with an unconditional branch to the loop latch")))
+      (binding [l/*insert* body l/*insert-before* nil l/*cur-loc* dl] (cfg/emit-br! latch true)))
+    (let [after (cli-after cli)]
+      (when-not (cfg/terminator after)
+        (binding [l/*insert* after l/*insert-before* nil l/*cur-loc* dl] (cfg/emit-br! cont true))))
+    (cfg/restore-ip! [cont (cfg/first-id cont)])
+    (cfg/ip)))
+
 (defn trip-count!
   "calculateCanonicalLoopTripCount at the builder: the number of iterations from start to stop by step (signed: the step's sign
   normalized; inclusive or not), named omp_NAME.tripcount."
@@ -2803,17 +2833,24 @@
    :args [{:k :expr :t 'ptr :op 'getelementptr :src t :args [(ir/c-null 'ptr) (ir/c-int 'i32 1)] :flags []}]})
 
 (defn create-malloc!
-  "IRBuilder::CreateMalloc(IntPtrTy, AllocTy, AllocSize, nullptr, nullptr, Name): tail call ptr @malloc(size), malloc's
-  declaration noalias."
-  [size nm]
-  (tail-call! "malloc" 'ptr [(:t size)] [size] nm [:noalias]))
+  "IRBuilder::CreateMalloc(IntPtrTy, AllocTy, AllocSize, ArraySize, nullptr, Name): tail call ptr @malloc(size), malloc's
+  declaration noalias; with an array size (cast to the size's type, unsigned) other than 1 the size is it when the allocation
+  size is 1, else their product %mallocsize (IRBuilder.cpp's CreateMalloc)."
+  ([size nm] (tail-call! "malloc" 'ptr [(:t size)] [size] nm [:noalias]))
+  ([size array-size nm]
+   (let [n (int-cast! array-size (:t size) false)
+         one? (fn [v] (and (= :int (:k v)) (= 1 (long (:n v)))))
+         size (cond (one? n) size
+                    (one? size) n
+                    :else (bin! 'mul n size "mallocsize" []))]
+     (create-malloc! size nm))))
 
 (defn create-free! "IRBuilder::CreateFree: tail call void @free(ptr)." [p]
   (tail-call! "free" 'void ['ptr] [p] nil []))
 
-(defn- dep-info-type [] (rt-type [:struct "struct.kmp_dep_info"]))
+(defn dep-info-type "OpenMPIRBuilder's DependInfo, struct.kmp_dep_info." [] (rt-type [:struct "struct.kmp_dep_info"]))
 
-(defn- emit-task-dependency!
+(defn emit-task-dependency!
   "emitTaskDependency: the entry's base address (ptrtoint), length (the store size of the value's type) and flags (the kind)."
   [entry {:keys [kind t v]}]
   (let [di (dep-info-type)
@@ -2838,6 +2875,14 @@
       (doseq [[i d] (map-indexed vector deps)]
         (emit-task-dependency! (gep2-64! at arr 0 i nil) d))
       arr)))
+
+(defn- task-dep-array!
+  "createTask's and emitTargetTask's dependences: DependenciesInfo's DepArray and NumDeps when given (`deps` a map, buildDependData's
+  iterated case), else emitTaskDependencies of its Deps and their count. [array count], or nil without dependences."
+  [deps]
+  (if (map? deps)
+    [(:dep-array deps) (:num-deps deps)]
+    (when-let [a (emit-task-dependencies! deps)] [a (ir/c-int 'i32 (count deps))])))
 
 (defn- if-then-else!
   "SplitBlockAndInsertIfThenElse(Cond, SplitBefore): the block split before the instruction (the tail unnamed), two unnamed
@@ -2901,8 +2946,7 @@
               g2 (igep '(struct ptr ptr i32 ptr ptr) g1 0 4)
               g3 (igep '(struct ptr ptr) g2 0 0)]
           (store! priority g3)))
-      (let [dep-arr (emit-task-dependencies! deps)
-            n-deps (ir/c-int 'i32 (count deps))]
+      (let [[dep-arr n-deps] (task-dep-array! deps)]
         (when (and if-cond (not merged-if0?))
           (cfg/split-bb! outer-fn true "if.end")
           (let [[then-ip else-ip] (if-then-else! outer-fn if-cond (cfg/ip))]
@@ -3591,11 +3635,14 @@
                                                     :init (ir/c-array st (map (fn [s r] (if r (ir/c-int 'i64 0) s)) sizes runtime))})]
                           (if-not (some true? runtime)
                             (do (cfg/restore-ip-and-debug-loc! code-ip) g)
-                            (let [buf (l/emit! {:t (ptr-of (alloca-as)) :name ".offload_sizes" :alloca {:t st :align 8}
-                                                :form (fn [_] (list 'alloca st :align 8))})]
+                            ;; the buffer aligned as the data layout's ABI i64 (getABIIntegerTypeAlignment(64)), the memcpy's size
+                            ;; of address space 0's index width (OMPIRBuilder.cpp:10578-10589)
+                            (let [al (ir/int-align 64 true)
+                                  buf (l/emit! {:t (ptr-of (alloca-as)) :name ".offload_sizes" :alloca {:t st :align al}
+                                                :form (fn [_] (list 'alloca st :align al))})]
                               (cfg/restore-ip-and-debug-loc! code-ip)
-                              (l/call-intrinsic! "memcpy" 'void [buf g (ir/c-int 'i64 (ir/alloc-size st)) (ir/c-int 'i1 0)]
-                                                 :arg-attrs [[(list :align (ir/pref-align 'ptr))] [(list :align 8)]])
+                              (l/call-intrinsic! "memcpy" 'void [buf g (ir/c-int (ir/index-type 'ptr) (ir/alloc-size st)) (ir/c-int 'i1 0)]
+                                                 :arg-attrs [[(list :align (ir/pref-align (ptr-of (alloca-as))))] [(list :align al)]])
                               (cfg/restore-ip-and-debug-loc! code-ip)
                               buf))))
             mt-name (platform-name ["offload_maptypes"])
@@ -3686,11 +3733,13 @@
       (emit-block! cb "omp_if.end" true)
       fnrec)))
 
+(declare emit-target-task!)
+
 (defn create-target-data!
   "createTargetData on the host: with a body (target_data) the begin call (__tgt_target_data_begin_mapper, the arrays from
   `gen-map-info`), the device pointers' slots filled, the body's Priv generation, the else arm's DupNoPriv one, the NoPriv
   one, then the end call (__tgt_target_data_end_mapper, the end map types); standalone (enter, exit, update) the runtime
-  function `mapper-fn` alone (nowait: refused, emitTargetTask). The `if` clause by emitIfClause. The point after it."
+  function `mapper-fn` alone, with nowait in a target task (emitTargetTask). The `if` clause by emitIfClause. The point after it."
   [{:keys [alloca-ip device-id if-cond info gen-map-info custom-mapper mapper-fn body-gen]}]
   (when (target-device?) (orefuse "createTargetData on the target device"))
   (let [;; the LocationDescription's debug location and function; its string and ident made when first needed (SrcLocInfo
@@ -3707,8 +3756,22 @@
                      (let [rt (emit-offloading-arrays-argument! info false)
                            a (args rt)]
                        (if-not body-gen
-                         (do (when (:has-nowait @info) (orefuse "a nowait target data construct (emitTargetTask)"))
-                             (runtime-call! mapper-fn a nil))
+                         ;; TaskBodyCB (OMPIRBuilder.cpp:8613-8633): the mapper call, with nowait its four null dependence
+                         ;; arguments and omp_offload.cont after it; with nowait inside a target task (emitTargetTask, no
+                         ;; dependences), else at once
+                         (let [nowait? (boolean (:has-nowait @info))
+                               task-body (fn [_ _ _]
+                                           ;; the control's broken rule :omp: the nowait mapper called without its four
+                                           ;; dependence arguments
+                                           (runtime-call! mapper-fn (cond-> a (and nowait? (not (ir/*broken* :omp)))
+                                                                      (into [(ir/c-int 'i32 0) (ir/c-null 'ptr)
+                                                                             (ir/c-int 'i32 0) (ir/c-null 'ptr)]))
+                                                          nil)
+                                           (when nowait? (emit-block! (l/new-block) "omp_offload.cont" true)))]
+                           (if nowait?
+                             (emit-target-task! {:task-body task-body :device-id device-id :rtloc (ident) :alloca-ip alloca-ip
+                                                 :deps [] :rt rt :nowait? true :n (:n @info)})
+                             (task-body nil nil nil)))
                          (do (runtime-call! "__tgt_target_data_begin_mapper" a nil)
                              (doseq [[_ [bp slot]] (:dev-ptr-info @info) :when (and slot (:alloca (:inst slot)))]
                                (store! (load! 'ptr bp nil) slot))
@@ -4448,8 +4511,7 @@
               (let [dst (struct-gep-ib! privates-t privs i nil)]
                 (l/call-intrinsic! "memcpy" 'void [dst v (ir/c-int 'i64 (quot (+ (long (ir/size-in-bits t)) 7) 8)) (ir/c-int 'i1 0)]
                                    :arg-attrs [[(list :align 1)] [(list :align 1)]])))))
-        (let [dep-arr (emit-task-dependencies! deps)
-              n-deps (ir/c-int 'i32 (count deps))]
+        (let [[dep-arr n-deps] (task-dep-array! deps)]
           (cond
             (not needs-target-task?)
             (do (when dep-arr
