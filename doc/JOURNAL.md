@@ -473,3 +473,64 @@ and ModuleFinder (`.tmp/night/g5-1206/report-build2.edn`). doc/go/JAVA-BASE.md, 
   plain java/lang tests at interp again on the new executable (the loaders of module_table.ae's modules changed).
 
 (This entry was written on `jb3-1207` against the journal before the reset; moved here unchanged at its merge into window-1210, 2026-12-09.)
+
+## 2026-12-07: JB4, java.lang.invoke's VarHandle and the rest of the package in the world (queue 620, VM)
+
+java.base's plan (doc/go/JAVA-BASE-SURVEY.md on the branch `jb0-1207`, 126ac68cb, §5.4 and §8), its JB4, with the user's
+decisions of 2026-12-07: JBS1-JBS9, JBS11 and JBS12 as recommended; JBS3 (a), "constant handles as today (§8.5), any other
+handle a jrt object whose typed methods the call site calls, fields made volatile when a constant string or the program's
+metadata names them"; JBS10, JB4 merged alone in a runtime merge window of its own. Branch `620-jb4-varhandle` off 0968371e5.
+J2G-SPEC §8.5, "As built: JB4", describes what was built; this entry records why and how.
+
+- **What was built.** `java.lang.invoke.VarHandle` joins the world as jrt's own Java (`overlay/jdk/java.base`, read natively
+  into `jdk/forms/`). The API is jdk26u's (https://github.com/openjdk/jdk26u at `baf63fb`,
+  `src/java.base/share/classes/java/lang/invoke/VarHandle.java`): the 31 access modes, `AccessMode`, `VarHandleDesc`, the
+  fences. The implementation is jrt's (`VarHandleImpl`: a field, a static field, an array's elements, a `byte[]` view, a
+  `ByteBuffer` view), not the JDK's VarForms and LambdaForms, over `jdk.internal.jrt.VarHandleMemory`'s natives
+  (`go/arbace/jrt/varhandle.ae`: Go's `sync/atomic` on the variable itself). Also built: `ConstantBootstraps`,
+  `MethodHandleProxies` (over `java.lang.reflect.Proxy`), `SwitchPoint`; `Lookup.findVarHandle`, `findStaticVarHandle`,
+  `unreflectVarHandle`; `MethodHandles.arrayElementVarHandle`, `byteArrayViewVarHandle`, `byteBufferViewVarHandle`,
+  `varHandleInvoker`, `varHandleExactInvoker`; `VarHandle.toMethodHandle`; and, optional in §5.4, VarHandle's six
+  combinators (`filterValue` and its kin), the loops, `tableSwitch` and `dropArgumentsToMatch`.
+- **The JDK 25 reference.** The VM has no JDK 26, so the semantics were taken from the VM's OpenJDK 25.0.5.1 by running
+  the test programs on it. Four findings changed the implementation. (1) A `byte[]` view supports plain `get` and `set`
+  alone (`isAccessModeSupported` false for the rest: JDK 23 and later no longer promise an array's element alignment).
+  (2) A heap `ByteBuffer` view reports every mode as supported but throws `IllegalStateException` for any non-plain access,
+  before the read-only and index checks. (3) A reference array's plain `set` checks the index (AIOOBE) before the store
+  (`ArrayStoreException`). (4) `collectCoordinates` accepts a void filter (its parameters inserted). JDK 25's messages were
+  matched too, for `insertCoordinates`' widening (Wrapper's "class X is not compatible with class Y") and
+  `dropArgumentsToMatch`'s void type (left to the match).
+- **j2g** (`arbace/j2g/{reach,code,vh}.ae`, `arbace/classes/analyze.ae`). An access mode called on a handle j2g does not
+  compile statically is now the interpreter's call, `VarHandles.accessR(vh, "mode", R.class, Class[], Object[])`
+  (`a/vh-runtime-access`, `r/vh-runtime?`), scanned by reach in the call's place and translated by code.ae. A JDK class's
+  static `VarHandle` fields keep §8.5's path (`r/jdk-vh-field?`): their stores stay dropped, so a program with no handle of
+  its own reaches none of the VarHandle machinery. A program's own constants are still compiled statically in the modes
+  §8.5 lists, and their static initializers now run for real, so other modes reach the same handle at run time. Fields a
+  program's own class names to a finder by constants get the volatile representation (`vh/runtime-fields`).
+  - Rejected: making every handle a run-time one. That would put the whole package in every program's reach (java.base's
+    own classes use about 40 VarHandle constants) and would replace §8.5's direct atomics with a call through method
+    handles.
+  - Rejected: interpreting the JDK's own handles too. Their static initializers' lookups are `nil` in the Go build (F15),
+    so running them would fail.
+- **Not built** (the report's proposals): `classData`/`classDataAt` (no hidden classes); `MemoryLayout.varHandle` (no
+  `java.lang.foreign`); `MethodHandleProxies`' default methods (jrt's `Proxy` has no `invokeDefault`).
+  `BootstrapCallInfo` and `ConstantGroup` are package-private in jdk26u, so they are not API.
+- **Proof on the VM** (no gate, by the brief). The JDK reference is OpenJDK 25.0.5.1 (`java`, `javac` of Alpine's
+  openjdk25), on which the four programs were compiled in a package of their own and run: VarHandleKinds 1,288 lines,
+  VarHandleViews 143, InvokeExtras 62, InvokeCombinators 137, every one exit 0. The Go build: one arm64
+  `bin/arbace-go --build` of the branch before the combinators and the analyzer's fix (heavy lock, `nice -n 10`,
+  `GOMAXPROCS=4`): built, wall 1 h 53 min, peak RSS 34.5 GB (goi's table step; j2g's two passes about 24 GB, 1,269 s
+  and 3,978 s; Go's two builds 533 s and 513 s). The interpreted level on its first-pass executable (`test/java/run.ae`,
+  the analyzer loaded from the checkout with `ARBACE_PATH_FIRST=1`): VarHandleKinds and VarHandleViews equal to JDK 25
+  byte for byte. InvokeExtras differed in three lines, `UnsupportedOperationException` where the JDK throws
+  `NoSuchFieldError`, which was not in the world: it was added. Without the analyzer's fix, VarHandleKinds and
+  VarHandleViews did not load (`isAccessModeSupported`'s boolean, `varType`'s `Class`). `bin/j2g-unit`: 399 passed,
+  2 failed both before and after the change: `cut iface` and `outside` need `J2G_UNIT_PLATFORM`, which the VM lacks.
+- **Not run on the VM**: the second build (the combinators, the loops, NoSuchFieldError, the analyzer's fix) and the
+  compiled level of the four programs, the only run of j2g's run-time handles (the shipped build's JDK classes call
+  none: none of its Go calls `VarHandles.accessR`). The permission system refused that heavy job, so both fall to
+  the host or a later VM slot: `bin/java-check --record-ref --only` the four programs, then `--levels
+  interp,compiled --only` them; `bin/jrt-convert update` and `verify` (the forms were read without javac); and
+  `bin/j2g-edge update` (the new classes of the world).
+
+(This entry was written on `620-jb4-varhandle` against the journal before the reset; moved here unchanged at its merge into window-1210, 2026-12-09.)

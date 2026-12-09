@@ -1161,6 +1161,22 @@ covers what.
   affiliates, under the GNU General Public License version 2 with the Classpath Exception (text below); the adapters in
   place of the hidden class and the rest of the file, and `test/jrt/scf-diff/`, are Arbace's own, under the Eclipse Public
   License 1.0.
+- java.lang.invoke's VarHandle and the rest of the package (JB4, doc/go/J2G-SPEC.md section 8.5, "As built: JB4"; recorded
+  by the rule of B7): `overlay/jdk/java.base/java/lang/invoke/VarHandle.java` holds jdk26u's text
+  (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.base/share/classes/java/lang/invoke/VarHandle.java`) of its API
+  (the access modes' declarations, `AccessMode` with its method names and access types, `VarHandleDesc`, the fences'
+  declarations); `ConstantBootstraps.java`, `SwitchPoint.java` and `MethodHandleProxies.java` jdk26u's text of the members,
+  checks and messages of the files of the same names; `MethodHandles.java` since JB4 also jdk26u's checks and messages of
+  `dropArgumentsToMatch`, `tableSwitch` and the loops (`loop`, `whileLoop`, `doWhileLoop`, `countedLoop`, `iteratedLoop` and
+  their checks), and `VarHandleImpl.java` those of the combinators (jdk26u's `java/lang/invoke/VarHandles.java`:
+  `filterValue`, `filterCoordinates`, `insertCoordinates`, `permuteCoordinates`, `collectCoordinates`, `dropCoordinates`,
+  `exceptionTypes`, `adaptForCheckedExceptions`) and `MethodHandles.permuteArgumentChecks`': Copyright (c) Oracle and/or its
+  affiliates, under the GNU General Public License version 2 with the Classpath Exception (text below); the handles'
+  implementation (`VarHandleImpl.java`'s kinds and `Indirect`, `VarHandle.java`'s `accessFrom` and invokers, the loops'
+  adapter), `jdk/internal/jrt/VarHandleMemory.java`, `jdk/internal/jrt/VarHandles.java`, `go/arbace/jrt/varhandle.ae`, j2g's
+  run-time handles (`arbace/j2g/{reach,code,vh}.ae`, `arbace/classes/analyze.ae`'s `vh-runtime-access`) and the test programs
+  `test/java/jls/{VarHandleKinds,VarHandleViews,InvokeExtras,InvokeCombinators}.java` are Arbace's own, under the Eclipse
+  Public License 1.0.
 - java.lang.reflect.Parameter and Runtime.Version.parse (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: JCS280 (a)",
   "As built: JCS304 (b), JCS293"; recorded by the rule of B7): the derived overlay `overlay/jdk/java.base/java/lang/reflect/Parameter.java`
   is jdk26u's file of the same path (https://github.com/openjdk/jdk26u at `baf63fb`, `src/java.base/share/classes/`) with the

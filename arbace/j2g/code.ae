@@ -11,6 +11,7 @@
             [arbace.j2g.model :as m]
             [arbace.j2g.names :as nm]
             [arbace.j2g.access :as acc]
+            [arbace.j2g.reach :as r]
             [arbace.j2g.vh :as vh]))
 
 ;; ---------------------------------------------------------------------------------------
@@ -594,29 +595,21 @@
   [node]
   (vh/op-handle (:handles (:vh m/*w*)) node))
 
-(defn- vh-supported?
-  "Can j2g translate access mode m of a handle of kind k on values of descriptor d?"
-  [k m d]
-  (case m
-    (:get :set :cas :cmpxchg :swap) (or (= k :field) (#{"I" "J"} d) (t/ref? d))
-    :add (#{"I" "J" "F" "D"} d)
-    (:or :and :xor) (if (= k :field) (#{"Z" "I" "J"} d) (#{"I" "J"} d))
-    false))
-
 (defn- vh-missing
   "For a VarHandle call or MethodHandles.lookup(): ::vh-ok when j2g translates it, else why
-  not; nil for any other node."
+  not; nil for any other node. Since JB4 (J2G-SPEC §8.5, \"As built: JB4\") an access mode on a
+  handle that is not a constant, or a program's constant in a mode §8.5 does not compile, is
+  VarHandles' call (r/vh-runtime?), and VarHandle's other methods are calls as any other; a JDK
+  class's constant in such a mode stays missing (its store is dropped)."
   [node]
   (cond
     (vh/fence? node) ::vh-ok
     (lookup-call? node) ::vh-ok
-    (and (= :invoke (:op node)) (= vh/varhandle (:owner node)))
+    (r/vh-runtime? node) ::vh-ok
+    (r/vh-access-call? node)
     (if-let [h (vh-op node)]
       (let [d (if (#{:array :view} (:kind h)) (t/elem-type (:desc h)) (:desc h))]
-        (if (if (= :view (:kind h))
-              ;; a byte[] view: its plain get and set (amendment SC1)
-              (#{"get" "set"} (:name node))
-              (vh-supported? (:kind h) (:mode h) d))
+        (if (r/vh-static? h (:name node))
           ::vh-ok
           (str "VarHandle." (:name node) " on " d " (J2G-SPEC §8.5)")))
       (str "VarHandle." (:name node) " on a handle that is not a constant of its class (J2G-SPEC §8.5)"))
@@ -1335,6 +1328,8 @@
       ;; *MethodHandles_Lookup, which an untyped (conv any nil) does not initialize; a conversion, zero being a
       ;; var binding's alone)
       (lookup-call? node) (v (list 'conv (gotype r) nil) r)
+      ;; JB4: an access mode on a run-time handle, jdk.internal.jrt.VarHandles' call (r/vh-runtime?)
+      (r/vh-runtime? node) (expr-op (a/vh-runtime-access node))
       (vh-op node) (vh-val node (vh-op node))
 
       ;; Object.finalize() itself: no class from the receiver's type up declares finalize (the analysis resolved it
@@ -1691,7 +1686,11 @@
         ;; a store into a field of an erased type (j2g/erase, proposed amendment B2): the field
         ;; does not exist in Go, and the value, being of an erased type, has no effects to keep
         (and (#{:set-static :set-field} (:op node))
-             (m/erased-desc? (:desc f))))))
+             (m/erased-desc? (:desc f)))
+        ;; JB4: a JDK class's store into a static VarHandle field (J2G-SPEC §8.5's constants: the lookup it
+        ;; finds them with is nil in the JDK's code; their access modes are compiled statically), which reach
+        ;; does not scan (r/jdk-vh-store?): dropped, as before VarHandle was in the world
+        (r/jdk-vh-store? node))))
 
 (defn- set-field! [node]
   (let [f (:field node)
@@ -1741,7 +1740,13 @@
                 (emit! (if (t/prim? et)
                          (list 'aset (list '.-A (:x a)) (index-x (:x i)) (:x val))
                          (list '.Store (:x a) (:x i) (:x val))))))
-        (:invoke :new :var-invoke) (let [x (expr-op node)] (emit! (:x x)))
+        (:invoke :new :var-invoke)
+        (let [;; JB4: a run-time handle's access as a statement, VarHandles' call without its result's cast
+              n (if (r/vh-runtime? node)
+                  (let [x (a/vh-runtime-access node)] (if (= :cast (:op x)) (:expr x) x))
+                  node)
+              x (expr-op n)]
+          (emit! (:x x)))
         :throw (let [x (expr-as (:expr node) "Ljava/lang/Throwable;")]
                  (emit! (list 'panic (list (jsym "Thrown") x))))
         :return (if (:val node)

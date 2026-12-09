@@ -12,7 +12,7 @@
                             Modifier)
         '(java.nio BufferUnderflowException ByteBuffer ByteOrder)
         '(java.nio.charset StandardCharsets)
-        '(java.util ArrayDeque Arrays HashSet List Objects)
+        '(java.util ArrayDeque ArrayList Arrays HashSet Iterator List Objects)
         '(sun.invoke.util VerifyAccess))
 
 (defclass ^:public MethodHandles
@@ -640,19 +640,67 @@
                                                                                                      ^{:tag (Class ?)} recv
                                                                                                      ^String name
                                                                                                      ^{:tag (Class ?)} type]
-      (throw
-        (UnsupportedOperationException. "jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)")))
+      (.varHandle this recv name type false))
 
     (method ^:public findStaticVarHandle :throws [NoSuchFieldException IllegalAccessException] ^VarHandle [this
                                                                                                            ^{:tag (Class ?)} decl
                                                                                                            ^String name
                                                                                                            ^{:tag (Class ?)} type]
-      (throw
-        (UnsupportedOperationException. "jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)")))
+      (.varHandle this decl name type true))
 
     (method ^:public unreflectVarHandle :throws [IllegalAccessException] ^VarHandle [this ^Field f]
-      (throw
-        (UnsupportedOperationException. "jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)")))
+      (.varHandle this (.getDeclaringClass f) f (Modifier/isStatic (.getModifiers f))))
+
+    (method ^:private varHandle :throws [NoSuchFieldException IllegalAccessException] ^VarHandle [this
+                                                                                                  ^{:tag (Class ?)} refc
+                                                                                                  ^String name
+                                                                                                  ^{:tag (Class ?)} type
+                                                                                                  ^boolean wantStatic]
+      (.checkSymbolicClass this refc)
+      (let [f (Lookup/resolveField refc
+                                   (cast String (Objects/requireNonNull name))
+                                   (cast Class (Objects/requireNonNull type)))]
+        (when (nil? f)
+          (throw (Lookup/noSuchField refc
+                                     name
+                                     type
+                                     (if wantStatic
+                                         MethodHandleNatives$Constants/REF_getStatic
+                                         MethodHandleNatives$Constants/REF_getField))))
+        (.varHandle this refc f wantStatic)))
+
+    (method ^:private varHandle :throws [IllegalAccessException] ^VarHandle [this
+                                                                             ^:mutable ^{:tag (Class ?)} refc
+                                                                             ^Field f
+                                                                             ^boolean wantStatic]
+      (let [^byte getKind (if wantStatic
+                              MethodHandleNatives$Constants/REF_getStatic
+                              MethodHandleNatives$Constants/REF_getField)
+            ^byte putKind (if wantStatic
+                              MethodHandleNatives$Constants/REF_putStatic
+                              MethodHandleNatives$Constants/REF_putField)
+            isStatic (Modifier/isStatic (.getModifiers f))]
+        (when-not (= isStatic wantStatic)
+          (throw (.accessException this
+                                   ^String (if isStatic
+                                               "expected a non-static field or method"
+                                               "expected a static field or method")
+                                   f
+                                   getKind)))
+        (.checkAccess this getKind refc f)
+        (let [isFinal (Modifier/isFinal (.getModifiers f))]
+          (when-not isFinal (.checkAccess this putKind refc f))
+          (if isStatic
+              (VarHandleImpl/staticField f isFinal)
+              (do
+                (when (.restrictProtectedReceiver this f)
+                  (when-not (.isAssignableFrom (.getDeclaringClass f) (.lookupClass this))
+                    (throw (.accessException this
+                                             "caller class must be a subclass below the method"
+                                             f
+                                             getKind)))
+                  (set! refc (.lookupClass this)))
+                (VarHandleImpl/field refc f isFinal))))))
 
     (method ^:public defineClass :throws [IllegalAccessException] ^{:tag (Class ?)} [this
                                                                                      ^byte/1 bytes]
@@ -930,11 +978,25 @@
         nil)))
 
   (method ^:public ^:static arrayElementVarHandle :throws [IllegalArgumentException] ^VarHandle [^{:tag (Class ?)} arrayClass]
-    (throw (UnsupportedOperationException. "jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)")))
+    (VarHandleImpl/array arrayClass))
 
   (method ^:public ^:static byteArrayViewVarHandle :throws [IllegalArgumentException] ^VarHandle [^{:tag (Class ?)} viewArrayClass
                                                                                                   ^ByteOrder byteOrder]
-    (throw (UnsupportedOperationException. "jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)")))
+    (Objects/requireNonNull byteOrder)
+    (VarHandleImpl/byteArrayView viewArrayClass byteOrder))
+
+  (method ^:public ^:static byteBufferViewVarHandle :throws [IllegalArgumentException] ^VarHandle [^{:tag (Class ?)} viewArrayClass
+                                                                                                   ^ByteOrder byteOrder]
+    (Objects/requireNonNull byteOrder)
+    (VarHandleImpl/byteBufferView viewArrayClass byteOrder))
+
+  (method ^:public ^:static varHandleInvoker ^MethodHandle [^VarHandle$AccessMode accessMode
+                                                            ^MethodType type]
+    (VarHandle/invoker accessMode type false))
+
+  (method ^:public ^:static varHandleExactInvoker ^MethodHandle [^VarHandle$AccessMode accessMode
+                                                                 ^MethodType type]
+    (VarHandle/invoker accessMode type true))
 
   (method ^:private ^:static misMatchedTypes ^RuntimeException [^String what t1 t2]
     (MethodHandleStatics/newIllegalArgumentException (java-str what " must match: " t1 " != " t2)))
@@ -1380,4 +1442,540 @@
                   (aset b 0 thrown)
                   (when (== cleanupArgIndex 2) (aset b 1 result))
                   (System/arraycopy a 0 b cleanupArgIndex k)
-                  (let [r (.invokeImpl c b)] (when (some? thrown) (throw thrown)) r))))))))))
+                  (let [r (.invokeImpl c b)] (when (some? thrown) (throw thrown)) r)))))))))
+
+  (method ^:public ^:static dropArgumentsToMatch ^MethodHandle [^MethodHandle target ^int skip
+                                                                ^{:tag (List (Class ?))} newTypes
+                                                                ^int pos]
+    (Objects/requireNonNull target)
+    (Objects/requireNonNull newTypes)
+    (MethodHandles/dropArgumentsToMatch target skip newTypes pos false))
+
+  (method ^:private ^:static dropArgumentsToMatch ^MethodHandle [^MethodHandle target ^int skip
+                                                                 ^:mutable ^{:tag (List (Class ?))} newTypes
+                                                                 ^int pos ^boolean nullCheck]
+    (let [^{:tag (List (Class ?))} nt (^:diamond ArrayList.)]
+      (for-each [o (.toArray newTypes)] (.add nt (cast Class (Objects/requireNonNull o))))
+      (set! newTypes (List/copyOf nt))
+      (let [^:mutable ^{:tag (List (Class ?))} oldTypes (.parameterList (.type target))
+            ^:mutable match (.size oldTypes)]
+        (when-not (== skip 0)
+          (when (or (< skip 0) (> skip match))
+            (throw (MethodHandleStatics/newIllegalArgumentException "illegal skip" skip target)))
+          (set! oldTypes (.subList oldTypes skip match))
+          (set! match (unchecked-subtract-int match skip)))
+        (let [^:mutable ^{:tag (List (Class ?))} addTypes newTypes
+              ^:mutable add (.size addTypes)]
+          (when-not (== pos 0)
+            (when (or (< pos 0) (> pos add))
+              (throw (MethodHandleStatics/newIllegalArgumentException "illegal pos" pos newTypes)))
+            (set! addTypes (.subList addTypes pos add))
+            (set! add (unchecked-subtract-int add pos)))
+          (when (or (> match add) (not (.equals oldTypes (.subList addTypes 0 match))))
+            (when nullCheck (return nil))
+            (throw (MethodHandleStatics/newIllegalArgumentException
+                     "argument lists do not match"
+                     oldTypes
+                     newTypes)))
+          (set! addTypes (.subList addTypes match add))
+          (set! add (unchecked-subtract-int add match))
+          (let [^:mutable adapter target]
+            (when (> add 0)
+              (set! adapter
+                    (MethodHandles/dropArguments adapter (unchecked-add-int skip match) addTypes)))
+            (when (> pos 0)
+              (set! adapter (MethodHandles/dropArguments adapter skip (.subList newTypes 0 pos))))
+            adapter)))))
+
+  (method ^:public ^:static tableSwitch ^MethodHandle [^MethodHandle fallback &
+                                                       ^:mutable ^MethodHandle/1 targets]
+    (Objects/requireNonNull fallback)
+    (Objects/requireNonNull targets)
+    (set! targets (.clone targets))
+    (when (== (alength targets) 0)
+      (throw (IllegalArgumentException. (java-str "Not enough cases: " (Arrays/toString targets)))))
+    (let [type (.type fallback)]
+      (when (or (not (>= (.parameterCount type) 1))
+                (not (identical? (.parameterType type 0) Integer/TYPE)))
+        (throw (IllegalArgumentException.
+                 (java-str "Case actions must have int as leading parameter: "
+                           (Arrays/toString targets)))))
+      (for-each [^MethodHandle mh targets]
+        (Objects/requireNonNull mh)
+        (when (and (not (identical? (.type mh) type)) (not (.equals (.type mh) type)))
+          (throw (IllegalArgumentException.
+                   (java-str "Case actions must have the same type: " (Arrays/toString targets))))))
+      (let [f (.asFixedArity fallback)
+            ts (new MethodHandle/1 (alength targets))]
+        (loop [^int i 0]
+          (when (< i (alength ts))
+            (aset ts i (.asFixedArity (aget targets i)))
+            (recur (unchecked-inc-int i))))
+        (MethodHandleImpl/adapter type
+                                  (lambda MethodHandleImpl$Body [^Object/1 a]
+                                    (let [^int sel (cast Integer (aget a 0))]
+                                      (.invokeImpl
+                                        (if (and (>= sel 0) (< sel (alength ts))) (aget ts sel) f)
+                                        a)))))))
+
+  (method ^:public ^:static loop ^MethodHandle [& ^MethodHandle/2 clauses]
+    (when (or (nil? clauses) (== (alength clauses) 0))
+      (throw (MethodHandleStatics/newIllegalArgumentException "null or no clauses passed")))
+    (for-each [^MethodHandle/1 c clauses]
+      (when (nil? c)
+        (throw (MethodHandleStatics/newIllegalArgumentException "null clauses are not allowed"))))
+    (for-each [^MethodHandle/1 c clauses]
+      (when (> (alength c) 4)
+        (throw
+          (MethodHandleStatics/newIllegalArgumentException
+            "All loop clauses must be represented as MethodHandle arrays with at most 4 elements."))))
+    (let [n (alength clauses)
+          ^{:tag (List MethodHandle)} init (^:diamond ArrayList.)
+          ^{:tag (List MethodHandle)} step (^:diamond ArrayList.)
+          ^{:tag (List MethodHandle)} pred (^:diamond ArrayList.)
+          ^{:tag (List MethodHandle)} fini (^:diamond ArrayList.)]
+      (for-each [^MethodHandle/1 c clauses]
+        (.add init ^MethodHandle (when-not (<= (alength c) 0) (aget c 0)))
+        (.add step ^MethodHandle (when-not (<= (alength c) 1) (aget c 1)))
+        (.add pred ^MethodHandle (when-not (<= (alength c) 2) (aget c 2)))
+        (.add fini ^MethodHandle (when-not (<= (alength c) 3) (aget c 3))))
+      (let [^{:tag (List (Class ?))} vtypes (^:diamond ArrayList.)]
+        (loop [^int i 0]
+          (when (< i n)
+            (let [in (cast MethodHandle (.get init i))
+                  st (cast MethodHandle (.get step i))]
+              (cond
+                (and (nil? in) (nil? st)) (do (.add vtypes Void/TYPE) (recur (unchecked-inc-int i)))
+                (and (some? in) (some? st))
+                  (do
+                    (when-not (identical? (.returnType (.type in)) (.returnType (.type st)))
+                      (throw (MethodHandles/misMatchedTypes
+                               (java-str "clause " i ": init and step return types")
+                               (.returnType (.type in))
+                               (.returnType (.type st)))))
+                    (.add vtypes (.returnType (.type in)))
+                    (recur (unchecked-inc-int i)))
+                :else
+                  (do
+                    (.add vtypes
+                          ^Class (if (nil? in) (.returnType (.type st)) (.returnType (.type in))))
+                    (recur (unchecked-inc-int i)))))))
+        (let [^{:tag (List (Class ?))} prefix (^:diamond ArrayList.)]
+          (for-each [^{:tag (Class ?)} t vtypes]
+            (when-not (identical? t Void/TYPE) (.add prefix t)))
+          (let [^{:tag (List MethodHandle)} spf (^:diamond ArrayList. step)]
+            (.addAll spf pred)
+            (.addAll spf fini)
+            (let [^{:tag (List (Class ?))} l1 (MethodHandles/longestParameterList
+                                                spf
+                                                (.size prefix))
+                  ^{:tag (List (Class ?))} l2 (MethodHandles/longestParameterList init 0)
+                  ^{:tag (List (Class ?))} suffix (if (>= (.size l1) (.size l2)) l1 l2)]
+              (for-each [^MethodHandle in init]
+                (when (and (some? in) (not (.effectivelyIdenticalParameters (.type in) 0 suffix)))
+                  (throw (MethodHandleStatics/newIllegalArgumentException
+                           (java-str "found non-effectively identical init parameter type lists: "
+                                     init
+                                     " (common suffix: "
+                                     suffix
+                                     ")")))))
+              (let [^:mutable ^{:tag (Class ?)} rtype Void/TYPE]
+                (for-each [^MethodHandle f fini]
+                  (when (some? f) (set! rtype (.returnType (.type f))) (break)))
+                (for-each [^MethodHandle f fini]
+                  (when (and (some? f) (not (identical? (.returnType (.type f)) rtype)))
+                    (throw (MethodHandleStatics/newIllegalArgumentException
+                             (java-str "found non-identical finalizer return types: "
+                                       fini
+                                       " (return type: "
+                                       rtype
+                                       ")")))))
+                (let [^:mutable anyPred false]
+                  (for-each [^MethodHandle p pred]
+                    (set! anyPred (let [a-1 anyPred b-2 (some? p)] (or a-1 b-2))))
+                  (when-not anyPred
+                    (throw (MethodHandleStatics/newIllegalArgumentException
+                             "no predicate found"
+                             pred)))
+                  (for-each [^MethodHandle p pred]
+                    (when (and (some? p) (not (identical? (.returnType (.type p)) Boolean/TYPE)))
+                      (throw (MethodHandleStatics/newIllegalArgumentException
+                               "predicates must have boolean return type"
+                               pred))))
+                  (let [^{:tag (List (Class ?))} common (^:diamond ArrayList. prefix)]
+                    (.addAll common suffix)
+                    (for-each [^MethodHandle h spf]
+                      (when (and (some? h)
+                                 (not (.effectivelyIdenticalParameters (.type h) 0 common)))
+                        (throw (MethodHandleStatics/newIllegalArgumentException
+                                 (java-str
+                                   "found non-effectively identical parameter type lists:\nstep: "
+                                   step
+                                   "\npred: "
+                                   pred
+                                   "\nfini: "
+                                   fini
+                                   " (common parameter sequence: "
+                                   common
+                                   ")")))))
+                    (let [in (MethodHandles/fixed init)
+                          st (MethodHandles/fixed step)
+                          pr (MethodHandles/fixed pred)
+                          fi (MethodHandles/fixed fini)
+                          slot (new int/1 n)]
+                      (let [^:mutable ^int i 0
+                            ^:mutable ^int k 0]
+                        (while (< i n)
+                          (aset slot
+                                i
+                                (if (identical? (.get vtypes i) Void/TYPE)
+                                    -1
+                                    (let [old-3 k] (set! k (unchecked-inc-int k)) old-3)))
+                          (set! i (unchecked-inc-int i))))
+                      (let [nv (.size prefix)
+                            ^{:tag (array (Class ?))} vt (cast
+                                                           Class/1
+                                                           (.toArray vtypes (new Class/1 0)))
+                            ^{:tag (Class ?)} rt rtype]
+                        (MethodHandleImpl/adapter
+                          (MethodType/methodType rtype suffix)
+                          (lambda MethodHandleImpl$Body [^Object/1 a]
+                            (let [va (new Object/1 (unchecked-add-int nv (alength a)))]
+                              (System/arraycopy a 0 va nv (alength a))
+                              (loop [^int i 0]
+                                (when (< i n)
+                                  (let [v (if (nil? (aget in i))
+                                              (MethodHandleImpl/zero (aget vt i))
+                                              (.invokeImpl
+                                                (aget in i)
+                                                (MethodHandles/prefix
+                                                  a
+                                                  (.parameterCount (.type (aget in i))))))]
+                                    (if (>= (aget slot i) 0)
+                                        (do (aset va (aget slot i) v) (recur (unchecked-inc-int i)))
+                                        (recur (unchecked-inc-int i))))))
+                              (while true
+                                (loop [^int i 0]
+                                  (when (< i n)
+                                    (when (some? (aget st i))
+                                      (let [v (.invokeImpl
+                                                (aget st i)
+                                                (MethodHandles/prefix
+                                                  va
+                                                  (.parameterCount (.type (aget st i)))))]
+                                        (when (>= (aget slot i) 0) (aset va (aget slot i) v))))
+                                    (if (and (some? (aget pr i))
+                                             (not
+                                               (.booleanValue
+                                                 (cast
+                                                   Boolean
+                                                   (.invokeImpl
+                                                     (aget pr i)
+                                                     (MethodHandles/prefix
+                                                       va
+                                                       (.parameterCount (.type (aget pr i)))))))))
+                                        (do
+                                          (when (some? (aget fi i))
+                                            (return
+                                              (.invokeImpl
+                                                (aget fi i)
+                                                (MethodHandles/prefix
+                                                  va
+                                                  (.parameterCount (.type (aget fi i)))))))
+                                          (return (MethodHandleImpl/zero rt)))
+                                        (recur (unchecked-inc-int i))))))))))))))))))))
+
+  (method ^:private ^:static longestParameterList ^{:tag (List (Class ?))} [^{:tag (List MethodHandle)} hs
+                                                                            ^int skip]
+    (let [^:mutable ^{:tag (List (Class ?))} best nil]
+      (for-each [^MethodHandle h hs]
+        (when-not (or (nil? h) (<= (.parameterCount (.type h)) skip))
+          (let [^{:tag (List (Class ?))} l (.parameterList (.type h))]
+            (when (or (nil? best) (> (.size l) (.size best))) (set! best l)))))
+      (if (nil? best) (List/of) (.subList best skip (.size best)))))
+
+  (method ^:private ^:static fixed ^MethodHandle/1 [^{:tag (List MethodHandle)} hs]
+    (let [r (new MethodHandle/1 (.size hs))]
+      (loop [^int i 0]
+        (when (< i (alength r))
+          (aset r i (when (some? (.get hs i)) (.asFixedArity (cast MethodHandle (.get hs i)))))
+          (recur (unchecked-inc-int i))))
+      r))
+
+  (method ^:private ^:static identityOrVoid ^MethodHandle [^{:tag (Class ?)} t]
+    (if (identical? t Void/TYPE) (MethodHandles/zero t) (MethodHandles/identity t)))
+
+  (method ^:public ^:static whileLoop ^MethodHandle [^MethodHandle init ^MethodHandle pred
+                                                     ^MethodHandle body]
+    (MethodHandles/whileLoopChecks init pred body)
+    (let [fini (MethodHandles/identityOrVoid (.returnType (.type body)))
+          checkExit (new MethodHandle/1 [nil nil pred fini])
+          varBody (new MethodHandle/1 [init body])]
+      (MethodHandles/loop checkExit varBody)))
+
+  (method ^:public ^:static doWhileLoop ^MethodHandle [^MethodHandle init ^MethodHandle body
+                                                       ^MethodHandle pred]
+    (MethodHandles/whileLoopChecks init pred body)
+    (let [fini (MethodHandles/identityOrVoid (.returnType (.type body)))
+          clause (new MethodHandle/1 [init body pred fini])]
+      (MethodHandles/loop clause)))
+
+  (method ^:private ^:static whileLoopChecks ^void [^MethodHandle init ^MethodHandle pred
+                                                    ^MethodHandle body]
+    (Objects/requireNonNull pred)
+    (Objects/requireNonNull body)
+    (let [bodyType (.type body)
+          ^{:tag (Class ?)} returnType (.returnType bodyType)
+          ^{:tag (List (Class ?))} innerList (.parameterList bodyType)
+          ^:mutable ^{:tag (List (Class ?))} outerList innerList]
+      (when-not (identical? returnType Void/TYPE)
+        (if (or (.isEmpty innerList) (not (identical? (.get innerList 0) returnType)))
+            (throw (MethodHandles/misMatchedTypes
+                     "body function"
+                     bodyType
+                     (.insertParameterTypes bodyType 0 (new Class/1 [returnType]))))
+            (set! outerList (.subList innerList 1 (.size innerList)))))
+      (let [predType (.type pred)]
+        (when (or (not (identical? (.returnType predType) Boolean/TYPE))
+                  (not (.effectivelyIdenticalParameters predType 0 innerList)))
+          (throw (MethodHandles/misMatchedTypes "loop predicate"
+                                                predType
+                                                (MethodType/methodType Boolean/TYPE innerList))))
+        (when (some? init)
+          (let [initType (.type init)]
+            (when (or (not (identical? (.returnType initType) returnType))
+                      (not (.effectivelyIdenticalParameters initType 0 outerList)))
+              (throw (MethodHandles/misMatchedTypes
+                       "loop initializer"
+                       initType
+                       (MethodType/methodType returnType outerList)))))))))
+
+  (method ^:public ^:static countedLoop ^MethodHandle [^MethodHandle iterations ^MethodHandle init
+                                                       ^MethodHandle body]
+    (MethodHandles/countedLoop (MethodHandles/empty (.type iterations)) iterations init body))
+
+  (method ^:public ^:static countedLoop ^MethodHandle [^MethodHandle start ^MethodHandle end
+                                                       ^MethodHandle init
+                                                       ^:mutable ^MethodHandle body]
+    (MethodHandles/countedLoopChecks start end init body)
+    (let [^{:tag (Class ?)} counterType (.returnType (.type start))
+          ^{:tag (Class ?)} returnType (.returnType (.type body))
+          ^:mutable incr (MethodHandleImpl/adapter
+                           (MethodType/methodType
+                             Integer/TYPE
+                             Integer/TYPE
+                             (new Class/1 [Integer/TYPE]))
+                           (lambda MethodHandleImpl$Body [^Object/1 a]
+                             (unchecked-add-int (cast Integer (aget a 1)) 1)))
+          ^:mutable pred (MethodHandleImpl/adapter
+                           (MethodType/methodType
+                             Boolean/TYPE
+                             Integer/TYPE
+                             (new Class/1 [Integer/TYPE]))
+                           (lambda MethodHandleImpl$Body [^Object/1 a]
+                             (< (cast Integer (aget a 1)) (cast Integer (aget a 0)))))
+          ^:mutable ^MethodHandle retv nil]
+      (when-not (identical? returnType Void/TYPE)
+        (set! incr (MethodHandles/dropArguments incr 1 (new Class/1 [returnType])))
+        (set! pred (MethodHandles/dropArguments pred 1 (new Class/1 [returnType])))
+        (set! retv
+              (MethodHandles/dropArguments (MethodHandles/identity returnType)
+                                           0
+                                           (new Class/1 [counterType]))))
+      (set! body (MethodHandles/dropArguments body 0 (new Class/1 [counterType])))
+      (let [loopLimit (new MethodHandle/1 [end nil pred retv])
+            bodyClause (new MethodHandle/1 [init body])
+            indexVar (new MethodHandle/1 [start incr])]
+        (MethodHandles/loop loopLimit bodyClause indexVar))))
+
+  (method ^:private ^:static countedLoopChecks ^void [^MethodHandle start ^MethodHandle end
+                                                      ^MethodHandle init ^MethodHandle body]
+    (Objects/requireNonNull start)
+    (Objects/requireNonNull end)
+    (Objects/requireNonNull body)
+    (let [^{:tag (Class ?)} counterType (.returnType (.type start))]
+      (if (not (identical? counterType Integer/TYPE))
+          (throw (MethodHandles/misMatchedTypes "start function"
+                                                (.type start)
+                                                (.changeReturnType (.type start) Integer/TYPE)))
+          (when-not (identical? (.returnType (.type end)) counterType)
+            (throw (MethodHandles/misMatchedTypes
+                     "end function"
+                     (.type end)
+                     (.changeReturnType (.type end) counterType)))))
+      (let [bodyType (.type body)
+            ^{:tag (Class ?)} returnType (.returnType bodyType)
+            ^{:tag (List (Class ?))} innerList (.parameterList bodyType)
+            ^int vsize (if (identical? returnType Void/TYPE) 0 1)]
+        (cond
+          (and (not (== vsize 0))
+               (or (.isEmpty innerList) (not (identical? (.get innerList 0) returnType))))
+            (throw (MethodHandles/misMatchedTypes
+                     "body function"
+                     bodyType
+                     (.insertParameterTypes bodyType 0 (new Class/1 [returnType]))))
+          (or (<= (.size innerList) vsize) (not (identical? (.get innerList vsize) counterType)))
+            (throw (MethodHandles/misMatchedTypes
+                     "body function"
+                     bodyType
+                     (.insertParameterTypes bodyType vsize (new Class/1 [counterType])))))
+        (let [^:mutable ^{:tag (List (Class ?))} outerList (.subList
+                                                             innerList
+                                                             (unchecked-add-int vsize 1)
+                                                             (.size innerList))]
+          (when (.isEmpty outerList) (set! outerList (.parameterList (.type end))))
+          (let [expected (MethodType/methodType counterType outerList)]
+            (when-not (.effectivelyIdenticalParameters (.type start) 0 outerList)
+              (throw (MethodHandles/misMatchedTypes "start parameter types" (.type start) expected)))
+            (when (and (not (identical? (.type end) (.type start)))
+                       (not (.effectivelyIdenticalParameters (.type end) 0 outerList)))
+              (throw (MethodHandles/misMatchedTypes "end parameter types" (.type end) expected)))
+            (when (some? init)
+              (let [initType (.type init)]
+                (when (or (not (identical? (.returnType initType) returnType))
+                          (not (.effectivelyIdenticalParameters initType 0 outerList)))
+                  (throw (MethodHandles/misMatchedTypes
+                           "loop initializer"
+                           initType
+                           (MethodType/methodType returnType outerList)))))))))))
+
+  (method ^:public ^:static iteratedLoop ^MethodHandle [^MethodHandle iterator ^MethodHandle init
+                                                        ^MethodHandle body]
+    (let [^{:tag (Class ?)} iterableType (MethodHandles/iteratedLoopChecks iterator init body)
+          ^{:tag (Class ?)} returnType (.returnType (.type body))
+          hasNext (MethodHandleImpl/adapter (MethodType/methodType Boolean/TYPE Iterator)
+                                            (lambda MethodHandleImpl$Body [^Object/1 a]
+                                              (.hasNext (cast Iterator (aget a 0)))))
+          nextRaw (MethodHandleImpl/adapter (MethodType/methodType Object Iterator)
+                                            (lambda MethodHandleImpl$Body [^Object/1 a]
+                                              (.next (cast Iterator (aget a 0)))))
+          ^:mutable ^MethodHandle startIter nil
+          ^:mutable ^MethodHandle nextVal nil
+          ^:mutable ^MethodType iteratorType nil]
+      (if (nil? iterator)
+          (do
+            (set! startIter
+                  (MethodHandleImpl/adapter (MethodType/methodType Iterator Iterable)
+                                            (lambda MethodHandleImpl$Body [^Object/1 a]
+                                              (.iterator (cast Iterable (aget a 0))))))
+            (set! iteratorType (.changeParameterType (.type startIter) 0 iterableType)))
+          (do
+            (set! iteratorType (.changeReturnType (.type iterator) Iterator))
+            (set! startIter iterator)))
+      (let [^{:tag (Class ?)} ttype (.parameterType
+                                      (.type body)
+                                      (if (identical? returnType Void/TYPE) 0 1))
+            nextValType (.changeReturnType (.type nextRaw) ttype)]
+        (try
+          (set! startIter (.asType startIter iteratorType))
+          (set! nextVal (.asType nextRaw nextValType))
+          (catch WrongMethodTypeException ex (throw (IllegalArgumentException. ex))))
+        (let [^:mutable ^MethodHandle retv nil
+              ^:mutable step body]
+          (when-not (identical? returnType Void/TYPE)
+            (set! retv
+                  (MethodHandles/dropArguments (MethodHandles/identity returnType)
+                                               0
+                                               (new Class/1 [Iterator])))
+            (let [bt (.type body)
+                  st (.changeParameterType (.changeParameterType bt 0 (.parameterType bt 1))
+                                           1
+                                           (.parameterType bt 0))
+                  order (new int/1 (.parameterCount bt))]
+              (loop [^int i 0]
+                (when (< i (alength order)) (aset order i i) (recur (unchecked-inc-int i))))
+              (aset order 0 1)
+              (aset order 1 0)
+              (set! step (MethodHandles/permuteArguments body st order))))
+          (let [iterVar (new MethodHandle/1 [startIter nil hasNext retv])
+                bodyClause (new MethodHandle/1
+                                [init (MethodHandles/filterArguments step 0 nextVal)])]
+            (MethodHandles/loop iterVar bodyClause))))))
+
+  (method ^:private ^:static iteratedLoopChecks ^{:tag (Class ?)} [^MethodHandle iterator
+                                                                   ^MethodHandle init
+                                                                   ^MethodHandle body]
+    (Objects/requireNonNull body)
+    (let [bodyType (.type body)
+          ^{:tag (Class ?)} returnType (.returnType bodyType)
+          ^{:tag (List (Class ?))} internalParamList (.parameterList bodyType)
+          ^int vsize (if (identical? returnType Void/TYPE) 0 1)]
+      (cond
+        (and (not (== vsize 0))
+             (or (.isEmpty internalParamList)
+                 (not (identical? (.get internalParamList 0) returnType))))
+          (throw (MethodHandles/misMatchedTypes "body function"
+                                                bodyType
+                                                (.insertParameterTypes
+                                                  bodyType
+                                                  0
+                                                  (new Class/1 [returnType]))))
+        (<= (.size internalParamList) vsize)
+          (throw (MethodHandles/misMatchedTypes "body function"
+                                                bodyType
+                                                (.insertParameterTypes
+                                                  bodyType
+                                                  vsize
+                                                  (new Class/1 [Object])))))
+      (let [^:mutable ^{:tag (List (Class ?))} externalParamList (.subList
+                                                                   internalParamList
+                                                                   (unchecked-add-int vsize 1)
+                                                                   (.size internalParamList))
+            ^:mutable ^{:tag (Class ?)} iterableType nil]
+        (cond
+          (some? iterator)
+            (do
+              (when (.isEmpty externalParamList)
+                (set! externalParamList (.parameterList (.type iterator))))
+              (let [itype (.type iterator)]
+                (when-not (.isAssignableFrom Iterator (.returnType itype))
+                  (throw (MethodHandleStatics/newIllegalArgumentException
+                           "iteratedLoop first argument must have Iterator return type")))
+                (when-not (.effectivelyIdenticalParameters itype 0 externalParamList)
+                  (throw (MethodHandles/misMatchedTypes
+                           "iterator parameters"
+                           itype
+                           (MethodType/methodType (.returnType itype) externalParamList))))))
+          (.isEmpty externalParamList)
+            (do (set! externalParamList (List/of Iterable)) (set! iterableType Iterable))
+          :else
+            (do
+              (set! iterableType (cast Class (.get externalParamList 0)))
+              (when-not (.isAssignableFrom Iterable iterableType)
+                (throw (MethodHandleStatics/newIllegalArgumentException
+                         (java-str "inferred first loop argument must inherit from Iterable: "
+                                   iterableType))))))
+        (when (some? init)
+          (let [initType (.type init)]
+            (when (or (not (identical? (.returnType initType) returnType))
+                      (not (.effectivelyIdenticalParameters initType 0 externalParamList)))
+              (throw (MethodHandles/misMatchedTypes
+                       "loop initializer"
+                       initType
+                       (MethodType/methodType returnType externalParamList))))))
+        iterableType)))
+
+  (method ^:public ^:static filterValue ^VarHandle [^VarHandle target ^MethodHandle filterToTarget
+                                                    ^MethodHandle filterFromTarget]
+    (VarHandleImpl/filterValue target filterToTarget filterFromTarget))
+
+  (method ^:public ^:static filterCoordinates ^VarHandle [^VarHandle target ^int pos &
+                                                          ^MethodHandle/1 filters]
+    (VarHandleImpl/filterCoordinates target pos filters))
+
+  (method ^:public ^:static insertCoordinates ^VarHandle [^VarHandle target ^int pos &
+                                                          ^Object/1 values]
+    (VarHandleImpl/insertCoordinates target pos values))
+
+  (method ^:public ^:static permuteCoordinates ^VarHandle [^VarHandle target
+                                                           ^{:tag (List (Class ?))} newCoordinates &
+                                                           ^int/1 reorder]
+    (VarHandleImpl/permuteCoordinates target newCoordinates reorder))
+
+  (method ^:public ^:static collectCoordinates ^VarHandle [^VarHandle target ^int pos
+                                                           ^MethodHandle filter]
+    (VarHandleImpl/collectCoordinates target pos filter))
+
+  (method ^:public ^:static dropCoordinates ^VarHandle [^VarHandle target ^int pos &
+                                                        ^{:tag (array (Class ?))} valueTypes]
+    (VarHandleImpl/dropCoordinates target pos valueTypes)))

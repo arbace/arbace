@@ -13,10 +13,12 @@
  * MethodHandleImpl's adapters. The caller-sensitive lookup() is resolved where it is called: the Java forms'
  * analyzer writes MethodHandles.lookup() as jdk.internal.jrt.Invokers.lookup(C.class), whose access is
  * registered below; lookup() itself, reached only by reflection, answers the public lookup.
- * Not in the Go build: VarHandles (j2g compiles their constant handles statically, J2G-SPEC section 8.5, and
- * VarHandle stays outside the world: findVarHandle and its kin throw UnsupportedOperationException), class
- * definition by defineHiddenClass, classData, the loops and tableSwitch (defineClass defines through arbace.lang.Bytecode since
- * java-bytecode-1122: doc/classes/BYTECODE-SURVEY.md).
+ * VarHandles (JB4, J2G-SPEC section 8.5, "As built: JB4"): findVarHandle, findStaticVarHandle, unreflectVarHandle,
+ * arrayElementVarHandle, byteArrayViewVarHandle, byteBufferViewVarHandle, the invokers and VarHandle's combinators
+ * (filterValue and its kin) make jrt's handles (VarHandleImpl); j2g still compiles a class's constant handles statically.
+ * The loops, tableSwitch and dropArgumentsToMatch (JB4) are jdk26u's checks over one adapter each.
+ * Not in the Go build: class definition by defineHiddenClass, classData (defineClass defines through arbace.lang.Bytecode
+ * since java-bytecode-1122: doc/classes/BYTECODE-SURVEY.md).
  * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package java.lang.invoke;
@@ -29,11 +31,14 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.ByteOrder;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 
+import jdk.internal.jrt.Invokers;
 import sun.invoke.util.VerifyAccess;
 
 import static java.lang.invoke.MethodHandleImpl.adapter;
@@ -47,7 +52,7 @@ public class MethodHandles {
     private MethodHandles() { }  // do not instantiate
 
     static {
-        jdk.internal.jrt.Invokers.setAccess(new jdk.internal.jrt.Invokers.Access() {
+        Invokers.setAccess(new Invokers.Access() {
             @Override
             public Lookup lookup(Class<?> caller) {
                 return new Lookup(caller);
@@ -606,19 +611,53 @@ public class MethodHandles {
             return fieldHandle(refc, name, type, REF_putStatic);
         }
 
-        /** Not in the Go build: VarHandle (J2G-SPEC section 8.5 compiles constant handles statically). */
+        /** Produces a VarHandle giving access to a non-static field name of type type declared in a class of type recv. */
         public VarHandle findVarHandle(Class<?> recv, String name, Class<?> type) throws NoSuchFieldException, IllegalAccessException {
-            throw new UnsupportedOperationException("jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)");
+            return varHandle(recv, name, type, false);
         }
 
-        /** Not in the Go build: VarHandle. */
+        /** Produces a VarHandle giving access to a static field name of type type declared in a class of type decl. */
         public VarHandle findStaticVarHandle(Class<?> decl, String name, Class<?> type) throws NoSuchFieldException, IllegalAccessException {
-            throw new UnsupportedOperationException("jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)");
+            return varHandle(decl, name, type, true);
         }
 
-        /** Not in the Go build: VarHandle. */
+        /**
+         * Produces a VarHandle giving access to a reflected field f. Access checking is performed immediately on behalf of
+         * the lookup class, regardless of the value of the field's accessible flag (jdk26u's).
+         */
         public VarHandle unreflectVarHandle(Field f) throws IllegalAccessException {
-            throw new UnsupportedOperationException("jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)");
+            return varHandle(f.getDeclaringClass(), f, Modifier.isStatic(f.getModifiers()));
+        }
+
+        /** JB4: the field resolved as findGetter resolves it, then varHandle below. */
+        private VarHandle varHandle(Class<?> refc, String name, Class<?> type, boolean wantStatic)
+                throws NoSuchFieldException, IllegalAccessException {
+            checkSymbolicClass(refc);
+            Field f = resolveField(refc, Objects.requireNonNull(name), Objects.requireNonNull(type));
+            if (f == null) throw noSuchField(refc, name, type, wantStatic ? REF_getStatic : REF_getField);
+            return varHandle(refc, f, wantStatic);
+        }
+
+        /**
+         * JB4 (jdk26u's getFieldVarHandleCommon): the getter's access checked, the setter's too unless the field is final
+         * (a handle of a final field is read-only), a protected field's receiver narrowed to the lookup class.
+         */
+        private VarHandle varHandle(Class<?> refc, Field f, boolean wantStatic) throws IllegalAccessException {
+            byte getKind = wantStatic ? REF_getStatic : REF_getField;
+            byte putKind = wantStatic ? REF_putStatic : REF_putField;
+            boolean isStatic = Modifier.isStatic(f.getModifiers());
+            if (isStatic != wantStatic)
+                throw accessException(isStatic ? "expected a non-static field or method" : "expected a static field or method", f, getKind);
+            checkAccess(getKind, refc, f);
+            boolean isFinal = Modifier.isFinal(f.getModifiers());
+            if (!isFinal) checkAccess(putKind, refc, f);
+            if (isStatic) return VarHandleImpl.staticField(f, isFinal);
+            if (restrictProtectedReceiver(f)) {
+                if (!f.getDeclaringClass().isAssignableFrom(lookupClass()))
+                    throw accessException("caller class must be a subclass below the method", f, getKind);
+                refc = lookupClass();
+            }
+            return VarHandleImpl.field(refc, f, isFinal);
         }
 
         /**
@@ -857,14 +896,31 @@ public class MethodHandles {
                        a -> { Array.set(Objects.requireNonNull(a[0]), (Integer) a[1], a[2]); return null; });
     }
 
-    /** Not in the Go build: VarHandle. */
+    /** Produces a VarHandle giving access to elements of an array of type arrayClass: coordinates (T[], int). */
     public static VarHandle arrayElementVarHandle(Class<?> arrayClass) throws IllegalArgumentException {
-        throw new UnsupportedOperationException("jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)");
+        return VarHandleImpl.array(arrayClass);
     }
 
-    /** Not in the Go build: VarHandle. */
+    /** Produces a VarHandle giving access to elements of a byte[] array viewed as if it were a different primitive array type. */
     public static VarHandle byteArrayViewVarHandle(Class<?> viewArrayClass, ByteOrder byteOrder) throws IllegalArgumentException {
-        throw new UnsupportedOperationException("jrt: VarHandle is not in the Go build (J2G-SPEC 8.5)");
+        Objects.requireNonNull(byteOrder);
+        return VarHandleImpl.byteArrayView(viewArrayClass, byteOrder);
+    }
+
+    /** Produces a VarHandle giving access to elements of a ByteBuffer viewed as if it were an array of elements of a different primitive component type. */
+    public static VarHandle byteBufferViewVarHandle(Class<?> viewArrayClass, ByteOrder byteOrder) throws IllegalArgumentException {
+        Objects.requireNonNull(byteOrder);
+        return VarHandleImpl.byteBufferView(viewArrayClass, byteOrder);
+    }
+
+    /** Produces a special invoker method handle which can be used to invoke an access mode method on any VarHandle whose associated access mode type is compatible with the given type: (VarHandle, type's parameters)R. */
+    public static MethodHandle varHandleInvoker(VarHandle.AccessMode accessMode, MethodType type) {
+        return VarHandle.invoker(accessMode, type, false);
+    }
+
+    /** Produces a special invoker method handle which can be used to invoke a signature-polymorphic access mode method on any VarHandle whose associated access mode type matches the given type exactly. */
+    public static MethodHandle varHandleExactInvoker(VarHandle.AccessMode accessMode, MethodType type) {
+        return VarHandle.invoker(accessMode, type, true);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1227,5 +1283,434 @@ public class MethodHandles {
             if (thrown != null) throw thrown;
             return r;
         });
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // JB4: the loops, tableSwitch and dropArgumentsToMatch (their checks, their order and their exceptions after jdk26u's
+    // MethodHandles: loopChecks0-2, whileLoopChecks, countedLoopChecks, iteratedLoopChecks, tableSwitchChecks; each loop
+    // interpreted by one adapter over the clauses' handles, each clause's handle given the prefix of (V... A...) it takes)
+
+    /** Adapts a target method handle to match the given parameter type list (the arguments it does not take dropped). */
+    public static MethodHandle dropArgumentsToMatch(MethodHandle target, int skip, List<Class<?>> newTypes, int pos) {
+        Objects.requireNonNull(target);
+        Objects.requireNonNull(newTypes);
+        return dropArgumentsToMatch(target, skip, newTypes, pos, false);
+    }
+
+    private static MethodHandle dropArgumentsToMatch(MethodHandle target, int skip, List<Class<?>> newTypes, int pos,
+                                                     boolean nullCheck) {
+        // jdk26u's copyTypes: a null type refused, void left to the match (and to dropArguments)
+        List<Class<?>> nt = new ArrayList<>();
+        for (Object o : newTypes.toArray()) {
+            nt.add((Class<?>) Objects.requireNonNull(o));
+        }
+        newTypes = List.copyOf(nt);
+        List<Class<?>> oldTypes = target.type().parameterList();
+        int match = oldTypes.size();
+        if (skip != 0) {
+            if (skip < 0 || skip > match) {
+                throw newIllegalArgumentException("illegal skip", skip, target);
+            }
+            oldTypes = oldTypes.subList(skip, match);
+            match -= skip;
+        }
+        List<Class<?>> addTypes = newTypes;
+        int add = addTypes.size();
+        if (pos != 0) {
+            if (pos < 0 || pos > add) {
+                throw newIllegalArgumentException("illegal pos", pos, newTypes);
+            }
+            addTypes = addTypes.subList(pos, add);
+            add -= pos;
+        }
+        if (match > add || !oldTypes.equals(addTypes.subList(0, match))) {
+            if (nullCheck) {
+                return null;
+            }
+            throw newIllegalArgumentException("argument lists do not match", oldTypes, newTypes);
+        }
+        addTypes = addTypes.subList(match, add);
+        add -= match;
+        MethodHandle adapter = target;
+        if (add > 0) {
+            adapter = dropArguments(adapter, skip + match, addTypes);
+        }
+        if (pos > 0) {
+            adapter = dropArguments(adapter, skip, newTypes.subList(0, pos));
+        }
+        return adapter;
+    }
+
+    /** Creates a table switch method handle, which can be used to switch over a set of target method handles. */
+    public static MethodHandle tableSwitch(MethodHandle fallback, MethodHandle... targets) {
+        Objects.requireNonNull(fallback);
+        Objects.requireNonNull(targets);
+        targets = targets.clone();
+        if (targets.length == 0)
+            throw new IllegalArgumentException("Not enough cases: " + Arrays.toString(targets));
+        MethodType type = fallback.type();
+        if (!(type.parameterCount() >= 1) || type.parameterType(0) != int.class)
+            throw new IllegalArgumentException("Case actions must have int as leading parameter: " + Arrays.toString(targets));
+        for (MethodHandle mh : targets) {
+            Objects.requireNonNull(mh);
+            if (mh.type() != type && !mh.type().equals(type))
+                throw new IllegalArgumentException("Case actions must have the same type: " + Arrays.toString(targets));
+        }
+        MethodHandle f = fallback.asFixedArity();
+        MethodHandle[] ts = new MethodHandle[targets.length];
+        for (int i = 0; i < ts.length; i++) ts[i] = targets[i].asFixedArity();
+        return adapter(type, a -> {
+            int sel = (Integer) a[0];
+            return (sel >= 0 && sel < ts.length ? ts[sel] : f).invokeImpl(a);
+        });
+    }
+
+    /** Constructs a method handle representing a loop with several loop variables that are updated and checked upon each iteration. */
+    public static MethodHandle loop(MethodHandle[]... clauses) {
+        if (clauses == null || clauses.length == 0)
+            throw newIllegalArgumentException("null or no clauses passed");
+        for (MethodHandle[] c : clauses) {
+            if (c == null) throw newIllegalArgumentException("null clauses are not allowed");
+        }
+        for (MethodHandle[] c : clauses) {
+            if (c.length > 4)
+                throw newIllegalArgumentException("All loop clauses must be represented as MethodHandle arrays with at most 4 elements.");
+        }
+        int n = clauses.length;
+        List<MethodHandle> init = new ArrayList<>(), step = new ArrayList<>(), pred = new ArrayList<>(), fini = new ArrayList<>();
+        for (MethodHandle[] c : clauses) {
+            init.add(c.length <= 0 ? null : c[0]);
+            step.add(c.length <= 1 ? null : c[1]);
+            pred.add(c.length <= 2 ? null : c[2]);
+            fini.add(c.length <= 3 ? null : c[3]);
+        }
+        // 1A: the iteration variables V...
+        List<Class<?>> vtypes = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            MethodHandle in = init.get(i), st = step.get(i);
+            if (in == null && st == null) {
+                vtypes.add(void.class);
+            } else if (in != null && st != null) {
+                if (in.type().returnType() != st.type().returnType())
+                    throw misMatchedTypes("clause " + i + ": init and step return types", in.type().returnType(), st.type().returnType());
+                vtypes.add(in.type().returnType());
+            } else {
+                vtypes.add(in == null ? st.type().returnType() : in.type().returnType());
+            }
+        }
+        List<Class<?>> prefix = new ArrayList<>();
+        for (Class<?> t : vtypes) if (t != void.class) prefix.add(t);
+        // 1B: the loop parameters A...
+        List<MethodHandle> spf = new ArrayList<>(step);
+        spf.addAll(pred);
+        spf.addAll(fini);
+        List<Class<?>> l1 = longestParameterList(spf, prefix.size());
+        List<Class<?>> l2 = longestParameterList(init, 0);
+        List<Class<?>> suffix = l1.size() >= l2.size() ? l1 : l2;
+        for (MethodHandle in : init) {
+            if (in != null && !in.type().effectivelyIdenticalParameters(0, suffix))
+                throw newIllegalArgumentException("found non-effectively identical init parameter type lists: " + init
+                                                  + " (common suffix: " + suffix + ")");
+        }
+        // 1C, 1D: the return type, the predicates
+        Class<?> rtype = void.class;
+        for (MethodHandle f : fini) {
+            if (f != null) { rtype = f.type().returnType(); break; }
+        }
+        for (MethodHandle f : fini) {
+            if (f != null && f.type().returnType() != rtype)
+                throw newIllegalArgumentException("found non-identical finalizer return types: " + fini + " (return type: " + rtype + ")");
+        }
+        boolean anyPred = false;
+        for (MethodHandle p : pred) anyPred |= (p != null);
+        if (!anyPred) throw newIllegalArgumentException("no predicate found", pred);
+        for (MethodHandle p : pred) {
+            if (p != null && p.type().returnType() != boolean.class)
+                throw newIllegalArgumentException("predicates must have boolean return type", pred);
+        }
+        // 2: the parameter lists of step, pred and fini
+        List<Class<?>> common = new ArrayList<>(prefix);
+        common.addAll(suffix);
+        for (MethodHandle h : spf) {
+            if (h != null && !h.type().effectivelyIdenticalParameters(0, common))
+                throw newIllegalArgumentException("found non-effectively identical parameter type lists:\nstep: " + step
+                                                  + "\npred: " + pred + "\nfini: " + fini + " (common parameter sequence: "
+                                                  + common + ")");
+        }
+        MethodHandle[] in = fixed(init), st = fixed(step), pr = fixed(pred), fi = fixed(fini);
+        int[] slot = new int[n];  // each clause's iteration variable's place in (V...), -1 for none
+        for (int i = 0, k = 0; i < n; i++) slot[i] = (vtypes.get(i) == void.class) ? -1 : k++;
+        int nv = prefix.size();
+        Class<?>[] vt = vtypes.toArray(new Class<?>[0]);
+        Class<?> rt = rtype;
+        return adapter(MethodType.methodType(rtype, suffix), a -> {
+            Object[] va = new Object[nv + a.length];
+            System.arraycopy(a, 0, va, nv, a.length);
+            for (int i = 0; i < n; i++) {
+                Object v = (in[i] == null) ? MethodHandleImpl.zero(vt[i])
+                                           : in[i].invokeImpl(prefix(a, in[i].type().parameterCount()));
+                if (slot[i] >= 0) va[slot[i]] = v;
+            }
+            while (true) {
+                for (int i = 0; i < n; i++) {
+                    if (st[i] != null) {
+                        Object v = st[i].invokeImpl(prefix(va, st[i].type().parameterCount()));
+                        if (slot[i] >= 0) va[slot[i]] = v;
+                    }
+                    if (pr[i] != null && !(Boolean) pr[i].invokeImpl(prefix(va, pr[i].type().parameterCount()))) {
+                        // an omitted fini: the loop return type's default value (jdk26u's loop, step 3)
+                        if (fi[i] != null) return fi[i].invokeImpl(prefix(va, fi[i].type().parameterCount()));
+                        return MethodHandleImpl.zero(rt);
+                    }
+                }
+            }
+        });
+    }
+
+    /** loop's longest parameter list of the handles hs (their first skip parameters dropped), the first of the longest. */
+    private static List<Class<?>> longestParameterList(List<MethodHandle> hs, int skip) {
+        List<Class<?>> best = null;
+        for (MethodHandle h : hs) {
+            if (h == null || h.type().parameterCount() <= skip) continue;
+            List<Class<?>> l = h.type().parameterList();
+            if (best == null || l.size() > best.size()) best = l;
+        }
+        return best == null ? List.of() : best.subList(skip, best.size());
+    }
+
+    /** The handles of hs at fixed arity (nulls kept). */
+    private static MethodHandle[] fixed(List<MethodHandle> hs) {
+        MethodHandle[] r = new MethodHandle[hs.size()];
+        for (int i = 0; i < r.length; i++) r[i] = (hs.get(i) == null) ? null : hs.get(i).asFixedArity();
+        return r;
+    }
+
+    /** The identity of t, or a handle of no arguments that returns nothing for void. */
+    private static MethodHandle identityOrVoid(Class<?> t) {
+        return t == void.class ? zero(t) : identity(t);
+    }
+
+    /** Constructs a while loop from an initializer, a body, and a predicate. */
+    public static MethodHandle whileLoop(MethodHandle init, MethodHandle pred, MethodHandle body) {
+        whileLoopChecks(init, pred, body);
+        MethodHandle fini = identityOrVoid(body.type().returnType());
+        MethodHandle[] checkExit = { null, null, pred, fini };
+        MethodHandle[] varBody = { init, body };
+        return loop(checkExit, varBody);
+    }
+
+    /** Constructs a do-while loop from an initializer, a body, and a predicate. */
+    public static MethodHandle doWhileLoop(MethodHandle init, MethodHandle body, MethodHandle pred) {
+        whileLoopChecks(init, pred, body);
+        MethodHandle fini = identityOrVoid(body.type().returnType());
+        MethodHandle[] clause = { init, body, pred, fini };
+        return loop(clause);
+    }
+
+    private static void whileLoopChecks(MethodHandle init, MethodHandle pred, MethodHandle body) {
+        Objects.requireNonNull(pred);
+        Objects.requireNonNull(body);
+        MethodType bodyType = body.type();
+        Class<?> returnType = bodyType.returnType();
+        List<Class<?>> innerList = bodyType.parameterList();
+        List<Class<?>> outerList = innerList;
+        if (returnType == void.class) {
+            // OK
+        } else if (innerList.isEmpty() || innerList.get(0) != returnType) {
+            throw misMatchedTypes("body function", bodyType, bodyType.insertParameterTypes(0, returnType));
+        } else {
+            outerList = innerList.subList(1, innerList.size());
+        }
+        MethodType predType = pred.type();
+        if (predType.returnType() != boolean.class || !predType.effectivelyIdenticalParameters(0, innerList)) {
+            throw misMatchedTypes("loop predicate", predType, MethodType.methodType(boolean.class, innerList));
+        }
+        if (init != null) {
+            MethodType initType = init.type();
+            if (initType.returnType() != returnType || !initType.effectivelyIdenticalParameters(0, outerList)) {
+                throw misMatchedTypes("loop initializer", initType, MethodType.methodType(returnType, outerList));
+            }
+        }
+    }
+
+    /** Constructs a loop that runs a given number of iterations. */
+    public static MethodHandle countedLoop(MethodHandle iterations, MethodHandle init, MethodHandle body) {
+        return countedLoop(empty(iterations.type()), iterations, init, body);
+    }
+
+    /** Constructs a loop that counts over a range of numbers. */
+    public static MethodHandle countedLoop(MethodHandle start, MethodHandle end, MethodHandle init, MethodHandle body) {
+        countedLoopChecks(start, end, init, body);
+        Class<?> counterType = start.type().returnType();
+        Class<?> returnType = body.type().returnType();
+        MethodHandle incr = adapter(MethodType.methodType(int.class, int.class, int.class), a -> (Integer) a[1] + 1);
+        MethodHandle pred = adapter(MethodType.methodType(boolean.class, int.class, int.class), a -> (Integer) a[1] < (Integer) a[0]);
+        MethodHandle retv = null;
+        if (returnType != void.class) {
+            incr = dropArguments(incr, 1, returnType);
+            pred = dropArguments(pred, 1, returnType);
+            retv = dropArguments(identity(returnType), 0, counterType);
+        }
+        body = dropArguments(body, 0, counterType);
+        MethodHandle[] loopLimit = { end, null, pred, retv }, bodyClause = { init, body }, indexVar = { start, incr };
+        return loop(loopLimit, bodyClause, indexVar);
+    }
+
+    private static void countedLoopChecks(MethodHandle start, MethodHandle end, MethodHandle init, MethodHandle body) {
+        Objects.requireNonNull(start);
+        Objects.requireNonNull(end);
+        Objects.requireNonNull(body);
+        Class<?> counterType = start.type().returnType();
+        if (counterType != int.class) {
+            throw misMatchedTypes("start function", start.type(), start.type().changeReturnType(int.class));
+        } else if (end.type().returnType() != counterType) {
+            throw misMatchedTypes("end function", end.type(), end.type().changeReturnType(counterType));
+        }
+        MethodType bodyType = body.type();
+        Class<?> returnType = bodyType.returnType();
+        List<Class<?>> innerList = bodyType.parameterList();
+        int vsize = (returnType == void.class ? 0 : 1);
+        if (vsize != 0 && (innerList.isEmpty() || innerList.get(0) != returnType)) {
+            throw misMatchedTypes("body function", bodyType, bodyType.insertParameterTypes(0, returnType));
+        } else if (innerList.size() <= vsize || innerList.get(vsize) != counterType) {
+            throw misMatchedTypes("body function", bodyType, bodyType.insertParameterTypes(vsize, counterType));
+        }
+        List<Class<?>> outerList = innerList.subList(vsize + 1, innerList.size());
+        if (outerList.isEmpty()) {
+            outerList = end.type().parameterList();
+        }
+        MethodType expected = MethodType.methodType(counterType, outerList);
+        if (!start.type().effectivelyIdenticalParameters(0, outerList)) {
+            throw misMatchedTypes("start parameter types", start.type(), expected);
+        }
+        if (end.type() != start.type() && !end.type().effectivelyIdenticalParameters(0, outerList)) {
+            throw misMatchedTypes("end parameter types", end.type(), expected);
+        }
+        if (init != null) {
+            MethodType initType = init.type();
+            if (initType.returnType() != returnType || !initType.effectivelyIdenticalParameters(0, outerList)) {
+                throw misMatchedTypes("loop initializer", initType, MethodType.methodType(returnType, outerList));
+            }
+        }
+    }
+
+    /** Constructs a loop that ranges over the values produced by an Iterator. */
+    public static MethodHandle iteratedLoop(MethodHandle iterator, MethodHandle init, MethodHandle body) {
+        Class<?> iterableType = iteratedLoopChecks(iterator, init, body);
+        Class<?> returnType = body.type().returnType();
+        MethodHandle hasNext = adapter(MethodType.methodType(boolean.class, Iterator.class),
+                                       a -> ((Iterator<?>) a[0]).hasNext());
+        MethodHandle nextRaw = adapter(MethodType.methodType(Object.class, Iterator.class),
+                                       a -> ((Iterator<?>) a[0]).next());
+        MethodHandle startIter;
+        MethodHandle nextVal;
+        MethodType iteratorType;
+        if (iterator == null) {
+            startIter = adapter(MethodType.methodType(Iterator.class, Iterable.class),
+                                a -> ((Iterable<?>) a[0]).iterator());
+            iteratorType = startIter.type().changeParameterType(0, iterableType);
+        } else {
+            iteratorType = iterator.type().changeReturnType(Iterator.class);
+            startIter = iterator;
+        }
+        Class<?> ttype = body.type().parameterType(returnType == void.class ? 0 : 1);
+        MethodType nextValType = nextRaw.type().changeReturnType(ttype);
+        try {
+            startIter = startIter.asType(iteratorType);
+            nextVal = nextRaw.asType(nextValType);
+        } catch (WrongMethodTypeException ex) {
+            throw new IllegalArgumentException(ex);
+        }
+        MethodHandle retv = null, step = body;
+        if (returnType != void.class) {
+            retv = dropArguments(identity(returnType), 0, Iterator.class);
+            // the V and T arguments swapped: the loop's (V..., A...) holds the iterator first
+            MethodType bt = body.type();
+            MethodType st = bt.changeParameterType(0, bt.parameterType(1)).changeParameterType(1, bt.parameterType(0));
+            int[] order = new int[bt.parameterCount()];
+            for (int i = 0; i < order.length; i++) order[i] = i;
+            order[0] = 1;
+            order[1] = 0;
+            step = permuteArguments(body, st, order);
+        }
+        MethodHandle[] iterVar = { startIter, null, hasNext, retv }, bodyClause = { init, filterArguments(step, 0, nextVal) };
+        return loop(iterVar, bodyClause);
+    }
+
+    private static Class<?> iteratedLoopChecks(MethodHandle iterator, MethodHandle init, MethodHandle body) {
+        Objects.requireNonNull(body);
+        MethodType bodyType = body.type();
+        Class<?> returnType = bodyType.returnType();
+        List<Class<?>> internalParamList = bodyType.parameterList();
+        int vsize = (returnType == void.class ? 0 : 1);
+        if (vsize != 0 && (internalParamList.isEmpty() || internalParamList.get(0) != returnType)) {
+            throw misMatchedTypes("body function", bodyType, bodyType.insertParameterTypes(0, returnType));
+        } else if (internalParamList.size() <= vsize) {
+            throw misMatchedTypes("body function", bodyType, bodyType.insertParameterTypes(vsize, Object.class));
+        }
+        List<Class<?>> externalParamList = internalParamList.subList(vsize + 1, internalParamList.size());
+        Class<?> iterableType = null;
+        if (iterator != null) {
+            if (externalParamList.isEmpty()) {
+                externalParamList = iterator.type().parameterList();
+            }
+            MethodType itype = iterator.type();
+            if (!Iterator.class.isAssignableFrom(itype.returnType())) {
+                throw newIllegalArgumentException("iteratedLoop first argument must have Iterator return type");
+            }
+            if (!itype.effectivelyIdenticalParameters(0, externalParamList)) {
+                throw misMatchedTypes("iterator parameters", itype, MethodType.methodType(itype.returnType(), externalParamList));
+            }
+        } else {
+            if (externalParamList.isEmpty()) {
+                externalParamList = List.of(Iterable.class);
+                iterableType = Iterable.class;
+            } else {
+                iterableType = externalParamList.get(0);
+                if (!Iterable.class.isAssignableFrom(iterableType)) {
+                    throw newIllegalArgumentException("inferred first loop argument must inherit from Iterable: " + iterableType);
+                }
+            }
+        }
+        if (init != null) {
+            MethodType initType = init.type();
+            if (initType.returnType() != returnType || !initType.effectivelyIdenticalParameters(0, externalParamList)) {
+                throw misMatchedTypes("loop initializer", initType, MethodType.methodType(returnType, externalParamList));
+            }
+        }
+        return iterableType;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // JB4: VarHandle's combinators (VarHandleImpl.Indirect)
+
+    /** Adapts a target var handle by pre-processing incoming and outgoing values using a pair of filter functions. */
+    public static VarHandle filterValue(VarHandle target, MethodHandle filterToTarget, MethodHandle filterFromTarget) {
+        return VarHandleImpl.filterValue(target, filterToTarget, filterFromTarget);
+    }
+
+    /** Adapts a target var handle by pre-processing incoming coordinate values using unary filter functions. */
+    public static VarHandle filterCoordinates(VarHandle target, int pos, MethodHandle... filters) {
+        return VarHandleImpl.filterCoordinates(target, pos, filters);
+    }
+
+    /** Provides a target var handle with one or more bound coordinates in advance of the var handle's invocation. */
+    public static VarHandle insertCoordinates(VarHandle target, int pos, Object... values) {
+        return VarHandleImpl.insertCoordinates(target, pos, values);
+    }
+
+    /** Provides a var handle which adapts the coordinate values of the target var handle, by re-arranging them. */
+    public static VarHandle permuteCoordinates(VarHandle target, List<Class<?>> newCoordinates, int... reorder) {
+        return VarHandleImpl.permuteCoordinates(target, newCoordinates, reorder);
+    }
+
+    /** Adapts a target var handle by pre-processing a sub-sequence of its coordinate values with a filter (a method handle). */
+    public static VarHandle collectCoordinates(VarHandle target, int pos, MethodHandle filter) {
+        return VarHandleImpl.collectCoordinates(target, pos, filter);
+    }
+
+    /** Returns a var handle which will discard some dummy coordinates before delegating to the target var handle. */
+    public static VarHandle dropCoordinates(VarHandle target, int pos, Class<?>... valueTypes) {
+        return VarHandleImpl.dropCoordinates(target, pos, valueTypes);
     }
 }
