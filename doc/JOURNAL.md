@@ -416,3 +416,25 @@ the box's entanglement with the core, `tamago/goroot` in goi's table and `gate_k
 the in-flight branches; the proof a clean run in a fresh clone). The user agreed and asked for a survey; ruled: "We should not worry
 about the side effects of the GitHub rename" and "The entangled box is to be discussed fairly later". The survey,
 doc/GREAT-GREAT-SURVEY.md (proposals GGS1...), is being written on the branch `ggm-survey-1209`.
+
+## 2026-12-09: the great-great milestone's survey ruled: GGS1-GGS24 (a), as recommended
+
+doc/GREAT-GREAT-SURVEY.md (branch `ggm-survey-1209` bf22206bc, merged into next at 0c4dcacdf) laid out the cut (GG1-GG6, about
+7.5-12.5 working days and 3-4 nights) and 24 proposals. The user ruled, asked by the host: **GGS23 (a)** GG1 (the seeds out to release
+assets) and GG2 (the old history fetched from arbace-2026 by pin, `bin/arbace-2026`) now as light day work, landing together in a
+key window (one gate build), GG3-GG5 (the freeze, the cut and the trim, the proof) after MLIR's 100 and JV5 land; **GGS13 (a)** the
+trim whole (§4.2: `box/`, the `bin/box-*` scripts, `tamago/goos/`, the box's records and tools, 13 Makefile targets, four box and UI
+surveys, and the box-only code in keyed files; the arm64 box corpus moved to `test/asm/`), the entangled parts (§4.3) deferred;
+**GGS17 (a)** CLAUDE.md the contract of §5.2 (about 120-150 lines), its detail in a non-binding `doc/LAYOUT.md`, `claude-md-test`
+rewritten with it; and **the other 21 as recommended** (GGS1-GGS12, GGS14-GGS16, GGS18-GGS22, GGS24 (a)): the root by `git
+commit-tree` of `arbace-2026-final^{tree}` plus one trim commit; the tags `arbace-2026-final` and `arbace-great-great-v1`; one release
+per seed (`seed-<id8>`, asset `arbace-seed-go.tar.xz`), git keeping `seed/arbace-seed-go.tar.xz.url` beside the unchanged `.sha256`;
+the fetch order `ARBACE_SEED_GO`, the main checkout's `.tmp/seeds/`, the mac mirror's `seeds` branch, GitHub, `ARBACE_SEED_OFFLINE=1`
+never fetching; the gate's `seed` step checks only, `stage0` fetches on a build, `--pins` fetches and checks; `git describe --match
+'arbace-*'`; the current seed and each later one as assets; `--make` caching and pinning and printing the `gh` and mirror commands
+without running them, `bin/seed --published` guarding a push to origin (every upload still asked of the user first); the old
+`heavy-lock` versions vendored as fixtures; the rotation's arbace-2026 ancestors listed; harnesses in no step kept; documents kept by
+citation, the rest indexed in `doc/ARBACE-2026.md`; the journal starting over at the cut, the agenda rewritten; this host's checkout
+staying at `/root/arbace` with a remote `arbace-2026`; the Mac's bare repo at the same path, its `main` and `next` force-updated once
+with the user's word; branches ported by `git rebase --onto`; the proof `bin/gate --full --clean --from` the GitHub URL; the oracle
+packs staying on their mirror.
