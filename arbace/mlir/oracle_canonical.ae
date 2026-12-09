@@ -78,6 +78,20 @@
     ;; the parser's verifier off: IR that fails to verify reaches the printer (queue 633, P5: asmprinter's null-operands)
     (contains? flags "mlir-very-unsafe-disable-verifier-on-parsing") (assoc :verifier-off? true)))
 
+(defn with-parse-time
+  "`read` (a fn of no arguments: a reader's result, {:error {:line :col :msg}} on a reader error) called with K's parse-time
+  checks made through the reader's hook (chk/*parse-time*, installed once: chk/install-parse-time-hook!), as the diag check's
+  section-diags reads: a reader error after one of their failures is that failure, at its place, where mlir-opt's parse
+  stopped (DECISION 633-M10; queue 633, P9: the reader now rejects names as Parser.cpp does, so a generated parser's type
+  check, genParserTypeResolution, must come first). The text judges' our-print and the bytecode judge's case-forms read so."
+  [^String text read]
+  (chk/install-parse-time-hook!)
+  (let [pt (atom {:refusals []})
+        rd (binding [chk/*parse-time* pt] (read))]
+    (if-let [{:keys [at message]} (when (:error rd) (:failure @pt))]
+      (let [[ln c] (l/line-col text (long at))] (assoc rd :error {:line ln :col c :msg message}))
+      rd)))
+
 (defn our-print
   "A case's text printed as mlir-opt prints it (MlirOptMain.cpp's performActions with no pass), canonically or, `generic?`,
   as `--mlir-print-op-generic` (P4, DECISION 633-P9): {:out TEXT}, or {:custom OP} (an operation in a custom form no port
@@ -101,19 +115,14 @@
   (binding [asm/*stock* (boolean stock?)
             b/*allow-unregistered-dialect* (contains? (set flags) "allow-unregistered-dialect")
             names/*broken* (if (contains? hi/*off* :resolve) names/knobs names/*broken*)]
-  (chk/install-parse-time-hook!)
-  (let [pt (atom {:refusals []})
-        rd (binding [chk/*parse-time* pt]
-            (try {:forms (first (g/parse-section text))}
-                (catch arbace.lang.ExceptionInfo e
-                  (let [d (ex-data e)]
-                    (cond (:mlir/custom d) {:custom (:op (:mlir/custom d))}
-                          (:mlir/error d) {:error {:line (:line d) :col (:col d) :msg (:mlir/error d)}}
-                          :else {:printer (str "reader: " (or (ex-message e) (str e)))})))
-                (catch Throwable e {:printer (str "reader: " (or (ex-message e) (str e)))})))
-        rd (if-let [{:keys [at message]} (when (:error rd) (:failure @pt))]
-             (let [[ln c] (l/line-col text (long at))] {:error {:line ln :col c :msg message}})
-             rd)]
+  (let [rd (with-parse-time text
+             #(try {:forms (first (g/parse-section text))}
+                   (catch arbace.lang.ExceptionInfo e
+                     (let [d (ex-data e)]
+                       (cond (:mlir/custom d) {:custom (:op (:mlir/custom d))}
+                             (:mlir/error d) {:error {:line (:line d) :col (:col d) :msg (:mlir/error d)}}
+                             :else {:printer (str "reader: " (or (ex-message e) (str e)))})))
+                   (catch Throwable e {:printer (str "reader: " (or (ex-message e) (str e)))})))]
     (if-let [h (when (:forms rd) (hi/held text (:forms rd) flags generic?))]
       (if (:error h)
         h
