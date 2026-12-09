@@ -506,3 +506,281 @@
 (a/register-op! "spirv.ARM.Graph" {:parse parse-graph :print print-graph})
 (a/register-op! "spirv.ARM.GraphEntryPoint" {:parse parse-graph-entry-point :print print-graph-entry-point})
 (a/register-directive! "spirv.SPIRV_I32_1DArmTensor" {:parse parse-i32-1d-arm-tensor :print print-i32-1d-arm-tensor})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; E1j (queue 633, track E1): the ops Conversion/ControlFlowToSCF's two inputs hold, hand ports at llvmorg-23.1.5 of
+;; ControlFlowOps.cpp's parseControlAttribute, LoopOp (parse, print) and BranchConditionalOp (parse, print), MemoryOps.cpp's
+;; parseMemoryAccessAttributes, printMemoryAccessAttribute, VariableOp, LoadOp and StoreOp (parse, print),
+;; SPIRVParsingUtils.h's parseEnumStrAttr, SPIRVBase.td's StorageClass (an I32 enum), LoopControl and MemoryAccess (bit
+;; enums: symbolize and stringify as EnumsGen generates them, the cases in the attribute's declaration order) and
+;; SPIRVDialect.cpp's print(PointerType) (spirv::PointerType::get as its text: the forms hold SPIR-V's types opaque).
+
+;; SPIRVBase.td:4103-4113 (SPIRV_StorageClassAttr's cases)
+(def ^:private storage-classes
+  #{"UniformConstant" "Input" "Uniform" "Output" "Workgroup" "CrossWorkgroup" "Private" "Function" "Generic" "PushConstant"
+    "AtomicCounter" "Image" "StorageBuffer" "CallableDataKHR" "IncomingCallableDataKHR" "RayPayloadKHR" "HitAttributeKHR"
+    "IncomingRayPayloadKHR" "ShaderRecordBufferKHR" "PhysicalStorageBuffer" "TaskPayloadWorkgroupEXT" "CodeSectionINTEL"
+    "DeviceOnlyINTEL" "HostOnlyINTEL"})
+
+;; SPIRVBase.td:3741-3837 (SPIRV_LC_*, in SPIRV_LoopControlAttr's order), 3839-3880 (SPIRV_MA_*): [case bit]
+(def ^:private loop-control-bits
+  [["Unroll" 0] ["DontUnroll" 1] ["DependencyInfinite" 2] ["DependencyLength" 3] ["MinIterations" 4] ["MaxIterations" 5]
+   ["IterationMultiple" 6] ["PeelCount" 7] ["PartialCount" 8] ["InitiationIntervalINTEL" 16] ["LoopCoalesceINTEL" 20]
+   ["MaxConcurrencyINTEL" 17] ["MaxInterleavingINTEL" 21] ["DependencyArrayINTEL" 18] ["SpeculatedIterationsINTEL" 22]
+   ["PipelineEnableINTEL" 19] ["NoFusionINTEL" 23]])
+(def ^:private memory-access-bits
+  [["Volatile" 0] ["Aligned" 1] ["Nontemporal" 2] ["MakePointerAvailable" 3] ["MakePointerVisible" 4]
+   ["NonPrivatePointer" 5] ["AliasScopeINTELMask" 16] ["NoAliasINTELMask" 17]])
+
+(defn- symbolize-bit-enum
+  "A bit enum's symbolize: `None` 0, else the `|`-separated cases (each trimmed) or'ed; nil when a part names no case."
+  [bits ^String s]
+  (if (= "None" s)
+    0
+    (reduce (fn [acc part]
+              (if-let [[_ bit] (some #(when (= (str/trim part) (first %)) %) bits)]
+                (bit-or (long acc) (bit-shift-left 1 (long bit)))
+                (reduced nil)))
+            0 (str/split s #"\|" -1))))
+
+(defn- stringify-bit-enum
+  "A bit enum's stringify: `None` for 0, else the set cases in the attribute's order joined by `|`."
+  ^String [bits ^long v]
+  (if (zero? v) "None" (str/join "|" (keep (fn [[nm bit]] (when (bit-test v bit) nm)) bits))))
+
+(defn- bit-enum-text
+  "The case text of the SPIR-V enum attribute `#spirv.MNEMONIC<TEXT>` (a bit enum's `A|B` too): F's form or the opaque one;
+  nil for another attribute."
+  [x ^String mnemonic]
+  (cond (and (seq? x) (= 'dialect-attr (first x)) (= "spirv" (nth x 1)) (= mnemonic (nth x 2)))
+        (let [v (:value (nth x 3))] (if (string? v) v (str/join "|" v)))
+        (and (seq? x) (= 'opaque-attr (first x)) (= "spirv" (nth x 1)))
+        (second (re-matches (re-pattern (str "(?s)" (java.util.regex.Pattern/quote mnemonic) "<\\s*(.*?)\\s*>")) (str (nth x 2))))
+        :else nil))
+
+(defn- spirv-enum-attr "Builder::getAttr<XAttr>(value): `#spirv.MNEMONIC<case>` in p's context." [p ^String mnemonic ^String case]
+  (a/parse-attribute-text p (str "#spirv." mnemonic "<" case ">")))
+
+(defn- parse-enum-str
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVParsingUtils.h: parseEnumStrAttr(EnumClass&, OpAsmParser&, attrName) (a StringAttr
+  ;; symbolized; the attribute streamed into the diagnostic as it prints): the symbolized value
+  [p ^String attr-name symbolize]
+  (let [loc (a/get-current-location p)
+        attr-val (a/parse-attribute p 'none)]
+    (when-not (string? attr-val)
+      (c/emit-error! p loc (str "expected " attr-name " attribute specified as string")))
+    (let [v (symbolize attr-val)]
+      (when (nil? v)
+        (c/emit-error! p loc (str "invalid " attr-name " attribute specification: " (a/attribute-text attr-val))))
+      v)))
+
+(defn- ptr-parts "PointerType's [pointee-text storage-class] from its text `!spirv.ptr<T, SC>`." [t]
+  (top-level-split (inner t "ptr")))
+
+(defn- pointer-type
+  ;; spirv::PointerType::get(pointeeType, storageClass), as SPIRVDialect.cpp's print(PointerType) prints it
+  [p elt ^String storage-class]
+  (a/parse-type-text p (str "!spirv.ptr<" (tt elt) ", " storage-class ">")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.mlir.loop, spirv.BranchConditional
+
+(defn- parse-control-attribute
+  ;; mlir/lib/Dialect/SPIRV/IR/ControlFlowOps.cpp: parseControlAttribute (`control(KEYWORD)`, else the enum's None)
+  [p state ^String attr-name bits]
+  (if (a/parse-optional-keyword p "control")
+    (do (a/parse-lparen p)
+        (parse-enum-keyword-attr p state attr-name (cons "None" (map first bits)))
+        (a/parse-rparen p))
+    (a/add-attribute! state attr-name (spirv-enum-attr p attr-name "None"))))
+
+(defn- parse-loop
+  ;; mlir/lib/Dialect/SPIRV/IR/ControlFlowOps.cpp: LoopOp::parse
+  [p state]
+  (parse-control-attribute p state "loop_control" loop-control-bits)
+  (when (a/parse-optional-arrow p)
+    (a/add-types! state (a/parse-type-list p)))
+  (a/add-region! state (a/parse-region p [])))
+
+(defn- print-loop
+  ;; mlir/lib/Dialect/SPIRV/IR/ControlFlowOps.cpp: LoopOp::print
+  [q op]
+  (let [control (symbolize-bit-enum loop-control-bits (or (bit-enum-text (c/get-attr op "loop_control") "loop_control") "None"))
+        results (a/op-result-types op)]
+    (when (and control (not (zero? (long control))))
+      (a/print-string q (str " control(" (stringify-bit-enum loop-control-bits control) ")")))
+    (when (seq results)
+      (a/print-string q " -> ")
+      (a/print-string q (str/join ", " (map tt results))))
+    (a/print-string q " ")
+    (a/print-region q (first (a/op-regions op)) false true)))
+
+(defn- parse-integer-attr
+  ;; AsmParser::parseAttribute<IntegerAttr>(result, type, attrName, attrs): `invalid kind of attribute specified` for
+  ;; another kind
+  [p t]
+  (let [loc (a/get-current-location p)
+        x (a/parse-attribute p t)]
+    (when-not (int-of x) (c/emit-error! p loc "invalid kind of attribute specified"))
+    x))
+
+(defn- parse-branch-conditional
+  ;; mlir/lib/Dialect/SPIRV/IR/ControlFlowOps.cpp: BranchConditionalOp::parse
+  [p state]
+  ;; Parse the condition.
+  (let [cond-info (a/parse-operand p)]
+    (a/resolve-operand p cond-info 'i1 state))
+  ;; Parse the optional branch weights.
+  (when (a/parse-optional-lsquare p)
+    (let [true-weight (parse-integer-attr p 'i32)
+          _ (a/parse-comma p)
+          false-weight (parse-integer-attr p 'i32)]
+      (a/parse-rsquare p)
+      (a/add-attribute! state "branch_weights" [true-weight false-weight])))
+  ;; Parse the true branch.
+  (a/parse-comma p)
+  (let [[true-dest true-operands true-types] (a/parse-successor-and-use-list p)]
+    (a/add-successor! state true-dest)
+    (a/resolve-operands p true-operands true-types state)
+    ;; Parse the false branch.
+    (a/parse-comma p)
+    (let [[false-dest false-operands false-types] (a/parse-successor-and-use-list p)]
+      (a/add-successor! state false-dest)
+      (a/resolve-operands p false-operands false-types state)
+      (a/add-attribute! state "operandSegmentSizes" (c/dense-i32-array [1 (count true-operands) (count false-operands)])))))
+
+(defn- print-branch-conditional
+  ;; mlir/lib/Dialect/SPIRV/IR/ControlFlowOps.cpp: BranchConditionalOp::print (interleaved_array of the weights' APInts)
+  [q op]
+  (let [[_ n-true] (c/array-values (c/get-attr op "operandSegmentSizes"))
+        n-true (long n-true)
+        os (vec (a/op-operands op)) ts (vec (a/op-operand-types op))
+        [true-dest false-dest] (a/op-successors op)]
+    (a/print-string q " ")
+    (a/print-operand q (first os))
+    (when-let [weights (c/get-attr op "branch_weights")]
+      (a/print-string q (str " [" (str/join ", " (map #(num-str (int-of %)) weights)) "]")))
+    (a/print-string q ", ")
+    (a/print-successor-and-use-list q true-dest (subvec os 1 (inc n-true)) (subvec ts 1 (inc n-true)))
+    (a/print-string q ", ")
+    (a/print-successor-and-use-list q false-dest (subvec os (inc n-true)) (subvec ts (inc n-true)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.Variable, spirv.Load, spirv.Store
+
+(defn- parse-memory-access-attributes
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: parseMemoryAccessAttributes (`[` "memory-access" (`,` alignment)? `]`)?
+  [p state]
+  (when (a/parse-optional-lsquare p)
+    (let [v (long (parse-enum-str p "memory_access" #(when (string? %) (symbolize-bit-enum memory-access-bits %))))]
+      (a/add-attribute! state "memory_access" (spirv-enum-attr p "memory_access" (stringify-bit-enum memory-access-bits v)))
+      (when (bit-test v 1)
+        ;; Parse integer attribute for alignment.
+        (a/parse-comma p)
+        (a/add-attribute! state "alignment" (a/parse-attribute p 'i32)))
+      (a/parse-rsquare p))))
+
+(defn- print-memory-access-attribute
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: printMemoryAccessAttribute: the elided names, extended
+  [q op elided]
+  (let [elided (if-let [ma (c/get-attr op "memory_access")]
+                 (let [v (long (or (symbolize-bit-enum memory-access-bits (or (bit-enum-text ma "memory_access") "None")) 0))
+                       alignment (c/get-attr op "alignment")]
+                   (a/print-string q (str " [\"" (stringify-bit-enum memory-access-bits v) "\""))
+                   (let [elided (conj elided "memory_access")
+                         elided (if (and (bit-test v 1) alignment)
+                                  ;; Print integer alignment attribute.
+                                  (do (a/print-string q (str ", " (num-str (int-of alignment)))) (conj elided "alignment"))
+                                  elided)]
+                     (a/print-string q "]")
+                     elided))
+                 elided)]
+    (conj elided "storage_class")))
+
+(defn- parse-variable
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: VariableOp::parse
+  [p state]
+  ;; Parse optional initializer
+  (let [init-info (when (a/parse-optional-keyword p "init")
+                    (a/parse-lparen p)
+                    (let [o (a/parse-operand p)] (a/parse-rparen p) o))]
+    (parse-variable-decorations p state)
+    ;; Parse result pointer type
+    (a/parse-colon p)
+    (let [loc (a/get-current-location p)
+          t (a/parse-type p)]
+      (when-not (spirv-type? t "ptr") (c/emit-error! p loc "expected spirv.ptr type"))
+      (a/add-type! state t)
+      (let [[pointee storage-class] (ptr-parts t)]
+        ;; Resolve the initializer operand
+        (when init-info (a/resolve-operand p init-info (a/parse-type-text p pointee) state))
+        (a/add-attribute! state "storage_class" (spirv-enum-attr p "storage_class" storage-class))))))
+
+(defn- print-variable
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: VariableOp::print
+  [q op]
+  ;; Print optional initializer
+  (when-let [init (first (a/op-operands op))]
+    (a/print-string q " init(")
+    (a/print-operand q init)
+    (a/print-string q ")"))
+  (print-variable-decorations q op ["storage_class"])
+  (a/print-string q " : ")
+  (a/print-type q (first (a/op-result-types op))))
+
+(defn- parse-load
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: LoadOp::parse
+  [p state]
+  ;; Parse the storage class specification
+  (let [storage-class (parse-enum-str p "storage_class" storage-classes)
+        ptr-info (a/parse-operand p)]
+    (parse-memory-access-attributes p state)
+    (b/add-attrs! state (a/parse-optional-attr-dict p))
+    (a/parse-colon p)
+    (let [element-type (a/parse-type p)]
+      (a/resolve-operand p ptr-info (pointer-type p element-type storage-class) state)
+      (a/add-type! state element-type))))
+
+(defn- print-load
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: LoadOp::print
+  [q op]
+  (let [[_ sc] (ptr-parts (first (a/op-operand-types op)))]
+    (a/print-string q (str " \"" sc "\" "))
+    (a/print-operand q (first (a/op-operands op)))
+    (let [elided (print-memory-access-attribute q op [])]
+      (a/print-optional-attr-dict q (a/op-attrs op) elided))
+    (a/print-string q " : ")
+    (a/print-type q (first (a/op-result-types op)))))
+
+(defn- parse-store
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: StoreOp::parse
+  [p state]
+  ;; Parse the storage class specification
+  (let [loc (a/get-current-location p)
+        storage-class (parse-enum-str p "storage_class" storage-classes)
+        operand-info (a/parse-operand-list p 2 :none)]
+    (parse-memory-access-attributes p state)
+    (a/parse-colon p)
+    (let [element-type (a/parse-type p)]
+      (a/resolve-operands p operand-info [(pointer-type p element-type storage-class) element-type] loc state))))
+
+(defn- print-store
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: StoreOp::print (the attributes' dictionary after the type)
+  [q op]
+  (let [[ptr value] (a/op-operands op)
+        [ptr-type value-type] (a/op-operand-types op)
+        [_ sc] (ptr-parts ptr-type)]
+    (a/print-string q (str " \"" sc "\" "))
+    (a/print-operand q ptr)
+    (a/print-string q ", ")
+    (a/print-operand q value)
+    (let [elided (print-memory-access-attribute q op [])]
+      (a/print-string q " : ")
+      (a/print-type q value-type)
+      (a/print-optional-attr-dict q (a/op-attrs op) elided))))
+
+(a/register-op! "spirv.mlir.loop" {:parse parse-loop :print print-loop})
+(a/register-op! "spirv.BranchConditional" {:parse parse-branch-conditional :print print-branch-conditional})
+(a/register-op! "spirv.Variable" {:parse parse-variable :print print-variable})
+(a/register-op! "spirv.Load" {:parse parse-load :print print-load})
+(a/register-op! "spirv.Store" {:parse parse-store :print print-store})

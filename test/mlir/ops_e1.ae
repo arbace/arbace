@@ -201,7 +201,83 @@
    ["transform.match.structured.dim" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  transform.match.structured.dim %arg1[except(0, -1, 2)] : !transform.any_op\n  transform.match.structured.dim %arg1[all] : !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
     nil :engine]
    ["transform.foreach_match" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %r = transform.foreach_match in %arg0\n      @match_for -> @peel, @m2 -> @a2\n      : (!transform.any_op) -> !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
-    nil :engine]])
+    nil :engine]
+   ;; E1j (queue 633): SPIR-V's spirv.mlir.loop, spirv.BranchConditional, spirv.Variable, spirv.Load and spirv.Store (ops/spirv.ae's
+   ;; E1j section), the pinned sections by file and E1's own; the read cell's two :tier-2-op rows (Conversion/ControlFlowToSCF)
+   ["spirv.mlir.loop control (SPIRV/IR/control-flow-ops.mlir#23)"
+    "\n\n// CHECK-LABEL: @loop_with_control\nfunc.func @loop_with_control() -> () {\n  // CHECK: spirv.mlir.loop control(Unroll)\n  spirv.mlir.loop control(Unroll) {\n  }\n  return\n}\n\n"
+    '[(op [] func.func [] :props {:sym_name "loop_with_control" :function_type (fn [] [])}
+          :regions [(region (block nil []
+                                   (op [] spirv.mlir.loop []
+                                       :props {:loop_control (dialect-attr "spirv" "loop_control" {:value ["Unroll"]})}
+                                       :regions [(region)] :type (fn [] []))
+                                   (op [] func.return [] :type (fn [] []))))]
+          :type (fn [] []))]
+    nil]
+   ["spirv.BranchConditional weights (SPIRV/IR/control-flow-ops.mlir#6)"
+    "\n\nfunc.func @cond_branch_with_weights() -> () {\n  %true = spirv.Constant true\n  // CHECK: spirv.BranchConditional %{{.*}} [5, 10]\n  spirv.BranchConditional %true [5, 10], ^one, ^two\n^one:\n  spirv.Return\n^two:\n  spirv.Return\n}\n\n"
+    '[(op [] func.func [] :props {:sym_name "cond_branch_with_weights" :function_type (fn [] [])}
+          :regions [(region (block nil []
+                                   (op [%true] spirv.Constant [] :props {:value true} :type (fn [] [i1]))
+                                   (op [] spirv.BranchConditional [%true] :succ [one two]
+                                       :props {:branch_weights [(int 5 i32) (int 10 i32)] :operandSegmentSizes (array i32 [1 0 0])}
+                                       :type (fn [i1] [])))
+                            (block one [] (op [] spirv.Return [] :type (fn [] [])))
+                            (block two [] (op [] spirv.Return [] :type (fn [] []))))]
+          :type (fn [] []))]
+    :engine]
+   ["spirv.mlir.loop results, merge, Variable init, Store (SPIRV/IR/control-flow-ops.mlir#31)"
+    "\n\nfunc.func @loop_yield(%count : i32) -> () {\n  %zero = spirv.Constant 0: i32\n  %one = spirv.Constant 1: i32\n  %var = spirv.Variable init(%zero) : !spirv.ptr<i32, Function>\n\n  // CHECK: {{%.*}} = spirv.mlir.loop -> i32 {\n  %final_i = spirv.mlir.loop -> i32 {\n    // CHECK-NEXT: spirv.Branch ^bb1({{%.*}}: i32)\n    spirv.Branch ^header(%zero: i32)\n\n  // CHECK-NEXT: ^bb1({{%.*}}: i32):\n  ^header(%i : i32):\n    %cmp = spirv.SLessThan %i, %count : i32\n    // CHECK: spirv.BranchConditional %{{.*}}, ^bb2, ^bb4\n    spirv.BranchConditional %cmp, ^body, ^merge\n\n  // CHECK-NEXT: ^bb2:\n  ^body:\n    // CHECK-NEXT: spirv.Branch ^bb3\n    spirv.Branch ^continue\n\n  // CHECK-NEXT: ^bb3:\n  ^continue:\n    %new_i = spirv.IAdd %i, %one : i32\n    // CHECK: spirv.Branch ^bb1({{%.*}}: i32)\n    spirv.Branch ^header(%new_i: i32)\n\n  // CHECK-NEXT: ^bb4:\n  ^merge:\n    // CHECK-NEXT: spirv.mlir.merge {{%.*}} : i32\n    spirv.mlir.merge %i : i32\n  }\n\n  // CHECK: spirv.Store \"Function\" {{%.*}}, {{%.*}} : i32\n  spirv.Store \"Function\" %var, %final_i : i32\n\n  return\n}\n\n"
+    nil :engine]
+   ["spirv.Load memory access (SPIRV/IR/memory-ops.mlir#12)"
+    "\n\n//===----------------------------------------------------------------------===//\n// spirv.LoadOp\n//===----------------------------------------------------------------------===//\n\n// CHECK-LABEL: @simple_load\nfunc.func @simple_load() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Load \"Function\" %{{.*}} : f32\n  %1 = spirv.Load \"Function\" %0 : f32\n  return\n}\n\n// CHECK-LABEL: @load_none_access\nfunc.func @load_none_access() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Load \"Function\" %{{.*}} [\"None\"] : f32\n  %1 = spirv.Load \"Function\" %0 [\"None\"] : f32\n  return\n}\n\n// CHECK-LABEL: @volatile_load\nfunc.func @volatile_load() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Load \"Function\" %{{.*}} [\"Volatile\"] : f32\n  %1 = spirv.Load \"Function\" %0 [\"Volatile\"] : f32\n  return\n}\n\n// CHECK-LABEL: @aligned_load\nfunc.func @aligned_load() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Load \"Function\" %{{.*}} [\"Aligned\", 4] : f32\n  %1 = spirv.Load \"Function\" %0 [\"Aligned\", 4] : f32\n  return\n}\n\n// CHECK-LABEL: @volatile_aligned_load\nfunc.func @volatile_aligned_load() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Load \"Function\" %{{.*}} [\"Volatile|Aligned\", 4] : f32\n  %1 = spirv.Load \"Function\" %0 [\"Volatile|Aligned\", 4] : f32\n  return\n}\n\n"
+    nil nil]
+   ["spirv.Load generic memory access printed (SPIRV/IR/memory-ops.mlir#13)"
+    "\n\n// CHECK-LABEL: load_none_access\nfunc.func @load_none_access() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Load\n  // CHECK-SAME: [\"None\"]\n  %1 = \"spirv.Load\"(%0) {memory_access = #spirv.memory_access<None>} : (!spirv.ptr<f32, Function>) -> (f32)\n  return\n}\n\n// CHECK-LABEL: volatile_load\nfunc.func @volatile_load() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Load\n  // CHECK-SAME: [\"Volatile\"]\n  %1 = \"spirv.Load\"(%0) {memory_access = #spirv.memory_access<Volatile>} : (!spirv.ptr<f32, Function>) -> (f32)\n  return\n}\n\n// CHECK-LABEL: aligned_load\nfunc.func @aligned_load() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Load\n  // CHECK-SAME: [\"Aligned\", 4]\n  %1 = \"spirv.Load\"(%0) {memory_access = #spirv.memory_access<Aligned>, alignment = 4 : i32} : (!spirv.ptr<f32, Function>) -> (f32)\n  return\n}\n\n// CHECK-LABEL: volatile_aligned_load\nfunc.func @volatile_aligned_load() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Load\n  // CHECK-SAME: [\"Volatile|Aligned\", 4]\n  %1 = \"spirv.Load\"(%0) {memory_access = #spirv.memory_access<Volatile|Aligned>, alignment = 4 : i32} : (!spirv.ptr<f32, Function>) -> (f32)\n  return\n}\n\n"
+    nil nil]
+   ["spirv.Store memory access (SPIRV/IR/memory-ops.mlir#28)"
+    "\n\n//===----------------------------------------------------------------------===//\n// spirv.StoreOp\n//===----------------------------------------------------------------------===//\n\nfunc.func @simple_store(%arg0 : f32) -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Store  \"Function\" %0, %arg0 : f32\n  spirv.Store  \"Function\" %0, %arg0 : f32\n  return\n}\n\n// CHECK-LABEL: @volatile_store\nfunc.func @volatile_store(%arg0 : f32) -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Store  \"Function\" %0, %arg0 [\"Volatile\"] : f32\n  spirv.Store  \"Function\" %0, %arg0 [\"Volatile\"] : f32\n  return\n}\n\n// CHECK-LABEL: @aligned_store\nfunc.func @aligned_store(%arg0 : f32) -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // CHECK: spirv.Store  \"Function\" %0, %arg0 [\"Aligned\", 4] : f32\n  spirv.Store  \"Function\" %0, %arg0 [\"Aligned\", 4] : f32\n  return\n}\n\n"
+    nil nil]
+   ["spirv.Variable init (SPIRV/IR/memory-ops.mlir#40)"
+    "\n\nfunc.func @variable_init_normal_constant() -> () {\n  // CHECK: %[[cst:.*]] = spirv.Constant\n  %0 = spirv.Constant 4.0 : f32\n  // CHECK: spirv.Variable init(%[[cst]]) : !spirv.ptr<f32, Function>\n  %1 = spirv.Variable init(%0) : !spirv.ptr<f32, Function>\n  return\n}\n\n"
+    nil nil]
+   ["spirv.Variable bind (SPIRV/IR/memory-ops.mlir#49)"
+    "\n\nfunc.func @variable_bind() -> () {\n  // expected-error @+1 {{cannot have 'descriptor_set' attribute (only allowed in spirv.GlobalVariable)}}\n  %0 = spirv.Variable bind(1, 2) : !spirv.ptr<f32, Function>\n  return\n}\n\n"
+    '[(op [] func.func [] :props {:sym_name "variable_bind" :function_type (fn [] [])}
+          :regions [(region (block nil []
+                                   (op [%0] spirv.Variable []
+                                       :props {:storage_class (dialect-attr "spirv" "storage_class" {:value "Function"})}
+                                       :attrs {:descriptor_set (int 1 i32) :binding (int 2 i32)}
+                                       :type (fn [] [(opaque-type "spirv" "ptr<f32, Function>")]))
+                                   (op [] func.return [] :type (fn [] []))))]
+          :type (fn [] []))]
+    nil]
+   ["spirv.Variable built_in (SPIRV/IR/memory-ops.mlir#51)"
+    "\n\nfunc.func @variable_builtin() -> () {\n  // expected-error @+1 {{cannot have 'built_in' attribute (only allowed in spirv.GlobalVariable)}}\n  %1 = spirv.Variable built_in(\"GlobalInvocationID\") : !spirv.ptr<vector<3xi32>, Function>\n  return\n}\n\n"
+    nil nil]
+   ["spirv.Load and spirv.Store, the pointer type built from the storage class"
+    "func.func @ls(%v: f32) {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  spirv.Store \"Function\" %0, %v [\"Aligned\", 4] : f32\n  %1 = spirv.Load \"Function\" %0 [\"Volatile\"] {foo} : f32\n  return\n}\n"
+    '[(op [] func.func [] :props {:function_type (fn [f32] []) :sym_name "ls"}
+          :regions [(region (block nil [[%v f32]]
+                                   (op [%0] spirv.Variable []
+                                       :props {:storage_class (dialect-attr "spirv" "storage_class" {:value "Function"})}
+                                       :type (fn [] [(opaque-type "spirv" "ptr<f32, Function>")]))
+                                   (op [] spirv.Store [%0 %v]
+                                       :props {:memory_access (dialect-attr "spirv" "memory_access" {:value ["Aligned"]}) :alignment (int 4 i32)}
+                                       :type (fn [(opaque-type "spirv" "ptr<f32, Function>") f32] []))
+                                   (op [%1] spirv.Load [%0]
+                                       :props {:memory_access (dialect-attr "spirv" "memory_access" {:value ["Volatile"]})} :attrs {:foo unit}
+                                       :type (fn [(opaque-type "spirv" "ptr<f32, Function>")] [f32]))
+                                   (op [] func.return [] :type (fn [] []))))]
+          :type (fn [] []))]
+    nil]
+   ["spirv.mlir.loop in a function (Conversion/ControlFlowToSCF/invalid.mlir#0)"
+    "// RUN: mlir-opt --lift-cf-to-scf -split-input-file --verify-diagnostics %s\n\n// Regression test: spirv.BranchConditional inside a spirv.mlir.loop region\n// must produce a clean diagnostic rather than an assertion crash.\n\nfunc.func @spirv_loop_no_crash(%cond: i1) {\n  spirv.mlir.loop {\n    spirv.Branch ^bb1\n  ^bb1:\n    // expected-error@below {{cannot convert unknown control flow op to structured control flow}}\n    spirv.BranchConditional %cond, ^bb2, ^bb3\n  ^bb2:\n    spirv.Branch ^bb1\n  ^bb3:\n    spirv.mlir.merge\n  }\n  return\n}\n"
+    nil :engine]
+   ["spirv.Variable, Load, Store, loop (Conversion/ControlFlowToSCF/unknown-cf-op.mlir#0)"
+    "// RUN: mlir-opt --lift-cf-to-scf %s -verify-diagnostics -split-input-file\n\n// Verify that --lift-cf-to-scf does not crash when it encounters an\n// unknown control-flow op (not cf.cond_br or cf.switch) in a multi-block\n// region. Instead it should emit a clean error.\n// See: https://github.com/llvm/llvm-project/issues/120883\n\n// The spirv.BranchConditional op implements BranchOpInterface but is not\n// handled by ControlFlowToSCFTransformation::createStructuredBranchRegionOp.\n// Previously, blocks were moved into temporary Region objects before the\n// failure was detected, and the Region destructor would assert because the\n// moved blocks still had live predecessor references.\n\nfunc.func private @unknown_cf_in_loop(%arg0: f32) -> (i32, i32) {\n  %cst0_i32 = spirv.Constant 0 : i32\n  %cst-1_i32 = spirv.Constant -1 : i32\n  %0 = spirv.Variable : !spirv.ptr<i32, Function>\n  %1 = spirv.Variable : !spirv.ptr<i32, Function>\n  spirv.mlir.loop {\n    spirv.Branch ^bb1(%cst0_i32, %cst-1_i32 : i32, i32)\n  ^bb1(%3: i32, %4: i32):  // 2 preds: ^bb0, ^bb2\n    %5 = spirv.SLessThan %3, %cst-1_i32 : i32\n    // expected-error@below {{'spirv.BranchConditional' op cannot convert unknown control flow op to structured control flow}}\n    spirv.BranchConditional %5, ^bb2, ^bb3\n  ^bb2:  // pred: ^bb1\n    %6 = spirv.IAdd %3, %4 : i32\n    spirv.Store \"Function\" %0, %6 : i32\n    %7 = spirv.IAdd %3, %cst0_i32 : i32\n    spirv.Branch ^bb1(%7, %6 : i32, i32)\n  ^bb3:  // pred: ^bb1\n    spirv.mlir.merge\n  }\n  %2 = spirv.Load \"Function\" %1 : i32\n  %3 = spirv.Load \"Function\" %0 : i32\n  return %3, %2 : i32, i32\n}\n"
+    nil :engine]
+])
 
 ;; [label TEXT message]: the parsers' own diagnostics, MLIR's words
 (def error-cases
@@ -279,7 +355,28 @@
    ["transform semi-function type" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %res = transform.structured.generalize %arg0 : !transform.any_op -> !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
     "expected '('"]
    ["transform multitile_sizes types" "transform.named_sequence @s(%arg0: !transform.any_op, %arg1: !transform.any_op) {\n  %low, %high, %split = transform.structured.multitile_sizes %arg0 { target_size = 3, dimension = 0 } : (!transform.any_op, !transform.any_op) -> !transform.any_op\n  \"transform.yield\"() : () -> ()\n}\n"
-    "expects a trailing functional type with one argument and one result"]])
+    "expects a trailing functional type with one argument and one result"]
+   ;; E1j (queue 633): the SPIR-V parsers of ops/spirv.ae's E1j section, the pinned sections by file and E1's own
+   ["spirv.Variable result type (SPIRV/IR/memory-ops.mlir#52)"
+    "\n\nfunc.func @expect_ptr_result_type(%arg0: f32) -> () {\n  // expected-error @+1 {{expected spirv.ptr type}}\n  %0 = spirv.Variable : f32\n  return\n}\n\n"
+    "expected spirv.ptr type"]
+   ["spirv.Load memory access case (SPIRV/IR/memory-ops.mlir#23)"
+    "\n\nfunc.func @load_unknown_memory_access() -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // expected-error @+1 {{custom op 'spirv.Load' invalid memory_access attribute specification: \"Volatile|Something\"}}\n  %1 = spirv.Load \"Function\" %0 [\"Volatile|Something\"] : f32\n  return\n}\n\n"
+    "custom op 'spirv.Load' invalid memory_access attribute specification: \"Volatile|Something\""]
+   ["spirv.Store operand count (SPIRV/IR/memory-ops.mlir#31)"
+    "\n\nfunc.func @simple_store_missing_operand(%arg0 : f32) -> () {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  // expected-error @+1 {{custom op 'spirv.Store' expected 2 operands}}\n  spirv.Store  \"Function\" %0 : f32\n  return\n}\n\n"
+    "custom op 'spirv.Store' expected 2 operands"]
+   ["spirv.Load storage class" "func.func @l() {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  %1 = spirv.Load \"Fun\" %0 : f32\n  return\n}\n"
+    "custom op 'spirv.Load' invalid storage_class attribute specification: \"Fun\""]
+   ["spirv.Load storage class kind" "func.func @l() {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  %1 = spirv.Load [\"Function\"] %0 : f32\n  return\n}\n"
+    "custom op 'spirv.Load' expected storage_class attribute specified as string"]
+   ["spirv.Load alignment after Aligned" "func.func @l() {\n  %0 = spirv.Variable : !spirv.ptr<f32, Function>\n  %1 = spirv.Load \"Function\" %0 [\"Aligned\"] : f32\n  return\n}\n"
+    "expected ','"]
+   ["spirv.mlir.loop control keyword" "func.func @l() {\n  spirv.mlir.loop control(Unrol) {\n  }\n  return\n}\n"
+    "custom op 'spirv.mlir.loop' invalid loop_control attribute specification: Unrol"]
+   ["spirv.BranchConditional weight kind" "func.func @b() {\n  %true = spirv.Constant true\n  spirv.BranchConditional %true [\"a\", 10], ^one, ^two\n^one:\n  spirv.Return\n^two:\n  spirv.Return\n}\n"
+    "custom op 'spirv.BranchConditional' invalid kind of attribute specified"]
+])
 
 ;; [label TEXT op-name message-or-nil]: a registration's :verify (the C++ verify() ported) on the section's first op of that
 ;; name (op-name :section: the whole section's asm/verify-failure): nil when it verifies, else the message MLIR's

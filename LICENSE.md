@@ -2234,6 +2234,10 @@ covers what.
   used); the test texts are Arbace's own and the pinned tests' (each cites its file); all from `llvm-project-23.1.5.src.tar.xz`
   (the pin of `test/mlir/corpora.edn`), rule for rule, under the Apache License 2.0 with the LLVM Exceptions (section "LLVM
   (clang)" below); written by hand; no code is copied.
+  Since queue 633's E1j (track E1, doc/mlir/OPS-E1.md) `spirv.ae`'s E1j section also ports `mlir/lib/Dialect/SPIRV/IR/ControlFlowOps.cpp`
+  (`parseControlAttribute`, `LoopOp`, `BranchConditionalOp`), `MemoryOps.cpp` (`VariableOp`, `LoadOp`, `StoreOp`, the memory
+  access attributes), `SPIRVDialect.cpp`'s `print(PointerType)` and `SPIRVBase.td`'s StorageClass, LoopControl and MemoryAccess,
+  with E1's cases in `test/mlir/ops_e1.ae` and `test/mlir/controls-ops-e1.edn`; the same pin and license, by hand, no code copied.
 - `arbace/repr/mlir/bytecode.ae`, `bytecode_io.ae`, `bytecode_td.ae`, `bytecode_builtin.ae`, `bytecode_read.ae`,
   `bytecode_write.ae`, `bytecode_dialects.ae`, `bytecode_llvm.ae` (L2), `bytecode_props.ae` (L3) and `bytecode_quant.ae` (L4), and `apfloat.ae` (shared with the printer's entry above since queue 633's
   L2) (`arbace.repr.mlir.bytecode` and its parts: MLIR's bytecode, ML7, queue 633 track L, doc/mlir/BYTECODE.md),

@@ -1016,6 +1016,81 @@ transform.foreach for its static method, which the user's record refutes (#0, #1
 **Left.** Nothing of the oracle's text judges: combined with P5 neither has a failure. A generic op's `<{...}>` holding an inherent attribute of another kind fails mlir-opt's parse
 (`setPropertiesFromAttr`), K's `verify-properties-conversion` at the resolution: left as K has it.
 
+## E1j: the read cell's deferred rows (2026-12-09)
+
+On `mlir2-E1-ops`, `mlir2-1208` `3280daa76` (E1i merged) fast-forwarded. The task: the MLIR row's read cell reads
+16,254 pass / 5 by design / 122 deferred (1,187 n/a) at `mlir2-row` `b7b39bb25`; list the 122 by class and by owner, as
+`bin/reap` judges them, post the list on the board, and take E1's: the custom parsers and printers they need.
+
+**1. The list** (`.tmp/e1/e1j/list-deferred.ae`, not committed: reap.main's own `judge-cell` on `[:mlir :read]` of the row's
+`test/reap/cells.edn`, its records and classes read from the row's tree; no `bin/reap` run). Of the 122:
+- read (`test/mlir/read-results.edn`), 2, `:tier-2-op`: `Conversion/ControlFlowToSCF/invalid.mlir#0` (`spirv.mlir.loop`) and
+  `unknown-cf-op.mlir#0` (`spirv.Variable`): SPIR-V's C++ parsers, custom ops, E1's;
+- diag (`test/mlir/diag-results.edn`), 120, the verifier's, M's: `:not-ported` 79 (NVVM's, ROCDL's and Bufferization's attribute
+  and op verifiers, the transform dialect's match ops, Linalg's transform ops, `IR/invalid-properties`, `IR/dynamic`,
+  `IR/test-verification-order`), `:op-verifier` 37 (NVVM's target checks, `wmma`, `ldmatrix`, `structured.interchange`),
+  `:ods-refused` 3 (`test.fallthrough_br` twice, `arm_sme.intr.read.horiz`), `:reader-diverges` 1 (`Linalg/invalid.mlir#181`);
+- D's: none. `:custom-syntax`, `:custom-cpp`, `:format-engine`, `:custom-directive`, `:canonical-invalid` (read) and
+  `:custom-not-ported` (diag) hold no row.
+With M5's diag record (`mlir2-M-verify` `bd4419ae3`) in place of the row's, the same judge gives 16,570 / 5 / 2 (991 n/a): M5
+closes the 120; the 2 left were E1's. Posted on the board at 08:20:12Z.
+
+**2. SPIR-V's five ops** (`arbace/repr/mlir/ops/spirv.ae`, track P's file, an E1j section appended after P's registry, announced
+on the board; DECISION 633-E1-36). Each a hand port at the pin of what the two sections use:
+- `spirv.mlir.loop` (ControlFlowOps.cpp: `parseControlAttribute`, `LoopOp::parse`, `LoopOp::print`): `control(KEYWORD)`, else
+  `#spirv.loop_control<None>`; `-> TYPES` by `parseTypeList` (not `parseOptionalArrowTypeList`: no parenthesized list); the
+  region without entry arguments, printed with its terminators;
+- `spirv.BranchConditional` (`BranchConditionalOp::parse`, `print`): the condition resolved as `i1`, the optional weights
+  `[T, F]` each an `IntegerAttr` of `i32` (`invalid kind of attribute specified` else), the two successors with their operands,
+  `operandSegmentSizes` `[1, nT, nF]`; the print without an attribute dictionary, as the C++'s;
+- `spirv.Variable`, `spirv.Load`, `spirv.Store` (MemoryOps.cpp: `VariableOp`, `LoadOp`, `StoreOp`, `parseMemoryAccessAttributes`,
+  `printMemoryAccessAttribute`): the storage class by SPIRVParsingUtils.h's `parseEnumStrAttr` (a string, symbolized; its two
+  messages), `spirv::PointerType::get(T, SC)` as the text SPIRVDialect.cpp's `print(PointerType)` gives, `!spirv.ptr<T, SC>`
+  (the forms hold SPIR-V's types opaque), `["ACCESS"(, ALIGN)?]` with `Aligned`'s alignment, Variable's `init(%v)` resolved to
+  the pointee and its `storage_class` from the result type, its decorations by P's `parse-variable-decorations` and
+  `print-variable-decorations`; Store's attribute dictionary printed after its type, as the C++ does;
+- the enums from SPIRVBase.td: StorageClass (an I32 enum), LoopControl and MemoryAccess (bit enums: `None` 0, `|`-joined
+  cases trimmed, stringified in the attribute's declaration order, as EnumsGen generates them).
+
+**3. Cases and controls** (`test/mlir/ops_e1.ae`, `test/mlir/controls-ops-e1.edn`): 12 section cases, judged by the read
+level's judges (9 pinned sections of `Dialect/SPIRV/IR/control-flow-ops.mlir` and `memory-ops.mlir`, E1's own Load/Store
+section, the two rows), 4 with their forms written out (the loop's control, the weights, a Variable's `bind`, the pointer type
+Load and Store build); 8 error cases (the pinned `expected spirv.ptr type`, `invalid memory_access attribute specification:
+"Volatile|Something"`, `expected 2 operands`; E1's own for the storage class's two messages, `expected ','` after `Aligned`, the
+loop's control keyword, a weight's kind); 8 negative controls, each must differ: each of the five printers muted
+(`:mute-printer`, the loop's twice, once on the row), a case's forms against another's, a parser's message against another's.
+The pinned SPIR-V files' other sections, read once by a probe (`.tmp/e1/e1j/probe-spirv.ae`, not committed): every
+parse-level `expected-error` among the sections that use the five ops is MLIR's message; the rest are the verifiers'
+(SPIR-V's, not ported: tier 2) or `spirv.mlir.selection`'s (not ported: no row needs it).
+
+**Measured** (through the guard, one process at a time, 2026-12-09):
+- `bin/repr-mlir roundtrip --record` (08:30:02Z-08:33:10Z, 10,138 sections in 113 s, 2.5 GB peak): exactly the two rows move,
+  `:fail` to `:pass`; core-conversion 784 of 785 (1 `:printer-elides`), core tier 8,808 pass, 2 `:empty-entry-block`, 533
+  `:expects-errors`, samples 10 of 10; `:tier-2-op` closed in `test/mlir/divergences-read.edn` (a header line says so).
+- `bin/repr-mlir diag check --verify expects valid` (08:33:27Z-08:43:11Z): expects 1,947 pass, 119 fail, 3 refused, 654 left,
+  valid 4,707 / 0, no row moved, every control as it must: `test/mlir/diag-results.edn` holds as recorded (no re-record: M5's
+  record, `bd4419ae3`, is the next).
+- `bin/repr-mlir ops-test` (08:28:58Z-08:29:13Z): 1,460 ok, 0 failing (1,428 before: the 32 E1j lines).
+- Then `roundtrip` plain (08:43:26Z, holds the new record, every control as it must), `print-check` (179 of 184, 5 refused,
+  25 controls), `ops-test` again, the oracle bundle packed and the user's record ingested (08:47:45Z-08:48:15Z), both oracle
+  judges plain (generic and canonical: ok, 5,980 pass, 0 fail, 1,543 expected-error, holding their records; ended
+  08:50:41Z).
+- The read cell, by reap.main's `judge-cell` over the row's `cells.edn` with this tree's records: 16,256 / 5 / 120 (1,187 n/a),
+  the 120 M's; with M5's diag record in place, 16,572 / 5 / 0 (991 n/a).
+
+**DECISION 633-E1-36 (SPIR-V's ops the two rows need, in SPIR-V's file).** D5 left the two rows `:deferred` as tier 2's (MLS3
+(a)); the coordinator's E1j brief gives custom ops' rows to E1, so the two are taken. Ported: the five ops the two sections
+write in a C++ form, each whole at the pin (both bit enums whole, Load's and Store's memory access whole, Variable's
+initializer and decorations), and nothing else of SPIR-V's C++ syntax (`spirv.mlir.selection`, the other memory ops, SPIR-V's
+verifiers stay tier 2's: no row of the cell needs them). Placed as a section of P's `ops/spirv.ae`, with its own registry lines,
+beside the helpers it calls (`parse-enum-keyword-attr`, `parse-variable-decorations`, `print-variable-decorations`,
+`spirv-type?`, `top-level-split`). Rejected: a namespace of E1's own (it would need a line in `dialects.ae`'s load list and P's
+private helpers by var); generalizing P's `function_control` helpers into the bit-enum ones (P's lines changed in a parallel
+track's file: the new `symbolize-bit-enum` and `stringify-bit-enum` stand beside them).
+
+**Left.** None of the read cell's deferred rows is E1's: the 120 are the verifier's, M's, and M5's record closes them. Of
+SPIR-V's C++ syntax, what no row of the matrix holds.
+
 ## 23.1.7 against the pin
 
 None found. The VM's LLVM 23.1.7 (`/usr/lib/llvm23`) has no MLIR (no `mlir-opt`, no headers, no library), so no oracle run was
@@ -1034,4 +1109,6 @@ Parser.cpp, Token.cpp, Verifier.cpp, FunctionInterfaces.h, Arith's Utils.cpp, Di
 pinned tests' `expected-error`, `expected-note`, `expected-remark` and `expected-warning` texts.
 E1i the same: none found; every model read from the pinned sources (Operation.cpp, OpDefinitionsGen.cpp, Parser.cpp,
 mlir-linalg-ods-yaml-gen.cpp, LinalgInterfaces.cpp, LLVMOps.td, TransformOps.td); the user's record of Homebrew's mlir-opt
-23.1.7 agrees with the pin on every row that moved.
+23.1.7 agrees with the pin on every row that moved. E1j the same: none found; every port read from the pinned sources
+(ControlFlowOps.cpp, MemoryOps.cpp, SPIRVParsingUtils.h, SPIRVDialect.cpp, SPIRVBase.td); the pinned cases' messages are the
+SPIR-V tests' `expected-error` texts, E1's own the C++'s `emitError` texts.
