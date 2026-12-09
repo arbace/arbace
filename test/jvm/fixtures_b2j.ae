@@ -1,0 +1,199 @@
+;; b2j's fixtures (doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, JV8): the bytecode shapes javac never emits (jsr/ret, values left
+;; on the operand stack across merges, uninitialized objects across branches, unstructured monitors, condy and indy with the
+;; loader's bootstraps, the dup family, version 49's inference, odd handler tables, extreme switches and wide locals, narrowing
+;; stores, invokeinterface on an Object), each test/jvm/fixtures/b2j/NAME.ae a file of classes as JVM forms (doc/jvm/SPEC.md §7,
+;; the symbolic layer; a `jvm/class-file` form, §2, is taken as it is), assembled by repr/jvm's assembler and run as class files
+;; by the executable's own loader (arbace.jvm.run, bin/jvmi run). test/jvm/fixtures/b2j/expected.edn holds what the JVMS states,
+;; {NAME {:main CLASS :status N :stdout "..." :stderr-first-line "..."}} (no :stderr-first-line: nothing on stderr), taken from
+;; the loader's runs where the loader keeps the JVMS. Where it does not, the loader's run is noted beside the JVMS's:
+;; :loader-differs {:stdout "..." :why "the JVMS's rule" :since "the executable"} (its :status and :stderr-first-line when they
+;; differ too), and the loader is judged against it (LOADER-DIFFERS, not a failure). :unspecified "WHY" marks a run where the
+;; JVMS allows another behaviour (the expected one is the loader's). A fixture the loader rejects on purpose carries :rejects, a
+;; text its message holds; one rejected without it fails. b2j's unit harness uses them so: each class lifted to Java forms by
+;; b2j, interpreted, and its main's status, stdout and stderr's first line compared with expected.edn's plain expectation, the
+;; JVMS's (never :loader-differs). A script on the tools' host, from the checkout:
+;;
+;;   EXE test/jvm/fixtures_b2j.ae make DIR              every fixture assembled into DIR/NAME/CLASS.class
+;;   EXE test/jvm/fixtures_b2j.ae check DIR [NAME...]   each run by the loader (JVMI_EXE, else this executable) from DIR/NAME and
+;;                                                       judged against expected.edn (with :loader-differs where it is); the
+;;                                                       negative controls (each run judged against the next fixture's
+;;                                                       expectation, where the two differ) must fail; exit 1 on a failure
+;;   EXE test/jvm/fixtures_b2j.ae record DIR [NAME...]  the runs written into expected.edn (:main, :rejects and :unspecified
+;;                                                       kept; under :loader-differs the run goes there, the JVMS's
+;;                                                       expectation kept; a new fixture's :main its first class)
+;;
+;; with ARBACE_PATH the checkout (bin/lib/tools.bash's arbace_tool sets it). JOBS runs at once (FIXTURES_JOBS, default 3).
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.fixtures-b2j
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.repr.jvm.full :as full]
+            [arbace.string :as str]))
+
+(def src-dir "test/jvm/fixtures/b2j")
+(def expected-file (str src-dir "/expected.edn"))
+
+(defn- fixture-names []
+  (sort (keep (fn [^java.io.File f]
+                (let [n (.getName f)] (when (and (.endsWith n ".ae")) (subs n 0 (- (count n) 3)))))
+              (.listFiles (java.io.File. ^String src-dir)))))
+
+(defn- class-forms [nm]
+  (read-string (str "[" (slurp (str src-dir "/" nm ".ae")) "\n]")))
+
+(defn- class-name [form]
+  (if (= 'jvm/class (first form))
+    (:this (second form))
+    ;; :full forms: this's Class entry's Utf8
+    (let [pool (into {} (rest (some #(when (and (seq? %) (= 'pool (first %))) %) form)))
+          hdr (some #(when (and (map? %) (contains? % :this)) %) (drop 2 form))]
+      (second (pool (second (pool (:this hdr))))))))
+
+(defn- class-bytes ^bytes [form]
+  (if (= 'jvm/class (first form)) (jvm/assemble form) (full/encode form)))
+
+(defn make [dir]
+  (doseq [nm (fixture-names)]
+    (doseq [f (class-forms nm)]
+      (let [cn (class-name f)
+            out (java.io.File. (str dir "/" nm "/" cn ".class"))]
+        (.mkdirs (.getParentFile out))
+        (try (jvm/spit-bytes (str out) (class-bytes f))
+             (catch Throwable e
+               (throw (ex-info (str nm "/" cn ": " (.getMessage e)) {}))))))
+    (println "made" nm)))
+
+(defn- exe ^String []
+  (or (System/getenv "JVMI_EXE") (.getCanonicalPath (java.io.File. "/proc/self/exe"))))
+
+(defn- first-line [^String s]
+  (let [l (first (str/split-lines s))] (when-not (str/blank? l) l)))
+
+(defn run-one
+  "The loader's run of fixture nm's main from DIR/nm: {:status :stdout :stderr-first-line}."
+  [dir nm main]
+  (let [d (str dir "/" nm)
+        o (java.io.File. (str d ".stdout"))
+        e (java.io.File. (str d ".stderr"))
+        pb (ProcessBuilder. ^java.util.List [(exe) "-m" "arbace.jvm.run" "-cp" d (str main)])
+        env (.environment pb)]
+    (when-not (.get env "ARBACE_PATH") (.put env "ARBACE_PATH" (System/getProperty "user.dir")))
+    (.redirectOutput pb o)
+    (.redirectError pb e)
+    (.redirectInput pb (java.io.File. "/dev/null"))
+    (let [p (.start pb)
+          done (.waitFor p 120 java.util.concurrent.TimeUnit/SECONDS)
+          _ (when-not done (.destroyForcibly p) (.waitFor p))
+          err (slurp e)]
+      (cond-> {:status (if done (.exitValue p) :timeout) :stdout (slurp o)}
+        (first-line err) (assoc :stderr-first-line (first-line err))))))
+
+(defn- loader-exp
+  "The expectation the loader is held to: the JVMS's, with :loader-differs's run in place where it is."
+  [e]
+  (if-let [ld (:loader-differs e)] (merge e (select-keys ld [:status :stdout :stderr-first-line])) e))
+
+(defn judge
+  "nil when the run is the expected one, else why not."
+  [exp run]
+  (cond
+    (nil? exp) "no expected run"
+    (not= (:status exp) (:status run)) (str "status " (:status run) ", expected " (:status exp))
+    (not= (:stdout exp) (:stdout run)) (str "stdout " (pr-str (:stdout run)) ", expected " (pr-str (:stdout exp)))
+    (not= (:stderr-first-line exp) (:stderr-first-line run))
+    (str "stderr " (pr-str (:stderr-first-line run)) ", expected " (pr-str (:stderr-first-line exp)))
+    (and (= 126 (:status run)) (not (:rejects exp))) "rejected by the loader, not marked :rejects"
+    (and (:rejects exp) (not (str/includes? (str (:stderr-first-line run)) (:rejects exp))))
+    (str "not rejected with " (pr-str (:rejects exp)))))
+
+(defn verdict
+  "[kind why] of the loader's run r of a fixture expected e: :pass, :loader-differs (the JVMS's run differs, :loader-differs's
+  is the run), :fail."
+  [e r]
+  (let [why (judge e r)]
+    (cond
+      (nil? why) [:pass (when (:loader-differs e) "the loader now keeps the JVMS: drop :loader-differs")]
+      (:loader-differs e) (if-let [lwhy (judge (loader-exp e) r)]
+                            [:fail (str lwhy " (against :loader-differs)")]
+                            [:loader-differs (:why (:loader-differs e))])
+      :else [:fail why])))
+
+(defn- run-all [dir names expected]
+  (let [jobs (Long/parseLong (or (System/getenv "FIXTURES_JOBS") "3"))
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec names))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        work (fn [] (loop [] (when-let [nm (.poll q)]
+                               (let [main (get-in expected [nm :main])]
+                                 (.put out nm (if main (run-one dir nm main) {:status :no-main :stdout ""})))
+                               (recur))))
+        fs (doall (repeatedly jobs #(future (work))))]
+    (doseq [f fs] @f)
+    (into (sorted-map) out)))
+
+(defn- expected [] (read-string (slurp expected-file)))
+
+(defn- pick [args] (if (seq args) (map symbol args) (map symbol (fixture-names))))
+
+(def ^:private run-keys [:status :stdout :stderr-first-line])
+
+(defn check [dir & args]
+  (let [exp (expected)
+        names (pick args)
+        runs (run-all dir names exp)
+        vs (into (sorted-map) (map (fn [[nm r]] [nm (verdict (exp nm) r)])) runs)
+        fails (filter #(= :fail (first (val %))) vs)
+        differs (filter #(= :loader-differs (first (val %))) vs)
+        extra (when-not (seq args) (remove (set (map symbol (fixture-names))) (keys exp)))
+        ;; the negative controls: each run against the next fixture's expectation (the loader's), where the two differ
+        ns (vec (keys runs))
+        controls (for [[a b] (map vector ns (rest ns))
+                       :when (not= (select-keys (loader-exp (exp a)) run-keys) (select-keys (loader-exp (exp b)) run-keys))]
+                   [a b (judge (loader-exp (exp b)) (runs a))])
+        bad-controls (filter #(nil? (nth % 2)) controls)]
+    (doseq [[nm [k why]] vs]
+      (println (case k :pass "pass" :loader-differs "LOADER-DIFFERS" :fail "FAIL") nm (if why (str "- " why) "")))
+    (doseq [nm extra] (println "FAIL" nm "- in expected.edn, no fixture"))
+    (doseq [[a b] bad-controls] (println "FAIL control:" a "judged against" b "passes"))
+    (println (str (- (count runs) (count fails) (count differs)) " of " (count runs) " fixtures pass, " (count differs)
+                  " where the loader differs from the JVMS as recorded, " (count fails) " fail; "
+                  (- (count controls) (count bad-controls)) " of " (count controls) " controls fail as they must"))
+    (System/exit (if (or (seq fails) (seq extra) (seq bad-controls) (empty? controls)) 1 0))))
+
+(defn- ordered
+  "A map's text, its keys in one order (:loader-differs)."
+  [m]
+  (str "{" (str/join " " (keep (fn [k] (when (contains? m k) (str k " " (pr-str (m k))))) [:status :stdout :stderr-first-line :why :since])) "}"))
+
+(defn record [dir & args]
+  (let [exp (reduce (fn [m nm] (if (get-in m [nm :main]) m (assoc-in m [nm :main] (symbol (class-name (first (class-forms nm)))))))
+                    (expected) (pick args))
+        runs (run-all dir (pick args) exp)
+        new (reduce (fn [m [nm r]]
+                      (let [e (m nm)]
+                        (assoc m nm
+                               (if-let [ld (:loader-differs e)]
+                                 ;; the JVMS's expectation kept, the loader's run noted beside it
+                                 (assoc e :loader-differs
+                                        (merge (select-keys ld [:why :since])
+                                               {:stdout (:stdout r)}
+                                               (into {} (filter (fn [[k v]] (not= v (e k))))
+                                                     (select-keys r [:status :stderr-first-line]))))
+                                 (merge (select-keys e [:main :rejects :unspecified]) (select-keys r run-keys))))))
+                    exp runs)
+        sb (StringBuilder. "{\n")]
+    (doseq [[nm e] (into (sorted-map) new)]
+      (.append sb (str " " nm "\n {"
+                       (str/join "\n  " (keep (fn [k] (when (contains? e k) (str k " " (if (map? (e k)) (ordered (e k)) (pr-str (e k))))))
+                                              [:main :status :stdout :stderr-first-line :rejects :unspecified :loader-differs]))
+                       "}\n")))
+    (.append sb "}\n")
+    (spit expected-file (str sb))
+    (doseq [[nm r] runs] (println nm (:status r) (pr-str (:stderr-first-line r))))))
+
+(let [[verb dir & more] *command-line-args*]
+  (case verb
+    "make" (make dir)
+    "check" (apply check dir more)
+    "record" (apply record dir more)
+    (do (println "fixtures_b2j: make DIR | check DIR [NAME...] | record DIR [NAME...]") (System/exit 2)))
+  (shutdown-agents))
