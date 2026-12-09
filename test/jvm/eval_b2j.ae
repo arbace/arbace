@@ -15,7 +15,11 @@
 ;; makes them, and the verdicts' own (each case's b2j result against the next case's eval verdict, which must disagree somewhere). On
 ;; the tools' host:
 ;;
-;;   EXE test/jvm/eval_b2j.ae [--record] [--partial] [--corpora C,...] [--ref FILE]... RESULTS...
+;;   EXE test/jvm/eval_b2j.ae [--record] [--partial] [--corpora C,...] [--ref FILE]... [--share FILE]... RESULTS...
+;;
+;; Rows of the corpus note (a case with no reference: the class files' run did not survive) and the ids of --share (the
+;; executable's share: cases its class files' way runs otherwise than the record, an environment's or an older runtime's) are
+;; counted and kept out of the judgment and the record.
 ;;
 ;; test/jvm/eval.ae's definitions are taken from it (its last form, the command, left out): one judgment for both ways.
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
@@ -73,14 +77,20 @@
       partial? (some #{"--partial"} args)
       corpora (when-let [c (first (opt "--corpora"))] (set (str/split c #",")))
       refs (opt "--ref")
+      ;; --share FILE (ID first on a line): the executable's share, cases that differ from the record on the class files' way on
+      ;; this executable (bin/jvmi check --way classfiles against check-eval.edn), kept out of b2j's judgment and record, counted
+      share (set (for [f (opt "--share") l (str/split-lines (slurp f)) :when (and (seq l) (not (str/starts-with? l "#")))]
+                   (first (str/split l #"\t"))))
       files (loop [[a & more] args out []]
               (cond (nil? a) out
-                    (#{"--corpora" "--ref"} a) (recur (rest more) out)
+                    (#{"--corpora" "--ref" "--share"} a) (recur (rest more) out)
                     (#{"--record" "--partial"} a) (recur more out)
                     :else (recur more (conj out a))))
       ref (into {} (for [f refs [id _ r why] (tsv-rows f) :when (not (re-find #"^(c\d{5}|control/)" id))]
                      [id (when (not= r "pass") [(keyword r) ((ev 'stable) why)])]))
       rows (mapcat tsv-rows files)
+      [notes rows] ((juxt filter remove) #(= "note" (second %)) rows)
+      [shared rows] ((juxt filter remove) #(contains? share (first %)) rows)
       [ctl rows] ((juxt filter remove) #((ev 'control?) (first %)) rows)
       by (group-by second rows)
       corpora (or corpora (set (keys by)))
@@ -126,6 +136,10 @@
         (println (format "  negative control: each case's b2j result against the next case's eval verdict, %d disagreeing" differ))
         (when (and (zero? differ) (not= (count (set (map first (vals vs)))) 1))
           (fail c "the verdicts' control: no disagreement (the comparison cannot tell)")))))
+  (when (seq notes)
+    (println "b2j eval: kept out of the record:" (count notes) "cases without a reference (the class files' run did not survive: the eval's own case)"))
+  (when (seq shared)
+    (println "b2j eval: the executable's share, kept out:" (count shared) "cases (--share):" (str/join " " (sort (map first shared)))))
   ;; the negative controls of the judges (rows c00001..., control/...): each must fail
   (doseq [[id _ r] ctl :when (= r "pass")]
     (fail "control passed:" id "(a case's b2j run judged against another case's verdict passes: the judge passes what differs)"))
