@@ -467,6 +467,94 @@ completed"):
   `Serializable` that javac writes threw `ClassCastException`: `Comparator.comparing`,
   `comparingInt`, `thenComparing`, `Map.Entry.comparingByKey` and the like failed on Go. *Accepted 2026-10-10, folded into J2G-SPEC §7.11.*
 
+## As built: JB1 (2026-12-07, branch `jb1-1207`): the closed world's small gaps
+
+The plan to complete java.base (the user's decision of 2026-12-07: the API complete first, then its behaviour; JB0
+measures the whole gap in [JAVA-BASE-SURVEY.md](JAVA-BASE-SURVEY.md), JB2 takes java.time.chrono's calendars, JB3
+the module system's types). JB1 takes the public types of java.base's exported packages that were absent from the
+closed world (`jdk/forms` and `go/arbace/jrt/manifest.edn` against the packages' public top-level types, measured on
+n3), the module-system and preview types left out. (The names JB1-JB5 of 2026-10-10's amendments above are an older
+series; this JB1 is the plan of 2026-12-07.)
+
+**Added, jdk26u's files unchanged** (`test/jrt/jrt_sources.ae`'s `jb1-sources`, KIND share; `bin/jrt-convert
+update`): java.lang's `BootstrapMethodError`, `ClassCircularityError`, `ClassFormatError` and `MatchException` (both
+stand-ins until now, `standin_lang.ae`: a translated class replaces its stand-in, as `NoSuchFieldException`'s),
+`EnumConstantNotPresentException`, `IO` (Java 25's console helper, over `StaticProperty.stdinEncoding` and
+`IOError`), `NoSuchFieldError`, `UnknownError`, `UnsupportedClassVersionError`, the source annotations `Override`
+and `SuppressWarnings`; `java.lang.reflect.InaccessibleObjectException`; java.io's `CharConversionException` (the
+Ghidra build's most frequent "not in the closed world", 15 times) and `Serial`; `java.util.RandomAccess` (until now
+declared from reflection as a marker interface, `arbace.j2g.model/reflectable-interface?`: now translated);
+java.util.spi's `ResourceBundleProvider` and `ResourceBundleControlProvider`; java.net.spi's
+`InetAddressResolverProvider`, with `sun.net.ResolverProviderConfiguration` (the one class its sealed
+`Configuration` permits), and `URLStreamHandlerProvider`.
+
+**jrt's own Java** (`overlay/jdk/java.base`, each with its header; picked up by `overlay-sources`):
+
+- `java.lang.ClassValue`: jdk26u's keeps its values in `Class.classValueMap`, a field the VM gives every class, with a
+  versioned cache; jrt's `Class` is hand-written Go without it. Here each `ClassValue` holds a `ConcurrentHashMap`
+  from `Class` to a state, an `Entry` (the value, null among them) or a `RemovalToken` (the removing thread), with a
+  lock-free read of a value first and one lock per `ClassValue` for every decision: jdk26u's protocol as its
+  specification states it. `get` notes the state, calls `computeValue` outside the lock, and associates the result
+  only when the state is unchanged or is a removal by the computing thread itself (a recursive `remove`, a no-op);
+  a value associated meanwhile wins and is returned (a recursive `get`'s too); otherwise it computes again; an
+  exception associates nothing. Classes are never unloaded in the Go build, so holding the value strongly keeps it
+  exactly as long as the JDK would. Alternatives: a field on jrt's Go `Class` (a map per class, as the JDK's) would
+  touch the hand-written class and its manifest for no observable gain; jdk26u's file with a variant would keep its
+  cache arrays and `ClassValueMap`'s weak entries, all of them about unloading.
+- `java.lang.runtime.ObjectMethods` and `SwitchBootstraps`: jdk26u's spin hidden classes (java.lang.classfile,
+  `defineHiddenClass`; ObjectMethods for components of non-final types, SwitchBootstraps always) and look up their
+  own private methods reflectively; the Go build has neither hidden classes nor private members in a JDK class's
+  member table. j2g compiles records' methods and switches statically, so these are reached only when a program calls
+  a bootstrap itself (through `MethodHandles.lookup()`). Each generated target is one handle made by
+  `jdk.internal.jrt.Invokers.handle(type, body)`, a new method of jrt's `Invokers` whose `Access` `MethodHandles`
+  registers over `MethodHandleImpl.adapter` (a handle whose invocation is a Java body over its boxed arguments). The
+  bodies do what jdk26u's combinators and generated code do, in their order: equals tests the same object, then the
+  instance, then the components from the last to the first, each getter on the first then the second argument, a
+  primitive by its wrapper's `equals` (`Float.compare`/`Double.compare` == 0), a reference null-safely; hashCode
+  `31 * h + hash` in component order; toString `Name[c=v, ...]`; typeSwitch `Objects.checkIndex(restart, n + 1)`,
+  -1 for null, the first matching label from the restart (a Class by `isNotValidPair`, unconditional exactness, a
+  primitive class's exactness through `ExactConversionsSupport`, else `isInstance`; a String by `equals`; an Integer
+  against a Number's `intValue` or a Character's char), else n; enumSwitch jdk26u's two paths (constants only: null
+  -1 before the index check, names compared at restart 0; with a Class label the type switch), its labels checked
+  as `EnumDesc.of` checks names. Argument checks and messages are jdk26u's text. Two recorded refusals: a
+  typeSwitch label of type `Enum.EnumDesc` cannot occur (jrt's `Enum` is hand-written and has no `EnumDesc`;
+  enumSwitch matches by name without it), and the preview labels (Long, Float, Double, Boolean) are refused as on a
+  JVM without `--enable-preview`: the Go build runs no preview feature.
+- `java.util.spi.AbstractResourceBundleProvider`: jdk26u's loads from the provider's module
+  (`Class.forName(Module, String)`, SharedSecrets' `JavaUtilResourceBundleAccess`, `Module.getResourceAsStream`) and
+  tries `Bundles.toOtherBundleName`; jrt's `Module` has none of these and jrt's own `ResourceBundle` neither the access
+  nor `Bundles`. As for a provider in the unnamed module (whose module's loader is its class's), the class format is
+  `Class.forName(name, false, provider's loader)` and the bundle made by its public constructor
+  (`ResourceBundleProviderHelper.newResourceBundle`'s rule), the properties format the provider class's resource by
+  its absolute name; no other bundle name.
+
+**Left out, proposed:** JBS21: jdk26u's preview APIs, `java.security.PEMDecoder` and `PEMEncoder` (`@PreviewFeature
+PEM_API` in 26) and `java.util.concurrent.StructuredTaskScope` and `StructureViolationException`
+(`STRUCTURED_CONCURRENCY`), stay outside the world while the Go build runs no preview feature: no program compiled
+without `--enable-preview` can name them, and their APIs still change between releases; take them when they leave
+preview. JBS22 (behaviour, after the API): the providers these SPIs name are not consulted yet: jrt's
+`ResourceBundle.getBundle` asks no `ResourceBundleControlProvider` (jdk26u's `ResourceBundleControlProviderHolder`),
+`URL`'s variant finds no `URLStreamHandlerProvider` (`lookupViaProviders` returns null) and `InetAddress`'s variant
+loads no `InetAddressResolverProvider`; jrt's `ServiceLoader` (the build's registry) can serve all three. JBS23: the
+nested public types of java.base's packages (`Enum.EnumDesc` among them) were not in this measurement, which took
+the top-level types; JB0's survey measures them.
+
+**Proof** (`test/java/jls/`, the JLS corpus's own verdict, golden files reviewed in `golden.edn`): `ClassValues`
+(compute, cache, remove, null values, recursive remove and get, an exception, a remove by another thread during a
+computation, eight threads agreeing), `BaseErrors` (every added error's constructors, messages, causes and
+superclasses; a record pattern's MatchException), `BaseTypes` (the annotations' retention and targets and their
+absence at run time, RandomAccess's implementations, IO's print and println), `RuntimeBootstraps` (ObjectMethods'
+three bootstraps as call sites and handles, getter order, checks; typeSwitch and enumSwitch with restarts, null,
+primitive labels, checks), `SpiProviders` (ServiceLoader finding no provider of the four SPIs; a provider of each
+made and used directly; AbstractResourceBundleProvider's formats). Recorded on jdk26u's JDK (t08759-t08763). The
+overlays were first run on the JDK itself, patched into java.base over a JDK-side `Invokers.handle`: the same output
+for all five programs. Finding one provider through `ServiceLoader` cannot be expressed in this corpus (a jls program
+has no `META-INF/services` resource; jrt's registry is the build's); `test/programs/` can (JBS24).
+
+**Checks so far:** `bin/jrt-convert update` (4047 files, 0 failures; 24 forms added); `bin/jrt-convert vet --classes`
+of the new and changed classes, 0 refused; j2g's analysis of the five programs (`bin/java-check --analyze-only`), 0
+refused. The interpreted and compiled runs need an executable of this world (`bin/arbace-go --gate-build`): pending.
+
 ## Decisions for the user
 
 - Whether `doc/go/java-base-coverage.edn` is regenerated in the freeze's checklist (it needs

@@ -17,6 +17,10 @@
  * exactly (its type equal to the site's, else WrongMethodTypeException) or after asType to the
  * site's type (invoke). java.lang.invoke registers its side (the Access below) in MethodHandles'
  * static initializer, as jdk.internal.access.SharedSecrets' accessors are registered.
+ * Since JB1 (doc/go/JAVA-BASE.md, "As built: JB1") also handle(type, body): a method handle of a type whose
+ * invocation is a Java body over its boxed arguments (java.lang.invoke's MethodHandleImpl.adapter), so that jrt's
+ * own Java outside java.lang.invoke (java.lang.runtime's ObjectMethods and SwitchBootstraps) makes the handles the
+ * JDK spins as hidden classes, without reflection.
  * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package jdk.internal.jrt;
@@ -34,6 +38,12 @@ public final class Invokers {
         MethodHandles.Lookup lookup(Class<?> caller);
         Object invokeExact(MethodHandle mh, MethodType site, Object[] args) throws Throwable;
         Object invoke(MethodHandle mh, MethodType site, Object[] args) throws Throwable;
+        MethodHandle handle(MethodType type, Body body);
+    }
+
+    /** A handle's invocation: its arguments, each boxed as its parameter type boxes it, to its result, boxed (null for void). */
+    public interface Body {
+        Object apply(Object[] args) throws Throwable;
     }
 
     private static volatile Access access;
@@ -56,6 +66,11 @@ public final class Invokers {
     /** MethodHandles.lookup() in code of class caller. */
     public static MethodHandles.Lookup lookup(Class<?> caller) {
         return access().lookup(caller);
+    }
+
+    /** A method handle of type type whose invocation is body (JB1). */
+    public static MethodHandle handle(MethodType type, Body body) {
+        return access().handle(type, body);
     }
 
     private static MethodType site(Class<?> rtype, Class<?>[] ptypes) {

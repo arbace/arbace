@@ -57,6 +57,12 @@ public class MethodHandles {
                 return Objects.requireNonNull(mh).invokeExactFrom(site, args);
             }
             @Override
+            public MethodHandle handle(MethodType type, jdk.internal.jrt.Invokers.Body body) {
+                MethodHandleImpl.checkType(Objects.requireNonNull(type));
+                Objects.requireNonNull(body);
+                return adapter(type, body::apply);
+            }
+            @Override
             public Object invoke(MethodHandle mh, MethodType site, Object[] args) throws Throwable {
                 return Objects.requireNonNull(mh).invokeFrom(site, args);
             }

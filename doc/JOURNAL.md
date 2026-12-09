@@ -368,3 +368,49 @@ Asked by the host (the user's "Ask the decidables", after the estimate of MLIR's
 
 Not asked (mechanical, the host's): the four oracle-tier steps in no crop that make `bin/gate --costs` exit 1, and the stale subsets
 of LLVM, C's dg and Scheme (`bin/gate-subsets crops` rewrites them).
+
+## 2026-12-07: JB1, java.base's small gaps: the absent public types in the closed world (branch `jb1-1207`)
+
+The plan to complete java.base (the user's decision of 2026-12-07: the API complete first, then behaviour), its step JB1
+beside JB0 (the survey, `jb0-1207`) and JB2 (java.time.chrono's calendars, `jb2-1207`); JB3 takes the module system's
+types. Branched from mac/n3-1206 at 0968371e5. doc/go/JAVA-BASE.md, "As built: JB1 (2026-12-07)", has the whole account.
+
+- **The gap**, measured as `go/arbace/jrt/manifest.edn` plus `jdk/forms` against the public top-level types of
+  jdk26u's java.base files (/root/jdk26u at baf63fbe4, `src/java.base/share/classes`) in the brief's packages: java.lang's
+  BootstrapMethodError, ClassCircularityError, ClassFormatError, ClassValue, EnumConstantNotPresentException, IO,
+  MatchException, NoSuchFieldError, Override, SuppressWarnings, UnknownError, UnsupportedClassVersionError (and Object,
+  hand-written, and ModuleLayer, LayerInstantiationException, JB3's); java.io's CharConversionException and Serial;
+  java.lang.reflect's InaccessibleObjectException; java.util's RandomAccess; java.lang.runtime's ObjectMethods and
+  SwitchBootstraps; java.util.spi's three resource bundle SPIs; java.net.spi's two providers; the preview APIs PEMDecoder,
+  PEMEncoder, StructuredTaskScope, StructureViolationException. ClassFormatError and MatchException were jrt stand-ins;
+  RandomAccess was declared from reflection (a marker).
+- **The closure** (`test/jrt/jrt_sources.ae`, `jb1-sources`, one list, jdk26u's files unchanged): the plain ones and
+  `sun.net.ResolverProviderConfiguration` (the sealed Configuration's one permitted class). jrt's own Java (overlay/jdk/java.base):
+  `java.lang.ClassValue` (a map per ClassValue, jdk26u's removal-token protocol as its specification states it; the
+  alternative, a field on jrt's Go Class, rejected: it touches the hand-written class for no observable gain),
+  `java.lang.runtime.ObjectMethods` and `SwitchBootstraps` (jdk26u's spin hidden classes and reflect on their own private
+  methods: here one handle each by `jdk.internal.jrt.Invokers.handle`, a new Access method `MethodHandles` registers over
+  `MethodHandleImpl.adapter`, its body doing what jdk26u's combinators and generated code do, in their order; argument
+  checks jdk26u's text; refusals recorded: a typeSwitch EnumDesc label cannot occur, jrt's Enum having no EnumDesc, and
+  preview labels are refused as without --enable-preview), `java.util.spi.AbstractResourceBundleProvider` (the provider's
+  class loader and resources in place of its module, no Bundles: jrt's Module and ResourceBundle lack what jdk26u's uses).
+- **The conversion**: `bin/jrt-convert update` (3405 s under the heavy lock at 13 GiB; javac's tool
+  `javac-9ca3867c019561db2d88` of 2026-12-01, `REPR_JAVA_STALE_OK=1`, the checkout's arbace/repr/ loaded by RT.toolSource):
+  4047 files converted, 0 failed, 0 javac errors; 4273 of 4307 forms equal to the committed ones, 24 added (the new types),
+  10 different (package files, the two changed overlays; `jdk/internal/access.ae`'s TLRAccess line back in sorted order,
+  675ccd435 had placed it by hand from `predict`); `jdk/provenance.edn` now names the checkout's reader hash (e8cbc0b5).
+  `bin/provenance-check` still fails on n3's other provenance files (jdk/javac, test/java-fixtures, test/java/forms: the
+  reader changed at af856379e; the javac edge's :jdk-edge), the main session's regenerations, not JB1's.
+- **Light checks**: `bin/jrt-convert vet --classes` of the 21 new or changed classes on the gate executable 5a068f15: 0
+  refused; `bin/java-check --levels read,compiled --analyze-only` of the five new programs: 5 read, 0 refused by j2g.
+- **The proof**: five jls programs (ClassValues, BaseErrors, BaseTypes, RuntimeBootstraps, SpiProviders; t08759-t08763,
+  recorded by `bin/java-check --record-ref --only`, golden files reviewed in golden.edn, `golden --oracle`: each the JDK's
+  recorded stdout). The overlays' logic ran first on jdk26u's JDK itself, patched into java.base over a JDK-side
+  Invokers.handle: the same output for all five. Finding one provider through ServiceLoader is not expressible in the jls
+  corpus (no META-INF/services; jrt's registry is the build's): proposed for test/programs/ (JBS24).
+- **Proposals**: JBS21 (the preview APIs stay out while the Go build runs no preview feature), JBS22 (behaviour: consult
+  the providers: ResourceBundle's control providers, URL's lookupViaProviders, InetAddress's resolver provider), JBS23
+  (the nested public types, Enum.EnumDesc among them, for JB0's survey), JBS24 (a test/programs/ sample with a
+  META-INF/services provider per SPI).
+
+(This entry was written on `jb1-1207` against the journal before the reset; moved here unchanged at its merge into window-1210, 2026-12-09.)
