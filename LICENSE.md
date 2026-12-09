@@ -2558,6 +2558,33 @@ covers what.
   convertAllocSharedMemOp, convertFreeSharedMemOp, convertOmpGroupprivate), `mlir/lib/Interfaces/DataLayoutInterfaces.cpp` and
   `mlir/lib/Dialect/LLVMIR/IR/LLVMTypes.cpp` (the default sizes and alignments of integers, floats, pointers, arrays and
   structs) and `llvm/lib/IR/AsmWriter.cpp` (printLLVMNameWithoutPrefix's quotes); no code copied.
+- The Q7 third step's parts of `arbace/mlir/llvm/tool.ae` (its diagnostics), `arbace/mlir/llvm.ae`'s `emit-warning!` and TBAA
+  warning, `arbace/mlir/llvm/omp.ae`'s checkHint and groupprivate on the host and `arbace/mlir/llvm/ptr.ae`'s address width
+  (mlir-translate's warnings; MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "Q7's third step: mlir-translate's warnings"; queue 633,
+  track Q7): ports of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`),
+  function for function: `mlir/lib/IR/Diagnostics.cpp` (SourceMgrDiagnosticHandler's emitDiagnostic, getSourceMgrBufferIDForFile,
+  convertLocToSMLoc, getCallSiteLoc, Diagnostic::appendOp), `mlir/lib/IR/Operation.cpp` (emitWarning's note),
+  `mlir/lib/IR/AsmPrinter.cpp` (findParent), `mlir/lib/Support/ToolUtilities.cpp` (the chunks' buffer names, the near misses),
+  `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp` (setTBAAMetadata's warning),
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (checkHint, convertOmpGroupprivate's warning),
+  `mlir/lib/Target/LLVMIR/Dialect/Ptr/PtrToLLVMIRTranslation.cpp` (translateConstantOp's truncation),
+  `mlir/lib/AsmParser/Parser.cpp` and `llvm/lib/Support/StringRef.cpp` (parseOptionalInteger's APInt width); no code copied.
+- The Q7 fourth step's parts of `arbace/mlir/llvm/{ompb,omp}.ae`, `arbace/mlir/llvm.ae`'s `fn-ptr-type` and `fn-global` and
+  `arbace/mlir/llvm/writer.ae`'s function address space (the omp refusals left; MLIR's crop, ML9, doc/mlir/TRANSLATE.md,
+  "Q7's fourth step: the omp refusals left"; queue 633, track Q7): ports of the LLVM Project's C++ from
+  `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (applySimd's alignment assumptions and createIfVersion, createTask's affinity
+  registration, createTaskloop's collapsed induction variable, createCachedThreadPrivate, createRuntimeFunctionCall's and
+  getOrCreateRuntimeFunction's calling convention, setOutlinedTargetRegionFunctionAttributes' SPIR_KERNEL, getGridValue,
+  createTargetInit's launch environment cast), `llvm/include/llvm/Frontend/OpenMP/OMPGridValues.h` (SPIRVGridValues),
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (convertOmpSimd's aligned loads, buildAffinityData,
+  storeAffinityEntry, fillAffinityLocators, computeTaskloopBounds, convertOmpThreadprivate),
+  `mlir/lib/Target/LLVMIR/ModuleTranslation.cpp` (the OpenMP builder's runtime calling convention),
+  `llvm/lib/IR/IRBuilder.cpp` (CreateAlignmentAssumption, CreateBinaryIntrinsic's declaration before folding),
+  `llvm/include/llvm/Analysis/TargetFolder.h` (FoldIntrinsic), `llvm/lib/Transforms/Utils/CloneFunction.cpp` (CloneBasicBlock's
+  names), `llvm/lib/IR/BasicBlock.cpp` (splitBasicBlockBefore), `llvm/include/llvm/Support/GenericLoopInfoImpl.h` (the
+  loop's block order) and `llvm/lib/IR/AsmWriter.cpp` (printFunction's and maybePrintCallAddrSpace's address space); no code
+  copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
