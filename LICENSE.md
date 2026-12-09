@@ -2124,6 +2124,10 @@ covers what.
   printers) and `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp` (`parseRangeType`, `printRangeType`); `format.ae`'s transformers of
   the TypesMatchWith subclasses of `mlir/include/mlir/Dialect/ArmSME/IR/ArmSMEOps.td`, `ArmSVE/IR/ArmSVE.td`,
   `SPIRV/IR/SPIRVAtomicOps.td`, `SPIRV/IR/SPIRVImageOps.td` and `EmitC/IR/EmitC.td`; from the same pin, under the same licence.
+  Since queue 633's D-format4 `directives3.ae` also ports the test dialect's custom directives of
+  `mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp` (`parseCustomDirectiveOperands` through
+  `printCustomDirectiveOptionalOperandRef`), and `format.ae` the transformer `getGetValueTypeOpValueType` of
+  `mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp`; from the same pin, under the same licence.
 - `arbace/repr/mlir.ae` and `arbace/repr/mlir/` (`arbace.repr.mlir`, `.lex`, `.affine`, `.builtin`, `.generic`, `.print`, `.full`: repr/mlir's
   reader and printer, doc/mlir/SPEC.md, ML3), `test/mlir/read_judge.ae` and `test/mlir/read-samples.mlir`: `lex.ae` follows
   `mlir/lib/AsmParser/Lexer.cpp`, `Token.cpp` and `TokenKinds.def` (the tokens, keywords, string escapes, `{-#`/`#-}`) and

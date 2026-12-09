@@ -6,7 +6,9 @@
   DeallocOp::inferReturnTypes); queue 633, D4: memref.distinct_objects (MemRefOps.cpp, DistinctObjectsOp), ptr.ptr_add
   (mlir/lib/Dialect/Ptr/IR/PtrDialect.cpp, PtrAddOp), smt.bv.constant (mlir/lib/Dialect/SMT/IR/SMTOps.cpp, BVConstantOp),
   smt.bv.concat (ConcatOp), wasmssa.local, wasmssa.local_get and wasmssa.local_tee (mlir/lib/Dialect/WasmSSA/IR/WasmSSAOps.cpp,
-  LocalOp, inferTeeGetResType). Loading it registers them."
+  LocalOp, inferTeeGetResType); queue 633, D-format4: the test dialect's ops of mlir-tblgen/op-format.mlir
+  (mlir/test/lib/Dialect/Test/TestOpsSyntax.td's FormatInfer*Op, TestOpDefs.cpp's TestOpWithPropertiesAndInferredType).
+  Loading it registers them."
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.format :as fmt]
             [arbace.repr.mlir.lex :as l]))
@@ -104,6 +106,60 @@
       [(:elementType (nth t 3))]
       (asm/refuse! p :format "wasmssa's local reference type"))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; queue 633, D-format4: the test dialect's inferReturnTypes of mlir-tblgen/op-format.mlir's ops
+
+(defn- infer-i16
+  ;; mlir/test/lib/Dialect/Test/TestOpsSyntax.td:713-726 FormatInferTypeOp::inferReturnTypes and TestOpsSyntax.cpp:285-292
+  ;; FormatInferType2Op::inferReturnTypes: IntegerType::get(context, 16)
+  [_p _state]
+  ['i16])
+
+(defn- infer-operand-types
+  ;; TestOpsSyntax.td:736-750 FormatInferAllTypesBaseOp::inferReturnTypes: the operands' types
+  [_p state]
+  (asm/state-operand-types state))
+
+(defn- infer-region-argument-types
+  ;; TestOpsSyntax.td:782-798 FormatInferTypeRegionsOp::inferReturnTypes: failure without a region, else the first region's
+  ;; argument types (Region::getArgumentTypes: none for a region without blocks)
+  [p state]
+  (let [rs (vec (asm/state-regions state))]
+    (if (empty? rs)
+      (asm/refuse! p :format "test.format_infer_type_regions without a region (inferReturnTypes' failure)")
+      (let [[_ blk] (first rs)]
+        (if (and (seq? blk) (= 'block (first blk)))
+          (mapv second (nth blk 2))
+          [])))))
+
+(defn- infer-variadic-operands
+  ;; TestOpsSyntax.td:802-821 FormatInferTypeVariadicOperandsOp::inferReturnTypes: the adaptor's `a` types, then `b`'s: the
+  ;; operands' types in order
+  [_p state]
+  (asm/state-operand-types state))
+
+(defn- infer-properties-and-type
+  ;; mlir/test/lib/Dialect/Test/TestOpDefs.cpp:1297-1306 TestOpWithPropertiesAndInferredType::inferReturnTypes:
+  ;; IntegerType::get(context, getLhs() + getProperties().rhs)
+  [p state]
+  (let [lhs (asm/state-attr state "lhs") rhs (asm/state-attr state "rhs")
+        v (fn [a] (cond (integer? a) a
+                        (and (seq? a) (= 'int (first a))) (try (Long/parseLong (str (second a))) (catch Exception _ nil))
+                        :else nil))
+        l (v lhs) r (v rhs)]
+    (if (and l r)
+      [(symbol (str "i" (+ (long l) (long r))))]
+      (asm/refuse! p :format "test.with_properties_and_inferred_type's lhs and rhs"))))
+
+(fmt/register-infer-return-types! "test.format_infer_type" infer-i16)
+(fmt/register-infer-return-types! "test.format_infer_type2" infer-i16)
+(fmt/register-infer-return-types! "test.format_infer_type_all_operands_and_types" infer-operand-types)
+(fmt/register-infer-return-types! "test.format_infer_type_all_types_one_operand" infer-operand-types)
+(fmt/register-infer-return-types! "test.format_infer_type_all_types_two_operands" infer-operand-types)
+(fmt/register-infer-return-types! "test.format_infer_type_all_types" infer-operand-types)
+(fmt/register-infer-return-types! "test.format_infer_type_regions" infer-region-argument-types)
+(fmt/register-infer-return-types! "test.format_infer_type_variadic_operands" infer-variadic-operands)
+(fmt/register-infer-return-types! "test.with_properties_and_inferred_type" infer-properties-and-type)
 (fmt/register-infer-return-types! "vector.shuffle" infer-shuffle)
 (fmt/register-infer-return-types! "bufferization.dealloc" infer-dealloc)
 (fmt/register-infer-return-types! "memref.distinct_objects" infer-distinct-objects)

@@ -7,7 +7,8 @@
   printAlternativesOpSelectedRegion, mlir/lib/Dialect/EmitC/IR/EmitC.cpp's parseEmitCGlobalOpTypeAndInitialValue,
   parseEmitCFieldOpTypeAndInitialValue, parseSwitchCases and their printers, mlir/lib/Dialect/PDL/IR/PDL.cpp's parseRangeType
   and parseResultsValueType and their printers, and mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp's parseRangeType and
-  printRangeType (with mlir/lib/Dialect/PDL/IR/PDLTypes.cpp's getRangeElementTypeOrSelf), registered with register-directive!
+  printRangeType (with mlir/lib/Dialect/PDL/IR/PDLTypes.cpp's getRangeElementTypeOrSelf), and (queue 633, D-format4) the
+  test dialect's custom<CustomDirective*> of mlir/test/lib/Dialect/Test/TestOpsSyntax.cpp, registered with register-directive!
   for the format engine (arbace.repr.mlir.format). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
   (:require [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.attrs :as at]
@@ -329,6 +330,186 @@
     (asm/print-type q result-type)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; test: the Format* ops' custom directives of mlir/test/lib/Dialect/Test/TestOpsSyntax.td:519-632 (queue 633, D-format4;
+;; mlir-tblgen/op-format.mlir). Their generated parsers and printers are TestOpsSyntax.cpp.inc's, included by
+;; TestOpsSyntax.cpp, so the file-static functions of TestOpsSyntax.cpp:37-155 (parsing) and :167-236 (printing) are the ones
+;; called (TestFormatUtils.cpp's test:: copies, the same text, serve TestOps.cpp's ops).
+
+(defn- integer-attr?
+  ;; llvm::dyn_cast<IntegerAttr>: a builtin integer attribute (a BoolAttr is one), not a float's
+  [a]
+  (or (boolean? a)
+      (and (seq? a) (= 'int (first a))
+           (not (and (> (count a) 2)
+                     (contains? bt/scalar-types (str (nth a 2)))
+                     (not (contains? #{"index" "none" "token"} (str (nth a 2)))))))))
+
+(defn- string-attr? [a] (or (string? a) (and (seq? a) (= 'str (first a)))))
+
+(defn- parse-typed-attribute
+  ;; OpImplementation.h:1014-1028: parseAttribute<AttrType>(AttrType&): any attribute, then dyn_cast, else
+  ;; `invalid kind of attribute specified` at its start
+  [p isa?]
+  (let [loc (l/tstart p) a (asm/parse-attribute p)]
+    (when-not (isa? (c/resolve-attr-alias p a)) (asm/emit-error p loc "invalid kind of attribute specified"))
+    a))
+
+(defn- parse-custom-directive-operands
+  ;; TestOpsSyntax.cpp:37-52 parseCustomDirectiveOperands
+  [p _operand _opt-operand _var-operands]
+  (let [operand (asm/parse-operand p)
+        opt-operand (when (asm/parse-optional-comma p) (asm/parse-operand p))]
+    (asm/parse-arrow p)
+    (asm/parse-lparen p)
+    (let [var-operands (asm/parse-operand-list p)]
+      (asm/parse-rparen p)
+      [operand opt-operand var-operands])))
+
+(defn- print-custom-directive-operands
+  ;; TestOpsSyntax.cpp:167-174 printCustomDirectiveOperands
+  [q _op operand opt-operand var-operands]
+  (asm/print-operand q operand)
+  (when (some? opt-operand) (asm/print-string q ", ") (asm/print-operand q opt-operand))
+  (asm/print-string q " -> (")
+  (asm/print-operands q var-operands)
+  (asm/print-string q ")"))
+
+(defn- parse-custom-directive-results
+  ;; TestOpsSyntax.cpp:53-70 parseCustomDirectiveResults
+  [p _operand-type _opt-operand-type _var-operand-types]
+  (asm/parse-colon p)
+  (let [operand-type (asm/parse-type p)
+        opt-operand-type (when (asm/parse-optional-comma p) (asm/parse-type p))]
+    (asm/parse-arrow p)
+    (asm/parse-lparen p)
+    (let [var-operand-types (vec (asm/parse-type-list p))]
+      (asm/parse-rparen p)
+      [operand-type opt-operand-type var-operand-types])))
+
+(defn- print-custom-directive-results
+  ;; TestOpsSyntax.cpp:175-182 printCustomDirectiveResults
+  [q _op operand-type opt-operand-type var-operand-types]
+  (asm/print-string q " : ")
+  (asm/print-type q operand-type)
+  (when (some? opt-operand-type) (asm/print-string q ", ") (asm/print-type q opt-operand-type))
+  (asm/print-string q " -> (")
+  (asm/print-string q (apply str (interpose ", " (map tt var-operand-types))))
+  (asm/print-string q ")"))
+
+(defn- same-type?
+  ;; Type's operator!=: the uniqued type, an alias only its spelling (c/resolve-type-alias), compared by its canonical text
+  [p a b]
+  (if (or (nil? a) (nil? b))
+    (and (nil? a) (nil? b))
+    (= (tt (c/resolve-type-alias p a)) (tt (c/resolve-type-alias p b)))))
+
+(defn- parse-custom-directive-with-type-refs
+  ;; TestOpsSyntax.cpp:71-89 parseCustomDirectiveWithTypeRefs: the keyword, the results again, each equal to the referenced
+  ;; one, else `return failure()` with no diagnostic
+  [p operand-type opt-operand-type var-operand-types]
+  (asm/parse-keyword p "type_refs_capture")
+  (let [[t2 o2 vs2] (parse-custom-directive-results p nil nil nil)]
+    (when-not (and (same-type? p operand-type t2) (same-type? p opt-operand-type o2)
+                   (= (count var-operand-types) (count vs2))
+                   (every? true? (map #(same-type? p %1 %2) var-operand-types vs2)))
+      (c/silent-failure! p))
+    [nil nil nil]))
+
+(defn- print-custom-directive-with-type-refs
+  ;; TestOpsSyntax.cpp:183-190 printCustomDirectiveWithTypeRefs
+  [q op operand-type opt-operand-type var-operand-types]
+  (asm/print-string q " type_refs_capture ")
+  (print-custom-directive-results q op operand-type opt-operand-type var-operand-types))
+
+(defn- parse-custom-directive-operands-and-types
+  ;; TestOpsSyntax.cpp:90-101 parseCustomDirectiveOperandsAndTypes
+  [p _o _oo _vo _t _ot _vt]
+  (into (parse-custom-directive-operands p nil nil nil) (parse-custom-directive-results p nil nil nil)))
+
+(defn- print-custom-directive-operands-and-types
+  ;; TestOpsSyntax.cpp:191-198 printCustomDirectiveOperandsAndTypes
+  [q op operand opt-operand var-operands operand-type opt-operand-type var-operand-types]
+  (print-custom-directive-operands q op operand opt-operand var-operands)
+  (print-custom-directive-results q op operand-type opt-operand-type var-operand-types))
+
+(defn- parse-custom-directive-regions
+  ;; TestOpsSyntax.cpp:102-114 parseCustomDirectiveRegions: a region, and after a comma one more, the variadic regions'
+  [p _region _var-regions]
+  (let [region (asm/parse-region p [])]
+    (if-not (asm/parse-optional-comma p)
+      [region []]
+      [region [(asm/parse-region p [])]])))
+
+(defn- print-custom-directive-regions
+  ;; TestOpsSyntax.cpp:199-208 printCustomDirectiveRegions: the variadic regions after `, ` with nothing between them
+  [q _op region var-regions]
+  (asm/print-region q region)
+  (when (seq var-regions)
+    (asm/print-string q ", ")
+    (doseq [r var-regions] (asm/print-region q r))))
+
+(defn- parse-custom-directive-successors
+  ;; TestOpsSyntax.cpp:115-127 parseCustomDirectiveSuccessors: the second successor appended twice (`append(2, ...)`)
+  [p _successor _var-successors]
+  (let [successor (asm/parse-successor p)]
+    (if-not (asm/parse-optional-comma p)
+      [successor []]
+      (let [v (asm/parse-successor p)] [successor [v v]]))))
+
+(defn- print-custom-directive-successors
+  ;; TestOpsSyntax.cpp:209-215 printCustomDirectiveSuccessors: the first of the variadic successors alone
+  [q _op successor var-successors]
+  (asm/print-successor q successor)
+  (when (seq var-successors) (asm/print-string q ", ") (asm/print-successor q (first var-successors))))
+
+(defn- parse-custom-directive-attributes
+  ;; TestOpsSyntax.cpp:128-138 parseCustomDirectiveAttributes (IntegerAttr&: the typed parseAttribute)
+  [p _attr _opt-attr]
+  (let [attr (parse-typed-attribute p integer-attr?)
+        opt-attr (when (asm/parse-optional-comma p) (parse-typed-attribute p integer-attr?))]
+    [attr opt-attr]))
+
+(defn- print-custom-directive-attributes
+  ;; TestOpsSyntax.cpp:216-222 printCustomDirectiveAttributes
+  [q _op attribute opt-attribute]
+  (asm/print-attribute q attribute)
+  (when (some? opt-attribute) (asm/print-string q ", ") (asm/print-attribute q opt-attribute)))
+
+(defn- parse-custom-directive-spacing
+  ;; TestOpsSyntax.cpp:139-142 parseCustomDirectiveSpacing (StringAttr&: the typed parseAttribute)
+  [p _attr]
+  [(parse-typed-attribute p string-attr?)])
+
+(defn- print-custom-directive-spacing
+  ;; TestOpsSyntax.cpp:223-226 printCustomDirectiveSpacing
+  [q _op attribute]
+  (asm/print-attribute q attribute))
+
+(defn- parse-custom-directive-attr-dict
+  ;; TestOpsSyntax.cpp:143-146 parseCustomDirectiveAttrDict: parseOptionalAttrDict into the op's attributes
+  [p _attrs]
+  [(asm/parse-optional-attr-dict p)])
+
+(defn- print-custom-directive-attr-dict
+  ;; TestOpsSyntax.cpp:227-230 printCustomDirectiveAttrDict: printOptionalAttrDict of the op's attribute dictionary
+  [q _op attrs]
+  (asm/print-optional-attr-dict q attrs))
+
+(defn- parse-custom-directive-optional-operand-ref
+  ;; TestOpsSyntax.cpp:147-155 parseCustomDirectiveOptionalOperandRef: an integer, 0 when the referenced optional operand
+  ;; is absent; else `return success(false)` with no diagnostic
+  [p opt-operand]
+  (let [operand-count (asm/parse-integer p)
+        expected-optional-operand (zero? (long operand-count))]
+    (when (= expected-optional-operand (some? opt-operand)) (c/silent-failure! p))
+    [nil]))
+
+(defn- print-custom-directive-optional-operand-ref
+  ;; TestOpsSyntax.cpp:232-236 printCustomDirectiveOptionalOperandRef
+  [q _op opt-operand]
+  (asm/print-string q (if (some? opt-operand) "1" "0")))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; the registrations (looked up as DIALECT.Name first, then Name)
 
 (asm/register-directive! "spirv.ImageOperands" {:parse parse-image-operands :print print-image-operands})
@@ -345,3 +526,18 @@
 (asm/register-directive! "pdl.RangeType" {:parse parse-range-type :print print-range-type})
 (asm/register-directive! "pdl_interp.RangeType" {:parse parse-range-type :print print-range-type})
 (asm/register-directive! "pdl.ResultsValueType" {:parse parse-results-value-type :print print-results-value-type})
+(asm/register-directive! "test.CustomDirectiveOperands" {:parse parse-custom-directive-operands :print print-custom-directive-operands})
+(asm/register-directive! "test.CustomDirectiveResults" {:parse parse-custom-directive-results :print print-custom-directive-results})
+(asm/register-directive! "test.CustomDirectiveWithTypeRefs" {:parse parse-custom-directive-with-type-refs
+                                                             :print print-custom-directive-with-type-refs})
+(asm/register-directive! "test.CustomDirectiveOperandsAndTypes" {:parse parse-custom-directive-operands-and-types
+                                                                 :print print-custom-directive-operands-and-types})
+(asm/register-directive! "test.CustomDirectiveRegions" {:parse parse-custom-directive-regions :print print-custom-directive-regions})
+(asm/register-directive! "test.CustomDirectiveSuccessors" {:parse parse-custom-directive-successors
+                                                           :print print-custom-directive-successors})
+(asm/register-directive! "test.CustomDirectiveAttributes" {:parse parse-custom-directive-attributes
+                                                           :print print-custom-directive-attributes})
+(asm/register-directive! "test.CustomDirectiveSpacing" {:parse parse-custom-directive-spacing :print print-custom-directive-spacing})
+(asm/register-directive! "test.CustomDirectiveAttrDict" {:parse parse-custom-directive-attr-dict :print print-custom-directive-attr-dict})
+(asm/register-directive! "test.CustomDirectiveOptionalOperandRef" {:parse parse-custom-directive-optional-operand-ref
+                                                                   :print print-custom-directive-optional-operand-ref})
