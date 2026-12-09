@@ -21,8 +21,8 @@
             [arbace.repr.mlir.bytecode-write :as bw]
             [arbace.repr.mlir.bytecode-read :as br]
             [arbace.repr.mlir.bytecode-dialects :as bd]
-            [arbace.repr.mlir.builtin :as bi]
-            [arbace.repr.mlir.ops.verify-linalg :as vl]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.mlir.held-ir :as hi]
             [arbace.mlir.oracle :as o])
   (:import [java.util.concurrent Executors Callable Future]))
 
@@ -85,119 +85,65 @@
 
 (def ^:dynamic *broken*
   "The negative controls' switches of the judge's model (test/mlir/controls-oracle-bytecode.edn's :broken, L9; a control binds
-  the writer's, the reader's and bytecode-dialects' with the same set): :first-result-loc (an op at its first result's token,
-  at-op-name off), :no-built-locs (linalg's built regions at their parent's location), :no-memo-maps (no memoized maps),
-  :wrap-root (the located root written in a builtin.module even under --no-implicit-module)."
+  the writer's, the reader's and bytecode-dialects' with the same set): :first-result-loc (an op at its first result's token)
+  and :no-built-locs (linalg's built regions at their parent's location), asmprinter/add-locs' (L10: its *broken*'s);
+  :no-memo-maps (no verifier side effect, held-ir's :verify-effects off) and :no-inherent-drop (no setInherentAttr drop,
+  held-ir's :inherent-kind off), arbace.mlir.held-ir's (L10); :wrap-root (the located root written in a builtin.module even
+  under --no-implicit-module)."
   #{})
 
-(defn- op-form? [x] (and (seq? x) (= 'op (first x))))
+(def ^:private ap-switches
+  "*broken*'s switches that are asmprinter's (its *broken*: add-locs' rules, L10)."
+  #{:first-result-loc :no-built-locs})
 
-(defn- at-op-name
-  "The op with its results' positions dropped, so that asmprinter/add-locs places it at its name's token: an operation's
-  location is its name's (OperationParser::parseGenericOperation, mlir/lib/AsmParser/Parser.cpp:1529, `srcLocation` at the
-  op name's string; parseCustomOperation, :2085 and :2181, at the custom name's token); the first result's token
-  (parseOperation's `loc`, :1263) only places its errors (L9, the user's record: with the first result's, every op with a
-  result was off by its `%x = ` in mlir-opt's FileLineColLoc)."
-  [x]
-  (cond (op-form? x) (with-meta (apply list 'op (mapv #(with-meta % nil) (nth x 1)) (map at-op-name (drop 2 x))) (meta x))
-        (seq? x) (with-meta (apply list (map at-op-name x)) (meta x))
-        (vector? x) (with-meta (mapv at-op-name x) (meta x))
-        (map? x) (with-meta (into (empty x) (map (fn [[k v]] [k (at-op-name v)]) x)) (meta x))
-        :else x))
+(def ^:private held-switches
+  "*broken*'s switches that turn arbace.mlir.held-ir's models off (L10): ours -> held-ir's."
+  {:no-memo-maps :verify-effects :no-inherent-drop :inherent-kind})
 
-(def ^:private rebuild @#'ap/rebuild)
-(defn- opts-of [op] (apply hash-map (drop 4 op)))
-
-(def ^:private identity-region-ops
-  ;; LinalgOps.cpp: TransposeOp::parse (:2059) and BroadcastOp::parse (:2307) build their region by buildIdentityRegion
-  ;; (:2023) over result.operands: buildGenericRegion (:1116-1134) gives each argument its operand's v.getLoc() and the
-  ;; yield the op's location
-  #{"linalg.transpose" "linalg.broadcast"})
-
-(def ^:private payload-region-ops
-  ;; LinalgOps.cpp: MapOp::parse (:1582) and ReduceOp::parse (:1851) in their short form: addBodyWithPayloadOp
-  ;; (:1546-1580), the arguments at b.getUnknownLoc(), the payload op and the yield at result.location
-  #{"linalg.map" "linalg.reduce"})
-
-(def ^:private memo-key (bi/key-form "linalg.memoized_indexing_maps"))
-
-(defn- memoized-maps
-  "mlir-opt verifies the parse (mlir-opt's verifyAfterParse); a named op of LinalgNamedStructuredOps.yaml with static maps
-  answers the verifier's getIndexingMapsArray (LinalgInterfaces.cpp:1337, IndexingMapOpInterface::verifyImpl) by
-  structuredOpIndexingMapsFormat (mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp:621-636), which caches the
-  maps on the op as the discardable attribute `linalg.memoized_indexing_maps` (`getOperation()->setAttr(memoizeAttr,
-  cached)`): mlir-opt's bytes hold it. The maps are the verifier's model's (ops/verify-linalg, the symbols bound and
-  simplified); nil for another op, one that has the attribute, or maps the model cannot give."
-  [op]
-  (let [nm (str (nth op 2)) o (opts-of op)]
-    (when (and (.startsWith nm "linalg.") (not (contains? (:attrs o) memo-key)))
-      (when-let [cfg (get @#'vl/named-maps (subs nm (count "linalg.")))]
-        (when (seq (:iterators cfg))
-          (:maps (@#'vl/model op)))))))
-
-(defn- built-locs
-  "The located root with what parsers build at other places than asmprinter/add-locs' parent's location (a built op or
-  argument at its parent's): linalg's built regions, by the op that builds them (an argument written in the text has a
-  position; a built one has none): a named op's region (parseNamedStructuredOp, fillStructuredOpRegion, LinalgOps.cpp:138-165:
-  the arguments at getUnknownLoc() (:151), every op built in it by an ImplicitLocOpBuilder at getUnknownLoc() (:161)),
-  identity-region-ops' and payload-region-ops' (above); and memoized-maps' attribute."
-  [top]
-  (let [env (java.util.HashMap.)
-        value-key (fn [v] (str/replace (str v) #"[:#]\d+$" ""))
-        unknown (fn [op] (rebuild op (nth op 1) (nth op 3) (assoc (opts-of op) :loc 'unknown-loc)))]
-    (letfn [(walk [op]
-              (let [nm (str (nth op 2))
-                    o (opts-of op)
-                    operand-locs (mapv #(.get env (value-key %)) (nth op 3))
-                    o (if-let [rs (:regions o)]
-                        (assoc o :regions
-                               (mapv (fn [r]
-                                       (apply list 'region
-                                              (map (fn [[h n args & ops]]
-                                                     (let [built? (and (.startsWith nm "linalg.") (seq args) (not (contains? *broken* :no-built-locs))
-                                                                       (not-any? #(:mlir/at (meta (first %))) args))
-                                                           named? (and built? (not (identity-region-ops nm)) (not (payload-region-ops nm)))
-                                                           args (if built?
-                                                                  (vec (map-indexed (fn [i a] (assoc a 2 (if (identity-region-ops nm)
-                                                                                                         (or (get operand-locs i) 'unknown-loc)
-                                                                                                         'unknown-loc)))
-                                                                                    args))
-                                                                  args)]
-                                                       (doseq [a args] (.put env (value-key (first a)) (nth a 2 'unknown-loc)))
-                                                       (apply list h n args (mapv #(walk (if named? (unknown %) %)) ops))))
-                                                   (rest r))))
-                                     rs))
-                        o)
-                    o (if-let [maps (when-not (contains? *broken* :no-memo-maps) (memoized-maps op))] (assoc o :attrs (assoc (:attrs o) memo-key (vec maps))) o)]
-                (doseq [v (nth op 1)] (.put env (value-key v) (:loc o)))
-                (rebuild op (nth op 1) (nth op 3) o)))]
-      (walk top))))
+(defn held
+  "The section's reader forms as mlir-opt holds them before it writes bytecode (L10: E1i's arbace.mlir.held-ir/held, in place
+  of L9's own memoized-maps model): the parse's resolution (an error: {:error {:line :col :msg}}), the ops' creation
+  (setInherentAttr's dyn_cast_or_null drops an inherent attribute of another kind), the verifier's side effects (the YAML
+  Linalg ops' `linalg.memoized_indexing_maps`). Under mlir-opt's stock registry (asm/*stock*: Homebrew's, no mlir/test/lib).
+  --emit-bytecode writes the IR with no printer verification (MlirOptMain's writeBytecodeToFile), so the verifier's effects are
+  there unless the parse ran without the verifier: held-ir's `generic?` true. *broken*'s held-switches turn its models off."
+  [^String text forms flags]
+  (binding [asm/*stock* true]
+    (hi/call-with-off (keep held-switches *broken*) #(hi/held text forms flags true))))
 
 (defn located
-  "The section's forms as mlir-opt holds them after parsing the case file: the root operation (the implicit module unless
-  `implicit?` is false; parseSourceFileForTool) with the parser's locations in `buffer` (asmprinter/add-locs: an op at its
-  name's token (at-op-name), a block argument at its name, the implicit module at 0:0; built-locs: linalg's built regions),
-  the verifier's memoized maps (built-locs), then the file metadata (the resources); nil when the section is not one
-  operation and the implicit module is off (mlir-opt rejects it)."
+  "The section's forms as mlir-opt holds them after parsing the case file (held's): the root operation (the implicit module
+  unless `implicit?` is false; parseSourceFileForTool) with the parser's locations in `buffer` (asmprinter/add-locs, which
+  since L10 holds L9's rules: an op at its name's token, a block argument at its name, linalg's built regions, the implicit
+  module at 0:0), then the file metadata (the resources); nil when the section is not one operation and the implicit module
+  is off (mlir-opt rejects it)."
   [forms ^String text ^String buffer implicit?]
   (let [fs (bw/resolve-aliases forms)
         top (ap/module-of fs implicit?)]
     (when top
       (let [made? (not (some #(identical? top %) fs))]
-        (into [(built-locs (ap/add-locs (if (contains? *broken* :first-result-loc) top (at-op-name top)) buffer text made?))]
+        (into [(binding [ap/*broken* (into ap/*broken* (filter ap-switches *broken*))] (ap/add-locs top buffer text made?))]
               (filter #(and (seq? %) (= 'file-metadata (first %))) fs))))))
 
 (defn case-forms
-  "A manifest case read: {:loc FORMS} (located), {:not-read REASON}, or {:refused REASON} when the forms read cannot be located
-  as mlir-opt holds them (an undefined alias: a text mlir-opt rejects too)."
+  "A manifest case read: {:loc FORMS} (located, the IR held as mlir-opt holds it), {:not-read REASON}, or {:refused REASON}
+  when the forms read cannot be located as mlir-opt holds them (an undefined alias, the parse's resolution's error: a text
+  mlir-opt rejects too); :forms the reader's forms."
   [^String bundle c]
   (let [text (r/slurp-latin1 (str bundle "/" (:case c)))
         rd (try (r/read-section text) (catch Throwable e {:error {:line 0 :col 0 :msg (str "internal: " (.getMessage e))}}))]
     (cond (:custom rd) {:not-read (str "custom: " (:op (:custom rd)))}
           (:error rd) {:not-read (str "our reader rejects: line " (:line (:error rd)) ":" (:col (:error rd)) ": " (:msg (:error rd)))}
-          :else (let [l (try (located (:forms rd) text (:case c) (not (contains? (:flags c) "no-implicit-module")))
-                             (catch Throwable e {::refused (.getMessage e)}))]
-                  (cond (::refused l) {:refused (::refused l)}
+          :else (let [h (try (held text (:forms rd) (:flags c)) (catch Throwable e {::refused (str "internal: held-ir: " (.getMessage e))}))
+                      l (when (:forms h)
+                          (try (located (:forms h) text (:case c) (not (contains? (:flags c) "no-implicit-module")))
+                               (catch Throwable e {::refused (.getMessage e)})))]
+                  ;; L10: the parse's resolution's rejection (held-ir) is a refusal: :rejected when mlir-opt rejects the text too,
+                  ;; else a failure (judge-case)
+                  (cond (:error h) {:refused (str "the parse's resolution rejects it: line " (:line (:error h)) ":" (:col (:error h)) ": " (:msg (:error h)))
+                                    :forms (:forms rd)}
+                        (::refused h) {:refused (::refused h) :forms (:forms rd)}
+                        (::refused l) {:refused (::refused l) :forms (:forms rd)}
                         l {:loc l :forms (:forms rd)}
                         :else {:not-read "not one operation, and --no-implicit-module"})))))
 
