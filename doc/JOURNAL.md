@@ -141,3 +141,45 @@ started over.
   - RF14a phase 3;
   - the class-file and JavaScript crops, and the nine jdk26slim modules.
 - The user can retire /root/alliin and /root/jdk26slim now: main is pushed with the harvest (the user's own action).
+
+## 2026-12-09: `.tmp/` and the branches cleaned up (the user)
+
+The user: "clean up .tmp/ seriously: delete all the mess that are obsolete and useless ... let's approximate a clean state", then
+"then clean up the branches too". Nothing was running. The rule applied is the user's of 2026-12-06 for `.tmp/kept` (delete what
+nothing cites, compress what something cites), with the memory's checks: every path grepped in the journals at the tags, the
+agenda, the handoff, the memory, committed files and the live worktrees' scripts and caches; symlinks into each path looked for.
+
+- **`.tmp/`: 104 GB to 72 GB, the disk 46 to 78 GB free; 33.7 GiB removed.** Every path removed, with its size and date, is listed
+  in `.tmp/keep/deleted-1209.txt`. The text of what was removed (logs, scripts, reports, records under 1 MiB: 85,428 files) is in
+  `.tmp/keep/archive-1209.tar.zst` (106 MB), so the scratch the committed surveys cite (`.tmp/gt7`, `.tmp/jn9e`, `.tmp/goal`,
+  `.tmp/indep-audit`, the nights' directories, ...) can still be read. Removed:
+  - one-off scratch at `.tmp/`'s top (1.5 GiB; October to 2026-12-07: survey scratch, nights' logs, old handoffs but the newest,
+    `HANDOFF-1124.md`, old copies of `bin/heavy-lock`, `.tmp/runs`' finished scripts but `rejudge-main-1207.sh`, the Ghidra re-judge's);
+  - the main checkout's own tool caches untouched since 2026-11-10 at the latest (4.1 GiB: repr/java's checks, j2g's host, goi's
+    check, the C checks, `gocache`, the parked box's scratch; the tools remake them). The caches the worktrees share through the
+    main checkout (`gate-exe`, `gate-pass`, `gate-clean`, `c1`, `llvm`, `asm`, `jdk26u`, `scheme`, `wasm`, `repr-python`,
+    `rust-1.99.1`, `oracle-packs`, `ppref`, `java-check`, `shared`, ...) were left alone;
+  - `.tmp/keep`'s directories (11.4 GiB; their text in the archive) and the archives nothing cites; the cited archives and
+    `.tmp/kept`'s three of 2026-12-06 (now `.tmp/keep/kept-1206/`) stay;
+  - Ghidra's superseded rounds in `.tmp/ghidra/work` (4.2 GiB: the dated runs of November and the rounds `test-g1-job4-1203-6`
+    and `test-g2-n2-1205-4`, whose results are committed in the demo's repositories); the canonical work directories the
+    re-judge uses stay;
+  - seven merged, clean worktrees (`alliin-harvest-1208`, `asm-rv-1207`, `c6-rec-c084e662a`, `core-survey-1208`,
+    `ghidra-main-1207`, which `rejudge-main-1207.sh` makes again at main, `jb5-host-1208`, `rust-record-vectors-1207`) and four
+    Ghidra worktrees (`ghidra-g3t-wt`, `ghidra-status-wt`, `ghidra-pub-wt`, the leftover `ghidra-rec-wt`), 12.5 GiB;
+  - next's own one-off scratch older than 2026-12-08.
+- **Kept on purpose:** `rust-threads-1207`'s worktree, though merged: RF14a's Rust front caches (`rf14a-compiled-front/.tmp/
+  rust-front`, `c2kit`) name its `.tmp/rust-front` and `.tmp/repr-rust/apks` over a thousand times (two of them symlinks, replaced
+  by copies). It goes when RF14a is done. The unmerged worktrees (`asm-ensure-1208`, `kernel-k1-1207`, `rf14a-compiled-front`,
+  `rust-host-1203c` with its two modified records), `next`, `queue-wt`, `.tmp/kernel-demo` and `kernel-demo-wt`, and
+  `ghidra-g2h-wt` stay.
+- **Branches: mac 208 to 34, local 82 to 16.** Deleted: every branch merged into main (but main, next, queue, oracle-packs and
+  the frozen branches); those inside another kept branch (MLIR's first round inside `mlir2-1208`, `600-c6-trees{,-s33-3}`,
+  `oc-compiled-1122`); those whose commits main holds by patch or subject (`600-next-s31b`, `review3-1206`,
+  `rust-record-s32v-1207`, `rust-record-std-s33-1207`, `600-s32v`); and the Rust queue 600's data and journal branches of the Mac
+  (`600-c6-trees-s33-4`, `600-front-*`, `600-handoff-1207`, `600c-s33`, `600e-*`, `600f-other-cases`, `600h`) and `626-census`,
+  done with the milestone. Every deleted branch and its SHA: `.tmp/keep/deleted-branches-1209.txt`; the 27 unmerged ones in
+  `.tmp/keep/branches-1209.bundle` (prerequisite main). Kept: the pending work, MLIR's `mlir2-*`, JB0-JB4 and JB6
+  (`jb0-data-1207`, `jb1-1207`, `jb2-1207`, `jb3-1207`, `620-jb4-varhandle`, `628-jb6-part1`), `repin-1207`, `j2g-classlit-1206`,
+  `kernel-demo-survey-1207`, `kernel-k1-1207`, `rf14a-compiled-front`, `asm-ensure-1208`, `rust-host-1203c`, and the user's
+  archive `oc-compiled-records-1206`. origin is untouched (main and the frozen branches).

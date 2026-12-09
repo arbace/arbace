@@ -1,6 +1,6 @@
 # Agenda
 
-Where the work stands, as of 2026-12-08, 23:00 UTC. This file is rewritten as things change. The history is in
+Where the work stands, as of 2026-12-09, 08:00 UTC. This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md) and in the journals at the tags (list at the end). The agenda before this rewrite (272 lines, as of
 2026-12-06) is at commit `e1b520659`: `git show e1b520659:doc/AGENDA.md`.
 
@@ -26,6 +26,8 @@ deferred or pending; n/a and budget classes outside the denominator, each citing
   - the corpus was extracted again and the gate run again on the same commit: passed (the two steps and the canary);
   - the code fault is fixed on `asm-ensure-1208` (`64857dacf`), to merge after the tag (JOURNAL.md, 2026-12-08).
 - The milestone's record: doc/FULL-SUPPORT-SURVEY.md, "REAP v4's divergences".
+- **Cleaned up (2026-12-09, the user):** `.tmp/` 104 to 72 GB, the branches on mac 208 to 34 (JOURNAL.md, 2026-12-09; the
+  lists and the text archive in `.tmp/keep`). `rust-threads-1207`'s worktree stays until RF14a is done: its caches name it.
 
 ## The crops' scores
 
