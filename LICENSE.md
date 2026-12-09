@@ -2211,6 +2211,13 @@ covers what.
   `mlir/lib/Target/IRDLToCpp/IRDLToCpp.cpp` generates, `BlockTensorDescAttr::hasDefaultsOnly` of
   `mlir/lib/Dialect/XeGPU/IR/XeGPUDialect.cpp`) and in `arbace/repr/mlir.ae` (`mlir/lib/IR/AsmPrinter.cpp`'s verifyOpAndAdjustFlags
   rule), and the messages of `test/mlir/verify_unit.ae`'s tier-2 cases: the same source and license; written by hand.
+  Since queue 633 M7 (doc/mlir/VERIFY.md, 633-M27) also `arbace/mlir/spirv_types.ae` (`arbace.mlir.spirv-types`: SPIRVDialect::parseType
+  and printType, `mlir/lib/Dialect/SPIRV/IR/SPIRVDialect.cpp`), `ops/verify_smt.ae`'s SolverOp and CheckOp verifyRegions
+  (`mlir/lib/Dialect/SMT/IR/SMTOps.cpp`) and ConstrainParamsOp::verify (`mlir/lib/Dialect/Transform/SMTExtension/SMTExtensionOps.cpp`),
+  `arbace/mlir/verify.ae`'s verifyPossibleTopLevelTransformOpTrait (`mlir/lib/Dialect/Transform/Interfaces/TransformInterfaces.cpp`) with
+  the transform type interfaces' implementers (`mlir/include/mlir/Dialect/Transform/IR/TransformTypes.td`,
+  `mlir/test/lib/Dialect/Transform/TestTransformDialectExtension.{td,cpp}`, `mlir/lib/Dialect/Transform/PDLExtension/PDLExtension.cpp`),
+  and the messages of `test/mlir/verify_unit.ae`'s M7 cases: the same source and license; written by hand.
 - `arbace/repr/mlir/ops/scf.ae`, `affine.ae`, `linalg.ae` and `build.ae` (`arbace.repr.mlir.ops.scf`, `.affine`, `.linalg`,
   `.build`: MLIR's custom syntax, queue 633 track E2, ML4, doc/mlir/OPS-E2.md), the SSA-id mode of `arbace/repr/mlir/affine.ae`,
   `test/mlir/ops_e2.ae`, `test/mlir/controls-ops-e2.edn`, `test/mlir/linalg_named.ae` and the generated

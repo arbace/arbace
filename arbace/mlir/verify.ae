@@ -34,6 +34,7 @@
             [arbace.repr.mlir.print :as pr]
             [arbace.repr.mlir.lex :as l]
             [arbace.mlir.corpus.split :as split]
+            [arbace.mlir.spirv-types :as spirv-types]
             [arbace.mlir.verify-ods :as vo])
   (:import [java.util ArrayList HashMap HashSet IdentityHashMap LinkedHashMap List]))
 
@@ -141,9 +142,11 @@
 
 (defn- type-str ^String [t] (try (pr/type-str t) (catch Exception _ (pr-str t))))
 (defn- attr-str ^String [a] (try (pr/attr-str a) (catch Exception _ (pr-str a))))
+(declare diag-type-str)
 (defn- type-arg
-  "A Type streamed into a diagnostic: DiagnosticArgument's print quotes it (Diagnostics.cpp, DiagnosticArgument::print)."
-  ^String [t] (str "'" (type-str t) "'"))
+  "A Type streamed into a diagnostic: DiagnosticArgument's print quotes it (Diagnostics.cpp, DiagnosticArgument::print), the
+  type printed as MLIR holds it (diag-type-str), not as written."
+  ^String [t] (str "'" (diag-type-str t) "'"))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the ODS table: registration and traits
@@ -186,7 +189,14 @@
    "test_irdl_to_cpp.hash" {:traits []}
    "test_irdl_to_cpp.conditional" {:traits [{:kind :native :name "::mlir::OpTrait::NRegions<3>::Impl"}
                                             {:kind :native :name "::mlir::OpTrait::OpInvariants"}]
-                                   :verify :irdl-conditional}})
+                                   :verify :irdl-conditional}
+   ;; mlir/test/lib/Dialect/Transform/TestTransformDialectExtension.cpp:85-115, a C++ op of the transform dialect's test
+   ;; extension: Op<..., PossibleTopLevelTransformOpTrait, TransformOpInterface::Trait, MemoryEffectOpInterface::Trait>, no
+   ;; verify of its own (queue 633 M7)
+   "transform.test_transform_unrestricted_op_no_interface"
+   {:traits [{:kind :native :name "::mlir::transform::PossibleTopLevelTransformOpTrait"}
+             {:kind :interface :name "::mlir::transform::TransformOpInterface::Trait"}
+             {:kind :interface :name "::mlir::MemoryEffectOpInterface::Trait"}]}})
 
 (def ^:private ops-outside-the-table
   ;; the reader's list of the ops mlir-opt registers that mlir/ods.edn does not hold (asm's ops-outside-the-table: the transform
@@ -441,11 +451,17 @@
 
 (defn- type-key
   "A type form as MLIR's uniquing tells types apart, for the parser's `expects different type than prior uses` (queue 633 M,
-  tier 2's resolution failures): an opaque dialect type's body by opaque-body-key (SPIR-V's `array<1 x vector<2 x i32>>` and
-  `array<1 x vector<2xi32>>`), a float by float-key (Quant's scale `1.0` and `1.000000e+00`), XeGPU's tensor_desc without an
-  encoding of defaults alone; the forms themselves (printed in the diagnostics) unchanged."
+  tier 2's resolution failures): a SPIR-V type by its parameters (arbace.mlir.spirv-types, SPIRVDialect::parseType: its
+  `array<1 x vector<2 x i32>>` and `array<1 x vector<2xi32>>` one type; queue 633 M7), another registered dialect's type the
+  read level holds opaque by opaque-body-key, an unregistered dialect's opaque type by its body as written (OpaqueType::get of
+  the symbol's data, DialectSymbolParser.cpp:325), a float by float-key (Quant's scale `1.0` and `1.000000e+00`), XeGPU's
+  tensor_desc without an encoding of defaults alone; the forms themselves unchanged (diag-type-str prints them as MLIR does)."
   [x]
-  (cond (and (seq? x) (= 'opaque-type (first x)) (string? (nth x 2 nil))) (list 'opaque-type (second x) (opaque-body-key (nth x 2)))
+  (cond (and (seq? x) (= 'opaque-type (first x)) (string? (nth x 2 nil)))
+        (let [d (second x) body (nth x 2)]
+          (if-let [v (when (= "spirv" d) (spirv-types/parse body))]
+            (list 'spirv-type (spirv-types/key-of v type-key))
+            (if (registered-dialect? d) (list 'opaque-type d (opaque-body-key body)) x)))
         (and (seq? x) (= 'float (first x))) (float-key x)
         (and (seq? x) (= 'dialect-type (first x)) (= "xegpu" (second x)) (= "tensor_desc" (nth x 2 nil)) (map? (nth x 3 nil))
              (xegpu-default-encoding? (:encoding (nth x 3))))
@@ -454,6 +470,36 @@
         (vector? x) (mapv type-key x)
         (map? x) (into {} (map (fn [[k v]] [k (type-key v)])) x)
         :else x))
+
+(defn- attr-without-type
+  "AsmPrinter::printAttributeWithoutType of an attribute form: an integer's value, else the attribute as the canonical printer
+  holds it (its type elided by the printer's rules)."
+  ^String [a]
+  (if (and (seq? a) (= 'int (first a)))
+    (str (second a))
+    (try (pr/attr-str ((requiring-resolve 'arbace.repr.mlir.asmprinter/norm-attr) a)) (catch Exception _ (attr-str a)))))
+
+(defn- mlir-printed-form
+  "The type form `t` with each SPIR-V type's body replaced by the one MLIR prints (arbace.mlir.spirv-types' printType),
+  throughout."
+  [t]
+  (cond (and (seq? t) (= 'opaque-type (first t)) (= "spirv" (second t)) (string? (nth t 2 nil)))
+        (if-let [v (spirv-types/parse (nth t 2))]
+          (list 'opaque-type "spirv" (spirv-types/text v diag-type-str attr-without-type))
+          t)
+        (seq? t) (with-meta (apply list (map mlir-printed-form t)) (meta t))
+        (vector? t) (mapv mlir-printed-form t)
+        (map? t) (into {} (map (fn [[k v]] [k (mlir-printed-form v)])) t)
+        :else t))
+
+(defn diag-type-str
+  "A type as MLIR prints it in a diagnostic (Type::print, no aliases): the canonical printer's normalization
+  (arbace.repr.mlir.asmprinter/norm-type: a float parameter by printFloatValue, Quant's scale `2.0` as `2.000000e+00`) and
+  SPIR-V's types by their dialect's printer (mlir-printed-form); an unregistered dialect's opaque type keeps its body as written,
+  as OpaqueType holds it (queue 633 M7)."
+  ^String [t]
+  (try (pr/type-str ((requiring-resolve 'arbace.repr.mlir.asmprinter/norm-type) (mlir-printed-form t)))
+       (catch Exception _ (type-str t))))
 
 (defn- resolve-use!
   "OperationParser::resolveSSAUse of the use `u` (a symbol with its position) with the type `t`: its value, a forward
@@ -1336,6 +1382,58 @@
               :else true))
       true)))
 
+(def ^:private possible-top-level-trait "::mlir::transform::PossibleTopLevelTransformOpTrait")
+
+(defn- transform-type-in? [t kinds]
+  (and (seq? t) (= 'dialect-type (first t)) (= "transform" (second t)) (contains? kinds (nth t 2 nil))))
+
+(defn- transform-handle-type?
+  "isa<TransformHandleTypeInterface>: the transform dialect's any_op, op and normalized_op (TransformTypes.td), its test
+  extension's test_dialect_op (TestTransformDialectExtension.td), and pdl.operation (PDLExtension.cpp:60-62 attaches it)."
+  [t]
+  (or (transform-type-in? t #{"any_op" "op" "normalized_op" "test_dialect_op"})
+      (and (seq? t) (= 'dialect-type (first t)) (= "pdl" (second t)) (= "operation" (nth t 2 nil)))))
+
+(defn- transform-param-type?
+  "isa<TransformParamTypeInterface>: affine_map, any_param, param, type (TransformTypes.td), test_dialect_param."
+  [t]
+  (transform-type-in? t #{"affine_map" "any_param" "param" "type" "test_dialect_param"}))
+
+(defn- transform-value-handle-type? "isa<TransformValueHandleTypeInterface>: any_value." [t] (transform-type-in? t #{"any_value"}))
+
+(defn- verify-possible-top-level
+  "transform::detail::verifyPossibleTopLevelTransformOpTrait (mlir/lib/Dialect/Transform/Interfaces/TransformInterfaces.cpp:
+  1687-1748; queue 633 M7): a region, of one block, whose first argument is a handle (of the first operand's type when the op
+  has operands), its other arguments handles, values or params, and, nested in another op of the trait, an operand for each
+  argument."
+  [V o]
+  (let [ir (:ir V) c (:c V) x (op ir o) rs (:regions x)]
+    (if (empty? rs)
+      (op-error! V o "expects at least one region")
+      (let [bs (region-blocks ir (first rs))]
+        (if (not= 1 (count bs))
+          (op-error! V o "expects a single-block region")
+          (let [args (:args (blk ir (first bs))) ts (mapv #(:type (vinfo ir %)) args)]
+            (cond
+              (empty? args) (op-error! V o "expects the entry block to have at least one argument")
+              (not (transform-handle-type? (first ts)))
+              (op-error! V o "expects the first entry block argument to be of type implementing TransformHandleTypeInterface")
+              (and (seq (:operands x)) (not= (type-key (first ts)) (type-key (first (operand-types ir o)))))
+              (op-error! V o "expects the type of the block argument to match the type of the operand")
+              :else
+              (if-let [i (first (keep-indexed (fn [i t] (when-not (or (transform-handle-type? t) (transform-param-type? t)
+                                                                      (transform-value-handle-type? t))
+                                                          (inc i)))
+                                              (rest ts)))]
+                (op-error! V o (str "expects trailing entry block arguments to be of type implementing TransformHandleTypeInterface, "
+                                    "TransformValueHandleTypeInterface or TransformParamTypeInterface")
+                           [nil (str "argument #" i " does not")])
+                (let [p (loop [pp (parent-op ir o)]
+                          (cond (nil? pp) nil (trait? ir pp possible-top-level-trait) pp :else (recur (parent-op ir pp))))]
+                  (if (and p (not= (count (:operands x)) (count args)))
+                    (op-error! V o "expects operands to be provided for a nested op" [(op-loc c ir p) "nested in another possible top-level op"])
+                    true))))))))))
+
 (defn- verify-invariants!
   "RegisteredOperationName::verifyInvariants in genTraits' order."
   [V o]
@@ -1349,6 +1447,7 @@
          (every? #(verify-native-trait V o %) (filter :structural ts))
          (op-invariants! V o def x)
          (every? (fn [t] (cond (:structural t) true
+                               (= possible-top-level-trait (str (:name t))) (verify-possible-top-level V o)
                                (= :native (:kind t)) (verify-native-trait V o t)
                                (= "::mlir::SymbolOpInterface::Trait" (:name t)) (verify-symbol V o)
                                :else true))
