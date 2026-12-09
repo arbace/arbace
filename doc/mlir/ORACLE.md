@@ -363,25 +363,27 @@ among them); the 2,033 rejected are the 2,022 cases that expect errors, the 10 t
 `IR/invalid-locations.mlir#14`, whose undefined location alias our writer refuses when it locates the forms. The bundle v2's
 results from the user's machine should be of the same order: about 10 MB packed, 500 MB unpacked while run.sh runs.
 
-**The user's record, judged** (L9, 2026-12-08; doc/mlir/BYTECODE.md §16). The record is Homebrew's mlir-opt 23.1.7 on Darwin arm64,
+**The user's record, judged** (L9, 2026-12-08, recorded again 2026-12-09 on mlir2-1208 60981d63b merged; doc/mlir/BYTECODE.md §16). The record is Homebrew's mlir-opt 23.1.7 on Darwin arm64,
 the bundle v2, 7,523 cases, pinned at a734cb112 (test/mlir/oracle-pin.edn; the pack `mlir-oracle-results-llvm-23.1.7` on
 oracle-packs, 633-G1). `oracle judge --bytecode --record` wrote `test/mlir/oracle-bytecode-results.edn`, 22,569 rows:
 
 | run | pass | fail (classed) | rejected | not read |
 |---|---|---|---|---|
-| `bc-default` | 5,370 | 14 | 1,654 | 485 |
-| `bc-v5` | 5,370 | 14 | 1,654 | 485 |
-| `bc-v0` | 5,297 | 87 | 1,654 | 485 |
+| `bc-default` | 5,373 | 11 | 1,654 | 485 |
+| `bc-v5` | 5,373 | 11 | 1,654 | 485 |
+| `bc-v0` | 5,299 | 85 | 1,654 | 485 |
 
-The 115 failing rows by class:
-- `:props-below-v5`: 73.
-- `:textual-print`: 30 (ten cases).
+The 107 failing rows by class:
+- `:props-below-v5`: 74.
+- `:textual-print`: 21 (seven cases).
 - `:distinct-across-textual-entries`: 6 (two cases).
 - `:inherent-attr-of-another-kind`: 3.
 - `:unreadable-by-both`: 3.
 - None unclassed, and none in `:version-23.1.7`.
 
-Six cases that mlir-opt rejects (they expect errors) moved from rejected to not read with the merge of mlir2-1208 9b3c69451,
+P5's printer (mlir2-P-print f4e8d4d25, in 60981d63b) fixed three of the first record's `:textual-print` cases, nine rows; the
+`bc-v0` row of one of them, Target/LLVMIR/ptr.mlir#0, still fails as `:props-below-v5`. Six cases that mlir-opt rejects (they
+expect errors) moved from rejected to not read with the merge of mlir2-1208 9b3c69451,
 whose reader now rejects them too: Dialect/LLVMIR/tbaa-invalid.mlir#2 and IR/invalid-file-metadata.mlir #6 to #10. Of the
 rejected rows, 45 (15 cases) write a test op in its custom form, and 51 (17 cases) write an op of VCIX, which the stock
 registry does not load, in a case without --allow-unregistered-dialect. MLIR's own round trip differs on 75 cases at `b0`, with 2 unread;

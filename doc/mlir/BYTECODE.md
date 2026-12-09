@@ -851,13 +851,15 @@ in the writer where the pin's source says how, or classed.
   - `:unreadable-by-both` (by design): IR/print-unsafe-null-operand.mlir#0. mlir-opt's own read of its bytes fails with
     `invalid value index: 0`, and ours fails alike.
   - `:textual-print` (deferred to P's print.ae): MLIR's attribute or type prints differently from ours. An untyped integer
-    parameter gets `: i64` (DLTI's `index = 32 : i64` among them), complex parts print as APFloat prints them, a nested
-    `!llvm.struct` loses its prefix, and a nested `!llvm.ppc_fp128` keeps it (LLVMTypeSyntax.cpp:25-32's dispatchPrint). Ten
-    cases.
+    parameter gets `: i64` (DLTI's `index = 32 : i64` among them), and complex parts print as APFloat prints them. Seven
+    cases. The first record had ten: P5's printer (f4e8d4d25, in mlir2-1208 60981d63b) fixed the other three, a nested
+    `!llvm.struct` that loses its prefix and a nested `!llvm.ppc_fp128` that keeps it (LLVMTypeSyntax.cpp:25-32's
+    dispatchPrint).
   - `:inherent-attr-of-another-kind` (deferred): Dialect/LLVMIR/inlining.mlir#2's `function_entry_count = 42 : i64`, which
     setInherentAttr's dyn_cast_or_null drops (LLVMOps.td:2042).
-  - `:props-below-v5` (by design, L6): the native properties lost below version 5. Each of its 73 rows is a case on which
-    mlir-opt's own read-back of its `b0` bytes differs from its print (below).
+  - `:props-below-v5` (by design, L6): the native properties lost below version 5. Each of its 74 rows is a case on which
+    mlir-opt's own read-back of its `b0` bytes differs from its print (below). The first record had 73: Target/LLVMIR/ptr.mlir#0's
+    `bc-v0` row joined once P5 fixed its print.
   - `:version-23.1.7` stays empty: no cause the record shows is a 23.1.7 difference. Every one is in the 23.1.5 sources.
 - test/mlir/divergences-bytecode.edn:
   - `:distinct-across-textual-entries` (by design): the text check's eight core-tier sections that now differ from their text
@@ -928,12 +930,12 @@ alone and is skipped in the self-test. In the text check (test/mlir/controls-byt
 - `_control/row-index-switch-held-order`: the writer's `:region-order` must disagree with the printer's derivation.
 - `_check/row-distinct-across-entries`: loop-metadata.mlir#1 must fail, by design.
 
-**Measures** (2026-12-09, L8 and L9 together: the worktree m2-l at mlir2-1208 9b3c69451 merged; every process under the guard,
+**Measures** (2026-12-09, L8 and L9 together: the worktree m2-l at mlir2-1208 9b3c69451 merged, the record at 60981d63b merged; every process under the guard,
 `GOMEMLIMIT=2500MiB`):
 
 | check | result |
 |---|---|
-| the user's record (`oracle judge --bytecode`) | `bc-default` 5,370 pass, `bc-v5` 5,370, `bc-v0` 5,297; 14, 14 and 87 fail, all classed (73 `:props-below-v5`, 30 `:textual-print`, 6 `:distinct-across-textual-entries`, 3 `:inherent-attr-of-another-kind`, 3 `:unreadable-by-both`); 1,654 rejected (45 a test op's custom form, 51 VCIX's) and 485 not read in each run; 0 unclassed |
+| the user's record (`oracle judge --bytecode`) | `bc-default` 5,373 pass, `bc-v5` 5,373, `bc-v0` 5,299; 11, 11 and 85 fail, all classed (74 `:props-below-v5`, 21 `:textual-print`, 6 `:distinct-across-textual-entries`, 3 `:inherent-attr-of-another-kind`, 3 `:unreadable-by-both`); 1,654 rejected (45 a test op's custom form, 51 VCIX's) and 485 not read in each run; 0 unclassed |
 | text/core-tier | 6,610 of 6,619 pass, 8 by design (`:distinct-across-textual-entries`) and 1 `:rejected`; 304 sections with use-list orders in their bytes, 534 values ordered; every section's model equal to P3's, its regions in the text's order |
 | text/bytecode-tests | 74 of 74 at 6; versions 0-5 as recorded |
 | text/samples | 32 of 33 and 1 `:rejected` at 6; versions 0-5 as recorded |
