@@ -787,6 +787,124 @@ Each step has the three controls Q4's have. There are 27 new ones, 9 steps of th
   - omp.groupprivate on the host: 1.
   - The program address space 4 (openmp-target-default-as): 1.
 
+## Q6: cancellation, allocate_dir, and declare target on the device (as built, 2026-12-09)
+
+Queue 633, track Q6, branch `mlir2-Q-translate` (worktree `.tmp/worktrees/m2-q`). This is Q6's first group: cancellation,
+the allocate directive, and two of the bounded device refusals Q5 left (declare_target globals on the device, the private
+variable's address space). Everything is ported at the pin:
+- `OpenMPToLLVMIRTranslation.cpp`: convertOmpCancel, convertOmpCancellationPoint, pushCancelFinalizationCB and
+  popCancelFinalizationCB, convertAllocateDirOp and convertAllocateFreeOp (with getBaseValueForTypeLookup and
+  getGlobalOpFromValue), convertDeclareTargetAttr's device branch, getRefPtrIfDeclareTarget and
+  getDeclareTargetRefPtrSuffix, handleDeclareTargetMapVar, allocatePrivateVars' and cleanupPrivateVars' device paths;
+- `mlir/lib/Dialect/OpenMP/Utils/Utils.cpp`: opInSharedDeviceContext;
+- `OMPIRBuilder.cpp`: createCancel, createCancellationPoint, emitCancelationCheckImpl, FinalizationInfo::mergeFiniBB,
+  createOMPAlloc, createOMPAlignedAlloc, createOMPFree, getAddrOfDeclareTargetVar and registerTargetGlobalVariable on the
+  device, OffloadEntriesInfoManager::registerDeviceGlobalVarEntryInfo's device branch.
+
+### The files
+
+| File | Lines (Q5's end) | What changed |
+|---|---|---|
+| `arbace/mlir/llvm/ompb.ae` | 3,901 (3,767) | the cancellation builders and mergeFiniBB's splice; the device's reference pointers and handleDeclareTargetMapVar; getOrCreateInternalVariable's null for a pointer type |
+| `arbace/mlir/llvm/omp.ae` | 2,847 (2,657) | omp.cancel, omp.cancellation_point, the cancellable wsloop, task and taskloop; omp.allocate_dir and omp.allocate_free; declare_target globals on the device; the private variables' shared memory and address space cast |
+| `arbace/mlir/llvm.ae` | 2,520 (2,515) | the cast ops: a value already of the result type is the result, as IRBuilder's CreateCast returns it (a same address space's addrspacecast) |
+
+### The curve
+
+The omp files, 356 sections. No step lost a section that passed before.
+
+| Commit | Step | omp sections passing |
+|---|---|---|
+| 0775a130c | Q5's end | 278 |
+| 03d707b75 | cancellation: openmp-cancel, openmp-cancellation-point, openmp-barrier-cancel, openmp-cancel-distribute-parallel-loop, openmp-taskloop-cancel, openmp-taskloop-cancellation-point | 284 |
+| 024d1c78f | allocate_dir: openmp-allocate-directive #1-#6 | 290 |
+| 0bb311f32 | declare target on the device: omptarget-declare-target-{all-device-types-device, llvm-device, llvm-device-2, to-device}; the private variables' device paths | 294 |
+
+omptarget-debug-map-link-loc is translated now too. Its RUN line has no FileCheck, so it is `:no-check-lines` (unchecked),
+and llvm-as accepts its output. openmp-target-private-shared-mem now gets past the private variable and refuses at the
+device's omp.parallel. Its first kernel, cut out with its own CHECK lines, passes FileCheck by hand: `__kmpc_alloc_shared(i64 4)`,
+the call, `__kmpc_free_shared`.
+
+### What each step does
+
+- **Cancellation.**
+  - emitCancelationCheckImpl makes the blocks `NAME.split` (or `NAME.cont` at a block's end) and `NAME.cncl`, the check
+    `icmp eq flag, 0`, and the branch to the finalization stack's getFiniBB.
+  - createBarrier checks for cancellation in a cancellable parallel region.
+  - createCancel with an if clause uses SplitBlockAndInsertIfThenElse; its else block holds a cancellation point.
+  - FinalizationInfo::mergeFiniBB splices a finalization block that a cancellation made.
+  - On the MLIR side, push and pop of the cancel finalization callback are ported for wsloop (no longer refused when
+    cancellable), task and taskloop.
+- **allocate_dir.** Each variable's size is that of its type: a global's type when the variable is a global's address, an
+  array's element count times its element's size, else the store size. It is rounded up to the align clause, or the ABI
+  alignment, by an add nuw, a udiv and a mul nuw. Then `__kmpc_aligned_alloc` or `__kmpc_alloc` is called, named
+  `..void.addr` after the platform's separator, each call with its own thread id. The allocator is an integer's inttoptr, a
+  pointer's cast, or null. omp.allocate_free calls `__kmpc_free` in reverse order on the recorded allocations.
+- **declare_target on the device.**
+  - A to or enter variable promoted to external loses its dso_local flag.
+  - registerTargetGlobalVariable does nothing on the device. Every path ends in a lookup of the host's offload metadata,
+    which `omp.host_ir_filepath` would load, and that attribute is refused.
+  - A link variable, or any declare target variable under unified shared memory, gets its reference pointer
+    `NAME[_FILEID]_decl_tgt_ref_ptr`: weak, `ptr null`, with no initializer on the device. The variable becomes internal.
+  - A device_type(host) to or enter variable becomes an external declaration.
+  - A map of such a variable takes the reference pointer as its base pointer, on the host too.
+  - After createTarget on the device, handleDeclareTargetMapVar expands the constant users of each declare target map. For a
+    variable reached through its reference pointer, it puts a load of the pointer before each user in the kernel, at the
+    user's debug location.
+- **The private variables on the device.** In a shared device context (opInSharedDeviceContext: a generic omp.target on the
+  device), a private variable whose block argument needs shared memory (allocaUsesRequireSharedMem) gets
+  `__kmpc_alloc_shared` and, after its dealloc region, `__kmpc_free_shared`. Otherwise its alloca is cast to the program's
+  address space when the alloca address space differs.
+
+### The controls
+
+Each step has the three controls Q4's have: 9 new, all 113 controls of the check hold.
+
+| Step | Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|---|
+| cancellation | openmp-cancel#0 | the cancellation check's branch arms swapped | openmp-cancellation-point#0 |
+| allocate_dir | openmp-allocate-directive#5 | omp.allocate_free's variables freed in allocation order | #2 |
+| declare target on the device | omptarget-declare-target-all-device-types-device#0 | the reference pointer itself in the link variable's place, no load (on omptarget-declare-target-llvm-device#0) | omptarget-declare-target-to-device#0 |
+
+The private variables' device paths have no control of their own: no section that passes reaches them yet (the one that
+does refuses later, at the device's parallel). Their check is the hand FileCheck of that section's first kernel above.
+
+### Measured (2026-12-09T08:13Z, mlir2-Q-translate 9d292e591: 0bb311f32 with mlir2-1208 60981d63b merged)
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 642 |
+| fail | 6, all `:cross-section-checks` as before |
+| unchecked | 8, all `:no-check-lines`: omptarget-debug-map-link-loc#0 is new (its RUN line has no FileCheck) |
+| refused | 51: omp 50, rocdl 1 |
+
+**Files: 285.** 238 pass, 47 refused.
+
+**The proofs.**
+- Unclassed: 0. The whole run, saved, took 58.8 s under the guard. `--record --judge` recorded it, ran the controls on the
+  tree, exited 0, and all 113 controls hold.
+- Against 2657292df's record (Q5's): 31 rows differ. 16 sections and 12 files went from refused to pass, 1 section from
+  refused to unchecked, and openmp-target-private-shared-mem (section and file) refuses later. None is worse.
+- The host's `llvm-as` (23.1.7) accepts all 656 outputs.
+- The host's FileCheck (23.1.7) was run by hand on every one of the 642 passing sections, against the pinned file's section,
+  and passes all 642. llvmir-debug's sections 1-21 were run with the file's prefixes, `CHECK,RECORDS`, with unused prefixes
+  allowed.
+- Each step's omp-files run was compared with the step before (no loss), checked by llvm-as, and FileChecked by hand.
+
+**What omp still refuses (50 sections).**
+- **Inside a kernel on the device: 28.** These are omp.parallel 8 (openmp-target-private-shared-mem is the eighth now),
+  omp.teams 8, wsloop 2, groupprivate 2, simd 1 and alloc_shared_mem 1. There are also a teams reduction on a GPU 5 (with
+  five of those above, the 10 of `:gpu-reductions`) and a SPIR-V module's runtime calls 1.
+- **O6, omp.canonical_loop and the loop transformations: 10.** These are openmp-cli-canonical_loop, -fuse01, -fuse02,
+  -tile01, -tile02, -tile03, -unroll-heuristic01, -unroll-heuristic02, openmp-unroll-partial01 and -partial02.
+- **Outlining a region of a function with debug info: 3** (fixupDebugInfoPostExtraction).
+- **O4b's rest: 5.** These are a simd loop's if clause 2, its aligned variables 1, task affinity 1 and a taskloop's
+  collapse 1.
+- **Others: 4.** These are the teams reduction a distribute may capture 1, omp.threadprivate 1, omp.groupprivate on the
+  host 1, and the program address space 4 (openmp-target-default-as) 1.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. A custom kind
@@ -796,21 +914,23 @@ Each step has the three controls Q4's have. There are 27 new ones, 9 steps of th
   refused. The alloca and global address spaces (`A`, `G`) only matter to the OpenMP translation. Q4 refuses an OpenMP value
   that would need an addrspacecast, except task_reduction's and in_reduction's originals, which it casts as MLIR does. Q5
   casts as the pin does: the kernel's arguments (alloca to program address space), the idents, the source location strings,
-  the kernel environments and `llvm.compiler.used`'s values (globals to the default target address space). It still refuses
-  a private variable's cast on the device.
+  the kernel environments and `llvm.compiler.used`'s values (globals to the default target address space). Q6 casts a private
+  variable's alloca to the program's address space as allocatePrivateVars does. A declare target variable in another address
+  space is still refused.
 
 ## What is left (where the next part starts)
 
 1. The other dialects' `LLVMTranslationDialectInterface`s. Q3 ported NVVM, VCIX, GPU (target-independent), ROCDL's module flags,
    Ptr and OpenMP's O1. Q4 ported OpenMP's O2-O4 and O3b's collapse and static chunked schedule. Q5 ported O5's host side,
    the kernel on the device and acc. Still left:
-   - O5's device side inside a kernel (33 sections): the device's parallel (targetParallelCallback, `__kmpc_parallel_60`),
-     teams, wsloop (applyWorkshareLoopTarget), simd, groupprivate and alloc_shared_mem, declare_target globals on the device;
-     then the GPU reductions (`:gpu-reductions`, 10, OMPIRBuilder.cpp:3173-4960);
+   - O6 (canonical_loop and the loop transformations, 10): Q6's next group;
+   - O5's device side inside a kernel (28 sections): the device's parallel (targetParallelCallback, `__kmpc_parallel_60`),
+     teams, wsloop (applyWorkshareLoopTarget), simd, groupprivate and alloc_shared_mem; then the GPU reductions
+     (`:gpu-reductions`, 10, OMPIRBuilder.cpp:3173-4960);
    - fixupDebugInfoPostExtraction (3);
-   - O6 (canonical_loop and the loop transformations, 10);
-   - allocate_dir (6), cancellation (6), O4b's rest (6), threadprivate and groupprivate (2). See "Q5: OpenMP's target
-     offloading, and acc", "What omp still refuses".
+   - O4b's rest (5), threadprivate and groupprivate (2). Q6 ported allocate_dir, cancellation and the declare_target
+     globals on the device. See "Q6: cancellation, allocate_dir, and declare target on the device", "What omp still
+     refuses".
    - rocdl.mlir's builders (1).
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
    vectors and floats, functions in a non-zero program address space.
