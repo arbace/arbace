@@ -529,11 +529,23 @@
   (and (global-variable? v)
        (= (symbol "%struct.ident_t") (:t (first (filter #(= (:name v) (:name %)) (:globals @l/*m*)))))))
 
+(defn- find-outputs
+  "CodeExtractor::findInputsOutputs' outputs over the blocks: each instruction of the blocks that an instruction of the
+  function outside them uses, in the blocks' order and theirs."
+  [fnrec blocks]
+  (let [bs (block-set blocks)
+        used (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))]
+    (doseq [b (:blocks @fnrec) :when (not (in-set? bs b)), r (:insts b) :when (not (:record r))]
+      (doseq [v (:operands (cfg/inst-info r))]
+        (when (and (map? v) (= :local (:k v))) (.add used (:id v)))))
+    (vec (for [b blocks, r (:insts b) :when (not (:record r)) :when (not (:void? r)) :when (.contains used (:id r))]
+           {:k :local :t (:t r) :id (:id r) :inst r}))))
+
 (defn- find-inputs
   "CodeExtractor::findInputsOutputs over the blocks: the values defined outside them (the function's arguments, its other
   blocks' instructions; with `globals?` the global variables) their instructions use, in the order of use; the values defined
-  in them and used outside (the outputs) refused."
-  [fnrec blocks globals? & [seed]]
+  in them and used outside (the outputs, find-outputs) refused unless `outputs?` (createParallel asserts there are none)."
+  [fnrec blocks globals? & [seed outputs?]]
   (let [idx (inst-index fnrec)
         bs (block-set blocks)
         out (java.util.LinkedHashMap.)]
@@ -547,11 +559,8 @@
                        (and globals? (global-variable? v))))
           (.putIfAbsent out (if (= :local (:k v)) (:id v) [:global (:name v)]) v))))
     ;; the outputs: a value of the blocks used by an instruction outside them
-    (let [defined (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))]
-      (doseq [b blocks, r (:insts b)] (.add defined (:id r)))
-      (doseq [b (:blocks @fnrec) :when (not (in-set? bs b)), r (:insts b) :when (not (:record r))]
-        (when (some #(and (map? %) (.contains defined (:id %))) (:operands (cfg/inst-info r)))
-          (orefuse "an OpenMP region whose values are used after it (CodeExtractor's outputs)"))))
+    (when (and (not outputs?) (seq (find-outputs fnrec blocks)))
+      (orefuse "an OpenMP region whose values are used after it (CodeExtractor's outputs)"))
     (vec (.values out))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -869,13 +878,15 @@
     (let [exits (cfg/distinct-blocks (for [b blocks, s (cfg/successors b) :when (not (in-set? bs s))] s))
           _ (when (> (count exits) 1) (orefuse "an OpenMP region with more than one exit"))
           _ (doseq [x exits] (when (some :phi (:insts x)) (orefuse "an OpenMP region whose exit has phis")))
-          inputs (find-inputs old blocks false (:inputs oi))
+          inputs (find-inputs old blocks false (:inputs oi) (not (ir/*broken* :outputs)))
+          ;; the outputs, each in the aggregate after the inputs (AggregateArgs; none excluded)
+          outputs (find-outputs old blocks)
           idx (inst-index old)
           excluded (:exclude oi)
           excluded? (fn [v] (some #(cfg/same? v %) excluded))
           scalars (filterv excluded? inputs)
           structs (filterv (complement excluded?) inputs)
-          stype (when (seq structs) (apply list 'struct (map :t structs)))
+          stype (when (or (seq structs) (seq outputs)) (apply list 'struct (concat (map :t structs) (map :t outputs))))
           ;; ReplIP: the first block after the header not in the region
           repl-ip (loop [b header] (when b (if (in-set? bs b) (recur (cfg/next-block old b)) b)))
           fname (unique-function-name! (str (:name @old) "." ".omp_par"))
@@ -933,11 +944,23 @@
         (binding [l/*fn* nf
                   l/*cur-loc* (when (:sp @old) (some (fn [b] (some #(when-not (:record %) (cfg/dbg-loc %)) (:insts b))) blocks))]
           (cfg/with-ip [root nil] (cfg/emit-br! header true)))
+        ;; each output stored into its aggregate slot right after its definition (a phi: its block's first insertion point;
+        ;; an invoke: its normal destination's), the GEP gep_NAME and the store without a debug location
+        (doseq [[k o] (map-indexed vector outputs)]
+          (let [ob (cfg/block-containing nf (:id o))
+                rec (cfg/record-of ob (:id o))
+                hd (:head (cfg/inst-info rec))
+                [b before] (cond (= 'phi hd) [ob (cfg/first-non-phi-id ob)]
+                                 (= 'invoke hd) (let [nd (first (:succs (cfg/inst-info rec)))] [nd (cfg/first-non-phi-id nd)])
+                                 :else [ob (cfg/next-id ob (:id o))])]
+            (binding [l/*fn* nf l/*insert* b l/*insert-before* before l/*cur-loc* nil]
+              (store! o (struct-gep! stype agg (+ (count structs) k) (str "gep_" (or (l/value-name nf (:id o)) "")))))))
         (when (empty? exits)
           (when-not (some #(#{'ret 'resume} (:head (some-> (cfg/terminator %) cfg/inst-info))) blocks)
             (swap! nf update :fn-attrs #(ir/attr-sort (conj % :noreturn)))))
         ;; emitReplacerCall: codeRepl before ReplIP, the struct allocated at the allocation block's first insertion point
         (let [alloc-bb (:outer-alloc-bb oi)
+              reloads* (volatile! [])
               repl (cfg/create-block! old "codeRepl" repl-ip)
               call (binding [l/*fn* old l/*cur-loc* nil]
                      (let [;; allocateVar: DeviceSharedMemCodeExtractor's __kmpc_alloc_shared, else an alloca (cast to address
@@ -963,7 +986,13 @@
                                ;; subprogram, when the old function has one
                                c (binding [l/*cur-loc* (when-let [sp (:sp @old)]
                                                          (or (cfg/dbg-loc (cfg/terminator root)) (dbg/location 0 0 sp nil)))]
-                                   (l/call-value! callee fty (cond-> (vec scalars) sarg (conj sparam)) {}))]
+                                   (l/call-value! callee fty (cond-> (vec scalars) sarg (conj sparam)) {}))
+                               ;; the outputs reloaded from the aggregate: gep_reload_NAME, NAME.reload
+                               reloads (vec (for [[k o] (map-indexed vector outputs)
+                                                  :let [nm (or (l/value-name nf (:id o)) "")]]
+                                              (load! (:t o) (struct-gep! stype sarg (+ (count structs) k) (str "gep_reload_" nm))
+                                                     (str nm ".reload"))))]
+                           (vreset! reloads* reloads)
                            (case (count exits)
                              0 (if (some #{:noreturn} (:fn-attrs @nf))
                                  (cfg/emit-unreachable!)
@@ -981,10 +1010,13 @@
                              (let [db (:exit oi)]
                                (free-shared-at! [db (cfg/first-non-phi-id db)] sarg stype)))
                            c))))]
-          ;; insertReplacerCall: the branches to the header from outside the region go to codeRepl
+          ;; insertReplacerCall: the branches to the header from outside the region go to codeRepl; the outputs' uses in the
+          ;; old function their reloads
           (doseq [b (:blocks @old) :let [t (cfg/terminator b)] :when t]
             (when (some #(cfg/same? header %) (:succs (cfg/inst-info t)))
               (cfg/replace-uses-in! b (:id t) header repl)))
+          (doseq [[o ld] (map vector outputs @reloads*)]
+            (replace-uses! (cfg/users old o) o ld))
           (when (:sp @old) (fixup-debug-info-post-extraction! old nf inputs new-values))
           {:fn nf :call call :call-block repl :inputs inputs})))))
 

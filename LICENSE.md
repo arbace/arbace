@@ -2607,6 +2607,13 @@ covers what.
   storeAffinityEntry, buildAffinityData, buildDependData, convertOmpTaskOp's and convertOmpTarget's free),
   `llvm/lib/Frontend/OpenMP/OMPIRBuilder.cpp` (createIteratorLoop, createTask's and emitTargetTask's DepArray and NumDeps) and
   `llvm/lib/IR/IRBuilder.cpp` (CreateMalloc's array size); no code copied.
+- DECISION 633-Q8-1 (a)'s parts of `arbace/mlir/llvm/{ompb,omp}.ae` (the host_eval trip count's name, CodeExtractor's outputs;
+  MLIR's crop, ML9, doc/mlir/TRANSLATE.md, "DECISION 633-Q8-1 (a): split-file's inputs in the level"; queue 633, track Q8): ports
+  of the LLVM Project's C++ from `llvm-project-23.1.5.src.tar.xz` (the pin of `test/mlir/corpora.edn`), function for function:
+  `mlir/lib/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.cpp` (initTargetRuntimeAttrs' trip count),
+  `llvm/include/llvm/Frontend/OpenMP/OMPIRBuilder.h` (calculateCanonicalLoopTripCount's default Name) and
+  `llvm/lib/Transforms/Utils/CodeExtractor.cpp` (findInputsOutputs' outputs, constructFunctionDeclaration's aggregate,
+  emitFunctionBody's output stores, emitReplacerCall's reloads, insertReplacerCall's replacement); no code copied.
 - `arbace/mlir/llvm_import.ae` and `arbace/mlir/llvm_import/{ir,types,build,datalayout,constants,attrs,insts,mdnode,metadata,loops}.ae`
   (`arbace.mlir.llvm-import` and `.ir`, `.types`, `.build`, `.datalayout`, `.constants`, `.attrs`, `.insts`, `.mdnode`, `.metadata`,
   `.loops`, MLIR's crop, ML9's import, doc/mlir/IMPORT.md; queue 633, track R): ports of the LLVM Project's C++ from
