@@ -2923,6 +2923,24 @@
   (let [size (shared-mem-allocation-size! f)]
     (ompb/free-shared-size! (l/value-of (second (l/op-operands f))) size)))
 
+(declare defining-op)
+
+(defn- convert-threadprivate!
+  "convertOmpThreadprivate (OpenMPToLLVMIRTranslation.cpp:6002-6036): the symbol's address an llvm.mlir.addressof (through one
+  llvm.addrspacecast; else the error), its global's store size, createCachedThreadPrivate with the cache NAME.cache; the result
+  the call."
+  [f]
+  (let [d (defining-op (first (l/op-operands f)))
+        d (if (and d (= "llvm.addrspacecast" (l/op-name d))) (defining-op (first (l/op-operands d))) d)
+        _ (when-not (and d (= "llvm.mlir.addressof" (l/op-name d))) (fail "Addressing symbol not found"))
+        nm (sym-name (l/attr d :global_name))
+        _ (when-not (some #(and (= "llvm.mlir.global" (l/op-name %)) (= nm (l/attr % :sym_name))) (:ops @l/*m*))
+            (ompb/orefuse "omp.threadprivate of a symbol other than an llvm.mlir.global"))
+        g (or (some #(when (= nm (:name %)) %) (:globals @l/*m*)) (fail (str "the global " nm " not translated")))
+        size (ir/c-int 'i64 (ir/store-size (:t g)))]
+    (l/map-value! (first (l/op-results f))
+                  (ompb/create-cached-threadprivate! (l/lookup-global nm) size (str nm ".cache")))))
+
 (defn- convert-groupprivate!
   "convertOmpGroupprivate: the global the symbol names (an llvm.mlir.global, else the error), allocated by device_type (any when
   absent: both; host: on the host; nohost: on the device). Allocated on the device, a new internal global of its type and name
@@ -2976,6 +2994,7 @@
       (binding [*omp-parents* (conj *omp-parents* nm) *omp-parent-ops* (conj *omp-parent-ops* f)]
        (case nm
         "omp.barrier" (cfg/restore-ip! (ompb/create-barrier! :barrier false true))
+        "omp.threadprivate" (convert-threadprivate! f)
         "omp.allocate_dir" (convert-allocate-dir! f)
         "omp.canonical_loop" (convert-canonical-loop! f)
         ;; applyUnrollHeuristic, applyUnrollPartial: the metadata on the applyee's loop, the applyee invalidated
