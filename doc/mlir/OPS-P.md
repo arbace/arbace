@@ -668,3 +668,9 @@ OpaqueAttr's, bound by the diag check; P5's `g/*allow-unregistered*`, bound by t
 at the cost of moving the diag check's record (E1's); `null-operands` models the parser's dropped placeholder and the verifier's
 null-operand failure only, not the verifier at large under `--mlir-very-unsafe-disable-verifier-on-parsing`. L may take
 `arbace.mlir.lit.tools`' cmp and llvm-strings for its bytecode check's own two.
+
+After P6: print-check 180 of 184 (mlir-rewrite ported); its 4 non-passes classed by root cause with the pin's lines, of which
+`:irdl-dynamic` alone is work owed (IRDL's dynamic dialects with their verifiers, about a thousand lines of the pin), the other
+three n/a by the user's call. L9's `:textual-print` waits on L's writer taking `asmprinter/standalone-text` (the patch in "P6").
+The two flags of unregistered dialects stay apart until E1i lands; then P proposes their unification to the coordinator with
+the diag rows it would move.
