@@ -28,6 +28,8 @@
             [arbace.repr.mlir.apfloat :as af]
             [arbace.repr.mlir.affine :as affine]
             [arbace.mlir.linalg-yaml :as ly]
+            [arbace.mlir.math-approx :as math-approx]
+            [arbace.mlir.math-expand :as math-expand]
             [arbace.mlir.corpus.runs :as runs]
             [arbace.mlir.lit.shell :as sh]
             [arbace.filecheck :as fc]
@@ -73,9 +75,60 @@
    "test-lower-to-arm-sme" {:option "--arm-sme"}
    "generate-runtime-verification" {:option "--runtime-verification"}
    "test-expand-math" {:class :math-expansion}
-   "test-math-polynomial-approximation" {:class :math-approximation}
-   "math-expand-ops" {:class :math-expansion}
+   ;; run by prepare on the forms (math-passes, queue 633, D-math); the class only where the hook refuses the run's options
+   "test-math-polynomial-approximation" {:hook true :class :math-approximation}
+   "math-expand-ops" {:hook true :class :math-expansion}
    "test-math-sincos-fusion" {:class nil}})
+
+(defn- pass-options
+  "A pass's option string (`enable-avx2`, `ops=tanh,tan`, `a=1 b=2`; quotes stripped) as {name value}, a flag's value \"true\"."
+  [^String s]
+  (let [s (str/trim (str/replace (or s "") "\"" ""))]
+    (into {} (for [w (str/split s #"\\s+") :when (seq w)]
+               (let [i (.indexOf ^String w "=")] (if (neg? i) [w "true"] [(subs w 0 i) (subs w (inc i))]))))))
+
+(def math-hook-passes #{"test-math-polynomial-approximation" "math-expand-ops"})
+
+(defn math-pipeline
+  "The math passes a RUN line's mlir-opt options (POPTS, runs/options') run first (doc/mlir/MLIRI.md, \"As built: the math
+  passes\"): [{:pass :opts {name value} :scope nil|\"func.func\"}], from a pass's own option or a -pass-pipeline's leading
+  passes (`builtin.module(func.func(NAME{OPTS}),...)`); {:refused why} when one is not the line's first pass or carries an
+  option the port does not take; nil when the line runs none."
+  [popts]
+  (let [ps (vec (for [o popts :when (:name o)
+                      x (if (= "pass-pipeline" (:name o))
+                          (let [v (str/replace (str (:value o)) "\"" "")
+                                body (if-let [[_ b] (re-matches #"builtin\.module\((.*)\)" v)] b v)]
+                            (for [[_ fn nm opts] (re-seq #"(func\.func\()?([A-Za-z0-9._-]+)(?:\{([^}]*)\})?" body)
+                                  :when (not= nm "func.func")]
+                              {:pass nm :opts (pass-options opts) :scope (when fn "func.func")}))
+                          [{:pass (:name o) :opts (pass-options (:value o)) :scope nil}])]
+                  x))
+        ms (filterv #(math-hook-passes (:pass %)) ps)]
+    (cond
+      (empty? ms) nil
+      (not= ms (vec (take (count ms) ps))) {:refused "a math pass after another pass of the pipeline"}
+      (some #(seq (dissoc (:opts %) "ops" "enable-avx2")) ms) {:refused (str "a math pass's options " (pr-str (map :opts ms)))}
+      :else ms)))
+
+(defn math-passes
+  "math-pipeline's passes that prepare runs on the forms: {:refused why} also for enable-avx2, whose x86.avx.rsqrt (VRSQRTPS,
+  the CPU's own approximation) mliri does not run (go/arbace/mliri/ops_x86.ae): such a run keeps its pass skipped and its class."
+  [popts]
+  (let [ms (math-pipeline popts)]
+    (if (and (sequential? ms) (some #(= "true" (get-in % [:opts "enable-avx2"])) ms))
+      {:refused (str "test-math-polynomial-approximation=enable-avx2: x86.avx.rsqrt (VRSQRTPS, the CPU's own approximation), "
+                     "which mliri does not run (ops_x86.ae)")}
+      ms)))
+
+(defn run-math-passes
+  "FORMS after the math passes MS (math-passes')."
+  [forms ms]
+  (reduce (fn [fs {:keys [pass opts scope]}]
+            (case pass
+              "test-math-polynomial-approximation" (math-approx/run fs {:enable-avx2 (= "true" (get opts "enable-avx2"))} scope)
+              "math-expand-ops" (math-expand/run fs (math-expand/parse-ops (get opts "ops")) scope)))
+          forms ms))
 
 (def runner-value-options
   "mlir-runner's options (JitRunner.cpp's cl::opts and the ExecutionEngine's) that take their value as the next word when written
@@ -171,7 +224,11 @@
                                                     popts)
                                           ["--sparse-codegen"]))))
         :env (runner-env (:cmd runner))
-        :classes (vec (distinct (keep #(get-in pipeline-passes [% :class]) passes)))
+        :math (math-passes popts)
+        :classes (let [m (math-passes popts)]
+                   (vec (distinct (keep #(when-not (and (get-in pipeline-passes [% :hook]) (sequential? m))
+                                           (get-in pipeline-passes [% :class]))
+                                        passes))))
         :tools (mapv :tool stages)
         :requires (:requires scr)}))))
 
@@ -338,6 +395,12 @@
                 (let [text (m/slurp-latin1 (src-path src f))
                       r (try (m/read-section text)
                              (catch Throwable e {:error {:msg (str "internal: " (.getMessage e))}}))
+                      ;; the math passes the runs name (all alike) run on the forms, as mlir-opt runs them first
+                      mps (distinct (map :math (plan-runs text)))
+                      r (if (and (:forms r) (= 1 (count mps)) (sequential? (first mps)))
+                          (try (assoc r :forms (run-math-passes (:forms r) (first mps)))
+                               (catch arbace.lang.ExceptionInfo e {:error {:msg (str "math pass: " (.getMessage e))}}))
+                          r)
                       name (slug f)]
                   (if-let [forms (:forms r)]
                     (let [runs (plan-runs text)
@@ -360,12 +423,20 @@
                        (str/join "\t" (driver-args r (str work "/gen/" (:name x) ".rv.tsv"))) "\n")))
     ;; the controls that need runs of their own: a broken op's semantics; the runtime verification's side table mutated, or
     ;; the checks left out
-    (doseq [c controls :when (#{:break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate} (:kind c))
+    (doseq [c controls :when (#{:break :driver-flags :rv-mutate :no-rv :no-yaml :yaml-mutate :math-off} (:kind c))
             :let [[x r] (by-id (:subject c))]
-            :when (and x (= :read (:read x)))]
+            :when (and x (= :read (:read x)))
+            :let [x (if (= :math-off (:kind c))
+                      ;; the module without the math passes prepare ran (the hook's control): gen/NAME--ID.mlir
+                      (let [nm (str (:name x) "--" (name (:id c)))]
+                        (m/spit-latin1 (str work "/gen/" nm ".mlir")
+                                       (p/section-text (:forms (m/read-section (m/slurp-latin1 (src-path src (:file x)))))))
+                        (assoc x :name nm))
+                      x)]]
       (let [table (str work "/gen/" (:name x) ".rv.tsv")
             args (case (:kind c)
                    :break (into (driver-args r table) ["--break" (:op c)])
+                   :math-off (driver-args r table)
                    :driver-flags (into (driver-args r table) (:flags c))
                    :no-rv (driver-args (dissoc r :rv-verbose) table)
                    :rv-mutate (let [t (slurp-or table "")

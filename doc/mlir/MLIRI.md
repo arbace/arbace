@@ -108,6 +108,7 @@ A RUN line's mlir-opt passes are skipped; where a pass gives the program a seman
 | `-test-cf-assert` | the driver's `--assert-no-abort`: `cf.assert` prints its message (as `puts`) and goes on; without it a failed assert prints and aborts (exit 134) |
 | runner `-matrix-default-layout=row-major` | the driver's `--matrix-row-major` |
 | `-generate-runtime-verification` | the driver's `--runtime-verification TABLE` (below) |
+| `-test-math-polynomial-approximation`, `math-expand-ops` (a pass of its own or a `-pass-pipeline`'s leading passes) | run on the forms at prepare (§16): `arbace.mlir.math-approx`, `arbace.mlir.math-expand` on the shared greedy driver; `enable-avx2` refused (x86.avx.rsqrt), the pass skipped |
 | `-test-arith-emulate-wide-int` | nothing to do (the emulation keeps the values), but a CHECK prefix that checks the emulated representation is `:pipeline-representation` (by design) |
 
 ### The runtime verification (N2)
@@ -1326,3 +1327,52 @@ The REAP matrix's MLIR cells (`bin/reap`, judged without recording, 09:50:35Z to
 next recorded it before N11: eval **1,220 / 7 / 4 (9 n/a)**, recorded 1,214 / 7 / 16 (2 n/a); AOT **1,191 / 3 / 4 (7 n/a)**,
 recorded 1,185 / 3 / 16 (0 n/a). The deferred share 16 → 4 in both: rsqrt.mlir#1 and the three inline-asm runs. The matrix and
 the crops' scores are not N's to record (outside MLIR's crop paths).
+
+## 16. As built: the math passes and the shared greedy driver (queue 633, D-math)
+
+The runner's two by-design classes `:math-approximation` and `:math-expansion` held two runs whose CHECK lines print the values
+of MLIR's own approximations and expansions, which mliri, computing each math op as the function itself, did not give. They are
+closed by porting the passes and running them at prepare, as the RUN line names them.
+
+The driver, `arbace.mlir.greedy` (`arbace/mlir/greedy.ae`), is built from track L's port in `canonicalize.ae` (mlir2-L-bytecode
+7b83bcd66, written for the Canonicalizer, never wired or run), each part checked against the pin and fixed where it differed. It
+is shared: the math passes are its first users, and L's successor builds `-canonicalize` on it. It ports
+GreedyPatternRewriteDriver.cpp with applyPatternsGreedily's default config (bottom-up, `GreedySimplifyRegionLevel::Aggressive`,
+maxIterations 10, folding and constant CSE on): the LIFO worklist filled in post-order, each op first erased when trivially dead
+(wouldOpBeTriviallyDead), then folded (OperationFolder::tryToFold, the trait folds of Operation.cpp, insertKnownConstant's hoisting
+and uniquing per isolated region), then matched by the PatternApplicator (a stable sort by benefit, any-op patterns too), the
+notifications re-adding operands' defining ops and users, and simplifyRegions between iterations. Its API: `(apply-patterns-greedily!
+root cfg)`, true when converged; `cfg` holds `:patterns` (`{:root :name :benefit :rewrite}`), the folder hook `:fold`, the
+materializeConstant hook `:materialize`, `:region-simplification`, and the knobs `:top-down?`, `:max-iterations`, `:max-rewrites`,
+`:fold?`, `:cse-constants?`; `(on-forms forms f)` runs `f` on a section's root (forms in, forms out); the rewriter's `create!`,
+`replace-op!`, `erase-op!`, `modify-in-place!`, `replace-all-uses-with!`, `set-insertion-point!` and the IR accessors.
+
+The folds, `arbace.mlir.fold`: arith's folders of the ops the passes build (ArithOps.cpp, with CommonFolders.h's constant folds
+rounded exactly by repr/mlir's apfloat), vector's broadcast, shape_cast, extract and insert (VectorOps.cpp), tensor's dim and
+splat, math.powf when its result is exact, and ArithDialect::materializeConstant. An op whose folder is not ported is refused by
+name, never left unfolded: math's other folders (constant-only, libm's values) are refused when all their operands are constants.
+
+The passes: `arbace.mlir.math-approx` (PolynomialApproximation.cpp, its 16 approximations, ReuseF32Expansion and
+handleMultidimensionalVectors; TestPolynomialApproximation.cpp's pass with `enable-avx2`) and `arbace.mlir.math-expand`
+(ExpandOps.cpp, its 17 expansions and the `ops` option); each constant as the C++ builds it (a float literal rounded as C++
+rounds it, then converted to the element type). mliri's prepare (`arbace.mlir.mliri/math-passes`) runs them when they are the RUN
+line's first passes, on the root or on each `func.func` of a `-pass-pipeline`'s nesting; `enable-avx2` is refused (its
+`x86.avx.rsqrt` is VRSQRTPS's own approximation), so X86/math-polynomial-approx-avx2.mlir#1 keeps its pass skipped and passes as
+before.
+
+### 16.1 Results
+
+- IR level, `bin/repr-mlir eval passes` (`test/mlir/math_passes_check.ae`, `test/mlir/math-passes.edn`): the pin's
+  Dialect/Math/polynomial-approximation.mlir (CHECK and AVX2) and expand-math.mlir (CHECK, and CHECK-FILTER with `ops=tanh,tan`,
+  split at `// -----`), and Arbace's own `test/mlir/math-passes/erf-f16.mlir`, run through the passes, printed by the asmprinter and
+  judged by arbace.filecheck: 5 of 5 pass. Its controls, 5 of 5 failing as they must: `mute-erf` (ErfPolynomialApproximation off),
+  `mute-tanh` (convertTanhOp off), `f32-expansion-last` (the driver's order: the approximations before ReuseF32Expansion, so the
+  tie at benefit 1 goes the other way; the pin's f16 cases check only that no math op is left, so erf-f16.mlir holds the order),
+  `driver-no-fold` and `no-broadcast-fold`. The worklist's own order (greedy's `*broken*` `:top-down` or `:lifo-off`) gives
+  polynomial-approximation.mlir's output byte for byte, the constants hoisted by the next iteration either way, so no control of
+  it fails on these tests.
+- Runner (`bin/repr-mlir runner check`): math-polynomial-approx.mlir#1 and test-expand-math-approx.mlir#1 (and their files) fail
+  → pass, nothing else moved; 35 runs, 31 pass; controls 13 of 13 (the two new `:math-off`); recorded, `runner-reap.edn`
+  regenerated (`reap-rows --check`: 0 unclassified, 2 of 2 controls).
+- eval: no file of `mliri-files.txt` runs a math pass, so its rows cannot move (`bin/repr-mlir eval` below).
+

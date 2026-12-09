@@ -522,6 +522,53 @@
             :else (ibin op cs (fn [w x y] (let [c (.compareTo (signed x w) (signed y w))]
                                             (if (= kind :max) (if (>= c 0) x y) (if (<= c 0) x y)))))))))
 
+(defn- rat->float-exact
+  "The float of type `t` equal to num/den exactly, else nil (inexact)."
+  [t ^BigInteger num ^BigInteger den]
+  (let [neg (neg? (.signum num)) n (.abs num)
+        bits (ap/round-rational (ap/sem-of t) neg n den)
+        d (fdec t bits)]
+    (when (= :normal (:cat d))
+      (let [[m e] (rat t bits) e (long e)
+            [rn rd] (if (neg? e) [m (pow2 (- e))] [(.shiftLeft ^BigInteger m (int e)) BigInteger/ONE])]
+        (when (= (.multiply ^BigInteger rn den) (.multiply num ^BigInteger rd)) bits)))))
+
+(defn- pow-exact
+  "pow(a, b) / powf(a, b) (C23 F.10.4.5) where the result is exactly representable: b zero or a one give 1, an integer b
+  (|b| <= 4096) with a finite exact power; nil otherwise (the host's libm decides: refused by the caller)."
+  [t a b]
+  (let [da (fdec t a) db (fdec t b) one (one-bits t)]
+    (cond
+      (= :zero (:cat db)) one
+      (= a one) one
+      (or (#{:nan :inf} (:cat da)) (#{:nan :inf} (:cat db))) nil
+      :else
+      (let [[mb eb] (rat t b) eb (long eb)
+            ib (when (or (>= eb 0) (zero? (.signum (.and (.abs ^BigInteger mb) (.subtract (pow2 (- eb)) BigInteger/ONE)))))
+                 (if (neg? eb) (.shiftRight ^BigInteger mb (int (- eb))) (.shiftLeft ^BigInteger mb (int eb))))]
+        (when (and ib (<= (.bitLength ^BigInteger ib) 12))
+          (let [n (.longValue ^BigInteger ib) k (Math/abs n)]
+            (if (= :zero (:cat da))
+              (when (pos? n) (fzero t (and (:neg da) (odd? k))))
+              (let [[ma ea] (rat t a) ea (long ea)
+                    mp (.pow ^BigInteger ma (int k)) ep (* ea k)
+                    [num den] (if (neg? ep) [mp (pow2 (- ep))] [(.shiftLeft mp (int ep)) BigInteger/ONE])
+                    [num den] (if (neg? n) (if (neg? (.signum ^BigInteger num)) [(.negate ^BigInteger den) (.negate ^BigInteger num)] [den num]) [num den])]
+                (rat->float-exact t num den)))))))))
+
+(defn- fold-powf
+  "math::PowFOp::fold (MathOps.cpp:552-565): constFoldBinaryOpConditional over the host's pow (f64) and powf (f32): here the
+  results C23 F.10.4.5 fixes or that are exactly representable (every libm's then), any other constant pair refused."
+  [op cs]
+  (let [t (elem-type (res-type op))]
+    (cond
+      (not (every? some? cs)) :none
+      (not (#{'f32 'f64} t)) :none
+      :else (or (some-> (fold-elems cs (fn [x y] (or (pow-exact t x y)
+                                                    (refuse (str "math.powf's fold of " (pr-str cs) " (the host's libm)")))))
+                        vector)
+                :none))))
+
 (defn- fold-const-only
   "A math dialect folder (MathOps.cpp): constants only, through the host's libm or APFloat; refused when they are."
   [op cs]
@@ -658,6 +705,7 @@
    "arith.shli" (fold-shift :shl) "arith.shrui" (fold-shift :shrui) "arith.shrsi" (fold-shift :shrsi)
    "arith.maxsi" (fold-minmaxsi :max) "arith.minsi" (fold-minmaxsi :min)
    "vector.broadcast" fold-broadcast "vector.shape_cast" fold-shape-cast
+   "math.powf" fold-powf
    "vector.extract" fold-extract "vector.insert" fold-insert
    "tensor.dim" fold-dim "tensor.splat" fold-tensor-splat})
 
