@@ -11,6 +11,9 @@
             [arbace.repr.mlir.ops.build :as b]
             [arbace.repr.mlir.ops.common :as c]
             [arbace.repr.mlir.ops.function :as f]
+            ;; E1k (queue 633): SpecConstantOperation's inline generic op, the ODS table's SPIR-V enums
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as pr]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -801,3 +804,477 @@
 (a/register-op! "spirv.Variable" {:parse parse-variable :print print-variable})
 (a/register-op! "spirv.Load" {:parse parse-load :print print-load})
 (a/register-op! "spirv.Store" {:parse parse-store :print print-store})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; E1k (queue 633, track E1): the rest of SPIR-V's C++ custom syntax at llvmorg-23.1.5, hand ports of ControlFlowOps.cpp's
+;; SelectionOp (parse, print), MemoryOps.cpp's parseSourceMemoryAccessAttributes, printSourceMemoryAccessAttribute and
+;; CopyMemoryOp (parse, print), SPIRVOps.cpp's parseOneResultSameOperandTypeOp and printOneResultOp (GL.FClamp, GL.UClamp,
+;; GL.SClamp, GL.NClamp, GL.SmoothStep, GL.Fma), parseArithmeticExtendedBinaryOp and printArithmeticExtendedBinaryOp
+;; (IAddCarry, ISubBorrow, SMulExtended, UMulExtended), CompositeInsertOp, EntryPointOp, ExecutionModeOp,
+;; ExecutionModeIdOp, INTELSubgroupBlockWriteOp, SpecConstantOp, SpecConstantCompositeOp,
+;; EXTSpecConstantCompositeReplicateOp and SpecConstantOperationOp (parse, print). The enums ExecutionModel and
+;; ExecutionMode from the ODS table (mlir/ods.edn's :enums), SelectionControl from SPIRVBase.td:3984-3986. The C++
+;; verifiers are not ported (no SPIR-V verifier is). Where a type's structure is inspected (dyn_cast) the parser sees
+;; through an alias with P's `seen` (DECISION 633-E1-9); a type it builds (PointerType::get) is built from the aliased type,
+;; as MLIR holds it.
+
+;; SPIRVBase.td:3984-3986 (SPIRV_SC_*, in SPIRV_SelectionControlAttr's order): [case bit]
+(def ^:private selection-control-bits [["Flatten" 0] ["DontFlatten" 1]])
+
+(def ^:private spirv-enums
+  (delay (into {} (for [e (:enums (a/ods)) :when (= "::mlir::spirv" (:cpp-namespace e))] [(:class-name e) e]))))
+
+(defn- symbolize-enum
+  "spirv::symbolizeEnum<X> of the ODS table's I32 enum `class-name` (an int enum: the case's string, nil when none or `s` is
+  not a string)."
+  [^String class-name s]
+  (when (string? s)
+    (some #(when (= s (:string %)) s) (:cases (or (get @spirv-enums class-name)
+                                                  (throw (ex-info (str "repr/mlir: no SPIR-V enum " class-name) {})))))))
+
+(defn- flat-symbol-ref?
+  "isa<FlatSymbolRefAttr>: `@name`, no nested reference."
+  [x]
+  (and (seq? x) (= 'sym (first x)) (= 2 (count x))))
+
+(defn- parse-flat-symbol-ref
+  ;; AsmParser::parseAttribute<FlatSymbolRefAttr>(result, type): `invalid kind of attribute specified` for another kind
+  [p]
+  (let [loc (a/get-current-location p)
+        x (a/parse-attribute p)]
+    (when-not (flat-symbol-ref? x) (c/emit-error! p loc "invalid kind of attribute specified"))
+    x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.mlir.selection
+
+(defn- parse-selection
+  ;; mlir/lib/Dialect/SPIRV/IR/ControlFlowOps.cpp: SelectionOp::parse
+  [p state]
+  (parse-control-attribute p state "selection_control" selection-control-bits)
+  (when (a/parse-optional-arrow p)
+    (a/add-types! state (a/parse-type-list p)))
+  (a/add-region! state (a/parse-region p [])))
+
+(defn- print-selection
+  ;; mlir/lib/Dialect/SPIRV/IR/ControlFlowOps.cpp: SelectionOp::print
+  [q op]
+  (let [control (symbolize-bit-enum selection-control-bits
+                                    (or (bit-enum-text (c/get-attr op "selection_control") "selection_control") "None"))
+        results (a/op-result-types op)]
+    (when (and control (not (zero? (long control))))
+      (a/print-string q (str " control(" (stringify-bit-enum selection-control-bits control) ")")))
+    (when (seq results)
+      (a/print-string q " -> ")
+      (a/print-string q (str/join ", " (map tt results))))
+    (a/print-string q " ")
+    (a/print-region q (first (a/op-regions op)) false true)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.CopyMemory
+
+(defn- parse-source-memory-access-attributes
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: parseSourceMemoryAccessAttributes<CopyMemoryOp> (`[` "memory-access"
+  ;; (`,` alignment)? `]`)?, the source's attribute names
+  [p state]
+  (when (a/parse-optional-lsquare p)
+    (let [v (long (parse-enum-str p "source_memory_access" #(when (string? %) (symbolize-bit-enum memory-access-bits %))))]
+      (a/add-attribute! state "source_memory_access" (spirv-enum-attr p "memory_access" (stringify-bit-enum memory-access-bits v)))
+      (when (bit-test v 1)
+        ;; Parse integer attribute for alignment.
+        (a/parse-comma p)
+        (a/add-attribute! state "source_alignment" (a/parse-attribute p 'i32)))
+      (a/parse-rsquare p))))
+
+(defn- memory-access-value
+  "getMemoryAccess() (or a source's): the bit value of the attribute `nm`, nil when absent."
+  [op ^String nm]
+  (when-let [ma (c/get-attr op nm)]
+    (symbolize-bit-enum memory-access-bits (or (bit-enum-text ma "memory_access") "None"))))
+
+(defn- print-source-memory-access-attribute
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: printSourceMemoryAccessAttribute(memoryOp, printer, elidedAttrs,
+  ;; getSourceMemoryAccess(), getSourceAlignment()): the `, ` always; the source's values when present, else the op's
+  ;; own memory_access and alignment (the C++'s fallback, printed under the source's names)
+  [q op elided]
+  (a/print-string q ", ")
+  (let [mem-access (or (memory-access-value op "source_memory_access") (memory-access-value op "memory_access"))
+        elided (if mem-access
+                 (let [mem-access (long mem-access)
+                       elided (conj elided "source_memory_access")]
+                   (a/print-string q (str " [\"" (stringify-bit-enum memory-access-bits mem-access) "\""))
+                   (let [elided (if-let [alignment (and (bit-test mem-access 1)
+                                                        (or (c/get-attr op "source_alignment") (c/get-attr op "alignment")))]
+                                  ;; Print integer alignment attribute.
+                                  (do (a/print-string q (str ", " (num-str (int-of alignment)))) (conj elided "source_alignment"))
+                                  elided)]
+                     (a/print-string q "]")
+                     elided))
+                 elided)]
+    (conj elided "storage_class")))
+
+(defn- parse-copy-memory
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: CopyMemoryOp::parse
+  [p state]
+  (let [target-storage-class (parse-enum-str p "storage_class" storage-classes)
+        target-ptr-info (a/parse-operand p)
+        _ (a/parse-comma p)
+        source-storage-class (parse-enum-str p "storage_class" storage-classes)
+        source-ptr-info (a/parse-operand p)]
+    (parse-memory-access-attributes p state)
+    (when (a/parse-optional-comma p)
+      ;; Parse 2nd memory access attributes.
+      (parse-source-memory-access-attributes p state))
+    (a/parse-colon p)
+    (let [element-type (a/parse-type p)]
+      (b/add-attrs! state (a/parse-optional-attr-dict p))
+      (let [elt (seen p element-type)]
+        (a/resolve-operand p target-ptr-info (pointer-type p elt target-storage-class) state)
+        (a/resolve-operand p source-ptr-info (pointer-type p elt source-storage-class) state)))))
+
+(defn- print-copy-memory
+  ;; mlir/lib/Dialect/SPIRV/IR/MemoryOps.cpp: CopyMemoryOp::print (`printer << ' '` then ` "SC" `: two spaces, as the C++)
+  [q op]
+  (let [[target source] (a/op-operands op)
+        [target-type source-type] (map #(seen q %) (a/op-operand-types op))
+        [pointee target-sc] (ptr-parts target-type)
+        [_ source-sc] (ptr-parts source-type)]
+    (a/print-string q " ")
+    (a/print-string q (str " \"" target-sc "\" "))
+    (a/print-operand q target)
+    (a/print-string q ", ")
+    (a/print-string q (str " \"" source-sc "\" "))
+    (a/print-operand q source)
+    (let [elided (print-memory-access-attribute q op [])
+          elided (print-source-memory-access-attribute q op elided)]
+      (a/print-optional-attr-dict q (a/op-attrs op) elided))
+    (a/print-string q (str " : " pointee))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.GL.FClamp, UClamp, SClamp, NClamp, SmoothStep, Fma; spirv.IAddCarry, ISubBorrow, SMulExtended, UMulExtended
+
+(defn- parse-one-result-same-operand-type
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: parseOneResultSameOperandTypeOp
+  [p state]
+  ;; If the operand list is in-between parentheses, then we have a generic form. (see the fallback in `printOneResultOp`).
+  (let [loc (a/get-current-location p)]
+    (if (a/parse-optional-lparen p)
+      (let [ops (a/parse-operand-list p)]
+        (a/parse-rparen p)
+        (b/add-attrs! state (a/parse-optional-attr-dict p))
+        (a/parse-colon p)
+        (let [t (a/parse-type p)
+              fn-type (seen p t)]
+          (when-not (c/fn-type? fn-type) (c/emit-error! p loc "expected function type"))
+          (a/resolve-operands p ops (vec (c/fn-inputs fn-type)) loc state)
+          (a/add-types! state (c/fn-results fn-type))))
+      (let [ops (a/parse-operand-list p)]
+        (b/add-attrs! state (a/parse-optional-attr-dict p))
+        (a/parse-colon p)
+        (let [t (a/parse-type p)]
+          (a/resolve-operands p ops t state)
+          (a/add-type! state t))))))
+
+(defn- print-one-result
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: printOneResultOp: when an operand's type is not the result's, printGenericOp
+  ;; without the op's name (the parser's generic fallback), else the operands and one type
+  [q op]
+  (let [result-type (first (a/op-result-types op))]
+    (if (some #(not= (seen q %) (seen q result-type)) (a/op-operand-types op))
+      (let [o (dissoc (pr/op-opts op) :loc)
+            h (pr/head-str (apply list 'op [] (drop 2 op)) o)]
+        (a/print-string q (str (subs h (count (pr/quoted (a/op-name op)))) (pr/tail-str o))))
+      (do (a/print-string q " ")
+          (a/print-operands q (a/op-operands op))
+          (a/print-optional-attr-dict q (a/op-attrs op))
+          ;; Now we can output only one type for all operands and the result.
+          (a/print-string q " : ")
+          (a/print-type q result-type)))))
+
+(defn- parse-arithmetic-extended-binary
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: parseArithmeticExtendedBinaryOp
+  [p state]
+  (b/add-attrs! state (a/parse-optional-attr-dict p))
+  (let [operands (a/parse-operand-list p)]
+    (a/parse-colon p)
+    (let [loc (a/get-current-location p)
+          result-type (a/parse-type p)
+          struct-type (seen p result-type)
+          members (when (spirv-type? struct-type "struct") (struct-members struct-type))]
+      (when-not (= 2 (count members)) (c/emit-error! p loc "expected spirv.struct type with two members"))
+      (let [t (a/parse-type-text p (first members))]
+        (a/resolve-operands p operands [t t] loc state))
+      (a/add-type! state result-type))))
+
+(defn- print-arithmetic-extended-binary
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: printArithmeticExtendedBinaryOp (the attributes before the operands)
+  [q op]
+  (a/print-string q " ")
+  (a/print-optional-attr-dict q (a/op-attrs op))
+  (a/print-operands q (a/op-operands op))
+  (a/print-string q " : ")
+  (a/print-type q (first (a/op-result-types op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.CompositeInsert, spirv.INTEL.SubgroupBlockWrite
+
+(defn- parse-composite-insert
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::CompositeInsertOp::parse
+  [p state]
+  (let [loc (a/get-current-location p)
+        operands (a/parse-operand-list p 2 :none)]
+    (a/add-attribute! state "indices" (a/parse-attribute p))
+    (let [object-type (a/parse-colon-type p)
+          _ (a/parse-keyword p "into")
+          composite-type (a/parse-type p)]
+      (a/resolve-operands p operands [object-type composite-type] loc state)
+      (a/add-type! state composite-type))))
+
+(defn- print-composite-insert
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::CompositeInsertOp::print
+  [q op]
+  (let [[object composite] (a/op-operands op)
+        [object-type composite-type] (a/op-operand-types op)]
+    (a/print-string q " ")
+    (a/print-operand q object)
+    (a/print-string q ", ")
+    (a/print-operand q composite)
+    (a/print-attribute q (c/get-attr op "indices"))
+    (a/print-string q " : ")
+    (a/print-type q object-type)
+    (a/print-string q " into ")
+    (a/print-type q composite-type)))
+
+(defn- parse-subgroup-block-write
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::INTELSubgroupBlockWriteOp::parse
+  [p state]
+  ;; Parse the storage class specification
+  (let [storage-class (parse-enum-str p "storage_class" storage-classes)
+        loc (a/get-current-location p)
+        operand-info (a/parse-operand-list p 2 :none)]
+    (a/parse-colon p)
+    (let [element-type (a/parse-type p)
+          elt (seen p element-type)
+          ptr-type (pointer-type p (if (c/vector-type? elt) (c/element-type elt) elt) storage-class)]
+      (a/resolve-operands p operand-info [ptr-type element-type] loc state))))
+
+(defn- print-subgroup-block-write
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::INTELSubgroupBlockWriteOp::print
+  [q op]
+  (let [[ptr value] (a/op-operands op)]
+    (a/print-string q " ")
+    (a/print-operand q ptr)
+    (a/print-string q ", ")
+    (a/print-operand q value)
+    (a/print-string q " : ")
+    (a/print-type q (second (a/op-operand-types op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.EntryPoint, spirv.ExecutionMode, spirv.ExecutionModeId
+
+(defn- print-symbol-attr "printSymbolName(getX()) of a FlatSymbolRefAttr's form `(sym \"name\")`." [q x]
+  (a/print-symbol-name q (second x)))
+
+(defn- parse-entry-point
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::EntryPointOp::parse
+  [p state]
+  (let [exec-model (parse-enum-str p "execution_model" #(symbolize-enum "ExecutionModel" %))]
+    (a/add-attribute! state "execution_model" (spirv-enum-attr p "execution_model" exec-model))
+    (a/add-attribute! state "fn" (parse-flat-symbol-ref p))
+    (let [interface-vars (if (a/parse-optional-comma p)
+                           ;; Parse the interface variables
+                           (vec (a/parse-comma-separated-list p :none #(parse-flat-symbol-ref p) ""))
+                           [])]
+      (a/add-attribute! state "interface" interface-vars))))
+
+(defn- print-entry-point
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::EntryPointOp::print
+  [q op]
+  (a/print-string q (str " \"" (enum-text (c/get-attr op "execution_model") "execution_model") "\" "))
+  (print-symbol-attr q (c/get-attr op "fn"))
+  (let [interface-vars (c/get-attr op "interface")]
+    (when (seq interface-vars)
+      (a/print-string q (str ", " (str/join ", " (map a/attribute-text interface-vars)))))))
+
+(defn- parse-execution-mode
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ExecutionModeOp::parse (the values cast<IntegerAttr>: another kind is
+  ;; undefined in the C++, refused here)
+  [p state]
+  (a/add-attribute! state "fn" (a/parse-attribute p))
+  (let [exec-mode (parse-enum-str p "execution_mode" #(symbolize-enum "ExecutionMode" %))]
+    (a/add-attribute! state "execution_mode" (spirv-enum-attr p "execution_mode" exec-mode))
+    (let [values (loop [values []]
+                   (if (a/parse-optional-comma p)
+                     (let [value (a/parse-attribute p 'i32)]
+                       (when-not (int-of value)
+                         (throw (ex-info "repr/mlir: spirv.ExecutionMode's value is no IntegerAttr (cast<IntegerAttr>: undefined in the C++)"
+                                         {:value value})))
+                       (recur (conj values (c/i32-attr (c/int-value value)))))
+                     values))]
+      (a/add-attribute! state "values" values))))
+
+(defn- print-execution-mode
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ExecutionModeOp::print (the values as APInts, signed)
+  [q op]
+  (a/print-string q " ")
+  (print-symbol-attr q (c/get-attr op "fn"))
+  (a/print-string q (str " \"" (enum-text (c/get-attr op "execution_mode") "execution_mode") "\""))
+  (let [values (c/get-attr op "values")]
+    (when (seq values)
+      (a/print-string q (str ", " (str/join ", " (map #(num-str (c/int-value %)) values)))))))
+
+(defn- parse-execution-mode-id
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ExecutionModeIdOp::parse
+  [p state]
+  (a/add-attribute! state "fn" (a/parse-attribute p))
+  (let [exec-mode (parse-enum-str p "execution_mode" #(symbolize-enum "ExecutionMode" %))]
+    (a/add-attribute! state "execution_mode" (spirv-enum-attr p "execution_mode" exec-mode))
+    (a/add-attribute! state "values" (vec (a/parse-comma-separated-list p :none #(parse-flat-symbol-ref p) "")))))
+
+(defn- print-execution-mode-id
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::ExecutionModeIdOp::print
+  [q op]
+  (a/print-string q " ")
+  (print-symbol-attr q (c/get-attr op "fn"))
+  (a/print-string q (str " \"" (enum-text (c/get-attr op "execution_mode") "execution_mode") "\" "))
+  (a/print-string q (str/join ", " (map #(str "@" (pr/keyword-or-string (second %))) (c/get-attr op "values")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.SpecConstant, spirv.SpecConstantComposite, spirv.EXT.SpecConstantCompositeReplicate
+
+(defn- parse-spec-constant
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::SpecConstantOp::parse
+  [p state]
+  (a/add-attribute! state "sym_name" (a/parse-symbol-name p))
+  ;; Parse optional spec_id.
+  (when (a/parse-optional-keyword p "spec_id")
+    (a/parse-lparen p)
+    (a/add-attribute! state "spec_id" (parse-integer-attr p nil))
+    (a/parse-rparen p))
+  (a/parse-equal p)
+  (a/add-attribute! state "default_value" (a/parse-attribute p)))
+
+(defn- print-spec-constant
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::SpecConstantOp::print (no attribute dictionary)
+  [q op]
+  (a/print-string q " ")
+  (a/print-symbol-name q (c/get-attr op "sym_name"))
+  (when-let [spec-id (int-of (c/get-attr op "spec_id"))]
+    (a/print-string q (str " spec_id(" (num-str spec-id) ")")))
+  (a/print-string q " = ")
+  (a/print-attribute q (c/get-attr op "default_value")))
+
+(defn- parse-spec-constant-composite
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::SpecConstantCompositeOp::parse
+  [p state]
+  (a/add-attribute! state "sym_name" (a/parse-symbol-name p))
+  (a/parse-lparen p)
+  (let [constituents (loop [cs [(parse-flat-symbol-ref p)]]
+                       (if (a/parse-optional-comma p) (recur (conj cs (parse-flat-symbol-ref p))) cs))]
+    (a/parse-rparen p)
+    (a/add-attribute! state "constituents" constituents))
+  (a/add-attribute! state "type" (a/parse-colon-type p)))
+
+(defn- print-spec-constant-composite
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::SpecConstantCompositeOp::print
+  [q op]
+  (a/print-string q " ")
+  (a/print-symbol-name q (c/get-attr op "sym_name"))
+  (a/print-string q (str " (" (str/join ", " (map a/attribute-text (c/get-attr op "constituents"))) ") : "))
+  (a/print-type q (c/get-attr op "type")))
+
+(defn- parse-spec-constant-composite-replicate
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::EXTSpecConstantCompositeReplicateOp::parse
+  [p state]
+  (a/add-attribute! state "sym_name" (a/parse-symbol-name p))
+  (a/parse-lparen p)
+  (let [spec-const-ref (parse-flat-symbol-ref p)]
+    (a/parse-rparen p)
+    (let [t (a/parse-colon-type p)]
+      (a/add-attribute! state "constituent" spec-const-ref)
+      (a/add-attribute! state "type" t))))
+
+(defn- print-spec-constant-composite-replicate
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::EXTSpecConstantCompositeReplicateOp::print
+  [q op]
+  (a/print-string q " ")
+  (a/print-symbol-name q (c/get-attr op "sym_name"))
+  (a/print-string q (str " (" (a/attribute-text (c/get-attr op "constituent")) ") : "))
+  (a/print-type q (c/get-attr op "type")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.SpecConstantOperation: an op in the generic form wrapped in the region (as test_syntax.ae's
+;; test.wrapping_region, P's: its three helpers below are copies)
+
+(defn- rebuild-op
+  "The op form `op` with its results `results` and its operands `operands`, its metadata (position, how it was written)
+  kept."
+  [op results operands]
+  (with-meta (apply list 'op results (nth op 2) operands (drop 4 op)) (meta op)))
+
+(defn- parse-inline-generic-operation
+  "CustomOpAsmParser::parseGenericOperation for an op written inline in the custom op's text (not in a region): mode :full's
+  items as the printer's print-custom-or-generic-op makes them, the custom op's current item closed before the op, the op
+  its own item one level deeper, the custom op's next item from the op's end (as parse-region does around `{ }`)."
+  [p]
+  (let [^java.util.ArrayList fs (l/op-frames p)
+        ^objects f (.get fs (dec (.size fs)))]
+    (l/push-item! p (long (aget f 2)) (l/prev-end p))
+    (let [op (a/parse-generic-operation p)]
+      (aset f 2 (Long/valueOf (l/prev-end p)))
+      op)))
+
+(defn- generic-op-text
+  "OperationPrinter::printGenericOp of an op without regions (its results and location are the caller's to print)."
+  ^String [op]
+  (let [o (dissoc (pr/op-opts op) :loc)]
+    (when (:regions o) (throw (ex-info (str "repr/mlir print: " (a/op-name op) " generic with regions inline") {:op (a/op-name op)})))
+    (str (pr/head-str (apply list 'op [] (drop 2 op)) o) (pr/tail-str o))))
+
+(defn- parse-spec-constant-operation
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::SpecConstantOperationOp::parse (the wrapped op's results, which the text
+  ;; does not name, named apart as the generic print names them; getResult(0) of an op without results is undefined in the
+  ;; C++, refused here)
+  [p state]
+  (a/parse-keyword p "wraps")
+  (let [wrapped (parse-inline-generic-operation p)
+        types (a/op-result-types wrapped)
+        n (count types)
+        _ (when (zero? n)
+            (throw (ex-info "repr/mlir: spirv.SpecConstantOperation wraps an op without results (getResult(0): undefined in the C++)"
+                            {:op (a/op-name wrapped)})))
+        base (b/fresh-value! (b/namer p))
+        wrapped (rebuild-op wrapped [(if (= 1 n) base (symbol (str (name base) ":" n)))] (a/op-operands wrapped))
+        result0 (if (= 1 n) base (symbol (str (name base) "#0")))
+        lc (a/op-loc wrapped)
+        yield (b/build-op! p "spirv.mlir.yield" [[result0 (first types)]] [] [] [])
+        yield (if lc (with-meta (apply list (concat yield [:loc lc])) (meta yield)) yield)]
+    (a/add-region! state (list 'region (list 'block nil [] wrapped yield)))
+    (a/add-type! state (first types))
+    (when lc (a/set-location! state lc))
+    (b/add-attrs! state (a/parse-optional-attr-dict p))))
+
+(defn- print-spec-constant-operation
+  ;; mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: spirv::SpecConstantOperationOp::print (printGenericOp of the body's first op;
+  ;; no attribute dictionary)
+  [q op]
+  (a/print-string q " wraps ")
+  (let [wrapped (first (drop 3 (second (first (a/op-regions op)))))]
+    (if (a/full? q) (a/print-custom-or-generic-op q wrapped) (a/print-string q (generic-op-text wrapped)))))
+
+(a/register-op! "spirv.mlir.selection" {:parse parse-selection :print print-selection})
+(a/register-op! "spirv.CopyMemory" {:parse parse-copy-memory :print print-copy-memory})
+(doseq [nm ["spirv.GL.FClamp" "spirv.GL.UClamp" "spirv.GL.SClamp" "spirv.GL.NClamp" "spirv.GL.SmoothStep" "spirv.GL.Fma"]]
+  (a/register-op! nm {:parse parse-one-result-same-operand-type :print print-one-result}))
+(doseq [nm ["spirv.IAddCarry" "spirv.ISubBorrow" "spirv.SMulExtended" "spirv.UMulExtended"]]
+  (a/register-op! nm {:parse parse-arithmetic-extended-binary :print print-arithmetic-extended-binary}))
+(a/register-op! "spirv.CompositeInsert" {:parse parse-composite-insert :print print-composite-insert})
+(a/register-op! "spirv.INTEL.SubgroupBlockWrite" {:parse parse-subgroup-block-write :print print-subgroup-block-write})
+(a/register-op! "spirv.EntryPoint" {:parse parse-entry-point :print print-entry-point})
+(a/register-op! "spirv.ExecutionMode" {:parse parse-execution-mode :print print-execution-mode})
+(a/register-op! "spirv.ExecutionModeId" {:parse parse-execution-mode-id :print print-execution-mode-id})
+(a/register-op! "spirv.SpecConstant" {:parse parse-spec-constant :print print-spec-constant})
+(a/register-op! "spirv.SpecConstantComposite" {:parse parse-spec-constant-composite :print print-spec-constant-composite})
+(a/register-op! "spirv.EXT.SpecConstantCompositeReplicate"
+                {:parse parse-spec-constant-composite-replicate :print print-spec-constant-composite-replicate})
+(a/register-op! "spirv.SpecConstantOperation" {:parse parse-spec-constant-operation :print print-spec-constant-operation})
