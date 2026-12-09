@@ -109,8 +109,13 @@
   ;; the errors a class file raises (Bytecode/error: jrt's stand-ins have no reflected constructors at the REPL)
   (method ^:public ^:static cfe ^Throwable [^String msg] (Bytecode/error 0 msg))
 
+  ;; the name the loader asked for, in internal form (nil: none, as defineClass with no name)
+  (field ^String asked)
+
+  ;; the class's name in the messages: HotSpot's _class_name, the name asked for, else this_class's once read, in internal
+  ;; form (classFileParser.cpp; JV4: the messages of arbace.repr.jvm.checks' :text, test/jvm/checks-oracle.edn)
   (method ^:private where ^String [this]
-    (if (some? thisName) (.replace thisName \/ \.) "<Unknown>"))
+    (cond (some? asked) asked (some? thisName) thisName :else "<Unknown>"))
 
   (method ^:private need ^void [this ^int n]
     (when (> (unchecked-add-int pos n) end)
@@ -152,6 +157,19 @@
     (when (not (== (.tag this i) 1))
       (throw (BytecodeFile/cfe (java-str "Invalid constant pool index " i " in class file " (.where this)))))
     (cast String (aget vals i)))
+
+  ;; the string of Utf8 entry i, else a ClassFormatError of HotSpot's text for the reference: head, the index, tail
+  ;; and the class's name (JV4: HotSpot's message for each reference, arbace.repr.jvm.checks' :text)
+  (method ^:private utf8Ref ^String [this ^int i ^String head ^String tail]
+    (when (not (== (.tag this i) 1))
+      (throw (BytecodeFile/cfe (java-str head i tail (.where this)))))
+    (cast String (aget vals i)))
+
+  ;; the internal name of the Class entry i, else the same
+  (method ^:private classRef ^String [this ^int i ^String head ^String tail]
+    (when (not (== (.tag this i) 7))
+      (throw (BytecodeFile/cfe (java-str head i tail (.where this)))))
+    (.utf8 this (.intValue (cast Integer (aget vals i)))))
 
   ;; the internal name of the Class entry i
   (method ^:public className ^String [this ^int i]
@@ -298,30 +316,52 @@
   ;; parses b[off, off+len): ClassFormatError, UnsupportedClassVersionError (ClassFormatError here: the class is not
   ;; in the Go build's world, doc/classes/BYTECODE-SURVEY.md §7)
   (method ^:public ^:static parse ^BytecodeFile [^byte/1 b ^int off ^int len]
+    (BytecodeFile/parse b off len nil))
+
+  ;; the same asked as the class named name (a binary name, dotted or in internal form; nil: none): a this_class of
+  ;; another name is a NoClassDefFoundError right after this_class, as HotSpot's ClassFileParser checks it (JV4)
+  (method ^:public ^:static parse ^BytecodeFile [^byte/1 b ^int off ^int len ^String name]
     (let [f (BytecodeFile. b off len)]
+      (set! (.-asked f) (if (nil? name) nil (.replace name \. \/)))
       (.read f)
       f))
 
   (method ^:private read ^void [this]
     (let [magic (.u4 this)]
       (when (not (== magic (unchecked-int 0xCAFEBABE)))
-        (throw (BytecodeFile/cfe (java-str "Incompatible magic value " (Integer/toUnsignedString magic) " in class file <Unknown>")))))
+        (throw (BytecodeFile/cfe (java-str "Incompatible magic value " (Integer/toUnsignedString magic) " in class file " (.where this))))))
     (set! minor (.u2 this))
     (set! major (.u2 this))
-    (when (or (< major 45) (> major MAX_MAJOR)
-              (and (>= major 56) (not (== minor 0)) (not (== minor 0xFFFF)))
-              (and (== minor 0xFFFF) (>= major 56)))
-      (throw (BytecodeFile/cfe (java-str "Unsupported class file version " major "." minor
-                                          " (the platform's class file versions are up to " MAX_MAJOR ".0)"))))
+    ;; UnsupportedClassVersionError (JVMS 4.1, 5.3.5) in HotSpot's words (classFileParser.cpp's verify_class_version)
+    (cond
+      (< major 45)
+        (throw (Bytecode/error 13 (java-str (.where this) " (class file version " major "." minor ") was compiled with an invalid major version")))
+      (> major MAX_MAJOR)
+        (throw (Bytecode/error 13 (java-str (.where this) " has been compiled by a more recent version of the Java Runtime (class file version "
+                                            major "." minor "), this version of the Java Runtime only recognizes class file versions up to "
+                                            MAX_MAJOR ".0")))
+      (or (< major 56) (== minor 0)) nil
+      (and (== minor 0xFFFF) (== major MAX_MAJOR))
+        (throw (Bytecode/error 13 (java-str "Preview features are not enabled for " (.where this) " (class file version " major "." minor
+                                            "). Try running with '--enable-preview'")))
+      (== minor 0xFFFF)
+        (throw (Bytecode/error 13 (java-str (.where this) " (class file version " major "." minor ") was compiled with preview features that are unsupported. This version of the Java Runtime only recognizes preview features for class file version "
+                                            MAX_MAJOR ".65535")))
+      :else (throw (Bytecode/error 13 (java-str (.where this) " (class file version " major "." minor ") was compiled with an invalid non-zero minor version"))))
     (.readPool this)
     (set! access (.u2 this))
+    ;; the class's flags before this_class, as HotSpot checks them (JV3's departure 1)
+    (.checkClassFlags this)
     (let [ti (.u2 this)]
       (when (not (== (.tag this ti) 7))
-        (throw (BytecodeFile/cfe (java-str "Invalid this class index " ti " in constant pool in class file <Unknown>"))))
+        (throw (BytecodeFile/cfe (java-str "Invalid this class index " ti " in constant pool in class file " (.where this)))))
       (set! thisName (.className this ti))
       (set! thisIndex ti)
       (when (not (BytecodeFile/legalClassName thisName))
-        (throw (BytecodeFile/cfe (java-str "Illegal class name \"" thisName "\" in class file " (.where this))))))
+        (throw (BytecodeFile/cfe (java-str "Illegal class name \"" thisName "\" in class file " (.where this)))))
+      ;; the name asked for (JVMS 5.3.5 step 2), right after this_class, HotSpot's text: the asked name first (JV3's departure 2)
+      (when (and (some? asked) (not (.equals asked thisName)))
+        (throw (Bytecode/error 1 (java-str asked " (wrong name: " thisName ")")))))
     (let [si (.u2 this)]
       (if (== si 0)
           (when (not (.equals thisName "java/lang/Object"))
@@ -331,7 +371,6 @@
               (set! superName (.className this si))
               (when (== (.charAt superName 0) \[)
                 (throw (BytecodeFile/cfe (java-str "Bad superclass name in class file " (.where this))))))))
-    (.checkClassFlags this)
     (let [n (.u2 this)
           ifs (new String/1 n)]
       (loop [^int i 0]
@@ -356,7 +395,7 @@
   (method ^:private readPool ^void [this]
     (let [n (.u2 this)]
       (when (== n 0)
-        (throw (BytecodeFile/cfe (java-str "Illegal constant pool size 0 in class file <Unknown>"))))
+        (throw (BytecodeFile/cfe (java-str "Illegal constant pool size 0 in class file " (.where this)))))
       (set! tags (new int/1 n))
       (set! vals (new Object/1 n))
       (set! ia (new int/1 n))
@@ -373,15 +412,15 @@
                           v (bit-or (bit-shift-left (unchecked-long h) 32) (bit-and (unchecked-long l) 0xFFFFFFFF))]
                       (aset vals i (if (== t 5) (Long/valueOf v) (Double/valueOf (Double/longBitsToDouble v))))
                       (when (>= (unchecked-inc-int i) n)
-                        (throw (BytecodeFile/cfe (java-str "Invalid constant pool entry " i " in class file <Unknown>")))))
+                        (throw (BytecodeFile/cfe (java-str "Invalid constant pool entry " i " in class file " (.where this))))))
               (7 8 16 19 20) (do (when (and (or (== t 19) (== t 20)) (< major 53))
                                    (.badTag this t i))
-                                 (when (and (== t 16) (< major 51)) (.badTag this t i))
+                                 (when (and (== t 16) (< major 51)) (.tagVersion this t))
                                  (aset vals i (Integer/valueOf (.u2 this))))
               (9 10 11 12) (do (aset ia i (.u2 this)) (aset ib i (.u2 this)))
-              15 (do (when (< major 51) (.badTag this t i))
+              15 (do (when (< major 51) (.tagVersion this t))
                      (aset ia i (.u1 this)) (aset ib i (.u2 this)))
-              (17 18) (do (when (or (and (== t 18) (< major 51)) (and (== t 17) (< major 55))) (.badTag this t i))
+              (17 18) (do (when (or (and (== t 18) (< major 51)) (and (== t 17) (< major 55))) (.tagVersion this t))
                           (aset ia i (.u2 this)) (aset ib i (.u2 this)))
               (.badTag this t i))
             (recur (if (or (== t 5) (== t 6)) (unchecked-add-int i 2) (unchecked-inc-int i))))))
@@ -389,32 +428,41 @@
       (loop [^int i 1]
         (when (< i n)
           (switch (aget tags i)
+            ;; HotSpot's texts name the referenced index, a method handle's kind and reference apart (JV4)
             (7 8 16 19 20) (let [r (.intValue (cast Integer (aget vals i)))]
-                             (when (not (== (.tag this r) 1)) (.badRef this i)))
-            (9 10 11) (do (when (not (== (.tag this (aget ia i)) 7)) (.badRef this i))
-                          (when (not (== (.tag this (aget ib i)) 12)) (.badRef this i)))
-            12 (do (when (not (== (.tag this (aget ia i)) 1)) (.badRef this i))
-                   (when (not (== (.tag this (aget ib i)) 1)) (.badRef this i)))
+                             (when (not (== (.tag this r) 1)) (.badRef this r)))
+            (9 10 11) (do (when (not (== (.tag this (aget ia i)) 7)) (.badRef this (aget ia i)))
+                          (when (not (== (.tag this (aget ib i)) 12)) (.badRef this (aget ib i))))
+            12 (do (when (not (== (.tag this (aget ia i)) 1)) (.badRef this (aget ia i)))
+                   (when (not (== (.tag this (aget ib i)) 1)) (.badRef this (aget ib i))))
             15 (let [k (aget ia i) r (aget ib i) rt (.tag this r)]
-                 (when (or (< k 1) (> k 9)) (.badRef this i))
+                 (when (== rt 0) (.badRef this r))
                  (cond
-                   (<= k 4) (when (not (== rt 9)) (.badRef this i))
-                   (or (== k 5) (== k 8)) (when (not (== rt 10)) (.badRef this i))
-                   (or (== k 6) (== k 7)) (when (not (or (== rt 10) (and (>= major 52) (== rt 11)))) (.badRef this i))
-                   :else (when (not (== rt 11)) (.badRef this i))))
-            (17 18) (when (not (== (.tag this (aget ib i)) 12)) (.badRef this i))
+                   (and (>= k 1) (<= k 4)) (when (not (== rt 9)) (.handleRef this r "not a field"))
+                   (or (== k 5) (== k 8)) (when (not (== rt 10)) (.handleRef this r "not a method"))
+                   (or (== k 6) (== k 7)) (when (not (or (== rt 10) (and (>= major 52) (== rt 11)))) (.handleRef this r "not a method"))
+                   (== k 9) (when (not (== rt 11)) (.handleRef this r "not an interface method"))
+                   :else (throw (BytecodeFile/cfe (java-str "Bad method handle kind at constant pool index " i " in class file " (.where this))))))
+            (17 18) (when (not (== (.tag this (aget ib i)) 12)) (.badRef this (aget ib i)))
             nil)
           (recur (unchecked-inc-int i))))))
 
   (method ^:private badTag ^void [this ^int t ^int i]
-    (throw (BytecodeFile/cfe (java-str "Unknown constant tag " t " in class file <Unknown>"))))
+    (throw (BytecodeFile/cfe (java-str "Unknown constant tag " t " in class file " (.where this)))))
+
+  ;; a tag first defined after the class file's version (JVMS 4.4's table), HotSpot's text
+  (method ^:private tagVersion ^void [this ^int t]
+    (throw (BytecodeFile/cfe (java-str "Class file version does not support constant tag " t " in class file " (.where this)))))
+
+  (method ^:private handleRef ^void [this ^int i ^String what]
+    (throw (BytecodeFile/cfe (java-str "Invalid constant pool index " i " in class file " (.where this) " (" what ")"))))
 
   (method ^:private badRef ^void [this ^int i]
-    (throw (BytecodeFile/cfe (java-str "Invalid constant pool index " i " in class file <Unknown>"))))
+    (throw (BytecodeFile/cfe (java-str "Invalid constant pool index " i " in class file " (.where this)))))
 
   ;; 4.1's rules on a class's access flags
   (method ^:private checkClassFlags ^void [this]
-    (let [f access
+    (let [f (bit-and-int access (if (>= major 53) 0xF631 0x7631))
           iface (not (== 0 (bit-and-int f 0x0200)))
           abst (not (== 0 (bit-and-int f 0x0400)))
           fin (not (== 0 (bit-and-int f 0x0010)))
@@ -425,7 +473,7 @@
         (throw (Bytecode/error 1 (java-str (.where this) " is not a class because access_flag ACC_MODULE is set"))))
       (when (or (and iface (or (not abst) fin enm (and (>= major 53) false)))
                 (and (not iface) (or ann (and fin abst))))
-        (throw (BytecodeFile/cfe (java-str "Illegal class modifiers in class " (.where this) ": 0x" (Integer/toHexString f)))))))
+        (throw (BytecodeFile/cfe (java-str "Illegal class modifiers in class " (.where this) ": 0x" (.toUpperCase (Integer/toHexString f))))))))
 
   (method ^:private readMembers ^BytecodeMember/1 [this ^boolean method]
     (let [n (.u2 this)
@@ -436,8 +484,12 @@
         (when (< i n)
           (let [m (BytecodeMember.)]
             (set! (.-access m) (.u2 this))
-            (set! (.-name m) (.utf8 this (.u2 this)))
-            (set! (.-desc m) (.utf8 this (.u2 this)))
+            (set! (.-name m) (if method
+                                 (.utf8Ref this (.u2 this) "Illegal constant pool index " " for method name in class file ")
+                                 (.utf8Ref this (.u2 this) "Invalid constant pool index " " for field name in class file ")))
+            (set! (.-desc m) (if method
+                                 (.utf8Ref this (.u2 this) "Illegal constant pool index " " for method signature in class file ")
+                                 (.utf8Ref this (.u2 this) "Invalid constant pool index " " for field signature in class file ")))
             (if method
                 (do (when (not (BytecodeFile/legalUnqualified (.-name m) true))
                       (throw (BytecodeFile/cfe (java-str "Illegal method name \"" (.-name m) "\" in class " (.where this)))))
@@ -458,7 +510,7 @@
                     (.checkFieldFlags this m iface)))
             (when (not (.add seen (java-str (.-name m) " " (.-desc m))))
               (throw (BytecodeFile/cfe (java-str (if method "Duplicate method name \"" "Duplicate field name \"")
-                                                  (.-name m) "\" with signature \"" (.-desc m) "\" in class file " (.where this)))))
+                                                  (.-name m) "\" with signature \"" (.replace (.-desc m) \/ \.) "\" in class file " (.where this)))))
             (.readMemberAttributes this m method)
             (when method
               (let [needs (== 0 (bit-and-int (.-access m) 0x0500))]
@@ -497,18 +549,24 @@
         (set! bad true))
       (when bad
         (throw (BytecodeFile/cfe (java-str "Method " (.-name m) " in class " (.where this)
-                                            " has illegal modifiers: 0x" (Integer/toHexString f)))))))
+                                            " has illegal modifiers: 0x" (.toUpperCase (Integer/toHexString f))))))))
 
   (method ^:private checkFieldFlags ^void [this ^BytecodeMember m ^boolean iface]
     (let [f (.-access m)]
       (when (or (> (BytecodeFile/bits f) 1)
                 (and (not (== 0 (bit-and-int f 0x0010))) (not (== 0 (bit-and-int f 0x0040))))
                 (and iface (or (not (== (bit-and-int f 0x0019) 0x0019)) (not (== 0 (bit-and-int f 0x00C6))))))
-        (throw (BytecodeFile/cfe (java-str "Illegal field modifiers in class " (.where this) ": 0x" (Integer/toHexString f)))))))
+        (throw (BytecodeFile/cfe (java-str "Illegal field modifiers in class " (.where this) ": 0x" (.toUpperCase (Integer/toHexString f))))))))
 
-  (method ^:private attrLength ^void [this ^int expected ^int got ^String what]
+  ;; an attribute's length against the one its contents need (JVMS 4.8 (2)), in HotSpot's words for each (JV4): head, then
+  ;; with form 0 the class's name, 1 the length and " in class file " and the name, 2 the length and " in class file"
+  (method ^:private attrLength ^void [this ^int expected ^int got ^String head ^int form]
     (when (not (== expected got))
-      (throw (BytecodeFile/cfe (java-str "Invalid " what " attribute length " got " in class file " (.where this))))))
+      (throw (BytecodeFile/cfe
+               (switch form
+                 0 (java-str head (.where this))
+                 1 (java-str head got " in class file " (.where this))
+                 (java-str head got " in class file"))))))
 
   (method ^:private readMemberAttributes ^void [this ^BytecodeMember m ^boolean method]
     (let [n (.u2 this)]
@@ -527,17 +585,17 @@
                       (throw (BytecodeFile/cfe (java-str "Arguments can't fit into locals in class file " (.where this))))))
               (and method (.equals an "Exceptions"))
                 (let [k (.u2 this) es (new String/1 k)]
-                  (.attrLength this (unchecked-add-int 2 (unchecked-multiply-int 2 k)) len "Exceptions")
+                  (.attrLength this (unchecked-add-int 2 (unchecked-multiply-int 2 k)) len "Exceptions attribute has wrong length in class file " 0)
                   (loop [^int j 0]
                     (when (< j k)
-                      (aset es j (.className this (.u2 this)))
+                      (aset es j (.classRef this (.u2 this) "Exception name has bad type at constant pool " " in class file "))
                       (recur (unchecked-inc-int j))))
                   (set! (.-exceptions m) es))
               (and method (.equals an "MethodParameters"))
                 (let [k (.u1 this)]
                   (when (.-hasParams m)
                     (throw (BytecodeFile/cfe (java-str "Multiple MethodParameters attributes in class file " (.where this)))))
-                  (.attrLength this (unchecked-add-int 1 (unchecked-multiply-int 4 k)) len "MethodParameters")
+                  (.attrLength this (unchecked-add-int 1 (unchecked-multiply-int 4 k)) len "Invalid MethodParameters method attribute length " 2)
                   (set! (.-hasParams m) true)
                   (set! (.-paramNames m) (new int/1 k))
                   (set! (.-paramFlags m) (new int/1 k))
@@ -548,10 +606,11 @@
                       (recur (unchecked-inc-int j)))))
               (and method (.equals an "RuntimeVisibleParameterAnnotations")) (set! (.-paramAnnotations m) (.bytes this len))
               (and method (.equals an "AnnotationDefault")) (set! (.-annotationDefault m) (.bytes this len))
-              (and (not method) (.equals an "ConstantValue"))
-                (do (.attrLength this 2 len "ConstantValue")
+              ;; a static field's ConstantValue (4.7.2); a non-static field's is ignored, as HotSpot ignores it (JV3's departure 3)
+              (and (not method) (.equals an "ConstantValue") (not (== 0 (bit-and-int (.-access m) 0x0008))))
+                (do (.attrLength this 2 len "Invalid ConstantValue field attribute length " 1)
                     (let [ci (.u2 this)]
-                      (when (not (== 0 (bit-and-int (.-access m) 0x0008)))
+                      (do
                         (let [t (.tag this ci)
                               d (.charAt (.-desc m) 0)
                               ok (switch d
@@ -562,12 +621,15 @@
                                    \L (and (.equals (.-desc m) "Ljava/lang/String;") (== t 8))
                                    false)]
                           (when (not ok)
-                            (throw (BytecodeFile/cfe (java-str "Inconsistent constant value type in class file " (.where this)))))
+                            (throw (BytecodeFile/cfe (if (== d \L)
+                                                         (java-str "Bad string initial value in class file " (.where this))
+                                                         (java-str "Inconsistent constant value type in class file " (.where this))))))
                           (set! (.-constIndex m) ci)))))
-              (.equals an "Signature") (do (.attrLength this 2 len "Signature") (set! (.-signature m) (.utf8 this (.u2 this))))
+              (.equals an "Signature") (do (.attrLength this 2 len "Invalid Signature attribute length " 1)
+                                           (set! (.-signature m) (.utf8Ref this (.u2 this) "Invalid Signature attribute at constant pool index " " in class file ")))
               (.equals an "RuntimeVisibleAnnotations") (set! (.-annotations m) (.bytes this len))
               (.equals an "RuntimeVisibleTypeAnnotations") (set! (.-typeAnnotations m) (.bytes this len))
-              (.equals an "Synthetic") (do (.attrLength this 0 len "Synthetic") (set! (.-synthetic m) true))
+              (.equals an "Synthetic") (do (.attrLength this 0 len (if method "Invalid Synthetic method attribute length " "Invalid Synthetic field attribute length ") 1) (set! (.-synthetic m) true))
               (.equals an "Deprecated") (set! (.-deprecated m) true)
               :else nil)
             (when (> pos (unchecked-add-int start len))
@@ -592,8 +654,10 @@
           (when (< j k)
             (let [s (.u2 this) e (.u2 this) h (.u2 this) ct (.u2 this)
                   cl (alength (.-code m))]
-              (when (or (>= s cl) (> e cl) (>= s e) (>= h cl) (and (not (== ct 0)) (not (== (.tag this ct) 7))))
+              (when (or (>= s cl) (> e cl) (>= s e) (>= h cl))
                 (throw (BytecodeFile/cfe (java-str "Illegal exception table range in class file " (.where this)))))
+              (when (and (not (== ct 0)) (not (== (.tag this ct) 7)))
+                (throw (BytecodeFile/cfe (java-str "Catch type in exception table has bad constant type in class file " (.where this)))))
               (aset hs (unchecked-multiply-int 4 j) s)
               (aset hs (unchecked-add-int (unchecked-multiply-int 4 j) 1) e)
               (aset hs (unchecked-add-int (unchecked-multiply-int 4 j) 2) h)
@@ -609,9 +673,10 @@
                   s pos]
               (.need this al)
               (cond
-                (.equals an "StackMapTable")
+                ;; a StackMapTable from version 50 (4.7.4); before it an attribute the JVM does not know, ignored (JV3's departure 4)
+                (and (>= major 50) (.equals an "StackMapTable"))
                   (do (when (some? (.-stackMap m))
-                        (throw (BytecodeFile/cfe (java-str "Multiple StackMapTable attributes in method in class file " (.where this)))))
+                        (throw (BytecodeFile/cfe (java-str "Multiple StackMapTable attributes in class file " (.where this)))))
                       (set! (.-stackMap m) (.bytes this al)))
                 (.equals an "LineNumberTable")
                   (let [k (.u2 this)]
@@ -642,13 +707,15 @@
                 start pos]
             (.need this len)
             (cond
-              (.equals an "SourceFile") (do (.attrLength this 2 len "SourceFile") (set! sourceFile (.utf8 this (.u2 this))))
-              (.equals an "Signature") (do (.attrLength this 2 len "Signature") (set! signature (.utf8 this (.u2 this))))
+              (.equals an "SourceFile") (do (.attrLength this 2 len "Wrong SourceFile attribute length in class file " 0)
+                                            (set! sourceFile (.utf8Ref this (.u2 this) "Invalid SourceFile attribute at constant pool index " " in class file ")))
+              (.equals an "Signature") (do (.attrLength this 2 len "Invalid Signature attribute length " 1)
+                                           (set! signature (.utf8Ref this (.u2 this) "Invalid Signature attribute at constant pool index " " in class file ")))
               (.equals an "InnerClasses")
                 (let [k (.u2 this) a (new int/1 (unchecked-multiply-int 4 k))]
                   (when (some? innerClasses)
                     (throw (BytecodeFile/cfe (java-str "Multiple InnerClasses attributes in class file " (.where this)))))
-                  (.attrLength this (unchecked-add-int 2 (unchecked-multiply-int 8 k)) len "InnerClasses")
+                  (.attrLength this (unchecked-add-int 2 (unchecked-multiply-int 8 k)) len "Wrong InnerClasses attribute length in class file " 0)
                   (loop [^int j 0]
                     (when (< j k)
                       (let [ii (.u2 this) oi (.u2 this) ni (.u2 this) fl (.u2 this)]
@@ -662,7 +729,7 @@
                       (recur (unchecked-inc-int j))))
                   (set! innerClasses a))
               (.equals an "EnclosingMethod")
-                (do (.attrLength this 4 len "EnclosingMethod")
+                (do (.attrLength this 4 len "Wrong EnclosingMethod attribute length " 1)
                     (set! emClass (.u2 this))
                     (set! emNat (.u2 this))
                     (when (or (not (== (.tag this emClass) 7)) (and (not (== emNat 0)) (not (== (.tag this emNat) 12))))
@@ -703,19 +770,20 @@
                   (set! recordNames ns)
                   (set! recordDescs ds)
                   (set! recordSigs ss))
-              (.equals an "NestHost") (do (.attrLength this 2 len "NestHost") (set! nestHost (.className this (.u2 this))))
-              (.equals an "NestMembers") (set! nestMembers (.classList this))
-              (.equals an "PermittedSubclasses") (set! permitted (.classList this))
+              (.equals an "NestHost") (do (.attrLength this 2 len "Wrong NestHost attribute length in class file " 0)
+                                          (set! nestHost (.classRef this (.u2 this) "Nest-host class_info_index " " has bad constant type in class file ")))
+              (.equals an "NestMembers") (set! nestMembers (.classList this "Nest member class_info_index "))
+              (.equals an "PermittedSubclasses") (set! permitted (.classList this "Permitted subclass class_info_index "))
               :else nil)
             (when (> pos (unchecked-add-int start len))
               (throw (BytecodeFile/cfe (java-str "Invalid " an " attribute length in class file " (.where this)))))
             (set! pos (unchecked-add-int start len)))
           (recur (unchecked-inc-int i))))))
 
-  (method ^:private classList ^String/1 [this]
+  (method ^:private classList ^String/1 [this ^String head]
     (let [k (.u2 this) a (new String/1 k)]
       (loop [^int j 0]
         (when (< j k)
-          (aset a j (.className this (.u2 this)))
+          (aset a j (.classRef this (.u2 this) head " has bad constant type in class file "))
           (recur (unchecked-inc-int j))))
       a)))
