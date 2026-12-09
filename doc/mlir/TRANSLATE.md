@@ -1744,6 +1744,65 @@ the file's CHECK lines read (a CHECK-NOT or CHECK-NEXT of a neighbouring section
 outputs pass llvm-as. The files say nothing more about why these sections are unchecked. For four, the reason is where the split
 markers fall. llvmir#18 and openmp-llvm#109 check only that the translation succeeds.
 
+## DECISION 633-Q8-1 (a): split-file's inputs in the level (as built, 2026-12-09)
+
+The coordinator's ruling on DECISION 633-Q8-1 was (a): a gap is work owed, never by design. Done on mlir2-Q-translate after the
+merge of mlir2-1208 074c22a0f.
+
+### What changed
+
+- `translate-runs` takes a RUN line `mlir-translate ... %t/NAME` that comes after a RUN line `split-file %s %t`. The run is
+  marked `:part NAME` (a `2>&1` run on a part is left out: none exists).
+- `judge-section` writes the test's parts with the ported tool, `arbace.mlir.lit.tools/tool-split-file`, under the work
+  directory. It translates each part once. Each run is judged on its own part's translation: a refused part gives that run's
+  `:refused`, an erroring one `:error`, and the other runs keep their FileCheck verdicts (fail over error over refused over
+  pass, as before).
+- The section is the whole file (corpus-tier's one window), so its CHECK lines are the file's under each run's prefix.
+- The outputs are kept as `FILE.N.PART.ll`.
+- The foreign-checks control translates a split-file subject's first part.
+
+### Rows
+
+Three files enter the level, with one section each:
+- openmp-iterator.mlir passes, as its section and as its file.
+- openmp-target-generic-spmd.mlir and openmp-target-spmd.mlir fail, as their sections and as their files, on the host part's
+  `HOST: %[[TRIPCOUNT:.*]] = zext i32 %omp_loop.tripcount to i64`.
+
+Those two are in the new deferred class `:split-file-target-spmd`, named for what each lacks:
+- on the host, the host_eval loop trip count's name;
+- on the device, CodeExtractor's outputs (generic-spmd) and a host_eval value as a kernel input (spmd).
+
+### Checked (2026-12-09T12:33Z)
+
+- The level: 715 sections, 703 pass, 10 unchecked, 2 fail (`:split-file-target-spmd`). 291 files, 288 pass, 2 fail, 1 refused
+  (`:other-tools`).
+- The 712 outputs that were already in the level are byte for byte the merge's re-proof run's. Four outputs are new.
+- `--record --judge` exited 0, with 0 unclassed and 158 of 158 controls holding.
+- openmp-iterator's two outputs pass the host's FileCheck with lit's `FILECHECK_OPTS` (CHECK on host, TARGET on target), and
+  the host part is byte for byte the hand translation of Q8's second step. llvm-as accepts all four new outputs.
+- The control triple:
+  - `:split-file-passes`, positive.
+  - `:wrong-iterator-offset`, rule `:omp`: the second step's break point stops the host part at `add i64 0, %[[IV]]`.
+  - `:foreign-split-file`: the host part against openmp-llvm#85's lines.
+- `.tmp/q7/hand.sh` reads `FILE.N.ll` alone, so the new rows were checked by hand as above.
+
+### 633-Q8-1 (a), port 1: the host's loop trip count (2026-12-09T12:40Z)
+
+initTargetRuntimeAttrs' host_eval trip count (OpenMPToLLVMIRTranslation.cpp:8466) calls `calculateCanonicalLoopTripCount`
+without a name, so it gets the header's default `"loop"` (OMPIRBuilder.h:913) and the value is `omp_loop.tripcount`. The port
+passed `""` (`omp_.tripcount`). The new broken rule `:host-trip-count` restores the old name.
+
+- Both target SPMD tests' host parts now pass HOST, checked by hand with the host's FileCheck (lit's `FILECHECK_OPTS`) and
+  llvm-as. Their section and file rows go from fail (the host's FileCheck) to refused (the device's refusals, which the fail had
+  covered). They stay in `:split-file-target-spmd`, whose host half is done.
+- Four outputs changed, by the name alone (each old output with `omp_.tripcount` renamed equals the new one): the two host parts,
+  openmp-teams-clauses-trunc-ext#0 and openmp-nested-task-target-parallel#0 (their rows still pass). The other 712 are byte for
+  byte the same.
+- `--record --judge` exited 0, with 0 unclassed and 158 of 158 controls holding.
+- This port's control waits for the device ports. No section of the level that passes reads the name, and the two subjects are
+  refused on their device parts until then. By hand, `:host-trip-count` stops openmp-target-spmd's host part at
+  `HOST: %[[TRIPCOUNT:.*]] = zext i32 %omp_loop.tripcount to i64`.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. The custom
