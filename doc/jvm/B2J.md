@@ -12,37 +12,46 @@ the same executable, the same rules for status and output. Its namespaces are cr
 - `arbace/jvm/b2j/code.ae`: the method body (the blocks, the kinds' dataflow, each instruction, invokedynamic and dynamic
   constants).
 - `arbace/jvm/b2j/types.ae`: descriptors, names, the kinds, the refusal.
-- `arbace/jvm/b2j/rt.ae`: `arbace.jvm.b2j.Rt`, a Java form: the bootstraps whose semantics are not one form (SwitchBootstraps').
+- `arbace/jvm/b2j/attrs.ae`: the attributes reflection reads (Signature, InnerClasses, EnclosingMethod, Record, Exceptions,
+  MethodParameters, the RUNTIME annotations, annotation defaults), as the data jrt decodes for an interpreted class.
+- `arbace/jvm/b2j/rt.ae`: `arbace.jvm.b2j.Rt` and `arbace.jvm.b2j.Loader`, Java forms: the bootstraps whose semantics are not
+  one form (SwitchBootstraps'), the linkage errors at an instruction (`link`, `need`), invokeinterface's receiver check
+  (`iface`), and the class loader that lifts on demand (§6).
 - `bin/b2j`: `lift`, `run`, `units`.
 
 ## 1. The API (fixed for the judge track)
 
-All in `arbace.jvm.b2j`, on the executable under test (`ARBACE_PATH` the checkout).
+All in `arbace.jvm.b2j`, on the executable under test (`ARBACE_PATH` the checkout). Two ways to define lifted classes: lazily
+through b2j's loader (what `bin/b2j run` does), or eagerly, a closure lifted and defined as one compilation.
 
 | function | what |
 |---|---|
-| `(lift-class ^bytes b)` | the class file's Java form: a `defclass` form, its member classes not nested (`assemble` nests a set), or `{:refused KIND :class C :method M :why S}` (C the internal name, M `nameDESC` or nil) |
-| `(lift-symbolic c)` | the same from `arbace.repr.jvm.symbolic/lift`'s form: `{:form F :info I}` or the refusal map |
-| `(path-bytes cp)` | a reader of class path cp (a `:`-separated string or a seq of entries, directories and jars): `(f "a/b/C")` the bytes of `a/b/C.class`, nil when absent |
+| `(loader cp & {:keys [child-first]})` | an `arbace.jvm.b2j.Loader` over class path cp (a `:`-separated string or a seq of entries, directories and jars), parent the system class loader: each class lifted and defined when first loaded (§6) |
+| `(run-main cp main args & {:keys [child-first]})` | jtreg's rules (`arbace.jvm.run/run-main`'s: an uncaught exception status 1 with the launcher's line, another thread's 97, a main that does not load 126) over the lazy loader; exits; a class refused where the run needs it: its line on stderr, status 3 |
+| `(init-ns cp ns pre & {:keys [child-first]})` | the frozen jar's namespaces as `arbace.jvm.run/init-ns` judges them: NS's (after PRE's) `__init` class through the lazy loader; one line `jvmi: init NS: N public vars, F fns, K from the class files` (K: the public fns whose class b2j's loader defined), exit 0 when K > 0 (or the file defines no fn), else 1; `failed: ...` exit 1; a refusal exit 3. A namespace's `load`ed parts and the namespaces it requires that the executable lacks come from the class path (§6.4) |
+| `(verify! l n)` | class n (internal name) of loader l through the executable's own loader and verifier (`arbace.lang.Bytecode`'s define and link): its `VerifyError`, `ClassFormatError` or own `NoClassDefFoundError` thrown, anything else left to b2j; the lazy loader calls it before lifting each class |
+| `(lift-class ^bytes b)` | the class file's Java form: a `defclass` form, its member classes not nested, or `{:refused KIND :class C :method M :why S}` (C the internal name, M `nameDESC` or nil) |
+| `(lift-symbolic c)` | the same from `arbace.repr.jvm.symbolic/lift`'s form: `{:form F :info I :data D}` or the refusal map |
+| `(path-bytes cp)` | a reader of class path cp: `(f "a/b/C")` the bytes of `a/b/C.class`, nil when absent |
 | `(path-classes cp)` | every class's internal name in cp |
-| `(lift-closure find roots)` | the classes of reader `find` that roots (internal names) need, lifted: `{name {:form :info} or refusal}`, over every class name each mentions (descriptors and dotted strings too) |
+| `(lift-closure find roots)` | the classes of reader `find` that roots (internal names) need, lifted: `{name {:form :info :data} or refusal}`, over every class name each mentions (descriptors and dotted strings too); each lifted knowing the others (`code/*peers*`) |
 | `(define-lifted lifted)` | `lift-closure`'s classes, none refused, defined in the interpreter as one compilation: `{internal-name Class}` |
 | `(define-path cp roots)` | both: `{:classes {name Class} :refused [refusal ...]}`; nothing is defined when one class is refused |
 | `(invoke-static cls name args & {:keys [types]})` | a lifted class's (a Class or a name define-path defined) static method by reflection, its parameter types args' classes unless `:types`; returns the result (an exception the method throws arrives as `InvocationTargetException`) |
-| `(run-main cp main args)` | `define-path` then `arbace.jvm.run/run-main`'s rules (jtreg's: uncaught exception status 1 with the launcher's line, another thread's 97, a main that does not load 126); exits the process; a refused class: its line on stderr, status 3 |
-| `(init-ns cp ns pre)` | `arbace.jvm.run/init-ns` after defining NS's (and PRE's) `__init` classes lifted from cp; exits |
 
 The command, `bin/b2j` (the executable `B2J_EXE`, else `JVMI_EXE`, else `ARBACE_HOST_EXE`):
 
 ```
 bin/b2j lift [-o DIR] PATH...                                   the forms, one a class (stdout or DIR/NAME.ae)
 bin/b2j run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...]
-bin/b2j run [-cp CP] --init NS [PRE...]
-bin/b2j units [--only NAME,...]                                 the unit cases (§6)
+bin/b2j run [--child-first] [-cp CP] --init NS [PRE...]
+bin/b2j units [--only NAME,...]                                 the unit cases (§10)
 ```
 
 A class the run needs that b2j refuses: stderr's one line `b2j: refused KIND CLASS[.METHOD]: WHY` (CLASS dotted, METHOD
-`nameDESC`), status 3 (no other status of the run is 3: jtreg's are 0, 1, 97 and the launcher's 126).
+`nameDESC`), status 3 (no other status of the run is 3: jtreg's are 0, 1, 97 and the launcher's 126). Under an address-space
+cap (`ulimit -v`, `bin/lib/limit.bash`'s) `bin/b2j` sets `GOMEMLIMIT` to what the cap leaves the heap (§9). `B2J_TRACE=1`
+traces each load, `B2J_HEAP=1` the live heap after each.
 
 ## 2. The method body
 
@@ -84,6 +93,16 @@ Every method with code is lifted the same way; nothing recognizes javac's shapes
   evaluation order and the instruction that raises are the bytecode's. At a block's end the entries are left in their
   depths' variables (a parallel assignment through temporaries); every block starts from them. The census: 15,985 merge
   points of the frozen jar have a non-empty stack, up to depth 39; nothing special is needed.
+- **Folding.** A value computed into its depth's variable and consumed by the next consumer, with nothing emitted between and
+  no other entry reading the variable, is taken back into the consumer's form (`fold`): `(set! s0_a (RT/keyword nil k))
+  (set! C/const__4 (cast Keyword s0_a))` becomes `(set! C/const__4 (cast Keyword (RT/keyword nil k)))`. The consumers are
+  those whose one form evaluates each operand once, in stack order, before anything of their own: the invocations
+  (`invokestatic`, `invokevirtual`, `invokeinterface`: receiver and arguments), the field stores and loads, the array loads and
+  stores, the arithmetic and conversions, the local stores and the returns; never `dup` and its kin, the compares that read an
+  operand twice, or a site the world lacks (its operands are still evaluated before the error). The order of evaluation and
+  the instruction that raises are the bytecode's; the lifted forms are smaller (the frozen jar's `arbace/classes/emit__init`,
+  10,743 bytes of code: 35,647 form nodes before, 27,575 after; `emit$fn__20819`: 20,774 to 17,914), and so is the body the
+  interpreter builds.
 - **Exceptions** (§8.2): one `try` around the dispatch; its `catch` switches on the block that raised to its handlers in the
   table's order (`instance?` of each type, a catch-all last), the exception in `s0_a`, `pc` the handler's block; else rethrows.
 - **Monitors:** `arbace.lang.BytecodeCode/monitorEnter` and `monitorExit`, the loader's (its null check). Unstructured
@@ -112,8 +131,9 @@ its `<init>` call becomes `(C. args)` into a temporary that replaces every copy 
   fields, accessors and methods all written, so the forms derive nothing).
 - **Nests.** The forms' private access is the nest's, by the top-level `defclass` (env/accessible?): a class whose outer
   class (`InnerClasses`, else `EnclosingMethod`) is lifted with it becomes a member `defclass` of it, named by its binary
-  name's suffix (an anonymous class `1`, a local one `1Local`), always `^:static` (an inner class's outer instance is the
-  explicit `this$0` field the class file has). After the definition the class's enclosing class and simple name are set
+  name's suffix (an anonymous class `1`, a local one `1Local`), always `^:static` in the forms (an inner class's outer instance
+  is the explicit `this$0` field the class file has); its modifiers as reflection reads them are its `InnerClasses` flags (`b2j.attrs`,
+  below). After the definition the class's enclosing class and simple name are set
   from `InnerClasses` (`""` for an anonymous class), as the interpreter does for its own member classes.
 - **Enums.** A class file's enum is lifted as a class extending `java.lang.Enum` with its fields and methods as written
   (`^:enum` would derive `$VALUES`, `values`, `valueOf` and the constructor's name and ordinal parameters again). After the
@@ -125,6 +145,16 @@ its `<init>` call becomes `(C. args)` into a temporary that replaces every copy 
 - **Synthetic methods** are lifted without `ACC_SYNTHETIC`: the forms' method lookup leaves synthetic methods out (a source
   cannot name them, env's member-methods), and a lifted body calls javac's (`lambda$`, `access$`, `$values`). Reflection's
   `isSynthetic` is false for them. Fields and classes keep the flag.
+- **What reflection reads** (`b2j.attrs`): the class file's `Signature`, `InnerClasses`, `EnclosingMethod`, `Record`,
+  `Exceptions`, `MethodParameters`, RUNTIME-visible annotations of the class, its members and parameters and an annotation
+  type's defaults, given to jrt as the data it decodes for an interpreted class (the format `arbace.classes.annot` writes for
+  the forms' own classes): generic types, annotations, parameter names, enclosing methods and record components as the
+  loader's class of the same file answers them; the classes they name are loaded with the class.
+- **invokespecial on another receiver** (javac's `access$001(o)` for `Outer.super.m()` before nestmates): a private method of
+  the class itself is called on the cast receiver (the method resolved is the one selected, JVMS 6.5); a superclass's or a
+  superinterface's method becomes the receiver's call of a private helper `b2j$super$N` the class gains, whose body is the
+  forms' `super` call (`I/super` for an interface): invokespecial selects from the current class's superclass (ACC_SUPER),
+  as `super` does.
 
 ## 5. invokedynamic and dynamic constants
 
@@ -141,7 +171,73 @@ forms; any other bootstrap is refused (`:indy`, `:condy`).
 | `arbace/lang/ReflectorCallSite.bootstrap` (the frozen jar) | `Reflector`'s call of the site's kind, as the loader's reflectorSite |
 | condy `ConstantBootstraps.nullConstant`, `primitiveClass`, `enumConstant`, `getStaticFinal` | `nil`, `Integer/TYPE`, the constant's field, the field |
 
-## 6. Refusals
+## 6. Loading
+
+`arbace.jvm.b2j.Loader` (rt.ae, a Java form) is a `ClassLoader` whose `findClass` calls b2j's definer (`define-on-demand`):
+a class is lifted and defined when the loader is first asked for it (JVMS 5.3), as the executable's own loader
+(`arbace.jvm.run.Loader`, `bin/jvmi`'s) defines a class file, so a run loads what it touches and no more. Its finder is a
+`run.Loader` over the same class path (the bytes, the verifier).
+
+- **Which classes are its own** (`own?`): `ClassLoader.loadClass`'s rule, the parent first, then the class path; child first
+  (`--child-first`, the frozen jar's runs) every class the path has but those of `java.` and `arbace.lang.` the world has
+  (the loader's rule: `arbace/lang/DynamicClassLoader` of the jar, which the executable lacks, is the path's).
+- **One nest a load.** A class is lifted with its nest (the classes nested in its outermost class, one `defclass` of members:
+  §4), its supertypes loaded through the loader first (JVMS 5.3.5), the element classes of the arrays it names loaded, and the
+  class path's other classes it names entered as declarations only (`siblings`: the forms' analyzer resolves them; their
+  bodies come with their own load). A body that names a class is built on its first call (the interpreter's pending
+  builders), and b2j loads the classes the body names first; a name asked while a compilation is analyzed (`*defining*`) or
+  while its class loads answers nil, never a nested lift.
+- **Verified first.** Each class of the nest goes through `verify!` before it is lifted: the executable's loader defines and
+  links it (JVMS 4.10, 5.4.1), so a class the JVM rejects fails with the JVM's `VerifyError` or `ClassFormatError` where it
+  is loaded, b2j's own refusals never standing in for them; only the class's own rejection counts (a class the verifier
+  loads that the executable cannot define, `arbace/asm/ClassTooLargeException`'s `AbstractMethodError`, is the executable's
+  limit, not this class's error).
+- **Names.** A file that holds another class than its name says: HotSpot's `NoClassDefFoundError` `B/B (wrong name: B49)`,
+  before its supertypes are resolved. A class the path lacks never reaches the definer (`ClassNotFoundException`).
+- **The lifter's world** (`in-world`). The lifter, the forms' analyzer and interpreter are the executable's namespaces,
+  called through their vars. A lifted namespace rebinds those vars (the frozen jar's `arbace.core` and `arbace.core.protocols`
+  set the roots of `arbace.core`'s vars to its lifted fns, and a var's meta before its macro flag), whose classes the lifter
+  would then need in order to define the classes they need: `arbace.core.protocols` overflowed the stack, `arbace.core`
+  found `pc` unresolved. While the lifter runs, each var the executable had when the loader was made takes back its root and
+  meta (`snapshot-world!`), and the program's are put back after (a var set meanwhile keeps its new root), as the JVM's class
+  loading is the VM's own. `in-world` is written in interop alone: `arbace.core`'s vars may be the program's when it starts.
+- **Defining loader.** A namespace's classes (its fns and `__init`) answer `Class.getClassLoader` with b2j's loader
+  (`CFGo/setDefiningLoader`): the `ns` macro's `with-loading-context` binds `Compiler/LOADER` to its loading fn's loader,
+  and the namespace's requires load through it. Other classes stay in jrt's registry: stage 0's jrt finds an array class by
+  name (`Class.forName("[LC;")`, an `__init`'s constants) only there.
+- **§6.4 The namespace's parts** (`init-ns`, `jvm-load`). The executable's `RT.load` reads sources alone (the `.ae`, `.clj`
+  or `.cljc` it embeds or `ARBACE_PATH` holds), the JVM's the class path's `PATH__init.class`. `init-ns` puts the JVM's rule
+  in `arbace.core/load` for the run: a part a namespace loads by a relative path (`arbace.pprint`'s `(load
+  "pprint/cl_format")`) is the class path's when it holds it; a namespace required (an absolute path) is the executable's
+  when it has its source, else the class path's (`arbace.classes.boot` requires `arbace.classes.shape`, which the executable
+  does not embed). So `arbace.pprint` counts 17 of its 17 fns from the class files, where `bin/jvmi`'s rule (the executable's
+  `RT.load`) gave 0.
+
+## 7. What the world lacks
+
+The JVM resolves a class or a member when the instruction that names it first runs (JVMS 5.4.3); the forms' analyzer when the
+class is defined. b2j lifts each site whose class or member neither the classes lifted with it (`code/*peers*`: the class
+path's, through the loader) nor the world has to the JVM's error, thrown where the instruction runs:
+
+- **Members** (`has-member?`): a method, constructor or field none of the class, its supertypes and the world declares
+  (reflection's, then env's class infos, which hold the protected members jrt's reflection leaves out:
+  `Observable.setChanged`, `ByteArrayOutputStream.buf`) is `(Rt/link "NoSuchMethodError" msg)` or `"NoSuchFieldError"`, the
+  JVM's message; its operands are still evaluated first, its result a zero never reached.
+- **Classes** (`missing-class`): `new`, `checkcast`, `instanceof`, `anewarray`, `multianewarray`, `ldc` of a class and the
+  owner of a field or method instruction naming a class neither the class path nor the world has: `NoClassDefFoundError`
+  naming it (HotSpot's internal name, `Rt/link`); `checkcast` and `instanceof` of null resolve nothing (HotSpot's interpreter
+  tests null first). A handler's catch type that is missing throws the error when the handler is chosen.
+- **Descriptors.** A missing class in a field's, a method's or a local's type is never named: its variables and members are
+  typed `Object` (`types/*absent?*`), and a missing class is dropped from `throws` and `permits` (reflection's
+  `getPermittedSubclasses` omits a class it cannot load, as HotSpot's).
+- **Unloadable classes** (`unloadable`): a class whose supertype nowhere exists (`missing-super`) cannot be loaded: its load
+  is the JVM's `NoClassDefFoundError` naming that supertype, and the classes that name it lift it as missing (that error at
+  their instructions). A class of the path whose world superclass the forms cannot extend (`.canExtend` false: the build's
+  `IndexOutOfBoundsException`, `ForkJoinPool`) is `:refused`: the instructions that name it load it (`Rt/need`), so its
+  refusal (`world`) comes where the JVM would load it, and a run that never reaches one runs (the frozen jar's
+  `arbace/asm/ClassTooLargeException`).
+
+## 8. Refusals
 
 A refusal is `{:refused KIND :class C :method M :why S}`; a class is lifted whole or refused (one refused method refuses it).
 
@@ -149,18 +245,114 @@ A refusal is `{:refused KIND :class C :method M :why S}`; a class is lifted whol
 |---|---|
 | `:format` | the class file does not decode (arbace.repr.jvm.full) |
 | `:module` | a `module-info` class |
-| `:indy`, `:condy` | a bootstrap method the loader does not resolve, or a switch label of one (ConstantBootstraps.invoke) |
-| `:invokespecial` | `invokespecial` of a method on another receiver than `this` (javac's old `access$001(o)` for `Outer.super.m()`): the forms' `super` is `this`'s |
+| `:world` | a superclass of the world the Java forms cannot extend, or a superclass or interface in neither the class path nor the world (the eager path; the lazy loader throws the JVM's `NoClassDefFoundError`, §7) |
+| `:verify` | b2j's own dataflow finds what the verifier rejects (the operand stack past max_stack, jsr in a class with frames); the lazy loader's `verify!` throws the JVM's `VerifyError` first |
+| `:indy`, `:condy` | a bootstrap method the loader does not resolve, or a switch label of one (`ConstantBootstraps.invoke`) |
+| `:invokespecial` | `invokespecial` of a method on another receiver than `this` that the class neither declares private nor inherits (§4) |
 | `:ctor` | a constructor's prologue the forms cannot hold (§3) |
 | `:uninit` | an uninitialized object used other than by its `<init>`, `putfield` before the call and copies |
-| `:stack-height`, `:stack-kinds` | two paths reach a block with stacks the JVM's verifier would refuse |
+| `:stack-height`, `:stack-kinds`, `:kinds` | two paths reach a block with stacks the JVM's verifier would refuse |
 | `:falls-off` | the code falls off its end |
 | `:locals`, `:stack`, `:descriptor`, `:labels`, `:opcode`, `:newarray`, `:ldc`, `:empty`, `:dataflow` | malformed code the verifier refuses |
 | `:internal` | anything else (an exception of b2j itself or of the forms' analysis), with its message |
 
-## 7. Divergences from the class file's run
+## 9. Memory and speed
 
-- Every member class is `static` in the forms (`Modifier.isStatic` of an inner class's `getModifiers` true).
+Every number from a run on stage 0 (`/root/arbace-mac/.tmp/worktrees/q620/target/seed/arm64/arbace`, arm64, 8 cores), the
+frozen v4 jar of the pack, 2026-12-09.
+
+- **The heap's budget.** Stage 0 is an 803 MB file; at start its `VmSize` is 2.2 GB and its live heap about 530 MB. Under
+  `bin/jvmi`'s `ulimit -v` of 3 GiB the mapping and the Go runtime's reservations leave the heap about 1.1 GB before `mmap`
+  fails (`runtime: out of memory: cannot allocate 4194304-byte block (1097990144 in use)`, `arbace.core`), whatever
+  `GOMEMLIMIT` says: at 2304 MiB the collector never works near the real limit. `bin/b2j` sets `GOMEMLIMIT` to the cap less
+  the executable's size less 1300 MiB (1006 MiB under 3 GiB with stage 0), so the collector runs before the address space
+  ends.
+- **What a lifted class holds.** The interpreter keeps each class's compilation with it (`Klass.info`'s `:compile-set`) and
+  each method's analyzed body in its declaration's state (`:bodies`) after `build-method!` read it. A synthetic method of
+  20,000 statements: 171 MB live, 79 MB once its analyzed body is dropped. b2j drops a method's analyzed body once it is built
+  (`release-built!`, `release-on-build!`): `arbace.classes.emit`'s live heap after its last load 920 MB before, 880 MB after
+  (`B2J_HEAP=1`). Folding (§2) makes the bodies smaller still.
+- **The largest methods.** `arbace/classes/emit$fn__20819` (the census's 375 blocks, 126 slots): 6,027 bytes of code, lifted
+  in about 1.0 s to 17,914 form nodes, `invokeStatic` 563 variables (20,774 nodes before folding); defining it adds 12 MB to
+  the live heap. `arbace/classes/emit__init`: 10,743 bytes, 1.4 s, 27,575 nodes, its `load` 267 variables. The heap of
+  `arbace.classes.emit`'s run grows by 200 MB over its 130 loads (731 MB after its `__init` to 920 MB), no load more than 74
+  MB (`arbace.asm.ClassReader`, 31 methods).
+- **Under the judge's cap** (`ulimit -v 3145728`, `GOMEMLIMIT=2304MiB` given, `bin/b2j` lowering it): the frozen jar's 50 namespaces, `--child-first --init NS` each without PRE, three at a time (a sweep of
+  `bin/b2j run` at 465fe3ef7, ended 20:28:44 UTC): 46 exit 0, each with its fns from the class files; `arbace.core` 112 s and 1.23 GB peak
+  RSS (722 public vars, 672 fns, 593 from the class files), `arbace.classes.analyze` 47.5 s and 1.14 GB, `arbace.classes.emit`
+  and `arbace.spec.alpha` about 25 s and 1.1 GB; the four others are `ModuleLayer.boot`, which the Go build lacks
+  (`arbace.inspector`, `arbace.java.browse-ui`, `arbace.xml`: the class files' run fails the same way) and
+  `arbace.classes.native` (§11). The same sweep one step before (the analyzed bodies dropped and `GOMEMLIMIT` lowered, no folding,
+  no §6.4): 38 of 50, seven of the others a part or a required namespace the executable lacks, `arbace.core` out of memory at 85
+  s. Before both, `arbace.classes.emit`, `analyze` and `arbace.spec.alpha` out of memory at 1.08 to 1.14
+  GB in use, run alone.
+- **In one process.** The T2 program defined again and again in one process keeps about 7.8 MB a definition (heap 532 MB to
+  1,155 MB over 80); its lift alone 0.3 MB. What keeps it is outside b2j's paths: env's `reflect-cache` keyed by `Class`, jrt's
+  `dynamicClasses` (every class the interpreter defines, held strongly).
+- **Speed.** A program's start: `Hello` 0.74 s by `bin/jvmi`, 1.88 s by `bin/b2j` (b2j's namespaces evaluated from the
+  checkout, then the lift); the jls programs alike (`Numbers` 0.74 and 1.94 s, `Lambdas` 0.76 and 1.90 s). Running: a loop of
+  30,000,000 static calls with an int multiply and add (`.tmp/b2j/bench/Bench.ae`, JVM forms): 4.81 s by `bin/jvmi`, 5.86 s by
+  `bin/b2j`, so about 4.1 and 4.0 s past the start: the forms' interpreter runs the lifted loop as fast as the executable's
+  bytecode interpreter runs the class file. The frozen namespaces cost the lift: `arbace.set` 0.77 s by `bin/jvmi`, 3.66 s by
+  `bin/b2j`; `arbace.classes.types` 0.67 and 5.15 s. Lifting alone: `arbace/asm/ClassReader` (7,879 bytes of code) 0.4 s,
+  `arbace/classes/emit__init` (10,743) 1.4 s.
+
+## 10. The unit cases
+
+`bin/b2j units` (`test/jvm/b2j/units.ae`, `units.bash`): the cases `test/jvm/b2j/cases/NAME.ae` (JVM forms assembled by
+repr/jvm) run both ways on the same executable, by its loader (`arbace.jvm.run`, `bin/jvmi run`'s) and lifted by b2j, status,
+stdout and stderr equal (the stack frames set aside); where the loader departs from the JVMS, `NAME.jvms.edn` states the JVMS's
+run, which b2j's is judged against. The fixtures track's `test/jvm/fixtures/b2j/` against `expected.edn` (the JVMS's; a fixture
+the JVMS rejects passes when b2j's run throws the rejection or refuses `verify`; one whose bootstrap the loader does not resolve
+is REFUSED, classed, not a failure). The negative controls: each case's lifted run judged against the next case's loader run
+must fail.
+
+| case | covers |
+|---|---|
+| arith | every arithmetic, logic, shift, compare and conversion opcode of int, long, float, double at the edges |
+| arrays | newarray of each type, anewarray, multianewarray, every load and store, arraylength, the array exceptions |
+| cat2 | dup2, dup2_x1, dup2_x2, pop2, swap over longs and doubles mixed with category-1 values |
+| condy | ConstantBootstraps' nullConstant, primitiveClass, enumConstant, getStaticFinal; ldc of array classes |
+| ctors | a prologue that branches before `super(...)`, a field stored before it, `this(...)`, a `new` whose arguments branch |
+| exit | `System.exit` with a pending finally |
+| finally | javac 1.5's try shapes, nested handlers, rethrow, return through finally, synchronized blocks entered and left by exceptions |
+| jsr | jsr/ret: javac 1.4's finally from the normal path, a catch and the catch-all, two call sites with values beneath |
+| link | members the world lacks: NoSuchMethodError, NoSuchFieldError at the instruction |
+| nest | nestmates' private access, an anonymous class capturing, the names reflection gives |
+| records | a record (ObjectMethods), an enum in javac's shape, lambdas (LambdaMetafactory), string concatenation, a type switch |
+| refl | what reflection reads: annotations and defaults, generic signatures, Exceptions, MethodParameters |
+| statics | `<clinit>` order, ConstantValue, interfaces' static fields, abstract methods, invokeinterface |
+| uncaught | an exception with a cause escaping main: status 1, the launcher's lines |
+
+The run at the head (stage 0, `B2J_JOBS=3`): 14 of 14 cases pass both ways; 21 of 24 fixtures pass, 1 pending (indy-arbace: its
+expectation predates the loader's `KeywordInvokeSite`), 2 refused, classed (condy-unknown: `ConstantBootstraps.invoke`;
+indy-unknown: its own bootstrap), none fails; 13 of 13 controls fail as they must.
+
+## 11. Divergences from the class file's run
+
+- Every member class is `static` in the forms; `Modifier`s read by reflection are the `InnerClasses` flags (§4).
 - Synthetic methods are not synthetic (§4); renamed members (§4).
-- Generic signatures (`Signature`), annotations and parameter names are not carried yet: reflection's generic types and
-  annotations of a lifted class are its erasure's and none.
+- A namespace's parts come from the class path in `init-ns` (§6.4), where `bin/jvmi` takes the executable's.
+- Classes other than a namespace's answer `Class.getClassLoader` with the application loader (§6).
+- `arbace.classes.native` of the frozen jar cannot be initialized: the namespace is the one b2j runs on (the forms'
+  interpreter's), whose alias `compiler` names `arbace.classes.interp`, and the jar's `ns` form aliases it again
+  (`IllegalStateException: Alias compiler already exists`).
+
+## 12. The hard points and how they were settled
+
+| point | settled |
+|---|---|
+| unstructured control flow, exception ranges inside blocks | one `pc` loop over a `switch`, blocks split at every range boundary, one `try` whose `catch` dispatches on `pc` (§2) |
+| typed locals and stack without frames | b2j's own dataflow to a fixpoint over seven kinds; a variable per slot, depth and kind (§2) |
+| jsr/ret | return addresses are block numbers in `r` variables; the return block joins the states (§2) |
+| code before `super(...)` | the prologue lifted before the call as straight code or its own labelled loop; refused `:ctor` when the forms cannot hold it (§3) |
+| uninitialized objects | markers, never variables, replaced by the `new` object at its `<init>` (§3) |
+| private access across a nest | the nest lifted as one `defclass` of members (§4) |
+| `invokespecial` of a superclass's method on another receiver | a private helper with the `super` call (§4) |
+| indy and condy | each bootstrap the loader resolves written out as forms (§5); the others refused, classed |
+| resolution at the instruction vs at definition | sites the world lacks lifted to the JVM's error at the instruction; missing classes typed `Object` (§7) |
+| the verifier's rejections | the executable's own verifier first, its error where the class loads (§6) |
+| whole-program lifting | the lazy loader: one nest a load, bodies built at their first call (§6) |
+| the lifter running on the vars the program rebinds | `in-world` (§6) |
+| the namespace's parts and the loading context | `jvm-load`, the defining loader (§6) |
+| memory under the cap | analyzed bodies dropped, folding, `GOMEMLIMIT` from the cap (§9) |
