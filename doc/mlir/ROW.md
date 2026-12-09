@@ -901,6 +901,10 @@ and `mlir2-1208` 074c22a0f merged, the class files' `:props-below-v5` `:match` f
   moved: it lists the sections the read level lists as custom, and no section is custom since the reader takes them all (the file
   held the 9,098 sections of ML3's first record, 0 now).
 - `bin/reap`, `bin/crops-score --judge --strict`, `bin/records-check`, `bin/crops-score --crop mlir`, `bin/markers-check` and
-  `test/gate/gate-key-crops-test.bash` (`r8e.status`): all exit 0. `bin/gate-subsets crops --check` exits 1 on `test/mlir/subsets.edn`
-  alone (the crop is not spliced into `test/gate/steps.edn` here, as at r5; the other crops' files agree).
+  `test/gate/gate-key-crops-test.bash` (`r8e.status`): all exit 0. `bin/gate-subsets crops --check` exited 1 on `test/mlir/subsets.edn`
+  alone (the other crops' files agree since next 7e4142785): the rule's subsets had moved with the merged records, the crop being spliced
+  into `test/gate/steps.edn` here. `bin/gate-subsets crops` wrote it again (982d8f2d6: `X86/inline-asm-vector-avx512.mlir` out of the
+  classed list, passing since N13's inline-asm bridge; no other file), then `--check` rc 0. On 982d8f2d6 also, the main session's two:
+  `test/gate/crops-test.bash` ok and `bin/gate --costs` rc 0; `bin/reap`, `bin/crops-score --judge --strict` and `bin/markers-check` again
+  exit 0.
 - gate_key (`bin/arbace-go --gate-key`): 7ba746101d6c14baf18889d12de501405920da966399d31cacf3aff7fddbfc90, unchanged.
