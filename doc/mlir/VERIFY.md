@@ -505,6 +505,54 @@ The core tier's records do not move (the proofs below). The cases and their cont
 smt.check, a public declaration, an opaque body, a float and an XeGPU encoding that do differ, conditional's `cond` region
 without its argument, an op the transform dialect does not register, an smt.eq of no input).
 
+### Tier 2, M7 (queue 633 M): MLIR's spellings, the C++ verifiers, `<%s`, the invalid canonical layer, ptr's accesses; on `mlir2-1208` 074c22a0f
+
+The coordinator's M7 items 1-4 (2026-12-09) and ptr's verifier (L's row `bc-v0/Target/LLVMIR/ptr.mlir#0`, the class
+`:verifier-after-read-unported` of `test/mlir/divergences-oracle-bytecode.edn`, L's to re-record), DECISION 633-M27. Tier 2
+enters no cell: measured as the section above measures it, nothing recorded, on E1k's lists regenerated from
+`corpus-files.tsv` after item 3 (8,675 diag sections, 10,979 round trip sections: `Dialect/Shape/remove-shape-constraints.mlir`
+four sections where it was one, `Dialect/Shape/bufferize.mlir` two). Items 1-4 were measured first on `mlir2-M-verify` at
+a3a48afbb (on 64fe35cc6, E1k's old list); the merge of `mlir2-1208` 074c22a0f (at b22c9de16) brings the other tracks' work
+of the batch, so the second column moves by theirs too:
+
+| tier 2 | M6 (2343721cd) | items 1-4 (a3a48afbb) | merged (b22c9de16) |
+|---|---|---|---|
+| diag, valid: pass / fail / custom | 4,297 / 62 / 134 | 4,297 / 62 / 134 | 4,485 / 1 / 11 |
+| diag, expects: pass / fail / refused / custom / left | 930 / 716 / 1,083 / 187 / 1,262 | 954 / 700 / 1,083 / 187 / 1,254 | 993 / 704 / 1,203 / 0 / 1,278 |
+| round trip: pass / custom / error / fail | 9,904 / 527 / 503 / 41 | | 10,492 / 12 / 451 / 24 |
+| round trip: `canonical (the section expects errors)` | 18 | | 14 |
+
+Items 1-4 (a3a48afbb, 24 rows): SMT/core-errors #3-#7 (the solver's and check's regions), Transform/ops-invalid #0, #1, #2,
+#4, #8, #11, #17, #18, #23, #25 (PossibleTopLevelTransformOpTrait) and test-smt-extension-invalid #0 fail to pass, #1-#8
+left to pass (ConstrainParamsOp); ops-invalid #12 still fails with another reason (the trait's error fires, MLIR gives
+WithPDLPatternsOp::verify's "expects only one non-pattern op" first, not ported); no valid row moved. At the merge
+(b22c9de16, diag 12:45:13Z-12:58:44Z, 802 s, 2.14 GiB peak; round trip 106 s, 2.32 GiB): ptr's port, Dialect/Ptr/invalid
+#2, #3 refused to pass; item 3, remove-shape-constraints #0 fail to pass (its four sections and bufferize's two pass); the
+others' merged work: 60 valid sections fail to pass (E1's alias fix: X86's vector-contract files 55, VectorToGPU 4, a CUDA
+integration test 1), 123 valid and 37 expects sections custom to pass, 24 to left, 122 custom to refused (the ops now read,
+the ODS half refuses their dialects: SPIR-V's image, structure, control flow, atomic and composite ops 86, EmitC's 24,
+arm_sve 6, pdl and pdl_interp 4, shape 2: item 5's), and 4 custom to fail: `Dialect/EmitC/invalid_ops.mlir` #48, #50, #65,
+#84, read now, whose diagnostics are EmitC's C++ verifiers' (ReturnOp, FuncOp, GlobalOp, FieldOp::verify, EmitC.cpp:826-862,
+:1423-1460, :1713-1726), not ported yet (633-M28, to come). No row moves the other way: nothing that passed fails or is
+refused, and the one valid section that fails is test-cmath #0 (P7's `--irdl-file`, as above); the 11 valid custom are
+pdl_interp.get_value_type's (D-format4's, merged on `mlir2-1208` after 074c22a0f). Item 4 on the round trip: Dialect/ArmSME/
+invalid #13, #14, OpenACC/invalid #67 and Transform/test-smt-extension-invalid #0 pass (their canonical layer generic as
+mlir-opt prints an invalid op's); the 14 left are sections the verifier does not reject (OpenACC's, GPU's and SparseTensor's
+C++ verifiers not ported: GPU #43, OpenACC #8-#11, #20, #23, #30, #33, #34, SparseTensor #97; SPIR-V's ODS-refused:
+function-decorations #10, structure-ops #5, #7).
+
+The refused expects sections, 1,203, by the first refusing op's dialect: spirv 411, tosa 217, amdgpu 110, emitc 98, xegpu
+94, sparse_tensor 58, quant 35, nvgpu 32, smt 27, irdl 26, shape 25, pdl 25, x86 17, wasmssa 9, arm_sve 8, ptr 6,
+pdl_interp 3, async 2 (633-M27 (e) for ptr's six).
+
+The core tier's records do not move, on `mlir2-M-verify` at b22c9de16: `diag check --verify expects valid` 2,265 pass, 0
+fail, 0 refused, 0 custom, 458 left, valid 4,707 of 4,707, every control failing as it must (12:22:37Z-12:35:01Z, 743 s);
+`roundtrip` core-tier 8,807 pass, 2 empty-entry-block, 534 expects-errors, core-conversion 784 and 1 printer-elides,
+samples 10, `read-results.edn` unchanged (12:35:13Z-12:39:37Z); `ops-test` 0 failing; `verify-ods check` the record's byte
+for byte, its controls failing; `diag test` 138 of 138; `corpus classify` ok, its controls failing (its records item 3's,
+re-recorded at a3a48afbb); `oracle judge` and `oracle judge --canonical` ok, 7,523 sections: 5,983 pass, 1,540
+expected-error, their controls failing (12:58:55Z-13:01:49Z, on the coordinator's oracle results and bundles).
+
 ## Decisions
 
 **DECISION 633-M1 (the verify hook is opt-in).** `arbace.mlir.verify` sets `asm/verify-hook` only when `(v/install-verify-hook!)`
@@ -815,6 +863,33 @@ it); installing the verify hook for the whole round trip, which prints every inv
 leaving the nil forms to P (the printers are right to assume verified IR: the verifier is what tells those sections apart, as
 `:canonical-invalid`'s class says).
 
+**DECISION 633-M27 (M7: MLIR's spellings, the C++ verifiers, `<%s`, the invalid canonical layer, ptr's accesses).** Tier 2
+enters no cell; each item is judged on E1k's lists and leaves the core tier's records as they are. (a) A resolution message
+prints a type as MLIR holds it: `diag-type-str` is AsmPrinter's (printFloatValue for a float parameter, Quant's `2.0` as
+`2.000000e+00`) with SPIR-V's opaque bodies replaced by SPIRVDialect's printType text, from `arbace/mlir/spirv_types.ae`, a
+port of SPIRVDialect.cpp:321-1024's parseType and printType used by the verifier alone (never the reader's parser: the read
+records stay); `type-key` uniques a SPIR-V type by its parameters and an unregistered dialect's opaque type by its body as
+written (OpaqueType, DialectSymbolParser.cpp:325). (b) SMT's SolverOp and CheckOp verifyRegions (SMTOps.cpp:59-88) and the
+transform SMT extension's ConstrainParamsOp::verify (SMTExtensionOps.cpp:43-129) in `ops/verify_smt.ae`;
+PossibleTopLevelTransformOpTrait's verifyPossibleTopLevelTransformOpTrait (TransformInterfaces.cpp:1687-1748) for the ops
+whose traits name it and for the test extension's C++ op `transform.test_transform_unrestricted_op_no_interface`
+(TestTransformDialectExtension.cpp:85-115). (c) The corpus reads a stage's `<%s` as its input file when the tool has no
+input argument or `-` (lit's substitution; `arbace/mlir/corpus.ae`'s stage-info): corpus-files.tsv's two rows and
+corpus-counts.edn's `mlir-test-all` re-recorded, the core lists equal. (d) The round trip prints an expects section's
+canonical layer generic when the verifier rejects its forms, as verifyOpAndAdjustFlags does (AsmPrinter.cpp:2094;
+`arbace/repr/mlir.ae`'s canonical-print); the read records do not move (the core tier's expects sections print their
+canonical layer as they did), and the alternative, installing the verify hook for every section (633-M26's), stays
+rejected. (e) ptr's memory accesses' verifiers (`ops/verify_ptr.ae`, 205399e20): ptr.load and ptr.store's
+verifyAtomicMemOp (PtrDialect.cpp:147-195: a non-atomic access with a syncscope, what bytecode below version 5 makes of
+Target/LLVMIR/ptr.mlir#0's atomic ones), masked_load, masked_store, gather and scatter (:216-291, :319-330) over
+MemorySpaceAttrInterface's isValidLoad and isValidStore (#ptr.generic_space any type, PtrAttrs.cpp:24-36; #llvm.address_space
+and #nvvm.memory_space through isValidLoadStoreImpl, LLVMAttrs.cpp:60-100, NVVMDialect.cpp:6454-6468) and verifyAlignment
+(:49-58, :122-135). Cases: `diag test`'s `tier2-type-*` spellings, the 16 `m7-*` SMT and transform cases, `verify
+canonical-expects` with its two controls, `run-cases.edn`'s stdin-file and stdin-other-file with the control
+run-case-stdin-file-vs-other, the 10 `m7-ptr-*` (8 errors, 2 valid controls). Alternatives: registering spirv_types as
+SPIR-V's type parser (it moves the read records, D's; left), WithPDLPatternsOp::verify with ops-invalid #12 (one section,
+left).
+
 ## 23.1.7 against the pin
 
 None found. The oracle host's LLVM 23.1.7 (`/usr/lib/llvm23/bin`) has no MLIR tool (no `mlir-opt`), so nothing of ML6 was run
@@ -853,11 +928,8 @@ IRDLToCpp.cpp, XeGPUDialect.cpp, AsmPrinter.cpp, Parser.cpp).
   NAME: ...`, the reader's properties with their defaults where MLIR prints the dictionary as written (633-M23).
 - The custom ops the reader has no port of (none `:custom` at M5); a pass or translation section's diagnostics (458 `:left`
   at M5, ML7).
-- Tier 2 (633-M26, nothing recorded): no false positive of the verifier on its valid sections; the ODS table's reach to its
-  dialects (1,083 sections refused by the ODS half, the coordinator's (4), as M3 and M4 did for the core's); its C++ verifiers
-  not ported (SMT's solver and check, ConstrainParamsOp's, the transform test extension's region checks: 8 sections that
-  fail with their false error gone); an invalid section's canonical layer printed generic when the verifier rejects it
-  (verifyOpAndAdjustFlags; `:canonical-invalid`, D's and the coordinator's, as it moves the read record); the opaque bodies'
-  and floats' spellings in a resolution message (MLIR prints the type it holds: `2 x vector<2xi32>`, `1.000000e+00`; the
-  forms print as written). Not M's: E1's alias bug (60 valid sections), the corpus's `<%s` runs (remove-shape-constraints,
-  Shape/bufferize: one section where mlir-opt splits), test-cmath's `--irdl-file` (P7, on fa86498d6).
+- Tier 2 (633-M26, 633-M27, nothing recorded): no false positive of the verifier on its valid sections; the ODS table's
+  reach to its dialects (1,203 sections refused by the ODS half at b22c9de16, item 5, as M3 and M4 did for the core's); its
+  C++ verifiers not ported: EmitC's (invalid_ops #48, #50, #65, #84; 633-M28 to come), WithPDLPatternsOp::verify
+  (Transform/ops-invalid #12), OpenACC's, GPU's and SparseTensor's (the 14 `canonical (the section expects errors)` rows of
+  the round trip). Not M's: test-cmath's `--irdl-file` (P7, on fa86498d6).
