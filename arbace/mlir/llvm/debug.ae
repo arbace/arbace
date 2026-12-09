@@ -409,6 +409,55 @@
   (di "DILocalVariable" {:scope sp :name "dyn_ptr" :file (field sp :file) :line 0
                          :type (di "DIDerivedType" {:tag "DW_TAG_pointer_type"}) :arg arg :flags 64}))
 
+;; CodeExtractor's fixupDebugInfoPostExtraction
+
+(defn extracted-subprogram
+  "fixupDebugInfoPostExtraction's subprogram of the extracted function: DIBuilder::createFunction(OldSP's unit, the function's
+  name as name and linkage name, OldSP's file, line 0, createSubroutineType(getOrCreateTypeArray({})), scope line 0, no flags,
+  Definition|Optimized|LocalToUnit), distinct, no scope (getNonCompileUnitScope of a compile unit), its unit OldSP's, no
+  retained nodes (finalizeSubprogram: no node tracked)."
+  [old-sp nm]
+  (distinct! "DISubprogram" {:name (mds nm) :linkageName (mds nm) :file (field old-sp :file) :line 0
+                             :type (di "DISubroutineType" {:types (tuple [])}) :scopeLine 0 :spFlags (bit-or 4 8 16)
+                             :unit (field old-sp :unit)}))
+
+(defn clone-scope-for-subprogram
+  "DILocalScope::cloneScopeForSubprogram: the scope's chain up to its subprogram recreated on `new-sp`, each lexical block cloned
+  with its parent replaced (cloneAndReplaceParentScope: MDNode::replaceWithUniqued, a uniqued node)."
+  [scope new-sp]
+  (let [n (node scope)]
+    (case (:kind n)
+      "DISubprogram" new-sp
+      ("DILexicalBlock" "DILexicalBlockFile") (di (:kind n) (assoc (:f n) :scope (clone-scope-for-subprogram (:scope (:f n)) new-sp)))
+      (fail (str "a local scope that is a " (:kind n))))))
+
+(defn replace-inlined-at-subprogram
+  "DebugLoc::replaceInlinedAtSubprogram: the inline chain's last location (its scope in the subprogram replaced) at its scope
+  cloned on `new-sp` (DILocation::get: line, column, scope), the chain rebuilt on it (line, column, scope, the rebuilt inlinedAt)."
+  [loc new-sp]
+  (let [f (:f (node loc))]
+    (if-let [ia (:inlinedAt f)]
+      (location (:line f) (:column f) (:scope f) (replace-inlined-at-subprogram ia new-sp))
+      (location (:line f) (:column f) (clone-scope-for-subprogram (:scope f) new-sp) nil))))
+
+(defn inlined-at? "DILocation::getInlinedAt, non-null." [loc] (some? (field loc :inlinedAt)))
+
+(defn extracted-variable
+  "fixupDebugInfoPostExtraction's GetUpdatedDIVariable: DIBuilder::createAutoVariable(the variable's scope cloned on `new-sp`,
+  its name, file, line and type, not preserved, no flags, its alignment): uniqued, no argument number, no annotations."
+  [var new-sp]
+  (let [n (node var) f (:f n)]
+    (when-not (= "DILocalVariable" (:kind n)) (fail (str "a debug record's variable that is a " (:kind n))))
+    (di "DILocalVariable" {:scope (clone-scope-for-subprogram (:scope f) new-sp) :name (:name f) :file (:file f) :line (:line f)
+                           :type (:type f) :align (:align f)})))
+
+(defn extracted-label
+  "fixupDebugInfoPostExtraction's UpdateDbgLabel: DILabel::get of the label's scope cloned on `new-sp` and its other fields."
+  [label new-sp]
+  (let [n (node label)]
+    (when-not (= "DILabel" (:kind n)) (fail (str "a debug label record's label that is a " (:kind n))))
+    (di "DILabel" (assoc (:f n) :scope (clone-scope-for-subprogram (:scope (:f n)) new-sp)))))
+
 (defn- scope-file [s] (field s :file))
 (defn- loc-file [l] (scope-file (field l :scope)))
 

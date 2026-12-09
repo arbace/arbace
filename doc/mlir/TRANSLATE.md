@@ -905,6 +905,134 @@ does refuses later, at the device's parallel). Their check is the hand FileCheck
 - **Others: 4.** These are the teams reduction a distribute may capture 1, omp.threadprivate 1, omp.groupprivate on the
   host 1, and the program address space 4 (openmp-target-default-as) 1.
 
+## Q6's second group: O6's loop transformations, and debug info in outlined regions (as built, 2026-12-09)
+
+Queue 633, track Q6, branch `mlir2-Q-translate`, on mlir2-1208 9fa837055 (Q6's first group merged). It ports O6,
+omp.canonical_loop and the loop transformations on canonical loop infos, and the 3 sections that outlined an OpenMP region
+of a function with a subprogram. Everything is ported at the pin:
+- `OpenMPToLLVMIRTranslation.cpp`: convertOmpCanonicalLoopOp, applyTile, applyFuse, applyUnrollHeuristic,
+  applyUnrollPartial, and the CLI mapping (mapOmpLoop, lookupOMPLoop, invalidateOmpLoop);
+- `OMPIRBuilder.cpp`: tileLoops, fuseLoops, unrollLoopHeuristic, unrollLoopPartial (the metadata path),
+  restoreIPandDebugLoc in emitOffloadingArrays and createTargetData, and finalize's adoptDbgRecords of the extractor's
+  root branch;
+- `CodeExtractor.cpp`: fixupDebugInfoPostExtraction, applyFirstDebugLoc, eraseDebugIntrinsicsWithNonLocalRefs, and the
+  replacer call's location in emitReplacerCall;
+- `DIBuilder.cpp` (createFunction, createSubroutineType, createAutoVariable, insertDeclare, insertDbgValueIntrinsic,
+  finalizeSubprogram), `DebugInfoMetadata.cpp` (DILocalScope::cloneScopeForSubprogram, cloneAndReplaceParentScope),
+  `DebugLoc.cpp` (replaceInlinedAtSubprogram), `DebugInfo.cpp` (updateLoopMetadataDebugLocations), and `BasicBlock.cpp`
+  (splitBasicBlockBefore).
+
+### The files
+
+| File | Lines (Q6's first group) | What changed |
+|---|---|---|
+| `arbace/mlir/llvm/ompb.ae` | 4,167 (3,901) | tileLoops, fuseLoops, the unroll metadata, splitBasicBlockBefore; fixupDebugInfoPostExtraction and the extractor's locations; restoreIPandDebugLoc's uses |
+| `arbace/mlir/llvm/omp.ae` | 2,923 (2,847) | omp.canonical_loop, omp.tile, omp.fuse, omp.unroll_heuristic, omp.unroll_partial; the CLI mapping |
+| `arbace/mlir/llvm/debug.ae` | 702 (653) | the extracted function's subprogram, a scope cloned for it, replaceInlinedAtSubprogram, the recreated variables and labels |
+| `arbace/mlir/llvm/cfg.ae` | 354 (345) | restoreIPandDebugLoc |
+| `arbace/mlir/llvm.ae` | 2,526 (2,520) | a dbg_label record keeps its label and location as data, as a variable record does |
+
+### The curve
+
+The omp files, 356 sections. No step lost a section that passed before.
+
+| Commit | Step | omp sections passing |
+|---|---|---|
+| 0bb311f32 | Q6's first group | 294 |
+| 53e62e701 | O6: openmp-cli-canonical_loop, -fuse01, -fuse02, -tile01, -tile02, -tile03, -unroll-heuristic01, -unroll-heuristic02, openmp-unroll-partial01, -partial02 | 304 |
+| 6b77300b1 | debug info in outlined regions: omptarget-parallel-llvm-debug | 305 |
+
+omptarget-debug-147063 and omptarget-debug-nowait translate now too. Their RUN lines have no FileCheck, so they are
+`:no-check-lines` (unchecked). llvm-as accepts both outputs without the "ignoring invalid debug info" warning, so their
+debug info verifies, as mlir-translate's verifyModule requires.
+
+### What each step does
+
+- **omp.canonical_loop.** createCanonicalLoop with the trip count, named `omp.loop`, its region converted as
+  `omp.loop.region`. When the op defines a CLI (omp.new_cli), its canonical loop info is mapped by that value in the
+  function; a transformation looks it up and invalidates it.
+- **tile.** tileLoops computes each loop's floor trip count at the outermost preheader: udiv, urem, icmp ne, zext, then
+  add nuw. It builds the floor loops and the tile loops (each tile's trip count the full size or the remainder), sinks the
+  code between the original headers into the innermost tile body, and sets each original induction variable to
+  size * floor + tile. The generatees map to the floors, then the tiles.
+- **fuse.** fuseLoops puts `omp.fuse.comp.tc` before the first loop's header. It computes the largest trip count there
+  (icmp sgt and select) and builds the fused skeleton. Each body gets `omp.fused.inner.cond` (icmp slt of the fused
+  induction variable against its own trip count), and `omp.fused.pre_latch` is made by splitBasicBlockBefore. A looprange
+  fuses its range alone: the loops before and after it stay, and the generatees map as the pin maps them.
+- **unroll.** unrollLoopHeuristic adds `llvm.loop.unroll.enable`. unrollLoopPartial without an unrolled loop asked for adds
+  `llvm.loop.unroll.enable` and, with a factor, `llvm.loop.unroll.count`. Both go through addLoopMetadata, a new distinct
+  self-referencing node on the latch's branch.
+- **Debug info in an outlined region.** When the outer function has a subprogram, the region is extracted as
+  CodeExtractor does it:
+  - The root's branch takes the region's first location (applyFirstDebugLoc), and the replacer call takes the branch's.
+    Without one, the call gets line 0 of the old subprogram.
+  - The new function gets a subprogram of its own: createFunction with its name as name and linkage name, the old one's
+    file and unit, line 0, an empty subroutine type, and Definition|Optimized|LocalToUnit. It is distinct, with no scope and
+    no retained nodes.
+  - Each input's debug records are found (findDbgUsers). One in the new function is located at the input's new value. One
+    in the old function is copied into the new entry before its terminator, with its variable and location and an empty
+    expression.
+  - In the new function, a record located at another function's value is deleted. The other records whose location is
+    not inlined get a variable recreated in the new subprogram (createAutoVariable: the scope cloned, no argument number,
+    no flags); a label is recreated likewise.
+  - Every location of the new function, on its instructions, its records and its loop IDs (property tuples included), is
+    moved onto the new subprogram (replaceInlinedAtSubprogram; a lexical block is cloned uniqued, as
+    cloneAndReplaceParentScope does).
+  - The old function's records located at an instruction that moved are erased.
+  - finalize's merge of the extractor's root puts the root branch's records before the entry's terminator
+    (adoptDbgRecords). The other instructions keep their records (moveBeforePreserving).
+- **restoreIPandDebugLoc.** emitOffloadingArrays and createTargetData restore the point together with the location: at
+  the end of a block, the location of the block's last instruction. The port had used a plain restoreIP. A host kernel
+  launch inside a parallel region therefore lost its location: the alloca point's terminator has none. The fallback call
+  then had no `!dbg`, which the verifier rejects ("inlinable function call in a function with debug info must have a !dbg
+  location").
+
+Two records of one input in the outer function are refused: findDbgUsers gives them in reverse creation order, which the
+port does not keep. No section has such a pair.
+
+### The controls
+
+Each step has the three controls Q4's have: 12 new, all 125 controls of the check hold.
+
+| Step | Positive (subject) | `:omp`'s break point | Foreign CHECK lines |
+|---|---|---|---|
+| canonical_loop and unroll | openmp-unroll-partial02#0 | unrollLoopPartial's llvm.loop.unroll.count left out (on openmp-unroll-partial01#0) | openmp-cli-unroll-heuristic01#0's, on partial01#0 |
+| tile | openmp-cli-tile02#0 | the floor trip count's add without nuw (on openmp-cli-tile01#0) | openmp-cli-tile02#0's, on tile01#0 |
+| fuse | openmp-cli-fuse02#0 | the inner conditions by icmp sle (on openmp-cli-fuse01#0) | openmp-cli-fuse02#0's, on fuse01#0 |
+| debug info in an outlined region | omptarget-parallel-llvm-debug#0 | the recreated variable put in the old subprogram | omptarget-debug-var-2#0's |
+
+### Measured (2026-12-09T08:46Z, mlir2-Q-translate 4876cef8f: on mlir2-1208 9fa837055 merged at 7cb4365e4)
+
+**Sections: 707.**
+
+| Result | Count |
+|---|---|
+| pass | 653 |
+| fail | 6, all `:cross-section-checks` as before |
+| unchecked | 10, all `:no-check-lines`: omptarget-debug-147063#0 and omptarget-debug-nowait#0 are new |
+| refused | 38: omp 37, rocdl 1 |
+
+**Files: 285.** 251 pass, 34 refused.
+
+**The proofs.**
+- Unclassed: 0. The whole run, saved, took 60.6 s under the guard. `--record --judge` recorded it, ran the controls on the
+  tree, exited 0, and all 125 controls hold.
+- Against a6eb68850's record (Q6's first group): 26 rows differ. 11 sections and 13 files went from refused to pass, and 2
+  sections from refused to unchecked. None is worse. Every output produced by both runs is byte for byte the same.
+- The host's `llvm-as` (23.1.7) accepts all 669 outputs.
+- The host's FileCheck (23.1.7) was run by hand on every one of the 653 passing sections, against the pinned file's section,
+  and passes all 653. llvmir-debug's sections 1-21 were run with the file's prefixes, `CHECK,RECORDS`, with unused prefixes
+  allowed.
+
+**What omp still refuses (37 sections).**
+- **Inside a kernel on the device: 28.** These are omp.parallel 8, omp.teams 8, wsloop 2, groupprivate 2, simd 1 and
+  alloc_shared_mem 1. There are also a teams reduction on a GPU 5 (with five of those above, the 10 of `:gpu-reductions`)
+  and a SPIR-V module's runtime calls 1.
+- **O4b's rest: 5.** These are a simd loop's if clause 2, its aligned variables 1, task affinity 1 and a taskloop's
+  collapse 1.
+- **Others: 4.** These are the teams reduction a distribute may capture 1, omp.threadprivate 1, omp.groupprivate on the
+  host 1, and the program address space 4 (openmp-target-default-as) 1.
+
 ## Limits known
 
 - Metadata attachments print in the order of the fixed kind table, `md-kind-order`, which is LLVM's fixed kinds. A custom kind
@@ -923,14 +1051,12 @@ does refuses later, at the device's parallel). Their check is the hand FileCheck
 1. The other dialects' `LLVMTranslationDialectInterface`s. Q3 ported NVVM, VCIX, GPU (target-independent), ROCDL's module flags,
    Ptr and OpenMP's O1. Q4 ported OpenMP's O2-O4 and O3b's collapse and static chunked schedule. Q5 ported O5's host side,
    the kernel on the device and acc. Still left:
-   - O6 (canonical_loop and the loop transformations, 10): Q6's next group;
    - O5's device side inside a kernel (28 sections): the device's parallel (targetParallelCallback, `__kmpc_parallel_60`),
      teams, wsloop (applyWorkshareLoopTarget), simd, groupprivate and alloc_shared_mem; then the GPU reductions
      (`:gpu-reductions`, 10, OMPIRBuilder.cpp:3173-4960);
-   - fixupDebugInfoPostExtraction (3);
    - O4b's rest (5), threadprivate and groupprivate (2). Q6 ported allocate_dir, cancellation and the declare_target
-     globals on the device. See "Q6: cancellation, allocate_dir, and declare target on the device", "What omp still
-     refuses".
+     globals on the device, then O6 and fixupDebugInfoPostExtraction. See "Q6's second group: O6's loop transformations,
+     and debug info in outlined regions", "What omp still refuses".
    - rocdl.mlir's builders (1).
 2. What `:llvm-constructs` would hold: the intrinsic ops with a builder of their own beyond the ported ones, the folding of
    vectors and floats, functions in a non-zero program address space.
