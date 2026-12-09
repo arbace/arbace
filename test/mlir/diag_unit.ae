@@ -11,7 +11,8 @@
   (:require [arbace.mlir.diag :as d]
             [arbace.mlir.diag.check :as dc]
             [arbace.filecheck :as fc]
-            [arbace.repr.mlir :as m]))
+            [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.irdl :as irdl]))
 
 (def t1 (str "func.func @f() {\n"
              "  // expected-error @+1 {{custom op 'foo.bar' is unknown}}\n"
@@ -197,10 +198,47 @@
                (:ok r) (conj "the verifier passed: the test runs under `not`")
                (not (zero? (long (:exit fcr)))) (conj (str "FileCheck: " (:stderr fcr))))]))))
 
+(defn- irdl-checks
+  "queue 633, P11: the RUN line's --irdl-file (both spellings, `%S`), and Dialect/IRDL/testd.mlir's @failedEqConstraint section
+  (IRDL's verifier: `expected 'i32' but got 'i64'`) judged with the file's dialects loaded: it passes. Its negative controls must
+  not: the dialects not loaded (the read: `operation being parsed with an unregistered dialect`), and irdl's :irdl-no-verify (the
+  expected error not produced)."
+  []
+  (let [src (or (System/getenv "REPR_MLIR_SRC") (str (System/getProperty "user.dir") "/.tmp/mlir/src"))
+        path (str src "/llvm-project-23.1.5.src/mlir/test/Dialect/IRDL/testd.mlir")
+        opts1 (dc/run-options "// RUN: mlir-opt %s --irdl-file=%S/a.irdl.mlir -verify-diagnostics | FileCheck %s\n")
+        opts2 (dc/run-options "// RUN: mlir-opt %s -irdl-file %S/b.irdl.mlir -split-input-file -verify-diagnostics\n")
+        spell [["irdl-file: its spellings" (cond-> []
+                                            (not= "%S/a.irdl.mlir" (:irdl-file opts1)) (conj (str "--irdl-file=: " (pr-str (:irdl-file opts1))))
+                                            (not= "%S/b.irdl.mlir" (:irdl-file opts2)) (conj (str "-irdl-file F: " (pr-str (:irdl-file opts2))))
+                                            (some? (:irdl-file (dc/run-options "// RUN: mlir-opt %s -verify-diagnostics\n")))
+                                            (conj "an --irdl-file where none is written"))]]]
+    (if-not (.exists (java.io.File. path))
+      (conj spell ["irdl-file: testd.mlir" [(str "missing " path)]])
+      (let [^String text (m/slurp-latin1 path)
+            at (.indexOf text "func.func @failedEqConstraint()")
+            start (+ (.lastIndexOf text "// -----\n" (int at)) 9)
+            end (.indexOf text "// -----" (int at))
+            opts (dc/file-options path text)
+            judge (fn [o] (first (dc/judge-one path text start end "diagnostics" o true)))
+            ok (judge opts)
+            unloaded (judge (dissoc opts :irdl-dialects))
+            no-verify (binding [irdl/*broken* #{:irdl-no-verify}] (judge opts))]
+        (conj spell
+              ["irdl-file: testd.mlir's @failedEqConstraint, its dialects loaded"
+               (cond-> []
+                 (not (seq (:irdl-dialects opts))) (conj "no dialect loaded from its --irdl-file")
+                 (not= :pass ok) (conj (str "judged " ok)))]
+              ["control irdl-file not loaded: testd.mlir's @failedEqConstraint must not pass"
+               (if (= :pass unloaded) ["it passes with no dynamic dialect"] [])]
+              ["control irdl-no-verify: testd.mlir's @failedEqConstraint must not pass"
+               (if (= :pass no-verify) ["it passes with IRDL's verifier off"] [])])))))
+
 (defn main []
   (let [results (concat (map check-case cases)
                         (section-checks)
                         (handler-run-checks)
+                        (irdl-checks)
                         [(own-test "IR/diagnostic-handler-verify-regex.mlir"
                                    ;; the third section: func.return's verifier (ported elsewhere), its diagnostic given here
                                    [{:severity :error :line 15 :col 3

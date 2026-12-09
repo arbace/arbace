@@ -56,10 +56,35 @@
 (defn- constraint [k] (asm/constraint k))
 (def ^:private core-dialect? (set pr/table-dialects))
 
+;; Under a tool (asm/*tool*, queue 633, L13; doc/mlir/ODS.md) the table's translator leaves are translated again over
+;; mlir/ods.edn with the chapter's definitions (the tool's :merged table, arbace.mlir.preds/retranslate-leaves), so a core
+;; interface's class test takes the chapter's implementers (transform-opt-ch3's !transform.my.call_op_interface, a
+;; TransformHandleTypeInterface), as the generated verifier's llvm::isa does; the context is format.ae's, both kept in the
+;; tool's :memo
+(defn- tool-ctx [t]
+  (let [^java.util.concurrent.ConcurrentHashMap memo (:memo t)]
+    (or (.get memo :arbace.repr.mlir.format/preds-ctx)
+        (let [x (pr/ods-context @(:merged t))] (.put memo :arbace.repr.mlir.format/preds-ctx x) x))))
+
+(defn- tool-use-expr [t ods-op role nm c]
+  (let [^java.util.concurrent.ConcurrentHashMap memo (:memo t)
+        k [::use (:name ods-op) role nm (if (= :trait role) (:def c) (:key c))]]
+    (or (.get memo k)
+        (let [ctx (tool-ctx t)
+              idx (or (.get memo ::preds-index)
+                      (let [x (pr/retranslate-leaves ctx @preds-index)] (.put memo ::preds-index x) x))
+              u {:role role :owner (:name ods-op) :name nm :dialect (:dialect ods-op) :trait (when (= :trait role) c)}
+              env (pr/use-env (when (not= :trait role) c) u ods-op constraint)
+              r (try (pr/use-expr ctx idx (:predicate c) env (:name ods-op))
+                     (catch Exception e {:refused :translate :why (str (.getMessage e))}))]
+          (.put memo k r)
+          r))))
+
 (defn use-expr
   "The Arbace predicate of one use of a constraint (`role` :operand, :result, :attribute, :property, :region, :successor or
   :trait; `c` the constraint, or the trait entry), composed from the table: {:arbace F} or a refusal {:refused :why}."
   [ods-op role nm c]
+  (if-let [t asm/*tool*] (tool-use-expr t ods-op role nm c)
   (let [k [(:name ods-op) role nm (if (= :trait role) (:def c) (:key c))]]
     (or (.get ^java.util.concurrent.ConcurrentHashMap expr-cache k)
         (let [u {:role role :owner (:name ods-op) :name nm :dialect (:dialect ods-op) :trait (when (= :trait role) c)}
@@ -68,7 +93,7 @@
               r (try (pr/use-expr @ods-ctx @preds-index tree env (:name ods-op))
                      (catch Exception e {:refused :translate :why (str (.getMessage e))}))]
           (.put ^java.util.concurrent.ConcurrentHashMap expr-cache k r)
-          r))))
+          r)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; The op form
@@ -160,12 +185,16 @@
     :else t))
 
 (defn type-text
-  "A type as a diagnostic prints it, without its quotes."
+  "A type as a diagnostic prints it, without its quotes. A type holding a SPIR-V type (opaque in the forms) by
+  arbace.mlir.verify/diag-type-str, SPIRVDialect's printType (queue 633 M7: `!spirv.array<4 x f32>` where the forms keep
+  `!spirv.array<4xf32>` as written)."
   ^String [t]
+  (if (some #(and (seq? %) (= 'opaque-type (first %)) (= "spirv" (second %))) (tree-seq coll? seq t))
+    ((requiring-resolve 'arbace.mlir.verify/diag-type-str) t)
   (let [t (canonical-type t)
         maps (filter #(contains? '#{affine-map affine-set} (head %)) (tree-seq coll? seq t))]
     (reduce (fn [^String s m] (str/replace s (p/attr-str m) (as/attr-text m)))
-            (asm/type-text t) (distinct maps))))
+            (asm/type-text t) (distinct maps)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; The groups (getODS{Operand,Result}IndexAndLength, OpDefinitionsGen.cpp's generateValueRangeStartAndEnd)
@@ -261,6 +290,15 @@
 
 (defonce ^:private storage-tests (java.util.concurrent.ConcurrentHashMap.))
 
+;; under a tool its class test over the tool's context, as tool-use-expr's (queue 633, L13)
+(defn- tool-storage-test [t ^String st]
+  (let [^java.util.concurrent.ConcurrentHashMap memo (:memo t)
+        k [::storage st]]
+    (or (.get memo k)
+        (let [r (try (first (pr/class-test (tool-ctx t) st 'self)) (catch Exception _ ::unknown))]
+          (.put memo k r)
+          r))))
+
 (defn- storage-test
   "The Arbace test of `isa<STORAGE>(self)` for a constraint's storage type, or ::any (Attribute, or none given), or
   ::unknown (a class the table's class-test does not know)."
@@ -269,10 +307,11 @@
         st (if (.startsWith st "::") (subs st 2) st)]
     (if (or (= "" st) (= "mlir::Attribute" st))
       ::any
+      (if-let [t asm/*tool*] (tool-storage-test t st)
       (or (.get ^java.util.concurrent.ConcurrentHashMap storage-tests st)
           (let [r (try (first (pr/class-test @ods-ctx st 'self)) (catch Exception _ ::unknown))]
             (.put ^java.util.concurrent.ConcurrentHashMap storage-tests st r)
-            r)))))
+            r))))))
 
 (defn- opaque-in?
   "Whether the form holds an opaque dialect type or attribute (a body the reader keeps as text: its class and element type
@@ -477,6 +516,25 @@
        forms)
       @found)))
 
+(defn- ancestors-of
+  "The names of the ops around the op in the section's forms (asm/*verify-forms*, the op by identity), nearest first: the
+  implicit builtin.module last when the section is not one builtin.module (mlir/include/mlir/Parser/Parser.h,
+  constructContainerOpForParserIfNecessary), or nil when the op is not there (a predicate that asks is then refused;
+  queue 633 M7: SPIR-V's InModuleScope, isDirectInModuleLikeOp($_op.getParentOp()))."
+  [form]
+  (when-let [forms asm/*verify-forms*]
+    (let [found (volatile! nil)
+          tops (filter #(and (seq? %) (= 'op (first %))) forms)
+          top (if (and (= 1 (count tops)) (= "builtin.module" (op-name (first tops)))) [] ["builtin.module"])]
+      ((fn walk [ops path]
+         (doseq [o ops :while (nil? @found) :when (and (seq? o) (= 'op (first o)))]
+           (if (identical? form o)
+             (vreset! found path)
+             (doseq [r (asm/op-regions o) b (rest r) :while (nil? @found)]
+               (walk (drop 3 b) (into [(op-name o)] path))))))
+       forms top)
+      @found)))
+
 (defn- check-successors
   "genSuccessorVerifier: each successor of a group with a predicate (CodeGenHelpers.cpp:241-250's message). `form` the op
   as the section holds it: a predicate's `($_op).getBlock()` is its block there (queue 633 M4)."
@@ -533,7 +591,7 @@
                    (check-values op ods-op o "operand" (:operands ods-op) (first gs) ins)
                    (check-values op ods-op o "result" (:results ods-op) (second gs) outs)
                    (when (some #(= :pred (:kind %)) (:traits ods-op))
-                     (check-pred-traits op ods-op (op-view ods-op op o ins outs gs)))
+                     (check-pred-traits op ods-op (assoc (op-view ods-op op o ins outs gs) :parents (delay (ancestors-of form)))))
                    (check-regions op ods-op o)
                    (check-successors op ods-op o form)))))))))
 

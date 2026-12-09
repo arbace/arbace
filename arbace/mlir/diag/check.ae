@@ -21,6 +21,8 @@
             [arbace.repr.mlir.lex :as l]
             [arbace.mlir.verify-ods :as vo]
             [arbace.filecheck :as fc]
+            [arbace.repr.mlir.irdl :as irdl]
+            [arbace.repr.mlir.tools :as tools]
             [arbace.string :as str])
   (:import [java.util.concurrent Executors Future ConcurrentHashMap]
            [java.nio.charset StandardCharsets]))
@@ -44,7 +46,8 @@
 
 (defn run-options
   "The options of the runs with -verify-diagnostics (else of every run): {:allow-unregistered :no-implicit-module :level
-  :no-verify}; a flag counts when any such run sets it."
+  :no-verify :irdl-file}; a flag counts when any such run sets it, :irdl-file the first run's that names one (MlirOptMain.cpp's
+  irdl-file, a cl::opt: `--irdl-file=F` or `--irdl-file F`, one dash or two; queue 633, P11), as the RUN line spells it."
   [^String text]
   (let [cmds (run-commands text)
         vd (filter #(re-find #"(^|\s)--?verify-diagnostics" %) cmds)
@@ -53,7 +56,28 @@
     {:allow-unregistered (any? #"(^|\s)--?allow-unregistered-dialect\b")
      :no-implicit-module (any? #"(^|\s)--?no-implicit-module\b")
      :level (if (any? #"--?verify-diagnostics=only-expected") :only-expected :all)
-     :no-verify (any? #"--?mlir-very-unsafe-disable-verifier-on-parsing")}))
+     :no-verify (any? #"--?mlir-very-unsafe-disable-verifier-on-parsing")
+     :irdl-file (some #(second (re-find #"(?:^|\s)--?irdl-file(?:=|\s+)(\S+)" %)) cs)}))
+
+(defn irdl-dialects
+  "MlirOptMain.cpp:667-668's loadIRDLDialects before the input is read (queue 633, P11; arbace.repr.mlir.irdl/load-text, as
+  the read level's mlir-opt loads them): the dynamic dialects of `opts`' :irdl-file, lit's `%S` the directory of the file at
+  `path`, as b/*dynamic-dialects* holds them; nil without one. A file that does not load throws (mlir-opt fails before its input)."
+  [^String path opts]
+  (when-let [^String f (:irdl-file opts)]
+    (let [dir (.getParent (java.io.File. path))
+          p (.replace f "%S" (str dir))
+          p (if (.isAbsolute (java.io.File. p)) p (str dir "/" p))
+          r (irdl/load-text (m/slurp-latin1 p))]
+      (if-let [e (:error r)]
+        (throw (ex-info (str "--irdl-file " p ": " (:msg e)) {:irdl-file p}))
+        (:dialects r)))))
+
+(defn file-options
+  "A file's run-options, with :irdl-dialects, its --irdl-file's dialects loaded (irdl-dialects), when it names one."
+  [^String path ^String text]
+  (let [o (run-options text)]
+    (if (:irdl-file o) (assoc o :irdl-dialects (irdl-dialects path o)) o)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the runs that check the -verify-diagnostics handler's own output (queue 633 M6)
@@ -200,6 +224,8 @@
                                {:stage :resolve :emitted (mark [(d/error-at text (+ start (long at)) message)])
                                 :refusals (:refusals @pt)}))]
     (compare-and-set! g/op-parsed-hook nil parse-time-hook)
+    ;; queue 633, P11: the run's dynamic dialects (--irdl-file, loaded before the input: file-options) for the read and the verifier
+    (binding [b/*dynamic-dialects* (:irdl-dialects opts)]
     (warn
      (try
       (let [[forms] (binding [b/*allow-unregistered-dialect* (boolean (:allow-unregistered opts))
@@ -237,7 +263,7 @@
                 (if-let [ds (custom-diags text start (:mlir/custom x))]
                   {:stage :read :emitted ds}
                   {:stage :custom :custom (:mlir/custom x)})
-                :else (throw e))))))))
+                :else (throw e)))))))))
 
 (defn- reason-of
   "The judge output's first error message with its place, and when it is not an expected diagnostic left unproduced, the
@@ -424,13 +450,15 @@
         all (into {} (map (fn [x] [(:id x) x])) (map parse-line (remove str/blank? (str/split-lines (slurp all-path)))))
         cache (ConcurrentHashMap.)
         file-of (fn [^String f] (or (.get cache f)
-                                    (let [t (m/slurp-latin1 f) x {:text t :opts (run-options t)}] (.put cache f x) x)))
+                                    (let [t (m/slurp-latin1 f) x {:text t :opts (file-options f t)}] (.put cache f x) x)))
         section (fn [id] (let [{:keys [file start end kind]} (all id) {:keys [text opts]} (file-of file)]
                            {:name file :text text :start start :end end :opts opts :kind-of kind :corpus (:corpus (all id))}))
         pool (Executors/newFixedThreadPool (int (Long/parseLong (or (System/getenv "REPR_MLIR_DIAG_THREADS") "4"))))
         t0 (System/currentTimeMillis)
         job (fn [{:keys [id file start end kind corpus]}]
               (let [{:keys [text opts]} (file-of file)
+                    ;; the registry of the tool its RUN line names (queue 633, L13; doc/mlir/ODS.md): toyc-chN, transform-opt-chN
+                    judge-one (fn [& args] (tools/call-with-file-tool text #(apply judge-one args)))
                     r (try (judge-one file text start end (if (= corpus "valid") :valid kind) opts verify?)
                            (catch Throwable e
                              (when (System/getenv "REPR_MLIR_DIAG_TRACE") (.printStackTrace e))

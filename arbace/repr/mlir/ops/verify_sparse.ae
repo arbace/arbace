@@ -1,0 +1,168 @@
+(ns arbace.repr.mlir.ops.verify-sparse
+  "The SparseTensor dialect's op verifiers (queue 633, track D-verify; doc/mlir/VERIFY.md, \"D-verify: tier 2's C++
+  verifiers\"): hand ports at llvmorg-23.1.5 of mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp's ConvertOp::verify
+  (:1394-1413), verifyNumBlockArgs (:1754-1785), BinaryOp::verify (:1787-1822), UnaryOp::verify (:1824-1856),
+  ConcatenateOp::verify (:1875-1931), ForeachOp::verify (:1985-2022), ReduceOp::verify (:2050-2055) and SelectOp::verify
+  (:2057-2064), line by line, in the C++'s order and with its messages (emitError: the message alone). The tensor type's
+  verifyEncoding (:922-968) is arbace.repr.mlir.attrs.sparse-tensor's, run by the type's parse. A check that needs the IR
+  around the op (UnaryOp's absent value) is skipped without the section's forms. Loading it registers the ports
+  (verify-util/port!). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: ")
+
+(defn- group-types [op ^String nm] (mapv second (get (vu/operand-groups op) nm)))
+(defn- region-named "The op's region at ODS index `i`." [op i] (nth (vec (asm/op-regions op)) i nil))
+(defn- enc "getSparseTensorEncoding: the ranked tensor's encoding when it is sparse_tensor's." [t]
+  (let [e (when (and (seq? t) (= 'tensor (first t))) (nth t 3 nil))]
+    (when (and (seq? e) (= 'dialect-attr (first e)) (= "sparse_tensor" (nth e 1)) (= "encoding" (nth e 2))) (nth e 3))))
+(defn- lvl-rank "SparseTensorType::getLvlRank." ^long [t]
+  (if-let [m (enc t)] (if (:dimToLvl m) (count (nth (:dimToLvl m) 3)) (count (:lvlTypes m))) (count (c/shape t))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(defn- verify-convert
+  ;; :1394-1413: ConvertOp::verify
+  [op]
+  (let [t1 (first (asm/op-operand-types op)) t2 (first (asm/op-result-types op))
+        s1 (c/shape t1) s2 (c/shape t2)]
+    (when (and s1 s2)
+      (cond (not= (count s1) (count s2)) "unexpected conversion mismatch in rank"
+            (seq (:dimSlices (enc t2))) "cannot convert to a sparse tensor slice"
+            :else (some (fn [d] (when (and (not= (nth s1 d) (nth s2 d)) (not (vu/dynamic? (nth s2 d))))
+                                  (str "unexpected conversion mismatch in dimension " d)))
+                        (range (count s1)))))))
+
+(defn- verify-num-block-args
+  ;; :1754-1785: verifyNumBlockArgs
+  [r ^String nm input-types output-type]
+  (let [args (c/entry-block-args r) blk (second r)]
+    (if (not= (count args) (count input-types))
+      (str nm " region must have exactly " (count input-types) " arguments")
+      (or (some (fn [i] (when (not= (second (nth args i)) (nth input-types i)) (str nm " region argument " (inc i) " type mismatch")))
+                (range (count args)))
+          (let [term (last (drop 3 blk))]
+            ;; Block::mightHaveTerminator: a last op that is a terminator (or unregistered)
+            (cond (or (nil? term) (and (asm/op-def (asm/op-name term))
+                                       (not (asm/op-has-trait? (asm/op-name term) "::mlir::OpTrait::IsTerminator"))))
+                  (str nm " region must end with a terminator")
+                  (not= "sparse_tensor.yield" (asm/op-name term)) (str nm " region must end with sparse_tensor.yield")
+                  (or (not= 1 (count (nth term 3))) (not= output-type (first (asm/op-operand-types term))))
+                  (str nm " region yield type mismatch")))))))
+
+(defn- verify-binary
+  ;; :1787-1822: BinaryOp::verify
+  [op]
+  (let [[lt rt] (asm/op-operand-types op) out (first (asm/op-result-types op))
+        [overlap left right] (map #(region-named op %) [0 1 2])]
+    (or (when-not (c/region-empty? overlap) (verify-num-block-args overlap "overlap" [lt rt] out))
+        (if-not (c/region-empty? left)
+          (verify-num-block-args left "left" [lt] out)
+          (when (and (some? (c/get-attr op "left_identity")) (not= lt out))
+            "left=identity requires first argument to have the same type as the output"))
+        (if-not (c/region-empty? right)
+          (verify-num-block-args right "right" [rt] out)
+          (when (and (some? (c/get-attr op "right_identity")) (not= rt out))
+            "right=identity requires second argument to have the same type as the output")))))
+
+(defn- block-holding "The block of `p`'s regions that holds `op`." [p op]
+  (let [o (vu/form-of op)]
+    (first (for [r (asm/op-regions p) blk (rest r) :when (some #(identical? o (vu/form-of %)) (drop 3 blk))] blk))))
+
+(defn- verify-unary
+  ;; :1824-1856: UnaryOp::verify
+  [op]
+  (let [in (first (asm/op-operand-types op)) out (first (asm/op-result-types op))
+        present (region-named op 0) absent (region-named op 1)]
+    (or (when-not (c/region-empty? present) (verify-num-block-args present "present" [in] out))
+        (when-not (c/region-empty? absent)
+          (or (verify-num-block-args absent "absent" [] out)
+              ;; the absent branch can only yield invariant values
+              (when (vu/known?)
+                (let [ablk (second absent)
+                      p (vu/parent-op op)
+                      pblk (when p (block-holding p op))
+                      v (first (vu/operand-values (last (drop 3 ablk))))
+                      def (vu/defining-op v)
+                      in-blk? (fn [blk o] (and blk (some #(identical? (vu/form-of o) (vu/form-of %)) (drop 3 blk))))]
+                  (cond (nil? v) nil
+                        (nil? def) (when (and pblk (some #(= (first v) (first %)) (vu/block-args (vu/form-of pblk))))
+                                     "absent region cannot yield linalg argument")
+                        (and (not= "arith.constant" (asm/op-name def)) (or (in-blk? ablk def) (in-blk? pblk def)))
+                        "absent region cannot yield locally computed value"))))))))
+
+(defn- verify-concatenate
+  ;; :1875-1931: ConcatenateOp::verify
+  [op]
+  (let [dst (first (asm/op-result-types op)) ins (group-types op "inputs")
+        concat-dim (long (or (some-> (c/get-attr op "dimension") c/int-value) 0))
+        dim-rank (count (c/shape dst))]
+    (cond
+      (<= (count ins) 1) "Need at least two tensors to concatenate."
+      (>= concat-dim dim-rank) (str "Concat-dimension is out of bounds for dimension-rank (" concat-dim " >= " dim-rank ")")
+      :else
+      (or (some (fn [i] (let [s (c/shape (nth ins i))]
+                          (cond (some vu/dynamic? s) (str "Input tensor $" i " has dynamic shape")
+                                (not= (count s) dim-rank)
+                                (str "Input tensor $" i " has a different rank (rank=" (count s) ") from the output tensor (rank="
+                                     dim-rank ")."))))
+                (range (count ins)))
+          (some (fn [d]
+                  (let [dst-sh (nth (c/shape dst) d)]
+                    (if (= d concat-dim)
+                      (when (and (not (vu/dynamic? dst-sh)) (not= dst-sh (reduce + (map #(long (nth (c/shape %) d)) ins))))
+                        "The concatenation dimension of the output tensor should be the sum of all the concatenation dimensions of the input tensors.")
+                      (loop [prev dst-sh xs ins]
+                        (when-let [x (first xs)]
+                          (let [sh (nth (c/shape x) d)]
+                            (if (and (not (vu/dynamic? prev)) (not= sh prev))
+                              "All dimensions (expect for the concatenating one) should be equal."
+                              (recur sh (rest xs)))))))))
+                (range dim-rank))))))
+
+(defn- verify-foreach
+  ;; :1985-2022: ForeachOp::verify
+  [op]
+  (let [t (first (group-types op "tensor")) init (group-types op "initArgs")
+        dim-rank (count (c/shape t)) r (first (asm/op-regions op))
+        args (mapv second (c/entry-block-args r)) results (vec (asm/op-result-types op))
+        order (c/get-attr op "order")]
+    (cond
+      (and (seq? order) (= 'affine-map (first order)) (not= (long (nth order 1)) (lvl-rank t)))
+      "Level traverse order does not match tensor's level rank"
+      (not= (+ dim-rank 1 (count init)) (count args)) "Unmatched number of arguments in the block"
+      (not= (count results) (count init)) "Mismatch in number of init arguments and results"
+      (not= results init) "Mismatch in types of init arguments and results"
+      :else
+      (let [y (last (drop 3 (second r)))]
+        (or (when (and y (or (not= (count (nth y 3)) (count results)) (not= (vec (asm/op-operand-types y)) results)))
+              "Mismatch in types of yield values and results")
+            (some (fn [d] (when (not= 'index (nth args d)) (str "Expecting Index type for argument at index " d))) (range dim-rank))
+            (let [elt (c/element-type t) vt (nth args dim-rank)]
+              (when (not= elt vt)
+                (str "Unmatched element type between input tensor and block argument, expected:" (c/type-text elt)
+                     ", got: " (c/type-text vt)))))))))
+
+(defn- verify-reduce
+  ;; :2050-2055: ReduceOp::verify
+  [op]
+  (let [x (first (asm/op-operand-types op))] (verify-num-block-args (first (asm/op-regions op)) "reduce" [x x] x)))
+
+(defn- verify-select
+  ;; :2057-2064: SelectOp::verify
+  [op]
+  (verify-num-block-args (first (asm/op-regions op)) "select" [(first (asm/op-operand-types op))] 'i1))
+
+(defn- reg [nm f lines] (vu/port! nm {:verify f :cpp [(str cpp lines)] :by "D-verify"}))
+
+(reg "sparse_tensor.convert" verify-convert "ConvertOp::verify (:1394-1413)")
+(reg "sparse_tensor.binary" verify-binary "BinaryOp::verify (:1787-1822), verifyNumBlockArgs (:1754-1785)")
+(reg "sparse_tensor.unary" verify-unary "UnaryOp::verify (:1824-1856), verifyNumBlockArgs (:1754-1785)")
+(reg "sparse_tensor.concatenate" verify-concatenate "ConcatenateOp::verify (:1875-1931)")
+(reg "sparse_tensor.foreach" verify-foreach "ForeachOp::verify (:1985-2022)")
+(reg "sparse_tensor.reduce" verify-reduce "ReduceOp::verify (:2050-2055), verifyNumBlockArgs (:1754-1785)")
+(reg "sparse_tensor.select" verify-select "SelectOp::verify (:2057-2064), verifyNumBlockArgs (:1754-1785)")

@@ -137,9 +137,9 @@
     :text "func.func @f(%a: i32) {\n  %0 = \"arith.cmpi\"(%a, %a) <{predicate = \"x\"}> : (i32, i32) -> i1\n  return\n}\n"
     :want [[:error 2 8 "invalid properties {predicate = \"x\"} for op arith.cmpi: Invalid attribute `predicate` in property conversion: \"x\""]]}
    {:name "ods-after-refusal"
-    ;; an op of a dialect outside the predicate table (x86's; rocdl's until queue 633's M3, which gives its op MLIR's error
-    ;; now: Dialect/LLVMIR/rocdl-cache-policy-invalid.mlir#0; arm_neon's until M4)
-    :text "func.func @f(%v : vector<16xf32>, %i : i16, %k : i32, %a : f64) {\n  %0 = x86.avx512.mask.rndscale %v, %k, %v, %i, %k : vector<16xf32>\n  %1 = arith.addi %a, %a : f64\n  return\n}\n"
+    ;; an op of a dialect outside the predicate table (mpi's; rocdl's until queue 633's M3, which gives its op MLIR's error
+    ;; now: Dialect/LLVMIR/rocdl-cache-policy-invalid.mlir#0; arm_neon's until M4; x86's until M7's item 5)
+    :text "func.func @f(%c : !mpi.comm, %a : f64) {\n  %0 = mpi.comm_rank(%c) : i32\n  %1 = arith.addi %a, %a : f64\n  return\n}\n"
     :want [[:error 3 8 "'arith.addi' op operand #0 must be signless-non-zero-bitwidth-integer-like, but got 'f64'" :after-refusal]]
     :want-refusals [:out-of-tier]}
    ;; test.isolated_region's custom form (TestOpDefs.cpp:131, ported: ops/test_syntax.ae), its forms made to shadow: its generic
@@ -162,7 +162,9 @@
     :want-refusals [:eval]}
    {:name "shaped-opaque-type"
     :text "func.func @f(%a: !emitc.array<4xf32>, %b: !emitc.array<3xf32>) {\n  \"test.same_operand_shape\"(%a, %b) : (!emitc.array<4xf32>, !emitc.array<3xf32>) -> ()\n  return\n}\n"
-    :want [] :want-refusals [:eval :opaque-type]}
+    ;; the operands' ODS constraint reads EmitC's array shape since M7's item 5 (arbace.mlir.preds/shaped-parts: no :eval
+    ;; refusal); SameOperandsShape's structural check still refuses the opaque form
+    :want [] :want-refusals [:opaque-type]}
    {:name "ods-inherent-attrs-at-dict"
     :text "func.func @f(%b: memref<16xf32>, %i: vector<16xi32>, %m: vector<16xi1>, %p: vector<16xf32>, %c0: index) {\n  %0 = vector.gather %b[%c0][%i], %m, %p\n    { alignment = 0 } : memref<16xf32>, vector<16xi32>, vector<16xi1>, vector<16xf32> into vector<16xf32>\n  return\n}\n"
     :want [[:error 3 5 "'vector.gather' op attribute 'alignment' failed to satisfy constraint: 64-bit signless integer attribute whose value is positive and whose value is a power of two > 0"]]}
@@ -278,17 +280,27 @@
     :text "%0 = \"test.d\"() : () -> !spirv.array<1 x vector<2 x i32>>\n\"test.u\"(%0) : (!spirv.array<1 x vector<2xi32>>) -> ()\n" :want []}
    {:name "tier2-type-opaque-control" :opts U
     :text "%0 = \"test.d\"() : () -> !spirv.array<1 x vector<2 x i32>>\n\"test.u\"(%0) : (!spirv.array<2 x vector<2xi32>>) -> ()\n" :want
-    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!spirv.array<2 x vector<2xi32>>' vs '!spirv.array<1 x vector<2 x i32>>'"] [:note 1 1 "prior use here"]]}
+    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!spirv.array<2 x vector<2xi32>>' vs '!spirv.array<1 x vector<2xi32>>'"] [:note 1 1 "prior use here"]]}
    {:name "tier2-type-float" :opts U
     :text "%0 = \"test.d\"() : () -> !quant.uniform<i16:f32, 1.0>\n\"test.u\"(%0) : (!quant.uniform<i16:f32, 1.000000e+00>) -> ()\n" :want []}
    {:name "tier2-type-float-control" :opts U
     :text "%0 = \"test.d\"() : () -> !quant.uniform<i16:f32, 1.0>\n\"test.u\"(%0) : (!quant.uniform<i16:f32, 2.0>) -> ()\n" :want
-    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!quant.uniform<i16:f32, 2.0>' vs '!quant.uniform<i16:f32, 1.0>'"] [:note 1 1 "prior use here"]]}
+    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!quant.uniform<i16:f32, 2.000000e+00>' vs '!quant.uniform<i16:f32, 1.000000e+00>'"] [:note 1 1 "prior use here"]]}
    {:name "tier2-type-xegpu" :opts U
     :text "%0 = \"test.d\"() : () -> !xegpu.tensor_desc<8x16xf32>\n\"test.u\"(%0) : (!xegpu.tensor_desc<8x16xf32, #xegpu.block_tdesc_attr<array_length = 1>>) -> ()\n" :want []}
    {:name "tier2-type-xegpu-control" :opts U
     :text "%0 = \"test.d\"() : () -> !xegpu.tensor_desc<8x16xf32>\n\"test.u\"(%0) : (!xegpu.tensor_desc<8x16xf32, #xegpu.block_tdesc_attr<array_length = 2>>) -> ()\n" :want
-    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!xegpu.tensor_desc<8x16xf32, #xegpu.block_tdesc_attr<array_length = 2>>' vs '!xegpu.tensor_desc<8x16xf32>'"] [:note 1 1 "prior use here"]]}
+    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!xegpu.tensor_desc<8x16xf32, #xegpu.block_tdesc_attr<array_length = 2 : i64>>' vs '!xegpu.tensor_desc<8x16xf32>'"] [:note 1 1 "prior use here"]]}
+   ;; queue 633 M7: the messages print the types as MLIR holds them (SPIRVDialect::printType, printFloatValue); SPIR-V's types
+   ;; unique by their parameters, an unregistered dialect's opaque type by its body as written (OpaqueType)
+   {:name "tier2-type-spirv-spelling" :opts U
+    :text "%0 = \"test.d\"() : () -> !spirv.ptr<!spirv.rtarray<f32,stride=4>,StorageBuffer>\n\"test.u\"(%0) : (!spirv.ptr<!spirv.rtarray<f32, stride = 4>, StorageBuffer>) -> ()\n" :want []}
+   {:name "tier2-type-spirv-struct-control" :opts U
+    :text "%0 = \"test.d\"() : () -> !spirv.ptr<!spirv.struct<(f32 [0], vector<4 x f32> [16]), Block>, StorageBuffer>\n\"test.u\"(%0) : (!spirv.ptr<!spirv.struct<(f32[0],vector<4xf32>[4]),Block>,StorageBuffer>) -> ()\n" :want
+    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!spirv.ptr<!spirv.struct<(f32 [0], vector<4xf32> [4]), Block>, StorageBuffer>' vs '!spirv.ptr<!spirv.struct<(f32 [0], vector<4xf32> [16]), Block>, StorageBuffer>'"] [:note 1 1 "prior use here"]]}
+   {:name "tier2-type-unregistered-spelling" :opts U
+    :text "%0 = \"test.d\"() : () -> !foo.bar<1 x i32>\n\"test.u\"(%0) : (!foo.bar<1xi32>) -> ()\n" :want
+    [[:error 2 10 "use of value '%0' expects different type than prior uses: '!foo.bar<1xi32>' vs '!foo.bar<1 x i32>'"] [:note 1 1 "prior use here"]]}
    ;; test_irdl_to_cpp registered, its ops mlir-irdl-to-cpp's (IRDLToCpp.cpp's region constraints)
    {:name "tier2-irdl-to-cpp" :text "%0 = \"test_irdl_to_cpp.bar\"() : () -> i32\n" :want []}
    {:name "tier2-irdl-to-cpp-region" :opts U
@@ -304,7 +316,133 @@
    ;; does; its verifier rejects it
    {:name "tier2-smt-eq" :text "func.func @f(%a: !smt.bool) {\n  %0 = smt.eq %a, %a : !smt.bool\n  %1 = smt.distinct %a, %a, %a : !smt.bool\n  return\n}\n" :want []}
    {:name "tier2-smt-eq-control" :text "func.func @f() {\n  smt.eq : !smt.bool\n  return\n}\n"
-    :want [[:error 2 3 "'smt.eq' op 'inputs' must have at least size 2, but got 0" :after-refusal]]}
+    :want [[:error 2 3 "'smt.eq' op 'inputs' must have at least size 2, but got 0"]]}
+   ;; queue 633 M7: the C++ verifiers tier 2 lacked: SMT's SolverOp and CheckOp verifyRegions, the transform SMT extension's
+   ;; ConstrainParamsOp::verify, PossibleTopLevelTransformOpTrait (the test extension's C++ op and transform.sequence)
+   {:name "m7-smt-solver-args" :opts U
+    :text "smt.solver() : () -> () {\n^bb0(%arg0: i32):\n}\n"
+    :want [[:error 1 1 "'smt.solver' op block argument types must match the types of the 'inputs'"]]}
+   {:name "m7-smt-solver-yield" :opts U
+    :text "smt.solver() : () -> () {\n  %1 = \"test.d\"() : () -> i32\n  smt.yield %1 : i32\n}\n"
+    :want [[:error 1 1 "'smt.solver' op types of yielded values must match return values"]]}
+   {:name "m7-smt-solver-valid" :opts U
+    :text "%c = \"test.d\"() : () -> i32\n%0 = smt.solver(%c) : (i32) -> i32 {\n^bb0(%a: i32):\n  smt.yield %a : i32\n}\n"
+    :want []}
+   {:name "m7-smt-check-unsat" :opts U
+    :text "%0 = smt.check sat {\n  %1 = \"test.d\"() : () -> i32\n  smt.yield %1 : i32\n} unknown {\n  %1 = \"test.d\"() : () -> i32\n  smt.yield %1 : i32\n} unsat { } -> i32\n"
+    :want [[:error 1 6 "'smt.check' op types of yielded values in 'unsat' region must match return values"]]}
+   {:name "m7-smt-check-valid" :opts U
+    :text "%0 = smt.check sat {\n  %1 = \"test.d\"() : () -> i32\n  smt.yield %1 : i32\n} unknown {\n  %1 = \"test.d\"() : () -> i32\n  smt.yield %1 : i32\n} unsat {\n  %1 = \"test.d\"() : () -> i32\n  smt.yield %1 : i32\n} -> i32\n"
+    :want []}
+   {:name "m7-constrain-params-terminator" :opts U
+    :text "%p = \"test.d\"() : () -> !transform.param<i64>\ntransform.smt.constrain_params(%p) : (!transform.param<i64>) -> () {\n^bb0(%v: !smt.int):\n  transform.yield\n}\n"
+    :want [[:error 2 1 "'transform.smt.constrain_params' op expected 'smt.yield' as terminator"]]}
+   {:name "m7-constrain-params-bv" :opts U
+    :text "%p = \"test.d\"() : () -> !transform.param<i64>\n%r = transform.smt.constrain_params(%p) : (!transform.param<i64>) -> (!transform.param<i64>) {\n^bb0(%v: !smt.bv<8>):\n  smt.yield %v : !smt.bv<8>\n}\n"
+    :want [[:error 2 6 "'transform.smt.constrain_params' op the type of block arg #0 is '!smt.bv<8>' though the corresponding operand type ('!transform.param<i64>') is not wrapping an integer type of the same bitwidth"]]}
+   {:name "m7-constrain-params-yield" :opts U
+    :text "%p = \"test.d\"() : () -> !transform.param<i1>\n%r = transform.smt.constrain_params(%p) : (!transform.param<i1>) -> (!transform.param<i64>) {\n^bb0(%v: !smt.bool):\n  smt.yield %v : !smt.bool\n}\n"
+    :want [[:error 4 3 "'smt.yield' op the type of terminator operand #0 is !smt.bool though the corresponding result type ('!transform.param<i64>') is not wrapping i1"]]}
+   {:name "m7-constrain-params-valid" :opts U
+    :text "%p = \"test.d\"() : () -> !transform.param<i64>\n%r = transform.smt.constrain_params(%p) : (!transform.param<i64>) -> (!transform.param<i64>) {\n^bb0(%v: !smt.int):\n  smt.yield %v : !smt.int\n}\n"
+    :want []}
+   {:name "m7-top-level-no-region"
+    :text "\"transform.test_transform_unrestricted_op_no_interface\"() : () -> ()\n"
+    :want [[:error 1 1 "'transform.test_transform_unrestricted_op_no_interface' op expects at least one region"]]}
+   {:name "m7-top-level-two-blocks" :opts U
+    :text "\"transform.test_transform_unrestricted_op_no_interface\"() ({\n^bb0(%arg0: !transform.any_op):\n  \"test.potential_terminator\"() : () -> ()\n^bb1:\n  \"test.potential_terminator\"() : () -> ()\n}) : () -> ()\n"
+    :want [[:error 1 1 "'transform.test_transform_unrestricted_op_no_interface' op expects a single-block region"]]}
+   {:name "m7-top-level-valid" :opts U
+    :text "\"transform.test_transform_unrestricted_op_no_interface\"() ({\n^bb0(%arg0: !transform.any_op):\n  \"test.potential_terminator\"() : () -> ()\n}) : () -> ()\n"
+    :want []}
+   {:name "m7-top-level-sequence-no-arg"
+    :text "transform.sequence failures(propagate) {\n}\n"
+    :want [[:error 1 1 "'transform.sequence' op expects the entry block to have at least one argument"]]}
+   {:name "m7-top-level-sequence-nested"
+    :text "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op):\n  transform.sequence failures(propagate) {\n  ^bb1(%arg1: !transform.any_op):\n  }\n}\n"
+    :want [[:error 3 3 "'transform.sequence' op expects operands to be provided for a nested op"] [:note 1 1 "nested in another possible top-level op"]]}
+   {:name "m7-top-level-sequence-trailing"
+    :text "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op, %arg1: i64):\n}\n"
+    :want [[:error 1 1 "'transform.sequence' op expects trailing entry block arguments to be of type implementing TransformHandleTypeInterface, TransformValueHandleTypeInterface or TransformParamTypeInterface"] [:note 1 1 "argument #1 does not"]]}
+   {:name "m7-top-level-sequence-valid"
+    :text "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op, %arg1: !transform.param<i64>, %arg2: !transform.any_value):\n}\n"
+    :want []}
+   ;; queue 633 M7: the ptr dialect's memory accesses (ops/verify_ptr.ae, PtrDialect.cpp:147-195, :319-330): a non-atomic
+   ;; access with a syncscope (what bytecode below version 5 makes of an atomic one: Target/LLVMIR/ptr.mlir#0), an unsupported
+   ;; ordering, an alignment, a type LLVM cannot load from its memory space; #ptr.generic_space takes any type
+   {:name "m7-ptr-load-syncscope"
+    :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = \"ptr.load\"(%p) <{syncscope = \"workgroup\"}> : (!ptr.ptr<#llvm.address_space<0>>) -> i32\n  return\n}\n"
+    :want [[:error 2 8 "'ptr.load' op expected syncscope to be null for non-atomic access"]]}
+   {:name "m7-ptr-load-syncscope-control"
+    :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p atomic syncscope(\"workgroup\") monotonic alignment = 4 : !ptr.ptr<#llvm.address_space<0>> -> i32\n  return\n}\n"
+    :want []}
+   {:name "m7-ptr-store-syncscope"
+    :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  \"ptr.store\"(%v, %p) <{syncscope = \"workgroup\"}> : (i32, !ptr.ptr<#llvm.address_space<0>>) -> ()\n  return\n}\n"
+    :want [[:error 2 3 "'ptr.store' op expected syncscope to be null for non-atomic access"]]}
+   {:name "m7-ptr-store-acquire"
+    :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  ptr.store %v, %p atomic acquire alignment = 4 : i32, !ptr.ptr<#llvm.address_space<0>>\n  return\n}\n"
+    :want [[:error 2 3 "'ptr.store' op unsupported ordering 'acquire'"]]}
+   {:name "m7-ptr-load-release"
+    :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p atomic release alignment = 4 : !ptr.ptr<#llvm.address_space<0>> -> i32\n  return\n}\n"
+    :want [[:error 2 8 "'ptr.load' op unsupported ordering 'release'"]]}
+   {:name "m7-ptr-load-no-alignment"
+    :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p atomic monotonic : !ptr.ptr<#llvm.address_space<0>> -> i32\n  return\n}\n"
+    :want [[:error 2 8 "'ptr.load' op expected alignment for atomic access"]]}
+   {:name "m7-ptr-load-alignment"
+    :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p alignment = 3 : !ptr.ptr<#llvm.address_space<0>> -> i32\n  return\n}\n"
+    :want [[:error 2 8 "alignment must be a power of 2"]]}
+   {:name "m7-ptr-load-atomic-type"
+    :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p atomic monotonic alignment = 4 : !ptr.ptr<#llvm.address_space<0>> -> i7\n  return\n}\n"
+    :want [[:error 2 8 "unsupported type i7 for atomic access"]]}
+   {:name "m7-ptr-load-type"
+    :text "func.func @f(%p: !ptr.ptr<#llvm.address_space<0>>, %v: i32) {\n  %0 = ptr.load %p : !ptr.ptr<#llvm.address_space<0>> -> tensor<2xi32>\n  return\n}\n"
+    :want [[:error 2 8 "type must be LLVM type with size, but got tensor<2xi32>"]]}
+   {:name "m7-ptr-load-type-generic-space"
+    :text "func.func @f(%p: !ptr.ptr<#ptr.generic_space>) {\n  %0 = ptr.load %p : !ptr.ptr<#ptr.generic_space> -> tensor<2xi32>\n  return\n}\n"
+    :want []}
+   ;; M7: EmitC's FuncOp, ReturnOp, GlobalOp and FieldOp::verify (EmitC.cpp:826-862, :1423-1460, :1713-1726), errors and controls
+   {:name "m7-emitc-return-count"
+    :text "emitc.func @resulterror() -> i32 {\n^bb42:\n  emitc.return\n}\n"
+    :want [[:error 3 3 "'emitc.return' op has 0 operands, but enclosing function (@resulterror) returns 1"]]}
+   {:name "m7-emitc-return-type"
+    :text "emitc.func @f(%a: i32) -> f32 {\n  emitc.return %a : i32\n}\n"
+    :want [[:error 2 3 "type of the return operand ('i32') doesn't match function result type ('f32') in function @f"]]}
+   {:name "m7-emitc-return-control"
+    :text "emitc.func @f(%a: i32) -> i32 {\n  emitc.return %a : i32\n}\n"
+    :want []}
+   {:name "m7-emitc-func-lvalue"
+    :text "emitc.func @argument_type_lvalue(%arg : !emitc.lvalue<i32>) {\n  emitc.return\n}\n"
+    :want [[:error 1 1 "'emitc.func' op cannot have lvalue type as argument"]]}
+   {:name "m7-emitc-func-array-result"
+    :text "emitc.func @f() -> !emitc.array<2xi32>\n"
+    :want [[:error 1 1 "'emitc.func' op cannot return array type"]]}
+   {:name "m7-emitc-func-control"
+    :text "emitc.func @f(%arg : !emitc.ptr<i32>) {\n  emitc.return\n}\n"
+    :want []}
+   {:name "m7-emitc-global-specifiers"
+    :text "emitc.global extern static @uninit : i32\n"
+    :want [[:error 1 1 "'emitc.global' op cannot have both static and extern specifiers"]]}
+   {:name "m7-emitc-global-init-type"
+    :text "\"emitc.global\"() <{sym_name = \"g\", type = i32, initial_value = 5 : i16}> : () -> ()\n"
+    :want [[:error 1 1 "'emitc.global' op initial value expected to be of type 'i32', but was of type 'i16'"]]}
+   {:name "m7-emitc-global-control"
+    :text "emitc.global static @g : !emitc.array<2xi32> = dense<[1, 2]>\n"
+    :want []}
+   ;; M7-fix: an AMX tile written as a vector, as Integration/Dialect/Vector/CPU/X86/AMX's tests do: the pin's AnyAMXTile
+   ;; (X86.td:746, a ShapedContainerType over isa<AMXTileType>) rejects it with ODS's message (divergences-diag.edn's
+   ;; :pin-rejects); the control, the same op on !x86.amx.tile, verifies
+   {:name "m7-amx-tile-as-vector"
+    :text "func.func @f(%m: memref<2x4xbf16>, %i: index) {\n  %1 = x86.amx.tile_load %m[%i, %i] : memref<2x4xbf16> into vector<2x4xbf16>\n  return\n}\n"
+    :want [[:error 2 8 "'x86.amx.tile_load' op result #0 must be tile of 32-bit float or 16-bit float or bfloat16 type or 32-bit signless integer or 8-bit signless integer or f8E4M3FN type or f8E5M2 type values, but got 'vector<2x4xbf16>'"]]}
+   {:name "m7-amx-tile-control"
+    :text "func.func @f(%m: memref<2x4xbf16>, %i: index) {\n  %1 = x86.amx.tile_load %m[%i, %i] : memref<2x4xbf16> into !x86.amx.tile<2x4xbf16>\n  return\n}\n"
+    :want []}
+   {:name "m7-emitc-field-parent"
+    :text "emitc.field @testField : !emitc.array<1xf32>\n"
+    :want [[:error 1 1 "'emitc.field' op field must be nested within an emitc.class operation"]]}
+   {:name "m7-emitc-field-control"
+    :text "emitc.class @C {\n  emitc.field @testField : !emitc.array<1xf32>\n}\n"
+    :want []}
    ;; a value over an opaque dialect type kept by setInherentAttr (K's storage test cannot tell its class): SPIR-V's kernel
    {:name "tier2-storage-opaque" :text "spirv.ARM.Graph @avgpool2d_int(%arg0: !spirv.arm.tensor<1x3x65537x1xi8>) -> (!spirv.arm.tensor<1x2x32768x1xi8>) {\n  %4 = spirv.Constant dense<125> : !spirv.arm.tensor<1xi8>\n  %5 = spirv.Constant dense<-90> : !spirv.arm.tensor<1xi8>\n  %6 = spirv.Tosa.AvgPool2D kernel = [3, 3], stride = [1, 2], pad = [0, 1, 0, 0], acc_type = <INT32>, %arg0, %4, %5 : !spirv.arm.tensor<1x3x65537x1xi8>, !spirv.arm.tensor<1xi8>, !spirv.arm.tensor<1xi8> -> !spirv.arm.tensor<1x2x32768x1xi8>\n  spirv.ARM.GraphOutputs %6 : !spirv.arm.tensor<1x2x32768x1xi8>\n}\n" :want []}])
 
@@ -366,6 +504,20 @@
        (cond-> []
          (not= got want) (conj (str "got  " (pr-str got)) (str "want " (pr-str want)))
          (not= got2 want2) (conj (str "got2  " (pr-str got2)) (str "want2 " (pr-str want2)))))]
+    ;; M7: the round trip's canonical print of a section expecting errors is generic when the verifier rejects it (MLIR's
+    ;; printers assume verified IR: verifyOpAndAdjustFlags); the controls: the same section not expecting errors keeps its
+    ;; custom print (the hook is the expecting sections'), and a section the verifier takes keeps it while expecting errors
+    ["verify canonical-expects"
+     (let [cp @(ns-resolve 'arbace.repr.mlir 'canonical-print)
+           f (fn [text expects] (let [r (m/read-section text)] (cp (:forms r) (or (:ops (:layer r)) "") expects)))
+           generic? (fn [^String t] (.contains t "\"transform.sequence\""))
+           bad "transform.sequence failures(propagate) {\n}\n"
+           good "transform.sequence failures(propagate) {\n^bb0(%arg0: !transform.any_op):\n}\n"]
+       (cond-> []
+         (not (generic? (f bad true))) (conj (str "rejected, expecting errors: not generic: " (pr-str (f bad true))))
+         (generic? (f bad false)) (conj (str "control, not expecting errors: generic: " (pr-str (f bad false))))
+         (generic? (f good true)) (conj (str "control, verified: generic: " (pr-str (f good true))))
+         (not= :pass (first (m/check-section bad true 1))) (conj (str "check-section: " (pr-str (m/check-section bad true 1))))))]
     ["verify control-swap" (if (= (run-case (nth cases 6)) (:want (nth cases 11))) ["passed"] [])]
     ["verify control-shadow"
      (let [c (first (filter #(= "name-shadowing" (:name %)) cases))

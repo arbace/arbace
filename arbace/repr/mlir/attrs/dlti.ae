@@ -29,6 +29,44 @@
             (a/emit-error! p "invalid kind of attribute specified" loc))
           e)))))
 
+
+;; D-verify (queue 633): the attributes' verify, run by parseAngleBracketedEntries' getChecked at the name's location
+;; (DLTI.cpp:102): verifyEntries (:134-156) for MapAttr (:251-254), DataLayoutSpecAttr (:260-264) and TargetDeviceSpecAttr
+;; (:451-455, no type key), TargetSystemSpecAttr::verify (:473-501). An entry written through an alias is not looked
+;; into (its key unknown here): it takes no part in the checks.
+(defn- entry-of [e] (when (and (seq? e) (= 'dialect-attr (first e)) (= "dl_entry" (nth e 2))) (nth e 3)))
+
+(defn- verify-entries
+  ;; :134-156: verifyEntries
+  [es allow-types]
+  (loop [es es seen #{}]
+    (when-let [e (first es)]
+      (if-let [{:keys [key]} (entry-of e)]
+        (cond (and (not allow-types) (not (string? key))) "type as DLTI key is not allowed"
+              (= "" key) "empty string as DLTI key is not allowed"
+              (contains? seen key) (str "repeated DLTI key: " (key-text key))
+              :else (recur (rest es) (conj seen key)))
+        (recur (rest es) seen)))))
+
+(defn- verify-system-spec
+  ;; :473-501: TargetSystemSpecAttr::verify
+  [es]
+  (loop [es es ids #{}]
+    (when-let [e (first es)]
+      (if-let [{:keys [key value]} (entry-of e)]
+        (cond (not (string? key)) "non-string key of DLTI system spec"
+              (and (seq? value) (= 'dialect-attr (first value)) (= "dlti" (second value)) (= "target_device_spec" (nth value 2)))
+              (or (verify-entries (:entries (nth value 3)) false)
+                  (if (contains? ids key)
+                    (str "repeated device ID in dlti.target_system_spec: " (pr/quoted key))
+                    (recur (rest es) (conj ids key))))
+              (and (seq? value) (= 'attr-alias (first value))) (recur (rest es) (conj ids key))
+              :else (str "value associated with key " (pr/quoted key) " is not a DLTI device spec"))
+        (recur (rest es) ids)))))
+
+(def ^:private entries-verify
+  {"map" #(verify-entries % true) "dl_spec" #(verify-entries % true)
+   "target_device_spec" #(verify-entries % false) "target_system_spec" verify-system-spec})
 (defn- entries-def
   "parseAngleBracketedEntries<Attr> and printAngleBracketedEntries for the mnemonic `mn`."
   [mn try-type allow-empty]
@@ -42,6 +80,8 @@
                              (a/parse-punct p :greater)
                              xs)))]
               (when (and (empty? es) (not allow-empty)) (a/emit-error! p "no DLTI entries provided" loc))
+              (when a/*verify-defs*
+                (when-let [msg ((entries-verify mn) es)] (a/emit-error! p msg loc)))
               (list 'dialect-attr "dlti" mn {:entries es})))
    :print (fn [form]
             (str "<" (str/join ", " (for [e (:entries (nth form 3))]

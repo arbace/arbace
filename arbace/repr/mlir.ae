@@ -16,6 +16,7 @@
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.format :as fmt]
             [arbace.repr.mlir.dialects]
+            [arbace.repr.mlir.tools :as tools]
             [arbace.mlir.corpus.split :as split]
             [arbace.string :as str])
   (:import [java.util.concurrent Executors Callable Future TimeUnit]))
@@ -178,6 +179,19 @@
         (first (filter #(= :error (:severity %)) (:diags r)))))
     (catch Exception _ nil)))
 
+(defn- count-ops ^long [op] (inc (reduce + 0 (for [r (asm/op-regions op) blk (rest r) o (drop 3 blk)] (count-ops o)))))
+
+(defn- canonical-print
+  "The section's canonical print (asm/canonical-text). For a section that expects errors, MLIR's printers assume verified IR
+  (AsmPrinter's verifyOpAndAdjustFlags prints an op that fails verification generic): when track M's verifier
+  (arbace.mlir.verify/first-failure) rejects its forms, the whole section is printed generic (queue 633 M7, the round trip's
+  canonical stage of a section expecting errors, as verifier-rejection is its :full stage's; doc/mlir/VERIFY.md, 633-M27)."
+  ^String [forms flags expects]
+  (if (and expects
+           (try ((requiring-resolve 'arbace.mlir.verify/first-failure) forms) (catch Exception _ nil)))
+    (asm/canonical-text forms (apply str (repeat (reduce + 0 (map count-ops (filter #(and (seq? %) (= 'op (first %))) forms))) \g)))
+    (asm/canonical-text forms flags)))
+
 (defn check-section
   "A section's round trip at the read level: [RESULT REASON stats] with RESULT :pass, :custom (an operation in a custom
   form: the reason names it, its dialect and its line in the section), :error (the reader rejects it: its message, and
@@ -212,7 +226,7 @@
           (not= canon (p/section-text (:forms r2))) [:fail "generic: the generic print's print differs"]
           (not= {:items []} (:layer r2)) [:fail "generic: the generic print's layer is not empty"]
           :else
-          (let [ctext (asm/canonical-text forms (or (:ops layer) ""))
+          (let [ctext (canonical-print forms (or (:ops layer) "") expects)
                 r3 (if (= ctext canon) r2 (read-section ctext))]
             ;; a section that expects errors holds IR the verifier rejects, which MLIR's printers may print lossily
             (cond
@@ -318,10 +332,11 @@
                     expects (or (= ex "y") (expects-errors? txt s))
                     base (line-of txt a)
                     t (System/nanoTime)
-                    r (try (case level
+                    r (try (tools/call-with-file-tool txt   ;; the registry of the tool its RUN line names (queue 633, L13)
+                            #(case level
                              "roundtrip" (check-section s expects base)
                              "lex" (lex-section s expects)
-                             "census" (let [c (census-section s)] [:pass "" c]))
+                             "census" (let [c (census-section s)] [:pass "" c])))
                            (catch Throwable e [:fail (str "internal: " (.getMessage e))]))]
                 (str id "\t" (name (r 0)) "\t" (tsv-esc (r 1)) "\t" (pr-str (nth r 2 nil)) "\t" (quot (- (System/nanoTime) t) 1000000))))
         futs (mapv (fn [line] (.submit pool ^Callable (fn [] (job line)))) lines)

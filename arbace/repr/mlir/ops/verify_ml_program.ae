@@ -1,0 +1,81 @@
+(ns arbace.repr.mlir.ops.verify-ml-program
+  "The MLProgram dialect's verifiers (queue 633, track D-verify; doc/mlir/VERIFY.md, \"D-verify: tier 2's C++
+  verifiers\"): hand ports at llvmorg-23.1.5 of mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp's GlobalOp::verify (:170-174),
+  the global ops' getGlobalOp and verifySymbolUses (GlobalLoadOp :180-204, GlobalLoadConstOp :210-231, GlobalLoadGraphOp
+  :237-255, GlobalStoreOp :261-290, GlobalStoreGraphOp :296-319), OutputOp::verify (:347-366) and ReturnOp::verify
+  (:372-391), line by line, in the C++'s order and with its messages. A check that needs the IR around the op (the
+  enclosing function, the symbol tables) is skipped without the section's forms, and a nested symbol reference is not
+  looked up. Loading it registers the ports (verify-util/port!). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/MLProgram/IR/MLProgramOps.cpp: ")
+
+(defn- symbol-table? [o] (asm/op-has-trait? (asm/op-name o) "::mlir::OpTrait::SymbolTable"))
+
+(defn- lookup-nearest-global
+  "SymbolTable::lookupNearestSymbolFrom<GlobalOp>(from, @name): the symbol in the nearest symbol table at or above `from`
+  (the section's top-level ops at the top), when it is an ml_program.global; ::unknown for a nested reference."
+  [from sym]
+  (if-not (and (seq? sym) (= 'sym (first sym)) (= 2 (count sym)))
+    ::unknown
+    (let [ops (if (symbol-table? from) (for [r (asm/op-regions from) blk (rest r) o (drop 3 blk)] o) (vu/symbol-table-ops from))
+          o (some #(when (= (second sym) (c/get-attr % "sym_name")) %) ops)]
+      (when (and o (= "ml_program.global" (asm/op-name o))) o))))
+
+(defn- global-op
+  ;; getGlobalOp: from the parent op (`walk?`: and each ancestor in turn, GlobalLoadOp's and GlobalStoreOp's)
+  [op walk?]
+  (let [g (c/get-attr op "global")]
+    (if walk?
+      (reduce (fn [_ p] (let [r (lookup-nearest-global p g)] (if r (reduced r) nil))) nil (vu/ancestors-of op))
+      (when-let [p (vu/parent-op op)] (lookup-nearest-global p g)))))
+
+(defn- verify-global
+  ;; :170-174: GlobalOp::verify
+  [op]
+  (when (and (nil? (c/get-attr op "is_mutable")) (nil? (c/get-attr op "value")))
+    (c/op-error op "immutable global must have an initial value")))
+
+(defn- symbol-uses
+  ;; the global ops' verifySymbolUses: `kind` :load, :load-const or :store
+  [kind walk? op]
+  (when (vu/known?)
+    (let [r (global-op op walk?) g (c/attribute-text (c/get-attr op "global"))
+          own (if (= kind :store) (second (first (get (vu/operand-groups op) "value"))) (first (asm/op-result-types op)))]
+      (cond
+        (= ::unknown r) nil
+        (nil? r) (c/op-error op (str "undefined global: " g))
+        (and (= kind :load-const) (some? (c/get-attr r "is_mutable"))) (c/op-error op (str "cannot load as const from mutable global " g))
+        (and (= kind :store) (nil? (c/get-attr r "is_mutable"))) (c/op-error op (str "cannot store to an immutable global " g))
+        (not= (c/get-attr r "type") own)
+        (c/op-error op (if (= kind :store)
+                         (str "cannot store to a global typed " (vu/quoted (c/get-attr r "type")) " from " (vu/quoted own))
+                         (str "cannot load from global typed " (vu/quoted (c/get-attr r "type")) " as " (vu/quoted own))))))))
+
+(defn- verify-terminator
+  ;; :347-366 OutputOp::verify, :372-391 ReturnOp::verify (`verb` "outputs" / "returns", `what` "output" / "return")
+  [verb what op]
+  (when-let [f (vu/parent-op op)]
+    (let [results (vec (c/fn-results (c/get-attr f "function_type"))) ts (vec (asm/op-operand-types op))
+          fname (c/get-attr f "sym_name")]
+      (if (not= (count ts) (count results))
+        (c/op-error op (str "has " (count ts) " operands, but enclosing function (@" fname ") " verb " " (count results)))
+        (some (fn [i] (when (not= (nth ts i) (nth results i))
+                        (str "type of " what " operand " i " (" (c/type-text (nth ts i)) ") doesn't match function result type ("
+                             (c/type-text (nth results i)) ") in function @" fname)))
+              (range (count results)))))))
+
+(defn- reg [nm k f lines] (vu/port! nm {k f :cpp [(str cpp lines)] :by "D-verify"}))
+
+(reg "ml_program.global" :verify verify-global "GlobalOp::verify (:170-174)")
+(reg "ml_program.global_load" :verify-symbol-uses (partial symbol-uses :load true) "GlobalLoadOp::getGlobalOp, verifySymbolUses (:180-204)")
+(reg "ml_program.global_load_const" :verify-symbol-uses (partial symbol-uses :load-const false) "GlobalLoadConstOp::getGlobalOp, verifySymbolUses (:210-231)")
+(reg "ml_program.global_load_graph" :verify-symbol-uses (partial symbol-uses :load false) "GlobalLoadGraphOp::getGlobalOp, verifySymbolUses (:237-255)")
+(reg "ml_program.global_store" :verify-symbol-uses (partial symbol-uses :store true) "GlobalStoreOp::getGlobalOp, verifySymbolUses (:261-290)")
+(reg "ml_program.global_store_graph" :verify-symbol-uses (partial symbol-uses :store false) "GlobalStoreGraphOp::getGlobalOp, verifySymbolUses (:296-319)")
+(reg "ml_program.output" :verify (partial verify-terminator "outputs" "output") "OutputOp::verify (:347-366)")
+(reg "ml_program.return" :verify (partial verify-terminator "returns" "return") "ReturnOp::verify (:372-391)")

@@ -1,0 +1,168 @@
+(ns arbace.repr.mlir.ops.verify-dlti
+  "The DLTI dialect's op-side verifiers (queue 633, track D-verify; doc/mlir/VERIFY.md, \"D-verify: tier 2's C++
+  verifiers\"): hand ports at llvmorg-23.1.5 of mlir/lib/Dialect/DLTI/DLTI.cpp's DLTIDialect::verifyOperationAttribute
+  (:650-681, on E1g's registry) and TargetDataLayoutInterface::verifyEntry (:614-638), with
+  mlir/lib/Interfaces/DataLayoutInterfaces.cpp's verifyDataLayoutOp (:441-461: DataLayoutOpInterface's verifyTrait, and the
+  module's through the attribute's verifier), collectParentLayouts (:380-408), getCombinedDataLayout (:412-439) and
+  verifyDataLayoutSpec (:795-882), with DLTI.cpp's DataLayoutSpecAttr::combineWith (:353-378) and combineOneSpec
+  (:294-351; an identifier's entries combine by DataLayoutDialectInterface::defaultCombine,
+  DataLayoutInterfaces.td:736-741: equal or nothing). The attributes' own verify (getChecked) is
+  arbace.repr.mlir.attrs.dlti's. Not answered here, so skipped, never guessed: two specs' entries of the same type kind
+  (DataLayoutTypeInterface::areCompatible), a dialect type's verifyEntries, an identifier of a dialect other than dlti
+  (its DataLayoutDialectInterface), and ancestors that implement DataLayoutOpInterface other than builtin.module,
+  gpu.module and test.op_with_data_layout. Loading it registers the ports (verify-util/port!). Apache-2.0 WITH
+  LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private dl-ops "The ops with a data layout spec (ModuleOp, DataLayoutOpInterface with HasDefaultDLTIDataLayout)."
+  #{"builtin.module" "gpu.module" "test.op_with_data_layout"})
+
+(defn- spec-attr? [x] (and (seq? x) (= 'dialect-attr (first x)) (= "dlti" (second x)) (= "dl_spec" (nth x 2))))
+(defn- spec-of "getDataLayoutSpec: the op's dlti.dl_spec when it is a #dlti.dl_spec." [op]
+  (let [s (c/get-attr op "dlti.dl_spec")] (when (spec-attr? s) s)))
+(defn- entries [spec] (keep #(when (and (seq? %) (= 'dialect-attr (first %)) (= "dl_entry" (nth % 2))) (nth % 3)) (:entries (nth spec 3))))
+(defn- aliased? "An entry the spec writes through an alias (its key unknown here)." [spec]
+  (some #(not (and (seq? %) (= 'dialect-attr (first %)))) (:entries (nth spec 3))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; verifyDataLayoutSpec
+
+(def ^:private dlti-keys
+  ;; DLTIDialect's kDataLayout*Key names that verifyEntry accepts (DLTI.cpp:625-635, DLTIBase.td)
+  #{"dlti.default_memory_space" "dlti.alloca_memory_space" "dlti.program_memory_space" "dlti.global_memory_space"
+    "dlti.stack_alignment" "dlti.function_pointer_alignment" "dlti.legal_int_widths" "dlti.mangling_mode"})
+
+(defn- verify-dlti-entry
+  ;; DLTI.cpp:614-638: TargetDataLayoutInterface::verifyEntry
+  [^String k v]
+  (cond (= "dlti.endianness" k)
+        (when-not (#{"big" "little"} v) "'dlti.endianness' data layout entry is expected to be either 'big' or 'little'")
+        (dlti-keys k) nil
+        :else (str "unknown data layout entry name: " k)))
+
+(defn- type-bucket "The type's TypeID, as a key (bucketEntriesByType)." [t]
+  (cond (and (symbol? t) (re-matches #"[su]?i[0-9]+" (name t))) :integer
+        (symbol? t) t
+        (and (seq? t) (= 'dialect-type (first t))) [(nth t 1) (nth t 2)]
+        (seq? t) (first t)
+        :else t))
+
+(defn- int-or-float? [t] (and (symbol? t) (some? (c/int-or-float-bit-width t))))
+
+(def ^:private layout-types
+  ;; the dialect types that implement DataLayoutTypeInterface (LLVMTypes.td, PtrDialect.td, TestTypeDefs.td)
+  #{["llvm" "array"] ["llvm" "byte"] ["llvm" "struct"] ["llvm" "ptr"] ["ptr" "ptr"] ["test" "test_type_with_layout"]})
+
+(defn- dense-i64-values "A DenseIntElementsAttr of i64's values, nil for another attribute." [v]
+  (when (and (seq? v) (= 'dense (first v)))
+    (let [t (last v)]
+      (when (and (seq? t) (#{'tensor 'vector} (first t)) (= 'i64 (nth t 2)))
+        (let [x (second v) n (reduce * 1 (map long (second t)))]
+          (cond (sequential? x) (mapv long x) (nil? x) [] :else (vec (repeat n (long x)))))))))
+
+(defn- verify-data-layout-spec
+  ;; DataLayoutInterfaces.cpp:795-882: verifyDataLayoutSpec (emitError(loc): the message alone)
+  [spec]
+  (let [es (entries spec)
+        types (reduce (fn [m e] (let [k (:key e)] (if (string? k) m (update m (type-bucket k) (fnil conj []) e)))) {} es)
+        order (distinct (keep #(when-not (string? (:key %)) (type-bucket (:key %))) es))
+        ;; ids: a MapVector by key, the last entry of a key kept
+        ids (reduce (fn [m e] (if (string? (:key e)) (assoc m (:key e) e) m)) {} es)]
+    (or (some (fn [b]
+                (let [group (get types b) t (:key (first group))]
+                  (cond
+                    (= 'index t)
+                    (when-not (and (seq? (:value (first group))) (= 'int (first (:value (first group)))))
+                      "expected integer attribute in the data layout entry for 'index'")
+                    (int-or-float? t)
+                    (some (fn [e]
+                            (let [xs (dense-i64-values (:value e))
+                                  et (c/attribute-text (list 'dialect-attr "dlti" "dl_entry" e))]
+                              (cond (nil? xs) (str "expected a dense i64 elements attribute in the data layout entry " et)
+                                    (not (<= 1 (count xs) 2)) (str "expected 1 or 2 elements in the data layout entry " et)
+                                    (neg? (Long/compareUnsigned (long (peek xs)) (long (first xs))))
+                                    (str "preferred alignment is expected to be greater than or equal to the abi alignment in data layout entry " et))))
+                          group)
+                    (and (seq? t) (= 'opaque-type (first t))) nil ; a type of a dialect held opaque: its DataLayoutTypeInterface unknown, skipped
+                    (not (and (seq? t) (= 'dialect-type (first t)))) "unexpected data layout for a built-in type"
+                    (not (or (= "llvm" (nth t 1)) (layout-types [(nth t 1) (nth t 2)])))
+                    "data layout specified for a type that does not support it")))
+              order)
+        (some (fn [k] (let [d (subs k 0 (max 0 (.indexOf ^String k ".")))]
+                        (when (= "dlti" d) (verify-dlti-entry k (:value (get ids k))))))
+              (distinct (keep #(when (string? (:key %)) (:key %)) es))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the combination with the enclosing ops' layouts
+
+(defn- parent-layouts
+  ;; :380-408: collectParentLayouts: [[op spec-or-nil] ...] from the innermost (a top-level module without a spec skipped)
+  [op]
+  (for [p (vu/ancestors-of op)
+        :when (dl-ops (asm/op-name p))
+        :when (not (and (= "builtin.module" (asm/op-name p)) (nil? (vu/parent-op p)) (nil? (spec-of p))))]
+    [p (spec-of p)]))
+
+(defn- combine-one
+  ;; DLTI.cpp:294-351: combineOneSpec, the identifiers' entries (defaultCombine: the same entry or none); the types'
+  ;; entries only ::unknown when two specs bucket a type together (areCompatible is not ported)
+  [acc spec]
+  (reduce (fn [{:keys [ids types] :as acc} e]
+            (let [k (:key e)]
+              (cond (not (string? k)) (if (contains? types (type-bucket k)) (reduced ::unknown) acc)
+                    (and (contains? ids k) (not= (get ids k) e)) (reduced nil)
+                    :else (assoc-in acc [:ids k] e))))
+          acc
+          (let [es (entries spec)] es)))
+
+(defn- combined?
+  ;; :412-439: getCombinedDataLayout, with combineWith (DLTI.cpp:353-378): true, false, or ::unknown
+  [op]
+  (let [outer (keep second (reverse (parent-layouts op)))
+        specs (concat outer [(spec-of op)])]
+    (loop [acc {:ids {} :types #{}} ss specs]
+      (if-let [s (first ss)]
+        (let [r (combine-one acc s)]
+          (cond (= ::unknown r) ::unknown
+                (nil? r) false
+                :else (recur (update r :types into (keep #(when-not (string? (:key %)) (type-bucket (:key %))) (entries s))) (rest ss))))
+        true))))
+
+(defn- verify-data-layout-op
+  ;; DataLayoutInterfaces.cpp:441-461: verifyDataLayoutOp
+  [op]
+  (when-let [spec (spec-of op)]
+    (or (verify-data-layout-spec spec)
+        (when (and (vu/known?) (not (aliased? spec)) (not-any? (comp aliased? second) (filter second (parent-layouts op)))
+                   (false? (combined? op)))
+          {:message "data layout does not combine with layouts of enclosing ops"
+           :notes (mapv (fn [[p _]] [p "enclosing op with data layout"]) (parent-layouts op))}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; DLTIDialect::verifyOperationAttribute
+
+(asm/register-op-attribute-verifier!
+ "dlti"
+ ;; DLTI.cpp:650-681 (op->emitError: the message alone)
+ (fn [op ^String nm _]
+   (vu/with-aliases-resolved
+    (fn [o]
+      (let [v (c/get-attr o nm)
+            kind? (fn [mn] (and (seq? v) (= 'dialect-attr (first v)) (= "dlti" (second v)) (= mn (nth v 2))))]
+        (case nm
+          "dlti.dl_spec" (cond (not (kind? "dl_spec")) "'dlti.dl_spec' is expected to be a #dlti.dl_spec attribute"
+                               (= "builtin.module" (asm/op-name o)) (verify-data-layout-op o))
+          "dlti.target_system_spec" (when-not (kind? "target_system_spec")
+                                      "'dlti.target_system_spec' is expected to be a #dlti.target_system_spec attribute")
+          "dlti.map" (when-not (kind? "map") "'dlti.map' is expected to be a #dlti.map attribute")
+          (str "attribute '" nm "' not supported by dialect"))))
+    op)))
+
+(doseq [nm ["test.op_with_data_layout" "gpu.module"]]
+  (vu/port! nm {:verify verify-data-layout-op
+                :cpp ["mlir/lib/Interfaces/DataLayoutInterfaces.cpp: verifyDataLayoutOp (:441-461), the DataLayoutOpInterface's verifyTrait"]
+                :by "D-verify"}))

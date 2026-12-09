@@ -18,13 +18,17 @@
     any diagnostic is a false positive; B2, the diagnostics and pass-diagnostics sections with no directive (valid input
     too, unless a `not` line checks the error with FileCheck); C, the other sections with directives (each diagnostic
     produced matched or not, informational).
+  - The read is the diag check's (queue 633, P10; DECISION 633-M10): K's parse-time checks through the reader's hook
+    (arbace.mlir.diag.check's parse-time-hook), the first failure recorded, never thrown; when the read stops later, at a
+    reader error or a custom op, mlir-opt stopped at that failure, which is the section's one diagnostic (phase :parse).
   - The negative controls (test/mlir/controls-verify-ods.edn), each judged by this judge, each must fail."
   (:require [arbace.string :as str]
             [arbace.repr.mlir :as m]
             [arbace.repr.mlir.dialects]
             [arbace.repr.mlir.asm :as asm]
             [arbace.mlir.verify-ods :as vo]
-            [arbace.mlir.diag :as d]))
+            [arbace.mlir.diag :as d]
+            [arbace.mlir.diag.check :as chk]))
 
 (set! *warn-on-reflection* true)
 
@@ -225,6 +229,29 @@
         {:emitted (vec emitted) :refusals (vec refusals) :non-ods (vec non-ods) :phase :verify :located located}))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; The read
+
+(def ^:dynamic *parse-time?*
+  "Whether the read makes K's parse-time checks through the reader's hook (true; the control :hook-off binds it false)."
+  true)
+
+(defn read-section
+  "A section read as the diag check reads it (DECISION 633-M10; queue 633, P10): K's parse-time checks through the reader's
+  hook, recorded, never thrown. m/read-section's result; when the read failed (a reader error or a custom op) after one of
+  their failures, with :parse-failure {:at :message} (a section offset) and :parse-refusals, the refusals before it: mlir-opt
+  stopped there."
+  [^String text]
+  (if-not *parse-time?*
+    (try (m/read-section text) (catch Exception e {:error {:msg (str "throws: " (.getMessage e))}}))
+    (let [_ (chk/install-parse-time-hook!)
+          pt (atom {:refusals []})
+          r (binding [chk/*parse-time* pt]
+              (try (m/read-section text) (catch Exception e {:error {:msg (str "throws: " (.getMessage e))}})))]
+      (if-let [f (when-not (:forms r) (:failure @pt))]
+        (assoc r :parse-failure f :parse-refusals (:refusals @pt))
+        r))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; A section judged
 
 (def ^:private valid-kinds #{"pass" "parse-print" "translation"})
@@ -272,13 +299,17 @@
                      (valid-kinds kind) :B
                      (#{"diagnostics" "pass-diagnostics"} kind) :B2
                      :else :other)
-        r (try (m/read-section text) (catch Exception e {:error {:msg (str "throws: " (.getMessage e))}}))]
-    (if-not (:forms r)
+        r (read-section text)]
+    (if-not (or (:forms r) (:parse-failure r))
       ;; the reader's refusal of a custom syntax it does not port, or a parse error (MLIR's or the reader's)
       {:id id :set set-id :verdict :unread
        :why (if (:custom r) (str "custom " (name (or (:why (:custom r)) :unknown)) ": " (:op (:custom r))) (str "error: " (:msg (:error r))))}
-      (let [v (try (binding [vo/*prop-dict-written?* (prop-dict-reader text)] (verify-section (:forms r)))
-                   (catch Exception e {:throws (str (.getMessage e))}))]
+      (let [v (if-let [{:keys [at message]} (:parse-failure r)]
+                ;; the parse stopped at K's parse-time failure: mlir-opt's one diagnostic, after the refusals before it
+                (let [rs (:parse-refusals r)]
+                  {:emitted [{:at at :message message :after-refusal (boolean (seq rs))}] :refusals rs :phase :parse :located #{}})
+                (try (binding [vo/*prop-dict-written?* (prop-dict-reader text)] (verify-section (:forms r)))
+                     (catch Exception e {:throws (str (.getMessage e))})))]
         (if (:throws v)
           {:id id :set set-id :verdict :throws :why (:throws v)}
           (let [em (mapv (fn [e] (cond-> {:kind "error" :message (:message e)
@@ -334,9 +365,11 @@
 (defn- judge-text
   "A text of a control's own read and verified: its emitted diagnostics' messages, or {:unread why}."
   [^String text]
-  (let [r (m/read-section text)]
-    (if-not (:forms r)
-      {:unread (str (or (:custom r) (:error r)))}
+  (let [r (read-section text)]
+    (cond
+      (:parse-failure r) {:messages [(:message (:parse-failure r))]}
+      (not (:forms r)) {:unread (str (or (:custom r) (:error r)))}
+      :else
       {:messages (mapv :message (:emitted (binding [vo/*prop-dict-written?* (prop-dict-reader text)]
                                             (verify-section (:forms r)))))})))
 
@@ -384,6 +417,18 @@
                               :when (passes-a? (dir-of a) em)]
                           (:id a)))]
         {:name (:name c) :judgments (count a-match) :failed (empty? passed) :passed passed})
+      ;; queue 633, P10: a section whose match needs the read's parse-time checks, judged with them off (*parse-time?*
+      ;; false): it must lose its match (the positive half: with them, as the run judged it, it matches)
+      :hook-off
+      (let [row (by-id (:case c))
+            ftext (m/slurp-latin1 (str test-dir "/" (:file row)))
+            lines (file-lines ftext)
+            off (binding [*parse-time?* false] (judge-section row ftext (line-starts ftext) lines (not-run? lines)))
+            on (some #(when (= (:case c) (:id %)) %) js)]
+        {:name (:name c) :judgments 1
+         :failed (not= :match (:verdict off))
+         :expected (= :match (:verdict on))
+         :detail {:off (select-keys off [:verdict :why]) :on (:verdict on)}})
       ;; a text of the control's own, or a clean section mutated: the clean judgment (no diagnostic) must fail, with
       ;; the diagnostic :expect
       (:text :mutate)
